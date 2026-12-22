@@ -468,6 +468,14 @@ pub fn check(source: &Source) -> Result<CheckReport, Error> {
 }
 
 pub fn check_with(source: &Source, options: &CheckOptions) -> Result<CheckReport, Error> {
+    check_watched(source, options, &mut |_, _| true)
+}
+
+pub(crate) fn check_watched(
+    source: &Source,
+    options: &CheckOptions,
+    keep_going: &mut dyn FnMut(u32, u32) -> bool,
+) -> Result<CheckReport, Error> {
     let warnings = Warnings::collect();
     let mut session = Session::open(source)?;
     let total = session.total();
@@ -493,6 +501,9 @@ pub fn check_with(source: &Source, options: &CheckOptions) -> Result<CheckReport
     let mut grid = (GRID, GRID);
     let meta_width = session.meta.width as f32;
     for index in 0..=checked.end {
+        if !keep_going(index, checked.end + 1) {
+            return Err(Error::Cancelled);
+        }
         if sampled.binary_search(&index).is_err() {
             session.skip(index)?;
             continue;

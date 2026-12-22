@@ -1,23 +1,16 @@
-//! The files a preview rebuilds for: a walk of the entry's directory, compared between polls.
-
 use std::{
     path::{Path, PathBuf},
     time::SystemTime,
 };
 
-/// One file in a snapshot: its path, modification time and size.
 pub type Entry = (PathBuf, Option<SystemTime>, u64);
 
-/// The files next to an entry, sorted.
 pub type Snapshot = Vec<Entry>;
 
-/// The files next to the entry and in the app's Rust crates, the way `preview --video --watch` and the exact preview see them. Build output
-/// (`out`, `target`, `node_modules`, `.git`) and directories deeper than eight levels are skipped.
 pub fn snapshot(entry: &Path) -> Snapshot {
     let root = entry.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or(Path::new("."));
     let mut out = Vec::new();
     walk(root, 0, &mut out);
-    // The app's Rust crates may sit outside the entry's directory; a crate under it is walked once.
     for dir in crate::runner::watched_crates(entry) {
         walk(&dir, 0, &mut out);
     }
@@ -35,7 +28,7 @@ fn walk(dir: &Path, depth: usize, out: &mut Snapshot) {
         let path = entry.path();
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        if matches!(name.as_ref(), "out" | "target" | "node_modules" | ".git") {
+        if matches!(name.as_ref(), "out" | "target" | "node_modules" | ".git" | ".supermotion") {
             continue;
         }
         let Ok(metadata) = entry.metadata() else { continue };
@@ -44,5 +37,23 @@ fn walk(dir: &Path, depth: usize, out: &mut Snapshot) {
         } else if metadata.is_file() {
             out.push((path, metadata.modified().ok(), metadata.len()));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_files_a_preview_writes_itself_are_not_sources() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let entry = dir.path().join("video.tsx");
+        std::fs::write(&entry, "x").unwrap();
+        let before = snapshot(&entry);
+        for made in [".supermotion/studio/frames", "out", "node_modules/a"] {
+            std::fs::create_dir_all(dir.path().join(made)).unwrap();
+            std::fs::write(dir.path().join(made).join("file.png"), "x").unwrap();
+        }
+        assert_eq!(snapshot(&entry), before);
     }
 }

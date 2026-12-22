@@ -237,8 +237,8 @@ WAV frames for `afplay` seeks or using `-ss`/`-volume`/`atempo` for `ffplay`).
 ## Exact preview
 
 `supermotion preview <entry> --exact` runs the render's own pipeline behind a small HTTP server on 127.0.0.1
-(`crates/supermotion/src/exact.rs`; the page is `exact.html`). Each composition has a stage thread that manages a pool of
-up to 8 `Engine` checkpoints (`Stepper` + `FramePainter`), an in-memory display-list cache (`SteppedCache`: up to 64 MiB
+(`crates/supermotion/src/exact.rs`; the page is `exact.html`). Each composition has a stage thread (`stage.rs`, which the
+studio host uses too) that manages a pool of up to 8 `Engine` checkpoints (`Stepper` + `FramePainter`), an in-memory display-list cache (`SteppedCache`: up to 64 MiB
 / 512 `CachedStep` entries repainted directly via `cached_painter` without re-stepping JS), and an encoded frame LRU
 (`CACHE_BYTES`: 256 MB, keyed by version, composition, frame, scale and format). `Stepper::step` is the per-frame loop of
 `render::run`, so a frame in the page is the exact frame a render writes.
@@ -262,6 +262,38 @@ pre-order node list with composition-space bounds (`inspect.rs`); a pick is the 
 `POST /api/render` runs `render::render` on a thread with the server's renderer, fonts and motion blur, one at a time;
 its output and props saves go through `project_path`, which refuses `..`, absolute paths and symlinks out of the
 entry's directory. The watcher ignores the render's output and its partial file, so a render does not rebuild.
+
+## Studio host process
+
+The native studio window starts one `supermotion studio-host --entry <entry>` (hidden from `--help`) and asks it for what
+a window cannot do itself: exact frames, thumbnails, filmstrips, waveforms, checks, caption files and imports. The two
+speak JSON lines over stdin and stdout; the methods are listed in
+[docs/plans/native-studio-pro.md](plans/native-studio-pro.md#host-process). The Rust side is
+`crates/supermotion/src/studio_host/`, the window's client is `tsx/native-studio-host.ts`.
+
+- **Requests** run on separate lanes for frames, media and checks, so a long check does not hold up a thumbnail. Each lane
+  has a bounded queue and answers `ERR_HOST_BUSY` past it. A cancel answers at once and kills the ffmpeg it waited for.
+- **Frames** come from the same stage thread as the exact preview, so they are the pixels a render writes. The unsaved
+  document travels with the request and is painted over the composition. Per composition only the newest waiting frame is
+  rendered; an older one gets `ERR_HOST_SUPERSEDED`. Two compositions stay warm. A saved source file rebuilds, sends a
+  `sources` event, and a build error carries its file, line and column.
+- **Media** is read by seeking. A thumbnail or a sparse filmstrip starts ffmpeg at each moment; a dense filmstrip decodes
+  its range once. A waveform decodes the sound once into peaks of 128 samples and coarser levels above them, so another
+  zoom reads no sound.
+- **Files** go to `.supermotion/studio/`, named by a hash of the source's path, size and modification time and of the
+  request. Frames may take 192 MiB and media 320 MiB; the least recently used go first, and an `evicted` event names them.
+- **Paths** are relative to the project; `..`, absolute paths and links that leave it are refused. Only `importFile` takes
+  an absolute path, and it copies the file into `assets/` under a free name.
+- **The end.** Closed stdin, a signal, or on macOS and Linux a parent that is gone ends the host and the ffmpeg processes
+  it started.
+
+Without ffmpeg, frames, checks, captions, imports, image thumbnails and WAV waveforms still work. The rest answers
+`ERR_HOST_NO_FFMPEG`. NSH passes a child only the variables the app's `nsh.json` names, so the preview grants
+`FFMPEG` and `FFPROBE` in `capabilities.process.env`.
+
+The client starts the host on the first request, shares one request between callers that ask for the same thing, and keeps
+the last 600 answers until an event makes them stale. After a crash it starts the host again, waiting longer each time,
+and gives up after five.
 
 ## Source errors and check warnings
 

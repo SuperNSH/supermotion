@@ -14,7 +14,8 @@
       "write": ["."]
     },
     "process": {
-      "execute": ["supermotion"]
+      "execute": ["supermotion"],
+      "env": ["FFMPEG", "FFPROBE"]
     }
   }
 }
