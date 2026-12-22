@@ -243,6 +243,16 @@ pre-order node list with composition-space bounds (`inspect.rs`); a pick is the 
 its output and props saves go through `project_path`, which refuses `..`, absolute paths and symlinks out of the
 entry's directory. The watcher ignores the render's output and its partial file, so a render does not rebuild.
 
+## Source errors and check warnings
+
+`tsx_scan.rs` reads the project's own source files with oxc, the parser the bundler uses. It finds `className` on NSH
+elements, places missing exports at the import in the source, and places ignored styles. Source-map names are written
+relative to the project folder, so stacks read `lib/fade.ts:5:22`, and library frames read `supermotion/math.ts`.
+
+NSH reports an ignored style or image only as a log line. `check` collects those lines on its own thread
+(`app_log.rs`) and `ignored.rs` turns them into `MOTION_W016` and `MOTION_E007`. That needs the logger the CLI
+installs, so a program that calls `check_with` as a library does not get these two codes.
+
 ## Apps with Rust crates
 
 The binary links nsh/base only, so an entry that imports an app's own crate cannot bundle in it. For an app whose

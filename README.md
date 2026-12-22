@@ -29,7 +29,7 @@ Each area has a page in [skills/supermotion/reference](skills/supermotion/refere
 | Effects and transitions | `<Layer>` compositing, filters, WGSL effects, masks, particles, transitions and a camera ([effects](skills/supermotion/reference/media-fx.md), [transitions](skills/supermotion/reference/api.md)) |
 | Media | video clips with speed, reverse and loop, animated images, mixing, spectrum and beat analysis, remote files and Google Fonts ([video](skills/supermotion/reference/media-fx.md), [audio](skills/supermotion/reference/audio-captions.md), [fonts](skills/supermotion/reference/review.md)) |
 | Output | H.264, HEVC, ProRes, VP9, AV1, GIF, WebP, APNG, audio only, stills and sequences ([output](skills/supermotion/reference/review.md)) |
-| Workflow | 20 templates, a browser studio with a timeline, checkpointed seek and a props form, one video per data row, layout checks, visual diffs, a 12-tool MCP server ([studio](skills/supermotion/reference/review.md), [data](skills/supermotion/reference/api.md), [review](skills/supermotion/reference/review.md)) |
+| Workflow | 20 templates, a native studio (`supermotion preview`) with a timeline, layers, keyframes, transitions and MP4 export, one video per data row, layout checks, visual diffs, a 12-tool MCP server ([studio](skills/supermotion/reference/review.md), [data](skills/supermotion/reference/api.md), [review](skills/supermotion/reference/review.md)) |
 
 ## Speed
 
@@ -40,8 +40,12 @@ Each area has a page in [skills/supermotion/reference](skills/supermotion/refere
 | a few moving boxes and a title | 1.1 s | 11.8 s |
 | kinetic type, many moving parts | 2.2 s | 7.1 s |
 
-The same two scenes were written for each tool; a different scene or machine gives a different ratio. A 3D scene with
-shadows renders at about 50 fps. The painter count never changes a frame: CI compares the hashes of 1 and 4 painters.
+The Remotion column cannot be checked from this repository: its scenes, exact version, settings and raw output were never
+committed. Treat both columns as one past measurement. A different scene or machine gives a different ratio.
+
+`bench/scenes/three3d.tsx`, a 1920×1080 3D scene with shadows and 4x MSAA, renders at 208 fps with the default renderer
+(`--renderer auto`, which picked the GPU) and at 44.8 fps with `--renderer cpu`, measured on 2026-12-12 on an M3 Max
+([bench/README.md](bench/README.md)). The painter count never changes a frame: CI compares the hashes of 1 and 4 painters.
 To run a reproducible suite across scenes (`simple`, `kinetic`, `hold`, `blur16`, `4k`, `webgpu`, `three3d`) on each renderer (`--renderer cpu,auto,gpu`) with `--concurrency 1` vs default scaling, frame-hash verification and GPU-vs-CPU parity, see [bench/README.md](bench/README.md) (`python3 bench/run.py`) or `supermotion bench`.
 
 ## Install
@@ -171,7 +175,7 @@ Writes a PNG contact sheet labelled with each frame number and timestamp (up to 
 
 ### `supermotion check <entry> [--scale F] [--json] [--frames RANGE] [--every DUR|N] [--fail-on warning] [--safe-area] [--caption-zone [PCT]] [--snapshots DIR]`
 
-Renders at reduced scale (default `0.25`) and flags clipped, tiny or overlapping text, low contrast (with a `suggestedColor` that passes), text shown too briefly to read, NaN or infinite values in the display list, blank or frozen spans, localized pops and one-frame glitches (with `--crop x,y,w,h`), missing glyphs, audio that is unreadable, silent or off the video's length, and native views the render leaves unpainted (`MOTION_E*` / `MOTION_W*`). Most findings carry a `fix` line naming the change that clears them. `--safe-area` and `--caption-zone` add the title-safe and caption checks; `--snapshots DIR` writes a cropped PNG of each finding. `--renderer`, `--system-fonts` and `--timeout` work as in `render`. Exits 1 when any error is found, or any finding with `--fail-on warning`.
+Renders at reduced scale (default `0.25`) and flags clipped, tiny or overlapping text, low contrast (with a `suggestedColor` that passes), text shown too briefly to read, NaN or infinite values in the display list, blank or frozen spans, localized pops and one-frame glitches (with `--crop x,y,w,h`), missing glyphs, audio that is unreadable, silent or off the video's length, native views the render leaves unpainted, images that are not drawn (`MOTION_E007`), and style keys or values NSH ignores, such as `colr` or `width: "40px"`, with the file, line and nearest key (`MOTION_W016`). Codes are `MOTION_E*` / `MOTION_W*`. Most findings carry a `fix` line naming the change that clears them. `--safe-area` and `--caption-zone` add the title-safe and caption checks; `--snapshots DIR` writes a cropped PNG of each finding. `--renderer`, `--system-fonts` and `--timeout` work as in `render`. Exits 1 when any error is found, or any finding with `--fail-on warning`.
 
 ### `supermotion timeline <entry> [--composition ID] [--props JSON] [--json]`
 
@@ -208,7 +212,7 @@ painter count, the speech engines and the transcribers. A failed check exits 1; 
 
 ### `supermotion voice SCRIPT -o voice.wav`
 
-Synthesises a `.txt`, `.md` or `.json` script into one 48 kHz mono 16-bit WAV and the timings JSON that `<Narration>` reads. Options: `--voice NAME`, `--rate WPM`, `--engine auto|say|espeak|piper|powershell|command`, `--command "tool {text} {out}"` (run without a shell) and `--timings voice.json`. Each scene uses the platform's tool (`say` on macOS, `espeak-ng`, PowerShell on Windows) and is cached in `.supermotion/voice-cache`. The word times are estimates. The skill page `reference/voice.md` has the details.
+Synthesises a `.txt`, `.md` or `.json` script into one 48 kHz mono 16-bit WAV and the timings JSON that `<Narration>` reads. Options: `--voice NAME`, `--rate WPM`, `--engine auto|say|espeak|piper|powershell|command`, `--command "tool {text} {out}"` (run without a shell) and `--timings voice.json`. Each scene uses the platform's tool (`say` on macOS, `espeak-ng`, PowerShell on Windows) and is cached in `.supermotion/voice-cache`. The word times are estimates. The skill page [`reference/audio-captions.md`](skills/supermotion/reference/audio-captions.md) (`supermotion skill voice`) has the details.
 
 ### `supermotion voices`
 
@@ -250,8 +254,9 @@ stdout, each result with `"type": "result"` and its `command` (`check` adds `pas
 
 ### `supermotion skill [AREA] [-o SKILL.md] [--force]`
 
-Prints the guide that teaches an AI coding agent to make videos, or writes it to a file, such as
-`.claude/skills/supermotion/SKILL.md` in your project.
+Prints the guide that teaches an AI coding agent to make videos. `-o` writes it to a file, such as
+`.claude/skills/supermotion/SKILL.md` in your project, and its pages to `reference/` beside that file. If any of those
+files exists, nothing is written unless `--force` is given.
 
 ### `supermotion inspect <video|entry.tsx>`
 
@@ -424,7 +429,7 @@ does not take is a usage error (exit 2). Other failures exit 1, and an interrupt
 
 | code | when |
 |---|---|
-| `ERR_MOTION_BUNDLE` | the TSX entry does not bundle or compile |
+| `ERR_MOTION_BUNDLE` | the TSX entry does not bundle or compile, or an NSH element is given `className` (write `class`) |
 | `ERR_MOTION_ENGINE` | the engine fails to start, step or settle, or the app reports an error |
 | `ERR_MOTION_COMPOSITION` | no composition, a duplicate or unknown id, or an invalid composition prop (a bad `background`, an `<Audio>` clip that fails) |
 | `ERR_MOTION_FRAME_ORDER` | frames are stepped out of order instead of from 0 |

@@ -186,7 +186,7 @@ Types: `GlossyJellyProps`, `GooeyMorphProps`, `GlassPillProps`, `BlurRevealTextP
 |---|---|
 | `useCurrentFrame()` returns number | Returns accessor `frame()` — call inside JSX |
 | `<Series>` / `<TransitionSeries>` | Inline `series([...])` / `transitionSeries([...])` |
-| `div`, `span`, `className`, CSS files | `View`, `Text`, `Img` from `"nsh"`, `style` object / Tailwind `class`, numbers in points |
+| `div`, `span`, `className`, CSS files | `View`, `Text` from `"nsh"`, `Img` from `"supermotion"`, `style` object / Tailwind `class`, numbers in points |
 | `staticFile()` / `getInputProps()` | `import asset from "./file"` / `defaultProps` + `--props` + `Schema` |
 | `<OffthreadVideo>` / `<Gif>` | `<Video>` / `<AnimatedImage>` (`trimStart`/`trimEnd` in seconds) |
 | `@remotion/player` | `supermotion/player` (`<Player>`, `<Thumbnail>`, `createPlayerController`) |

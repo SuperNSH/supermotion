@@ -25,20 +25,20 @@ On Apple M3 Max (16 cores: 12P+4E, 128 GB RAM, macOS), `supermotion` currently r
 | `blur16.tsx` | 1920×1080, 90f @ 30fps | **1.5 FPS** | **60.98 s** | 16 sub-frame samples × (`SaveLayerFilter` CPU Gaussian blurs σ=54/64 + `<Layer>` `clip`/`matte`/`dropShadow` + linear-light `accumulate` on CPU) |
 | `4k.tsx` | 3840×2160, 60f @ 30fps | **80.6 FPS** | ~0.74 s | 8.29 MP per frame (33.2 MB RGBA / 12.4 MB NV12); CPU raster + NEON swizzle + memory bandwidth |
 
-#### Historical & Spike Reference Baselines (Verified in Repo Docs)
+#### Historical & Spike Reference Baselines
 
-- **600-frame 1080p30 comparison (`README.md:38-44`):**
+- **600-frame 1080p30 comparison (from the README; the Remotion scenes, exact version, settings and raw output were never committed, so its column cannot be checked):**
   - Moving boxes + title: `supermotion` **1.1 s** vs Remotion 4 **11.8 s** (10.7× faster).
   - Kinetic type: `supermotion` **2.2 s** vs Remotion 4 **7.1 s** (3.2× faster).
-  - 3D scene with shadows (`supermotion-3d` CPU rasterizer): **~50 FPS**.
+  - 3D scene with shadows (`three3d`, [bench/README.md](../../bench/README.md)): **44.8 FPS** on the CPU renderer, **208 FPS** on the default one.
 - **Engine & Painter Spike Baselines (`docs/spikes/G1.md`, `docs/spikes/G2.md`):**
   - `LocalEngine` + `Animator` (`G1.md:449-450`): **0.008 ms/frame** (native `Animated`), **0.218 ms/frame** (20-card JS frame signal).
   - CPU Skia 1080p 20-card raster (`G2.md:115-120`): **10.7–11.2 ms** p50 paint + **1.37 ms** unpremul readback (**12.5–12.9 ms** total).
   - Ganesh Metal 1080p offscreen + sync readback (`G2.md:277-281`): **1.06–1.19 ms** paint + **2.84–3.07 ms** flush+sync + **0.74–0.78 ms** readback = **4.68–5.04 ms/frame** (~2.5× faster even *with* synchronous readback; **~1.1 ms** GPU time without readback).
   - Encoder-only ceiling (`G2.md:202`): `libx264` **306–319 fps**, `h264_videotoolbox` **286–287 fps**; native `AppleEncoder` held **343 fps** (`ROADMAP-v2.md:110`).
 - **Competitor Context:**
-  - **Remotion 4 / HyperFrames:** Headless Chromium + DOM/Canvas2D + IPC/screenshot readback; high startup & per-frame compositing overhead (7–12 s for 600f 1080p scenes; `blur16`-class CSS filter + motion blur compositions drop well below 1 FPS).
-  - **`fframes`:** Rust + Skia CPU + ffmpeg; lacks NSH reactive signals, shared WebGPU+Skia device, and zero-copy `CVPixelBuffer` hardware encoding.
+  - **Remotion 4 / HyperFrames:** Headless Chromium + DOM/Canvas2D + IPC/screenshot readback; high startup & per-frame compositing overhead (the README's unverifiable comparison above: 7–12 s for 600f 1080p scenes; `blur16`-class CSS filter + motion blur compositions drop well below 1 FPS).
+  - **`fframes`:** Rust + ffmpeg, drawing with Skia on Metal or Vulkan, with a CPU path ([source](https://github.com/dmtrKovalenko/fframes)); lacks NSH reactive signals, shared WebGPU+Skia device, and zero-copy `CVPixelBuffer` hardware encoding.
   - **MyGo / Go-based renderers:** Bound by Go-to-CGO/ffmpeg pipe marshaling without unified GPU compositing.
 
 ### 1.2 Target Post-Plan Baselines

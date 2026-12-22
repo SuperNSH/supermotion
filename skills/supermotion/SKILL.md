@@ -114,16 +114,16 @@ const PLINTH_TOP = 0.25;
 1. **`frame()` is an accessor, not a number.** Components execute once at mount. Call `frame()` inside JSX or inside functions JSX reads. `const f = frame()` at the top of a component freezes at frame 0 forever.
 2. **Pure frame determinism.** Drive motion from `frame()`, `useAnimatedFrame()`, `spring()`, `interpolate()`, or `useTimeline()`. Never use `Date.now()`, `crypto`, `requestAnimationFrame`, or mutable JS counters. Use `random("seed")` or `createRandom(seed)`.
 3. **Solid single-instance JSX pitfall.** `const el = <Video src={clip} />` creates ONE live node: mounting `{el}` twice moves it to the second parent instead of cloning. Wrap reusable subtrees in a component function (`<Clip />`), and use single-pass `<Effects split={...}>` for before/after comparisons.
-4. **Import local assets; gate remote URLs.** Use `import clip from "./assets/clip.mp4"` and `import img from "./assets/photo.png"` (a plain string in `<Img src="./photo.png" />` draws nothing). `<Audio src="assets/tone.wav" />` is relative to the `nsh.json` folder. Remote `http(s)` URLs require `--allow-network`.
+4. **Import local assets; gate remote URLs.** Use `import clip from "./assets/clip.mp4"` and `import img from "./assets/photo.png"` (a plain string in `<Img src="./photo.png" />` draws nothing; `check` reports it as `MOTION_E007`). `<Audio src="assets/tone.wav" />` is relative to the `nsh.json` folder. Remote `http(s)` URLs require `--allow-network`.
 5. **Voice ducking defaults.** `<Narration>` defaults `voice={true}`, so `<Audio duckUnderVoice />` ducks under it automatically. Exact `VoiceDuck` keys: `{ depthDb, attack, hold, release, mergeGap }`.
-6. **Points, ems, and NSH tags.** Layout lengths are numbers in points (`width: 400`, never `"400px"`); percentages are strings (`"50%"`). `<NumberWheel digitWidth>` is an **em multiplier** (default `0.62`, range `(0, 4]`, not pixels). HTML tags (`<div>`, `<span>`) and `className` fail to bundle — use `View`, `Text`, `Img`, `style`, and `class`.
+6. **Points, ems, and NSH tags.** Layout lengths are numbers in points (`width: 400`, never `"400px"`); percentages are strings (`"50%"`). `<NumberWheel digitWidth>` is an **em multiplier** (default `0.62`, range `(0, 4]`, not pixels). HTML tags (`<div>`, `<span>`) and `className` on an NSH element fail to bundle: use `View`, `Text`, `Img`, `style` and `class`. NSH ignores unknown style keys and values such as `width: "400px"`; `check` lists them as `MOTION_W016`.
 
 ### Common Errors
 
 | Code | Cause | Fix |
 |---|---|---|
 | `ERR_MOTION_COMPOSITION` | Missing `mount(() => <Composition ... />)` or duplicate `id` | Mount one composition per unique `id` |
-| `ERR_MOTION_BUNDLE` | Lowercase HTML tag (`<div>`), missing import, or TSX syntax error | Use `View`/`Text`/`Img` and fix the reported line |
+| `ERR_MOTION_BUNDLE` | Lowercase HTML tag (`<div>`), `className`, missing import or export, or TSX syntax error | Use `View`/`Text`/`Img`, write `class`, and fix the reported line |
 | `ERR_MOTION_ENGINE` | Component threw while rendering a frame (bad prop, sound rate, etc.) | Fix the element named in the error |
 | `ERR_MEDIA_IO` / `ERR_MEDIA_FFMPEG_FAILED` | Missing output folder or missing `ffmpeg` | Run `mkdir -p` first; install `ffmpeg` or set `FFMPEG` |
 | `remote media needs --allow-network` | Unflagged `http(s)` media or font URL | Pass `--allow-network` or import the file locally |
@@ -141,4 +141,4 @@ Run `supermotion skill <page>` or read `skills/supermotion/reference/<page>.md`.
 | `charts-geo` | Compact responsive `<BarChart>`, `<LineChart>`, `<AreaChart>`, `<PieChart>`, `<RaceChart>`, `<Gauge>`, `<WorldMap>` (incl. microstates `SG`/`HK`), `<Globe>`, `<MapRoute>`, `<FlowChart>`, `<Sankey>`, `<Gantt>`, diagrams |
 | `media-fx` | `<Video>`, `<Img>`, `<AnimatedImage>`, `<Effects split>`, `<Fx.*>` (incl. `.cube` LUT), `<Glass>`, `<Loupe>`, `<Layer>`, `<Reveal>`, `<ClipTo>`, `<GlossyJelly>`, `<GooeyMorph>`, `<GlassPill>`, `<BlurRevealText>`, `<Svg>` (reactive `src` + Skia `svg::Dom`), `<Path>`, `<Morph>`, `nsh-webgpu` `<Canvas>`, `<Lottie>` |
 | `audio-captions` | `<Audio duckUnderVoice>`, `<Narration>`, `supermotion voice`/`transcribe`, `useAudioData`/`useWaveform`/`useBeats`, `<Spectrum>`, `<Waveform>`, `<Captions preset="glass">`, SRT/VTT/Whisper/ElevenLabs |
-| `review` | `check` (`MOTION_E/W` codes), `still`, `strip --onion`, `timeline`, `inspect`, `diff`, `audio analyze\|at\|beats`, 7-question director audit, `--renderer gpu`, codecs/output, 5 bundled OFL fonts, LAN Studio, 20 templates |
+| `review` | `check` (`MOTION_E/W` codes), `still`, `strip --onion`, `timeline`, `inspect`, `diff`, `audio analyze\|at\|beats`, 7-question director audit, `--renderer gpu`, codecs/output, 5 bundled OFL fonts, native studio and its keys, 20 templates |
