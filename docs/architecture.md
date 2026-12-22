@@ -283,6 +283,25 @@ an explicit `audioSrc`) via NSH's `AudioPlayer`, syncing seeks within `0.18 s` d
 and mute controls; `preview.rs` also provides host-side `PreviewAudioPlayer` (`AudioBackend::{Afplay, Ffplay}`, slicing
 WAV frames for `afplay` seeks or using `-ss`/`-volume`/`atempo` for `ffplay`).
 
+## Studio documents in a render
+
+`--studio FILE` paints a studio document over the composition. `crates/supermotion/src/studio_edits/` reads it: `parse`,
+`model` and `write` hold the format, `eval` and `easing` say what a layer shows at a frame, `tree` places groups, `paint`
+and `text` turn that into display items, `media` and `stage` open the images and videos, `sound` lists the tracks, and
+`export` writes the Copy TSX module. The field list and the readings both programs follow are in
+[docs/plans/native-studio-pro.md](plans/native-studio-pro.md).
+
+- **Pictures.** The engine thread appends the layers to the composition's display list, so painters, held frames, motion
+  blur, `--segments` and `check` see one list. A layer that does not change keeps its display item from the frame before.
+  A group, a mask, or text with an outline, an animation or a caption style is painted as one picture, then blended.
+- **Videos** go through the same decoders as `<Video>`: the frame is chosen from the layer's trim, rate and loop, never
+  from the frame painted before it, so any worker or segment can start anywhere.
+- **Sound.** Video and audio layers become tracks of the render's mix, with volume keyframes, fades, pan, rate, loop and
+  the windows of their groups, through ffmpeg and the native encoders alike. A document with sound turns off the
+  silent-composition shortcut.
+- **Props** of the composition in the document are merged over `defaultProps`, and `--props` over those.
+- **The cache.** The document is part of the segment key, and its images and videos are recorded as files the frames read.
+
 ## Exact preview
 
 `supermotion preview <entry> --exact` runs the render's own pipeline behind a small HTTP server on 127.0.0.1

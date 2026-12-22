@@ -119,6 +119,8 @@ Five OFL families ship inside `nsh-render` and render identically offline on eve
 - **Sidebar tabs:** Style, Motion (keyframes with easings, in and out transitions), Layers (reorder, lock, hide, align), Project (Save, Copy TSX, Export MP4).
 - **Files:** Save writes `<entry>.studio.json`. `supermotion render|still|frames ENTRY --studio <entry>.studio.json` paints those layers. Copy TSX puts them on the clipboard as a TSX module. The file is `"format": 1` until a layer needs format 2: groups (`parent`), video, audio and caption layers, `filters`, `mask`, `scaleX`/`scaleY`, outlined or animated text, keyframes on size, style and colour, `cubic-bezier(...)`, `hold`, `bounceOut` and `elasticOut` easings, guides, marker colours and composition `props`. A format 1 file that holds one of those is refused with its path. Export MP4 writes `out/<composition>.mp4` beside the entry.
 
+- **`--studio FILE`** also works on `strip`, `check`, `inspect`, `timeline`, `bench`, `batch`, `audio analyze` and `audio at`, and the MCP tools `still`, `render`, `strip`, `check`, `timeline`, `inspect`, `audio_analyze` and `audio_at` take a `studio` path inside the working folder. The layers' pictures, videos and sound are then part of what is painted, checked and measured. The document's `props` go over `defaultProps`, and `--props` over both. The file is not read unless you pass it.
+
 | Keys | Action |
 |---|---|
 | `V` `T` `R` `B` `H` `C` | Select, Text, Shape, Badge, Hand, Razor tool |
