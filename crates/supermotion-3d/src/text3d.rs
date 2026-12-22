@@ -1,7 +1,9 @@
+use std::collections::hash_map::Entry;
 use std::path::Path;
 use std::sync::Arc;
 
 use glam::Vec2;
+use rustc_hash::FxHashMap;
 use skrifa::{
     FontRef, GlyphId, MetadataProvider as _,
     instance::{LocationRef, Size},
@@ -58,6 +60,7 @@ struct FontFaceEntry {
     families: Vec<String>,
     weight: u16,
     bytes: Arc<[u8]>,
+    hash: blake3::Hash,
 }
 
 #[derive(Clone, Default)]
@@ -124,7 +127,10 @@ impl FontBook {
     }
 
     fn push_unique(&mut self, families: Vec<String>, weight: u16, bytes: Arc<[u8]>) {
-        if let Some(existing) = self.entries.iter_mut().find(|entry| entry.bytes.as_ref() == bytes.as_ref()) {
+        let hash = blake3::hash(&bytes);
+        if let Some(existing) =
+            self.entries.iter_mut().find(|entry| entry.hash == hash && entry.bytes.len() == bytes.len())
+        {
             for family in families {
                 if !existing.families.iter().any(|name| name.eq_ignore_ascii_case(&family)) {
                     existing.families.push(family);
@@ -132,7 +138,7 @@ impl FontBook {
             }
             return;
         }
-        self.entries.push(FontFaceEntry { families, weight, bytes });
+        self.entries.push(FontFaceEntry { families, weight, bytes, hash });
     }
 }
 
@@ -214,6 +220,7 @@ pub fn text_contours(text: &str, options: &Text3DOptions, fonts: &FontBook) -> R
 
     let line_step = options.size * options.line_height;
     let mut contours = Vec::new();
+    let mut glyph_cache: FxHashMap<GlyphId, Vec<Vec<Vec2>>> = FxHashMap::default();
     for (line_index, (glyphs, line_width)) in shaped_lines.into_iter().enumerate() {
         let mut pen_x = match options.align {
             TextAlign::Left => 0.0,
@@ -222,21 +229,37 @@ pub fn text_contours(text: &str, options: &Text3DOptions, fonts: &FontBook) -> R
         };
         let baseline_y = -(line_index as f32) * line_step;
         for (glyph_id, advance) in glyphs {
-            if let Some(glyph_id) = glyph_id
-                && let Some(outline) = outlines.get(glyph_id)
-            {
-                let mut pen = ContourPen {
-                    origin: Vec2::new(pen_x, baseline_y),
-                    scale,
-                    current: Vec::new(),
-                    start: Vec2::ZERO,
-                    last: Vec2::ZERO,
-                    contours: &mut contours,
+            if let Some(glyph_id) = glyph_id {
+                let cached = match glyph_cache.entry(glyph_id) {
+                    Entry::Occupied(entry) => entry.into_mut(),
+                    Entry::Vacant(entry) => {
+                        let mut glyph_contours = Vec::new();
+                        if let Some(outline) = outlines.get(glyph_id) {
+                            let mut pen = ContourPen {
+                                origin: Vec2::ZERO,
+                                scale,
+                                current: Vec::new(),
+                                start: Vec2::ZERO,
+                                last: Vec2::ZERO,
+                                contours: &mut glyph_contours,
+                            };
+                            outline.draw(DrawSettings::unhinted(Size::unscaled(), loc_ref), &mut pen).map_err(
+                                |error| {
+                                    Error::new(format!(
+                                        "Text3D: could not trace glyph in {}: {error}",
+                                        options.font_family
+                                    ))
+                                },
+                            )?;
+                            pen.finish();
+                        }
+                        entry.insert(glyph_contours)
+                    }
                 };
-                outline.draw(DrawSettings::unhinted(Size::unscaled(), loc_ref), &mut pen).map_err(|error| {
-                    Error::new(format!("Text3D: could not trace glyph in {}: {error}", options.font_family))
-                })?;
-                pen.finish();
+                let origin = Vec2::new(pen_x, baseline_y);
+                for contour in cached.iter() {
+                    contours.push(contour.iter().map(|&pt| origin + pt).collect());
+                }
             }
             pen_x += advance;
         }

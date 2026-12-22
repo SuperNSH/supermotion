@@ -150,7 +150,7 @@ impl Session {
     }
 
     fn handle_line(&mut self, line: &str) -> (Value, bool) {
-        let parsed: Value = match serde_json::from_str(line) {
+        let mut parsed: Value = match serde_json::from_str(line) {
             Ok(value) => value,
             Err(error) => {
                 return (
@@ -159,7 +159,7 @@ impl Session {
                 );
             }
         };
-        let id = parsed.get("id").cloned().unwrap_or(Value::Null);
+        let id = parsed.get_mut("id").map(Value::take).unwrap_or(Value::Null);
         let op = parsed.get("op").and_then(Value::as_str).unwrap_or("render");
         match op {
             "ping" => (json!({ "id": id, "ok": true }), false),
@@ -345,7 +345,7 @@ fn write_png_atomic(path: &Path, width: u32, height: u32, rgba: &[u8]) -> Result
     let result = (|| -> Result<(), String> {
         let file =
             File::create(&tmp).map_err(|error| format!("Scene3D preview: creating {}: {error}", tmp.display()))?;
-        let mut encoder = png::Encoder::new(file, width, height);
+        let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), width, height);
         encoder.set_color(png::ColorType::Rgba);
         encoder.set_depth(png::BitDepth::Eight);
         encoder.set_compression(png::Compression::Fast);
@@ -412,7 +412,7 @@ pub(crate) fn resolve_preview_text_objects<'a>(
     };
     let mut changed = false;
     for object in objects.iter_mut() {
-        let Some(fields) = object.as_object() else {
+        let Some(fields) = object.as_object_mut() else {
             continue;
         };
         if fields.get("kind").and_then(Value::as_str) != Some("text") {
@@ -424,12 +424,14 @@ pub(crate) fn resolve_preview_text_objects<'a>(
             continue;
         }
         let Some(replacement) = outline_text_object(fields, assets)? else {
+            let matrix =
+                fields.remove("matrix").unwrap_or_else(|| json!([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]));
             *object = json!({
                 "kind": "mesh",
                 "component": "Text3D",
                 "geometry": "box",
                 "args": [0.001, 0.001, 0.001],
-                "matrix": fields.get("matrix").cloned().unwrap_or_else(|| json!([1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1])),
+                "matrix": matrix,
                 "castShadow": false,
                 "receiveShadow": false,
                 "material": { "opacity": 0 }
@@ -447,7 +449,7 @@ pub(crate) fn resolve_preview_text_objects<'a>(
     }
 }
 
-fn outline_text_object(fields: &Map<String, Value>, assets: &SceneAssets) -> Result<Option<Value>, String> {
+fn outline_text_object(fields: &mut Map<String, Value>, assets: &SceneAssets) -> Result<Option<Value>, String> {
     let text = fields.get("text").and_then(Value::as_str).ok_or_else(|| "Text3D: text must be a string".to_owned())?;
     let weight = match fields.get("fontWeight") {
         None | Some(Value::Null) => DEFAULT_FONT_WEIGHT,
@@ -503,15 +505,15 @@ fn outline_text_object(fields: &Map<String, Value>, assets: &SceneAssets) -> Res
     out.insert("component".to_owned(), json!("Text3D"));
     out.insert("outline".to_owned(), json!(outline));
     out.insert("depth".to_owned(), json!(depth));
-    out.insert("bevelSize".to_owned(), fields.get("bevelSize").cloned().unwrap_or(Value::Null));
-    out.insert("bevelSegments".to_owned(), fields.get("bevelSegments").cloned().unwrap_or(Value::Null));
+    out.insert("bevelSize".to_owned(), fields.remove("bevelSize").unwrap_or(Value::Null));
+    out.insert("bevelSegments".to_owned(), fields.remove("bevelSegments").unwrap_or(Value::Null));
     out.insert(
         "matrix".to_owned(),
-        fields.get("matrix").cloned().unwrap_or_else(|| json!([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1])),
+        fields.remove("matrix").unwrap_or_else(|| json!([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1])),
     );
-    out.insert("material".to_owned(), fields.get("material").cloned().unwrap_or(Value::Null));
-    out.insert("castShadow".to_owned(), fields.get("castShadow").cloned().unwrap_or(Value::Bool(true)));
-    out.insert("receiveShadow".to_owned(), fields.get("receiveShadow").cloned().unwrap_or(Value::Bool(true)));
+    out.insert("material".to_owned(), fields.remove("material").unwrap_or(Value::Null));
+    out.insert("castShadow".to_owned(), fields.remove("castShadow").unwrap_or(Value::Bool(true)));
+    out.insert("receiveShadow".to_owned(), fields.remove("receiveShadow").unwrap_or(Value::Bool(true)));
     Ok(Some(Value::Object(out)))
 }
 

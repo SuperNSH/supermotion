@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
@@ -219,7 +220,8 @@ impl ModelAsset {
         if !time_seconds.is_finite() {
             return Err(Error::new(format!("a model animation time must be finite, not {time_seconds}")));
         }
-        let mut pose: Vec<Pose> = self.nodes.iter().map(|node| node.rest.clone()).collect();
+        let mut trs: Vec<Trs> = self.nodes.iter().map(|node| node.rest.trs).collect();
+        let mut node_weights: Vec<Option<Vec<f32>>> = vec![None; self.nodes.len()];
         if let Some(selector) = selector {
             let clip = self.clip(selector)?;
             let time = if looping && clip.duration > 0.0 {
@@ -228,27 +230,34 @@ impl ModelAsset {
                 time_seconds.clamp(0.0, clip.duration)
             };
             for channel in &clip.channels {
-                channel.sample(time, &mut pose[channel.node]);
+                channel.sample(
+                    time,
+                    &mut trs[channel.node],
+                    &mut node_weights[channel.node],
+                    &self.nodes[channel.node].rest.weights,
+                );
             }
         }
         let mut world = vec![Mat4::ZERO; self.nodes.len()];
         for &node in &self.order {
-            world[node] =
-                self.nodes[node].parent.map_or(Mat4::IDENTITY, |parent| world[parent]) * pose[node].trs.matrix();
+            world[node] = self.nodes[node].parent.map_or(Mat4::IDENTITY, |parent| world[parent]) * trs[node].matrix();
         }
         let mut parts = Vec::with_capacity(self.parts.len());
         for part in &self.parts {
             let matrix = world[part.node];
-            let weights = &pose[part.node].weights;
-            let mesh = match &part.morph {
-                Some(morph) if active(weights) => Arc::new(morph.apply(&part.mesh, weights)),
-                _ => part.mesh.clone(),
+            let weights = node_weights[part.node].as_deref().unwrap_or(&self.nodes[part.node].rest.weights);
+            let morphed = match &part.morph {
+                Some(morph) if active(weights) => Some(morph.apply(&part.mesh, weights)),
+                _ => None,
             };
-            let mesh = match &part.skin {
-                None => mesh,
-                // why: glTF ignores a skinned mesh node's transform, so the joints are brought back into its space
-                // here and the renderer applies that transform again on top
-                Some(skin) => Arc::new(skin_mesh(&mesh, skin, &self.skins[skin.skeleton], &world, matrix)),
+            let mesh = match (&part.skin, morphed) {
+                (None, Some(morphed)) => Arc::new(morphed),
+                (None, None) => part.mesh.clone(),
+                (Some(skin), Some(mut morphed)) => {
+                    skin_mesh_into(&mut morphed, skin, &self.skins[skin.skeleton], &world, matrix);
+                    Arc::new(morphed)
+                }
+                (Some(skin), None) => Arc::new(skin_mesh(&part.mesh, skin, &self.skins[skin.skeleton], &world, matrix)),
             };
             parts.push(ModelPart { mesh, material: part.material.clone(), matrix });
         }
@@ -280,7 +289,7 @@ impl ModelAsset {
 }
 
 impl Channel {
-    fn sample(&self, time: f32, pose: &mut Pose) {
+    fn sample(&self, time: f32, trs: &mut Trs, weights: &mut Option<Vec<f32>>, rest_weights: &[f32]) {
         let next = self.times.partition_point(|&key| key <= time);
         let (left, right, t) = match next {
             0 => (0, 0, 0.0),
@@ -292,13 +301,13 @@ impl Channel {
         };
         match &self.keys {
             Keys::Translation { step, values } => {
-                pose.trs.translation = blend(*step, values[left], values[right], t);
+                trs.translation = blend(*step, values[left], values[right], t);
             }
             Keys::Rotation { step, values } => {
-                pose.trs.rotation = if *step { values[left] } else { values[left].slerp(values[right], t) };
+                trs.rotation = if *step { values[left] } else { values[left].slerp(values[right], t) };
             }
             Keys::Scale { step, values } => {
-                pose.trs.scale = blend(*step, values[left], values[right], t);
+                trs.scale = blend(*step, values[left], values[right], t);
             }
             Keys::Spline { property, values } => {
                 let span = self.times[right] - self.times[left];
@@ -308,26 +317,27 @@ impl Channel {
                     + h01 * values[3 * right + 1]
                     + h11 * (span * values[3 * right]);
                 match property {
-                    Property::Translation => pose.trs.translation = value,
+                    Property::Translation => trs.translation = value,
                     Property::Rotation => {
-                        // why: cubic spline rotations store x, y and z only; w is the positive remainder
-                        pose.trs.rotation =
+                        trs.rotation =
                             Quat::from_xyzw(value.x, value.y, value.z, (1.0 - value.dot(value)).max(0.0).sqrt());
                     }
-                    Property::Scale => pose.trs.scale = value,
+                    Property::Scale => trs.scale = value,
                 }
             }
             Keys::Weights { step, values } => {
-                for (weight, (from, to)) in pose.weights.iter_mut().zip(values[left].iter().zip(&values[right])) {
+                let weights = weights.get_or_insert_with(|| rest_weights.to_vec());
+                for (weight, (from, to)) in weights.iter_mut().zip(values[left].iter().zip(&values[right])) {
                     *weight = if *step { *from } else { from + (to - from) * t };
                 }
             }
             Keys::WeightSpline { values } => {
+                let weights = weights.get_or_insert_with(|| rest_weights.to_vec());
                 let [_, from, out_from] = &values[left];
                 let [in_to, to, _] = &values[right];
                 let span = self.times[right] - self.times[left];
                 let [h00, h10, h01, h11] = hermite(t);
-                for (index, weight) in pose.weights.iter_mut().enumerate() {
+                for (index, weight) in weights.iter_mut().enumerate() {
                     *weight = h00 * from[index]
                         + h10 * (span * out_from[index])
                         + h01 * to[index]
@@ -348,14 +358,44 @@ fn hermite(t: f32) -> [f32; 4] {
     [2.0 * t3 - 3.0 * t2 + 1.0, t3 - 2.0 * t2 + t, -2.0 * t3 + 3.0 * t2, t3 - t2]
 }
 
-fn skin_mesh(source: &Mesh, skin: &SkinWeights, skeleton: &Skeleton, world: &[Mat4], mesh_world: Mat4) -> Mesh {
+fn skin_joint_matrices(skeleton: &Skeleton, world: &[Mat4], mesh_world: Mat4) -> Vec<Mat4> {
     let inverse_mesh = mesh_world.inverse();
-    let joints: Vec<Mat4> = skeleton
+    skeleton
         .joints
         .iter()
         .zip(&skeleton.inverse_bind)
         .map(|(&joint, bind)| inverse_mesh * world[joint] * bind)
-        .collect();
+        .collect()
+}
+
+fn skin_matrix(joints: &[Mat4], indices: [u16; 4], weights: Vec4) -> Mat4 {
+    let mut matrix = Mat4::ZERO;
+    if weights.x != 0.0 {
+        matrix += joints[indices[0] as usize] * weights.x;
+    }
+    if weights.y != 0.0 {
+        matrix += joints[indices[1] as usize] * weights.y;
+    }
+    if weights.z != 0.0 {
+        matrix += joints[indices[2] as usize] * weights.z;
+    }
+    if weights.w != 0.0 {
+        matrix += joints[indices[3] as usize] * weights.w;
+    }
+    matrix
+}
+
+fn skin_mesh_into(mesh: &mut Mesh, skin: &SkinWeights, skeleton: &Skeleton, world: &[Mat4], mesh_world: Mat4) {
+    let joints = skin_joint_matrices(skeleton, world, mesh_world);
+    for (vertex, (position, normal)) in mesh.positions.iter_mut().zip(&mut mesh.normals).enumerate() {
+        let matrix = skin_matrix(&joints, skin.joints[vertex], skin.weights[vertex]);
+        *position = matrix.transform_point3(*position);
+        *normal = (Mat3::from_mat4(matrix) * *normal).normalize_or(Vec3::Y);
+    }
+}
+
+fn skin_mesh(source: &Mesh, skin: &SkinWeights, skeleton: &Skeleton, world: &[Mat4], mesh_world: Mat4) -> Mesh {
+    let joints = skin_joint_matrices(skeleton, world, mesh_world);
     let mut skinned = Mesh {
         positions: Vec::with_capacity(source.positions.len()),
         normals: Vec::with_capacity(source.normals.len()),
@@ -364,9 +404,7 @@ fn skin_mesh(source: &Mesh, skin: &SkinWeights, skeleton: &Skeleton, world: &[Ma
         indices: source.indices.clone(),
     };
     for (vertex, (&position, &normal)) in source.positions.iter().zip(&source.normals).enumerate() {
-        let [a, b, c, d] = skin.joints[vertex].map(|joint| joints[joint as usize]);
-        let weights = skin.weights[vertex];
-        let matrix = a * weights.x + b * weights.y + c * weights.z + d * weights.w;
+        let matrix = skin_matrix(&joints, skin.joints[vertex], skin.weights[vertex]);
         skinned.positions.push(matrix.transform_point3(position));
         skinned.normals.push((Mat3::from_mat4(matrix) * normal).normalize_or(Vec3::Y));
     }
@@ -630,7 +668,11 @@ fn map_wrap(mode: gltf::texture::WrappingMode) -> TextureWrap {
     }
 }
 
-fn read_image_bytes(image: &gltf::Image<'_>, buffers: &[gltf::buffer::Data], base: Option<&Path>) -> Result<Vec<u8>> {
+fn read_image_bytes<'a>(
+    image: &gltf::Image<'_>,
+    buffers: &'a [gltf::buffer::Data],
+    base: Option<&Path>,
+) -> Result<Cow<'a, [u8]>> {
     match image.source() {
         gltf::image::Source::View { view, .. } => {
             let buffer = buffers
@@ -642,18 +684,19 @@ fn read_image_bytes(image: &gltf::Image<'_>, buffers: &[gltf::buffer::Data], bas
             buffer
                 .0
                 .get(start..end)
-                .map(<[u8]>::to_vec)
+                .map(Cow::Borrowed)
                 .ok_or_else(|| Error::new("a model image buffer view extends past its buffer"))
         }
         gltf::image::Source::Uri { uri, .. } => {
             if uri.starts_with("data:") {
-                return decode_data_uri(uri);
+                return decode_data_uri(uri).map(Cow::Owned);
             }
             let dir = base.ok_or_else(|| {
                 Error::new(format!("a model references external texture \"{uri}\" without a base directory"))
             })?;
             let resolved = resolve_uri_path(dir, uri)?;
             std::fs::read(&resolved)
+                .map(Cow::Owned)
                 .map_err(|error| Error::new(format!("reading model texture {}: {error}", resolved.display())))
         }
     }
@@ -679,9 +722,13 @@ pub(crate) fn decode_data_uri(uri: &str) -> Result<Vec<u8>> {
     let rest = uri.strip_prefix("data:").ok_or_else(|| Error::new("expected a data: URI"))?;
     let (meta, payload) = rest.split_once(',').ok_or_else(|| Error::new("a data: URI has no comma"))?;
     if meta.split(';').any(|part| part.eq_ignore_ascii_case("base64")) {
-        let compact: String = payload.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+        let compact: Cow<'_, [u8]> = if payload.bytes().any(|b| b.is_ascii_whitespace()) {
+            Cow::Owned(payload.bytes().filter(|b| !b.is_ascii_whitespace()).collect())
+        } else {
+            Cow::Borrowed(payload.as_bytes())
+        };
         base64::engine::general_purpose::STANDARD
-            .decode(compact.as_bytes())
+            .decode(compact.as_ref())
             .map_err(|error| Error::new(format!("a data: URI has invalid base64: {error}")))
     } else {
         percent_decode(payload.as_bytes())
@@ -1271,7 +1318,14 @@ fn flat_shaded(source: &Mesh) -> Result<Mesh> {
     if !source.indices.len().is_multiple_of(3) {
         return Err(Error::new("a model primitive has an index count that is not a multiple of three"));
     }
-    let mut mesh = Mesh::default();
+    let count = source.indices.len();
+    let mut mesh = Mesh {
+        positions: Vec::with_capacity(count),
+        normals: Vec::with_capacity(count),
+        uvs: if source.uvs.is_empty() { Vec::new() } else { Vec::with_capacity(count) },
+        colors: if source.colors.is_empty() { Vec::new() } else { Vec::with_capacity(count) },
+        indices: Vec::with_capacity(count),
+    };
     for tri in source.indices.as_chunks::<3>().0 {
         let corners = [tri[0] as usize, tri[1] as usize, tri[2] as usize];
         let normal = face_normal(corners.map(|corner| source.positions[corner]));

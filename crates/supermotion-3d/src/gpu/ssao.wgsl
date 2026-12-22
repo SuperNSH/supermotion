@@ -89,8 +89,9 @@ fn normalize_or(value: vec3f, fallback: vec3f) -> vec3f {
 
 @fragment
 fn fs_ssao(@builtin(position) position: vec4f) -> @location(0) vec4f {
-    let px = i32(position.x);
-    let py = i32(position.y);
+    let factor = i32(max(params.size.z, 1u));
+    let px = i32(position.x) * factor;
+    let py = i32(position.y) * factor;
     let w = i32(params.size.x);
     let h = i32(params.size.y);
     let dc = load_depth(px, py);
@@ -99,7 +100,7 @@ fn fs_ssao(@builtin(position) position: vec4f) -> @location(0) vec4f {
     }
     let p = view_pos(px, py, dc);
 
-    let valid_l = px > 0;
+    let valid_l = px >= 1;
     let valid_r = px + 1 < w;
     let dl = select(1.0, load_depth(px - 1, py), valid_l);
     let dr = select(1.0, load_depth(px + 1, py), valid_r);
@@ -118,7 +119,7 @@ fn fs_ssao(@builtin(position) position: vec4f) -> @location(0) vec4f {
         dp_dx = p - view_pos(px - 1, py, dl);
     }
 
-    let valid_u = py > 0;
+    let valid_u = py >= 1;
     let valid_d = py + 1 < h;
     let du = select(1.0, load_depth(px, py - 1), valid_u);
     let dd = select(1.0, load_depth(px, py + 1), valid_d);
@@ -178,12 +179,34 @@ fn fs_ssao(@builtin(position) position: vec4f) -> @location(0) vec4f {
     return vec4f(clamp(occlusion / 16.0, 0.0, 1.0), 0.0, 0.0, 1.0);
 }
 
+fn sample_occ(nx: i32, ny: i32, factor: i32, max_occ: vec2i) -> f32 {
+    if factor <= 1 {
+        return textureLoad(occ_tex, clamp(vec2i(nx, ny), vec2i(0), max_occ), 0).x;
+    }
+    let f = f32(factor);
+    let fx = f32(nx) / f;
+    let fy = f32(ny) / f;
+    let x0 = i32(floor(fx));
+    let y0 = i32(floor(fy));
+    let tx = fx - floor(fx);
+    let ty = fy - floor(fy);
+    let p00 = clamp(vec2i(x0, y0), vec2i(0), max_occ);
+    let p10 = clamp(vec2i(x0 + 1, y0), vec2i(0), max_occ);
+    let p01 = clamp(vec2i(x0, y0 + 1), vec2i(0), max_occ);
+    let p11 = clamp(vec2i(x0 + 1, y0 + 1), vec2i(0), max_occ);
+    let top = mix(textureLoad(occ_tex, p00, 0).x, textureLoad(occ_tex, p10, 0).x, tx);
+    let bot = mix(textureLoad(occ_tex, p01, 0).x, textureLoad(occ_tex, p11, 0).x, tx);
+    return mix(top, bot, ty);
+}
+
 @fragment
 fn fs_ssao_blur(@builtin(position) position: vec4f) -> @location(0) vec4f {
     let px = i32(position.x);
     let py = i32(position.y);
     let w = i32(params.size.x);
     let h = i32(params.size.y);
+    let factor = i32(max(params.size.z, 1u));
+    let max_occ = vec2i(textureDimensions(occ_tex)) - vec2i(1);
     let dc = load_depth(px, py);
     if dc >= 1.0 {
         return vec4f(1.0);
@@ -201,7 +224,7 @@ fn fs_ssao_blur(@builtin(position) position: vec4f) -> @location(0) vec4f {
                 let vzn = view_z(dn);
                 let diff = abs(vzc - vzn) * inv_scale;
                 let weight = exp(-2.0 * diff * diff);
-                sum += textureLoad(occ_tex, vec2i(nx, ny), 0).x * weight;
+                sum += sample_occ(nx, ny, factor, max_occ) * weight;
                 wsum += weight;
             }
         }

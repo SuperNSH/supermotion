@@ -32,22 +32,47 @@ export type Geometry =
 
 export type SvgEmbed3D = string | { scene: Scene3DDesc | string; width: number; height: number };
 
+export type TextureWrap3D = "repeat" | "clamp" | "mirror";
+export type TextureFilter3D = "linear" | "nearest";
+export type AlphaMode3D = "auto" | "opaque" | "mask" | "blend";
+
 export type TextureSource3D =
   | string
-  | { src: string; repeat?: Vec2; offset?: Vec2; rotation?: number }
-  | { svg: string; width: number; height: number; embeds?: Record<string, SvgEmbed3D>; repeat?: Vec2; offset?: Vec2; rotation?: number }
-  | { scene: Scene3DDesc | string; width: number; height: number; repeat?: Vec2; offset?: Vec2; rotation?: number };
+  | { src: string; repeat?: Vec2; offset?: Vec2; rotation?: number; wrap?: TextureWrap3D; filter?: TextureFilter3D }
+  | {
+      svg: string;
+      width: number;
+      height: number;
+      embeds?: Record<string, SvgEmbed3D>;
+      repeat?: Vec2;
+      offset?: Vec2;
+      rotation?: number;
+      wrap?: TextureWrap3D;
+      filter?: TextureFilter3D;
+    }
+  | {
+      scene: Scene3DDesc | string;
+      width: number;
+      height: number;
+      repeat?: Vec2;
+      offset?: Vec2;
+      rotation?: number;
+      wrap?: TextureWrap3D;
+      filter?: TextureFilter3D;
+    };
 
 export type ShaderUniformValue3D = number | Vec2 | Vec3 | [number, number, number, number] | string;
 
 export type ShaderMaterial3D = {
   wgsl: string;
+  vertexWgsl?: string;
   time?: number;
   uniforms?: Record<string, ShaderUniformValue3D> | ShaderUniformValue3D[];
   transparent?: boolean;
 };
 
 export type ShaderMaterialOptions3D = {
+  vertexWgsl?: string;
   time?: number;
   uniforms?: Record<string, ShaderUniformValue3D> | ShaderUniformValue3D[];
   transparent?: boolean;
@@ -62,7 +87,7 @@ export type ShaderMaterialOptions3D = {
 };
 
 export type Material3D = {
-  color?: string;
+  color?: ColorInput3D;
   metalness?: number;
   roughness?: number;
   clearcoat?: number;
@@ -81,8 +106,10 @@ export type Material3D = {
   iridescence?: number;
   iridescenceIor?: number;
   iridescenceThickness?: number;
-  emissive?: string;
+  emissive?: ColorInput3D;
   opacity?: number;
+  alphaMode?: AlphaMode3D;
+  alphaCutoff?: number;
   wireframe?: boolean;
   flatShading?: boolean;
   doubleSided?: boolean;
@@ -120,12 +147,31 @@ export type LightDesc3D = {
   shadowSoftness?: number;
   shadowStrength?: number;
   shadowRadius?: number;
+  shadowBias?: number;
   shadowBounds?: number;
+  penumbra?: number;
+  distance?: number;
   castShadow?: boolean;
 };
 
 export type ObjectDesc3D = ShadowFlags3D & {
-  kind: "mesh" | "model" | "custom" | "lathe" | "ring" | "polygon" | "tube" | "extrude" | "line" | "points" | "sprite" | "reflector" | "edges" | "text";
+  kind:
+    | "mesh"
+    | "model"
+    | "custom"
+    | "lathe"
+    | "ring"
+    | "polygon"
+    | "tube"
+    | "extrude"
+    | "surface"
+    | "line"
+    | "lineSegments"
+    | "points"
+    | "sprite"
+    | "reflector"
+    | "edges"
+    | "text";
   component?: string;
   geometry?: Geometry;
   args?: number[];
@@ -133,6 +179,8 @@ export type ObjectDesc3D = ShadowFlags3D & {
   animation?: string | number;
   animationTime?: number;
   animationLoop?: boolean;
+  materialOverrides?: Record<string, Material3D>;
+  nodeOverrides?: Record<string, number[]>;
   points?: Vec2[] | Vec3[];
   path?: Vec3[];
   contours?: Vec2[][];
@@ -142,7 +190,7 @@ export type ObjectDesc3D = ShadowFlags3D & {
   uvs?: Vec2[];
   colors?: ColorInput3D[];
   sizes?: number[];
-  segments?: number;
+  segments?: number | [Vec3, Vec3][];
   phiStart?: number;
   phiLength?: number;
   innerRadius?: number;
@@ -234,6 +282,8 @@ export type PostFx3D = {
   grainSeed?: number;
   lut?: string | null;
   lutIntensity?: number;
+  halation?: number;
+  halationThreshold?: number;
 };
 
 export type ShadowFlags3D = { castShadow?: boolean; receiveShadow?: boolean };
@@ -242,18 +292,18 @@ export type Scene3DProps = {
   width: number;
   height: number;
   camera: Value<Camera3D>;
-  background?: ColorInput3D | "environment" | null;
+  background?: Value<ColorInput3D | "environment" | null>;
   environment?: Environment3D;
-  envIntensity?: number;
+  envIntensity?: Value<number>;
   envRotation?: Value<number>;
   backgroundRotation?: Value<number>;
   backgroundBlurriness?: Value<number>;
   shadows?: boolean;
   antialias?: 1 | 2 | 4;
   toneMapping?: ToneMapping3D;
-  exposure?: number;
-  fog?: Fog3D | null;
-  bloom?: Bloom3D;
+  exposure?: Value<number>;
+  fog?: Value<Fog3D | null>;
+  bloom?: Value<Bloom3D | null>;
   ssao?: Value<Ssao3D | boolean | null>;
   dof?: Value<Dof3D | null>;
   post?: Value<PostFx3D | null>;
@@ -268,6 +318,8 @@ export type MeshProps = ShadowFlags3D & {
   animation?: string | number;
   animationTime?: Value<number>;
   animationLoop?: boolean;
+  materialOverrides?: Record<string, Material3D>;
+  nodeOverrides?: Record<string, number[]>;
   colors?: ColorInput3D[];
   instances?: Value<Instances3D>;
   position?: Vec3Input;
@@ -362,13 +414,17 @@ export type LightProps = {
   position?: Vec3Input;
   target?: Vec3Input;
   angle?: number;
+  cone?: number;
   width?: Value<number>;
   height?: Value<number>;
   shadowMapSize?: number;
   shadowSoftness?: number;
   shadowStrength?: number;
   shadowRadius?: number;
+  shadowBias?: number;
   shadowBounds?: number;
+  penumbra?: number;
+  distance?: number;
   castShadow?: boolean;
 };
 
@@ -391,6 +447,24 @@ export type Line3DProps = {
   position?: Vec3Input;
   rotation?: Vec3Input;
   scale?: Scale3D;
+};
+
+export type LineSegments3DProps = {
+  segments: Value<[Vec3, Vec3][]>;
+  width?: number;
+  color?: string;
+  position?: Vec3Input;
+  rotation?: Vec3Input;
+  scale?: Scale3D;
+};
+
+export type ContactShadows3DProps = {
+  size?: number | Vec2;
+  position?: Vec3Input;
+  rotation?: Vec3Input;
+  opacity?: number;
+  color?: string;
+  blur?: number;
 };
 
 export type GridHelper3DProps = {
@@ -736,6 +810,28 @@ function animationJson(
   return `,"animation":${clip},"animationTime":${finite(component, "animationTime", time)}${loop === undefined ? "" : `,"animationLoop":${loop}`}`;
 }
 
+const TEXTURE_WRAPS: readonly TextureWrap3D[] = ["repeat", "clamp", "mirror"];
+const TEXTURE_FILTERS: readonly TextureFilter3D[] = ["linear", "nearest"];
+const ALPHA_MODES: readonly AlphaMode3D[] = ["auto", "opaque", "mask", "blend"];
+
+function instancesJsonString(component: string, instances: Instances3D | null | undefined): string {
+  if (instances === undefined || instances === null) return "null";
+  if (!Array.isArray(instances.matrices)) {
+    throw new Error(`${component}: instances.matrices must be an array of 16-number matrices`);
+  }
+  const mats: string[] = new Array(instances.matrices.length);
+  for (let i = 0; i < instances.matrices.length; i++) {
+    const m = instances.matrices[i];
+    if (!Array.isArray(m) || m.length !== 16) {
+      throw new Error(`${component}: each instance matrix must have 16 numbers`);
+    }
+    for (let j = 0; j < 16; j++) finite(component, "instances.matrices", m[j]);
+    mats[i] = formatMatrix(m);
+  }
+  const colors = colorListJson(component, "instances.colors", instances.colors);
+  return colors === null ? `{"matrices":[${mats.join(",")}]}` : `{"matrices":[${mats.join(",")}],"colors":${JSON.stringify(colors)}}`;
+}
+
 function instancesJson(component: string, instances: Instances3D | null | undefined): Record<string, unknown> | null {
   if (instances === undefined || instances === null) return null;
   if (!Array.isArray(instances.matrices)) {
@@ -749,6 +845,26 @@ function instancesJson(component: string, instances: Instances3D | null | undefi
   });
   const colors = colorListJson(component, "instances.colors", instances.colors);
   return colors === null ? { matrices } : { matrices, colors };
+}
+
+function textureSamplerProps(
+  component: string,
+  prop: string,
+  source: { wrap?: TextureWrap3D; filter?: TextureFilter3D },
+  out: Record<string, unknown>,
+): void {
+  if (source.wrap !== undefined && source.wrap !== null) {
+    if (!TEXTURE_WRAPS.includes(source.wrap)) {
+      throw new Error(`${component}: ${prop} wrap must be one of ${TEXTURE_WRAPS.join(", ")}, got ${String(source.wrap)}`);
+    }
+    out.wrap = source.wrap;
+  }
+  if (source.filter !== undefined && source.filter !== null) {
+    if (!TEXTURE_FILTERS.includes(source.filter)) {
+      throw new Error(`${component}: ${prop} filter must be one of ${TEXTURE_FILTERS.join(", ")}, got ${String(source.filter)}`);
+    }
+    out.filter = source.filter;
+  }
 }
 
 function textureSourceJson(component: string, prop: string, source: TextureSource3D | null | undefined): unknown {
@@ -765,6 +881,7 @@ function textureSourceJson(component: string, prop: string, source: TextureSourc
     if (repeat !== undefined) out.repeat = repeat;
     if (offset !== undefined) out.offset = offset;
     if (rotation !== undefined) out.rotation = rotation;
+    textureSamplerProps(component, prop, source, out);
     return out;
   }
   if ("svg" in source) {
@@ -789,6 +906,7 @@ function textureSourceJson(component: string, prop: string, source: TextureSourc
     if (repeat !== undefined) out.repeat = repeat;
     if (offset !== undefined) out.offset = offset;
     if (rotation !== undefined) out.rotation = rotation;
+    textureSamplerProps(component, prop, source, out);
     return out;
   }
   if ("scene" in source) {
@@ -802,6 +920,7 @@ function textureSourceJson(component: string, prop: string, source: TextureSourc
     if (repeat !== undefined) out.repeat = repeat;
     if (offset !== undefined) out.offset = offset;
     if (rotation !== undefined) out.rotation = rotation;
+    textureSamplerProps(component, prop, source, out);
     return out;
   }
   throw new Error(`${component}: ${prop} must be a string or { src | svg | scene } object`);
@@ -874,12 +993,31 @@ function normalizeSceneDesc(desc: Scene3DDesc): Record<string, unknown> {
       if (radius < 0) throw new Error(`Light: shadowRadius must be 0 or above, got ${radius}`);
       out.shadowRadius = radius;
     }
+    if (l.shadowBias !== undefined) {
+      const bias = finite("Light", "shadowBias", l.shadowBias);
+      if (bias < 0) throw new Error(`Light: shadowBias must be 0 or above, got ${bias}`);
+      out.shadowBias = bias;
+    }
     if (l.shadowBounds !== undefined) out.shadowBounds = finite("Light", "shadowBounds", l.shadowBounds);
+    if (l.penumbra !== undefined) out.penumbra = unit("Light", "penumbra", l.penumbra);
+    if (l.distance !== undefined) out.distance = positive("Light", "distance", l.distance);
     if (l.castShadow !== undefined) out.castShadow = boolean("Light", "castShadow", l.castShadow);
     return out;
   });
   const objects = (desc.objects ?? []).map((obj) => {
-    const label = obj.component ?? (obj.kind === "points" ? "Points3D" : obj.kind === "sprite" ? "Sprite3D" : obj.kind === "reflector" ? "Reflector3D" : obj.kind === "edges" ? "Edges3D" : "Mesh");
+    const label =
+      obj.component ??
+      (obj.kind === "points"
+        ? "Points3D"
+        : obj.kind === "sprite"
+          ? "Sprite3D"
+          : obj.kind === "reflector"
+            ? "Reflector3D"
+            : obj.kind === "edges"
+              ? "Edges3D"
+              : obj.kind === "lineSegments"
+                ? "LineSegments3D"
+                : "Mesh");
     const spriteRotation = obj.kind === "sprite" && typeof obj.rotation === "number";
     const mat =
       obj.matrix !== undefined
@@ -901,6 +1039,14 @@ function normalizeSceneDesc(desc: Scene3DDesc): Record<string, unknown> {
     if (obj.animation !== undefined) out.animation = obj.animation;
     if (obj.animationTime !== undefined) out.animationTime = finite(label, "animationTime", obj.animationTime);
     if (obj.animationLoop !== undefined) out.animationLoop = Boolean(obj.animationLoop);
+    if (obj.materialOverrides !== undefined) {
+      const overrides = materialOverridesJson(label, obj.materialOverrides);
+      if (overrides !== null) out.materialOverrides = overrides;
+    }
+    if (obj.nodeOverrides !== undefined) {
+      const overrides = nodeOverridesJson(label, obj.nodeOverrides);
+      if (overrides !== null) out.nodeOverrides = overrides;
+    }
     if (obj.points !== undefined) {
       out.points =
         obj.kind === "line" && Array.isArray(obj.points) && Array.isArray(obj.points[0])
@@ -926,7 +1072,12 @@ function normalizeSceneDesc(desc: Scene3DDesc): Record<string, unknown> {
         return value;
       });
     }
-    if (obj.segments !== undefined) out.segments = integer(label, "segments", obj.segments);
+    if (obj.segments !== undefined) {
+      out.segments =
+        obj.kind === "lineSegments" && Array.isArray(obj.segments)
+          ? flattenSegments(label, obj.segments)
+          : integer(label, "segments", obj.segments as number);
+    }
     if (obj.phiStart !== undefined) out.phiStart = finite(label, "phiStart", obj.phiStart);
     if (obj.phiLength !== undefined) out.phiLength = positive(label, "phiLength", obj.phiLength);
     if (obj.innerRadius !== undefined) out.innerRadius = finite(label, "innerRadius", obj.innerRadius);
@@ -1058,7 +1209,66 @@ function shaderJson(component: string, shader: ShaderMaterial3D | null | undefin
       throw new Error(`${component}: material shader uniforms must be an object or array`);
     }
   }
-  return { wgsl: shader.wgsl, time, transparent, uniforms };
+  const out: Record<string, unknown> = { wgsl: shader.wgsl, time, transparent, uniforms };
+  if (shader.vertexWgsl !== undefined) {
+    if (typeof shader.vertexWgsl !== "string" || shader.vertexWgsl.trim().length === 0) {
+      throw new Error(`${component}: material shader vertexWgsl must be a non-empty string`);
+    }
+    out.vertexWgsl = shader.vertexWgsl;
+  }
+  return out;
+}
+
+function flattenSegments(component: string, segments: [Vec3, Vec3][]): number[] {
+  if (!Array.isArray(segments)) {
+    throw new Error(`${component}: segments must be an array of [start, end] pairs`);
+  }
+  const out: number[] = [];
+  for (let i = 0; i < segments.length; i++) {
+    const pair = segments[i];
+    if (!Array.isArray(pair) || pair.length !== 2) {
+      throw new Error(`${component}: each segment must be [start, end]`);
+    }
+    const a = vec3(component, "segment start", pair[0]);
+    const b = vec3(component, "segment end", pair[1]);
+    out.push(a[0], a[1], a[2], b[0], b[1], b[2]);
+  }
+  return out;
+}
+
+function materialOverridesJson(
+  component: string,
+  overrides: Record<string, Material3D> | null | undefined,
+): Record<string, unknown> | null {
+  if (overrides === undefined || overrides === null) return null;
+  if (typeof overrides !== "object" || Array.isArray(overrides)) {
+    throw new Error(`${component}: materialOverrides must be an object mapping part names to materials`);
+  }
+  const out: Record<string, unknown> = {};
+  for (const key of Object.keys(overrides).sort()) {
+    const mat = materialJson(component, overrides[key]);
+    if (mat !== null) out[key] = mat;
+  }
+  return out;
+}
+
+function nodeOverridesJson(
+  component: string,
+  overrides: Record<string, number[]> | null | undefined,
+): Record<string, number[]> | null {
+  if (overrides === undefined || overrides === null) return null;
+  if (typeof overrides !== "object" || Array.isArray(overrides)) {
+    throw new Error(`${component}: nodeOverrides must be an object mapping node names to 16-number matrices`);
+  }
+  const out: Record<string, number[]> = {};
+  for (const key of Object.keys(overrides).sort()) {
+    const m = overrides[key];
+    if (!Array.isArray(m) || m.length !== 16) {
+      throw new Error(`${component}: nodeOverrides["${key}"] must be a 16-number matrix`);
+    }
+    out[key] = m.map((v) => finite(component, `nodeOverrides["${key}"]`, v));
+  }
+  return out;
 }
 
 function materialJson(component: string, material: Material3D | null | undefined): Record<string, unknown> | null {
@@ -1070,6 +1280,19 @@ function materialJson(component: string, material: Material3D | null | undefined
     material.attenuationColor === undefined || material.attenuationColor === null
       ? null
       : colorInputJson(component, material.attenuationColor as ColorInput3D).slice(0, 3);
+  const alphaMode =
+    material.alphaMode === undefined || material.alphaMode === null
+      ? null
+      : (() => {
+          if (!ALPHA_MODES.includes(material.alphaMode)) {
+            throw new Error(`${component}: material alphaMode must be one of ${ALPHA_MODES.join(", ")}, got ${String(material.alphaMode)}`);
+          }
+          return material.alphaMode;
+        })();
+  const alphaCutoff =
+    material.alphaCutoff === undefined || material.alphaCutoff === null
+      ? null
+      : unit(component, "material alphaCutoff", material.alphaCutoff);
   return {
     color,
     metalness: optionalFinite(component, "material metalness", material.metalness),
@@ -1093,6 +1316,8 @@ function materialJson(component: string, material: Material3D | null | undefined
     iridescenceThickness: optionalFinite(component, "material iridescenceThickness", material.iridescenceThickness),
     emissive: emissive === null ? null : emissive.slice(0, 3),
     opacity: optionalFinite(component, "material opacity", material.opacity),
+    alphaMode,
+    alphaCutoff,
     wireframe: material.wireframe ?? false,
     flatShading: material.flatShading ?? false,
     doubleSided: material.doubleSided ?? false,
@@ -1216,7 +1441,13 @@ function postJson(component: string, post: PostFx3D | null | undefined): Record<
           }
           return intensity;
         })();
-  return {
+  const halation =
+    post.halation === undefined || post.halation === null ? undefined : unit(component, "post halation", post.halation);
+  const halationThreshold =
+    post.halationThreshold === undefined || post.halationThreshold === null
+      ? undefined
+      : unit(component, "post halationThreshold", post.halationThreshold);
+  const out: Record<string, unknown> = {
     vignette: optionalFinite(component, "post vignette", post.vignette),
     chromaticAberration: optionalFinite(component, "post chromaticAberration", post.chromaticAberration),
     saturation: optionalFinite(component, "post saturation", post.saturation),
@@ -1226,6 +1457,9 @@ function postJson(component: string, post: PostFx3D | null | undefined): Record<
     lut,
     lutIntensity,
   };
+  if (halation !== undefined) out.halation = halation;
+  if (halationThreshold !== undefined) out.halationThreshold = halationThreshold;
+  return out;
 }
 
 function motionBlurConfig(
@@ -1402,6 +1636,17 @@ function defaultPreviewTransport(): Preview3dTransport {
   };
 }
 
+function previewCacheKey(width: number, height: number, json: string): string {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x01000193;
+  for (let i = 0; i < json.length; i++) {
+    const c = json.charCodeAt(i);
+    h1 = Math.imul(h1 ^ c, 0x01000193);
+    h2 = Math.imul(h2 ^ c, 0x85ebca6b);
+  }
+  return `${width}x${height}:${json.length}:${(h1 >>> 0).toString(16)}:${(h2 >>> 0).toString(16)}`;
+}
+
 export function createPreview3dClient(transport: Preview3dTransport = defaultPreviewTransport()): Preview3dClient {
   const cache = new Map<string, string>();
   const pending = new Map<string, PreviewRequest>();
@@ -1573,7 +1818,7 @@ export function createPreview3dClient(transport: Preview3dTransport = defaultPre
 
   return {
     request: (slotId, json, width, height, paths, onDone, onError) => {
-      const key = `${width}x${height}:${json}`;
+      const key = previewCacheKey(width, height, json);
       const hit = cacheGet(key);
       if (hit !== undefined) {
         pending.delete(slotId);
@@ -1624,15 +1869,19 @@ function createSceneDescriptor(props: Scene3DProps, emitters: Emit[], revision: 
   let staticFields: string | null = null;
   const buildScene = (): string => {
     if (staticFields === null) {
-      const environment = environmentValue(component, props.environment);
       const antialias = props.antialias ?? 2;
       if (antialias !== 1 && antialias !== 2 && antialias !== 4) {
         throw new Error(`${component}: antialias must be 1, 2 or 4, got ${antialias}`);
       }
-      const background = backgroundValue(component, props.background);
-      const envIntensity = finite(component, "envIntensity", props.envIntensity ?? 1);
-      staticFields = `"background":${JSON.stringify(background)},"environment":${JSON.stringify(environment)},"envIntensity":${envIntensity},"shadows":${Boolean(props.shadows ?? false)},"antialias":${antialias},"toneMapping":${JSON.stringify(props.toneMapping ?? "aces")},"exposure":${finite(component, "exposure", props.exposure ?? 1)},"fog":${JSON.stringify(fogJson(component, props.fog))},"bloom":${JSON.stringify(bloomJson(component, props.bloom))}`;
+      const environment = environmentValue(component, props.environment);
+      staticFields = `"environment":${JSON.stringify(environment)},"shadows":${Boolean(props.shadows ?? false)},"antialias":${antialias},"toneMapping":${JSON.stringify(props.toneMapping ?? "aces")}`;
     }
+    const background = backgroundValue(component, read(props.background));
+    const envIntensity = finite(component, "envIntensity", props.envIntensity === undefined ? 1 : read(props.envIntensity));
+    const exposure = finite(component, "exposure", props.exposure === undefined ? 1 : read(props.exposure));
+    const fog = fogJson(component, read(props.fog));
+    const bloom = bloomJson(component, read(props.bloom));
+    const dynamicFields = `"background":${JSON.stringify(background)},"envIntensity":${envIntensity},"exposure":${exposure},"fog":${JSON.stringify(fog)},"bloom":${JSON.stringify(bloom)},`;
     const camera = read(props.camera);
     const camPos = vec3(component, "camera position", camera.position);
     const camTarget = vec3(component, "camera target", camera.target);
@@ -1658,7 +1907,7 @@ function createSceneDescriptor(props: Scene3DProps, emitters: Emit[], revision: 
     const lights: string[] = [];
     const objects: string[] = [];
     for (let i = 0; i < emitters.length; i++) emitters[i](IDENTITY, lights, objects);
-    return `{"camera":{"position":${formatVec3(camPos)},"target":${formatVec3(camTarget)},"up":${formatVec3(camUp)},"fov":${camFov}${camOrtho},"near":${camNear},"far":${camFar}},${envRotation}${backgroundRotation}${backgroundBlurriness}${ssao}${dof}${post}${staticFields},"lights":[${lights.join(",")}],"objects":[${objects.join(",")}]}`;
+    return `{"camera":{"position":${formatVec3(camPos)},"target":${formatVec3(camTarget)},"up":${formatVec3(camUp)},"fov":${camFov}${camOrtho},"near":${camNear},"far":${camFar}},${envRotation}${backgroundRotation}${backgroundBlurriness}${ssao}${dof}${post}${dynamicFields}${staticFields},"lights":[${lights.join(",")}],"objects":[${objects.join(",")}]}`;
   };
   return (): string | string[] => {
     void revision();
@@ -1814,13 +2063,25 @@ export function Scene3D(props: Scene3DProps): JSX.Element {
   const source = signal("");
   const slotId = `s${++nextSceneSlot}`;
   let rev = 0;
-  let lastKey = "";
+  let lastPayload: string | string[] | null = null;
   cleanup(() => send("supermotion:three-scene-drop", { id: slotId }));
   effect(() => {
     const payload = description();
-    const key = typeof payload === "string" ? payload : payload.join("\0");
-    if (key !== lastKey) {
-      lastKey = key;
+    let changed = false;
+    if (typeof payload === "string") {
+      changed = payload !== lastPayload;
+    } else if (!Array.isArray(lastPayload) || payload.length !== lastPayload.length) {
+      changed = true;
+    } else {
+      for (let i = 0; i < payload.length; i++) {
+        if (payload[i] !== lastPayload[i]) {
+          changed = true;
+          break;
+        }
+      }
+    }
+    if (changed) {
+      lastPayload = payload;
       rev += 1;
       if (typeof payload === "string") {
         send("supermotion:three-scene", { id: slotId, scene: payload });
@@ -1867,10 +2128,17 @@ export function Mesh(props: MeshProps): null {
       const args = (props.args ?? []).map((value) => finite(component, "args", value));
       const flags = shadowFlags(component, props);
       const colors = colorListJson(component, "colors", props.colors);
-      staticPrefix = `{"kind":${src !== undefined ? '"model"' : '"mesh"'},"component":"Mesh","geometry":${JSON.stringify(geometry ?? null)},"args":${JSON.stringify(args)},"src":${JSON.stringify(src ?? null)},"colors":${JSON.stringify(colors)},"matrix":`;
+      let overridesJson = "";
+      if (src !== undefined) {
+        const matOverrides = materialOverridesJson(component, props.materialOverrides);
+        if (matOverrides !== null) overridesJson += `,"materialOverrides":${JSON.stringify(matOverrides)}`;
+        const nodeOverrides = nodeOverridesJson(component, props.nodeOverrides);
+        if (nodeOverrides !== null) overridesJson += `,"nodeOverrides":${JSON.stringify(nodeOverrides)}`;
+      }
+      staticPrefix = `{"kind":${src !== undefined ? '"model"' : '"mesh"'},"component":"Mesh","geometry":${JSON.stringify(geometry ?? null)},"args":${JSON.stringify(args)},"src":${JSON.stringify(src ?? null)},"colors":${JSON.stringify(colors)}${overridesJson},"matrix":`;
       staticSuffix = `,"castShadow":${flags.castShadow},"receiveShadow":${flags.receiveShadow}}`;
       if (!dynamicMaterial) staticMaterialJson = JSON.stringify(materialJson(component, props.material as Material3D | undefined));
-      if (!dynamicInstances) staticInstancesJson = JSON.stringify(instancesJson(component, props.instances as Instances3D | undefined));
+      if (!dynamicInstances) staticInstancesJson = instancesJsonString(component, props.instances as Instances3D | undefined);
       if (!dynamicTransform) staticLocal = localMatrix(component, props);
       if (!dynamicAnimation) {
         staticAnimationJson = animationJson(
@@ -1893,7 +2161,7 @@ export function Mesh(props: MeshProps): null {
     const local = dynamicTransform ? localMatrix(component, props) : staticLocal;
     const matrix = multiply(world, local);
     const matJson = dynamicMaterial ? JSON.stringify(materialJson(component, read(props.material))) : staticMaterialJson;
-    const instJson = dynamicInstances ? JSON.stringify(instancesJson(component, read(props.instances))) : staticInstancesJson;
+    const instJson = dynamicInstances ? instancesJsonString(component, read(props.instances)) : staticInstancesJson;
     const animJson = dynamicAnimation
       ? animationJson(component, props.animation, read(props.animationTime as () => number), props.animationLoop)
       : staticAnimationJson;
@@ -1906,24 +2174,50 @@ export function Mesh(props: MeshProps): null {
 export function Lathe3D(props: Lathe3DProps): null {
   const component = "Lathe3D";
   const parent = requireParent(component, Scene3DContext());
+  const dynamicTransform = hasDynamicLocal(props);
+  const dynamicMaterial = typeof props.material === "function";
+  const dynamicInstances = typeof props.instances === "function";
+  const dynamicPoints = typeof props.points === "function";
+  const dynamicColors = typeof props.colors === "function";
+  let initialized = false;
+  let staticPrefix = "";
+  let staticSuffix = "";
+  let staticPointsJson = "";
+  let staticColorsJson = "null";
+  let staticMaterialJson = "null";
+  let staticInstancesJson = "null";
+  let staticLocal: Matrix = IDENTITY;
+  let cachedWorld: Matrix | null = null;
+  let cachedJson = "";
   const remove = parent.add((world, _lights, objects) => {
-    const pts = read(props.points).map((p) => vec2(component, "points", p));
-    const colors = props.colors === undefined ? null : colorListJson(component, "colors", read(props.colors));
-    objects.push(
-      JSON.stringify({
-        kind: "lathe",
-        component,
-        points: pts,
-        segments: props.segments === undefined ? null : integer(component, "segments", props.segments),
-        phiStart: optionalFinite(component, "phiStart", props.phiStart),
-        phiLength: props.phiLength === undefined ? null : positive(component, "phiLength", props.phiLength),
-        colors,
-        instances: instancesJson(component, props.instances === undefined ? undefined : read(props.instances)),
-        matrix: multiply(world, localMatrix(component, props)),
-        material: materialJson(component, props.material === undefined ? undefined : read(props.material)),
-        ...shadowFlags(component, props),
-      }),
-    );
+    if (!initialized) {
+      const segments = props.segments === undefined ? null : integer(component, "segments", props.segments);
+      const phiStart = optionalFinite(component, "phiStart", props.phiStart);
+      const phiLength = props.phiLength === undefined ? null : positive(component, "phiLength", props.phiLength);
+      const flags = shadowFlags(component, props);
+      staticPrefix = `{"kind":"lathe","component":"Lathe3D","segments":${JSON.stringify(segments)},"phiStart":${JSON.stringify(phiStart)},"phiLength":${JSON.stringify(phiLength)},"points":`;
+      staticSuffix = `,"castShadow":${flags.castShadow},"receiveShadow":${flags.receiveShadow}}`;
+      if (!dynamicPoints) staticPointsJson = JSON.stringify((props.points as Vec2[]).map((p) => vec2(component, "points", p)));
+      if (!dynamicColors) staticColorsJson = JSON.stringify(colorListJson(component, "colors", props.colors as ColorInput3D[] | undefined));
+      if (!dynamicMaterial) staticMaterialJson = JSON.stringify(materialJson(component, props.material as Material3D | undefined));
+      if (!dynamicInstances) staticInstancesJson = instancesJsonString(component, props.instances as Instances3D | undefined);
+      if (!dynamicTransform) staticLocal = localMatrix(component, props);
+      initialized = true;
+    }
+    if (!dynamicTransform && !dynamicMaterial && !dynamicInstances && !dynamicPoints && !dynamicColors) {
+      if (world !== cachedWorld) {
+        cachedWorld = world;
+        cachedJson = `${staticPrefix}${staticPointsJson},"colors":${staticColorsJson},"instances":${staticInstancesJson},"matrix":${formatMatrix(multiply(world, staticLocal))},"material":${staticMaterialJson}${staticSuffix}`;
+      }
+      objects.push(cachedJson);
+      return;
+    }
+    const ptsJson = dynamicPoints ? JSON.stringify(read(props.points).map((p) => vec2(component, "points", p))) : staticPointsJson;
+    const colsJson = dynamicColors ? JSON.stringify(colorListJson(component, "colors", read(props.colors))) : staticColorsJson;
+    const instJson = dynamicInstances ? instancesJsonString(component, read(props.instances)) : staticInstancesJson;
+    const matJson = dynamicMaterial ? JSON.stringify(materialJson(component, read(props.material))) : staticMaterialJson;
+    const local = dynamicTransform ? localMatrix(component, props) : staticLocal;
+    objects.push(`${staticPrefix}${ptsJson},"colors":${colsJson},"instances":${instJson},"matrix":${formatMatrix(multiply(world, local))},"material":${matJson}${staticSuffix}`);
   });
   cleanup(remove);
   return null;
@@ -1932,20 +2226,42 @@ export function Lathe3D(props: Lathe3DProps): null {
 export function Ring3D(props: Ring3DProps): null {
   const component = "Ring3D";
   const parent = requireParent(component, Scene3DContext());
+  const dynamicTransform = hasDynamicLocal(props);
+  const dynamicMaterial = typeof props.material === "function";
+  const dynamicInstances = typeof props.instances === "function";
+  let initialized = false;
+  let staticPrefix = "";
+  let staticSuffix = "";
+  let staticMaterialJson = "null";
+  let staticInstancesJson = "null";
+  let staticLocal: Matrix = IDENTITY;
+  let cachedWorld: Matrix | null = null;
+  let cachedJson = "";
   const remove = parent.add((world, _lights, objects) => {
-    objects.push(
-      JSON.stringify({
-        kind: "ring",
-        component,
-        innerRadius: optionalFinite(component, "innerRadius", props.innerRadius),
-        outerRadius: props.outerRadius === undefined ? null : positive(component, "outerRadius", props.outerRadius),
-        segments: props.segments === undefined ? null : integer(component, "segments", props.segments),
-        instances: instancesJson(component, props.instances === undefined ? undefined : read(props.instances)),
-        matrix: multiply(world, localMatrix(component, props)),
-        material: materialJson(component, props.material === undefined ? undefined : read(props.material)),
-        ...shadowFlags(component, props),
-      }),
-    );
+    if (!initialized) {
+      const innerRadius = optionalFinite(component, "innerRadius", props.innerRadius);
+      const outerRadius = props.outerRadius === undefined ? null : positive(component, "outerRadius", props.outerRadius);
+      const segments = props.segments === undefined ? null : integer(component, "segments", props.segments);
+      const flags = shadowFlags(component, props);
+      staticPrefix = `{"kind":"ring","component":"Ring3D","innerRadius":${JSON.stringify(innerRadius)},"outerRadius":${JSON.stringify(outerRadius)},"segments":${JSON.stringify(segments)},"instances":`;
+      staticSuffix = `,"castShadow":${flags.castShadow},"receiveShadow":${flags.receiveShadow}}`;
+      if (!dynamicMaterial) staticMaterialJson = JSON.stringify(materialJson(component, props.material as Material3D | undefined));
+      if (!dynamicInstances) staticInstancesJson = instancesJsonString(component, props.instances as Instances3D | undefined);
+      if (!dynamicTransform) staticLocal = localMatrix(component, props);
+      initialized = true;
+    }
+    if (!dynamicTransform && !dynamicMaterial && !dynamicInstances) {
+      if (world !== cachedWorld) {
+        cachedWorld = world;
+        cachedJson = `${staticPrefix}${staticInstancesJson},"matrix":${formatMatrix(multiply(world, staticLocal))},"material":${staticMaterialJson}${staticSuffix}`;
+      }
+      objects.push(cachedJson);
+      return;
+    }
+    const instJson = dynamicInstances ? instancesJsonString(component, read(props.instances)) : staticInstancesJson;
+    const matJson = dynamicMaterial ? JSON.stringify(materialJson(component, read(props.material))) : staticMaterialJson;
+    const local = dynamicTransform ? localMatrix(component, props) : staticLocal;
+    objects.push(`${staticPrefix}${instJson},"matrix":${formatMatrix(multiply(world, local))},"material":${matJson}${staticSuffix}`);
   });
   cleanup(remove);
   return null;
@@ -1954,19 +2270,43 @@ export function Ring3D(props: Ring3DProps): null {
 export function Polygon3D(props: Polygon3DProps): null {
   const component = "Polygon3D";
   const parent = requireParent(component, Scene3DContext());
+  const dynamicTransform = hasDynamicLocal(props);
+  const dynamicMaterial = typeof props.material === "function";
+  const dynamicInstances = typeof props.instances === "function";
+  const dynamicPoints = typeof props.points === "function";
+  let initialized = false;
+  let staticPrefix = "";
+  let staticSuffix = "";
+  let staticPointsJson = "";
+  let staticMaterialJson = "null";
+  let staticInstancesJson = "null";
+  let staticLocal: Matrix = IDENTITY;
+  let cachedWorld: Matrix | null = null;
+  let cachedJson = "";
   const remove = parent.add((world, _lights, objects) => {
-    const pts = read(props.points).map((p) => vec2(component, "points", p));
-    objects.push(
-      JSON.stringify({
-        kind: "polygon",
-        component,
-        points: pts,
-        instances: instancesJson(component, props.instances === undefined ? undefined : read(props.instances)),
-        matrix: multiply(world, localMatrix(component, props)),
-        material: materialJson(component, props.material === undefined ? undefined : read(props.material)),
-        ...shadowFlags(component, props),
-      }),
-    );
+    if (!initialized) {
+      const flags = shadowFlags(component, props);
+      staticPrefix = `{"kind":"polygon","component":"Polygon3D","points":`;
+      staticSuffix = `,"castShadow":${flags.castShadow},"receiveShadow":${flags.receiveShadow}}`;
+      if (!dynamicPoints) staticPointsJson = JSON.stringify((props.points as Vec2[]).map((p) => vec2(component, "points", p)));
+      if (!dynamicMaterial) staticMaterialJson = JSON.stringify(materialJson(component, props.material as Material3D | undefined));
+      if (!dynamicInstances) staticInstancesJson = instancesJsonString(component, props.instances as Instances3D | undefined);
+      if (!dynamicTransform) staticLocal = localMatrix(component, props);
+      initialized = true;
+    }
+    if (!dynamicTransform && !dynamicMaterial && !dynamicInstances && !dynamicPoints) {
+      if (world !== cachedWorld) {
+        cachedWorld = world;
+        cachedJson = `${staticPrefix}${staticPointsJson},"instances":${staticInstancesJson},"matrix":${formatMatrix(multiply(world, staticLocal))},"material":${staticMaterialJson}${staticSuffix}`;
+      }
+      objects.push(cachedJson);
+      return;
+    }
+    const ptsJson = dynamicPoints ? JSON.stringify(read(props.points).map((p) => vec2(component, "points", p))) : staticPointsJson;
+    const instJson = dynamicInstances ? instancesJsonString(component, read(props.instances)) : staticInstancesJson;
+    const matJson = dynamicMaterial ? JSON.stringify(materialJson(component, read(props.material))) : staticMaterialJson;
+    const local = dynamicTransform ? localMatrix(component, props) : staticLocal;
+    objects.push(`${staticPrefix}${ptsJson},"instances":${instJson},"matrix":${formatMatrix(multiply(world, local))},"material":${matJson}${staticSuffix}`);
   });
   cleanup(remove);
   return null;
@@ -1975,23 +2315,47 @@ export function Polygon3D(props: Polygon3DProps): null {
 export function Tube3D(props: Tube3DProps): null {
   const component = "Tube3D";
   const parent = requireParent(component, Scene3DContext());
+  const dynamicTransform = hasDynamicLocal(props);
+  const dynamicMaterial = typeof props.material === "function";
+  const dynamicInstances = typeof props.instances === "function";
+  const dynamicPath = typeof props.path === "function";
+  let initialized = false;
+  let staticPrefix = "";
+  let staticSuffix = "";
+  let staticPathJson = "";
+  let staticMaterialJson = "null";
+  let staticInstancesJson = "null";
+  let staticLocal: Matrix = IDENTITY;
+  let cachedWorld: Matrix | null = null;
+  let cachedJson = "";
   const remove = parent.add((world, _lights, objects) => {
-    const path = read(props.path).map((p) => vec3(component, "path", p));
-    objects.push(
-      JSON.stringify({
-        kind: "tube",
-        component,
-        path,
-        radius: positive(component, "radius", props.radius),
-        tubularSegments: props.tubularSegments === undefined ? null : integer(component, "tubularSegments", props.tubularSegments),
-        radialSegments: props.radialSegments === undefined ? null : integer(component, "radialSegments", props.radialSegments),
-        closed: props.closed ?? false,
-        instances: instancesJson(component, props.instances === undefined ? undefined : read(props.instances)),
-        matrix: multiply(world, localMatrix(component, props)),
-        material: materialJson(component, props.material === undefined ? undefined : read(props.material)),
-        ...shadowFlags(component, props),
-      }),
-    );
+    if (!initialized) {
+      const radius = positive(component, "radius", props.radius);
+      const tubularSegments = props.tubularSegments === undefined ? null : integer(component, "tubularSegments", props.tubularSegments);
+      const radialSegments = props.radialSegments === undefined ? null : integer(component, "radialSegments", props.radialSegments);
+      const closed = props.closed ?? false;
+      const flags = shadowFlags(component, props);
+      staticPrefix = `{"kind":"tube","component":"Tube3D","radius":${radius},"tubularSegments":${JSON.stringify(tubularSegments)},"radialSegments":${JSON.stringify(radialSegments)},"closed":${closed},"path":`;
+      staticSuffix = `,"castShadow":${flags.castShadow},"receiveShadow":${flags.receiveShadow}}`;
+      if (!dynamicPath) staticPathJson = JSON.stringify((props.path as Vec3[]).map((p) => vec3(component, "path", p)));
+      if (!dynamicMaterial) staticMaterialJson = JSON.stringify(materialJson(component, props.material as Material3D | undefined));
+      if (!dynamicInstances) staticInstancesJson = instancesJsonString(component, props.instances as Instances3D | undefined);
+      if (!dynamicTransform) staticLocal = localMatrix(component, props);
+      initialized = true;
+    }
+    if (!dynamicTransform && !dynamicMaterial && !dynamicInstances && !dynamicPath) {
+      if (world !== cachedWorld) {
+        cachedWorld = world;
+        cachedJson = `${staticPrefix}${staticPathJson},"instances":${staticInstancesJson},"matrix":${formatMatrix(multiply(world, staticLocal))},"material":${staticMaterialJson}${staticSuffix}`;
+      }
+      objects.push(cachedJson);
+      return;
+    }
+    const pathJson = dynamicPath ? JSON.stringify(read(props.path).map((p) => vec3(component, "path", p))) : staticPathJson;
+    const instJson = dynamicInstances ? instancesJsonString(component, read(props.instances)) : staticInstancesJson;
+    const matJson = dynamicMaterial ? JSON.stringify(materialJson(component, read(props.material))) : staticMaterialJson;
+    const local = dynamicTransform ? localMatrix(component, props) : staticLocal;
+    objects.push(`${staticPrefix}${pathJson},"instances":${instJson},"matrix":${formatMatrix(multiply(world, local))},"material":${matJson}${staticSuffix}`);
   });
   cleanup(remove);
   return null;
@@ -2000,22 +2364,50 @@ export function Tube3D(props: Tube3DProps): null {
 export function Extrude3D(props: Extrude3DProps): null {
   const component = "Extrude3D";
   const parent = requireParent(component, Scene3DContext());
+  const dynamicTransform = hasDynamicLocal(props);
+  const dynamicMaterial = typeof props.material === "function";
+  const dynamicInstances = typeof props.instances === "function";
+  const dynamicContours = typeof props.contours === "function";
+  let initialized = false;
+  let staticPrefix = "";
+  let staticSuffix = "";
+  let staticContoursJson = "";
+  let staticMaterialJson = "null";
+  let staticInstancesJson = "null";
+  let staticLocal: Matrix = IDENTITY;
+  let cachedWorld: Matrix | null = null;
+  let cachedJson = "";
   const remove = parent.add((world, _lights, objects) => {
-    const contours = read(props.contours).map((ring) => ring.flatMap((p) => vec2(component, "contours", p)));
-    objects.push(
-      JSON.stringify({
-        kind: "extrude",
-        component,
-        contours,
-        depth: positive(component, "depth", props.depth),
-        bevelSize: optionalFinite(component, "bevelSize", props.bevelSize),
-        bevelSegments: props.bevelSegments === undefined ? null : integer(component, "bevelSegments", props.bevelSegments),
-        instances: instancesJson(component, props.instances === undefined ? undefined : read(props.instances)),
-        matrix: multiply(world, localMatrix(component, props)),
-        material: materialJson(component, props.material === undefined ? undefined : read(props.material)),
-        ...shadowFlags(component, props),
-      }),
-    );
+    if (!initialized) {
+      const depth = positive(component, "depth", props.depth);
+      const bevelSize = optionalFinite(component, "bevelSize", props.bevelSize);
+      const bevelSegments = props.bevelSegments === undefined ? null : integer(component, "bevelSegments", props.bevelSegments);
+      const flags = shadowFlags(component, props);
+      staticPrefix = `{"kind":"extrude","component":"Extrude3D","depth":${depth},"bevelSize":${JSON.stringify(bevelSize)},"bevelSegments":${JSON.stringify(bevelSegments)},"contours":`;
+      staticSuffix = `,"castShadow":${flags.castShadow},"receiveShadow":${flags.receiveShadow}}`;
+      if (!dynamicContours) {
+        staticContoursJson = JSON.stringify((props.contours as Vec2[][]).map((ring) => ring.flatMap((p) => vec2(component, "contours", p))));
+      }
+      if (!dynamicMaterial) staticMaterialJson = JSON.stringify(materialJson(component, props.material as Material3D | undefined));
+      if (!dynamicInstances) staticInstancesJson = instancesJsonString(component, props.instances as Instances3D | undefined);
+      if (!dynamicTransform) staticLocal = localMatrix(component, props);
+      initialized = true;
+    }
+    if (!dynamicTransform && !dynamicMaterial && !dynamicInstances && !dynamicContours) {
+      if (world !== cachedWorld) {
+        cachedWorld = world;
+        cachedJson = `${staticPrefix}${staticContoursJson},"instances":${staticInstancesJson},"matrix":${formatMatrix(multiply(world, staticLocal))},"material":${staticMaterialJson}${staticSuffix}`;
+      }
+      objects.push(cachedJson);
+      return;
+    }
+    const contoursJson = dynamicContours
+      ? JSON.stringify(read(props.contours).map((ring) => ring.flatMap((p) => vec2(component, "contours", p))))
+      : staticContoursJson;
+    const instJson = dynamicInstances ? instancesJsonString(component, read(props.instances)) : staticInstancesJson;
+    const matJson = dynamicMaterial ? JSON.stringify(materialJson(component, read(props.material))) : staticMaterialJson;
+    const local = dynamicTransform ? localMatrix(component, props) : staticLocal;
+    objects.push(`${staticPrefix}${contoursJson},"instances":${instJson},"matrix":${formatMatrix(multiply(world, local))},"material":${matJson}${staticSuffix}`);
   });
   cleanup(remove);
   return null;
@@ -2024,26 +2416,75 @@ export function Extrude3D(props: Extrude3DProps): null {
 export function CustomMesh3D(props: CustomMesh3DProps): null {
   const component = "CustomMesh3D";
   const parent = requireParent(component, Scene3DContext());
+  const dynamicTransform = hasDynamicLocal(props);
+  const dynamicMaterial = typeof props.material === "function";
+  const dynamicInstances = typeof props.instances === "function";
+  const dynamicPositions = typeof props.positions === "function";
+  const dynamicIndices = typeof props.indices === "function";
+  const dynamicNormals = typeof props.normals === "function";
+  const dynamicUvs = typeof props.uvs === "function";
+  const dynamicColors = typeof props.colors === "function";
+  const anyDynamic =
+    dynamicTransform ||
+    dynamicMaterial ||
+    dynamicInstances ||
+    dynamicPositions ||
+    dynamicIndices ||
+    dynamicNormals ||
+    dynamicUvs ||
+    dynamicColors;
+  let initialized = false;
+  let staticSuffix = "";
+  let staticPositionsJson = "";
+  let staticIndicesJson = "null";
+  let staticNormalsJson = "null";
+  let staticUvsJson = "null";
+  let staticColorsJson = "null";
+  let staticMaterialJson = "null";
+  let staticInstancesJson = "null";
+  let staticLocal: Matrix = IDENTITY;
+  let cachedWorld: Matrix | null = null;
+  let cachedJson = "";
   const remove = parent.add((world, _lights, objects) => {
-    const positions = read(props.positions).map((p) => vec3(component, "positions", p));
-    const indices = props.indices === undefined ? null : read(props.indices).map((i) => integer(component, "indices", i));
-    const normals = props.normals === undefined ? null : read(props.normals).map((n) => vec3(component, "normals", n));
-    const uvs = props.uvs === undefined ? null : read(props.uvs).map((u) => vec2(component, "uvs", u));
-    const colors = props.colors === undefined ? null : colorListJson(component, "colors", read(props.colors));
+    if (!initialized) {
+      const flags = shadowFlags(component, props);
+      staticSuffix = `,"castShadow":${flags.castShadow},"receiveShadow":${flags.receiveShadow}}`;
+      if (!dynamicPositions) staticPositionsJson = JSON.stringify((props.positions as Vec3[]).map((p) => vec3(component, "positions", p)));
+      if (!dynamicIndices) {
+        staticIndicesJson = props.indices === undefined ? "null" : JSON.stringify((props.indices as number[]).map((i) => integer(component, "indices", i)));
+      }
+      if (!dynamicNormals) {
+        staticNormalsJson = props.normals === undefined ? "null" : JSON.stringify((props.normals as Vec3[]).map((n) => vec3(component, "normals", n)));
+      }
+      if (!dynamicUvs) {
+        staticUvsJson = props.uvs === undefined ? "null" : JSON.stringify((props.uvs as Vec2[]).map((u) => vec2(component, "uvs", u)));
+      }
+      if (!dynamicColors) {
+        staticColorsJson = props.colors === undefined ? "null" : JSON.stringify(colorListJson(component, "colors", props.colors as ColorInput3D[]));
+      }
+      if (!dynamicMaterial) staticMaterialJson = JSON.stringify(materialJson(component, props.material as Material3D | undefined));
+      if (!dynamicInstances) staticInstancesJson = instancesJsonString(component, props.instances as Instances3D | undefined);
+      if (!dynamicTransform) staticLocal = localMatrix(component, props);
+      initialized = true;
+    }
+    if (!anyDynamic) {
+      if (world !== cachedWorld) {
+        cachedWorld = world;
+        cachedJson = `{"kind":"custom","component":"CustomMesh3D","positions":${staticPositionsJson},"indices":${staticIndicesJson},"normals":${staticNormalsJson},"uvs":${staticUvsJson},"colors":${staticColorsJson},"instances":${staticInstancesJson},"matrix":${formatMatrix(multiply(world, staticLocal))},"material":${staticMaterialJson}${staticSuffix}`;
+      }
+      objects.push(cachedJson);
+      return;
+    }
+    const positionsJson = dynamicPositions ? JSON.stringify(read(props.positions).map((p) => vec3(component, "positions", p))) : staticPositionsJson;
+    const indicesJson = dynamicIndices ? JSON.stringify(read(props.indices as () => number[]).map((i) => integer(component, "indices", i))) : staticIndicesJson;
+    const normalsJson = dynamicNormals ? JSON.stringify(read(props.normals as () => Vec3[]).map((n) => vec3(component, "normals", n))) : staticNormalsJson;
+    const uvsJson = dynamicUvs ? JSON.stringify(read(props.uvs as () => Vec2[]).map((u) => vec2(component, "uvs", u))) : staticUvsJson;
+    const colorsJson = dynamicColors ? JSON.stringify(colorListJson(component, "colors", read(props.colors))) : staticColorsJson;
+    const instJson = dynamicInstances ? instancesJsonString(component, read(props.instances)) : staticInstancesJson;
+    const matJson = dynamicMaterial ? JSON.stringify(materialJson(component, read(props.material))) : staticMaterialJson;
+    const local = dynamicTransform ? localMatrix(component, props) : staticLocal;
     objects.push(
-      JSON.stringify({
-        kind: "custom",
-        component,
-        positions,
-        indices,
-        normals,
-        uvs,
-        colors,
-        instances: instancesJson(component, props.instances === undefined ? undefined : read(props.instances)),
-        matrix: multiply(world, localMatrix(component, props)),
-        material: materialJson(component, props.material === undefined ? undefined : read(props.material)),
-        ...shadowFlags(component, props),
-      }),
+      `{"kind":"custom","component":"CustomMesh3D","positions":${positionsJson},"indices":${indicesJson},"normals":${normalsJson},"uvs":${uvsJson},"colors":${colorsJson},"instances":${instJson},"matrix":${formatMatrix(multiply(world, local))},"material":${matJson}${staticSuffix}`,
     );
   });
   cleanup(remove);
@@ -2098,7 +2539,7 @@ export function Light(props: LightProps): null {
       if (!LIGHT_TYPES.includes(props.type)) throw new Error(`${component}: unknown type "${props.type}"`);
       const color = colorJson(component, props.color ?? "#ffffff").slice(0, 3);
       const intensity = finite(component, "intensity", props.intensity ?? 1);
-      const cone = finite(component, "angle", props.angle ?? 30);
+      const cone = finite(component, "angle", props.cone ?? props.angle ?? 30);
       const groundColor = props.groundColor === undefined ? null : colorJson(component, props.groundColor).slice(0, 3);
       const shadowMapSize = props.shadowMapSize === undefined ? null : integer(component, "shadowMapSize", props.shadowMapSize);
       const shadowSoftness = optionalFinite(component, "shadowSoftness", props.shadowSoftness);
@@ -2108,12 +2549,24 @@ export function Light(props: LightProps): null {
         throw new Error(`${component}: shadowRadius must be 0 or above, got ${shadowRadius}`);
       }
       const shadowBounds = optionalFinite(component, "shadowBounds", props.shadowBounds);
+      let extraShadowAndFalloff = "";
+      if (props.shadowBias !== undefined) {
+        const bias = finite(component, "shadowBias", props.shadowBias);
+        if (bias < 0) throw new Error(`${component}: shadowBias must be 0 or above, got ${bias}`);
+        extraShadowAndFalloff += `,"shadowBias":${bias}`;
+      }
+      if (props.penumbra !== undefined) {
+        extraShadowAndFalloff += `,"penumbra":${unit(component, "penumbra", props.penumbra)}`;
+      }
+      if (props.distance !== undefined) {
+        extraShadowAndFalloff += `,"distance":${positive(component, "distance", props.distance)}`;
+      }
       const castShadow = props.castShadow === undefined ? null : boolean(component, "castShadow", props.castShadow);
       if (isRectArea && !dynamicWidth) staticWidth = positive(component, "width", props.width === undefined ? 1 : (props.width as number));
       if (isRectArea && !dynamicHeight) staticHeight = positive(component, "height", props.height === undefined ? 1 : (props.height as number));
       const rectStatic = isRectArea && !dynamicWidth && !dynamicHeight ? `,"width":${staticWidth},"height":${staticHeight}` : "";
       staticPrefix = `{"type":${JSON.stringify(props.type)},"color":${JSON.stringify(color)},"groundColor":${JSON.stringify(groundColor)},"intensity":${intensity},"position":`;
-      staticSuffix = `${rectStatic},"cone":${cone},"shadowMapSize":${JSON.stringify(shadowMapSize)},"shadowSoftness":${JSON.stringify(shadowSoftness)},"shadowStrength":${JSON.stringify(shadowStrength)},"shadowRadius":${JSON.stringify(shadowRadius)},"shadowBounds":${JSON.stringify(shadowBounds)},"castShadow":${JSON.stringify(castShadow)}}`;
+      staticSuffix = `${rectStatic},"cone":${cone},"shadowMapSize":${JSON.stringify(shadowMapSize)},"shadowSoftness":${JSON.stringify(shadowSoftness)},"shadowStrength":${JSON.stringify(shadowStrength)},"shadowRadius":${JSON.stringify(shadowRadius)},"shadowBounds":${JSON.stringify(shadowBounds)}${extraShadowAndFalloff},"castShadow":${JSON.stringify(castShadow)}}`;
       const defaultPos: Vec3 = props.type === "hemisphere" ? [0, 1, 0] : [0, 5, 0];
       if (!dynamicPosition) staticPos = props.position === undefined ? defaultPos : vec3(component, "position", props.position);
       if (!dynamicTarget) staticTarget = props.target === undefined ? [0, 0, 0] : vec3(component, "target", props.target);
@@ -2152,7 +2605,29 @@ export function Light(props: LightProps): null {
 export function Surface3D(props: Surface3DProps): null {
   const component = "Surface3D";
   const parent = requireParent(component, Scene3DContext());
+  const dynamicTransform = hasDynamicLocal(props);
+  const dynamicMaterial = typeof props.material === "function";
+  let initialized = false;
+  let staticSuffix = "";
+  let staticMaterialJson = "null";
+  let staticLocal: Matrix = IDENTITY;
+  let cachedFn: ((u: number, v: number) => Vec3) | null = null;
+  let cachedU0 = NaN;
+  let cachedU1 = NaN;
+  let cachedV0 = NaN;
+  let cachedV1 = NaN;
+  let cachedSteps = -1;
+  let cachedPointsJson = "";
+  let cachedWorld: Matrix | null = null;
+  let cachedJson = "";
   const remove = parent.add((world, _lights, objects) => {
+    if (!initialized) {
+      const flags = shadowFlags(component, props);
+      staticSuffix = `,"colorBy":${JSON.stringify(props.colorBy ?? "none")},"castShadow":${flags.castShadow},"receiveShadow":${flags.receiveShadow}}`;
+      if (!dynamicMaterial) staticMaterialJson = JSON.stringify(materialJson(component, props.material as Material3D | undefined));
+      if (!dynamicTransform) staticLocal = localMatrix(component, props);
+      initialized = true;
+    }
     const steps = props.steps ?? 32;
     if (!Number.isInteger(steps) || steps < 1 || steps > 256) {
       throw new Error(`${component}: steps must be a whole number from 1 to 256, got ${steps}`);
@@ -2163,27 +2638,45 @@ export function Surface3D(props: Surface3DProps): null {
     finite(component, "u", u1);
     finite(component, "v", v0);
     finite(component, "v", v1);
-    const points: number[] = [];
-    for (let row = 0; row <= steps; row++) {
-      for (let column = 0; column <= steps; column++) {
-        const u = u0 + ((u1 - u0) * column) / steps;
-        const v = v0 + ((v1 - v0) * row) / steps;
-        const p = vec3(component, "fn result", props.fn(u, v));
-        points.push(p[0], p[1], p[2]);
+    let pointsChanged = false;
+    if (
+      props.fn !== cachedFn ||
+      u0 !== cachedU0 ||
+      u1 !== cachedU1 ||
+      v0 !== cachedV0 ||
+      v1 !== cachedV1 ||
+      steps !== cachedSteps
+    ) {
+      const points: number[] = [];
+      for (let row = 0; row <= steps; row++) {
+        for (let column = 0; column <= steps; column++) {
+          const u = u0 + ((u1 - u0) * column) / steps;
+          const v = v0 + ((v1 - v0) * row) / steps;
+          const p = vec3(component, "fn result", props.fn(u, v));
+          points.push(p[0], p[1], p[2]);
+        }
       }
+      cachedFn = props.fn;
+      cachedU0 = u0;
+      cachedU1 = u1;
+      cachedV0 = v0;
+      cachedV1 = v1;
+      cachedSteps = steps;
+      cachedPointsJson = JSON.stringify(points);
+      pointsChanged = true;
     }
+    if (!dynamicTransform && !dynamicMaterial) {
+      if (world !== cachedWorld || pointsChanged) {
+        cachedWorld = world;
+        cachedJson = `{"kind":"surface","component":"Surface3D","columns":${steps + 1},"rows":${steps + 1},"points":${cachedPointsJson},"matrix":${formatMatrix(multiply(world, staticLocal))},"material":${staticMaterialJson}${staticSuffix}`;
+      }
+      objects.push(cachedJson);
+      return;
+    }
+    const matJson = dynamicMaterial ? JSON.stringify(materialJson(component, read(props.material))) : staticMaterialJson;
+    const local = dynamicTransform ? localMatrix(component, props) : staticLocal;
     objects.push(
-      JSON.stringify({
-        kind: "surface",
-        component,
-        columns: steps + 1,
-        rows: steps + 1,
-        points,
-        colorBy: props.colorBy ?? "none",
-        matrix: multiply(world, localMatrix(component, props)),
-        material: materialJson(component, read(props.material)),
-        ...shadowFlags(component, props),
-      }),
+      `{"kind":"surface","component":"Surface3D","columns":${steps + 1},"rows":${steps + 1},"points":${cachedPointsJson},"matrix":${formatMatrix(multiply(world, local))},"material":${matJson}${staticSuffix}`,
     );
   });
   cleanup(remove);
@@ -2193,22 +2686,119 @@ export function Surface3D(props: Surface3DProps): null {
 export function Line3D(props: Line3DProps): null {
   const component = "Line3D";
   const parent = requireParent(component, Scene3DContext());
+  const dynamicTransform = hasDynamicLocal(props);
+  const dynamicPoints = typeof props.points === "function";
+  let initialized = false;
+  let staticPrefix = "";
+  let staticSuffix = "";
+  let staticPointsJson = "";
+  let staticLocal: Matrix = IDENTITY;
+  let cachedWorld: Matrix | null = null;
+  let cachedJson = "";
   const remove = parent.add((world, _lights, objects) => {
-    const points = read(props.points);
-    if (!Array.isArray(points) || points.length < 2) throw new Error(`${component}: points needs at least two points`);
-    objects.push(
-      JSON.stringify({
-        kind: "line",
-        component,
-        points: points.flatMap((point) => vec3(component, "point", point)),
-        width: positive(component, "width", props.width ?? 0.05),
-        color: colorJson(component, props.color ?? "#ffffff"),
-        matrix: multiply(world, localMatrix(component, props)),
-      }),
-    );
+    if (!initialized) {
+      const width = positive(component, "width", props.width ?? 0.05);
+      const color = colorJson(component, props.color ?? "#ffffff");
+      staticPrefix = `{"kind":"line","component":"Line3D","width":${width},"color":${JSON.stringify(color)},"points":`;
+      staticSuffix = `}`;
+      if (!dynamicPoints) {
+        const pts = props.points as Vec3[];
+        if (!Array.isArray(pts) || pts.length < 2) throw new Error(`${component}: points needs at least two points`);
+        staticPointsJson = JSON.stringify(pts.flatMap((point) => vec3(component, "point", point)));
+      }
+      if (!dynamicTransform) staticLocal = localMatrix(component, props);
+      initialized = true;
+    }
+    if (!dynamicTransform && !dynamicPoints) {
+      if (world !== cachedWorld) {
+        cachedWorld = world;
+        cachedJson = `${staticPrefix}${staticPointsJson},"matrix":${formatMatrix(multiply(world, staticLocal))}${staticSuffix}`;
+      }
+      objects.push(cachedJson);
+      return;
+    }
+    let ptsJson = staticPointsJson;
+    if (dynamicPoints) {
+      const pts = read(props.points);
+      if (!Array.isArray(pts) || pts.length < 2) throw new Error(`${component}: points needs at least two points`);
+      ptsJson = JSON.stringify(pts.flatMap((point) => vec3(component, "point", point)));
+    }
+    const local = dynamicTransform ? localMatrix(component, props) : staticLocal;
+    objects.push(`${staticPrefix}${ptsJson},"matrix":${formatMatrix(multiply(world, local))}${staticSuffix}`);
   });
   cleanup(remove);
   return null;
+}
+
+export function LineSegments3D(props: LineSegments3DProps): null {
+  const component = "LineSegments3D";
+  const parent = requireParent(component, Scene3DContext());
+  const dynamicTransform = hasDynamicLocal(props);
+  const dynamicSegments = typeof props.segments === "function";
+  let initialized = false;
+  let staticPrefix = "";
+  let staticSuffix = "";
+  let staticSegmentsJson = "";
+  let staticLocal: Matrix = IDENTITY;
+  let cachedWorld: Matrix | null = null;
+  let cachedJson = "";
+  const remove = parent.add((world, _lights, objects) => {
+    if (!initialized) {
+      const width = positive(component, "width", props.width ?? 0.05);
+      const color = colorJson(component, props.color ?? "#ffffff");
+      staticPrefix = `{"kind":"lineSegments","component":"LineSegments3D","width":${width},"color":${JSON.stringify(color)},"segments":`;
+      staticSuffix = `}`;
+      if (!dynamicSegments) {
+        staticSegmentsJson = JSON.stringify(flattenSegments(component, props.segments as [Vec3, Vec3][]));
+      }
+      if (!dynamicTransform) staticLocal = localMatrix(component, props);
+      initialized = true;
+    }
+    if (!dynamicTransform && !dynamicSegments) {
+      if (world !== cachedWorld) {
+        cachedWorld = world;
+        cachedJson = `${staticPrefix}${staticSegmentsJson},"matrix":${formatMatrix(multiply(world, staticLocal))}${staticSuffix}`;
+      }
+      objects.push(cachedJson);
+      return;
+    }
+    const segsJson = dynamicSegments
+      ? JSON.stringify(flattenSegments(component, read(props.segments)))
+      : staticSegmentsJson;
+    const local = dynamicTransform ? localMatrix(component, props) : staticLocal;
+    objects.push(`${staticPrefix}${segsJson},"matrix":${formatMatrix(multiply(world, local))}${staticSuffix}`);
+  });
+  cleanup(remove);
+  return null;
+}
+
+export function ContactShadows3D(props: ContactShadows3DProps): JSX.Element {
+  const component = "ContactShadows3D";
+  requireParent(component, Scene3DContext());
+  const rawSize = props.size ?? 4;
+  const [width, depth]: Vec2 =
+    typeof rawSize === "number"
+      ? [positive(component, "size", rawSize), positive(component, "size", rawSize)]
+      : [positive(component, "size", vec2(component, "size", rawSize)[0]), positive(component, "size", vec2(component, "size", rawSize)[1])];
+  const opacity = props.opacity === undefined ? 0.4 : unit(component, "opacity", props.opacity);
+  const color = props.color ?? "#000000";
+  const [r, g, b] = parseColor(color, component);
+  const blur = props.blur === undefined ? 0.6 : unit(component, "blur", props.blur);
+  const innerStop = Math.round((1 - blur) * 55);
+  const hex = `rgb(${r},${g},${b})`;
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256"><defs><radialGradient id="s" cx="50%" cy="50%" r="50%"><stop offset="0%" stop-color="${hex}" stop-opacity="${opacity}"/><stop offset="${innerStop}%" stop-color="${hex}" stop-opacity="${opacity}"/><stop offset="100%" stop-color="${hex}" stop-opacity="0"/></radialGradient></defs><rect width="256" height="256" fill="url(#s)"/></svg>`;
+  const map = svgTexture(svg, 256, 256, { wrap: "clamp", filter: "linear" });
+  return (
+    <Mesh
+      geometry="plane"
+      args={[width, depth]}
+      position={props.position ?? [0, 0.002, 0]}
+      rotation={props.rotation ?? [-90, 0, 0]}
+      castShadow={false}
+      receiveShadow={false}
+      material={{ unlit: true, alphaMode: "blend", opacity: 1, map }}
+    />
+  );
 }
 
 export function GridHelper3D(props: GridHelper3DProps): JSX.Element {
@@ -2226,20 +2816,23 @@ export function GridHelper3D(props: GridHelper3DProps): JSX.Element {
   parseColor(colorGrid, component);
   const half = size * 0.5;
   const step = size / divisions;
-  const centerIndex = divisions % 2 === 0 ? divisions / 2 : -1;
-  const lines: JSX.Element[] = [];
+  const segments: [Vec3, Vec3][] = [];
   for (let i = 0; i <= divisions; i++) {
     const coord = -half + i * step;
-    const color = i === centerIndex ? colorCenter : colorGrid;
-    lines.push(
-      <Line3D points={[[-half, 0, coord], [half, 0, coord]]} width={lineWidth} color={color} />,
-      <Line3D points={[[coord, 0, -half], [coord, 0, half]]} width={lineWidth} color={color} />,
+    segments.push(
+      [[-half, 0, coord], [half, 0, coord]],
+      [[coord, 0, -half], [coord, 0, half]],
     );
   }
   return (
-    <Group3D position={props.position} rotation={props.rotation} scale={props.scale}>
-      {lines}
-    </Group3D>
+    <LineSegments3D
+      segments={segments}
+      width={lineWidth}
+      color={colorGrid}
+      position={props.position}
+      rotation={props.rotation}
+      scale={props.scale}
+    />
   );
 }
 
@@ -2260,7 +2853,20 @@ export function AxesHelper3D(props: AxesHelper3DProps): JSX.Element {
 export function Points3D(props: Points3DProps): null {
   const component = "Points3D";
   const parent = requireParent(component, Scene3DContext());
-  const remove = parent.add((world, _lights, objects) => {
+  const dynamicTransform = hasDynamicLocal(props);
+  const dynamicData =
+    typeof props.positions === "function" ||
+    typeof props.colors === "function" ||
+    typeof props.sizes === "function" ||
+    typeof props.size === "function" ||
+    typeof props.color === "function" ||
+    typeof props.opacity === "function";
+  let initialized = false;
+  let staticLocal: Matrix = IDENTITY;
+  let staticBody = "";
+  let cachedWorld: Matrix | null = null;
+  let cachedJson = "";
+  const buildBody = (): string => {
     const rawPositions = read(props.positions);
     if (!Array.isArray(rawPositions)) throw new Error(`${component}: positions must be an array`);
     const positions = rawPositions.flatMap((point) => vec3(component, "positions", point));
@@ -2285,18 +2891,25 @@ export function Points3D(props: Points3DProps): null {
     }
     const size = props.size === undefined ? 0.1 : positive(component, "size", read(props.size));
     const appearance = billboardAppearance(component, props);
-    objects.push(
-      JSON.stringify({
-        kind: "points",
-        component,
-        positions,
-        colors,
-        sizes,
-        size,
-        ...appearance,
-        matrix: multiply(world, localMatrix(component, props)),
-      }),
-    );
+    return `"positions":${JSON.stringify(positions)},"colors":${JSON.stringify(colors)},"sizes":${JSON.stringify(sizes)},"size":${size},"color":${JSON.stringify(appearance.color)},"opacity":${appearance.opacity},"sizeAttenuation":${appearance.sizeAttenuation},"blending":${JSON.stringify(appearance.blending)},"map":${JSON.stringify(appearance.map)}`;
+  };
+  const remove = parent.add((world, _lights, objects) => {
+    if (!initialized) {
+      if (!dynamicData) staticBody = buildBody();
+      if (!dynamicTransform) staticLocal = localMatrix(component, props);
+      initialized = true;
+    }
+    if (!dynamicTransform && !dynamicData) {
+      if (world !== cachedWorld) {
+        cachedWorld = world;
+        cachedJson = `{"kind":"points","component":"Points3D",${staticBody},"matrix":${formatMatrix(multiply(world, staticLocal))}}`;
+      }
+      objects.push(cachedJson);
+      return;
+    }
+    const body = dynamicData ? buildBody() : staticBody;
+    const local = dynamicTransform ? localMatrix(component, props) : staticLocal;
+    objects.push(`{"kind":"points","component":"Points3D",${body},"matrix":${formatMatrix(multiply(world, local))}}`);
   });
   cleanup(remove);
   return null;
@@ -2335,7 +2948,18 @@ function billboardAppearance(
 export function Sprite3D(props: Sprite3DProps): null {
   const component = "Sprite3D";
   const parent = requireParent(component, Scene3DContext());
-  const remove = parent.add((world, _lights, objects) => {
+  const dynamicTransform = typeof props.position === "function" || typeof props.scale === "function";
+  const dynamicData =
+    typeof props.size === "function" ||
+    typeof props.rotation === "function" ||
+    typeof props.color === "function" ||
+    typeof props.opacity === "function";
+  let initialized = false;
+  let staticLocal: Matrix = IDENTITY;
+  let staticBody = "";
+  let cachedWorld: Matrix | null = null;
+  let cachedJson = "";
+  const buildBody = (): string => {
     const size: Vec2 = props.size === undefined ? [1, 1] : spriteSize(component, read(props.size));
     const center = props.center === undefined ? [0.5, 0.5] : vec2(component, "center", props.center);
     const rotation =
@@ -2345,18 +2969,25 @@ export function Sprite3D(props: Sprite3DProps): null {
       throw new Error(`${component}: depthTest must be true or false, got ${String(depthTest)}`);
     }
     const appearance = billboardAppearance(component, props);
-    objects.push(
-      JSON.stringify({
-        kind: "sprite",
-        component,
-        size,
-        center,
-        rotation,
-        ...appearance,
-        depthTest,
-        matrix: multiply(world, localMatrix(component, { position: props.position, scale: props.scale })),
-      }),
-    );
+    return `"size":${JSON.stringify(size)},"center":${JSON.stringify(center)},"rotation":${rotation},"color":${JSON.stringify(appearance.color)},"opacity":${appearance.opacity},"sizeAttenuation":${appearance.sizeAttenuation},"blending":${JSON.stringify(appearance.blending)},"map":${JSON.stringify(appearance.map)},"depthTest":${depthTest}`;
+  };
+  const remove = parent.add((world, _lights, objects) => {
+    if (!initialized) {
+      if (!dynamicData) staticBody = buildBody();
+      if (!dynamicTransform) staticLocal = localMatrix(component, { position: props.position, scale: props.scale });
+      initialized = true;
+    }
+    if (!dynamicTransform && !dynamicData) {
+      if (world !== cachedWorld) {
+        cachedWorld = world;
+        cachedJson = `{"kind":"sprite","component":"Sprite3D",${staticBody},"matrix":${formatMatrix(multiply(world, staticLocal))}}`;
+      }
+      objects.push(cachedJson);
+      return;
+    }
+    const body = dynamicData ? buildBody() : staticBody;
+    const local = dynamicTransform ? localMatrix(component, { position: props.position, scale: props.scale }) : staticLocal;
+    objects.push(`{"kind":"sprite","component":"Sprite3D",${body},"matrix":${formatMatrix(multiply(world, local))}}`);
   });
   cleanup(remove);
   return null;
@@ -2365,7 +2996,20 @@ export function Sprite3D(props: Sprite3DProps): null {
 export function Reflector3D(props: Reflector3DProps): null {
   const component = "Reflector3D";
   const parent = requireParent(component, Scene3DContext());
-  const remove = parent.add((world, _lights, objects) => {
+  const dynamicTransform = hasDynamicLocal(props);
+  const dynamicData =
+    typeof props.width === "function" ||
+    typeof props.depth === "function" ||
+    typeof props.color === "function" ||
+    typeof props.reflectivity === "function" ||
+    typeof props.fresnel === "function" ||
+    typeof props.roughness === "function";
+  let initialized = false;
+  let staticLocal: Matrix = IDENTITY;
+  let staticBody = "";
+  let cachedWorld: Matrix | null = null;
+  let cachedJson = "";
+  const buildBody = (): string => {
     const width = positive(component, "width", props.width === undefined ? 10 : read(props.width));
     const depth = positive(component, "depth", props.depth === undefined ? 10 : read(props.depth));
     const color = props.color === undefined ? [1, 1, 1] : colorInputJson(component, read(props.color)).slice(0, 3);
@@ -2382,19 +3026,25 @@ export function Reflector3D(props: Reflector3DProps): null {
     const reflectivity = unitProp("reflectivity", props.reflectivity, 0.6);
     const fresnel = unitProp("fresnel", props.fresnel, 0.5);
     const roughness = unitProp("roughness", props.roughness, 0);
-    objects.push(
-      JSON.stringify({
-        kind: "reflector",
-        component,
-        width,
-        depth,
-        color,
-        reflectivity,
-        fresnel,
-        roughness,
-        matrix: multiply(world, localMatrix(component, props)),
-      }),
-    );
+    return `"width":${width},"depth":${depth},"color":${JSON.stringify(color)},"reflectivity":${reflectivity},"fresnel":${fresnel},"roughness":${roughness}`;
+  };
+  const remove = parent.add((world, _lights, objects) => {
+    if (!initialized) {
+      if (!dynamicData) staticBody = buildBody();
+      if (!dynamicTransform) staticLocal = localMatrix(component, props);
+      initialized = true;
+    }
+    if (!dynamicTransform && !dynamicData) {
+      if (world !== cachedWorld) {
+        cachedWorld = world;
+        cachedJson = `{"kind":"reflector","component":"Reflector3D",${staticBody},"matrix":${formatMatrix(multiply(world, staticLocal))}}`;
+      }
+      objects.push(cachedJson);
+      return;
+    }
+    const body = dynamicData ? buildBody() : staticBody;
+    const local = dynamicTransform ? localMatrix(component, props) : staticLocal;
+    objects.push(`{"kind":"reflector","component":"Reflector3D",${body},"matrix":${formatMatrix(multiply(world, local))}}`);
   });
   cleanup(remove);
   return null;
@@ -2403,16 +3053,19 @@ export function Reflector3D(props: Reflector3DProps): null {
 export function Edges3D(props: Edges3DProps): null {
   const component = "Edges3D";
   const parent = requireParent(component, Scene3DContext());
-  const remove = parent.add((world, _lights, objects) => {
-    const geometry = props.geometry;
-    const src = props.src;
-    if ((geometry !== undefined) === (src !== undefined)) {
-      throw new Error(`${component}: give exactly one of geometry or src`);
-    }
-    if (geometry !== undefined && !GEOMETRIES.includes(geometry)) {
-      throw new Error(`${component}: unknown geometry "${geometry}"; use one of ${GEOMETRIES.join(", ")}`);
-    }
-    const args = (props.args ?? []).map((value) => finite(component, "args", value));
+  const dynamicTransform = hasDynamicLocal(props);
+  const dynamicData =
+    typeof props.threshold === "function" ||
+    typeof props.width === "function" ||
+    typeof props.color === "function" ||
+    typeof props.opacity === "function";
+  let initialized = false;
+  let staticPrefix = "";
+  let staticLocal: Matrix = IDENTITY;
+  let staticBody = "";
+  let cachedWorld: Matrix | null = null;
+  let cachedJson = "";
+  const buildBody = (): string => {
     const threshold = props.threshold === undefined ? 15 : finite(component, "threshold", read(props.threshold));
     if (threshold < 0 || threshold > 180) {
       throw new Error(`${component}: threshold must be from 0 to 180, got ${threshold}`);
@@ -2423,20 +3076,35 @@ export function Edges3D(props: Edges3DProps): null {
     if (opacity < 0 || opacity > 1) {
       throw new Error(`${component}: opacity must be from 0 to 1, got ${opacity}`);
     }
-    objects.push(
-      JSON.stringify({
-        kind: "edges",
-        component,
-        geometry: geometry ?? null,
-        args,
-        src: src ?? null,
-        threshold,
-        width,
-        color,
-        opacity,
-        matrix: multiply(world, localMatrix(component, props)),
-      }),
-    );
+    return `"threshold":${threshold},"width":${width},"color":${JSON.stringify(color)},"opacity":${opacity}`;
+  };
+  const remove = parent.add((world, _lights, objects) => {
+    if (!initialized) {
+      const geometry = props.geometry;
+      const src = props.src;
+      if ((geometry !== undefined) === (src !== undefined)) {
+        throw new Error(`${component}: give exactly one of geometry or src`);
+      }
+      if (geometry !== undefined && !GEOMETRIES.includes(geometry)) {
+        throw new Error(`${component}: unknown geometry "${geometry}"; use one of ${GEOMETRIES.join(", ")}`);
+      }
+      const args = (props.args ?? []).map((value) => finite(component, "args", value));
+      staticPrefix = `{"kind":"edges","component":"Edges3D","geometry":${JSON.stringify(geometry ?? null)},"args":${JSON.stringify(args)},"src":${JSON.stringify(src ?? null)},`;
+      if (!dynamicData) staticBody = buildBody();
+      if (!dynamicTransform) staticLocal = localMatrix(component, props);
+      initialized = true;
+    }
+    if (!dynamicTransform && !dynamicData) {
+      if (world !== cachedWorld) {
+        cachedWorld = world;
+        cachedJson = `${staticPrefix}${staticBody},"matrix":${formatMatrix(multiply(world, staticLocal))}}`;
+      }
+      objects.push(cachedJson);
+      return;
+    }
+    const body = dynamicData ? buildBody() : staticBody;
+    const local = dynamicTransform ? localMatrix(component, props) : staticLocal;
+    objects.push(`${staticPrefix}${body},"matrix":${formatMatrix(multiply(world, local))}}`);
   });
   cleanup(remove);
   return null;
@@ -2634,9 +3302,26 @@ export function svgTexture(
   svg: string,
   width: number,
   height: number,
-  options: { embeds?: Record<string, SvgEmbed3D>; repeat?: Vec2; offset?: Vec2; rotation?: number } = {},
+  options: {
+    embeds?: Record<string, SvgEmbed3D>;
+    repeat?: Vec2;
+    offset?: Vec2;
+    rotation?: number;
+    wrap?: TextureWrap3D;
+    filter?: TextureFilter3D;
+  } = {},
 ): TextureSource3D {
-  const out: { svg: string; width: number; height: number; embeds?: Record<string, SvgEmbed3D>; repeat?: Vec2; offset?: Vec2; rotation?: number } = {
+  const out: {
+    svg: string;
+    width: number;
+    height: number;
+    embeds?: Record<string, SvgEmbed3D>;
+    repeat?: Vec2;
+    offset?: Vec2;
+    rotation?: number;
+    wrap?: TextureWrap3D;
+    filter?: TextureFilter3D;
+  } = {
     svg,
     width,
     height,
@@ -2645,6 +3330,8 @@ export function svgTexture(
   if (options.repeat !== undefined) out.repeat = options.repeat;
   if (options.offset !== undefined) out.offset = options.offset;
   if (options.rotation !== undefined) out.rotation = options.rotation;
+  if (options.wrap !== undefined) out.wrap = options.wrap;
+  if (options.filter !== undefined) out.filter = options.filter;
   return out;
 }
 
@@ -2652,9 +3339,18 @@ export function sceneTexture(
   scene: Scene3DDesc | string,
   width: number,
   height: number,
-  options: { repeat?: Vec2; offset?: Vec2; rotation?: number } = {},
+  options: { repeat?: Vec2; offset?: Vec2; rotation?: number; wrap?: TextureWrap3D; filter?: TextureFilter3D } = {},
 ): TextureSource3D {
-  const out: { scene: Scene3DDesc | string; width: number; height: number; repeat?: Vec2; offset?: Vec2; rotation?: number } = {
+  const out: {
+    scene: Scene3DDesc | string;
+    width: number;
+    height: number;
+    repeat?: Vec2;
+    offset?: Vec2;
+    rotation?: number;
+    wrap?: TextureWrap3D;
+    filter?: TextureFilter3D;
+  } = {
     scene: typeof scene === "string" ? scene : sceneDesc(scene),
     width,
     height,
@@ -2662,6 +3358,8 @@ export function sceneTexture(
   if (options.repeat !== undefined) out.repeat = options.repeat;
   if (options.offset !== undefined) out.offset = options.offset;
   if (options.rotation !== undefined) out.rotation = options.rotation;
+  if (options.wrap !== undefined) out.wrap = options.wrap;
+  if (options.filter !== undefined) out.filter = options.filter;
   return out;
 }
 
@@ -2967,6 +3665,7 @@ export function shaderMaterial(wgsl: string, options: ShaderMaterialOptions3D = 
   const mat: Material3D = {
     shader: {
       wgsl,
+      ...(options.vertexWgsl !== undefined ? { vertexWgsl: options.vertexWgsl } : {}),
       ...(options.time !== undefined ? { time: options.time } : {}),
       ...(options.uniforms !== undefined ? { uniforms: options.uniforms } : {}),
       ...(options.transparent !== undefined ? { transparent: options.transparent } : {}),

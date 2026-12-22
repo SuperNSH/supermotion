@@ -1,4 +1,5 @@
 use std::f32::consts::{PI, TAU};
+use std::sync::OnceLock;
 
 use glam::Vec3;
 
@@ -33,6 +34,7 @@ impl EnvMap {
         let mut reader = Reader { bytes: pixels, position: 0 };
         let mut texels = Vec::with_capacity(width as usize * height as usize);
         let mut row = vec![[0u8; 4]; width as usize];
+        let exp_lut = rgbe_exp_lut();
         for _ in 0..height {
             if width >= 8 && reader.peek() == [2, 2, (width >> 8) as u8, (width & 0xff) as u8] {
                 reader.take(4)?;
@@ -42,7 +44,7 @@ impl EnvMap {
                 row.copy_from_slice(bytes.as_chunks::<4>().0);
             }
             for pixel in &row {
-                texels.push(rgbe_to_linear(*pixel));
+                texels.push(rgbe_to_linear_with_lut(*pixel, exp_lut));
             }
         }
         Self::from_texels(width, height, texels)
@@ -140,6 +142,7 @@ fn check_size(width: u32, height: u32) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
 fn direction(u: f32, v: f32) -> Vec3 {
     let theta = v * PI;
     let phi = (u - 0.5) * TAU;
@@ -151,11 +154,15 @@ fn project(width: u32, height: u32, texels: &[Vec3]) -> [Vec3; 9] {
     let delta = (PI / height as f32) * (TAU / width as f32);
     for row in 0..height {
         let v = (row as f32 + 0.5) / height as f32;
-        let row_weight = (v * PI).sin() * delta;
+        let (sin_theta, cos_theta) = (v * PI).sin_cos();
+        let row_weight = sin_theta * delta;
+        let row_start = (row * width) as usize;
         for column in 0..width {
-            let radiance = texels[(row * width + column) as usize] * row_weight;
+            let radiance = texels[row_start + column as usize] * row_weight;
             let u = (column as f32 + 0.5) / width as f32;
-            for (coefficient, value) in coefficients.iter_mut().zip(basis(direction(u, v))) {
+            let (sin_phi, cos_phi) = ((u - 0.5) * TAU).sin_cos();
+            let dir = Vec3::new(sin_theta * cos_phi, cos_theta, sin_theta * sin_phi);
+            for (coefficient, value) in coefficients.iter_mut().zip(basis(dir)) {
                 *coefficient += radiance * value;
             }
         }
@@ -295,12 +302,22 @@ fn rle_scanline(reader: &mut Reader, row: &mut [[u8; 4]]) -> Result<()> {
     Ok(())
 }
 
-fn rgbe_to_linear(pixel: [u8; 4]) -> Vec3 {
+fn rgbe_exp_lut() -> &'static [f32; 256] {
+    static LUT: OnceLock<[f32; 256]> = OnceLock::new();
+    LUT.get_or_init(|| std::array::from_fn(|e| if e == 0 { 0.0 } else { 2.0f32.powi(e as i32 - 136) }))
+}
+
+fn rgbe_to_linear_with_lut(pixel: [u8; 4], exp_lut: &[f32; 256]) -> Vec3 {
     if pixel[3] == 0 {
         return Vec3::ZERO;
     }
-    let scale = 2.0f32.powi(i32::from(pixel[3]) - 136);
+    let scale = exp_lut[usize::from(pixel[3])];
     Vec3::new(f32::from(pixel[0]), f32::from(pixel[1]), f32::from(pixel[2])) * scale
+}
+
+#[cfg(test)]
+fn rgbe_to_linear(pixel: [u8; 4]) -> Vec3 {
+    rgbe_to_linear_with_lut(pixel, rgbe_exp_lut())
 }
 
 #[cfg(test)]

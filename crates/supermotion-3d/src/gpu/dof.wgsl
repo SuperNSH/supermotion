@@ -1,5 +1,38 @@
 const DOF_TAPS: u32 = 32u;
-const GOLDEN_ANGLE: f32 = 2.3999632;
+const DOF_DISK: array<vec3f, 32> = array<vec3f, 32>(
+    vec3f(0.12500000, 0.00000000, 0.12500000),
+    vec3f(-0.15964504, 0.14624794, 0.21650635),
+    vec3f(0.02443622, -0.27843827, 0.27950850),
+    vec3f(0.20122226, 0.26245876, 0.33071891),
+    vec3f(-0.36926756, -0.06531819, 0.37500000),
+    vec3f(0.34980243, -0.22251575, 0.41457810),
+    vec3f(-0.11700200, 0.43524192, 0.45069391),
+    vec3f(-0.22313574, -0.42963408, 0.48412292),
+    vec3f(0.48411516, 0.17679795, 0.51538820),
+    vec3f(-0.50364105, 0.20789586, 0.54486237),
+    vec3f(0.24278814, -0.51882456, 0.57282196),
+    vec3f(0.17941456, 0.57200124, 0.59947894),
+    vec3f(-0.54075712, -0.31337955, 0.62500000),
+    vec3f(0.63436947, -0.13946461, 0.64951905),
+    vec3f(-0.38714562, 0.55067529, 0.67314560),
+    vec3f(-0.08943996, -0.69019960, 0.69597055),
+    vec3f(0.54907198, 0.46275800, 0.71807033),
+    vec3f(-0.73887846, 0.03055532, 0.73950997),
+    vec3f(0.53895484, -0.53633262, 0.76034532),
+    vec3f(-0.03605775, 0.77979154, 0.78062475),
+    vec3f(-0.51281790, -0.61452649, 0.80039053),
+    vec3f(0.81235966, 0.10930133, 0.81967982),
+    vec3f(-0.68831033, 0.47890907, 0.83852549),
+    vec3f(0.18808549, -0.83606151, 0.85695683),
+    vec3f(0.43503381, 0.75919074, 0.87500000),
+    vec3f(-0.85044861, -0.27131561, 0.89267855),
+    vec3f(0.82610211, -0.38168090, 0.91001374),
+    vec3f(-0.35788752, 0.85515585, 0.92702481),
+    vec3f(-0.31940807, -0.88803349, 0.94372930),
+    vec3f(0.84990902, 0.44668743, 0.96014322),
+    vec3f(-0.94403442, 0.24884535, 0.97628121),
+    vec3f(0.53659504, -0.83453027, 0.99215674),
+);
 
 struct DofParams {
     params0: vec4f,
@@ -10,7 +43,6 @@ struct DofParams {
 @group(0) @binding(1) var radiance: texture_2d<f32>;
 @group(0) @binding(2) var linear_sampler: sampler;
 @group(0) @binding(3) var depth_single: texture_depth_2d;
-@group(0) @binding(4) var depth_msaa: texture_depth_multisampled_2d;
 
 @vertex
 fn vs_main(@builtin(vertex_index) index: u32) -> @builtin(position) vec4f {
@@ -60,9 +92,9 @@ fn fs_single(@builtin(position) position: vec4f) -> @location(0) vec4f {
     var acc = max(center_col, vec4f(0.0));
     var total_w = 1.0;
     for (var i = 0u; i < DOF_TAPS; i++) {
-        let r = sqrt((f32(i) + 0.5) / f32(DOF_TAPS));
-        let theta = f32(i) * GOLDEN_ANGLE;
-        let sample_px = position.xy + vec2f(r * cos(theta), r * sin(theta)) * center_coc;
+        let disk = DOF_DISK[i];
+        let r = disk.z;
+        let sample_px = position.xy + disk.xy * center_coc;
         let sample_col = max(textureSampleLevel(radiance, linear_sampler, sample_px * inv_size, 0.0), vec4f(0.0));
         let p0 = clamp(vec2i(floor(sample_px - vec2f(0.5))), vec2i(0), max_coord);
         let p1 = clamp(p0 + vec2i(1, 1), vec2i(0), max_coord);
@@ -70,48 +102,6 @@ fn fs_single(@builtin(position) position: vec4f) -> @location(0) vec4f {
         let d10 = textureLoad(depth_single, vec2i(p1.x, p0.y), 0);
         let d01 = textureLoad(depth_single, vec2i(p0.x, p1.y), 0);
         let d11 = textureLoad(depth_single, p1, 0);
-        let sample_z = linearize_depth(min(min(d00, d10), min(d01, d11)));
-        let sample_coc = compute_coc(sample_z);
-        let w = tap_weight(center_z, center_coc, r, sample_z, sample_coc);
-        acc += sample_col * w;
-        total_w += w;
-    }
-    return min(acc / total_w, vec4f(65504.0));
-}
-
-fn load_depth_msaa(coord: vec2i) -> f32 {
-    let d0 = textureLoad(depth_msaa, coord, 0);
-    let d1 = textureLoad(depth_msaa, coord, 1);
-    let d2 = textureLoad(depth_msaa, coord, 2);
-    let d3 = textureLoad(depth_msaa, coord, 3);
-    return min(min(d0, d1), min(d2, d3));
-}
-
-@fragment
-fn fs_msaa(@builtin(position) position: vec4f) -> @location(0) vec4f {
-    let size_i = vec2i(textureDimensions(radiance));
-    let max_coord = size_i - vec2i(1);
-    let inv_size = vec2f(1.0) / vec2f(size_i);
-    let center_coord = clamp(vec2i(floor(position.xy)), vec2i(0), max_coord);
-    let center_col = textureLoad(radiance, center_coord, 0);
-    let center_z = linearize_depth(load_depth_msaa(center_coord));
-    let center_coc = compute_coc(center_z);
-    if center_coc <= 1e-4 {
-        return center_col;
-    }
-    var acc = max(center_col, vec4f(0.0));
-    var total_w = 1.0;
-    for (var i = 0u; i < DOF_TAPS; i++) {
-        let r = sqrt((f32(i) + 0.5) / f32(DOF_TAPS));
-        let theta = f32(i) * GOLDEN_ANGLE;
-        let sample_px = position.xy + vec2f(r * cos(theta), r * sin(theta)) * center_coc;
-        let sample_col = max(textureSampleLevel(radiance, linear_sampler, sample_px * inv_size, 0.0), vec4f(0.0));
-        let p0 = clamp(vec2i(floor(sample_px - vec2f(0.5))), vec2i(0), max_coord);
-        let p1 = clamp(p0 + vec2i(1, 1), vec2i(0), max_coord);
-        let d00 = load_depth_msaa(p0);
-        let d10 = load_depth_msaa(vec2i(p1.x, p0.y));
-        let d01 = load_depth_msaa(vec2i(p0.x, p1.y));
-        let d11 = load_depth_msaa(p1);
         let sample_z = linearize_depth(min(min(d00, d10), min(d01, d11)));
         let sample_coc = compute_coc(sample_z);
         let w = tap_weight(center_z, center_coc, r, sample_z, sample_coc);

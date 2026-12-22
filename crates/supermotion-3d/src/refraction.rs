@@ -125,20 +125,26 @@ fn downsample(source: &Mip, floor_halving: bool, threads: usize) -> Mip {
     } else {
         (source.width.div_ceil(2), source.height.div_ceil(2))
     };
-    let mut texels = vec![Vec4::ZERO; width as usize * height as usize];
-    let rows = height.div_ceil((threads as u32).clamp(1, height));
-    let bands = texels.chunks_mut(rows as usize * width as usize);
-    std::thread::scope(|scope| {
-        for (band, chunk) in bands.enumerate() {
-            scope.spawn(move || {
-                for (offset, cell) in chunk.iter_mut().enumerate() {
-                    let x = offset % width as usize;
-                    let y = band * rows as usize + offset / width as usize;
-                    *cell = box_filter(&source.texels, source.width, source.height, x, y);
-                }
-            });
+    let (w, h) = (width as usize, height as usize);
+    let mut texels = vec![Vec4::ZERO; w * h];
+    let fill_band = |first_y: usize, chunk: &mut [Vec4]| {
+        for (row_offset, dst_row) in chunk.chunks_exact_mut(w).enumerate() {
+            let y = first_y + row_offset;
+            for (x, cell) in dst_row.iter_mut().enumerate() {
+                *cell = box_filter(&source.texels, source.width, source.height, x, y);
+            }
         }
-    });
+    };
+    if threads <= 1 || w * h < 4096 {
+        fill_band(0, &mut texels);
+    } else {
+        let rows = height.div_ceil((threads as u32).clamp(1, height)) as usize;
+        std::thread::scope(|scope| {
+            for (band, chunk) in texels.chunks_mut(rows * w).enumerate() {
+                scope.spawn(move || fill_band(band * rows, chunk));
+            }
+        });
+    }
     Mip { width, height, texels }
 }
 

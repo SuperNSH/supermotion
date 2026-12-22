@@ -567,8 +567,9 @@ fn shadow_factor(position: vec3f, normal: vec3f, light: Light) -> f32 {
         return 1.0;
     }
     let params = layer.params;
-    let depth = ndc.z
-        - select(SHADOW_BIAS, params.w * (params.z - ndc.z) * (params.z - ndc.z), local);
+    let default_bias = select(SHADOW_BIAS, params.w * (params.z - ndc.z) * (params.z - ndc.z), local);
+    let bias = select(default_bias, light.radiance.w, light.radiance.w >= 0.0);
+    let depth = ndc.z - bias;
     let inv_size = params.y;
     let hi = size - 0.5;
     let layer_index = u32(index);
@@ -1137,6 +1138,13 @@ fn shade(
             if light.kind.y > 0.5 {
                 falloff = smoothstep_clamped(light.cone.x, light.cone.y, dot(-to_light, light.axis.xyz));
             }
+            let range = light.kind.w;
+            if range > 0.0 {
+                let d_over_r = sqrt(distance2) / range;
+                let ratio2 = d_over_r * d_over_r;
+                let win = clamp(1.0 - ratio2 * ratio2, 0.0, 1.0);
+                falloff *= win * win;
+            }
             if falloff <= 0.0 {
                 continue;
             }
@@ -1445,6 +1453,13 @@ fn shade_no_coat(
             var falloff = 1.0;
             if light.kind.y > 0.5 {
                 falloff = smoothstep_clamped(light.cone.x, light.cone.y, dot(-to_light, light.axis.xyz));
+            }
+            let range = light.kind.w;
+            if range > 0.0 {
+                let d_over_r = sqrt(distance2) / range;
+                let ratio2 = d_over_r * d_over_r;
+                let win = clamp(1.0 - ratio2 * ratio2, 0.0, 1.0);
+                falloff *= win * win;
             }
             if falloff <= 0.0 {
                 continue;

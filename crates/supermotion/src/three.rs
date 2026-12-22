@@ -8,7 +8,6 @@ use std::sync::{
 
 use base64::Engine as _;
 use glam::Vec2;
-use nsh_media::{Frame, FrameSize, encode_png};
 use nsh_render::{FontRegistry, SharedGpuContext, TextureSource, rasterize_svg};
 use nsh_scene::{
     DisplayItem, DisplayList,
@@ -28,8 +27,13 @@ pub(crate) const RESOLVED: &str = "supermotion-3d:";
 const MAX_DESCRIPTIONS: usize = 128;
 const MAX_DESCRIPTION_BYTES: usize = 64 << 20;
 pub(crate) const MAX_SCENE_BYTES: usize = 8 << 20;
-const MAX_RENDERED: usize = 8;
+const MAX_RENDERED: usize = 32;
 const MAX_MESHES: usize = 256;
+const MAX_MODELS: usize = 32;
+const MAX_ANIMATED_MODELS: usize = 16;
+const MAX_TEXTURES: usize = 128;
+const MAX_ENV_MAPS: usize = 16;
+const MAX_LUTS: usize = 16;
 const MAX_SVG_TEXTURES: usize = 64;
 const MAX_SCENE_TEXTURES: usize = 32;
 const MAX_TEXTURE_CACHE_BYTES: usize = 256 << 20;
@@ -258,6 +262,15 @@ impl<V> Lru<V> {
         let (_, key) = self.order.pop_first()?;
         self.entries.remove(&key).map(|(value, _)| value)
     }
+
+    fn insert_bounded(&mut self, key: String, value: V, limit: usize) {
+        self.insert(key, value);
+        while self.len() > limit {
+            if self.pop_oldest().is_none() {
+                break;
+            }
+        }
+    }
 }
 
 struct CachedTexture {
@@ -306,11 +319,11 @@ pub(crate) struct SceneAssets {
     fallback_fonts: OnceLock<Arc<FontRegistry>>,
     outlines: RwLock<FxHashMap<String, Outline>>,
     meshes: Mutex<MeshCache>,
-    models: RwLock<HashMap<String, Arc<Vec<ModelPart>>>>,
-    animated_models: RwLock<HashMap<String, Arc<ModelAsset>>>,
-    textures: RwLock<HashMap<String, Arc<Texture>>>,
-    env_maps: RwLock<HashMap<String, Arc<EnvMap>>>,
-    luts: RwLock<HashMap<String, Arc<Lut3D>>>,
+    models: Mutex<Lru<Arc<Vec<ModelPart>>>>,
+    animated_models: Mutex<Lru<Arc<ModelAsset>>>,
+    textures: Mutex<Lru<Arc<Texture>>>,
+    env_maps: Mutex<Lru<Arc<EnvMap>>>,
+    luts: Mutex<Lru<Arc<Lut3D>>>,
     svg_textures: Mutex<TextureCache>,
     scene_textures: Mutex<TextureCache>,
 }
@@ -323,11 +336,11 @@ impl SceneAssets {
             fallback_fonts: OnceLock::new(),
             outlines: RwLock::default(),
             meshes: Mutex::new(MeshCache::new(MAX_MESHES)),
-            models: RwLock::default(),
-            animated_models: RwLock::default(),
-            textures: RwLock::default(),
-            env_maps: RwLock::default(),
-            luts: RwLock::default(),
+            models: Mutex::default(),
+            animated_models: Mutex::default(),
+            textures: Mutex::default(),
+            env_maps: Mutex::default(),
+            luts: Mutex::default(),
             svg_textures: Mutex::new(TextureCache::new(MAX_SVG_TEXTURES, MAX_TEXTURE_CACHE_BYTES)),
             scene_textures: Mutex::new(TextureCache::new(MAX_SCENE_TEXTURES, MAX_TEXTURE_CACHE_BYTES)),
         }
@@ -377,7 +390,7 @@ pub(crate) fn render_preview_rgba(
                     let gpu_result = {
                         let _queue = shared.lock_queue();
                         renderer.encode_and_submit(&scene, width, height).and_then(|gpu_image| {
-                            let read = gpu_image.read(shared.device(), shared.queue());
+                            let read = renderer.read_image(&gpu_image);
                             renderer.recycle(gpu_image.texture);
                             read
                         })
@@ -497,6 +510,7 @@ impl ThreeScenes {
         let mut hasher = blake3::Hasher::new();
         hasher.update(b"supermotion-3d:mb\0");
         hasher.update(&(scenes.len() as u32).to_le_bytes());
+        let mut scene_digests = Vec::with_capacity(scenes.len());
         for scene in scenes {
             if scene.len() > MAX_SCENE_BYTES {
                 return Err(Error::invalid(format!(
@@ -504,14 +518,16 @@ impl ThreeScenes {
                     scene.len()
                 )));
             }
+            let digest = blake3::hash(scene.as_bytes());
             hasher.update(&(scene.len() as u64).to_le_bytes());
-            hasher.update(scene.as_bytes());
+            hasher.update(digest.as_bytes());
+            scene_digests.push(digest);
         }
         let hash = hasher.finalize().to_hex().to_string();
         let mut state = self.lock();
         let mut interned = Vec::with_capacity(scenes.len());
-        for scene in scenes {
-            let scene_hash = blake3::hash(scene.as_bytes()).to_hex().to_string();
+        for (scene, digest) in scenes.iter().zip(scene_digests) {
+            let scene_hash = digest.to_hex().to_string();
             let shared = if let Some(existing) = state.descriptions.get(&scene_hash).cloned() {
                 existing
             } else {
@@ -735,10 +751,27 @@ fn decode_data_uri(uri: &str) -> supermotion_3d::Result<Vec<u8>> {
     if !header.ends_with(";base64") {
         return Err(supermotion_3d::Error::new("data URI must be base64 encoded"));
     }
-    let cleaned: String = payload.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    let cleaned: std::borrow::Cow<'_, str> = if payload.bytes().any(|b| b.is_ascii_whitespace()) {
+        std::borrow::Cow::Owned(payload.chars().filter(|c| !c.is_ascii_whitespace()).collect())
+    } else {
+        std::borrow::Cow::Borrowed(payload)
+    };
     base64::engine::general_purpose::STANDARD
-        .decode(cleaned)
+        .decode(cleaned.as_bytes())
         .map_err(|error| supermotion_3d::Error::new(format!("decoding data URI: {error}")))
+}
+
+fn encode_embed_png(width: u32, height: u32, rgba: &[u8]) -> supermotion_3d::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    let mut encoder = png::Encoder::new(&mut bytes, width, height);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    encoder.set_compression(png::Compression::Fast);
+    encoder.set_filter(png::Filter::NoFilter);
+    let mut writer = encoder.write_header().map_err(|error| supermotion_3d::Error::new(error.to_string()))?;
+    writer.write_image_data(rgba).map_err(|error| supermotion_3d::Error::new(error.to_string()))?;
+    writer.finish().map_err(|error| supermotion_3d::Error::new(error.to_string()))?;
+    Ok(bytes)
 }
 
 fn depth_exceeded() -> supermotion_3d::Error {
@@ -766,7 +799,7 @@ impl SharedLoader<'_> {
             // why: the encode lock is taken inside the queue lock, never the other way, so Vulkan workers cannot deadlock.
             let _queue = shared.lock_queue();
             let gpu_image = renderer.encode_and_submit(&child_scene, width, height)?;
-            let image = gpu_image.read(shared.device(), shared.queue())?;
+            let image = renderer.read_image(&gpu_image)?;
             renderer.recycle(gpu_image.texture);
             image.rgba
         } else {
@@ -778,18 +811,16 @@ impl SharedLoader<'_> {
 
 impl Assets for SharedLoader<'_> {
     fn model(&mut self, src: &str) -> supermotion_3d::Result<Arc<Vec<ModelPart>>> {
-        if let Some(parts) = self.assets.models.read().unwrap_or_else(PoisonError::into_inner).get(src) {
+        if let Some(parts) = self.assets.models.lock().unwrap_or_else(PoisonError::into_inner).get(src) {
             return Ok(parts.clone());
         }
         let parts = Arc::new(supermotion_3d::load_gltf(&read(&self.assets.assets, src)?)?);
-        Ok(self
-            .assets
-            .models
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .entry(src.to_owned())
-            .or_insert(parts)
-            .clone())
+        self.assets.models.lock().unwrap_or_else(PoisonError::into_inner).insert_bounded(
+            src.to_owned(),
+            parts.clone(),
+            MAX_MODELS,
+        );
+        Ok(parts)
     }
 
     fn animated_model(
@@ -799,64 +830,57 @@ impl Assets for SharedLoader<'_> {
         time: f32,
         looping: bool,
     ) -> supermotion_3d::Result<Vec<ModelPart>> {
-        if let Some(asset) = self.assets.animated_models.read().unwrap_or_else(PoisonError::into_inner).get(src) {
+        if let Some(asset) =
+            self.assets.animated_models.lock().unwrap_or_else(PoisonError::into_inner).get(src).cloned()
+        {
             return asset.evaluate(clip, time, looping);
         }
         let asset = Arc::new(supermotion_3d::load_gltf_asset(&read(&self.assets.assets, src)?)?);
-        let asset = self
-            .assets
-            .animated_models
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .entry(src.to_owned())
-            .or_insert(asset)
-            .clone();
+        self.assets.animated_models.lock().unwrap_or_else(PoisonError::into_inner).insert_bounded(
+            src.to_owned(),
+            asset.clone(),
+            MAX_ANIMATED_MODELS,
+        );
         asset.evaluate(clip, time, looping)
     }
 
     fn texture(&mut self, src: &str) -> supermotion_3d::Result<Arc<Texture>> {
-        if let Some(texture) = self.assets.textures.read().unwrap_or_else(PoisonError::into_inner).get(src) {
+        if let Some(texture) = self.assets.textures.lock().unwrap_or_else(PoisonError::into_inner).get(src) {
             return Ok(texture.clone());
         }
         let texture = Arc::new(Texture::from_encoded(&read(&self.assets.assets, src)?)?);
-        Ok(self
-            .assets
-            .textures
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .entry(src.to_owned())
-            .or_insert(texture)
-            .clone())
+        self.assets.textures.lock().unwrap_or_else(PoisonError::into_inner).insert_bounded(
+            src.to_owned(),
+            texture.clone(),
+            MAX_TEXTURES,
+        );
+        Ok(texture)
     }
 
     fn env_map(&mut self, src: &str) -> supermotion_3d::Result<Arc<EnvMap>> {
-        if let Some(map) = self.assets.env_maps.read().unwrap_or_else(PoisonError::into_inner).get(src) {
+        if let Some(map) = self.assets.env_maps.lock().unwrap_or_else(PoisonError::into_inner).get(src) {
             return Ok(map.clone());
         }
         let map = Arc::new(EnvMap::load(&read(&self.assets.assets, src)?)?);
-        Ok(self
-            .assets
-            .env_maps
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .entry(src.to_owned())
-            .or_insert(map)
-            .clone())
+        self.assets.env_maps.lock().unwrap_or_else(PoisonError::into_inner).insert_bounded(
+            src.to_owned(),
+            map.clone(),
+            MAX_ENV_MAPS,
+        );
+        Ok(map)
     }
 
     fn lut(&mut self, src: &str) -> supermotion_3d::Result<Arc<Lut3D>> {
-        if let Some(lut) = self.assets.luts.read().unwrap_or_else(PoisonError::into_inner).get(src) {
+        if let Some(lut) = self.assets.luts.lock().unwrap_or_else(PoisonError::into_inner).get(src) {
             return Ok(lut.clone());
         }
         let lut = Arc::new(Lut3D::from_bytes(&read(&self.assets.assets, src)?)?);
-        Ok(self
-            .assets
-            .luts
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .entry(src.to_owned())
-            .or_insert(lut)
-            .clone())
+        self.assets.luts.lock().unwrap_or_else(PoisonError::into_inner).insert_bounded(
+            src.to_owned(),
+            lut.clone(),
+            MAX_LUTS,
+        );
+        Ok(lut)
     }
 
     fn font(&mut self, src: &str) -> supermotion_3d::Result<Vec<u8>> {
@@ -943,9 +967,7 @@ impl Assets for SharedLoader<'_> {
                 SvgEmbed::Scene { scene_json, width: ew, height: eh } => {
                     let (rgba, child_depth) = self.render_child_rgba(scene_json, *ew, *eh)?;
                     subtree_depth = subtree_depth.max(child_depth);
-                    let frame = Frame::new(FrameSize::new(*ew, *eh), rgba)
-                        .map_err(|error| supermotion_3d::Error::new(error.to_string()))?;
-                    encode_png(&frame).map_err(|error| supermotion_3d::Error::new(error.to_string()))?
+                    encode_embed_png(*ew, *eh, &rgba)?
                 }
             };
             resolved_embeds.insert(name.clone(), bytes);
@@ -1223,7 +1245,7 @@ mod tests {
         let start = loader.animated_model("slider.gltf", Some(ClipSelector::Name("Slide")), 0.0, true).expect("poses");
         let middle = loader.animated_model("slider.gltf", Some(ClipSelector::Name("Slide")), 0.5, true).expect("poses");
         let spin = loader.animated_model("slider.gltf", Some(ClipSelector::Index(1)), 0.5, true).expect("poses");
-        let held = scenes.scene_assets.animated_models.read().unwrap();
+        let held = scenes.scene_assets.animated_models.lock().unwrap();
         assert_eq!(held.len(), 1, "the model is parsed once for every clip and time");
         drop(held);
         assert_eq!(start[0].matrix.transform_point3(Vec3::ZERO), Vec3::new(-1.5, 0.0, 0.0));
@@ -1246,7 +1268,7 @@ mod tests {
         };
         assert_eq!(*matrix, Mat4::IDENTITY, "the scene JSON poses the model through the same cache");
         assert_eq!(
-            scenes.scene_assets.models.read().unwrap().len(),
+            scenes.scene_assets.models.lock().unwrap().len(),
             0,
             "an animated model is not loaded as a still one"
         );

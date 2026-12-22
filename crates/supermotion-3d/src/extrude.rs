@@ -57,8 +57,21 @@ pub fn extrusion_beveled(contours: &[Vec<Vec2>], depth: f32, bevel_size: f32, be
             polygon.reverse();
         }
     }
-    let mut mesh = Mesh::default();
+    let total_edges: usize = loops.iter().map(Vec::len).sum();
     let beveled = bevel_size > 0.0 && bevel_segments > 0;
+    let ring_quads = if beveled { (bevel_segments as usize + 1) * 2 - 1 } else { 1 };
+    let cap_tris = cover(&loops);
+    let wall_quads = total_edges * ring_quads;
+    let cap_verts = cap_tris.len() * 6;
+    let total_verts = wall_quads * 4 + cap_verts;
+    let total_indices = wall_quads * 6 + cap_verts;
+    let mut mesh = Mesh {
+        positions: Vec::with_capacity(total_verts),
+        normals: Vec::with_capacity(total_verts),
+        uvs: Vec::with_capacity(total_verts),
+        colors: Vec::new(),
+        indices: Vec::with_capacity(total_indices),
+    };
     if !beveled {
         for polygon in &loops {
             let count = polygon.len();
@@ -73,11 +86,10 @@ pub fn extrusion_beveled(contours: &[Vec<Vec2>], depth: f32, bevel_size: f32, be
                 let corners = [a.extend(depth), b.extend(depth), b.extend(0.0), a.extend(0.0)];
                 let normals = [at_a.extend(0.0), at_b.extend(0.0), at_b.extend(0.0), at_a.extend(0.0)];
                 let facing = normal.extend(0.0);
-                triangle(&mut mesh, [corners[0], corners[1], corners[2]], [normals[0], normals[1], normals[2]], facing);
-                triangle(&mut mesh, [corners[0], corners[2], corners[3]], [normals[0], normals[2], normals[3]], facing);
+                quad(&mut mesh, corners, normals, facing);
             }
         }
-        for [a, b, c] in cover(&loops) {
+        for [a, b, c] in cap_tris {
             triangle(&mut mesh, [a.extend(depth), b.extend(depth), c.extend(depth)], [Vec3::Z; 3], Vec3::Z);
             triangle(&mut mesh, [a.extend(0.0), b.extend(0.0), c.extend(0.0)], [Vec3::NEG_Z; 3], Vec3::NEG_Z);
         }
@@ -127,14 +139,13 @@ pub fn extrusion_beveled(contours: &[Vec<Vec2>], depth: f32, bevel_size: f32, be
                     let n01 = (at_a * nr1).extend(nz1).normalize_or(Vec3::Z);
                     let facing =
                         (normal * ((nr0 + nr1) * 0.5)).extend((nz0 + nz1) * 0.5).normalize_or(normal.extend(0.0));
-                    triangle(&mut mesh, [p00, p10, p11], [n00, n10, n11], facing);
-                    triangle(&mut mesh, [p00, p11, p01], [n00, n11, n01], facing);
+                    quad(&mut mesh, [p00, p10, p11, p01], [n00, n10, n11, n01], facing);
                 }
             }
         }
         let z_front = depth + bevel_size;
         let z_back = -bevel_size;
-        for [a, b, c] in cover(&loops) {
+        for [a, b, c] in cap_tris {
             triangle(&mut mesh, [a.extend(z_front), b.extend(z_front), c.extend(z_front)], [Vec3::Z; 3], Vec3::Z);
             triangle(&mut mesh, [a.extend(z_back), b.extend(z_back), c.extend(z_back)], [Vec3::NEG_Z; 3], Vec3::NEG_Z);
         }
@@ -150,6 +161,27 @@ fn miter_offset(n0: Vec2, n1: Vec2) -> Vec2 {
         dir / dir.dot(n0).max(0.5)
     } else {
         n0
+    }
+}
+
+fn quad(mesh: &mut Mesh, corners: [Vec3; 4], normals: [Vec3; 4], facing: Vec3) {
+    let base = mesh.positions.len() as u32;
+    for index in 0..4 {
+        mesh.positions.push(corners[index]);
+        mesh.normals.push(normals[index]);
+        mesh.uvs.push(Vec2::ZERO);
+    }
+    let t0 = (corners[1] - corners[0]).cross(corners[2] - corners[0]);
+    if t0.dot(facing) < 0.0 {
+        mesh.indices.extend([base, base + 2, base + 1]);
+    } else {
+        mesh.indices.extend([base, base + 1, base + 2]);
+    }
+    let t1 = (corners[2] - corners[0]).cross(corners[3] - corners[0]);
+    if t1.dot(facing) < 0.0 {
+        mesh.indices.extend([base, base + 3, base + 2]);
+    } else {
+        mesh.indices.extend([base, base + 2, base + 3]);
     }
 }
 
@@ -175,23 +207,37 @@ fn blend_normal(this: Vec2, other: Vec2) -> Vec2 {
 }
 
 fn cover(loops: &[Vec<Vec2>]) -> Vec<[Vec2; 3]> {
-    let mut heights: Vec<f32> = loops.iter().flatten().map(|point| point.y).collect();
+    let total_verts: usize = loops.iter().map(Vec::len).sum();
+    let mut heights: Vec<f32> = Vec::with_capacity(total_verts);
+    let mut edges: Vec<(Vec2, Vec2)> = Vec::with_capacity(total_verts);
+    for polygon in loops {
+        let count = polygon.len();
+        for i in 0..count {
+            let a = polygon[i];
+            let b = polygon[(i + 1) % count];
+            heights.push(a.y);
+            if a.y != b.y {
+                edges.push((a, b));
+            }
+        }
+    }
     heights.sort_by(f32::total_cmp);
     heights.dedup();
-    let edges: Vec<(Vec2, Vec2)> = loops
-        .iter()
-        .flat_map(|polygon| (0..polygon.len()).map(move |index| (polygon[index], polygon[(index + 1) % polygon.len()])))
-        .filter(|(a, b)| a.y != b.y)
-        .collect();
-    let mut triangles = Vec::new();
+    let mut triangles = Vec::with_capacity(heights.len().saturating_sub(1) * 2);
+    let mut crossings: Vec<(f32, Vec2, Vec2)> = Vec::new();
     for band in heights.windows(2) {
         let (low, high) = (band[0], band[1]);
         let middle = (low + high) / 2.0;
-        let mut crossings: Vec<(f32, Vec2, Vec2)> = edges
-            .iter()
-            .filter(|(a, b)| a.y.min(b.y) <= low && a.y.max(b.y) >= high)
-            .map(|&(a, b)| (x_at(a, b, middle), Vec2::new(x_at(a, b, low), low), Vec2::new(x_at(a, b, high), high)))
-            .collect();
+        crossings.clear();
+        for &(a, b) in &edges {
+            if a.y.min(b.y) <= low && a.y.max(b.y) >= high {
+                crossings.push((
+                    x_at(a, b, middle),
+                    Vec2::new(x_at(a, b, low), low),
+                    Vec2::new(x_at(a, b, high), high),
+                ));
+            }
+        }
         crossings.sort_by(|left, right| left.0.total_cmp(&right.0));
         for pair in crossings.as_chunks::<2>().0 {
             let (left, right) = (pair[0], pair[1]);

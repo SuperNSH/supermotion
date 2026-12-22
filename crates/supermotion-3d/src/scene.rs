@@ -103,6 +103,22 @@ pub(crate) fn check_lights(lights: &[Light]) -> Result<()> {
                 light.shadow_radius
             )));
         }
+        if let Some(bias) = light.shadow_bias
+            && !(bias.is_finite() && bias >= 0.0)
+        {
+            return Err(Error::new(format!("Light: shadowBias must be a finite number 0 or above, not {bias}")));
+        }
+        if !(light.penumbra.is_finite() && (0.0..=1.0).contains(&light.penumbra)) {
+            return Err(Error::new(format!(
+                "Light: penumbra must be a finite number from 0 to 1, not {}",
+                light.penumbra
+            )));
+        }
+        if let Some(distance) = light.distance
+            && !(distance.is_finite() && distance > 0.0)
+        {
+            return Err(Error::new(format!("Light: distance must be a finite number above 0, not {distance}")));
+        }
         if matches!(light.kind, LightKind::RectArea { .. }) {
             rect_area_basis(light)?;
         }
@@ -122,7 +138,10 @@ pub struct Light {
     pub shadow_softness: f32,
     pub shadow_strength: f32,
     pub shadow_radius: f32,
+    pub shadow_bias: Option<f32>,
     pub shadow_bounds: Option<f32>,
+    pub penumbra: f32,
+    pub distance: Option<f32>,
     pub cast_shadow: bool,
 }
 
@@ -138,7 +157,10 @@ impl Default for Light {
             shadow_softness: 1.0,
             shadow_strength: 1.0,
             shadow_radius: 0.0,
+            shadow_bias: None,
             shadow_bounds: None,
+            penumbra: 0.0,
+            distance: None,
             cast_shadow: true,
         }
     }
@@ -230,6 +252,7 @@ pub enum ShaderUniformKind {
 #[derive(Clone, Debug)]
 pub struct ShaderMaterial {
     pub wgsl: Arc<str>,
+    pub vertex_wgsl: Option<Arc<str>>,
     pub time: f32,
     pub uniforms: [Vec4; MAX_SHADER_UNIFORMS],
     pub uniform_layout: Vec<(String, ShaderUniformKind)>,
@@ -239,6 +262,7 @@ pub struct ShaderMaterial {
 impl PartialEq for ShaderMaterial {
     fn eq(&self, other: &Self) -> bool {
         self.wgsl.as_ref() == other.wgsl.as_ref()
+            && self.vertex_wgsl.as_deref() == other.vertex_wgsl.as_deref()
             && self.time.to_bits() == other.time.to_bits()
             && self.transparent == other.transparent
             && self.uniform_layout == other.uniform_layout
@@ -254,6 +278,7 @@ impl ShaderMaterial {
     pub fn new(wgsl: impl Into<Arc<str>>) -> Self {
         Self {
             wgsl: wgsl.into(),
+            vertex_wgsl: None,
             time: 0.0,
             uniforms: [Vec4::ZERO; MAX_SHADER_UNIFORMS],
             uniform_layout: Vec::new(),
@@ -270,6 +295,18 @@ impl ShaderMaterial {
                 "material shader wgsl is {} bytes; limit is {MAX_SHADER_BYTES} bytes",
                 self.wgsl.len()
             )));
+        }
+        if let Some(vertex_wgsl) = &self.vertex_wgsl {
+            if vertex_wgsl.trim().is_empty() {
+                return Err(Error::new("material shader vertexWgsl must not be empty"));
+            }
+            if vertex_wgsl.len() > MAX_SHADER_BYTES {
+                return Err(Error::new(format!(
+                    "material shader vertexWgsl is {} bytes; limit is {MAX_SHADER_BYTES} bytes",
+                    vertex_wgsl.len()
+                )));
+            }
+            validate_wgsl_source(vertex_wgsl)?;
         }
         if !self.time.is_finite() {
             return Err(Error::new(format!("material shader time must be a finite number, not {}", self.time)));
@@ -1066,6 +1103,12 @@ pub enum Object {
         color: Vec4,
         matrix: Mat4,
     },
+    LineSegments {
+        segments: Vec<[Vec3; 2]>,
+        width: f32,
+        color: Vec4,
+        matrix: Mat4,
+    },
     Points {
         positions: Vec<Vec3>,
         colors: Vec<Vec4>,
@@ -1298,6 +1341,8 @@ pub struct PostFx {
     pub grain_seed: u32,
     pub lut: Option<Arc<Lut3D>>,
     pub lut_intensity: f32,
+    pub halation: f32,
+    pub halation_threshold: f32,
 }
 
 impl Default for PostFx {
@@ -1311,6 +1356,8 @@ impl Default for PostFx {
             grain_seed: 0,
             lut: None,
             lut_intensity: 1.0,
+            halation: 0.0,
+            halation_threshold: 0.8,
         }
     }
 }
@@ -1353,6 +1400,18 @@ impl PostFx {
                 self.lut_intensity
             )));
         }
+        if !(self.halation.is_finite() && (0.0..=1.0).contains(&self.halation)) {
+            return Err(Error::new(format!(
+                "Scene3D: post halation must be finite and from 0 to 1, not {}",
+                self.halation
+            )));
+        }
+        if !(self.halation_threshold.is_finite() && (0.0..=1.0).contains(&self.halation_threshold)) {
+            return Err(Error::new(format!(
+                "Scene3D: post halationThreshold must be finite and from 0 to 1, not {}",
+                self.halation_threshold
+            )));
+        }
         if let Some(lut) = &self.lut {
             lut.check()?;
         }
@@ -1365,6 +1424,7 @@ impl PostFx {
             || self.saturation != 1.0
             || self.contrast != 1.0
             || self.grain > 0.0
+            || self.halation > 0.0
             || (self.lut.is_some() && self.lut_intensity > 0.0)
     }
 }

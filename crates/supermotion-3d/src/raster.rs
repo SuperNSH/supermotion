@@ -87,20 +87,32 @@ fn cross2(a: Vec2, b: Vec2) -> f32 {
     a.x * b.y - a.y * b.x
 }
 
-fn clip_polygon(polygon: &[Clipped], inside: impl Fn(Vec4) -> f32) -> Vec<Clipped> {
-    let mut out = Vec::with_capacity(polygon.len() + 1);
-    for index in 0..polygon.len() {
+fn clip_code(clip: Vec4) -> u8 {
+    u8::from(clip.x < -clip.w)
+        | (u8::from(clip.x > clip.w) << 1)
+        | (u8::from(clip.y < -clip.w) << 2)
+        | (u8::from(clip.y > clip.w) << 3)
+        | (u8::from(clip.z < 0.0) << 4)
+        | (u8::from(clip.z > clip.w) << 5)
+}
+
+fn clip_polygon(polygon: &[Clipped], out: &mut [Clipped; 6], inside: impl Fn(Vec4) -> f32) -> usize {
+    let mut count = 0;
+    let len = polygon.len();
+    for index in 0..len {
         let a = polygon[index];
-        let b = polygon[(index + 1) % polygon.len()];
+        let b = polygon[(index + 1) % len];
         let (da, db) = (inside(a.clip), inside(b.clip));
         if da >= 0.0 {
-            out.push(a);
+            out[count] = a;
+            count += 1;
         }
         if (da >= 0.0) != (db >= 0.0) {
-            out.push(a.lerp(b, da / (da - db)));
+            out[count] = a.lerp(b, da / (da - db));
+            count += 1;
         }
     }
-    out
+    count
 }
 
 pub(crate) fn project(
@@ -122,31 +134,43 @@ pub(crate) fn project_with_winding(
     flip_winding: bool,
 ) -> Vec<ScreenTri> {
     let (width, height) = (size.0 as f32, size.1 as f32);
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(triangles.len());
     for tri in triangles {
         let material = &materials[tri.material as usize];
-        let polygon: Vec<Clipped> = tri
-            .vertices
-            .iter()
-            .map(|vertex| Clipped { clip: view_projection * vertex.world.extend(1.0), vertex: *vertex })
-            .collect();
-        let polygon = clip_polygon(&polygon, |clip| clip.z);
-        let polygon = clip_polygon(&polygon, |clip| clip.w - clip.z);
-        if polygon.len() < 3 {
+        let c0 = Clipped { clip: view_projection * tri.vertices[0].world.extend(1.0), vertex: tri.vertices[0] };
+        let c1 = Clipped { clip: view_projection * tri.vertices[1].world.extend(1.0), vertex: tri.vertices[1] };
+        let c2 = Clipped { clip: view_projection * tri.vertices[2].world.extend(1.0), vertex: tri.vertices[2] };
+        let code0 = clip_code(c0.clip);
+        let code1 = clip_code(c1.clip);
+        let code2 = clip_code(c2.clip);
+        if (code0 & code1 & code2) != 0 {
             continue;
         }
-        let key = tri.sort_key.unwrap_or_else(|| {
-            let centroid = tri.vertices.iter().map(|vertex| vertex.world).sum::<Vec3>() / 3.0;
-            centroid.distance_squared(eye)
-        });
-        for index in 1..polygon.len() - 1 {
+        let mut buf_a = [c0; 6];
+        buf_a[1] = c1;
+        buf_a[2] = c2;
+        let mut buf_b = [c0; 6];
+        let (polygon, len) = if ((code0 | code1 | code2) & 0b11_0000) == 0 {
+            (&buf_a, 3)
+        } else {
+            let len = clip_polygon(&buf_a[..3], &mut buf_b, |clip| clip.z);
+            if len < 3 {
+                continue;
+            }
+            let len = clip_polygon(&buf_b[..len], &mut buf_a, |clip| clip.w - clip.z);
+            if len < 3 {
+                continue;
+            }
+            (&buf_a, len)
+        };
+        let mut key: Option<f32> = None;
+        for index in 1..len - 1 {
             let corners = [polygon[0], polygon[index], polygon[index + 1]];
             let inv_w = corners.map(|corner| 1.0 / corner.clip.w);
             let ndc = corners.map(|corner| corner.clip.truncate());
             let pixels = [0, 1, 2].map(|k| {
                 Vec2::new((ndc[k].x * inv_w[k] * 0.5 + 0.5) * width, (0.5 - ndc[k].y * inv_w[k] * 0.5) * height)
             });
-            let depth = [0, 1, 2].map(|k| ndc[k].z * inv_w[k]);
             let area = cross2(pixels[1] - pixels[0], pixels[2] - pixels[0]);
             let back = if flip_winding { area < 0.0 } else { area > 0.0 };
             if area.abs() < 1e-9 || (back && !material.double_sided) {
@@ -159,11 +183,18 @@ pub(crate) fn project_with_winding(
             if max_x <= min_x || max_y <= min_y {
                 continue;
             }
+            let depth = [0, 1, 2].map(|k| ndc[k].z * inv_w[k]);
             let heights = [
                 area.abs() / (pixels[2] - pixels[1]).length(),
                 area.abs() / (pixels[0] - pixels[2]).length(),
                 area.abs() / (pixels[1] - pixels[0]).length(),
             ];
+            let tri_key = *key.get_or_insert_with(|| {
+                tri.sort_key.unwrap_or_else(|| {
+                    let centroid = tri.vertices.iter().map(|vertex| vertex.world).sum::<Vec3>() / 3.0;
+                    centroid.distance_squared(eye)
+                })
+            });
             out.push(ScreenTri {
                 pixels,
                 depth,
@@ -179,7 +210,7 @@ pub(crate) fn project_with_winding(
                 inv_area: 1.0 / area,
                 heights,
                 bounds: [min_x as u32, min_y as u32, max_x as u32, max_y as u32],
-                key,
+                key: tri_key,
             });
         }
     }
@@ -387,6 +418,10 @@ fn shade_pixel(drawing: &Drawing, tri: &ScreenTri, material: &Material, weights:
     if alpha <= 0.0 {
         return None;
     }
+    if material.unlit && material.shadow_catcher.is_none() {
+        let premultiplied = albedo * alpha;
+        return Some([premultiplied.x, premultiplied.y, premultiplied.z, alpha]);
+    }
     let mut normal = normal.try_normalize().unwrap_or(Vec3::Y);
     if tri.back && material.double_sided {
         normal = -normal;
@@ -394,10 +429,6 @@ fn shade_pixel(drawing: &Drawing, tri: &ScreenTri, material: &Material, weights:
     if let Some(opacity) = material.shadow_catcher {
         let darkness = opacity * (1.0 - drawing.lighting.shadow_mask(world, normal));
         return (darkness > 0.0).then_some([0.0, 0.0, 0.0, darkness]);
-    }
-    if material.unlit {
-        let premultiplied = albedo * alpha;
-        return Some([premultiplied.x, premultiplied.y, premultiplied.z, alpha]);
     }
     let mut transmitted = None;
     let mut shaded = if material.wireframe {

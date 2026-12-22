@@ -92,6 +92,7 @@ pub(crate) struct Plan {
     pub softness: f32,
     pub strength: f32,
     pub shadow_radius: f32,
+    pub bias_override: Option<f32>,
     pub depth_bias: DepthBias,
     pub cube_center: Option<Vec3>,
     pub light_position: Option<Vec3>,
@@ -120,13 +121,13 @@ pub(crate) fn casts(light: &Light) -> bool {
     shape(light).is_some()
 }
 
-pub(crate) fn scene_bounds(points: impl IntoIterator<Item = Vec3>) -> (Vec3, f32) {
-    let points: Vec<Vec3> = points.into_iter().collect();
+pub(crate) fn scene_bounds(points: impl IntoIterator<Item = Vec3> + Clone) -> (Vec3, f32) {
     let (low, high) = points
-        .iter()
-        .fold((Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)), |(low, high), point| (low.min(*point), high.max(*point)));
+        .clone()
+        .into_iter()
+        .fold((Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)), |(low, high), point| (low.min(point), high.max(point)));
     let center = (low + high) / 2.0;
-    let radius = points.iter().map(|point| point.distance(center)).fold(0.0f32, f32::max).max(1e-3);
+    let radius = points.into_iter().map(|point| point.distance(center)).fold(0.0f32, f32::max).max(1e-3);
     (center, radius)
 }
 
@@ -193,6 +194,7 @@ pub(crate) fn plan(lights: &[Light], center: Vec3, radius: f32) -> Result<Vec<Pl
             softness: light.shadow_softness.max(0.0),
             strength: light.shadow_strength.clamp(0.0, 1.0),
             shadow_radius: if light.shadow_radius.is_finite() { light.shadow_radius.max(0.0) } else { 0.0 },
+            bias_override: light.shadow_bias,
             depth_bias,
             cube_center,
             light_position,
@@ -238,26 +240,75 @@ pub(crate) struct ShadowLayer {
     view_projection: Mat4,
     depth: Vec<f32>,
     size: usize,
+    bias_override: Option<f32>,
 }
 
 impl ShadowLayer {
-    fn build(casters: &[([Vec3; 3], Option<Vec4>)], view_projection: Mat4, size: usize, threads: usize) -> Self {
+    fn build(
+        casters: &[([Vec3; 3], Option<Vec4>)],
+        view_projection: Mat4,
+        size: usize,
+        bias_override: Option<f32>,
+        threads: usize,
+    ) -> Self {
         let mut depth = vec![f32::INFINITY; size * size];
         let mut screen: Vec<[Vec3; 3]> = Vec::with_capacity(casters.len());
         for &(tri, clip_plane) in casters {
             project_clipped(tri, clip_plane, view_projection, size as f32, &mut screen);
         }
-        let rows = size.div_ceil(threads.clamp(1, size));
-        std::thread::scope(|scope| {
-            for (index, band) in depth.chunks_mut(rows * size).enumerate() {
-                let screen = &screen;
-                scope.spawn(move || {
-                    screen.iter().for_each(|&tri| rasterize(band, size, index * rows, tri));
-                });
+        let workers = threads.clamp(1, size);
+        let rows = size.div_ceil(workers);
+        let band_count = size.div_ceil(rows);
+        if band_count <= 1 {
+            for &tri in &screen {
+                rasterize(&mut depth, size, 0, tri);
             }
-        });
-        Self { view_projection, depth, size }
+        } else {
+            let mut bins: Vec<Vec<u32>> = vec![Vec::new(); band_count];
+            for (index, &[a, b, c]) in screen.iter().enumerate() {
+                if cross2(b - a, c - a).abs() < 1e-12 {
+                    continue;
+                }
+                let side = |value: f32| (value.max(0.0) as usize).min(size);
+                let min_x = side(a.x.min(b.x).min(c.x).floor());
+                let max_x = side(a.x.max(b.x).max(c.x).ceil() + 1.0);
+                if min_x >= max_x {
+                    continue;
+                }
+                let min_y = side(a.y.min(b.y).min(c.y).floor());
+                let max_y = side(a.y.max(b.y).max(c.y).ceil() + 1.0);
+                if min_y >= max_y {
+                    continue;
+                }
+                let first_band = min_y / rows;
+                let last_band = (max_y - 1) / rows;
+                for bin in &mut bins[first_band..=last_band] {
+                    bin.push(index as u32);
+                }
+            }
+            std::thread::scope(|scope| {
+                for (index, (band, bin)) in depth.chunks_mut(rows * size).zip(&bins).enumerate() {
+                    let screen = &screen;
+                    scope.spawn(move || {
+                        let first_row = index * rows;
+                        for &tri_index in bin {
+                            rasterize(band, size, first_row, screen[tri_index as usize]);
+                        }
+                    });
+                }
+            });
+        }
+        Self { view_projection, depth, size, bias_override }
     }
+}
+
+fn clip_code(clip: Vec4) -> u8 {
+    u8::from(clip.x < -clip.w)
+        | (u8::from(clip.x > clip.w) << 1)
+        | (u8::from(clip.y < -clip.w) << 2)
+        | (u8::from(clip.y > clip.w) << 3)
+        | (u8::from(clip.z < 0.0) << 4)
+        | (u8::from(clip.z > clip.w) << 5)
 }
 
 fn project_clipped(
@@ -267,46 +318,87 @@ fn project_clipped(
     size: f32,
     out: &mut Vec<[Vec3; 3]>,
 ) {
-    let polygon: Vec<(Vec4, f32)> = [a, b, c]
-        .iter()
-        .map(|point| {
-            let d = clip_plane.map_or(0.0, |plane| plane.truncate().dot(*point) + plane.w);
-            (view_projection * point.extend(1.0), d)
-        })
-        .collect();
-    let polygon = match clip_plane {
-        Some(_) if polygon.iter().all(|&(_, d)| d < 0.0) => return,
-        Some(_) if polygon.iter().any(|&(_, d)| d < 0.0) => clip(polygon, |(_, d)| d),
-        _ => polygon,
+    let ca = view_projection * a.extend(1.0);
+    let cb = view_projection * b.extend(1.0);
+    let cc = view_projection * c.extend(1.0);
+    let code_a = clip_code(ca);
+    let code_b = clip_code(cb);
+    let code_c = clip_code(cc);
+    if (code_a & code_b & code_c) != 0 {
+        return;
+    }
+    let (da, db, dc) = match clip_plane {
+        Some(plane) => {
+            let n = plane.truncate();
+            (n.dot(a) + plane.w, n.dot(b) + plane.w, n.dot(c) + plane.w)
+        }
+        None => (0.0, 0.0, 0.0),
     };
-    let polygon = clip(polygon, |(corner, _)| corner.z);
-    let polygon = clip(polygon, |(corner, _)| corner.w - corner.z);
+    if clip_plane.is_some() && da < 0.0 && db < 0.0 && dc < 0.0 {
+        return;
+    }
+    let mut buf_a = [(Vec4::ZERO, 0.0); 8];
+    let mut buf_b = [(Vec4::ZERO, 0.0); 8];
+    buf_a[0] = (ca, da);
+    buf_a[1] = (cb, db);
+    buf_a[2] = (cc, dc);
+    let mut len = 3;
+    let mut in_a = true;
+    if clip_plane.is_some() && (da < 0.0 || db < 0.0 || dc < 0.0) {
+        len = clip(&buf_a[..len], &mut buf_b, |(_, d)| d);
+        in_a = false;
+        if len < 3 {
+            return;
+        }
+    }
+    let needs_depth_clip = !in_a || ((code_a | code_b | code_c) & 0b11_0000) != 0;
+    if needs_depth_clip {
+        len = if in_a {
+            clip(&buf_a[..len], &mut buf_b, |(corner, _)| corner.z)
+        } else {
+            clip(&buf_b[..len], &mut buf_a, |(corner, _)| corner.z)
+        };
+        in_a = !in_a;
+        if len < 3 {
+            return;
+        }
+        len = if in_a {
+            clip(&buf_a[..len], &mut buf_b, |(corner, _)| corner.w - corner.z)
+        } else {
+            clip(&buf_b[..len], &mut buf_a, |(corner, _)| corner.w - corner.z)
+        };
+        in_a = !in_a;
+        if len < 3 {
+            return;
+        }
+    }
+    let polygon = if in_a { &buf_a[..len] } else { &buf_b[..len] };
     let screen = |(corner, _): (Vec4, f32)| {
         let ndc = corner.truncate() / corner.w;
         Vec3::new((ndc.x * 0.5 + 0.5) * size, (0.5 - ndc.y * 0.5) * size, ndc.z)
     };
-    for index in 1..polygon.len().saturating_sub(1) {
+    for index in 1..polygon.len() - 1 {
         out.push([screen(polygon[0]), screen(polygon[index]), screen(polygon[index + 1])]);
     }
 }
 
-fn clip(polygon: Vec<(Vec4, f32)>, inside: impl Fn((Vec4, f32)) -> f32) -> Vec<(Vec4, f32)> {
-    if polygon.len() < 3 {
-        return polygon;
-    }
-    let mut out = Vec::with_capacity(polygon.len() + 1);
-    for index in 0..polygon.len() {
-        let (a, b) = (polygon[index], polygon[(index + 1) % polygon.len()]);
+fn clip(polygon: &[(Vec4, f32)], out: &mut [(Vec4, f32); 8], inside: impl Fn((Vec4, f32)) -> f32) -> usize {
+    let len = polygon.len();
+    let mut count = 0;
+    for index in 0..len {
+        let (a, b) = (polygon[index], polygon[(index + 1) % len]);
         let (da, db) = (inside(a), inside(b));
         if da >= 0.0 {
-            out.push(a);
+            out[count] = a;
+            count += 1;
         }
         if (da >= 0.0) != (db >= 0.0) {
             let t = da / (da - db);
-            out.push((a.0.lerp(b.0, t), a.1 + (b.1 - a.1) * t));
+            out[count] = (a.0.lerp(b.0, t), a.1 + (b.1 - a.1) * t);
+            count += 1;
         }
     }
-    out
+    count
 }
 
 pub(crate) struct LightShadow {
@@ -316,8 +408,11 @@ pub(crate) struct LightShadow {
 
 impl LightShadow {
     pub(crate) fn rasterize(plan: Plan, casters: &[([Vec3; 3], Option<Vec4>)], threads: usize) -> Self {
-        let layers =
-            plan.view_projections.iter().map(|vp| ShadowLayer::build(casters, *vp, plan.size, threads)).collect();
+        let layers = plan
+            .view_projections
+            .iter()
+            .map(|vp| ShadowLayer::build(casters, *vp, plan.size, plan.bias_override, threads))
+            .collect();
         Self { plan, layers }
     }
 
@@ -352,7 +447,7 @@ impl LightShadow {
         if !(0.0..size).contains(&u) || !(0.0..size).contains(&v) || !(0.0..=1.0).contains(&z) {
             return 1.0;
         }
-        let bias = self.plan.depth_bias.value(z);
+        let bias = layer.bias_override.unwrap_or_else(|| self.plan.depth_bias.value(z));
         if pcss_radius > 0.0 {
             let z_compare = z - bias;
             let max_radius = pcss_max_radius(size);

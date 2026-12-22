@@ -22,7 +22,7 @@ struct RectArea {
 #[derive(Clone, Copy, Debug)]
 enum Direct {
     Sun { to_light: Vec3, radiance: Vec3, shadow: Option<usize> },
-    Local { position: Vec3, radiance: Vec3, spot: Option<Spot>, shadow: Option<usize> },
+    Local { position: Vec3, radiance: Vec3, spot: Option<Spot>, distance: Option<f32>, shadow: Option<usize> },
     RectArea(RectArea),
 }
 
@@ -114,17 +114,28 @@ impl Lighting {
                     let to_light = (light.position - light.target).normalize_or(Vec3::Y);
                     direct.push(Direct::Sun { to_light, radiance, shadow });
                 }
-                LightKind::Point => {
-                    direct.push(Direct::Local { position: light.position, radiance, spot: None, shadow })
-                }
+                LightKind::Point => direct.push(Direct::Local {
+                    position: light.position,
+                    radiance,
+                    spot: None,
+                    distance: light.distance,
+                    shadow,
+                }),
                 LightKind::Spot { cone_degrees } => {
                     let cone = cone_degrees.to_radians();
+                    let inner_scale = if light.penumbra > 0.0 { 1.0 - light.penumbra } else { 0.8 };
                     let spot = Spot {
                         axis: (light.target - light.position).normalize_or(Vec3::NEG_Y),
                         cos_outer: cone.cos(),
-                        cos_inner: (cone * 0.8).cos(),
+                        cos_inner: (cone * inner_scale).cos(),
                     };
-                    direct.push(Direct::Local { position: light.position, radiance, spot: Some(spot), shadow });
+                    direct.push(Direct::Local {
+                        position: light.position,
+                        radiance,
+                        spot: Some(spot),
+                        distance: light.distance,
+                        shadow,
+                    });
                 }
                 LightKind::RectArea { .. } => {
                     let (right, up, forward, half_width, half_height) = rect_area_basis(light)?;
@@ -159,7 +170,14 @@ impl Lighting {
     }
 
     pub(crate) fn shadow_mask(&self, position: Vec3, normal: Vec3) -> f32 {
-        self.shadows.iter().map(|shadow| shadow.factor(position, normal)).product()
+        let mut mask = 1.0;
+        for shadow in &self.shadows {
+            mask *= shadow.factor(position, normal);
+            if mask <= 0.0 {
+                return 0.0;
+            }
+        }
+        mask
     }
 
     pub(crate) fn shade(&self, surface: &Surface, eye: Vec3) -> Vec3 {
@@ -246,7 +264,7 @@ impl Lighting {
                     irid_ior,
                     irid_thickness,
                 };
-                color += shade_rect_area(rect, params);
+                color += shade_rect_area(rect, &params);
                 continue;
             }
             let Some((to_light, radiance)) = direct_terms(light, surface.position) else {
@@ -396,17 +414,23 @@ impl Lighting {
 fn direct_terms(light: &Direct, position: Vec3) -> Option<(Vec3, Vec3)> {
     match *light {
         Direct::Sun { to_light, radiance, .. } => Some((to_light, radiance)),
-        Direct::Local { position: source, radiance, spot, .. } => {
+        Direct::Local { position: source, radiance, spot, distance, .. } => {
             let offset = source - position;
             let distance2 = offset.length_squared().max(1e-4);
-            let to_light = offset / distance2.sqrt();
-            let falloff = match spot {
+            let d = distance2.sqrt();
+            let to_light = offset / d;
+            let mut falloff = match spot {
                 None => 1.0,
                 Some(spot) => {
                     let cos_angle = (-to_light).dot(spot.axis);
                     smoothstep(spot.cos_outer, spot.cos_inner, cos_angle)
                 }
             };
+            if let Some(range) = distance {
+                let r = (d / range).clamp(0.0, 1.0);
+                let w = (1.0 - r * r * r * r).clamp(0.0, 1.0);
+                falloff *= w * w;
+            }
             (falloff > 0.0).then(|| (to_light, radiance * (falloff / distance2)))
         }
         Direct::RectArea(_) => None,
@@ -447,7 +471,7 @@ struct ShadePoint {
     irid_thickness: f32,
 }
 
-fn shade_rect_area(rect: RectArea, s: ShadePoint) -> Vec3 {
+fn shade_rect_area(rect: RectArea, s: &ShadePoint) -> Vec3 {
     let from_light = s.position - rect.position;
     let d_plane = from_light.dot(rect.forward);
     if d_plane <= 1e-5 {
@@ -664,14 +688,11 @@ fn eval_sensitivity(opd: f32, shift: Vec3) -> Vec3 {
     let val = Vec3::new(5.4856e-13, 4.4201e-13, 5.2481e-13);
     let pos = Vec3::new(1.6810e+06, 1.7953e+06, 2.2084e+06);
     let var = Vec3::new(4.3278e+09, 9.3046e+09, 6.6121e+09);
-    let mut xyz = val
-        * (2.0 * PI * var).map(f32::sqrt)
-        * (pos * phase + shift).map(f32::cos)
-        * (-phase * phase * var).map(f32::exp);
-    xyz.x += 9.7470e-14
-        * (2.0 * PI * 4.5282e+09_f32).sqrt()
-        * (2.2399e+06 * phase + shift.x).cos()
-        * (-4.5282e+09 * phase * phase).exp();
+    static SQRT_TERMS: OnceLock<(Vec3, f32)> = OnceLock::new();
+    let &(sqrt_var, sqrt_x) =
+        SQRT_TERMS.get_or_init(|| ((2.0 * PI * var).map(f32::sqrt), (2.0 * PI * 4.5282e+09_f32).sqrt()));
+    let mut xyz = val * sqrt_var * (pos * phase + shift).map(f32::cos) * (-phase * phase * var).map(f32::exp);
+    xyz.x += 9.7470e-14 * sqrt_x * (2.2399e+06 * phase + shift.x).cos() * (-4.5282e+09 * phase * phase).exp();
     xyz /= 1.0685e-7;
     Vec3::new(
         Vec3::new(3.240_454_2, -1.537_138_5, -0.498_531_4).dot(xyz),
@@ -769,22 +790,48 @@ fn env_brdf(roughness: f32, nv: f32) -> glam::Vec2 {
     glam::Vec2::new(-1.04 * a004 + r.z, 1.04 * a004 + r.w)
 }
 
-fn softbox(direction: Vec3, center: Vec3, ref_up: Vec3, hu: f32, hv: f32, roughness: f32) -> f32 {
-    let axis = center.normalize();
-    let facing = direction.dot(axis);
+struct SoftboxBasis {
+    axis: Vec3,
+    right: Vec3,
+    up_axis: Vec3,
+    hu: f32,
+    hv: f32,
+}
+
+impl SoftboxBasis {
+    fn new(center: Vec3, ref_up: Vec3, hu: f32, hv: f32) -> Self {
+        let axis = center.normalize();
+        let right = axis.cross(ref_up).normalize();
+        let up_axis = right.cross(axis);
+        Self { axis, right, up_axis, hu, hv }
+    }
+}
+
+fn studio_softboxes() -> &'static [SoftboxBasis; 5] {
+    static BOXES: OnceLock<[SoftboxBasis; 5]> = OnceLock::new();
+    BOXES.get_or_init(|| {
+        [
+            SoftboxBasis::new(Vec3::new(-0.62, 0.72, 0.58), Vec3::Y, 0.46, 0.27),
+            SoftboxBasis::new(Vec3::new(0.98, 0.22, 0.18), Vec3::Y, 0.13, 0.68),
+            SoftboxBasis::new(Vec3::new(-0.28, 0.36, -0.96), Vec3::Y, 0.68, 0.08),
+            SoftboxBasis::new(Vec3::new(0.58, -0.10, -0.78), Vec3::Y, 0.34, 0.18),
+            SoftboxBasis::new(Vec3::Y, Vec3::Z, 0.36, 0.36),
+        ]
+    })
+}
+
+fn softbox(direction: Vec3, basis: &SoftboxBasis, blur: f32) -> f32 {
+    let facing = direction.dot(basis.axis);
     if facing <= 0.0 {
         return 0.0;
     }
-    let right = axis.cross(ref_up).normalize();
-    let up_axis = right.cross(axis);
     let inv_f = 1.0 / facing.max(0.18);
-    let u = direction.dot(right).abs() * inv_f;
-    let v = direction.dot(up_axis).abs() * inv_f;
-    let blur = 0.045 + roughness * roughness * 1.45;
-    let su = 1.0 - smoothstep((hu - blur).max(0.0), hu + blur, u);
-    let sv = 1.0 - smoothstep((hv - blur).max(0.0), hv + blur, v);
+    let u = direction.dot(basis.right).abs() * inv_f;
+    let v = direction.dot(basis.up_axis).abs() * inv_f;
+    let su = 1.0 - smoothstep((basis.hu - blur).max(0.0), basis.hu + blur, u);
+    let sv = 1.0 - smoothstep((basis.hv - blur).max(0.0), basis.hv + blur, v);
     let hemi = smoothstep(0.0, 0.28, facing);
-    let energy = (hu * hv) / ((hu + blur * 0.72) * (hv + blur * 0.72));
+    let energy = (basis.hu * basis.hv) / ((basis.hu + blur * 0.72) * (basis.hv + blur * 0.72));
     su * sv * hemi * energy
 }
 
@@ -802,11 +849,13 @@ fn sky(environment: Environment, direction: Vec3, roughness: f32) -> Vec3 {
             let horizon = Vec3::new(0.095, 0.10, 0.115);
             let ceiling = Vec3::new(0.042, 0.046, 0.058);
             let base = if up >= 0.0 { horizon.lerp(ceiling, up.sqrt()) } else { horizon.lerp(floor, (-up).sqrt()) };
-            let key = softbox(direction, Vec3::new(-0.62, 0.72, 0.58), Vec3::Y, 0.46, 0.27, roughness);
-            let strip = softbox(direction, Vec3::new(0.98, 0.22, 0.18), Vec3::Y, 0.13, 0.68, roughness);
-            let rim = softbox(direction, Vec3::new(-0.28, 0.36, -0.96), Vec3::Y, 0.68, 0.08, roughness);
-            let warm_accent = softbox(direction, Vec3::new(0.58, -0.10, -0.78), Vec3::Y, 0.34, 0.18, roughness);
-            let overhead = softbox(direction, Vec3::Y, Vec3::Z, 0.36, 0.36, roughness);
+            let blur = 0.045 + roughness * roughness * 1.45;
+            let boxes = studio_softboxes();
+            let key = softbox(direction, &boxes[0], blur);
+            let strip = softbox(direction, &boxes[1], blur);
+            let rim = softbox(direction, &boxes[2], blur);
+            let warm_accent = softbox(direction, &boxes[3], blur);
+            let overhead = softbox(direction, &boxes[4], blur);
             base + Vec3::new(3.15, 3.12, 3.22) * key
                 + Vec3::new(2.45, 2.50, 2.65) * strip
                 + Vec3::new(1.85, 1.95, 2.15) * rim

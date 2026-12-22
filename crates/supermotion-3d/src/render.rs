@@ -320,17 +320,54 @@ fn render_radiance(
     Ok((radiance, look, active_post.cloned()))
 }
 
-fn bins(triangles: &[raster::ScreenTri], tiles_x: u32, tiles_y: u32) -> Vec<Vec<u32>> {
-    let mut bins: Vec<Vec<u32>> = vec![Vec::new(); (tiles_x * tiles_y) as usize];
-    for (index, tri) in triangles.iter().enumerate() {
+struct TileBins {
+    offsets: Vec<usize>,
+    indices: Vec<u32>,
+}
+
+impl TileBins {
+    fn len(&self) -> usize {
+        self.offsets.len() - 1
+    }
+
+    fn get(&self, tile: usize) -> &[u32] {
+        &self.indices[self.offsets[tile]..self.offsets[tile + 1]]
+    }
+}
+
+fn bins(triangles: &[raster::ScreenTri], tiles_x: u32, tiles_y: u32) -> TileBins {
+    let tile_count = (tiles_x * tiles_y) as usize;
+    let mut counts = vec![0usize; tile_count];
+    for tri in triangles {
         let [min_x, min_y, max_x, max_y] = tri.bounds;
         for ty in min_y / TILE..=(max_y - 1) / TILE {
+            let row = (ty * tiles_x) as usize;
             for tx in min_x / TILE..=(max_x - 1) / TILE {
-                bins[(ty * tiles_x + tx) as usize].push(index as u32);
+                counts[row + tx as usize] += 1;
             }
         }
     }
-    bins
+    let mut offsets = Vec::with_capacity(tile_count + 1);
+    let mut total = 0usize;
+    offsets.push(0);
+    for count in counts {
+        total += count;
+        offsets.push(total);
+    }
+    let mut cursor = offsets[..tile_count].to_vec();
+    let mut indices = vec![0u32; total];
+    for (index, tri) in triangles.iter().enumerate() {
+        let [min_x, min_y, max_x, max_y] = tri.bounds;
+        for ty in min_y / TILE..=(max_y - 1) / TILE {
+            let row = (ty * tiles_x) as usize;
+            for tx in min_x / TILE..=(max_x - 1) / TILE {
+                let slot = row + tx as usize;
+                indices[cursor[slot]] = index as u32;
+                cursor[slot] += 1;
+            }
+        }
+    }
+    TileBins { offsets, indices }
 }
 
 fn snapshot(radiance: &[[f32; 4]], look: &Look, size: (u32, u32)) -> Vec<Vec4> {
@@ -339,9 +376,15 @@ fn snapshot(radiance: &[[f32; 4]], look: &Look, size: (u32, u32)) -> Vec<Vec4> {
         .enumerate()
         .map(|(index, pixel)| {
             let behind = 1.0 - pixel[3];
-            let (x, y) = (index as u32 % size.0, index as u32 / size.0);
             let (rgb, alpha) = match (&look.sky, look.background) {
-                (Some(sky), _) => (sky.radiance(x, y, size), 1.0),
+                (Some(sky), _) => {
+                    let sky_rgb = if behind > 0.0 {
+                        sky.radiance(index as u32 % size.0, index as u32 / size.0, size)
+                    } else {
+                        Vec3::ZERO
+                    };
+                    (sky_rgb, 1.0)
+                }
                 (None, Some(backdrop)) => (backdrop.truncate() * backdrop.w, pixel[3] + backdrop.w * behind),
                 (None, None) => (Vec3::ZERO, pixel[3]),
             };
@@ -437,6 +480,7 @@ fn ingest_mesh(
     material: &Material,
     material_index: u32,
     tint: Vec4,
+    mesh_has_alpha: bool,
     triangles: &mut Vec<WTri>,
 ) -> Result<()> {
     check_transform(matrix)?;
@@ -451,8 +495,7 @@ fn ingest_mesh(
             color: mesh.colors.get(index).copied().unwrap_or(Vec4::ONE) * tint,
         })
         .collect();
-    let has_alpha =
-        material.alpha_mode == crate::scene::AlphaMode::Auto && (tint.w < 1.0 || mesh.colors.iter().any(|c| c.w < 1.0));
+    let has_alpha = material.alpha_mode == crate::scene::AlphaMode::Auto && (tint.w < 1.0 || mesh_has_alpha);
     let casts_shadow = !material.is_transparent() && !has_alpha && !material.wireframe && material.cast_shadow;
     for face in mesh.indices.as_chunks::<3>().0 {
         let order = if mirrored { [face[0], face[2], face[1]] } else { [face[0], face[1], face[2]] };
@@ -472,7 +515,7 @@ pub(crate) fn check_material(object: &Object) -> Result<()> {
         Object::Reflector { width, depth, matrix, color, reflectivity, fresnel, roughness } => {
             check_reflector(*width, *depth, *color, *reflectivity, *fresnel, *roughness, matrix)
         }
-        Object::Line { .. } | Object::Points { .. } | Object::Sprite { .. } => Ok(()),
+        Object::Line { .. } | Object::LineSegments { .. } | Object::Points { .. } | Object::Sprite { .. } => Ok(()),
     }
 }
 
@@ -486,18 +529,25 @@ fn ingest(
     let eye = camera.position;
     match object {
         Object::Mesh { mesh, matrix, material } => {
-            material.check()?;
             let mut mat = material.clone();
             if let Some(plane) = mat.clip_plane {
                 mat.clip_plane = Some(check_clip_plane(plane)?);
             }
             let material_index = materials.len() as u32;
-            materials.push(mat.clone());
-            ingest_mesh(mesh, matrix, &mat, material_index, Vec4::ONE, triangles)?;
+            materials.push(mat);
+            let mesh_has_alpha = mesh.colors.iter().any(|c| c.w < 1.0);
+            ingest_mesh(
+                mesh,
+                matrix,
+                &materials[material_index as usize],
+                material_index,
+                Vec4::ONE,
+                mesh_has_alpha,
+                triangles,
+            )?;
         }
         Object::InstancedMesh { mesh, matrix, material, instances } => {
             check_transform(matrix)?;
-            material.check()?;
             if instances.is_empty() {
                 return Ok(());
             }
@@ -506,10 +556,12 @@ fn ingest(
                 mat.clip_plane = Some(check_clip_plane(plane)?);
             }
             let material_index = materials.len() as u32;
-            materials.push(mat.clone());
+            materials.push(mat);
+            let mat_ref = &materials[material_index as usize];
+            let mesh_has_alpha = mesh.colors.iter().any(|c| c.w < 1.0);
             for inst in instances {
                 let combined = *matrix * inst.matrix;
-                ingest_mesh(mesh, &combined, &mat, material_index, inst.color, triangles)?;
+                ingest_mesh(mesh, &combined, mat_ref, material_index, inst.color, mesh_has_alpha, triangles)?;
             }
         }
         Object::Line { points, width, color, matrix } => {
@@ -527,28 +579,41 @@ fn ingest(
             let world: Vec<Vec3> = points.iter().map(|point| matrix.transform_point3(*point)).collect();
             let sides = polyline_sides(&world, eye, width * 0.5);
             for (index, pair) in world.windows(2).enumerate() {
-                let (start, end) = (pair[0], pair[1]);
-                let (start_side, end_side) = (sides[index], sides[index + 1]);
-                let corners = [
-                    line_vertex(start - start_side, eye, Vec2::new(0.0, 0.0)),
-                    line_vertex(start + start_side, eye, Vec2::new(0.0, 1.0)),
-                    line_vertex(end + end_side, eye, Vec2::new(1.0, 1.0)),
-                    line_vertex(end - end_side, eye, Vec2::new(1.0, 0.0)),
-                ];
-                triangles.push(WTri {
-                    vertices: [corners[0], corners[1], corners[2]],
-                    material: material_index,
-                    casts_shadow: false,
-                    sort_key: None,
-                    reflector: None,
-                });
-                triangles.push(WTri {
-                    vertices: [corners[0], corners[2], corners[3]],
-                    material: material_index,
-                    casts_shadow: false,
-                    sort_key: None,
-                    reflector: None,
-                });
+                push_line_quad(triangles, material_index, eye, pair[0], pair[1], sides[index], sides[index + 1]);
+            }
+        }
+        Object::LineSegments { segments, width, color, matrix } => {
+            if !matrix.is_finite() || segments.iter().flatten().any(|point| !point.is_finite()) {
+                return Err(Error::new("LineSegments: non-finite point or transform"));
+            }
+            if !(width.is_finite() && *width > 0.0) {
+                return Err(Error::new(format!("LineSegments: width must be a finite number above 0, not {width}")));
+            }
+            if !color.is_finite() {
+                return Err(Error::new("LineSegments: color must be finite numbers"));
+            }
+            if segments.is_empty() {
+                return Ok(());
+            }
+            let material_index = materials.len() as u32;
+            materials.push(Material {
+                color: Vec4::new(0.0, 0.0, 0.0, color.w),
+                roughness: 1.0,
+                emissive: color.truncate(),
+                double_sided: true,
+                ..Material::default()
+            });
+            let half_width = width * 0.5;
+            for &[p0, p1] in segments {
+                let start = matrix.transform_point3(p0);
+                let end = matrix.transform_point3(p1);
+                let tangent = (end - start).normalize_or_zero();
+                if tangent == Vec3::ZERO {
+                    continue;
+                }
+                let start_side = tangent.cross((eye - start).normalize_or(Vec3::Z)).normalize_or_zero() * half_width;
+                let end_side = tangent.cross((eye - end).normalize_or(Vec3::Z)).normalize_or_zero() * half_width;
+                push_line_quad(triangles, material_index, eye, start, end, start_side, end_side);
             }
         }
         Object::Points { positions, colors, sizes, size, color, size_attenuation, blending, texture, matrix } => {
@@ -755,6 +820,37 @@ pub(crate) fn line_vertex(position: Vec3, eye: Vec3, uv: Vec2) -> WVertex {
     WVertex { world: position, normal: (eye - position).normalize_or(Vec3::Z), uv, color: Vec4::ONE }
 }
 
+fn push_line_quad(
+    triangles: &mut Vec<WTri>,
+    material: u32,
+    eye: Vec3,
+    start: Vec3,
+    end: Vec3,
+    start_side: Vec3,
+    end_side: Vec3,
+) {
+    let corners = [
+        line_vertex(start - start_side, eye, Vec2::new(0.0, 0.0)),
+        line_vertex(start + start_side, eye, Vec2::new(0.0, 1.0)),
+        line_vertex(end + end_side, eye, Vec2::new(1.0, 1.0)),
+        line_vertex(end - end_side, eye, Vec2::new(1.0, 0.0)),
+    ];
+    triangles.push(WTri {
+        vertices: [corners[0], corners[1], corners[2]],
+        material,
+        casts_shadow: false,
+        sort_key: None,
+        reflector: None,
+    });
+    triangles.push(WTri {
+        vertices: [corners[0], corners[2], corners[3]],
+        material,
+        casts_shadow: false,
+        sort_key: None,
+        reflector: None,
+    });
+}
+
 pub(crate) fn polyline_sides(points: &[Vec3], eye: Vec3, half_width: f32) -> Vec<Vec3> {
     let last = points.len() - 1;
     let direction = |from: Vec3, to: Vec3| Some((to - from).normalize_or_zero()).filter(|step| *step != Vec3::ZERO);
@@ -844,7 +940,7 @@ struct Painted {
 }
 fn paint(
     drawing: &Drawing,
-    bins: &[Vec<u32>],
+    bins: &TileBins,
     size: (u32, u32),
     tiles_x: u32,
     threads: usize,
@@ -877,7 +973,7 @@ fn paint(
                         raster::draw_tile(
                             drawing,
                             tile,
-                            &bins[index],
+                            bins.get(index),
                             &mut depth,
                             &mut color,
                             prior.map(|prior| &prior[index]),
@@ -1074,14 +1170,17 @@ struct Look {
 pub(crate) const BLOOM_TAPS: i32 = 16;
 
 pub(crate) fn bloom_weights() -> [f32; (2 * BLOOM_TAPS + 1) as usize] {
-    let mut weights = [0.0f32; (2 * BLOOM_TAPS + 1) as usize];
-    let mut total = 0.0;
-    for (slot, tap) in weights.iter_mut().zip(-BLOOM_TAPS..=BLOOM_TAPS) {
-        let x = tap as f32 / BLOOM_TAPS as f32;
-        *slot = (-4.5 * x * x).exp();
-        total += *slot;
-    }
-    weights.map(|weight| weight / total)
+    static WEIGHTS: OnceLock<[f32; (2 * BLOOM_TAPS + 1) as usize]> = OnceLock::new();
+    *WEIGHTS.get_or_init(|| {
+        let mut weights = [0.0f32; (2 * BLOOM_TAPS + 1) as usize];
+        let mut total = 0.0;
+        for (slot, tap) in weights.iter_mut().zip(-BLOOM_TAPS..=BLOOM_TAPS) {
+            let x = tap as f32 / BLOOM_TAPS as f32;
+            *slot = (-4.5 * x * x).exp();
+            total += *slot;
+        }
+        weights.map(|weight| weight / total)
+    })
 }
 
 fn bright(pixel: [f32; 4], exposure: f32, threshold: f32) -> Vec3 {
@@ -1140,18 +1239,38 @@ fn glow(radiance: &[[f32; 4]], size: (u32, u32), exposure: f32, bloom: Bloom, th
 
 fn finish(radiance: &[[f32; 4]], size: (u32, u32), look: Look, bloom: Option<Bloom>, threads: usize) -> Image {
     let glow = bloom.map(|bloom| (glow(radiance, size, look.exposure, bloom, threads), bloom.intensity));
+    let (width, height) = (size.0 as usize, size.1 as usize);
     let mut rgba = vec![0u8; radiance.len() * 4];
-    for (index, (pixel, out)) in radiance.iter().zip(rgba.as_chunks_mut::<4>().0).enumerate() {
-        let mut rgb = Vec3::new(pixel[0], pixel[1], pixel[2]) * look.exposure;
-        let mut alpha = pixel[3];
-        if let Some((glow, intensity)) = &glow {
-            let light = glow[index] * *intensity;
-            rgb += light;
-            alpha = (alpha + light.max_element() * (1.0 - alpha)).clamp(0.0, 1.0);
+    let rows = height.div_ceil(threads.clamp(1, height));
+    let glow_ref = glow.as_ref();
+    let look_ref = &look;
+    std::thread::scope(|scope| {
+        for (band, chunk) in rgba.chunks_mut(rows * width * 4).enumerate() {
+            scope.spawn(move || {
+                let start_y = band * rows;
+                for (row_offset, dst_row) in chunk.chunks_exact_mut(width * 4).enumerate() {
+                    let y = start_y + row_offset;
+                    let row_start = y * width;
+                    for (x, out) in dst_row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                        let index = row_start + x;
+                        let pixel = radiance[index];
+                        let mut rgb = Vec3::new(pixel[0], pixel[1], pixel[2]) * look_ref.exposure;
+                        let mut alpha = pixel[3];
+                        if let Some((glow_buf, intensity)) = glow_ref {
+                            let light = glow_buf[index] * *intensity;
+                            rgb += light;
+                            alpha = (alpha + light.max_element() * (1.0 - alpha)).clamp(0.0, 1.0);
+                        }
+                        let sky = look_ref
+                            .sky
+                            .as_ref()
+                            .map(|sky| if alpha < 1.0 { sky.radiance(x as u32, y as u32, size) } else { Vec3::ZERO });
+                        out.copy_from_slice(&encode_pixel(rgb, alpha, look_ref, sky));
+                    }
+                }
+            });
         }
-        let sky = look.sky.as_ref().map(|sky| sky.radiance(index as u32 % size.0, index as u32 / size.0, size));
-        out.copy_from_slice(&encode_pixel(rgb, alpha, &look, sky));
-    }
+    });
     Image { width: size.0, height: size.1, rgba }
 }
 
@@ -1195,6 +1314,13 @@ fn apply_post(image: &Image, post: &PostFx, threads: usize) -> Image {
     let rows = height.div_ceil(threads.clamp(1, height));
     let inv_size = Vec2::new(1.0 / width as f32, 1.0 / height as f32);
     let sqrt2 = std::f32::consts::SQRT_2;
+    let d = std::f32::consts::FRAC_1_SQRT_2;
+    let halation_taps: [(f32, f32); 8] =
+        [(1.0, 0.0), (d, d), (0.0, 1.0), (-d, d), (-1.0, 0.0), (-d, -d), (0.0, -1.0), (d, -d)];
+    let halation_radius = (0.015 * width.min(height) as f32).round().max(1.0);
+    let srgb_lut = crate::scene::srgb_u8_to_linear_lut();
+    let max_x = width as i32 - 1;
+    let max_y = height as i32 - 1;
     let lut = post.lut.as_deref().filter(|_| post.lut_intensity > 0.0);
     std::thread::scope(|scope| {
         for (band, chunk) in out.chunks_mut(rows * width * 4).enumerate() {
@@ -1220,6 +1346,24 @@ fn apply_post(image: &Image, post: &PostFx, threads: usize) -> Image {
                         } else {
                             Vec3::new(center_r, center_g, center_b)
                         };
+                        if post.halation > 0.0 {
+                            let mut excess_sum = 0.0f32;
+                            for &(ox, oy) in &halation_taps {
+                                let sx = (px as i32 + (ox * halation_radius).round() as i32).clamp(0, max_x) as usize;
+                                let sy = (py as i32 + (oy * halation_radius).round() as i32).clamp(0, max_y) as usize;
+                                let sidx = (sy * width + sx) * 4;
+                                let c = Vec3::new(
+                                    srgb_lut[usize::from(src[sidx])],
+                                    srgb_lut[usize::from(src[sidx + 1])],
+                                    srgb_lut[usize::from(src[sidx + 2])],
+                                );
+                                let lum = c.dot(Vec3::new(0.2126, 0.7152, 0.0722));
+                                excess_sum += (lum - post.halation_threshold).max(0.0);
+                            }
+                            let avg_excess = excess_sum * 0.125;
+                            rgb = (rgb + Vec3::new(1.0, 0.35, 0.12) * (avg_excess * post.halation))
+                                .clamp(Vec3::ZERO, Vec3::ONE);
+                        }
                         if post.contrast != 1.0 {
                             rgb = ((rgb - Vec3::splat(0.5)) * post.contrast + Vec3::splat(0.5))
                                 .clamp(Vec3::ZERO, Vec3::ONE);
