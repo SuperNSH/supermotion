@@ -24,6 +24,8 @@ import {
   MAX_MARKER_LABEL,
   MAX_TRIM,
   MAX_UNDO,
+  MAX_ZOOM,
+  MIN_ZOOM,
   normalizeColor,
   sameData,
   takesColorKeyframes,
@@ -99,6 +101,7 @@ export type StudioSnapshot = StudioDocument & { compId: string; selectedIds: str
 export type StudioGesture = { pushed: boolean; label?: string; redo?: StudioSnapshot[] };
 export type LayerPatch = { id: string; patch: StudioLayerPatch };
 export type LayerValue = { id: string; prop: TrackProp; value: number | string };
+export type LayerPlace = { id: string; x?: number; y?: number; width?: number; height?: number; rotation?: number; scale?: number; scaleX?: number; scaleY?: number };
 export type GestureBase = Pick<StudioState, "activeCompId" | "documents" | "selectedIds" | "selectedKeyframes" | "undoStack" | "redoStack" | "nextId" | "copies" | "inFrame" | "outFrame">;
 export type StudioState = {
   comps: StudioComp[];
@@ -106,6 +109,7 @@ export type StudioState = {
   documents: Record<string, StudioDocument>;
   tool: StudioTool;
   selectedIds: string[];
+  enteredGroup: string | null;
   frame: number;
   playing: boolean;
   loop: boolean;
@@ -131,7 +135,7 @@ export type StudioState = {
 };
 export type StudioAction =
   | { type: "SELECT_TOOL"; tool: StudioTool }
-  | { type: "ADD_LAYER"; kind: StudioKind; shape?: StudioShape; at?: { x: number; y: number }; src?: string; size?: { width: number; height: number }; duration?: number; cues?: Cue[]; from?: number; index?: number; parent?: string | null }
+  | { type: "ADD_LAYER"; kind: StudioKind; shape?: StudioShape; at?: { x: number; y: number }; src?: string; size?: { width: number; height: number }; box?: { x: number; y: number; width: number; height: number }; duration?: number; cues?: Cue[]; from?: number; index?: number; parent?: string | null }
   | { type: "UPDATE_LAYER"; id: string; patch: StudioLayerPatch }
   | { type: "UPDATE_LAYERS"; patches: LayerPatch[]; label?: string }
   | { type: "SET_VALUES"; values: LayerValue[]; label?: string }
@@ -143,6 +147,7 @@ export type StudioAction =
   | { type: "TOGGLE_SELECT_LAYER"; id: string }
   | { type: "CLEAR_SELECTION" }
   | { type: "MOVE_SELECTED"; dx: number; dy: number }
+  | { type: "PLACE_LAYERS"; places: LayerPlace[] }
   | { type: "RESIZE_LAYER"; id: string; x: number; y: number; width: number; height: number }
   | { type: "ROTATE_LAYER"; id: string; rotation: number }
   | { type: "NUDGE_SELECTED"; dx: number; dy: number }
@@ -184,6 +189,9 @@ export type StudioAction =
   | { type: "LOAD_COMPS"; comps: StudioComp[] }
   | { type: "SELECT_LAYERS"; ids: string[]; extend?: boolean }
   | { type: "SELECT_ALL" }
+  | { type: "INVERT_SELECTION" }
+  | { type: "ENTER_GROUP"; id: string; select?: string }
+  | { type: "LEAVE_GROUP" }
   | { type: "GROUP_SELECTED" }
   | { type: "UNGROUP_SELECTED" }
   | { type: "MOVE_LAYER_TO"; id: string; index: number; parent: string | null }
@@ -237,6 +245,7 @@ const HISTORY_LABELS: Partial<Record<StudioAction["type"], string>> = {
   DUPLICATE_SELECTED: "Duplicate",
   PASTE_CLIPBOARD: "Paste",
   MOVE_SELECTED: "Move",
+  PLACE_LAYERS: "Transform",
   RESIZE_LAYER: "Resize",
   ROTATE_LAYER: "Rotate",
   NUDGE_SELECTED: "Nudge",
@@ -304,6 +313,7 @@ export function initialStudioState(overrides: Partial<StudioState> = {}): Studio
     documents: {},
     tool: "select",
     selectedIds: [],
+    enteredGroup: null,
     frame: 0,
     playing: false,
     loop: false,
@@ -334,7 +344,7 @@ type FieldKind = "string" | "number" | "number|string" | "number|null" | "string
 type ActionFields = { required: [string, FieldKind][]; optional: [string, FieldKind][]; either?: readonly (readonly string[])[] };
 const ACTION_FIELDS: Record<StudioAction["type"], ActionFields> = {
   SELECT_TOOL: { required: [["tool", "string"]], optional: [] },
-  ADD_LAYER: { required: [["kind", "string"]], optional: [["shape", "string"], ["at", "object"], ["src", "string"], ["size", "object"], ["duration", "number"], ["cues", "array"], ["from", "number"], ["index", "number"], ["parent", "string|null"]] },
+  ADD_LAYER: { required: [["kind", "string"]], optional: [["shape", "string"], ["at", "object"], ["src", "string"], ["size", "object"], ["box", "object"], ["duration", "number"], ["cues", "array"], ["from", "number"], ["index", "number"], ["parent", "string|null"]] },
   UPDATE_LAYER: { required: [["id", "string"], ["patch", "object"]], optional: [] },
   UPDATE_LAYERS: { required: [["patches", "array"]], optional: [["label", "string"]] },
   SET_VALUES: { required: [["values", "array"]], optional: [["label", "string"]] },
@@ -346,6 +356,7 @@ const ACTION_FIELDS: Record<StudioAction["type"], ActionFields> = {
   TOGGLE_SELECT_LAYER: { required: [["id", "string"]], optional: [] },
   CLEAR_SELECTION: { required: [], optional: [] },
   MOVE_SELECTED: { required: [["dx", "number"], ["dy", "number"]], optional: [] },
+  PLACE_LAYERS: { required: [["places", "array"]], optional: [] },
   RESIZE_LAYER: { required: [["id", "string"], ["x", "number"], ["y", "number"], ["width", "number"], ["height", "number"]], optional: [] },
   ROTATE_LAYER: { required: [["id", "string"], ["rotation", "number"]], optional: [] },
   NUDGE_SELECTED: { required: [["dx", "number"], ["dy", "number"]], optional: [] },
@@ -390,6 +401,9 @@ const ACTION_FIELDS: Record<StudioAction["type"], ActionFields> = {
   LOAD_COMPS: { required: [["comps", "array"]], optional: [] },
   SELECT_LAYERS: { required: [["ids", "array"]], optional: [["extend", "boolean"]] },
   SELECT_ALL: { required: [], optional: [] },
+  INVERT_SELECTION: { required: [], optional: [] },
+  ENTER_GROUP: { required: [["id", "string"]], optional: [["select", "string"]] },
+  LEAVE_GROUP: { required: [], optional: [] },
   GROUP_SELECTED: { required: [], optional: [] },
   UNGROUP_SELECTED: { required: [], optional: [] },
   MOVE_LAYER_TO: { required: [["id", "string"], ["index", "number"], ["parent", "string|null"]], optional: [] },
@@ -705,6 +719,10 @@ function boxAround(layer: StudioLayer, at: { x: number; y: number }, comp: Studi
   return { ...changes, width, height, x: clamp(at.x - width / 2, 0, comp.width - width), y: clamp(at.y - height / 2, 0, comp.height - height) };
 }
 
+function isBox(value: unknown): value is Box {
+  return isRecord(value) && [value.x, value.y, value.width, value.height].every(finite) && (value.width as number) >= 1 && (value.height as number) >= 1;
+}
+
 function newLayer(state: StudioState, comp: StudioComp, action: AddLayer): StudioLayer | null {
   const { kind, src, at } = action;
   if (kind === "group") return null;
@@ -715,6 +733,7 @@ function newLayer(state: StudioState, comp: StudioComp, action: AddLayer): Studi
   if (sourced) layer.src = src ?? null;
   if (layer.caption !== null && action.cues !== undefined) layer.caption = { ...layer.caption, cues: parseCueList(action.cues) ?? [] };
   if (at !== undefined && finite(at.x) && finite(at.y) && isVisual(kind)) layer = { ...layer, ...boxAround(layer, at, comp) };
+  if (isBox(action.box) && isVisual(kind)) layer = { ...layer, x: action.box.x, y: action.box.y, width: action.box.width, height: action.box.height };
   const from = clampFrame(finite(action.from) ? action.from : state.frame, comp.duration);
   const wanted = finite(action.duration) ? Math.round(action.duration) : DEFAULT_LAYER_DURATION;
   return { ...layer, id: `layer-${state.nextId}`, name: `${cap(kind)} ${state.nextId}`, from, duration: Math.max(1, Math.min(wanted, comp.duration - from)) };
@@ -1337,10 +1356,36 @@ export function reduceStudio(state: StudioState, action: StudioAction): StudioSt
     const problem = record !== null && spec !== null ? payloadProblem(record, spec) : null;
     throw new Error(problem === null ? `unknown studio action "${type}"` : `invalid studio action "${type}": ${problem}`);
   }
-  const next = withLiveKeyframes(state, step(state, action));
+  const next = withScope(state, withLiveKeyframes(state, step(state, action)));
   if (next.documents === state.documents && next.saved === state.saved) return next;
   const dirty = documentsDirty(next);
   return dirty === next.dirty ? next : { ...next, dirty };
+}
+
+function withScope(before: StudioState, next: StudioState): StudioState {
+  if (next.selectedIds === before.selectedIds && next.documents === before.documents && next.activeCompId === before.activeCompId) return next;
+  const { layers } = documentOf(next);
+  const parents = new Set(next.selectedIds.map((id) => layerById(layers, id)?.parent ?? null));
+  const kept = layerById(layers, next.enteredGroup)?.kind === "group" ? next.enteredGroup : null;
+  const [parent] = parents;
+  const scope = parents.size === 0 ? kept : parents.size === 1 ? parent : null;
+  return scope === next.enteredGroup ? next : { ...next, enteredGroup: scope };
+}
+
+const PLACE_KEYS = ["x", "y", "width", "height", "rotation", "scale", "scaleX", "scaleY"] as const;
+
+function placeLayers(layers: StudioLayer[], places: readonly unknown[], frame: number): StudioLayer[] {
+  const wanted = new Map(places.filter(isRecord).map((place) => [place.id, place]));
+  const targets = layers.filter((layer) => wanted.has(layer.id) && !lockedIn(layers, layer) && isVisual(layer.kind));
+  return mapLayers(layers, targets, (layer) => {
+    const place = wanted.get(layer.id) ?? {};
+    const local = localOf(layers, layer, frame);
+    return PLACE_KEYS.reduce((next, key) => {
+      const value = place[key];
+      if (!finite(value) || value === propAt(layer, key, clamp(Math.round(local), 0, layer.duration - 1))) return next;
+      return setAnimated(next, key, key === "width" || key === "height" ? Math.max(1, value) : value, local);
+    }, layer);
+  });
 }
 
 export function gestureBase(state: StudioState): GestureBase {
@@ -1434,7 +1479,18 @@ function step(state: StudioState, action: StudioAction): StudioState {
       return withSelection(state, [...new Set(action.extend === true ? [...ids, ...known] : known)]);
     }
     case "SELECT_ALL":
-      return withSelection(state, doc.layers.filter((layer) => layer.parent === null).map((layer) => layer.id));
+      return withSelection(state, doc.layers.filter((layer) => layer.parent === state.enteredGroup).map((layer) => layer.id));
+    case "INVERT_SELECTION":
+      return withSelection(state, doc.layers.filter((layer) => layer.parent === state.enteredGroup && !ids.includes(layer.id)).map((layer) => layer.id));
+    case "ENTER_GROUP": {
+      if (layerById(doc.layers, action.id)?.kind !== "group") return state;
+      const inside = layerById(doc.layers, action.select ?? null)?.parent === action.id;
+      return { ...withSelection(state, inside && action.select !== undefined ? [action.select] : []), enteredGroup: action.id };
+    }
+    case "LEAVE_GROUP": {
+      const group = layerById(doc.layers, state.enteredGroup);
+      return group === undefined ? state : withSelection(state, [group.id]);
+    }
     case "TOGGLE_SELECT_LAYER":
       if (layerById(doc.layers, action.id) === undefined) return state;
       return withSelection(state, toggleMembership(ids, action.id));
@@ -1444,6 +1500,8 @@ function step(state: StudioState, action: StudioAction): StudioState {
     case "NUDGE_SELECTED":
       if (!finite(action.dx) || !finite(action.dy)) return state;
       return change((layers) => mapLayers(layers, unlockedRoots(layers, ids), (layer) => movedBy(layers, layer, action.dx, action.dy, state.frame)));
+    case "PLACE_LAYERS":
+      return change((layers) => placeLayers(layers, action.places, state.frame));
     case "RESIZE_LAYER": {
       const { x, y, width, height } = action;
       if (![x, y, width, height].every(finite)) return state;
@@ -1668,7 +1726,7 @@ function step(state: StudioState, action: StudioAction): StudioState {
     case "SET_ZOOM": {
       const zoom = action.zoom;
       if (zoom === "fit") return apply(state, { zoom: "fit" });
-      return finite(zoom) && zoom >= 0.05 && zoom <= 8 ? apply(state, { zoom }) : state;
+      return finite(zoom) && zoom >= MIN_ZOOM && zoom <= MAX_ZOOM ? apply(state, { zoom }) : state;
     }
     case "SET_PAN": {
       const { x, y } = action;

@@ -1,0 +1,289 @@
+import { computed, Text, View, type JSX, type ViewStyle } from "nsh";
+
+import { FrameContext, type FrameInfo } from "./host";
+import { CueText, MotionText, type MotionTextStyle } from "./motion-text";
+import type { PlayerState } from "./player";
+import { Ellipse, Path } from "./shapes";
+import { placedAt, type Box } from "./native-studio-stage-geometry";
+import { LookBox, needsLook } from "./native-studio-stage-mask";
+import { StageImage, StageVideo } from "./native-studio-stage-media";
+import {
+  arrowPath,
+  badgeItemAlign,
+  blendStyle,
+  boxEffects,
+  edgeClip,
+  fillStyle,
+  filterStyle,
+  imageBoxStyle,
+  lineBarStyle,
+  lineStyle,
+  outlineOf,
+  outlineOfText,
+  overlayTransform,
+  paintOf,
+  radiusOf,
+  shadowCss,
+  shapeKey,
+  shapePath,
+  stepOf,
+  textStyle,
+  VERTICAL,
+} from "./native-studio-stage-style";
+import { isVisual, layerAtFrame, type PlacedLayer, type StudioBoxStyle, type StudioLayer, type StudioTextStyle } from "./native-studio-state";
+
+export type StageComp = Box & { fps: number };
+export type LayerScene = { layers: () => StudioLayer[]; size: () => StageComp | null; player: PlayerState; frame: () => number; editing: () => string | null; audible: (layer: StudioLayer) => boolean };
+
+type Tree = ReadonlyMap<string | null, StudioLayer[]>;
+type Look = { source: StudioLayer; layer: StudioLayer; key: string };
+
+const FULL: ViewStyle = { width: "100%", height: "100%" };
+const PREROLL_SECONDS = 1.5;
+
+function SolidShape(props: { layer: () => StudioLayer; children: (key: string) => JSX.Element }) {
+  return (
+    <Each of={[shapeKey(props.layer())]} key={(key) => key}>
+      {(key) => (
+        <View testID={`shape-mount-${key()}`} accessibilityLabel={`mount ${key()}`} style={FULL}>
+          {props.children(key())}
+        </View>
+      )}
+    </Each>
+  );
+}
+
+export function OverlayBody(props: { layer: StudioLayer; local?: () => number; active?: () => boolean; scene?: LayerScene; children?: JSX.Element }) {
+  const layer = () => props.layer;
+  const text = () => layer().text as StudioTextStyle;
+  const box = () => layer().box as StudioBoxStyle;
+  const shape = () => (layer().kind === "shape" ? (layer().shape ?? "rect") : null);
+  const line = () => lineStyle(box());
+  const shadow = () => (layer().shadow === null ? undefined : shadowCss(layer().shadow));
+  const dropShadow = (): ViewStyle => ({ filter: shadow() === undefined ? undefined : `drop-shadow(${shadow()})` });
+  const styledText = () => outlineOfText(layer()) !== undefined || layer().textAnimation !== null;
+  const textWidth = (): number => Math.min(layer().width, text().maxWidth ?? layer().width);
+  const wrapped = (): MotionTextStyle => ({ ...(textStyle(text(), shadow(), text().align) as MotionTextStyle), width: textWidth() });
+  const hidden = (): ViewStyle => (props.scene?.editing() === layer().id ? { opacity: 0 } : {});
+  const videos = () => (layer().kind === "video" && props.scene !== undefined && props.local !== undefined ? [{ scene: props.scene, local: props.local, src: layer().src ?? "" }] : []);
+  return (
+    <>
+      <If when={layer().kind === "group"}>{() => props.children}</If>
+      <Each of={videos()} key={(item) => item.src}>
+        {(item) => (
+          <View testID={`overlay-video-${layer().id}`} style={imageBoxStyle(layer())}>
+            <StageVideo layer={layer} playhead={{ local: item().local, fps: () => item().scene.size()?.fps ?? 30, player: item().scene.player, audible: () => item().scene.audible(layer()), active: props.active ?? (() => true) }} />
+          </View>
+        )}
+      </Each>
+      <If when={layer().kind === "caption"}>
+        {() => (
+          <View testID={`overlay-caption-${layer().id}`} style={hidden()}>
+            <CueText cues={layer().caption?.cues ?? []} mode={layer().caption?.style} activeColor={layer().caption?.activeColor} style={wrapped()} outline={outlineOfText(layer())} />
+          </View>
+        )}
+      </If>
+      <If when={layer().kind === "text" && styledText()}>
+        {() => (
+          <View testID={`overlay-text-${layer().id}`} style={hidden()}>
+            <MotionText style={wrapped()} outline={outlineOfText(layer())} enter={stepOf(layer().textAnimation?.in)} leave={stepOf(layer().textAnimation?.out)} durationInFrames={layer().duration}>
+              {text().text}
+            </MotionText>
+          </View>
+        )}
+      </If>
+      <If when={layer().kind === "text" && !styledText()}>
+        {() => (
+          <Text testID={`overlay-text-${layer().id}`} style={{ width: text().maxWidth === null ? "100%" : textWidth(), textAlignVertical: "top", ...textStyle(text(), shadow(), text().align), ...hidden() }}>
+            {text().text}
+          </Text>
+        )}
+      </If>
+      <If when={layer().kind === "image"}>
+        {() => (
+          <View testID={`overlay-image-${layer().id}`} style={imageBoxStyle(layer())}>
+            <Each of={[layer().src ?? ""]} key={(src) => src}>{() => <StageImage layer={layer} />}</Each>
+          </View>
+        )}
+      </If>
+      <If when={layer().kind === "badge"}>
+        {() => (
+          <View
+            testID={`overlay-badge-${layer().id}`}
+            style={{
+              minWidth: layer().width,
+              minHeight: layer().height,
+              ...fillStyle(box()),
+              ...outlineOf(box()),
+              borderRadius: radiusOf(layer()),
+              padding: layer().padding ?? 0,
+              maxWidth: text().maxWidth ?? undefined,
+              boxShadow: shadow(),
+              ...boxEffects(layer()),
+              alignItems: badgeItemAlign(text().align),
+              justifyContent: "center",
+            }}
+          >
+            <Text testID={`overlay-badge-label-${layer().id}`} style={{ ...textStyle(text(), undefined, text().align), flexShrink: 0, ...hidden() }}>
+              {text().text}
+            </Text>
+          </View>
+        )}
+      </If>
+      <If when={shape() === "rect"}>
+        {() => <View testID={`shape-${layer().id}`} style={{ ...FULL, ...fillStyle(box()), ...outlineOf(box()), borderRadius: radiusOf(layer()), boxShadow: shadow(), ...boxEffects(layer()) }} />}
+      </If>
+      <If when={shape() === "ellipse"}>
+        {() => <SolidShape layer={layer}>{() => <Ellipse cx={layer().width / 2} cy={layer().height / 2} radiusX={layer().width / 2} radiusY={layer().height / 2} {...paintOf(box())} style={dropShadow()} />}</SolidShape>}
+      </If>
+      <If when={shape() === "line"}>{() => <View testID={`line-${layer().id}`} style={lineBarStyle(layer())} />}</If>
+      <If when={shape() === "arrow"}>
+        {() => <Path d={arrowPath(layer().width, layer().height, layer().headLength, layer().headAngle)} stroke={line().color} strokeWidth={line().width} cap="round" join="round" fill="none" style={dropShadow()} />}
+      </If>
+      <If when={shape() === "triangle" || shape() === "star"}>
+        {() => <SolidShape layer={layer}>{() => <Path d={shapePath(layer())} {...paintOf(box())} style={dropShadow()} />}</SolidShape>}
+      </If>
+    </>
+  );
+}
+
+function Wrapped(props: { testID: string; style: () => ViewStyle | undefined; children: JSX.Element }) {
+  return (
+    <If when={props.style() !== undefined} else={props.children}>
+      {() => (
+        <View testID={props.testID} style={{ ...FULL, ...props.style() }}>
+          {props.children}
+        </View>
+      )}
+    </If>
+  );
+}
+
+function samePlace(a: PlacedLayer | null, b: PlacedLayer | null): boolean {
+  if (a === null || b === null) return a === b;
+  return (Object.keys(b) as (keyof PlacedLayer)[]).every((key) => key === "local" || a[key] === b[key]);
+}
+
+function childrenByParent(layers: readonly StudioLayer[]): Tree {
+  const out = new Map<string | null, StudioLayer[]>();
+  for (const layer of layers) {
+    if (!isVisual(layer.kind)) continue;
+    const list = out.get(layer.parent);
+    if (list === undefined) out.set(layer.parent, [layer]);
+    else list.push(layer);
+  }
+  return out;
+}
+
+const EMPTY: StudioLayer[] = [];
+
+export function OverlayLayers(props: { scene: LayerScene }) {
+  const tree = computed(() => childrenByParent(props.scene.layers()));
+  return <OverlayRows scene={props.scene} tree={tree} parent={null} frame={props.scene.frame} captured={false} />;
+}
+
+function OverlayRows(props: { scene: LayerScene; tree: () => Tree; parent: string | null; frame: () => number; captured: boolean }) {
+  return (
+    <Each of={props.tree().get(props.parent) ?? EMPTY} key={(layer) => layer.id}>
+      {(layer) => <OverlayRow scene={props.scene} tree={props.tree} layer={layer} frame={props.frame} captured={props.captured} />}
+    </Each>
+  );
+}
+
+export const rowRenders = { rows: 0, places: 0 };
+
+function OverlayRow(props: { scene: LayerScene; tree: () => Tree; layer: () => StudioLayer; frame: () => number; captured: boolean }) {
+  rowRenders.rows += 1;
+  const { scene } = props;
+  const layer = () => props.layer();
+  const local = () => props.frame() - layer().from;
+  const placed = computed<PlacedLayer | null>((previous) => {
+    const size = scene.size();
+    const next = size === null ? null : placedAt(layer(), props.frame(), size);
+    if (previous !== undefined && samePlace(previous, next)) return previous;
+    rowRenders.places += 1;
+    return next;
+  });
+  const waiting = computed(() => {
+    const fps = scene.size()?.fps ?? 30;
+    return layer().kind === "video" && layer().visible && placed() === null && local() < 0 && local() >= -PREROLL_SECONDS * fps;
+  });
+  const mounted = computed(() => placed() !== null || waiting());
+  const inside = computed(() => Math.min(Math.max(local(), 0), layer().duration - 1));
+  return <If when={mounted()}>{() => <OverlayFrame scene={scene} tree={props.tree} layer={layer} local={inside} placed={placed} captured={props.captured} />}</If>;
+}
+
+const RESTING: PlacedLayer = { local: 0, left: 0, top: 0, width: 1, height: 1, rotation: 0, scale: 1, scaleX: 1, scaleY: 1, opacity: 0, blur: 0, wipe: null, iris: null };
+
+function OverlayFrame(props: { scene: LayerScene; tree: () => Tree; layer: () => StudioLayer; local: () => number; placed: () => PlacedLayer | null; captured: boolean }) {
+  const { scene } = props;
+  const layer = () => props.layer();
+  const p = (): PlacedLayer => props.placed() ?? { ...RESTING, width: layer().width, height: layer().height };
+  const look = computed<Look>((previous) => {
+    const shown = layerAtFrame(layer(), props.local());
+    if (shown === layer()) return { source: shown, layer: shown, key: "" };
+    const key = JSON.stringify([shown.text, shown.box, shown.shadow, shown.filters, shown.mask, shown.blur, shown.backdropBlur, shown.width, shown.height, shown.padding]);
+    return previous !== undefined && previous.source === layer() && previous.key === key ? previous : { source: layer(), layer: shown, key };
+  });
+  const shown = () => look().layer;
+  const shadowless = computed(() => (shown().shadow === null ? shown() : { ...shown(), shadow: null }));
+  const video = computed(() => hasVideo(props.tree(), layer()));
+  const info: FrameInfo = { frame: props.local, start: 0, end: Infinity, rate: 1, trimBefore: 0, toAbsolute: (frame) => frame, looped: false };
+  const badge = () => layer().kind === "badge";
+  const align = () => (badge() ? "center" : VERTICAL[layer().text?.verticalAlign ?? "middle"]);
+  const blur = () => shown().blur + p().blur;
+  const boxed = computed(() => needsLook(shown(), blur(), props.captured));
+  const looked = computed(() => clips(layer().transitionIn) || clips(layer().transitionOut) || boxed());
+  const clip = (edge: "in" | "out") => (): ViewStyle | undefined => {
+    const path = props.placed() === null ? undefined : edgeClip(layer(), { ...p(), local: props.local() }, edge);
+    return path === undefined ? undefined : { clipPath: path, justifyContent: align() };
+  };
+  const body = (captured: boolean) => (
+    <FrameContext.Provider value={info}>
+      <OverlayBody layer={captured ? shadowless() : shown()} local={props.local} active={() => props.placed() !== null} scene={scene}>
+        <OverlayRows scene={scene} tree={props.tree} parent={layer().id} frame={props.local} captured={captured} />
+      </OverlayBody>
+    </FrameContext.Provider>
+  );
+  const sized = () => !badge() || boxed();
+  return (
+    <View
+      testID={`overlay-${layer().id}`}
+      accessibilityLabel={`Overlay ${layer().name}`}
+      role="button"
+      style={{
+        position: "absolute",
+        left: p().left,
+        top: p().top,
+        ...(sized() ? { width: p().width, height: p().height } : {}),
+        opacity: p().opacity,
+        transform: overlayTransform(p()),
+        transformOrigin: "center",
+        ...(looked() ? {} : filterStyle(shown(), blur())),
+        ...blendStyle(shown()),
+        justifyContent: align(),
+        pointerEvents: "none",
+      }}
+    >
+      <Wrapped testID={`overlay-clip-in-${layer().id}`} style={clip("in")}>
+        <Wrapped testID={`overlay-clip-out-${layer().id}`} style={clip("out")}>
+          <If when={looked()} else={body(props.captured)}>
+            {() => (
+              <LookBox layer={shown} placed={p} hasVideo={video} captured={props.captured} align={align}>
+                {body}
+              </LookBox>
+            )}
+          </If>
+        </Wrapped>
+      </Wrapped>
+    </View>
+  );
+}
+
+function clips(transition: StudioLayer["transitionIn"]): boolean {
+  return transition?.kind === "wipe" || transition?.kind === "circleIris";
+}
+
+function hasVideo(tree: Tree, layer: StudioLayer): boolean {
+  return layer.kind === "video" || (layer.kind === "group" && (tree.get(layer.id) ?? EMPTY).some((child) => hasVideo(tree, child)));
+}

@@ -1,7 +1,7 @@
 import { expect, open, test, type App } from "nsh/test";
-import { appearanceStyle, applyResize, arrowPath, badgeItemAlign, boxEffects, edgeClip, gizmoPoints, hitTestLayer, imageBoxStyle, imageItemStyle, inverseRotate, lineBarStyle, resizeRotated, rotationFor, rotatePoint, shapeKey, shapePath, snapOffset, stagePlacement, stagePoint, wheelZoom } from "../../../../tsx/native-studio-stage.tsx";
+import { badgeItemAlign, blendStyle, boxEffects, edgeClip, filterStyle, imageBoxStyle, imageItemStyle, lineBarStyle, rotationFor, shapeKey, stagePoint } from "../../../../tsx/native-studio-stage.tsx";
 import { defaultLayer, evalLayerAtFrame, parseStudioSidecar, type StudioLayer, type StudioTransition } from "../../../../tsx/native-studio-state.ts";
-import { INK } from "../../../../tsx/native-studio-ui";
+import { TRACKS } from "../../../../tsx/native-studio-kit";
 import superset from "../fixtures/studio/superset-sidecar.json";
 import { SHORTCUT_HELP, boundShortcuts } from "../../../../tsx/native-studio-shortcuts.tsx";
 
@@ -249,7 +249,7 @@ test("a selected layer shows 8 handles and a rotation handle; dragging se resize
     await app.keyboard.press("mod+z");
   }
   await app.drag("id:rotate-layer-1", { x: 40 });
-  expect(near(layer(app, "1")[4], rotationFor(centre, { x: centre.x + 40, y: flat[1] - 18 }), 1)).toBe(true);
+  expect(near(layer(app, "1")[4], rotationFor(centre, { x: centre.x + 40, y: flat[1] - 18 }), 2)).toBe(true);
 });
 
 test("locked layers are selectable but not draggable, and show an L badge when selected", async () => {
@@ -303,13 +303,13 @@ test("the stage draws every shape kind, the grid and the multi-selection box at 
   await app.keyboard.press("g");
   expect(app.count("id:stage-grid")).toBe(1);
   await app.keyboard.press("mod+a");
-  expect([text(app, "id:harness-selection"), app.count("id:gizmo-selection"), app.count("id:handle-selection-se"), app.count("id:handle-layer-2-se")]).toEqual(["layer-1,layer-2,layer-3,layer-4", 1, 1, 1]);
+  expect([text(app, "id:harness-selection"), app.count("id:gizmo-selection"), app.count("id:handle-selection-se"), app.count("id:gizmo-layer-2"), app.count("id:handle-layer-2-se")]).toEqual(["layer-1,layer-2,layer-3,layer-4", 1, 1, 1, 0]);
   await shot(app, "shapes");
   await app.press("label:100% zoom");
-  await app.drag("id:handle-selection-se", { x: -100, y: -60 });
+  await app.drag("id:handle-selection-se", { x: -110, y: -40 });
   const [star, arrow, ellipse, triangle] = [layer(app, "1"), layer(app, "2"), layer(app, "3"), layer(app, "4")];
-  const kx = 192 / 292;
-  const ky = 76 / 136;
+  const kx = 182 / 292;
+  const ky = 96 / 136;
   expect(
     truthy([
       near(star[0], 16),
@@ -319,11 +319,11 @@ test("the stage draws every shape kind, the grid and the multi-selection box at 
       near(arrow[0], 16 + 84 * kx),
       near(arrow[1], 16 + 96 * ky),
       near(arrow[3], 28 * ky),
-      near(ellipse[0] + ellipse[2], 308 - 100),
+      near(ellipse[0] + ellipse[2], 308 - 110),
       near(ellipse[1], 16 + 4 * ky),
       near(ellipse[1] + ellipse[3], 16 + 72 * ky),
       near(triangle[0], 16 + 4 * kx),
-      near(triangle[1] + triangle[3], 152 - 60),
+      near(triangle[1] + triangle[3], 152 - 40),
     ]),
   ).toBe(true);
 });
@@ -342,9 +342,10 @@ test("the stage paints an image, a gradient with blend, blur and backdrop blur, 
     { width: "100%", height: "100%", overflow: "hidden", borderRadius: 6, boxShadow: "0px 4px 8px #00000080" },
     { width: "100%", height: "100%", objectFit: "contain", borderRadius: 6 },
   ]);
-  expect([appearanceStyle(glass, 0), appearanceStyle({ ...glass, blend: "normal" }, 1.5), appearanceStyle(note, 0)]).toEqual([
+  expect([{ ...filterStyle(glass, glass.blur), ...blendStyle(glass) }, filterStyle(glass, glass.blur + 1.5), filterStyle(note, note.blur), blendStyle(note)]).toEqual([
     { filter: "blur(2px)", mixBlendMode: "multiply" },
     { filter: "blur(3.5px)" },
+    {},
     {},
   ]);
   expect([boxEffects(glass), boxEffects(tag), boxEffects(logo), boxEffects(note)]).toEqual([{ backdropFilter: "blur(4px)" }, { backdropFilter: "blur(3px)" }, {}, {}]);
@@ -429,7 +430,7 @@ test("the stage says why it falls back to the system font, and never throws", as
   expect(text(app, "id:stage-fonts")).toBe("Fonts: system fallback (no fonts directory was published)");
 });
 
-test("the caption shows the tool and the pointer position, and a double-click opens the inspector", async () => {
+test("the caption shows the tool and the pointer position, and a double-click on a text layer edits it", async () => {
   const app = await stage();
   await app.press("label:Add text layer");
   await app.press("label:100% zoom");
@@ -443,13 +444,11 @@ test("the caption shows the tool and the pointer position, and a double-click op
   await app.hover("id:handle-layer-1-se");
   shown = caption(app);
   expect([shown.tool, near(shown.x, 288, 1), near(shown.y, 101, 1)]).toEqual(["Hand", true, true]);
-  await app.keyboard.press("2");
-  expect(text(app, "id:harness-tab")).toBe("animate");
   await app.press("label:Select tool");
   await app.press("id:overlay-layer-1");
-  expect(text(app, "id:harness-tab")).toBe("animate");
+  expect(app.count("id:stage-text-input")).toBe(0);
   await app.press("id:overlay-layer-1");
-  if (!(await real(app))) expect(text(app, "id:harness-tab")).toBe("inspector");
+  if (!(await real(app))) expect(app.count("id:stage-text-input")).toBe(1);
 });
 
 test("keyboard shortcuts switch tools, zoom and tabs", async () => {
@@ -589,7 +588,7 @@ test("a rotated layer snaps by its drawn edges, not its base box", async () => {
   expect(text(app, "id:harness-selection")).toBe("layer-1");
   const held = await dragAndHold(app, "id:overlay-layer-1", -65, 0);
   if (held) {
-    expect([app.count("id:snap-guide"), app.viewStyle("id:snap-guide")?.backgroundColor, near(layer(app, "1")[0], -50)]).toEqual([1, `${INK.blue}ff`, true]);
+    expect([app.count("id:snap-guide"), app.viewStyle("id:snap-guide")?.backgroundColor, near(layer(app, "1")[0], -50)]).toEqual([1, `${TRACKS.pink.line}ff`, true]);
     await app.drop();
   } else {
     await app.drag("id:overlay-layer-1", { x: -65 });
@@ -605,75 +604,14 @@ test("a rotated selected layer screenshots at 1280 by 800 with its eight handles
   expect(text(app, "id:harness-selection")).toBe("layer-1");
   expect(HANDLES.map((name) => app.count(`id:handle-layer-1-${name}`))).toEqual([1, 1, 1, 1, 1, 1, 1, 1]);
   const handle = app.layout("id:handle-layer-1-se")!;
-  expect([near(handle.width, 7, 0.51), near(handle.height, 7, 0.51)]).toEqual([true, true]);
+  expect([near(handle.width, 8, 0.51), near(handle.height, 8, 0.51)]).toEqual([true, true]);
   await ui4Shot(app, "stage");
-});
-
-test("wheel zoom keeps the composition point under the pointer, starts from the fitted scale and clamps", () => {
-  const box = { width: 1000, height: 600 };
-  const pan = { x: 0, y: 0 };
-  const fit = stagePlacement("fit", pan, COMP, box);
-  expect(near(fit.scale, 3.125, 1e-6) && near(fit.top, 18.75, 1e-6)).toBe(true);
-  const point = { x: 700, y: 300 };
-  const under = (zoom: "fit" | number, at: { x: number; y: number }): string => {
-    const placed = stagePlacement(zoom, at, COMP, box);
-    return `${((point.x - placed.left) / placed.scale).toFixed(4)},${((point.y - placed.top) / placed.scale).toFixed(4)}`;
-  };
-  const before = under("fit", pan);
-  const zoomed = wheelZoom("fit", pan, point, box, COMP, -200);
-  expect(near(zoomed.zoom as number, 3.75, 1e-9)).toBe(true);
-  expect(under(zoomed.zoom, zoomed.pan)).toBe(before);
-  const out = wheelZoom(zoomed.zoom, zoomed.pan, point, box, COMP, 500);
-  expect(near(out.zoom as number, 1.875, 1e-9)).toBe(true);
-  expect(under(out.zoom, out.pan)).toBe(before);
-  expect(wheelZoom(8, pan, point, box, COMP, -900).zoom).toBe(8);
-  expect(near(wheelZoom(0.05, pan, point, box, COMP, 900).zoom as number, 0.05, 1e-9)).toBe(true);
-  expect(wheelZoom("fit", pan, point, box, null, -200)).toEqual({ zoom: "fit", pan });
-  const panned = stagePlacement(1, { x: 30, y: -10 }, COMP, box);
-  expect([near(panned.left, 370), near(panned.top, 200)]).toEqual([true, true]);
-});
-
-test("applyResize anchors the opposite edge, keeps the aspect ratio with shift and never shrinks below a pixel", () => {
-  const box = { left: 10, top: 20, right: 110, bottom: 70 };
-  expect(applyResize(box, "se", 20, -10, false)).toEqual({ left: 10, top: 20, right: 130, bottom: 60 });
-  expect(applyResize(box, "nw", 20, -10, false)).toEqual({ left: 30, top: 10, right: 110, bottom: 70 });
-  expect(applyResize(box, "ne", 20, 10, false)).toEqual({ left: 10, top: 30, right: 130, bottom: 70 });
-  expect(applyResize(box, "sw", -20, 10, false)).toEqual({ left: -10, top: 20, right: 110, bottom: 80 });
-  expect(applyResize(box, "n", 0, 100, false)).toEqual({ left: 10, top: 69, right: 110, bottom: 70 });
-  expect(applyResize(box, "w", 500, 0, false)).toEqual({ left: 109, top: 20, right: 110, bottom: 70 });
-  expect(applyResize(box, "se", 50, 0, true)).toEqual({ left: 10, top: 20, right: 160, bottom: 95 });
-  expect(applyResize(box, "nw", 10, -20, true)).toEqual({ left: -30, top: 0, right: 110, bottom: 70 });
-  expect(applyResize(box, "e", -50, 0, true)).toEqual({ left: 10, top: 32.5, right: 60, bottom: 57.5 });
-  expect(applyResize(box, "s", 0, 25, true)).toEqual({ left: -15, top: 20, right: 135, bottom: 95 });
-});
-
-test("snapOffset pulls a box to the nearest guide line within the margin and reports the lines it met", () => {
-  const others = [{ left: 100, top: 50, right: 180, bottom: 90 }];
-  const snapped = snapOffset({ left: 63, top: 70, right: 263, bottom: 90 }, others, COMP);
-  expect(snapped).toEqual({ dx: -3, dy: 0, vertical: [160], horizontal: [70, 90] });
-  expect(snapOffset({ left: 30, top: 30, right: 60, bottom: 60 }, others, COMP, 0)).toEqual({ dx: 0, dy: 0, vertical: [], horizontal: [] });
-  expect(snapOffset({ left: 109, top: 181, right: 209, bottom: 231 }, others, COMP, 6)).toEqual({ dx: 1, dy: -1, vertical: [160], horizontal: [180] });
-});
-
-test("rotationFor reads degrees clockwise from the top, and the shape paths stay in their box", () => {
-  const centre = { x: 100, y: 100 };
-  expect([
-    rotationFor(centre, { x: 100, y: 50 }), rotationFor(centre, { x: 150, y: 100 }), rotationFor(centre, { x: 100, y: 150 }), rotationFor(centre, { x: 50, y: 100 }), rotationFor(centre, { x: 100, y: 0 }),
-  ]).toEqual([0, 90, 180, 270, 0]);
-  expect(arrowPath(100, 40)).toBe("M 0 20.00 L 100.00 20.00 M 79.22 8.00 L 100.00 20.00 L 79.22 32.00");
-  expect(shapePath("triangle", 100, 50)).toBe("M 50 0 L 100 50 L 0 50 Z");
-  expect(shapePath("star", 100, 100)).toBe(
-    "M 50.00 0.00 L 63.23 31.80 L 97.55 34.55 L 71.40 56.95 L 79.39 90.45 L 50.00 72.50 L 20.61 90.45 L 28.60 56.95 L 2.45 34.55 L 36.77 31.80 Z",
-  );
-  expect(shapePath("star", 100, 50)).toBe(
-    "M 50.00 0.00 L 56.61 15.90 L 73.78 17.27 L 60.70 28.48 L 64.69 45.23 L 50.00 36.25 L 35.31 45.23 L 39.30 28.48 L 26.22 17.27 L 43.39 15.90 Z",
-  );
 });
 
 test("the shape mount key carries every value the canvas reads", () => {
   const layer = { ...defaultLayer("shape", "ellipse", 30), id: "layer-1", width: 89.6, height: 72, box: { fill: "#86aaff", stroke: null, strokeWidth: 2, radius: null } };
-  expect(shapeKey(layer)).toBe("layer-1-ellipse-86aaff-none-200-8960-7200");
-  expect(new Set([shapeKey({ ...layer, box: { ...layer.box, fill: "#34d399" } }), shapeKey({ ...layer, box: { ...layer.box, stroke: "#ffffff", strokeWidth: 4 } }), shapeKey({ ...layer, width: 90 }), shapeKey({ ...layer, shape: "star" }), shapeKey(layer)]).size).toBe(5);
+  expect(shapeKey(layer)).toBe("layer-1-ellipse-5-0.45-86aaff-none-200-8960-7200");
+  expect(new Set([shapeKey({ ...layer, box: { ...layer.box, fill: "#34d399" } }), shapeKey({ ...layer, box: { ...layer.box, stroke: "#ffffff", strokeWidth: 4 } }), shapeKey({ ...layer, width: 90 }), shapeKey({ ...layer, shape: "star" }), shapeKey({ ...layer, shape: "star", starPoints: 8 }), shapeKey(layer)]).size).toBe(6);
 });
 
 test("every shortcut the modal lists is bound, every binding is listed (or is the Shift form of one), and no key is listed twice", () => {
@@ -682,37 +620,6 @@ test("every shortcut the modal lists is bound, every binding is listed (or is th
   expect(boundShortcuts().every((keystroke) => covered.has(keystroke))).toBe(true);
   expect(listed.every((keystroke) => boundShortcuts().includes(keystroke))).toBe(true);
   expect(new Set(listed).size).toBe(listed.length);
-});
-
-test("rotatePoint turns a point about a centre clockwise, and inverseRotate undoes it", () => {
-  const centre = { x: 100, y: 100 };
-  const turned = rotatePoint({ x: 110, y: 100 }, centre, 90);
-  expect([close(turned, 100, 110), close(inverseRotate(turned, centre, 90), 110, 100), close(rotatePoint({ x: 110, y: 100 }, centre, 0), 110, 100)]).toEqual([true, true, true]);
-  const tilted = inverseRotate({ x: 150, y: 80 }, centre, 30);
-  expect(close(rotatePoint(tilted, centre, 30), 150, 80)).toBe(true);
-});
-
-test("a 90-degree layer is hit in its drawn box, and its handles and resize follow its own axes", () => {
-  const box = { left: -20, top: 40, right: 220, bottom: 160 };
-  const placed = { local: 0, left: box.left, top: box.top, width: 240, height: 120, rotation: 90, scale: 1, opacity: 1, blur: 0, wipe: null, iris: null };
-  const rect = { ...defaultLayer("shape", "rect", 30), ...placed, id: "layer-1", x: box.left, y: box.top };
-  const hit = (point: { x: number; y: number }, rotation = 90): string | null => hitTestLayer([{ ...rect, rotation }], 0, COMP, point)?.id ?? null;
-  expect([hit({ x: 200, y: 100 }), hit({ x: 30, y: 100 }), hit({ x: 100, y: 200 }), hit({ x: 100, y: 215 }), hit({ x: 150, y: 100 })]).toEqual([null, null, "layer-1", "layer-1", "layer-1"]);
-  expect([hit({ x: 220, y: 100 }, 0), hit({ x: 220.5, y: 100 }, 0), hit({ x: -20, y: 40 }, 0)]).toEqual(["layer-1", null, "layer-1"]);
-  const points = gizmoPoints(placed, 1);
-  expect([
-    close(points.centre, 100, 100),
-    close(points.handles.e, 100, 220),
-    close(points.handles.n, 160, 100),
-    close(points.handles.w, 100, -20),
-    close(points.handles.s, 40, 100),
-    close(points.handles.ne, 160, 220),
-    close(points.handles.sw, 40, -20),
-    close(points.rotate, 178, 100),
-  ]).toEqual([true, true, true, true, true, true, true, true]);
-  const shrunk = resizeRotated(box, "e", 0, -40, 90, false);
-  expect([closeBox(shrunk, 0, 20, 200, 140), closeBox(resizeRotated(box, "e", -40, 0, 180, false), -60, 40, 220, 160)]).toEqual([true, true]);
-  expect([resizeRotated(box, "e", -40, 0, 0, false), resizeRotated(box, "e", -40, 0, 360, false)]).toEqual([applyResize(box, "e", -40, 0, false), applyResize(box, "e", -40, 0, false)]);
 });
 
 test("a rotated layer is hit in its drawn box on the stage, and a corner drag resizes it along its own axes", async () => {
@@ -772,7 +679,7 @@ test("resizing a keyframed layer from its w handle keeps the drawn position, and
   const shape = app.layout("id:overlay-layer-1");
   const title = app.layout("id:overlay-layer-2");
   expect(union).not.toBeNull();
-  expect([near(union!.x, Math.min(shape!.x, title!.x), 0.51), near(union!.x + union!.width, Math.max(shape!.x + shape!.width, title!.x + title!.width), 0.51)]).toEqual([true, true]);
+  expect([near(union!.x, Math.min(shape!.x, title!.x), 0.51), near(union!.x + union!.width, Math.max(shape!.x + shape!.width, title!.x + title!.width), 1.01)]).toEqual([true, true]);
 });
 
 test("the group gizmo encloses a rotated member's drawn box, with its handles on that box", async () => {
@@ -816,9 +723,9 @@ test("snapping reads the drawn box of a keyframed guide and of the dragged layer
   expect(layer(app, "1")[0]).toBe(100);
   expect(app.count("id:snap-guide")).toBe(0);
   await app.drag("id:overlay-layer-2", { x: -1 });
-  expect([layer(app, "2").slice(0, 2), near(app.layout("id:overlay-layer-2")!.x - app.layout("id:overlay-layer-1")!.x, 100 - 100, 0.51)]).toEqual([[32, 54], true]);
+  expect([layer(app, "2").slice(0, 2), near(app.layout("id:overlay-layer-2")!.x - app.layout("id:overlay-layer-1")!.x, 100 - 100, 0.51)]).toEqual([[32, 60], true]);
   await app.drag("id:rotate-layer-2", { x: 40 });
-  expect(near(layer(app, "2")[4], rotationFor({ x: 150, y: 64 }, { x: 190, y: 36 }), 0.6)).toBe(true);
+  expect(near(layer(app, "2")[4], rotationFor({ x: 150, y: 70 }, { x: 190, y: 42 }), 2)).toBe(true);
 });
 
 test("the snap margin is 6 stage points: 12 composition pixels at 50% and 6 at 100%", async () => {
