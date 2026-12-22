@@ -14,6 +14,7 @@ mod glossy;
 mod kit;
 mod layer;
 mod lottie;
+mod media_sources;
 mod morph;
 mod output;
 mod paint;

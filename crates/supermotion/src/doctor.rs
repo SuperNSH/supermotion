@@ -29,6 +29,13 @@ impl Status {
     }
 }
 
+const WITHOUT_FFMPEG: Status = if cfg!(target_os = "macos") { Status::Warn } else { Status::Fail };
+const NATIVE_MEDIA: &str = if cfg!(target_os = "macos") {
+    "; without it AVFoundation encodes, and reads H.264, HEVC and ProRes clips"
+} else {
+    ""
+};
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Check {
     pub name: &'static str,
@@ -50,15 +57,15 @@ pub(crate) fn run() -> Vec<Check> {
             Some(line) => Check::new("ffmpeg", Status::Ok, line.clone()),
             None => Check::new(
                 "ffmpeg",
-                Status::Fail,
-                format!("{} did not run: install ffmpeg or set FFMPEG", ffmpeg_binary()),
+                WITHOUT_FFMPEG,
+                format!("{} did not run: install ffmpeg or set FFMPEG{NATIVE_MEDIA}", ffmpeg_binary()),
             ),
         },
         match &ffprobe {
             Some(line) => Check::new("ffprobe", Status::Ok, line.clone()),
             None => Check::new(
                 "ffprobe",
-                Status::Fail,
+                WITHOUT_FFMPEG,
                 format!("{} did not run: install ffprobe or set FFPROBE", ffprobe_binary()),
             ),
         },
@@ -85,7 +92,7 @@ fn version_line(binary: &str) -> Option<String> {
 
 fn encoders_check(ffmpeg_runs: bool) -> Check {
     if !ffmpeg_runs {
-        return Check::new("encoders", Status::Fail, "ffmpeg is needed to list its encoders");
+        return Check::new("encoders", WITHOUT_FFMPEG, "ffmpeg is needed to list its encoders");
     }
     let listing = Command::new(ffmpeg_binary())
         .args(["-hide_banner", "-encoders"])

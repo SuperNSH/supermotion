@@ -242,7 +242,7 @@ fn link(root: PathBuf, scratch: tempfile::TempDir, entry: PathBuf, options: &Com
     })
     .map_err(|e| {
         let message = tsx_scan::locate_missing_exports(&e.to_string(), &app, |name| lexical_join(&scratch_dir, name));
-        Error::bundle(&entry, message)
+        Error::bundle(&entry, with_url_import_hint(message))
     })?;
     let user_files = user_files(&bundled.watch_files, &scratch_dir);
     if let Some(message) = tsx_scan::class_name_error(&user_files, &app) {
@@ -285,6 +285,13 @@ fn link(root: PathBuf, scratch: tempfile::TempDir, entry: PathBuf, options: &Com
         studio: options.studio,
         user_files,
     })
+}
+
+fn with_url_import_hint(message: String) -> String {
+    if !message.contains("stream did not contain valid UTF-8") {
+        return message;
+    }
+    format!("{message}\n  help: import a file of this type as its URL: import file from \"./name.ext?url\"")
 }
 
 pub(crate) fn app_root(entry: &Path) -> Result<PathBuf, Error> {

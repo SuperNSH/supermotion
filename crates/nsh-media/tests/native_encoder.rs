@@ -11,10 +11,8 @@ use common::{
 };
 use nsh_media::{AudioInput, Codec, Encoder, Fps, Frame, FrameSize, code, probe};
 
-fn assert_audio_ends(audio: f64, mix_end: f64, video_end: f64) {
-    // why: AVFoundation ends the audio track with the mix; the other encoders write silence up to the video's end.
-    let end = if cfg!(target_os = "macos") { mix_end } else { video_end };
-    assert!((audio - end).abs() < 0.15, "the audio ends at {audio}, not {end}");
+fn assert_audio_ends(audio: f64, video_end: f64) {
+    assert!((audio - video_end).abs() < 0.15, "the audio ends at {audio}, not with the video at {video_end}");
 }
 
 #[test]
@@ -136,9 +134,8 @@ fn two_audio_clips_at_different_starts_mix_without_stalling() {
         assert!(info.has_audio);
         assert_eq!(info.frames, 150);
         assert!((info.duration - 5.0).abs() < 0.1, "video duration {}", info.duration);
-        // The second clip ends at 1.5 s + 2 s; the mix ends there.
         let audio = audio_duration(&output);
-        assert_audio_ends(audio, 3.5, 5.0);
+        assert_audio_ends(audio, 5.0);
     });
 }
 
@@ -207,9 +204,8 @@ fn audio_with_a_gap_keeps_its_timing() {
         encode(av_config(&output, 300, audio), (0..300).map(|index| gradient(size, index))).unwrap();
         let info = probe(&output).unwrap();
         assert!((info.duration - 10.0).abs() < 0.1, "video duration {}", info.duration);
-        // The second clip ends at 8 s, so the mix ends there.
         let audio = audio_duration(&output);
-        assert_audio_ends(audio, 8.0, 10.0);
+        assert_audio_ends(audio, 10.0);
     });
 }
 
@@ -348,6 +344,63 @@ fn codecs_the_platform_cannot_take_are_refused_before_a_file_is_made() {
     });
 }
 
+#[test]
+fn every_sound_feature_is_mixed_as_ffmpeg_mixes_it() {
+    if !can_run("every_sound_feature_is_mixed_as_ffmpeg_mixes_it", Codec::H264) {
+        return;
+    }
+    watchdog(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let (tone, voice, beat) =
+            (dir.path().join("tone.wav"), dir.path().join("voice.wav"), dir.path().join("beat.wav"));
+        sine_wav(&tone, 440, 2);
+        sine_wav(&beat, 1_300, 1);
+        sine_wav_with(&voice, 880, 1, &["-ar", "44100", "-ac", "1"]);
+        let two_streams = dir.path().join("two.mp4");
+        let status = std::process::Command::new(nsh_media::ffmpeg_binary())
+            .args(["-v", "error", "-y", "-i"])
+            .arg(&voice)
+            .arg("-i")
+            .arg(&tone)
+            .args(["-map", "0:a", "-map", "1:a", "-c:a", "flac"])
+            .arg(&two_streams)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let mut fast = AudioInput::new(&tone);
+        (fast.playback_rate, fast.pan, fast.volume, fast.lowpass_hz) = (1.5, -0.5, 1.6, Some(4_000.0));
+        fast.duck = Some(nsh_media::Duck::default());
+        let mut speech = audio_clip(&voice, 1.0, 1.0);
+        (speech.voice, speech.pitch_semitones, speech.highpass_hz) = (true, 3.0, Some(200.0));
+        let mut second = AudioInput::new(&two_streams);
+        (second.stream_index, second.start_s) = (1, 2.0);
+        let mut looped = AudioInput::new(&beat);
+        (looped.looped, looped.trim_end_s, looped.loop_length_s) = (true, Some(0.5), Some(4.0));
+        (looped.loop_curve, looped.envelope) =
+            (nsh_media::LoopCurve::Repeat, vec![(0.0, 0.0), (0.25, 1.4), (0.5, 0.0)]);
+        let audio = vec![fast, speech, second, looped];
+        let size = FrameSize::new(320, 180);
+        let output = dir.path().join("features.mp4");
+        let mut config = av_config(&output, 120, audio.clone());
+        config.loudness = Some(-20.0);
+        encode(config, (0..120).map(|index| gradient(size, index))).unwrap();
+        let reference = dir.path().join("reference.wav");
+        nsh_media::encode_audio(&reference, &audio, 4.0, None, Some(-20.0), || false).unwrap();
+        let ours = nsh_media::decode_mono(&output, 48_000).unwrap();
+        let theirs = nsh_media::decode_mono(&reference, 48_000).unwrap();
+        let level = |samples: &[f32]| {
+            let energy: f32 = samples.iter().map(|sample| sample * sample).sum();
+            10.0 * (energy / samples.len() as f32).log10()
+        };
+        for (index, (ours, theirs)) in
+            ours.samples.chunks(24_000).zip(theirs.samples.chunks(24_000)).enumerate().take(8)
+        {
+            let gap = level(ours) - level(theirs);
+            assert!(gap.abs() < 0.6, "half second {index}: the native mix is {gap:.2} dB from ffmpeg's");
+        }
+    });
+}
+
 /// Twenty seconds of 640x360 at 30 fps with two clips that overlap: the audio and the video are written together, so
 /// neither stream may stall the other or lose its timing.
 #[test]
@@ -370,9 +423,8 @@ fn a_long_video_with_overlapping_audio_is_interleaved() {
         assert!(info.has_audio);
         assert_eq!(info.frames, 600);
         assert!((info.duration - 20.0).abs() < 0.1, "video duration {}", info.duration);
-        // The first clip runs 15 s, the second from 5 s to 15 s: the mix ends at 15 s.
         let audio = audio_duration(&output);
-        assert_audio_ends(audio, 15.0, 20.0);
+        assert_audio_ends(audio, 20.0);
     });
 }
 

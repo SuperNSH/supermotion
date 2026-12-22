@@ -592,7 +592,7 @@ pub(crate) fn resolve_confined(src: &str, assets: &AssetResolver, what: &str) ->
         return verify_file(what, src, strip_verbatim(path));
     }
     if src.starts_with("data:") {
-        return Err(format!("{what} {src:?}: data URIs are not supported"));
+        return crate::materialized::data_uri_file(src).map_err(|error| format!("{what} data URI: {error}"));
     }
     if let Some(path) = assets.source_path(src) {
         assets.note(&path);

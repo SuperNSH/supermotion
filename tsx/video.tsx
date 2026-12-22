@@ -34,11 +34,13 @@ export type VideoProps = Omit<SoundProps, "playbackRate"> & {
   reverse?: boolean;
   freezeAt?: number;
   resizeMode?: "fill" | "contain" | "cover" | "none" | "scale-down";
+  toneMapping?: "auto" | "none";
 };
 
 export type AnimatedImageProps = Pick<VideoProps, "src" | "style" | "trimStart" | "trimEnd" | "playbackRate" | "loop" | "reverse" | "freezeAt" | "resizeMode">;
 
 const VIDEO_URL = "asset:/.supermotion-video/";
+const PLAIN = ".plain";
 const HOLD_MICROS = 10;
 const REVERSE_INSET_SECONDS = 0.0005;
 const TOLERANCE = 1e-9;
@@ -152,6 +154,10 @@ export function Video(props: VideoProps) {
   const loop = props.loop ?? false;
   const reverse = props.reverse ?? false;
   const freezeAt = props.freezeAt;
+  const toneMapping = props.toneMapping ?? "auto";
+  if (toneMapping !== "auto" && toneMapping !== "none") {
+    throw new Error(`<Video>: toneMapping must be "auto" or "none", not ${JSON.stringify(toneMapping)}`);
+  }
   if (typeof rate === "number" && (!Number.isFinite(rate) || rate <= 0)) {
     throw new Error("<Video>: playbackRate must be a positive number");
   }
@@ -252,7 +258,8 @@ export function Video(props: VideoProps) {
   }
   const picture = (): string => {
     const end = clipEnd();
-    return `${VIDEO_URL}${clipMicros(seconds(end), end)}/${escapeSource(src)}`;
+    const tone = toneMapping === "none" ? PLAIN : "";
+    return `${VIDEO_URL}${clipMicros(seconds(end), end)}${tone}/${escapeSource(src)}`;
   };
   return <Image src={picture()} style={box} />;
 }

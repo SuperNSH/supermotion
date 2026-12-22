@@ -160,22 +160,22 @@ on the GPU.
 ## Audio
 
 ffmpeg's inputs are fixed when it starts, so clips must be known before the first frame is encoded. The native
-encoder builds its audio composition at the same point.
+encoders open their mixer at the same point.
 `<Audio>` registers a clip when the component mounts, which can be inside a `<Sequence>` that shows
 much later. Video renders first check `bundle_may_emit_audio(&bundle)` (whether Rolldown retained the
 `"supermotion:audio"` clip poster); only unmuted video renders whose bundle can emit audio run the cheap
 engine-only `collect_audio` pre-pass over 0..duration-1 before painting starts from frame 0, while silent
 compositions skip the pre-pass completely.
 
-The Windows and Linux native encoders mix the clips in Rust (`crates/nsh-media/src/mix.rs`). Each clip is decoded with symphonia
+The native encoders of all three platforms mix the clips in Rust (`crates/nsh-media/src/mix.rs`). Each clip is decoded with symphonia
 (the MP3 and Vorbis decoders trim their own encoder delay; MP4 edit lists are read by `mp4.rs`), resampled to 48 kHz with a Kaiser-windowed sinc kernel, downmixed to stereo and summed at its
 volume, as ffmpeg's `amix` with `normalize=0` sums them, then run through a lookahead limiter with a -1 dBFS ceiling that matches the `alimiter` at the end of the ffmpeg graph. A changed speed goes through a cubic varispeed and a WSOLA time stretch (`stretch.rs`); voice ducking is a raised-cosine envelope over the merged voice spans (`duck.rs`). Only the clips that are playing are open. Media Foundation's audio runs on its own thread, which writes the mix as fast as the writer accepts it; GStreamer reads a WAV file that holds
-the whole mix, written before the pipeline starts. The macOS native encoder (`apple/audio.rs`) decodes and resamples
-each clip with its own `AVAssetReader` (48 kHz stereo float, the clip's pieces placed on an `AVMutableComposition`
-timeline) and sums them in Rust with the same volume, envelope and 5 ms cut-edge de-click fades as `mix.rs`, then the same
--1 dBFS lookahead limiter (`master.rs`), so all three native mixes are mastered alike; `AVAudioMix` volume ramps are not used because AVFoundation slews every
-volume change over about 50 ms. Its audio track ends with the last clip rather than at the video's end. File paths resolve against
-the entry's app directory; `data:` sources are rejected with a clear error, and `http(s)` sources download into the content cache only with `--allow-network`.
+the whole mix, written before the pipeline starts. On macOS `apple/audio.rs` appends the mix to AVAssetWriter's AAC input
+between video frames; a clip symphonia cannot decode there (Opus, HE-AAC) is read by an `AVAssetReader` (`apple/pcm.rs`).
+`highpass` and `lowpass` are the second-order filters of ffmpeg's `highpass` and `lowpass` (`biquad.rs`); a test holds the
+difference from ffmpeg under -60 dB. For `audio.loudness` the mixer first runs the whole mix through an EBU R128 meter with
+4x oversampled true peak (`loudness.rs`), then applies one gain; it measures within 0.2 dB of ffmpeg's `loudnorm`. File paths
+resolve against the entry's app directory. A `data:` source is written once to the media cache (`materialized.rs`), and `http(s)` sources download into the content cache only with `--allow-network`.
 
 ## Animated SVG
 
@@ -192,11 +192,30 @@ transform matrices. The painter then draws a still SVG and has no notion of time
 ## Video clips
 
 `<Video>` renders an `<Image>` from an `asset:/` URL that the access check accepts: `asset:/.supermotion-video/<t>/<src>`,
-`t` in whole microseconds and `src` the clip's source escaped into one path segment. On the engine thread,
+`t` in whole microseconds (with `.plain` after it under `toneMapping="none"`) and `src` the clip's source escaped into one path segment. On the engine thread,
 `crates/supermotion/src/video.rs` resolves each such item after `Scene::display_list()`: it finds the frame of the file
 at that time, sets `ImageItem::pixels` and `natural_size`, and renames the key to the file and frame
-(`supermotion-video:<path>#<frame>@<len>-<mtime>`). Equal keys are equal pictures, so a composition frame that shows the same
+(`supermotion-video:<path>#<frame>/<level>@<len>-<mtime>`). Equal keys are equal pictures, so a composition frame that shows the same
 source frame hashes alike and repeats as a held frame.
+
+The decoder hands over the clip's own YUV planes and `planes.rs` turns them into sRGB: integer arithmetic, the matrix, range and
+chroma position the file states, an ordered dither by pixel position for sources above 8 bits, and rows split over at most
+six threads, so the bytes do not depend on the thread count. PQ, HLG and BT.2020 sources go through `tone.rs`: decoded to light,
+converted to BT.709 primaries (colours outside are pulled towards their grey), rolled off with the BT.2390 curve from the
+source's stated peak (MaxCLL or the mastering peak, 1000 nits when it states none) to 203 nits, and encoded as sRGB. HDR
+reference white (203 nits) lands a little below 255 so that highlights keep some room. Pixel formats outside planar YUV 4:2:0,
+4:2:2 and 4:4:4 of 8, 10 and 12 bits are converted by ffmpeg as before.
+
+A clip drawn small is developed small. `video.rs` follows the transforms of the display list to find each picture's scale and
+asks for the largest halving (1/2, 1/4, 1/8 or 1/16 a side) that is still at least as large as it is drawn. The level depends only on
+the frame's own display list, so an animated size gives the same pixels from any start frame. The reduced picture is the box
+average of the full one before rounding: a test on ffmpeg's `testsrc2` pattern, SDR and PQ, holds it above 38 dB PSNR against
+the average of the full-size pixels (hard colour edges are the worst case; a smooth gradient stays within 1 of 255). Under a perspective transform or inside a shader
+layer, and for clips with alpha, a sample aspect ratio, or sides that do not divide, the picture stays at full size.
+
+On macOS without ffmpeg (neither `FFMPEG` nor `FFPROBE` set, and one of the two not on `PATH`), `apple/video.rs` probes and
+decodes H.264, HEVC and ProRes through AVFoundation. It gives the same planes to the same conversion: the H.264 and HEVC test
+clips are byte-identical to ffmpeg's, ProRes is above 50 dB PSNR. Windows and Linux have no such decoder.
 
 `nsh_media::Decoders` reads the frames. Each file is probed once: ffprobe lists the presentation time of every frame,
 and frame `k` is the `k`-th of them, so the file's own timeline is kept. A frame is read forward from the last one
@@ -301,7 +320,10 @@ speak JSON lines over stdin and stdout; the methods are listed in
   rendered; an older one gets `ERR_HOST_SUPERSEDED`. Two compositions stay warm. A saved source file rebuilds, sends a
   `sources` event, and a build error carries its file, line and column.
 - **Media** is read by seeking. A thumbnail or a sparse filmstrip starts ffmpeg at each moment; a dense filmstrip decodes
-  its range once. A waveform decodes the sound once into peaks of 128 samples and coarser levels above them, so another
+  its range once. HDR clips are tone mapped as in a render. Clips that AVFoundation decodes (see
+  [Video clips](#video-clips)) go through `Decoders` instead of ffmpeg; the first picture of such a clip also reads the
+  time of every frame. Sound is decoded by symphonia (`sound.rs`, also the mixer's reader), or by AVFoundation or ffmpeg
+  where symphonia cannot. A waveform decodes the sound once into peaks of 128 samples and coarser levels above them, so another
   zoom reads no sound.
 - **Files** go to `.supermotion/studio/`, named by a hash of the source's path, size and modification time and of the
   request. Frames may take 192 MiB and media 320 MiB; the least recently used go first, and an `evicted` event names them.
@@ -310,8 +332,9 @@ speak JSON lines over stdin and stdout; the methods are listed in
 - **The end.** Closed stdin, a signal, or on macOS and Linux a parent that is gone ends the host and the ffmpeg processes
   it started.
 
-Without ffmpeg, frames, checks, captions, imports, image thumbnails and WAV waveforms still work. The rest answers
-`ERR_HOST_NO_FFMPEG`. NSH passes a child only the variables the app's `nsh.json` names, so the preview grants
+Without ffmpeg, frames, checks, captions, imports, image thumbnails, and the length and waveform of WAV, MP3, M4A, FLAC and
+Ogg Vorbis files still work, as do waveforms of MP4 and MOV clips with AAC sound. On macOS, H.264, HEVC and ProRes clips are
+also probed and shown. The rest answers `ERR_HOST_NO_FFMPEG`. NSH passes a child only the variables the app's `nsh.json` names, so the preview grants
 `FFMPEG` and `FFPROBE` in `capabilities.process.env`.
 
 The client starts the host on the first request, shares one request between callers that ask for the same thing, and keeps
@@ -357,7 +380,7 @@ is read from its source path, and any other path from the app's directory. The r
 | `crates/nsh-scene` | Retained tree, display list, animation evaluation, stable frame hash | `nsh-core`, `blake3` |
 | `crates/nsh-render` | `SkiaTextEngine` (measurement/layout), `Painter` (CPU raster, tight layer bounds, static-prefix pixel snapshot cache, `ImageStore`) and `Gpu` (shader programs, wgpu per-submission waits) | `nsh-core`, `nsh-scene`, `nsh-gpu`, `skia-safe`, `wgpu`, `pollster`, `blake3` |
 | `crates/supermotion-3d` | CPU PBR rasterizer and, behind `gpu`, a wgpu renderer (MSAA, ACES), both with PCF shadow maps per light (2048² for a directional light, 1024² for a spot light and for each of a point light's six faces, or `shadowMapSize`) plus contact shadows and planar reflections, whose texture Ganesh draws directly; glTF loader (PNG/JPEG/WebP textures, sampler wrap/filter, `alphaMode`, animation clips and skins posed by `ModelAsset::evaluate`), extruded `skrifa` multiline & custom-font `Text3D` | `glam`, `gltf`, `image`, `image-webp`, `base64`, `blake3`, `rustc-hash`, `skrifa`, `serde_json`; `wgpu`, `pollster`, `bytemuck` (`gpu`) |
-| `crates/nsh-media` | PNG/JPEG/WebP stills, ffmpeg encoder subprocess, native encoders (AVFoundation with `aarch64` NEON BGRA fill in `apple.rs`, Media Foundation on Windows, `gst-launch-1.0` on Linux), audio mixer (`mix.rs`) and master limiter (`master.rs`), SIMD NEON/AVX2 NV12 conversion (`yuv.rs`), ordered writer, ffprobe | `png`, `jpeg-encoder`, `serde_json`; `symphonia` on Windows and Linux (and in the tests on macOS); on macOS the `objc2` family and `block2`; on Windows the `windows` crate |
+| `crates/nsh-media` | PNG/JPEG/WebP stills, ffmpeg encoder subprocess, native encoders (AVFoundation with `aarch64` NEON BGRA fill in `apple.rs`, Media Foundation on Windows, `gst-launch-1.0` on Linux), audio mixer (`mix.rs`), sound files (`sound.rs`), filters (`biquad.rs`), loudness meter (`loudness.rs`) and master limiter (`master.rs`), clip decoding (`decode.rs`, `apple/video.rs`) with YUV conversion (`planes.rs`) and tone mapping (`tone.rs`), SIMD NEON/AVX2 NV12 conversion (`yuv.rs`), ordered writer, ffprobe | `png`, `jpeg-encoder`, `serde_json`, `symphonia`; on macOS the `objc2` family and `block2`; on Windows the `windows` crate |
 | `crates/supermotion` | TSX bundling (`<Layer>` and authoring modules), frame driver, render pipeline (`--timings`, `--cache`, `--encoder null`), segmented encode, 3D scene/font loader & kit (`PNG`/`JPEG`/`WebP` `material.map`, multiline/custom-font `Text3D`), `review` (`check`, `strip --onion`, `diff`, `bench`), native preview audio (`AudioPlayer` & `PreviewAudioPlayer`), `fonts`/`cache` CLI (`--json`), 12-tool stdio `mcp`, checkpointed `exact` studio, CLI | all of the above, `nsh-engine`, `clap` |
 
 Release binaries build with thin LTO (`lto = "thin"`, `codegen-units = 1`, `strip = "symbols"` in `Cargo.toml`).
