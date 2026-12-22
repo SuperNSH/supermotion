@@ -1,6 +1,6 @@
 use std::{
     cell::{OnceCell, RefCell},
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     sync::{Arc, Mutex, MutexGuard},
 };
 
@@ -44,7 +44,6 @@ const BUNDLED_FILES: [&str; 11] = [
     "SpaceGrotesk-700.ttf",
 ];
 
-/// The bundled font files as `(file name, bytes)`, for a preview that registers them with its host.
 pub fn bundled_font_files() -> impl Iterator<Item = (&'static str, &'static [u8])> {
     BUNDLED_FILES.iter().zip(BUNDLED.iter()).map(|(name, (_, bytes))| (*name, *bytes))
 }
@@ -146,6 +145,32 @@ const CURVE_STEPS: u32 = 8;
 const OUTLINE_EM: f32 = 1000.0;
 
 impl FontRegistry {
+    pub(crate) fn face_for(&self, version: u32, family: &str, style: FontStyle, character: char) -> Option<Typeface> {
+        let (weight, slant) = (*style.weight() as f32, style.slant());
+        let registered = self.range(0, version as usize).into_iter().map(|font| (font.family, font.typeface));
+        let faces: Vec<(Arc<str>, Typeface)> = registered.chain(bundled_faces()).collect();
+        let draws = |face: &Typeface| face.unichar_to_glyph(character as Unichar) != 0;
+        let named = |family: &str| -> Vec<Typeface> {
+            let own = faces.iter().filter(|(name, _)| name.eq_ignore_ascii_case(family));
+            own.map(|(_, face)| face.clone()).collect()
+        };
+        let own = named(family);
+        let installed = self.system_fonts.then(FontMgr::new);
+        let system = installed.as_ref().filter(|_| own.is_empty());
+        let system = system.and_then(|manager| manager.match_family_style(family, style));
+        // why: Skia's system manager answers an unknown name with a substitute family.
+        let system = system.filter(|face| face.family_name().eq_ignore_ascii_case(family));
+        if own.is_empty() && system.is_none() && !is_generic(family) {
+            warn_of_missing_family(family);
+        }
+        let drawn = |faces: Vec<Typeface>| closest_face(faces.into_iter().filter(draws).collect(), weight, slant);
+        drawn(own)
+            .or_else(|| system.filter(draws))
+            .or_else(|| drawn(named(DEFAULT_FONT_FAMILY)))
+            .or_else(|| faces.iter().map(|(_, face)| face).find(|face| draws(face)).cloned())
+            .or_else(|| installed?.match_family_style_character(family, style, &[], character as Unichar))
+    }
+
     pub fn text_outline(&self, text: &str, family: &str, weight: u16, size: f32) -> Result<TextOutline, String> {
         let font = Font::from_typeface(self.outline_face(family, weight)?, OUTLINE_EM);
         let scale = size / OUTLINE_EM;
@@ -175,14 +200,27 @@ impl FontRegistry {
         if !faces.is_empty() {
             let bundled = bundled_faces().into_iter().filter(|(name, _)| name.eq_ignore_ascii_case(family));
             faces.extend(bundled.map(|(_, face)| face));
-            return closest_face(faces, f32::from(weight)).ok_or_else(|| format!("{family} has no usable face"));
+            return closest_face(faces, f32::from(weight), Slant::Upright)
+                .ok_or_else(|| format!("{family} has no usable face"));
         }
         bundled_upright_face(family, weight)
             .ok_or_else(|| format!("no font named {family}: register it, or use {DEFAULT_FONT_FAMILY}"))
     }
 }
 
-fn closest_face(faces: Vec<Typeface>, weight: f32) -> Option<Typeface> {
+fn is_generic(family: &str) -> bool {
+    matches!(family.to_ascii_lowercase().as_str(), "" | "sans-serif" | "serif" | "monospace")
+}
+
+fn warn_of_missing_family(family: &str) {
+    static WARNED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+    let mut warned = WARNED.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if warned.insert(family.to_ascii_lowercase()) {
+        eprintln!("warning: font family \"{family}\" is not registered; using {DEFAULT_FONT_FAMILY}");
+    }
+}
+
+fn closest_face(faces: Vec<Typeface>, weight: f32, slant: Slant) -> Option<Typeface> {
     let ranked = faces.into_iter().map(|face| {
         let axis = weight_axis(&face);
         let nearest = match axis {
@@ -192,8 +230,9 @@ fn closest_face(faces: Vec<Typeface>, weight: f32) -> Option<Typeface> {
         (face, axis.is_some(), nearest)
     });
     let (face, variable, nearest) = ranked.min_by(|(a, _, at), (b, _, bt)| {
-        let slanted = |face: &Typeface| face.font_style().slant() != Slant::Upright;
-        slanted(a).cmp(&slanted(b)).then_with(|| {
+        let is_upright = |face: &Typeface| face.font_style().slant() == Slant::Upright;
+        let leans_wrong = |face: &Typeface| is_upright(face) != (slant == Slant::Upright);
+        leans_wrong(a).cmp(&leans_wrong(b)).then_with(|| {
             let (a, b) = (css_weight_distance(weight, *at), css_weight_distance(weight, *bt));
             a.0.cmp(&b.0).then(a.1.total_cmp(&b.1))
         })
@@ -656,6 +695,20 @@ mod tests {
         first.sync(&registry, 1);
         second.sync(&registry, 1);
         assert_eq!(first.faces[0].1.unique_id(), second.faces[0].1.unique_id());
+    }
+
+    #[test]
+    fn a_letter_gets_the_named_family_then_the_default_one() {
+        let registry = FontRegistry::new(false);
+        let family = |version, name, letter| {
+            registry.face_for(version, name, FontStyle::bold(), letter).map(|face| face.family_name())
+        };
+        assert_eq!(family(0, "space grotesk", 'a').as_deref(), Some("Space Grotesk"));
+        assert_eq!(family(0, "Custom", 'a').as_deref(), Some(DEFAULT_FONT_FAMILY));
+        let bytes = include_bytes!("../../supermotion/tests/fixtures/fonts/Custom.ttf");
+        registry.register(bytes).expect("Custom is a font");
+        assert_ne!(family(1, "Custom", 'a').as_deref(), Some(DEFAULT_FONT_FAMILY));
+        assert_eq!(family(1, "Inter", '\u{10FFFE}'), None);
     }
 
     #[test]
