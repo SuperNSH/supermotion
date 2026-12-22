@@ -1,4 +1,4 @@
-import { mount, Text, View } from "nsh";
+import { mount, Text, View, type JSX } from "nsh";
 import { AbsoluteFill, Composition, Sequence, interpolate, spring, useCurrentFrame, useVideoConfig } from "supermotion";
 
 const WIDTH = 1920;
@@ -18,7 +18,7 @@ const clamp01 = (value: number) => Math.min(1, Math.max(0, value));
 const rise = (progress: number, distance: number) =>
   `translateY(${interpolate(progress, [0, 1], [distance, 0], { extrapolateRight: "clamp" })}px)`;
 
-function Stage(props: { label: string; children?: unknown }) {
+function Stage(props: { label: string; children?: JSX.Element }) {
   const frame = useCurrentFrame();
   const fade = () => clamp01(interpolate(frame(), [SCENE - 10, SCENE - 1], [1, 0]));
   return (

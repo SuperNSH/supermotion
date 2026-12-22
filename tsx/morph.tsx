@@ -1,4 +1,4 @@
-import { Canvas, Text, View, type JSX, type ViewStyle } from "nsh";
+import { Canvas, Text, View, type JSX, type TextStyle, type ViewStyle } from "nsh";
 
 import { blendColors } from "./color";
 import { parseColor } from "./color-parse";
@@ -526,8 +526,8 @@ function fontOf(component: string, props: MorphFont, defaultSize: number): Font 
   };
 }
 
-function textStyleOf(font: Font): ViewStyle {
-  const style: ViewStyle = {
+function textStyleOf(font: Font): TextStyle {
+  const style: TextStyle = {
     fontSize: font.fontSize,
     fontWeight: font.fontWeight,
     fontStyle: font.fontStyle,
@@ -612,8 +612,8 @@ function planGlyphs(layouts: Layout[], starts: number[], timing: Timing): Planne
   });
 }
 
-function glyphStyle(track: Track, frame: number, font: Font, width: number, height: number): ViewStyle {
-  const box: ViewStyle = {
+function glyphStyle(track: Track, frame: number, font: Font, width: number, height: number): TextStyle {
+  const box: TextStyle = {
     ...textStyleOf(font),
     position: "absolute",
     width: width + font.fontSize,
@@ -870,7 +870,7 @@ function flapAt(textAt: (time: number) => string, frame: number, column: number)
   return { before: after.trim(), after: after.trim(), phase: 1 };
 }
 
-function digitStyle(font: Font, width: number, height: number, top: number): ViewStyle {
+function digitStyle(font: Font, width: number, height: number, top: number): TextStyle {
   return {
     ...textStyleOf(font),
     position: "absolute",

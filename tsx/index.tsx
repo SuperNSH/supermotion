@@ -1,5 +1,5 @@
 import { cleanup, createAnimatedValue, Easing as NshEasing, effect, Image, signal, Text, untracked, View } from "nsh";
-import type { AnimatedNode, JSX, ViewStyle } from "nsh";
+import type { AnimatedNode, ImageAsset, ImageStyle, JSX, ViewStyle } from "nsh";
 
 import {
   fpsOverride,
@@ -162,7 +162,7 @@ export type CompositionProps<P extends object = Record<string, unknown>> = {
   height: number;
   fps: number;
   durationInFrames: number;
-  component: (props: P) => unknown;
+  component: (props: P) => JSX.Element;
   defaultProps?: P;
   seed?: number;
   background?: string;
@@ -609,7 +609,7 @@ export function series(items: SeriesItem[]): JSX.Element[] {
 
 export type AbsoluteFillProps = {
   style?: StyleProp;
-  children?: unknown;
+  children?: JSX.Element;
 };
 
 export function AbsoluteFill(props: AbsoluteFillProps) {
@@ -690,8 +690,8 @@ export function Audio(props: AudioProps) {
 }
 
 export type ImgProps = {
-  src: string;
-  style?: StyleProp;
+  src: string | ImageAsset;
+  style?: StyleProp<ImageStyle>;
 };
 
 export function Img(props: ImgProps) {

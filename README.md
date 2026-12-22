@@ -488,9 +488,10 @@ supermotion render my-app/video.tsx -o out.mp4   # builds the runner first, then
 ```
 
 - `cargo` must be on PATH. The runner is built in release mode into `<app>/.supermotion/runner/target`, unless
-  `CARGO_TARGET_DIR` is set. The first build compiles Skia and takes several minutes.
+  `CARGO_TARGET_DIR` is set. The first build downloads a prebuilt Skia, compiles the other crates and takes several minutes.
 - supermotion's source is the checkout in `SUPERMOTION_PATH` (a clone of this repository), else the checkout this binary was
-  built from. A binary built elsewhere needs `SUPERMOTION_PATH`.
+  built from. A binary built elsewhere needs `SUPERMOTION_PATH`. The checkout must have the binary's version: the command
+  fails when they differ. When the checkout's `Cargo.lock` changes, the runner takes the new one.
 - `preview` opens its window through the runner too, so an entry that imports the app's crates opens there. `preview --exact`
   renders its frames through the runner as well.
 
@@ -663,6 +664,7 @@ Local builds and tests are allowed in this repo: the output has to be verified l
 ```sh
 just check    # cargo fmt --check + clippy -D warnings
 just test     # cargo test --workspace
+just types    # type checks tsx/, the templates and the examples; needs jq and nsh 0.10.1
 ```
 
 Skia comes from the vendored `nsh-skia-safe = "=0.158.0"` with `textlayout`, `svg` and `webp`, plus `ganesh`

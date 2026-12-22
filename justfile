@@ -12,3 +12,6 @@ check:
 
 test:
     cargo test --workspace
+
+types:
+    scripts/typecheck.sh

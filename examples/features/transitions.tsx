@@ -122,7 +122,7 @@ function CameraScene() {
       >
         <CameraLayer depth={3}>
           {[0, 1, 2, 3, 4].map((i) => (
-            <View key={i} style={{ position: "absolute", left: 300 + i * 260, top: 120 + (i % 2) * 260, width: 150, height: 150, borderRadius: 24, backgroundColor: "#1e293b" }} />
+            <View style={{ position: "absolute", left: 300 + i * 260, top: 120 + (i % 2) * 260, width: 150, height: 150, borderRadius: 24, backgroundColor: "#1e293b" }} />
           ))}
         </CameraLayer>
         <CameraLayer depth={1}>
@@ -154,7 +154,6 @@ function Panning() {
       <AbsoluteFill style={{ backgroundImage: "linear-gradient(160deg, #7c3aed, #db2777 60%, #f97316)" }}>
         {Array.from({ length: 24 }, (_, i) => (
           <View
-            key={i}
             style={{
               position: "absolute",
               left: 160 + (i % 6) * 280,

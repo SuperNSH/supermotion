@@ -378,7 +378,7 @@ export function texLayout(source: string, options: TexLayoutOptions = {}): () =>
 }
 
 export function Tex(props: TexProps): JSX.Element {
-  if (isAudioPass()) return null as unknown as JSX.Element;
+  if (isAudioPass()) return null;
   const component = "Tex";
   const source = sourceOf(component, props.children);
   const formula = formulaOf(component, props);
@@ -397,7 +397,7 @@ export function Tex(props: TexProps): JSX.Element {
 }
 
 export function TexWrite(props: TexWriteProps): JSX.Element {
-  if (isAudioPass()) return null as unknown as JSX.Element;
+  if (isAudioPass()) return null;
   const component = "TexWrite";
   const source = sourceOf(component, props.children);
   const formula = formulaOf(component, props);
@@ -433,7 +433,7 @@ export function TexWrite(props: TexWriteProps): JSX.Element {
 }
 
 export function TexMorph(props: TexMorphProps): JSX.Element {
-  if (isAudioPass()) return null as unknown as JSX.Element;
+  if (isAudioPass()) return null;
   const component = "TexMorph";
   const steps = morphSteps(component, props.steps);
   const formula = formulaOf(component, props);

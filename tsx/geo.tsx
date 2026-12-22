@@ -1269,7 +1269,7 @@ export type WorldMapProps = {
   stroke?: number;
   graticule?: boolean | number;
   draw?: GeoProgress;
-  children?: unknown;
+  children?: JSX.Element;
 };
 
 function sameSetup(before: Setup | undefined, after: Setup): boolean {
@@ -1345,7 +1345,7 @@ export type GlobeProps = {
   colors?: Partial<GeoTheme>;
   stroke?: number;
   draw?: GeoProgress;
-  children?: unknown;
+  children?: JSX.Element;
 };
 
 export function Globe(props: GlobeProps) {
@@ -1722,7 +1722,7 @@ export type MapZoomProps = {
   to: string | MapBox;
   at?: number;
   durationInFrames?: number;
-  children?: unknown;
+  children?: JSX.Element;
 };
 
 function boxOf(component: string, value: unknown): MapBox {
@@ -1895,7 +1895,7 @@ function fitting(contentWidth: number, contentHeight: number, width: number, hei
 }
 
 function diagramCanvas(width: number, height: number, draw: (cx: CanvasRenderingContext2D) => void): JSX.Element {
-  if (isAudioPass()) return null as unknown as JSX.Element;
+  if (isAudioPass()) return null;
   return (
     <View style={{ width, height }}>
       <Canvas style={{ width, height }} draw={(cx) => draw(cx)} />

@@ -27,7 +27,7 @@ function Panel(props: {
   height: number;
   label: string;
   delay: number;
-  children?: unknown;
+  children?: JSX.Element;
 }) {
   const frame = useCurrentFrame();
   const { fps } = useVideoConfig();

@@ -314,7 +314,7 @@ function readCommands(text: string): PathData {
     const ox = relative ? x : 0;
     const oy = relative ? y : 0;
     const previousCubic = cubicControl;
-    const previousQuad = quadControl;
+    const previousQuad: PathPoint | null = quadControl;
     let nextCubic: PathPoint | null = null;
     let nextQuad: PathPoint | null = null;
     switch (upper) {
@@ -361,8 +361,8 @@ function readCommands(text: string): PathData {
         break;
       }
       case "T": {
-        const qx = previousQuad === null ? x : 2 * x - previousQuad.x;
-        const qy = previousQuad === null ? y : 2 * y - previousQuad.y;
+        const qx: number = previousQuad === null ? x : 2 * x - previousQuad.x;
+        const qy: number = previousQuad === null ? y : 2 * y - previousQuad.y;
         quadTo(qx, qy, ox + args[0], oy + args[1]);
         nextQuad = { x: qx, y: qy };
         break;
@@ -1183,7 +1183,7 @@ function readXml(source: string): XmlNode {
   const stack: XmlNode[] = [];
   let root: XmlNode | null = null;
   let at = 0;
-  const malformed = (): never => {
+  const malformed: () => never = () => {
     throw new Error(`svgPaths: malformed SVG at offset ${at}`);
   };
   const skipTo = (terminator: string, from: number): number => {

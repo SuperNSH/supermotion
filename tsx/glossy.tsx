@@ -673,7 +673,7 @@ export type GlassPillProps = {
   rimIntensity?: number | (() => number);
   shadow?: number;
   style?: StyleProp;
-  children?: unknown;
+  children?: JSX.Element;
 };
 
 type PillLook = {
@@ -789,7 +789,7 @@ export type BlurRevealTextProps = {
   driftX?: number;
   driftY?: number;
   spread?: number;
-  style?: StyleProp;
+  style?: StyleProp<TextStyle>;
 };
 
 function fontWeightOf(value: unknown, fallback: number): number {
@@ -838,7 +838,7 @@ export function BlurRevealText(props: BlurRevealTextProps): JSX.Element {
   const driftX = finite(who, "driftX", props.driftX ?? 0);
   const driftY = finite(who, "driftY", props.driftY ?? 6);
   const spread = ranged(who, "spread", props.spread ?? 0.55, 0, 0.95);
-  const style = styleOf(props.style) as TextStyle;
+  const style = styleOf(props.style);
   if (isAudioPass()) return <Text style={style}>{props.text}</Text>;
 
   const font = textFontOf(style);
@@ -851,13 +851,13 @@ export function BlurRevealText(props: BlurRevealTextProps): JSX.Element {
     height: measured().height,
     ...style,
   });
-  const poseOf = (index: number): ViewStyle => {
+  const poseOf = (index: number): TextStyle => {
     const layout = measured();
     const unit = layout.units[index];
     const progress = fraction(who, "progress", read(props.progress));
     const local = Math.min(1, Math.max(0, (progress - index * stepOf(layout.units.length)) / span));
     const eased = local * local * (3 - 2 * local);
-    const pose: ViewStyle = {
+    const pose: TextStyle = {
       ...style,
       position: "absolute",
       left: unit?.x ?? 0,

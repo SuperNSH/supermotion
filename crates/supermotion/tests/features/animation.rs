@@ -207,6 +207,24 @@ fn style_overrides_survive_the_animation() {
 }
 
 #[test]
+fn a_transform_list_and_an_animated_opacity_survive_the_animation() {
+    let start = render("native-style.tsx", 0, None).expect("renders");
+    assert_eq!(start.first_lit(40), Some(70), "the caller's 30 px and the preset's 20 px both move the box");
+    assert_eq!(start.at(270, 40)[0], 255, "the spinning bar lies along x at frame 0");
+    let half_way = render("native-style.tsx", 5, None).expect("renders");
+    assert_eq!(half_way.first_lit(40), Some(60), "the preset is half way in");
+    let faded = half_way.at(160, 40);
+    assert!(faded[0].abs_diff(64) <= 2, "half of the caller's animated 0.5: {faded:?}");
+    let entered = render("native-style.tsx", 10, None).expect("renders");
+    assert_eq!(entered.first_lit(40), Some(50), "the caller's translateX stays once the preset has entered");
+    let whole = entered.at(160, 40);
+    assert!(whole[0].abs_diff(128) <= 2, "the caller's animated opacity stays: {whole:?}");
+    let turned = render("native-style.tsx", 2, None).expect("renders");
+    assert_eq!(turned.at(255, 40)[0], 0, "a quarter turn stands the bar on end");
+    assert_eq!(turned.at(290, 70)[0], 255, "the bar turns about its moved centre");
+}
+
+#[test]
 fn an_inner_stagger_does_not_compound_with_the_outer_one() {
     let picture = render("stagger-nested.tsx", 15, None).expect("renders");
     let found: [u8; 3] = [40, 100, 160].map(|x| picture.at(x, 40)[0]);

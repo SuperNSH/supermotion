@@ -765,7 +765,7 @@ export type PlayerSize = {
 };
 
 export type PlayerProps<P extends object = Record<string, unknown>> = PlayerSize & {
-  component: (props: P) => unknown;
+  component: (props: P) => JSX.Element;
   inputProps?: P;
   autoPlay?: boolean;
   loop?: boolean;
@@ -799,7 +799,7 @@ function checkPlayerSize(name: string, size: PlayerSize): void {
 function playerEntry<P extends object>(
   id: string,
   size: PlayerSize,
-  component: (props: P) => unknown,
+  component: (props: P) => JSX.Element,
   inputProps: P | undefined,
 ): CompositionEntry {
   return {
@@ -888,7 +888,7 @@ export function Player<P extends object>(props: PlayerProps<P>) {
 }
 
 export type ThumbnailProps<P extends object = Record<string, unknown>> = PlayerSize & {
-  component: (props: P) => unknown;
+  component: (props: P) => JSX.Element;
   frame: number;
   inputProps?: P;
   style?: ViewStyle;

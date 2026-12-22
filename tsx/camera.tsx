@@ -138,7 +138,8 @@ export function cameraPath(keys: CameraKey[]): (frame: number) => CameraState {
     const from = states[index];
     const to = states[index + 1];
     const linear = (frame - keys[index].frame) / (keys[index + 1].frame - keys[index].frame);
-    const eased = keys[index].easing ? keys[index].easing(linear) : linear;
+    const easing = keys[index].easing;
+    const eased = easing ? easing(linear) : linear;
     return {
       x: from.x + (to.x - from.x) * eased,
       y: from.y + (to.y - from.y) * eased,

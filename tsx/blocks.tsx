@@ -729,7 +729,7 @@ function pointOf(component: string, prop: string, value: unknown): ConnectorPoin
   };
 }
 
-function formatPercent(value: number): string {
+function formatPercent(value: number): `${number}%` {
   return `${Math.round(value * 100) / 100}%`;
 }
 
