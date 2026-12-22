@@ -10,7 +10,7 @@ use std::{
 
 use nsh_core::TextAlign;
 use nsh_media::{DecoderKill, Decoders, Frame, FrameSize, VideoSource, decode_mono, media_info, write_png};
-use nsh_render::{FontRegistry, Gpu, ImageStore, SkiaTextEngine, SkiaTextLayout};
+use nsh_render::{FontRegistry, Gpu, ImageStore, SkiaTextEngine, SkiaTextLayout, StillSvg};
 use nsh_scene::display::{Affine, DisplayItem, DisplayList, Rect, Rgba, Size, TextItem};
 use serde_json::Value;
 
@@ -570,7 +570,7 @@ pub(crate) fn check_watched(
     );
     findings.extend(left_out_findings(|kind| session.stepper.views_left_out(kind)));
     findings.extend(ignored::findings(&warnings.take(), &session.files, &source.entry));
-    findings.extend(session.stepper.animated_svgs().into_iter().map(animated_svg_finding));
+    findings.extend(session.stepper.still_svgs().into_iter().map(still_svg_finding));
     drop(session);
     for finding in &mut findings {
         if finding.fix.is_none() {
@@ -893,9 +893,9 @@ fn short_fix(end: f64, fps: f64) -> String {
     )
 }
 
-fn animated_svg_finding(name: String) -> Finding {
-    Finding::new(W_ANIMATED_SVG, Severity::Warning, None, ANIMATED_SVG.to_owned())
-        .with_node(name)
+fn still_svg_finding(StillSvg { image, part }: StillSvg) -> Finding {
+    Finding::new(W_ANIMATED_SVG, Severity::Warning, None, format!("{part} {ANIMATED_SVG}"))
+        .with_node(image)
         .with_fix(ANIMATED_SVG_FIX.to_owned())
 }
 
@@ -904,7 +904,6 @@ fn left_out_findings(views: impl Fn(&str) -> usize) -> Vec<Finding> {
     let mut findings = Vec::new();
     for (kind, count) in left_out(views) {
         let (node, fix) = match kind.as_str() {
-            "unsupported style effects" => continue,
             // why: a native component's props arrive under the same view id, so its kinds count it more than once.
             "Component" | "ComponentProps" | "NativeProps" => {
                 native = native.max(count);
@@ -1712,12 +1711,12 @@ fn text_ink_rect(item: &TextItem) -> Rect {
     let Some(layout) = item.layout.downcast::<SkiaTextLayout>() else {
         return fallback;
     };
-    let lines = layout.lines();
+    let lines = &layout.lines;
     if lines.is_empty() {
         return fallback;
     }
     let scale = if item.scale > 0.0 { item.scale } else { 1.0 };
-    let y_off = if item.center_y { ((item.size.height / scale - layout.text_height()).max(0.0)) * 0.5 } else { 0.0 };
+    let y_off = if item.center_y { ((item.size.height / scale - layout.text_height).max(0.0)) * 0.5 } else { 0.0 };
     let x_off = if item.text.no_wrap {
         let factor = match (item.text.align, item.text.rtl) {
             (TextAlign::Center, _) => 0.5,

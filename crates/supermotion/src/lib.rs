@@ -32,6 +32,7 @@ mod sksl;
 mod stage;
 pub mod studio_edits;
 mod studio_host;
+mod svg_motion;
 mod three;
 pub mod timespec;
 mod tsx_scan;

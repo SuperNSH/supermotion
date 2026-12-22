@@ -2008,6 +2008,7 @@ fn paint_image(list: &mut DisplayList, layer: &Layer, rect: &Rect, pr: f32, imag
         opacity: 1.0,
         tint: None,
         blur: 0.0,
+        pixelated: false,
         pixels: None,
     })));
     if let Some((color, width)) = border_stroke(layer, pr) {

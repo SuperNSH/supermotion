@@ -837,6 +837,7 @@ fn an_svg_image_fits_by_cover_and_by_center() {
         opacity: 1.0,
         tint: None,
         blur: 0.0,
+        pixelated: false,
         pixels: None,
     };
     let frame_of = |fit: ImageFit| {
@@ -1273,6 +1274,7 @@ fn svg_image_list(key: &str, svg: &str, width: f32, height: f32) -> DisplayList 
         opacity: 1.0,
         tint: None,
         blur: 0.0,
+        pixelated: false,
         pixels: None,
     })));
     list
@@ -1435,6 +1437,7 @@ fn bytes_image_list(key: &str, data: Vec<u8>, width: f32, height: f32) -> Displa
         opacity: 1.0,
         tint: None,
         blur: 0.0,
+        pixelated: false,
         pixels: None,
     })));
     list

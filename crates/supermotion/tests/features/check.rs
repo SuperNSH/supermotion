@@ -453,19 +453,20 @@ fn adjacent_code_tokens_do_not_report_overlap() {
 }
 
 #[test]
-fn an_animated_svg_that_is_drawn_still_is_a_warning_naming_it() {
+fn the_part_of_an_svg_animation_that_is_drawn_still_is_a_warning_naming_it() {
     let check_of = |which: &str| {
         let mut source = source(fixture("animated-svg.tsx"));
         source.props = Some(serde_json::json!({ "which": which }));
         review::check(&source).expect("the composition checks")
     };
-    let report = check_of("img");
+    let report = check_of("glow");
     let finding = one(&report, "MOTION_W017", Severity::Warning);
-    assert!(finding.node.as_deref().is_some_and(|node| node.contains("spinner")), "{finding:?}");
+    assert!(finding.node.as_deref().is_some_and(|node| node.contains("glow.svg")), "{finding:?}");
+    assert!(finding.message.contains("filter in @keyframes glow is drawn still"), "{finding:?}");
     assert!(finding.fix.as_deref().is_some_and(|fix| fix.contains("Lottie")), "{finding:?}");
-    for which in ["canvas", "image"] {
-        let report = check_of(which);
-        assert_eq!(one(&report, "MOTION_W017", Severity::Warning).node.as_deref(), Some("inline SVG"), "{which}");
+    let report = check_of("draw");
+    assert_eq!(one(&report, "MOTION_W017", Severity::Warning).node.as_deref(), Some("inline SVG"));
+    for which in ["img", "canvas", "image", "still"] {
+        assert!(check_of(which).findings.iter().all(|finding| finding.code != "MOTION_W017"), "{which}");
     }
-    assert!(check_of("still").findings.iter().all(|finding| finding.code != "MOTION_W017"));
 }

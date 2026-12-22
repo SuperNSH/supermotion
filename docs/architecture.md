@@ -177,6 +177,18 @@ timeline) and sums them in Rust with the same volume, envelope and 5 ms cut-edge
 volume change over about 50 ms. Its audio track ends with the last clip rather than at the video's end. File paths resolve against
 the entry's app directory; `data:` sources are rejected with a clear error, and `http(s)` sources download into the content cache only with `--allow-network`.
 
+## Animated SVG
+
+`crates/supermotion/src/svg_motion.rs` runs after `Scene::display_list()`, before the images are preloaded and the list
+is hashed. It reads each SVG image once into an `nsh_render::MovingSvg`, asks it for the SVG at the frame's time, puts
+that text in `ImageItem::data` and renames the key to a hash of the source key and the text. An SVG without animation
+keeps its key and its hash; a frame where nothing moved hashes like the one before it.
+
+`crates/nsh-render/src/svg_motion` does the evaluation. `clock.rs` works out from time zero when each SMIL animation
+begins and ends, so `id.end` chains need no state between frames. `css.rs` and `keyframes.rs` cascade the `animation`
+properties and mix the keyframes. The result is written back into the source text: attributes, inline style and
+transform matrices. The painter then draws a still SVG and has no notion of time.
+
 ## Video clips
 
 `<Video>` renders an `<Image>` from an `asset:/` URL that the access check accepts: `asset:/.supermotion-video/<t>/<src>`,

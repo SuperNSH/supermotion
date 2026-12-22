@@ -2,6 +2,7 @@ import { Canvas, Shader, ShaderEffect, Text, View, type AnimatedNode, type Canva
 
 import { ConfigContext, FrameContext, isAudioPass } from "./host";
 import { interpolate } from "./math";
+import { walkPath } from "./path-grammar";
 import { ambientStyle } from "./styles";
 
 type UniformInput = number | string | AnimatedNode | readonly (number | string | readonly number[])[];
@@ -1740,9 +1741,10 @@ export type ClipToProps = {
   children?: JSX.Element;
 };
 
-const PATH_TOKEN = /[A-Za-z]|[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?/g;
+const RING_CLIP_POINTS = 128;
 
-const MAX_CLIP_POINTS = 128;
+// why: NSH rejects a uniform struct above 4096 bytes, and each point here takes 12.
+const MAX_CLIP_POINTS = 320;
 
 const MAX_CURVE_SEGMENTS = 24;
 
@@ -1759,120 +1761,67 @@ function curveSegments(control: number[], extent: number): number {
   return Math.min(MAX_CURVE_SEGMENTS, Math.max(2, segments));
 }
 
-function outlineOf(d: string, extent: number): number[] {
-  const unread = d.replace(PATH_TOKEN, "").replace(/[\s,]/g, "");
-  if (unread !== "") throw new Error(`<ClipTo>: the path has text it cannot read: ${unread}`);
-  const tokens = d.match(PATH_TOKEN) ?? [];
-  if (!/^[Mm]$/.test(tokens[0] ?? "")) {
-    throw new Error(`<ClipTo>: the path must start with M, got ${tokens[0] ?? "an empty path"}`);
-  }
-  const points: number[] = [];
-  let at = 0;
-  let command = "";
-  let x = 0;
-  let y = 0;
-  let startX = 0;
-  let startY = 0;
-  let subpaths = 0;
-  const next = (): number => {
-    const token = tokens[at];
-    const value = token === undefined ? Number.NaN : Number(token);
-    if (!Number.isFinite(value)) {
-      throw new Error(`<ClipTo>: the path needs a number here, got ${token ?? "the end of the path"}`);
-    }
-    at++;
-    return value;
+function ringsOf(d: string, extent: number): number[][] {
+  const rings: number[][] = [];
+  const add = (x: number, y: number): void => {
+    rings[rings.length - 1].push(x, y);
   };
-  const add = (px: number, py: number) => {
-    points.push(px, py);
-    x = px;
-    y = py;
-  };
-  while (at < tokens.length) {
-    if (/^[A-Za-z]$/.test(tokens[at])) command = tokens[at++];
-    if (command === "") throw new Error(`<ClipTo>: the path needs a command before ${tokens[at]}`);
-    const relative = command === command.toLowerCase();
-    const ox = relative ? x : 0;
-    const oy = relative ? y : 0;
-    switch (command.toUpperCase()) {
-      case "M": {
-        subpaths++;
-        if (subpaths > 1) throw new Error("<ClipTo>: the path has more than one subpath; give one closed outline");
-        add(ox + next(), oy + next());
-        startX = x;
-        startY = y;
-        command = relative ? "l" : "L";
-        break;
+  walkPath("<ClipTo>", d, {
+    move: (x, y) => {
+      rings.push([x, y]);
+    },
+    line: (_x0, _y0, x, y) => add(x, y),
+    quad: (x0, y0, cx, cy, ex, ey) => {
+      const segments = curveSegments([x0, y0, cx, cy, ex, ey], extent);
+      for (let step = 1; step <= segments; step++) {
+        const t = step / segments;
+        const u = 1 - t;
+        add(u * u * x0 + 2 * u * t * cx + t * t * ex, u * u * y0 + 2 * u * t * cy + t * t * ey);
       }
-      case "L":
-        add(ox + next(), oy + next());
-        break;
-      case "H":
-        add(ox + next(), y);
-        break;
-      case "V":
-        add(x, oy + next());
-        break;
-      case "C": {
-        const [x0, y0] = [x, y];
-        const c1x = ox + next();
-        const c1y = oy + next();
-        const c2x = ox + next();
-        const c2y = oy + next();
-        const ex = ox + next();
-        const ey = oy + next();
-        const segments = curveSegments([x0, y0, c1x, c1y, c2x, c2y, ex, ey], extent);
-        for (let step = 1; step <= segments; step++) {
-          const t = step / segments;
-          const u = 1 - t;
-          add(
-            u * u * u * x0 + 3 * u * u * t * c1x + 3 * u * t * t * c2x + t * t * t * ex,
-            u * u * u * y0 + 3 * u * u * t * c1y + 3 * u * t * t * c2y + t * t * t * ey,
-          );
-        }
-        break;
+    },
+    cubic: (x0, y0, [c1x, c1y, c2x, c2y, ex, ey]) => {
+      const segments = curveSegments([x0, y0, c1x, c1y, c2x, c2y, ex, ey], extent);
+      for (let step = 1; step <= segments; step++) {
+        const t = step / segments;
+        const u = 1 - t;
+        add(
+          u * u * u * x0 + 3 * u * u * t * c1x + 3 * u * t * t * c2x + t * t * t * ex,
+          u * u * u * y0 + 3 * u * u * t * c1y + 3 * u * t * t * c2y + t * t * t * ey,
+        );
       }
-      case "Q": {
-        const [x0, y0] = [x, y];
-        const cx = ox + next();
-        const cy = oy + next();
-        const ex = ox + next();
-        const ey = oy + next();
-        const segments = curveSegments([x0, y0, cx, cy, ex, ey], extent);
-        for (let step = 1; step <= segments; step++) {
-          const t = step / segments;
-          const u = 1 - t;
-          add(u * u * x0 + 2 * u * t * cx + t * t * ex, u * u * y0 + 2 * u * t * cy + t * t * ey);
-        }
-        break;
-      }
-      case "Z":
-        x = startX;
-        y = startY;
-        command = "";
-        break;
-      default:
-        throw new Error(`<ClipTo>: path command "${command}" is not supported; use M, L, H, V, C, Q and Z`);
-    }
-    if (points.length / 2 > MAX_CLIP_POINTS) {
-      throw new Error(`<ClipTo>: the path has more than ${MAX_CLIP_POINTS} points; simplify it`);
-    }
+    },
+    close: () => {},
+  });
+  const outlines = rings.filter((ring) => ring.length >= 6);
+  if (outlines.length === 0) throw new Error("<ClipTo>: the path needs at least three points");
+  const count = outlines.reduce((sum, ring) => sum + ring.length / 2, 0);
+  if (count > MAX_CLIP_POINTS) {
+    throw new Error(`<ClipTo>: the path has ${count} points, more than ${MAX_CLIP_POINTS}; simplify it`);
   }
-  if (points.length < 6) throw new Error("<ClipTo>: the path needs at least three points");
-  return points;
+  return outlines;
+}
+
+function followingCorners(rings: readonly number[][]): number[] {
+  const following: number[] = [];
+  for (const ring of rings) {
+    const first = following.length;
+    const count = ring.length / 2;
+    for (let i = 0; i < count; i++) following.push(first + ((i + 1) % count));
+  }
+  return following;
 }
 
 function packCorners(points: readonly number[]): number[][] {
   const corners: number[][] = [];
   for (let i = 0; i < points.length; i += 4) {
-    corners.push([points[i], points[i + 1], points[i + 2] ?? 0, points[i + 3] ?? 0]);
+    corners.push([points[i], points[i + 1] ?? 0, points[i + 2] ?? 0, points[i + 3] ?? 0]);
   }
   return corners;
 }
 
-const CLIP_SOURCE = String.raw`
+const clipSource = (points: number, fields: string, following: string): string => String.raw`
 struct Uniforms {
-  points: array<vec4f, 64>,
+  points: array<vec4f, ${points}>,${fields}
   box: vec2f,
   count: u32,
 }
@@ -1892,7 +1841,7 @@ fn shade(uv: vec2f) -> vec4f {
   var nearest = 1.0e9;
   for (var j = 0u; j < uniforms.count; j++) {
     let a = corner(j);
-    let b = corner((j + 1u) % uniforms.count);
+    let b = corner(${following});
     let e = b - a;
     let w = p - a;
     let t = clamp(dot(w, e) / max(dot(e, e), 1.0e-12), 0.0, 1.0);
@@ -1910,6 +1859,14 @@ fn shade(uv: vec2f) -> vec4f {
   return vec4f(c.rgb, c.a * coverage);
 }
 `;
+
+const CLIP_RING = clipSource(RING_CLIP_POINTS / 2, "", "(j + 1u) % uniforms.count");
+
+const CLIP_RINGS = clipSource(
+  MAX_CLIP_POINTS / 2,
+  `\n  following: array<vec4f, ${MAX_CLIP_POINTS / 4}>,`,
+  "u32(uniforms.following[j / 4u][j % 4u])",
+);
 
 function boxOf(box: readonly [number, number] | undefined): [number, number] {
   const [width, height] = box ?? [100, 100];
@@ -1951,14 +1908,19 @@ export function ClipTo(props: ClipToProps) {
       </View>
     );
   }
-  const shape = (): Uniforms => {
+  const rings = (): number[][] => {
     const box = boxOf(props.box);
-    const outline = outlineOf(props.path ?? "", Math.max(box[0], box[1]));
-    return { points: packCorners(outline), box, count: outline.length / 2 };
+    return ringsOf(props.path ?? "", Math.max(box[0], box[1]));
+  };
+  const isOneRing = (): boolean => rings().length === 1 && rings()[0].length <= 2 * RING_CLIP_POINTS;
+  const shape = (): Uniforms => {
+    const outline = rings().flat();
+    const uniforms = { points: packCorners(outline), box: boxOf(props.box), count: outline.length / 2 };
+    return isOneRing() ? uniforms : { ...uniforms, following: packCorners(followingCorners(rings())) };
   };
   return (
     <ShaderEffect
-      source={CLIP_SOURCE}
+      source={isOneRing() ? CLIP_RING : CLIP_RINGS}
       uniforms={shape()}
       style={{ ...FILL, ...props.style }}
     >

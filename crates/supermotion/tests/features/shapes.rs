@@ -139,3 +139,40 @@ fn svg_follows_reactive_src_accessor() {
     assert!(red(first.at(50, 50)), "frame 0 paints the red svg: {:?}", first.at(50, 50));
     assert!(blue(second.at(50, 50)), "frame 1 paints the blue svg: {:?}", second.at(50, 50));
 }
+
+type Probe = (usize, usize, fn([u8; 4]) -> bool);
+
+fn close(a: [u8; 4], b: [u8; 4]) -> bool {
+    a.iter().zip(b).all(|(a, b)| a.abs_diff(b) <= 24)
+}
+
+#[test]
+fn svg_drawn_shape_by_shape_matches_the_svg_drawn_as_an_image() {
+    let still = still("svg-features.tsx", None, 0).expect("every SVG draws");
+    for tile in 0..7 {
+        let apart = (0..100 * 100)
+            .map(|at| (tile * 100 + at % 100, at / 100))
+            .filter(|(x, y)| !close(still.at(*x, *y), still.at(*x, y + 100)))
+            .count();
+        assert!(apart <= 60, "SVG {tile} differs from its image in {apart} pixels");
+    }
+    let stripes = |y: usize| (0..100).filter(|x| still.at(700 + x, y)[1] > 200).count();
+    assert!(stripes(120) > 20, "a reflected gradient turns white again and again: {}", stripes(120));
+    assert!(stripes(175) > 10, "a repeated gradient does too: {}", stripes(175));
+}
+
+#[test]
+fn an_animated_svg_follows_the_composition_time() {
+    let lit = |frame: u32, points: &[Probe]| {
+        let still = still("moving-svg.tsx", None, frame).expect("the frame renders");
+        for (x, y, is) in points {
+            assert!(is(still.at(*x, *y)), "frame {frame} at {x},{y}: {:?}", still.at(*x, *y));
+        }
+    };
+    let yellow = |pixel: [u8; 4]| pixel[0] > 200 && pixel[1] > 200 && pixel[2] < 40;
+    let dark = |pixel: [u8; 4]| pixel[..3] == [0, 0, 0];
+    lit(0, &[(10, 50, red), (120, 50, green), (210, 50, blue), (350, 15, yellow), (350, 50, red)]);
+    lit(5, &[(10, 50, dark), (50, 50, red), (165, 50, green), (250, 50, blue), (385, 50, yellow), (350, 15, dark)]);
+    lit(10, &[(90, 50, red), (120, 50, green), (290, 50, blue), (350, 85, yellow), (350, 50, blue)]);
+    lit(15, &[(90, 50, red), (290, 50, blue), (315, 50, yellow), (350, 85, dark)]);
+}

@@ -1104,6 +1104,7 @@ mod tests {
             opacity: 1.0,
             tint: None,
             blur: 0.0,
+            pixelated: false,
             pixels: None,
         }))
     }
