@@ -251,7 +251,9 @@ crates as path dependencies named `app_<package>`, and supermotion by path. Its 
 `Extensions::default()` and each crate's `__nsh_native_module()`, the UI set `#[native_module]` makes at the crate root.
 A command on such an entry builds that runner with `cargo build --release` (cargo's JSON messages name the binary), then
 runs the binary with the same arguments and `SUPERMOTION_RUNNER=1`, which stops it from building again. The runner's files
-are rewritten only when their text changes, so cargo's fingerprints hold.
+are rewritten only when their text changes, so cargo's fingerprints hold. `Cargo.lock.seed` records the checkout's lock the
+runner's `Cargo.lock` came from; when the checkout's differs, the runner takes it again. A checkout whose version is not the
+binary's fails before cargo runs.
 
 The UI sets reach the bundle (`CompileOptions::extensions`: the bytecode and the bundler's `ui_sets`) and the engine from
 the same `Bundle`, so the engine serves the sets the entry was compiled against. Ctrl-C reaches the runner from the
@@ -269,11 +271,18 @@ is read from its source path, and any other path from the app's directory. The r
 |---|---|---|
 | `crates/nsh-scene` | Retained tree, display list, animation evaluation, stable frame hash | `nsh-core`, `blake3` |
 | `crates/nsh-render` | `SkiaTextEngine` (measurement/layout), `Painter` (CPU raster, tight layer bounds, static-prefix pixel snapshot cache, `ImageStore`) and `Gpu` (shader programs, wgpu per-submission waits) | `nsh-core`, `nsh-scene`, `nsh-gpu`, `skia-safe`, `wgpu`, `pollster`, `blake3` |
-| `crates/supermotion-3d` | CPU PBR rasterizer with a shadow map and, behind `gpu`, a wgpu renderer (2048² PCF shadow map, MSAA, ACES) whose texture Ganesh draws directly; glTF loader (PNG/JPEG/WebP textures, sampler wrap/filter, `alphaMode`, animation clips and skins posed by `ModelAsset::evaluate`), extruded `skrifa` multiline & custom-font `Text3D` | `glam`, `gltf`, `image`, `image-webp`, `base64`, `skrifa`, `serde_json`, `rayon`, `wgpu` (`gpu`) |
+| `crates/supermotion-3d` | CPU PBR rasterizer and, behind `gpu`, a wgpu renderer (MSAA, ACES), both with PCF shadow maps per light (2048² for a directional light, 1024² for a spot light and for each of a point light's six faces, or `shadowMapSize`) whose texture Ganesh draws directly; glTF loader (PNG/JPEG/WebP textures, sampler wrap/filter, `alphaMode`, animation clips and skins posed by `ModelAsset::evaluate`), extruded `skrifa` multiline & custom-font `Text3D` | `glam`, `gltf`, `image`, `image-webp`, `base64`, `blake3`, `rustc-hash`, `skrifa`, `serde_json`; `wgpu`, `pollster`, `bytemuck` (`gpu`) |
 | `crates/nsh-media` | PNG/JPEG/WebP stills, ffmpeg encoder subprocess, native encoders (AVFoundation with `aarch64` NEON BGRA fill in `apple.rs`, Media Foundation on Windows, `gst-launch-1.0` on Linux), audio mixer (`mix.rs`) and master limiter (`master.rs`), SIMD NEON/AVX2 NV12 conversion (`yuv.rs`), ordered writer, ffprobe | `png`, `jpeg-encoder`, `serde_json`; `symphonia` on Windows and Linux (and in the tests on macOS); on macOS the `objc2` family and `block2`; on Windows the `windows` crate |
 | `crates/supermotion` | TSX bundling (`<Layer>` and authoring modules), frame driver, render pipeline (`--timings`, `--cache`, `--encoder null`), segmented encode, 3D scene/font loader & kit (`PNG`/`JPEG`/`WebP` `material.map`, multiline/custom-font `Text3D`), `review` (`check`, `strip --onion`, `diff`, `bench`), native preview audio (`AudioPlayer` & `PreviewAudioPlayer`), `fonts`/`cache` CLI (`--json`), 12-tool stdio `mcp`, checkpointed `exact` studio, CLI | all of the above, `nsh-engine`, `clap` |
 
 Release binaries build with thin LTO (`lto = "thin"`, `codegen-units = 1`, `strip = "symbols"` in `Cargo.toml`).
+`release.yml` builds the Linux binary in an `ubuntu:22.04` container and fails if it needs a glibc newer than 2.35, so the
+runner's own version does not decide which systems it runs on. Dev builds keep line tables for this workspace's crates and
+no debug info for dependencies.
+
+`just types` (`scripts/typecheck.sh`, and the `types` job in CI) runs `nsh check` over `tsx/`, the templates and the
+examples. It needs the `nsh` version pinned in `Cargo.toml`. nsh-webgpu's native classes have no declarations there, so
+calls into them are not checked.
 
 The authoring module lives in `tsx/` and is embedded into the binary (`include_str!`) and extracted
 into a scratch app for every build, so a bare `import … from "supermotion"` resolves without a
