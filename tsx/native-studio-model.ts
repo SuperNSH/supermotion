@@ -89,7 +89,7 @@ export const DEFAULT_MASK: StudioMask = { shape: "rect", x: 0, y: 0, width: 1, h
 export const DEFAULT_MEDIA: StudioMedia = { trim: 0, rate: 1, loop: false, volume: 1, muted: false, fadeIn: 0, fadeOut: 0, pan: 0 };
 export const DEFAULT_MOTION: StudioTextMotion = { kind: "rise", unit: "word", duration: 12, stagger: 2, easing: "easeOut" };
 
-export type StudioTool = "select" | "text" | "shape" | "badge" | "hand" | "razor";
+export type StudioTool = "select" | "text" | "shape" | "badge" | "hand" | "razor" | "slip";
 export type StudioShape = "rect" | "ellipse" | "triangle" | "star" | "line" | "arrow";
 export type StudioAlign = "left" | "center" | "right";
 export type TransitionKind = "fade" | "slideUp" | "slideDown" | "slideLeft" | "slideRight" | "scalePop" | "blur" | "wipe" | "circleIris";

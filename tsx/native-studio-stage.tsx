@@ -82,7 +82,7 @@ const HANDLE_CURSORS: Record<Handle, Cursor> = {
   e: "ew-resize",
   w: "ew-resize",
 };
-const TOOL_NAMES: Record<StudioTool, string> = { select: "Select", text: "Text", shape: "Shape", badge: "Badge", hand: "Hand", razor: "Razor" };
+const TOOL_NAMES: Record<StudioTool, string> = { select: "Select", text: "Text", shape: "Shape", badge: "Badge", hand: "Hand", razor: "Razor", slip: "Slip" };
 const NO_GUIDES: SnapGuides = { vertical: [], horizontal: [] };
 const GRID_LINES = [1 / 3, 2 / 3].flatMap((at) => [{ vertical: true, at }, { vertical: false, at }]);
 const FILL: ViewStyle = { position: "absolute", left: 0, top: 0, right: 0, bottom: 0 };

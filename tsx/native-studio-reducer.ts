@@ -83,6 +83,7 @@ import {
   withRoot,
 } from "./native-studio-edits";
 import { fail, parseCueList, parseStudioSidecar, RICH_SIDECAR_FORMAT, SIDECAR_FORMAT } from "./native-studio-sidecar";
+import { closeGaps, rippleTrim, rollTrim, scaledFrames, type ClipEdge, type ClipTrims } from "./native-studio-timeline-edits";
 import { clampFrame, clampMarks, PLAYBACK_RATES } from "./playback";
 import type { Cue } from "./text-motion";
 
@@ -94,6 +95,7 @@ export type KeyframeRef = { id: string; prop: TrackProp; frame: number };
 export type CopiedKeyframe = { id: string; prop: TrackProp; offset: number; value: number | string; easing: StudioEasing };
 export type StudioSnapshot = StudioDocument & { compId: string; selectedIds: string[]; label: string };
 export type StudioGesture = { pushed: boolean; label?: string };
+export type GestureBase = Pick<StudioState, "activeCompId" | "documents" | "selectedIds" | "selectedKeyframes" | "undoStack" | "redoStack" | "nextId" | "copies" | "inFrame" | "outFrame">;
 export type StudioState = {
   comps: StudioComp[];
   activeCompId: string | null;
@@ -125,12 +127,12 @@ export type StudioState = {
 };
 export type StudioAction =
   | { type: "SELECT_TOOL"; tool: StudioTool }
-  | { type: "ADD_LAYER"; kind: StudioKind; shape?: StudioShape; at?: { x: number; y: number }; src?: string; size?: { width: number; height: number }; duration?: number; cues?: Cue[] }
+  | { type: "ADD_LAYER"; kind: StudioKind; shape?: StudioShape; at?: { x: number; y: number }; src?: string; size?: { width: number; height: number }; duration?: number; cues?: Cue[]; from?: number; index?: number; parent?: string | null }
   | { type: "UPDATE_LAYER"; id: string; patch: StudioLayerPatch }
   | { type: "DELETE_SELECTED" }
-  | { type: "DUPLICATE_SELECTED" }
+  | { type: "DUPLICATE_SELECTED"; delta?: number }
   | { type: "COPY_SELECTED" }
-  | { type: "PASTE_CLIPBOARD" }
+  | { type: "PASTE_CLIPBOARD"; frame?: number }
   | { type: "SELECT_LAYER"; id: string; extend?: boolean }
   | { type: "TOGGLE_SELECT_LAYER"; id: string }
   | { type: "CLEAR_SELECTION" }
@@ -179,7 +181,11 @@ export type StudioAction =
   | { type: "GROUP_SELECTED" }
   | { type: "UNGROUP_SELECTED" }
   | { type: "MOVE_LAYER_TO"; id: string; index: number; parent: string | null }
+  | { type: "MOVE_LAYERS_TO"; ids: string[]; index: number; parent: string | null }
   | { type: "MOVE_CLIPS"; ids: string[]; delta: number }
+  | { type: "RIPPLE_TRIM"; id: string; edge: ClipEdge; to: number }
+  | { type: "ROLL_CLIPS"; left: string; right: string; to: number }
+  | { type: "CLOSE_GAPS"; ids: string[] }
   | { type: "RIPPLE_DELETE" }
   | { type: "SLIP_CLIP"; id: string; seconds: number }
   | { type: "SET_MEDIA"; id: string; patch: Partial<StudioMedia> }
@@ -190,6 +196,9 @@ export type StudioAction =
   | { type: "SELECT_KEYFRAMES"; keys: KeyframeRef[]; extend?: boolean }
   | { type: "MOVE_KEYFRAMES"; keys: KeyframeRef[]; delta: number }
   | { type: "DELETE_KEYFRAMES"; keys: KeyframeRef[] }
+  | { type: "DUPLICATE_KEYFRAMES"; keys: KeyframeRef[]; delta: number }
+  | { type: "SCALE_KEYFRAMES"; keys: KeyframeRef[]; pivot: number; factor: number }
+  | { type: "SET_KEYFRAMES_EASING"; keys: KeyframeRef[]; easing: StudioEasing }
   | { type: "COPY_KEYFRAMES" }
   | { type: "PASTE_KEYFRAMES"; frame: number }
   | { type: "DISTRIBUTE_SELECTED"; axis: StudioAxis }
@@ -201,11 +210,13 @@ export type StudioAction =
   | { type: "UPDATE_MARKER"; frame: number; patch: { frame?: number; label?: string; color?: StudioLabel | null } }
   | { type: "SET_PROPS"; props: StudioProps | null }
   | { type: "JUMP_TO_HISTORY"; index: number }
+  | { type: "SET_MARKS"; inFrame: number | null; outFrame: number | null }
+  | { type: "REPLAY_GESTURE"; base: GestureBase; actions: StudioAction[]; label?: string }
   | { type: "BEGIN_GESTURE"; label?: string }
   | { type: "END_GESTURE" };
 
 const COPY_OFFSET = 16;
-const TOOLS: readonly StudioTool[] = ["select", "text", "shape", "badge", "hand", "razor"];
+const TOOLS: readonly StudioTool[] = ["select", "text", "shape", "badge", "hand", "razor", "slip"];
 const TABS: readonly StudioTab[] = ["inspector", "animate", "layers", "project"];
 const EDGES: readonly StudioAlignEdge[] = ["left", "centerH", "right", "top", "centerV", "bottom"];
 const AXES: readonly StudioAxis[] = ["horizontal", "vertical"];
@@ -237,7 +248,14 @@ const HISTORY_LABELS: Partial<Record<StudioAction["type"], string>> = {
   GROUP_SELECTED: "Group",
   UNGROUP_SELECTED: "Ungroup",
   MOVE_LAYER_TO: "Reorder",
+  MOVE_LAYERS_TO: "Reorder",
   MOVE_CLIPS: "Move clips",
+  RIPPLE_TRIM: "Ripple trim",
+  ROLL_CLIPS: "Roll edit",
+  CLOSE_GAPS: "Close gaps",
+  DUPLICATE_KEYFRAMES: "Duplicate keyframes",
+  SCALE_KEYFRAMES: "Stretch keyframes",
+  SET_KEYFRAMES_EASING: "Change easing",
   RIPPLE_DELETE: "Ripple delete",
   SLIP_CLIP: "Slip clip",
   SET_MEDIA: "Edit media",
@@ -306,12 +324,12 @@ type FieldKind = "string" | "number" | "number|string" | "number|null" | "string
 type ActionFields = { required: [string, FieldKind][]; optional: [string, FieldKind][]; either?: readonly (readonly string[])[] };
 const ACTION_FIELDS: Record<StudioAction["type"], ActionFields> = {
   SELECT_TOOL: { required: [["tool", "string"]], optional: [] },
-  ADD_LAYER: { required: [["kind", "string"]], optional: [["shape", "string"], ["at", "object"], ["src", "string"], ["size", "object"], ["duration", "number"], ["cues", "array"]] },
+  ADD_LAYER: { required: [["kind", "string"]], optional: [["shape", "string"], ["at", "object"], ["src", "string"], ["size", "object"], ["duration", "number"], ["cues", "array"], ["from", "number"], ["index", "number"], ["parent", "string|null"]] },
   UPDATE_LAYER: { required: [["id", "string"], ["patch", "object"]], optional: [] },
   DELETE_SELECTED: { required: [], optional: [] },
-  DUPLICATE_SELECTED: { required: [], optional: [] },
+  DUPLICATE_SELECTED: { required: [], optional: [["delta", "number"]] },
   COPY_SELECTED: { required: [], optional: [] },
-  PASTE_CLIPBOARD: { required: [], optional: [] },
+  PASTE_CLIPBOARD: { required: [], optional: [["frame", "number"]] },
   SELECT_LAYER: { required: [["id", "string"]], optional: [["extend", "boolean"]] },
   TOGGLE_SELECT_LAYER: { required: [["id", "string"]], optional: [] },
   CLEAR_SELECTION: { required: [], optional: [] },
@@ -363,6 +381,15 @@ const ACTION_FIELDS: Record<StudioAction["type"], ActionFields> = {
   GROUP_SELECTED: { required: [], optional: [] },
   UNGROUP_SELECTED: { required: [], optional: [] },
   MOVE_LAYER_TO: { required: [["id", "string"], ["index", "number"], ["parent", "string|null"]], optional: [] },
+  MOVE_LAYERS_TO: { required: [["ids", "array"], ["index", "number"], ["parent", "string|null"]], optional: [] },
+  RIPPLE_TRIM: { required: [["id", "string"], ["edge", "string"], ["to", "number"]], optional: [] },
+  ROLL_CLIPS: { required: [["left", "string"], ["right", "string"], ["to", "number"]], optional: [] },
+  CLOSE_GAPS: { required: [["ids", "array"]], optional: [] },
+  DUPLICATE_KEYFRAMES: { required: [["keys", "array"], ["delta", "number"]], optional: [] },
+  SCALE_KEYFRAMES: { required: [["keys", "array"], ["pivot", "number"], ["factor", "number"]], optional: [] },
+  SET_KEYFRAMES_EASING: { required: [["keys", "array"], ["easing", "string"]], optional: [] },
+  SET_MARKS: { required: [["inFrame", "number|null"], ["outFrame", "number|null"]], optional: [] },
+  REPLAY_GESTURE: { required: [["base", "object"], ["actions", "array"]], optional: [["label", "string"]] },
   MOVE_CLIPS: { required: [["ids", "array"], ["delta", "number"]], optional: [] },
   RIPPLE_DELETE: { required: [], optional: [] },
   SLIP_CLIP: { required: [["id", "string"], ["seconds", "number"]], optional: [] },
@@ -667,7 +694,7 @@ function newLayer(state: StudioState, comp: StudioComp, action: AddLayer): Studi
   if (sourced) layer.src = src ?? null;
   if (layer.caption !== null && action.cues !== undefined) layer.caption = { ...layer.caption, cues: parseCueList(action.cues) ?? [] };
   if (at !== undefined && finite(at.x) && finite(at.y) && isVisual(kind)) layer = { ...layer, ...boxAround(layer, at, comp) };
-  const from = clampFrame(state.frame, comp.duration);
+  const from = clampFrame(finite(action.from) ? action.from : state.frame, comp.duration);
   const wanted = finite(action.duration) ? Math.round(action.duration) : DEFAULT_LAYER_DURATION;
   return { ...layer, id: `layer-${state.nextId}`, name: `${cap(kind)} ${state.nextId}`, from, duration: Math.max(1, Math.min(wanted, comp.duration - from)) };
 }
@@ -710,11 +737,12 @@ function spaceLength(layers: readonly StudioLayer[], layer: StudioLayer, total: 
 
 type Copies = { blocks: StudioLayer[][]; nextId: number };
 
-function copiesOf(state: StudioState, sources: readonly StudioLayer[][], comp: StudioComp | null, total: number): Copies {
+type CopyPlace = { offset: number; shift: number };
+
+function copiesOf(state: StudioState, sources: readonly StudioLayer[][], comp: StudioComp | null, total: number, { offset, shift }: CopyPlace): Copies {
   const { layers } = documentOf(state);
   let n = state.nextId;
   let room = MAX_LAYERS - layers.length;
-  const offset = COPY_OFFSET * (state.copies + 1);
   const used = new Set(layers.map((layer) => layer.name));
   const blocks: StudioLayer[][] = [];
   for (const block of sources) {
@@ -730,7 +758,7 @@ function copiesOf(state: StudioState, sources: readonly StudioLayer[][], comp: S
     });
     const root = renamed[renamed.length - 1];
     const length = spaceLength(layers, root, total);
-    const from = clamp(root.from, 0, Math.max(0, length - 1));
+    const from = clamp(root.from + shift, 0, Math.max(0, length - 1));
     const duration = Math.min(root.duration, Math.max(1, length - from));
     const cut = { ...root, ...cutTo(root, duration, comp), from, duration, locked: false };
     const moved = mapAnimated(mapAnimated(cut, "x", (x) => x + offset), "y", (y) => y + offset);
@@ -751,13 +779,33 @@ function clipboardBlocks(clipboard: readonly StudioLayer[]): StudioLayer[][] {
   return blocks;
 }
 
-function copyBlocks(state: StudioState, sources: readonly StudioLayer[][], label: string, comp: StudioComp | null, total: number): StudioState {
-  const { blocks, nextId } = copiesOf(state, sources, comp, total);
+function copyBlocks(state: StudioState, sources: readonly StudioLayer[][], label: string, comp: StudioComp | null, total: number, shift = 0): StudioState {
+  const { blocks, nextId } = copiesOf(state, sources, comp, total, { offset: shift === 0 ? COPY_OFFSET * (state.copies + 1) : 0, shift });
   if (blocks.length === 0) return state;
   return commit(state, label, (layers) => blocks.reduce((all, block) => insertBlock(all, block, block[block.length - 1].parent, Number.MAX_SAFE_INTEGER), layers), {
     selection: blocks.map((block) => block[block.length - 1].id),
     extra: { nextId, copies: state.copies + 1 },
   });
+}
+
+function duplicateClips(state: StudioState, delta: number, label: string, comp: StudioComp, total: number): StudioState {
+  const { layers } = documentOf(state);
+  const roots = unlockedRoots(layers, state.selectedIds);
+  if (roots.length === 0) return state;
+  const shift = heldShift(layers, roots, delta, total);
+  const { blocks, nextId } = copiesOf(state, roots.map((root) => blockOf(layers, root)), comp, total, { offset: 0, shift });
+  if (blocks.length === 0) return state;
+  const place = (all: StudioLayer[], block: StudioLayer[], index: number): StudioLayer[] => {
+    const source = roots[index];
+    return insertBlock(all, block, source.parent, siblingRoots(all, source.parent).indexOf(source) + 1);
+  };
+  return commit(state, label, (all) => blocks.reduce(place, all), { selection: blocks.map((block) => block[block.length - 1].id), extra: { nextId } });
+}
+
+function heldShift(layers: readonly StudioLayer[], roots: readonly StudioLayer[], delta: number, total: number): number {
+  const least = Math.max(...roots.map((root) => -root.from));
+  const most = Math.min(...roots.map((root) => Math.max(0, spaceLength(layers, root, total) - root.duration - root.from)));
+  return clamp(Math.round(delta), least, most);
 }
 
 function alignLayers(layers: StudioLayer[], targets: StudioLayer[], edge: StudioAlignEdge, comp: StudioComp, frame: number): StudioLayer[] {
@@ -881,28 +929,65 @@ function childrenOf(layers: readonly StudioLayer[], group: StudioLayer): StudioL
 function moveLayerTo(state: StudioState, action: Extract<StudioAction, { type: "MOVE_LAYER_TO" }>, comp: StudioComp, label: string): StudioState {
   const { layers } = documentOf(state);
   const root = layerById(layers, action.id);
-  const target = layerById(layers, action.parent);
   if (root === undefined || !Number.isInteger(action.index) || lockedIn(layers, root)) return state;
   const block = blockOf(layers, root);
-  if (action.parent !== null && (target === undefined || target.kind !== "group" || lockedIn(layers, target) || block.includes(target))) return state;
   if (action.parent === root.parent) return commit(state, label, (all) => reordered(all, block, action.index), {});
-  if (block.some((layer) => layer.locked) || depthOf(layers, action.parent) + depthBelow(block) > MAX_GROUP_DEPTH) return state;
-  const child = { ...root, parent: action.parent };
-  const back = invert(parentMatrix(layers, child, state.frame));
-  if (back === null) return state;
+  const moved = reparented(layers, root, action.parent, state.frame, comp);
+  return moved === null ? state : commit(state, label, (all) => insertBlock(without(all, block), moved, action.parent, action.index), {});
+}
+
+function reparented(layers: readonly StudioLayer[], root: StudioLayer, parent: string | null, frame: number, comp: StudioComp): StudioLayer[] | null {
+  const block = blockOf(layers, root);
+  const target = layerById(layers, parent);
+  if (parent !== null && (target === undefined || target.kind !== "group" || lockedIn(layers, target) || block.includes(target))) return null;
+  if (parent === root.parent) return block;
+  if (block.some((layer) => layer.locked) || depthOf(layers, parent) + depthBelow(block) > MAX_GROUP_DEPTH) return null;
+  const child = { ...root, parent };
+  const back = invert(parentMatrix(layers, child, frame));
+  if (back === null) return null;
   const from = originOf(layers, root) + root.from - originOf(layers, child);
-  const placed = mappedOnce(root, multiply(back, parentMatrix(layers, root, state.frame)), localOf(layers, root, state.frame));
-  let moved = withRoot(block, { ...placed, parent: action.parent, from });
-  if (from < 0) moved = from + root.duration <= 0 ? withRoot(moved, { from: 0 }) : trimBlockStart(moved, -from, comp);
-  return commit(state, label, (all) => insertBlock(without(all, block), moved, action.parent, action.index), {});
+  const placed = mappedOnce(root, multiply(back, parentMatrix(layers, root, frame)), localOf(layers, root, frame));
+  const moved = withRoot(block, { ...placed, parent, from });
+  if (from >= 0) return moved;
+  return from + root.duration <= 0 ? withRoot(moved, { from: 0 }) : trimBlockStart(moved, -from, comp);
+}
+
+function moveLayersTo(state: StudioState, action: Extract<StudioAction, { type: "MOVE_LAYERS_TO" }>, comp: StudioComp, label: string): StudioState {
+  const { layers } = documentOf(state);
+  const roots = unlockedRoots(layers, action.ids);
+  if (roots.length === 0 || !Number.isInteger(action.index)) return state;
+  const moved = roots.map((root) => reparented(layers, root, action.parent, state.frame, comp));
+  if (moved.some((block) => block === null)) return state;
+  const rest = without(layers, roots.flatMap((root) => blockOf(layers, root)));
+  const next = insertBlock(rest, moved.flatMap((block) => block ?? []), action.parent, action.index);
+  return next.every((layer, index) => layer === layers[index]) ? state : commit(state, label, () => next, {});
+}
+
+function addLayer(state: StudioState, action: AddLayer, comp: StudioComp, label: string): StudioState {
+  const layer = newLayer(state, comp, action);
+  if (layer === null) return state;
+  const { layers } = documentOf(state);
+  const parent = action.parent ?? null;
+  const block = parent === null ? [layer] : reparented([...layers, layer], layer, parent, state.frame, comp);
+  if (block === null) return state;
+  const index = finite(action.index) ? Math.round(action.index) : Number.MAX_SAFE_INTEGER;
+  return commit(state, label, (all) => insertBlock(all, block, parent, index), { selection: [layer.id], extra: { nextId: state.nextId + 1, activeTab: "inspector" } });
+}
+
+function clipTrims(comp: StudioComp): ClipTrims {
+  return { start: (layers, id, to) => trimClipStart(layers, id, to, comp), end: (layers, id, to) => trimClipEnd(layers, id, to, comp) };
+}
+
+function rippleClip(layers: StudioLayer[], action: Extract<StudioAction, { type: "RIPPLE_TRIM" }>, comp: StudioComp): StudioLayer[] {
+  const clip = layerById(layers, action.id);
+  if (clip === undefined || (action.edge !== "start" && action.edge !== "end")) return layers;
+  return rippleTrim(layers, action.id, action.edge, action.to, spaceLength(layers, clip, comp.duration), clipTrims(comp));
 }
 
 function moveClips(layers: StudioLayer[], ids: readonly string[], delta: number, total: number): StudioLayer[] {
   const roots = unlockedRoots(layers, ids);
-  const least = Math.max(...roots.map((root) => -root.from));
-  const most = Math.min(...roots.map((root) => Math.max(0, spaceLength(layers, root, total) - root.duration - root.from)));
-  const by = clamp(Math.round(delta), least, most);
-  return by === 0 || roots.length === 0 ? layers : mapLayers(layers, roots, (layer) => ({ ...layer, from: layer.from + by }));
+  const by = roots.length === 0 ? 0 : heldShift(layers, roots, delta, total);
+  return by === 0 ? layers : mapLayers(layers, roots, (layer) => ({ ...layer, from: layer.from + by }));
 }
 
 function rippleDelete(layers: StudioLayer[], blocks: readonly StudioLayer[][]): StudioLayer[] {
@@ -1024,10 +1109,7 @@ function unlockedLayers(layers: readonly StudioLayer[], ids: readonly string[]):
 
 function moveKeyframes(state: StudioState, keys: readonly KeyframeRef[], delta: number, label: string): StudioState {
   const { layers } = documentOf(state);
-  const held = keys.filter(({ id, prop, frame }) => {
-    const layer = layerById(layers, id);
-    return layer !== undefined && !lockedIn(layers, layer) && trackOf(layer, prop).some((keyframe) => keyframe.frame === frame);
-  });
+  const held = heldKeys(state, keys);
   if (held.length === 0) return state;
   const least = Math.max(...held.map(({ frame }) => -frame));
   const most = Math.min(...held.map(({ id, frame }) => (layerById(layers, id)?.duration ?? 1) - 1 - frame));
@@ -1042,6 +1124,71 @@ function moveKeyframes(state: StudioState, keys: readonly KeyframeRef[], delta: 
       return [...stay, ...list.filter((keyframe) => frames.has(keyframe.frame)).map((keyframe) => ({ ...keyframe, frame: keyframe.frame + by }))].sort((a, b) => a.frame - b.frame);
     });
   return commit(state, label, edit, { extra: { selectedKeyframes } });
+}
+
+function heldKeys(state: StudioState, keys: readonly KeyframeRef[]): KeyframeRef[] {
+  const { layers } = documentOf(state);
+  return keys.filter(({ id, prop, frame }) => {
+    const layer = layerById(layers, id);
+    return layer !== undefined && !lockedIn(layers, layer) && trackOf(layer, prop).some((keyframe) => keyframe.frame === frame);
+  });
+}
+
+function duplicateKeyframes(state: StudioState, keys: readonly KeyframeRef[], delta: number, label: string): StudioState {
+  const { layers } = documentOf(state);
+  const held = heldKeys(state, keys);
+  if (held.length === 0) return state;
+  const least = Math.max(...held.map(({ frame }) => -frame));
+  const most = Math.min(...held.map(({ id, frame }) => (layerById(layers, id)?.duration ?? 1) - 1 - frame));
+  const by = clamp(Math.round(delta), least, most);
+  if (by === 0) return state;
+  const copies: KeyframeRef[] = [];
+  const edit = (all: StudioLayer[]): StudioLayer[] =>
+    mapLayers(all, unlockedLayers(all, [...new Set(held.map(({ id }) => id))]), (layer) => {
+      let out = layer;
+      for (const { prop, frame } of held.filter(({ id }) => id === layer.id)) {
+        const source = trackOf(layer, prop).find((keyframe) => keyframe.frame === frame);
+        if (source === undefined) continue;
+        const merged = upsertKeyframe<number | string>(trackOf(out, prop).slice(), frame + by, source.value, source.easing) as (Keyframe | ColorKeyframe)[] | null;
+        if (merged === null) continue;
+        out = withTrack(out, prop, merged);
+        copies.push({ id: layer.id, prop, frame: frame + by });
+      }
+      return out;
+    });
+  const next = commit(state, label, edit, {});
+  return next === state ? state : apply(next, { selectedKeyframes: copies });
+}
+
+function scaleKeyframes(state: StudioState, keys: readonly KeyframeRef[], pivot: number, factor: number, label: string): StudioState {
+  const { layers } = documentOf(state);
+  const held = heldKeys(state, keys);
+  if (held.length === 0 || !(factor > 0) || !finite(pivot)) return state;
+  const landing = new Map<string, number>();
+  for (const [id, tracks] of framesByTrack(held)) {
+    const layer = layerById(layers, id);
+    if (layer === undefined) continue;
+    for (const [prop, frames] of tracks) {
+      const placed = scaledFrames([...frames], localOf(layers, layer, pivot), factor, layer.duration);
+      if (placed === null) return state;
+      for (const [frame, next] of placed) landing.set(keyOf({ id, prop, frame }), next);
+    }
+  }
+  const land = (key: KeyframeRef): number => landing.get(keyOf(key)) ?? key.frame;
+  const edit = (all: StudioLayer[]): StudioLayer[] =>
+    mapLayers(all, unlockedLayers(all, [...new Set(held.map(({ id }) => id))]), (layer) => {
+      let out = layer;
+      for (const [prop, frames] of framesByTrack(held.filter(({ id }) => id === layer.id)).get(layer.id) ?? []) {
+        const list = trackOf(layer, prop);
+        const moved = list.filter((keyframe) => frames.has(keyframe.frame)).map((keyframe) => ({ ...keyframe, frame: land({ id: layer.id, prop, frame: keyframe.frame }) }));
+        const taken = new Set(moved.map((keyframe) => keyframe.frame));
+        const stay = list.filter((keyframe) => !frames.has(keyframe.frame) && !taken.has(keyframe.frame));
+        const merged = [...stay, ...moved].sort((a, b) => a.frame - b.frame);
+        if (!sameData(merged, list)) out = withTrack(out, prop, merged);
+      }
+      return out;
+    });
+  return commit(state, label, edit, { extra: { selectedKeyframes: state.selectedKeyframes.map((key) => ({ ...key, frame: land(key) })) } });
 }
 
 function keyOf({ id, prop, frame }: KeyframeRef): string {
@@ -1175,6 +1322,20 @@ export function reduceStudio(state: StudioState, action: StudioAction): StudioSt
   return dirty === next.dirty ? next : { ...next, dirty };
 }
 
+export function gestureBase(state: StudioState): GestureBase {
+  const { activeCompId, documents, selectedIds, selectedKeyframes, undoStack, redoStack, nextId, copies, inFrame, outFrame } = state;
+  return { activeCompId, documents, selectedIds, selectedKeyframes, undoStack, redoStack, nextId, copies, inFrame, outFrame };
+}
+
+function replayGesture(state: StudioState, { base, actions, label }: Extract<StudioAction, { type: "REPLAY_GESTURE" }>): StudioState {
+  if (base.activeCompId !== state.activeCompId) return state;
+  const start: StudioState = { ...state, ...base, gesture: { pushed: false, ...(label === undefined ? {} : { label }) } };
+  return actions.reduce((before, action) => {
+    if (!isStudioAction(action)) throw new Error("REPLAY_GESTURE takes studio actions");
+    return withLiveKeyframes(before, step(before, action));
+  }, start);
+}
+
 function withLiveKeyframes(before: StudioState, next: StudioState): StudioState {
   if (next.selectedKeyframes.length === 0 || (next.documents === before.documents && next.activeCompId === before.activeCompId)) return next;
   const { layers } = documentOf(next);
@@ -1196,9 +1357,7 @@ function step(state: StudioState, action: StudioAction): StudioState {
     case "SELECT_TOOL":
       return TOOLS.includes(action.tool) ? apply(state, { tool: action.tool }) : state;
     case "ADD_LAYER": {
-      const layer = comp === null || doc.layers.length >= MAX_LAYERS || !isKind(action.kind) ? null : newLayer(state, comp, action);
-      if (layer === null) return state;
-      return change((layers) => [...layers, layer], { selection: [layer.id], extra: { nextId: state.nextId + 1, activeTab: "inspector" } });
+      return comp === null || doc.layers.length >= MAX_LAYERS || !isKind(action.kind) ? state : addLayer(state, action, comp, historyLabel(action));
     }
     case "UPDATE_LAYER":
       return change((layers) =>
@@ -1213,9 +1372,13 @@ function step(state: StudioState, action: StudioAction): StudioState {
       return doomed.length === 0 ? state : change((layers) => rippleDelete(layers, doomed), { selection: [] });
     }
     case "DUPLICATE_SELECTED":
+      if (action.delta !== undefined) return finite(action.delta) && comp !== null ? duplicateClips(state, action.delta, historyLabel(action), comp, total) : state;
       return copyBlocks(state, unlockedRoots(doc.layers, ids).map((root) => blockOf(doc.layers, root)), historyLabel(action), comp, total);
-    case "PASTE_CLIPBOARD":
-      return copyBlocks(state, clipboardBlocks(state.clipboard), historyLabel(action), comp, total);
+    case "PASTE_CLIPBOARD": {
+      const blocks = clipboardBlocks(state.clipboard);
+      const first = Math.min(...blocks.map((block) => block[block.length - 1].from));
+      return copyBlocks(state, blocks, historyLabel(action), comp, total, finite(action.frame) && blocks.length > 0 ? Math.round(action.frame) - first : 0);
+    }
     case "COPY_SELECTED": {
       const sources = unlockedRoots(doc.layers, ids).flatMap((root) => (root.parent === null ? blockOf(doc.layers, root) : withRoot(blockOf(doc.layers, root), { parent: null, from: originOf(doc.layers, root) + root.from })));
       return apply(state, { clipboard: sameData(state.clipboard, sources) ? state.clipboard : sources, copies: 0 });
@@ -1296,6 +1459,8 @@ function step(state: StudioState, action: StudioAction): StudioState {
     }
     case "MOVE_LAYER_TO":
       return comp === null ? state : moveLayerTo(state, action, comp, historyLabel(action));
+    case "MOVE_LAYERS_TO":
+      return comp === null ? state : moveLayersTo(state, action, comp, historyLabel(action));
     case "GROUP_SELECTED":
       return comp === null ? state : groupSelected(state, comp, historyLabel(action));
     case "UNGROUP_SELECTED": {
@@ -1326,6 +1491,12 @@ function step(state: StudioState, action: StudioAction): StudioState {
       );
     case "MOVE_CLIPS":
       return !finite(action.delta) || comp === null ? state : change((layers) => moveClips(layers, action.ids, action.delta, total));
+    case "RIPPLE_TRIM":
+      return !finite(action.to) || comp === null ? state : change((layers) => rippleClip(layers, action, comp));
+    case "ROLL_CLIPS":
+      return !finite(action.to) || comp === null ? state : change((layers) => rollTrim(layers, action.left, action.right, action.to, clipTrims(comp)));
+    case "CLOSE_GAPS":
+      return change((layers) => closeGaps(layers, action.ids));
     case "SLIP_CLIP":
       if (!finite(action.seconds)) return state;
       return change((layers) =>
@@ -1379,6 +1550,13 @@ function step(state: StudioState, action: StudioAction): StudioState {
       const next = change((layers) => mapTracks(layers, refsIn(action.keys), (list, frames) => list.filter((keyframe) => !frames.has(keyframe.frame))));
       return next === state ? state : apply(next, { selectedKeyframes: left });
     }
+    case "DUPLICATE_KEYFRAMES":
+      return finite(action.delta) ? duplicateKeyframes(state, refsIn(action.keys), action.delta, historyLabel(action)) : state;
+    case "SCALE_KEYFRAMES":
+      return finite(action.factor) ? scaleKeyframes(state, refsIn(action.keys), action.pivot, action.factor, historyLabel(action)) : state;
+    case "SET_KEYFRAMES_EASING":
+      if (!isEasing(action.easing)) return state;
+      return change((layers) => refsIn(action.keys).reduce((all, { id, prop, frame }) => easeKeyframe(all, id, prop, frame, action.easing), layers));
     case "COPY_KEYFRAMES":
       return copyKeyframes(state);
     case "PASTE_KEYFRAMES":
@@ -1422,6 +1600,10 @@ function step(state: StudioState, action: StudioAction): StudioState {
     case "SET_OUT": {
       const at = clampFrame(state.frame, total);
       return apply(state, { outFrame: at, inFrame: state.inFrame !== null && state.inFrame > at ? at : state.inFrame });
+    }
+    case "SET_MARKS": {
+      const marks = clampMarks(action.inFrame, action.outFrame, total);
+      return apply(state, { inFrame: marks.inPoint, outFrame: marks.outPoint });
     }
     case "CLEAR_MARKS":
       return apply(state, { inFrame: null, outFrame: null });
@@ -1513,6 +1695,8 @@ function step(state: StudioState, action: StudioAction): StudioState {
       const next = withActiveComp({ ...state, comps, documents }, active, comps.find((item) => item.id === active) ?? null, active !== state.activeCompId);
       return { ...next, undoStack: next.undoStack.filter((snapshot) => known.has(snapshot.compId)), redoStack: next.redoStack.filter((snapshot) => known.has(snapshot.compId)) };
     }
+    case "REPLAY_GESTURE":
+      return replayGesture(state, action);
     case "BEGIN_GESTURE":
       return state.gesture !== null && !state.gesture.pushed ? state : apply(state, { gesture: { pushed: false, ...(action.label === undefined ? {} : { label: action.label }) } });
     case "END_GESTURE":

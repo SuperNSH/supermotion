@@ -1,5 +1,6 @@
 import { Clipboard, computed, effect, signal, untracked, type Signal } from "nsh";
 
+import { StudioHost } from "./native-studio-host";
 import type { PlayerState } from "./player";
 import {
   EMPTY_DOCUMENT,
@@ -444,6 +445,18 @@ export function exportStudioMp4(store: StudioStore, outputPath: string): Promise
       }
     })();
   });
+}
+
+const hosts = new WeakMap<StudioStore, StudioHost>();
+
+export function studioHost(store: StudioStore): StudioHost | null {
+  const known = hosts.get(store);
+  if (known !== undefined) return known;
+  const entry = store.entryPath();
+  if (entry === null) return null;
+  const host = new StudioHost(entry);
+  hosts.set(store, host);
+  return host;
 }
 
 export function outputSuggestions(store: StudioStore): string[] {
