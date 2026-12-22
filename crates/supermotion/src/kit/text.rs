@@ -1,9 +1,10 @@
 use std::ops::Range;
 use std::sync::Arc;
 
-use nsh_core::TextAlign;
+use nsh_core::{FontVariant, TextAlign};
 use nsh_render::{FontRegistry, ShapedBox, TextShape, TextShaper};
 use serde_json::{Value, json};
+use unicode_segmentation::UnicodeSegmentation;
 
 use super::Kit;
 
@@ -54,6 +55,13 @@ fn shape_of(args: &Value, call: &str, font_size: f32) -> Result<TextShape, Strin
         Some("italic") => true,
         Some(other) => return Err(format!("{call}: fontStyle must be \"normal\" or \"italic\", not \"{other}\"")),
     };
+    let variant = match &args["fontVariant"] {
+        Value::Null => FontVariant::default(),
+        value => value
+            .as_str()
+            .and_then(FontVariant::parse)
+            .ok_or_else(|| format!("{call}: fontVariant must be font variant names, not {value}"))?,
+    };
     let line_height = number(args, call, "lineHeight")?.unwrap_or(0.0);
     if line_height < 0.0 {
         return Err(format!("{call}: lineHeight must not be below 0, not {line_height}"));
@@ -76,6 +84,7 @@ fn shape_of(args: &Value, call: &str, font_size: f32) -> Result<TextShape, Strin
         font_size,
         font_weight: weight as u16,
         italic,
+        variant,
         letter_spacing: number(args, call, "letterSpacing")?.unwrap_or(0.0) as f32,
         line_height: line_height as f32,
         align,
@@ -317,72 +326,7 @@ fn word_ranges(text: &str) -> Vec<Range<usize>> {
 }
 
 fn grapheme_ranges(text: &str) -> Vec<Range<usize>> {
-    let mut clusters: Vec<Range<usize>> = Vec::new();
-    let mut previous: Option<char> = None;
-    for (index, character) in text.char_indices() {
-        let joins = previous.is_some_and(|before| {
-            is_extender(character)
-                || (before == '\u{200d}' && is_pictographic(character))
-                || character == '\u{200d}'
-                || (before == '\r' && character == '\n')
-                || (is_regional(before)
-                    && is_regional(character)
-                    && clusters.last().is_some_and(|cluster| cluster.len() == before.len_utf8()))
-        });
-        let end = index + character.len_utf8();
-        if joins && let Some(cluster) = clusters.last_mut() {
-            cluster.end = end;
-        } else {
-            clusters.push(index..end);
-        }
-        previous = Some(character);
-    }
-    clusters
-}
-
-fn is_extender(character: char) -> bool {
-    matches!(
-        character as u32,
-        0x0300..=0x036F
-            | 0x0483..=0x0489
-            | 0x0591..=0x05BD
-            | 0x0610..=0x061A
-            | 0x064B..=0x065F
-            | 0x0670
-            | 0x06D6..=0x06DC
-            | 0x06DF..=0x06E4
-            | 0x06E7..=0x06E8
-            | 0x06EA..=0x06ED
-            | 0x0E31
-            | 0x0E33
-            | 0x0E34..=0x0E3A
-            | 0x0E47..=0x0E4E
-            | 0x1160..=0x11FF
-            | 0x1AB0..=0x1AFF
-            | 0x1DC0..=0x1DFF
-            | 0x200C
-            | 0x20D0..=0x20FF
-            | 0x302A..=0x302F
-            | 0x3099..=0x309A
-            | 0xFE00..=0xFE0F
-            | 0xFE20..=0xFE2F
-            | 0x1F3FB..=0x1F3FF
-            | 0xE0020..=0xE007F
-            | 0xE0100..=0xE01EF
-    )
-}
-
-fn is_regional(character: char) -> bool {
-    matches!(character as u32, 0x1F1E6..=0x1F1FF)
-}
-
-fn is_pictographic(character: char) -> bool {
-    matches!(
-        character as u32,
-        0x00A9 | 0x00AE | 0x203C | 0x2049 | 0x2122 | 0x2139 | 0x2194..=0x21AA | 0x231A..=0x23FA | 0x24C2
-            | 0x25AA..=0x25FE | 0x2600..=0x27BF | 0x2934..=0x2935 | 0x2B05..=0x2B55 | 0x3030 | 0x303D | 0x3297
-            | 0x3299 | 0x1F000..=0x1FAFF
-    )
+    text.grapheme_indices(true).map(|(start, cluster)| start..start + cluster.len()).collect()
 }
 
 fn joins_across_letters(text: &str) -> bool {
@@ -412,6 +356,7 @@ mod tests {
         assert_eq!(clusters("\u{1F469}\u{200D}\u{1F4BB}."), vec!["\u{1F469}\u{200D}\u{1F4BB}", "."]);
         assert_eq!(clusters("\u{1F1FA}\u{1F1F8}\u{1F1EB}\u{1F1F7}"), vec!["\u{1F1FA}\u{1F1F8}", "\u{1F1EB}\u{1F1F7}"]);
         assert_eq!(clusters("a\r\nb"), vec!["a", "\r\n", "b"]);
+        assert_eq!(clusters("\u{5E9}\u{5C1}\u{5D0}"), vec!["\u{5E9}\u{5C1}", "\u{5D0}"]);
     }
 
     #[test]
@@ -443,6 +388,7 @@ mod tests {
             font_size: 8.0,
             font_weight: 400,
             italic: false,
+            variant: FontVariant::default(),
             letter_spacing: 0.0,
             line_height: 0.0,
             align: TextAlign::Left,
@@ -461,6 +407,7 @@ mod tests {
             font_size: 20.0,
             font_weight: 400,
             italic: false,
+            variant: FontVariant::default(),
             letter_spacing: 0.0,
             line_height: 0.0,
             align: TextAlign::Left,

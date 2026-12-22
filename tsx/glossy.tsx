@@ -815,6 +815,7 @@ function textFontOf(style: TextStyle): TextFont {
     fontSize: fontSizeOf(style.fontSize, 56),
     fontWeight: fontWeightOf(style.fontWeight, 600),
     fontStyle: style.fontStyle === "italic" ? "italic" : "normal",
+    fontVariant: style.fontVariant,
     letterSpacing: typeof style.letterSpacing === "number" && Number.isFinite(style.letterSpacing) ? style.letterSpacing : 0,
     lineHeight: typeof style.lineHeight === "number" && Number.isFinite(style.lineHeight) ? style.lineHeight : 0,
     textAlign:

@@ -2,9 +2,11 @@ import { Canvas, Text, View, type JSX, type ViewStyle } from "nsh";
 
 import { blendColors } from "./color";
 import { parseColor } from "./color-parse";
+import { graphemes } from "./graphemes";
 import { ConfigContext, FrameContext } from "./host";
 import { spring, type SpringConfig } from "./math";
 import { Arrow, RoughEllipse, RoughRect, RoughUnderline } from "./shapes";
+import { fontVariantOf } from "./style";
 import { measureTextUnits, type TextFont, type TextUnit } from "./text";
 
 export type MorphEasing = "spring" | ((progress: number) => number);
@@ -212,6 +214,7 @@ type Font = {
   fontSize: number;
   fontWeight: number;
   fontStyle: "normal" | "italic";
+  fontVariant: string;
   letterSpacing: number;
   lineHeight: number;
   color: string;
@@ -510,7 +513,7 @@ export function MagicMove(props: MagicMoveProps): JSX.Element {
   );
 }
 
-function fontOf(component: string, props: MorphFont, defaultSize: number): Font {
+function fontOf(component: string, props: MorphFont, defaultSize: number, defaultVariant = ""): Font {
   const fontStyle = props.fontStyle ?? "normal";
   if (fontStyle !== "normal" && fontStyle !== "italic") {
     fail(component, `fontStyle must be "normal" or "italic", got ${show(fontStyle)}`);
@@ -520,6 +523,7 @@ function fontOf(component: string, props: MorphFont, defaultSize: number): Font 
     fontSize: positiveOf(component, "fontSize", props.fontSize ?? defaultSize),
     fontWeight: numberOf(component, "fontWeight", props.fontWeight ?? 700, 1, 1000),
     fontStyle,
+    fontVariant: fontVariantOf(component, props.fontVariant, defaultVariant),
     letterSpacing: numberOf(component, "letterSpacing", props.letterSpacing ?? 0, -Infinity),
     lineHeight: numberOf(component, "lineHeight", props.lineHeight ?? 0, 0),
     color: cssColorOf(component, "color", props.color ?? DEFAULT_TEXT_COLOR),
@@ -536,6 +540,7 @@ function textStyleOf(font: Font): ViewStyle {
     color: font.color,
   };
   if (font.fontFamily !== undefined) style.fontFamily = font.fontFamily;
+  if (font.fontVariant !== "") style.fontVariant = font.fontVariant;
   if (font.lineHeight > 0) style.lineHeight = font.lineHeight;
   return style;
 }
@@ -675,7 +680,7 @@ export function TextMorph(props: TextMorphProps): JSX.Element {
   const duration = numberOf(component, "durationInFrames", props.durationInFrames ?? 36, 1);
   const longestText = Math.max(
     1,
-    ...texts.map((text) => Array.from(text).filter((glyph) => glyph.trim() !== "").length),
+    ...texts.map((text) => graphemes(text).filter((glyph) => glyph.trim() !== "").length),
   );
   const timing = timingOf(
     component,
@@ -994,7 +999,8 @@ export function CountFlip(props: CountFlipProps): JSX.Element {
   const [from, to] = range();
   const decimals = numberOf(component, "decimals", props.decimals ?? 0, 0, 20);
   const start = numberOf(component, "at", props.at ?? 0, 0);
-  const font = fontOf(component, props, 160);
+  const font = fontOf(component, props, 160, "tabular-nums");
+  const symbolFont = fontOf(component, props, 160);
   const cardColor = (): string => cssColorOf(component, "cardColor", props.cardColor ?? DEFAULT_CARD_COLOR);
   const config = ConfigContext();
   const timing = timingOf(
@@ -1069,7 +1075,7 @@ export function CountFlip(props: CountFlipProps): JSX.Element {
                   edge={edge}
                 />
               ) : (
-                <SymbolCell column={column} textAt={textAt} frame={frame} font={font} width={width} />
+                <SymbolCell column={column} textAt={textAt} frame={frame} font={symbolFont} width={width} />
               )}
             </CountSlot>
           );

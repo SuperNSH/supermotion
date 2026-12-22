@@ -25,6 +25,7 @@ pub(crate) const TSX_FILES: &[(&str, &str)] = &[
     ("timeline.ts", include_str!("../../../tsx/timeline.ts")),
     ("camera.tsx", include_str!("../../../tsx/camera.tsx")),
     ("caption-io.ts", include_str!("../../../tsx/caption-io.ts")),
+    ("graphemes.ts", include_str!("../../../tsx/graphemes.ts")),
     ("text.tsx", include_str!("../../../tsx/text.tsx")),
     ("path.ts", include_str!("../../../tsx/path.ts")),
     ("shapes.tsx", include_str!("../../../tsx/shapes.tsx")),

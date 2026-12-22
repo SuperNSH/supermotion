@@ -1,5 +1,6 @@
 import { Canvas, computed, context, Path2D, View } from "nsh";
 import type { CanvasRenderingContext2D, JSX, ViewStyle } from "nsh";
+import { graphemes } from "./graphemes";
 import { FrameContext, isAudioPass } from "./host";
 import { mulberry32 } from "./math";
 import { ambientStyle, isStylePreset, toGeoTheme, type StylePreset } from "./styles";
@@ -1782,9 +1783,9 @@ function measureOf(cx: CanvasRenderingContext2D, text: string, size: number, wei
 
 function ellipsize(cx: CanvasRenderingContext2D, text: string, maxWidth: number, size: number, weight = 600): string {
   if (measureOf(cx, text, size, weight) <= maxWidth) return text;
-  let shown = text;
-  while (shown.length > 1 && measureOf(cx, shown + "…", size, weight) > maxWidth) shown = shown.slice(0, -1);
-  return shown + "…";
+  const shown = graphemes(text);
+  while (shown.length > 1 && measureOf(cx, shown.join("") + "…", size, weight) > maxWidth) shown.pop();
+  return shown.join("") + "…";
 }
 
 function wrapLines(cx: CanvasRenderingContext2D, text: string, maxWidth: number, size: number, maxLines: number, weight = 600): string[] {

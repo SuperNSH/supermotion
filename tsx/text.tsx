@@ -1,8 +1,10 @@
-import { Canvas, host, Text, View, type CanvasRenderingContext2D, type JSX, type ViewStyle } from "nsh";
+import { Canvas, host, Text, View, type CanvasRenderingContext2D, type JSX, type TextStyle, type ViewStyle } from "nsh";
 
+import { graphemes } from "./graphemes";
 import { ConfigContext, FrameContext } from "./host";
 import { useKit } from "./kit";
 import { interpolate, random } from "./math";
+import { fontVariantOf } from "./style";
 
 export type TextBy = "char" | "word" | "line";
 
@@ -15,6 +17,7 @@ export type TextFont = {
   fontSize?: number;
   fontWeight?: number;
   fontStyle?: "normal" | "italic";
+  fontVariant?: TextStyle["fontVariant"];
   letterSpacing?: number;
   lineHeight?: number;
   textAlign?: "left" | "center" | "right" | "justify";
@@ -164,6 +167,7 @@ type Font = {
   fontSize: number;
   fontWeight: number;
   fontStyle: "normal" | "italic";
+  fontVariant: string;
   letterSpacing: number;
   lineHeight: number;
   align: "left" | "center" | "right" | "justify";
@@ -242,7 +246,7 @@ function textPreset(component: string, value: string): TextPreset {
   return fail(component, `preset must be one of ${textPresets.join(", ")}, not "${value}"`);
 }
 
-function resolveFont(component: string, font: TextFont): Font {
+function resolveFont(component: string, font: TextFont, defaultVariant = ""): Font {
   const fontWeight = atLeast(component, "fontWeight", font.fontWeight ?? 400, 1);
   if (fontWeight > 1000) fail(component, `fontWeight must be at most 1000, not ${fontWeight}`);
   return {
@@ -250,6 +254,7 @@ function resolveFont(component: string, font: TextFont): Font {
     fontSize: positive(component, "fontSize", font.fontSize ?? DEFAULT_FONT_SIZE),
     fontWeight,
     fontStyle: font.fontStyle ?? "normal",
+    fontVariant: fontVariantOf(component, font.fontVariant, defaultVariant),
     letterSpacing: finite(component, "letterSpacing", font.letterSpacing ?? 0),
     lineHeight: atLeast(component, "lineHeight", font.lineHeight ?? 0, 0),
     align: font.textAlign ?? "left",
@@ -266,6 +271,7 @@ function textStyle(font: Font): ViewStyle {
     textAlign: font.align,
   };
   if (font.fontFamily !== null) style.fontFamily = font.fontFamily;
+  if (font.fontVariant !== "") style.fontVariant = font.fontVariant;
   if (font.lineHeight > 0) style.lineHeight = font.lineHeight;
   if (font.color !== undefined) style.color = font.color;
   return style;
@@ -309,6 +315,7 @@ function kitArgs(
     fontSize: font.fontSize,
     fontWeight: font.fontWeight,
     fontStyle: font.fontStyle,
+    fontVariant: font.fontVariant,
     letterSpacing: font.letterSpacing,
     lineHeight: font.lineHeight,
     align: font.align,
@@ -320,7 +327,7 @@ function kitArgs(
 
 function estimateWidth(font: Font, line: string): number {
   let width = 0;
-  for (const character of Array.from(line)) {
+  for (const character of graphemes(line)) {
     width += (character.trim() === "" ? 0.28 : 0.56) * font.fontSize + font.letterSpacing;
   }
   return width;
@@ -337,7 +344,7 @@ function estimateLayout(font: Font, text: string, by: TextBy): TextLayout {
       }
     });
   } else {
-    const pieces = by === "char" ? Array.from(text) : text.match(/\S+|\s+/g) ?? [];
+    const pieces = by === "char" ? graphemes(text) : text.match(/\S+|\s+/g) ?? [];
     let x = 0;
     for (const piece of pieces) {
       const width = estimateWidth(font, piece);
@@ -622,7 +629,7 @@ function formatCount(value: number, decimals: number, separators: string, prefix
 
 export function Counter(props: CounterProps): JSX.Element {
   const component = "Counter";
-  const font = resolveFont(component, props);
+  const font = resolveFont(component, props, "tabular-nums");
   const painted = colored(font, props);
   const from = (): number => finite(component, "from", props.from ?? 0);
   const to = (): number => finite(component, "to", props.to);
@@ -654,8 +661,9 @@ function wheelPosition(scaled: number, place: number): number {
 
 export function NumberWheel(props: NumberWheelProps): JSX.Element {
   const component = "NumberWheel";
-  const font = resolveFont(component, props);
+  const font = resolveFont(component, props, "tabular-nums");
   const painted = colored(font, props);
+  const paintedSeparator = colored(resolveFont(component, props), props);
   const duration = positive(component, "durationInFrames", props.durationInFrames ?? 60);
   const delay = atLeast(component, "delay", props.delay ?? 0, 0);
   const decimals = whole(component, "decimals", props.decimals ?? 0, 0);
@@ -713,9 +721,9 @@ export function NumberWheel(props: NumberWheelProps): JSX.Element {
   const cells: JSX.Element[] = [];
   for (let place = top; place >= 0; place--) {
     const exponent = place - decimals;
-    if (exponent === -1) cells.push(<Text style={{ ...textStyle(painted()), width: font.fontSize * 0.3 }}>.</Text>);
+    if (exponent === -1) cells.push(<Text style={{ ...textStyle(paintedSeparator()), width: font.fontSize * 0.3 }}>.</Text>);
     if (exponent >= 0 && exponent % 3 === 2 && place < top && separators !== "") {
-      cells.push(<Text style={{ ...textStyle(painted()), width: font.fontSize * 0.3 }}>{separators}</Text>);
+      cells.push(<Text style={{ ...textStyle(paintedSeparator()), width: font.fontSize * 0.3 }}>{separators}</Text>);
     }
     cells.push(column(place));
   }
@@ -737,18 +745,22 @@ export function Scramble(props: ScrambleProps): JSX.Element {
   const font = resolveFont(component, props);
   const delay = atLeast(component, "delay", props.delay ?? 0, 0);
   const duration = positive(component, "durationInFrames", props.durationInFrames ?? 30);
-  const charset = Array.from(props.charset ?? DEFAULT_CHARSET);
+  const charset = graphemes(props.charset ?? DEFAULT_CHARSET);
   if (charset.length === 0) fail(component, "charset must not be empty");
-  const characters = Array.from(text);
+  const characters = graphemes(text);
   const resolveAt = characters.map((_, index) => delay + ((index + 1) * duration) / characters.length);
   const frame = FrameContext().frame;
   const painted = colored(font, props);
   return <Text style={textStyle(painted())}>{scrambled(characters, resolveAt, charset, frame())}</Text>;
 }
 
-function canvasFont(font: Font): string {
+function setCanvasFont(context: CanvasRenderingContext2D, font: Font): void {
+  const variants = font.fontVariant.split(" ");
   const italic = font.fontStyle === "italic" ? "italic " : "";
-  return `${italic}${font.fontWeight} ${font.fontSize}px ${font.fontFamily ?? "Inter"}`;
+  const caps = variants.includes("small-caps") ? "small-caps " : "";
+  context.font = `${italic}${caps}${font.fontWeight} ${font.fontSize}px ${font.fontFamily ?? "Inter"}`;
+  const numeric = variants.filter((name) => name !== "small-caps").join(" ");
+  context.fontVariantNumeric = numeric === "" ? "normal" : numeric;
 }
 
 function canvasSize(layout: TextLayout, pad: number): ViewStyle {
@@ -772,7 +784,7 @@ export function OutlineText(props: OutlineTextProps): JSX.Element {
         style={canvasPlacement(layout(), pad)}
         draw={(context: CanvasRenderingContext2D) => {
           const value = layout();
-          context.font = canvasFont(font);
+          setCanvasFont(context, font);
           context.textBaseline = "alphabetic";
           context.lineJoin = "round";
           context.lineWidth = strokeWidth * 2;
@@ -833,7 +845,7 @@ export function GradientText(props: GradientTextProps): JSX.Element {
           for (let step = 0; step <= stops; step++) {
             gradient.addColorStop(step / stops, colors[repeats ? step % colors.length : step]);
           }
-          context.font = canvasFont(font);
+          setCanvasFont(context, font);
           context.textBaseline = "alphabetic";
           context.fillStyle = gradient;
           for (const unit of value.units) {
