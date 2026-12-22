@@ -459,12 +459,12 @@ export type LineSegments3DProps = {
 };
 
 export type ContactShadows3DProps = {
-  size?: number | Vec2;
   position?: Vec3Input;
-  rotation?: Vec3Input;
-  opacity?: number;
-  color?: string;
-  blur?: number;
+  size?: Value<number | Vec2>;
+  height?: Value<number>;
+  blur?: Value<number>;
+  opacity?: Value<number>;
+  color?: Value<ColorInput3D>;
 };
 
 export type GridHelper3DProps = {
@@ -2772,33 +2772,37 @@ export function LineSegments3D(props: LineSegments3DProps): null {
   return null;
 }
 
-export function ContactShadows3D(props: ContactShadows3DProps): JSX.Element {
+export function ContactShadows3D(props: ContactShadows3DProps): null {
   const component = "ContactShadows3D";
-  requireParent(component, Scene3DContext());
-  const rawSize = props.size ?? 4;
-  const [width, depth]: Vec2 =
-    typeof rawSize === "number"
-      ? [positive(component, "size", rawSize), positive(component, "size", rawSize)]
-      : [positive(component, "size", vec2(component, "size", rawSize)[0]), positive(component, "size", vec2(component, "size", rawSize)[1])];
-  const opacity = props.opacity === undefined ? 0.4 : unit(component, "opacity", props.opacity);
-  const color = props.color ?? "#000000";
-  const [r, g, b] = parseColor(color, component);
-  const blur = props.blur === undefined ? 0.6 : unit(component, "blur", props.blur);
-  const innerStop = Math.round((1 - blur) * 55);
-  const hex = `rgb(${r},${g},${b})`;
-  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256"><defs><radialGradient id="s" cx="50%" cy="50%" r="50%"><stop offset="0%" stop-color="${hex}" stop-opacity="${opacity}"/><stop offset="${innerStop}%" stop-color="${hex}" stop-opacity="${opacity}"/><stop offset="100%" stop-color="${hex}" stop-opacity="0"/></radialGradient></defs><rect width="256" height="256" fill="url(#s)"/></svg>`;
-  const map = svgTexture(svg, 256, 256, { wrap: "clamp", filter: "linear" });
-  return (
-    <Mesh
-      geometry="plane"
-      args={[width, depth]}
-      position={props.position ?? [0, 0.002, 0]}
-      rotation={props.rotation ?? [-90, 0, 0]}
-      castShadow={false}
-      receiveShadow={false}
-      material={{ unlit: true, alphaMode: "blend", opacity: 1, map }}
-    />
+  const parent = requireParent(component, Scene3DContext());
+  const place = { position: props.position ?? ([0, 0.002, 0] as Vec3) };
+  const dynamicTransform = hasDynamicLocal(place);
+  const dynamicBody = [props.size, props.height, props.blur, props.opacity, props.color].some(
+    (value) => typeof value === "function",
   );
+  const buildBody = (): string => {
+    const size = props.size === undefined ? 4 : read(props.size);
+    const [width, depth] = (typeof size === "number" ? [size, size] : vec2(component, "size", size)).map((side) =>
+      positive(component, "size", side),
+    );
+    const height = positive(component, "height", props.height === undefined ? 2 : read(props.height));
+    const blur = finite(component, "blur", props.blur === undefined ? 0.4 : read(props.blur));
+    if (blur < 0) {
+      throw new Error(`${component}: blur must be 0 or more, got ${blur}`);
+    }
+    const opacity = unit(component, "opacity", props.opacity === undefined ? 0.4 : read(props.opacity));
+    const color = props.color === undefined ? [0, 0, 0] : colorInputJson(component, read(props.color)).slice(0, 3);
+    return `"width":${width},"depth":${depth},"height":${height},"blur":${blur},"opacity":${opacity},"color":${JSON.stringify(color)}`;
+  };
+  const staticBody = dynamicBody ? "" : buildBody();
+  const staticLocal = dynamicTransform ? IDENTITY : localMatrix(component, place);
+  const remove = parent.add((world, _lights, objects) => {
+    const body = dynamicBody ? buildBody() : staticBody;
+    const local = dynamicTransform ? localMatrix(component, place) : staticLocal;
+    objects.push(`{"kind":"contactShadows","component":"${component}",${body},"matrix":${formatMatrix(multiply(world, local))}}`);
+  });
+  cleanup(remove);
+  return null;
 }
 
 export function GridHelper3D(props: GridHelper3DProps): JSX.Element {
