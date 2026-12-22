@@ -5,6 +5,7 @@ use std::{
 };
 
 use log::{Level, LevelFilter, Log, Metadata, Record};
+use nsh_media::USER_LOG_TARGET;
 
 const APP_TARGET: &str = "js";
 
@@ -63,7 +64,7 @@ pub(crate) fn print_to_stderr() {
 
 impl Log for AppLog {
     fn enabled(&self, metadata: &Metadata) -> bool {
-        metadata.target() == APP_TARGET && metadata.level() <= Level::Info
+        matches!(metadata.target(), APP_TARGET | USER_LOG_TARGET) && metadata.level() <= Level::Info
     }
 
     fn log(&self, record: &Record) {

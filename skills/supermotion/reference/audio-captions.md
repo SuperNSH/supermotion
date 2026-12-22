@@ -25,7 +25,7 @@ Audio mixing, automatic voice ducking, local speech synthesis and transcription,
 | `duck` | `({ under: { from, to }[], to: 0..1, fade? = 8 }) => VolumeCurve` | Manual frame-based ducking curve. |
 | `crossfade` | `({ at, duration }) => { fadeOut: VolumeCurve, fadeIn: VolumeCurve }` | Equal-power crossfade curves over `duration` frames. |
 
-- **Master limiter & loudness:** All mixes pass through a stereo-linked -1 dBFS limiter (5 ms lookahead) and 5 ms edge anti-click fades. `<Composition audio={{ loudness: -14 }}>` normalizes integrated loudness (`-70..-5` LUFS, ffmpeg only).
+- **Master limiter & loudness:** All mixes pass through a stereo-linked -1 dBFS limiter (5 ms lookahead) and 5 ms edge anti-click fades. `<Composition audio={{ loudness: -14 }}>` sets one gain for the whole mix to reach that integrated loudness (`-70..-5` LUFS, ffmpeg only). It never compresses: when peaks would pass -1.5 dBTP the gain stops there and the render warns with the LUFS it got.
 - **Native encoder limits:** macOS native encoder refuses `volume > 1`, `pan`, `playbackRate`, `pitch`, `duckUnderVoice`, `audioStreamIndex > 0`, `repeat` loop curves, `lowpass`/`highpass`, and `audio.loudness` — pass `--encoder ffmpeg` when using them. Inside `<Loop>`, max 1,000 passes; nested `<Loop>` refuses audio.
 
 ```tsx

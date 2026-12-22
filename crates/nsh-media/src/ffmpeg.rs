@@ -26,7 +26,7 @@ use std::{
 use tempfile::TempPath;
 
 use crate::{
-    Backend, Duck, Fps, Frame, FrameLayout, FrameSize, LoopCurve, MediaError,
+    Backend, Duck, Fps, Frame, FrameLayout, FrameSize, LoopCurve, MediaError, USER_LOG_TARGET,
     duck::{MIN_RAMP_S, ducker_for, voice_spans},
     probe::{StreamShape, audio_stream},
     util::{env_binary, stderr_tail},
@@ -1930,15 +1930,28 @@ fn validate_audio_processing(index: usize, audio: &AudioInput) -> Result<(), Med
 
 const LOUDNESS_TRUE_PEAK_DBTP: f64 = -1.5;
 const LOUDNESS_RANGE_LU: f64 = 11.0;
+const LOUDNESS_TOLERANCE_LU: f64 = 0.1;
 const SHORT_MIX_PAD_S: f64 = 1.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct LoudnessMeasure {
     integrated_lufs: f64,
-    range_lu: f64,
     true_peak_dbtp: f64,
-    threshold_lufs: f64,
-    offset_db: f64,
+}
+
+impl LoudnessMeasure {
+    fn gain_db(self, target: f64) -> f64 {
+        (target - self.integrated_lufs).min(LOUDNESS_TRUE_PEAK_DBTP - self.true_peak_dbtp)
+    }
+
+    fn shortfall(self, target: f64) -> Option<String> {
+        let achieved = self.integrated_lufs + self.gain_db(target);
+        (target - achieved > LOUDNESS_TOLERANCE_LU).then(|| {
+            format!(
+                "the mix reaches {achieved:.1} LUFS, not the {target:.1} LUFS of audio.loudness: more gain would lift its peaks above {LOUDNESS_TRUE_PEAK_DBTP} dBTP. Turn its loudest peaks down or lower the target"
+            )
+        })
+    }
 }
 
 const MAX_INLINE_GRAPH_BYTES: usize = 16 * 1024;
@@ -1977,27 +1990,29 @@ fn loudness_measure_filter(target: f64, pad_s: f64) -> String {
     format!("{pad}loudnorm=I={target:.2}:TP={LOUDNESS_TRUE_PEAK_DBTP:.2}:LRA={LOUDNESS_RANGE_LU:.2}:print_format=json")
 }
 
+// why: loudnorm falls back to a compressor when linear gain would pass its true peak, so only its measurement is used.
 fn loudness_apply_filter(target: f64, measured: LoudnessMeasure) -> String {
-    format!(
-        "loudnorm=I={target:.2}:TP={LOUDNESS_TRUE_PEAK_DBTP:.2}:LRA={LOUDNESS_RANGE_LU:.2}:measured_I={:.2}:measured_TP={:.2}:measured_LRA={:.2}:measured_thresh={:.2}:offset={:.2}:linear=true,aresample=48000",
-        measured.integrated_lufs,
-        measured.true_peak_dbtp,
-        measured.range_lu,
-        measured.threshold_lufs,
-        measured.offset_db
-    )
+    format!("{MASTER_LIMITER},volume={:.2}dB:precision=double", measured.gain_db(target))
 }
 
 fn measure_loudness(audio: &[AudioInput], duration_s: f64, target: f64) -> Result<LoudnessMeasure, MediaError> {
-    if let Some(measured) = run_loudness_measure(audio, duration_s, &loudness_measure_filter(target, 0.0))? {
-        return Ok(measured);
-    }
-    run_loudness_measure(audio, duration_s.max(SHORT_MIX_PAD_S), &loudness_measure_filter(target, SHORT_MIX_PAD_S))?
+    let measured = match run_loudness_measure(audio, duration_s, &loudness_measure_filter(target, 0.0))? {
+        Some(measured) => measured,
+        None => run_loudness_measure(
+            audio,
+            duration_s.max(SHORT_MIX_PAD_S),
+            &loudness_measure_filter(target, SHORT_MIX_PAD_S),
+        )?
         .ok_or_else(|| {
             MediaError::invalid_config(
                 "the mix is silent, so its loudness cannot be normalized; remove the loudness target or add sound",
             )
-        })
+        })?,
+    };
+    if let Some(message) = measured.shortfall(target) {
+        log::warn!(target: USER_LOG_TARGET, "{message}");
+    }
+    Ok(measured)
 }
 
 fn run_loudness_measure(
@@ -2006,7 +2021,8 @@ fn run_loudness_measure(
     filter: &str,
 ) -> Result<Option<LoudnessMeasure>, MediaError> {
     let binary = ffmpeg_binary();
-    let graph = AudioFilter::new(audio_graph(audio, &stream_shapes(audio), duration_s, 0, Some(filter)))?;
+    let filter = format!("{MASTER_LIMITER},{filter}");
+    let graph = AudioFilter::new(audio_graph(audio, &stream_shapes(audio), duration_s, 0, Some(&filter)))?;
     let mut args: Vec<OsString> = Vec::new();
     for name in ["-hide_banner", "-nostats", "-v", "info", "-y"] {
         flag(&mut args, name);
@@ -2052,13 +2068,7 @@ fn parse_loudness(stderr: &str) -> Result<Option<LoudnessMeasure>, MediaError> {
             .filter(|value| value.is_finite())
             .ok_or_else(unreadable)
     };
-    Ok(Some(LoudnessMeasure {
-        integrated_lufs: field("input_i")?,
-        range_lu: field("input_lra")?,
-        true_peak_dbtp: field("input_tp")?,
-        threshold_lufs: field("input_thresh")?,
-        offset_db: field("target_offset")?,
-    }))
+    Ok(Some(LoudnessMeasure { integrated_lufs: field("input_i")?, true_peak_dbtp: field("input_tp")? }))
 }
 
 fn loop_filters(input: &AudioInput) -> String {
@@ -2691,10 +2701,21 @@ mod tests {
     fn the_loudness_measurement_reads_the_json_block_and_refuses_silence() {
         let stderr = "[Parsed_loudnorm_0 @ 0x1] \n{\n\t\"input_i\" : \"-23.45\",\n\t\"input_tp\" : \"-4.10\",\n\t\"input_lra\" : \"7.20\",\n\t\"input_thresh\" : \"-33.90\",\n\t\"target_offset\" : \"0.12\"\n}\n";
         let measured = parse_loudness(stderr).unwrap().unwrap();
-        assert_eq!((measured.integrated_lufs, measured.offset_db), (-23.45, 0.12));
-        assert_eq!((measured.true_peak_dbtp, measured.range_lu), (-4.10, 7.20));
+        assert_eq!((measured.integrated_lufs, measured.true_peak_dbtp), (-23.45, -4.10));
         assert!(parse_loudness("no json here").is_err());
         assert!(parse_loudness(&stderr.replace("-23.45", "-inf")).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_loudness_gain_stops_at_the_true_peak_and_names_the_level_it_reaches() {
+        let peaky = LoudnessMeasure { integrated_lufs: -24.4, true_peak_dbtp: -3.7 };
+        assert!((peaky.gain_db(-14.0) - 2.2).abs() < 1e-9);
+        let message = peaky.shortfall(-14.0).expect("a warning");
+        assert!(message.contains("-22.2 LUFS") && message.contains("-14.0 LUFS"), "{message}");
+        assert_eq!(peaky.shortfall(-23.0), None);
+        let roomy = LoudnessMeasure { integrated_lufs: -24.0, true_peak_dbtp: -20.0 };
+        assert!((roomy.gain_db(-14.0) - 10.0).abs() < 1e-9);
+        assert_eq!(roomy.shortfall(-14.0), None);
     }
 
     #[test]
