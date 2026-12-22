@@ -1,7 +1,9 @@
-import { AudioPlayer, cleanup, computed, effect, Image, signal, Text, untracked, Video, View, type VideoRef, type ViewStyle } from "nsh";
+import { AudioPlayer, cleanup, computed, effect, Image, signal, Text, untracked, Video, View, type ImageStyle, type VideoRef, type ViewStyle } from "nsh";
 
 import type { PlayerState } from "./player";
-import { imageItemStyle } from "./native-studio-stage-style";
+import type { Box } from "./native-studio-stage-geometry";
+import { isFramed, pictureWithin } from "./native-studio-stage-picture";
+import { borderOf, imageItemStyle, percentages, pictureClipStyle } from "./native-studio-stage-style";
 import type { StudioStore } from "./native-studio-store";
 import { DEFAULT_MEDIA, gainAt, mediaAtFrame, mediaTimeAt, type StudioLayer } from "./native-studio-state";
 import { UI } from "./native-studio-kit";
@@ -41,11 +43,35 @@ export function MissingMedia(props: { layer: () => StudioLayer; reason: () => st
   );
 }
 
-export function StageImage(props: { layer: () => StudioLayer }) {
+function framedImageStyle(layer: StudioLayer): ImageStyle {
+  if (!isFramed(layer)) return {};
+  const at = percentages(layer.framing);
+  return { objectPosition: at, ...(layer.framing.zoom === 1 ? {} : { transform: `scale(${layer.framing.zoom})`, transformOrigin: at }) };
+}
+
+// why: nsh's Video ignores objectPosition, so a framed video is laid out from its own size.
+function videoStyle(layer: StudioLayer, natural: Box | null): ViewStyle {
+  if (!isFramed(layer) || natural === null) return imageItemStyle(layer);
+  const border = borderOf(layer);
+  const { base, left, top } = pictureWithin(layer, { width: Math.max(0, layer.width - 2 * border), height: Math.max(0, layer.height - 2 * border) }, natural);
+  return { position: "absolute", left: 0, top: 0, width: base.width, height: base.height, objectFit: "fill", transform: `translate(${left}px, ${top}px) scale(${layer.framing.zoom})`, transformOrigin: "0% 0%" };
+}
+
+export function StageImage(props: { layer: () => StudioLayer; measured?: (size: Box) => void }) {
   const failure = signal<string | null>(null);
   return (
     <>
-      <Image src={assetUrl(props.layer().src)} style={imageItemStyle(props.layer())} onLoad={() => failure.set(null)} onError={(e) => failure.set(e.message)} />
+      <View style={pictureClipStyle(props.layer())}>
+        <Image
+          src={assetUrl(props.layer().src)}
+          style={{ ...imageItemStyle(props.layer()), ...framedImageStyle(props.layer()) }}
+          onLoad={({ size }) => {
+            failure.set(null);
+            props.measured?.(size);
+          }}
+          onError={(e) => failure.set(e.message)}
+        />
+      </View>
       <If when={failure() !== null}>{() => <MissingMedia layer={props.layer} reason={() => failure() ?? ""} />}</If>
     </>
   );
@@ -53,13 +79,15 @@ export function StageImage(props: { layer: () => StudioLayer }) {
 
 export type Playhead = { local: () => number; fps: () => number; player: PlayerState; audible: () => boolean; active: () => boolean };
 
-export function StageVideo(props: { layer: () => StudioLayer; playhead: Playhead }) {
+export function StageVideo(props: { layer: () => StudioLayer; playhead: Playhead; measured?: (size: Box) => void }) {
   const { player, local, fps } = props.playhead;
   const layer = () => props.layer();
   const failure = signal<string | null>(null);
   const seconds = signal<Seconds | undefined>(undefined);
-  const running = computed(() => player.playing() && props.playhead.active());
-  const target = (): Seconds => mediaTimeAt(layer(), local(), fps(), seconds()) + FRAME_INSET;
+  const natural = signal<Box | null>(null);
+  const reversed = computed(() => (layer().media ?? DEFAULT_MEDIA).reverse);
+  const running = computed(() => player.playing() && props.playhead.active() && !reversed());
+  const target = (): Seconds => (reversed() ? Math.min(mediaTimeAt(layer(), local(), fps(), seconds()), seconds() ?? Infinity) : mediaTimeAt(layer(), local(), fps(), seconds()) + FRAME_INSET);
   const volume = computed(() => (running() && !player.muted() && props.playhead.audible() ? Math.min(1, gainAt(layer(), Math.floor(local())) * player.volume()) : 0));
   let node: VideoRef | undefined;
   let last: Seconds | null = null;
@@ -85,28 +113,32 @@ export function StageVideo(props: { layer: () => StudioLayer; playhead: Playhead
   });
   return (
     <>
-      <Video
-        src={assetUrl(layer().src)}
-        ref={(made: VideoRef | null) => {
-          node = made ?? undefined;
-          if (made !== null) untracked(() => jumpTo(target()));
-        }}
-        paused={!running()}
-        rate={player.rate() * (layer().media ?? DEFAULT_MEDIA).rate}
-        muted={volume() === 0}
-        volume={volume()}
-        progressUpdateInterval={PROGRESS_MS}
-        onLoad={({ duration }) => {
-          failure.set(null);
-          if (Number.isFinite(duration) && duration > 0) seconds.set(duration);
-          untracked(() => jumpTo(target()));
-        }}
-        onProgress={({ currentTime }) => {
-          if (running() && Math.abs(currentTime - target()) > VIDEO_DRIFT * Math.max(1, player.rate())) jumpTo(target());
-        }}
-        onError={(e) => failure.set(e.message)}
-        style={imageItemStyle(layer())}
-      />
+      <View style={pictureClipStyle(layer())}>
+        <Video
+          src={assetUrl(layer().src)}
+          ref={(made: VideoRef | null) => {
+            node = made ?? undefined;
+            if (made !== null) untracked(() => jumpTo(target()));
+          }}
+          paused={!running()}
+          rate={player.rate() * (layer().media ?? DEFAULT_MEDIA).rate}
+          muted={volume() === 0}
+          volume={volume()}
+          progressUpdateInterval={PROGRESS_MS}
+          onLoad={({ duration, size }) => {
+            failure.set(null);
+            natural.set(size);
+            props.measured?.(size);
+            if (Number.isFinite(duration) && duration > 0) seconds.set(duration);
+            untracked(() => jumpTo(target()));
+          }}
+          onProgress={({ currentTime }) => {
+            if (running() && Math.abs(currentTime - target()) > VIDEO_DRIFT * Math.max(1, player.rate())) jumpTo(target());
+          }}
+          onError={(e) => failure.set(e.message)}
+          style={videoStyle(layer(), natural())}
+        />
+      </View>
       <If when={failure() !== null}>{() => <MissingMedia layer={layer} reason={() => failure() ?? ""} />}</If>
     </>
   );

@@ -66,6 +66,36 @@ impl Filters {
     }
 }
 
+impl Point {
+    fn fields(self) -> Map<String, Value> {
+        let mut out = Map::new();
+        set(&mut out, "x", self.x, 0.5, f32_value);
+        set(&mut out, "y", self.y, 0.5, f32_value);
+        out
+    }
+}
+
+impl Framing {
+    fn value(self) -> Value {
+        let mut out = self.at.fields();
+        set(&mut out, "zoom", self.zoom, 1.0, f32_value);
+        Value::Object(out)
+    }
+}
+
+impl Shadow {
+    fn value(self) -> Value {
+        let mut out = Map::from_iter([
+            ("color".to_owned(), hex(self.color)),
+            ("x".to_owned(), f32_value(self.x)),
+            ("y".to_owned(), f32_value(self.y)),
+            ("blur".to_owned(), f32_value(self.blur)),
+        ]);
+        set(&mut out, "inset", self.inset, false, Value::Bool);
+        Value::Object(out)
+    }
+}
+
 impl Mask {
     fn value(self) -> Value {
         let mut out = Map::new();
@@ -116,6 +146,13 @@ impl Cue {
 }
 
 impl Layer {
+    fn single_shadow(&self) -> Option<Shadow> {
+        match self.shadows[..] {
+            [shadow] if !shadow.inset => Some(shadow),
+            _ => None,
+        }
+    }
+
     fn format_2_fields(&self) -> Map<String, Value> {
         let mut out = Map::new();
         if let Some(parent) = &self.parent {
@@ -126,7 +163,23 @@ impl Layer {
         }
         set(&mut out, "scaleX", self.scale_x, 1.0, f32_value);
         set(&mut out, "scaleY", self.scale_y, 1.0, f32_value);
+        set(&mut out, "anchor", self.anchor, Point::CENTER, |anchor| Value::Object(anchor.fields()));
         set(&mut out, "filters", self.filters, Filters::default(), Filters::value);
+        set(&mut out, "filterOrder", self.filter_order, FilterOrder::default(), |order| {
+            order.0.iter().map(|name| name.name()).collect()
+        });
+        set(&mut out, "framing", self.framing, Framing::default(), Framing::value);
+        if !self.shadows.is_empty() && self.single_shadow().is_none() {
+            out.insert("shadows".to_owned(), self.shadows.iter().map(|shadow| shadow.value()).collect());
+        }
+        let corners = self.box_style.as_ref().map_or([None; 4], |style| style.corners);
+        if corners.iter().any(Option::is_some) {
+            let named = CORNERS.into_iter().zip(corners);
+            out.insert(
+                "corners".to_owned(),
+                Value::Object(named.filter_map(|(name, radius)| Some((name.to_owned(), f32_value(radius?)))).collect()),
+            );
+        }
         if let Some(mask) = self.mask {
             out.insert("mask".to_owned(), mask.value());
         }
@@ -158,6 +211,13 @@ impl Layer {
             set(&mut out, "fadeIn", media.fade_in, default.fade_in, |frames| json!(frames));
             set(&mut out, "fadeOut", media.fade_out, default.fade_out, |frames| json!(frames));
             set(&mut out, "pan", media.pan, default.pan, f32_value);
+            for (name, cutoff) in [("lowpass", media.lowpass), ("highpass", media.highpass)] {
+                if let Some(cutoff) = cutoff {
+                    out.insert(name.to_owned(), f32_value(cutoff));
+                }
+            }
+            set(&mut out, "reverse", media.reverse, default.reverse, Value::Bool);
+            set(&mut out, "toneMapping", media.tone, default.tone, |tone| json!(tone.name()));
         }
         out
     }
@@ -165,7 +225,10 @@ impl Layer {
     fn fits_format_1(&self) -> bool {
         self.kind.in_format_1()
             && self.format_2_fields().is_empty()
-            && [self.transition_in, self.transition_out].iter().flatten().all(|edge| edge.easing.in_format_1())
+            && [self.transition_in, self.transition_out]
+                .iter()
+                .flatten()
+                .all(|edge| edge.delay == 0 && edge.easing.in_format_1())
             && self.keyframes.0.iter().all(|(property, frames)| {
                 property.in_format_1() && frames.iter().all(|keyframe| keyframe.easing.in_format_1())
             })
@@ -187,15 +250,7 @@ impl Layer {
             "rotation": f32_value(self.rotation),
             "opacity": f32_value(self.opacity),
             "scale": f32_value(self.scale),
-            "shadow": match self.shadow {
-                Some(shadow) => json!({
-                    "color": shadow.color.hex(),
-                    "x": f32_value(shadow.x),
-                    "y": f32_value(shadow.y),
-                    "blur": f32_value(shadow.blur),
-                }),
-                None => Value::Null,
-            },
+            "shadow": self.single_shadow().map_or(Value::Null, Shadow::value),
             "keyframes": keyframes_value(&self.keyframes),
             "transitionIn": self.transition_in.map_or(Value::Null, transition_value),
             "transitionOut": self.transition_out.map_or(Value::Null, transition_value),
@@ -302,7 +357,12 @@ fn color_keyframes_value(keyframes: &ColorKeyframes) -> Value {
 }
 
 fn transition_value(transition: Transition) -> Value {
-    json!({ "kind": transition.kind.name(), "duration": transition.duration, "easing": transition.easing.text() })
+    let mut value =
+        json!({ "kind": transition.kind.name(), "duration": transition.duration, "easing": transition.easing.text() });
+    if transition.delay > 0 {
+        value["delay"] = json!(transition.delay);
+    }
+    value
 }
 
 impl EditDocument {

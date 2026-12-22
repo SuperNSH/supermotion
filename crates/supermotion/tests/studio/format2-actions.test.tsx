@@ -83,7 +83,7 @@ test("grouping keeps every frame's picture, and ungrouping gives the layers back
 
 test("ungrouping a turned, flipped, moving group bakes what each child showed", () => {
   const start = stateOf(groups, { frame: 20 });
-  const plain = run(start, { type: "UPDATE_LAYER", id: "outer", patch: { filters: null, mask: null, shadow: null } });
+  const plain = run(start, { type: "UPDATE_LAYER", id: "outer", patch: { filters: null, mask: null, shadows: [] } });
   const inner = run(plain, { type: "SELECT_LAYER", id: "inner" }, { type: "UNGROUP_SELECTED" });
   expect(layerIn(inner, "leaf").parent).toBe("outer");
   const settled = (state: S.StudioState, frame: number): Picture[] => pictures(state, frame, ["label", "dot"]);

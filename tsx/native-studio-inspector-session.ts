@@ -2,7 +2,7 @@ import { computed, effect, keymap, signal, untracked, type Signal } from "nsh";
 
 import type { Gesture } from "./native-studio-number";
 import type { KeyframeState } from "./native-studio-buttons";
-import { FIELDS, NO_COLOR, colorOf, fieldsIn, type AnyField, type Field, type LayerEdit, type Rowed, type Traits } from "./native-studio-inspector-fields";
+import { FIELDS, NO_COLOR, colorOf, fieldsIn, hasCorners, type AnyField, type Field, type LayerEdit, type Rowed, type Traits } from "./native-studio-inspector-fields";
 import {
   clamp,
   isColorProp,
@@ -22,15 +22,15 @@ import {
   type StudioFill,
   type StudioLayer,
   type StudioLayerPatch,
+  type StudioPoint,
   type TrackProp,
 } from "./native-studio-state";
 import type { StudioStore } from "./native-studio-store";
 
 export type Takes = (traits: Traits) => boolean;
-export type AnchorPoint = { x: number; y: number };
 export type EditStep = Gesture & { run: (work: () => void) => void };
 export type StepKind = "drag" | "typing";
-export type LayerStyle = Pick<StudioLayerPatch, "opacity" | "blend" | "blur" | "backdropBlur" | "box" | "shadow" | "filters" | "padding" | "text" | "caption">;
+export type LayerStyle = Pick<StudioLayerPatch, "opacity" | "blend" | "blur" | "backdropBlur" | "box" | "shadows" | "filters" | "filterOrder" | "padding" | "text" | "caption">;
 export type CopiedAnimation = Pick<StudioLayer, "keyframes" | "colorKeyframes" | "transitionIn" | "transitionOut" | "textAnimation">;
 
 const traitsByLook = new Map<string, Traits>();
@@ -42,7 +42,8 @@ export function traitsOf(layer: StudioLayer): Traits {
   const fresh: Traits = {
     kind: layer.kind,
     shape: layer.shape,
-    shadow: layer.shadow !== null,
+    shadows: layer.shadows.length,
+    corners: hasCorners(layer),
     mask: layer.mask !== null,
     motionIn: (layer.textAnimation?.in ?? null) !== null,
     motionOut: (layer.textAnimation?.out ?? null) !== null,
@@ -73,7 +74,7 @@ function sameList<T>(a: readonly T[] | undefined, b: readonly T[]): a is readonl
 
 export class InspectorSession {
   readonly query: Signal<string> = signal("");
-  readonly anchor: Signal<AnchorPoint> = signal<AnchorPoint>({ x: 0, y: 0 });
+  readonly reference: Signal<StudioPoint> = signal<StudioPoint>({ x: 0, y: 0 });
   readonly ratioLocked = signal(false);
   readonly timecodes = signal(false);
   readonly alignTo = signal<StudioAlignTarget>("selection");

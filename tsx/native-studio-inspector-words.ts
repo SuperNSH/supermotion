@@ -1,4 +1,4 @@
-import type { BASE_EASINGS, StudioBlendMode, StudioEasingName, StudioFit, StudioFontStyle, StudioKind, StudioShape, StudioTextDecoration, StudioTextTransform, TransitionKind } from "./native-studio-state";
+import type { BASE_EASINGS, StudioBlendMode, StudioEasingName, StudioFit, StudioFontStyle, StudioKind, StudioShape, StudioTextDecoration, StudioTextTransform, StudioToneMapping, TransitionKind } from "./native-studio-state";
 import type { CueStyle, TextMotionKind, TextMotionUnit } from "./text-motion";
 
 export const BLEND_CAPTIONS: Record<StudioBlendMode, string> = {
@@ -7,6 +7,7 @@ export const BLEND_CAPTIONS: Record<StudioBlendMode, string> = {
   "plus-darker": "Plus darker", "plus-lighter": "Plus lighter",
 };
 export const FIT_CAPTIONS: Record<StudioFit, string> = { fill: "Fill (stretch)", cover: "Cover (crop)", contain: "Contain (letterbox)", none: "None (natural size)", "scale-down": "Scale down" };
+export const TONE_CAPTIONS: Record<StudioToneMapping, string> = { auto: "HDR to SDR", none: "As recorded" };
 export const STYLE_CAPTIONS: Record<StudioFontStyle, string> = { normal: "Normal", italic: "Italic" };
 export const TRANSFORM_CAPTIONS: Record<StudioTextTransform, string> = { none: "None", uppercase: "UPPERCASE", lowercase: "lowercase", capitalize: "Capitalize" };
 export const DECORATION_CAPTIONS: Record<StudioTextDecoration, string> = { none: "None", underline: "Underline", "line-through": "Line through" };

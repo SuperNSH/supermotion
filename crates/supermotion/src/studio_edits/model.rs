@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use nsh_core::{BlendMode, TextAlign, TextDecoration, TextTransform};
-use nsh_scene::display::{ImageFit, Rgba};
+use nsh_scene::display::{ImageFit, Radii, Rgba};
 use serde_json::{Map, Value};
 
 use super::easing::Easing;
@@ -14,6 +14,10 @@ pub(super) const DEFAULT_ACTIVE_COLOR: Color = Color(0xffd54aff);
 pub(super) const DEFAULT_LINE_WIDTH: f32 = 4.0;
 pub(super) const DEFAULT_LINE_COLOR: Color = Color(0xffffffff);
 pub(super) const INVERTED_MASK_REACH: u32 = 256;
+pub(super) const CORNERS: [&str; 4] = ["topLeft", "topRight", "bottomRight", "bottomLeft"];
+pub(super) const MAX_RADIUS: f32 = 400.0;
+pub(super) const MIN_FRAMING_ZOOM: f32 = 0.1;
+pub(super) const MAX_FRAMING_ZOOM: f32 = 20.0;
 
 macro_rules! named {
     ($($type:ident { $($variant:ident = $name:literal),+ $(,)? })+) => {$(
@@ -115,7 +119,24 @@ named! {
         Contrast = "contrast",
         Saturate = "saturate",
         Hue = "hue",
+        RadiusTopLeft = "radiusTopLeft",
+        RadiusTopRight = "radiusTopRight",
+        RadiusBottomRight = "radiusBottomRight",
+        RadiusBottomLeft = "radiusBottomLeft",
+        FramingX = "framingX",
+        FramingY = "framingY",
+        FramingZoom = "framingZoom",
     }
+    FilterName {
+        Brightness = "brightness",
+        Contrast = "contrast",
+        Saturate = "saturate",
+        Hue = "hue",
+        Grayscale = "grayscale",
+        Sepia = "sepia",
+        Invert = "invert",
+    }
+    Tone { Auto = "auto", None = "none" }
     ColorProperty { Fill = "fill", Stroke = "stroke", Color = "color" }
 }
 
@@ -211,6 +232,9 @@ impl Decoration {
 }
 
 impl Property {
+    pub(super) const CORNERS: [Self; 4] =
+        [Self::RadiusTopLeft, Self::RadiusTopRight, Self::RadiusBottomRight, Self::RadiusBottomLeft];
+
     pub(super) fn in_format_1(self) -> bool {
         matches!(self, Self::X | Self::Y | Self::Scale | Self::Rotation | Self::Opacity)
     }
@@ -218,7 +242,12 @@ impl Property {
     pub(super) fn is_on(self, kind: Kind, shape: Option<Shape>) -> bool {
         match self {
             Self::X | Self::Y | Self::Scale | Self::Rotation | Self::Opacity => true,
-            Self::Radius => kind.rounds_box() || shape == Some(Shape::Rect),
+            Self::Radius
+            | Self::RadiusTopLeft
+            | Self::RadiusTopRight
+            | Self::RadiusBottomRight
+            | Self::RadiusBottomLeft => kind.rounds_box() || shape == Some(Shape::Rect),
+            Self::FramingX | Self::FramingY | Self::FramingZoom => kind.fits_media(),
             Self::StrokeWidth => kind.has_box() || kind.styles_text(),
             Self::FontSize | Self::LetterSpacing => kind.styles_text(),
             Self::Volume => kind.plays(),
@@ -238,11 +267,16 @@ impl Property {
         match self {
             Self::X | Self::Y | Self::Rotation => (f32::MIN, f32::MAX),
             Self::Scale => (0.01, 100.0),
-            Self::Opacity => (0.0, 1.0),
+            Self::Opacity | Self::FramingX | Self::FramingY => (0.0, 1.0),
+            Self::FramingZoom => (MIN_FRAMING_ZOOM, MAX_FRAMING_ZOOM),
             Self::Width | Self::Height => (0.0, f32::MAX),
             Self::ScaleX | Self::ScaleY => (-100.0, 100.0),
             Self::Blur => (0.0, 100.0),
-            Self::Radius => (0.0, 400.0),
+            Self::Radius
+            | Self::RadiusTopLeft
+            | Self::RadiusTopRight
+            | Self::RadiusBottomRight
+            | Self::RadiusBottomLeft => (0.0, MAX_RADIUS),
             Self::StrokeWidth => (0.0, if kind.has_box() { 200.0 } else { 100.0 }),
             Self::FontSize => (1.0, 2000.0),
             Self::LetterSpacing => (-20.0, 40.0),
@@ -372,6 +406,7 @@ impl<P: Copy + Ord, K> Tracks<P, K> {
 pub struct Transition {
     pub kind: TransitionKind,
     pub duration: u32,
+    pub delay: u32,
     pub easing: Easing,
 }
 
@@ -381,6 +416,54 @@ pub struct Shadow {
     pub x: f32,
     pub y: f32,
     pub blur: f32,
+    pub inset: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Point {
+    pub x: f32,
+    pub y: f32,
+}
+
+impl Point {
+    pub const CENTER: Self = Self { x: 0.5, y: 0.5 };
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Framing {
+    pub at: Point,
+    pub zoom: f32,
+}
+
+impl Default for Framing {
+    fn default() -> Self {
+        Self { at: Point::CENTER, zoom: 1.0 }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FilterOrder(pub(super) [FilterName; 7]);
+
+impl Default for FilterOrder {
+    fn default() -> Self {
+        Self([
+            FilterName::Brightness,
+            FilterName::Contrast,
+            FilterName::Saturate,
+            FilterName::Hue,
+            FilterName::Grayscale,
+            FilterName::Sepia,
+            FilterName::Invert,
+        ])
+    }
+}
+
+impl FilterOrder {
+    pub(super) fn starting_with(first: &[FilterName]) -> Self {
+        let mut order = Self::default();
+        order.0.sort_by_key(|name| first.iter().position(|named| named == name).unwrap_or(first.len()));
+        order
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -392,6 +475,20 @@ pub struct Filters {
     pub grayscale: f32,
     pub sepia: f32,
     pub invert: f32,
+}
+
+impl Filters {
+    pub(super) fn of(&self, name: FilterName) -> f32 {
+        match name {
+            FilterName::Brightness => self.brightness,
+            FilterName::Contrast => self.contrast,
+            FilterName::Saturate => self.saturate,
+            FilterName::Hue => self.hue,
+            FilterName::Grayscale => self.grayscale,
+            FilterName::Sepia => self.sepia,
+            FilterName::Invert => self.invert,
+        }
+    }
 }
 
 impl Default for Filters {
@@ -459,6 +556,7 @@ pub struct BoxStyle {
     pub stroke: Option<Color>,
     pub stroke_width: f32,
     pub radius: Option<f32>,
+    pub corners: [Option<f32>; 4],
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -471,11 +569,34 @@ pub struct Media {
     pub fade_in: u32,
     pub fade_out: u32,
     pub pan: f32,
+    pub lowpass: Option<f32>,
+    pub highpass: Option<f32>,
+    pub reverse: bool,
+    pub tone: Tone,
 }
 
 impl Default for Media {
     fn default() -> Self {
-        Self { trim: 0.0, rate: 1.0, looped: false, volume: 1.0, muted: false, fade_in: 0, fade_out: 0, pan: 0.0 }
+        Self {
+            trim: 0.0,
+            rate: 1.0,
+            looped: false,
+            volume: 1.0,
+            muted: false,
+            fade_in: 0,
+            fade_out: 0,
+            pan: 0.0,
+            lowpass: None,
+            highpass: None,
+            reverse: false,
+            tone: Tone::Auto,
+        }
+    }
+}
+
+impl Media {
+    pub(super) fn is_silent(&self) -> bool {
+        self.muted || self.reverse
     }
 }
 
@@ -528,13 +649,16 @@ pub struct Layer {
     pub scale: f32,
     pub scale_x: f32,
     pub scale_y: f32,
+    pub anchor: Point,
     pub blend: BlendMode,
     pub blur: f32,
     pub backdrop_blur: f32,
     pub filters: Filters,
+    pub filter_order: FilterOrder,
     pub mask: Option<Mask>,
     pub src: Option<String>,
     pub fit: Fit,
+    pub framing: Framing,
     pub star_points: u32,
     pub star_inner: f32,
     pub head_length: f32,
@@ -543,7 +667,7 @@ pub struct Layer {
     pub box_style: Option<BoxStyle>,
     pub shape: Option<Shape>,
     pub padding: Option<f32>,
-    pub shadow: Option<Shadow>,
+    pub shadows: Vec<Shadow>,
     pub media: Option<Media>,
     pub captions: Option<Captions>,
     pub keyframes: Keyframes,
@@ -602,6 +726,7 @@ impl Layer {
                 Kind::Video => 0.0,
                 _ => 12.0,
             }),
+            corners: [None; 4],
         });
         let (name, width, height) = match kind {
             Kind::Text => ("Text", 320.0, 80.0),
@@ -632,13 +757,16 @@ impl Layer {
             scale: 1.0,
             scale_x: 1.0,
             scale_y: 1.0,
+            anchor: Point::CENTER,
             blend: BlendMode::Normal,
             blur: 0.0,
             backdrop_blur: 0.0,
             filters: Filters::default(),
+            filter_order: FilterOrder::default(),
             mask: None,
             src: None,
             fit: Fit::Fill,
+            framing: Framing::default(),
             star_points: DEFAULT_STAR_POINTS,
             star_inner: DEFAULT_STAR_INNER,
             head_length: DEFAULT_HEAD_LENGTH,
@@ -647,7 +775,7 @@ impl Layer {
             box_style,
             shape: (kind == Kind::Shape).then_some(Shape::Rect),
             padding: (kind == Kind::Badge).then_some(16.0),
-            shadow: None,
+            shadows: Vec::new(),
             media: kind.plays().then(Media::default),
             captions: (kind == Kind::Caption).then(|| Captions {
                 cues: Arc::default(),
@@ -661,11 +789,28 @@ impl Layer {
         }
     }
 
-    pub fn radius(&self, width: f32, height: f32) -> f32 {
-        self.box_style
-            .as_ref()
-            .and_then(|style| style.radius)
-            .map_or(0.0, |radius| radius.min(width / 2.0).min(height / 2.0))
+    pub(super) fn rounds(&self) -> bool {
+        self.kind.rounds_box() || self.shape == Some(Shape::Rect)
+    }
+
+    pub(super) fn casts_as_a_whole(&self) -> bool {
+        !self.shadows.is_empty() && (self.kind == Kind::Group || (!self.rounds() && self.shadows.len() > 1))
+    }
+
+    pub(super) fn own_shadow(&self) -> Option<Shadow> {
+        self.shadows.first().copied().filter(|_| !self.rounds() && !self.casts_as_a_whole())
+    }
+
+    pub(super) fn radii(&self, (width, height): (f32, f32), pr: f32, device_inset: f32) -> Radii {
+        let Some(style) = &self.box_style else { return Radii::default() };
+        let radius = style.radius.unwrap_or(0.0);
+        if style.corners.iter().all(Option::is_none) {
+            return Radii::uniform((radius.min(width / 2.0).min(height / 2.0) * pr - device_inset).max(0.0));
+        }
+        let [top_left, top_right, bottom_right, bottom_left] =
+            style.corners.map(|corner| (corner.unwrap_or(radius) * pr - device_inset).max(0.0));
+        Radii { top_left, top_right, bottom_right, bottom_left, continuous: false }
+            .fitted(width * pr - 2.0 * device_inset, height * pr - 2.0 * device_inset)
     }
 
     pub(super) fn line(&self) -> (Color, f32) {

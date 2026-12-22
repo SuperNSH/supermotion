@@ -22,6 +22,12 @@ export const MAX_SHADOW_BLUR = 200;
 export const MAX_STROKE_WIDTH = 200;
 export const MAX_PADDING = 400;
 export const MAX_RADIUS = 400;
+export const MAX_SHADOWS = 8;
+export const MAX_ANCHOR = 10;
+export const MIN_FRAMING_ZOOM = 0.1;
+export const MAX_FRAMING_ZOOM = 20;
+export const MIN_CUTOFF = 20;
+export const MAX_CUTOFF = 20_000;
 export const MAX_TEXT_LENGTH = 4000;
 export const MAX_FONT_FAMILY_LENGTH = 40;
 export const MAX_FONT_SIZE = 2000;
@@ -83,19 +89,33 @@ export const EASING_NAMES = [...BASE_EASINGS, "hold", "bounceOut", "elasticOut"]
 export const TRANSITION_KINDS: readonly TransitionKind[] = ["fade", "slideUp", "slideDown", "slideLeft", "slideRight", "scalePop", "blur", "wipe", "circleIris"];
 export const BASE_KEYFRAME_PROPS = ["x", "y", "scale", "rotation", "opacity"] as const;
 export const FILTER_KEYFRAME_PROPS = ["brightness", "contrast", "saturate", "hue"] as const;
-export const KEYFRAME_PROPS = [...BASE_KEYFRAME_PROPS, "width", "height", "scaleX", "scaleY", "blur", "radius", "strokeWidth", "fontSize", "letterSpacing", "volume", ...FILTER_KEYFRAME_PROPS] as const;
+export const FILTER_NAMES = [...FILTER_KEYFRAME_PROPS, "grayscale", "sepia", "invert"] as const;
+export const CORNER_NAMES = ["topLeft", "topRight", "bottomRight", "bottomLeft"] as const;
+export const CORNER_KEYFRAME_PROPS = ["radiusTopLeft", "radiusTopRight", "radiusBottomRight", "radiusBottomLeft"] as const;
+export const FRAMING_KEYFRAME_PROPS = ["framingX", "framingY", "framingZoom"] as const;
+export const TONE_MAPPINGS = ["auto", "none"] as const;
+export const KEYFRAME_PROPS = [...BASE_KEYFRAME_PROPS, "width", "height", "scaleX", "scaleY", "blur", "radius", "strokeWidth", "fontSize", "letterSpacing", "volume", ...FILTER_KEYFRAME_PROPS, ...CORNER_KEYFRAME_PROPS, ...FRAMING_KEYFRAME_PROPS] as const;
 export const COLOR_PROPS = ["fill", "stroke", "color"] as const;
 export const EMPTY_DOCUMENT: StudioDocument = { layers: [], markers: [] };
 export const DEFAULT_FILTERS: StudioFilters = { brightness: 1, contrast: 1, saturate: 1, hue: 0, grayscale: 0, sepia: 0, invert: 0 };
 export const DEFAULT_MASK: StudioMask = { shape: "rect", x: 0, y: 0, width: 1, height: 1, radius: 0, feather: 0, invert: false };
-export const DEFAULT_MEDIA: StudioMedia = { trim: 0, rate: 1, loop: false, volume: 1, muted: false, fadeIn: 0, fadeOut: 0, pan: 0 };
+export const DEFAULT_MEDIA: StudioMedia = { trim: 0, rate: 1, loop: false, volume: 1, muted: false, fadeIn: 0, fadeOut: 0, pan: 0, lowpass: null, highpass: null, reverse: false, toneMapping: "auto" };
+export const CENTRE: StudioPoint = { x: 0.5, y: 0.5 };
+export const DEFAULT_FRAMING: StudioFraming = { x: 0.5, y: 0.5, zoom: 1 };
 export const DEFAULT_MOTION: StudioTextMotion = { kind: "rise", unit: "word", duration: 12, stagger: 2, easing: "easeOut" };
 
 export type StudioTool = "select" | "text" | "shape" | "badge" | "hand" | "razor" | "slip";
 export type StudioShape = "rect" | "ellipse" | "triangle" | "star" | "line" | "arrow";
 export type StudioAlign = "left" | "center" | "right";
 export type TransitionKind = "fade" | "slideUp" | "slideDown" | "slideLeft" | "slideRight" | "scalePop" | "blur" | "wipe" | "circleIris";
-export type StudioShadow = { color: string; x: number; y: number; blur: number };
+export type StudioShadow = { color: string; x: number; y: number; blur: number; inset: boolean };
+export type StudioPoint = { x: number; y: number };
+export type StudioFraming = StudioPoint & { zoom: number };
+export type FilterName = (typeof FILTER_NAMES)[number];
+export type CornerName = (typeof CORNER_NAMES)[number];
+export type StudioCorners = Partial<Record<CornerName, number>>;
+export type CornerRadii = [topLeft: number, topRight: number, bottomRight: number, bottomLeft: number];
+export type StudioToneMapping = (typeof TONE_MAPPINGS)[number];
 export type StudioBlendMode = (typeof BLEND_MODES)[number];
 export type StudioFit = (typeof FITS)[number];
 export type StudioFontStyle = (typeof FONT_STYLES)[number];
@@ -113,14 +133,14 @@ export type Keyframe = { frame: number; value: number; easing: StudioEasing };
 export type ColorKeyframe = { frame: number; value: string; easing: StudioEasing };
 export type StudioKeyframes = Partial<Record<KeyframeProp, Keyframe[]>>;
 export type StudioColorKeyframes = Partial<Record<ColorProp, ColorKeyframe[]>>;
-export type StudioTransition = { kind: TransitionKind; duration: number; easing: StudioEasing };
+export type StudioTransition = { kind: TransitionKind; duration: number; easing: StudioEasing; delay: number };
 export type StudioLabel = (typeof LABEL_COLORS)[number];
-export type StudioFilters = { brightness: number; contrast: number; saturate: number; hue: number; grayscale: number; sepia: number; invert: number };
+export type StudioFilters = Record<FilterName, number>;
 export type StudioMask = { shape: (typeof MASK_SHAPES)[number]; x: number; y: number; width: number; height: number; radius: number; feather: number; invert: boolean };
 export type StudioVerticalAlign = (typeof VERTICAL_ALIGNS)[number];
 export type StudioTextMotion = TextMotion<StudioEasing>;
 export type StudioTextAnimation = { in: StudioTextMotion | null; out: StudioTextMotion | null };
-export type StudioMedia = { trim: number; rate: number; loop: boolean; volume: number; muted: boolean; fadeIn: number; fadeOut: number; pan: number };
+export type StudioMedia = { trim: number; rate: number; loop: boolean; volume: number; muted: boolean; fadeIn: number; fadeOut: number; pan: number; lowpass: number | null; highpass: number | null; reverse: boolean; toneMapping: StudioToneMapping };
 export type StudioCaption = { cues: Cue[]; style: CueStyle; activeColor: string };
 export type StudioTextStyle = {
   text: string;
@@ -139,7 +159,7 @@ export type StudioTextStyle = {
   strokeWidth: number;
   verticalAlign: StudioVerticalAlign;
 };
-export type StudioBoxStyle = { fill: StudioFill; stroke: string | null; strokeWidth: number; radius: number | null };
+export type StudioBoxStyle = { fill: StudioFill; stroke: string | null; strokeWidth: number; radius: number | null; corners: StudioCorners | null };
 export type StudioLayer = {
   id: string;
   kind: StudioKind;
@@ -170,7 +190,9 @@ export type StudioLayer = {
   box: StudioBoxStyle | null;
   shape: StudioShape | null;
   padding: number | null;
-  shadow: StudioShadow | null;
+  anchor: StudioPoint;
+  framing: StudioFraming;
+  shadows: StudioShadow[];
   keyframes: StudioKeyframes;
   colorKeyframes: StudioColorKeyframes;
   transitionIn: StudioTransition | null;
@@ -178,6 +200,7 @@ export type StudioLayer = {
   parent: string | null;
   label: StudioLabel | null;
   filters: StudioFilters | null;
+  filterOrder: readonly FilterName[];
   mask: StudioMask | null;
   textAnimation: StudioTextAnimation | null;
   media: StudioMedia | null;
@@ -210,13 +233,16 @@ export type StudioLayerPatch = {
   box?: Partial<StudioBoxStyle>;
   shape?: StudioShape;
   padding?: number;
-  shadow?: StudioShadow | null;
+  anchor?: Partial<StudioPoint>;
+  framing?: Partial<StudioFraming>;
+  shadows?: StudioShadow[];
   keyframes?: StudioKeyframes;
   colorKeyframes?: StudioColorKeyframes;
   transitionIn?: StudioTransition | null;
   transitionOut?: StudioTransition | null;
   label?: StudioLabel | null;
   filters?: Partial<StudioFilters> | null;
+  filterOrder?: readonly FilterName[];
   mask?: Partial<StudioMask> | null;
   textAnimation?: { in?: Partial<StudioTextMotion> | null; out?: Partial<StudioTextMotion> | null } | null;
   media?: Partial<StudioMedia>;
@@ -469,6 +495,58 @@ export function rounds(layer: Pick<StudioLayer, "kind" | "shape">): boolean {
   return layer.kind === "badge" || layer.kind === "image" || layer.kind === "video" || layer.shape === "rect";
 }
 
+export function takesFraming(kind: StudioKind): boolean {
+  return kind === "image" || kind === "video";
+}
+
+export function takesShadow(layer: Pick<StudioLayer, "kind" | "shape">, shadow: StudioShadow): boolean {
+  return !shadow.inset || rounds(layer);
+}
+
+export function castsAsAWhole(layer: Pick<StudioLayer, "kind" | "shape" | "shadows">): boolean {
+  return layer.shadows.length > 0 && (layer.kind === "group" || (!rounds(layer) && layer.shadows.length > 1));
+}
+
+export function ownShadow(layer: Pick<StudioLayer, "kind" | "shape" | "shadows">): StudioShadow | null {
+  return rounds(layer) || castsAsAWhole(layer) ? null : (layer.shadows[0] ?? null);
+}
+
+export function isCentre(anchor: StudioPoint): boolean {
+  return anchor.x === CENTRE.x && anchor.y === CENTRE.y;
+}
+
+export function orderedFilters(first: readonly FilterName[]): readonly FilterName[] {
+  const order = [...first, ...FILTER_NAMES.filter((name) => !first.includes(name))];
+  return order.every((name, index) => name === FILTER_NAMES[index]) ? FILTER_NAMES : order;
+}
+
+export function namedCorners(corners: StudioCorners): StudioCorners | null {
+  const named = CORNER_NAMES.filter((name) => corners[name] !== undefined);
+  return named.length === 0 ? null : Object.fromEntries(named.map((name) => [name, corners[name]]));
+}
+
+export function cornerOf(prop: (typeof CORNER_KEYFRAME_PROPS)[number]): CornerName {
+  return CORNER_NAMES[CORNER_KEYFRAME_PROPS.indexOf(prop)];
+}
+
+export function fittedRadii(radii: CornerRadii, width: number, height: number): CornerRadii {
+  const [topLeft, topRight, bottomRight, bottomLeft] = radii;
+  const sides = [[topLeft + topRight, width], [topRight + bottomRight, height], [bottomRight + bottomLeft, width], [bottomLeft + topLeft, height]];
+  const factor = Math.min(1, ...sides.map(([sum, side]) => (sum > side ? Math.max(0, side) / sum : 1)));
+  return factor === 1 ? radii : (radii.map((radius) => radius * factor) as CornerRadii);
+}
+
+export function cornerRadii(box: Pick<StudioBoxStyle, "radius" | "corners"> | null, width: number, height: number, inset = 0): CornerRadii {
+  const radius = box?.radius ?? 0;
+  const corners = box?.corners ?? null;
+  if (corners === null) {
+    const all = Math.max(0, Math.min(radius, width / 2, height / 2) - inset);
+    return [all, all, all, all];
+  }
+  const inner = CORNER_NAMES.map((name) => Math.max(0, (corners[name] ?? radius) - inset)) as CornerRadii;
+  return fittedRadii(inner, width - 2 * inset, height - 2 * inset);
+}
+
 export function isVisual(kind: StudioKind): boolean {
   return kind !== "audio";
 }
@@ -493,7 +571,15 @@ export function takesKeyframes(kind: StudioKind, prop: KeyframeProp): boolean {
     case "letterSpacing":
       return takesText(kind);
     case "radius":
+    case "radiusTopLeft":
+    case "radiusTopRight":
+    case "radiusBottomRight":
+    case "radiusBottomLeft":
       return takesBox(kind);
+    case "framingX":
+    case "framingY":
+    case "framingZoom":
+      return takesFraming(kind);
     case "strokeWidth":
       return takesBox(kind) || takesText(kind);
     default:
@@ -526,7 +612,16 @@ export function keyframeRange(kind: StudioKind, prop: KeyframeProp): [min: numbe
     case "blur":
       return [0, MAX_BLUR];
     case "radius":
+    case "radiusTopLeft":
+    case "radiusTopRight":
+    case "radiusBottomRight":
+    case "radiusBottomLeft":
       return [0, MAX_RADIUS];
+    case "framingX":
+    case "framingY":
+      return [0, 1];
+    case "framingZoom":
+      return [MIN_FRAMING_ZOOM, MAX_FRAMING_ZOOM];
     case "strokeWidth":
       return [0, takesBox(kind) ? MAX_STROKE_WIDTH : MAX_TEXT_STROKE];
     case "fontSize":
@@ -552,6 +647,17 @@ export function baseValue(layer: StudioLayer, prop: KeyframeProp): number {
   switch (prop) {
     case "radius":
       return layer.box?.radius ?? 0;
+    case "radiusTopLeft":
+    case "radiusTopRight":
+    case "radiusBottomRight":
+    case "radiusBottomLeft":
+      return layer.box?.corners?.[cornerOf(prop)] ?? layer.box?.radius ?? 0;
+    case "framingX":
+      return layer.framing.x;
+    case "framingY":
+      return layer.framing.y;
+    case "framingZoom":
+      return layer.framing.zoom;
     case "strokeWidth":
       return layer.box?.strokeWidth ?? layer.text?.strokeWidth ?? 0;
     case "fontSize":
@@ -569,9 +675,25 @@ export function baseValue(layer: StudioLayer, prop: KeyframeProp): number {
   }
 }
 
+export function isCornerProp(prop: KeyframeProp): prop is (typeof CORNER_KEYFRAME_PROPS)[number] {
+  return (CORNER_KEYFRAME_PROPS as readonly KeyframeProp[]).includes(prop);
+}
+
+function withCorner(layer: StudioLayer, corner: CornerName, value: number): StudioLayer {
+  if (layer.box === null || !rounds(layer) || Object.is(layer.box.corners?.[corner], value)) return layer;
+  return { ...layer, box: { ...layer.box, corners: namedCorners({ ...layer.box.corners, [corner]: value }) } };
+}
+
 export function withBaseValue(layer: StudioLayer, prop: KeyframeProp, value: number): StudioLayer {
+  if (isCornerProp(prop)) return withCorner(layer, cornerOf(prop), value);
   if (Object.is(baseValue(layer, prop), value)) return layer;
   switch (prop) {
+    case "framingX":
+      return { ...layer, framing: { ...layer.framing, x: value } };
+    case "framingY":
+      return { ...layer, framing: { ...layer.framing, y: value } };
+    case "framingZoom":
+      return { ...layer, framing: { ...layer.framing, zoom: value } };
     case "radius":
       return layer.box === null || !rounds(layer) ? layer : { ...layer, box: { ...layer.box, radius: value } };
     case "strokeWidth":
@@ -648,7 +770,7 @@ function defaultText(kind: "text" | "badge" | "caption"): StudioTextStyle {
 
 function defaultBox(kind: StudioKind): StudioBoxStyle {
   const fill = kind === "badge" ? "#ffffff" : kind === "shape" ? "#86aaff" : null;
-  return { fill, stroke: null, strokeWidth: 0, radius: kind === "badge" ? 8 : kind === "video" ? 0 : 12 };
+  return { fill, stroke: null, strokeWidth: 0, radius: kind === "badge" ? 8 : kind === "video" ? 0 : 12, corners: null };
 }
 
 export function defaultLayer(kind: StudioKind, shape: StudioShape, fps: number): StudioLayer {
@@ -683,7 +805,9 @@ export function defaultLayer(kind: StudioKind, shape: StudioShape, fps: number):
     box: takesBox(kind) ? defaultBox(kind) : null,
     shape: kind === "shape" ? shape : null,
     padding: kind === "badge" ? 16 : null,
-    shadow: null,
+    anchor: CENTRE,
+    framing: DEFAULT_FRAMING,
+    shadows: [],
     keyframes: {},
     colorKeyframes: {},
     transitionIn: null,
@@ -691,6 +815,7 @@ export function defaultLayer(kind: StudioKind, shape: StudioShape, fps: number):
     parent: null,
     label: null,
     filters: null,
+    filterOrder: FILTER_NAMES,
     mask: null,
     textAnimation: null,
     media: takesMedia(kind) ? DEFAULT_MEDIA : null,

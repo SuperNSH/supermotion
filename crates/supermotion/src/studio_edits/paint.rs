@@ -2,11 +2,13 @@ use std::{collections::BTreeMap, sync::Arc};
 
 use nsh_core::canvas::{CanvasOp, Drawing, FillRule, LineCap, LineJoin, Num, Paint as Ink, PathOp};
 use nsh_core::{BlendMode, Filter, Matrix as CoreMatrix, TransformKind};
+use nsh_media::ToneMapping;
 use nsh_render::SkiaTextEngine;
 use nsh_scene::display::GradientStop as SceneStop;
 use nsh_scene::display::{
-    AxisPosition, BorderStroke, CanvasItem, ClipSegment, ClipShape, DisplayItem, DisplayList, ImageItem, LayerBlend,
-    LayerFilter, LinearGradient, Matrix, Paint, Point, Radii, Rect, Rgba, Shadow as ShadowItem, Size as DSize,
+    AxisOffset, AxisPosition, BorderStroke, CanvasItem, ClipSegment, ClipShape, DisplayItem, DisplayList, ImageItem,
+    LayerBlend, LayerFilter, LinearGradient, Matrix, Paint, Point as ScenePoint, Radii, Rect, Rgba,
+    Shadow as ShadowItem, Size as DSize,
 };
 
 use super::{
@@ -159,10 +161,7 @@ impl Overlay<'_> {
         if layer.backdrop_blur > 0.0 {
             // why: nsh-render paints BackdropFilter as a save_layer, so the group needs both restores or its Save leaks.
             list.push(DisplayItem::Save);
-            list.push(DisplayItem::ClipRRect {
-                rect,
-                radii: Radii::uniform(layer.radius(placed.width, placed.height) * pr),
-            });
+            list.push(DisplayItem::ClipRRect { rect, radii: layer.radii((placed.width, placed.height), pr, 0.0) });
             list.push(DisplayItem::BackdropFilter {
                 filters: vec![LayerFilter::Blur { sigma: layer.backdrop_blur * pr }],
                 alpha: placed.opacity,
@@ -218,8 +217,10 @@ impl Overlay<'_> {
                 let src = layer.src.as_deref().expect("a video source");
                 let media = layer.media.as_ref().expect("a video's media");
                 let Some(fps) = self.view.video_fps else { return Ok(()) };
-                let seconds = source_seconds(media, local, fps, self.cache.file_seconds.get(src).copied());
-                let key = carrier_key((seconds * 1e6).round() as u64, &format!("asset:/{src}"));
+                let seconds =
+                    source_seconds(media, (local, layer.duration), fps, self.cache.file_seconds.get(src).copied());
+                let tone = if media.tone == Tone::None { ToneMapping::None } else { ToneMapping::Auto };
+                let key = carrier_key((seconds * 1e6).round() as u64, tone, &format!("asset:/{src}"));
                 paint_picture(list, layer, &rect, pr, Picture { key: key.into(), data: None, natural_size: None });
             }
             Kind::Group => {
@@ -254,7 +255,7 @@ impl Overlay<'_> {
             rect,
             wrap: wrap_width(&rect, style.max_width, pr),
             pr,
-            shadow: layer.shadow.filter(|_| layer.kind != Kind::Badge),
+            shadow: layer.own_shadow(),
         };
         let Some(captions) = &layer.captions else {
             return self.cache.texts.paint_text(list, &job, self.engine);
@@ -294,11 +295,11 @@ impl View {
 
 fn layer_filters(layer: &Layer, placed: &Placed, pr: f32) -> Vec<LayerFilter> {
     let mut filters = Vec::new();
-    if layer.kind == Kind::Group {
-        filters.extend(layer.shadow.map(|shadow| drop_shadow(shadow, pr)));
+    if layer.casts_as_a_whole() {
+        filters.extend(layer.shadows.iter().map(|shadow| drop_shadow(*shadow, pr)));
     }
     if layer.filters != Filters::default() {
-        let colors = css_filters(layer.filters);
+        let colors = css_filters(layer.filters, layer.filter_order);
         filters.extend(colors.iter().filter_map(Filter::color_matrix).map(LayerFilter::ColorMatrix));
     }
     if placed.blur > 0.0 {
@@ -307,20 +308,23 @@ fn layer_filters(layer: &Layer, placed: &Placed, pr: f32) -> Vec<LayerFilter> {
     filters
 }
 
-fn css_filters(filters: Filters) -> Vec<Filter> {
-    let default = Filters::default();
-    [
-        (filters.brightness != default.brightness).then_some(Filter::Brightness(filters.brightness)),
-        (filters.contrast != default.contrast).then_some(Filter::Contrast(filters.contrast)),
-        (filters.saturate != default.saturate).then_some(Filter::Saturate(filters.saturate)),
-        (filters.hue != default.hue).then_some(Filter::HueRotate(nsh_core::geometry::deg(filters.hue))),
-        (filters.grayscale != default.grayscale).then_some(Filter::Grayscale(filters.grayscale)),
-        (filters.sepia != default.sepia).then_some(Filter::Sepia(filters.sepia)),
-        (filters.invert != default.invert).then_some(Filter::Invert(filters.invert)),
-    ]
-    .into_iter()
-    .flatten()
-    .collect()
+fn css_filters(filters: Filters, order: FilterOrder) -> Vec<Filter> {
+    let resting = Filters::default();
+    let changed = order.0.into_iter().filter(|name| filters.of(*name) != resting.of(*name));
+    changed
+        .map(|name| {
+            let amount = filters.of(name);
+            match name {
+                FilterName::Brightness => Filter::Brightness(amount),
+                FilterName::Contrast => Filter::Contrast(amount),
+                FilterName::Saturate => Filter::Saturate(amount),
+                FilterName::Hue => Filter::HueRotate(nsh_core::geometry::deg(amount)),
+                FilterName::Grayscale => Filter::Grayscale(amount),
+                FilterName::Sepia => Filter::Sepia(amount),
+                FilterName::Invert => Filter::Invert(amount),
+            }
+        })
+        .collect()
 }
 
 fn paint_mask(list: &mut DisplayList, mask: Mask, rect: Rect, pr: f32) {
@@ -356,7 +360,7 @@ fn paint_mask(list: &mut DisplayList, mask: Mask, rect: Rect, pr: f32) {
 
 fn rounded(area: Rect, radius_x: f32, radius_y: f32) -> Vec<ClipSegment> {
     let (left, top, right, bottom) = (area.x, area.y, area.x + area.width, area.y + area.height);
-    let point = Point::new;
+    let point = ScenePoint::new;
     if radius_x <= 0.0 || radius_y <= 0.0 {
         return vec![
             ClipSegment::Move(point(left, top)),
@@ -396,8 +400,9 @@ fn translation(x: f32, y: f32) -> CoreMatrix {
     matrix
 }
 
-fn transform(placed: &Placed, pr: f32) -> Matrix {
-    let (cx, cy) = (placed.left + placed.width / 2.0, placed.top + placed.height / 2.0);
+pub(super) fn transform(placed: &Placed, pr: f32) -> Matrix {
+    let cx = placed.left + placed.width * placed.anchor.x;
+    let cy = placed.top + placed.height * placed.anchor.y;
     let mut matrix = translation(-cx, -cy);
     if placed.scale_x != 1.0 || placed.scale_y != 1.0 {
         let mut stretch = CoreMatrix::IDENTITY;
@@ -421,7 +426,7 @@ fn transform(placed: &Placed, pr: f32) -> Matrix {
 fn circle(rect: Rect, radius: f32) -> ClipShape {
     let (cx, cy) = (rect.x + rect.width / 2.0, rect.y + rect.height / 2.0);
     let k = CIRCLE_K * radius;
-    let point = |x: f32, y: f32| Point::new(x, y);
+    let point = |x: f32, y: f32| ScenePoint::new(x, y);
     ClipShape {
         segments: vec![
             ClipSegment::Move(point(cx + radius, cy)),
@@ -443,16 +448,16 @@ fn linear_paint(gradient: &Gradient, rect: Rect) -> Paint {
     let (cx, cy) = (rect.x + rect.width / 2.0, rect.y + rect.height / 2.0);
     let (dx, dy) = (sin, -cos);
     Paint::Linear(LinearGradient {
-        start: Point::new(cx - dx * length / 2.0, cy - dy * length / 2.0),
-        end: Point::new(cx + dx * length / 2.0, cy + dy * length / 2.0),
+        start: ScenePoint::new(cx - dx * length / 2.0, cy - dy * length / 2.0),
+        end: ScenePoint::new(cx + dx * length / 2.0, cy + dy * length / 2.0),
         stops: gradient.stops.iter().map(|stop| SceneStop::new(stop.at, stop.color.rgba())).collect(),
         repeat: None,
     })
 }
 
-fn box_shadow(layer: &Layer, rect: Rect, radii: Radii, pr: f32) -> Option<DisplayItem> {
-    layer.shadow.map(|shadow| {
-        DisplayItem::BoxShadow(ShadowItem {
+fn push_box_shadows(list: &mut DisplayList, layer: &Layer, inset: bool, rect: Rect, radii: Radii, pr: f32) {
+    for shadow in layer.shadows.iter().rev().filter(|shadow| shadow.inset == inset) {
+        list.push(DisplayItem::BoxShadow(ShadowItem {
             rect,
             radii,
             offset_x: shadow.x * pr,
@@ -460,9 +465,9 @@ fn box_shadow(layer: &Layer, rect: Rect, radii: Radii, pr: f32) -> Option<Displa
             blur: shadow.blur * pr,
             spread: 0.0,
             color: shadow.color.rgba(),
-            inset: false,
-        })
-    })
+            inset,
+        }));
+    }
 }
 
 fn border(layer: &Layer, rect: Rect, radii: Radii, pr: f32) -> Option<DisplayItem> {
@@ -475,10 +480,8 @@ fn border(layer: &Layer, rect: Rect, radii: Radii, pr: f32) -> Option<DisplayIte
 
 fn paint_box(list: &mut DisplayList, layer: &Layer, rect: Rect, pr: f32) {
     let style = layer.box_style.as_ref().expect("a box");
-    let radii = scaled_radii(layer, &rect, pr);
-    if let Some(shadow) = box_shadow(layer, rect, radii, pr) {
-        list.push(shadow);
-    }
+    let radii = scaled_radii(layer, &rect, pr, 0.0);
+    push_box_shadows(list, layer, false, rect, radii, pr);
     if let Some(fill) = &style.fill {
         let paint = match fill {
             Fill::Solid(color) => Paint::solid(color.rgba()),
@@ -490,36 +493,65 @@ fn paint_box(list: &mut DisplayList, layer: &Layer, rect: Rect, pr: f32) {
             list.push(DisplayItem::FillRRect { rect, radii, paint });
         }
     }
+    push_box_shadows(list, layer, true, rect, radii, pr);
     if let Some(border) = border(layer, rect, radii, pr) {
         list.push(border);
     }
 }
 
-fn scaled_radii(layer: &Layer, rect: &Rect, pr: f32) -> Radii {
-    Radii::uniform(layer.radius(rect.width / pr, rect.height / pr) * pr)
+fn scaled_radii(layer: &Layer, rect: &Rect, pr: f32, inset: f32) -> Radii {
+    layer.radii((rect.width / pr, rect.height / pr), pr, inset)
+}
+
+fn push_clip(list: &mut DisplayList, rect: Rect, radii: Radii) {
+    if radii.is_zero() {
+        list.push(DisplayItem::ClipRect(rect));
+    } else {
+        list.push(DisplayItem::ClipRRect { rect, radii });
+    }
+}
+
+fn zoomed(zoom: f32, (x, y): (f32, f32)) -> Matrix {
+    let mut matrix = Matrix::IDENTITY;
+    matrix.0[0] = zoom;
+    matrix.0[5] = zoom;
+    matrix.0[12] = x * (1.0 - zoom);
+    matrix.0[13] = y * (1.0 - zoom);
+    matrix
 }
 
 fn paint_picture(list: &mut DisplayList, layer: &Layer, rect: &Rect, pr: f32, picture: Picture) {
-    let radii = scaled_radii(layer, rect, pr);
-    if let Some(shadow) = box_shadow(layer, *rect, radii, pr) {
-        list.push(shadow);
+    let radii = scaled_radii(layer, rect, pr, 0.0);
+    push_box_shadows(list, layer, false, *rect, radii, pr);
+    let border_width = layer.border().map_or(0.0, |(_, width)| width) * pr;
+    let inner = rect.inset(border_width);
+    let inner_radii = scaled_radii(layer, rect, pr, border_width);
+    let Framing { at, zoom } = layer.framing;
+    if zoom != 1.0 {
+        list.push(DisplayItem::Save);
+        push_clip(list, inner, inner_radii);
+        list.push(DisplayItem::Concat(zoomed(zoom, (inner.x + inner.width * at.x, inner.y + inner.height * at.y))));
     }
-    let inset = layer.border().map_or(0.0, |(_, width)| width) * pr;
+    let across = |fraction: f32| AxisPosition { from_end: false, offset: AxisOffset::Fraction(fraction) };
     list.push(DisplayItem::Image(Box::new(ImageItem {
-        rect: rect.inset(inset),
-        radii: Radii::uniform((radii.top_left - inset).max(0.0)),
+        rect: inner,
+        radii: if zoom == 1.0 { inner_radii } else { Radii::default() },
         key: picture.key,
         data: picture.data,
         fit: layer.fit.scene(),
         natural_size: picture.natural_size,
-        position_x: AxisPosition::CENTER,
-        position_y: AxisPosition::CENTER,
+        position_x: across(at.x),
+        position_y: across(at.y),
         opacity: 1.0,
         tint: None,
         blur: 0.0,
         pixelated: false,
         pixels: None,
     })));
+    if zoom != 1.0 {
+        list.push(DisplayItem::Restore);
+    }
+    push_box_shadows(list, layer, true, inner, inner_radii, pr);
     if let Some(border) = border(layer, *rect, radii, pr) {
         list.push(border);
     }
@@ -551,7 +583,7 @@ fn paint_shape(list: &mut DisplayList, layer: &Layer, rect: &Rect, pr: f32) {
         slots: Vec::new(),
         rtl: false,
     }));
-    let shadow = layer.shadow.map(|shadow| drop_shadow(shadow, pr));
+    let shadow = layer.own_shadow().map(|shadow| drop_shadow(shadow, pr));
     list.push(DisplayItem::Save);
     if let Some(shadow) = shadow {
         list.push(DisplayItem::SaveLayerFilter { filters: vec![shadow] });

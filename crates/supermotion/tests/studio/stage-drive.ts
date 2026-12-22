@@ -2,7 +2,7 @@ import { expect, open, type App, type MenuEntry } from "nsh/test";
 
 export type Point = { x: number; y: number };
 export type Shot = {
-  layers: Record<string, { name: string; kind: string; x: number; y: number; width: number; height: number; scaleX: number; scaleY: number; rotation: number; src: string | null; mask: { x: number; y: number; width: number; height: number; feather: number } | null; box: { radius: number } | null; text: { text: string; maxWidth: number | null } | null; crop: { x: number; y: number } | null; keyframes: Record<string, { frame: number; value: number }[]>; caption?: { cues: { text: string }[] } | null; [key: string]: unknown }>;
+  layers: Record<string, { name: string; kind: string; x: number; y: number; width: number; height: number; scaleX: number; scaleY: number; rotation: number; src: string | null; mask: { x: number; y: number; width: number; height: number; feather: number } | null; box: { radius: number; corners: { topLeft?: number; topRight?: number; bottomRight?: number; bottomLeft?: number } | null } | null; text: { text: string; maxWidth: number | null } | null; crop: { x: number; y: number } | null; keyframes: Record<string, { frame: number; value: number }[]>; caption?: { cues: { text: string }[] } | null; [key: string]: unknown }>;
   order: string[];
   selection: string[];
   tool: string;

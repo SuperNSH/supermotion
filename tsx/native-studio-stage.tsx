@@ -17,7 +17,7 @@ import { OverlayLayers, type LayerScene } from "./native-studio-stage-layers";
 import { useStageSound } from "./native-studio-stage-media";
 import { endTextEdit } from "./native-studio-stage-session";
 import { TextEditor } from "./native-studio-stage-text";
-import { insideGroup, leaveGroup, leaveMode, PASTEBOARDS, placementOf, setView, stageSettings } from "./native-studio-stage-view";
+import { insideGroup, leaveGroup, leaveMode, measurePicture, PASTEBOARDS, placementOf, setView, stageSettings } from "./native-studio-stage-view";
 import { timelineOf } from "./native-studio-timeline-model";
 import { fitStage } from "./playback";
 
@@ -54,7 +54,7 @@ function StagePicture(props: { store: StudioStore; exact: ExactView; placed: () 
     const now = player.frame();
     return player.playing() ? now - (now % (1 / quality())) : now;
   });
-  const scene: LayerScene = { layers: store.layers, size, player, frame, editing: () => editing()?.id ?? null, audible: (layer) => timelineOf(store).audible(layer) };
+  const scene: LayerScene = { layers: store.layers, size, player, frame, editing: () => editing()?.id ?? null, audible: (layer) => timelineOf(store).audible(layer), measured: (src, natural) => untracked(() => measurePicture(store, src, natural)) };
   const stages = () => {
     const current = entry();
     return current === undefined ? [] : [current];

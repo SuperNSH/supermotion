@@ -14,25 +14,29 @@ import {
   targetsAt,
   turned,
   withinArea,
+  type Box,
   type Cursor,
   type Grip,
   type Handle,
   type Point,
   type StageLayer,
 } from "./native-studio-stage-geometry";
-import { featherDot, featherFrom, gripAt, gripTarget, maskTarget, radiusDotAt, shownPath, type GripTarget } from "./native-studio-stage-marks";
+import { CORNERS, featherDot, featherFrom, gripAt, gripTarget, modeTarget, radiusDotAt, shownPath, type GripTarget } from "./native-studio-stage-marks";
 import { maskArea } from "./native-studio-stage-look";
 import { NO_MARKS, shifted, snapEdges, snapMove, snapPoint, type MovingEdges, type SnapMarks, type SnapScene } from "./native-studio-stage-snap";
-import { applyResize, isUpright, keepsRatio, moveMany, resizeLayer, resizeMany, rotateMany, transformStart, type ResizeOptions, type TransformStart } from "./native-studio-stage-transform";
-import { canCrop, guidesOf, leaveMode, movableOnStage, placementOf, selectedOnStage, setView, stageSettings, toggleCropMode } from "./native-studio-stage-view";
+import { framingFor, pictureArea } from "./native-studio-stage-picture";
+import { applyResize, centredAt, isUpright, keepsRatio, moveMany, resizeLayer, resizeMany, rotateMany, transformStart, type ResizeOptions, type TransformStart } from "./native-studio-stage-transform";
+import { canCrop, guidesOf, leaveMode, movableOnStage, pictureSize, placementOf, selectedOnStage, setView, stageSettings, toggleCropMode } from "./native-studio-stage-view";
 import {
   ancestorsOf,
   applyAffine,
   clamp,
+  CORNER_NAMES,
   invert,
   layerById,
   lockedIn,
   matrixBounds,
+  placedMatrix,
   propAt,
   selectionBounds,
   SNAP_MARGIN,
@@ -98,6 +102,10 @@ function near(a: Point, b: Point, reach: number): boolean {
 
 function sizeText(width: number, height: number): string {
   return `${Math.round(width)} × ${Math.round(height)}`;
+}
+
+function hundredths(value: number): number {
+  return Math.round(value * 100) / 100;
 }
 
 function rounded(value: number): number {
@@ -274,7 +282,7 @@ export function createStageGestures(store: StudioStore): StageGestures {
     const [first] = items;
     if (first === undefined) return;
     const union = selectionBounds(items.map(boundsOf)) as LayerBounds;
-    const pivot = items.length === 1 ? applyAffine(first.matrix, first.placed.width / 2, first.placed.height / 2) : { x: (union.left + union.right) / 2, y: (union.top + union.bottom) / 2 };
+    const pivot = items.length === 1 ? applyAffine(first.matrix, first.placed.width * first.placed.anchor.x, first.placed.height * first.placed.anchor.y) : { x: (union.left + union.right) / 2, y: (union.top + union.bottom) / 2 };
     const resting = items.length === 1 ? starts[0].placed.rotation : 0;
     const from = rotationFor(pivot, toComp(press.at));
     let travelled = 0;
@@ -402,7 +410,7 @@ export function createStageGestures(store: StudioStore): StageGestures {
     edits(cropping ? "Crop" : "Edit mask", press, "mask", (point, next) => {
       const at = localOf(item, point);
       let box = applyResize(area, handle, at.x - from.x, at.y - from.y, { keep: next.keys.shift, centre: next.keys.alt });
-      if (cropping) box = heldWithin(box, item.placed.width, item.placed.height);
+      if (cropping) box = heldWithin(box, { left: 0, top: 0, right: item.placed.width, bottom: item.placed.height });
       setMask(item.layer.id, item, box);
       say(next, sizeText(box.right - box.left, box.bottom - box.top));
     });
@@ -430,14 +438,45 @@ export function createStageGestures(store: StudioStore): StageGestures {
     });
   };
 
+  const beginFrame = (press: StagePress, item: StageLayer, natural: Box, handle: Handle): void => {
+    const [begun] = startsOf([item]);
+    const { width, height } = item.placed;
+    const area = { left: 0, top: 0, right: width, bottom: height };
+    const picture = pictureArea(item.layer, item.placed, natural);
+    const within = { left: Math.min(0, picture.left), top: Math.min(0, picture.top), right: Math.max(width, picture.right), bottom: Math.max(height, picture.bottom) };
+    const from = localOf(item, toComp(press.at));
+    edits("Crop", press, "mask", (point, next) => {
+      const at = localOf(item, point);
+      const box = heldWithin(applyResize(area, handle, at.x - from.x, at.y - from.y, { keep: next.keys.shift, centre: next.keys.alt }), within);
+      const size = { width: hundredths(box.right - box.left), height: hundredths(box.bottom - box.top) };
+      const middle = applyAffine(placedMatrix(item.placed), (box.left + box.right) / 2, (box.top + box.bottom) / 2);
+      store.dispatch({ type: "UPDATE_LAYER", id: item.layer.id, patch: { ...centredAt(begun, middle, size), ...size, framing: framingFor(item.layer, picture, box, natural) } });
+      say(next, sizeText(size.width, size.height));
+    });
+  };
+  const beginFrameMove = (press: StagePress, item: StageLayer, natural: Box): void => {
+    const { width, height } = item.placed;
+    const area = { left: 0, top: 0, right: width, bottom: height };
+    const picture = pictureArea(item.layer, item.placed, natural);
+    const from = localOf(item, toComp(press.at));
+    edits("Crop", press, "crop", (point, next) => {
+      const at = localOf(item, point);
+      const { x, y } = framingFor(item.layer, shifted(picture, at.x - from.x, at.y - from.y), area, natural);
+      store.dispatch({ type: "UPDATE_LAYER", id: item.layer.id, patch: { framing: { x, y } } });
+      say(next, `X ${Math.round(x * 100)}%  Y ${Math.round(y * 100)}%`);
+    });
+  };
+
   const beginRadius = (press: StagePress, item: StageLayer, corner: Handle): void => {
     const { width, height } = item.placed;
+    const alone = press.keys.alt || (item.layer.box?.corners ?? null) !== null;
+    const name = CORNER_NAMES[CORNERS.indexOf(corner)];
     edits("Corner radius", press, "radius", (point, next) => {
       const at = localOf(item, point);
       const x = corner.includes("w") ? at.x : width - at.x;
       const y = corner.includes("n") ? at.y : height - at.y;
       const radius = clamp(Math.round((x + y) / 2), 0, Math.floor(Math.min(width, height) / 2));
-      store.dispatch({ type: "UPDATE_LAYER", id: item.layer.id, patch: { box: { radius } } });
+      store.dispatch({ type: "UPDATE_LAYER", id: item.layer.id, patch: { box: alone ? { corners: { [name]: radius } } : { radius } } });
       say(next, `Radius ${radius}`);
     });
   };
@@ -496,14 +535,17 @@ export function createStageGestures(store: StudioStore): StageGestures {
     const mode = settings.mode();
     if (mode === null) return false;
     const item = selectedOnStage(store).find((candidate) => candidate.layer.id === mode.id);
-    const target = item === undefined ? null : maskTarget(item);
+    const target = item === undefined ? null : modeTarget(store, item);
     if (item === undefined || target === null || locked(item.layer)) {
       settings.mode.set(null);
       return false;
     }
     const grip = gripAt(target, point, scale);
     const feather = mode.kind === "mask" ? featherDot(item, scale) : null;
-    if (feather !== null && near(feather, point, 7 / scale)) beginFeather(press, item);
+    const natural = target.kind === "crop" ? pictureSize(store, item.layer) : undefined;
+    if (natural !== undefined && grip !== null && grip !== "rotate") beginFrame(press, item, natural, grip);
+    else if (natural !== undefined && insideTarget(target, point)) beginFrameMove(press, item, natural);
+    else if (feather !== null && near(feather, point, 7 / scale)) beginFeather(press, item);
     else if (grip !== null && grip !== "rotate") beginMask(press, item, grip, mode.kind === "crop");
     else if (insideTarget(target, point)) beginMaskMove(press, item, mode.kind === "crop");
     else {
@@ -788,10 +830,10 @@ function compHandle(edges: MovingEdges): Handle {
   return `${down}${across}` as Handle;
 }
 
-function heldWithin(box: LayerBounds, width: number, height: number): LayerBounds {
-  const left = clamp(box.left, 0, width - 1);
-  const top = clamp(box.top, 0, height - 1);
-  return { left, top, right: clamp(box.right, left + 1, width), bottom: clamp(box.bottom, top + 1, height) };
+function heldWithin(box: LayerBounds, area: LayerBounds): LayerBounds {
+  const left = clamp(box.left, area.left, area.right - 1);
+  const top = clamp(box.top, area.top, area.bottom - 1);
+  return { left, top, right: clamp(box.right, left + 1, area.right), bottom: clamp(box.bottom, top + 1, area.bottom) };
 }
 
 function snappedPoint(point: Point, scene: SnapScene, margin: number): Point {

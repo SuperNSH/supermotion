@@ -8,7 +8,9 @@ use super::{
 };
 use component::{Component, Uses};
 use content::children;
-use frame::{CSS_BLUR_RADIUS_PER_SIGMA, Frame, TsxClip, badge_jsx, box_props, filters, layer_jsx, mask, reindented};
+use frame::{
+    CSS_BLUR_RADIUS_PER_SIGMA, Frame, TsxClip, badge_jsx, box_props, filters, layer_jsx, mask, percentages, reindented,
+};
 use value::{Value, literal, num, quoted};
 
 mod component;
@@ -140,7 +142,7 @@ impl Module<'_> {
     fn component(&mut self, index: usize) -> String {
         let layer = &self.document.layers[index];
         let nested: Vec<String> = self.tree.children(index).iter().map(|child| self.sequence(*child)).collect();
-        let silent = self.silent[index] || layer.media.as_ref().is_some_and(|media| media.muted);
+        let silent = self.silent[index] || layer.media.as_ref().is_some_and(Media::is_silent);
         let mut code = Component::new(layer, &mut self.uses, silent);
         let jsx = if layer.kind == Kind::Audio {
             format!("{TSX_INDENT}{}\n", children(&mut code, nested).concat())
@@ -287,12 +289,24 @@ fn layer_view(code: &mut Component<'_>, canvas: (f32, f32), engine: &SkiaTextEng
     let transform = transform(code, &moved.scales);
     if !transform.is_empty() {
         style.push(format!("transform: `{}`", transform.join(" ")));
+        if layer.anchor != Point::CENTER {
+            let anchor = (Value::Fixed(layer.anchor.x), Value::Fixed(layer.anchor.y));
+            style.push(format!("transformOrigin: {}", percentages(&anchor.0, &anchor.1)));
+        }
     }
     let filter = filter_style(code, moved.blurs);
     let mask = layer.mask.map(|own| mask(code, own));
     let blend = (layer.blend != BlendMode::Normal).then(|| format!("mixBlendMode: \"{}\"", layer.blend.name()));
     let mut clips = moved.clips;
-    let frame = |clips: Vec<TsxClip>| Frame { style, filter, blend, clips, mask, size: size.clone() };
+    let frame = |clips: Vec<TsxClip>| Frame {
+        style,
+        filter,
+        casts: layer.casts_as_a_whole(),
+        blend,
+        clips,
+        mask,
+        size: size.clone(),
+    };
     if grows {
         let paths = clips.each_mut().map(|clip| clip.take().map(|clip| badge_clip_path(code, clip, &size)));
         let frame = frame(Vec::new());

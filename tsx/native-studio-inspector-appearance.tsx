@@ -1,10 +1,10 @@
 import { View, computed } from "nsh";
 
-import { colorOf, DEFAULT_SHADOW, FILTER_FIELDS, narrowed, NO_COLOR, rowsOf, type ColorSpec, type NumberSpec, type Traits } from "./native-studio-inspector-fields";
+import { colorOf, DEFAULT_SHADOW, FILTER_FIELDS, narrowed, NO_COLOR, rowsOf, SHADOW_ROWS, type ColorSpec, type CustomSpec, type NumberSpec, type Traits } from "./native-studio-inspector-fields";
 import { documentColors, FieldRow, FieldSection, keyframeSlot } from "./native-studio-inspector-rows";
 import { hasTrack, trackPatch, traitsOf, type InspectorSession } from "./native-studio-inspector-session";
-import { ColorField, GradientEditor, IconButton, PropertyGrid, PropertyRow, Segmented, Select, SPACE, type Gradient } from "./native-studio-kit";
-import { DEFAULT_FILTERS, DEFAULT_MASK, isGradient, isVisual, sameData, takesBox, type StudioFill, type StudioFilters, type StudioGradient, type StudioLayer, type StudioLayerPatch } from "./native-studio-state";
+import { Button, ColorField, GradientEditor, IconButton, PropertyGrid, PropertyRow, Segmented, Select, SPACE, type Gradient } from "./native-studio-kit";
+import { DEFAULT_FILTERS, DEFAULT_MASK, FILTER_NAMES, isGradient, isVisual, MAX_SHADOWS, sameData, takesBox, type FilterName, type StudioFill, type StudioFilters, type StudioGradient, type StudioLayer, type StudioLayerPatch } from "./native-studio-state";
 
 type FillKind = "none" | "color" | "gradient";
 
@@ -133,17 +133,48 @@ export function BlurSection(props: { session: InspectorSession }) {
 
 export function ShadowSection(props: { session: InspectorSession }) {
   const { session } = props;
+  const most = computed(() => Math.max(0, ...session.traits().map(({ shadows }) => shadows)));
+  const has = (index: number) => ({ shadows }: Traits): boolean => shadows > index;
+  const swap = (index: number): void =>
+    session.once("Reorder shadows", () => session.patch((layer) => ({ shadows: [...layer.shadows.slice(0, index - 1), layer.shadows[index], layer.shadows[index - 1], ...layer.shadows.slice(index + 1)] }), has(index)));
+  const remove = (index: number): void => session.once("Remove shadow", () => session.patch((layer) => ({ shadows: layer.shadows.filter((_, at) => at !== index) }), has(index)));
+  const add = (): void => session.once("Add shadow", () => session.patch((layer) => (layer.shadows.length < MAX_SHADOWS ? { shadows: [...layer.shadows, { ...DEFAULT_SHADOW }] } : null), visual));
+  const header = (index: number): CustomSpec => ({
+    type: "custom",
+    id: `shadow-${index + 1}-header`,
+    label: `Shadow ${index + 1}`,
+    section: "shadow",
+    takes: ({ shadows }) => shadows > Math.max(1, index),
+    render: () => (
+      <PropertyRow label={`Shadow ${index + 1}`} tooltip={index === 0 ? "The first shadow lies on top of the others" : undefined} disabled={session.locked}>
+        <View style={{ flexGrow: 1 }} />
+        <IconButton label={`Move shadow ${index + 1} up`} icon="chevronUp" size="sm" disabled={() => session.locked() || index === 0} onPress={() => swap(index)} />
+        <IconButton label={`Move shadow ${index + 1} down`} icon="chevronDown" size="sm" disabled={() => session.locked() || index + 1 >= most()} onPress={() => swap(index + 1)} />
+        <IconButton label={`Remove shadow ${index + 1}`} icon="trash" size="sm" disabled={session.locked} onPress={() => remove(index)} />
+      </PropertyRow>
+    ),
+  });
   return (
     <FieldSection
       session={session}
       id="shadow"
       title="Shadow"
-      words="drop glow"
+      words="drop glow inner several"
+      rows={SHADOW_ROWS.flatMap((rows, index) => [header(index), ...rows])}
+      after={() => (
+        <If when={most() > 0}>
+          {() => (
+            <View style={{ flexDirection: "row", paddingTop: SPACE.xs }}>
+              <Button label="Add shadow" icon="plus" size="sm" disabled={() => session.locked() || most() >= MAX_SHADOWS} onPress={add} />
+            </View>
+          )}
+        </If>
+      )}
       defaultOpen={false}
       when={() => session.traits().some(visual)}
       toggle={{
-        value: () => session.common((layer) => layer.shadow !== null, visual),
-        onChange: (on) => session.once("Shadow", () => session.patch((layer) => (on === (layer.shadow !== null) ? null : { shadow: on ? { ...DEFAULT_SHADOW } : null }), visual)),
+        value: () => session.common((layer) => layer.shadows.length > 0, visual),
+        onChange: (on) => session.once("Shadow", () => session.patch((layer) => (on === (layer.shadows.length > 0) ? null : { shadows: on ? [{ ...DEFAULT_SHADOW }] : [] }), visual)),
       }}
     />
   );
@@ -173,8 +204,18 @@ export function FiltersSection(props: { session: InspectorSession }) {
   const { store } = session;
   const muted = (field: NumberSpec): boolean => store.selected().some((layer) => session.mutedFilters()[`${layer.id}/${field.id}`] !== undefined);
   const active = (field: NumberSpec): boolean => session.addedFilters().includes(field.id) || muted(field) || session.changed(field) || (field.track !== undefined && session.isAnimated(field.track));
+  const order = computed<readonly FilterName[]>(() => session.common((layer) => layer.filterOrder, visual) ?? FILTER_NAMES);
+  const earlier = (field: NumberSpec): void => {
+    const all = shown();
+    const before = all[all.indexOf(field) - 1];
+    if (before === undefined) return;
+    const others = order().filter((name) => name !== field.id);
+    const at = others.indexOf(before.id as FilterName);
+    session.once("Reorder filters", () => session.patch({ filterOrder: [...others.slice(0, at), field.id as FilterName, ...others.slice(at)] }, visual));
+  };
   const shown = computed<readonly NumberSpec[]>((previous) => {
-    const next = session.traits().some(visual) ? FILTER_FIELDS.filter(active) : [];
+    const names = order();
+    const next = session.traits().some(visual) ? names.flatMap((name) => FILTER_FIELDS.filter((field) => field.id === name && active(field))) : [];
     return previous !== undefined && sameData(previous.map(({ id }) => id), next.map(({ id }) => id)) ? previous : next;
   });
   const look = computed(() => {
@@ -213,6 +254,11 @@ export function FiltersSection(props: { session: InspectorSession }) {
       id="filters"
       title="Filters"
       rows={[]}
+      actions={
+        <If when={!session.locked() && session.store.selected().some((layer) => layer.filterOrder !== FILTER_NAMES)}>
+          {() => <IconButton label="Standard filter order" icon="history" size="sm" onPress={() => session.once("Reorder filters", () => session.patch({ filterOrder: FILTER_NAMES }, visual))} />}
+        </If>
+      }
       words={`look effect preset ${FILTER_FIELDS.map((field) => field.label).join(" ")}`}
       when={() => session.traits().some(visual)}
       defaultOpen={false}
@@ -258,6 +304,7 @@ export function FiltersSection(props: { session: InspectorSession }) {
                   <View style={{ flexGrow: 1, flexShrink: 1, minWidth: 0 }}>
                     <FieldRow session={session} field={field()} />
                   </View>
+                  <IconButton label={() => `Apply ${field().label.toLowerCase()} earlier`} icon="chevronUp" size="sm" disabled={() => session.locked() || shown()[0] === field()} onPress={() => earlier(field())} />
                   <IconButton label={() => `Remove ${field().label.toLowerCase()}`} icon="close" size="sm" disabled={session.locked} onPress={() => remove(field())} />
                 </View>
               )}

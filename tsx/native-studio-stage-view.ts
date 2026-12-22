@@ -1,6 +1,7 @@
 import { signal, type Signal } from "nsh";
 
 import type { StudioStore } from "./native-studio-store";
+import { framesItsCrop } from "./native-studio-stage-picture";
 import { boundsOf, heldInView, stageLayer, stagePlacement, zoomAround, zoomTo, type Box, type StageLayer, type StagePlacement, type StageView } from "./native-studio-stage-geometry";
 import { ancestorsOf, clamp, layerById, lockedIn, MAX_ZOOM, MIN_ZOOM, selectionBounds, type StudioLayer, type StudioShape } from "./native-studio-state";
 
@@ -35,6 +36,7 @@ export type StageSettings = {
   reached: Signal<string | null>;
   spaceHeld: Signal<boolean>;
   toolShape: Signal<StudioShape>;
+  pictures: Signal<ReadonlyMap<string, Box>>;
 };
 
 export const ZOOM_PRESETS = [0.25, 0.5, 1, 2, 4, 8] as const;
@@ -83,6 +85,7 @@ export function stageSettings(store: StudioStore): StageSettings {
     reached: signal<string | null>(null),
     spaceHeld: signal(false),
     toolShape: signal<StudioShape>("rect"),
+    pictures: signal<ReadonlyMap<string, Box>>(new Map()),
   };
   settings.set(store, made);
   return made;
@@ -225,6 +228,21 @@ export function wholeMask(store: StudioStore, layer: StudioLayer): void {
   if (layer.mask === null) store.dispatch({ type: "UPDATE_LAYER", id: layer.id, patch: { mask: { shape: "rect", x: 0, y: 0, width: 1, height: 1 } } });
 }
 
+export function pictureSize(store: StudioStore, layer: StudioLayer): Box | undefined {
+  return stageSettings(store).pictures().get(layer.src ?? "");
+}
+
+export function measurePicture(store: StudioStore, src: string, size: Box): void {
+  const { pictures } = stageSettings(store);
+  const known = pictures().get(src);
+  if (!(size.width > 0 && size.height > 0) || (known?.width === size.width && known.height === size.height)) return;
+  pictures.set(new Map([...pictures(), [src, { width: size.width, height: size.height }]]));
+}
+
+export function cropsByFraming(store: StudioStore, layer: StudioLayer): boolean {
+  return framesItsCrop(layer, pictureSize(store, layer));
+}
+
 export function toggleMaskMode(store: StudioStore): void {
   const { mode } = stageSettings(store);
   const layer = onlyLayer(store);
@@ -245,7 +263,7 @@ export function toggleCropMode(store: StudioStore): void {
     leaveMode(store);
     return;
   }
-  wholeMask(store, layer);
+  if (!cropsByFraming(store, layer)) wholeMask(store, layer);
   mode.set({ kind: "crop", id: layer.id });
 }
 

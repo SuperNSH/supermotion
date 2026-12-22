@@ -5,13 +5,14 @@ import { createStudioStore } from "../../../../tsx/native-studio-store.ts";
 import * as S from "../../../../tsx/native-studio-state.ts";
 import { createPlayer } from "../../../../tsx/player.tsx";
 import golden from "../fixtures/studio/export-format2.golden.json";
+import details from "../fixtures/studio/format2-details.studio.json";
 import groups from "../fixtures/studio/format2-groups.studio.json";
 import layers from "../fixtures/studio/format2-layers.studio.json";
 import media from "../fixtures/studio/format2-media.studio.json";
 import text from "../fixtures/studio/format2-text.studio.json";
 
 const COMP: S.StudioComp = { id: "main", width: 640, height: 360, fps: 30, duration: 60 };
-const FILES: Record<keyof typeof golden, unknown> = { groups, layers, media, text };
+const FILES: Record<keyof typeof golden, unknown> = { details, groups, layers, media, text };
 const fps = (): number => COMP.fps;
 
 function stateOf(sidecar: unknown): S.StudioState {
@@ -51,6 +52,12 @@ test("a file stays format 1 until an edit needs format 2, and defaults are not w
     ["guides", { type: "ADD_GUIDE", axis: "y", at: 4 }],
     ["hold", { type: "SET_KEYFRAME", id: "a", prop: "x", frame: 3, value: 1, easing: "hold" }],
     ["width", { type: "SET_KEYFRAME", id: "a", prop: "width", frame: 3, value: 10 }],
+    ["anchor", { type: "UPDATE_LAYER", id: "a", patch: { anchor: { x: 0, y: 1 } } }],
+    ["corners", { type: "UPDATE_LAYER", id: "a", patch: { box: { corners: { topLeft: 9 } } } }],
+    ["radiusTopLeft", { type: "SET_KEYFRAME", id: "a", prop: "radiusTopLeft", frame: 3, value: 10 }],
+    ["shadows", { type: "UPDATE_LAYER", id: "a", patch: { shadows: [{ color: "#000000", x: 0, y: 0, blur: 1, inset: true }] } }],
+    ["filterOrder", { type: "UPDATE_LAYER", id: "a", patch: { filterOrder: ["invert"] } }],
+    ["delay", { type: "SET_TRANSITION", id: "a", edge: "in", transition: { kind: "fade", duration: 3, delay: 2, easing: "linear" } }],
   ];
   for (const [field, action] of edits) {
     const written = JSON.stringify(S.serializeStudioSidecar(S.reduceStudio(state, action)));
@@ -73,6 +80,21 @@ test("format 2 fields are refused with their path when they are wrong, or in a f
     ["volume", file({ keyframes: { volume: [{ frame: 0, value: 0, easing: "linear" }] } })],
     ["colorKeyframes", file({ colorKeyframes: { fill: [{ frame: 0, value: "red", easing: "linear" }] } })],
     ["src", file({ kind: "video", shape: undefined, fill: undefined, src: "../a.mp4" })],
+    ["anchor", file({ anchor: { x: 11, y: 0 } })],
+    ["anchor", file({ anchor: { x: 0.5, y: 0.2 } }, {}, 1)],
+    ["corners", file({ corners: { left: 4 } })],
+    ["corners", file({ shape: "ellipse", corners: { topLeft: 4 } })],
+    ["shadows", file({ shadows: [] })],
+    ["shadows", file({ shadow: { color: "#000000" }, shadows: [{ color: "#000000" }] })],
+    ["inset", file({ shape: "star", shadows: [{ color: "#000000", inset: true }] })],
+    ["filterOrder", file({ filterOrder: ["hue", "hue"] })],
+    ["framing", file({ framing: { zoom: 2 } })],
+    ["zoom", file({ kind: "image", shape: undefined, fill: undefined, src: "a.png", framing: { zoom: 21 } })],
+    ["delay", file({ transitionIn: { kind: "fade", delay: 241 } })],
+    ["delay", file({ transitionIn: { kind: "fade", delay: 2 } }, {}, 1)],
+    ["reverse", file({ kind: "audio", shape: undefined, fill: undefined, src: "a.wav", reverse: true })],
+    ["lowpass", file({ kind: "audio", shape: undefined, fill: undefined, src: "a.wav", lowpass: 19 })],
+    ["toneMapping", file({ kind: "video", shape: undefined, fill: undefined, src: "a.mp4", toneMapping: "hable" })],
     ["cues", file({ kind: "caption", shape: undefined, fill: undefined, text: "", cues: [{ from: 5, to: 5, text: "x" }] })],
   ];
   for (const [path, sidecar] of wrong) {

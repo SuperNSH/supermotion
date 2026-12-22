@@ -19,11 +19,11 @@ const TOOLS: [StudioTool, string, string][] = [
   ["razor", "Razor", "C"],
 ];
 
-const TITLE_IN: StudioTransition = { kind: "fade", duration: 10, easing: "easeOut" };
-const TITLE_OUT: StudioTransition = { kind: "fade", duration: 8, easing: "easeIn" };
-const SUBTITLE_IN: StudioTransition = { kind: "fade", duration: 10, easing: "easeOut" };
-const THIRD_IN: StudioTransition = { kind: "slideRight", duration: 10, easing: "easeOut" };
-const PILL_IN: StudioTransition = { kind: "scalePop", duration: 12, easing: "spring" };
+const TITLE_IN: StudioTransition = { kind: "fade", duration: 10, delay: 0, easing: "easeOut" };
+const TITLE_OUT: StudioTransition = { kind: "fade", duration: 8, delay: 0, easing: "easeIn" };
+const SUBTITLE_IN: StudioTransition = { kind: "fade", duration: 10, delay: 0, easing: "easeOut" };
+const THIRD_IN: StudioTransition = { kind: "slideRight", duration: 10, delay: 0, easing: "easeOut" };
+const PILL_IN: StudioTransition = { kind: "scalePop", duration: 12, delay: 0, easing: "spring" };
 
 type AddPreset = { label: string; title: string; add: (store: StudioStore, comp: StudioComp) => void };
 type CompSize = { width: number; height: number };

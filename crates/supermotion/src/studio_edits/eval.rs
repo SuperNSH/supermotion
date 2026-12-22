@@ -99,7 +99,7 @@ fn sample_within(layer: &Layer, property: Property, local: u32, fallback: f32) -
     sample(keyframes, local, fallback).clamp(min, max)
 }
 
-const LOOK_PROPERTIES: [Property; 10] = [
+const LOOK_PROPERTIES: [Property; 17] = [
     Property::Width,
     Property::Height,
     Property::Radius,
@@ -110,7 +110,15 @@ const LOOK_PROPERTIES: [Property; 10] = [
     Property::Contrast,
     Property::Saturate,
     Property::Hue,
+    Property::RadiusTopLeft,
+    Property::RadiusTopRight,
+    Property::RadiusBottomRight,
+    Property::RadiusBottomLeft,
+    Property::FramingX,
+    Property::FramingY,
+    Property::FramingZoom,
 ];
+const REVERSE_INSET_SECONDS: f64 = 0.0005;
 
 pub(super) fn settled(layer: &Layer, local: u32) -> Cow<'_, Layer> {
     let still = layer.color_keyframes.is_empty()
@@ -127,8 +135,16 @@ pub(super) fn settled(layer: &Layer, local: u32) -> Cow<'_, Layer> {
     out.filters.contrast = at(Property::Contrast, layer.filters.contrast);
     out.filters.saturate = at(Property::Saturate, layer.filters.saturate);
     out.filters.hue = at(Property::Hue, layer.filters.hue);
+    out.framing.at.x = at(Property::FramingX, layer.framing.at.x);
+    out.framing.at.y = at(Property::FramingY, layer.framing.at.y);
+    out.framing.zoom = at(Property::FramingZoom, layer.framing.zoom);
     if let Some(style) = out.box_style.as_mut() {
         style.radius = style.radius.map(|radius| at(Property::Radius, radius));
+        for (corner, property) in style.corners.iter_mut().zip(Property::CORNERS) {
+            if !layer.keyframes.of(property).is_empty() {
+                *corner = Some(at(property, corner.unwrap_or(0.0)));
+            }
+        }
         style.stroke_width = at(Property::StrokeWidth, style.stroke_width);
         style.stroke = color(ColorProperty::Stroke).or(style.stroke);
         if let Some(fill) = color(ColorProperty::Fill) {
@@ -274,7 +290,7 @@ pub(super) fn spoken_words(captions: &Captions, cue: usize, local: u32) -> Vec<S
 }
 
 pub(super) fn gain(layer: &Layer, local: u32) -> f32 {
-    let Some(media) = layer.media.as_ref().filter(|media| !media.muted) else { return 0.0 };
+    let Some(media) = layer.media.as_ref().filter(|media| !media.is_silent()) else { return 0.0 };
     let ramp = |frame: u32, frames: u32| {
         if frame < frames { 0.5 - 0.5 * (std::f32::consts::PI * frame as f32 / frames as f32).cos() } else { 1.0 }
     };
@@ -283,8 +299,9 @@ pub(super) fn gain(layer: &Layer, local: u32) -> f32 {
         * ramp(layer.duration.saturating_sub(1).saturating_sub(local), media.fade_out)
 }
 
-pub(super) fn source_seconds(media: &Media, local: u32, fps: f64, file_seconds: Option<f64>) -> f64 {
-    let elapsed = f64::from(local) * media.rate / fps;
+pub(super) fn source_seconds(media: &Media, (local, duration): (u32, u32), fps: f64, file_seconds: Option<f64>) -> f64 {
+    let played = |frames: u32| f64::from(frames) * media.rate / fps;
+    let elapsed = played(local);
     let span = file_seconds.map_or(0.0, |seconds| seconds - media.trim);
     let offset = if media.looped && span > 0.0 {
         // why: elapsed / span lands just under a whole number for a frame that starts a pass, as in the kit's <Video>.
@@ -292,14 +309,22 @@ pub(super) fn source_seconds(media: &Media, local: u32, fps: f64, file_seconds: 
     } else {
         elapsed
     };
+    if media.reverse {
+        let end = if media.looped && span > 0.0 { media.trim + span } else { media.trim + played(duration) };
+        return (end - offset - REVERSE_INSET_SECONDS).max(media.trim);
+    }
     media.trim + offset
 }
 
 pub fn transition_progress(transition: &Transition, local: u32, duration: u32, out: bool) -> Option<f32> {
-    let window = transition.duration.min(duration);
-    let start = if out { duration - window } else { 0 };
-    if local < start || local - start >= window {
-        return None;
+    let delay = transition.delay.min(duration.saturating_sub(1));
+    let window = transition.duration.min(duration - delay);
+    let start = if out { duration - delay - window } else { delay };
+    if local < start {
+        return (!out).then_some(0.0);
+    }
+    if local - start >= window {
+        return out.then_some(0.0);
     }
     let q = (local - start) as f32 / window as f32;
     Some(if out { 1.0 - ease(transition.easing, q) } else { ease(transition.easing, q) })
@@ -327,6 +352,7 @@ pub struct Placed {
     pub scale: f32,
     pub scale_x: f32,
     pub scale_y: f32,
+    pub anchor: Point,
     pub opacity: f32,
     pub blur: f32,
     pub clips: [Option<Clip>; 2],
@@ -402,6 +428,7 @@ pub(super) fn place_box(
         scale,
         scale_x: at(Property::ScaleX, layer.scale_x),
         scale_y: at(Property::ScaleY, layer.scale_y),
+        anchor: layer.anchor,
         opacity: opacity.clamp(0.0, 1.0),
         blur: blur.max(0.0),
         clips,

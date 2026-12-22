@@ -1,6 +1,6 @@
 import type { LayerEdit } from "./native-studio-inspector-fields";
 import { hasTrack, trackPatch, type AnyKeyframe, type CopiedAnimation, type InspectorSession, type LayerStyle } from "./native-studio-inspector-session";
-import { clamp, COLOR_PROPS, FILTER_KEYFRAME_PROPS, KEYFRAME_PROPS, keyframeRange, layerById, MAX_KEYFRAMES, propAt, trackOf, type KeyframeProp, type StudioEasing, type StudioLayer, type StudioLayerPatch, type TrackProp } from "./native-studio-state";
+import { clamp, COLOR_PROPS, CORNER_KEYFRAME_PROPS, CORNER_NAMES, FILTER_KEYFRAME_PROPS, KEYFRAME_PROPS, keyframeRange, layerById, MAX_KEYFRAMES, propAt, trackOf, type KeyframeProp, type StudioBoxStyle, type StudioCorners, type StudioEasing, type StudioLayer, type StudioLayerPatch, type TrackProp } from "./native-studio-state";
 
 export type LoopKind = "pulse" | "float" | "swing" | "blink" | "shake" | "spin";
 export type LoopPreset = { value: LoopKind; label: string; prop: KeyframeProp; period: number; amount: number; unit: string; max: number };
@@ -98,19 +98,24 @@ export function staggered(layers: readonly StudioLayer[], order: readonly Studio
   );
 }
 
-const LOOK_TRACKS: readonly TrackProp[] = ["radius", "strokeWidth", "fontSize", "letterSpacing", ...FILTER_KEYFRAME_PROPS, ...COLOR_PROPS];
+const LOOK_TRACKS: readonly TrackProp[] = ["radius", ...CORNER_KEYFRAME_PROPS, "strokeWidth", "fontSize", "letterSpacing", ...FILTER_KEYFRAME_PROPS, ...COLOR_PROPS];
+
+function everyCorner({ corners, radius }: StudioBoxStyle): StudioCorners | null {
+  return corners === null ? null : Object.fromEntries(CORNER_NAMES.map((name) => [name, corners[name] ?? radius ?? 0]));
+}
 
 export function styleOf(layer: StudioLayer): LayerStyle {
-  const { opacity, blend, blur, backdropBlur, box, shadow, filters, padding } = layer;
+  const { opacity, blend, blur, backdropBlur, box, shadows, filters, filterOrder, padding } = layer;
   const { text: _words, maxWidth: _width, ...look } = layer.text ?? { text: "", maxWidth: null };
   return {
     opacity,
     blend,
     blur,
     backdropBlur,
-    shadow,
+    shadows,
     filters,
-    ...(box === null ? {} : { box: { fill: box.fill, stroke: box.stroke, strokeWidth: box.strokeWidth, ...(box.radius === null ? {} : { radius: box.radius }) } }),
+    filterOrder,
+    ...(box === null ? {} : { box: { fill: box.fill, stroke: box.stroke, strokeWidth: box.strokeWidth, ...(box.radius === null ? {} : { radius: box.radius, corners: everyCorner(box) }) } }),
     ...(padding === null ? {} : { padding }),
     ...(layer.text === null ? {} : { text: look }),
     ...(layer.caption === null ? {} : { caption: { style: layer.caption.style, activeColor: layer.caption.activeColor } }),

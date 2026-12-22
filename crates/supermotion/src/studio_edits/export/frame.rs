@@ -24,6 +24,7 @@ pub(super) struct TsxMask {
 pub(super) struct Frame {
     pub(super) style: Vec<String>,
     pub(super) filter: Option<String>,
+    pub(super) casts: bool,
     pub(super) blend: Option<String>,
     pub(super) clips: Vec<TsxClip>,
     pub(super) mask: Option<TsxMask>,
@@ -31,7 +32,23 @@ pub(super) struct Frame {
 }
 
 pub(super) fn shadow_css(shadow: Shadow) -> String {
-    format!("{}px {}px {}px {}", num(shadow.x), num(shadow.y), num(shadow.blur), shadow.color.hex())
+    let side = if shadow.inset { "inset " } else { "" };
+    format!("{side}{}px {}px {}px {}", num(shadow.x), num(shadow.y), num(shadow.blur), shadow.color.hex())
+}
+
+pub(super) fn box_shadow(shadows: impl Iterator<Item = Shadow>) -> Option<String> {
+    let list: Vec<String> = shadows.map(shadow_css).collect();
+    (!list.is_empty()).then(|| format!("boxShadow: \"{}\"", list.join(", ")))
+}
+
+pub(super) fn percentages(x: &Value, y: &Value) -> String {
+    let percent = |value: &Value| match value {
+        Value::Fixed(value) => format!("{}%", num((as_written(*value) * 100.0) as f32)),
+        Value::Code(code) => format!("${{{code} * 100}}%"),
+    };
+    let both = format!("{} {}", percent(x), percent(y));
+    let quote = if both.contains("${") { '`' } else { '"' };
+    format!("{quote}{both}{quote}")
 }
 
 fn gradient_css(gradient: &Gradient) -> String {
@@ -40,11 +57,24 @@ fn gradient_css(gradient: &Gradient) -> String {
     format!("linear-gradient({}deg, {})", num(gradient.angle), stops.join(", "))
 }
 
-pub(super) fn has_radius(code: &Component<'_>) -> bool {
-    code.layer.box_style.as_ref().is_some_and(|style| style.radius.is_some())
+pub(super) fn radius_props(code: &Component<'_>, border: &Value) -> Vec<String> {
+    let Some(style) = code.layer.box_style.as_ref().filter(|style| style.radius.is_some()) else { return Vec::new() };
+    let inside = |radius: Value| match (radius, border) {
+        (radius, Value::Fixed(0.0)) => radius.code(),
+        (Value::Fixed(radius), Value::Fixed(border)) => num((as_written(radius) - as_written(*border)).max(0.0) as f32),
+        (radius, border) => format!("Math.max({} - {}, 0)", radius.code(), border.code()),
+    };
+    if style.corners.iter().all(Option::is_none) && !Property::CORNERS.into_iter().any(|corner| code.moves(corner)) {
+        return vec![format!("borderRadius: {}", inside(radius(code)))];
+    }
+    ["borderTopLeftRadius", "borderTopRightRadius", "borderBottomRightRadius", "borderBottomLeftRadius"]
+        .into_iter()
+        .zip(Property::CORNERS)
+        .map(|(name, corner)| format!("{name}: {}", inside(code.value(corner))))
+        .collect()
 }
 
-pub(super) fn radius(code: &Component<'_>) -> Value {
+fn radius(code: &Component<'_>) -> Value {
     smaller(&[code.value(Property::Radius), code.value(Property::Width).half(), code.value(Property::Height).half()])
 }
 
@@ -82,16 +112,12 @@ pub(super) fn box_props(code: &Component<'_>) -> Vec<String> {
         props.push("overflow: \"hidden\"".to_owned());
     }
     if filled || pictured {
-        if has_radius(code) {
-            props.push(format!("borderRadius: {}", radius(code).code()));
-        }
+        props.extend(radius_props(code, &Value::Fixed(0.0)));
         if let Some((color, width)) = code.border() {
             props.push(format!("borderWidth: {}", width.code()));
             props.push(format!("borderColor: {}", color.css()));
         }
-        if let Some(shadow) = layer.shadow {
-            props.push(format!("boxShadow: \"{}\"", shadow_css(shadow)));
-        }
+        props.extend(box_shadow(layer.shadows.iter().copied().filter(|shadow| filled || !shadow.inset)));
     }
     if filled && layer.backdrop_blur > 0.0 {
         props.push(format!("backdropFilter: \"blur({}px)\"", num(layer.backdrop_blur * CSS_BLUR_RADIUS_PER_SIGMA)));
@@ -109,21 +135,20 @@ pub(super) fn box_props(code: &Component<'_>) -> Vec<String> {
 pub(super) fn filters(code: &Component<'_>) -> Vec<String> {
     let layer = code.layer;
     let mut parts = Vec::new();
-    if let Some(shadow) = layer.shadow.filter(|_| layer.kind == Kind::Group) {
-        parts.push(format!("drop-shadow({})", shadow_css(shadow)));
+    if layer.casts_as_a_whole() {
+        parts.extend(layer.shadows.iter().map(|shadow| format!("drop-shadow({})", shadow_css(*shadow))));
     }
     let resting = Filters::default();
-    let own = layer.filters;
-    for (name, value, rest, unit) in [
-        ("brightness", code.value(Property::Brightness), resting.brightness, ""),
-        ("contrast", code.value(Property::Contrast), resting.contrast, ""),
-        ("saturate", code.value(Property::Saturate), resting.saturate, ""),
-        ("hue-rotate", code.value(Property::Hue), resting.hue, "deg"),
-        ("grayscale", Value::Fixed(own.grayscale), resting.grayscale, ""),
-        ("sepia", Value::Fixed(own.sepia), resting.sepia, ""),
-        ("invert", Value::Fixed(own.invert), resting.invert, ""),
-    ] {
-        if !value.is(rest) {
+    for filter in layer.filter_order.0 {
+        let value = match filter {
+            FilterName::Brightness => code.value(Property::Brightness),
+            FilterName::Contrast => code.value(Property::Contrast),
+            FilterName::Saturate => code.value(Property::Saturate),
+            FilterName::Hue => code.value(Property::Hue),
+            FilterName::Grayscale | FilterName::Sepia | FilterName::Invert => Value::Fixed(layer.filters.of(filter)),
+        };
+        let (name, unit) = if filter == FilterName::Hue { ("hue-rotate", "deg") } else { (filter.name(), "") };
+        if !value.is(resting.of(filter)) {
             parts.push(format!("{name}({}{unit})", literal(&value.code())));
         }
     }
@@ -284,16 +309,15 @@ impl TsxMask {
 }
 
 pub(super) fn layer_jsx(indent: &str, frame: Frame, content: Vec<String>, children: &[String]) -> String {
-    let Frame { mut style, filter, blend, clips, mask, size } = frame;
+    let Frame { mut style, filter, casts, blend, clips, mask, size } = frame;
     if clips.is_empty() && mask.is_none() {
         style.extend(filter);
         style.extend(blend);
         style.extend(content);
         return format!("{indent}{}\n", view(indent, &style, children));
     }
-    if mask.is_none() {
-        style.extend(filter.clone());
-    }
+    let (around, inside) = if mask.is_some() || casts { (None, filter) } else { (filter, None) };
+    style.extend(around);
     style.extend(blend);
     let mut out = format!("{indent}<View\n{indent}  style={{{{\n");
     for prop in &style {
@@ -309,7 +333,6 @@ pub(super) fn layer_jsx(indent: &str, frame: Frame, content: Vec<String>, childr
         closing.push("</View>");
     }
     let mut deepest = vec!["position: \"absolute\"".to_owned()];
-    let mut inside = None;
     if let Some(mask) = &mask {
         let at = |origin: Offset, start: &Value| origin.add(start.offset()).code();
         let (left, top) = (at(origin.0, &mask.left), at(origin.1, &mask.top));
@@ -317,7 +340,6 @@ pub(super) fn layer_jsx(indent: &str, frame: Frame, content: Vec<String>, childr
         level.push_str("    ");
         closing.push("</Layer>");
         origin = mask.back();
-        inside = filter;
     }
     deepest.extend([
         format!("left: {}", origin.0.code()),

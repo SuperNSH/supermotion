@@ -116,6 +116,10 @@ impl<'a> Component<'a> {
         }
         let layer = self.layer;
         let (style, text) = (layer.box_style.as_ref(), layer.text.as_ref());
+        if let Some(index) = Property::CORNERS.iter().position(|corner| *corner == property) {
+            let own = style.and_then(|style| style.corners[index]);
+            return own.map_or_else(|| self.value(Property::Radius), Value::Fixed);
+        }
         Value::Fixed(match property {
             Property::X => layer.x,
             Property::Y => layer.y,
@@ -127,7 +131,14 @@ impl<'a> Component<'a> {
             Property::ScaleX => layer.scale_x,
             Property::ScaleY => layer.scale_y,
             Property::Blur => layer.blur,
-            Property::Radius => style.and_then(|style| style.radius).unwrap_or(0.0),
+            Property::Radius
+            | Property::RadiusTopLeft
+            | Property::RadiusTopRight
+            | Property::RadiusBottomRight
+            | Property::RadiusBottomLeft => style.and_then(|style| style.radius).unwrap_or(0.0),
+            Property::FramingX => layer.framing.at.x,
+            Property::FramingY => layer.framing.at.y,
+            Property::FramingZoom => layer.framing.zoom,
             Property::StrokeWidth => {
                 style.map(|style| style.stroke_width).or(text.map(|text| text.stroke_width)).unwrap_or(0.0)
             }
@@ -161,8 +172,10 @@ impl<'a> Component<'a> {
     }
 
     pub(super) fn progress(&mut self, transition: &Transition, out: bool) -> String {
-        let window = transition.duration.min(self.layer.duration);
-        let (start, name) = if out { (self.layer.duration - window, "leave") } else { (0, "enter") };
+        let length = self.layer.duration;
+        let delay = transition.delay.min(length.saturating_sub(1));
+        let window = transition.duration.min(length - delay);
+        let (start, name) = if out { (length - delay - window, "leave") } else { (delay, "enter") };
         self.needs_frame = true;
         self.uses.kit.extend(["interpolate", "Easing", "useCurrentFrame"]);
         let eased = format!(

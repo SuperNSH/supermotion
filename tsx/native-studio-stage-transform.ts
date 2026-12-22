@@ -1,5 +1,7 @@
 import {
+  anchoredAt,
   applyAffine,
+  CENTRE,
   clamp,
   invert,
   MAX_SCALE,
@@ -9,6 +11,7 @@ import {
   type Affine,
   type LayerBounds,
   type LayerPlace,
+  type PlacedBox,
   type PlacedLayer,
   type StudioKind,
   type StudioLayer,
@@ -96,8 +99,10 @@ function scalesWhole(kind: StudioKind): boolean {
   return kind !== "shape" && kind !== "image" && kind !== "video";
 }
 
-function centredAt(start: TransformStart, centre: Point, width: number, height: number): { x: number; y: number } {
-  return { x: round(centre.x - width / 2), y: round(centre.y - height / 2) };
+export function centredAt({ placed }: TransformStart, centre: Point, change: Partial<PlacedBox>): { x: number; y: number } {
+  const box = { ...placed, ...change, anchor: CENTRE };
+  const { left, top } = anchoredAt({ ...box, left: centre.x - box.width / 2, top: centre.y - box.height / 2 }, placed.anchor);
+  return { x: round(left), y: round(top) };
 }
 
 export function resizeLayer(start: TransformStart, handle: Handle, dx: number, dy: number, options: ResizeOptions): LayerPlace {
@@ -110,23 +115,23 @@ export function resizeLayer(start: TransformStart, handle: Handle, dx: number, d
   const kx = (box.right - box.left) / width;
   const ky = (box.bottom - box.top) / height;
   const anchor = options.centre ? centreOf(whole) : anchorOf(whole, handle);
-  const placedAbout = (sx: number, sy: number, w: number, h: number): { x: number; y: number } => {
+  const placedAbout = (sx: number, sy: number, change: Partial<PlacedBox>): { x: number; y: number } => {
     const middle = centreOf(scaledBox(whole, anchor, sx, sy));
-    return centredAt(start, applyAffine(own, middle.x, middle.y), w, h);
+    return centredAt(start, applyAffine(own, middle.x, middle.y), change);
   };
   if (scalesWhole(kind) && options.keep) {
     const scale = scaleWithin(placed.scale, kx);
     const k = scale / placed.scale;
-    return { id, ...placedAbout(k, k, width, height), scale };
+    return { id, ...placedAbout(k, k, { scale }), scale };
   }
   if (kind === "group") {
     const scaleX = stretchWithin(placed.scaleX, kx);
     const scaleY = stretchWithin(placed.scaleY, ky);
-    return { id, ...placedAbout(scaleX / placed.scaleX, scaleY / placed.scaleY, width, height), scaleX, scaleY };
+    return { id, ...placedAbout(scaleX / placed.scaleX, scaleY / placed.scaleY, { scaleX, scaleY }), scaleX, scaleY };
   }
   const middle = centreOf(box);
   const [w, h] = [round(box.right - box.left), round(box.bottom - box.top)];
-  return { id, ...centredAt(start, applyAffine(own, middle.x, middle.y), w, h), width: w, height: h };
+  return { id, ...centredAt(start, applyAffine(own, middle.x, middle.y), { width: w, height: h }), width: w, height: h };
 }
 
 export function resizeMany(starts: readonly TransformStart[], union: LayerBounds, handle: Handle, dx: number, dy: number, options: ResizeOptions): LayerPlace[] {
@@ -141,12 +146,16 @@ export function resizeMany(starts: readonly TransformStart[], union: LayerBounds
     const moved = inParent(start, { x: anchor.x + (middle.x - anchor.x) * kx, y: anchor.y + (middle.y - anchor.y) * ky });
     const along = stretchAlong(matrix[0], matrix[1], kx, ky);
     const across = stretchAlong(matrix[2], matrix[3], kx, ky);
-    if (scalesWhole(kind) && uniform) return { id, ...centredAt(start, moved, placed.width, placed.height), scale: scaleWithin(placed.scale, kx) };
+    if (scalesWhole(kind) && uniform) {
+      const scale = scaleWithin(placed.scale, kx);
+      return { id, ...centredAt(start, moved, { scale }), scale };
+    }
     if (kind === "group") {
-      return { id, ...centredAt(start, moved, placed.width, placed.height), scaleX: stretchWithin(placed.scaleX, along), scaleY: stretchWithin(placed.scaleY, across) };
+      const stretch = { scaleX: stretchWithin(placed.scaleX, along), scaleY: stretchWithin(placed.scaleY, across) };
+      return { id, ...centredAt(start, moved, stretch), ...stretch };
     }
     const [width, height] = [Math.max(1, round(placed.width * along)), Math.max(1, round(placed.height * across))];
-    return { id, ...centredAt(start, moved, width, height), width, height };
+    return { id, ...centredAt(start, moved, { width, height }), width, height };
   });
 }
 
@@ -173,7 +182,7 @@ export function rotateMany(starts: readonly TransformStart[], pivot: Point, degr
     const rotation = round(start.placed.rotation + (mirrored ? -degrees : degrees));
     const middle = applyAffine(start.matrix, start.placed.width / 2, start.placed.height / 2);
     const moved = inParent(start, rotatePoint(middle, pivot, degrees));
-    return starts.length === 1 ? { id: start.id, rotation } : { id: start.id, ...centredAt(start, moved, start.placed.width, start.placed.height), rotation };
+    return starts.length === 1 ? { id: start.id, rotation } : { id: start.id, ...centredAt(start, moved, { rotation }), rotation };
   });
 }
 

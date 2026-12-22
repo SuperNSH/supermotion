@@ -1,6 +1,6 @@
 import type { ShaderUniform } from "nsh";
 
-import { DEFAULT_FILTERS, type StudioLayer, type StudioMask } from "./native-studio-state";
+import { castsAsAWhole, DEFAULT_FILTERS, FILTER_NAMES, MAX_SHADOWS, type StudioLayer, type StudioMask, type StudioShadow } from "./native-studio-state";
 
 export type Area = { left: number; top: number; right: number; bottom: number };
 
@@ -14,6 +14,8 @@ struct Uniforms {
   mask: vec4f,
   tone: vec4f,
   tint: vec4f,
+  first: vec4f,
+  rest: vec4f,
 }
 
 fn gaussian(x: f32, sigma: f32) -> f32 {
@@ -80,16 +82,25 @@ fn browned(c: vec3f) -> vec3f {
   return vec3f(dot(c, vec3f(0.393, 0.769, 0.189)), dot(c, vec3f(0.349, 0.686, 0.168)), dot(c, vec3f(0.272, 0.534, 0.131)));
 }
 
-fn colored(source: vec3f) -> vec3f {
+fn filtered(c: vec3f, name: i32) -> vec3f {
   let tone = uniforms.tone;
   let tint = uniforms.tint;
-  var c = saturate(source * tone.x);
-  c = saturate((c - 0.5) * tone.y + 0.5);
-  c = saturate(saturated(c, tone.z));
-  c = saturate(turned(c, tone.w));
-  c = saturate(mix(c, vec3f(dot(c, vec3f(0.2126, 0.7152, 0.0722))), tint.x));
-  c = saturate(mix(c, browned(c), tint.y));
-  return mix(c, vec3f(1.0) - c, tint.z);
+  switch name {
+    case 0: { return c * tone.x; }
+    case 1: { return (c - 0.5) * tone.y + 0.5; }
+    case 2: { return saturated(c, tone.z); }
+    case 3: { return turned(c, tone.w); }
+    case 4: { return mix(c, vec3f(dot(c, vec3f(0.2126, 0.7152, 0.0722))), tint.x); }
+    case 5: { return mix(c, browned(c), tint.y); }
+    default: { return mix(c, vec3f(1.0) - c, tint.z); }
+  }
+}
+
+fn colored(source: vec3f) -> vec3f {
+  var c = source;
+  for (var i = 0; i < 4; i++) { c = saturate(filtered(c, i32(uniforms.first[i]))); }
+  for (var i = 0; i < 3; i++) { c = saturate(filtered(c, i32(uniforms.rest[i]))); }
+  return c;
 }
 
 fn shade(uv: vec2f) -> vec4f {
@@ -130,26 +141,34 @@ fn shade(uv: vec2f) -> vec4f {
 
 export const SHADOW_SOURCE = `
 struct Uniforms {
-  drop: vec4f,
-  color: vec4f,
+  count: f32,
+  drops: array<vec4f, ${MAX_SHADOWS}>,
+  colors: array<vec4f, ${MAX_SHADOWS}>,
 }
 
-fn shade(uv: vec2f) -> vec4f {
-  let content = sample_content(uv);
-  let sigma = uniforms.drop.z;
+fn shadow_at(uv: vec2f, drop: vec4f) -> f32 {
   var total = 0.0;
   var weight = 0.0;
   for (var j = -6; j <= 6; j++) {
     for (var i = -6; i <= 6; i++) {
       let t = vec2f(f32(i), f32(j)) * 0.5;
       let w = exp(-0.5 * dot(t, t));
-      total += sample_content(uv - (uniforms.drop.xy + t * sigma) / nsh.size).a * w;
+      total += sample_content(uv - (drop.xy + t * drop.z) / nsh.size).a * w;
       weight += w;
     }
   }
-  let under = uniforms.color.a * total / weight * (1.0 - content.a);
-  let alpha = content.a + under;
-  return vec4f((content.rgb * content.a + uniforms.color.rgb * under) / max(alpha, 0.0001), alpha);
+  return total / weight;
+}
+
+fn shade(uv: vec2f) -> vec4f {
+  let content = sample_content(uv);
+  var total = vec4f(content.rgb * content.a, content.a);
+  for (var i = 0; i < i32(uniforms.count); i++) {
+    let color = uniforms.colors[i];
+    let under = color.a * shadow_at(uv, uniforms.drops[i]) * (1.0 - total.a);
+    total += vec4f(color.rgb * under, under);
+  }
+  return vec4f(total.rgb / max(total.a, 0.0001), total.a);
 }
 `;
 
@@ -162,14 +181,29 @@ export function maskArea(mask: StudioMask, width: number, height: number): Area 
 }
 
 export function spillOf(layer: StudioLayer, blur: number): number {
-  const shadow = layer.shadow === null ? 0 : Math.max(Math.abs(layer.shadow.x), Math.abs(layer.shadow.y)) + layer.shadow.blur * 2;
+  const reaches = castShadows(layer).map(({ x, y, blur: soft }) => Math.max(Math.abs(x), Math.abs(y)) + soft * 2);
+  const shadow = castsAsAWhole(layer) ? reaches.reduce((sum, reach) => sum + reach, 0) : Math.max(0, ...reaches);
   const stroke = layer.box?.strokeWidth ?? 0;
   const base = layer.kind === "group" ? GROUP_SPILL : layer.text === null || layer.text === undefined ? 0 : TEXT_SPILL + layer.text.fontSize;
   return Math.ceil(base + shadow + stroke + blur * BLUR_REACH) + 1;
 }
 
-export function shadowUniforms(shadow: NonNullable<StudioLayer["shadow"]>): Record<string, ShaderUniform> {
-  return { drop: [shadow.x, shadow.y, shadow.blur / 2, 0], color: shadow.color };
+export function castShadows(layer: StudioLayer): StudioShadow[] {
+  return layer.shadows.filter(({ inset }) => !inset);
+}
+
+export function shadowPasses(layer: StudioLayer): StudioShadow[][] {
+  const shadows = castShadows(layer);
+  return castsAsAWhole(layer) ? shadows.map((shadow) => [shadow]) : shadows.length === 0 ? [] : [shadows];
+}
+
+export function shadowUniforms(shadows: readonly StudioShadow[]): Record<string, ShaderUniform> {
+  const slots = Array.from({ length: MAX_SHADOWS }, (_, index) => shadows[index]);
+  return {
+    count: shadows.length,
+    drops: slots.map((shadow) => (shadow === undefined ? [0, 0, 0, 0] : [shadow.x, shadow.y, shadow.blur / 2, 0])),
+    colors: slots.map((shadow) => shadow?.color ?? "#00000000"),
+  };
 }
 
 export function lookUniforms(layer: StudioLayer, width: number, height: number, pad: number): Record<string, ShaderUniform> {
@@ -177,11 +211,14 @@ export function lookUniforms(layer: StudioLayer, width: number, height: number, 
   const { mask } = layer;
   const area = mask === null ? { left: 0, top: 0, right: width, bottom: height } : maskArea(mask, width, height);
   const half = [Math.max((area.right - area.left) / 2, 0.01), Math.max((area.bottom - area.top) / 2, 0.01)] as const;
+  const order = layer.filterOrder.map((name) => FILTER_NAMES.indexOf(name));
   const corner = mask === null ? 0 : mask.shape === "ellipse" ? -1 : Math.min(mask.radius, half[0], half[1]);
   return {
     area: [(area.left + area.right) / 2 + pad, (area.top + area.bottom) / 2 + pad, half[0], half[1]],
     mask: [corner, (mask?.feather ?? 0) / 2, mask?.invert === true ? 1 : 0, 0],
     tone: [brightness, contrast, saturate, (hue * Math.PI) / 180],
     tint: [grayscale, sepia, invert, mask === null ? 0 : 1],
+    first: order.slice(0, 4),
+    rest: [...order.slice(4), 0],
   };
 }

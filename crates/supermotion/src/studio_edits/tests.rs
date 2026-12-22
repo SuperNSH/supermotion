@@ -696,7 +696,7 @@ fn easing_matches_the_contract_formulas() {
 
 #[test]
 fn transition_progress_runs_over_the_window_and_reverses_for_out() {
-    let transition = Transition { kind: TransitionKind::Fade, duration: 6, easing: Easing::Linear };
+    let transition = Transition { kind: TransitionKind::Fade, duration: 6, delay: 0, easing: Easing::Linear };
     assert_eq!(transition_progress(&transition, 0, 20, false), Some(0.0));
     assert_eq!(transition_progress(&transition, 3, 20, false), Some(0.5));
     assert_eq!(transition_progress(&transition, 6, 20, false), None);
@@ -929,7 +929,7 @@ fn a_null_fill_stroke_radius_or_padding_clears_the_default_and_round_trips() {
     assert_eq!((tag.to_value()["fill"].clone(), tag.to_value()["padding"].clone()), (Value::Null, json!(0)));
     let bare = &doc.layers[2];
     assert!(bare.box_style.as_ref().unwrap().fill.is_none() && bare.box_style.as_ref().unwrap().stroke.is_none());
-    assert!(bare.shadow.is_none() && bare.transition_in.is_none() && bare.transition_out.is_none());
+    assert!(bare.shadows.is_empty() && bare.transition_in.is_none() && bare.transition_out.is_none());
     assert_eq!((bare.to_value()["fill"].clone(), bare.to_value()["stroke"].clone()), (Value::Null, Value::Null));
     assert_eq!(EditDocument::from_value(&doc.to_value(), 30.0).unwrap(), doc, "the cleared fields round-trip");
     assert!(

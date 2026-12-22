@@ -3,6 +3,7 @@ import {
   BLUR_SIGMA,
   clamp,
   COLOR_PROPS,
+  DEFAULT_MEDIA,
   ease,
   hexColor,
   isVisual,
@@ -16,6 +17,8 @@ import {
   type KeyframeProp,
   type StudioEasing,
   type StudioLayer,
+  type StudioMedia,
+  type StudioPoint,
   type StudioTextMotion,
   type StudioTransition,
   type TransitionKind,
@@ -36,16 +39,9 @@ import {
 } from "./text-motion";
 
 export type StageSize = { width: number; height: number };
-export type PlacedLayer = {
+export type PlacedBox = { left: number; top: number; width: number; height: number; rotation: number; scale: number; scaleX: number; scaleY: number; anchor: StudioPoint };
+export type PlacedLayer = PlacedBox & {
   local: number;
-  left: number;
-  top: number;
-  width: number;
-  height: number;
-  rotation: number;
-  scale: number;
-  scaleX: number;
-  scaleY: number;
   opacity: number;
   blur: number;
   wipe: number | null;
@@ -128,11 +124,19 @@ export function layerAtFrame(layer: StudioLayer, local: number): StudioLayer {
   return out;
 }
 
+export type TransitionSpan = { start: number; length: number };
+
+export function transitionSpan(transition: Pick<StudioTransition, "duration" | "delay">, duration: number, out: boolean): TransitionSpan {
+  const delay = Math.min(transition.delay, Math.max(0, duration - 1));
+  const length = Math.min(transition.duration, duration - delay);
+  return { start: out ? duration - delay - length : delay, length };
+}
+
 export function transitionProgress(transition: StudioTransition, local: number, duration: number, out: boolean): number | null {
-  const window = Math.min(transition.duration, duration);
-  const start = out ? duration - window : 0;
-  if (local < start || local - start >= window) return null;
-  const q = (local - start) / window;
+  const { start, length } = transitionSpan(transition, duration, out);
+  if (local < start) return out ? null : 0;
+  if (local - start >= length) return out && transition.delay > 0 ? 0 : null;
+  const q = (local - start) / length;
   return out ? 1 - ease(transition.easing, q) : ease(transition.easing, q);
 }
 
@@ -197,6 +201,7 @@ export function evalLayerAtFrame(layer: StudioLayer, frame: number, comp: StageS
     scale: values.scale,
     scaleX: propAt(layer, "scaleX", local),
     scaleY: propAt(layer, "scaleY", local),
+    anchor: layer.anchor,
     opacity: clamp(values.opacity, 0, 1),
     blur: Math.max(0, values.blur),
     wipe: values.wipe,
@@ -216,6 +221,7 @@ export function samplePlaced(layer: StudioLayer, frame: number): PlacedLayer {
     scale: propAt(layer, "scale", local),
     scaleX: propAt(layer, "scaleX", local),
     scaleY: propAt(layer, "scaleY", local),
+    anchor: layer.anchor,
     opacity: 1,
     blur: 0,
     wipe: null,
@@ -223,26 +229,46 @@ export function samplePlaced(layer: StudioLayer, frame: number): PlacedLayer {
   };
 }
 
-function drawnHalves(placed: PlacedLayer): [halfWidth: number, halfHeight: number] {
+function drawnHalves(placed: PlacedBox): [halfWidth: number, halfHeight: number] {
   return [(placed.width * Math.abs(placed.scale * (placed.scaleX ?? 1))) / 2, (placed.height * Math.abs(placed.scale * (placed.scaleY ?? 1))) / 2];
 }
 
-export function rotatedBounds(placed: PlacedLayer): LayerBounds {
+function anchorShift({ width, height, rotation, scale, scaleX, scaleY, anchor }: PlacedBox): StudioPoint {
+  const dx = (0.5 - anchor.x) * width;
+  const dy = (0.5 - anchor.y) * height;
+  if (dx === 0 && dy === 0) return { x: 0, y: 0 };
+  const radians = (rotation * Math.PI) / 180;
+  const across = dx * scale * scaleX;
+  const down = dy * scale * scaleY;
+  return { x: across * Math.cos(radians) - down * Math.sin(radians) - dx, y: across * Math.sin(radians) + down * Math.cos(radians) - dy };
+}
+
+export function anchoredAt<P extends PlacedBox>(placed: P, anchor: StudioPoint): P {
+  const from = anchorShift(placed);
+  const moved = { ...placed, anchor };
+  const to = anchorShift(moved);
+  return { ...moved, left: placed.left + from.x - to.x, top: placed.top + from.y - to.y };
+}
+
+function drawnCentre(placed: PlacedBox): StudioPoint {
+  const shift = anchorShift(placed);
+  return { x: placed.left + placed.width / 2 + shift.x, y: placed.top + placed.height / 2 + shift.y };
+}
+
+export function rotatedBounds(placed: PlacedBox): LayerBounds {
   const radians = (placed.rotation * Math.PI) / 180;
   const cos = Math.cos(radians);
   const sin = Math.sin(radians);
   const [halfWidth, halfHeight] = drawnHalves(placed);
   const reachX = Math.abs(halfWidth * cos) + Math.abs(halfHeight * sin);
   const reachY = Math.abs(halfWidth * sin) + Math.abs(halfHeight * cos);
-  const centreX = placed.left + placed.width / 2;
-  const centreY = placed.top + placed.height / 2;
+  const { x: centreX, y: centreY } = drawnCentre(placed);
   return { left: centreX - reachX, top: centreY - reachY, right: centreX + reachX, bottom: centreY + reachY };
 }
 
-export function layerBounds(placed: PlacedLayer): LayerBounds {
+export function layerBounds(placed: PlacedBox): LayerBounds {
   const [halfWidth, halfHeight] = drawnHalves(placed);
-  const cx = placed.left + placed.width / 2;
-  const cy = placed.top + placed.height / 2;
+  const { x: cx, y: cy } = drawnCentre(placed);
   return { left: cx - halfWidth, top: cy - halfHeight, right: cx + halfWidth, bottom: cy + halfHeight };
 }
 
@@ -277,14 +303,16 @@ export function applyAffine(m: Affine, x: number, y: number): { x: number; y: nu
   return { x: m[0] * x + m[2] * y + m[4], y: m[1] * x + m[3] * y + m[5] };
 }
 
-export function placedMatrix(placed: PlacedLayer): Affine {
+export function placedMatrix(placed: PlacedBox): Affine {
   const radians = (placed.rotation * Math.PI) / 180;
   const cos = Math.cos(radians);
   const sin = Math.sin(radians);
   const sx = placed.scale * placed.scaleX;
   const sy = placed.scale * placed.scaleY;
-  const linear: Affine = [cos * sx, sin * sx, -sin * sy, cos * sy, placed.left + placed.width / 2, placed.top + placed.height / 2];
-  return multiply(linear, [1, 0, 0, 1, -placed.width / 2, -placed.height / 2]);
+  const ax = placed.width * placed.anchor.x;
+  const ay = placed.height * placed.anchor.y;
+  const linear: Affine = [cos * sx, sin * sx, -sin * sy, cos * sy, placed.left + ax, placed.top + ay];
+  return multiply(linear, [1, 0, 0, 1, -ax, -ay]);
 }
 
 export function matrixBounds(matrix: Affine, width: number, height: number): LayerBounds {
@@ -403,11 +431,27 @@ function propColorAt(layer: StudioLayer, local: number): string {
   return list !== undefined && list.length > 0 ? sampleColor(list, local) : (layer.text?.color ?? "#ffffff");
 }
 
+export function isSilent(media: StudioMedia): boolean {
+  return media.muted || media.reverse;
+}
+
+// why: the kit's <Video reverse> steps half a millisecond back from the end, so a frame starting there is not the one shown.
+const REVERSE_INSET_SECONDS = 0.0005;
+
+function wrapped(played: number, span: number): number {
+  return Math.max(0, played - span * Math.floor(played / span + 1e-9));
+}
+
 export function mediaTimeAt(layer: StudioLayer, local: number, fps: number, seconds?: number): number {
-  const { trim, rate, loop } = layer.media ?? { trim: 0, rate: 1, loop: false };
+  const { trim, rate, loop, reverse } = layer.media ?? DEFAULT_MEDIA;
   const played = (local * rate) / fps;
+  if (reverse) {
+    const looped = loop && seconds !== undefined && seconds > trim;
+    const end = looped ? seconds : trim + (layer.duration * rate) / fps;
+    return Math.max(trim, end - (looped ? wrapped(played, seconds - trim) : played) - REVERSE_INSET_SECONDS);
+  }
   if (seconds === undefined || seconds <= trim) return trim + played;
-  return loop ? trim + (played % (seconds - trim)) : Math.min(trim + played, seconds);
+  return loop ? trim + wrapped(played, seconds - trim) : Math.min(trim + played, seconds);
 }
 
 export function fadeFactor(frames: number, fade: number): number {
@@ -416,7 +460,7 @@ export function fadeFactor(frames: number, fade: number): number {
 
 export function gainAt(layer: StudioLayer, local: number): number {
   const { media } = layer;
-  if (media === null || media.muted) return 0;
+  if (media === null || isSilent(media)) return 0;
   return propAt(layer, "volume", local) * fadeFactor(local, media.fadeIn) * fadeFactor(layer.duration - 1 - local, media.fadeOut);
 }
 

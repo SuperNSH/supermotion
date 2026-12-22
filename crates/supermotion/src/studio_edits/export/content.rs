@@ -2,8 +2,8 @@ use nsh_core::TextTransform;
 
 use super::{
     component::{Component, Paint},
-    frame::{has_radius, radius, shadow_css},
-    value::{Value, as_written, num, quoted, smaller},
+    frame::{box_shadow, percentages, radius_props, shadow_css},
+    value::{Value, literal, num, quoted, smaller},
 };
 use crate::studio_edits::{model::*, write::transform_name};
 
@@ -12,8 +12,8 @@ pub(super) fn children(code: &mut Component<'_>, nested: Vec<String>) -> Vec<Str
     match layer.kind {
         Kind::Shape if layer.shape == Some(Shape::Rect) => Vec::new(),
         Kind::Shape => vec![shape(code)],
-        Kind::Image => vec![image(code)],
-        Kind::Video => vec![video(code)],
+        Kind::Image => framed(code, image),
+        Kind::Video => framed(code, video),
         Kind::Audio => vec![audio(code)],
         Kind::Caption => vec![caption(code)],
         Kind::Group => nested,
@@ -57,7 +57,7 @@ fn text_props(code: &Component<'_>, wraps: bool) -> String {
     });
     props.push(format!("textAlign: \"{}\"", text.align.name()));
     props.push(format!("color: {}", code.color(ColorProperty::Color).expect("a text colour").css()));
-    if let Some(shadow) = layer.shadow.filter(|_| layer.kind != Kind::Badge) {
+    if let Some(shadow) = layer.own_shadow() {
         props.push(format!("textShadow: \"{}\"", shadow_css(shadow)));
     }
     props.join(", ")
@@ -192,37 +192,64 @@ fn shape(code: &mut Component<'_>) -> String {
     if shape == Shape::Arrow {
         props.push("join=\"round\"".to_owned());
     }
-    if let Some(shadow) = layer.shadow {
+    if let Some(shadow) = layer.own_shadow() {
         props.push(format!("style={{{{ filter: \"drop-shadow({})\" }}}}", shadow_css(shadow)));
     }
     format!("<{} {} />", shape.tag(), props.join(" "))
 }
 
-fn picture_radius(code: &Component<'_>) -> Option<String> {
-    if !has_radius(code) {
-        return None;
-    }
-    let border = code.border().map_or(Value::Fixed(0.0), |(_, width)| width);
-    Some(match (radius(code), border) {
-        (Value::Fixed(radius), Value::Fixed(border)) => {
-            format!("borderRadius: {}", num((as_written(radius) - as_written(border)).max(0.0) as f32))
+fn picture_radius(code: &Component<'_>) -> Vec<String> {
+    radius_props(code, &code.border().map_or(Value::Fixed(0.0), |(_, width)| width))
+}
+
+struct Framed {
+    style: Vec<String>,
+    zoomed: bool,
+}
+
+impl Framed {
+    fn of(code: &Component<'_>) -> Self {
+        let (x, y) = (code.value(Property::FramingX), code.value(Property::FramingY));
+        let zoom = code.value(Property::FramingZoom);
+        let zoomed = !zoom.is(1.0);
+        let mut style = if zoomed { Vec::new() } else { picture_radius(code) };
+        let at = percentages(&x, &y);
+        if !x.is(0.5) || !y.is(0.5) {
+            style.push(format!("objectPosition: {at}"));
         }
-        (radius, Value::Fixed(0.0)) => format!("borderRadius: {}", radius.code()),
-        (radius, border) => format!("borderRadius: Math.max({} - {}, 0)", radius.code(), border.code()),
-    })
+        if zoomed {
+            style.push(format!("transform: `scale({})`", literal(&zoom.code())));
+            style.push(format!("transformOrigin: {at}"));
+        }
+        Self { style, zoomed }
+    }
+}
+
+fn framed(code: &mut Component<'_>, picture: fn(&mut Component<'_>, &[String]) -> String) -> Vec<String> {
+    let Framed { style, zoomed } = Framed::of(code);
+    let mut out = picture(code, &style);
+    if zoomed {
+        let clip = [
+            vec!["width: \"100%\"".to_owned(), "height: \"100%\"".to_owned(), "overflow: \"hidden\"".to_owned()],
+            picture_radius(code),
+        ];
+        out = format!("<View style={{{{ {} }}}}>{out}</View>", clip.concat().join(", "));
+    }
+    let over = box_shadow(code.layer.shadows.iter().copied().filter(|shadow| shadow.inset)).map(|shadow| {
+        let place = ["position: \"absolute\", left: 0, top: 0, right: 0, bottom: 0".to_owned()];
+        let style = [Vec::from(place), picture_radius(code), vec![shadow]].concat();
+        format!("<View style={{{{ {} }}}} />", style.join(", "))
+    });
+    [out].into_iter().chain(over).collect()
 }
 
 fn source(layer: &Layer) -> String {
     quoted(&format!("asset:/{}", layer.src.as_deref().expect("a source")))
 }
 
-fn image(code: &Component<'_>) -> String {
-    let mut style = vec![
-        "width: \"100%\"".to_owned(),
-        "height: \"100%\"".to_owned(),
-        format!("objectFit: \"{}\"", code.layer.fit.name()),
-    ];
-    style.extend(picture_radius(code));
+fn image(code: &mut Component<'_>, framing: &[String]) -> String {
+    let size = ["width: \"100%\"".to_owned(), "height: \"100%\"".to_owned()];
+    let style = [&size[..], &[format!("objectFit: \"{}\"", code.layer.fit.name())], framing].concat();
     format!("<Img src={} style={{{{ {} }}}} />", source(code.layer), style.join(", "))
 }
 
@@ -243,6 +270,15 @@ fn sound(code: &mut Component<'_>) -> Vec<String> {
     }
     if media.looped {
         props.push("loop".to_owned());
+    }
+    if media.reverse {
+        if !media.looped {
+            code.uses.kit.insert("useVideoConfig");
+            let start = if media.trim == 0.0 { String::new() } else { format!("{} + ", num(media.trim as f32)) };
+            let played = num((f64::from(layer.duration) * media.rate) as f32);
+            props.push(format!("trimEnd={{{start}{played} / useVideoConfig().fps}}"));
+        }
+        props.push("reverse".to_owned());
     }
     if code.silent() {
         props.push(if layer.kind == Kind::Video { "muted" } else { "volume={0}" }.to_owned());
@@ -266,6 +302,9 @@ fn sound(code: &mut Component<'_>) -> Vec<String> {
     if media.pan != 0.0 {
         props.push(format!("pan={{{}}}", num(media.pan)));
     }
+    for (name, cutoff) in [("lowpass", media.lowpass), ("highpass", media.highpass)] {
+        props.extend(cutoff.map(|cutoff| format!("{name}={{{}}}", num(cutoff))));
+    }
     props
 }
 
@@ -276,13 +315,16 @@ fn audio(code: &mut Component<'_>) -> String {
     format!("<Audio {} />", props.join(" "))
 }
 
-fn video(code: &mut Component<'_>) -> String {
+fn video(code: &mut Component<'_>, framing: &[String]) -> String {
     code.uses.kit.insert("Video");
     let mut props = vec![format!("src={}", source(code.layer))];
     props.extend(sound(code));
     props.push(format!("resizeMode=\"{}\"", code.layer.fit.name()));
-    if let Some(radius) = picture_radius(code) {
-        props.push(format!("style={{{{ {radius} }}}}"));
+    if code.layer.media.as_ref().is_some_and(|media| media.tone == Tone::None) {
+        props.push("toneMapping=\"none\"".to_owned());
+    }
+    if !framing.is_empty() {
+        props.push(format!("style={{{{ {} }}}}", framing.join(", ")));
     }
     format!("<Video {} />", props.join(" "))
 }

@@ -3,6 +3,7 @@ import {
   ancestorsOf,
   applyAffine,
   clamp,
+  cornerRadii,
   lockedIn,
   multiply,
   originOf,
@@ -16,9 +17,10 @@ import {
 } from "./native-studio-state";
 import { boundsOf, gripPoint, HANDLES, type Grip, type Handle, type Point, type StageLayer } from "./native-studio-stage-geometry";
 import { maskArea } from "./native-studio-stage-look";
-import { selectedOnStage, stageSettings } from "./native-studio-stage-view";
+import { pictureArea } from "./native-studio-stage-picture";
+import { cropsByFraming, pictureSize, selectedOnStage, stageSettings } from "./native-studio-stage-view";
 
-export type GripTarget = { id: string; kind: "layer" | "selection" | "mask"; matrix: Affine; width: number; height: number; rotates: boolean };
+export type GripTarget = { id: string; kind: "layer" | "selection" | "mask" | "crop" | "picture"; matrix: Affine; width: number; height: number; rotates: boolean };
 export type PathDot = { frame: number; at: Point };
 export type MotionPath = { id: string; curve: Point[]; dots: PathDot[] };
 
@@ -30,7 +32,7 @@ const RADIUS_REACH = 7;
 const RADIUS_INSET = 12;
 const FEATHER_GAP = 22;
 const PATH_SAMPLES = 120;
-const CORNERS: readonly Handle[] = ["nw", "ne", "se", "sw"];
+export const CORNERS: readonly Handle[] = ["nw", "ne", "se", "sw"];
 
 function shift(x: number, y: number): Affine {
   return [1, 0, 0, 1, x, y];
@@ -43,6 +45,23 @@ export function maskTarget(item: StageLayer): GripTarget | null {
   return { id: "mask", kind: "mask", matrix: multiply(item.matrix, shift(area.left, area.top)), width: area.right - area.left, height: area.bottom - area.top, rotates: false };
 }
 
+function framedPicture(store: StudioStore, item: StageLayer): LayerBounds | null {
+  const natural = pictureSize(store, item.layer);
+  const { width, height } = item.placed;
+  return natural === undefined || !cropsByFraming(store, item.layer) ? null : pictureArea(item.layer, { width, height }, natural);
+}
+
+export function wholePicture(store: StudioStore, item: StageLayer): GripTarget | null {
+  const mode = stageSettings(store).mode();
+  const area = mode?.kind === "crop" && mode.id === item.layer.id ? framedPicture(store, item) : null;
+  return area === null ? null : { id: "picture", kind: "picture", matrix: multiply(item.matrix, shift(area.left, area.top)), width: area.right - area.left, height: area.bottom - area.top, rotates: false };
+}
+
+export function modeTarget(store: StudioStore, item: StageLayer): GripTarget | null {
+  if (wholePicture(store, item) === null) return maskTarget(item);
+  return { id: "mask", kind: "crop", matrix: item.matrix, width: item.placed.width, height: item.placed.height, rotates: false };
+}
+
 export function selectionBox(items: readonly StageLayer[]): LayerBounds | null {
   return items.length > 1 ? selectionBounds(items.map(boundsOf)) : null;
 }
@@ -53,7 +72,7 @@ export function gripTarget(store: StudioStore, items: readonly StageLayer[]): Gr
   if (free.length === 0) return null;
   if (items.length === 1) {
     const [item] = items;
-    if (mode !== null && mode.id === item.layer.id) return maskTarget(item);
+    if (mode !== null && mode.id === item.layer.id) return modeTarget(store, item);
     return { id: item.layer.id, kind: "layer", matrix: item.matrix, width: item.placed.width, height: item.placed.height, rotates: true };
   }
   const box = selectionBox(free.length > 1 ? free : items);
@@ -88,11 +107,11 @@ export function radiusDots(item: StageLayer, scale: number): { corner: Handle; a
   const { width, height } = item.placed;
   if (!hasRadius(item.layer) || Math.min(width * across, height * down) < RADIUS_HANDLES_FROM) return [];
   const most = Math.min(width, height) / 2;
-  const inset = clamp(item.layer.box?.radius ?? 0, Math.min(RADIUS_INSET / Math.min(across, down), most), most);
-  return CORNERS.map((corner) => ({
-    corner,
-    at: applyAffine(item.matrix, corner.includes("w") ? inset : width - inset, corner.includes("n") ? inset : height - inset),
-  }));
+  const radii = cornerRadii(item.layer.box, width, height);
+  return CORNERS.map((corner, index) => {
+    const inset = clamp(radii[index], Math.min(RADIUS_INSET / Math.min(across, down), most), most);
+    return { corner, at: applyAffine(item.matrix, corner.includes("w") ? inset : width - inset, corner.includes("n") ? inset : height - inset) };
+  });
 }
 
 export function radiusDotAt(item: StageLayer, point: Point, scale: number): Handle | null {
@@ -113,12 +132,12 @@ export function featherFrom(item: StageLayer, local: Point, scale: number): numb
   return Math.max(0, Math.round(local.x - area.right - FEATHER_GAP / across));
 }
 
-function centreAt(layers: readonly StudioLayer[], layer: StudioLayer, local: number): Point {
+function anchorAt(layers: readonly StudioLayer[], layer: StudioLayer, local: number): Point {
   const frame = originOf(layers, layer) + layer.from + local;
   const inner = frame - originOf(layers, layer);
   const placed = samplePlaced(layer, inner);
   const matrix = multiply(ancestorsOf(layers, layer).length === 0 ? [1, 0, 0, 1, 0, 0] : parentMatrix(layers, layer, frame), placedMatrix(placed));
-  return applyAffine(matrix, placed.width / 2, placed.height / 2);
+  return applyAffine(matrix, placed.width * placed.anchor.x, placed.height * placed.anchor.y);
 }
 
 const paths = new WeakMap<StudioLayer, { layers: readonly StudioLayer[]; path: MotionPath | null }>();
@@ -136,8 +155,8 @@ function tracePath(layers: readonly StudioLayer[], layer: StudioLayer): MotionPa
   if (frames.length < 2) return null;
   const [first, last] = [frames[0], frames[frames.length - 1]];
   const steps = Math.min(PATH_SAMPLES, last - first);
-  const curve = Array.from({ length: steps + 1 }, (_, index) => centreAt(layers, layer, first + ((last - first) * index) / steps));
-  return { id: layer.id, curve, dots: frames.map((frame) => ({ frame, at: centreAt(layers, layer, frame) })) };
+  const curve = Array.from({ length: steps + 1 }, (_, index) => anchorAt(layers, layer, first + ((last - first) * index) / steps));
+  return { id: layer.id, curve, dots: frames.map((frame) => ({ frame, at: anchorAt(layers, layer, frame) })) };
 }
 
 export function shownPath(store: StudioStore): MotionPath | null {

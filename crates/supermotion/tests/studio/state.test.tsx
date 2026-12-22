@@ -397,7 +397,12 @@ function checkInvariants(state: S.StudioState, label: string): void {
         if (box.fill !== null && typeof box.fill !== "string" && !rounds) fail(`TypeOK: ${at} gradient on a ${layer.shape}`);
       }
       if (layer.padding !== null && !(layer.padding >= 0 && layer.padding <= S.MAX_PADDING)) fail(`TypeOK: ${at} padding`);
-      if (layer.shadow !== null && (!(layer.shadow.blur >= 0 && layer.shadow.blur <= S.MAX_SHADOW_BLUR) || !isColor(layer.shadow.color) || !(layer.shadow.x >= -S.MAX_COORDINATE && layer.shadow.x <= S.MAX_COORDINATE && layer.shadow.y >= -S.MAX_COORDINATE && layer.shadow.y <= S.MAX_COORDINATE))) fail(`TypeOK: ${at} shadow`);
+      if (layer.shadows.length > S.MAX_SHADOWS) fail(`TypeOK: ${at} shadows`);
+      for (const shadow of layer.shadows) {
+        if (!(shadow.blur >= 0 && shadow.blur <= S.MAX_SHADOW_BLUR) || !isColor(shadow.color) || !(shadow.x >= -S.MAX_COORDINATE && shadow.x <= S.MAX_COORDINATE && shadow.y >= -S.MAX_COORDINATE && shadow.y <= S.MAX_COORDINATE)) fail(`TypeOK: ${at} shadow`);
+        if (shadow.inset && !rounds) fail(`TypeOK: ${at} inset shadow on a ${layer.shape}`);
+      }
+      if (!(Math.abs(layer.anchor.x) <= S.MAX_ANCHOR && Math.abs(layer.anchor.y) <= S.MAX_ANCHOR)) fail(`TypeOK: ${at} anchor`);
       for (const prop of ["x", "y", "scale", "rotation", "opacity"] as const) {
         const list = layer.keyframes[prop];
         if (list === undefined) continue;
@@ -1073,20 +1078,20 @@ counted("ADD_LAYER appends a defaulted layer at the playhead, selects it and sto
   check([added.x, added.y, added.width, added.height]).toEqual([1920 * 0.1, 1080 * 0.44, 1920 * 0.8, 1080 * 0.12]);
   check(added.text).toMatchObject({ text: "Title", fontFamily: "Inter", fontSize: 98, fontWeight: 700, lineHeight: 1.2, align: "left", color: "#ffffff" });
   check(added.keyframes).toEqual({});
-  check([added.transitionIn, added.transitionOut, added.shadow, added.box, added.shape, added.padding]).toEqual([null, null, null, null, null, null]);
+  check([added.transitionIn, added.transitionOut, added.shadows, added.box, added.shape, added.padding]).toEqual([null, null, [], null, null, null]);
   check([next.selectedIds, next.activeTab, next.nextId, next.dirty]).toEqual([["layer-4"], "inspector", 5, true]);
   check(next.undoStack.map((snap) => snap.layers.length)).toEqual([0]);
   const shape = S.reduceStudio(S.reduceStudio(next, { type: "SEEK", frame: 119 }), { type: "ADD_LAYER", kind: "shape", shape: "ellipse", at: { x: 100, y: 50 } });
   const bar = layersOf(shape)[1];
   check([bar.from, bar.duration, bar.name, bar.shape]).toEqual([119, 1, "Shape 5", "ellipse"]);
   check([bar.x, bar.y, bar.width, bar.height]).toEqual([0, 0, 240, 240]);
-  check(bar.box).toEqual({ fill: "#86aaff", stroke: null, strokeWidth: Math.max(2, Math.round(1080 / 90)), radius: null });
+  check(bar.box).toEqual({ fill: "#86aaff", stroke: null, strokeWidth: Math.max(2, Math.round(1080 / 90)), radius: null, corners: null });
   const rect = layersOf(S.reduceStudio(shape, { type: "ADD_LAYER", kind: "shape" }))[2];
   check(rect.box?.radius).toBe(Math.round(1080 * 0.04));
   const badge = layersOf(S.reduceStudio(shape, { type: "ADD_LAYER", kind: "badge" }))[2];
   check(badge).toMatchObject({ kind: "badge", x: 768, y: 108, width: 180, height: 40, padding: 16, name: "Badge 6" });
   check(badge.text).toMatchObject({ text: "Badge", fontSize: 20, fontWeight: 600, align: "center", color: "#0b0d11" });
-  check(badge.box).toEqual({ fill: "#ffffff", stroke: null, strokeWidth: 0, radius: 8 });
+  check(badge.box).toEqual({ fill: "#ffffff", stroke: null, strokeWidth: 0, radius: 8, corners: null });
   const late = S.reduceStudio(studio({ frame: 119 }), { type: "ADD_LAYER", kind: "text" });
   check([layersOf(late)[0].from, layersOf(late)[0].duration]).toEqual([119, 1]);
   const early = S.reduceStudio(studio({ frame: 30 }), { type: "ADD_LAYER", kind: "text" });
@@ -1121,7 +1126,7 @@ counted("UPDATE_LAYER clamps every field, skips locked and missing layers and me
   check(S.reduceStudio(next, { type: "UPDATE_LAYER", id: "ghost", patch: { x: 99 } })).toBe(next);
   check(S.reduceStudio(next, { type: "UPDATE_LAYER", id: "a", patch: { x: a.x, opacity: a.opacity, text: { color: a.text?.color } } })).toBe(next);
   const shaped = layersOf(S.reduceStudio(base, { type: "UPDATE_LAYER", id: "b", patch: { shape: "ellipse", box: { radius: 30, fill: "red", strokeWidth: 500 } } }))[1];
-  check(shaped.box).toEqual({ fill: "#86aaff", stroke: null, strokeWidth: S.MAX_STROKE_WIDTH, radius: null });
+  check(shaped.box).toEqual({ fill: "#86aaff", stroke: null, strokeWidth: S.MAX_STROKE_WIDTH, radius: null, corners: null });
   check(shaped.shape).toBe("ellipse");
   const backToRect = layersOf(S.reduceStudio(withLayers([shaped]), { type: "UPDATE_LAYER", id: "b", patch: { shape: "rect" } }))[0];
   check([backToRect.shape, backToRect.box?.radius]).toEqual(["rect", null]);
@@ -1129,12 +1134,12 @@ counted("UPDATE_LAYER clamps every field, skips locked and missing layers and me
   check([unrounded.shape, unrounded.box?.radius]).toEqual(["arrow", null]);
   const rounded = layersOf(S.reduceStudio(withLayers([backToRect]), { type: "UPDATE_LAYER", id: "b", patch: { box: { radius: 12.6 } } }))[0];
   check(rounded.box?.radius).toBe(12.6);
-  const padded = layersOf(S.reduceStudio(base, { type: "UPDATE_LAYER", id: "c", patch: { padding: 500, shadow: { color: "#000000", x: 1, y: 2, blur: 400 } } }))[2];
-  check([padded.padding, padded.shadow]).toEqual([S.MAX_PADDING, { color: "#000000", x: 1, y: 2, blur: S.MAX_SHADOW_BLUR }]);
+  const padded = layersOf(S.reduceStudio(base, { type: "UPDATE_LAYER", id: "c", patch: { padding: 500, shadows: [{ color: "#000000", x: 1, y: 2, blur: 400, inset: false }] } }))[2];
+  check([padded.padding, padded.shadows]).toEqual([S.MAX_PADDING, [{ color: "#000000", x: 1, y: 2, blur: S.MAX_SHADOW_BLUR, inset: false }]]);
   const textPad = layersOf(S.reduceStudio(base, { type: "UPDATE_LAYER", id: "a", patch: { padding: 10 } }))[0];
   check(textPad.padding).toBeNull();
-  const badShadow = S.reduceStudio(base, { type: "UPDATE_LAYER", id: "a", patch: { shadow: { color: "purple", x: 1, y: 2, blur: 3 } } });
-  check(layersOf(badShadow)[0].shadow).toBeNull();
+  const badShadow = S.reduceStudio(base, { type: "UPDATE_LAYER", id: "a", patch: { shadows: [{ color: "purple", x: 1, y: 2, blur: 3, inset: false }] } });
+  check(layersOf(badShadow)[0].shadows).toEqual([]);
   const shrunk = layersOf(S.reduceStudio(withLayers([layer("a", "text", { keyframes: { x: [{ frame: 0, value: 0, easing: "linear" }, { frame: 15, value: 1, easing: "linear" }] } })]), { type: "UPDATE_LAYER", id: "a", patch: { duration: 10 } }))[0];
   check(shrunk.keyframes).toEqual({ x: Array.from({ length: 10 }, (_, f) => ({ frame: f, value: f / 15, easing: "linear" })) });
   const huePatch = { y: [{ frame: 3, value: 2, easing: "spring" }, { frame: 1, value: 1, easing: "bounce" as S.StudioEasing }, { frame: 1, value: 5 } as unknown as S.Keyframe], hue: [] } as unknown as S.StudioKeyframes;
@@ -1439,7 +1444,7 @@ counted("split and trim resample eased keyframes exactly at every frame", () => 
 });
 
 counted("a split inside a transition window bakes the transition into keyframes", () => {
-  const fade = layer("a", "text", { duration: 20, transitionIn: { kind: "fade", duration: 12, easing: "easeOut" } });
+  const fade = layer("a", "text", { duration: 20, transitionIn: { kind: "fade", duration: 12, delay: 0, easing: "easeOut" } });
   const base = withLayers([fade]);
   const opacityBefore = (frame: number): number | undefined => S.evalLayerAtFrame(layersOf(base)[0], frame, REEL)?.opacity;
   const split = S.reduceStudio(base, { type: "SPLIT_CLIP_AT", id: "a", frame: 6 });
@@ -1455,7 +1460,7 @@ counted("a split inside a transition window bakes the transition into keyframes"
   expectClose(right.keyframes.opacity?.[0]?.value ?? Number.NaN, opacityBefore(6) ?? Number.NaN, "the right piece starts at the original frame-6 opacity");
   expectClose(S.evalLayerAtFrame(right, 6, REEL)?.opacity ?? Number.NaN, opacityBefore(6) ?? Number.NaN, "the right piece at the cut");
   expectClose(S.evalLayerAtFrame(right, 11, REEL)?.opacity ?? Number.NaN, opacityBefore(11) ?? Number.NaN, "the right piece at the end of the window");
-  const slide = layer("b", "text", { duration: 20, transitionIn: { kind: "slideUp", duration: 12, easing: "easeOut" } });
+  const slide = layer("b", "text", { duration: 20, transitionIn: { kind: "slideUp", duration: 12, delay: 0, easing: "easeOut" } });
   const slideSplit = S.reduceStudio(withLayers([slide]), { type: "SPLIT_CLIP_AT", id: "b", frame: 6 });
   const slideLeft = layersOf(slideSplit)[0];
   const slideBase = withLayers([slide]);
@@ -1469,13 +1474,13 @@ counted("a split inside a transition window bakes the transition into keyframes"
     expectClose(baked.top, original.top, `slide left top ${frame}`);
     expectClose(baked.opacity, original.opacity, `slide left opacity ${frame}`);
   }
-  const wipe = layer("c", "text", { duration: 20, transitionIn: { kind: "wipe", duration: 12, easing: "easeOut" } });
+  const wipe = layer("c", "text", { duration: 20, transitionIn: { kind: "wipe", duration: 12, delay: 0, easing: "easeOut" } });
   const wipeSplit = S.reduceStudio(withLayers([wipe]), { type: "SPLIT_CLIP_AT", id: "c", frame: 6 });
   check([layersOf(wipeSplit)[0].transitionIn?.kind, layersOf(wipeSplit)[0].keyframes.opacity]).toEqual(["wipe", undefined]);
 });
 
 counted("a baked transition settles at its last frame, and a long bakeable transition is baked with at most MAX_KEYFRAMES samples", () => {
-  const fade = layer("a", "text", { duration: 60, transitionIn: { kind: "fade", duration: 20, easing: "linear" } });
+  const fade = layer("a", "text", { duration: 60, transitionIn: { kind: "fade", duration: 20, delay: 0, easing: "linear" } });
   const base = withLayers([fade]);
   const opacityBefore = (frame: number): number | undefined => S.evalLayerAtFrame(layersOf(base)[0], frame, REEL)?.opacity;
   const split = S.reduceStudio(base, { type: "SPLIT_CLIP_AT", id: "a", frame: 10 });
@@ -1483,11 +1488,11 @@ counted("a baked transition settles at its last frame, and a long bakeable trans
   for (const frame of [10, 15, 19, 20, 21, 59]) expectClose(S.evalLayerAtFrame(right, frame, REEL)?.opacity ?? Number.NaN, opacityBefore(frame) ?? Number.NaN, `fade right ${frame}`);
   const trimmed = layersOf(S.reduceStudio(base, { type: "TRIM_CLIP_START", id: "a", from: 10 }))[0];
   for (const frame of [10, 19, 20, 59]) expectClose(S.evalLayerAtFrame(trimmed, frame, REEL)?.opacity ?? Number.NaN, opacityBefore(frame) ?? Number.NaN, `fade trimmed ${frame}`);
-  const slide = layer("b", "text", { duration: 60, transitionIn: { kind: "slideUp", duration: 20, easing: "easeOut" } });
+  const slide = layer("b", "text", { duration: 60, transitionIn: { kind: "slideUp", duration: 20, delay: 0, easing: "easeOut" } });
   const slideBase = withLayers([slide]);
   const slideTrimmed = layersOf(S.reduceStudio(slideBase, { type: "TRIM_CLIP_START", id: "b", from: 10 }))[0];
   for (const frame of [10, 19, 20, 59]) expectClose(S.evalLayerAtFrame(slideTrimmed, frame, REEL)?.top ?? Number.NaN, S.evalLayerAtFrame(layersOf(slideBase)[0], frame, REEL)?.top ?? Number.NaN, `slide trimmed ${frame}`);
-  const long = layer("c", "text", { duration: 200, transitionIn: { kind: "fade", duration: 100, easing: "linear" } });
+  const long = layer("c", "text", { duration: 200, transitionIn: { kind: "fade", duration: 100, delay: 0, easing: "linear" } });
   const longBase = withLayers([long]);
   const longTrimmed = layersOf(S.reduceStudio(longBase, { type: "TRIM_CLIP_START", id: "c", from: 20 }))[0];
   check([longTrimmed.transitionIn, (longTrimmed.keyframes.opacity?.length ?? 0) <= S.MAX_KEYFRAMES]).toEqual([null, true]);
@@ -1495,7 +1500,7 @@ counted("a baked transition settles at its last frame, and a long bakeable trans
 });
 
 counted("a trim that shortens a clip below its transition window bakes the transition instead of re-timing it", () => {
-  const fadeIn = layer("a", "shape", { duration: 20, transitionIn: { kind: "fade", duration: 12, easing: "easeOut" } });
+  const fadeIn = layer("a", "shape", { duration: 20, transitionIn: { kind: "fade", duration: 12, delay: 0, easing: "easeOut" } });
   const base = withLayers([fadeIn]);
   const opacityBefore = (frame: number): number | undefined => S.evalLayerAtFrame(layersOf(base)[0], frame, REEL)?.opacity;
   const trimmed = layersOf(S.reduceStudio(base, { type: "TRIM_CLIP_END", id: "a", end: 5 }))[0];
@@ -1503,9 +1508,9 @@ counted("a trim that shortens a clip below its transition window bakes the trans
   for (const frame of [1, 2, 4]) expectClose(S.evalLayerAtFrame(trimmed, frame, REEL)?.opacity ?? Number.NaN, opacityBefore(frame) ?? Number.NaN, `fade-in trimmed ${frame}`);
   expectClose(S.evalLayerAtFrame(trimmed, 2, REEL)?.opacity ?? Number.NaN, 1 - (1 - 2 / 12) ** 3, "fade-in trimmed to 5 keeps opacity 0.421 at frame 2");
   const kept = layersOf(S.reduceStudio(base, { type: "TRIM_CLIP_END", id: "a", end: 12 }))[0];
-  check([kept.duration, kept.transitionIn, kept.keyframes]).toEqual([12, { kind: "fade", duration: 12, easing: "easeOut" }, {}]);
+  check([kept.duration, kept.transitionIn, kept.keyframes]).toEqual([12, { kind: "fade", duration: 12, delay: 0, easing: "easeOut" }, {}]);
   for (const frame of [1, 2, 4, 11]) expectClose(S.evalLayerAtFrame(kept, frame, REEL)?.opacity ?? Number.NaN, opacityBefore(frame) ?? Number.NaN, `fade-in kept ${frame}`);
-  const fadeOut = layer("b", "shape", { duration: 60, transitionOut: { kind: "fade", duration: 20, easing: "linear" } });
+  const fadeOut = layer("b", "shape", { duration: 60, transitionOut: { kind: "fade", duration: 20, delay: 0, easing: "linear" } });
   const outBase = withLayers([fadeOut]);
   const outBefore = (frame: number): number | undefined => S.evalLayerAtFrame(layersOf(outBase)[0], frame, REEL)?.opacity;
   const startTrimmed = layersOf(S.reduceStudio(outBase, { type: "TRIM_CLIP_START", id: "b", from: 50 }))[0];
@@ -1513,9 +1518,9 @@ counted("a trim that shortens a clip below its transition window bakes the trans
   for (const frame of [50, 55, 59]) expectClose(S.evalLayerAtFrame(startTrimmed, frame, REEL)?.opacity ?? Number.NaN, outBefore(frame) ?? Number.NaN, `fade-out trimmed ${frame}`);
   check([S.evalLayerAtFrame(startTrimmed, 55, REEL)?.opacity, S.evalLayerAtFrame(startTrimmed, 59, REEL)?.opacity]).toEqual([0.25, 0.050000000000000044]);
   const startKept = layersOf(S.reduceStudio(outBase, { type: "TRIM_CLIP_START", id: "b", from: 30 }))[0];
-  check([startKept.duration, startKept.transitionOut, startKept.keyframes]).toEqual([30, { kind: "fade", duration: 20, easing: "linear" }, {}]);
+  check([startKept.duration, startKept.transitionOut, startKept.keyframes]).toEqual([30, { kind: "fade", duration: 20, delay: 0, easing: "linear" }, {}]);
   for (const frame of [30, 50, 55, 59]) expectClose(S.evalLayerAtFrame(startKept, frame, REEL)?.opacity ?? Number.NaN, outBefore(frame) ?? Number.NaN, `fade-out kept ${frame}`);
-  const slid = layer("c", "shape", { duration: 30, transitionIn: { kind: "slideUp", duration: 20, easing: "easeOut" } });
+  const slid = layer("c", "shape", { duration: 30, transitionIn: { kind: "slideUp", duration: 20, delay: 0, easing: "easeOut" } });
   const slideBase = withLayers([slid]);
   const slideTrimmed = layersOf(S.reduceStudio(slideBase, { type: "TRIM_CLIP_END", id: "c", end: 8 }))[0];
   check([slideTrimmed.transitionIn, Object.keys(slideTrimmed.keyframes).sort()]).toEqual([null, ["opacity", "y"]]);
@@ -1529,7 +1534,7 @@ counted("a trim that shortens a clip below its transition window bakes the trans
     expectClose(baked.top, original.top, `slide trimmed top ${frame}`);
     expectClose(baked.opacity, original.opacity, `slide trimmed opacity ${frame}`);
   }
-  const popped = layer("p", "shape", { duration: 12, scale: 2, transitionOut: { kind: "scalePop", duration: 8, easing: "spring" } });
+  const popped = layer("p", "shape", { duration: 12, scale: 2, transitionOut: { kind: "scalePop", duration: 8, delay: 0, easing: "spring" } });
   const popTrimmed = layersOf(S.reduceStudio(withLayers([popped]), { type: "TRIM_CLIP_START", id: "p", from: 5 }))[0];
   check([popTrimmed.duration, popTrimmed.transitionOut, Object.keys(popTrimmed.keyframes).sort()]).toEqual([7, null, ["opacity", "scale"]]);
   const popBase = withLayers([popped]);
@@ -1559,15 +1564,15 @@ counted("duplicate and paste offset a keyframed copy by 16 px at every frame", (
 });
 
 counted("the Start and Duration fields bake a transition the shorter clip would re-time, and keep keyframes local to the clip", () => {
-  const fade = layer("a", "shape", { duration: 60, transitionIn: { kind: "fade", duration: 12, easing: "easeOut" } });
+  const fade = layer("a", "shape", { duration: 60, transitionIn: { kind: "fade", duration: 12, delay: 0, easing: "easeOut" } });
   const base = withLayers([fade]);
   const before = (frame: number): number | undefined => S.evalLayerAtFrame(layersOf(base)[0], frame, REEL)?.opacity;
   const shorter = layersOf(S.reduceStudio(base, { type: "UPDATE_LAYER", id: "a", patch: { duration: 5 } }))[0];
   check(shorter.transitionIn).toBeNull();
   for (const frame of [0, 2, 4]) expectClose(S.evalLayerAtFrame(shorter, frame, REEL)?.opacity ?? 0, before(frame) ?? 0, `shorter ${frame}`);
   const kept = layersOf(S.reduceStudio(base, { type: "UPDATE_LAYER", id: "a", patch: { duration: 12 } }))[0];
-  check(kept.transitionIn).toEqual({ kind: "fade", duration: 12, easing: "easeOut" });
-  const out = layer("b", "shape", { duration: 60, transitionOut: { kind: "fade", duration: 20, easing: "linear" } });
+  check(kept.transitionIn).toEqual({ kind: "fade", duration: 12, delay: 0, easing: "easeOut" });
+  const out = layer("b", "shape", { duration: 60, transitionOut: { kind: "fade", duration: 20, delay: 0, easing: "linear" } });
   const outBase = withLayers([out]);
   const outBefore = (frame: number): number | undefined => S.evalLayerAtFrame(layersOf(outBase)[0], frame, REEL)?.opacity ?? 0;
   const late = layersOf(S.reduceStudio(outBase, { type: "UPDATE_LAYER", id: "b", patch: { duration: 50 } }))[0];
@@ -1642,10 +1647,10 @@ counted("a handle resize on a scaled layer resizes the drawn box, which stays ce
 });
 
 counted("extending a clip keeps its out transition at the new end, and shortening still bakes it", () => {
-  const fade = layer("a", "shape", { duration: 30, transitionOut: { kind: "fade", duration: 8, easing: "linear" } });
+  const fade = layer("a", "shape", { duration: 30, transitionOut: { kind: "fade", duration: 8, delay: 0, easing: "linear" } });
   const base = withLayers([fade]);
   const longer = layersOf(S.reduceStudio(base, { type: "UPDATE_LAYER", id: "a", patch: { duration: 60 } }))[0];
-  const fadeOut = { kind: "fade", duration: 8, easing: "linear" } as const;
+  const fadeOut = { kind: "fade", duration: 8, delay: 0, easing: "linear" } as const;
   check([longer.transitionOut, longer.keyframes.opacity]).toEqual([fadeOut, undefined]);
   check([29, 51, 55, 59].map((frame) => S.evalLayerAtFrame(longer, frame, REEL)?.opacity)).toEqual([1, 1, 0.625, 0.125]);
   const extended = S.reduceStudio(base, { type: "TRIM_CLIP_END", id: "a", end: 60 });
@@ -1655,12 +1660,12 @@ counted("extending a clip keeps its out transition at the new end, and shortenin
   check([to56.duration, to56.transitionOut, to56.keyframes.opacity?.map((keyframe) => [keyframe.frame, keyframe.value])]).toEqual([56, null, [[52, 1], [53, 0.875], [54, 0.75], [55, 0.625]]]);
   const to20 = layersOf(S.reduceStudio(extended, { type: "TRIM_CLIP_END", id: "a", end: 20 }))[0];
   check([to20.duration, to20.transitionOut, to20.keyframes.opacity, S.evalLayerAtFrame(to20, 19, REEL)?.opacity]).toEqual([20, null, undefined, 1]);
-  const slide = layer("s", "shape", { y: 324, duration: 30, transitionOut: { kind: "slideUp", duration: 8, easing: "linear" } });
+  const slide = layer("s", "shape", { y: 324, duration: 30, transitionOut: { kind: "slideUp", duration: 8, delay: 0, easing: "linear" } });
   const slideBase = withLayers([slide]);
   const byHandle = layersOf(S.reduceStudio(slideBase, { type: "TRIM_CLIP_END", id: "s", end: 60 }))[0];
   const byField = layersOf(S.reduceStudio(slideBase, { type: "UPDATE_LAYER", id: "s", patch: { duration: 60 } }))[0];
   for (const slideLonger of [byHandle, byField]) {
-    check([slideLonger.transitionOut, slideLonger.keyframes.y, [29, 51, 52, 59].map((frame) => S.evalLayerAtFrame(slideLonger, frame, REEL)?.top)]).toEqual([{ kind: "slideUp", duration: 8, easing: "linear" }, undefined, [324, 324, 324, 985.5]]);
+    check([slideLonger.transitionOut, slideLonger.keyframes.y, [29, 51, 52, 59].map((frame) => S.evalLayerAtFrame(slideLonger, frame, REEL)?.top)]).toEqual([{ kind: "slideUp", duration: 8, delay: 0, easing: "linear" }, undefined, [324, 324, 324, 985.5]]);
   }
 });
 
@@ -1682,11 +1687,11 @@ counted("align reads the rotated drawn box", () => {
 });
 
 counted("align measures the layer itself, not its entrance or exit transition", () => {
-  const sliding = layer("a", "shape", { x: 100, y: 100, width: 400, height: 100, duration: 40, transitionIn: { kind: "slideRight", duration: 10, easing: "linear" } });
+  const sliding = layer("a", "shape", { x: 100, y: 100, width: 400, height: 100, duration: 40, transitionIn: { kind: "slideRight", duration: 10, delay: 0, easing: "linear" } });
   check(S.evalLayerAtFrame(sliding, 5, REEL)?.left).toBe(-150);
   const aligned = layersOf(S.reduceStudio(withLayers([sliding], { selectedIds: ["a"], frame: 5 }), { type: "ALIGN_SELECTED", edge: "right" }))[0];
   check([aligned.x, S.evalLayerAtFrame(aligned, 5, REEL)?.left, S.evalLayerAtFrame(aligned, 20, REEL)?.left]).toEqual([1520, 560, 1520]);
-  const popped = layer("p", "shape", { x: 0, y: 0, width: 400, height: 100, duration: 40, transitionIn: { kind: "scalePop", duration: 10, easing: "linear" } });
+  const popped = layer("p", "shape", { x: 0, y: 0, width: 400, height: 100, duration: 40, transitionIn: { kind: "scalePop", duration: 10, delay: 0, easing: "linear" } });
   const centered = layersOf(S.reduceStudio(withLayers([popped], { selectedIds: ["p"], frame: 5 }), { type: "ALIGN_SELECTED", edge: "right" }))[0];
   check([centered.x, centered.scale]).toEqual([1520, 1]);
 });
@@ -1720,20 +1725,20 @@ counted("a pasted clip lands inside the composition, with its keyframes and tran
     from: 19,
     duration: 41,
     keyframes: { x: [{ frame: 0, value: 100, easing: "linear" }, { frame: 20, value: 300, easing: "easeIn" }, { frame: 40, value: 500, easing: "linear" }] },
-    transitionIn: { kind: "fade", duration: 4, easing: "easeOut" },
-    transitionOut: { kind: "slideUp", duration: 12, easing: "linear" },
+    transitionIn: { kind: "fade", duration: 4, delay: 0, easing: "easeOut" },
+    transitionOut: { kind: "slideUp", duration: 12, delay: 0, easing: "linear" },
   });
   const keyedCopied = S.reduceStudio(withLayers([keyed], { comps: [REEL, STILL, tiny], selectedIds: ["k"] }), { type: "COPY_SELECTED" });
   const pasted = layersOf(S.reduceStudio(S.reduceStudio(keyedCopied, { type: "SWITCH_COMP", id: "tiny" }), { type: "PASTE_CLIPBOARD" }))[0];
   const frames = pasted.keyframes.x?.map((keyframe) => keyframe.frame) ?? [];
   check([pasted.from, pasted.duration, frames, new Set(frames).size === frames.length, frames.every((frame) => frame < 11)]).toEqual([19, 11, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10], true, true]);
-  check([pasted.transitionIn, pasted.transitionOut]).toEqual([{ kind: "fade", duration: 4, easing: "easeOut" }, null]);
+  check([pasted.transitionIn, pasted.transitionOut]).toEqual([{ kind: "fade", duration: 4, delay: 0, easing: "easeOut" }, null]);
   const left = (item: S.StudioLayer, frame: number): number => S.evalLayerAtFrame(item, frame, comp)?.left ?? Number.NaN;
   check([1, 5, 10].map((local) => left(pasted, 19 + local) - left(keyed, 19 + local))).toEqual([16, 16, 16]);
-  const fitted = layer("f", "shape", { from: 0, duration: 60, transitionIn: { kind: "wipe", duration: 6, easing: "linear" }, transitionOut: { kind: "blur", duration: 8, easing: "linear" } });
+  const fitted = layer("f", "shape", { from: 0, duration: 60, transitionIn: { kind: "wipe", duration: 6, delay: 0, easing: "linear" }, transitionOut: { kind: "blur", duration: 8, delay: 0, easing: "linear" } });
   const fittedCopied = S.reduceStudio(withLayers([fitted], { comps: [REEL, STILL, tiny], selectedIds: ["f"] }), { type: "COPY_SELECTED" });
   const inTinyWhole = layersOf(S.reduceStudio(S.reduceStudio(fittedCopied, { type: "SWITCH_COMP", id: "tiny" }), { type: "PASTE_CLIPBOARD" }))[0];
-  check([inTinyWhole.from, inTinyWhole.duration, inTinyWhole.transitionIn, inTinyWhole.transitionOut, Object.keys(inTinyWhole.keyframes)]).toEqual([0, 30, { kind: "wipe", duration: 6, easing: "linear" }, null, []]);
+  check([inTinyWhole.from, inTinyWhole.duration, inTinyWhole.transitionIn, inTinyWhole.transitionOut, Object.keys(inTinyWhole.keyframes)]).toEqual([0, 30, { kind: "wipe", duration: 6, delay: 0, easing: "linear" }, null, []]);
 });
 
 counted("a clip pasted into a shorter composition is cut like TRIM_CLIP_END, so every kept frame draws as the source's", () => {
@@ -1764,31 +1769,31 @@ counted("a clip pasted into a shorter composition is cut like TRIM_CLIP_END, so 
     const placed = S.evalLayerAtFrame(item, frame, comp);
     return placed === null ? [Number.NaN] : [placed.opacity, placed.blur];
   };
-  const star = layer("star", "shape", { shape: "star", width: 120, height: 120, duration: 60, transitionOut: { kind: "blur", duration: 10, easing: "linear" } });
+  const star = layer("star", "shape", { shape: "star", width: 120, height: 120, duration: 60, transitionOut: { kind: "blur", duration: 10, delay: 0, easing: "linear" } });
   const starPiece = pasteInto(star);
   check([starPiece.from, starPiece.duration, starPiece.transitionOut, Object.keys(starPiece.keyframes)]).toEqual([0, 30, null, []]);
   check([20, 24, 28, 29].map((frame) => at(starPiece, frame))).toEqual([[1, 0], [1, 0], [1, 0], [1, 0]]);
   drawsLikeTheSource(starPiece, star, "star");
-  const title = layer("title", "text", { duration: 40, transitionOut: { kind: "fade", duration: 8, easing: "easeInOut" } });
+  const title = layer("title", "text", { duration: 40, transitionOut: { kind: "fade", duration: 8, delay: 0, easing: "easeInOut" } });
   const titlePiece = pasteInto(title);
   check([titlePiece.duration, titlePiece.transitionOut, Object.keys(titlePiece.keyframes)]).toEqual([30, null, []]);
   check([24, 28, 29].map((frame) => at(titlePiece, frame))).toEqual([[1, 0], [1, 0], [1, 0]]);
   drawsLikeTheSource(titlePiece, title, "title");
   const keyed = { x: [{ frame: 0, value: 100, easing: "linear" }, { frame: 39, value: 500, easing: "linear" }] };
-  const clip = layer("clip", "shape", { from: 10, duration: 41, y: 324, keyframes: { x: [{ frame: 0, value: 100, easing: "linear" }, { frame: 40, value: 500, easing: "linear" }] }, transitionOut: { kind: "slideUp", duration: 12, easing: "linear" } });
+  const clip = layer("clip", "shape", { from: 10, duration: 41, y: 324, keyframes: { x: [{ frame: 0, value: 100, easing: "linear" }, { frame: 40, value: 500, easing: "linear" }] }, transitionOut: { kind: "slideUp", duration: 12, delay: 0, easing: "linear" } });
   const clipPiece = pasteInto(clip);
   check([clipPiece.from, clipPiece.duration, clipPiece.transitionOut, Object.keys(clipPiece.keyframes)]).toEqual([10, 20, null, ["x"]]);
   check(clipPiece.keyframes.x?.map((keyframe) => [keyframe.frame, keyframe.value])).toEqual(Array.from({ length: 20 }, (_, frame) => [frame, 116 + 10 * frame]));
   check([20, 25, 29].map((frame) => S.evalLayerAtFrame(clipPiece, frame, comp)?.top)).toEqual([340, 340, 340]);
   drawsLikeTheSource(clipPiece, clip, "clip");
-  const straddle = layer("straddle", "shape", { from: 10, duration: 40, y: 324, keyframes: keyed, transitionOut: { kind: "slideUp", duration: 22, easing: "linear" } });
+  const straddle = layer("straddle", "shape", { from: 10, duration: 40, y: 324, keyframes: keyed, transitionOut: { kind: "slideUp", duration: 22, delay: 0, easing: "linear" } });
   const straddlePiece = pasteInto(straddle);
   check([straddlePiece.from, straddlePiece.duration, straddlePiece.transitionOut, Object.keys(straddlePiece.keyframes)]).toEqual([10, 20, null, ["x", "y", "opacity"]]);
   check([straddlePiece.keyframes.y?.map((keyframe) => keyframe.frame), straddlePiece.keyframes.opacity?.map((keyframe) => keyframe.value)]).toEqual([[18, 19], [1, 1]]);
   drawsLikeTheSource(straddlePiece, straddle, "straddle");
-  const fitted = layer("fitted", "shape", { from: 0, duration: 30, transitionIn: { kind: "wipe", duration: 6, easing: "linear" }, transitionOut: { kind: "blur", duration: 8, easing: "linear" } });
+  const fitted = layer("fitted", "shape", { from: 0, duration: 30, transitionIn: { kind: "wipe", duration: 6, delay: 0, easing: "linear" }, transitionOut: { kind: "blur", duration: 8, delay: 0, easing: "linear" } });
   const fittedPiece = pasteInto(fitted);
-  check([fittedPiece.from, fittedPiece.duration, fittedPiece.transitionIn, fittedPiece.transitionOut, Object.keys(fittedPiece.keyframes)]).toEqual([0, 30, { kind: "wipe", duration: 6, easing: "linear" }, { kind: "blur", duration: 8, easing: "linear" }, []]);
+  check([fittedPiece.from, fittedPiece.duration, fittedPiece.transitionIn, fittedPiece.transitionOut, Object.keys(fittedPiece.keyframes)]).toEqual([0, 30, { kind: "wipe", duration: 6, delay: 0, easing: "linear" }, { kind: "blur", duration: 8, delay: 0, easing: "linear" }, []]);
   drawsLikeTheSource(fittedPiece, fitted, "fitted");
   check([S.reduceStudio(withLayers([layer("plain")], { comps: [REEL, STILL, short], selectedIds: ["plain"] }), { type: "DUPLICATE_SELECTED" }).documents.reel.layers[1].keyframes, Object.keys(pasteInto(layer("plain")).keyframes)]).toEqual([{}, []]);
   check(Object.keys(pasteInto(layer("yonly", "shape", { keyframes: { y: [{ frame: 0, value: 5, easing: "linear" }] } })).keyframes)).toEqual(["y"]);
@@ -1809,8 +1814,8 @@ counted("SPLIT_CLIP_AT conserves the clip and divides keyframes and transitions"
     from: 10,
     duration: 30,
     name: "Clip",
-    transitionIn: { kind: "fade", duration: 5, easing: "linear" },
-    transitionOut: { kind: "wipe", duration: 6, easing: "spring" },
+    transitionIn: { kind: "fade", duration: 5, delay: 0, easing: "linear" },
+    transitionOut: { kind: "wipe", duration: 6, delay: 0, easing: "spring" },
     keyframes: { x: [{ frame: 0, value: 0, easing: "linear" }, { frame: 20, value: 40, easing: "easeOut" }, { frame: 29, value: 58, easing: "linear" }], opacity: [{ frame: 25, value: 0.5, easing: "linear" }] },
   });
   const base = withLayers([layer("z"), source, layer("q")], { nextId: 9 });
@@ -1820,7 +1825,7 @@ counted("SPLIT_CLIP_AT conserves the clip and divides keyframes and transitions"
   check(left.keyframes).toEqual({ x: Array.from({ length: 20 }, (_, frame) => ({ frame, value: 2 * frame, easing: "linear" })), opacity: [{ frame: 0, value: 0.5, easing: "linear" }] });
   check(right.keyframes).toEqual({ x: [{ frame: 0, value: 40, easing: "easeOut" }, { frame: 9, value: 58, easing: "linear" }], opacity: [{ frame: 5, value: 0.5, easing: "linear" }] });
   check([left.transitionIn, left.transitionOut, right.transitionIn, right.transitionOut]).toEqual([
-    { kind: "fade", duration: 5, easing: "linear" }, null, null, { kind: "wipe", duration: 6, easing: "spring" },
+    { kind: "fade", duration: 5, delay: 0, easing: "linear" }, null, null, { kind: "wipe", duration: 6, delay: 0, easing: "spring" },
   ]);
   check([left.x, right.x, right.text?.text]).toEqual([0, 0, "Text"]);
   check([next.selectedIds, next.nextId, next.undoStack.length]).toEqual([["layer-9"], 10, 1]);
@@ -1954,11 +1959,11 @@ counted("SET_KEYFRAME, DELETE_KEYFRAME and SET_KEYFRAME_EASING keep each propert
 
 counted("SET_TRANSITION validates the transition and stores null", () => {
   const base = withLayers([layer("a"), layer("b", "shape", { locked: true })]);
-  const next = S.reduceStudio(base, { type: "SET_TRANSITION", id: "a", edge: "in", transition: { kind: "slideDown", duration: 900, easing: "easeIn" } });
-  check([layersOf(next)[0].transitionIn, layersOf(next)[0].transitionOut]).toEqual([{ kind: "slideDown", duration: 240, easing: "easeIn" }, null]);
+  const next = S.reduceStudio(base, { type: "SET_TRANSITION", id: "a", edge: "in", transition: { kind: "slideDown", duration: 900, delay: 0, easing: "easeIn" } });
+  check([layersOf(next)[0].transitionIn, layersOf(next)[0].transitionOut]).toEqual([{ kind: "slideDown", duration: 240, delay: 0, easing: "easeIn" }, null]);
   check([next.dirty, next.undoStack.length]).toEqual([true, 1]);
-  const defaulted = layersOf(S.reduceStudio(next, { type: "SET_TRANSITION", id: "a", edge: "out", transition: { kind: "blur", duration: 0, easing: "bounce" as S.StudioEasing } }))[0];
-  check(defaulted.transitionOut).toEqual({ kind: "blur", duration: 1, easing: "easeOut" });
+  const defaulted = layersOf(S.reduceStudio(next, { type: "SET_TRANSITION", id: "a", edge: "out", transition: { kind: "blur", duration: 0, delay: 0, easing: "bounce" as S.StudioEasing } }))[0];
+  check(defaulted.transitionOut).toEqual({ kind: "blur", duration: 1, delay: 0, easing: "easeOut" });
   check(S.reduceStudio(next, { type: "SET_TRANSITION", id: "a", edge: "in", transition: { kind: "zoom", duration: 4, easing: "linear" } as unknown as S.StudioTransition })).toBe(next);
   check(S.reduceStudio(next, { type: "SET_TRANSITION", id: "b", edge: "in", transition: null })).toBe(next);
   check(layersOf(S.reduceStudio(next, { type: "SET_TRANSITION", id: "a", edge: "in", transition: null }))[0].transitionIn).toBeNull();
@@ -2244,7 +2249,7 @@ counted("ease, sample and transitionProgress follow the Rust formulas", () => {
   check(S.sample(x, 40, 50)).toBe(400);
   check(S.sample([], 3, 50)).toBe(50);
   check(S.sample(undefined, 3, 50)).toBe(50);
-  const fade: S.StudioTransition = { kind: "fade", duration: 6, easing: "linear" };
+  const fade: S.StudioTransition = { kind: "fade", duration: 6, delay: 0, easing: "linear" };
   check(S.transitionProgress(fade, 0, 20, false)).toBe(0);
   check(S.transitionProgress(fade, 3, 20, false)).toBe(0.5);
   check(S.transitionProgress(fade, 6, 20, false)).toBeNull();
@@ -2320,11 +2325,11 @@ counted("the fixture parses, round-trips through the sidecar and serialises to i
     { frame: 20, value: 120, easing: "easeIn" },
     { frame: 39, value: 200, easing: "linear" },
   ]);
-  check(parsed.reel.layers[2].transitionIn).toEqual({ kind: "slideDown", duration: 10, easing: "easeOut" });
-  check(parsed.reel.layers[2].transitionOut).toEqual({ kind: "slideRight", duration: 10, easing: "easeOut" });
+  check(parsed.reel.layers[2].transitionIn).toEqual({ kind: "slideDown", duration: 10, delay: 0, easing: "easeOut" });
+  check(parsed.reel.layers[2].transitionOut).toEqual({ kind: "slideRight", duration: 10, delay: 0, easing: "easeOut" });
   check(parsed.reel.layers[0].text).toEqual({ text: "Reel", fontFamily: "Space Grotesk", fontSize: 64, fontWeight: 700, letterSpacing: -1, lineHeight: 1.1, align: "left", color: "#ffffff", fontStyle: "normal", textTransform: "none", textDecoration: "none", maxWidth: null, stroke: null, strokeWidth: 0, verticalAlign: "middle" });
-  check(parsed.reel.layers[0].shadow).toBeNull();
-  check(parsed.reel.layers[3].box).toEqual({ fill: "#34d399", stroke: null, strokeWidth: 0, radius: null });
+  check(parsed.reel.layers[0].shadows).toEqual([]);
+  check(parsed.reel.layers[3].box).toEqual({ fill: "#34d399", stroke: null, strokeWidth: 0, radius: null, corners: null });
   check(parsed.reel.layers[4].box).toMatchObject({ stroke: "#a78bfa", strokeWidth: 4 });
   check(parsed.reel.layers[5]).toMatchObject({ locked: true, opacity: 0.6, text: { fontWeight: 500 } });
   check(parsed.reel.markers).toEqual([{ frame: 12, label: "Intro" }, { frame: 50, label: "" }]);
@@ -2355,7 +2360,7 @@ counted("the fixture parses, round-trips through the sidecar and serialises to i
   check(S.serializeLayer(parsed.reel.layers[4]).opacity).toBe(1);
   check(json(S.serializeLayer(parsed.reel.layers[1]).keyframes)).toBe('{"scale":[{"frame":0,"value":0.8,"easing":"spring"},{"frame":12,"value":1,"easing":"linear"}]}');
   check(S.serializeLayer(parsed.reel.layers[5]).shadow).toBeNull();
-  const coloured = S.serializeLayer({ ...parsed.reel.layers[0], shadow: { color: "#AbCdEf80", x: 2, y: -0, blur: 3.5 } });
+  const coloured = S.serializeLayer({ ...parsed.reel.layers[0], shadows: [{ color: "#AbCdEf80", x: 2, y: -0, blur: 3.5, inset: false }] });
   check(coloured.shadow).toEqual({ color: "#abcdef80", x: 2, y: 0, blur: 3.5 });
   check(S.serializeStudioSidecar(studio(), ["still", "reel", "still"]).compositions).toEqual(S.serializeStudioSidecar(studio()).compositions);
 });
@@ -2491,7 +2496,7 @@ counted("parse rejects every violation naming the field, as Rust does", () => {
   check(S.parseStudioSidecar('{"format":1,"compositions":{}}', fpsOf)).toEqual({});
   check(S.parseStudioSidecar({ format: 1, extra: true, compositions: {} }, fpsOf)).toEqual({});
   check(parseDocument({ layers: [{ id: "a", kind: "text", text: "hi", keyframes: { x: [{ frame: 3, value: 1 }, { frame: 1, value: 0 }] } }] }).layers[0].keyframes.x).toEqual([{ frame: 1, value: 0, easing: "linear" }, { frame: 3, value: 1, easing: "linear" }]);
-  check(parseDocument({ layers: [{ id: "a", kind: "text", text: "hi", shadow: { color: "#000000" }, transitionIn: { kind: "wipe" }, transitionOut: null }] }).layers[0]).toMatchObject({ shadow: { color: "#000000", x: 0, y: 0, blur: 0 }, transitionIn: { kind: "wipe", duration: 12, easing: "easeOut" }, transitionOut: null });
+  check(parseDocument({ layers: [{ id: "a", kind: "text", text: "hi", shadow: { color: "#000000" }, transitionIn: { kind: "wipe" }, transitionOut: null }] }).layers[0]).toMatchObject({ shadows: [{ color: "#000000", x: 0, y: 0, blur: 0, inset: false }], transitionIn: { kind: "wipe", duration: 12, easing: "easeOut" }, transitionOut: null });
   check(parseDocument({ markers: [{ frame: 9, label: "Last" }, { frame: 3 }] }).markers).toEqual([{ frame: 3, label: "" }, { frame: 9, label: "Last" }]);
   check(parseDocument({ layers: null, markers: null })).toEqual({ layers: [], markers: [] });
   const full = parseDocument({ layers: Array.from({ length: 1024 }, (_, i) => ({ id: `l_${i}`, kind: "text", text: "x" })), markers: Array.from({ length: 1024 }, (_, i) => ({ frame: i })) });
@@ -2531,13 +2536,13 @@ counted("every sidecar the Web Studio writes loads and serialises back unchanged
   check([rich.documents.reel.layers.length, rich.documents.reel.markers.length]).toEqual([6, 3]);
   check(json(S.serializeStudioSidecar(rich))).toBe(json(WEB_RICH));
   const [headline, plate, burst, pointer, tag, logo] = rich.documents.reel.layers;
-  check(headline).toMatchObject({ kind: "text", blend: "plus-lighter", blur: 100, backdropBlur: 0, x: -100000, rotation: 36000, scale: 100, shadow: { x: -100000, blur: 200 }, text: { fontFamily: FAMILY_40, fontSize: 2000, fontStyle: "italic", textTransform: "capitalize", textDecoration: "line-through", maxWidth: 100000, color: "#abcdef80" }, keyframes: { scale: [{ frame: 0, value: 0.01, easing: "linear" }, { frame: 599, value: 100, easing: "spring" }] } });
+  check(headline).toMatchObject({ kind: "text", blend: "plus-lighter", blur: 100, backdropBlur: 0, x: -100000, rotation: 36000, scale: 100, shadows: [{ x: -100000, blur: 200, inset: false }], text: { fontFamily: FAMILY_40, fontSize: 2000, fontStyle: "italic", textTransform: "capitalize", textDecoration: "line-through", maxWidth: 100000, color: "#abcdef80" }, keyframes: { scale: [{ frame: 0, value: 0.01, easing: "linear" }, { frame: 599, value: 100, easing: "spring" }] } });
   check([...headline.text!.text].length).toBe(4000);
   check(headline.keyframes.x?.length).toBe(S.MAX_KEYFRAMES);
   check(plate).toMatchObject({ kind: "shape", backdropBlur: 100, from: S.MAX_FRAMES, box: { fill: { angle: 360, stops: [{ at: 0, color: "#ff000080" }, { at: 0.5, color: "#00ff00" }, { at: 1, color: "#0000ff" }] }, stroke: "#000000", strokeWidth: 200, radius: 400 }, starPoints: 5, headLength: 24 });
   check([burst.shape, burst.starPoints, burst.starInner, burst.box?.radius, burst.blend]).toEqual(["star", 24, 0.95, null, "color-dodge"]);
   check([pointer.shape, pointer.headLength, pointer.headAngle, pointer.blur]).toEqual(["arrow", 120, 80, 0.5]);
-  check(tag).toMatchObject({ kind: "badge", blend: "multiply", blur: 1.5, backdropBlur: 4, padding: 400, box: { fill: { angle: 0, stops: [{ at: 0, color: "#ff0000" }, { at: 1, color: "#0000ff" }] }, radius: 0 }, text: { text: "", fontSize: 1, fontWeight: 100, letterSpacing: -20, lineHeight: 0.5, textTransform: "lowercase", textDecoration: "underline" }, shadow: { blur: 200 } });
+  check(tag).toMatchObject({ kind: "badge", blend: "multiply", blur: 1.5, backdropBlur: 4, padding: 400, box: { fill: { angle: 0, stops: [{ at: 0, color: "#ff0000" }, { at: 1, color: "#0000ff" }] }, radius: 0 }, text: { text: "", fontSize: 1, fontWeight: 100, letterSpacing: -20, lineHeight: 0.5, textTransform: "lowercase", textDecoration: "underline" }, shadows: [{ blur: 200 }] });
   check(logo).toMatchObject({ kind: "image", src: "assets/Logo.PNG", fit: "scale-down", blend: "screen", box: { fill: null, stroke: "#ffffff40", strokeWidth: 2, radius: 12 } });
   check(Object.keys(S.serializeLayer(burst))).toEqual(["id", "kind", "name", "visible", "locked", "from", "duration", "x", "y", "width", "height", "rotation", "opacity", "scale", "shadow", "keyframes", "transitionIn", "transitionOut", "blend", "fill", "stroke", "strokeWidth", "shape", "starPoints", "starInner"]);
   check(Object.keys(S.serializeLayer(logo))).toEqual(["id", "kind", "name", "visible", "locked", "from", "duration", "x", "y", "width", "height", "rotation", "opacity", "scale", "shadow", "keyframes", "transitionIn", "transitionOut", "blend", "fill", "stroke", "strokeWidth", "radius", "src", "fit"]);
@@ -2565,7 +2570,7 @@ counted("markers survive Save and come back sorted, with or without a label", ()
 counted("a split inside a scalePop window bakes scale keyframes the sidecar accepts", () => {
   let state = S.initialStudioState({ comps: [MAIN], activeCompId: "main", documents: { main: { layers: [], markers: [] } } });
   state = S.reduceStudio(state, { type: "ADD_LAYER", kind: "badge" });
-  state = S.reduceStudio(state, { type: "UPDATE_LAYER", id: "layer-1", patch: { transitionIn: { kind: "scalePop", duration: 8, easing: "spring" }, scale: 0.5 } });
+  state = S.reduceStudio(state, { type: "UPDATE_LAYER", id: "layer-1", patch: { transitionIn: { kind: "scalePop", duration: 8, delay: 0, easing: "spring" }, scale: 0.5 } });
   const before = layersOf(state)[0];
   state = S.reduceStudio(state, { type: "SPLIT_CLIP_AT", id: "layer-1", frame: 3 });
   const pieces = state.documents.main.layers;
@@ -2579,7 +2584,7 @@ counted("a split inside a scalePop window bakes scale keyframes the sidecar acce
   }
   check(pieces[0].keyframes.scale?.[0]).toEqual({ frame: 0, value: S.MIN_SCALE, easing: "linear" });
   check(S.parseStudioSidecar(S.sidecarText(S.serializeStudioSidecar(state)), fpsOf).main.layers.map((layer) => layer.keyframes)).toEqual(pieces.map((piece) => piece.keyframes));
-  check(before.transitionIn).toEqual({ kind: "scalePop", duration: 8, easing: "spring" });
+  check(before.transitionIn).toEqual({ kind: "scalePop", duration: 8, delay: 0, easing: "spring" });
 });
 
 counted("a keyframe at or past the clip's end lands on its last frame, and cuts keep every keyframe inside the clip", () => {
@@ -2592,10 +2597,10 @@ counted("a keyframe at or past the clip's end lands on its last frame, and cuts 
   check(nudged.keyframes.x!.at(-1)?.frame).toBe(39);
   check(S.setAnimated(animated, "y", 5, 100).keyframes.y).toBeUndefined();
   check(S.setAnimated({ ...animated, keyframes: { ...animated.keyframes, y: [{ frame: 0, value: 0, easing: "linear" }] } }, "y", 5, 100).keyframes.y?.at(-1)?.frame).toBe(39);
-  const fadeOut = layer("f", "shape", { duration: 20, transitionOut: { kind: "fade", duration: 12, easing: "easeOut" } });
+  const fadeOut = layer("f", "shape", { duration: 20, transitionOut: { kind: "fade", duration: 12, delay: 0, easing: "easeOut" } });
   const [left, right] = layersOf(S.reduceStudio(withLayers([fadeOut]), { type: "SPLIT_CLIP_AT", id: "f", frame: 12 }));
   const trimmed = layersOf(S.reduceStudio(withLayers([fadeOut]), { type: "TRIM_CLIP_START", id: "f", from: 10 }))[0];
-  const endTrim = layersOf(S.reduceStudio(withLayers([layer("i", "shape", { duration: 20, transitionIn: { kind: "fade", duration: 12, easing: "easeOut" } })]), { type: "TRIM_CLIP_END", id: "i", end: 5 }))[0];
+  const endTrim = layersOf(S.reduceStudio(withLayers([layer("i", "shape", { duration: 20, transitionIn: { kind: "fade", duration: 12, delay: 0, easing: "easeOut" } })]), { type: "TRIM_CLIP_END", id: "i", end: 5 }))[0];
   for (const piece of [left, right, trimmed, endTrim]) {
     check(Object.values(piece.keyframes).flat().every((keyframe) => Number.isInteger(keyframe.frame) && keyframe.frame >= 0 && keyframe.frame < piece.duration)).toBe(true);
   }
@@ -2620,16 +2625,16 @@ counted("UPDATE_LAYER accepts the superset fields inside Rust's ranges and refus
   const a = layersOf(next)[0];
   check(a).toMatchObject({ blend: "multiply", blur: S.MAX_BLUR, backdropBlur: 0, starPoints: S.MAX_STAR_POINTS, starInner: S.MIN_STAR_INNER, headAngle: S.MIN_HEAD_ANGLE, headLength: 24, box: { strokeWidth: S.MAX_STROKE_WIDTH, fill: "#86aaff" } });
   check([layersOf(next)[1], layersOf(next)[2], layersOf(next)[3]]).toEqual([base.documents.reel.layers[1], base.documents.reel.layers[2], base.documents.reel.layers[3]]);
-  const b = layersOf(S.reduceStudio(withLayers([layer("b", "badge")]), { type: "UPDATE_LAYER", id: "b", patch: { backdropBlur: 4, blend: "dodge", padding: 500, shadow: { color: "#000000", x: 5e5, blur: 300 }, box: { fill: { angle: 90, stops: [{ at: 0, color: "#FF0000" }, { at: 1, color: "#0000ff" }] } } } }))[0];
-  check(b).toMatchObject({ backdropBlur: 4, blend: "normal", padding: S.MAX_PADDING, shadow: { color: "#000000", x: S.MAX_COORDINATE, y: 0, blur: S.MAX_SHADOW_BLUR }, box: { fill: { angle: 90, stops: [{ at: 0, color: "#ff0000" }, { at: 1, color: "#0000ff" }] }, radius: 8 } });
+  const b = layersOf(S.reduceStudio(withLayers([layer("b", "badge")]), { type: "UPDATE_LAYER", id: "b", patch: { backdropBlur: 4, blend: "dodge", padding: 500, shadows: [{ color: "#000000", x: 5e5, blur: 300, inset: false }], box: { fill: { angle: 90, stops: [{ at: 0, color: "#FF0000" }, { at: 1, color: "#0000ff" }] } } } }))[0];
+  check(b).toMatchObject({ backdropBlur: 4, blend: "normal", padding: S.MAX_PADDING, shadows: [{ color: "#000000", x: S.MAX_COORDINATE, y: 0, blur: S.MAX_SHADOW_BLUR, inset: false }], box: { fill: { angle: 90, stops: [{ at: 0, color: "#ff0000" }, { at: 1, color: "#0000ff" }] }, radius: 8 } });
   const lost = layersOf(S.reduceStudio(withLayers([layer("g", "shape", { box: { fill: { angle: 45, stops: [{ at: 0, color: "#ff0000" }, { at: 1, color: "#0000ff" }] }, stroke: null, strokeWidth: 0, radius: 4 } })]), { type: "UPDATE_LAYER", id: "g", patch: { shape: "ellipse" } }))[0];
-  check([lost.shape, lost.box]).toEqual(["ellipse", { fill: null, stroke: null, strokeWidth: 0, radius: null }]);
+  check([lost.shape, lost.box]).toEqual(["ellipse", { fill: null, stroke: null, strokeWidth: 0, radius: null, corners: null }]);
   const c = layersOf(S.reduceStudio(withLayers([layer("c", "text")]), { type: "UPDATE_LAYER", id: "c", patch: { text: { fontFamily: "Comic Sans", fontStyle: "italic", textTransform: "uppercase", textDecoration: "line-through", maxWidth: 2e5, fontSize: 3000 } } }))[0];
   check(c.text).toMatchObject({ fontFamily: "Comic Sans", fontStyle: "italic", textTransform: "uppercase", textDecoration: "line-through", maxWidth: S.MAX_TEXT_WIDTH, fontSize: S.MAX_FONT_SIZE });
   const kept = layersOf(S.reduceStudio(withLayers([layer("c", "text")]), { type: "UPDATE_LAYER", id: "c", patch: { text: { fontFamily: "x".repeat(41), fontStyle: "oblique", textTransform: "title", textDecoration: "blink", maxWidth: 0 } } }))[0];
   check(kept.text).toMatchObject({ fontFamily: "Inter", fontStyle: "normal", textTransform: "none", textDecoration: "none", maxWidth: 1 });
   const d = layersOf(S.reduceStudio(withLayers([layer("d", "image", { src: "assets/d.png" })]), { type: "UPDATE_LAYER", id: "d", patch: { fit: "contain", src: "/etc/passwd", backdropBlur: 3, box: { fill: "#ff0000", radius: 3 } } }))[0];
-  check([d.fit, d.src, d.backdropBlur, d.box]).toEqual(["contain", "assets/d.png", 0, { fill: null, stroke: null, strokeWidth: 0, radius: 3 }]);
+  check([d.fit, d.src, d.backdropBlur, d.box]).toEqual(["contain", "assets/d.png", 0, { fill: null, stroke: null, strokeWidth: 0, radius: 3, corners: null }]);
   check(layersOf(S.reduceStudio(withLayers([layer("d", "image", { src: "assets/d.png" })]), { type: "UPDATE_LAYER", id: "d", patch: { src: "img/Logo.JPEG" } }))[0].src).toBe("img/Logo.JPEG");
   check(layersOf(S.reduceStudio(withLayers([layer("a", "shape")]), { type: "UPDATE_LAYER", id: "a", patch: { src: "img/a.png", fit: "cover" } }))[0]).toMatchObject({ src: null, fit: "fill" });
   const squashed = layersOf(S.reduceStudio(withLayers([layer("a", "shape", { backdropBlur: 4, starPoints: 6 })]), { type: "UPDATE_LAYER", id: "a", patch: { shape: "ellipse" } }))[0];
@@ -2745,8 +2750,8 @@ counted("exportStudioTsx nests a layer's two clips as the Rust export does, writ
     height: 300,
     duration: 15,
     box: { fill: "#86aaff", stroke: null, strokeWidth: 0, radius: 0 },
-    transitionIn: { kind: "wipe", duration: 10, easing: "linear" },
-    transitionOut: { kind: "circleIris", duration: 10, easing: "linear" },
+    transitionIn: { kind: "wipe", duration: 10, delay: 0, easing: "linear" },
+    transitionOut: { kind: "circleIris", duration: 10, delay: 0, easing: "linear" },
   };
   const component = (source: string, name: string): string => {
     const start = source.indexOf(`function ${name}()`);
@@ -2782,9 +2787,9 @@ counted("exportStudioTsx nests a layer's two clips as the Rust export does, writ
     text: { ...(S.defaultLayer("badge", "rect", 30).text as S.StudioTextStyle), text: "Both" },
     box: { fill: "#f5b541", stroke: "#00000040", strokeWidth: 1, radius: 8 },
     padding: 12,
-    shadow: { color: "#00000080", x: 2, y: 3, blur: 4 },
-    transitionIn: { kind: "wipe", duration: 10, easing: "linear" },
-    transitionOut: { kind: "circleIris", duration: 10, easing: "linear" },
+    shadows: [{ color: "#00000080", x: 2, y: 3, blur: 4, inset: false }],
+    transitionIn: { kind: "wipe", duration: 10, delay: 0, easing: "linear" },
+    transitionOut: { kind: "circleIris", duration: 10, delay: 0, easing: "linear" },
   };
   const bothBadge = component(S.exportStudioTsx(withLayers([clipBadge])), "Layer_Clip_badge");
   check([bothBadge.match(/<View/g)?.length, bothBadge.match(/clipPath:/g)?.length]).toEqual([3, 2]);
@@ -2808,9 +2813,9 @@ counted("exportStudioTsx nests a layer's two clips as the Rust export does, writ
 
 counted("exportStudioTsx names components from the layer names, keeps hidden layers switched off and emits shadows for text and shapes", () => {
   const base = withLayers([
-    layer("l_ab12", "text", { from: 3, x: 10, name: "Headline", shadow: { color: "#000000aa", x: 2, y: 3, blur: 6 }, text: { ...S.defaultLayer("text", "rect", 30).text!, text: "Hi\nthere" }, keyframes: { x: [{ frame: 0, value: 10, easing: "easeOut" }, { frame: 24, value: 110, easing: "linear" }] }, transitionIn: { kind: "slideUp", duration: 12, easing: "spring" } }),
-    layer("9l", "shape", { shape: "star", scale: 1.5, shadow: { color: "#00000080", x: 2, y: 3, blur: 4 }, keyframes: { rotation: [{ frame: 0, value: 0, easing: "linear" }, { frame: 30, value: 360, easing: "spring" }] } }),
-    layer("l_ab12", "badge", { text: { ...S.defaultLayer("badge", "rect", 30).text!, text: "New" }, box: { fill: "#ffffff", stroke: "#ff8800", strokeWidth: 2, radius: 8 }, shadow: { color: "#00000040", x: 0, y: 4, blur: 8 } }),
+    layer("l_ab12", "text", { from: 3, x: 10, name: "Headline", shadows: [{ color: "#000000aa", x: 2, y: 3, blur: 6, inset: false }], text: { ...S.defaultLayer("text", "rect", 30).text!, text: "Hi\nthere" }, keyframes: { x: [{ frame: 0, value: 10, easing: "easeOut" }, { frame: 24, value: 110, easing: "linear" }] }, transitionIn: { kind: "slideUp", duration: 12, delay: 0, easing: "spring" } }),
+    layer("9l", "shape", { shape: "star", scale: 1.5, shadows: [{ color: "#00000080", x: 2, y: 3, blur: 4, inset: false }], keyframes: { rotation: [{ frame: 0, value: 0, easing: "linear" }, { frame: 30, value: 360, easing: "spring" }] } }),
+    layer("l_ab12", "badge", { text: { ...S.defaultLayer("badge", "rect", 30).text!, text: "New" }, box: { fill: "#ffffff", stroke: "#ff8800", strokeWidth: 2, radius: 8 }, shadows: [{ color: "#00000040", x: 0, y: 4, blur: 8, inset: false }] }),
     layer("l_5", "badge", { text: { ...S.defaultLayer("badge", "rect", 30).text!, text: "Left", align: "left" } }),
     layer("l_4", "text", { name: "Hidden", visible: false, text: { ...S.defaultLayer("text", "rect", 30).text!, text: "Hidden" } }),
     layer("l_6", "shape", { name: "My Box!", shape: "arrow", headLength: 40, headAngle: 20, stroke: "#ff8800", strokeWidth: 3 }),

@@ -1,11 +1,11 @@
 import { View, computed, untracked } from "nsh";
 
-import { HEIGHT, rowsOf, WIDTH, X, Y, type CustomSpec, type NumberSpec, type PairSpec } from "./native-studio-inspector-fields";
+import { ANCHOR, HEIGHT, rowsOf, WIDTH, X, Y, type CustomSpec, type NumberSpec, type PairSpec } from "./native-studio-inspector-fields";
 import { CommandButton, FieldSection, numberProps } from "./native-studio-inspector-rows";
 import type { InspectorSession } from "./native-studio-inspector-session";
 import { arrowKeys, focusKeys, focusRing, IconButton, NumberField, PropertyRow, RADIUS, Segmented, SPACE, UI } from "./native-studio-kit";
 import { ALIGN_COMMANDS, DISTRIBUTE_COMMANDS, FLIP_COMMANDS, MATCH_COMMANDS, type InspectorCommand } from "./native-studio-inspector-commands";
-import { clamp, isVisual, layerById, propAt, type KeyframeProp, type StudioAlignTarget, type StudioLayer } from "./native-studio-state";
+import { clamp, isVisual, layerById, propAt, type KeyframeProp, type StudioAlignTarget, type StudioLayer, type StudioPoint } from "./native-studio-state";
 import { timecode } from "./playback";
 
 const ANCHOR_CELL = 9;
@@ -17,7 +17,7 @@ const ACROSS: Edge = { place: "x", size: "width" };
 const DOWN: Edge = { place: "y", size: "height" };
 
 function placeField(session: InspectorSession, field: NumberSpec, { place, size }: Edge): NumberSpec {
-  const from = () => session.anchor()[place];
+  const from = () => session.reference()[place];
   return {
     ...field,
     read: (layer, local) => propAt(layer, place, local) + from() * propAt(layer, size, local),
@@ -26,7 +26,7 @@ function placeField(session: InspectorSession, field: NumberSpec, { place, size 
 }
 
 function resized(session: InspectorSession, layer: StudioLayer, { place, size }: Edge, value: number, local: number): [KeyframeProp, number][] {
-  const held = untracked(session.anchor)[place];
+  const held = untracked(session.reference)[place];
   const by = held * (propAt(layer, size, local) - value);
   return [[size, value], ...(by === 0 ? [] : [[place, propAt(layer, place, local) + by] as [KeyframeProp, number]])];
 }
@@ -43,18 +43,19 @@ function sizeField(session: InspectorSession, field: NumberSpec, edge: Edge): Nu
   };
 }
 
-function AnchorPicker(props: { session: InspectorSession }) {
-  const { session } = props;
-  const at = (axis: "x" | "y"): number => ANCHOR_STOPS.indexOf(session.anchor()[axis] as 0);
-  const choose = (column: number, row: number): void => session.anchor.set({ x: ANCHOR_STOPS[clamp(column, 0, 2)], y: ANCHOR_STOPS[clamp(row, 0, 2)] });
+function PointPicker(props: { label: string; testID: string; value: () => StudioPoint | null; disabled?: () => boolean; onChange: (point: StudioPoint) => void }) {
+  const at = (axis: "x" | "y"): number => ANCHOR_STOPS.indexOf(props.value()?.[axis] as 0);
+  const choose = (column: number, row: number): void => {
+    if (props.disabled?.() !== true) props.onChange({ x: ANCHOR_STOPS[clamp(column, 0, 2)], y: ANCHOR_STOPS[clamp(row, 0, 2)] });
+  };
   const keys = focusKeys(arrowKeys("both", (right, up) => choose(at("x") + right, at("y") - up)));
   return (
     <View
-      testID="inspector-anchor"
+      testID={props.testID}
       role="radiogroup"
       focusable
-      accessibilityLabel="Anchor"
-      accessibilityValue={{ text: ANCHOR_NAMES[at("y")][at("x")] }}
+      accessibilityLabel={props.label}
+      accessibilityValue={{ text: ANCHOR_NAMES[at("y")]?.[at("x")] ?? "Custom" }}
       {...keys}
       style={{ width: ANCHOR_CELL * 3 + 5, height: ANCHOR_CELL * 3 + 5, padding: 1.5, borderRadius: RADIUS.control, borderWidth: 1, borderColor: UI.fieldLine, backgroundColor: UI.field }}
       focusVisibleStyle={focusRing()}
@@ -64,7 +65,7 @@ function AnchorPicker(props: { session: InspectorSession }) {
           {names.map((name, column) => {
             const on = () => at("x") === column && at("y") === row;
             return (
-              <View role="radio" accessibilityLabel={`Anchor ${name.toLowerCase()}`} accessibilityState={{ checked: on() }} onPress={() => choose(column, row)} style={{ width: ANCHOR_CELL, height: ANCHOR_CELL, alignItems: "center", justifyContent: "center" }}>
+              <View role="radio" accessibilityLabel={`${props.label} ${name.toLowerCase()}`} accessibilityState={{ checked: on() }} onPress={() => choose(column, row)} style={{ width: ANCHOR_CELL, height: ANCHOR_CELL, alignItems: "center", justifyContent: "center" }}>
                 <View style={{ width: on() ? 6 : 3, height: on() ? 6 : 3, borderRadius: 1, backgroundColor: on() ? UI.accent : UI.textTertiary, pointerEvents: "none" }} />
               </View>
             );
@@ -87,16 +88,28 @@ export function TransformSection(props: { session: InspectorSession }) {
     fields: [sizeField(session, WIDTH, ACROSS), sizeField(session, HEIGHT, DOWN)],
     middle: () => <IconButton label="Keep proportions" testID="inspector-ratio" icon={session.ratioLocked() ? "link" : "unlink"} size="sm" selected={session.ratioLocked} onPress={() => session.ratioLocked.set(!session.ratioLocked())} />,
   };
-  const anchor: CustomSpec = {
+  const pivot: PairSpec = {
+    ...ANCHOR,
+    middle: () => (
+      <PointPicker
+        label="Anchor"
+        testID="inspector-anchor"
+        value={computed(() => session.common((layer) => layer.anchor, ({ kind }) => isVisual(kind)))}
+        disabled={session.locked}
+        onChange={(point) => session.once("Anchor", () => session.patch({ anchor: point }, ({ kind }) => isVisual(kind)))}
+      />
+    ),
+  };
+  const reference: CustomSpec = {
     type: "custom",
-    id: "anchor",
-    label: "Anchor",
+    id: "reference",
+    label: "Measure from",
     section: "transform",
     words: "flip mirror reference point",
     takes: ({ kind }) => isVisual(kind),
     render: () => (
-      <PropertyRow label="Anchor" tooltip="Position and size are measured from this point" disabled={session.locked}>
-        <AnchorPicker session={session} />
+      <PropertyRow label="Measure from" tooltip="Position and size are measured from this point; rotation and scale use the anchor" disabled={session.locked}>
+        <PointPicker label="Measure from" testID="inspector-reference" value={session.reference} onChange={(point) => session.reference.set(point)} />
         <View style={{ flexGrow: 1 }} />
         {FLIP_COMMANDS.map((command) => (
           <CommandButton store={session.store} command={command} />
@@ -104,8 +117,8 @@ export function TransformSection(props: { session: InspectorSession }) {
       </PropertyRow>
     ),
   };
-  const [first, second, ...others] = rowsOf("transform", [place, size]);
-  return <FieldSection session={session} id="transform" title="Transform" rows={[first, second, anchor, ...others]} />;
+  const [first, second, ...others] = rowsOf("transform", [place, size, pivot]);
+  return <FieldSection session={session} id="transform" title="Transform" rows={[first, second, reference, ...others]} />;
 }
 
 export function ArrangeSection(props: { session: InspectorSession }) {

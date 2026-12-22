@@ -1,0 +1,519 @@
+{
+  "format": 2,
+  "compositions": {
+    "main": {
+      "layers": [
+        {
+          "id": "card",
+          "kind": "shape",
+          "name": "Card",
+          "visible": true,
+          "locked": false,
+          "from": 0,
+          "duration": 60,
+          "x": 30,
+          "y": 24,
+          "width": 180,
+          "height": 110,
+          "rotation": 0,
+          "opacity": 1,
+          "scale": 1,
+          "shadow": null,
+          "keyframes": {
+            "rotation": [
+              {
+                "frame": 0,
+                "value": 0,
+                "easing": "easeInOut"
+              },
+              {
+                "frame": 50,
+                "value": 8,
+                "easing": "linear"
+              }
+            ],
+            "radiusTopRight": [
+              {
+                "frame": 0,
+                "value": 0,
+                "easing": "linear"
+              },
+              {
+                "frame": 40,
+                "value": 50,
+                "easing": "linear"
+              }
+            ]
+          },
+          "transitionIn": null,
+          "transitionOut": null,
+          "fill": "#3b6ea5",
+          "stroke": "#ffffff",
+          "strokeWidth": 3,
+          "radius": 16,
+          "shape": "rect",
+          "shadows": [
+            {
+              "color": "#000000aa",
+              "x": 0,
+              "y": 6,
+              "blur": 12
+            },
+            {
+              "color": "#ff3366",
+              "x": -6,
+              "y": -4,
+              "blur": 0
+            },
+            {
+              "color": "#00000088",
+              "x": 0,
+              "y": 5,
+              "blur": 10,
+              "inset": true
+            }
+          ],
+          "corners": {
+            "topLeft": 40,
+            "bottomRight": 8
+          },
+          "anchor": {
+            "x": 0,
+            "y": 1
+          },
+          "filters": {
+            "brightness": 1.2,
+            "contrast": 1.6,
+            "invert": 0.3
+          },
+          "filterOrder": [
+            "invert",
+            "contrast",
+            "brightness",
+            "saturate",
+            "hue",
+            "grayscale",
+            "sepia"
+          ]
+        },
+        {
+          "id": "photo",
+          "kind": "image",
+          "name": "Photo",
+          "visible": true,
+          "locked": false,
+          "from": 0,
+          "duration": 60,
+          "x": 230,
+          "y": 20,
+          "width": 180,
+          "height": 110,
+          "rotation": 0,
+          "opacity": 1,
+          "scale": 1,
+          "shadow": null,
+          "keyframes": {
+            "framingX": [
+              {
+                "frame": 0,
+                "value": 0.2,
+                "easing": "linear"
+              },
+              {
+                "frame": 50,
+                "value": 0.9,
+                "easing": "linear"
+              }
+            ],
+            "framingZoom": [
+              {
+                "frame": 0,
+                "value": 1,
+                "easing": "easeInOut"
+              },
+              {
+                "frame": 50,
+                "value": 2.2,
+                "easing": "linear"
+              }
+            ]
+          },
+          "transitionIn": {
+            "kind": "fade",
+            "duration": 10,
+            "easing": "easeOut",
+            "delay": 8
+          },
+          "transitionOut": null,
+          "fill": null,
+          "stroke": "#ffd54a",
+          "strokeWidth": 4,
+          "radius": 20,
+          "src": "media/card.png",
+          "fit": "cover",
+          "shadows": [
+            {
+              "color": "#000000cc",
+              "x": 0,
+              "y": 0,
+              "blur": 18,
+              "inset": true
+            }
+          ],
+          "corners": {
+            "topLeft": 0
+          },
+          "framing": {
+            "x": 0.2,
+            "y": 0.8
+          }
+        },
+        {
+          "id": "clip",
+          "kind": "video",
+          "name": "Clip",
+          "visible": true,
+          "locked": false,
+          "from": 0,
+          "duration": 40,
+          "x": 430,
+          "y": 20,
+          "width": 190,
+          "height": 110,
+          "rotation": 0,
+          "opacity": 1,
+          "scale": 1,
+          "shadow": null,
+          "keyframes": {},
+          "transitionIn": null,
+          "transitionOut": null,
+          "stroke": null,
+          "strokeWidth": 0,
+          "radius": 12,
+          "src": "media/loop.mp4",
+          "fit": "cover",
+          "shadows": [
+            {
+              "color": "#00000099",
+              "x": 0,
+              "y": 4,
+              "blur": 8
+            },
+            {
+              "color": "#22d3ee",
+              "x": 5,
+              "y": 5,
+              "blur": 0
+            }
+          ],
+          "framing": {
+            "x": 1
+          },
+          "trim": 0.5,
+          "rate": 1.25,
+          "reverse": true,
+          "toneMapping": "none"
+        },
+        {
+          "id": "back",
+          "kind": "video",
+          "name": "Back",
+          "visible": true,
+          "locked": false,
+          "from": 0,
+          "duration": 60,
+          "x": 20,
+          "y": 160,
+          "width": 160,
+          "height": 90,
+          "rotation": 0,
+          "opacity": 1,
+          "scale": 1,
+          "shadow": null,
+          "keyframes": {},
+          "transitionIn": null,
+          "transitionOut": null,
+          "stroke": null,
+          "strokeWidth": 0,
+          "radius": 0,
+          "src": "media/loop.mp4",
+          "fit": "fill",
+          "framing": {
+            "x": 0.25,
+            "y": 1,
+            "zoom": 1.5
+          },
+          "trim": 1,
+          "loop": true,
+          "reverse": true
+        },
+        {
+          "id": "pill",
+          "kind": "badge",
+          "name": "Pill",
+          "visible": true,
+          "locked": false,
+          "from": 0,
+          "duration": 60,
+          "x": 210,
+          "y": 160,
+          "width": 150,
+          "height": 44,
+          "rotation": -4,
+          "opacity": 1,
+          "scale": 1,
+          "shadow": null,
+          "keyframes": {
+            "width": [
+              {
+                "frame": 0,
+                "value": 150,
+                "easing": "hold"
+              },
+              {
+                "frame": 50,
+                "value": 170,
+                "easing": "linear"
+              }
+            ]
+          },
+          "transitionIn": null,
+          "transitionOut": null,
+          "text": "On air",
+          "fontFamily": "Inter",
+          "fontSize": 20,
+          "fontWeight": 700,
+          "letterSpacing": 0,
+          "lineHeight": 1.2,
+          "align": "center",
+          "color": "#0b0d11",
+          "fill": "#ffffff",
+          "stroke": null,
+          "strokeWidth": 0,
+          "radius": 22,
+          "padding": 10,
+          "shadows": [
+            {
+              "color": "#7c3aedaa",
+              "x": 0,
+              "y": -3,
+              "blur": 6,
+              "inset": true
+            }
+          ],
+          "corners": {
+            "bottomLeft": 0
+          },
+          "anchor": {
+            "x": 1,
+            "y": 0
+          }
+        },
+        {
+          "id": "star",
+          "kind": "shape",
+          "name": "Star",
+          "visible": true,
+          "locked": false,
+          "from": 0,
+          "duration": 60,
+          "x": 400,
+          "y": 150,
+          "width": 100,
+          "height": 90,
+          "rotation": 0,
+          "opacity": 1,
+          "scale": 1,
+          "shadow": null,
+          "keyframes": {},
+          "transitionIn": null,
+          "transitionOut": null,
+          "fill": "#ffcc33",
+          "stroke": null,
+          "strokeWidth": 0,
+          "shape": "star",
+          "starPoints": 5,
+          "starInner": 0.45,
+          "shadows": [
+            {
+              "color": "#000000",
+              "x": 3,
+              "y": 3,
+              "blur": 2
+            },
+            {
+              "color": "#ff336699",
+              "x": 6,
+              "y": 0,
+              "blur": 4
+            }
+          ],
+          "filters": {
+            "hue": 40
+          },
+          "anchor": {
+            "y": 0
+          },
+          "scaleX": -1.2
+        },
+        {
+          "id": "title",
+          "kind": "text",
+          "name": "Title",
+          "visible": true,
+          "locked": false,
+          "from": 0,
+          "duration": 60,
+          "x": 24,
+          "y": 280,
+          "width": 280,
+          "height": 50,
+          "rotation": 0,
+          "opacity": 1,
+          "scale": 1.1,
+          "shadow": null,
+          "keyframes": {},
+          "transitionIn": null,
+          "transitionOut": {
+            "kind": "fade",
+            "duration": 12,
+            "easing": "easeIn",
+            "delay": 6
+          },
+          "text": "Details",
+          "fontFamily": "Inter",
+          "fontSize": 36,
+          "fontWeight": 700,
+          "letterSpacing": 0,
+          "lineHeight": 1.2,
+          "align": "left",
+          "color": "#ffffff",
+          "anchor": {
+            "x": 0
+          },
+          "shadows": [
+            {
+              "color": "#000000",
+              "x": 2,
+              "y": 2,
+              "blur": 3
+            },
+            {
+              "color": "#38bdf8",
+              "x": 0,
+              "y": 4,
+              "blur": 6
+            }
+          ]
+        },
+        {
+          "id": "dot",
+          "kind": "shape",
+          "name": "Dot",
+          "visible": true,
+          "locked": false,
+          "from": 0,
+          "duration": 60,
+          "x": 10,
+          "y": 10,
+          "width": 70,
+          "height": 50,
+          "rotation": 0,
+          "opacity": 1,
+          "scale": 1,
+          "shadow": null,
+          "keyframes": {},
+          "transitionIn": null,
+          "transitionOut": null,
+          "parent": "pair",
+          "fill": "#34d399",
+          "stroke": null,
+          "strokeWidth": 0,
+          "radius": 8,
+          "shape": "rect"
+        },
+        {
+          "id": "ring",
+          "kind": "shape",
+          "name": "Ring",
+          "visible": true,
+          "locked": false,
+          "from": 0,
+          "duration": 60,
+          "x": 70,
+          "y": 20,
+          "width": 70,
+          "height": 50,
+          "rotation": 0,
+          "opacity": 1,
+          "scale": 1,
+          "shadow": null,
+          "keyframes": {},
+          "transitionIn": null,
+          "transitionOut": null,
+          "parent": "pair",
+          "fill": "#f472b6",
+          "stroke": null,
+          "strokeWidth": 0,
+          "shape": "ellipse"
+        },
+        {
+          "id": "pair",
+          "kind": "group",
+          "name": "Pair",
+          "visible": true,
+          "locked": false,
+          "from": 0,
+          "duration": 60,
+          "x": 360,
+          "y": 255,
+          "width": 160,
+          "height": 85,
+          "rotation": 10,
+          "opacity": 1,
+          "scale": 1,
+          "shadow": null,
+          "keyframes": {},
+          "transitionIn": {
+            "kind": "circleIris",
+            "duration": 14,
+            "easing": "linear",
+            "delay": 5
+          },
+          "transitionOut": null,
+          "anchor": {
+            "x": 0.25,
+            "y": 0.75
+          },
+          "shadows": [
+            {
+              "color": "#00000099",
+              "x": 0,
+              "y": 4,
+              "blur": 4
+            },
+            {
+              "color": "#fde047",
+              "x": -4,
+              "y": 0,
+              "blur": 0
+            }
+          ]
+        },
+        {
+          "id": "note",
+          "kind": "audio",
+          "name": "Note",
+          "visible": true,
+          "locked": false,
+          "from": 0,
+          "duration": 60,
+          "keyframes": {},
+          "src": "media/bed.wav",
+          "lowpass": 900,
+          "highpass": 120
+        }
+      ]
+    }
+  }
+}

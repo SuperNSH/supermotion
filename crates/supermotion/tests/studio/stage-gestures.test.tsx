@@ -108,3 +108,46 @@ test("the dots of a motion path are its keyframes and dragging one moves that ke
   const moved = look(app).layers.box.keyframes;
   expect([moved.x.map((key) => key.value), moved.y.map((key) => key.value), look(app).undo]).toEqual([[100, 330], [100, 180], 1]);
 });
+
+const PICTURE = { id: "pic", kind: "image", src: "media/card.png", fit: "cover", name: "pic", from: 0, duration: 60, x: 440, y: 100, width: 100, height: 100 };
+
+test("a crop frames a measured picture: the handles open the box over it and a drag pans it, without a mask", async () => {
+  const app = await stageApp([PICTURE]);
+  await app.host.send("measured", { src: "media/card.png", width: 200, height: 100 });
+  await click(app, 490, 150);
+  await run(app, "stage.crop");
+  expect([look(app).layers.pic.mask, app.count("id:gizmo-picture"), app.count("id:gizmo-mask")]).toEqual([null, 1, 1]);
+  await sweep(app, [540, 150], [500, 150], { command: true });
+  expect([boxOf(app, "pic"), look(app).layers.pic.framing, look(app).layers.pic.mask, look(app).undo]).toEqual([[440, 100, 60, 100], { x: 0.35714, y: 0.5, zoom: 1 }, null, 1]);
+  await sweep(app, [470, 150], [450, 150], { command: true });
+  expect([boxOf(app, "pic"), look(app).layers.pic.framing, look(app).undo]).toEqual([[440, 100, 60, 100], { x: 0.5, y: 0.5, zoom: 1 }, 2]);
+  await sweep(app, [500, 150], [620, 150], { command: true });
+  expect([boxOf(app, "pic"), look(app).layers.pic.framing], "the box stops at the picture's edge").toEqual([[440, 100, 130, 100], { x: 1, y: 0.5, zoom: 1 }]);
+  await app.host.send("do", [{ type: "UNDO" }, { type: "UNDO" }, { type: "UNDO" }]);
+  expect([boxOf(app, "pic"), look(app).layers.pic.framing]).toEqual([[440, 100, 100, 100], { x: 0.5, y: 0.5, zoom: 1 }]);
+});
+
+test("a corner dot with Alt rounds that corner alone, and one that is apart stays apart", async () => {
+  const app = await stageApp([shape("box", 200, 100, 200, 120, { radius: 0 })]);
+  await click(app, 300, 160);
+  const dot = async (corner: string, x: number, y: number, alt: boolean): Promise<void> => {
+    if (alt) await app.keyboard.down("alt");
+    await app.drag(`id:radius-box-${corner}`, { x, y });
+    if (alt) await app.keyboard.up("alt");
+  };
+  await dot("ne", -20, 20, true);
+  const { radius, corners } = look(app).layers.box.box!;
+  expect([radius, Object.keys(corners ?? {}), corners!.topRight! > 10, look(app).undo]).toEqual([0, ["topRight"], true, 1]);
+  await dot("sw", 20, -20, false);
+  expect([look(app).layers.box.box!.radius, Object.keys(look(app).layers.box.box!.corners ?? {}).sort()]).toEqual([0, ["bottomLeft", "topRight"]]);
+});
+
+test("the rotate handle turns a layer about its saved anchor", async () => {
+  const app = await stageApp([shape("box", 200, 120, 200, 100, { anchor: { x: 0, y: 1 } })]);
+  await click(app, 300, 170);
+  const { x: left, y: top, width: across, height: down } = app.layout("id:anchor-box")!;
+  const stage = app.layout("id:stage")!;
+  expect([Math.round(left + across / 2 - stage.x), Math.round(top + down / 2 - stage.y)]).toEqual([280, 260]);
+  await app.drag("id:rotate-box", { x: 120, y: 60 });
+  expect([look(app).layers.box.rotation !== 0, boxOf(app, "box").slice(0, 2)]).toEqual([true, [200, 120]]);
+});

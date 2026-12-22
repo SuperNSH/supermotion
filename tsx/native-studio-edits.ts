@@ -2,10 +2,12 @@ import {
   baseValue,
   clamp,
   COLOR_PROPS,
+  CORNER_KEYFRAME_PROPS,
   DEFAULT_FILTERS,
   DEFAULT_MASK,
   DEFAULT_MOTION,
   DEFAULT_TRANSITION,
+  FILTER_NAMES,
   finite,
   isAlign,
   isBlend,
@@ -30,13 +32,16 @@ import {
   keyframeFits,
   keyframeRange,
   MASK_SHAPES,
+  MAX_ANCHOR,
   MAX_BLUR,
   MAX_COORDINATE,
+  MAX_CUTOFF,
   MAX_FEATHER,
   MAX_FILTER,
   MAX_FONT_FAMILY_LENGTH,
   MAX_FONT_SIZE,
   MAX_FRAMES,
+  MAX_FRAMING_ZOOM,
   MAX_HEAD_ANGLE,
   MAX_HEAD_LENGTH,
   MAX_HUE,
@@ -49,6 +54,7 @@ import {
   MAX_RADIUS,
   MAX_RATE,
   MAX_SHADOW_BLUR,
+  MAX_SHADOWS,
   MAX_STAR_INNER,
   MAX_STAR_POINTS,
   MAX_STROKE_WIDTH,
@@ -58,6 +64,8 @@ import {
   MAX_TRANSITION,
   MAX_TRIM,
   MAX_VOLUME,
+  MIN_CUTOFF,
+  MIN_FRAMING_ZOOM,
   MIN_HEAD_ANGLE,
   MIN_HEAD_LENGTH,
   MIN_LETTER_SPACING,
@@ -65,28 +73,39 @@ import {
   MIN_SCALE,
   MIN_STAR_INNER,
   MIN_STAR_POINTS,
+  namedCorners,
   normalizeColor,
+  orderedFilters,
   rounds,
   sameData,
   takesColorKeyframes,
+  takesFraming,
   takesKeyframes,
+  takesShadow,
+  TONE_MAPPINGS,
   withBaseColor,
   withBaseValue,
   type ColorProp,
+  type FilterName,
   type Keyframe,
   type KeyframeProp,
   type StudioBoxStyle,
   type StudioCaption,
   type StudioColorKeyframes,
   type StudioComp,
+  type StudioCorners,
   type StudioEasing,
   type StudioFill,
   type StudioFilters,
+  type StudioFraming,
   type StudioKeyframes,
   type StudioLayer,
   type StudioLayerPatch,
   type StudioMask,
+  type StudioKind,
   type StudioMedia,
+  type StudioPoint,
+  type StudioShadow,
   type StudioShape,
   type StudioTextAnimation,
   type StudioTextMotion,
@@ -96,6 +115,7 @@ import {
 } from "./native-studio-model";
 import {
   ancestorsOf,
+  anchoredAt,
   applyAffine,
   applyTransition,
   evalLayerAtFrame,
@@ -113,6 +133,7 @@ import {
   samplePlaced,
   sampleValues,
   transitionProgress,
+  transitionSpan,
   type Affine,
   type LayerBounds,
   type PlacedLayer,
@@ -223,6 +244,7 @@ export function normalizeTransition(input: unknown): StudioTransition | null | u
     kind: input.kind,
     duration: clamp(Math.round(input.duration ?? DEFAULT_TRANSITION), 1, MAX_TRANSITION),
     easing: isEasing(input.easing) ? input.easing : "easeOut",
+    delay: Math.round(ranged(input.delay, 0, MAX_TRANSITION, 0)),
   };
 }
 
@@ -280,8 +302,41 @@ function mergeAnimation(base: StudioTextAnimation | null, patch: Record<string, 
   return next.in === null && next.out === null ? null : next;
 }
 
-export function mergeMedia(base: StudioMedia, patch: Partial<StudioMedia>): StudioMedia {
+function mergeAnchor(base: StudioPoint, patch: Partial<StudioPoint>): StudioPoint {
+  return { x: ranged(patch.x, -MAX_ANCHOR, MAX_ANCHOR, base.x), y: ranged(patch.y, -MAX_ANCHOR, MAX_ANCHOR, base.y) };
+}
+
+function mergeFraming(base: StudioFraming, patch: Partial<StudioFraming>): StudioFraming {
+  return { x: ranged(patch.x, 0, 1, base.x), y: ranged(patch.y, 0, 1, base.y), zoom: ranged(patch.zoom, MIN_FRAMING_ZOOM, MAX_FRAMING_ZOOM, base.zoom) };
+}
+
+function mergeCorners(base: StudioCorners | null, patch: StudioCorners): StudioCorners | null {
+  const given = Object.fromEntries(Object.entries(patch).filter(([, value]) => finite(value)).map(([name, value]) => [name, clamp(value, 0, MAX_RADIUS)]));
+  return namedCorners({ ...base, ...given });
+}
+
+function isFilterOrder(value: unknown): value is readonly FilterName[] {
+  return Array.isArray(value) && new Set(value).size === value.length && value.every((name) => FILTER_NAMES.includes(name));
+}
+
+function readShadow(value: unknown): StudioShadow | null {
+  const color = isRecord(value) && typeof value.color === "string" ? normalizeColor(value.color) : null;
+  if (!isRecord(value) || color === null) return null;
+  const offset = (axis: unknown): number => ranged(axis, -MAX_COORDINATE, MAX_COORDINATE, 0);
+  return { color, x: offset(value.x), y: offset(value.y), blur: ranged(value.blur, 0, MAX_SHADOW_BLUR, 0), inset: value.inset === true };
+}
+
+function cutoff(value: unknown, fallback: number | null): number | null {
+  return value === null ? null : finite(value) ? clamp(value, MIN_CUTOFF, MAX_CUTOFF) : fallback;
+}
+
+export function mergeMedia(kind: StudioKind, base: StudioMedia, patch: Partial<StudioMedia>): StudioMedia {
+  const pictured = kind === "video";
   return {
+    lowpass: cutoff(patch.lowpass, base.lowpass),
+    highpass: cutoff(patch.highpass, base.highpass),
+    reverse: pictured && typeof patch.reverse === "boolean" ? patch.reverse : base.reverse,
+    toneMapping: pictured && patch.toneMapping !== undefined && TONE_MAPPINGS.includes(patch.toneMapping) ? patch.toneMapping : base.toneMapping,
     trim: ranged(patch.trim, 0, MAX_TRIM, base.trim),
     rate: ranged(patch.rate, MIN_RATE, MAX_RATE, base.rate),
     loop: typeof patch.loop === "boolean" ? patch.loop : base.loop,
@@ -307,14 +362,16 @@ function richChanges(layer: StudioLayer, patch: StudioLayerPatch): Partial<Studi
   if (isVisual(layer.kind)) {
     if (patch.filters === null) next.filters = null;
     else if (isRecord(patch.filters)) next.filters = mergeFilters(layer.filters, patch.filters);
+    if (isFilterOrder(patch.filterOrder)) next.filterOrder = orderedFilters(patch.filterOrder);
     if (patch.mask === null) next.mask = null;
     else if (isRecord(patch.mask)) next.mask = mergeMask(layer.mask, patch.mask);
   }
+  if (takesFraming(layer.kind) && isRecord(patch.framing)) next.framing = mergeFraming(layer.framing, patch.framing);
   if (layer.kind === "text") {
     if (patch.textAnimation === null) next.textAnimation = null;
     else if (isRecord(patch.textAnimation)) next.textAnimation = mergeAnimation(layer.textAnimation, patch.textAnimation);
   }
-  if (layer.media !== null && isRecord(patch.media)) next.media = mergeMedia(layer.media, patch.media);
+  if (layer.media !== null && isRecord(patch.media)) next.media = mergeMedia(layer.kind, layer.media, patch.media);
   if (layer.caption !== null && isRecord(patch.caption)) next.caption = mergeCaption(layer.caption, patch.caption);
   return Object.fromEntries(Object.entries(next).filter(([key, value]) => !sameData(layer[key as keyof StudioLayer], value)));
 }
@@ -368,8 +425,22 @@ function mergeBox(base: StudioBoxStyle, patch: Partial<StudioBoxStyle>, fills: b
   }
   if (finite(patch.strokeWidth)) next.strokeWidth = clamp(patch.strokeWidth, 0, MAX_STROKE_WIDTH);
   if (finite(patch.radius)) next.radius = clamp(patch.radius, 0, MAX_RADIUS);
-  if (!rounds && next.radius !== null) next.radius = null;
+  if (patch.corners === null) next.corners = null;
+  else if (isRecord(patch.corners)) next.corners = mergeCorners(base.corners, patch.corners);
   return sameData(base, next) ? base : next;
+}
+
+function withoutTracks(layer: StudioLayer, props: readonly KeyframeProp[]): StudioLayer {
+  if (!isKeyed(layer, props)) return layer;
+  return { ...layer, keyframes: Object.fromEntries(Object.entries(layer.keyframes).filter(([prop]) => !props.includes(prop as KeyframeProp))) };
+}
+
+function anchored(layer: StudioLayer, anchor: StudioPoint, local: number): StudioLayer {
+  if (sameData(anchor, layer.anchor)) return layer;
+  const placed = samplePlaced(layer, layer.from + local);
+  const { left, top } = anchoredAt(placed, anchor);
+  const moved = mapAnimated(mapAnimated(layer, "x", (x) => x + left - placed.left), "y", (y) => y + top - placed.top);
+  return { ...moved, anchor };
 }
 
 export function applyPatch(layer: StudioLayer, patch: StudioLayerPatch, total: number, frame: number, comp: StudioComp | null): StudioLayer {
@@ -383,7 +454,7 @@ export function applyPatch(layer: StudioLayer, patch: StudioLayerPatch, total: n
     const from = finite(patch.from) ? clamp(Math.round(patch.from), 0, total - 1) : layer.from;
     duration = Math.min(finite(patch.duration) ? Math.max(1, Math.round(patch.duration)) : layer.duration, total - from);
     if (duration !== layer.duration && comp !== null) {
-      const inWindow = layer.transitionIn === null ? 0 : transitionWindow(layer.transitionIn, layer.duration);
+      const inWindow = transitionReach(layer.transitionIn, layer.duration);
       base = pieceOf(layer, 0, duration, { from, duration, transitionIn: inWindow > duration ? null : layer.transitionIn, transitionOut: duration < layer.duration ? null : layer.transitionOut }, comp, { in: "keep", out: "keep" });
     }
     changes.from = from;
@@ -398,7 +469,9 @@ export function applyPatch(layer: StudioLayer, patch: StudioLayerPatch, total: n
   for (const key of ["width", "height"] as const) if (finite(patch[key])) edited = setAnimated(edited, key, Math.max(1, patch[key]), local);
   if (isVisual(layer.kind)) for (const key of ["scaleX", "scaleY"] as const) if (finite(patch[key]) && patch[key] !== 0) edited = setAnimated(edited, key, patch[key], local);
   if (finite(patch.blur)) edited = setAnimated(edited, "blur", patch.blur, local);
-  for (const key of PLACE_PROPS) if (edited[key] !== base[key]) changes[key] = edited[key];
+  if (isVisual(layer.kind) && isRecord(patch.anchor)) edited = anchored(edited, mergeAnchor(layer.anchor, patch.anchor), local);
+  if (patch.box?.corners === null) edited = withoutTracks(edited, CORNER_KEYFRAME_PROPS);
+  for (const key of [...PLACE_PROPS, "anchor"] as const) if (edited[key] !== base[key]) changes[key] = edited[key];
   if (isRecord(patch.text) && layer.text !== null) {
     const text = mergeText(layer, patch.text as Partial<StudioTextStyle>);
     if (text !== layer.text) changes.text = text;
@@ -420,17 +493,13 @@ export function applyPatch(layer: StudioLayer, patch: StudioLayerPatch, total: n
   const roundsAs = (next: StudioShape | null): boolean => rounds({ kind: layer.kind, shape: next });
   let box = layer.box;
   if (isRecord(patch.box) && box !== null) box = mergeBox(box, patch.box as Partial<StudioBoxStyle>, layer.kind === "shape" || layer.kind === "badge", roundsAs(shape));
-  if (box !== null && !roundsAs(shape) && box.radius !== null) box = { ...box, radius: null };
+  if (box !== null && !roundsAs(shape) && (box.radius !== null || box.corners !== null)) box = { ...box, radius: null, corners: null };
   if (box !== null && shape !== "rect" && layer.kind === "shape" && isGradient(box.fill)) box = { ...box, fill: null };
   if (box !== layer.box) changes.box = box;
   if (finite(patch.padding) && layer.padding !== null) changes.padding = clamp(patch.padding, 0, MAX_PADDING);
-  if (patch.shadow === null) changes.shadow = null;
-  else if (isRecord(patch.shadow) && typeof patch.shadow.color === "string") {
-    const color = normalizeColor(patch.shadow.color);
-    if (color !== null) {
-      changes.shadow = { color, x: finite(patch.shadow.x) ? clamp(patch.shadow.x, -MAX_COORDINATE, MAX_COORDINATE) : 0, y: finite(patch.shadow.y) ? clamp(patch.shadow.y, -MAX_COORDINATE, MAX_COORDINATE) : 0, blur: clamp(finite(patch.shadow.blur) ? patch.shadow.blur : 0, 0, MAX_SHADOW_BLUR) };
-    }
-  }
+  const wanted = Array.isArray(patch.shadows) ? patch.shadows.map(readShadow).filter((shadow) => shadow !== null) : layer.shadows;
+  const shadows = isVisual(layer.kind) ? wanted.filter((shadow) => takesShadow({ kind: layer.kind, shape }, shadow)).slice(0, MAX_SHADOWS) : layer.shadows;
+  if (!sameData(shadows, layer.shadows)) changes.shadows = shadows;
   if (base !== layer) {
     for (const key of ["keyframes", "colorKeyframes", "caption"] as const) if (!sameData(layer[key], base[key])) changes[key] = base[key];
     if (base.transitionIn !== layer.transitionIn) changes.transitionIn = base.transitionIn;
@@ -518,8 +587,10 @@ const BAKEABLE: Partial<Record<TransitionKind, BakeableProp[]>> = {
   scalePop: ["scale", "opacity"],
 };
 
-function transitionWindow(transition: StudioTransition, duration: number): number {
-  return Math.min(transition.duration, duration);
+function transitionReach(transition: StudioTransition | null, duration: number): number {
+  if (transition === null) return 0;
+  const { start, length } = transitionSpan(transition, duration, false);
+  return start + length;
 }
 
 function bakeTransition(layer: StudioLayer, edge: "in" | "out", from: number, to: number, end: number, comp: StageSize): Partial<Record<KeyframeProp, Keyframe[]>> | null {
@@ -576,8 +647,10 @@ function clipCues(cues: readonly Cue[], lo: number, hi: number): Cue[] {
   return out;
 }
 
-function clipMedia(media: StudioMedia, lo: number, fps: number): StudioMedia {
-  return media.loop || lo === 0 ? media : { ...media, trim: clamp(media.trim + (lo * media.rate) / fps, 0, MAX_TRIM) };
+function clipMedia({ media, duration }: StudioLayer, lo: number, hi: number, fps: number): StudioMedia | null {
+  if (media === null || media.loop) return media;
+  const dropped = media.reverse ? duration - hi : lo;
+  return dropped === 0 ? media : { ...media, trim: clamp(media.trim + (dropped * media.rate) / fps, 0, MAX_TRIM) };
 }
 
 export function pieceOf(layer: StudioLayer, lo: number, hi: number, changes: Partial<StudioLayer>, comp: EditSpace, unbakeable: { in: "keep" | "drop"; out: "keep" | "drop" }): StudioLayer {
@@ -585,17 +658,17 @@ export function pieceOf(layer: StudioLayer, lo: number, hi: number, changes: Par
     ...layer,
     ...changes,
     ...clipTracks(layer, lo, hi),
-    media: layer.media === null ? null : clipMedia(layer.media, lo, comp.fps),
+    media: clipMedia(layer, lo, hi, comp.fps),
     caption: layer.caption === null ? null : { ...layer.caption, cues: clipCues(layer.caption.cues, lo, hi) },
   };
   if (changes.transitionIn === null && layer.transitionIn !== null) {
-    const to = Math.min(hi, transitionWindow(layer.transitionIn, layer.duration));
+    const to = Math.min(hi, transitionReach(layer.transitionIn, layer.duration));
     const baked = bakeTransition(layer, "in", lo, to, hi, comp);
     if (baked !== null) out = { ...out, keyframes: mergeBaked(out.keyframes, baked, lo, to, lo) };
     else if (unbakeable.in === "keep" && to > lo) out = { ...out, transitionIn: layer.transitionIn };
   }
   if (changes.transitionOut === null && layer.transitionOut !== null) {
-    const start = Math.max(lo, layer.duration - transitionWindow(layer.transitionOut, layer.duration));
+    const start = Math.max(lo, layer.duration - transitionReach(layer.transitionOut, layer.duration));
     const baked = bakeTransition(layer, "out", start, hi, hi, comp);
     if (baked !== null) out = { ...out, keyframes: mergeBaked(out.keyframes, baked, start, hi, lo) };
     else if (unbakeable.out === "keep" && start < hi) out = { ...out, transitionOut: layer.transitionOut };
@@ -606,10 +679,10 @@ export function pieceOf(layer: StudioLayer, lo: number, hi: number, changes: Par
 export function cutTo(layer: StudioLayer, duration: number, comp: EditSpace | null): Partial<StudioLayer> {
   if (duration >= layer.duration) return {};
   if (comp === null) {
-    const fits = (transition: StudioTransition | null): StudioTransition | null => (transition === null || transitionWindow(transition, layer.duration) <= duration ? transition : null);
+    const fits = (transition: StudioTransition | null): StudioTransition | null => (transitionReach(transition, layer.duration) <= duration ? transition : null);
     return { ...clipTracks(layer, 0, duration), transitionIn: fits(layer.transitionIn), transitionOut: fits(layer.transitionOut) };
   }
-  const inWindow = layer.transitionIn === null ? 0 : transitionWindow(layer.transitionIn, layer.duration);
+  const inWindow = transitionReach(layer.transitionIn, layer.duration);
   return pieceOf(layer, 0, duration, { duration, transitionIn: inWindow > duration ? null : layer.transitionIn, transitionOut: null }, comp, { in: "keep", out: "keep" });
 }
 
@@ -631,8 +704,8 @@ function bakeFade(piece: StudioLayer, layer: StudioLayer, lo: number, edge: "fad
 }
 
 function splitOne(layer: StudioLayer, cut: number, right: { id: string; name: string }, comp: EditSpace): [StudioLayer, StudioLayer] {
-  const inWindow = layer.transitionIn === null ? 0 : transitionWindow(layer.transitionIn, layer.duration);
-  const outWindow = layer.transitionOut === null ? 0 : transitionWindow(layer.transitionOut, layer.duration);
+  const inWindow = transitionReach(layer.transitionIn, layer.duration);
+  const outWindow = transitionReach(layer.transitionOut, layer.duration);
   const rest = layer.duration - cut;
   const left = pieceOf(layer, 0, cut, { duration: cut, transitionIn: inWindow > cut ? null : layer.transitionIn, transitionOut: null }, comp, { in: "keep", out: "drop" });
   const tail = pieceOf(layer, cut, layer.duration, { ...right, from: layer.from + cut, duration: rest, transitionIn: null, transitionOut: outWindow > rest ? null : layer.transitionOut }, comp, { in: "drop", out: "keep" });
@@ -694,7 +767,7 @@ export function canSplit(block: readonly StudioLayer[], cut: number): boolean {
 export function trimBlockStart(block: readonly StudioLayer[], lo: number, comp: EditSpace): StudioLayer[] {
   const root = block[block.length - 1];
   const duration = root.duration - lo;
-  const outWindow = root.transitionOut === null ? 0 : transitionWindow(root.transitionOut, root.duration);
+  const outWindow = transitionReach(root.transitionOut, root.duration);
   const next = pieceOf(root, lo, root.duration, { from: root.from + lo, duration, transitionIn: null, transitionOut: outWindow > duration ? null : root.transitionOut }, comp, { in: "keep", out: "keep" });
   const children = childBlocks(block).flatMap((child) => {
     const { from, duration: length } = child[child.length - 1];
@@ -705,7 +778,7 @@ export function trimBlockStart(block: readonly StudioLayer[], lo: number, comp: 
 }
 
 export function trimEnd(layer: StudioLayer, kept: number, comp: EditSpace): StudioLayer {
-  const inWindow = layer.transitionIn === null ? 0 : transitionWindow(layer.transitionIn, layer.duration);
+  const inWindow = transitionReach(layer.transitionIn, layer.duration);
   return pieceOf(layer, 0, kept, { duration: kept, transitionIn: inWindow > kept ? null : layer.transitionIn, transitionOut: kept < layer.duration ? null : layer.transitionOut }, comp, { in: "keep", out: "keep" });
 }
 
@@ -738,8 +811,9 @@ function decomposed(matrix: Affine, placed: PlacedLayer, near: number): Decompos
   const across = sign * Math.hypot(matrix[0], matrix[1]);
   const down = (matrix[0] * matrix[3] - matrix[1] * matrix[2]) / across;
   const turn = (Math.atan2(matrix[1] * sign, matrix[0] * sign) * 180) / Math.PI;
-  const centre = applyAffine(matrix, placed.width / 2, placed.height / 2);
-  return { x: centre.x - placed.width / 2, y: centre.y - placed.height / 2, rotation: turn + 360 * Math.round((near - turn) / 360), scaleX: across / placed.scale, scaleY: down / placed.scale };
+  const [ax, ay] = [placed.width * placed.anchor.x, placed.height * placed.anchor.y];
+  const anchor = applyAffine(matrix, ax, ay);
+  return { x: anchor.x - ax, y: anchor.y - ay, rotation: turn + 360 * Math.round((near - turn) / 360), scaleX: across / placed.scale, scaleY: down / placed.scale };
 }
 
 export function flattened(matrix: Affine, placed: PlacedLayer): PlacedLayer {
@@ -780,15 +854,16 @@ export function mappedOnce(layer: StudioLayer, map: Affine, local: number): Stud
   out = mapAnimated(out, "scaleY", (scale) => (scale * next.scaleY) / placed.scaleY);
   if (!isKeyed(layer, ["x", "y", "width", "height"])) return { ...out, x: boundedValue(layer, "x", next.x), y: boundedValue(layer, "y", next.y) };
   if (straight && !isKeyed(layer, ["width", "height"])) {
-    out = mapAnimated(out, "x", (x) => a * (x + layer.width / 2) + e - layer.width / 2);
-    return mapAnimated(out, "y", (y) => d * (y + layer.height / 2) + f - layer.height / 2);
+    const [ax, ay] = [layer.width * layer.anchor.x, layer.height * layer.anchor.y];
+    out = mapAnimated(out, "x", (x) => a * (x + ax) + e - ax);
+    return mapAnimated(out, "y", (y) => d * (y + ay) + f - ay);
   }
   const frames = bakeFrames(layer.duration);
   const places = frames.map((frame) => {
-    const width = propAt(layer, "width", frame);
-    const height = propAt(layer, "height", frame);
-    const centre = applyAffine(map, propAt(layer, "x", frame) + width / 2, propAt(layer, "y", frame) + height / 2);
-    return { x: centre.x - width / 2, y: centre.y - height / 2 };
+    const ax = propAt(layer, "width", frame) * layer.anchor.x;
+    const ay = propAt(layer, "height", frame) * layer.anchor.y;
+    const anchor = applyAffine(map, propAt(layer, "x", frame) + ax, propAt(layer, "y", frame) + ay);
+    return { x: anchor.x - ax, y: anchor.y - ay };
   });
   out = withTrack(out, "x", frames, places.map((place) => place.x), at);
   return withTrack(out, "y", frames, places.map((place) => place.y), at);

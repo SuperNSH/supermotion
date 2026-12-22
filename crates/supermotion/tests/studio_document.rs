@@ -11,7 +11,7 @@ use supermotion::{
 };
 
 const FPS: f64 = 30.0;
-const NAMES: [&str; 4] = ["layers", "text", "groups", "media"];
+const NAMES: [&str; 5] = ["layers", "text", "groups", "media", "details"];
 
 fn fixture(name: &str) -> String {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/studio").join(name);
@@ -164,7 +164,7 @@ fn the_painter_and_the_exported_tsx_draw_the_same_picture() {
         return;
     }
     let mut failures = Vec::new();
-    for (name, least) in [("layers", 38.0), ("groups", 38.0), ("media", 45.0), ("text", 31.0)] {
+    for (name, least) in [("layers", 38.0), ("groups", 38.0), ("media", 45.0), ("text", 31.0), ("details", 45.0)] {
         let dir = scratch(name);
         write_media(dir.path());
         std::fs::write(dir.path().join("studio-overlay.tsx"), fixture(&format!("export-format2-{name}.tsx"))).unwrap();
@@ -247,6 +247,10 @@ fn a_video_layer_shows_the_source_frame_its_trim_rate_and_loop_name() {
         video("slow", 300, json!({ "rate": 0.5 })),
         video("looped", 400, json!({ "trim": 1.5, "loop": true })),
         video("late", 500, json!({ "from": 40, "duration": 20 })),
+        video("reversed", 0, json!({ "y": 100, "duration": 30, "trim": 0.5, "reverse": true })),
+        video("reversed-fast", 100, json!({ "y": 100, "duration": 20, "trim": 0.5, "rate": 2, "reverse": true })),
+        video("reversed-past", 200, json!({ "y": 100, "trim": 0.5, "reverse": true })),
+        video("reversed-loop", 300, json!({ "y": 100, "trim": 1.5, "loop": true, "reverse": true })),
     ]));
     let frames = frames_of(&entry, &dir.path().join("all"), Some(document.clone()), (0, 69));
     type SourceFrame = fn(i32) -> i32;
@@ -265,6 +269,17 @@ fn a_video_layer_shows_the_source_frame_its_trim_rate_and_loop_name() {
             assert_eq!(shown, wanted, "the layer at x {x}, frame {frame}");
         }
     }
+    let backwards: [(usize, i32, SourceFrame); 4] = [
+        (30, 30, |local| 44 - local),
+        (130, 20, |local| 54 - 2 * local),
+        (230, 60, |local| (74 - local).min(59)),
+        (330, 60, |local| 59 - local % 15),
+    ];
+    for (local, pixels) in frames[5..].iter().enumerate() {
+        for (x, _, source) in backwards.into_iter().filter(|(_, duration, _)| (local as i32) < *duration) {
+            assert_eq!(counted(pixels, (x, 130)), source(local as i32), "the reversed layer at x {x}, frame {local}");
+        }
+    }
     assert_eq!(counted(&frames[45], (530, 50)), 5, "a later layer starts its file at its own first frame");
     let middle = frames_of(&entry, &dir.path().join("middle"), Some(document.clone()), (33, 38));
     assert_eq!(middle, frames[33..=38], "a render that starts in the middle shows the same frames");
@@ -276,7 +291,54 @@ fn a_video_layer_shows_the_source_frame_its_trim_rate_and_loop_name() {
         for x in [30, 130, 230, 330, 430, 530] {
             assert_eq!(counted(ours, (x, 50)), counted(theirs, (x, 50)), "the copied TSX at x {x}, frame {frame}");
         }
+        for x in [30, 130, 230, 330] {
+            assert_eq!(
+                counted(ours, (x, 130)),
+                counted(theirs, (x, 130)),
+                "copied and reversed at x {x}, frame {frame}"
+            );
+        }
     }
+}
+
+#[test]
+fn two_layers_of_one_hdr_clip_each_keep_their_own_tone_mapping() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let dir = scratch("tone");
+    std::fs::create_dir_all(dir.path().join("media")).unwrap();
+    ffmpeg(
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "color=0x4080c0:size=64x64:rate=30:duration=0.2,format=yuv420p10le",
+            "-c:v",
+            "libx265",
+            "-x265-params",
+            "log-level=error:lossless=1:colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc",
+            "-color_primaries",
+            "bt2020",
+            "-color_trc",
+            "smpte2084",
+            "-colorspace",
+            "bt2020nc",
+        ],
+        &dir.path().join("media/hdr.mp4"),
+    );
+    let video = |id: &str, x: u32, tone: &str| json!({ "id": id, "kind": "video", "src": "media/hdr.mp4", "x": x, "y": 0, "width": 64, "height": 64, "duration": 2, "toneMapping": tone });
+    let document = layers(json!([video("mapped", 0, "auto"), video("plain", 100, "none")]));
+    let entry = write_entry(dir.path(), "video.tsx", false, 2);
+    std::fs::write(dir.path().join("studio-overlay.tsx"), to_tsx(&document, 640, 360, &engine())).unwrap();
+    let exported = write_entry(dir.path(), "exported.tsx", true, 2);
+    let painted = frames_of(&entry, &dir.path().join("painted"), Some(document), (0, 1));
+    let copied = frames_of(&exported, &dir.path().join("copied"), None, (0, 1));
+    let at = |pixels: &[u8], x: usize| <[u8; 3]>::try_from(&pixels[(32 * 640 + x) * 4..][..3]).unwrap();
+    let [mapped, plain] = [32, 132].map(|x| at(&painted[0], x));
+    let apart = mapped.iter().zip(plain).map(|(a, b)| a.abs_diff(b)).max();
+    assert!(apart > Some(20), "tone mapped {mapped:?} and as recorded {plain:?} are too close");
+    assert_eq!([mapped, plain], [32, 132].map(|x| at(&copied[0], x)), "the copied TSX");
 }
 
 fn hashes(entry: &Path, dir: &Path, document: &EditDocument, workers: usize) -> String {
@@ -400,6 +462,13 @@ fn a_sound_layer_follows_its_window_gain_fades_pan_rate_and_loop() {
     let slow = stage.mix(json!([bed(json!({ "rate": 0.5 }))]));
     assert!(level(&slow, 0, 110) / full > 0.8, "half speed lasts twice as long");
 
+    let dulled = stage.mix(json!([bed(json!({ "lowpass": 110 }))]));
+    let thinned = stage.mix(json!([bed(json!({ "highpass": 7040 }))]));
+    let open = stage.mix(json!([bed(json!({ "lowpass": 7040, "highpass": 110 }))]));
+    assert!(level(&dulled, 0, 30) / full < 0.1, "880 Hz is three octaves above the low-pass");
+    assert!(level(&thinned, 0, 30) / full < 0.1, "880 Hz is three octaves below the high-pass");
+    assert!(level(&open, 0, 30) / full > 0.9, "880 Hz is between the two");
+
     let once = stage.mix(json!([bed(json!({ "trim": 2 }))]));
     let looped = stage.mix(json!([bed(json!({ "trim": 2, "loop": true }))]));
     assert!(level(&once, 0, 60) < 0.001, "a sound past its end is silent");
@@ -420,7 +489,9 @@ fn a_muted_or_hidden_sound_is_silent_and_a_group_cuts_the_sound_of_its_children(
     };
     let heard = level(&stage.mix(json!([clip])), 0, 30);
     assert!(heard > 0.05, "a video layer brings its sound: {heard}");
-    for silent in [json!({ "muted": true }), json!({ "visible": false }), json!({ "volume": 0 })] {
+    for silent in
+        [json!({ "muted": true }), json!({ "visible": false }), json!({ "volume": 0 }), json!({ "reverse": true })]
+    {
         let job = |output: &str| {
             let mut job = RenderJob::new(&stage.entry, stage.dir.path().join(output));
             job.studio = studio(&layers(json!([with(silent.clone())])));

@@ -79,14 +79,14 @@ test("a locked layer shows its values and changes nothing", async () => {
   expect([layerOf(await state(app), "a").locked, app.enabled("id:inspector-x")]).toEqual([false, true]);
 });
 
-test("the proportions lock keeps the ratio, and the anchor decides which point stays", async () => {
+test("the proportions lock keeps the ratio, and the reference point decides which point stays", async () => {
   const app = await inspector();
   await obey(app, load(shape("a")), select("a"));
   await app.press("id:inspector-ratio");
   await enter(app, "inspector-w", "200");
   const wide = layerOf(await state(app), "a");
   expect([wide.width, wide.height, wide.x, wide.y]).toEqual([200, 120, 40, 30]);
-  await app.press("label:Anchor center");
+  await app.press("label:Measure from center");
   expect([shown(app, "inspector-x"), shown(app, "inspector-y")]).toEqual(["140", "90"]);
   await enter(app, "inspector-w", "100");
   const narrow = layerOf(await state(app), "a");
@@ -168,11 +168,11 @@ test("a shadow and a mask are switched on with their defaults, edited and switch
   await app.press("id:inspector-mask-on");
   await app.press("label:Mask shape: Ellipse");
   const on = layerOf(await state(app), "a");
-  expect([on.shadow, on.mask?.shape]).toEqual([{ color: "#00000080", x: 0, y: 4, blur: 20 }, "ellipse"]);
+  expect([on.shadows, on.mask?.shape]).toEqual([[{ color: "#00000080", x: 0, y: 4, blur: 20, inset: false }], "ellipse"]);
   await app.press("id:inspector-shadow-on");
   await app.press("id:inspector-mask-on");
   const off = layerOf(await state(app), "a");
-  expect([off.shadow, off.mask]).toEqual([null, null]);
+  expect([off.shadows, off.mask]).toEqual([[], null]);
 });
 
 test("filters are added, muted without losing their value, removed, and set by a look", async () => {

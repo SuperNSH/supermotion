@@ -10,7 +10,7 @@ import { useExactView } from "../../../../tsx/native-studio-stage-exact";
 import { timelineOf } from "../../../../tsx/native-studio-timeline-model";
 import { rowRenders } from "../../../../tsx/native-studio-stage-layers";
 import { runStageCommand, StudioStage } from "../../../../tsx/native-studio-stage";
-import { guidesOf, stageSettings, type StageSettings } from "../../../../tsx/native-studio-stage-view";
+import { guidesOf, measurePicture, stageSettings, type StageSettings } from "../../../../tsx/native-studio-stage-view";
 import type { StudioAction } from "../../../../tsx/native-studio-state";
 
 type Asked = { frame: number; scale: number; layers: number };
@@ -42,6 +42,10 @@ const renderer = {
 
 host.on("do", (data) => (data as StudioAction[]).forEach((action) => store.dispatch(action)));
 host.on("at", (point) => at.set(point as { x: number; y: number }));
+host.on("measured", (data) => {
+  const { src, width, height } = data as { src: string; width: number; height: number };
+  measurePicture(store, src, { width, height });
+});
 host.on("run", (id) => void runStageCommand(store, id as string));
 host.on("set", (data) => {
   for (const [name, value] of Object.entries(data as Partial<Record<keyof StageSettings, unknown>>)) (settings[name as keyof StageSettings] as { set: (value: unknown) => void }).set(value);

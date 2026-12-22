@@ -24,7 +24,8 @@ with 8 Newton steps, then 32 bisection steps if the error is above 1e-7.
 ## Keyframes
 
 `keyframes` takes these number properties beside `x y scale rotation opacity`:
-`width height scaleX scaleY blur radius strokeWidth fontSize letterSpacing volume brightness contrast saturate hue`.
+`width height scaleX scaleY blur radius strokeWidth fontSize letterSpacing volume brightness contrast saturate hue`, and
+`radiusTopLeft radiusTopRight radiusBottomRight radiusBottomLeft framingX framingY framingZoom`.
 `colorKeyframes` takes `fill`, `stroke` and `color`: `[{ frame, value: "#rrggbb[aa]", easing }]`, mixed in premultiplied
 sRGB. A property's range is the range of its field. At most 512 keyframes per property.
 
@@ -37,6 +38,11 @@ sRGB. A property's range is the range of its field. At most 512 keyframes per pr
 | `scaleX`, `scaleY` | visual | multiply `scale`; -100..100, not 0. Negative flips. Default 1. |
 | `filters` | visual | `{ brightness, contrast, saturate: 0..4 (1), hue: -360..360 (0), grayscale, sepia, invert: 0..1 (0) }`, applied in that order. |
 | `mask` | visual | `{ shape: "rect" \| "ellipse", x, y, width, height: fractions of the box (-4..4, size above 0), radius: px, feather: 0..400 px, invert }`. |
+| `anchor` | visual | `{ x, y }`: the point of the box that rotation and scale turn about, as fractions of the box; -10..10, default 0.5. |
+| `corners` | rect, badge, image, video | `{ topLeft?, topRight?, bottomRight?, bottomLeft? }`: 0..400 px. A corner that is not named has `radius`. |
+| `shadows` | visual | 1 to 8 of `{ color, x, y, blur, inset? }`, the first on top. `inset` (default false) only on rect, badge, image and video. |
+| `filterOrder` | visual | the names of `filters` in the order they are applied. Names left out follow in the order above. |
+| `framing` | image, video | `{ x, y: 0..1 (0.5), zoom: 0.1..20 (1) }`: where the picture lies in its box and how much larger than `fit` makes it. |
 | `textStroke`, `textStrokeWidth` | text, badge, caption | outline drawn under the fill; width 0..100. |
 | `verticalAlign` | text, caption | `top`, `middle` or `bottom` in the box. |
 | `textAnimation` | text | `{ in?: A, out?: A }`, A = `{ kind: "typewriter" \| "fade" \| "rise" \| "drop" \| "pop" \| "blur", unit: "character" \| "word" \| "line", duration: 1..240, stagger: 0..60, easing }`. |
@@ -52,7 +58,9 @@ New kinds:
   4096), `captionStyle: "plain" | "karaoke" | "word" | "pop"`, `activeColor`. Text style as a text layer.
 
 Media fields on `video` and `audio`: `trim` (seconds into the source, default 0), `rate` (0.0625..16, default 1),
-`loop` (default false), `volume` (0..4, default 1), `muted`, `fadeIn`, `fadeOut` (frames, default 0), `pan` (-1..1).
+`loop` (default false), `volume` (0..4, default 1), `muted`, `fadeIn`, `fadeOut` (frames, default 0), `pan` (-1..1),
+`lowpass` and `highpass` (cutoffs in Hz, 20..20000, absent for none). On `video` only: `reverse` (default false) and
+`toneMapping` (`auto` or `none`, default `auto`: whether an HDR file is mapped to SDR).
 Source paths follow the rules of image layers: project-relative, no `..`, no links out of the project.
 Video: `mp4 mov m4v webm mkv`. Audio: `wav mp3 m4a aac flac ogg opus`. Images gain nothing.
 
@@ -73,7 +81,32 @@ Easing at p: `hold` is 0 below 1 and 1 at 1. `bounceOut` is the usual 7.5625 / 2
 else `2^(-10p) * sin((10p - 0.75) * 2pi/3) + 1`. Colours: channels times alpha, mixed and divided in f64, rounded half up to
 8 bits; the eased p is not clamped, the channels are.
 
-Transform: rotate(rotation) then scale(scale*scaleX, scale*scaleY) about the box centre. Slides use the composition's size,
+A transition (`{ kind, duration, easing }`) also takes `delay`, 0..240 frames, default 0, which makes the file format 2. With
+D the layer's duration, `d = min(delay, D - 1)` and `w = min(duration, D - d)`: the way in runs from frame d to d + w, the way
+out from D - d - w to D - d. Before the way in and after the way out p is exactly 0, so the layer is not drawn. The sound of
+a layer does not follow its transitions.
+
+Corners: with no `corners` and no corner keyframes the radius is min(radius, width/2, height/2). Otherwise all four corners
+are multiplied by the largest factor up to 1 that lets each side hold its two corners, as CSS does. A picture inside a border
+has each corner less the border's width, fitted to its own box in the same way. A keyframed corner has its own value whether
+or not `corners` names it.
+
+Shadows: a layer has `shadow` or `shadows`, not both. A list of one shadow that is not inset is written as `shadow`. A box
+casts each shadow itself. On text, captions, groups and shapes other than a rect, two or more shadows are a chain of
+drop-shadow filters in list order, before the layer's own filters, so a later shadow is also cast by the ones before it. An
+inset shadow lies over the fill, under the border, from the edge of the box; on an image or video it lies over the picture,
+from the inner edge of the border. A shape that stops being a rect loses its inset shadows and its corners.
+
+Framing: `fit` gives the picture a size; its free space, box less picture, is split `x` to the left and `y` above. The result
+is scaled by `zoom` about the point (x, y) of the box and cut to the box. A zoom of 1 at the centre is the plain case. For
+`fit: "none"` one source pixel is one composition pixel before the zoom.
+
+Reverse: the layer plays the same part of the file backwards and is silent, as the kit's `<Video reverse>` is. With
+E = trim + D*rate/fps, or the end of the file with `loop`, the time is max(trim, E - offset - 0.0005), where offset is
+local*rate/fps, wrapped over trim..end with `loop`. Sound does not play backwards: the mixer reads a file forwards as it
+goes, and a reversed passage would have to be held whole in memory, 23 MB for each minute of 48 kHz stereo.
+
+Transform: rotate(rotation) then scale(scale*scaleX, scale*scaleY) about the `anchor`, by default the box centre. Slides use the composition's size,
 inside a group too. Inside a layer the order is filters, blur, mask, transition clip, opacity and blend. Mask blur sigma is
 feather / 2. `textStrokeWidth` is what shows outside the letters (the line is twice as wide), with round joins.
 

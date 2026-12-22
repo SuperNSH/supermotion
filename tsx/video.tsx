@@ -1,5 +1,5 @@
 import { effect, Image, untracked, Video as NshVideo } from "nsh";
-import type { VideoRef, ViewStyle } from "nsh";
+import type { ImageStyle, VideoRef } from "nsh";
 
 import { clipWindows, postClip, soundOf, type AudioClip, type ClipWindow, type SoundProps } from "./gain";
 import { ConfigContext, DEFAULT_CONFIG, FrameContext, isAudioPass, isLive, postStudio, send, type FrameInfo } from "./host";
@@ -25,7 +25,7 @@ export type VideoSource = string | { readonly url: string };
 
 export type VideoProps = Omit<SoundProps, "playbackRate"> & {
   src: VideoSource;
-  style?: ViewStyle;
+  style?: ImageStyle;
   trimStart?: number;
   trimEnd?: number;
   playbackRate?: number | ((frame: number) => number);
@@ -192,7 +192,7 @@ export function Video(props: VideoProps) {
   }
   const audioPass = isAudioPass();
   if (audioPass && silent) return null;
-  const media = loop || (!audioPass && reverse) ? useMediaInfo(src) : undefined;
+  const media = loop || (!audioPass && reverse && trimEnd === undefined) ? useMediaInfo(src) : undefined;
   const clipEnd = (): number | undefined => {
     const duration = media?.()?.duration;
     const end = trimEnd ?? duration;
@@ -200,7 +200,7 @@ export function Video(props: VideoProps) {
       failRender(`<Video>: the clip ends at ${end} s, no later than its trimStart of ${trimStart} s`);
       return undefined;
     }
-    if ((loop || reverse) && trimEnd !== undefined && duration !== undefined && trimEnd > duration) {
+    if (loop && trimEnd !== undefined && duration !== undefined && trimEnd > duration) {
       failRender(`<Video>: trimEnd ${trimEnd} s is past the end of ${JSON.stringify(src)}, which is ${duration} s long`);
       return undefined;
     }
@@ -237,7 +237,7 @@ export function Video(props: VideoProps) {
   const elapsed = elapsedSeconds(rate, localFrames, fps, freezeAt);
   const seconds = (end: number | undefined): number =>
     clipSeconds(elapsed(info.frame()), trimStart, end, loop, reverse);
-  const box: ViewStyle = { objectFit: props.resizeMode ?? "contain", width: "100%", height: "100%", ...props.style };
+  const box: ImageStyle = { objectFit: props.resizeMode ?? "contain", width: "100%", height: "100%", ...props.style };
   if (isLive()) {
     let player: VideoRef | undefined;
     effect(() => {

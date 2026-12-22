@@ -6,7 +6,7 @@ use std::{
 use serde_json::Value;
 use supermotion::{FrameRange, FramesJob, Renderer, render_frames};
 
-const NAMES: [&str; 4] = ["groups", "layers", "media", "text"];
+const NAMES: [&str; 5] = ["details", "groups", "layers", "media", "text"];
 const BACKGROUND: [u8; 3] = [24, 37, 64];
 const FRAMES: u32 = 60;
 
@@ -48,7 +48,7 @@ fn project(name: &str) -> tempfile::TempDir {
     let media = dir.path().join("media");
     std::fs::create_dir_all(&media).expect("the media directory");
     write_card(&media.join("card.png"));
-    if name == "media" {
+    if name == "media" || name == "details" {
         ffmpeg(
             &["-f", "lavfi", "-i", "testsrc=size=320x180:rate=30:duration=4", "-pix_fmt", "yuv420p"],
             &media.join("loop.mp4"),

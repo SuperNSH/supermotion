@@ -3,15 +3,22 @@ import {
   baseColor,
   baseValue,
   BLUR_SIGMA,
+  castsAsAWhole,
   COLOR_PROPS,
+  CORNER_KEYFRAME_PROPS,
+  cornerOf,
   CSS_BLUR_RADIUS_PER_SIGMA,
   DEFAULT_FILTERS,
   EMPTY_DOCUMENT,
+  isCentre,
+  isCornerProp,
   KEYFRAME_PROPS,
   keyframeRange,
+  ownShadow,
   parseBezier,
   solidFill,
   type ColorProp,
+  type FilterName,
   type KeyframeProp,
   type StudioBoxStyle,
   type StudioCaption,
@@ -26,7 +33,7 @@ import {
   type StudioTextStyle,
   type StudioTransition,
 } from "./native-studio-model";
-import { ancestorsOf } from "./native-studio-eval";
+import { ancestorsOf, isSilent, transitionSpan } from "./native-studio-eval";
 import type { StudioState } from "./native-studio-reducer";
 
 const LINE_WIDTH = 4;
@@ -139,7 +146,30 @@ function hasRadius(layer: StudioLayer): boolean {
 }
 
 function shadowCss(shadow: StudioShadow): string {
-  return `${num(shadow.x)}px ${num(shadow.y)}px ${num(shadow.blur)}px ${shadow.color}`;
+  return `${shadow.inset ? "inset " : ""}${num(shadow.x)}px ${num(shadow.y)}px ${num(shadow.blur)}px ${shadow.color}`;
+}
+
+function boxShadow(shadows: readonly StudioShadow[]): string[] {
+  return shadows.length === 0 ? [] : [`boxShadow: "${shadows.map(shadowCss).join(", ")}"`];
+}
+
+function percentages(x: Value, y: Value): string {
+  const percent = (value: Value): string => (value.constant === null ? `\${${value.code} * 100}%` : `${num(value.constant * 100)}%`);
+  const both = `${percent(x)} ${percent(y)}`;
+  const quote = both.includes("${") ? "`" : '"';
+  return quote + both + quote;
+}
+
+const CORNER_STYLES = ["borderTopLeftRadius", "borderTopRightRadius", "borderBottomRightRadius", "borderBottomLeftRadius"];
+
+function radiusProps(layer: StudioLayer, shown: Shown, border: Value): string[] {
+  if (!hasRadius(layer)) return [];
+  const inside = (radius: Value): string => {
+    if (border.constant === 0) return radius.code;
+    return radius.constant !== null && border.constant !== null ? num(Math.max(radius.constant - border.constant, 0)) : `Math.max(${radius.code} - ${border.code}, 0)`;
+  };
+  const apart = (layer.box?.corners ?? null) !== null || CORNER_KEYFRAME_PROPS.some((prop) => animated(layer, prop));
+  return apart ? CORNER_KEYFRAME_PROPS.map((prop, index) => `${CORNER_STYLES[index]}: ${inside(shown.value(prop))}`) : [`borderRadius: ${inside(effectiveRadius(shown))}`];
 }
 
 function componentNames(layers: readonly StudioLayer[]): string[] {
@@ -153,7 +183,7 @@ function componentNames(layers: readonly StudioLayer[]): string[] {
   return names;
 }
 
-function textProps(layer: StudioLayer, shown: Shown, wrap: boolean, shadow: boolean): string[] {
+function textProps(layer: StudioLayer, shown: Shown, wrap: boolean): string[] {
   const text = layer.text as StudioTextStyle;
   const props: string[] = [];
   const size = shown.value("fontSize");
@@ -169,7 +199,8 @@ function textProps(layer: StudioLayer, shown: Shown, wrap: boolean, shadow: bool
   props.push(`lineHeight: ${size.constant === null ? `${size.code} * ${num(text.lineHeight)}` : num(Math.fround(size.constant) * Math.fround(text.lineHeight))}`);
   props.push(`textAlign: "${text.align}"`);
   props.push(`color: ${(shown.color("color") as Color).css}`);
-  if (layer.shadow !== null && shadow) props.push(`textShadow: "${shadowCss(layer.shadow)}"`);
+  const shadow = ownShadow(layer);
+  if (shadow !== null) props.push(`textShadow: "${shadowCss(shadow)}"`);
   return props;
 }
 
@@ -193,11 +224,11 @@ function textJsx(layer: StudioLayer, shown: Shown, imports: Set<string>): string
   const motion = layer.textAnimation;
   const moves = motionProp("enter", motion?.in) + motionProp("leave", motion?.out);
   if (outline === "" && moves === "") {
-    return `<Text style={{ ${textProps(layer, shown, layer.kind === "text" && text.maxWidth !== null, layer.kind === "text").join(", ")} }}>{${JSON.stringify(text.text)}}</Text>`;
+    return `<Text style={{ ${textProps(layer, shown, layer.kind === "text" && text.maxWidth !== null).join(", ")} }}>{${JSON.stringify(text.text)}}</Text>`;
   }
   imports.add("MotionText");
   const length = motion?.out ? ` durationInFrames={${layer.duration}}` : "";
-  return `<MotionText style={{ ${textProps(layer, shown, layer.kind === "text", layer.kind === "text").join(", ")} }}${outline}${moves}${length}>{${JSON.stringify(text.text)}}</MotionText>`;
+  return `<MotionText style={{ ${textProps(layer, shown, layer.kind === "text").join(", ")} }}${outline}${moves}${length}>{${JSON.stringify(text.text)}}</MotionText>`;
 }
 
 function captionJsx(layer: StudioLayer, shown: Shown, imports: Set<string>): string {
@@ -205,7 +236,7 @@ function captionJsx(layer: StudioLayer, shown: Shown, imports: Set<string>): str
   const { cues, style, activeColor } = layer.caption as StudioCaption;
   const timed = (item: { from: number; to: number; text: string }): string => `from: ${num(item.from)}, to: ${num(item.to)}, text: ${JSON.stringify(item.text)}`;
   const list = cues.map((cue) => `{ ${timed(cue)}${cue.words === undefined ? "" : `, words: [${cue.words.map((word) => `{ ${timed(word)} }`).join(", ")}]`} }`);
-  return `<CueText cues={[${list.join(", ")}]} mode="${style}" activeColor="${activeColor}" style={{ ${textProps(layer, shown, true, true).join(", ")} }}${outlineProp(layer, shown)} />`;
+  return `<CueText cues={[${list.join(", ")}]} mode="${style}" activeColor="${activeColor}" style={{ ${textProps(layer, shown, true).join(", ")} }}${outlineProp(layer, shown)} />`;
 }
 
 function shapeJsx(layer: StudioLayer, shown: Shown, imports: Set<string>): string {
@@ -242,20 +273,31 @@ function shapeJsx(layer: StudioLayer, shown: Shown, imports: Set<string>): strin
   else props.push('stroke="none"');
   if (strokeShape) props.push('cap="round"');
   if (shape === "arrow") props.push('join="round"');
-  if (layer.shadow !== null) props.push(`style={{ filter: "drop-shadow(${shadowCss(layer.shadow)})" }}`);
+  const shadow = ownShadow(layer);
+  if (shadow !== null) props.push(`style={{ filter: "drop-shadow(${shadowCss(shadow)})" }}`);
   return `<${shapeTag(shape)} ${props.join(" ")} />`;
 }
 
 function pictureRadius(layer: StudioLayer, shown: Shown): string[] {
-  if (!hasRadius(layer)) return [];
-  const radius = effectiveRadius(shown);
-  const border = borderOf(layer, shown)?.width ?? fixed(0);
-  if (radius.constant !== null && border.constant !== null) return [`borderRadius: ${num(Math.max(radius.constant - border.constant, 0))}`];
-  return [`borderRadius: ${border.constant === 0 ? radius.code : `Math.max(${radius.code} - ${border.code}, 0)`}`];
+  return radiusProps(layer, shown, borderOf(layer, shown)?.width ?? fixed(0));
 }
 
-function imageJsx(layer: StudioLayer, shown: Shown): string {
-  const style = ["width: \"100%\"", "height: \"100%\"", `objectFit: "${layer.fit}"`, ...pictureRadius(layer, shown)];
+function framedJsx(layer: StudioLayer, shown: Shown, picture: (framing: string[]) => string): string[] {
+  const [x, y, zoom] = [shown.value("framingX"), shown.value("framingY"), shown.value("framingZoom")];
+  const at = percentages(x, y);
+  const position = x.constant === 0.5 && y.constant === 0.5 ? [] : [`objectPosition: ${at}`];
+  const whole = ['width: "100%"', 'height: "100%"', 'overflow: "hidden"', ...pictureRadius(layer, shown)];
+  const shadow = boxShadow(layer.shadows.filter((item) => item.inset));
+  const over = ['position: "absolute", left: 0, top: 0, right: 0, bottom: 0', ...pictureRadius(layer, shown), ...shadow];
+  const drawn =
+    zoom.constant === 1
+      ? picture([...pictureRadius(layer, shown), ...position])
+      : `<View style={{ ${whole.join(", ")} }}>${picture([...position, `transform: \`scale(${literal(zoom.code)})\``, `transformOrigin: ${at}`])}</View>`;
+  return [drawn, ...(shadow.length === 0 ? [] : [`<View style={{ ${over.join(", ")} }} />`])];
+}
+
+function imageJsx(layer: StudioLayer, framing: string[]): string {
+  const style = ["width: \"100%\"", "height: \"100%\"", `objectFit: "${layer.fit}"`, ...framing];
   return `<Img src=${JSON.stringify(`asset:/${layer.src ?? ""}`)} style={{ ${style.join(", ")} }} />`;
 }
 
@@ -263,13 +305,20 @@ function fadeCode(frames: string, fade: number): string {
   return ` * (${frames} < ${fade} ? 0.5 - 0.5 * Math.cos((Math.PI * ${frames.includes(" ") ? `(${frames})` : frames}) / ${fade}) : 1)`;
 }
 
-function soundProps(layer: StudioLayer, silent: boolean, consts: string[]): string[] {
+function soundProps(layer: StudioLayer, silent: boolean, consts: string[], imports: Set<string>): string[] {
   const media = layer.media as StudioMedia;
   const props: string[] = [];
   if (media.trim !== 0) props.push(`trimStart={${num(media.trim)}}`);
   if (media.rate !== 1) props.push(`playbackRate={${num(media.rate)}}`);
   if (media.loop) props.push("loop");
-  if (silent || media.muted) {
+  if (media.reverse) {
+    if (!media.loop) {
+      imports.add("useVideoConfig");
+      props.push(`trimEnd={${media.trim === 0 ? "" : `${num(media.trim)} + `}${num(layer.duration * media.rate)} / useVideoConfig().fps}`);
+    }
+    props.push("reverse");
+  }
+  if (silent || isSilent(media)) {
     props.push(layer.kind === "video" ? "muted" : "volume={0}");
     return props;
   }
@@ -281,6 +330,10 @@ function soundProps(layer: StudioLayer, silent: boolean, consts: string[]): stri
   } else if (animated(layer, "volume")) props.push("volume={volumeAt}");
   else if (media.volume !== 1) props.push(`volume={${level}}`);
   if (media.pan !== 0) props.push(`pan={${num(media.pan)}}`);
+  for (const name of ["lowpass", "highpass"] as const) {
+    const cutoff = media[name];
+    if (cutoff !== null) props.push(`${name}={${num(cutoff)}}`);
+  }
   return props;
 }
 
@@ -288,11 +341,11 @@ function mediaSource(layer: StudioLayer): string {
   return JSON.stringify(`asset:/${layer.src ?? ""}`);
 }
 
-function videoJsx(layer: StudioLayer, shown: Shown, silent: boolean, consts: string[], imports: Set<string>): string {
+function videoJsx(layer: StudioLayer, framing: string[], silent: boolean, consts: string[], imports: Set<string>): string {
   imports.add("Video");
-  const props = [`src=${mediaSource(layer)}`, ...soundProps(layer, silent, consts), `resizeMode="${layer.fit}"`];
-  const radius = pictureRadius(layer, shown);
-  if (radius.length > 0) props.push(`style={{ ${radius.join(", ")} }}`);
+  const props = [`src=${mediaSource(layer)}`, ...soundProps(layer, silent, consts, imports), `resizeMode="${layer.fit}"`];
+  if (layer.media?.toneMapping === "none") props.push('toneMapping="none"');
+  if (framing.length > 0) props.push(`style={{ ${framing.join(", ")} }}`);
   return `<Video ${props.join(" ")} />`;
 }
 
@@ -335,13 +388,12 @@ function boxProps(layer: StudioLayer, shown: Shown): string[] {
   if (styled !== null) {
     const line = borderOf(layer, shown);
     const border = line === null ? [] : [`borderWidth: ${line.width.code}`, `borderColor: ${line.color.css}`];
-    const radius = hasRadius(layer) ? [`borderRadius: ${effectiveRadius(shown).code}`] : [];
+    const radius = radiusProps(layer, shown, fixed(0));
     if ((layer.kind === "shape" && layer.shape === "rect") || labelled) {
       const fill = shown.color("fill");
       if (fill !== null) props.push(`backgroundColor: ${fill.css}`);
       else if (shown.gradient !== null) props.push(`backgroundImage: "${gradientCss(shown.gradient)}"`);
-      props.push(...radius, ...border);
-      if (layer.shadow !== null) props.push(`boxShadow: "${shadowCss(layer.shadow)}"`);
+      props.push(...radius, ...border, ...boxShadow(layer.shadows));
       if (layer.backdropBlur > 0) props.push(`backdropFilter: "blur(${num(layer.backdropBlur * CSS_BLUR_RADIUS_PER_SIGMA)}px)"`);
     }
     if (labelled) {
@@ -349,8 +401,7 @@ function boxProps(layer: StudioLayer, shown: Shown): string[] {
       if (layer.text?.maxWidth != null) props.push(`maxWidth: ${num(layer.text.maxWidth)}`);
     }
     if (layer.kind === "image" || layer.kind === "video") {
-      props.push('overflow: "hidden"', ...radius, ...border);
-      if (layer.shadow !== null) props.push(`boxShadow: "${shadowCss(layer.shadow)}"`);
+      props.push('overflow: "hidden"', ...radius, ...border, ...boxShadow(layer.shadows.filter((shadow) => !shadow.inset)));
     }
   }
   return [...props, ...alignProp(layer)];
@@ -368,18 +419,14 @@ function viewJsx(indent: string, props: string[], children: string[] | null): st
 
 function filterParts(layer: StudioLayer, shown: Shown): string[] {
   const parts: string[] = [];
-  if (layer.kind === "group" && layer.shadow !== null) parts.push(`drop-shadow(${shadowCss(layer.shadow)})`);
+  if (castsAsAWhole(layer)) parts.push(...layer.shadows.map((shadow) => `drop-shadow(${shadowCss(shadow)})`));
   const filters = layer.filters ?? DEFAULT_FILTERS;
-  const add = (name: string, value: Value, rest: number, unit = ""): void => {
-    if (value.constant !== rest) parts.push(`${name}(${literal(value.code)}${unit})`);
-  };
-  add("brightness", shown.value("brightness"), 1);
-  add("contrast", shown.value("contrast"), 1);
-  add("saturate", shown.value("saturate"), 1);
-  add("hue-rotate", shown.value("hue"), 0, "deg");
-  add("grayscale", fixed(filters.grayscale), 0);
-  add("sepia", fixed(filters.sepia), 0);
-  add("invert", fixed(filters.invert), 0);
+  const valueOf = (name: FilterName): Value => (name === "grayscale" || name === "sepia" || name === "invert" ? fixed(filters[name]) : shown.value(name));
+  for (const name of layer.filterOrder) {
+    const value = valueOf(name);
+    if (value.constant === DEFAULT_FILTERS[name]) continue;
+    parts.push(name === "hue" ? `hue-rotate(${literal(value.code)}deg)` : `${name}(${literal(value.code)})`);
+  }
   return parts;
 }
 
@@ -534,13 +581,16 @@ function readerOf(layer: StudioLayer, silent: boolean, consts: string[], imports
   }
   if (needsFrame) imports.add("useCurrentFrame");
   const fill = layer.box?.fill ?? null;
+  const valueOf = (prop: KeyframeProp): Value => {
+    const code = codes.get(prop);
+    if (code !== undefined) return { constant: null, code };
+    if (isCornerProp(prop) && layer.box?.corners?.[cornerOf(prop)] === undefined) return valueOf("radius");
+    return fixed(baseValue(layer, prop));
+  };
   return {
     needsFrame,
     shown: {
-      value: (prop) => {
-        const code = codes.get(prop);
-        return code === undefined ? fixed(baseValue(layer, prop)) : { constant: null, code };
-      },
+      value: valueOf,
       color: (prop) => {
         const code = codes.get(prop);
         if (code !== undefined) return { css: code, attribute: `{${code}}` };
@@ -556,7 +606,7 @@ function audioComponent(layer: StudioLayer, name: string, silent: boolean, impor
   imports.add("Audio");
   const consts: string[] = [];
   readerOf(layer, silent || (layer.media as StudioMedia).muted, consts, imports);
-  const props = [`src=${mediaSource(layer)}`, ...soundProps(layer, silent, consts)];
+  const props = [`src=${mediaSource(layer)}`, ...soundProps(layer, silent, consts, imports)];
   return `function ${name}() {\n${consts.join("")}  return (\n${TSX_INDENT}<Audio ${props.join(" ")} />\n  );\n}\n\n`;
 }
 
@@ -564,13 +614,12 @@ function layerComponent(layer: StudioLayer, name: string, width: number, height:
   if (layer.kind === "audio") return audioComponent(layer, name, silent, imports);
   const badge = layer.kind === "badge";
   const consts: string[] = [];
-  const reader = readerOf(layer, silent || layer.media?.muted === true, consts, imports);
+  const reader = readerOf(layer, silent || (layer.media !== null && isSilent(layer.media)), consts, imports);
   const { shown } = reader;
   let { needsFrame } = reader;
   const size = { width: shown.value("width"), height: shown.value("height") };
   const progress = (transition: StudioTransition, out: boolean): string => {
-    const window = Math.min(transition.duration, layer.duration);
-    const start = out ? layer.duration - window : 0;
+    const { start, length: window } = transitionSpan(transition, layer.duration, out);
     const label = out ? "leave" : "enter";
     needsFrame = true;
     for (const item of ["interpolate", "Easing", "useCurrentFrame"]) imports.add(item);
@@ -661,7 +710,10 @@ function layerComponent(layer: StudioLayer, name: string, width: number, height:
   const scaled = scale !== "1" || scales.length > 0 ? [`scale(${literal(`${scale}${scaleFactor}`)})`] : [];
   const stretched = scaleX !== "1" || scaleY !== "1" ? [`scale(${literal(scaleX)}, ${literal(scaleY)})`] : [];
   const transform = [...rotate, ...scaled, ...stretched];
-  if (transform.length > 0) style.push(`transform: \`${transform.join(" ")}\``);
+  if (transform.length > 0) {
+    style.push(`transform: \`${transform.join(" ")}\``);
+    if (!isCentre(layer.anchor)) style.push(`transformOrigin: ${percentages(fixed(layer.anchor.x), fixed(layer.anchor.y))}`);
+  }
   const blur = shown.value("blur");
   const blurTerms = [...(blur.constant === 0 ? [] : [blur.constant === null ? blur.code : num(blur.constant * CSS_BLUR_RADIUS_PER_SIGMA)]), ...blurs];
   const filters = filterParts(layer, shown);
@@ -671,7 +723,8 @@ function layerComponent(layer: StudioLayer, name: string, width: number, height:
   const quote = filters.some((part) => part.includes("${")) ? "`" : '"';
   const filter = filters.length === 0 ? [] : [`filter: ${quote}${filters.join(" ")}${quote}`];
   const mask = layer.mask === null ? null : maskClip(layer.mask, shown, consts, imports);
-  if (mask === null) style.push(...filter);
+  const inward = mask !== null || (clips.length > 0 && castsAsAWhole(layer));
+  if (!inward) style.push(...filter);
   if (layer.blend !== "normal") style.push(`mixBlendMode: "${layer.blend}"`);
   let jsx: string;
   if (badge) {
@@ -680,7 +733,7 @@ function layerComponent(layer: StudioLayer, name: string, width: number, height:
     jsx = badgeJsx(layer, shown, TSX_INDENT, style, clipIn !== null ? clipOut : null, mask, filter, imports);
   } else {
     const wrappers = mask === null ? clips : [...clips, mask];
-    const content = [...(mask === null ? [] : filter), ...boxProps(layer, shown)];
+    const content = [...(inward ? filter : []), ...boxProps(layer, shown)];
     jsx = layerJsx(TSX_INDENT, style, wrappers, content, contentOf(layer, shown, silent, nested, consts, imports), size);
   }
   let out = `function ${name}() {\n`;
@@ -695,9 +748,9 @@ function contentOf(layer: StudioLayer, shown: Shown, silent: boolean, nested: st
     case "shape":
       return layer.shape === "rect" ? [] : [shapeJsx(layer, shown, imports)];
     case "image":
-      return [imageJsx(layer, shown)];
+      return framedJsx(layer, shown, (framing) => imageJsx(layer, framing));
     case "video":
-      return [videoJsx(layer, shown, silent, consts, imports)];
+      return framedJsx(layer, shown, (framing) => videoJsx(layer, framing, silent, consts, imports));
     case "caption":
       return [captionJsx(layer, shown, imports)];
     case "group":

@@ -29,7 +29,7 @@ pub(crate) fn media_tracks(document: &EditDocument, frames: u32) -> Vec<TrackMet
                 from: f64::from(start),
                 end: Some(f64::from(end)),
                 depth: 1,
-                sound: !media.muted,
+                sound: !media.is_silent(),
             });
         });
     }
@@ -56,7 +56,7 @@ fn collect(
 }
 
 fn clip(layer: &Layer, root: &Path, fps: f64, start: u32, end: u32) -> Option<MixClip> {
-    let media = layer.media.as_ref().filter(|media| !media.muted)?;
+    let media = layer.media.as_ref().filter(|media| !media.is_silent())?;
     let src = layer.src.as_deref()?;
     let gains: Vec<f64> = (0..end - start).map(|local| f64::from(gain(layer, local))).collect();
     if gains.iter().all(|gain| *gain == 0.0) {
@@ -76,8 +76,8 @@ fn clip(layer: &Layer, root: &Path, fps: f64, start: u32, end: u32) -> Option<Mi
         pan: f64::from(media.pan),
         playback_rate: media.rate,
         pitch_semitones: 0.0,
-        lowpass_hz: None,
-        highpass_hz: None,
+        lowpass_hz: media.lowpass.map(f64::from),
+        highpass_hz: media.highpass.map(f64::from),
     };
     Some(MixClip { clip, mix: ClipMix::default() })
 }

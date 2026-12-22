@@ -1,14 +1,14 @@
 import { List, Text, View, computed, effect, signal, untracked, type JSX } from "nsh";
 
 import { bendOf, easingOf } from "./native-studio-graph-math";
-import { decibels, fieldsIn, gainOf, motionOf, patchTransition, ROWS, rowsOf, transitionOf, type CustomSpec, type NumberSpec, type Traits } from "./native-studio-inspector-fields";
+import { decibels, fieldsIn, FIRST_TRANSITION, gainOf, motionOf, patchTransition, ROWS, rowsOf, transitionOf, type CustomSpec, type NumberSpec, type Traits } from "./native-studio-inspector-fields";
 import { LOOPS, loopEdit, loopOf, staggered, type LoopKind, type LoopSettings } from "./native-studio-inspector-animation";
 import { FieldSection } from "./native-studio-inspector-rows";
 import { trackPatch, type EditStep, type InspectorSession } from "./native-studio-inspector-session";
 import { framesOf } from "./native-studio-inspector-transform";
 import { EVERY_EASING_CAPTION } from "./native-studio-inspector-words";
 import { Button, ColorField, CurveEditor, IconButton, NumberField, PropertyGrid, PropertyRow, RADIUS, Segmented, Select, SPACE, TYPE, UI } from "./native-studio-kit";
-import { COLOR_PROPS, EASING_NAMES, isColorProp, isVisual, KEYFRAME_PROPS, keyframeRange, parseBezier, trackOf, type BezierPoints, type KeyframeRef, type StudioEasing, type StudioLayer, type TrackProp } from "./native-studio-state";
+import { COLOR_PROPS, EASING_NAMES, isColorProp, isVisual, KEYFRAME_PROPS, keyframeRange, parseBezier, trackOf, transitionSpan, type BezierPoints, type KeyframeRef, type StudioEasing, type StudioLayer, type TrackProp } from "./native-studio-state";
 import { toggleMode } from "./native-studio-timeline-commands";
 import { timelineOf } from "./native-studio-timeline-model";
 import { timecode } from "./playback";
@@ -89,9 +89,8 @@ function TransitionSection(props: { session: InspectorSession; edge: "in" | "out
             const layer = store.selected().find((candidate) => transitionOf(candidate, edge) !== null);
             if (layer === undefined) return;
             const start = session.origin(layer) + layer.from;
-            const length = transitionOf(layer, edge)?.duration ?? 0;
-            const from = edge === "in" ? start : start + layer.duration - length;
-            session.preview(from, Math.min(start + layer.duration, from + length + PREVIEW_TAIL));
+            const span = transitionSpan(transitionOf(layer, edge) ?? FIRST_TRANSITION, layer.duration, edge === "out");
+            session.preview(edge === "in" ? start : start + span.start, Math.min(start + layer.duration, start + span.start + span.length + PREVIEW_TAIL));
           }}
         />
       }

@@ -32,7 +32,7 @@ function addAnimatedText(): void {
   if (layer === undefined) return;
   store.dispatch({ type: "SET_KEYFRAME", id: layer.id, prop: "x", frame: 0, value: 0 });
   store.dispatch({ type: "SET_KEYFRAME", id: layer.id, prop: "x", frame: 30, value: 200, easing: "easeOut" });
-  store.dispatch({ type: "SET_TRANSITION", id: layer.id, edge: "in", transition: { kind: "fade", duration: 10, easing: "linear" } });
+  store.dispatch({ type: "SET_TRANSITION", id: layer.id, edge: "in", transition: { kind: "fade", duration: 10, delay: 0, easing: "linear" } });
 }
 
 function Controls(props: { store: StudioStore }) {
@@ -45,7 +45,7 @@ function Controls(props: { store: StudioStore }) {
     const added = store.layers().at(-1);
     if (added === undefined) return;
     const fill = outline ? { fill: null, stroke: "#ffffff", strokeWidth: 4 } : {};
-    const drop = shadow ? { shadow: { color: "#000000", x: 2, y: 3, blur: 4 } } : {};
+    const drop = shadow ? { shadows: [{ color: "#000000", x: 2, y: 3, blur: 4, inset: false }] } : {};
     store.dispatch({ type: "UPDATE_LAYER", id: added.id, patch: { shape, ...box, box: fill, ...drop } });
   };
   const addRect = (box: { x: number; y: number; width: number; height: number }, rotation: number): void => {
@@ -82,7 +82,7 @@ function Controls(props: { store: StudioStore }) {
         duration: 15,
         text: { text: "Iris badge", fontSize: 30, fontWeight: 600 },
         box: { fill: "#34d399", stroke: null, radius: 36.5 },
-        ...(iris ? { transitionOut: { kind: "circleIris", duration: 10, easing: "linear" } } : {}),
+        ...(iris ? { transitionOut: { kind: "circleIris", duration: 10, delay: 0, easing: "linear" } } : {}),
       },
     });
   };
@@ -107,7 +107,7 @@ function Controls(props: { store: StudioStore }) {
         height: 32,
         duration: 20,
         box: { fill: null, stroke: "#ffffff", strokeWidth: 8, radius: 0 },
-        ...(iris ? { transitionOut: { kind: "circleIris", duration: 10, easing: "linear" } } : {}),
+        ...(iris ? { transitionOut: { kind: "circleIris", duration: 10, delay: 0, easing: "linear" } } : {}),
       },
     });
   };
@@ -190,8 +190,8 @@ function Controls(props: { store: StudioStore }) {
         {button("Add right badge", () => addAlignedBadge("right"), 108)}
         {button("Add grown badge", () => addGrownBadge(false), 120)}
         {button("Add grown iris badge", () => addGrownBadge(true), 140)}
-        {button("Add two-clip rect", () => addClipRect({ x: 0, y: 0, width: 400, height: 300 }, 15, { kind: "wipe", duration: 10, easing: "linear" }, { kind: "circleIris", duration: 10, easing: "linear" }), 130)}
-        {button("Add wipe-in rect", () => addClipRect({ x: 100, y: 45, width: 120, height: 90 }, 60, { kind: "wipe", duration: 10, easing: "linear" }, null), 120)}
+        {button("Add two-clip rect", () => addClipRect({ x: 0, y: 0, width: 400, height: 300 }, 15, { kind: "wipe", duration: 10, delay: 0, easing: "linear" }, { kind: "circleIris", duration: 10, delay: 0, easing: "linear" }), 130)}
+        {button("Add wipe-in rect", () => addClipRect({ x: 100, y: 45, width: 120, height: 90 }, 60, { kind: "wipe", duration: 10, delay: 0, easing: "linear" }, null), 120)}
         {button("Add plain arrow", () => addCapsArrow(128, false), 112)}
         {button("Add iris arrow", () => addCapsArrow(20, true), 112)}
         {button("Save sidecar", () => {

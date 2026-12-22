@@ -6,16 +6,36 @@ use nsh_scene::display::{DisplayItem, LayerFilter};
 use serde_json::{Value, json};
 
 use super::{
-    eval::{Edge, UnitPose, cue_at, gain, settled, source_seconds, spoken_words, unit_pose},
+    eval::{Edge, Placed, UnitPose, cue_at, gain, settled, source_seconds, spoken_words, unit_pose},
+    paint::transform,
     *,
 };
 
 const TABLE: &str = include_str!("../../tests/fixtures/studio/eval-format2.json");
-const DOCUMENTS: [&str; 4] = [
+const DETAILS: &str = include_str!("../../tests/fixtures/studio/eval-format2-details.json");
+const DOCUMENTS: [&str; 5] = [
+    include_str!("../../tests/fixtures/studio/format2-details.studio.json"),
     include_str!("../../tests/fixtures/studio/format2-layers.studio.json"),
     include_str!("../../tests/fixtures/studio/format2-text.studio.json"),
     include_str!("../../tests/fixtures/studio/format2-groups.studio.json"),
     include_str!("../../tests/fixtures/studio/format2-media.studio.json"),
+];
+
+const FORMAT_2_NAMES: [&str; 14] = [
+    "scaleX",
+    "filters",
+    "filterOrder",
+    "mask",
+    "parent",
+    "label",
+    "colorKeyframes",
+    "verticalAlign",
+    "textStroke",
+    "anchor",
+    "shadows",
+    "corners",
+    "framing",
+    "lowpass",
 ];
 
 fn engine() -> SkiaTextEngine {
@@ -146,7 +166,7 @@ fn every_value_of_format_2_matches_the_table_the_editor_asserts_too() {
                     ("scaleY", placed.scale * placed.scale_y),
                     ("opacity", placed.opacity),
                     ("blur", placed.blur),
-                    ("radius", look.radius(placed.width, placed.height)),
+                    ("radius", look.radii((placed.width, placed.height), 1.0, 0.0).top_left),
                 ] {
                     row.number(name, f64::from(value));
                 }
@@ -184,7 +204,7 @@ fn every_value_of_format_2_matches_the_table_the_editor_asserts_too() {
             }
             if let Some(media) = &look.media {
                 let seconds = table["mediaSeconds"][look.src.as_deref().expect("a source")].as_f64();
-                row.number("sourceTime", source_seconds(media, local, fps, seconds));
+                row.number("sourceTime", source_seconds(media, (local, layer.duration), fps, seconds));
                 row.number("gain", f64::from(gain(&look, local)));
             }
             check_units(&row, &look, local);
@@ -194,11 +214,72 @@ fn every_value_of_format_2_matches_the_table_the_editor_asserts_too() {
     assert!(checked > 150, "only {checked} rows were compared");
 }
 
+fn check_quad(row: &Row<'_>, placed: &Placed) {
+    let matrix = transform(placed, 1.0);
+    let (right, bottom) = (placed.left + placed.width, placed.top + placed.height);
+    let corners = [(placed.left, placed.top), (right, placed.top), (right, bottom), (placed.left, bottom)];
+    for (index, (x, y)) in corners.into_iter().enumerate() {
+        let m = matrix.0;
+        for (axis, value) in [x * m[0] + y * m[4] + m[12], x * m[1] + y * m[5] + m[13]].into_iter().enumerate() {
+            let expected = row.expected["quad"][index][axis].as_f64().expect("a corner");
+            assert!((f64::from(value) - expected).abs() < 0.01, "{} corner {index}: {value}, not {expected}", row.at);
+        }
+    }
+}
+
+#[test]
+fn the_details_of_format_2_match_the_table_the_editor_asserts_too() {
+    let table: Value = serde_json::from_str(DETAILS).expect("the table");
+    let tolerance = table["tolerance"].as_f64().expect("the tolerance");
+    let document = read(&table["sidecar"]).expect("the table's sidecar");
+    let (mut checked, engine) = (0, engine());
+    for step in table["frames"].as_array().expect("the frames") {
+        let frame = step["frame"].as_u64().unwrap() as u32;
+        for layer in &document.layers {
+            let expected = &step["layers"][&layer.id];
+            let row = Row { at: format!("frame {frame} {}", layer.id), expected, tolerance };
+            let look = settled(layer, frame);
+            let local = local_frame(&document, layer, frame);
+            let placed = local.and_then(|local| place(&look, local, 1280.0, 720.0, &engine));
+            assert_eq!(placed.is_some(), !expected.is_null(), "{} is on", row.at);
+            let Some(placed) = placed else { continue };
+            checked += 1;
+            if layer.kind.is_visual() {
+                row.number("opacity", f64::from(placed.opacity));
+                check_quad(&row, &placed);
+            }
+            let radii = look.radii((placed.width, placed.height), 1.0, 0.0);
+            let named = [
+                ("radii", vec![radii.top_left, radii.top_right, radii.bottom_right, radii.bottom_left]),
+                ("framing", vec![look.framing.at.x, look.framing.at.y, look.framing.zoom]),
+            ];
+            for (name, values) in named {
+                let Some(list) = expected[name].as_array() else { continue };
+                for (value, expected) in values.into_iter().zip(list) {
+                    let expected = expected.as_f64().expect("a number");
+                    assert!(
+                        (f64::from(value) - expected).abs() < tolerance,
+                        "{} {name}: {value}, not {expected}",
+                        row.at
+                    );
+                }
+            }
+            if let Some(media) = &look.media {
+                let seconds = table["mediaSeconds"][look.src.as_deref().expect("a source")].as_f64();
+                row.number("sourceTime", source_seconds(media, (frame, layer.duration), 30.0, seconds));
+                row.number("gain", f64::from(gain(&look, frame)));
+            }
+        }
+    }
+    assert!(checked > 80, "only {checked} rows were compared");
+}
+
 #[test]
 fn a_format_2_document_survives_a_round_trip_and_a_plain_one_stays_format_1() {
     let table: Value = serde_json::from_str(TABLE).expect("the table");
     let mut sidecars = vec![table["sidecar"].to_string()];
     sidecars.extend(DOCUMENTS.map(str::to_owned));
+    sidecars.push(serde_json::from_str::<Value>(DETAILS).expect("the details")["sidecar"].to_string());
     for sidecar in sidecars {
         let compositions = EditDocument::read_sidecar(&sidecar, |_| 30.0).expect("reads");
         let written = EditDocument::sidecar_value(&compositions);
@@ -209,9 +290,22 @@ fn a_format_2_document_survives_a_round_trip_and_a_plain_one_stays_format_1() {
     let written = EditDocument::sidecar_value(&BTreeMap::from([("main".to_owned(), plain)]));
     assert_eq!(written["format"], 1);
     let layer = written["compositions"]["main"]["layers"][0].as_object().expect("the layer");
-    for name in ["scaleX", "filters", "mask", "parent", "label", "colorKeyframes", "verticalAlign", "textStroke"] {
+    for name in FORMAT_2_NAMES {
         assert!(!layer.contains_key(name), "{name} is written though nothing set it");
     }
+}
+
+#[test]
+fn one_plain_shadow_is_written_as_format_1_wrote_it() {
+    let shadow = json!({ "color": "#000000", "x": 1, "y": 2, "blur": 3 });
+    let listed = read_layers(json!([{ "id": "a", "kind": "shape", "shadows": [shadow] }])).expect("a list of one");
+    let single = read_layers(json!([{ "id": "a", "kind": "shape", "shadow": shadow }])).expect("a single shadow");
+    assert_eq!(listed, single);
+    assert_eq!((listed.format(), &listed.to_value()["layers"][0]["shadow"]), (1, &shadow));
+    let inset = json!([{ "color": "#000000", "x": 1, "y": 2, "blur": 3, "inset": true }]);
+    let inner = read_layers(json!([{ "id": "a", "kind": "shape", "shadows": inset }])).expect("an inset shadow");
+    let written = &inner.to_value()["layers"][0];
+    assert_eq!((inner.format(), &written["shadows"], &written["shadow"]), (2, &inset, &Value::Null));
 }
 
 #[test]
@@ -286,6 +380,49 @@ fn a_format_2_document_is_refused_with_the_path_of_the_field() {
             text(json!({ "keyframes": { "x": [{ "frame": 0, "value": 0, "easing": "cubic-bezier(1.2, 0, 0, 1)" }] } })),
             "layers[0].keyframes.x[0].easing",
         ),
+        (text(json!({ "anchor": { "x": 11 } })), "layers[0].anchor.x must be between -10 and 10, got 11"),
+        (text(json!({ "anchor": { "z": 0 } })), "layers[0].anchor.z is not a studio document field"),
+        (text(json!({ "corners": { "topLeft": 1 } })), "layers[0].corners is not for text layers"),
+        (
+            kind("shape", json!({ "shape": "ellipse", "corners": { "topLeft": 1 } })),
+            "layers[0].corners is not for this shape layer",
+        ),
+        (
+            kind("shape", json!({ "corners": { "topLeft": 401 } })),
+            "layers[0].corners.topLeft must be between 0 and 400, got 401",
+        ),
+        (text(json!({ "shadows": [] })), "layers[0].shadows must hold 1 to 8 shadows, got 0"),
+        (
+            text(json!({ "shadows": [{ "color": "#000000" }, { "color": "#000000", "blur": 201 }] })),
+            "layers[0].shadows[1].blur must be between 0 and 200, got 201",
+        ),
+        (
+            text(json!({ "shadows": [{ "color": "#000000", "inset": true }] })),
+            "layers[0].shadows[0].inset is for rect, badge, image and video layers",
+        ),
+        (
+            text(json!({ "shadow": { "color": "#000000" }, "shadows": [{ "color": "#000000" }] })),
+            "layers[0].shadow and layers[0].shadows cannot both be set",
+        ),
+        (text(json!({ "filterOrder": ["hue", "hue"] })), "layers[0].filterOrder[1] names hue a second time"),
+        (text(json!({ "filterOrder": ["blur"] })), "layers[0].filterOrder[0] must be one of brightness, contrast"),
+        (text(json!({ "framing": { "x": 0 } })), "layers[0].framing is not for text layers"),
+        (
+            kind("image", json!({ "src": "a.png", "framing": { "zoom": 0 } })),
+            "layers[0].framing.zoom must be between 0.1 and 20, got 0",
+        ),
+        (
+            text(json!({ "keyframes": { "framingX": [{ "frame": 0, "value": 0 }] } })),
+            "layers[0].keyframes.framingX is not for this text layer",
+        ),
+        (
+            text(json!({ "transitionIn": { "kind": "fade", "delay": 241 } })),
+            "layers[0].transitionIn.delay must be 0 to 240 frames, got 241",
+        ),
+        (kind("audio", json!({ "src": "a.wav", "reverse": true })), "layers[0].reverse is not for audio layers"),
+        (kind("audio", json!({ "src": "a.wav", "toneMapping": "none" })), "layers[0].toneMapping is not for audio"),
+        (kind("audio", json!({ "src": "a.wav", "lowpass": 19 })), "layers[0].lowpass must be between 20 and 20000"),
+        (kind("video", json!({ "src": "a.mp4", "toneMapping": "aces" })), "layers[0].toneMapping must be one of"),
         (kind("video", json!({})), "layers[0].src is required on a video layer"),
         (kind("audio", json!({})), "layers[0].src is required on an audio layer"),
         (kind("audio", json!({ "src": "bed.exe" })), "layers[0].src must be a project-relative POSIX path"),
@@ -334,6 +471,12 @@ fn a_format_1_sidecar_names_the_format_a_new_field_needs() {
     for (layer, field) in [
         (json!({ "id": "a", "kind": "video", "src": "a.mp4" }), "layers[0].kind \"video\""),
         (json!({ "id": "a", "kind": "text", "text": "Hi", "scaleX": 2 }), "layers[0].scaleX"),
+        (json!({ "id": "a", "kind": "shape", "corners": { "topLeft": 2 } }), "layers[0].corners"),
+        (json!({ "id": "a", "kind": "shape", "shadows": [{ "color": "#000000" }] }), "layers[0].shadows"),
+        (
+            json!({ "id": "a", "kind": "shape", "transitionIn": { "kind": "fade", "delay": 2 } }),
+            "layers[0].transitionIn.delay",
+        ),
         (
             json!({ "id": "a", "kind": "text", "text": "Hi", "keyframes": { "blur": [{ "frame": 0, "value": 1 }] } }),
             "layers[0].keyframes.blur",
@@ -373,6 +516,46 @@ fn a_group_casts_its_shadow_before_its_filters_recolour_it() {
         matches!(filters[..], [LayerFilter::DropShadow { .. }, LayerFilter::ColorMatrix(_), LayerFilter::Blur { .. }]),
         "{filters:?}"
     );
+}
+
+fn shadows_and_fills(document: &EditDocument) -> Vec<&'static str> {
+    let named = |item: &DisplayItem| match item {
+        DisplayItem::BoxShadow(shadow) if shadow.inset => Some("inset"),
+        DisplayItem::BoxShadow(shadow) => Some(if shadow.offset_x == 1.0 { "first" } else { "second" }),
+        DisplayItem::FillRect { .. } | DisplayItem::FillRRect { .. } => Some("fill"),
+        DisplayItem::StrokeRRect { .. } => Some("border"),
+        _ => None,
+    };
+    items(document, 0).iter().filter_map(named).collect()
+}
+
+#[test]
+fn a_box_paints_its_last_shadow_first_and_its_inset_shadows_between_fill_and_border() {
+    let layers = json!([{
+        "id": "a", "kind": "shape", "stroke": "#ffffff", "strokeWidth": 2, "shadows": [
+            { "color": "#000000", "x": 1 }, { "color": "#000000", "inset": true }, { "color": "#000000", "x": 2 },
+        ],
+    }]);
+    assert_eq!(shadows_and_fills(&read_layers(layers).unwrap()), ["second", "first", "fill", "inset", "border"]);
+}
+
+#[test]
+fn filters_are_applied_in_the_order_the_document_gives() {
+    let matrices = |order: Value| -> Vec<LayerFilter> {
+        let layers = json!([{
+            "id": "a", "kind": "shape", "filters": { "contrast": 2, "invert": 1 }, "filterOrder": order,
+        }]);
+        let painted = items(&read_layers(layers).unwrap(), 0);
+        painted
+            .into_iter()
+            .find_map(|item| if let DisplayItem::SaveLayerFilter { filters } = item { Some(filters) } else { None })
+            .expect("the filters")
+    };
+    let standard = matrices(json!([]));
+    let turned = matrices(json!(["invert"]));
+    assert_eq!(standard.len(), 2);
+    assert_ne!(standard[0], standard[1]);
+    assert_eq!([&turned[0], &turned[1]], [&standard[1], &standard[0]]);
 }
 
 #[test]

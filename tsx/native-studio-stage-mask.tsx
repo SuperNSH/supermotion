@@ -1,8 +1,8 @@
-import { ShaderEffect, View, shadersAvailable, type JSX, type ShaderUniform, type ViewStyle } from "nsh";
+import { computed, ShaderEffect, View, shadersAvailable, type JSX, type ShaderUniform, type ViewStyle } from "nsh";
 
-import { BLUR_SOURCE, LOOK_SOURCE, SHADOW_SOURCE, hasColorFilters, lookUniforms, maskArea, shadowUniforms, spillOf, type Area } from "./native-studio-stage-look";
-import { blurStyle, filterStyle } from "./native-studio-stage-style";
-import { clamp, type PlacedLayer, type StudioLayer, type StudioMask } from "./native-studio-state";
+import { BLUR_SOURCE, LOOK_SOURCE, SHADOW_SOURCE, castShadows, hasColorFilters, lookUniforms, maskArea, shadowPasses, shadowUniforms, spillOf, type Area } from "./native-studio-stage-look";
+import { blurStyle, dropShadowCss, filterStyle } from "./native-studio-stage-style";
+import { castsAsAWhole, clamp, type PlacedLayer, type StudioLayer, type StudioMask, type StudioShadow } from "./native-studio-state";
 
 export type Rect = { left: number; top: number; width: number; height: number };
 
@@ -19,7 +19,6 @@ const FEATHER_REACH = 1.5;
 const EDGE_SIGMAS = 2.75;
 const EDGE_STOPS = 8;
 const HARD_EDGE = 0.25;
-const NO_SHADOW = { color: "#00000000", x: 0, y: 0, blur: 0 };
 const FILL: ViewStyle = { position: "absolute", left: 0, top: 0, right: 0, bottom: 0 };
 
 function normal(x: number): number {
@@ -75,7 +74,7 @@ export function lookPlan(layer: StudioLayer, size: LookSize, shaders: boolean): 
   const area = mask === null ? null : maskArea(mask, width, height);
   const plain = mask === null || (mask.shape === "rect" && mask.feather === 0 && !mask.invert);
   const inShader = mask !== null || size.captured;
-  if (shaders && (colored || !plain || (size.captured && (size.blur > 0 || layer.shadow !== null)))) {
+  if (shaders && (colored || !plain || (size.captured && (size.blur > 0 || castShadows(layer).length > 0)))) {
     const blur = inShader ? size.blur : 0;
     const spill = spillOf(layer, blur);
     const pad = area === null || mask === null || mask.invert ? spill : Math.min(spill, overflowOf(area, width, height, mask.feather));
@@ -105,8 +104,44 @@ function BlurPass(props: { along: () => [number, number, number, number]; childr
   );
 }
 
+function ShadowPasses(props: { testID: string; passes: () => StudioShadow[][]; children: JSX.Element }) {
+  const last = () => props.passes().length - 1;
+  return (
+    <If when={last() >= 0} else={props.children}>
+      {() => (
+        <ShaderEffect testID={last() === 0 ? props.testID : `${props.testID}-${last()}`} source={SHADOW_SOURCE} uniforms={shadowUniforms(props.passes()[last()] ?? [])} style={FILL}>
+          <ShadowPasses testID={props.testID} passes={() => props.passes().slice(0, -1)}>
+            {props.children}
+          </ShadowPasses>
+        </ShaderEffect>
+      )}
+    </If>
+  );
+}
+
+// why: AppKit paints only the last drop-shadow of a filter list, so each shadow gets a view of its own.
+export function DropShadows(props: { layer: () => StudioLayer; align: () => ViewStyle["justifyContent"]; children: JSX.Element }) {
+  const shadows = computed(() => (castsAsAWhole(props.layer()) ? props.layer().shadows : []));
+  return <DropShadow testID={() => `overlay-drop-${props.layer().id}`} shadows={shadows} align={props.align}>{props.children}</DropShadow>;
+}
+
+function DropShadow(props: { testID: () => string; shadows: () => readonly StudioShadow[]; align: () => ViewStyle["justifyContent"]; children: JSX.Element }) {
+  const last = () => props.shadows().at(-1);
+  return (
+    <If when={last()} else={props.children}>
+      {(shadow) => (
+        <View testID={`${props.testID()}-${props.shadows().length}`} style={{ width: "100%", height: "100%", justifyContent: props.align(), filter: dropShadowCss(shadow()) }}>
+          <DropShadow testID={props.testID} shadows={() => props.shadows().slice(0, -1)} align={props.align}>
+            {props.children}
+          </DropShadow>
+        </View>
+      )}
+    </If>
+  );
+}
+
 export function needsLook(layer: StudioLayer, blur: number, captured: boolean): boolean {
-  return layer.mask !== null || (shadersAvailable() && (hasColorFilters(layer) || (captured && (blur > 0 || layer.shadow !== null))));
+  return layer.mask !== null || (shadersAvailable() && (hasColorFilters(layer) || (captured && (blur > 0 || castShadows(layer).length > 0))));
 }
 
 export function LookBox(props: {
@@ -135,17 +170,15 @@ export function LookBox(props: {
   const around = (): ViewStyle | undefined => (kind() !== "shader" || shader().blur > 0 || blur() === 0 ? undefined : blurStyle(blur()));
   const content = () => (
     <FilterBox testID={`overlay-filter-${props.layer().id}`} style={inside} align={props.align}>
-      {props.children(props.captured)}
+      <DropShadows layer={props.layer} align={props.align}>
+        {props.children(props.captured)}
+      </DropShadows>
     </FilterBox>
   );
   const picture = () => (
-    <If when={props.layer().shadow !== null} else={<View style={inner(shader().box)}>{props.children(true)}</View>}>
-      {() => (
-        <ShaderEffect testID={`overlay-shadow-${props.layer().id}`} source={SHADOW_SOURCE} uniforms={shadowUniforms(props.layer().shadow ?? NO_SHADOW)} style={FILL}>
-          <View style={inner(shader().box)}>{props.children(true)}</View>
-        </ShaderEffect>
-      )}
-    </If>
+    <ShadowPasses testID={`overlay-shadow-${props.layer().id}`} passes={() => shadowPasses(props.layer())}>
+      <View style={inner(shader().box)}>{props.children(true)}</View>
+    </ShadowPasses>
   );
   return (
     <FilterBox testID={`overlay-blur-${props.layer().id}`} style={around} align={props.align}>

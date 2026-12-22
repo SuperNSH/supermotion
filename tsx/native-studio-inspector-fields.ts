@@ -3,6 +3,9 @@ import type { JSX } from "nsh";
 import type { IconName } from "./native-studio-icons";
 import {
   baseColor,
+  CORNER_KEYFRAME_PROPS,
+  CORNER_NAMES,
+  cornerRadii,
   DEFAULT_ACTIVE_COLOR,
   DEFAULT_FILTERS,
   DEFAULT_MASK,
@@ -14,12 +17,15 @@ import {
   FONT_STYLES,
   isVisual,
   MASK_SHAPES,
+  MAX_ANCHOR,
   MAX_AXIS_SCALE,
   MAX_BLUR,
   MAX_COORDINATE,
+  MAX_CUTOFF,
   MAX_FEATHER,
   MAX_FILTER,
   MAX_FONT_SIZE,
+  MAX_FRAMING_ZOOM,
   MAX_HEAD_ANGLE,
   MAX_HEAD_LENGTH,
   MAX_HUE,
@@ -33,6 +39,7 @@ import {
   MAX_ROTATION,
   MAX_SCALE,
   MAX_SHADOW_BLUR,
+  MAX_SHADOWS,
   MAX_STAR_INNER,
   MAX_STAR_POINTS,
   MAX_STROKE_WIDTH,
@@ -41,6 +48,8 @@ import {
   MAX_TRANSITION,
   MAX_TRIM,
   MAX_VOLUME,
+  MIN_CUTOFF,
+  MIN_FRAMING_ZOOM,
   MIN_HEAD_ANGLE,
   MIN_HEAD_LENGTH,
   MIN_LETTER_SPACING,
@@ -59,6 +68,8 @@ import {
   takesMedia,
   takesText,
   TEXT_TRANSFORMS,
+  TONE_MAPPINGS,
+  trackOf,
   type ColorProp,
   type KeyframeProp,
   type StudioFilters,
@@ -71,17 +82,19 @@ import {
   type StudioShape,
   type StudioTextMotion,
   type StudioTextStyle,
+  type StudioToneMapping,
   type StudioTransition,
   type TrackProp,
   type TransitionKind,
 } from "./native-studio-state";
-import { BLEND_CAPTIONS, CUE_STYLE_CAPTIONS, DECORATION_CAPTIONS, FIT_CAPTIONS, MOTION_CAPTIONS, SHAPE_CAPTIONS, STYLE_CAPTIONS, TRANSFORM_CAPTIONS, TRANSITION_CAPTIONS, UNIT_CAPTIONS, WEIGHT_CAPTIONS } from "./native-studio-inspector-words";
+import { BLEND_CAPTIONS, CUE_STYLE_CAPTIONS, DECORATION_CAPTIONS, FIT_CAPTIONS, MOTION_CAPTIONS, SHAPE_CAPTIONS, STYLE_CAPTIONS, TONE_CAPTIONS, TRANSFORM_CAPTIONS, TRANSITION_CAPTIONS, UNIT_CAPTIONS, WEIGHT_CAPTIONS } from "./native-studio-inspector-words";
 import type { TextMotionKind, TextMotionUnit } from "./text-motion";
 
 export type Traits = {
   kind: StudioKind;
   shape: StudioShape | null;
-  shadow: boolean;
+  shadows: number;
+  corners: boolean;
   mask: boolean;
   motionIn: boolean;
   motionOut: boolean;
@@ -118,7 +131,7 @@ export type Rowed = AnyField | PairSpec | CustomSpec;
 export const NO_COLOR = "";
 export const SILENCE_DB = -60;
 const FIRST_STROKE = 2;
-export const DEFAULT_SHADOW: StudioShadow = { color: "#00000080", x: 0, y: 4, blur: 12 };
+export const DEFAULT_SHADOW: StudioShadow = { color: "#00000080", x: 0, y: 4, blur: 12, inset: false };
 const LOUDEST_DB = 20 * Math.log10(MAX_VOLUME);
 
 export function decibels(gain: number): number {
@@ -190,8 +203,7 @@ function trackedColor(id: string, label: string, section: string, prop: ColorPro
 const textNumber = (key: "lineHeight") => (layer: StudioLayer): number => layer.text?.[key] ?? 0;
 const media = (layer: StudioLayer): StudioMedia => layer.media ?? DEFAULT_MEDIA;
 const mask = (layer: StudioLayer): StudioMask => layer.mask ?? DEFAULT_MASK;
-const shadow = (layer: StudioLayer): StudioShadow => layer.shadow ?? DEFAULT_SHADOW;
-const patchShadow = (key: keyof StudioShadow) => (value: number | string, layer: StudioLayer): StudioLayerPatch => ({ shadow: { ...shadow(layer), [key]: value } });
+const cutoff = (value: number): number | null => (value < 1 ? null : Math.max(MIN_CUTOFF, Math.round(value)));
 
 export const X = tracked("x", "X", "transform", "x", { min: -MAX_COORDINATE, max: MAX_COORDINATE, unit: "px", words: "position", follows: ["width"] });
 export const Y = tracked("y", "Y", "transform", "y", { min: -MAX_COORDINATE, max: MAX_COORDINATE, unit: "px", words: "position", follows: ["height"] });
@@ -202,6 +214,13 @@ function pair(id: string, label: string, prefixes: PairSpec["prefixes"], fields:
   return { type: "pair", id, label, section: fields[0].section, prefixes, fields };
 }
 
+const PIVOT = { min: -MAX_ANCHOR, max: MAX_ANCHOR, step: 0.01, factor: 100, unit: "%", initial: 0.5, words: "origin pivot rotate scale center" } as const;
+
+export const ANCHOR = pair("anchor", "Anchor", ["X", "Y"], [
+  plain("anchor-x", "Anchor X", "transform", visual, (layer) => layer.anchor.x, (x, layer) => ({ anchor: { ...layer.anchor, x } }), PIVOT),
+  plain("anchor-y", "Anchor Y", "transform", visual, (layer) => layer.anchor.y, (y, layer) => ({ anchor: { ...layer.anchor, y } }), PIVOT),
+]);
+
 const TRANSFORM: Rowed[] = [
   pair("position", "Position", ["X", "Y"], [X, Y]),
   pair("size", "Size", ["W", "H"], [WIDTH, HEIGHT]),
@@ -210,6 +229,7 @@ const TRANSFORM: Rowed[] = [
     tracked("scale-x", "Scale X", "transform", "scaleX", { min: -MAX_AXIS_SCALE, max: MAX_AXIS_SCALE, step: 0.01, factor: 100, unit: "%", initial: 1, words: "stretch flip" }),
     tracked("scale-y", "Scale Y", "transform", "scaleY", { min: -MAX_AXIS_SCALE, max: MAX_AXIS_SCALE, step: 0.01, factor: 100, unit: "%", initial: 1, words: "stretch flip" }),
   ]),
+  ANCHOR,
   tracked("rotation", "Rotation", "transform", "rotation", { min: -MAX_ROTATION, max: MAX_ROTATION, unit: "°", initial: 0, words: "rotate angle turn" }),
   tracked("opacity", "Opacity", "transform", "opacity", { min: 0, max: 1, step: 0.01, factor: 100, unit: "%", initial: 1, slider: true, words: "alpha transparent" }),
   choice("blend", "Blend", "transform", visual, Object.entries(BLEND_CAPTIONS).map(([value, label]) => ({ value, label })), (layer) => layer.blend, (blend) => ({ blend: blend as StudioLayer["blend"] }), { initial: "normal", words: "mode multiply screen" }),
@@ -256,10 +276,29 @@ export const STROKE = trackedColor("stroke-color", "Stroke", "border", "stroke",
   add: (layer, local) => ({ values: [["stroke", "#ffffff"], ...(propAt(layer, "strokeWidth", local) > 0 ? [] : [["strokeWidth", FIRST_STROKE] as const])] }),
 });
 
+const rounded = (traits: Traits): boolean => boxed(traits) && rounds(traits);
+
+export function hasCorners(layer: StudioLayer): boolean {
+  return (layer.box?.corners ?? null) !== null || CORNER_KEYFRAME_PROPS.some((prop) => trackOf(layer, prop).length > 0);
+}
+
+function apartPatch(layer: StudioLayer, apart: boolean): StudioLayerPatch {
+  if (apart === hasCorners(layer)) return {};
+  const radii = cornerRadii(layer.box, layer.width, layer.height);
+  if (!apart) return { box: { corners: null, radius: layer.box?.corners?.topLeft ?? layer.box?.radius ?? 0 } };
+  return { box: { corners: Object.fromEntries(CORNER_NAMES.map((name, index) => [name, radii[index]])) } };
+}
+
+const corner = (index: number, id: string, label: string): NumberSpec =>
+  tracked(`radius-${id}`, label, "border", CORNER_KEYFRAME_PROPS[index], { takes: (traits) => rounded(traits) && traits.corners, min: 0, max: MAX_RADIUS, unit: "px", words: "corner round" });
+
 const BORDER: Rowed[] = [
   STROKE,
   tracked("stroke", "Stroke width", "border", "strokeWidth", { min: 0, max: MAX_STROKE_WIDTH, unit: "px", initial: 0, words: "border outline thickness" }),
-  tracked("radius", "Radius", "border", "radius", { takes: (traits) => boxed(traits) && rounds(traits), min: 0, max: MAX_RADIUS, unit: "px", words: "corner round" }),
+  tracked("radius", "Radius", "border", "radius", { takes: (traits) => rounded(traits) && !traits.corners, min: 0, max: MAX_RADIUS, unit: "px", words: "corner round" }),
+  { type: "switch", id: "corners", label: "Each corner", section: "border", words: "radius round separate independent", takes: rounded, read: hasCorners, edit: (layer, apart) => ({ patch: apartPatch(layer, apart) }), initial: false },
+  pair("radius-top", "Top corners", ["L", "R"], [corner(0, "tl", "Top left radius"), corner(1, "tr", "Top right radius")]),
+  pair("radius-bottom", "Bottom corners", ["L", "R"], [corner(3, "bl", "Bottom left radius"), corner(2, "br", "Bottom right radius")]),
 ];
 
 const EFFECTS: Rowed[] = [
@@ -267,14 +306,22 @@ const EFFECTS: Rowed[] = [
   plain("backdrop-blur", "Backdrop blur", "blur", ({ kind, shape }) => kind === "badge" || shape === "rect", (layer) => layer.backdropBlur, (backdropBlur) => ({ backdropBlur }), { min: 0, max: MAX_BLUR, step: 0.5, unit: "px", initial: 0, slider: true, words: "glass frosted" }),
 ];
 
-const SHADOW: Rowed[] = [
-  { type: "color", id: "shadow-color", label: "Shadow Color", caption: "Color", section: "shadow", takes: (traits) => traits.shadow, read: (layer) => shadow(layer).color, edit: (layer, value) => ({ patch: patchShadow("color")(value, layer) }), initial: DEFAULT_SHADOW.color, words: "colour" },
-  pair("shadow-offset", "Offset", ["X", "Y"], [
-    plain("shadow-x", "Shadow X", "shadow", (traits) => traits.shadow, (layer) => shadow(layer).x, patchShadow("x"), { min: -MAX_COORDINATE, max: MAX_COORDINATE, unit: "px", initial: DEFAULT_SHADOW.x, words: "offset" }),
-    plain("shadow-y", "Shadow Y", "shadow", (traits) => traits.shadow, (layer) => shadow(layer).y, patchShadow("y"), { min: -MAX_COORDINATE, max: MAX_COORDINATE, unit: "px", initial: DEFAULT_SHADOW.y, words: "offset" }),
-  ]),
-  plain("shadow-blur", "Shadow Blur", "shadow", (traits) => traits.shadow, (layer) => shadow(layer).blur, patchShadow("blur"), { min: 0, max: MAX_SHADOW_BLUR, unit: "px", initial: DEFAULT_SHADOW.blur, slider: true, caption: "Blur" }),
-];
+function shadowRows(index: number): Rowed[] {
+  const [id, title] = index === 0 ? ["shadow", "Shadow"] : [`shadow-${index + 1}`, `Shadow ${index + 1}`];
+  const has = (traits: Traits): boolean => traits.shadows > index;
+  const shadow = (layer: StudioLayer): StudioShadow => layer.shadows[index] ?? DEFAULT_SHADOW;
+  const patch = (key: keyof StudioShadow) => (value: number | string | boolean, layer: StudioLayer): StudioLayerPatch => ({ shadows: layer.shadows.map((item, at) => (at === index ? { ...item, [key]: value } : item)) });
+  const offset = (key: "x" | "y", label: string): NumberSpec =>
+    plain(`${id}-${key}`, `${title} ${label}`, "shadow", has, (layer) => shadow(layer)[key], patch(key), { min: -MAX_COORDINATE, max: MAX_COORDINATE, unit: "px", initial: DEFAULT_SHADOW[key], words: "offset" });
+  return [
+    { type: "color", id: `${id}-color`, label: `${title} Color`, caption: "Color", section: "shadow", takes: has, read: (layer) => shadow(layer).color, edit: (layer, value) => ({ patch: patch("color")(value, layer) }), initial: DEFAULT_SHADOW.color, words: "colour" },
+    pair(`${id}-offset`, "Offset", ["X", "Y"], [offset("x", "X"), offset("y", "Y")]),
+    plain(`${id}-blur`, `${title} Blur`, "shadow", has, (layer) => shadow(layer).blur, patch("blur"), { min: 0, max: MAX_SHADOW_BLUR, unit: "px", initial: DEFAULT_SHADOW.blur, slider: true, caption: "Blur" }),
+    { type: "switch", id: `${id}-inset`, label: `${title} Inside`, caption: "Inside", section: "shadow", words: "inner inset", takes: (traits) => has(traits) && rounded(traits), read: (layer) => shadow(layer).inset, edit: (layer, value) => ({ patch: patch("inset")(value, layer) }), initial: false },
+  ];
+}
+
+export const SHADOW_ROWS: readonly (readonly Rowed[])[] = Array.from({ length: MAX_SHADOWS }, (_, index) => shadowRows(index));
 
 function filterField(id: keyof StudioFilters, label: string, rest: NumberRest): NumberSpec {
   const shared = { slider: true, initial: DEFAULT_FILTERS[id], words: "filter effect", ...rest };
@@ -314,15 +361,23 @@ const MASK: Rowed[] = [
   toggle("mask-invert", "Invert mask", "mask", masked, (layer) => mask(layer).invert, (invert) => ({ mask: { invert } })),
 ];
 
+const filmed = ({ kind }: Traits): boolean => kind === "video";
 const drawnFrom = ({ kind }: Traits): boolean => kind === "image" || kind === "video";
 
 export const RATE = plain("speed", "Speed", "media", voiced, (layer) => media(layer).rate, (rate) => ({ media: { rate } }), { min: MIN_RATE, max: MAX_RATE, step: 0.05, factor: 100, unit: "%", initial: 1, words: "rate slow fast" });
 
 const MEDIA: Rowed[] = [
   choice("fit", "Fit", "media", drawnFrom, optionsOf(FIT_CAPTIONS, FITS), (layer) => layer.fit, (fit) => ({ fit: fit as StudioLayer["fit"] }), { words: "cover contain stretch crop" }),
+  pair("framing", "Picture", ["X", "Y"], [
+    tracked("framing-x", "Picture X", "media", "framingX", { ...SHARE, initial: 0.5, words: "object position pan crop ken burns" }),
+    tracked("framing-y", "Picture Y", "media", "framingY", { ...SHARE, initial: 0.5, words: "object position pan crop ken burns" }),
+  ]),
+  tracked("framing-zoom", "Picture zoom", "media", "framingZoom", { min: MIN_FRAMING_ZOOM, max: MAX_FRAMING_ZOOM, step: 0.01, factor: 100, unit: "%", initial: 1, words: "scale crop ken burns" }),
   plain("trim", "Trim start", "media", voiced, (layer) => media(layer).trim, (trim) => ({ media: { trim } }), { min: 0, max: MAX_TRIM, step: 0.01, unit: "s", initial: 0, words: "in point source offset" }),
   RATE,
   toggle("media-loop", "Repeat", "media", voiced, (layer) => media(layer).loop, (loop) => ({ media: { loop } }), { words: "loop" }),
+  toggle("media-reverse", "Reverse", "media", filmed, (layer) => media(layer).reverse, (reverse) => ({ media: { reverse } }), { words: "backwards rewind silent" }),
+  choice("tone-mapping", "HDR", "media", filmed, optionsOf(TONE_CAPTIONS, TONE_MAPPINGS), (layer) => media(layer).toneMapping, (toneMapping) => ({ media: { toneMapping: toneMapping as StudioToneMapping } }), { initial: "auto", words: "tone mapping hlg pq sdr" }),
 ];
 
 const VOLUME: NumberSpec = {
@@ -335,6 +390,8 @@ const AUDIO: Rowed[] = [
   VOLUME,
   toggle("muted", "Mute", "audio", voiced, (layer) => media(layer).muted, (muted) => ({ media: { muted } }), { words: "silent" }),
   plain("pan", "Pan", "audio", voiced, (layer) => media(layer).pan, (pan) => ({ media: { pan } }), { min: -1, max: 1, step: 0.01, factor: 100, unit: "%", initial: 0, slider: true, origin: 0, words: "left right balance stereo" }),
+  plain("lowpass", "Low-pass", "audio", voiced, (layer) => media(layer).lowpass ?? 0, (value) => ({ media: { lowpass: cutoff(value) } }), { min: 0, zero: "Off", max: MAX_CUTOFF, step: 10, unit: "Hz", initial: 0, words: "filter muffle treble cut" }),
+  plain("highpass", "High-pass", "audio", voiced, (layer) => media(layer).highpass ?? 0, (value) => ({ media: { highpass: cutoff(value) } }), { min: 0, zero: "Off", max: MAX_CUTOFF, step: 10, unit: "Hz", initial: 0, words: "filter rumble bass cut" }),
   plain("fade-in", "Fade in", "audio", voiced, (layer) => media(layer).fadeIn, (fadeIn) => ({ media: { fadeIn } }), { min: 0, max: 100_000, unit: "f", initial: 0 }),
   plain("fade-out", "Fade out", "audio", voiced, (layer) => media(layer).fadeOut, (fadeOut) => ({ media: { fadeOut } }), { min: 0, max: 100_000, unit: "f", initial: 0 }),
 ];
@@ -347,7 +404,7 @@ const CAPTION: Rowed[] = [
 type EdgeName = "in" | "out";
 
 export const NO_MOTION = "none";
-export const FIRST_TRANSITION: StudioTransition = { kind: "fade", duration: DEFAULT_TRANSITION, easing: "easeOut" };
+export const FIRST_TRANSITION: StudioTransition = { kind: "fade", duration: DEFAULT_TRANSITION, delay: 0, easing: "easeOut" };
 const EDGE_TITLES = { in: "In", out: "Out" } as const;
 
 export function transitionOf(layer: StudioLayer, edge: EdgeName): StudioTransition | null {
@@ -368,6 +425,7 @@ function transitionRows(edge: EdgeName): Rowed[] {
       edit: (layer: StudioLayer, kind: string) => ({ patch: patchTransition(layer, edge, kind === NO_MOTION ? null : { kind: kind as TransitionKind }) }),
     },
     plain(`${edge}-duration`, `${title} duration`, `animate-${edge}`, has, (layer) => transitionOf(layer, edge)?.duration ?? DEFAULT_TRANSITION, (duration, layer) => patchTransition(layer, edge, { duration: Math.round(duration) }), { min: 1, max: MAX_TRANSITION, unit: "f", initial: DEFAULT_TRANSITION, caption: "Duration", words: "transition length" }),
+    plain(`${edge}-delay`, `${title} delay`, `animate-${edge}`, has, (layer) => transitionOf(layer, edge)?.delay ?? 0, (delay, layer) => patchTransition(layer, edge, { delay: Math.round(delay) }), { min: 0, max: MAX_TRANSITION, unit: "f", initial: 0, caption: "Delay", words: "transition wait hold" }),
   ];
 }
 
@@ -390,7 +448,7 @@ function motionRows(edge: EdgeName): Rowed[] {
 
 const MOTION: Rowed[] = [...transitionRows("in"), ...transitionRows("out"), ...motionRows("in"), ...motionRows("out")];
 
-export const ROWS: readonly Rowed[] = [...MOTION, ...TRANSFORM, ...SHAPE, ...TEXT, ...BORDER, ...EFFECTS, ...SHADOW, ...FILTER_FIELDS, ...MASK, ...MEDIA, ...AUDIO, ...CAPTION];
+export const ROWS: readonly Rowed[] = [...MOTION, ...TRANSFORM, ...SHAPE, ...TEXT, ...BORDER, ...EFFECTS, ...SHADOW_ROWS.flat(), ...FILTER_FIELDS, ...MASK, ...MEDIA, ...AUDIO, ...CAPTION];
 
 export function fieldsIn(row: Rowed): readonly AnyField[] {
   if (row.type === "custom") return [];
@@ -404,7 +462,8 @@ export function rowsOf(section: string, replacements: readonly Rowed[] = []): Ro
 }
 
 export function narrowed(rows: readonly Rowed[], test: (traits: Traits) => boolean): Rowed[] {
-  return rows.map((row) => (row.type === "pair" ? row : { ...row, takes: (traits: Traits) => row.takes(traits) && test(traits) }));
+  const within = <R extends { takes: (traits: Traits) => boolean }>(row: R): R => ({ ...row, takes: (traits: Traits) => row.takes(traits) && test(traits) });
+  return rows.map((row) => (row.type === "pair" ? { ...row, fields: [within(row.fields[0]), within(row.fields[1])] } : within(row)));
 }
 
 export function field(id: string): AnyField {

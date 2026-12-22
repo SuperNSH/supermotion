@@ -21,6 +21,12 @@ const MAX_CUES: usize = 4096;
 const MAX_GUIDES: usize = 64;
 const MAX_NESTING: usize = 8;
 const MAX_TEXT: usize = 4000;
+const MAX_SHADOWS: usize = 8;
+const MAX_SHADOW_BLUR: f32 = 200.0;
+const MAX_ANCHOR: f32 = 10.0;
+const MIN_CUTOFF: f32 = 20.0;
+const MAX_CUTOFF: f32 = 20_000.0;
+const FILTERS: &str = "brightness, contrast, saturate, hue, grayscale, sepia or invert";
 const DEFAULT_UNIT_DURATION: u32 = 12;
 const DEFAULT_UNIT_STAGGER: u32 = 2;
 
@@ -51,12 +57,17 @@ const FORMAT_1_FIELDS: [&str; 25] = [
     "maxWidth",
     "backdropBlur",
 ];
-const FORMAT_2_FIELDS: [&str; 22] = [
+const FORMAT_2_FIELDS: [&str; 31] = [
     "parent",
     "label",
     "scaleX",
     "scaleY",
+    "anchor",
+    "corners",
+    "shadows",
     "filters",
+    "filterOrder",
+    "framing",
     "mask",
     "colorKeyframes",
     "textStroke",
@@ -74,6 +85,10 @@ const FORMAT_2_FIELDS: [&str; 22] = [
     "fadeIn",
     "fadeOut",
     "pan",
+    "lowpass",
+    "highpass",
+    "reverse",
+    "toneMapping",
 ];
 const LABELS: &str = "red, orange, yellow, green, teal, blue, violet or pink";
 
@@ -339,7 +354,7 @@ impl Layer {
             format.admit(of_format_2, &field)?;
             let taken = key == "kind"
                 || layer.common_field(key, value, &field, format)?
-                || layer.visual_field(key, value, &field)?
+                || layer.visual_field(key, value, &field, &mut look)?
                 || layer.text_field(key, value, &field, format)?
                 || layer.box_field(key, value, &field, &mut look)?
                 || layer.shape_field(key, value, &field)?
@@ -379,7 +394,18 @@ impl Layer {
                 return Err(format!("{field} is not for {} layers", self.kind.name()));
             }
         }
-        let rounds = self.kind.rounds_box() || self.shape == Some(Shape::Rect);
+        let rounds = self.rounds();
+        if look.shadow && look.shadows {
+            return Err(format!("{at}.shadow and {at}.shadows cannot both be set"));
+        }
+        if !rounds {
+            if let Some(index) = self.shadows.iter().position(|shadow| shadow.inset) {
+                return Err(format!("{at}.shadows[{index}].inset is for rect, badge, image and video layers"));
+            }
+            if look.corners {
+                return Err(format!("{at}.corners is not for this {} layer", self.kind.name()));
+            }
+        }
         if matches!(look.fill, Some(Some(Fill::Gradient(_)))) && !rounds {
             return Err(format!("{at}.fill gradients are for rect and badge"));
         }
@@ -424,14 +450,6 @@ impl Layer {
             "scale" => self.scale = ranged(value, field, 0.01, 100.0)?,
             "blend" => self.blend = enum_value(value, field, BlendMode::parse, "a CSS mix-blend-mode name")?,
             "blur" => self.blur = ranged(value, field, 0.0, 100.0)?,
-            "shadow" => {
-                self.shadow = parse_shadow(value, field)?;
-                if let Some(shadow) = self.shadow
-                    && !(0.0..=200.0).contains(&shadow.blur)
-                {
-                    return Err(format!("{field}.blur must be between 0 and 200, got {}", shadow.blur));
-                }
-            }
             "keyframes" => self.keyframes = parse_keyframes(value, field, self.kind, format)?,
             "colorKeyframes" => self.color_keyframes = parse_color_keyframes(value, field, format)?,
             "transitionIn" => self.transition_in = parse_transition(value, field, format)?,
@@ -441,9 +459,20 @@ impl Layer {
         Ok(true)
     }
 
-    fn visual_field(&mut self, key: &str, value: &Value, field: &str) -> Result<bool, String> {
+    fn visual_field(&mut self, key: &str, value: &Value, field: &str, look: &mut BoxLook) -> Result<bool, String> {
         match key {
+            "shadow" if value.is_null() => {}
+            "shadow" => {
+                look.shadow = true;
+                self.shadows = vec![parse_shadow(value, field, false)?];
+            }
             _ if !self.kind.is_visual() => return Ok(false),
+            "shadows" => {
+                look.shadows = true;
+                self.shadows = parse_shadows(value, field)?;
+            }
+            "anchor" => self.anchor = parse_point(value, field, (-MAX_ANCHOR, MAX_ANCHOR), &["x", "y"])?,
+            "filterOrder" => self.filter_order = parse_filter_order(value, field)?,
             "scaleX" => self.scale_x = mirror(value, field)?,
             "scaleY" => self.scale_y = mirror(value, field)?,
             "filters" => self.filters = parse_filters(value, field)?,
@@ -501,7 +530,11 @@ impl Layer {
             "backdropBlur" if filled => self.backdrop_blur = ranged(value, field, 0.0, 100.0)?,
             "stroke" => style.stroke = if value.is_null() { None } else { Some(color_value(value, field)?) },
             "strokeWidth" => style.stroke_width = ranged(value, field, 0.0, 200.0)?,
-            "radius" => look.radius = Some(if value.is_null() { 0.0 } else { ranged(value, field, 0.0, 400.0)? }),
+            "radius" => look.radius = Some(if value.is_null() { 0.0 } else { ranged(value, field, 0.0, MAX_RADIUS)? }),
+            "corners" => {
+                look.corners = true;
+                style.corners = parse_corners(value, field)?;
+            }
             "padding" if self.kind == Kind::Badge => {
                 self.padding = Some(if value.is_null() { 0.0 } else { ranged(value, field, 0.0, 400.0)? });
             }
@@ -531,12 +564,17 @@ impl Layer {
             self.fit = enum_value(value, field, Fit::parse, "fill, cover, contain, none or scale-down")?;
             return Ok(true);
         }
+        if key == "framing" && self.kind.fits_media() {
+            self.framing = parse_framing(value, field)?;
+            return Ok(true);
+        }
         if key == "src"
             && let Some(kind) = MediaKind::of(self.kind)
         {
             self.src = Some(project_relative_path(value, field, kind)?);
             return Ok(true);
         }
+        let filmed = self.kind == Kind::Video;
         let Some(media) = self.media.as_mut() else { return Ok(false) };
         match key {
             "trim" => media.trim = precise(value, field, 0.0, MAX_TRIM_SECONDS)?,
@@ -547,6 +585,10 @@ impl Layer {
             "fadeIn" => media.fade_in = frames_value(value, field)?,
             "fadeOut" => media.fade_out = frames_value(value, field)?,
             "pan" => media.pan = ranged(value, field, -1.0, 1.0)?,
+            "lowpass" => media.lowpass = Some(ranged(value, field, MIN_CUTOFF, MAX_CUTOFF)?),
+            "highpass" => media.highpass = Some(ranged(value, field, MIN_CUTOFF, MAX_CUTOFF)?),
+            "reverse" if filmed => media.reverse = boolean(value, field)?,
+            "toneMapping" if filmed => media.tone = enum_value(value, field, Tone::parse, "auto or none")?,
             _ => return Ok(false),
         }
         Ok(true)
@@ -570,6 +612,9 @@ impl Layer {
 struct BoxLook {
     fill: Option<Option<Fill>>,
     radius: Option<f32>,
+    corners: bool,
+    shadow: bool,
+    shadows: bool,
 }
 
 fn within_duration(mut frames: impl Iterator<Item = u32>, duration: u32, at: &str) -> Result<(), String> {
@@ -593,27 +638,76 @@ fn parse_transform(text: &str) -> Option<TextTransform> {
     }
 }
 
-fn parse_shadow(value: &Value, at: &str) -> Result<Option<Shadow>, String> {
-    if value.is_null() {
-        return Ok(None);
-    }
+fn parse_shadow(value: &Value, at: &str, listed: bool) -> Result<Shadow, String> {
     let fields = object(value, at)?;
-    no_unknown(fields, &["color", "x", "y", "blur"], at)?;
+    let known = ["color", "x", "y", "blur", "inset"];
+    no_unknown(fields, if listed { &known } else { &known[..4] }, at)?;
     let coordinate = |name: &str| -> Result<f32, String> {
         match fields.get(name) {
             None | Some(Value::Null) => Ok(0.0),
             Some(value) => ranged(value, &format!("{at}.{name}"), -MAX_COORDINATE, MAX_COORDINATE),
         }
     };
-    Ok(Some(Shadow {
+    let blur = coordinate("blur")?;
+    if !(0.0..=MAX_SHADOW_BLUR).contains(&blur) {
+        return Err(format!("{at}.blur must be between 0 and {MAX_SHADOW_BLUR}, got {blur}"));
+    }
+    Ok(Shadow {
         color: color_value(
             fields.get("color").ok_or_else(|| format!("{at}.color is required"))?,
             &format!("{at}.color"),
         )?,
         x: coordinate("x")?,
         y: coordinate("y")?,
-        blur: coordinate("blur")?,
-    }))
+        blur,
+        inset: optional(fields, "inset", at).map_or(Ok(false), |(value, path)| boolean(value, &path))?,
+    })
+}
+
+fn parse_shadows(value: &Value, at: &str) -> Result<Vec<Shadow>, String> {
+    let list = array(value, at, "shadows")?;
+    if !(1..=MAX_SHADOWS).contains(&list.len()) {
+        return Err(format!("{at} must hold 1 to {MAX_SHADOWS} shadows, got {}", list.len()));
+    }
+    list.iter().enumerate().map(|(index, value)| parse_shadow(value, &format!("{at}[{index}]"), true)).collect()
+}
+
+fn parse_point(value: &Value, at: &str, (min, max): (f32, f32), known: &[&str]) -> Result<Point, String> {
+    let fields = object(value, at)?;
+    no_unknown(fields, known, at)?;
+    let fraction =
+        |name: &str| optional(fields, name, at).map_or(Ok(0.5), |(value, path)| ranged(value, &path, min, max));
+    Ok(Point { x: fraction("x")?, y: fraction("y")? })
+}
+
+fn parse_framing(value: &Value, at: &str) -> Result<Framing, String> {
+    let framed = parse_point(value, at, (0.0, 1.0), &["x", "y", "zoom"])?;
+    let zoom = optional(object(value, at)?, "zoom", at)
+        .map_or(Ok(1.0), |(value, path)| ranged(value, &path, MIN_FRAMING_ZOOM, MAX_FRAMING_ZOOM))?;
+    Ok(Framing { at: framed, zoom })
+}
+
+fn parse_corners(value: &Value, at: &str) -> Result<[Option<f32>; 4], String> {
+    let fields = object(value, at)?;
+    no_unknown(fields, &CORNERS, at)?;
+    let mut corners = [None; 4];
+    for (corner, name) in corners.iter_mut().zip(CORNERS) {
+        *corner = optional(fields, name, at).map(|(value, path)| ranged(value, &path, 0.0, MAX_RADIUS)).transpose()?;
+    }
+    Ok(corners)
+}
+
+fn parse_filter_order(value: &Value, at: &str) -> Result<FilterOrder, String> {
+    let mut named = Vec::new();
+    for (index, value) in array(value, at, "filter names")?.iter().enumerate() {
+        let path = format!("{at}[{index}]");
+        let name = enum_value(value, &path, FilterName::parse, FILTERS)?;
+        if named.contains(&name) {
+            return Err(format!("{path} names {} a second time", name.name()));
+        }
+        named.push(name);
+    }
+    Ok(FilterOrder::starting_with(&named))
 }
 
 fn parse_filters(value: &Value, at: &str) -> Result<Filters, String> {
@@ -837,7 +931,8 @@ fn parse_transition(value: &Value, at: &str, format: Format) -> Result<Option<Tr
         return Ok(None);
     }
     let fields = object(value, at)?;
-    no_unknown(fields, &["kind", "duration", "easing"], at)?;
+    no_unknown(fields, &["kind", "duration", "easing", "delay"], at)?;
+    format.admit(fields.contains_key("delay"), &format!("{at}.delay"))?;
     let (kind, path) = required(fields, "kind", at)?;
     let kind = enum_value(
         kind,
@@ -849,7 +944,9 @@ fn parse_transition(value: &Value, at: &str, format: Format) -> Result<Option<Tr
         .map_or(Ok(DEFAULT_TRANSITION), |(value, path)| whole_between(value, &path, 1, MAX_TRANSITION, " frames"))?;
     let easing = optional(fields, "easing", at)
         .map_or(Ok(Easing::EaseOut), |(value, path)| easing_value(value, &path, format))?;
-    Ok(Some(Transition { kind, duration, easing }))
+    let delay = optional(fields, "delay", at)
+        .map_or(Ok(0), |(value, path)| whole_between(value, &path, 0, MAX_TRANSITION, " frames"))?;
+    Ok(Some(Transition { kind, duration, delay, easing }))
 }
 
 fn parse_guides(value: &Value, at: &str) -> Result<Guides, String> {

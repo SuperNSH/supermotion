@@ -3,16 +3,21 @@ import type { TextStyle, ViewStyle } from "nsh";
 import type { TextMotionStep, TextOutline } from "./motion-text";
 import type { PathPaint } from "./shapes";
 import {
+  cornerRadii,
   CSS_BLUR_RADIUS_PER_SIGMA,
   DEFAULT_FILTERS,
   ease,
   gradientCss,
+  ownShadow,
   solidFill,
   transitionProgress,
+  type FilterName,
   type PlacedLayer,
   type StudioBoxStyle,
   type StudioFill,
   type StudioLayer,
+  type StudioPoint,
+  type StudioShadow,
   type StudioTextMotion,
   type StudioTextStyle,
 } from "./native-studio-state";
@@ -67,13 +72,30 @@ export function edgeClip(layer: StudioLayer, placed: PlacedLayer, edge: "in" | "
   return clipOf({ ...placed, wipe: transition.kind === "wipe" ? p : null, iris: transition.kind === "circleIris" ? p * Math.hypot(placed.width / 2, placed.height / 2) : null });
 }
 
-export function shadowCss(shadow: StudioLayer["shadow"]): string | undefined {
-  return shadow === null ? undefined : `${shadow.x}px ${shadow.y}px ${shadow.blur}px ${shadow.color}`;
+export function shadowCss(shadow: StudioShadow): string {
+  return `${shadow.inset ? "inset " : ""}${shadow.x}px ${shadow.y}px ${shadow.blur}px ${shadow.color}`;
 }
 
-export function radiusOf(layer: StudioLayer): number {
-  const radius = layer.box?.radius;
-  return radius === null || radius === undefined ? 0 : Math.min(radius, layer.width / 2, layer.height / 2);
+export function boxShadowCss(shadows: readonly StudioShadow[]): string | undefined {
+  return shadows.length === 0 ? undefined : shadows.map(shadowCss).join(", ");
+}
+
+export function dropShadowCss(shadow: StudioShadow): string {
+  return `drop-shadow(${shadowCss(shadow)})`;
+}
+
+export function dropShadowStyle(layer: StudioLayer): ViewStyle {
+  const shadow = ownShadow(layer);
+  return { filter: shadow === null ? undefined : dropShadowCss(shadow) };
+}
+
+export function radiusStyle(layer: StudioLayer, inset = 0): ViewStyle {
+  const [borderTopLeftRadius, borderTopRightRadius, borderBottomRightRadius, borderBottomLeftRadius] = cornerRadii(layer.box, layer.width, layer.height, inset);
+  return (layer.box?.corners ?? null) === null ? { borderRadius: borderTopLeftRadius } : { borderTopLeftRadius, borderTopRightRadius, borderBottomRightRadius, borderBottomLeftRadius };
+}
+
+export function percentages({ x, y }: StudioPoint): string {
+  return `${Number((x * 100).toFixed(4))}% ${Number((y * 100).toFixed(4))}%`;
 }
 
 export function lineStyle(box: StudioBoxStyle): { color: string; width: number } {
@@ -91,7 +113,7 @@ export function lineBarStyle(layer: StudioLayer): ViewStyle {
     height: line.width,
     borderRadius: line.width / 2,
     backgroundColor: line.color,
-    filter: layer.shadow === null ? undefined : `drop-shadow(${shadowCss(layer.shadow)})`,
+    ...dropShadowStyle(layer),
   };
 }
 
@@ -126,20 +148,14 @@ function blurPx(sigma: number): string {
   return String(Number((sigma * CSS_BLUR_RADIUS_PER_SIGMA).toFixed(2)));
 }
 
+function filterText(name: FilterName, amount: number): string {
+  return name === "hue" ? `hue-rotate(${amount}deg)` : `${name}(${amount})`;
+}
+
 function filterCss(layer: StudioLayer, blur: number): string | undefined {
-  const { brightness, contrast, saturate, hue, grayscale, sepia, invert } = layer.filters ?? DEFAULT_FILTERS;
-  const colors = [
-    ...(brightness === 1 ? [] : [`brightness(${brightness})`]),
-    ...(contrast === 1 ? [] : [`contrast(${contrast})`]),
-    ...(saturate === 1 ? [] : [`saturate(${saturate})`]),
-    ...(hue === 0 ? [] : [`hue-rotate(${hue}deg)`]),
-    ...(grayscale === 0 ? [] : [`grayscale(${grayscale})`]),
-    ...(sepia === 0 ? [] : [`sepia(${sepia})`]),
-    ...(invert === 0 ? [] : [`invert(${invert})`]),
-  ];
+  const filters = layer.filters ?? DEFAULT_FILTERS;
   const parts = [
-    ...(layer.kind === "group" && layer.shadow !== null ? [`drop-shadow(${shadowCss(layer.shadow)})`] : []),
-    ...colors,
+    ...layer.filterOrder.filter((name) => filters[name] !== DEFAULT_FILTERS[name]).map((name) => filterText(name, filters[name])),
     ...(blur > 0 ? [`blur(${blurPx(blur)}px)`] : []),
   ];
   return parts.length === 0 ? undefined : parts.join(" ");
@@ -163,12 +179,24 @@ export function boxEffects(layer: StudioLayer): ViewStyle {
 }
 
 export function imageBoxStyle(layer: StudioLayer): ViewStyle {
-  return { width: "100%", height: "100%", overflow: "hidden", borderRadius: radiusOf(layer), ...outlineOf(boxOf(layer)), boxShadow: shadowCss(layer.shadow) };
+  return { width: "100%", height: "100%", overflow: "hidden", ...radiusStyle(layer), ...outlineOf(boxOf(layer)), boxShadow: boxShadowCss(layer.shadows.filter(({ inset }) => !inset)) };
+}
+
+export function borderOf(layer: StudioLayer): number {
+  return outlineOf(boxOf(layer)).borderWidth ?? 0;
 }
 
 export function imageItemStyle(layer: StudioLayer): ViewStyle {
-  const stroke = outlineOf(boxOf(layer)).borderWidth ?? 0;
-  return { width: "100%", height: "100%", objectFit: layer.fit, borderRadius: Math.max(radiusOf(layer) - stroke, 0) };
+  return { width: "100%", height: "100%", objectFit: layer.fit, ...radiusStyle(layer, borderOf(layer)) };
+}
+
+export function pictureClipStyle(layer: StudioLayer): ViewStyle {
+  return { width: "100%", height: "100%", overflow: "hidden", ...radiusStyle(layer, borderOf(layer)) };
+}
+
+export function insetShadowStyle(layer: StudioLayer): ViewStyle | null {
+  const boxShadow = boxShadowCss(layer.shadows.filter(({ inset }) => inset));
+  return boxShadow === undefined ? null : { position: "absolute", left: 0, top: 0, right: 0, bottom: 0, ...radiusStyle(layer, borderOf(layer)), boxShadow };
 }
 
 function boxOf(layer: StudioLayer): StudioBoxStyle {

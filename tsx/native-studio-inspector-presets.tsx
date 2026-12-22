@@ -7,6 +7,7 @@ import { reasonOf } from "./native-studio-inspector-files";
 import { CommandButton, FieldSection } from "./native-studio-inspector-rows";
 import type { InspectorSession, LayerStyle } from "./native-studio-inspector-session";
 import { Button, focusRing, IconButton, RADIUS, SPACE, TextField, toast, TYPE, UI } from "./native-studio-kit";
+import type { StudioShadow } from "./native-studio-state";
 import type { StudioStore } from "./native-studio-store";
 
 export const STYLES_FILE = "supermotion.styles.json";
@@ -34,8 +35,13 @@ export function parseStyles(text: string): readonly StylePreset[] {
   if (!isRecord(file) || file.format !== FORMAT || !Array.isArray(file.styles)) throw new Error(`${STYLES_FILE} must be { "format": ${FORMAT}, "styles": [...] }`);
   return file.styles.map((item: unknown, index) => {
     if (!isRecord(item) || typeof item.name !== "string" || item.name.trim() === "" || !isRecord(item.style)) throw new Error(`styles[${index}] needs a name and a style`);
-    return { name: item.name, style: item.style as LayerStyle };
+    return { name: item.name, style: withShadowList(item.style) };
   });
+}
+
+function withShadowList({ shadow, ...style }: Record<string, unknown>): LayerStyle {
+  if (shadow === undefined) return style as LayerStyle;
+  return { ...style, shadows: shadow === null ? [] : [{ inset: false, ...(shadow as Omit<StudioShadow, "inset">) }] } as LayerStyle;
 }
 
 export function stylesText(presets: readonly StylePreset[]): string {

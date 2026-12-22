@@ -224,8 +224,9 @@ fn probe<'a>(
     Ok(&sources[path])
 }
 
-pub(crate) fn carrier_key(micros: u64, src: &str) -> String {
-    let mut key = format!("{CARRIER}{micros}/");
+pub(crate) fn carrier_key(micros: u64, tone: ToneMapping, src: &str) -> String {
+    let plain = if tone == ToneMapping::None { PLAIN } else { "" };
+    let mut key = format!("{CARRIER}{micros}{plain}/");
     for byte in src.bytes() {
         if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.') {
             key.push(char::from(byte));

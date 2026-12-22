@@ -1,13 +1,16 @@
 import {
   ALIGNMENTS,
+  CORNER_NAMES,
   BASE_EASINGS,
   BASE_KEYFRAME_PROPS,
   BASE_KINDS,
   BLEND_MODES,
+  CENTRE,
   COLOR_PROPS,
   DECORATIONS,
   DEFAULT_ACTIVE_COLOR,
   DEFAULT_FILTERS,
+  DEFAULT_FRAMING,
   DEFAULT_MASK,
   DEFAULT_MEDIA,
   DEFAULT_MOTION,
@@ -15,6 +18,7 @@ import {
   defaultLayer,
   defaultVerticalAlign,
   EMPTY_DOCUMENT,
+  FILTER_NAMES,
   FITS,
   FONT_STYLES,
   hexColor,
@@ -36,16 +40,19 @@ import {
   keyframeRange,
   LABEL_COLORS,
   MASK_SHAPES,
+  MAX_ANCHOR,
   MAX_AXIS_SCALE,
   MAX_BLUR,
   MAX_COORDINATE,
   MAX_CUES,
+  MAX_CUTOFF,
   MAX_DOCUMENT_BYTES,
   MAX_FEATHER,
   MAX_FILTER,
   MAX_FONT_FAMILY_LENGTH,
   MAX_FONT_SIZE,
   MAX_FRAMES,
+  MAX_FRAMING_ZOOM,
   MAX_GROUP_DEPTH,
   MAX_GUIDES,
   MAX_HEAD_ANGLE,
@@ -65,6 +72,7 @@ import {
   MAX_ROTATION,
   MAX_SCALE,
   MAX_SHADOW_BLUR,
+  MAX_SHADOWS,
   MAX_STAR_INNER,
   MAX_STAR_POINTS,
   MAX_STROKE_WIDTH,
@@ -74,6 +82,8 @@ import {
   MAX_TRANSITION,
   MAX_TRIM,
   MAX_VOLUME,
+  MIN_CUTOFF,
+  MIN_FRAMING_ZOOM,
   MIN_HEAD_ANGLE,
   MIN_HEAD_LENGTH,
   MIN_LETTER_SPACING,
@@ -81,6 +91,8 @@ import {
   MIN_SCALE,
   MIN_STAR_INNER,
   MIN_STAR_POINTS,
+  namedCorners,
+  orderedFilters,
   parseColor,
   plainNumber,
   rounds,
@@ -88,24 +100,29 @@ import {
   SHAPES,
   takesBox,
   takesColorKeyframes,
+  takesFraming,
   takesKeyframes,
   takesMedia,
   takesText,
   TEXT_TRANSFORMS,
+  TONE_MAPPINGS,
   TRANSITION_KINDS,
   VERTICAL_ALIGNS,
   type ColorKeyframe,
+  type FilterName,
   type Keyframe,
   type KeyframeProp,
   type StudioBoxStyle,
   type StudioCaption,
   type StudioColorKeyframes,
   type StudioComp,
+  type StudioCorners,
   type StudioDocument,
   type StudioDocuments,
   type StudioEasing,
   type StudioFill,
   type StudioFilters,
+  type StudioFraming,
   type StudioGradient,
   type StudioGradientStop,
   type StudioGuides,
@@ -115,6 +132,7 @@ import {
   type StudioMarker,
   type StudioMask,
   type StudioMedia,
+  type StudioPoint,
   type StudioShadow,
   type StudioTextAnimation,
   type StudioTextMotion,
@@ -137,7 +155,12 @@ const NEW_FIELDS: Record<string, (kind: StudioKind) => boolean> = {
   label: () => true,
   scaleX: isVisual,
   scaleY: isVisual,
+  anchor: isVisual,
+  corners: takesBox,
+  shadows: isVisual,
+  framing: takesFraming,
   filters: isVisual,
+  filterOrder: isVisual,
   mask: isVisual,
   colorKeyframes: (kind) => takesText(kind) || takesBox(kind),
   textStroke: takesText,
@@ -152,6 +175,10 @@ const NEW_FIELDS: Record<string, (kind: StudioKind) => boolean> = {
   fadeIn: takesMedia,
   fadeOut: takesMedia,
   pan: takesMedia,
+  lowpass: takesMedia,
+  highpass: takesMedia,
+  reverse: (kind) => kind === "video",
+  toneMapping: (kind) => kind === "video",
   cues: (kind) => kind === "caption",
   captionStyle: (kind) => kind === "caption",
   activeColor: (kind) => kind === "caption",
@@ -195,14 +222,38 @@ function serializeAnimation(animation: StudioTextAnimation): Record<string, unkn
   return Object.keys(out).length === 0 ? null : out;
 }
 
+function serializeShadow(shadow: StudioShadow): Record<string, unknown> {
+  const { color, x, y, blur, inset } = shadow;
+  return { color: storedColor(color), x: plainNumber(x), y: plainNumber(y), blur: plainNumber(blur), ...(inset ? { inset } : {}) };
+}
+
+function singleShadow(layer: StudioLayer): StudioShadow | null {
+  const [shadow] = layer.shadows;
+  return layer.shadows.length === 1 && !shadow.inset ? shadow : null;
+}
+
+function serializeTransition(transition: StudioTransition | null): Record<string, unknown> | null {
+  if (transition === null) return null;
+  const { kind, duration, easing, delay } = transition;
+  return { kind, duration, easing, ...(delay === 0 ? {} : { delay }) };
+}
+
 function serializeNewFields(layer: StudioLayer): SerializedLayer {
   const out: SerializedLayer = {};
   if (layer.parent !== null) out.parent = layer.parent;
   if (layer.label !== null) out.label = layer.label;
   if (layer.scaleX !== 1) out.scaleX = plainNumber(layer.scaleX);
   if (layer.scaleY !== 1) out.scaleY = plainNumber(layer.scaleY);
+  const anchor = without(layer.anchor, CENTRE);
+  if (Object.keys(anchor).length > 0) out.anchor = anchor;
+  if (layer.shadows.length > 0 && singleShadow(layer) === null) out.shadows = layer.shadows.map(serializeShadow);
+  const corners = layer.box?.corners ?? null;
+  if (corners !== null) out.corners = without(corners, {});
+  const framing = without(layer.framing, DEFAULT_FRAMING);
+  if (Object.keys(framing).length > 0) out.framing = framing;
   const filters = layer.filters === null ? {} : without(layer.filters, DEFAULT_FILTERS);
   if (Object.keys(filters).length > 0) out.filters = filters;
+  if (!sameData(layer.filterOrder, FILTER_NAMES)) out.filterOrder = layer.filterOrder;
   if (layer.mask !== null) out.mask = serializeMask(layer.mask);
   if (layer.text !== null) {
     if (layer.text.stroke !== null) out.textStroke = storedColor(layer.text.stroke);
@@ -229,6 +280,7 @@ function serializeAudio(layer: StudioLayer): SerializedLayer {
 
 export function serializeLayer(layer: StudioLayer): SerializedLayer {
   if (layer.kind === "audio") return serializeAudio(layer);
+  const single = singleShadow(layer);
   const out: Record<string, unknown> = {
     id: layer.id,
     kind: layer.kind,
@@ -244,13 +296,10 @@ export function serializeLayer(layer: StudioLayer): SerializedLayer {
     rotation: plainNumber(layer.rotation),
     opacity: plainNumber(layer.opacity),
     scale: plainNumber(layer.scale),
-    shadow:
-      layer.shadow === null
-        ? null
-        : { color: storedColor(layer.shadow.color), x: plainNumber(layer.shadow.x), y: plainNumber(layer.shadow.y), blur: plainNumber(layer.shadow.blur) },
+    shadow: single === null ? null : serializeShadow(single),
     keyframes: serializeTracks(layer.keyframes, KEYFRAME_PROPS),
-    transitionIn: layer.transitionIn === null ? null : { kind: layer.transitionIn.kind, duration: layer.transitionIn.duration, easing: layer.transitionIn.easing },
-    transitionOut: layer.transitionOut === null ? null : { kind: layer.transitionOut.kind, duration: layer.transitionOut.duration, easing: layer.transitionOut.easing },
+    transitionIn: serializeTransition(layer.transitionIn),
+    transitionOut: serializeTransition(layer.transitionOut),
   };
   if (layer.blend !== "normal") out.blend = layer.blend;
   if (layer.blur > 0) out.blur = plainNumber(layer.blur);
@@ -303,7 +352,7 @@ function isPlainLayer(layer: StudioLayer): boolean {
     BASE_KINDS.includes(layer.kind) &&
     KEYFRAME_PROPS.every((prop) => isBaseProp(prop) || (layer.keyframes[prop]?.length ?? 0) === 0) &&
     easesPlainly(layer.keyframes) &&
-    [layer.transitionIn, layer.transitionOut].every((transition) => transition === null || isBaseEasing(transition.easing)) &&
+    [layer.transitionIn, layer.transitionOut].every((transition) => transition === null || (isBaseEasing(transition.easing) && transition.delay === 0)) &&
     Object.keys(serializeNewFields(layer)).length === 0
   );
 }
@@ -523,19 +572,55 @@ export function gradientFrom(value: unknown): StudioGradient | null {
   }
 }
 
-function parseShadow(value: unknown, at: string): StudioShadow | null {
-  if (value === null) return null;
+function parseShadow(value: unknown, at: string, listed: boolean): StudioShadow {
   const fields = objectAt(value, at);
-  noUnknown(fields, ["color", "x", "y", "blur"], at);
+  noUnknown(fields, listed ? ["color", "x", "y", "blur", "inset"] : ["color", "x", "y", "blur"], at);
   const coordinate = (name: string): number => {
     const item = fields[name];
     return item === undefined || item === null ? 0 : rangedAt(item, `${at}.${name}`, -MAX_COORDINATE, MAX_COORDINATE);
   };
   const color = fields.color;
   if (color === undefined) fail(`${at}.color is required`);
-  const shadow: StudioShadow = { color: hexColor(colorAt(color, `${at}.color`)), x: coordinate("x"), y: coordinate("y"), blur: coordinate("blur") };
+  const shadow: StudioShadow = { color: hexColor(colorAt(color, `${at}.color`)), x: coordinate("x"), y: coordinate("y"), blur: coordinate("blur"), inset: fields.inset === undefined ? false : booleanAt(fields.inset, `${at}.inset`) };
   if (shadow.blur < 0 || shadow.blur > MAX_SHADOW_BLUR) fail(`${at}.blur must be between 0 and ${MAX_SHADOW_BLUR}, got ${plainNumber(shadow.blur)}`);
   return shadow;
+}
+
+function parseShadows(value: unknown, at: string): StudioShadow[] {
+  if (!Array.isArray(value)) fail(`${at} must be an array of shadows`);
+  if (value.length < 1 || value.length > MAX_SHADOWS) fail(`${at} must hold 1 to ${MAX_SHADOWS} shadows, got ${value.length}`);
+  return value.map((entry, index) => parseShadow(entry, `${at}[${index}]`, true));
+}
+
+function parseAnchor(value: unknown, at: string): StudioPoint {
+  const fields = objectAt(value, at);
+  noUnknown(fields, ["x", "y"], at);
+  const axis = (key: "x" | "y"): number => (fields[key] === undefined ? CENTRE[key] : rangedAt(fields[key], `${at}.${key}`, -MAX_ANCHOR, MAX_ANCHOR));
+  return { x: axis("x"), y: axis("y") };
+}
+
+function parseFraming(value: unknown, at: string): StudioFraming {
+  const fields = objectAt(value, at);
+  noUnknown(fields, ["x", "y", "zoom"], at);
+  const amount = (key: keyof StudioFraming, min: number, max: number): number => (fields[key] === undefined ? DEFAULT_FRAMING[key] : rangedAt(fields[key], `${at}.${key}`, min, max));
+  return { x: amount("x", 0, 1), y: amount("y", 0, 1), zoom: amount("zoom", MIN_FRAMING_ZOOM, MAX_FRAMING_ZOOM) };
+}
+
+function parseCorners(value: unknown, at: string): StudioCorners | null {
+  const fields = objectAt(value, at);
+  noUnknown(fields, CORNER_NAMES, at);
+  return namedCorners(Object.fromEntries(Object.entries(fields).map(([key, item]) => [key, rangedAt(item, `${at}.${key}`, 0, MAX_RADIUS)])));
+}
+
+function parseFilterOrder(value: unknown, at: string): readonly FilterName[] {
+  if (!Array.isArray(value)) fail(`${at} must be an array of filter names`);
+  const names: FilterName[] = [];
+  value.forEach((entry, index) => {
+    const name = enumAt(entry, `${at}[${index}]`, FILTER_NAMES, "brightness, contrast, saturate, hue, grayscale, sepia or invert");
+    if (names.includes(name)) fail(`${at}[${index}] names ${name} a second time`);
+    names.push(name);
+  });
+  return orderedFilters(names);
 }
 
 function axisScaleAt(value: unknown, at: string): number {
@@ -604,8 +689,13 @@ function parseTextAnimation(value: unknown, at: string): StudioTextAnimation | n
   return animation.in === null && animation.out === null ? null : animation;
 }
 
-function parseMediaField(key: keyof StudioMedia, value: unknown, at: string): number | boolean {
+function parseMediaField(key: keyof StudioMedia, value: unknown, at: string): StudioMedia[keyof StudioMedia] {
   switch (key) {
+    case "lowpass":
+    case "highpass":
+      return rangedAt(value, at, MIN_CUTOFF, MAX_CUTOFF);
+    case "toneMapping":
+      return enumAt(value, at, TONE_MAPPINGS, "auto or none");
     case "trim":
       return rangedAt(value, at, 0, MAX_TRIM);
     case "rate":
@@ -619,6 +709,7 @@ function parseMediaField(key: keyof StudioMedia, value: unknown, at: string): nu
       return framesAt(value, at);
     case "loop":
     case "muted":
+    case "reverse":
       return booleanAt(value, at);
   }
 }
@@ -732,7 +823,7 @@ function parseColorKeyframes(value: unknown, at: string, kind: StudioKind): Stud
 function parseTransition(value: unknown, at: string, format: number): StudioTransition | null {
   if (value === null) return null;
   const fields = objectAt(value, at);
-  noUnknown(fields, ["kind", "duration", "easing"], at);
+  noUnknown(fields, format === 1 ? ["kind", "duration", "easing"] : ["kind", "duration", "easing", "delay"], at);
   const kind = fields.kind;
   if (kind === undefined) fail(`${at}.kind is required`);
   let duration = DEFAULT_TRANSITION;
@@ -740,8 +831,10 @@ function parseTransition(value: unknown, at: string, format: number): StudioTran
     duration = unsignedAt(fields.duration, `${at}.duration`);
     if (duration < 1 || duration > MAX_TRANSITION) fail(`${at}.duration must be 1 to ${MAX_TRANSITION} frames, got ${duration}`);
   }
+  const delay = fields.delay === undefined ? 0 : unsignedAt(fields.delay, `${at}.delay`);
+  if (delay > MAX_TRANSITION) fail(`${at}.delay must be 0 to ${MAX_TRANSITION} frames, got ${delay}`);
   const easing = easingAt(fields.easing, `${at}.easing`, format, "easeOut");
-  return { kind: enumAt(kind, `${at}.kind`, TRANSITION_KINDS, TRANSITION_NAMES), duration, easing };
+  return { kind: enumAt(kind, `${at}.kind`, TRANSITION_KINDS, TRANSITION_NAMES), duration, easing, delay };
 }
 
 function parseLayer(value: unknown, at: string, { fps, format }: ReadOptions): StudioLayer {
@@ -763,7 +856,8 @@ function parseLayer(value: unknown, at: string, { fps, format }: ReadOptions): S
   let radius: number | undefined;
   let fill: StudioFill | undefined;
   let id = "";
-  const media: Record<string, number | boolean> = {};
+  let corners: StudioCorners | null = null;
+  const media: Record<string, StudioMedia[keyof StudioMedia]> = {};
   const caption: Partial<StudioCaption> = {};
   for (const key of Object.keys(fields)) {
     const value = fields[key];
@@ -906,7 +1000,7 @@ function parseLayer(value: unknown, at: string, { fps, format }: ReadOptions): S
         if (kind === "badge") layer.padding = value === null ? 0 : rangedAt(value, field, 0, MAX_PADDING);
         break;
       case "shadow":
-        layer.shadow = parseShadow(value, field);
+        if (value !== null) layer.shadows = [parseShadow(value, field, false)];
         break;
       case "keyframes":
         keyframes = parseKeyframes(value, field, kind, format);
@@ -916,6 +1010,22 @@ function parseLayer(value: unknown, at: string, { fps, format }: ReadOptions): S
         break;
       case "transitionOut":
         transitionOut = parseTransition(value, field, format);
+        break;
+      case "shadows":
+        layer.shadows = parseShadows(value, field);
+        if ((fields.shadow ?? null) !== null) fail(`${at}.shadow and ${field} cannot both be set`);
+        break;
+      case "anchor":
+        layer.anchor = parseAnchor(value, field);
+        break;
+      case "framing":
+        layer.framing = parseFraming(value, field);
+        break;
+      case "corners":
+        corners = parseCorners(value, field);
+        break;
+      case "filterOrder":
+        layer.filterOrder = parseFilterOrder(value, field);
         break;
       case "parent":
         layer.parent = textAt(value, field, 1, 64);
@@ -956,6 +1066,10 @@ function parseLayer(value: unknown, at: string, { fps, format }: ReadOptions): S
       case "fadeIn":
       case "fadeOut":
       case "pan":
+      case "lowpass":
+      case "highpass":
+      case "reverse":
+      case "toneMapping":
         media[key] = parseMediaField(key, value, field);
         break;
       case "cues":
@@ -993,7 +1107,11 @@ function parseLayer(value: unknown, at: string, { fps, format }: ReadOptions): S
   if (box !== null) {
     if (fill !== undefined) box.fill = fill;
     box.radius = rounded ? (radius ?? box.radius) : null;
+    if (corners !== null && !rounded) fail(`${at}.corners is for rect, badge, image and video layers`);
+    box.corners = corners;
   }
+  const inset = rounded ? -1 : layer.shadows.findIndex((shadow) => shadow.inset);
+  if (inset >= 0) fail(`${at}.shadows[${inset}].inset is for rect, badge, image and video layers`);
   if (!rounded) layer.backdropBlur = 0;
   return layer;
 }

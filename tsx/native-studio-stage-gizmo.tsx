@@ -1,10 +1,10 @@
-import { Canvas, computed, Text, View, type ViewStyle } from "nsh";
+import { Canvas, computed, Image, Text, View, type ViewStyle } from "nsh";
 
 import { FIGURES, RADIUS, TRACKS, TYPE, UI } from "./native-studio-kit";
 import type { StudioStore } from "./native-studio-store";
 import { gripCursor, gripPoint, quadOf, ROTATE_OFFSET, stageLayer, type Grip, type Point, type StageLayer } from "./native-studio-stage-geometry";
 import type { StageGestures } from "./native-studio-stage-gestures";
-import { featherDot, gripTarget, handlesOf, radiusDots, shownPath, type GripTarget } from "./native-studio-stage-marks";
+import { featherDot, gripTarget, handlesOf, radiusDots, shownPath, wholePicture, type GripTarget } from "./native-studio-stage-marks";
 import type { SnapLabel, SnapLine } from "./native-studio-stage-snap";
 import { placementOf, selectedOnStage, stageSettings } from "./native-studio-stage-view";
 import { applyAffine, layerById, lockedIn, type LayerBounds } from "./native-studio-state";
@@ -66,7 +66,10 @@ function Outline(props: { store: StudioStore; screen: Screen; item: () => StageL
   const layer = () => props.item().layer;
   const locked = () => lockedIn(props.store.layers(), layer());
   const topLeft = () => props.screen.at(applyAffine(props.item().matrix, 0, 0));
-  const middle = () => props.screen.at(applyAffine(props.item().matrix, props.item().placed.width / 2, props.item().placed.height / 2));
+  const pivot = () => {
+    const { matrix, placed } = props.item();
+    return props.screen.at(applyAffine(matrix, placed.width * placed.anchor.x, placed.height * placed.anchor.y));
+  };
   return (
     <>
       <View testID={`gizmo-${layer().id}`} style={outlineStyle(props.item().matrix, props.item().placed.width, props.item().placed.height, props.screen)}>
@@ -74,7 +77,7 @@ function Outline(props: { store: StudioStore; screen: Screen; item: () => StageL
       </View>
       <If when={!props.thin() && !locked()}>
         {() => (
-          <View testID={`anchor-${layer().id}`} style={{ position: "absolute", left: middle().x - 5, top: middle().y - 5, width: 10, height: 10, ...NONE }}>
+          <View testID={`anchor-${layer().id}`} style={{ position: "absolute", left: pivot().x - 5, top: pivot().y - 5, width: 10, height: 10, ...NONE }}>
             <View style={{ position: "absolute", left: 4.5, top: 0, width: 1, height: 10, backgroundColor: UI.accent }} />
             <View style={{ position: "absolute", left: 0, top: 4.5, width: 10, height: 1, backgroundColor: UI.accent }} />
             <View style={{ position: "absolute", left: 2.5, top: 2.5, width: 5, height: 5, borderRadius: 2.5, borderWidth: 1, borderColor: "#ffffff", backgroundColor: UI.accent }} />
@@ -132,6 +135,15 @@ function MaskOutline(props: { screen: Screen; target: () => GripTarget; ellipse:
   );
 }
 
+function CroppedPicture(props: { screen: Screen; picture: () => GripTarget; src: () => string | null }) {
+  return (
+    <View testID="gizmo-picture" style={outlineStyle(props.picture().matrix, props.picture().width, props.picture().height, props.screen)}>
+      <If when={props.src()}>{(src) => <Image src={`asset:/${src()}`} style={{ width: "100%", height: "100%", objectFit: "fill", opacity: 0.35 }} />}</If>
+      <View style={{ position: "absolute", left: 0, top: 0, right: 0, bottom: 0, borderWidth: 1, borderColor: "#ffffffaa", borderStyle: "dashed" }} />
+    </View>
+  );
+}
+
 export function SelectionMarks(props: { store: StudioStore; gestures: StageGestures }) {
   const { store, gestures } = props;
   const settings = stageSettings(store);
@@ -149,6 +161,7 @@ export function SelectionMarks(props: { store: StudioStore; gestures: StageGestu
     const [item] = items();
     return mode === null || item === undefined || item.layer.id !== mode.id || item.layer.mask === null ? null : { item, mask: item.layer.mask, feather: mode.kind === "mask" ? featherDot(item, screen.scale()) : null };
   });
+  const picture = computed(() => (items().length === 1 ? wholePicture(store, items()[0]) : null));
   return (
     <View testID="stage-marks" style={{ position: "absolute", left: 0, top: 0, right: 0, bottom: 0, ...NONE }}>
       <MotionPathMarks store={store} screen={screen} />
@@ -160,6 +173,14 @@ export function SelectionMarks(props: { store: StudioStore; gestures: StageGestu
           <View testID="gizmo-selection" style={outlineStyle(box().matrix, box().width, box().height, screen)}>
             <View style={{ position: "absolute", left: 0, top: 0, right: 0, bottom: 0, borderWidth: 1, borderColor: "#ffffff", borderStyle: "dashed" }} />
           </View>
+        )}
+      </If>
+      <If when={picture()}>
+        {(whole) => (
+          <>
+            <CroppedPicture screen={screen} picture={whole} src={() => (items()[0]?.layer.kind === "image" ? items()[0].layer.src : null)} />
+            <If when={target()}>{(box) => <MaskOutline screen={screen} target={box} ellipse={() => false} radius={() => 0} />}</If>
+          </>
         )}
       </If>
       <If when={masked()}>

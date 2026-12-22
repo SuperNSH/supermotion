@@ -44,6 +44,14 @@ fn field_label(fields: &str, id: &str) -> String {
             return between(fields, "(`${edge}-duration`, `", "`").replace("${title}", title);
         }
     }
+    if let Some(part) = id.strip_prefix("shadow-") {
+        let title = between(fields, "index === 0 ? [\"shadow\", \"", "\"]");
+        let label = match part {
+            "x" | "y" => between(fields, &format!("offset(\"{part}\", \""), "\""),
+            _ => between(fields, &format!("(`${{id}}-{part}`, `${{title}} "), "`"),
+        };
+        return format!("{title} {label}");
+    }
     between(fields, &format!("(\"{id}\", \""), "\"").to_owned()
 }
 

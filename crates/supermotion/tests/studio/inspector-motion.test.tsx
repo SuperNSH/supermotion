@@ -43,7 +43,7 @@ test("a preset animates a layer in, and its length and easing follow in one step
   await enter(app, "inspector-in-duration", "20");
   await choose(app, "inspector-in-easing", "Spring");
   const after = await state(app);
-  expect([layerOf(after, "a").transitionIn, after.undo]).toEqual([{ kind: "slideUp", duration: 20, easing: "spring" }, before.undo + 3]);
+  expect([layerOf(after, "a").transitionIn, after.undo]).toEqual([{ kind: "slideUp", duration: 20, delay: 0, easing: "spring" }, before.undo + 3]);
   await choose(app, "inspector-in-transition", "None");
   expect([layerOf(await state(app), "a").transitionIn, app.count("id:inspector-in-duration")]).toEqual([null, 0]);
 });

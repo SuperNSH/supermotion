@@ -1,4 +1,5 @@
 import {
+  CENTRE,
   cap,
   clamp,
   DEFAULT_LAYER_DURATION,
@@ -52,6 +53,7 @@ import {
 } from "./native-studio-model";
 import {
   ancestorsOf,
+  anchoredAt,
   blockOf,
   invert,
   layerById,
@@ -700,10 +702,10 @@ function newBox(kind: StudioKind, comp: StudioComp, size: unknown): Box {
 function newStyle(base: StudioLayer, comp: StudioComp): Partial<StudioLayer> {
   if (base.kind === "text") return { text: { ...(base.text as StudioTextStyle), text: "Title", fontSize: Math.round(comp.height / 11) } };
   if (base.kind === "caption") return { text: { ...(base.text as StudioTextStyle), fontSize: Math.round(comp.height / 15) } };
-  if (base.kind === "image") return { fit: "contain", box: { fill: null, stroke: null, strokeWidth: 0, radius: 0 } };
+  if (base.kind === "image") return { fit: "contain", box: { fill: null, stroke: null, strokeWidth: 0, radius: 0, corners: null } };
   if (base.kind === "video") return { fit: "contain" };
   if (base.kind !== "shape") return {};
-  return { box: { fill: "#86aaff", stroke: null, strokeWidth: Math.max(2, Math.round(comp.height / 90)), radius: base.shape === "rect" ? Math.round(comp.height * 0.04) : null } };
+  return { box: { fill: "#86aaff", stroke: null, strokeWidth: Math.max(2, Math.round(comp.height / 90)), radius: base.shape === "rect" ? Math.round(comp.height * 0.04) : null, corners: null } };
 }
 
 function boxAround(layer: StudioLayer, at: { x: number; y: number }, comp: StudioComp): Partial<StudioLayer> {
@@ -1083,7 +1085,7 @@ function trimClipStart(layers: StudioLayer[], id: string, to: number, comp: Stud
   const block = blockOf(layers, root);
   if (block.some((layer) => layer.locked)) return layers;
   const { media } = root;
-  const spare = media === null || media.loop ? root.from : Math.floor((media.trim * comp.fps) / media.rate + 1e-6);
+  const spare = media === null || media.loop || media.reverse ? root.from : Math.floor((media.trim * comp.fps) / media.rate + 1e-6);
   const from = clamp(Math.round(to) - originOf(layers, root), Math.max(0, root.from - spare), root.from + root.duration - 1);
   if (from === root.from) return layers;
   const start = layers.indexOf(block[0]);
@@ -1093,7 +1095,10 @@ function trimClipStart(layers: StudioLayer[], id: string, to: number, comp: Stud
 function trimClipEnd(layers: StudioLayer[], id: string, to: number, comp: StudioComp): StudioLayer[] {
   return replaceLayer(layers, id, (layer) => {
     if (lockedIn(layers, layer)) return layer;
-    const until = clamp(Math.round(to) - originOf(layers, layer), layer.from + 1, Math.max(layer.from + 1, spaceLength(layers, layer, comp.duration)));
+    const { media } = layer;
+    const spare = media !== null && media.reverse && !media.loop ? Math.floor((media.trim * comp.fps) / media.rate + 1e-6) : Infinity;
+    const latest = Math.min(spaceLength(layers, layer, comp.duration), layer.from + layer.duration + spare);
+    const until = clamp(Math.round(to) - originOf(layers, layer), layer.from + 1, Math.max(layer.from + 1, latest));
     return until === layer.from + layer.duration ? layer : trimEnd(layer, until - layer.from, comp);
   });
 }
@@ -1514,8 +1519,10 @@ function step(state: StudioState, action: StudioAction): StudioState {
           const drawnHeight = Math.max(1, height);
           const baseWidth = Math.max(1, drawnWidth / scale.x);
           const baseHeight = Math.max(1, drawnHeight / scale.y);
-          const moved = setAnimated(layer, "x", x - (baseWidth - drawnWidth) / 2, local);
-          const placed = setAnimated(moved, "y", y - (baseHeight - drawnHeight) / 2, local);
+          const drawn = { ...samplePlaced(layer, layer.from + local), width: baseWidth, height: baseHeight };
+          const { left, top } = anchoredAt({ ...drawn, left: x - (baseWidth - drawnWidth) / 2, top: y - (baseHeight - drawnHeight) / 2, anchor: CENTRE }, layer.anchor);
+          const moved = setAnimated(layer, "x", left, local);
+          const placed = setAnimated(moved, "y", top, local);
           return setAnimated(setAnimated(placed, "width", baseWidth, local), "height", baseHeight, local);
         }),
       );
@@ -1613,7 +1620,7 @@ function step(state: StudioState, action: StudioAction): StudioState {
       return change((layers) =>
         replaceLayer(layers, action.id, (layer) => {
           if (layer.media === null || lockedIn(layers, layer)) return layer;
-          const media = mergeMedia(layer.media, action.patch);
+          const media = mergeMedia(layer.kind, layer.media, action.patch);
           const { volume } = action.patch;
           const voiced = finite(volume) && (layer.keyframes.volume?.length ?? 0) > 0 ? setAnimated(layer, "volume", volume, localOf(layers, layer, state.frame)) : layer;
           return sameData(media, voiced.media) ? voiced : { ...voiced, media };

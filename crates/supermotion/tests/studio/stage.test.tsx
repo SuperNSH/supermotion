@@ -409,7 +409,7 @@ test("snapping ignores a hidden layer's edges", async () => {
 test("a line shape draws its shadow, a press maps from the page position, and the help names the selection nudge", async () => {
   const app = await stage();
   await app.press("label:Add line with shadow");
-  expect([app.count("id:line-layer-1"), lineBarStyle({ ...defaultLayer("shape", "line", 30), shadow: { color: "#000000", x: 2, y: 3, blur: 4 } }).filter, lineBarStyle(defaultLayer("shape", "line", 30)).filter]).toEqual([1, "drop-shadow(2px 3px 4px #000000)", undefined]);
+  expect([app.count("id:line-layer-1"), lineBarStyle({ ...defaultLayer("shape", "line", 30), shadows: [{ color: "#000000", x: 2, y: 3, blur: 4, inset: false }] }).filter, lineBarStyle(defaultLayer("shape", "line", 30)).filter]).toEqual([1, "drop-shadow(2px 3px 4px #000000)", undefined]);
   const press = { position: { x: 60, y: 60 }, pagePosition: { x: 588, y: 302 } };
   expect([stagePoint(press, { x: 12, y: 12 }), stagePoint(press, null)]).toEqual([{ x: 576, y: 290 }, { x: 60, y: 60 }]);
   await app.press("label:? Shortcuts");
@@ -812,7 +812,7 @@ test("the stage clips a grown badge's grown box with the export's iris insets, f
     padding: 14,
     duration: 15,
     text: { ...defaultLayer("badge", "rect", 30).text!, text: "Iris badge", fontSize: 30, fontWeight: 600 },
-    transitionOut: { kind: "circleIris", duration: 10, easing: "linear" },
+    transitionOut: { kind: "circleIris", duration: 10, delay: 0, easing: "linear" },
   };
   const clipsAt = (frame: number): (string | undefined)[] => {
     const placed = evalLayerAtFrame(badge, frame, COMP)!;
@@ -855,8 +855,8 @@ test("the stage nests a layer's in and out clips as the export does: the in clip
     width: 400,
     height: 300,
     duration: 15,
-    transitionIn: { kind: "wipe", duration: 10, easing: "linear" },
-    transitionOut: { kind: "circleIris", duration: 10, easing: "linear" },
+    transitionIn: { kind: "wipe", duration: 10, delay: 0, easing: "linear" },
+    transitionOut: { kind: "circleIris", duration: 10, delay: 0, easing: "linear" },
   };
   const placed = evalLayerAtFrame(rect, 7, COMP)!;
   expect([edgeClip(rect, placed, "in"), edgeClip(rect, placed, "out")]).toEqual(["inset(0 30.00% 0 0)", "inset(0px 0px 0px 0px round 75px)"]);
@@ -865,7 +865,7 @@ test("the stage nests a layer's in and out clips as the export does: the in clip
   await ui7Shot(app, "two-clips");
   for (let step = 0; step < 5; step++) await app.press("label:Next frame");
   expect(text(app, "id:harness-frame")).toBe("12");
-  const wipeRect: StudioLayer = { ...defaultLayer("shape", "rect", 30), id: "layer-2", x: 100, y: 45, width: 120, height: 90, duration: 60, transitionIn: { kind: "wipe", duration: 10, easing: "linear" } };
+  const wipeRect: StudioLayer = { ...defaultLayer("shape", "rect", 30), id: "layer-2", x: 100, y: 45, width: 120, height: 90, duration: 60, transitionIn: { kind: "wipe", duration: 10, delay: 0, easing: "linear" } };
   const wipeRow = app.layout("id:overlay-layer-2");
   expect([edgeClip(wipeRect, evalLayerAtFrame(wipeRect, 12, COMP)!, "in"), app.count("id:overlay-clip-in-layer-2"), app.layout("id:overlay-clip-in-layer-2")], "past its in window the rect keeps its in wrapper, clipped to the full box").toEqual(["inset(0 0% 0 0)", 1, wipeRow]);
 });
@@ -877,7 +877,7 @@ test("a stroke layer with a clip transition is clipped to its box on every frame
   await app.press("label:Add iris arrow");
   const arrow = (id: string, transitionOut: StudioTransition | null): StudioLayer => ({ ...defaultLayer("shape", "arrow", 30), id, x: 40, y: 20, width: 240, height: 32, duration: 20, transitionOut });
   const plain = arrow("layer-1", null);
-  const caps = arrow("layer-2", { kind: "circleIris", duration: 10, easing: "linear" });
+  const caps = arrow("layer-2", { kind: "circleIris", duration: 10, delay: 0, easing: "linear" });
   const outClip = (layer: StudioLayer, frame: number): string | undefined => edgeClip(layer, evalLayerAtFrame(layer, frame, COMP)!, "out");
   const row = app.layout("id:overlay-layer-2");
   expect([outClip(plain, 2), app.count("id:overlay-clip-out-layer-1")], "the same arrow without a transition has no wrapper").toEqual([undefined, 0]);
@@ -895,8 +895,8 @@ test("a stroke layer with a clip transition is clipped to its box on every frame
 
 test("edgeClip derives each edge's clip from its own transition: a wipe or an iris on either edge, the full box outside its window, and both when the kinds match", () => {
   const base = defaultLayer("shape", "rect", 30);
-  const wipe: StudioTransition = { kind: "wipe", duration: 10, easing: "linear" };
-  const iris: StudioTransition = { kind: "circleIris", duration: 10, easing: "linear" };
+  const wipe: StudioTransition = { kind: "wipe", duration: 10, delay: 0, easing: "linear" };
+  const iris: StudioTransition = { kind: "circleIris", duration: 10, delay: 0, easing: "linear" };
   const clips = (patch: Partial<StudioLayer>, frame: number): (string | undefined)[] => {
     const layer = { ...base, id: "layer-1", duration: 60, ...patch };
     const placed = evalLayerAtFrame(layer, frame, COMP)!;
@@ -914,7 +914,7 @@ test("edgeClip derives each edge's clip from its own transition: a wipe or an ir
   expect(clips({ transitionIn: wipe, transitionOut: iris, duration: 15, width: 400, height: 300 }, 7)).toEqual(["inset(0 30.00% 0 0)", "inset(0px 0px 0px 0px round 75px)"]);
   expect(clips({ transitionIn: wipe, transitionOut: iris, duration: 15, width: 400, height: 300 }, 12)).toEqual(["inset(0 0% 0 0)", "inset(75px 125px 75px 125px round 75px)"]);
   expect(clips({ transitionIn: wipe, transitionOut: wipe, duration: 15 }, 7), "the same kind on both edges keeps each edge's own progress").toEqual(["inset(0 30.00% 0 0)", "inset(0 20.00% 0 0)"]);
-  expect(clips({ transitionIn: { kind: "fade", duration: 10, easing: "linear" }, transitionOut: { kind: "blur", duration: 10, easing: "linear" }, duration: 15 }, 7)).toEqual([undefined, undefined]);
+  expect(clips({ transitionIn: { kind: "fade", duration: 10, delay: 0, easing: "linear" }, transitionOut: { kind: "blur", duration: 10, delay: 0, easing: "linear" }, duration: 15 }, 7)).toEqual([undefined, undefined]);
 });
 
 test("escape closes the shortcuts modal and keeps the selection and the tool", async () => {
