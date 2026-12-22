@@ -1,5 +1,7 @@
 import { signal, untracked } from "nsh";
 
+import type { StudioStore } from "./native-studio-store";
+
 type Json = null | boolean | number | string | Json[] | { [key: string]: Json | undefined };
 type JsonObject = { [key: string]: Json | undefined };
 
@@ -604,4 +606,16 @@ function utf8Length(text: string): number {
     bytes += code < 0x80 ? 1 : code < 0x800 ? 2 : code < 0x10000 ? 3 : 4;
   }
   return bytes;
+}
+
+const hosts = new WeakMap<StudioStore, StudioHost>();
+
+export function studioHost(store: StudioStore): StudioHost | null {
+  const known = hosts.get(store);
+  if (known !== undefined) return known;
+  const entry = store.entryPath();
+  if (entry === null) return null;
+  const host = new StudioHost(entry);
+  hosts.set(store, host);
+  return host;
 }

@@ -336,7 +336,7 @@ function checkInvariants(state: S.StudioState, label: string): void {
   if (!Number.isInteger(state.nextId) || state.nextId < 1) fail("TypeOK: nextId");
   if (!["select", "text", "shape", "badge", "hand", "razor"].includes(state.tool)) fail("TypeOK: tool");
   if (!["inspector", "animate", "layers", "project"].includes(state.activeTab)) fail("TypeOK: activeTab");
-  if (state.zoom !== "fit" && !(Number.isFinite(state.zoom) && state.zoom >= 0.05 && state.zoom <= 8)) fail("TypeOK: zoom");
+  if (state.zoom !== "fit" && !(Number.isFinite(state.zoom) && state.zoom >= 0.05 && state.zoom <= S.MAX_ZOOM)) fail("TypeOK: zoom");
   if (!PLAYBACK_RATES.includes(state.rate)) fail("TypeOK: rate");
   if (total >= 1 && !(Number.isInteger(state.frame) && state.frame >= 0 && state.frame < total)) fail(`TypeOK: frame ${state.frame} of ${total}`);
   if (state.inFrame !== null && !(Number.isInteger(state.inFrame) && state.inFrame >= 0 && (total < 1 || state.inFrame < total))) fail("TypeOK: inFrame");
@@ -493,6 +493,7 @@ function verifyLocked(before: S.StudioState, action: S.StudioAction, after: S.St
   const exempt =
     action.type === "UNDO" ||
     action.type === "REDO" ||
+    action.type === "CANCEL_GESTURE" ||
     action.type === "LOAD_SIDECAR" ||
     action.type === "SWITCH_COMP" ||
     action.type === "LOAD_COMPS" ||
@@ -913,7 +914,7 @@ const GENERATORS: Gen[] = [
   { type: "PAUSE", make: () => ({ type: "PAUSE" }) },
   { type: "TOGGLE_LOOP", make: () => ({ type: "TOGGLE_LOOP" }) },
   { type: "SET_RATE", make: (s, r) => ({ type: "SET_RATE", rate: r() < 0.8 ? pickFrom(r, PLAYBACK_RATES) : 1.5 }) },
-  { type: "SET_ZOOM", make: (s, r) => ({ type: "SET_ZOOM", zoom: r() < 0.3 ? "fit" : pickFrom(r, [0.5, 1, 8, 0.01, 9]) }) },
+  { type: "SET_ZOOM", make: (s, r) => ({ type: "SET_ZOOM", zoom: r() < 0.3 ? "fit" : pickFrom(r, [0.5, 1, 16, 0.01, 17]) }) },
   { type: "SET_PAN", make: (s, r) => ({ type: "SET_PAN", x: wildNumber(r), y: wildNumber(r) }) },
   { type: "SWITCH_COMP", make: (s, r) => ({ type: "SWITCH_COMP", id: r() < 0.85 ? pickFrom(r, s.comps.map((comp) => comp.id)) : "ghost" }) },
   { type: "SET_TAB", make: (s, r) => ({ type: "SET_TAB", tab: r() < 0.9 ? pickFrom(r, TABS) : ("render" as S.StudioTab) }) },
@@ -939,6 +940,11 @@ const GENERATORS: Gen[] = [
   } },
   { type: "BEGIN_GESTURE", make: () => ({ type: "BEGIN_GESTURE" }) },
   { type: "END_GESTURE", make: () => ({ type: "END_GESTURE" }) },
+  { type: "CANCEL_GESTURE", make: () => ({ type: "CANCEL_GESTURE" }) },
+  { type: "PLACE_LAYERS", make: (s, r) => ({ type: "PLACE_LAYERS", places: [{ id: layerId(r, s), x: wildNumber(r), y: wildNumber(r), width: wildNumber(r), scale: wildNumber(r), rotation: wildNumber(r) }] }) },
+  { type: "INVERT_SELECTION", make: () => ({ type: "INVERT_SELECTION" }) },
+  { type: "ENTER_GROUP", make: (s, r) => ({ type: "ENTER_GROUP", id: layerId(r, s) }) },
+  { type: "LEAVE_GROUP", make: () => ({ type: "LEAVE_GROUP" }) },
 ];
 
 const breathe = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 0));
@@ -1032,7 +1038,7 @@ counted("TLA_MODEL_CHECKER: every transition keeps every invariant", async () =>
 counted("initialStudioState and isStudioAction", () => {
   const state = S.initialStudioState();
   check(state).toEqual({
-    comps: [], activeCompId: null, documents: {}, tool: "select", selectedIds: [], frame: 0, playing: false, loop: false, rate: 1,
+    comps: [], activeCompId: null, documents: {}, tool: "select", selectedIds: [], enteredGroup: null, frame: 0, playing: false, loop: false, rate: 1,
     inFrame: null, outFrame: null, marksByComp: {}, zoom: "fit", pan: { x: 0, y: 0 }, safeAreas: true, grid: false, activeTab: "inspector",
     clipboard: [], selectedKeyframes: [], keyframeClipboard: [], undoStack: [], redoStack: [], dirty: false, saved: null, nextId: 1, gesture: null, copies: 0,
   });
@@ -2035,7 +2041,7 @@ counted("SET_ZOOM, SET_PAN, SET_TAB, TOGGLE_SAFE and TOGGLE_GRID change the view
   const zoomed = studio({ zoom: 2 });
   check(S.reduceStudio(zoomed, { type: "SET_ZOOM", zoom: 2 })).toBe(zoomed);
   check(S.reduceStudio(base, { type: "SET_ZOOM", zoom: 0.01 })).toBe(base);
-  check(S.reduceStudio(base, { type: "SET_ZOOM", zoom: 9 })).toBe(base);
+  check(S.reduceStudio(base, { type: "SET_ZOOM", zoom: 17 })).toBe(base);
   const panned = S.reduceStudio(base, { type: "SET_PAN", x: 4, y: -2 });
   check(panned.pan).toEqual({ x: 4, y: -2 });
   check(S.reduceStudio(panned, { type: "SET_PAN", x: 4, y: -2 })).toBe(panned);
