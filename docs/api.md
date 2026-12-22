@@ -436,7 +436,7 @@ pure function of the composition frame (`useCurrentFrame()`, read inside JSX).
   draws them unchanged. `Fx` has 42 builders: CSS filters where one exists, WGSL passes otherwise, neighbouring colour
   steps fused into one pass. Option values read from the frame animate; the chain's shape is fixed at mount.
 - `<Glass blur? saturate? radius? tint? edge?>`, `<Reveal kind start? durationInFrames? softness? easing?>` (12 kinds,
-  `RevealKind`), `<ClipTo circle | rounded | path box? feather?>`.
+  `RevealKind`), `<ClipTo circle | rounded | path box? feather?>` (`path` takes the whole SVG path grammar and several outlines).
 - Fills: `Plasma`, `Starfield`, `Aurora`, `Voronoi`, `LightRays`, `DotGrid`, `MeshGradient`, `AnimatedGradient`,
   `Waves`, `NoiseFill` (`colors` of one to four, `speed`).
 - Particles on `Canvas`: `Confetti`, `Snow`, `Rain`, `Sparks`, `Bubbles`, `Fireworks`, `Embers` (`count`, `seed`, `speed`).
