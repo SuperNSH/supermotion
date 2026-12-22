@@ -9,7 +9,7 @@ Import local files (`import clip from "./assets/clip.mp4"`; `import photo from "
 | Export | Signature | Notes |
 |---|---|---|
 | `Video` | `<Video src trimStart? trimEnd? playbackRate? muted? loop? reverse? freezeAt? resizeMode? ...SoundProps style? />` | Native frame-by-frame decode (6-frame lookahead). `trimStart`/`trimEnd` in clip seconds. `playbackRate` may be a number or `(localFrame) => number` (function requires `muted` and finite `<Sequence>`). Sound is mixed unless `muted`, `reverse`, or `freezeAt`. |
-| `Img` | `<Img src style? />` | Displays an imported image (PNG, JPEG, WebP, SVG, or gzip-compressed `.svgz` up to 32 MB inflated) or `--allow-network` URL. |
+| `Img` | `<Img src style? />` | Displays an imported image (PNG, JPEG, WebP, SVG, or gzip-compressed `.svgz` up to 32 MB inflated) or `--allow-network` URL. SVG animation (`<animate>`, `<animateTransform>`, `<animateMotion>`, `<set>`, CSS `@keyframes`) is not played: the SVG is drawn still, the render prints one warning naming it, and `check` reports `MOTION_W017`. |
 | `AnimatedImage` | `<AnimatedImage src trimStart? trimEnd? playbackRate? loop? = true reverse? freezeAt? resizeMode? style? />` | Plays `.gif`, `.webp`, or `.apng` using per-frame delays (muted). |
 | `useMediaInfo` | `(src: string) => () => MediaInfo \| null` | Reads `{ duration, width, height, fps, hasAudio, hasVideo }` (`null` in live preview). |
 
@@ -56,7 +56,7 @@ Path geometry (`tsx/path.ts`) represents SVG paths as `PathData` cubic contours 
 | `catmullRom`, `morphPath`, `interpolatePaths` | Smooth spline (`tension` 0..1) and multi-contour shape morphing (`morphPath(from, to)(t)`). |
 | `svgPaths`, `scanSvg` | Parse draw-on SVG subset or detect complex SVG features. |
 | `Path`, `MotionPath`, `Morph` | Draw stroke/fill with `draw` (`0..1`), move/orient children along `d` (`MotionPath`), or morph between two paths (`Morph`). |
-| `Svg` | `<Svg src={string \| () => string} draw? width? height? style? />`. Reactive `src` accessor supported. Simple vector SVGs draw stroke-by-stroke with `draw`; complex SVGs (gradients, `<defs>`, `<use>`, opacity, filters, etc., when `draw` is omitted) automatically render via Skia's `svg::Dom`. |
+| `Svg` | `<Svg src={string \| () => string} draw? width? height? style? />`. Reactive `src` accessor supported. Simple vector SVGs draw stroke-by-stroke with `draw`; complex SVGs (gradients, `<defs>`, `<use>`, opacity, filters, etc., when `draw` is omitted) automatically render via Skia's `svg::Dom`. SVG animation is not played, as for `Img`. |
 | Shape components & `make*` builders | `Rect`/`makeRect`, `Circle`/`makeCircle`, `Ellipse`/`makeEllipse`, `Triangle`/`makeTriangle`, `Polygon`/`makePolygon`, `Star`/`makeStar`, `Pie`/`makePie`, `Ring`/`makeRing`, `Arrow`/`makeArrow`, `Heart`/`makeHeart`, `Callout`/`makeCallout`, `Spline`/`makeSpline`, `Line`/`makeLine`, `Grid`/`makeGrid`, `Brace`/`makeBrace`, `Cross`/`makeCross`, `Checkmark`/`makeCheckmark`. |
 | Hand-drawn shapes | `RoughRect`, `RoughCircle`, `RoughEllipse`, `RoughUnderline` (`roughness`, `seed`). |
 
@@ -132,7 +132,7 @@ Runs custom Skia SkSL (`vec4 main(vec2 fragCoord)`) with arbitrary named `unifor
 | `useLottieInfo` | `(src: string) => () => LottieInfo \| null` | Returns `{ width, height, fps, frames, duration, markers }` from a file. |
 | `getLottieInfo` | `(data: LottieData) => LottieInfo` | Reads header/markers synchronously from imported JSON. |
 
-Supports shape layers, paths, trim paths, repeaters, gradients, parenting, precomps, images, plain text, masks, and track mattes. Refuses expressions, 3D layers, non-normal blend modes, AE effects/layer styles, and `.lottie` archives (unzip to JSON first).
+Supports shape layers, paths, trim paths, repeaters, gradients, parenting, precomps, images, plain text, masks, track mattes, and layer blend modes (Normal to Luminosity, and Add; a blend mode set on a shape group or a fill inside a layer is ignored). Refuses expressions, 3D layers, AE effects/layer styles, and `.lottie` archives (unzip to JSON first).
 
 ## 7. Glossy 3D Jelly, Liquid Morph, Glass HUD & Blur Reveal
 
