@@ -39,6 +39,7 @@ nsh-media = { path = "../nsh-media" }
 nsh-render = { path = "../nsh-render" }
 nsh-scene = { path = "../nsh-scene" }
 nsh-webgpu = { workspace = true }
+oxc = { workspace = true }
 rustc-hash = { workspace = true }
 png = { workspace = true }
 ratex-font = { workspace = true }

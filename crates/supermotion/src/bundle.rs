@@ -1,6 +1,6 @@
 use std::{
     collections::VecDeque,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     sync::{Arc, OnceLock},
 };
 
@@ -8,7 +8,7 @@ use nsh_core::element::{Registry, description::SetDescription};
 use rustc_hash::FxHashSet;
 use serde_json::{Map, Value, json};
 
-use crate::error::Error;
+use crate::{error::Error, tsx_scan};
 
 pub(crate) const TSX_FILES: &[(&str, &str)] = &[
     ("index.tsx", include_str!("../../../tsx/index.tsx")),
@@ -131,6 +131,7 @@ pub struct Bundle {
     pub(crate) code: String,
     pub(crate) extensions: Extensions,
     pub(crate) studio: bool,
+    pub(crate) user_files: Vec<PathBuf>,
 }
 
 impl std::fmt::Debug for Bundle {
@@ -218,6 +219,8 @@ fn link(root: PathBuf, scratch: tempfile::TempDir, entry: PathBuf, options: &Com
     }
     let ui_sets: Vec<SetDescription> =
         options.extensions.ui_sets().iter().flat_map(Registry::sets).map(SetDescription::from).collect();
+    let scratch_dir = canonical(scratch.path()).map_err(|e| Error::io("finding the build directory", e))?;
+    let app = app_root(&entry)?;
     let bundled = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
         entry: root,
         minify: options.minify,
@@ -227,7 +230,14 @@ fn link(root: PathBuf, scratch: tempfile::TempDir, entry: PathBuf, options: &Com
         asset_root_from: Some(entry.clone()),
         ..Default::default()
     })
-    .map_err(|e| Error::bundle(&entry, e))?;
+    .map_err(|e| {
+        let message = tsx_scan::locate_missing_exports(&e.to_string(), &app, |name| lexical_join(&scratch_dir, name));
+        Error::bundle(&entry, message)
+    })?;
+    let user_files = user_files(&bundled.watch_files, &scratch_dir);
+    if let Some(message) = tsx_scan::class_name_error(&user_files, &app) {
+        return Err(Error::bundle(&entry, message));
+    }
 
     let mut prelude = prelude(options.seed);
     if options.studio {
@@ -237,7 +247,10 @@ fn link(root: PathBuf, scratch: tempfile::TempDir, entry: PathBuf, options: &Com
         prelude.push_str(&format!("\nglobalThis.__superMotionFps = {fps:?};"));
     }
     let code = format!("{prelude}\n{}", bundled.code);
-    let source_map = bundled.source_map.as_deref().and_then(|map| shift_source_map(map, prelude.lines().count()));
+    let source_map = bundled.source_map.as_deref().and_then(|map| {
+        let shifted = shift_source_map(map, prelude.lines().count())?;
+        Some(rename_sources(&shifted, |name| project_name(&scratch_dir, &app, name)).unwrap_or(shifted))
+    });
     let bytecode = nsh_js::compile_bytecode_with(&code, false, &ui_sets).map_err(|e| Error::bundle(&entry, e))?;
     let capabilities = bundled.capabilities.as_ref().map(|c| c.to_json().to_string());
     // SAFETY: the bytecode was compiled by this build from the app's sources.
@@ -260,7 +273,54 @@ fn link(root: PathBuf, scratch: tempfile::TempDir, entry: PathBuf, options: &Com
         code,
         extensions: options.extensions.clone(),
         studio: options.studio,
+        user_files,
     })
+}
+
+pub(crate) fn app_root(entry: &Path) -> Result<PathBuf, Error> {
+    let app = nsh_bundler::app_dir::app_dir(entry.parent().unwrap_or(Path::new(".")));
+    canonical(&app).map_err(|e| Error::io(format!("finding {}", app.display()), e))
+}
+
+fn user_files(watched: &[PathBuf], scratch: &Path) -> Vec<PathBuf> {
+    let mut files: Vec<PathBuf> = watched
+        .iter()
+        .filter(|path| is_script_file(path) && !path.starts_with(scratch))
+        .filter(|path| path.iter().all(|part| part != "node_modules" && part != module_cache_name()))
+        .cloned()
+        .collect();
+    files.sort();
+    files
+}
+
+pub(crate) fn lexical_join(base: &Path, name: &str) -> PathBuf {
+    let mut path = base.to_path_buf();
+    for component in Path::new(name).components() {
+        match component {
+            Component::ParentDir => {
+                path.pop();
+            }
+            Component::CurDir => {}
+            other => path.push(other),
+        }
+    }
+    path
+}
+
+fn project_name(scratch: &Path, app: &Path, name: &str) -> String {
+    let path = lexical_join(scratch, name);
+    let mut parts = path.iter();
+    if parts.any(|part| part == module_cache_name()) {
+        return slashed(parts.as_path());
+    }
+    if let Ok(built) = path.strip_prefix(scratch) {
+        return slashed(built.strip_prefix(".slim").unwrap_or(built));
+    }
+    slashed(path.strip_prefix(app).unwrap_or(&path))
+}
+
+fn slashed(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
 }
 
 fn checked_fps(fps: f64) -> Result<f64, Error> {
@@ -576,7 +636,7 @@ pub(crate) fn import_literal(dir: &Path, entry: &Path) -> String {
     serde_json::to_string(&specifier.to_string_lossy().replace('\\', "/")).expect("a string is JSON")
 }
 
-fn find_top_level_mappings_string(map: &str) -> Option<usize> {
+fn find_top_level_value(map: &str, key: &str) -> Option<usize> {
     let bytes = map.as_bytes();
     let len = bytes.len();
     let mut i = 0;
@@ -615,7 +675,7 @@ fn find_top_level_mappings_string(map: &str) -> Option<usize> {
             return None;
         }
         let (key_start, key_end) = skip_string(&mut i)?;
-        let is_mappings = &bytes[key_start..key_end] == b"mappings";
+        let wanted = &map[key_start..key_end] == key;
         skip_ws(&mut i);
         if i >= len || bytes[i] != b':' {
             return None;
@@ -625,8 +685,8 @@ fn find_top_level_mappings_string(map: &str) -> Option<usize> {
         if i >= len {
             return None;
         }
-        if is_mappings {
-            return (bytes[i] == b'"').then_some(i + 1);
+        if wanted {
+            return Some(i);
         }
         match bytes[i] {
             b'"' => {
@@ -674,7 +734,8 @@ fn find_top_level_mappings_string(map: &str) -> Option<usize> {
 }
 
 fn shift_source_map(map: &str, lines: usize) -> Option<String> {
-    if let Some(insert_at) = find_top_level_mappings_string(map) {
+    let mappings = find_top_level_value(map, "mappings").filter(|at| map.as_bytes()[*at] == b'"');
+    if let Some(insert_at) = mappings.map(|quote| quote + 1) {
         let mut out = String::with_capacity(map.len() + lines);
         out.push_str(&map[..insert_at]);
         for _ in 0..lines {
@@ -687,6 +748,16 @@ fn shift_source_map(map: &str, lines: usize) -> Option<String> {
     let mappings = value.get("mappings").and_then(Value::as_str)?.to_owned();
     *value.get_mut("mappings")? = Value::String(format!("{}{mappings}", ";".repeat(lines)));
     serde_json::to_string(&value).ok()
+}
+
+fn rename_sources(map: &str, rename: impl Fn(&str) -> String) -> Option<String> {
+    let start = find_top_level_value(map, "sources")?;
+    let mut values = serde_json::Deserializer::from_str(&map[start..]).into_iter::<Vec<Option<String>>>();
+    let names = values.next()?.ok()?;
+    let end = start + values.byte_offset();
+    let renamed: Vec<Option<String>> = names.into_iter().map(|name| name.map(|name| rename(&name))).collect();
+    let renamed = serde_json::to_string(&renamed).ok()?;
+    Some(format!("{}{renamed}{}", &map[..start], &map[end..]))
 }
 
 struct ReexportClause {
@@ -1296,6 +1367,21 @@ mod tests {
         let shifted2: Value = serde_json::from_str(&shift_source_map(with_content, 3).expect("a map")).expect("JSON");
         assert_eq!(shifted2["mappings"], json!(";;;AAAA"));
         assert_eq!(shifted2["sourcesContent"], json!(["const s = '\"mappings\":\"fake\"';"]));
+    }
+
+    #[test]
+    fn sources_are_named_from_the_project_and_the_library() {
+        let (scratch, app) = (Path::new("/tmp/build"), Path::new("/work/app"));
+        assert_eq!(project_name(scratch, app, "../../work/app/ui/card.tsx"), "ui/card.tsx");
+        assert_eq!(project_name(scratch, app, "../../work/shared/lib.ts"), "/work/shared/lib.ts");
+        assert_eq!(project_name(scratch, app, ".slim/supermotion/index.tsx"), "supermotion/index.tsx");
+        let cached = format!("../{}/supermotion/math.ts", module_cache_name());
+        assert_eq!(project_name(scratch, app, &cached), "supermotion/math.ts");
+
+        let map = r#"{"version":3,"sourcesContent":["\"sources\":[]"],"sources":["a.tsx",null],"mappings":"AAAA"}"#;
+        let renamed: Value = serde_json::from_str(&rename_sources(map, |name| format!("x/{name}")).unwrap()).unwrap();
+        assert_eq!(renamed["sources"], json!(["x/a.tsx", null]));
+        assert_eq!(renamed["mappings"], json!("AAAA"));
     }
 
     #[test]

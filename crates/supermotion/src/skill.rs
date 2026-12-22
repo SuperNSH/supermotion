@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::Error;
 
@@ -58,12 +58,20 @@ pub(crate) fn reference(area: &str) -> Result<&'static str, Error> {
     })
 }
 
-pub(crate) fn write(path: &Path, force: bool) -> Result<(), Error> {
-    if path.exists() && !force {
-        return Err(Error::invalid(format!("refusing to overwrite {} (pass --force)", path.display())));
+pub(crate) fn write(path: &Path, force: bool) -> Result<Vec<PathBuf>, Error> {
+    let pages = path.parent().unwrap_or(Path::new("")).join("reference");
+    let mut files = vec![(path.to_path_buf(), GUIDE)];
+    files.extend(REFERENCE.iter().map(|(name, page)| (pages.join(format!("{name}.md")), *page)));
+    if !force {
+        let existing: Vec<String> =
+            files.iter().filter(|(path, _)| path.exists()).map(|(path, _)| path.display().to_string()).collect();
+        if !existing.is_empty() {
+            return Err(Error::invalid(format!("refusing to overwrite {} (pass --force)", existing.join(", "))));
+        }
     }
-    if let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent).map_err(|error| Error::io(format!("creating {}", parent.display()), error))?;
+    std::fs::create_dir_all(&pages).map_err(|error| Error::io(format!("creating {}", pages.display()), error))?;
+    for (path, text) in &files {
+        std::fs::write(path, text).map_err(|error| Error::io(format!("writing {}", path.display()), error))?;
     }
-    std::fs::write(path, GUIDE).map_err(|error| Error::io(format!("writing {}", path.display()), error))
+    Ok(files.into_iter().map(|(path, _)| path).collect())
 }

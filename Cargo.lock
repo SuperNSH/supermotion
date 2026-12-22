@@ -5757,6 +5757,7 @@ dependencies = [
  "nsh-skia-safe",
  "nsh-webgpu",
  "objc2-io-surface",
+ "oxc",
  "png",
  "ratex-font",
  "ratex-layout",

@@ -891,10 +891,10 @@ struct SkillArgs {
     /// A reference page to print instead of the guide: animation, text, effects, charts, …
     #[arg(conflicts_with_all = ["output", "force"])]
     area: Option<String>,
-    /// Write the guide to this file instead of printing it.
+    /// Write the guide to this file, and its pages to reference/ beside it, instead of printing it.
     #[arg(short = 'o', long = "out")]
     output: Option<PathBuf>,
-    /// Replace the file if it exists (with --out).
+    /// Replace the guide and its pages if they exist (with --out).
     #[arg(long, requires = "output")]
     force: bool,
 }
@@ -1209,6 +1209,9 @@ fn run_command(extensions: Extensions) -> ExitCode {
         Err(error) => return failed(error, json),
     }
     crate::app_log::print_to_stderr();
+    if !matches!(cli.command, Cmd::Preview(_) | Cmd::Preview3d(_) | Cmd::Mcp) {
+        crate::app_log::hold_uncaught();
+    }
     let cancel = Cancel::new();
     let interruptible =
         matches!(cli.command, Cmd::Render(_) | Cmd::Still(_) | Cmd::Frames(_) | Cmd::Preview(_) | Cmd::Batch(_));
@@ -1223,10 +1226,12 @@ fn run_command(extensions: Extensions) -> ExitCode {
         },
         command => dispatch(command, &cancel, &extensions),
     };
-    match result {
+    let status = match result {
         Ok(status) => status,
         Err(error) => failed(error, json),
-    }
+    };
+    crate::app_log::print_unreported();
+    status
 }
 
 fn command_json(command: &Cmd) -> bool {
@@ -1937,7 +1942,8 @@ fn print_check(report: &review::CheckReport) {
     for finding in &report.findings {
         let when = finding.frames.map_or_else(String::new, |range| span_label(range.start, range.end));
         let node = finding.node.as_ref().map_or_else(String::new, |name| format!("{name:?}: "));
-        out!("  {:<7} {:<11} {:<13} {node}{}", finding.severity.as_str(), finding.code, when, finding.message);
+        let label = finding.location.as_ref().map_or(node, |at| format!("{at}: "));
+        out!("  {:<7} {:<11} {:<13} {label}{}", finding.severity.as_str(), finding.code, when, finding.message);
         if let Some(fix) = &finding.fix {
             out!("  {:<33} fix: {fix}", "");
         }
@@ -1973,6 +1979,9 @@ pub(crate) fn check_json(report: &review::CheckReport, fail_on_warning: bool) ->
             });
             if let Some(fix) = &finding.fix {
                 entry["fix"] = json!(fix);
+            }
+            if let Some(location) = &finding.location {
+                entry["location"] = json!(location);
             }
             entry
         })
@@ -2763,8 +2772,9 @@ fn preview_output() -> PathBuf {
 fn run_skill(args: SkillArgs) -> Result<(), Error> {
     match args.output {
         Some(path) => {
-            skill::write(&path, args.force)?;
-            out!("wrote {}", path.display());
+            for written in skill::write(&path, args.force)? {
+                out!("wrote {}", written.display());
+            }
         }
         None => {
             let page = args.area.as_deref().map_or(Ok(skill::GUIDE), skill::reference)?;

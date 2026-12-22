@@ -1,3 +1,5 @@
+import { shownNumber } from "./math";
+
 export type PathPoint = { readonly x: number; readonly y: number };
 
 export type PathCurve = readonly [number, number, number, number, number, number];
@@ -1314,7 +1316,7 @@ function morphBetween(from: PathData, to: PathData): (progress: number) => PathD
 }
 
 export function interpolatePaths(input: number, inputRange: readonly number[], paths: readonly PathInput[]): PathData {
-  if (!Number.isFinite(input)) throw new Error(`interpolatePaths: input must be a finite number, got ${input}`);
+  if (!Number.isFinite(input)) throw new Error(`interpolatePaths: input must be a finite number, got ${shownNumber(input)}`);
   if (inputRange.length < 2 || inputRange.length !== paths.length) {
     throw new Error("interpolatePaths: inputRange and paths need the same length, at least two");
   }

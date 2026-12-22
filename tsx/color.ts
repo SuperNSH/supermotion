@@ -1,5 +1,5 @@
 import { parseColor, type Rgba } from "./color-parse";
-import { interpolate, type InterpolateOptions } from "./math";
+import { interpolate, shownNumber, type InterpolateOptions } from "./math";
 
 export type ColorSpace = "rgb" | "oklab" | "oklch" | "hsl";
 
@@ -190,7 +190,7 @@ function interpolateInSpace(
   options: InterpolateOptions,
 ): string {
   const rangeLen = inputRange.length;
-  if (!Number.isFinite(input)) fail("interpolate: input must be a finite number");
+  if (!Number.isFinite(input)) fail(`interpolate: input must be a finite number, got ${shownNumber(input)}`);
   if (rangeLen < 2) fail("interpolate: inputRange needs at least two values");
   if (rangeLen !== parsed.colors.length) fail("interpolate: inputRange and outputRange differ in length");
   for (let i = 0; i < rangeLen; i++) {

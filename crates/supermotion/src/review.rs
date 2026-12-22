@@ -16,15 +16,18 @@ use serde_json::Value;
 
 use crate::{
     AudioClip, Cancel, Crop, DriverOptions, Error, Extensions, FrameRange,
+    app_log::Warnings,
     assets::AssetResolver,
-    bundle::{CompileOptions, compile_with},
+    bundle::{CompileOptions, app_root, compile_with},
     driver::CompositionMeta,
+    ignored,
     render::{
         FramePainter, MAX_CONCURRENCY, RenderJob, RenderSummary, Renderer, StepSetup, Stepper, left_out,
         render as render_video, resolve_media,
     },
     studio_edits::{self, EditDocument, ImageCache},
     timespec::{Loader, TimeList, TimeRange, Timeline},
+    tsx_scan::{self, SourceFile},
 };
 
 pub const DEFAULT_SCALE: f32 = 0.25;
@@ -344,10 +347,11 @@ pub struct Finding {
     pub suggested_color: Option<String>,
     pub snapshot: Option<PathBuf>,
     pub fix: Option<String>,
+    pub location: Option<String>,
 }
 
 impl Finding {
-    fn new(code: &'static str, severity: Severity, frames: Option<FrameRange>, message: String) -> Self {
+    pub(crate) fn new(code: &'static str, severity: Severity, frames: Option<FrameRange>, message: String) -> Self {
         Self {
             code,
             severity,
@@ -358,10 +362,11 @@ impl Finding {
             suggested_color: None,
             snapshot: None,
             fix: None,
+            location: None,
         }
     }
 
-    fn with_node(mut self, node: impl Into<String>) -> Self {
+    pub(crate) fn with_node(mut self, node: impl Into<String>) -> Self {
         self.node = Some(node.into());
         self
     }
@@ -371,8 +376,13 @@ impl Finding {
         self
     }
 
-    fn with_fix(mut self, fix: String) -> Self {
+    pub(crate) fn with_fix(mut self, fix: String) -> Self {
         self.fix = Some(fix);
+        self
+    }
+
+    pub(crate) fn with_location(mut self, location: String) -> Self {
+        self.location = Some(location);
         self
     }
 }
@@ -457,6 +467,7 @@ pub fn check(source: &Source) -> Result<CheckReport, Error> {
 }
 
 pub fn check_with(source: &Source, options: &CheckOptions) -> Result<CheckReport, Error> {
+    let warnings = Warnings::collect();
     let mut session = Session::open(source)?;
     let total = session.total();
     if total == 0 {
@@ -546,6 +557,7 @@ pub fn check_with(source: &Source, options: &CheckOptions) -> Result<CheckReport
         &mut findings,
     );
     findings.extend(left_out_findings(|kind| session.stepper.views_left_out(kind)));
+    findings.extend(ignored::findings(&warnings.take(), &session.files, &source.entry));
     drop(session);
     for finding in &mut findings {
         if finding.fix.is_none() {
@@ -1930,6 +1942,7 @@ struct Session {
     meta: CompositionMeta,
     scale: f32,
     studio: Option<StudioLayers>,
+    files: Vec<SourceFile>,
 }
 
 impl Session {
@@ -1940,6 +1953,7 @@ impl Session {
         let options =
             CompileOptions { extensions: source.extensions.clone(), fps: source.fps, ..CompileOptions::default() };
         let bundle = compile_with(&source.entry, &options)?;
+        let files = tsx_scan::read_all(&bundle.user_files, &app_root(bundle.entry())?);
         let gpu = Gpu::lazy();
         let images = ImageStore::default();
         let stepper = Stepper::start(
@@ -1981,7 +1995,7 @@ impl Session {
             }
             None => None,
         };
-        Ok(Self { stepper, painter, fonts, meta, scale: source.scale, studio })
+        Ok(Self { stepper, painter, fonts, meta, scale: source.scale, studio, files })
     }
 
     fn total(&self) -> u32 {

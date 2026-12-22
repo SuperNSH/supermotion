@@ -657,13 +657,13 @@ fn code_frame(entry: &Path, message: &str) -> Option<Value> {
         entry.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or(Path::new("."))
     };
     let base = directory.canonicalize().ok()?;
-    let root = crate::bundle::scratch_root().canonicalize().ok()?;
+    let root = crate::bundle::canonical(&nsh_bundler::app_dir::app_dir(&base)).ok()?;
     message.split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | '\'' | '"')).find_map(|token| {
         let (named, line, column) = located_source(token)?;
         if is_library_name(named) {
             return None;
         }
-        let path = engine_name_path(&root, named)?.canonicalize().ok()?;
+        let path = crate::bundle::lexical_join(&root, named).canonicalize().ok()?;
         let relative = path.strip_prefix(&base).ok()?.to_path_buf();
         let source = std::fs::read_to_string(&path).ok()?;
         let lines: Vec<&str> = source.lines().collect();
@@ -685,25 +685,6 @@ fn is_library_name(named: &str) -> bool {
         .find(|component| !matches!(component, Component::ParentDir | Component::CurDir))
         .and_then(|component| component.as_os_str().to_str())
         == Some("supermotion")
-}
-
-fn engine_name_path(root: &Path, named: &str) -> Option<PathBuf> {
-    let named = Path::new(named);
-    if named.is_absolute() {
-        return Some(named.to_path_buf());
-    }
-    let mut path = root.join("build");
-    for component in named.components() {
-        match component {
-            Component::ParentDir => {
-                path.pop();
-            }
-            Component::Normal(part) => path.push(part),
-            Component::CurDir => {}
-            Component::RootDir | Component::Prefix(_) => return None,
-        }
-    }
-    Some(path)
 }
 
 fn located_source(token: &str) -> Option<(&str, usize, usize)> {

@@ -1857,7 +1857,12 @@ impl Painter {
             Some(bytes) => Cow::Borrowed(bytes),
             None => {
                 let path = self.image_path(key)?;
-                let bytes = std::fs::read(&path).map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+                let bytes = std::fs::read(&path).map_err(|error| {
+                    format!(
+                        "cannot read {}: {error}; import the file, or write its path from the nsh.json folder after asset:/",
+                        path.display()
+                    )
+                })?;
                 Cow::Owned(bytes)
             }
         };
