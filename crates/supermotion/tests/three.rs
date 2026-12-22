@@ -1,0 +1,217 @@
+use std::path::{Path, PathBuf};
+
+use base64::Engine as _;
+use supermotion::{FramesJob, Renderer, compositions, render_frames};
+use tempfile::TempDir;
+
+const TILE: (usize, usize) = (48, 36);
+const FORMS: [&str; 4] = ["inline", "function", "spread", "conditional"];
+
+type Image = (usize, Vec<u8>);
+
+struct Stage {
+    dir: TempDir,
+    font: String,
+}
+
+impl Stage {
+    fn new() -> Self {
+        let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let dir = tempfile::tempdir().expect("a temp dir");
+        for file in std::fs::read_dir(crate_dir.join("tests/fixtures/three")).expect("the fixtures") {
+            let path = file.expect("a fixture").path();
+            std::fs::copy(&path, dir.path().join(path.file_name().expect("a name"))).expect("copies the fixture");
+        }
+        let font = std::fs::read(crate_dir.join("../nsh-render/fonts/Oswald-700.ttf")).expect("the font");
+        std::fs::write(dir.path().join("Oswald.ttf"), &font).expect("writes the font");
+        Self { dir, font: base64::engine::general_purpose::STANDARD.encode(&font) }
+    }
+
+    fn entry(&self, name: &str) -> PathBuf {
+        self.dir.path().join(name)
+    }
+
+    fn render(&self, name: &str, id: &str, set: impl FnOnce(&mut FramesJob)) -> Result<Vec<Image>, String> {
+        let out = tempfile::tempdir().expect("an output dir");
+        let mut job = FramesJob::new(self.entry(name), out.path());
+        job.composition = Some(id.to_owned());
+        job.renderer = Renderer::Cpu;
+        job.props = Some(serde_json::json!({ "fontData": self.font }));
+        set(&mut job);
+        render_frames(&job, |_| {}).map_err(|error| error.to_string())?;
+        let mut files: Vec<PathBuf> =
+            std::fs::read_dir(out.path()).expect("the frames").map(|entry| entry.expect("a frame").path()).collect();
+        files.sort();
+        Ok(files.iter().map(|path| decode(path)).collect())
+    }
+}
+
+fn have_gpu() -> bool {
+    let available = nsh_render::Gpu::lazy().available();
+    let required = std::env::var_os("NSH_REQUIRE_GPU").is_some_and(|value| !value.is_empty());
+    assert!(available || !required, "NSH_REQUIRE_GPU is set, and this machine has no GPU adapter");
+    available
+}
+
+fn decode(path: &Path) -> Image {
+    let file = std::io::BufReader::new(std::fs::File::open(path).expect("a frame"));
+    let mut reader = png::Decoder::new(file).read_info().expect("a PNG header");
+    let mut rgba = vec![0; reader.output_buffer_size().expect("a buffer size")];
+    let info = reader.next_frame(&mut rgba).expect("PNG pixels");
+    assert_eq!(info.color_type, png::ColorType::Rgba);
+    rgba.truncate(info.buffer_size());
+    (info.width as usize, rgba)
+}
+
+fn tile((width, rgba): &Image, row: usize, column: usize) -> Vec<u8> {
+    (row * TILE.1..(row + 1) * TILE.1)
+        .flat_map(|y| {
+            let start = (y * width + column * TILE.0) * 4;
+            rgba[start..start + TILE.0 * 4].iter().copied()
+        })
+        .collect()
+}
+
+fn pixel((width, rgba): &Image, x: usize, y: usize) -> [u8; 3] {
+    let at = (y * width + x) * 4;
+    [rgba[at], rgba[at + 1], rgba[at + 2]]
+}
+
+fn red_pixels((width, rgba): &Image, left: usize, size: usize) -> usize {
+    rgba.as_chunks::<4>()
+        .0
+        .iter()
+        .enumerate()
+        .filter(|(at, p)| (left..left + size).contains(&(at % width)) && p[0] > 128 && p[1] < 64 && p[2] < 64)
+        .count()
+}
+
+#[test]
+fn every_3d_prop_animates_the_same_inline_spread_conditional_and_as_a_function() {
+    let stage = Stage::new();
+    let pages = compositions(&stage.entry("reactive.tsx")).expect("lists the pages");
+    assert_eq!(pages.len(), 23);
+    let mut wrong = Vec::new();
+    for page in &pages {
+        let frames = match stage.render("reactive.tsx", &page.id, |job| job.every = 10) {
+            Ok(frames) => frames,
+            Err(error) => {
+                wrong.push(format!("{}: {error}", page.id));
+                continue;
+            }
+        };
+        let [first, last] = frames.as_slice() else { panic!("{}: {} frames, not 2", page.id, frames.len()) };
+        for row in 0..page.height as usize / TILE.1 {
+            let changed = tile(last, row, 1);
+            if tile(first, row, 1) == changed {
+                wrong.push(format!("{} row {row}: the function form does not move", page.id));
+            }
+            for (column, form) in FORMS.iter().enumerate() {
+                if tile(last, row, column) != changed {
+                    wrong.push(format!("{} row {row}: {form} differs from the function form", page.id));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} tiles are wrong:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+#[test]
+fn inline_3d_props_render_the_same_frames_at_any_worker_count() {
+    let stage = Stage::new();
+    for id in ["Literal", "Blurred"] {
+        let frames =
+            |workers| stage.render("reactive.tsx", id, |job| job.concurrency = Some(workers)).expect("renders");
+        assert!(frames(1) == frames(4), "{id} depends on the worker count");
+    }
+}
+
+#[test]
+fn every_scene_description_kind_renders_raw_and_already_normalized() {
+    const SIZE: usize = 48;
+    let kinds = [
+        "mesh",
+        "model",
+        "custom",
+        "lathe",
+        "ring",
+        "polygon",
+        "tube",
+        "extrude",
+        "surface",
+        "line",
+        "lineSegments",
+        "points",
+        "sprite",
+        "reflector",
+        "edges",
+        "text",
+    ];
+    let stage = Stage::new();
+    let draw = |kind: &str, normalized: bool| {
+        stage.render("scene_desc.tsx", "kinds", |job| {
+            job.props = Some(serde_json::json!({ "kind": kind, "normalized": normalized }));
+        })
+    };
+    let mut wrong = Vec::new();
+    for kind in kinds {
+        match (draw(kind, false), draw(kind, true)) {
+            (Ok(raw), Ok(again)) => {
+                let red = red_pixels(&raw[0], 0, SIZE);
+                if red < 60 {
+                    wrong.push(format!("{kind}: only {red} red pixels"));
+                }
+                if raw != again {
+                    wrong.push(format!("{kind}: a normalized description renders differently"));
+                }
+            }
+            (raw, again) => {
+                wrong.extend(raw.err().map(|error| format!("{kind}: {error}")));
+                wrong.extend(again.err().map(|error| format!("{kind}, normalized: {error}")));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn grid_helper_paints_its_centre_lines_in_color_center() {
+    let stage = Stage::new();
+    let frames = stage.render("grid.tsx", "grid", |_| {}).expect("renders");
+    let grid = &frames[0];
+    assert_eq!(pixel(grid, 50, 30), [255, 0, 0], "the centre line along z");
+    assert_eq!(pixel(grid, 30, 50), [255, 0, 0], "the centre line along x");
+    assert_eq!(pixel(grid, 50, 50), [255, 0, 0], "the crossing");
+    assert_eq!(pixel(grid, 70, 40), [0, 0, 255], "another line along z");
+    assert_eq!(pixel(grid, 40, 70), [0, 0, 255], "another line along x");
+    assert_eq!(red_pixels(grid, 100, 100), 0, "an odd number of divisions has no centre line");
+}
+
+#[test]
+fn the_glass_preset_refracts_on_both_renderers() {
+    const SIZE: usize = 120;
+    let stage = Stage::new();
+    let draw = |renderer| {
+        let frames = stage.render("glass_preset.tsx", "glass", |job| job.renderer = renderer).expect("renders");
+        frames.into_iter().next().expect("a frame")
+    };
+    let moved = |image: &Image| {
+        (0..SIZE * SIZE)
+            .filter(|at| {
+                let (x, y) = (at % SIZE, at / SIZE);
+                let (bent, straight) = (pixel(image, x, y), pixel(image, x + SIZE, y));
+                (0..3).any(|channel| bent[channel].abs_diff(straight[channel]) > 40)
+            })
+            .count()
+    };
+    let cpu = draw(Renderer::Cpu);
+    assert!(moved(&cpu) > 300, "CPU: only {} pixels are displaced", moved(&cpu));
+    if !have_gpu() {
+        return;
+    }
+    let gpu = draw(Renderer::Gpu);
+    assert!(moved(&gpu) > 300, "GPU: only {} pixels are displaced", moved(&gpu));
+    let squares: f64 = cpu.1.iter().zip(&gpu.1).map(|(a, b)| f64::from(a.abs_diff(*b)).powi(2)).sum();
+    let psnr = 10.0 * (255.0_f64.powi(2) * cpu.1.len() as f64 / squares.max(1.0)).log10();
+    assert!(psnr > 40.0, "the renderers agree to only {psnr:.1} dB");
+}
