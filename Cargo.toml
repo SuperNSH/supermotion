@@ -78,3 +78,10 @@ new_without_default = "allow"
 lto = "thin"
 codegen-units = 1
 strip = "symbols"
+
+# why: full debug info gives the CLI a dSYM of about 1.5 GB; line tables keep file and line in backtraces.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
