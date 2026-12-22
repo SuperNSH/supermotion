@@ -92,6 +92,9 @@ Sound: gain = volume(local) * fadeIn (0.5-0.5cos(pi*local/fadeIn) while local < 
 r = duration-1-local while r < fadeOut), cut to every parent group's window. A hidden layer or group is silent. Video time is
 trim + local*rate/fps; with `loop` it wraps over trim..end; past the end the last frame holds.
 
+A keyframed value that an easing carries outside its field's range is held to the range. Word times shared out without `words`
+are fractional frames, not rounded.
+
 `tests/fixtures/studio/eval-format2.json` holds layers, frames and the numbers both sides must give.
 
 ## Composition fields
