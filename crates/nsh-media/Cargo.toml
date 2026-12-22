@@ -16,14 +16,8 @@ jpeg-encoder.workspace = true
 log.workspace = true
 png.workspace = true
 serde_json.workspace = true
+symphonia.workspace = true
 tempfile.workspace = true
-# The audio mixer of the native Windows and Linux encoders (see src/mix.rs).
-[target.'cfg(any(target_os = "linux", target_os = "windows"))'.dependencies]
-symphonia.workspace = true
-
-# The mixer's unit tests run on macOS too.
-[target.'cfg(target_os = "macos")'.dev-dependencies]
-symphonia.workspace = true
 
 # The native Windows encoder: COM and the Media Foundation interfaces (see src/windows.rs). The Media Foundation entry
 # points are loaded by name, so a machine without them still starts.
@@ -46,6 +40,7 @@ objc2-av-foundation = { workspace = true, features = [
     "AVAssetReader",
     "AVAssetReaderOutput",
     "AVAssetTrack",
+    "AVAssetTrackSegment",
     "AVAssetWriter",
     "AVAssetWriterInput",
     "AVAudioMix",
@@ -60,8 +55,8 @@ objc2-av-foundation = { workspace = true, features = [
     "objc2-core-video",
 ] }
 objc2-core-audio-types = { workspace = true, features = ["std", "CoreAudioBaseTypes"] }
-objc2-core-foundation = { workspace = true, features = ["std", "CFBase", "CFDictionary", "CFString"] }
-objc2-core-media = { workspace = true, features = ["std", "CMBase", "CMBlockBuffer", "CMFormatDescription", "CMSampleBuffer", "CMTime", "CMTimeRange", "objc2", "objc2-core-audio-types"] }
+objc2-core-foundation = { workspace = true, features = ["std", "CFArray", "CFBase", "CFCGTypes", "CFData", "CFDictionary", "CFNumber", "CFString"] }
+objc2-core-media = { workspace = true, features = ["std", "CMBase", "CMBlockBuffer", "CMFormatDescription", "CMSampleBuffer", "CMTime", "CMTimeRange", "objc2", "objc2-core-audio-types", "objc2-core-video"] }
 objc2-core-video = { workspace = true, features = ["std", "CVBase", "CVBuffer", "CVImageBuffer", "CVPixelBuffer", "CVPixelBufferIOSurface", "CVPixelBufferPool", "CVReturn", "objc2", "objc2-io-surface"] }
 objc2-io-surface = { workspace = true, features = ["std", "IOSurfaceRef", "objc2-core-foundation"] }
 objc2-foundation = { workspace = true, features = ["std", "NSArray", "NSDictionary", "NSError", "NSString", "NSURL", "NSValue"] }

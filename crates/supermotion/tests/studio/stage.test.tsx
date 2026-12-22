@@ -1,6 +1,7 @@
 import { expect, open, test, type App } from "nsh/test";
 import { appearanceStyle, applyResize, arrowPath, badgeItemAlign, boxEffects, edgeClip, gizmoPoints, hitTestLayer, imageBoxStyle, imageItemStyle, inverseRotate, lineBarStyle, resizeRotated, rotationFor, rotatePoint, shapeKey, shapePath, snapOffset, stagePlacement, stagePoint, wheelZoom } from "../../../../tsx/native-studio-stage.tsx";
 import { defaultLayer, evalLayerAtFrame, parseStudioSidecar, type StudioLayer, type StudioTransition } from "../../../../tsx/native-studio-state.ts";
+import { INK } from "../../../../tsx/native-studio-ui";
 import superset from "../fixtures/studio/superset-sidecar.json";
 import { SHORTCUT_HELP, boundShortcuts } from "../../../../tsx/native-studio-shortcuts.tsx";
 
@@ -588,7 +589,7 @@ test("a rotated layer snaps by its drawn edges, not its base box", async () => {
   expect(text(app, "id:harness-selection")).toBe("layer-1");
   const held = await dragAndHold(app, "id:overlay-layer-1", -65, 0);
   if (held) {
-    expect([app.count("id:snap-guide"), app.viewStyle("id:snap-guide")?.backgroundColor, near(layer(app, "1")[0], -50)]).toEqual([1, "#4f8cffff", true]);
+    expect([app.count("id:snap-guide"), app.viewStyle("id:snap-guide")?.backgroundColor, near(layer(app, "1")[0], -50)]).toEqual([1, `${INK.blue}ff`, true]);
     await app.drop();
   } else {
     await app.drag("id:overlay-layer-1", { x: -65 });

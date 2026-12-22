@@ -1,15 +1,13 @@
 use std::f32::consts::TAU;
-use std::sync::{
-    Arc, OnceLock,
-    atomic::{AtomicUsize, Ordering},
-};
+use std::sync::{Arc, OnceLock};
 
 use glam::{Mat3, Mat4, Vec2, Vec3, Vec4};
 
 use crate::contact::{Contact, ContactMap};
 use crate::env_map::EnvMap;
 use crate::error::{Error, Result};
-use crate::raster::{self, Drawing, Overlay, ReflectorTarget, TILE, Tile, TileSamples, WTri, WVertex};
+use crate::parallel;
+use crate::raster::{self, Drawing, Overlay, Pass, ReflectorTarget, Screen, TILE, Tile, TileSamples, View, WVertex};
 use crate::refraction::{Mip, Refraction};
 use crate::scene::{
     AlphaMode, Blending, Bloom, Camera, Dof, Fog, Light, Material, Mesh, Object, PostFx, Scene, Ssao, Texture,
@@ -17,7 +15,8 @@ use crate::scene::{
     check_transform, linear_to_srgb,
 };
 use crate::shade::Lighting;
-use crate::shadow::{self, LightShadow};
+use crate::shadow::{self, CasterPart, Casters, LightShadow};
+use crate::world::World;
 
 pub(crate) const MAX_SIDE: u32 = 8192;
 
@@ -108,7 +107,7 @@ fn render_radiance(
         return Err(Error::new("Scene3D: the camera has a non-finite projection"));
     }
     let mut materials = Vec::new();
-    let mut triangles = Vec::new();
+    let mut world = World::default();
     let mut reflector_specs = Vec::new();
     for object in &scene.objects {
         check_material(object)?;
@@ -122,7 +121,7 @@ fn render_radiance(
             }
             continue;
         }
-        ingest(object, &camera, height as f32, &mut materials, &mut triangles)?;
+        ingest(object, &camera, height as f32, &mut materials, &mut world)?;
     }
     if !(scene.exposure.is_finite() && scene.exposure > 0.0) {
         return Err(Error::new(format!("Scene3D: exposure must be above 0, not {}", scene.exposure)));
@@ -147,7 +146,7 @@ fn render_radiance(
     let active_dof = scene.dof.filter(Dof::is_active);
     let active_post = scene.post.as_ref().filter(|post| post.is_active());
     check_lights(&scene.lights)?;
-    let shadows = if scene.shadows { shadows(&scene.lights, &triangles, &materials, threads)? } else { Vec::new() };
+    let shadows = if scene.shadows { shadows(&scene.lights, &world, &materials, threads)? } else { Vec::new() };
     let lighting = Lighting::new(
         &scene.lights,
         scene.environment,
@@ -156,8 +155,6 @@ fn render_radiance(
         scene.env_rotation,
         shadows,
     )?;
-    let tiles_x = width.div_ceil(TILE);
-    let tiles_y = height.div_ceil(TILE);
 
     let look = Look {
         tone: scene.tone_mapping,
@@ -181,14 +178,6 @@ fn render_radiance(
     };
     let mut reflectors: Vec<ReflectorTarget> = Vec::new();
     if !reflector_specs.is_empty() {
-        let reflect_tris: Vec<WTri> = triangles
-            .iter()
-            .copied()
-            .filter(|tri| {
-                let mat = &materials[tri.material as usize];
-                mat.transmission <= 0.0 && mat.shadow_catcher.is_none()
-            })
-            .collect();
         let active_fog = scene.fog.filter(Fog::is_active);
         for (rw, rd, matrix, color, reflectivity, fresnel, roughness) in reflector_specs {
             let (origin, normal, clip_plane) = reflector_plane(&matrix);
@@ -198,11 +187,15 @@ fn render_radiance(
             let reflect = reflection_matrix(normal, origin);
             let reflect_vp = view_projection * reflect;
             let reflect_eye = reflect.transform_point3(camera.position);
-            let mut reflect_screen =
-                raster::project_with_winding(&reflect_tris, &materials, reflect_vp, reflect_eye, (width, height), true);
-            raster::order(&mut reflect_screen);
+            let reflect_view =
+                View { view_projection: reflect_vp, eye: reflect_eye, size: (width, height), mirrored: true };
+            let reflect_screen = Screen::project(&world, &materials, reflect_view, threads, |part| {
+                let material = &materials[part.material as usize];
+                part.overlay.is_none() && material.transmission <= 0.0 && material.shadow_catcher.is_none()
+            });
             let reflect_drawing = Drawing {
-                triangles: &reflect_screen,
+                screen: &reflect_screen,
+                pass: Pass::All,
                 materials: &materials,
                 lighting: &lighting,
                 eye: reflect_eye,
@@ -213,16 +206,7 @@ fn render_radiance(
                 reflectors: &[],
                 contacts: &[],
             };
-            let painted = paint(
-                &reflect_drawing,
-                &bins(&reflect_screen, tiles_x, tiles_y),
-                (width, height),
-                tiles_x,
-                threads,
-                None,
-                false,
-                false,
-            );
+            let painted = paint(&reflect_drawing, (width, height), threads, None, false, false);
             let reflect_look = Look {
                 tone: look.tone,
                 exposure: look.exposure,
@@ -245,13 +229,7 @@ fn render_radiance(
             let material_index = materials.len() as u32;
             materials.push(Material { color: color.extend(1.0), unlit: true, ..Material::default() });
             for vertices in reflector_quad(rw, rd, &matrix, normal) {
-                triangles.push(WTri {
-                    vertices,
-                    material: material_index,
-                    casts_shadow: false,
-                    sort_key: None,
-                    overlay: Some(Overlay::Reflector(index)),
-                });
+                world.add_triangle(vertices, material_index, None, Some(Overlay::Reflector(index)));
             }
         }
     }
@@ -264,18 +242,15 @@ fn render_radiance(
     for (index, map) in contacts.iter().enumerate() {
         let material = materials.len() as u32;
         materials.push(Material::default());
-        triangles.extend(map.contact.quad().map(|vertices| WTri {
-            vertices,
-            material,
-            casts_shadow: false,
-            sort_key: None,
-            overlay: Some(Overlay::Contact(index)),
-        }));
+        for vertices in map.contact.quad() {
+            world.add_triangle(vertices, material, None, Some(Overlay::Contact(index)));
+        }
     }
-    let mut screen = raster::project(&triangles, &materials, view_projection, camera.position, (width, height));
-    raster::order(&mut screen);
+    let view = View { view_projection, eye: camera.position, size: (width, height), mirrored: false };
+    let screen = Screen::project(&world, &materials, view, threads, |_| true);
     let mut drawing = Drawing {
-        triangles: &screen,
+        screen: &screen,
+        pass: Pass::All,
         materials: &materials,
         lighting: &lighting,
         eye: camera.position,
@@ -287,51 +262,26 @@ fn render_radiance(
         contacts: &contacts,
     };
     let capture_depth = active_ssao.is_some() || active_dof.is_some();
-    let (mut radiance, depth) = match screen.iter().position(|tri| tri.transparent) {
-        Some(split) if screen[split..].iter().any(|tri| tri.refractive) => {
-            let (opaque, transparent) = screen.split_at(split);
-            drawing.triangles = opaque;
-            let painted =
-                paint(&drawing, &bins(opaque, tiles_x, tiles_y), (width, height), tiles_x, threads, None, true, false);
-            let refraction = Refraction::new(
-                Mip {
-                    width,
-                    height,
-                    texels: snapshot(&compose_tiles(&painted.pixels, (width, height)), &look, (width, height)),
-                },
-                view_projection,
-                threads,
-            );
-            drawing.triangles = transparent;
-            drawing.refraction = Some(&refraction);
-            let overlaid = paint(
-                &drawing,
-                &bins(transparent, tiles_x, tiles_y),
-                (width, height),
-                tiles_x,
-                threads,
-                Some(&painted.samples),
-                false,
-                capture_depth,
-            );
-            let depth = if capture_depth { Some(compose_tiles(&overlaid.depths, (width, height))) } else { None };
-            (compose_tiles(&overlaid.pixels, (width, height)), depth)
-        }
-        _ => {
-            let painted = paint(
-                &drawing,
-                &bins(&screen, tiles_x, tiles_y),
-                (width, height),
-                tiles_x,
-                threads,
-                None,
-                false,
-                capture_depth,
-            );
-            let depth = if capture_depth { Some(compose_tiles(&painted.depths, (width, height))) } else { None };
-            (compose_tiles(&painted.pixels, (width, height)), depth)
-        }
+    let painted = if screen.is_refractive() {
+        drawing.pass = Pass::Opaque;
+        let opaque = paint(&drawing, (width, height), threads, None, true, false);
+        let refraction = Refraction::new(
+            Mip {
+                width,
+                height,
+                texels: snapshot(&compose_tiles(&opaque.pixels, (width, height)), &look, (width, height)),
+            },
+            view_projection,
+            threads,
+        );
+        drawing.pass = Pass::Transparent;
+        drawing.refraction = Some(&refraction);
+        paint(&drawing, (width, height), threads, Some(&opaque.samples), false, capture_depth)
+    } else {
+        paint(&drawing, (width, height), threads, None, false, capture_depth)
     };
+    let mut radiance = compose_tiles(&painted.pixels, (width, height));
+    let depth = capture_depth.then(|| compose_tiles(&painted.depths, (width, height)));
     if let (Some(ssao), Some(depth)) = (active_ssao, depth.as_deref()) {
         apply_ssao(&mut radiance, depth, (width, height), projection, ssao, camera.ortho_height.is_some(), threads);
     }
@@ -339,56 +289,6 @@ fn render_radiance(
         radiance = apply_dof(&radiance, depth, (width, height), &camera, dof, threads);
     }
     Ok((radiance, look, active_post.cloned()))
-}
-
-struct TileBins {
-    offsets: Vec<usize>,
-    indices: Vec<u32>,
-}
-
-impl TileBins {
-    fn len(&self) -> usize {
-        self.offsets.len() - 1
-    }
-
-    fn get(&self, tile: usize) -> &[u32] {
-        &self.indices[self.offsets[tile]..self.offsets[tile + 1]]
-    }
-}
-
-fn bins(triangles: &[raster::ScreenTri], tiles_x: u32, tiles_y: u32) -> TileBins {
-    let tile_count = (tiles_x * tiles_y) as usize;
-    let mut counts = vec![0usize; tile_count];
-    for tri in triangles {
-        let [min_x, min_y, max_x, max_y] = tri.bounds;
-        for ty in min_y / TILE..=(max_y - 1) / TILE {
-            let row = (ty * tiles_x) as usize;
-            for tx in min_x / TILE..=(max_x - 1) / TILE {
-                counts[row + tx as usize] += 1;
-            }
-        }
-    }
-    let mut offsets = Vec::with_capacity(tile_count + 1);
-    let mut total = 0usize;
-    offsets.push(0);
-    for count in counts {
-        total += count;
-        offsets.push(total);
-    }
-    let mut cursor = offsets[..tile_count].to_vec();
-    let mut indices = vec![0u32; total];
-    for (index, tri) in triangles.iter().enumerate() {
-        let [min_x, min_y, max_x, max_y] = tri.bounds;
-        for ty in min_y / TILE..=(max_y - 1) / TILE {
-            let row = (ty * tiles_x) as usize;
-            for tx in min_x / TILE..=(max_x - 1) / TILE {
-                let slot = row + tx as usize;
-                indices[cursor[slot]] = index as u32;
-                cursor[slot] += 1;
-            }
-        }
-    }
-    TileBins { offsets, indices }
 }
 
 fn snapshot(radiance: &[[f32; 4]], look: &Look, size: (u32, u32)) -> Vec<Vec4> {
@@ -502,40 +402,6 @@ pub(crate) fn casts_shadow(material: &Material, mesh: &Mesh) -> bool {
         && !(material.alpha_mode == AlphaMode::Auto && mesh.colors.iter().any(|color| color.w < 1.0))
 }
 
-fn ingest_mesh(
-    mesh: &Mesh,
-    matrix: &Mat4,
-    material: &Material,
-    material_index: u32,
-    tint: Vec4,
-    casts_shadow: bool,
-    triangles: &mut Vec<WTri>,
-) -> Result<()> {
-    check_transform(matrix)?;
-    let determinant = matrix.determinant();
-    let normal_matrix = Mat3::from_mat4(*matrix).inverse().transpose();
-    let mirrored = determinant < 0.0;
-    let world: Vec<WVertex> = (0..mesh.positions.len())
-        .map(|index| WVertex {
-            world: matrix.transform_point3(mesh.positions[index]),
-            normal: (normal_matrix * mesh.normals[index]).normalize_or(Vec3::Y),
-            uv: mesh.uvs.get(index).copied().unwrap_or(Vec2::ZERO),
-            uv1: mesh.uvs1.get(index).copied().unwrap_or(Vec2::ZERO),
-            color: mesh.colors.get(index).copied().unwrap_or(Vec4::ONE) * tint,
-        })
-        .collect();
-    for face in mesh.indices.as_chunks::<3>().0 {
-        let order = if mirrored { [face[0], face[2], face[1]] } else { [face[0], face[1], face[2]] };
-        let mut vertices = order.map(|index| world[index as usize]);
-        if material.flat_shading {
-            let normal = face_normal(vertices[0].world, vertices[1].world, vertices[2].world);
-            vertices.iter_mut().for_each(|vertex| vertex.normal = normal);
-        }
-        triangles.push(WTri { vertices, material: material_index, casts_shadow, sort_key: None, overlay: None });
-    }
-    Ok(())
-}
-
 pub(crate) fn check_material(object: &Object) -> Result<()> {
     match object {
         Object::Mesh { material, .. } | Object::InstancedMesh { material, .. } => material.check(),
@@ -558,7 +424,7 @@ fn ingest(
     camera: &Camera,
     viewport_height: f32,
     materials: &mut Vec<Material>,
-    triangles: &mut Vec<WTri>,
+    world: &mut World,
 ) -> Result<()> {
     let eye = camera.position;
     match object {
@@ -571,7 +437,7 @@ fn ingest(
             materials.push(mat);
             let mat_ref = &materials[material_index as usize];
             let casts = casts_shadow(mat_ref, mesh);
-            ingest_mesh(mesh, matrix, mat_ref, material_index, Vec4::ONE, casts, triangles)?;
+            world.add_mesh(mesh, matrix, mat_ref.flat_shading, Vec4::ONE, material_index, casts)?;
         }
         Object::InstancedMesh { mesh, matrix, material, instances } => {
             check_transform(matrix)?;
@@ -590,14 +456,14 @@ fn ingest(
             for inst in instances {
                 let combined = *matrix * inst.matrix;
                 let casts = casts && !(auto && inst.color.w < 1.0);
-                ingest_mesh(mesh, &combined, mat_ref, material_index, inst.color, casts, triangles)?;
+                world.add_mesh(mesh, &combined, mat_ref.flat_shading, inst.color, material_index, casts)?;
             }
         }
         Object::Line { color, .. } | Object::LineSegments { color, .. } => {
             let material = materials.len() as u32;
             materials.push(line_material(*color));
             line_quads(object, eye, |vertices| {
-                triangles.push(WTri { vertices, material, casts_shadow: false, sort_key: None, overlay: None });
+                world.add_triangle(vertices, material, None, None);
             });
         }
         Object::Points { positions, colors, sizes, size, color, size_attenuation, blending, texture, matrix } => {
@@ -617,13 +483,7 @@ fn ingest(
                 *size_attenuation,
                 matrix,
                 |vertices, sort_key| {
-                    triangles.push(WTri {
-                        vertices,
-                        material: material_index,
-                        casts_shadow: false,
-                        sort_key: Some(sort_key),
-                        overlay: None,
-                    });
+                    world.add_triangle(vertices, material_index, Some(sort_key), None);
                 },
             );
         }
@@ -652,13 +512,7 @@ fn ingest(
                 *size_attenuation,
                 matrix,
                 |vertices, sort_key| {
-                    triangles.push(WTri {
-                        vertices,
-                        material: material_index,
-                        casts_shadow: false,
-                        sort_key: Some(sort_key),
-                        overlay: None,
-                    });
+                    world.add_triangle(vertices, material_index, Some(sort_key), None);
                 },
             );
         }
@@ -919,21 +773,24 @@ pub(crate) fn face_normal(a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
     (b - a).cross(c - a).normalize_or(Vec3::Y)
 }
 
-fn shadows(lights: &[Light], triangles: &[WTri], materials: &[Material], threads: usize) -> Result<Vec<LightShadow>> {
-    let casters: Vec<([Vec3; 3], Option<Vec4>)> = triangles
-        .iter()
-        .filter(|tri| tri.casts_shadow)
-        .map(|tri| (tri.vertices.map(|vertex| vertex.world), materials[tri.material as usize].clip_plane))
-        .collect();
-    if casters.is_empty() || !lights.iter().any(shadow::casts) {
+fn shadows(lights: &[Light], world: &World, materials: &[Material], threads: usize) -> Result<Vec<LightShadow>> {
+    let casting = world.parts.iter().any(|part| part.casts_shadow && !part.corners.is_empty());
+    if !casting || !lights.iter().any(shadow::casts) {
         return Ok(Vec::new());
     }
-    let catchers = triangles
-        .iter()
-        .filter(|tri| materials[tri.material as usize].shadow_catcher.is_some())
-        .flat_map(|tri| tri.vertices.map(|vertex| vertex.world));
     let (center, radius) =
-        shadow::scene_bounds(casters.iter().flat_map(|(verts, _)| verts.iter().copied()).chain(catchers));
+        world.sphere(threads, |part| part.casts_shadow || materials[part.material as usize].shadow_catcher.is_some());
+    let parts = world
+        .parts
+        .iter()
+        .filter(|part| part.casts_shadow)
+        .map(|part| CasterPart {
+            corners: part.corners.clone(),
+            bounds: part.bounds,
+            clip_plane: materials[part.material as usize].clip_plane,
+        })
+        .collect();
+    let casters = Casters { positions: &world.positions, corners: &world.corners, parts };
     Ok(shadow::plan(lights, center, radius)?
         .into_iter()
         .map(|plan| LightShadow::rasterize(plan, &casters, threads))
@@ -945,76 +802,50 @@ struct Painted {
     samples: Vec<TileSamples>,
     depths: Vec<Vec<f32>>,
 }
+
+struct TileScratch {
+    depth: Vec<f32>,
+    color: Vec<[f32; 4]>,
+    list: Vec<(u64, u32, u32)>,
+}
+
 fn paint(
     drawing: &Drawing,
-    bins: &TileBins,
     size: (u32, u32),
-    tiles_x: u32,
     threads: usize,
     prior: Option<&[TileSamples]>,
     retain: bool,
     capture_depth: bool,
 ) -> Painted {
-    let tile_count = bins.len();
-    let workers = threads.clamp(1, tile_count);
-    let next = AtomicUsize::new(0);
     let samples = drawing.samples as usize;
-    let mut tiles: Vec<Vec<[f32; 4]>> = vec![Vec::new(); tile_count];
-    let mut kept: Vec<TileSamples> = Vec::new();
-    let mut depth_tiles: Vec<Vec<f32>> = if capture_depth { vec![Vec::new(); tile_count] } else { Vec::new() };
-    std::thread::scope(|scope| {
-        let handles: Vec<_> = (0..workers)
-            .map(|_| {
-                scope.spawn(|| {
-                    let cells = (TILE as usize * samples).pow(2);
-                    let mut depth = vec![f32::INFINITY; cells];
-                    let mut color = vec![[0.0f32; 4]; cells];
-                    let mut done = Vec::new();
-                    let mut retained = Vec::new();
-                    loop {
-                        let index = next.fetch_add(1, Ordering::Relaxed);
-                        if index >= tile_count {
-                            break;
-                        }
-                        let tile = tile_rect(index, tiles_x, size);
-                        raster::draw_tile(
-                            drawing,
-                            tile,
-                            bins.get(index),
-                            &mut depth,
-                            &mut color,
-                            prior.map(|prior| &prior[index]),
-                        );
-                        let tile_depth =
-                            if capture_depth { resolve_tile_depth(tile, &depth, samples) } else { Vec::new() };
-                        done.push((index, resolve_tile(tile, &color, samples), tile_depth));
-                        if retain {
-                            let count = (tile.width as usize * samples) * (tile.height as usize * samples);
-                            retained.push((
-                                index,
-                                TileSamples { depth: depth[..count].to_vec(), color: color[..count].to_vec() },
-                            ));
-                        }
-                    }
-                    (done, retained)
-                })
-            })
-            .collect();
-        for handle in handles {
-            let (done, retained) = handle.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic));
-            for (index, pixels, tile_depth) in done {
-                tiles[index] = pixels;
-                if capture_depth {
-                    depth_tiles[index] = tile_depth;
-                }
-            }
-            for (index, samples) in retained {
-                kept.resize(kept.len().max(index + 1), TileSamples::default());
-                kept[index] = samples;
-            }
+    let cells = (TILE as usize * samples).pow(2);
+    let scratch = || TileScratch { depth: vec![0.0; cells], color: vec![[0.0; 4]; cells], list: Vec::new() };
+    let tiles = parallel::map_with(drawing.screen.tiles(), threads, scratch, |scratch, index| {
+        let TileScratch { depth, color, list } = scratch;
+        let tile = tile_rect(index, size.0.div_ceil(TILE), size);
+        drawing.screen.gather(index, drawing.pass, list);
+        if list.is_empty() && prior.is_none() && !retain {
+            let pixels = tile.width as usize * tile.height as usize;
+            let depths = if capture_depth { vec![1.0; pixels] } else { Vec::new() };
+            return (vec![[0.0; 4]; pixels], TileSamples::default(), depths);
         }
+        raster::draw_tile(drawing, tile, list, depth, color, prior.map(|prior| &prior[index]));
+        let count = (tile.width as usize * samples) * (tile.height as usize * samples);
+        let kept = if retain {
+            TileSamples { depth: depth[..count].to_vec(), color: color[..count].to_vec() }
+        } else {
+            TileSamples::default()
+        };
+        let resolved_depth = if capture_depth { resolve_tile_depth(tile, depth, samples) } else { Vec::new() };
+        (resolve_tile(tile, color, samples), kept, resolved_depth)
     });
-    Painted { pixels: tiles, samples: kept, depths: depth_tiles }
+    let mut painted = Painted { pixels: Vec::new(), samples: Vec::new(), depths: Vec::new() };
+    for (pixels, kept, depths) in tiles {
+        painted.pixels.push(pixels);
+        painted.samples.push(kept);
+        painted.depths.push(depths);
+    }
+    painted
 }
 
 fn tile_rect(index: usize, tiles_x: u32, size: (u32, u32)) -> Tile {
@@ -1029,18 +860,15 @@ fn resolve_tile(tile: Tile, color: &[[f32; 4]], samples: usize) -> Vec<[f32; 4]>
     let stride = tile.width as usize * samples;
     let weight = 1.0 / (samples * samples) as f32;
     let mut pixels = Vec::with_capacity((tile.width * tile.height) as usize);
-    for py in 0..tile.height as usize {
+    for rows in color.chunks_exact(stride * samples).take(tile.height as usize) {
         for px in 0..tile.width as usize {
-            let mut sum = [0.0f32; 4];
-            for sy in 0..samples {
-                for sx in 0..samples {
-                    let value = color[(py * samples + sy) * stride + px * samples + sx];
-                    for channel in 0..4 {
-                        sum[channel] += value[channel];
-                    }
+            let mut sum = Vec4::ZERO;
+            for row in rows.chunks_exact(stride) {
+                for value in &row[px * samples..(px + 1) * samples] {
+                    sum += Vec4::from_array(*value);
                 }
             }
-            pixels.push(if sum[3] <= 0.0 { [0.0; 4] } else { sum.map(|channel| channel * weight) });
+            pixels.push(if sum.w <= 0.0 { [0.0; 4] } else { (sum * weight).to_array() });
         }
     }
     pixels
@@ -1251,6 +1079,7 @@ fn finish(radiance: &[[f32; 4]], size: (u32, u32), look: Look, bloom: Option<Blo
     let rows = height.div_ceil(threads.clamp(1, height));
     let glow_ref = glow.as_ref();
     let look_ref = &look;
+    let plain = glow.is_none() && look.sky.is_none();
     std::thread::scope(|scope| {
         for (band, chunk) in rgba.chunks_mut(rows * width * 4).enumerate() {
             scope.spawn(move || {
@@ -1258,9 +1087,14 @@ fn finish(radiance: &[[f32; 4]], size: (u32, u32), look: Look, bloom: Option<Blo
                 for (row_offset, dst_row) in chunk.chunks_exact_mut(width * 4).enumerate() {
                     let y = start_y + row_offset;
                     let row_start = y * width;
+                    let mut last = ([f32::NAN; 4], [0u8; 4]);
                     for (x, out) in dst_row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                         let index = row_start + x;
                         let pixel = radiance[index];
+                        if plain && pixel == last.0 {
+                            *out = last.1;
+                            continue;
+                        }
                         let mut rgb = Vec3::new(pixel[0], pixel[1], pixel[2]) * look_ref.exposure;
                         let mut alpha = pixel[3];
                         if let Some((glow_buf, intensity)) = glow_ref {
@@ -1272,7 +1106,8 @@ fn finish(radiance: &[[f32; 4]], size: (u32, u32), look: Look, bloom: Option<Blo
                             .sky
                             .as_ref()
                             .map(|sky| if alpha < 1.0 { sky.radiance(x as u32, y as u32, size) } else { Vec3::ZERO });
-                        out.copy_from_slice(&encode_pixel(rgb, alpha, look_ref, sky));
+                        *out = encode_pixel(rgb, alpha, look_ref, sky);
+                        last = (pixel, *out);
                     }
                 }
             });

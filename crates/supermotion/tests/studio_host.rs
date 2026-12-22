@@ -141,6 +141,11 @@ impl Drop for Host {
     }
 }
 
+type Env = &'static [(&'static str, &'static str)];
+
+const WITH_AND_WITHOUT_FFMPEG: &[Env] =
+    if cfg!(target_os = "macos") { &[&[], &[("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")]] } else { &[&[]] };
+
 fn project(source: &str) -> (tempfile::TempDir, PathBuf) {
     let dir = tempfile::tempdir().expect("a temp dir");
     let root = dir.path().canonicalize().expect("a real path").join("app");
@@ -312,103 +317,117 @@ fn a_link_that_leaves_the_project_is_not_followed() {
 
 #[test]
 fn media_is_listed_probed_and_shown() {
-    let (_dir, root) = project(MOVING);
-    std::fs::create_dir_all(root.join("assets")).unwrap();
-    std::fs::create_dir_all(root.join("node_modules/x")).unwrap();
-    colour_clip(&root.join("assets/clip.mp4"));
-    ffmpeg(
-        &["-f", "lavfi", "-i", "color=c=red@0.5:size=400x200,format=rgba", "-frames:v", "1"],
-        &root.join("logo.png"),
-    );
-    std::fs::copy(root.join("logo.png"), root.join("node_modules/x/hidden.png")).unwrap();
-    std::fs::write(root.join("words.srt"), "1\n00:00:01,000 --> 00:00:02,000\nHi\n").unwrap();
-    let mut host = Host::start(&root);
+    for env in WITH_AND_WITHOUT_FFMPEG {
+        let (_dir, root) = project(MOVING);
+        std::fs::create_dir_all(root.join("assets")).unwrap();
+        std::fs::create_dir_all(root.join("node_modules/x")).unwrap();
+        colour_clip(&root.join("assets/clip.mp4"));
+        ffmpeg(
+            &["-f", "lavfi", "-i", "color=c=red@0.5:size=400x200,format=rgba", "-frames:v", "1"],
+            &root.join("logo.png"),
+        );
+        std::fs::copy(root.join("logo.png"), root.join("node_modules/x/hidden.png")).unwrap();
+        std::fs::write(root.join("words.srt"), "1\n00:00:01,000 --> 00:00:02,000\nHi\n").unwrap();
+        let mut host = Host::start_with(&root, &[], env);
 
-    let files = host.ask("listMedia", json!({}))["files"].take();
-    let listed: Vec<(&str, &str)> = files
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|file| (file["path"].as_str().unwrap(), file["kind"].as_str().unwrap()))
-        .collect();
-    assert_eq!(listed, [("assets/clip.mp4", "video"), ("logo.png", "image"), ("words.srt", "captions")]);
-    assert!(files[0]["bytes"].as_u64().unwrap() > 1000 && files[0]["modified"].as_u64().unwrap() > 1_600_000_000_000);
+        let files = host.ask("listMedia", json!({}))["files"].take();
+        let listed: Vec<(&str, &str)> = files
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|file| (file["path"].as_str().unwrap(), file["kind"].as_str().unwrap()))
+            .collect();
+        assert_eq!(listed, [("assets/clip.mp4", "video"), ("logo.png", "image"), ("words.srt", "captions")]);
+        assert!(
+            files[0]["bytes"].as_u64().unwrap() > 1000 && files[0]["modified"].as_u64().unwrap() > 1_600_000_000_000
+        );
 
-    let clip = host.ask("probe", json!({ "path": "assets/clip.mp4" }));
-    assert_eq!((&clip["width"], &clip["height"], &clip["fps"]), (&json!(160), &json!(90), &json!(30.0)));
-    assert_eq!((&clip["hasAudio"], &clip["hasAlpha"]), (&json!(true), &json!(false)));
-    assert!((clip["seconds"].as_f64().unwrap() - 12.0).abs() < 0.1, "{clip}");
-    let logo = host.ask("probe", json!({ "path": "logo.png" }));
-    assert_eq!(logo, json!({ "kind": "image", "width": 400, "height": 200, "hasAlpha": true }));
+        let clip = host.ask("probe", json!({ "path": "assets/clip.mp4" }));
+        assert_eq!((&clip["width"], &clip["height"], &clip["fps"]), (&json!(160), &json!(90), &json!(30.0)));
+        assert_eq!((&clip["hasAudio"], &clip["hasAlpha"]), (&json!(true), &json!(false)));
+        assert!((clip["seconds"].as_f64().unwrap() - 12.0).abs() < 0.1, "{clip}");
+        let logo = host.ask("probe", json!({ "path": "logo.png" }));
+        assert_eq!(logo, json!({ "kind": "image", "width": 400, "height": 200, "hasAlpha": true }));
 
-    let thumbnail = host.ask("thumbnail", json!({ "path": "logo.png", "size": 100 }));
-    let picture = Picture::read(&root.join(thumbnail["image"].as_str().unwrap()));
-    assert_eq!((picture.width, picture.height), (100, 50));
-    let [r, g, _, a] = picture.at(50, 25);
-    assert!(r > 200 && g < 60 && (120..136).contains(&a), "{:?}", picture.at(50, 25));
-    let poster = host.ask("thumbnail", json!({ "path": "assets/clip.mp4", "size": 80 }));
-    let picture = Picture::read(&root.join(poster["image"].as_str().unwrap()));
-    assert_eq!((picture.width, picture.height, picture.colour(40, 20)), (80, 45, "red"));
+        let thumbnail = host.ask("thumbnail", json!({ "path": "logo.png", "size": 100 }));
+        let picture = Picture::read(&root.join(thumbnail["image"].as_str().unwrap()));
+        assert_eq!((picture.width, picture.height), (100, 50));
+        let [r, g, _, a] = picture.at(50, 25);
+        assert!(r > 200 && g < 60 && (120..136).contains(&a), "{:?}", picture.at(50, 25));
+        let poster = host.ask("thumbnail", json!({ "path": "assets/clip.mp4", "size": 80 }));
+        let picture = Picture::read(&root.join(poster["image"].as_str().unwrap()));
+        assert_eq!((picture.width, picture.height, picture.colour(40, 20)), (80, 45, "red"));
 
-    let captions = host.ask("captions", json!({ "path": "words.srt", "fps": 30 }));
-    assert_eq!(captions["cues"], json!([{ "from": 30, "to": 60, "text": "Hi" }]));
+        let captions = host.ask("captions", json!({ "path": "words.srt", "fps": 30 }));
+        assert_eq!(captions["cues"], json!([{ "from": 30, "to": 60, "text": "Hi" }]));
+    }
 }
 
 #[test]
 fn a_filmstrip_shows_each_moment_and_wraps_into_rows() {
-    let (_dir, root) = project(MOVING);
-    colour_clip(&root.join("clip.mp4"));
-    let mut host = Host::start(&root);
-    let colours = |sheet: &Value, count: usize| -> Vec<&'static str> {
-        let picture = Picture::read(&root.join(sheet["image"].as_str().unwrap()));
-        let side = |name: &str| sheet[name].as_u64().unwrap() as usize;
-        let (columns, width, height) = (side("columns"), side("width"), side("height"));
-        assert_eq!(picture.width, columns * width);
-        assert_eq!(picture.height, count.div_ceil(columns) * height);
-        (0..count)
-            .map(|tile| picture.colour(tile % columns * width + width / 2, tile / columns * height + height / 2))
-            .collect()
-    };
-    let strip = |from: f64, to: f64, count: u32| json!({ "path": "clip.mp4", "from": from, "to": to, "count": count, "height": 45 });
+    for env in WITH_AND_WITHOUT_FFMPEG {
+        let (_dir, root) = project(MOVING);
+        colour_clip(&root.join("clip.mp4"));
+        let mut host = Host::start_with(&root, &[], env);
+        assert_eq!(host.ask("hello", json!({}))["ffmpeg"], json!(env.is_empty()));
+        let colours = |sheet: &Value, count: usize| -> Vec<&'static str> {
+            let picture = Picture::read(&root.join(sheet["image"].as_str().unwrap()));
+            let side = |name: &str| sheet[name].as_u64().unwrap() as usize;
+            let (columns, width, height) = (side("columns"), side("width"), side("height"));
+            assert_eq!(picture.width, columns * width);
+            assert_eq!(picture.height, count.div_ceil(columns) * height);
+            (0..count)
+                .map(|tile| picture.colour(tile % columns * width + width / 2, tile / columns * height + height / 2))
+                .collect()
+        };
+        let strip = |from: f64, to: f64, count: u32| json!({ "path": "clip.mp4", "from": from, "to": to, "count": count, "height": 45 });
 
-    let sought = host.ask("filmstrip", strip(0.0, 12.0, 6));
-    assert_eq!((&sought["width"], &sought["height"], &sought["columns"]), (&json!(80), &json!(45), &json!(6)));
-    assert_eq!(colours(&sought, 6), ["red", "red", "lime", "lime", "blue", "blue"]);
-    assert!(!host.progress.is_empty(), "a strip of several seeks reports how far it is");
+        let sought = host.ask("filmstrip", strip(0.0, 12.0, 6));
+        assert_eq!((&sought["width"], &sought["height"], &sought["columns"]), (&json!(80), &json!(45), &json!(6)));
+        assert_eq!(colours(&sought, 6), ["red", "red", "lime", "lime", "blue", "blue"]);
+        assert!(!host.progress.is_empty(), "a strip of several seeks reports how far it is");
 
-    let near = host.ask("filmstrip", strip(3.6, 4.4, 8));
-    assert_eq!(colours(&near, 8), ["red", "red", "red", "red", "lime", "lime", "lime", "lime"]);
+        let near = host.ask("filmstrip", strip(3.6, 4.4, 8));
+        assert_eq!(colours(&near, 8), ["red", "red", "red", "red", "lime", "lime", "lime", "lime"]);
 
-    let long = host.ask("filmstrip", strip(0.0, 12.0, 120));
-    assert_eq!(long["columns"], 102);
-    let long = colours(&long, 120);
-    assert_eq!((long[0], long[39], long[40], long[119]), ("red", "red", "lime", "blue"));
+        let long = host.ask("filmstrip", strip(0.0, 12.0, 120));
+        assert_eq!(long["columns"], 102);
+        let long = colours(&long, 120);
+        assert_eq!((long[0], long[39], long[40], long[119]), ("red", "red", "lime", "blue"));
 
-    let past = host.ask("filmstrip", strip(11.0, 15.0, 4));
-    assert_eq!(colours(&past, 4), ["blue"; 4], "a tile past the end holds the last picture");
-    assert_eq!(host.ask("filmstrip", strip(0.0, 12.0, 6)), sought);
+        let past = host.ask("filmstrip", strip(11.0, 15.0, 4));
+        assert_eq!(colours(&past, 4), ["blue"; 4], "a tile past the end holds the last picture");
+        assert_eq!(host.ask("filmstrip", strip(0.0, 12.0, 6)), sought);
+    }
 }
 
 #[test]
 fn a_waveform_is_loud_where_the_sound_is() {
-    let (_dir, root) = project(MOVING);
-    colour_clip(&root.join("clip.mp4"));
-    ffmpeg(&["-i", root.join("clip.mp4").to_str().unwrap(), "-vn", "-c:a", "pcm_s24le"], &root.join("sound.wav"));
-    ffmpeg(&["-i", root.join("clip.mp4").to_str().unwrap(), "-an", "-c:v", "copy"], &root.join("mute.mp4"));
-    let mut host = Host::start(&root);
-    for path in ["clip.mp4", "sound.wav"] {
-        let ask =
-            |from: f64, to: f64, buckets: u32| json!({ "path": path, "from": from, "to": to, "buckets": buckets });
-        let peaks: Vec<f64> = serde_json::from_value(host.ask("waveform", ask(0.0, 12.0, 12))["peaks"].take()).unwrap();
-        for (second, peak) in peaks.iter().enumerate() {
-            let expected = if second == 6 { 0.4..0.65 } else { 0.0..0.12 };
-            assert!(expected.contains(peak), "{path}: second {second} is {peak}");
+    for env in WITH_AND_WITHOUT_FFMPEG {
+        let (_dir, root) = project(MOVING);
+        colour_clip(&root.join("clip.mp4"));
+        ffmpeg(&["-i", root.join("clip.mp4").to_str().unwrap(), "-vn", "-c:a", "pcm_s24le"], &root.join("sound.wav"));
+        ffmpeg(&["-i", root.join("clip.mp4").to_str().unwrap(), "-an", "-c:v", "copy"], &root.join("mute.mp4"));
+        let mut host = Host::start_with(&root, &[], env);
+        for path in ["clip.mp4", "sound.wav"] {
+            let ask =
+                |from: f64, to: f64, buckets: u32| json!({ "path": path, "from": from, "to": to, "buckets": buckets });
+            let peaks: Vec<f64> =
+                serde_json::from_value(host.ask("waveform", ask(0.0, 12.0, 12))["peaks"].take()).unwrap();
+            for (second, peak) in peaks.iter().enumerate() {
+                let expected = if second == 6 { 0.4..0.65 } else { 0.0..0.12 };
+                assert!(expected.contains(peak), "{path}: second {second} is {peak}");
+            }
+            let zoomed: Vec<f64> =
+                serde_json::from_value(host.ask("waveform", ask(5.5, 6.5, 10))["peaks"].take()).unwrap();
+            assert!(
+                zoomed[..4].iter().all(|peak| *peak < 0.1) && zoomed[6..].iter().all(|peak| *peak > 0.4),
+                "{zoomed:?}"
+            );
         }
-        let zoomed: Vec<f64> = serde_json::from_value(host.ask("waveform", ask(5.5, 6.5, 10))["peaks"].take()).unwrap();
-        assert!(zoomed[..4].iter().all(|peak| *peak < 0.1) && zoomed[6..].iter().all(|peak| *peak > 0.4), "{zoomed:?}");
+        let mute = host.refusal("waveform", json!({ "path": "mute.mp4", "from": 0, "to": 1, "buckets": 4 }));
+        assert_eq!(mute["code"], "ERR_HOST_NO_SOUND");
     }
-    let mute = host.refusal("waveform", json!({ "path": "mute.mp4", "from": 0, "to": 1, "buckets": 4 }));
-    assert_eq!(mute["code"], "ERR_HOST_NO_SOUND");
 }
 
 #[test]
@@ -425,14 +444,71 @@ fn without_ffmpeg_images_wave_files_and_frames_still_work() {
     host.ask("frame", frame(3, Value::Null));
     assert_eq!(host.ask("probe", json!({ "path": "sound.wav" }))["seconds"], 12.0);
     host.ask("waveform", json!({ "path": "sound.wav", "from": 0, "to": 12, "buckets": 12 }));
-    for (method, params) in [
-        ("probe", json!({ "path": "clip.mp4" })),
-        ("thumbnail", json!({ "path": "clip.mp4", "size": 32 })),
-        ("waveform", json!({ "path": "clip.mp4", "from": 0, "to": 12, "buckets": 12 })),
-    ] {
+    for (method, params) in
+        [("probe", json!({ "path": "clip.mp4" })), ("thumbnail", json!({ "path": "clip.mp4", "size": 32 }))]
+    {
         let error = host.refusal(method, params);
         assert_eq!(error["code"], "ERR_HOST_NO_FFMPEG", "{method}");
         assert!(error["message"].as_str().unwrap().contains("ff"), "{error}");
+    }
+}
+
+#[test]
+fn sound_is_probed_and_drawn_without_ffmpeg() {
+    let (_dir, root) = project(MOVING);
+    colour_clip(&root.join("clip.mp4"));
+    let clip = root.join("clip.mp4");
+    for (name, codec) in [("a.mp3", "libmp3lame"), ("a.m4a", "aac"), ("a.flac", "flac"), ("a.ogg", "libvorbis")] {
+        ffmpeg(&["-i", clip.to_str().unwrap(), "-vn", "-c:a", codec], &root.join(name));
+    }
+    let missing = root.join("no-such-tool");
+    let missing = missing.to_str().unwrap();
+    let mut host = Host::start_with(&root, &[], &[("FFMPEG", missing), ("FFPROBE", missing)]);
+    for path in ["a.mp3", "a.m4a", "a.flac", "a.ogg"] {
+        let shape = host.ask("probe", json!({ "path": path }));
+        assert_eq!((&shape["kind"], &shape["hasAudio"]), (&json!("audio"), &json!(true)), "{path}");
+        assert!((shape["seconds"].as_f64().unwrap() - 12.0).abs() < 0.1, "{path}: {shape}");
+    }
+    for path in ["a.mp3", "a.m4a", "a.flac", "a.ogg", "clip.mp4"] {
+        let answer = host.ask("waveform", json!({ "path": path, "from": 0, "to": 12, "buckets": 12 }));
+        let peaks: Vec<f64> = serde_json::from_value(answer["peaks"].clone()).unwrap();
+        for (second, peak) in peaks.iter().enumerate() {
+            let expected = if second == 6 { 0.4..0.65 } else { 0.0..0.12 };
+            assert!(expected.contains(peak), "{path}: second {second} is {peak}");
+        }
+    }
+}
+
+#[test]
+fn an_hdr_clip_looks_the_same_in_a_thumbnail_a_filmstrip_and_the_render() {
+    let scene = r##"import { mount } from "nsh";
+import { Composition, Video } from "supermotion";
+
+const Scene = () => <Video muted src="./hdr.mp4" style={{ width: 320, height: 180 }} />;
+
+mount(() => <Composition id="main" component={Scene} width={320} height={180} fps={30} durationInFrames={30} />);
+"##;
+    for env in WITH_AND_WITHOUT_FFMPEG {
+        let (_dir, root) = project(scene);
+        ffmpeg(
+            &["-f", "lavfi", "-i", "color=c=0x9a7060:size=640x360:rate=30:duration=2", "-c:v", "libx265"]
+                .into_iter()
+                .chain(["-x265-params", "log-level=none", "-pix_fmt", "yuv420p10le", "-tag:v", "hvc1"])
+                .chain(["-vf", "scale=out_color_matrix=bt2020nc:out_range=tv,setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc"])
+                .collect::<Vec<_>>(),
+            &root.join("hdr.mp4"),
+        );
+        let rendered: [u8; 4] = still(&root, 10, "1", &[])[(90 * 320 + 160) * 4..][..4].try_into().unwrap();
+        let mut host = Host::start_with(&root, &[], env);
+        let poster = host.ask("thumbnail", json!({ "path": "hdr.mp4", "size": 160 }));
+        let strip = |to: f64| json!({ "path": "hdr.mp4", "from": 0, "to": to, "count": 2, "height": 90 });
+        for image in [poster, host.ask("filmstrip", strip(0.4)), host.ask("filmstrip", strip(2.0))] {
+            let shown = Picture::read(&root.join(image["image"].as_str().unwrap())).at(80, 45);
+            assert!(
+                shown.iter().zip(rendered).all(|(a, b)| a.abs_diff(b) <= 3),
+                "{env:?}: {shown:?}, not {rendered:?}"
+            );
+        }
     }
 }
 

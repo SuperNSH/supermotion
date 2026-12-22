@@ -1,5 +1,6 @@
 #[cfg(target_os = "macos")]
 mod apple;
+mod biquad;
 mod decode;
 mod duck;
 mod encoder;
@@ -8,17 +9,19 @@ mod ffmpeg;
 mod frame;
 #[cfg(any(target_os = "linux", test))]
 mod gstreamer;
+mod loudness;
 mod master;
-#[cfg(any(target_os = "linux", target_os = "windows", test))]
 mod mix;
-#[cfg(any(target_os = "linux", target_os = "windows", test))]
 mod mp4;
 mod pcm;
+mod picture;
+mod planes;
 mod probe;
+mod sound;
 mod still;
-#[cfg(any(target_os = "linux", target_os = "windows", test))]
 mod stretch;
 mod time;
+mod tone;
 mod util;
 #[cfg(target_os = "windows")]
 mod windows;
@@ -28,8 +31,8 @@ mod yuv;
 #[cfg(target_os = "macos")]
 pub use apple::{AppleCancel, AppleEncoder, ApplePixelBuffer, ApplePixelPool};
 pub use decode::{
-    AudioShape, DecoderKill, Decoders, HARD_DECODER_CAP, MediaShape, Picture, SourceInfo, VideoShape, VideoSource,
-    probe_shape, probe_source, read_ffmpeg,
+    AudioShape, DecoderKill, Decoders, HARD_DECODER_CAP, MediaShape, ScaledPictures, SourceInfo, VideoShape,
+    VideoSource, probe_shape, probe_source, read_ffmpeg,
 };
 pub use duck::{ActiveClip, Duck, LoopCurve, active_clips, source_seconds};
 pub use encoder::{Backend, Encoder, EncoderCancel, check_backend};
@@ -43,9 +46,14 @@ pub use frame::{BufferPool, Frame, FrameLayout};
 #[cfg(target_os = "linux")]
 pub use gstreamer::GStreamerEncoder;
 pub use pcm::{MAX_DECODE_SECONDS, Pcm, decode_mono};
+pub use picture::{Picture, View};
 pub use probe::{MediaInfo, ProbeInfo, ffprobe_binary, media_info, probe};
-pub use still::{ImageSequence, crop, encode_jpeg, encode_png, flatten_over_black, write_jpeg, write_png};
+pub use sound::SoundReader;
+pub use still::{
+    ImageSequence, convert_still, crop, encode_jpeg, encode_png, flatten_over_black, write_jpeg, write_png,
+};
 pub use time::{Fps, FrameSize};
+pub use tone::ToneMapping;
 #[cfg(target_os = "windows")]
 pub use windows::WindowsEncoder;
 pub use writer::{FrameSender, OrderedWriter, WRITER_STOPPED};

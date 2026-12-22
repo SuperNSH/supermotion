@@ -8,6 +8,7 @@ use crate::env_map::EnvMap;
 use crate::error::{Error, Result};
 use crate::icc::to_srgb;
 use crate::lut::Lut3D;
+use crate::surface_maps::{SurfaceMap, SurfaceMaps};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[non_exhaustive]
@@ -193,7 +194,6 @@ pub struct Mesh {
     pub positions: Vec<Vec3>,
     pub normals: Vec<Vec3>,
     pub uvs: Vec<Vec2>,
-    /// The second UV set, read by the maps whose [`Texture::uv_set`] is 1.
     pub uvs1: Vec<Vec2>,
     pub colors: Vec<Vec4>,
     pub indices: Vec<u32>,
@@ -584,7 +584,6 @@ pub struct Texture {
     pub offset: Vec2,
     pub rotation: f32,
     pub linear: bool,
-    /// Which of the mesh's UV sets the map reads, 0 or 1; a base colour map always reads set 0.
     pub uv_set: u8,
     pub(crate) raw_rgba8: Option<Vec<u8>>,
     unconverted_rgba8: Option<Vec<u8>>,
@@ -774,6 +773,9 @@ impl Texture {
     }
 }
 
+const KTX2_MAGIC: [u8; 12] = [0xAB, b'K', b'T', b'X', b' ', b'2', b'0', 0xBB, b'\r', b'\n', 0x1A, b'\n'];
+const MAX_KTX2_SIDE: u32 = 8192;
+
 pub(crate) struct Decoded {
     pub(crate) width: u32,
     pub(crate) height: u32,
@@ -785,8 +787,11 @@ pub(crate) fn decode_encoded(bytes: &[u8], what: &str) -> Result<Decoded> {
     if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
         return decode_webp(bytes, what);
     }
+    if bytes.starts_with(&KTX2_MAGIC) {
+        return decode_ktx2(bytes, what);
+    }
     let decoded = image::load_from_memory(bytes)
-        .map_err(|error| Error::new(format!("{what} is not a readable PNG, JPEG or WebP: {error}")))?;
+        .map_err(|error| Error::new(format!("{what} is not a readable PNG, JPEG, WebP or KTX2: {error}")))?;
     let rgba = decoded.to_rgba8();
     let icc = ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
@@ -816,6 +821,22 @@ fn decode_webp(bytes: &[u8], what: &str) -> Result<Decoded> {
     Ok(Decoded { width, height, rgba, icc })
 }
 
+fn decode_ktx2(bytes: &[u8], what: &str) -> Result<Decoded> {
+    use basisu::{DecodeFlags, SourceFormat, TargetFormat, Transcoder};
+    let unreadable =
+        |error: basisu::Error| Error::new(format!("{what} is not a readable Basis Universal KTX2: {error:?}"));
+    let texture = Transcoder::new(bytes).map_err(unreadable)?;
+    if !matches!(texture.source_format(), SourceFormat::Etc1s | SourceFormat::UastcLdr) {
+        return Err(Error::new(format!("{what} is a KTX2 that is neither ETC1S nor UASTC")));
+    }
+    let (width, height) = texture.base_dimensions();
+    if width == 0 || height == 0 || width > MAX_KTX2_SIDE || height > MAX_KTX2_SIDE {
+        return Err(Error::new(format!("{what} is a KTX2 of {width}x{height} pixels, past the {MAX_KTX2_SIDE} limit")));
+    }
+    let rgba = texture.transcode(0, TargetFormat::Rgba32, DecodeFlags::NONE).map_err(unreadable)?;
+    Ok(Decoded { width, height, rgba, icc: None })
+}
+
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct Material {
@@ -833,6 +854,14 @@ pub struct Material {
     pub iridescence: f32,
     pub iridescence_ior: f32,
     pub iridescence_thickness: f32,
+    pub iridescence_thickness_min: f32,
+    pub specular: f32,
+    pub specular_color: Vec3,
+    pub dispersion: f32,
+    pub clearcoat_normal_scale: f32,
+    pub smooth_clearcoat: bool,
+    pub uv_anisotropy: bool,
+    pub surface_maps: Option<Arc<SurfaceMaps>>,
     pub emissive: Vec3,
     pub wireframe: bool,
     pub flat_shading: bool,
@@ -879,6 +908,14 @@ impl Default for Material {
             iridescence: 0.0,
             iridescence_ior: 1.3,
             iridescence_thickness: 380.0,
+            iridescence_thickness_min: 100.0,
+            specular: 1.0,
+            specular_color: Vec3::ONE,
+            dispersion: 0.0,
+            clearcoat_normal_scale: 1.0,
+            smooth_clearcoat: false,
+            uv_anisotropy: false,
+            surface_maps: None,
             emissive: Vec3::ZERO,
             wireframe: false,
             flat_shading: false,
@@ -927,7 +964,6 @@ impl Material {
         }
     }
 
-    /// The dielectric's reflectance at normal incidence.
     pub(crate) fn f0(&self) -> f32 {
         // why: the formula rounds away from 0.04 at the default ior
         if self.ior == DEFAULT_IOR { 0.04 } else { ((self.ior - 1.0) / (self.ior + 1.0)).powi(2) }
@@ -943,6 +979,17 @@ impl Material {
             || self.normal_map.is_some()
             || self.roughness_map.is_some()
             || self.ao_map.is_some()
+            || self.surface_maps.is_some()
+    }
+
+    pub fn surface_map(&self, map: SurfaceMap) -> Option<&Arc<Texture>> {
+        self.surface_maps.as_ref()?.get(map)
+    }
+
+    pub fn set_surface_map(&mut self, map: SurfaceMap, texture: Option<Arc<Texture>>) {
+        let mut maps = self.surface_maps.as_deref().cloned().unwrap_or_default();
+        maps.set(map, texture);
+        self.surface_maps = (!maps.is_empty()).then(|| Arc::new(maps));
     }
 
     pub fn check(&self) -> Result<()> {
@@ -984,6 +1031,33 @@ impl Material {
                 "material iridescenceThickness must be from 0 to 1200, not {}",
                 self.iridescence_thickness
             )));
+        }
+        if !(0.0..=1200.0).contains(&self.iridescence_thickness_min) {
+            return Err(Error::new(format!(
+                "material iridescenceThicknessMin must be from 0 to 1200, not {}",
+                self.iridescence_thickness_min
+            )));
+        }
+        if !(0.0..=1.0).contains(&self.specular) {
+            return Err(Error::new(format!("material specular must be from 0 to 1, not {}", self.specular)));
+        }
+        if !self.specular_color.is_finite() || self.specular_color.min_element() < 0.0 {
+            return Err(Error::new("material specularColor must be finite and non-negative"));
+        }
+        if !(self.dispersion.is_finite() && self.dispersion >= 0.0) {
+            return Err(Error::new(format!(
+                "material dispersion must be a finite number 0 or above, not {}",
+                self.dispersion
+            )));
+        }
+        if !self.clearcoat_normal_scale.is_finite() {
+            return Err(Error::new(format!(
+                "material clearcoat normal scale must be finite, not {}",
+                self.clearcoat_normal_scale
+            )));
+        }
+        if let Some(maps) = &self.surface_maps {
+            maps.check()?;
         }
         for (slot, texture) in [
             ("material map", self.texture.as_deref()),

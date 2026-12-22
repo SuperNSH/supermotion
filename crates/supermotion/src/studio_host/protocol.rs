@@ -91,9 +91,10 @@ impl HostError {
 
 impl From<nsh_media::MediaError> for HostError {
     fn from(error: nsh_media::MediaError) -> Self {
-        use nsh_media::code::{FFMPEG_NOT_FOUND, FFPROBE_NOT_FOUND};
+        use nsh_media::code::{FFMPEG_NOT_FOUND, FFPROBE_NOT_FOUND, NATIVE};
         let code = match error.code() {
             FFMPEG_NOT_FOUND | FFPROBE_NOT_FOUND => NO_FFMPEG,
+            NATIVE if !nsh_media::ffmpeg_installed() => NO_FFMPEG,
             code => code,
         };
         Self::new(code, error.to_string())

@@ -90,3 +90,7 @@ debug = "line-tables-only"
 
 [profile.dev.package."*"]
 debug = false
+
+# why: decoding converts every pixel of a video in Rust, which is about 20 times slower unoptimized.
+[profile.dev.package.nsh-media]
+opt-level = 2

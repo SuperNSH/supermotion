@@ -15,7 +15,7 @@ use common::{
     audio_clip, audio_duration, can_run, encode, first_frame_rgba, first_frame_rgba_hevc_alpha, gradient,
     hevc_alpha_decode_gap, native_config, sine_wav, watchdog,
 };
-use nsh_media::{AudioInput, Codec, Encoder, Fps, Frame, FrameSize, MediaError, code, probe};
+use nsh_media::{Codec, Encoder, Fps, Frame, FrameSize, MediaError, code, probe};
 
 fn peak_db_from(path: &Path, from: f64) -> f64 {
     let output = Command::new(nsh_media::ffmpeg_binary())
@@ -219,25 +219,6 @@ fn a_looped_clip_is_audible_near_the_end_of_the_file() {
         assert!((audio - 3.0).abs() < 0.1, "audio duration {audio}");
         let peak = peak_db_from(&output, 2.5);
         assert!(peak > -40.0, "the loop is silent at 2.5 s, peak {peak} dB");
-    });
-}
-
-#[test]
-fn ogg_audio_is_refused_with_a_hint() {
-    watchdog(|| {
-        let dir = tempfile::tempdir().unwrap();
-        let ogg = dir.path().join("tone.ogg");
-        std::fs::write(&ogg, b"OggS").unwrap();
-        let size = FrameSize::new(320, 180);
-        let mut config = native_config(&dir.path().join("out.mp4"), size, Fps::new(30, 1), 30, Codec::H264);
-        config.audio = vec![AudioInput::new(&ogg)];
-        match Encoder::spawn(config) {
-            Ok(_) => panic!("an Ogg file was accepted"),
-            Err(error) => {
-                assert_eq!(error.code(), code::INVALID_CONFIG, "{error}");
-                assert!(error.to_string().contains("--encoder ffmpeg"), "{error}");
-            }
-        }
     });
 }
 

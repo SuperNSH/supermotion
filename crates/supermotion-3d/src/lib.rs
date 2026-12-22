@@ -4,19 +4,29 @@ mod env_map;
 mod error;
 mod extrude;
 mod geometry;
+mod gltf_buffers;
+mod gltf_material;
 mod gltf_model;
 #[cfg(feature = "gpu")]
 pub mod gpu;
 mod icc;
 mod json;
 mod lut;
+mod mesh_files;
+mod model;
+mod obj;
+mod parallel;
+mod ply;
 mod raster;
 mod refraction;
 mod render;
 mod scene;
 mod shade;
 mod shadow;
+mod stl;
+mod surface_maps;
 mod text3d;
+mod world;
 
 pub use cache::{MeshCache, MeshKey, contours_key};
 pub use env_map::EnvMap;
@@ -24,16 +34,19 @@ pub use error::{Error, Result};
 pub use extrude::{extrusion, extrusion_beveled};
 pub use geometry::{edges, lathe_mesh, polygon, primitive, ring, surface, tube};
 pub use gltf_model::{
-    ClipSelector, ModelAsset, ReadFile, external_files as gltf_external_files, load as load_gltf,
-    load_asset as load_gltf_asset, load_asset_with as load_gltf_asset_with, load_from_path as load_gltf_from_path,
+    ReadFile, external_files as gltf_external_files, load as load_gltf, load_asset as load_gltf_asset,
+    load_asset_with as load_gltf_asset_with, load_from_path as load_gltf_from_path,
     resolve_beside as resolve_gltf_file,
 };
 pub use json::{Assets, ModelPart, PartNames, SvgEmbed, parse_scene};
 pub use lut::Lut3D;
+pub use mesh_files::load_model_asset_with;
+pub use model::{ClipInfo, ClipLayer, ModelAsset, ModelInfo, Posing, Selector};
 pub use render::{Image, render, render_scenes};
 pub use scene::{
     AlphaMode, Blending, Bloom, Camera, Dof, Environment, Fog, Instance, Light, LightKind, MAX_SHADER_BYTES,
     MAX_SHADER_UNIFORMS, Material, Mesh, MotionBlur, Object, PostFx, Scene, ShaderMaterial, ShaderUniformKind, Ssao,
     Texture, TextureFilter, TextureWrap, ToneMapping, linear_to_srgb, srgb_color, srgb_to_linear,
 };
+pub use surface_maps::{SurfaceMap, SurfaceMaps};
 pub use text3d::{FontBook, Text3DOptions, TextAlign, text_contours, text_mesh};

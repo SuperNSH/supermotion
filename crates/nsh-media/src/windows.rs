@@ -106,7 +106,11 @@ impl WindowsEncoder {
                 config.codec
             )));
         }
-        let mixer = if config.audio.is_empty() { None } else { Some(Mixer::new(&config.audio, config.duration_s())?) };
+        let mixer = if config.audio.is_empty() {
+            None
+        } else {
+            Some(Mixer::open(&config.audio, config.duration_s(), config.loudness)?)
+        };
         if !encoder_installed(config.codec, config.hardware)? {
             return Err(MediaError::invalid_config(format!(
                 "no {} encoder is installed on this Windows; use --encoder ffmpeg",

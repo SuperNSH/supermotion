@@ -1009,3 +1009,35 @@ fn render_scenes_validates_accumulates_hdr_and_is_deterministic() -> Result<()> 
     );
     Ok(())
 }
+
+#[test]
+fn hidden_and_offscreen_meshes_change_nothing_and_every_thread_count_agrees() -> Result<()> {
+    let sphere = |at: Vec3| solid("sphere", &[0.6], Mat4::from_translation(at), Vec4::ONE);
+    let mut objects = vec![
+        solid("box", &[14.0, 14.0, 0.2], Mat4::from_rotation_y(0.2), RED)?,
+        solid("torusKnot", &[0.8, 0.3, 2.0, 3.0, 0.2], Mat4::from_translation(Vec3::Z * 2.0), GREEN)?,
+        solid("sphere", &[0.7], Mat4::from_translation(Vec3::new(1.2, 0.8, 3.0)), Vec4::new(0.0, 0.0, 1.0, 0.5))?,
+    ];
+    let scene_of = |objects: &[Object]| {
+        let mut scene = lit_scene(objects.to_vec());
+        scene.camera.position = Vec3::new(0.0, 0.0, 6.0);
+        scene.camera.target = Vec3::ZERO;
+        scene.antialias = 2;
+        scene
+    };
+    let bare = render(&scene_of(&objects), 160, 120, 1)?;
+    let count = |drawn: fn(&[u8; 4]) -> bool| bare.rgba.as_chunks::<4>().0.iter().filter(|pixel| drawn(pixel)).count();
+    assert!(count(|pixel| pixel[1] > 200 && pixel[0] < 40) > 1000, "the knot is in front of the wall");
+    assert!(count(|pixel| pixel[2] > 100) > 600, "the glass ball is in front of both");
+    for index in 0..40 {
+        let (column, row) = ((index % 8) as f32, (index / 8) as f32);
+        objects.push(sphere(Vec3::new(column - 3.5, row - 2.0, -3.5 - row))?);
+    }
+    objects.push(sphere(Vec3::X * 60.0)?);
+    objects.push(sphere(Vec3::Z * 9.0)?);
+    let crowded = scene_of(&objects);
+    for threads in [1, 3, 8] {
+        assert_eq!(render(&crowded, 160, 120, threads)?.rgba, bare.rgba, "{threads} threads");
+    }
+    Ok(())
+}

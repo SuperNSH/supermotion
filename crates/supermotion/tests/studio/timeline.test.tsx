@@ -1,5 +1,6 @@
 import { expect, open, test, type App } from "nsh/test";
 import { rulerLabels, rulerMinorTicks } from "../../../../tsx/native-studio-timeline.tsx";
+import { INK } from "../../../../tsx/native-studio-ui";
 const SCROLLBAR_ROOM = 8;
 
 async function timeline(): Promise<App> {
@@ -79,7 +80,7 @@ test("the ruler seeks on a press and on a drag, and the scrubber scrubs", async 
   expect(text(app, "id:timecode")).toBe("00:01.00 · f 30 / 60");
   const playhead = app.layout("id:playhead");
   expect(near(playhead!.x, ruler!.x + (ruler!.width - SCROLLBAR_ROOM) / 2)).toBe(true);
-  expect([playhead!.width, app.viewStyle("id:playhead")?.backgroundColor?.toLowerCase().startsWith("#4f8cff")]).toEqual([1, true]);
+  expect([playhead!.width, app.viewStyle("id:playhead")?.backgroundColor?.toLowerCase().startsWith(INK.blue)]).toEqual([1, true]);
   const head = app.layout("id:playhead-head")!;
   expect([head.width, head.height, near(head.x + 3.5, playhead!.x), head.y]).toEqual([7, 7, true, playhead!.y]);
   await app.press("label:Jump to end");
@@ -384,7 +385,7 @@ test("In and Out draw an amber range with end brackets along the ruler's bottom,
   await app.press("label:Set out point at the playhead");
   const range = app.layout("id:inout-range")!;
   expect([near(range.x, ruler.x + lane / 2), near(range.x + range.width, ruler.x + (lane * 40) / 60), range.height]).toEqual([true, true, 3]);
-  expect([app.viewStyle("id:inout-range")?.backgroundColor?.toLowerCase().startsWith("#f5b541"), range.y + range.height]).toEqual([true, ruler.y + ruler.height]);
+  expect([app.viewStyle("id:inout-range")?.backgroundColor?.toLowerCase().startsWith(INK.amber), range.y + range.height]).toEqual([true, ruler.y + ruler.height]);
   const start = app.layout("id:inout-start")!;
   const end = app.layout("id:inout-end")!;
   expect([start.width, start.height, end.width, end.height, near(start.x, range.x), near(end.x, range.x + range.width)]).toEqual([1, 8, 1, 8, true, true]);
@@ -398,7 +399,7 @@ test("a selected clip keeps its kind colour under a white ring and trim grips, a
   const app = await timeline();
   await app.press("label:Add text layer");
   const clip = app.viewStyle("id:clip-layer-1")!;
-  expect(clip.backgroundColor?.toLowerCase().startsWith("#f5b541"), "a selected clip keeps its kind colour").toBe(true);
+  expect(clip.backgroundColor?.toLowerCase().startsWith(INK.amber), "a selected clip keeps its kind colour").toBe(true);
   const box = app.layout("id:clip-layer-1")!;
   const ring = app.layout("id:clip-layer-1-ring")!;
   expect([near(ring.x, box.x + 1), near(ring.y, box.y + 1), ring.width, ring.height], "the ring fills the clip inside its 1 pt border").toEqual([true, true, box.width - 2, 22]);
@@ -420,7 +421,7 @@ test("a selected clip keeps its kind colour under a white ring and trim grips, a
 test("an image clip takes the browser Studio's image tint and names its file", async () => {
   const app = await timeline();
   await app.press("label:Load the superset sidecar");
-  expect([app.viewStyle("id:clip-image-1")?.backgroundColor?.toLowerCase(), app.viewStyle("id:clip-glass")?.backgroundColor?.toLowerCase(), app.viewStyle("id:clip-tag")?.backgroundColor?.toLowerCase()]).toEqual(["#4fcfb0ff", "#a78bfaff", "#34d399ff"]);
+  expect([app.viewStyle("id:clip-image-1")?.backgroundColor?.toLowerCase(), app.viewStyle("id:clip-glass")?.backgroundColor?.toLowerCase(), app.viewStyle("id:clip-tag")?.backgroundColor?.toLowerCase()]).toEqual(["#4fcfb0ff", `${INK.violet}ff`, `${INK.emerald}ff`]);
   expect([app.count("text:image: assets/logo.png"), app.layout("text:image: assets/logo.png") !== null, text(app, "id:harness-names")]).toEqual([1, true, "Logo,Glass,Note,Tag"]);
   await shot(app, "ui9-image-clip");
 });

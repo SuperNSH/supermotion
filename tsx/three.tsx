@@ -107,6 +107,10 @@ export type Material3D = {
   iridescence?: number;
   iridescenceIor?: number;
   iridescenceThickness?: number;
+  iridescenceThicknessMin?: number;
+  specular?: number;
+  specularColor?: ColorInput3D;
+  dispersion?: number;
   emissive?: ColorInput3D;
   opacity?: number;
   alphaMode?: AlphaMode3D;
@@ -122,6 +126,18 @@ export type Material3D = {
   roughnessMap?: TextureSource3D;
   metalRoughMap?: TextureSource3D;
   aoMap?: TextureSource3D;
+  clearcoatMap?: TextureSource3D;
+  clearcoatRoughnessMap?: TextureSource3D;
+  clearcoatNormalMap?: TextureSource3D;
+  sheenColorMap?: TextureSource3D;
+  sheenRoughnessMap?: TextureSource3D;
+  iridescenceMap?: TextureSource3D;
+  iridescenceThicknessMap?: TextureSource3D;
+  anisotropyMap?: TextureSource3D;
+  transmissionMap?: TextureSource3D;
+  thicknessMap?: TextureSource3D;
+  specularMap?: TextureSource3D;
+  specularColorMap?: TextureSource3D;
   emissiveIntensity?: number;
   shadowCatcher?: number;
   clipPlane?: [number, number, number, number] | null;
@@ -131,6 +147,32 @@ export type Material3D = {
 export type Instances3D = {
   matrices: number[][];
   colors?: ColorInput3D[];
+};
+
+export type AnimationLayer3D = {
+  clip: string | number;
+  time: number;
+  loop?: boolean;
+  weight?: number;
+  additive?: boolean;
+};
+
+type ModelPose3D = {
+  animation?: string | number;
+  animationTime?: number;
+  animationLoop?: boolean;
+  animations?: AnimationLayer3D[];
+  nodeOverrides?: Record<string, number[]>;
+};
+
+export type ModelCamera3D = ModelPose3D & {
+  src: string;
+  camera?: string | number;
+  near?: number;
+  far?: number;
+  position?: Vec3;
+  rotation?: Vec3;
+  scale?: number | Vec3;
 };
 
 export type LightDesc3D = {
@@ -155,7 +197,7 @@ export type LightDesc3D = {
   castShadow?: boolean;
 };
 
-export type ObjectDesc3D = ShadowFlags3D & {
+export type ObjectDesc3D = ShadowFlags3D & ModelPose3D & {
   kind:
     | "mesh"
     | "model"
@@ -177,11 +219,9 @@ export type ObjectDesc3D = ShadowFlags3D & {
   geometry?: Geometry;
   args?: number[];
   src?: string;
-  animation?: string | number;
-  animationTime?: number;
-  animationLoop?: boolean;
+  variant?: string | number;
+  lights?: boolean | number;
   materialOverrides?: Record<string, Material3D>;
-  nodeOverrides?: Record<string, number[]>;
   points?: Vec2[] | Vec3[];
   path?: Vec3[];
   contours?: Vec2[][];
@@ -232,7 +272,7 @@ export type ObjectDesc3D = ShadowFlags3D & {
 };
 
 export type Scene3DDesc = {
-  camera: Camera3D;
+  camera: Camera3D | ModelCamera3D;
   background?: ColorInput3D | "environment" | null;
   environment?: Environment3D;
   envIntensity?: number;
@@ -300,7 +340,7 @@ type Solid3D = ShadowFlags3D & Transform3D & { instances?: Instances3D; material
 type SceneValues = {
   width: number;
   height: number;
-  camera: Camera3D;
+  camera: Camera3D | ModelCamera3D;
   background?: ColorInput3D | "environment" | null;
   environment?: Environment3D;
   envIntensity?: number;
@@ -322,15 +362,13 @@ type SceneValues = {
 export type Scene3DProps = Reactive3D<SceneValues> & { children?: JSX.Element };
 
 export type MeshProps = Reactive3D<
-  Solid3D & {
+  Solid3D & ModelPose3D & {
     geometry?: Geometry;
     args?: number[];
     src?: string;
-    animation?: string | number;
-    animationTime?: number;
-    animationLoop?: boolean;
+    variant?: string | number;
+    lights?: boolean | number;
     materialOverrides?: Record<string, Material3D>;
-    nodeOverrides?: Record<string, number[]>;
     colors?: ColorInput3D[];
   }
 >;
@@ -538,7 +576,7 @@ function reactive<T>(build: () => T): () => T {
     }
   });
   return () => {
-    // A memo that follows the clock holds the whole frame's value, and a shutter sub-frame needs its own.
+    // why: an nsh memo that follows the clock holds the whole frame's value, and a shutter sub-frame needs its own.
     if (builtAt === sampledFrame) return build();
     const held = result();
     if ("error" in held) throw held.error;
@@ -724,31 +762,72 @@ function colorListJson(component: string, prop: string, list: ColorInput3D[] | n
   return list.map((item) => colorInputJson(component, item));
 }
 
-function animationJson(
-  component: string,
-  animation: string | number | undefined,
-  time: number | undefined,
-  loop: boolean | undefined,
-): string {
-  if (time === undefined) {
+function modelName(component: string, prop: string, kind: string, value: string | number): string | number {
+  if (typeof value === "string" || (typeof value === "number" && Number.isInteger(value) && value >= 0)) return value;
+  throw new Error(`${component}: ${prop} must be a ${kind} name or index, got ${JSON.stringify(value)}`);
+}
+
+function animationLayers(component: string, layers: AnimationLayer3D[]): Record<string, unknown>[] {
+  if (!Array.isArray(layers)) throw new Error(`${component}: animations must be a list of { clip, time } layers`);
+  return layers.map((layer) => {
+    const weight = finite(component, "animations weight", layer.weight ?? 1);
+    if (weight < 0) throw new Error(`${component}: animations weight must be 0 or above, got ${weight}`);
+    return {
+      clip: modelName(component, "animations clip", "clip", layer.clip),
+      time: finite(component, "animations time", layer.time),
+      loop: boolean(component, "animations loop", layer.loop ?? true),
+      weight,
+      additive: boolean(component, "animations additive", layer.additive ?? false),
+    };
+  });
+}
+
+function modelPose(component: string, pose: ModelPose3D): Record<string, unknown> {
+  const { animation, animationTime, animationLoop, animations } = pose;
+  const out: Record<string, unknown> = {};
+  if (pose.nodeOverrides !== undefined) out.nodeOverrides = nodeOverridesJson(component, pose.nodeOverrides);
+  if (animations !== undefined) {
+    if (animation !== undefined) throw new Error(`${component}: give animation or animations, not both`);
+    out.animations = animationLayers(component, animations);
+  }
+  if (animationTime === undefined) {
     if (animation !== undefined) throw new Error(`${component}: animation needs animationTime`);
-    return "";
+    return out;
   }
-  let clip = "null";
-  if (typeof animation === "string") {
-    clip = JSON.stringify(animation);
-  } else if (typeof animation === "number") {
-    if (!Number.isInteger(animation) || animation < 0) {
-      throw new Error(`${component}: animation must be a clip name or index, got ${animation}`);
-    }
-    clip = String(animation);
-  } else if (animation !== undefined) {
-    throw new Error(`${component}: animation must be a clip name or index, got ${JSON.stringify(animation)}`);
+  if (animation !== undefined) out.animation = modelName(component, "animation", "clip", animation);
+  out.animationTime = finite(component, "animationTime", animationTime);
+  if (animationLoop !== undefined) out.animationLoop = boolean(component, "animationLoop", animationLoop);
+  return out;
+}
+
+function modelLights(component: string, lights: boolean | number | undefined): boolean | number {
+  if (lights === undefined || typeof lights === "boolean") return lights ?? false;
+  const scale = finite(component, "lights", lights);
+  if (scale < 0) throw new Error(`${component}: lights must be true, false or a scale of 0 or above, got ${scale}`);
+  return scale;
+}
+
+function cameraJson(component: string, camera: Camera3D | ModelCamera3D): Record<string, unknown> {
+  if ("src" in camera) {
+    const out: Record<string, unknown> = { src: camera.src, ...modelPose(component, camera) };
+    if (camera.camera !== undefined) out.camera = modelName(component, "camera camera", "camera", camera.camera);
+    if (camera.near !== undefined) out.near = positive(component, "camera near", camera.near);
+    if (camera.far !== undefined) out.far = positive(component, "camera far", camera.far);
+    out.matrix = localMatrix(component, camera);
+    return out;
   }
-  if (loop !== undefined && typeof loop !== "boolean") {
-    throw new Error(`${component}: animationLoop must be true or false, got ${String(loop)}`);
+  const out: Record<string, unknown> = {
+    position: vec3(component, "camera position", camera.position),
+    target: vec3(component, "camera target", camera.target),
+    up: camera.up === undefined ? [0, 1, 0] : vec3(component, "camera up", camera.up),
+    fov: finite(component, "camera fov", camera.fov ?? 45),
+  };
+  if (camera.orthoHeight !== undefined) {
+    out.orthoHeight = positive(component, "camera orthoHeight", camera.orthoHeight);
   }
-  return `,"animation":${clip},"animationTime":${finite(component, "animationTime", time)}${loop === undefined ? "" : `,"animationLoop":${loop}`}`;
+  out.near = finite(component, "camera near", camera.near ?? 0.1);
+  out.far = finite(component, "camera far", camera.far ?? 100);
+  return out;
 }
 
 const TEXTURE_WRAPS: readonly TextureWrap3D[] = ["repeat", "clamp", "mirror"];
@@ -916,18 +995,7 @@ function normalizeSceneDesc(desc: Scene3DDesc): Record<string, unknown> {
   if (antialias !== 1 && antialias !== 2 && antialias !== 4) {
     throw new Error(`${component}: antialias must be 1, 2 or 4, got ${antialias}`);
   }
-  const cam = desc.camera;
-  const camera: Record<string, unknown> = {
-    position: vec3(component, "camera position", cam.position),
-    target: vec3(component, "camera target", cam.target),
-    up: cam.up === undefined ? [0, 1, 0] : vec3(component, "camera up", cam.up),
-    fov: finite(component, "camera fov", cam.fov ?? 45),
-    near: finite(component, "camera near", cam.near ?? 0.1),
-    far: finite(component, "camera far", cam.far ?? 100),
-  };
-  if (cam.orthoHeight !== undefined) {
-    camera.orthoHeight = positive(component, "camera orthoHeight", cam.orthoHeight);
-  }
+  const camera = cameraJson(component, desc.camera);
   const lights = (desc.lights ?? []).map((l) => {
     if (!LIGHT_TYPES.includes(l.type)) throw new Error(`Light: unknown type "${l.type}"`);
     const out: Record<string, unknown> = {
@@ -987,16 +1055,12 @@ function normalizeSceneDesc(desc: Scene3DDesc): Record<string, unknown> {
     if (obj.geometry !== undefined) out.geometry = obj.geometry;
     if (obj.args !== undefined) out.args = obj.args.map((v) => finite(label, "args", v));
     if (obj.src !== undefined) out.src = obj.src;
-    if (obj.animation !== undefined) out.animation = obj.animation;
-    if (obj.animationTime !== undefined) out.animationTime = finite(label, "animationTime", obj.animationTime);
-    if (obj.animationLoop !== undefined) out.animationLoop = Boolean(obj.animationLoop);
+    if (obj.variant !== undefined) out.variant = modelName(label, "variant", "variant", obj.variant);
+    if (obj.lights !== undefined) out.lights = modelLights(label, obj.lights);
+    Object.assign(out, modelPose(label, obj));
     if (obj.materialOverrides !== undefined) {
       const overrides = materialOverridesJson(label, obj.materialOverrides);
       if (overrides !== null) out.materialOverrides = overrides;
-    }
-    if (obj.nodeOverrides !== undefined) {
-      const overrides = nodeOverridesJson(label, obj.nodeOverrides);
-      if (overrides !== null) out.nodeOverrides = overrides;
     }
     if (obj.points !== undefined) {
       out.points =
@@ -1228,6 +1292,30 @@ function nodeOverridesJson(
   return out;
 }
 
+const SURFACE_MAPS = [
+  "clearcoatMap",
+  "clearcoatRoughnessMap",
+  "clearcoatNormalMap",
+  "sheenColorMap",
+  "sheenRoughnessMap",
+  "iridescenceMap",
+  "iridescenceThicknessMap",
+  "anisotropyMap",
+  "transmissionMap",
+  "thicknessMap",
+  "specularMap",
+  "specularColorMap",
+] as const;
+
+function surfaceMapsJson(component: string, material: Material3D): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const prop of SURFACE_MAPS) {
+    const source = material[prop];
+    if (source !== undefined && source !== null) out[prop] = textureSourceJson(component, `material ${prop}`, source);
+  }
+  return out;
+}
+
 function materialJson(component: string, material: Material3D | null | undefined): Record<string, unknown> | null {
   if (material === undefined || material === null) return null;
   const color = material.color === undefined || material.color === null ? null : colorInputJson(component, material.color as ColorInput3D);
@@ -1271,6 +1359,10 @@ function materialJson(component: string, material: Material3D | null | undefined
     iridescence: optionalFinite(component, "material iridescence", material.iridescence),
     iridescenceIor: optionalFinite(component, "material iridescenceIor", material.iridescenceIor),
     iridescenceThickness: optionalFinite(component, "material iridescenceThickness", material.iridescenceThickness),
+    iridescenceThicknessMin: optionalFinite(component, "material iridescenceThicknessMin", material.iridescenceThicknessMin),
+    specular: optionalFinite(component, "material specular", material.specular),
+    specularColor: material.specularColor === undefined || material.specularColor === null ? null : colorInputJson(component, material.specularColor).slice(0, 3),
+    dispersion: optionalFinite(component, "material dispersion", material.dispersion),
     emissive: emissive === null ? null : emissive.slice(0, 3),
     opacity: optionalFinite(component, "material opacity", material.opacity),
     alphaMode,
@@ -1286,6 +1378,7 @@ function materialJson(component: string, material: Material3D | null | undefined
     roughnessMap: textureSourceJson(component, "material roughnessMap", material.roughnessMap),
     metalRoughMap: textureSourceJson(component, "material metalRoughMap", material.metalRoughMap),
     aoMap: textureSourceJson(component, "material aoMap", material.aoMap),
+    ...surfaceMapsJson(component, material),
     emissiveIntensity: optionalFinite(component, "material emissiveIntensity", material.emissiveIntensity),
     shadowCatcher: optionalFinite(component, "material shadowCatcher", material.shadowCatcher),
     clipPlane: clipPlaneJson(component, material.clipPlane),
@@ -1836,15 +1929,7 @@ function createSceneDescriptor(values: SceneValues, emitters: Emit[], revision: 
     const fog = fogJson(component, values.fog);
     const bloom = bloomJson(component, values.bloom);
     const fields = `"background":${JSON.stringify(background)},"envIntensity":${envIntensity},"exposure":${exposure},"fog":${JSON.stringify(fog)},"bloom":${JSON.stringify(bloom)},`;
-    const camera = values.camera;
-    const camPos = vec3(component, "camera position", camera.position);
-    const camTarget = vec3(component, "camera target", camera.target);
-    const camUp = camera.up === undefined ? ([0, 1, 0] as Vec3) : vec3(component, "camera up", camera.up);
-    const camFov = finite(component, "camera fov", camera.fov ?? 45);
-    const camOrtho =
-      camera.orthoHeight === undefined ? "" : `,"orthoHeight":${positive(component, "camera orthoHeight", camera.orthoHeight)}`;
-    const camNear = finite(component, "camera near", camera.near ?? 0.1);
-    const camFar = finite(component, "camera far", camera.far ?? 100);
+    const camera = JSON.stringify(cameraJson(component, values.camera));
     const envRotation =
       values.envRotation === undefined ? "" : `"envRotation":${finite(component, "envRotation", values.envRotation)},`;
     const backgroundRotation =
@@ -1861,7 +1946,7 @@ function createSceneDescriptor(values: SceneValues, emitters: Emit[], revision: 
     const lights: string[] = [];
     const objects: string[] = [];
     for (let i = 0; i < emitters.length; i++) emitters[i](IDENTITY, lights, objects);
-    return `{"camera":{"position":${formatVec3(camPos)},"target":${formatVec3(camTarget)},"up":${formatVec3(camUp)},"fov":${camFov}${camOrtho},"near":${camNear},"far":${camFar}},${envRotation}${backgroundRotation}${backgroundBlurriness}${ssao}${dof}${post}${fields}${settings},"lights":[${lights.join(",")}],"objects":[${objects.join(",")}]}`;
+    return `{"camera":${camera},${envRotation}${backgroundRotation}${backgroundBlurriness}${ssao}${dof}${post}${fields}${settings},"lights":[${lights.join(",")}],"objects":[${objects.join(",")}]}`;
   };
   return (): string | string[] => {
     void revision();
@@ -1870,7 +1955,7 @@ function createSceneDescriptor(values: SceneValues, emitters: Emit[], revision: 
       return buildScene();
     }
     const frame = rootFrame.frame();
-    // A memo first read inside a sub-frame would keep no dependency on the frame and never run again.
+    // why: an nsh memo first read inside a sub-frame would keep no dependency on the frame and never run again.
     buildScene();
     const shutter = mb.shutterAngle / 360;
     const subframes: string[] = [];
@@ -2132,6 +2217,42 @@ function primitiveJson(component: string, values: { geometry?: Geometry; args?: 
   return `"geometry":${JSON.stringify(geometry ?? null)},"args":${JSON.stringify(args)},"src":${JSON.stringify(src ?? null)}`;
 }
 
+export type ModelInfo3D = {
+  readonly clips: readonly { readonly name: string | null; readonly duration: number }[];
+  readonly variants: readonly string[];
+  readonly cameras: readonly (Required<Omit<Camera3D, "orthoHeight">> & {
+    readonly name: string | null;
+    readonly orthoHeight: number | null;
+  })[];
+  readonly lights: readonly (string | null)[];
+  readonly materials: readonly string[];
+  readonly nodes: readonly string[];
+  readonly parts: number;
+  readonly vertices: number;
+  readonly triangles: number;
+  readonly bounds: { readonly min: Vec3; readonly max: Vec3 };
+};
+
+const EMPTY_MODEL: ModelInfo3D = {
+  clips: [],
+  variants: [],
+  cameras: [],
+  lights: [],
+  materials: [],
+  nodes: [],
+  parts: 0,
+  vertices: 0,
+  triangles: 0,
+  bounds: { min: [0, 0, 0], max: [0, 0, 0] },
+};
+
+export function useModelInfo(src: string): () => ModelInfo3D {
+  if (typeof src !== "string" || src.length === 0) {
+    throw new Error(`useModelInfo: src must be a non-empty string, got ${JSON.stringify(src)}`);
+  }
+  return useKit<ModelInfo3D>("model-info", { src }, EMPTY_MODEL);
+}
+
 export function Mesh(props: MeshProps): null {
   const component = "Mesh";
   const values = current(props);
@@ -2141,12 +2262,13 @@ export function Mesh(props: MeshProps): null {
     const colors = JSON.stringify(colorListJson(component, "colors", values.colors));
     if (src === undefined) return `"kind":"mesh","component":"Mesh",${primitive},"colors":${colors}`;
     const materials = JSON.stringify(materialOverridesJson(component, values.materialOverrides));
-    return `"kind":"model","component":"Mesh",${primitive},"colors":${colors},"materialOverrides":${materials}`;
+    const variant = values.variant === undefined ? null : modelName(component, "variant", "variant", values.variant);
+    const look = `"variant":${JSON.stringify(variant)},"lights":${modelLights(component, values.lights)}`;
+    return `"kind":"model","component":"Mesh",${primitive},"colors":${colors},"materialOverrides":${materials},${look}`;
   };
   const pose: Part = () => {
-    const nodes = values.src === undefined ? null : nodeOverridesJson(component, values.nodeOverrides);
-    const animation = animationJson(component, values.animation, values.animationTime, values.animationLoop);
-    return `"nodeOverrides":${JSON.stringify(nodes)}${animation}`;
+    const pose = values.src === undefined ? {} : modelPose(component, values);
+    return JSON.stringify({ nodeOverrides: null, ...pose }).slice(1, -1);
   };
   return addObject(component, () => localMatrix(component, values), [shape, pose, ...solidParts(component, values)]);
 }
