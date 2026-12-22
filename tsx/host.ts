@@ -1,6 +1,6 @@
 // Shared state between the authoring API and the driver: the current frame,
 // the selected composition, and the messages posted to the host.
-import { context, host, signal, untracked, type AnimatedNode } from "nsh";
+import { context, host, signal, untracked, type AnimatedNode, type JSX } from "nsh";
 import type { SchemaType } from "./schema";
 
 /** Where a subtree sits on the composition's timeline, in frames. */
@@ -138,14 +138,14 @@ export type CompositionEntry = {
   /** What the stage is cleared to; black unless the composition sets one. */
   background?: string;
   /** The component the composition renders, and the props it takes when none are given. */
-  component: (props: Record<string, unknown>) => unknown;
+  component: (props: Record<string, unknown>) => JSX.Element;
   defaultProps: Record<string, unknown>;
   schema?: SchemaType<unknown>;
 };
 
 let previewing = false;
 let live = false;
-let previewView: (() => unknown) | null = null;
+let previewView: (() => JSX.Element) | null = null;
 const registry = signal<CompositionEntry[]>([]);
 
 /** The frame rate `--fps` gives a render: the bundle's prelude sets it before any module runs. Undefined otherwise. */
@@ -193,12 +193,12 @@ export function unregisterSequence(entry: SequenceEntry): void {
 }
 
 /** Sets the view the preview window shows, which the owning composition renders. */
-export function setPreviewView(view: () => unknown): void {
+export function setPreviewView(view: () => JSX.Element): void {
   previewView = view;
 }
 
 /** The preview window's view, or nothing before preview.ts sets it. */
-export function previewWindowView(): unknown {
+export function previewWindowView(): JSX.Element {
   return previewView === null ? null : previewView();
 }
 

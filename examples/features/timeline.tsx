@@ -91,7 +91,7 @@ function Easings() {
     <AbsoluteFill style={{ opacity: tl.stage.o() }}>
       <Caption kicker="TO(VALUES, FRAMES, EASING)" title="Tweens with easing" note="one track per row; each row starts 8 frames later" color={ACCENTS.sky} />
       {rows.map((row) => (
-        <View key={row.key} style={{ position: "absolute", left: 120, top: row.top, flexDirection: "row", alignItems: "center", gap: 28 }}>
+        <View style={{ position: "absolute", left: 120, top: row.top, flexDirection: "row", alignItems: "center", gap: 28 }}>
           <Text style={{ color: "#cbd5e1", fontSize: 26, width: 300 }}>{row.label}</Text>
           <View style={{ position: "absolute", left: 300, width: 56, height: 56, borderRadius: 28, backgroundColor: row.color, transform: "translateX(" + (row.key === "linear" ? tl.linear.x() : row.key === "out" ? tl.out.x() : tl.inOut.x()) + "px)" }} />
         </View>
@@ -104,10 +104,10 @@ const CARDS = [
   { name: "Tl.all", note: "runs its steps together" },
   { name: "Tl.delay", note: "waits, then runs its step" },
   { name: "Tl.stagger", note: "starts each step one gap after the last" },
-];
+] as const;
 
 function Cards() {
-  const tl = useTimeline<Record<string, { o: number; y: number }>>(function* (t) {
+  const tl = useTimeline<{ stage: { o: number }; [card: `Tl.${string}`]: { o: number; y: number } }>(function* (t) {
     const stage = t.track("stage", { o: 0 });
     const cards = CARDS.map((card) => t.track(card.name, { o: 0, y: 60 }));
     yield* Tl.all(
@@ -121,7 +121,7 @@ function Cards() {
       <Caption kicker="TL.ALL · TL.DELAY · TL.STAGGER" title="Parallel and staggered" note="each card is one track, started 5 frames after the last" color={ACCENTS.violet} />
       <View style={{ position: "absolute", left: 120, top: 480, flexDirection: "row", gap: 30 }}>
         {CARDS.map((card, index) => (
-          <View key={card.name} style={{ width: 540, height: 320, borderRadius: 28, padding: 36, justifyContent: "space-between", backgroundColor: "#111a33", borderWidth: 1.5, borderColor: "#ffffff1f", opacity: tl[card.name].o(), transform: "translateY(" + tl[card.name].y() + "px)" }}>
+          <View style={{ width: 540, height: 320, borderRadius: 28, padding: 36, justifyContent: "space-between", backgroundColor: "#111a33", borderWidth: 1.5, borderColor: "#ffffff1f", opacity: tl[card.name].o(), transform: "translateY(" + tl[card.name].y() + "px)" }}>
             <View style={{ width: 56, height: 56, borderRadius: 18, backgroundColor: [ACCENTS.sky, ACCENTS.violet, ACCENTS.mint][index] }} />
             <View style={{ gap: 12 }}>
               <Text style={{ color: "#f8fafc", fontSize: 40, fontWeight: 700 }}>{card.name}</Text>
@@ -137,9 +137,9 @@ function Cards() {
 const PILLS = [0, 1, 2, 3, 4];
 
 function Chain() {
-  const tl = useTimeline<Record<string, { w: number }>>(function* (t) {
+  const tl = useTimeline<{ stage: { o: number }; [pill: `pill${number}`]: { w: number } }>(function* (t) {
     const stage = t.track("stage", { o: 0 });
-    const pills = PILLS.map((index) => t.track("pill" + index, { w: 0 }));
+    const pills = PILLS.map((index) => t.track(`pill${index}`, { w: 0 }));
     yield* Tl.all(
       stage.to({ o: 1 }, 10),
       Tl.delay(4, Tl.sequence(pills.map((pill) => pill.to({ w: 1100 }, 8, Easing.out(Easing.cubic))), 2)),
@@ -150,7 +150,7 @@ function Chain() {
     <AbsoluteFill style={{ opacity: tl.stage.o() }}>
       <Caption kicker="TL.CHAIN · TL.SEQUENCE" title="One after another" note="sequence(steps, gap): a 2 frame gap between the bars" color={ACCENTS.mint} />
       {PILLS.map((index) => (
-        <View key={index} style={{ position: "absolute", left: 420, top: 520 + index * 96, width: tl["pill" + index].w(), height: 50, borderRadius: 25, backgroundColor: [ACCENTS.sky, ACCENTS.violet, ACCENTS.pink, ACCENTS.mint, ACCENTS.amber][index] }} />
+        <View style={{ position: "absolute", left: 420, top: 520 + index * 96, width: tl[`pill${index}`].w(), height: 50, borderRadius: 25, backgroundColor: [ACCENTS.sky, ACCENTS.violet, ACCENTS.pink, ACCENTS.mint, ACCENTS.amber][index] }} />
       ))}
     </AbsoluteFill>
   );
@@ -186,7 +186,7 @@ function Race() {
     <AbsoluteFill style={{ opacity: tl.stage.o() }}>
       <Caption kicker="TL.ANY · TL.SPAWN · TL.CANCEL" title="The first finisher wins" note="the losing runners stop where the race ends" color={ACCENTS.amber} />
       {lanes.map((lane) => (
-        <View key={lane.key} style={{ position: "absolute", left: 120, top: lane.top, width: 1680, height: 90 }}>
+        <View style={{ position: "absolute", left: 120, top: lane.top, width: 1680, height: 90 }}>
           <Text style={{ position: "absolute", left: 0, top: 0, color: "#cbd5e1", fontSize: 26 }}>{lane.label}</Text>
           <View style={{ position: "absolute", left: 300, top: 60, width: 1320, height: 2, backgroundColor: "#1e293b" }} />
           <View style={{ position: "absolute", left: 300 + tl[lane.key].x(), top: 44, width: 120, height: 34, borderRadius: 17, backgroundColor: lane.color }} />

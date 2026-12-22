@@ -47,7 +47,7 @@ const GRADIENTS_1D = [2, -2];
 const GRADIENTS_4D: readonly (readonly number[])[] = Array.from({ length: 32 }, (_, index) => {
   const zero = index >> 3;
   const signs = [1, 2, 4].map((bit) => (index & bit ? -1 : 1));
-  const gradient = [...signs];
+  const gradient: number[] = [...signs];
   gradient.splice(zero, 0, 0);
   return gradient;
 });

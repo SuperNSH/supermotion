@@ -1,4 +1,4 @@
-import { mount, Text, View } from "nsh";
+import { mount, Text, View, type JSX } from "nsh";
 import {
   AbsoluteFill,
   AnimatedTable,
@@ -33,11 +33,11 @@ const SCENE = 60;
 const BACKGROUND = "#05070d";
 const ACCENT = "#38bdf8";
 
-function At(props: { x: number; y: number; children?: unknown }) {
+function At(props: { x: number; y: number; children?: JSX.Element }) {
   return <View style={{ position: "absolute", left: props.x, top: props.y }}>{props.children}</View>;
 }
 
-function Scene(props: { index: number; title: string; children?: unknown }) {
+function Scene(props: { index: number; title: string; children?: JSX.Element }) {
   const frame = useCurrentFrame();
   const opacity = () => interpolate(frame(), [0, 8, SCENE - 10, SCENE], [0, 1, 1, 0], { extrapolateRight: "clamp" });
   return (

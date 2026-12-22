@@ -1,4 +1,4 @@
-import { mount, Text, View } from "nsh";
+import { mount, Text, View, type JSX } from "nsh";
 import {
   AbsoluteFill,
   AnimatedText,
@@ -58,7 +58,7 @@ function Presets() {
       <View style={{ width: 1280, gap: 8 }}>
         <Label>ANIMATED TEXT · PRESETS</Label>
         {textPresets.map((preset, index) => (
-          <View key={preset} style={{ flexDirection: "row", alignItems: "center", height: 70 }}>
+          <View style={{ flexDirection: "row", alignItems: "center", height: 70 }}>
             <View style={{ width: 340 }}>
               <Text style={{ color: MUTED, fontSize: 30, fontWeight: 500 }}>{preset}</Text>
             </View>
@@ -112,7 +112,7 @@ function Numbers() {
   );
 }
 
-function Cell(props: { label: string; children: unknown }) {
+function Cell(props: { label: string; children: JSX.Element }) {
   return (
     <View style={{ width: 560, height: 400, alignItems: "center", gap: 28 }}>
       <Label>{props.label}</Label>

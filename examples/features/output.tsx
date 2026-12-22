@@ -92,7 +92,7 @@ function Reel() {
     <AbsoluteFill style={{ backgroundColor: "#0b1220" }}>
       <Header />
       {FEATURES.map((feature, index) => (
-        <Card key={feature.title} index={index} feature={feature} />
+        <Card index={index} feature={feature} />
       ))}
       <Progress />
     </AbsoluteFill>

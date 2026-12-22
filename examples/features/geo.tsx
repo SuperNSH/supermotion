@@ -1,4 +1,4 @@
-import { mount, Text, View } from "nsh";
+import { mount, Text, View, type JSX } from "nsh";
 import {
   CycleDiagram,
   FlowChart,
@@ -34,7 +34,7 @@ function Caption(props: { title: string; detail: string }) {
   );
 }
 
-function Stage(props: { title: string; detail: string; children?: unknown }) {
+function Stage(props: { title: string; detail: string; children?: JSX.Element }) {
   return (
     <View style={{ position: "absolute", left: 0, top: 0, width: 1920, height: 1080, backgroundColor: "#07111d" }}>
       <Caption title={props.title} detail={props.detail} />
@@ -43,7 +43,7 @@ function Stage(props: { title: string; detail: string; children?: unknown }) {
   );
 }
 
-function Cell(props: { x: number; y: number; title: string; children?: unknown }) {
+function Cell(props: { x: number; y: number; title: string; children?: JSX.Element }) {
   return (
     <View style={{ position: "absolute", left: props.x, top: props.y, width: 880, height: 440 }}>
       <Text style={{ color: MUTED, fontSize: 24 }}>{props.title}</Text>

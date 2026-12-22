@@ -640,7 +640,7 @@ export type CodeProps = CodeStyle & {
 };
 
 export function Code(props: CodeProps): JSX.Element {
-  if (isAudioPass()) return null as unknown as JSX.Element;
+  if (isAudioPass()) return null;
   const activeLine = (): number | undefined => props.activeLine;
   const activeLineSpan = (): number | undefined => props.activeLineSpan;
   const accentColor = (): string | undefined => props.accentColor;
@@ -797,7 +797,7 @@ function alignmentOf(from: Word[], to: Word[]): Alignment {
 }
 
 export function CodeMorph(props: CodeMorphProps): JSX.Element {
-  if (isAudioPass()) return null as unknown as JSX.Element;
+  if (isAudioPass()) return null;
   return (
     <View style={styleOf(props.style)}>
       {() => {
@@ -844,7 +844,7 @@ export type CodeTypingProps = CodeStyle & {
 };
 
 export function CodeTyping(props: CodeTypingProps): JSX.Element {
-  if (isAudioPass()) return null as unknown as JSX.Element;
+  if (isAudioPass()) return null;
   const frame = FrameContext();
   const fps = positive("CodeTyping", "fps", ConfigContext().fps);
   return (
@@ -955,7 +955,7 @@ function terminalNodes(
 }
 
 export function Terminal(props: TerminalProps): JSX.Element {
-  if (isAudioPass()) return null as unknown as JSX.Element;
+  if (isAudioPass()) return null;
   const fps = positive("Terminal", "fps", ConfigContext().fps);
   const frame = FrameContext();
   return (

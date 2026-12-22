@@ -1,4 +1,4 @@
-import { Image, ShaderEffect, signal, untracked, View, type AnimatedNode, type ImageAsset, type JSX, type ViewStyle } from "nsh";
+import { Image, ShaderEffect, signal, untracked, View, type AnimatedNode, type ImageAsset, type JSX, type ShaderUniform, type ViewStyle } from "nsh";
 
 import { Effects, type Effect, type EffectStep } from "./effects";
 import { ConfigContext } from "./host";
@@ -550,6 +550,10 @@ function isGradientString(value: string): boolean {
   );
 }
 
+function isPathData(clip: Exclude<LayerClip, string>): clip is PathData {
+  return Array.isArray(clip);
+}
+
 function clipModeOf(clip: LayerClip | undefined): ClipKindMode {
   if (clip === undefined) return "none";
   if (typeof clip === "string") {
@@ -557,7 +561,7 @@ function clipModeOf(clip: LayerClip | undefined): ClipKindMode {
     if (trimmed === "none" || trimmed.startsWith("inset(")) return "css-inset";
     return "shader-path";
   }
-  if (Array.isArray(clip)) return "shader-path";
+  if (isPathData(clip)) return "shader-path";
   switch (clip.kind) {
     case "inset":
     case "rect":
@@ -591,7 +595,7 @@ function resolveInsetClipPath(clip: LayerClip | undefined, expected: ClipKindMod
     }
     return trimmed;
   }
-  if (Array.isArray(clip)) {
+  if (isPathData(clip)) {
     throw new Error("<Layer>: clip mode changed from css-inset to shader-path after mount");
   }
   if (clip.kind === "inset") {
@@ -638,11 +642,14 @@ function ellipseParams(clip: LayerClip | undefined, box: BoxSize): {
   feather: number;
   hasBox: boolean;
 } {
-  if (clip === undefined || typeof clip === "string" || Array.isArray(clip)) {
+  if (clip === undefined || typeof clip === "string" || isPathData(clip)) {
     throw new Error("<Layer>: clip mode changed after mount; expected ellipse or feathered circle");
   }
+  if (clip.kind !== "ellipse" && clip.kind !== "circle") {
+    throw new Error(`<Layer>: clip mode changed to ${clip.kind} after mount`);
+  }
   const hasBox = clip.box !== undefined;
-  const [bx, by] = hasBox && clip.box !== undefined ? boxTuple("clip box", clip.box) : [box.width, box.height];
+  const [bx, by] = clip.box !== undefined ? boxTuple("clip box", clip.box) : [box.width, box.height];
   if (clip.kind === "ellipse") {
     const rx = nonNegative("clip rx", clip.rx);
     const ry = nonNegative("clip ry", clip.ry);
@@ -651,14 +658,11 @@ function ellipseParams(clip: LayerClip | undefined, box: BoxSize): {
     const cy = clip.cy === undefined ? by / 2 : finite("clip cy", clip.cy);
     return { cx, cy, rx, ry, bx, by, feather, hasBox };
   }
-  if (clip.kind === "circle") {
-    const radius = nonNegative("clip radius", clip.radius);
-    const feather = clip.feather === undefined ? 0 : nonNegative("clip feather", clip.feather);
-    const cx = clip.cx === undefined ? bx / 2 : finite("clip cx", clip.cx);
-    const cy = clip.cy === undefined ? by / 2 : finite("clip cy", clip.cy);
-    return { cx, cy, rx: radius, ry: radius, bx, by, feather, hasBox };
-  }
-  throw new Error(`<Layer>: clip mode changed to ${clip.kind} after mount`);
+  const radius = nonNegative("clip radius", clip.radius);
+  const feather = clip.feather === undefined ? 0 : nonNegative("clip feather", clip.feather);
+  const cx = clip.cx === undefined ? bx / 2 : finite("clip cx", clip.cx);
+  const cy = clip.cy === undefined ? by / 2 : finite("clip cy", clip.cy);
+  return { cx, cy, rx: radius, ry: radius, bx, by, feather, hasBox };
 }
 
 function ellipseOuterStyle(clip: LayerClip | undefined, box: BoxSize): ViewStyle {
@@ -698,7 +702,7 @@ function ellipseInnerStyle(clip: LayerClip | undefined, box: BoxSize): ViewStyle
   };
 }
 
-function ellipseShaderUniforms(clip: LayerClip | undefined, box: BoxSize): Record<string, unknown> {
+function ellipseShaderUniforms(clip: LayerClip | undefined, box: BoxSize): Record<string, ShaderUniform> {
   if (clipModeOf(clip) !== "shader-ellipse") {
     throw new Error("<Layer>: clip mode changed from shader-ellipse after mount");
   }
@@ -782,7 +786,7 @@ function pathSegmentsOf(data: PathData): number[][] {
   throw new Error(`<Layer>: clip path exceeds ${MAX_PATH_SEGMENTS} flattened segments; simplify it`);
 }
 
-function pathShaderUniforms(clip: LayerClip | undefined): Record<string, unknown> {
+function pathShaderUniforms(clip: LayerClip | undefined): Record<string, ShaderUniform> {
   if (clipModeOf(clip) !== "shader-path" || clip === undefined) {
     throw new Error("<Layer>: clip mode changed from shader-path after mount");
   }
@@ -791,7 +795,7 @@ function pathShaderUniforms(clip: LayerClip | undefined): Record<string, unknown
   let feather = 0;
   let hasBox = false;
   let box: [number, number] = [1, 1];
-  if (typeof clip === "string" || Array.isArray(clip)) {
+  if (typeof clip === "string" || isPathData(clip)) {
     input = clip;
   } else if (clip.kind === "path") {
     input = clip.d;

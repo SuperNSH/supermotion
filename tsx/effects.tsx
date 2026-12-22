@@ -1388,7 +1388,7 @@ export type EffectsProps = {
   split?: number | (() => number | undefined);
   splitSide?: EffectsSplitSide;
   style?: ViewStyle;
-  children?: unknown;
+  children?: JSX.Element;
 };
 
 export function Effects(props: EffectsProps) {
@@ -1399,7 +1399,7 @@ export function Effects(props: EffectsProps) {
   if (props.splitSide !== undefined) splitSideValue(props.splitSide);
   if (hasSplit) splitSpecOf(props.split, props.splitSide);
   const count = stepsOf(props.chain, hasSplit).length;
-  let content: unknown = props.children;
+  let content = props.children;
   for (const pass of passesOf(props.chain, time, hasSplit)) {
     content =
       pass.kind === "css"
@@ -1409,7 +1409,7 @@ export function Effects(props: EffectsProps) {
   return <View style={{ ...FILL, ...props.style }}>{content}</View>;
 }
 
-function cssLayer(props: EffectsProps, pass: CssPass, count: number, content: unknown): JSX.Element {
+function cssLayer(props: EffectsProps, pass: CssPass, count: number, content: JSX.Element): JSX.Element {
   return <View style={{ ...FILL, filter: filterOf(props.chain, pass, count) }}>{content}</View>;
 }
 
@@ -1420,7 +1420,7 @@ function shaderLayer(
   time: AnimatedNode | undefined,
   fps: number,
   hasSplit: boolean,
-  content: unknown,
+  content: JSX.Element,
 ): JSX.Element {
   const splitSpec = (): SplitSpec | undefined => (hasSplit ? splitSpecOf(props.split, props.splitSide) : undefined);
   return (
@@ -1437,7 +1437,7 @@ export type GlassProps = {
   tint?: string;
   edge?: string;
   style?: ViewStyle;
-  children?: unknown;
+  children?: JSX.Element;
 };
 
 export function Glass(props: GlassProps) {
@@ -1702,7 +1702,7 @@ export type RevealProps = {
   softness?: number;
   easing?: (progress: number) => number;
   style?: ViewStyle;
-  children?: unknown;
+  children?: JSX.Element;
 };
 
 function revealMaskAt(props: RevealProps, frame: number): string {
@@ -1737,7 +1737,7 @@ export type ClipToProps = {
   box?: readonly [number, number];
   feather?: number;
   style?: ViewStyle;
-  children?: unknown;
+  children?: JSX.Element;
 };
 
 const PATH_TOKEN = /[A-Za-z]|[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?/g;
