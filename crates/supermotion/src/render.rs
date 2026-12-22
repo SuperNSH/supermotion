@@ -2537,6 +2537,11 @@ pub(crate) struct StepSetup<'a> {
     pub(crate) images: ImageStore,
 }
 
+pub(crate) const ANIMATED_SVG: &str =
+    "the animation in this SVG (<animate>, <set> or CSS @keyframes) is not played, so it is drawn still in every frame";
+pub(crate) const ANIMATED_SVG_FIX: &str =
+    "animate it from the frame, with <Svg draw>, <Path>, <Morph> or a transform, or use a <Lottie> or a <Video>";
+
 pub(crate) struct Stepper {
     driver: Driver<SkiaTextEngine>,
     scene: Scene,
@@ -2551,6 +2556,8 @@ pub(crate) struct Stepper {
     lottie: Arc<crate::lottie::LottieSlots>,
     webgpu: crate::webgpu_views::WebGpuCanvases,
     gpu_views: Option<GpuFrames>,
+    images: ImageStore,
+    warnings: bool,
     seen_images: FxHashSet<Arc<str>>,
     ready: Arc<AtomicBool>,
     meta: CompositionMeta,
@@ -2633,6 +2640,8 @@ impl Stepper {
             lottie,
             webgpu: crate::webgpu_views::WebGpuCanvases::default(),
             gpu_views: setup.gpu_views.then(GpuFrames::default),
+            images: setup.images,
+            warnings: setup.warnings,
             seen_images: FxHashSet::default(),
             ready,
             meta,
@@ -2692,6 +2701,21 @@ impl Stepper {
         self.scene.stats().views_left_out(kind)
     }
 
+    fn warn_of_animated_svgs(&self) {
+        if self.driver.drew_animated_inline_svg() {
+            self.images.note_animated_svg("");
+        }
+        if self.warnings {
+            for name in self.images.take_unreported_animated_svgs() {
+                eprintln!("warning: {name}: {ANIMATED_SVG}; {ANIMATED_SVG_FIX}");
+            }
+        }
+    }
+
+    pub(crate) fn animated_svgs(&self) -> Vec<String> {
+        self.images.animated_svg_names()
+    }
+
     pub(crate) fn step(&mut self, frame: u32, paint: bool) -> Result<Option<Stepped>, Error> {
         let mut subframes = SubFrames::new();
         let offsets = if paint { &self.offsets[..] } else { &self.offsets[..1] };
@@ -2743,6 +2767,7 @@ impl Stepper {
         if !paint {
             return Ok(None);
         }
+        self.warn_of_animated_svgs();
         let (key, parts) = subframes.finish(self.samples);
         Ok(Some(Stepped { key, parts, total: self.samples }))
     }

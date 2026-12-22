@@ -45,6 +45,7 @@ Headless verification (`check`, `still`, `strip`, `timeline`, `inspect`, `diff`,
 | `MOTION_W013` | warn | `--safe-area`: text inside outer `5%` margin. |
 | `MOTION_W014` | warn | `--caption-zone`: text inside bottom `20%` (or custom percent). |
 | `MOTION_W015` | warn | Silent audio clip (peaks `< -80 dBFS` or `volume={0}`). |
+| `MOTION_W017` | warn | SVG with `<animate>`, `<set>` or CSS `@keyframes` in an `Img`, `Image` or `Svg`: drawn still. |
 
 ## 2. Seven-Question Director Audit
 
