@@ -3264,33 +3264,35 @@ impl<'a> Draw<'a> {
         paint.set_color4f(Color4f::new(color[0], color[1], color[2], 1.0), None);
         paint.set_alpha_f(clamp_opacity(alpha * f64::from(color[3])));
         let spacing = (doc.tracking / 1000.0) * doc.size;
-        for (row, line) in doc.text.split('\n').enumerate() {
-            let line = line.strip_suffix('\r').unwrap_or(line);
-            let glyphs: Vec<char> = line.chars().collect();
-            let advances: Vec<f64> = glyphs
-                .iter()
-                .map(|glyph| {
+        crate::gpu_context::paint_text(canvas, || {
+            for (row, line) in doc.text.split('\n').enumerate() {
+                let line = line.strip_suffix('\r').unwrap_or(line);
+                let glyphs: Vec<char> = line.chars().collect();
+                let advances: Vec<f64> = glyphs
+                    .iter()
+                    .map(|glyph| {
+                        let mut buffer = [0u8; 4];
+                        let text = glyph.encode_utf8(&mut buffer);
+                        font.measure_text(&*text, None).0 as f64
+                    })
+                    .collect();
+                let width = advances.iter().sum::<f64>() + spacing * glyphs.len().saturating_sub(1) as f64;
+                let mut x = if doc.justify == 2.0 {
+                    -width / 2.0
+                } else if doc.justify == 1.0 {
+                    -width
+                } else {
+                    0.0
+                };
+                let y = row as f64 * doc.leading;
+                for (index, glyph) in glyphs.iter().enumerate() {
                     let mut buffer = [0u8; 4];
                     let text = glyph.encode_utf8(&mut buffer);
-                    font.measure_text(&*text, None).0 as f64
-                })
-                .collect();
-            let width = advances.iter().sum::<f64>() + spacing * glyphs.len().saturating_sub(1) as f64;
-            let mut x = if doc.justify == 2.0 {
-                -width / 2.0
-            } else if doc.justify == 1.0 {
-                -width
-            } else {
-                0.0
-            };
-            let y = row as f64 * doc.leading;
-            for (index, glyph) in glyphs.iter().enumerate() {
-                let mut buffer = [0u8; 4];
-                let text = glyph.encode_utf8(&mut buffer);
-                canvas.draw_str(text, Point::new(x as f32, y as f32), &font, &paint);
-                x += advances[index] + spacing;
+                    canvas.draw_str(text, Point::new(x as f32, y as f32), &font, &paint);
+                    x += advances[index] + spacing;
+                }
             }
-        }
+        });
         canvas.restore();
     }
 }

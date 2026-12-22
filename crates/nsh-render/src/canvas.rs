@@ -33,6 +33,7 @@ use skia_safe::{
 };
 
 use crate::{
+    gpu_context::paint_text,
     images::Asset,
     painter::{Painter, conic_rotation, gradient_colors},
     svg_motion::is_animated,
@@ -1169,7 +1170,7 @@ fn draw_text(
     gradient: Option<Paint>,
     shadow: Option<ImageFilter>,
 ) {
-    let paragraph = painter.paragraph(spec, NO_WRAP, None);
+    let paragraph = painter.paragraph(spec, NO_WRAP, None, &layout.device);
     let width = paragraph.max_intrinsic_width();
     // The alphabetic baseline splits the font box into its ascent above and descent below.
     let ascent = paragraph.alphabetic_baseline();
@@ -1202,17 +1203,17 @@ fn draw_text(
         let mut paint = Paint::default();
         paint.set_image_filter(filter);
         canvas.save_layer(&SaveLayerRec::default().paint(&paint));
-        paragraph.paint(canvas, (0.0, 0.0));
+        paint_text(canvas, || paragraph.paint(canvas, (0.0, 0.0)));
         canvas.restore();
     } else if let Some(paint) = gradient {
         canvas.save_layer(&SaveLayerRec::default());
-        paragraph.paint(canvas, (0.0, 0.0));
+        paint_text(canvas, || paragraph.paint(canvas, (0.0, 0.0)));
         canvas.reset_matrix();
         canvas.concat(&layout.device);
         canvas.draw_paint(&paint);
         canvas.restore();
     } else {
-        paragraph.paint(canvas, (0.0, 0.0));
+        paint_text(canvas, || paragraph.paint(canvas, (0.0, 0.0)));
     }
 }
 
