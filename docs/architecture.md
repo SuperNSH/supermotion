@@ -279,6 +279,18 @@ identity until its layer changes. A drag replays its actions over the document a
 `-media.ts` asks the studio host for film strips and waveforms in fixed chunks of the visible range, four at a time.
 `native-studio-graph.tsx` is the curve view of the same dock.
 
+The sidebar is `native-studio-inspector.tsx`. `-inspector-fields.ts` lists every property once: its label, section, search
+words, which layers take it, how to read and write it, its default and its keyframe track. `-inspector-rows.tsx` draws a
+row from that entry, and the other files (`-transform`, `-appearance`, `-text`, `-media`, `-captions`, `-motion`,
+`-presets`, `-composition`, `-project`) add what a plain row cannot do. `-inspector-session.ts` holds the state of one
+store's sidebar and turns each control's begin, change and end into one undo step; Escape sends `CANCEL_GESTURE`.
+`-inspector-commands.ts` lists what a menu, a palette or a shortcut can run. A control reads the playhead only when its
+property is animated. In a component, make a `computed` in a `const` and pass it: a call written inside a JSX attribute
+runs again on every read of the prop.
+
+Style presets are in `supermotion.styles.json` beside the entry, one file for the entries of a folder. Only the window
+reads it, so it cannot change a render. A file the window cannot read is named and left as it is.
+
 A render still builds its own scratch app. Its bundle carries no player code and no `nsh/base`: the player is reached
 only through the `supermotion/player` alias, which a render points at a copy it writes and imports only on use. `host.ts`
 and `index.tsx` gained the registry and the preview branch, which a render never runs.

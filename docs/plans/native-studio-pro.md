@@ -154,3 +154,4 @@ whose progress lines drive the bar; closing the pipe or `kill()` cancels it.
 | `native-studio-host.ts` | client of `studio-host` |
 | `native-studio-timeline*.ts(x)` | the dock: tracks, clips, ruler, drags, menus and commands |
 | `native-studio-graph*.ts(x)` | the dock's curve view |
+| `native-studio-inspector*.ts(x)` | the sidebar: properties, motion, captions, style presets and commands |

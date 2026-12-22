@@ -1,7 +1,7 @@
 # Native studio: tokens, icons and controls
 
 New studio screens import from `tsx/native-studio-kit.tsx` and nothing else for their look. `tsx/native-studio-ui.tsx`
-is the old set (`INK`, `StudioButton`, `Field`); it stays until the last screen that uses it is rewritten.
+is the old set (`INK`, `StudioButton`, `Kbd`); it stays until the last screen that uses it is rewritten.
 
 See every control in `crates/supermotion/tests/studio/uikit.tsx`. In `crates/supermotion/tests/studio`:
 
@@ -60,7 +60,7 @@ Parts of a composite add a suffix to its `testID`: `x-input`, `opacity-number`, 
 | `Segmented` | `options` { value, label, icon? }, `value`, `onChange`, `size`, `grow` | radio group; arrows move |
 | `Switch` | `value`, `onChange` | |
 | `ResetDot`, `KeyframeToggle` | `changed`, `onReset`; `state` none, animated, key, `onToggle`, `onPrevious`, `onNext` | rows place them for you |
-| `NumberField` | `value`, `onChange`, `min`, `max`, `step`, `unit`, `factor`, `decimals`, `prefix`, `width`, `grow` | drag, arrows, or type |
+| `NumberField` | `value`, `onChange`, `min`, `max`, `step`, `unit`, `factor`, `decimals`, `prefix`, `width`, `grow`, `onEach`, `format`, `parse`, `scope` | drag, arrows, or type |
 | `Slider`, `SliderField` | as `NumberField`, with `min` and `max` required, `origin`, `scale` | `SliderField` adds the number |
 | `TextField` | `value`, `onChange`, `onSubmit`, `placeholder`, `lines`, `invalid` | |
 | `SearchField` | `value`, `onChange`, `placeholder` | Escape clears, then leaves |
@@ -70,10 +70,10 @@ Parts of a composite add a suffix to its `testID`: `x-input`, `opacity-number`, 
 | `AngleField` | `value`, `onChange` | Shift snaps to 15° |
 | `CurveEditor` | `value` [x1, y1, x2, y2], `onChange`, `presets` | |
 | `Panel`, `PanelHeader` | `style`; `title` or children, `actions` | |
-| `Section` | `id`, `title`, `defaultOpen`, `actions` | its state is stored by `id` across launches |
+| `Section` | `id`, `title`, `defaultOpen`, `expanded`, `actions` | its state is stored by `id` across launches; `expanded` holds it open meanwhile |
 | `PropertyGrid` | `labelWidth`, `keyframes` | `keyframes` keeps the column aligned |
-| `PropertyRow` | `changed`, `onReset`, `keyframe`, `tooltip` | any controls as children |
-| `NumberRow`, `SliderRow` | the field's, `defaultValue`, `keyframe` | dragging the label scrubs |
+| `PropertyRow` | `caption`, `changed`, `onReset`, `keyframe`, `tooltip` | any controls as children; `caption` is the text shown when `label` repeats the section |
+| `NumberRow`, `SliderRow` | the field's, `caption`, `defaultValue`, `keyframe` | dragging the label scrubs |
 | `TabBar` | `tabs` { value, label, icon? }, `value`, `onChange` | inside `PanelHeader` |
 | `ScrollArea` | `horizontal`, `contentStyle`, `scrollRef`, `onScroll` | |
 | `SplitPane`, `Pane` | `axis`, `onResize`; `size`, `minSize`, `maxSize`, `fixed` | |
@@ -84,6 +84,10 @@ Parts of a composite add a suffix to its `testID`: `x-input`, `opacity-number`, 
 
 Number entry reads `1920/2`, `(4+2)*3`, `+=10`, `*=2`, `*2` (from the current value), `120px` and `50%` (of the current value,
 unless the unit is %). Shift steps by 10, Alt by a tenth. `factor` shows a stored 0.8 as 80.
+
+Over a mixed value, `+=10` and the arrow keys call `onEach` with a function to apply to every value; a plain number calls
+`onChange`. `format` and `parse` give a field its own notation, such as a timecode; what `parse` returns `null` for is
+read as above. A change of `scope` (the selection) drops a half-typed number, so that it cannot land on another layer.
 
 ## Commands
 
