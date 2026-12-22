@@ -271,6 +271,14 @@ The window's tokens, icons and controls are in `tsx/native-studio-kit.tsx`, whic
 controls, whose colours come from the same tokens. A file that preview needs is listed in `PREVIEW_FILES`
 (`crates/supermotion/src/preview.rs`).
 
+The dock is `native-studio-timeline.tsx`. `-timeline-model.ts` holds its state for one store (view, rows, folds, drag
+feedback), and `-rows`, `-math`, `-hit` and `-edits` are pure. `-headers`, `-clips`, `-ruler` and `-bar` draw it, and
+`-commands.ts` lists what a menu, a palette or a shortcut can run. Only the rows in view are mounted, and a row keeps its
+identity until its layer changes. A drag replays its actions over the document as it was at the press
+(`REPLAY_GESTURE`), so its result depends only on where the pointer is, it is one undo step, and Escape replays nothing.
+`-media.ts` asks the studio host for film strips and waveforms in fixed chunks of the visible range, four at a time.
+`native-studio-graph.tsx` is the curve view of the same dock.
+
 A render still builds its own scratch app. Its bundle carries no player code and no `nsh/base`: the player is reached
 only through the `supermotion/player` alias, which a render points at a copy it writes and imports only on use. `host.ts`
 and `index.tsx` gained the registry and the preview branch, which a render never runs.
