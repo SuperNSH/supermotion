@@ -70,7 +70,9 @@ import {
   sameData,
   takesColorKeyframes,
   takesKeyframes,
+  withBaseColor,
   withBaseValue,
+  type ColorProp,
   type Keyframe,
   type KeyframeProp,
   type StudioBoxStyle,
@@ -156,6 +158,15 @@ export function setAnimated(layer: StudioLayer, prop: KeyframeProp, value: numbe
   if (merged === null) return layer;
   const based = withBaseValue(layer, prop, bounded);
   return merged === list ? based : { ...based, keyframes: { ...layer.keyframes, [prop]: merged } };
+}
+
+export function setAnimatedColor(layer: StudioLayer, prop: ColorProp, value: string, localFrame: number): StudioLayer {
+  const list = layer.colorKeyframes[prop];
+  if (list === undefined || list.length === 0) return withBaseColor(layer, prop, value);
+  const frame = clamp(Math.round(localFrame), 0, layer.duration - 1);
+  const merged = upsertKeyframe(list, frame, value, list.find((keyframe) => keyframe.frame === frame)?.easing ?? "linear");
+  if (merged === null || merged === list) return layer;
+  return { ...withBaseColor(layer, prop, value), colorKeyframes: { ...layer.colorKeyframes, [prop]: merged } };
 }
 
 export function mapAnimated(layer: StudioLayer, prop: KeyframeProp, map: (value: number) => number): StudioLayer {

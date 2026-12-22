@@ -75,6 +75,7 @@ import {
   movedBy,
   normalizeTransition,
   setAnimated,
+  setAnimatedColor,
   splitBlock,
   trimBlockStart,
   trimEnd,
@@ -89,12 +90,15 @@ import type { Cue } from "./text-motion";
 
 export type StudioTab = "inspector" | "animate" | "layers" | "project";
 export type StudioAlignEdge = "left" | "centerH" | "right" | "top" | "centerV" | "bottom";
+export type StudioAlignTarget = "stage" | "selection";
 export type StudioAxis = "horizontal" | "vertical";
 export type TrackProp = KeyframeProp | ColorProp;
 export type KeyframeRef = { id: string; prop: TrackProp; frame: number };
 export type CopiedKeyframe = { id: string; prop: TrackProp; offset: number; value: number | string; easing: StudioEasing };
 export type StudioSnapshot = StudioDocument & { compId: string; selectedIds: string[]; label: string };
-export type StudioGesture = { pushed: boolean; label?: string };
+export type StudioGesture = { pushed: boolean; label?: string; redo?: StudioSnapshot[] };
+export type LayerPatch = { id: string; patch: StudioLayerPatch };
+export type LayerValue = { id: string; prop: TrackProp; value: number | string };
 export type GestureBase = Pick<StudioState, "activeCompId" | "documents" | "selectedIds" | "selectedKeyframes" | "undoStack" | "redoStack" | "nextId" | "copies" | "inFrame" | "outFrame">;
 export type StudioState = {
   comps: StudioComp[];
@@ -129,6 +133,8 @@ export type StudioAction =
   | { type: "SELECT_TOOL"; tool: StudioTool }
   | { type: "ADD_LAYER"; kind: StudioKind; shape?: StudioShape; at?: { x: number; y: number }; src?: string; size?: { width: number; height: number }; duration?: number; cues?: Cue[]; from?: number; index?: number; parent?: string | null }
   | { type: "UPDATE_LAYER"; id: string; patch: StudioLayerPatch }
+  | { type: "UPDATE_LAYERS"; patches: LayerPatch[]; label?: string }
+  | { type: "SET_VALUES"; values: LayerValue[]; label?: string }
   | { type: "DELETE_SELECTED" }
   | { type: "DUPLICATE_SELECTED"; delta?: number }
   | { type: "COPY_SELECTED" }
@@ -140,7 +146,7 @@ export type StudioAction =
   | { type: "RESIZE_LAYER"; id: string; x: number; y: number; width: number; height: number }
   | { type: "ROTATE_LAYER"; id: string; rotation: number }
   | { type: "NUDGE_SELECTED"; dx: number; dy: number }
-  | { type: "ALIGN_SELECTED"; edge: StudioAlignEdge }
+  | { type: "ALIGN_SELECTED"; edge: StudioAlignEdge; to?: StudioAlignTarget }
   | { type: "REORDER_LAYER"; id: string; dir: "up" | "down" | "front" | "back" }
   | { type: "TOGGLE_VISIBLE"; id: string }
   | { type: "TOGGLE_LOCK"; id: string }
@@ -201,7 +207,7 @@ export type StudioAction =
   | { type: "SET_KEYFRAMES_EASING"; keys: KeyframeRef[]; easing: StudioEasing }
   | { type: "COPY_KEYFRAMES" }
   | { type: "PASTE_KEYFRAMES"; frame: number }
-  | { type: "DISTRIBUTE_SELECTED"; axis: StudioAxis }
+  | { type: "DISTRIBUTE_SELECTED"; axis: StudioAxis; to?: StudioAlignTarget }
   | { type: "MATCH_SIZE"; dimension: "width" | "height" | "both" }
   | { type: "FLIP"; axis: StudioAxis }
   | { type: "ADD_GUIDE"; axis: "x" | "y"; at: number }
@@ -213,7 +219,8 @@ export type StudioAction =
   | { type: "SET_MARKS"; inFrame: number | null; outFrame: number | null }
   | { type: "REPLAY_GESTURE"; base: GestureBase; actions: StudioAction[]; label?: string }
   | { type: "BEGIN_GESTURE"; label?: string }
-  | { type: "END_GESTURE" };
+  | { type: "END_GESTURE" }
+  | { type: "CANCEL_GESTURE" };
 
 const COPY_OFFSET = 16;
 const TOOLS: readonly StudioTool[] = ["select", "text", "shape", "badge", "hand", "razor", "slip"];
@@ -224,6 +231,8 @@ const DIRECTIONS: readonly ("up" | "down" | "front" | "back")[] = ["up", "down",
 
 const HISTORY_LABELS: Partial<Record<StudioAction["type"], string>> = {
   UPDATE_LAYER: "Edit layer",
+  UPDATE_LAYERS: "Edit layers",
+  SET_VALUES: "Edit layers",
   DELETE_SELECTED: "Delete",
   DUPLICATE_SELECTED: "Duplicate",
   PASTE_CLIPBOARD: "Paste",
@@ -277,6 +286,7 @@ const HISTORY_LABELS: Partial<Record<StudioAction["type"], string>> = {
 };
 
 function historyLabel(action: StudioAction): string {
+  if ((action.type === "UPDATE_LAYERS" || action.type === "SET_VALUES") && action.label !== undefined) return action.label;
   return action.type === "ADD_LAYER" ? `Add ${action.kind}` : (HISTORY_LABELS[action.type] ?? "Edit");
 }
 
@@ -326,6 +336,8 @@ const ACTION_FIELDS: Record<StudioAction["type"], ActionFields> = {
   SELECT_TOOL: { required: [["tool", "string"]], optional: [] },
   ADD_LAYER: { required: [["kind", "string"]], optional: [["shape", "string"], ["at", "object"], ["src", "string"], ["size", "object"], ["duration", "number"], ["cues", "array"], ["from", "number"], ["index", "number"], ["parent", "string|null"]] },
   UPDATE_LAYER: { required: [["id", "string"], ["patch", "object"]], optional: [] },
+  UPDATE_LAYERS: { required: [["patches", "array"]], optional: [["label", "string"]] },
+  SET_VALUES: { required: [["values", "array"]], optional: [["label", "string"]] },
   DELETE_SELECTED: { required: [], optional: [] },
   DUPLICATE_SELECTED: { required: [], optional: [["delta", "number"]] },
   COPY_SELECTED: { required: [], optional: [] },
@@ -337,7 +349,7 @@ const ACTION_FIELDS: Record<StudioAction["type"], ActionFields> = {
   RESIZE_LAYER: { required: [["id", "string"], ["x", "number"], ["y", "number"], ["width", "number"], ["height", "number"]], optional: [] },
   ROTATE_LAYER: { required: [["id", "string"], ["rotation", "number"]], optional: [] },
   NUDGE_SELECTED: { required: [["dx", "number"], ["dy", "number"]], optional: [] },
-  ALIGN_SELECTED: { required: [["edge", "string"]], optional: [] },
+  ALIGN_SELECTED: { required: [["edge", "string"]], optional: [["to", "string"]] },
   REORDER_LAYER: { required: [["id", "string"], ["dir", "string"]], optional: [] },
   TOGGLE_VISIBLE: { required: [["id", "string"]], optional: [] },
   TOGGLE_LOCK: { required: [["id", "string"]], optional: [] },
@@ -403,7 +415,7 @@ const ACTION_FIELDS: Record<StudioAction["type"], ActionFields> = {
   DELETE_KEYFRAMES: { required: [["keys", "array"]], optional: [] },
   COPY_KEYFRAMES: { required: [], optional: [] },
   PASTE_KEYFRAMES: { required: [["frame", "number"]], optional: [] },
-  DISTRIBUTE_SELECTED: { required: [["axis", "string"]], optional: [] },
+  DISTRIBUTE_SELECTED: { required: [["axis", "string"]], optional: [["to", "string"]] },
   MATCH_SIZE: { required: [["dimension", "string"]], optional: [] },
   FLIP: { required: [["axis", "string"]], optional: [] },
   ADD_GUIDE: { required: [["axis", "string"], ["at", "number"]], optional: [] },
@@ -414,6 +426,7 @@ const ACTION_FIELDS: Record<StudioAction["type"], ActionFields> = {
   JUMP_TO_HISTORY: { required: [["index", "number"]], optional: [] },
   BEGIN_GESTURE: { required: [], optional: [["label", "string"]] },
   END_GESTURE: { required: [], optional: [] },
+  CANCEL_GESTURE: { required: [], optional: [] },
 };
 
 function fieldMatches(value: unknown, kind: FieldKind): boolean {
@@ -610,7 +623,7 @@ function commit(state: StudioState, label: string, edit: (layers: StudioLayer[])
     selectedIds,
     undoStack: pushes ? push(state.undoStack, snapshotOf(state, doc, gesture?.label ?? label)) : state.undoStack,
     redoStack: pushes ? [] : state.redoStack,
-    gesture: pushes && gesture !== null ? { ...gesture, pushed: true } : gesture,
+    gesture: pushes && gesture !== null ? { ...gesture, pushed: true, ...(state.redoStack.length === 0 ? {} : { redo: state.redoStack }) } : gesture,
   };
 }
 
@@ -629,6 +642,14 @@ function redo(state: StudioState): StudioState {
   const snapshot = state.redoStack[state.redoStack.length - 1];
   if (snapshot === undefined) return state;
   return restore(state, snapshot, push(state.undoStack, snapshotOf(state, documentOf(state), snapshot.label)), state.redoStack.slice(0, -1));
+}
+
+function cancelGesture(state: StudioState): StudioState {
+  const { gesture } = state;
+  const before = state.undoStack[state.undoStack.length - 1];
+  if (gesture === null) return state;
+  if (!gesture.pushed || before === undefined) return apply(state, { gesture: null });
+  return restore(state, before, state.undoStack.slice(0, -1), gesture.redo ?? []);
 }
 
 type AddLayer = Extract<StudioAction, { type: "ADD_LAYER" }>;
@@ -808,9 +829,9 @@ function heldShift(layers: readonly StudioLayer[], roots: readonly StudioLayer[]
   return clamp(Math.round(delta), least, most);
 }
 
-function alignLayers(layers: StudioLayer[], targets: StudioLayer[], edge: StudioAlignEdge, comp: StudioComp, frame: number): StudioLayer[] {
+function alignLayers(layers: StudioLayer[], targets: StudioLayer[], edge: StudioAlignEdge, comp: StudioComp, frame: number, to: StudioAlignTarget): StudioLayer[] {
   const drawn = new Map(targets.map((layer) => [layer.id, drawnBounds(layers, layer, frame)]));
-  const box = targets.length === 1 ? { left: 0, top: 0, right: comp.width, bottom: comp.height } : selectionBounds([...drawn.values()]);
+  const box = to === "stage" ? { left: 0, top: 0, right: comp.width, bottom: comp.height } : selectionBounds([...drawn.values()]);
   if (box === null) return layers;
   const shift = (bounds: LayerBounds): [dx: number, dy: number] => {
     switch (edge) {
@@ -834,11 +855,11 @@ function alignLayers(layers: StudioLayer[], targets: StudioLayer[], edge: Studio
   });
 }
 
-function distributeLayers(layers: StudioLayer[], targets: StudioLayer[], axis: StudioAxis, frame: number): StudioLayer[] {
+function distributeLayers(layers: StudioLayer[], targets: StudioLayer[], axis: StudioAxis, frame: number, stage: StudioComp | null): StudioLayer[] {
   const [near, far] = axis === "horizontal" ? (["left", "right"] as const) : (["top", "bottom"] as const);
   const spans = targets.map((layer) => ({ layer, bounds: drawnBounds(layers, layer, frame) })).sort((a, b) => a.bounds[near] + a.bounds[far] - b.bounds[near] - b.bounds[far]);
-  const first = spans[0].bounds[near];
-  const last = spans[spans.length - 1].bounds[far];
+  const first = stage === null ? spans[0].bounds[near] : 0;
+  const last = stage === null ? spans[spans.length - 1].bounds[far] : axis === "horizontal" ? stage.width : stage.height;
   const used = spans.reduce((sum, { bounds }) => sum + bounds[far] - bounds[near], 0);
   const gap = (last - first - used) / (spans.length - 1);
   const shifts = new Map<string, number>();
@@ -847,7 +868,7 @@ function distributeLayers(layers: StudioLayer[], targets: StudioLayer[], axis: S
     shifts.set(layer.id, cursor - bounds[near]);
     cursor += bounds[far] - bounds[near] + gap;
   }
-  return mapLayers(layers, spans.slice(1, -1).map(({ layer }) => layer), (layer) => {
+  return mapLayers(layers, (stage === null ? spans.slice(1, -1) : spans).map(({ layer }) => layer), (layer) => {
     const by = shifts.get(layer.id) ?? 0;
     return axis === "horizontal" ? movedBy(layers, layer, by, 0, frame) : movedBy(layers, layer, 0, by, frame);
   });
@@ -1346,6 +1367,20 @@ function withLiveKeyframes(before: StudioState, next: StudioState): StudioState 
   return live.length === next.selectedKeyframes.length ? next : { ...next, selectedKeyframes: live };
 }
 
+function setValues(layers: StudioLayer[], values: readonly LayerValue[], frame: number): StudioLayer[] {
+  const wanted = new Map<string, LayerValue[]>();
+  for (const entry of values) if (isRecord(entry)) wanted.set(entry.id, [...(wanted.get(entry.id) ?? []), entry]);
+  const targets = layers.filter((layer) => wanted.has(layer.id) && !lockedIn(layers, layer));
+  return mapLayers(layers, targets, (layer) => {
+    const local = localOf(layers, layer, frame);
+    return (wanted.get(layer.id) ?? []).reduce((next, { prop, value }) => {
+      if (isKeyframeProp(prop)) return finite(value) && takesKeyframes(layer.kind, prop) ? setAnimated(next, prop, value, local) : next;
+      const color = typeof value === "string" ? normalizeColor(value) : null;
+      return color !== null && isColorProp(prop) && takesColorKeyframes(layer.kind, prop) ? setAnimatedColor(next, prop, color, local) : next;
+    }, layer);
+  });
+}
+
 function step(state: StudioState, action: StudioAction): StudioState {
   const comp = activeComp(state);
   const doc = documentOf(state);
@@ -1363,6 +1398,14 @@ function step(state: StudioState, action: StudioAction): StudioState {
       return change((layers) =>
         replaceLayer(layers, action.id, (layer) => (lockedIn(layers, layer) ? layer : applyPatch(layer, action.patch, spaceLength(layers, layer, total), state.frame - originOf(layers, layer), comp))),
       );
+    case "UPDATE_LAYERS":
+      return change((layers) => {
+        const patches = new Map(action.patches.filter((entry) => isRecord(entry) && isRecord(entry.patch)).map((entry) => [entry.id, entry.patch]));
+        const targets = layers.filter((layer) => patches.has(layer.id) && !lockedIn(layers, layer));
+        return mapLayers(layers, targets, (layer) => applyPatch(layer, patches.get(layer.id) ?? {}, spaceLength(layers, layer, total), state.frame - originOf(layers, layer), comp));
+      });
+    case "SET_VALUES":
+      return change((layers) => setValues(layers, action.values, state.frame));
     case "DELETE_SELECTED": {
       const doomed = unlockedBlocks(doc.layers, ids).flat();
       return doomed.length === 0 ? state : change((layers) => without(layers, doomed), { selection: [] });
@@ -1435,11 +1478,13 @@ function step(state: StudioState, action: StudioAction): StudioState {
     case "ALIGN_SELECTED": {
       if (comp === null || !EDGES.includes(action.edge)) return state;
       const targets = unlockedRoots(doc.layers, ids).filter((layer) => isVisual(layer.kind));
-      return targets.length === 0 ? state : change((layers) => alignLayers(layers, targets, action.edge, comp, state.frame));
+      return targets.length === 0 ? state : change((layers) => alignLayers(layers, targets, action.edge, comp, state.frame, action.to ?? (targets.length === 1 ? "stage" : "selection")));
     }
     case "DISTRIBUTE_SELECTED": {
       const targets = unlockedRoots(doc.layers, ids).filter((layer) => isVisual(layer.kind));
-      return targets.length < 3 || !AXES.includes(action.axis) ? state : change((layers) => distributeLayers(layers, targets, action.axis, state.frame));
+      const onStage = action.to === "stage" && comp !== null;
+      if (targets.length < (onStage ? 2 : 3) || !AXES.includes(action.axis)) return state;
+      return change((layers) => distributeLayers(layers, targets, action.axis, state.frame, onStage ? comp : null));
     }
     case "MATCH_SIZE": {
       const reference = layerById(doc.layers, ids[0] ?? null);
@@ -1701,6 +1746,8 @@ function step(state: StudioState, action: StudioAction): StudioState {
       return state.gesture !== null && !state.gesture.pushed ? state : apply(state, { gesture: { pushed: false, ...(action.label === undefined ? {} : { label: action.label }) } });
     case "END_GESTURE":
       return apply(state, { gesture: null });
+    case "CANCEL_GESTURE":
+      return cancelGesture(state);
   }
 }
 
