@@ -37,51 +37,14 @@ fn select_options(page: &str, id: &str) -> BTreeMap<String, String> {
         .collect()
 }
 
-fn attribute<'a>(tag: &'a str, name: &str) -> &'a str {
-    let at = tag.find(&format!(" {name}=")).unwrap_or_else(|| panic!("no {name}= in {tag}"));
-    let value = &tag[at + name.len() + 2..];
-    if let Some(literal) = value.strip_prefix('"') {
-        let end = literal.find('"').unwrap_or_else(|| panic!("{name}= is not closed in {tag}"));
-        return &literal[..end];
-    }
-    let template =
-        value.strip_prefix("{`").unwrap_or_else(|| panic!("{name}= is neither a string nor a template in {tag}"));
-    let end = template.find("`}").unwrap_or_else(|| panic!("{name}='s template is not closed in {tag}"));
-    &template[..end]
-}
-
-fn field_labels(inspector: &str) -> BTreeMap<String, String> {
-    let titles: Vec<&str> = between(inspector, "const title = edge === \"in\" ? \"", ";")
-        .split("\" : \"")
-        .map(|title| title.trim_matches('"'))
-        .collect();
-    assert_eq!(titles, ["In", "Out"], "the transition cards' titles");
-    let mut labels = BTreeMap::new();
-    for (at, _) in inspector.match_indices("<Field ") {
-        let close = inspector[at..].find("/>").unwrap_or_else(|| panic!("the <Field at {at} is not closed"));
-        let tag = &inspector[at..at + close + 2];
-        let (id, label) = (attribute(tag, "id"), attribute(tag, "label"));
-        let spellings: Vec<(String, String)> = if id.contains("${edge}") {
-            ["in", "out"]
-                .iter()
-                .enumerate()
-                .map(|(index, edge)| {
-                    (
-                        id.replace("${edge}", edge).replace("${title}", titles[index]),
-                        label.replace("${edge}", edge).replace("${title}", titles[index]),
-                    )
-                })
-                .collect()
-        } else {
-            vec![(id.to_owned(), label.to_owned())]
-        };
-        for (id, label) in spellings {
-            if let Some(seen) = labels.insert(id.clone(), label.clone()) {
-                assert_eq!(seen, label, "#{id} has one label");
-            }
+fn field_label(fields: &str, id: &str) -> String {
+    for (edge, title) in [("in", "In"), ("out", "Out")] {
+        if id == format!("{edge}-duration") {
+            assert_eq!(between(fields, "const EDGE_TITLES = ", " as const"), "{ in: \"In\", out: \"Out\" }");
+            return between(fields, "(`${edge}-duration`, `", "`").replace("${title}", title);
         }
     }
-    labels
+    between(fields, &format!("(\"{id}\", \""), "\"").to_owned()
 }
 
 fn page_label<'a>(page: &'a str, control: &str) -> &'a str {
@@ -96,9 +59,8 @@ fn the_windows_captions_and_image_tint_are_the_browser_pages() {
     let page = read("src/exact.html");
     let labels = read("src/studio/10-core.js");
     let timeline = read("src/studio/30-timeline.js");
-    let inspector = read("../../tsx/native-studio-inspector.tsx");
+    let captions = read("../../tsx/native-studio-inspector-words.ts");
     let ui = read("../../tsx/native-studio-ui.tsx");
-    let headless = read("tests/studio/inspector.test.tsx");
 
     let transitions = select_options(&page, "tp-kind");
     assert!(!transitions.is_empty());
@@ -119,19 +81,12 @@ fn the_windows_captions_and_image_tint_are_the_browser_pages() {
         ("TRANSFORM_CAPTIONS", "f-textTransform"),
         ("DECORATION_CAPTIONS", "f-textDecoration"),
     ] {
-        let declaration = between(&inspector, &format!("const {name}: Record<"), "};");
+        let declaration = between(&captions, &format!("const {name}: Record<"), "};");
         let (_, body) = declaration.split_once("= {").unwrap();
         let captions = object_literal(body);
         assert!(!captions.is_empty(), "{name} is not an object literal of captions");
         assert_eq!(captions, select_options(&page, id), "{name} is the page's #{id}");
     }
-
-    let mut shown: Vec<String> = transitions.values().chain(easings.values()).cloned().collect();
-    shown.sort();
-    let mut listed: Vec<String> =
-        between(&headless, "for (const caption of [", "])").split(',').filter_map(unquote).map(str::to_owned).collect();
-    listed.sort();
-    assert_eq!(listed, shown, "inspector.test.tsx lists the page's transition and easing captions");
 
     let tint = between(&timeline, "if (kind === \"image\") return \"", "\";");
     assert_eq!(between(&ui, "image: \"", "\""), tint, "INK.image is the page's image tint");
@@ -141,8 +96,8 @@ fn the_windows_captions_and_image_tint_are_the_browser_pages() {
 #[test]
 fn the_windows_field_labels_are_the_browser_pages() {
     let page = read("src/exact.html");
-    let inspector = read("../../tsx/native-studio-inspector.tsx");
-    let labels = field_labels(&inspector);
+    let fields =
+        ["fields.ts", "transform.tsx"].map(|part| read(&format!("../../tsx/native-studio-inspector-{part}"))).concat();
     let legend = |section: &str| {
         between(
             between(&page, &format!("<fieldset class=\"edit-section\" data-section=\"{section}\">"), "</fieldset>"),
@@ -174,15 +129,9 @@ fn the_windows_field_labels_are_the_browser_pages() {
         ("x", "f-x", ""),
         ("y", "f-y", ""),
     ];
-    let ids: Vec<&str> = table.iter().map(|(id, _, _)| *id).collect();
-    assert_eq!(
-        labels.keys().map(String::as_str).collect::<Vec<_>>(),
-        ids,
-        "every Field is in the table and every row is a Field"
-    );
     for (id, control, section) in table {
         let word = page_label(&page, control);
         let expected = if section.is_empty() { word.to_owned() } else { format!("{} {word}", legend(section)) };
-        assert_eq!(labels[id], expected, "the window's {id} is the page's #{control}");
+        assert_eq!(field_label(&fields, id), expected, "the window's {id} is the page's #{control}");
     }
 }

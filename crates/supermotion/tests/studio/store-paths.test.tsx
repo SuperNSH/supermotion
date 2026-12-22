@@ -16,13 +16,12 @@ test("the studio reads the wrapper's paths after the entry module has run, loads
   await app.waitUntil(() => texts().some((t) => t === "Loaded" || t.startsWith("Not loaded: filesystem read")), { timeout: 5000 });
   if (real) {
     expect(texts().filter((t) => t === "Loaded").length).toBe(2);
-    await app.press("label:Layers tab");
-    expect(texts().some((t) => t === "Overlay layers · 1")).toBe(true);
+    await app.press("id:tab-layers");
     expect(app.count("label:Select layer From sidecar")).toBe(1);
   } else {
     expect(texts().some((t) => t.startsWith("Not loaded: filesystem read")), "a headless engine cannot read files, and the studio says so").toBe(true);
   }
-  await app.press("label:Project tab");
+  await app.press("id:tab-project");
   expect(texts().some((t) => t.endsWith("/store-paths-scene.studio.json")), "the Project tab names the sidecar").toBe(true);
   expect(texts().some((t) => t.startsWith("No entry:"))).toBe(false);
   if (real) {

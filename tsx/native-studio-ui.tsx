@@ -1,5 +1,5 @@
-import { Text, View, effect, signal, untracked, type JSX, type TextStyle, type ViewStyle } from "nsh";
-import { Button, Input, Slider, Switch, Tab, Tabs } from "nsh/base";
+import { Text, View, type JSX, type TextStyle, type ViewStyle } from "nsh";
+import { Button, Slider } from "nsh/base";
 
 import { DISABLED_OPACITY, FIGURES, PALETTES, RADIUS, TRACK_PALETTES, TYPE } from "./native-studio-theme";
 
@@ -34,40 +34,17 @@ export const INK = {
 export const STUDIO_FONT_SIZE = TYPE.body.fontSize;
 export const TRACK_HEIGHT = 24;
 const ICON_SIZE = 28;
-const NUMBER_WIDTH = 96;
-const FIELD_LABEL_WIDTH = 80;
-const FIELD_VALUE_WIDTH = 44;
 
 export const LABEL: TextStyle = { color: INK.muted, fontSize: TYPE.small.fontSize, fontWeight: 600 };
-export const MUTED: TextStyle = { color: INK.muted, fontSize: STUDIO_FONT_SIZE };
 export const TABULAR = FIGURES;
 export const TRACK_STYLE: ViewStyle = { height: 18, justifyContent: "center" };
 export const INDICATOR_STYLE: ViewStyle = { height: 3, borderRadius: 2, backgroundColor: INK.border };
 export const RANGE_STYLE: ViewStyle = { height: 3, borderRadius: 2, backgroundColor: INK.blue };
 export const THUMB_STYLE: ViewStyle = { width: 12, height: 12, borderRadius: 6, backgroundColor: INK.text };
-export const INPUT_STYLE: TextStyle = {
-  height: 30,
-  paddingHorizontal: 10,
-  borderRadius: RADIUS.control,
-  borderWidth: 1,
-  borderColor: INK.border,
-  backgroundColor: DARK.field,
-  color: INK.text,
-  fontSize: TYPE.body.fontSize,
-};
 export const PANEL_STYLE: ViewStyle = { backgroundColor: INK.panel, borderRadius: RADIUS.panel, borderWidth: 1, borderColor: INK.border };
 
 export function disabled(is: boolean): ViewStyle {
   return is ? { opacity: DISABLED_OPACITY } : {};
-}
-
-export function displayNumber(value: number): string {
-  const rounded = Math.round(value * 100) / 100;
-  return rounded === 0 ? "0" : String(rounded);
-}
-
-export function percent(value: number): string {
-  return displayNumber(value * 100);
 }
 
 type ButtonTone = "default" | "accent" | "danger";
@@ -130,40 +107,6 @@ export function StudioButton(props: {
   );
 }
 
-function switchOn(props: { checked: () => boolean }): boolean {
-  return props.checked();
-}
-
-function switchOff(props: { disabled?: boolean }): boolean {
-  return props.disabled ?? false;
-}
-
-export function StudioSwitch(props: { label: string; checked: () => boolean; onChange: (checked: boolean) => void; testID?: string; disabled?: boolean }) {
-  return (
-    <Switch
-      testID={props.testID}
-      accessibilityLabel={props.label}
-      checked={switchOn(props)}
-      disabled={switchOff(props)}
-      onChange={(e) => props.onChange(e.checked)}
-      trackStyle={{ width: 30, height: 16, borderRadius: 8, backgroundColor: switchOn(props) ? DARK.accentFill : DARK.lineStrong, padding: 2 }}
-      thumbStyle={{ width: 12, height: 12, borderRadius: 6, backgroundColor: INK.white, transform: `translateX(${switchOn(props) ? 14 : 0}px)` }}
-    />
-  );
-}
-
-export function Section(props: { title: string; children?: JSX.Element; right?: JSX.Element }) {
-  return (
-    <View style={{ gap: 8 }}>
-      <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
-        <Text style={LABEL}>{props.title}</Text>
-        {props.right}
-      </View>
-      {props.children}
-    </View>
-  );
-}
-
 export type DragHandlers = { onDragStart?: () => void; onDragEnd?: () => void };
 
 export function StudioSlider(props: {
@@ -211,92 +154,6 @@ export function StudioSlider(props: {
   );
 }
 
-export function Field(props: {
-  id: string;
-  label: string;
-  min: number;
-  max: number;
-  step: number;
-  value: () => number;
-  format?: (value: number) => string;
-  onChange: (value: number) => void;
-  disabled?: boolean;
-} & DragHandlers) {
-  return (
-    <View style={{ flexDirection: "row", alignItems: "center", gap: 8, ...disabled(props.disabled ?? false) }}>
-      <Text style={{ width: FIELD_LABEL_WIDTH, color: INK.muted, fontSize: 11, numberOfLines: 1 }}>{props.label}</Text>
-      <StudioSlider testID={`inspector-${props.id}`} label={props.label} style={{ flex: 1 }} min={props.min} max={props.max} step={props.step} value={props.value} onChange={props.onChange} onDragStart={props.onDragStart} onDragEnd={props.onDragEnd} disabled={props.disabled ?? false} />
-      <View testID={`${props.id}-value`} style={{ width: FIELD_VALUE_WIDTH, alignItems: "flex-end" }}>
-        <Text style={{ color: INK.text, fontSize: 11, ...TABULAR }}>{(props.format ?? displayNumber)(props.value())}</Text>
-      </View>
-    </View>
-  );
-}
-
-export type Typing = { onFocus: () => void; onChange: () => void; onSubmit: () => void };
-
-export function NumberField(props: { id: string; label: string; name?: string; value: () => number; onChange: (value: number) => void; width?: number; min?: number; max?: number; integer?: boolean; disabled?: boolean; typing?: Typing }) {
-  const draft = signal(displayNumber(props.value()));
-  effect(() => {
-    const current = props.value();
-    untracked(() => {
-      if (Number(untracked(draft)) !== current) draft.set(displayNumber(current));
-    });
-  });
-  const reseed = (): void => draft.set(displayNumber(props.value()));
-  return (
-    <View style={{ flexDirection: "row", alignItems: "center", gap: 6, ...disabled(props.disabled ?? false) }}>
-      <Text style={{ width: 52, color: INK.muted, fontSize: 11, numberOfLines: 1, ...TABULAR }}>{props.label}</Text>
-      <Input
-        testID={props.id}
-        accessibilityLabel={props.name ?? props.label}
-        disabled={props.disabled ?? false}
-        value={draft()}
-        style={{ ...INPUT_STYLE, width: props.width ?? NUMBER_WIDTH, height: 26, paddingHorizontal: 8, fontSize: 12, ...TABULAR }}
-        onFocus={props.typing?.onFocus}
-        onChange={(e) => {
-          props.typing?.onChange();
-          draft.set(e.value);
-          const parsed = Number(e.value);
-          if (e.value.trim() === "" || !Number.isFinite(parsed)) return;
-          let next = props.integer ? Math.round(parsed) : parsed;
-          if (props.min !== undefined) next = Math.max(props.min, next);
-          if (props.max !== undefined) next = Math.min(props.max, next);
-          props.onChange(next);
-        }}
-        // why: a dispatch from an Input's blur re-renders the thunk child under the pointer and nsh drops that press, so a blur ends no session.
-        onBlur={reseed}
-        onSubmit={() => {
-          props.typing?.onSubmit();
-          reseed();
-        }}
-      />
-    </View>
-  );
-}
-
-export function ChipRow(props: { children: JSX.Element }) {
-  return <View style={{ flexDirection: "row", gap: 6, flexWrap: "wrap" }}>{props.children}</View>;
-}
-
-export function StudioTabs<T extends string>(props: { tabs: [T, string][]; active: () => T; onSelect: (tab: T) => void }) {
-  return (
-    <Tabs style={{ flexDirection: "row", borderBottomWidth: 1, borderBottomColor: INK.border }} indicatorStyle={{ height: 2, backgroundColor: INK.blue, marginBottom: -1 }}>
-      {props.tabs.map(([id, title]) => (
-        <Tab
-          testID={`tab-${id}`}
-          accessibilityLabel={`${title} tab`}
-          selected={props.active() === id}
-          onPress={() => props.onSelect(id)}
-          style={{ flex: 1, paddingVertical: 10, alignItems: "center" }}
-        >
-          <Text style={{ color: props.active() === id ? INK.text : INK.muted, fontSize: STUDIO_FONT_SIZE, fontWeight: props.active() === id ? 700 : 600 }}>{title}</Text>
-        </Tab>
-      ))}
-    </Tabs>
-  );
-}
-
 export function Kbd(props: { children: string }) {
   return (
     <View style={{ paddingHorizontal: 6, height: 20, borderRadius: 4, borderWidth: 1, borderColor: INK.border, backgroundColor: INK.card, alignItems: "center", justifyContent: "center", minWidth: 20 }}>
@@ -311,8 +168,4 @@ export function Row(props: { children: JSX.Element; gap?: number; style?: ViewSt
 
 export function Spacer(props: { width?: number }) {
   return <View style={{ width: props.width ?? 8 }} />;
-}
-
-export function Dot(props: { color: string; size?: number }) {
-  return <View style={{ width: props.size ?? 8, height: props.size ?? 8, borderRadius: (props.size ?? 8) / 2, backgroundColor: props.color }} />;
 }
