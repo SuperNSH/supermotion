@@ -1,0 +1,134 @@
+{
+  "format": 2,
+  "compositions": {
+    "main": {
+      "layers": [
+        {
+          "id": "clip",
+          "kind": "video",
+          "name": "Clip",
+          "visible": true,
+          "locked": false,
+          "from": 0,
+          "duration": 50,
+          "x": 20,
+          "y": 20,
+          "width": 320,
+          "height": 200,
+          "rotation": 0,
+          "opacity": 1,
+          "scale": 1,
+          "shadow": null,
+          "keyframes": {},
+          "transitionIn": null,
+          "transitionOut": null,
+          "stroke": "#ffffff",
+          "strokeWidth": 3,
+          "radius": 16,
+          "src": "media/loop.mp4",
+          "fit": "cover",
+          "trim": 0.5,
+          "rate": 1.5,
+          "volume": 0.8,
+          "fadeIn": 10,
+          "fadeOut": 15,
+          "pan": -0.5
+        },
+        {
+          "id": "looped",
+          "kind": "video",
+          "name": "Looped",
+          "visible": true,
+          "locked": false,
+          "from": 10,
+          "duration": 50,
+          "x": 360,
+          "y": 20,
+          "width": 240,
+          "height": 135,
+          "rotation": 0,
+          "opacity": 1,
+          "scale": 1,
+          "shadow": null,
+          "keyframes": {},
+          "transitionIn": null,
+          "transitionOut": null,
+          "stroke": null,
+          "strokeWidth": 0,
+          "radius": 0,
+          "src": "media/loop.mp4",
+          "fit": "fill",
+          "loop": true,
+          "muted": true
+        },
+        {
+          "id": "music",
+          "kind": "audio",
+          "name": "Music",
+          "visible": true,
+          "locked": false,
+          "from": 5,
+          "duration": 55,
+          "keyframes": {
+            "volume": [
+              {
+                "frame": 0,
+                "value": 0,
+                "easing": "easeOut"
+              },
+              {
+                "frame": 20,
+                "value": 0.6,
+                "easing": "linear"
+              },
+              {
+                "frame": 54,
+                "value": 0.2,
+                "easing": "linear"
+              }
+            ]
+          },
+          "src": "media/bed.wav",
+          "trim": 1.25,
+          "loop": true,
+          "pan": 0.25
+        },
+        {
+          "id": "note",
+          "kind": "audio",
+          "name": "Note",
+          "visible": true,
+          "locked": false,
+          "from": 0,
+          "duration": 30,
+          "keyframes": {},
+          "src": "media/bed.wav",
+          "parent": "muted"
+        },
+        {
+          "id": "muted",
+          "kind": "group",
+          "name": "Muted",
+          "visible": false,
+          "locked": false,
+          "from": 0,
+          "duration": 60,
+          "x": 0,
+          "y": 0,
+          "width": 320,
+          "height": 240,
+          "rotation": 0,
+          "opacity": 1,
+          "scale": 1,
+          "shadow": null,
+          "keyframes": {},
+          "transitionIn": null,
+          "transitionOut": null
+        }
+      ],
+      "props": {
+        "title": "Hello"
+      }
+    }
+  }
+}

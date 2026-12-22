@@ -4,25 +4,27 @@ import { graphemes } from "./graphemes";
 import { ConfigContext, FrameContext } from "./host";
 import { useKit } from "./kit";
 import { interpolate, random } from "./math";
-import { fontVariantOf } from "./style";
+import {
+  atLeast,
+  fail,
+  finite,
+  kitArgs,
+  positive,
+  resolveFont,
+  setCanvasFont,
+  textStyle,
+  type Font,
+  type TextBy,
+  type TextFont,
+  type TextLayout,
+  type TextUnit,
+} from "./text-layout";
 
-export type TextBy = "char" | "word" | "line";
+export type { TextBy, TextFont, TextUnit } from "./text-layout";
 
 export const textPresets = ["rise", "fade", "drop", "scale", "blur", "wave", "flip", "slide", "typewriter", "bounce"] as const;
 
 export type TextPreset = (typeof textPresets)[number];
-
-export type TextFont = {
-  fontFamily?: string;
-  fontSize?: number;
-  fontWeight?: number;
-  fontStyle?: "normal" | "italic";
-  fontVariant?: TextStyle["fontVariant"];
-  letterSpacing?: number;
-  lineHeight?: number;
-  textAlign?: "left" | "center" | "right" | "justify";
-  color?: string;
-};
 
 export type TextMeasure = {
   width: number;
@@ -30,15 +32,6 @@ export type TextMeasure = {
   ascent: number;
   descent: number;
   lines: { text: string; width: number }[];
-};
-
-export type TextUnit = {
-  text: string;
-  line: number;
-  x: number;
-  y: number;
-  width: number;
-  height: number;
 };
 
 export type MeasureOptions = TextFont & {
@@ -153,27 +146,6 @@ export type TextPathProps = TextFont & {
   offset?: number;
 };
 
-type TextLayout = {
-  by: TextBy;
-  width: number;
-  height: number;
-  ascent: number;
-  descent: number;
-  units: TextUnit[];
-};
-
-type Font = {
-  fontFamily: string | null;
-  fontSize: number;
-  fontWeight: number;
-  fontStyle: "normal" | "italic";
-  fontVariant: string;
-  letterSpacing: number;
-  lineHeight: number;
-  align: "left" | "center" | "right" | "justify";
-  color: string | undefined;
-};
-
 type Pose = {
   opacity: number;
   x: number;
@@ -185,31 +157,11 @@ type Pose = {
 
 type Placed = { unit: TextUnit; index: number };
 
-const DEFAULT_FONT_SIZE = 48;
 const DEFAULT_STAGGER: Record<TextBy, number> = { char: 2, word: 5, line: 12 };
 const DEFAULT_CHARSET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789!@#$%&*+?";
 const FILL: ViewStyle = { position: "absolute", left: 0, top: 0, width: "100%", height: "100%" };
 const REST: Pose = { opacity: 1, x: 0, y: 0, scale: 1, rotateX: 0, blur: 0 };
 const HIDDEN: Pose = { opacity: 0, x: 0, y: 0, scale: 1, rotateX: 0, blur: 0 };
-
-function fail(component: string, message: string): never {
-  throw new Error(`${component}: ${message}`);
-}
-
-function finite(component: string, name: string, value: number): number {
-  if (!Number.isFinite(value)) fail(component, `${name} must be a finite number, not ${value}`);
-  return value;
-}
-
-function atLeast(component: string, name: string, value: number, least: number): number {
-  if (!Number.isFinite(value) || value < least) fail(component, `${name} must be a number from ${least}, not ${value}`);
-  return value;
-}
-
-function positive(component: string, name: string, value: number): number {
-  if (!Number.isFinite(value) || value <= 0) fail(component, `${name} must be a positive number, not ${value}`);
-  return value;
-}
 
 function whole(component: string, name: string, value: number, least: number): number {
   if (!Number.isInteger(value) || value < least) {
@@ -246,37 +198,6 @@ function textPreset(component: string, value: string): TextPreset {
   return fail(component, `preset must be one of ${textPresets.join(", ")}, not "${value}"`);
 }
 
-function resolveFont(component: string, font: TextFont, defaultVariant = ""): Font {
-  const fontWeight = atLeast(component, "fontWeight", font.fontWeight ?? 400, 1);
-  if (fontWeight > 1000) fail(component, `fontWeight must be at most 1000, not ${fontWeight}`);
-  return {
-    fontFamily: font.fontFamily ?? null,
-    fontSize: positive(component, "fontSize", font.fontSize ?? DEFAULT_FONT_SIZE),
-    fontWeight,
-    fontStyle: font.fontStyle ?? "normal",
-    fontVariant: fontVariantOf(component, font.fontVariant, defaultVariant),
-    letterSpacing: finite(component, "letterSpacing", font.letterSpacing ?? 0),
-    lineHeight: atLeast(component, "lineHeight", font.lineHeight ?? 0, 0),
-    align: font.textAlign ?? "left",
-    color: font.color,
-  };
-}
-
-function textStyle(font: Font): TextStyle {
-  const style: TextStyle = {
-    fontSize: font.fontSize,
-    fontWeight: font.fontWeight,
-    fontStyle: font.fontStyle,
-    letterSpacing: font.letterSpacing,
-    textAlign: font.align,
-  };
-  if (font.fontFamily !== null) style.fontFamily = font.fontFamily;
-  if (font.fontVariant !== "") style.fontVariant = font.fontVariant;
-  if (font.lineHeight > 0) style.lineHeight = font.lineHeight;
-  if (font.color !== undefined) style.color = font.color;
-  return style;
-}
-
 function placedStyle(unit: TextUnit, font: Font): TextStyle {
   return {
     ...textStyle(font),
@@ -302,27 +223,6 @@ function inked(value: TextLayout | null): Placed[] {
 
 function colored(font: Font, props: TextFont): () => Font {
   return () => ({ ...font, color: props.color });
-}
-
-function kitArgs(
-  font: Font,
-  text: string,
-  extra: { by?: TextBy; maxWidth?: number; maxLines?: number },
-): Record<string, unknown> {
-  return {
-    text,
-    fontFamily: font.fontFamily,
-    fontSize: font.fontSize,
-    fontWeight: font.fontWeight,
-    fontStyle: font.fontStyle,
-    fontVariant: font.fontVariant,
-    letterSpacing: font.letterSpacing,
-    lineHeight: font.lineHeight,
-    align: font.align,
-    by: extra.by ?? "char",
-    maxWidth: extra.maxWidth ?? null,
-    maxLines: extra.maxLines ?? 0,
-  };
 }
 
 function estimateWidth(font: Font, line: string): number {
@@ -752,15 +652,6 @@ export function Scramble(props: ScrambleProps): JSX.Element {
   const frame = FrameContext().frame;
   const painted = colored(font, props);
   return <Text style={textStyle(painted())}>{scrambled(characters, resolveAt, charset, frame())}</Text>;
-}
-
-function setCanvasFont(context: CanvasRenderingContext2D, font: Font): void {
-  const variants = font.fontVariant.split(" ");
-  const italic = font.fontStyle === "italic" ? "italic " : "";
-  const caps = variants.includes("small-caps") ? "small-caps " : "";
-  context.font = `${italic}${caps}${font.fontWeight} ${font.fontSize}px ${font.fontFamily ?? "Inter"}`;
-  const numeric = variants.filter((name) => name !== "small-caps").join(" ");
-  context.fontVariantNumeric = numeric === "" ? "normal" : numeric;
 }
 
 function canvasSize(layout: TextLayout, pad: number): ViewStyle {

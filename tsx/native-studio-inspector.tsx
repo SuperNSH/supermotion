@@ -18,14 +18,13 @@ import {
   MAX_STROKE_WIDTH,
   MAX_TEXT_WIDTH,
   MAX_TRANSITION,
-  sample,
+  propAt,
   TEXT_TRANSFORMS,
   STUDIO_FONT_FAMILIES,
   type KeyframeProp,
   type StudioAlign,
   type StudioAlignEdge,
   type StudioBlendMode,
-  type StudioEasing,
   type StudioFill,
   type StudioFit,
   type StudioFontStyle,
@@ -49,7 +48,7 @@ const SWATCHES = ["#ffffff", "#0b1220", "#4f8cff", "#34d399", "#f5b541", "#fb718
 const SHAPES: readonly StudioShape[] = ["rect", "ellipse", "triangle", "star", "line", "arrow"];
 const WEIGHTS = [300, 400, 500, 600, 700, 800];
 const ALIGNS: readonly StudioAlign[] = ["left", "center", "right"];
-const EASINGS: readonly StudioEasing[] = ["linear", "easeIn", "easeOut", "easeInOut", "spring"];
+const EASINGS = ["linear", "easeIn", "easeOut", "easeInOut", "spring"] as const;
 const TRANSITIONS: readonly TransitionKind[] = ["fade", "slideUp", "slideDown", "slideLeft", "slideRight", "scalePop", "blur", "wipe", "circleIris"];
 const KEYFRAME_PROPS: readonly KeyframeProp[] = ["x", "y", "scale", "rotation", "opacity"];
 const ALIGNMENTS: readonly (readonly [StudioAlignEdge, string, string])[] = [
@@ -72,7 +71,7 @@ const TABS: [StudioTab, string][] = [
   ["layers", "Layers"],
   ["project", "Project"],
 ];
-const KIND_COLORS: Record<StudioKind, string> = { text: INK.amber, shape: INK.violet, badge: INK.emerald, image: INK.image };
+const KIND_COLORS: Record<StudioKind, string> = { text: INK.amber, shape: INK.violet, badge: INK.emerald, image: INK.image, video: INK.blue, audio: INK.emerald, group: INK.muted, caption: INK.amber };
 const TEXT_PRESETS: [string, (size: FrameSize) => StudioLayerPatch][] = [
   ["Title", (size) => ({ text: { fontSize: Math.round(size.height / 11), fontWeight: 700 }, y: size.height * 0.44, height: size.height * 0.12 })],
   ["Subtitle", (size) => ({ text: { fontSize: Math.round(size.height / 16), fontWeight: 500 }, y: size.height * 0.57, height: size.height * 0.08 })],
@@ -90,7 +89,7 @@ const TRANSFORM_CAPTIONS: Record<StudioTextTransform, string> = { none: "None", 
 const DECORATION_CAPTIONS: Record<StudioTextDecoration, string> = { none: "None", underline: "Underline", "line-through": "Line through" };
 // why: the browser page's words for the same identifiers (exact.html's selects and TRANSITION_LABELS), so both studios name a transition or easing alike.
 const TRANSITION_CAPTIONS: Record<TransitionKind, string> = { fade: "Fade", slideUp: "Slide Up", slideDown: "Slide Down", slideLeft: "Slide Left", slideRight: "Slide Right", scalePop: "Scale Pop", blur: "Blur", wipe: "Wipe", circleIris: "Circle Iris" };
-const EASING_CAPTIONS: Record<StudioEasing, string> = { linear: "Linear", easeIn: "Ease in", easeOut: "Ease out", easeInOut: "Ease in out", spring: "Spring" };
+const EASING_CAPTIONS: Record<(typeof EASINGS)[number], string> = { linear: "Linear", easeIn: "Ease in", easeOut: "Ease out", easeInOut: "Ease in out", spring: "Spring" };
 const DEFAULT_SHADOW = { color: "#00000080", x: 0, y: 4, blur: 12 };
 const percentWithUnit = (value: number): string => `${percent(value)}%`;
 const FALLBACK_TRANSITION: StudioTransition = { kind: "fade", duration: DEFAULT_TRANSITION, easing: "easeOut" };
@@ -255,8 +254,8 @@ function SingleLayer(props: { store: StudioStore; layer: () => StudioLayer }) {
   const nameTyping = typingGesture(store);
   const textTyping = typingGesture(store);
   const srcTyping = typingGesture(store);
-  const local = () => clamp(store.state().frame - l().from, 0, l().duration - 1);
-  const at = (prop: KeyframeProp): number => sample(l().keyframes[prop], local(), l()[prop]);
+  const local = () => clamp(store.frame() - l().from, 0, l().duration - 1);
+  const at = (prop: KeyframeProp): number => propAt(l(), prop, local());
   const lastFill = (): Map<string, string> => {
     let fills = LAST_FILL.get(store);
     if (fills === undefined) {
@@ -567,10 +566,10 @@ function AnimateTab(props: { store: StudioStore }) {
 function AnimateLayer(props: { store: StudioStore; layer: () => StudioLayer }) {
   const store = props.store;
   const l = props.layer;
-  const local = () => store.state().frame - l().from;
+  const local = () => store.frame() - l().from;
   return (
     <>
-      <Text style={{ color: INK.muted, fontSize: 11, ...TABULAR }}>{`Frame ${store.state().frame} · local ${local()}`}</Text>
+      <Text style={{ color: INK.muted, fontSize: 11, ...TABULAR }}>{`Frame ${store.frame()} · local ${local()}`}</Text>
       <Section title="Keyframes">
         {KEYFRAME_PROPS.map((prop) => (
           <KeyframeCard store={store} layer={l} prop={prop} />
@@ -591,8 +590,8 @@ function KeyframeCard(props: { store: StudioStore; layer: () => StudioLayer; pro
   const prop = props.prop;
   const locked = () => l().locked;
   const list = () => l().keyframes[prop] ?? [];
-  const at = () => clamp(Math.round(store.state().frame - l().from), 0, l().duration - 1);
-  const sampled = () => sample(list(), at(), l()[prop]);
+  const at = () => clamp(Math.round(store.frame() - l().from), 0, l().duration - 1);
+  const sampled = () => propAt(l(), prop, at());
   const valueTyping = typingGesture(store);
   const toggle = () => {
     const frame = at();
@@ -795,7 +794,7 @@ function ProjectTab(props: { store: StudioStore; copyStatus: Signal<string> }) {
   const player = store.player;
   const entry = () => player.current();
   const duration = () => store.comp()?.duration ?? 0;
-  const tsx = () => exportStudioTsx(store.state());
+  const tsx = () => exportStudioTsx(store.ui());
   const preview = () => tsx().split("\n").slice(0, PREVIEW_LINES).join("\n");
   const mp4Line = () => mp4StatusText(store.mp4Status(), store.mp4Message());
   const exportError = signal("");
@@ -829,7 +828,7 @@ function ProjectTab(props: { store: StudioStore; copyStatus: Signal<string> }) {
         <ChipRow>
           <Each of={player.entries()} key={(item) => item.id}>
             {(item) => (
-              <StudioButton label={`Show composition ${item().id}`} selected={() => store.state().activeCompId === item().id} onPress={() => store.dispatch({ type: "SWITCH_COMP", id: item().id })}>
+              <StudioButton label={`Show composition ${item().id}`} selected={() => store.ui().activeCompId === item().id} onPress={() => store.dispatch({ type: "SWITCH_COMP", id: item().id })}>
                 {item().id}
               </StudioButton>
             )}
@@ -889,9 +888,9 @@ function ProjectTab(props: { store: StudioStore; copyStatus: Signal<string> }) {
         </Scroll>
       </Section>
       <Section title="Preview">
-        <SwitchRow label="Loop the preview" checked={() => store.state().loop} onChange={(on) => { if (on !== store.state().loop) store.dispatch({ type: "TOGGLE_LOOP" }); }} />
-        <SwitchRow label="Safe guides" checked={() => store.state().safeAreas} onChange={() => store.dispatch({ type: "TOGGLE_SAFE" })} />
-        <SwitchRow label="Background grid" checked={() => store.state().grid} onChange={() => store.dispatch({ type: "TOGGLE_GRID" })} />
+        <SwitchRow label="Loop the preview" checked={() => store.ui().loop} onChange={(on) => { if (on !== store.ui().loop) store.dispatch({ type: "TOGGLE_LOOP" }); }} />
+        <SwitchRow label="Safe guides" checked={() => store.ui().safeAreas} onChange={() => store.dispatch({ type: "TOGGLE_SAFE" })} />
+        <SwitchRow label="Background grid" checked={() => store.ui().grid} onChange={() => store.dispatch({ type: "TOGGLE_GRID" })} />
       </Section>
     </>
   );

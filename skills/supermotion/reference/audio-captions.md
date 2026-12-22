@@ -86,6 +86,7 @@ Analysis hooks decode the first audio stream via `ffmpeg` (mono 22.05 kHz, max 2
 | Export | Signature | Notes |
 |---|---|---|
 | `Captions` | `<Captions words mode? preset? stylePreset? placement? = "bottom" safeArea? = true maxLines? = 2 maxWords? = 4 maxGapMs? = 600 offsetMs? style? wordStyle? activeStyle? spokenStyle? upcomingStyle? renderWord? />` | `mode`: `"page"`, `"word"`, `"highlight"`, `"karaoke"`, `"reveal"`, `"pop"`, `"pill"`. `preset`: `"glass"`, `"clean"`, `"bold"`, `"news"`, `"neon"`, `"tiktok"`. Explicit `preset` overrides `stylePreset` and `<ThemeProvider>`. |
+| `CueText` | `<CueText cues mode? = "plain" activeColor? = "#ffd54a" style? outline? />` | `cues`: `{ from, to, text, words? }[]` in frames from the enclosing `<Sequence>`, one shown at a time. `mode`: `"plain"`, `"karaoke"` (words stay lit), `"word"` (the spoken word is lit), `"pop"` (it also scales). `outline`: `{ color, width }`. The studio's Copy TSX writes it for caption layers. |
 | `captionPages` | `(words, { maxWords?, maxGapMs?, maxEm? }?) => CaptionPage[]` | Groups words into pages (`spaceBefore: false` glues tokens without counting toward `maxWords`). |
 | `captionPageAt` / `captionWordAt` | `(pages, ms) => number` / `(words, ms) => number` | Active page/word index at `ms` (`-1` if none). |
 | `startsRightToLeft` | `(words) => boolean` | Detects RTL script on a page (flips karaoke sweep). |

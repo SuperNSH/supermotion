@@ -15,7 +15,7 @@ const KEY_COLUMN = 104;
 
 function step(store: StudioStore, by: number): void {
   if (store.selection().length > 0) store.dispatch({ type: "NUDGE_SELECTED", dx: by, dy: 0 });
-  else store.dispatch({ type: "SEEK", frame: store.state().frame + by });
+  else store.dispatch({ type: "SEEK", frame: store.frame() + by });
 }
 
 function nudge(store: StudioStore, dy: number): void {
@@ -47,7 +47,7 @@ const SHORTCUTS: Record<string, Run> = {
   end: (store) => store.dispatch({ type: "SEEK", frame: (store.comp()?.duration ?? 1) - 1 }),
   i: (store) => store.dispatch({ type: "SET_IN" }),
   o: (store) => store.dispatch({ type: "SET_OUT" }),
-  m: (store) => store.dispatch({ type: "ADD_MARKER", frame: store.state().frame }),
+  m: (store) => store.dispatch({ type: "ADD_MARKER", frame: store.frame() }),
   l: (store) => store.dispatch({ type: "TOGGLE_LOOP" }),
   "mod+z": (store) => store.dispatch({ type: "UNDO" }),
   "mod+shift+z": (store) => store.dispatch({ type: "REDO" }),

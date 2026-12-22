@@ -1,0 +1,129 @@
+import type { CanvasRenderingContext2D, TextStyle } from "nsh";
+
+import { fontVariantOf } from "./style";
+
+export type TextBy = "char" | "word" | "line";
+
+export type TextFont = {
+  fontFamily?: string;
+  fontSize?: number;
+  fontWeight?: number;
+  fontStyle?: "normal" | "italic";
+  fontVariant?: TextStyle["fontVariant"];
+  letterSpacing?: number;
+  lineHeight?: number;
+  textAlign?: "left" | "center" | "right" | "justify";
+  color?: string;
+};
+
+export type TextUnit = {
+  text: string;
+  line: number;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+};
+
+export type TextLayout = {
+  by: TextBy;
+  width: number;
+  height: number;
+  ascent: number;
+  descent: number;
+  units: TextUnit[];
+};
+
+export type Font = {
+  fontFamily: string | null;
+  fontSize: number;
+  fontWeight: number;
+  fontStyle: "normal" | "italic";
+  fontVariant: string;
+  letterSpacing: number;
+  lineHeight: number;
+  align: "left" | "center" | "right" | "justify";
+  color: string | undefined;
+};
+
+export const DEFAULT_FONT_SIZE = 48;
+
+export function fail(component: string, message: string): never {
+  throw new Error(`${component}: ${message}`);
+}
+
+export function finite(component: string, name: string, value: number): number {
+  if (!Number.isFinite(value)) fail(component, `${name} must be a finite number, not ${value}`);
+  return value;
+}
+
+export function atLeast(component: string, name: string, value: number, least: number): number {
+  if (!Number.isFinite(value) || value < least) fail(component, `${name} must be a number from ${least}, not ${value}`);
+  return value;
+}
+
+export function positive(component: string, name: string, value: number): number {
+  if (!Number.isFinite(value) || value <= 0) fail(component, `${name} must be a positive number, not ${value}`);
+  return value;
+}
+
+export function resolveFont(component: string, font: TextFont, defaultVariant = ""): Font {
+  const fontWeight = atLeast(component, "fontWeight", font.fontWeight ?? 400, 1);
+  if (fontWeight > 1000) fail(component, `fontWeight must be at most 1000, not ${fontWeight}`);
+  return {
+    fontFamily: font.fontFamily ?? null,
+    fontSize: positive(component, "fontSize", font.fontSize ?? DEFAULT_FONT_SIZE),
+    fontWeight,
+    fontStyle: font.fontStyle ?? "normal",
+    fontVariant: fontVariantOf(component, font.fontVariant, defaultVariant),
+    letterSpacing: finite(component, "letterSpacing", font.letterSpacing ?? 0),
+    lineHeight: atLeast(component, "lineHeight", font.lineHeight ?? 0, 0),
+    align: font.textAlign ?? "left",
+    color: font.color,
+  };
+}
+
+export function textStyle(font: Font): TextStyle {
+  const style: TextStyle = {
+    fontSize: font.fontSize,
+    fontWeight: font.fontWeight,
+    fontStyle: font.fontStyle,
+    letterSpacing: font.letterSpacing,
+    textAlign: font.align,
+  };
+  if (font.fontFamily !== null) style.fontFamily = font.fontFamily;
+  if (font.fontVariant !== "") style.fontVariant = font.fontVariant;
+  if (font.lineHeight > 0) style.lineHeight = font.lineHeight;
+  if (font.color !== undefined) style.color = font.color;
+  return style;
+}
+
+export function kitArgs(
+  font: Font,
+  text: string,
+  extra: { by?: TextBy; maxWidth?: number; maxLines?: number },
+): Record<string, unknown> {
+  return {
+    text,
+    fontFamily: font.fontFamily,
+    fontSize: font.fontSize,
+    fontWeight: font.fontWeight,
+    fontStyle: font.fontStyle,
+    fontVariant: font.fontVariant,
+    letterSpacing: font.letterSpacing,
+    lineHeight: font.lineHeight,
+    align: font.align,
+    by: extra.by ?? "char",
+    maxWidth: extra.maxWidth ?? null,
+    maxLines: extra.maxLines ?? 0,
+  };
+}
+
+export function setCanvasFont(context: CanvasRenderingContext2D, font: Font): void {
+  const variants = font.fontVariant.split(" ");
+  const italic = font.fontStyle === "italic" ? "italic " : "";
+  const caps = variants.includes("small-caps") ? "small-caps " : "";
+  context.font = `${italic}${caps}${font.fontWeight} ${font.fontSize}px ${font.fontFamily ?? "Inter"}`;
+  const numeric = variants.filter((name) => name !== "small-caps").join(" ");
+  context.fontVariantNumeric = numeric === "" ? "normal" : numeric;
+}

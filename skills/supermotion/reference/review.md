@@ -117,7 +117,7 @@ Five OFL families ship inside `nsh-render` and render identically offline on eve
 - **Add strip:** Title, Subtitle, Lower third, Pill, Shape, Arrow.
 - **Timeline:** a track per composition, `<Sequence name>` and overlay layer. Clips drag to move and trim at the edges; tracks lock and hide; markers and in/out points sit on the ruler.
 - **Sidebar tabs:** Style, Motion (keyframes with easings, in and out transitions), Layers (reorder, lock, hide, align), Project (Save, Copy TSX, Export MP4).
-- **Files:** Save writes `<entry>.studio.json`. `supermotion render|still|frames ENTRY --studio <entry>.studio.json` paints those layers. Copy TSX puts them on the clipboard as a TSX module. Export MP4 writes `out/<composition>.mp4` beside the entry.
+- **Files:** Save writes `<entry>.studio.json`. `supermotion render|still|frames ENTRY --studio <entry>.studio.json` paints those layers. Copy TSX puts them on the clipboard as a TSX module. The file is `"format": 1` until a layer needs format 2: groups (`parent`), video, audio and caption layers, `filters`, `mask`, `scaleX`/`scaleY`, outlined or animated text, keyframes on size, style and colour, `cubic-bezier(...)`, `hold`, `bounceOut` and `elasticOut` easings, guides, marker colours and composition `props`. A format 1 file that holds one of those is refused with its path. Export MP4 writes `out/<composition>.mp4` beside the entry.
 
 | Keys | Action |
 |---|---|

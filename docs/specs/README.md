@@ -23,13 +23,17 @@ where it runs; delete it afterwards.
 
 ## What the model covers
 
-Every action of the TypeScript reducer that changes documents, history, selection or the transport is an
+Every format 1 action of the TypeScript reducer that changes documents, history, selection or the transport is an
 action of `Next`: SelectTool, AddLayer, UpdateLayer (three fields: x, opacity, duration), DeleteSelected,
 DuplicateSelected, CopySelected, PasteClipboard, SelectLayer, ToggleSelectLayer, ClearSelection,
 MoveSelected, ResizeLayer, RotateLayer, NudgeSelected, AlignSelected, ReorderLayer, ToggleVisible,
 ToggleLock, SplitClipAt, TrimClipStart, TrimClipEnd, MoveClip, SetKeyframe, DeleteKeyframe,
 SetKeyframeEasing, SetTransition, AddMarker, DeleteMarker, Seek, SetIn, SetOut, ClearMarks, TogglePlay,
 SetRate, SetZoom, SetPan, Undo, Redo, SwitchComp, LoadSidecar, MarkSaved, BeginGesture, EndGesture.
+The model has flat layers only. Groups, colour keyframes, keyframe sets, guides, media and the other format 2 actions
+keep the same invariants and are outside it; `crates/supermotion/tests/studio/format2-actions.test.tsx` checks them on
+the real reducer: after every step of seeded random runs the file reads back as it was written, the selection exists,
+locked layers are unchanged and undo and redo are exact inverses.
 Markers live inside each composition's document (`docs[cid].markers`), as they do in the TypeScript
 `StudioDocument`.
 
