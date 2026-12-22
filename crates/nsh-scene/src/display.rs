@@ -624,6 +624,15 @@ impl DisplayList {
         }
     }
 
+    pub fn visit_top_and_nested_mut(&mut self, f: &mut impl FnMut(&mut DisplayItem, bool)) {
+        for item in Arc::make_mut(&mut self.items) {
+            f(item, false);
+            if let Some(from) = shader_from_mut(item) {
+                Arc::make_mut(from).visit_mut(&mut |item| f(item, true));
+            }
+        }
+    }
+
     pub fn push(&mut self, item: DisplayItem) {
         Arc::make_mut(&mut self.items).push(item);
     }

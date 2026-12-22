@@ -21,9 +21,13 @@ use symphonia::{
 
 #[cfg(test)]
 use crate::Duck;
+#[cfg(target_os = "macos")]
+use crate::apple::pcm::PcmReader;
 use crate::{
-    AudioInput, LoopCurve, MediaError,
+    AudioInput, LoopCurve, MediaError, USER_LOG_TARGET,
+    biquad::{Coefficients, StereoBiquad},
     duck::{Ducker, ducker_for, voice_spans},
+    loudness::{LoudnessMeasure, Meter, silent_mix},
     master::{Limiter, MASTER_RATE, declick},
     mp4,
     stretch::Stretch,
@@ -57,10 +61,37 @@ pub(crate) struct Mixer {
     next_frame: u64,
     emitted: u64,
     limiter: Limiter,
+    gain: f32,
     raw: Vec<f32>,
 }
 
 impl Mixer {
+    pub(crate) fn open(clips: &[AudioInput], duration_s: f64, loudness: Option<f64>) -> Result<Self, MediaError> {
+        let mut mixer = Self::new(clips, duration_s)?;
+        if let Some(target) = loudness {
+            let measured = Self::new(clips, duration_s)?.measure()?.ok_or_else(silent_mix)?;
+            if let Some(message) = measured.shortfall(target) {
+                log::warn!(target: USER_LOG_TARGET, "{message}");
+            }
+            mixer.gain = 10f64.powf(measured.gain_db(target) / 20.0) as f32;
+        }
+        Ok(mixer)
+    }
+
+    fn measure(mut self) -> Result<Option<LoudnessMeasure>, MediaError> {
+        let mut meter = Meter::new();
+        let mut block = Vec::new();
+        while self.next_block(&mut block)? > 0 {
+            block.as_chunks::<2>().0.iter().for_each(|frame| meter.push(*frame));
+        }
+        Ok(meter.finish())
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn emitted(&self) -> u64 {
+        self.emitted
+    }
+
     pub(crate) fn new(clips: &[AudioInput], duration_s: f64) -> Result<Self, MediaError> {
         if !duration_s.is_finite() || duration_s < 0.0 {
             return Err(MediaError::invalid_config(format!(
@@ -70,7 +101,7 @@ impl Mixer {
         let mut shapes = Vec::with_capacity(clips.len());
         for clip in clips {
             let source = Source::open(&clip.path, clip.stream_index)?;
-            shapes.push((source.format.is_some_and(|(_, channels)| channels.count() == 1), source.seconds));
+            shapes.push((source.is_mono(), source.seconds()));
         }
         let lengths: Vec<Option<f64>> = shapes.iter().map(|&(_, seconds)| seconds).collect();
         let voices = voice_spans(clips, &lengths, duration_s);
@@ -117,6 +148,7 @@ impl Mixer {
                 stretch,
                 recording: clip.looped.then(Vec::new),
                 replay: None,
+                filters: clip_filters(clip),
                 state: State::Waiting,
             });
         }
@@ -126,6 +158,7 @@ impl Mixer {
             next_frame: 0,
             emitted: 0,
             limiter: Limiter::new(),
+            gain: 1.0,
             raw: Vec::new(),
         })
     }
@@ -145,6 +178,9 @@ impl Mixer {
             self.mix_raw()?;
         }
         self.limiter.pop(frames, out);
+        if self.gain != 1.0 {
+            out.iter_mut().for_each(|sample| *sample *= self.gain);
+        }
         self.emitted += frames as u64;
         Ok(frames)
     }
@@ -168,8 +204,16 @@ impl Mixer {
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
 pub(crate) fn to_i16(sample: f32) -> i16 {
     (sample * 32767.0).round() as i16
+}
+
+fn clip_filters(clip: &AudioInput) -> Vec<StereoBiquad> {
+    let rate = f64::from(MIX_RATE);
+    let highpass = clip.highpass_hz.map(|cutoff| Coefficients::highpass(cutoff, rate));
+    let lowpass = clip.lowpass_hz.map(|cutoff| Coefficients::lowpass(cutoff, rate));
+    highpass.into_iter().chain(lowpass).map(StereoBiquad::new).collect()
 }
 
 fn frames_at(seconds: f64) -> u64 {
@@ -178,7 +222,7 @@ fn frames_at(seconds: f64) -> u64 {
 
 enum State {
     Waiting,
-    Playing(Box<Source>),
+    Playing(Source),
     Done,
 }
 
@@ -229,6 +273,7 @@ struct Clip {
     stretch: Option<Stretch>,
     recording: Option<Vec<[f32; 2]>>,
     replay: Option<Vec<[f32; 2]>>,
+    filters: Vec<StereoBiquad>,
     state: State,
 }
 
@@ -253,6 +298,12 @@ impl Clip {
                 exhausted = true;
                 break;
             };
+            let [left, right] = if self.filters.is_empty() {
+                [left, right]
+            } else {
+                let input = [f64::from(left), f64::from(right)];
+                self.filters.iter_mut().fold(input, |frame, filter| filter.process(frame)).map(|sample| sample as f32)
+            };
             let mut gain = self.volume * self.declick(timeline);
             if !self.envelope.points.is_empty() {
                 let frames = if self.repeat_curve { self.pass.saturating_sub(1) } else { timeline - self.start };
@@ -276,7 +327,7 @@ impl Clip {
     }
 
     fn reopen(&mut self) -> Result<(), MediaError> {
-        self.state = State::Playing(Box::new(Source::open(&self.path, self.stream)?));
+        self.state = State::Playing(Source::open(&self.path, self.stream)?);
         self.consumed = 0;
         if let Some(stretch) = &mut self.stretch {
             stretch.reset();
@@ -364,7 +415,62 @@ impl Clip {
     }
 }
 
-struct Source {
+enum Source {
+    Symphonia(Box<FileSource>),
+    #[cfg(target_os = "macos")]
+    Apple(Box<PcmReader>),
+}
+
+impl Source {
+    #[cfg(not(target_os = "macos"))]
+    fn open(path: &Path, stream: usize) -> Result<Self, MediaError> {
+        FileSource::open(path, stream).map(|source| Self::Symphonia(Box::new(source)))
+    }
+
+    #[cfg(target_os = "macos")]
+    fn open(path: &Path, stream: usize) -> Result<Self, MediaError> {
+        let source = FileSource::open(path, stream);
+        // why: symphonia plays only the low half band of an HE-AAC file, at half the rate AVFoundation reports.
+        let half_band = |apple: &PcmReader| match &source {
+            Ok(source) => source.aac && apple.rate > f64::from(source.rate),
+            Err(_) => true,
+        };
+        let wants_apple = source.as_ref().map_or(path.is_file(), |source| source.aac);
+        if wants_apple
+            && let Ok(apple) = PcmReader::open(path, stream)
+            && half_band(&apple)
+        {
+            return Ok(Self::Apple(Box::new(apple)));
+        }
+        source.map(|source| Self::Symphonia(Box::new(source)))
+    }
+
+    fn frame(&mut self, index: u64) -> Result<Option<[f32; 2]>, MediaError> {
+        match self {
+            Self::Symphonia(source) => source.frame(index),
+            #[cfg(target_os = "macos")]
+            Self::Apple(source) => source.frame(index),
+        }
+    }
+
+    fn is_mono(&self) -> bool {
+        match self {
+            Self::Symphonia(source) => source.format.is_some_and(|(_, channels)| channels.count() == 1),
+            #[cfg(target_os = "macos")]
+            Self::Apple(source) => source.mono,
+        }
+    }
+
+    fn seconds(&self) -> Option<f64> {
+        match self {
+            Self::Symphonia(source) => source.seconds,
+            #[cfg(target_os = "macos")]
+            Self::Apple(source) => source.seconds,
+        }
+    }
+}
+
+struct FileSource {
     path: PathBuf,
     reader: Box<dyn FormatReader>,
     decoder: Box<dyn Decoder>,
@@ -382,9 +488,11 @@ struct Source {
     keep_from: u64,
     skip: u64,
     seconds: Option<f64>,
+    #[cfg(target_os = "macos")]
+    aac: bool,
 }
 
-impl Source {
+impl FileSource {
     fn open(path: &Path, stream: usize) -> Result<Self, MediaError> {
         let file = File::open(path).map_err(|error| MediaError::io(format!("open audio {}", path.display()), error))?;
         let mut hint = Hint::new();
@@ -414,9 +522,9 @@ impl Source {
         };
         let ordinal = stream;
         let seconds = params.n_frames.zip(params.sample_rate).map(|(frames, rate)| frames as f64 / f64::from(rate));
-        let decoder = get_codecs()
-            .make(&params, &DecoderOptions::default())
-            .map_err(|error| audio_failure(path, &format!("no decoder for this codec: {error}")))?;
+        let decoder = get_codecs().make(&params, &DecoderOptions::default()).map_err(|error| {
+            audio_failure(path, &format!("no decoder for this codec ({error}); use --encoder ffmpeg"))
+        })?;
         let mut source = Self {
             path: path.to_path_buf(),
             reader,
@@ -435,6 +543,8 @@ impl Source {
             keep_from: 0,
             skip: 0,
             seconds,
+            #[cfg(target_os = "macos")]
+            aac: params.codec == CODEC_TYPE_AAC,
         };
         // why: a container does not always state the rate and layout; the first decoded buffer does.
         while source.format.is_none() && !source.ended {
@@ -1413,5 +1523,150 @@ pub(crate) mod tests {
         assert_eq!(to_i16(1.0), 32_767);
         assert_eq!(to_i16(-1.0), -32_767);
         assert_eq!(to_i16(0.0), 0);
+    }
+
+    fn noise_wav(path: &Path, seconds: f64, amplitude: f64) {
+        let mut state = 0x2545_F491u32;
+        let samples: Vec<i16> = (0..(96_000.0 * seconds) as usize)
+            .map(|index| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                let swell = 0.55 + 0.45 * (2.0 * PI * 0.4 * (index / 2) as f64 / 48_000.0).sin();
+                (f64::from(state as i32) / 2f64.powi(31) * amplitude * swell * 32_767.0) as i16
+            })
+            .collect();
+        write_wav(path, 48_000, 2, &samples);
+    }
+
+    fn mix_with_ffmpeg(dir: &Path, clips: &[AudioInput], duration_s: f64, loudness: Option<f64>) -> Option<Vec<f32>> {
+        let output = dir.join("ffmpeg-mix.wav");
+        crate::encode_audio(&output, clips, duration_s, None, loudness, || false).ok()?;
+        ffmpeg_decode(&output)
+    }
+
+    fn drain(mut mixer: Mixer) -> Vec<f32> {
+        let (mut all, mut block) = (Vec::new(), Vec::new());
+        while mixer.next_block(&mut block).unwrap() > 0 {
+            all.extend_from_slice(&block);
+        }
+        all
+    }
+
+    fn difference_db(ours: &[f32], theirs: &[f32]) -> f64 {
+        let energy = |samples: &mut dyn Iterator<Item = f64>| samples.map(|value| value * value).sum::<f64>();
+        let error = energy(&mut ours.iter().zip(theirs).map(|(a, b)| f64::from(a - b)));
+        10.0 * (error / energy(&mut theirs.iter().map(|value| f64::from(*value)))).log10()
+    }
+
+    #[test]
+    fn filtered_clips_match_ffmpeg_to_60_decibels() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("noise.wav");
+        noise_wav(&path, 1.0, 0.4);
+        for (lowpass, highpass) in [(Some(900.0), None), (None, Some(2_500.0)), (Some(6_000.0), Some(300.0))] {
+            let mut input = clip(&path);
+            (input.lowpass_hz, input.highpass_hz) = (lowpass, highpass);
+            input.trim_start_s = 0.1;
+            let ours = mix_all(std::slice::from_ref(&input), 0.8);
+            let Some(theirs) = mix_with_ffmpeg(dir.path(), &[input], 0.8, None) else {
+                eprintln!("skipping: ffmpeg is not available");
+                return;
+            };
+            assert_eq!(ours.len(), theirs.len());
+            let difference = difference_db(&ours, &theirs);
+            assert!(difference < -60.0, "{lowpass:?} {highpass:?}: {difference:.1} dB");
+        }
+    }
+
+    #[test]
+    fn loudness_matches_ffmpeg_within_a_fifth_of_a_decibel() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("noise.wav");
+        noise_wav(&path, 6.0, 0.25);
+        for target in [-30.0, -16.0, -5.0] {
+            let clips = [clip(&path)];
+            let ours = drain(Mixer::open(&clips, 6.0, Some(target)).unwrap());
+            let Some(theirs) = mix_with_ffmpeg(dir.path(), &clips, 6.0, Some(target)) else {
+                eprintln!("skipping: ffmpeg is not available");
+                return;
+            };
+            let level = |samples: &[f32]| 10.0 * samples.iter().map(|v| f64::from(v * v)).sum::<f64>().log10();
+            let gap = level(&ours) - level(&theirs);
+            assert!(gap.abs() < 0.2, "target {target}: {gap:.3} dB apart");
+        }
+    }
+
+    #[test]
+    fn a_loudness_target_is_reached_and_peaks_stay_under_the_true_peak_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("noise.wav");
+        noise_wav(&path, 4.0, 0.2);
+        let measure = |mixed: &[f32]| {
+            let mut meter = Meter::new();
+            mixed.as_chunks::<2>().0.iter().for_each(|frame| meter.push(*frame));
+            meter.finish().unwrap()
+        };
+        let quiet = measure(&drain(Mixer::open(&[clip(&path)], 4.0, Some(-24.0)).unwrap()));
+        assert!((quiet.integrated_lufs + 24.0).abs() < 0.05, "{quiet:?}");
+        let loud = measure(&drain(Mixer::open(&[clip(&path)], 4.0, Some(-5.0)).unwrap()));
+        assert!((loud.true_peak_dbtp + 1.5).abs() < 0.05, "{loud:?}");
+        assert!(loud.integrated_lufs < -5.0, "{loud:?}");
+    }
+
+    #[test]
+    fn a_silent_mix_cannot_be_normalized() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("silence.wav");
+        write_wav(&path, 48_000, 1, &[0; 48_000]);
+        let error = Mixer::open(&[clip(&path)], 1.0, Some(-14.0)).err().expect("silence is refused");
+        assert!(error.to_string().contains("the mix is silent"), "{error}");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_opus_clip_plays_in_time_with_ffmpeg() {
+        let dir = tempfile::tempdir().unwrap();
+        let (wav, opus) = (dir.path().join("click.wav"), dir.path().join("click.ogg"));
+        click_wav(&wav);
+        if !ffmpeg_encode(&wav, &opus, &["-c:a", "libopus", "-b:a", "192k"]) {
+            eprintln!("skipping: ffmpeg cannot write Opus");
+            return;
+        }
+        let ours = mix_all(&[clip(&opus)], 1.0);
+        let theirs = ffmpeg_decode(&opus).expect("ffmpeg decodes its own file");
+        let (ours_at, theirs_at) = (onset(&ours).expect("a click"), onset(&theirs).expect("a click"));
+        assert!(ours_at.abs_diff(theirs_at) <= 2, "the click is at {ours_at}, with ffmpeg at {theirs_at}");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn he_aac_keeps_its_high_band_and_its_timing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (wav, he_aac) = (dir.path().join("tone.wav"), dir.path().join("tone.m4a"));
+        noise_wav(&wav, 2.0, 0.6);
+        let mut sound = std::fs::read(&wav).unwrap();
+        sound[44..44 + 24_000 * 4].fill(0);
+        std::fs::write(&wav, sound).unwrap();
+        let encoded = Command::new("/usr/bin/afconvert")
+            .args(["-f", "m4af", "-d", "aach", "-b", "48000"])
+            .args([&wav, &he_aac])
+            .stderr(Stdio::null())
+            .status();
+        if !encoded.is_ok_and(|status| status.success()) {
+            eprintln!("skipping: afconvert cannot write HE-AAC");
+            return;
+        }
+        let mixed = mix_all(&[clip(&he_aac)], 2.0);
+        let mut filter = StereoBiquad::new(Coefficients::highpass(14_000.0, 48_000.0));
+        let high = mixed[2 * 48_000..2 * 72_000]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|frame| filter.process(frame.map(f64::from))[0]);
+        let level = (high.map(|sample| sample * sample).sum::<f64>() / 24_000.0).sqrt();
+        assert!(level > 0.02, "the band above 14 kHz is at {level}");
+        let start = onset(&mixed).expect("a sound");
+        assert!(start.abs_diff(24_000) < 1_500, "the sound starts at frame {start}");
     }
 }

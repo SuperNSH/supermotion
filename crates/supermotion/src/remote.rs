@@ -84,6 +84,11 @@ pub fn fetch(url: &str) -> Result<PathBuf, Error> {
     fetch_file(url).map_err(Error::invalid)
 }
 
+pub(crate) fn media_directory() -> Result<PathBuf, String> {
+    let cache = current().cache;
+    std::path::absolute(cache.join(MEDIA)).map_err(|error| format!("the cache folder {}: {error}", cache.display()))
+}
+
 fn fetch_file(url: &str) -> Result<PathBuf, String> {
     let access = current();
     if !access.network {
@@ -97,8 +102,7 @@ fn fetch_file(url: &str) -> Result<PathBuf, String> {
         return Ok(path.clone());
     }
     let key = blake3::hash(url.as_bytes()).to_hex().to_string();
-    let dir = std::path::absolute(access.cache.join(MEDIA))
-        .map_err(|error| format!("the cache folder {}: {error}", access.cache.display()))?;
+    let dir = media_directory()?;
     let path = share(dir.join(&key), || {
         if let Some(path) = cached(&dir, &key) {
             return Ok(path);
@@ -483,7 +487,7 @@ fn is_private_v6(ip: Ipv6Addr) -> bool {
         || first & 0xff00 == 0xff00
 }
 
-fn extension(bytes: &[u8], url: &str, content_type: Option<&str>) -> String {
+pub(crate) fn extension(bytes: &[u8], url: &str, content_type: Option<&str>) -> String {
     sniff(bytes)
         .map(str::to_owned)
         .or_else(|| content_type.and_then(type_extension).map(str::to_owned))
@@ -495,7 +499,7 @@ fn at(bytes: &[u8], start: usize, pattern: &[u8]) -> bool {
     bytes.get(start..start + pattern.len()) == Some(pattern)
 }
 
-fn sniff(bytes: &[u8]) -> Option<&'static str> {
+pub(crate) fn sniff(bytes: &[u8]) -> Option<&'static str> {
     let kind = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         "png"
     } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
@@ -510,6 +514,10 @@ fn sniff(bytes: &[u8]) -> Option<&'static str> {
         "m4a"
     } else if at(bytes, 4, b"ftyp") && at(bytes, 8, b"qt  ") {
         "mov"
+    } else if at(bytes, 4, b"ftyp") && (at(bytes, 8, b"avif") || at(bytes, 8, b"avis")) {
+        "avif"
+    } else if at(bytes, 4, b"ftyp") && [b"heic", b"heix", b"mif1"].iter().any(|brand| at(bytes, 8, *brand)) {
+        "heic"
     } else if at(bytes, 4, b"ftyp") {
         "mp4"
     } else if bytes.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
@@ -544,6 +552,9 @@ fn type_extension(content_type: &str) -> Option<&'static str> {
         "image/gif" => "gif",
         "image/webp" => "webp",
         "image/svg+xml" => "svg",
+        "image/apng" => "apng",
+        "image/avif" => "avif",
+        "image/heic" | "image/heif" => "heic",
         "video/mp4" => "mp4",
         "video/quicktime" => "mov",
         "video/webm" => "webm",

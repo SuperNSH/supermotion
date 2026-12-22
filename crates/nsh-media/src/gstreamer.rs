@@ -264,8 +264,13 @@ pub(crate) fn wav_header(frames: u64) -> Result<[u8; 44], MediaError> {
 }
 
 /// Writes the whole mix of `clips` to a WAV file at `path`, before the pipeline starts reading it.
-pub(crate) fn write_mix_wav(path: &Path, clips: &[AudioInput], duration_s: f64) -> Result<(), MediaError> {
-    let mut mixer = Mixer::new(clips, duration_s)?;
+pub(crate) fn write_mix_wav(
+    path: &Path,
+    clips: &[AudioInput],
+    duration_s: f64,
+    loudness: Option<f64>,
+) -> Result<(), MediaError> {
+    let mut mixer = Mixer::open(clips, duration_s, loudness)?;
     let mut file = File::create(path).map_err(|error| MediaError::io(format!("create {}", path.display()), error))?;
     let io = |error: std::io::Error| MediaError::io(format!("write {}", path.display()), error);
     file.write_all(&wav_header(mixer.total_frames())?).map_err(io)?;
@@ -354,7 +359,7 @@ impl GStreamerEncoder {
         let wav = audio_name.map(|_| audio_path(&config.output));
         // A partial WAV is removed on error; the mixing error is the one to report.
         if let Some(wav) = &wav
-            && let Err(error) = write_mix_wav(wav, &config.audio, config.duration_s())
+            && let Err(error) = write_mix_wav(wav, &config.audio, config.duration_s(), config.loudness)
         {
             let _ = std::fs::remove_file(wav);
             return Err(error);
@@ -786,7 +791,7 @@ mod tests {
     fn the_mix_wav_has_a_header_and_every_frame() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("mix.wav");
-        write_mix_wav(&path, &[], 0.5).unwrap();
+        write_mix_wav(&path, &[], 0.5, None).unwrap();
         let bytes = std::fs::read(&path).unwrap();
         assert_eq!(bytes.len(), 44 + 24_000 * 4);
         assert_eq!(&bytes[36..40], b"data");

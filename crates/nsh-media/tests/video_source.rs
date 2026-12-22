@@ -13,7 +13,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use nsh_media::{DecoderKill, Decoders, FrameSize, HARD_DECODER_CAP, VideoSource, code, ffmpeg_binary, probe_source};
+use nsh_media::{
+    DecoderKill, Decoders, FrameSize, HARD_DECODER_CAP, ToneMapping, VideoSource, View, code, ffmpeg_binary,
+    probe_source,
+};
 
 fn have_ffmpeg() -> bool {
     let available = Command::new(ffmpeg_binary()).arg("-version").output().is_ok_and(|output| output.status.success());
@@ -542,4 +545,52 @@ fn eight_clips_on_each_of_six_frames_start_eight_decoders_and_idle_ones_end() {
         pool.end_pass();
     }
     assert_eq!(killer.running(), 0, "decoders no frame used for 30 passes are ended");
+}
+
+#[test]
+fn a_reduced_picture_is_close_to_the_average_of_the_full_one() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let sdr: &[&str] = &["-pix_fmt", "yuv420p", "-color_range", "tv", "-colorspace", "bt709"];
+    let pq: &[&str] = &[
+        "-pix_fmt",
+        "yuv420p10le",
+        "-color_primaries",
+        "bt2020",
+        "-color_trc",
+        "smpte2084",
+        "-colorspace",
+        "bt2020nc",
+    ];
+    for (name, codec, tags) in [("sdr.mp4", "libx264", sdr), ("pq.mp4", "libx265", pq)] {
+        let path = dir.path().join(name);
+        let input = ["-f", "lavfi", "-i", "testsrc2=size=1280x720:rate=30:duration=0.2", "-c:v", codec];
+        ffmpeg(dir.path(), &[&input, tags, &[name]].concat());
+        let source = VideoSource::open(&path, &DecoderKill::default()).unwrap();
+        let mut decoders = Decoders::new(DecoderKill::default(), 2);
+        let mut view = |level| {
+            let view = View { level, tone: ToneMapping::Auto };
+            decoders.picture(&source, 3, view).unwrap()
+        };
+        let full = view(0);
+        for level in 1..=4usize {
+            let small = view(level as u32);
+            let (side, width) = (1 << level, 1280 >> level);
+            let mut squares = 0.0;
+            for (index, pixel) in small.rgba().as_chunks::<4>().0.iter().enumerate() {
+                let (left, top) = (index % width * side, index / width * side);
+                for (channel, value) in pixel[..3].iter().enumerate() {
+                    let sum: u32 = (0..side * side)
+                        .map(|at| u32::from(full.rgba()[((top + at / side) * 1280 + left + at % side) * 4 + channel]))
+                        .sum();
+                    squares += (f64::from(sum) / (side * side) as f64 - f64::from(*value)).powi(2);
+                }
+            }
+            let mean = squares / (width * (720 >> level) * 3) as f64;
+            let psnr = 10.0 * (255.0 * 255.0 / mean).log10();
+            assert!(psnr > 38.0, "{name} level {level}: {psnr:.1} dB");
+        }
+    }
 }

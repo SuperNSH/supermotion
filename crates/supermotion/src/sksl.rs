@@ -442,6 +442,8 @@ impl SkslShaders {
         }
 
         let path = resolve_asset_path(src, &self.assets, name)?;
+        let path = crate::materialized::readable_still(path)
+            .map_err(|message| Error::invalid(format!("RuntimeShader: {message}")))?;
         let metadata = std::fs::metadata(&path)
             .map_err(|error| Error::io(format!("reading RuntimeShader image {name:?} ({})", path.display()), error))?;
         if !metadata.is_file() {
@@ -498,7 +500,7 @@ fn resolve_asset_path(src: &str, assets: &AssetResolver, name: &str) -> Result<P
     Ok(path)
 }
 
-fn decode_data_uri(uri: &str) -> Result<Vec<u8>, String> {
+pub(crate) fn decode_data_uri(uri: &str) -> Result<Vec<u8>, String> {
     let rest = uri.strip_prefix("data:").ok_or("not a data URI")?;
     let (meta, payload) = rest.split_once(',').ok_or("data URI is missing ','")?;
     if meta.to_ascii_lowercase().ends_with(";base64") {

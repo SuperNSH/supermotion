@@ -28,6 +28,7 @@ use tempfile::TempPath;
 use crate::{
     Backend, Duck, Fps, Frame, FrameLayout, FrameSize, LoopCurve, MediaError, USER_LOG_TARGET,
     duck::{MIN_RAMP_S, ducker_for, voice_spans},
+    loudness::{LOUDNESS_TRUE_PEAK_DBTP, LoudnessMeasure, silent_mix},
     probe::{StreamShape, audio_stream},
     util::{env_binary, stderr_tail},
 };
@@ -37,7 +38,11 @@ pub fn ffmpeg_binary() -> String {
 }
 
 pub fn ffmpeg_installed() -> bool {
-    let binary = PathBuf::from(ffmpeg_binary());
+    installed(&ffmpeg_binary())
+}
+
+pub(crate) fn installed(binary: &str) -> bool {
+    let binary = PathBuf::from(binary);
     if binary.components().count() > 1 {
         return binary.is_file();
     }
@@ -1928,31 +1933,8 @@ fn validate_audio_processing(index: usize, audio: &AudioInput) -> Result<(), Med
     Ok(())
 }
 
-const LOUDNESS_TRUE_PEAK_DBTP: f64 = -1.5;
 const LOUDNESS_RANGE_LU: f64 = 11.0;
-const LOUDNESS_TOLERANCE_LU: f64 = 0.1;
 const SHORT_MIX_PAD_S: f64 = 1.0;
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct LoudnessMeasure {
-    integrated_lufs: f64,
-    true_peak_dbtp: f64,
-}
-
-impl LoudnessMeasure {
-    fn gain_db(self, target: f64) -> f64 {
-        (target - self.integrated_lufs).min(LOUDNESS_TRUE_PEAK_DBTP - self.true_peak_dbtp)
-    }
-
-    fn shortfall(self, target: f64) -> Option<String> {
-        let achieved = self.integrated_lufs + self.gain_db(target);
-        (target - achieved > LOUDNESS_TOLERANCE_LU).then(|| {
-            format!(
-                "the mix reaches {achieved:.1} LUFS, not the {target:.1} LUFS of audio.loudness: more gain would lift its peaks above {LOUDNESS_TRUE_PEAK_DBTP} dBTP. Turn its loudest peaks down or lower the target"
-            )
-        })
-    }
-}
 
 const MAX_INLINE_GRAPH_BYTES: usize = 16 * 1024;
 
@@ -2003,11 +1985,7 @@ fn measure_loudness(audio: &[AudioInput], duration_s: f64, target: f64) -> Resul
             duration_s.max(SHORT_MIX_PAD_S),
             &loudness_measure_filter(target, SHORT_MIX_PAD_S),
         )?
-        .ok_or_else(|| {
-            MediaError::invalid_config(
-                "the mix is silent, so its loudness cannot be normalized; remove the loudness target or add sound",
-            )
-        })?,
+        .ok_or_else(silent_mix)?,
     };
     if let Some(message) = measured.shortfall(target) {
         log::warn!(target: USER_LOG_TARGET, "{message}");

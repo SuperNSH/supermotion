@@ -62,6 +62,8 @@ macro_rules! constant {
 }
 
 mod audio;
+pub(crate) mod pcm;
+pub(crate) mod video;
 
 /// Average bit rate used when neither a bit rate nor a CRF is set; the same as the ffmpeg VideoToolbox backend.
 const DEFAULT_BITRATE: i64 = 12_000_000;
@@ -189,7 +191,7 @@ impl AppleEncoder {
         // SAFETY: canAddInput was checked above, and the writer has not started.
         unsafe { writer.addInput(&video) };
 
-        let audio = audio::prepare(&writer, &config.audio, config.duration_s())?;
+        let audio = audio::prepare(&writer, &config)?;
 
         // SAFETY: startWriting is called once, before any append or session.
         if !unsafe { writer.startWriting() } {

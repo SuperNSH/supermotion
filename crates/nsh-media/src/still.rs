@@ -1,10 +1,11 @@
 use std::{
     fs::File,
-    io::Write,
+    io::{ErrorKind, Write},
     path::{Path, PathBuf},
+    process::{Command, Stdio},
 };
 
-use crate::{Frame, FrameSize, MediaError};
+use crate::{Frame, FrameSize, MediaError, ffmpeg_binary, ffprobe_binary, util::stderr_tail};
 
 /// Writes a lossless PNG with an 8-bit RGBA color type.
 pub fn write_png(path: impl AsRef<Path>, frame: &Frame) -> Result<(), MediaError> {
@@ -222,6 +223,50 @@ impl ImageSequence {
         }
         Ok(path)
     }
+}
+
+pub fn convert_still(source: &Path, png: &Path) -> Result<(), MediaError> {
+    #[cfg(target_os = "macos")]
+    if crate::decode::reads_natively() {
+        let mut command = Command::new("/usr/bin/sips");
+        command.args(["-s", "format", "png"]).arg(source).arg("--out").arg(png);
+        return converted(command, "sips");
+    }
+    let binary = ffmpeg_binary();
+    let mut command = Command::new(&binary);
+    command.args(["-v", "error", "-y", "-i"]).arg(source);
+    if has_alpha_picture(source) {
+        command.args(["-filter_complex", "[0:v:0][0:v:1]alphamerge"]);
+    }
+    command.args(["-frames:v", "1", "-update", "1", "-pix_fmt", "rgba", "-f", "image2", "-c:v", "png"]).arg(png);
+    converted(command, &binary)
+}
+
+fn converted(mut command: Command, binary: &str) -> Result<(), MediaError> {
+    let output = command.stdin(Stdio::null()).output().map_err(|error| match error.kind() {
+        ErrorKind::NotFound => MediaError::ffmpeg_not_found(binary),
+        _ => MediaError::io(format!("run {binary}"), error),
+    })?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let stderr = stderr_tail(&String::from_utf8_lossy(&output.stderr));
+    Err(MediaError::FfmpegFailed { status: output.status.to_string(), stderr_tail: stderr })
+}
+
+// why: an AVIF keeps its transparency as a second, grey picture that ffmpeg does not merge by itself.
+fn has_alpha_picture(source: &Path) -> bool {
+    let output = Command::new(ffprobe_binary())
+        .args(["-v", "error", "-select_streams", "v", "-show_entries", "stream=pix_fmt", "-of", "csv=p=0"])
+        .arg(source)
+        .output();
+    let Ok(output) = output else {
+        return false;
+    };
+    let text = String::from_utf8_lossy(&output.stdout);
+    let formats: Vec<&str> =
+        text.lines().map(|line| line.trim_end_matches(',')).filter(|line| !line.is_empty()).collect();
+    matches!(formats[..], [_, alpha] if alpha.starts_with("gray"))
 }
 
 #[cfg(test)]

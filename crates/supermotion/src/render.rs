@@ -2777,6 +2777,7 @@ impl Stepper {
             }
             list.set_fonts(self.fonts.version());
             crate::remote::resolve_images(&mut list)?;
+            crate::materialized::resolve_stills(&mut list, &self.assets)?;
             self.videos.resolve(&mut list)?;
             self.sksl.resolve(&mut list, &mut self.videos, &self.fonts)?;
             self.lottie.resolve(&mut list, output.time * self.meta.fps)?;
@@ -4273,9 +4274,10 @@ pub(crate) fn resolve_media(src: &str, assets: &AssetResolver, what: &str) -> Re
         return Ok(path);
     }
     if src.starts_with("data:") {
-        return Err(Error::invalid(format!(
-            "{what} data URIs are not supported yet: use a file path or an asset import"
-        )));
+        let path = crate::materialized::data_uri_file(src)
+            .map_err(|message| Error::invalid(format!("{what} data URI: {message}")))?;
+        assets.note(&path);
+        return Ok(path);
     }
     let path = if let Some(rest) = src.strip_prefix("asset:/") {
         assets.file(rest)
