@@ -69,6 +69,7 @@ pub fn extrusion_beveled(contours: &[Vec<Vec2>], depth: f32, bevel_size: f32, be
         positions: Vec::with_capacity(total_verts),
         normals: Vec::with_capacity(total_verts),
         uvs: Vec::with_capacity(total_verts),
+        uvs1: Vec::new(),
         colors: Vec::new(),
         indices: Vec::with_capacity(total_indices),
     };

@@ -1,43 +1,73 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use base64::Engine as _;
 use glam::{Mat3, Mat4, Quat, Vec2, Vec3, Vec4};
+use gltf::{Semantic, accessor::DataType, accessor::Dimensions};
 
 use crate::error::{Error, Result};
-use crate::json::ModelPart;
+use crate::json::{ModelPart, PartNames};
 use crate::scene::{AlphaMode, DEFAULT_IOR, Material, Mesh, Texture, TextureFilter, TextureWrap};
 
+const SUPPORTED_EXTENSIONS: [&str; 12] = [
+    "EXT_texture_webp",
+    "KHR_materials_anisotropy",
+    "KHR_materials_clearcoat",
+    "KHR_materials_emissive_strength",
+    "KHR_materials_ior",
+    "KHR_materials_iridescence",
+    "KHR_materials_sheen",
+    "KHR_materials_transmission",
+    "KHR_materials_unlit",
+    "KHR_materials_volume",
+    "KHR_mesh_quantization",
+    "KHR_texture_transform",
+];
+
+const UNREAD_TEXTURES: [(&str, &[&str]); 6] = [
+    ("KHR_materials_anisotropy", &["anisotropyTexture"]),
+    ("KHR_materials_clearcoat", &["clearcoatTexture", "clearcoatRoughnessTexture", "clearcoatNormalTexture"]),
+    ("KHR_materials_iridescence", &["iridescenceTexture", "iridescenceThicknessTexture"]),
+    ("KHR_materials_sheen", &["sheenColorTexture", "sheenRoughnessTexture"]),
+    ("KHR_materials_transmission", &["transmissionTexture"]),
+    ("KHR_materials_volume", &["thicknessTexture"]),
+];
+
+/// Reads a file that a model names, by the decoded path relative to the model that [`external_files`] lists.
+pub type ReadFile<'a> = dyn FnMut(&str) -> Result<Vec<u8>> + 'a;
+
 pub fn load(bytes: &[u8]) -> Result<Vec<ModelPart>> {
-    load_with_base(bytes, None)
+    load_asset(bytes)?.evaluate(None, 0.0, false)
 }
 
 pub fn load_from_path(path: &Path) -> Result<Vec<ModelPart>> {
     let bytes =
         std::fs::read(path).map_err(|error| Error::new(format!("reading model {}: {error}", path.display())))?;
-    load_with_base(&bytes, path.parent())
+    let folder = path.parent().filter(|folder| !folder.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    load_asset_with(&bytes, &mut |name| read_beside(folder, folder, name))?.evaluate(None, 0.0, false)
 }
 
-pub fn load_with_base(bytes: &[u8], base: Option<&Path>) -> Result<Vec<ModelPart>> {
-    let (gltf, buffers) = open(bytes, base)?;
-    let mut cache = TextureCache { buffers: &buffers, base, decoded: HashMap::new(), sampled: HashMap::new() };
-    let mut parts = Vec::new();
-    for node in scene_roots(&gltf.document) {
-        visit(&node, Mat4::IDENTITY, &buffers, &mut cache, &mut parts)?;
-    }
-    if parts.is_empty() {
-        return Err(Error::new("a model has no triangle meshes"));
-    }
-    Ok(parts)
-}
-
-/// Parses a glTF model with its node hierarchy, skins and clips; `load` is the path for still models.
+/// Parses a self-contained glTF model with its node hierarchy, skins and clips.
 pub fn load_asset(bytes: &[u8]) -> Result<ModelAsset> {
-    let (gltf, buffers) = open(bytes, None)?;
-    let mut cache = TextureCache { buffers: &buffers, base: None, decoded: HashMap::new(), sampled: HashMap::new() };
-    let nodes: Vec<gltf::Node> = gltf.document.nodes().collect();
+    load_asset_with(bytes, &mut |name| {
+        Err(Error::new(format!("a model references the external file \"{name}\" without a base directory")))
+    })
+}
+
+/// [`load_asset`], reading the external buffers and textures through `read`.
+pub fn load_asset_with(bytes: &[u8], read: &mut ReadFile<'_>) -> Result<ModelAsset> {
+    let (document, blob) = parse_document(bytes)?;
+    let buffers = read_buffers(&document, blob, read)?;
+    let mut cache = TextureCache {
+        buffers: &buffers,
+        read,
+        decoded: HashMap::new(),
+        sampled: HashMap::new(),
+        warnings: Vec::new(),
+    };
+    let nodes: Vec<gltf::Node> = document.nodes().collect();
     let mut parent: Vec<Option<usize>> = vec![None; nodes.len()];
     for node in &nodes {
         for child in node.children() {
@@ -50,18 +80,25 @@ pub fn load_asset(bytes: &[u8]) -> Result<ModelAsset> {
         .iter()
         .enumerate()
         .map(|(index, node)| {
-            Ok(AssetNode { parent: parent[index], rest: Pose { trs: rest_trs(node), weights: node_weights(node)? } })
+            Ok(AssetNode {
+                name: node.name().map(Arc::from),
+                mesh: node.mesh().and_then(|mesh| mesh.name().map(Arc::from)),
+                parent: parent[index],
+                rest: Pose { trs: rest_trs(node), weights: node_weights(node)? },
+                matrix: Mat4::from_cols_array_2d(&node.transform().matrix()),
+                decomposed: matches!(node.transform(), gltf::scene::Transform::Decomposed { .. }),
+            })
         })
         .collect::<Result<_>>()?;
     let morph_targets: Vec<usize> = nodes.iter().map(|node| node.rest.weights.len()).collect();
     let mut parts = Vec::new();
-    for node in scene_roots(&gltf.document) {
-        collect_parts(&node, &buffers, &mut cache, &mut parts)?;
+    for node in scene_roots(&document) {
+        collect_parts(&node, &nodes, &buffers, &mut cache, &mut parts)?;
     }
     if parts.is_empty() {
         return Err(Error::new("a model has no triangle meshes"));
     }
-    let skins: Vec<Skeleton> = gltf.document.skins().map(|skin| skeleton(skin, &buffers)).collect::<Result<_>>()?;
+    let skins: Vec<Skeleton> = document.skins().map(|skin| skeleton(skin, &buffers)).collect::<Result<_>>()?;
     for part in &parts {
         if let Some(skin) = &part.skin {
             let count = skins[skin.skeleton].joints.len();
@@ -70,20 +107,109 @@ pub fn load_asset(bytes: &[u8]) -> Result<ModelAsset> {
             }
         }
     }
-    let clips = gltf
-        .document
+    let clips = document
         .animations()
-        .map(|animation| parse_clip(animation, &buffers, &morph_targets))
-        .collect::<Result<_>>()?;
-    Ok(ModelAsset { nodes, order, parts, skins, clips })
+        .map(|animation| AnimationClip {
+            name: animation.name().map(str::to_owned),
+            motion: parse_motion(animation, &buffers, &morph_targets),
+        })
+        .collect();
+    let warnings = cache.warnings;
+    Ok(ModelAsset { nodes, order, parts, skins, clips, warnings })
 }
 
-fn open(bytes: &[u8], base: Option<&Path>) -> Result<(gltf::Gltf, Vec<gltf::buffer::Data>)> {
-    let mut gltf = gltf::Gltf::from_slice(bytes)
-        .map_err(|error| Error::new(format!("a model is not a readable glTF file: {error}")))?;
-    let buffers = gltf::import_buffers(&gltf.document, base, gltf.blob.take())
-        .map_err(|error| Error::new(format!("a model buffer could not be read: {error}")))?;
-    Ok((gltf, buffers))
+/// The files a model reads besides its own bytes, as paths relative to the model.
+pub fn external_files(bytes: &[u8]) -> Result<Vec<String>> {
+    let (document, _) = parse_document(bytes)?;
+    let buffers = document.buffers().filter_map(|buffer| match buffer.source() {
+        gltf::buffer::Source::Uri(uri) => Some(uri),
+        gltf::buffer::Source::Bin => None,
+    });
+    let images = document.images().filter_map(|image| match image.source() {
+        gltf::image::Source::Uri { uri, .. } => Some(uri),
+        gltf::image::Source::View { .. } => None,
+    });
+    let mut files: Vec<String> =
+        buffers.chain(images).filter(|uri| !uri.starts_with("data:")).map(relative_name).collect::<Result<_>>()?;
+    files.sort();
+    files.dedup();
+    Ok(files)
+}
+
+/// The path of the file `name` that a model in `folder` names; it must stay inside `folder` or `root`.
+pub fn resolve_beside(folder: &Path, root: &Path, name: &str) -> Result<PathBuf> {
+    let outside = || Error::new(format!("a model names the file \"{name}\", which is outside its folder and the app"));
+    let relative = Path::new(name);
+    // why: checked before touching the disk, so a Windows drive or \\server path is never opened
+    if relative.components().any(|part| matches!(part, Component::Prefix(_) | Component::RootDir)) {
+        return Err(outside());
+    }
+    let path = folder.join(relative);
+    let path = std::fs::canonicalize(&path)
+        .map_err(|error| Error::new(format!("reading model file {}: {error}", path.display())))?;
+    let inside = |allowed: &Path| std::fs::canonicalize(allowed).is_ok_and(|allowed| path.starts_with(allowed));
+    if inside(folder) || inside(root) { Ok(path) } else { Err(outside()) }
+}
+
+fn read_beside(folder: &Path, root: &Path, name: &str) -> Result<Vec<u8>> {
+    let path = resolve_beside(folder, root, name)?;
+    std::fs::read(&path).map_err(|error| Error::new(format!("reading model file {}: {error}", path.display())))
+}
+
+fn parse_document(bytes: &[u8]) -> Result<(gltf::Document, Option<Vec<u8>>)> {
+    let unreadable = |error: String| Error::new(format!("a model is not a readable glTF file: {error}"));
+    let (json, blob) = if bytes.starts_with(b"glTF") {
+        let glb = gltf::Glb::from_slice(bytes).map_err(|error| unreadable(error.to_string()))?;
+        (glb.json, glb.bin.map(Cow::into_owned))
+    } else {
+        (Cow::Borrowed(bytes), None)
+    };
+    let mut root: serde_json::Value = serde_json::from_slice(&json).map_err(|error| unreadable(error.to_string()))?;
+    // why: the gltf crate refuses required extensions that it has no typed support for, so they are checked here
+    if let Some(serde_json::Value::Array(required)) =
+        root.as_object_mut().and_then(|root| root.remove("extensionsRequired"))
+    {
+        let unsupported: Vec<&str> = required
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .filter(|name| !SUPPORTED_EXTENSIONS.contains(name))
+            .collect();
+        if !unsupported.is_empty() {
+            return Err(Error::new(format!(
+                "a model requires glTF extensions that are not supported: {}",
+                unsupported.join(", ")
+            )));
+        }
+    }
+    for texture in root.get_mut("textures").and_then(serde_json::Value::as_array_mut).into_iter().flatten() {
+        if let Some(source) = texture.pointer("/extensions/EXT_texture_webp/source").cloned() {
+            texture["source"] = source;
+        }
+    }
+    let root = serde_json::from_value(root).map_err(|error| unreadable(error.to_string()))?;
+    let document = gltf::Document::from_json(root).map_err(|error| unreadable(error.to_string()))?;
+    Ok((document, blob))
+}
+
+fn read_buffers(document: &gltf::Document, mut blob: Option<Vec<u8>>, read: &mut ReadFile<'_>) -> Result<Vec<Vec<u8>>> {
+    document
+        .buffers()
+        .map(|buffer| {
+            let bytes = match buffer.source() {
+                gltf::buffer::Source::Uri(uri) => read_uri(uri, read),
+                gltf::buffer::Source::Bin => blob.take().ok_or_else(|| Error::new("the file has no binary chunk")),
+            }
+            .map_err(|error| Error::new(format!("a model buffer could not be read: {}", error.message())))?;
+            if bytes.len() < buffer.length() {
+                return Err(Error::new(format!(
+                    "a model buffer could not be read: it has {} bytes where {} are needed",
+                    bytes.len(),
+                    buffer.length()
+                )));
+            }
+            Ok(bytes)
+        })
+        .collect()
 }
 
 fn scene_roots(document: &gltf::Document) -> Vec<gltf::Node<'_>> {
@@ -100,6 +226,7 @@ pub struct ModelAsset {
     parts: Vec<AssetPart>,
     skins: Vec<Skeleton>,
     clips: Vec<AnimationClip>,
+    warnings: Vec<String>,
 }
 
 /// Names a clip of a [`ModelAsset`] by its glTF `name` or by its index.
@@ -111,16 +238,23 @@ pub enum ClipSelector<'a> {
 
 struct AnimationClip {
     name: Option<String>,
+    motion: Result<Motion>,
+}
+
+struct Motion {
     duration: f32,
     channels: Vec<Channel>,
 }
 
 struct AssetNode {
+    name: Option<Arc<str>>,
+    mesh: Option<Arc<str>>,
     parent: Option<usize>,
     rest: Pose,
+    matrix: Mat4,
+    decomposed: bool,
 }
 
-#[derive(Clone)]
 struct Pose {
     trs: Trs,
     weights: Vec<f32>,
@@ -142,6 +276,7 @@ impl Trs {
 struct AssetPart {
     mesh: Arc<Mesh>,
     material: Material,
+    names: PartNames,
     node: usize,
     skin: Option<SkinWeights>,
     morph: Option<MorphTargets>,
@@ -194,10 +329,10 @@ enum Keys {
         step: bool,
         values: Vec<Vec3>,
     },
-    /// Per key: the in-tangent, the value and the out-tangent.
+    /// Per key: the in-tangent, the value and the out-tangent; a translation or scale leaves `w` at 0.
     Spline {
         property: Property,
-        values: Vec<Vec3>,
+        values: Vec<Vec4>,
     },
     Weights {
         step: bool,
@@ -217,30 +352,55 @@ impl ModelAsset {
         time_seconds: f32,
         looping: bool,
     ) -> Result<Vec<ModelPart>> {
+        self.pose(selector, time_seconds, looping, &[])
+    }
+
+    /// [`ModelAsset::evaluate`] with extra transforms, each in the local space of the node it names, so the node's
+    /// children and any skin bound to them follow. A key is a node name, else a mesh name, else a part index.
+    pub fn pose(
+        &self,
+        selector: Option<ClipSelector<'_>>,
+        time_seconds: f32,
+        looping: bool,
+        node_overrides: &[(String, Mat4)],
+    ) -> Result<Vec<ModelPart>> {
         if !time_seconds.is_finite() {
             return Err(Error::new(format!("a model animation time must be finite, not {time_seconds}")));
         }
-        let mut trs: Vec<Trs> = self.nodes.iter().map(|node| node.rest.trs).collect();
+        let mut local: Vec<Mat4> = self.nodes.iter().map(|node| node.matrix).collect();
         let mut node_weights: Vec<Option<Vec<f32>>> = vec![None; self.nodes.len()];
         if let Some(selector) = selector {
-            let clip = self.clip(selector)?;
-            let time = if looping && clip.duration > 0.0 {
-                time_seconds.rem_euclid(clip.duration)
+            let motion = self.motion(selector)?;
+            let time = if looping && motion.duration > 0.0 {
+                time_seconds.rem_euclid(motion.duration)
             } else {
-                time_seconds.clamp(0.0, clip.duration)
+                time_seconds.clamp(0.0, motion.duration)
             };
-            for channel in &clip.channels {
+            let mut trs: Vec<Option<Trs>> =
+                self.nodes.iter().map(|node| node.decomposed.then_some(node.rest.trs)).collect();
+            for channel in &motion.channels {
+                let rest = &self.nodes[channel.node].rest;
                 channel.sample(
                     time,
-                    &mut trs[channel.node],
+                    trs[channel.node].get_or_insert(rest.trs),
                     &mut node_weights[channel.node],
-                    &self.nodes[channel.node].rest.weights,
+                    &rest.weights,
                 );
+            }
+            for (matrix, trs) in local.iter_mut().zip(trs) {
+                if let Some(trs) = trs {
+                    *matrix = trs.matrix();
+                }
+            }
+        }
+        for (key, transform) in node_overrides {
+            for node in self.named_nodes(key)? {
+                local[node] *= *transform;
             }
         }
         let mut world = vec![Mat4::ZERO; self.nodes.len()];
         for &node in &self.order {
-            world[node] = self.nodes[node].parent.map_or(Mat4::IDENTITY, |parent| world[parent]) * trs[node].matrix();
+            world[node] = self.nodes[node].parent.map_or(Mat4::IDENTITY, |parent| world[parent]) * local[node];
         }
         let mut parts = Vec::with_capacity(self.parts.len());
         for part in &self.parts {
@@ -259,13 +419,39 @@ impl ModelAsset {
                 }
                 (Some(skin), None) => Arc::new(skin_mesh(&part.mesh, skin, &self.skins[skin.skeleton], &world, matrix)),
             };
-            parts.push(ModelPart { mesh, material: part.material.clone(), matrix });
+            parts.push(ModelPart { mesh, material: part.material.clone(), matrix, names: part.names.clone() });
         }
         Ok(parts)
     }
 
-    fn clip(&self, selector: ClipSelector<'_>) -> Result<&AnimationClip> {
-        match selector {
+    /// What the file asks for that the renderers do not draw, one line per material.
+    pub fn warnings(&self) -> &[String] {
+        &self.warnings
+    }
+
+    fn named_nodes(&self, key: &str) -> Result<Vec<usize>> {
+        let names: [fn(&AssetNode) -> Option<&str>; 2] = [|node| node.name.as_deref(), |node| node.mesh.as_deref()];
+        for name in names {
+            let found: Vec<usize> =
+                (0..self.nodes.len()).filter(|&node| name(&self.nodes[node]) == Some(key)).collect();
+            if !found.is_empty() {
+                return Ok(found);
+            }
+        }
+        if let Some(part) = key.parse::<usize>().ok().and_then(|index| self.parts.get(index)) {
+            return Ok(vec![part.node]);
+        }
+        let nodes = self.nodes.iter().filter_map(|node| node.name.as_deref());
+        let meshes = self.nodes.iter().filter_map(|node| node.mesh.as_deref());
+        Err(unknown_name(
+            &format!("model nodeOverrides: the model has no node \"{key}\""),
+            &[("nodes", nodes.collect()), ("meshes", meshes.collect())],
+            self.parts.len(),
+        ))
+    }
+
+    fn motion(&self, selector: ClipSelector<'_>) -> Result<&Motion> {
+        let clip = match selector {
             ClipSelector::Name(name) => {
                 self.clips.iter().find(|clip| clip.name.as_deref() == Some(name)).ok_or_else(|| {
                     let mut message = format!("a model has no animation named \"{name}\"");
@@ -284,8 +470,33 @@ impl ModelAsset {
             ClipSelector::Index(index) => self.clips.get(index).ok_or_else(|| {
                 Error::new(format!("a model has {} animations, not one at index {index}", self.clips.len()))
             }),
-        }
+        }?;
+        clip.motion.as_ref().map_err(Clone::clone)
     }
+}
+
+const LISTED_NAMES: usize = 40;
+
+/// An error that lists the names an override may use, up to [`LISTED_NAMES`] of each kind.
+pub(crate) fn unknown_name(message: &str, kinds: &[(&str, Vec<&str>)], parts: usize) -> Error {
+    let mut lists: Vec<String> = Vec::new();
+    for (kind, names) in kinds {
+        let mut unique: Vec<&str> = Vec::new();
+        for name in names {
+            if !unique.contains(name) {
+                unique.push(name);
+            }
+        }
+        if unique.is_empty() {
+            continue;
+        }
+        let quoted: Vec<String> = unique.iter().take(LISTED_NAMES).map(|name| format!("\"{name}\"")).collect();
+        let more = unique.len().saturating_sub(LISTED_NAMES);
+        let more = if more > 0 { format!(" and {more} more") } else { String::new() };
+        lists.push(format!("{kind} {}{more}", quoted.join(", ")));
+    }
+    lists.push(format!("part indexes 0 to {}", parts.saturating_sub(1)));
+    Error::new(format!("{message}; it has {}", lists.join("; ")))
 }
 
 impl Channel {
@@ -317,12 +528,11 @@ impl Channel {
                     + h01 * values[3 * right + 1]
                     + h11 * (span * values[3 * right]);
                 match property {
-                    Property::Translation => trs.translation = value,
+                    Property::Translation => trs.translation = value.truncate(),
                     Property::Rotation => {
-                        trs.rotation =
-                            Quat::from_xyzw(value.x, value.y, value.z, (1.0 - value.dot(value)).max(0.0).sqrt());
+                        trs.rotation = value.try_normalize().map_or(Quat::IDENTITY, Quat::from_vec4);
                     }
-                    Property::Scale => trs.scale = value,
+                    Property::Scale => trs.scale = value.truncate(),
                 }
             }
             Keys::Weights { step, values } => {
@@ -400,6 +610,7 @@ fn skin_mesh(source: &Mesh, skin: &SkinWeights, skeleton: &Skeleton, world: &[Ma
         positions: Vec::with_capacity(source.positions.len()),
         normals: Vec::with_capacity(source.normals.len()),
         uvs: source.uvs.clone(),
+        uvs1: source.uvs1.clone(),
         colors: source.colors.clone(),
         indices: source.indices.clone(),
     };
@@ -439,9 +650,9 @@ fn hierarchy_order(parent: &[Option<usize>]) -> Result<Vec<usize>> {
     Ok(order)
 }
 
-fn skeleton(skin: gltf::Skin, buffers: &[gltf::buffer::Data]) -> Result<Skeleton> {
+fn skeleton(skin: gltf::Skin, buffers: &[Vec<u8>]) -> Result<Skeleton> {
     let joints: Vec<usize> = skin.joints().map(|joint| joint.index()).collect();
-    let get_buffer_data = |buffer: gltf::Buffer| buffers.get(buffer.index()).map(|data| &data.0[..]);
+    let get_buffer_data = |buffer: gltf::Buffer| buffers.get(buffer.index()).map(Vec::as_slice);
     let inverse_bind: Vec<Mat4> = match skin.reader(get_buffer_data).read_inverse_bind_matrices() {
         Some(matrices) => matrices.map(|matrix| Mat4::from_cols_array_2d(&matrix)).collect(),
         None => vec![Mat4::IDENTITY; joints.len()],
@@ -456,96 +667,81 @@ fn skeleton(skin: gltf::Skin, buffers: &[gltf::buffer::Data]) -> Result<Skeleton
     Ok(Skeleton { joints, inverse_bind })
 }
 
-fn parse_clip(
-    animation: gltf::Animation,
-    buffers: &[gltf::buffer::Data],
-    morph_targets: &[usize],
-) -> Result<AnimationClip> {
-    let name = animation.name().map(str::to_owned);
-    let label = || name.clone().unwrap_or_else(|| format!("#{}", animation.index()));
-    let get_buffer_data = |buffer: gltf::Buffer| buffers.get(buffer.index()).map(|data| &data.0[..]);
+fn parse_motion(animation: gltf::Animation, buffers: &[Vec<u8>], morph_targets: &[usize]) -> Result<Motion> {
+    let label = || animation.name().map_or_else(|| format!("#{}", animation.index()), str::to_owned);
     let mut channels = Vec::new();
     let mut duration: f32 = 0.0;
     for channel in animation.channels() {
         let (node, property) = (channel.target().node().index(), channel.target().property());
         let sampler = channel.sampler();
-        let Some(times) = gltf::accessor::Iter::<f32>::new(sampler.input(), get_buffer_data) else {
+        let Some(times) = vectors::<1>(&sampler.input(), buffers) else {
             continue;
         };
-        let times: Vec<f32> = times.collect();
-        if times.is_empty() {
-            continue;
-        }
+        let times: Vec<f32> = times.into_iter().map(|[time]| time).collect();
         if times.windows(2).any(|pair| pair[0] >= pair[1]) {
             return Err(Error::new(format!("a model animation {} has keyframe times out of order", label())));
         }
         duration = duration.max(times[times.len() - 1]);
         let keys = match property {
             gltf::animation::Property::MorphTargetWeights => {
-                weight_keys(sampler, &times, morph_targets[node], get_buffer_data, &label())?
+                weight_keys(sampler, &times, morph_targets[node], buffers, &label())?
             }
             gltf::animation::Property::Translation => {
-                trs_keys(Property::Translation, sampler, times.len(), get_buffer_data, &label())?
+                trs_keys(Property::Translation, sampler, times.len(), buffers, &label())?
             }
             gltf::animation::Property::Rotation => {
-                trs_keys(Property::Rotation, sampler, times.len(), get_buffer_data, &label())?
+                trs_keys(Property::Rotation, sampler, times.len(), buffers, &label())?
             }
-            gltf::animation::Property::Scale => {
-                trs_keys(Property::Scale, sampler, times.len(), get_buffer_data, &label())?
-            }
+            gltf::animation::Property::Scale => trs_keys(Property::Scale, sampler, times.len(), buffers, &label())?,
         };
         channels.push(Channel { node, times, keys });
     }
-    Ok(AnimationClip { name, duration, channels })
+    Ok(Motion { duration, channels })
 }
 
-fn trs_keys<'a, 's, F>(
+fn trs_keys(
     property: Property,
-    sampler: gltf::animation::Sampler<'a>,
+    sampler: gltf::animation::Sampler,
     keys: usize,
-    get_buffer_data: F,
+    buffers: &[Vec<u8>],
     label: &str,
-) -> Result<Keys>
-where
-    F: Clone + Fn(gltf::Buffer<'a>) -> Option<&'s [u8]>,
-{
-    match sampler.interpolation() {
-        gltf::animation::Interpolation::CubicSpline => Ok(Keys::Spline {
-            property,
-            values: values::<[f32; 3], _>(sampler.output(), get_buffer_data, 3 * keys, label, "values")?
-                .into_iter()
-                .map(Vec3::from_array)
-                .collect(),
-        }),
-        interpolation => {
-            let step = interpolation == gltf::animation::Interpolation::Step;
-            let rotations = || {
-                values::<[f32; 4], F>(sampler.output(), get_buffer_data.clone(), keys, label, "values")
-                    .map(|found| found.into_iter().map(Quat::from_array).map(Quat::normalize).collect())
-            };
-            let vec3s = || {
-                values::<[f32; 3], F>(sampler.output(), get_buffer_data.clone(), keys, label, "values")
-                    .map(|found| found.into_iter().map(Vec3::from_array).collect())
-            };
-            match property {
-                Property::Rotation => Ok(Keys::Rotation { step, values: rotations()? }),
-                Property::Translation => Ok(Keys::Translation { step, values: vec3s()? }),
-                Property::Scale => Ok(Keys::Scale { step, values: vec3s()? }),
+) -> Result<Keys> {
+    let output = sampler.output();
+    let vec3s = |count| {
+        let found = values::<3>(&output, buffers, count, label, "values")?;
+        Ok(found.into_iter().map(Vec3::from_array).collect::<Vec<Vec3>>())
+    };
+    let vec4s = |count| {
+        let found = values::<4>(&output, buffers, count, label, "values")?;
+        Ok(found.into_iter().map(Vec4::from_array).collect::<Vec<Vec4>>())
+    };
+    if sampler.interpolation() == gltf::animation::Interpolation::CubicSpline {
+        let values = match property {
+            Property::Rotation => vec4s(3 * keys)?,
+            Property::Translation | Property::Scale => {
+                vec3s(3 * keys)?.into_iter().map(|value| value.extend(0.0)).collect()
             }
-        }
+        };
+        return Ok(Keys::Spline { property, values });
     }
+    let step = sampler.interpolation() == gltf::animation::Interpolation::Step;
+    Ok(match property {
+        Property::Rotation => {
+            let values = vec4s(keys)?.into_iter().map(|value| Quat::from_vec4(value).normalize()).collect();
+            Keys::Rotation { step, values }
+        }
+        Property::Translation => Keys::Translation { step, values: vec3s(keys)? },
+        Property::Scale => Keys::Scale { step, values: vec3s(keys)? },
+    })
 }
 
-fn weight_keys<'a, 's, F>(
-    sampler: gltf::animation::Sampler<'a>,
+fn weight_keys(
+    sampler: gltf::animation::Sampler,
     times: &[f32],
     targets: usize,
-    get_buffer_data: F,
+    buffers: &[Vec<u8>],
     label: &str,
-) -> Result<Keys>
-where
-    F: Clone + Fn(gltf::Buffer<'a>) -> Option<&'s [u8]>,
-{
+) -> Result<Keys> {
     if targets == 0 {
         return Err(Error::new(format!(
             "a model animation {label} animates the weights of a mesh without morph targets"
@@ -554,7 +750,10 @@ where
     let interpolation = sampler.interpolation();
     let spline = interpolation == gltf::animation::Interpolation::CubicSpline;
     let per_key = if spline { 3 * targets } else { targets };
-    let values = values::<f32, F>(sampler.output(), get_buffer_data, per_key * times.len(), label, "weights")?;
+    let values: Vec<f32> = values::<1>(&sampler.output(), buffers, per_key * times.len(), label, "weights")?
+        .into_iter()
+        .map(|[weight]| weight)
+        .collect();
     if values.iter().any(|weight| !weight.is_finite()) {
         return Err(Error::new(format!("a model animation {label} has a non-finite weight")));
     }
@@ -577,24 +776,54 @@ where
     })
 }
 
-fn values<'a, 's, T: gltf::accessor::Item, F>(
-    accessor: gltf::Accessor<'a>,
-    get_buffer_data: F,
+fn values<const N: usize>(
+    accessor: &gltf::Accessor,
+    buffers: &[Vec<u8>],
     expected: usize,
     label: &str,
     what: &str,
-) -> Result<Vec<T>>
-where
-    F: Clone + Fn(gltf::Buffer<'a>) -> Option<&'s [u8]>,
-{
+) -> Result<Vec<[f32; N]>> {
     let found = accessor.count();
     if found != expected {
         return Err(Error::new(format!("a model animation {label} has {found} {what} where {expected} are needed")));
     }
-    let Some(items) = gltf::accessor::Iter::<T>::new(accessor, get_buffer_data) else {
-        return Err(Error::new(format!("a model animation {label} has a sampler without values")));
-    };
-    Ok(items.collect())
+    vectors(accessor, buffers)
+        .ok_or_else(|| Error::new(format!("a model animation {label} has a sampler without values")))
+}
+
+/// Reads float or quantized components as floats; `None` when the accessor is not `N` wide or leaves its buffer.
+fn vectors<const N: usize>(accessor: &gltf::Accessor, buffers: &[Vec<u8>]) -> Option<Vec<[f32; N]>> {
+    if accessor.count() == 0 || accessor.dimensions().multiplicity() != N {
+        return None;
+    }
+    let normalized = accessor.normalized();
+    let scaled = |value: f32, max: f32| if normalized { (value / max).max(-1.0) } else { value };
+    let flat = match accessor.data_type() {
+        DataType::I8 => components(accessor, buffers, |value: i8| scaled(f32::from(value), 127.0)),
+        DataType::U8 => components(accessor, buffers, |value: u8| scaled(f32::from(value), 255.0)),
+        DataType::I16 => components(accessor, buffers, |value: i16| scaled(f32::from(value), 32767.0)),
+        DataType::U16 => components(accessor, buffers, |value: u16| scaled(f32::from(value), 65535.0)),
+        DataType::U32 => components(accessor, buffers, |value: u32| value as f32),
+        DataType::F32 => components(accessor, buffers, |value: f32| value),
+    }?;
+    Some(flat.as_chunks::<N>().0.to_vec())
+}
+
+fn components<T: gltf::accessor::Item + Copy>(
+    accessor: &gltf::Accessor,
+    buffers: &[Vec<u8>],
+    convert: impl Fn(T) -> f32,
+) -> Option<Vec<f32>> {
+    use gltf::accessor::Iter;
+    let get = |buffer: gltf::Buffer| buffers.get(buffer.index()).map(Vec::as_slice);
+    let accessor = accessor.clone();
+    Some(match accessor.dimensions() {
+        Dimensions::Scalar => Iter::<T>::new(accessor, get)?.map(convert).collect(),
+        Dimensions::Vec2 => Iter::<[T; 2]>::new(accessor, get)?.flatten().map(convert).collect(),
+        Dimensions::Vec3 => Iter::<[T; 3]>::new(accessor, get)?.flatten().map(convert).collect(),
+        Dimensions::Vec4 => Iter::<[T; 4]>::new(accessor, get)?.flatten().map(convert).collect(),
+        Dimensions::Mat2 | Dimensions::Mat3 | Dimensions::Mat4 => return None,
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -613,22 +842,25 @@ impl UvTransform {
     }
 }
 
-type SamplerKey = (usize, bool, u8, u8, u8, [u32; 5]);
-
-struct TextureCache<'a> {
-    buffers: &'a [gltf::buffer::Data],
-    base: Option<&'a Path>,
-    decoded: HashMap<(usize, bool), Texture>,
-    sampled: HashMap<SamplerKey, Arc<Texture>>,
+struct MapRef<'a> {
+    texture: gltf::Texture<'a>,
+    transform: UvTransform,
+    set: u32,
 }
 
-impl TextureCache<'_> {
-    fn load_texture(
-        &mut self,
-        texture: gltf::Texture<'_>,
-        linear: bool,
-        transform: UvTransform,
-    ) -> Result<Arc<Texture>> {
+type SamplerKey = (usize, bool, u8, u8, u8, u8, [u32; 5]);
+
+struct TextureCache<'a, 'r> {
+    buffers: &'a [Vec<u8>],
+    read: &'a mut ReadFile<'r>,
+    decoded: HashMap<(usize, bool), Texture>,
+    sampled: HashMap<SamplerKey, Arc<Texture>>,
+    warnings: Vec<String>,
+}
+
+impl TextureCache<'_, '_> {
+    fn load_texture(&mut self, map: MapRef<'_>, linear: bool, uv_set: u8) -> Result<Arc<Texture>> {
+        let MapRef { texture, transform, .. } = map;
         let image = texture.source();
         let sampler = texture.sampler();
         let wrap_u = map_wrap(sampler.wrap_s());
@@ -637,7 +869,8 @@ impl TextureCache<'_> {
             Some(gltf::texture::MagFilter::Nearest) => TextureFilter::Nearest,
             _ => TextureFilter::Linear,
         };
-        let key: SamplerKey = (image.index(), linear, wrap_u as u8, wrap_v as u8, filter as u8, transform.key());
+        let key: SamplerKey =
+            (image.index(), linear, wrap_u as u8, wrap_v as u8, filter as u8, uv_set, transform.key());
         if let Some(hit) = self.sampled.get(&key) {
             return Ok(hit.clone());
         }
@@ -645,7 +878,7 @@ impl TextureCache<'_> {
         let base_texture = if let Some(decoded) = self.decoded.get(&decode_key) {
             decoded.clone()
         } else {
-            let bytes = read_image_bytes(&image, self.buffers, self.base)?;
+            let bytes = read_image_bytes(&image, self.buffers, self.read)?;
             let decoded = if linear { Texture::from_encoded_linear(&bytes)? } else { Texture::from_encoded(&bytes)? };
             self.decoded.insert(decode_key, decoded.clone());
             decoded
@@ -654,6 +887,7 @@ impl TextureCache<'_> {
         entry.repeat = transform.scale;
         entry.offset = transform.offset;
         entry.rotation = transform.rotation;
+        entry.uv_set = uv_set;
         let entry = Arc::new(entry);
         self.sampled.insert(key, entry.clone());
         Ok(entry)
@@ -670,8 +904,8 @@ fn map_wrap(mode: gltf::texture::WrappingMode) -> TextureWrap {
 
 fn read_image_bytes<'a>(
     image: &gltf::Image<'_>,
-    buffers: &'a [gltf::buffer::Data],
-    base: Option<&Path>,
+    buffers: &'a [Vec<u8>],
+    read: &mut ReadFile<'_>,
 ) -> Result<Cow<'a, [u8]>> {
     match image.source() {
         gltf::image::Source::View { view, .. } => {
@@ -682,40 +916,26 @@ fn read_image_bytes<'a>(
             let end =
                 start.checked_add(view.length()).ok_or_else(|| Error::new("a model image buffer view overflows"))?;
             buffer
-                .0
                 .get(start..end)
                 .map(Cow::Borrowed)
                 .ok_or_else(|| Error::new("a model image buffer view extends past its buffer"))
         }
-        gltf::image::Source::Uri { uri, .. } => {
-            if uri.starts_with("data:") {
-                return decode_data_uri(uri).map(Cow::Owned);
-            }
-            let dir = base.ok_or_else(|| {
-                Error::new(format!("a model references external texture \"{uri}\" without a base directory"))
-            })?;
-            let resolved = resolve_uri_path(dir, uri)?;
-            std::fs::read(&resolved)
-                .map(Cow::Owned)
-                .map_err(|error| Error::new(format!("reading model texture {}: {error}", resolved.display())))
-        }
+        gltf::image::Source::Uri { uri, .. } => read_uri(uri, read).map(Cow::Owned),
     }
 }
 
-fn resolve_uri_path(base: &Path, uri: &str) -> Result<std::path::PathBuf> {
-    if let Some(rest) = uri.strip_prefix("file://") {
-        let decoded = percent_decode(rest.as_bytes())?;
-        let text = String::from_utf8(decoded)
-            .map_err(|_| Error::new(format!("a model texture URI \"{uri}\" is not valid UTF-8")))?;
-        return Ok(std::path::PathBuf::from(text));
-    }
+fn read_uri(uri: &str, read: &mut ReadFile<'_>) -> Result<Vec<u8>> {
+    if uri.starts_with("data:") { decode_data_uri(uri) } else { read(&relative_name(uri)?) }
+}
+
+fn relative_name(uri: &str) -> Result<String> {
     if uri.contains(':') {
-        return Err(Error::new(format!("a model texture URI \"{uri}\" uses an unsupported scheme")));
+        return Err(Error::new(format!("a model names the file \"{uri}\": only paths relative to the model are read")));
     }
-    let decoded = percent_decode(uri.as_bytes())?;
-    let relative = String::from_utf8(decoded)
-        .map_err(|_| Error::new(format!("a model texture URI \"{uri}\" is not valid UTF-8")))?;
-    Ok(base.join(relative))
+    let name = String::from_utf8(percent_decode(uri.as_bytes())?)
+        .map_err(|_| Error::new(format!("a model file name \"{uri}\" is not valid UTF-8")))?;
+    // why: some Windows exporters write backslashes, which are not separators on other systems
+    Ok(name.replace('\\', "/"))
 }
 
 pub(crate) fn decode_data_uri(uri: &str) -> Result<Vec<u8>> {
@@ -764,35 +984,11 @@ fn hex_nibble(byte: u8) -> Option<u8> {
     }
 }
 
-fn visit(
-    node: &gltf::Node,
-    parent: Mat4,
-    buffers: &[gltf::buffer::Data],
-    cache: &mut TextureCache<'_>,
-    parts: &mut Vec<ModelPart>,
-) -> Result<()> {
-    let matrix = parent * Mat4::from_cols_array_2d(&node.transform().matrix());
-    if let Some(mesh) = node.mesh() {
-        let weights = default_weights(node.weights(), mesh.weights(), mesh_morph_targets(&mesh)?)?;
-        for primitive in mesh.primitives() {
-            let (mesh, material, morph) = load_primitive(&primitive, buffers, cache)?;
-            let mesh = match morph {
-                Some(morph) if active(&weights) => Arc::new(morph.apply(&mesh, &weights)),
-                _ => mesh,
-            };
-            parts.push(ModelPart { mesh, material, matrix });
-        }
-    }
-    for child in node.children() {
-        visit(&child, matrix, buffers, cache, parts)?;
-    }
-    Ok(())
-}
-
 fn collect_parts(
     node: &gltf::Node,
-    buffers: &[gltf::buffer::Data],
-    cache: &mut TextureCache<'_>,
+    nodes: &[AssetNode],
+    buffers: &[Vec<u8>],
+    cache: &mut TextureCache<'_, '_>,
     parts: &mut Vec<AssetPart>,
 ) -> Result<()> {
     if let Some(mesh) = node.mesh() {
@@ -802,56 +998,68 @@ fn collect_parts(
                 Some(skin) => skin_weights(&primitive, skin.index(), buffers, mesh.positions.len())?,
                 None => None,
             };
-            parts.push(AssetPart { mesh, material, node: node.index(), skin, morph });
+            let AssetNode { name, mesh: mesh_name, .. } = &nodes[node.index()];
+            let names = PartNames {
+                material: primitive.material().name().map(Arc::from),
+                node: name.clone(),
+                mesh: mesh_name.clone(),
+            };
+            parts.push(AssetPart { mesh, material, names, node: node.index(), skin, morph });
         }
     }
     for child in node.children() {
-        collect_parts(&child, buffers, cache, parts)?;
+        collect_parts(&child, nodes, buffers, cache, parts)?;
     }
     Ok(())
 }
 
 fn load_primitive(
     primitive: &gltf::Primitive,
-    buffers: &[gltf::buffer::Data],
-    cache: &mut TextureCache<'_>,
+    buffers: &[Vec<u8>],
+    cache: &mut TextureCache<'_, '_>,
 ) -> Result<(Arc<Mesh>, Material, Option<MorphTargets>)> {
     if primitive.mode() != gltf::mesh::Mode::Triangles {
         return Err(Error::new("a model uses a primitive that is not a triangle list"));
     }
-    let (material, tex_coord) = primitive_material(primitive, cache)?;
-    let (mesh, morph) = primitive_mesh(primitive, buffers, tex_coord)?;
+    let (material, uv_sets) = primitive_material(primitive, cache)?;
+    let (mesh, morph) = primitive_mesh(primitive, buffers, uv_sets)?;
     Ok((Arc::new(mesh), material, morph))
 }
 
 fn primitive_mesh(
     primitive: &gltf::Primitive,
-    buffers: &[gltf::buffer::Data],
-    tex_coord: u32,
+    buffers: &[Vec<u8>],
+    uv_sets: (u32, Option<u32>),
 ) -> Result<(Mesh, Option<MorphTargets>)> {
-    let reader = primitive.reader(|buffer| buffers.get(buffer.index()).map(|data| &data.0[..]));
-    let positions: Vec<Vec3> = reader
-        .read_positions()
-        .ok_or_else(|| Error::new("a model primitive has no positions"))?
-        .map(Vec3::from_array)
-        .collect();
+    let reader = primitive.reader(|buffer| buffers.get(buffer.index()).map(Vec::as_slice));
+    let positions = primitive
+        .get(&Semantic::Positions)
+        .and_then(|accessor| vectors(&accessor, buffers))
+        .ok_or_else(|| Error::new("a model primitive has no positions"))?;
+    let positions: Vec<Vec3> = positions.into_iter().map(Vec3::from_array).collect();
     let indices: Vec<u32> = match reader.read_indices() {
         Some(indices) => indices.into_u32().collect(),
         None => (0..positions.len() as u32).collect(),
     };
-    let uvs: Vec<Vec2> = reader
-        .read_tex_coords(tex_coord)
-        .or_else(|| if tex_coord != 0 { reader.read_tex_coords(0) } else { None })
-        .map(|coords| coords.into_f32().map(Vec2::from_array).collect())
-        .unwrap_or_default();
+    let uv_set = |set: u32| -> Vec<Vec2> {
+        let accessor = primitive.get(&Semantic::TexCoords(set)).or_else(|| primitive.get(&Semantic::TexCoords(0)));
+        let coords = accessor.and_then(|accessor| vectors(&accessor, buffers)).unwrap_or_default();
+        coords.into_iter().map(Vec2::from_array).collect()
+    };
+    let uvs = uv_set(uv_sets.0);
+    let uvs1 = uv_sets.1.map(uv_set).unwrap_or_default();
     let colors =
         reader.read_colors(0).map(|colors| colors.into_rgba_f32().map(Vec4::from_array).collect()).unwrap_or_default();
-    let normals = reader.read_normals();
+    let normals: Option<Vec<[f32; 3]>> =
+        primitive.get(&Semantic::Normals).and_then(|accessor| vectors(&accessor, buffers));
     let flat = normals.is_none();
     let morph = morph_targets(primitive, buffers, positions.len(), flat.then_some(indices.as_slice()))?;
     let mesh = match normals {
-        Some(normals) => Mesh { normals: normals.map(Vec3::from_array).collect(), positions, uvs, colors, indices },
-        None => flat_shaded(&Mesh { positions, uvs, colors, indices, ..Mesh::default() })?,
+        Some(normals) => {
+            let normals = normals.into_iter().map(Vec3::from_array).collect();
+            Mesh { normals, positions, uvs, uvs1, colors, indices }
+        }
+        None => flat_shaded(&Mesh { positions, uvs, uvs1, colors, indices, ..Mesh::default() })?,
     };
     mesh.check()?;
     Ok((mesh, morph))
@@ -859,7 +1067,7 @@ fn primitive_mesh(
 
 fn morph_targets(
     primitive: &gltf::Primitive,
-    buffers: &[gltf::buffer::Data],
+    buffers: &[Vec<u8>],
     vertices: usize,
     gather: Option<&[u32]>,
 ) -> Result<Option<MorphTargets>> {
@@ -907,15 +1115,13 @@ fn morph_targets(
 
 fn displacements(
     accessor: &gltf::Accessor,
-    buffers: &[gltf::buffer::Data],
+    buffers: &[Vec<u8>],
     vertices: usize,
     gather: Option<&[u32]>,
     target: usize,
     kind: &str,
 ) -> Result<Vec<Vec3>> {
-    if accessor.data_type() != gltf::accessor::DataType::F32
-        || accessor.dimensions() != gltf::accessor::Dimensions::Vec3
-    {
+    if accessor.dimensions() != Dimensions::Vec3 || accessor.data_type() == DataType::U32 {
         return Err(Error::new(format!(
             "a model primitive's morph target {target} has {kind} deltas that are not VEC3 float"
         )));
@@ -926,13 +1132,12 @@ fn displacements(
             "a model primitive's morph target {target} has {count} {kind} deltas where the primitive has {vertices} vertices"
         )));
     }
-    let get_buffer_data = |buffer: gltf::Buffer| buffers.get(buffer.index()).map(|data| &data.0[..]);
-    let Some(items) = gltf::accessor::Iter::<[f32; 3]>::new(accessor.clone(), get_buffer_data) else {
+    let Some(items) = vectors(accessor, buffers) else {
         return Err(Error::new(format!(
             "a model primitive's morph target {target} has {kind} deltas outside its buffer"
         )));
     };
-    let values: Vec<Vec3> = items.map(Vec3::from_array).collect();
+    let values: Vec<Vec3> = items.into_iter().map(Vec3::from_array).collect();
     if values.iter().any(|value| !value.is_finite()) {
         return Err(Error::new(format!("a model primitive's morph target {target} has a non-finite {kind} delta")));
     }
@@ -960,6 +1165,7 @@ impl MorphTargets {
             positions: base.positions.clone(),
             normals: base.normals.clone(),
             uvs: base.uvs.clone(),
+            uvs1: base.uvs1.clone(),
             colors: base.colors.clone(),
             indices: base.indices.clone(),
         };
@@ -1046,10 +1252,10 @@ fn active(weights: &[f32]) -> bool {
 fn skin_weights(
     primitive: &gltf::Primitive,
     skeleton: usize,
-    buffers: &[gltf::buffer::Data],
+    buffers: &[Vec<u8>],
     vertices: usize,
 ) -> Result<Option<SkinWeights>> {
-    let reader = primitive.reader(|buffer| buffers.get(buffer.index()).map(|data| &data.0[..]));
+    let reader = primitive.reader(|buffer| buffers.get(buffer.index()).map(Vec::as_slice));
     let (Some(joints), Some(weights)) = (reader.read_joints(0), reader.read_weights(0)) else {
         return Ok(None);
     };
@@ -1081,45 +1287,74 @@ fn normalized_weights(weights: Vec4) -> Vec4 {
     if sum > 0.0 { weights / sum } else { Vec4::new(1.0, 0.0, 0.0, 0.0) }
 }
 
-fn primitive_material(primitive: &gltf::Primitive, cache: &mut TextureCache<'_>) -> Result<(Material, u32)> {
+type Extensions<'a> = Option<&'a serde_json::Map<String, serde_json::Value>>;
+
+fn map_ref<'a>(
+    texture: gltf::Texture<'a>,
+    set: u32,
+    extensions: Extensions<'_>,
+    mat_name: &str,
+    slot: &str,
+) -> Result<MapRef<'a>> {
+    let transform = texture_transform(extensions, mat_name, slot)?;
+    let moved = extension(extensions, "KHR_texture_transform").and_then(|ext| ext.get("texCoord")?.as_u64());
+    Ok(MapRef { texture, transform, set: moved.map_or(set, |set| set as u32) })
+}
+
+/// The material and the UV sets its maps read: the base colour's (or set 0), then the other one, if any.
+fn primitive_material(
+    primitive: &gltf::Primitive,
+    cache: &mut TextureCache<'_, '_>,
+) -> Result<(Material, (u32, Option<u32>))> {
     let gltf_mat = primitive.material();
     let mat_name = gltf_mat.name().unwrap_or("");
     let pbr = gltf_mat.pbr_metallic_roughness();
-    let (texture, tex_coord) = match pbr.base_color_texture() {
-        Some(info) => {
-            let transform = texture_transform(info.extensions(), mat_name, "baseColorTexture")?;
-            (Some(cache.load_texture(info.texture(), false, transform)?), info.tex_coord())
+    let color = pbr
+        .base_color_texture()
+        .map(|info| map_ref(info.texture(), info.tex_coord(), info.extensions(), mat_name, "baseColorTexture"))
+        .transpose()?;
+    let roughness = pbr
+        .metallic_roughness_texture()
+        .map(|info| map_ref(info.texture(), info.tex_coord(), info.extensions(), mat_name, "metallicRoughnessTexture"))
+        .transpose()?;
+    let normal = gltf_mat
+        .normal_texture()
+        .map(|info| map_ref(info.texture(), info.tex_coord(), info.extensions(), mat_name, "normalTexture"))
+        .transpose()?;
+    let emissive = gltf_mat
+        .emissive_texture()
+        .map(|info| map_ref(info.texture(), info.tex_coord(), info.extensions(), mat_name, "emissiveTexture"))
+        .transpose()?;
+    let occlusion = gltf_mat
+        .occlusion_texture()
+        .map(|info| map_ref(info.texture(), info.tex_coord(), info.extensions(), mat_name, "occlusionTexture"))
+        .transpose()?;
+    let first = color.as_ref().map_or(0, |map| map.set);
+    let second =
+        [&roughness, &normal, &emissive, &occlusion].into_iter().flatten().map(|map| map.set).find(|&set| set != first);
+    let mut ignored = ignored_fields(gltf_mat.extensions());
+    let mut load = |map: Option<MapRef<'_>>, linear: bool, slot: &str| -> Result<Option<Arc<Texture>>> {
+        let Some(map) = map else {
+            return Ok(None);
+        };
+        if map.set != first && Some(map.set) != second {
+            ignored.push(format!("{slot} (its texCoord {} is a third UV set)", map.set));
+            return Ok(None);
         }
-        None => (None, 0),
+        let uv_set = u8::from(map.set != first);
+        cache.load_texture(map, linear, uv_set).map(Some)
     };
-    let roughness_map = match pbr.metallic_roughness_texture() {
-        Some(info) => {
-            let transform = texture_transform(info.extensions(), mat_name, "metallicRoughnessTexture")?;
-            Some(cache.load_texture(info.texture(), true, transform)?)
+    let texture = load(color, false, "baseColorTexture")?;
+    let roughness_map = load(roughness, true, "metallicRoughnessTexture")?;
+    let normal_map = load(normal, true, "normalTexture")?;
+    let emissive_map = load(emissive, false, "emissiveTexture")?;
+    let ao_map = load(occlusion, true, "occlusionTexture")?;
+    if !ignored.is_empty() {
+        let warning = format!("material {mat_name:?} ignores {}", ignored.join(", "));
+        if !cache.warnings.contains(&warning) {
+            cache.warnings.push(warning);
         }
-        None => None,
-    };
-    let normal_map = match gltf_mat.normal_texture() {
-        Some(info) => {
-            let transform = texture_transform(info.extensions(), mat_name, "normalTexture")?;
-            Some(cache.load_texture(info.texture(), true, transform)?)
-        }
-        None => None,
-    };
-    let emissive_map = match gltf_mat.emissive_texture() {
-        Some(info) => {
-            let transform = texture_transform(info.extensions(), mat_name, "emissiveTexture")?;
-            Some(cache.load_texture(info.texture(), false, transform)?)
-        }
-        None => None,
-    };
-    let ao_map = match gltf_mat.occlusion_texture() {
-        Some(info) => {
-            let transform = texture_transform(info.extensions(), mat_name, "occlusionTexture")?;
-            Some(cache.load_texture(info.texture(), true, transform)?)
-        }
-        None => None,
-    };
+    }
     let extensions = gltf_mat.extensions();
     let defaults = Material::default();
     let (sheen, sheen_color, sheen_roughness) = match extension_object(extensions, "KHR_materials_sheen", mat_name)? {
@@ -1188,7 +1423,9 @@ fn primitive_material(primitive: &gltf::Primitive, cache: &mut TextureCache<'_>)
         normal_map,
         roughness_map,
         metalness_from_roughness,
+        normal_scale: gltf_mat.normal_texture().map_or(1.0, |info| info.scale()),
         ao_map,
+        ao_strength: gltf_mat.occlusion_texture().map_or(1.0, |info| info.strength().clamp(0.0, 1.0)),
         transmission,
         ior: extension_factor(extension(extensions, "KHR_materials_ior"), "ior").unwrap_or(DEFAULT_IOR),
         thickness: volume.and_then(|volume| extension_factor(Some(volume), "thicknessFactor")).unwrap_or(0.0),
@@ -1199,7 +1436,22 @@ fn primitive_material(primitive: &gltf::Primitive, cache: &mut TextureCache<'_>)
         ..defaults
     };
     material.check().map_err(|error| Error::new(format!("a model material {mat_name:?}: {}", error.message())))?;
-    Ok((material, tex_coord))
+    Ok((material, (first, second)))
+}
+
+fn ignored_fields(extensions: Extensions<'_>) -> Vec<String> {
+    let mut fields = Vec::new();
+    for (name, value) in extensions.into_iter().flatten() {
+        if !SUPPORTED_EXTENSIONS.contains(&name.as_str()) {
+            fields.push(name.clone());
+        }
+        let textures =
+            UNREAD_TEXTURES.iter().find(|(extension, _)| extension == name).map_or(&[][..], |(_, list)| list);
+        fields.extend(
+            textures.iter().filter(|field| value.get(field).is_some()).map(|field| format!("{field} ({name})")),
+        );
+    }
+    fields
 }
 
 fn extension<'a>(
@@ -1323,6 +1575,7 @@ fn flat_shaded(source: &Mesh) -> Result<Mesh> {
         positions: Vec::with_capacity(count),
         normals: Vec::with_capacity(count),
         uvs: if source.uvs.is_empty() { Vec::new() } else { Vec::with_capacity(count) },
+        uvs1: if source.uvs1.is_empty() { Vec::new() } else { Vec::with_capacity(count) },
         colors: if source.colors.is_empty() { Vec::new() } else { Vec::with_capacity(count) },
         indices: Vec::with_capacity(count),
     };
@@ -1334,6 +1587,9 @@ fn flat_shaded(source: &Mesh) -> Result<Mesh> {
             mesh.normals.push(normal);
             if !source.uvs.is_empty() {
                 mesh.uvs.push(source.uvs[corner]);
+            }
+            if !source.uvs1.is_empty() {
+                mesh.uvs1.push(source.uvs1[corner]);
             }
             if !source.colors.is_empty() {
                 mesh.colors.push(source.colors[corner]);
@@ -2641,7 +2897,8 @@ mod tests {
             broken["animations"] = json!([{"name": "Bounce",
                 "samplers": [{"input": input, "interpolation": "LINEAR", "output": output}],
                 "channels": [{"sampler": 0, "target": {"node": 0, "path": "translation"}}]}]);
-            let message = error_of(load_asset(&bin.glb(broken)));
+            let asset = load_asset(&bin.glb(broken))?;
+            let message = error_of(asset.evaluate(Some(ClipSelector::Index(0)), 0.0, true));
             assert!(message.contains("Bounce") && message.contains(expected), "{message}");
         }
         Ok(())
@@ -2940,7 +3197,9 @@ mod tests {
     #[test]
     fn broken_morph_targets_and_weights_are_errors_naming_the_issue() -> Result<()> {
         let still = |glb: Vec<u8>| error_of(load(&glb));
-        let animated = |glb: Vec<u8>| error_of(load_asset(&glb));
+        let animated = |glb: Vec<u8>| {
+            error_of(load_asset(&glb).and_then(|asset| asset.evaluate(Some(ClipSelector::Name("Blink")), 0.0, true)))
+        };
         assert!(
             still(morph_quad(Some(json!([1.0])), None, None))
                 .contains("a model mesh has 1 weights, but its mesh has 2 morph targets")

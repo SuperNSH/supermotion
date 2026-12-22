@@ -172,6 +172,8 @@ pub struct Mesh {
     pub positions: Vec<Vec3>,
     pub normals: Vec<Vec3>,
     pub uvs: Vec<Vec2>,
+    /// The second UV set, read by the maps whose [`Texture::uv_set`] is 1.
+    pub uvs1: Vec<Vec2>,
     pub colors: Vec<Vec4>,
     pub indices: Vec<u32>,
 }
@@ -184,6 +186,9 @@ impl Mesh {
         }
         if !self.uvs.is_empty() && self.uvs.len() != count {
             return Err(Error::new(format!("a mesh has {count} positions and {} uvs", self.uvs.len())));
+        }
+        if !self.uvs1.is_empty() && self.uvs1.len() != count {
+            return Err(Error::new(format!("a mesh has {count} positions and {} second uvs", self.uvs1.len())));
         }
         if !self.colors.is_empty() && self.colors.len() != count {
             return Err(Error::new(format!("a mesh has {count} positions and {} colors", self.colors.len())));
@@ -535,6 +540,8 @@ pub struct Texture {
     pub offset: Vec2,
     pub rotation: f32,
     pub linear: bool,
+    /// Which of the mesh's UV sets the map reads, 0 or 1; a base colour map always reads set 0.
+    pub uv_set: u8,
     pub(crate) raw_rgba8: Option<Vec<u8>>,
 }
 
@@ -577,6 +584,7 @@ impl Texture {
             offset: Vec2::ZERO,
             rotation: 0.0,
             linear: false,
+            uv_set: 0,
             raw_rgba8: Some(rgba.to_vec()),
         })
     }
@@ -613,6 +621,7 @@ impl Texture {
             offset: Vec2::ZERO,
             rotation: 0.0,
             linear: true,
+            uv_set: 0,
             raw_rgba8: Some(rgba.to_vec()),
         })
     }
@@ -658,6 +667,7 @@ impl Texture {
                 offset: self.offset,
                 rotation: self.rotation,
                 linear: true,
+                uv_set: self.uv_set,
                 raw_rgba8: None,
             }
         };
@@ -667,6 +677,7 @@ impl Texture {
         out.repeat = self.repeat;
         out.offset = self.offset;
         out.rotation = self.rotation;
+        out.uv_set = self.uv_set;
         out
     }
 
@@ -766,9 +777,11 @@ pub struct Material {
     pub texture: Option<Arc<Texture>>,
     pub emissive_map: Option<Arc<Texture>>,
     pub normal_map: Option<Arc<Texture>>,
+    pub normal_scale: f32,
     pub roughness_map: Option<Arc<Texture>>,
     pub metalness_from_roughness: bool,
     pub ao_map: Option<Arc<Texture>>,
+    pub ao_strength: f32,
     pub shadow_catcher: Option<f32>,
     pub cast_shadow: bool,
     pub receive_shadow: bool,
@@ -810,9 +823,11 @@ impl Default for Material {
             texture: None,
             emissive_map: None,
             normal_map: None,
+            normal_scale: 1.0,
             roughness_map: None,
             metalness_from_roughness: false,
             ao_map: None,
+            ao_strength: 1.0,
             shadow_catcher: None,
             cast_shadow: true,
             receive_shadow: true,
@@ -844,6 +859,12 @@ impl Material {
             AlphaMode::Blend => true,
             AlphaMode::Auto => self.color.w < 1.0 || self.texture.as_ref().is_some_and(|texture| texture.has_alpha),
         }
+    }
+
+    /// The dielectric's reflectance at normal incidence.
+    pub(crate) fn f0(&self) -> f32 {
+        // why: the formula rounds away from 0.04 at the default ior
+        if self.ior == DEFAULT_IOR { 0.04 } else { ((self.ior - 1.0) / (self.ior + 1.0)).powi(2) }
     }
 
     pub fn has_extra_maps(&self) -> bool {
@@ -903,6 +924,18 @@ impl Material {
             if let Some(tex) = texture {
                 tex.check(slot)?;
             }
+        }
+        if self.texture.as_ref().is_some_and(|texture| texture.uv_set != 0) {
+            return Err(Error::new("material map must read UV set 0"));
+        }
+        if !self.normal_scale.is_finite() {
+            return Err(Error::new(format!("material normal scale must be finite, not {}", self.normal_scale)));
+        }
+        if !(0.0..=1.0).contains(&self.ao_strength) {
+            return Err(Error::new(format!("material ao strength must be from 0 to 1, not {}", self.ao_strength)));
+        }
+        if !(self.ior.is_finite() && self.ior >= 0.0) {
+            return Err(Error::new(format!("a material's ior must be a finite number 0 or above, not {}", self.ior)));
         }
         if self.transmission != 0.0 {
             let field = |name: &str, value: f32, range: &str, valid: bool| {

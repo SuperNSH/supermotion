@@ -22,10 +22,11 @@ pub use error::{Error, Result};
 pub use extrude::{extrusion, extrusion_beveled};
 pub use geometry::{edges, lathe_mesh, polygon, primitive, ring, surface, tube};
 pub use gltf_model::{
-    ClipSelector, ModelAsset, load as load_gltf, load_asset as load_gltf_asset, load_from_path as load_gltf_from_path,
-    load_with_base as load_gltf_with_base,
+    ClipSelector, ModelAsset, ReadFile, external_files as gltf_external_files, load as load_gltf,
+    load_asset as load_gltf_asset, load_asset_with as load_gltf_asset_with, load_from_path as load_gltf_from_path,
+    resolve_beside as resolve_gltf_file,
 };
-pub use json::{Assets, ModelPart, SvgEmbed, parse_scene};
+pub use json::{Assets, ModelPart, PartNames, SvgEmbed, parse_scene};
 pub use lut::Lut3D;
 pub use render::{Image, render, render_scenes};
 pub use scene::{
