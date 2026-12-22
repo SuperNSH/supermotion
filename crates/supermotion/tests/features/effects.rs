@@ -190,14 +190,20 @@ fn an_effect_parameter_read_from_the_frame_changes_between_frames() {
 }
 
 #[test]
-fn a_path_command_the_clip_cannot_draw_fails_the_render() {
-    match still("path_smooth.tsx", 0) {
-        Ok(_) => panic!("a smooth curve must fail the render"),
-        Err(error) => {
-            let text = error.to_string();
-            assert!(text.contains("path command \"S\" is not supported"), "{text}");
-        }
+fn clip_to_reads_smooth_curves_compact_arcs_and_an_inner_outline() {
+    if !have_gpu() {
+        return;
     }
+    let frame = still("path_grammar.tsx", 0).expect("renders");
+    let shown = |x, y| near(frame.at(x, y), [255, 0, 0, 255], 2);
+    let hidden = |x, y| near(frame.at(x, y), [0, 0, 0, 255], 2);
+    assert!(shown(92, 50) && hidden(98, 50), "S bulges to the right: {:?} {:?}", frame.at(92, 50), frame.at(98, 50));
+    assert!(shown(150, 13) && shown(187, 50) && hidden(115, 15), "two half circles close a disc");
+    assert!(
+        [200, 300].iter().all(|left| shown(left + 15, 50) && hidden(left + 50, 50)),
+        "an inner outline cuts a hole"
+    );
+    assert!(hidden(430, 25) && shown(430, 40) && hidden(470, 60) && shown(470, 80), "T mirrors the hump of Q");
 }
 
 #[test]
