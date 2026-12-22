@@ -183,7 +183,7 @@ mount(() => <Composition id="studio" width={1920} height={1080} fps={30} duratio
 - Transmission is one screen-space layer: a transmissive mesh refracts the opaque geometry and the backdrop rendered before it, not other glass (glass behind glass sees the opaque scene; the nearer glass blends over), not the caustics it would cast, and not standard transparent objects behind it; the refracted sample clamps at the frame edge. Use the Cycles pass (Section 7) for those. GPU glass matches the CPU to 44-60 dB PSNR depending on antialiasing, like the rest of the 3D pipeline.
 - `<Reflector3D>` renders one mirror pass per visible reflector (`reflectivity > 0`, camera on the `+Y` front side), excluding other reflectors, transmissive glass (`transmission > 0`), and shadow catchers to prevent recursion. Reflected pixels reuse the main viewport projection and clamp at screen edges; objects already using `material.clipPlane` are clipped by both planes.
 
-## 7. External Assets: Sculta CAD and Baku Blender
+## 7. External Assets: Sculta CAD, Baku Blender, and Bob
 
 ### Sculta → `supermotion`
 Sculta (`npx -y sculta-3d`, a WASM CLI, zero install) turns a parametric script into a watertight mesh, a `.glb` and a dimensioned 3-view `.svg` blueprint in one call:
@@ -224,6 +224,33 @@ ba --session knot session.shutdown
 - `render.frame --film_transparent true` writes a straight-alpha RGBA PNG; `--engine CYCLES --device GPU` gives real refraction (EEVEE glass needs `material.use_raytrace_refraction` and `scene.eevee.use_raytracing`). An `is_shadow_catcher` floor grounds the object inside the alpha. Check framing with `--preset workbench` first; it costs ~50 ms.
 - Load the `.glb` with `<Mesh src="assets/knot.glb" />` for a live, rotating asset and composite the Cycles pass with `<Img src={cycles} />` (`import cycles from "./assets/knot-cycles-rgba.png"`; a plain path string draws nothing); cross-dissolving between them shows the same asset in both engines.
 - Always end with `ba --session <name> session.shutdown`, or the Blender daemon stays resident. `session.ping` on a shut-down name starts a fresh daemon, so verify with `ps`, not `ping`.
+
+### Bob → `supermotion`
+Bob ([`Bndrwe/bob`](https://github.com/Bndrwe/bob), ~1.2 MB static binary with no dependencies) evaluates short `.pipe` scripts into validated solid geometry, Y-up `.glb`/`.stl`/`.obj` exports, and path-traced renders (physical sky, HDRI, metals, glass, subsurface scattering, DOF). Prebuilt release binaries target Linux x86_64; on Apple Silicon macOS (13+), `BOB_NATIVE=1` builds the native Metal ray-tracing binary from source in ~15 s (needs Rust, Xcode Command Line Tools, `patch`, and arm64 Python 3.9+), and on Windows use `tools/install.ps1` or WSL:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/bndrwe/bob/main/tools/install.sh | BOB_NATIVE=1 sh
+bob devices                                          # verifies CPU threads and Metal ray tracing
+bob spec                                             # one-screen language grammar
+bob eval --json assets/part.pipe                     # watertight, volume, bbox, genus, and warnings
+bob eval --preview --render assets/part-prev.png assets/part.pipe
+bob eval --scene --out assets/part.glb --render assets/part.png assets/part.pipe
+```
+
+- Fix every warning reported by `bob eval --json` (missed cuts, disjoint parts, near-touches, non-watertight shells, invalid material presets) before exporting.
+- `--out` writes the final part as a Y-up `.glb`; add `--scene` to export every part with its PBR materials, lights, and camera.
+- Load the `.glb` with `<Mesh src="assets/part.glb" />` for live motion in `<Scene3D>`, and optionally composite the path-traced pass via `<Img src={bobRender} />` (`import bobRender from "./assets/part.png"`).
+
+```tsx
+import bobRender from "./assets/part.png";
+
+<Img src={bobRender} style={{ position: "absolute", inset: 0, width: "100%", height: "100%" }} />
+<Scene3D width={1920} height={1080} camera={cam} environment="studio" shadows antialias={4}>
+  <Light type="directional" intensity={2.5} position={[4, 7, 4]} />
+  <Mesh geometry="plane" args={[12, 12]} rotation={[-90, 0, 0]} material={{ shadowCatcher: 0.4 }} />
+  <Mesh src="assets/part.glb" rotation={() => [0, frame() * 1.2, 0]} />
+</Scene3D>
+```
 
 ### glTF glass in `supermotion-3d`
 `<Scene3D>` refracts `KHR_materials_transmission` glass in real time (Section 4): `transmissionFactor` becomes `transmission`, `KHR_materials_ior` becomes `ior`, `KHR_materials_volume` becomes `thickness`, `attenuationColor` and `attenuationDistance`, and `KHR_materials_clearcoat` becomes `clearcoat` and `clearcoatRoughness`; the material's `alphaMode` and base colour stay as exported. Clear glass (`transmissionFactor: 1`) is visible, bends what is behind it by `ior` over `thickness` units and takes the volume's tint, on the CPU and the GPU, byte-identical at 1 and 4 workers. A glTF with an out-of-range value (for example `ior` below `1`) fails the load naming the material. Baku's `export.glb` writes these extensions from the Principled BSDF's Transmission Weight, IOR and Volume, so a Blender glass arrives as `supermotion-3d` glass. The Cycles RGBA pass is still the choice for multi-bounce raytraced refraction, glass behind glass and caustics; `supermotion-3d` refracts one layer per pixel and does not cast light through glass.
