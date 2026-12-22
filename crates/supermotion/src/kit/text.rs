@@ -292,7 +292,7 @@ fn fit_line(shaper: &mut TextShaper<'_>, shape: &TextShape, width: f32, suffix: 
     if fitted <= width { (text, fitted, true) } else { (String::new(), 0.0, true) }
 }
 
-fn to_utf16(text: &str, ranges: &[Range<usize>]) -> Vec<(u32, u32)> {
+pub(crate) fn to_utf16(text: &str, ranges: &[Range<usize>]) -> Vec<(u32, u32)> {
     let mut units = 0u32;
     let mut at = 0usize;
     ranges
@@ -307,7 +307,7 @@ fn to_utf16(text: &str, ranges: &[Range<usize>]) -> Vec<(u32, u32)> {
         .collect()
 }
 
-fn word_ranges(text: &str) -> Vec<Range<usize>> {
+pub(crate) fn word_ranges(text: &str) -> Vec<Range<usize>> {
     let mut words: Vec<Range<usize>> = Vec::new();
     let mut open = false;
     for (index, character) in text.char_indices() {
@@ -325,11 +325,11 @@ fn word_ranges(text: &str) -> Vec<Range<usize>> {
     words
 }
 
-fn grapheme_ranges(text: &str) -> Vec<Range<usize>> {
+pub(crate) fn grapheme_ranges(text: &str) -> Vec<Range<usize>> {
     text.grapheme_indices(true).map(|(start, cluster)| start..start + cluster.len()).collect()
 }
 
-fn joins_across_letters(text: &str) -> bool {
+pub(crate) fn joins_across_letters(text: &str) -> bool {
     text.chars().any(|character| {
         matches!(
             character as u32,

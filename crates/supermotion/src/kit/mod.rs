@@ -17,7 +17,7 @@ mod gzip;
 mod lottie;
 mod media;
 mod tex;
-mod text;
+pub(crate) mod text;
 pub(crate) mod three;
 
 const KIT_CALL: &str = "supermotion:kit";

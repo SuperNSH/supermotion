@@ -9,7 +9,7 @@ use nsh_core::{
     TextDecoration, TextLayout, TextLine, TextShadow, TextTransform,
 };
 
-const HASH_VERSION: u32 = 10;
+const HASH_VERSION: u32 = 11;
 
 const CONTINUOUS_CORNERS: u8 = 0xf0;
 const PIXELATED: u8 = 0xf1;
@@ -370,6 +370,13 @@ pub struct TextItem {
     pub color: Option<Rgba>,
     pub opacity: f32,
     pub center_y: bool,
+    pub outline: Option<TextOutline>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TextOutline {
+    pub line_width: f32,
+    pub color: Rgba,
 }
 
 impl std::fmt::Debug for TextItem {
@@ -381,6 +388,7 @@ impl std::fmt::Debug for TextItem {
             .field("text", &self.text.text)
             .field("color", &self.color)
             .field("opacity", &self.opacity)
+            .field("outline", &self.outline)
             .finish_non_exhaustive()
     }
 }
@@ -918,6 +926,11 @@ fn hash_item(h: &mut HashWriter, item: &DisplayItem) {
             }
             h.f32(text.opacity);
             h.bool(text.center_y);
+            h.bool(text.outline.is_some());
+            if let Some(outline) = text.outline {
+                h.f32(outline.line_width);
+                h.rgba(outline.color);
+            }
             hash_attributed(h, &text.text);
             if let Some(layout) = text.layout.downcast::<ParagraphLayout>()
                 && !layout.raised_attachments.is_empty()
@@ -1694,6 +1707,7 @@ mod tests {
             color: None,
             opacity: 1.0,
             center_y: false,
+            outline: None,
         }));
         list
     }
@@ -1768,6 +1782,7 @@ mod tests {
                 color: None,
                 opacity: 1.0,
                 center_y: false,
+                outline: None,
             }));
             list.hash()
         };
@@ -2148,10 +2163,10 @@ mod tests {
     #[test]
     fn the_staged_hash_is_the_digest_master_computed_byte_by_byte() {
         let golden = [
-            (0, 1, "ca6e4d26ae94690ea2dc8ffd6a867901cdaebd0f5a6d37b8718bd91aa2dbc442"),
-            (0, 400, "9e2cb18196d57fcfdf70ff88acbbb94a0bd639f78d7336680e5c54906ab26e12"),
-            (2, 3, "80a337864d8770c12682670a836acbbcc8819b525a663d5de23cbde7c9871df4"),
-            (3, 300, "99f72970470d08fd574bde82596af3c2b80b91242ddd977c66b03145fb3f40da"),
+            (0, 1, "c977a7a8e680bec3d160fc33be67af04155db80320072ca70aac06ec2aae4a3b"),
+            (0, 400, "d052391d0e02eaab912cf5f04b4c829a680f0f221f787eb9ceb9c3b864e46732"),
+            (2, 3, "08d432a231f5f9e7d14bb8a8c31c59adb69c228cb78edf57db0b881e73a74c6d"),
+            (3, 300, "a5af6690ad260341f82575a8ab95d9b5c2fb3cb14c4c6d237615e17195320d69"),
         ];
         for (images, rects, expected) in golden {
             let hash: String = golden_sample(images, rects).hash().iter().map(|byte| format!("{byte:02x}")).collect();

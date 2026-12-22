@@ -18,7 +18,7 @@ use nsh_scene::{
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use skia_safe::{
     AlphaType, BlendMode, Blender, Canvas, ClipOp, Color, Color4f, ColorType, Data, FilterMode, IRect, Image,
-    ImageInfo, M44, MaskFilter, Matrix as SkMatrix, MipmapMode, Paint as SkPaint, PaintStyle, PathBuilder,
+    ImageInfo, M44, MaskFilter, Matrix as SkMatrix, MipmapMode, Paint as SkPaint, PaintJoin, PaintStyle, PathBuilder,
     PathDirection, PathFillType, Point as SkPoint, RRect, Rect as SkRect, RuntimeEffect, SamplingOptions, Surface,
     TileMode, Vector,
     canvas::SaveLayerRec,
@@ -44,7 +44,7 @@ use crate::{
     hash::Fnv,
     images::{Asset, ImageStore, Key},
     layer_cache::{self, Cached, LayerCache, Placement},
-    text::{ParagraphSpec, align_fraction, paragraph_from_spec},
+    text::{ParagraphSpec, TextStroke, align_fraction, paragraph_from_spec},
 };
 
 const PARAGRAPH_CACHE_LIMIT: usize = 1024;
@@ -1603,9 +1603,12 @@ impl Painter {
         let wrap = layout.map(|layout| layout.wrap_width).unwrap_or_else(|| (item.size.width / scale).max(1.0));
         let raised = layout.map_or(&[][..], |layout| &layout.raised_attachments);
         let mut spec = ParagraphSpec::from_attributed(&item.text).with_ascents(raised);
-        let override_color = item.color.map(|color| {
-            (u32::from(color.r) << 24) | (u32::from(color.g) << 16) | (u32::from(color.b) << 8) | u32::from(color.a)
+        spec.stroke = item.outline.map(|outline| TextStroke {
+            width: outline.line_width,
+            color: packed(outline.color),
+            join: PaintJoin::Round,
         });
+        let override_color = item.color.map(packed);
         if let Some(color) = override_color {
             for run in &mut spec.runs {
                 run.style.color = color;
@@ -1807,7 +1810,6 @@ impl Painter {
         self.skipped += 1;
     }
 
-    /// The file an image key names, or why it names none.
     pub fn image_path(&self, key: &str) -> Result<PathBuf, String> {
         let path = Path::new(key);
         if path.is_absolute() {
@@ -3139,6 +3141,10 @@ fn display_item_eq(a: &DisplayItem, b: &DisplayItem) -> bool {
     }
 }
 
+fn packed(color: scene::Rgba) -> u32 {
+    u32::from_be_bytes([color.r, color.g, color.b, color.a])
+}
+
 fn text_item_eq(a: &TextItem, b: &TextItem) -> bool {
     a.origin == b.origin
         && a.size == b.size
@@ -3146,6 +3152,7 @@ fn text_item_eq(a: &TextItem, b: &TextItem) -> bool {
         && a.color == b.color
         && a.opacity == b.opacity
         && a.center_y == b.center_y
+        && a.outline == b.outline
         && text_layout_eq(&a.layout, &b.layout)
         && (Arc::ptr_eq(&a.text, &b.text) || *a.text == *b.text)
 }
@@ -3305,6 +3312,7 @@ mod tests {
             color: None,
             opacity: 1.0,
             center_y: false,
+            outline: None,
         })
     }
 
@@ -4378,6 +4386,7 @@ mod tests {
                 color: None,
                 opacity: 1.0,
                 center_y: false,
+                outline: None,
             })
         };
 

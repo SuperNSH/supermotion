@@ -1,10 +1,3 @@
-//! Skia Paragraph text: the engine the core measures with and the Send layout summary the painter redraws.
-//!
-//! A layout is typeset on the engine thread. The painter cannot keep the Paragraph (it is not Send), so
-//! [`ParagraphLayout`] carries every input of typesetting, and the painter rebuilds the Paragraph from it
-//! with the same FontCollection configuration. Both paths go through [`build_paragraph`], which is what
-//! keeps measurement and painting in agreement.
-
 use std::{
     cell::{Cell, RefCell},
     sync::{
@@ -21,7 +14,7 @@ use nsh_core::{
     geometry::px, platform::Locale,
 };
 use skia_safe::{
-    Color, Font, FontArguments, FontStyle, Paint as SkPaint, PaintStyle, Point,
+    Color, Font, FontArguments, FontStyle, Paint as SkPaint, PaintJoin, PaintStyle, Point,
     font_arguments::{VariationPosition, variation_position},
     font_style::{Slant, Weight, Width},
     textlayout::{
@@ -36,12 +29,11 @@ use crate::{
     hash::Fnv,
 };
 
-/// A width wide enough that no line wraps: Skia wants a finite layout width.
+// why: Skia needs a finite layout width.
 const NATURAL_WIDTH: f32 = 1.0e7;
 
 static FALLBACK_WARNED: AtomicBool = AtomicBool::new(false);
 
-/// Typesetting state for one text, reused at every width the layout engine measures.
 pub struct SkiaPrepared {
     spec: Arc<ParagraphSpec>,
     paragraph: RefCell<Paragraph>,
@@ -54,14 +46,19 @@ impl std::fmt::Debug for SkiaPrepared {
     }
 }
 
-/// The Skia text engine. It lays text out with the bundled Inter faces and the fonts in its
-/// [`FontRegistry`]; Skia's paragraph cache is off.
 pub struct SkiaTextEngine {
     registry: Arc<FontRegistry>,
     fonts: RefCell<FontSet>,
     warn: bool,
-    /// The families warned about, so each one is reported once.
     warned: RefCell<Vec<String>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TextArea {
+    pub left: f32,
+    pub top: f32,
+    pub width: f32,
+    pub height: f32,
 }
 
 impl Default for SkiaTextEngine {
@@ -71,31 +68,42 @@ impl Default for SkiaTextEngine {
 }
 
 impl SkiaTextEngine {
-    /// An engine over the bundled Inter faces, with no registered fonts and no system fonts.
     pub fn new() -> Self {
         Self::with_fonts(Arc::new(FontRegistry::new(false)))
     }
 
-    /// An engine that registers into `registry`. Painters that paint its text share the registry, so
-    /// they must be given the same one.
     pub fn with_fonts(registry: Arc<FontRegistry>) -> Self {
         let fonts = FontSet::new(registry.system_fonts());
         Self { registry, fonts: RefCell::new(fonts), warn: true, warned: RefCell::new(Vec::new()) }
     }
 
-    /// Whether unknown font families are reported on stderr (on by default). Off for an engine whose
-    /// text is never shown.
     pub fn warnings(mut self, enabled: bool) -> Self {
         self.warn = enabled;
         self
     }
 
-    /// Brings the typefaces up to the registry's current fonts; another engine may have registered some.
+    pub fn range_boxes(&self, prepared: &SkiaPrepared, width: Points, ranges: &[(u32, u32)]) -> Vec<Option<TextArea>> {
+        let mut paragraph = prepared.paragraph.borrow_mut();
+        paragraph.layout(if prepared.spec.no_wrap { NATURAL_WIDTH } else { width.0.max(1.0) });
+        ranges
+            .iter()
+            .map(|(start, end)| {
+                let range = *start as usize..*end as usize;
+                let boxes = paragraph.get_rects_for_range(range, RectHeightStyle::Max, RectWidthStyle::Tight);
+                boxes.iter().map(|cell| cell.rect).reduce(skia_safe::Rect::join2).map(|area| TextArea {
+                    left: area.left,
+                    top: area.top,
+                    width: area.width(),
+                    height: area.height(),
+                })
+            })
+            .collect()
+    }
+
     fn sync_fonts(&self) {
         self.fonts.borrow_mut().sync(&self.registry, self.registry.version());
     }
 
-    /// Warns once per unknown family that a run's font list names.
     fn warn_unknown(&self, spec: &ParagraphSpec, fonts: &FontSet) {
         if !self.warn {
             return;
@@ -177,13 +185,11 @@ impl TextEngine for SkiaTextEngine {
         Some(Points(paragraph.alphabetic_baseline()))
     }
 
-    // SkParagraph breaks lines greedily, so a width between the measured width and its maximum wraps
-    // at the same places without another typesetting pass.
+    // why: SkParagraph breaks lines greedily, so widths between the measured one and its maximum wrap alike.
     fn breaks_lines_greedily(&self) -> bool {
         true
     }
 
-    // Colors are baked into the prepared runs and the layout; see ParagraphSpec.
     fn draws_colors_from_text(&self) -> bool {
         false
     }
@@ -194,7 +200,6 @@ impl TextEngine for SkiaTextEngine {
         let wrap = if spec.no_wrap { NATURAL_WIDTH } else { size.width.0.max(1.0) };
         paragraph.layout(wrap);
         let lines = collect_lines(&spec.text, &paragraph);
-        // The painter aligns a no-wrap paragraph in its box; the attachments move with the text.
         let shift = if spec.no_wrap {
             let text_width = paragraph.max_intrinsic_width();
             (size.width.0 - text_width).max(0.0) * align_fraction(spec.align, spec.rtl)
@@ -238,7 +243,7 @@ pub(crate) struct Placeholder {
     pub(crate) ascent: f32,
 }
 
-/// Everything typesetting depends on, in Send form: text, styled runs and block options.
+// why: Skia's Paragraph is not Send, so the painter rebuilds it from this.
 #[derive(Clone, Debug)]
 pub(crate) struct ParagraphSpec {
     pub(crate) text: String,
@@ -251,17 +256,15 @@ pub(crate) struct ParagraphSpec {
     pub(crate) locale: Option<Locale>,
     pub(crate) shadow: Option<ShadowSpec>,
     pub(crate) strut: Option<RunStyle>,
-    /// Outlines the glyphs instead of filling them (canvas `strokeText`).
     pub(crate) stroke: Option<TextStroke>,
-    /// The inline attachments, in text order.
     pub(crate) placeholders: Vec<Placeholder>,
 }
 
-/// A glyph outline's stroke: its width in points and its color (`0xRRGGBBAA`).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct TextStroke {
     pub(crate) width: f32,
     pub(crate) color: u32,
+    pub(crate) join: PaintJoin,
 }
 
 #[derive(Clone, Debug)]
@@ -271,7 +274,6 @@ pub(crate) struct TextRun {
     pub(crate) style: RunStyle,
 }
 
-/// A resolved character style with the OpenType features already expanded from `fontVariant`.
 #[derive(Clone, Debug)]
 pub(crate) struct RunStyle {
     pub(crate) color: u32,
@@ -290,9 +292,10 @@ pub(crate) struct RunStyle {
     pub(crate) features: Vec<([u8; 4], u32)>,
     pub(crate) background: Option<BackgroundSpec>,
     pub(crate) baseline_shift: f32,
+    pub(crate) hidden: bool,
 }
 
-/// A nested span's background: SkParagraph paints no span boxes, so the painter draws them.
+// why: SkParagraph paints no span backgrounds.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct BackgroundSpec {
     pub(crate) color: u32,
@@ -342,7 +345,7 @@ impl ParagraphSpec {
                 color: shadow.color.0,
                 offset_x: shadow.offset_x.0,
                 offset_y: shadow.offset_y.0,
-                // CSS blur radius is two standard deviations; Skia's text shadow takes sigma.
+                // why: a CSS blur radius is two standard deviations and Skia takes sigma.
                 sigma: shadow.radius.0 * 0.5,
             }),
             strut: text.paragraph_strut.as_ref().map(RunStyle::from_resolved),
@@ -410,6 +413,7 @@ impl ParagraphSpec {
                 hash.u8(1);
                 hash.f32(stroke.width);
                 hash.u32(stroke.color);
+                hash.u8(stroke.join as u8);
             }
             None => hash.u8(0),
         }
@@ -441,10 +445,12 @@ impl RunStyle {
                 bottom: background.bottom.0,
             }),
             baseline_shift: style.baseline_shift.0,
+            hidden: style.hidden,
         }
     }
 
     fn hash_into(&self, hash: &mut Fnv) {
+        hash.u8(u8::from(self.hidden));
         hash.u32(self.color);
         hash.f32(self.font_size);
         hash.u16(self.font_weight);
@@ -481,7 +487,6 @@ impl RunStyle {
     }
 }
 
-/// Rebuilds the Paragraph from a layout summary. The engine's prepare and the painter both call this.
 pub(crate) fn paragraph_from_spec(fonts: &FontSet, spec: &ParagraphSpec) -> Paragraph {
     build_paragraph(fonts, spec)
 }
@@ -510,19 +515,17 @@ fn fallback_warning(
 
 fn build_paragraph(fonts: &FontSet, spec: &ParagraphSpec) -> Paragraph {
     let mut style = ParagraphStyle::new();
-    // Without this Skia lays out at the width rounded down, and text in a box as wide as it measured wraps.
+    // why: Skia otherwise lays out at the width rounded down, and text as wide as its box wraps.
     style.set_apply_rounding_hack(false);
-    // A no-wrap layout is 1e7 pt wide; aligning inside that would put lines off the box, so the
-    // paragraph is laid out flush left and the painter aligns the block to the item.
     style.set_text_align(if spec.no_wrap { SkTextAlign::Left } else { skia_align(spec.align) });
     style.set_text_direction(if spec.rtl { TextDirection::RTL } else { TextDirection::LTR });
-    // The bundled family has real weights but no italic face; let Skia slant it rather than drop it.
+    // why: the bundled Inter has no italic face, so Skia slants it.
     style.set_fake_missing_font_styles(true);
-    // NSH's letter spacing is CSS's, which keeps no trailing space past the last glyph.
+    // why: nsh letter spacing is CSS's, with no trailing space after the last glyph.
     style.set_letter_spacing_by_css_spec(true);
     if spec.max_lines > 0 {
         style.set_max_lines(spec.max_lines as usize);
-        // SkParagraph truncates at the tail only; head/middle ellipsis degrade to it here.
+        // why: SkParagraph truncates only at the tail.
         if !matches!(spec.ellipsize, EllipsizeMode::Clip) {
             style.set_ellipsis("\u{2026}");
         }
@@ -539,8 +542,7 @@ fn build_paragraph(fonts: &FontSet, spec: &ParagraphSpec) -> Paragraph {
         let resolved = fonts.resolved(run.style.family.as_deref());
         let mut text_style = run_text_style(&run.style, spec, &resolved.families);
         if let Some(face) = fonts.variable_face_weight(&resolved.families) {
-            // The wght axis carries the run's weight. The face is matched at its own weight, so Skia's rule (a wanted
-            // weight of 600 or more, 200 above the face, is emboldened) never applies; the slant stays synthesised.
+            // why: Skia emboldens a face matched 200 below a wanted weight of 600 or more, so the wght axis carries the weight.
             let coordinates = [variation_position::Coordinate { axis: WGHT, value: f32::from(run.style.font_weight) }];
             let arguments =
                 FontArguments::new().set_variation_design_position(VariationPosition { coordinates: &coordinates });
@@ -549,7 +551,7 @@ fn build_paragraph(fonts: &FontSet, spec: &ParagraphSpec) -> Paragraph {
             text_style.set_font_style(FontStyle::new(face, Width::NORMAL, slant));
         }
         builder.push_style(&text_style);
-        // A placeholder takes the place of its U+FFFC character, which is not text for the paragraph.
+        // why: nsh marks an inline attachment with a U+FFFC character, which Skia must not draw.
         let mut at = run.start;
         while let Some(placeholder) = placeholders.next_if(|p| p.index < run.end) {
             builder.add_text(utf16_slice(&spec.text, at, placeholder.index));
@@ -611,8 +613,7 @@ fn placeholder_style(placeholder: &Placeholder) -> PlaceholderStyle {
     )
 }
 
-/// The top left of each placeholder's box, in order, moved right by `shift`. Skia lists the boxes of the placeholders
-/// it shows, in text order; the last line's end says which those are.
+// why: Skia lists boxes only for the placeholders it shows.
 fn placeholder_points(
     paragraph: &Paragraph,
     placeholders: &[Placeholder],
@@ -625,7 +626,6 @@ fn placeholder_points(
     if boxes.len() == placeholders.len() {
         return boxes.iter().map(to_point).collect();
     }
-    // Lines past max_lines are cut off, so the last line's text ends where the visible placeholders do.
     let visible_end = paragraph.get_line_metrics().last().map_or(0, |line| line.end_index);
     let mut boxes = boxes.iter();
     placeholders
@@ -638,7 +638,6 @@ fn placeholder_points(
         .collect()
 }
 
-/// Where a no-wrap paragraph starts in its item box: 0 start, 0.5 center, 1 end.
 pub(crate) fn align_fraction(align: TextAlign, rtl: bool) -> f32 {
     match align {
         TextAlign::Left => 0.0,
@@ -656,12 +655,13 @@ pub(crate) fn align_fraction(align: TextAlign, rtl: bool) -> f32 {
 
 fn run_text_style(run: &RunStyle, spec: &ParagraphSpec, families: &[Arc<str>]) -> TextStyle {
     let mut style = TextStyle::new();
-    style.set_color(argb(run.color));
-    if let Some(stroke) = spec.stroke {
+    style.set_color(if run.hidden { Color::TRANSPARENT } else { argb(run.color) });
+    if let Some(stroke) = spec.stroke.filter(|_| !run.hidden) {
         let mut paint = SkPaint::default();
         paint.set_anti_alias(true);
         paint.set_style(PaintStyle::Stroke);
         paint.set_stroke_width(stroke.width);
+        paint.set_stroke_join(stroke.join);
         paint.set_color(argb(stroke.color));
         style.set_foreground_paint(&paint);
     }
@@ -697,7 +697,7 @@ fn run_text_style(run: &RunStyle, spec: &ParagraphSpec, families: &[Arc<str>]) -
     if let Some(locale) = spec.locale {
         style.set_locale(locale.as_str());
     }
-    if let Some(shadow) = spec.shadow {
+    if let Some(shadow) = spec.shadow.filter(|_| !run.hidden) {
         style.add_shadow(SkTextShadow::new(
             argb(shadow.color),
             Point::new(shadow.offset_x, shadow.offset_y),
@@ -719,7 +719,7 @@ fn strut_style(run: &RunStyle, families: &[Arc<str>]) -> StrutStyle {
     style.set_font_families(&family_names(families));
     if let Some(height) = line_height(run) {
         style.set_height(height);
-        // Skia reads a strut height only under fHeightOverride.
+        // why: Skia reads a strut height only under fHeightOverride.
         style.set_height_override(true);
     }
     style
@@ -818,7 +818,6 @@ pub(crate) fn utf16_len(text: &str) -> u32 {
     text.chars().map(|c| c.len_utf16() as u32).sum()
 }
 
-/// The UTF-8 slice at UTF-16 offsets `start..end`; offsets past the text clamp to its ends.
 pub(crate) fn utf16_slice(text: &str, start: u32, end: u32) -> &str {
     let start = byte_at(text, start);
     let end = byte_at(text, end).max(start);
@@ -972,6 +971,7 @@ impl TextShape {
             features: FontFeatureSettings::default().effective(self.variant).collect(),
             background: None,
             baseline_shift: 0.0,
+            hidden: false,
         };
         ParagraphSpec {
             text: self.text.clone(),
@@ -1009,7 +1009,6 @@ mod tests {
         assert_eq!(engine.warned.borrow().len(), 1);
     }
 
-    /// How many families warned about when a text names `family` (Custom is registered).
     fn warnings_for(family: &str) -> usize {
         use nsh_core::{FontFamily, TextSpan};
         let registry = Arc::new(FontRegistry::new(false));

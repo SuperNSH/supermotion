@@ -484,7 +484,8 @@ impl Walk {
         });
         let area =
             span_xywh(item.origin.x, item.origin.y, item.size.width, item.size.height.max(layout.text_height * scale));
-        self.draw(grow(area, (font * GLYPH_REACH + shadow) * scale))
+        let outline = item.outline.map_or(0.0, |outline| outline.line_width * 0.5);
+        self.draw(grow(area, (font * GLYPH_REACH + shadow + outline) * scale))
     }
 
     fn add(&mut self, device: Span) {

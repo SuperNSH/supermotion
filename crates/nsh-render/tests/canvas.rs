@@ -7,8 +7,8 @@ use std::{
 use nsh_core::{
     Color,
     canvas::{
-        CanvasFont, CanvasGradient, CanvasImage, CanvasOp, CanvasTextAlign, Composite, Drawing, FillRule, Num,
-        Paint as CanvasPaint, PathOp,
+        CanvasFont, CanvasGradient, CanvasImage, CanvasOp, CanvasTextAlign, Composite, Drawing, FillRule, LineJoin,
+        Num, Paint as CanvasPaint, PathOp,
     },
     geometry::{Bounds, Percentage, Points, Radians, ScaledPixels, Size as GSize, point},
 };
@@ -652,6 +652,25 @@ fn stroke_text_strokes_the_outline_in_the_stroke_color() {
     let inside =
         (0..WIDTH).flat_map(|x| (0..HEIGHT).map(move |y| (x, y))).filter(|&(x, y)| is_ink(pixel(&frame, x, y))).count();
     assert!(inside < 200, "only the outline is drawn, not the glyph filled: {inside} pixels");
+}
+
+#[test]
+fn stroke_text_joins_its_lines_as_the_line_join_says() {
+    let ink = |join: LineJoin| {
+        let frame = paint(&canvas_list(
+            None,
+            drawing(vec![
+                CanvasOp::Font(CanvasFont { size: Points(40.0), ..Default::default() }),
+                CanvasOp::LineWidth(n(12.0)),
+                CanvasOp::LineJoin(join),
+                CanvasOp::StrokeStyle(rgb(255, 0, 0)),
+                CanvasOp::StrokeText { text: Arc::from("L"), x: n(50.0), y: n(70.0), max_width: None },
+            ]),
+        ));
+        (0..WIDTH).flat_map(|x| (0..HEIGHT).map(move |y| (x, y))).filter(|&(x, y)| is_ink(pixel(&frame, x, y))).count()
+    };
+    let (sharp, round) = (ink(LineJoin::Miter), ink(LineJoin::Round));
+    assert!(round + 20 < sharp, "round corners cover less than sharp ones: {round} of {sharp} pixels");
 }
 
 #[test]

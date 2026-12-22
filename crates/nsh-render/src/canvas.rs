@@ -1,11 +1,3 @@
-//! Canvas drawings and SVG images, replayed onto a Skia canvas. A drawing is the HTML Canvas 2D
-//! recording `nsh_core::canvas::Drawing`; an SVG image is a drawing too (`nsh_core::svg::drawing`).
-//!
-//! The replay keeps the canvas state on a stack and the current path in the space of the transform
-//! in force when each point was added, so a later transform does not move earlier points. Every
-//! paint runs under the device matrix `root * transform` in user units, where `root` is the
-//! canvas's own device matrix and the transform starts at the pixel ratio.
-
 use std::{
     borrow::Cow,
     f32::consts::{FRAC_PI_2, PI, TAU},
@@ -40,10 +32,8 @@ use crate::{
     text::{ParagraphSpec, RunStyle, ShadowSpec, TextRun, TextStroke, utf16_len},
 };
 
-/// The wrap width of canvas text: a line never wraps (`measure_line` lays text out the same way).
 const NO_WRAP: f32 = 1.0e7;
 
-/// Opaque black: the default fill and stroke, and the color of gradient text's alpha mask.
 const BLACK: u32 = 0x0000_00ff;
 
 pub(crate) enum SvgContent {
@@ -427,7 +417,6 @@ pub fn rasterize_svg(
     Ok(rgba)
 }
 
-/// Paints a canvas item: its drawing, clipped to its box, at its pixel ratio.
 pub(crate) fn draw_canvas(painter: &mut Painter, canvas: &Canvas, item: &CanvasItem) {
     let root = canvas.local_to_device_as_3x3();
     let pixel_ratio = if item.pixel_ratio.is_finite() && item.pixel_ratio > 0.0 { item.pixel_ratio } else { 1.0 };
@@ -438,8 +427,6 @@ pub(crate) fn draw_canvas(painter: &mut Painter, canvas: &Canvas, item: &CanvasI
     canvas.restore();
 }
 
-/// Replays `drawing` onto `canvas` from the device matrix `root`, starting at `base`.
-/// `slots` are the animated values; saves and layers are balanced on return.
 pub(crate) fn replay(
     painter: &mut Painter,
     canvas: &Canvas,
@@ -450,8 +437,7 @@ pub(crate) fn replay(
     pixel_ratio: f32,
     rtl: bool,
 ) {
-    // Source-in and the other whole-canvas composites, and clearRect, reach what is behind the
-    // drawing unless the drawing paints into a layer of its own.
+    // why: canvas composites such as source-in, and clearRect, act on the whole canvas and not only on the drawn pixels.
     let layer = drawing.ops.iter().any(|op| match op {
         CanvasOp::ClearRect(_) => true,
         CanvasOp::Composite(composite) => *composite != Composite::SourceOver,
@@ -470,14 +456,12 @@ pub(crate) fn replay(
     }
 }
 
-/// A canvas's paint: a color, or a gradient.
 #[derive(Clone)]
 enum Ink {
     Color(Color),
     Gradient(Arc<CanvasGradient>),
 }
 
-/// The state `save` and `restore` keep (the current path is not part of it).
 #[derive(Clone)]
 struct State {
     fill: Ink,
@@ -497,7 +481,6 @@ struct State {
     numeric: FontVariant,
     align: CanvasTextAlign,
     baseline: CanvasTextBaseline,
-    /// User space to the canvas's space (its device matrix without `root`).
     transform: Matrix,
 }
 
@@ -526,26 +509,20 @@ impl State {
     }
 }
 
-/// A shape in user space, filled, stroked or clipped.
 enum Shape {
     Path(Path),
     Rect(SkRect),
 }
 
-/// Where a shadow falls: its offset in user units (the device offset is not transformed) and its
-/// blur sigma in user units.
 struct ShadowPlan {
     color: Color,
     offset: (f32, f32),
     sigma: f32,
 }
 
-/// A path being built. Points are stored in the space of the transform the path was built with.
 struct Sub {
     builder: PathBuilder,
-    /// Where the next segment starts; `None` when the path has no subpath.
     last: Option<SkPoint>,
-    /// Where the current subpath started (`closePath` returns there).
     start: SkPoint,
 }
 
@@ -592,20 +569,16 @@ impl<'a> Replay<'a> {
         }
     }
 
-    /// Ends the replay: the saves it never restored are restored, so they cannot reach the rest of
-    /// the frame.
     fn finish(&mut self) {
         while self.saved.pop().is_some() {
             self.canvas.restore();
         }
     }
 
-    /// The device matrix of user space.
     fn device(&self) -> Matrix {
         Matrix::concat(&self.root, &self.state.transform)
     }
 
-    /// Makes the canvas paint in user space.
     fn enter(&self) {
         self.canvas.reset_matrix();
         self.canvas.concat(&self.device());
@@ -761,14 +734,11 @@ impl<'a> Replay<'a> {
         values.map(|v| self.n(v))
     }
 
-    /// A rectangle from `[x, y, width, height]`, or `None` when a number is not finite.
     fn rect(&self, values: &[Num; 4]) -> Option<SkRect> {
         let v = self.nums(values);
         all_finite(&v).then(|| normalized(v[0], v[1], v[2], v[3]))
     }
 
-    /// A paint, read from a style operation: a color, or a gradient (its slot value is a color or
-    /// nothing).
     fn ink(&self, paint: &CanvasPaint) -> Ink {
         match paint {
             CanvasPaint::Color(color) => Ink::Color(*color),
@@ -780,8 +750,6 @@ impl<'a> Replay<'a> {
         }
     }
 
-    /// The path a fill, stroke or clip takes, in user space: the argument, or the current path
-    /// mapped back through the current transform (empty when unmappable).
     fn shape(&self, path: Option<&Arc<[PathOp]>>, rule: FillRule) -> Shape {
         let mut shape = match path {
             Some(ops) => {
@@ -805,14 +773,12 @@ impl<'a> Replay<'a> {
         Shape::Path(shape)
     }
 
-    /// Fills or strokes `shape` in user space, with its shadow first when it has one.
     fn draw(&mut self, shape: Shape, stroke: bool) {
-        // The layer opens even for a transparent paint: a whole-canvas composite clears the clip.
+        // why: a whole-canvas composite clears the clip even when the paint is transparent.
         let layer = self.whole_canvas_layer();
         self.in_layer(layer, |this| this.draw_shape(shape, stroke));
     }
 
-    /// Runs `body` inside `layer` (if any), which the canvas composites once `body` is done.
     fn in_layer(&mut self, layer: Option<Paint>, body: impl FnOnce(&mut Self)) {
         if let Some(layer) = &layer {
             self.canvas.save_layer(&SaveLayerRec::default().paint(layer));
@@ -823,7 +789,6 @@ impl<'a> Replay<'a> {
         }
     }
 
-    /// The layer a composite other than source-over draws into; its content is blended on restore.
     fn composite_layer(&self) -> Option<Paint> {
         let composite = self.state.composite;
         (composite != Composite::SourceOver).then(|| {
@@ -852,7 +817,6 @@ impl<'a> Replay<'a> {
         emit(self.canvas, &shape, &paint);
     }
 
-    /// A layer for a composite that acts on the whole clip, not only on the shape's pixels.
     fn whole_canvas_layer(&self) -> Option<Paint> {
         let composite = self.state.composite;
         whole_canvas(composite).then(|| {
@@ -862,7 +826,6 @@ impl<'a> Replay<'a> {
         })
     }
 
-    /// The paint of an ink in its state (alpha, composite, and for strokes the stroke style).
     fn paint(&self, ink: &Ink, stroke: bool) -> Option<Paint> {
         let mut paint = Paint::default();
         paint.set_anti_alias(true);
@@ -887,19 +850,14 @@ impl<'a> Replay<'a> {
                 LineCap::Round => PaintCap::Round,
                 LineCap::Square => PaintCap::Square,
             });
-            paint.set_stroke_join(match state.join {
-                LineJoin::Miter => PaintJoin::Miter,
-                LineJoin::Round => PaintJoin::Round,
-                LineJoin::Bevel => PaintJoin::Bevel,
-            });
+            paint.set_stroke_join(paint_join(state.join));
             paint.set_stroke_miter(state.miter_limit);
             paint.set_path_effect(dash_effect(&state.dash, state.dash_offset));
         }
         Some(paint)
     }
 
-    /// The shadow the state casts: none when its color is transparent or it has no offset and no
-    /// blur. The offset and blur are in device pixels, as the canvas does not transform them.
+    // why: HTML canvas shadow offset and blur are in device pixels, which the transform does not change.
     fn shadow(&self) -> Option<ShadowPlan> {
         let state = &self.state;
         if state.shadow_color.0 as u8 == 0 {
@@ -910,7 +868,6 @@ impl<'a> Replay<'a> {
         if dx == 0.0 && dy == 0.0 && sigma == 0.0 {
             return None;
         }
-        // The offset in user units: the canvas's own transform maps it back, not the element's.
         let transform = self.state.transform;
         let (sx, sy, kx, ky) = (transform.scale_x(), transform.scale_y(), transform.skew_x(), transform.skew_y());
         let det = sx * sy - kx * ky;
@@ -918,25 +875,20 @@ impl<'a> Replay<'a> {
             return None;
         }
         let offset = ((sy * dx - kx * dy) / det, (-ky * dx + sx * dy) / det);
-        // A blur is a length in device pixels: in user units it shrinks where the transform scales.
         let sigma = sigma / det.abs().sqrt();
         Some(ShadowPlan { color: state.shadow_color, offset, sigma })
     }
 
-    /// Fills text (or strokes it) at `[x, y]`, aligned and baselined as the state says, squeezed to
-    /// `max_width` when it is wider.
     fn text(&mut self, text: &str, at: [Num; 2], max_width: Option<Points>, stroke: bool) {
         let [x, y] = self.nums(&at);
         let max_width = max_width.map(|w| w.0);
         if !all_finite(&[x, y]) || text.is_empty() || max_width.is_some_and(|w| !w.is_finite() || w <= 0.0) {
             return;
         }
-        // One layer holds the shadow and the text, so a whole-canvas composite cuts them together.
         let layer = self.composite_layer();
         self.in_layer(layer, |this| this.paint_text(text, [x, y], max_width, stroke));
     }
 
-    /// Draws the text, its shadow first, into the layer `text` opened.
     fn paint_text(&mut self, text: &str, [x, y]: [f32; 2], max_width: Option<f32>, stroke: bool) {
         let ink = if stroke { self.state.stroke.clone() } else { self.state.fill.clone() };
         let (color, gradient) = match &ink {
@@ -947,15 +899,14 @@ impl<'a> Replay<'a> {
                 }
                 (with_alpha(*color, self.state.alpha), None)
             }
-            // A gradient paints the text's alpha mask, below.
             Ink::Gradient(gradient) => (Color(BLACK), Some(Arc::clone(gradient))),
         };
         let mut spec = text_spec(text, &self.state.font.with_numeric(self.state.numeric), color.0);
         if stroke {
-            spec.stroke = Some(TextStroke { width: self.state.line_width, color: color.0 });
+            spec.stroke =
+                Some(TextStroke { width: self.state.line_width, color: color.0, join: paint_join(self.state.join) });
         }
         let shadow = self.shadow();
-        // A gradient with no paint (no stops) paints nothing at all.
         let gradient_paint = match gradient {
             Some(gradient) => {
                 let Some(mut paint) = self.paint(&Ink::Gradient(gradient), stroke) else {
@@ -976,7 +927,6 @@ impl<'a> Replay<'a> {
         };
         match gradient_paint {
             Some(gradient_paint) => {
-                // The shadow comes from the mask alone, so the gradient does not color it.
                 if let Some(plan) = &shadow {
                     let filter = shadow_filter(plan, self.state.alpha);
                     draw_text(self.painter, self.canvas, &spec, &layout, None, filter);
@@ -1001,7 +951,6 @@ impl<'a> Replay<'a> {
         if !all_finite(&[dx, dy]) || dw.is_infinite() || dh.is_infinite() {
             return;
         }
-        // Decoding comes first: the SVG or the raster is cached only once it has loaded.
         let asset = match self.painter.image_asset(&image.uri, None) {
             Ok(asset) => asset,
             Err(_error) => {
@@ -1010,8 +959,6 @@ impl<'a> Replay<'a> {
             }
         };
         if let Asset::Svg(svg) = &asset {
-            // The source is in the SVG's own units, as a raster's source is in its pixels. It is normalised as a
-            // raster's is, and the drawing is clipped to the part of it that the SVG has.
             let src = source.unwrap_or([0.0, 0.0, svg.width, svg.height]);
             if !src.iter().all(|v| v.is_finite()) || src[2] == 0.0 || src[3] == 0.0 {
                 return;
@@ -1030,17 +977,14 @@ impl<'a> Replay<'a> {
             let (kx, ky) = (dest.width() / r.width(), dest.height() / r.height());
             let fit = affine(kx, 0.0, 0.0, ky, dest.left - kx * r.left, dest.top - ky * r.top);
             let base = Matrix::concat(&self.state.transform, &fit);
-            // Alpha and the composite apply to the shadow and the drawing together, in one layer.
             let layered = self.state.alpha < 1.0 || self.state.composite != Composite::SourceOver;
             if layered {
                 self.canvas.save_layer(&SaveLayerRec::default().paint(&self.layer_paint()));
             }
             if let Some(shadow) = self.shadow() {
-                // The shadow is the drawing's alpha in the shadow color, blurred and offset as a raster's is.
                 let offset = affine(1.0, 0.0, 0.0, 1.0, shadow.offset.0, shadow.offset.1);
                 let shifted = Matrix::concat(&self.state.transform, &Matrix::concat(&offset, &fit));
                 self.canvas.save();
-                // The blur is in device pixels, so it is read under the device matrix, as a raster's is.
                 self.enter();
                 let c = shadow.color.0;
                 let color = SkColor::from_argb(c as u8, (c >> 24) as u8, (c >> 16) as u8, (c >> 8) as u8);
@@ -1051,7 +995,6 @@ impl<'a> Replay<'a> {
                 if shadow.sigma > 0.0 {
                     layer.set_image_filter(image_filters::blur((shadow.sigma, shadow.sigma), None, None, None));
                 }
-                // The layer is opened before the clip, so the blur is not cut at the clip's edge.
                 self.canvas.save_layer(&SaveLayerRec::default().paint(&layer));
                 self.svg_clip(clip, &shifted);
                 draw_svg_content(self.painter, self.canvas, svg, self.root, shifted, self.pixel_ratio);
@@ -1114,7 +1057,6 @@ impl<'a> Replay<'a> {
         }
     }
 
-    /// Clips the next SVG drawing to `clip` (in the drawing's units) under `matrix`: the device clip is set here.
     fn svg_clip(&self, clip: Option<SkRect>, matrix: &Matrix) {
         if let Some(clip) = clip {
             self.canvas.reset_matrix();
@@ -1123,8 +1065,6 @@ impl<'a> Replay<'a> {
         }
     }
 
-    /// The paint an image is drawn with: the global alpha and the blend. A shadow's color
-    /// replaces the image's own.
     fn image_paint(&self, shadow: Option<Color>) -> Paint {
         let mut paint = Paint::default();
         paint.set_anti_alias(true);
@@ -1141,7 +1081,6 @@ impl<'a> Replay<'a> {
         paint
     }
 
-    /// The paint of a whole SVG image drawn in a layer: the state's alpha and composite.
     fn layer_paint(&self) -> Paint {
         let mut paint = Paint::default();
         paint.set_alpha_f(self.state.alpha);
@@ -1150,7 +1089,6 @@ impl<'a> Replay<'a> {
     }
 }
 
-/// Where the text of a canvas sits: its origin, alignment, baseline and squeeze.
 struct TextPlace {
     align: CanvasTextAlign,
     baseline: CanvasTextBaseline,
@@ -1160,8 +1098,6 @@ struct TextPlace {
     rtl: bool,
 }
 
-/// Draws canvas text as `layout` places it: a composite gets a layer, a shadow filter draws
-/// the shadow alone, and a gradient is laid SrcIn over the text's alpha mask.
 fn draw_text(
     painter: &mut Painter,
     canvas: &Canvas,
@@ -1172,7 +1108,6 @@ fn draw_text(
 ) {
     let paragraph = painter.paragraph(spec, NO_WRAP, None, &layout.device);
     let width = paragraph.max_intrinsic_width();
-    // The alphabetic baseline splits the font box into its ascent above and descent below.
     let ascent = paragraph.alphabetic_baseline();
     let descent = paragraph.height() - ascent;
     let squeeze = match layout.max_width {
@@ -1184,12 +1119,10 @@ fn draw_text(
         (CanvasTextAlign::Right, _) | (CanvasTextAlign::End, false) | (CanvasTextAlign::Start, true) => -width,
         (CanvasTextAlign::Center, _) => -width / 2.0,
     };
-    // Where the top of the font box sits, relative to the anchor point.
     let y_offset = match layout.baseline {
         CanvasTextBaseline::Alphabetic => -ascent,
         CanvasTextBaseline::Top => 0.0,
         CanvasTextBaseline::Hanging => -0.2 * (ascent + descent),
-        // The middle of the box is on the anchor: the baseline sits (ascent - descent) / 2 below it.
         CanvasTextBaseline::Middle => -(ascent + descent) / 2.0,
         CanvasTextBaseline::Ideographic | CanvasTextBaseline::Bottom => -(ascent + descent),
     };
@@ -1217,7 +1150,6 @@ fn draw_text(
     }
 }
 
-/// The composites that act on the whole clip: a shape is drawn in a layer they composite.
 fn whole_canvas(composite: Composite) -> bool {
     matches!(
         composite,
@@ -1229,12 +1161,10 @@ fn whole_canvas(composite: Composite) -> bool {
     )
 }
 
-/// The blend a shape is drawn with: its composite, except inside the layer of a whole-canvas one.
 fn shape_blend(composite: Composite) -> BlendMode {
     if whole_canvas(composite) { BlendMode::SrcOver } else { blend_mode(composite) }
 }
 
-/// The filter of a text's shadow alone: the shadow's offset and blur in user units, in its color.
 fn shadow_filter(shadow: &ShadowPlan, alpha: f32) -> Option<ImageFilter> {
     let c = with_alpha(shadow.color, alpha).0;
     let color = Color4f::from(SkColor::from_argb(c as u8, (c >> 24) as u8, (c >> 16) as u8, (c >> 8) as u8));
@@ -1242,7 +1172,6 @@ fn shadow_filter(shadow: &ShadowPlan, alpha: f32) -> Option<ImageFilter> {
     image_filters::drop_shadow_only(shadow.offset, (shadow.sigma, shadow.sigma), color, None, None, no_crop)
 }
 
-/// The shadow's or text's alpha: `alpha` multiplies the color's own.
 fn with_alpha(color: Color, alpha: f32) -> Color {
     let a = (f32::from(color.0 as u8) * alpha).round().clamp(0.0, 255.0) as u32;
     Color((color.0 & 0xffff_ff00) | a)
@@ -1252,7 +1181,6 @@ fn to_color(color: Rgba) -> Color {
     Color((u32::from(color.r) << 24) | (u32::from(color.g) << 16) | (u32::from(color.b) << 8) | u32::from(color.a))
 }
 
-/// A slot's value as a number; a color slot reads as zero.
 fn number(slots: &[CanvasValue], value: Num) -> f32 {
     value.get(|slot| match slots.get(usize::from(slot)) {
         Some(CanvasValue::Number(number)) => *number,
@@ -1268,7 +1196,6 @@ fn read<const N: usize>(n: &impl Fn(Num) -> f32, values: &[Num; N]) -> [f32; N] 
     values.map(n)
 }
 
-/// The matrix `[a c e; b d f]` of a canvas transform.
 fn affine(a: f32, b: f32, c: f32, d: f32, e: f32, f: f32) -> Matrix {
     Matrix::new_all(a, c, e, b, d, f, 0.0, 0.0, 1.0)
 }
@@ -1281,7 +1208,7 @@ fn source_rect(bounds: &Bounds<ScaledPixels>) -> [f32; 4] {
     [bounds.origin.x.0, bounds.origin.y.0, bounds.size.width.0, bounds.size.height.0]
 }
 
-/// `value`, or `default` where `value` is NaN (the 3-argument `drawImage`'s missing size).
+// why: nsh records a missing drawImage size as NaN.
 fn or_default(value: f32, default: f32) -> f32 {
     if value.is_nan() { default } else { value }
 }
@@ -1328,7 +1255,15 @@ fn blend_mode(composite: Composite) -> BlendMode {
     }
 }
 
-/// A dash pattern: an odd count is repeated; all zeros, or a negative or non-finite value, is solid.
+fn paint_join(join: LineJoin) -> PaintJoin {
+    match join {
+        LineJoin::Miter => PaintJoin::Miter,
+        LineJoin::Round => PaintJoin::Round,
+        LineJoin::Bevel => PaintJoin::Bevel,
+    }
+}
+
+// why: HTML canvas repeats an odd dash list and draws a solid line for zeros.
 fn dash_effect(dash: &[f32], offset: f32) -> Option<PathEffect> {
     let valid = !dash.is_empty() && dash.iter().all(|v| v.is_finite() && *v >= 0.0) && dash.iter().any(|v| *v > 0.0);
     if !valid {
@@ -1339,8 +1274,6 @@ fn dash_effect(dash: &[f32], offset: f32) -> Option<PathEffect> {
     PathEffect::dash(&intervals, offset)
 }
 
-/// Sets `paint` to a gradient. Two or more stops make a shader (none for a degenerate linear or
-/// radial gradient, which paints nothing); one stop paints its color; none paints nothing.
 fn set_gradient(paint: &mut Paint, gradient: &CanvasGradient, alpha: f32) -> Option<()> {
     let stops: Vec<GradientStop> =
         gradient.stops.iter().map(|(offset, color)| GradientStop::new(offset.0, Rgba::from_color(*color))).collect();
@@ -1424,7 +1357,7 @@ fn move_to(sub: &mut Sub, p: SkPoint) {
     sub.start = p;
 }
 
-/// A line to `p`; with no subpath it starts one at `p`, as canvas does.
+// why: HTML canvas starts a subpath where lineTo has none.
 fn line_to(sub: &mut Sub, p: SkPoint) {
     if sub.last.is_none() {
         move_to(sub, p);
@@ -1440,7 +1373,6 @@ fn ensure_subpath(sub: &mut Sub, p: SkPoint) {
     }
 }
 
-/// A point of an ellipse (center, radii, rotation) at `angle`, in user space.
 fn point_on(c: (f32, f32), r: (f32, f32), rotation: f32, angle: f32) -> (f32, f32) {
     let (sin, cos) = angle.sin_cos();
     let (x, y) = (r.0 * cos, r.1 * sin);
@@ -1448,7 +1380,6 @@ fn point_on(c: (f32, f32), r: (f32, f32), rotation: f32, angle: f32) -> (f32, f3
     (c.0 + x * rc - y * rs, c.1 + x * rs + y * rc)
 }
 
-/// The derivative of `point_on` at `angle`.
 fn tangent_at(r: (f32, f32), rotation: f32, angle: f32) -> (f32, f32) {
     let (sin, cos) = angle.sin_cos();
     let (x, y) = (-r.0 * sin, r.1 * cos);
@@ -1456,8 +1387,6 @@ fn tangent_at(r: (f32, f32), rotation: f32, angle: f32) -> (f32, f32) {
     (x * rc - y * rs, x * rs + y * rc)
 }
 
-/// Appends an arc from the current point (already at its start) as cubic Béziers of at most a
-/// quarter turn each. A full circle is four of them, so no arc is ever a turn in one piece.
 fn append_arc(sub: &mut Sub, t: &Matrix, c: (f32, f32), r: (f32, f32), rotation: f32, start: f32, sweep: f32) {
     if sweep == 0.0 {
         return;
@@ -1481,14 +1410,12 @@ fn append_arc(sub: &mut Sub, t: &Matrix, c: (f32, f32), r: (f32, f32), rotation:
     }
 }
 
-/// An arc of an ellipse: a line to its start, then the arc.
 fn arc(sub: &mut Sub, t: &Matrix, c: (f32, f32), r: (f32, f32), rotation: f32, start: f32, sweep: f32) {
     let first = point_on(c, r, rotation, start);
     line_to(sub, map(t, first.0, first.1));
     append_arc(sub, t, c, r, rotation, start, sweep);
 }
 
-/// Maps an angle to (-PI, PI].
 fn wrap(angle: f32) -> f32 {
     let mut a = angle % TAU;
     if a > PI {
@@ -1499,8 +1426,6 @@ fn wrap(angle: f32) -> f32 {
     a
 }
 
-/// `arcTo`: the arc tangent to the lines through the last point and `p1`, and through `p1` and
-/// `p2`, of `radius`, after a line to where it starts.
 fn arc_to(sub: &mut Sub, t: &Matrix, v: [f32; 5]) {
     let (p1, p2, radius) = ((v[0], v[1]), (v[2], v[3]), v[4]);
     let Some(last) = sub.last else {
@@ -1549,12 +1474,10 @@ fn rect(sub: &mut Sub, t: &Matrix, v: [f32; 4]) {
     sub.last = Some(sub.start);
 }
 
-/// `roundRect`: a closed subpath with corners of `radii` (top left, top right, bottom right, bottom
-/// left), scaled down to fit as CSS does.
+// why: CSS scales radii that overlap down together.
 fn round_rect(sub: &mut Sub, t: &Matrix, v: [f32; 4], radii: [f32; 4]) {
     let [mut x, mut y, mut w, mut h] = v;
     let [mut tl, mut tr, mut br, mut bl] = radii;
-    // A negative size draws the box the other way: the corners keep their places.
     if w < 0.0 {
         x += w;
         w = -w;
@@ -1593,8 +1516,7 @@ fn round_rect(sub: &mut Sub, t: &Matrix, v: [f32; 4], radii: [f32; 4]) {
     sub.last = Some(sub.start);
 }
 
-/// Adds one path operation, with its numbers read by `n`, to `sub` through `t`. A call with a
-/// non-finite number, or a negative radius, adds nothing.
+// why: HTML canvas ignores a path call with a non-finite number.
 fn path_op(sub: &mut Sub, t: &Matrix, op: &PathOp, n: impl Fn(Num) -> f32) {
     match op {
         PathOp::MoveTo(x, y) => {

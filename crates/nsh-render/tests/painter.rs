@@ -11,7 +11,7 @@ use nsh_scene::{
     display::{
         AxisPosition, BorderStroke, ClipSegment, ClipShape, ConicGradient, GradientStop, ImageFit, ImageItem,
         LayerBlend, LayerFilter, LinearGradient, Paint, Pixels, Point, RadialGradient, Radii, Rect, Rgba, Shadow,
-        Size as ListSize, TextItem,
+        Size as ListSize, TextItem, TextOutline,
     },
 };
 use skia_safe::{Color as SkColor, EncodedImageFormat};
@@ -50,6 +50,7 @@ fn text_item(origin: Point) -> TextItem {
         color: None,
         opacity: 1.0,
         center_y: false,
+        outline: None,
     }
 }
 
@@ -98,6 +99,7 @@ fn text_item_in(content: &str, font_size: f32, layout: Layout, width: f32, heigh
         color: None,
         opacity: 1.0,
         center_y: false,
+        outline: None,
     }
 }
 
@@ -638,6 +640,7 @@ fn nested_text_background_is_painted_behind_the_glyphs() {
         color: None,
         opacity: 1.0,
         center_y: false,
+        outline: None,
     };
     let mut list = DisplayList::new(ListSize::new(220.0, 90.0), 1.0, Rgba::BLACK);
     list.push(DisplayItem::Text(item));
@@ -1335,6 +1338,7 @@ fn styled_list(
     list.set_fonts(version);
     list.push(DisplayItem::Text(TextItem {
         center_y: false,
+        outline: None,
         origin: Point::new(10.0, 10.0),
         size: ListSize::new(300.0, 80.0),
         scale: 1.0,
@@ -1797,6 +1801,7 @@ fn a_run_after_an_attachment_keeps_its_own_color() {
         color: None,
         opacity: 1.0,
         center_y: false,
+        outline: None,
     }));
     let frame = paint_any(&list);
     let columns = |is_color: fn([u8; 4]) -> bool| -> Vec<u32> {
@@ -1824,6 +1829,7 @@ fn paragraph_frame(registry: &Arc<FontRegistry>, text: AttributedText) -> Vec<u8
         color: Some(Rgba::WHITE),
         opacity: 1.0,
         center_y: false,
+        outline: None,
     }));
     paint_with(registry, &list)
 }
@@ -1968,4 +1974,60 @@ fn painters_on_many_threads_draw_system_fallback_text_identically() {
             assert!(handle.join().expect("painter thread") == expected, "a thread drew the fallback text differently");
         }
     });
+}
+
+fn text_frame(item: TextItem) -> Vec<u8> {
+    let mut list = DisplayList::new(ListSize::new(WIDTH as f32, HEIGHT as f32), 1.0, Rgba::BLACK);
+    list.push(DisplayItem::Text(item));
+    paint_any(&list)
+}
+
+#[test]
+fn an_outline_item_paints_the_line_alone_in_its_own_color() {
+    let red = Rgba::new(255, 0, 0, 255);
+    let origin = Point::new(20.0, 20.0);
+    let outlined = |line_width: f32| {
+        text_frame(TextItem { outline: Some(TextOutline { line_width, color: red }), ..text_item(origin) })
+    };
+    let count = |frame: &[u8], wanted: fn(&[u8; 4]) -> bool| {
+        frame.as_chunks::<4>().0.iter().filter(|pixel| wanted(pixel)).count()
+    };
+    let (thin, thick) = (outlined(2.0), outlined(10.0));
+    let is_red = |pixel: &[u8; 4]| pixel[0] > 200 && pixel[1] < 40;
+    assert_eq!(count(&thin, |pixel| pixel[1] > 40), 0, "the fill is left to the item without an outline");
+    assert!(count(&thick, is_red) > count(&thin, is_red) * 2, "the line grows with its width");
+    let bounds = |frame: &[u8]| ink_bounds(frame, WIDTH, 0, 0, WIDTH, HEIGHT);
+    let (filled, line) = (bounds(&text_frame(text_item(origin))), bounds(&thick));
+    assert!((filled.0 - line.0 - 5.0).abs() <= 1.0, "half of a 10 point line is outside: {filled:?} {line:?}");
+}
+
+#[test]
+fn a_hidden_run_keeps_its_place_and_paints_neither_ink_nor_shadow() {
+    let shadow = nsh_core::TextShadow {
+        color: Color::rgba(0, 255, 0, 255),
+        offset_x: px(0.0),
+        offset_y: px(40.0),
+        radius: px(0.0),
+    };
+    let frame = |hidden: bool| {
+        let whole = text_item(Point::new(20.0, 20.0));
+        let style = whole.text.spans[0].style;
+        let split = 6;
+        let spans = vec![
+            TextSpan { start: 0, end: split, style: ResolvedTextStyle { hidden, ..style } },
+            TextSpan { start: split, end: whole.text.spans[0].end, style },
+        ];
+        let text = AttributedText { spans, shadow: Some(shadow), ..(*whole.text).clone() };
+        text_frame(TextItem { text: Arc::new(text), ..whole })
+    };
+    let (shown, half) = (frame(false), frame(true));
+    let split = (0..WIDTH)
+        .find(|x| (0..HEIGHT).any(|y| is_ink(pixel(&half, *x, y)) || pixel(&half, *x, y)[1] > 40))
+        .expect("the second run paints");
+    assert!(split > 60, "nothing of the hidden run is painted, its shadow neither: first ink at {split}");
+    for y in 0..HEIGHT {
+        for x in split + 1..WIDTH {
+            assert_eq!(pixel(&half, x, y), pixel(&shown, x, y), "the shown run stays where it was, at {x},{y}");
+        }
+    }
 }

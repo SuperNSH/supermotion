@@ -35,4 +35,4 @@ pub use nsh_scene::display::ParagraphLayout as SkiaTextLayout;
 pub use painter::{Painter, SkiaImageContext, SkiaImageSource, TextureSource};
 pub use skia_safe::Image as SkiaImage;
 pub use svg_motion::{MOVED_SVG, MovingSvg};
-pub use text::{ShapedBox, ShapedLine, ShapedText, SkiaPrepared, SkiaTextEngine, TextShape, TextShaper};
+pub use text::{ShapedBox, ShapedLine, ShapedText, SkiaPrepared, SkiaTextEngine, TextArea, TextShape, TextShaper};

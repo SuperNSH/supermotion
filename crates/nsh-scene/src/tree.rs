@@ -1340,6 +1340,7 @@ impl Scene {
                 color,
                 opacity: 1.0,
                 center_y: false,
+                outline: None,
             }));
         }
         if let Some(input) = node.input.as_deref()
@@ -2014,6 +2015,7 @@ fn input_text(
         color: None,
         opacity: 1.0,
         center_y: !config.multiline,
+        outline: None,
     };
     Some((rect, item))
 }
