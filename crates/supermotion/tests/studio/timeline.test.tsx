@@ -1,10 +1,10 @@
 import { expect, open, test, type App } from "nsh/test";
-import { rulerLabels, rulerMinorTicks } from "../../../../tsx/native-studio-timeline.tsx";
-import { INK } from "../../../../tsx/native-studio-ui";
+import { TRACKS, UI } from "../../../../tsx/native-studio-kit.tsx";
+
 const SCROLLBAR_ROOM = 8;
 
 async function timeline(): Promise<App> {
-  return open("./timeline.tsx", { width: 1175, height: 860, platform: "macos" });
+  return open("./timeline.tsx", { width: 1175, height: 1000, platform: "macos" });
 }
 
 const text = (app: App, selector: string): string => app.accessibility(selector)?.name ?? "";
@@ -22,6 +22,12 @@ async function shot(app: App, name: string): Promise<void> {
   }
 }
 
+function pointOf(app: App, selector: string): { x: number; y: number } {
+  const box = app.layout(selector)!;
+  const tracks = app.layout("id:tracks")!;
+  return { x: Math.round(box.x + box.width / 2 - tracks.x), y: Math.round(box.y + box.height / 2 - tracks.y) };
+}
+
 async function dragSlider(app: App, track: string, label: string, fraction: number): Promise<void> {
   const box = app.layout(track);
   expect(box).not.toBeNull();
@@ -30,10 +36,10 @@ async function dragSlider(app: App, track: string, label: string, fraction: numb
 
 test("the transport seeks, steps, plays, loops, rates and marks the timeline", async () => {
   const app = await timeline();
-  expect(text(app, "id:timecode")).toBe("00:00.00 · f 0 / 60");
+  expect([text(app, "id:timecode-now"), text(app, "id:timecode-end")]).toEqual(["00:00.00", "00:02.00"]);
   for (const label of [
     "Jump to start", "Previous frame", "Play", "Next frame", "Jump to end", "Loop playback",
-    "Playback speed 0.25x", "Playback speed 0.5x", "Playback speed 1x", "Playback speed 2x",
+    "Playback speed", "Zoom in", "Zoom out", "Snapping", "Ripple edits", "Graph editor", "Timeline options",
     "Set in point at the playhead", "Set out point at the playhead", "Add a marker at the playhead", "Split at playhead",
     "Fit the timeline", "Timeline zoom",
   ]) {
@@ -41,13 +47,13 @@ test("the transport seeks, steps, plays, loops, rates and marks the timeline", a
   }
   expect(app.count("label:Clear in and out points")).toBe(0);
   await app.press("label:Jump to end");
-  expect(text(app, "id:timecode")).toBe("00:01.29 · f 59 / 60");
+  expect(text(app, "id:timecode-now")).toBe("00:01.29");
   await app.press("label:Next frame");
-  expect(text(app, "id:timecode")).toBe("00:01.29 · f 59 / 60");
+  expect(text(app, "id:timecode-now")).toBe("00:01.29");
   await app.press("label:Previous frame");
-  expect(text(app, "id:timecode")).toBe("00:01.28 · f 58 / 60");
+  expect(text(app, "id:timecode-now")).toBe("00:01.28");
   await app.press("label:Jump to start");
-  expect(text(app, "id:timecode")).toBe("00:00.00 · f 0 / 60");
+  expect(text(app, "id:timecode-now")).toBe("00:00.00");
   await app.press("label:Loop playback");
   expect(app.accessibility("label:Loop playback")?.selected).toBe(true);
   await app.press("label:Play");
@@ -55,9 +61,10 @@ test("the transport seeks, steps, plays, loops, rates and marks the timeline", a
   await app.press("label:Pause");
   expect([text(app, "id:harness-playing"), app.count("label:Play")]).toEqual(["false", 1]);
   expect(app.accessibility("label:Play")?.selected).not.toBe(true);
-  await app.press("label:Playback speed 2x");
-  expect(app.accessibility("label:Playback speed 2x")?.selected).toBe(true);
-  expect(app.accessibility("label:Playback speed 1x")?.selected).not.toBe(true);
+  await app.press("label:Playback speed");
+  await app.chooseMenuItem("2x");
+  expect(text(app, "id:playback-rate")).toBe("Playback speed");
+  expect(app.shows("text:2x")).toBe(true);
   await app.press("label:Seek 30");
   await app.press("label:Set in point at the playhead");
   expect([text(app, "id:harness-in"), app.accessibility("label:Set in point at the playhead")?.selected]).toEqual(["30", true]);
@@ -72,25 +79,22 @@ test("the transport seeks, steps, plays, loops, rates and marks the timeline", a
   expect([text(app, "id:harness-in"), text(app, "id:harness-out"), app.count("label:Clear in and out points")]).toEqual(["", "", 0]);
 });
 
-test("the ruler seeks on a press and on a drag, and the scrubber scrubs", async () => {
+test("the ruler seeks on a press and scrubs on a drag", async () => {
   const app = await timeline();
   const ruler = app.layout("id:ruler");
   expect(ruler).not.toBeNull();
   await app.press("id:ruler", { position: { x: Math.round((ruler!.width - SCROLLBAR_ROOM) * 0.5), y: 5 } });
-  expect(text(app, "id:timecode")).toBe("00:01.00 · f 30 / 60");
+  expect(text(app, "id:timecode-now")).toBe("00:01.00");
   const playhead = app.layout("id:playhead");
   expect(near(playhead!.x, ruler!.x + (ruler!.width - SCROLLBAR_ROOM) / 2)).toBe(true);
-  expect([playhead!.width, app.viewStyle("id:playhead")?.backgroundColor?.toLowerCase().startsWith(INK.blue)]).toEqual([1, true]);
   const head = app.layout("id:playhead-head")!;
-  expect([head.width, head.height, near(head.x + 3.5, playhead!.x), head.y]).toEqual([7, 7, true, playhead!.y]);
+  expect([near(head.x + head.width / 2, playhead!.x), head.y]).toEqual([true, playhead!.y]);
   await app.press("label:Jump to end");
-  expect(text(app, "id:timecode")).toBe("00:01.29 · f 59 / 60");
-  await dragSlider(app, "id:scrub", "Scrub the playhead", -1);
-  expect(text(app, "id:timecode")).toBe("00:00.00 · f 0 / 60");
+  expect(text(app, "id:timecode-now")).toBe("00:01.29");
   await app.press("id:ruler", { position: { x: Math.round((ruler!.width - SCROLLBAR_ROOM) * 0.25), y: 5 } });
   expect(text(app, "id:harness-frame")).toBe("15");
   await app.drag("id:ruler", { x: 200 });
-  expect(Number(text(app, "id:harness-frame"))).toBe(30 + Math.round((200 / (ruler!.width - SCROLLBAR_ROOM)) * 60));
+  expect(Number(text(app, "id:harness-frame"))).toBe(Math.round(((ruler!.width / 2 + 200) / (ruler!.width - SCROLLBAR_ROOM)) * 60));
 });
 
 test("the composition and sequence rows show, and a sequence bar seeks to its start", async () => {
@@ -104,8 +108,10 @@ test("the composition and sequence rows show, and a sequence bar seeks to its st
   expect(near(bar.x, ruler.x + (ruler.width - SCROLLBAR_ROOM) / 3)).toBe(true);
   expect(near(bar.width, (ruler.width - SCROLLBAR_ROOM) / 3)).toBe(true);
   expect(near(app.layout("label:Composition track")!.width, (ruler.width - SCROLLBAR_ROOM))).toBe(true);
-  await app.press("label:Sequence scene-two");
-  expect(text(app, "id:timecode")).toBe("00:00.20 · f 20 / 60");
+  await app.press("label:Add text layer");
+  const chosen = text(app, "id:harness-selection");
+  await app.press("id:tracks", { position: pointOf(app, "label:Sequence scene-two") });
+  expect([text(app, "id:timecode-now"), text(app, "id:harness-selection")], "a seek keeps the selection").toEqual(["00:00.20", chosen]);
 });
 
 test("a layer clip spans its frames and moves, trims and undoes as one gesture", async () => {
@@ -189,7 +195,7 @@ test("markers show as flags that seek, and a deleted marker goes", async () => {
   expect(near(app.layout("id:marker-30")!.x + 4, ruler.x + (ruler.width - SCROLLBAR_ROOM) / 2)).toBe(true);
   await app.press("label:Jump to start");
   await app.press("id:marker-30");
-  expect(text(app, "id:timecode")).toBe("00:01.00 · f 30 / 60");
+  expect(text(app, "id:timecode-now")).toBe("00:01.00");
   await app.press("label:Delete marker 30");
   expect([text(app, "id:harness-markers"), app.count("id:marker-30")]).toEqual(["", 0]);
 });
@@ -200,9 +206,9 @@ test("the zoom slider zooms around the playhead, Fit resets, and the playhead st
   expect(near(app.layout("label:Composition track")!.width, (ruler.width - SCROLLBAR_ROOM))).toBe(true);
   await dragSlider(app, "id:timeline-zoom", "Timeline zoom", 1);
   const zoomed = app.layout("label:Composition track")!;
-  expect(zoomed.width).toBeGreaterThan((ruler.width - SCROLLBAR_ROOM) * 5);
+  expect(zoomed.width).toBeGreaterThan((ruler.width - SCROLLBAR_ROOM) * 3);
   await app.press("label:Add text layer");
-  expect(app.layout("id:clip-layer-1")!.width).toBeGreaterThan((ruler.width - SCROLLBAR_ROOM) * 5);
+  expect(app.layout("id:clip-layer-1")!.width).toBeGreaterThan((ruler.width - SCROLLBAR_ROOM) * 3);
   expect(near(app.layout("id:playhead")!.x, ruler.x)).toBe(true);
   await app.press("label:Jump to end");
   const playhead = app.layout("id:playhead")!;
@@ -237,7 +243,7 @@ test("the hand tool pans the view by dragging the ruler, and Fit brings it back"
   const ruler = app.layout("id:ruler")!;
   await dragSlider(app, "id:timeline-zoom", "Timeline zoom", 1);
   const zoomed = app.layout("label:Composition track")!;
-  expect(near(zoomed.x, ruler.x) && zoomed.width > (ruler.width - SCROLLBAR_ROOM) * 5).toBe(true);
+  expect(near(zoomed.x, ruler.x) && zoomed.width > (ruler.width - SCROLLBAR_ROOM) * 3).toBe(true);
   await app.press("label:Hand tool");
   expect(text(app, "id:harness-tool")).toBe("hand");
   await app.drag("id:ruler", { x: -300 });
@@ -323,55 +329,6 @@ test("the timecode stays inside the dock at 1175 and 960 wide", async () => {
   }
 });
 
-test("the transport is two rows: the buttons above, the zoom, Fit and the timecode below", async () => {
-  const app = await timeline();
-  const buttons = app.layout("id:transport-buttons")!;
-  const options = app.layout("id:transport-options")!;
-  const timecode = app.layout("id:timecode")!;
-  expect([buttons.height, options.height, options.y - (buttons.y + buttons.height)]).toEqual([26, 26, 8]);
-  for (const label of ["Jump to start", "Previous frame", "Play", "Next frame", "Jump to end", "Loop playback", "Playback speed 1x", "Set in point at the playhead", "Set out point at the playhead", "Add a marker at the playhead"]) {
-    const at = app.layout(`label:${label}`)!;
-    expect([at.y >= buttons.y - 1, at.y + at.height <= buttons.y + buttons.height + 1], label).toEqual([true, true]);
-  }
-  for (const selector of ["id:timeline-zoom", "label:Fit the timeline", "id:timecode"]) {
-    const at = app.layout(selector)!;
-    expect(at.y >= options.y - 1 && at.y + at.height <= options.y + options.height + 1, selector).toBe(true);
-  }
-  expect(timecode.x).toBeGreaterThan(app.layout("label:Fit the timeline")!.x + app.layout("label:Fit the timeline")!.width);
-});
-
-test("six track rows show in full, so no lane is cut at the dock's border", async () => {
-  const app = await timeline();
-  await app.press("label:Add sidecar stack");
-  expect(text(app, "id:harness-names")).toBe("Title,Bar,Star,Arrow");
-  for (const id of ["layer-1", "layer-2", "layer-3", "layer-4"]) {
-    const lane = app.layout(`id:lane-${id}`)!;
-    expect([lane.clipped, lane.height], id).toEqual([false, 24]);
-  }
-  expect(app.layout("id:lane-layer-4")!.y + 24).toBeLessThanOrEqual(app.layout("id:tracks")!.y + app.layout("id:tracks")!.height);
-});
-
-test("the ruler labels share the timecode's form, and a label that would overflow the lane is dropped", async () => {
-  const app = await timeline();
-  expect([text(app, "id:ruler-label-0"), text(app, "id:ruler-label-5"), text(app, "id:ruler-label-55")]).toEqual(["00:00.00", "00:00.05", "00:01.25"]);
-  expect(text(app, "id:timecode").startsWith("00:00.")).toBe(true);
-  expect(app.count("id:ruler-label-60")).toBe(0);
-  expect(rulerLabels({ start: 0, span: 60 }, 1000, 5)).toEqual([0, 5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55]);
-  expect(rulerLabels({ start: 12, span: 20 }, 1000, 5)).toEqual([15, 20, 25, 30]);
-  expect(rulerLabels({ start: 0, span: 60 }, 680, 5).at(-1), "the last label ends 56 pt before the lane's edge").toBe(55);
-  expect(rulerLabels({ start: 0, span: 60 }, 660, 5).at(-1), "one point less and the label would clip").toBe(50);
-});
-
-test("the ruler shows a minor tick every frame once the lane shows 8 px per frame, never at a labelled frame", async () => {
-  const app = await timeline();
-  expect(app.count("id:ruler-tick-1")).toBe(1);
-  expect(app.count("id:ruler-tick-59")).toBe(1);
-  expect([app.count("id:ruler-tick-0"), app.count("id:ruler-tick-5"), app.count("id:ruler-tick-60")]).toEqual([0, 0, 0]);
-  expect(rulerMinorTicks({ start: 0, span: 60 }, 480, [0, 5, 10]).slice(0, 6)).toEqual([1, 2, 3, 4, 6, 7]);
-  expect(rulerMinorTicks({ start: 0, span: 60 }, 479, [0])).toEqual([]);
-  expect(rulerMinorTicks({ start: 12.5, span: 10 }, 1000, [15, 20])).toEqual([13, 14, 16, 17, 18, 19, 21, 22]);
-});
-
 test("In and Out draw an amber range with end brackets along the ruler's bottom, and Clear removes it", async () => {
   const app = await timeline();
   expect(app.count("id:inout-range")).toBe(0);
@@ -384,46 +341,46 @@ test("In and Out draw an amber range with end brackets along the ruler's bottom,
   await app.press("label:Seek 40");
   await app.press("label:Set out point at the playhead");
   const range = app.layout("id:inout-range")!;
-  expect([near(range.x, ruler.x + lane / 2), near(range.x + range.width, ruler.x + (lane * 40) / 60), range.height]).toEqual([true, true, 3]);
-  expect([app.viewStyle("id:inout-range")?.backgroundColor?.toLowerCase().startsWith(INK.amber), range.y + range.height]).toEqual([true, ruler.y + ruler.height]);
+  expect([near(range.x, ruler.x + lane / 2), near(range.x + range.width, ruler.x + (lane * 41) / 60)], "the out frame is inside the range").toEqual([true, true]);
+  expect(app.viewStyle("id:inout-range")?.backgroundColor?.toLowerCase().startsWith(UI.warning)).toBe(true);
   const start = app.layout("id:inout-start")!;
   const end = app.layout("id:inout-end")!;
-  expect([start.width, start.height, end.width, end.height, near(start.x, range.x), near(end.x, range.x + range.width)]).toEqual([1, 8, 1, 8, true, true]);
+  expect([near(start.x, range.x), near(end.x + end.width, range.x + range.width)]).toEqual([true, true]);
   expect([app.accessibility("label:Set in point at the playhead")?.selected, app.accessibility("label:Set out point at the playhead")?.selected]).toEqual([true, true]);
   await shot(app, "ui5-inout-lane");
   await app.press("label:Clear marks");
   expect([app.count("id:inout-range"), app.count("id:inout-start"), app.count("id:inout-end")]).toEqual([0, 0, 0]);
 });
 
-test("a selected clip keeps its kind colour under a white ring and trim grips, and the lanes stop before the scrollbar", async () => {
+test("a selected clip keeps its tone under a ring and trim grips, and the lanes stop before the scrollbar", async () => {
   const app = await timeline();
   await app.press("label:Add text layer");
-  const clip = app.viewStyle("id:clip-layer-1")!;
-  expect(clip.backgroundColor?.toLowerCase().startsWith(INK.amber), "a selected clip keeps its kind colour").toBe(true);
+  const tone = (): string | undefined => app.viewStyle("id:clip-layer-1")?.backgroundColor?.toLowerCase().slice(0, 7);
+  expect(tone()).toBe(TRACKS.amber.fillHover);
   const box = app.layout("id:clip-layer-1")!;
   const ring = app.layout("id:clip-layer-1-ring")!;
-  expect([near(ring.x, box.x + 1), near(ring.y, box.y + 1), ring.width, ring.height], "the ring fills the clip inside its 1 pt border").toEqual([true, true, box.width - 2, 22]);
-  const grip = app.layout("id:clip-layer-1-grip-start")!;
-  const far = app.layout("id:clip-layer-1-grip-end")!;
-  expect([grip.width, grip.height, near(grip.x - box.x, 3), near(far.x + far.width, box.x + box.width - 3)]).toEqual([3, 22, true, true]);
-  const label = app.layout("text:Title")!;
-  expect(label.x - box.x, "the label clears the grip").toBeGreaterThanOrEqual(8);
+  expect([ring.x, ring.y, ring.width, ring.height]).toEqual([box.x, box.y, box.width, box.height]);
+  const [grip, far] = [app.layout("id:clip-layer-1-start")!, app.layout("id:clip-layer-1-end")!];
+  expect([near(grip.x, box.x), near(far.x + far.width, box.x + box.width), app.viewStyle("id:clip-layer-1-start")?.backgroundColor?.toLowerCase().slice(0, 7)]).toEqual([true, true, UI.text]);
   const tracks = app.layout("id:tracks")!;
   const lane = app.layout("id:lane-layer-1")!;
   expect(lane.x + lane.width, "the lane ends before the scrollbar's room").toBeLessThanOrEqual(tracks.x + tracks.width - SCROLLBAR_ROOM + 0.5);
   expect(box.x + box.width).toBeLessThanOrEqual(lane.x + lane.width + 0.5);
-  expect(app.layout("label:Composition track")!.x + app.layout("label:Composition track")!.width).toBeLessThanOrEqual(lane.x + lane.width + 0.5);
   await shot(app, "ui5-clip-selected");
   await app.press("label:Clear selection");
-  expect([app.count("id:clip-layer-1-ring"), app.count("id:clip-layer-1-grip-start"), app.count("id:clip-layer-1-grip-end")]).toEqual([0, 0, 0]);
+  expect([app.count("id:clip-layer-1-ring"), tone()]).toEqual([0, TRACKS.amber.fill]);
 });
 
-test("an image clip takes the browser Studio's image tint and names its file", async () => {
+test("the In and Out range stays inside the lane when the view is zoomed past its ends", async () => {
   const app = await timeline();
-  await app.press("label:Load the superset sidecar");
-  expect([app.viewStyle("id:clip-image-1")?.backgroundColor?.toLowerCase(), app.viewStyle("id:clip-glass")?.backgroundColor?.toLowerCase(), app.viewStyle("id:clip-tag")?.backgroundColor?.toLowerCase()]).toEqual(["#4fcfb0ff", `${INK.violet}ff`, `${INK.emerald}ff`]);
-  expect([app.count("text:image: assets/logo.png"), app.layout("text:image: assets/logo.png") !== null, text(app, "id:harness-names")]).toEqual([1, true, "Logo,Glass,Note,Tag"]);
-  await shot(app, "ui9-image-clip");
+  await app.press("label:Set in point at the playhead");
+  await app.press("label:Jump to end");
+  await app.press("label:Set out point at the playhead");
+  await dragSlider(app, "id:timeline-zoom", "Timeline zoom", 1);
+  await app.press("label:Seek 30");
+  const ruler = app.layout("id:ruler")!;
+  const range = app.layout("id:inout-range")!;
+  expect([range.x >= ruler.x, range.x + range.width <= ruler.x + ruler.width - SCROLLBAR_ROOM + 0.5, app.count("id:inout-start"), app.count("id:inout-end")]).toEqual([true, true, 0, 0]);
 });
 
 test("Split at playhead splits the selected clip under the playhead as one undo step, and does nothing on a clip's edge", async () => {
@@ -508,7 +465,7 @@ test("the marker flag's alt-press is its own undo step under a text-typing sessi
   expect([app.count("id:marker-30"), app.count("label:Add a marker at the playhead")]).toEqual([0, 1]);
 });
 
-test("the first transport row stays one line at 960 wide with the marks and Split showing", async () => {
+test("the transport stays one line at 960 wide with the marks and Split showing", async () => {
   for (const width of [1175, 960]) {
     const app = await open("./timeline.tsx", { width, height: 860, platform: "macos" });
     await app.press("label:Add text layer");

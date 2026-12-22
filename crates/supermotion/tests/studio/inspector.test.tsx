@@ -972,7 +972,7 @@ test("the Layers tab keeps the align icons and a selected layer's reorder icons 
   await app.press("label:Visibility of Text 1");
   expect(Math.abs(rowOpacity() - 0.55)).toBeLessThan(1e-6);
   await app.press("label:Lock Text 1");
-  expect(app.spanStyle("text:▣").color).toBe(`${INK.amber}ff`);
+  expect([app.count("label:Lock Text 1"), app.count("label:Unlock Text 1") > 0]).toEqual([0, true]);
 });
 
 test("displayNumber rounds to two decimals, drops trailing zeros and never shows a negative zero", () => {

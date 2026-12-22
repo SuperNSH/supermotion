@@ -1100,7 +1100,7 @@ fn a_render_has_no_preview_window() {
     .expect("starts");
     let shown = step_texts(&mut driver, 0);
     assert!(shown.iter().any(|text| text == "preview scene"), "{shown:?}");
-    assert!(!shown.iter().any(|text| text == "Play" || text.contains(" | ")), "{shown:?}");
+    assert!(!shown.iter().any(|text| text == "NSH Studio" || text == "Composition"), "{shown:?}");
 }
 
 #[test]
@@ -1122,7 +1122,7 @@ fn the_preview_window_shows_the_scene_and_its_controls() {
         Driver::start(&bundle, Size::new(Points(1000.0), Points(800.0)), 1.0, ApproxTextEngine).expect("starts");
     driver.select(None).expect("selects");
     let shown = step_texts(&mut driver, 0);
-    for text in ["preview scene", "00:00.00 · f 0 / 10", "Play"] {
+    for text in ["preview scene", "00:00.00", "00:00.10", "main · 10 frames"] {
         assert!(shown.iter().any(|item| item == text), "{text}: {shown:?}");
     }
 }

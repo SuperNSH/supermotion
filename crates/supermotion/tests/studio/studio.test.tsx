@@ -39,7 +39,7 @@ const FRAMES = 60;
 async function seekFrame(app: App, frame: number): Promise<void> {
   const ruler = app.layout("id:ruler")!;
   await app.press("id:ruler", { position: { x: Math.round(((ruler.width - SCROLLBAR_ROOM) * frame) / FRAMES), y: 5 } });
-  expect(text(app, "id:timecode")).toBe(`00:0${Math.floor(frame / 30)}.${String(frame % 30).padStart(2, "0")} · f ${frame} / ${FRAMES}`);
+  expect(text(app, "id:timecode-now")).toBe(`00:0${Math.floor(frame / 30)}.${String(frame % 30).padStart(2, "0")}`);
 }
 
 const num = (app: App, id: string): number => Number(text(app, `id:${id}-value`));
@@ -108,7 +108,7 @@ test("the studio window shows the live stage, the dock and the sidebar", async (
     expect(app.count(`label:${label}`), label).toBe(1);
   }
   for (const tab of ["Style tab", "Motion tab", "Layers tab", "Project tab"]) expect(app.count(`label:${tab}`)).toBe(1);
-  expect(text(app, "id:timecode")).toBe("00:00.00 · f 0 / 60");
+  expect(text(app, "id:timecode-now")).toBe("00:00.00");
   expect(app.shows("text:Composition")).toBe(true);
   expect(app.count("label:Sequence scene-two")).toBe(1);
   expect(app.shows("text:Select a layer to edit it")).toBe(true);
@@ -124,7 +124,7 @@ test("the studio window shows the live stage, the dock and the sidebar", async (
 test("+ Text adds an overlay at the playhead that renders on the stage and in the timeline", async () => {
   const app = await studio();
   await app.press("label:Jump to end");
-  expect(text(app, "id:timecode")).toBe("00:01.29 · f 59 / 60");
+  expect(text(app, "id:timecode-now")).toBe("00:01.29");
   await app.press("label:Add a text layer");
   expect([app.count("id:overlay-text-layer-1"), app.count("label:Layer Text 1")], "on the stage and in the timeline").toEqual([1, 1]);
   expect(text(app, "id:start-value")).toBe("59");
@@ -317,7 +317,7 @@ test("layers can be picked in the Layers tab, hidden, duplicated and deleted", a
   await app.press("label:Add a text layer");
   await app.press("label:Add a shape layer");
   expect(app.count("text:Title")).toBe(3);
-  expect(app.count("text:rect")).toBe(2);
+  expect([app.count("id:clip-layer-1"), app.count("id:clip-layer-2")]).toEqual([1, 1]);
   expect(app.shows("text:#86AAFF")).toBe(true);
   await app.press("label:Color #f5b541");
   expect(app.shows("text:#F5B541")).toBe(true);
@@ -358,34 +358,35 @@ test("layers can be picked in the Layers tab, hidden, duplicated and deleted", a
   expect(app.count("text:60 frames · 00:02.00")).toBe(1);
 });
 
-test("the timeline seeks from the ruler, the scrubber and the sequence bars", async () => {
+test("the timeline seeks from the ruler, a drag along it and the sequence bars", async () => {
   const app = await studio();
   const ruler = app.layout("id:ruler");
   expect(ruler).not.toBeNull();
   await app.press("id:ruler", { position: { x: Math.round((ruler!.width - SCROLLBAR_ROOM) * 0.5), y: 5 } });
-  expect(text(app, "id:timecode")).toBe("00:01.00 · f 30 / 60");
+  expect(text(app, "id:timecode-now")).toBe("00:01.00");
   expect(app.shows("text:scene two")).toBe(true);
   await app.press("label:Sequence scene-two");
-  expect(text(app, "id:timecode")).toBe("00:00.20 · f 20 / 60");
+  expect(text(app, "id:timecode-now")).toBe("00:00.20");
   await app.press("label:Jump to end");
-  expect(text(app, "id:timecode")).toBe("00:01.29 · f 59 / 60");
+  expect(text(app, "id:timecode-now")).toBe("00:01.29");
   await app.press("label:Next frame");
-  expect(text(app, "id:timecode")).toBe("00:01.29 · f 59 / 60");
-  await dragSlider(app, "id:scrub", "Scrub the playhead", -1);
-  expect(text(app, "id:timecode")).toBe("00:00.00 · f 0 / 60");
+  expect(text(app, "id:timecode-now")).toBe("00:01.29");
+  await app.drag("id:ruler", { x: -ruler!.width });
+  expect(text(app, "id:timecode-now")).toBe("00:00.00");
   await app.press("label:Previous frame");
-  expect(text(app, "id:timecode")).toBe("00:00.00 · f 0 / 60");
+  expect(text(app, "id:timecode-now")).toBe("00:00.00");
   await app.press("label:Set in point at the playhead");
   await app.press("label:Jump to end");
   await app.press("label:Set out point at the playhead");
   await app.press("label:Clear in and out points");
-  await app.press("label:Playback speed 2x");
-  expect(app.accessibility("label:Playback speed 2x")?.selected).toBe(true);
+  await app.press("label:Playback speed");
+  await app.chooseMenuItem("2x");
+  expect(app.shows("text:2x")).toBe(true);
   await app.press("label:Add a marker at the playhead");
   expect(app.count("id:marker-59")).toBe(1);
   await app.press("label:Jump to start");
   await app.press("id:marker-59");
-  expect(text(app, "id:timecode")).toBe("00:01.29 · f 59 / 60");
+  expect(text(app, "id:timecode-now")).toBe("00:01.29");
 });
 
 test("overlay layers paint over the composition and are selectable on the stage", async () => {
@@ -393,17 +394,15 @@ test("overlay layers paint over the composition and are selectable on the stage"
   await app.press("label:100% zoom");
   await app.press("label:Add a text layer");
   await app.press("id:overlay-layer-1");
-  expect(app.count("text:Text 1")).toBe(2);
+  expect(app.value("id:inspector-name")).toBe("Text 1");
   expect(app.value("id:inspector-text")).toBe("Title");
   await app.press("label:Add a shape layer");
   expect(app.shows("text:scene one 0")).toBe(true);
-  expect(app.count("text:Shape 2")).toBe(2);
-  expect(app.count("text:Text 1")).toBe(1);
+  expect(app.value("id:inspector-name")).toBe("Shape 2");
   await dragSlider(app, "id:inspector-x", "X", 0.95);
   expect(Number(text(app, "id:x-value"))).toBeGreaterThan(280);
   await app.press("id:overlay-layer-1");
-  expect(app.count("text:Text 1")).toBe(2);
-  expect(app.count("text:Shape 2")).toBe(1);
+  expect(app.value("id:inspector-name")).toBe("Text 1");
   expect(app.count("id:handle-layer-1-nw")).toBe(1);
   expect(app.count("id:rotate-layer-1")).toBe(1);
 });
@@ -621,13 +620,28 @@ test("a click on one layer of a multi-selection selects only it", async () => {
   expect([app.count("text:2 layers selected"), app.value("id:inspector-name"), app.count("id:handle-layer-1-nw"), app.count("id:handle-layer-2-nw")]).toEqual([0, "Shape 1", 1, 0]);
 });
 
+test("Escape takes a running clip drag back and leaves the selection and the tool alone", async () => {
+  const app = await studio();
+  await app.press("label:Add a text layer");
+  await app.press("label:Razor tool");
+  await app.press("label:Select tool");
+  const before = app.layout("id:clip-layer-1")!;
+  await app.dragAndHold("id:clip-layer-1-end", { x: -200 });
+  expect(app.layout("id:clip-layer-1")!.width).toBeLessThan(before.width);
+  await app.keyboard.press("escape");
+  await app.drop();
+  expect([app.layout("id:clip-layer-1"), app.value("id:inspector-name")]).toEqual([before, "Text 1"]);
+  await app.keyboard.press("escape");
+  expect(app.count("id:inspector-name")).toBe(0);
+});
+
 test("the dock keeps the timecode inside the window at 1175 and 960 wide", async () => {
   for (const width of [1175, 960]) {
     const app = await open("./studio.tsx", { width, height: 800, platform: "macos" });
     expect([app.count("label:Mute sound"), app.count("label:Unmute sound")], `${width}: the fixture has no audio`).toEqual([0, 0]);
     const transport = app.layout("id:transport")!;
     const timecode = app.layout("id:timecode")!;
-    expect(text(app, "id:timecode")).toBe("00:00.00 · f 0 / 60");
+    expect(text(app, "id:timecode-now")).toBe("00:00.00");
     expect(timecode.x + timecode.width, `${width} wide`).toBeLessThanOrEqual(width - 12);
     expect(timecode.x + timecode.width, `${width}: flush with the dock's content`).toBeLessThanOrEqual(transport.x + transport.width);
     expect(timecode.x + AUDIO_ROW_WIDTH, `${width}: room for the sound controls`).toBeLessThanOrEqual(transport.x + transport.width);
