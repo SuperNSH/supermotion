@@ -1,6 +1,7 @@
 pub mod blend;
 mod bounds;
 mod canvas;
+mod decode;
 mod error;
 mod fonts;
 mod gpu;
@@ -16,6 +17,7 @@ mod layer_cache;
 pub mod lottie;
 mod painter;
 pub mod runtime_shader;
+mod svg_motion;
 mod text;
 
 pub use canvas::rasterize_svg;

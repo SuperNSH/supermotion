@@ -58,6 +58,18 @@ fn stream(driver: &mut Driver<ApproxTextEngine>, frames: u32) -> Vec<String> {
     (0..frames).map(|frame| format!("{:?}", driver.step(frame).expect("steps").batches)).collect()
 }
 
+#[test]
+fn a_frame_accessor_passed_for_a_frame_says_to_call_it() {
+    let mut driver = start("accessor.tsx");
+    driver.select(None).expect("selects");
+    let texts = step_texts(&mut driver, 0);
+    let answers: Vec<&str> = texts[0].lines().collect();
+    assert_eq!(answers.len(), 17, "{answers:#?}");
+    for answer in answers {
+        assert!(answer.ends_with("a function; call frame()"), "{answer}");
+    }
+}
+
 fn first_draw(seed: u64) -> f64 {
     let mut state = if seed == 0 { 0x9e37_79b9 } else { seed as u32 };
     let mut next = || {
@@ -201,11 +213,11 @@ fn math_helpers_reject_inputs_they_cannot_evaluate() {
     assert_eq!(
         text,
         [concat!(
-            "interpolate input: interpolate: input must be a finite number\n",
+            "interpolate input: interpolate: input must be a finite number, got NaN\n",
             "interpolate range: interpolate: inputRange values must be finite\n",
             "bezier x: Easing.bezier: x1 and x2 must be finite and between 0 and 1\n",
             "bezier y: Easing.bezier: y1 and y2 must be finite\n",
-            "spring frame: spring: frame must be a finite number\n",
+            "spring frame: spring: frame must be a finite number, got NaN\n",
             "spring mass: spring: config.mass must be finite and positive\n",
             "spring stiffness: spring: config.stiffness must be finite and positive\n",
             "spring duration: spring: durationInFrames must be finite and positive",

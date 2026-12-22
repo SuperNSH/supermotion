@@ -1,7 +1,7 @@
 import { context, View, type JSX, type ViewStyle } from "nsh";
 
 import { ConfigContext, FrameContext, type FrameInfo } from "./host";
-import { noise } from "./math";
+import { noise, rejectAccessor, shownNumber } from "./math";
 
 export type CameraState = {
   x: number;
@@ -129,7 +129,7 @@ export function cameraPath(keys: CameraKey[]): (frame: number) => CameraState {
     states.push(next);
   });
   return (frame: number) => {
-    if (!Number.isFinite(frame)) throw new Error(`cameraPath: frame must be a finite number, not ${frame}`);
+    if (!Number.isFinite(frame)) throw new Error(`cameraPath: frame must be a finite number, not ${shownNumber(frame)}`);
     if (frame <= keys[0].frame) return { ...states[0] };
     const last = keys.length - 1;
     if (frame >= keys[last].frame) return { ...states[last] };
@@ -138,7 +138,8 @@ export function cameraPath(keys: CameraKey[]): (frame: number) => CameraState {
     const from = states[index];
     const to = states[index + 1];
     const linear = (frame - keys[index].frame) / (keys[index + 1].frame - keys[index].frame);
-    const eased = keys[index].easing ? keys[index].easing(linear) : linear;
+    const easing = keys[index].easing;
+    const eased = easing ? easing(linear) : linear;
     return {
       x: from.x + (to.x - from.x) * eased,
       y: from.y + (to.y - from.y) * eased,
@@ -154,6 +155,7 @@ export function shake(options: ShakeOptions): (frame: number) => { x: number; y:
   if (!Number.isFinite(amp) || amp < 0) throw new Error(`shake: amp must be a finite number of 0 or more, not ${amp}`);
   if (!Number.isFinite(freq) || freq <= 0) throw new Error(`shake: freq must be a finite number above 0, not ${freq}`);
   return (frame: number) => {
+    rejectAccessor("shake", "frame", frame);
     const at = frame * freq;
     return { x: amp * noise(at, seed), y: amp * noise(at, seed + 101) };
   };

@@ -1,5 +1,6 @@
 import { Canvas, computed, context, Path2D, View } from "nsh";
 import type { CanvasRenderingContext2D, JSX, ViewStyle } from "nsh";
+import { graphemes } from "./graphemes";
 import { FrameContext, isAudioPass } from "./host";
 import { mulberry32 } from "./math";
 import { ambientStyle, isStylePreset, toGeoTheme, type StylePreset } from "./styles";
@@ -1269,7 +1270,7 @@ export type WorldMapProps = {
   stroke?: number;
   graticule?: boolean | number;
   draw?: GeoProgress;
-  children?: unknown;
+  children?: JSX.Element;
 };
 
 function sameSetup(before: Setup | undefined, after: Setup): boolean {
@@ -1345,7 +1346,7 @@ export type GlobeProps = {
   colors?: Partial<GeoTheme>;
   stroke?: number;
   draw?: GeoProgress;
-  children?: unknown;
+  children?: JSX.Element;
 };
 
 export function Globe(props: GlobeProps) {
@@ -1722,7 +1723,7 @@ export type MapZoomProps = {
   to: string | MapBox;
   at?: number;
   durationInFrames?: number;
-  children?: unknown;
+  children?: JSX.Element;
 };
 
 function boxOf(component: string, value: unknown): MapBox {
@@ -1782,9 +1783,9 @@ function measureOf(cx: CanvasRenderingContext2D, text: string, size: number, wei
 
 function ellipsize(cx: CanvasRenderingContext2D, text: string, maxWidth: number, size: number, weight = 600): string {
   if (measureOf(cx, text, size, weight) <= maxWidth) return text;
-  let shown = text;
-  while (shown.length > 1 && measureOf(cx, shown + "…", size, weight) > maxWidth) shown = shown.slice(0, -1);
-  return shown + "…";
+  const shown = graphemes(text);
+  while (shown.length > 1 && measureOf(cx, shown.join("") + "…", size, weight) > maxWidth) shown.pop();
+  return shown.join("") + "…";
 }
 
 function wrapLines(cx: CanvasRenderingContext2D, text: string, maxWidth: number, size: number, maxLines: number, weight = 600): string[] {
@@ -1895,7 +1896,7 @@ function fitting(contentWidth: number, contentHeight: number, width: number, hei
 }
 
 function diagramCanvas(width: number, height: number, draw: (cx: CanvasRenderingContext2D) => void): JSX.Element {
-  if (isAudioPass()) return null as unknown as JSX.Element;
+  if (isAudioPass()) return null;
   return (
     <View style={{ width, height }}>
       <Canvas style={{ width, height }} draw={(cx) => draw(cx)} />

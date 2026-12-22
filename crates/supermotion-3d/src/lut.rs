@@ -13,14 +13,16 @@ pub struct Lut3D {
     pub domain_min: Vec3,
     pub domain_max: Vec3,
     pub data: Vec<Vec3>,
+    pub(crate) inv_span: Vec3,
     pub(crate) hash: [u8; 32],
 }
 
 impl Lut3D {
     pub fn from_data(size: usize, domain_min: Vec3, domain_max: Vec3, data: Vec<Vec3>) -> Result<Self> {
         let hash = compute_hash(size, domain_min, domain_max, &data);
-        let lut = Self { size, domain_min, domain_max, data, hash };
+        let mut lut = Self { size, domain_min, domain_max, data, inv_span: Vec3::ONE, hash };
         lut.check()?;
+        lut.inv_span = Vec3::ONE / (domain_max - domain_min);
         Ok(lut)
     }
 
@@ -50,8 +52,11 @@ impl Lut3D {
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
-            let words: Vec<&str> = line.split_whitespace().collect();
-            match words[0] {
+            let mut words = line.split_whitespace();
+            let Some(first) = words.next() else {
+                continue;
+            };
+            match first {
                 "TITLE" => {
                     if started_data {
                         return Err(Error::new(format!("post lut: TITLE appeared after data on line {line_no}")));
@@ -64,15 +69,19 @@ impl Lut3D {
                     if size.is_some() {
                         return Err(Error::new(format!("post lut: duplicate LUT_3D_SIZE on line {line_no}")));
                     }
-                    if words.len() != 2 {
+                    let Some(size_tok) = words.next() else {
+                        return Err(Error::new(format!(
+                            "post lut: LUT_3D_SIZE expects 1 integer on line {line_no}, got \"{line}\""
+                        )));
+                    };
+                    if words.next().is_some() {
                         return Err(Error::new(format!(
                             "post lut: LUT_3D_SIZE expects 1 integer on line {line_no}, got \"{line}\""
                         )));
                     }
-                    let parsed = words[1].parse::<usize>().map_err(|_| {
+                    let parsed = size_tok.parse::<usize>().map_err(|_| {
                         Error::new(format!(
-                            "post lut: LUT_3D_SIZE must be an integer from {MIN_SIZE} to {MAX_SIZE} on line {line_no}, not \"{}\"",
-                            words[1]
+                            "post lut: LUT_3D_SIZE must be an integer from {MIN_SIZE} to {MAX_SIZE} on line {line_no}, not \"{size_tok}\""
                         ))
                     })?;
                     if !(MIN_SIZE..=MAX_SIZE).contains(&parsed) {
@@ -90,7 +99,7 @@ impl Lut3D {
                     if domain_min.is_some() {
                         return Err(Error::new(format!("post lut: duplicate DOMAIN_MIN on line {line_no}")));
                     }
-                    domain_min = Some(parse_triple(&words[1..], "DOMAIN_MIN", line_no)?);
+                    domain_min = Some(parse_triple(&mut words, "DOMAIN_MIN", line_no)?);
                 }
                 "DOMAIN_MAX" => {
                     if started_data {
@@ -99,18 +108,17 @@ impl Lut3D {
                     if domain_max.is_some() {
                         return Err(Error::new(format!("post lut: duplicate DOMAIN_MAX on line {line_no}")));
                     }
-                    domain_max = Some(parse_triple(&words[1..], "DOMAIN_MAX", line_no)?);
+                    domain_max = Some(parse_triple(&mut words, "DOMAIN_MAX", line_no)?);
                 }
                 "LUT_1D_SIZE" | "LUT_1D_INPUT_RANGE" | "LUT_3D_INPUT_RANGE" => {
                     return Err(Error::new(format!(
-                        "post lut: unsupported keyword \"{}\" on line {line_no}; only 3D .cube LUTs with DOMAIN_MIN/DOMAIN_MAX are supported",
-                        words[0]
+                        "post lut: unsupported keyword \"{first}\" on line {line_no}; only 3D .cube LUTs with DOMAIN_MIN/DOMAIN_MAX are supported"
                     )));
                 }
                 first => {
-                    if first.parse::<f32>().is_err() {
+                    let Ok(r) = first.parse::<f32>() else {
                         return Err(Error::new(format!("post lut: invalid line {line_no}: \"{line}\"")));
-                    }
+                    };
                     let Some(lut_size) = size else {
                         return Err(Error::new(format!("post lut: data row before LUT_3D_SIZE on line {line_no}")));
                     };
@@ -120,8 +128,18 @@ impl Lut3D {
                             "post lut: too many entries for LUT_3D_SIZE {lut_size} (expected {expected})"
                         )));
                     }
+                    if !r.is_finite() {
+                        return Err(Error::new(format!(
+                            "post lut: data row has invalid number \"{first}\" on line {line_no}"
+                        )));
+                    }
+                    let g = parse_next_f32(&mut words, "data row", line_no)?;
+                    let b = parse_next_f32(&mut words, "data row", line_no)?;
+                    if words.next().is_some() {
+                        return Err(Error::new(format!("post lut: data row expects 3 numbers on line {line_no}")));
+                    }
                     started_data = true;
-                    data.push(parse_triple(&words, "data row", line_no)?);
+                    data.push(Vec3::new(r, g, b));
                 }
             }
         }
@@ -177,7 +195,7 @@ impl Lut3D {
     pub fn sample(&self, rgb: Vec3) -> Vec3 {
         let size = self.size;
         let max_index = (size - 1) as f32;
-        let norm = ((rgb - self.domain_min) / (self.domain_max - self.domain_min)).clamp(Vec3::ZERO, Vec3::ONE);
+        let norm = ((rgb - self.domain_min) * self.inv_span).clamp(Vec3::ZERO, Vec3::ONE);
         let scaled = norm * max_index;
         let max_base = size - 2;
         let x0 = (scaled.x.floor() as usize).min(max_base);
@@ -219,17 +237,25 @@ impl Lut3D {
     }
 }
 
-fn parse_triple(words: &[&str], label: &str, line_no: usize) -> Result<Vec3> {
-    if words.len() != 3 {
-        return Err(Error::new(format!("post lut: {label} expects 3 numbers on line {line_no}, got {}", words.len())));
+fn parse_next_f32<'a>(words: &mut impl Iterator<Item = &'a str>, label: &str, line_no: usize) -> Result<f32> {
+    let Some(token) = words.next() else {
+        return Err(Error::new(format!("post lut: {label} expects 3 numbers on line {line_no}")));
+    };
+    token
+        .parse::<f32>()
+        .ok()
+        .filter(|value| value.is_finite())
+        .ok_or_else(|| Error::new(format!("post lut: {label} has invalid number \"{token}\" on line {line_no}")))
+}
+
+fn parse_triple<'a>(words: &mut impl Iterator<Item = &'a str>, label: &str, line_no: usize) -> Result<Vec3> {
+    let r = parse_next_f32(words, label, line_no)?;
+    let g = parse_next_f32(words, label, line_no)?;
+    let b = parse_next_f32(words, label, line_no)?;
+    if words.next().is_some() {
+        return Err(Error::new(format!("post lut: {label} expects 3 numbers on line {line_no}")));
     }
-    let parse =
-        |token: &str| {
-            token.parse::<f32>().ok().filter(|value| value.is_finite()).ok_or_else(|| {
-                Error::new(format!("post lut: {label} has invalid number \"{token}\" on line {line_no}"))
-            })
-        };
-    Ok(Vec3::new(parse(words[0])?, parse(words[1])?, parse(words[2])?))
+    Ok(Vec3::new(r, g, b))
 }
 
 fn compute_hash(size: usize, domain_min: Vec3, domain_max: Vec3, data: &[Vec3]) -> [u8; 32] {

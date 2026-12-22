@@ -777,6 +777,27 @@ fn a_props_file_with_a_byte_order_mark_is_read_and_an_empty_name_is_refused() {
 }
 
 #[test]
+fn an_animated_svg_prints_one_warning_a_render() {
+    let dir = scratch("animated-svg");
+    let entry = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/check/animated-svg.tsx");
+    for (which, named) in
+        [("img", Some("spinner")), ("canvas", Some("inline SVG")), ("image", Some("inline SVG")), ("still", None)]
+    {
+        let output = run(Command::new(binary())
+            .arg("frames")
+            .arg(&entry)
+            .arg("-o")
+            .arg(dir.path().join(which))
+            .args(["--concurrency", "3", "--props", &format!(r#"{{"which":"{which}"}}"#)]));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stderr}");
+        let warnings: Vec<&str> = stderr.lines().filter(|line| line.contains("drawn still")).collect();
+        assert_eq!(warnings.len(), usize::from(named.is_some()), "{which}: {stderr}");
+        assert!(warnings.iter().all(|line| line.starts_with("warning: ") && line.contains(named.unwrap())), "{stderr}");
+    }
+}
+
+#[test]
 fn what_the_app_logs_reaches_the_terminal() {
     let dir = scratch("app-log");
     let entry = dir.path().join("log.tsx");
@@ -850,6 +871,75 @@ fn the_video_flags_need_video() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(2), "{stderr}");
     assert!(stderr.contains("--video"), "{stderr}");
+}
+
+#[test]
+fn a_webm_output_is_vp9_without_a_codec_flag() {
+    if !make_tone(&scratch("webm-ffmpeg").path().join("tone.wav"), "sine=duration=0.1") {
+        return;
+    }
+    let dir = scratch("webm-codec");
+    let entry = write_composition(dir.path(), 320, 180);
+    let out = dir.path().join("out.webm");
+    let output = run(Command::new(binary()).arg("render").arg(&entry).arg("-o").arg(&out).args(["--frames", "0-3"]));
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let info = nsh_media::probe(&out).expect("a readable video");
+    assert_eq!(info.codec, "vp9");
+}
+
+#[test]
+fn a_loudness_the_mix_cannot_reach_warns_with_the_level_it_gets() {
+    let dir = scratch("loudness-warning");
+    let peaky = "aevalsrc='if(lt(mod(t,2),0.005),0.9,0.02)*sin(2*PI*440*t)':d=4:s=48000";
+    if !make_tone(&dir.path().join("peaky.wav"), peaky) {
+        return;
+    }
+    let entry = dir.path().join("video.tsx");
+    std::fs::write(
+        &entry,
+        r#"import { mount } from "nsh";
+import { Audio, Composition } from "supermotion";
+
+const Scene = () => <Audio src="peaky.wav" />;
+
+mount(() => <Composition id="main" width={320} height={180} fps={30} durationInFrames={120} audio={{ loudness: -14 }} component={Scene} />);
+"#,
+    )
+    .unwrap();
+    let out = dir.path().join("mix.wav");
+    let output = run(Command::new(binary()).arg("render").arg(&entry).arg("-o").arg(&out));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    let measured = ffmpeg_integrated(&out);
+    let warning = stderr.lines().find(|line| line.starts_with("warning: ")).expect("a warning");
+    let words: Vec<&str> = warning.split_whitespace().collect();
+    let at = words.iter().position(|word| word.starts_with("LUFS")).expect("a level");
+    let named: f64 = words[at - 1].parse().expect("a number");
+    assert!((named - measured).abs() < 0.5, "{warning}, but the file measures {measured} LUFS");
+}
+
+#[test]
+fn cache_info_and_clear_cover_the_rendered_segments() {
+    let dir = scratch("segment-cache");
+    if !make_tone(&dir.path().join("tone.wav"), "sine=duration=0.1") {
+        return;
+    }
+    let entry = write_composition(dir.path(), 320, 180);
+    let cache = dir.path().join("cache");
+    let supermotion = |arguments: &[&str]| {
+        run(Command::new(binary()).args(arguments).current_dir(dir.path()).env("SUPERMOTION_CACHE", &cache))
+    };
+    let entry = entry.to_string_lossy();
+    let rendered =
+        supermotion(&["render", &entry, "-o", "out.mp4", "--frames", "0-7", "--segments", "2", "--cache", "--json"]);
+    assert!(rendered.status.success(), "{}", String::from_utf8_lossy(&rendered.stderr));
+    let info = last_json(&supermotion(&["cache", "info", "--json"]));
+    assert_eq!(info["segments"]["directory"], cache.join("segments").display().to_string());
+    assert!(info["segments"]["files"].as_u64().expect("a count") >= 2, "{info}");
+    assert!(info["segments"]["bytes"].as_u64().expect("a size") > 0, "{info}");
+    let cleared = last_json(&supermotion(&["cache", "clear", "--json"]));
+    assert_eq!(cleared["segments"]["removed"], info["segments"]["files"]);
+    assert_eq!(std::fs::read_dir(cache.join("segments")).expect("the folder").count(), 0);
 }
 
 #[test]
@@ -1258,6 +1348,22 @@ fn skill_out_writes_the_guide_and_refuses_to_overwrite_without_force() {
     let written = run(Command::new(binary()).arg("skill").arg("-o").arg(&path));
     assert!(written.status.success(), "{}", String::from_utf8_lossy(&written.stderr));
     assert_eq!(std::fs::read(&path).unwrap(), printed);
+    let sources = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../skills/supermotion/reference");
+    let pages = dir.path().join("skills/supermotion/reference");
+    let count = std::fs::read_dir(&sources).unwrap().map(Result::unwrap).fold(0, |count, page| {
+        let written = std::fs::read(pages.join(page.file_name())).expect("the page is written");
+        assert_eq!(written, std::fs::read(page.path()).unwrap(), "{:?}", page.file_name());
+        count + 1
+    });
+    assert_eq!(std::fs::read_dir(&pages).unwrap().count(), count);
+
+    std::fs::remove_file(&path).unwrap();
+    std::fs::write(pages.join("design.md"), "edited by hand").unwrap();
+    let refused = run(Command::new(binary()).arg("skill").arg("-o").arg(&path));
+    assert_eq!(refused.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("design.md"));
+    assert!(!path.exists(), "a refusal writes nothing");
+    assert_eq!(std::fs::read_to_string(pages.join("design.md")).unwrap(), "edited by hand");
 
     std::fs::write(&path, "edited by hand").unwrap();
     let refused = run(Command::new(binary()).arg("skill").arg("-o").arg(&path));

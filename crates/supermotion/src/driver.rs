@@ -27,6 +27,7 @@ pub const AUDIO_PASS_EVENT: &str = "supermotion:audio-pass";
 pub const AUDIO_SWEEP_EVENT: &str = "supermotion:audio-sweep";
 pub const COMPOSITION_POST: &str = "supermotion:composition";
 pub const AUDIO_POST: &str = "supermotion:audio";
+pub(crate) const ANIMATED_SVG_POST: &str = "supermotion:animated-svg";
 pub const DELAY_POST: &str = "supermotion:delay-render";
 pub const CONTINUE_POST: &str = "supermotion:continue-render";
 pub const CANCEL_POST: &str = "supermotion:cancel-render";
@@ -166,6 +167,7 @@ struct Shared {
     errors: Vec<String>,
     metadata_failure: Option<String>,
     studio: StudioInfo,
+    animated_inline_svg: bool,
 }
 
 enum Entry {
@@ -512,6 +514,10 @@ impl<M: TextEngine + 'static> Driver<M> {
         self.kit.share_answers(answers);
     }
 
+    pub(crate) fn assets(&self) -> AssetResolver {
+        AssetResolver::clone(&self.kit.assets)
+    }
+
     pub(crate) fn three_scenes(&self) -> Arc<crate::three::ThreeScenes> {
         self.kit.three.clone()
     }
@@ -522,6 +528,10 @@ impl<M: TextEngine + 'static> Driver<M> {
 
     pub(crate) fn lottie_slots(&self) -> Arc<crate::lottie::LottieSlots> {
         self.kit.lottie.clone()
+    }
+
+    pub(crate) fn drew_animated_inline_svg(&self) -> bool {
+        lock(&self.shared).animated_inline_svg
     }
 
     pub(crate) fn set_fonts(&self, fonts: Arc<nsh_render::FontRegistry>) {
@@ -866,6 +876,7 @@ impl<M: TextEngine + 'static> Driver<M> {
 
     fn report_errors(&self) -> Result<(), Error> {
         if let Some(message) = lock(&self.sink.errors).first() {
+            crate::app_log::uncaught_reported(message);
             return Err(Error::engine(format!("the app failed: {message}")));
         }
         let shared = lock(&self.shared);
@@ -941,6 +952,8 @@ fn register_handlers(host: &HostChannel, shared: &Arc<Mutex<Shared>>) {
         }
         Err(message) => lock(&state).errors.push(message),
     });
+    let state = shared.clone();
+    host.handle(ANIMATED_SVG_POST, move |_| lock(&state).animated_inline_svg = true);
     let state = shared.clone();
     host.handle(DELAY_POST, move |call| {
         let data = call.data();

@@ -33,10 +33,11 @@ use skia_safe::{
 use crate::{
     RenderError, bounds,
     canvas::{self, SvgImage},
+    decode::decode_srgb,
     fonts::{FontRegistry, FontSet},
     gpu::{Gpu, NO_ADAPTER, Picture, RenderedFrame, picture_size},
     gpu_blend::{BATCH, Batch, Resolve},
-    gpu_context::SharedGpuContext,
+    gpu_context::{SharedGpuContext, paint_text},
     gpu_filter::{self, FilterTile},
     gpu_lane::GpuLane,
     gpu_yuv,
@@ -1607,7 +1608,7 @@ impl Painter {
                 run.style.color = color;
             }
         }
-        let paragraph = self.paragraph(&spec, wrap, override_color);
+        let paragraph = self.paragraph(&spec, wrap, override_color, &canvas.local_to_device_as_3x3());
         canvas.save();
         if opacity < 1.0 {
             canvas.save_layer_alpha_f(None, opacity);
@@ -1627,14 +1628,20 @@ impl Painter {
             }
         }
         draw_text_backgrounds(canvas, paragraph, &spec);
-        paragraph.paint(canvas, (0.0, 0.0));
+        paint_text(canvas, || paragraph.paint(canvas, (0.0, 0.0)));
         if opacity < 1.0 {
             canvas.restore();
         }
         canvas.restore();
     }
 
-    pub(crate) fn paragraph(&mut self, spec: &ParagraphSpec, wrap: f32, override_color: Option<u32>) -> &Paragraph {
+    pub(crate) fn paragraph(
+        &mut self,
+        spec: &ParagraphSpec,
+        wrap: f32,
+        override_color: Option<u32>,
+        matrix: &SkMatrix,
+    ) -> &Paragraph {
         let mut hash = Fnv::new();
         spec.hash_into(&mut hash);
         hash.f32(wrap);
@@ -1646,7 +1653,8 @@ impl Painter {
             None => hash.u8(0),
         }
         let key = hash.finish();
-        if self.paragraphs.contains_key(&key) {
+        // why: Ganesh keeps the glyph size it chose for a perspective text blob, so an animated tilt needs new blobs.
+        if !matrix.has_perspective() && self.paragraphs.contains_key(&key) {
             return self.paragraphs.get(&key).expect("checked above");
         }
         let mut paragraph = paragraph_from_spec(&self.fonts, spec);
@@ -1795,7 +1803,8 @@ impl Painter {
         self.skipped += 1;
     }
 
-    fn image_path(&self, key: &str) -> Result<PathBuf, String> {
+    /// The file an image key names, or why it names none.
+    pub fn image_path(&self, key: &str) -> Result<PathBuf, String> {
         let path = Path::new(key);
         if path.is_absolute() {
             return Ok(path.to_path_buf());
@@ -1857,14 +1866,23 @@ impl Painter {
             Some(bytes) => Cow::Borrowed(bytes),
             None => {
                 let path = self.image_path(key)?;
-                let bytes = std::fs::read(&path).map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+                let bytes = std::fs::read(&path).map_err(|error| {
+                    format!(
+                        "cannot read {}: {error}; import the file, or write its path from the nsh.json folder after asset:/",
+                        path.display()
+                    )
+                })?;
                 Cow::Owned(bytes)
             }
         };
         if bytes.starts_with(&[0x1f, 0x8b]) || nsh_core::svg::sniff(&bytes) {
-            return canvas::svg_image(&bytes).map(|svg| Asset::Svg(Arc::new(svg)));
+            let svg = canvas::svg_image(&bytes)?;
+            if svg.animated {
+                self.store.note_animated_svg(key);
+            }
+            return Ok(Asset::Svg(Arc::new(svg)));
         }
-        Image::from_encoded(Data::new_copy(&bytes))
+        decode_srgb(&bytes)
             .and_then(|image| {
                 image.make_raster_image(
                     None::<&mut skia_safe::gpu::DirectContext>,
@@ -4290,7 +4308,7 @@ mod tests {
     }
 
     #[test]
-    fn large_glyph_counter_on_gpu_is_bit_identical_warm_and_cold() {
+    fn text_on_the_gpu_is_bit_identical_warm_and_cold() {
         let Some(_) = gpu_painter() else {
             return;
         };
@@ -4357,6 +4375,22 @@ mod tests {
             let mut list = DisplayList::new(SceneSize::new(360.0, 200.0), 2.0, Rgba::new(10, 12, 18, 255));
             let val = ((frame * 76) / 207).min(76);
             list.push(make_text(&format!("{val}"), 248.0, 10.0, 10.0));
+            list
+        });
+
+        check("perspective", 720, 400, &|frame| {
+            let mut list = DisplayList::new(SceneSize::new(720.0, 400.0), 1.0, Rgba::new(10, 12, 18, 255));
+            list.push(make_text(&format!("Frame {frame}"), 21.0 + (frame % 7) as f32, 30.0, 330.0));
+            for (row, tilt) in [0.0004, -0.0006, 0.0009].into_iter().enumerate() {
+                list.push(DisplayItem::Save);
+                let mut m = nsh_scene::display::Matrix::IDENTITY;
+                m.0[0] = 0.2 + frame as f32 * 0.003;
+                m.0[3] = tilt * (1.0 + (207 - frame) as f32 * 0.01);
+                m.0[7] = tilt * 0.5;
+                list.push(DisplayItem::Concat(m));
+                list.push(make_text("Weekly signups", 34.0, 40.0, 30.0 + row as f32 * 90.0));
+                list.push(DisplayItem::Restore);
+            }
             list
         });
     }

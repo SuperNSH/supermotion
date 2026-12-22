@@ -1,5 +1,6 @@
 import { computed, Text, View, type JSX } from "nsh";
 import { parseColor } from "./color-parse";
+import { graphemes } from "./graphemes";
 import { ConfigContext, FrameContext, isAudioPass } from "./host";
 import { useKit } from "./kit";
 import { styleOf, type StyleProp } from "./style";
@@ -91,6 +92,8 @@ const WIDE_RANGES: readonly (readonly [number, number])[] = [
   [0xfe30, 0xfe6f], [0xff00, 0xff60], [0xffe0, 0xffe6], [0x1f300, 0x1f64f], [0x1f680, 0x1f6ff],
   [0x1f7e0, 0x1f7eb], [0x1f90c, 0x1f9ff], [0x1fa70, 0x1faff], [0x20000, 0x3fffd],
 ];
+
+const WIDE_SEQUENCE = /\p{Regional_Indicator}{2}|\ufe0f/u;
 
 const TOKEN_KINDS: readonly CodeTokenKind[] = [
   "plain", "keyword", "string", "comment", "number", "type", "function", "constant", "punctuation",
@@ -186,6 +189,7 @@ function entriesOf(lines: unknown): TerminalEntry[] {
 }
 
 function columnOf(character: string): number {
+  if (character.length > 1 && WIDE_SEQUENCE.test(character)) return 2;
   const code = character.codePointAt(0) ?? 0;
   if (code < WIDE_RANGES[0][0]) return 1;
   return WIDE_RANGES.some(([first, last]) => code >= first && code <= last) ? 2 : 1;
@@ -193,7 +197,7 @@ function columnOf(character: string): number {
 
 function columnsOf(text: string): number {
   let columns = 0;
-  for (const character of text) columns += columnOf(character);
+  for (const character of graphemes(text)) columns += columnOf(character);
   return columns;
 }
 
@@ -254,6 +258,7 @@ function layoutOf(name: string, style: CodeStyle): Layout {
 }
 
 function fitsGrid(character: string): boolean {
+  if (character.length > 1) return false;
   const code = character.codePointAt(0) ?? 0;
   return (code > 0x20 && code < 0x7f) || (code > 0xa0 && code < 0x250);
 }
@@ -261,7 +266,7 @@ function fitsGrid(character: string): boolean {
 function expandTabs(line: string): string {
   let out = "";
   let column = 0;
-  for (const character of line) {
+  for (const character of graphemes(line)) {
     if (character === "\t") {
       const width = TAB_WIDTH - (column % TAB_WIDTH);
       out += " ".repeat(width);
@@ -314,18 +319,18 @@ function lineText(line: CodeLine): string {
   return line.map((token) => token.text).join("");
 }
 
-function codePointsOf(line: CodeLine): number {
-  return line.reduce((total, token) => total + Array.from(token.text).length, 0);
+function graphemeCount(line: CodeLine): number {
+  return line.reduce((total, token) => total + graphemes(token.text).length, 0);
 }
 
 function charCount(lines: CodeLine[]): number {
-  return lines.reduce((total, line) => total + codePointsOf(line), 0) + Math.max(0, lines.length - 1);
+  return lines.reduce((total, line) => total + graphemeCount(line), 0) + Math.max(0, lines.length - 1);
 }
 
 function cursorLine(lines: CodeLine[], typed: number): number {
   let start = 0;
   for (let index = 0; index < lines.length; index++) {
-    const end = start + codePointsOf(lines[index]);
+    const end = start + graphemeCount(lines[index]);
     if (typed <= end || index === lines.length - 1) return index;
     start = end + 1;
   }
@@ -338,7 +343,7 @@ function clipLines(lines: CodeLine[], typed: number): CodeLine[] {
     const clipped: CodeLine = [];
     for (const token of line) {
       if (remaining <= 0) break;
-      const characters = Array.from(token.text);
+      const characters = graphemes(token.text);
       const kept = characters.slice(0, remaining).join("");
       if (kept.length > 0) clipped.push({ text: kept, kind: token.kind });
       remaining -= Math.min(remaining, characters.length);
@@ -370,7 +375,7 @@ function wordsOf(lines: CodeLine[]): Word[] {
     let column = 0;
     for (const token of line) {
       let word: Word | null = null;
-      for (const character of token.text) {
+      for (const character of graphemes(token.text)) {
         if (character.trim() === "") {
           word = null;
         } else {
@@ -426,7 +431,7 @@ function glyphNodes(layout: Layout, text: string, left: number, top: number, col
     if (run !== "") nodes.push(token(layout, left + runColumn * layout.unit, top, run, color, alpha));
     run = "";
   };
-  for (const character of text) {
+  for (const character of graphemes(text)) {
     const slot = columnOf(character);
     if (character.trim() === "") {
       flush();
@@ -640,7 +645,7 @@ export type CodeProps = CodeStyle & {
 };
 
 export function Code(props: CodeProps): JSX.Element {
-  if (isAudioPass()) return null as unknown as JSX.Element;
+  if (isAudioPass()) return null;
   const activeLine = (): number | undefined => props.activeLine;
   const activeLineSpan = (): number | undefined => props.activeLineSpan;
   const accentColor = (): string | undefined => props.accentColor;
@@ -797,7 +802,7 @@ function alignmentOf(from: Word[], to: Word[]): Alignment {
 }
 
 export function CodeMorph(props: CodeMorphProps): JSX.Element {
-  if (isAudioPass()) return null as unknown as JSX.Element;
+  if (isAudioPass()) return null;
   return (
     <View style={styleOf(props.style)}>
       {() => {
@@ -844,7 +849,7 @@ export type CodeTypingProps = CodeStyle & {
 };
 
 export function CodeTyping(props: CodeTypingProps): JSX.Element {
-  if (isAudioPass()) return null as unknown as JSX.Element;
+  if (isAudioPass()) return null;
   const frame = FrameContext();
   const fps = positive("CodeTyping", "fps", ConfigContext().fps);
   return (
@@ -909,7 +914,7 @@ function planTerminal(
   const rows: TerminalRow[] = [];
   let cursor = 0;
   for (const entry of entries) {
-    const length = Array.from(entry.command).length;
+    const length = graphemes(entry.command).length;
     const typeEnd = cursor + Math.ceil((length / cps) * fps);
     rows.push({ kind: "command", text: entry.command, length, start: cursor, typeEnd });
     let at = typeEnd + Math.round(OUTPUT_LEAD_SECONDS * fps);
@@ -943,7 +948,7 @@ function terminalNodes(
     }
     nodes.push(...glyphNodes(layout, prompt, layout.pad, top, layout.palette.function));
     const typed = row.kind === "command" ? Math.min(row.length, Math.floor(((elapsed - row.start) * cps) / fps)) : 0;
-    const typedText = Array.from(row.text).slice(0, typed).join("");
+    const typedText = graphemes(row.text).slice(0, typed).join("");
     const typedLeft = layout.pad + promptColumns * layout.unit;
     nodes.push(...glyphNodes(layout, typedText, typedLeft, top, layout.palette.plain));
     const typing = row.kind === "command" && elapsed < row.typeEnd;
@@ -955,7 +960,7 @@ function terminalNodes(
 }
 
 export function Terminal(props: TerminalProps): JSX.Element {
-  if (isAudioPass()) return null as unknown as JSX.Element;
+  if (isAudioPass()) return null;
   const fps = positive("Terminal", "fps", ConfigContext().fps);
   const frame = FrameContext();
   return (

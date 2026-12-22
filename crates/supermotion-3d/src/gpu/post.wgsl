@@ -6,6 +6,7 @@ struct PostParams {
     height: u32,
     lut_min: vec4f,
     lut_inv_span: vec4f,
+    halation: vec4f,
 }
 
 @group(0) @binding(0) var<uniform> post: PostParams;
@@ -89,6 +90,33 @@ fn fs_main(@builtin(position) position: vec4f) -> @location(0) vec4f {
         let r = textureSampleLevel(src, linear_sampler, uv_r, 0.0).r;
         let b = textureSampleLevel(src, linear_sampler, uv_b, 0.0).b;
         rgb = vec3f(r, center.g, b);
+    }
+
+    let halation = post.halation.x;
+    if halation > 0.0 {
+        let threshold = post.halation.y;
+        let straight = i32(post.halation.z);
+        let d = i32(post.halation.w);
+        let taps = array<vec2i, 8>(
+            vec2i(straight, 0),
+            vec2i(d, d),
+            vec2i(0, straight),
+            vec2i(-d, d),
+            vec2i(-straight, 0),
+            vec2i(-d, -d),
+            vec2i(0, -straight),
+            vec2i(d, -d),
+        );
+        let last = vec2i(i32(post.width) - 1, i32(post.height) - 1);
+        var halo = 0.0;
+        for (var i = 0u; i < 8u; i++) {
+            let s = textureLoad(src, clamp(coord + taps[i], vec2i(0), last), 0).rgb;
+            let lin = select(pow((s + 0.055) / 1.055, vec3f(2.4)), s / 12.92, s <= vec3f(0.04045));
+            let lum = dot(lin, vec3f(0.2126, 0.7152, 0.0722));
+            halo += max(lum - threshold, 0.0);
+        }
+        halo *= 0.125;
+        rgb = clamp(rgb + vec3f(1.0, 0.35, 0.12) * (halo * halation), vec3f(0.0), vec3f(1.0));
     }
 
     let contrast = post.grades.w;

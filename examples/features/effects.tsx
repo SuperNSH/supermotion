@@ -1,4 +1,4 @@
-import { mount, Text, View } from "nsh";
+import { mount, Text, View, type JSX } from "nsh";
 import {
   AbsoluteFill,
   Aurora,
@@ -37,7 +37,7 @@ const FPS = 30;
 const enter = (frame: number, delay: number) =>
   interpolate(frame, [delay, delay + 14], [0, 1], { extrapolateLeft: "clamp", extrapolateRight: "clamp" });
 
-type CellProps = { x: number; y: number; width: number; height: number; delay: number; label: string; children?: unknown };
+type CellProps = { x: number; y: number; width: number; height: number; delay: number; label: string; children?: JSX.Element };
 
 function Cell(props: CellProps) {
   const frame = useCurrentFrame();
@@ -141,7 +141,7 @@ function FxScene() {
   return (
     <AbsoluteFill style={{ backgroundColor: "#0b1020" }}>
       {FX_BUILDERS.map((name, index) => (
-        <Cell key={name} x={(index % columns) * cellWidth} y={Math.floor(index / columns) * cellHeight} width={cellWidth} height={cellHeight} delay={index} label={name}>
+        <Cell x={(index % columns) * cellWidth} y={Math.floor(index / columns) * cellHeight} width={cellWidth} height={cellHeight} delay={index} label={name}>
           <Effects chain={[EFFECT_OF[name]()]}>
             <Pattern width={cellWidth} height={cellHeight} />
           </Effects>
@@ -167,7 +167,7 @@ function FillsScene() {
   return (
     <AbsoluteFill style={{ backgroundColor: "#0b1020" }}>
       {fills.map((fill, index) => (
-        <Cell key={fill.label} x={(index % 5) * 384} y={Math.floor(index / 5) * 540} width={384} height={540} delay={index * 2} label={fill.label}>
+        <Cell x={(index % 5) * 384} y={Math.floor(index / 5) * 540} width={384} height={540} delay={index * 2} label={fill.label}>
           {fill.node}
         </Cell>
       ))}
@@ -197,7 +197,7 @@ function ParticlesScene() {
   return (
     <AbsoluteFill style={{ backgroundColor: "#0b1020" }}>
       {cells.map((cell, index) => (
-        <Cell key={cell.label} x={(index % 4) * 480} y={Math.floor(index / 4) * 540} width={480} height={540} delay={index * 3} label={cell.label}>
+        <Cell x={(index % 4) * 480} y={Math.floor(index / 4) * 540} width={480} height={540} delay={index * 3} label={cell.label}>
           {cell.node}
         </Cell>
       ))}
@@ -211,7 +211,7 @@ function RevealsScene() {
   return (
     <AbsoluteFill style={{ backgroundColor: "#0b1020" }}>
       {REVEALS.map((kind, index) => (
-        <Cell key={kind} x={(index % 4) * 480} y={Math.floor(index / 4) * 360} width={480} height={360} delay={index * 2} label={`Reveal "${kind}"`}>
+        <Cell x={(index % 4) * 480} y={Math.floor(index / 4) * 360} width={480} height={360} delay={index * 2} label={`Reveal "${kind}"`}>
           <Reveal kind={kind} start={index * 2} durationInFrames={30} style={{ position: "absolute", left: 0, top: 0, width: 480, height: 360 }}>
             <View style={{ position: "absolute", left: 0, top: 0, width: 480, height: 360, backgroundImage: "linear-gradient(90deg, #22d3ee, #a855f7)" }} />
           </Reveal>

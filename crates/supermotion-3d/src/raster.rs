@@ -1,5 +1,6 @@
 use glam::{Mat4, Vec2, Vec3, Vec4};
 
+use crate::contact::ContactMap;
 use crate::refraction::{Refraction, refractive_output};
 use crate::render::reflector_strength;
 use crate::scene::{AlphaMode, Blending, Fog, Material, Texture, TextureFilter, TextureWrap};
@@ -12,6 +13,7 @@ pub(crate) struct WVertex {
     pub world: Vec3,
     pub normal: Vec3,
     pub uv: Vec2,
+    pub uv1: Vec2,
     pub color: Vec4,
 }
 
@@ -23,13 +25,19 @@ pub(crate) struct ReflectorTarget {
     pub(crate) snapshot: Refraction,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Overlay {
+    Reflector(usize),
+    Contact(usize),
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct WTri {
     pub vertices: [WVertex; 3],
     pub material: u32,
     pub casts_shadow: bool,
     pub sort_key: Option<f32>,
-    pub reflector: Option<usize>,
+    pub overlay: Option<Overlay>,
 }
 
 #[derive(Clone, Copy)]
@@ -47,6 +55,7 @@ impl Clipped {
                 world: a.world.lerp(b.world, t),
                 normal: a.normal.lerp(b.normal, t),
                 uv: a.uv.lerp(b.uv, t),
+                uv1: a.uv1.lerp(b.uv1, t),
                 color: a.color.lerp(b.color, t),
             },
         }
@@ -55,6 +64,7 @@ impl Clipped {
 
 pub(crate) struct ScreenTri {
     pixels: [Vec2; 3],
+    edges: [Edge; 3],
     depth: [f32; 3],
     inv_w: [f32; 3],
     vertices: [WVertex; 3],
@@ -62,11 +72,17 @@ pub(crate) struct ScreenTri {
     pub(crate) back: bool,
     pub(crate) transparent: bool,
     pub(crate) refractive: bool,
-    pub(crate) reflector: Option<usize>,
+    pub(crate) overlay: Option<Overlay>,
     inv_area: f32,
     heights: [f32; 3],
     pub(crate) bounds: [u32; 4],
     key: f32,
+}
+
+impl WVertex {
+    fn uv_of(&self, map: &Texture) -> Vec2 {
+        if map.uv_set == 0 { self.uv } else { self.uv1 }
+    }
 }
 
 impl ScreenTri {
@@ -78,8 +94,28 @@ impl ScreenTri {
     }
 
     fn weights(&self, point: Vec2) -> Option<[f32; 3]> {
-        let weights = self.barycentric(point);
-        weights.iter().all(|&weight| weight >= 0.0).then_some(weights)
+        self.edges.iter().all(|edge| edge.covers(point)).then(|| self.barycentric(point))
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Edge {
+    origin: Vec2,
+    step: Vec2,
+    closed: bool,
+}
+
+impl Edge {
+    fn new(from: Vec2, to: Vec2, clockwise: bool) -> Self {
+        let (origin, end, forward) =
+            if (from.x, from.y) < (to.x, to.y) { (from, to, clockwise) } else { (to, from, !clockwise) };
+        let step = if forward { end - origin } else { origin - end };
+        Self { origin, step, closed: step.y < 0.0 || (step.y == 0.0 && step.x > 0.0) }
+    }
+
+    fn covers(&self, point: Vec2) -> bool {
+        let side = cross2(self.step, point - self.origin);
+        side > 0.0 || (side == 0.0 && self.closed)
     }
 }
 
@@ -87,20 +123,32 @@ fn cross2(a: Vec2, b: Vec2) -> f32 {
     a.x * b.y - a.y * b.x
 }
 
-fn clip_polygon(polygon: &[Clipped], inside: impl Fn(Vec4) -> f32) -> Vec<Clipped> {
-    let mut out = Vec::with_capacity(polygon.len() + 1);
-    for index in 0..polygon.len() {
+fn clip_code(clip: Vec4) -> u8 {
+    u8::from(clip.x < -clip.w)
+        | (u8::from(clip.x > clip.w) << 1)
+        | (u8::from(clip.y < -clip.w) << 2)
+        | (u8::from(clip.y > clip.w) << 3)
+        | (u8::from(clip.z < 0.0) << 4)
+        | (u8::from(clip.z > clip.w) << 5)
+}
+
+fn clip_polygon(polygon: &[Clipped], out: &mut [Clipped; 6], inside: impl Fn(Vec4) -> f32) -> usize {
+    let mut count = 0;
+    let len = polygon.len();
+    for index in 0..len {
         let a = polygon[index];
-        let b = polygon[(index + 1) % polygon.len()];
+        let b = polygon[(index + 1) % len];
         let (da, db) = (inside(a.clip), inside(b.clip));
         if da >= 0.0 {
-            out.push(a);
+            out[count] = a;
+            count += 1;
         }
         if (da >= 0.0) != (db >= 0.0) {
-            out.push(a.lerp(b, da / (da - db)));
+            out[count] = a.lerp(b, da / (da - db));
+            count += 1;
         }
     }
-    out
+    count
 }
 
 pub(crate) fn project(
@@ -122,31 +170,43 @@ pub(crate) fn project_with_winding(
     flip_winding: bool,
 ) -> Vec<ScreenTri> {
     let (width, height) = (size.0 as f32, size.1 as f32);
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(triangles.len());
     for tri in triangles {
         let material = &materials[tri.material as usize];
-        let polygon: Vec<Clipped> = tri
-            .vertices
-            .iter()
-            .map(|vertex| Clipped { clip: view_projection * vertex.world.extend(1.0), vertex: *vertex })
-            .collect();
-        let polygon = clip_polygon(&polygon, |clip| clip.z);
-        let polygon = clip_polygon(&polygon, |clip| clip.w - clip.z);
-        if polygon.len() < 3 {
+        let c0 = Clipped { clip: view_projection * tri.vertices[0].world.extend(1.0), vertex: tri.vertices[0] };
+        let c1 = Clipped { clip: view_projection * tri.vertices[1].world.extend(1.0), vertex: tri.vertices[1] };
+        let c2 = Clipped { clip: view_projection * tri.vertices[2].world.extend(1.0), vertex: tri.vertices[2] };
+        let code0 = clip_code(c0.clip);
+        let code1 = clip_code(c1.clip);
+        let code2 = clip_code(c2.clip);
+        if (code0 & code1 & code2) != 0 {
             continue;
         }
-        let key = tri.sort_key.unwrap_or_else(|| {
-            let centroid = tri.vertices.iter().map(|vertex| vertex.world).sum::<Vec3>() / 3.0;
-            centroid.distance_squared(eye)
-        });
-        for index in 1..polygon.len() - 1 {
+        let mut buf_a = [c0; 6];
+        buf_a[1] = c1;
+        buf_a[2] = c2;
+        let mut buf_b = [c0; 6];
+        let (polygon, len) = if ((code0 | code1 | code2) & 0b11_0000) == 0 {
+            (&buf_a, 3)
+        } else {
+            let len = clip_polygon(&buf_a[..3], &mut buf_b, |clip| clip.z);
+            if len < 3 {
+                continue;
+            }
+            let len = clip_polygon(&buf_b[..len], &mut buf_a, |clip| clip.w - clip.z);
+            if len < 3 {
+                continue;
+            }
+            (&buf_a, len)
+        };
+        let mut key: Option<f32> = None;
+        for index in 1..len - 1 {
             let corners = [polygon[0], polygon[index], polygon[index + 1]];
             let inv_w = corners.map(|corner| 1.0 / corner.clip.w);
             let ndc = corners.map(|corner| corner.clip.truncate());
             let pixels = [0, 1, 2].map(|k| {
                 Vec2::new((ndc[k].x * inv_w[k] * 0.5 + 0.5) * width, (0.5 - ndc[k].y * inv_w[k] * 0.5) * height)
             });
-            let depth = [0, 1, 2].map(|k| ndc[k].z * inv_w[k]);
             let area = cross2(pixels[1] - pixels[0], pixels[2] - pixels[0]);
             let back = if flip_winding { area < 0.0 } else { area > 0.0 };
             if area.abs() < 1e-9 || (back && !material.double_sided) {
@@ -159,13 +219,22 @@ pub(crate) fn project_with_winding(
             if max_x <= min_x || max_y <= min_y {
                 continue;
             }
+            let depth = [0, 1, 2].map(|k| ndc[k].z * inv_w[k]);
             let heights = [
                 area.abs() / (pixels[2] - pixels[1]).length(),
                 area.abs() / (pixels[0] - pixels[2]).length(),
                 area.abs() / (pixels[1] - pixels[0]).length(),
             ];
+            let tri_key = *key.get_or_insert_with(|| {
+                tri.sort_key.unwrap_or_else(|| {
+                    let centroid = tri.vertices.iter().map(|vertex| vertex.world).sum::<Vec3>() / 3.0;
+                    centroid.distance_squared(eye)
+                })
+            });
+            let edge = |from: usize, to: usize| Edge::new(pixels[from], pixels[to], area > 0.0);
             out.push(ScreenTri {
                 pixels,
+                edges: [edge(1, 2), edge(2, 0), edge(0, 1)],
                 depth,
                 inv_w,
                 vertices: corners.map(|corner| corner.vertex),
@@ -175,11 +244,11 @@ pub(crate) fn project_with_winding(
                     || (material.alpha_mode == AlphaMode::Auto
                         && corners.iter().any(|corner| corner.vertex.color.w < 1.0)),
                 refractive: material.transmission > 0.0,
-                reflector: tri.reflector,
+                overlay: tri.overlay,
                 inv_area: 1.0 / area,
                 heights,
                 bounds: [min_x as u32, min_y as u32, max_x as u32, max_y as u32],
-                key,
+                key: tri_key,
             });
         }
     }
@@ -192,7 +261,7 @@ pub(crate) fn order(triangles: &mut [ScreenTri]) {
             if a.transparent {
                 b.refractive.cmp(&a.refractive).then_with(|| b.key.total_cmp(&a.key))
             } else {
-                a.reflector.is_some().cmp(&b.reflector.is_some()).then_with(|| a.key.total_cmp(&b.key))
+                a.overlay.cmp(&b.overlay).then_with(|| a.key.total_cmp(&b.key))
             }
         })
     });
@@ -222,6 +291,7 @@ pub(crate) struct Drawing<'a> {
     pub refraction: Option<&'a Refraction>,
     pub reflect_clip: Option<Vec4>,
     pub reflectors: &'a [ReflectorTarget],
+    pub contacts: &'a [ContactMap],
 }
 
 #[derive(Clone, Copy, Default)]
@@ -230,7 +300,7 @@ struct Hit {
     depth: f32,
 }
 
-const MAX_SAMPLES: usize = 16;
+const MAX_SAMPLES: usize = 4;
 
 pub(crate) fn draw_tile(
     drawing: &Drawing,
@@ -241,6 +311,8 @@ pub(crate) fn draw_tile(
     resume: Option<&TileSamples>,
 ) {
     let samples = drawing.samples;
+    let cells = if samples == 4 { 2 } else { 1 };
+    let per_cell = samples / cells;
     let stride = (tile.width * samples) as usize;
     let count = stride * (tile.height * samples) as usize;
     match resume {
@@ -263,13 +335,13 @@ pub(crate) fn draw_tile(
         let x1 = tri.bounds[2].min(tile.x + tile.width);
         let y0 = tri.bounds[1].max(tile.y);
         let y1 = tri.bounds[3].min(tile.y + tile.height);
-        for py in y0..y1 {
-            for px in x0..x1 {
+        for cy in y0 * cells..y1 * cells {
+            for cx in x0 * cells..x1 * cells {
                 let mut hit_count = 0;
                 let mut centre = Vec2::ZERO;
-                for sy in 0..samples {
-                    for sx in 0..samples {
-                        let (ux, uy) = (px * samples + sx, py * samples + sy);
+                for sy in 0..per_cell {
+                    for sx in 0..per_cell {
+                        let (ux, uy) = (cx * per_cell + sx, cy * per_cell + sy);
                         let point = Vec2::new((ux as f32 + 0.5) / samples as f32, (uy as f32 + 0.5) / samples as f32);
                         let Some(weights) = tri.weights(point) else {
                             continue;
@@ -309,7 +381,7 @@ pub(crate) fn draw_tile(
                             alpha + below[3] * behind,
                         ]
                     };
-                    if !tri.transparent {
+                    if !tri.transparent && !matches!(tri.overlay, Some(Overlay::Contact(_))) {
                         depth[hit.slot] = hit.depth;
                     }
                 }
@@ -328,11 +400,13 @@ fn shade_pixel(drawing: &Drawing, tri: &ScreenTri, material: &Material, weights:
     let mut world = Vec3::ZERO;
     let mut normal = Vec3::ZERO;
     let mut uv = Vec2::ZERO;
+    let mut uv1 = Vec2::ZERO;
     let mut vertex_color = Vec4::ZERO;
     for (vertex, weight) in tri.vertices.iter().zip(lambda) {
         world += vertex.world * weight;
         normal += vertex.normal * weight;
         uv += vertex.uv * weight;
+        uv1 += vertex.uv1 * weight;
         vertex_color += vertex.color * weight;
     }
     if let Some(plane) = material.clip_plane
@@ -345,7 +419,16 @@ fn shade_pixel(drawing: &Drawing, tri: &ScreenTri, material: &Material, weights:
     {
         return None;
     }
-    if let Some(index) = tri.reflector {
+    if let Some(Overlay::Contact(index)) = tri.overlay {
+        let map = &drawing.contacts[index];
+        let alpha = map.darkness(uv) * map.contact.opacity;
+        let mut rgb = map.contact.color;
+        if let Some(fog) = drawing.fog {
+            rgb = rgb.lerp(fog.color(), fog.amount_at(drawing.eye, world));
+        }
+        return (alpha > 0.0).then_some((rgb * alpha).extend(alpha).to_array());
+    }
+    if let Some(Overlay::Reflector(index)) = tri.overlay {
         let target = &drawing.reflectors[index];
         let normal = normal.try_normalize().unwrap_or(Vec3::Y);
         let view = (drawing.eye - world).normalize_or(Vec3::Z);
@@ -387,6 +470,10 @@ fn shade_pixel(drawing: &Drawing, tri: &ScreenTri, material: &Material, weights:
     if alpha <= 0.0 {
         return None;
     }
+    if material.unlit && material.shadow_catcher.is_none() {
+        let premultiplied = albedo * alpha;
+        return Some([premultiplied.x, premultiplied.y, premultiplied.z, alpha]);
+    }
     let mut normal = normal.try_normalize().unwrap_or(Vec3::Y);
     if tri.back && material.double_sided {
         normal = -normal;
@@ -395,22 +482,19 @@ fn shade_pixel(drawing: &Drawing, tri: &ScreenTri, material: &Material, weights:
         let darkness = opacity * (1.0 - drawing.lighting.shadow_mask(world, normal));
         return (darkness > 0.0).then_some([0.0, 0.0, 0.0, darkness]);
     }
-    if material.unlit {
-        let premultiplied = albedo * alpha;
-        return Some([premultiplied.x, premultiplied.y, premultiplied.z, alpha]);
-    }
     let mut transmitted = None;
     let mut shaded = if material.wireframe {
         albedo
     } else {
+        let sample_map = |map: &Texture| sample_texture(map, if map.uv_set == 0 { uv } else { uv1 });
         if let Some(normal_map) = &material.normal_map {
-            let sample = sample_texture(normal_map, uv).truncate();
-            normal = perturb_normal(tri, normal, sample);
+            let uvs = tri.vertices.map(|vertex| vertex.uv_of(normal_map));
+            normal = perturb_normal(tri, uvs, normal, sample_map(normal_map).truncate(), material.normal_scale);
         }
         let mut metalness = material.metalness;
         let mut roughness = material.roughness;
         if let Some(roughness_map) = &material.roughness_map {
-            let sample = sample_texture(roughness_map, uv);
+            let sample = sample_map(roughness_map);
             roughness *= sample.y;
             if material.metalness_from_roughness {
                 metalness *= sample.z;
@@ -418,9 +502,10 @@ fn shade_pixel(drawing: &Drawing, tri: &ScreenTri, material: &Material, weights:
         }
         let mut emissive = material.emissive;
         if let Some(emissive_map) = &material.emissive_map {
-            emissive *= sample_texture(emissive_map, uv).truncate();
+            emissive *= sample_map(emissive_map).truncate();
         }
-        let ao = material.ao_map.as_ref().map_or(1.0, |ao_map| sample_texture(ao_map, uv).x);
+        let strength = material.ao_strength;
+        let ao = material.ao_map.as_ref().map_or(1.0, |ao_map| sample_map(ao_map).x * strength + (1.0 - strength));
         if material.transmission > 0.0 {
             let refraction: &Refraction =
                 drawing.refraction.expect("transmissive triangles only draw in the pass that has an opaque snapshot");
@@ -430,6 +515,7 @@ fn shade_pixel(drawing: &Drawing, tri: &ScreenTri, material: &Material, weights:
             position: world,
             normal,
             albedo,
+            f0: material.f0(),
             metalness,
             roughness,
             clearcoat: material.clearcoat,
@@ -453,7 +539,7 @@ fn shade_pixel(drawing: &Drawing, tri: &ScreenTri, material: &Material, weights:
     if let Some(behind) = transmitted {
         let mut straight = shaded + material.transmission * behind.truncate() * albedo;
         if let Some(fog) = drawing.fog {
-            straight = straight.lerp(fog.color(), fog.amount(world.distance(drawing.eye)));
+            straight = straight.lerp(fog.color(), fog.amount_at(drawing.eye, world));
         }
         return Some(refractive_output(straight, material.transmission, behind.w, alpha));
     }
@@ -464,12 +550,12 @@ fn shade_pixel(drawing: &Drawing, tri: &ScreenTri, material: &Material, weights:
     Some([premultiplied.x, premultiplied.y, premultiplied.z, alpha])
 }
 
-fn perturb_normal(tri: &ScreenTri, normal: Vec3, map_sample: Vec3) -> Vec3 {
-    let ts = map_sample * 2.0 - Vec3::ONE;
+fn perturb_normal(tri: &ScreenTri, uvs: [Vec2; 3], normal: Vec3, map_sample: Vec3, scale: f32) -> Vec3 {
+    let ts = (map_sample * 2.0 - Vec3::ONE) * Vec3::new(scale, scale, 1.0);
     let dp1 = tri.vertices[1].world - tri.vertices[0].world;
     let dp2 = tri.vertices[2].world - tri.vertices[0].world;
-    let duv1 = tri.vertices[1].uv - tri.vertices[0].uv;
-    let duv2 = tri.vertices[2].uv - tri.vertices[0].uv;
+    let duv1 = uvs[1] - uvs[0];
+    let duv2 = uvs[2] - uvs[0];
     let det = duv1.x * duv2.y - duv1.y * duv2.x;
     if det.abs() < 1e-12 {
         return normal;

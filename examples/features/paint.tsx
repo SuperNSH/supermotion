@@ -1,4 +1,4 @@
-import { mount, Text, View } from "nsh";
+import { mount, Text, View, type JSX } from "nsh";
 import { AbsoluteFill, Composition, Img, interpolate, spring, stagger, useCurrentFrame, useVideoConfig } from "supermotion";
 import orb from "./assets/orb.png";
 
@@ -39,7 +39,7 @@ function Header() {
   );
 }
 
-function Column(props: { label: string; title: string; children: JSX.Element[] }) {
+function Column(props: { label: string; title: string; children: JSX.Element }) {
   return (
     <View style={{ width: 384, gap: 22 }}>
       <View style={{ gap: 8 }}>

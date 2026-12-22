@@ -1,7 +1,7 @@
 import { interpolateColors } from "./color";
 import { parseColor } from "./color-parse";
 import type { EasingFunction } from "./easing";
-import { interpolate, type InterpolateOptions } from "./math";
+import { interpolate, shownNumber, type InterpolateOptions } from "./math";
 
 export type KeyframeValue = number | readonly number[] | string;
 
@@ -21,7 +21,7 @@ export function interpolateStyle(
   outputRange: string[],
   options: InterpolateOptions = {},
 ): string {
-  if (!Number.isFinite(input)) throw new Error(`interpolateStyle: input must be a finite number, got ${input}`);
+  if (!Number.isFinite(input)) throw new Error(`interpolateStyle: input must be a finite number, got ${shownNumber(input)}`);
   if (inputRange.length < 2) throw new Error(`interpolateStyle: inputRange needs at least two values, got ${inputRange.length}`);
   if (inputRange.length !== outputRange.length) {
     throw new Error(`interpolateStyle: inputRange has ${inputRange.length} values but outputRange has ${outputRange.length}`);
@@ -98,7 +98,7 @@ export function keyframes(frames: Keyframe[]): (frame: number) => KeyframeValue 
     }
   });
   return (frame: number): KeyframeValue => {
-    if (!Number.isFinite(frame)) throw new Error(`keyframes: frame must be a finite number, got ${frame}`);
+    if (!Number.isFinite(frame)) throw new Error(`keyframes: frame must be a finite number, got ${shownNumber(frame)}`);
     let index = -1;
     for (let i = 0; i < list.length && list[i].at <= frame; i++) index = i;
     if (index < 0) return copyOf(list[0].value);

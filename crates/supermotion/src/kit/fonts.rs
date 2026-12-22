@@ -94,6 +94,7 @@ fn load(args: &Value, kit: &Kit) -> Result<Value, Error> {
         .map_err(|error| not_found(&format!("on Google Fonts ({error})")))?;
     for file in &files {
         let path = remote::fetch(&file.url)?;
+        kit.assets.note(&path);
         let bytes = std::fs::read(&path).map_err(|error| Error::io(format!("reading {}", path.display()), error))?;
         registry.register(&bytes).map_err(|error| Error::invalid(format!("{}: {error}", path.display())))?;
     }

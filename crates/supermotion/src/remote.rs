@@ -20,6 +20,7 @@ const USER_AGENT: &str = concat!("supermotion/", env!("CARGO_PKG_VERSION"));
 const CACHE_ENV: &str = "SUPERMOTION_CACHE";
 const DEFAULT_CACHE: &str = ".supermotion/cache";
 const MEDIA: &str = "media";
+pub(crate) const SEGMENTS: &str = "segments";
 const GOOGLE_CSS: &str = "https://fonts.googleapis.com/css2";
 const HEAD_BYTES: usize = 16;
 
@@ -578,9 +579,17 @@ pub struct CacheInfo {
 }
 
 pub fn cache_info(cache: &Path) -> Result<CacheInfo, Error> {
-    let directory = cache.join(MEDIA);
+    folder_info(cache.join(MEDIA))
+}
+
+/// The segments `render --cache` keeps under the cache folder.
+pub fn segment_cache_info(cache: &Path) -> Result<CacheInfo, Error> {
+    folder_info(cache.join(SEGMENTS))
+}
+
+fn folder_info(directory: PathBuf) -> Result<CacheInfo, Error> {
     let mut info = CacheInfo { directory: directory.clone(), files: 0, bytes: 0 };
-    for path in media_files(&directory)? {
+    for path in files_in(&directory)? {
         info.files += 1;
         info.bytes +=
             std::fs::metadata(&path).map_err(|error| Error::io(format!("reading {}", path.display()), error))?.len();
@@ -589,14 +598,23 @@ pub fn cache_info(cache: &Path) -> Result<CacheInfo, Error> {
 }
 
 pub fn clear_cache(cache: &Path) -> Result<u64, Error> {
-    let paths = media_files(&cache.join(MEDIA))?;
+    clear_folder(&cache.join(MEDIA))
+}
+
+/// Removes the segments `render --cache` keeps under the cache folder and returns how many files that was.
+pub fn clear_segment_cache(cache: &Path) -> Result<u64, Error> {
+    clear_folder(&cache.join(SEGMENTS))
+}
+
+fn clear_folder(directory: &Path) -> Result<u64, Error> {
+    let paths = files_in(directory)?;
     for path in &paths {
         std::fs::remove_file(path).map_err(|error| Error::io(format!("removing {}", path.display()), error))?;
     }
     Ok(paths.len() as u64)
 }
 
-fn media_files(directory: &Path) -> Result<Vec<PathBuf>, Error> {
+fn files_in(directory: &Path) -> Result<Vec<PathBuf>, Error> {
     let entries = match std::fs::read_dir(directory) {
         Ok(entries) => entries,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -671,7 +689,7 @@ pub fn installed_fonts(family: &str) -> Vec<LocalFont> {
         .collect()
 }
 
-fn system_font_dirs() -> Vec<PathBuf> {
+pub(crate) fn system_font_dirs() -> Vec<PathBuf> {
     let home = std::env::var_os("HOME").map(PathBuf::from);
     if cfg!(target_os = "macos") {
         let mut dirs = vec![PathBuf::from("/System/Library/Fonts"), PathBuf::from("/Library/Fonts")];

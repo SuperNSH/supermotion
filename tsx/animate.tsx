@@ -1,4 +1,4 @@
-import { context, View, type AnimatedNode, type JSX, type ViewStyle } from "nsh";
+import { context, View, type AnimatedNode, type JSX, type TransformStep, type ViewStyle } from "nsh";
 
 import { Ease, type EasingFunction } from "./easing";
 import { ConfigContext, FrameContext } from "./host";
@@ -210,6 +210,28 @@ function joinStyle(own: string | undefined, animated: string): string {
   return parts.length === 0 ? "none" : parts.join(" ");
 }
 
+function joinTransform(own: ViewStyle["transform"], css: string, steps: TransformStep[]): ViewStyle["transform"] {
+  return Array.isArray(own) ? [...own, ...steps] : joinStyle(own, css);
+}
+
+function fadeOf(own: ViewStyle["opacity"], opacity: number): ViewStyle["opacity"] {
+  return own === undefined || typeof own === "number" ? (own ?? 1) * opacity : own.mul(opacity);
+}
+
+function transformSteps(visual: Visual): TransformStep[] {
+  return [
+    ...(visual.rotateX !== 0 || visual.rotateY !== 0 ? [{ perspective: PERSPECTIVE }] : []),
+    { translateX: visual.x },
+    { translateY: visual.y },
+    { rotate: visual.rotate },
+    { rotateX: visual.rotateX },
+    { rotateY: visual.rotateY },
+    { skewX: visual.skewX },
+    { scaleX: visual.scale * visual.scaleX },
+    { scaleY: visual.scale * visual.scaleY },
+  ];
+}
+
 function transformOf(visual: Visual): string {
   const steps: string[] = [];
   if (visual.rotateX !== 0 || visual.rotateY !== 0) steps.push(`perspective(${PERSPECTIVE}px)`);
@@ -289,8 +311,8 @@ export function Animate(props: AnimateProps) {
     const visual = visualAt(frame());
     return {
       ...props.style,
-      opacity: (props.style?.opacity ?? 1) * visual.opacity,
-      transform: joinStyle(props.style?.transform, transformOf(visual)),
+      opacity: fadeOf(props.style?.opacity, visual.opacity),
+      transform: joinTransform(props.style?.transform, transformOf(visual), transformSteps(visual)),
       filter: joinStyle(props.style?.filter, visual.blur > 0 ? `blur(${visual.blur}px)` : "none"),
     };
   };
@@ -316,15 +338,26 @@ export function Idle(props: IdleProps) {
   requirePositive("Idle", "period", period);
   requireFinite("Idle", "amount", amount);
   const frame = FrameContext().frame;
-  const motion = (): string => {
+  const transform = (): ViewStyle["transform"] => {
+    const own = props.style?.transform;
     const now = frame();
     const phase = (2 * Math.PI * now) / period;
-    if (kind === "pulse") return `scale(${1 + amount * Math.sin(phase)})`;
-    if (kind === "float") return `translateY(${amount * Math.sin(phase)}px)`;
-    if (kind === "spin") return `rotate(${(amount * now) / period}deg)`;
-    return `translateX(${amount * noise2D(now / period, 0.5, SHAKE_SEED)}px)`;
+    if (kind === "pulse") {
+      const scale = 1 + amount * Math.sin(phase);
+      return joinTransform(own, `scale(${scale})`, [{ scale }]);
+    }
+    if (kind === "float") {
+      const translateY = amount * Math.sin(phase);
+      return joinTransform(own, `translateY(${translateY}px)`, [{ translateY }]);
+    }
+    if (kind === "spin") {
+      const rotate = (amount * now) / period;
+      return joinTransform(own, `rotate(${rotate}deg)`, [{ rotate }]);
+    }
+    const translateX = amount * noise2D(now / period, 0.5, SHAKE_SEED);
+    return joinTransform(own, `translateX(${translateX}px)`, [{ translateX }]);
   };
-  return <View style={{ ...props.style, transform: joinStyle(props.style?.transform, motion()) }}>{props.children}</View>;
+  return <View style={{ ...props.style, transform: transform() }}>{props.children}</View>;
 }
 
 

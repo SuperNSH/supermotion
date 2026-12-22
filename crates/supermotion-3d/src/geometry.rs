@@ -308,45 +308,75 @@ pub fn polygon(points: &[Vec2]) -> Result<Mesh> {
     }
     let span_x = (max_x - min_x).max(1e-6);
     let span_y = (max_y - min_y).max(1e-6);
-    let mut mesh = Mesh::default();
+    let n_pts = pts.len();
+    let mut mesh = Mesh {
+        positions: Vec::with_capacity(n_pts),
+        normals: Vec::with_capacity(n_pts),
+        uvs: Vec::with_capacity(n_pts),
+        uvs1: Vec::new(),
+        colors: Vec::new(),
+        indices: Vec::with_capacity(n_pts.saturating_sub(2) * 3),
+    };
     for &p in &pts {
         mesh.positions.push(Vec3::new(p.x, p.y, 0.0));
         mesh.normals.push(Vec3::Z);
         mesh.uvs.push(Vec2::new((p.x - min_x) / span_x, 1.0 - (p.y - min_y) / span_y));
     }
-    let mut ring: Vec<u32> = (0..pts.len() as u32).collect();
-    let mut guard = ring.len() * ring.len() + 4;
-    while ring.len() > 3 && guard > 0 {
+    let mut prev_of: Vec<usize> = (0..n_pts).map(|i| (i + n_pts - 1) % n_pts).collect();
+    let mut next_of: Vec<usize> = (0..n_pts).map(|i| (i + 1) % n_pts).collect();
+    let mut remaining = n_pts;
+    let mut head = 0usize;
+    let mut guard = n_pts * n_pts + 4;
+    while remaining > 3 && guard > 0 {
         guard -= 1;
-        let n = ring.len();
         let mut clipped = false;
-        for i in 0..n {
-            let prev = ring[(i + n - 1) % n];
-            let curr = ring[i];
-            let next = ring[(i + 1) % n];
-            let (a, b, c) = (pts[prev as usize], pts[curr as usize], pts[next as usize]);
-            if cross2(b - a, c - a) <= 1e-12 {
-                continue;
+        let mut curr = head;
+        let steps = remaining;
+        for _ in 0..steps {
+            let prev = prev_of[curr];
+            let next = next_of[curr];
+            let (a, b, c) = (pts[prev], pts[curr], pts[next]);
+            if cross2(b - a, c - a) > 1e-12 {
+                let mut has_inside = false;
+                let mut scan = next_of[next];
+                while scan != prev {
+                    if point_in_tri(pts[scan], a, b, c) {
+                        has_inside = true;
+                        break;
+                    }
+                    scan = next_of[scan];
+                }
+                if !has_inside {
+                    mesh.indices.extend_from_slice(&[prev as u32, curr as u32, next as u32]);
+                    next_of[prev] = next;
+                    prev_of[next] = prev;
+                    if head == curr {
+                        head = next;
+                    }
+                    remaining -= 1;
+                    clipped = true;
+                    break;
+                }
             }
-            let has_inside = ring
-                .iter()
-                .any(|&idx| idx != prev && idx != curr && idx != next && point_in_tri(pts[idx as usize], a, b, c));
-            if !has_inside {
-                mesh.indices.extend_from_slice(&[prev, curr, next]);
-                ring.remove(i);
-                clipped = true;
-                break;
-            }
+            curr = next;
         }
         if !clipped {
             break;
         }
     }
-    if ring.len() == 3 {
-        mesh.indices.extend_from_slice(&[ring[0], ring[1], ring[2]]);
-    } else if ring.len() > 3 {
-        for i in 1..ring.len() - 1 {
-            mesh.indices.extend_from_slice(&[ring[0], ring[i], ring[i + 1]]);
+    if remaining == 3 {
+        let p0 = head;
+        let p1 = next_of[p0];
+        let p2 = next_of[p1];
+        mesh.indices.extend_from_slice(&[p0 as u32, p1 as u32, p2 as u32]);
+    } else if remaining > 3 {
+        let p0 = head;
+        let mut p1 = next_of[p0];
+        let mut p2 = next_of[p1];
+        while p2 != p0 {
+            mesh.indices.extend_from_slice(&[p0 as u32, p1 as u32, p2 as u32]);
+            p1 = p2;
+            p2 = next_of[p1];
         }
     }
     let mesh = finish(mesh);
@@ -517,7 +547,7 @@ pub fn edges(mesh: &Mesh, threshold_degrees: f32) -> Result<Vec<[Vec3; 2]>> {
         extra: Vec<Vec3>,
     }
     let mut map: FxHashMap<EdgeKey, EdgeEntry> =
-        FxHashMap::with_capacity_and_hasher(mesh.indices.len(), Default::default());
+        FxHashMap::with_capacity_and_hasher(mesh.indices.len() / 2, Default::default());
     for tri in mesh.indices.as_chunks::<3>().0 {
         let [i0, i1, i2] = [tri[0] as usize, tri[1] as usize, tri[2] as usize];
         let [p0, p1, p2] = [mesh.positions[i0], mesh.positions[i1], mesh.positions[i2]];
@@ -550,22 +580,16 @@ pub fn edges(mesh: &Mesh, threshold_degrees: f32) -> Result<Vec<[Vec3; 2]>> {
             }
         }
     }
+    let exceeds = |a: Vec3, b: Vec3| a.dot(b).clamp(-1.0, 1.0).acos().to_degrees() >= threshold_degrees;
     let mut kept: Vec<(EdgeKey, [Vec3; 2])> = Vec::new();
     for (edge_key, entry) in map {
         let keep = match entry.second {
             None => true,
-            Some(second) if entry.extra.is_empty() => {
-                entry.first.dot(second).clamp(-1.0, 1.0).acos().to_degrees() >= threshold_degrees
-            }
+            Some(second) if entry.extra.is_empty() => exceeds(entry.first, second),
             Some(second) => {
-                let mut all = Vec::with_capacity(2 + entry.extra.len());
-                all.push(entry.first);
-                all.push(second);
-                all.extend(entry.extra);
-                (0..all.len()).any(|i| {
-                    ((i + 1)..all.len())
-                        .any(|j| all[i].dot(all[j]).clamp(-1.0, 1.0).acos().to_degrees() >= threshold_degrees)
-                })
+                exceeds(entry.first, second)
+                    || entry.extra.iter().any(|&n| exceeds(entry.first, n) || exceeds(second, n))
+                    || entry.extra.iter().enumerate().any(|(i, &a)| entry.extra[i + 1..].iter().any(|&b| exceeds(a, b)))
             }
         };
         if keep {
@@ -922,21 +946,67 @@ fn knot_frames(curve: &impl Fn(f32) -> Vec3, rings: u32) -> Vec<[Vec3; 3]> {
         .collect()
 }
 
-fn subdivided_polyhedron(mut triangles: Vec<[Vec3; 3]>, radius: f32, detail: u32) -> Mesh {
-    for _ in 0..detail.min(4) {
-        triangles = triangles
-            .iter()
-            .flat_map(|[a, b, c]| {
-                let ab = ((*a + *b) / 2.0).normalize();
-                let bc = ((*b + *c) / 2.0).normalize();
-                let ca = ((*c + *a) / 2.0).normalize();
-                [[*a, ab, ca], [ab, *b, bc], [ca, bc, *c], [ab, bc, ca]]
-            })
-            .collect();
+fn subdivided_polyhedron(triangles: Vec<[Vec3; 3]>, radius: f32, detail: u32) -> Mesh {
+    let mut verts: Vec<Vec3> = Vec::with_capacity(triangles.len() * 3);
+    let mut vert_map: FxHashMap<[u32; 3], u32> = FxHashMap::default();
+    let mut intern = |p: Vec3| -> u32 {
+        let key = [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()];
+        if let Some(&idx) = vert_map.get(&key) {
+            idx
+        } else {
+            let idx = verts.len() as u32;
+            verts.push(p);
+            vert_map.insert(key, idx);
+            idx
+        }
+    };
+    let mut faces: Vec<[u32; 3]> = triangles.into_iter().map(|[a, b, c]| [intern(a), intern(b), intern(c)]).collect();
+    drop(vert_map);
+
+    let steps = detail.min(4);
+    if steps > 0 {
+        let mut midpoints: FxHashMap<(u32, u32), u32> = FxHashMap::default();
+        for _ in 0..steps {
+            let next_faces_len = faces.len() * 4;
+            midpoints.clear();
+            midpoints.reserve(faces.len() * 3 / 2);
+            let mut next_faces = Vec::with_capacity(next_faces_len);
+            for [a, b, c] in faces {
+                let mut mid = |u: u32, v: u32| -> u32 {
+                    let key = if u < v { (u, v) } else { (v, u) };
+                    if let Some(&idx) = midpoints.get(&key) {
+                        idx
+                    } else {
+                        let p = ((verts[u as usize] + verts[v as usize]) * 0.5).normalize();
+                        let idx = verts.len() as u32;
+                        verts.push(p);
+                        midpoints.insert(key, idx);
+                        idx
+                    }
+                };
+                let ab = mid(a, b);
+                let bc = mid(b, c);
+                let ca = mid(c, a);
+                next_faces.push([a, ab, ca]);
+                next_faces.push([ab, b, bc]);
+                next_faces.push([ca, bc, c]);
+                next_faces.push([ab, bc, ca]);
+            }
+            faces = next_faces;
+        }
     }
-    let mut mesh = Mesh::default();
-    for [a, b, c] in triangles {
-        let (a, b, c) = (a * radius, b * radius, c * radius);
+
+    let out_len = faces.len() * 3;
+    let mut mesh = Mesh {
+        positions: Vec::with_capacity(out_len),
+        normals: Vec::with_capacity(out_len),
+        uvs: Vec::with_capacity(out_len),
+        uvs1: Vec::new(),
+        colors: Vec::new(),
+        indices: Vec::with_capacity(out_len),
+    };
+    for [ia, ib, ic] in faces {
+        let (a, b, c) = (verts[ia as usize] * radius, verts[ib as usize] * radius, verts[ic as usize] * radius);
         let mut normal = (b - a).cross(c - a).normalize();
         let (b, c) = if normal.dot(a + b + c) < 0.0 {
             normal = -normal;

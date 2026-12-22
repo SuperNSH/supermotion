@@ -8,7 +8,7 @@ use nsh_engine::HostChannel;
 use nsh_render::FontRegistry;
 use serde_json::{Value, json};
 
-use crate::assets::AssetResolver;
+use crate::assets::{AssetResolver, Reads};
 
 pub(crate) mod audio;
 mod code;
@@ -40,12 +40,16 @@ const FONT_SHARED_CALLS: &[&str] = &["measure-text", "text-units", "fit-text", "
 type Answer = Result<Value, String>;
 
 #[derive(Clone, Default)]
-pub(crate) struct KitAnswers(Arc<Mutex<HashMap<String, Arc<OnceLock<Answer>>>>>);
+pub(crate) struct KitAnswers(Arc<Mutex<HashMap<String, Arc<OnceLock<Answer>>>>>, Reads);
 
 impl KitAnswers {
     fn get_or_run(&self, key: String, run: impl FnOnce() -> Answer) -> Answer {
         let slot = lock(&self.0).entry(key).or_default().clone();
         slot.get_or_init(run).clone()
+    }
+
+    pub(crate) fn reads(&self) -> Reads {
+        self.1.clone()
     }
 }
 
@@ -152,6 +156,10 @@ impl Kit {
         }
         if SHARED_CALLS.contains(&name) {
             let answers = lock(&self.answers).clone();
+            let source = args.get("src").or_else(|| args.get("path")).and_then(Value::as_str);
+            if let Some(path) = source.and_then(|src| self.assets.source_path(src)) {
+                answers.reads().note(&path);
+            }
             return answers.get_or_run(format!("{name}\n{args}"), || self.run(name, args));
         }
         if FONT_SHARED_CALLS.contains(&name)

@@ -33,8 +33,7 @@ fn hashes_of(entry: &str, renderer: Renderer, workers: usize, dir: &Path) -> Vec
     job.concurrency = Some(workers);
     job.frame_hashes = Some(hashes.clone());
     job.null_encoder = true;
-    let summary = render(&job, |_| {}).expect("renders");
-    assert_eq!(summary.frames, 8);
+    render(&job, |_| {}).expect("renders");
     std::fs::read_to_string(hashes).expect("the hash file").lines().map(str::to_owned).collect()
 }
 
@@ -102,8 +101,21 @@ fn the_gpu_renderer_hashes_the_same_frames_for_any_painter_count() {
     }
     let dir = scratch("gpu-workers");
     let one = hashes_at(Renderer::Gpu, 1, dir.path());
+    assert_eq!(one.len(), 8);
     assert_eq!(one, hashes_at(Renderer::Gpu, 4, dir.path()));
     assert_eq!(one, hashes_at(Renderer::Gpu, 3, dir.path()));
+}
+
+#[test]
+fn text_tilted_in_perspective_hashes_the_same_frames_for_any_painter_count() {
+    if !have_gpu() {
+        return;
+    }
+    let dir = scratch("gpu-tilted-text");
+    let one = hashes_of("gpu-tilted-text.tsx", Renderer::Gpu, 1, dir.path());
+    let four = hashes_of("gpu-tilted-text.tsx", Renderer::Gpu, 4, dir.path());
+    let differing: Vec<_> = one.iter().zip(&four).filter(|(a, b)| a != b).map(|(a, _)| &a[..5]).collect();
+    assert!(differing.is_empty(), "frames {differing:?} depend on the painter count");
 }
 
 #[test]

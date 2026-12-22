@@ -411,3 +411,52 @@ fn stat_card_is_hairline_on_editorial_and_hard_shadow_on_neobrutal() {
         "outside neobrutal hard shadow stays clean ground, got {outside:?}"
     );
 }
+
+fn numerals(props: serde_json::Value) -> (usize, Vec<u8>) {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let out = dir.path().join("numerals.png");
+    let entry = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/blocks/numerals.tsx");
+    let mut job = StillJob::new(entry, &out);
+    job.frame = 60;
+    job.props = Some(props);
+    render_still(&job).expect("renders");
+    let decoder = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(&out).expect("the still")));
+    let mut reader = decoder.read_info().expect("a PNG");
+    let width = reader.info().width as usize;
+    let mut pixels = vec![0; reader.output_buffer_size().expect("a size")];
+    reader.next_frame(&mut pixels).expect("pixels");
+    (width, pixels)
+}
+
+#[test]
+fn counting_blocks_give_every_digit_one_width() {
+    for which in ["stat", "likes"] {
+        let end = |value: u32| {
+            let (width, pixels) = numerals(serde_json::json!({ "which": which, "value": value, "name": "a" }));
+            let red = |pixel: &[u8]| pixel[0] > 200 && pixel[1] < 40 && pixel[2] < 40;
+            pixels.chunks(4).enumerate().filter(|(_, pixel)| red(pixel)).map(|(at, _)| at % width).max()
+        };
+        let (ones, zeros) = (end(1_111_111).expect("ink"), end(8_888_888).expect("ink"));
+        assert!(ones.abs_diff(zeros) <= 8, "{which}: ones end at {ones}, eights at {zeros}");
+    }
+}
+
+#[test]
+fn an_avatar_initial_is_a_whole_emoji() {
+    let coder = "\u{1F469}\u{200D}\u{1F4BB}";
+    for which in ["testimonial", "post", "notification"] {
+        let blue = |name: &str| {
+            let (width, pixels) = numerals(serde_json::json!({ "which": which, "value": 1, "name": name }));
+            let accent = |pixel: &[u8]| pixel[2] > 240 && pixel[0] < 16 && pixel[1] < 16;
+            let places: Vec<usize> =
+                pixels.chunks(4).enumerate().filter(|(_, pixel)| accent(pixel)).map(|(at, _)| at).collect();
+            let rows = places.iter().map(|at| at / width);
+            let columns = places.iter().map(|at| at % width);
+            let (top, bottom) = (rows.clone().min().expect("an avatar"), rows.max().expect("an avatar"));
+            let (left, right) = (columns.clone().min().expect("an avatar"), columns.max().expect("an avatar"));
+            (top..=bottom).flat_map(|y| pixels[(y * width + left) * 4..=(y * width + right) * 4].to_vec()).collect()
+        };
+        let (alone, partial): (Vec<u8>, Vec<u8>) = (blue(coder), blue("\u{1F469}"));
+        assert!(alone != partial, "{which}: the initial is the coder, not the woman its first code point draws");
+    }
+}

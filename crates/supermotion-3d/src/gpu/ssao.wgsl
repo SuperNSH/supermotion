@@ -99,7 +99,7 @@ fn fs_ssao(@builtin(position) position: vec4f) -> @location(0) vec4f {
     }
     let p = view_pos(px, py, dc);
 
-    let valid_l = px > 0;
+    let valid_l = px >= 1;
     let valid_r = px + 1 < w;
     let dl = select(1.0, load_depth(px - 1, py), valid_l);
     let dr = select(1.0, load_depth(px + 1, py), valid_r);
@@ -118,7 +118,7 @@ fn fs_ssao(@builtin(position) position: vec4f) -> @location(0) vec4f {
         dp_dx = p - view_pos(px - 1, py, dl);
     }
 
-    let valid_u = py > 0;
+    let valid_u = py >= 1;
     let valid_d = py + 1 < h;
     let du = select(1.0, load_depth(px, py - 1), valid_u);
     let dd = select(1.0, load_depth(px, py + 1), valid_d);

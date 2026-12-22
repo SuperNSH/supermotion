@@ -134,7 +134,6 @@ function FadeScene(props: { frame: () => number }) {
       <View style={{ position: "absolute", left: 120, top: 600, width: 1680, height: 300, flexDirection: "row", alignItems: "flex-end", gap: 6 }}>
         {bars.map((index) => (
           <View
-            key={index}
             style={{
               width: (1680 - 59 * 6) / 60,
               height: `${fadeCurve(index) * 100}%`,
@@ -157,7 +156,6 @@ function CrossfadeScene(props: { frame: () => number }) {
       <View style={{ position: "absolute", left: 120, top: 600, width: 1680, height: 300, flexDirection: "row" }}>
         {columns.map((index) => (
           <View
-            key={index}
             style={{ width: 56, height: 300, flexDirection: "row", alignItems: "flex-end", justifyContent: "center", gap: 6 }}
           >
             <View
@@ -206,7 +204,6 @@ function SpeedScene(props: { frame: () => number }) {
       <View style={{ position: "absolute", left: 120, top: 600, width: 1680, height: 240, flexDirection: "row", alignItems: "center", gap: 10 }}>
         {bars.map((index) => (
           <View
-            key={index}
             style={{
               width: (1680 - 47 * 10) / 48,
               height: `${(0.25 + 0.75 * Math.abs(Math.sin(props.frame() * 0.2 + index * 0.6))) * 100}%`,
@@ -229,7 +226,7 @@ function LoopScene(props: { frame: () => number }) {
     <AbsoluteFill>
       <Caption kicker="LOOPS · LOUDNESS" code="audio={{ loudness: -14 }}" note="One clip per pass of a loop. The whole mix is normalized to -14 LUFS." frame={props.frame} />
       {passes.map((pass) => (
-        <Lamp key={pass} x={120 + pass * ((1680 - 150) / 5)} y={640} size={150} color={WARM} lit={() => props.frame() >= pass * 10 && props.frame() < pass * 10 + 10} />
+        <Lamp x={120 + pass * ((1680 - 150) / 5)} y={640} size={150} color={WARM} lit={() => props.frame() >= pass * 10 && props.frame() < pass * 10 + 10} />
       ))}
       <Loop durationInFrames={10} times={6}>
         <Audio src="assets/tick.wav" from={0} />

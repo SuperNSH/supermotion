@@ -23,6 +23,8 @@ nsh-engine = { version = "=0.10.1" }
 nsh-gpu = { version = "=0.10.1" }
 nsh-js = { version = "=0.10.1" }
 nsh-webgpu = { version = "=0.3.0", default-features = false }
+# why: oxc must be the version nsh-bundler uses, so one parser is linked and both read the same syntax.
+oxc = { version = "=0.153.0", default-features = false, features = ["ast_visit"] }
 base64 = "0.22"
 blake3 = "1"
 flate2 = "1"
@@ -66,6 +68,8 @@ symphonia = { version = "0.5", default-features = false, features = ["mp3", "aac
 windows = "0.62"
 tempfile = "3"
 rustc-hash = "2"
+unicode-segmentation = "1.14"
+roxmltree = "0.21"
 mimalloc = { version = "0.1.52", default-features = false }
 bytemuck = "1"
 
@@ -78,3 +82,10 @@ new_without_default = "allow"
 lto = "thin"
 codegen-units = 1
 strip = "symbols"
+
+# why: full debug info gives the CLI a dSYM of about 1.5 GB; line tables keep file and line in backtraces.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false

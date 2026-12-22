@@ -1,4 +1,4 @@
-import { hashSeed, mulberry32 } from "./math";
+import { hashSeed, mulberry32, shownNumber } from "./math";
 
 export type FbmOptions = { octaves?: number; lacunarity?: number; gain?: number; seed?: number };
 
@@ -47,7 +47,7 @@ const GRADIENTS_1D = [2, -2];
 const GRADIENTS_4D: readonly (readonly number[])[] = Array.from({ length: 32 }, (_, index) => {
   const zero = index >> 3;
   const signs = [1, 2, 4].map((bit) => (index & bit ? -1 : 1));
-  const gradient = [...signs];
+  const gradient: number[] = [...signs];
   gradient.splice(zero, 0, 0);
   return gradient;
 });
@@ -212,7 +212,7 @@ export function fbm(x: number, y: number, options: FbmOptions = {}): number {
 export function wiggle(frame: number, options: WiggleOptions = {}): number {
   const freq = options.freq ?? 0.05;
   const amp = options.amp ?? 1;
-  if (!Number.isFinite(frame)) throw new Error(`wiggle: frame must be a finite number, got ${frame}`);
+  if (!Number.isFinite(frame)) throw new Error(`wiggle: frame must be a finite number, got ${shownNumber(frame)}`);
   if (!Number.isFinite(freq) || freq <= 0) throw new Error(`wiggle: freq must be finite and positive, got ${freq}`);
   if (!Number.isFinite(amp)) throw new Error(`wiggle: amp must be a finite number, got ${amp}`);
   return amp * noise1D(frame * freq + OFF_LATTICE_PHASE, requireSeed("wiggle", options.seed ?? 0));

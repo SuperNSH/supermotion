@@ -3,7 +3,10 @@ use std::{
     io::{IsTerminal, Write},
     path::{Path, PathBuf},
     process::{Command as Process, ExitCode},
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::{
+        LazyLock,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 
@@ -27,6 +30,9 @@ use nsh_media::{Backend, Codec, Container, Hardware, PixelFormat, Preset, Tune, 
 use serde_json::{Value, json};
 
 pub(crate) const INTERRUPTED: u8 = 130;
+
+static SEGMENT_CACHE: LazyLock<String> =
+    LazyLock::new(|| remote::cache_root().join(remote::SEGMENTS).to_string_lossy().into_owned());
 
 // why: println! panics on a closed terminal, and a stopping render must still reach its cleanup.
 macro_rules! say {
@@ -257,8 +263,9 @@ struct RenderArgs {
     /// Write JSON stage timings and render counts to PATH.
     #[arg(long, value_name = "PATH")]
     timings: Option<PathBuf>,
-    /// Reuse and store encoded segments across renders in DIR (defaults to .supermotion/cache/segments).
-    #[arg(long, value_name = "DIR", num_args = 0..=1, default_missing_value = ".supermotion/cache/segments")]
+    /// Reuse and store encoded segments across renders in DIR (defaults to .supermotion/cache/segments, or the
+    /// segments folder of SUPERMOTION_CACHE).
+    #[arg(long, value_name = "DIR", num_args = 0..=1, default_missing_value = SEGMENT_CACHE.as_str())]
     cache: Option<PathBuf>,
     /// Average this many sub-frames per frame, 1-64. Overrides the composition's motionBlur.
     #[arg(long, value_parser = clap::value_parser!(u32).range(1..=64))]
@@ -363,12 +370,14 @@ enum FontsCmd {
 
 #[derive(Subcommand)]
 enum CacheCmd {
-    #[command(about = "Print the content cache's media folder, its file count and its size.")]
+    #[command(
+        about = "Print the content cache's folders of downloaded media and rendered segments, with file counts and sizes."
+    )]
     Info {
         #[arg(long)]
         json: bool,
     },
-    #[command(about = "Delete every downloaded file in the content cache.")]
+    #[command(about = "Delete every downloaded file and rendered segment in the content cache.")]
     Clear {
         #[arg(long)]
         json: bool,
@@ -891,10 +900,10 @@ struct SkillArgs {
     /// A reference page to print instead of the guide: animation, text, effects, charts, …
     #[arg(conflicts_with_all = ["output", "force"])]
     area: Option<String>,
-    /// Write the guide to this file instead of printing it.
+    /// Write the guide to this file, and its pages to reference/ beside it, instead of printing it.
     #[arg(short = 'o', long = "out")]
     output: Option<PathBuf>,
-    /// Replace the file if it exists (with --out).
+    /// Replace the guide and its pages if they exist (with --out).
     #[arg(long, requires = "output")]
     force: bool,
 }
@@ -1209,6 +1218,9 @@ fn run_command(extensions: Extensions) -> ExitCode {
         Err(error) => return failed(error, json),
     }
     crate::app_log::print_to_stderr();
+    if !matches!(cli.command, Cmd::Preview(_) | Cmd::Preview3d(_) | Cmd::Mcp) {
+        crate::app_log::hold_uncaught();
+    }
     let cancel = Cancel::new();
     let interruptible =
         matches!(cli.command, Cmd::Render(_) | Cmd::Still(_) | Cmd::Frames(_) | Cmd::Preview(_) | Cmd::Batch(_));
@@ -1223,10 +1235,12 @@ fn run_command(extensions: Extensions) -> ExitCode {
         },
         command => dispatch(command, &cancel, &extensions),
     };
-    match result {
+    let status = match result {
         Ok(status) => status,
         Err(error) => failed(error, json),
-    }
+    };
+    crate::app_log::print_unreported();
+    status
 }
 
 fn command_json(command: &Cmd) -> bool {
@@ -1500,6 +1514,7 @@ pub(crate) fn default_codec(output: &Path) -> Codec {
         Ok(Container::Gif) => Codec::Gif,
         Ok(Container::WebP) => Codec::WebpAnim,
         Ok(Container::APng) => Codec::Apng,
+        Ok(Container::WebM) => Codec::Vp9,
         _ => Codec::H264,
     }
 }
@@ -1937,7 +1952,8 @@ fn print_check(report: &review::CheckReport) {
     for finding in &report.findings {
         let when = finding.frames.map_or_else(String::new, |range| span_label(range.start, range.end));
         let node = finding.node.as_ref().map_or_else(String::new, |name| format!("{name:?}: "));
-        out!("  {:<7} {:<11} {:<13} {node}{}", finding.severity.as_str(), finding.code, when, finding.message);
+        let label = finding.location.as_ref().map_or(node, |at| format!("{at}: "));
+        out!("  {:<7} {:<11} {:<13} {label}{}", finding.severity.as_str(), finding.code, when, finding.message);
         if let Some(fix) = &finding.fix {
             out!("  {:<33} fix: {fix}", "");
         }
@@ -1973,6 +1989,9 @@ pub(crate) fn check_json(report: &review::CheckReport, fail_on_warning: bool) ->
             });
             if let Some(fix) = &finding.fix {
                 entry["fix"] = json!(fix);
+            }
+            if let Some(location) = &finding.location {
+                entry["location"] = json!(location);
             }
             entry
         })
@@ -2539,44 +2558,56 @@ fn run_cache(command: CacheCmd) -> Result<(), Error> {
     let cache = remote::cache_root();
     match command {
         CacheCmd::Info { json } => {
-            let info = remote::cache_info(&cache)?;
+            let media = remote::cache_info(&cache)?;
+            let segments = remote::segment_cache_info(&cache)?;
             if json {
-                report::emit(&cache_info_json(&info));
+                report::emit(&cache_info_json(&media, &segments));
                 return Ok(());
             }
-            out!("{}", info.directory.display());
-            out!("{} files, {} bytes", info.files, info.bytes);
+            for info in [media, segments] {
+                out!("{}", info.directory.display());
+                out!("{} files, {} bytes", info.files, info.bytes);
+            }
             Ok(())
         }
         CacheCmd::Clear { json } => {
             let removed = remote::clear_cache(&cache)?;
+            let removed_segments = remote::clear_segment_cache(&cache)?;
             let media_dir = cache.join("media");
+            let segment_dir = cache.join(remote::SEGMENTS);
             if json {
-                report::emit(&cache_clear_json(&media_dir, removed));
+                report::emit(&cache_clear_json((&media_dir, removed), (&segment_dir, removed_segments)));
                 return Ok(());
             }
             out!("removed {removed} files from {}", media_dir.display());
+            out!("removed {removed_segments} files from {}", segment_dir.display());
             Ok(())
         }
     }
 }
 
-fn cache_info_json(info: &remote::CacheInfo) -> Value {
+fn cache_info_json(info: &remote::CacheInfo, segments: &remote::CacheInfo) -> Value {
     json!({
         "type": "result",
         "command": "cache info",
         "directory": info.directory.display().to_string(),
         "files": info.files,
         "bytes": info.bytes,
+        "segments": {
+            "directory": segments.directory.display().to_string(),
+            "files": segments.files,
+            "bytes": segments.bytes,
+        },
     })
 }
 
-fn cache_clear_json(directory: &Path, removed: u64) -> Value {
+fn cache_clear_json((directory, removed): (&Path, u64), segments: (&Path, u64)) -> Value {
     json!({
         "type": "result",
         "command": "cache clear",
         "directory": directory.display().to_string(),
         "removed": removed,
+        "segments": { "directory": segments.0.display().to_string(), "removed": segments.1 },
     })
 }
 
@@ -2763,8 +2794,9 @@ fn preview_output() -> PathBuf {
 fn run_skill(args: SkillArgs) -> Result<(), Error> {
     match args.output {
         Some(path) => {
-            skill::write(&path, args.force)?;
-            out!("wrote {}", path.display());
+            for written in skill::write(&path, args.force)? {
+                out!("wrote {}", written.display());
+            }
         }
         None => {
             let page = args.area.as_deref().map_or(Ok(skill::GUIDE), skill::reference)?;

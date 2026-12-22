@@ -1,3 +1,5 @@
+import { shownNumber } from "./math";
+
 export type PathPoint = { readonly x: number; readonly y: number };
 
 export type PathCurve = readonly [number, number, number, number, number, number];
@@ -38,7 +40,7 @@ export type SvgViewBox = { readonly x: number; readonly y: number; readonly widt
 
 export type SvgPaths = { readonly viewBox: SvgViewBox; readonly shapes: readonly SvgShape[] };
 
-export type SvgScan = { readonly paths: SvgPaths } | { readonly unsupported: string };
+export type SvgScan = { readonly paths: SvgPaths; readonly animated: boolean } | { readonly unsupported: string };
 
 type MutableSubpath = { x: number; y: number; curves: PathCurve[]; closed: boolean };
 
@@ -102,6 +104,9 @@ const ATTRIBUTE = /([A-Za-z_][\w:.-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
 const ENTITY = /&(?:(amp|lt|gt|quot|apos)|#(\d+)|#x([0-9a-fA-F]+));/g;
 const ENTITIES: Readonly<Record<string, string>> = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'" };
 const TRANSFORM_ITEM = /([A-Za-z]+)\s*\(([^()]*)\)/g;
+const ANIMATION_ELEMENTS = new Set(["animate", "animateTransform", "animateMotion", "animateColor", "set", "discard"]);
+const KEYFRAMES = /@(?:-webkit-)?keyframes/;
+const XML_COMMENT = /<!--[^]*?-->/g;
 const INERT_ELEMENTS = new Set(["defs", "title", "desc", "metadata"]);
 const UNSUPPORTED_PROPERTIES = [
   "opacity",
@@ -314,7 +319,7 @@ function readCommands(text: string): PathData {
     const ox = relative ? x : 0;
     const oy = relative ? y : 0;
     const previousCubic = cubicControl;
-    const previousQuad = quadControl;
+    const previousQuad: PathPoint | null = quadControl;
     let nextCubic: PathPoint | null = null;
     let nextQuad: PathPoint | null = null;
     switch (upper) {
@@ -361,8 +366,8 @@ function readCommands(text: string): PathData {
         break;
       }
       case "T": {
-        const qx = previousQuad === null ? x : 2 * x - previousQuad.x;
-        const qy = previousQuad === null ? y : 2 * y - previousQuad.y;
+        const qx: number = previousQuad === null ? x : 2 * x - previousQuad.x;
+        const qy: number = previousQuad === null ? y : 2 * y - previousQuad.y;
         quadTo(qx, qy, ox + args[0], oy + args[1]);
         nextQuad = { x: qx, y: qy };
         break;
@@ -913,7 +918,8 @@ export function scanSvg(source: string): SvgScan {
   if (hit !== undefined) return hit;
   let scan: SvgScan;
   try {
-    scan = { paths: readSvg(source) };
+    const root = readXml(source);
+    scan = { paths: readSvg(root), animated: hasAnimation(root) || KEYFRAMES.test(source.replace(XML_COMMENT, "")) };
   } catch (error) {
     if (!(error instanceof SvgUnsupported)) throw error;
     scan = { unsupported: error.message };
@@ -921,8 +927,11 @@ export function scanSvg(source: string): SvgScan {
   return remember(scanCache, source, scan);
 }
 
-function readSvg(source: string): SvgPaths {
-  const root = readXml(source);
+function hasAnimation(node: XmlNode): boolean {
+  return ANIMATION_ELEMENTS.has(node.name) || node.children.some(hasAnimation);
+}
+
+function readSvg(root: XmlNode): SvgPaths {
   if (root.name !== "svg") throw new SvgUnsupported(`svgPaths: the root element <${root.name}> is not supported; use <svg>`);
   if (root.attributes.has("transform")) throw new SvgUnsupported("svgPaths: transform on the root <svg> is not supported");
   const shapes: SvgShape[] = [];
@@ -1183,7 +1192,7 @@ function readXml(source: string): XmlNode {
   const stack: XmlNode[] = [];
   let root: XmlNode | null = null;
   let at = 0;
-  const malformed = (): never => {
+  const malformed: () => never = () => {
     throw new Error(`svgPaths: malformed SVG at offset ${at}`);
   };
   const skipTo = (terminator: string, from: number): number => {
@@ -1314,7 +1323,7 @@ function morphBetween(from: PathData, to: PathData): (progress: number) => PathD
 }
 
 export function interpolatePaths(input: number, inputRange: readonly number[], paths: readonly PathInput[]): PathData {
-  if (!Number.isFinite(input)) throw new Error(`interpolatePaths: input must be a finite number, got ${input}`);
+  if (!Number.isFinite(input)) throw new Error(`interpolatePaths: input must be a finite number, got ${shownNumber(input)}`);
   if (inputRange.length < 2 || inputRange.length !== paths.length) {
     throw new Error("interpolatePaths: inputRange and paths need the same length, at least two");
   }

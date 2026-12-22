@@ -3,7 +3,7 @@ use std::f32::consts::TAU;
 use std::sync::Arc;
 
 use base64::Engine as _;
-use glam::{Mat4, Vec2, Vec3, Vec4};
+use glam::{EulerRot, Mat4, Quat, Vec2, Vec3, Vec4};
 use serde_json::{Map, Value};
 
 use crate::cache::MeshKey;
@@ -14,17 +14,33 @@ use crate::geometry;
 use crate::gltf_model::{self, ClipSelector};
 use crate::lut::Lut3D;
 use crate::scene::{
-    Blending, Bloom, Camera, Dof, Environment, Fog, Instance, Light, LightKind, MAX_IOR, MAX_SHADER_UNIFORMS, MIN_IOR,
-    Material, Mesh, MotionBlur, Object, PostFx, Scene, ShaderMaterial, ShaderUniformKind, Ssao, Texture, ToneMapping,
-    check_clip_plane, check_points, check_reflector, check_sprite, check_transform, rect_area_basis, srgb_color,
+    AlphaMode, Blending, Bloom, Camera, Dof, Environment, Fog, Instance, Light, LightKind, MAX_IOR,
+    MAX_SHADER_UNIFORMS, MIN_IOR, Material, Mesh, MotionBlur, Object, PostFx, Scene, ShaderMaterial, ShaderUniformKind,
+    Ssao, Texture, TextureFilter, TextureWrap, ToneMapping, check_clip_plane, check_contact_shadows, check_points,
+    check_reflector, check_sprite, check_transform, rect_area_basis, srgb_color,
 };
 use crate::text3d::{self, FontBook, Text3DOptions, TextAlign};
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct ModelPart {
     pub mesh: Arc<Mesh>,
     pub material: Material,
     pub matrix: Mat4,
+    pub names: PartNames,
+}
+
+/// The names a model gives a part, which `materialOverrides` and `nodeOverrides` match.
+#[derive(Clone, Debug, Default)]
+pub struct PartNames {
+    pub material: Option<Arc<str>>,
+    pub mesh: Option<Arc<str>>,
+    pub node: Option<Arc<str>>,
+}
+
+impl PartNames {
+    fn by_kind(&self) -> [(&'static str, Option<&str>); 3] {
+        [("materials", self.material.as_deref()), ("meshes", self.mesh.as_deref()), ("nodes", self.node.as_deref())]
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -35,14 +51,25 @@ pub enum SvgEmbed {
 
 pub trait Assets {
     fn model(&mut self, src: &str) -> Result<Arc<Vec<ModelPart>>>;
+    /// The parts of `src` posed by a clip and by `nodes`, as [`crate::ModelAsset::pose`] does. This default has no
+    /// node hierarchy: it ignores the clip and takes part indexes only.
     fn animated_model(
         &mut self,
         src: &str,
         _clip: Option<ClipSelector<'_>>,
         _time: f32,
         _looping: bool,
+        nodes: &[(String, Mat4)],
     ) -> Result<Vec<ModelPart>> {
-        Ok((*self.model(src)?).clone())
+        let mut parts = (*self.model(src)?).clone();
+        for (key, transform) in nodes {
+            let count = parts.len();
+            let part = key.parse::<usize>().ok().and_then(|index| parts.get_mut(index)).ok_or_else(|| {
+                gltf_model::unknown_name(&format!("model nodeOverrides: the model has no node \"{key}\""), &[], count)
+            })?;
+            part.matrix *= *transform;
+        }
+        Ok(parts)
     }
     fn texture(&mut self, src: &str) -> Result<Arc<Texture>>;
     fn env_map(&mut self, src: &str) -> Result<Arc<EnvMap>> {
@@ -150,7 +177,10 @@ fn drawables(value: &Value, index: usize, assets: &mut dyn Assets, out: &mut Vec
         Some("points") => "Points3D",
         Some("sprite") => "Sprite3D",
         Some("reflector") => "Reflector3D",
+        Some("contactShadows") => "ContactShadows3D",
         Some("edges") => "Edges3D",
+        Some("line") => "Line3D",
+        Some("lineSegments") => "LineSegments3D",
         _ => "Mesh",
     });
     let fail = |error: Error| Error::new(format!("{component}: {}", error.message()));
@@ -164,7 +194,12 @@ fn drawables(value: &Value, index: usize, assets: &mut dyn Assets, out: &mut Vec
                 material.cast_shadow &= cast;
                 material.receive_shadow &= receive;
             }
-            Object::Line { .. } | Object::Points { .. } | Object::Sprite { .. } | Object::Reflector { .. } => {}
+            Object::Line { .. }
+            | Object::LineSegments { .. }
+            | Object::Points { .. }
+            | Object::Sprite { .. }
+            | Object::Reflector { .. }
+            | Object::ContactShadows { .. } => {}
         }
     }
     Ok(())
@@ -343,36 +378,45 @@ fn shapes(
                     }
                 },
             };
-            let animated = match fields.get("animationTime").filter(|v| !v.is_null()) {
+            let node_overrides = parse_node_overrides(fields.get("nodeOverrides")).map_err(fail)?;
+            let posed = match fields.get("animationTime").filter(|v| !v.is_null()) {
                 None => {
                     if animation.is_some() {
                         return Err(fail(Error::new("model animation needs animationTime")));
                     }
-                    None
+                    if node_overrides.is_empty() {
+                        assets.model(src).map_err(fail)?
+                    } else {
+                        Arc::new(assets.animated_model(src, None, 0.0, false, &node_overrides).map_err(fail)?)
+                    }
                 }
                 Some(value) => {
                     let time = number(Some(value), "model animationTime").map_err(fail)?;
                     let looping = flag(fields.get("animationLoop"), "model animationLoop", true).map_err(fail)?;
-                    Some(assets.animated_model(src, animation, time, looping).map_err(fail)?)
+                    Arc::new(assets.animated_model(src, animation, time, looping, &node_overrides).map_err(fail)?)
                 }
             };
             let override_material = match fields.get("material") {
                 None | Some(Value::Null) => None,
                 Some(_) => Some(material(fields.get("material"), assets).map_err(fail)?),
             };
-            let mut add = |parts: &[ModelPart]| {
-                out.reserve(parts.len());
-                for part in parts {
-                    out.push(Object::Mesh {
-                        mesh: part.mesh.clone(),
-                        matrix: matrix * part.matrix,
-                        material: override_material.clone().unwrap_or_else(|| part.material.clone()),
-                    });
-                }
+            let mut materials: Vec<Material> =
+                posed.iter().map(|part| override_material.clone().unwrap_or_else(|| part.material.clone())).collect();
+            apply_material_overrides(fields.get("materialOverrides"), &posed, &mut materials, assets).map_err(fail)?;
+            let instances = match fields.get("instances").filter(|v| !v.is_null()) {
+                Some(value) => Some(parse_instances(value).map_err(fail)?),
+                None => None,
             };
-            match &animated {
-                Some(parts) => add(parts),
-                None => add(&assets.model(src).map_err(fail)?),
+            out.reserve(posed.len());
+            for (part, material) in posed.iter().zip(materials) {
+                let (mesh, matrix) = (part.mesh.clone(), matrix * part.matrix);
+                match &instances {
+                    None => out.push(Object::Mesh { mesh, matrix, material }),
+                    Some(list) if list.is_empty() => {}
+                    Some(list) => {
+                        out.push(Object::InstancedMesh { mesh, matrix, material, instances: list.clone() });
+                    }
+                }
             }
             Ok(())
         }
@@ -425,6 +469,26 @@ fn shapes(
             let width = positive(fields.get("width"), "line width").map_err(fail)?;
             let color = color4(fields.get("color"), "line color").map_err(fail)?;
             out.push(Object::Line { points, width, color, matrix });
+            Ok(())
+        }
+        "lineSegments" => {
+            let segments = line_segments(fields.get("segments"), "lineSegments segments").map_err(fail)?;
+            let width = match fields.get("width").filter(|v| !v.is_null()) {
+                Some(v) => positive(Some(v), "lineSegments width").map_err(fail)?,
+                None => 0.02,
+            };
+            let base_color = match fields.get("color").filter(|v| !v.is_null()) {
+                Some(v) => color4(Some(v), "lineSegments color").map_err(fail)?,
+                None => Vec4::ONE,
+            };
+            let opacity = match fields.get("opacity").filter(|v| !v.is_null()) {
+                Some(v) => unit(Some(v), "lineSegments opacity").map_err(fail)?,
+                None => 1.0,
+            };
+            let color = Vec4::new(base_color.x, base_color.y, base_color.z, base_color.w * opacity);
+            if !segments.is_empty() {
+                out.push(Object::LineSegments { segments, width, color, matrix });
+            }
             Ok(())
         }
         "points" => {
@@ -520,6 +584,21 @@ fn shapes(
             out.push(Object::Reflector { width, depth, matrix, color, reflectivity, fresnel, roughness });
             Ok(())
         }
+        "contactShadows" => {
+            let or = |key: &str, default: f32| match fields.get(key).filter(|v| !v.is_null()) {
+                Some(value) => number(Some(value), key).map_err(fail),
+                None => Ok(default),
+            };
+            let (width, depth) = (or("width", 4.0)?, or("depth", 4.0)?);
+            let (height, blur, opacity) = (or("height", 2.0)?, or("blur", 0.4)?, or("opacity", 0.4)?);
+            let color = match fields.get("color").filter(|v| !v.is_null()) {
+                Some(value) => color3(Some(value), "color").map_err(fail)?,
+                None => Vec3::ZERO,
+            };
+            check_contact_shadows(width, depth, height, blur, opacity, color, &matrix)?;
+            out.push(Object::ContactShadows { width, depth, matrix, height, blur, opacity, color });
+            Ok(())
+        }
         "edges" => {
             let geometry_name = match fields.get("geometry").filter(|v| !v.is_null()) {
                 Some(v) => Some(text(Some(v), "edges geometry").map_err(fail)?),
@@ -583,9 +662,8 @@ fn shapes(
                     }
                 }
             }
-            out.reserve(segments.len());
-            for [a, b] in segments {
-                out.push(Object::Line { points: vec![a, b], width, color, matrix });
+            if !segments.is_empty() {
+                out.push(Object::LineSegments { segments, width, color, matrix });
             }
             Ok(())
         }
@@ -799,8 +877,20 @@ fn light(value: &Value) -> Result<Light> {
         Some(v) => positive_or_zero(Some(v), "light shadowRadius")?,
         None => 0.0,
     };
+    let shadow_bias = match fields.get("shadowBias").filter(|v| !v.is_null()) {
+        Some(v) => Some(positive_or_zero(Some(v), "light shadowBias")?),
+        None => None,
+    };
     let shadow_bounds = match fields.get("shadowBounds").filter(|v| !v.is_null()) {
         Some(v) => Some(positive(Some(v), "light shadowBounds")?),
+        None => None,
+    };
+    let penumbra = match fields.get("penumbra").filter(|v| !v.is_null()) {
+        Some(v) => Some(unit(Some(v), "light penumbra")?),
+        None => None,
+    };
+    let distance = match fields.get("distance").filter(|v| !v.is_null()) {
+        Some(v) => Some(positive(Some(v), "light distance")?),
         None => None,
     };
     let cast_shadow = flag(fields.get("castShadow"), "castShadow", true)?;
@@ -814,7 +904,10 @@ fn light(value: &Value) -> Result<Light> {
         shadow_softness,
         shadow_strength,
         shadow_radius,
+        shadow_bias,
         shadow_bounds,
+        penumbra,
+        distance,
         cast_shadow,
     };
     if matches!(parsed.kind, LightKind::RectArea { .. }) {
@@ -826,29 +919,46 @@ fn light(value: &Value) -> Result<Light> {
 }
 
 fn material(value: Option<&Value>, assets: &mut dyn Assets) -> Result<Material> {
-    let mut material = Material::default();
+    material_over(Material::default(), value, assets)
+}
+
+/// `base` with the fields that `value` sets.
+fn material_over(base: Material, value: Option<&Value>, assets: &mut dyn Assets) -> Result<Material> {
+    let mut material = base;
     let Some(value) = value.filter(|value| !value.is_null()) else {
         return Ok(material);
     };
     let fields = object(value, "material")?;
-    let base = match fields.get("color") {
-        None | Some(Value::Null) => Vec4::ONE,
-        Some(_) => color4(fields.get("color"), "material color")?,
+    let color = match fields.get("color") {
+        None | Some(Value::Null) => None,
+        Some(_) => Some(color4(fields.get("color"), "material color")?),
     };
     let opacity = match fields.get("opacity") {
-        None | Some(Value::Null) => 1.0,
-        Some(_) => unit(fields.get("opacity"), "material opacity")?,
+        None | Some(Value::Null) => None,
+        Some(_) => Some(unit(fields.get("opacity"), "material opacity")?),
     };
-    material.color = Vec4::new(base.x, base.y, base.z, base.w * opacity);
-    material.metalness = unit_or(fields.get("metalness"), "material metalness", 0.0)?;
-    material.roughness = unit_or(fields.get("roughness"), "material roughness", 0.5)?.max(0.04);
+    if color.is_some() || opacity.is_some() {
+        // why: an opaque material ignores its own alpha, so it must not surface through an override
+        let opaque = material.alpha_mode == AlphaMode::Opaque;
+        let base_opacity = if opaque { 1.0 } else { material.color.w };
+        let color = color.unwrap_or(material.color.truncate().extend(1.0));
+        material.color = color.truncate().extend(color.w * opacity.unwrap_or(base_opacity));
+        if opaque && material.color.w < 1.0 {
+            material.alpha_mode = AlphaMode::Blend;
+        }
+    }
+    material.metalness = unit_or(fields.get("metalness"), "material metalness", material.metalness)?;
+    material.roughness = unit_or(fields.get("roughness"), "material roughness", material.roughness)?.max(0.04);
     let has_explicit_emissive = fields.get("emissive").is_some_and(|v| !v.is_null());
-    material.emissive =
-        if has_explicit_emissive { color3(fields.get("emissive"), "material emissive")? } else { Vec3::ZERO };
+    if has_explicit_emissive {
+        material.emissive = color3(fields.get("emissive"), "material emissive")?;
+    }
     if let Some(value) = fields.get("shadowCatcher").filter(|value| !value.is_null()) {
         material.shadow_catcher = Some(unit(Some(value), "material shadowCatcher")?);
     }
-    material.clip_plane = clip_plane(fields.get("clipPlane"))?;
+    if let Some(plane) = clip_plane(fields.get("clipPlane"))? {
+        material.clip_plane = Some(plane);
+    }
     if let Some(value) = fields.get("clearcoat").filter(|value| !value.is_null()) {
         material.clearcoat = unit(Some(value), "material clearcoat")?;
     }
@@ -875,7 +985,7 @@ fn material(value: Option<&Value>, assets: &mut dyn Assets) -> Result<Material> 
         }
         material.toon_steps = steps as u32;
     }
-    material.transmission = unit_or(fields.get("transmission"), "material transmission", 0.0)?;
+    material.transmission = unit_or(fields.get("transmission"), "material transmission", material.transmission)?;
     if let Some(value) = fields.get("ior").filter(|value| !value.is_null()) {
         material.ior = ior(Some(value))?;
     }
@@ -903,33 +1013,76 @@ fn material(value: Option<&Value>, assets: &mut dyn Assets) -> Result<Material> 
     if let Some(value) = fields.get("iridescenceThickness").filter(|value| !value.is_null()) {
         material.iridescence_thickness = ranged(Some(value), "material iridescenceThickness", 0.0, 1200.0)?;
     }
-    material.wireframe = flag(fields.get("wireframe"), "material wireframe", false)?;
-    material.flat_shading = flag(fields.get("flatShading"), "material flatShading", false)?;
-    material.double_sided = flag(fields.get("doubleSided"), "material doubleSided", false)?;
-    material.unlit = flag(fields.get("unlit"), "material unlit", false)?;
-    material.blending = match fields.get("blending").and_then(Value::as_str).unwrap_or("normal") {
-        "normal" => Blending::Normal,
-        "additive" => Blending::Additive,
-        other => return Err(Error::new(format!("material blending must be normal or additive, not \"{other}\""))),
+    material.wireframe = flag(fields.get("wireframe"), "material wireframe", material.wireframe)?;
+    material.flat_shading = flag(fields.get("flatShading"), "material flatShading", material.flat_shading)?;
+    material.double_sided = flag(fields.get("doubleSided"), "material doubleSided", material.double_sided)?;
+    material.unlit = flag(fields.get("unlit"), "material unlit", material.unlit)?;
+    material.blending = match fields.get("blending").and_then(Value::as_str) {
+        None => material.blending,
+        Some("normal") => Blending::Normal,
+        Some("additive") => Blending::Additive,
+        Some(other) => {
+            return Err(Error::new(format!("material blending must be normal or additive, not \"{other}\"")));
+        }
     };
-    material.texture = texture_field(fields.get("map"), "material map", false, assets)?;
-    material.emissive_map = texture_field(fields.get("emissiveMap"), "material emissiveMap", false, assets)?;
-    if material.emissive_map.is_some() && !has_explicit_emissive {
+    let alpha_cutoff = match fields.get("alphaCutoff").filter(|v| !v.is_null()) {
+        Some(v) => Some(unit(Some(v), "material alphaCutoff")?),
+        None => None,
+    };
+    let base_cutoff = match material.alpha_mode {
+        AlphaMode::Mask { cutoff } => cutoff,
+        AlphaMode::Auto | AlphaMode::Opaque | AlphaMode::Blend => 0.5,
+    };
+    let cutoff = alpha_cutoff.unwrap_or(base_cutoff);
+    material.alpha_mode = match fields.get("alphaMode").filter(|v| !v.is_null()) {
+        None if matches!(material.alpha_mode, AlphaMode::Mask { .. }) => AlphaMode::Mask { cutoff },
+        None => material.alpha_mode,
+        Some(v) => match text(Some(v), "material alphaMode")? {
+            "auto" => AlphaMode::Auto,
+            "opaque" => AlphaMode::Opaque,
+            "mask" => AlphaMode::Mask { cutoff },
+            "blend" => AlphaMode::Blend,
+            other => {
+                return Err(Error::new(format!(
+                    "material alphaMode must be auto, opaque, mask or blend, not \"{other}\""
+                )));
+            }
+        },
+    };
+    replace_map(&mut material.texture, texture_field(fields.get("map"), "material map", false, assets)?);
+    let emissive_map = texture_field(fields.get("emissiveMap"), "material emissiveMap", false, assets)?;
+    if emissive_map.is_some() && !has_explicit_emissive && material.emissive == Vec3::ZERO {
         material.emissive = Vec3::ONE;
     }
+    replace_map(&mut material.emissive_map, emissive_map);
     if let Some(value) = fields.get("emissiveIntensity").filter(|value| !value.is_null()) {
         material.emissive *= positive_or_zero(Some(value), "material emissiveIntensity")?;
     }
-    material.normal_map = texture_field(fields.get("normalMap"), "material normalMap", true, assets)?;
+    replace_map(&mut material.normal_map, texture_field(fields.get("normalMap"), "material normalMap", true, assets)?);
     if let Some(mr) = texture_field(fields.get("metalRoughMap"), "material metalRoughMap", true, assets)? {
-        material.roughness_map = Some(mr);
+        replace_map(&mut material.roughness_map, Some(mr));
         material.metalness_from_roughness = true;
-    } else {
-        material.roughness_map = texture_field(fields.get("roughnessMap"), "material roughnessMap", true, assets)?;
+    } else if let Some(map) = texture_field(fields.get("roughnessMap"), "material roughnessMap", true, assets)? {
+        replace_map(&mut material.roughness_map, Some(map));
+        material.metalness_from_roughness = false;
     }
-    material.ao_map = texture_field(fields.get("aoMap"), "material aoMap", true, assets)?;
-    material.shader = shader_field(fields.get("shader"))?;
+    replace_map(&mut material.ao_map, texture_field(fields.get("aoMap"), "material aoMap", true, assets)?);
+    if let Some(shader) = shader_field(fields.get("shader"))? {
+        material.shader = Some(shader);
+    }
     Ok(material)
+}
+
+/// Puts `map` in place of a model's own map, read through the same UV set.
+fn replace_map(slot: &mut Option<Arc<Texture>>, map: Option<Arc<Texture>>) {
+    let Some(mut map) = map else {
+        return;
+    };
+    let uv_set = slot.as_ref().map_or(0, |old| old.uv_set);
+    if map.uv_set != uv_set {
+        Arc::make_mut(&mut map).uv_set = uv_set;
+    }
+    *slot = Some(map);
 }
 
 fn shader_field(value: Option<&Value>) -> Result<Option<ShaderMaterial>> {
@@ -939,6 +1092,13 @@ fn shader_field(value: Option<&Value>) -> Result<Option<ShaderMaterial>> {
     let fields = object(value, "material shader")?;
     let wgsl = text(fields.get("wgsl"), "material shader wgsl")?;
     let mut shader = ShaderMaterial::new(wgsl);
+    if let Some(value) = fields.get("vertexWgsl").or_else(|| fields.get("vertex")).filter(|v| !v.is_null()) {
+        let vertex_wgsl = text(Some(value), "material shader vertexWgsl")?;
+        if vertex_wgsl.trim().is_empty() {
+            return Err(Error::new("material shader vertexWgsl must not be empty"));
+        }
+        shader.vertex_wgsl = Some(Arc::from(vertex_wgsl));
+    }
     shader.time = match fields.get("time").filter(|v| !v.is_null()) {
         Some(v) => number(Some(v), "material shader time")?,
         None => 0.0,
@@ -1016,8 +1176,8 @@ fn texture_field(
     let Some(value) = value.filter(|v| !v.is_null()) else {
         return Ok(None);
     };
-    let (base, repeat, offset, rotation) = match value {
-        Value::String(src) => (load_texture_src(src, linear, assets)?, Vec2::ONE, Vec2::ZERO, 0.0),
+    let (base, repeat, offset, rotation, wrap, filter) = match value {
+        Value::String(src) => (load_texture_src(src, linear, assets)?, Vec2::ONE, Vec2::ZERO, 0.0, None, None),
         Value::Object(fields) => {
             let repeat = match fields.get("repeat").filter(|v| !v.is_null()) {
                 Some(v) => vec2_pair(Some(v), &format!("{what} repeat"))?,
@@ -1030,6 +1190,29 @@ fn texture_field(
             let rotation = match fields.get("rotation").filter(|v| !v.is_null()) {
                 Some(v) => number(Some(v), &format!("{what} rotation"))?,
                 None => 0.0,
+            };
+            let wrap = match fields.get("wrap").filter(|v| !v.is_null()) {
+                None => None,
+                Some(v) => match text(Some(v), &format!("{what} wrap"))? {
+                    "repeat" => Some(TextureWrap::Repeat),
+                    "clamp" => Some(TextureWrap::ClampToEdge),
+                    "mirror" => Some(TextureWrap::MirroredRepeat),
+                    other => {
+                        return Err(Error::new(format!(
+                            "{what} wrap must be repeat, clamp or mirror, not \"{other}\""
+                        )));
+                    }
+                },
+            };
+            let filter = match fields.get("filter").filter(|v| !v.is_null()) {
+                None => None,
+                Some(v) => match text(Some(v), &format!("{what} filter"))? {
+                    "linear" => Some(TextureFilter::Linear),
+                    "nearest" => Some(TextureFilter::Nearest),
+                    other => {
+                        return Err(Error::new(format!("{what} filter must be linear or nearest, not \"{other}\"")));
+                    }
+                },
             };
             let tex = if let Some(src) = fields.get("src").and_then(Value::as_str) {
                 load_texture_src(src, linear, assets)?
@@ -1051,7 +1234,7 @@ fn texture_field(
             } else {
                 return Err(Error::new(format!("{what} object must have src, svg, or scene")));
             };
-            (tex, repeat, offset, rotation)
+            (tex, repeat, offset, rotation, wrap, filter)
         }
         _ => return Err(Error::new(format!("{what} must be a string or texture spec object"))),
     };
@@ -1059,10 +1242,19 @@ fn texture_field(
     let needs_repeat = repeat != base.repeat;
     let needs_offset = offset != base.offset;
     let needs_rotation = rotation != base.rotation;
-    let final_tex = if needs_linear || needs_repeat || needs_offset || needs_rotation {
+    let needs_wrap = wrap.is_some_and(|w| base.wrap_u != w || base.wrap_v != w);
+    let needs_filter = filter.is_some_and(|f| base.filter != f);
+    let final_tex = if needs_linear || needs_repeat || needs_offset || needs_rotation || needs_wrap || needs_filter {
         let mut t = if needs_linear { base.as_linear_data() } else { (*base).clone() };
         if needs_repeat {
             t = t.with_repeat(repeat);
+        }
+        // Apply explicit sampler overrides after with_repeat so repeat != ONE cannot clobber wrap.
+        if wrap.is_some() || filter.is_some() {
+            let wrap_u = wrap.unwrap_or(t.wrap_u);
+            let wrap_v = wrap.unwrap_or(t.wrap_v);
+            let tex_filter = filter.unwrap_or(t.filter);
+            t = t.with_sampler(wrap_u, wrap_v, tex_filter);
         }
         if needs_offset {
             t = t.with_offset(offset);
@@ -1177,7 +1369,7 @@ fn parse_custom_mesh(fields: &Map<String, Value>) -> Result<Mesh> {
         Some(v) => rgba_list(v, "custom colors")?,
         None => Vec::new(),
     };
-    let mesh = Mesh { positions, normals, uvs, colors, indices };
+    let mesh = Mesh { positions, normals, uvs, colors, indices, ..Mesh::default() };
     mesh.check()?;
     Ok(mesh)
 }
@@ -1267,7 +1459,11 @@ fn text_options(fields: &Map<String, Value>, assets: &mut dyn Assets) -> Result<
         let bytes = if encoded.starts_with("data:") {
             gltf_model::decode_data_uri(encoded)?
         } else {
-            let compact: String = encoded.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+            let compact: std::borrow::Cow<'_, str> = if encoded.bytes().any(|b| b.is_ascii_whitespace()) {
+                std::borrow::Cow::Owned(encoded.chars().filter(|c| !c.is_ascii_whitespace()).collect())
+            } else {
+                std::borrow::Cow::Borrowed(encoded)
+            };
             base64::engine::general_purpose::STANDARD
                 .decode(compact.as_bytes())
                 .map_err(|error| Error::new(format!("text fontData has invalid base64: {error}")))?
@@ -1495,6 +1691,12 @@ fn post(value: Option<&Value>, assets: &mut dyn Assets) -> Result<Option<PostFx>
     if let Some(value) = fields.get("lutIntensity").filter(|value| !value.is_null()) {
         post.lut_intensity = unit(Some(value), "post lutIntensity")?;
     }
+    if let Some(value) = fields.get("halation").filter(|value| !value.is_null()) {
+        post.halation = unit(Some(value), "post halation")?;
+    }
+    if let Some(value) = fields.get("halationThreshold").filter(|value| !value.is_null()) {
+        post.halation_threshold = unit(Some(value), "post halationThreshold")?;
+    }
     Ok(Some(post))
 }
 
@@ -1556,6 +1758,122 @@ fn points(value: Option<&Value>, what: &str) -> Result<Vec<Vec3>> {
         return Err(Error::new(format!("{what} need three numbers per point, not {}", values.len())));
     }
     Ok(values.as_chunks::<3>().0.iter().map(|chunk| Vec3::new(chunk[0], chunk[1], chunk[2])).collect())
+}
+
+fn line_segments(value: Option<&Value>, what: &str) -> Result<Vec<[Vec3; 2]>> {
+    let arr = value.and_then(Value::as_array).ok_or_else(|| Error::new(format!("{what} must be an array")))?;
+    if arr.is_empty() {
+        return Ok(Vec::new());
+    }
+    if let Some(first) = arr[0].as_array() {
+        if first.first().is_some_and(Value::is_array) {
+            arr.iter()
+                .map(|pair| {
+                    let pair =
+                        pair.as_array().ok_or_else(|| Error::new(format!("{what} entries must be [p0, p1] pairs")))?;
+                    if pair.len() != 2 {
+                        return Err(Error::new(format!("{what} entries need 2 points, not {}", pair.len())));
+                    }
+                    Ok([vec3(Some(&pair[0]), what)?, vec3(Some(&pair[1]), what)?])
+                })
+                .collect()
+        } else {
+            if !arr.len().is_multiple_of(2) {
+                return Err(Error::new(format!("{what} need two points per segment, not {}", arr.len())));
+            }
+            let pts: Vec<Vec3> = arr.iter().map(|item| vec3(Some(item), what)).collect::<Result<_>>()?;
+            Ok(pts.as_chunks::<2>().0.to_vec())
+        }
+    } else {
+        let vals = numbers(value, what)?;
+        if !vals.len().is_multiple_of(6) {
+            return Err(Error::new(format!("{what} need six numbers per segment, not {}", vals.len())));
+        }
+        Ok(vals.as_chunks::<6>().0.iter().map(|s| [Vec3::new(s[0], s[1], s[2]), Vec3::new(s[3], s[4], s[5])]).collect())
+    }
+}
+
+/// Merges each entry over the materials of the parts its key names: a material name, else a mesh name, else a node
+/// name, else a part index. Of two entries on one part, the kind named later in that list wins.
+fn apply_material_overrides(
+    value: Option<&Value>,
+    parts: &[ModelPart],
+    materials: &mut [Material],
+    assets: &mut dyn Assets,
+) -> Result<()> {
+    let Some(value) = value.filter(|v| !v.is_null()) else {
+        return Ok(());
+    };
+    const KINDS: usize = 3;
+    let named = |kind: usize, key: &str| -> Vec<usize> {
+        (0..parts.len()).filter(|&part| parts[part].names.by_kind()[kind].1 == Some(key)).collect()
+    };
+    let mut matched = Vec::new();
+    for (key, entry) in object(value, "model materialOverrides")? {
+        let index = || key.parse().ok().filter(|index| *index < parts.len()).map(|index| (KINDS, vec![index]));
+        let found = (0..KINDS).map(|kind| (kind, named(kind, key))).find(|(_, found)| !found.is_empty());
+        let Some((rank, found)) = found.or_else(index) else {
+            let lists: [(&str, Vec<&str>); KINDS] = std::array::from_fn(|kind| {
+                let names = parts.iter().map(|part| part.names.by_kind()[kind]);
+                (PartNames::default().by_kind()[kind].0, names.filter_map(|(_, name)| name).collect())
+            });
+            return Err(gltf_model::unknown_name(
+                &format!("model materialOverrides: the model has no material \"{key}\""),
+                &lists,
+                parts.len(),
+            ));
+        };
+        matched.push((rank, key, entry, found));
+    }
+    matched.sort_by_key(|(rank, ..)| *rank);
+    for (_, key, entry, found) in matched {
+        for part in found {
+            materials[part] = material_over(materials[part].clone(), Some(entry), assets)
+                .map_err(|error| Error::new(format!("model materialOverrides.{key}: {}", error.message())))?;
+        }
+    }
+    Ok(())
+}
+
+fn parse_node_overrides(value: Option<&Value>) -> Result<Vec<(String, Mat4)>> {
+    let Some(value) = value.filter(|v| !v.is_null()) else {
+        return Ok(Vec::new());
+    };
+    let map = object(value, "model nodeOverrides")?;
+    let mut out = Vec::with_capacity(map.len());
+    for (key, entry) in map {
+        let label = format!("model nodeOverrides.{key}");
+        let m = match entry {
+            Value::Array(_) => matrix(Some(entry)).map_err(|e| Error::new(format!("{label}: {}", e.message())))?,
+            Value::Object(fields) => {
+                if let Some(m_val) = fields.get("matrix").filter(|v| !v.is_null()) {
+                    matrix(Some(m_val)).map_err(|e| Error::new(format!("{label}: {}", e.message())))?
+                } else {
+                    let pos = match fields.get("position").filter(|v| !v.is_null()) {
+                        Some(v) => vec3(Some(v), &format!("{label} position"))?,
+                        None => Vec3::ZERO,
+                    };
+                    let rot = match fields.get("rotation").filter(|v| !v.is_null()) {
+                        Some(v) => vec3(Some(v), &format!("{label} rotation"))?,
+                        None => Vec3::ZERO,
+                    };
+                    let scale = match fields.get("scale").filter(|v| !v.is_null()) {
+                        Some(Value::Number(_)) => Vec3::splat(number(fields.get("scale"), &format!("{label} scale"))?),
+                        Some(v) => vec3(Some(v), &format!("{label} scale"))?,
+                        None => Vec3::ONE,
+                    };
+                    let q = Quat::from_euler(EulerRot::XYZ, rot.x, rot.y, rot.z);
+                    Mat4::from_scale_rotation_translation(scale, q, pos)
+                }
+            }
+            _ => {
+                return Err(Error::new(format!("{label} must be a transform object or 16-number matrix array")));
+            }
+        };
+        check_transform(&m).map_err(|e| Error::new(format!("{label}: {}", e.message())))?;
+        out.push((key.clone(), m));
+    }
+    Ok(out)
 }
 
 fn numbers(value: Option<&Value>, what: &str) -> Result<Vec<f32>> {
@@ -2039,6 +2357,7 @@ mod tests {
                 mesh: Arc::new(Mesh::default()),
                 material: Material::default(),
                 matrix: Mat4::IDENTITY,
+                ..ModelPart::default()
             }]))
         }
 
@@ -2048,6 +2367,7 @@ mod tests {
             clip: Option<ClipSelector<'_>>,
             time: f32,
             looping: bool,
+            _nodes: &[(String, Mat4)],
         ) -> Result<Vec<ModelPart>> {
             let clip = match clip {
                 Some(ClipSelector::Name(name)) => Some(name.to_owned()),
@@ -2059,6 +2379,7 @@ mod tests {
                 mesh: Arc::new(Mesh::default()),
                 material: Material::default(),
                 matrix: Mat4::from_translation(Vec3::new(time, 0.0, 0.0)),
+                ..ModelPart::default()
             }])
         }
 
@@ -2317,6 +2638,7 @@ mod tests {
                         mesh,
                         material: Material::default(),
                         matrix: Mat4::from_translation(Vec3::new(2.0, 0.0, 0.0)),
+                        ..ModelPart::default()
                     }]));
                 }
                 if src == "dense.glb" {
@@ -2337,6 +2659,7 @@ mod tests {
                         mesh: Arc::new(mesh),
                         material: Material::default(),
                         matrix: Mat4::IDENTITY,
+                        ..ModelPart::default()
                     }]));
                 }
                 Err(Error::new(format!("no model {src}")))
@@ -2352,24 +2675,27 @@ mod tests {
             r#"{{{SCENE_HEAD},"objects":[{{"kind":"edges","geometry":"box","args":[1,1,1],"threshold":15,"color":[1,0,0],"width":0.03,"opacity":0.5,"matrix":{IDENTITY_M}}}]}}"#
         );
         let prim_scene = parse_scene(&prim_json, &mut assets)?;
-        assert_eq!(prim_scene.objects.len(), 12);
-        for obj in &prim_scene.objects {
-            let Object::Line { points, width, color, .. } = obj else {
-                panic!("edges emits Object::Line");
-            };
-            assert_eq!(points.len(), 2);
-            assert!((*width - 0.03).abs() < 1e-6);
-            assert!((color.w - 0.5).abs() < 1e-6);
-        }
+        assert_eq!(prim_scene.objects.len(), 1);
+        let Object::LineSegments { segments, width, color, .. } = &prim_scene.objects[0] else {
+            panic!("edges emits Object::LineSegments");
+        };
+        assert_eq!(segments.len(), 12);
+        assert!((*width - 0.03).abs() < 1e-6);
+        assert!((color.w - 0.5).abs() < 1e-6);
 
         let model_json =
             format!(r#"{{{SCENE_HEAD},"objects":[{{"kind":"edges","src":"cube.glb","matrix":{IDENTITY_M}}}]}}"#);
         let model_scene = parse_scene(&model_json, &mut assets)?;
-        assert_eq!(model_scene.objects.len(), 12);
-        let Object::Line { points, .. } = &model_scene.objects[0] else {
-            panic!("model edges emit Object::Line");
+        assert_eq!(model_scene.objects.len(), 1);
+        let Object::LineSegments { segments, .. } = &model_scene.objects[0] else {
+            panic!("model edges emit Object::LineSegments");
         };
-        assert!(points[0].x >= 1.4 && points[1].x >= 1.4, "part.matrix translates model edges: {points:?}");
+        assert_eq!(segments.len(), 12);
+        assert!(
+            segments[0][0].x >= 1.4 && segments[0][1].x >= 1.4,
+            "part.matrix translates model edges: {:?}",
+            segments[0]
+        );
 
         for (bad_obj, label) in [
             (r#"{"kind":"edges"}"#, "missing both"),
@@ -2438,6 +2764,291 @@ mod tests {
             let err = parse_scene(&bad, &mut assets).expect_err(bad_post).to_string();
             assert!(err.contains("post") && err.contains("lut"), "{bad_post}: {err}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn json_parses_instanced_gltf_models() -> Result<()> {
+        struct TwoPartAssets;
+        impl Assets for TwoPartAssets {
+            fn model(&mut self, _src: &str) -> Result<Arc<Vec<ModelPart>>> {
+                let mesh = Arc::new(geometry::primitive("box", &[1.0, 1.0, 1.0])?);
+                Ok(Arc::new(vec![
+                    ModelPart {
+                        mesh: mesh.clone(),
+                        material: Material::default(),
+                        matrix: Mat4::from_translation(Vec3::new(0.0, 1.0, 0.0)),
+                        ..ModelPart::default()
+                    },
+                    ModelPart {
+                        mesh,
+                        material: Material::default(),
+                        matrix: Mat4::from_translation(Vec3::new(0.0, -1.0, 0.0)),
+                        ..ModelPart::default()
+                    },
+                ]))
+            }
+            fn texture(&mut self, _src: &str) -> Result<Arc<Texture>> {
+                unreachable!()
+            }
+        }
+        let mut assets = TwoPartAssets;
+        let json = format!(
+            r#"{{{SCENE_HEAD},"objects":[{{"kind":"model","component":"Mesh","src":"pair.glb","matrix":{IDENTITY_M},"instances":{{"matrices":[{IDENTITY_M},{IDENTITY_M}],"colors":[[1,0,0,1],[0,1,0,1]]}}}}]}}"#
+        );
+        let scene = parse_scene(&json, &mut assets)?;
+        assert_eq!(scene.objects.len(), 2);
+        for obj in &scene.objects {
+            let Object::InstancedMesh { instances, .. } = obj else {
+                panic!("expected InstancedMesh for glTF part");
+            };
+            assert_eq!(instances.len(), 2);
+        }
+
+        let empty_json = format!(
+            r#"{{{SCENE_HEAD},"objects":[{{"kind":"model","component":"Mesh","src":"pair.glb","matrix":{IDENTITY_M},"instances":{{"matrices":[]}}}}]}}"#
+        );
+        let empty_scene = parse_scene(&empty_json, &mut assets)?;
+        assert!(empty_scene.objects.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn json_parses_alpha_mode_and_texture_wrap_filter() -> Result<()> {
+        struct SimpleTexAssets;
+        impl Assets for SimpleTexAssets {
+            fn model(&mut self, _src: &str) -> Result<Arc<Vec<ModelPart>>> {
+                unreachable!()
+            }
+            fn texture(&mut self, _src: &str) -> Result<Arc<Texture>> {
+                Ok(Arc::new(Texture::from_srgb_rgba8(1, 1, &[255, 255, 255, 255])?))
+            }
+        }
+        let mut assets = SimpleTexAssets;
+        let json = format!(
+            r#"{{{SCENE_HEAD},"objects":[
+                {{"kind":"mesh","geometry":"plane","args":[1,1],"matrix":{IDENTITY_M},"material":{{"alphaMode":"mask","alphaCutoff":0.25,"map":{{"src":"a.png","repeat":[2,2],"wrap":"clamp","filter":"nearest"}}}}}},
+                {{"kind":"mesh","geometry":"plane","args":[1,1],"matrix":{IDENTITY_M},"material":{{"alphaMode":"opaque","map":{{"src":"a.png","wrap":"mirror","filter":"linear"}}}}}},
+                {{"kind":"mesh","geometry":"plane","args":[1,1],"matrix":{IDENTITY_M},"material":{{"alphaMode":"blend"}}}},
+                {{"kind":"mesh","geometry":"plane","args":[1,1],"matrix":{IDENTITY_M},"material":{{"alphaMode":"mask"}}}}
+            ]}}"#
+        );
+        let scene = parse_scene(&json, &mut assets)?;
+        let Object::Mesh { material: m0, .. } = &scene.objects[0] else { panic!("mesh 0") };
+        assert_eq!(m0.alpha_mode, AlphaMode::Mask { cutoff: 0.25 });
+        let t0 = m0.texture.as_ref().unwrap();
+        assert_eq!(t0.repeat, Vec2::new(2.0, 2.0));
+        assert_eq!(t0.wrap_u, TextureWrap::ClampToEdge);
+        assert_eq!(t0.wrap_v, TextureWrap::ClampToEdge);
+        assert_eq!(t0.filter, TextureFilter::Nearest);
+
+        let Object::Mesh { material: m1, .. } = &scene.objects[1] else { panic!("mesh 1") };
+        assert_eq!(m1.alpha_mode, AlphaMode::Opaque);
+        let t1 = m1.texture.as_ref().unwrap();
+        assert_eq!(t1.wrap_u, TextureWrap::MirroredRepeat);
+        assert_eq!(t1.wrap_v, TextureWrap::MirroredRepeat);
+        assert_eq!(t1.filter, TextureFilter::Linear);
+
+        let Object::Mesh { material: m2, .. } = &scene.objects[2] else { panic!("mesh 2") };
+        assert_eq!(m2.alpha_mode, AlphaMode::Blend);
+
+        let Object::Mesh { material: m3, .. } = &scene.objects[3] else { panic!("mesh 3") };
+        assert_eq!(m3.alpha_mode, AlphaMode::Mask { cutoff: 0.5 });
+
+        for bad_mat in [
+            r#"{"alphaMode":"invalid"}"#,
+            r#"{"alphaMode":"mask","alphaCutoff":1.5}"#,
+            r#"{"alphaCutoff":-0.1}"#,
+            r#"{"map":{"src":"a.png","wrap":"border"}}"#,
+            r#"{"map":{"src":"a.png","filter":"cubic"}}"#,
+        ] {
+            let bad = format!(
+                r#"{{{SCENE_HEAD},"objects":[{{"kind":"mesh","geometry":"plane","args":[1,1],"matrix":{IDENTITY_M},"material":{bad_mat}}}]}}"#
+            );
+            assert!(parse_scene(&bad, &mut assets).is_err(), "{bad_mat} should fail");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn json_parses_light_shadow_bias_penumbra_and_distance() -> Result<()> {
+        let json = format!(
+            r#"{{{SCENE_HEAD},"lights":[
+                {{"type":"directional","shadowBias":0.002}},
+                {{"type":"spot","penumbra":0.4,"distance":12.5}},
+                {{"type":"point"}}
+            ],"objects":[]}}"#
+        );
+        let scene = parse_scene(&json, &mut StubAssets)?;
+        assert_eq!(scene.lights[0].shadow_bias, Some(0.002));
+        assert_eq!(scene.lights[0].penumbra, None);
+        assert_eq!(scene.lights[0].distance, None);
+        assert_eq!(scene.lights[1].penumbra, Some(0.4));
+        assert_eq!(scene.lights[1].distance, Some(12.5));
+        assert_eq!(scene.lights[2].shadow_bias, None);
+        assert_eq!(scene.lights[2].penumbra, None);
+        assert_eq!(scene.lights[2].distance, None);
+
+        for (bad_light, needle) in [
+            (r#"{"type":"directional","shadowBias":-0.001}"#, "shadowBias"),
+            (r#"{"type":"directional","shadowBias":"bad"}"#, "shadowBias"),
+            (r#"{"type":"spot","penumbra":-0.1}"#, "penumbra"),
+            (r#"{"type":"spot","penumbra":1.2}"#, "penumbra"),
+            (r#"{"type":"point","distance":0}"#, "distance"),
+            (r#"{"type":"point","distance":-3}"#, "distance"),
+        ] {
+            let bad = format!(r#"{{{SCENE_HEAD},"lights":[{bad_light}],"objects":[]}}"#);
+            let err = parse_scene(&bad, &mut StubAssets).expect_err(needle).to_string();
+            assert!(err.contains("Light") && err.contains(needle), "{err}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn json_parses_line_segments_nested_and_flat() -> Result<()> {
+        let json = format!(
+            r#"{{{SCENE_HEAD},"objects":[
+                {{"kind":"lineSegments","segments":[[[0,0,0],[1,0,0]],[[0,1,0],[1,1,0]]],"width":0.05,"color":[1,0,0],"opacity":0.5,"matrix":{IDENTITY_M}}},
+                {{"kind":"lineSegments","segments":[[0,0,0],[0,1,0],[1,0,0],[1,1,0]],"matrix":{IDENTITY_M}}},
+                {{"kind":"lineSegments","segments":[0,0,0,1,2,3],"matrix":{IDENTITY_M}}},
+                {{"kind":"lineSegments","segments":[],"matrix":{IDENTITY_M}}}
+            ]}}"#
+        );
+        let scene = parse_scene(&json, &mut StubAssets)?;
+        assert_eq!(scene.objects.len(), 3);
+        let Object::LineSegments { segments, width, color, .. } = &scene.objects[0] else {
+            panic!("expected LineSegments 0");
+        };
+        assert_eq!(segments.len(), 2);
+        assert_eq!(segments[0], [Vec3::ZERO, Vec3::X]);
+        assert_eq!(segments[1], [Vec3::Y, Vec3::new(1.0, 1.0, 0.0)]);
+        assert!((*width - 0.05).abs() < 1e-6);
+        assert!((color.w - 0.5).abs() < 1e-6);
+
+        let Object::LineSegments { segments, width, .. } = &scene.objects[1] else {
+            panic!("expected LineSegments 1");
+        };
+        assert_eq!(segments.len(), 2);
+        assert!((*width - 0.02).abs() < 1e-6);
+
+        let Object::LineSegments { segments, .. } = &scene.objects[2] else {
+            panic!("expected LineSegments 2");
+        };
+        assert_eq!(segments, &[[Vec3::ZERO, Vec3::new(1.0, 2.0, 3.0)]]);
+
+        for bad_obj in [
+            r#"{"kind":"lineSegments","segments":[[0,0,0]]}"#,
+            r#"{"kind":"lineSegments","segments":[0,0,0,1]}"#,
+            r#"{"kind":"lineSegments","segments":[[[0,0,0]]]}"#,
+            r#"{"kind":"lineSegments","segments":[[[0,0,0],[1,0,0]]],"width":0}"#,
+        ] {
+            let bad = format!(r#"{{{SCENE_HEAD},"objects":[{bad_obj}]}}"#);
+            assert!(parse_scene(&bad, &mut StubAssets).is_err(), "{bad_obj} should fail");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn json_parses_post_halation_and_threshold() -> Result<()> {
+        let json = format!(r#"{{{SCENE_HEAD},"post":{{"halation":0.35,"halationThreshold":0.6}},"objects":[]}}"#);
+        let scene = parse_scene(&json, &mut StubAssets)?;
+        let post = scene.post.expect("post");
+        assert!((post.halation - 0.35).abs() < 1e-6);
+        assert!((post.halation_threshold - 0.6).abs() < 1e-6);
+
+        let defaults_json = format!(r#"{{{SCENE_HEAD},"post":{{}},"objects":[]}}"#);
+        let defaults = parse_scene(&defaults_json, &mut StubAssets)?.post.expect("post");
+        assert_eq!(defaults.halation, 0.0);
+        assert!((defaults.halation_threshold - 0.8).abs() < 1e-6);
+
+        for (bad_post, needle) in [
+            (r#"{"halation":-0.1}"#, "halation"),
+            (r#"{"halation":1.1}"#, "halation"),
+            (r#"{"halationThreshold":-0.1}"#, "halationThreshold"),
+            (r#"{"halationThreshold":1.5}"#, "halationThreshold"),
+        ] {
+            let bad = format!(r#"{{{SCENE_HEAD},"post":{bad_post},"objects":[]}}"#);
+            let err = parse_scene(&bad, &mut StubAssets).expect_err(needle).to_string();
+            assert!(err.contains("post") && err.contains(needle), "{err}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn json_parses_shader_vertex_wgsl_and_alias() -> Result<()> {
+        let valid_wgsl = "fn shade_custom(input: CustomInput) -> vec4f { return vec4f(1.0); }";
+        let valid_vertex = "fn displace_vertex(input: VertexInput) -> VertexOutput { return VertexOutput(input.position, input.normal); }";
+        let json = format!(
+            r#"{{{SCENE_HEAD},"objects":[
+                {{"kind":"mesh","geometry":"box","args":[1,1,1],"matrix":{IDENTITY_M},"material":{{"shader":{{"wgsl":"{valid_wgsl}","vertexWgsl":"{valid_vertex}"}}}}}},
+                {{"kind":"mesh","geometry":"box","args":[1,1,1],"matrix":{IDENTITY_M},"material":{{"shader":{{"wgsl":"{valid_wgsl}","vertex":"{valid_vertex}"}}}}}}
+            ]}}"#
+        );
+        let scene = parse_scene(&json, &mut StubAssets)?;
+        let Object::Mesh { material: m0, .. } = &scene.objects[0] else { panic!("mesh 0") };
+        assert_eq!(m0.shader.as_ref().unwrap().vertex_wgsl.as_deref(), Some(valid_vertex));
+        let Object::Mesh { material: m1, .. } = &scene.objects[1] else { panic!("mesh 1") };
+        assert_eq!(m1.shader.as_ref().unwrap().vertex_wgsl.as_deref(), Some(valid_vertex));
+
+        let empty_v = format!(
+            r#"{{{SCENE_HEAD},"objects":[{{"kind":"mesh","geometry":"box","args":[1,1,1],"matrix":{IDENTITY_M},"material":{{"shader":{{"wgsl":"{valid_wgsl}","vertexWgsl":"   "}}}}}}]}}"#
+        );
+        let err = parse_scene(&empty_v, &mut StubAssets).expect_err("empty vertexWgsl").to_string();
+        assert!(err.contains("vertexWgsl"), "{err}");
+        Ok(())
+    }
+
+    #[test]
+    fn json_parses_model_material_and_node_overrides() -> Result<()> {
+        struct TwoPartAssets;
+        impl Assets for TwoPartAssets {
+            fn model(&mut self, _src: &str) -> Result<Arc<Vec<ModelPart>>> {
+                let mesh = Arc::new(geometry::primitive("box", &[1.0, 1.0, 1.0])?);
+                let m1 = Material { metalness: 0.2, ..Material::default() };
+                Ok(Arc::new(vec![
+                    ModelPart {
+                        mesh: mesh.clone(),
+                        material: Material::default(),
+                        matrix: Mat4::from_translation(Vec3::new(0.0, 1.0, 0.0)),
+                        ..ModelPart::default()
+                    },
+                    ModelPart {
+                        mesh,
+                        material: m1,
+                        matrix: Mat4::from_translation(Vec3::new(0.0, -1.0, 0.0)),
+                        ..ModelPart::default()
+                    },
+                ]))
+            }
+            fn texture(&mut self, _src: &str) -> Result<Arc<Texture>> {
+                unreachable!()
+            }
+        }
+        let mut assets = TwoPartAssets;
+        let json = format!(
+            r#"{{{SCENE_HEAD},"objects":[{{
+                "kind":"model","component":"Mesh","src":"pair.glb",
+                "matrix":[1,0,0,0,0,1,0,0,0,0,1,0,2,0,0,1],
+                "material":{{"roughness":0.8}},
+                "materialOverrides":{{"0":{{"metalness":0.9}}}},
+                "nodeOverrides":{{"0":{{"position":[3,0,0],"scale":2}},"1":[1,0,0,0,0,1,0,0,0,0,1,0,0,0,5,1]}}
+            }}]}}"#
+        );
+        let scene = parse_scene(&json, &mut assets)?;
+        assert_eq!(scene.objects.len(), 2);
+
+        let Object::Mesh { material: m0, matrix: mat0, .. } = &scene.objects[0] else { panic!("mesh 0") };
+        assert!((m0.metalness - 0.9).abs() < 1e-6);
+        assert_eq!(*mat0, Mat4::from_translation(Vec3::new(5.0, 1.0, 0.0)) * Mat4::from_scale(Vec3::splat(2.0)));
+
+        let Object::Mesh { material: m1, matrix: mat1, .. } = &scene.objects[1] else { panic!("mesh 1") };
+        assert!((m1.roughness - 0.8).abs() < 1e-6, "fallback material applies when override doesn't match");
+        assert_eq!(*mat1, Mat4::from_translation(Vec3::new(2.0, -1.0, 5.0)));
+
+        let bad_override = format!(
+            r#"{{{SCENE_HEAD},"objects":[{{"kind":"model","src":"pair.glb","matrix":{IDENTITY_M},"nodeOverrides":{{"0":[0,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1]}}}}]}}"#
+        );
+        assert!(parse_scene(&bad_override, &mut assets).is_err(), "singular node override should fail");
         Ok(())
     }
 }

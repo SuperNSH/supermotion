@@ -1,6 +1,6 @@
-# Review, Output Codecs, Fonts, LAN Studio & Templates
+# Review, Output Codecs, Fonts, Studio & Templates
 
-Headless verification (`check`, `still`, `strip`, `timeline`, `inspect`, `diff`, `bench`), the 7-question director audit, GPU rendering & output codecs, bundled OFL fonts & remote media cache, LAN preview studio, and the 20 starter templates.
+Headless verification (`check`, `still`, `strip`, `timeline`, `inspect`, `diff`, `bench`), the 7-question director audit, GPU rendering & output codecs, bundled OFL fonts & remote media cache, the native studio, and the 20 starter templates.
 
 ## 1. Review Commands & Unified Time Grammar
 
@@ -30,6 +30,7 @@ Headless verification (`check`, `still`, `strip`, `timeline`, `inspect`, `diff`,
 | `MOTION_E004` | error | Non-finite (`NaN`/`Infinity`) transform, clip, box, shadow, image, or opacity. |
 | `MOTION_E005` | error | Missing/unreadable audio file or no audio stream. |
 | `MOTION_E006` | error | Unpaintable view (`<WebView>`, `nsh` `Video`, unregistered native view, GPU view without renderer). |
+| `MOTION_E007` | error | Image not drawn, such as `<Img src="./photo.png" />`. The fix names the `import` to write. |
 | `MOTION_W001` | warn | Blank/background-only frame stretch `>= 1 s`. |
 | `MOTION_W002` | warn | Frozen identical frames `>= 2 s`. |
 | `MOTION_W003` | warn | Visual pop or single-frame glitch (`8x8` grid heuristic; includes `--crop`). |
@@ -45,6 +46,8 @@ Headless verification (`check`, `still`, `strip`, `timeline`, `inspect`, `diff`,
 | `MOTION_W013` | warn | `--safe-area`: text inside outer `5%` margin. |
 | `MOTION_W014` | warn | `--caption-zone`: text inside bottom `20%` (or custom percent). |
 | `MOTION_W015` | warn | Silent audio clip (peaks `< -80 dBFS` or `volume={0}`). |
+| `MOTION_W016` | warn | Style key NSH does not have, or a value it does not take (`colr`, `width: "40px"`). Names the file, line, value and nearest key. |
+| `MOTION_W017` | warn | SVG with `<animate>`, `<set>` or CSS `@keyframes` in an `Img`, `Image` or `Svg`: drawn still. |
 
 ## 2. Seven-Question Director Audit
 
@@ -72,15 +75,15 @@ Always pass **`--renderer gpu`** when a GPU is available (Skia Ganesh Metal/Vulk
 | `--codec` | render | `h264`, `hevc`, `hevc-alpha`, `prores-proxy`, `prores-lt`, `prores-422`, `prores-hq` (`prores`), `prores4444`, `vp9`, `av1`, `webp`, `apng`, `gif` |
 | `--crf` / `--preset` / `--tune` | render | Quality (`18` default), software speed (`ultrafast..veryslow`), tune (`film`, `animation`, `grain`, `stillimage`, `fastdecode`, `zerolatency`) |
 | `--gop` / `--max-rate` | render | Keyframe interval; VBV max bitrate (`12M`, `8000k`) |
-| `--pixel-format` | render | `yuv420p`, `yuv420p10`, `yuv422p10`, `yuv444p` (`yuva420p` for VP9 alpha) |
+| `--pixel-format` | render | `yuv420p`, `yuv420p10`, `yuv422p10`, `yuv444p`. A transparent VP9 render picks `yuva420p` by itself; the flag does not take it |
 | `--audio-bitrate` / `--muted` | render | Audio bitrate (`192k` for AAC/Opus/MP3); `--muted` drops audio |
 | `--loop-count` | render | `0..65535` plays for GIF/WebP/APNG (`0` = infinite loop) |
-| `--segments` | render | `N` (`2..128`) or `auto` for parallel software ffmpeg segment encoding |
+| `--segments` | render | `N` (`2..128`) or `auto` for parallel software ffmpeg segment encoding; add `--cache [DIR]` to reuse segments whose inputs have not changed |
 | `--draft` / `--size` / `--scale` | render, still, frames | `--draft` = half-size + fastest preset; `--size 720p\|1080p\|4k\|WxH` (conflicts with `--scale`) |
 | `--every` / `--image-format` / `--frame-pattern` | frames | Every Nth frame; `png\|jpeg\|webp`; e.g. `shot-%04d.png` |
 | `--crop` | still, strip | `x,y,w,h` in composition pixels |
 
-- **Alpha video:** Set `background="transparent"` on `<Composition>` and render with `--codec prores4444 -o out.mov`, `--codec hevc-alpha -o out.mov`, or `--codec vp9 -o out.webm`.
+- **Alpha video:** Set `background="transparent"` on `<Composition>` and render with `--codec prores4444 -o out.mov`, `--codec hevc-alpha -o out.mov`, or `-o out.webm` (VP9 is the `.webm` default).
 - **Audio-only output:** Passing `-o mix.wav`, `.mp3`, or `.m4a` mixes audio only without painting frames (refuses video flags and `--muted`).
 - **NV12 fast path:** Opaque 8-bit 4:2:0 renders stream BT.709 NV12 directly from painters to ffmpeg (`--frame-hashes` stays RGBA).
 
@@ -103,27 +106,40 @@ Five OFL families ship inside `nsh-render` and render identically offline on eve
 | `loadFontFile` | `(src: string) => () => string` | Registers a local, `asset:/`, or remote `.ttf`/`.otf` file and returns family name accessor. |
 | `FontOptions` | `{ weights?: number[], italic?: boolean }` | Defaults: `weights: [400]`, `italic: false`. |
 
-- **CLI font & cache helpers:** `supermotion fonts list [dir]`, `supermotion fonts add <family> [--weights 400,700] [--italic] [--dir fonts]`, `supermotion cache info`, `supermotion cache clear`.
+- **CLI font & cache helpers:** `supermotion fonts list [dir]`, `supermotion fonts add <family> [--weights 400,700] [--italic] [--dir fonts]`, `supermotion cache info`, `supermotion cache clear` (downloaded media and the segments of `render --cache`).
 - **`--allow-network`:** Required for `http(s)` `<Img>`, `<Video>`, `<Audio>`, `<AnimatedImage>`, `useAudioData`, and Google Fonts. Downloads once into `.supermotion/cache/media` (`SUPERMOTION_CACHE` overrides; 512 MB cap; blocks private IPs unless `--allow-private-network`).
 
-## 5. Legacy Web Studio & Embedded Player
+## 5. Native Studio & Embedded Player
 
-- **Legacy and deprecated (no longer maintained) — `supermotion preview --exact ENTRY [--host 0.0.0.0] [--port N] [--no-open] [--system-fonts] [--motion-blur N]`:** Only the native studio (`supermotion preview`) is maintained. The legacy web studio serves exact renderer frames, interactive `<Sequence name>` + audio/video timeline with Studio layer clips, waveform, filmstrip, schema-generated props form, layer inspect (`Y`), console tab, and in-browser export over HTTP (zero external requests). The inspector has Edit, Props & Theme, Layers and QA & Export tabs; `?` lists the keys. Use `--host 0.0.0.0` to inspect on phones/tablets over LAN (anyone on the LAN can trigger renders/save props).
-- **Tools:** `V` = select, `T` = text, `R` = shape, `H` = hand, `C` = razor, `Y` = inspect (click the frame to select a composition layer).
-- **Transport:** `Space` = play or pause, `J` `K` `L` = shuttle reverse, pause, forward (press again to double the speed), `,` `.` = previous and next frame, `<` `>` = one second back and forward, `Home` `End` = first and last frame.
-- **Arrows:** `←` `→` `↑` `↓` = nudge 1 px with a Studio layer selected, otherwise step 1 frame; `Shift` + arrows = nudge 10 px or step 10 frames; `Alt` + arrows = nudge 1 px whatever the focus; `Alt+Shift+↑` `↓` = nudge 10 px (`Alt+Shift+←` `→` steps keyframes).
-- **Marks:** `I` `O` = mark in and mark out, `Shift+I` `Shift+O` = go to the in point, to the out point, `\` = clear the marks, `Alt+\` = loop the range.
-- **Markers:** `M` = add a marker at the playhead, or remove the one under it, `Shift+M` `Alt+M` = next and previous marker, double-click = label; drag moves one, right-click or `Alt`+click deletes it.
-- **Sound:** `U` = mute.
-- **View:** `B` `G` = checkerboard and safe areas, `Shift+G` = pixel grid, `N` = snap, `F` = full screen, hold `Space` and drag = pan the canvas, `Shift+0` `Shift+1` `Shift+2` = fit, 100 %, 200 %, `Ctrl/Cmd` + wheel = zoom the canvas around the pointer, pinch = zoom.
-- **Timeline zoom:** `+` or `=` `-` `0` = zoom in, out, to fit; `Ctrl/Cmd` + wheel = zoom around the pointer; a click on the markers lane adds a marker at that frame.
-- **Selection:** click = select, `Shift`+click = add or remove, drag = marquee on the canvas (`Shift`+drag on the timeline; a plain drag there scrubs), `Ctrl/Cmd+A` = every Studio layer, `Shift+Ctrl/Cmd+A` = none, `Esc` = clear the selection, close popovers, leave the mode.
-- **Arrange:** `]` `[` = bring forward, send backward, `Shift+]` `Shift+[` = bring to front, send to back.
-- **Edit:** `Ctrl/Cmd+C` `X` `V` = copy, cut, paste (16 px down and right), `Ctrl/Cmd+D` = duplicate, `Ctrl/Cmd+Z` `Shift+Ctrl/Cmd+Z` `Ctrl+Y` = undo, redo, redo, `S` = split the selected Studio layers at the playhead, `Ctrl/Cmd+S` = save the Studio layers to the sidecar, `Ctrl/Cmd+E` = open the render dialog, `Enter` = edit the text of a text or badge layer, `Delete` `Backspace` = delete the selection, or the active keyframe.
-- **Align (2 or more layers):** `Ctrl/Cmd+Shift+arrows` = align left, right, top, bottom, `Ctrl/Cmd+Shift+X` `Y` = centre horizontally, vertically, `Ctrl/Cmd+Shift+H` `V` = distribute horizontally, vertically.
-- **Keyframes:** `Alt+Shift+←` `→` = previous and next keyframe of the primary layer, click = activate a diamond, drag = move it, `Delete` `Esc` = delete the active keyframe, clear the active diamond.
-- **Help:** `?` = show or hide the key list.
-- **Studio layers:** The top bar's Text, Shape, Badge and Image buttons add layers over the composition: text, badge, rect, ellipse, triangle, star, line, arrow or an image from the project, with presets (Title, Subtitle, Caption, Lower third, Pill; Card, Glass card, Ellipse, Arrow, Line, Logo). Each takes keyframes on x, y, scale, rotation and opacity (linear, easeIn, easeOut, easeInOut, spring), in and out transitions, blend, blur and shadow. `Ctrl/Cmd+S` saves them to `<entry>.studio.json`; `supermotion render|still|frames <entry> --studio <entry>.studio.json` paints them, and Copy TSX bakes them into a TSX module (`StudioOverlay`).
+`supermotion preview ENTRY` opens the native studio: the composition plays live, and overlay layers are edited on top of it. It needs the `nsh` command. Saving a source file reloads the window and keeps the playhead.
+
+- **Stage:** click selects a layer (`Shift` extends), handles resize and rotate it, and dragging snaps to the stage and other layers (`Alt` bypasses). Fit, 50% and 100% zoom, grid and safe areas.
+- **Add strip:** Title, Subtitle, Lower third, Pill, Shape, Arrow.
+- **Timeline:** a track per composition, `<Sequence name>` and overlay layer. Clips drag to move and trim at the edges; tracks lock and hide; markers and in/out points sit on the ruler.
+- **Sidebar tabs:** Style, Motion (keyframes with easings, in and out transitions), Layers (reorder, lock, hide, align), Project (Save, Copy TSX, Export MP4).
+- **Files:** Save writes `<entry>.studio.json`. `supermotion render|still|frames ENTRY --studio <entry>.studio.json` paints those layers. Copy TSX puts them on the clipboard as a TSX module. Export MP4 writes `out/<composition>.mp4` beside the entry.
+
+| Keys | Action |
+|---|---|
+| `V` `T` `R` `B` `H` `C` | Select, Text, Shape, Badge, Hand, Razor tool |
+| `Space` | Play or pause |
+| `←` `→` | Step 1 frame, or nudge the selection 1 px (`Shift`: 10) |
+| `↑` `↓` | Nudge the selection 1 px (`Shift`: 10) |
+| `Home` `End` | First and last frame |
+| `I` `O` `L` | In point, out point, loop |
+| `M` | Add or remove a marker at the playhead (`Alt`-click a marker deletes it) |
+| `Cmd/Ctrl+Z`, `Cmd/Ctrl+Shift+Z` or `Cmd/Ctrl+Y` | Undo, redo |
+| `Cmd/Ctrl+C` `V` `D` `A` | Copy, paste, duplicate, select every layer |
+| `Cmd/Ctrl+Shift+K` | Split at the playhead |
+| `Backspace` or `Delete` | Delete the selection |
+| `[` `]` | Send backward, bring forward |
+| `Cmd/Ctrl+S` | Save the sidecar |
+| `Esc` | Deselect and pick the Select tool |
+| `F`, `Cmd/Ctrl+0`, `Cmd/Ctrl+1` | Fit, 100%, 50% zoom |
+| `1` `2` `3` `4` | Style, Motion, Layers, Project tab |
+| `G` `S` `?` | Grid, safe areas, shortcut list |
+
+- **`supermotion preview --exact ENTRY`** is the old web studio. It is legacy, deprecated and no longer maintained. It still serves exact renderer frames in a browser; `?` there lists its keys. With `--host 0.0.0.0`, anyone on the LAN can trigger renders and save props.
 - **Embedded player (`supermotion/player`):** `<Player component width height fps durationInFrames controller? inputProps? inFrame? outFrame? loop? clickToPlay? spaceKey? onFrame? onEnded? />`, `<Thumbnail frame ... />`, and `createPlayerController()`.
 
 ## 6. Templates (`supermotion init`)

@@ -103,6 +103,20 @@ impl SharedGpuContext {
     }
 }
 
+/// Runs `paint`, which draws text, so that its GPU pixels do not depend on what the context drew before.
+pub(crate) fn paint_text(canvas: &skia_safe::Canvas, paint: impl FnOnce()) {
+    let tilted = canvas.local_to_device_as_3x3().has_perspective();
+    let Some(mut context) = tilted.then(|| canvas.direct_context()).flatten() else {
+        return paint();
+    };
+    let shared = SharedGpuContext::get().ok();
+    let _queue = shared.map(SharedGpuContext::lock_queue);
+    // why: Ganesh filters perspective text from its glyph atlas, and where a glyph sits there changes the rounding.
+    context.free_gpu_resources();
+    paint();
+    let _ = context.flush_and_submit();
+}
+
 fn context_options() -> skia_safe::gpu::ContextOptions {
     let mut options = skia_safe::gpu::ContextOptions::new();
     // why: Skia Ganesh's glyph atlas and path caches shift UV/mask packing between warm and cold contexts.

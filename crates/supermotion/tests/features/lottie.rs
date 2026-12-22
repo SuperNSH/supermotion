@@ -492,3 +492,35 @@ mount(() => <Composition id="deep" width={64} height={64} fps={30} durationInFra
     let message = deep.to_string();
     assert!(message.contains("nest") || message.contains("depth") || message.contains("precomp"), "{message}");
 }
+
+#[test]
+fn a_layer_blend_mode_blends_the_layer_with_the_ones_below_it() {
+    let (top, base) = ([0.8f64, 0.4, 0.2], [0.6f64, 0.6, 0.2]);
+    type Blend = fn(f64, f64) -> f64;
+    let blends: [(u32, Blend); 7] = [
+        (0, |top, _| top),
+        (1, |top, base| top * base),
+        (2, |top, base| top + base - top * base),
+        (4, f64::min),
+        (5, f64::max),
+        (10, |top, base| (top - base).abs()),
+        (16, |top, base| (top + base).min(1.0)),
+    ];
+    for (mode, blend) in blends {
+        let still = still("blend.tsx", 0, Some(serde_json::json!({ "mode": mode }))).expect("renders");
+        for (channel, value) in still.at(320, 180).into_iter().enumerate() {
+            let expected = blend(top[channel], base[channel]) * 255.0;
+            assert!(
+                (f64::from(value) - expected).abs() <= 2.0,
+                "bm {mode}, channel {channel}: {value}, not {expected}"
+            );
+        }
+        assert_eq!(still.at(20, 20), [153, 153, 51], "bm {mode} leaves the base outside the disc");
+    }
+}
+
+#[test]
+fn a_blend_mode_lottie_does_not_define_fails_the_render_by_layer() {
+    let message = still("blend.tsx", 0, Some(serde_json::json!({ "mode": 17 }))).expect_err("no such mode").to_string();
+    assert!(message.contains("Top") && message.contains("blend mode 17"), "{message}");
+}

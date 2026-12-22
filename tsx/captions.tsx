@@ -1,4 +1,4 @@
-import { computed, Text, View, type JSX, type ViewStyle } from "nsh";
+import { computed, Text, View, type JSX, type TextStyle, type ViewStyle } from "nsh";
 
 import type { CaptionMetadata, CaptionWord } from "./caption-io";
 import { ConfigContext, FrameContext, isAudioPass } from "./host";
@@ -36,10 +36,10 @@ export type CaptionsProps = {
   maxGapMs?: number;
   offsetMs?: number;
   style?: ViewStyle;
-  wordStyle?: ViewStyle;
-  activeStyle?: ViewStyle;
-  spokenStyle?: ViewStyle;
-  upcomingStyle?: ViewStyle;
+  wordStyle?: TextStyle;
+  activeStyle?: TextStyle;
+  spokenStyle?: TextStyle;
+  upcomingStyle?: TextStyle;
   renderWord?: (word: CaptionWord, state: CaptionWordState) => JSX.Element;
   stylePreset?: StyleId | StylePreset;
 };
@@ -356,22 +356,22 @@ function CaptionsPage(page: { captions: CaptionsProps; sideMargin: number }) {
     return index >= 0 && startsRightToLeft(pages[index].words);
   };
 
-  const caseStyle: ViewStyle = {
+  const caseStyle: TextStyle = {
     ...(preset.uppercase ? { textTransform: "uppercase" as const } : {}),
     ...(style === null && preset.letterSpacing > 0 ? { letterSpacing: points(preset.letterSpacing) } : {}),
     ...(style !== null && style.tracking !== 0 ? { letterSpacing: Math.round(style.tracking * fontSize * 100) / 100 } : {}),
   };
-  const resting = (): ViewStyle => ({
+  const resting = (): TextStyle => ({
     color: mode === "karaoke" ? preset.upcomingColor : preset.color,
     fontSize,
-    fontWeight: preset.fontWeight as ViewStyle["fontWeight"],
+    fontWeight: preset.fontWeight,
     ...(style === null ? {} : { fontFamily: style.fontFamily }),
     maxWidth: "100%",
     textShadow: preset.shadow,
     ...caseStyle,
     ...props.wordStyle,
   });
-  const activeWord = (): ViewStyle => ({
+  const activeWord = (): TextStyle => ({
     ...resting(),
     color: boxed ? preset.accentText : preset.activeColor,
     ...(boxed ? { textShadow: "none" } : {}),
@@ -380,8 +380,8 @@ function CaptionsPage(page: { captions: CaptionsProps; sideMargin: number }) {
       : {}),
     ...props.activeStyle,
   });
-  const spokenWord = (): ViewStyle => ({ ...resting(), ...props.spokenStyle });
-  const upcomingWord = (): ViewStyle => ({
+  const spokenWord = (): TextStyle => ({ ...resting(), ...props.spokenStyle });
+  const upcomingWord = (): TextStyle => ({
     ...resting(),
     ...(style !== null && mode !== "karaoke" ? { color: style.upcomingColor } : {}),
     ...(style === null && preset.tintUpcoming && mode !== "karaoke" ? { color: preset.upcomingColor } : {}),
@@ -470,15 +470,15 @@ function CaptionsPage(page: { captions: CaptionsProps; sideMargin: number }) {
         metadata: slot.word.metadata,
       });
     }
-    const textStyle = (): ViewStyle => {
+    const textStyle = (): TextStyle => {
       const current = frame();
       const emphasis = (boxed ? current.accent >= 0.5 : current.active) ? activeWord() : current.spoken ? spokenWord() : upcomingWord();
       return { ...emphasis, ...modeStyle(current) };
     };
     if (mode === "karaoke") {
       const direction = startsRightToLeft(slot.page.words) ? "270deg" : "90deg";
-      const baseStyle = (): ViewStyle => ({ ...resting(), ...(frame().upcoming ? props.upcomingStyle : {}) });
-      const fill = (): ViewStyle => {
+      const baseStyle = (): TextStyle => ({ ...resting(), ...(frame().upcoming ? props.upcomingStyle : {}) });
+      const fill = (): TextStyle => {
         const current = frame();
         const percent = current.progress * 100;
         return {

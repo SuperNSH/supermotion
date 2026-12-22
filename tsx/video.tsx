@@ -231,7 +231,7 @@ export function Video(props: VideoProps) {
   const elapsed = elapsedSeconds(rate, localFrames, fps, freezeAt);
   const seconds = (end: number | undefined): number =>
     clipSeconds(elapsed(info.frame()), trimStart, end, loop, reverse);
-  const box = { objectFit: props.resizeMode ?? "contain", width: "100%", height: "100%", ...props.style };
+  const box: ViewStyle = { objectFit: props.resizeMode ?? "contain", width: "100%", height: "100%", ...props.style };
   if (isLive()) {
     let player: VideoRef | undefined;
     effect(() => {

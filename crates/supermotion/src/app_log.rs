@@ -1,21 +1,122 @@
 use std::{
+    cell::RefCell,
     collections::{BTreeSet, VecDeque},
     io::Write,
-    sync::Mutex,
+    path::Path,
+    sync::{Mutex, MutexGuard},
 };
 
 use log::{Level, LevelFilter, Log, Metadata, Record};
+use nsh_media::USER_LOG_TARGET;
 
 const APP_TARGET: &str = "js";
+
+const UNCAUGHT: &str = "error: uncaught exception: ";
 
 const RECENT_LINES: usize = 200;
 
 struct AppLog {
     shown: Mutex<BTreeSet<String>>,
     recent: Mutex<Recent>,
+    uncaught: Mutex<Uncaught>,
 }
 
-static APP_LOG: AppLog = AppLog { shown: Mutex::new(BTreeSet::new()), recent: Mutex::new(Recent::new()) };
+static APP_LOG: AppLog = AppLog {
+    shown: Mutex::new(BTreeSet::new()),
+    recent: Mutex::new(Recent::new()),
+    uncaught: Mutex::new(Uncaught { held: None, reported: BTreeSet::new() }),
+};
+
+struct Uncaught {
+    held: Option<BTreeSet<String>>,
+    reported: BTreeSet<String>,
+}
+
+impl Uncaught {
+    fn unreported(&self) -> Vec<&String> {
+        let known = |line: &str| self.reported.iter().any(|message| line.contains(message.as_str()));
+        self.held.iter().flatten().filter(|line| !known(line)).collect()
+    }
+}
+
+thread_local! {
+    static WARNINGS: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
+}
+
+pub(crate) struct Warnings(());
+
+impl Warnings {
+    pub(crate) fn collect() -> Self {
+        WARNINGS.set(Some(Vec::new()));
+        Self(())
+    }
+
+    pub(crate) fn take(&self) -> Vec<String> {
+        WARNINGS.replace(Some(Vec::new())).unwrap_or_default()
+    }
+}
+
+impl Drop for Warnings {
+    fn drop(&mut self) {
+        WARNINGS.set(None);
+    }
+}
+
+fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+pub(crate) fn hold_uncaught() {
+    locked(&APP_LOG.uncaught).held.get_or_insert_default();
+}
+
+pub(crate) fn uncaught_reported(message: &str) {
+    let mut uncaught = locked(&APP_LOG.uncaught);
+    if uncaught.held.is_some() {
+        uncaught.reported.insert(message.to_owned());
+    }
+}
+
+pub(crate) fn print_unreported() {
+    for line in locked(&APP_LOG.uncaught).unreported() {
+        let _ = writeln!(std::io::stderr(), "{line}");
+    }
+}
+
+pub(crate) struct IgnoredImage<'a> {
+    pub(crate) src: &'a str,
+    pub(crate) reason: &'a str,
+}
+
+impl<'a> IgnoredImage<'a> {
+    pub(crate) fn parse(warning: &'a str) -> Option<Self> {
+        let (src, reason) = warning.strip_prefix("the image ")?.split_once(" is not granted: ")?;
+        Some(Self { src, reason })
+    }
+
+    pub(crate) fn fix(&self) -> Option<String> {
+        if !self.reason.starts_with("a relative path") {
+            return None;
+        }
+        let name = import_name(self.src);
+        let specifier = if self.src.starts_with('.') { self.src.to_owned() } else { format!("./{}", self.src) };
+        Some(format!("import the file (import {name} from {specifier:?}) and pass src={{{name}}}"))
+    }
+}
+
+fn import_name(src: &str) -> String {
+    let stem = Path::new(src).file_stem().map(|stem| stem.to_string_lossy()).unwrap_or_default();
+    let mut name = String::new();
+    for word in stem.split(|c: char| !c.is_ascii_alphanumeric()).filter(|word| !word.is_empty()) {
+        if name.is_empty() {
+            name.push_str(word);
+        } else {
+            name.push_str(&word[..1].to_ascii_uppercase());
+            name.push_str(&word[1..]);
+        }
+    }
+    if name.starts_with(|c: char| c.is_ascii_alphabetic()) { name } else { format!("image{name}") }
+}
 
 struct Recent {
     lines: VecDeque<(String, u64)>,
@@ -52,7 +153,7 @@ impl Recent {
 }
 
 pub(crate) fn recent_lines() -> (u64, Vec<String>) {
-    APP_LOG.recent.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).snapshot()
+    locked(&APP_LOG.recent).snapshot()
 }
 
 pub(crate) fn print_to_stderr() {
@@ -63,20 +164,40 @@ pub(crate) fn print_to_stderr() {
 
 impl Log for AppLog {
     fn enabled(&self, metadata: &Metadata) -> bool {
-        metadata.target() == APP_TARGET && metadata.level() <= Level::Info
+        matches!(metadata.target(), APP_TARGET | USER_LOG_TARGET) && metadata.level() <= Level::Info
     }
 
     fn log(&self, record: &Record) {
+        let engine = record.target().starts_with("nsh_");
+        if record.level() == Level::Warn && (engine || record.target() == APP_TARGET) {
+            WARNINGS.with_borrow_mut(|warnings| {
+                if let Some(warnings) = warnings {
+                    warnings.push(record.args().to_string());
+                }
+            });
+        }
         if !self.enabled(record.metadata()) {
             return;
         }
         let line = match record.level() {
             Level::Error => format!("error: {}", record.args()),
-            Level::Warn => format!("warning: {}", record.args()),
+            Level::Warn => {
+                let text = record.args().to_string();
+                match IgnoredImage::parse(&text).and_then(|image| Some((image.src, image.fix()?))) {
+                    Some((src, fix)) => format!("warning: the image {src} is not drawn: {fix}"),
+                    None => format!("warning: {text}"),
+                }
+            }
             _ => record.args().to_string(),
         };
-        self.recent.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).push(&line);
-        let mut shown = self.shown.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        locked(&self.recent).push(&line);
+        if line.starts_with(UNCAUGHT)
+            && let Some(held) = &mut locked(&self.uncaught).held
+        {
+            held.insert(line);
+            return;
+        }
+        let mut shown = locked(&self.shown);
         if shown.insert(line.clone()) {
             let _ = writeln!(std::io::stderr(), "{line}");
         }
@@ -96,6 +217,28 @@ mod tests {
         recent.push("tick");
         recent.push("tock");
         assert_eq!(recent.snapshot(), (3, vec!["tick (x2)".to_owned(), "tock".to_owned()]));
+    }
+
+    #[test]
+    fn only_an_uncaught_exception_nothing_reported_is_left_to_print() {
+        let line = |text: &str| format!("{UNCAUGHT}{text}");
+        let uncaught = Uncaught {
+            held: Some(BTreeSet::from([line("Error: one\n    at a (x.tsx:1:1)"), line("Error: two")])),
+            reported: BTreeSet::from(["Error: one\n    at a (x.tsx:1:1)".to_owned()]),
+        };
+        assert_eq!(uncaught.unreported(), [&line("Error: two")]);
+    }
+
+    #[test]
+    fn a_relative_image_names_the_import_that_fixes_it() {
+        let warning = "the image ./shots/my-photo 2.png is not granted: a relative path names no file in a native app";
+        let image = IgnoredImage::parse(warning).expect("an ignored image");
+        assert_eq!(image.src, "./shots/my-photo 2.png");
+        let fix = image.fix().expect("a fix");
+        assert!(fix.contains("import myPhoto2 from \"./shots/my-photo 2.png\""), "{fix}");
+        assert_eq!(import_name("3.png"), "image3");
+        let remote = IgnoredImage::parse("the image http://a/b.png is not granted: add a host").expect("an image");
+        assert_eq!(remote.fix(), None);
     }
 
     #[test]

@@ -2,9 +2,11 @@ use std::io::Cursor;
 use std::sync::Arc;
 
 use glam::{Mat4, Vec2, Vec3, Vec4};
+use image::{ImageDecoder, ImageReader};
 
 use crate::env_map::EnvMap;
 use crate::error::{Error, Result};
+use crate::icc::to_srgb;
 use crate::lut::Lut3D;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -95,13 +97,36 @@ pub(crate) fn rect_area_basis(light: &Light) -> Result<(Vec3, Vec3, Vec3, f32, f
     Ok((right, up, forward, width * 0.5, height * 0.5))
 }
 
+pub(crate) const MAX_LIGHTS: usize = 32;
+
 pub(crate) fn check_lights(lights: &[Light]) -> Result<()> {
+    let count = lights.iter().filter(|light| light.kind != LightKind::Ambient).count();
+    if count > MAX_LIGHTS {
+        return Err(Error::new(format!(
+            "Scene3D: a scene takes up to {MAX_LIGHTS} lights besides ambient ones, this one has {count}; remove some or merge them"
+        )));
+    }
     for light in lights {
         if !(light.shadow_radius.is_finite() && light.shadow_radius >= 0.0) {
             return Err(Error::new(format!(
                 "Light: shadowRadius must be a finite number 0 or above, not {}",
                 light.shadow_radius
             )));
+        }
+        if let Some(bias) = light.shadow_bias
+            && !(bias.is_finite() && bias >= 0.0)
+        {
+            return Err(Error::new(format!("Light: shadowBias must be a finite number 0 or above, not {bias}")));
+        }
+        if let Some(penumbra) = light.penumbra
+            && !(0.0..=1.0).contains(&penumbra)
+        {
+            return Err(Error::new(format!("Light: penumbra must be a finite number from 0 to 1, not {penumbra}")));
+        }
+        if let Some(distance) = light.distance
+            && !(distance.is_finite() && distance > 0.0)
+        {
+            return Err(Error::new(format!("Light: distance must be a finite number above 0, not {distance}")));
         }
         if matches!(light.kind, LightKind::RectArea { .. }) {
             rect_area_basis(light)?;
@@ -122,7 +147,10 @@ pub struct Light {
     pub shadow_softness: f32,
     pub shadow_strength: f32,
     pub shadow_radius: f32,
+    pub shadow_bias: Option<f32>,
     pub shadow_bounds: Option<f32>,
+    pub penumbra: Option<f32>,
+    pub distance: Option<f32>,
     pub cast_shadow: bool,
 }
 
@@ -138,9 +166,24 @@ impl Default for Light {
             shadow_softness: 1.0,
             shadow_strength: 1.0,
             shadow_radius: 0.0,
+            shadow_bias: None,
             shadow_bounds: None,
+            penumbra: None,
+            distance: None,
             cast_shadow: true,
         }
+    }
+}
+
+const DEFAULT_PENUMBRA: f32 = 0.2;
+const MIN_CONE_EDGE: f32 = 1e-5;
+
+impl Light {
+    pub(crate) fn cone_cosines(&self, cone_degrees: f32) -> (f32, f32) {
+        let cone = cone_degrees.to_radians();
+        let outer = cone.cos();
+        let inner = (cone * (1.0 - self.penumbra.unwrap_or(DEFAULT_PENUMBRA))).cos();
+        (outer, inner.max(outer + MIN_CONE_EDGE))
     }
 }
 
@@ -150,6 +193,8 @@ pub struct Mesh {
     pub positions: Vec<Vec3>,
     pub normals: Vec<Vec3>,
     pub uvs: Vec<Vec2>,
+    /// The second UV set, read by the maps whose [`Texture::uv_set`] is 1.
+    pub uvs1: Vec<Vec2>,
     pub colors: Vec<Vec4>,
     pub indices: Vec<u32>,
 }
@@ -162,6 +207,9 @@ impl Mesh {
         }
         if !self.uvs.is_empty() && self.uvs.len() != count {
             return Err(Error::new(format!("a mesh has {count} positions and {} uvs", self.uvs.len())));
+        }
+        if !self.uvs1.is_empty() && self.uvs1.len() != count {
+            return Err(Error::new(format!("a mesh has {count} positions and {} second uvs", self.uvs1.len())));
         }
         if !self.colors.is_empty() && self.colors.len() != count {
             return Err(Error::new(format!("a mesh has {count} positions and {} colors", self.colors.len())));
@@ -230,6 +278,7 @@ pub enum ShaderUniformKind {
 #[derive(Clone, Debug)]
 pub struct ShaderMaterial {
     pub wgsl: Arc<str>,
+    pub vertex_wgsl: Option<Arc<str>>,
     pub time: f32,
     pub uniforms: [Vec4; MAX_SHADER_UNIFORMS],
     pub uniform_layout: Vec<(String, ShaderUniformKind)>,
@@ -239,6 +288,7 @@ pub struct ShaderMaterial {
 impl PartialEq for ShaderMaterial {
     fn eq(&self, other: &Self) -> bool {
         self.wgsl.as_ref() == other.wgsl.as_ref()
+            && self.vertex_wgsl.as_deref() == other.vertex_wgsl.as_deref()
             && self.time.to_bits() == other.time.to_bits()
             && self.transparent == other.transparent
             && self.uniform_layout == other.uniform_layout
@@ -254,6 +304,7 @@ impl ShaderMaterial {
     pub fn new(wgsl: impl Into<Arc<str>>) -> Self {
         Self {
             wgsl: wgsl.into(),
+            vertex_wgsl: None,
             time: 0.0,
             uniforms: [Vec4::ZERO; MAX_SHADER_UNIFORMS],
             uniform_layout: Vec::new(),
@@ -270,6 +321,17 @@ impl ShaderMaterial {
                 "material shader wgsl is {} bytes; limit is {MAX_SHADER_BYTES} bytes",
                 self.wgsl.len()
             )));
+        }
+        if let Some(vertex_wgsl) = &self.vertex_wgsl {
+            if vertex_wgsl.trim().is_empty() {
+                return Err(Error::new("material shader vertexWgsl must not be empty"));
+            }
+            if vertex_wgsl.len() > MAX_SHADER_BYTES {
+                return Err(Error::new(format!(
+                    "material shader vertexWgsl is {} bytes; limit is {MAX_SHADER_BYTES} bytes",
+                    vertex_wgsl.len()
+                )));
+            }
         }
         if !self.time.is_finite() {
             return Err(Error::new(format!("material shader time must be a finite number, not {}", self.time)));
@@ -291,7 +353,27 @@ impl ShaderMaterial {
                 return Err(Error::new(format!("material shader duplicate uniform \"{name}\"")));
             }
         }
-        validate_wgsl_source(&self.wgsl)
+        let fragment = wgsl_module_names(&self.wgsl)?;
+        if !fragment.contains(&("shade_custom".to_owned(), true)) {
+            return Err(Error::new("material shader wgsl must define fn shade_custom(input: CustomInput) -> vec4f"));
+        }
+        let mut reserved = vec!["CustomInput", "normalize_or", "params", "sample_map"];
+        if let Some(vertex_wgsl) = &self.vertex_wgsl {
+            reserved.extend(["VertexInput", "VertexOutput"]);
+            let vertex = wgsl_module_names(vertex_wgsl)?;
+            if !vertex.contains(&("displace_vertex".to_owned(), true)) {
+                return Err(Error::new(
+                    "material shader vertexWgsl must define fn displace_vertex(input: VertexInput) -> VertexOutput",
+                ));
+            }
+            check_wgsl_names(&vertex, "vertexWgsl", &reserved)?;
+            if let Some((name, _)) = vertex.iter().find(|(name, _)| fragment.iter().any(|(other, _)| other == name)) {
+                return Err(Error::new(format!(
+                    "material shader wgsl and vertexWgsl both declare \"{name}\"; they compile as one module, so rename it in one of them"
+                )));
+            }
+        }
+        check_wgsl_names(&fragment, "wgsl", &reserved)
     }
 }
 
@@ -423,65 +505,69 @@ fn strip_wgsl_comments(source: &str) -> Vec<u8> {
     out
 }
 
-fn validate_wgsl_source(source: &str) -> Result<()> {
+fn wgsl_module_names(source: &str) -> Result<Vec<(String, bool)>> {
     let clean = strip_wgsl_comments(source);
+    let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut names = Vec::new();
+    let mut declaring: Option<bool> = None;
+    let mut braces = 0i32;
+    let mut angles = 0i32;
+    let mut after_dot = false;
+    let mut after_at = false;
     let mut i = 0;
-    let mut prev_fn = false;
-    let mut prev_dot = false;
-    let mut has_entry = false;
     while i < clean.len() {
         let b = clean[i];
         if b.is_ascii_whitespace() {
             i += 1;
             continue;
         }
-        if b == b'.' {
-            prev_dot = true;
-            prev_fn = false;
+        if !is_word(b) {
+            match b {
+                b'{' => braces += 1,
+                b'}' => braces -= 1,
+                b'<' if declaring.is_some() => angles += 1,
+                b'>' if declaring.is_some() => angles -= 1,
+                _ => {}
+            }
+            after_dot = b == b'.';
+            after_at = b == b'@';
             i += 1;
             continue;
         }
-        if b == b'@' {
+        let start = i;
+        while i < clean.len() && is_word(clean[i]) {
             i += 1;
-            while i < clean.len() && clean[i].is_ascii_whitespace() {
-                i += 1;
-            }
-            let start = i;
-            while i < clean.len() && (clean[i].is_ascii_alphanumeric() || clean[i] == b'_') {
-                i += 1;
-            }
-            let attr = std::str::from_utf8(&clean[start..i]).unwrap_or("");
-            if matches!(attr, "group" | "binding" | "vertex" | "fragment" | "compute" | "workgroup_size") {
-                return Err(Error::new(format!("material shader must not declare @{attr}")));
-            }
-            prev_fn = false;
-            prev_dot = false;
-            continue;
         }
-        if b.is_ascii_alphabetic() || b == b'_' {
-            let start = i;
-            while i < clean.len() && (clean[i].is_ascii_alphanumeric() || clean[i] == b'_') {
-                i += 1;
+        let word = std::str::from_utf8(&clean[start..i]).unwrap_or("");
+        let (member, attribute) = (std::mem::take(&mut after_dot), std::mem::take(&mut after_at));
+        if attribute {
+            if matches!(word, "group" | "binding" | "vertex" | "fragment" | "compute" | "workgroup_size") {
+                return Err(Error::new(format!("material shader must not declare @{word}")));
             }
-            let ident = std::str::from_utf8(&clean[start..i]).unwrap_or("");
-            if !prev_dot && matches!(ident, "enable" | "diagnostic" | "requires") {
-                return Err(Error::new(format!("material shader must not use directive \"{ident}\"")));
-            }
-            if prev_fn && ident == "shade_custom" {
-                has_entry = true;
-            }
-            prev_fn = !prev_dot && ident == "fn";
-            prev_dot = false;
+        } else if member || angles > 0 {
             continue;
+        } else if matches!(word, "enable" | "diagnostic" | "requires") {
+            return Err(Error::new(format!("material shader must not use directive \"{word}\"")));
+        } else if let Some(is_fn) = declaring.take() {
+            names.push((word.to_owned(), is_fn));
+        } else if braces == 0 {
+            declaring = match word {
+                "fn" => Some(true),
+                "struct" | "alias" | "const" | "override" | "var" => Some(false),
+                _ => None,
+            };
         }
-        prev_fn = false;
-        prev_dot = false;
-        i += 1;
     }
-    if !has_entry {
-        return Err(Error::new("material shader must define fn shade_custom(input: CustomInput) -> vec4f"));
+    Ok(names)
+}
+
+fn check_wgsl_names(names: &[(String, bool)], what: &str, reserved: &[&str]) -> Result<()> {
+    match names.iter().find(|(name, _)| name.starts_with("nsh_") || reserved.contains(&name.as_str())) {
+        Some((name, _)) => Err(Error::new(format!(
+            "material shader {what} declares \"{name}\", a name the renderer defines; rename it"
+        ))),
+        None => Ok(()),
     }
-    Ok(())
 }
 
 #[derive(Clone, Debug)]
@@ -498,7 +584,10 @@ pub struct Texture {
     pub offset: Vec2,
     pub rotation: f32,
     pub linear: bool,
+    /// Which of the mesh's UV sets the map reads, 0 or 1; a base colour map always reads set 0.
+    pub uv_set: u8,
     pub(crate) raw_rgba8: Option<Vec<u8>>,
+    unconverted_rgba8: Option<Vec<u8>>,
 }
 
 pub(crate) fn srgb_u8_to_linear_lut() -> &'static [f32; 256] {
@@ -540,7 +629,9 @@ impl Texture {
             offset: Vec2::ZERO,
             rotation: 0.0,
             linear: false,
+            uv_set: 0,
             raw_rgba8: Some(rgba.to_vec()),
+            unconverted_rgba8: None,
         })
     }
 
@@ -576,17 +667,24 @@ impl Texture {
             offset: Vec2::ZERO,
             rotation: 0.0,
             linear: true,
+            uv_set: 0,
             raw_rgba8: Some(rgba.to_vec()),
+            unconverted_rgba8: None,
         })
     }
 
     pub fn from_encoded(bytes: &[u8]) -> Result<Self> {
-        let (width, height, rgba) = decode_encoded(bytes, "a texture")?;
-        Self::from_srgb_rgba8(width, height, &rgba)
+        let Decoded { width, height, rgba, icc } = decode_encoded(bytes, "a texture")?;
+        let Some(srgb) = icc.and_then(|icc| to_srgb(&rgba, &icc)) else {
+            return Self::from_srgb_rgba8(width, height, &rgba);
+        };
+        let mut texture = Self::from_srgb_rgba8(width, height, &srgb)?;
+        texture.unconverted_rgba8 = Some(rgba);
+        Ok(texture)
     }
 
     pub fn from_encoded_linear(bytes: &[u8]) -> Result<Self> {
-        let (width, height, rgba) = decode_encoded(bytes, "a texture")?;
+        let Decoded { width, height, rgba, .. } = decode_encoded(bytes, "a texture")?;
         Self::from_linear_rgba8(width, height, &rgba)
     }
 
@@ -594,7 +692,7 @@ impl Texture {
         if self.linear {
             return self.clone();
         }
-        let mut out = if let Some(raw) = &self.raw_rgba8 {
+        let mut out = if let Some(raw) = self.unconverted_rgba8.as_ref().or(self.raw_rgba8.as_ref()) {
             Self::from_linear_rgba8(self.width, self.height, raw).expect("raw_rgba8 matches dimensions")
         } else {
             let texels = self
@@ -621,7 +719,9 @@ impl Texture {
                 offset: self.offset,
                 rotation: self.rotation,
                 linear: true,
+                uv_set: self.uv_set,
                 raw_rgba8: None,
+                unconverted_rgba8: None,
             }
         };
         out.wrap_u = self.wrap_u;
@@ -630,6 +730,7 @@ impl Texture {
         out.repeat = self.repeat;
         out.offset = self.offset;
         out.rotation = self.rotation;
+        out.uv_set = self.uv_set;
         out
     }
 
@@ -673,17 +774,29 @@ impl Texture {
     }
 }
 
-pub(crate) fn decode_encoded(bytes: &[u8], what: &str) -> Result<(u32, u32, Vec<u8>)> {
+pub(crate) struct Decoded {
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) rgba: Vec<u8>,
+    pub(crate) icc: Option<Vec<u8>>,
+}
+
+pub(crate) fn decode_encoded(bytes: &[u8], what: &str) -> Result<Decoded> {
     if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
         return decode_webp(bytes, what);
     }
     let decoded = image::load_from_memory(bytes)
         .map_err(|error| Error::new(format!("{what} is not a readable PNG, JPEG or WebP: {error}")))?;
     let rgba = decoded.to_rgba8();
-    Ok((rgba.width(), rgba.height(), rgba.into_raw()))
+    let icc = ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()
+        .and_then(|reader| reader.into_decoder().ok())
+        .and_then(|mut decoder| decoder.icc_profile().ok().flatten());
+    Ok(Decoded { width: rgba.width(), height: rgba.height(), rgba: rgba.into_raw(), icc })
 }
 
-fn decode_webp(bytes: &[u8], what: &str) -> Result<(u32, u32, Vec<u8>)> {
+fn decode_webp(bytes: &[u8], what: &str) -> Result<Decoded> {
     let mut decoder = image_webp::WebPDecoder::new(Cursor::new(bytes))
         .map_err(|error| Error::new(format!("{what} is not a readable WebP: {error}")))?;
     let (width, height) = decoder.dimensions();
@@ -699,7 +812,8 @@ fn decode_webp(bytes: &[u8], what: &str) -> Result<(u32, u32, Vec<u8>)> {
     } else {
         buffer.as_chunks::<3>().0.iter().flat_map(|pixel| [pixel[0], pixel[1], pixel[2], 255]).collect()
     };
-    Ok((width, height, rgba))
+    let icc = decoder.icc_profile().ok().flatten();
+    Ok(Decoded { width, height, rgba, icc })
 }
 
 #[derive(Clone, Debug)]
@@ -729,9 +843,11 @@ pub struct Material {
     pub texture: Option<Arc<Texture>>,
     pub emissive_map: Option<Arc<Texture>>,
     pub normal_map: Option<Arc<Texture>>,
+    pub normal_scale: f32,
     pub roughness_map: Option<Arc<Texture>>,
     pub metalness_from_roughness: bool,
     pub ao_map: Option<Arc<Texture>>,
+    pub ao_strength: f32,
     pub shadow_catcher: Option<f32>,
     pub cast_shadow: bool,
     pub receive_shadow: bool,
@@ -773,9 +889,11 @@ impl Default for Material {
             texture: None,
             emissive_map: None,
             normal_map: None,
+            normal_scale: 1.0,
             roughness_map: None,
             metalness_from_roughness: false,
             ao_map: None,
+            ao_strength: 1.0,
             shadow_catcher: None,
             cast_shadow: true,
             receive_shadow: true,
@@ -807,6 +925,17 @@ impl Material {
             AlphaMode::Blend => true,
             AlphaMode::Auto => self.color.w < 1.0 || self.texture.as_ref().is_some_and(|texture| texture.has_alpha),
         }
+    }
+
+    /// The dielectric's reflectance at normal incidence.
+    pub(crate) fn f0(&self) -> f32 {
+        // why: the formula rounds away from 0.04 at the default ior
+        if self.ior == DEFAULT_IOR { 0.04 } else { ((self.ior - 1.0) / (self.ior + 1.0)).powi(2) }
+    }
+
+    #[cfg(feature = "gpu")]
+    pub(crate) fn displaces(&self) -> bool {
+        self.shader.as_ref().is_some_and(|shader| shader.vertex_wgsl.is_some())
     }
 
     pub fn has_extra_maps(&self) -> bool {
@@ -866,6 +995,18 @@ impl Material {
             if let Some(tex) = texture {
                 tex.check(slot)?;
             }
+        }
+        if self.texture.as_ref().is_some_and(|texture| texture.uv_set != 0) {
+            return Err(Error::new("material map must read UV set 0"));
+        }
+        if !self.normal_scale.is_finite() {
+            return Err(Error::new(format!("material normal scale must be finite, not {}", self.normal_scale)));
+        }
+        if !(0.0..=1.0).contains(&self.ao_strength) {
+            return Err(Error::new(format!("material ao strength must be from 0 to 1, not {}", self.ao_strength)));
+        }
+        if !(self.ior.is_finite() && self.ior >= 0.0) {
+            return Err(Error::new(format!("a material's ior must be a finite number 0 or above, not {}", self.ior)));
         }
         if self.transmission != 0.0 {
             let field = |name: &str, value: f32, range: &str, valid: bool| {
@@ -1012,6 +1153,34 @@ pub(crate) fn check_reflector(
     Ok(())
 }
 
+pub(crate) fn check_contact_shadows(
+    width: f32,
+    depth: f32,
+    height: f32,
+    blur: f32,
+    opacity: f32,
+    color: Vec3,
+    matrix: &Mat4,
+) -> Result<()> {
+    let fail = |problem: String| Err(Error::new(format!("ContactShadows3D: {problem}")));
+    check_transform(matrix).map_err(|error| Error::new(format!("ContactShadows3D: {}", error.message())))?;
+    for (name, value) in [("width", width), ("depth", depth), ("height", height)] {
+        if !(value.is_finite() && value > 0.0) {
+            return fail(format!("{name} must be a finite number above 0, not {value}"));
+        }
+    }
+    if !(blur.is_finite() && blur >= 0.0) {
+        return fail(format!("blur must be a finite number of 0 or more, not {blur}"));
+    }
+    if !(0.0..=1.0).contains(&opacity) {
+        return fail(format!("opacity must be from 0 to 1, not {opacity}"));
+    }
+    if !color.is_finite() || color.min_element() < 0.0 {
+        return fail("color must be finite and non-negative".to_owned());
+    }
+    Ok(())
+}
+
 pub fn check_clip_plane(plane: Vec4) -> Result<Vec4> {
     if !plane.is_finite() {
         return Err(Error::new("material clipPlane must be finite numbers"));
@@ -1066,6 +1235,12 @@ pub enum Object {
         color: Vec4,
         matrix: Mat4,
     },
+    LineSegments {
+        segments: Vec<[Vec3; 2]>,
+        width: f32,
+        color: Vec4,
+        matrix: Mat4,
+    },
     Points {
         positions: Vec<Vec3>,
         colors: Vec<Vec4>,
@@ -1097,6 +1272,15 @@ pub enum Object {
         reflectivity: f32,
         fresnel: f32,
         roughness: f32,
+    },
+    ContactShadows {
+        width: f32,
+        depth: f32,
+        matrix: Mat4,
+        height: f32,
+        blur: f32,
+        opacity: f32,
+        color: Vec3,
     },
 }
 
@@ -1298,6 +1482,8 @@ pub struct PostFx {
     pub grain_seed: u32,
     pub lut: Option<Arc<Lut3D>>,
     pub lut_intensity: f32,
+    pub halation: f32,
+    pub halation_threshold: f32,
 }
 
 impl Default for PostFx {
@@ -1311,6 +1497,8 @@ impl Default for PostFx {
             grain_seed: 0,
             lut: None,
             lut_intensity: 1.0,
+            halation: 0.0,
+            halation_threshold: 0.8,
         }
     }
 }
@@ -1353,6 +1541,18 @@ impl PostFx {
                 self.lut_intensity
             )));
         }
+        if !(self.halation.is_finite() && (0.0..=1.0).contains(&self.halation)) {
+            return Err(Error::new(format!(
+                "Scene3D: post halation must be finite and from 0 to 1, not {}",
+                self.halation
+            )));
+        }
+        if !(self.halation_threshold.is_finite() && (0.0..=1.0).contains(&self.halation_threshold)) {
+            return Err(Error::new(format!(
+                "Scene3D: post halationThreshold must be finite and from 0 to 1, not {}",
+                self.halation_threshold
+            )));
+        }
         if let Some(lut) = &self.lut {
             lut.check()?;
         }
@@ -1365,6 +1565,7 @@ impl PostFx {
             || self.saturation != 1.0
             || self.contrast != 1.0
             || self.grain > 0.0
+            || self.halation > 0.0
             || (self.lut.is_some() && self.lut_intensity > 0.0)
     }
 }

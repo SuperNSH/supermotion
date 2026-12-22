@@ -6,7 +6,8 @@ use std::{
 
 use nsh_core::{FamilyName, for_each_font_family};
 use skia_safe::{
-    Data, Font, FontMgr, FontStyle, FourByteTag, Path, PathVerb, Point, Typeface, Unichar,
+    Data, Font, FontArguments, FontMgr, FontStyle, FourByteTag, Path, PathVerb, Point, Typeface, Unichar,
+    font_arguments::{VariationPosition, variation_position},
     font_style::{Slant, Weight},
     textlayout::{FontCollection, TypefaceFontProvider},
 };
@@ -165,13 +166,63 @@ impl FontRegistry {
     }
 
     fn outline_face(&self, family: &str, weight: u16) -> Result<Typeface, String> {
-        let registered =
-            self.lock().iter().find(|font| font.family.eq_ignore_ascii_case(family)).map(|font| font.typeface.clone());
-        if let Some(typeface) = registered {
-            return Ok(typeface);
+        let mut faces: Vec<Typeface> = self
+            .lock()
+            .iter()
+            .filter(|font| font.family.eq_ignore_ascii_case(family))
+            .map(|font| font.typeface.clone())
+            .collect();
+        if !faces.is_empty() {
+            let bundled = bundled_faces().into_iter().filter(|(name, _)| name.eq_ignore_ascii_case(family));
+            faces.extend(bundled.map(|(_, face)| face));
+            return closest_face(faces, f32::from(weight)).ok_or_else(|| format!("{family} has no usable face"));
         }
         bundled_upright_face(family, weight)
             .ok_or_else(|| format!("no font named {family}: register it, or use {DEFAULT_FONT_FAMILY}"))
+    }
+}
+
+fn closest_face(faces: Vec<Typeface>, weight: f32) -> Option<Typeface> {
+    let ranked = faces.into_iter().map(|face| {
+        let axis = weight_axis(&face);
+        let nearest = match axis {
+            Some((lightest, heaviest)) => weight.clamp(lightest, heaviest),
+            None => *face.font_style().weight() as f32,
+        };
+        (face, axis.is_some(), nearest)
+    });
+    let (face, variable, nearest) = ranked.min_by(|(a, _, at), (b, _, bt)| {
+        let slanted = |face: &Typeface| face.font_style().slant() != Slant::Upright;
+        slanted(a).cmp(&slanted(b)).then_with(|| {
+            let (a, b) = (css_weight_distance(weight, *at), css_weight_distance(weight, *bt));
+            a.0.cmp(&b.0).then(a.1.total_cmp(&b.1))
+        })
+    })?;
+    if !variable {
+        return Some(face);
+    }
+    let coordinates = [variation_position::Coordinate { axis: WGHT, value: nearest }];
+    let arguments = FontArguments::new().set_variation_design_position(VariationPosition { coordinates: &coordinates });
+    face.clone_with_arguments(&arguments)
+}
+
+fn weight_axis(face: &Typeface) -> Option<(f32, f32)> {
+    let axes = face.variation_design_parameters()?;
+    axes.iter().find(|axis| axis.tag == WGHT).map(|axis| (axis.min, axis.max))
+}
+
+// why: CSS font matching looks from 400-500 up to 500 first, below 400 for lighter faces first, above 500 for heavier.
+fn css_weight_distance(wanted: f32, weight: f32) -> (u8, f32) {
+    let distance = (wanted - weight).abs();
+    let preferred = match wanted {
+        w if w < 400.0 => weight <= wanted,
+        w if w > 500.0 => weight >= wanted,
+        _ => (wanted..=500.0).contains(&weight),
+    };
+    match (preferred, wanted) {
+        (true, _) => (0, distance),
+        (false, w) if (400.0..=500.0).contains(&w) && weight > 500.0 => (2, distance),
+        _ => (1, distance),
     }
 }
 
@@ -373,7 +424,7 @@ impl FontSet {
                     font.family.clone()
                 }
             };
-            if typeface.variation_design_parameters().is_some_and(|axes| axes.iter().any(|axis| axis.tag == WGHT)) {
+            if weight_axis(&typeface).is_some() {
                 self.weight_axis.push((name.clone(), typeface.font_style().weight()));
             }
             self.faces.push((name, typeface));

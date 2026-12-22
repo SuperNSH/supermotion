@@ -1,4 +1,7 @@
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
+};
 
 use rustc_hash::FxHashMap;
 
@@ -36,7 +39,12 @@ type Cell = Arc<Mutex<Option<Made>>>;
 #[derive(Clone)]
 pub struct ImageStore {
     inner: Arc<Mutex<Store>>,
+    animated_svgs: Arc<Mutex<BTreeMap<String, Reported>>>,
 }
+
+type Reported = bool;
+
+const INLINE_SVG: &str = "inline SVG";
 
 impl ImageStore {
     pub fn new(byte_limit: usize) -> Self {
@@ -45,7 +53,28 @@ impl ImageStore {
             masks: Lru::new(byte_limit / MASK_SHARE),
             pending: FxHashMap::default(),
         };
-        Self { inner: Arc::new(Mutex::new(store)) }
+        Self { inner: Arc::new(Mutex::new(store)), animated_svgs: Arc::default() }
+    }
+
+    pub fn note_animated_svg(&self, source: &str) {
+        let name = if source.is_empty() || source.starts_with("data:") { INLINE_SVG } else { source };
+        self.animated_svgs().entry(name.to_owned()).or_insert(false);
+    }
+
+    pub fn animated_svg_names(&self) -> Vec<String> {
+        self.animated_svgs().keys().cloned().collect()
+    }
+
+    pub fn take_unreported_animated_svgs(&self) -> Vec<String> {
+        let mut noted = self.animated_svgs();
+        noted
+            .iter_mut()
+            .filter_map(|(name, reported)| (!std::mem::replace(reported, true)).then(|| name.clone()))
+            .collect()
+    }
+
+    fn animated_svgs(&self) -> MutexGuard<'_, BTreeMap<String, Reported>> {
+        self.animated_svgs.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     pub(crate) fn get_or_make(&self, key: Key, make: impl FnOnce() -> Made) -> Made {

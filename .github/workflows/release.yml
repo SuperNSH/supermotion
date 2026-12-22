@@ -56,6 +56,7 @@ jobs:
     needs: prepare
     name: build (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
+    container: ${{ matrix.container }}
     timeout-minutes: 180
     permissions:
       contents: write
@@ -66,13 +67,21 @@ jobs:
           - os: macos-latest
             target: aarch64-apple-darwin
             exe: supermotion
-          - os: ubuntu-22.04
+          # why: a binary needs the glibc it was linked against or a newer one, and GitHub retires the ubuntu-22.04 runner on 2027-04-17.
+          - os: ubuntu-latest
+            container: ubuntu:22.04
+            glibc: "2.35"
             target: x86_64-unknown-linux-gnu
             exe: supermotion
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             exe: supermotion.exe
     steps:
+      - name: Install the tools a runner has and the container lacks
+        if: matrix.container
+        run: |
+          apt-get update
+          apt-get install -y build-essential ca-certificates curl gh git sudo
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
         with:
@@ -97,6 +106,20 @@ jobs:
         run: choco install -y ffmpeg llvm --no-progress
       - name: Build supermotion
         run: cargo build --release --locked -p supermotion
+      - name: Check the glibc the binary needs
+        if: matrix.glibc
+        shell: bash
+        env:
+          EXE: ${{ matrix.exe }}
+          GLIBC: ${{ matrix.glibc }}
+        run: |
+          set -euo pipefail
+          needed="$(objdump -T "target/release/$EXE" | grep -o 'GLIBC_[0-9.]*' | sed 's/^GLIBC_//' | sort -Vu | tail -n 1)"
+          echo "needs glibc $needed"
+          if [ "$(printf '%s\n' "$needed" "$GLIBC" | sort -V | tail -n 1)" != "$GLIBC" ]; then
+            echo "the binary needs glibc $needed, and releases support $GLIBC" >&2
+            exit 1
+          fi
       - name: Smoke test
         shell: bash
         env:

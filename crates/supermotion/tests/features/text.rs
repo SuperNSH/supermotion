@@ -149,3 +149,99 @@ fn number_wheel_rejects_pixel_like_digit_width() {
     let message = error.to_string();
     assert!(message.contains("em-multiplier") && message.contains("0.62") && message.contains("34"), "{message}");
 }
+
+fn variants(which: &str, text: &str, to: f64, variant: Value) -> Picture {
+    still("variants.tsx", json!({ "which": which, "text": text, "to": to, "variant": variant }), 120)
+}
+
+fn right_of(which: &str, text: &str, variant: Value) -> usize {
+    rightmost_ink(&variants(which, text, 1111.0, variant)).unwrap_or_else(|| panic!("{which} paints {text}"))
+}
+
+#[test]
+fn a_counter_does_not_move_what_follows_its_digits() {
+    let end = |to: f64| rightmost_ink(&variants("counter", "", to, json!("normal"))).expect("the counter paints");
+    assert_eq!(end(1111.0), end(8888.0), "tabular figures give every count of four digits one width");
+}
+
+#[test]
+fn a_counter_takes_the_figures_it_is_asked_for() {
+    let end = |to: f64| {
+        rightmost_ink(&variants("counter-variant", "", to, json!(["proportional-nums"]))).expect("the counter paints")
+    };
+    assert!(end(1111.0) + 10 < end(8888.0), "proportional ones are narrower than proportional eights");
+}
+
+#[test]
+fn every_text_component_measures_and_paints_the_font_variant_it_is_given() {
+    let tabular = || json!(["tabular-nums"]);
+    let plain = right_of("plain", "1111|", tabular());
+    assert!(
+        right_of("plain", "1111|", json!("normal")) + 10 < plain,
+        "the variant widens the ones of the bundled Inter"
+    );
+    for which in [
+        "animated",
+        "typewriter",
+        "scramble",
+        "outline",
+        "gradient",
+        "highlight",
+        "underline",
+        "rolling",
+        "blur",
+        "morph",
+    ] {
+        let end = right_of(which, "1111|", tabular());
+        assert!(end.abs_diff(plain) <= 1, "{which} ends at column {end}, the plain text at {plain}");
+    }
+    let measured = right_of("measured", "1111|", tabular());
+    assert!(measured.abs_diff(plain) <= 6, "the measured width ends at column {measured}, the plain text at {plain}");
+}
+
+#[test]
+fn fit_text_fits_the_variant_it_paints() {
+    let right = rightmost_ink(&variants("fit", "11111111", 300.0, json!("tabular-nums"))).expect("the text paints");
+    assert!((270..=301).contains(&right), "eight tabular ones fill 300 points without passing them: column {right}");
+}
+
+#[test]
+fn an_unknown_font_variant_fails_the_render_by_name() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let entry = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/text/variants.tsx");
+    let mut job = StillJob::new(entry, dir.path().join("variant.png"));
+    job.props = Some(json!({ "which": "counter-variant", "text": "", "to": 1, "variant": "tabular" }));
+    let message = render_still(&job).expect_err("tabular is not a font variant").to_string();
+    assert!(message.contains("Counter") && message.contains("tabular-nums"), "{message}");
+}
+
+#[test]
+fn scramble_settles_whole_characters_never_a_part_of_an_emoji() {
+    let clusters = [
+        "\u{1F469}\u{200D}\u{1F4BB}",
+        "\u{1F1FA}\u{1F1F8}",
+        "\u{1F44D}\u{1F3FD}",
+        "e\u{301}",
+        "1\u{FE0F}\u{20E3}",
+        "\u{E01}\u{E33}",
+        "\u{1100}\u{1161}\u{11A8}",
+        "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}",
+        "\u{928}\u{93F}",
+        "z",
+    ];
+    let text = clusters.concat();
+    for settled in [1, 4, 8] {
+        let plain = format!("{}{}", clusters[..settled].concat(), "x".repeat(clusters.len() - settled));
+        let expected = still("clusters.tsx", json!({ "plain": plain }), settled as u32);
+        let scrambled = still("clusters.tsx", json!({ "text": text, "charset": "x" }), settled as u32);
+        assert_eq!(differing(&expected, &scrambled), 0, "after {settled} characters the text reads {plain:?}");
+    }
+}
+
+#[test]
+fn a_scramble_charset_of_emoji_draws_each_whole() {
+    let coder = "\u{1F469}\u{200D}\u{1F4BB}";
+    let expected = still("clusters.tsx", json!({ "plain": coder.repeat(3) }), 0);
+    let scrambled = still("clusters.tsx", json!({ "text": "abc", "charset": coder }), 0);
+    assert_eq!(differing(&expected, &scrambled), 0);
+}

@@ -19,7 +19,7 @@ Common props (`BlockBase`): `durationInFrames` (fades out over its last 12 frame
 | `BrowserFrame` | `url?, theme?: "auto" \| "dark" \| "light", children?` | Browser window with traffic lights and address bar around `children`. |
 | `PhoneFrame` | `theme?: "auto" \| "dark" \| "light", children?` | Phone bezel around `children`. |
 | `LaptopFrame` | `children?` | Laptop lid and base around `children`. |
-| `StatCard` | `value, label, prefix?, suffix?, decimals?, countFrames? = 48, kicker?, footnote?, accentRule?` | Animated KPI card; hairline editorial styling under flat themes, responsive to numeric `style.width`. |
+| `StatCard` | `value, label, prefix?, suffix?, decimals?, countFrames? = 48, kicker?, footnote?, accentRule?` | Animated KPI card; hairline editorial styling under flat themes, responsive to numeric `style.width`. The numeral uses tabular figures. |
 | `TitleCard` | `title, subtitle?, eyebrow?, align?` | Full-frame title with accent rule, eyebrow, and subtitle. |
 | `LowerThird` | `name, title?, side?` | Left or right name/role lower third. |
 | `QuoteCard` | `quote, author?, role?` | Full-frame pull quote with accent mark and attribution. |
@@ -73,7 +73,7 @@ Tokenization runs in the renderer via syntect (`code-tokenize` kit call) over ba
 
 ## 3. Measured & Kinetic Text
 
-Layout and splitting run through the renderer's own font shaping so animated glyphs land exactly where a static paragraph puts them. Every component accepts `TextFont` props (`fontFamily`, `fontSize = 48`, `fontWeight = 400`, `fontStyle`, `letterSpacing`, `lineHeight`, `textAlign`, `color`).
+Layout and splitting run through the renderer's own font shaping so animated glyphs land exactly where a static paragraph puts them. Every component accepts `TextFont` props (`fontFamily`, `fontSize = 48`, `fontWeight = 400`, `fontStyle`, `fontVariant`, `letterSpacing`, `lineHeight`, `textAlign`, `color`). `fontVariant` takes what an NSH `<Text>` takes (`"small-caps"`, `"oldstyle-nums"`, `"lining-nums"`, `"tabular-nums"`, `"proportional-nums"`, one string or an array); measuring and painting both use it. `Counter`, `NumberWheel` and `CountFlip` default to `tabular-nums`, so a counting number does not shift what follows it; pass `["proportional-nums"]` for the font's own spacing.
 
 | Export | Signature / Props | Notes |
 |---|---|---|
@@ -86,9 +86,9 @@ Layout and splitting run through the renderer's own font shaping so animated gly
 | `AnimatedText` | `<AnimatedText by? = "word" preset? = "rise" stagger? duration? = 18 delay? maxWidth? maxLines?>text</AnimatedText>` | Splits by `char`, `word`, or `line` (`textPresets`: `rise`, `fade`, `drop`, `scale`, `blur`, `wave`, `flip`, `slide`, `typewriter`, `bounce`). |
 | `textPresets` | `readonly TextPreset[]` | The 10 `AnimatedText` presets. |
 | `Typewriter` | `<Typewriter speed cursor delay maxWidth>text</Typewriter>` | Fixed-position character reveal (no layout jitter). |
-| `Counter` | `<Counter from? to durationInFrames? decimals? separators? prefix? suffix? format? easing? />` | Animated counter (`format` overrides `prefix`/`suffix`). |
+| `Counter` | `<Counter from? to durationInFrames? decimals? separators? prefix? suffix? format? easing? />` | Animated counter in tabular figures (`format` overrides `prefix`/`suffix`). |
 | `NumberWheel` | `<NumberWheel from? to durationInFrames? decimals? digitWidth? = 0.62 separators? = "," />` | Rolling digit wheels (`>= 0`, max `value * 10^decimals < 2^53`). **`digitWidth` is an em-multiplier in `(0, 4]` (default `0.62`), NOT pixels!** Passing `digitWidth={60}` throws. |
-| `Scramble` | `<Scramble delay? durationInFrames? charset?>text</Scramble>` | Random glyphs settling left-to-right. |
+| `Scramble` | `<Scramble delay? durationInFrames? charset?>text</Scramble>` | Random glyphs settling left-to-right. Text and `charset` split by grapheme cluster, so an emoji or an accented letter settles whole. |
 | `OutlineText` | `<OutlineText strokeColor strokeWidth color>text</OutlineText>` | Round-join stroked text behind fill. |
 | `GradientText` | `<GradientText colors angle? shift?>text</GradientText>` | Linear gradient fill (`shift` loops in pt/frame). |
 | `HighlightText` | `<HighlightText highlight delay? stagger? duration?>text</HighlightText>` | Sweeping highlight behind each word. |
@@ -96,7 +96,7 @@ Layout and splitting run through the renderer's own font shaping so animated gly
 | `RollingText` | `<RollingText from to delay? stagger? duration? />` | Character-by-character vertical roll from `from` to `to`. |
 | `TextPath` | `<TextPath points width height progress offset?>text</TextPath>` | Characters placed along a polyline (`progress` accessor to animate; fails if text exceeds path length). |
 
-Limits: Arabic, Indic, Khmer, Myanmar, and Tibetan split by word rather than character to preserve shaping. Live preview has no renderer layout kit and falls back to ~0.56 em width estimates.
+Limits: Arabic, Indic, Khmer, Myanmar, and Tibetan split by word rather than character to preserve shaping; everything else splits by Unicode grapheme cluster (UAX #29), never inside an emoji sequence, a flag or a combining mark. Live preview has no renderer layout kit and falls back to ~0.56 em width estimates.
 
 ## 4. TeX Maths (`Tex`, `TexWrite`, `TexMorph`)
 

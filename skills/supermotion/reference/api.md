@@ -30,7 +30,7 @@ Direct exports of `tsx/index.tsx` (re-exported from `supermotion`):
 | `Video` | `<Video src trimStart? trimEnd? playbackRate? muted? loop? reverse? freezeAt? ...SoundProps />` | Decodes a video clip frame by frame; see `reference/media-fx.md`. |
 | `AnimatedImage` | `<AnimatedImage src trimStart? trimEnd? playbackRate? loop? reverse? freezeAt? />` | Plays animated `.gif`, `.webp`, or `.apng`; see `reference/media-fx.md`. |
 | `useMediaInfo` | `(src: string) => () => MediaInfo \| null` | Probes duration, dimensions, fps, and stream flags; see `reference/media-fx.md`. |
-| `interpolate` | `(input, inputRange, outputRange, options?) => number` | Maps `input` across ranges (`easing`, `extrapolateLeft`/`Right`: `"extend" \| "clamp" \| "identity"`). |
+| `interpolate` | `(input, inputRange, outputRange, options?) => number` | Maps `input` across ranges (`easing`, `extrapolateLeft`/`Right`: `"extend" \| "clamp" \| "identity" \| "wrap"`). |
 | `interpolateColors` | `(input, inputRange, colors, options?) => string` | Color interpolation; `options.space`: `"rgb"` (default), `"oklab"`, `"oklch"`, `"hsl"`. |
 | `spring` | `({ frame, fps, config?, from?, to?, durationInFrames?, delay?, velocity? }) => number` | Damped spring (`config`: `{ damping?, stiffness?, mass?, overshootClamping? }`). |
 | `springPresets` | `{ gentle, snappy, bouncy, stiff, wobbly }` | Standard spring configs (120/20, 300/30, 200/10, 400/36, 180/12). |
@@ -38,7 +38,7 @@ Direct exports of `tsx/index.tsx` (re-exported from `supermotion`):
 | `Easing` | `{ linear, ease, quad, cubic, poly, sin, circle, exp, elastic, back, bounce, bezier, in, out, inOut, ... }` | Easing curves and combinators (includes `Ease` curves). |
 | `stagger` | `(index: number, each: number) => number` | Returns `index * each` frame offset. |
 | `random` | `(seed: string \| number) => number` | Deterministic number in `[0, 1)` from `seed`. |
-| `noise` | `(x: number, y?: number, z?: number) => number` | Deterministic smooth noise. |
+| `noise` | `(x: number, seed: number = 0) => number` | Smooth 1-D value noise in `-1..1`; different seeds are different curves. |
 | `transitionSeries` | `(items: TransitionItem[]) => JSX.Element[]` | Lays out scenes joined by overlapping transitions; call inline in JSX. |
 | `transitionSeriesDuration` | `(items: TransitionItem[], fps?: number) => number` | Total frame count of a `transitionSeries` (pass `fps` when using `springTiming`). |
 | `linearTiming` | `({ durationInFrames, easing? }) => LinearTiming` | Fixed-length transition timing. |
@@ -186,7 +186,7 @@ Types: `GlossyJellyProps`, `GooeyMorphProps`, `GlassPillProps`, `BlurRevealTextP
 |---|---|
 | `useCurrentFrame()` returns number | Returns accessor `frame()` — call inside JSX |
 | `<Series>` / `<TransitionSeries>` | Inline `series([...])` / `transitionSeries([...])` |
-| `div`, `span`, `className`, CSS files | `View`, `Text`, `Img` from `"nsh"`, `style` object / Tailwind `class`, numbers in points |
+| `div`, `span`, `className`, CSS files | `View`, `Text` from `"nsh"`, `Img` from `"supermotion"`, `style` object / Tailwind `class`, numbers in points |
 | `staticFile()` / `getInputProps()` | `import asset from "./file"` / `defaultProps` + `--props` + `Schema` |
 | `<OffthreadVideo>` / `<Gif>` | `<Video>` / `<AnimatedImage>` (`trimStart`/`trimEnd` in seconds) |
 | `@remotion/player` | `supermotion/player` (`<Player>`, `<Thumbnail>`, `createPlayerController`) |
