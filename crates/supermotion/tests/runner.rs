@@ -313,6 +313,55 @@ fn a_new_runner_starts_with_the_checkouts_lock() {
     assert_eq!(std::fs::read(runner.join("Cargo.lock")).unwrap(), std::fs::read(checkout).unwrap());
 }
 
+fn checkout(dir: &Path, version: &str, lock: &str) -> PathBuf {
+    let checkout = dir.join("checkout");
+    let krate = checkout.join("crates").join("supermotion");
+    std::fs::create_dir_all(&krate).unwrap();
+    std::fs::write(checkout.join("Cargo.toml"), format!("[workspace.package]\nversion = \"{version}\"\n")).unwrap();
+    std::fs::write(krate.join("Cargo.toml"), "[package]\nname = \"supermotion\"\nversion.workspace = true\n").unwrap();
+    std::fs::write(checkout.join("Cargo.lock"), lock).unwrap();
+    checkout
+}
+
+#[test]
+fn a_checkout_of_another_version_is_refused_before_cargo_runs() {
+    let dir = scratch("version");
+    let entry = app(dir.path(), "{\"rust\": \"native\"}\n");
+    let bin = fake_toolchain(dir.path());
+    let other = checkout(dir.path(), "9.8.7", "");
+    let output = compositions(&entry, &bin, dir.path()).env("SUPERMOTION_PATH", &other).output().expect("the CLI runs");
+    assert_eq!(output.status.code(), Some(1), "{}", text(&output));
+    for part in ["is version 9.8.7", concat!("this binary is ", env!("CARGO_PKG_VERSION")), "SUPERMOTION_PATH"] {
+        assert!(text(&output).contains(part), "{part}: {}", text(&output));
+    }
+    assert!(!dir.path().join("cargo.log").exists());
+    checkout(dir.path(), env!("CARGO_PKG_VERSION"), "");
+    let output = compositions(&entry, &bin, dir.path()).env("SUPERMOTION_PATH", &other).output().expect("the CLI runs");
+    assert!(output.status.success(), "{}", text(&output));
+}
+
+#[test]
+fn a_runners_lock_is_renewed_when_the_checkouts_changes() {
+    let dir = scratch("lock-renewed");
+    let entry = app(dir.path(), "{\"rust\": \"native\"}\n");
+    let bin = fake_toolchain(dir.path());
+    let source = checkout(dir.path(), env!("CARGO_PKG_VERSION"), "# first\n");
+    let lock = dir.path().join("app").join(".supermotion").join("runner").join("Cargo.lock");
+    let run = || {
+        let output =
+            compositions(&entry, &bin, dir.path()).env("SUPERMOTION_PATH", &source).output().expect("the CLI runs");
+        assert!(output.status.success(), "{}", text(&output));
+        std::fs::read_to_string(&lock).unwrap()
+    };
+    std::fs::create_dir_all(lock.parent().unwrap()).unwrap();
+    std::fs::write(&lock, "# older\n").unwrap();
+    assert_eq!(run(), "# first\n", "a lock with no record of its source is renewed");
+    std::fs::write(&lock, "# first\n# and what cargo added\n").unwrap();
+    assert_eq!(run(), "# first\n# and what cargo added\n", "an unchanged checkout keeps cargo's additions");
+    std::fs::write(source.join("Cargo.lock"), "# second\n").unwrap();
+    assert_eq!(run(), "# second\n", "an upgraded checkout renews the lock");
+}
+
 #[test]
 fn the_preview_window_of_a_rust_app_runs_in_the_runner() {
     let dir = scratch("preview-runner");

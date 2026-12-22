@@ -30,6 +30,8 @@ const SOURCE_ENV: &str = "SUPERMOTION_PATH";
 const TARGET_DIR_ENV: &str = "CARGO_TARGET_DIR";
 /// The runner's package, and its binary.
 const PACKAGE: &str = "supermotion-runner";
+/// The checkout's `Cargo.lock` as it was when the runner's was last started from it.
+const LOCK_SEED: &str = "Cargo.lock.seed";
 /// How long a child gets to end by itself after an interrupt, then how long after SIGINT before it is killed.
 const GRACE: Duration = Duration::from_secs(5);
 const FORCE: Duration = Duration::from_secs(5);
@@ -105,6 +107,7 @@ pub(crate) fn delegate(entry: &Path) -> Result<Option<u8>, Error> {
     let Some(plan) = plan(entry)? else { return Ok(None) };
     let runner = runner_dir(&plan.app);
     let motion = motion_source(std::env::var_os(SOURCE_ENV).as_deref(), Path::new(env!("CARGO_MANIFEST_DIR")))?;
+    check_version(&motion)?;
     let dependencies = dependencies(&plan.crates, &runner)?;
     let interrupted = interrupt_flag()?;
     let checkout = motion.parent().and_then(Path::parent);
@@ -128,15 +131,53 @@ pub(crate) fn delegate(entry: &Path) -> Result<Option<u8>, Error> {
     Ok(Some(exit_code(status, interrupted.load(Ordering::SeqCst))))
 }
 
-/// Copies the checkout's `Cargo.lock` into a runner that has none, so the runner's dependencies are the versions
-/// supermotion is tested with. cargo adds what the runner needs and keeps the rest.
+/// Starts the runner's `Cargo.lock` from the checkout's, again whenever the checkout's changes, so the runner's
+/// dependencies are the versions supermotion is tested with. cargo adds what the runner needs and keeps the rest.
 fn seed_lock(runner: &Path, checkout: &Path) -> Result<(), Error> {
     let lock = runner.join("Cargo.lock");
+    let seed = runner.join(LOCK_SEED);
     let source = checkout.join("Cargo.lock");
-    if lock.exists() || !source.is_file() {
+    if !source.is_file() {
         return Ok(());
     }
-    std::fs::copy(&source, &lock).map(|_| ()).map_err(|error| Error::io(format!("copying {}", source.display()), error))
+    let text = std::fs::read(&source).map_err(|error| Error::io(format!("reading {}", source.display()), error))?;
+    if lock.exists() && std::fs::read(&seed).is_ok_and(|old| old == text) {
+        return Ok(());
+    }
+    for path in [&lock, &seed] {
+        std::fs::write(path, &text).map_err(|error| Error::io(format!("writing {}", path.display()), error))?;
+    }
+    Ok(())
+}
+
+fn check_version(motion: &Path) -> Result<(), Error> {
+    const BINARY: &str = env!("CARGO_PKG_VERSION");
+    let found = crate_version(motion)?;
+    if found == BINARY {
+        return Ok(());
+    }
+    let checkout = motion.parent().and_then(Path::parent).unwrap_or(motion).display();
+    Err(Error::runner(format!(
+        "the supermotion checkout at {checkout} is version {found}, and this binary is {BINARY}: check out v{BINARY} there, set {SOURCE_ENV} to a checkout of v{BINARY}, or install supermotion {found}"
+    )))
+}
+
+fn crate_version(dir: &Path) -> Result<String, Error> {
+    let version = |manifest: &Path, keys: &[&str]| -> Result<Option<String>, Error> {
+        let table = read_manifest(manifest)?;
+        let mut value = table.get(keys[0]);
+        for key in &keys[1..] {
+            value = value.and_then(|value| value.get(key));
+        }
+        Ok(value.and_then(toml::Value::as_str).map(str::to_owned))
+    };
+    let manifest = dir.join("Cargo.toml");
+    if let Some(own) = version(&manifest, &["package", "version"])? {
+        return Ok(own);
+    }
+    let workspace = dir.join("..").join("..").join("Cargo.toml");
+    version(&workspace, &["workspace", "package", "version"])?
+        .ok_or_else(|| Error::runner(format!("{}: no version for its package", manifest.display())))
 }
 
 /// `<app>/.supermotion/runner`: where the runner's sources and target directory are. `.supermotion/` is gitignored.
@@ -173,16 +214,18 @@ fn dependencies(crates: &[PathBuf], runner: &Path) -> Result<Vec<Dependency>, Er
 
 /// The `name` of a manifest's `[package]` table.
 fn package_name(manifest: &Path) -> Result<String, Error> {
-    let text = std::fs::read_to_string(manifest)
-        .map_err(|error| Error::io(format!("reading {}", manifest.display()), error))?;
-    let table: toml::Table =
-        toml::from_str(&text).map_err(|error| Error::runner(format!("{}: {error}", manifest.display())))?;
-    table
+    read_manifest(manifest)?
         .get("package")
         .and_then(|package| package.get("name"))
         .and_then(toml::Value::as_str)
         .map(str::to_owned)
         .ok_or_else(|| Error::runner(format!("{}: no name in its [package] table", manifest.display())))
+}
+
+fn read_manifest(manifest: &Path) -> Result<toml::Table, Error> {
+    let text = std::fs::read_to_string(manifest)
+        .map_err(|error| Error::io(format!("reading {}", manifest.display()), error))?;
+    toml::from_str(&text).map_err(|error| Error::runner(format!("{}: {error}", manifest.display())))
 }
 
 /// `to` as a path from `from`: relative when the two share a root, else absolute; always with forward slashes.
