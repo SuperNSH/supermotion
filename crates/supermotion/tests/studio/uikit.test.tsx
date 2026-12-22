@@ -93,6 +93,18 @@ test("steps are coarse with Shift, fine with Alt, held to the range and free of 
   expect([model.enter("12.5"), value, model.enter("x"), value]).toEqual([true, 0.125, false, 0.125]);
 });
 
+test("a mixed number changes every value it stands for, and a number may read and write its own notation", () => {
+  let values = [10, 40];
+  const mixed = numberModel({ value: () => null, onChange: (next) => (values = values.map(() => next)), onEach: (map) => (values = values.map(map)), min: 0, max: 100, step: 1 });
+  mixed.nudge(1, { shift: true, alt: false });
+  expect(values).toEqual([20, 50]);
+  expect([mixed.enter("*=3"), values]).toEqual([true, [60, 100]]);
+  expect([mixed.enter("+=x"), values, mixed.enter("7"), values]).toEqual([false, [60, 100], true, [7, 7]]);
+  let frame = 45;
+  const clock = numberModel({ value: () => frame, onChange: (next) => (frame = next), format: (at) => `${Math.floor(at / 30)}:${at % 30}`, parse: (typed) => (typed.includes(":") ? Number(typed.split(":")[0]) * 30 + Number(typed.split(":")[1]) : null) });
+  expect([clock.text(), clock.enter("2:5"), frame, clock.enter("+=10"), frame]).toEqual(["1:15", true, 65, true, 75]);
+});
+
 test("a gradient samples the colour between its stops", () => {
   const stops = [{ at: 0.25, color: "#000000" }, { at: 0.75, color: "#ffffff" }];
   expect([colorAt(stops, 0), colorAt(stops, 0.5), colorAt(stops, 1), mixColors("#ff000000", "#ff0000", 0.5)]).toEqual(["#000000", "#808080", "#ffffff", "#ff000080"]);

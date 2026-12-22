@@ -70,6 +70,8 @@ export const ICONS = {
   alignBottom: { line: "M2.5 13.5 H13.5", fill: "M4 3 H7 V11 H4 Z M9 6 H12 V11 H9 Z" },
   distributeX: { line: "M2.5 2.5 V13.5 M13.5 2.5 V13.5", fill: "M6 5 H10 V11 H6 Z" },
   distributeY: { line: "M2.5 2.5 H13.5 M2.5 13.5 H13.5", fill: "M5 6 H11 V10 H5 Z" },
+  matchWidth: { line: "M2.5 3 V13 M13.5 3 V13 M4.5 8 H11.5 M6.5 6 L4.5 8 L6.5 10 M9.5 6 L11.5 8 L9.5 10" },
+  matchHeight: { line: "M3 2.5 H13 M3 13.5 H13 M8 4.5 V11.5 M6 6.5 L8 4.5 L10 6.5 M6 9.5 L8 11.5 L10 9.5" },
   flipX: { line: "M8 2 V14 M5.5 4.5 V11.5 H1.5 Z M10.5 4.5 V11.5 H14.5 Z", fill: "M10.5 4.5 V11.5 H14.5 Z" },
   flipY: { line: "M2 8 H14 M4.5 5.5 H11.5 V1.5 Z M4.5 10.5 H11.5 V14.5 Z", fill: "M4.5 10.5 H11.5 V14.5 Z" },
   rotate: { line: "M13.5 8 a5.5 5.5 0 1 1 -1.7 -4 L13.5 5.5 M13.5 2 V5.5 H10" },

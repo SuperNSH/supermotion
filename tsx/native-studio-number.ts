@@ -10,6 +10,9 @@ export type Gesture = { onBegin?: () => void; onEnd?: () => void };
 export type NumberSpec = Gesture & {
   value: Live<number | null>;
   onChange: (value: number) => void;
+  onEach?: (map: (value: number) => number) => void;
+  format?: (value: number) => string;
+  parse?: (text: string) => number | null;
   min?: number;
   max?: number;
   step?: number;
@@ -95,6 +98,10 @@ class Entry {
 const RELATIVE = /^\s*([+\-*/])=(.*)$/;
 const CONTINUED = /^\s*[*/]/;
 
+function isRelative(text: string): boolean {
+  return RELATIVE.test(text) || CONTINUED.test(text);
+}
+
 export function evaluateEntry(text: string, current: number, unit?: string): number | null {
   const relative = RELATIVE.exec(text);
   const body = relative !== null ? relative[2] : CONTINUED.test(text) ? `${current}${text}` : text.replace(/^\s*=/, "");
@@ -116,8 +123,10 @@ export type NumberModel = {
   text: () => string;
   disabled: () => boolean;
   current: () => number | null;
+  mixed: () => boolean;
   stepped: (from: number, steps: number, keys: StepKeys) => number;
   nudge: (steps: number, keys: StepKeys) => void;
+  nudgeEach: (steps: number, keys: StepKeys) => void;
   enter: (text: string) => boolean;
   set: (value: number) => void;
 };
@@ -131,6 +140,10 @@ export function numberModel(spec: NumberSpec): NumberModel {
     const next = clampNumber(value, spec.min, spec.max);
     if (next !== current()) spec.onChange(next);
   };
+  const mixed = (): boolean => current() === null && spec.onEach !== undefined;
+  const each = (map: (value: number) => number): void => spec.onEach?.((value) => clampNumber(map(value), spec.min, spec.max));
+  const stored = (entered: number): number => roundTo(entered / factor(), MAX_DECIMALS + decimalsOf(1 / factor()));
+  const nudgeEach = (steps: number, keys: StepKeys): void => each((value) => stepped(value, steps, keys));
   const shown = (): number | null => {
     const value = current();
     return value === null ? null : roundTo(value * factor(), decimals());
@@ -143,20 +156,29 @@ export function numberModel(spec: NumberSpec): NumberModel {
     shown,
     text: () => {
       const value = shown();
-      return value === null ? "" : String(value);
+      if (value === null) return "";
+      return spec.format === undefined ? String(value) : spec.format(value);
     },
     disabled: () => live(spec.disabled ?? false),
     set,
     current,
+    mixed,
     stepped,
+    nudgeEach,
     nudge: (steps, keys) => {
       const value = current();
       if (value !== null) set(stepped(value, steps, keys));
+      else nudgeEach(steps, keys);
     },
     enter: (text) => {
-      const entered = evaluateEntry(text, shown() ?? 0, spec.unit);
+      if (mixed() && isRelative(text)) {
+        if (evaluateEntry(text, 1, spec.unit) === null) return false;
+        each((value) => stored(evaluateEntry(text, value * factor(), spec.unit) ?? value * factor()));
+        return true;
+      }
+      const entered = spec.parse?.(text) ?? evaluateEntry(text, shown() ?? 0, spec.unit);
       if (entered === null) return false;
-      if (entered !== shown()) set(roundTo(entered / factor(), MAX_DECIMALS + decimalsOf(1 / factor())));
+      if (entered !== shown()) set(stored(entered));
       return true;
     },
   };

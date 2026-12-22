@@ -223,14 +223,14 @@ export function ColorField(props: ColorFieldProps) {
         <View
           testID={props.testID}
           role="button"
-          accessibilityLabel={`${props.label} colour`}
+          accessibilityLabel={/colou?r$/i.test(props.label) ? props.label : `${props.label} colour`}
           accessibilityValue={{ text: color() ?? "Mixed" }}
           disabled={off()}
           style={{ height: box, width: props.compact ? box : undefined, flexDirection: "row", alignItems: "center", gap: SPACE.md, padding: 3, paddingRight: props.compact ? 3 : SPACE.md, borderRadius: RADIUS.control, borderWidth: 1, borderColor: UI.fieldLine, backgroundColor: UI.field, opacity: off() ? DISABLED_OPACITY : 1 }}
           hoverStyle={off() ? null : { borderColor: UI.lineStrong }}
           focusVisibleStyle={focusRing()}
         >
-          <View style={{ width: box - 8, height: box - 8, borderRadius: RADIUS.sm, overflow: "hidden", backgroundColor: UI.checkerLight, pointerEvents: "none" }} importantForAccessibility="no-hide-descendants">
+          <View style={{ width: box - 8, height: box - 8, borderRadius: RADIUS.sm, overflow: "hidden", backgroundColor: UI.checkerLight, boxShadow: `0 0 0 1px ${UI.fieldLine}`, pointerEvents: "none" }} importantForAccessibility="no-hide-descendants">
             <ColorSwatch color={color() ?? "transparent"} checkerboardColor={UI.checkerDark} checkerboardSize={CHECKER} style={{ width: box - 8, height: box - 8 }} />
           </View>
           {props.compact ? null : (

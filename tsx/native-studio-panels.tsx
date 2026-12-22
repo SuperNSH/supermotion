@@ -53,9 +53,9 @@ export function setSectionOpen(id: string, open: boolean): void {
   void Storage.setItem(SECTIONS_KEY, JSON.stringify(sections())).catch(() => {});
 }
 
-export function Section(props: { id: string; title: string; defaultOpen?: boolean; actions?: JSX.Element; children?: JSX.Element }) {
+export function Section(props: { id: string; title: string; defaultOpen?: boolean; expanded?: Live<boolean>; actions?: JSX.Element; children?: JSX.Element }) {
   readSections();
-  const open = () => sectionOpen(props.id, props.defaultOpen ?? true);
+  const open = () => live(props.expanded ?? false) || sectionOpen(props.id, props.defaultOpen ?? true);
   return (
     <Collapsible
       open={open()}
@@ -101,7 +101,7 @@ export type RowExtras = {
   disabled?: Live<boolean>;
 };
 
-export function PropertyRow(props: RowExtras & { label: string; scrub?: ScrubHandlers; tooltip?: string; children?: JSX.Element }) {
+export function PropertyRow(props: RowExtras & { label: string; caption?: string; scrub?: ScrubHandlers; tooltip?: string; children?: JSX.Element }) {
   const grid = GridContext();
   const off = () => live(props.disabled ?? false);
   return (
@@ -112,7 +112,7 @@ export function PropertyRow(props: RowExtras & { label: string; scrub?: ScrubHan
         tooltip={props.tooltip === undefined ? undefined : hint(() => props.tooltip ?? "")}
         style={{ width: grid.labelWidth, height: ROW_HEIGHT, flexShrink: 0, justifyContent: "center", cursor: props.scrub === undefined || off() ? "default" : "ew-resize" }}
       >
-        <Text style={{ ...TYPE.small, color: UI.textSecondary, opacity: off() ? DISABLED_OPACITY : 1, numberOfLines: 1 }}>{props.label}</Text>
+        <Text style={{ ...TYPE.small, color: UI.textSecondary, opacity: off() ? DISABLED_OPACITY : 1, numberOfLines: 1 }}>{props.caption ?? props.label}</Text>
       </View>
       <View style={{ flexGrow: 1, flexShrink: 1, flexBasis: 0, minWidth: 0, flexDirection: "row", alignItems: "center", gap: SPACE.xs }}>{props.children}</View>
       <ResetDot label={props.label} changed={props.changed ?? false} disabled={props.disabled} onReset={() => props.onReset?.()} />
@@ -123,7 +123,7 @@ export function PropertyRow(props: RowExtras & { label: string; scrub?: ScrubHan
   );
 }
 
-type RowDefault = { defaultValue?: number };
+type RowDefault = { caption?: string; defaultValue?: number };
 
 function resetTo(props: { value: Live<number | null>; onChange: (value: number) => void; defaultValue?: number }): Pick<RowExtras, "changed" | "onReset"> {
   const initial = props.defaultValue;
@@ -134,7 +134,7 @@ function resetTo(props: { value: Live<number | null>; onChange: (value: number) 
 export function NumberRow(props: NumberFieldProps & RowDefault & { keyframe?: KeyframeSlot }) {
   const model = numberModel(props);
   return (
-    <PropertyRow label={props.label} scrub={scrub(model, props).handlers} keyframe={props.keyframe} disabled={props.disabled} {...resetTo(props)}>
+    <PropertyRow label={props.label} caption={props.caption} scrub={scrub(model, props).handlers} keyframe={props.keyframe} disabled={props.disabled} {...resetTo(props)}>
       <NumberField {...props} model={model} grow />
     </PropertyRow>
   );
@@ -143,7 +143,7 @@ export function NumberRow(props: NumberFieldProps & RowDefault & { keyframe?: Ke
 export function SliderRow(props: SliderProps & RowDefault & { keyframe?: KeyframeSlot }) {
   const model = numberModel(props);
   return (
-    <PropertyRow label={props.label} scrub={scrub(model, props).handlers} keyframe={props.keyframe} disabled={props.disabled} {...resetTo(props)}>
+    <PropertyRow label={props.label} caption={props.caption} scrub={scrub(model, props).handlers} keyframe={props.keyframe} disabled={props.disabled} {...resetTo(props)}>
       <SliderField {...props} model={model} />
     </PropertyRow>
   );

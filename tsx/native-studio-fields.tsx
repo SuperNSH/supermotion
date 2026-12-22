@@ -1,4 +1,4 @@
-import { Text, View, signal, untracked, type GestureResponderEvent, type InputRef, type InputStyle, type JSX, type Modifiers, type MouseEvent, type TextStyle, type ViewRef, type ViewStyle } from "nsh";
+import { effect, Text, View, signal, untracked, type GestureResponderEvent, type InputRef, type InputStyle, type JSX, type Modifiers, type MouseEvent, type TextStyle, type ViewRef, type ViewStyle } from "nsh";
 import { Input, Select as SelectBase, Slider as SliderBase } from "nsh/base";
 
 import { Icon, type IconName } from "./native-studio-icons";
@@ -25,8 +25,8 @@ export type Scrub = { handlers: ScrubHandlers; dragging: () => boolean; dragged:
 
 export function scrub(model: NumberModel, gesture: Gesture): Scrub {
   const dragging = signal(false);
-  let from: { x: number; raw: number } | null = null;
-  let start = 0;
+  let from: { x: number; raw: number | null } | null = null;
+  let start: number | null = null;
   let keys: Modifiers | null = null;
   let moved = false;
   const finish = (): void => {
@@ -43,7 +43,7 @@ export function scrub(model: NumberModel, gesture: Gesture): Scrub {
         moved = false;
         keys = e.modifiers;
         const value = model.current();
-        if (value === null || model.disabled()) return;
+        if ((value === null && !model.mixed()) || model.disabled()) return;
         start = value;
         from = { x: e.pageX, raw: value };
       },
@@ -56,12 +56,14 @@ export function scrub(model: NumberModel, gesture: Gesture): Scrub {
           dragging.set(true);
           gesture.onBegin?.();
         }
-        from = { x: from.x + by, raw: model.stepped(from.raw, by, keys ?? e.modifiers) };
-        model.set(from.raw);
+        const held = keys ?? e.modifiers;
+        if (from.raw === null) model.nudgeEach(by, held);
+        else model.set(model.stepped(from.raw, by, held));
+        from = { x: from.x + by, raw: from.raw === null ? null : model.stepped(from.raw, by, held) };
       },
       onTouchEnd: finish,
       onTouchCancel: () => {
-        if (dragging()) model.set(start);
+        if (dragging() && start !== null) model.set(start);
         finish();
       },
       // why: a touch event keeps the modifier keys of the press, and only mouse moves report the ones held now.
@@ -97,6 +99,7 @@ export type NumberFieldProps = NumberSpec & {
   grow?: boolean;
   testID?: string;
   model?: NumberModel;
+  scope?: () => unknown;
 };
 
 export function NumberField(props: NumberFieldProps) {
@@ -118,6 +121,10 @@ export function NumberField(props: NumberFieldProps) {
     if (keep && draft().trim() !== "") model.enter(draft());
     editing.set(false);
   };
+  effect(() => {
+    props.scope?.();
+    untracked(() => close(false));
+  });
   const leave = (keep: boolean): void => {
     close(keep);
     queueMicrotask(() => box?.focus());
