@@ -29,7 +29,10 @@ mod yuv;
 
 #[cfg(target_os = "macos")]
 pub use apple::{AppleCancel, AppleEncoder, ApplePixelBuffer, ApplePixelPool};
-pub use decode::{DecoderKill, Decoders, HARD_DECODER_CAP, SourceInfo, VideoSource, probe_source};
+pub use decode::{
+    AudioShape, DecoderKill, Decoders, HARD_DECODER_CAP, MediaShape, SourceInfo, VideoShape, VideoSource, probe_shape,
+    probe_source, read_ffmpeg,
+};
 pub use duck::{ActiveClip, Duck, LoopCurve, active_clips, source_seconds};
 pub use encoder::{Backend, Encoder, EncoderCancel, check_backend};
 pub use error::{MediaError, code};
@@ -54,5 +57,4 @@ pub use windows::WindowsEncoder;
 pub use writer::{FrameSender, OrderedWriter, WRITER_STOPPED};
 pub use yuv::{nv12_from_premultiplied, nv12_from_straight, yuv420p_from_premultiplied, yuv420p_from_straight};
 
-/// The `log` target of messages meant for the person rendering, not for a developer's log.
 pub const USER_LOG_TARGET: &str = "supermotion";

@@ -1,13 +1,20 @@
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use nsh_core::canvas as cv;
+use nsh_core::geometry::{self, Bounds, Corners, Points};
 use nsh_core::shader::{Shader, ShaderRole};
+use nsh_core::shape::{self, Segment};
 use nsh_core::{
     AttributedText, BlendMode, Color, DecorationStyle, EllipsizeMode, FontSmoothing, ResolvedTextStyle, TextAlign,
-    TextDecoration, TextLayout, TextShadow, TextTransform,
+    TextDecoration, TextLayout, TextLine, TextShadow, TextTransform,
 };
 
 const HASH_VERSION: u32 = 10;
+
+const CONTINUOUS_CORNERS: u8 = 0xf0;
+const PIXELATED: u8 = 0xf1;
+const PLACED_ATTACHMENTS: u8 = 0xf2;
+const SHIFTED_BASELINE: u8 = 0xf3;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Rgba {
@@ -119,11 +126,38 @@ pub struct Radii {
     pub top_right: f32,
     pub bottom_right: f32,
     pub bottom_left: f32,
+    pub continuous: bool,
 }
 
 impl Radii {
     pub const fn uniform(radius: f32) -> Self {
-        Self { top_left: radius, top_right: radius, bottom_right: radius, bottom_left: radius }
+        Self { top_left: radius, top_right: radius, bottom_right: radius, bottom_left: radius, continuous: false }
+    }
+
+    pub fn map(self, change: impl Fn(f32) -> f32) -> Self {
+        Self {
+            top_left: change(self.top_left),
+            top_right: change(self.top_right),
+            bottom_right: change(self.bottom_right),
+            bottom_left: change(self.bottom_left),
+            continuous: self.continuous,
+        }
+    }
+
+    pub fn fitted(self, width: f32, height: f32) -> Self {
+        let mut factor = 1.0f32;
+        let sides = [
+            (self.top_left + self.top_right, width),
+            (self.top_right + self.bottom_right, height),
+            (self.bottom_right + self.bottom_left, width),
+            (self.bottom_left + self.top_left, height),
+        ];
+        for (sum, side) in sides {
+            if sum > side.max(0.0) && sum > 0.0 {
+                factor = factor.min(side.max(0.0) / sum);
+            }
+        }
+        self.map(|radius| radius * factor)
     }
 
     pub fn is_zero(&self) -> bool {
@@ -315,6 +349,17 @@ pub enum ImageFit {
     ScaleDown,
 }
 
+#[derive(Clone, Debug)]
+pub struct ParagraphLayout {
+    pub wrap_width: f32,
+    pub text_width: f32,
+    pub text_height: f32,
+    pub baseline: f32,
+    pub lines: Vec<TextLine>,
+    pub attachments: Vec<Option<geometry::Point<Points>>>,
+    pub raised_attachments: Vec<f32>,
+}
+
 #[derive(Clone)]
 pub struct TextItem {
     pub origin: Point,
@@ -440,6 +485,7 @@ pub struct ImageItem {
     pub opacity: f32,
     pub tint: Option<Rgba>,
     pub blur: f32,
+    pub pixelated: bool,
     pub pixels: Option<Arc<Pixels>>,
 }
 
@@ -457,6 +503,7 @@ impl std::fmt::Debug for ImageItem {
             .field("opacity", &self.opacity)
             .field("tint", &self.tint)
             .field("blur", &self.blur)
+            .field("pixelated", &self.pixelated)
             .field("pixels", &self.pixels)
             .finish()
     }
@@ -488,6 +535,37 @@ pub struct ClipShape {
     pub segments: Vec<ClipSegment>,
     pub even_odd: bool,
     pub anti_alias: bool,
+}
+
+impl ClipShape {
+    pub fn rounded(rect: Rect, radii: Radii) -> Self {
+        let bounds = Bounds::new(
+            geometry::Point::new(Points(rect.x), Points(rect.y)),
+            geometry::Size::new(Points(rect.width), Points(rect.height)),
+        );
+        let corner = |radius: f32| geometry::Size::new(Points(radius), Points(radius));
+        let corners = Corners {
+            top_left: corner(radii.top_left),
+            top_right: corner(radii.top_right),
+            bottom_right: corner(radii.bottom_right),
+            bottom_left: corner(radii.bottom_left),
+        };
+        let mut segments = Vec::new();
+        shape::rounded_rect(bounds, corners, radii.continuous, false, &mut |segment| segments.push(segment.into()));
+        Self { segments, even_odd: false, anti_alias: true }
+    }
+}
+
+impl From<Segment> for ClipSegment {
+    fn from(segment: Segment) -> Self {
+        let point = |p: geometry::Point<Points>| Point::new(p.x.0, p.y.0);
+        match segment {
+            Segment::Move(p) => Self::Move(point(p)),
+            Segment::Line(p) => Self::Line(point(p)),
+            Segment::Cubic([a, b, c]) => Self::Cubic([point(a), point(b), point(c)]),
+            Segment::Close => Self::Close,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -742,6 +820,9 @@ impl HashWriter {
         self.f32(v.top_right);
         self.f32(v.bottom_right);
         self.f32(v.bottom_left);
+        if v.continuous {
+            self.u8(CONTINUOUS_CORNERS);
+        }
     }
 
     fn rgba(&mut self, v: Rgba) {
@@ -838,6 +919,15 @@ fn hash_item(h: &mut HashWriter, item: &DisplayItem) {
             h.f32(text.opacity);
             h.bool(text.center_y);
             hash_attributed(h, &text.text);
+            if let Some(layout) = text.layout.downcast::<ParagraphLayout>()
+                && !layout.raised_attachments.is_empty()
+            {
+                h.u8(PLACED_ATTACHMENTS);
+                h.u32(layout.raised_attachments.len() as u32);
+                for ascent in &layout.raised_attachments {
+                    h.f32(*ascent);
+                }
+            }
         }
         DisplayItem::Image(image) => {
             h.u8(14);
@@ -869,6 +959,9 @@ fn hash_item(h: &mut HashWriter, item: &DisplayItem) {
                 None => h.bool(false),
             }
             h.f32(image.blur);
+            if image.pixelated {
+                h.u8(PIXELATED);
+            }
             match &image.pixels {
                 Some(pixels) => {
                     h.bool(true);
@@ -1560,6 +1653,10 @@ fn hash_style(h: &mut HashWriter, style: &ResolvedTextStyle) {
         None => h.bool(false),
     }
     h.bool(style.hidden);
+    if style.baseline_shift.0 != 0.0 {
+        h.u8(SHIFTED_BASELINE);
+        h.f32(style.baseline_shift.0);
+    }
 }
 
 fn hash_decoration(h: &mut HashWriter, decoration: TextDecoration) {
@@ -1639,6 +1736,7 @@ mod tests {
             opacity: 1.0,
             tint: None,
             blur: 0.0,
+            pixelated: false,
             pixels: None,
         };
         let mut list = DisplayList::new(Size::new(10.0, 10.0), 1.0, Rgba::BLACK);
@@ -1980,6 +2078,7 @@ mod tests {
             opacity: 1.0,
             tint: None,
             blur: 0.0,
+            pixelated: false,
             pixels: pixels.map(Arc::new),
         };
         let mut list = DisplayList::new(Size::new(10.0, 10.0), 1.0, Rgba::BLACK);
@@ -2039,6 +2138,7 @@ mod tests {
                 opacity: 1.0,
                 tint: None,
                 blur: 0.0,
+                pixelated: false,
                 pixels: None,
             })));
         }

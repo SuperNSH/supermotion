@@ -11,7 +11,6 @@ import {
   pathLength,
   pointAtLength,
   reversePath,
-  scanSvg,
   subpath,
   tangentAtLength,
   transformPath,
@@ -20,8 +19,9 @@ import {
   type PathData,
   type PathInput,
   type PathPoint,
-  type SvgViewBox,
 } from "./path";
+import { scanSvg, type SvgViewBox } from "./svg";
+import { emitPath, fillAlpha, mapShape, paintShape } from "./svg-paint";
 
 export type ShapePoint = readonly [number, number];
 
@@ -121,7 +121,6 @@ type Fit = { readonly scale: number; readonly offsetX: number; readonly offsetY:
 
 const DEFAULT_STROKE = "#f8fafc";
 const DEFAULT_STROKE_WIDTH = 6;
-const FILL_FROM = 0.75;
 const MAX_STAGGER = 0.08;
 const ROUGHNESS = 2;
 const CAPS: readonly string[] = ["butt", "round", "square"];
@@ -164,10 +163,6 @@ function unitOf(name: string, label: string, value: number | (() => number) | un
   return Math.min(1, Math.max(0, raw));
 }
 
-function fadeIn(progress: number, from: number): number {
-  return Math.min(1, Math.max(0, (progress - from) / (1 - from)));
-}
-
 function resolvePaint(name: string, paint: PathPaint): ResolvedPaint {
   const fill = paint.fill ?? "none";
   const stroke = paint.stroke ?? (paint.fill === undefined ? DEFAULT_STROKE : "none");
@@ -181,19 +176,11 @@ function resolvePaint(name: string, paint: PathPaint): ResolvedPaint {
   return { stroke, fill, strokeWidth, cap, join, dash: [...dash] };
 }
 
-function emitPath(cx: CanvasRenderingContext2D, data: PathData): void {
-  for (const sub of data) {
-    cx.moveTo(sub.x, sub.y);
-    for (const curve of sub.curves) cx.bezierCurveTo(curve[0], curve[1], curve[2], curve[3], curve[4], curve[5]);
-    if (sub.closed) cx.closePath();
-  }
-}
-
 function paintPath(cx: CanvasRenderingContext2D, data: PathData, paint: ResolvedPaint, progress: number, box: Box): void {
   if (progress <= 0) return;
   cx.save();
   cx.translate(-box.left, -box.top);
-  const alpha = fadeIn(progress, paint.stroke === "none" ? 0 : FILL_FROM);
+  const alpha = fillAlpha(progress, paint.stroke);
   if (paint.fill !== "none" && alpha > 0) {
     cx.globalAlpha = alpha;
     cx.fillStyle = paint.fill;
@@ -334,27 +321,36 @@ export function Svg(props: SvgProps) {
           }
           return <Image src={svgDataUri(src)} style={{ ...props.style, ...size }} />;
         }
-        if (scan.animated) send("supermotion:animated-svg", null);
+        if (props.draw === undefined && !scan.plain) return <Image src={svgDataUri(src)} style={{ ...props.style, ...size }} />;
         const fit = fitOf("Svg", props.width, props.height, scan.paths.viewBox);
+        if (props.draw === undefined && scan.animated) {
+          const box = { width: fit.width, height: fit.height };
+          return <Image src={svgDataUri(src)} style={{ ...props.style, ...box, objectFit: "contain" }} />;
+        }
+        if (scan.animated) send("supermotion:animated-svg", null);
         const view = scan.paths.viewBox;
-        const pad = scan.paths.shapes.reduce(
+        const reach = scan.paths.shapes.reduce(
           (most, shape) => (shape.stroke === "none" ? most : Math.max(most, shape.strokeWidth * fit.scale)),
           0,
         );
+        const pad = scan.plain ? reach : Math.ceil(reach);
         const shapes = scan.paths.shapes.map((shape) => {
           const scale = fit.scale;
           const matrix: AffineMatrix = [scale, 0, 0, scale, fit.offsetX - scale * view.x + pad, fit.offsetY - scale * view.y + pad];
-          return {
-            data: transformPath(shape.data, matrix),
-            paint: {
-              stroke: shape.stroke,
-              fill: shape.fill,
-              strokeWidth: shape.strokeWidth * scale,
-              cap: shape.cap,
-              join: shape.join,
-              dash: [],
-            },
+          if (!scan.plain) {
+            const placed = mapShape(shape, matrix, scale);
+            return (cx: CanvasRenderingContext2D, progress: number) => paintShape(cx, placed, progress);
+          }
+          const data = transformPath(shape.data, matrix);
+          const paint: ResolvedPaint = {
+            stroke: shape.stroke,
+            fill: shape.fill,
+            strokeWidth: shape.strokeWidth * scale,
+            cap: shape.cap,
+            join: shape.join,
+            dash: [],
           };
+          return (cx: CanvasRenderingContext2D, progress: number) => paintPath(cx, data, paint, progress, NO_BOX);
         });
         return (
           <View style={{ ...props.style, width: fit.width, height: fit.height }}>
@@ -362,9 +358,7 @@ export function Svg(props: SvgProps) {
               style={{ position: "absolute", left: -pad, top: -pad, width: fit.width + 2 * pad, height: fit.height + 2 * pad }}
               draw={(cx) => {
                 const progress = unitOf("Svg", "draw", props.draw);
-                shapes.forEach((shape, index) => {
-                  paintPath(cx, shape.data, shape.paint, strokeProgress(progress, index, shapes.length), NO_BOX);
-                });
+                shapes.forEach((paint, index) => paint(cx, strokeProgress(progress, index, shapes.length)));
               }}
             />
           </View>

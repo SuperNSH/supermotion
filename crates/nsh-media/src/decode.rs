@@ -1,8 +1,3 @@
-//! Frame-accurate reads from a video file. The presentation time of every frame comes from ffprobe, and frame `k` is
-//! the `k`-th of them: the file's own timeline, as a player plays it, so a variable frame rate keeps its timing.
-//! A decoder starts at a keyframe before frame `k` (see `SourceInfo::decode_start`) and reads on to `k`. Seeking and
-//! reading forward give the same picture, so the output never depends on which decoder read a frame before.
-
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
 #[cfg(windows)]
@@ -12,7 +7,7 @@ use std::{
     ffi::OsString,
     io::{ErrorKind, Read},
     path::{Path, PathBuf},
-    process::{ChildStdout, Command, Stdio},
+    process::{ChildStdout, Command, ExitStatus, Stdio},
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicU64, Ordering},
@@ -33,13 +28,9 @@ use crate::{
     util::stderr_tail,
 };
 
-/// A read this far (in seconds of the file's timeline) ahead of a decoder's last frame restarts it at the frame.
 const AHEAD_LIMIT_S: f64 = 2.0;
-/// A decoder no pass has used for this many passes is ended.
 const IDLE_PASSES: u64 = 30;
-/// The stderr a process keeps: its last 64 KiB, where the error is.
 const STDERR_LIMIT: usize = 64 * 1024;
-/// How many frames a decoder may read past a keyframe to reach a frame, before it starts at the nearer keyframe.
 const MAX_LEAD_FRAMES: usize = 600;
 const READ_AHEAD: usize = 6;
 const READ_AHEAD_BYTES: usize = 32 * 1024 * 1024;
@@ -49,39 +40,26 @@ const BACKWARD_STEP: usize = 2;
 const MIN_WINDOW: usize = 1;
 const MAX_WINDOW: usize = 256;
 const LEVEL_TOLERANCE: f32 = 1e-3;
-/// The most decoders a pool runs when every one of them was used in the current pass: beyond the pool's limit, a
-/// frame that is needed now is not evicted.
 pub const HARD_DECODER_CAP: usize = 24;
 
 #[cfg(windows)]
 const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 
-/// What ffprobe reports about a video file, as decoding needs it.
+type Seconds = f64;
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct SourceInfo {
-    /// The codec as ffprobe names it, such as `h264` or `vp9`.
     pub codec: String,
-    /// The picture's width as ffmpeg outputs it: after rotation, and stretched by a sample aspect ratio.
     pub width: u32,
-    /// The picture's height as ffmpeg outputs it.
     pub height: u32,
-    /// The stream's index in the file: ffmpeg maps it as `0:<stream>`.
     pub stream: u64,
-    /// The presentation time of each frame, in seconds on the file's timeline, in order. Frame `k` shows until
-    /// `pts[k + 1]`. Packets flagged as discarded (an edit list's pre-roll) are left out.
-    pub pts: Vec<f64>,
-    /// The indices of the keyframes, in order.
+    pub pts: Vec<Seconds>,
     pub keys: Vec<usize>,
     pub last_duration: Option<f64>,
-    /// Where the file's timeline starts. ffmpeg's `-ss` counts from here.
-    pub start_time: f64,
-    /// Whether the file has an audio stream.
+    pub start_time: Seconds,
     pub has_audio: bool,
-    /// VP9 with an alpha plane. ffmpeg's native decoder drops that plane, so decoding uses libvpx-vp9.
     pub vp9_alpha: bool,
-    /// Untagged at 720 lines or more: decoded with BT.709, as players decode it.
     pub untagged_hd: bool,
-    /// The width the picture is stretched to, when it has a sample aspect ratio other than 1:1 and is not rotated.
     pub stretched_width: Option<u32>,
     pub pix_fmt: String,
     pub(crate) planes: Option<Planes>,
@@ -93,7 +71,6 @@ impl SourceInfo {
         self.planes.is_some_and(|planes| planes.colour.transfer != Transfer::Sdr)
     }
 
-    /// The number of frames: the length of `pts`.
     pub fn frames(&self) -> usize {
         self.pts.len()
     }
@@ -107,17 +84,12 @@ impl SourceInfo {
         Some(last + held)
     }
 
-    /// The index of the frame shown at `seconds` on the file's timeline: the last frame that has started by then.
-    /// A time before the first frame shows the first frame.
     pub fn frame_index(&self, seconds: f64) -> usize {
         let at = seconds + 1e-6;
         self.pts.partition_point(|pts| *pts <= at).saturating_sub(1)
     }
 
-    /// The frame a decoder starts at to show frame `k`. Its leading frames (B-frames shown before a keyframe but
-    /// coded after it, with references in the GOP before) decode correctly only from the keyframe before the last
-    /// keyframe at or before `k`, so that is the start, unless it is more than `MAX_LEAD_FRAMES` frames behind `k`:
-    /// then the last keyframe is. A file with no keyframe flags, or where every frame is a keyframe, starts at `k`.
+    // why: B-frames shown before a keyframe can reference the GOP before it, so decoding starts one keyframe earlier.
     pub fn decode_start(&self, k: usize) -> usize {
         if self.keys.is_empty() || self.keys.len() == self.frames() {
             return k;
@@ -131,26 +103,75 @@ impl SourceInfo {
     }
 }
 
-/// Describes a video file: its size, its audio, and the time and kind of every frame. ffprobe runs as a child that
-/// `killer` lists, so a cancel ends a probe that reads a whole file.
-pub fn probe_source(path: &Path, killer: &DecoderKill) -> Result<SourceInfo, MediaError> {
-    #[cfg(target_os = "macos")]
-    if reads_natively() {
-        return crate::apple::video::probe(path);
+#[derive(Clone, Debug, PartialEq)]
+pub struct VideoShape {
+    pub codec: String,
+    pub width: u32,
+    pub height: u32,
+    pub stream: u64,
+    pub fps: Option<f64>,
+    pub has_alpha: bool,
+    pub pix_fmt: String,
+    pub vp9_alpha: bool,
+    pub untagged_hd: bool,
+    pub stretched_width: Option<u32>,
+    pub(crate) planes: Option<Planes>,
+}
+
+impl VideoShape {
+    pub fn thumbnail_filter(&self, width: u32, height: u32) -> String {
+        let matrix = if self.untagged_hd { ":in_color_matrix=bt709:in_range=tv" } else { "" };
+        format!("scale={width}:{height}:flags=area{matrix},setsar=1")
     }
-    let generation = killer.generation();
+
+    pub fn decoder_arguments(&self) -> &'static [&'static str] {
+        // why: ffmpeg's native VP9 decoder drops the alpha plane; only libvpx keeps it.
+        if self.vp9_alpha { &["-c:v", "libvpx-vp9"] } else { &[] }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct MediaShape {
+    pub seconds: Option<f64>,
+    pub start_time: Seconds,
+    pub audio: Option<AudioShape>,
+    pub video: Option<VideoShape>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AudioShape {
+    pub stream: u64,
+    pub channels: u32,
+    pub sample_rate: u32,
+}
+
+pub fn probe_shape(path: &Path, killer: &DecoderKill) -> Result<MediaShape, MediaError> {
+    probe_shape_in(path, killer, killer.generation())
+}
+
+fn probe_shape_in(path: &Path, killer: &DecoderKill, generation: u64) -> Result<MediaShape, MediaError> {
     std::fs::metadata(path).map_err(|error| MediaError::io(format!("reading {}", path.display()), error))?;
     let json = ffprobe(path, &["-show_streams", "-show_format", "-of", "json"], killer, generation)?;
     let value: Value =
         serde_json::from_slice(&json).map_err(|error| ffprobe_error(format!("invalid ffprobe JSON: {error}")))?;
     let streams = value["streams"].as_array().ok_or_else(|| ffprobe_error("ffprobe returned no streams"))?;
-    // Cover art is a video stream with `attached_pic`: it is no moving picture.
-    let video = streams
-        .iter()
-        .find(|stream| {
-            stream["codec_type"].as_str() == Some("video") && stream["disposition"]["attached_pic"].as_i64() != Some(1)
-        })
-        .ok_or_else(|| MediaError::NoVideoStream { path: path.display().to_string() })?;
+    // why: cover art is a video stream with `attached_pic`, not a moving picture.
+    let video = streams.iter().find(|stream| {
+        stream["codec_type"].as_str() == Some("video") && stream["disposition"]["attached_pic"].as_i64() != Some(1)
+    });
+    Ok(MediaShape {
+        seconds: number_f64(&value["format"], "duration").filter(|seconds| seconds.is_finite()),
+        start_time: number_f64(&value["format"], "start_time").filter(|start| start.is_finite()).unwrap_or(0.0),
+        audio: streams.iter().find(|stream| stream["codec_type"].as_str() == Some("audio")).map(|audio| AudioShape {
+            stream: number(audio, "index").unwrap_or(0),
+            channels: number(audio, "channels").unwrap_or(0) as u32,
+            sample_rate: number(audio, "sample_rate").unwrap_or(0) as u32,
+        }),
+        video: video.map(|video| video_shape(path, video)).transpose()?,
+    })
+}
+
+fn video_shape(path: &Path, video: &Value) -> Result<VideoShape, MediaError> {
     let stream = number(video, "index").ok_or_else(|| ffprobe_error("ffprobe gave a video stream no index"))?;
     let (stored_width, stored_height) =
         (number(video, "width").unwrap_or(0) as u32, number(video, "height").unwrap_or(0) as u32);
@@ -172,8 +193,6 @@ pub fn probe_source(path: &Path, killer: &DecoderKill) -> Result<SourceInfo, Med
         (false, None) => (stored_width, stored_height),
     };
     let untagged = matches!(video["color_space"].as_str(), None | Some("unknown") | Some("unspecified"));
-    let step = parse_fps(video).map_or(0.0, |fps| 1.0 / fps.as_f64());
-    let (times, keys, last_duration) = frame_times(path, stream, step, killer, generation)?;
     let codec = text(video, "codec_name").unwrap_or_default();
     let vp9_alpha = codec == "vp9" && tag(video, "alpha_mode").as_deref() == Some("1");
     let untagged_hd = untagged && height >= 720;
@@ -188,22 +207,18 @@ pub fn probe_source(path: &Path, killer: &DecoderKill) -> Result<SourceInfo, Med
             width: picture_width as usize,
             height: picture_height as usize,
         });
-    Ok(SourceInfo {
+    Ok(VideoShape {
         codec,
         width,
         height,
         stream,
-        pts: times,
-        keys,
-        last_duration,
-        start_time: number_f64(&value["format"], "start_time").filter(|start| start.is_finite()).unwrap_or(0.0),
-        has_audio: streams.iter().any(|stream| stream["codec_type"].as_str() == Some("audio")),
+        fps: parse_fps(video).map(|fps| fps.as_f64()),
+        has_alpha: holds_alpha(&pix_fmt),
         vp9_alpha,
         untagged_hd,
         stretched_width,
         pix_fmt,
         planes,
-        native: false,
     })
 }
 
@@ -283,13 +298,42 @@ fn rational(text: &str) -> Option<f64> {
     Some(num.parse::<f64>().ok()? / den.parse::<f64>().ok()?).filter(|value| value.is_finite())
 }
 
+fn holds_alpha(pixel_format: &str) -> bool {
+    const ALPHA: [&str; 9] = ["yuva", "rgba", "bgra", "argb", "abgr", "gbrap", "ya8", "ya16", "pal8"];
+    ALPHA.iter().any(|prefix| pixel_format.starts_with(prefix))
+}
+
+pub fn probe_source(path: &Path, killer: &DecoderKill) -> Result<SourceInfo, MediaError> {
+    #[cfg(target_os = "macos")]
+    if reads_natively() {
+        return crate::apple::video::probe(path);
+    }
+    let generation = killer.generation();
+    let shape = probe_shape_in(path, killer, generation)?;
+    let video = shape.video.ok_or_else(|| MediaError::NoVideoStream { path: path.display().to_string() })?;
+    let step = video.fps.map_or(0.0, |fps| 1.0 / fps);
+    let (times, keys, last_duration) = frame_times(path, video.stream, step, killer, generation)?;
+    Ok(SourceInfo {
+        codec: video.codec,
+        width: video.width,
+        height: video.height,
+        stream: video.stream,
+        pts: times,
+        keys,
+        last_duration,
+        start_time: shape.start_time,
+        has_audio: shape.audio.is_some(),
+        vp9_alpha: video.vp9_alpha,
+        untagged_hd: video.untagged_hd,
+        stretched_width: video.stretched_width,
+        pix_fmt: video.pix_fmt,
+        planes: video.planes,
+        native: false,
+    })
+}
+
 type FrameTimes = (Vec<f64>, Vec<usize>, Option<f64>);
 
-/// The presentation time and keyframe flag of every frame of `stream`, in presentation order.
-///
-/// Packets carry a presentation time in the containers that have one. When any packet lacks it, the times come from
-/// the decoder instead (`best_effort_timestamp_time`): decode times (dts) are the decode order, which is not the
-/// presentation timeline when there are B-frames, so they would place the frames one or more frames off.
 fn frame_times(
     path: &Path,
     stream: u64,
@@ -310,6 +354,7 @@ fn frame_times(
         .filter_map(|row| Some((row.time?, row.duration)))
         .max_by(|a, b| a.0.total_cmp(&b.0))
         .and_then(|(_, duration)| duration);
+    // why: a packet's dts is its decode order, which differs from the shown order when there are B-frames.
     let mut frames: Vec<(f64, bool)> = if rows.iter().all(|row| row.time.is_some()) {
         rows.into_iter().filter_map(|row| Some((row.time?, row.key))).collect()
     } else {
@@ -319,7 +364,7 @@ fn frame_times(
             killer,
             generation,
         )?;
-        // Seeks in such a file are not exact, so its one keyframe is the first: every read starts there.
+        // why: ffmpeg's seeks are not exact in a file without packet times, so every read starts at frame 0.
         let times = parse_frame_rows(&String::from_utf8_lossy(&listing), step);
         times.into_iter().enumerate().map(|(index, time)| (time, index == 0)).collect()
     };
@@ -331,13 +376,12 @@ fn frame_times(
     Ok((frames.into_iter().map(|(time, _)| time).collect(), keys, last_duration))
 }
 
-/// The `pts_time,duration_time,flags` rows of packets, without the discarded ones: each row is a time and a duration
-/// (each if any) and a keyframe.
 fn parse_packet_rows(text: &str) -> Vec<PacketRow> {
     text.lines()
         .filter_map(|line| {
             let mut fields = line.splitn(3, ',');
             let (time, duration, flags) = (fields.next()?, fields.next()?, fields.next()?);
+            // why: ffprobe flags D the packets an edit list discards; no player shows them.
             if flags.contains('D') {
                 return None;
             }
@@ -356,7 +400,6 @@ struct PacketRow {
     key: bool,
 }
 
-/// The `best_effort_timestamp_time` rows of decoded frames. A frame without a time takes the one before plus a step.
 fn parse_frame_rows(text: &str, step: f64) -> Vec<f64> {
     let mut previous: Option<f64> = None;
     let mut rows = Vec::new();
@@ -390,27 +433,78 @@ pub(crate) fn reads_natively() -> bool {
     !overridden && !(installed(&ffmpeg_binary()) && installed(&ffprobe_binary()))
 }
 
-/// Runs ffprobe with `args` on `path` and returns its stdout. The child is listed by `killer` while it runs.
 fn ffprobe(path: &Path, args: &[&str], killer: &DecoderKill, generation: u64) -> Result<Vec<u8>, MediaError> {
-    if killer.generation() != generation {
-        return Err(ffprobe_cancelled());
+    let mut command = Command::new(ffprobe_binary());
+    command.args(["-v", "error"]).args(args).arg(path);
+    let mut output = Vec::new();
+    read_child(Tool::Ffprobe, command, killer, generation, |chunk| {
+        output.extend_from_slice(chunk);
+        true
+    })?;
+    Ok(output)
+}
+
+pub fn read_ffmpeg(
+    args: impl IntoIterator<Item = OsString>,
+    killer: &DecoderKill,
+    keep_reading: impl FnMut(&[u8]) -> bool,
+) -> Result<(), MediaError> {
+    let mut command = Command::new(ffmpeg_binary());
+    command.args(["-nostdin", "-v", "error"]).args(args);
+    read_child(Tool::Ffmpeg, command, killer, killer.generation(), keep_reading)
+}
+
+#[derive(Clone, Copy)]
+enum Tool {
+    Ffmpeg,
+    Ffprobe,
+}
+
+impl Tool {
+    fn not_found(self, binary: &str) -> MediaError {
+        match self {
+            Self::Ffmpeg => MediaError::ffmpeg_not_found(binary),
+            Self::Ffprobe => MediaError::ffprobe_not_found(binary),
+        }
     }
-    let binary = ffprobe_binary();
-    let mut command = Command::new(&binary);
-    command
-        .args(["-v", "error"])
-        .args(args)
-        .arg(path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+
+    fn cancelled(self) -> MediaError {
+        match self {
+            Self::Ffmpeg => decode_cancelled(),
+            Self::Ffprobe => ffprobe_cancelled(),
+        }
+    }
+
+    fn failed(self, binary: &str, status: ExitStatus, stderr: &str) -> MediaError {
+        let stderr_tail = stderr_tail(stderr);
+        match self {
+            Self::Ffmpeg => MediaError::FfmpegFailed { status: status.to_string(), stderr_tail },
+            Self::Ffprobe => {
+                MediaError::FfprobeFailed { message: format!("{binary} exited with {status}"), stderr_tail }
+            }
+        }
+    }
+}
+
+fn read_child(
+    tool: Tool,
+    mut command: Command,
+    killer: &DecoderKill,
+    generation: u64,
+    mut keep_reading: impl FnMut(&[u8]) -> bool,
+) -> Result<(), MediaError> {
+    if killer.generation() != generation {
+        return Err(tool.cancelled());
+    }
+    let binary = command.get_program().to_string_lossy().into_owned();
+    command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     #[cfg(unix)]
     command.process_group(0);
     #[cfg(windows)]
     command.creation_flags(CREATE_NEW_PROCESS_GROUP);
     let mut child = command.spawn().map_err(|error| {
         if error.kind() == ErrorKind::NotFound {
-            MediaError::ffprobe_not_found(&binary)
+            tool.not_found(&binary)
         } else {
             MediaError::io(format!("run {binary}"), error)
         }
@@ -418,15 +512,18 @@ fn ffprobe(path: &Path, args: &[&str], killer: &DecoderKill, generation: u64) ->
     let (Some(mut stdout), Some(stderr_pipe)) = (child.stdout.take(), child.stderr.take()) else {
         let _ = child.kill();
         let _ = child.wait();
-        return Err(MediaError::io("ffprobe pipes", std::io::Error::other("ffprobe's pipes were not created")));
+        return Err(MediaError::io(
+            format!("{binary} pipes"),
+            std::io::Error::other(format!("{binary}'s pipes were not created")),
+        ));
     };
     let process = FfmpegProcess::new(child);
     let Some(id) = killer.register_if_current(process.clone(), generation) else {
         process.kill();
         let _ = process.wait(None);
-        return Err(ffprobe_cancelled());
+        return Err(tool.cancelled());
     };
-    let stderr = match drain_capped(&binary, stderr_pipe) {
+    let stderr = match drain_capped("media", stderr_pipe) {
         Ok(handle) => handle,
         Err(error) => {
             process.kill();
@@ -435,26 +532,35 @@ fn ffprobe(path: &Path, args: &[&str], killer: &DecoderKill, generation: u64) ->
             return Err(error);
         }
     };
-    let mut output = Vec::new();
-    let read = stdout.read_to_end(&mut output);
+    let mut chunk = vec![0u8; 1 << 16];
+    let read = loop {
+        match stdout.read(&mut chunk) {
+            Ok(0) => break Ok(()),
+            Ok(read) => {
+                if !keep_reading(&chunk[..read]) {
+                    process.kill();
+                    break Err(tool.cancelled());
+                }
+            }
+            Err(error) if error.kind() == ErrorKind::Interrupted => {}
+            Err(error) => {
+                process.kill();
+                break Err(MediaError::io(format!("reading {binary}'s output"), error));
+            }
+        }
+    };
+    drop(stdout);
     let status = process.wait(None);
     killer.unregister(id);
     let stderr = stderr.join().unwrap_or_default();
     if killer.generation() != generation {
-        return Err(ffprobe_cancelled());
+        return Err(tool.cancelled());
     }
-    let status = status.map_err(|error| MediaError::io("wait for ffprobe", error))?;
-    if read.is_err() || !status.success() {
-        return Err(MediaError::FfprobeFailed {
-            message: format!("{binary} exited with {status}"),
-            stderr_tail: stderr_tail(&stderr),
-        });
-    }
-    Ok(output)
+    read?;
+    let status = status.map_err(|error| MediaError::io(format!("wait for {binary}"), error))?;
+    if status.success() { Ok(()) } else { Err(tool.failed(&binary, status, &stderr)) }
 }
 
-/// Reads a child's stderr on its own thread, keeping its last `STDERR_LIMIT` bytes: the child never blocks on a full
-/// pipe, and the error it ends with is there.
 fn drain_capped(name: &str, pipe: impl Read + Send + 'static) -> Result<JoinHandle<String>, MediaError> {
     thread::Builder::new()
         .name(format!("nsh-media-{name}-stderr"))
@@ -476,8 +582,6 @@ fn drain_capped(name: &str, pipe: impl Read + Send + 'static) -> Result<JoinHand
         .map_err(|error| MediaError::io("spawn the stderr thread", error))
 }
 
-/// Whether the picture is turned a quarter turn, which swaps its width and height. Read from the display
-/// matrix, else from the `rotate` tag.
 fn quarter_turn(stream: &Value) -> bool {
     let matrix = stream["side_data_list"].as_array().and_then(|list| {
         list.iter().find_map(|side| side["rotation"].as_i64().or_else(|| side["rotation"].as_str()?.parse().ok()))
@@ -486,7 +590,6 @@ fn quarter_turn(stream: &Value) -> bool {
     degrees.rem_euclid(180) == 90
 }
 
-/// The sample aspect ratio as a factor; 1 when the stream states none.
 fn sample_aspect_ratio(stream: &Value) -> f64 {
     stream["sample_aspect_ratio"]
         .as_str()
@@ -500,7 +603,6 @@ fn tag(stream: &Value, key: &str) -> Option<String> {
     stream["tags"][key].as_str().map(str::to_string)
 }
 
-/// A probed video file, read by `Decoders`.
 #[derive(Clone, Debug)]
 pub struct VideoSource {
     path: PathBuf,
@@ -509,7 +611,6 @@ pub struct VideoSource {
 }
 
 impl VideoSource {
-    /// Probes `path`, with ffprobe listed by `killer`. No decoder starts until a frame is read.
     pub fn open(path: &Path, killer: &DecoderKill) -> Result<Self, MediaError> {
         Ok(Self::with_info(path, probe_source(path, killer)?))
     }
@@ -551,39 +652,34 @@ impl VideoSource {
         }
     }
 
-    /// The file this source reads.
     pub fn path(&self) -> &Path {
         &self.path
     }
 
-    /// What ffprobe reported about the file.
     pub fn info(&self) -> &SourceInfo {
         &self.info
     }
 
-    /// The index of the frame shown at `seconds` on the file's timeline.
     pub fn frame_index(&self, seconds: f64) -> usize {
         self.info.frame_index(seconds)
     }
 
-    /// The seek that starts a decoder at frame `k`, in the seconds `-ss` takes: the midpoint before frame `k`,
-    /// on the file's timeline. `None` when reading from the start reaches it, with no seek.
     fn seek_for(&self, k: usize) -> Option<f64> {
         if k == 0 {
             return None;
         }
         let pts = &self.info.pts;
-        // `-ss` counts from the start of the timeline, so the file's start time is taken off.
+        // why: ffmpeg's -ss counts from the file's start time, not from zero.
         let seconds = (pts[k - 1] + pts[k]) / 2.0 - self.info.start_time;
         (seconds > 0.0).then_some(seconds)
     }
 
-    /// The `-vf` chain: BT.709 for untagged HD, and the stretch of a sample aspect ratio.
     fn filter(&self) -> Option<String> {
         if self.developer.is_some() {
             return None;
         }
         let mut filters = Vec::new();
+        // why: ffmpeg decodes an untagged file as BT.601, while players take HD as BT.709.
         if self.info.untagged_hd {
             filters.push("scale=in_color_matrix=bt709:in_range=tv:flags=accurate_rnd+full_chroma_int".to_string());
         }
@@ -594,8 +690,6 @@ impl VideoSource {
     }
 }
 
-/// The ffmpeg processes of a render. The thread that runs the cancel clock kills them, which ends any read
-/// blocked on one.
 #[derive(Clone, Debug, Default)]
 pub struct DecoderKill(Arc<KillState>);
 
@@ -612,7 +706,6 @@ struct Running {
 }
 
 impl DecoderKill {
-    /// Kills every process running now. Safe from any thread; a process started afterwards needs another call.
     pub fn kill_all(&self) {
         let guard = lock(&self.0.running);
         self.0.generation.fetch_add(1, Ordering::SeqCst);
@@ -621,7 +714,6 @@ impl DecoderKill {
         }
     }
 
-    /// How many processes are running.
     pub fn running(&self) -> usize {
         lock(&self.0.running).processes.len()
     }
@@ -650,7 +742,6 @@ fn lock(mutex: &Mutex<Running>) -> MutexGuard<'_, Running> {
     mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// One ffmpeg process decoding a file forward from a frame.
 struct Decoder {
     process: FfmpegProcess,
     stdout: Option<ChildStdout>,
@@ -660,7 +751,6 @@ struct Decoder {
 }
 
 impl Decoder {
-    /// Starts ffmpeg at frame `start`, which is seeked to; the frames it outputs begin there.
     fn open(source: &VideoSource, start: usize, killer: &DecoderKill, generation: u64) -> Result<Self, MediaError> {
         if killer.generation() != generation {
             return Err(decode_cancelled());
@@ -672,7 +762,7 @@ impl Decoder {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        // As the encoder does: a terminal Ctrl-C reaches supermotion, which stops ffmpeg itself.
+        // why: a terminal's Ctrl-C reaches the whole foreground group, and supermotion stops ffmpeg itself.
         #[cfg(unix)]
         command.process_group(0);
         #[cfg(windows)]
@@ -708,8 +798,6 @@ impl Decoder {
         Ok(Self { process, stdout: Some(stdout), stderr: Some(stderr), killer: killer.clone(), id })
     }
 
-    /// Fills `buf` with the next frame's bytes. `false` once ffmpeg has ended its output; ffmpeg exiting with an
-    /// error is an error here, with its stderr.
     fn read_into(&mut self, buf: &mut [u8]) -> Result<bool, MediaError> {
         let Some(stdout) = self.stdout.as_mut() else {
             return Ok(false);
@@ -748,7 +836,6 @@ impl Drop for Decoder {
     }
 }
 
-/// The ffmpeg arguments that decode the video stream as RGBA, one frame per frame of the file, from `start`.
 fn decode_arguments(source: &VideoSource, start: Option<f64>) -> Vec<OsString> {
     let info = source.info();
     let mut args: Vec<OsString> = vec!["-v".into(), "error".into()];
@@ -1023,9 +1110,6 @@ impl Reader {
     }
 }
 
-/// The decoders of a render. A frame is read from the reader whose last frame is nearest before it. Otherwise a
-/// reader is started below `limit`; beyond it, a reader no frame of the current pass used is replaced, and when
-/// every reader was used in this pass the pool grows to `HARD_DECODER_CAP`.
 pub struct Decoders {
     killer: DecoderKill,
     generation: u64,
@@ -1067,12 +1151,10 @@ impl Decoders {
         self
     }
 
-    /// The list of running processes the render's cancel kills.
     pub fn killer(&self) -> DecoderKill {
         self.killer.clone()
     }
 
-    /// How many ffmpeg decoders this pool has started.
     pub fn starts(&self) -> u64 {
         self.starts
     }
@@ -1114,13 +1196,10 @@ impl Decoders {
         })
     }
 
-    /// Ends the decoders of `path`, for a file that changed on disk.
     pub fn forget(&mut self, path: &Path) {
         self.readers.retain(|reader| reader.source.path() != path);
     }
 
-    /// Marks the end of a pass: one composition frame, however many sub-frames it has. Decoders no pass has used
-    /// for `IDLE_PASSES` passes are ended.
     pub fn end_pass(&mut self) {
         self.pass += 1;
         let pass = self.pass;
@@ -1138,7 +1217,6 @@ impl Decoders {
         self.readers.iter().filter(|reader| reader.feed.is_some()).count()
     }
 
-    /// A reader slot for a new decoder: one that has no decoder, else a new one.
     fn free_slot(&mut self, source: &VideoSource) -> usize {
         if let Some(slot) = self.readers.iter().position(|reader| reader.feed.is_none()) {
             return slot;
@@ -1154,9 +1232,6 @@ impl Decoders {
         self.readers.len() - 1
     }
 
-    /// The reader for frame `k`: the one whose last frame is nearest before it, within the ahead limit; else one of
-    /// this file that neither this pass nor the last used; else a reader below the limit; else one of any file that
-    /// neither pass used; else a new reader up to the hard cap; else the least recently used.
     fn slot_for(&mut self, source: &VideoSource, k: usize) -> usize {
         let pts = &source.info().pts;
         let near = self
@@ -1215,8 +1290,6 @@ impl Decoders {
         }
     }
 
-    /// Starts the reader's decoder at the keyframe that frame `k` decodes from, and reads on from there. The
-    /// decoder it replaces is killed and reaped first.
     fn restart(
         &mut self,
         slot: usize,
@@ -1330,7 +1403,6 @@ mod tests {
 
     #[test]
     fn the_frame_shown_at_a_time_is_the_last_one_that_has_started() {
-        // Frame 1 comes late, so frame 0 is held over the gap.
         let clip = source(vec![0.0, 0.5, 0.6, 1.0], vec![0], 0.0);
         let info = clip.info();
         assert_eq!(info.frame_index(-3.0), 0, "a time before the first frame shows the first");
@@ -1344,7 +1416,6 @@ mod tests {
     fn a_seek_is_the_midpoint_before_the_frame_on_the_file_timeline() {
         let clip = source(vec![0.5, 0.6, 0.7, 0.9], vec![0], 0.5);
         assert_eq!(clip.seek_for(0), None, "frame 0 needs no seek");
-        // The midpoint of 0.6 and 0.7 is 0.65 on the file's timeline, and -ss counts from 0.5.
         assert!((clip.seek_for(2).unwrap() - 0.15).abs() < 1e-9);
         let early = source(vec![0.0, 0.1], vec![0], 0.5);
         assert_eq!(early.seek_for(1), None, "a midpoint before the start reads from the start");
@@ -1352,7 +1423,6 @@ mod tests {
 
     #[test]
     fn a_decoder_starts_at_the_keyframe_before_the_last_one() {
-        // Keyframes 0, 12 and 24; frames 10 and 11 lead into keyframe 12 and need the GOP before it.
         let info = source((0..30).map(f64::from).collect(), vec![0, 12, 24], 0.0).info().clone();
         assert_eq!(info.decode_start(10), 0, "the keyframe before the last at or before 10 is none: the start");
         assert_eq!(info.decode_start(22), 0);

@@ -80,7 +80,7 @@ function Scene(props: Props) {
     return (
       <AbsoluteFill>
         <Svg
-          src={'<svg viewBox="0 0 10 10" fill-rule="evenodd"><rect width="10" height="10" fill="' + RED + '"/></svg>'}
+          src={'<svg viewBox="0 0 10 10"><text y="9" fill="' + RED + '">A</text></svg>'}
           width={80}
           height={80}
           draw={props.draw}

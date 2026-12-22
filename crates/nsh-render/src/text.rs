@@ -1,7 +1,7 @@
 //! Skia Paragraph text: the engine the core measures with and the Send layout summary the painter redraws.
 //!
 //! A layout is typeset on the engine thread. The painter cannot keep the Paragraph (it is not Send), so
-//! [`SkiaTextLayout`] carries every input of typesetting, and the painter rebuilds the Paragraph from it
+//! [`ParagraphLayout`] carries every input of typesetting, and the painter rebuilds the Paragraph from it
 //! with the same FontCollection configuration. Both paths go through [`build_paragraph`], which is what
 //! keeps measurement and painting in agreement.
 
@@ -13,12 +13,15 @@ use std::{
     },
 };
 
+use nsh_scene::display::ParagraphLayout;
+
 use nsh_core::{
-    AttachmentAlignments, AttributedText, DecorationStyle, EllipsizeMode, FontFeatureSettings, FontVariant, Points,
-    ResolvedTextStyle, Size, TextAlign, TextEngine, TextLayout, TextLine, TextOptions, geometry::px, platform::Locale,
+    AttachmentAlignments, AttributedText, DecorationStyle, EllipsizeMode, FontExtent, FontFeatureSettings, FontVariant,
+    Points, ResolvedTextStyle, Size, TextAlign, TextAttachment, TextEngine, TextLayout, TextLine, TextOptions,
+    geometry::px, platform::Locale,
 };
 use skia_safe::{
-    Color, FontArguments, FontStyle, Paint as SkPaint, PaintStyle, Point,
+    Color, Font, FontArguments, FontStyle, Paint as SkPaint, PaintStyle, Point,
     font_arguments::{VariationPosition, variation_position},
     font_style::{Slant, Weight, Width},
     textlayout::{
@@ -132,12 +135,13 @@ impl TextEngine for SkiaTextEngine {
     fn prepare_with(
         &self,
         text: &AttributedText,
-        _alignments: &AttachmentAlignments,
+        alignments: &AttachmentAlignments,
         _options: &TextOptions,
     ) -> SkiaPrepared {
         self.sync_fonts();
         let fonts = self.fonts.borrow();
-        let spec = Arc::new(ParagraphSpec::from_attributed(text));
+        let ascents = attachment_ascents(&fonts, text, alignments);
+        let spec = Arc::new(ParagraphSpec::from_attributed(text).with_ascents(&ascents));
         self.warn_unknown(&spec, &fonts);
         self.warn_fallback(&spec, &fonts);
         let paragraph = build_paragraph(&fonts, &spec);
@@ -199,23 +203,24 @@ impl TextEngine for SkiaTextEngine {
         };
         let text_width =
             if spec.no_wrap { paragraph.max_intrinsic_width() } else { paragraph.max_intrinsic_width().min(wrap) };
-        let layout = SkiaTextLayout {
+        let layout = ParagraphLayout {
             wrap_width: wrap,
             text_width,
             text_height: paragraph.height(),
             baseline: paragraph.alphabetic_baseline(),
             lines,
             attachments: placeholder_points(&paragraph, &spec.placeholders, shift),
+            raised_attachments: spec.raised_attachments(),
         };
         TextLayout(Arc::new(layout))
     }
 
     fn lines(&self, layout: &TextLayout) -> Vec<TextLine> {
-        layout.downcast::<SkiaTextLayout>().map(|layout| layout.lines.clone()).unwrap_or_default()
+        layout.downcast::<ParagraphLayout>().map(|layout| layout.lines.clone()).unwrap_or_default()
     }
 
     fn attachments(&self, layout: &TextLayout) -> Vec<Option<nsh_core::geometry::Point<Points>>> {
-        layout.downcast::<SkiaTextLayout>().map(|layout| layout.attachments.clone()).unwrap_or_default()
+        layout.downcast::<ParagraphLayout>().map(|layout| layout.attachments.clone()).unwrap_or_default()
     }
 
     fn register_font(&self, data: &[u8]) -> Result<(), String> {
@@ -225,12 +230,12 @@ impl TextEngine for SkiaTextEngine {
     }
 }
 
-/// An inline attachment's placeholder: its UTF-16 index and size, placed on the baseline.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Placeholder {
     pub(crate) index: u32,
     pub(crate) width: f32,
     pub(crate) height: f32,
+    pub(crate) ascent: f32,
 }
 
 /// Everything typesetting depends on, in Send form: text, styled runs and block options.
@@ -284,6 +289,7 @@ pub(crate) struct RunStyle {
     pub(crate) decoration_thickness: Option<f32>,
     pub(crate) features: Vec<([u8; 4], u32)>,
     pub(crate) background: Option<BackgroundSpec>,
+    pub(crate) baseline_shift: f32,
 }
 
 /// A nested span's background: SkParagraph paints no span boxes, so the painter draws them.
@@ -344,6 +350,20 @@ impl ParagraphSpec {
         }
     }
 
+    pub(crate) fn with_ascents(mut self, ascents: &[f32]) -> Self {
+        for (placeholder, ascent) in self.placeholders.iter_mut().zip(ascents) {
+            placeholder.ascent = *ascent;
+        }
+        self
+    }
+
+    fn raised_attachments(&self) -> Vec<f32> {
+        if self.placeholders.iter().all(Placeholder::stands_on_baseline) {
+            return Vec::new();
+        }
+        self.placeholders.iter().map(|placeholder| placeholder.ascent).collect()
+    }
+
     pub(crate) fn hash_into(&self, hash: &mut Fnv) {
         hash.str(&self.text);
         hash.u32(self.runs.len() as u32);
@@ -362,6 +382,7 @@ impl ParagraphSpec {
             hash.u32(placeholder.index);
             hash.f32(placeholder.width);
             hash.f32(placeholder.height);
+            hash.f32(placeholder.ascent);
         }
         match self.locale {
             Some(locale) => hash.str(locale.as_str()),
@@ -419,6 +440,7 @@ impl RunStyle {
                 top: background.top.0,
                 bottom: background.bottom.0,
             }),
+            baseline_shift: style.baseline_shift.0,
         }
     }
 
@@ -455,39 +477,7 @@ impl RunStyle {
             hash.bytes(tag);
             hash.u32(*value);
         }
-    }
-}
-
-/// The Send form of one final layout: the painter downcasts [`TextLayout`] to this and redraws it.
-#[derive(Clone, Debug)]
-pub struct SkiaTextLayout {
-    pub(crate) wrap_width: f32,
-    pub(crate) text_width: f32,
-    pub(crate) text_height: f32,
-    pub(crate) baseline: f32,
-    pub(crate) lines: Vec<TextLine>,
-    /// Where each placeholder's box is, in order; `None` where Skia shows no box.
-    pub(crate) attachments: Vec<Option<nsh_core::geometry::Point<Points>>>,
-}
-
-impl SkiaTextLayout {
-    /// The width the paragraph was laid out at: the box width, or the natural width when no wrap.
-    pub fn wrap_width(&self) -> f32 {
-        self.wrap_width
-    }
-
-    /// The paragraph's height, which can exceed the box when the text overflows.
-    pub fn text_height(&self) -> f32 {
-        self.text_height
-    }
-
-    /// The first line's baseline, from the top of the paragraph.
-    pub fn baseline(&self) -> f32 {
-        self.baseline
-    }
-
-    pub fn lines(&self) -> &[TextLine] {
-        &self.lines
+        hash.f32(self.baseline_shift);
     }
 }
 
@@ -571,20 +561,53 @@ fn build_paragraph(fonts: &FontSet, spec: &ParagraphSpec) -> Paragraph {
     builder.build()
 }
 
-/// The placeholders of `text`'s attachments. They all sit on the baseline: `verticalAlign` and a view's own
-/// baseline are not hashed by the display list, so they cannot change the layout.
 fn placeholders_of(text: &AttributedText) -> Vec<Placeholder> {
-    text.attachments.iter().map(|a| Placeholder { index: a.index, width: a.width.0, height: a.height.0 }).collect()
+    text.attachments
+        .iter()
+        .map(|a| Placeholder { index: a.index, width: a.width.0, height: a.height.0, ascent: a.height.0 })
+        .collect()
+}
+
+impl Placeholder {
+    fn stands_on_baseline(&self) -> bool {
+        self.ascent == self.height
+    }
+}
+
+fn attachment_ascents(fonts: &FontSet, text: &AttributedText, alignments: &AttachmentAlignments) -> Vec<f32> {
+    if alignments.is_empty() {
+        return Vec::new();
+    }
+    let ascent = |attachment: &TextAttachment| {
+        let style = text.span_at(attachment.index).map_or_else(ResolvedTextStyle::default, |span| span.style);
+        alignments.ascent(attachment, font_extent(fonts, &RunStyle::from_resolved(&style))).0
+    };
+    text.attachments.iter().map(ascent).collect()
+}
+
+fn font_extent(fonts: &FontSet, run: &RunStyle) -> FontExtent {
+    let families = &fonts.resolved(run.family.as_deref()).families;
+    let mut collection = fonts.collection().clone();
+    let faces = collection.find_typefaces(&family_names(families), font_style(run.font_weight, run.italic));
+    let Some(face) = faces.into_iter().next() else {
+        return FontExtent::default();
+    };
+    let (_, metrics) = Font::new(face, run.font_size.max(0.0)).metrics();
+    FontExtent::new(Points(-metrics.ascent), Points(metrics.descent), Points(metrics.x_height))
 }
 
 fn placeholder_style(placeholder: &Placeholder) -> PlaceholderStyle {
-    // The bottom edge rests on the baseline (AboveBaseline) and the baseline offset is the height, as SkParagraph reads it.
+    let alignment = if placeholder.stands_on_baseline() {
+        PlaceholderAlignment::AboveBaseline
+    } else {
+        PlaceholderAlignment::Baseline
+    };
     PlaceholderStyle::new(
         placeholder.width,
         placeholder.height,
-        PlaceholderAlignment::AboveBaseline,
+        alignment,
         TextBaseline::Alphabetic,
-        placeholder.height,
+        placeholder.ascent,
     )
 }
 
@@ -647,6 +670,9 @@ fn run_text_style(run: &RunStyle, spec: &ParagraphSpec, families: &[Arc<str>]) -
     style.set_font_families(&family_names(families));
     if run.letter_spacing != 0.0 {
         style.set_letter_spacing(run.letter_spacing);
+    }
+    if run.baseline_shift != 0.0 {
+        style.set_baseline_shift(-run.baseline_shift);
     }
     if let Some(height) = line_height(run) {
         style.set_height(height);
@@ -945,6 +971,7 @@ impl TextShape {
             decoration_thickness: None,
             features: FontFeatureSettings::default().effective(self.variant).collect(),
             background: None,
+            baseline_shift: 0.0,
         };
         ParagraphSpec {
             text: self.text.clone(),

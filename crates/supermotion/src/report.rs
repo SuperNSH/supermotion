@@ -4,23 +4,13 @@ use nsh_media::ProbeInfo;
 use serde_json::{Map, Value, json};
 
 use crate::{
-    AudioSummary, CompositionMeta, FramesSummary, Progress, RenderSummary, StillSummary,
+    AudioSummary, CompositionMeta, FramesSummary, RenderSummary, StillSummary,
     batch::{Outcome, Status, Summary},
     doctor::Check,
 };
 
 pub(crate) fn emit(value: &Value) {
     let _ = writeln!(std::io::stdout(), "{value}");
-}
-
-pub(crate) fn progress(progress: &Progress) -> Value {
-    json!({
-        "type": "progress",
-        "done": progress.done(),
-        "total": progress.total,
-        "painted": progress.painted,
-        "held": progress.deduped,
-    })
 }
 
 pub(crate) fn left_out(left_out: &[(String, u64)]) -> Value {

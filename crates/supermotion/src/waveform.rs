@@ -1,3 +1,9 @@
+use std::{
+    fs::File,
+    io::{BufRead, BufReader, Read, Seek, SeekFrom, Take},
+    path::Path,
+};
+
 #[derive(Debug, Default, PartialEq)]
 pub(crate) struct Waveform {
     pub(crate) peaks: Vec<f32>,
@@ -104,6 +110,72 @@ fn read_sample(layout: Layout, bytes: &[u8]) -> f32 {
         (PCM, _) => i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as f32 / 2_147_483_648.0,
         (_, 32) => f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
         _ => f64::from_le_bytes(bytes[..8].try_into().unwrap_or([0; 8])) as f32,
+    }
+}
+
+pub(crate) struct WavSamples {
+    pub(crate) channels: usize,
+    pub(crate) rate: u32,
+    pub(crate) frames: u64,
+    layout: Layout,
+    reader: BufReader<Take<File>>,
+}
+
+impl WavSamples {
+    pub(crate) fn open(path: &Path) -> Result<Self, String> {
+        let failed = |error: std::io::Error| format!("reading {}: {error}", path.display());
+        let mut file = File::open(path).map_err(failed)?;
+        let length = file.metadata().map_err(failed)?.len();
+        let mut head = [0; 12];
+        file.read_exact(&mut head).map_err(failed)?;
+        if &head[..4] != b"RIFF" || &head[8..] != b"WAVE" {
+            return Err("the audio is not a RIFF WAVE file".into());
+        }
+        let mut layout = None;
+        loop {
+            let mut chunk = [0; 8];
+            file.read_exact(&mut chunk).map_err(|_| "the WAVE file has no data".to_owned())?;
+            let declared = u64::from(u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]));
+            let at = file.stream_position().map_err(failed)?;
+            match &chunk[..4] {
+                b"fmt " => {
+                    let mut body = vec![0; declared.min(64) as usize];
+                    file.read_exact(&mut body).map_err(failed)?;
+                    layout = Some(read_format(&body)?);
+                }
+                b"data" => {
+                    let layout = layout.ok_or("the WAVE data comes before its format")?;
+                    let bytes = declared.min(length.saturating_sub(at));
+                    let block = u64::from(layout.bits / 8) * layout.channels as u64;
+                    return Ok(Self {
+                        channels: layout.channels,
+                        rate: layout.rate,
+                        frames: bytes / block,
+                        layout,
+                        reader: BufReader::with_capacity(1 << 18, file.take(bytes)),
+                    });
+                }
+                _ => {}
+            }
+            file.seek(SeekFrom::Start(at + declared + (declared & 1))).map_err(failed)?;
+        }
+    }
+
+    pub(crate) fn read(&mut self, out: &mut Vec<f32>) -> std::io::Result<bool> {
+        let width = usize::from(self.layout.bits / 8);
+        let filled = self.reader.fill_buf()?;
+        let whole = filled.len() - filled.len() % width;
+        if whole == 0 {
+            let mut split = vec![0; width];
+            if self.reader.read_exact(&mut split).is_err() {
+                return Ok(false);
+            }
+            out.push(read_sample(self.layout, &split));
+            return Ok(true);
+        }
+        out.extend(filled[..whole].chunks_exact(width).map(|sample| read_sample(self.layout, sample)));
+        self.reader.consume(whole);
+        Ok(true)
     }
 }
 

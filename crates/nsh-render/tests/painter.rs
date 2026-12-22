@@ -114,6 +114,7 @@ fn image_item(key: &str, rect: Rect) -> ImageItem {
         opacity: 1.0,
         tint: None,
         blur: 0.0,
+        pixelated: false,
         pixels: None,
     }
 }
@@ -218,6 +219,7 @@ fn sample_list() -> DisplayList {
         opacity: 1.0,
         tint: None,
         blur: 0.0,
+        pixelated: false,
         pixels: None,
     })));
     list
@@ -309,6 +311,7 @@ fn preload_reports_undecodable_images() {
         opacity: 1.0,
         tint: None,
         blur: 0.0,
+        pixelated: false,
         pixels: None,
     })));
     let mut painter = Painter::new();
@@ -417,6 +420,7 @@ fn image_contain_letterboxes_and_tint_recolors() {
         opacity: 1.0,
         tint: Some(Rgba::new(255, 0, 0, 255)),
         blur: 0.0,
+        pixelated: false,
         pixels: None,
     })));
     let mut frame = vec![0; 120 * 80 * 4];
@@ -1477,6 +1481,7 @@ fn red_green_pixels(key: &str, rect: Rect, fit: ImageFit, radii: Radii) -> Displ
         opacity: 1.0,
         tint: None,
         blur: 0.0,
+        pixelated: false,
         pixels: Some(Arc::new(pixels)),
     })));
     list
@@ -1523,6 +1528,7 @@ fn a_fine_pixel_pattern_downscaled_averages_to_its_mean() {
         opacity: 1.0,
         tint: None,
         blur: 0.0,
+        pixelated: false,
         pixels: Some(Arc::new(Pixels {
             width: size as u32,
             height: size as u32,
@@ -1596,6 +1602,7 @@ fn premultiplied_pixels_are_composited_as_premultiplied() {
         opacity: 1.0,
         tint: None,
         blur: 0.0,
+        pixelated: false,
         pixels: Some(Arc::new(pixels)),
     })));
     let mut frame = vec![0; 4 * 4 * 4];

@@ -92,8 +92,24 @@ function Scene() {
   near(svg.shapes[0].data[0].x, 3, 1e-9, "svg group transform moves the rect");
   const unsupported = scanSvg('<svg viewBox="0 0 10 10"><text>hi</text></svg>');
   if (!("unsupported" in unsupported)) cancelRender("a text element must be reported as unsupported");
-  throws(() => svgPaths('<svg viewBox="0 0 10 10"><rect width="10" height="10" x="5%"/></svg>'), "not a plain number", "percent lengths");
+  throws(() => svgPaths('<svg viewBox="0 0 10 10"><rect width="10" height="10" x="5em"/></svg>'), 'x="5em" on <rect> is not a length', "font-relative lengths");
   throws(() => svgPaths("<svg>"), "malformed SVG", "truncated svg");
+  const of = (body: string) => svgPaths(`<svg viewBox="0 0 10 10">${body}</svg>`);
+  const used = of('<defs><g id="t"><rect id="r" width="2" height="2"/></g></defs><use href="#t" x="3" transform="scale(2)" fill="blue" opacity=".5"/>').shapes[0];
+  same(used.fill, "blue", "a <use> hands its fill down");
+  near(used.fillOpacity, 0.5, 1e-9, "a <use> hands its opacity down");
+  same(of('<style>.a{fill:none;stroke:#abc}.b{stroke-width:3px}</style><path class="a b" d="M0 0h9"/>').shapes[0].stroke, "#abc", "a class in <style>");
+  const gradient = of('<linearGradient id="g" x2="0" y2="1"><stop stop-color="red"/><stop offset="1" stop-color="blue"/></linearGradient><rect width="4" height="8" fill="url(#g)"/>').shapes[0].fillGradient;
+  same(gradient?.stops.length, 2, "a gradient keeps its stops");
+  for (const [body, named] of [
+    ["<text>A</text>", "<text> is not supported"],
+    ['<image href="a.png"/>', "<image> is not supported"],
+    ['<mask id="m"/><rect width="4" height="4" mask="url(#m)"/>', "`mask` on <rect> is not supported"],
+    ['<rect width="4" height="4" filter="blur(2px)"/>', "`filter` on <rect> is not supported"],
+    ['<pattern id="p"/><rect width="4" height="4" fill="url(#p)"/>', "fill with <pattern> on <rect> is not supported"],
+  ]) {
+    throws(() => of(body), named, named);
+  }
   return <Composition id="geometry" width={320} height={200} fps={30} durationInFrames={1} component={() => null} />;
 }
 

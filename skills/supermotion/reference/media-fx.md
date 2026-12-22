@@ -9,7 +9,7 @@ Import local files (`import clip from "./assets/clip.mp4"`; `import photo from "
 | Export | Signature | Notes |
 |---|---|---|
 | `Video` | `<Video src trimStart? trimEnd? playbackRate? muted? loop? reverse? freezeAt? resizeMode? toneMapping? = "auto" ...SoundProps style? />` | Native frame-by-frame decode (6-frame lookahead). `trimStart`/`trimEnd` in clip seconds. `playbackRate` may be a number or `(localFrame) => number` (function requires `muted` and finite `<Sequence>`). Sound is mixed unless `muted`, `reverse`, or `freezeAt`. |
-| `Img` | `<Img src style? />` | Displays an imported image (PNG, JPEG, WebP, AVIF, HEIC, SVG, or gzip-compressed `.svgz` up to 32 MB inflated) or `--allow-network` URL. SVG animation (`<animate>`, `<animateTransform>`, `<animateMotion>`, `<set>`, CSS `@keyframes`) is not played: the SVG is drawn still, the render prints one warning naming it, and `check` reports `MOTION_W017`. |
+| `Img` | `<Img src style? />` | Displays an imported image (PNG, JPEG, WebP, AVIF, HEIC, SVG, or gzip-compressed `.svgz` up to 32 MB inflated) or `--allow-network` URL. SVG animation plays at the composition's time (see [Animated SVG](#animated-svg)). |
 | `AnimatedImage` | `<AnimatedImage src trimStart? trimEnd? playbackRate? loop? = true reverse? freezeAt? resizeMode? style? />` | Plays `.gif`, `.webp`, or `.apng` using per-frame delays (muted). |
 | `useMediaInfo` | `(src: string) => () => MediaInfo \| null` | Reads `{ duration, width, height, fps, hasAudio, hasVideo }` (`null` in live preview). |
 
@@ -29,7 +29,7 @@ Limits: `loop`, `reverse`, and function `playbackRate` require a finite `<Sequen
 | `Loupe` | `<Loupe focusX focusY contentWidth contentHeight size? = 220 zoom? = 2.2 borderColor? borderWidth? = 3 crosshair? = true label? style?>children</Loupe>` | Circular magnified detail lens for product video and post-FX inspection, centering `(focusX, focusY)` at `zoom` magnification with a luminous rim, optional 4-tick crosshair, and label pill. Skips audio pre-pass so child `<Video>` audio is never duplicated. |
 | `Layer` | `<Layer clip? matte? filters? outline? blend? opacity? style?>children</Layer>` | Unified compositing stack (`inner -> clip -> matte -> filters -> outer`). `clip`: `inset`, `rect`, `circle`, `ellipse`, or SVG `path` (with optional `feather` via WGSL). `matte`: CSS gradient, JSX element, or image in `"alpha" \| "luminance" \| "luma"` mode (`invert?`). `filters`: CSS string/object or `Fx` steps. `outline`: outside clip/matte/filters. `blend`: CSS `mixBlendMode`. Keep structural modes fixed after mount. |
 | `Reveal` | `<Reveal kind start? durationInFrames? softness? easing? style?>children</Reveal>` | Soft wipe over `durationInFrames`. 12 kinds: `left`, `right`, `top`, `bottom`, `top-left`, `top-right`, `bottom-left`, `bottom-right`, `circle`, `ellipse`, `clock`, `split`. |
-| `ClipTo` | `<ClipTo circle \| rounded \| path box? feather? style?>children</ClipTo>` | Masks by normalized `circle` (`0..1`), `rounded` radius (pt), or single-subpath SVG `path` (`M L H V C Q Z`, <= 128 points). |
+| `ClipTo` | `<ClipTo circle \| rounded \| path box? feather? style?>children</ClipTo>` | Masks by normalized `circle` (`0..1`), `rounded` radius (pt), or an SVG `path`: every command (`M L H V C S Q T A Z`, relative forms, compact arc flags) and several outlines, where an inner one cuts a hole (even-odd). Curves are flattened; a path of more than 320 points fails the render. |
 
 ### `Fx` Builders
 - **CSS filters:** `Fx.blur(px = 4)`, `Fx.brightness(factor = 1.2)`, `Fx.contrast(factor = 1.2)`, `Fx.saturate(factor = 1.4)`, `Fx.hue(degrees = 90)`, `Fx.grayscale(amount = 1)`, `Fx.sepia(amount = 1)`, `Fx.invert(amount = 1)`.
@@ -50,6 +50,16 @@ Limits: `loop`, `reverse`, and function `playbackRate` require a finite `<Sequen
 </BrowserFrame>
 ```
 
+### NSH style fields that only approximate the platform
+
+These are drawn by iOS, macOS or Windows itself in an app, so the video shows an approximation: a blur, a saturation and a tint of what the composition painted behind the view.
+
+- `glassEffect` (`regular`, `clear`) with `glassTintColor`: blur, saturation, tint and a thin light rim. It does not bend what is behind it.
+- The macOS and Windows window materials: a 20 pt blur, and on macOS the light tint of each material. They blur the composition and not a desktop.
+- The iOS `backdropMaterial` tints a `backdropFilter`; without one it draws nothing.
+- `borderCurve: "continuous"` shapes borders, backgrounds, shadows and clipped images; `verticalAlign` and a view's own text baseline place views inside `<Text>`.
+- `elevation` is not painted: it is Android's shadow. Use `boxShadow`.
+
 ## 3. Vector Shapes, Paths & `<Svg>`
 
 Path geometry (`tsx/path.ts`) represents SVG paths as `PathData` cubic contours (`PathInput`: SVG `d` string or `PathData`).
@@ -59,11 +69,28 @@ Path geometry (`tsx/path.ts`) represents SVG paths as `PathData` cubic contours 
 | `parsePath`, `pathLength`, `pointAtLength`, `tangentAtLength`, `pathBounds` | Parse `M L H V C S Q T A Z`, measure arc length (64 samples/curve), query points, tangents, and bounds. |
 | `subpath`, `cutPath`, `evolvePath`, `getSubpaths`, `reversePath`, `transformPath`, `centerPath`, `warpPath` | Slice, draw-on (`evolvePath(progress, path)`), split contours, transform (`AffineMatrix`), center, and warp paths. |
 | `catmullRom`, `morphPath`, `interpolatePaths` | Smooth spline (`tension` 0..1) and multi-contour shape morphing (`morphPath(from, to)(t)`). |
-| `svgPaths`, `scanSvg` | Parse draw-on SVG subset or detect complex SVG features. |
+| `svgPaths`, `scanSvg` | Read an SVG into shapes with their path, paint, dash, opacity and clips. `scanSvg` returns the reason instead of throwing. See [What `svgPaths` reads](#what-svgpaths-reads). |
 | `Path`, `MotionPath`, `Morph` | Draw stroke/fill with `draw` (`0..1`), move/orient children along `d` (`MotionPath`), or morph between two paths (`Morph`). |
-| `Svg` | `<Svg src={string \| () => string} draw? width? height? style? />`. Reactive `src` accessor supported. Simple vector SVGs draw stroke-by-stroke with `draw`; complex SVGs (gradients, `<defs>`, `<use>`, opacity, filters, etc., when `draw` is omitted) automatically render via Skia's `svg::Dom`. SVG animation is not played, as for `Img`. |
+| `Svg` | `<Svg src={string \| () => string} draw? width? height? style? />`. Reactive `src` accessor supported. `draw` draws every SVG `svgPaths` reads, shape by shape; one it cannot read fails the render and names the element. Without `draw`, an SVG with gradients, clips, dashes or anything `svgPaths` cannot read is painted as an image, as by `Img`. Animation plays without `draw`; with `draw` the SVG keeps its first state, with a warning. |
 | Shape components & `make*` builders | `Rect`/`makeRect`, `Circle`/`makeCircle`, `Ellipse`/`makeEllipse`, `Triangle`/`makeTriangle`, `Polygon`/`makePolygon`, `Star`/`makeStar`, `Pie`/`makePie`, `Ring`/`makeRing`, `Arrow`/`makeArrow`, `Heart`/`makeHeart`, `Callout`/`makeCallout`, `Spline`/`makeSpline`, `Line`/`makeLine`, `Grid`/`makeGrid`, `Brace`/`makeBrace`, `Cross`/`makeCross`, `Checkmark`/`makeCheckmark`. |
 | Hand-drawn shapes | `RoughRect`, `RoughCircle`, `RoughEllipse`, `RoughUnderline` (`roughness`, `seed`). |
+
+### What `svgPaths` reads
+
+- **Shapes:** `path`, `rect`, `circle`, `ellipse`, `line`, `polyline`, `polygon`, nested `g`, `svg` and `symbol`, and `use` with its position, size and inherited paint.
+- **Transforms:** the `transform` attribute and the CSS property, with `transform-origin`, also on the root. A stroke under an uneven scale keeps one width, the square root of the scaled area.
+- **Paint:** colours, `currentColor`, linear and radial gradients (both units, `gradientTransform`, `spreadMethod`, `href` to another gradient), dashes, caps, joins, miter limit and fill rule. A group's opacity multiplies into each of its shapes, so overlapping shapes show through each other.
+- **Clips:** `clip-path` naming a `<clipPath>` in user space.
+- **CSS:** a `<style>` with tag, class, id, descendant and child selectors, `!important` and `var()`; `@media` blocks are skipped.
+- **Not read, and named in the error:** `text`, `image`, `pattern`, `mask`, `filter`, markers, blend modes, `vector-effect`, `paint-order`, a `clipPath` in bounding-box units or with its own clip, and a stretched radial gradient on a stroke.
+
+### Animated SVG
+
+`Img`, NSH's `Image` and `Svg` without `draw` evaluate the animation at the composition's time on every frame, so a render is the same for any worker count and start frame. The clock is the composition's, also inside a `<Sequence>`.
+
+- **SMIL:** `<animate>`, `<animateTransform>`, `<animateMotion>` (`path`, `mpath`, `keyPoints`, `rotate`), `<set>` and `<discard>`, with `begin` and `end` lists including `id.end+1s`, `repeatCount`, `repeatDur`, `fill`, `restart`, `calcMode`, `keyTimes`, `keySplines`, `additive` and `accumulate`.
+- **CSS:** `@keyframes` with every `animation-*` property but `animation-composition`, `cubic-bezier()`, `steps()`, `linear()`, `var()`, `transform-origin` and `transform-box`. SVG paint and geometry properties, `d`, `transform`, `translate`, `rotate` and `scale` animate.
+- **Still:** an animation that begins on an event such as `click`, a CSS `filter: blur()` or `clip-path: inset()`, `offset-path`, `calc()`, `perspective()`, CSS transitions, and an animated SVG that a `<Canvas>` draws as an image. All but transitions print one warning naming the part, and `check` reports `MOTION_W017`.
 
 Paint props: `stroke` (default `#f8fafc`, none if `fill` set), `fill`, `strokeWidth` (default `6`), `draw` (`0..1` or accessor), `dash`, `cap`, `join`, `style`.
 
