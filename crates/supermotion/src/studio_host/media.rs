@@ -241,6 +241,7 @@ fn paint_image(path: &Path, side: u32) -> Result<(Frame, bool), HostError> {
     let natural = Size::new(width as f32, height as f32);
     let mut list = DisplayList::new(size, 1.0, Rgba::TRANSPARENT);
     list.push(DisplayItem::Image(Box::new(ImageItem {
+        pixelated: false,
         rect: Rect::new(0.0, 0.0, size.width, size.height),
         radii: Radii::default(),
         key: path.to_string_lossy().into(),
