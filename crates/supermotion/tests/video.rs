@@ -516,8 +516,15 @@ fn a_render_cancelled_in_a_long_video_ends_before_the_encoder_grace_and_leaves_n
     let mut job = RenderJob::new(&entry, dir.path().join("out.mov"));
     job.hardware = Hardware::Software;
     let cancel = job.cancel.clone();
-    let worker = thread::spawn(move || render(&job, |_| {}));
-    thread::sleep(Duration::from_millis(800));
+    let (started, first_frame) = std::sync::mpsc::channel();
+    let worker = thread::spawn(move || {
+        render(&job, move |progress| {
+            if progress.done() > 0 {
+                let _ = started.send(());
+            }
+        })
+    });
+    first_frame.recv_timeout(Duration::from_secs(60)).expect("the render reports a frame");
     let cancelled_at = Instant::now();
     cancel.cancel();
     let result = worker.join().expect("the render thread ends");
