@@ -9,6 +9,7 @@ use crate::{
     driver::TrackMeta,
     render::{FrameBound, FrameSpan, StepSetup, Stepper},
     review::Source,
+    studio_edits::{props_over_studio, studio_sounds, studio_tracks},
 };
 
 pub const GRAMMAR: &str = "a frame (120), a time (3.2s, 500ms, 1:05.5), a percent (50%), start, end, a scene (Intro, #2, Intro[1]) or a scene offset (Intro@1.2s, Intro@50%, Intro@end)";
@@ -393,6 +394,8 @@ pub struct Loaded {
 pub struct Loader {
     stepper: Stepper,
     stepped: u32,
+    studio_tracks: Vec<TrackMeta>,
+    studio_audio: Vec<AudioClip>,
 }
 
 impl Loader {
@@ -400,11 +403,12 @@ impl Loader {
         let options =
             CompileOptions { extensions: source.extensions.clone(), studio: true, fps, ..CompileOptions::default() };
         let bundle = compile_with(&source.entry, &options)?;
+        let props = props_over_studio(source.studio.as_ref(), source.props.clone());
         let stepper = Stepper::start(
             &bundle,
             StepSetup {
                 scale: 1.0,
-                props: source.props.as_ref(),
+                props: props.as_ref(),
                 composition: source.composition.as_deref(),
                 motion_blur: None,
                 system_fonts: false,
@@ -417,7 +421,14 @@ impl Loader {
             },
             || false,
         )?;
-        let mut loader = Self { stepper, stepped: 0 };
+        let studio = source.studio.as_ref();
+        let sounds = studio_sounds(studio, &source.entry, stepper.meta())?;
+        let mut loader = Self {
+            studio_tracks: studio_tracks(studio, stepper.meta()),
+            studio_audio: sounds.into_iter().map(|sound| sound.clip).collect(),
+            stepper,
+            stepped: 0,
+        };
         loader.step_to(1)?;
         Ok(loader)
     }
@@ -437,9 +448,12 @@ impl Loader {
 
     pub fn loaded(&self) -> Loaded {
         let meta = self.stepper.meta().clone();
-        let tracks = self.stepper.studio().tracks;
+        let mut tracks = self.stepper.studio().tracks;
+        tracks.extend(self.studio_tracks.iter().cloned());
+        let mut audio = self.stepper.audio_clips();
+        audio.extend(self.studio_audio.iter().cloned());
         let timeline = Timeline::new(meta.fps, meta.duration_in_frames, &tracks);
-        Loaded { meta, timeline, tracks, audio: self.stepper.audio_clips() }
+        Loaded { meta, timeline, tracks, audio }
     }
 
     pub fn resolve<T>(&mut self, resolve: impl Fn(&Timeline) -> Result<T, Error>) -> Result<T, Error> {

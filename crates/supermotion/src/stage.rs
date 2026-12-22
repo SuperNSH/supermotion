@@ -10,7 +10,7 @@ use std::{
 };
 
 use nsh_media::{DecoderKill, Frame};
-use nsh_render::{FontRegistry, SkiaTextEngine};
+use nsh_render::FontRegistry;
 use nsh_scene::display::{DisplayList, Rgba};
 use serde_json::Value;
 
@@ -19,7 +19,7 @@ use crate::{
     assets::AssetResolver,
     bundle::Bundle,
     render::{FramePainter, Renderer, StepSetup, Stepped, Stepper},
-    studio_edits::{self, ImageCache},
+    studio_edits::{self, ImageCache, StageParts, View},
 };
 
 const PREFETCH: u32 = 30;
@@ -441,28 +441,47 @@ fn serve_queued(worker: &mut Worker, requests: &Receiver<Request>, queue: &mut V
     true
 }
 
+struct Decoding {
+    id: u64,
+    kill: DecoderKill,
+    group: DecoderGroup,
+}
+
+impl Decoding {
+    fn of(group: &DecoderGroup) -> Self {
+        let (id, kill) = group.register();
+        Self { id, kill, group: group.clone() }
+    }
+}
+
+impl Drop for Decoding {
+    fn drop(&mut self) {
+        self.kill.kill_all();
+        self.group.remove(self.id);
+    }
+}
+
 struct Engine {
+    _decoding: Decoding,
     scale_bits: u32,
     stepper: Stepper,
     painter: FramePainter,
     next: u32,
-    decoder_id: u64,
-    decoders: DecoderKill,
-    decoder_group: DecoderGroup,
 }
 
-impl Drop for Engine {
-    fn drop(&mut self) {
-        self.decoders.kill_all();
-        self.decoder_group.remove(self.decoder_id);
-    }
+struct Edited {
+    _decoding: Decoding,
+    stage: studio_edits::Stage,
+    version: u64,
+    scale_bits: u32,
+    fonts: Arc<FontRegistry>,
 }
 
 impl Engine {
     fn start(worker: &Worker, scale: f32) -> Result<Self, Error> {
         let stop = worker.stop.clone();
         let retired = worker.retired.clone();
-        let (decoder_id, decoders) = worker.decoders.register();
+        let decoding = Decoding::of(&worker.decoders);
         let stepper = Stepper::start(
             &worker.bundle,
             StepSetup {
@@ -471,7 +490,7 @@ impl Engine {
                 composition: Some(&worker.composition),
                 motion_blur: worker.motion_blur,
                 system_fonts: worker.system_fonts,
-                decoders: decoders.clone(),
+                decoders: decoding.kill.clone(),
                 gpu: Some(worker.gpu.clone()),
                 gpu_views: true,
                 warnings: true,
@@ -489,15 +508,7 @@ impl Engine {
             worker.renderer,
         );
         *lock(&worker.fonts) = Some(fonts);
-        Ok(Self {
-            scale_bits: scale.to_bits(),
-            stepper,
-            painter,
-            next: 0,
-            decoder_id,
-            decoders,
-            decoder_group: worker.decoders.clone(),
-        })
+        Ok(Self { scale_bits: scale.to_bits(), stepper, painter, next: 0, _decoding: decoding })
     }
 
     fn skip(&mut self) -> Result<(), Error> {
@@ -546,7 +557,9 @@ struct Worker {
     size: (f32, f32),
     fonts: Arc<Mutex<Option<Arc<FontRegistry>>>>,
     sources: ImageCache,
-    overlay_engine: Option<(Arc<FontRegistry>, SkiaTextEngine)>,
+    root: PathBuf,
+    fps: Option<f64>,
+    edited: Option<Edited>,
     stop: Cancel,
     retired: Cancel,
     cache: Arc<Mutex<FrameCache<FrameKey>>>,
@@ -581,7 +594,9 @@ impl Worker {
             size: job.size,
             fonts: job.fonts,
             sources,
-            overlay_engine: None,
+            root: job.root,
+            fps: None,
+            edited: None,
             stop: job.stop,
             retired: job.retired,
             cache: job.cache,
@@ -632,14 +647,56 @@ impl Worker {
         let Some(document) = &wanted.edits.document else {
             return Ok(DisplayList::new(nsh_scene::display::Size::new(0.0, 0.0), scale, Rgba::TRANSPARENT));
         };
-        let engine = match &mut self.overlay_engine {
-            Some((registry, engine)) if Arc::ptr_eq(registry, fonts) => engine,
-            slot => &mut slot.insert((fonts.clone(), SkiaTextEngine::with_fonts(fonts.clone()).warnings(false))).1,
-        };
         let mut hidden = hidden_ids(&wanted.hidden);
         hidden.extend(studio_edits::missing_images(document, &self.sources).into_iter().map(|missing| missing.id));
-        studio_edits::overlay(document, wanted.frame, self.size.0, self.size.1, scale, engine, &self.sources, &hidden)
-            .map_err(Error::invalid)
+        let kept = self
+            .edited
+            .take()
+            .filter(|edited| edited.scale_bits == scale.to_bits() && Arc::ptr_eq(&edited.fonts, fonts));
+        let edited = match kept {
+            Some(mut edited) => {
+                if edited.version != wanted.edits.version {
+                    edited.stage.revise(document.clone());
+                    edited.version = wanted.edits.version;
+                }
+                edited
+            }
+            None => self.edit(document.clone(), wanted, fonts)?,
+        };
+        self.edited.insert(edited).stage.frame_as_files_are_now(wanted.frame, &hidden)
+    }
+
+    fn edit(
+        &mut self,
+        document: Arc<EditDocument>,
+        wanted: &Wanted,
+        fonts: &Arc<FontRegistry>,
+    ) -> Result<Edited, Error> {
+        let decoding = Decoding::of(&self.decoders);
+        let view = View { width: self.size.0, height: self.size.1, scale: wanted.scale, video_fps: self.fps };
+        let parts = StageParts {
+            root: self.root.clone(),
+            view,
+            frames: self.duration,
+            fonts: fonts.clone(),
+            assets: &self.assets()?,
+            decoders: decoding.kill.clone(),
+        };
+        Ok(Edited {
+            stage: studio_edits::Stage::new(document, parts),
+            version: wanted.edits.version,
+            scale_bits: wanted.scale.to_bits(),
+            fonts: fonts.clone(),
+            _decoding: decoding,
+        })
+    }
+
+    fn assets(&mut self) -> Result<AssetResolver, Error> {
+        if let Some(assets) = &self.assets {
+            return Ok(assets.clone());
+        }
+        let assets = AssetResolver::new(self.bundle.asset_root(), self.bundle.extensions.ui_sets())?;
+        Ok(self.assets.insert(assets).clone())
     }
 
     fn paint_and_capture(&mut self, engine: &mut Engine, wanted: &Wanted) -> Result<(CachedStep, Vec<u8>), Error> {
@@ -695,6 +752,7 @@ impl Worker {
         };
         if self.assets.is_none() {
             self.assets = Some(engine.stepper.assets());
+            self.fps = Some(engine.stepper.meta().fps);
         }
         Ok(engine)
     }
@@ -731,14 +789,7 @@ impl Worker {
 
     fn paint_cached(&mut self, cached: &CachedStep, wanted: &Wanted) -> Result<Vec<u8>, Error> {
         let overlay = self.overlay(wanted, &cached.fonts)?;
-        let assets = match &self.assets {
-            Some(assets) => assets.clone(),
-            None => {
-                let resolved = AssetResolver::new(self.bundle.asset_root(), self.bundle.extensions.ui_sets())?;
-                self.assets = Some(resolved.clone());
-                resolved
-            }
-        };
+        let assets = self.assets()?;
         let painter = match &mut self.cached_painter {
             Some((fonts, painter)) if Arc::ptr_eq(fonts, &cached.fonts) => painter,
             slot => {

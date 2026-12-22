@@ -11,15 +11,16 @@ use serde_json::{Map, Value, json};
 use crate::{
     Cancel, Crop, Error, Extensions, ImageFormat, RenderJob, StillJob, audio_qa,
     bundle::{CompileOptions, compile_with},
-    cli::{check_json, check_options, default_codec, still_format, timeline_json},
+    cli::{check_json, check_options, default_codec, still_format, studio_document, timeline_json},
     compositions_with, doctor, render,
     render::{StepSetup, Stepper},
     render_still, report,
     review::{
         self, DiffJob, Edges, Every, Sampling, Source as ReviewSource, StripJob, StripOptions, Xf, element_boxes,
-        is_png, text_color, text_font_size,
+        is_png, split_text, text_color, text_font_size,
     },
     skill,
+    studio_edits::{self, ChosenDocument, Stage, StageSetup, props_over_studio, studio_tracks},
     timespec::{self, Loader, TimeList, TimePoint, TimeRange, Timeline},
 };
 
@@ -118,6 +119,7 @@ fn tools() -> Value {
                     "crop": { "type": "string", "description": "x,y,w,h in composition pixels; renders zoomed to about 960 pixels wide." },
                     "ids": { "type": "boolean", "description": "Draw numbered boxes over texts and images on a .png and list them." },
                     "composition": { "type": "string" },
+                    "studio": { "type": "string", "description": "A Studio sidecar (<entry>.studio.json) whose layers for the composition paint over it and join its sound." },
                     "props": { "type": "object", "description": "Merged over the composition's defaultProps." },
                     "scale": { "type": "number", "exclusiveMinimum": 0 },
                 },
@@ -135,6 +137,7 @@ fn tools() -> Value {
                     "output": { "type": "string", "description": "The video file to write." },
                     "frames": { "type": "string", "description": "A range: 30-59, 1s..2s, a scene (Intro) or Intro..Outro." },
                     "composition": { "type": "string" },
+                    "studio": { "type": "string", "description": "A Studio sidecar (<entry>.studio.json) whose layers for the composition paint over it and join its sound." },
                     "props": { "type": "object" },
                     "scale": { "type": "number", "exclusiveMinimum": 0 },
                 },
@@ -173,6 +176,7 @@ fn tools() -> Value {
                         "description": "Device pixels per point (default 0.25).",
                     },
                     "composition": { "type": "string" },
+                    "studio": { "type": "string", "description": "A Studio sidecar (<entry>.studio.json) whose layers for the composition paint over it and join its sound." },
                     "props": { "type": "object", "description": "Merged over the composition's defaultProps." },
                     "onion": {
                         "type": "boolean",
@@ -194,6 +198,7 @@ fn tools() -> Value {
                 "properties": {
                     "entry": { "type": "string", "description": "The TSX entry or app directory." },
                     "composition": { "type": "string" },
+                    "studio": { "type": "string", "description": "A Studio sidecar (<entry>.studio.json) whose layers for the composition paint over it and join its sound." },
                     "props": { "type": "object", "description": "Merged over the composition's defaultProps." },
                     "scale": {
                         "type": "number",
@@ -222,6 +227,7 @@ fn tools() -> Value {
                 "properties": {
                     "entry": { "type": "string", "description": "The TSX entry or app directory." },
                     "composition": { "type": "string" },
+                    "studio": { "type": "string", "description": "A Studio sidecar (<entry>.studio.json) whose layers for the composition paint over it and join its sound." },
                     "props": { "type": "object", "description": "Merged over the composition's defaultProps." },
                 },
                 "required": ["entry"],
@@ -264,6 +270,7 @@ fn tools() -> Value {
                     },
                     "elements": { "type": "boolean", "description": "Add the bounding box of each visible text and image." },
                     "composition": { "type": "string" },
+                    "studio": { "type": "string", "description": "A Studio sidecar (<entry>.studio.json) whose layers for the composition paint over it and join its sound." },
                     "props": { "type": "object", "description": "Merged over the composition's defaultProps." },
                     "scale": {
                         "type": "number",
@@ -303,6 +310,7 @@ fn tools() -> Value {
                     "frames": { "type": "string", "description": "Frames of an entry to measure, such as 30-59 or 1.5s..4s." },
                     "waveform": { "type": "string", "description": "A .png to draw the waveform and loudness curve to." },
                     "composition": { "type": "string" },
+                    "studio": { "type": "string", "description": "A Studio sidecar (<entry>.studio.json) whose layers for the composition paint over it and join its sound." },
                     "props": { "type": "object" },
                 },
                 "required": ["entry"],
@@ -318,6 +326,7 @@ fn tools() -> Value {
                     "entry": { "type": "string" },
                     "times": { "type": "string", "description": "Comma separated: 90, 1.5s, 1:05.5, 50%, start, end, Intro or Intro@50%." },
                     "composition": { "type": "string" },
+                    "studio": { "type": "string", "description": "A Studio sidecar (<entry>.studio.json) whose layers for the composition paint over it and join its sound." },
                     "props": { "type": "object" },
                 },
                 "required": ["entry", "times"],
@@ -393,7 +402,7 @@ fn compositions_tool(arguments: &Value, cwd: &Path, extensions: &Extensions) -> 
 fn still_tool(arguments: &Value, cwd: &Path, extensions: &Extensions) -> Result<String, String> {
     let entry = confined(cwd, required_text(arguments, "entry")?, true)?;
     let output = confined(cwd, required_text(arguments, "output")?, false)?;
-    let source = review_source(arguments, &entry, extensions, 1.0)?;
+    let source = review_source(arguments, cwd, &entry, extensions, 1.0)?;
     let list: TimeList = optional_spec(arguments, "frame")?.unwrap_or_else(|| "0".to_owned()).parse()?;
     let ids = optional_bool(arguments, "ids")?.unwrap_or(false);
     let format = still_format(&output, STILL_QUALITY).map_err(|error| error.to_string())?;
@@ -421,6 +430,7 @@ fn still_tool(arguments: &Value, cwd: &Path, extensions: &Extensions) -> Result<
         job.composition = source.composition.clone();
         job.scale = scale;
         job.props = source.props.clone();
+        job.studio = source.studio.clone();
         job.format = format;
         job.crop = crop;
         let summary = render_still(&job).map_err(|error| error.to_string())?;
@@ -442,8 +452,26 @@ fn still_tool(arguments: &Value, cwd: &Path, extensions: &Extensions) -> Result<
     Ok(if results.len() == 1 { results.remove(0).to_string() } else { Value::Array(results).to_string() })
 }
 
-fn review_source(arguments: &Value, entry: &Path, extensions: &Extensions, scale: f32) -> Result<ReviewSource, String> {
+fn studio_argument(
+    arguments: &Value,
+    cwd: &Path,
+    entry: &Path,
+    extensions: &Extensions,
+) -> Result<Option<ChosenDocument>, String> {
+    let path = optional_text(arguments, "studio")?.map(|raw| confined(cwd, raw, true)).transpose()?;
+    let composition = optional_text(arguments, "composition")?;
+    studio_document(path.as_deref(), entry, composition, extensions).map_err(|error| error.to_string())
+}
+
+fn review_source(
+    arguments: &Value,
+    cwd: &Path,
+    entry: &Path,
+    extensions: &Extensions,
+    scale: f32,
+) -> Result<ReviewSource, String> {
     let mut source = ReviewSource::new(entry);
+    source.studio = studio_argument(arguments, cwd, entry, extensions)?;
     source.composition = optional_text(arguments, "composition")?.map(str::to_owned);
     source.props = props_argument(arguments)?;
     source.scale = optional_scale_with(arguments, scale)?;
@@ -473,7 +501,7 @@ fn parse_crop_text(text: &str) -> Result<Crop, String> {
 
 fn timeline_tool(arguments: &Value, cwd: &Path, extensions: &Extensions) -> Result<String, String> {
     let entry = confined(cwd, required_text(arguments, "entry")?, true)?;
-    let source = review_source(arguments, &entry, extensions, 1.0)?;
+    let source = review_source(arguments, cwd, &entry, extensions, 1.0)?;
     let loaded = timespec::timeline(&source, None).map_err(|error| error.to_string())?;
     Ok(timeline_json(&loaded).to_string())
 }
@@ -481,15 +509,16 @@ fn timeline_tool(arguments: &Value, cwd: &Path, extensions: &Extensions) -> Resu
 fn render_tool(arguments: &Value, cwd: &Path, extensions: &Extensions) -> Result<String, String> {
     let entry = confined(cwd, required_text(arguments, "entry")?, true)?;
     let output = confined(cwd, required_text(arguments, "output")?, false)?;
+    let source = review_source(arguments, cwd, &entry, extensions, 1.0)?;
     let mut job = RenderJob::new(&entry, &output);
     job.extensions = extensions.clone();
     job.codec = default_codec(&output);
-    job.composition = optional_text(arguments, "composition")?.map(str::to_owned);
-    job.scale = optional_scale(arguments)?;
-    job.props = props_argument(arguments)?;
+    job.composition = source.composition.clone();
+    job.scale = source.scale;
+    job.props = source.props.clone();
+    job.studio = source.studio.clone();
     if let Some(text) = optional_text(arguments, "frames")? {
         let range: TimeRange = text.parse()?;
-        let source = review_source(arguments, &entry, extensions, 1.0)?;
         job.frames = Some(timespec::resolve_range(&source, None, &range).map_err(|error| error.to_string())?);
     }
     create_parent(&output)?;
@@ -499,16 +528,15 @@ fn render_tool(arguments: &Value, cwd: &Path, extensions: &Extensions) -> Result
 
 fn audio_analyze_tool(arguments: &Value, cwd: &Path, extensions: &Extensions) -> Result<String, String> {
     let input = confined(cwd, required_text(arguments, "entry")?, true)?;
-    let frames = if let Some(text) = optional_text(arguments, "frames")? {
-        let range: TimeRange = text.parse()?;
-        if !audio_qa::is_entry(&input) {
-            return Err("frames applies only to a TSX entry, not an audio file".to_owned());
+    for name in ["frames", "studio"] {
+        if optional_text(arguments, name)?.is_some() && !audio_qa::is_entry(&input) {
+            return Err(format!("{name} applies only to a TSX entry, not an audio file"));
         }
-        let source = review_source(arguments, &input, extensions, 1.0)?;
-        Some(timespec::resolve_range(&source, None, &range).map_err(|error| error.to_string())?)
-    } else {
-        None
-    };
+    }
+    let source = review_source(arguments, cwd, &input, extensions, 1.0)?;
+    let frames = optional_text(arguments, "frames")?
+        .map(|text| timespec::resolve_range(&source, None, &text.parse()?).map_err(|error| error.to_string()))
+        .transpose()?;
     let waveform = optional_text(arguments, "waveform")?.map(|raw| confined(cwd, raw, false)).transpose()?;
     if let Some(path) = &waveform {
         create_parent(path)?;
@@ -516,9 +544,10 @@ fn audio_analyze_tool(arguments: &Value, cwd: &Path, extensions: &Extensions) ->
     let job = audio_qa::AnalyzeJob {
         input,
         frames,
-        composition: optional_text(arguments, "composition")?.map(str::to_owned),
-        props: props_argument(arguments)?,
-        extensions: extensions.clone(),
+        composition: source.composition,
+        props: source.props,
+        studio: source.studio,
+        extensions: source.extensions,
         waveform,
         cancel: Cancel::new(),
     };
@@ -526,8 +555,10 @@ fn audio_analyze_tool(arguments: &Value, cwd: &Path, extensions: &Extensions) ->
 }
 
 fn audio_at_tool(arguments: &Value, cwd: &Path, extensions: &Extensions) -> Result<String, String> {
+    let entry = confined(cwd, required_text(arguments, "entry")?, true)?;
     let job = audio_qa::AtJob {
-        entry: confined(cwd, required_text(arguments, "entry")?, true)?,
+        studio: studio_argument(arguments, cwd, &entry, extensions)?,
+        entry,
         times: required_text(arguments, "times")?.parse()?,
         composition: optional_text(arguments, "composition")?.map(str::to_owned),
         props: props_argument(arguments)?,
@@ -565,13 +596,8 @@ fn strip_tool(arguments: &Value, cwd: &Path, extensions: &Extensions) -> Result<
         (None, Some(seconds)) => Sampling::Every(seconds),
         (None, None) => Sampling::Count(count.unwrap_or(review::DEFAULT_STRIP_COUNT)),
     };
-    let mut source = ReviewSource::new(&entry);
-    source.composition = optional_text(arguments, "composition")?.map(str::to_owned);
-    source.props = props_argument(arguments)?;
-    source.scale = optional_scale_with(arguments, review::DEFAULT_SCALE)?;
-    source.extensions = extensions.clone();
     let mut job = StripJob::new(&entry, &output);
-    job.source = source;
+    job.source = review_source(arguments, cwd, &entry, extensions, review::DEFAULT_SCALE)?;
     job.sampling = sampling;
     job.columns = optional_u32(arguments, "cols")?.unwrap_or(4);
     job.frames = frames;
@@ -594,7 +620,7 @@ fn strip_tool(arguments: &Value, cwd: &Path, extensions: &Extensions) -> Result<
 
 fn check_tool(arguments: &Value, cwd: &Path, extensions: &Extensions) -> Result<String, String> {
     let entry = confined(cwd, required_text(arguments, "entry")?, true)?;
-    let mut source = review_source(arguments, &entry, extensions, review::DEFAULT_SCALE)?;
+    let mut source = review_source(arguments, cwd, &entry, extensions, review::DEFAULT_SCALE)?;
     source.system_fonts = optional_bool(arguments, "systemFonts")?.unwrap_or(false);
     if let Some(seconds) = optional_f64(arguments, "timeout")? {
         if !(seconds.is_finite() && seconds > 0.0) {
@@ -661,7 +687,7 @@ fn diff_tool(arguments: &Value, cwd: &Path) -> Result<String, String> {
 
 fn inspect_tool(arguments: &Value, cwd: &Path, extensions: &Extensions) -> Result<String, String> {
     let entry = confined(cwd, required_text(arguments, "entry")?, true)?;
-    let source = review_source(arguments, &entry, extensions, 1.0)?;
+    let source = review_source(arguments, cwd, &entry, extensions, 1.0)?;
     let frame: TimePoint = optional_spec(arguments, "frame")?.unwrap_or_else(|| "0".to_owned()).parse()?;
     let elements = optional_bool(arguments, "elements")?.unwrap_or(false);
     inspect_composition(&source, &frame, elements).map(|report| report.to_string()).map_err(|error| error.to_string())
@@ -681,15 +707,17 @@ pub(crate) fn inspect_composition(source: &ReviewSource, frame: &TimePoint, elem
     };
     let options = CompileOptions { extensions: source.extensions.clone(), studio: true, ..CompileOptions::default() };
     let bundle = compile_with(&source.entry, &options)?;
+    let props = props_over_studio(source.studio.as_ref(), source.props.clone());
+    let decoders = DecoderKill::default();
     let mut stepper = Stepper::start(
         &bundle,
         StepSetup {
             scale,
-            props: source.props.as_ref(),
+            props: props.as_ref(),
             composition: source.composition.as_deref(),
             motion_blur: None,
             system_fonts: source.system_fonts,
-            decoders: DecoderKill::default(),
+            decoders: decoders.clone(),
             gpu: Some(Gpu::lazy()),
             gpu_views: true,
             warnings: false,
@@ -708,13 +736,27 @@ pub(crate) fn inspect_composition(source: &ReviewSource, frame: &TimePoint, elem
     for index in 0..frame {
         stepper.step(index, false)?;
     }
-    let stepped =
+    let mut stepped =
         stepper.step(frame, true)?.ok_or_else(|| Error::engine(format!("frame {frame} produced no display list")))?;
+    let stage = StageSetup {
+        entry: &source.entry,
+        meta: &meta,
+        scale,
+        fonts: stepper.fonts(),
+        assets: &stepper.assets(),
+        decoders,
+    };
+    if let Some(mut studio) = Stage::open(source.studio.as_ref(), stage)? {
+        let overlay = studio.frame(frame)?;
+        if !overlay.is_empty() {
+            stepped = studio_edits::stepped_with(&stepped, &overlay);
+        }
+    }
     let (list, _) = stepped.parts.first().ok_or_else(|| Error::engine(format!("frame {frame} has no display list")))?;
-    let studio = stepper.studio();
     let (tree, texts, truncated) = inspect_display_list(list);
-    let tracks: Vec<Value> = studio
-        .tracks
+    let mut tracks = stepper.studio().tracks;
+    tracks.extend(studio_tracks(source.studio.as_ref(), &meta));
+    let tracks: Vec<Value> = tracks
         .into_iter()
         .map(|track| {
             json!({
@@ -814,6 +856,7 @@ fn inspect_display_list(list: &DisplayList) -> (Value, Vec<Value>, bool) {
     let canvas = list.size();
     let mut stack = vec![TreeFrame::new("root", Xf::IDENTITY, None)];
     let mut texts = Vec::new();
+    let mut listed = None;
     let truncated = list.len() > MAX_INSPECT_NODES;
 
     for item in list.items().iter().take(MAX_INSPECT_NODES) {
@@ -942,7 +985,11 @@ fn inspect_display_list(list: &DisplayList) -> (Value, Vec<Value>, bool) {
             DisplayItem::Text(text) => {
                 let top = stack.last_mut().expect("root frame");
                 let node = text_node_json(text, top.xf, top.clip, canvas.width, canvas.height);
-                texts.push(node.clone());
+                let split = split_text(text);
+                if text.outline.is_none() && (split.is_none() || split != listed) {
+                    texts.push(node.clone());
+                    listed = split;
+                }
                 top.children.push(node);
             }
             DisplayItem::Image(image) => {
@@ -1006,7 +1053,7 @@ fn text_node_json(item: &TextItem, xf: Xf, clip: Option<Edges>, width: f32, heig
     let font_size = text_font_size(item);
     let color = text_color(item);
     json!({
-        "kind": "text",
+        "kind": if item.outline.is_some() { "textOutline" } else { "text" },
         "text": item.text.text,
         "rect": rect_json(rect),
         "bounds": edges_json(bounds),
@@ -1591,6 +1638,47 @@ mount(() => <Composition id="main" width={{320}} height={{180}} fps={{30}} durat
         let decoder = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(root.join("z.png")).expect("png")));
         let (width, _) = decoder.read_info().expect("info").info().size();
         assert_eq!(width, 320, "{report}");
+    }
+
+    #[test]
+    fn every_tool_that_reads_an_entry_takes_a_studio_document_inside_the_folder() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let root = dir.path().canonicalize().expect("canonical");
+        write_moving_scene(&root, "20");
+        let sidecar = json!({ "format": 2, "compositions": { "main": { "layers": [
+            { "id": "plate", "kind": "shape", "name": "Plate", "shape": "rect", "width": 320, "height": 180, "fill": "#ff0000" },
+            { "id": "words", "kind": "text", "name": "Words", "text": "Over it", "x": 20, "y": 20, "width": 200, "height": 60 },
+        ] } } });
+        std::fs::write(root.join("video.studio.json"), sidecar.to_string()).expect("sidecar");
+        let with = |name: &str, extra: Value| {
+            let mut arguments = json!({ "entry": "video.tsx", "studio": "video.studio.json" });
+            arguments.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            call_in(&root, name, arguments)
+        };
+        let (_, plain) = call_in(&root, "inspect", json!({ "entry": "video.tsx", "frame": 2 }));
+        let (err, report) = with("inspect", json!({ "frame": 2 }));
+        assert!(!err && report["texts"][1]["text"] == "Over it", "{report}");
+        assert_ne!(report["displayListHash"], plain["displayListHash"]);
+        let (err, report) = with("still", json!({ "frame": 2, "output": "a.png", "ids": true }));
+        assert!(!err && report["ids"].as_array().is_some_and(|ids| ids.len() == 2), "{report}");
+        let image = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(root.join("a.png")).expect("png")));
+        let mut reader = image.read_info().expect("info");
+        let mut pixels = vec![0; reader.output_buffer_size().expect("size")];
+        reader.next_frame(&mut pixels).expect("pixels");
+        assert_eq!(pixels[(170 * 320 + 300) * 4..][..3], [255, 0, 0], "the still shows the plate");
+        for (name, extra) in [
+            ("strip", json!({ "output": "s.png", "count": 2 })),
+            ("check", json!({})),
+            ("timeline", json!({})),
+            ("audio_at", json!({ "times": "1" })),
+        ] {
+            let (_, report) = with(name, extra.clone());
+            assert!(!report.to_string().contains("no argument named"), "{name}: {report}");
+            let mut outside = extra;
+            outside["studio"] = json!("../video.studio.json");
+            let (err, report) = with(name, outside);
+            assert!(err, "{name} reads a document outside the folder: {report}");
+        }
     }
 
     #[test]

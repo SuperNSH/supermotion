@@ -10,7 +10,7 @@ use std::{
 
 use nsh_core::TextAlign;
 use nsh_media::{DecoderKill, Decoders, Frame, FrameSize, VideoSource, decode_mono, media_info, write_png};
-use nsh_render::{FontRegistry, Gpu, ImageStore, SkiaTextEngine, SkiaTextLayout, StillSvg};
+use nsh_render::{FontRegistry, Gpu, ImageStore, SkiaTextLayout, StillSvg};
 use nsh_scene::display::{Affine, DisplayItem, DisplayList, Rect, Rgba, Size, TextItem};
 use serde_json::Value;
 
@@ -25,7 +25,7 @@ use crate::{
         ANIMATED_SVG, ANIMATED_SVG_FIX, FramePainter, MAX_CONCURRENCY, RenderJob, RenderSummary, Renderer, StepSetup,
         Stepper, left_out, render as render_video, resolve_media,
     },
-    studio_edits::{self, EditDocument, ImageCache},
+    studio_edits::{self, EditDocument, Stage, StageSetup, props_over_studio},
     timespec::{Loader, TimeList, TimeRange, Timeline},
     tsx_scan::{self, SourceFile},
 };
@@ -561,13 +561,7 @@ pub(crate) fn check_watched(
     let meta = session.meta.clone();
     let geometry = Geometry { width: meta.width, height: meta.height, columns: grid.0, rows: grid.1 };
     pops(&blocks, &hashes, &sampled, step, fps / f64::from(step), geometry, &mut findings);
-    audio_findings(
-        &session.stepper.audio_clips(),
-        &session.stepper.assets(),
-        f64::from(total) / fps,
-        fps,
-        &mut findings,
-    );
+    audio_findings(&session.audio_clips(), &session.stepper.assets(), f64::from(total) / fps, fps, &mut findings);
     findings.extend(left_out_findings(|kind| session.stepper.views_left_out(kind)));
     findings.extend(ignored::findings(&warnings.take(), &session.files, &source.entry));
     findings.extend(session.stepper.still_svgs().into_iter().map(still_svg_finding));
@@ -1750,7 +1744,7 @@ fn text_ink_rect(item: &TextItem) -> Rect {
 
 pub(crate) fn text_color(item: &TextItem) -> Option<Rgba> {
     item.color.or_else(|| {
-        let mut colors = item.text.spans.iter().map(|span| span.style.color.0);
+        let mut colors = item.text.spans.iter().filter(|span| !span.style.hidden).map(|span| span.style.color.0);
         let first = colors.next()?;
         colors.all(|value| value == first).then(|| Rgba::from_color(nsh_core::Color(first)))
     })
@@ -1760,17 +1754,34 @@ pub(crate) fn text_font_size(item: &TextItem) -> f32 {
     item.text.spans.iter().map(|span| span.style.font_size.0).fold(0.0, f32::max)
 }
 
+pub(crate) type SplitText<'a> = (&'a str, f32, f32);
+
+pub(crate) fn split_text(item: &TextItem) -> Option<SplitText<'_>> {
+    let split = item.text.spans.iter().any(|span| span.style.hidden);
+    split.then_some((item.text.text.as_str(), item.origin.x, item.origin.y))
+}
+
 fn text_places(list: &DisplayList, node: Option<&str>) -> Vec<TextPlace> {
-    let mut places = Vec::new();
+    let mut places: Vec<TextPlace> = Vec::new();
+    let mut last = None;
     placed(list, |item, pose| {
-        if let DisplayItem::Text(text) = item {
-            places.push(TextPlace::new(text, pose, node.map(str::to_owned)));
+        let DisplayItem::Text(text) = item else { return };
+        if text.outline.is_some() {
+            return;
         }
+        let place = TextPlace::new(text, pose, node.map(str::to_owned));
+        let split = split_text(text);
+        match places.last_mut().filter(|_| split.is_some() && split == last) {
+            Some(shown) if place.opacity > shown.opacity => *shown = place,
+            Some(_) => {}
+            None => places.push(place),
+        }
+        last = split;
     });
     places
 }
 
-fn placed(list: &DisplayList, mut visit: impl FnMut(&DisplayItem, Pose)) {
+fn placed<'a>(list: &'a DisplayList, mut visit: impl FnMut(&'a DisplayItem, Pose)) {
     let mut saved: Vec<Pose> = Vec::new();
     let mut pose = Pose::ROOT;
     for item in list.items() {
@@ -1808,8 +1819,17 @@ pub struct ElementId {
 
 pub(crate) fn element_boxes(list: &DisplayList) -> Vec<(&'static str, String, Edges)> {
     let mut boxes = Vec::new();
+    let mut boxed = None;
     placed(list, |item, pose| {
+        let split = match item {
+            DisplayItem::Text(text) => split_text(text),
+            _ => None,
+        };
+        if split.is_some() && split == boxed {
+            return;
+        }
         let (kind, label, rect, opacity) = match item {
+            DisplayItem::Text(text) if text.outline.is_some() => return,
             DisplayItem::Text(text) => (
                 "text",
                 node_name(&text.text.text),
@@ -1829,6 +1849,7 @@ pub(crate) fn element_boxes(list: &DisplayList) -> Vec<(&'static str, String, Ed
         let shown = pose.clip.map_or(bounds, |clip| bounds.intersect(clip));
         if shown.area() > 0.0 {
             boxes.push((kind, label, shown));
+            boxed = split;
         }
     });
     boxes
@@ -1947,19 +1968,13 @@ struct Captured {
     places: Vec<TextPlace>,
 }
 
-struct StudioLayers {
-    document: EditDocument,
-    engine: SkiaTextEngine,
-    images: ImageCache,
-}
-
 struct Session {
     stepper: Stepper,
     painter: FramePainter,
     fonts: Arc<FontRegistry>,
     meta: CompositionMeta,
     scale: f32,
-    studio: Option<StudioLayers>,
+    studio: Option<Stage>,
     files: Vec<SourceFile>,
 }
 
@@ -1974,15 +1989,17 @@ impl Session {
         let files = tsx_scan::read_all(&bundle.user_files, &app_root(bundle.entry())?);
         let gpu = Gpu::lazy();
         let images = ImageStore::default();
+        let decoders = DecoderKill::default();
+        let props = props_over_studio(source.studio.as_ref(), source.props.clone());
         let stepper = Stepper::start(
             &bundle,
             StepSetup {
                 scale: source.scale,
-                props: source.props.as_ref(),
+                props: props.as_ref(),
                 composition: source.composition.as_deref(),
                 motion_blur: None,
                 system_fonts: source.system_fonts,
-                decoders: DecoderKill::default(),
+                decoders: decoders.clone(),
                 gpu: Some(gpu.clone()),
                 gpu_views: true,
                 warnings: false,
@@ -1994,25 +2011,17 @@ impl Session {
         let meta = stepper.meta().clone();
         let fonts = stepper.fonts();
         let painter = FramePainter::new(&stepper.assets(), fonts.clone(), gpu, images, source.renderer);
-        let studio = match &source.studio {
-            Some((id, document)) if id == &meta.id => {
-                let root = studio_edits::project_root(&source.entry);
-                studio_edits::check_images(document, &root)
-                    .map_err(|message| Error::invalid(format!("the studio document of {id}: {message}")))?;
-                Some(StudioLayers {
-                    document: document.clone(),
-                    engine: SkiaTextEngine::with_fonts(fonts.clone()).warnings(false),
-                    images: ImageCache::new(root),
-                })
-            }
-            Some((id, _)) => {
-                return Err(Error::invalid(format!(
-                    "the studio document belongs to composition {id:?}, but {} is checked",
-                    meta.id
-                )));
-            }
-            None => None,
-        };
+        let studio = Stage::open(
+            source.studio.as_ref(),
+            StageSetup {
+                entry: &source.entry,
+                meta: &meta,
+                scale: source.scale,
+                fonts: fonts.clone(),
+                assets: &stepper.assets(),
+                decoders: decoders.clone(),
+            },
+        )?;
         Ok(Self { stepper, painter, fonts, meta, scale: source.scale, studio, files })
     }
 
@@ -2043,37 +2052,33 @@ impl Session {
         let Some(stepped) = self.stepper.step(frame, true)? else {
             return Err(Error::engine(format!("frame {frame} was stepped without a display list")));
         };
-        stepped
+        let list = stepped
             .parts
             .into_iter()
             .next()
             .map(|(list, _)| list)
-            .ok_or_else(|| Error::engine(format!("frame {frame} has no display list")))
+            .ok_or_else(|| Error::engine(format!("frame {frame} has no display list")))?;
+        let Some(studio) = &mut self.studio else { return Ok(list) };
+        let overlay = studio.frame(frame)?;
+        Ok(if overlay.is_empty() { list } else { studio_edits::composite(&list, &overlay) })
     }
 
-    fn overlay(&self, frame: u32, canvas: Size, places: &mut Vec<TextPlace>) -> Result<DisplayList, Error> {
+    fn overlay(&mut self, frame: u32, canvas: Size, places: &mut Vec<TextPlace>) -> Result<DisplayList, Error> {
         let mut overlay = DisplayList::new(canvas, self.scale, Rgba::TRANSPARENT);
-        let Some(studio) = &self.studio else {
-            return Ok(overlay);
-        };
-        studio_edits::overlay_each(
-            &studio.document,
-            frame,
-            self.meta.width as f32,
-            self.meta.height as f32,
-            self.scale,
-            &studio.engine,
-            &studio.images,
-            &[],
-            |name, part| {
-                places.extend(text_places(&part, Some(name)));
-                for item in part.items() {
-                    overlay.push(item.clone());
-                }
-            },
-        )
-        .map_err(Error::invalid)?;
+        let Some(studio) = &mut self.studio else { return Ok(overlay) };
+        for (name, part) in studio.each(frame)? {
+            places.extend(text_places(&part, Some(&name)));
+            for item in part.items() {
+                overlay.push(item.clone());
+            }
+        }
         Ok(overlay)
+    }
+
+    fn audio_clips(&self) -> Vec<AudioClip> {
+        let mut clips = self.stepper.audio_clips();
+        clips.extend(self.studio.iter().flat_map(Stage::sounds).map(|sound| sound.clip));
+        clips
     }
 
     fn capture(&mut self, index: u32) -> Result<Captured, Error> {
@@ -2370,6 +2375,7 @@ fn bench_run(source: &Source, dir: &Path, level: usize, cancel: &Cancel) -> Resu
     let mut job = RenderJob::new(source.entry.clone(), output.clone());
     job.composition = source.composition.clone();
     job.props = source.props.clone();
+    job.studio = source.studio.clone();
     job.scale = source.scale;
     job.concurrency = Some(level);
     job.renderer = source.renderer;

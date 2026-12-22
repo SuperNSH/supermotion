@@ -116,6 +116,11 @@ impl VideoFrames {
         Ok(probe(&mut self.sources, &mut self.decoders, &mut self.resolved, &path)?.source.info().has_audio)
     }
 
+    pub(crate) fn seconds(&mut self, src: &str) -> Result<Option<f64>, Error> {
+        let path = resolve_media(src, &self.assets, "video")?;
+        Ok(probe(&mut self.sources, &mut self.decoders, &mut self.resolved, &path)?.source.info().duration())
+    }
+
     pub(crate) fn resolve(&mut self, list: &mut DisplayList) -> Result<(), Error> {
         let mut failure = None;
         let mut placements = PlacementStack::new();
@@ -217,6 +222,18 @@ fn probe<'a>(
         sources.insert(path.to_path_buf(), Probed { source, len, mtime });
     }
     Ok(&sources[path])
+}
+
+pub(crate) fn carrier_key(micros: u64, src: &str) -> String {
+    let mut key = format!("{CARRIER}{micros}/");
+    for byte in src.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.') {
+            key.push(char::from(byte));
+        } else {
+            key.push_str(&format!("~{byte:02X}"));
+        }
+    }
+    key
 }
 
 struct Carrier {

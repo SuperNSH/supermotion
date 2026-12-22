@@ -648,13 +648,13 @@ fn parity_cases() -> Vec<Case> {
             ),
             3,
         ),
-        at(
+        tight(at(
             case(
                 "scalePop",
                 json!({ "kind": "shape", "shape": "rect", "x": 100, "y": 60, "width": 80, "height": 40, "fill": "#f472b6", "transitionIn": { "kind": "scalePop", "duration": 4, "easing": "linear" } }),
             ),
             2,
-        ),
+        )),
         case(
             "hidden layer exported with display none",
             json!({ "kind": "shape", "shape": "rect", "x": 100, "y": 60, "width": 80, "height": 40, "fill": "#f472b6", "visible": false }),

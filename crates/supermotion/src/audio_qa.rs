@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 use crate::{
     Cancel, Error, Extensions, FrameSpan,
     render::{MixPlan, MixRequest, mix_plan},
+    studio_edits::ChosenDocument,
     timespec::{TimeList, Timeline},
 };
 
@@ -327,6 +328,7 @@ pub(crate) struct AnalyzeJob {
     pub(crate) frames: Option<FrameSpan>,
     pub(crate) composition: Option<String>,
     pub(crate) props: Option<Value>,
+    pub(crate) studio: Option<ChosenDocument>,
     pub(crate) extensions: Extensions,
     pub(crate) waveform: Option<PathBuf>,
     pub(crate) cancel: Cancel,
@@ -374,15 +376,8 @@ struct Mixed {
     cues: Vec<f64>,
 }
 
-fn plan_of(
-    entry: &Path,
-    extensions: &Extensions,
-    props: Option<&Value>,
-    composition: Option<&str>,
-    frames: Option<FrameSpan>,
-    cancel: &Cancel,
-) -> Result<MixPlan, Error> {
-    let request = MixRequest { entry, extensions, props, composition, frames };
+fn plan_of(request: MixRequest<'_>, cancel: &Cancel) -> Result<MixPlan, Error> {
+    let entry = request.entry;
     let plan = mix_plan(request, cancel)?;
     if plan.inputs.is_empty() {
         return Err(Error::invalid(format!("{} has no sound in the frames asked for", entry.display())));
@@ -391,8 +386,15 @@ fn plan_of(
 }
 
 fn mix_entry(job: &AnalyzeJob) -> Result<Mixed, Error> {
-    let plan =
-        plan_of(&job.input, &job.extensions, job.props.as_ref(), job.composition.as_deref(), job.frames, &job.cancel)?;
+    let request = MixRequest {
+        studio: job.studio.as_ref(),
+        entry: &job.input,
+        extensions: &job.extensions,
+        props: job.props.as_ref(),
+        composition: job.composition.as_deref(),
+        frames: job.frames,
+    };
+    let plan = plan_of(request, &job.cancel)?;
     let temp = tempfile::Builder::new()
         .prefix("supermotion-audio-")
         .suffix(".wav")
@@ -487,12 +489,21 @@ pub(crate) struct AtJob {
     pub(crate) times: TimeList,
     pub(crate) composition: Option<String>,
     pub(crate) props: Option<Value>,
+    pub(crate) studio: Option<ChosenDocument>,
     pub(crate) extensions: Extensions,
     pub(crate) cancel: Cancel,
 }
 
 pub(crate) fn at_job(job: &AtJob) -> Result<Value, Error> {
-    let plan = plan_of(&job.entry, &job.extensions, job.props.as_ref(), job.composition.as_deref(), None, &job.cancel)?;
+    let request = MixRequest {
+        studio: job.studio.as_ref(),
+        entry: &job.entry,
+        extensions: &job.extensions,
+        props: job.props.as_ref(),
+        composition: job.composition.as_deref(),
+        frames: None,
+    };
+    let plan = plan_of(request, &job.cancel)?;
     let sources = nsh_media::source_seconds(&plan.inputs);
     let fps = plan.meta.fps;
     let duration_s = plan.duration_s();

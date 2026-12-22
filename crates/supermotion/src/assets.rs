@@ -1,6 +1,3 @@
-//! The app's `asset:/` files, as the engine, the painter and the audio mixer read them. A UI set's file is read from
-//! its source (`AssetFile::source`); any other path is read from the app's directory, as `nsh test` reads them.
-
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
@@ -11,7 +8,6 @@ use nsh_core::element::{AssetFile, Registry};
 
 use crate::{bundle::strip_verbatim, error::Error, remote, segment_cache::Stamp};
 
-/// The files a render has read, each as it was when it was first asked for.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Reads(Arc<Mutex<BTreeMap<PathBuf, Option<Stamp>>>>);
 
@@ -28,7 +24,6 @@ impl Reads {
     }
 }
 
-/// Resolves `asset:/` paths: the files of the UI sets by their path among the app's assets, else the app's directory.
 #[derive(Clone, Debug)]
 pub struct AssetResolver {
     root: PathBuf,
@@ -37,13 +32,10 @@ pub struct AssetResolver {
 }
 
 impl AssetResolver {
-    /// The resolver of the app at `root`, with the files of `ui_sets`.
     pub fn new(root: impl Into<PathBuf>, ui_sets: &[Registry]) -> Result<Self, Error> {
         Self::from_files(root, ui_sets.iter().flat_map(|set| set.asset_files()))
     }
 
-    /// [`AssetResolver::new`] over the files themselves. A file without a source path is an error: its bytes
-    /// could only be found through the app's directory, which does not hold them.
     pub fn from_files<'a>(
         root: impl Into<PathBuf>,
         files: impl IntoIterator<Item = &'a AssetFile>,
@@ -61,17 +53,14 @@ impl AssetResolver {
         Ok(Self { root: root.into(), files: Arc::new(map), reads: Reads::default() })
     }
 
-    /// The app's directory: where the paths without a UI set's file are read from.
     pub fn root(&self) -> &Path {
         &self.root
     }
 
-    /// The UI sets' files by their path among the app's assets, for the painter.
     pub fn files(&self) -> Arc<BTreeMap<String, PathBuf>> {
         Arc::clone(&self.files)
     }
 
-    /// The file that `path` (among the app's assets, `@package/file`) names.
     pub fn file(&self, path: &str) -> PathBuf {
         match self.files.get(path) {
             Some(file) => file.clone(),
@@ -79,7 +68,6 @@ impl AssetResolver {
         }
     }
 
-    /// Records a file whose content, or absence, shows in the frames; the segment cache compares it on a later render.
     pub(crate) fn note(&self, path: &Path) {
         self.reads.note(path);
     }
@@ -88,12 +76,14 @@ impl AssetResolver {
         self.reads.clone()
     }
 
-    /// The same files, for a reader whose results do not show in the frames.
+    pub(crate) fn rooted_at(&self, root: &Path) -> Self {
+        Self { root: root.to_path_buf(), files: Arc::default(), reads: self.reads.clone() }
+    }
+
     pub(crate) fn unrecorded(&self) -> Self {
         Self { reads: Reads::default(), ..self.clone() }
     }
 
-    /// The file a kit call's `src` names, unchecked.
     pub(crate) fn source_path(&self, src: &str) -> Option<PathBuf> {
         if src.starts_with("data:") {
             return None;

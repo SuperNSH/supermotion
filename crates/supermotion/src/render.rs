@@ -37,7 +37,7 @@ use crate::{
     gpu_views::GpuFrames,
     kit::{KitAnswers, SharedFonts},
     segment_cache::SegmentStore,
-    studio_edits::{self, EditDocument, ImageCache},
+    studio_edits::{self, ChosenDocument, EditDocument, Stage, StageSetup, props_over_studio, studio_sounds},
     video::VideoFrames,
 };
 
@@ -1023,7 +1023,8 @@ fn run(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Error> {
     }
 }
 
-fn run_pass(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Error> {
+fn run_pass(mut config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Error> {
+    config.props = props_over_studio(config.studio.as_ref(), config.props.take());
     if config.cancel.is_cancelled() {
         return Err(Error::Cancelled);
     }
@@ -1097,7 +1098,7 @@ fn run_pass(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Erro
     } else {
         None
     };
-    let (audio, audio_meta) = if needs_audio_pass && pending_audio.is_none() {
+    let (mut audio, audio_meta) = if needs_audio_pass && pending_audio.is_none() {
         let audio_started = Instant::now();
         let (clips, meta) = collect_audio_with_fonts(
             &bundle,
@@ -1155,25 +1156,18 @@ fn run_pass(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Erro
     let assets = stepper.assets();
     let meta = stepper.meta().clone();
     let fonts = stepper.fonts();
-    let studio = match &config.studio {
-        Some((id, document)) if id == &meta.id => {
-            let root = studio_edits::project_root(&config.entry);
-            studio_edits::check_images(document, &root)
-                .map_err(|message| Error::invalid(format!("the studio document of {id}: {message}")))?;
-            for src in document.layers.iter().filter_map(|layer| layer.src.as_deref()) {
-                assets.note(&root.join(src));
-            }
-            let images = ImageCache::new(root);
-            Some((document, SkiaTextEngine::with_fonts(fonts.clone()).warnings(false), images))
-        }
-        Some((id, _)) => {
-            return Err(Error::invalid(format!(
-                "the studio document belongs to composition {id:?}, but {} is rendered",
-                meta.id
-            )));
-        }
-        None => None,
-    };
+    let mut studio = Stage::open(
+        config.studio.as_ref(),
+        StageSetup {
+            entry: &config.entry,
+            meta: &meta,
+            scale: config.scale,
+            fonts: fonts.clone(),
+            assets: &assets,
+            decoders: decoders_killer.clone(),
+        },
+    )?;
+    let studio_audio = if video && !muted { studio.as_ref().map_or_else(Vec::new, Stage::sounds) } else { Vec::new() };
     let range = resolve_range(config.frames, &meta)?;
     if let Mode::Sequence { every, .. } = &config.mode
         && painted_frames(range, *every) == 0
@@ -1203,6 +1197,9 @@ fn run_pass(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Erro
         _ => false,
     };
 
+    if pending_audio.is_none() {
+        audio.extend(studio_audio.iter().cloned());
+    }
     let audio_left_out = silent && !audio.is_empty();
     let counts = match &config.mode {
         Mode::Video { codec, backend, hardware, null_encoder, .. } => {
@@ -1403,6 +1400,7 @@ fn run_pass(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Erro
             let mut deferred_audio = pending_audio.take().map(|pending| {
                 Box::new(DeferredAudio {
                     pending,
+                    studio_audio: studio_audio.clone(),
                     expected_meta: meta.clone(),
                     assets: assets.unrecorded(),
                     decoders: decoders_killer.clone(),
@@ -1510,18 +1508,8 @@ fn run_pass(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Erro
                 let (Some(lane), Some(Stepped { mut key, mut parts, total })) = (lane, stepped) else {
                     continue;
                 };
-                if let Some((document, engine, images)) = &studio {
-                    let overlay = studio_edits::overlay(
-                        document,
-                        frame,
-                        meta.width as f32,
-                        meta.height as f32,
-                        config.scale,
-                        engine,
-                        images,
-                        &[],
-                    )
-                    .map_err(Error::invalid)?;
+                if let Some(studio) = &mut studio {
+                    let overlay = studio.frame(frame)?;
                     if !overlay.is_empty() {
                         for (list, _) in parts.iter_mut() {
                             *list = studio_edits::composite(list, &overlay);
@@ -2062,6 +2050,7 @@ struct JoinPlan {
 
 struct DeferredAudio {
     pending: PendingAudio,
+    studio_audio: Vec<crate::MixClip>,
     expected_meta: CompositionMeta,
     assets: AssetResolver,
     decoders: DecoderKill,
@@ -2254,7 +2243,8 @@ impl Lanes {
                         .spawn(move || {
                             let _done = done;
                             let run = || -> Result<(), Error> {
-                                let (clips, audio_meta) = deferred.pending.finish()?;
+                                let (mut clips, audio_meta) = deferred.pending.finish()?;
+                                clips.extend(deferred.studio_audio);
                                 if audio_meta != deferred.expected_meta {
                                     return Err(Error::Metadata(format!(
                                         "composition `{}` resolved differently in the audio pre-pass and the frames",
@@ -2533,7 +2523,7 @@ impl SubFrames {
     }
 }
 
-fn parts_key(hashes: impl Iterator<Item = [u8; 32]>, samples: u32) -> [u8; 32] {
+pub(crate) fn parts_key(hashes: impl Iterator<Item = [u8; 32]>, samples: u32) -> [u8; 32] {
     let mut hashes = hashes;
     let Some(first) = hashes.next() else { return [0; 32] };
     if samples == 1 {
@@ -3611,7 +3601,8 @@ fn spawn_segment_audio_from_deferred(
         .name("supermotion-seg-audio".into())
         .spawn(move || {
             let result = (|| -> Result<Option<PathBuf>, Error> {
-                let (clips, audio_meta) = deferred.pending.finish()?;
+                let (mut clips, audio_meta) = deferred.pending.finish()?;
+                clips.extend(deferred.studio_audio);
                 if audio_meta != deferred.expected_meta {
                     return Err(Error::Metadata(format!(
                         "composition `{}` resolved differently in the audio pre-pass and the frames",
@@ -3953,6 +3944,7 @@ fn collect_audio_and_studio(
 }
 
 pub(crate) struct MixRequest<'a> {
+    pub(crate) studio: Option<&'a ChosenDocument>,
     pub(crate) entry: &'a Path,
     pub(crate) extensions: &'a Extensions,
     pub(crate) props: Option<&'a Value>,
@@ -3982,15 +3974,17 @@ pub(crate) fn mix_plan(request: MixRequest<'_>, cancel: &Cancel) -> Result<MixPl
         request.entry,
         &CompileOptions { extensions: request.extensions.clone(), studio: true, ..CompileOptions::default() },
     )?;
+    let props = props_over_studio(request.studio, request.props.cloned());
     let pass = AudioPass {
         answers: KitAnswers::default(),
-        props: request.props,
+        props: props.as_ref(),
         composition: request.composition,
         system_fonts: false,
         scale: 1.0,
         delay_timeout: DriverOptions::default().delay_timeout,
     };
-    let (clips, meta, studio) = collect_audio_and_studio(&bundle, pass, cancel)?;
+    let (mut clips, meta, studio) = collect_audio_and_studio(&bundle, pass, cancel)?;
+    clips.extend(studio_sounds(request.studio, request.entry, &meta)?);
     let range = resolve_range(request.frames, &meta)?;
     let start_s = f64::from(range.start) / meta.fps;
     let duration_s = f64::from(range.end - range.start + 1) / meta.fps;
@@ -4020,9 +4014,10 @@ pub(crate) fn audio_track(
 }
 
 #[derive(Clone, Copy, Debug, Default)]
-struct AudioOutput {
+struct AudioOutput<'a> {
     frames: Option<FrameSpan>,
     bitrate: Option<u64>,
+    studio: Option<(&'a ChosenDocument, &'a Path)>,
 }
 
 fn write_audio(
@@ -4030,9 +4025,12 @@ fn write_audio(
     pass: AudioPass<'_>,
     cancel: &Cancel,
     output: &Path,
-    options: AudioOutput,
+    options: AudioOutput<'_>,
 ) -> Result<Option<(u32, f64)>, Error> {
-    let (clips, meta) = collect_audio(bundle, pass, cancel)?;
+    let (mut clips, meta) = collect_audio(bundle, pass, cancel)?;
+    if let Some((studio, entry)) = options.studio {
+        clips.extend(studio_sounds(Some(studio), entry, &meta)?);
+    }
     let range = resolve_range(options.frames, &meta)?;
     let frames = range.end - range.start + 1;
     let start_s = f64::from(range.start) / meta.fps;
@@ -4070,15 +4068,20 @@ pub fn render_audio(job: &RenderJob) -> Result<AudioSummary, Error> {
         &job.entry,
         &CompileOptions { extensions: job.extensions.clone(), fps: job.fps, ..CompileOptions::default() },
     )?;
+    let props = props_over_studio(job.studio.as_ref(), job.props.clone());
     let pass = AudioPass {
         answers: KitAnswers::default(),
-        props: job.props.as_ref(),
+        props: props.as_ref(),
         composition: job.composition.as_deref(),
         system_fonts: job.system_fonts,
         scale: 1.0,
         delay_timeout: job.delay_timeout,
     };
-    let options = AudioOutput { frames: job.frames, bitrate: job.encoding.audio_bitrate };
+    let options = AudioOutput {
+        frames: job.frames,
+        bitrate: job.encoding.audio_bitrate,
+        studio: job.studio.as_ref().map(|studio| (studio, job.entry.as_path())),
+    };
     let Some((frames, duration_s)) = write_audio(&bundle, pass, &job.cancel, &temp, options)? else {
         return Err(Error::invalid(format!("the composition has no sound to write to {}", job.output.display())));
     };

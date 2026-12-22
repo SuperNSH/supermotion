@@ -8,7 +8,7 @@ use std::{
 use nsh_media::Container;
 use serde_json::{Map, Value};
 
-use crate::{Cancel, Error, Extensions, RenderJob, RenderSummary, render};
+use crate::{Cancel, Error, Extensions, RenderJob, RenderSummary, render, studio_edits::ChosenDocument};
 
 const MAX_NAME_BYTES: usize = 120;
 
@@ -17,6 +17,7 @@ pub(crate) struct BatchJob {
     pub data: PathBuf,
     pub template: PathBuf,
     pub composition: Option<String>,
+    pub studio: Option<ChosenDocument>,
     pub scale: f32,
     pub skip_existing: bool,
     pub keep_going: bool,
@@ -31,6 +32,7 @@ impl BatchJob {
             data: data.into(),
             template: template.into(),
             composition: None,
+            studio: None,
             scale: 1.0,
             skip_existing: false,
             keep_going: false,
@@ -129,6 +131,7 @@ fn render_row(job: &BatchJob, row: &Row, output: &Path) -> Result<RenderSummary,
     render_job.cancel = job.cancel.clone();
     render_job.extensions = job.extensions.clone();
     render_job.composition = job.composition.clone();
+    render_job.studio = job.studio.clone();
     render_job.codec = crate::cli::default_codec(output);
     render_job.scale = job.scale;
     render_job.props = Some(row.props.clone());

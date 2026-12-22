@@ -183,6 +183,12 @@ struct AudioAnalyzeArgs {
     composition: Option<String>,
     #[arg(long, help = "A JSON object, or @file.json, merged over the composition's defaultProps.")]
     props: Option<String>,
+    #[arg(
+        long,
+        value_name = "FILE",
+        help = "A Studio sidecar (<entry>.studio.json) whose layers for the composition paint over every frame and join its sound."
+    )]
+    studio: Option<PathBuf>,
     #[arg(long)]
     json: bool,
 }
@@ -201,6 +207,12 @@ struct AudioAtArgs {
     composition: Option<String>,
     #[arg(long, help = "A JSON object, or @file.json, merged over the composition's defaultProps.")]
     props: Option<String>,
+    #[arg(
+        long,
+        value_name = "FILE",
+        help = "A Studio sidecar (<entry>.studio.json) whose layers for the composition paint over every frame and join its sound."
+    )]
+    studio: Option<PathBuf>,
     #[arg(long)]
     json: bool,
 }
@@ -428,6 +440,12 @@ struct StripArgs {
     /// A JSON object, or @file.json, merged over the composition's defaultProps.
     #[arg(long)]
     props: Option<String>,
+    #[arg(
+        long,
+        value_name = "FILE",
+        help = "A Studio sidecar (<entry>.studio.json) whose layers for the composition paint over every frame and join its sound."
+    )]
+    studio: Option<PathBuf>,
     /// Overlay ghosted earlier samples onto each thumbnail to show motion across frames.
     #[arg(long)]
     onion: bool,
@@ -455,6 +473,12 @@ struct CheckArgs {
     /// A JSON object, or @file.json, merged over the composition's defaultProps.
     #[arg(long)]
     props: Option<String>,
+    #[arg(
+        long,
+        value_name = "FILE",
+        help = "A Studio sidecar (<entry>.studio.json) whose layers for the composition paint over every frame and join its sound."
+    )]
+    studio: Option<PathBuf>,
     /// Check only this range: 30-59, 1s..2s, a <Sequence> scene (Intro), Intro..Outro or Intro@50%..end.
     #[arg(long)]
     frames: Option<TimeRange>,
@@ -527,6 +551,12 @@ struct BenchArgs {
     /// A JSON object, or @file.json, merged over the composition's defaultProps.
     #[arg(long)]
     props: Option<String>,
+    #[arg(
+        long,
+        value_name = "FILE",
+        help = "A Studio sidecar (<entry>.studio.json) whose layers for the composition paint over every frame and join its sound."
+    )]
+    studio: Option<PathBuf>,
 }
 
 #[derive(Args)]
@@ -689,6 +719,12 @@ struct InspectArgs {
     composition: Option<String>,
     #[arg(long, help = "With a composition: a JSON object, or @file.json, merged over its defaultProps.")]
     props: Option<String>,
+    #[arg(
+        long,
+        value_name = "FILE",
+        help = "A Studio sidecar (<entry>.studio.json) whose layers for the composition paint over every frame and join its sound."
+    )]
+    studio: Option<PathBuf>,
     #[arg(long, default_value_t = 1.0, help = "With a composition: device pixels per point.")]
     scale: f32,
     #[arg(long, help = "With a composition: list the bounding box of each visible text and image.")]
@@ -705,6 +741,12 @@ struct TimelineArgs {
     composition: Option<String>,
     #[arg(long, help = "A JSON object, or @file.json, merged over the composition's defaultProps.")]
     props: Option<String>,
+    #[arg(
+        long,
+        value_name = "FILE",
+        help = "A Studio sidecar (<entry>.studio.json) whose layers for the composition paint over every frame and join its sound."
+    )]
+    studio: Option<PathBuf>,
     #[arg(long, help = "Print one JSON object.")]
     json: bool,
 }
@@ -746,6 +788,12 @@ struct BatchArgs {
     output: PathBuf,
     #[arg(long, help = "The composition id; defaults to the first registered one.")]
     composition: Option<String>,
+    #[arg(
+        long,
+        value_name = "FILE",
+        help = "A Studio sidecar (<entry>.studio.json) whose layers for the composition paint over every frame and join its sound."
+    )]
+    studio: Option<PathBuf>,
     #[arg(long, default_value_t = 1.0, help = "Device pixels per point.")]
     scale: f32,
     #[arg(long, help = "Leave out the rows whose video already exists.")]
@@ -1431,33 +1479,36 @@ fn dispatch(command: Cmd, cancel: &Cancel, extensions: &Extensions) -> Result<Ex
 fn run_audio(command: AudioCmd, cancel: &Cancel, extensions: &Extensions) -> Result<(), Error> {
     let (report, json) = match command {
         AudioCmd::Analyze(args) => {
-            let frames = if audio_qa::is_entry(&args.input) {
-                frame_span(
-                    args.frames.as_ref(),
-                    &args.input,
-                    args.composition.as_deref(),
-                    args.props.as_deref(),
-                    None,
-                    extensions,
-                )?
-            } else if args.frames.is_some() {
-                return Err(Error::invalid("--frames applies only to a TSX entry, not an audio file"));
-            } else {
-                None
-            };
+            let entry = audio_qa::is_entry(&args.input);
+            for (given, flag) in [(args.frames.is_some(), "--frames"), (args.studio.is_some(), "--studio")] {
+                if given && !entry {
+                    return Err(Error::invalid(format!("{flag} applies only to a TSX entry, not an audio file")));
+                }
+            }
+            let source = review_source(
+                args.input,
+                args.composition,
+                args.props.as_deref(),
+                1.0,
+                args.studio.as_deref(),
+                extensions,
+            )?;
             let job = audio_qa::AnalyzeJob {
-                input: args.input,
-                frames,
-                composition: args.composition,
-                props: parse_props(args.props.as_deref())?,
-                extensions: extensions.clone(),
+                frames: frame_span(args.frames.as_ref(), &source, None)?,
+                input: source.entry,
+                composition: source.composition,
+                props: source.props,
+                studio: source.studio,
+                extensions: source.extensions,
                 waveform: args.waveform,
                 cancel: cancel.clone(),
             };
             (audio_qa::analyze_job(&job)?, args.json)
         }
         AudioCmd::At(args) => {
+            let studio = studio_document(args.studio.as_deref(), &args.entry, args.composition.as_deref(), extensions)?;
             let job = audio_qa::AtJob {
+                studio,
                 entry: args.entry,
                 times: args.times,
                 composition: args.composition,
@@ -1563,7 +1614,6 @@ fn run_render(args: RenderArgs, cancel: &Cancel, extensions: &Extensions) -> Res
     if args.stop_with_stdin {
         cancel_at_end_of_stdin(cancel.clone())?;
     }
-    let props = parse_props(args.props.as_deref())?;
     let codec = args.codec.map_or_else(|| default_codec(&args.output), Codec::from);
     let null_encoder = args.encoder == EncoderArg::Null;
     let audio_only = !null_encoder && Container::from_path(&args.output).is_ok_and(Container::is_audio_only);
@@ -1588,17 +1638,12 @@ fn run_render(args: RenderArgs, cancel: &Cancel, extensions: &Extensions) -> Res
     let scale = scale_of(&args.entry, args.composition.as_deref(), extensions, args.size, args.scale, args.draft)?;
     let encoding = encoding_of(&args)?;
     let mut job = RenderJob::new(&args.entry, &args.output);
+    let source =
+        review_source(args.entry, args.composition, args.props.as_deref(), 1.0, args.studio.as_deref(), extensions)?;
     job.cancel = cancel.clone();
-    job.extensions = extensions.clone();
-    job.frames = frame_span(
-        args.frames.as_ref(),
-        &args.entry,
-        args.composition.as_deref(),
-        args.props.as_deref(),
-        args.fps,
-        extensions,
-    )?;
-    job.composition = args.composition;
+    job.frames = frame_span(args.frames.as_ref(), &source, args.fps)?;
+    job.extensions = source.extensions;
+    job.composition = source.composition;
     job.codec = codec;
     job.crf = args.crf;
     job.bitrate = args.bitrate.as_deref().map(parse_bitrate).transpose()?;
@@ -1610,7 +1655,8 @@ fn run_render(args: RenderArgs, cancel: &Cancel, extensions: &Extensions) -> Res
     job.renderer = args.renderer.into();
     job.scale = scale;
     job.fps = args.fps;
-    job.props = props;
+    job.props = source.props;
+    job.studio = source.studio;
     job.frame_hashes = args.frame_hashes;
     job.timings = args.timings;
     job.cache = args.cache;
@@ -1618,7 +1664,6 @@ fn run_render(args: RenderArgs, cancel: &Cancel, extensions: &Extensions) -> Res
     job.system_fonts = args.system_fonts;
     job.encoding = encoding;
     job.segments = args.segments.unwrap_or_default();
-    job.studio = studio_document(args.studio.as_deref(), &args.entry, job.composition.as_deref(), extensions)?;
     system_fonts_note(args.system_fonts);
     if audio_only {
         let summary = render_audio(&job)?;
@@ -1661,6 +1706,7 @@ fn run_still(args: StillArgs, cancel: &Cancel, extensions: &Extensions) -> Resul
         args.composition.clone(),
         args.props.as_deref(),
         args.scale.unwrap_or(1.0),
+        args.studio.as_deref(),
         extensions,
     )?;
     source.fps = args.fps;
@@ -1688,7 +1734,6 @@ fn run_still(args: StillArgs, cancel: &Cancel, extensions: &Extensions) -> Resul
     if args.ids && format != ImageFormat::Png {
         return Err(Error::invalid(format!("--ids draws on a .png still; got {}", args.output.display())));
     }
-    let props = parse_props(args.props.as_deref())?;
     let motion_blur = motion_blur(args.motion_blur, args.shutter)?;
     system_fonts_note(args.system_fonts);
     for &frame in &frames {
@@ -1701,13 +1746,13 @@ fn run_still(args: StillArgs, cancel: &Cancel, extensions: &Extensions) -> Resul
         job.composition = args.composition.clone();
         job.scale = scale;
         job.fps = args.fps;
-        job.props = props.clone();
+        job.props = source.props.clone();
         job.format = format;
         job.motion_blur = motion_blur;
         job.system_fonts = args.system_fonts;
         job.crop = crop;
         job.renderer = args.renderer.into();
-        job.studio = studio_document(args.studio.as_deref(), &args.entry, job.composition.as_deref(), extensions)?;
+        job.studio = source.studio.clone();
         let summary = render_still(&job)?;
         let ids = if args.ids { review::overlay_ids(&source, frame, &output, view, scale)? } else { Vec::new() };
         if args.json {
@@ -1776,17 +1821,10 @@ pub(crate) fn unique_in_order(frames: Vec<u32>) -> Vec<u32> {
 
 fn frame_span(
     range: Option<&TimeRange>,
-    entry: &Path,
-    composition: Option<&str>,
-    props: Option<&str>,
+    source: &review::Source,
     fps: Option<f64>,
-    extensions: &Extensions,
 ) -> Result<Option<FrameSpan>, Error> {
-    let Some(range) = range else {
-        return Ok(None);
-    };
-    let source = review_source(entry.to_path_buf(), composition.map(str::to_owned), props, 1.0, extensions)?;
-    timespec::resolve_range(&source, fps, range).map(Some)
+    range.map(|range| timespec::resolve_range(source, fps, range)).transpose()
 }
 
 fn composition_meta(
@@ -1837,23 +1875,19 @@ pub(crate) fn numbered(output: &Path, frame: u32) -> PathBuf {
 fn run_frames(args: FramesArgs, cancel: &Cancel, extensions: &Extensions) -> Result<(), Error> {
     let scale = scale_of(&args.entry, args.composition.as_deref(), extensions, args.size, args.scale, args.draft)?;
     let mut job = FramesJob::new(&args.entry, &args.output);
+    let source =
+        review_source(args.entry, args.composition, args.props.as_deref(), 1.0, args.studio.as_deref(), extensions)?;
     job.cancel = cancel.clone();
-    job.extensions = extensions.clone();
-    job.frames = frame_span(
-        args.frames.as_ref(),
-        &args.entry,
-        args.composition.as_deref(),
-        args.props.as_deref(),
-        args.fps,
-        extensions,
-    )?;
+    job.frames = frame_span(args.frames.as_ref(), &source, args.fps)?;
+    job.extensions = source.extensions;
     job.delay_timeout = args.timeout.unwrap_or(job.delay_timeout);
-    job.composition = args.composition;
+    job.composition = source.composition;
     job.concurrency = args.concurrency;
     job.renderer = args.renderer.into();
     job.scale = scale;
     job.fps = args.fps;
-    job.props = parse_props(args.props.as_deref())?;
+    job.props = source.props;
+    job.studio = source.studio;
     job.format = match args.format {
         FormatArg::Png => ImageFormat::Png,
         FormatArg::Jpeg => ImageFormat::Jpeg { quality: args.quality },
@@ -1863,7 +1897,6 @@ fn run_frames(args: FramesArgs, cancel: &Cancel, extensions: &Extensions) -> Res
     job.frame_pattern = args.frame_pattern;
     job.motion_blur = motion_blur(args.motion_blur, args.shutter)?;
     job.system_fonts = args.system_fonts;
-    job.studio = studio_document(args.studio.as_deref(), &args.entry, job.composition.as_deref(), extensions)?;
     system_fonts_note(args.system_fonts);
     let summary = with_progress(&args.quiet, args.json, |progress| render_frames(&job, progress))?;
     if args.json {
@@ -1879,7 +1912,7 @@ fn run_frames(args: FramesArgs, cancel: &Cancel, extensions: &Extensions) -> Res
     Ok(())
 }
 
-fn studio_document(
+pub(crate) fn studio_document(
     path: Option<&Path>,
     entry: &Path,
     composition: Option<&str>,
@@ -1902,9 +1935,11 @@ fn review_source(
     composition: Option<String>,
     props: Option<&str>,
     scale: f32,
+    studio: Option<&Path>,
     extensions: &Extensions,
 ) -> Result<review::Source, Error> {
     let mut source = review::Source::new(entry);
+    source.studio = studio_document(studio, &source.entry, composition.as_deref(), extensions)?;
     source.composition = composition;
     source.props = parse_props(props)?;
     source.scale = scale;
@@ -1921,7 +1956,14 @@ fn run_strip(args: StripArgs, extensions: &Extensions) -> Result<(), Error> {
         Some(list) => review::Sampling::At(list),
         None => sampling,
     };
-    let mut source = review_source(args.entry, args.composition, args.props.as_deref(), args.scale, extensions)?;
+    let mut source = review_source(
+        args.entry,
+        args.composition,
+        args.props.as_deref(),
+        args.scale,
+        args.studio.as_deref(),
+        extensions,
+    )?;
     source.renderer = args.renderer.into();
     let job = review::StripJob {
         source,
@@ -1940,7 +1982,14 @@ fn run_strip(args: StripArgs, extensions: &Extensions) -> Result<(), Error> {
 }
 
 fn run_check(args: CheckArgs, extensions: &Extensions) -> Result<ExitCode, Error> {
-    let mut source = review_source(args.entry, args.composition, args.props.as_deref(), args.scale, extensions)?;
+    let mut source = review_source(
+        args.entry,
+        args.composition,
+        args.props.as_deref(),
+        args.scale,
+        args.studio.as_deref(),
+        extensions,
+    )?;
     source.renderer = args.renderer.into();
     source.system_fonts = args.system_fonts;
     source.delay_timeout = args.timeout.unwrap_or(source.delay_timeout);
@@ -2089,7 +2138,14 @@ const BENCH_PAINTERS: [usize; 4] = [1, 2, 4, 8];
 
 fn run_bench(args: BenchArgs, cancel: &Cancel, extensions: &Extensions) -> Result<(), Error> {
     let levels = args.concurrency.unwrap_or_else(|| BENCH_PAINTERS.to_vec());
-    let mut source = review_source(args.entry, args.composition, args.props.as_deref(), args.scale, extensions)?;
+    let mut source = review_source(
+        args.entry,
+        args.composition,
+        args.props.as_deref(),
+        args.scale,
+        args.studio.as_deref(),
+        extensions,
+    )?;
     source.renderer = args.renderer.into();
     let rows = review::bench(&source, &levels, cancel)?;
     if let Some(first) = rows.first() {
@@ -2179,8 +2235,14 @@ fn run_inspect(args: InspectArgs, extensions: &Extensions) -> Result<(), Error> 
 }
 
 fn run_inspect_composition(args: InspectArgs, extensions: &Extensions) -> Result<(), Error> {
-    let source =
-        review_source(args.video.clone(), args.composition.clone(), args.props.as_deref(), args.scale, extensions)?;
+    let source = review_source(
+        args.video.clone(),
+        args.composition.clone(),
+        args.props.as_deref(),
+        args.scale,
+        args.studio.as_deref(),
+        extensions,
+    )?;
     let report = mcp::inspect_composition(&source, &args.frame, args.elements)?;
     if args.json {
         out!("{report}");
@@ -2258,7 +2320,8 @@ fn print_tree(node: &Value, depth: usize) {
 }
 
 fn run_timeline(args: TimelineArgs, extensions: &Extensions) -> Result<(), Error> {
-    let source = review_source(args.entry, args.composition, args.props.as_deref(), 1.0, extensions)?;
+    let source =
+        review_source(args.entry, args.composition, args.props.as_deref(), 1.0, args.studio.as_deref(), extensions)?;
     let loaded = timespec::timeline(&source, None)?;
     let report = timeline_json(&loaded);
     if args.json {
@@ -2408,6 +2471,7 @@ fn run_capture(args: CaptureArgs) -> Result<(), Error> {
 
 fn run_batch(args: BatchArgs, cancel: &Cancel, extensions: &Extensions) -> Result<(), Error> {
     let mut job = BatchJob::new(&args.entry, &args.data, &args.output);
+    job.studio = studio_document(args.studio.as_deref(), &args.entry, args.composition.as_deref(), extensions)?;
     job.composition = args.composition;
     job.scale = args.scale;
     job.skip_existing = args.skip_existing;

@@ -566,6 +566,36 @@ fn a_frame_has_the_pixels_of_a_still_with_the_unsaved_document() {
 }
 
 #[test]
+fn a_frame_shows_the_video_layers_of_the_unsaved_document_forwards_and_backwards() {
+    let (_dir, root) = project(MOVING);
+    std::fs::create_dir_all(root.join("media")).unwrap();
+    ffmpeg(
+        &["-f", "lavfi", "-i", "testsrc=size=160x90:rate=30:duration=1", "-pix_fmt", "yuv420p"],
+        &root.join("media/clip.mp4"),
+    );
+    let document = |x: u32| {
+        json!({ "layers": [
+            { "id": "clip", "kind": "video", "src": "media/clip.mp4", "x": x, "y": 10, "width": 160, "height": 90, "trim": 0.5, "loop": true, "duration": 60, "parent": "box" },
+            { "id": "box", "kind": "group", "x": 20, "y": 20, "duration": 60 },
+        ] })
+    };
+    let (first, moved) = (document(5), document(40));
+    let mut host = Host::start(&root);
+    let mut shown = |number: u32, document: &Value| {
+        let answer = host.ask("frame", frame(number, document.clone()));
+        Picture::read(&root.join(answer["image"].as_str().unwrap())).pixels
+    };
+    let sidecar = root.join("video.studio.json");
+    for (number, document) in [(20, &first), (50, &first), (3, &first), (50, &moved)] {
+        let sidecar_text = json!({ "format": 2, "compositions": { "main": document } }).to_string();
+        std::fs::write(&sidecar, sidecar_text).unwrap();
+        let wanted = still(&root, number, "0.5", &["--studio", sidecar.to_str().unwrap()]);
+        assert!(shown(number, document) == wanted, "frame {number}");
+    }
+    assert!(shown(20, &first) != shown(20, &Value::Null), "the clip shows");
+}
+
+#[test]
 fn only_the_newest_waiting_frame_of_a_composition_is_rendered() {
     let (_dir, root) = project(MOVING);
     let mut host = Host::start(&root);
