@@ -1,20 +1,33 @@
-import { Text, View, effect, registerFont, signal, untracked, type GestureResponderEvent, type JSX, type MouseEvent, type PinchEvent, type PressEvent, type TextStyle, type ViewStyle, type WheelEvent } from "nsh";
+import { Text, View, computed, effect, registerFont, signal, untracked, type GestureResponderEvent, type JSX, type MouseEvent, type PinchEvent, type PressEvent, type TextStyle, type ViewStyle, type WheelEvent } from "nsh";
 
+import { ConfigContext, FrameContext, type FrameInfo } from "./host";
 import { Img } from "./index";
+import { CueText, MotionText, type MotionTextStyle, type TextMotionStep, type TextOutline } from "./motion-text";
 import { fitStage } from "./playback";
 import { CompositionStage } from "./player";
 import { Ellipse, Path, type PathPaint } from "./shapes";
 import type { StudioStore } from "./native-studio-store";
+import { Video } from "./video";
 import {
   ARROW_ANGLE,
   ARROW_HEAD,
   CSS_BLUR_RADIUS_PER_SIGMA,
   SNAP_MARGIN,
+  DEFAULT_FILTERS,
   STAR_INNER,
+  ancestorsOf,
+  ease,
   evalLayerAtFrame,
+  flattened,
+  DEFAULT_MEDIA,
   gradientCss,
+  isVisual,
   transitionProgress,
+  layerAtFrame,
   layerBounds,
+  multiply,
+  parentMatrix,
+  placedMatrix,
   rotatedBounds,
   selectionBounds,
   solidFill,
@@ -23,6 +36,7 @@ import {
   type StudioBoxStyle,
   type StudioFill,
   type StudioLayer,
+  type StudioTextMotion,
   type StudioTextStyle,
   type StudioTool,
 } from "./native-studio-state";
@@ -30,6 +44,7 @@ import { INK } from "./native-studio-ui";
 
 export type Point = { x: number; y: number };
 export type Box = { width: number; height: number };
+type StageComp = Box & { fps: number };
 export type StagePlacement = { scale: number; left: number; top: number; width: number; height: number };
 export type Handle = "nw" | "n" | "ne" | "e" | "se" | "s" | "sw" | "w";
 export type Grip = Handle | "rotate";
@@ -286,6 +301,25 @@ export function placedAt(layer: StudioLayer, frame: number, comp: Box): PlacedLa
   return evalLayerAtFrame(layer, frame, comp) ?? evalLayerAtFrame(layer, frame + FADE_EPSILON, comp);
 }
 
+export function placedInComp(layers: readonly StudioLayer[], layer: StudioLayer, frame: number, comp: Box): PlacedLayer | null {
+  if (!isVisual(layer.kind)) return null;
+  if (layer.parent === null) return placedAt(layer, frame, comp);
+  let local = frame;
+  for (const group of ancestorsOf(layers, layer).reverse()) {
+    if (placedAt(group, local, comp) === null) return null;
+    local -= group.from;
+  }
+  const placed = placedAt(layer, local, comp);
+  return placed === null ? null : flattened(multiply(parentMatrix(layers, layer, frame), placedMatrix(placed)), placed);
+}
+
+function drawnSize(placed: PlacedLayer): PlacedLayer {
+  if (placed.scaleX === 1 && placed.scaleY === 1) return placed;
+  const width = placed.width * Math.abs(placed.scaleX);
+  const height = placed.height * Math.abs(placed.scaleY);
+  return { ...placed, left: placed.left + (placed.width - width) / 2, top: placed.top + (placed.height - height) / 2, width, height, scaleX: 1, scaleY: 1 };
+}
+
 export function rotatePoint(point: Point, centre: Point, degrees: number): Point {
   const radians = (degrees * Math.PI) / 180;
   const cos = Math.cos(radians);
@@ -314,12 +348,14 @@ export function resizeRotated(box: LayerBounds, handle: Handle, dx: number, dy: 
 
 export function hitTestLayer(layers: readonly StudioLayer[], frame: number, comp: Box, point: Point): StudioLayer | null {
   for (let index = layers.length - 1; index >= 0; index--) {
-    const placed = placedAt(layers[index], frame, comp);
-    if (placed === null) continue;
+    const layer = layers[index];
+    const drawn = layer.kind === "group" ? null : placedInComp(layers, layer, frame, comp);
+    if (drawn === null) continue;
+    const placed = drawnSize(drawn);
     const box = layerBounds(placed);
     // why: cos and sin leave a 1e-16 residue at whole turns, enough to miss a press exactly on an unrotated edge.
     const local = placed.rotation % 360 === 0 ? point : inverseRotate(point, centreOf(box), placed.rotation);
-    if (local.x >= box.left && local.x <= box.right && local.y >= box.top && local.y <= box.bottom) return layers[index];
+    if (local.x >= box.left && local.x <= box.right && local.y >= box.top && local.y <= box.bottom) return ancestorsOf(layers, layer).at(-1) ?? layer;
   }
   return null;
 }
@@ -364,8 +400,8 @@ function layerBox(layer: StudioLayer): LayerBounds {
   return { left: layer.x, top: layer.y, right: layer.x + layer.width, bottom: layer.y + layer.height };
 }
 
-function drawnBox(layer: StudioLayer, frame: number, comp: Box): LayerBounds {
-  const placed = placedAt(layer, frame, comp);
+function drawnBox(layers: readonly StudioLayer[], layer: StudioLayer, frame: number, comp: Box): LayerBounds {
+  const placed = placedInComp(layers, layer, frame, comp);
   return placed === null ? layerBox(layer) : rotatedBounds(placed);
 }
 
@@ -381,9 +417,9 @@ function groupGizmo(picked: readonly { layer: StudioLayer; placed: PlacedLayer }
   const union = selectionBounds(picked.map((item) => rotatedBounds(item.placed)));
   const group: Gizmo[] =
     picked.length > 1 && union !== null
-      ? [{ id: null, placed: { local: 0, left: union.left, top: union.top, width: union.right - union.left, height: union.bottom - union.top, rotation: 0, scale: 1, opacity: 1, blur: 0, wipe: null, iris: null } }]
+      ? [{ id: null, placed: { local: 0, left: union.left, top: union.top, width: union.right - union.left, height: union.bottom - union.top, rotation: 0, scale: 1, scaleX: 1, scaleY: 1, opacity: 1, blur: 0, wipe: null, iris: null } }]
       : [];
-  return [...group, ...picked.map((item) => ({ id: item.layer.id, placed: item.placed }))];
+  return [...group, ...picked.filter((item) => item.layer.parent === null).map((item) => ({ id: item.layer.id, placed: drawnSize(item.placed) }))];
 }
 
 export function clipOf(placed: PlacedLayer): string | undefined {
@@ -472,9 +508,26 @@ function blurPx(sigma: number): string {
   return String(Number((sigma * CSS_BLUR_RADIUS_PER_SIGMA).toFixed(2)));
 }
 
+function filterCss(layer: StudioLayer, blur: number): string | undefined {
+  const { brightness, contrast, saturate, hue, grayscale, sepia, invert } = layer.filters ?? DEFAULT_FILTERS;
+  const parts = [
+    ...(layer.kind === "group" && layer.shadow !== null ? [`drop-shadow(${shadowCss(layer.shadow)})`] : []),
+    ...(brightness === 1 ? [] : [`brightness(${brightness})`]),
+    ...(contrast === 1 ? [] : [`contrast(${contrast})`]),
+    ...(saturate === 1 ? [] : [`saturate(${saturate})`]),
+    ...(hue === 0 ? [] : [`hue-rotate(${hue}deg)`]),
+    ...(grayscale === 0 ? [] : [`grayscale(${grayscale})`]),
+    ...(sepia === 0 ? [] : [`sepia(${sepia})`]),
+    ...(invert === 0 ? [] : [`invert(${invert})`]),
+    ...(blur > 0 ? [`blur(${blurPx(blur)}px)`] : []),
+  ];
+  return parts.length === 0 ? undefined : parts.join(" ");
+}
+
 export function appearanceStyle(layer: StudioLayer, blur: number): ViewStyle {
+  const filter = filterCss(layer, layer.blur + blur);
   return {
-    ...(layer.blur + blur > 0 ? { filter: `blur(${blurPx(layer.blur + blur)}px)` } : {}),
+    ...(filter === undefined ? {} : { filter }),
     ...(layer.blend !== "normal" ? { mixBlendMode: layer.blend } : {}),
   };
 }
@@ -510,19 +563,71 @@ function outlineOf(box: StudioBoxStyle): ViewStyle {
   return { borderWidth: box.strokeWidth, borderColor: box.stroke };
 }
 
-export function OverlayBody(props: { layer: StudioLayer }) {
+function outlineOfText(layer: StudioLayer): TextOutline | undefined {
+  const { stroke, strokeWidth } = layer.text as StudioTextStyle;
+  return stroke === null || strokeWidth === 0 ? undefined : { color: stroke, width: strokeWidth };
+}
+
+function stepOf(motion: StudioTextMotion | null | undefined): TextMotionStep | undefined {
+  return motion === null || motion === undefined ? undefined : { ...motion, easing: (p) => ease(motion.easing, p) };
+}
+
+function VideoBody(props: { layer: StudioLayer; comp: StageComp }) {
+  const { layer, comp } = props;
+  const media = layer.media ?? DEFAULT_MEDIA;
+  return (
+    <ConfigContext.Provider value={{ width: comp.width, height: comp.height, fps: comp.fps, durationInFrames: layer.duration }}>
+      <Video src={`asset:/${layer.src ?? ""}`} trimStart={media.trim} playbackRate={media.rate} loop={media.loop} muted resizeMode={layer.fit} style={{ borderRadius: imageItemStyle(layer).borderRadius }} />
+    </ConfigContext.Provider>
+  );
+}
+
+export function OverlayBody(props: { layer: StudioLayer; comp?: () => StageComp | null; children?: JSX.Element }) {
   const layer = () => props.layer;
   const text = () => layer().text as StudioTextStyle;
   const box = () => layer().box as StudioBoxStyle;
   const shape = () => layer().shape ?? "rect";
   const line = () => lineStyle(box());
+  const wrapped = (): MotionTextStyle => ({
+    ...(textStyle(text(), layer().shadow === null ? undefined : shadowCss(layer().shadow), text().align) as MotionTextStyle),
+    width: Math.min(layer().width, text().maxWidth ?? layer().width),
+  });
+  const styledText = () => outlineOfText(layer()) !== undefined || layer().textAnimation !== null;
+  const clip = () => {
+    const comp = props.comp?.() ?? null;
+    return layer().kind !== "video" || comp === null ? [] : [{ key: JSON.stringify([layer().src, layer().media, comp.fps]), comp }];
+  };
   const textWidth = (): "100%" | number => {
     const max = text().maxWidth;
     return max === null ? "100%" : Math.min(layer().width, max);
   };
   return (
     <>
-      <If when={layer().kind === "text"}>
+      <If when={layer().kind === "group"}>{() => props.children}</If>
+      <Each of={clip()} key={(item) => item.key}>
+        {(item) => (
+          <View testID={`overlay-video-${layer().id}`} style={imageBoxStyle(layer())}>
+            <VideoBody layer={layer()} comp={item().comp} />
+          </View>
+        )}
+      </Each>
+      <If when={layer().kind === "caption"}>
+        {() => (
+          <View testID={`overlay-caption-${layer().id}`}>
+            <CueText cues={layer().caption?.cues ?? []} mode={layer().caption?.style} activeColor={layer().caption?.activeColor} style={wrapped()} outline={outlineOfText(layer())} />
+          </View>
+        )}
+      </If>
+      <If when={layer().kind === "text" && styledText()}>
+        {() => (
+          <View testID={`overlay-text-${layer().id}`}>
+            <MotionText style={wrapped()} outline={outlineOfText(layer())} enter={stepOf(layer().textAnimation?.in)} leave={stepOf(layer().textAnimation?.out)} durationInFrames={layer().duration}>
+              {text().text}
+            </MotionText>
+          </View>
+        )}
+      </If>
+      <If when={layer().kind === "text" && !styledText()}>
         {() => (
           <Text
             testID={`overlay-text-${layer().id}`}
@@ -614,8 +719,27 @@ function ClipWrapper(props: { testID: string; path: () => string | undefined; ch
   );
 }
 
-function OverlayRow(props: { layer: () => StudioLayer; frame: () => number; size: () => Box | null }) {
+const VERTICAL: Record<StudioTextStyle["verticalAlign"], ViewStyle["justifyContent"]> = { top: "flex-start", middle: "center", bottom: "flex-end" };
+
+function overlayTransform({ rotation, scale, scaleX, scaleY }: PlacedLayer): string | undefined {
+  if (scaleX !== 1 || scaleY !== 1) return `rotate(${rotation}deg) scale(${scale * scaleX}, ${scale * scaleY})`;
+  return rotation === 0 && scale === 1 ? undefined : `rotate(${rotation}deg) scale(${scale})`;
+}
+
+function OverlayRows(props: { layers: () => StudioLayer[]; parent: string | null; frame: () => number; size: () => StageComp | null }) {
+  const rows = computed(() => props.layers().filter((layer) => layer.parent === props.parent && isVisual(layer.kind)));
+  return (
+    <Each of={rows()} key={(layer) => layer.id}>
+      {(layer) => <OverlayRow layer={layer} layers={props.layers} frame={props.frame} size={props.size} />}
+    </Each>
+  );
+}
+
+function OverlayRow(props: { layer: () => StudioLayer; layers: () => StudioLayer[]; frame: () => number; size: () => StageComp | null }) {
   const layer = () => props.layer();
+  const local = () => props.frame() - layer().from;
+  const shown = computed(() => layerAtFrame(layer(), local()));
+  const info: FrameInfo = { frame: local, start: 0, end: Infinity, rate: 1, trimBefore: 0, toAbsolute: (frame) => frame, looped: false };
   const placed = () => {
     const size = props.size();
     return size === null ? null : placedAt(layer(), props.frame(), size);
@@ -633,16 +757,20 @@ function OverlayRow(props: { layer: () => StudioLayer; frame: () => number; size
             top: p().top,
             ...(layer().kind === "badge" ? {} : { width: p().width, height: p().height }),
             opacity: p().opacity,
-            transform: p().rotation === 0 && p().scale === 1 ? undefined : `rotate(${p().rotation}deg) scale(${p().scale})`,
+            transform: overlayTransform(p()),
             transformOrigin: "center",
-            ...appearanceStyle(layer(), p().blur),
-            justifyContent: "center",
+            ...appearanceStyle(shown(), p().blur),
+            justifyContent: layer().kind === "badge" ? "center" : VERTICAL[layer().text?.verticalAlign ?? "middle"],
             pointerEvents: "none",
           }}
         >
           <ClipWrapper testID={`overlay-clip-in-${layer().id}`} path={() => edgeClip(layer(), p(), "in")}>
             <ClipWrapper testID={`overlay-clip-out-${layer().id}`} path={() => edgeClip(layer(), p(), "out")}>
-              <OverlayBody layer={layer()} />
+              <FrameContext.Provider value={info}>
+                <OverlayBody layer={shown()} comp={props.size}>
+                  <OverlayRows layers={props.layers} parent={layer().id} frame={local} size={props.size} />
+                </OverlayBody>
+              </FrameContext.Provider>
             </ClipWrapper>
           </ClipWrapper>
         </View>
@@ -689,7 +817,7 @@ function LayerGizmo(props: { layer: () => StudioLayer; placed: () => PlacedLayer
       }}
     >
       <View style={{ position: "absolute", left: -unit(), top: -unit(), width: placed().width + 2 * unit(), height: placed().height + 2 * unit(), borderWidth: unit(), borderColor: INK.blue }} />
-      <If when={!layer().locked}>
+      <If when={!layer().locked && layer().parent === null}>
         {() => (
           <>
             {HANDLES.map((name) => (
@@ -782,8 +910,8 @@ export function SelectionGizmo(props: { store: StudioStore; frame: () => number;
     if (size === null) return [];
     const frame = props.frame();
     return store.selected().flatMap((layer) => {
-      const placed = placedAt(layer, frame, size);
-      return placed === null ? [] : [{ layer, placed }];
+      const placed = placedInComp(store.layers(), layer, frame, size);
+      return placed === null ? [] : [{ layer, placed: drawnSize(placed) }];
     });
   };
   const group = (): LayerBounds[] => {
@@ -873,22 +1001,21 @@ type Drag = {
 
 export function StudioStage(props: { store: StudioStore; style?: ViewStyle }) {
   const store = props.store;
-  const state = store.state;
   const player = store.player;
   const box = signal<Box>({ width: 0, height: 0 });
   const hover = signal<Point | null>(null);
   const active = signal(false);
   const guides = signal<SnapGuides>(NO_GUIDES);
   const entry = () => player.current();
-  const size = (): Box | null => {
+  const size = (): StageComp | null => {
     const current = entry();
-    return current === undefined ? null : { width: current.width, height: current.height };
+    return current === undefined ? null : { width: current.width, height: current.height, fps: current.fps };
   };
   const stages = () => {
     const current = entry();
     return current === undefined ? [] : [current];
   };
-  const placed = (): StagePlacement => stagePlacement(state().zoom, state().pan, size(), box());
+  const placed = (): StagePlacement => stagePlacement(store.ui().zoom, store.ui().pan, size(), box());
   let stageOrigin: Point | null = null;
   const local = (event: { position: Point; pagePosition: Point }): Point => stagePoint(event, stageOrigin);
   const pageOrigin = (event: { position: Point; pagePosition: Point }): void => {
@@ -903,14 +1030,14 @@ export function StudioStage(props: { store: StudioStore; style?: ViewStyle }) {
     if (current === null) return [];
     const frame = player.frame();
     return store.selected().flatMap((layer) => {
-      const at = placedAt(layer, frame, current);
+      const at = placedInComp(store.layers(), layer, frame, current);
       return at === null ? [] : [{ layer, placed: at }];
     });
   };
 
   let drag: Drag | null = null;
   effect(() => {
-    const snapshot = state();
+    const snapshot = store.ui();
     untracked(() => {
       if (snapshot.zoom === "fit" && (snapshot.pan.x !== 0 || snapshot.pan.y !== 0)) store.dispatch({ type: "SET_PAN", x: 0, y: 0 });
     });
@@ -930,7 +1057,7 @@ export function StudioStage(props: { store: StudioStore; style?: ViewStyle }) {
       rotation: 0,
       boxes: {},
       union: null,
-      pan: state().pan,
+      pan: store.ui().pan,
       last: { x: 0, y: 0 },
     };
     store.endGesture();
@@ -966,7 +1093,7 @@ export function StudioStage(props: { store: StudioStore; style?: ViewStyle }) {
     drag = { ...base, member: member ? layer.id : null };
     const moving = store.selected().filter((item) => !item.locked);
     if (moving.length > 0) {
-      const boxes = Object.fromEntries(moving.map((item) => [item.id, drawnBox(item, player.frame(), comp)]));
+      const boxes = Object.fromEntries(moving.map((item) => [item.id, drawnBox(store.layers(), item, player.frame(), comp)]));
       drag = { ...drag, mode: "move", boxes, union: selectionBounds(Object.values(boxes)) };
     }
   };
@@ -990,7 +1117,7 @@ export function StudioStage(props: { store: StudioStore; style?: ViewStyle }) {
     if (layer !== null && layer.kind !== "shape") store.dispatch({ type: "SET_TAB", tab: "inspector" });
   };
   const panTo = (x: number, y: number): void => {
-    if (state().zoom === "fit") {
+    if (store.ui().zoom === "fit") {
       const scale = placed().scale;
       if (!(scale > 0)) return;
       store.dispatch({ type: "SET_ZOOM", zoom: scale });
@@ -1021,7 +1148,10 @@ export function StudioStage(props: { store: StudioStore; style?: ViewStyle }) {
     if (current.mode === "move" && current.union !== null) {
       const moved = translate(current.union, x, y);
       const dragged = new Set(Object.keys(current.boxes));
-      const guideBoxes = store.layers().filter((layer) => !dragged.has(layer.id) && placedAt(layer, player.frame(), comp) !== null).map((layer) => drawnBox(layer, player.frame(), comp));
+      const guideBoxes = store.layers().flatMap((layer) => {
+        const box = dragged.has(layer.id) ? null : placedInComp(store.layers(), layer, player.frame(), comp);
+        return box === null ? [] : [rotatedBounds(box)];
+      });
       const snap = alt ? { dx: 0, dy: 0, ...NO_GUIDES } : snapOffset(moved, guideBoxes, comp, SNAP_MARGIN / placement.scale);
       guides.set({ vertical: snap.vertical, horizontal: snap.horizontal });
       const next = { x: x + snap.dx, y: y + snap.dy };
@@ -1038,7 +1168,7 @@ export function StudioStage(props: { store: StudioStore; style?: ViewStyle }) {
     if (current.mode === "rotate" && current.target !== null) {
       const layer = store.layers().find((item) => item.id === current.target);
       if (layer === undefined) return;
-      const drawn = placedAt(layer, player.frame(), comp);
+      const drawn = placedInComp(store.layers(), layer, player.frame(), comp);
       const rotation = rotationFor(centreOf(drawn === null ? layerBox(layer) : layerBounds(drawn)), toComp(at));
       store.dispatch({ type: "ROTATE_LAYER", id: layer.id, rotation: shift ? Math.round(rotation / ROTATE_SNAP) * ROTATE_SNAP : rotation });
     }
@@ -1066,9 +1196,9 @@ export function StudioStage(props: { store: StudioStore; style?: ViewStyle }) {
   const zoomBy = (at: Point, deltaY: number): void => {
     const comp = size();
     if (comp === null) return;
-    const next = wheelZoom(state().zoom, state().pan, at, box(), comp, deltaY);
-    if (next.zoom !== state().zoom) store.dispatch({ type: "SET_ZOOM", zoom: next.zoom });
-    if (next.pan !== state().pan) store.dispatch({ type: "SET_PAN", x: next.pan.x, y: next.pan.y });
+    const next = wheelZoom(store.ui().zoom, store.ui().pan, at, box(), comp, deltaY);
+    if (next.zoom !== store.ui().zoom) store.dispatch({ type: "SET_ZOOM", zoom: next.zoom });
+    if (next.pan !== store.ui().pan) store.dispatch({ type: "SET_PAN", x: next.pan.x, y: next.pan.y });
   };
   const wheel = (e: WheelEvent): void => {
     const lines = e.deltaMode === "lines" ? WHEEL_LINE : 1;
@@ -1077,7 +1207,7 @@ export function StudioStage(props: { store: StudioStore; style?: ViewStyle }) {
       zoomBy({ x: at.x - BORDER, y: at.y - BORDER }, e.delta.y * lines);
       return;
     }
-    const pan = state().pan;
+    const pan = store.ui().pan;
     panTo(pan.x - e.delta.x * lines, pan.y - e.delta.y * lines);
   };
   const pinch = (e: PinchEvent): void => {
@@ -1124,12 +1254,10 @@ export function StudioStage(props: { store: StudioStore; style?: ViewStyle }) {
                 </Each>
               </View>
               <View style={{ ...FILL, pointerEvents: "none" }}>
-                <Each of={store.layers()} key={(layer) => layer.id}>
-                  {(layer) => <OverlayRow layer={layer} frame={player.frame} size={size} />}
-                </Each>
+                <OverlayRows layers={store.layers} parent={null} frame={player.frame} size={size} />
               </View>
               <SelectionGizmo store={store} frame={player.frame} size={size} scale={() => placed().scale} />
-              <Guides safe={() => state().safeAreas} grid={() => state().grid} scale={() => placed().scale} width={size()?.width ?? 0} height={size()?.height ?? 0} />
+              <Guides safe={() => store.ui().safeAreas} grid={() => store.ui().grid} scale={() => placed().scale} width={size()?.width ?? 0} height={size()?.height ?? 0} />
               <SnapLines guides={guides} scale={() => placed().scale} width={size()?.width ?? 0} height={size()?.height ?? 0} />
             </View>
           </View>

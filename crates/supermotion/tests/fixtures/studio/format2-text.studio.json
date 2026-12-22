@@ -1,0 +1,348 @@
+{
+  "format": 2,
+  "compositions": {
+    "main": {
+      "layers": [
+        {
+          "id": "outline",
+          "kind": "text",
+          "name": "Outline",
+          "visible": true,
+          "locked": false,
+          "from": 0,
+          "duration": 60,
+          "x": 10,
+          "y": 10,
+          "width": 300,
+          "height": 70,
+          "rotation": 0,
+          "opacity": 1,
+          "scale": 1,
+          "shadow": {
+            "color": "#00000080",
+            "x": 3,
+            "y": 4,
+            "blur": 4
+          },
+          "keyframes": {},
+          "transitionIn": null,
+          "transitionOut": null,
+          "text": "Outlined AVA fi",
+          "fontFamily": "Inter",
+          "fontSize": 32,
+          "fontWeight": 700,
+          "letterSpacing": 0,
+          "lineHeight": 1.2,
+          "align": "center",
+          "color": "#ffffff",
+          "textStroke": "#c01010",
+          "textStrokeWidth": 4,
+          "verticalAlign": "top"
+        },
+        {
+          "id": "rise",
+          "kind": "text",
+          "name": "Rise",
+          "visible": true,
+          "locked": false,
+          "from": 0,
+          "duration": 60,
+          "x": 330,
+          "y": 10,
+          "width": 300,
+          "height": 110,
+          "rotation": 0,
+          "opacity": 1,
+          "scale": 1,
+          "shadow": null,
+          "keyframes": {},
+          "transitionIn": null,
+          "transitionOut": null,
+          "text": "Rises by the letter",
+          "fontFamily": "Inter",
+          "fontSize": 36,
+          "fontWeight": 700,
+          "letterSpacing": 0,
+          "lineHeight": 1.2,
+          "align": "left",
+          "color": "#ffffff",
+          "verticalAlign": "bottom",
+          "textAnimation": {
+            "in": {
+              "kind": "rise",
+              "unit": "character",
+              "duration": 14,
+              "stagger": 1,
+              "easing": "easeOut"
+            },
+            "out": {
+              "kind": "blur",
+              "unit": "word",
+              "duration": 12,
+              "stagger": 3,
+              "easing": "easeIn"
+            }
+          }
+        },
+        {
+          "id": "pop",
+          "kind": "text",
+          "name": "Pop",
+          "visible": true,
+          "locked": false,
+          "from": 5,
+          "duration": 50,
+          "x": 10,
+          "y": 100,
+          "width": 300,
+          "height": 90,
+          "rotation": 0,
+          "opacity": 1,
+          "scale": 1,
+          "shadow": null,
+          "keyframes": {},
+          "transitionIn": null,
+          "transitionOut": null,
+          "text": "Pop two\nlines in",
+          "fontFamily": "Inter",
+          "fontSize": 34,
+          "fontWeight": 700,
+          "letterSpacing": 0,
+          "lineHeight": 1.2,
+          "align": "right",
+          "color": "#ffd54a",
+          "textStroke": "#203050",
+          "textStrokeWidth": 3,
+          "textAnimation": {
+            "in": {
+              "kind": "pop",
+              "unit": "line",
+              "duration": 16,
+              "stagger": 8,
+              "easing": "cubic-bezier(0.2, 0, 0, 1)"
+            }
+          }
+        },
+        {
+          "id": "grow",
+          "kind": "text",
+          "name": "Grow",
+          "visible": true,
+          "locked": false,
+          "from": 0,
+          "duration": 60,
+          "x": 330,
+          "y": 130,
+          "width": 300,
+          "height": 60,
+          "rotation": 0,
+          "opacity": 1,
+          "scale": 1,
+          "shadow": null,
+          "keyframes": {
+            "strokeWidth": [
+              {
+                "frame": 0,
+                "value": 0,
+                "easing": "linear"
+              },
+              {
+                "frame": 50,
+                "value": 5,
+                "easing": "linear"
+              }
+            ],
+            "fontSize": [
+              {
+                "frame": 0,
+                "value": 20,
+                "easing": "easeInOut"
+              },
+              {
+                "frame": 50,
+                "value": 44,
+                "easing": "linear"
+              }
+            ],
+            "letterSpacing": [
+              {
+                "frame": 0,
+                "value": 0,
+                "easing": "linear"
+              },
+              {
+                "frame": 50,
+                "value": 4,
+                "easing": "linear"
+              }
+            ]
+          },
+          "transitionIn": null,
+          "transitionOut": null,
+          "text": "Growing",
+          "fontFamily": "Inter",
+          "fontSize": 20,
+          "fontWeight": 700,
+          "letterSpacing": 0,
+          "lineHeight": 1.2,
+          "align": "center",
+          "color": "#ffffff",
+          "textStroke": "#000000",
+          "textStrokeWidth": 2,
+          "colorKeyframes": {
+            "color": [
+              {
+                "frame": 0,
+                "value": "#ffffff",
+                "easing": "linear"
+              },
+              {
+                "frame": 50,
+                "value": "#34d399",
+                "easing": "linear"
+              }
+            ]
+          }
+        },
+        {
+          "id": "type",
+          "kind": "text",
+          "name": "Type",
+          "visible": true,
+          "locked": false,
+          "from": 0,
+          "duration": 60,
+          "x": 10,
+          "y": 200,
+          "width": 620,
+          "height": 40,
+          "rotation": 0,
+          "opacity": 1,
+          "scale": 1,
+          "shadow": null,
+          "keyframes": {},
+          "transitionIn": null,
+          "transitionOut": null,
+          "text": "typewriter by character",
+          "fontFamily": "Inter",
+          "fontSize": 24,
+          "fontWeight": 700,
+          "letterSpacing": 0,
+          "lineHeight": 1.2,
+          "align": "left",
+          "color": "#ffffff",
+          "textAnimation": {
+            "in": {
+              "kind": "typewriter",
+              "unit": "character",
+              "duration": 1,
+              "stagger": 2,
+              "easing": "linear"
+            }
+          }
+        },
+        {
+          "id": "karaoke",
+          "kind": "caption",
+          "name": "Karaoke",
+          "visible": true,
+          "locked": false,
+          "from": 0,
+          "duration": 60,
+          "x": 10,
+          "y": 250,
+          "width": 300,
+          "height": 90,
+          "rotation": 0,
+          "opacity": 1,
+          "scale": 1,
+          "shadow": null,
+          "keyframes": {},
+          "transitionIn": null,
+          "transitionOut": null,
+          "fontFamily": "Inter",
+          "fontSize": 26,
+          "fontWeight": 700,
+          "letterSpacing": 0,
+          "lineHeight": 1.2,
+          "align": "center",
+          "color": "#ffffff",
+          "cues": [
+            {
+              "from": 0,
+              "to": 30,
+              "text": "Sing along with me"
+            },
+            {
+              "from": 30,
+              "to": 60,
+              "text": "now, with word times",
+              "words": [
+                {
+                  "from": 30,
+                  "to": 38,
+                  "text": "now"
+                },
+                {
+                  "from": 38,
+                  "to": 46,
+                  "text": "with"
+                },
+                {
+                  "from": 46,
+                  "to": 52,
+                  "text": "word"
+                },
+                {
+                  "from": 52,
+                  "to": 60,
+                  "text": "times"
+                }
+              ]
+            }
+          ],
+          "captionStyle": "karaoke",
+          "activeColor": "#ff66cc"
+        },
+        {
+          "id": "popcap",
+          "kind": "caption",
+          "name": "Pop cap",
+          "visible": true,
+          "locked": false,
+          "from": 0,
+          "duration": 60,
+          "x": 330,
+          "y": 250,
+          "width": 300,
+          "height": 90,
+          "rotation": 0,
+          "opacity": 1,
+          "scale": 1,
+          "shadow": null,
+          "keyframes": {},
+          "transitionIn": null,
+          "transitionOut": null,
+          "fontFamily": "Inter",
+          "fontSize": 26,
+          "fontWeight": 700,
+          "letterSpacing": 0,
+          "lineHeight": 1.2,
+          "align": "center",
+          "color": "#ffffff",
+          "textStroke": "#000000",
+          "textStrokeWidth": 3,
+          "verticalAlign": "bottom",
+          "cues": [
+            {
+              "from": 0,
+              "to": 55,
+              "text": "Every word pops when spoken"
+            }
+          ],
+          "captionStyle": "pop"
+        }
+      ]
+    }
+  }
+}

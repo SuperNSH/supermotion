@@ -101,6 +101,7 @@ export * from "./animate";
 export * from "./timeline";
 export * from "./camera";
 export * from "./text";
+export * from "./motion-text";
 export * from "./path";
 export * from "./svg";
 export * from "./shapes";

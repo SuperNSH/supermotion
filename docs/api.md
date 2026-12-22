@@ -310,6 +310,10 @@ Every word lights up`);
   the bottom, counting time from its `<Sequence>`. Arabic and Hebrew pages run right to left. Han and Kana characters are
   one word each, with closing punctuation kept on the character before it; a run of them counts as one word for
   `maxWords`. Word mode shows one word at a time, and no mode reflows a line as its active word moves.
+- `<CueText>` shows cues timed in frames, `{ from, to, text, words? }`, one at a time: `mode` is `plain`, `karaoke` (words
+  stay lit in `activeColor` once spoken), `word` or `pop` (the spoken word is lit, and `pop` also scales it). Without
+  `words` a cue's time is shared out by word length. It takes `style` and `outline`, and is what the studio's Copy TSX
+  writes for a caption layer.
 - `chunkCaptions(words, { maxChars, maxMs, gapMs })` groups words into cues, `serializeSrt(cues)` and `serializeVtt(cues)`
   write them, and `captionsFromWhisper`, `captionsFromOpenAi` and `captionsFromElevenLabs` read speech-to-text JSON. See
   `skills/supermotion/reference/audio-captions.md`.
