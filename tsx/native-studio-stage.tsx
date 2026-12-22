@@ -1,1290 +1,335 @@
-import { Text, View, computed, effect, registerFont, signal, untracked, type GestureResponderEvent, type JSX, type MouseEvent, type PinchEvent, type PressEvent, type TextStyle, type ViewStyle, type WheelEvent } from "nsh";
+import { computed, effect, keymap, Overlay, pixelRatio, signal, Text, untracked, View, type GestureResponderEvent, type Modifiers, type MouseEvent, type Point, type PressEvent, type ViewRef, type ViewStyle } from "nsh";
+import { currentWindow } from "nsh/desktop";
 
-import { ConfigContext, FrameContext, type FrameInfo } from "./host";
-import { Img } from "./index";
-import { CueText, MotionText, type MotionTextStyle, type TextMotionStep, type TextOutline } from "./motion-text";
-import { fitStage } from "./playback";
 import { CompositionStage } from "./player";
-import { Ellipse, Path, type PathPaint } from "./shapes";
+import { TYPE, UI } from "./native-studio-kit";
+import { studioHost } from "./native-studio-host";
 import type { StudioStore } from "./native-studio-store";
-import { Video } from "./video";
-import {
-  ARROW_ANGLE,
-  ARROW_HEAD,
-  CSS_BLUR_RADIUS_PER_SIGMA,
-  SNAP_MARGIN,
-  DEFAULT_FILTERS,
-  STAR_INNER,
-  ancestorsOf,
-  ease,
-  evalLayerAtFrame,
-  flattened,
-  DEFAULT_MEDIA,
-  gradientCss,
-  isVisual,
-  transitionProgress,
-  layerAtFrame,
-  layerBounds,
-  multiply,
-  parentMatrix,
-  placedMatrix,
-  rotatedBounds,
-  selectionBounds,
-  solidFill,
-  type LayerBounds,
-  type PlacedLayer,
-  type StudioBoxStyle,
-  type StudioFill,
-  type StudioLayer,
-  type StudioTextMotion,
-  type StudioTextStyle,
-  type StudioTool,
-} from "./native-studio-state";
-import { INK } from "./native-studio-ui";
+import { emptyMenu, guideMenu, layerMenu, popup } from "./native-studio-stage-commands";
+import { createStageDrop } from "./native-studio-stage-drop";
+import { CompareWipe, ExactLayer, useExactView, type ExactHost, type ExactView } from "./native-studio-stage-exact";
+import { stagePoint, wheelZoom, zoomAround, type StagePlacement } from "./native-studio-stage-geometry";
+import { createStageGestures, dragCursor, type StageGestures, type StageKeys, type StagePress } from "./native-studio-stage-gestures";
+import { DragMarks, HoverMark, SelectionMarks } from "./native-studio-stage-gizmo";
+import { Checkerboard, GridMarks, GuideMarks, Rulers, SafeMarks } from "./native-studio-stage-guides";
+import { Breadcrumb, DropMark, ExactError, FontsNotice, ModeBar, PointerCaption, StageHud } from "./native-studio-stage-hud";
+import { OverlayLayers, type LayerScene } from "./native-studio-stage-layers";
+import { useStageSound } from "./native-studio-stage-media";
+import { endTextEdit } from "./native-studio-stage-session";
+import { TextEditor } from "./native-studio-stage-text";
+import { insideGroup, leaveGroup, leaveMode, PASTEBOARDS, placementOf, setView, stageSettings } from "./native-studio-stage-view";
+import { timelineOf } from "./native-studio-timeline-model";
+import { fitStage } from "./playback";
 
-export type Point = { x: number; y: number };
-export type Box = { width: number; height: number };
-type StageComp = Box & { fps: number };
-export type StagePlacement = { scale: number; left: number; top: number; width: number; height: number };
-export type Handle = "nw" | "n" | "ne" | "e" | "se" | "s" | "sw" | "w";
-export type Grip = Handle | "rotate";
-export type SnapGuides = { vertical: number[]; horizontal: number[] };
-export type Snap = { dx: number; dy: number } & SnapGuides;
-export type Gizmo = { id: string | null; placed: PlacedLayer };
-type FontRegistration = { registered: string[]; failed: string[] };
-type FontsStatus = { ok: true; registered: number } | { ok: false; reason: string };
-type Cursor = NonNullable<ViewStyle["cursor"]>;
+export { loadStudioFonts, registerStudioFonts, fontsStatus } from "./native-studio-stage-fonts";
+export * from "./native-studio-stage-style";
+export * from "./native-studio-stage-geometry";
+export * from "./native-studio-stage-commands";
 
-const ZOOM_MIN = 0.05;
-const ZOOM_MAX = 8;
-const BORDER = 1;
-const WHEEL_ZOOM = 0.001;
-const WHEEL_LINE = 40;
-const HANDLE_SIZE = 7;
-const HANDLE_HIT = 6;
-const ROTATE_OFFSET = 18;
-const ROTATE_SIZE = 9;
-const ROTATE_HIT = 9;
-const ROTATE_SNAP = 15;
-const LOCK_BADGE = 12;
-const LINE_WIDTH = 4;
-const ACTION_SAFE = 0.035;
-const TITLE_SAFE = 0.05;
-const FADE_EPSILON = 1e-3;
-const HANDLES: readonly Handle[] = ["nw", "n", "ne", "e", "se", "s", "sw", "w"];
-const HANDLE_CURSORS: Record<Handle, Cursor> = {
-  nw: "nwse-resize",
-  se: "nwse-resize",
-  ne: "nesw-resize",
-  sw: "nesw-resize",
-  n: "ns-resize",
-  s: "ns-resize",
-  e: "ew-resize",
-  w: "ew-resize",
-};
-const TOOL_NAMES: Record<StudioTool, string> = { select: "Select", text: "Text", shape: "Shape", badge: "Badge", hand: "Hand", razor: "Razor", slip: "Slip" };
-const NO_GUIDES: SnapGuides = { vertical: [], horizontal: [] };
-const GRID_LINES = [1 / 3, 2 / 3].flatMap((at) => [{ vertical: true, at }, { vertical: false, at }]);
 const FILL: ViewStyle = { position: "absolute", left: 0, top: 0, right: 0, bottom: 0 };
-const CAPTION_STYLE: ViewStyle = { position: "absolute", left: 8, bottom: 6, paddingHorizontal: 6, paddingVertical: 2, borderRadius: 4, backgroundColor: "#090b10cc", pointerEvents: "none" };
-const FONTS_PILL_STYLE: ViewStyle = { position: "absolute", right: 8, bottom: 6, paddingHorizontal: 6, paddingVertical: 2, borderRadius: 4, backgroundColor: "#090b10cc", pointerEvents: "none" };
+const NONE: ViewStyle = { pointerEvents: "none" };
+const WHEEL_LINE = 40;
 
-export const fontsStatus = signal<FontsStatus | null>(null);
+type Located = { position: Point; pagePosition: Point };
 
-function messageOf(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
+function keysOf(modifiers: Modifiers): StageKeys {
+  return { shift: modifiers.shift, alt: modifiers.alt, command: modifiers.platform || modifiers.control };
 }
 
-export function stagePoint(event: { position: Point; pagePosition: Point }, origin: Point | null): Point {
-  // why: a move over a child reports its position in that child, so once a press has fixed the stage's page origin every point comes from pagePosition.
-  return origin === null ? { x: event.position.x, y: event.position.y } : { x: event.pagePosition.x - origin.x, y: event.pagePosition.y - origin.y };
+function snapped(value: number): number {
+  const ratio = pixelRatio();
+  return Math.round(value * ratio) / ratio;
 }
 
-export async function registerStudioFonts(dir: string): Promise<FontRegistration> {
-  const fs = await import("fs/promises");
-  const names = (await fs.readdir(dir)).filter((name) => name.endsWith(".ttf"));
-  const out: FontRegistration = { registered: [], failed: [] };
-  for (const name of names) {
-    try {
-      const { family } = await registerFont(await fs.readFile(`${dir}/${name}`));
-      out.registered.push(family);
-    } catch (error) {
-      out.failed.push(`${name}: ${messageOf(error)}`);
-    }
-  }
-  return out;
-}
-
-export function loadStudioFonts(): void {
-  const record = (globalThis as { __superMotionStudioPaths?: { fontsDir?: unknown } }).__superMotionStudioPaths;
-  const dir = record?.fontsDir;
-  if (typeof dir !== "string" || dir.length === 0) {
-    fontsStatus.set({ ok: false, reason: "no fonts directory was published" });
-    return;
-  }
-  void registerStudioFonts(dir).then(
-    (result) => {
-      if (result.failed.length > 0) fontsStatus.set({ ok: false, reason: result.failed.join(", ") });
-      else if (result.registered.length === 0) fontsStatus.set({ ok: false, reason: `no .ttf in ${dir}` });
-      else fontsStatus.set({ ok: true, registered: result.registered.length });
-    },
-    (error: unknown) => fontsStatus.set({ ok: false, reason: messageOf(error) }),
-  );
-}
-
-function clamp(value: number, min: number, max: number): number {
-  return Math.min(max, Math.max(min, value));
-}
-
-function fixed(value: number): string {
-  return value.toFixed(2);
-}
-
-function edgePoint(width: number, height: number, handle: Handle): Point {
-  return {
-    x: handle.includes("w") ? 0 : handle.includes("e") ? width : width / 2,
-    y: handle.includes("n") ? 0 : handle.includes("s") ? height : height / 2,
-  };
-}
-
-export function stagePlacement(zoom: "fit" | number, pan: Point, comp: Box | null, box: Box): StagePlacement {
-  if (comp === null || !(comp.width > 0 && comp.height > 0) || !(box.width > 0 && box.height > 0)) {
-    return { scale: 0, left: 0, top: 0, width: 0, height: 0 };
-  }
-  const scale = typeof zoom === "number" && zoom > 0 ? zoom : fitStage(comp.width, comp.height, box.width, box.height).scale;
-  const width = comp.width * scale;
-  const height = comp.height * scale;
-  return { scale, left: (box.width - width) / 2 + pan.x, top: (box.height - height) / 2 + pan.y, width, height };
-}
-
-export function wheelZoom(zoom: "fit" | number, pan: Point, point: Point, box: Box, comp: Box | null, deltaY: number): { zoom: "fit" | number; pan: Point } {
-  const current = stagePlacement(zoom, pan, comp, box);
-  const next = clamp(current.scale * (1 - deltaY * WHEEL_ZOOM), ZOOM_MIN, ZOOM_MAX);
-  if (comp === null || current.scale <= 0 || next === current.scale) return { zoom, pan };
-  const panAxis = (along: number, frame: number, inner: number, outer: number): number => {
-    const under = (along - frame) / current.scale;
-    return along - under * next - (outer - inner * next) / 2;
-  };
-  return { zoom: next, pan: { x: panAxis(point.x, current.left, comp.width, box.width), y: panAxis(point.y, current.top, comp.height, box.height) } };
-}
-
-export function trianglePath(width: number, height: number): string {
-  return `M ${width / 2} 0 L ${width} ${height} L 0 ${height} Z`;
-}
-
-export function starPath(width: number, height: number, points = 5, inner = STAR_INNER): string {
-  const cx = width / 2;
-  const cy = height / 2;
-  const outer = Math.min(cx, cy);
-  const parts: string[] = [];
-  for (let index = 0; index < points * 2; index++) {
-    const radius = (index % 2 === 0 ? 1 : inner) * outer;
-    const angle = -Math.PI / 2 + (index * Math.PI) / points;
-    parts.push(`${index === 0 ? "M" : "L"} ${fixed(cx + Math.cos(angle) * radius)} ${fixed(cy + Math.sin(angle) * radius)}`);
-  }
-  return `${parts.join(" ")} Z`;
-}
-
-export function arrowPath(width: number, height: number): string {
-  const tipY = height / 2;
-  const wingX = width - ARROW_HEAD * Math.cos(ARROW_ANGLE);
-  const wingY = ARROW_HEAD * Math.sin(ARROW_ANGLE);
-  return `M 0 ${fixed(tipY)} L ${fixed(width)} ${fixed(tipY)} M ${fixed(wingX)} ${fixed(tipY - wingY)} L ${fixed(width)} ${fixed(tipY)} L ${fixed(wingX)} ${fixed(tipY + wingY)}`;
-}
-
-export function shapePath(kind: "triangle" | "star", width: number, height: number): string {
-  return kind === "triangle" ? trianglePath(width, height) : starPath(width, height);
-}
-
-export function rotationFor(centre: Point, point: Point): number {
-  const degrees = (Math.atan2(point.y - centre.y, point.x - centre.x) * 180) / Math.PI + 90;
-  return ((degrees % 360) + 360) % 360;
-}
-
-function freeResize(box: LayerBounds, handle: Handle, dx: number, dy: number): LayerBounds {
-  const west = handle.includes("w");
-  const east = handle.includes("e");
-  const north = handle.includes("n");
-  const south = handle.includes("s");
-  return {
-    left: box.left + (west ? dx : 0),
-    right: box.right + (east ? dx : 0),
-    top: box.top + (north ? dy : 0),
-    bottom: box.bottom + (south ? dy : 0),
-  };
-}
-
-function atLeastPixel(box: LayerBounds, handle: Handle): LayerBounds {
-  const out = { ...box };
-  if (handle.includes("e")) out.right = Math.max(out.right, out.left + 1);
-  if (handle.includes("w")) out.left = Math.min(out.left, out.right - 1);
-  if (handle.includes("s")) out.bottom = Math.max(out.bottom, out.top + 1);
-  if (handle.includes("n")) out.top = Math.min(out.top, out.bottom - 1);
-  return out;
-}
-
-function anchorOf(box: LayerBounds, handle: Handle): Point {
-  const cx = (box.left + box.right) / 2;
-  const cy = (box.top + box.bottom) / 2;
-  const x = handle.includes("e") ? box.left : handle.includes("w") ? box.right : cx;
-  const y = handle.includes("s") ? box.top : handle.includes("n") ? box.bottom : cy;
-  return { x, y };
-}
-
-function scaledBox(box: LayerBounds, anchor: Point, kx: number, ky: number): LayerBounds {
-  const left = anchor.x + (box.left - anchor.x) * kx;
-  const right = anchor.x + (box.right - anchor.x) * kx;
-  const top = anchor.y + (box.top - anchor.y) * ky;
-  const bottom = anchor.y + (box.bottom - anchor.y) * ky;
-  return { left, top, right: Math.max(left + 1, right), bottom: Math.max(top + 1, bottom) };
-}
-
-export function applyResize(box: LayerBounds, handle: Handle, dx: number, dy: number, shift: boolean): LayerBounds {
-  const free = atLeastPixel(freeResize(box, handle, dx, dy), handle);
-  const width = box.right - box.left;
-  const height = box.bottom - box.top;
-  if (!shift || !(width > 0 && height > 0)) return free;
-  const horizontal = handle.includes("e") || handle.includes("w");
-  const vertical = handle.includes("n") || handle.includes("s");
-  const grownX = (free.right - free.left) / width;
-  const grownY = (free.bottom - free.top) / height;
-  const k = horizontal && vertical ? Math.max(grownX, grownY) : horizontal ? grownX : grownY;
-  return scaledBox(box, anchorOf(box, handle), k, k);
-}
-
-export function resizeGroup(boxes: Record<string, LayerBounds>, union: LayerBounds, handle: Handle, dx: number, dy: number, shift: boolean): Record<string, LayerBounds> {
-  const next = applyResize(union, handle, dx, dy, shift);
-  const kx = (next.right - next.left) / (union.right - union.left);
-  const ky = (next.bottom - next.top) / (union.bottom - union.top);
-  const anchor = anchorOf(union, handle);
-  const out: Record<string, LayerBounds> = {};
-  for (const [id, box] of Object.entries(boxes)) out[id] = scaledBox(box, anchor, kx, ky);
-  return out;
-}
-
-export function snapOffset(box: LayerBounds, others: readonly LayerBounds[], comp: Box, margin = SNAP_MARGIN): Snap {
-  const xs = [0, comp.width / 2, comp.width];
-  const ys = [0, comp.height / 2, comp.height];
-  for (const other of others) {
-    xs.push(other.left, (other.left + other.right) / 2, other.right);
-    ys.push(other.top, (other.top + other.bottom) / 2, other.bottom);
-  }
-  const lines = { x: [box.left, (box.left + box.right) / 2, box.right], y: [box.top, (box.top + box.bottom) / 2, box.bottom] };
-  const nearest = (own: number[], candidates: number[]): number => {
-    let best = 0;
-    let gap = margin;
-    for (const line of own) {
-      for (const candidate of candidates) {
-        const distance = Math.abs(candidate - line);
-        if (distance <= gap) {
-          gap = distance;
-          best = candidate - line;
-        }
-      }
-    }
-    return best;
-  };
-  const met = (own: number[], candidates: number[], shift: number): number[] => {
-    const out: number[] = [];
-    for (const line of own) {
-      for (const candidate of candidates) if (Math.abs(candidate - (line + shift)) < 0.01 && !out.includes(candidate)) out.push(candidate);
-    }
-    return out.sort((a, b) => a - b);
-  };
-  const dx = nearest(lines.x, xs);
-  const dy = nearest(lines.y, ys);
-  return { dx, dy, vertical: met(lines.x, xs, dx), horizontal: met(lines.y, ys, dy) };
-}
-
-export function placedAt(layer: StudioLayer, frame: number, comp: Box): PlacedLayer | null {
-  // why: evalLayerAtFrame answers null on a transition's first frame (opacity 0), which would drop the layer's outline and hit area there.
-  return evalLayerAtFrame(layer, frame, comp) ?? evalLayerAtFrame(layer, frame + FADE_EPSILON, comp);
-}
-
-export function placedInComp(layers: readonly StudioLayer[], layer: StudioLayer, frame: number, comp: Box): PlacedLayer | null {
-  if (!isVisual(layer.kind)) return null;
-  if (layer.parent === null) return placedAt(layer, frame, comp);
-  let local = frame;
-  for (const group of ancestorsOf(layers, layer).reverse()) {
-    if (placedAt(group, local, comp) === null) return null;
-    local -= group.from;
-  }
-  const placed = placedAt(layer, local, comp);
-  return placed === null ? null : flattened(multiply(parentMatrix(layers, layer, frame), placedMatrix(placed)), placed);
-}
-
-function drawnSize(placed: PlacedLayer): PlacedLayer {
-  if (placed.scaleX === 1 && placed.scaleY === 1) return placed;
-  const width = placed.width * Math.abs(placed.scaleX);
-  const height = placed.height * Math.abs(placed.scaleY);
-  return { ...placed, left: placed.left + (placed.width - width) / 2, top: placed.top + (placed.height - height) / 2, width, height, scaleX: 1, scaleY: 1 };
-}
-
-export function rotatePoint(point: Point, centre: Point, degrees: number): Point {
-  const radians = (degrees * Math.PI) / 180;
-  const cos = Math.cos(radians);
-  const sin = Math.sin(radians);
-  const x = point.x - centre.x;
-  const y = point.y - centre.y;
-  return { x: centre.x + x * cos - y * sin, y: centre.y + x * sin + y * cos };
-}
-
-export function inverseRotate(point: Point, centre: Point, degrees: number): Point {
-  return rotatePoint(point, centre, -degrees);
-}
-
-function centreOf(box: LayerBounds): Point {
-  return { x: (box.left + box.right) / 2, y: (box.top + box.bottom) / 2 };
-}
-
-export function resizeRotated(box: LayerBounds, handle: Handle, dx: number, dy: number, rotation: number, shift: boolean): LayerBounds {
-  const centre = centreOf(box);
-  if (rotation % 360 === 0) return applyResize(box, handle, dx, dy, shift);
-  const local = inverseRotate({ x: centre.x + dx, y: centre.y + dy }, centre, rotation);
-  const resized = applyResize(box, handle, local.x - centre.x, local.y - centre.y, shift);
-  const drawn = rotatePoint(centreOf(resized), centre, rotation);
-  return translate(resized, drawn.x - centreOf(resized).x, drawn.y - centreOf(resized).y);
-}
-
-export function hitTestLayer(layers: readonly StudioLayer[], frame: number, comp: Box, point: Point): StudioLayer | null {
-  for (let index = layers.length - 1; index >= 0; index--) {
-    const layer = layers[index];
-    const drawn = layer.kind === "group" ? null : placedInComp(layers, layer, frame, comp);
-    if (drawn === null) continue;
-    const placed = drawnSize(drawn);
-    const box = layerBounds(placed);
-    // why: cos and sin leave a 1e-16 residue at whole turns, enough to miss a press exactly on an unrotated edge.
-    const local = placed.rotation % 360 === 0 ? point : inverseRotate(point, centreOf(box), placed.rotation);
-    if (local.x >= box.left && local.x <= box.right && local.y >= box.top && local.y <= box.bottom) return ancestorsOf(layers, layer).at(-1) ?? layer;
-  }
-  return null;
-}
-
-export function gizmoPoints(placed: PlacedLayer, scale: number): { centre: Point; handles: Record<Handle, Point>; rotate: Point } {
-  const centre = { x: placed.left + placed.width / 2, y: placed.top + placed.height / 2 };
-  const at = (x: number, y: number): Point => rotatePoint({ x: centre.x + x * placed.scale, y: centre.y + y * placed.scale }, centre, placed.rotation);
-  const halfWidth = placed.width / 2;
-  const halfHeight = placed.height / 2;
-  return {
-    centre,
-    handles: {
-      nw: at(-halfWidth, -halfHeight),
-      n: at(0, -halfHeight),
-      ne: at(halfWidth, -halfHeight),
-      e: at(halfWidth, 0),
-      se: at(halfWidth, halfHeight),
-      s: at(0, halfHeight),
-      sw: at(-halfWidth, halfHeight),
-      w: at(-halfWidth, 0),
-    },
-    rotate: at(0, -halfHeight - ROTATE_OFFSET / (scale * placed.scale)),
-  };
-}
-
-export function handleAt(targets: readonly Gizmo[], point: Point, scale: number): { id: string | null; handle: Grip } | null {
-  let best: { id: string | null; handle: Grip; distance: number } | null = null;
-  const reach = (grip: Grip): number => (grip === "rotate" ? ROTATE_HIT : HANDLE_HIT) / scale;
-  for (const target of targets) {
-    const points = gizmoPoints(target.placed, scale);
-    const grips: [Grip, Point][] = [...HANDLES.map((name): [Grip, Point] => [name, points.handles[name]]), ["rotate", points.rotate]];
-    for (const [grip, at] of grips) {
-      if (grip === "rotate" && target.id === null) continue;
-      const distance = Math.hypot(at.x - point.x, at.y - point.y);
-      if (distance <= reach(grip) && (best === null || distance < best.distance)) best = { id: target.id, handle: grip, distance };
-    }
-  }
-  return best === null ? null : { id: best.id, handle: best.handle };
-}
-
-function layerBox(layer: StudioLayer): LayerBounds {
-  return { left: layer.x, top: layer.y, right: layer.x + layer.width, bottom: layer.y + layer.height };
-}
-
-function drawnBox(layers: readonly StudioLayer[], layer: StudioLayer, frame: number, comp: Box): LayerBounds {
-  const placed = placedInComp(layers, layer, frame, comp);
-  return placed === null ? layerBox(layer) : rotatedBounds(placed);
-}
-
-function translate(box: LayerBounds, dx: number, dy: number): LayerBounds {
-  return { left: box.left + dx, top: box.top + dy, right: box.right + dx, bottom: box.bottom + dy };
-}
-
-function translatePoint(point: Point, x: number, y: number): Point {
-  return { x: point.x + x, y: point.y + y };
-}
-
-function groupGizmo(picked: readonly { layer: StudioLayer; placed: PlacedLayer }[]): Gizmo[] {
-  const union = selectionBounds(picked.map((item) => rotatedBounds(item.placed)));
-  const group: Gizmo[] =
-    picked.length > 1 && union !== null
-      ? [{ id: null, placed: { local: 0, left: union.left, top: union.top, width: union.right - union.left, height: union.bottom - union.top, rotation: 0, scale: 1, scaleX: 1, scaleY: 1, opacity: 1, blur: 0, wipe: null, iris: null } }]
-      : [];
-  return [...group, ...picked.filter((item) => item.layer.parent === null).map((item) => ({ id: item.layer.id, placed: drawnSize(item.placed) }))];
-}
-
-export function clipOf(placed: PlacedLayer): string | undefined {
-  if (placed.wipe !== null) return `inset(0 ${fixed((1 - placed.wipe) * 100)}% 0 0)`;
-  if (placed.iris !== null) {
-    const plain = (value: number): string => String(Number(value.toFixed(2)));
-    const [halfW, halfH] = [placed.width / 2, placed.height / 2];
-    const r = Math.max(0, placed.iris);
-    const m = Math.min(halfW, halfH);
-    const full = Math.hypot(halfW, halfH);
-    const round = r <= m ? r : Math.max(0, (m * (full - r)) / (full - m));
-    const vertical = plain(halfH - Math.min(halfH, r));
-    const horizontal = plain(halfW - Math.min(halfW, r));
-    return `inset(${vertical}px ${horizontal}px ${vertical}px ${horizontal}px round ${plain(round)}px)`;
-  }
-  return undefined;
-}
-
-const FULL_BOX_CLIP: Record<"wipe" | "circleIris", string> = { wipe: "inset(0 0% 0 0)", circleIris: "inset(0px 0px 0px 0px round 0px)" };
-
-export function edgeClip(layer: StudioLayer, placed: PlacedLayer, edge: "in" | "out"): string | undefined {
-  const transition = edge === "in" ? layer.transitionIn : layer.transitionOut;
-  if (transition === null || (transition.kind !== "wipe" && transition.kind !== "circleIris")) return undefined;
-  const p = transitionProgress(transition, placed.local, layer.duration, edge === "out");
-  // why: the export's clamped interpolate keeps the clipPath on every frame of the clip, so the MP4 cuts a stroke's round caps flush with the box outside the window.
-  if (p === null) return FULL_BOX_CLIP[transition.kind];
-  return clipOf({ ...placed, wipe: transition.kind === "wipe" ? p : null, iris: transition.kind === "circleIris" ? p * Math.hypot(placed.width / 2, placed.height / 2) : null });
-}
-
-function shadowCss(shadow: StudioLayer["shadow"]): string | undefined {
-  return shadow === null ? undefined : `${shadow.x}px ${shadow.y}px ${shadow.blur}px ${shadow.color}`;
-}
-
-function radiusOf(layer: StudioLayer): number {
-  const radius = layer.box?.radius;
-  return radius === null || radius === undefined ? 0 : Math.min(radius, layer.width / 2, layer.height / 2);
-}
-
-function lineStyle(box: StudioBoxStyle): { color: string; width: number } {
-  const stroked = box.stroke !== null && box.strokeWidth > 0;
-  return { color: box.stroke ?? solidFill(box.fill) ?? INK.white, width: stroked ? box.strokeWidth : LINE_WIDTH };
-}
-
-export function lineBarStyle(layer: StudioLayer): ViewStyle {
-  const line = lineStyle(layer.box as StudioBoxStyle);
-  return {
-    position: "absolute",
-    left: 0,
-    right: 0,
-    top: layer.height / 2 - line.width / 2,
-    height: line.width,
-    borderRadius: line.width / 2,
-    backgroundColor: line.color,
-    filter: layer.shadow === null ? undefined : `drop-shadow(${shadowCss(layer.shadow)})`,
-  };
-}
-
-function paintOf(box: StudioBoxStyle): PathPaint {
-  return { fill: solidFill(box.fill) ?? "none", stroke: box.stroke ?? "none", strokeWidth: box.stroke !== null && box.strokeWidth > 0 ? box.strokeWidth : 0 };
-}
-
-export function shapeKey(layer: StudioLayer): string {
-  const box = layer.box as StudioBoxStyle;
-  const color = (value: StudioFill | null): string => (value === null ? "none" : typeof value === "string" ? value.replace("#", "") : gradientCss(value));
-  return [layer.id, layer.shape, color(box.fill), color(box.stroke), Math.round(box.strokeWidth * 100), Math.round(layer.width * 100), Math.round(layer.height * 100)].join("-");
-}
-
-function textStyle(text: StudioTextStyle, shadow: string | undefined, align: StudioTextStyle["align"]): TextStyle {
-  // why: nsh reads a numeric lineHeight as points (nsh-core's line_height_numbers_are_points), not as a multiple of the font size.
-  return {
-    color: text.color,
-    fontSize: text.fontSize,
-    fontFamily: text.fontFamily,
-    fontWeight: text.fontWeight,
-    fontStyle: text.fontStyle,
-    textTransform: text.textTransform,
-    textDecorationLine: text.textDecoration === "none" ? undefined : text.textDecoration,
-    letterSpacing: text.letterSpacing,
-    lineHeight: text.fontSize * text.lineHeight,
-    textAlign: align,
-    textShadow: shadow,
-  };
-}
-
-function blurPx(sigma: number): string {
-  return String(Number((sigma * CSS_BLUR_RADIUS_PER_SIGMA).toFixed(2)));
-}
-
-function filterCss(layer: StudioLayer, blur: number): string | undefined {
-  const { brightness, contrast, saturate, hue, grayscale, sepia, invert } = layer.filters ?? DEFAULT_FILTERS;
-  const parts = [
-    ...(layer.kind === "group" && layer.shadow !== null ? [`drop-shadow(${shadowCss(layer.shadow)})`] : []),
-    ...(brightness === 1 ? [] : [`brightness(${brightness})`]),
-    ...(contrast === 1 ? [] : [`contrast(${contrast})`]),
-    ...(saturate === 1 ? [] : [`saturate(${saturate})`]),
-    ...(hue === 0 ? [] : [`hue-rotate(${hue}deg)`]),
-    ...(grayscale === 0 ? [] : [`grayscale(${grayscale})`]),
-    ...(sepia === 0 ? [] : [`sepia(${sepia})`]),
-    ...(invert === 0 ? [] : [`invert(${invert})`]),
-    ...(blur > 0 ? [`blur(${blurPx(blur)}px)`] : []),
-  ];
-  return parts.length === 0 ? undefined : parts.join(" ");
-}
-
-export function appearanceStyle(layer: StudioLayer, blur: number): ViewStyle {
-  const filter = filterCss(layer, layer.blur + blur);
-  return {
-    ...(filter === undefined ? {} : { filter }),
-    ...(layer.blend !== "normal" ? { mixBlendMode: layer.blend } : {}),
-  };
-}
-
-export function boxEffects(layer: StudioLayer): ViewStyle {
-  return layer.backdropBlur > 0 ? { backdropFilter: `blur(${blurPx(layer.backdropBlur)}px)` } : {};
-}
-
-export function imageBoxStyle(layer: StudioLayer): ViewStyle {
-  return { width: "100%", height: "100%", overflow: "hidden", borderRadius: radiusOf(layer), ...outlineOf(boxOf(layer)), boxShadow: shadowCss(layer.shadow) };
-}
-
-export function imageItemStyle(layer: StudioLayer): ViewStyle {
-  const stroke = outlineOf(boxOf(layer)).borderWidth ?? 0;
-  return { width: "100%", height: "100%", objectFit: layer.fit, borderRadius: Math.max(radiusOf(layer) - stroke, 0) };
-}
-
-function boxOf(layer: StudioLayer): StudioBoxStyle {
-  return layer.box as StudioBoxStyle;
-}
-
-function fillStyle(box: StudioBoxStyle): ViewStyle {
-  if (box.fill === null) return {};
-  return typeof box.fill === "string" ? { backgroundColor: box.fill } : { backgroundImage: gradientCss(box.fill) };
-}
-
-export function badgeItemAlign(align: StudioTextStyle["align"]): ViewStyle["alignItems"] {
-  return align === "left" ? "flex-start" : align === "right" ? "flex-end" : "center";
-}
-
-function outlineOf(box: StudioBoxStyle): ViewStyle {
-  if (box.stroke === null || box.strokeWidth <= 0) return {};
-  return { borderWidth: box.strokeWidth, borderColor: box.stroke };
-}
-
-function outlineOfText(layer: StudioLayer): TextOutline | undefined {
-  const { stroke, strokeWidth } = layer.text as StudioTextStyle;
-  return stroke === null || strokeWidth === 0 ? undefined : { color: stroke, width: strokeWidth };
-}
-
-function stepOf(motion: StudioTextMotion | null | undefined): TextMotionStep | undefined {
-  return motion === null || motion === undefined ? undefined : { ...motion, easing: (p) => ease(motion.easing, p) };
-}
-
-function VideoBody(props: { layer: StudioLayer; comp: StageComp }) {
-  const { layer, comp } = props;
-  const media = layer.media ?? DEFAULT_MEDIA;
-  return (
-    <ConfigContext.Provider value={{ width: comp.width, height: comp.height, fps: comp.fps, durationInFrames: layer.duration }}>
-      <Video src={`asset:/${layer.src ?? ""}`} trimStart={media.trim} playbackRate={media.rate} loop={media.loop} muted resizeMode={layer.fit} style={{ borderRadius: imageItemStyle(layer).borderRadius }} />
-    </ConfigContext.Provider>
-  );
-}
-
-export function OverlayBody(props: { layer: StudioLayer; comp?: () => StageComp | null; children?: JSX.Element }) {
-  const layer = () => props.layer;
-  const text = () => layer().text as StudioTextStyle;
-  const box = () => layer().box as StudioBoxStyle;
-  const shape = () => layer().shape ?? "rect";
-  const line = () => lineStyle(box());
-  const wrapped = (): MotionTextStyle => ({
-    ...(textStyle(text(), layer().shadow === null ? undefined : shadowCss(layer().shadow), text().align) as MotionTextStyle),
-    width: Math.min(layer().width, text().maxWidth ?? layer().width),
+function StagePicture(props: { store: StudioStore; exact: ExactView; placed: () => StagePlacement }) {
+  const { store, exact, placed } = props;
+  const { player } = store;
+  const { compare, comparePosition, editing, quality } = stageSettings(store);
+  const entry = () => player.current();
+  const size = computed(() => {
+    const current = entry();
+    return current === undefined ? null : { width: current.width, height: current.height, fps: current.fps };
   });
-  const styledText = () => outlineOfText(layer()) !== undefined || layer().textAnimation !== null;
-  const clip = () => {
-    const comp = props.comp?.() ?? null;
-    return layer().kind !== "video" || comp === null ? [] : [{ key: JSON.stringify([layer().src, layer().media, comp.fps]), comp }];
+  const frame = computed(() => {
+    const now = player.frame();
+    return player.playing() ? now - (now % (1 / quality())) : now;
+  });
+  const scene: LayerScene = { layers: store.layers, size, player, frame, editing: () => editing()?.id ?? null, audible: (layer) => timelineOf(store).audible(layer) };
+  const stages = () => {
+    const current = entry();
+    return current === undefined ? [] : [current];
   };
-  const textWidth = (): "100%" | number => {
-    const max = text().maxWidth;
-    return max === null ? "100%" : Math.min(layer().width, max);
-  };
-  return (
-    <>
-      <If when={layer().kind === "group"}>{() => props.children}</If>
-      <Each of={clip()} key={(item) => item.key}>
-        {(item) => (
-          <View testID={`overlay-video-${layer().id}`} style={imageBoxStyle(layer())}>
-            <VideoBody layer={layer()} comp={item().comp} />
-          </View>
-        )}
-      </Each>
-      <If when={layer().kind === "caption"}>
-        {() => (
-          <View testID={`overlay-caption-${layer().id}`}>
-            <CueText cues={layer().caption?.cues ?? []} mode={layer().caption?.style} activeColor={layer().caption?.activeColor} style={wrapped()} outline={outlineOfText(layer())} />
-          </View>
-        )}
-      </If>
-      <If when={layer().kind === "text" && styledText()}>
-        {() => (
-          <View testID={`overlay-text-${layer().id}`}>
-            <MotionText style={wrapped()} outline={outlineOfText(layer())} enter={stepOf(layer().textAnimation?.in)} leave={stepOf(layer().textAnimation?.out)} durationInFrames={layer().duration}>
-              {text().text}
-            </MotionText>
-          </View>
-        )}
-      </If>
-      <If when={layer().kind === "text" && !styledText()}>
-        {() => (
-          <Text
-            testID={`overlay-text-${layer().id}`}
-            style={{ width: textWidth(), textAlignVertical: "top", ...textStyle(text(), layer().shadow === null ? undefined : shadowCss(layer().shadow), text().align) }}
-          >
-            {text().text}
-          </Text>
-        )}
-      </If>
-      <If when={layer().kind === "image"}>
-        {() => (
-          <View testID={`overlay-image-${layer().id}`} style={imageBoxStyle(layer())}>
-            <Img src={`asset:/${layer().src ?? ""}`} style={imageItemStyle(layer())} />
-          </View>
-        )}
-      </If>
-      <If when={layer().kind === "badge"}>
-        {() => (
-          <View
-            testID={`overlay-badge-${layer().id}`}
-            style={{
-              minWidth: layer().width,
-              minHeight: layer().height,
-              ...fillStyle(box()),
-              ...outlineOf(box()),
-              borderRadius: radiusOf(layer()),
-              padding: layer().padding ?? 0,
-              maxWidth: text().maxWidth ?? undefined,
-              boxShadow: shadowCss(layer().shadow),
-              ...boxEffects(layer()),
-              alignItems: badgeItemAlign(text().align),
-              justifyContent: "center",
-            }}
-          >
-            <Text testID={`overlay-badge-label-${layer().id}`} style={{ ...textStyle(text(), undefined, text().align), flexShrink: 0 }}>
-              {text().text}
-            </Text>
-          </View>
-        )}
-      </If>
-      <If when={layer().kind === "shape" && shape() === "rect"}>
-        {() => <View testID={`shape-${layer().id}`} style={{ width: "100%", height: "100%", ...fillStyle(box()), ...outlineOf(box()), borderRadius: radiusOf(layer()), boxShadow: shadowCss(layer().shadow), ...boxEffects(layer()) }} />}
-      </If>
-      <If when={layer().kind === "shape" && shape() === "ellipse"}>
-        {() => (
-          <Each of={[shapeKey(layer())]} key={(key) => key}>
-            {(key) => (
-              <View testID={`shape-mount-${key()}`} accessibilityLabel={`mount ${key()}`} style={{ width: "100%", height: "100%" }}>
-                <Ellipse cx={layer().width / 2} cy={layer().height / 2} radiusX={layer().width / 2} radiusY={layer().height / 2} {...paintOf(box())} />
-              </View>
-            )}
-          </Each>
-        )}
-      </If>
-      <If when={layer().kind === "shape" && shape() === "line"}>
-        {() => <View testID={`line-${layer().id}`} style={lineBarStyle(layer())} />}
-      </If>
-      <If when={layer().kind === "shape" && shape() === "arrow"}>
-        {() => <Path d={arrowPath(layer().width, layer().height)} stroke={line().color} strokeWidth={line().width} cap="round" join="round" fill="none" style={{ filter: layer().shadow === null ? undefined : `drop-shadow(${shadowCss(layer().shadow)})` }} />}
-      </If>
-      <If when={layer().kind === "shape" && (shape() === "triangle" || shape() === "star")}>
-        {() => (
-          <Each of={[shapeKey(layer())]} key={(key) => key}>
-            {(key) => (
-              <View testID={`shape-mount-${key()}`} style={{ width: "100%", height: "100%" }}>
-                <Path
-                  d={shapePath(shape() as "triangle" | "star", layer().width, layer().height)}
-                  {...paintOf(box())}
-                  style={{ filter: layer().shadow === null ? undefined : `drop-shadow(${shadowCss(layer().shadow)})` }}
-                />
-              </View>
-            )}
-          </Each>
-        )}
-      </If>
-    </>
-  );
-}
-
-function ClipWrapper(props: { testID: string; path: () => string | undefined; children: JSX.Element }) {
-  return (
-    <If when={props.path() !== undefined} else={props.children}>
-      {() => (
-        <View testID={props.testID} style={{ width: "100%", height: "100%", clipPath: props.path() }}>
-          {props.children}
-        </View>
-      )}
-    </If>
-  );
-}
-
-const VERTICAL: Record<StudioTextStyle["verticalAlign"], ViewStyle["justifyContent"]> = { top: "flex-start", middle: "center", bottom: "flex-end" };
-
-function overlayTransform({ rotation, scale, scaleX, scaleY }: PlacedLayer): string | undefined {
-  if (scaleX !== 1 || scaleY !== 1) return `rotate(${rotation}deg) scale(${scale * scaleX}, ${scale * scaleY})`;
-  return rotation === 0 && scale === 1 ? undefined : `rotate(${rotation}deg) scale(${scale})`;
-}
-
-function OverlayRows(props: { layers: () => StudioLayer[]; parent: string | null; frame: () => number; size: () => StageComp | null }) {
-  const rows = computed(() => props.layers().filter((layer) => layer.parent === props.parent && isVisual(layer.kind)));
-  return (
-    <Each of={rows()} key={(layer) => layer.id}>
-      {(layer) => <OverlayRow layer={layer} layers={props.layers} frame={props.frame} size={props.size} />}
-    </Each>
-  );
-}
-
-function OverlayRow(props: { layer: () => StudioLayer; layers: () => StudioLayer[]; frame: () => number; size: () => StageComp | null }) {
-  const layer = () => props.layer();
-  const local = () => props.frame() - layer().from;
-  const shown = computed(() => layerAtFrame(layer(), local()));
-  const info: FrameInfo = { frame: local, start: 0, end: Infinity, rate: 1, trimBefore: 0, toAbsolute: (frame) => frame, looped: false };
-  const placed = () => {
-    const size = props.size();
-    return size === null ? null : placedAt(layer(), props.frame(), size);
-  };
-  return (
-    <If when={placed()}>
-      {(p) => (
-        <View
-          testID={`overlay-${layer().id}`}
-          accessibilityLabel={`Overlay ${layer().name}`}
-          role="button"
-          style={{
-            position: "absolute",
-            left: p().left,
-            top: p().top,
-            ...(layer().kind === "badge" ? {} : { width: p().width, height: p().height }),
-            opacity: p().opacity,
-            transform: overlayTransform(p()),
-            transformOrigin: "center",
-            ...appearanceStyle(shown(), p().blur),
-            justifyContent: layer().kind === "badge" ? "center" : VERTICAL[layer().text?.verticalAlign ?? "middle"],
-            pointerEvents: "none",
-          }}
-        >
-          <ClipWrapper testID={`overlay-clip-in-${layer().id}`} path={() => edgeClip(layer(), p(), "in")}>
-            <ClipWrapper testID={`overlay-clip-out-${layer().id}`} path={() => edgeClip(layer(), p(), "out")}>
-              <FrameContext.Provider value={info}>
-                <OverlayBody layer={shown()} comp={props.size}>
-                  <OverlayRows layers={props.layers} parent={layer().id} frame={local} size={props.size} />
-                </OverlayBody>
-              </FrameContext.Provider>
-            </ClipWrapper>
-          </ClipWrapper>
-        </View>
-      )}
-    </If>
-  );
-}
-
-function LayerGizmo(props: { layer: () => StudioLayer; placed: () => PlacedLayer; scale: () => number }) {
-  const layer = () => props.layer();
-  const placed = () => props.placed();
-  const unit = () => 1 / (props.scale() * placed().scale);
-  const handle = () => HANDLE_SIZE * unit();
-  const rotateRadius = () => (ROTATE_SIZE / 2) * unit();
-  const stem = () => ROTATE_OFFSET * unit();
-  const badge = () => LOCK_BADGE * unit();
-  const handleStyle = (name: Handle): ViewStyle => {
-    const at = edgePoint(placed().width, placed().height, name);
-    return {
-      position: "absolute",
-      left: at.x - handle() / 2,
-      top: at.y - handle() / 2,
-      width: handle(),
-      height: handle(),
-      backgroundColor: INK.white,
-      borderWidth: unit(),
-      borderColor: INK.blue,
-      pointerEvents: "none",
-      cursor: HANDLE_CURSORS[name],
-    };
-  };
+  const covered = () => exact.shown() !== null && !compare();
   return (
     <View
-      testID={`gizmo-${layer().id}`}
-      style={{
-        position: "absolute",
-        left: placed().left,
-        top: placed().top,
-        width: placed().width,
-        height: placed().height,
-        transform: `rotate(${placed().rotation}deg) scale(${placed().scale})`,
-        transformOrigin: "center",
-        pointerEvents: "none",
-      }}
+      testID="stage-frame"
+      style={{ position: "absolute", left: snapped(placed().left), top: snapped(placed().top), width: placed().width, height: placed().height, overflow: "hidden", backgroundColor: entry()?.background ?? undefined, ...NONE }}
     >
-      <View style={{ position: "absolute", left: -unit(), top: -unit(), width: placed().width + 2 * unit(), height: placed().height + 2 * unit(), borderWidth: unit(), borderColor: INK.blue }} />
-      <If when={!layer().locked && layer().parent === null}>
+      <View testID="stage-live" style={{ width: size()?.width, height: size()?.height, transform: `scale(${placed().scale})`, transformOrigin: "top left", overflow: "hidden", opacity: covered() ? 0 : 1 }}>
+        <View style={{ ...FILL, ...NONE }}>
+          <Each of={stages()} key={(item) => item.id}>
+            {(item) => <CompositionStage entry={item()} frame={frame} />}
+          </Each>
+        </View>
+        <View style={{ ...FILL, ...NONE }}>
+          <OverlayLayers scene={scene} />
+        </View>
+      </View>
+      <If when={compare()} else={<ExactLayer exact={exact} />}>
         {() => (
-          <>
-            {HANDLES.map((name) => (
-              <View testID={`handle-${layer().id}-${name}`} style={handleStyle(name)} />
-            ))}
-            <View style={{ position: "absolute", left: placed().width / 2 - unit() / 2, top: -stem(), width: unit(), height: stem(), backgroundColor: INK.blue }} />
-            <View
-              testID={`rotate-${layer().id}`}
-              style={{
-                position: "absolute",
-                left: placed().width / 2 - rotateRadius(),
-                top: -stem() - rotateRadius(),
-                width: 2 * rotateRadius(),
-                height: 2 * rotateRadius(),
-                borderRadius: rotateRadius(),
-                backgroundColor: INK.white,
-                borderWidth: unit(),
-                borderColor: INK.blue,
-                pointerEvents: "none",
-                cursor: "grab",
-              }}
-            />
-          </>
-        )}
-      </If>
-      <If when={layer().locked}>
-        {() => (
-          <View testID={`locked-${layer().id}`} style={{ position: "absolute", left: -badge(), top: -badge(), width: badge(), height: badge(), borderRadius: 2 * unit(), backgroundColor: INK.amber, alignItems: "center", justifyContent: "center" }}>
-            <Text style={{ color: INK.bg, fontSize: 9 * unit(), fontWeight: 700, lineHeight: 9 * unit() }}>L</Text>
-          </View>
+          <CompareWipe position={comparePosition} width={() => placed().width} height={() => placed().height}>
+            <ExactLayer exact={exact} />
+          </CompareWipe>
         )}
       </If>
     </View>
   );
 }
 
-function GroupGizmo(props: { boxes: () => LayerBounds[]; scale: () => number }) {
-  const union = () => selectionBounds(props.boxes());
-  const hair = () => 1 / props.scale();
-  const handle = () => HANDLE_SIZE / props.scale();
-  const corner = (name: Handle): Point => {
-    const box = union();
-    return box === null ? { x: 0, y: 0 } : translatePoint(edgePoint(box.right - box.left, box.bottom - box.top, name), box.left, box.top);
-  };
+function CompareDivider(props: { store: StudioStore }) {
+  const { compare, comparePosition } = stageSettings(props.store);
   return (
-    <If when={union()}>
-      {(box) => (
-        <View
-          testID="gizmo-selection"
-          style={{
-            position: "absolute",
-            left: box().left,
-            top: box().top,
-            width: box().right - box().left,
-            height: box().bottom - box().top,
-            borderWidth: hair(),
-            borderColor: INK.white,
-            borderStyle: "dashed",
-            pointerEvents: "none",
-          }}
-        >
-          {HANDLES.map((name) => (
-            <View
-              testID={`handle-selection-${name}`}
-              style={{
-                position: "absolute",
-                left: corner(name).x - box().left - handle() / 2,
-                top: corner(name).y - box().top - handle() / 2,
-                width: handle(),
-                height: handle(),
-                backgroundColor: INK.white,
-                borderWidth: hair(),
-                borderColor: INK.blue,
-                borderRadius: 1 / props.scale(),
-                pointerEvents: "none",
-                cursor: HANDLE_CURSORS[name],
-              }}
-            />
-          ))}
-        </View>
-      )}
+    <If when={compare()}>
+      {() => {
+        const at = () => {
+          const { left, width } = placementOf(props.store);
+          return left + width * comparePosition();
+        };
+        return (
+          <View testID="stage-divider" style={{ position: "absolute", left: at() - 60, top: 0, bottom: 0, width: 120, alignItems: "center", ...NONE }}>
+            <View style={{ position: "absolute", left: 59.5, top: 0, bottom: 0, width: 1, backgroundColor: UI.accent }} />
+            <View style={{ marginTop: 8, flexDirection: "row", gap: 12, paddingHorizontal: 8, height: 18, alignItems: "center", borderRadius: 9, backgroundColor: UI.accentFill }}>
+              <Text style={{ ...TYPE.micro, color: UI.onAccent }}>Live</Text>
+              <Text style={{ ...TYPE.micro, color: UI.onAccent }}>Exact</Text>
+            </View>
+          </View>
+        );
+      }}
     </If>
   );
 }
 
-export function SelectionGizmo(props: { store: StudioStore; frame: () => number; size: () => Box | null; scale: () => number }) {
-  const store = props.store;
-  const picks = () => {
-    const size = props.size();
-    if (size === null) return [];
-    const frame = props.frame();
-    return store.selected().flatMap((layer) => {
-      const placed = placedInComp(store.layers(), layer, frame, size);
-      return placed === null ? [] : [{ layer, placed: drawnSize(placed) }];
-    });
-  };
-  const group = (): LayerBounds[] => {
-    const items = picks();
-    return items.length > 1 ? items.map((item) => rotatedBounds(item.placed)) : [];
-  };
-  return (
-    <>
-      <Each of={picks()} key={(item) => item.layer.id}>
-        {(item) => <LayerGizmo layer={() => item().layer} placed={() => item().placed} scale={props.scale} />}
-      </Each>
-      <GroupGizmo boxes={group} scale={props.scale} />
-    </>
-  );
-}
-
-function Guides(props: { safe: () => boolean; grid: () => boolean; scale: () => number; width: number; height: number }) {
-  const hair = () => 1 / props.scale();
-  const rect = (inset: number): ViewStyle => ({
-    position: "absolute",
-    left: inset,
-    top: inset,
-    width: props.width - inset * 2,
-    height: props.height - inset * 2,
-    borderWidth: hair(),
-    borderColor: "#ffffff88",
-    pointerEvents: "none",
-  });
-  const gridStyle = (line: { vertical: boolean; at: number }): ViewStyle =>
-    line.vertical ? { left: props.width * line.at, top: 0, width: hair(), height: props.height } : { top: props.height * line.at, left: 0, height: hair(), width: props.width };
-  const label = (title: string, inset: number, edge: "top" | "bottom") => (
-    <Text style={{ position: "absolute", left: inset + 6 / props.scale(), ...(edge === "top" ? { top: inset + 4 / props.scale() } : { bottom: inset + 4 / props.scale() }), color: "#ffffffaa", fontSize: 11 / props.scale() }}>{title}</Text>
-  );
-  return (
-    <>
-      <If when={props.grid()}>
-        {() => (
-          <View testID="stage-grid" style={{ ...FILL, pointerEvents: "none" }}>
-            {GRID_LINES.map((line) => (
-              <View style={{ position: "absolute", backgroundColor: "#ffffff3c", ...gridStyle(line) }} />
-            ))}
-          </View>
-        )}
-      </If>
-      <If when={props.safe()}>
-        {() => (
-          <View testID="stage-safe" style={{ ...FILL, pointerEvents: "none" }}>
-            <View style={rect(props.width * ACTION_SAFE)}>{label("Action safe", props.width * ACTION_SAFE, "top")}</View>
-            <View style={rect(props.width * TITLE_SAFE)}>{label("Title safe", props.width * TITLE_SAFE, "bottom")}</View>
-          </View>
-        )}
-      </If>
-    </>
-  );
-}
-
-function SnapLines(props: { guides: () => SnapGuides; scale: () => number; width: number; height: number }) {
-  const hair = () => 1 / props.scale();
-  const inset = (at: number, extent: number): number => clamp(at - hair() / 2, 0, extent - hair());
-  return (
-    <>
-      {props.guides().vertical.map((x) => (
-        <View testID="snap-guide" style={{ pointerEvents: "none", position: "absolute", left: inset(x, props.width), top: 0, width: hair(), height: props.height, backgroundColor: INK.blue }} />
-      ))}
-      {props.guides().horizontal.map((y) => (
-        <View testID="snap-guide" style={{ pointerEvents: "none", position: "absolute", top: inset(y, props.height), left: 0, height: hair(), width: props.width, backgroundColor: INK.blue }} />
-      ))}
-    </>
-  );
-}
-
-type Drag = {
-  mode: "none" | "move" | "resize" | "rotate" | "pan";
-  start: Point;
-  startPage: Point;
-  moved: boolean;
-  done: boolean;
-  handle: Handle;
-  target: string | null;
-  member: string | null;
-  rotation: number;
-  boxes: Record<string, LayerBounds>;
-  union: LayerBounds | null;
-  pan: Point;
-  last: Point;
-};
-
-export function StudioStage(props: { store: StudioStore; style?: ViewStyle }) {
-  const store = props.store;
-  const player = store.player;
-  const box = signal<Box>({ width: 0, height: 0 });
-  const hover = signal<Point | null>(null);
-  const active = signal(false);
-  const guides = signal<SnapGuides>(NO_GUIDES);
-  const entry = () => player.current();
-  const size = (): StageComp | null => {
-    const current = entry();
-    return current === undefined ? null : { width: current.width, height: current.height, fps: current.fps };
-  };
-  const stages = () => {
-    const current = entry();
-    return current === undefined ? [] : [current];
-  };
-  const placed = (): StagePlacement => stagePlacement(store.ui().zoom, store.ui().pan, size(), box());
-  let stageOrigin: Point | null = null;
-  const local = (event: { position: Point; pagePosition: Point }): Point => stagePoint(event, stageOrigin);
-  const pageOrigin = (event: { position: Point; pagePosition: Point }): void => {
-    stageOrigin = { x: event.pagePosition.x - event.position.x, y: event.pagePosition.y - event.position.y };
-  };
-  const toComp = (at: Point): Point => {
-    const current = placed();
-    return { x: (at.x - BORDER - current.left) / current.scale, y: (at.y - BORDER - current.top) / current.scale };
-  };
-  const picked = (): { layer: StudioLayer; placed: PlacedLayer }[] => {
-    const current = size();
-    if (current === null) return [];
-    const frame = player.frame();
-    return store.selected().flatMap((layer) => {
-      const at = placedInComp(store.layers(), layer, frame, current);
-      return at === null ? [] : [{ layer, placed: at }];
-    });
-  };
-
-  let drag: Drag | null = null;
+function FullscreenPreview(props: { store: StudioStore; exact: ExactView }) {
+  const { store, exact } = props;
+  const { fullscreen } = stageSettings(store);
+  const room = signal({ width: 0, height: 0 });
+  const window = currentWindow();
+  const leave = (): void => fullscreen.set(false);
   effect(() => {
-    const snapshot = store.ui();
-    untracked(() => {
-      if (snapshot.zoom === "fit" && (snapshot.pan.x !== 0 || snapshot.pan.y !== 0)) store.dispatch({ type: "SET_PAN", x: 0, y: 0 });
-    });
+    window.setMode("fullScreen");
+    return () => window.setMode("normal");
   });
-  const begin = (e: PressEvent): void => {
-    pageOrigin(e);
-    const start = local(e);
-    const base: Drag = {
-      mode: "none",
-      start,
-      startPage: e.pagePosition,
-      moved: false,
-      done: false,
-      handle: "se",
-      target: null,
-      member: null,
-      rotation: 0,
-      boxes: {},
-      union: null,
-      pan: store.ui().pan,
-      last: { x: 0, y: 0 },
-    };
-    store.endGesture();
-    const tool = store.tool();
-    if (tool === "hand") {
-      drag = { ...base, mode: "pan" };
-      return;
-    }
-    drag = base;
-    if (tool !== "select" || !(placed().scale > 0)) return;
-    const selection = picked();
-    const grip = handleAt(groupGizmo(selection), toComp(start), placed().scale);
-    if (grip !== null) {
-      if (grip.handle === "rotate") {
-        drag = { ...base, mode: "rotate", target: grip.id };
-        return;
-      }
-      const targets = grip.id === null ? selection : selection.filter((item) => item.layer.id === grip.id);
-      const boxes = Object.fromEntries(targets.map((item) => [item.layer.id, layerBounds(item.placed)]));
-      const rotation = selection.find((item) => item.layer.id === grip.id)?.placed.rotation ?? 0;
-      drag = { ...base, mode: "resize", handle: grip.handle, target: grip.id, boxes, union: selectionBounds(Object.values(boxes)), rotation };
-      return;
-    }
-    const comp = size();
-    if (comp === null) return;
-    const layer = hitTestLayer(store.layers(), player.frame(), comp, toComp(start));
-    if (layer === null) {
-      if (store.selection().length > 0) store.dispatch({ type: "CLEAR_SELECTION" });
-      return;
-    }
-    const member = store.selection().includes(layer.id);
-    if (!member) store.dispatch(e.modifiers.shift ? { type: "TOGGLE_SELECT_LAYER", id: layer.id } : { type: "SELECT_LAYER", id: layer.id });
-    drag = { ...base, member: member ? layer.id : null };
-    const moving = store.selected().filter((item) => !item.locked);
-    if (moving.length > 0) {
-      const boxes = Object.fromEntries(moving.map((item) => [item.id, drawnBox(store.layers(), item, player.frame(), comp)]));
-      drag = { ...drag, mode: "move", boxes, union: selectionBounds(Object.values(boxes)) };
-    }
+  window.on("modeChange", (e) => {
+    if (e.mode !== "fullScreen") leave();
+  });
+  keymap.bind("escape", leave, { when: "always" });
+  const placed = computed((): StagePlacement => {
+    const comp = store.comp();
+    const { width, height } = room();
+    if (comp === null || !(width > 0)) return { scale: 0, left: 0, top: 0, width: 0, height: 0 };
+    const { scale } = fitStage(comp.width, comp.height, width, height);
+    return { scale, left: (width - comp.width * scale) / 2, top: (height - comp.height * scale) / 2, width: comp.width * scale, height: comp.height * scale };
+  });
+  return (
+    <Overlay style={{ position: "absolute", left: 0, top: 0, right: 0, bottom: 0 }}>
+      <View testID="stage-fullscreen" onLayout={({ bounds }) => room.set({ width: bounds.size.width, height: bounds.size.height })} onPress={(e) => (e.clickCount === 2 ? leave() : store.dispatch({ type: "TOGGLE_PLAY" }))} style={{ ...FILL, backgroundColor: "#000000" }}>
+        <StagePicture store={store} exact={exact} placed={placed} />
+      </View>
+    </Overlay>
+  );
+}
+
+function useEscape(store: StudioStore, gestures: StageGestures): void {
+  const { mode, editing } = stageSettings(store);
+  const armed = computed(() => gestures.dragging() !== null || editing() !== null || mode() !== null || insideGroup(store));
+  effect(() =>
+    armed()
+      ? keymap.bind(
+          "escape",
+          () => {
+            if (gestures.cancel()) return;
+            if (editing() !== null) endTextEdit(store);
+            else if (mode() !== null) leaveMode(store);
+            else leaveGroup(store);
+          },
+          { when: "notEditing" },
+        )
+      : undefined,
+  );
+  effect(() => {
+    const now = mode();
+    if (now !== null && (store.selection().length !== 1 || store.selection()[0] !== now.id)) untracked(() => leaveMode(store));
+  });
+}
+
+export function StudioStage(props: { store: StudioStore; style?: ViewStyle; host?: ExactHost | null; exact?: ExactView }) {
+  const { store } = props;
+  const { player } = store;
+  const settings = stageSettings(store);
+  const gestures = createStageGestures(store);
+  const host = () => (props.host === undefined ? studioHost(store) : props.host);
+  const exact = props.exact ?? useExactView(store, host);
+  const drop = createStageDrop(store, gestures.drawn, host);
+  const placed = computed(() => placementOf(store));
+  let stage: ViewRef | null = null;
+  let origin: Point | null = null;
+  let panned = false;
+  useStageSound(store);
+  useEscape(store, gestures);
+
+  effect(() => {
+    const { zoom, pan } = store.ui();
+    if (zoom === "fit" && (pan.x !== 0 || pan.y !== 0)) untracked(() => store.dispatch({ type: "SET_PAN", x: 0, y: 0 }));
+  });
+  effect(() => {
+    if (gestures.pointer() === null) return;
+    untracked(() => gestures.hover(gestures.pointer()));
+  });
+
+  const locate = (e: Located): Point => stagePoint(e, origin);
+  const pressAt = (e: Located, modifiers: Modifiers): StagePress => ({ at: locate(e), page: e.pagePosition, keys: keysOf(modifiers) });
+  const fix = (e: Located): void => {
+    origin = { x: e.pagePosition.x - e.position.x, y: e.pagePosition.y - e.position.y };
   };
-  const click = (e: PressEvent): void => {
-    const current = drag;
-    drag = null;
-    guides.set(NO_GUIDES);
-    const comp = size();
-    if (current === null || current.moved || comp === null) return;
-    const tool = store.tool();
-    if (tool === "text" || tool === "shape" || tool === "badge") {
-      const at = toComp(current.start);
-      store.dispatch({ type: "ADD_LAYER", kind: tool, shape: "rect", at: { x: Math.round(at.x), y: Math.round(at.y) } });
-      store.dispatch({ type: "SELECT_TOOL", tool: "select" });
-      return;
-    }
-    if (tool !== "select") return;
-    if (current.member !== null) store.dispatch(e.modifiers.shift ? { type: "TOGGLE_SELECT_LAYER", id: current.member } : { type: "SELECT_LAYER", id: current.member });
-    if (e.clickCount !== 2) return;
-    const layer = hitTestLayer(store.layers(), player.frame(), comp, toComp(current.start));
-    if (layer !== null && layer.kind !== "shape") store.dispatch({ type: "SET_TAB", tab: "inspector" });
+
+  const settle = async (): Promise<void> => {
+    const at = await stage?.measure();
+    if (at !== null && at !== undefined) origin = at.pagePosition;
   };
-  const panTo = (x: number, y: number): void => {
-    if (store.ui().zoom === "fit") {
-      const scale = placed().scale;
-      if (!(scale > 0)) return;
-      store.dispatch({ type: "SET_ZOOM", zoom: scale });
-    }
-    store.dispatch({ type: "SET_PAN", x, y });
-  };
-  const moveTo = (page: Point, at: Point, alt: boolean, shift: boolean): void => {
-    const current = drag;
-    if (current === null || current.done || current.mode === "none") return;
-    const placement = placed();
-    if (!(placement.scale > 0)) return;
-    const dx = (page.x - current.startPage.x) / placement.scale;
-    const dy = (page.y - current.startPage.y) / placement.scale;
-    if (!current.moved) {
-      if (dx === 0 && dy === 0) return;
-      current.moved = true;
-      active.set(true);
-      if (current.mode !== "pan") store.dispatch({ type: "BEGIN_GESTURE" });
-    }
-    if (current.mode === "pan") {
-      panTo(current.pan.x + page.x - current.startPage.x, current.pan.y + page.y - current.startPage.y);
-      return;
-    }
-    const comp = size();
-    if (comp === null) return;
-    const x = Math.round(dx);
-    const y = Math.round(dy);
-    if (current.mode === "move" && current.union !== null) {
-      const moved = translate(current.union, x, y);
-      const dragged = new Set(Object.keys(current.boxes));
-      const guideBoxes = store.layers().flatMap((layer) => {
-        const box = dragged.has(layer.id) ? null : placedInComp(store.layers(), layer, player.frame(), comp);
-        return box === null ? [] : [rotatedBounds(box)];
-      });
-      const snap = alt ? { dx: 0, dy: 0, ...NO_GUIDES } : snapOffset(moved, guideBoxes, comp, SNAP_MARGIN / placement.scale);
-      guides.set({ vertical: snap.vertical, horizontal: snap.horizontal });
-      const next = { x: x + snap.dx, y: y + snap.dy };
-      const step = { x: next.x - current.last.x, y: next.y - current.last.y };
-      current.last = next;
-      if (step.x !== 0 || step.y !== 0) store.dispatch({ type: "MOVE_SELECTED", dx: step.x, dy: step.y });
-      return;
-    }
-    if (current.mode === "resize" && current.union !== null) {
-      const next = current.target === null ? resizeGroup(current.boxes, current.union, current.handle, x, y, shift) : { [current.target]: resizeRotated(current.union, current.handle, x, y, current.rotation, shift) };
-      for (const [id, box] of Object.entries(next)) store.dispatch({ type: "RESIZE_LAYER", id, x: box.left, y: box.top, width: box.right - box.left, height: box.bottom - box.top });
-      return;
-    }
-    if (current.mode === "rotate" && current.target !== null) {
-      const layer = store.layers().find((item) => item.id === current.target);
-      if (layer === undefined) return;
-      const drawn = placedInComp(store.layers(), layer, player.frame(), comp);
-      const rotation = rotationFor(centreOf(drawn === null ? layerBox(layer) : layerBounds(drawn)), toComp(at));
-      store.dispatch({ type: "ROTATE_LAYER", id: layer.id, rotation: shift ? Math.round(rotation / ROTATE_SNAP) * ROTATE_SNAP : rotation });
-    }
-  };
-  const release = (): void => {
-    if (drag === null || drag.done) return;
-    drag.done = true;
-    active.set(false);
-    guides.set(NO_GUIDES);
-    if (drag.moved) store.dispatch({ type: "END_GESTURE" });
-  };
+
   const mouseMove = (e: MouseEvent): void => {
-    if (drag !== null && !drag.done) {
-      if (e.pressedButton === null) {
-        release();
-        return;
-      }
-      moveTo(e.pagePosition, local(e), e.modifiers.alt, e.modifiers.shift);
+    if (gestures.busy()) {
+      if (e.pressedButton === null) gestures.release();
+      else gestures.move(pressAt(e, e.modifiers));
+      if (settings.spaceHeld()) panned = true;
       return;
     }
-    hover.set(local(e));
-  };
-  const touchMove = (e: GestureResponderEvent): void =>
-    moveTo({ x: e.pageX, y: e.pageY }, stagePoint({ position: { x: e.locationX, y: e.locationY }, pagePosition: { x: e.pageX, y: e.pageY } }, stageOrigin), e.modifiers.alt, e.modifiers.shift);
-  const zoomBy = (at: Point, deltaY: number): void => {
-    const comp = size();
-    if (comp === null) return;
-    const next = wheelZoom(store.ui().zoom, store.ui().pan, at, box(), comp, deltaY);
-    if (next.zoom !== store.ui().zoom) store.dispatch({ type: "SET_ZOOM", zoom: next.zoom });
-    if (next.pan !== store.ui().pan) store.dispatch({ type: "SET_PAN", x: next.pan.x, y: next.pan.y });
-  };
-  const wheel = (e: WheelEvent): void => {
-    const lines = e.deltaMode === "lines" ? WHEEL_LINE : 1;
-    const at = local(e);
-    if (e.modifiers.control) {
-      zoomBy({ x: at.x - BORDER, y: at.y - BORDER }, e.delta.y * lines);
+    if (e.pressedButton === "middle") {
+      fix(e);
+      gestures.pan(pressAt(e, e.modifiers));
       return;
     }
-    const pan = store.ui().pan;
-    panTo(pan.x - e.delta.x * lines, pan.y - e.delta.y * lines);
+    if (origin === null) void settle();
+    gestures.hover(locate(e));
   };
-  const pinch = (e: PinchEvent): void => {
-    const at = local(e);
-    zoomBy({ x: at.x - BORDER, y: at.y - BORDER }, -e.delta / WHEEL_ZOOM);
+  const touchMove = (e: GestureResponderEvent): void => {
+    gestures.move(pressAt({ position: { x: e.locationX, y: e.locationY }, pagePosition: { x: e.pageX, y: e.pageY } }, e.modifiers));
   };
-  const cursor = (): Cursor => {
+  const spaceDown = (): void => {
+    if (gestures.pointer() === null || settings.editing() !== null) {
+      store.dispatch({ type: "TOGGLE_PLAY" });
+      return;
+    }
+    panned = false;
+    settings.spaceHeld.set(true);
+    stage?.focus();
+  };
+  const spaceUp = (): void => {
+    if (!settings.spaceHeld()) return;
+    settings.spaceHeld.set(false);
+    if (!panned) store.dispatch({ type: "TOGGLE_PLAY" });
+  };
+  keymap.bind("space", spaceDown, { when: "notEditing" });
+
+  const cursor = () => {
+    const dragged = gestures.dragging();
+    const held = dragged === null ? undefined : dragCursor(dragged);
+    if (held !== undefined) return held;
+    if (settings.spaceHeld()) return "grab";
     const tool = store.tool();
-    if (tool === "hand") return active() ? "grabbing" : "grab";
-    if (tool === "razor" || tool === "shape" || tool === "badge") return "crosshair";
+    if (tool === "hand") return "grab";
     if (tool === "text") return "text";
-    const at = hover();
-    const comp = size();
-    if (at === null || comp === null || !(placed().scale > 0)) return "default";
-    const point = toComp(at);
-    const grip = handleAt(groupGizmo(picked()), point, placed().scale);
-    if (grip !== null) return grip.handle === "rotate" ? "grab" : HANDLE_CURSORS[grip.handle];
-    return hitTestLayer(store.layers(), player.frame(), comp, point) === null ? "default" : "move";
+    return tool === "shape" || tool === "badge" ? "crosshair" : tool === "razor" ? "default" : gestures.cursor();
+  };
+  const pasteboard = () => PASTEBOARDS.find((item) => item.kind === settings.pasteboard())?.color ?? UI.sunken;
+  const menuAt = (e: Located): void => {
+    fix(e);
+    const at = locate(e);
+    if (store.comp() === null) return;
+    endTextEdit(store);
+    const guide = gestures.guideUnder(at);
+    if (guide !== null) {
+      popup(guideMenu(store, guide), e.pagePosition);
+      return;
+    }
+    const under = gestures.layersUnder(at);
+    const held = under.find((id) => store.selection().includes(id));
+    if (under.length > 0 && held === undefined) store.dispatch({ type: "SELECT_LAYER", id: under[0] });
+    if (under.length === 0) store.dispatch({ type: "CLEAR_SELECTION" });
+    popup(under.length > 0 ? layerMenu(store, under) : emptyMenu(store, gestures.toComp(at)), e.pagePosition);
   };
 
   return (
-    <View
-      testID="stage"
-      style={{ ...props.style, backgroundColor: INK.stage, borderRadius: 10, borderWidth: BORDER, borderColor: INK.stageBorder, overflow: "hidden", cursor: cursor() }}
-      onLayout={({ bounds }) => box.set({ width: bounds.size.width - 2 * BORDER, height: bounds.size.height - 2 * BORDER })}
-      onPressDown={begin}
-      onPress={click}
-      onMouseMove={mouseMove}
-      onMouseUp={release}
-      onMouseLeave={() => hover.set(null)}
-      onTouchMove={touchMove}
-      onTouchEnd={release}
-      onTouchCancel={release}
-      onWheel={wheel}
-      onPinch={pinch}
-    >
-      <If when={entry() !== undefined} else={<Text style={{ position: "absolute", left: 12, top: 12, color: INK.muted, fontSize: 12 }}>No composition registered</Text>}>
-        {() => (
-          <View testID="stage-frame" style={{ position: "absolute", left: placed().left, top: placed().top, width: placed().width, height: placed().height, overflow: "hidden", backgroundColor: entry()?.background ?? "#000000", pointerEvents: "none" }}>
-            <View style={{ width: size()?.width, height: size()?.height, transform: `scale(${placed().scale})`, transformOrigin: "top left", overflow: "hidden" }}>
-              <View style={{ ...FILL, pointerEvents: "none" }}>
-                <Each of={stages()} key={(item) => item.id}>
-                  {(item) => <CompositionStage entry={item()} frame={player.frame} />}
-                </Each>
-              </View>
-              <View style={{ ...FILL, pointerEvents: "none" }}>
-                <OverlayRows layers={store.layers} parent={null} frame={player.frame} size={size} />
-              </View>
-              <SelectionGizmo store={store} frame={player.frame} size={size} scale={() => placed().scale} />
-              <Guides safe={() => store.ui().safeAreas} grid={() => store.ui().grid} scale={() => placed().scale} width={size()?.width ?? 0} height={size()?.height ?? 0} />
-              <SnapLines guides={guides} scale={() => placed().scale} width={size()?.width ?? 0} height={size()?.height ?? 0} />
-            </View>
-          </View>
-        )}
-      </If>
-      {() => {
-        const at = hover();
-        const comp = size();
-        if (at === null || comp === null || !(placed().scale > 0)) return null;
-        const point = toComp(at);
-        return (
-          <View testID="stage-caption" style={CAPTION_STYLE}>
-            <Text style={{ color: INK.muted, fontSize: 10, fontVariant: ["tabular-nums"], numberOfLines: 1 }}>
-              {`${TOOL_NAMES[store.tool()]} · ${Math.round(point.x)}, ${Math.round(point.y)}`}
-            </Text>
-          </View>
-        );
-      }}
-      {() => {
-        const status = fontsStatus();
-        if (status === null || status.ok) return null;
-        return (
-          <View testID="stage-fonts" style={FONTS_PILL_STYLE}>
-            <Text style={{ color: INK.rose, fontSize: 10, numberOfLines: 1 }}>{`Fonts: system fallback (${status.reason})`}</Text>
-          </View>
-        );
-      }}
+    <View style={{ ...props.style, overflow: "hidden" }} onLayout={() => void settle()}>
+      <View
+        ref={(ref) => {
+          stage = ref;
+        }}
+        testID="stage"
+        focusable
+        style={{ ...FILL, backgroundColor: pasteboard(), overflow: "hidden", cursor: cursor(), outlineWidth: 0 }}
+        onLayout={({ bounds }) => settings.box.set({ width: bounds.size.width, height: bounds.size.height })}
+        onKeyUp={(e) => {
+          if (e.key === " " || e.key === "space") spaceUp();
+        }}
+        onBlur={() => settings.spaceHeld.set(false)}
+        onPressDown={(e: PressEvent) => {
+          fix(e);
+          gestures.press(pressAt(e, e.modifiers));
+        }}
+        onPress={(e: PressEvent) => gestures.click(keysOf(e.modifiers), e.clickCount)}
+        onMouseMove={mouseMove}
+        onMouseUp={() => gestures.release()}
+        onMouseEnter={() => void settle()}
+        onMouseLeave={() => gestures.hover(null)}
+        onTouchMove={touchMove}
+        onTouchEnd={() => gestures.release()}
+        onTouchCancel={() => gestures.release()}
+        onWheel={(e) => {
+          fix(e);
+          const line = e.deltaMode === "lines" ? WHEEL_LINE : 1;
+          const [dx, dy] = [e.delta.x * line, e.delta.y * line];
+          if (keysOf(e.modifiers).command) {
+            setView(store, wheelZoom(store.zoom(), store.pan(), locate(e), settings.box(), store.comp(), dy));
+            return;
+          }
+          const { scale } = placed();
+          if (scale > 0) setView(store, { zoom: store.zoom() === "fit" ? scale : store.zoom(), pan: { x: store.pan().x - dx, y: store.pan().y - dy } });
+        }}
+        onPinch={(e) => {
+          fix(e);
+          setView(store, zoomAround({ zoom: store.zoom(), pan: store.pan() }, locate(e), settings.box(), store.comp(), placed().scale * (1 + e.delta)));
+        }}
+        onContextMenu={menuAt}
+        onDragOver={(e) => drop.over(e.value, e)}
+        onDragLeave={drop.leave}
+        onDrop={(e) => void drop.drop(e.value, e)}
+      >
+        <If when={player.current() !== undefined} else={<Text style={{ ...TYPE.body, position: "absolute", left: 12, top: 12, color: UI.textSecondary }}>No composition registered</Text>}>
+          {() => (
+            <>
+              <If when={settings.checkerboard() && player.current()?.background == null}>{() => <Checkerboard store={store} />}</If>
+              <If when={!settings.fullscreen()} else={<FullscreenPreview store={store} exact={exact} />}>{() => <StagePicture store={store} exact={exact} placed={placed} />}</If>
+              <GridMarks store={store} />
+              <SafeMarks store={store} />
+              <GuideMarks store={store} gestures={gestures} />
+              <CompareDivider store={store} />
+              <SelectionMarks store={store} gestures={gestures} />
+              <HoverMark store={store} gestures={gestures} />
+              <DragMarks store={store} gestures={gestures} />
+              <DropMark store={store} drop={drop} />
+              <If when={settings.rulers()}>{() => <Rulers store={store} gestures={gestures} />}</If>
+            </>
+          )}
+        </If>
+      </View>
+      <TextEditor store={store} />
+      <PointerCaption store={store} gestures={gestures} />
+      <FontsNotice />
+      <ExactError exact={exact} />
+      <Breadcrumb store={store} />
+      <ModeBar store={store} />
+      <StageHud store={store} exact={exact} />
     </View>
   );
 }
