@@ -1,4 +1,4 @@
-import { Canvas, computed, Text, View, type CanvasRenderingContext2D, type JSX, type TextStyle, type ViewStyle } from "nsh";
+import { Canvas, computed, OffscreenCanvas, Text, View, type CanvasRenderingContext2D, type JSX, type TextStyle, type ViewStyle } from "nsh";
 
 import type { EasingFunction } from "./easing";
 import { FrameContext, isLive } from "./host";
@@ -63,7 +63,7 @@ type Look = { font: Font; style: MotionTextStyle; outline: TextOutline | null };
 type Motion = TextMotion<EasingFunction>;
 type Edge = { edge: "in" | "out"; motion: Motion };
 type PlacedPose = TextUnitPose & { dx: number };
-type Piece = { text: string; style: () => ViewStyle; color?: () => string | undefined };
+type Piece = { text: string; advance?: number; style: () => ViewStyle; color?: () => string | undefined };
 type Segment = { text: string; start: number; end: number; span: CueSpan | null };
 
 const NO_STYLE = (): ViewStyle => ({});
@@ -71,6 +71,8 @@ const OUTLINE_PAD_EM = 0.5;
 const LIVE_SPACE_EM = 0.28;
 const LIVE_BASELINE_EM = 0.36;
 const DEFAULT_LINE_HEIGHT = 1.2;
+const FULL_TURN = Math.PI * 2;
+const OPAQUE_COLOR = /^#(?:[0-9a-f]{3}|[0-9a-f]{6}|[0-9a-f]{6}ff)$/i;
 const FINENESS: Record<TextMotionUnit, number> = { character: 0, word: 1, line: 2 };
 const NO_TEXT: TextLayout = { by: "char", width: 0, height: 0, ascent: 0, descent: 0, units: [] };
 
@@ -238,6 +240,47 @@ function Block(props: { look: Look; layout: TextLayout | null; children: JSX.Ele
   return <View style={{ position: "absolute", left: 0, top: 0, translate: [left(), 0], width: props.layout?.width ?? 0, height: props.layout?.height ?? 0 }}>{props.children}</View>;
 }
 
+const meter = computed(() => new OffscreenCanvas(1, 1).getContext("2d"));
+
+function measured(font: Font, text: string): number {
+  const context = meter();
+  setCanvasFont(context, font);
+  return context.measureText(text).width;
+}
+
+function advancesOf(font: Font, pieces: readonly string[]): (number | undefined)[] {
+  let before = 0;
+  let shown = "";
+  return pieces.map((piece) => {
+    shown += piece;
+    const upTo = measured(font, shown);
+    const advance = upTo - before;
+    before = upTo;
+    return advance > 0 ? advance + font.letterSpacing * [...piece].length : undefined;
+  });
+}
+
+function spaceOf(font: Font): number {
+  const space = measured(font, "n n") - measured(font, "nn");
+  return space > 0 ? space : font.fontSize * LIVE_SPACE_EM;
+}
+
+function drawLiveOutline(context: CanvasRenderingContext2D, look: Look, text: string, x: number, y: number): void {
+  strokeWith(context, look);
+  const { color, width } = look.outline as TextOutline;
+  if (!OPAQUE_COLOR.test(color)) {
+    context.strokeText(text, x, y);
+    return;
+  }
+  // why: AppKit's text stroke ignores lineJoin and draws miters, so the round outline is the text filled around a circle.
+  context.fillStyle = color;
+  const steps = Math.min(32, Math.max(12, Math.ceil(width * FULL_TURN)));
+  for (let step = 0; step < steps; step++) {
+    const angle = (step / steps) * FULL_TURN;
+    context.fillText(text, x + Math.cos(angle) * width, y + Math.sin(angle) * width);
+  }
+}
+
 function LiveOutline(props: { look: Look; text: string }) {
   const pad = () => outlinePad(props.look);
   return (
@@ -245,8 +288,7 @@ function LiveOutline(props: { look: Look; text: string }) {
       style={{ position: "absolute", left: -pad(), right: -pad(), top: -pad(), bottom: -pad() }}
       draw={(context: CanvasRenderingContext2D) => {
         const { fontSize, lineHeight } = props.look.font;
-        strokeWith(context, props.look);
-        context.strokeText(props.text, pad(), pad() + (lineHeight || fontSize * DEFAULT_LINE_HEIGHT) / 2 + fontSize * LIVE_BASELINE_EM);
+        drawLiveOutline(context, props.look, props.text, pad(), pad() + (lineHeight || fontSize * DEFAULT_LINE_HEIGHT) / 2 + fontSize * LIVE_BASELINE_EM);
       }}
     />
   );
@@ -254,17 +296,20 @@ function LiveOutline(props: { look: Look; text: string }) {
 
 function LiveFlow(props: { look: Look; lines: { style: () => ViewStyle; words: { style: () => ViewStyle; pieces: Piece[] }[] }[] }) {
   const justify = (): ViewStyle["justifyContent"] => (props.look.font.align === "center" ? "center" : props.look.font.align === "right" ? "flex-end" : "flex-start");
-  const gap = () => props.look.font.fontSize * LIVE_SPACE_EM + props.look.font.letterSpacing;
+  const gap = () => spaceOf(props.look.font) + props.look.font.letterSpacing;
+  const lineHeight = () => props.look.font.lineHeight || props.look.font.fontSize * DEFAULT_LINE_HEIGHT;
   return (
     <View style={{ width: props.look.style.width }}>
       {props.lines.map((line) => (
-        <View style={{ flexDirection: "row", flexWrap: "wrap", justifyContent: justify(), columnGap: gap(), minHeight: props.look.font.lineHeight, ...line.style() }}>
+        <View style={{ flexDirection: "row", flexWrap: "wrap", justifyContent: justify(), columnGap: gap(), minHeight: lineHeight(), ...line.style() }}>
           {line.words.map((word) => (
             <View style={{ flexDirection: "row", ...word.style() }}>
               {word.pieces.map((piece) => (
-                <View style={piece.style()}>
+                <View style={{ width: piece.advance, height: lineHeight(), ...piece.style() }}>
                   <If when={props.look.outline !== null}>{() => <LiveOutline look={props.look} text={piece.text} />}</If>
-                  <Text style={{ ...runStyle(props.look), color: piece.color?.() ?? props.look.font.color }}>{piece.text}</Text>
+                  <View style={piece.advance === undefined ? {} : { width: piece.advance + props.look.font.fontSize }}>
+                    <Text style={{ ...runStyle(props.look), color: piece.color?.() ?? props.look.font.color }}>{piece.text}</Text>
+                  </View>
                 </View>
               ))}
             </View>
@@ -304,10 +349,14 @@ export function MotionText(props: MotionTextProps): JSX.Element {
         look={look()}
         lines={lines.map((line) => ({
           style: line.trim() === "" ? NO_STYLE : styleOf("line", next.line++, counts.line),
-          words: textUnits(line, "word").map((word) => ({
-            style: styleOf("word", next.word++, counts.word),
-            pieces: (split ? textUnits(word, "character") : [word]).map((piece) => ({ text: piece, style: split ? styleOf("character", next.character++, counts.character) : NO_STYLE })),
-          })),
+          words: textUnits(line, "word").map((word) => {
+            const parts = split ? textUnits(word, "character") : [word];
+            const advances = advancesOf(look().font, parts);
+            return {
+              style: styleOf("word", next.word++, counts.word),
+              pieces: parts.map((piece, index) => ({ text: piece, advance: advances[index], style: split ? styleOf("character", next.character++, counts.character) : NO_STYLE })),
+            };
+          }),
         }))}
       />
     );
@@ -399,7 +448,7 @@ function CueLine(props: { cue: Cue; mode: CueStyle; activeColor: string; look: L
             style: NO_STYLE,
             pieces: segments().flatMap((segment) => {
               const shown = text().slice(Math.max(segment.start, word.index), Math.min(segment.end, word.index + word[0].length));
-              return segment.start >= word.index + word[0].length || shown === "" ? [] : [{ text: shown, style: () => ({ transform: scaleOf(segment) }), color: () => colorOf(segment) }];
+              return segment.start >= word.index + word[0].length || shown === "" ? [] : [{ text: shown, advance: advancesOf(look().font, [shown])[0], style: () => ({ transform: scaleOf(segment) }), color: () => colorOf(segment) }];
             }),
           })),
         }))}
