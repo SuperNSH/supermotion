@@ -1,6 +1,7 @@
 pub mod blend;
 mod bounds;
 mod canvas;
+mod decode;
 mod error;
 mod fonts;
 mod gpu;

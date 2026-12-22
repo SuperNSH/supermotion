@@ -33,6 +33,7 @@ use skia_safe::{
 use crate::{
     RenderError, bounds,
     canvas::{self, SvgImage},
+    decode::decode_srgb,
     fonts::{FontRegistry, FontSet},
     gpu::{Gpu, NO_ADAPTER, Picture, RenderedFrame, picture_size},
     gpu_blend::{BATCH, Batch, Resolve},
@@ -1795,7 +1796,8 @@ impl Painter {
         self.skipped += 1;
     }
 
-    fn image_path(&self, key: &str) -> Result<PathBuf, String> {
+    /// The file an image key names, or why it names none.
+    pub fn image_path(&self, key: &str) -> Result<PathBuf, String> {
         let path = Path::new(key);
         if path.is_absolute() {
             return Ok(path.to_path_buf());
@@ -1864,7 +1866,7 @@ impl Painter {
         if bytes.starts_with(&[0x1f, 0x8b]) || nsh_core::svg::sniff(&bytes) {
             return canvas::svg_image(&bytes).map(|svg| Asset::Svg(Arc::new(svg)));
         }
-        Image::from_encoded(Data::new_copy(&bytes))
+        decode_srgb(&bytes)
             .and_then(|image| {
                 image.make_raster_image(
                     None::<&mut skia_safe::gpu::DirectContext>,

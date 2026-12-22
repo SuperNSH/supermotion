@@ -2909,6 +2909,7 @@ version = "0.1.0"
 dependencies = [
  "block2",
  "jpeg-encoder",
+ "log",
  "objc2",
  "objc2-av-foundation",
  "objc2-avf-audio",
@@ -5797,6 +5798,7 @@ dependencies = [
  "gltf",
  "image",
  "image-webp",
+ "moxcms",
  "png",
  "pollster",
  "rustc-hash 2.1.4",
