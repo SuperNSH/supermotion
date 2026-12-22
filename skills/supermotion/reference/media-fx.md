@@ -155,11 +155,36 @@ Runs custom Skia SkSL (`vec4 main(vec2 fragCoord)`) with arbitrary named `unifor
 
 | Export | Signature | Notes |
 |---|---|---|
-| `Lottie` | `<Lottie src? \| data? playbackRate? = 1 loop? = false direction?: "forward"\|"reverse"\|"alternate" from? to? segment? resizeMode? = "contain" colors? style? />` | Plays Bodymovin JSON on the composition clock (`data` works in live preview; `src` loads via renderer and supports embedded image data URIs). `colors` maps `"#rrggbb"` fills/strokes to replacement CSS colors. |
-| `useLottieInfo` | `(src: string) => () => LottieInfo \| null` | Returns `{ width, height, fps, frames, duration, markers }` from a file. |
+| `Lottie` | `<Lottie src? \| data? animation? theme? slots? text? playbackRate? = 1 loop? = false direction?: "forward"\|"reverse"\|"alternate" marker? from? to? segment? resizeMode? = "contain" colors? style? />` | Plays Bodymovin JSON (`src` or `data`) or a `.lottie` archive (`src`) on the composition clock. Images and fonts the file names are read beside it or from the archive. |
+| `useLottieInfo` | `(src: string, animation?: string) => () => LottieInfo \| null` | Returns `{ width, height, fps, frames, duration, markers, animations, themes }` from a file. `animations` and `themes` list the ids in a `.lottie` archive and are empty for JSON. |
 | `getLottieInfo` | `(data: LottieData) => LottieInfo` | Reads header/markers synchronously from imported JSON. |
 
-Supports shape layers, paths, trim paths, repeaters, gradients, parenting, precomps, images, plain text, masks, track mattes, and layer blend modes (Normal to Luminosity, and Add; a blend mode set on a shape group or a fill inside a layer is ignored). Refuses expressions, 3D layers, AE effects/layer styles, and `.lottie` archives (unzip to JSON first).
+| Prop | Notes |
+|---|---|
+| `animation` | Id of an animation in a `.lottie` archive. Without it, the one the manifest names as initial plays, or the first. |
+| `theme` | Id of a theme in the archive. Without it, the animation's initial theme applies; `null` turns themes off. |
+| `slots` | Values for the slots of the file, by slot id: a number, `"#rrggbb"`, a vector, gradient stops `[{ offset, color }]`, a text string or `{ text, fontSize, fillColor, ... }`, an image path or `data:` URI, or a raw Lottie property `{ a, k }`. A slot prop wins over the theme. |
+| `text` | New text by text layer name: `text={{ Title: "Hello" }}`. |
+| `colors` | Maps `"#rrggbb"` fills and strokes to CSS colours. |
+| `marker` | Plays the part a marker covers; one without a duration runs to the next marker. Give `marker`, `segment`, or `from`/`to`, only one of them. |
+| `loop` | `true` loops for ever, a whole number plays that many times and holds the end. |
+
+```tsx
+<Lottie src="badge.lottie" animation="intro" theme="dark" slots={{ accent: "#ff4a00" }} text={{ Title: name }} marker="in" loop={2} />
+```
+
+An unknown animation, theme, slot, text layer or marker name fails the render and the error lists the names the file has.
+
+**Drawn, on the CPU and the GPU painter:**
+
+- Shapes: every shape, stroke and gradient kind with highlights and dashes, round stars, and trim, repeat, merge, offset, round corners, pucker/bloat and zig zag.
+- Layers: shape, solid, image, precomposition, null, text and camera layers, 3D layers, time remapping, every blend mode, alpha and luma mattes with their inverted forms, and every mask mode with feather and expansion.
+- Text: animators with range, wiggly and expression selectors, text on a path, strokes, boxes. A font comes from the file (`chars` or an embedded font), then from the fonts of the composition; a family that is missing prints a warning and the closest font is used.
+- Effects: Tint, Fill, Stroke, Tritone, Levels, Drop Shadow, Gaussian Blur, Set Matte, Transform and expression controls.
+- Layer styles: Stroke, Drop Shadow, Inner Shadow, Outer Glow, Inner Glow and Color Overlay.
+- Expressions: `time`, `value`, `thisComp`, `thisLayer`, `comp()`, layers, effects, shapes, masks and markers, `loopIn`/`loopOut`, `wiggle`, `linear`/`ease`, `random`, vector and colour helpers. The scripts cannot reach the clock, files or the network, and stop with an error past a step limit. `wiggle` and `random` give the same values in every render, but not the values After Effects gives.
+
+**Refused with an error that names the layer:** the Twist modifier, other effects (Mesh Warp, Turbulent Displace, ...), the Bevel, Satin and Gradient Overlay styles, glow noise, lights over 3D layers, adjustment and video layers, small capitals, scripts that need shaping such as Arabic, colour emoji, images over `http(s)`, LSS themes, encrypted archives, and a file over 32 MiB (64 MiB for one packed file, 256 MiB for an archive unpacked). State machines in an archive are ignored, and an audio layer is silent: play its sound with `<Audio>`. 3D layers that cross are drawn in order of depth and are not cut where they meet.
 
 ## 7. Glossy 3D Jelly, Liquid Morph, Glass HUD & Blur Reveal
 

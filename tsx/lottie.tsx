@@ -14,7 +14,18 @@ export type LottieInfo = {
   frames: number;
   duration: number;
   markers: LottieMarker[];
+  animations: string[];
+  themes: string[];
 };
+
+export type LottieGradientStop = { offset: number; color: string | readonly number[] };
+
+export type LottieSlotValue =
+  | number
+  | string
+  | readonly number[]
+  | readonly LottieGradientStop[]
+  | Readonly<Record<string, unknown>>;
 
 export type LottieDirection = "forward" | "reverse" | "alternate";
 
@@ -23,12 +34,17 @@ export type LottieResizeMode = "contain" | "cover" | "fill" | "none";
 export type LottieProps = {
   src?: string;
   data?: LottieData;
+  animation?: string;
+  theme?: string | null;
+  slots?: Readonly<Record<string, LottieSlotValue>>;
+  text?: Readonly<Record<string, string>>;
   playbackRate?: number;
-  loop?: boolean;
+  loop?: boolean | number;
   direction?: LottieDirection;
   from?: number;
   to?: number;
   segment?: readonly [number, number];
+  marker?: string;
   style?: ViewStyle;
   resizeMode?: LottieResizeMode;
   colors?: Readonly<Record<string, string>>;
@@ -36,10 +52,11 @@ export type LottieProps = {
 
 type Options = {
   playbackRate: number;
-  loop: boolean;
+  loop: boolean | number;
   direction: LottieDirection;
   from: number | null;
   to: number | null;
+  marker: string | null;
   resizeMode: LottieResizeMode;
   colors: Record<string, string>;
 };
@@ -124,6 +141,8 @@ export function getLottieInfo(data: LottieData): LottieInfo {
     frames,
     duration: frames / fps,
     markers: markersOf(root.markers, inPoint),
+    animations: [],
+    themes: [],
   };
   INFO_CACHE.set(data, info);
   return info;
@@ -133,6 +152,10 @@ function optionsOf(props: LottieProps): Options {
   const playbackRate = props.playbackRate ?? 1;
   if (!Number.isFinite(playbackRate) || playbackRate <= 0) {
     throw new Error(`<Lottie>: playbackRate must be a positive number, got ${playbackRate}`);
+  }
+  const loop = props.loop ?? false;
+  if (typeof loop === "number" && (!Number.isInteger(loop) || loop < 1)) {
+    throw new Error(`<Lottie>: loop must be a boolean or a whole number from 1, got ${loop}`);
   }
   const direction = props.direction ?? "forward";
   if (!DIRECTIONS.includes(direction)) {
@@ -144,6 +167,10 @@ function optionsOf(props: LottieProps): Options {
   }
   if (props.segment !== undefined && (props.from !== undefined || props.to !== undefined)) {
     throw new Error("<Lottie>: give segment or from and to, not both");
+  }
+  const hasRange = props.segment !== undefined || props.from !== undefined || props.to !== undefined;
+  if (props.marker !== undefined && hasRange) {
+    throw new Error("<Lottie>: give marker, segment, or from and to, but only one of them");
   }
   const from = props.segment?.[0] ?? props.from ?? null;
   const to = props.segment?.[1] ?? props.to ?? null;
@@ -158,7 +185,18 @@ function optionsOf(props: LottieProps): Options {
     if (value.trim() === "") throw new Error(`<Lottie>: colors value for ${key} is empty`);
     colors[key.toLowerCase()] = value;
   }
-  return { playbackRate, loop: props.loop ?? false, direction, from, to, resizeMode, colors };
+  return { playbackRate, loop, direction, from, to, marker: props.marker ?? null, resizeMode, colors };
+}
+
+function payloadOf(props: LottieProps): Record<string, unknown> {
+  const source = props.src !== undefined ? { src: props.src } : { data: dataJson(props.data as LottieData) };
+  return {
+    ...source,
+    ...(props.animation === undefined ? {} : { animation: props.animation }),
+    ...(props.theme === undefined ? {} : { theme: props.theme }),
+    ...(props.slots === undefined ? {} : { slots: { ...props.slots } }),
+    ...(props.text === undefined ? {} : { text: { ...props.text } }),
+  };
 }
 
 function dataJson(data: LottieData): string {
@@ -173,12 +211,12 @@ function dataJson(data: LottieData): string {
   return json;
 }
 
-export function useLottieInfo(src: string): () => LottieInfo | null {
+export function useLottieInfo(src: string, animation?: string): () => LottieInfo | null {
   if (typeof src !== "string" || src.length === 0) {
     throw new Error(`useLottieInfo: src must be a non-empty string, not ${JSON.stringify(src)}`);
   }
   if (isLive() || isAudioPass()) return () => null;
-  const answer = useKit<LottieInfo | null>("lottie-info", { src }, null);
+  const answer = useKit<LottieInfo | null>("lottie-info", { src, ...(animation === undefined ? {} : { animation }) }, null);
   return () => answer();
 }
 
@@ -200,10 +238,6 @@ export function Lottie(props: LottieProps): JSX.Element {
   const width = typeof style.width === "number" ? style.width : config.width;
   const height = typeof style.height === "number" ? style.height : config.height;
   const size = `${Math.max(1, Math.round(width))}x${Math.max(1, Math.round(height))}`;
-  const payload =
-    props.src !== undefined
-      ? { src: props.src }
-      : { data: dataJson(props.data as LottieData) };
   const initialFrame = frame();
   const affine =
     !info.looped &&
@@ -215,7 +249,7 @@ export function Lottie(props: LottieProps): JSX.Element {
       : null;
   send("supermotion:lottie", {
     id: slotId,
-    payload,
+    payload: payloadOf(props),
     frame: initialFrame,
     fps: config.fps,
     playbackRate: options.playbackRate,
@@ -223,6 +257,7 @@ export function Lottie(props: LottieProps): JSX.Element {
     direction: options.direction,
     from: options.from,
     to: options.to,
+    marker: options.marker,
     resizeMode: options.resizeMode,
     colors: options.colors,
     affine,

@@ -28,7 +28,8 @@ pub use gpu_context::{NO_GANESH, QueueGuard, SharedGpuContext};
 pub use gpu_view::{GPU_VIEW_FRAME, GpuViewTextures, GpuViews};
 pub use images::{ImageStore, StillSvg};
 pub use lottie::{
-    LottieAnimation, LottieDirection, LottieInfo, LottieMarker, LottieOptions, LottieResizeMode, LottieScene,
+    LottieAnimation, LottieDirection, LottieInfo, LottieLoop, LottieMarker, LottieOptions, LottieOverrides,
+    LottieResizeMode, LottieScene, LottieSource, LottieTheme,
 };
 pub use nsh_scene::display::ParagraphLayout as SkiaTextLayout;
 pub use painter::{Painter, SkiaImageContext, SkiaImageSource, TextureSource};
