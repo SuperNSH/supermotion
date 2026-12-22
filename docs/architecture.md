@@ -309,7 +309,10 @@ speak JSON lines over stdin and stdout; the methods are listed in
   rendered; an older one gets `ERR_HOST_SUPERSEDED`. Two compositions stay warm. A saved source file rebuilds, sends a
   `sources` event, and a build error carries its file, line and column.
 - **Media** is read by seeking. A thumbnail or a sparse filmstrip starts ffmpeg at each moment; a dense filmstrip decodes
-  its range once. A waveform decodes the sound once into peaks of 128 samples and coarser levels above them, so another
+  its range once. HDR clips are tone mapped as in a render. Clips that AVFoundation decodes (see
+  [Video clips](#video-clips)) go through `Decoders` instead of ffmpeg; the first picture of such a clip also reads the
+  time of every frame. Sound is decoded by symphonia (`sound.rs`, also the mixer's reader), or by AVFoundation or ffmpeg
+  where symphonia cannot. A waveform decodes the sound once into peaks of 128 samples and coarser levels above them, so another
   zoom reads no sound.
 - **Files** go to `.supermotion/studio/`, named by a hash of the source's path, size and modification time and of the
   request. Frames may take 192 MiB and media 320 MiB; the least recently used go first, and an `evicted` event names them.
@@ -318,8 +321,9 @@ speak JSON lines over stdin and stdout; the methods are listed in
 - **The end.** Closed stdin, a signal, or on macOS and Linux a parent that is gone ends the host and the ffmpeg processes
   it started.
 
-Without ffmpeg, frames, checks, captions, imports, image thumbnails and WAV waveforms still work. The rest answers
-`ERR_HOST_NO_FFMPEG`. NSH passes a child only the variables the app's `nsh.json` names, so the preview grants
+Without ffmpeg, frames, checks, captions, imports, image thumbnails, and the length and waveform of WAV, MP3, M4A, FLAC and
+Ogg Vorbis files still work, as do waveforms of MP4 and MOV clips with AAC sound. On macOS, H.264, HEVC and ProRes clips are
+also probed and shown. The rest answers `ERR_HOST_NO_FFMPEG`. NSH passes a child only the variables the app's `nsh.json` names, so the preview grants
 `FFMPEG` and `FFPROBE` in `capabilities.process.env`.
 
 The client starts the host on the first request, shares one request between callers that ask for the same thing, and keeps
@@ -365,7 +369,7 @@ is read from its source path, and any other path from the app's directory. The r
 | `crates/nsh-scene` | Retained tree, display list, animation evaluation, stable frame hash | `nsh-core`, `blake3` |
 | `crates/nsh-render` | `SkiaTextEngine` (measurement/layout), `Painter` (CPU raster, tight layer bounds, static-prefix pixel snapshot cache, `ImageStore`) and `Gpu` (shader programs, wgpu per-submission waits) | `nsh-core`, `nsh-scene`, `nsh-gpu`, `skia-safe`, `wgpu`, `pollster`, `blake3` |
 | `crates/supermotion-3d` | CPU PBR rasterizer and, behind `gpu`, a wgpu renderer (MSAA, ACES), both with PCF shadow maps per light (2048² for a directional light, 1024² for a spot light and for each of a point light's six faces, or `shadowMapSize`) plus contact shadows and planar reflections, whose texture Ganesh draws directly; glTF loader (PNG/JPEG/WebP textures, sampler wrap/filter, `alphaMode`, animation clips and skins posed by `ModelAsset::evaluate`), extruded `skrifa` multiline & custom-font `Text3D` | `glam`, `gltf`, `image`, `image-webp`, `base64`, `blake3`, `rustc-hash`, `skrifa`, `serde_json`; `wgpu`, `pollster`, `bytemuck` (`gpu`) |
-| `crates/nsh-media` | PNG/JPEG/WebP stills, ffmpeg encoder subprocess, native encoders (AVFoundation with `aarch64` NEON BGRA fill in `apple.rs`, Media Foundation on Windows, `gst-launch-1.0` on Linux), audio mixer (`mix.rs`), filters (`biquad.rs`), loudness meter (`loudness.rs`) and master limiter (`master.rs`), clip decoding (`decode.rs`, `apple/video.rs`) with YUV conversion (`planes.rs`) and tone mapping (`tone.rs`), SIMD NEON/AVX2 NV12 conversion (`yuv.rs`), ordered writer, ffprobe | `png`, `jpeg-encoder`, `serde_json`, `symphonia`; on macOS the `objc2` family and `block2`; on Windows the `windows` crate |
+| `crates/nsh-media` | PNG/JPEG/WebP stills, ffmpeg encoder subprocess, native encoders (AVFoundation with `aarch64` NEON BGRA fill in `apple.rs`, Media Foundation on Windows, `gst-launch-1.0` on Linux), audio mixer (`mix.rs`), sound files (`sound.rs`), filters (`biquad.rs`), loudness meter (`loudness.rs`) and master limiter (`master.rs`), clip decoding (`decode.rs`, `apple/video.rs`) with YUV conversion (`planes.rs`) and tone mapping (`tone.rs`), SIMD NEON/AVX2 NV12 conversion (`yuv.rs`), ordered writer, ffprobe | `png`, `jpeg-encoder`, `serde_json`, `symphonia`; on macOS the `objc2` family and `block2`; on Windows the `windows` crate |
 | `crates/supermotion` | TSX bundling (`<Layer>` and authoring modules), frame driver, render pipeline (`--timings`, `--cache`, `--encoder null`), segmented encode, 3D scene/font loader & kit (`PNG`/`JPEG`/`WebP` `material.map`, multiline/custom-font `Text3D`), `review` (`check`, `strip --onion`, `diff`, `bench`), native preview audio (`AudioPlayer` & `PreviewAudioPlayer`), `fonts`/`cache` CLI (`--json`), 12-tool stdio `mcp`, checkpointed `exact` studio, CLI | all of the above, `nsh-engine`, `clap` |
 
 Release binaries build with thin LTO (`lto = "thin"`, `codegen-units = 1`, `strip = "symbols"` in `Cargo.toml`).

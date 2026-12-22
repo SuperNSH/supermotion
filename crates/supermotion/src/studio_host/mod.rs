@@ -6,6 +6,7 @@ mod media;
 mod peaks;
 mod project;
 mod protocol;
+mod reel;
 
 use std::{
     fs,

@@ -148,7 +148,7 @@ impl PcmReader {
 }
 
 #[allow(deprecated, reason = "local files load synchronously")]
-fn shape(track: &AVAssetTrack) -> Option<(f64, u32)> {
+pub(crate) fn shape(track: &AVAssetTrack) -> Option<(f64, u32)> {
     // SAFETY: a read of the track's format descriptions, which are CMFormatDescription objects.
     let formats = unsafe { track.formatDescriptions() };
     let format = formats.firstObject()?;

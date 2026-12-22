@@ -22,9 +22,9 @@ use crate::{
     BufferPool, FrameSize, MediaError,
     ffmpeg::{FfmpegProcess, ffmpeg_binary},
     picture::{Developer, Picture, View},
-    planes::{Colour, PlaneFormat, Planes, Siting, YuvMatrix},
+    planes::{Chroma, Colour, Converter, PlaneFormat, Planes, Siting, YuvMatrix},
     probe::{ffprobe_binary, ffprobe_error, number, number_f64, parse_fps, text},
-    tone::{DEFAULT_PEAK_NITS, Transfer},
+    tone::{DEFAULT_PEAK_NITS, ToneMapping, Transfer},
     util::stderr_tail,
 };
 
@@ -67,6 +67,32 @@ pub struct SourceInfo {
 }
 
 impl SourceInfo {
+    pub(crate) fn new(
+        video: VideoShape,
+        (pts, keys, last_duration): FrameTimes,
+        start_time: Seconds,
+        has_audio: bool,
+        native: bool,
+    ) -> Self {
+        Self {
+            codec: video.codec,
+            width: video.width,
+            height: video.height,
+            stream: video.stream,
+            pts,
+            keys,
+            last_duration,
+            start_time,
+            has_audio,
+            vp9_alpha: video.vp9_alpha,
+            untagged_hd: video.untagged_hd,
+            stretched_width: video.stretched_width,
+            pix_fmt: video.pix_fmt,
+            planes: video.planes,
+            native,
+        }
+    }
+
     pub fn is_hdr(&self) -> bool {
         self.planes.is_some_and(|planes| planes.colour.transfer != Transfer::Sdr)
     }
@@ -119,9 +145,26 @@ pub struct VideoShape {
 }
 
 impl VideoShape {
-    pub fn thumbnail_filter(&self, width: u32, height: u32) -> String {
-        let matrix = if self.untagged_hd { ":in_color_matrix=bt709:in_range=tv" } else { "" };
-        format!("scale={width}:{height}:flags=area{matrix},setsar=1")
+    pub fn scaled(&self, width: u32, height: u32) -> ScaledPictures {
+        let scale = format!("scale={width}:{height}:flags=area");
+        let Some(planes) = self.planes.filter(Planes::is_tone_mapped) else {
+            let matrix = if self.untagged_hd { ":in_color_matrix=bt709:in_range=tv" } else { "" };
+            let frame_len = FrameSize::new(width, height).rgba_len();
+            return ScaledPictures {
+                filter: format!("{scale}{matrix},setsar=1"),
+                pixel_format: "rgba".into(),
+                frame_len,
+                converter: None,
+            };
+        };
+        let format = PlaneFormat { chroma: Chroma::Yuv444, ..planes.format };
+        let small = Planes { format, width: width as usize, height: height as usize, ..planes };
+        ScaledPictures {
+            filter: format!("{scale},setsar=1"),
+            pixel_format: format.name(),
+            frame_len: small.frame_len(),
+            converter: Some(Converter::new(small, ToneMapping::Auto)),
+        }
     }
 
     pub fn decoder_arguments(&self) -> &'static [&'static str] {
@@ -130,8 +173,38 @@ impl VideoShape {
     }
 }
 
+#[derive(Debug)]
+pub struct ScaledPictures {
+    filter: String,
+    pixel_format: String,
+    frame_len: usize,
+    converter: Option<Converter>,
+}
+
+impl ScaledPictures {
+    pub fn filter(&self) -> &str {
+        &self.filter
+    }
+
+    pub fn pixel_format(&self) -> &str {
+        &self.pixel_format
+    }
+
+    pub fn frame_len(&self) -> usize {
+        self.frame_len
+    }
+
+    pub fn rgba(&self, frame: &[u8]) -> Vec<u8> {
+        let Some(converter) = &self.converter else { return frame.to_vec() };
+        let mut rgba = vec![0; converter.output_len(0)];
+        converter.convert(frame, 0, &mut rgba);
+        rgba
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct MediaShape {
+    pub native: bool,
     pub seconds: Option<f64>,
     pub start_time: Seconds,
     pub audio: Option<AudioShape>,
@@ -146,6 +219,10 @@ pub struct AudioShape {
 }
 
 pub fn probe_shape(path: &Path, killer: &DecoderKill) -> Result<MediaShape, MediaError> {
+    #[cfg(target_os = "macos")]
+    if reads_natively() {
+        return crate::apple::video::shape(path);
+    }
     probe_shape_in(path, killer, killer.generation())
 }
 
@@ -160,6 +237,7 @@ fn probe_shape_in(path: &Path, killer: &DecoderKill, generation: u64) -> Result<
         stream["codec_type"].as_str() == Some("video") && stream["disposition"]["attached_pic"].as_i64() != Some(1)
     });
     Ok(MediaShape {
+        native: false,
         seconds: number_f64(&value["format"], "duration").filter(|seconds| seconds.is_finite()),
         start_time: number_f64(&value["format"], "start_time").filter(|start| start.is_finite()).unwrap_or(0.0),
         audio: streams.iter().find(|stream| stream["codec_type"].as_str() == Some("audio")).map(|audio| AudioShape {
@@ -312,27 +390,11 @@ pub fn probe_source(path: &Path, killer: &DecoderKill) -> Result<SourceInfo, Med
     let shape = probe_shape_in(path, killer, generation)?;
     let video = shape.video.ok_or_else(|| MediaError::NoVideoStream { path: path.display().to_string() })?;
     let step = video.fps.map_or(0.0, |fps| 1.0 / fps);
-    let (times, keys, last_duration) = frame_times(path, video.stream, step, killer, generation)?;
-    Ok(SourceInfo {
-        codec: video.codec,
-        width: video.width,
-        height: video.height,
-        stream: video.stream,
-        pts: times,
-        keys,
-        last_duration,
-        start_time: shape.start_time,
-        has_audio: shape.audio.is_some(),
-        vp9_alpha: video.vp9_alpha,
-        untagged_hd: video.untagged_hd,
-        stretched_width: video.stretched_width,
-        pix_fmt: video.pix_fmt,
-        planes: video.planes,
-        native: false,
-    })
+    let frames = frame_times(path, video.stream, step, killer, generation)?;
+    Ok(SourceInfo::new(video, frames, shape.start_time, shape.audio.is_some(), false))
 }
 
-type FrameTimes = (Vec<f64>, Vec<usize>, Option<f64>);
+pub(crate) type FrameTimes = (Vec<f64>, Vec<usize>, Option<f64>);
 
 fn frame_times(
     path: &Path,

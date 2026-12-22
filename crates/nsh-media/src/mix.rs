@@ -1,37 +1,23 @@
 use std::{
     f64::consts::{FRAC_1_SQRT_2, PI},
-    ffi::OsStr,
-    fs::File,
-    io::ErrorKind,
     path::{Path, PathBuf},
 };
 
-use symphonia::{
-    core::{
-        audio::{AudioBufferRef, Channels, SampleBuffer, SignalSpec},
-        codecs::{CODEC_TYPE_AAC, CODEC_TYPE_NULL, CodecParameters, Decoder, DecoderOptions},
-        errors::Error as SymphoniaError,
-        formats::{FormatOptions, FormatReader},
-        io::MediaSourceStream,
-        meta::MetadataOptions,
-        probe::Hint,
-    },
-    default::{get_codecs, get_probe},
-};
+use symphonia::core::audio::Channels;
 
 #[cfg(test)]
 use crate::Duck;
-#[cfg(target_os = "macos")]
-use crate::apple::pcm::PcmReader;
 use crate::{
     AudioInput, LoopCurve, MediaError, USER_LOG_TARGET,
     biquad::{Coefficients, StereoBiquad},
     duck::{Ducker, ducker_for, voice_spans},
     loudness::{LoudnessMeasure, Meter, silent_mix},
     master::{Limiter, MASTER_RATE, declick},
-    mp4,
+    sound::{Packet, PacketDecoder, audio_failure},
     stretch::Stretch,
 };
+#[cfg(target_os = "macos")]
+use crate::{apple::pcm::PcmReader, sound::apple_instead};
 
 pub(crate) const MIX_RATE: u32 = MASTER_RATE;
 
@@ -44,10 +30,6 @@ const KERNEL_HALF_WIDTH: f64 = 32.0;
 const PASSBAND: f64 = 0.95;
 
 const KAISER_BETA: f64 = 9.0;
-
-const AAC_PRIMING_FRAMES: u64 = 1024;
-
-const MAX_SILENCE_FRAMES: u64 = 1 << 16;
 
 const COMPACT_AT: usize = 4096;
 
@@ -422,23 +404,11 @@ enum Source {
 }
 
 impl Source {
-    #[cfg(not(target_os = "macos"))]
-    fn open(path: &Path, stream: usize) -> Result<Self, MediaError> {
-        FileSource::open(path, stream).map(|source| Self::Symphonia(Box::new(source)))
-    }
-
-    #[cfg(target_os = "macos")]
     fn open(path: &Path, stream: usize) -> Result<Self, MediaError> {
         let source = FileSource::open(path, stream);
-        // why: symphonia plays only the low half band of an HE-AAC file, at half the rate AVFoundation reports.
-        let half_band = |apple: &PcmReader| match &source {
-            Ok(source) => source.aac && apple.rate > f64::from(source.rate),
-            Err(_) => true,
-        };
-        let wants_apple = source.as_ref().map_or(path.is_file(), |source| source.aac);
-        if wants_apple
-            && let Ok(apple) = PcmReader::open(path, stream)
-            && half_band(&apple)
+        #[cfg(target_os = "macos")]
+        if let Some(apple) =
+            apple_instead(path, stream, source.as_ref().ok().map(|source| (source.packets.aac, source.rate)))
         {
             return Ok(Self::Apple(Box::new(apple)));
         }
@@ -455,7 +425,7 @@ impl Source {
 
     fn is_mono(&self) -> bool {
         match self {
-            Self::Symphonia(source) => source.format.is_some_and(|(_, channels)| channels.count() == 1),
+            Self::Symphonia(source) => source.packets.format.is_some_and(|(_, channels)| channels.count() == 1),
             #[cfg(target_os = "macos")]
             Self::Apple(source) => source.mono,
         }
@@ -463,7 +433,7 @@ impl Source {
 
     fn seconds(&self) -> Option<f64> {
         match self {
-            Self::Symphonia(source) => source.seconds,
+            Self::Symphonia(source) => source.packets.seconds(),
             #[cfg(target_os = "macos")]
             Self::Apple(source) => source.seconds,
         }
@@ -471,12 +441,8 @@ impl Source {
 }
 
 struct FileSource {
-    path: PathBuf,
-    reader: Box<dyn FormatReader>,
-    decoder: Box<dyn Decoder>,
-    track_id: u32,
+    packets: PacketDecoder,
     mix: Vec<(f32, f32)>,
-    buffer: Option<SampleBuffer<f32>>,
     window: Vec<[f32; 2]>,
     head: usize,
     window_start: u64,
@@ -484,54 +450,14 @@ struct FileSource {
     ended: bool,
     kernel: Option<Kernel>,
     rate: u32,
-    format: Option<(u32, Channels)>,
     keep_from: u64,
-    skip: u64,
-    seconds: Option<f64>,
-    #[cfg(target_os = "macos")]
-    aac: bool,
 }
 
 impl FileSource {
     fn open(path: &Path, stream: usize) -> Result<Self, MediaError> {
-        let file = File::open(path).map_err(|error| MediaError::io(format!("open audio {}", path.display()), error))?;
-        let mut hint = Hint::new();
-        if let Some(extension) = path.extension().and_then(OsStr::to_str) {
-            hint.with_extension(extension);
-        }
-        // why: symphonia's MP3 and Vorbis decoders apply the demuxer's gapless packet trims themselves.
-        let options = FormatOptions { enable_gapless: true, ..Default::default() };
-        let probed = get_probe()
-            .format(
-                &hint,
-                MediaSourceStream::new(Box::new(file), Default::default()),
-                &options,
-                &MetadataOptions::default(),
-            )
-            .map_err(|error| audio_failure(path, &error.to_string()))?;
-        let reader = probed.format;
-        let (track_id, params) = {
-            let track =
-                reader.tracks().iter().filter(|track| is_audio_track(&track.codec_params)).nth(stream).ok_or_else(
-                    || match stream {
-                        0 => audio_failure(path, "the file has no audio track"),
-                        _ => audio_failure(path, &format!("the file has no audio stream {stream}")),
-                    },
-                )?;
-            (track.id, track.codec_params.clone())
-        };
-        let ordinal = stream;
-        let seconds = params.n_frames.zip(params.sample_rate).map(|(frames, rate)| frames as f64 / f64::from(rate));
-        let decoder = get_codecs().make(&params, &DecoderOptions::default()).map_err(|error| {
-            audio_failure(path, &format!("no decoder for this codec ({error}); use --encoder ffmpeg"))
-        })?;
         let mut source = Self {
-            path: path.to_path_buf(),
-            reader,
-            decoder,
-            track_id,
+            packets: PacketDecoder::open(path, stream)?,
             mix: Vec::new(),
-            buffer: None,
             window: Vec::new(),
             head: 0,
             window_start: 0,
@@ -539,29 +465,19 @@ impl FileSource {
             ended: false,
             kernel: None,
             rate: 0,
-            format: None,
             keep_from: 0,
-            skip: 0,
-            seconds,
-            #[cfg(target_os = "macos")]
-            aac: params.codec == CODEC_TYPE_AAC,
         };
         // why: a container does not always state the rate and layout; the first decoded buffer does.
-        while source.format.is_none() && !source.ended {
-            source.decode_packet()?;
+        source.decode_packet()?;
+        if let Some((rate, _)) = source.packets.format {
+            source.rate = rate;
+            source.kernel = (rate != MIX_RATE).then(|| Kernel::new(rate));
         }
-        let lead = lead_in_frames(path, params.codec == CODEC_TYPE_AAC, source.rate, ordinal);
-        let dropped = usize::try_from(lead).unwrap_or(usize::MAX).min(source.window.len());
-        source.window.drain(..dropped);
-        source.skip = lead - dropped as u64;
-        source.decoded = source.window.len() as u64;
-        source.window_start = 0;
-        source.head = 0;
         Ok(source)
     }
 
     fn frame(&mut self, index: u64) -> Result<Option<[f32; 2]>, MediaError> {
-        if self.format.is_none() {
+        if self.packets.format.is_none() {
             return Ok(None);
         }
         let Some(kernel) = self.kernel.as_ref() else {
@@ -631,119 +547,32 @@ impl FileSource {
     }
 
     fn decode_packet(&mut self) -> Result<(), MediaError> {
-        let packet = match self.reader.next_packet() {
-            Ok(packet) => packet,
-            Err(SymphoniaError::IoError(error)) if error.kind() == ErrorKind::UnexpectedEof => {
-                self.ended = true;
-                return Ok(());
-            }
-            Err(error) => return Err(audio_error(&self.path, error)),
-        };
-        if packet.track_id() != self.track_id {
-            return Ok(());
+        let packet = self.packets.next()?;
+        if self.mix.is_empty()
+            && let Some((_, channels)) = self.packets.format
+        {
+            self.mix = downmix_weights(channels)
+                .ok_or_else(|| audio_failure(self.packets.path(), "the channel layout cannot be mixed to stereo"))?;
         }
-        match self.decoder.decode(&packet) {
-            Ok(decoded) => {
-                let spec = (decoded.spec().rate, decoded.spec().channels);
-                match self.format {
-                    None => {
-                        let mix = downmix_weights(spec.1)
-                            .ok_or_else(|| audio_failure(&self.path, "the channel layout cannot be mixed to stereo"))?;
-                        self.mix = mix;
-                        self.rate = spec.0;
-                        self.kernel = (spec.0 != MIX_RATE).then(|| Kernel::new(spec.0));
-                        self.format = Some(spec);
+        match packet {
+            Packet::End => self.ended = true,
+            Packet::Silence(frames) => self.window.resize(self.window.len() + frames as usize, [0.0; 2]),
+            Packet::Samples(range) => {
+                let frames = self.packets.samples(range).chunks_exact(self.mix.len());
+                self.window.extend(frames.map(|frame| {
+                    let (mut left, mut right) = (0.0f32, 0.0f32);
+                    for (sample, (weight_left, weight_right)) in frame.iter().zip(&self.mix) {
+                        left += sample * weight_left;
+                        right += sample * weight_right;
                     }
-                    Some(known) if known != spec => {
-                        return Err(audio_failure(
-                            &self.path,
-                            "the sample rate or channel layout changes in the middle of the file",
-                        ));
-                    }
-                    Some(_) => {}
-                }
-                self.decoded += push_frames(&mut self.buffer, &mut self.window, &self.mix, &mut self.skip, decoded);
+                    [left, right]
+                }));
             }
-            Err(SymphoniaError::DecodeError(_)) => {
-                if self.format.is_some() {
-                    self.decoded += push_silence(&mut self.window, &mut self.skip, packet.dur());
-                }
-            }
-            Err(SymphoniaError::ResetRequired) => {
-                self.decoder.reset();
-                if self.format.is_some() {
-                    self.decoded += push_silence(&mut self.window, &mut self.skip, packet.dur());
-                }
-            }
-            Err(error) => return Err(audio_error(&self.path, error)),
         }
+        self.decoded = self.window_start + (self.window.len() - self.head) as u64;
         self.forget_before(self.keep_from);
         Ok(())
     }
-}
-
-fn is_audio_track(params: &CodecParameters) -> bool {
-    params.codec != CODEC_TYPE_NULL && (params.sample_rate.is_some() || params.channels.is_some())
-}
-
-fn lead_in_frames(path: &Path, is_aac: bool, rate: u32, ordinal: usize) -> u64 {
-    if !mp4::is_mp4(path) {
-        return 0;
-    }
-    let default = if is_aac { AAC_PRIMING_FRAMES } else { 0 };
-    match mp4::audio_edit(path, ordinal) {
-        Some(mp4::AudioEdit { media_time: Some(media_time), timescale }) if timescale > 0 => {
-            (u128::from(media_time) * u128::from(rate) / u128::from(timescale)) as u64
-        }
-        _ => default,
-    }
-}
-
-fn push_frames(
-    buffer: &mut Option<SampleBuffer<f32>>,
-    window: &mut Vec<[f32; 2]>,
-    mix: &[(f32, f32)],
-    skip: &mut u64,
-    decoded: AudioBufferRef<'_>,
-) -> u64 {
-    let spec = SignalSpec::new(decoded.spec().rate, decoded.spec().channels);
-    let channels = spec.channels.count();
-    let frames = decoded.frames();
-    let capacity = decoded.capacity();
-    let buffer = match buffer {
-        Some(existing) if existing.capacity() >= capacity * channels => existing,
-        slot => slot.insert(SampleBuffer::new(capacity as u64, spec)),
-    };
-    buffer.copy_interleaved_ref(decoded);
-    let samples = buffer.samples();
-    let mut kept = 0;
-    for frame in 0..frames {
-        if *skip > 0 {
-            *skip -= 1;
-            continue;
-        }
-        let (mut left, mut right) = (0.0f32, 0.0f32);
-        for (sample, (weight_left, weight_right)) in samples[frame * channels..(frame + 1) * channels].iter().zip(mix) {
-            left += sample * weight_left;
-            right += sample * weight_right;
-        }
-        window.push([left, right]);
-        kept += 1;
-    }
-    kept
-}
-
-fn push_silence(window: &mut Vec<[f32; 2]>, skip: &mut u64, frames: u64) -> u64 {
-    let mut kept = 0;
-    for _ in 0..frames.min(MAX_SILENCE_FRAMES) {
-        if *skip > 0 {
-            *skip -= 1;
-            continue;
-        }
-        window.push([0.0; 2]);
-        kept += 1;
-    }
-    kept
 }
 
 fn downmix_weights(channels: Channels) -> Option<Vec<(f32, f32)>> {
@@ -833,17 +662,6 @@ fn bessel_i0(x: f64) -> f64 {
         }
     }
     sum
-}
-
-fn audio_error(path: &Path, error: SymphoniaError) -> MediaError {
-    match error {
-        SymphoniaError::IoError(error) => MediaError::io(format!("read audio {}", path.display()), error),
-        other => audio_failure(path, &other.to_string()),
-    }
-}
-
-fn audio_failure(path: &Path, message: &str) -> MediaError {
-    MediaError::Audio { path: path.display().to_string(), message: message.to_string() }
 }
 
 #[cfg(test)]

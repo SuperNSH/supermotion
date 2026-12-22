@@ -55,7 +55,6 @@ impl PlaneFormat {
         Some(Self { chroma, depth, alpha })
     }
 
-    #[cfg(target_os = "macos")]
     pub(crate) fn name(self) -> String {
         let chroma = match self.chroma {
             Chroma::Yuv420 => "420",

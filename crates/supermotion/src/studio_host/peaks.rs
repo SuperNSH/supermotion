@@ -5,7 +5,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use nsh_media::{DecoderKill, probe_shape, read_ffmpeg};
+use nsh_media::{DecoderKill, SoundReader, probe_shape, read_ffmpeg};
 use serde_json::{Value, json};
 
 use super::{
@@ -205,21 +205,40 @@ impl Waveforms {
     }
 
     fn read(&self, file: &Identity) -> Result<Arc<Peaks>, HostError> {
-        let peaks = Arc::new(match WavSamples::open(&file.path) {
-            Ok(samples) => self.read_wav(file, samples)?,
+        let peaks = Arc::new(match self.read_directly(file) {
+            Ok(peaks) => peaks,
+            Err(error) if error.is_cancelled() => return Err(error),
             Err(_) => self.read_media(file)?,
         });
         (self.evicted)(self.disk.store(&disk_name(file), &peaks.to_bytes())?.evicted);
         Ok(peaks)
     }
 
-    fn read_wav(&self, file: &Identity, mut samples: WavSamples) -> Result<Peaks, HostError> {
-        let (channels, rate) = (samples.channels, samples.rate);
-        let total = samples.frames * channels as u64;
+    fn read_directly(&self, file: &Identity) -> Result<Peaks, HostError> {
+        if let Ok(mut wav) = WavSamples::open(&file.path) {
+            let (rate, channels, frames) = (wav.rate, wav.channels, wav.frames);
+            return self.read_samples(file, rate, channels, frames, |chunk| {
+                wav.read(chunk).map_err(|error| HostError::io(file.path.display(), error))
+            });
+        }
+        let mut sound = SoundReader::open(&file.path)?;
+        let (rate, channels) = (sound.rate(), sound.channels());
+        let frames = (sound.stated_seconds().unwrap_or(0.0) * f64::from(rate)) as u64;
+        self.read_samples(file, rate, channels, frames, |chunk| Ok(sound.read(chunk)?))
+    }
+
+    fn read_samples(
+        &self,
+        file: &Identity,
+        rate: u32,
+        channels: usize,
+        frames: u64,
+        mut read: impl FnMut(&mut Vec<f32>) -> Result<bool, HostError>,
+    ) -> Result<Peaks, HostError> {
         let mut cells = CellMaker::new(channels);
-        let mut pulse = Pulse::new(total);
+        let mut pulse = Pulse::new(frames * channels as u64);
         let mut chunk = Vec::new();
-        while samples.read(&mut chunk).map_err(|error| HostError::io(file.path.display(), error))? {
+        while read(&mut chunk)? {
             chunk.drain(..).for_each(|sample| cells.push(sample));
             self.pulse(file, &mut pulse, cells.samples)?;
         }

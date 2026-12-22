@@ -17,6 +17,7 @@ mod pcm;
 mod picture;
 mod planes;
 mod probe;
+mod sound;
 mod still;
 mod stretch;
 mod time;
@@ -30,8 +31,8 @@ mod yuv;
 #[cfg(target_os = "macos")]
 pub use apple::{AppleCancel, AppleEncoder, ApplePixelBuffer, ApplePixelPool};
 pub use decode::{
-    AudioShape, DecoderKill, Decoders, HARD_DECODER_CAP, MediaShape, SourceInfo, VideoShape, VideoSource, probe_shape,
-    probe_source, read_ffmpeg,
+    AudioShape, DecoderKill, Decoders, HARD_DECODER_CAP, MediaShape, ScaledPictures, SourceInfo, VideoShape,
+    VideoSource, probe_shape, probe_source, read_ffmpeg,
 };
 pub use duck::{ActiveClip, Duck, LoopCurve, active_clips, source_seconds};
 pub use encoder::{Backend, Encoder, EncoderCancel, check_backend};
@@ -47,6 +48,7 @@ pub use gstreamer::GStreamerEncoder;
 pub use pcm::{MAX_DECODE_SECONDS, Pcm, decode_mono};
 pub use picture::{Picture, View};
 pub use probe::{MediaInfo, ProbeInfo, ffprobe_binary, media_info, probe};
+pub use sound::SoundReader;
 pub use still::{
     ImageSequence, convert_still, crop, encode_jpeg, encode_png, flatten_over_black, write_jpeg, write_png,
 };

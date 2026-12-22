@@ -37,7 +37,7 @@ use objc2_foundation::{NSDictionary, NSNumber, NSString, NSURL};
 
 use super::{audio::seconds, dictionary, native_error, number};
 use crate::{
-    MediaError, MediaInfo, SourceInfo,
+    AudioShape, MediaError, MediaInfo, MediaShape, SourceInfo, VideoShape,
     decode::{ColourTags, stated_peak},
     planes::{Chroma, PlaneFormat, Planes},
 };
@@ -319,6 +319,19 @@ fn tracks(asset: &AVURLAsset, media_type: &AVMediaType) -> Vec<Retained<AVAssetT
     unsafe { asset.tracksWithMediaType(media_type) }.to_vec()
 }
 
+fn video_track(asset: &AVURLAsset) -> Result<Option<Retained<AVAssetTrack>>, MediaError> {
+    Ok(tracks(asset, constant!(AVMediaTypeVideo)).into_iter().next())
+}
+
+fn stream_of(track: &AVAssetTrack) -> u64 {
+    // SAFETY: a read of the track's id.
+    u64::try_from(unsafe { track.trackID() } - 1).unwrap_or(0)
+}
+
+fn unreadable(path: &Path) -> MediaError {
+    MediaError::Native { message: format!("AVFoundation cannot read {}; install ffmpeg to read it", path.display()) }
+}
+
 fn track_reader(
     asset: &AVURLAsset,
     track: &AVAssetTrack,
@@ -347,7 +360,7 @@ impl Clip {
     #[allow(deprecated, reason = "local files load synchronously")]
     fn open(path: &Path) -> Result<Self, MediaError> {
         let asset = open_asset(path)?;
-        let Some(track) = tracks(&asset, constant!(AVMediaTypeVideo)).into_iter().next() else {
+        let Some(track) = video_track(&asset)? else {
             let has_audio = !tracks(&asset, constant!(AVMediaTypeAudio)).is_empty();
             return Err(if has_audio {
                 MediaError::NoVideoStream { path: path.display().to_string() }
@@ -648,16 +661,48 @@ fn failure(reader: &AVAssetReader, path: &Path) -> MediaError {
     }
 }
 
-#[allow(deprecated, reason = "local files load synchronously")]
 pub(crate) fn probe(path: &Path) -> Result<SourceInfo, MediaError> {
     let clip = Clip::open(path)?;
+    let video = video_shape(&clip.track, &clip.format, path)?;
     let samples = clip.times(path)?;
-    let format = &clip.format;
+    let keys = samples.iter().enumerate().filter(|(_, sample)| sample.key).map(|(index, _)| index).collect();
+    let last_duration = samples.last().and_then(|sample| sample.duration);
+    let times = samples.iter().map(|sample| sample.time).collect();
+    let has_audio = !tracks(&clip.asset, constant!(AVMediaTypeAudio)).is_empty();
+    Ok(SourceInfo::new(video, (times, keys, last_duration), 0.0, has_audio, true))
+}
+
+pub(crate) fn shape(path: &Path) -> Result<MediaShape, MediaError> {
+    let asset = open_asset(path)?;
+    let video = video_track(&asset)?.map(|track| video_shape(&track, &Format::of(&track, path)?, path)).transpose()?;
+    let audio = tracks(&asset, constant!(AVMediaTypeAudio)).into_iter().next();
+    if video.is_none() && audio.is_none() {
+        return Err(unreadable(path));
+    }
+    // SAFETY: a read of the asset's duration.
+    let length = microseconds(unsafe { asset.duration() });
+    let audio = audio.map(|track| {
+        let (rate, channels) = super::pcm::shape(&track).unwrap_or_default();
+        AudioShape { stream: stream_of(&track), channels, sample_rate: rate as u32 }
+    });
+    Ok(MediaShape {
+        native: true,
+        seconds: Some(length).filter(|length| length.is_finite()),
+        start_time: 0.0,
+        audio,
+        video,
+    })
+}
+
+fn video_shape(track: &AVAssetTrack, format: &Format, path: &Path) -> Result<VideoShape, MediaError> {
     let sar = format.aspect();
     let stretched_width = (!format.turn.swap && (sar - 1.0).abs() > 1e-9)
         .then(|| (f64::from(format.width) * sar).round() as u32)
         .filter(|width| *width > 0 && *width != format.width);
     let (width, height) = if format.turn.swap { (format.height, format.width) } else { (format.width, format.height) };
+    if width == 0 || height == 0 {
+        return Err(unreadable(path));
+    }
     let [transfer, matrix, primaries, siting] = format.tags();
     let untagged_hd = matrix.is_none() && height >= 720;
     let colour = ColourTags {
@@ -673,22 +718,19 @@ pub(crate) fn probe(path: &Path) -> Result<SourceInfo, MediaError> {
     .ok_or_else(|| MediaError::Native {
         message: format!("{} has a colour matrix that is not read without ffmpeg", path.display()),
     })?;
-    // SAFETY: a read of the track's id.
-    let id = unsafe { clip.track.trackID() };
-    Ok(SourceInfo {
+    // SAFETY: a read of the track's frame rate.
+    let fps = standard_rate(f64::from(unsafe { track.nominalFrameRate() }));
+    Ok(VideoShape {
         codec: format.codec.to_owned(),
         width: stretched_width.unwrap_or(width),
         height,
-        stream: u64::try_from(id - 1).unwrap_or(0),
-        keys: samples.iter().enumerate().filter(|(_, sample)| sample.key).map(|(index, _)| index).collect(),
-        last_duration: samples.last().and_then(|sample| sample.duration),
-        pts: samples.iter().map(|sample| sample.time).collect(),
-        start_time: 0.0,
-        has_audio: !tracks(&clip.asset, constant!(AVMediaTypeAudio)).is_empty(),
+        stream: stream_of(track),
+        fps: Some(fps).filter(|fps| *fps > 0.0),
+        has_alpha: format.planes.alpha,
+        pix_fmt: format.planes.name(),
         vp9_alpha: false,
         untagged_hd,
         stretched_width,
-        pix_fmt: format.planes.name(),
         planes: Some(Planes {
             format: format.planes,
             colour,
@@ -696,21 +738,18 @@ pub(crate) fn probe(path: &Path) -> Result<SourceInfo, MediaError> {
             width: width as usize,
             height: height as usize,
         }),
-        native: true,
     })
 }
 
 #[allow(deprecated, reason = "local files load synchronously")]
 pub(crate) fn describe(path: &Path) -> Result<MediaInfo, MediaError> {
     let asset = open_asset(path)?;
-    let video = tracks(&asset, constant!(AVMediaTypeVideo)).into_iter().next();
+    let video = video_track(&asset)?;
     let audio = !tracks(&asset, constant!(AVMediaTypeAudio)).is_empty();
     // SAFETY: a read of the asset's duration.
     let duration = seconds(unsafe { asset.duration() });
     if video.is_none() && !audio {
-        return Err(MediaError::Native {
-            message: format!("AVFoundation cannot read {}; install ffmpeg to read it", path.display()),
-        });
+        return Err(unreadable(path));
     }
     let size = video.as_ref().map(|track| {
         // SAFETY: reads of the track's size and frame rate.
