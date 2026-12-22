@@ -71,7 +71,7 @@ Beside `layers` and `markers`: `guides: { x: number[], y: number[] }` (compositi
 
 | method | params | result |
 |---|---|---|
-| `hello` | | `{ version, ffmpeg: boolean }` |
+| `hello` | | `{ version, ffmpeg: boolean, root }` (`root` is the project's absolute path) |
 | `listMedia` | | `{ files: [{ path, kind: "image" \| "video" \| "audio" \| "captions" \| "font", bytes, modified }] }` |
 | `probe` | `{ path }` | `{ kind, width?, height?, seconds?, fps?, hasAudio?, hasAlpha? }` |
 | `thumbnail` | `{ path, size }` | `{ image }` |
@@ -79,10 +79,25 @@ Beside `layers` and `markers`: `guides: { x: number[], y: number[] }` (compositi
 | `waveform` | `{ path, from, to, buckets }` | `{ peaks: number[] }` (0..1) |
 | `importFile` | `{ name, source }` (an absolute path the user picked) | `{ path }` in `assets/`, a free name |
 | `frame` | `{ composition, frame, scale, document, props }` | `{ image, width, height }`: the renderer's own pixels, the unsaved document included |
-| `check` | `{ composition, document, props }` | `{ findings: [{ code, severity, message, frame, box?, fix? }] }` |
+| `check` | `{ composition, document, props, every? }` | `{ findings: [{ code, severity, message, frame, end?, node?, box?, fix? }] }` |
 | `captions` | `{ path, fps }` | `{ cues }` from SRT, VTT, Whisper or ElevenLabs JSON |
 
-`image` is a project-relative file path. Export runs `supermotion render --json` itself, whose progress lines drive the bar.
+`image` is a project-relative file path. Export runs `supermotion render --json --stop-with-stdin` itself with a stdin pipe,
+whose progress lines drive the bar; closing the pipe or `kill()` cancels it.
+
+- **Large params.** `{ id, method, paramsFile }` names a JSON file directly in `.supermotion/studio/requests/`, up to
+  16 MiB, which the host deletes after reading. A line on stdin holds up to 4 MiB, and NSH queues at most 1 MiB for it.
+- **Progress** is `{ id, progress: { done, total } }`.
+- **Events** have no id: `{ event: "sources", version, error?, restart? }` after a source change, `{ event: "media" }` when
+  project files changed, and `{ event: "evicted", files }` when cached images were removed.
+- **Errors** in the project's source also carry `file`, `line` and `column`. The codes are `ERR_HOST_` and one of
+  `BAD_REQUEST`, `UNKNOWN_METHOD`, `CANCELLED`, `SUPERSEDED`, `BUSY`, `OUTSIDE_PROJECT`, `NOT_FOUND`, `NO_FFMPEG`,
+  `UNSUPPORTED`, `NO_SOUND`, `FRAME_RANGE`, `BAD_DOCUMENT`, `BAD_CAPTIONS`, `IO` or `FAILED`. The client adds
+  `UNAVAILABLE` and `CRASHED`.
+- **Filmstrips.** `width` and `height` are one tile's, and tiles wrap after `columns`. Tile `i` shows the time
+  `from + (i + 0.5) * (to - from) / count`.
+- **No document** (`null` or absent) means no overlay, not the saved sidecar.
+- **`importFile`** returns the path of a file that is already in the project and copies nothing.
 
 ## Modules
 

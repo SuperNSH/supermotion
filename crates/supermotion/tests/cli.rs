@@ -411,6 +411,98 @@ fn progress_prints_one_line_per_written_frame() {
 }
 
 #[test]
+fn json_progress_names_its_stage_and_says_how_long_is_left() {
+    let dir = scratch("json-progress");
+    let entry = write_composition(dir.path(), 320, 180);
+    let output = run(Command::new(binary())
+        .arg("render")
+        .arg(&entry)
+        .arg("-o")
+        .arg(dir.path().join("out.mp4"))
+        .args(["--hardware", "software", "--json", "--frames", "0-299"]));
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let lines = json_lines(&output);
+    let (result, progress) = lines.split_last().expect("lines");
+    assert_eq!(result["type"], "result", "nothing follows the result");
+    assert!(progress.iter().all(|line| line["type"] == "progress"), "{progress:?}");
+    let mut stages: Vec<&str> = progress.iter().filter_map(|line| line["stage"].as_str()).collect();
+    stages.dedup();
+    assert_eq!(stages, ["prepare", "render", "finish"]);
+    let total = result["frames"].as_u64().unwrap();
+    let last = progress.last().unwrap();
+    assert_eq!((&last["done"], &last["total"], &last["frame"]), (&total.into(), &total.into(), &(total - 1).into()));
+    assert_eq!(last["eta"], 0.0);
+    let halfway = progress.iter().find(|line| line["done"].as_u64().is_some_and(|done| done > 1 && done < total));
+    let halfway = halfway.expect("a line between the first and the last frame");
+    assert!(halfway["fps"].as_f64() > Some(0.0) && halfway["eta"].as_f64() > Some(0.0), "{halfway}");
+    let done: Vec<u64> = progress.iter().filter_map(|line| line["done"].as_u64()).collect();
+    assert!(done.is_sorted(), "{done:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn json_progress_goes_on_while_no_frame_is_written() {
+    let dir = scratch("json-stalled");
+    let entry = write_composition(dir.path(), 1920, 1080);
+    let mut child = Command::new(binary())
+        .arg("render")
+        .arg(&entry)
+        .arg("-o")
+        .arg(dir.path().join("out.mp4"))
+        .args(["--hardware", "software", "--json"])
+        .env("FFMPEG", stalled_ffmpeg(dir.path()))
+        .env("NSH_FAKE_PIDFILE", dir.path().join("ffmpeg.pid"))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("the CLI starts");
+    let stdout = child.stdout.take().expect("piped stdout");
+    let (sender, lines) = mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            let _ = sender.send((Instant::now(), line));
+        }
+    });
+    let times: Vec<Instant> = (0..6).map(|_| lines.recv_timeout(TIMEOUT).expect("a line while stalled").0).collect();
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(times[5].duration_since(times[4]) < Duration::from_secs(3), "{times:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_render_tied_to_its_stdin_stops_cleanly_when_that_closes() {
+    let dir = scratch("stdin-closes");
+    let entry = write_composition(dir.path(), 320, 180);
+    let (output, pid_file) = (dir.path().join("out.mp4"), dir.path().join("ffmpeg.pid"));
+    std::fs::write(&output, b"previous").unwrap();
+    let mut child = Command::new(binary())
+        .arg("render")
+        .arg(&entry)
+        .arg("-o")
+        .arg(&output)
+        .args(["--hardware", "software", "--json", "--stop-with-stdin"])
+        .env("FFMPEG", recording_ffmpeg(dir.path()))
+        .env("NSH_FAKE_PIDFILE", &pid_file)
+        .env("NSH_FAKE_LOG", dir.path().join("signals.log"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("the CLI starts");
+    let mut lines = BufReader::new(child.stdout.take().expect("piped stdout")).lines().map_while(Result::ok);
+    let drawn = lines.find(|line| line.contains(r#""stage":"render""#));
+    assert!(drawn.is_some(), "the render starts while stdin is open");
+    drop(child.stdin.take());
+    let last = lines.last().expect("an error line");
+    assert!(last.contains("ERR_MOTION_CANCELLED"), "{last}");
+    assert!(!wait_for_exit(&mut child, TIMEOUT).success());
+    assert_eq!(std::fs::read(&output).unwrap(), b"previous", "the previous output is untouched");
+    assert!(partial_files(dir.path()).is_empty(), "the partial video is removed");
+    assert_process_gone(&pid_file);
+}
+
+#[test]
 fn an_out_of_range_concurrency_is_rejected() {
     let dir = scratch("concurrency");
     let entry = write_composition(dir.path(), 320, 180);
