@@ -8,7 +8,7 @@ Import local files (`import clip from "./assets/clip.mp4"`; `import photo from "
 
 | Export | Signature | Notes |
 |---|---|---|
-| `Video` | `<Video src trimStart? trimEnd? playbackRate? muted? loop? reverse? freezeAt? resizeMode? toneMapping? = "auto" ...SoundProps style? />` | Native frame-by-frame decode (6-frame lookahead). `trimStart`/`trimEnd` in clip seconds. `playbackRate` may be a number or `(localFrame) => number` (function requires `muted` and finite `<Sequence>`). Sound is mixed unless `muted`, `reverse`, or `freezeAt`. |
+| `Video` | `<Video src trimStart? trimEnd? playbackRate? muted? loop? reverse? freezeAt? resizeMode? toneMapping? = "auto" ...SoundProps style? />` | Native frame-by-frame decode (6-frame lookahead). `trimStart`/`trimEnd` in clip seconds. `playbackRate` may be a number or `(localFrame) => number` (function requires `muted` and finite `<Sequence>`). Sound is mixed unless `muted`, `reverse`, or `freezeAt`. With `reverse` and no `loop`, `trimEnd` may lie past the file: the last picture holds until the clip reaches it. `style.objectPosition` places the picture in its box. |
 | `Img` | `<Img src style? />` | Displays an imported image (PNG, JPEG, WebP, AVIF, HEIC, SVG, or gzip-compressed `.svgz` up to 32 MB inflated) or `--allow-network` URL. SVG animation plays at the composition's time (see [Animated SVG](#animated-svg)). |
 | `AnimatedImage` | `<AnimatedImage src trimStart? trimEnd? playbackRate? loop? = true reverse? freezeAt? resizeMode? style? />` | Plays `.gif`, `.webp`, or `.apng` using per-frame delays (muted). |
 | `useMediaInfo` | `(src: string) => () => MediaInfo \| null` | Reads `{ duration, width, height, fps, hasAudio, hasVideo }` (`null` in live preview). |
