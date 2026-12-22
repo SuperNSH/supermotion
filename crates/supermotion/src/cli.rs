@@ -3,7 +3,10 @@ use std::{
     io::{IsTerminal, Write},
     path::{Path, PathBuf},
     process::{Command as Process, ExitCode},
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::{
+        LazyLock,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 
@@ -27,6 +30,9 @@ use nsh_media::{Backend, Codec, Container, Hardware, PixelFormat, Preset, Tune, 
 use serde_json::{Value, json};
 
 pub(crate) const INTERRUPTED: u8 = 130;
+
+static SEGMENT_CACHE: LazyLock<String> =
+    LazyLock::new(|| remote::cache_root().join(remote::SEGMENTS).to_string_lossy().into_owned());
 
 // why: println! panics on a closed terminal, and a stopping render must still reach its cleanup.
 macro_rules! say {
@@ -257,8 +263,9 @@ struct RenderArgs {
     /// Write JSON stage timings and render counts to PATH.
     #[arg(long, value_name = "PATH")]
     timings: Option<PathBuf>,
-    /// Reuse and store encoded segments across renders in DIR (defaults to .supermotion/cache/segments).
-    #[arg(long, value_name = "DIR", num_args = 0..=1, default_missing_value = ".supermotion/cache/segments")]
+    /// Reuse and store encoded segments across renders in DIR (defaults to .supermotion/cache/segments, or the
+    /// segments folder of SUPERMOTION_CACHE).
+    #[arg(long, value_name = "DIR", num_args = 0..=1, default_missing_value = SEGMENT_CACHE.as_str())]
     cache: Option<PathBuf>,
     /// Average this many sub-frames per frame, 1-64. Overrides the composition's motionBlur.
     #[arg(long, value_parser = clap::value_parser!(u32).range(1..=64))]
@@ -363,12 +370,14 @@ enum FontsCmd {
 
 #[derive(Subcommand)]
 enum CacheCmd {
-    #[command(about = "Print the content cache's media folder, its file count and its size.")]
+    #[command(
+        about = "Print the content cache's folders of downloaded media and rendered segments, with file counts and sizes."
+    )]
     Info {
         #[arg(long)]
         json: bool,
     },
-    #[command(about = "Delete every downloaded file in the content cache.")]
+    #[command(about = "Delete every downloaded file and rendered segment in the content cache.")]
     Clear {
         #[arg(long)]
         json: bool,
@@ -1505,6 +1514,7 @@ pub(crate) fn default_codec(output: &Path) -> Codec {
         Ok(Container::Gif) => Codec::Gif,
         Ok(Container::WebP) => Codec::WebpAnim,
         Ok(Container::APng) => Codec::Apng,
+        Ok(Container::WebM) => Codec::Vp9,
         _ => Codec::H264,
     }
 }
@@ -2548,44 +2558,56 @@ fn run_cache(command: CacheCmd) -> Result<(), Error> {
     let cache = remote::cache_root();
     match command {
         CacheCmd::Info { json } => {
-            let info = remote::cache_info(&cache)?;
+            let media = remote::cache_info(&cache)?;
+            let segments = remote::segment_cache_info(&cache)?;
             if json {
-                report::emit(&cache_info_json(&info));
+                report::emit(&cache_info_json(&media, &segments));
                 return Ok(());
             }
-            out!("{}", info.directory.display());
-            out!("{} files, {} bytes", info.files, info.bytes);
+            for info in [media, segments] {
+                out!("{}", info.directory.display());
+                out!("{} files, {} bytes", info.files, info.bytes);
+            }
             Ok(())
         }
         CacheCmd::Clear { json } => {
             let removed = remote::clear_cache(&cache)?;
+            let removed_segments = remote::clear_segment_cache(&cache)?;
             let media_dir = cache.join("media");
+            let segment_dir = cache.join(remote::SEGMENTS);
             if json {
-                report::emit(&cache_clear_json(&media_dir, removed));
+                report::emit(&cache_clear_json((&media_dir, removed), (&segment_dir, removed_segments)));
                 return Ok(());
             }
             out!("removed {removed} files from {}", media_dir.display());
+            out!("removed {removed_segments} files from {}", segment_dir.display());
             Ok(())
         }
     }
 }
 
-fn cache_info_json(info: &remote::CacheInfo) -> Value {
+fn cache_info_json(info: &remote::CacheInfo, segments: &remote::CacheInfo) -> Value {
     json!({
         "type": "result",
         "command": "cache info",
         "directory": info.directory.display().to_string(),
         "files": info.files,
         "bytes": info.bytes,
+        "segments": {
+            "directory": segments.directory.display().to_string(),
+            "files": segments.files,
+            "bytes": segments.bytes,
+        },
     })
 }
 
-fn cache_clear_json(directory: &Path, removed: u64) -> Value {
+fn cache_clear_json((directory, removed): (&Path, u64), segments: (&Path, u64)) -> Value {
     json!({
         "type": "result",
         "command": "cache clear",
         "directory": directory.display().to_string(),
         "removed": removed,
+        "segments": { "directory": segments.0.display().to_string(), "removed": segments.1 },
     })
 }
 

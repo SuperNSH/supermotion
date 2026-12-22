@@ -853,6 +853,75 @@ fn the_video_flags_need_video() {
 }
 
 #[test]
+fn a_webm_output_is_vp9_without_a_codec_flag() {
+    if !make_tone(&scratch("webm-ffmpeg").path().join("tone.wav"), "sine=duration=0.1") {
+        return;
+    }
+    let dir = scratch("webm-codec");
+    let entry = write_composition(dir.path(), 320, 180);
+    let out = dir.path().join("out.webm");
+    let output = run(Command::new(binary()).arg("render").arg(&entry).arg("-o").arg(&out).args(["--frames", "0-3"]));
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let info = nsh_media::probe(&out).expect("a readable video");
+    assert_eq!(info.codec, "vp9");
+}
+
+#[test]
+fn a_loudness_the_mix_cannot_reach_warns_with_the_level_it_gets() {
+    let dir = scratch("loudness-warning");
+    let peaky = "aevalsrc='if(lt(mod(t,2),0.005),0.9,0.02)*sin(2*PI*440*t)':d=4:s=48000";
+    if !make_tone(&dir.path().join("peaky.wav"), peaky) {
+        return;
+    }
+    let entry = dir.path().join("video.tsx");
+    std::fs::write(
+        &entry,
+        r#"import { mount } from "nsh";
+import { Audio, Composition } from "supermotion";
+
+const Scene = () => <Audio src="peaky.wav" />;
+
+mount(() => <Composition id="main" width={320} height={180} fps={30} durationInFrames={120} audio={{ loudness: -14 }} component={Scene} />);
+"#,
+    )
+    .unwrap();
+    let out = dir.path().join("mix.wav");
+    let output = run(Command::new(binary()).arg("render").arg(&entry).arg("-o").arg(&out));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    let measured = ffmpeg_integrated(&out);
+    let warning = stderr.lines().find(|line| line.starts_with("warning: ")).expect("a warning");
+    let words: Vec<&str> = warning.split_whitespace().collect();
+    let at = words.iter().position(|word| word.starts_with("LUFS")).expect("a level");
+    let named: f64 = words[at - 1].parse().expect("a number");
+    assert!((named - measured).abs() < 0.5, "{warning}, but the file measures {measured} LUFS");
+}
+
+#[test]
+fn cache_info_and_clear_cover_the_rendered_segments() {
+    let dir = scratch("segment-cache");
+    if !make_tone(&dir.path().join("tone.wav"), "sine=duration=0.1") {
+        return;
+    }
+    let entry = write_composition(dir.path(), 320, 180);
+    let cache = dir.path().join("cache");
+    let supermotion = |arguments: &[&str]| {
+        run(Command::new(binary()).args(arguments).current_dir(dir.path()).env("SUPERMOTION_CACHE", &cache))
+    };
+    let entry = entry.to_string_lossy();
+    let rendered =
+        supermotion(&["render", &entry, "-o", "out.mp4", "--frames", "0-7", "--segments", "2", "--cache", "--json"]);
+    assert!(rendered.status.success(), "{}", String::from_utf8_lossy(&rendered.stderr));
+    let info = last_json(&supermotion(&["cache", "info", "--json"]));
+    assert_eq!(info["segments"]["directory"], cache.join("segments").display().to_string());
+    assert!(info["segments"]["files"].as_u64().expect("a count") >= 2, "{info}");
+    assert!(info["segments"]["bytes"].as_u64().expect("a size") > 0, "{info}");
+    let cleared = last_json(&supermotion(&["cache", "clear", "--json"]));
+    assert_eq!(cleared["segments"]["removed"], info["segments"]["files"]);
+    assert_eq!(std::fs::read_dir(cache.join("segments")).expect("the folder").count(), 0);
+}
+
+#[test]
 fn a_gif_output_needs_no_codec_flag() {
     let dir = scratch("gif-codec");
     let entry = write_composition(dir.path(), 320, 180);

@@ -40,15 +40,35 @@
 
 All handoffs are bounded channels, so a slow encoder back-pressures the painters and the engine
 instead of buffering a whole video in memory. With `--segments` the segments share the painter queue,
-the engine routes each frame to the encoder that owns it, and at most N encoders run at once; adding `--cache [DIR]`
-(default `.supermotion/cache/segments`) hashes normalized bundle bytes, canonical `props` JSON, composition id, segment
-frame range, dimensions, scale, fps, codec, rate-control/encoding flags, background alpha, motion blur, container
-extension and a `fonts/` fingerprint (`segment_cache_key`) with `blake3`, reusing matching segment files directly and
-committing misses atomically via temp file + rename (bypassed when `--frame-hashes` is set). `--timings <PATH>`
+the engine routes each frame to the encoder that owns it, and at most N encoders run at once. `--timings <PATH>`
 (`Profiler`) writes JSON stage durations (`bundle_ms`, `audio_prepass_ms`, `step_ms`, `paint_ms`, `encode_ms`,
 `total_ms`) plus frame, held-frame and `cache_hits` counts, and hidden `--encoder null` (`LaneTarget::Null` /
 `pump_null`) drains ordered frames without an encoder to benchmark pipeline throughput.
 `--concurrency` only changes how many painters exist; it never changes the frame content.
+
+### The segment cache
+
+`--segments` with `--cache [DIR]` (default `segments` in the cache folder, `.supermotion/cache/segments`) keeps finished
+segments and reuses them. A segment is found in two steps, because the files a composition reads are only known once
+it has run:
+
+1. A `blake3` key covers what is known up front: the normalized bundle, canonical `props` JSON, the studio document,
+   composition id, frame range, size, scale, fps, codec and encoding flags, background alpha, motion blur, container
+   extension and the font files of the app (`segment_cache_key`). To it `SegmentStore` adds the renderer, the frame
+   layout, the supermotion version and executable, `ffmpeg -version`, the macOS version, and the path, size and time of
+   every installed font.
+2. A `.json` file named by that key lists the files the frames read. The segment itself is named by the key and the
+   content of those files, plus the GPU adapter and driver when a frame used the GPU. A replaced file gives another
+   name, so the segment is rendered again; putting the old file back finds the old segment.
+
+`AssetResolver` records each file when it is first asked for: images, clips, Lottie and 3D files with what they refer
+to, LUTs, fonts, downloaded media, and the `src` of kit calls such as `useAudioData`. A new code path that reads a file
+must call `AssetResolver::note`, or its changes go unseen. Sound that is only mixed is not recorded, since it is mixed
+again on every render. When a recorded file changes during the render, its segments are used for that video but not
+kept. An app with its own native modules renders without the cache, with a warning.
+
+The pump moves a segment into the cache with one rename as soon as its encoder has finished, so an interrupted render
+keeps the segments it completed. `--frame-hashes` renders every segment.
 
 ## Why one engine and N painters
 

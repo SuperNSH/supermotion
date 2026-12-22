@@ -17,6 +17,7 @@ use skia_safe::{
 
 use crate::{
     canvas,
+    decode::decode_srgb,
     fonts::{FontRegistry, FontSet},
     painter::{SkiaImageContext, pixel_image},
 };
@@ -596,8 +597,8 @@ pub fn decode_image_pixels(
     if bytes.starts_with(&[0x1f, 0x8b]) || nsh_core::svg::sniff(bytes) {
         return rasterize_svg_pixels(bytes, fonts, target_size);
     }
-    let image = Image::from_encoded(Data::new_copy(bytes))
-        .ok_or_else(|| format!("RuntimeShader: {} bytes are not a decodable image", bytes.len()))?;
+    let image =
+        decode_srgb(bytes).ok_or_else(|| format!("RuntimeShader: {} bytes are not a decodable image", bytes.len()))?;
     let width = u32::try_from(image.width()).ok().filter(|&w| w > 0).ok_or("RuntimeShader: image has zero width")?;
     let height = u32::try_from(image.height()).ok().filter(|&h| h > 0).ok_or("RuntimeShader: image has zero height")?;
     if width > MAX_DIMENSION || height > MAX_DIMENSION {

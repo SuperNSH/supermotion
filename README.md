@@ -118,7 +118,7 @@ The starting compositions, as `supermotion init --list` prints them:
 |---|---|---|
 | `-o, --out` | required | Output file; `.mp4`, `.mov`, `.mkv`, `.webm`, `.gif`, `.webp` or `.apng` for video, or `.wav`, `.mp3` or `.m4a` for sound alone. |
 | `--composition ID` | first | Which `<Composition>` to render. |
-| `--codec` | `h264` (`gif`/`webp`/`apng` from extension) | `h264`, `hevc`, `hevc-alpha` (macOS, keeps transparency: `.mov` with either encoder, `.mp4` with ffmpeg only), `prores-proxy`, `prores-lt`, `prores-422`, `prores`, `prores4444`, `vp9`, `av1`, `webp`, `apng`, `gif`. |
+| `--codec` | `h264` (`vp9` for `.webm`; `gif`/`webp`/`apng` from extension) | `h264`, `hevc`, `hevc-alpha` (macOS, keeps transparency: `.mov` with either encoder, `.mp4` with ffmpeg only), `prores-proxy`, `prores-lt`, `prores-422`, `prores`, `prores4444`, `vp9`, `av1`, `webp`, `apng`, `gif`. |
 | `--crf N` | codec default | Quality for x264, x265, VP9 and AV1. VideoToolbox ignores it (see Limits). |
 | `--bitrate 12M` | - | Bitrate; wins over `--crf`. `12M`, `8000k` or bps. |
 | `--hardware` | `auto` | `auto`, `software`, `videotoolbox` (ffmpeg on macOS). `auto` takes x264 for H.264 on 8 or more cores, where it is faster, and VideoToolbox for HEVC and on smaller Macs. The native Windows and Linux encoders take `auto` and `software`. `hevc-alpha` takes `auto` or `videotoolbox` only. |
@@ -133,7 +133,7 @@ The starting compositions, as `supermotion init --list` prints them:
 | `--props JSON` | - | A JSON object merged over the composition's `defaultProps`, or `@file.json` to read it from a file. |
 | `--frame-hashes PATH` | - | Write a blake3 hash of every frame's RGBA, for determinism checks. |
 | `--timings PATH` | - | Write JSON stage timings (`bundle_ms`, `audio_prepass_ms`, `step_ms`, `paint_ms`, `encode_ms`, `total_ms`) and frame/cache counts to `PATH`. |
-| `--cache [DIR]` | `.supermotion/cache/segments` | Reuse and store blake3-keyed encoded segments across `--segments` renders in `DIR`. |
+| `--cache [DIR]` | off; `.supermotion/cache/segments` without `DIR` | Keep the encoded segments of `--segments` renders in `DIR` and reuse those whose code, props, files, fonts and renderer have not changed. An interrupted render keeps its finished segments. |
 | `--motion-blur N` | off | Average N sub-frames per frame, 1–64. Overrides the composition's `motionBlur`. |
 | `--shutter DEG` | `180` | Shutter angle for `--motion-blur`: above 0, at most 360. Needs `--motion-blur`. |
 | `--segments N\|auto` | off | Encode N segments concurrently via ffmpeg and join with stream copy (software H.264, HEVC, VP9, AV1). |
@@ -228,7 +228,7 @@ Writes word-timed captions from an audio file with whisper.cpp (`whisper-cli`, w
 
 ### `supermotion cache info [--json]` and `supermotion cache clear [--json]`
 
-The content cache holds the downloaded remote files, in `.supermotion/cache/media` (or the folder `SUPERMOTION_CACHE` names); `--cache` on `render` stores encoded video segments separately under `.supermotion/cache/segments`. `info` prints the media cache folder, file count and size; `clear` deletes the downloaded media files. Both accept `--json`.
+The content cache holds the downloaded remote files in `.supermotion/cache/media` and the segments of `render --cache` in `.supermotion/cache/segments` (or in the folder `SUPERMOTION_CACHE` names). `info` prints both folders with their file counts and sizes; `clear` empties both. Both accept `--json`. Segments kept elsewhere with `--cache DIR` are not covered: delete that folder yourself.
 
 ### `supermotion mcp`
 
@@ -649,7 +649,7 @@ reorder or alter pixels. Silent compositions (whose tree-shaken bundle retains n
 the audio pre-pass. Painters output BT.709 NV12 directly (NEON on aarch64, runtime-dispatched AVX2 on x86_64) for
 opaque 4:2:0 video, Apple native encoding uses NEON RGBA-to-BGRA conversion into `CVPixelBuffer`s, painters snapshot
 unchanged balanced item prefixes in `nsh-render` (`PrefixSnapshot`), reuse decoded images and tight layer bounds, and
-repeat held stretches via the writer; `--segments` with `--cache` reuses blake3-keyed encoded segments on disk.
+repeat held stretches via the writer; `--segments` with `--cache` reuses encoded segments on disk while the files they were made from are unchanged.
 [docs/architecture.md](docs/architecture.md) has the crate roles, threads and bounded channels.
 
 ## Workspace
@@ -678,6 +678,11 @@ fixes it carries are released; see [docs/plans/upstream-switches.md](docs/plans/
 
 ## Limits (v1)
 
+- PNG, JPEG and WebP images with an embedded ICC profile are converted to sRGB when they are decoded, 3D colour maps and
+  environment pictures included. 3D data maps (normal, roughness, metalness, ambient occlusion) keep their stored numbers.
+  A PNG that only has `gAMA` or `cHRM` chunks is read as sRGB, and a picture embedded in an SVG keeps its stored numbers.
+- `audio.loudness` only turns the mix up or down; it never compresses it. When the peaks would pass -1.5 dBTP before the
+  target is reached, the render stops the gain there and warns with the loudness it got.
 - `--renderer cpu` paints with CPU Skia; `--renderer gpu` (and `auto`, frame by frame, for heavy frames) paints with Skia Ganesh on the shared wgpu
   device. On the GPU painter, shader frames and their input pictures, motion-blur sub-frames and Scene3D pictures stay on the
   GPU, and on macOS `--encoder native` receives the painted IOSurface pixel buffer. The CPU painter reads shader frames back

@@ -476,7 +476,9 @@ impl SkslShaders {
 
 fn resolve_asset_path(src: &str, assets: &AssetResolver, name: &str) -> Result<PathBuf, Error> {
     if crate::remote::is_remote(src) {
-        return crate::remote::fetch(src);
+        let path = crate::remote::fetch(src)?;
+        assets.note(&path);
+        return Ok(path);
     }
     let path = if let Some(rest) = src.strip_prefix("asset:/") {
         assets.file(rest.trim_start_matches('/'))
@@ -489,6 +491,7 @@ fn resolve_asset_path(src: &str, assets: &AssetResolver, name: &str) -> Result<P
         assets.root().join(src)
     };
     let path = strip_verbatim(path);
+    assets.note(&path);
     if !path.exists() {
         return Err(Error::invalid(format!("RuntimeShader: image {name:?} not found at {}", path.display())));
     }

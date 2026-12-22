@@ -7,6 +7,7 @@ mod geometry;
 mod gltf_model;
 #[cfg(feature = "gpu")]
 pub mod gpu;
+mod icc;
 mod json;
 mod lut;
 mod raster;

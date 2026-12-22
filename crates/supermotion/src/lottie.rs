@@ -556,6 +556,9 @@ pub(crate) fn resolve_confined(src: &str, assets: &AssetResolver, what: &str) ->
     if src.starts_with("data:") {
         return Err(format!("{what} {src:?}: data URIs are not supported"));
     }
+    if let Some(path) = assets.source_path(src) {
+        assets.note(&path);
+    }
     if let Some(rest) = src.strip_prefix("asset:/") {
         let rest = rest.trim_start_matches('/');
         validate_relative_path(what, src, rest)?;

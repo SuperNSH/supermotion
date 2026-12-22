@@ -2,9 +2,11 @@ use std::io::Cursor;
 use std::sync::Arc;
 
 use glam::{Mat4, Vec2, Vec3, Vec4};
+use image::{ImageDecoder, ImageReader};
 
 use crate::env_map::EnvMap;
 use crate::error::{Error, Result};
+use crate::icc::to_srgb;
 use crate::lut::Lut3D;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -585,6 +587,7 @@ pub struct Texture {
     /// Which of the mesh's UV sets the map reads, 0 or 1; a base colour map always reads set 0.
     pub uv_set: u8,
     pub(crate) raw_rgba8: Option<Vec<u8>>,
+    unconverted_rgba8: Option<Vec<u8>>,
 }
 
 pub(crate) fn srgb_u8_to_linear_lut() -> &'static [f32; 256] {
@@ -628,6 +631,7 @@ impl Texture {
             linear: false,
             uv_set: 0,
             raw_rgba8: Some(rgba.to_vec()),
+            unconverted_rgba8: None,
         })
     }
 
@@ -665,16 +669,22 @@ impl Texture {
             linear: true,
             uv_set: 0,
             raw_rgba8: Some(rgba.to_vec()),
+            unconverted_rgba8: None,
         })
     }
 
     pub fn from_encoded(bytes: &[u8]) -> Result<Self> {
-        let (width, height, rgba) = decode_encoded(bytes, "a texture")?;
-        Self::from_srgb_rgba8(width, height, &rgba)
+        let Decoded { width, height, rgba, icc } = decode_encoded(bytes, "a texture")?;
+        let Some(srgb) = icc.and_then(|icc| to_srgb(&rgba, &icc)) else {
+            return Self::from_srgb_rgba8(width, height, &rgba);
+        };
+        let mut texture = Self::from_srgb_rgba8(width, height, &srgb)?;
+        texture.unconverted_rgba8 = Some(rgba);
+        Ok(texture)
     }
 
     pub fn from_encoded_linear(bytes: &[u8]) -> Result<Self> {
-        let (width, height, rgba) = decode_encoded(bytes, "a texture")?;
+        let Decoded { width, height, rgba, .. } = decode_encoded(bytes, "a texture")?;
         Self::from_linear_rgba8(width, height, &rgba)
     }
 
@@ -682,7 +692,7 @@ impl Texture {
         if self.linear {
             return self.clone();
         }
-        let mut out = if let Some(raw) = &self.raw_rgba8 {
+        let mut out = if let Some(raw) = self.unconverted_rgba8.as_ref().or(self.raw_rgba8.as_ref()) {
             Self::from_linear_rgba8(self.width, self.height, raw).expect("raw_rgba8 matches dimensions")
         } else {
             let texels = self
@@ -711,6 +721,7 @@ impl Texture {
                 linear: true,
                 uv_set: self.uv_set,
                 raw_rgba8: None,
+                unconverted_rgba8: None,
             }
         };
         out.wrap_u = self.wrap_u;
@@ -763,17 +774,29 @@ impl Texture {
     }
 }
 
-pub(crate) fn decode_encoded(bytes: &[u8], what: &str) -> Result<(u32, u32, Vec<u8>)> {
+pub(crate) struct Decoded {
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) rgba: Vec<u8>,
+    pub(crate) icc: Option<Vec<u8>>,
+}
+
+pub(crate) fn decode_encoded(bytes: &[u8], what: &str) -> Result<Decoded> {
     if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
         return decode_webp(bytes, what);
     }
     let decoded = image::load_from_memory(bytes)
         .map_err(|error| Error::new(format!("{what} is not a readable PNG, JPEG or WebP: {error}")))?;
     let rgba = decoded.to_rgba8();
-    Ok((rgba.width(), rgba.height(), rgba.into_raw()))
+    let icc = ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()
+        .and_then(|reader| reader.into_decoder().ok())
+        .and_then(|mut decoder| decoder.icc_profile().ok().flatten());
+    Ok(Decoded { width: rgba.width(), height: rgba.height(), rgba: rgba.into_raw(), icc })
 }
 
-fn decode_webp(bytes: &[u8], what: &str) -> Result<(u32, u32, Vec<u8>)> {
+fn decode_webp(bytes: &[u8], what: &str) -> Result<Decoded> {
     let mut decoder = image_webp::WebPDecoder::new(Cursor::new(bytes))
         .map_err(|error| Error::new(format!("{what} is not a readable WebP: {error}")))?;
     let (width, height) = decoder.dimensions();
@@ -789,7 +812,8 @@ fn decode_webp(bytes: &[u8], what: &str) -> Result<(u32, u32, Vec<u8>)> {
     } else {
         buffer.as_chunks::<3>().0.iter().flat_map(|pixel| [pixel[0], pixel[1], pixel[2], 255]).collect()
     };
-    Ok((width, height, rgba))
+    let icc = decoder.icc_profile().ok().flatten();
+    Ok(Decoded { width, height, rgba, icc })
 }
 
 #[derive(Clone, Debug)]

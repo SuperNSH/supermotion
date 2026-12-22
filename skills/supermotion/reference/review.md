@@ -74,15 +74,15 @@ Always pass **`--renderer gpu`** when a GPU is available (Skia Ganesh Metal/Vulk
 | `--codec` | render | `h264`, `hevc`, `hevc-alpha`, `prores-proxy`, `prores-lt`, `prores-422`, `prores-hq` (`prores`), `prores4444`, `vp9`, `av1`, `webp`, `apng`, `gif` |
 | `--crf` / `--preset` / `--tune` | render | Quality (`18` default), software speed (`ultrafast..veryslow`), tune (`film`, `animation`, `grain`, `stillimage`, `fastdecode`, `zerolatency`) |
 | `--gop` / `--max-rate` | render | Keyframe interval; VBV max bitrate (`12M`, `8000k`) |
-| `--pixel-format` | render | `yuv420p`, `yuv420p10`, `yuv422p10`, `yuv444p` (`yuva420p` for VP9 alpha) |
+| `--pixel-format` | render | `yuv420p`, `yuv420p10`, `yuv422p10`, `yuv444p`. A transparent VP9 render picks `yuva420p` by itself; the flag does not take it |
 | `--audio-bitrate` / `--muted` | render | Audio bitrate (`192k` for AAC/Opus/MP3); `--muted` drops audio |
 | `--loop-count` | render | `0..65535` plays for GIF/WebP/APNG (`0` = infinite loop) |
-| `--segments` | render | `N` (`2..128`) or `auto` for parallel software ffmpeg segment encoding |
+| `--segments` | render | `N` (`2..128`) or `auto` for parallel software ffmpeg segment encoding; add `--cache [DIR]` to reuse segments whose inputs have not changed |
 | `--draft` / `--size` / `--scale` | render, still, frames | `--draft` = half-size + fastest preset; `--size 720p\|1080p\|4k\|WxH` (conflicts with `--scale`) |
 | `--every` / `--image-format` / `--frame-pattern` | frames | Every Nth frame; `png\|jpeg\|webp`; e.g. `shot-%04d.png` |
 | `--crop` | still, strip | `x,y,w,h` in composition pixels |
 
-- **Alpha video:** Set `background="transparent"` on `<Composition>` and render with `--codec prores4444 -o out.mov`, `--codec hevc-alpha -o out.mov`, or `--codec vp9 -o out.webm`.
+- **Alpha video:** Set `background="transparent"` on `<Composition>` and render with `--codec prores4444 -o out.mov`, `--codec hevc-alpha -o out.mov`, or `-o out.webm` (VP9 is the `.webm` default).
 - **Audio-only output:** Passing `-o mix.wav`, `.mp3`, or `.m4a` mixes audio only without painting frames (refuses video flags and `--muted`).
 - **NV12 fast path:** Opaque 8-bit 4:2:0 renders stream BT.709 NV12 directly from painters to ffmpeg (`--frame-hashes` stays RGBA).
 
@@ -105,7 +105,7 @@ Five OFL families ship inside `nsh-render` and render identically offline on eve
 | `loadFontFile` | `(src: string) => () => string` | Registers a local, `asset:/`, or remote `.ttf`/`.otf` file and returns family name accessor. |
 | `FontOptions` | `{ weights?: number[], italic?: boolean }` | Defaults: `weights: [400]`, `italic: false`. |
 
-- **CLI font & cache helpers:** `supermotion fonts list [dir]`, `supermotion fonts add <family> [--weights 400,700] [--italic] [--dir fonts]`, `supermotion cache info`, `supermotion cache clear`.
+- **CLI font & cache helpers:** `supermotion fonts list [dir]`, `supermotion fonts add <family> [--weights 400,700] [--italic] [--dir fonts]`, `supermotion cache info`, `supermotion cache clear` (downloaded media and the segments of `render --cache`).
 - **`--allow-network`:** Required for `http(s)` `<Img>`, `<Video>`, `<Audio>`, `<AnimatedImage>`, `useAudioData`, and Google Fonts. Downloads once into `.supermotion/cache/media` (`SUPERMOTION_CACHE` overrides; 512 MB cap; blocks private IPs unless `--allow-private-network`).
 
 ## 5. Native Studio & Embedded Player

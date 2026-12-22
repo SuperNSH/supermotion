@@ -324,6 +324,41 @@ fn a_loudness_target_normalizes_the_mix_within_half_a_unit() {
     assert!((integrated + 14.0).abs() <= 0.5, "integrated loudness {integrated} LUFS");
 }
 
+#[test]
+fn a_loudness_target_a_peaky_mix_cannot_reach_keeps_its_dynamics() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let dir = scratch("peaky-loudness");
+    peaky_tone(&dir.path().join("peaky.wav"));
+    let quiet_to_loud = |name: &str, loudness: Option<f64>| {
+        write_composition(dir.path(), r#"<Audio src="peaky.wav" />"#, 180, loudness);
+        let output = dir.path().join(name);
+        render_audio(&RenderJob::new(dir.path().join("video.tsx"), &output)).expect("renders the sound");
+        let samples = mono_samples(&output);
+        let level = |from: f64, to: f64| {
+            let part = &samples[(from * 48_000.0) as usize..(to * 48_000.0) as usize];
+            let power = part.iter().map(|&sample| f64::from(sample).powi(2)).sum::<f64>() / part.len() as f64;
+            10.0 * power.log10()
+        };
+        assert!(max_volume(&output, "anull") <= -0.9, "the peaks stay below the limit");
+        level(5.2, 5.8) - level(1.2, 1.8)
+    };
+    let (plain, normalized) = (quiet_to_loud("plain.wav", None), quiet_to_loud("normalized.wav", Some(-14.0)));
+    assert!((plain - normalized).abs() < 0.5, "quiet to loud: {plain:.1} dB before, {normalized:.1} dB after");
+}
+
+fn peaky_tone(path: &Path) {
+    let status = Command::new(ffmpeg_binary())
+        .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+        .arg("aevalsrc='if(lt(mod(t,2),0.05),0.9,if(lt(t,3),0.01,0.08))*sin(2*PI*440*t)':d=6:s=48000")
+        .args(["-ac", "2", "-c:a", "pcm_s16le"])
+        .arg(path)
+        .status()
+        .expect("ffmpeg runs");
+    assert!(status.success(), "the peaky tone is made");
+}
+
 fn integrated_lufs(path: &Path) -> f64 {
     let measured = Command::new(ffmpeg_binary())
         .args(["-hide_banner", "-nostats", "-i"])

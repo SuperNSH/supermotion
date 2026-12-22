@@ -512,6 +512,10 @@ impl<M: TextEngine + 'static> Driver<M> {
         self.kit.share_answers(answers);
     }
 
+    pub(crate) fn assets(&self) -> AssetResolver {
+        AssetResolver::clone(&self.kit.assets)
+    }
+
     pub(crate) fn three_scenes(&self) -> Arc<crate::three::ThreeScenes> {
         self.kit.three.clone()
     }

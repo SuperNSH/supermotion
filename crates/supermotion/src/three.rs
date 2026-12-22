@@ -713,7 +713,9 @@ pub(crate) fn model_file(assets: &AssetResolver, src: &str, name: &str) -> super
     let model =
         resolve_media(src, assets, "3D asset").map_err(|error| supermotion_3d::Error::new(error.to_string()))?;
     let folder = model.parent().unwrap_or(assets.root());
-    supermotion_3d::resolve_gltf_file(folder, assets.root(), name)
+    let path = supermotion_3d::resolve_gltf_file(folder, assets.root(), name)?;
+    assets.note(&path);
+    Ok(path)
 }
 
 fn load_model(assets: &AssetResolver, src: &str) -> supermotion_3d::Result<ModelAsset> {
@@ -743,6 +745,7 @@ fn read_confined_svg_asset(assets: &AssetResolver, href: &str) -> Option<Vec<u8>
         let rest = &href[6..];
         let rest = rest.strip_prefix("//").unwrap_or(rest).trim_start_matches('/');
         if let Some(registered) = assets.files().get(rest) {
+            assets.note(registered);
             return std::fs::read(registered).ok();
         }
         rest
@@ -765,6 +768,7 @@ fn read_confined_svg_asset(assets: &AssetResolver, href: &str) -> Option<Vec<u8>
         return None;
     }
     let root = std::fs::canonicalize(assets.root()).ok()?;
+    assets.note(&root.join(rel_path));
     let candidate = std::fs::canonicalize(root.join(rel_path)).ok()?;
     if !candidate.starts_with(&root) {
         return None;

@@ -4,8 +4,9 @@ use std::sync::OnceLock;
 use glam::Vec3;
 
 use crate::error::{Error, Result};
+use crate::icc::to_srgb;
 use crate::raster::wrap_linear;
-use crate::scene::{TextureWrap, decode_encoded, srgb_u8_to_linear_lut};
+use crate::scene::{Decoded, TextureWrap, decode_encoded, srgb_u8_to_linear_lut};
 use crate::shade::basis;
 
 pub const MAX_SIDE: u32 = 8192;
@@ -51,8 +52,9 @@ impl EnvMap {
     }
 
     pub fn from_encoded(bytes: &[u8]) -> Result<Self> {
-        let (width, height, rgba) = decode_encoded(bytes, "an environment map")?;
+        let Decoded { width, height, rgba, icc } = decode_encoded(bytes, "an environment map")?;
         check_size(width, height)?;
+        let rgba = icc.and_then(|icc| to_srgb(&rgba, &icc)).unwrap_or(rgba);
         let lut = srgb_u8_to_linear_lut();
         let texels = rgba
             .as_chunks::<4>()

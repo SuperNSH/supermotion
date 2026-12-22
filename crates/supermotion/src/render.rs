@@ -17,8 +17,9 @@ use nsh_core::{Points, Size};
 use nsh_media::{
     AudioInput, Backend, BufferPool, Codec, Container, DecoderKill, Encoder, EncoderCancel, EncoderConfig, Fps, Frame,
     FrameLayout, FrameSender, FrameSize, Hardware, ImageSequence, OrderedWriter, PixelFormat, Preset, Tune,
-    WRITER_STOPPED, encode_segment_audio, encode_webp, ffmpeg_installed, flatten_over_black, join_segments_with_audio,
-    nv12_from_premultiplied, nv12_from_straight, write_jpeg, yuv420p_from_premultiplied, yuv420p_from_straight,
+    USER_LOG_TARGET, WRITER_STOPPED, encode_segment_audio, encode_webp, ffmpeg_installed, flatten_over_black,
+    join_segments_with_audio, nv12_from_premultiplied, nv12_from_straight, write_jpeg, yuv420p_from_premultiplied,
+    yuv420p_from_straight,
 };
 use nsh_render::{
     FontRegistry, ImageStore, Painter, SkiaTextEngine,
@@ -30,11 +31,12 @@ use serde_json::{Value, json};
 
 use crate::{
     Driver, DriverOptions, Error, MotionBlur,
-    assets::AssetResolver,
+    assets::{AssetResolver, Reads},
     bundle::{Bundle, CompileOptions, Extensions, canonical, compile_with, strip_verbatim},
     driver::CompositionMeta,
     gpu_views::GpuFrames,
     kit::{KitAnswers, SharedFonts},
+    segment_cache::SegmentStore,
     studio_edits::{self, EditDocument, ImageCache},
     video::VideoFrames,
 };
@@ -1069,6 +1071,7 @@ fn run_pass(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Erro
     let muted = matches!(&config.mode, Mode::Video { encoding, .. } if encoding.muted);
     let silent = matches!(config.mode, Mode::Video { codec: Codec::Gif | Codec::WebpAnim | Codec::Apng, .. });
     let answers = KitAnswers::default();
+    let kit_reads = answers.reads();
     let shared_fonts = SharedFonts::lazy(config.system_fonts);
     let needs_audio_pass = video && !muted && bundle_may_emit_audio(&bundle);
     let overlap_audio = needs_audio_pass
@@ -1158,6 +1161,9 @@ fn run_pass(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Erro
             let root = studio_edits::project_root(&config.entry);
             studio_edits::check_images(document, &root)
                 .map_err(|message| Error::invalid(format!("the studio document of {id}: {message}")))?;
+            for src in document.layers.iter().filter_map(|layer| layer.src.as_deref()) {
+                assets.note(&root.join(src));
+            }
             let images = ImageCache::new(root);
             Some((document, SkiaTextEngine::with_fonts(fonts.clone()).warnings(false), images))
         }
@@ -1239,7 +1245,8 @@ fn run_pass(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Erro
     let mut join: Option<JoinPlan> = None;
     let mut pending_seg_audio: Option<PendingSegmentAudio> = None;
     let mut cached_lanes = vec![false; counts.len()];
-    let mut cached_writes: Vec<(SegmentCacheEntry, PartialVideo)> = Vec::new();
+    let mut segment_commits: Option<Arc<SegmentCommits>> = None;
+    let paints_on_gpu = Arc::new(AtomicBool::new(false));
     let target = match &config.mode {
         Mode::Video { null_encoder: true, .. } => LaneTarget::Null,
         Mode::Video { output, codec, crf, bitrate, hardware, backend, encoding, cache, .. } => {
@@ -1270,7 +1277,14 @@ fn run_pass(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Erro
                     Some(PartialVideo { path: directory.clone(), cancel: config.cancel.clone(), keep: false });
                 config.cancel.open_partial(directory.clone());
                 let extension = output.extension().and_then(OsStr::to_str).unwrap_or_default();
-                if let Some(cache_dir) = cache {
+                let trackable = config.extensions.ui_sets().len() == Extensions::default().ui_sets().len();
+                if cache.is_some() && !trackable {
+                    log::warn!(
+                        target: USER_LOG_TARGET,
+                        "--cache is off for this render: the app's native modules can read files the cache cannot follow"
+                    );
+                }
+                if let Some(cache_dir) = cache.as_ref().filter(|_| trackable) {
                     std::fs::create_dir_all(cache_dir)
                         .map_err(|error| Error::io(format!("creating segment cache {}", cache_dir.display()), error))?;
                     // why: ffmpeg resolves a concat list's relative paths against the list's directory, so cache paths are canonical.
@@ -1284,6 +1298,7 @@ fn run_pass(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Erro
                         None => props_json.extend_from_slice(b"null"),
                     }
                     let font_fp = font_fingerprint(&assets, &fonts)?;
+                    let store = SegmentStore::new(cache_dir, extension, &format!("{:?} {layout:?}", config.renderer));
                     let pix_fmt = effective_pixel_format(*codec, alpha_background, encoding.pixel_format);
                     let mut studio_json = Vec::new();
                     match &config.studio {
@@ -1309,24 +1324,26 @@ fn run_pass(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Erro
                         extension,
                         font_fingerprint: &font_fp,
                     };
-                    let mut files = Vec::with_capacity(counts.len());
+                    let mut keys = Vec::with_capacity(counts.len());
+                    let mut lanes = Vec::with_capacity(counts.len());
                     let dot_ext = if extension.is_empty() { String::new() } else { format!(".{extension}") };
                     for (index, (&start, &count)) in first.iter().zip(&counts).enumerate() {
                         let end = start + count.saturating_sub(1);
                         let key = segment_cache_key(&key_params, start, end);
-                        let final_path = segment_cache_path(&cache_dir, &key, extension);
-                        if config.frame_hashes.is_none() && is_cached_segment_file(&final_path) {
+                        let found = if config.frame_hashes.is_none() { store.find(&key) } else { None };
+                        keys.push(key);
+                        if let Some(finished) = found {
                             profiler.record_cache_hit();
                             cached_lanes[index] = true;
-                            files.push(final_path);
+                            lanes.push((finished, None));
                         } else {
                             let temp_path = tempfile::Builder::new()
                                 .prefix(".segment-")
                                 .suffix(&dot_ext)
-                                .tempfile_in(&cache_dir)
+                                .tempfile_in(store.dir())
                                 .map_err(|error| {
                                     Error::io(
-                                        format!("reserving cached segment {index} in {}", cache_dir.display()),
+                                        format!("reserving cached segment {index} in {}", store.dir().display()),
                                         error,
                                     )
                                 })?
@@ -1334,18 +1351,25 @@ fn run_pass(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Erro
                                 .keep()
                                 .map_err(|error| {
                                     Error::io(
-                                        format!("reserving cached segment {index} in {}", cache_dir.display()),
+                                        format!("reserving cached segment {index} in {}", store.dir().display()),
                                         error.error,
                                     )
                                 })?;
                             config.cancel.open_partial(temp_path.clone());
-                            cached_writes.push((
-                                SegmentCacheEntry { lane: index, final_path },
-                                PartialVideo { path: temp_path.clone(), cancel: config.cancel.clone(), keep: false },
-                            ));
-                            files.push(temp_path);
+                            let guard =
+                                PartialVideo { path: temp_path.clone(), cancel: config.cancel.clone(), keep: false };
+                            lanes.push((temp_path, Some(guard)));
                         }
                     }
+                    let commits = SegmentCommits {
+                        store,
+                        keys,
+                        lanes: Mutex::new(lanes),
+                        reads: [assets.reads(), kit_reads.clone()],
+                        gpu: paints_on_gpu.clone(),
+                    };
+                    let files = commits.files();
+                    segment_commits = Some(Arc::new(commits));
                     (files, Some(directory))
                 } else {
                     let files = (0..counts.len())
@@ -1381,7 +1405,7 @@ fn run_pass(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Erro
                 Box::new(DeferredAudio {
                     pending,
                     expected_meta: meta.clone(),
-                    assets: assets.clone(),
+                    assets: assets.unrecorded(),
                     decoders: decoders_killer.clone(),
                     range_start_s,
                     range_duration_s,
@@ -1390,7 +1414,7 @@ fn run_pass(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Erro
             let inputs = if silent || deferred_audio.is_some() {
                 Vec::new()
             } else {
-                audio_inputs(&audio, &assets, stepper.videos(), range_start_s, range_duration_s)?
+                audio_inputs(&audio, &assets.unrecorded(), stepper.videos(), range_start_s, range_duration_s)?
             };
             if let Some(directory) = directory {
                 let mut joined = settings.encoder(&temp, range.count(), true);
@@ -1458,6 +1482,7 @@ fn run_pass(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Erro
             cache: video.then(|| Arc::new(Mutex::new(FrameCache::default()))),
             profiler: profiler.clone(),
             cancel: config.cancel.clone(),
+            segments: segment_commits.clone(),
             hashes: config.frame_hashes.is_some(),
             flatten: video_flatten,
             opaque: !alpha_background,
@@ -1506,6 +1531,9 @@ fn run_pass(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Erro
                     }
                 }
                 let on_gpu = should_use_gpu(config.renderer, &parts, total)?;
+                if on_gpu || gains_from_gpu(&parts, total) {
+                    paints_on_gpu.store(true, Ordering::Release);
+                }
                 let opening = !lanes.is_open(lane);
                 if opening {
                     lanes.open(lane, &failures, &config.cancel)?;
@@ -1564,12 +1592,8 @@ fn run_pass(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Erro
         None => None,
     };
 
-    for (entry, mut seg_guard) in cached_writes {
-        commit_cached_segment(&seg_guard.path, &entry.final_path)?;
-        seg_guard.keep();
-        if let Some(plan) = join.as_mut() {
-            plan.files[entry.lane] = entry.final_path;
-        }
+    if let (Some(plan), Some(commits)) = (join.as_mut(), &segment_commits) {
+        plan.files = commits.files();
     }
     if let Some(mut guard) = partial.take() {
         if let Some(plan) = join.take() {
@@ -2073,6 +2097,7 @@ struct LaneShared {
     cache: Option<Arc<Mutex<FrameCache>>>,
     profiler: Arc<Profiler>,
     cancel: Cancel,
+    segments: Option<Arc<SegmentCommits>>,
     hashes: bool,
     flatten: bool,
     opaque: bool,
@@ -2258,6 +2283,7 @@ impl Lanes {
                                 let _ = events.send(Event::Encoders(vec![spawned.cancel_handle()]));
                                 let writer = OrderedWriter::new(spawned, 8)?;
                                 pump_frames(writer, jobs, hashes, first, total, events, cancel, flatten, profiler)
+                                    .map(|_| ())
                             };
                             if let Err(error) = run() {
                                 record_failure(&failures, error);
@@ -2280,13 +2306,18 @@ impl Lanes {
                     }
                     let _ = self.shared.events.send(Event::Encoders(vec![spawned.cancel_handle()]));
                     let writer = OrderedWriter::new(spawned, 8)?;
+                    let segments = self.shared.segments.clone();
                     thread::Builder::new()
                         .name(format!("supermotion-pump-{lane}"))
                         .spawn(move || {
                             let _done = done;
-                            if let Err(error) =
-                                pump_frames(writer, jobs, hashes, first, total, events, cancel, flatten, profiler)
-                            {
+                            let pumped =
+                                pump_frames(writer, jobs, hashes, first, total, events, cancel, flatten, profiler);
+                            let committed = pumped.and_then(|complete| match segments {
+                                Some(segments) if complete => segments.commit(lane),
+                                _ => Ok(()),
+                            });
+                            if let Err(error) = committed {
                                 record_failure(&failures, error);
                             }
                         })
@@ -2577,7 +2608,6 @@ impl Stepper {
         frames: Option<FrameSpan>,
         cancel: impl Fn() -> bool + Send + 'static,
     ) -> Result<Self, Error> {
-        let assets = AssetResolver::new(bundle.asset_root(), bundle.extensions.ui_sets())?;
         let viewport = Size::new(Points(1920.0), Points(1080.0));
         let fonts = shared_fonts.unwrap_or_else(|| Arc::new(FontRegistry::new(setup.system_fonts)));
         let mut driver = Driver::start_with(
@@ -2587,6 +2617,7 @@ impl Stepper {
             SkiaTextEngine::with_fonts(fonts.clone()).warnings(setup.warnings),
             DriverOptions { track_animations: false, delay_timeout: setup.delay_timeout },
         )?;
+        let assets = driver.assets();
         driver.set_fonts(fonts.clone());
         driver.share_kit_answers(answers);
         driver.set_cancel_check(cancel);
@@ -2730,11 +2761,16 @@ impl Stepper {
             if let Some(views) = self.gpu_views.as_mut() {
                 views.resolve(&mut list)?;
             }
-            if has_new_image(&list, &mut self.seen_images)
-                && let Some(error) = self.preloader.preload(&list).into_iter().next()
-            {
-                self.ready.store(false, Ordering::Relaxed);
-                return Err(Error::Render(error));
+            if has_new_image(&list, &mut self.seen_images) {
+                visit_image_files(&list, |key| {
+                    if let Ok(path) = self.preloader.image_path(key) {
+                        self.assets.note(&path);
+                    }
+                });
+                if let Some(error) = self.preloader.preload(&list).into_iter().next() {
+                    self.ready.store(false, Ordering::Relaxed);
+                    return Err(Error::Render(error));
+                }
             }
             let hash = list.hash();
             subframes.push(list, hash);
@@ -2987,9 +3023,35 @@ fn check_output(output: &Path) -> Result<(), Error> {
     Ok(())
 }
 
-struct SegmentCacheEntry {
-    lane: usize,
-    final_path: PathBuf,
+struct SegmentCommits {
+    store: SegmentStore,
+    keys: Vec<String>,
+    lanes: Mutex<Vec<(PathBuf, Option<PartialVideo>)>>,
+    reads: [Reads; 2],
+    gpu: Arc<AtomicBool>,
+}
+
+impl SegmentCommits {
+    fn lanes(&self) -> MutexGuard<'_, Vec<(PathBuf, Option<PartialVideo>)>> {
+        self.lanes.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn files(&self) -> Vec<PathBuf> {
+        self.lanes().iter().map(|(file, _)| file.clone()).collect()
+    }
+
+    fn commit(&self, lane: usize) -> Result<(), Error> {
+        let encoded = self.lanes()[lane].0.clone();
+        let gpu = self.gpu.load(Ordering::Acquire);
+        let Some(stored) = self.store.store(&self.keys[lane], &encoded, &self.reads, gpu)? else {
+            return Ok(());
+        };
+        let (_, guard) = std::mem::replace(&mut self.lanes()[lane], (stored, None));
+        if let Some(mut guard) = guard {
+            guard.keep();
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -3118,7 +3180,6 @@ fn font_fingerprint(assets: &AssetResolver, fonts: &FontRegistry) -> Result<[u8;
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"supermotion-fonts-v1");
     hasher.update(&[u8::from(fonts.system_fonts())]);
-    hasher.update(&fonts.version().to_le_bytes());
 
     let fonts_dir = assets.root().join("fonts");
     let mut local_paths = Vec::new();
@@ -3190,28 +3251,6 @@ fn segment_cache_key(params: &SegmentKeyParams<'_>, start_frame: u32, end_frame:
     hasher.finalize().to_hex().to_string()
 }
 
-fn segment_cache_path(cache_dir: &Path, key: &str, extension: &str) -> PathBuf {
-    if extension.is_empty() { cache_dir.join(key) } else { cache_dir.join(format!("{key}.{extension}")) }
-}
-
-fn is_cached_segment_file(path: &Path) -> bool {
-    std::fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.len() > 0)
-}
-
-fn commit_cached_segment(temp: &Path, final_path: &Path) -> Result<(), Error> {
-    match std::fs::rename(temp, final_path) {
-        Ok(()) => Ok(()),
-        Err(error) => {
-            if is_cached_segment_file(final_path) {
-                let _ = std::fs::remove_file(temp);
-                Ok(())
-            } else {
-                Err(Error::io(format!("saving cached segment {}", final_path.display()), error))
-            }
-        }
-    }
-}
-
 fn drain_ordered_frames(
     jobs: Receiver<FrameJob>,
     first: u32,
@@ -3260,7 +3299,7 @@ fn pump_frames(
     cancel: Cancel,
     flatten: bool,
     profiler: Arc<Profiler>,
-) -> Result<(), Error> {
+) -> Result<bool, Error> {
     let sender = writer.sender();
     let result = drain_ordered_frames(jobs, first, total, &cancel, flatten, |index, frame, duplicate| {
         write_frame(&sender, hashes, &events, first, index, frame, duplicate, &profiler)
@@ -3278,7 +3317,7 @@ fn pump_frames(
     match (result, finished) {
         (Err(error), Err(finish)) if writer_stopped(&error, WRITER_STOPPED) => Err(finish),
         (Err(error), _) => Err(error),
-        (Ok(_), finished) => finished.map(|_| ()),
+        (Ok(complete), finished) => finished.map(|_| complete),
     }
 }
 
@@ -4204,7 +4243,9 @@ fn envelope_gain(points: &[(f64, f64)], time: f64) -> f64 {
 
 pub(crate) fn resolve_media(src: &str, assets: &AssetResolver, what: &str) -> Result<PathBuf, Error> {
     if crate::remote::is_remote(src) {
-        return crate::remote::fetch(src);
+        let path = crate::remote::fetch(src)?;
+        assets.note(&path);
+        return Ok(path);
     }
     if src.starts_with("data:") {
         return Err(Error::invalid(format!(
@@ -4220,6 +4261,7 @@ pub(crate) fn resolve_media(src: &str, assets: &AssetResolver, what: &str) -> Re
     };
     // why: Windows canonical paths carry a \\?\ prefix, which ffmpeg does not accept.
     let path = strip_verbatim(path);
+    assets.note(&path);
     let metadata =
         std::fs::metadata(&path).map_err(|error| Error::io(format!("reading {what} {}", path.display()), error))?;
     if !metadata.is_file() {
@@ -4261,18 +4303,21 @@ fn fps_from_f64(fps: f64) -> Result<Fps, Error> {
 
 fn has_new_image(list: &DisplayList, seen: &mut FxHashSet<Arc<str>>) -> bool {
     let mut new = false;
-    let mut see = |key: &Arc<str>| {
+    visit_image_files(list, |key| {
         if !seen.contains(key) {
             seen.insert(Arc::clone(key));
             new = true;
         }
-    };
+    });
+    new
+}
+
+fn visit_image_files(list: &DisplayList, mut see: impl FnMut(&Arc<str>)) {
     list.visit(&mut |item| match item {
         DisplayItem::Image(image) if image.pixels.is_none() => see(&image.key),
         DisplayItem::Canvas(canvas) => canvas.drawing.images().for_each(|image| see(&image.uri)),
         _ => {}
     });
-    new
 }
 
 fn write_hashes(path: &Path, hashes: &BTreeMap<u32, [u8; 32]>) -> Result<(), Error> {
@@ -4765,6 +4810,7 @@ mount(() => <Composition id="c" component={Comp} width={64} height={64} fps={30}
             cache: None,
             profiler: Arc::default(),
             cancel: Cancel::new(),
+            segments: None,
             hashes: false,
             flatten: false,
             opaque: false,
