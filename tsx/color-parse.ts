@@ -26,3 +26,7 @@ export function parseColor(text: string, component: string): Rgba {
     `${component}: unknown color "${text}"; supported: #rgb, #rgba, #rrggbb, #rrggbbaa, rgb(r, g, b), rgba(r, g, b, a), transparent`,
   );
 }
+
+export function fadedColor(color: string, opacity: number): string {
+  return opacity >= 1 ? color : `color-mix(in srgb, ${color} ${opacity * 100}%, transparent)`;
+}

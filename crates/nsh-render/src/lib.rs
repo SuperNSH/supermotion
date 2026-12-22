@@ -26,12 +26,13 @@ pub use fonts::{DEFAULT_FONT_FAMILY, FontRegistry, SERIF_FONT_FAMILY, TextOutlin
 pub use gpu::{Gpu, NO_ADAPTER, Picture, RenderedFrame};
 pub use gpu_context::{NO_GANESH, QueueGuard, SharedGpuContext};
 pub use gpu_view::{GPU_VIEW_FRAME, GpuViewTextures, GpuViews};
-pub use images::ImageStore;
+pub use images::{ImageStore, StillSvg};
 pub use lottie::{
-    LottieAnimation, LottieDirection, LottieInfo, LottieMarker, LottieOptions, LottieResizeMode, LottieScene,
+    LottieAnimation, LottieDirection, LottieInfo, LottieLoop, LottieMarker, LottieOptions, LottieOverrides,
+    LottieResizeMode, LottieScene, LottieSource, LottieTheme,
 };
+pub use nsh_scene::display::ParagraphLayout as SkiaTextLayout;
 pub use painter::{Painter, SkiaImageContext, SkiaImageSource, TextureSource};
 pub use skia_safe::Image as SkiaImage;
-pub use text::{
-    ShapedBox, ShapedLine, ShapedText, SkiaPrepared, SkiaTextEngine, SkiaTextLayout, TextShape, TextShaper,
-};
+pub use svg_motion::{MOVED_SVG, MovingSvg};
+pub use text::{ShapedBox, ShapedLine, ShapedText, SkiaPrepared, SkiaTextEngine, TextShape, TextShaper};

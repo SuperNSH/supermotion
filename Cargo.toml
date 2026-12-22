@@ -28,6 +28,7 @@ oxc = { version = "=0.153.0", default-features = false, features = ["ast_visit"]
 base64 = "0.22"
 blake3 = "1"
 flate2 = "1"
+rquickjs = { package = "quickjs-jit", version = "=0.15.1", default-features = false, features = ["std"] }
 ctrlc = { version = "3", features = ["termination"] }
 log = "0.4"
 libc = "0.2"

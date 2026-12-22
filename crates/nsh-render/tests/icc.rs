@@ -42,6 +42,7 @@ fn painted(mut painter: Painter, image: &[u8]) -> [u8; 3] {
         opacity: 1.0,
         tint: None,
         blur: 0.0,
+        pixelated: false,
         pixels: None,
     })));
     let mut frame = vec![0; (SIDE * SIDE * 4) as usize];

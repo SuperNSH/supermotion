@@ -1,0 +1,489 @@
+use serde_json::json;
+
+use super::*;
+
+const SIZE: usize = 16;
+
+fn expect_error<T>(result: Result<T, String>) -> String {
+    result.err().expect("an error")
+}
+
+fn parse(root: &Value) -> Result<Arc<LottieAnimation>, String> {
+    parse_animation(root.to_string().as_bytes(), &LottieSource::default())
+}
+
+fn animation(layers: Value, more: Value) -> Value {
+    let mut root =
+        json!({"v": "5.7.4", "fr": 30, "ip": 0, "op": 30, "w": SIZE, "h": SIZE, "assets": [], "layers": layers});
+    root.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+    root
+}
+
+fn still(root: &Value, frame: f64) -> Result<Vec<u8>, String> {
+    let options = LottieOptions::default();
+    LottieScene {
+        animation: parse(root)?,
+        frame,
+        fps: 30.0,
+        options,
+        pixel_size: (SIZE as u32, SIZE as u32),
+        font_version: 0,
+    }
+    .render_rgba()
+}
+
+fn pixel(rgba: &[u8], x: usize, y: usize) -> [u8; 4] {
+    std::array::from_fn(|channel| rgba[(y * SIZE + x) * 4 + channel])
+}
+
+fn draw(layers: Value) -> Vec<u8> {
+    still(&animation(layers, json!({})), 0.0).unwrap()
+}
+
+fn rect(x: f64, y: f64, width: f64, height: f64) -> Value {
+    json!({"ty": "rc", "p": {"k": [x + width / 2.0, y + height / 2.0]}, "s": {"k": [width, height]}, "r": {"k": 0}})
+}
+
+fn fill(rgb: [f64; 3]) -> Value {
+    json!({"ty": "fl", "c": {"k": rgb}, "o": {"k": 100}, "r": 1})
+}
+
+fn shapes(items: Value) -> Value {
+    json!({"ty": 4, "nm": "Shapes", "shapes": items})
+}
+
+fn solid(color: &str, more: Value) -> Value {
+    let mut layer = json!({"ty": 1, "nm": "Solid", "sc": color, "sw": SIZE, "sh": SIZE});
+    layer.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+    layer
+}
+
+fn square(x: f64, y: f64, size: f64) -> Value {
+    json!({"c": true, "v": [[x, y], [x + size, y], [x + size, y + size], [x, y + size]],
+           "i": [[0, 0], [0, 0], [0, 0], [0, 0]], "o": [[0, 0], [0, 0], [0, 0], [0, 0]]})
+}
+
+fn mask(mode: &str, path: Value, more: Value) -> Value {
+    let mut mask = json!({"mode": mode, "pt": {"k": path}, "o": {"k": 100}});
+    mask.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+    mask
+}
+
+fn near(actual: [u8; 4], expected: [u8; 4], tolerance: u8) {
+    let close = actual.iter().zip(expected).all(|(a, b)| a.abs_diff(b) <= tolerance);
+    assert!(close, "{actual:?} is not {expected:?}");
+}
+
+const RED: [u8; 4] = [255, 0, 0, 255];
+const BLUE: [u8; 4] = [0, 0, 255, 255];
+const CLEAR: [u8; 4] = [0, 0, 0, 0];
+
+#[test]
+fn json_that_cannot_be_read_and_oversized_files_are_refused() {
+    let source = LottieSource::default();
+    assert!(expect_error(parse_animation(b"{ nope", &source)).contains("JSON"));
+    assert!(expect_error(inspect(&vec![b' '; MAX_SOURCE_BYTES + 1], None)).contains("limit"));
+}
+
+#[test]
+fn inspect_reads_metadata_and_markers() {
+    let root = animation(
+        json!([]),
+        json!({
+            "ip": 10, "op": 130, "w": 640.123456789, "h": 360, "markers": [{"cm": "start", "tm": 20, "dr": 5}]
+        }),
+    );
+    let info = inspect(root.to_string().as_bytes(), None).unwrap();
+    assert_eq!((info.width, info.height, info.fps), (640.123456789, 360.0, 30.0));
+    assert_eq!((info.frames, info.duration), (120.0, 4.0));
+    assert_eq!(info.markers, [LottieMarker { name: "start".to_owned(), frame: 10.0, duration_in_frames: 5.0 }]);
+}
+
+#[test]
+fn gradient_stop_counts_are_bounded() {
+    for count in [1.0e9, 1000.0] {
+        let gradient = json!({"ty": "gf", "o": {"k": 100}, "s": {"k": [0, 0]}, "e": {"k": [16, 0]}, "t": 1,
+            "g": {"p": count, "k": {"k": [0, 1, 0, 0, 1, 0, 0, 1]}}});
+        let error = expect_error(parse(&animation(json!([shapes(json!([gradient]))]), json!({}))));
+        assert!(error.contains("gradient") && error.contains("stops"), "{error}");
+    }
+}
+
+#[test]
+fn nested_repeaters_stay_within_the_render_budget() {
+    let repeat = json!({"ty": "rp", "m": 1, "c": {"k": 100}, "o": {"k": 0}, "tr": {"p": {"k": [1, 0]}}});
+    let items = json!([rect(0.0, 0.0, 1.0, 1.0), fill([1.0; 3]), repeat, repeat, repeat]);
+    let error = expect_error(still(&animation(json!([shapes(items)]), json!({})), 0.0));
+    assert!(error.contains("budget"), "{error}");
+}
+
+#[test]
+fn cache_keys_hold_the_exact_time() {
+    let animation = parse(&animation(json!([]), json!({"fr": 1, "op": 1000}))).unwrap();
+    let key = |frame: f64| {
+        let options = LottieOptions::default();
+        LottieScene { animation: animation.clone(), frame, fps: 1.0, options, pixel_size: (16, 16), font_version: 0 }
+            .cache_key()
+            .unwrap()
+    };
+    assert_ne!(key(100.0), key(100.000001));
+    assert_eq!(key(100.0), key(100.0));
+}
+
+#[test]
+fn loops_can_be_counted_and_never_leave_the_animation() {
+    let at =
+        |elapsed: f64, looped: LottieLoop, direction: LottieDirection| position_of(elapsed, 10.0, looped, direction);
+    use LottieDirection::{Alternate, Forward, Reverse};
+    assert_eq!(at(25.0, LottieLoop::Once, Forward), 9.0);
+    assert_eq!(at(15.0, LottieLoop::Times(2), Forward), 5.0);
+    assert_eq!(at(25.0, LottieLoop::Times(2), Forward), 9.0);
+    assert_eq!(at(12.0, LottieLoop::Times(2), Alternate), 7.0);
+    assert_eq!(at(99.0, LottieLoop::Times(2), Alternate), 0.0);
+    assert_eq!(at(19.6, LottieLoop::Forever, Alternate), 0.0);
+    assert_eq!(at(3.0, LottieLoop::Forever, Reverse), 6.0);
+}
+
+#[test]
+fn a_marker_chooses_its_own_range() {
+    let markers = json!([{"cm": "in", "tm": 0, "dr": 0}, {"cm": "hold", "tm": 10, "dr": 5}]);
+    let animation = parse(&animation(json!([]), json!({ "markers": markers }))).unwrap();
+    let at = |marker: &str, frame: f64| {
+        let options = LottieOptions { marker: Some(marker.to_owned()), ..Default::default() };
+        LottieScene { animation: animation.clone(), frame, fps: 30.0, options, pixel_size: (16, 16), font_version: 0 }
+            .root_time()
+    };
+    assert_eq!((at("in", 20.0), at("hold", 2.0), at("hold", 20.0)), (Ok(9.0), Ok(12.0), Ok(14.0)));
+    let error = at("out", 0.0).unwrap_err();
+    assert!(error.contains("\"out\"") && error.contains("in, hold"), "{error}");
+}
+
+#[test]
+fn a_stretched_layer_keeps_its_own_keyframes_in_composition_time() {
+    let moving = json!({"o": {"a": 1, "k": [{"t": 0, "s": [0], "h": 1}, {"t": 10, "s": [100], "h": 1}]}});
+    let root =
+        animation(json!([solid("#ff0000", json!({"ks": moving, "sr": 2, "st": 5, "ip": 0, "op": 30}))]), json!({}));
+    assert_eq!(pixel(&still(&root, 9.0).unwrap(), 8, 8), CLEAR);
+    assert_eq!(pixel(&still(&root, 10.0).unwrap(), 8, 8), RED);
+}
+
+#[test]
+fn a_precomposition_plays_in_its_own_stretched_time() {
+    let inner = json!([solid("#ff0000", json!({"ip": 4, "op": 30}))]);
+    let more = json!({"assets": [{"id": "inner", "layers": inner}]});
+    let root = animation(json!([{"ty": 0, "nm": "Inner", "refId": "inner", "w": 16, "h": 16, "st": 2, "sr": 2}]), more);
+    assert_eq!(pixel(&still(&root, 9.0).unwrap(), 8, 8), CLEAR);
+    assert_eq!(pixel(&still(&root, 10.0).unwrap(), 8, 8), RED);
+}
+
+#[test]
+fn overlapping_shapes_fade_as_one_layer() {
+    let items =
+        json!([rect(0.0, 0.0, 10.0, 16.0), fill([1.0, 0.0, 0.0]), rect(6.0, 0.0, 10.0, 16.0), fill([0.0, 0.0, 1.0])]);
+    let mut layer = shapes(items);
+    layer["ks"] = json!({"o": {"k": 50}});
+    let rgba = draw(json!([layer]));
+    near(pixel(&rgba, 8, 8), [128, 0, 0, 128], 1);
+    near(pixel(&rgba, 14, 8), [0, 0, 128, 128], 1);
+}
+
+#[test]
+fn a_faint_mask_hides_everything_outside_it() {
+    let masked = json!({"masksProperties": [mask("a", square(0.0, 0.0, 8.0), json!({"o": {"k": 50}}))]});
+    let rgba = draw(json!([solid("#ff0000", masked)]));
+    near(pixel(&rgba, 4, 4), [128, 0, 0, 128], 1);
+    assert_eq!(pixel(&rgba, 12, 12), CLEAR);
+}
+
+#[test]
+fn every_mask_mode_combines_with_the_one_before() {
+    let shown = |mode: &str| {
+        let masks = json!([
+            mask("a", square(0.0, 0.0, 10.0), json!({"o": {"k": 60}})),
+            mask(mode, square(6.0, 6.0, 10.0), json!({}))
+        ]);
+        let rgba = draw(json!([solid("#ff0000", json!({ "masksProperties": masks }))]));
+        [pixel(&rgba, 2, 2)[3], pixel(&rgba, 8, 8)[3], pixel(&rgba, 14, 14)[3]]
+    };
+    assert_eq!(shown("a"), [153, 255, 255]);
+    assert_eq!(shown("s"), [153, 0, 0]);
+    assert_eq!(shown("i"), [0, 153, 0]);
+    assert_eq!(shown("l"), [153, 255, 255]);
+    assert_eq!(shown("d"), [0, 153, 0]);
+    assert_eq!(shown("f"), [153, 102, 255]);
+    assert_eq!(shown("n"), [153, 153, 0]);
+}
+
+#[test]
+fn a_mask_can_grow_shrink_invert_and_soften() {
+    let shown = |more: Value| {
+        let masks = json!([mask("a", square(4.0, 4.0, 8.0), more)]);
+        let rgba = draw(json!([solid("#ff0000", json!({ "masksProperties": masks }))]));
+        [pixel(&rgba, 2, 8)[3], pixel(&rgba, 5, 8)[3], pixel(&rgba, 8, 8)[3]]
+    };
+    assert_eq!(shown(json!({})), [0, 255, 255]);
+    assert_eq!(shown(json!({"x": {"k": 3}})), [255, 255, 255]);
+    assert_eq!(shown(json!({"x": {"k": -2}})), [0, 0, 255]);
+    assert_eq!(shown(json!({"inv": true})), [255, 0, 0]);
+    let soft = shown(json!({"f": {"k": [6, 6]}}));
+    assert!(soft[0] > 0 && soft[0] < soft[1] && soft[1] < 255, "{soft:?}");
+}
+
+#[test]
+fn mattes_cut_by_alpha_or_brightness_and_their_opposites() {
+    let half = shapes(json!([rect(0.0, 0.0, 8.0, 16.0), fill([1.0; 3]), rect(8.0, 0.0, 4.0, 16.0), fill([0.0; 3])]));
+    let shown = |kind: u8| {
+        let mut source = half.clone();
+        source["td"] = json!(1);
+        let rgba = draw(json!([source, solid("#ff0000", json!({ "tt": kind }))]));
+        [pixel(&rgba, 4, 8)[3], pixel(&rgba, 10, 8)[3], pixel(&rgba, 14, 8)[3]]
+    };
+    assert_eq!(shown(1), [255, 255, 0]);
+    assert_eq!(shown(2), [0, 0, 255]);
+    assert_eq!(shown(3), [255, 0, 0]);
+    assert_eq!(shown(4), [0, 255, 255]);
+}
+
+#[test]
+fn a_half_transparent_white_matte_lets_half_through() {
+    let source = solid("#ffffff", json!({"td": 1, "ks": {"o": {"k": 50}}}));
+    near(pixel(&draw(json!([source, solid("#ff0000", json!({"tt": 3}))])), 8, 8), [128, 0, 0, 128], 1);
+}
+
+#[test]
+fn a_matte_can_come_from_a_named_layer_and_loops_are_refused() {
+    let mut source = shapes(json!([rect(0.0, 0.0, 8.0, 16.0), fill([1.0; 3])]));
+    source["ind"] = json!(7);
+    let rgba = draw(json!([solid("#ff0000", json!({"tt": 1, "tp": 7, "ind": 1})), source]));
+    assert_eq!((pixel(&rgba, 4, 8), pixel(&rgba, 12, 8)), (RED, CLEAR));
+    let loops = json!([solid("#ff0000", json!({"tt": 1, "tp": 1, "ind": 1}))]);
+    let root = animation(json!([solid("#0000ff", json!({"tt": 1, "tp": 1, "ind": 2})), loops[0]]), json!({}));
+    assert!(expect_error(still(&root, 0.0)).contains("form a loop"));
+}
+
+#[test]
+fn blend_modes_reach_the_layers_below() {
+    let shown =
+        |mode: u8| pixel(&draw(json!([solid("#804020", json!({ "bm": mode })), solid("#c08040", json!({}))])), 8, 8);
+    near(shown(1), [96, 32, 8, 255], 1);
+    near(shown(2), [224, 160, 88, 255], 1);
+    near(shown(10), [64, 64, 32, 255], 1);
+    near(shown(16), [255, 192, 96, 255], 1);
+    near(shown(17), [255, 0, 0, 255], 1);
+}
+
+#[test]
+fn a_camera_and_depth_change_size_and_order() {
+    let card = |color: &str, z: f64| {
+        solid(
+            color,
+            json!({
+                "ddd": 1, "sw": 8, "sh": 8, "ks": {"p": {"k": [8, 8, z]}, "a": {"k": [4, 4, 0]}}
+            }),
+        )
+    };
+    let camera = json!({"ty": 13, "nm": "Camera", "ddd": 1, "pe": {"k": 100}, "ks": {"p": {"k": [8, 8, -100]}, "a": {"k": [8, 8, 0]}}});
+    let rgba = draw(json!([camera, card("#ff0000", 100.0), card("#0000ff", 0.0)]));
+    assert_eq!(pixel(&rgba, 8, 8), BLUE, "the nearer layer is on top though it is listed below");
+    let rgba = draw(json!([camera, card("#ff0000", 100.0)]));
+    assert_eq!((pixel(&rgba, 8, 8), pixel(&rgba, 5, 8)), (RED, CLEAR), "twice the distance is half the size");
+}
+
+#[test]
+fn a_turned_card_shows_perspective() {
+    let turned = solid(
+        "#ff0000",
+        json!({
+            "ddd": 1, "ks": {"p": {"k": [8, 8, 0]}, "a": {"k": [8, 8, 0]}, "ry": {"k": 60}}
+        }),
+    );
+    let rgba = draw(json!([turned]));
+    let height = |x: usize| (0..SIZE).filter(|y| pixel(&rgba, x, *y)[3] > 127).count();
+    assert_ne!(height(5), height(10));
+    assert_eq!(pixel(&rgba, 1, 8), CLEAR);
+}
+
+#[test]
+fn colour_effects_change_the_layer() {
+    let shown = |effect: Value| pixel(&draw(json!([solid("#ffffff", json!({ "ef": [effect] }))])), 8, 8);
+    let values = |list: Value| -> Value {
+        list.as_array().unwrap().iter().map(|value| json!({"ty": 0, "v": {"k": value}})).collect()
+    };
+    let filled = json!({"ty": 21, "nm": "Fill", "ef": values(json!([0, 0, [1, 0, 0, 1], 0, 0, 0, 1]))});
+    assert_eq!(shown(filled), RED);
+    let tint = json!({"ty": 20, "nm": "Tint", "ef": values(json!([[0, 0, 0, 1], [0, 0, 1, 1], 100]))});
+    assert_eq!(shown(tint), BLUE);
+    let tritone =
+        json!({"ty": 23, "nm": "Tritone", "ef": values(json!([[1, 0, 0, 1], [0, 1, 0, 1], [0, 0, 1, 1], 0]))});
+    assert_eq!(shown(tritone), RED);
+}
+
+#[test]
+fn a_shadow_falls_where_after_effects_puts_it() {
+    let values: Value = json!([[1, 0, 0, 1], 255, 90, 6, 0, 0])
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|value| json!({"ty": 0, "v": {"k": value}}))
+        .collect();
+    let mut layer = shapes(json!([rect(2.0, 6.0, 4.0, 4.0), fill([0.0, 0.0, 1.0])]));
+    layer["ef"] = json!([{"ty": 25, "nm": "Shadow", "ef": values}]);
+    let rgba = draw(json!([layer]));
+    assert_eq!((pixel(&rgba, 4, 8), pixel(&rgba, 10, 8), pixel(&rgba, 4, 13)), (BLUE, RED, CLEAR));
+}
+
+#[test]
+fn a_blur_softens_an_edge() {
+    let values: Value =
+        json!([10, 1, 0]).as_array().unwrap().iter().map(|value| json!({"ty": 0, "v": {"k": value}})).collect();
+    let mut layer = shapes(json!([rect(0.0, 0.0, 8.0, 16.0), fill([1.0, 0.0, 0.0])]));
+    layer["ef"] = json!([{"ty": 29, "nm": "Blur", "ef": values}]);
+    let rgba = draw(json!([layer]));
+    let edge = [pixel(&rgba, 6, 8)[3], pixel(&rgba, 9, 8)[3]];
+    assert!(edge[0] < 255 && edge[0] > edge[1] && edge[1] > 0, "{edge:?}");
+}
+
+#[test]
+fn an_effect_or_style_that_cannot_be_drawn_is_named() {
+    let effect = json!([solid("#ffffff", json!({"ef": [{"ty": 33, "nm": "Twirl"}]}))]);
+    let error = expect_error(parse(&animation(effect, json!({}))));
+    assert!(error.contains("\"Solid\"") && error.contains("Twirl"), "{error}");
+    let style = json!([solid("#ffffff", json!({"sy": [{"ty": 5, "nm": "Bevel"}]}))]);
+    let error = expect_error(parse(&animation(style, json!({}))));
+    assert!(error.contains("\"Solid\"") && error.contains("Bevel"), "{error}");
+}
+
+#[test]
+fn layer_styles_draw_below_and_above_the_layer() {
+    let styled = |style: Value| {
+        let mut layer = shapes(json!([rect(4.0, 4.0, 8.0, 8.0), fill([0.0, 0.0, 1.0])]));
+        layer["sy"] = json!([style]);
+        draw(json!([layer]))
+    };
+    let color = json!({"k": [1, 0, 0, 1]});
+    let shadow = styled(
+        json!({"ty": 1, "nm": "Shadow", "c": color, "o": {"k": 100}, "a": {"k": 180}, "d": {"k": 3}, "s": {"k": 0}}),
+    );
+    assert_eq!((pixel(&shadow, 8, 8), pixel(&shadow, 13, 8), pixel(&shadow, 2, 8)), (BLUE, RED, CLEAR));
+    let overlay = styled(json!({"ty": 7, "nm": "Overlay", "c": color, "so": {"k": 100}, "o": {"k": 100}}));
+    assert_eq!((pixel(&overlay, 8, 8), pixel(&overlay, 2, 8)), (RED, CLEAR));
+    let outline = styled(json!({"ty": 0, "nm": "Stroke", "c": color, "s": {"k": 2}}));
+    assert_eq!((pixel(&outline, 8, 8), pixel(&outline, 3, 8)[0] > 250), (BLUE, true));
+    let edge = [pixel(&outline, 2, 8)[3], pixel(&outline, 1, 8)[3], pixel(&outline, 0, 8)[3]];
+    assert!(edge[0] > 180 && edge[1] < 80 && edge[2] < 5, "the outline is two units wide with a soft edge: {edge:?}");
+}
+
+#[test]
+fn an_expression_moves_a_layer_on_every_thread_alike() {
+    let ks = json!({"p": {"k": [0, 0], "x": "[time * 30, 0]"}});
+    let root = animation(json!([solid("#ff0000", json!({ "ks": ks }))]), json!({}));
+    let here = still(&root, 8.0).unwrap();
+    assert_eq!((pixel(&here, 7, 8), pixel(&here, 8, 8)), (CLEAR, RED));
+    let there = std::thread::spawn(move || still(&root, 8.0).unwrap()).join().unwrap();
+    assert_eq!(here, there);
+}
+
+#[test]
+fn an_archive_draws_its_animation_with_its_image_and_theme() {
+    let mut png = Vec::new();
+    let mut surface = raster_n32_premul((1, 1)).unwrap();
+    surface.canvas().clear(Color::RED);
+    png.extend_from_slice(&surface.image_snapshot().encode(None, skia_safe::EncodedImageFormat::PNG, None).unwrap());
+    let inner = animation(
+        json!([
+            {"ty": 4, "nm": "Box", "shapes": [rect(8.0, 0.0, 8.0, 16.0), {"ty": "fl", "c": {"sid": "ink", "k": [0, 0, 0]}, "o": {"k": 100}}]},
+            {"ty": 2, "nm": "Photo", "refId": "photo"}
+        ]),
+        json!({"assets": [{"id": "photo", "w": 8, "h": 16, "u": "", "p": "red.png"}]}),
+    );
+    let theme = json!({"rules": [{"id": "ink", "type": "Color", "value": [0, 0, 1]}]});
+    let manifest =
+        json!({"version": "2", "animations": [{"id": "main", "initialTheme": "blue"}], "themes": [{"id": "blue"}]});
+    let (manifest, inner, theme) = (manifest.to_string(), inner.to_string(), theme.to_string());
+    let bytes = archive::tests::zip(&[
+        ("manifest.json", manifest.as_bytes()),
+        ("a/main.json", inner.as_bytes()),
+        ("t/blue.json", theme.as_bytes()),
+        ("i/red.png", &png),
+    ]);
+    let info = inspect(&bytes, None).unwrap();
+    assert_eq!((info.animations, info.themes), (vec!["main".to_owned()], vec!["blue".to_owned()]));
+    let shown = |theme: LottieTheme| {
+        let source = LottieSource { overrides: LottieOverrides { theme, ..Default::default() }, ..Default::default() };
+        let animation = parse_animation(&bytes, &source).unwrap();
+        let options = LottieOptions::default();
+        LottieScene { animation, frame: 0.0, fps: 30.0, options, pixel_size: (16, 16), font_version: 0 }
+            .render_rgba()
+            .unwrap()
+    };
+    let themed = shown(LottieTheme::Initial);
+    assert_eq!((pixel(&themed, 4, 8), pixel(&themed, 12, 8)), (RED, BLUE));
+    assert_eq!(pixel(&shown(LottieTheme::Off), 12, 8), [0, 0, 0, 255]);
+}
+
+fn text_layer(doc: Value, more: Value) -> Value {
+    let mut own = json!({"t": "HH", "f": "Inter", "s": 10, "fc": [1, 0, 0], "j": 0, "tr": 0, "lh": 12});
+    own.as_object_mut().unwrap().extend(doc.as_object().unwrap().clone());
+    let mut text = json!({"d": {"k": [{"t": 0, "s": own}]}});
+    text.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+    json!({"ty": 5, "nm": "Title", "ks": {"p": {"k": [0, 12]}}, "t": text})
+}
+
+fn inked(rgba: &[u8], columns: std::ops::Range<usize>) -> usize {
+    columns.map(|x| (0..SIZE).filter(|y| pixel(rgba, x, *y)[3] > 64).count()).sum()
+}
+
+#[test]
+fn an_animator_changes_only_the_letters_its_range_covers() {
+    let faded = json!({"a": [{"nm": "Fade", "a": {"o": {"k": 0}}, "s": {"t": 0, "b": 1, "r": 2, "sh": 1, "s": {"k": 0}, "e": {"k": 1}, "a": {"k": 100}}}]});
+    let plain = draw(json!([text_layer(json!({}), json!({}))]));
+    let animated = draw(json!([text_layer(json!({}), faded)]));
+    assert!(inked(&plain, 0..7) > 10);
+    assert_eq!(inked(&animated, 0..7), 0);
+    assert_eq!(inked(&animated, 8..16), inked(&plain, 8..16));
+}
+
+#[test]
+fn text_wraps_inside_its_box() {
+    let boxed = |width: f64| {
+        let doc = json!({"t": "HH HH", "s": 5, "lh": 6, "sz": [width, 20], "ps": [0, 0]});
+        let mut layer = text_layer(doc, json!({}));
+        layer["ks"] = json!({"p": {"k": [0, 0]}});
+        let rgba = draw(json!([layer]));
+        (0..SIZE).filter(|y| (0..SIZE).any(|x| pixel(&rgba, x, *y)[3] > 100)).max().unwrap()
+    };
+    assert!(boxed(10.0) >= boxed(100.0) + 5);
+}
+
+#[test]
+fn text_follows_a_mask_and_can_have_an_outline() {
+    let line = json!({"c": false, "v": [[8, 0], [8, 16]], "i": [[0, 0], [0, 0]], "o": [[0, 0], [0, 0]]});
+    let mut layer = text_layer(
+        json!({"t": "HHH", "s": 6}),
+        json!({"p": {"m": 0, "f": {"k": 0}, "l": {"k": 0}, "a": {"k": 0}, "p": {"k": 1}, "r": {"k": 0}}}),
+    );
+    layer["ks"] = json!({});
+    layer["masksProperties"] = json!([mask("n", line, json!({}))]);
+    let rgba = draw(json!([layer]));
+    let rows = (0..SIZE).filter(|y| (0..SIZE).any(|x| pixel(&rgba, x, *y)[3] > 100)).count();
+    assert!(rows > 9, "the letters run down the path: {rows}");
+    let outlined = draw(json!([text_layer(json!({"sc": [0, 0, 1], "sw": 2, "of": true}), json!({}))]));
+    assert!(outlined.as_chunks::<4>().0.iter().any(|pixel| pixel[2] > 200 && pixel[0] < 60));
+}
+
+#[test]
+fn a_letter_no_font_can_draw_is_an_error() {
+    let error = expect_error(still(
+        &animation(json!([text_layer(json!({"t": "\u{0627}\u{0628}"}), json!({}))]), json!({})),
+        0.0,
+    ));
+    assert!(error.contains("\"Title\"") && error.contains("shaper"), "{error}");
+}
+
+#[test]
+fn a_group_transform_that_overflows_is_an_error() {
+    let transform = json!({"ty": "tr", "a": {"k": [1.0e10, 0]}, "s": {"k": [1.0e308, 100]}});
+    let group = json!({"ty": "gr", "it": [rect(0.0, 0.0, 4.0, 4.0), fill([1.0, 0.0, 0.0]), transform]});
+    let error = expect_error(still(&animation(json!([shapes(json!([group]))]), json!({})), 0.0));
+    assert!(error.contains("not finite"), "{error}");
+}

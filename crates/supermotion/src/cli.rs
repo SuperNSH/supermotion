@@ -10,6 +10,7 @@ use std::{
     time::Duration,
 };
 
+use crate::progress_lines::ProgressLines;
 use crate::remote::{self, RemoteAccess};
 use crate::render::draft_scale;
 use crate::{
@@ -112,6 +113,8 @@ enum Cmd {
     Preview(PreviewArgs),
     #[command(hide = true, name = "preview-3d")]
     Preview3d(Preview3dArgs),
+    #[command(hide = true, name = "studio-host")]
+    StudioHost(StudioHostArgs),
     /// Print the compositions and what the first frames commit.
     Dev(DevArgs),
     /// Print the guide that teaches an AI coding agent to make videos.
@@ -321,6 +324,11 @@ struct RenderArgs {
     quiet: bool,
     #[arg(long, help = "Print one JSON object per line: progress, then the result or an error.")]
     json: bool,
+    #[arg(
+        long,
+        help = "Stop, and remove the unfinished file, when standard input closes. A program that starts a render through a pipe stops it this way, and so does the end of that program"
+    )]
+    stop_with_stdin: bool,
 }
 
 #[derive(Args)]
@@ -872,6 +880,14 @@ struct PreviewArgs {
 }
 
 #[derive(Args)]
+struct StudioHostArgs {
+    #[arg(long)]
+    entry: PathBuf,
+    #[arg(long, hide = true)]
+    cache_bytes: Option<u64>,
+}
+
+#[derive(clap::Args)]
 struct Preview3dArgs {
     #[arg(long)]
     entry: PathBuf,
@@ -1218,12 +1234,14 @@ fn run_command(extensions: Extensions) -> ExitCode {
         Err(error) => return failed(error, json),
     }
     crate::app_log::print_to_stderr();
-    if !matches!(cli.command, Cmd::Preview(_) | Cmd::Preview3d(_) | Cmd::Mcp) {
+    if !matches!(cli.command, Cmd::Preview(_) | Cmd::Preview3d(_) | Cmd::StudioHost(_) | Cmd::Mcp) {
         crate::app_log::hold_uncaught();
     }
     let cancel = Cancel::new();
-    let interruptible =
-        matches!(cli.command, Cmd::Render(_) | Cmd::Still(_) | Cmd::Frames(_) | Cmd::Preview(_) | Cmd::Batch(_));
+    let interruptible = matches!(
+        cli.command,
+        Cmd::Render(_) | Cmd::Still(_) | Cmd::Frames(_) | Cmd::Preview(_) | Cmd::Batch(_) | Cmd::StudioHost(_)
+    );
     if interruptible && let Err(error) = install_interrupt(cancel.clone()) {
         say!("supermotion: {error}");
         return ExitCode::FAILURE;
@@ -1272,6 +1290,7 @@ fn command_json(command: &Cmd) -> bool {
         | Cmd::Init { .. }
         | Cmd::Preview(_)
         | Cmd::Preview3d(_)
+        | Cmd::StudioHost(_)
         | Cmd::Dev(_)
         | Cmd::Skill(_)
         | Cmd::Voice(_)
@@ -1294,6 +1313,7 @@ fn entry_of(command: &Cmd) -> Option<&Path> {
         Cmd::Dev(args) => Some(&args.entry),
         Cmd::Preview(args) => Some(&args.entry),
         Cmd::Preview3d(args) => Some(&args.entry),
+        Cmd::StudioHost(args) => Some(&args.entry),
         Cmd::Audio { command: AudioCmd::Analyze(args) } if audio_qa::is_entry(&args.input) => Some(&args.input),
         Cmd::Audio { command: AudioCmd::At(args) } => Some(&args.entry),
         Cmd::Timeline(args) => Some(&args.entry),
@@ -1380,6 +1400,15 @@ fn dispatch(command: Cmd, cancel: &Cancel, extensions: &Extensions) -> Result<Ex
             max_side: args.max_side,
             renderer: args.renderer.into(),
         })
+        .map(|()| ExitCode::SUCCESS),
+        Cmd::StudioHost(args) => crate::studio_host::run(
+            crate::studio_host::HostConfig {
+                entry: args.entry,
+                extensions: extensions.clone(),
+                cache_bytes: args.cache_bytes,
+            },
+            cancel,
+        )
         .map(|()| ExitCode::SUCCESS),
         Cmd::Dev(args) => run_dev(args, extensions).map(|()| ExitCode::SUCCESS),
         Cmd::Skill(args) => run_skill(args).map(|()| ExitCode::SUCCESS),
@@ -1519,7 +1548,21 @@ pub(crate) fn default_codec(output: &Path) -> Codec {
     }
 }
 
+fn cancel_at_end_of_stdin(cancel: Cancel) -> Result<(), Error> {
+    std::thread::Builder::new()
+        .name("supermotion-stdin".into())
+        .spawn(move || {
+            let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink());
+            cancel.cancel();
+        })
+        .map(|_| ())
+        .map_err(|error| Error::io("watching standard input", error))
+}
+
 fn run_render(args: RenderArgs, cancel: &Cancel, extensions: &Extensions) -> Result<(), Error> {
+    if args.stop_with_stdin {
+        cancel_at_end_of_stdin(cancel.clone())?;
+    }
     let props = parse_props(args.props.as_deref())?;
     let codec = args.codec.map_or_else(|| default_codec(&args.output), Codec::from);
     let null_encoder = args.encoder == EncoderArg::Null;
@@ -2870,14 +2913,8 @@ fn with_progress<T>(
         return render(Box::new(|_| {}));
     }
     if json {
-        let mut next = 0;
-        let progress: Box<dyn FnMut(Progress) + Send> = Box::new(move |progress| {
-            if progress.done() > 0 && progress.done() >= next {
-                report::emit(&report::progress(&progress));
-                next = progress.done() + (progress.total / 20).max(1);
-            }
-        });
-        return render(progress);
+        let lines = ProgressLines::start();
+        return render(Box::new(lines.taker()));
     }
     let terminal = std::io::stderr().is_terminal();
     let progress: Box<dyn FnMut(Progress) + Send> = if terminal {

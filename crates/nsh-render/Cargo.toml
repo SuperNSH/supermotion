@@ -19,6 +19,7 @@ pollster.workspace = true
 wgpu.workspace = true
 blake3.workspace = true
 flate2.workspace = true
+rquickjs.workspace = true
 log.workspace = true
 bytemuck.workspace = true
 rustc-hash.workspace = true

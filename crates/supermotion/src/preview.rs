@@ -1,14 +1,3 @@
-//! The interactive preview. `prepare` puts the preview's files inside the entry's own app, and `launch` is the
-//! `nsh run` that opens one of them in a window. The app's directory stays the user's: nsh takes it as the app, so
-//! assets, theme, locales, packages and hot reload work as they do for the app.
-//!
-//! In the app directory:
-//! - `nsh.json`: the user's, with the `supermotion` and `supermotion/player` aliases and the studio's `capabilities` added
-//!   once (or created).
-//! - `.supermotion/supermotion/`: the authoring modules, the player and `preview.ts`.
-//! - `.supermotion/preview-<8 hex digits>.tsx`: the entry `nsh run` opens; it names the studio's paths on `globalThis`,
-//!   imports the preview module, then the entry.
-
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsStr,
@@ -29,9 +18,7 @@ use crate::{
     render, studio_edits,
 };
 
-/// The directory, inside the app, that holds the preview's files.
 const STATE_DIR: &str = ".supermotion";
-/// The directory of the modules inside `STATE_DIR`, which the aliases name.
 const MODULE_DIR: &str = "supermotion";
 const AUDIO_DIR: &str = "audio";
 const FONTS_DIR: &str = "fonts";
@@ -44,7 +31,6 @@ const MAX_RATE: f64 = 2.0;
 const MIN_SEEK_SLICE_S: f64 = 0.005;
 const WAV_HEADER_LEN: usize = 44;
 
-/// The window's modules, which only the preview entry imports.
 const PREVIEW_FILES: &[(&str, &str)] = &[
     ("preview.ts", include_str!("../../../tsx/preview.ts")),
     ("native-studio.tsx", include_str!("../../../tsx/native-studio.tsx")),
@@ -56,6 +42,7 @@ const PREVIEW_FILES: &[(&str, &str)] = &[
     ("native-studio-reducer.ts", include_str!("../../../tsx/native-studio-reducer.ts")),
     ("native-studio-export.ts", include_str!("../../../tsx/native-studio-export.ts")),
     ("native-studio-store.ts", include_str!("../../../tsx/native-studio-store.ts")),
+    ("native-studio-host.ts", include_str!("../../../tsx/native-studio-host.ts")),
     ("native-studio-ui.tsx", include_str!("../../../tsx/native-studio-ui.tsx")),
     ("native-studio-stage.tsx", include_str!("../../../tsx/native-studio-stage.tsx")),
     ("native-studio-shortcuts.tsx", include_str!("../../../tsx/native-studio-shortcuts.tsx")),
@@ -63,13 +50,11 @@ const PREVIEW_FILES: &[(&str, &str)] = &[
     ("native-studio-inspector.tsx", include_str!("../../../tsx/native-studio-inspector.tsx")),
 ];
 
-/// The aliases the user's `nsh.json` needs for the preview modules: the name and the file, from the app directory.
 const ALIASES: &[(&str, &str)] = &[
     ("supermotion", "./.supermotion/supermotion/index.tsx"),
     ("supermotion/player", "./.supermotion/supermotion/player.tsx"),
 ];
 
-/// The `nsh.json` `nsh init` writes, and the one a preview creates in an app that has none.
 const TEMPLATE_CONFIG: &str = include_str!("../templates/nsh.json");
 
 const MAX_WINDOW: (f64, f64) = (1280.0, 800.0);
@@ -81,31 +66,23 @@ const MIN_WIDTH: u32 = 960;
 const STUDIO_WIDTH_CHROME: u32 = STAGE_MARGIN * 3 + SIDEBAR_WIDTH;
 const STUDIO_HEIGHT_CHROME: u32 = STAGE_MARGIN * 4 + TOP_BAR_HEIGHT + DOCK_HEIGHT;
 
-/// The nsh install instructions, named when `nsh` is missing.
 const INSTALL: &str = "curl -fsSL https://nsh.dev/install.sh | sh";
 
-/// A command to run: the program and its arguments.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Launch {
     pub program: PathBuf,
     pub args: Vec<String>,
 }
 
-/// What `prepare` left in place.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Prepared {
-    /// The preview entry `nsh run` opens.
     pub entry: PathBuf,
-    /// One line for the user when `prepare` changed `nsh.json` or created it.
     pub notice: Option<String>,
 }
 
-/// Prepares the preview of `entry` (a TSX file, or an app directory whose `nsh.json` names one) inside its app.
-/// Files are written only when their content differs, so a second preview disturbs nothing that is running.
 pub fn prepare(entry: &Path) -> Result<Prepared, Error> {
     let entry = bundle::resolve_entry(entry)?;
     let app = nsh_bundler::app_dir::app_dir(entry.parent().unwrap_or(Path::new(".")));
-    // The config comes first: an invalid one stops the preview before anything else is written.
     let notice = ensure_config(&app.join("nsh.json"))?;
     let state = app.join(STATE_DIR);
     ensure_ignore(&state)?;
@@ -152,8 +129,6 @@ fn studio_paths_line(entry: &Path, fonts_dir: &Path) -> Result<String, Error> {
     ))
 }
 
-/// Adds what the preview and the studio need to the app's `nsh.json`, creating the file from the template when there is
-/// none. Returns the notice for what it did, or none when nothing changed.
 fn ensure_config(path: &Path) -> Result<Option<String>, Error> {
     let name = path.display().to_string();
     match nsh_bundler::app_dir::read(path) {
@@ -172,7 +147,7 @@ fn ensure_config(path: &Path) -> Result<Option<String>, Error> {
             }
             if changes.capabilities {
                 lines.push(format!(
-                    "{name}: added capabilities.fs read/write in the app and process.execute supermotion for the studio's Save and Export"
+                    "{name}: added capabilities.fs read/write in the app and process.execute supermotion (with FFMPEG and FFPROBE) for the studio's Save, Export and media"
                 ));
             }
             Ok(Some(lines.join("\n")))
@@ -187,8 +162,6 @@ fn ensure_config(path: &Path) -> Result<Option<String>, Error> {
     }
 }
 
-/// Replaces the file at `path` (a symlink is followed) with `text`, as UTF-8 without a BOM: the text goes to a
-/// temporary file beside it, which is renamed over it. A failure removes the temporary file.
 fn write_atomic(path: &Path, text: &str) -> Result<(), Error> {
     let target = bundle::canonical(path).unwrap_or_else(|_| path.to_path_buf());
     let name = target.file_name().map_or_else(|| "nsh.json".to_owned(), |name| name.to_string_lossy().into_owned());
@@ -206,17 +179,12 @@ struct Changes {
     capabilities: bool,
 }
 
-/// What the preview and the studio need from an app's `nsh.json`: the members to add, as the objects that lack them
-/// (`resolve.alias` for the preview modules, `capabilities` for the studio), and the aliases under `./.supermotion/`
-/// to point at their current target (the preview owns that directory, and a later version may have moved its files).
 #[derive(Debug, PartialEq, Eq)]
 struct Plan {
     grants: Map<String, Value>,
     replace: Vec<(&'static str, &'static str)>,
 }
 
-/// The plan for `config`; an error for an alias that names another file, or for a `resolve` or `alias` of the
-/// wrong shape.
 fn plan(config: &Map<String, Value>) -> Result<Plan, String> {
     let alias = match config.get("resolve") {
         None => None,
@@ -252,7 +220,8 @@ fn plan(config: &Map<String, Value>) -> Result<Plan, String> {
         "clipboard": true,
         "audio": true,
         "fs": { "read": ["."], "write": ["."] },
-        "process": { "execute": ["supermotion"] }
+        // why: a child gets FFMPEG and FFPROBE only by name, and without them a custom ffmpeg is not found.
+        "process": { "execute": ["supermotion"], "env": ["FFMPEG", "FFPROBE"] }
     });
     if let Some(lacking) = lacking(config.get("capabilities"), &capabilities) {
         grants.insert("capabilities".to_owned(), lacking);
@@ -284,7 +253,6 @@ fn lacking(have: Option<&Value>, wanted: &Value) -> Option<Value> {
     }
 }
 
-/// Applies `plan` to a parsed config (the shape `plan` checked).
 fn apply(config: &mut Map<String, Value>, plan: &Plan) {
     merge(config, &plan.grants);
     let resolve =
@@ -308,7 +276,6 @@ fn merge(config: &mut Map<String, Value>, grants: &Map<String, Value>) {
     }
 }
 
-/// A member of a JSON object: its key, where the key starts, and the span of its value.
 struct Member {
     key: String,
     key_at: usize,
@@ -322,7 +289,6 @@ fn skip_ws(bytes: &[u8], mut at: usize) -> usize {
     at
 }
 
-/// The index after the string whose opening quote is at `start`.
 fn string_end(bytes: &[u8], start: usize) -> Option<usize> {
     let mut at = start + 1;
     while at < bytes.len() {
@@ -335,7 +301,6 @@ fn string_end(bytes: &[u8], start: usize) -> Option<usize> {
     None
 }
 
-/// The index after the JSON value that starts at `start`.
 fn value_end(bytes: &[u8], start: usize) -> Option<usize> {
     match *bytes.get(start)? {
         b'"' => string_end(bytes, start),
@@ -370,8 +335,6 @@ fn value_end(bytes: &[u8], start: usize) -> Option<usize> {
     }
 }
 
-/// The members of the object whose `{` is at `open`, and the index of its `}`. None when the text is not a plain
-/// object the scanner follows (it then does not edit the text).
 fn members(text: &str, open: usize) -> Option<(Vec<Member>, usize)> {
     let bytes = text.as_bytes();
     let mut out = Vec::new();
@@ -401,12 +364,10 @@ fn members(text: &str, open: usize) -> Option<(Vec<Member>, usize)> {
     }
 }
 
-/// CRLF when the file uses it, else LF.
 fn line_ending(text: &str) -> &'static str {
     if text.contains("\r\n") { "\r\n" } else { "\n" }
 }
 
-/// The file's indent unit: the leading whitespace of its first indented line, two spaces when there is none.
 fn indent_unit(text: &str) -> String {
     text.split('\n')
         .find_map(|line| {
@@ -416,7 +377,6 @@ fn indent_unit(text: &str) -> String {
         .unwrap_or_else(|| "  ".to_owned())
 }
 
-/// The leading whitespace of the line that holds byte `pos`.
 fn line_indent(text: &str, pos: usize) -> String {
     let start = text[..pos].rfind('\n').map_or(0, |at| at + 1);
     text[start..].chars().take_while(|c| *c == ' ' || *c == '\t').collect()
@@ -459,8 +419,6 @@ fn array_edit(text: &str, start: usize, end: usize, lacking: &[Value], eol: &str
     }
 }
 
-/// The edit that adds `body` (members at `child`) to the object opened at `open` and closed at `close`: after its
-/// last member, or in its empty braces. `owner` is the indent of the line that holds the closing brace.
 fn add_member(
     open: usize,
     close: usize,
@@ -512,8 +470,6 @@ fn grant_edits(
     Some(())
 }
 
-/// The text of `text` with the plan's edits made in place, so the rest of the file stays byte for byte. None when
-/// the scanner does not follow the file's structure.
 fn edited(text: &str, plan: &Plan) -> Option<String> {
     let bytes = text.as_bytes();
     let open = skip_ws(bytes, 0);
@@ -535,7 +491,6 @@ fn edited(text: &str, plan: &Plan) -> Option<String> {
             edits.push((entry.value.0, entry.value.1, json_str(target)));
         }
     }
-    // From the end, so each position still names the text it was found in.
     edits.sort_by_key(|edit| std::cmp::Reverse(edit.0));
     let mut out = text.to_owned();
     for (start, end, replacement) in edits {
@@ -544,10 +499,6 @@ fn edited(text: &str, plan: &Plan) -> Option<String> {
     Some(out)
 }
 
-/// The `nsh.json` text with the preview aliases and the studio's capabilities in place, and what was added; `None`
-/// when it has them already. The edit is text insertion, so the file keeps its own layout; it is kept only when it
-/// reads back as the config with the plan applied. Otherwise the config is written back re-serialised (two-space
-/// indent, final newline). An alias that names another file is an error, and the user's mapping is not overwritten.
 fn config_updated(text: &str) -> Result<Option<(String, Changes)>, String> {
     let original = match serde_json::from_str::<Value>(text).map_err(|e| format!("not valid JSON: {e}"))? {
         Value::Object(map) => map,
@@ -572,7 +523,6 @@ fn config_updated(text: &str) -> Result<Option<(String, Changes)>, String> {
     Ok(Some((format!("{out}\n"), changes)))
 }
 
-/// Writes each named file of `files` into `dir` when its content differs.
 fn write_files(dir: &Path, files: &[(&str, &str)]) -> Result<(), Error> {
     for (name, text) in files {
         write_text(&dir.join(name), text)?;
@@ -580,8 +530,6 @@ fn write_files(dir: &Path, files: &[(&str, &str)]) -> Result<(), Error> {
     Ok(())
 }
 
-/// Writes `state/.gitignore` as `*`, so git ignores the state directory's files. An ignore file that is there is left
-/// alone, even when the user edited it.
 pub(crate) fn ensure_ignore(state: &Path) -> Result<(), Error> {
     let ignore = state.join(".gitignore");
     if !ignore.exists() {
@@ -590,7 +538,6 @@ pub(crate) fn ensure_ignore(state: &Path) -> Result<(), Error> {
     Ok(())
 }
 
-/// Writes `text` to `path` (creating its directory) unless the file already holds exactly that text.
 fn write_text(path: &Path, text: &str) -> Result<(), Error> {
     if std::fs::read_to_string(path).is_ok_and(|current| current == text) {
         return Ok(());
@@ -601,7 +548,6 @@ fn write_text(path: &Path, text: &str) -> Result<(), Error> {
     std::fs::write(path, text).map_err(|e| Error::io(format!("writing {}", path.display()), e))
 }
 
-/// The host a preview opens in: the names `nsh run --target` takes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PreviewTarget {
     Macos,
@@ -611,7 +557,6 @@ pub enum PreviewTarget {
 }
 
 impl PreviewTarget {
-    /// The name `nsh run --target` takes.
     pub fn name(self) -> &'static str {
         match self {
             Self::Macos => "macos",
@@ -622,7 +567,6 @@ impl PreviewTarget {
     }
 }
 
-/// Checks the target and port together: `--port` serves the web preview, so it needs `PreviewTarget::Web`.
 pub fn check(target: Option<PreviewTarget>, port: Option<u16>) -> Result<(), Error> {
     match port {
         Some(_) if target != Some(PreviewTarget::Web) => {
@@ -632,9 +576,6 @@ pub fn check(target: Option<PreviewTarget>, port: Option<u16>) -> Result<(), Err
     }
 }
 
-/// The `nsh run` that opens the preview entry `entry` with `nsh` as the program. Without a target it opens in a
-/// window of `window` points on this desktop; with one, in that host. `--window-size` goes only to a desktop host
-/// (nsh documents it for those), and `port` is passed on for the web host.
 pub fn launch(
     nsh: &Path,
     entry: &Path,
@@ -670,8 +611,6 @@ pub fn window_size(width: u32, height: u32) -> (u32, u32) {
     ((frame_width + STUDIO_WIDTH_CHROME).max(MIN_WIDTH), frame_height + STUDIO_HEIGHT_CHROME)
 }
 
-/// The `nsh` to run: the path in the `NSH` variable, else the one with the highest `--version` among `~/.local/bin`,
-/// `~/.nsh/bin` and the search path, in that order for a tie.
 pub fn nsh_binary(
     nsh_variable: Option<&std::ffi::OsStr>,
     search_path: Option<&std::ffi::OsStr>,
@@ -754,8 +693,7 @@ fn version_in(text: &str) -> Option<(u64, u64, u64)> {
     })
 }
 
-/// The `PATH` the preview's `nsh run` child gets: the running `supermotion`'s directory first unless the search path already
-/// has it, so the studio's Export MP4 (`supermotion` by name, the form `nsh.json` grants) finds it however the preview was launched.
+// why: NSH starts a granted program by its bare name, so PATH alone decides which supermotion the studio gets.
 pub fn child_path(search_path: Option<&std::ffi::OsStr>, binary_dir: Option<&Path>) -> std::ffi::OsString {
     let mut dirs = Vec::new();
     if let Some(dir) = binary_dir.filter(|dir| dir.is_dir()) {
@@ -1820,6 +1758,7 @@ mod tests {
             "native-studio-ui.tsx",
             "native-studio-stage.tsx",
             "native-studio-shortcuts.tsx",
+            "native-studio-host.ts",
             "native-studio-timeline.tsx",
             "native-studio-inspector.tsx",
         ] {
@@ -2051,7 +1990,7 @@ mod tests {
 
     #[test]
     fn aliases_already_in_place_change_nothing() {
-        let text = r#"{"resolve": {"alias": {"supermotion": "./.supermotion/supermotion/index.tsx", "supermotion/player": "./.supermotion/supermotion/player.tsx"}}, "capabilities": {"clipboard": true, "audio": true, "fs": {"read": ["."], "write": ["."]}, "process": {"execute": ["supermotion"]}}}"#;
+        let text = r#"{"resolve": {"alias": {"supermotion": "./.supermotion/supermotion/index.tsx", "supermotion/player": "./.supermotion/supermotion/player.tsx"}}, "capabilities": {"clipboard": true, "audio": true, "fs": {"read": ["."], "write": ["."]}, "process": {"execute": ["supermotion"], "env": ["FFMPEG", "FFPROBE"]}}}"#;
         assert_eq!(config_updated(text), Ok(None));
     }
 
@@ -2069,7 +2008,7 @@ mod tests {
     }
 
     fn studio_capabilities() -> Value {
-        json!({ "clipboard": true, "audio": true, "fs": { "read": ["."], "write": ["."] }, "process": { "execute": ["supermotion"] } })
+        json!({ "clipboard": true, "audio": true, "fs": { "read": ["."], "write": ["."] }, "process": { "execute": ["supermotion"], "env": ["FFMPEG", "FFPROBE"] } })
     }
 
     #[test]
@@ -2122,7 +2061,7 @@ mod tests {
         assert!(
             out.ends_with(
                 "  \"capabilities\": {\n    \"clipboard\": true,\n    \"fs\": {\n      \"read\": [\"./assets\", \".\"],\n      \
-                 \"write\": [\".\"]\n    },\n    \"audio\": true,\n    \"process\": {\n      \"execute\": [\"supermotion\"]\n    }\n  }\n}\n"
+                 \"write\": [\".\"]\n    },\n    \"audio\": true,\n    \"process\": {\n      \"execute\": [\"supermotion\"],\n      \"env\": [\"FFMPEG\", \"FFPROBE\"]\n    }\n  }\n}\n"
             ),
             "{out}"
         );
@@ -2145,7 +2084,7 @@ mod tests {
     "clipboard": true,
     "audio": true,
     "fs": { "read": [".", "./assets"], "write": ["."] },
-    "process": { "execute": ["supermotion", "git"] }
+    "process": { "execute": ["supermotion", "git"], "env": ["FFMPEG", "FFPROBE"] }
   }
 }
 "#;
@@ -2157,10 +2096,8 @@ mod tests {
     const INDEX: &str = "./.supermotion/supermotion/index.tsx";
     const PLAYER: &str = "./.supermotion/supermotion/player.tsx";
 
-    /// The two-space layout of a file with `"nsh": ">=0.9.0"` and the aliases and capabilities added, for re-indenting in the tests.
     const TWO_SPACES: &str = TEMPLATE_CONFIG;
 
-    /// `TWO_SPACES` with each level indented by `unit` instead of two spaces.
     fn reindent(unit: &str) -> String {
         TWO_SPACES
             .lines()

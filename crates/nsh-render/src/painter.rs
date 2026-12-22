@@ -11,8 +11,8 @@ use nsh_core::shader::ShaderInput;
 use nsh_scene::{
     DisplayItem, DisplayList,
     display::{
-        self as scene, BorderStroke, ImageFit, ImageItem, LayerBlend, LayerFilter, Paint as Fill, Pixels,
-        Rect as SceneRect, TextItem,
+        self as scene, BorderStroke, ImageFit, ImageItem, LayerBlend, LayerFilter, Paint as Fill, ParagraphLayout,
+        Pixels, Rect as SceneRect, TextItem,
     },
 };
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
@@ -44,7 +44,7 @@ use crate::{
     hash::Fnv,
     images::{Asset, ImageStore, Key},
     layer_cache::{self, Cached, LayerCache, Placement},
-    text::{ParagraphSpec, SkiaTextLayout, align_fraction, paragraph_from_spec},
+    text::{ParagraphSpec, align_fraction, paragraph_from_spec},
 };
 
 const PARAGRAPH_CACHE_LIMIT: usize = 1024;
@@ -789,9 +789,11 @@ impl Painter {
             return;
         };
         match radii {
-            Some(radii) => canvas.draw_rrect(sk_rrect(rect, radii), &paint),
-            None => canvas.draw_rect(sk_rect(rect), &paint),
-        };
+            Some(radii) => draw_rounded(canvas, rect, radii, &paint),
+            None => {
+                canvas.draw_rect(sk_rect(rect), &paint);
+            }
+        }
     }
 
     fn draw_fill_path(&mut self, canvas: &Canvas, shape: &scene::ClipShape, fill: &Fill) {
@@ -1597,9 +1599,10 @@ impl Painter {
             return;
         }
         let scale = if item.scale > 0.0 { item.scale } else { 1.0 };
-        let layout = item.layout.downcast::<SkiaTextLayout>();
+        let layout = item.layout.downcast::<ParagraphLayout>();
         let wrap = layout.map(|layout| layout.wrap_width).unwrap_or_else(|| (item.size.width / scale).max(1.0));
-        let mut spec = ParagraphSpec::from_attributed(&item.text);
+        let raised = layout.map_or(&[][..], |layout| &layout.raised_attachments);
+        let mut spec = ParagraphSpec::from_attributed(&item.text).with_ascents(raised);
         let override_color = item.color.map(|color| {
             (u32::from(color.r) << 24) | (u32::from(color.g) << 16) | (u32::from(color.b) << 8) | u32::from(color.a)
         });
@@ -1720,6 +1723,7 @@ impl Painter {
         };
         canvas.save();
         clip_rrect(canvas, item.rect, item.radii);
+        let filter = if item.pixelated && !minified { FilterMode::Nearest } else { FilterMode::Linear };
         let mut paint = SkPaint::default();
         paint.set_anti_alias(true);
         paint.set_alpha_f(item.opacity.clamp(0.0, 1.0));
@@ -1735,7 +1739,7 @@ impl Painter {
             &image,
             None,
             sk_rect(target),
-            SamplingOptions::new(FilterMode::Linear, mipmap),
+            SamplingOptions::new(filter, mipmap),
             &paint,
         );
         canvas.restore();
@@ -1877,8 +1881,8 @@ impl Painter {
         };
         if bytes.starts_with(&[0x1f, 0x8b]) || nsh_core::svg::sniff(&bytes) {
             let svg = canvas::svg_image(&bytes)?;
-            if svg.animated {
-                self.store.note_animated_svg(key);
+            if svg.animated && !key.starts_with(crate::MOVED_SVG) {
+                self.store.note_still_svg(key, "an animated SVG on a <Canvas>");
             }
             return Ok(Asset::Svg(Arc::new(svg)));
         }
@@ -1932,9 +1936,7 @@ impl Painter {
         let mut hash = Fnv::new();
         hash.u32(width as u32);
         hash.u32(height as u32);
-        for radius in [radii.top_left, radii.top_right, radii.bottom_right, radii.bottom_left] {
-            hash.f32(radius);
-        }
+        hash_radii(&mut hash, radii);
         hash.f32(sigma);
         let key = hash.finish();
         match self.store.get_or_make(Key::Mask(key), || {
@@ -1960,8 +1962,7 @@ fn shadow_mask_image(width: i32, height: i32, radii: scene::Radii, sigma: f32, p
         if sigma > 0.01 {
             paint.set_mask_filter(MaskFilter::blur(skia_safe::BlurStyle::Normal, sigma, None));
         }
-        let rect = SkRect::new(pad, pad, pad + width as f32, pad + height as f32);
-        canvas.draw_rrect(rrect(rect, radii), &paint);
+        draw_rounded(canvas, SceneRect::new(pad, pad, width as f32, height as f32), radii, &paint);
     }
     Some(surface.image_snapshot())
 }
@@ -2060,11 +2061,12 @@ fn draw_inset_shadow(canvas: &Canvas, shadow: &scene::Shadow, sigma: f32) {
         top_right: (shadow.radii.top_right - shrink[1]).max(0.0),
         bottom_right: (shadow.radii.bottom_right - shrink[2]).max(0.0),
         bottom_left: (shadow.radii.bottom_left - shrink[3]).max(0.0),
+        continuous: shadow.radii.continuous,
     };
     let mut builder = PathBuilder::new();
     builder.add_rect(sk_rect(rect.inset(-grow)), None, None);
     if hole.width > 0.0 && hole.height > 0.0 {
-        builder.add_rrect(rrect(sk_rect(hole), hole_radii), PathDirection::CW, None);
+        add_rounded(&mut builder, hole, hole_radii);
     }
     builder.set_fill_type(PathFillType::EvenOdd);
     let path = builder.detach();
@@ -2097,8 +2099,21 @@ fn stroke_rrect(canvas: &Canvas, rect: SceneRect, radii: scene::Radii, stroke: &
         paint.set_style(PaintStyle::Stroke);
         paint.set_stroke_width(width);
         paint.set_color(rgba_color(stroke.colors[0]));
+        if radii.continuous && stroke.style == scene::BorderStyle::Solid {
+            // why: a stroke of the inset superellipse drifts off the fill's edge, so the ring is cut from both outlines.
+            let mut ring = PathBuilder::new();
+            add_rounded(&mut ring, rect, radii);
+            let hole = rect.inset(width);
+            if hole.width > 0.0 && hole.height > 0.0 {
+                add_rounded(&mut ring, hole, radii.map(|radius| (radius - width).max(0.0)));
+            }
+            ring.set_fill_type(PathFillType::EvenOdd);
+            paint.set_style(PaintStyle::Fill);
+            canvas.draw_path(&ring.detach(), &paint);
+            return;
+        }
         apply_border_style(&mut paint, stroke.style, width);
-        canvas.draw_rrect(rrect(sk_rect(inner), shrink_radii(radii, inset)), &paint);
+        draw_rounded(canvas, inner, radii.map(|radius| (radius - inset).max(0.0)), &paint);
         return;
     }
     let [top, right, bottom, left] = stroke.widths;
@@ -2108,11 +2123,12 @@ fn stroke_rrect(canvas: &Canvas, rect: SceneRect, radii: scene::Radii, stroke: &
         top_right: (radii.top_right - top.max(right)).max(0.0),
         bottom_right: (radii.bottom_right - bottom.max(right)).max(0.0),
         bottom_left: (radii.bottom_left - bottom.max(left)).max(0.0),
+        continuous: radii.continuous,
     };
     canvas.save();
     clip_rrect(canvas, rect, radii);
     if inner.width > 0.0 && inner.height > 0.0 {
-        canvas.clip_rrect(rrect(sk_rect(inner), inner_radii), ClipOp::Difference, true);
+        clip_rounded(canvas, inner, inner_radii, ClipOp::Difference);
     }
     let sides = [
         (SceneRect::new(rect.x, rect.y, rect.width, top), stroke.colors[0]),
@@ -2569,6 +2585,7 @@ fn hash_radii(hash: &mut Fnv, radii: scene::Radii) {
     hash.f32(radii.top_right);
     hash.f32(radii.bottom_right);
     hash.f32(radii.bottom_left);
+    hash.u8(u8::from(radii.continuous));
 }
 
 fn hash_repeat(hash: &mut Fnv, repeat: Option<(f32, f32)>) {
@@ -2899,8 +2916,36 @@ pub(crate) fn clip_rrect(canvas: &Canvas, rect: SceneRect, radii: scene::Radii) 
     if radii.is_zero() {
         canvas.clip_rect(sk_rect(rect), ClipOp::Intersect, true);
     } else {
-        canvas.clip_rrect(rrect(sk_rect(rect), radii), ClipOp::Intersect, true);
+        clip_rounded(canvas, rect, radii, ClipOp::Intersect);
     }
+}
+
+fn clip_rounded(canvas: &Canvas, rect: SceneRect, radii: scene::Radii, op: ClipOp) {
+    if radii.continuous {
+        canvas.clip_path(&continuous_path(rect, radii), op, true);
+    } else {
+        canvas.clip_rrect(rrect(sk_rect(rect), radii), op, true);
+    }
+}
+
+fn draw_rounded(canvas: &Canvas, rect: SceneRect, radii: scene::Radii, paint: &SkPaint) {
+    if radii.continuous {
+        canvas.draw_path(&continuous_path(rect, radii), paint);
+    } else {
+        canvas.draw_rrect(rrect(sk_rect(rect), radii), paint);
+    }
+}
+
+fn add_rounded(builder: &mut PathBuilder, rect: SceneRect, radii: scene::Radii) {
+    if radii.continuous {
+        builder.add_path(&continuous_path(rect, radii), None);
+    } else {
+        builder.add_rrect(rrect(sk_rect(rect), radii), PathDirection::CW, None);
+    }
+}
+
+fn continuous_path(rect: SceneRect, radii: scene::Radii) -> skia_safe::Path {
+    shape_path(&scene::ClipShape::rounded(rect, radii.fitted(rect.width, rect.height)))
 }
 
 fn rrect(rect: SkRect, radii: scene::Radii) -> RRect {
@@ -2911,19 +2956,6 @@ fn rrect(rect: SkRect, radii: scene::Radii) -> RRect {
         Vector::new(radii.bottom_left, radii.bottom_left),
     ];
     RRect::new_rect_radii(rect, &corners)
-}
-
-fn sk_rrect(rect: SceneRect, radii: scene::Radii) -> RRect {
-    rrect(sk_rect(rect), radii)
-}
-
-fn shrink_radii(radii: scene::Radii, amount: f32) -> scene::Radii {
-    scene::Radii {
-        top_left: (radii.top_left - amount).max(0.0),
-        top_right: (radii.top_right - amount).max(0.0),
-        bottom_right: (radii.bottom_right - amount).max(0.0),
-        bottom_left: (radii.bottom_left - amount).max(0.0),
-    }
 }
 
 fn sk_rect(rect: SceneRect) -> SkRect {
@@ -3122,9 +3154,12 @@ fn text_layout_eq(a: &nsh_core::TextLayout, b: &nsh_core::TextLayout) -> bool {
     if Arc::ptr_eq(&a.0, &b.0) {
         return true;
     }
-    match (a.downcast::<SkiaTextLayout>(), b.downcast::<SkiaTextLayout>()) {
+    match (a.downcast::<ParagraphLayout>(), b.downcast::<ParagraphLayout>()) {
         (Some(la), Some(lb)) => {
-            la.wrap_width == lb.wrap_width && la.text_width == lb.text_width && la.text_height == lb.text_height
+            la.wrap_width == lb.wrap_width
+                && la.text_width == lb.text_width
+                && la.text_height == lb.text_height
+                && la.raised_attachments == lb.raised_attachments
         }
         _ => false,
     }
@@ -3141,6 +3176,7 @@ fn image_item_eq(a: &ImageItem, b: &ImageItem) -> bool {
         && a.opacity == b.opacity
         && a.tint == b.tint
         && a.blur == b.blur
+        && a.pixelated == b.pixelated
         && opt_arc_slice_eq(&a.data, &b.data)
         && opt_arc_eq(&a.pixels, &b.pixels)
 }
@@ -3523,6 +3559,7 @@ mod tests {
                 opacity: 1.0,
                 tint: None,
                 blur: 0.0,
+                pixelated: false,
                 pixels: Some(Arc::new(Pixels {
                     width: 2,
                     height: 2,
@@ -3694,6 +3731,7 @@ mod tests {
             opacity: 1.0,
             tint: None,
             blur: 0.0,
+            pixelated: false,
             pixels: None,
         })));
         list.push(DisplayItem::Restore);
@@ -4147,6 +4185,7 @@ mod tests {
             opacity: 1.0,
             tint: None,
             blur: 0.0,
+            pixelated: false,
             pixels: Some(Arc::new(Pixels {
                 width: 4,
                 height: 4,

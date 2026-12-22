@@ -4,20 +4,23 @@ use std::{
     io::Read,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, MutexGuard, PoisonError,
+        Arc, Mutex, MutexGuard, OnceLock, PoisonError,
         atomic::{AtomicUsize, Ordering},
     },
 };
 
-use nsh_render::lottie::{LottieAnimation, LottieInfo, LottieOptions, LottieScene, inspect, parse_animation_with_hash};
+use nsh_render::lottie::{
+    LottieAnimation, LottieDirection, LottieInfo, LottieLoop, LottieOptions, LottieOverrides, LottieResizeMode,
+    LottieScene, LottieSource, LottieTheme, inspect, parse_animation,
+};
 use nsh_scene::{
     DisplayItem, DisplayList,
     display::{PixelBytes, Pixels, Size},
 };
 use rustc_hash::FxHashMap;
-use serde_json::Value;
+use serde_json::{Map, Value};
 
-use crate::{Error, assets::AssetResolver, bundle::strip_verbatim};
+use crate::{Error, assets::AssetResolver, bundle::strip_verbatim, kit::SharedFonts};
 
 pub(crate) const CARRIER: &str = "asset:/.supermotion-lottie/";
 pub(crate) const RESOLVED: &str = "supermotion-lottie:";
@@ -132,13 +135,18 @@ impl State {
 
 pub(crate) struct LottieSlots {
     assets: Arc<AssetResolver>,
+    fonts: OnceLock<SharedFonts>,
     state: Mutex<State>,
     parsed: AtomicUsize,
 }
 
 impl LottieSlots {
     pub(crate) fn new(assets: Arc<AssetResolver>) -> Self {
-        Self { assets, state: Mutex::new(State::default()), parsed: AtomicUsize::new(0) }
+        Self { assets, fonts: OnceLock::new(), state: Mutex::new(State::default()), parsed: AtomicUsize::new(0) }
+    }
+
+    pub(crate) fn set_fonts(&self, fonts: SharedFonts) {
+        let _ = self.fonts.set(fonts);
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -222,50 +230,45 @@ impl LottieSlots {
 
     fn load_payload(&self, payload: &Value, state: &mut State) -> Result<Arc<LottieAnimation>, String> {
         let object = payload.as_object().ok_or_else(|| "Lottie: slot payload must be an object".to_owned())?;
-        if let Some(src) = object.get("src").and_then(Value::as_str) {
+        let overrides = parse_overrides(object)?;
+        let (bytes, dir) = if let Some(src) = object.get("src").and_then(Value::as_str) {
             if src.is_empty() {
                 return Err("<Lottie>: src must be a non-empty string".to_owned());
             }
             let path = resolve_confined(src, &self.assets, "Lottie")?;
-            let bytes = read_capped(src, &path, "Lottie")?;
-            if bytes.starts_with(b"PK") {
-                return Err(format!(
-                    "Lottie {src:?} is a .lottie archive, which is not supported: unzip it and pass its animation JSON"
-                ));
-            }
-            let dir = source_dir(src);
-            let hash = animation_cache_key(&bytes, &dir, &self.assets);
-            if let Some(cached) = state.animations.get(&hash).cloned() {
-                return Ok(cached);
-            }
-            let assets = self.assets.clone();
-            let loader = move |uri: &str| -> Result<Vec<u8>, String> {
-                let path = resolve_confined(uri, &assets, "Lottie image")?;
-                read_capped(uri, &path, "Lottie image")
-            };
-            let animation = parse_animation_with_hash(&bytes, Some(dir.as_str()), Some(&loader), Some(&hash))?;
-            self.parsed.fetch_add(1, Ordering::Relaxed);
-            state.cache_animation(hash, animation.clone());
-            Ok(animation)
+            (read_capped(src, &path, "Lottie")?, Some(source_dir(src)))
         } else if let Some(json) = object.get("data").and_then(Value::as_str) {
-            let bytes = json.as_bytes();
-            if bytes.len() > MAX_JSON_BYTES {
+            if json.len() > MAX_JSON_BYTES {
                 return Err(format!(
                     "Lottie data: animation JSON is {} bytes, over the {MAX_JSON_BYTES} byte limit",
-                    bytes.len()
+                    json.len()
                 ));
             }
-            let hash = blake3::hash(bytes).to_hex().to_string();
-            if let Some(cached) = state.animations.get(&hash).cloned() {
-                return Ok(cached);
-            }
-            let animation = parse_animation_with_hash(bytes, None, None, Some(&hash))?;
-            self.parsed.fetch_add(1, Ordering::Relaxed);
-            state.cache_animation(hash, animation.clone());
-            Ok(animation)
+            (json.as_bytes().to_vec(), None)
         } else {
-            Err("Lottie: slot payload needs src or data".to_owned())
+            return Err("Lottie: slot payload needs src or data".to_owned());
+        };
+        let hash = animation_cache_key(&bytes, dir.as_deref(), &self.assets, &overrides);
+        if let Some(cached) = state.animations.get(&hash).cloned() {
+            return Ok(cached);
         }
+        let loader = |uri: &str| -> Result<Vec<u8>, String> {
+            let path = resolve_confined(uri, &self.assets, "Lottie file")?;
+            read_capped(uri, &path, "Lottie file")
+        };
+        let animation = parse_animation(
+            &bytes,
+            &LottieSource {
+                dir: dir.as_deref(),
+                loader: Some(&loader),
+                hash: Some(&hash),
+                fonts: self.fonts.get().map(|fonts| fonts.get().clone()),
+                overrides,
+            },
+        )?;
+        self.parsed.fetch_add(1, Ordering::Relaxed);
+        state.cache_animation(hash, animation.clone());
+        Ok(animation)
     }
 
     pub(crate) fn resolve(&self, list: &mut DisplayList, position: f64) -> Result<(), Error> {
@@ -334,6 +337,7 @@ impl LottieSlots {
                 None => frame.frame,
             };
             let scene = LottieScene {
+                font_version: animation.font_version(),
                 animation,
                 frame: local_frame,
                 fps: frame.fps,
@@ -407,25 +411,21 @@ fn parse_frame_state(data: &Value, previous: Option<&FrameState>) -> Result<Fram
         return Err(format!("<Lottie>: playbackRate must be a positive number, got {playback_rate}"));
     }
     let direction = match data.get("direction") {
-        None | Some(Value::Null) => {
-            previous_options.map_or(nsh_render::lottie::LottieDirection::Forward, |options| options.direction)
-        }
+        None | Some(Value::Null) => previous_options.map_or(LottieDirection::Forward, |options| options.direction),
         Some(value) => match value.as_str().unwrap_or("") {
-            "forward" => nsh_render::lottie::LottieDirection::Forward,
-            "reverse" => nsh_render::lottie::LottieDirection::Reverse,
-            "alternate" => nsh_render::lottie::LottieDirection::Alternate,
+            "forward" => LottieDirection::Forward,
+            "reverse" => LottieDirection::Reverse,
+            "alternate" => LottieDirection::Alternate,
             other => return Err(format!("<Lottie>: direction must be forward, reverse or alternate, got {other}")),
         },
     };
     let resize_mode = match data.get("resizeMode") {
-        None | Some(Value::Null) => {
-            previous_options.map_or(nsh_render::lottie::LottieResizeMode::Contain, |options| options.resize_mode)
-        }
+        None | Some(Value::Null) => previous_options.map_or(LottieResizeMode::Contain, |options| options.resize_mode),
         Some(value) => match value.as_str().unwrap_or("") {
-            "contain" => nsh_render::lottie::LottieResizeMode::Contain,
-            "cover" => nsh_render::lottie::LottieResizeMode::Cover,
-            "fill" => nsh_render::lottie::LottieResizeMode::Fill,
-            "none" => nsh_render::lottie::LottieResizeMode::None,
+            "contain" => LottieResizeMode::Contain,
+            "cover" => LottieResizeMode::Cover,
+            "fill" => LottieResizeMode::Fill,
+            "none" => LottieResizeMode::None,
             other => return Err(format!("<Lottie>: resizeMode must be contain, cover, fill or none, got {other}")),
         },
     };
@@ -456,14 +456,52 @@ fn parse_frame_state(data: &Value, previous: Option<&FrameState>) -> Result<Fram
         }
         Some(_) => return Err("<Lottie>: colors must be an object".to_owned()),
     };
-    let looped = match data.get("loop").and_then(Value::as_bool) {
-        Some(looped) => looped,
-        None => previous_options.is_some_and(|options| options.looped),
+    let looped = match data.get("loop") {
+        None | Some(Value::Null) => previous_options.map_or(LottieLoop::Once, |options| options.looped),
+        Some(Value::Bool(true)) => LottieLoop::Forever,
+        Some(Value::Bool(false)) => LottieLoop::Once,
+        Some(value) => {
+            let count = value.as_f64().filter(|count| (1.0..=1.0e9).contains(count) && count.fract() == 0.0);
+            let count = count
+                .ok_or_else(|| format!("<Lottie>: loop must be a boolean or a whole number from 1, got {value}"))?;
+            LottieLoop::Times(count as u32)
+        }
+    };
+    let marker = match data.get("marker") {
+        None => previous_options.and_then(|options| options.marker.clone()),
+        Some(Value::Null) => None,
+        Some(value) => Some(value.as_str().ok_or("<Lottie>: marker must be a name")?.to_owned()),
     };
     Ok(FrameState {
         frame,
         fps,
-        options: LottieOptions { playback_rate, looped, direction, from, to, resize_mode, colors },
+        options: LottieOptions { playback_rate, looped, direction, from, to, marker, resize_mode, colors },
+    })
+}
+
+fn parse_overrides(payload: &Map<String, Value>) -> Result<LottieOverrides, String> {
+    let name = |value: &Value, prop: &str| {
+        value.as_str().map(str::to_owned).ok_or_else(|| format!("<Lottie>: {prop} must be a string, got {value}"))
+    };
+    let entries = |prop: &str| -> Result<Vec<(String, Value)>, String> {
+        match payload.get(prop) {
+            None | Some(Value::Null) => Ok(Vec::new()),
+            Some(Value::Object(map)) => Ok(map.clone().into_iter().collect()),
+            Some(other) => Err(format!("<Lottie>: {prop} must be an object, got {other}")),
+        }
+    };
+    Ok(LottieOverrides {
+        animation: payload.get("animation").map(|value| name(value, "animation")).transpose()?,
+        theme: match payload.get("theme") {
+            None => LottieTheme::Initial,
+            Some(Value::Null) => LottieTheme::Off,
+            Some(value) => LottieTheme::Named(name(value, "theme")?),
+        },
+        slots: entries("slots")?.into_iter().collect(),
+        text: entries("text")?
+            .into_iter()
+            .map(|(layer, value)| Ok((layer, name(&value, "text")?)))
+            .collect::<Result<_, String>>()?,
     })
 }
 
@@ -612,54 +650,52 @@ fn join_asset_path(parts: &[&str]) -> String {
     out
 }
 
-fn animation_cache_key(bytes: &[u8], dir: &str, assets: &AssetResolver) -> String {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(bytes);
-    hasher.update(&(dir.len() as u64).to_le_bytes());
-    hasher.update(dir.as_bytes());
-    if let Ok(Value::Object(root)) = serde_json::from_slice::<Value>(bytes)
-        && let Some(assets_list) = root.get("assets").and_then(Value::as_array)
-    {
-        for entry in assets_list {
-            let Some(object) = entry.as_object() else { continue };
-            let Some(path) = object.get("p").and_then(Value::as_str) else { continue };
-            if path.starts_with("data:") {
-                continue;
-            }
-            let uri = if path.starts_with("asset:/") {
-                path.to_owned()
+fn files_beside(bytes: &[u8], dir: &str, overrides: &LottieOverrides) -> Vec<String> {
+    let root = serde_json::from_slice::<Value>(bytes).unwrap_or(Value::Null);
+    let text = |value: &Value, key: &str| value.get(key).and_then(Value::as_str).unwrap_or("").to_owned();
+    let assets = root.get("assets").and_then(Value::as_array).into_iter().flatten();
+    let assets = assets.map(|asset| (text(asset, "u"), text(asset, "p")));
+    let fonts = root.get("fonts").and_then(|fonts| fonts.get("list")).and_then(Value::as_array).into_iter().flatten();
+    let fonts = fonts.map(|font| (String::new(), text(font, "fPath")));
+    let slots = overrides.slots.values().map(|slot| {
+        let source = slot.as_str().map_or_else(|| text(slot, "src"), str::to_owned);
+        (String::new(), if source.starts_with('#') { String::new() } else { source })
+    });
+    let files = assets.chain(fonts).chain(slots);
+    files
+        .filter(|(_, path)| !path.is_empty() && !path.starts_with("data:") && !path.starts_with("http"))
+        .map(|(folder, path)| {
+            if path.starts_with("asset:/") {
+                path
             } else {
-                let sub = object.get("u").and_then(Value::as_str).unwrap_or("");
-                format!("asset:/{}", join_asset_path(&[dir, sub, path]))
-            };
-            hasher.update(&(uri.len() as u64).to_le_bytes());
-            hasher.update(uri.as_bytes());
-            match resolve_confined(&uri, assets, "Lottie image")
-                .and_then(|resolved| read_capped(&uri, &resolved, "Lottie image"))
-            {
-                Ok(image) => {
-                    hasher.update(&[1u8]);
-                    hasher.update(blake3::hash(&image).as_bytes());
-                }
-                Err(error) => {
-                    hasher.update(&[0u8]);
-                    hasher.update(error.as_bytes());
-                }
+                format!("asset:/{}", join_asset_path(&[dir, &folder, &path]))
             }
+        })
+        .collect()
+}
+
+fn animation_cache_key(bytes: &[u8], dir: Option<&str>, assets: &AssetResolver, overrides: &LottieOverrides) -> String {
+    let mut hasher = blake3::Hasher::new();
+    let mut part = |bytes: &[u8]| {
+        hasher.update(&(bytes.len() as u64).to_le_bytes());
+        hasher.update(bytes);
+    };
+    part(bytes);
+    part(dir.unwrap_or_default().as_bytes());
+    for uri in files_beside(bytes, dir.unwrap_or_default(), overrides) {
+        part(uri.as_bytes());
+        match resolve_confined(&uri, assets, "Lottie file").and_then(|path| read_capped(&uri, &path, "Lottie file")) {
+            Ok(file) => part(blake3::hash(&file).as_bytes()),
+            Err(error) => part(error.as_bytes()),
         }
     }
+    part(overrides.fingerprint().as_bytes());
     hasher.finalize().to_hex().to_string()
 }
 
-pub(crate) fn read_info(src: &str, assets: &AssetResolver) -> Result<LottieInfo, String> {
+pub(crate) fn read_info(src: &str, animation: Option<&str>, assets: &AssetResolver) -> Result<LottieInfo, String> {
     let path = resolve_confined(src, assets, "useLottieInfo")?;
-    let bytes = read_capped(src, &path, "useLottieInfo")?;
-    if bytes.starts_with(b"PK") {
-        return Err(format!(
-            "Lottie {src:?} is a .lottie archive, which is not supported: unzip it and pass its animation JSON"
-        ));
-    }
-    inspect(&bytes)
+    inspect(&read_capped(src, &path, "useLottieInfo")?, animation)
 }
 
 #[cfg(test)]
@@ -736,6 +772,7 @@ mod tests {
             opacity: 1.0,
             tint: None,
             blur: 0.0,
+            pixelated: false,
             pixels: None,
         })));
         list
@@ -830,7 +867,7 @@ mod tests {
         let assets = AssetResolver::new(&root, &[]).expect("resolver");
         let slots = LottieSlots::new(Arc::new(AssetResolver::new(&root, &[]).expect("resolver")));
         for bad in ["../secret.json", "/etc/hosts"] {
-            let info = read_info(bad, &assets).expect_err(bad);
+            let info = read_info(bad, None, &assets).expect_err(bad);
             assert!(
                 info.contains("outside")
                     || info.contains("escape")
@@ -847,7 +884,7 @@ mod tests {
                 "Lottie {bad}: {error}"
             );
         }
-        let error = read_info("../secret.json", &assets).expect_err("traversal");
+        let error = read_info("../secret.json", None, &assets).expect_err("traversal");
         assert!(
             error.contains("outside")
                 || error.contains("escape")
@@ -864,7 +901,7 @@ mod tests {
         let huge = root.join("huge.json");
         File::create(&huge).unwrap().set_len(MAX_JSON_BYTES as u64 + 1).unwrap();
         let assets = AssetResolver::new(root, &[]).expect("resolver");
-        let error = read_info("huge.json", &assets).expect_err("too large");
+        let error = read_info("huge.json", None, &assets).expect_err("too large");
         assert!(error.contains("limit"), "{error}");
         let slots = LottieSlots::new(Arc::new(AssetResolver::new(root, &[]).expect("resolver")));
         let error = update_src(&slots, "huge", "huge.json").expect_err("too large");

@@ -1,13 +1,11 @@
 use nsh_scene::{
     DisplayItem,
     display::{
-        Affine, BorderStroke, ClipSegment, ClipShape, LayerBlend, LayerFilter, Point, Rect as SceneRect, Shadow,
-        TextItem,
+        Affine, BorderStroke, ClipSegment, ClipShape, LayerBlend, LayerFilter, ParagraphLayout, Point,
+        Rect as SceneRect, Shadow, TextItem,
     },
 };
 use skia_safe::{Canvas, Rect as SkRect};
-
-use crate::text::SkiaTextLayout;
 
 const EDGE: f32 = 2.0;
 const SIGMA_REACH: f32 = 3.0;
@@ -476,7 +474,7 @@ impl Walk {
 
     fn text(&mut self, item: &TextItem) -> Option<()> {
         let scale = if item.scale > 0.0 { item.scale } else { 1.0 };
-        let layout = item.layout.downcast::<SkiaTextLayout>()?;
+        let layout = item.layout.downcast::<ParagraphLayout>()?;
         if layout.wrap_width.max(layout.text_width) * scale > item.size.width + 1.0 {
             return None;
         }
@@ -703,6 +701,7 @@ mod tests {
             opacity: 1.0,
             tint: None,
             blur: 2.0,
+            pixelated: false,
             pixels: Some(Arc::new(Pixels {
                 width: 1,
                 height: 1,
@@ -804,6 +803,7 @@ mod tests {
                 top_right: self.span(0.0, 18.0),
                 bottom_right: self.span(0.0, 18.0),
                 bottom_left: self.span(0.0, 18.0),
+                continuous: self.below(2) == 0,
             }
         }
 
@@ -862,6 +862,7 @@ mod tests {
                 opacity: self.span(0.3, 1.0),
                 tint: (self.below(4) == 0).then(|| self.color()),
                 blur: if self.below(3) == 0 { self.span(0.02, 3.0) } else { 0.0 },
+                pixelated: false,
                 pixels: Some(Arc::new(Pixels { width, height, rgba: Arc::new(rgba).into(), premultiplied: false })),
             }
         }
@@ -921,6 +922,7 @@ mod tests {
                 opacity: self.span(0.3, 1.0),
                 tint: None,
                 blur: 0.0,
+                pixelated: false,
                 pixels: None,
             }))
         }

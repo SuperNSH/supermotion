@@ -1,5 +1,6 @@
 import { mount, Text } from "nsh";
 import { AbsoluteFill, Composition, Img, Svg, useCurrentFrame } from "supermotion";
+import glow from "./glow.svg";
 import spinner from "./spinner.svg";
 
 const PULSE = `<svg viewBox="0 0 40 40"><circle cx="20" cy="20" r="10" fill="#f472b6"><animate attributeName="r" values="10;18;10" dur="1s" repeatCount="indefinite"/></circle></svg>`;
@@ -12,6 +13,8 @@ function Scene(props: { which: string }) {
     <AbsoluteFill style={{ backgroundColor: "#0b1220", padding: 24, gap: 16 }}>
       <Text style={{ color: "#f8fafc", fontSize: 40, transform: `translateX(${frame()}px)` }}>Loading</Text>
       {props.which === "img" ? <Img src={spinner} style={{ width: 120, height: 120 }} /> : null}
+      {props.which === "glow" ? <Img src={glow} style={{ width: 120, height: 120 }} /> : null}
+      {props.which === "draw" ? <Svg src={PULSE} width={120} height={120} draw={1} /> : null}
       {props.which === "canvas" ? <Svg src={PULSE} width={120} height={120} /> : null}
       {props.which === "image" ? <Svg src={FADE} width={120} height={120} /> : null}
       {props.which === "still" ? <Svg src={STILL} width={120} height={120} /> : null}

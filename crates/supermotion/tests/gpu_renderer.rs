@@ -136,6 +136,29 @@ fn the_gpu_renderer_matches_the_cpu_renderer_within_psnr_and_ssim() {
 }
 
 #[test]
+fn corners_materials_and_animated_svgs_match_between_the_renderers_and_for_any_painter_count() {
+    if !have_gpu() {
+        return;
+    }
+    let entry = "gpu-paint-features.tsx";
+    let dir = scratch("gpu-paint-features");
+    let cpu = png_frames_of(entry, Renderer::Cpu, dir.path());
+    let gpu = png_frames_of(entry, Renderer::Gpu, dir.path());
+    assert_eq!((cpu.len(), gpu.len()), (12, 12));
+    for (index, ((width, height, a), (_, _, b))) in cpu.iter().zip(&gpu).enumerate() {
+        let channels = a.len() / (*width as usize * *height as usize);
+        let (db, similar) = (psnr(a, b), ssim(a, b, *width as usize, *height as usize, channels));
+        assert!(db >= 40.0 && similar >= 0.995, "frame {index}: {db:.2} dB, SSIM {similar:.5}");
+    }
+    for renderer in [Renderer::Cpu, Renderer::Gpu] {
+        let one = hashes_of(entry, renderer, 1, dir.path());
+        let digests: std::collections::BTreeSet<&str> = one.iter().map(|line| &line[6..]).collect();
+        assert_eq!(digests.len(), 12, "every frame moves");
+        assert_eq!(one, hashes_of(entry, renderer, 4, dir.path()), "{renderer:?}");
+    }
+}
+
+#[test]
 fn the_gpu_and_cpu_renderers_paint_different_bytes_for_a_heavy_scene() {
     if !have_gpu() {
         return;

@@ -77,6 +77,7 @@ fn image_list(width: u32, height: u32, pixels: Arc<Pixels>) -> DisplayList {
         opacity: 1.0,
         tint: None,
         blur: 0.0,
+        pixelated: false,
     })));
     list
 }
