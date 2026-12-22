@@ -29,6 +29,30 @@ jobs:
           components: rustfmt
       - run: cargo fmt --all -- --check
 
+  types:
+    name: types (tsx, templates, examples)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      NSH_VERSION: v0.10.1
+      NSH_SHA256: 2db39dbf996459f477d34d7ab95e730ec4af1902965fd0b6cb9ea34bc1a18ed6
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+        with:
+          toolchain: 1.99.1
+      - name: Install nsh
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/nsh.tar.gz"
+          curl -fsSL --retry 3 -o "$archive" \
+            "https://github.com/longbridge/nsh/releases/download/$NSH_VERSION/nsh-linux-x86_64.tar.gz"
+          echo "$NSH_SHA256  $archive" | sha256sum -c -
+          tar -xzf "$archive" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/nsh/bin" >> "$GITHUB_PATH"
+      - run: scripts/typecheck.sh
+
   rust:
     name: rust (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
