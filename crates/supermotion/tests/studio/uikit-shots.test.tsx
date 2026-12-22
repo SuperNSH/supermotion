@@ -44,6 +44,7 @@ for (const theme of ["dark", "light"]) {
     await app.type("label:Search commands", "s");
     await shot(app, `${theme}-palette`);
     await app.keyboard.press("escape");
+    await app.keyboard.press("escape");
     for (const kind of ["Error", "Info", "Success"]) await app.press(`label:${kind} toast`);
     await shot(app, `${theme}-toasts`);
     await app.press("id:x");
