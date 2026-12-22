@@ -191,6 +191,27 @@ function Layer_Grow() {
   );
 }
 
+function Layer_Popped() {
+  const frame = useCurrentFrame();
+  const enter = () => interpolate(frame(), [0, 20], [0, 1], { easing: EASE.linear, extrapolateLeft: "clamp", extrapolateRight: "clamp" });
+  const popEnter = () => 1 + 2.70158 * Math.pow(enter() - 1, 3) + 1.70158 * Math.pow(enter() - 1, 2);
+  return (
+    <View
+      style={{
+        position: "absolute",
+        left: 20,
+        top: 315,
+        width: 80,
+        height: 36,
+        opacity: Math.max(0, Math.min(1, 2.5 * enter())),
+        transform: `scale(${1 * popEnter()})`,
+        backgroundColor: "#f472b6",
+        borderRadius: 0,
+      }}
+    />
+  );
+}
+
 export function StudioOverlay() {
   return (
     <AbsoluteFill>
@@ -211,6 +232,9 @@ export function StudioOverlay() {
       </Sequence>
       <Sequence from={0} durationInFrames={60} name={"Grow"}>
         <Layer_Grow />
+      </Sequence>
+      <Sequence from={20} durationInFrames={40} name={"Popped"}>
+        <Layer_Popped />
       </Sequence>
     </AbsoluteFill>
   );

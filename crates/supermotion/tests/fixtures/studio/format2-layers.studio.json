@@ -373,6 +373,35 @@
             "height": 1,
             "feather": 8
           }
+        },
+        {
+          "id": "popped",
+          "kind": "shape",
+          "name": "Popped",
+          "visible": true,
+          "locked": false,
+          "from": 20,
+          "duration": 40,
+          "x": 20,
+          "y": 315,
+          "width": 80,
+          "height": 36,
+          "rotation": 0,
+          "opacity": 1,
+          "scale": 1,
+          "shadow": null,
+          "keyframes": {},
+          "transitionIn": {
+            "kind": "scalePop",
+            "duration": 20,
+            "easing": "linear"
+          },
+          "transitionOut": null,
+          "fill": "#f472b6",
+          "stroke": null,
+          "strokeWidth": 0,
+          "radius": 0,
+          "shape": "rect"
         }
       ],
       "markers": [

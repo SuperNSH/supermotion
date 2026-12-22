@@ -173,17 +173,17 @@ function scaledAbout(pose: TextUnitPose, unit: Unit, box: Glyph): PlacedPose {
   };
 }
 
-function poseStyle(pose: PlacedPose): ViewStyle {
+function poseStyle(pose: PlacedPose, box?: Glyph): ViewStyle {
   return {
     opacity: pose.opacity,
-    translate: [pose.dx, pose.dy],
+    translate: [(box?.x ?? 0) + pose.dx, (box?.y ?? 0) + pose.dy],
     transform: pose.scale === 1 ? undefined : `scale(${pose.scale})`,
     filter: pose.blur > 0 ? `blur(${pose.blur}px)` : undefined,
   };
 }
 
 function placedAt(box: Glyph): ViewStyle {
-  return { position: "absolute", left: box.x, top: box.y, width: box.width, height: box.height };
+  return { position: "absolute", left: 0, top: 0, width: box.width, height: box.height };
 }
 
 function strokeWith(context: CanvasRenderingContext2D, look: Look): void {
@@ -196,7 +196,7 @@ function strokeWith(context: CanvasRenderingContext2D, look: Look): void {
 }
 
 function outlinePad(look: Look): number {
-  return (look.outline?.width ?? 0) + look.font.fontSize * OUTLINE_PAD_EM;
+  return Math.ceil((look.outline?.width ?? 0) + look.font.fontSize * OUTLINE_PAD_EM);
 }
 
 function Outline(props: { look: Look; layout: TextLayout; glyphs: readonly Glyph[]; origin?: Glyph }) {
@@ -235,7 +235,7 @@ function Block(props: { look: Look; layout: TextLayout | null; children: JSX.Ele
     const room = style.width === undefined || props.layout === null ? 0 : style.width - props.layout.width;
     return font.align === "center" ? room / 2 : font.align === "right" ? room : 0;
   };
-  return <View style={{ position: "absolute", left: left(), top: 0, width: props.layout?.width ?? 0, height: props.layout?.height ?? 0 }}>{props.children}</View>;
+  return <View style={{ position: "absolute", left: 0, top: 0, translate: [left(), 0], width: props.layout?.width ?? 0, height: props.layout?.height ?? 0 }}>{props.children}</View>;
 }
 
 function LiveOutline(props: { look: Look; text: string }) {
@@ -339,17 +339,13 @@ export function MotionText(props: MotionTextProps): JSX.Element {
     <View style={{ width: look().style.width, height: moving() ? layout()?.height : undefined, filter: shadowFilter(look()) }}>
       <Block look={look()} layout={layout()}>
         <If when={look().outline !== null && !moving()}>{() => <Outline look={look()} layout={layout() ?? NO_TEXT} glyphs={glyphs()} />}</If>
-        <If when={look().outline !== null && moving()}>
-          {() =>
-            pieces().map(({ run, box, pose }) => (
-              <View style={{ ...placedAt(box), ...poseStyle(pose()) }}>
-                <Outline look={look()} layout={layout() ?? NO_TEXT} glyphs={run} origin={box} />
-              </View>
-            ))
-          }
-        </If>
+        {(look().outline === null ? [] : pieces()).map(({ run, box, pose }) => (
+          <View style={{ ...placedAt(box), ...poseStyle(pose(), box) }}>
+            <Outline look={look()} layout={layout() ?? NO_TEXT} glyphs={run} origin={box} />
+          </View>
+        ))}
         {pieces().map(({ box, pose }) => (
-          <View style={{ ...placedAt(box), ...poseStyle(pose()) }}>
+          <View style={{ ...placedAt(box), ...poseStyle(pose(), box) }}>
             <Run look={look()} text={box.text} />
           </View>
         ))}
@@ -435,7 +431,7 @@ function CueLine(props: { cue: Cue; mode: CueStyle; activeColor: string; look: L
             runsOf(within(segment()), () => null).map((run) => {
               const box = boxOf(run, text());
               return (
-                <View style={{ ...placedAt(box), transform: scaleOf(segment()) }}>
+                <View style={{ ...placedAt(box), translate: [box.x, box.y], transform: scaleOf(segment()) }}>
                   <If when={look().outline !== null}>{() => <Outline look={look()} layout={layout() ?? NO_TEXT} glyphs={run} origin={box} />}</If>
                   <Run look={look()} text={box.text} color={props.activeColor} />
                 </View>

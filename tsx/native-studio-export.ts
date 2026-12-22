@@ -105,8 +105,7 @@ function slideBack(offset: string, extent: string, progress: string): string {
 }
 
 function literal(expression: string): string {
-  const bare = /^[-.\d]/.test(expression);
-  return bare ? expression : `\${${expression}}`;
+  return Number.isFinite(Number(expression)) ? expression : `\${${expression}}`;
 }
 
 function shapeTag(shape: StudioShape): string {
