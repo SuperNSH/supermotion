@@ -1,6 +1,6 @@
 import { expect, open, test, type AccessibilityNode, type App } from "nsh/test";
 import { exportDisabled } from "../../../../tsx/native-studio-inspector";
-import { displayNumber } from "../../../../tsx/native-studio-ui";
+import { INK, displayNumber } from "../../../../tsx/native-studio-ui";
 
 async function sidebar(): Promise<App> {
   return open("./inspector.tsx", { width: 1175, height: 800, platform: "macos" });
@@ -693,12 +693,12 @@ test("Export MP4 saves the sidecar first, refuses to spawn after a failed save a
   expect([text(app, "id:harness-save-log"), text(app, "id:harness-save-status")]).toEqual(["idle:Exported edit", "saved"]);
   const failed = text(app, "id:project-mp4");
   expect(failed.startsWith("Export failed: ") && failed.length > "Export failed: ".length + 3, failed).toBe(true);
-  expect(app.spanStyle(`text:${failed}`).color).toBe("#fb7185ff");
+  expect(app.spanStyle(`text:${failed}`).color).toBe(`${INK.rose}ff`);
   const failedStatus = text(app, "id:harness-mp4");
   await app.press("label:Fail saves");
   await app.press("id:project-export");
   await app.waitUntil(() => text(app, "id:project-export-error") !== "", { timeout: 5000 });
-  expect([text(app, "id:project-export-error"), app.spanStyle("text:Export needs the sidecar: disk full").color]).toEqual(["Export needs the sidecar: disk full", "#fb7185ff"]);
+  expect([text(app, "id:project-export-error"), app.spanStyle("text:Export needs the sidecar: disk full").color]).toEqual(["Export needs the sidecar: disk full", `${INK.rose}ff`]);
   expect([app.count("id:project-mp4"), text(app, "id:harness-mp4"), text(app, "id:harness-save-status")]).toEqual([1, failedStatus, "error"]);
 });
 
@@ -972,7 +972,7 @@ test("the Layers tab keeps the align icons and a selected layer's reorder icons 
   await app.press("label:Visibility of Text 1");
   expect(Math.abs(rowOpacity() - 0.55)).toBeLessThan(1e-6);
   await app.press("label:Lock Text 1");
-  expect(app.spanStyle("text:▣").color).toBe("#f5b541ff");
+  expect(app.spanStyle("text:▣").color).toBe(`${INK.amber}ff`);
 });
 
 test("displayNumber rounds to two decimals, drops trailing zeros and never shows a negative zero", () => {

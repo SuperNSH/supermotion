@@ -1,41 +1,46 @@
 import { Text, View, effect, signal, untracked, type JSX, type TextStyle, type ViewStyle } from "nsh";
 import { Button, Input, Slider, Switch, Tab, Tabs } from "nsh/base";
 
+import { DISABLED_OPACITY, FIGURES, PALETTES, RADIUS, TRACK_PALETTES, TYPE } from "./native-studio-theme";
+
+const DARK = PALETTES.dark;
+const TRACK = TRACK_PALETTES.dark;
+
 export const INK = {
-  bg: "#090b10",
-  panel: "#11141c",
-  card: "#191e2b",
-  border: "#23293a",
-  text: "#e8eaf0",
-  muted: "#8b92a3",
-  faint: "#5c6373",
-  blue: "#4f8cff",
-  blueSoft: "#4f8cff2e",
-  amber: "#f5b541",
-  amberSoft: "#f5b54126",
-  emerald: "#34d399",
-  emeraldSoft: "#34d39926",
-  violet: "#a78bfa",
-  teal: "#2dd4bf",
+  bg: DARK.base,
+  panel: DARK.panel,
+  card: DARK.raised,
+  border: DARK.fieldLine,
+  text: DARK.text,
+  muted: DARK.textSecondary,
+  faint: DARK.textTertiary,
+  blue: DARK.accent,
+  blueSoft: DARK.accentSoft,
+  amber: DARK.warning,
+  amberSoft: DARK.warningSoft,
+  emerald: DARK.success,
+  emeraldSoft: DARK.successSoft,
+  violet: TRACK.violet.line,
+  teal: TRACK.teal.line,
   // why: the browser Studio's timeline tints an image layer this colour (30-timeline.js kindColor).
   image: "#4fcfb0",
-  cyan: "#22d3ee",
-  rose: "#fb7185",
+  cyan: TRACK.blue.line,
+  rose: DARK.danger,
   white: "#ffffff",
-  stage: "#0b0d11",
-  stageBorder: "#1f2533",
+  stage: DARK.sunken,
+  stageBorder: DARK.line,
 } as const;
 
-export const STUDIO_FONT_SIZE = 12;
+export const STUDIO_FONT_SIZE = TYPE.body.fontSize;
 export const TRACK_HEIGHT = 24;
 const ICON_SIZE = 28;
 const NUMBER_WIDTH = 96;
 const FIELD_LABEL_WIDTH = 80;
 const FIELD_VALUE_WIDTH = 44;
 
-export const LABEL: TextStyle = { color: INK.muted, fontSize: 11, fontWeight: 600, letterSpacing: 0.4 };
+export const LABEL: TextStyle = { color: INK.muted, fontSize: TYPE.small.fontSize, fontWeight: 600 };
 export const MUTED: TextStyle = { color: INK.muted, fontSize: STUDIO_FONT_SIZE };
-export const TABULAR: TextStyle = { fontVariant: ["tabular-nums"] };
+export const TABULAR = FIGURES;
 export const TRACK_STYLE: ViewStyle = { height: 18, justifyContent: "center" };
 export const INDICATOR_STYLE: ViewStyle = { height: 3, borderRadius: 2, backgroundColor: INK.border };
 export const RANGE_STYLE: ViewStyle = { height: 3, borderRadius: 2, backgroundColor: INK.blue };
@@ -43,17 +48,17 @@ export const THUMB_STYLE: ViewStyle = { width: 12, height: 12, borderRadius: 6, 
 export const INPUT_STYLE: TextStyle = {
   height: 30,
   paddingHorizontal: 10,
-  borderRadius: 6,
+  borderRadius: RADIUS.control,
   borderWidth: 1,
   borderColor: INK.border,
-  backgroundColor: INK.card,
+  backgroundColor: DARK.field,
   color: INK.text,
-  fontSize: 13,
+  fontSize: TYPE.body.fontSize,
 };
-export const PANEL_STYLE: ViewStyle = { backgroundColor: INK.panel, borderRadius: 10, borderWidth: 1, borderColor: INK.border };
+export const PANEL_STYLE: ViewStyle = { backgroundColor: INK.panel, borderRadius: RADIUS.panel, borderWidth: 1, borderColor: INK.border };
 
 export function disabled(is: boolean): ViewStyle {
-  return is ? { opacity: 0.38 } : {};
+  return is ? { opacity: DISABLED_OPACITY } : {};
 }
 
 export function displayNumber(value: number): string {
@@ -81,7 +86,7 @@ function buttonStyle(on: boolean, off: boolean, tone: ButtonTone, width: number 
   const box: ViewStyle = square ? { width: ICON_SIZE, height: ICON_SIZE, paddingLeft: 0, paddingRight: 0 } : { minWidth: width, height: 28, paddingLeft: 10, paddingRight: 10 };
   return {
     ...box,
-    borderRadius: 6,
+    borderRadius: RADIUS.control,
     borderWidth: 1,
     borderColor: border,
     backgroundColor: background,
@@ -141,7 +146,7 @@ export function StudioSwitch(props: { label: string; checked: () => boolean; onC
       checked={switchOn(props)}
       disabled={switchOff(props)}
       onChange={(e) => props.onChange(e.checked)}
-      trackStyle={{ width: 30, height: 16, borderRadius: 8, backgroundColor: switchOn(props) ? INK.blue : INK.border, padding: 2 }}
+      trackStyle={{ width: 30, height: 16, borderRadius: 8, backgroundColor: switchOn(props) ? DARK.accentFill : DARK.lineStrong, padding: 2 }}
       thumbStyle={{ width: 12, height: 12, borderRadius: 6, backgroundColor: INK.white, transform: `translateX(${switchOn(props) ? 14 : 0}px)` }}
     />
   );
