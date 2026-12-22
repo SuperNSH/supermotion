@@ -1,3 +1,4 @@
+import { transitionSpan } from "./native-studio-eval";
 import { baseValue, type StudioLayer } from "./native-studio-model";
 import { trackOf, type TrackProp } from "./native-studio-reducer";
 import { volumeLevel } from "./native-studio-timeline-math";
@@ -68,9 +69,13 @@ export function hasTransitionHandles(height: number): boolean {
   return height > CLIP_HEAD * 2;
 }
 
-export function transitionPx(layer: StudioLayer, edge: "in" | "out", px: number): number | null {
+export type TransitionReach = { near: number; far: number };
+
+export function transitionPx(layer: StudioLayer, edge: "in" | "out", px: number): TransitionReach | null {
   const transition = edge === "in" ? layer.transitionIn : layer.transitionOut;
-  return transition === null ? null : Math.min(transition.duration, layer.duration) * px;
+  if (transition === null) return null;
+  const { start, length } = transitionSpan(transition, layer.duration, false);
+  return { near: start * px, far: (start + length) * px };
 }
 
 function clipZone(tl: Timeline, row: LayerRow, x: number, y: number): ClipZone | null {
@@ -90,8 +95,8 @@ function clipZone(tl: Timeline, row: LayerRow, x: number, y: number): ClipZone |
   if (y <= CLIP_HEAD && hasTransitionHandles(row.height)) {
     const into = transitionPx(layer, "in", px);
     const out = transitionPx(layer, "out", px);
-    if (into !== null && into > edge && near(into)) return "transitionIn";
-    if (out !== null && out > edge && near(width - out)) return "transitionOut";
+    if (into !== null && into.far > edge && near(into.far)) return "transitionIn";
+    if (out !== null && out.far > edge && near(width - out.far)) return "transitionOut";
   }
   if (at <= edge) return "start";
   if (at >= width - edge) return "end";

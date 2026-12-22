@@ -1,6 +1,6 @@
 import type { CanvasRenderingContext2D } from "nsh";
 
-import { fadeFactor, propAt } from "./native-studio-eval";
+import { fadeFactor, isSilent, propAt } from "./native-studio-eval";
 import { baseValue, type StudioLayer } from "./native-studio-model";
 import { trackOf } from "./native-studio-reducer";
 import type { HostFilmstrip } from "./native-studio-host";
@@ -26,11 +26,13 @@ export function toneOf(layer: StudioLayer): TrackTone {
 
 function stripSpan(tl: Timeline, layer: StudioLayer, shown: Shown): StripSpan | null {
   if (layer.media === null || layer.src === null) return null;
-  const { trim, rate, loop } = layer.media;
-  const perPx = rate / tl.fps() / tl.px();
+  const { trim, rate, loop, reverse } = layer.media;
+  const perPx = ((reverse ? -1 : 1) * rate) / tl.fps() / tl.px();
   const info = tl.strips.info(layer.src);
   const seconds = info.status === "ready" ? info.value.seconds : undefined;
-  return { time: trim + shown.offset * perPx, perPx, width: shown.width, offset: shown.offset, loopFrom: trim, loopLength: loop && seconds !== undefined && seconds > trim ? seconds - trim : null };
+  const loopLength = loop && seconds !== undefined && seconds > trim ? seconds - trim : null;
+  const start = reverse ? trim + (loopLength ?? (layer.duration * rate) / tl.fps()) : trim;
+  return { time: start + shown.offset * perPx, perPx, width: shown.width, offset: shown.offset, loopFrom: trim, loopLength };
 }
 
 export function tileWidth(tl: Timeline, src: string, height: number): number {
@@ -130,7 +132,7 @@ function drawWave(cx: Cx, tl: Timeline, layer: StudioLayer, span: StripSpan, ban
     const height = peak === null ? 0 : Math.min(1, peak * loudness(layer, (x + span.offset) / px)) * (band.height - 2);
     cx.rect(x, middle - Math.max(0.5, height), PEAK_PX - 0.6, Math.max(0.5, height));
   }
-  cx.globalAlpha = layer.media?.muted === true ? 0.25 : 0.75;
+  cx.globalAlpha = layer.media !== null && isSilent(layer.media) ? 0.25 : 0.75;
   cx.fillStyle = ink;
   cx.fill();
   cx.globalAlpha = 1;
@@ -260,7 +262,7 @@ export function drawClip(cx: Cx, tl: Timeline, row: LayerRow, shown: Shown, asks
   if (layer.kind === "caption") drawCues(cx, layer, height, px, shown, tone);
   const into = transitionPx(layer, "in", px);
   const out = transitionPx(layer, "out", px);
-  if (into !== null) drawWedge(cx, -shown.offset, into - shown.offset, height, ink);
-  if (out !== null) drawWedge(cx, width - shown.offset, width - out - shown.offset, height, ink);
+  if (into !== null) drawWedge(cx, into.near - shown.offset, into.far - shown.offset, height, ink);
+  if (out !== null) drawWedge(cx, width - out.near - shown.offset, width - out.far - shown.offset, height, ink);
   if (!row.expanded) drawTicks(cx, layer, height, px, shown);
 }

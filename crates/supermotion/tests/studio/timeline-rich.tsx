@@ -78,8 +78,8 @@ function rich(): StudioDocument {
   const caption = layer("caption", "captions", 60, 300);
   const title = layer("text", "title", 40, 150, {
     label: "blue",
-    transitionIn: { kind: "fade", duration: 20, easing: "easeOut" },
-    transitionOut: { kind: "slideUp", duration: 16, easing: "easeIn" },
+    transitionIn: { kind: "fade", duration: 20, delay: 0, easing: "easeOut" },
+    transitionOut: { kind: "slideUp", duration: 16, delay: 0, easing: "easeIn" },
     keyframes: { x: [{ frame: 0, value: 100, easing: "easeOut" }, { frame: 60, value: 420, easing: "cubic-bezier(0.65, 0, 0.35, 1)" }, { frame: 120, value: 260, easing: "linear" }], opacity: [{ frame: 0, value: 0, easing: "easeInOut" }, { frame: 30, value: 1, easing: "linear" }] },
     colorKeyframes: { color: [{ frame: 10, value: "#ffcc00", easing: "linear" }, { frame: 90, value: "#33aaff", easing: "linear" }] },
   });
@@ -141,6 +141,8 @@ function Harness() {
     "Razor tool": () => store.dispatch({ type: "SELECT_TOOL", tool: "razor" }),
     "Seek 100": () => store.dispatch({ type: "SEEK", frame: 100 }),
     "Next frame of 1": () => store.dispatch({ type: "SEEK", frame: store.frame() + 1 }),
+    "Reverse walk": () => store.dispatch({ type: "SET_MEDIA", id: "walk", patch: { reverse: true } }),
+    "Delay title": () => store.dispatch({ type: "SET_TRANSITION", id: "title", edge: "in", transition: { kind: "fade", duration: 20, delay: 12, easing: "easeOut" } }),
     "Lock walk": () => store.dispatch({ type: "TOGGLE_LOCK", id: "walk" }),
     "Marks 120 to 400": () => store.dispatch({ type: "SET_MARKS", inFrame: 120, outFrame: 400 }),
     Light: () => studioTheme.set("light"),

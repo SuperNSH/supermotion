@@ -1,6 +1,6 @@
 import { untracked } from "nsh";
 
-import { blockOf, layerById, lockedIn } from "./native-studio-eval";
+import { blockOf, layerById, lockedIn, transitionSpan } from "./native-studio-eval";
 import { baseValue, clamp, MAX_TRANSITION, type StudioLayer } from "./native-studio-model";
 import { gestureBase, trackOf, type KeyframeRef, type StudioAction } from "./native-studio-reducer";
 import { neighbourAt, rootsOf, type ClipEdge } from "./native-studio-timeline-edits";
@@ -283,7 +283,7 @@ export function slipClip(tl: Timeline, row: LayerRow, start: Point): Session | n
   const used = (layer.duration * media.rate) / tl.fps();
   const most = seconds === undefined || media.loop ? Infinity : Math.max(media.trim, seconds - used);
   return replayed(tl, "Slip clip", "ew-resize", "none", start.x, (delta) => {
-    const trim = clamp(media.trim - (Math.round(delta) * media.rate) / tl.fps(), 0, most);
+    const trim = clamp(media.trim + (media.reverse ? 1 : -1) * ((Math.round(delta) * media.rate) / tl.fps()), 0, most);
     return {
       actions: [{ type: "SLIP_CLIP", id: layer.id, seconds: trim - media.trim }],
       tip: () => `Source from ${trim.toFixed(2)}s  ${trim >= media.trim ? "+" : "−"}${Math.abs(trim - media.trim).toFixed(2)}s`,
@@ -322,8 +322,8 @@ export function dragTransition(tl: Timeline, row: LayerRow, edge: "in" | "out", 
   const { layer } = row;
   const transition = edge === "in" ? layer.transitionIn : layer.transitionOut;
   if (transition === null) return null;
-  const most = Math.min(MAX_TRANSITION, layer.duration);
-  const first = Math.min(transition.duration, layer.duration);
+  const { start: delay, length: first } = transitionSpan(transition, layer.duration, false);
+  const most = Math.min(MAX_TRANSITION, layer.duration - delay);
   return replayed(tl, "Change transition", "ew-resize", "none", start.x, (delta) => {
     const duration = clamp(Math.round(first + (edge === "in" ? delta : -delta)), 1, most);
     return { actions: [{ type: "SET_TRANSITION", id: layer.id, edge, transition: { ...transition, duration } }], tip: () => `${transition.kind}  ${say(tl, duration)}` };

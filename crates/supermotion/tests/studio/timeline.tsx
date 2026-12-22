@@ -34,7 +34,7 @@ function layerLine(store: StudioStore, id: string): string {
     `${layer.from},${layer.duration},${layer.x},${layer.y},${layer.width},${layer.height},${layer.rotation},${layer.scale},${layer.opacity}`,
     `v:${layer.visible ? 1 : 0}`,
     `l:${layer.locked ? 1 : 0}`,
-    `shadow:${layer.shadow === null ? 0 : 1}`,
+    `shadow:${layer.shadows.length === 0 ? 0 : 1}`,
     `kf:${keys("x")},${keys("y")},${keys("scale")},${keys("rotation")},${keys("opacity")}`,
     `in:${transition(layer.transitionIn)}`,
     `out:${transition(layer.transitionOut)}`,
@@ -96,8 +96,8 @@ function Readout(props: { store: StudioStore }) {
           {button("Extend selection to layer 1", () => store.dispatch({ type: "SELECT_LAYER", id: "layer-1", extend: true }))}
           {button("Extend selection to layer 2", () => store.dispatch({ type: "SELECT_LAYER", id: "layer-2", extend: true }))}
           {button("Delete marker 30", () => store.dispatch({ type: "DELETE_MARKER", frame: 30 }))}
-          {button("Add fade in", () => store.dispatch({ type: "SET_TRANSITION", id: "layer-1", edge: "in", transition: { kind: "fade", duration: 10, easing: "easeOut" } }))}
-          {button("Add slide up out", () => store.dispatch({ type: "SET_TRANSITION", id: "layer-2", edge: "out", transition: { kind: "slideUp", duration: 8, easing: "easeIn" } }))}
+          {button("Add fade in", () => store.dispatch({ type: "SET_TRANSITION", id: "layer-1", edge: "in", transition: { kind: "fade", duration: 10, delay: 0, easing: "easeOut" } }))}
+          {button("Add slide up out", () => store.dispatch({ type: "SET_TRANSITION", id: "layer-2", edge: "out", transition: { kind: "slideUp", duration: 8, delay: 0, easing: "easeIn" } }))}
           {button("Keyframe x", () => {
             const layer = first("layer-1");
             if (layer !== undefined) store.dispatch({ type: "SET_KEYFRAME", id: layer.id, prop: "x", frame: state().frame - layer.from, value: layer.x });

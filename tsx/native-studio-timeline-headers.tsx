@@ -20,7 +20,9 @@ const KIND_ICONS: Record<StudioLayer["kind"], IconName> = { text: "text", shape:
 const PROP_TITLES: Record<TrackProp, string> = {
   x: "Position X", y: "Position Y", scale: "Scale", rotation: "Rotation", opacity: "Opacity", width: "Width", height: "Height", scaleX: "Scale X", scaleY: "Scale Y",
   blur: "Blur", radius: "Corner radius", strokeWidth: "Stroke width", fontSize: "Font size", letterSpacing: "Letter spacing", volume: "Volume",
-  brightness: "Brightness", contrast: "Contrast", saturate: "Saturation", hue: "Hue", fill: "Fill colour", stroke: "Stroke colour", color: "Text colour",
+  brightness: "Brightness", contrast: "Contrast", saturate: "Saturation", hue: "Hue",
+  radiusTopLeft: "Top left radius", radiusTopRight: "Top right radius", radiusBottomRight: "Bottom right radius", radiusBottomLeft: "Bottom left radius",
+  framingX: "Picture X", framingY: "Picture Y", framingZoom: "Picture zoom", fill: "Fill colour", stroke: "Stroke colour", color: "Text colour",
 };
 const INDENT = 12;
 const ROW_STYLE: ViewStyle = { position: "absolute", left: 0, right: 0, flexDirection: "row", alignItems: "center", paddingRight: 4, gap: 2 };

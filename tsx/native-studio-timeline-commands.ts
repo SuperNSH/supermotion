@@ -133,7 +133,7 @@ export function setTransition(store: StudioStore, edge: "in" | "out", kind: Tran
   oneStep(store, "Change transition", targets.map((layer) => {
     const now = edge === "in" ? layer.transitionIn : layer.transitionOut;
     const duration = now?.duration ?? Math.min(12, Math.max(1, Math.floor(layer.duration / 2)));
-    return { type: "SET_TRANSITION", id: layer.id, edge, transition: kind === null ? null : { kind, duration, easing: now?.easing ?? "easeOut" } };
+    return { type: "SET_TRANSITION", id: layer.id, edge, transition: kind === null ? null : { kind, duration, delay: now?.delay ?? 0, easing: now?.easing ?? "easeOut" } };
   }));
 }
 

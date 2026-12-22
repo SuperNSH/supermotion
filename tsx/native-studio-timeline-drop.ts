@@ -105,5 +105,5 @@ export async function dropOn(tl: Timeline, value: unknown, at: Point): Promise<v
   const middle = tl.x(row.origin + layer.from + layer.duration / 2);
   const wanted = drop.duration ?? Math.min(DEFAULT_TRANSITION, Math.max(1, Math.floor(layer.duration / 2)));
   const easing = isEasing(drop.easing) ? drop.easing : "easeOut";
-  store.dispatch({ type: "SET_TRANSITION", id: layer.id, edge: at.x < middle ? "in" : "out", transition: { kind: drop.transition, duration: Math.min(layer.duration, wanted), easing } });
+  store.dispatch({ type: "SET_TRANSITION", id: layer.id, edge: at.x < middle ? "in" : "out", transition: { kind: drop.transition, duration: Math.min(layer.duration, wanted), delay: 0, easing } });
 }

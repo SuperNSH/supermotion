@@ -99,7 +99,7 @@ function LayerLane(props: { tl: Timeline; row: () => LayerRow }) {
 function ClipName(props: { tl: Timeline; row: () => LayerRow; offset: () => number; missing: () => boolean }) {
   const layer = () => props.row().layer;
   const rate = () => layer().media?.rate ?? 1;
-  const badges = (): string[] => [...(props.missing() ? ["Missing"] : []), ...(rate() === 1 ? [] : [`${Math.round(rate() * 100) / 100}×`]), ...(layer().media?.loop === true ? ["Loop"] : []), ...(layer().media?.muted === true ? ["Muted"] : [])];
+  const badges = (): string[] => [...(props.missing() ? ["Missing"] : []), ...(rate() === 1 ? [] : [`${Math.round(rate() * 100) / 100}×`]), ...(layer().media?.reverse === true ? ["Reverse"] : []), ...(layer().media?.loop === true ? ["Loop"] : []), ...(layer().media?.muted === true ? ["Muted"] : [])];
   const compact = () => props.row().height < 30;
   return (
     <View style={{ position: "absolute", left: NAME_LEFT + props.offset(), right: 6, top: compact() ? 5 : 1, height: 14, flexDirection: "row", alignItems: "center", gap: 6, pointerEvents: "none", overflow: "hidden" }}>
@@ -142,7 +142,7 @@ function ClipHandles(props: { tl: Timeline; row: () => LayerRow; width: () => nu
       </If>
       {edges.map((edge) => (
         <If when={hasTransitionHandles(row().height) ? transitionPx(layer(), edge, tl.px()) : null}>
-          {(reach) => <View testID={`transition-${edge}-${layer().id}-grip`} style={{ position: "absolute", left: from(edge, reach()) - 1.5, top: 2, width: 3, height: CLIP_HEAD - 5, borderRadius: 1.5, backgroundColor: UI.text, pointerEvents: "none" }} />}
+          {(reach) => <View testID={`transition-${edge}-${layer().id}-grip`} style={{ position: "absolute", left: from(edge, reach().far) - 1.5, top: 2, width: 3, height: CLIP_HEAD - 5, borderRadius: 1.5, backgroundColor: UI.text, pointerEvents: "none" }} />}
         </If>
       ))}
     </>
@@ -160,13 +160,14 @@ function ClipEdge(props: { id: string; edge: "start" | "end"; on: () => boolean 
 
 function Transition(props: { layer: () => StudioLayer; edge: "in" | "out"; px: () => number }) {
   const transition = () => (props.edge === "in" ? props.layer().transitionIn : props.layer().transitionOut);
+  const reach = () => transitionPx(props.layer(), props.edge, props.px()) ?? { near: 0, far: 0 };
   return (
     <If when={transition()}>
       {(now) => (
         <View
           testID={`transition-${props.edge}-${props.layer().id}`}
-          accessibilityLabel={`Transition ${props.edge} ${now().kind} ${now().duration}f`}
-          style={{ position: "absolute", top: 0, bottom: 0, width: Math.min(now().duration, props.layer().duration) * props.px(), ...(props.edge === "in" ? { left: 0 } : { right: 0 }), pointerEvents: "none" }}
+          accessibilityLabel={`Transition ${props.edge} ${now().kind} ${now().duration}f${now().delay === 0 ? "" : ` after ${now().delay}f`}`}
+          style={{ position: "absolute", top: 0, bottom: 0, width: reach().far - reach().near, ...(props.edge === "in" ? { left: reach().near } : { right: reach().near }), pointerEvents: "none" }}
         />
       )}
     </If>

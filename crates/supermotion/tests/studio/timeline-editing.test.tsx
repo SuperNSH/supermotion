@@ -116,6 +116,28 @@ test("the slip tool and Cmd+Alt move the source under a clip that stays in place
   expect(chosen(app)[0].media.trim, "the source starts at 0").toBe(0);
 });
 
+test("a reversed clip says so, shows its frames the other way round, and slips with the pointer", async () => {
+  const app = await rich();
+  await app.press("label:Reverse walk");
+  await look(app, 30, 40);
+  await app.wait(1000);
+  expect(app.count("text:Reverse")).toBe(1);
+  expect(read(app, "calls")).toContain("film media/walk.mp4 8.5-9|film media/walk.mp4 8-8.5|film media/walk.mp4 7.5-8|film media/walk.mp4 7-7.5");
+  await click(app, "lane-walk", 30);
+  await drag(app, "id:clip-walk", { frames: 6, keys: "mod+alt" });
+  expect([clips(app).walk, Number(chosen(app)[0].media.trim.toFixed(3)), read(app, "undo")]).toEqual(["0+240", 1.2, "2"]);
+});
+
+test("a delayed transition is drawn where it runs, and its handle keeps the delay", async () => {
+  const app = await rich();
+  await app.press("label:Delay title");
+  await click(app, "lane-title", 120);
+  const [clip, wedge] = [app.layout("id:clip-title")!, app.layout("id:transition-in-title")!];
+  expect([Math.round((wedge.x - clip.x) / px(app)), Math.round(wedge.width / px(app)), app.accessibility("id:transition-in-title")?.name]).toEqual([12, 20, "Transition in fade 20f after 12f"]);
+  await drag(app, "id:transition-in-title-grip", { frames: 15 });
+  expect(chosen(app)[0].transitionIn).toEqual({ kind: "fade", duration: 35, delay: 12, easing: "easeOut" });
+});
+
 test("Alt-drag leaves the clip and drops a copy", async () => {
   const app = await rich();
   await drag(app, "id:clip-walk", { frames: 300, keys: "alt" });
@@ -159,7 +181,7 @@ test("a transition's handle changes its length", async () => {
   const app = await rich();
   await click(app, "lane-title", 120);
   await drag(app, "id:transition-in-title-grip", { frames: 15 });
-  expect([chosen(app)[0].transitionIn, read(app, "undo")]).toEqual([{ kind: "fade", duration: 35, easing: "easeOut" }, "1"]);
+  expect([chosen(app)[0].transitionIn, read(app, "undo")]).toEqual([{ kind: "fade", duration: 35, delay: 0, easing: "easeOut" }, "1"]);
   await drag(app, "id:transition-out-title-grip", { frames: 6 });
   expect(chosen(app)[0].transitionOut.duration).toBe(10);
 });

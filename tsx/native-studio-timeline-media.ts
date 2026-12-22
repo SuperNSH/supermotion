@@ -29,11 +29,11 @@ export function sourceTime(span: StripSpan, x: number): number {
 }
 
 export function tileSeconds(span: StripSpan, tileWidth: number): number {
-  return 2 ** clamp(Math.floor(Math.log2(Math.max(1e-6, tileWidth * span.perPx))), -5, 14);
+  return 2 ** clamp(Math.floor(Math.log2(Math.max(1e-6, tileWidth * Math.abs(span.perPx)))), -5, 14);
 }
 
 export function peakRate(span: StripSpan): number {
-  return 2 ** clamp(Math.ceil(Math.log2(1 / Math.max(1e-6, PEAK_PX * span.perPx))), -6, 10);
+  return 2 ** clamp(Math.ceil(Math.log2(1 / Math.max(1e-6, PEAK_PX * Math.abs(span.perPx)))), -6, 10);
 }
 
 function chunksAt(columns: readonly Column[], seconds: number, count: number, key: string): Chunk[] {
