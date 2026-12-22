@@ -1034,7 +1034,7 @@ counted("initialStudioState and isStudioAction", () => {
   check(state).toEqual({
     comps: [], activeCompId: null, documents: {}, tool: "select", selectedIds: [], frame: 0, playing: false, loop: false, rate: 1,
     inFrame: null, outFrame: null, marksByComp: {}, zoom: "fit", pan: { x: 0, y: 0 }, safeAreas: true, grid: false, activeTab: "inspector",
-    clipboard: [], undoStack: [], redoStack: [], dirty: false, saved: null, nextId: 1, gesture: null, copies: 0,
+    clipboard: [], selectedKeyframes: [], keyframeClipboard: [], undoStack: [], redoStack: [], dirty: false, saved: null, nextId: 1, gesture: null, copies: 0,
   });
   check(S.isStudioAction({ type: "SEEK", frame: 3 })).toBe(true);
   check(S.isStudioAction({ type: "SEEK", frame: Number.NaN })).toBe(true);
@@ -1219,8 +1219,8 @@ counted("COPY_SELECTED fills the clipboard without undo and PASTE_CLIPBOARD appe
   check([pasted.selectedIds, pasted.dirty, pasted.nextId, pasted.undoStack.length]).toEqual([["layer-1"], true, 2, 1]);
   const twice = S.reduceStudio(pasted, { type: "PASTE_CLIPBOARD" });
   check(layersOf(twice).map((item) => [item.id, item.name, item.x])).toEqual([["a", "a", 0], ["b", "b", 0], ["layer-1", "Text 1", 16], ["layer-2", "Text 2", 32]]);
-  copied.clipboard[0].name = "mutated";
-  check([layersOf(copied)[0].name, layersOf(S.reduceStudio(copied, { type: "PASTE_CLIPBOARD" }))[2].name]).toEqual(["a", "Text 1"]);
+  const editedSince = S.reduceStudio(copied, { type: "UPDATE_LAYER", id: "a", patch: { x: 90 } });
+  check(layersOf(S.reduceStudio(editedSince, { type: "PASTE_CLIPBOARD" })).map((item) => item.x)).toEqual([90, 0, 16]);
   const mixed = withLayers([layer("s", "shape", { name: "Shape 1" }), layer("p", "badge", { name: "Pill" })], { selectedIds: ["s", "p"], nextId: 5 });
   const mixedPasted = layersOf(S.reduceStudio(S.reduceStudio(mixed, { type: "COPY_SELECTED" }), { type: "PASTE_CLIPBOARD" }));
   check(mixedPasted.map((item) => [item.id, item.name])).toEqual([["s", "Shape 1"], ["p", "Pill"], ["layer-5", "Shape 5"], ["layer-6", "Badge 6"]]);
@@ -1919,7 +1919,7 @@ counted("SET_KEYFRAME, DELETE_KEYFRAME and SET_KEYFRAME_EASING keep each propert
   check(S.reduceStudio(third, { type: "SET_KEYFRAME", id: "a", prop: "scale", frame: 1, value: 0.009 })).toBe(third);
   check(S.reduceStudio(third, { type: "SET_KEYFRAME", id: "a", prop: "scale", frame: 1, value: 101 })).toBe(third);
   check(S.reduceStudio(third, { type: "SET_KEYFRAME", id: "a", prop: "x", frame: Number.NaN, value: 1 })).toBe(third);
-  check(S.reduceStudio(third, { type: "SET_KEYFRAME", id: "a", prop: "hue" as S.KeyframeProp, frame: 1, value: 1 })).toBe(third);
+  check(S.reduceStudio(third, { type: "SET_KEYFRAME", id: "a", prop: "skew" as S.KeyframeProp, frame: 1, value: 1 })).toBe(third);
   check(S.reduceStudio(third, { type: "SET_KEYFRAME", id: "b", prop: "x", frame: 1, value: 1 })).toBe(third);
   let capped = withLayers([layer("a", "text", { duration: 1000 })]);
   for (let i = 0; i < S.MAX_KEYFRAMES; i++) capped = S.reduceStudio(capped, { type: "SET_KEYFRAME", id: "a", prop: "y", frame: i, value: i });
@@ -2316,7 +2316,7 @@ counted("the fixture parses, round-trips through the sidecar and serialises to i
   ]);
   check(parsed.reel.layers[2].transitionIn).toEqual({ kind: "slideDown", duration: 10, easing: "easeOut" });
   check(parsed.reel.layers[2].transitionOut).toEqual({ kind: "slideRight", duration: 10, easing: "easeOut" });
-  check(parsed.reel.layers[0].text).toEqual({ text: "Reel", fontFamily: "Space Grotesk", fontSize: 64, fontWeight: 700, letterSpacing: -1, lineHeight: 1.1, align: "left", color: "#ffffff", fontStyle: "normal", textTransform: "none", textDecoration: "none", maxWidth: null });
+  check(parsed.reel.layers[0].text).toEqual({ text: "Reel", fontFamily: "Space Grotesk", fontSize: 64, fontWeight: 700, letterSpacing: -1, lineHeight: 1.1, align: "left", color: "#ffffff", fontStyle: "normal", textTransform: "none", textDecoration: "none", maxWidth: null, stroke: null, strokeWidth: 0, verticalAlign: "middle" });
   check(parsed.reel.layers[0].shadow).toBeNull();
   check(parsed.reel.layers[3].box).toEqual({ fill: "#34d399", stroke: null, strokeWidth: 0, radius: null });
   check(parsed.reel.layers[4].box).toMatchObject({ stroke: "#a78bfa", strokeWidth: 4 });
@@ -2472,7 +2472,7 @@ counted("parse rejects every violation naming the field, as Rust does", () => {
   ];
   for (const [document, needle] of cases) rejects(document, needle);
   check(cases.length).toBeGreaterThanOrEqual(100);
-  check(() => S.parseStudioSidecar({ format: 2, compositions: {} }, fpsOf)).toThrow("the sidecar's format must be 1");
+  check(() => S.parseStudioSidecar({ format: 3, compositions: {} }, fpsOf)).toThrow("the sidecar's format must be 1 or 2");
   check(() => S.parseStudioSidecar({ compositions: {} }, fpsOf)).toThrow("the sidecar's format must be 1");
   check(() => S.parseStudioSidecar({ format: 1 }, fpsOf)).toThrow("the sidecar names no compositions");
   check(() => S.parseStudioSidecar({ format: 1, compositions: [] }, fpsOf)).toThrow("the sidecar names no compositions");
@@ -2539,7 +2539,7 @@ counted("every sidecar the Web Studio writes loads and serialises back unchanged
   check(S.sidecarText(S.serializeStudioSidecar(S.initialStudioState({ comps: [REEL], activeCompId: "reel", documents: S.parseStudioSidecar(sidecarOf({ layers: [{ ...WEB_RECT, shape: "ellipse", blend: "normal", blur: 0, backdropBlur: 7 }], markers: [{ frame: 3, label: "a\u00e9" }] }), fpsOf) })))).not.toMatch(/"blend"|"blur"|"backdropBlur"|"radius"/);
   const defaults = S.defaultLayer("image", "rect", 30);
   check(defaults).toMatchObject({ kind: "image", name: "Image", width: 240, height: 240, blend: "normal", blur: 0, backdropBlur: 0, src: null, fit: "fill", starPoints: 5, starInner: 0.45, headLength: 24, headAngle: 30, box: { fill: null, stroke: null, strokeWidth: 0, radius: 12 }, text: null, padding: null });
-  check(S.defaultLayer("badge", "rect", 30).text).toEqual({ text: "Badge", fontFamily: "Inter", fontSize: 20, fontWeight: 600, letterSpacing: 0, lineHeight: 1.2, align: "center", color: "#0b0d11", fontStyle: "normal", textTransform: "none", textDecoration: "none", maxWidth: null });
+  check(S.defaultLayer("badge", "rect", 30).text).toEqual({ text: "Badge", fontFamily: "Inter", fontSize: 20, fontWeight: 600, letterSpacing: 0, lineHeight: 1.2, align: "center", color: "#0b0d11", fontStyle: "normal", textTransform: "none", textDecoration: "none", maxWidth: null, stroke: null, strokeWidth: 0, verticalAlign: "middle" });
 });
 
 counted("markers survive Save and come back sorted, with or without a label", () => {
@@ -3197,8 +3197,8 @@ counted("LOAD_SIDECAR with the documents of a chunked parse reaches the state it
   const viaDocuments = S.reduceStudio(base, { type: "LOAD_SIDECAR", documents: parsed.documents, format: parsed.format });
   check(viaDocuments).toEqual(viaJson);
   check([Object.keys(viaDocuments.documents), viaDocuments.documents.reel.layers.map((layer) => layer.id), viaDocuments.documents.still.layers[0].id, viaDocuments.documents.reel.markers, viaDocuments.selectedIds, viaDocuments.undoStack, viaDocuments.redoStack, viaDocuments.dirty, viaDocuments.saved === viaDocuments.documents, viaDocuments.nextId]).toEqual([["reel", "still"], ["l_text01", "l_rect01"], "layer-7", [{ frame: 3, label: "Intro" }], [], [], [], false, true, 8]);
-  check(() => S.reduceStudio(base, { type: "LOAD_SIDECAR", documents: parsed.documents, format: 2 })).toThrow("the sidecar's format must be 1");
-  check(() => S.reduceStudio(base, { type: "LOAD_SIDECAR", json: { ...JSON.parse(text), format: 2 } })).toThrow("the sidecar's format must be 1");
+  check(() => S.reduceStudio(base, { type: "LOAD_SIDECAR", documents: parsed.documents, format: 3 })).toThrow("the sidecar's format must be 1 or 2");
+  check(() => S.reduceStudio(base, { type: "LOAD_SIDECAR", json: { ...JSON.parse(text), format: 3 } })).toThrow("the sidecar's format must be 1 or 2");
 });
 
 counted("isStudioAction takes LOAD_SIDECAR with json or with documents and format, never both or neither", async () => {

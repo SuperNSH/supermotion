@@ -1,0 +1,5008 @@
+{
+  "width": 1280,
+  "height": 720,
+  "fps": 30,
+  "tolerance": 0.002,
+  "mediaSeconds": { "media/loop.mp4": 2.5, "media/bed.wav": 20 },
+  "easing": [
+    {
+      "easing": "linear",
+      "p": [0, 0.05, 0.2, 0.35, 0.5, 0.65, 0.8, 0.95, 1],
+      "value": [0, 0.05, 0.2, 0.35, 0.5, 0.65, 0.8, 0.95, 1]
+    },
+    {
+      "easing": "easeIn",
+      "p": [0, 0.05, 0.2, 0.35, 0.5, 0.65, 0.8, 0.95, 1],
+      "value": [0, 0.000125, 0.008, 0.042875, 0.125, 0.274625, 0.512, 0.857375, 1]
+    },
+    {
+      "easing": "easeOut",
+      "p": [0, 0.05, 0.2, 0.35, 0.5, 0.65, 0.8, 0.95, 1],
+      "value": [0, 0.142625, 0.488, 0.725375, 0.875, 0.957125, 0.992, 0.999875, 1]
+    },
+    {
+      "easing": "easeInOut",
+      "p": [0, 0.05, 0.2, 0.35, 0.5, 0.65, 0.8, 0.95, 1],
+      "value": [0, 0.0005, 0.032, 0.1715, 0.5, 0.8285, 0.968, 0.9995, 1]
+    },
+    {
+      "easing": "spring",
+      "p": [0, 0.05, 0.2, 0.35, 0.5, 0.65, 0.8, 0.95, 1],
+      "value": [0, 0.315573, 1, 1.113135, 1.035205, 0.992254, 0.99177, 0.99872, 1]
+    },
+    { "easing": "hold", "p": [0, 0.05, 0.2, 0.35, 0.5, 0.65, 0.8, 0.95, 1], "value": [0, 0, 0, 0, 0, 0, 0, 0, 1] },
+    {
+      "easing": "bounceOut",
+      "p": [0, 0.05, 0.2, 0.35, 0.5, 0.65, 0.8, 0.95, 1],
+      "value": [0, 0.018906, 0.3025, 0.926406, 0.765625, 0.832656, 0.94, 0.984531, 1]
+    },
+    {
+      "easing": "elasticOut",
+      "p": [0, 0.05, 0.2, 0.35, 0.5, 0.65, 0.8, 0.95, 1],
+      "value": [0, 0.646447, 1.125, 0.955806, 1.015625, 0.994476, 1.001953, 0.999309, 1]
+    },
+    {
+      "easing": "cubic-bezier(0.25, 0.1, 0.25, 1)",
+      "p": [0, 0.05, 0.2, 0.35, 0.5, 0.65, 0.8, 0.95, 1],
+      "value": [0, 0.032952, 0.295244, 0.604795, 0.802403, 0.915934, 0.975625, 0.998625, 1]
+    },
+    {
+      "easing": "cubic-bezier(0.68, -0.55, 0.265, 1.55)",
+      "p": [0, 0.05, 0.2, 0.35, 0.5, 0.65, 0.8, 0.95, 1],
+      "value": [0, -0.037046, -0.092702, 0.019272, 0.60668, 1.025749, 1.09209, 1.03449, 1]
+    },
+    {
+      "easing": "cubic-bezier(1, 0, 0, 1)",
+      "p": [0, 0.05, 0.2, 0.35, 0.5, 0.65, 0.8, 0.95, 1],
+      "value": [0, 0.000883, 0.017426, 0.072925, 0.499997, 0.927075, 0.982574, 0.999117, 1]
+    },
+    {
+      "easing": "cubic-bezier(0, 5, 1, -5)",
+      "p": [0, 0.05, 0.2, 0.35, 0.5, 0.65, 0.8, 0.95, 1],
+      "value": [0, 1.282735, 1.330786, 0.79249, 0.125, -0.51165, -0.944858, -0.633827, 1]
+    },
+    {
+      "easing": "cubic-bezier(0.42, 0, 1, 1)",
+      "p": [0, 0.05, 0.2, 0.35, 0.5, 0.65, 0.8, 0.95, 1],
+      "value": [0, 0.004475, 0.062282, 0.170167, 0.315357, 0.490538, 0.691634, 0.917758, 1]
+    }
+  ],
+  "sidecar": {
+    "format": 2,
+    "compositions": {
+      "main": {
+        "layers": [
+          {
+            "id": "card",
+            "kind": "shape",
+            "name": "card",
+            "from": 10,
+            "duration": 60,
+            "x": 100,
+            "y": 80,
+            "width": 300,
+            "height": 200,
+            "shape": "rect",
+            "radius": 10,
+            "fill": "#336699",
+            "stroke": "#ffffff",
+            "strokeWidth": 4,
+            "scale": 1.5,
+            "scaleX": -1,
+            "rotation": 10,
+            "filters": { "contrast": 1.2, "sepia": 0.25, "grayscale": 0.5 },
+            "keyframes": {
+              "x": [
+                { "frame": 0, "value": 100, "easing": "cubic-bezier(0.25, 0.1, 0.25, 1)" },
+                { "frame": 30, "value": 400, "easing": "cubic-bezier(0.68, -0.55, 0.265, 1.55)" },
+                { "frame": 50, "value": 250, "easing": "linear" }
+              ],
+              "y": [
+                { "frame": 0, "value": 80, "easing": "hold" },
+                { "frame": 20, "value": 200, "easing": "bounceOut" },
+                { "frame": 50, "value": 320, "easing": "linear" }
+              ],
+              "width": [{ "frame": 0, "value": 300, "easing": "easeInOut" }, { "frame": 40, "value": 420, "easing": "linear" }],
+              "height": [{ "frame": 10, "value": 200, "easing": "linear" }, { "frame": 40, "value": 140, "easing": "linear" }],
+              "scaleY": [
+                { "frame": 0, "value": 1, "easing": "linear" },
+                { "frame": 30, "value": 2, "easing": "easeOut" },
+                { "frame": 59, "value": 0.5, "easing": "linear" }
+              ],
+              "blur": [{ "frame": 0, "value": 0, "easing": "linear" }, { "frame": 20, "value": 6, "easing": "linear" }],
+              "radius": [{ "frame": 0, "value": 10, "easing": "linear" }, { "frame": 40, "value": 50, "easing": "linear" }],
+              "strokeWidth": [{ "frame": 0, "value": 4, "easing": "easeIn" }, { "frame": 40, "value": 12, "easing": "linear" }],
+              "opacity": [
+                { "frame": 0, "value": 1, "easing": "linear" },
+                { "frame": 40, "value": 1, "easing": "linear" },
+                { "frame": 59, "value": 0.4, "easing": "linear" }
+              ],
+              "brightness": [{ "frame": 0, "value": 1, "easing": "linear" }, { "frame": 30, "value": 1.6, "easing": "linear" }],
+              "saturate": [{ "frame": 0, "value": 0.5, "easing": "linear" }, { "frame": 30, "value": 2, "easing": "linear" }],
+              "hue": [{ "frame": 0, "value": -90, "easing": "easeInOut" }, { "frame": 50, "value": 180, "easing": "linear" }]
+            },
+            "colorKeyframes": {
+              "fill": [
+                { "frame": 0, "value": "#ff000080", "easing": "linear" },
+                { "frame": 29, "value": "#0000ff", "easing": "easeOut" },
+                { "frame": 55, "value": "#00ff0040", "easing": "linear" }
+              ],
+              "stroke": [
+                { "frame": 0, "value": "#ffffff", "easing": "hold" },
+                { "frame": 25, "value": "#000000", "easing": "linear" }
+              ]
+            },
+            "transitionIn": { "kind": "slideUp", "duration": 12, "easing": "elasticOut" },
+            "transitionOut": { "kind": "fade", "duration": 10, "easing": "cubic-bezier(0.42, 0, 1, 1)" }
+          },
+          {
+            "id": "title",
+            "kind": "text",
+            "name": "title",
+            "from": 0,
+            "duration": 60,
+            "x": 40,
+            "y": 40,
+            "width": 900,
+            "height": 120,
+            "text": "Hello you",
+            "fontSize": 40,
+            "color": "#ffffff",
+            "textStroke": "#101010",
+            "textStrokeWidth": 2,
+            "textAnimation": {
+              "in": { "kind": "rise", "unit": "character", "duration": 10, "stagger": 2, "easing": "easeOut" },
+              "out": { "kind": "pop", "unit": "word", "duration": 12, "stagger": 4, "easing": "easeInOut" }
+            },
+            "keyframes": {
+              "fontSize": [{ "frame": 0, "value": 40, "easing": "linear" }, { "frame": 20, "value": 60, "easing": "linear" }],
+              "letterSpacing": [{ "frame": 0, "value": 0, "easing": "linear" }, { "frame": 20, "value": 4, "easing": "linear" }],
+              "strokeWidth": [{ "frame": 0, "value": 2, "easing": "linear" }, { "frame": 20, "value": 6, "easing": "linear" }]
+            },
+            "colorKeyframes": {
+              "color": [
+                { "frame": 0, "value": "#ffffff", "easing": "linear" },
+                { "frame": 41, "value": "#ffaa00", "easing": "linear" }
+              ],
+              "stroke": [
+                { "frame": 0, "value": "#101010", "easing": "linear" },
+                { "frame": 41, "value": "#c01010", "easing": "linear" }
+              ]
+            }
+          },
+          {
+            "id": "soft",
+            "kind": "text",
+            "name": "soft",
+            "from": 5,
+            "duration": 50,
+            "x": 40,
+            "y": 200,
+            "width": 900,
+            "height": 120,
+            "text": "one two three",
+            "fontSize": 48,
+            "textAnimation": {
+              "in": { "kind": "blur", "unit": "word", "duration": 12, "stagger": 3 },
+              "out": { "kind": "fade", "unit": "character", "duration": 8, "stagger": 1, "easing": "linear" }
+            }
+          },
+          {
+            "id": "typed",
+            "kind": "text",
+            "name": "typed",
+            "from": 0,
+            "duration": 40,
+            "x": 40,
+            "y": 300,
+            "width": 900,
+            "height": 120,
+            "text": "type it",
+            "fontSize": 48,
+            "textAnimation": {
+              "in": { "kind": "typewriter", "unit": "character", "duration": 1, "stagger": 3, "easing": "linear" },
+              "out": { "kind": "typewriter", "unit": "character", "duration": 1, "stagger": 2, "easing": "linear" }
+            }
+          },
+          {
+            "id": "rows",
+            "kind": "text",
+            "name": "rows",
+            "from": 0,
+            "duration": 60,
+            "x": 40,
+            "y": 400,
+            "width": 900,
+            "height": 240,
+            "text": "first line\nsecond line\nthird line",
+            "fontSize": 32,
+            "textAnimation": { "in": { "kind": "drop", "unit": "line", "duration": 15, "stagger": 5, "easing": "spring" } }
+          },
+          {
+            "id": "leaf",
+            "kind": "shape",
+            "name": "leaf",
+            "from": 2,
+            "duration": 40,
+            "x": 10,
+            "y": 12,
+            "width": 60,
+            "height": 60,
+            "parent": "inner",
+            "shape": "ellipse",
+            "fill": "#ffffff",
+            "transitionIn": { "kind": "slideLeft", "duration": 10, "easing": "linear" }
+          },
+          {
+            "id": "inner",
+            "kind": "group",
+            "name": "inner",
+            "from": 3,
+            "duration": 30,
+            "x": 20,
+            "y": 20,
+            "width": 200,
+            "height": 150,
+            "parent": "panel",
+            "scaleX": 2,
+            "rotation": -15
+          },
+          {
+            "id": "dot",
+            "kind": "shape",
+            "name": "dot",
+            "from": 5,
+            "duration": 100,
+            "x": 30,
+            "y": 40,
+            "width": 50,
+            "height": 50,
+            "parent": "panel",
+            "shape": "ellipse",
+            "fill": "#ff8800"
+          },
+          {
+            "id": "bed",
+            "kind": "audio",
+            "name": "bed",
+            "from": 10,
+            "duration": 100,
+            "x": 0,
+            "y": 0,
+            "width": 1,
+            "height": 1,
+            "parent": "panel",
+            "src": "media/bed.wav",
+            "trim": 1.5,
+            "rate": 0.5,
+            "volume": 0.8,
+            "fadeIn": 10
+          },
+          {
+            "id": "panel",
+            "kind": "group",
+            "name": "panel",
+            "from": 20,
+            "duration": 50,
+            "x": 300,
+            "y": 200,
+            "width": 640,
+            "height": 360,
+            "opacity": 0.9,
+            "transitionIn": { "kind": "scalePop", "duration": 15, "easing": "linear" },
+            "transitionOut": { "kind": "blur", "duration": 10, "easing": "linear" }
+          },
+          {
+            "id": "clip",
+            "kind": "video",
+            "name": "clip",
+            "from": 0,
+            "duration": 90,
+            "x": 0,
+            "y": 0,
+            "width": 640,
+            "height": 360,
+            "src": "media/loop.mp4",
+            "trim": 0.5,
+            "rate": 1.5,
+            "loop": true,
+            "volume": 0.5,
+            "fadeIn": 12,
+            "fadeOut": 15,
+            "keyframes": {
+              "volume": [
+                { "frame": 0, "value": 0.5, "easing": "linear" },
+                { "frame": 30, "value": 2, "easing": "easeIn" },
+                { "frame": 60, "value": 1, "easing": "linear" }
+              ]
+            }
+          },
+          {
+            "id": "silent",
+            "kind": "video",
+            "name": "silent",
+            "from": 0,
+            "duration": 30,
+            "x": 0,
+            "y": 0,
+            "width": 640,
+            "height": 360,
+            "src": "media/loop.mp4",
+            "muted": true
+          },
+          {
+            "id": "cap_plain",
+            "kind": "caption",
+            "name": "cap_plain",
+            "from": 10,
+            "duration": 80,
+            "x": 160,
+            "y": 500,
+            "width": 960,
+            "height": 160,
+            "captionStyle": "plain",
+            "color": "#eeeeee",
+            "activeColor": "#ff3366",
+            "cues": [
+              {
+                "from": 0,
+                "to": 30,
+                "text": "Say hello, world",
+                "words": [
+                  { "from": 2, "to": 8, "text": "Say" },
+                  { "from": 8, "to": 18, "text": "hello," },
+                  { "from": 20, "to": 28, "text": "world" }
+                ]
+              },
+              { "from": 40, "to": 70, "text": "no word times" }
+            ]
+          },
+          {
+            "id": "cap_karaoke",
+            "kind": "caption",
+            "name": "cap_karaoke",
+            "from": 10,
+            "duration": 80,
+            "x": 160,
+            "y": 550,
+            "width": 960,
+            "height": 160,
+            "captionStyle": "karaoke",
+            "color": "#eeeeee",
+            "activeColor": "#ff3366",
+            "cues": [
+              {
+                "from": 0,
+                "to": 30,
+                "text": "Say hello, world",
+                "words": [
+                  { "from": 2, "to": 8, "text": "Say" },
+                  { "from": 8, "to": 18, "text": "hello," },
+                  { "from": 20, "to": 28, "text": "world" }
+                ]
+              },
+              { "from": 40, "to": 70, "text": "no word times" }
+            ]
+          },
+          {
+            "id": "cap_word",
+            "kind": "caption",
+            "name": "cap_word",
+            "from": 10,
+            "duration": 80,
+            "x": 160,
+            "y": 600,
+            "width": 960,
+            "height": 160,
+            "captionStyle": "word",
+            "color": "#eeeeee",
+            "activeColor": "#ff3366",
+            "cues": [
+              {
+                "from": 0,
+                "to": 30,
+                "text": "Say hello, world",
+                "words": [
+                  { "from": 2, "to": 8, "text": "Say" },
+                  { "from": 8, "to": 18, "text": "hello," },
+                  { "from": 20, "to": 28, "text": "world" }
+                ]
+              },
+              { "from": 40, "to": 70, "text": "no word times" }
+            ]
+          },
+          {
+            "id": "cap_pop",
+            "kind": "caption",
+            "name": "cap_pop",
+            "from": 10,
+            "duration": 80,
+            "x": 160,
+            "y": 650,
+            "width": 960,
+            "height": 160,
+            "captionStyle": "pop",
+            "color": "#eeeeee",
+            "activeColor": "#ff3366",
+            "cues": [
+              {
+                "from": 0,
+                "to": 30,
+                "text": "Say hello, world",
+                "words": [
+                  { "from": 2, "to": 8, "text": "Say" },
+                  { "from": 8, "to": 18, "text": "hello," },
+                  { "from": 20, "to": 28, "text": "world" }
+                ]
+              },
+              { "from": 40, "to": 70, "text": "no word times" }
+            ]
+          }
+        ]
+      }
+    }
+  },
+  "frames": [
+    {
+      "frame": 0,
+      "layers": {
+        "card": null,
+        "title": {
+          "local": 0,
+          "left": 40,
+          "top": 40,
+          "width": 900,
+          "height": 120,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "fontSize": 40,
+          "letterSpacing": 0,
+          "strokeWidth": 2,
+          "color": "#ffffff",
+          "stroke": "#101010",
+          "textAnimation": {
+            "in": {
+              "unit": "character",
+              "units": [
+                { "opacity": 0, "dy": 20, "scale": 1, "blur": 0 },
+                { "opacity": 0, "dy": 20, "scale": 1, "blur": 0 },
+                { "opacity": 0, "dy": 20, "scale": 1, "blur": 0 },
+                { "opacity": 0, "dy": 20, "scale": 1, "blur": 0 },
+                { "opacity": 0, "dy": 20, "scale": 1, "blur": 0 },
+                { "opacity": 0, "dy": 20, "scale": 1, "blur": 0 },
+                { "opacity": 0, "dy": 20, "scale": 1, "blur": 0 },
+                { "opacity": 0, "dy": 20, "scale": 1, "blur": 0 }
+              ]
+            },
+            "out": {
+              "unit": "word",
+              "units": [{ "opacity": 1, "dy": 0, "scale": 1, "blur": 0 }, { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 }]
+            }
+          }
+        },
+        "soft": null,
+        "typed": {
+          "local": 0,
+          "left": 40,
+          "top": 300,
+          "width": 900,
+          "height": 120,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "fontSize": 48,
+          "textAnimation": {
+            "in": {
+              "unit": "character",
+              "units": [
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 0, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 0, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 0, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 0, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 0, "dy": 0, "scale": 1, "blur": 0 }
+              ]
+            },
+            "out": {
+              "unit": "character",
+              "units": [
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 }
+              ]
+            }
+          }
+        },
+        "rows": {
+          "local": 0,
+          "left": 40,
+          "top": 400,
+          "width": 900,
+          "height": 240,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "fontSize": 32,
+          "textAnimation": {
+            "in": {
+              "unit": "line",
+              "units": [
+                { "opacity": 0, "dy": -16, "scale": 1, "blur": 0 },
+                { "opacity": 0, "dy": -16, "scale": 1, "blur": 0 },
+                { "opacity": 0, "dy": -16, "scale": 1, "blur": 0 }
+              ]
+            }
+          }
+        },
+        "leaf": null,
+        "inner": null,
+        "dot": null,
+        "bed": null,
+        "panel": null,
+        "clip": {
+          "local": 0,
+          "left": 0,
+          "top": 0,
+          "width": 640,
+          "height": 360,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "sourceTime": 0.5,
+          "gain": 0
+        },
+        "silent": {
+          "local": 0,
+          "left": 0,
+          "top": 0,
+          "width": 640,
+          "height": 360,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "sourceTime": 0,
+          "gain": 0
+        },
+        "cap_plain": null,
+        "cap_karaoke": null,
+        "cap_word": null,
+        "cap_pop": null
+      }
+    },
+    {
+      "frame": 1,
+      "layers": {
+        "card": null,
+        "title": {
+          "local": 1,
+          "left": 40,
+          "top": 40,
+          "width": 900,
+          "height": 120,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "fontSize": 41,
+          "letterSpacing": 0.2,
+          "strokeWidth": 2.2,
+          "color": "#fffdf9",
+          "stroke": "#141010",
+          "textAnimation": {
+            "in": {
+              "unit": "character",
+              "units": [
+                { "opacity": 0.271, "dy": 14.9445, "scale": 1, "blur": 0 },
+                { "opacity": 0, "dy": 20.5, "scale": 1, "blur": 0 },
+                { "opacity": 0, "dy": 20.5, "scale": 1, "blur": 0 },
+                { "opacity": 0, "dy": 20.5, "scale": 1, "blur": 0 },
+                { "opacity": 0, "dy": 20.5, "scale": 1, "blur": 0 },
+                { "opacity": 0, "dy": 20.5, "scale": 1, "blur": 0 },
+                { "opacity": 0, "dy": 20.5, "scale": 1, "blur": 0 },
+                { "opacity": 0, "dy": 20.5, "scale": 1, "blur": 0 }
+              ]
+            },
+            "out": {
+              "unit": "word",
+              "units": [{ "opacity": 1, "dy": 0, "scale": 1, "blur": 0 }, { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 }]
+            }
+          }
+        },
+        "soft": null,
+        "typed": {
+          "local": 1,
+          "left": 40,
+          "top": 300,
+          "width": 900,
+          "height": 120,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "fontSize": 48,
+          "textAnimation": {
+            "in": {
+              "unit": "character",
+              "units": [
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 0, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 0, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 0, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 0, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 0, "dy": 0, "scale": 1, "blur": 0 }
+              ]
+            },
+            "out": {
+              "unit": "character",
+              "units": [
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 }
+              ]
+            }
+          }
+        },
+        "rows": {
+          "local": 1,
+          "left": 40,
+          "top": 400,
+          "width": 900,
+          "height": 240,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "fontSize": 32,
+          "textAnimation": {
+            "in": {
+              "unit": "line",
+              "units": [
+                { "opacity": 0.419486, "dy": -9.288227, "scale": 1, "blur": 0 },
+                { "opacity": 0, "dy": -16, "scale": 1, "blur": 0 },
+                { "opacity": 0, "dy": -16, "scale": 1, "blur": 0 }
+              ]
+            }
+          }
+        },
+        "leaf": null,
+        "inner": null,
+        "dot": null,
+        "bed": null,
+        "panel": null,
+        "clip": {
+          "local": 1,
+          "left": 0,
+          "top": 0,
+          "width": 640,
+          "height": 360,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "sourceTime": 0.55,
+          "gain": 0.00937
+        },
+        "silent": {
+          "local": 1,
+          "left": 0,
+          "top": 0,
+          "width": 640,
+          "height": 360,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "sourceTime": 0.033333,
+          "gain": 0
+        },
+        "cap_plain": null,
+        "cap_karaoke": null,
+        "cap_word": null,
+        "cap_pop": null
+      }
+    },
+    {
+      "frame": 7,
+      "layers": {
+        "card": null,
+        "title": {
+          "local": 7,
+          "left": 40,
+          "top": 40,
+          "width": 900,
+          "height": 120,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "fontSize": 47,
+          "letterSpacing": 1.4,
+          "strokeWidth": 3.4,
+          "color": "#fff0d3",
+          "stroke": "#2e1010",
+          "textAnimation": {
+            "in": {
+              "unit": "character",
+              "units": [
+                { "opacity": 0.973, "dy": 0.6345, "scale": 1, "blur": 0 },
+                { "opacity": 0.875, "dy": 2.9375, "scale": 1, "blur": 0 },
+                { "opacity": 0.657, "dy": 8.0605, "scale": 1, "blur": 0 },
+                { "opacity": 0.271, "dy": 17.1315, "scale": 1, "blur": 0 },
+                { "opacity": 0, "dy": 23.5, "scale": 1, "blur": 0 },
+                { "opacity": 0, "dy": 23.5, "scale": 1, "blur": 0 },
+                { "opacity": 0, "dy": 23.5, "scale": 1, "blur": 0 },
+                { "opacity": 0, "dy": 23.5, "scale": 1, "blur": 0 }
+              ]
+            },
+            "out": {
+              "unit": "word",
+              "units": [{ "opacity": 1, "dy": 0, "scale": 1, "blur": 0 }, { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 }]
+            }
+          }
+        },
+        "soft": {
+          "local": 2,
+          "left": 40,
+          "top": 200,
+          "width": 900,
+          "height": 120,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "fontSize": 48,
+          "textAnimation": {
+            "in": {
+              "unit": "word",
+              "units": [
+                { "opacity": 0.631944, "dy": 0, "scale": 1, "blur": 6.944444 },
+                { "opacity": 0, "dy": 0, "scale": 1, "blur": 12 },
+                { "opacity": 0, "dy": 0, "scale": 1, "blur": 12 }
+              ]
+            },
+            "out": {
+              "unit": "character",
+              "units": [
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 }
+              ]
+            }
+          }
+        },
+        "typed": {
+          "local": 7,
+          "left": 40,
+          "top": 300,
+          "width": 900,
+          "height": 120,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "fontSize": 48,
+          "textAnimation": {
+            "in": {
+              "unit": "character",
+              "units": [
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 0, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 0, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 0, "dy": 0, "scale": 1, "blur": 0 }
+              ]
+            },
+            "out": {
+              "unit": "character",
+              "units": [
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 }
+              ]
+            }
+          }
+        },
+        "rows": {
+          "local": 7,
+          "left": 40,
+          "top": 400,
+          "width": 900,
+          "height": 240,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "fontSize": 32,
+          "textAnimation": {
+            "in": {
+              "unit": "line",
+              "units": [
+                { "opacity": 1, "dy": 0.842609, "scale": 1, "blur": 0 },
+                { "opacity": 0.775336, "dy": -3.594632, "scale": 1, "blur": 0 },
+                { "opacity": 0, "dy": -16, "scale": 1, "blur": 0 }
+              ]
+            }
+          }
+        },
+        "leaf": null,
+        "inner": null,
+        "dot": null,
+        "bed": null,
+        "panel": null,
+        "clip": {
+          "local": 7,
+          "left": 0,
+          "top": 0,
+          "width": 640,
+          "height": 360,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "sourceTime": 0.85,
+          "gain": 0.534998
+        },
+        "silent": {
+          "local": 7,
+          "left": 0,
+          "top": 0,
+          "width": 640,
+          "height": 360,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "sourceTime": 0.233333,
+          "gain": 0
+        },
+        "cap_plain": null,
+        "cap_karaoke": null,
+        "cap_word": null,
+        "cap_pop": null
+      }
+    },
+    {
+      "frame": 10,
+      "layers": {
+        "card": null,
+        "title": {
+          "local": 10,
+          "left": 40,
+          "top": 40,
+          "width": 900,
+          "height": 120,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "fontSize": 50,
+          "letterSpacing": 2,
+          "strokeWidth": 4,
+          "color": "#ffeac1",
+          "stroke": "#3b1010",
+          "textAnimation": {
+            "in": {
+              "unit": "character",
+              "units": [
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 0.992, "dy": 0.2, "scale": 1, "blur": 0 },
+                { "opacity": 0.936, "dy": 1.6, "scale": 1, "blur": 0 },
+                { "opacity": 0.784, "dy": 5.4, "scale": 1, "blur": 0 },
+                { "opacity": 0.488, "dy": 12.8, "scale": 1, "blur": 0 },
+                { "opacity": 0, "dy": 25, "scale": 1, "blur": 0 },
+                { "opacity": 0, "dy": 25, "scale": 1, "blur": 0 },
+                { "opacity": 0, "dy": 25, "scale": 1, "blur": 0 }
+              ]
+            },
+            "out": {
+              "unit": "word",
+              "units": [{ "opacity": 1, "dy": 0, "scale": 1, "blur": 0 }, { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 }]
+            }
+          }
+        },
+        "soft": {
+          "local": 5,
+          "left": 40,
+          "top": 200,
+          "width": 900,
+          "height": 120,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "fontSize": 48,
+          "textAnimation": {
+            "in": {
+              "unit": "word",
+              "units": [
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 2.381944 },
+                { "opacity": 0.631944, "dy": 0, "scale": 1, "blur": 6.944444 },
+                { "opacity": 0, "dy": 0, "scale": 1, "blur": 12 }
+              ]
+            },
+            "out": {
+              "unit": "character",
+              "units": [
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 }
+              ]
+            }
+          }
+        },
+        "typed": {
+          "local": 10,
+          "left": 40,
+          "top": 300,
+          "width": 900,
+          "height": 120,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "fontSize": 48,
+          "textAnimation": {
+            "in": {
+              "unit": "character",
+              "units": [
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 0, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 0, "dy": 0, "scale": 1, "blur": 0 }
+              ]
+            },
+            "out": {
+              "unit": "character",
+              "units": [
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 }
+              ]
+            }
+          }
+        },
+        "rows": {
+          "local": 10,
+          "left": 40,
+          "top": 400,
+          "width": 900,
+          "height": 240,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "fontSize": 32,
+          "textAnimation": {
+            "in": {
+              "unit": "line",
+              "units": [
+                { "opacity": 0.990842, "dy": -0.146525, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 1.875261, "scale": 1, "blur": 0 },
+                { "opacity": 0, "dy": -16, "scale": 1, "blur": 0 }
+              ]
+            }
+          }
+        },
+        "leaf": null,
+        "inner": null,
+        "dot": null,
+        "bed": null,
+        "panel": null,
+        "clip": {
+          "local": 10,
+          "left": 0,
+          "top": 0,
+          "width": 640,
+          "height": 360,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "sourceTime": 1,
+          "gain": 0.933013
+        },
+        "silent": {
+          "local": 10,
+          "left": 0,
+          "top": 0,
+          "width": 640,
+          "height": 360,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "sourceTime": 0.333333,
+          "gain": 0
+        },
+        "cap_plain": {
+          "local": 0,
+          "left": 160,
+          "top": 500,
+          "width": 960,
+          "height": 160,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "cue": 0,
+          "words": [
+            { "text": "Say", "color": "#eeeeee", "scale": 1 },
+            { "text": "hello,", "color": "#eeeeee", "scale": 1 },
+            { "text": "world", "color": "#eeeeee", "scale": 1 }
+          ]
+        },
+        "cap_karaoke": {
+          "local": 0,
+          "left": 160,
+          "top": 550,
+          "width": 960,
+          "height": 160,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "cue": 0,
+          "words": [
+            { "text": "Say", "color": "#eeeeee", "scale": 1 },
+            { "text": "hello,", "color": "#eeeeee", "scale": 1 },
+            { "text": "world", "color": "#eeeeee", "scale": 1 }
+          ]
+        },
+        "cap_word": {
+          "local": 0,
+          "left": 160,
+          "top": 600,
+          "width": 960,
+          "height": 160,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "cue": 0,
+          "words": [
+            { "text": "Say", "color": "#eeeeee", "scale": 1 },
+            { "text": "hello,", "color": "#eeeeee", "scale": 1 },
+            { "text": "world", "color": "#eeeeee", "scale": 1 }
+          ]
+        },
+        "cap_pop": {
+          "local": 0,
+          "left": 160,
+          "top": 650,
+          "width": 960,
+          "height": 160,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "cue": 0,
+          "words": [
+            { "text": "Say", "color": "#eeeeee", "scale": 1 },
+            { "text": "hello,", "color": "#eeeeee", "scale": 1 },
+            { "text": "world", "color": "#eeeeee", "scale": 1 }
+          ]
+        }
+      }
+    },
+    {
+      "frame": 11,
+      "layers": {
+        "card": {
+          "local": 1,
+          "left": 105.685951,
+          "top": 17.627683,
+          "width": 300.0075,
+          "height": 200,
+          "rotation": 10,
+          "scaleX": -1.5,
+          "scaleY": 1.55,
+          "opacity": 1,
+          "blur": 0.3,
+          "filters": {
+            "brightness": 1.02,
+            "contrast": 1.2,
+            "saturate": 0.55,
+            "hue": -89.99136,
+            "grayscale": 0.5,
+            "sepia": 0.25,
+            "invert": 0
+          },
+          "radius": 11,
+          "strokeWidth": 4.000125,
+          "fill": "#ee001184",
+          "stroke": "#ffffff"
+        },
+        "title": {
+          "local": 11,
+          "left": 40,
+          "top": 40,
+          "width": 900,
+          "height": 120,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "fontSize": 51,
+          "letterSpacing": 2.2,
+          "strokeWidth": 4.2,
+          "color": "#ffe8bb",
+          "stroke": "#3f1010",
+          "textAnimation": {
+            "in": {
+              "unit": "character",
+              "units": [
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 0.999, "dy": 0.0255, "scale": 1, "blur": 0 },
+                { "opacity": 0.973, "dy": 0.6885, "scale": 1, "blur": 0 },
+                { "opacity": 0.875, "dy": 3.1875, "scale": 1, "blur": 0 },
+                { "opacity": 0.657, "dy": 8.7465, "scale": 1, "blur": 0 },
+                { "opacity": 0.271, "dy": 18.5895, "scale": 1, "blur": 0 },
+                { "opacity": 0, "dy": 25.5, "scale": 1, "blur": 0 },
+                { "opacity": 0, "dy": 25.5, "scale": 1, "blur": 0 }
+              ]
+            },
+            "out": {
+              "unit": "word",
+              "units": [{ "opacity": 1, "dy": 0, "scale": 1, "blur": 0 }, { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 }]
+            }
+          }
+        },
+        "soft": {
+          "local": 6,
+          "left": 40,
+          "top": 200,
+          "width": 900,
+          "height": 120,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "fontSize": 48,
+          "textAnimation": {
+            "in": {
+              "unit": "word",
+              "units": [
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 1.5 },
+                { "opacity": 0.867188, "dy": 0, "scale": 1, "blur": 5.0625 },
+                { "opacity": 0, "dy": 0, "scale": 1, "blur": 12 }
+              ]
+            },
+            "out": {
+              "unit": "character",
+              "units": [
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 }
+              ]
+            }
+          }
+        },
+        "typed": {
+          "local": 11,
+          "left": 40,
+          "top": 300,
+          "width": 900,
+          "height": 120,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "fontSize": 48,
+          "textAnimation": {
+            "in": {
+              "unit": "character",
+              "units": [
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 0, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 0, "dy": 0, "scale": 1, "blur": 0 }
+              ]
+            },
+            "out": {
+              "unit": "character",
+              "units": [
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 }
+              ]
+            }
+          }
+        },
+        "rows": {
+          "local": 11,
+          "left": 40,
+          "top": 400,
+          "width": 900,
+          "height": 240,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "fontSize": 32,
+          "textAnimation": {
+            "in": {
+              "unit": "line",
+              "units": [
+                { "opacity": 0.989368, "dy": -0.17012, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 1.451487, "scale": 1, "blur": 0 },
+                { "opacity": 0.419486, "dy": -9.288227, "scale": 1, "blur": 0 }
+              ]
+            }
+          }
+        },
+        "leaf": null,
+        "inner": null,
+        "dot": null,
+        "bed": null,
+        "panel": null,
+        "clip": {
+          "local": 11,
+          "left": 0,
+          "top": 0,
+          "width": 640,
+          "height": 360,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "sourceTime": 1.05,
+          "gain": 1.032111
+        },
+        "silent": {
+          "local": 11,
+          "left": 0,
+          "top": 0,
+          "width": 640,
+          "height": 360,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "sourceTime": 0.366667,
+          "gain": 0
+        },
+        "cap_plain": {
+          "local": 1,
+          "left": 160,
+          "top": 500,
+          "width": 960,
+          "height": 160,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "cue": 0,
+          "words": [
+            { "text": "Say", "color": "#eeeeee", "scale": 1 },
+            { "text": "hello,", "color": "#eeeeee", "scale": 1 },
+            { "text": "world", "color": "#eeeeee", "scale": 1 }
+          ]
+        },
+        "cap_karaoke": {
+          "local": 1,
+          "left": 160,
+          "top": 550,
+          "width": 960,
+          "height": 160,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "cue": 0,
+          "words": [
+            { "text": "Say", "color": "#eeeeee", "scale": 1 },
+            { "text": "hello,", "color": "#eeeeee", "scale": 1 },
+            { "text": "world", "color": "#eeeeee", "scale": 1 }
+          ]
+        },
+        "cap_word": {
+          "local": 1,
+          "left": 160,
+          "top": 600,
+          "width": 960,
+          "height": 160,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "cue": 0,
+          "words": [
+            { "text": "Say", "color": "#eeeeee", "scale": 1 },
+            { "text": "hello,", "color": "#eeeeee", "scale": 1 },
+            { "text": "world", "color": "#eeeeee", "scale": 1 }
+          ]
+        },
+        "cap_pop": {
+          "local": 1,
+          "left": 160,
+          "top": 650,
+          "width": 960,
+          "height": 160,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "cue": 0,
+          "words": [
+            { "text": "Say", "color": "#eeeeee", "scale": 1 },
+            { "text": "hello,", "color": "#eeeeee", "scale": 1 },
+            { "text": "world", "color": "#eeeeee", "scale": 1 }
+          ]
+        }
+      }
+    },
+    {
+      "frame": 16,
+      "layers": {
+        "card": {
+          "local": 6,
+          "left": 188.5733,
+          "top": 70,
+          "width": 301.62,
+          "height": 200,
+          "rotation": 10,
+          "scaleX": -1.5,
+          "scaleY": 1.8,
+          "opacity": 1,
+          "blur": 1.8,
+          "filters": {
+            "brightness": 1.12,
+            "contrast": 1.2,
+            "saturate": 0.8,
+            "hue": -88.13376,
+            "grayscale": 0.5,
+            "sepia": 0.25,
+            "invert": 0
+          },
+          "radius": 16,
+          "strokeWidth": 4.027,
+          "fill": "#a800579a",
+          "stroke": "#ffffff"
+        },
+        "title": {
+          "local": 16,
+          "left": 40,
+          "top": 40,
+          "width": 900,
+          "height": 120,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "fontSize": 56,
+          "letterSpacing": 3.2,
+          "strokeWidth": 5.2,
+          "color": "#ffde9b",
+          "stroke": "#551010",
+          "textAnimation": {
+            "in": {
+              "unit": "character",
+              "units": [
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 0.992, "dy": 0.224, "scale": 1, "blur": 0 },
+                { "opacity": 0.936, "dy": 1.792, "scale": 1, "blur": 0 },
+                { "opacity": 0.784, "dy": 6.048, "scale": 1, "blur": 0 },
+                { "opacity": 0.488, "dy": 14.336, "scale": 1, "blur": 0 }
+              ]
+            },
+            "out": {
+              "unit": "word",
+              "units": [{ "opacity": 1, "dy": 0, "scale": 1, "blur": 0 }, { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 }]
+            }
+          }
+        },
+        "soft": {
+          "local": 11,
+          "left": 40,
+          "top": 200,
+          "width": 900,
+          "height": 120,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "fontSize": 48,
+          "textAnimation": {
+            "in": {
+              "unit": "word",
+              "units": [
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0.006944 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0.444444 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 2.381944 }
+              ]
+            },
+            "out": {
+              "unit": "character",
+              "units": [
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 }
+              ]
+            }
+          }
+        },
+        "typed": {
+          "local": 16,
+          "left": 40,
+          "top": 300,
+          "width": 900,
+          "height": 120,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "fontSize": 48,
+          "textAnimation": {
+            "in": {
+              "unit": "character",
+              "units": [
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 }
+              ]
+            },
+            "out": {
+              "unit": "character",
+              "units": [
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 }
+              ]
+            }
+          }
+        },
+        "rows": {
+          "local": 16,
+          "left": 40,
+          "top": 400,
+          "width": 900,
+          "height": 240,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "fontSize": 32,
+          "textAnimation": {
+            "in": {
+              "unit": "line",
+              "units": [
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 0.989368, "dy": -0.17012, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 1.451487, "scale": 1, "blur": 0 }
+              ]
+            }
+          }
+        },
+        "leaf": null,
+        "inner": null,
+        "dot": null,
+        "bed": null,
+        "panel": null,
+        "clip": {
+          "local": 16,
+          "left": 0,
+          "top": 0,
+          "width": 640,
+          "height": 360,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "sourceTime": 1.3,
+          "gain": 1.3
+        },
+        "silent": {
+          "local": 16,
+          "left": 0,
+          "top": 0,
+          "width": 640,
+          "height": 360,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "sourceTime": 0.533333,
+          "gain": 0
+        },
+        "cap_plain": {
+          "local": 6,
+          "left": 160,
+          "top": 500,
+          "width": 960,
+          "height": 160,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "cue": 0,
+          "words": [
+            { "text": "Say", "color": "#eeeeee", "scale": 1 },
+            { "text": "hello,", "color": "#eeeeee", "scale": 1 },
+            { "text": "world", "color": "#eeeeee", "scale": 1 }
+          ]
+        },
+        "cap_karaoke": {
+          "local": 6,
+          "left": 160,
+          "top": 550,
+          "width": 960,
+          "height": 160,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "cue": 0,
+          "words": [
+            { "text": "Say", "color": "#ff3366", "scale": 1 },
+            { "text": "hello,", "color": "#eeeeee", "scale": 1 },
+            { "text": "world", "color": "#eeeeee", "scale": 1 }
+          ]
+        },
+        "cap_word": {
+          "local": 6,
+          "left": 160,
+          "top": 600,
+          "width": 960,
+          "height": 160,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "cue": 0,
+          "words": [
+            { "text": "Say", "color": "#ff3366", "scale": 1 },
+            { "text": "hello,", "color": "#eeeeee", "scale": 1 },
+            { "text": "world", "color": "#eeeeee", "scale": 1 }
+          ]
+        },
+        "cap_pop": {
+          "local": 6,
+          "left": 160,
+          "top": 650,
+          "width": 960,
+          "height": 160,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "cue": 0,
+          "words": [
+            { "text": "Say", "color": "#ff3366", "scale": 1.129904 },
+            { "text": "hello,", "color": "#eeeeee", "scale": 1 },
+            { "text": "world", "color": "#eeeeee", "scale": 1 }
+          ]
+        }
+      }
+    },
+    {
+      "frame": 20,
+      "layers": {
+        "card": {
+          "local": 10,
+          "left": 272.758695,
+          "top": 80.344562,
+          "width": 307.5,
+          "height": 200,
+          "rotation": 10,
+          "scaleX": -1.5,
+          "scaleY": 2,
+          "opacity": 1,
+          "blur": 3,
+          "filters": {
+            "brightness": 1.2,
+            "contrast": 1.2,
+            "saturate": 1,
+            "hue": -81.36,
+            "grayscale": 0.5,
+            "sepia": 0.25,
+            "invert": 0
+          },
+          "radius": 20,
+          "strokeWidth": 4.125,
+          "fill": "#7c0083ac",
+          "stroke": "#ffffff"
+        },
+        "title": {
+          "local": 20,
+          "left": 40,
+          "top": 40,
+          "width": 900,
+          "height": 120,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "fontSize": 60,
+          "letterSpacing": 4,
+          "strokeWidth": 6,
+          "color": "#ffd683",
+          "stroke": "#661010",
+          "textAnimation": {
+            "in": {
+              "unit": "character",
+              "units": [
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 0.992, "dy": 0.24, "scale": 1, "blur": 0 },
+                { "opacity": 0.936, "dy": 1.92, "scale": 1, "blur": 0 }
+              ]
+            },
+            "out": {
+              "unit": "word",
+              "units": [{ "opacity": 1, "dy": 0, "scale": 1, "blur": 0 }, { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 }]
+            }
+          }
+        },
+        "soft": {
+          "local": 15,
+          "left": 40,
+          "top": 200,
+          "width": 900,
+          "height": 120,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "fontSize": 48,
+          "textAnimation": {
+            "in": {
+              "unit": "word",
+              "units": [
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0.1875 }
+              ]
+            },
+            "out": {
+              "unit": "character",
+              "units": [
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 }
+              ]
+            }
+          }
+        },
+        "typed": {
+          "local": 20,
+          "left": 40,
+          "top": 300,
+          "width": 900,
+          "height": 120,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "fontSize": 48,
+          "textAnimation": {
+            "in": {
+              "unit": "character",
+              "units": [
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 }
+              ]
+            },
+            "out": {
+              "unit": "character",
+              "units": [
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 }
+              ]
+            }
+          }
+        },
+        "rows": {
+          "local": 20,
+          "left": 40,
+          "top": 400,
+          "width": 900,
+          "height": 240,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "fontSize": 32,
+          "textAnimation": {
+            "in": {
+              "unit": "line",
+              "units": [
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 0.990842, "dy": -0.146525, "scale": 1, "blur": 0 }
+              ]
+            }
+          }
+        },
+        "leaf": null,
+        "inner": null,
+        "dot": null,
+        "bed": null,
+        "panel": null,
+        "clip": {
+          "local": 20,
+          "left": 0,
+          "top": 0,
+          "width": 640,
+          "height": 360,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "sourceTime": 1.5,
+          "gain": 1.5
+        },
+        "silent": {
+          "local": 20,
+          "left": 0,
+          "top": 0,
+          "width": 640,
+          "height": 360,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "sourceTime": 0.666667,
+          "gain": 0
+        },
+        "cap_plain": {
+          "local": 10,
+          "left": 160,
+          "top": 500,
+          "width": 960,
+          "height": 160,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "cue": 0,
+          "words": [
+            { "text": "Say", "color": "#eeeeee", "scale": 1 },
+            { "text": "hello,", "color": "#eeeeee", "scale": 1 },
+            { "text": "world", "color": "#eeeeee", "scale": 1 }
+          ]
+        },
+        "cap_karaoke": {
+          "local": 10,
+          "left": 160,
+          "top": 550,
+          "width": 960,
+          "height": 160,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "cue": 0,
+          "words": [
+            { "text": "Say", "color": "#ff3366", "scale": 1 },
+            { "text": "hello,", "color": "#ff3366", "scale": 1 },
+            { "text": "world", "color": "#eeeeee", "scale": 1 }
+          ]
+        },
+        "cap_word": {
+          "local": 10,
+          "left": 160,
+          "top": 600,
+          "width": 960,
+          "height": 160,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "cue": 0,
+          "words": [
+            { "text": "Say", "color": "#eeeeee", "scale": 1 },
+            { "text": "hello,", "color": "#ff3366", "scale": 1 },
+            { "text": "world", "color": "#eeeeee", "scale": 1 }
+          ]
+        },
+        "cap_pop": {
+          "local": 10,
+          "left": 160,
+          "top": 650,
+          "width": 960,
+          "height": 160,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "cue": 0,
+          "words": [
+            { "text": "Say", "color": "#eeeeee", "scale": 1 },
+            { "text": "hello,", "color": "#ff3366", "scale": 1.088168 },
+            { "text": "world", "color": "#eeeeee", "scale": 1 }
+          ]
+        }
+      }
+    },
+    {
+      "frame": 23,
+      "layers": {
+        "card": {
+          "local": 13,
+          "left": 318.20828,
+          "top": 80,
+          "width": 316.4775,
+          "height": 194,
+          "rotation": 10,
+          "scaleX": -1.5,
+          "scaleY": 2.15,
+          "opacity": 1,
+          "blur": 3.9,
+          "filters": {
+            "brightness": 1.26,
+            "contrast": 1.2,
+            "saturate": 1.15,
+            "hue": -71.01792,
+            "grayscale": 0.5,
+            "sepia": 0.25,
+            "invert": 0
+          },
+          "radius": 23,
+          "strokeWidth": 4.274625,
+          "fill": "#61009eb9",
+          "stroke": "#ffffff"
+        },
+        "title": {
+          "local": 23,
+          "left": 40,
+          "top": 40,
+          "width": 900,
+          "height": 120,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "fontSize": 60,
+          "letterSpacing": 4,
+          "strokeWidth": 6,
+          "color": "#ffcf70",
+          "stroke": "#731010",
+          "textAnimation": {
+            "in": {
+              "unit": "character",
+              "units": [
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 0.999, "dy": 0.03, "scale": 1, "blur": 0 }
+              ]
+            },
+            "out": {
+              "unit": "word",
+              "units": [{ "opacity": 1, "dy": 0, "scale": 1, "blur": 0 }, { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 }]
+            }
+          }
+        },
+        "soft": {
+          "local": 18,
+          "left": 40,
+          "top": 200,
+          "width": 900,
+          "height": 120,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "fontSize": 48,
+          "textAnimation": {
+            "in": {
+              "unit": "word",
+              "units": [
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 }
+              ]
+            },
+            "out": {
+              "unit": "character",
+              "units": [
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 }
+              ]
+            }
+          }
+        },
+        "typed": {
+          "local": 23,
+          "left": 40,
+          "top": 300,
+          "width": 900,
+          "height": 120,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "fontSize": 48,
+          "textAnimation": {
+            "in": {
+              "unit": "character",
+              "units": [
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 }
+              ]
+            },
+            "out": {
+              "unit": "character",
+              "units": [
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 }
+              ]
+            }
+          }
+        },
+        "rows": {
+          "local": 23,
+          "left": 40,
+          "top": 400,
+          "width": 900,
+          "height": 240,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "fontSize": 32,
+          "textAnimation": {
+            "in": {
+              "unit": "line",
+              "units": [
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 0.995223, "dy": -0.07644, "scale": 1, "blur": 0 }
+              ]
+            }
+          }
+        },
+        "leaf": null,
+        "inner": {
+          "local": 0,
+          "left": 20,
+          "top": 20,
+          "width": 200,
+          "height": 150,
+          "rotation": -15,
+          "scaleX": 2,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0
+        },
+        "dot": null,
+        "bed": null,
+        "panel": {
+          "local": 3,
+          "left": 300,
+          "top": 200,
+          "width": 640,
+          "height": 360,
+          "rotation": 0,
+          "scaleX": 0.705802,
+          "scaleY": 0.705802,
+          "opacity": 0.45,
+          "blur": 0
+        },
+        "clip": {
+          "local": 23,
+          "left": 0,
+          "top": 0,
+          "width": 640,
+          "height": 360,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "sourceTime": 1.65,
+          "gain": 1.65
+        },
+        "silent": {
+          "local": 23,
+          "left": 0,
+          "top": 0,
+          "width": 640,
+          "height": 360,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "sourceTime": 0.766667,
+          "gain": 0
+        },
+        "cap_plain": {
+          "local": 13,
+          "left": 160,
+          "top": 500,
+          "width": 960,
+          "height": 160,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "cue": 0,
+          "words": [
+            { "text": "Say", "color": "#eeeeee", "scale": 1 },
+            { "text": "hello,", "color": "#eeeeee", "scale": 1 },
+            { "text": "world", "color": "#eeeeee", "scale": 1 }
+          ]
+        },
+        "cap_karaoke": {
+          "local": 13,
+          "left": 160,
+          "top": 550,
+          "width": 960,
+          "height": 160,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "cue": 0,
+          "words": [
+            { "text": "Say", "color": "#ff3366", "scale": 1 },
+            { "text": "hello,", "color": "#ff3366", "scale": 1 },
+            { "text": "world", "color": "#eeeeee", "scale": 1 }
+          ]
+        },
+        "cap_word": {
+          "local": 13,
+          "left": 160,
+          "top": 600,
+          "width": 960,
+          "height": 160,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "cue": 0,
+          "words": [
+            { "text": "Say", "color": "#eeeeee", "scale": 1 },
+            { "text": "hello,", "color": "#ff3366", "scale": 1 },
+            { "text": "world", "color": "#eeeeee", "scale": 1 }
+          ]
+        },
+        "cap_pop": {
+          "local": 13,
+          "left": 160,
+          "top": 650,
+          "width": 960,
+          "height": 160,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "cue": 0,
+          "words": [
+            { "text": "Say", "color": "#eeeeee", "scale": 1 },
+            { "text": "hello,", "color": "#ff3366", "scale": 1.15 },
+            { "text": "world", "color": "#eeeeee", "scale": 1 }
+          ]
+        }
+      }
+    },
+    {
+      "frame": 25,
+      "layers": {
+        "card": {
+          "local": 15,
+          "left": 340.721016,
+          "top": 80,
+          "width": 325.3125,
+          "height": 190,
+          "rotation": 10,
+          "scaleX": -1.5,
+          "scaleY": 2.25,
+          "opacity": 1,
+          "blur": 4.5,
+          "filters": {
+            "brightness": 1.3,
+            "contrast": 1.2,
+            "saturate": 1.25,
+            "hue": -60.84,
+            "grayscale": 0.5,
+            "sepia": 0.25,
+            "invert": 0
+          },
+          "radius": 25,
+          "strokeWidth": 4.421875,
+          "fill": "#5100aec2",
+          "stroke": "#ffffff"
+        },
+        "title": {
+          "local": 25,
+          "left": 40,
+          "top": 40,
+          "width": 900,
+          "height": 120,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "fontSize": 60,
+          "letterSpacing": 4,
+          "strokeWidth": 6,
+          "color": "#ffcb64",
+          "stroke": "#7b1010",
+          "textAnimation": {
+            "in": {
+              "unit": "character",
+              "units": [
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 }
+              ]
+            },
+            "out": {
+              "unit": "word",
+              "units": [{ "opacity": 1, "dy": 0, "scale": 1, "blur": 0 }, { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 }]
+            }
+          }
+        },
+        "soft": {
+          "local": 20,
+          "left": 40,
+          "top": 200,
+          "width": 900,
+          "height": 120,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "fontSize": 48,
+          "textAnimation": {
+            "in": {
+              "unit": "word",
+              "units": [
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 }
+              ]
+            },
+            "out": {
+              "unit": "character",
+              "units": [
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 }
+              ]
+            }
+          }
+        },
+        "typed": {
+          "local": 25,
+          "left": 40,
+          "top": 300,
+          "width": 900,
+          "height": 120,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "fontSize": 48,
+          "textAnimation": {
+            "in": {
+              "unit": "character",
+              "units": [
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 }
+              ]
+            },
+            "out": {
+              "unit": "character",
+              "units": [
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 }
+              ]
+            }
+          }
+        },
+        "rows": {
+          "local": 25,
+          "left": 40,
+          "top": 400,
+          "width": 900,
+          "height": 240,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "fontSize": 32,
+          "textAnimation": {
+            "in": {
+              "unit": "line",
+              "units": [
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 }
+              ]
+            }
+          }
+        },
+        "leaf": null,
+        "inner": {
+          "local": 2,
+          "left": 20,
+          "top": 20,
+          "width": 200,
+          "height": 150,
+          "rotation": -15,
+          "scaleX": 2,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0
+        },
+        "dot": {
+          "local": 0,
+          "left": 30,
+          "top": 40,
+          "width": 50,
+          "height": 50,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0
+        },
+        "bed": null,
+        "panel": {
+          "local": 5,
+          "left": 300,
+          "top": 200,
+          "width": 640,
+          "height": 360,
+          "rotation": 0,
+          "scaleX": 0.95579,
+          "scaleY": 0.95579,
+          "opacity": 0.75,
+          "blur": 0
+        },
+        "clip": {
+          "local": 25,
+          "left": 0,
+          "top": 0,
+          "width": 640,
+          "height": 360,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "sourceTime": 1.75,
+          "gain": 1.75
+        },
+        "silent": {
+          "local": 25,
+          "left": 0,
+          "top": 0,
+          "width": 640,
+          "height": 360,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "sourceTime": 0.833333,
+          "gain": 0
+        },
+        "cap_plain": {
+          "local": 15,
+          "left": 160,
+          "top": 500,
+          "width": 960,
+          "height": 160,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "cue": 0,
+          "words": [
+            { "text": "Say", "color": "#eeeeee", "scale": 1 },
+            { "text": "hello,", "color": "#eeeeee", "scale": 1 },
+            { "text": "world", "color": "#eeeeee", "scale": 1 }
+          ]
+        },
+        "cap_karaoke": {
+          "local": 15,
+          "left": 160,
+          "top": 550,
+          "width": 960,
+          "height": 160,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "cue": 0,
+          "words": [
+            { "text": "Say", "color": "#ff3366", "scale": 1 },
+            { "text": "hello,", "color": "#ff3366", "scale": 1 },
+            { "text": "world", "color": "#eeeeee", "scale": 1 }
+          ]
+        },
+        "cap_word": {
+          "local": 15,
+          "left": 160,
+          "top": 600,
+          "width": 960,
+          "height": 160,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "cue": 0,
+          "words": [
+            { "text": "Say", "color": "#eeeeee", "scale": 1 },
+            { "text": "hello,", "color": "#ff3366", "scale": 1 },
+            { "text": "world", "color": "#eeeeee", "scale": 1 }
+          ]
+        },
+        "cap_pop": {
+          "local": 15,
+          "left": 160,
+          "top": 650,
+          "width": 960,
+          "height": 160,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "cue": 0,
+          "words": [
+            { "text": "Say", "color": "#eeeeee", "scale": 1 },
+            { "text": "hello,", "color": "#ff3366", "scale": 1.121353 },
+            { "text": "world", "color": "#eeeeee", "scale": 1 }
+          ]
+        }
+      }
+    },
+    {
+      "frame": 31,
+      "layers": {
+        "card": {
+          "local": 21,
+          "left": 382.229384,
+          "top": 201.008333,
+          "width": 368.5575,
+          "height": 178,
+          "rotation": 10,
+          "scaleX": -1.5,
+          "scaleY": 2.55,
+          "opacity": 1,
+          "blur": 6,
+          "filters": {
+            "brightness": 1.42,
+            "contrast": 1.2,
+            "saturate": 1.55,
+            "hue": -9.98496,
+            "grayscale": 0.5,
+            "sepia": 0.25,
+            "invert": 0
+          },
+          "radius": 31,
+          "strokeWidth": 5.157625,
+          "fill": "#2900d6dc",
+          "stroke": "#ffffff"
+        },
+        "title": {
+          "local": 31,
+          "left": 40,
+          "top": 40,
+          "width": 900,
+          "height": 120,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "fontSize": 60,
+          "letterSpacing": 4,
+          "strokeWidth": 6,
+          "color": "#ffbf3e",
+          "stroke": "#951010",
+          "textAnimation": {
+            "in": {
+              "unit": "character",
+              "units": [
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 }
+              ]
+            },
+            "out": {
+              "unit": "word",
+              "units": [{ "opacity": 1, "dy": 0, "scale": 1, "blur": 0 }, { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 }]
+            }
+          }
+        },
+        "soft": {
+          "local": 26,
+          "left": 40,
+          "top": 200,
+          "width": 900,
+          "height": 120,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "fontSize": 48,
+          "textAnimation": {
+            "in": {
+              "unit": "word",
+              "units": [
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 }
+              ]
+            },
+            "out": {
+              "unit": "character",
+              "units": [
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 }
+              ]
+            }
+          }
+        },
+        "typed": {
+          "local": 31,
+          "left": 40,
+          "top": 300,
+          "width": 900,
+          "height": 120,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "fontSize": 48,
+          "textAnimation": {
+            "in": {
+              "unit": "character",
+              "units": [
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 }
+              ]
+            },
+            "out": {
+              "unit": "character",
+              "units": [
+                { "opacity": 0, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 0, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 }
+              ]
+            }
+          }
+        },
+        "rows": {
+          "local": 31,
+          "left": 40,
+          "top": 400,
+          "width": 900,
+          "height": 240,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "fontSize": 32,
+          "textAnimation": {
+            "in": {
+              "unit": "line",
+              "units": [
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 }
+              ]
+            }
+          }
+        },
+        "leaf": {
+          "local": 6,
+          "left": 518,
+          "top": 12,
+          "width": 60,
+          "height": 60,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0
+        },
+        "inner": {
+          "local": 8,
+          "left": 20,
+          "top": 20,
+          "width": 200,
+          "height": 150,
+          "rotation": -15,
+          "scaleX": 2,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0
+        },
+        "dot": {
+          "local": 6,
+          "left": 30,
+          "top": 40,
+          "width": 50,
+          "height": 50,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0
+        },
+        "bed": { "local": 1, "sourceTime": 1.516667, "gain": 0.019577 },
+        "panel": {
+          "local": 11,
+          "left": 300,
+          "top": 200,
+          "width": 640,
+          "height": 360,
+          "rotation": 0,
+          "scaleX": 1.069771,
+          "scaleY": 1.069771,
+          "opacity": 0.9,
+          "blur": 0
+        },
+        "clip": {
+          "local": 31,
+          "left": 0,
+          "top": 0,
+          "width": 640,
+          "height": 360,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "sourceTime": 2.05,
+          "gain": 1.999963
+        },
+        "silent": null,
+        "cap_plain": {
+          "local": 21,
+          "left": 160,
+          "top": 500,
+          "width": 960,
+          "height": 160,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "cue": 0,
+          "words": [
+            { "text": "Say", "color": "#eeeeee", "scale": 1 },
+            { "text": "hello,", "color": "#eeeeee", "scale": 1 },
+            { "text": "world", "color": "#eeeeee", "scale": 1 }
+          ]
+        },
+        "cap_karaoke": {
+          "local": 21,
+          "left": 160,
+          "top": 550,
+          "width": 960,
+          "height": 160,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "cue": 0,
+          "words": [
+            { "text": "Say", "color": "#ff3366", "scale": 1 },
+            { "text": "hello,", "color": "#ff3366", "scale": 1 },
+            { "text": "world", "color": "#ff3366", "scale": 1 }
+          ]
+        },
+        "cap_word": {
+          "local": 21,
+          "left": 160,
+          "top": 600,
+          "width": 960,
+          "height": 160,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "cue": 0,
+          "words": [
+            { "text": "Say", "color": "#eeeeee", "scale": 1 },
+            { "text": "hello,", "color": "#eeeeee", "scale": 1 },
+            { "text": "world", "color": "#ff3366", "scale": 1 }
+          ]
+        },
+        "cap_pop": {
+          "local": 21,
+          "left": 160,
+          "top": 650,
+          "width": 960,
+          "height": 160,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "cue": 0,
+          "words": [
+            { "text": "Say", "color": "#eeeeee", "scale": 1 },
+            { "text": "hello,", "color": "#eeeeee", "scale": 1 },
+            { "text": "world", "color": "#ff3366", "scale": 1.057403 }
+          ]
+        }
+      }
+    },
+    {
+      "frame": 35,
+      "layers": {
+        "card": {
+          "local": 25,
+          "left": 395.042244,
+          "top": 225.208333,
+          "width": 394.6875,
+          "height": 170,
+          "rotation": 10,
+          "scaleX": -1.5,
+          "scaleY": 2.75,
+          "opacity": 1,
+          "blur": 6,
+          "filters": {
+            "brightness": 1.5,
+            "contrast": 1.2,
+            "saturate": 1.75,
+            "hue": 45,
+            "grayscale": 0.5,
+            "sepia": 0.25,
+            "invert": 0
+          },
+          "radius": 35,
+          "strokeWidth": 5.953125,
+          "fill": "#1300eced",
+          "stroke": "#000000"
+        },
+        "title": {
+          "local": 35,
+          "left": 40,
+          "top": 40,
+          "width": 900,
+          "height": 120,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "fontSize": 60,
+          "letterSpacing": 4,
+          "strokeWidth": 6,
+          "color": "#ffb625",
+          "stroke": "#a61010",
+          "textAnimation": {
+            "in": {
+              "unit": "character",
+              "units": [
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 }
+              ]
+            },
+            "out": {
+              "unit": "word",
+              "units": [{ "opacity": 1, "dy": 0, "scale": 1, "blur": 0 }, { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 }]
+            }
+          }
+        },
+        "soft": {
+          "local": 30,
+          "left": 40,
+          "top": 200,
+          "width": 900,
+          "height": 120,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "fontSize": 48,
+          "textAnimation": {
+            "in": {
+              "unit": "word",
+              "units": [
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 }
+              ]
+            },
+            "out": {
+              "unit": "character",
+              "units": [
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 }
+              ]
+            }
+          }
+        },
+        "typed": {
+          "local": 35,
+          "left": 40,
+          "top": 300,
+          "width": 900,
+          "height": 120,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "fontSize": 48,
+          "textAnimation": {
+            "in": {
+              "unit": "character",
+              "units": [
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 }
+              ]
+            },
+            "out": {
+              "unit": "character",
+              "units": [
+                { "opacity": 0, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 0, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 0, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 0, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 }
+              ]
+            }
+          }
+        },
+        "rows": {
+          "local": 35,
+          "left": 40,
+          "top": 400,
+          "width": 900,
+          "height": 240,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "fontSize": 32,
+          "textAnimation": {
+            "in": {
+              "unit": "line",
+              "units": [
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 }
+              ]
+            }
+          }
+        },
+        "leaf": {
+          "local": 10,
+          "left": 10,
+          "top": 12,
+          "width": 60,
+          "height": 60,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0
+        },
+        "inner": {
+          "local": 12,
+          "left": 20,
+          "top": 20,
+          "width": 200,
+          "height": 150,
+          "rotation": -15,
+          "scaleX": 2,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0
+        },
+        "dot": {
+          "local": 10,
+          "left": 30,
+          "top": 40,
+          "width": 50,
+          "height": 50,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0
+        },
+        "bed": { "local": 5, "sourceTime": 1.583333, "gain": 0.4 },
+        "panel": {
+          "local": 15,
+          "left": 300,
+          "top": 200,
+          "width": 640,
+          "height": 360,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 0.9,
+          "blur": 0
+        },
+        "clip": {
+          "local": 35,
+          "left": 0,
+          "top": 0,
+          "width": 640,
+          "height": 360,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "sourceTime": 2.25,
+          "gain": 1.99537
+        },
+        "silent": null,
+        "cap_plain": {
+          "local": 25,
+          "left": 160,
+          "top": 500,
+          "width": 960,
+          "height": 160,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "cue": 0,
+          "words": [
+            { "text": "Say", "color": "#eeeeee", "scale": 1 },
+            { "text": "hello,", "color": "#eeeeee", "scale": 1 },
+            { "text": "world", "color": "#eeeeee", "scale": 1 }
+          ]
+        },
+        "cap_karaoke": {
+          "local": 25,
+          "left": 160,
+          "top": 550,
+          "width": 960,
+          "height": 160,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "cue": 0,
+          "words": [
+            { "text": "Say", "color": "#ff3366", "scale": 1 },
+            { "text": "hello,", "color": "#ff3366", "scale": 1 },
+            { "text": "world", "color": "#ff3366", "scale": 1 }
+          ]
+        },
+        "cap_word": {
+          "local": 25,
+          "left": 160,
+          "top": 600,
+          "width": 960,
+          "height": 160,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "cue": 0,
+          "words": [
+            { "text": "Say", "color": "#eeeeee", "scale": 1 },
+            { "text": "hello,", "color": "#eeeeee", "scale": 1 },
+            { "text": "world", "color": "#ff3366", "scale": 1 }
+          ]
+        },
+        "cap_pop": {
+          "local": 25,
+          "left": 160,
+          "top": 650,
+          "width": 960,
+          "height": 160,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "cue": 0,
+          "words": [
+            { "text": "Say", "color": "#eeeeee", "scale": 1 },
+            { "text": "hello,", "color": "#eeeeee", "scale": 1 },
+            { "text": "world", "color": "#ff3366", "scale": 1.138582 }
+          ]
+        }
+      }
+    },
+    {
+      "frame": 38,
+      "layers": {
+        "card": {
+          "local": 28,
+          "left": 399.258553,
+          "top": 264.533333,
+          "width": 407.04,
+          "height": 164,
+          "rotation": 10,
+          "scaleX": -1.5,
+          "scaleY": 2.9,
+          "opacity": 1,
+          "blur": 6,
+          "filters": {
+            "brightness": 1.56,
+            "contrast": 1.2,
+            "saturate": 1.9,
+            "hue": 88.00128,
+            "grayscale": 0.5,
+            "sepia": 0.25,
+            "invert": 0
+          },
+          "radius": 38,
+          "strokeWidth": 6.744,
+          "fill": "#0400fbfb",
+          "stroke": "#000000"
+        },
+        "title": {
+          "local": 38,
+          "left": 40,
+          "top": 40,
+          "width": 900,
+          "height": 120,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "fontSize": 60,
+          "letterSpacing": 4,
+          "strokeWidth": 6,
+          "color": "#ffb013",
+          "stroke": "#b31010",
+          "textAnimation": {
+            "in": {
+              "unit": "character",
+              "units": [
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 }
+              ]
+            },
+            "out": {
+              "unit": "word",
+              "units": [{ "opacity": 1, "dy": 0, "scale": 1, "blur": 0 }, { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 }]
+            }
+          }
+        },
+        "soft": {
+          "local": 33,
+          "left": 40,
+          "top": 200,
+          "width": 900,
+          "height": 120,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "fontSize": 48,
+          "textAnimation": {
+            "in": {
+              "unit": "word",
+              "units": [
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 }
+              ]
+            },
+            "out": {
+              "unit": "character",
+              "units": [
+                { "opacity": 0.875, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 }
+              ]
+            }
+          }
+        },
+        "typed": {
+          "local": 38,
+          "left": 40,
+          "top": 300,
+          "width": 900,
+          "height": 120,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "fontSize": 48,
+          "textAnimation": {
+            "in": {
+              "unit": "character",
+              "units": [
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 }
+              ]
+            },
+            "out": {
+              "unit": "character",
+              "units": [
+                { "opacity": 0, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 0, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 0, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 0, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 0, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 }
+              ]
+            }
+          }
+        },
+        "rows": {
+          "local": 38,
+          "left": 40,
+          "top": 400,
+          "width": 900,
+          "height": 240,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "fontSize": 32,
+          "textAnimation": {
+            "in": {
+              "unit": "line",
+              "units": [
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 }
+              ]
+            }
+          }
+        },
+        "leaf": {
+          "local": 13,
+          "left": 10,
+          "top": 12,
+          "width": 60,
+          "height": 60,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0
+        },
+        "inner": {
+          "local": 15,
+          "left": 20,
+          "top": 20,
+          "width": 200,
+          "height": 150,
+          "rotation": -15,
+          "scaleX": 2,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0
+        },
+        "dot": {
+          "local": 13,
+          "left": 30,
+          "top": 40,
+          "width": 50,
+          "height": 50,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0
+        },
+        "bed": { "local": 8, "sourceTime": 1.633333, "gain": 0.723607 },
+        "panel": {
+          "local": 18,
+          "left": 300,
+          "top": 200,
+          "width": 640,
+          "height": 360,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 0.9,
+          "blur": 0
+        },
+        "clip": {
+          "local": 38,
+          "left": 0,
+          "top": 0,
+          "width": 640,
+          "height": 360,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "sourceTime": 2.4,
+          "gain": 1.981037
+        },
+        "silent": null,
+        "cap_plain": {
+          "local": 28,
+          "left": 160,
+          "top": 500,
+          "width": 960,
+          "height": 160,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "cue": 0,
+          "words": [
+            { "text": "Say", "color": "#eeeeee", "scale": 1 },
+            { "text": "hello,", "color": "#eeeeee", "scale": 1 },
+            { "text": "world", "color": "#eeeeee", "scale": 1 }
+          ]
+        },
+        "cap_karaoke": {
+          "local": 28,
+          "left": 160,
+          "top": 550,
+          "width": 960,
+          "height": 160,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "cue": 0,
+          "words": [
+            { "text": "Say", "color": "#ff3366", "scale": 1 },
+            { "text": "hello,", "color": "#ff3366", "scale": 1 },
+            { "text": "world", "color": "#ff3366", "scale": 1 }
+          ]
+        },
+        "cap_word": {
+          "local": 28,
+          "left": 160,
+          "top": 600,
+          "width": 960,
+          "height": 160,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "cue": 0,
+          "words": [
+            { "text": "Say", "color": "#eeeeee", "scale": 1 },
+            { "text": "hello,", "color": "#eeeeee", "scale": 1 },
+            { "text": "world", "color": "#eeeeee", "scale": 1 }
+          ]
+        },
+        "cap_pop": {
+          "local": 28,
+          "left": 160,
+          "top": 650,
+          "width": 960,
+          "height": 160,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "cue": 0,
+          "words": [
+            { "text": "Say", "color": "#eeeeee", "scale": 1 },
+            { "text": "hello,", "color": "#eeeeee", "scale": 1 },
+            { "text": "world", "color": "#eeeeee", "scale": 1 }
+          ]
+        }
+      }
+    },
+    {
+      "frame": 44,
+      "layers": {
+        "card": {
+          "local": 34,
+          "left": 413.905254,
+          "top": 295.633333,
+          "width": 418.38,
+          "height": 152,
+          "rotation": 10,
+          "scaleX": -1.5,
+          "scaleY": 2.19148,
+          "opacity": 1,
+          "blur": 6,
+          "filters": {
+            "brightness": 1.6,
+            "contrast": 1.2,
+            "saturate": 2,
+            "hue": 144.61056,
+            "grayscale": 0.5,
+            "sepia": 0.25,
+            "invert": 0
+          },
+          "radius": 44,
+          "strokeWidth": 8.913,
+          "fill": "#002fd0a5",
+          "stroke": "#000000"
+        },
+        "title": {
+          "local": 44,
+          "left": 40,
+          "top": 40,
+          "width": 900,
+          "height": 120,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "fontSize": 60,
+          "letterSpacing": 4,
+          "strokeWidth": 6,
+          "color": "#ffaa00",
+          "stroke": "#c01010",
+          "textAnimation": {
+            "in": {
+              "unit": "character",
+              "units": [
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 }
+              ]
+            },
+            "out": {
+              "unit": "word",
+              "units": [{ "opacity": 1, "dy": 0, "scale": 1, "blur": 0 }, { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 }]
+            }
+          }
+        },
+        "soft": {
+          "local": 39,
+          "left": 40,
+          "top": 200,
+          "width": 900,
+          "height": 120,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "fontSize": 48,
+          "textAnimation": {
+            "in": {
+              "unit": "word",
+              "units": [
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 }
+              ]
+            },
+            "out": {
+              "unit": "character",
+              "units": [
+                { "opacity": 0.125, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 0.25, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 0.375, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 0.5, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 0.625, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 0.75, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 0.875, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 }
+              ]
+            }
+          }
+        },
+        "typed": null,
+        "rows": {
+          "local": 44,
+          "left": 40,
+          "top": 400,
+          "width": 900,
+          "height": 240,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "fontSize": 32,
+          "textAnimation": {
+            "in": {
+              "unit": "line",
+              "units": [
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 }
+              ]
+            }
+          }
+        },
+        "leaf": {
+          "local": 19,
+          "left": 10,
+          "top": 12,
+          "width": 60,
+          "height": 60,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0
+        },
+        "inner": {
+          "local": 21,
+          "left": 20,
+          "top": 20,
+          "width": 200,
+          "height": 150,
+          "rotation": -15,
+          "scaleX": 2,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0
+        },
+        "dot": {
+          "local": 19,
+          "left": 30,
+          "top": 40,
+          "width": 50,
+          "height": 50,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0
+        },
+        "bed": { "local": 14, "sourceTime": 1.733333, "gain": 0.8 },
+        "panel": {
+          "local": 24,
+          "left": 300,
+          "top": 200,
+          "width": 640,
+          "height": 360,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 0.9,
+          "blur": 0
+        },
+        "clip": {
+          "local": 44,
+          "left": 0,
+          "top": 0,
+          "width": 640,
+          "height": 360,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "sourceTime": 0.7,
+          "gain": 1.89837
+        },
+        "silent": null,
+        "cap_plain": {
+          "local": 34,
+          "left": 160,
+          "top": 500,
+          "width": 960,
+          "height": 160,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "cue": null,
+          "words": []
+        },
+        "cap_karaoke": {
+          "local": 34,
+          "left": 160,
+          "top": 550,
+          "width": 960,
+          "height": 160,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "cue": null,
+          "words": []
+        },
+        "cap_word": {
+          "local": 34,
+          "left": 160,
+          "top": 600,
+          "width": 960,
+          "height": 160,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "cue": null,
+          "words": []
+        },
+        "cap_pop": {
+          "local": 34,
+          "left": 160,
+          "top": 650,
+          "width": 960,
+          "height": 160,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "cue": null,
+          "words": []
+        }
+      }
+    },
+    {
+      "frame": 49,
+      "layers": {
+        "card": {
+          "local": 39,
+          "left": 347.886182,
+          "top": 297.008333,
+          "width": 419.9925,
+          "height": 142,
+          "rotation": 10,
+          "scaleX": -1.5,
+          "scaleY": 1.488038,
+          "opacity": 1,
+          "blur": 6,
+          "filters": {
+            "brightness": 1.6,
+            "contrast": 1.2,
+            "saturate": 2,
+            "hue": 168.50016,
+            "grayscale": 0.5,
+            "sepia": 0.25,
+            "invert": 0
+          },
+          "radius": 49,
+          "strokeWidth": 11.414875,
+          "fill": "#00738c6d",
+          "stroke": "#000000"
+        },
+        "title": {
+          "local": 49,
+          "left": 40,
+          "top": 40,
+          "width": 900,
+          "height": 120,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "fontSize": 60,
+          "letterSpacing": 4,
+          "strokeWidth": 6,
+          "color": "#ffaa00",
+          "stroke": "#c01010",
+          "textAnimation": {
+            "in": {
+              "unit": "character",
+              "units": [
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 }
+              ]
+            },
+            "out": {
+              "unit": "word",
+              "units": [
+                { "opacity": 1, "dy": 0, "scale": 1.077016, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1.000009, "blur": 0 }
+              ]
+            }
+          }
+        },
+        "soft": {
+          "local": 44,
+          "left": 40,
+          "top": 200,
+          "width": 900,
+          "height": 120,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "fontSize": 48,
+          "textAnimation": {
+            "in": {
+              "unit": "word",
+              "units": [
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 }
+              ]
+            },
+            "out": {
+              "unit": "character",
+              "units": [
+                { "opacity": 0, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 0, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 0, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 0, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 0, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 0.125, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 0.25, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 0.375, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 0.5, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 0.625, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 0.75, "dy": 0, "scale": 1, "blur": 0 }
+              ]
+            }
+          }
+        },
+        "typed": null,
+        "rows": {
+          "local": 49,
+          "left": 40,
+          "top": 400,
+          "width": 900,
+          "height": 240,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "fontSize": 32,
+          "textAnimation": {
+            "in": {
+              "unit": "line",
+              "units": [
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 }
+              ]
+            }
+          }
+        },
+        "leaf": {
+          "local": 24,
+          "left": 10,
+          "top": 12,
+          "width": 60,
+          "height": 60,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0
+        },
+        "inner": {
+          "local": 26,
+          "left": 20,
+          "top": 20,
+          "width": 200,
+          "height": 150,
+          "rotation": -15,
+          "scaleX": 2,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0
+        },
+        "dot": {
+          "local": 24,
+          "left": 30,
+          "top": 40,
+          "width": 50,
+          "height": 50,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0
+        },
+        "bed": { "local": 19, "sourceTime": 1.816667, "gain": 0.8 },
+        "panel": {
+          "local": 29,
+          "left": 300,
+          "top": 200,
+          "width": 640,
+          "height": 360,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 0.9,
+          "blur": 0
+        },
+        "clip": {
+          "local": 49,
+          "left": 0,
+          "top": 0,
+          "width": 640,
+          "height": 360,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "sourceTime": 0.95,
+          "gain": 1.745963
+        },
+        "silent": null,
+        "cap_plain": {
+          "local": 39,
+          "left": 160,
+          "top": 500,
+          "width": 960,
+          "height": 160,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "cue": null,
+          "words": []
+        },
+        "cap_karaoke": {
+          "local": 39,
+          "left": 160,
+          "top": 550,
+          "width": 960,
+          "height": 160,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "cue": null,
+          "words": []
+        },
+        "cap_word": {
+          "local": 39,
+          "left": 160,
+          "top": 600,
+          "width": 960,
+          "height": 160,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "cue": null,
+          "words": []
+        },
+        "cap_pop": {
+          "local": 39,
+          "left": 160,
+          "top": 650,
+          "width": 960,
+          "height": 160,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "cue": null,
+          "words": []
+        }
+      }
+    },
+    {
+      "frame": 55,
+      "layers": {
+        "card": {
+          "local": 45,
+          "left": 236.625134,
+          "top": 312.708333,
+          "width": 420,
+          "height": 140,
+          "rotation": 10,
+          "scaleX": -1.5,
+          "scaleY": 1.003147,
+          "opacity": 0.842105,
+          "blur": 6,
+          "filters": {
+            "brightness": 1.6,
+            "contrast": 1.2,
+            "saturate": 2,
+            "hue": 178.92,
+            "grayscale": 0.5,
+            "sepia": 0.25,
+            "invert": 0
+          },
+          "radius": 50,
+          "strokeWidth": 12,
+          "fill": "#00ce314b",
+          "stroke": "#000000"
+        },
+        "title": {
+          "local": 55,
+          "left": 40,
+          "top": 40,
+          "width": 900,
+          "height": 120,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "fontSize": 60,
+          "letterSpacing": 4,
+          "strokeWidth": 6,
+          "color": "#ffaa00",
+          "stroke": "#c01010",
+          "textAnimation": {
+            "in": {
+              "unit": "character",
+              "units": [
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 }
+              ]
+            },
+            "out": {
+              "unit": "word",
+              "units": [
+                { "opacity": 0.005787, "dy": 0, "scale": 0.010849, "blur": 0 },
+                { "opacity": 0.72338, "dy": 0, "scale": 0.889758, "blur": 0 }
+              ]
+            }
+          }
+        },
+        "soft": null,
+        "typed": null,
+        "rows": {
+          "local": 55,
+          "left": 40,
+          "top": 400,
+          "width": 900,
+          "height": 240,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "fontSize": 32,
+          "textAnimation": {
+            "in": {
+              "unit": "line",
+              "units": [
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 }
+              ]
+            }
+          }
+        },
+        "leaf": null,
+        "inner": null,
+        "dot": {
+          "local": 30,
+          "left": 30,
+          "top": 40,
+          "width": 50,
+          "height": 50,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0
+        },
+        "bed": { "local": 25, "sourceTime": 1.916667, "gain": 0.8 },
+        "panel": {
+          "local": 35,
+          "left": 300,
+          "top": 200,
+          "width": 640,
+          "height": 360,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 0.9,
+          "blur": 0
+        },
+        "clip": {
+          "local": 55,
+          "left": 0,
+          "top": 0,
+          "width": 640,
+          "height": 360,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "sourceTime": 1.25,
+          "gain": 1.421296
+        },
+        "silent": null,
+        "cap_plain": {
+          "local": 45,
+          "left": 160,
+          "top": 500,
+          "width": 960,
+          "height": 160,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "cue": 1,
+          "words": [
+            { "text": "no", "color": "#eeeeee", "scale": 1 },
+            { "text": "word", "color": "#eeeeee", "scale": 1 },
+            { "text": "times", "color": "#eeeeee", "scale": 1 }
+          ]
+        },
+        "cap_karaoke": {
+          "local": 45,
+          "left": 160,
+          "top": 550,
+          "width": 960,
+          "height": 160,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "cue": 1,
+          "words": [
+            { "text": "no", "color": "#ff3366", "scale": 1 },
+            { "text": "word", "color": "#eeeeee", "scale": 1 },
+            { "text": "times", "color": "#eeeeee", "scale": 1 }
+          ]
+        },
+        "cap_word": {
+          "local": 45,
+          "left": 160,
+          "top": 600,
+          "width": 960,
+          "height": 160,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "cue": 1,
+          "words": [
+            { "text": "no", "color": "#ff3366", "scale": 1 },
+            { "text": "word", "color": "#eeeeee", "scale": 1 },
+            { "text": "times", "color": "#eeeeee", "scale": 1 }
+          ]
+        },
+        "cap_pop": {
+          "local": 45,
+          "left": 160,
+          "top": 650,
+          "width": 960,
+          "height": 160,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "cue": 1,
+          "words": [
+            { "text": "no", "color": "#ff3366", "scale": 1.038823 },
+            { "text": "word", "color": "#eeeeee", "scale": 1 },
+            { "text": "times", "color": "#eeeeee", "scale": 1 }
+          ]
+        }
+      }
+    },
+    {
+      "frame": 59,
+      "layers": {
+        "card": {
+          "local": 49,
+          "left": 244.826469,
+          "top": 318.258333,
+          "width": 420,
+          "height": 140,
+          "rotation": 10,
+          "scaleX": -1.5,
+          "scaleY": 0.842255,
+          "opacity": 0.715789,
+          "blur": 6,
+          "filters": {
+            "brightness": 1.6,
+            "contrast": 1.2,
+            "saturate": 2,
+            "hue": 179.99136,
+            "grayscale": 0.5,
+            "sepia": 0.25,
+            "invert": 0
+          },
+          "radius": 50,
+          "strokeWidth": 12,
+          "fill": "#00f30c42",
+          "stroke": "#000000"
+        },
+        "title": {
+          "local": 59,
+          "left": 40,
+          "top": 40,
+          "width": 900,
+          "height": 120,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "fontSize": 60,
+          "letterSpacing": 4,
+          "strokeWidth": 6,
+          "color": "#ffaa00",
+          "stroke": "#c01010",
+          "textAnimation": {
+            "in": {
+              "unit": "character",
+              "units": [
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 }
+              ]
+            },
+            "out": {
+              "unit": "word",
+              "units": [
+                { "opacity": 0, "dy": 0, "scale": 0, "blur": 0 },
+                { "opacity": 0.005787, "dy": 0, "scale": 0.010849, "blur": 0 }
+              ]
+            }
+          }
+        },
+        "soft": null,
+        "typed": null,
+        "rows": {
+          "local": 59,
+          "left": 40,
+          "top": 400,
+          "width": 900,
+          "height": 240,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "fontSize": 32,
+          "textAnimation": {
+            "in": {
+              "unit": "line",
+              "units": [
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 },
+                { "opacity": 1, "dy": 0, "scale": 1, "blur": 0 }
+              ]
+            }
+          }
+        },
+        "leaf": null,
+        "inner": null,
+        "dot": {
+          "local": 34,
+          "left": 30,
+          "top": 40,
+          "width": 50,
+          "height": 50,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0
+        },
+        "bed": { "local": 29, "sourceTime": 1.983333, "gain": 0.8 },
+        "panel": {
+          "local": 39,
+          "left": 300,
+          "top": 200,
+          "width": 640,
+          "height": 360,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 0.9,
+          "blur": 0
+        },
+        "clip": {
+          "local": 59,
+          "left": 0,
+          "top": 0,
+          "width": 640,
+          "height": 360,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "sourceTime": 1.45,
+          "gain": 1.096704
+        },
+        "silent": null,
+        "cap_plain": {
+          "local": 49,
+          "left": 160,
+          "top": 500,
+          "width": 960,
+          "height": 160,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "cue": 1,
+          "words": [
+            { "text": "no", "color": "#eeeeee", "scale": 1 },
+            { "text": "word", "color": "#eeeeee", "scale": 1 },
+            { "text": "times", "color": "#eeeeee", "scale": 1 }
+          ]
+        },
+        "cap_karaoke": {
+          "local": 49,
+          "left": 160,
+          "top": 550,
+          "width": 960,
+          "height": 160,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "cue": 1,
+          "words": [
+            { "text": "no", "color": "#ff3366", "scale": 1 },
+            { "text": "word", "color": "#ff3366", "scale": 1 },
+            { "text": "times", "color": "#eeeeee", "scale": 1 }
+          ]
+        },
+        "cap_word": {
+          "local": 49,
+          "left": 160,
+          "top": 600,
+          "width": 960,
+          "height": 160,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "cue": 1,
+          "words": [
+            { "text": "no", "color": "#eeeeee", "scale": 1 },
+            { "text": "word", "color": "#ff3366", "scale": 1 },
+            { "text": "times", "color": "#eeeeee", "scale": 1 }
+          ]
+        },
+        "cap_pop": {
+          "local": 49,
+          "left": 160,
+          "top": 650,
+          "width": 960,
+          "height": 160,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "cue": 1,
+          "words": [
+            { "text": "no", "color": "#eeeeee", "scale": 1 },
+            { "text": "word", "color": "#ff3366", "scale": 1.127896 },
+            { "text": "times", "color": "#eeeeee", "scale": 1 }
+          ]
+        }
+      }
+    },
+    {
+      "frame": 62,
+      "layers": {
+        "card": {
+          "local": 52,
+          "left": 250,
+          "top": 320,
+          "width": 420,
+          "height": 140,
+          "rotation": 10,
+          "scaleX": -1.5,
+          "scaleY": 0.781643,
+          "opacity": 0.582372,
+          "blur": 6,
+          "filters": {
+            "brightness": 1.6,
+            "contrast": 1.2,
+            "saturate": 2,
+            "hue": 180,
+            "grayscale": 0.5,
+            "sepia": 0.25,
+            "invert": 0
+          },
+          "radius": 50,
+          "strokeWidth": 12,
+          "fill": "#00fd0240",
+          "stroke": "#000000"
+        },
+        "title": null,
+        "soft": null,
+        "typed": null,
+        "rows": null,
+        "leaf": null,
+        "inner": null,
+        "dot": {
+          "local": 37,
+          "left": 30,
+          "top": 40,
+          "width": 50,
+          "height": 50,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0
+        },
+        "bed": { "local": 32, "sourceTime": 2.033333, "gain": 0.8 },
+        "panel": {
+          "local": 42,
+          "left": 300,
+          "top": 200,
+          "width": 640,
+          "height": 360,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 0.9,
+          "blur": 4.8
+        },
+        "clip": {
+          "local": 62,
+          "left": 0,
+          "top": 0,
+          "width": 640,
+          "height": 360,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "sourceTime": 1.6,
+          "gain": 1
+        },
+        "silent": null,
+        "cap_plain": {
+          "local": 52,
+          "left": 160,
+          "top": 500,
+          "width": 960,
+          "height": 160,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "cue": 1,
+          "words": [
+            { "text": "no", "color": "#eeeeee", "scale": 1 },
+            { "text": "word", "color": "#eeeeee", "scale": 1 },
+            { "text": "times", "color": "#eeeeee", "scale": 1 }
+          ]
+        },
+        "cap_karaoke": {
+          "local": 52,
+          "left": 160,
+          "top": 550,
+          "width": 960,
+          "height": 160,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "cue": 1,
+          "words": [
+            { "text": "no", "color": "#ff3366", "scale": 1 },
+            { "text": "word", "color": "#ff3366", "scale": 1 },
+            { "text": "times", "color": "#eeeeee", "scale": 1 }
+          ]
+        },
+        "cap_word": {
+          "local": 52,
+          "left": 160,
+          "top": 600,
+          "width": 960,
+          "height": 160,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "cue": 1,
+          "words": [
+            { "text": "no", "color": "#eeeeee", "scale": 1 },
+            { "text": "word", "color": "#ff3366", "scale": 1 },
+            { "text": "times", "color": "#eeeeee", "scale": 1 }
+          ]
+        },
+        "cap_pop": {
+          "local": 52,
+          "left": 160,
+          "top": 650,
+          "width": 960,
+          "height": 160,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "cue": 1,
+          "words": [
+            { "text": "no", "color": "#eeeeee", "scale": 1 },
+            { "text": "word", "color": "#ff3366", "scale": 1.142658 },
+            { "text": "times", "color": "#eeeeee", "scale": 1 }
+          ]
+        }
+      }
+    },
+    {
+      "frame": 66,
+      "layers": {
+        "card": {
+          "local": 56,
+          "left": 250,
+          "top": 320,
+          "width": 420,
+          "height": 140,
+          "rotation": 10,
+          "scaleX": -1.5,
+          "scaleY": 0.752491,
+          "opacity": 0.282435,
+          "blur": 6,
+          "filters": {
+            "brightness": 1.6,
+            "contrast": 1.2,
+            "saturate": 2,
+            "hue": 180,
+            "grayscale": 0.5,
+            "sepia": 0.25,
+            "invert": 0
+          },
+          "radius": 50,
+          "strokeWidth": 12,
+          "fill": "#00ff0040",
+          "stroke": "#000000"
+        },
+        "title": null,
+        "soft": null,
+        "typed": null,
+        "rows": null,
+        "leaf": null,
+        "inner": null,
+        "dot": {
+          "local": 41,
+          "left": 30,
+          "top": 40,
+          "width": 50,
+          "height": 50,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0
+        },
+        "bed": { "local": 36, "sourceTime": 2.1, "gain": 0.8 },
+        "panel": {
+          "local": 46,
+          "left": 300,
+          "top": 200,
+          "width": 640,
+          "height": 360,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 0.54,
+          "blur": 14.4
+        },
+        "clip": {
+          "local": 66,
+          "left": 0,
+          "top": 0,
+          "width": 640,
+          "height": 360,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "sourceTime": 1.8,
+          "gain": 1
+        },
+        "silent": null,
+        "cap_plain": {
+          "local": 56,
+          "left": 160,
+          "top": 500,
+          "width": 960,
+          "height": 160,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "cue": 1,
+          "words": [
+            { "text": "no", "color": "#eeeeee", "scale": 1 },
+            { "text": "word", "color": "#eeeeee", "scale": 1 },
+            { "text": "times", "color": "#eeeeee", "scale": 1 }
+          ]
+        },
+        "cap_karaoke": {
+          "local": 56,
+          "left": 160,
+          "top": 550,
+          "width": 960,
+          "height": 160,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "cue": 1,
+          "words": [
+            { "text": "no", "color": "#ff3366", "scale": 1 },
+            { "text": "word", "color": "#ff3366", "scale": 1 },
+            { "text": "times", "color": "#eeeeee", "scale": 1 }
+          ]
+        },
+        "cap_word": {
+          "local": 56,
+          "left": 160,
+          "top": 600,
+          "width": 960,
+          "height": 160,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "cue": 1,
+          "words": [
+            { "text": "no", "color": "#eeeeee", "scale": 1 },
+            { "text": "word", "color": "#ff3366", "scale": 1 },
+            { "text": "times", "color": "#eeeeee", "scale": 1 }
+          ]
+        },
+        "cap_pop": {
+          "local": 56,
+          "left": 160,
+          "top": 650,
+          "width": 960,
+          "height": 160,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "cue": 1,
+          "words": [
+            { "text": "no", "color": "#eeeeee", "scale": 1 },
+            { "text": "word", "color": "#ff3366", "scale": 1.015679 },
+            { "text": "times", "color": "#eeeeee", "scale": 1 }
+          ]
+        }
+      }
+    },
+    {
+      "frame": 69,
+      "layers": {
+        "card": {
+          "local": 59,
+          "left": 250,
+          "top": 320,
+          "width": 420,
+          "height": 140,
+          "rotation": 10,
+          "scaleX": -1.5,
+          "scaleY": 0.75,
+          "opacity": 0.064229,
+          "blur": 6,
+          "filters": {
+            "brightness": 1.6,
+            "contrast": 1.2,
+            "saturate": 2,
+            "hue": 180,
+            "grayscale": 0.5,
+            "sepia": 0.25,
+            "invert": 0
+          },
+          "radius": 50,
+          "strokeWidth": 12,
+          "fill": "#00ff0040",
+          "stroke": "#000000"
+        },
+        "title": null,
+        "soft": null,
+        "typed": null,
+        "rows": null,
+        "leaf": null,
+        "inner": null,
+        "dot": {
+          "local": 44,
+          "left": 30,
+          "top": 40,
+          "width": 50,
+          "height": 50,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0
+        },
+        "bed": { "local": 39, "sourceTime": 2.15, "gain": 0.8 },
+        "panel": {
+          "local": 49,
+          "left": 300,
+          "top": 200,
+          "width": 640,
+          "height": 360,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 0.135,
+          "blur": 21.6
+        },
+        "clip": {
+          "local": 69,
+          "left": 0,
+          "top": 0,
+          "width": 640,
+          "height": 360,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "sourceTime": 1.95,
+          "gain": 1
+        },
+        "silent": null,
+        "cap_plain": {
+          "local": 59,
+          "left": 160,
+          "top": 500,
+          "width": 960,
+          "height": 160,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "cue": 1,
+          "words": [
+            { "text": "no", "color": "#eeeeee", "scale": 1 },
+            { "text": "word", "color": "#eeeeee", "scale": 1 },
+            { "text": "times", "color": "#eeeeee", "scale": 1 }
+          ]
+        },
+        "cap_karaoke": {
+          "local": 59,
+          "left": 160,
+          "top": 550,
+          "width": 960,
+          "height": 160,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "cue": 1,
+          "words": [
+            { "text": "no", "color": "#ff3366", "scale": 1 },
+            { "text": "word", "color": "#ff3366", "scale": 1 },
+            { "text": "times", "color": "#ff3366", "scale": 1 }
+          ]
+        },
+        "cap_word": {
+          "local": 59,
+          "left": 160,
+          "top": 600,
+          "width": 960,
+          "height": 160,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "cue": 1,
+          "words": [
+            { "text": "no", "color": "#eeeeee", "scale": 1 },
+            { "text": "word", "color": "#eeeeee", "scale": 1 },
+            { "text": "times", "color": "#ff3366", "scale": 1 }
+          ]
+        },
+        "cap_pop": {
+          "local": 59,
+          "left": 160,
+          "top": 650,
+          "width": 960,
+          "height": 160,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "cue": 1,
+          "words": [
+            { "text": "no", "color": "#eeeeee", "scale": 1 },
+            { "text": "word", "color": "#eeeeee", "scale": 1 },
+            { "text": "times", "color": "#ff3366", "scale": 1.085607 }
+          ]
+        }
+      }
+    },
+    {
+      "frame": 75,
+      "layers": {
+        "card": null,
+        "title": null,
+        "soft": null,
+        "typed": null,
+        "rows": null,
+        "leaf": null,
+        "inner": null,
+        "dot": null,
+        "bed": null,
+        "panel": null,
+        "clip": {
+          "local": 75,
+          "left": 0,
+          "top": 0,
+          "width": 640,
+          "height": 360,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "sourceTime": 2.25,
+          "gain": 0.989074
+        },
+        "silent": null,
+        "cap_plain": {
+          "local": 65,
+          "left": 160,
+          "top": 500,
+          "width": 960,
+          "height": 160,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "cue": 1,
+          "words": [
+            { "text": "no", "color": "#eeeeee", "scale": 1 },
+            { "text": "word", "color": "#eeeeee", "scale": 1 },
+            { "text": "times", "color": "#eeeeee", "scale": 1 }
+          ]
+        },
+        "cap_karaoke": {
+          "local": 65,
+          "left": 160,
+          "top": 550,
+          "width": 960,
+          "height": 160,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "cue": 1,
+          "words": [
+            { "text": "no", "color": "#ff3366", "scale": 1 },
+            { "text": "word", "color": "#ff3366", "scale": 1 },
+            { "text": "times", "color": "#ff3366", "scale": 1 }
+          ]
+        },
+        "cap_word": {
+          "local": 65,
+          "left": 160,
+          "top": 600,
+          "width": 960,
+          "height": 160,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "cue": 1,
+          "words": [
+            { "text": "no", "color": "#eeeeee", "scale": 1 },
+            { "text": "word", "color": "#eeeeee", "scale": 1 },
+            { "text": "times", "color": "#ff3366", "scale": 1 }
+          ]
+        },
+        "cap_pop": {
+          "local": 65,
+          "left": 160,
+          "top": 650,
+          "width": 960,
+          "height": 160,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "cue": 1,
+          "words": [
+            { "text": "no", "color": "#eeeeee", "scale": 1 },
+            { "text": "word", "color": "#eeeeee", "scale": 1 },
+            { "text": "times", "color": "#ff3366", "scale": 1.137032 }
+          ]
+        }
+      }
+    },
+    {
+      "frame": 88,
+      "layers": {
+        "card": null,
+        "title": null,
+        "soft": null,
+        "typed": null,
+        "rows": null,
+        "leaf": null,
+        "inner": null,
+        "dot": null,
+        "bed": null,
+        "panel": null,
+        "clip": {
+          "local": 88,
+          "left": 0,
+          "top": 0,
+          "width": 640,
+          "height": 360,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "sourceTime": 0.9,
+          "gain": 0.010926
+        },
+        "silent": null,
+        "cap_plain": {
+          "local": 78,
+          "left": 160,
+          "top": 500,
+          "width": 960,
+          "height": 160,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "cue": null,
+          "words": []
+        },
+        "cap_karaoke": {
+          "local": 78,
+          "left": 160,
+          "top": 550,
+          "width": 960,
+          "height": 160,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "cue": null,
+          "words": []
+        },
+        "cap_word": {
+          "local": 78,
+          "left": 160,
+          "top": 600,
+          "width": 960,
+          "height": 160,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "cue": null,
+          "words": []
+        },
+        "cap_pop": {
+          "local": 78,
+          "left": 160,
+          "top": 650,
+          "width": 960,
+          "height": 160,
+          "rotation": 0,
+          "scaleX": 1,
+          "scaleY": 1,
+          "opacity": 1,
+          "blur": 0,
+          "cue": null,
+          "words": []
+        }
+      }
+    }
+  ]
+}

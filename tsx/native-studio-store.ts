@@ -1,8 +1,10 @@
-import { Clipboard, effect, signal, untracked, type Signal } from "nsh";
+import { Clipboard, computed, effect, signal, untracked, type Signal } from "nsh";
 
 import type { PlayerState } from "./player";
 import {
+  EMPTY_DOCUMENT,
   exportStudioTsx,
+  historyOf,
   initialStudioState,
   parseStudioSidecarText,
   reduceStudio,
@@ -11,6 +13,8 @@ import {
   sidecarTooLarge,
   type StudioAction,
   type StudioComp,
+  type StudioDocument,
+  type StudioHistory,
   type StudioLayer,
   type StudioMarker,
   type StudioState,
@@ -26,8 +30,14 @@ export function saveBlocked(status: LoadStatus, save: SaveStatus): boolean {
   return status === "idle" || status === "error" || save === "saving";
 }
 
+export type StudioUi = Omit<StudioState, "frame" | "playing">;
+
 export type StudioStore = {
   state: Signal<StudioState>;
+  ui: () => StudioUi;
+  frame: () => number;
+  playing: () => boolean;
+  history: () => StudioHistory;
   dispatch: (action: StudioAction) => void;
   player: PlayerState;
   comp: () => StudioComp | null;
@@ -209,27 +219,38 @@ export function createStudioStore(player: PlayerState, options: StudioStoreOptio
     });
   });
 
+  const ui = computed<StudioUi>((previous) => {
+    const next = state();
+    return previous !== undefined && samePaused(previous, next) ? previous : next;
+  });
+  const layers = computed(() => documentOf(ui()).layers);
+  const selection = computed(() => ui().selectedIds);
+
   const store: StudioStore = {
     state,
     dispatch,
     player,
-    comp: () => state().comps.find((comp) => comp.id === state().activeCompId) ?? null,
-    layers: () => documentOf(state()).layers,
-    markers: () => documentOf(state()).markers,
-    selected: () => {
-      const snapshot = state();
-      const ids = new Set(snapshot.selectedIds);
-      return (snapshot.documents[snapshot.activeCompId ?? ""]?.layers ?? []).filter((layer) => ids.has(layer.id));
-    },
-    selection: () => state().selectedIds,
-    canUndo: () => state().undoStack.length > 0,
-    canRedo: () => state().redoStack.length > 0,
-    dirty: () => state().dirty,
-    tool: () => state().tool,
-    zoom: () => state().zoom,
-    pan: () => state().pan,
-    activeTab: () => state().activeTab,
-    gesture: () => state().gesture !== null,
+    ui,
+    frame: computed(() => state().frame),
+    playing: computed(() => state().playing),
+    history: computed(() => historyOf(ui())),
+    comp: computed(() => ui().comps.find((comp) => comp.id === ui().activeCompId) ?? null),
+    layers,
+    markers: computed(() => documentOf(ui()).markers),
+    selected: computed<StudioLayer[]>((previous) => {
+      const ids = new Set(selection());
+      const next = layers().filter((layer) => ids.has(layer.id));
+      return previous !== undefined && previous.length === next.length && previous.every((layer, index) => layer === next[index]) ? previous : next;
+    }),
+    selection,
+    canUndo: computed(() => ui().undoStack.length > 0),
+    canRedo: computed(() => ui().redoStack.length > 0),
+    dirty: computed(() => ui().dirty),
+    tool: computed(() => ui().tool),
+    zoom: computed(() => ui().zoom),
+    pan: computed(() => ui().pan),
+    activeTab: computed(() => ui().activeTab),
+    gesture: computed(() => ui().gesture !== null),
     endGesture: () => dispatch({ type: "END_GESTURE" }),
     sidecarPath: () => studioPaths().sidecar,
     entryPath: () => studioPaths().entry,
@@ -268,8 +289,12 @@ export function createStudioStore(player: PlayerState, options: StudioStoreOptio
   return store;
 }
 
-function documentOf(state: StudioState): { layers: StudioLayer[]; markers: StudioMarker[] } {
-  return state.documents[state.activeCompId ?? ""] ?? { layers: [], markers: [] };
+function documentOf(state: StudioUi): StudioDocument {
+  return state.documents[state.activeCompId ?? ""] ?? EMPTY_DOCUMENT;
+}
+
+function samePaused(a: StudioUi, b: StudioUi): boolean {
+  return (Object.keys(b) as (keyof StudioState)[]).every((key) => key === "frame" || key === "playing" || Object.is(a[key], b[key]));
 }
 
 const UNSAVED_SIDECAR = "the sidecar could not be loaded, so it was left unchanged";
@@ -422,6 +447,6 @@ export function exportStudioMp4(store: StudioStore, outputPath: string): Promise
 }
 
 export function outputSuggestions(store: StudioStore): string[] {
-  const compId = store.state().activeCompId;
+  const compId = store.ui().activeCompId;
   return store.entryPath() === null || compId === null ? [] : [`out/${compId}.mp4`];
 }

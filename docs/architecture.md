@@ -218,8 +218,19 @@ arithmetic is pure (`tsx/playback.ts`).
 
 `tsx/native-studio.tsx` is the window's view: a top bar, the stage, a dock and a sidebar. The stage draws the
 composition through `CompositionStage`, then the overlay layers and the guides in a sibling view over it, all inside
-one scaled, clipped frame. Overlay layers are a signal the window owns (`createStudio`), in composition pixels and
-frames; they are not written back to the entry. `<Sequence>` adds its span to `previewSequences` (`tsx/host.ts`) while
+one scaled, clipped frame. A group's children are nested in the group's view. Overlay layers live in the studio store in
+composition pixels and frames, save to `<entry>.studio.json` and are not written back to the entry.
+
+The studio document is split into modules, all re-exported by `native-studio-state.ts`: `-model.ts` (types, limits,
+defaults, easing), `-eval.ts` (what a layer shows at a frame, group matrices, text units, cues, media time and gain),
+`-edits.ts` (split, trim, bake and patch), `-sidecar.ts` (parse and serialize, formats 1 and 2), `-reducer.ts` (the
+actions, undo and history) and `-export.ts` (Copy TSX). They have no UI and run headless in `nsh test`. A file is
+written as format 2 only when it holds a format 2 value; otherwise its bytes are those of format 1.
+
+`native-studio-store.ts` wraps the reducer. `ui()`, `layers()`, `selected()`, `history()` and the other accessors keep
+their identity while only the frame or the playing flag changes, so a playing frame wakes the readers of `frame()` and
+nothing that reads the document. Read `state()` only in code that needs both. A dispatch replaces the layers it changes
+and shares the rest, which lets the dirty flag compare layers by identity. `<Sequence>` adds its span to `previewSequences` (`tsx/host.ts`) while
 the app is the preview, which the dock shows as a row per sequence; a render never registers one.
 
 A render still builds its own scratch app. Its bundle carries no player code and no `nsh/base`: the player is reached
