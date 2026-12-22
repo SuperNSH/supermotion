@@ -11,14 +11,15 @@ use crate::env_map::EnvMap;
 use crate::error::{Error, Result};
 use crate::extrude;
 use crate::geometry;
-use crate::gltf_model::{self, ClipSelector};
 use crate::lut::Lut3D;
+use crate::model::{ClipLayer, ModelAsset, Posing, Selector, unknown_name};
 use crate::scene::{
     AlphaMode, Blending, Bloom, Camera, Dof, Environment, Fog, Instance, Light, LightKind, MAX_IOR,
     MAX_SHADER_UNIFORMS, MIN_IOR, Material, Mesh, MotionBlur, Object, PostFx, Scene, ShaderMaterial, ShaderUniformKind,
     Ssao, Texture, TextureFilter, TextureWrap, ToneMapping, check_clip_plane, check_contact_shadows, check_points,
     check_reflector, check_sprite, check_transform, rect_area_basis, srgb_color,
 };
+use crate::surface_maps::SurfaceMap;
 use crate::text3d::{self, FontBook, Text3DOptions, TextAlign};
 
 #[derive(Clone, Default)]
@@ -29,7 +30,6 @@ pub struct ModelPart {
     pub names: PartNames,
 }
 
-/// The names a model gives a part, which `materialOverrides` and `nodeOverrides` match.
 #[derive(Clone, Debug, Default)]
 pub struct PartNames {
     pub material: Option<Arc<str>>,
@@ -51,25 +51,9 @@ pub enum SvgEmbed {
 
 pub trait Assets {
     fn model(&mut self, src: &str) -> Result<Arc<Vec<ModelPart>>>;
-    /// The parts of `src` posed by a clip and by `nodes`, as [`crate::ModelAsset::pose`] does. This default has no
-    /// node hierarchy: it ignores the clip and takes part indexes only.
-    fn animated_model(
-        &mut self,
-        src: &str,
-        _clip: Option<ClipSelector<'_>>,
-        _time: f32,
-        _looping: bool,
-        nodes: &[(String, Mat4)],
-    ) -> Result<Vec<ModelPart>> {
-        let mut parts = (*self.model(src)?).clone();
-        for (key, transform) in nodes {
-            let count = parts.len();
-            let part = key.parse::<usize>().ok().and_then(|index| parts.get_mut(index)).ok_or_else(|| {
-                gltf_model::unknown_name(&format!("model nodeOverrides: the model has no node \"{key}\""), &[], count)
-            })?;
-            part.matrix *= *transform;
-        }
-        Ok(parts)
+    fn model_asset(&mut self, src: &str) -> Result<Option<Arc<ModelAsset>>> {
+        let _ = src;
+        Ok(None)
     }
     fn texture(&mut self, src: &str) -> Result<Arc<Texture>>;
     fn env_map(&mut self, src: &str) -> Result<Arc<EnvMap>> {
@@ -108,7 +92,7 @@ pub fn parse_scene(json: &str, assets: &mut dyn Assets) -> Result<Scene> {
     let root: Value =
         serde_json::from_str(json).map_err(|error| Error::new(format!("a scene is not JSON: {error}")))?;
     let root = object(&root, "scene").map_err(scene_error)?;
-    let camera = field(root, "camera", "scene").and_then(camera).map_err(scene_error)?;
+    let camera = field(root, "camera", "scene").and_then(|value| camera(value, assets)).map_err(scene_error)?;
     let background = background(root.get("background")).map_err(scene_error)?;
     let (environment, env_map) = environment(root.get("environment"), assets).map_err(scene_error)?;
     if background.environment && env_map.is_none() {
@@ -159,6 +143,8 @@ pub fn parse_scene(json: &str, assets: &mut dyn Assets) -> Result<Scene> {
         scene.objects.reserve(objects.len());
         for (index, value) in objects.iter().enumerate() {
             drawables(value, index, assets, &mut scene.objects)?;
+            model_lights(value, assets, &mut scene.lights)
+                .map_err(|error| Error::new(format!("Mesh: {}", error.message())))?;
         }
     }
     Ok(scene)
@@ -166,6 +152,111 @@ pub fn parse_scene(json: &str, assets: &mut dyn Assets) -> Result<Scene> {
 
 fn scene_error(error: Error) -> Error {
     Error::new(format!("Scene3D: {}", error.message()))
+}
+
+fn model_lights(value: &Value, assets: &mut dyn Assets, out: &mut Vec<Light>) -> Result<()> {
+    let fields = object(value, "object")?;
+    let scale = match fields.get("lights").filter(|_| fields.get("kind").is_some_and(|kind| kind == "model")) {
+        None | Some(Value::Null | Value::Bool(false)) => return Ok(()),
+        Some(Value::Bool(true)) => 1.0,
+        value => positive_or_zero(value, "lights")?,
+    };
+    let src = text(fields.get("src"), "model src")?;
+    let request = ModelRequest::read(fields)?;
+    for mut light in hierarchy(src, assets)?.posed_lights(&request.posing(), placement(fields)?)? {
+        light.intensity *= scale;
+        out.push(light);
+    }
+    Ok(())
+}
+
+struct ModelRequest<'a> {
+    layers: Vec<ClipLayer<'a>>,
+    nodes: Vec<(String, Mat4)>,
+    variant: Option<Selector<'a>>,
+}
+
+impl<'a> ModelRequest<'a> {
+    fn read(fields: &'a Map<String, Value>) -> Result<Self> {
+        let time = fields.get("animationTime").filter(|value| !value.is_null());
+        let clip = selector(fields.get("animation"), "model animation", "clip")?;
+        let mut layers = match fields.get("animations").filter(|value| !value.is_null()) {
+            None => Vec::new(),
+            Some(Value::Array(layers)) => layers.iter().map(clip_layer).collect::<Result<_>>()?,
+            Some(value) => return Err(Error::new(format!("model animations must be a list, not {value}"))),
+        };
+        if clip.is_some() && !layers.is_empty() {
+            return Err(Error::new("model animation and animations cannot both be set"));
+        }
+        let time = time.map(|time| number(Some(time), "model animationTime")).transpose()?;
+        let looping = flag(fields.get("animationLoop"), "model animationLoop", true)?;
+        if let Some(clip) = clip {
+            let time = time.ok_or_else(|| Error::new("model animation needs animationTime"))?;
+            layers.push(ClipLayer::new(clip, time, looping));
+        }
+        Ok(Self {
+            layers,
+            nodes: parse_node_overrides(fields.get("nodeOverrides"))?,
+            variant: selector(fields.get("variant"), "model variant", "variant")?,
+        })
+    }
+
+    fn posing(&self) -> Posing<'_> {
+        Posing { layers: &self.layers, nodes: &self.nodes, variant: self.variant }
+    }
+
+    fn parts(&self, src: &str, assets: &mut dyn Assets) -> Result<Arc<Vec<ModelPart>>> {
+        if self.layers.is_empty() && self.nodes.is_empty() && self.variant.is_none() {
+            return assets.model(src);
+        }
+        if let Some(asset) = assets.model_asset(src)? {
+            return asset.pose(&self.posing()).map(Arc::new);
+        }
+        if !self.layers.is_empty() || self.variant.is_some() {
+            return Err(without_hierarchy(src));
+        }
+        let mut parts = (*assets.model(src)?).clone();
+        for (key, transform) in &self.nodes {
+            let count = parts.len();
+            let part = key.parse::<usize>().ok().and_then(|index| parts.get_mut(index)).ok_or_else(|| {
+                unknown_name(&format!("model nodeOverrides: the model has no node \"{key}\""), &[], count)
+            })?;
+            part.matrix *= *transform;
+        }
+        Ok(Arc::new(parts))
+    }
+}
+
+fn hierarchy(src: &str, assets: &mut dyn Assets) -> Result<Arc<ModelAsset>> {
+    assets.model_asset(src)?.ok_or_else(|| without_hierarchy(src))
+}
+
+fn without_hierarchy(src: &str) -> Error {
+    Error::new(format!("the model {src} was loaded without its hierarchy"))
+}
+
+fn selector<'a>(value: Option<&'a Value>, what: &str, kind: &str) -> Result<Option<Selector<'a>>> {
+    match value.filter(|value| !value.is_null()) {
+        None => Ok(None),
+        Some(Value::String(name)) => Ok(Some(Selector::Name(name))),
+        Some(value) => match value.as_u64().and_then(|index| usize::try_from(index).ok()) {
+            Some(index) => Ok(Some(Selector::Index(index))),
+            None => Err(Error::new(format!("{what} must be a {kind} name or index, not {value}"))),
+        },
+    }
+}
+
+fn clip_layer(value: &Value) -> Result<ClipLayer<'_>> {
+    let fields = object(value, "model animations entry")?;
+    let clip = selector(fields.get("clip"), "model animations clip", "clip")?
+        .ok_or_else(|| Error::new("model animations clip is required"))?;
+    let time = number(fields.get("time"), "model animations time")?;
+    let mut layer = ClipLayer::new(clip, time, flag(fields.get("loop"), "model animations loop", true)?);
+    if let Some(weight) = fields.get("weight").filter(|value| !value.is_null()) {
+        layer.weight = positive_or_zero(Some(weight), "model animations weight")?;
+    }
+    layer.additive = flag(fields.get("additive"), "model animations additive", false)?;
+    Ok(layer)
 }
 
 const MAX_EDGE_SEGMENTS: usize = 16_384;
@@ -234,10 +325,7 @@ fn shapes(
     out: &mut Vec<Object>,
 ) -> Result<()> {
     let fail = |error: Error| Error::new(format!("{component}: {}", error.message()));
-    let matrix = match fields.get("matrix").filter(|v| !v.is_null()) {
-        Some(v) => matrix(Some(v)).map_err(fail)?,
-        None => Mat4::IDENTITY,
-    };
+    let matrix = placement(fields).map_err(fail)?;
     check_transform(&matrix).map_err(fail)?;
     match text(fields.get("kind"), "object kind").map_err(fail)? {
         "mesh" => {
@@ -366,36 +454,7 @@ fn shapes(
         }
         "model" => {
             let src = text(fields.get("src"), "model src").map_err(fail)?;
-            let animation = match fields.get("animation").filter(|v| !v.is_null()) {
-                None => None,
-                Some(Value::String(name)) => Some(ClipSelector::Name(name)),
-                Some(value) => match value.as_u64().and_then(|index| usize::try_from(index).ok()) {
-                    Some(index) => Some(ClipSelector::Index(index)),
-                    None => {
-                        return Err(fail(Error::new(format!(
-                            "model animation must be a clip name or index, not {value}"
-                        ))));
-                    }
-                },
-            };
-            let node_overrides = parse_node_overrides(fields.get("nodeOverrides")).map_err(fail)?;
-            let posed = match fields.get("animationTime").filter(|v| !v.is_null()) {
-                None => {
-                    if animation.is_some() {
-                        return Err(fail(Error::new("model animation needs animationTime")));
-                    }
-                    if node_overrides.is_empty() {
-                        assets.model(src).map_err(fail)?
-                    } else {
-                        Arc::new(assets.animated_model(src, None, 0.0, false, &node_overrides).map_err(fail)?)
-                    }
-                }
-                Some(value) => {
-                    let time = number(Some(value), "model animationTime").map_err(fail)?;
-                    let looping = flag(fields.get("animationLoop"), "model animationLoop", true).map_err(fail)?;
-                    Arc::new(assets.animated_model(src, animation, time, looping, &node_overrides).map_err(fail)?)
-                }
-            };
+            let posed = ModelRequest::read(fields).and_then(|request| request.parts(src, assets)).map_err(fail)?;
             let override_material = match fields.get("material") {
                 None | Some(Value::Null) => None,
                 Some(_) => Some(material(fields.get("material"), assets).map_err(fail)?),
@@ -777,8 +836,23 @@ fn height_colors(points: &[Vec3]) -> Vec<Vec4> {
         .collect()
 }
 
-fn camera(value: &Value) -> Result<Camera> {
+fn model_camera(src: &str, fields: &Map<String, Value>, assets: &mut dyn Assets) -> Result<Camera> {
+    let name = selector(fields.get("camera"), "camera camera", "camera")?.unwrap_or(Selector::Index(0));
+    let request = ModelRequest::read(fields)?;
+    let mut camera = hierarchy(src, assets)?.posed_camera(name, &request.posing(), placement(fields)?)?;
+    for (key, field) in [("near", &mut camera.near), ("far", &mut camera.far)] {
+        if let Some(value) = fields.get(key).filter(|value| !value.is_null()) {
+            *field = positive(Some(value), &format!("camera {key}"))?;
+        }
+    }
+    Ok(camera)
+}
+
+fn camera(value: &Value, assets: &mut dyn Assets) -> Result<Camera> {
     let fields = object(value, "camera")?;
+    if let Some(src) = fields.get("src").filter(|value| !value.is_null()) {
+        return checked_camera(model_camera(text(Some(src), "camera src")?, fields, assets)?);
+    }
     let ortho_height = match fields.get("orthoHeight").filter(|v| !v.is_null()) {
         Some(v) => Some(positive(Some(v), "camera orthoHeight")?),
         None => None,
@@ -797,7 +871,11 @@ fn camera(value: &Value) -> Result<Camera> {
         near: positive(fields.get("near"), "camera near")?,
         far: positive(fields.get("far"), "camera far")?,
     };
-    if ortho_height.is_none() && !(camera.fov_y_degrees > 0.0 && camera.fov_y_degrees < 180.0) {
+    checked_camera(camera)
+}
+
+fn checked_camera(camera: Camera) -> Result<Camera> {
+    if camera.ortho_height.is_none() && !(camera.fov_y_degrees > 0.0 && camera.fov_y_degrees < 180.0) {
         return Err(Error::new(format!("camera fov must be between 0 and 180 degrees, not {}", camera.fov_y_degrees)));
     }
     if camera.far <= camera.near {
@@ -922,7 +1000,6 @@ fn material(value: Option<&Value>, assets: &mut dyn Assets) -> Result<Material> 
     material_over(Material::default(), value, assets)
 }
 
-/// `base` with the fields that `value` sets.
 fn material_over(base: Material, value: Option<&Value>, assets: &mut dyn Assets) -> Result<Material> {
     let mut material = base;
     let Some(value) = value.filter(|value| !value.is_null()) else {
@@ -1013,6 +1090,16 @@ fn material_over(base: Material, value: Option<&Value>, assets: &mut dyn Assets)
     if let Some(value) = fields.get("iridescenceThickness").filter(|value| !value.is_null()) {
         material.iridescence_thickness = ranged(Some(value), "material iridescenceThickness", 0.0, 1200.0)?;
     }
+    if let Some(value) = fields.get("iridescenceThicknessMin").filter(|value| !value.is_null()) {
+        material.iridescence_thickness_min = ranged(Some(value), "material iridescenceThicknessMin", 0.0, 1200.0)?;
+    }
+    material.specular = unit_or(fields.get("specular"), "material specular", material.specular)?;
+    if let Some(value) = fields.get("specularColor").filter(|value| !value.is_null()) {
+        material.specular_color = color3(Some(value), "material specularColor")?;
+    }
+    if let Some(value) = fields.get("dispersion").filter(|value| !value.is_null()) {
+        material.dispersion = positive_or_zero(Some(value), "material dispersion")?;
+    }
     material.wireframe = flag(fields.get("wireframe"), "material wireframe", material.wireframe)?;
     material.flat_shading = flag(fields.get("flatShading"), "material flatShading", material.flat_shading)?;
     material.double_sided = flag(fields.get("doubleSided"), "material doubleSided", material.double_sided)?;
@@ -1067,13 +1154,20 @@ fn material_over(base: Material, value: Option<&Value>, assets: &mut dyn Assets)
         material.metalness_from_roughness = false;
     }
     replace_map(&mut material.ao_map, texture_field(fields.get("aoMap"), "material aoMap", true, assets)?);
+    for map in SurfaceMap::ALL {
+        let what = format!("material {}", map.prop());
+        if let Some(texture) = texture_field(fields.get(map.prop()), &what, map.is_linear(), assets)? {
+            let mut slot = material.surface_map(map).cloned();
+            replace_map(&mut slot, Some(texture));
+            material.set_surface_map(map, slot);
+        }
+    }
     if let Some(shader) = shader_field(fields.get("shader"))? {
         material.shader = Some(shader);
     }
     Ok(material)
 }
 
-/// Puts `map` in place of a model's own map, read through the same UV set.
 fn replace_map(slot: &mut Option<Arc<Texture>>, map: Option<Arc<Texture>>) {
     let Some(mut map) = map else {
         return;
@@ -1249,7 +1343,6 @@ fn texture_field(
         if needs_repeat {
             t = t.with_repeat(repeat);
         }
-        // Apply explicit sampler overrides after with_repeat so repeat != ONE cannot clobber wrap.
         if wrap.is_some() || filter.is_some() {
             let wrap_u = wrap.unwrap_or(t.wrap_u);
             let wrap_v = wrap.unwrap_or(t.wrap_v);
@@ -1271,7 +1364,7 @@ fn texture_field(
 
 fn load_texture_src(src: &str, linear: bool, assets: &mut dyn Assets) -> Result<Arc<Texture>> {
     if src.starts_with("data:") {
-        let bytes = gltf_model::decode_data_uri(src)?;
+        let bytes = crate::gltf_model::decode_data_uri(src)?;
         let tex = if linear { Texture::from_encoded_linear(&bytes)? } else { Texture::from_encoded(&bytes)? };
         Ok(Arc::new(tex))
     } else {
@@ -1457,7 +1550,7 @@ fn text_options(fields: &Map<String, Value>, assets: &mut dyn Assets) -> Result<
     if let Some(value) = fields.get("fontData").filter(|v| !v.is_null()) {
         let encoded = text(Some(value), "text fontData")?;
         let bytes = if encoded.starts_with("data:") {
-            gltf_model::decode_data_uri(encoded)?
+            crate::gltf_model::decode_data_uri(encoded)?
         } else {
             let compact: std::borrow::Cow<'_, str> = if encoded.bytes().any(|b| b.is_ascii_whitespace()) {
                 std::borrow::Cow::Owned(encoded.chars().filter(|c| !c.is_ascii_whitespace()).collect())
@@ -1537,7 +1630,7 @@ fn environment(value: Option<&Value>, assets: &mut dyn Assets) -> Result<(Enviro
         Some(Value::Object(fields)) => {
             let src = text(fields.get("src"), "environment src")?;
             let map = if src.starts_with("data:") {
-                Arc::new(EnvMap::load(&gltf_model::decode_data_uri(src)?)?)
+                Arc::new(EnvMap::load(&crate::gltf_model::decode_data_uri(src)?)?)
             } else {
                 assets.env_map(src)?
             };
@@ -1680,7 +1773,7 @@ fn post(value: Option<&Value>, assets: &mut dyn Assets) -> Result<Option<PostFx>
             return Err(Error::new("post lut must not be empty"));
         }
         let lut = if src.starts_with("data:") {
-            let bytes = gltf_model::decode_data_uri(src)
+            let bytes = crate::gltf_model::decode_data_uri(src)
                 .map_err(|error| Error::new(format!("post lut: {}", error.message())))?;
             Arc::new(Lut3D::from_bytes(&bytes)?)
         } else {
@@ -1719,6 +1812,13 @@ fn antialias(value: Option<&Value>) -> Result<u32> {
     match value.and_then(Value::as_u64).unwrap_or(2) {
         samples @ (1 | 2 | 4) => Ok(samples as u32),
         other => Err(Error::new(format!("antialias must be 1, 2 or 4, not {other}"))),
+    }
+}
+
+fn placement(fields: &Map<String, Value>) -> Result<Mat4> {
+    match fields.get("matrix").filter(|value| !value.is_null()) {
+        Some(value) => matrix(Some(value)),
+        None => Ok(Mat4::IDENTITY),
     }
 }
 
@@ -1793,8 +1893,6 @@ fn line_segments(value: Option<&Value>, what: &str) -> Result<Vec<[Vec3; 2]>> {
     }
 }
 
-/// Merges each entry over the materials of the parts its key names: a material name, else a mesh name, else a node
-/// name, else a part index. Of two entries on one part, the kind named later in that list wins.
 fn apply_material_overrides(
     value: Option<&Value>,
     parts: &[ModelPart],
@@ -1817,7 +1915,7 @@ fn apply_material_overrides(
                 let names = parts.iter().map(|part| part.names.by_kind()[kind]);
                 (PartNames::default().by_kind()[kind].0, names.filter_map(|(_, name)| name).collect())
             });
-            return Err(gltf_model::unknown_name(
+            return Err(unknown_name(
                 &format!("model materialOverrides: the model has no material \"{key}\""),
                 &lists,
                 parts.len(),
@@ -2086,6 +2184,26 @@ mod tests {
     }
 
     #[test]
+    fn every_surface_map_reaches_the_material_under_the_name_tsx_sends() -> Result<()> {
+        let pixel = "data:image/webp;base64,UklGRhoAAABXRUJQVlA4TA0AAAAvAAAAEAcQERGIiP4HAA==";
+        let sent = include_str!("../../../tsx/three.tsx");
+        for map in SurfaceMap::ALL {
+            let prop = map.prop();
+            assert!(sent.contains(&format!("  \"{prop}\",\n")), "three.tsx sends {prop}");
+            let json = format!(
+                r#"{{{SCENE_HEAD},"objects":[{{"kind":"mesh","component":"Mesh","geometry":"box","args":[1,1,1],"matrix":{IDENTITY_M},"material":{{"{prop}":"{pixel}"}}}}]}}"#
+            );
+            let scene = parse_scene(&json, &mut StubAssets)?;
+            let Object::Mesh { material, .. } = &scene.objects[0] else { panic!("a mesh") };
+            for other in SurfaceMap::ALL {
+                assert_eq!(material.surface_map(other).is_some(), other == map, "{prop} sets {other:?}");
+            }
+            assert_eq!(material.surface_map(map).map(|texture| texture.linear), Some(map.is_linear()), "{prop}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn json_text_object_renders_multiline_with_font_data() -> Result<()> {
         let font_b64 = base64::engine::general_purpose::STANDARD.encode(CUSTOM_FONT);
         let json = format!(
@@ -2344,48 +2462,38 @@ mod tests {
         Ok(())
     }
 
-    #[derive(Default)]
     struct PosedAssets {
-        calls: Vec<(Option<String>, f32, bool)>,
+        asset: Arc<ModelAsset>,
         static_models: usize,
+    }
+
+    impl Default for PosedAssets {
+        fn default() -> Self {
+            Self { asset: Arc::new(ModelAsset::sliding(&["Slide", "Glide"], 4.0)), static_models: 0 }
+        }
     }
 
     impl Assets for PosedAssets {
         fn model(&mut self, _src: &str) -> Result<Arc<Vec<ModelPart>>> {
             self.static_models += 1;
-            Ok(Arc::new(vec![ModelPart {
-                mesh: Arc::new(Mesh::default()),
-                material: Material::default(),
-                matrix: Mat4::IDENTITY,
-                ..ModelPart::default()
-            }]))
+            self.asset.evaluate(None, 0.0, false).map(Arc::new)
         }
 
-        fn animated_model(
-            &mut self,
-            _src: &str,
-            clip: Option<ClipSelector<'_>>,
-            time: f32,
-            looping: bool,
-            _nodes: &[(String, Mat4)],
-        ) -> Result<Vec<ModelPart>> {
-            let clip = match clip {
-                Some(ClipSelector::Name(name)) => Some(name.to_owned()),
-                Some(ClipSelector::Index(index)) => Some(index.to_string()),
-                None => None,
-            };
-            self.calls.push((clip, time, looping));
-            Ok(vec![ModelPart {
-                mesh: Arc::new(Mesh::default()),
-                material: Material::default(),
-                matrix: Mat4::from_translation(Vec3::new(time, 0.0, 0.0)),
-                ..ModelPart::default()
-            }])
+        fn model_asset(&mut self, _src: &str) -> Result<Option<Arc<ModelAsset>>> {
+            Ok(Some(self.asset.clone()))
         }
 
         fn texture(&mut self, src: &str) -> Result<Arc<Texture>> {
             Err(Error::new(format!("no texture {src}")))
         }
+    }
+
+    fn slid(fields: &str) -> Result<f32> {
+        let scene = model_object(IDENTITY_M, fields, &mut PosedAssets::default())?;
+        let Object::Mesh { matrix, .. } = &scene.objects[0] else {
+            panic!("a mesh");
+        };
+        Ok(matrix.w_axis.x)
     }
 
     fn model_object(matrix: &str, fields: &str, assets: &mut PosedAssets) -> Result<Scene> {
@@ -2397,27 +2505,26 @@ mod tests {
     }
 
     #[test]
-    fn a_model_with_animation_time_is_posed_through_animated_model() -> Result<()> {
+    fn a_model_with_animation_time_is_posed_by_its_clips() -> Result<()> {
         let mut assets = PosedAssets::default();
         let scene = model_object(IDENTITY_M, r#""animation":"Slide","animationTime":0.5"#, &mut assets)?;
-        assert_eq!(assets.calls, [(Some("Slide".to_owned()), 0.5, true)], "named clip, looping by default");
         assert_eq!(assets.static_models, 0, "the still model is not loaded for an animated one");
         let Object::Mesh { matrix, .. } = &scene.objects[0] else {
             panic!("a mesh");
         };
         assert_eq!(*matrix, Mat4::from_translation(Vec3::new(0.5, 0.0, 0.0)), "the posed part replaces the still one");
 
-        let mut assets = PosedAssets::default();
-        model_object(IDENTITY_M, r#""animation":1,"animationTime":2,"animationLoop":false"#, &mut assets)?;
-        assert_eq!(assets.calls, [(Some("1".to_owned()), 2.0, false)], "index clip, clamped on request");
-
-        let mut assets = PosedAssets::default();
-        model_object(IDENTITY_M, r#""animationTime":0.25"#, &mut assets)?;
-        assert_eq!(assets.calls, [(None, 0.25, true)], "no clip named is the loader's default clip");
+        assert_eq!(
+            slid(r#""animation":1,"animationTime":5"#)?,
+            2.0,
+            "clip 1 loops by default, and slides twice as far"
+        );
+        assert_eq!(slid(r#""animation":1,"animationTime":5,"animationLoop":false"#)?, 8.0, "and clamps on request");
+        assert_eq!(slid(r#""animationTime":0.25"#)?, 0.0, "a time without a clip is the rest pose");
 
         let mut assets = PosedAssets::default();
         let moved = "[1,0,0,0,0,1,0,0,0,0,1,0,1,0,0,1]";
-        let scene = model_object(moved, r#""animationTime":0.5"#, &mut assets)?;
+        let scene = model_object(moved, r#""animation":"Slide","animationTime":0.5"#, &mut assets)?;
         let Object::Mesh { matrix, .. } = &scene.objects[0] else {
             panic!("a mesh");
         };
@@ -2429,8 +2536,31 @@ mod tests {
 
         let mut assets = PosedAssets::default();
         let scene = model_object(IDENTITY_M, "", &mut assets)?;
-        assert!(assets.calls.is_empty() && assets.static_models == 1, "a still model never goes through the pose path");
+        assert_eq!(assets.static_models, 1, "a still model never goes through the pose path");
         assert_eq!(scene.objects.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn model_animations_crossfade_by_weight_and_add_layers() -> Result<()> {
+        let fade = |weight: f32| {
+            slid(&format!(
+                r#""animations":[{{"clip":"Slide","time":1,"weight":{}}},{{"clip":"Glide","time":1,"weight":{weight}}}]"#,
+                1.0 - weight
+            ))
+        };
+        assert_eq!([fade(0.0)?, fade(0.5)?, fade(1.0)?], [1.0, 1.5, 2.0], "Slide moves 1 a second and Glide 2");
+        assert_eq!(slid(r#""animations":[{"clip":"Slide","time":1,"weight":0.25}]"#)?, 0.25, "the rest pose fills in");
+        let added =
+            r#""animations":[{"clip":"Slide","time":1},{"clip":"Glide","time":0.5,"weight":0.5,"additive":true}]"#;
+        assert_eq!(slid(added)?, 1.5, "an additive layer adds its change since the start of its clip");
+        let error = |fields: &str| slid(fields).expect_err("an error").message().to_owned();
+        assert!(error(r#""animations":[{"time":1}]"#).contains("model animations clip is required"));
+        assert!(error(r#""animations":[{"clip":0,"time":1,"weight":-1}]"#).contains("model animations weight"));
+        assert!(
+            error(r#""animation":0,"animationTime":0,"animations":[{"clip":0,"time":1}]"#)
+                .contains("cannot both be set")
+        );
         Ok(())
     }
 

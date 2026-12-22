@@ -4,38 +4,45 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use base64::Engine as _;
-use glam::{Mat3, Mat4, Quat, Vec2, Vec3, Vec4};
+use glam::{Mat4, Quat, Vec2, Vec3, Vec4};
 use gltf::{Semantic, accessor::DataType, accessor::Dimensions};
+use serde_json::Value;
 
 use crate::error::{Error, Result};
+use crate::gltf_buffers::{self, is_fallback_buffer, list};
+use crate::gltf_material::{TextureCache, UvSets, read_material};
 use crate::json::{ModelPart, PartNames};
-use crate::scene::{AlphaMode, DEFAULT_IOR, Material, Mesh, Texture, TextureFilter, TextureWrap};
+use crate::model::{
+    AnimationClip, AssetCamera, AssetLight, AssetNode, AssetPart, Channel, Keys, Look, ModelAsset, MorphTargets,
+    Motion, Pose, Property, Skeleton, SkinWeights, Trs, flat_shaded, hierarchy_order,
+};
+use crate::scene::{Camera, Light, LightKind, Mesh};
 
-const SUPPORTED_EXTENSIONS: [&str; 12] = [
+pub(crate) const SUPPORTED_EXTENSIONS: [&str; 20] = [
+    "EXT_meshopt_compression",
     "EXT_texture_webp",
+    "KHR_draco_mesh_compression",
+    "KHR_lights_punctual",
     "KHR_materials_anisotropy",
     "KHR_materials_clearcoat",
+    "KHR_materials_dispersion",
     "KHR_materials_emissive_strength",
     "KHR_materials_ior",
     "KHR_materials_iridescence",
     "KHR_materials_sheen",
+    "KHR_materials_specular",
     "KHR_materials_transmission",
     "KHR_materials_unlit",
+    "KHR_materials_variants",
     "KHR_materials_volume",
     "KHR_mesh_quantization",
+    "KHR_meshopt_compression",
+    "KHR_texture_basisu",
     "KHR_texture_transform",
 ];
 
-const UNREAD_TEXTURES: [(&str, &[&str]); 6] = [
-    ("KHR_materials_anisotropy", &["anisotropyTexture"]),
-    ("KHR_materials_clearcoat", &["clearcoatTexture", "clearcoatRoughnessTexture", "clearcoatNormalTexture"]),
-    ("KHR_materials_iridescence", &["iridescenceTexture", "iridescenceThicknessTexture"]),
-    ("KHR_materials_sheen", &["sheenColorTexture", "sheenRoughnessTexture"]),
-    ("KHR_materials_transmission", &["transmissionTexture"]),
-    ("KHR_materials_volume", &["thicknessTexture"]),
-];
+const TEXTURE_SOURCES: [&str; 2] = ["KHR_texture_basisu", "EXT_texture_webp"];
 
-/// Reads a file that a model names, by the decoded path relative to the model that [`external_files`] lists.
 pub type ReadFile<'a> = dyn FnMut(&str) -> Result<Vec<u8>> + 'a;
 
 pub fn load(bytes: &[u8]) -> Result<Vec<ModelPart>> {
@@ -49,24 +56,26 @@ pub fn load_from_path(path: &Path) -> Result<Vec<ModelPart>> {
     load_asset_with(&bytes, &mut |name| read_beside(folder, folder, name))?.evaluate(None, 0.0, false)
 }
 
-/// Parses a self-contained glTF model with its node hierarchy, skins and clips.
 pub fn load_asset(bytes: &[u8]) -> Result<ModelAsset> {
     load_asset_with(bytes, &mut |name| {
         Err(Error::new(format!("a model references the external file \"{name}\" without a base directory")))
     })
 }
 
-/// [`load_asset`], reading the external buffers and textures through `read`.
 pub fn load_asset_with(bytes: &[u8], read: &mut ReadFile<'_>) -> Result<ModelAsset> {
-    let (document, blob) = parse_document(bytes)?;
-    let buffers = read_buffers(&document, blob, read)?;
+    let (mut root, blob) = parse_root(bytes)?;
+    let mut buffers = read_buffers(&root, blob, read)?;
+    gltf_buffers::unpack(&mut root, &mut buffers)?;
+    let document = typed_document(root)?;
     let mut cache = TextureCache {
+        document: &document,
         buffers: &buffers,
         read,
         decoded: HashMap::new(),
         sampled: HashMap::new(),
         warnings: Vec::new(),
     };
+    let variants = variant_names(&document);
     let nodes: Vec<gltf::Node> = document.nodes().collect();
     let mut parent: Vec<Option<usize>> = vec![None; nodes.len()];
     for node in &nodes {
@@ -92,8 +101,11 @@ pub fn load_asset_with(bytes: &[u8], read: &mut ReadFile<'_>) -> Result<ModelAss
         .collect::<Result<_>>()?;
     let morph_targets: Vec<usize> = nodes.iter().map(|node| node.rest.weights.len()).collect();
     let mut parts = Vec::new();
-    for node in scene_roots(&document) {
+    let mut lights = Vec::new();
+    let mut cameras = Vec::new();
+    for node in scene_roots(&document, &parent) {
         collect_parts(&node, &nodes, &buffers, &mut cache, &mut parts)?;
+        collect_views(&node, &document, &mut lights, &mut cameras)?;
     }
     if parts.is_empty() {
         return Err(Error::new("a model has no triangle meshes"));
@@ -115,28 +127,20 @@ pub fn load_asset_with(bytes: &[u8], read: &mut ReadFile<'_>) -> Result<ModelAss
         })
         .collect();
     let warnings = cache.warnings;
-    Ok(ModelAsset { nodes, order, parts, skins, clips, warnings })
+    Ok(ModelAsset { nodes, order, parts, skins, clips, variants, lights, cameras, warnings })
 }
 
-/// The files a model reads besides its own bytes, as paths relative to the model.
 pub fn external_files(bytes: &[u8]) -> Result<Vec<String>> {
-    let (document, _) = parse_document(bytes)?;
-    let buffers = document.buffers().filter_map(|buffer| match buffer.source() {
-        gltf::buffer::Source::Uri(uri) => Some(uri),
-        gltf::buffer::Source::Bin => None,
-    });
-    let images = document.images().filter_map(|image| match image.source() {
-        gltf::image::Source::Uri { uri, .. } => Some(uri),
-        gltf::image::Source::View { .. } => None,
-    });
+    let (root, _) = parse_root(bytes)?;
+    let buffers = list(&root, "buffers").iter().filter(|buffer| !is_fallback_buffer(buffer));
+    let uris = buffers.chain(list(&root, "images")).filter_map(|holder| holder.get("uri")?.as_str());
     let mut files: Vec<String> =
-        buffers.chain(images).filter(|uri| !uri.starts_with("data:")).map(relative_name).collect::<Result<_>>()?;
+        uris.filter(|uri| !uri.starts_with("data:")).map(relative_name).collect::<Result<_>>()?;
     files.sort();
     files.dedup();
     Ok(files)
 }
 
-/// The path of the file `name` that a model in `folder` names; it must stay inside `folder` or `root`.
 pub fn resolve_beside(folder: &Path, root: &Path, name: &str) -> Result<PathBuf> {
     let outside = || Error::new(format!("a model names the file \"{name}\", which is outside its folder and the app"));
     let relative = Path::new(name);
@@ -156,24 +160,27 @@ fn read_beside(folder: &Path, root: &Path, name: &str) -> Result<Vec<u8>> {
     std::fs::read(&path).map_err(|error| Error::new(format!("reading model file {}: {error}", path.display())))
 }
 
-fn parse_document(bytes: &[u8]) -> Result<(gltf::Document, Option<Vec<u8>>)> {
-    let unreadable = |error: String| Error::new(format!("a model is not a readable glTF file: {error}"));
+fn unreadable(error: impl std::fmt::Display) -> Error {
+    Error::new(format!("a model is not a readable glTF file: {error}"))
+}
+
+fn typed_document(root: Value) -> Result<gltf::Document> {
+    let root = serde_json::from_value(root).map_err(unreadable)?;
+    gltf::Document::from_json(root).map_err(unreadable)
+}
+
+fn parse_root(bytes: &[u8]) -> Result<(Value, Option<Vec<u8>>)> {
     let (json, blob) = if bytes.starts_with(b"glTF") {
-        let glb = gltf::Glb::from_slice(bytes).map_err(|error| unreadable(error.to_string()))?;
+        let glb = gltf::Glb::from_slice(bytes).map_err(unreadable)?;
         (glb.json, glb.bin.map(Cow::into_owned))
     } else {
         (Cow::Borrowed(bytes), None)
     };
-    let mut root: serde_json::Value = serde_json::from_slice(&json).map_err(|error| unreadable(error.to_string()))?;
+    let mut root: Value = serde_json::from_slice(&json).map_err(unreadable)?;
     // why: the gltf crate refuses required extensions that it has no typed support for, so they are checked here
-    if let Some(serde_json::Value::Array(required)) =
-        root.as_object_mut().and_then(|root| root.remove("extensionsRequired"))
-    {
-        let unsupported: Vec<&str> = required
-            .iter()
-            .filter_map(serde_json::Value::as_str)
-            .filter(|name| !SUPPORTED_EXTENSIONS.contains(name))
-            .collect();
+    if let Some(Value::Array(required)) = root.as_object_mut().and_then(|root| root.remove("extensionsRequired")) {
+        let unsupported: Vec<&str> =
+            required.iter().filter_map(Value::as_str).filter(|name| !SUPPORTED_EXTENSIONS.contains(name)).collect();
         if !unsupported.is_empty() {
             return Err(Error::new(format!(
                 "a model requires glTF extensions that are not supported: {}",
@@ -181,30 +188,41 @@ fn parse_document(bytes: &[u8]) -> Result<(gltf::Document, Option<Vec<u8>>)> {
             )));
         }
     }
-    for texture in root.get_mut("textures").and_then(serde_json::Value::as_array_mut).into_iter().flatten() {
-        if let Some(source) = texture.pointer("/extensions/EXT_texture_webp/source").cloned() {
+    for texture in root.get_mut("textures").and_then(Value::as_array_mut).into_iter().flatten() {
+        let source = TEXTURE_SOURCES
+            .iter()
+            .find_map(|name| texture.get("extensions")?.get(name)?.get("source").cloned())
+            .or_else(|| texture.get("source").cloned());
+        if let Some(source) = source {
             texture["source"] = source;
         }
     }
-    let root = serde_json::from_value(root).map_err(|error| unreadable(error.to_string()))?;
-    let document = gltf::Document::from_json(root).map_err(|error| unreadable(error.to_string()))?;
-    Ok((document, blob))
+    for image in root.get_mut("images").and_then(Value::as_array_mut).into_iter().flatten() {
+        // why: the gltf crate panics on an embedded image without the mimeType that glTF requires
+        if image.get("bufferView").is_some() && image.get("mimeType").is_none() {
+            image["mimeType"] = Value::from("image/png");
+        }
+    }
+    Ok((root, blob))
 }
 
-fn read_buffers(document: &gltf::Document, mut blob: Option<Vec<u8>>, read: &mut ReadFile<'_>) -> Result<Vec<Vec<u8>>> {
-    document
-        .buffers()
+fn read_buffers(root: &Value, mut blob: Option<Vec<u8>>, read: &mut ReadFile<'_>) -> Result<Vec<Vec<u8>>> {
+    list(root, "buffers")
+        .iter()
         .map(|buffer| {
-            let bytes = match buffer.source() {
-                gltf::buffer::Source::Uri(uri) => read_uri(uri, read),
-                gltf::buffer::Source::Bin => blob.take().ok_or_else(|| Error::new("the file has no binary chunk")),
+            if is_fallback_buffer(buffer) {
+                return Ok(Vec::new());
+            }
+            let bytes = match buffer.get("uri").and_then(Value::as_str) {
+                Some(uri) => read_uri(uri, read),
+                None => blob.take().ok_or_else(|| Error::new("the file has no binary chunk")),
             }
             .map_err(|error| Error::new(format!("a model buffer could not be read: {}", error.message())))?;
-            if bytes.len() < buffer.length() {
+            let needed = buffer.get("byteLength").and_then(Value::as_u64).unwrap_or(0);
+            if (bytes.len() as u64) < needed {
                 return Err(Error::new(format!(
-                    "a model buffer could not be read: it has {} bytes where {} are needed",
-                    bytes.len(),
-                    buffer.length()
+                    "a model buffer could not be read: it has {} bytes where {needed} are needed",
+                    bytes.len()
                 )));
             }
             Ok(bytes)
@@ -212,415 +230,16 @@ fn read_buffers(document: &gltf::Document, mut blob: Option<Vec<u8>>, read: &mut
         .collect()
 }
 
-fn scene_roots(document: &gltf::Document) -> Vec<gltf::Node<'_>> {
+fn scene_roots<'a>(document: &'a gltf::Document, parent: &[Option<usize>]) -> Vec<gltf::Node<'a>> {
     match document.default_scene().or_else(|| document.scenes().next()) {
         Some(scene) => scene.nodes().collect(),
-        None => document.nodes().collect(),
+        None => document.nodes().filter(|node| parent[node.index()].is_none()).collect(),
     }
-}
-
-/// A parsed glTF model that can be posed at any time of any of its clips.
-pub struct ModelAsset {
-    nodes: Vec<AssetNode>,
-    order: Vec<usize>,
-    parts: Vec<AssetPart>,
-    skins: Vec<Skeleton>,
-    clips: Vec<AnimationClip>,
-    warnings: Vec<String>,
-}
-
-/// Names a clip of a [`ModelAsset`] by its glTF `name` or by its index.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ClipSelector<'a> {
-    Name(&'a str),
-    Index(usize),
-}
-
-struct AnimationClip {
-    name: Option<String>,
-    motion: Result<Motion>,
-}
-
-struct Motion {
-    duration: f32,
-    channels: Vec<Channel>,
-}
-
-struct AssetNode {
-    name: Option<Arc<str>>,
-    mesh: Option<Arc<str>>,
-    parent: Option<usize>,
-    rest: Pose,
-    matrix: Mat4,
-    decomposed: bool,
-}
-
-struct Pose {
-    trs: Trs,
-    weights: Vec<f32>,
-}
-
-#[derive(Clone, Copy)]
-struct Trs {
-    translation: Vec3,
-    rotation: Quat,
-    scale: Vec3,
-}
-
-impl Trs {
-    fn matrix(self) -> Mat4 {
-        Mat4::from_scale_rotation_translation(self.scale, self.rotation, self.translation)
-    }
-}
-
-struct AssetPart {
-    mesh: Arc<Mesh>,
-    material: Material,
-    names: PartNames,
-    node: usize,
-    skin: Option<SkinWeights>,
-    morph: Option<MorphTargets>,
-}
-
-struct SkinWeights {
-    skeleton: usize,
-    joints: Vec<[u16; 4]>,
-    weights: Vec<Vec4>,
-}
-
-struct Skeleton {
-    joints: Vec<usize>,
-    inverse_bind: Vec<Mat4>,
 }
 
 const MAX_MORPH_TARGETS: usize = 64;
+
 const MAX_MORPH_BYTES: usize = 64 << 20;
-
-/// Position and normal deltas indexed like the primitive's vertices, one target after another; a flat-shaded
-/// primitive has no normal deltas and recomputes its face normals after displacing.
-struct MorphTargets {
-    positions: Vec<Vec3>,
-    normals: Vec<Vec3>,
-    flat: bool,
-}
-
-enum Property {
-    Translation,
-    Rotation,
-    Scale,
-}
-
-struct Channel {
-    node: usize,
-    times: Vec<f32>,
-    keys: Keys,
-}
-
-enum Keys {
-    Translation {
-        step: bool,
-        values: Vec<Vec3>,
-    },
-    Rotation {
-        step: bool,
-        values: Vec<Quat>,
-    },
-    Scale {
-        step: bool,
-        values: Vec<Vec3>,
-    },
-    /// Per key: the in-tangent, the value and the out-tangent; a translation or scale leaves `w` at 0.
-    Spline {
-        property: Property,
-        values: Vec<Vec4>,
-    },
-    Weights {
-        step: bool,
-        values: Vec<Vec<f32>>,
-    },
-    WeightSpline {
-        values: Vec<[Vec<f32>; 3]>,
-    },
-}
-
-impl ModelAsset {
-    /// The parts at `time_seconds` of `clip` (`None` is the rest pose). A looping clip wraps its time into
-    /// `[0, duration)`; a clamped one holds its first and last keyframes.
-    pub fn evaluate(
-        &self,
-        selector: Option<ClipSelector<'_>>,
-        time_seconds: f32,
-        looping: bool,
-    ) -> Result<Vec<ModelPart>> {
-        self.pose(selector, time_seconds, looping, &[])
-    }
-
-    /// [`ModelAsset::evaluate`] with extra transforms, each in the local space of the node it names, so the node's
-    /// children and any skin bound to them follow. A key is a node name, else a mesh name, else a part index.
-    pub fn pose(
-        &self,
-        selector: Option<ClipSelector<'_>>,
-        time_seconds: f32,
-        looping: bool,
-        node_overrides: &[(String, Mat4)],
-    ) -> Result<Vec<ModelPart>> {
-        if !time_seconds.is_finite() {
-            return Err(Error::new(format!("a model animation time must be finite, not {time_seconds}")));
-        }
-        let mut local: Vec<Mat4> = self.nodes.iter().map(|node| node.matrix).collect();
-        let mut node_weights: Vec<Option<Vec<f32>>> = vec![None; self.nodes.len()];
-        if let Some(selector) = selector {
-            let motion = self.motion(selector)?;
-            let time = if looping && motion.duration > 0.0 {
-                time_seconds.rem_euclid(motion.duration)
-            } else {
-                time_seconds.clamp(0.0, motion.duration)
-            };
-            let mut trs: Vec<Option<Trs>> =
-                self.nodes.iter().map(|node| node.decomposed.then_some(node.rest.trs)).collect();
-            for channel in &motion.channels {
-                let rest = &self.nodes[channel.node].rest;
-                channel.sample(
-                    time,
-                    trs[channel.node].get_or_insert(rest.trs),
-                    &mut node_weights[channel.node],
-                    &rest.weights,
-                );
-            }
-            for (matrix, trs) in local.iter_mut().zip(trs) {
-                if let Some(trs) = trs {
-                    *matrix = trs.matrix();
-                }
-            }
-        }
-        for (key, transform) in node_overrides {
-            for node in self.named_nodes(key)? {
-                local[node] *= *transform;
-            }
-        }
-        let mut world = vec![Mat4::ZERO; self.nodes.len()];
-        for &node in &self.order {
-            world[node] = self.nodes[node].parent.map_or(Mat4::IDENTITY, |parent| world[parent]) * local[node];
-        }
-        let mut parts = Vec::with_capacity(self.parts.len());
-        for part in &self.parts {
-            let matrix = world[part.node];
-            let weights = node_weights[part.node].as_deref().unwrap_or(&self.nodes[part.node].rest.weights);
-            let morphed = match &part.morph {
-                Some(morph) if active(weights) => Some(morph.apply(&part.mesh, weights)),
-                _ => None,
-            };
-            let mesh = match (&part.skin, morphed) {
-                (None, Some(morphed)) => Arc::new(morphed),
-                (None, None) => part.mesh.clone(),
-                (Some(skin), Some(mut morphed)) => {
-                    skin_mesh_into(&mut morphed, skin, &self.skins[skin.skeleton], &world, matrix);
-                    Arc::new(morphed)
-                }
-                (Some(skin), None) => Arc::new(skin_mesh(&part.mesh, skin, &self.skins[skin.skeleton], &world, matrix)),
-            };
-            parts.push(ModelPart { mesh, material: part.material.clone(), matrix, names: part.names.clone() });
-        }
-        Ok(parts)
-    }
-
-    /// What the file asks for that the renderers do not draw, one line per material.
-    pub fn warnings(&self) -> &[String] {
-        &self.warnings
-    }
-
-    fn named_nodes(&self, key: &str) -> Result<Vec<usize>> {
-        let names: [fn(&AssetNode) -> Option<&str>; 2] = [|node| node.name.as_deref(), |node| node.mesh.as_deref()];
-        for name in names {
-            let found: Vec<usize> =
-                (0..self.nodes.len()).filter(|&node| name(&self.nodes[node]) == Some(key)).collect();
-            if !found.is_empty() {
-                return Ok(found);
-            }
-        }
-        if let Some(part) = key.parse::<usize>().ok().and_then(|index| self.parts.get(index)) {
-            return Ok(vec![part.node]);
-        }
-        let nodes = self.nodes.iter().filter_map(|node| node.name.as_deref());
-        let meshes = self.nodes.iter().filter_map(|node| node.mesh.as_deref());
-        Err(unknown_name(
-            &format!("model nodeOverrides: the model has no node \"{key}\""),
-            &[("nodes", nodes.collect()), ("meshes", meshes.collect())],
-            self.parts.len(),
-        ))
-    }
-
-    fn motion(&self, selector: ClipSelector<'_>) -> Result<&Motion> {
-        let clip = match selector {
-            ClipSelector::Name(name) => {
-                self.clips.iter().find(|clip| clip.name.as_deref() == Some(name)).ok_or_else(|| {
-                    let mut message = format!("a model has no animation named \"{name}\"");
-                    if !self.clips.is_empty() {
-                        let names: Vec<String> = self
-                            .clips
-                            .iter()
-                            .enumerate()
-                            .map(|(index, clip)| clip.name.clone().unwrap_or_else(|| format!("#{index}")))
-                            .collect();
-                        message.push_str(&format!("; its animations are {}", names.join(", ")));
-                    }
-                    Error::new(message)
-                })
-            }
-            ClipSelector::Index(index) => self.clips.get(index).ok_or_else(|| {
-                Error::new(format!("a model has {} animations, not one at index {index}", self.clips.len()))
-            }),
-        }?;
-        clip.motion.as_ref().map_err(Clone::clone)
-    }
-}
-
-const LISTED_NAMES: usize = 40;
-
-/// An error that lists the names an override may use, up to [`LISTED_NAMES`] of each kind.
-pub(crate) fn unknown_name(message: &str, kinds: &[(&str, Vec<&str>)], parts: usize) -> Error {
-    let mut lists: Vec<String> = Vec::new();
-    for (kind, names) in kinds {
-        let mut unique: Vec<&str> = Vec::new();
-        for name in names {
-            if !unique.contains(name) {
-                unique.push(name);
-            }
-        }
-        if unique.is_empty() {
-            continue;
-        }
-        let quoted: Vec<String> = unique.iter().take(LISTED_NAMES).map(|name| format!("\"{name}\"")).collect();
-        let more = unique.len().saturating_sub(LISTED_NAMES);
-        let more = if more > 0 { format!(" and {more} more") } else { String::new() };
-        lists.push(format!("{kind} {}{more}", quoted.join(", ")));
-    }
-    lists.push(format!("part indexes 0 to {}", parts.saturating_sub(1)));
-    Error::new(format!("{message}; it has {}", lists.join("; ")))
-}
-
-impl Channel {
-    fn sample(&self, time: f32, trs: &mut Trs, weights: &mut Option<Vec<f32>>, rest_weights: &[f32]) {
-        let next = self.times.partition_point(|&key| key <= time);
-        let (left, right, t) = match next {
-            0 => (0, 0, 0.0),
-            index if index >= self.times.len() => (self.times.len() - 1, self.times.len() - 1, 0.0),
-            index => {
-                let (left, right) = (index - 1, index);
-                (left, right, (time - self.times[left]) / (self.times[right] - self.times[left]))
-            }
-        };
-        match &self.keys {
-            Keys::Translation { step, values } => {
-                trs.translation = blend(*step, values[left], values[right], t);
-            }
-            Keys::Rotation { step, values } => {
-                trs.rotation = if *step { values[left] } else { values[left].slerp(values[right], t) };
-            }
-            Keys::Scale { step, values } => {
-                trs.scale = blend(*step, values[left], values[right], t);
-            }
-            Keys::Spline { property, values } => {
-                let span = self.times[right] - self.times[left];
-                let [h00, h10, h01, h11] = hermite(t);
-                let value = h00 * values[3 * left + 1]
-                    + h10 * (span * values[3 * left + 2])
-                    + h01 * values[3 * right + 1]
-                    + h11 * (span * values[3 * right]);
-                match property {
-                    Property::Translation => trs.translation = value.truncate(),
-                    Property::Rotation => {
-                        trs.rotation = value.try_normalize().map_or(Quat::IDENTITY, Quat::from_vec4);
-                    }
-                    Property::Scale => trs.scale = value.truncate(),
-                }
-            }
-            Keys::Weights { step, values } => {
-                let weights = weights.get_or_insert_with(|| rest_weights.to_vec());
-                for (weight, (from, to)) in weights.iter_mut().zip(values[left].iter().zip(&values[right])) {
-                    *weight = if *step { *from } else { from + (to - from) * t };
-                }
-            }
-            Keys::WeightSpline { values } => {
-                let weights = weights.get_or_insert_with(|| rest_weights.to_vec());
-                let [_, from, out_from] = &values[left];
-                let [in_to, to, _] = &values[right];
-                let span = self.times[right] - self.times[left];
-                let [h00, h10, h01, h11] = hermite(t);
-                for (index, weight) in weights.iter_mut().enumerate() {
-                    *weight = h00 * from[index]
-                        + h10 * (span * out_from[index])
-                        + h01 * to[index]
-                        + h11 * (span * in_to[index]);
-                }
-            }
-        }
-    }
-}
-
-fn blend(step: bool, from: Vec3, to: Vec3, t: f32) -> Vec3 {
-    if step { from } else { from.lerp(to, t) }
-}
-
-fn hermite(t: f32) -> [f32; 4] {
-    let t2 = t * t;
-    let t3 = t2 * t;
-    [2.0 * t3 - 3.0 * t2 + 1.0, t3 - 2.0 * t2 + t, -2.0 * t3 + 3.0 * t2, t3 - t2]
-}
-
-fn skin_joint_matrices(skeleton: &Skeleton, world: &[Mat4], mesh_world: Mat4) -> Vec<Mat4> {
-    let inverse_mesh = mesh_world.inverse();
-    skeleton
-        .joints
-        .iter()
-        .zip(&skeleton.inverse_bind)
-        .map(|(&joint, bind)| inverse_mesh * world[joint] * bind)
-        .collect()
-}
-
-fn skin_matrix(joints: &[Mat4], indices: [u16; 4], weights: Vec4) -> Mat4 {
-    let mut matrix = Mat4::ZERO;
-    if weights.x != 0.0 {
-        matrix += joints[indices[0] as usize] * weights.x;
-    }
-    if weights.y != 0.0 {
-        matrix += joints[indices[1] as usize] * weights.y;
-    }
-    if weights.z != 0.0 {
-        matrix += joints[indices[2] as usize] * weights.z;
-    }
-    if weights.w != 0.0 {
-        matrix += joints[indices[3] as usize] * weights.w;
-    }
-    matrix
-}
-
-fn skin_mesh_into(mesh: &mut Mesh, skin: &SkinWeights, skeleton: &Skeleton, world: &[Mat4], mesh_world: Mat4) {
-    let joints = skin_joint_matrices(skeleton, world, mesh_world);
-    for (vertex, (position, normal)) in mesh.positions.iter_mut().zip(&mut mesh.normals).enumerate() {
-        let matrix = skin_matrix(&joints, skin.joints[vertex], skin.weights[vertex]);
-        *position = matrix.transform_point3(*position);
-        *normal = (Mat3::from_mat4(matrix) * *normal).normalize_or(Vec3::Y);
-    }
-}
-
-fn skin_mesh(source: &Mesh, skin: &SkinWeights, skeleton: &Skeleton, world: &[Mat4], mesh_world: Mat4) -> Mesh {
-    let joints = skin_joint_matrices(skeleton, world, mesh_world);
-    let mut skinned = Mesh {
-        positions: Vec::with_capacity(source.positions.len()),
-        normals: Vec::with_capacity(source.normals.len()),
-        uvs: source.uvs.clone(),
-        uvs1: source.uvs1.clone(),
-        colors: source.colors.clone(),
-        indices: source.indices.clone(),
-    };
-    for (vertex, (&position, &normal)) in source.positions.iter().zip(&source.normals).enumerate() {
-        let matrix = skin_matrix(&joints, skin.joints[vertex], skin.weights[vertex]);
-        skinned.positions.push(matrix.transform_point3(position));
-        skinned.normals.push((Mat3::from_mat4(matrix) * normal).normalize_or(Vec3::Y));
-    }
-    skinned
-}
 
 fn rest_trs(node: &gltf::Node) -> Trs {
     let (translation, rotation, scale) = node.transform().decomposed();
@@ -631,28 +250,14 @@ fn rest_trs(node: &gltf::Node) -> Trs {
     }
 }
 
-fn hierarchy_order(parent: &[Option<usize>]) -> Result<Vec<usize>> {
-    let mut children: Vec<Vec<usize>> = vec![Vec::new(); parent.len()];
-    for (node, parent) in parent.iter().enumerate() {
-        if let Some(parent) = parent {
-            children[*parent].push(node);
-        }
-    }
-    let mut order = Vec::with_capacity(parent.len());
-    let mut stack: Vec<usize> = (0..parent.len()).rev().filter(|&node| parent[node].is_none()).collect();
-    while let Some(node) = stack.pop() {
-        order.push(node);
-        stack.extend(children[node].iter().rev());
-    }
-    if order.len() != parent.len() {
-        return Err(Error::new("a model's node hierarchy has a cycle"));
-    }
-    Ok(order)
-}
-
 fn skeleton(skin: gltf::Skin, buffers: &[Vec<u8>]) -> Result<Skeleton> {
     let joints: Vec<usize> = skin.joints().map(|joint| joint.index()).collect();
     let get_buffer_data = |buffer: gltf::Buffer| buffers.get(buffer.index()).map(Vec::as_slice);
+    if let Some(accessor) = skin.inverse_bind_matrices()
+        && (accessor.data_type() != DataType::F32 || accessor.dimensions() != Dimensions::Mat4)
+    {
+        return Err(Error::new("a model skin has inverse bind matrices that are not MAT4 float"));
+    }
     let inverse_bind: Vec<Mat4> = match skin.reader(get_buffer_data).read_inverse_bind_matrices() {
         Some(matrices) => matrices.map(|matrix| Mat4::from_cols_array_2d(&matrix)).collect(),
         None => vec![Mat4::IDENTITY; joints.len()],
@@ -791,12 +396,18 @@ fn values<const N: usize>(
         .ok_or_else(|| Error::new(format!("a model animation {label} has a sampler without values")))
 }
 
-/// Reads float or quantized components as floats; `None` when the accessor is not `N` wide or leaves its buffer.
 fn vectors<const N: usize>(accessor: &gltf::Accessor, buffers: &[Vec<u8>]) -> Option<Vec<[f32; N]>> {
+    scaled_vectors(accessor, buffers, accessor.normalized())
+}
+
+fn scaled_vectors<const N: usize>(
+    accessor: &gltf::Accessor,
+    buffers: &[Vec<u8>],
+    normalized: bool,
+) -> Option<Vec<[f32; N]>> {
     if accessor.count() == 0 || accessor.dimensions().multiplicity() != N {
         return None;
     }
-    let normalized = accessor.normalized();
     let scaled = |value: f32, max: f32| if normalized { (value / max).max(-1.0) } else { value };
     let flat = match accessor.data_type() {
         DataType::I8 => components(accessor, buffers, |value: i8| scaled(f32::from(value), 127.0)),
@@ -809,11 +420,47 @@ fn vectors<const N: usize>(accessor: &gltf::Accessor, buffers: &[Vec<u8>]) -> Op
     Some(flat.as_chunks::<N>().0.to_vec())
 }
 
-fn components<T: gltf::accessor::Item + Copy>(
+fn integers(accessor: &gltf::Accessor, buffers: &[Vec<u8>]) -> Option<Vec<u32>> {
+    match accessor.data_type() {
+        DataType::U8 => components(accessor, buffers, |value: u8| u32::from(value)),
+        DataType::U16 => components(accessor, buffers, |value: u16| u32::from(value)),
+        DataType::U32 => components(accessor, buffers, |value: u32| value),
+        DataType::I8 | DataType::I16 | DataType::F32 => None,
+    }
+}
+
+fn triangle_indices(primitive: &gltf::Primitive, buffers: &[Vec<u8>], vertices: usize) -> Result<Vec<u32>> {
+    let corners = match primitive.indices() {
+        Some(accessor) if accessor.dimensions() == Dimensions::Scalar => integers(&accessor, buffers)
+            .ok_or_else(|| Error::new("a model primitive has indices that are not whole numbers"))?,
+        Some(_) => return Err(Error::new("a model primitive has indices that are not whole numbers")),
+        None => (0..vertices as u32).collect(),
+    };
+    if let Some(index) = corners.iter().find(|&&index| index as usize >= vertices) {
+        return Err(Error::new(format!("a model primitive has an index {index} past its {vertices} vertices")));
+    }
+    let indices = match primitive.mode() {
+        gltf::mesh::Mode::TriangleStrip => corners
+            .windows(3)
+            .enumerate()
+            .flat_map(|(index, tri)| if index % 2 == 0 { [tri[0], tri[1], tri[2]] } else { [tri[0], tri[2], tri[1]] })
+            .collect(),
+        gltf::mesh::Mode::TriangleFan => {
+            corners.windows(2).skip(1).flat_map(|edge| [edge[0], edge[1], corners[0]]).collect()
+        }
+        _ => corners,
+    };
+    if !indices.len().is_multiple_of(3) {
+        return Err(Error::new("a model primitive has an index count that is not a multiple of three"));
+    }
+    Ok(indices)
+}
+
+fn components<T: gltf::accessor::Item + Copy, U>(
     accessor: &gltf::Accessor,
     buffers: &[Vec<u8>],
-    convert: impl Fn(T) -> f32,
-) -> Option<Vec<f32>> {
+    convert: impl Fn(T) -> U,
+) -> Option<Vec<U>> {
     use gltf::accessor::Iter;
     let get = |buffer: gltf::Buffer| buffers.get(buffer.index()).map(Vec::as_slice);
     let accessor = accessor.clone();
@@ -826,105 +473,7 @@ fn components<T: gltf::accessor::Item + Copy>(
     })
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct UvTransform {
-    offset: Vec2,
-    scale: Vec2,
-    rotation: f32,
-}
-
-impl UvTransform {
-    const IDENTITY: Self = Self { offset: Vec2::ZERO, scale: Vec2::ONE, rotation: 0.0 };
-
-    fn key(self) -> [u32; 5] {
-        let bits = |value: f32| if value == 0.0 { 0.0f32.to_bits() } else { value.to_bits() };
-        [bits(self.scale.x), bits(self.scale.y), bits(self.offset.x), bits(self.offset.y), bits(self.rotation)]
-    }
-}
-
-struct MapRef<'a> {
-    texture: gltf::Texture<'a>,
-    transform: UvTransform,
-    set: u32,
-}
-
-type SamplerKey = (usize, bool, u8, u8, u8, u8, [u32; 5]);
-
-struct TextureCache<'a, 'r> {
-    buffers: &'a [Vec<u8>],
-    read: &'a mut ReadFile<'r>,
-    decoded: HashMap<(usize, bool), Texture>,
-    sampled: HashMap<SamplerKey, Arc<Texture>>,
-    warnings: Vec<String>,
-}
-
-impl TextureCache<'_, '_> {
-    fn load_texture(&mut self, map: MapRef<'_>, linear: bool, uv_set: u8) -> Result<Arc<Texture>> {
-        let MapRef { texture, transform, .. } = map;
-        let image = texture.source();
-        let sampler = texture.sampler();
-        let wrap_u = map_wrap(sampler.wrap_s());
-        let wrap_v = map_wrap(sampler.wrap_t());
-        let filter = match sampler.mag_filter() {
-            Some(gltf::texture::MagFilter::Nearest) => TextureFilter::Nearest,
-            _ => TextureFilter::Linear,
-        };
-        let key: SamplerKey =
-            (image.index(), linear, wrap_u as u8, wrap_v as u8, filter as u8, uv_set, transform.key());
-        if let Some(hit) = self.sampled.get(&key) {
-            return Ok(hit.clone());
-        }
-        let decode_key = (image.index(), linear);
-        let base_texture = if let Some(decoded) = self.decoded.get(&decode_key) {
-            decoded.clone()
-        } else {
-            let bytes = read_image_bytes(&image, self.buffers, self.read)?;
-            let decoded = if linear { Texture::from_encoded_linear(&bytes)? } else { Texture::from_encoded(&bytes)? };
-            self.decoded.insert(decode_key, decoded.clone());
-            decoded
-        };
-        let mut entry = base_texture.with_sampler(wrap_u, wrap_v, filter);
-        entry.repeat = transform.scale;
-        entry.offset = transform.offset;
-        entry.rotation = transform.rotation;
-        entry.uv_set = uv_set;
-        let entry = Arc::new(entry);
-        self.sampled.insert(key, entry.clone());
-        Ok(entry)
-    }
-}
-
-fn map_wrap(mode: gltf::texture::WrappingMode) -> TextureWrap {
-    match mode {
-        gltf::texture::WrappingMode::ClampToEdge => TextureWrap::ClampToEdge,
-        gltf::texture::WrappingMode::MirroredRepeat => TextureWrap::MirroredRepeat,
-        gltf::texture::WrappingMode::Repeat => TextureWrap::Repeat,
-    }
-}
-
-fn read_image_bytes<'a>(
-    image: &gltf::Image<'_>,
-    buffers: &'a [Vec<u8>],
-    read: &mut ReadFile<'_>,
-) -> Result<Cow<'a, [u8]>> {
-    match image.source() {
-        gltf::image::Source::View { view, .. } => {
-            let buffer = buffers
-                .get(view.buffer().index())
-                .ok_or_else(|| Error::new(format!("a model image buffer {} is missing", view.buffer().index())))?;
-            let start = view.offset();
-            let end =
-                start.checked_add(view.length()).ok_or_else(|| Error::new("a model image buffer view overflows"))?;
-            buffer
-                .get(start..end)
-                .map(Cow::Borrowed)
-                .ok_or_else(|| Error::new("a model image buffer view extends past its buffer"))
-        }
-        gltf::image::Source::Uri { uri, .. } => read_uri(uri, read).map(Cow::Owned),
-    }
-}
-
-fn read_uri(uri: &str, read: &mut ReadFile<'_>) -> Result<Vec<u8>> {
+pub(crate) fn read_uri(uri: &str, read: &mut ReadFile<'_>) -> Result<Vec<u8>> {
     if uri.starts_with("data:") { decode_data_uri(uri) } else { read(&relative_name(uri)?) }
 }
 
@@ -991,20 +540,46 @@ fn collect_parts(
     cache: &mut TextureCache<'_, '_>,
     parts: &mut Vec<AssetPart>,
 ) -> Result<()> {
+    let document = cache.document;
     if let Some(mesh) = node.mesh() {
         for primitive in mesh.primitives() {
-            let (mesh, material, morph) = load_primitive(&primitive, buffers, cache)?;
+            if !draws_triangles(&primitive) {
+                cache.warn(format!("mesh {:?} has points or lines, which are not drawn", mesh.name().unwrap_or("")));
+                continue;
+            }
+            let AssetNode { name, mesh: mesh_name, .. } = &nodes[node.index()];
+            let mut meshes: Vec<(UvSets, Arc<Mesh>)> = Vec::new();
+            let mut morph = None;
+            let mut look = |source: &gltf::Material<'_>| -> Result<Look> {
+                let (material, uv_sets) = read_material(source, cache)?;
+                let shared = meshes.iter().find(|(sets, _)| *sets == uv_sets).map(|(_, mesh)| mesh.clone());
+                let mesh = match shared {
+                    Some(mesh) => mesh,
+                    None => {
+                        let (mesh, targets) = primitive_mesh(&primitive, buffers, uv_sets)?;
+                        let mesh = Arc::new(mesh);
+                        meshes.push((uv_sets, mesh.clone()));
+                        morph = targets;
+                        mesh
+                    }
+                };
+                let names =
+                    PartNames { material: source.name().map(Arc::from), node: name.clone(), mesh: mesh_name.clone() };
+                Ok(Look { mesh, material, names })
+            };
+            let default = look(&primitive.material())?;
+            let mut variants = Vec::new();
+            for (names, material) in variant_mappings(&primitive)? {
+                let source = document.materials().nth(material).ok_or_else(|| {
+                    Error::new(format!("a model variant names material {material}, which is missing"))
+                })?;
+                variants.push((names, look(&source)?));
+            }
             let skin = match node.skin() {
-                Some(skin) => skin_weights(&primitive, skin.index(), buffers, mesh.positions.len())?,
+                Some(skin) => skin_weights(&primitive, skin.index(), buffers, default.mesh.positions.len())?,
                 None => None,
             };
-            let AssetNode { name, mesh: mesh_name, .. } = &nodes[node.index()];
-            let names = PartNames {
-                material: primitive.material().name().map(Arc::from),
-                node: name.clone(),
-                mesh: mesh_name.clone(),
-            };
-            parts.push(AssetPart { mesh, material, names, node: node.index(), skin, morph });
+            parts.push(AssetPart { look: default, variants, node: node.index(), skin, morph });
         }
     }
     for child in node.children() {
@@ -1013,17 +588,116 @@ fn collect_parts(
     Ok(())
 }
 
-fn load_primitive(
-    primitive: &gltf::Primitive,
-    buffers: &[Vec<u8>],
-    cache: &mut TextureCache<'_, '_>,
-) -> Result<(Arc<Mesh>, Material, Option<MorphTargets>)> {
-    if primitive.mode() != gltf::mesh::Mode::Triangles {
-        return Err(Error::new("a model uses a primitive that is not a triangle list"));
+fn draws_triangles(primitive: &gltf::Primitive) -> bool {
+    use gltf::mesh::Mode;
+    matches!(primitive.mode(), Mode::Triangles | Mode::TriangleStrip | Mode::TriangleFan)
+}
+
+fn variant_names(document: &gltf::Document) -> Vec<String> {
+    let variants = document.extension_value("KHR_materials_variants").and_then(|ext| ext.get("variants")?.as_array());
+    let name = |variant: &Value| variant.get("name").and_then(Value::as_str).unwrap_or("").to_owned();
+    variants.into_iter().flatten().map(name).collect()
+}
+
+fn variant_mappings(primitive: &gltf::Primitive<'_>) -> Result<Vec<(Vec<usize>, usize)>> {
+    let mappings = primitive.extension_value("KHR_materials_variants").and_then(|ext| ext.get("mappings")?.as_array());
+    let index = |value: &Value| {
+        let index = value.as_u64().and_then(|index| usize::try_from(index).ok());
+        index.ok_or_else(|| Error::new("a model primitive has a KHR_materials_variants mapping without indexes"))
+    };
+    mappings
+        .into_iter()
+        .flatten()
+        .map(|mapping| {
+            let variants = mapping.get("variants").and_then(Value::as_array).into_iter().flatten();
+            Ok((variants.map(index).collect::<Result<_>>()?, index(mapping.get("material").unwrap_or(&Value::Null))?))
+        })
+        .collect()
+}
+
+fn collect_views(
+    node: &gltf::Node,
+    document: &gltf::Document,
+    lights: &mut Vec<AssetLight>,
+    cameras: &mut Vec<AssetCamera>,
+) -> Result<()> {
+    if let Some(reference) = node.extension_value("KHR_lights_punctual") {
+        let index = reference.get("light").and_then(Value::as_u64).unwrap_or(u64::MAX);
+        let (name, light) = punctual_light(document, index)?;
+        lights.push(AssetLight { name: name.or_else(|| node.name().map(str::to_owned)), node: node.index(), light });
     }
-    let (material, uv_sets) = primitive_material(primitive, cache)?;
-    let (mesh, morph) = primitive_mesh(primitive, buffers, uv_sets)?;
-    Ok((Arc::new(mesh), material, morph))
+    if let Some(camera) = node.camera() {
+        let name = node.name().or(camera.name()).map(str::to_owned);
+        cameras.push(AssetCamera { name, node: node.index(), lens: lens(&camera)? });
+    }
+    for child in node.children() {
+        collect_views(&child, document, lights, cameras)?;
+    }
+    Ok(())
+}
+
+fn punctual_light(document: &gltf::Document, index: u64) -> Result<(Option<String>, Light)> {
+    let what = format!("a model light {index}");
+    let source = document
+        .extension_value("KHR_lights_punctual")
+        .and_then(|ext| ext.get("lights")?.get(usize::try_from(index).ok()?))
+        .ok_or_else(|| Error::new(format!("{what} is not in the file")))?;
+    let number = |holder: &Value, key: &str, default: f32| match holder.get(key) {
+        None => Ok(default),
+        Some(value) => match value.as_f64().map(|value| value as f32) {
+            Some(value) if value.is_finite() && value >= 0.0 => Ok(value),
+            _ => Err(Error::new(format!("{what}: {key} must be a number 0 or above, not {value}"))),
+        },
+    };
+    let mut light = Light { intensity: number(source, "intensity", 1.0)?, ..Light::default() };
+    light.kind = match source.get("type").and_then(Value::as_str) {
+        Some("directional") => LightKind::Directional,
+        Some("point") => LightKind::Point,
+        Some("spot") => {
+            let cone = source.get("spot").unwrap_or(&Value::Null);
+            let outer = number(cone, "outerConeAngle", std::f32::consts::FRAC_PI_4)?;
+            let inner = number(cone, "innerConeAngle", 0.0)?;
+            light.penumbra = Some(if outer > 0.0 { (1.0 - inner / outer).clamp(0.0, 1.0) } else { 0.0 });
+            LightKind::Spot { cone_degrees: outer.to_degrees().clamp(1.0, 89.0) }
+        }
+        kind => return Err(Error::new(format!("{what} has the unknown type {kind:?}"))),
+    };
+    if let Some(color) = source.get("color") {
+        let channels: Option<Vec<f32>> =
+            color.as_array().and_then(|list| list.iter().map(|item| Some(item.as_f64()? as f32)).collect());
+        light.color = match channels.as_deref() {
+            Some(&[r, g, b]) if [r, g, b].iter().all(|channel| channel.is_finite() && *channel >= 0.0) => {
+                Vec3::new(r, g, b)
+            }
+            _ => return Err(Error::new(format!("{what}: color must be 3 numbers 0 or above, not {color}"))),
+        };
+    }
+    let range = number(source, "range", 0.0)?;
+    light.distance = (range > 0.0 && light.kind != LightKind::Directional).then_some(range);
+    Ok((source.get("name").and_then(Value::as_str).map(str::to_owned), light))
+}
+
+const ENDLESS_FAR: f32 = 1000.0;
+
+fn lens(camera: &gltf::Camera<'_>) -> Result<Camera> {
+    let (lens, valid) = match camera.projection() {
+        gltf::camera::Projection::Perspective(view) => {
+            let far = view.zfar().unwrap_or_else(|| ENDLESS_FAR.max(view.znear() * ENDLESS_FAR));
+            let fov_y_degrees = view.yfov().to_degrees();
+            let lens = Camera { fov_y_degrees, near: view.znear(), far, ..Camera::default() };
+            (lens, fov_y_degrees > 0.0 && fov_y_degrees < 180.0 && view.znear() > 0.0)
+        }
+        gltf::camera::Projection::Orthographic(view) => {
+            let height = 2.0 * view.ymag().abs();
+            let near = view.znear().max(1e-3);
+            let lens = Camera { ortho_height: Some(height), near, far: view.zfar(), ..Camera::default() };
+            (lens, height > 0.0)
+        }
+    };
+    if !valid || !lens.far.is_finite() || lens.far <= lens.near {
+        return Err(Error::new(format!("a model camera {:?} has an unusable projection", camera.name().unwrap_or(""))));
+    }
+    Ok(lens)
 }
 
 fn primitive_mesh(
@@ -1031,16 +705,12 @@ fn primitive_mesh(
     buffers: &[Vec<u8>],
     uv_sets: (u32, Option<u32>),
 ) -> Result<(Mesh, Option<MorphTargets>)> {
-    let reader = primitive.reader(|buffer| buffers.get(buffer.index()).map(Vec::as_slice));
     let positions = primitive
         .get(&Semantic::Positions)
         .and_then(|accessor| vectors(&accessor, buffers))
         .ok_or_else(|| Error::new("a model primitive has no positions"))?;
     let positions: Vec<Vec3> = positions.into_iter().map(Vec3::from_array).collect();
-    let indices: Vec<u32> = match reader.read_indices() {
-        Some(indices) => indices.into_u32().collect(),
-        None => (0..positions.len() as u32).collect(),
-    };
+    let indices = triangle_indices(primitive, buffers, positions.len())?;
     let uv_set = |set: u32| -> Vec<Vec2> {
         let accessor = primitive.get(&Semantic::TexCoords(set)).or_else(|| primitive.get(&Semantic::TexCoords(0)));
         let coords = accessor.and_then(|accessor| vectors(&accessor, buffers)).unwrap_or_default();
@@ -1048,8 +718,8 @@ fn primitive_mesh(
     };
     let uvs = uv_set(uv_sets.0);
     let uvs1 = uv_sets.1.map(uv_set).unwrap_or_default();
-    let colors =
-        reader.read_colors(0).map(|colors| colors.into_rgba_f32().map(Vec4::from_array).collect()).unwrap_or_default();
+    let colors = primitive.get(&Semantic::Colors(0)).and_then(|colors| vertex_colors(&colors, buffers));
+    let colors = colors.unwrap_or_default();
     let normals: Option<Vec<[f32; 3]>> =
         primitive.get(&Semantic::Normals).and_then(|accessor| vectors(&accessor, buffers));
     let flat = normals.is_none();
@@ -1059,10 +729,24 @@ fn primitive_mesh(
             let normals = normals.into_iter().map(Vec3::from_array).collect();
             Mesh { normals, positions, uvs, uvs1, colors, indices }
         }
-        None => flat_shaded(&Mesh { positions, uvs, uvs1, colors, indices, ..Mesh::default() })?,
+        None => {
+            let normals = vec![Vec3::Y; positions.len()];
+            let smooth = Mesh { positions, normals, uvs, uvs1, colors, indices };
+            smooth.check()?;
+            flat_shaded(&smooth)
+        }
     };
     mesh.check()?;
     Ok((mesh, morph))
+}
+
+fn vertex_colors(accessor: &gltf::Accessor, buffers: &[Vec<u8>]) -> Option<Vec<Vec4>> {
+    let normalized = accessor.data_type() != DataType::F32;
+    if accessor.dimensions() == Dimensions::Vec3 {
+        let colors = scaled_vectors::<3>(accessor, buffers, normalized)?;
+        return Some(colors.into_iter().map(|color| Vec3::from_array(color).extend(1.0)).collect());
+    }
+    Some(scaled_vectors(accessor, buffers, normalized)?.into_iter().map(Vec4::from_array).collect())
 }
 
 fn morph_targets(
@@ -1158,49 +842,6 @@ fn gathered<T: Copy>(values: &[T], indices: &[u32], what: &str) -> Result<Vec<T>
         .collect()
 }
 
-impl MorphTargets {
-    fn apply(&self, base: &Mesh, weights: &[f32]) -> Mesh {
-        let vertices = base.positions.len();
-        let mut mesh = Mesh {
-            positions: base.positions.clone(),
-            normals: base.normals.clone(),
-            uvs: base.uvs.clone(),
-            uvs1: base.uvs1.clone(),
-            colors: base.colors.clone(),
-            indices: base.indices.clone(),
-        };
-        for (target, &weight) in self.positions.chunks_exact(vertices).zip(weights) {
-            if weight == 0.0 {
-                continue;
-            }
-            for (position, &delta) in mesh.positions.iter_mut().zip(target) {
-                *position += weight * delta;
-            }
-        }
-        for (target, &weight) in self.normals.chunks_exact(vertices).zip(weights) {
-            if weight == 0.0 {
-                continue;
-            }
-            for (normal, &delta) in mesh.normals.iter_mut().zip(target) {
-                *normal += weight * delta;
-            }
-        }
-        if self.flat {
-            for triangle in mesh.indices.as_chunks::<3>().0 {
-                let normal = face_normal(triangle.map(|corner| mesh.positions[corner as usize]));
-                for &corner in triangle {
-                    mesh.normals[corner as usize] = normal;
-                }
-            }
-        } else if !self.normals.is_empty() {
-            for normal in &mut mesh.normals {
-                *normal = normal.normalize_or(Vec3::Y);
-            }
-        }
-        mesh
-    }
-}
-
 fn mesh_morph_targets(mesh: &gltf::Mesh) -> Result<usize> {
     let counts: Vec<usize> =
         mesh.primitives().map(|primitive| primitive.morph_targets().count()).filter(|&count| count > 0).collect();
@@ -1245,22 +886,30 @@ fn check_weights(weights: &[f32], targets: usize, holder: &str) -> Result<()> {
     Ok(())
 }
 
-fn active(weights: &[f32]) -> bool {
-    weights.iter().any(|&weight| weight != 0.0)
-}
-
 fn skin_weights(
     primitive: &gltf::Primitive,
     skeleton: usize,
     buffers: &[Vec<u8>],
     vertices: usize,
 ) -> Result<Option<SkinWeights>> {
-    let reader = primitive.reader(|buffer| buffers.get(buffer.index()).map(Vec::as_slice));
-    let (Some(joints), Some(weights)) = (reader.read_joints(0), reader.read_weights(0)) else {
+    let (Some(joints), Some(weights)) = (primitive.get(&Semantic::Joints(0)), primitive.get(&Semantic::Weights(0)))
+    else {
         return Ok(None);
     };
-    let mut joints: Vec<[u16; 4]> = joints.into_u16().collect();
-    let mut weights: Vec<Vec4> = weights.into_f32().map(Vec4::from_array).map(normalized_weights).collect();
+    let broken = |what: &str| Error::new(format!("a model primitive has {what} that are not VEC4 numbers"));
+    if joints.dimensions() != Dimensions::Vec4 {
+        return Err(broken("joint sets"));
+    }
+    let joints = integers(&joints, buffers).ok_or_else(|| broken("joint sets"))?;
+    let mut joints: Vec<[u16; 4]> =
+        joints.as_chunks::<4>().0.iter().map(|set| set.map(|joint| u16::try_from(joint).unwrap_or(u16::MAX))).collect();
+    let normalized = weights.data_type() != DataType::F32;
+    let mut weights: Vec<Vec4> = scaled_vectors(&weights, buffers, normalized)
+        .ok_or_else(|| broken("weight sets"))?
+        .into_iter()
+        .map(Vec4::from_array)
+        .map(normalized_weights)
+        .collect();
     if joints.len() != weights.len() {
         return Err(Error::new(format!(
             "a model primitive has {} joint sets and {} weight sets",
@@ -1268,9 +917,9 @@ fn skin_weights(
             weights.len()
         )));
     }
-    let corners = reader.read_indices().map(|indices| indices.into_u32().collect::<Vec<u32>>());
     if joints.len() != vertices
-        && let Some(corners) = corners.filter(|corners| corners.len() == vertices)
+        && let corners = triangle_indices(primitive, buffers, joints.len())?
+        && corners.len() == vertices
     {
         joints = gathered(&joints, &corners, "joint sets")?;
         weights = gathered(&weights, &corners, "weight sets")?;
@@ -1287,323 +936,6 @@ fn normalized_weights(weights: Vec4) -> Vec4 {
     if sum > 0.0 { weights / sum } else { Vec4::new(1.0, 0.0, 0.0, 0.0) }
 }
 
-type Extensions<'a> = Option<&'a serde_json::Map<String, serde_json::Value>>;
-
-fn map_ref<'a>(
-    texture: gltf::Texture<'a>,
-    set: u32,
-    extensions: Extensions<'_>,
-    mat_name: &str,
-    slot: &str,
-) -> Result<MapRef<'a>> {
-    let transform = texture_transform(extensions, mat_name, slot)?;
-    let moved = extension(extensions, "KHR_texture_transform").and_then(|ext| ext.get("texCoord")?.as_u64());
-    Ok(MapRef { texture, transform, set: moved.map_or(set, |set| set as u32) })
-}
-
-/// The material and the UV sets its maps read: the base colour's (or set 0), then the other one, if any.
-fn primitive_material(
-    primitive: &gltf::Primitive,
-    cache: &mut TextureCache<'_, '_>,
-) -> Result<(Material, (u32, Option<u32>))> {
-    let gltf_mat = primitive.material();
-    let mat_name = gltf_mat.name().unwrap_or("");
-    let pbr = gltf_mat.pbr_metallic_roughness();
-    let color = pbr
-        .base_color_texture()
-        .map(|info| map_ref(info.texture(), info.tex_coord(), info.extensions(), mat_name, "baseColorTexture"))
-        .transpose()?;
-    let roughness = pbr
-        .metallic_roughness_texture()
-        .map(|info| map_ref(info.texture(), info.tex_coord(), info.extensions(), mat_name, "metallicRoughnessTexture"))
-        .transpose()?;
-    let normal = gltf_mat
-        .normal_texture()
-        .map(|info| map_ref(info.texture(), info.tex_coord(), info.extensions(), mat_name, "normalTexture"))
-        .transpose()?;
-    let emissive = gltf_mat
-        .emissive_texture()
-        .map(|info| map_ref(info.texture(), info.tex_coord(), info.extensions(), mat_name, "emissiveTexture"))
-        .transpose()?;
-    let occlusion = gltf_mat
-        .occlusion_texture()
-        .map(|info| map_ref(info.texture(), info.tex_coord(), info.extensions(), mat_name, "occlusionTexture"))
-        .transpose()?;
-    let first = color.as_ref().map_or(0, |map| map.set);
-    let second =
-        [&roughness, &normal, &emissive, &occlusion].into_iter().flatten().map(|map| map.set).find(|&set| set != first);
-    let mut ignored = ignored_fields(gltf_mat.extensions());
-    let mut load = |map: Option<MapRef<'_>>, linear: bool, slot: &str| -> Result<Option<Arc<Texture>>> {
-        let Some(map) = map else {
-            return Ok(None);
-        };
-        if map.set != first && Some(map.set) != second {
-            ignored.push(format!("{slot} (its texCoord {} is a third UV set)", map.set));
-            return Ok(None);
-        }
-        let uv_set = u8::from(map.set != first);
-        cache.load_texture(map, linear, uv_set).map(Some)
-    };
-    let texture = load(color, false, "baseColorTexture")?;
-    let roughness_map = load(roughness, true, "metallicRoughnessTexture")?;
-    let normal_map = load(normal, true, "normalTexture")?;
-    let emissive_map = load(emissive, false, "emissiveTexture")?;
-    let ao_map = load(occlusion, true, "occlusionTexture")?;
-    if !ignored.is_empty() {
-        let warning = format!("material {mat_name:?} ignores {}", ignored.join(", "));
-        if !cache.warnings.contains(&warning) {
-            cache.warnings.push(warning);
-        }
-    }
-    let extensions = gltf_mat.extensions();
-    let defaults = Material::default();
-    let (sheen, sheen_color, sheen_roughness) = match extension_object(extensions, "KHR_materials_sheen", mat_name)? {
-        Some(ext) => {
-            let color = ext_vec3(ext, "sheenColorFactor", mat_name, "KHR_materials_sheen")?.unwrap_or(Vec3::ZERO);
-            let roughness = ext_f32(ext, "sheenRoughnessFactor", mat_name, "KHR_materials_sheen")?.unwrap_or(0.0);
-            let factor = if color.max_element() > 0.0 { 1.0 } else { 0.0 };
-            (factor, color, roughness)
-        }
-        None => (defaults.sheen, defaults.sheen_color, defaults.sheen_roughness),
-    };
-    let (anisotropy, anisotropy_rotation) = match extension_object(extensions, "KHR_materials_anisotropy", mat_name)? {
-        Some(ext) => (
-            ext_f32(ext, "anisotropyStrength", mat_name, "KHR_materials_anisotropy")?.unwrap_or(0.0),
-            ext_f32(ext, "anisotropyRotation", mat_name, "KHR_materials_anisotropy")?.unwrap_or(0.0),
-        ),
-        None => (defaults.anisotropy, defaults.anisotropy_rotation),
-    };
-    let (iridescence, iridescence_ior, iridescence_thickness) =
-        match extension_object(extensions, "KHR_materials_iridescence", mat_name)? {
-            Some(ext) => (
-                ext_f32(ext, "iridescenceFactor", mat_name, "KHR_materials_iridescence")?.unwrap_or(0.0),
-                ext_f32(ext, "iridescenceIor", mat_name, "KHR_materials_iridescence")?.unwrap_or(1.3),
-                ext_f32(ext, "iridescenceThicknessMaximum", mat_name, "KHR_materials_iridescence")?.unwrap_or(400.0),
-            ),
-            None => (defaults.iridescence, defaults.iridescence_ior, defaults.iridescence_thickness),
-        };
-    let transmission =
-        extension_factor(extension(extensions, "KHR_materials_transmission"), "transmissionFactor").unwrap_or(0.0);
-    let volume = extension(extensions, "KHR_materials_volume");
-    let clearcoat = extension(extensions, "KHR_materials_clearcoat");
-    let clearcoat_roughness = clearcoat.map_or(defaults.clearcoat_roughness, |_| {
-        extension_factor(clearcoat, "clearcoatRoughnessFactor").unwrap_or(0.0)
-    });
-    let emissive_strength =
-        extension_factor(extension(extensions, "KHR_materials_emissive_strength"), "emissiveStrength")
-            .unwrap_or(1.0)
-            .max(0.0);
-    let unlit = extension(extensions, "KHR_materials_unlit").is_some();
-    let alpha_mode = match gltf_mat.alpha_mode() {
-        gltf::material::AlphaMode::Opaque => AlphaMode::Opaque,
-        gltf::material::AlphaMode::Mask => AlphaMode::Mask { cutoff: gltf_mat.alpha_cutoff().unwrap_or(0.5) },
-        gltf::material::AlphaMode::Blend => AlphaMode::Blend,
-    };
-    let metalness_from_roughness = roughness_map.is_some();
-    let material = Material {
-        color: Vec4::from_array(pbr.base_color_factor()),
-        metalness: pbr.metallic_factor(),
-        roughness: pbr.roughness_factor().max(0.04),
-        clearcoat: extension_factor(clearcoat, "clearcoatFactor").unwrap_or(0.0),
-        clearcoat_roughness,
-        sheen,
-        sheen_color,
-        sheen_roughness,
-        anisotropy,
-        anisotropy_rotation,
-        iridescence,
-        iridescence_ior,
-        iridescence_thickness,
-        emissive: Vec3::from_array(gltf_mat.emissive_factor()) * emissive_strength,
-        double_sided: gltf_mat.double_sided(),
-        unlit,
-        alpha_mode,
-        texture,
-        emissive_map,
-        normal_map,
-        roughness_map,
-        metalness_from_roughness,
-        normal_scale: gltf_mat.normal_texture().map_or(1.0, |info| info.scale()),
-        ao_map,
-        ao_strength: gltf_mat.occlusion_texture().map_or(1.0, |info| info.strength().clamp(0.0, 1.0)),
-        transmission,
-        ior: extension_factor(extension(extensions, "KHR_materials_ior"), "ior").unwrap_or(DEFAULT_IOR),
-        thickness: volume.and_then(|volume| extension_factor(Some(volume), "thicknessFactor")).unwrap_or(0.0),
-        attenuation_color: volume.and_then(|volume| extension_color(volume, "attenuationColor")).unwrap_or(Vec3::ONE),
-        attenuation_distance: volume
-            .and_then(|volume| extension_factor(Some(volume), "attenuationDistance"))
-            .unwrap_or(f32::INFINITY),
-        ..defaults
-    };
-    material.check().map_err(|error| Error::new(format!("a model material {mat_name:?}: {}", error.message())))?;
-    Ok((material, (first, second)))
-}
-
-fn ignored_fields(extensions: Extensions<'_>) -> Vec<String> {
-    let mut fields = Vec::new();
-    for (name, value) in extensions.into_iter().flatten() {
-        if !SUPPORTED_EXTENSIONS.contains(&name.as_str()) {
-            fields.push(name.clone());
-        }
-        let textures =
-            UNREAD_TEXTURES.iter().find(|(extension, _)| extension == name).map_or(&[][..], |(_, list)| list);
-        fields.extend(
-            textures.iter().filter(|field| value.get(field).is_some()).map(|field| format!("{field} ({name})")),
-        );
-    }
-    fields
-}
-
-fn extension<'a>(
-    extensions: Option<&'a serde_json::Map<String, serde_json::Value>>,
-    name: &str,
-) -> Option<&'a serde_json::Value> {
-    extensions?.get(name)
-}
-
-fn extension_object<'a>(
-    extensions: Option<&'a serde_json::Map<String, serde_json::Value>>,
-    name: &str,
-    mat_name: &str,
-) -> Result<Option<&'a serde_json::Map<String, serde_json::Value>>> {
-    let Some(value) = extension(extensions, name) else {
-        return Ok(None);
-    };
-    value
-        .as_object()
-        .map(Some)
-        .ok_or_else(|| Error::new(format!("a model material {mat_name:?}: {name} must be an object")))
-}
-
-fn finite_f32(value: &serde_json::Value, what: &str) -> Result<f32> {
-    let number = value.as_f64().ok_or_else(|| Error::new(format!("{what} must be a finite number")))?;
-    let cast = number as f32;
-    if !cast.is_finite() {
-        return Err(Error::new(format!("{what} must be a finite number, not {number}")));
-    }
-    Ok(cast)
-}
-
-fn ext_f32(
-    ext: &serde_json::Map<String, serde_json::Value>,
-    key: &str,
-    mat_name: &str,
-    ext_name: &str,
-) -> Result<Option<f32>> {
-    let Some(value) = ext.get(key) else {
-        return Ok(None);
-    };
-    finite_f32(value, &format!("a model material {mat_name:?}: {ext_name} {key}")).map(Some)
-}
-
-fn ext_vec2(
-    ext: &serde_json::Map<String, serde_json::Value>,
-    key: &str,
-    mat_name: &str,
-    ext_name: &str,
-) -> Result<Option<Vec2>> {
-    let Some(value) = ext.get(key) else {
-        return Ok(None);
-    };
-    let what = format!("a model material {mat_name:?}: {ext_name} {key}");
-    let Some(items) = value.as_array() else {
-        return Err(Error::new(format!("{what} must be an array of 2 finite numbers")));
-    };
-    if items.len() != 2 {
-        return Err(Error::new(format!("{what} must have 2 elements, not {}", items.len())));
-    }
-    Ok(Some(Vec2::new(finite_f32(&items[0], &what)?, finite_f32(&items[1], &what)?)))
-}
-
-fn ext_vec3(
-    ext: &serde_json::Map<String, serde_json::Value>,
-    key: &str,
-    mat_name: &str,
-    ext_name: &str,
-) -> Result<Option<Vec3>> {
-    let Some(value) = ext.get(key) else {
-        return Ok(None);
-    };
-    let what = format!("a model material {mat_name:?}: {ext_name} {key}");
-    let Some(items) = value.as_array() else {
-        return Err(Error::new(format!("{what} must be an array of 3 finite numbers")));
-    };
-    if items.len() != 3 {
-        return Err(Error::new(format!("{what} must have 3 elements, not {}", items.len())));
-    }
-    Ok(Some(Vec3::new(finite_f32(&items[0], &what)?, finite_f32(&items[1], &what)?, finite_f32(&items[2], &what)?)))
-}
-
-fn texture_transform(
-    extensions: Option<&serde_json::Map<String, serde_json::Value>>,
-    mat_name: &str,
-    slot: &str,
-) -> Result<UvTransform> {
-    let Some(value) = extension(extensions, "KHR_texture_transform") else {
-        return Ok(UvTransform::IDENTITY);
-    };
-    let ext_name = format!("{slot} KHR_texture_transform");
-    let Some(ext) = value.as_object() else {
-        return Err(Error::new(format!("a model material {mat_name:?}: {ext_name} must be an object")));
-    };
-    Ok(UvTransform {
-        offset: ext_vec2(ext, "offset", mat_name, &ext_name)?.unwrap_or(Vec2::ZERO),
-        scale: ext_vec2(ext, "scale", mat_name, &ext_name)?.unwrap_or(Vec2::ONE),
-        rotation: ext_f32(ext, "rotation", mat_name, &ext_name)?.unwrap_or(0.0),
-    })
-}
-
-fn extension_factor(extension: Option<&serde_json::Value>, key: &str) -> Option<f32> {
-    extension?.get(key)?.as_f64().map(|value| value as f32)
-}
-
-fn extension_color(extension: &serde_json::Value, key: &str) -> Option<Vec3> {
-    let channels = extension.get(key)?.as_array()?;
-    Some(Vec3::new(
-        channels.first()?.as_f64()? as f32,
-        channels.get(1)?.as_f64()? as f32,
-        channels.get(2)?.as_f64()? as f32,
-    ))
-}
-
-fn flat_shaded(source: &Mesh) -> Result<Mesh> {
-    if !source.indices.len().is_multiple_of(3) {
-        return Err(Error::new("a model primitive has an index count that is not a multiple of three"));
-    }
-    let count = source.indices.len();
-    let mut mesh = Mesh {
-        positions: Vec::with_capacity(count),
-        normals: Vec::with_capacity(count),
-        uvs: if source.uvs.is_empty() { Vec::new() } else { Vec::with_capacity(count) },
-        uvs1: if source.uvs1.is_empty() { Vec::new() } else { Vec::with_capacity(count) },
-        colors: if source.colors.is_empty() { Vec::new() } else { Vec::with_capacity(count) },
-        indices: Vec::with_capacity(count),
-    };
-    for tri in source.indices.as_chunks::<3>().0 {
-        let corners = [tri[0] as usize, tri[1] as usize, tri[2] as usize];
-        let normal = face_normal(corners.map(|corner| source.positions[corner]));
-        for corner in corners {
-            mesh.positions.push(source.positions[corner]);
-            mesh.normals.push(normal);
-            if !source.uvs.is_empty() {
-                mesh.uvs.push(source.uvs[corner]);
-            }
-            if !source.uvs1.is_empty() {
-                mesh.uvs1.push(source.uvs1[corner]);
-            }
-            if !source.colors.is_empty() {
-                mesh.colors.push(source.colors[corner]);
-            }
-            mesh.indices.push(mesh.positions.len() as u32 - 1);
-        }
-    }
-    Ok(mesh)
-}
-
-fn face_normal([a, b, c]: [Vec3; 3]) -> Vec3 {
-    (b - a).cross(c - a).normalize_or(Vec3::Y)
-}
-
 #[cfg(test)]
 mod tests {
     use std::io::Cursor;
@@ -1612,7 +944,9 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
+    use crate::model::Selector;
     use crate::render;
+    use crate::scene::{AlphaMode, Material, TextureFilter, TextureWrap};
     use crate::scene::{Camera, Environment, Light, LightKind, Object, Scene};
 
     fn png_bytes(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
@@ -2632,8 +1966,6 @@ mod tests {
         json!({"primitives": [quad_primitive(bin, positions, extra)]})
     }
 
-    /// A quad on `node 0`, a child of `node 1`, with the clips "Bounce" (a linear translation and rotation and a
-    /// step scale) and "Spline" (a cubic spline translation).
     fn bounce_model(parent_x: f32) -> Vec<u8> {
         let mut bin = Bin::new();
         let three_keys = bin.f32("SCALAR", &[0.0, 1.0, 2.0]);
@@ -2679,24 +2011,24 @@ mod tests {
     fn node_animation_interpolates_translation_rotation_and_scale_by_name_and_index() -> Result<()> {
         let asset = load_asset(&bounce_model(10.0))?;
         let at = |selector, time| asset.evaluate(Some(selector), time, false).map(|parts| parts[0].matrix);
-        let half = at(ClipSelector::Name("Bounce"), 0.5)?;
+        let half = at(Selector::Name("Bounce"), 0.5)?;
         assert_eq!(half.transform_point3(Vec3::ZERO), Vec3::new(10.0, 1.0, 0.0), "half way up, under the parent");
         let y = half.transform_vector3(Vec3::Y);
         let diagonal = Vec3::new(-std::f32::consts::FRAC_1_SQRT_2, std::f32::consts::FRAC_1_SQRT_2, 0.0);
         assert!((y - diagonal).length() < 1e-5, "half way through a 90° turn about Z: {y}");
         assert!((half.transform_vector3(Vec3::X).length() - 1.0).abs() < 1e-6, "a step scale holds 1 before its key");
 
-        let end = at(ClipSelector::Name("Bounce"), 1.0)?;
+        let end = at(Selector::Name("Bounce"), 1.0)?;
         assert_eq!(end.transform_point3(Vec3::ZERO), Vec3::new(10.0, 2.0, 0.0));
         assert!((end.transform_vector3(Vec3::Y).normalize() - -Vec3::X).length() < 1e-5, "90° about Z turns Y onto -X");
         assert!((end.transform_vector3(Vec3::X).length() - 2.0).abs() < 1e-6, "the step scale is 2 at its key");
 
-        assert_eq!(at(ClipSelector::Index(0), 1.5)?, at(ClipSelector::Name("Bounce"), 1.5)?, "index 0 is Bounce");
-        assert_eq!(at(ClipSelector::Index(0), -3.0)?, at(ClipSelector::Name("Bounce"), 0.0)?, "before the first key");
-        assert_eq!(at(ClipSelector::Index(0), 9.0)?, at(ClipSelector::Name("Bounce"), 2.0)?, "after the last key");
+        assert_eq!(at(Selector::Index(0), 1.5)?, at(Selector::Name("Bounce"), 1.5)?, "index 0 is Bounce");
+        assert_eq!(at(Selector::Index(0), -3.0)?, at(Selector::Name("Bounce"), 0.0)?, "before the first key");
+        assert_eq!(at(Selector::Index(0), 9.0)?, at(Selector::Name("Bounce"), 2.0)?, "after the last key");
         let rest = asset.evaluate(None, 9.0, true)?;
         assert_eq!(rest[0].matrix, Mat4::from_translation(Vec3::new(10.0, 0.0, 0.0)), "no clip is the rest pose");
-        let posed = asset.evaluate(Some(ClipSelector::Index(0)), 0.5, false)?;
+        let posed = asset.evaluate(Some(Selector::Index(0)), 0.5, false)?;
         assert!(Arc::ptr_eq(&rest[0].mesh, &posed[0].mesh), "a rigid part keeps its parsed mesh");
         Ok(())
     }
@@ -2705,7 +2037,7 @@ mod tests {
     fn looping_wraps_time_and_clamping_holds_the_end_keys() -> Result<()> {
         let asset = load_asset(&bounce_model(10.0))?;
         let at = |time: f32, looping: bool| {
-            asset.evaluate(Some(ClipSelector::Name("Bounce")), time, looping).map(|parts| parts[0].matrix)
+            asset.evaluate(Some(Selector::Name("Bounce")), time, looping).map(|parts| parts[0].matrix)
         };
         assert_eq!(at(2.5, true)?, at(0.5, true)?, "a looping clip wraps 2.5 s of a 2 s clip to 0.5 s");
         assert_eq!(at(-0.5, true)?, at(1.5, true)?, "a negative time wraps to the end of the loop");
@@ -2714,7 +2046,7 @@ mod tests {
         assert_eq!(at(-0.5, false)?, at(0.0, false)?, "a clamped clip holds its first key");
         assert_eq!(at(2.5, false)?.transform_point3(Vec3::ZERO), Vec3::new(10.0, 0.0, 0.0));
         assert_eq!(at(1.5, true)?.transform_point3(Vec3::ZERO).y, 1.0);
-        assert!(error_of(asset.evaluate(Some(ClipSelector::Name("Bounce")), f32::NAN, true)).contains("finite"));
+        assert!(error_of(asset.evaluate(Some(Selector::Name("Bounce")), f32::NAN, true)).contains("finite"));
         Ok(())
     }
 
@@ -2736,19 +2068,19 @@ mod tests {
                             "channels": [{"sampler": 0, "target": {"node": 0, "path": "rotation"}}]}]
         }));
         let asset = load_asset(&glb)?;
-        let x = asset.evaluate(Some(ClipSelector::Index(0)), 0.5, false)?[0].matrix.transform_vector3(Vec3::X);
+        let x = asset.evaluate(Some(Selector::Index(0)), 0.5, false)?[0].matrix.transform_vector3(Vec3::X);
         assert!((x - -Vec3::X).length() < 1e-4, "170° to -170° about Z slerps through 180°, not 0°: {x}");
 
         let asset = load_asset(&bounce_model(0.0))?;
-        let by_index = asset.evaluate(Some(ClipSelector::Index(1)), 0.5, false)?;
-        let by_name = asset.evaluate(Some(ClipSelector::Name("Spline")), 0.5, false)?;
+        let by_index = asset.evaluate(Some(Selector::Index(1)), 0.5, false)?;
+        let by_name = asset.evaluate(Some(Selector::Name("Spline")), 0.5, false)?;
         assert_eq!(by_index[0].matrix, by_name[0].matrix, "index 1 is the Spline clip");
         let point = by_index[0].matrix.transform_point3(Vec3::ZERO);
         assert!(
             (point.y - 0.875).abs() < 1e-5 && point.x == 0.0,
             "half way: 0.5·(p0 + p1) + span/8·(out0 − in1) = 0.875: {point}"
         );
-        let start = asset.evaluate(Some(ClipSelector::Index(1)), 0.0, false)?[0].matrix;
+        let start = asset.evaluate(Some(Selector::Index(1)), 0.0, false)?[0].matrix;
         assert_eq!(start.transform_point3(Vec3::ZERO), Vec3::ZERO, "a spline passes through its keys");
         Ok(())
     }
@@ -2757,9 +2089,6 @@ mod tests {
     const SHIFT_POSITIONS: [f32; 12] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
     const X_NORMALS: [f32; 12] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
 
-    /// A quad skinned to a two-joint chain beside it in the scene: the top vertices are half `joint 0` and half
-    /// `joint 1`, the bottom ones follow `joint 0`; "Swing" turns `joint 1` 45° about Z. `morph` adds a target that
-    /// shifts every vertex one unit along X (node weight 1); without `normals` the primitive is flat-shaded.
     fn skinned_model(mesh_x: f32, morph: bool, normals: bool) -> Vec<u8> {
         let mut bin = Bin::new();
         let mut attributes = Vec::new();
@@ -2814,7 +2143,7 @@ mod tests {
     #[test]
     fn skinned_mesh_blends_joint_matrices_for_positions_and_normals() -> Result<()> {
         let asset = load_asset(&skinned_model(10.0, false, true))?;
-        let bind = asset.evaluate(Some(ClipSelector::Name("Swing")), 0.0, true)?;
+        let bind = asset.evaluate(Some(Selector::Name("Swing")), 0.0, true)?;
         assert_eq!(
             bind[0].matrix,
             Mat4::from_translation(Vec3::new(10.0, 0.0, 0.0)),
@@ -2831,7 +2160,7 @@ mod tests {
             near(*normal, Vec3::X, "the bind pose leaves every normal where it was");
         }
 
-        let half = asset.evaluate(Some(ClipSelector::Name("Swing")), 0.5, true)?;
+        let half = asset.evaluate(Some(Selector::Name("Swing")), 0.5, true)?;
         let world =
             |parts: &[ModelPart], vertex: usize| parts[0].matrix.transform_point3(parts[0].mesh.positions[vertex]);
         near(world(&half, 2), Vec3::new(0.25, 0.0, 0.0), "a vertex on joint 0 alone does not move");
@@ -2846,12 +2175,12 @@ mod tests {
         assert_eq!(half[0].mesh.indices, bind[0].mesh.indices);
         assert_eq!(half[0].mesh.triangle_count(), 2);
 
-        let moved = load_asset(&skinned_model(0.0, false, true))?.evaluate(Some(ClipSelector::Index(0)), 0.5, true)?;
+        let moved = load_asset(&skinned_model(0.0, false, true))?.evaluate(Some(Selector::Index(0)), 0.5, true)?;
         assert_eq!(moved[0].matrix, Mat4::IDENTITY, "without a node transform the part sits at the origin");
         for vertex in 0..4 {
             near(world(&half, vertex), world(&moved, vertex), "the mesh node's transform is ignored for skinning");
         }
-        let again = asset.evaluate(Some(ClipSelector::Name("Swing")), 0.5, true)?;
+        let again = asset.evaluate(Some(Selector::Name("Swing")), 0.5, true)?;
         assert_eq!(
             again[0].mesh.positions, half[0].mesh.positions,
             "an evaluation is a pure function of the clip and time"
@@ -2863,9 +2192,9 @@ mod tests {
     fn unknown_clips_node_cycles_and_broken_clips_are_errors() -> Result<()> {
         let asset = load_asset(&bounce_model(0.0))?;
         let error = |selector| error_of(asset.evaluate(Some(selector), 0.0, true));
-        let message = error(ClipSelector::Name("Nope"));
+        let message = error(Selector::Name("Nope"));
         assert!(message.contains("\"Nope\"") && message.contains("Bounce, Spline"), "{message}");
-        assert!(error(ClipSelector::Index(2)).contains("2 animations, not one at index 2"));
+        assert!(error(Selector::Index(2)).contains("2 animations, not one at index 2"));
 
         let mut bin = Bin::new();
         let mesh = quad(&mut bin, &QUAD_POSITIONS, &[]);
@@ -2874,10 +2203,8 @@ mod tests {
         still["nodes"] = json!([{"mesh": 0}]);
         still["animations"] = json!([]);
         let still = load_asset(&bin.glb(still))?;
-        assert!(error_of(still.evaluate(Some(ClipSelector::Index(0)), 0.0, true)).contains("0 animations"));
-        assert!(
-            error_of(still.evaluate(Some(ClipSelector::Name("X")), 0.0, true)).contains("no animation named \"X\"")
-        );
+        assert!(error_of(still.evaluate(Some(Selector::Index(0)), 0.0, true)).contains("0 animations"));
+        assert!(error_of(still.evaluate(Some(Selector::Name("X")), 0.0, true)).contains("no animation named \"X\""));
 
         let mut cyclic = head.clone();
         cyclic["nodes"] = json!([{"mesh": 0, "children": [1]}, {"children": [0]}]);
@@ -2898,7 +2225,7 @@ mod tests {
                 "samplers": [{"input": input, "interpolation": "LINEAR", "output": output}],
                 "channels": [{"sampler": 0, "target": {"node": 0, "path": "translation"}}]}]);
             let asset = load_asset(&bin.glb(broken))?;
-            let message = error_of(asset.evaluate(Some(ClipSelector::Index(0)), 0.0, true));
+            let message = error_of(asset.evaluate(Some(Selector::Index(0)), 0.0, true));
             assert!(message.contains("Bounce") && message.contains(expected), "{message}");
         }
         Ok(())
@@ -2910,8 +2237,6 @@ mod tests {
     const WIDE_POSITIONS: [f32; 12] = [-0.5, 0.0, 0.0, 0.5, 0.0, 0.0, 0.5, 0.0, 0.0, -0.5, 0.0, 0.0];
     const LIFT_POSITIONS: [f32; 12] = [0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
 
-    /// The quad facing the camera with two morph targets: "Tall" lifts its top edge by 0.5 and tilts every normal
-    /// towards +X, "Wide" moves its side edges out by 0.5; the TANGENT deltas are ignored.
     fn morph_primitive(bin: &mut Bin) -> Value {
         let (tall, tall_normals, tangent, wide) = (
             bin.positions(&TALL_POSITIONS),
@@ -2951,8 +2276,6 @@ mod tests {
         })
     }
 
-    /// The clips "Fade" (LINEAR, keys `[0, 0]`, `[1, 0.5]`, `[0, 0]`), "Hold" (STEP, two keys) and "Spline"
-    /// (CUBICSPLINE, out-tangent `[2, 0]` at the first key and in-tangent `[0, 1]` at the second).
     fn morph_clips(bin: &mut Bin) -> Vec<Value> {
         let three_keys = bin.f32("SCALAR", &[0.0, 1.0, 2.0]);
         let two_keys = bin.f32("SCALAR", &[0.0, 1.0]);
@@ -3019,30 +2342,26 @@ mod tests {
         let corner =
             |selector, time| asset.evaluate(Some(selector), time, false).map(|parts| parts[0].mesh.positions[0]);
         near(
-            corner(ClipSelector::Name("Fade"), 0.5)?,
+            corner(Selector::Name("Fade"), 0.5)?,
             Vec3::new(-0.625, 0.75, 0.0),
             "LINEAR half way from [0, 0] to [1, 0.5]",
         );
         near(
-            corner(ClipSelector::Name("Fade"), 1.5)?,
+            corner(Selector::Name("Fade"), 1.5)?,
             Vec3::new(-0.625, 0.75, 0.0),
             "and half way back down its second segment",
         );
-        near(corner(ClipSelector::Name("Hold"), 0.5)?, Vec3::new(-0.5, 0.5, 0.0), "STEP holds its first key");
-        near(corner(ClipSelector::Name("Hold"), 1.0)?, Vec3::new(-0.75, 1.0, 0.0), "until the next one");
+        near(corner(Selector::Name("Hold"), 0.5)?, Vec3::new(-0.5, 0.5, 0.0), "STEP holds its first key");
+        near(corner(Selector::Name("Hold"), 1.0)?, Vec3::new(-0.75, 1.0, 0.0), "until the next one");
         near(
-            corner(ClipSelector::Name("Spline"), 0.5)?,
+            corner(Selector::Name("Spline"), 0.5)?,
             Vec3::new(-0.5625, 0.875, 0.0),
             "Hermite: half way each weight is 0.5·(p0 + p1) + span/8·(out0 − in1) = [0.75, 0.125]",
         );
-        near(corner(ClipSelector::Name("Spline"), 0.0)?, Vec3::new(-0.5, 0.5, 0.0), "a spline passes through its keys");
-        assert_eq!(
-            corner(ClipSelector::Index(2), 0.5)?,
-            corner(ClipSelector::Name("Spline"), 0.5)?,
-            "index 2 is Spline"
-        );
+        near(corner(Selector::Name("Spline"), 0.0)?, Vec3::new(-0.5, 0.5, 0.0), "a spline passes through its keys");
+        assert_eq!(corner(Selector::Index(2), 0.5)?, corner(Selector::Name("Spline"), 0.5)?, "index 2 is Spline");
 
-        let faded = asset.evaluate(Some(ClipSelector::Name("Fade")), 0.5, false)?;
+        let faded = asset.evaluate(Some(Selector::Name("Fade")), 0.5, false)?;
         assert_eq!(
             faded[0].mesh.normals,
             [Vec3::new(0.3, 0.0, 1.0).normalize(); 4],
@@ -3063,27 +2382,27 @@ mod tests {
             |selector, time, looping| asset.evaluate(selector, time, looping).map(|parts| parts[0].mesh.positions[0]);
         near(corner(None, 0.0, true)?, Vec3::new(-1.0, 0.5, 0.0), "the rest pose keeps the node weights");
         near(
-            corner(Some(ClipSelector::Name("Fade")), 0.0, true)?,
+            corner(Some(Selector::Name("Fade")), 0.0, true)?,
             Vec3::new(-0.5, 0.5, 0.0),
             "a channel's first key replaces them",
         );
         near(
-            corner(Some(ClipSelector::Name("Fade")), 2.5, true)?,
+            corner(Some(Selector::Name("Fade")), 2.5, true)?,
             Vec3::new(-0.625, 0.75, 0.0),
             "a looping clip wraps 2.5 s of a 2 s clip to 0.5 s",
         );
         near(
-            corner(Some(ClipSelector::Name("Hold")), -0.5, true)?,
+            corner(Some(Selector::Name("Hold")), -0.5, true)?,
             Vec3::new(-0.5, 0.5, 0.0),
             "a negative time wraps into the loop",
         );
         near(
-            corner(Some(ClipSelector::Name("Fade")), 2.5, false)?,
+            corner(Some(Selector::Name("Fade")), 2.5, false)?,
             Vec3::new(-0.5, 0.5, 0.0),
             "a clamped clip holds its last key",
         );
-        near(corner(Some(ClipSelector::Name("Fade")), -0.5, false)?, Vec3::new(-0.5, 0.5, 0.0), "and its first");
-        assert!(error_of(asset.evaluate(Some(ClipSelector::Name("Fade")), f32::NAN, true)).contains("finite"));
+        near(corner(Some(Selector::Name("Fade")), -0.5, false)?, Vec3::new(-0.5, 0.5, 0.0), "and its first");
+        assert!(error_of(asset.evaluate(Some(Selector::Name("Fade")), f32::NAN, true)).contains("finite"));
         Ok(())
     }
 
@@ -3098,7 +2417,7 @@ mod tests {
                 "the morph shifts every vertex and the bind pose keeps it",
             );
         }
-        let half = asset.evaluate(Some(ClipSelector::Name("Swing")), 0.5, true)?;
+        let half = asset.evaluate(Some(Selector::Name("Swing")), 0.5, true)?;
         let world = |vertex: usize| half[0].matrix.transform_point3(half[0].mesh.positions[vertex]);
         near(world(2), Vec3::new(1.25, 0.0, 0.0), "a vertex on joint 0 alone moves by the morph only");
         let (sin, cos) = (22.5f32.to_radians().sin(), 22.5f32.to_radians().cos());
@@ -3114,10 +2433,10 @@ mod tests {
     #[test]
     fn a_flat_shaded_skinned_primitive_poses_instead_of_running_past_its_joint_sets() -> Result<()> {
         let asset = load_asset(&skinned_model(0.0, false, false))?;
-        let bind = asset.evaluate(Some(ClipSelector::Name("Swing")), 0.0, true)?;
+        let bind = asset.evaluate(Some(Selector::Name("Swing")), 0.0, true)?;
         assert_eq!(bind[0].mesh.positions.len(), 6, "flat shading splits the quad's corners");
         assert_eq!(bind[0].mesh.normals, [Vec3::Z; 6], "a flat primitive carries face normals");
-        let half = asset.evaluate(Some(ClipSelector::Name("Swing")), 0.5, true)?;
+        let half = asset.evaluate(Some(Selector::Name("Swing")), 0.5, true)?;
         assert_eq!(half[0].mesh.normals, [Vec3::Z; 6], "a turn about Z leaves them on Z");
         let top = half[0].matrix.transform_point3(half[0].mesh.positions[2]);
         assert!(top.y > 1.0 && top.x < 0.25, "a top corner is carried towards joint 1's turn: {top}");
@@ -3152,9 +2471,9 @@ mod tests {
 
         let asset = load_asset(&model(&[0.0, 0.0]))?;
         let rest = asset.evaluate(None, 0.0, true)?;
-        let posed = asset.evaluate(Some(ClipSelector::Name("Hold")), 1.0, false)?;
-        assert!(Arc::ptr_eq(&asset.parts[0].mesh, &rest[0].mesh), "zero weights reuse the parsed mesh");
-        assert!(Arc::ptr_eq(&asset.parts[1].mesh, &posed[1].mesh), "a primitive without targets always does");
+        let posed = asset.evaluate(Some(Selector::Name("Hold")), 1.0, false)?;
+        assert!(Arc::ptr_eq(&asset.parts[0].look.mesh, &rest[0].mesh), "zero weights reuse the parsed mesh");
+        assert!(Arc::ptr_eq(&asset.parts[1].look.mesh, &posed[1].mesh), "a primitive without targets always does");
         assert_eq!(posed[0].mesh.positions[0], Vec3::new(-0.75, 1.0, 0.0), "the node's weights animate");
         assert_eq!(posed[1].mesh.positions[0], Vec3::new(-0.5, 0.5, 0.0));
         Ok(())
@@ -3198,7 +2517,7 @@ mod tests {
     fn broken_morph_targets_and_weights_are_errors_naming_the_issue() -> Result<()> {
         let still = |glb: Vec<u8>| error_of(load(&glb));
         let animated = |glb: Vec<u8>| {
-            error_of(load_asset(&glb).and_then(|asset| asset.evaluate(Some(ClipSelector::Name("Blink")), 0.0, true)))
+            error_of(load_asset(&glb).and_then(|asset| asset.evaluate(Some(Selector::Name("Blink")), 0.0, true)))
         };
         assert!(
             still(morph_quad(Some(json!([1.0])), None, None))
@@ -3322,14 +2641,14 @@ mod tests {
         let morphed = load_asset(&morph_quad(None, None, None))?;
         let morphed_skin = load_asset(&skinned_model(0.0, true, true))?;
         Ok([
-            rigid.evaluate(Some(ClipSelector::Name("Bounce")), 0.0, true)?,
-            rigid.evaluate(Some(ClipSelector::Name("Bounce")), 0.5, true)?,
-            rigid.evaluate(Some(ClipSelector::Name("Bounce")), 1.0, true)?,
-            skinned.evaluate(Some(ClipSelector::Index(0)), 0.0, true)?,
-            skinned.evaluate(Some(ClipSelector::Index(0)), 0.5, true)?,
-            morphed.evaluate(Some(ClipSelector::Name("Fade")), 0.5, true)?,
-            morphed.evaluate(Some(ClipSelector::Name("Spline")), 0.5, true)?,
-            morphed_skin.evaluate(Some(ClipSelector::Name("Swing")), 0.5, true)?,
+            rigid.evaluate(Some(Selector::Name("Bounce")), 0.0, true)?,
+            rigid.evaluate(Some(Selector::Name("Bounce")), 0.5, true)?,
+            rigid.evaluate(Some(Selector::Name("Bounce")), 1.0, true)?,
+            skinned.evaluate(Some(Selector::Index(0)), 0.0, true)?,
+            skinned.evaluate(Some(Selector::Index(0)), 0.5, true)?,
+            morphed.evaluate(Some(Selector::Name("Fade")), 0.5, true)?,
+            morphed.evaluate(Some(Selector::Name("Spline")), 0.5, true)?,
+            morphed_skin.evaluate(Some(Selector::Name("Swing")), 0.5, true)?,
         ]
         .map(scene_of)
         .to_vec())

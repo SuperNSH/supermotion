@@ -1,7 +1,11 @@
+use std::ops::Range;
+
 use glam::{Mat4, Vec3, Vec4};
 
 use crate::error::{Error, Result};
+use crate::parallel;
 use crate::scene::{Light, LightKind};
+use crate::world::{Unit, clip_code, clip_positions, outside, units};
 
 pub(crate) const DEFAULT_SIZE: usize = 2048;
 pub(crate) const LOCAL_SIZE: usize = 1024;
@@ -121,16 +125,6 @@ pub(crate) fn casts(light: &Light) -> bool {
     shape(light).is_some()
 }
 
-pub(crate) fn scene_bounds(points: impl IntoIterator<Item = Vec3> + Clone) -> (Vec3, f32) {
-    let (low, high) = points
-        .clone()
-        .into_iter()
-        .fold((Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)), |(low, high), point| (low.min(point), high.max(point)));
-    let center = (low + high) / 2.0;
-    let radius = points.into_iter().map(|point| point.distance(center)).fold(0.0f32, f32::max).max(1e-3);
-    (center, radius)
-}
-
 pub(crate) fn plan(lights: &[Light], center: Vec3, radius: f32) -> Result<Vec<Plan>> {
     let mut plans = Vec::new();
     let mut layers = 0;
@@ -243,58 +237,77 @@ pub(crate) struct ShadowLayer {
     bias_override: Option<f32>,
 }
 
+pub(crate) struct Casters<'a> {
+    pub(crate) positions: &'a [Vec3],
+    pub(crate) corners: &'a [[u32; 3]],
+    pub(crate) parts: Vec<CasterPart>,
+}
+
+pub(crate) struct CasterPart {
+    pub(crate) corners: Range<usize>,
+    pub(crate) bounds: [Vec3; 2],
+    pub(crate) clip_plane: Option<Vec4>,
+}
+
+const BAND_ROWS: usize = 32;
+
+struct Batch {
+    triangles: Vec<[Vec3; 3]>,
+    bands: Vec<Vec<u32>>,
+}
+
+impl Batch {
+    fn project(casters: &Casters, clips: &[Vec4], unit: &Unit, size: usize) -> Self {
+        let mut triangles = Vec::with_capacity(unit.iter().map(|(_, corners)| corners.len()).sum());
+        for (part, corners) in unit {
+            let clip_plane = casters.parts[*part].clip_plane;
+            for face in &casters.corners[corners.clone()] {
+                let clip = face.map(|index| clips[index as usize]);
+                let distances = clip_plane.map_or([0.0; 3], |plane| {
+                    face.map(|index| plane.truncate().dot(casters.positions[index as usize]) + plane.w)
+                });
+                project_clipped(clip, distances, size as f32, &mut triangles);
+            }
+        }
+        let mut bands: Vec<Vec<u32>> = vec![Vec::new(); size.div_ceil(BAND_ROWS)];
+        triangles.retain(|triangle| pixel_bounds(triangle, size).is_some());
+        for (index, triangle) in triangles.iter().enumerate() {
+            if let Some([_, min_y, _, max_y]) = pixel_bounds(triangle, size) {
+                for band in &mut bands[min_y / BAND_ROWS..=(max_y - 1) / BAND_ROWS] {
+                    band.push(index as u32);
+                }
+            }
+        }
+        Self { triangles, bands }
+    }
+}
+
 impl ShadowLayer {
     fn build(
-        casters: &[([Vec3; 3], Option<Vec4>)],
+        casters: &Casters,
         view_projection: Mat4,
         size: usize,
         bias_override: Option<f32>,
         threads: usize,
     ) -> Self {
         let mut depth = vec![f32::INFINITY; size * size];
-        let mut screen: Vec<[Vec3; 3]> = Vec::with_capacity(casters.len());
-        for &(tri, clip_plane) in casters {
-            project_clipped(tri, clip_plane, view_projection, size as f32, &mut screen);
-        }
-        let workers = threads.clamp(1, size);
-        let rows = size.div_ceil(workers);
-        let band_count = size.div_ceil(rows);
-        if band_count <= 1 {
-            for &tri in &screen {
-                rasterize(&mut depth, size, 0, tri);
-            }
-        } else {
-            let mut bins: Vec<Vec<u32>> = vec![Vec::new(); band_count];
-            for (index, &[a, b, c]) in screen.iter().enumerate() {
-                if cross2(b - a, c - a).abs() < 1e-12 {
-                    continue;
-                }
-                let side = |value: f32| (value.max(0.0) as usize).min(size);
-                let min_x = side(a.x.min(b.x).min(c.x).floor());
-                let max_x = side(a.x.max(b.x).max(c.x).ceil() + 1.0);
-                if min_x >= max_x {
-                    continue;
-                }
-                let min_y = side(a.y.min(b.y).min(c.y).floor());
-                let max_y = side(a.y.max(b.y).max(c.y).ceil() + 1.0);
-                if min_y >= max_y {
-                    continue;
-                }
-                let first_band = min_y / rows;
-                let last_band = (max_y - 1) / rows;
-                for bin in &mut bins[first_band..=last_band] {
-                    bin.push(index as u32);
-                }
-            }
-            std::thread::scope(|scope| {
-                for (index, (band, bin)) in depth.chunks_mut(rows * size).zip(&bins).enumerate() {
-                    let screen = &screen;
-                    scope.spawn(move || {
-                        let first_row = index * rows;
-                        for &tri_index in bin {
-                            rasterize(band, size, first_row, screen[tri_index as usize]);
-                        }
-                    });
+        let visible = casters
+            .parts
+            .iter()
+            .enumerate()
+            .filter(|(_, part)| !outside(part.bounds, &view_projection))
+            .map(|(index, part)| (index, part.corners.clone()));
+        let units = units(visible);
+        if !units.is_empty() {
+            let clips = clip_positions(casters.positions, view_projection, threads);
+            let batches =
+                parallel::map(units.len(), threads, |index| Batch::project(casters, &clips, &units[index], size));
+            let bands = depth.chunks_mut(BAND_ROWS * size).enumerate().collect();
+            parallel::for_each(bands, threads, |(band, rows): (usize, &mut [f32])| {
+                for batch in &batches {
+                    for &triangle in &batch.bands[band] {
+                        rasterize(rows, size, band * BAND_ROWS, batch.triangles[triangle as usize]);
+                    }
                 }
             });
         }
@@ -302,48 +315,15 @@ impl ShadowLayer {
     }
 }
 
-pub(crate) fn depth_map(
-    casters: &[([Vec3; 3], Option<Vec4>)],
-    view_projection: Mat4,
-    size: usize,
-    threads: usize,
-) -> Vec<f32> {
+pub(crate) fn depth_map(casters: &Casters, view_projection: Mat4, size: usize, threads: usize) -> Vec<f32> {
     ShadowLayer::build(casters, view_projection, size, None, threads).depth
 }
 
-fn clip_code(clip: Vec4) -> u8 {
-    u8::from(clip.x < -clip.w)
-        | (u8::from(clip.x > clip.w) << 1)
-        | (u8::from(clip.y < -clip.w) << 2)
-        | (u8::from(clip.y > clip.w) << 3)
-        | (u8::from(clip.z < 0.0) << 4)
-        | (u8::from(clip.z > clip.w) << 5)
-}
-
-fn project_clipped(
-    [a, b, c]: [Vec3; 3],
-    clip_plane: Option<Vec4>,
-    view_projection: Mat4,
-    size: f32,
-    out: &mut Vec<[Vec3; 3]>,
-) {
-    let ca = view_projection * a.extend(1.0);
-    let cb = view_projection * b.extend(1.0);
-    let cc = view_projection * c.extend(1.0);
+fn project_clipped([ca, cb, cc]: [Vec4; 3], [da, db, dc]: [f32; 3], size: f32, out: &mut Vec<[Vec3; 3]>) {
     let code_a = clip_code(ca);
     let code_b = clip_code(cb);
     let code_c = clip_code(cc);
-    if (code_a & code_b & code_c) != 0 {
-        return;
-    }
-    let (da, db, dc) = match clip_plane {
-        Some(plane) => {
-            let n = plane.truncate();
-            (n.dot(a) + plane.w, n.dot(b) + plane.w, n.dot(c) + plane.w)
-        }
-        None => (0.0, 0.0, 0.0),
-    };
-    if clip_plane.is_some() && da < 0.0 && db < 0.0 && dc < 0.0 {
+    if (code_a & code_b & code_c) != 0 || (da < 0.0 && db < 0.0 && dc < 0.0) {
         return;
     }
     let mut buf_a = [(Vec4::ZERO, 0.0); 8];
@@ -353,7 +333,7 @@ fn project_clipped(
     buf_a[2] = (cc, dc);
     let mut len = 3;
     let mut in_a = true;
-    if clip_plane.is_some() && (da < 0.0 || db < 0.0 || dc < 0.0) {
+    if da < 0.0 || db < 0.0 || dc < 0.0 {
         len = clip(&buf_a[..len], &mut buf_b, |(_, d)| d);
         in_a = false;
         if len < 3 {
@@ -416,7 +396,7 @@ pub(crate) struct LightShadow {
 }
 
 impl LightShadow {
-    pub(crate) fn rasterize(plan: Plan, casters: &[([Vec3; 3], Option<Vec4>)], threads: usize) -> Self {
+    pub(crate) fn rasterize(plan: Plan, casters: &Casters, threads: usize) -> Self {
         let layers = plan
             .view_projections
             .iter()
@@ -514,15 +494,18 @@ impl LightShadow {
             let wy = [1.0 - fy, 1.0, 1.0, fy];
             let max = layer.size as i32 - 1;
             let mut lit = 0.0;
+            let inside = x0 >= 1 && x0 + 2 <= max;
             for (iy, &wy) in wy.iter().enumerate() {
                 let sy = (y0 + iy as i32 - 1).clamp(0, max) as usize;
-                let row = sy * layer.size;
-                for (ix, &wx) in wx.iter().enumerate() {
-                    let sx = (x0 + ix as i32 - 1).clamp(0, max) as usize;
-                    if layer.depth[row + sx] + bias >= z {
-                        lit += wx * wy;
-                    }
-                }
+                let row = &layer.depth[sy * layer.size..(sy + 1) * layer.size];
+                let taps = if inside {
+                    Vec4::from_slice(&row[x0 as usize - 1..])
+                } else {
+                    Vec4::from_array([-1, 0, 1, 2].map(|step| row[(x0 + step).clamp(0, max) as usize]))
+                };
+                let open = (taps + bias).cmpge(Vec4::splat(z));
+                let shares = Vec4::select(open, Vec4::from_array(wx) * wy, Vec4::ZERO).to_array();
+                lit = shares.iter().fold(lit, |lit, share| lit + share);
             }
             lit / 9.0
         } else {
@@ -563,19 +546,25 @@ fn compare_bilinear(layer: &ShadowLayer, u: f32, v: f32, z: f32, bias: f32) -> f
     top * (1.0 - fy) + bot * fy
 }
 
-fn rasterize(band: &mut [f32], size: usize, first_row: usize, [a, b, c]: [Vec3; 3]) {
-    let area = cross2(b - a, c - a);
-    if area.abs() < 1e-12 {
-        return;
+const SAMPLE_SLACK: f32 = 1.0 / 64.0;
+
+fn pixel_bounds([a, b, c]: &[Vec3; 3], size: usize) -> Option<[usize; 4]> {
+    if cross2(*b - *a, *c - *a).abs() < 1e-12 {
+        return None;
     }
+    let low = a.min(*b).min(*c) - 0.5 - SAMPLE_SLACK;
+    let high = a.max(*b).max(*c) + 0.5 + SAMPLE_SLACK;
     let side = |value: f32| (value.max(0.0) as usize).min(size);
-    let min_x = side(a.x.min(b.x).min(c.x).floor());
-    let max_x = side(a.x.max(b.x).max(c.x).ceil() + 1.0);
-    let min_y = side(a.y.min(b.y).min(c.y).floor()).max(first_row);
-    let max_y = side(a.y.max(b.y).max(c.y).ceil() + 1.0).min(first_row + band.len() / size);
-    if min_x >= max_x {
-        return;
-    }
+    let bounds = [side(low.x.ceil()), side(low.y.ceil()), side(high.x.floor()), side(high.y.floor())];
+    (bounds[0] < bounds[2] && bounds[1] < bounds[3]).then_some(bounds)
+}
+
+fn rasterize(band: &mut [f32], size: usize, first_row: usize, triangle: [Vec3; 3]) {
+    let Some([min_x, min_y, max_x, max_y]) = pixel_bounds(&triangle, size) else { return };
+    let min_y = min_y.max(first_row);
+    let max_y = max_y.min(first_row + band.len() / size);
+    let [a, b, c] = triangle;
+    let area = cross2(b - a, c - a);
     let scale = 1.0 / area;
     let (edge0, edge1) = (c - b, a - c);
     for y in min_y..max_y {
@@ -602,12 +591,19 @@ fn cross2(a: Vec3, b: Vec3) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::world::bounds_of;
 
     fn occluder() -> [[Vec3; 3]; 2] {
         [
             [Vec3::new(-1.0, 2.0, -1.0), Vec3::new(0.0, 2.0, -1.0), Vec3::new(0.0, 2.0, 1.0)],
             [Vec3::new(-1.0, 2.0, -1.0), Vec3::new(0.0, 2.0, 1.0), Vec3::new(-1.0, 2.0, 1.0)],
         ]
+    }
+
+    fn rasterized(plan: Plan, triangles: [[Vec3; 3]; 2]) -> LightShadow {
+        let positions = triangles.as_flattened();
+        let part = CasterPart { corners: 0..2, bounds: bounds_of(positions), clip_plane: None };
+        LightShadow::rasterize(plan, &Casters { positions, corners: &[[0, 1, 2], [3, 4, 5]], parts: vec![part] }, 1)
     }
 
     fn sun() -> Light {
@@ -617,8 +613,7 @@ mod tests {
     #[test]
     fn shadow_edge_interpolates_within_a_single_texel() {
         let plan = plan(&[sun()], Vec3::ZERO, 4.0).expect("a plan").remove(0);
-        let casters = occluder().map(|tri| (tri, None));
-        let map = LightShadow::rasterize(plan, &casters, 1);
+        let map = rasterized(plan, occluder());
         let size = DEFAULT_SIZE as f32;
         let texel_world = 8.0 / size;
         let mut samples = Vec::new();
@@ -709,11 +704,8 @@ mod tests {
         assert_eq!(cube_face(Vec3::new(1.0, 1.0, -1.0)), 0, "ties resolve to the lower face");
     }
 
-    fn occluder_at(y: f32) -> [([Vec3; 3], Option<Vec4>); 2] {
-        [
-            ([Vec3::new(-1.0, y, -1.0), Vec3::new(0.0, y, -1.0), Vec3::new(0.0, y, 1.0)], None),
-            ([Vec3::new(-1.0, y, -1.0), Vec3::new(0.0, y, 1.0), Vec3::new(-1.0, y, 1.0)], None),
-        ]
+    fn occluder_at(y: f32) -> [[Vec3; 3]; 2] {
+        occluder().map(|triangle| triangle.map(|point| point.with_y(y)))
     }
 
     fn penumbra_width(map: &LightShadow, span_world: f32) -> usize {
@@ -736,10 +728,10 @@ mod tests {
         let pcss_plan_near = plan(&[pcss_light], Vec3::ZERO, 4.0).expect("plan").remove(0);
         let pcss_plan_far = plan(&[pcss_light], Vec3::ZERO, 4.0).expect("plan").remove(0);
 
-        let base_map = LightShadow::rasterize(base_plan, &occluder_at(1.5), 1);
-        let zero_map = LightShadow::rasterize(zero_plan, &occluder_at(1.5), 1);
-        let near_map = LightShadow::rasterize(pcss_plan_near, &occluder_at(0.1), 1);
-        let far_map = LightShadow::rasterize(pcss_plan_far, &occluder_at(2.0), 1);
+        let base_map = rasterized(base_plan, occluder_at(1.5));
+        let zero_map = rasterized(zero_plan, occluder_at(1.5));
+        let near_map = rasterized(pcss_plan_near, occluder_at(0.1));
+        let far_map = rasterized(pcss_plan_far, occluder_at(2.0));
 
         for i in 0..64 {
             let x = (i as f32 - 32.0) * 0.005;
@@ -761,13 +753,8 @@ mod tests {
     #[test]
     fn pcss_works_for_perspective_spot_and_point_lights() {
         let spot_light = Light { shadow_radius: 0.25, ..spot() };
-        let spot_near = LightShadow::rasterize(
-            plan(&[spot_light], Vec3::ZERO, 4.0).expect("plan").remove(0),
-            &occluder_at(0.15),
-            1,
-        );
-        let spot_far =
-            LightShadow::rasterize(plan(&[spot_light], Vec3::ZERO, 4.0).expect("plan").remove(0), &occluder_at(2.0), 1);
+        let spot_near = rasterized(plan(&[spot_light], Vec3::ZERO, 4.0).expect("plan").remove(0), occluder_at(0.15));
+        let spot_far = rasterized(plan(&[spot_light], Vec3::ZERO, 4.0).expect("plan").remove(0), occluder_at(2.0));
         let spot_near_w = penumbra_width(&spot_near, 0.8);
         let spot_far_w = penumbra_width(&spot_far, 0.8);
         assert!(
@@ -776,16 +763,8 @@ mod tests {
         );
 
         let point_light = Light { shadow_radius: 0.2, position: Vec3::new(0.0, 3.0, 0.0), ..point() };
-        let point_near = LightShadow::rasterize(
-            plan(&[point_light], Vec3::ZERO, 4.0).expect("plan").remove(0),
-            &occluder_at(0.15),
-            1,
-        );
-        let point_far = LightShadow::rasterize(
-            plan(&[point_light], Vec3::ZERO, 4.0).expect("plan").remove(0),
-            &occluder_at(1.6),
-            1,
-        );
+        let point_near = rasterized(plan(&[point_light], Vec3::ZERO, 4.0).expect("plan").remove(0), occluder_at(0.15));
+        let point_far = rasterized(plan(&[point_light], Vec3::ZERO, 4.0).expect("plan").remove(0), occluder_at(1.6));
         let point_near_w = penumbra_width(&point_near, 0.8);
         let point_far_w = penumbra_width(&point_far, 0.8);
         assert!(
