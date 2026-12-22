@@ -2387,3 +2387,16 @@ fn a_model_field_that_is_not_drawn_prints_one_warning() {
         "warning: 3D model model/quad.gltf: material \"Screen\" ignores clearcoatTexture (KHR_materials_clearcoat)";
     assert_eq!(stderr.matches(warning).count(), 1, "{stderr}");
 }
+
+#[test]
+fn text3d_draws_the_weight_it_is_given_of_a_registered_font() {
+    let stem = |family: &str, weight: u32| {
+        let (width, pixels) =
+            still_of("weights.tsx", Some(json!({ "family": family, "weight": weight })), 0).expect("renders");
+        (0..width).filter(|&x| pixel_at(width, &pixels, x, 90)[0] > 100).count()
+    };
+    for family in ["static", "variable"] {
+        let (regular, bold) = (stem(family, 400), stem(family, 700));
+        assert!(regular > 0 && bold * 2 > regular * 3, "{family}: weight 400 is {regular} wide, 700 is {bold}");
+    }
+}

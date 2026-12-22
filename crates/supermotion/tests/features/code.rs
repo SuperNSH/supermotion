@@ -309,3 +309,34 @@ fn code_auto_theme_gutter_meets_contrast_and_glides_active_line() {
     let frame2 = still("auto_contrast.tsx", json!({}), 2).expect("frame 2");
     assert_ne!(frame0.pixels, frame2.pixels, "gliding activeLine updates between frames");
 }
+
+#[test]
+fn an_emoji_of_several_code_points_takes_one_wide_cell() {
+    let typed = |which: &str, text: &str, frame: u32| {
+        still("clusters.tsx", json!({ "which": which, "text": text }), frame).expect("renders")
+    };
+    let cell = 16;
+    for (which, columns_before) in [("terminal", 2), ("typing", 0)] {
+        let wide = typed(which, "漢 ok", 100);
+        let after = (PAD + (columns_before + 2) * cell, 0, wide.width, wide.height);
+        assert!(wide.brightest(after) > 500, "{which}: the letters after the wide character paint");
+        for emoji in ["\u{1F469}\u{200D}\u{1F4BB}", "\u{1F1FA}\u{1F1F8}", "\u{1F44D}\u{1F3FD}", "\u{2764}\u{FE0F}"] {
+            let still = typed(which, &format!("{emoji} ok"), 100);
+            assert!(same_pixels(&wide, &still, after), "{which}: the text after {emoji} is moved");
+        }
+    }
+}
+
+#[test]
+fn typing_shows_an_emoji_whole_or_not_at_all() {
+    let coder = "\u{1F469}\u{200D}\u{1F4BB}";
+    let still_at = |text: &str, frame: u32| {
+        still("clusters.tsx", json!({ "which": "terminal", "text": text }), frame).expect("renders")
+    };
+    let one = still_at(&format!("{coder}abcdef"), 1);
+    let whole = still_at(&format!("{coder}uvwxyz"), 1);
+    assert!(one.pixels == whole.pixels, "one typed character shows the emoji and nothing after it");
+    let two = still_at(&format!("{coder}abcdef"), 2);
+    let other = still_at(&format!("{coder}uvwxyz"), 2);
+    assert!(two.pixels != other.pixels, "the second typed character is the letter after the emoji");
+}

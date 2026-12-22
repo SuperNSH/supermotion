@@ -1869,7 +1869,11 @@ impl Painter {
             }
         };
         if bytes.starts_with(&[0x1f, 0x8b]) || nsh_core::svg::sniff(&bytes) {
-            return canvas::svg_image(&bytes).map(|svg| Asset::Svg(Arc::new(svg)));
+            let svg = canvas::svg_image(&bytes)?;
+            if svg.animated {
+                self.store.note_animated_svg(key);
+            }
+            return Ok(Asset::Svg(Arc::new(svg)));
         }
         decode_srgb(&bytes)
             .and_then(|image| {

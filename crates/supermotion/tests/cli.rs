@@ -777,6 +777,27 @@ fn a_props_file_with_a_byte_order_mark_is_read_and_an_empty_name_is_refused() {
 }
 
 #[test]
+fn an_animated_svg_prints_one_warning_a_render() {
+    let dir = scratch("animated-svg");
+    let entry = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/check/animated-svg.tsx");
+    for (which, named) in
+        [("img", Some("spinner")), ("canvas", Some("inline SVG")), ("image", Some("inline SVG")), ("still", None)]
+    {
+        let output = run(Command::new(binary())
+            .arg("frames")
+            .arg(&entry)
+            .arg("-o")
+            .arg(dir.path().join(which))
+            .args(["--concurrency", "3", "--props", &format!(r#"{{"which":"{which}"}}"#)]));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stderr}");
+        let warnings: Vec<&str> = stderr.lines().filter(|line| line.contains("drawn still")).collect();
+        assert_eq!(warnings.len(), usize::from(named.is_some()), "{which}: {stderr}");
+        assert!(warnings.iter().all(|line| line.starts_with("warning: ") && line.contains(named.unwrap())), "{stderr}");
+    }
+}
+
+#[test]
 fn what_the_app_logs_reaches_the_terminal() {
     let dir = scratch("app-log");
     let entry = dir.path().join("log.tsx");

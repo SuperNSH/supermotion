@@ -1,5 +1,6 @@
 import { Canvas, Image, Path2D, Text, View, type CanvasRenderingContext2D, type CanvasSize, type JSX, type TextStyle, type ViewStyle } from "nsh";
 
+import { graphemes } from "./graphemes";
 import { ConfigContext, FrameContext, rootFrame, type VideoConfig } from "./host";
 import { Easing, spring, type SpringConfig } from "./math";
 import { ambientStyle, toBlockTheme, useTheme } from "./styles";
@@ -205,6 +206,14 @@ function surface(theme: BlockTheme, radius: number, lift: number): ViewStyle {
 
 function textStyle(theme: BlockTheme, size: number, weight: number, color: string): TextStyle {
   return { fontFamily: theme.fontFamily, fontSize: size, fontWeight: weight, color, lineHeight: Math.round(size * 1.2) };
+}
+
+function numericStyle(theme: BlockTheme, size: number, weight: number, color: string): TextStyle {
+  return { ...textStyle(theme, size, weight, color), fontVariant: ["tabular-nums"] };
+}
+
+function firstLetter(text: string): string {
+  return (graphemes(text)[0] ?? "").toUpperCase();
 }
 
 function wordsOf(component: string, prop: string, value: unknown): string[] {
@@ -1028,7 +1037,7 @@ export function Countdown(props: CountdownProps) {
           }}
         />
         <View style={{ position: "absolute", left: 0, top: 0, right: 0, bottom: 0, alignItems: "center", justifyContent: "center" }}>
-          <Text style={textStyle(theme, readoutSize, 800, theme.foreground)}>{readout()}</Text>
+          <Text style={numericStyle(theme, readoutSize, 800, theme.foreground)}>{readout()}</Text>
         </View>
       </View>
       {label === undefined ? null : (
@@ -1900,7 +1909,7 @@ export function StatCard(props: StatCardProps) {
           {kicker}
         </Text>
       )}
-      <Text style={textStyle(theme, numeralSize, 800, theme.foreground)}>{shown()}</Text>
+      <Text style={numericStyle(theme, numeralSize, 800, theme.foreground)}>{shown()}</Text>
       <Text
         style={{
           fontFamily: bodyFont,
@@ -1934,7 +1943,7 @@ function initialsOf(name: string): string {
     .trim()
     .split(/\s+/)
     .slice(0, 2)
-    .map((word) => word.charAt(0).toUpperCase())
+    .map((word) => firstLetter(word))
     .join("");
 }
 
@@ -2087,7 +2096,7 @@ export function SocialPost(props: SocialPostProps) {
         <View style={{ flexDirection: "row", alignItems: "center", gap: px(12) }}>
           <Icon path={PATH_HEART} size={44} color="#f43f5e" filled />
           {likes === undefined ? null : (
-            <Text style={textStyle(theme, px(32), 600, theme.foreground)}>
+            <Text style={numericStyle(theme, px(32), 600, theme.foreground)}>
               {formatCount(likes * ramp(parent.frame(), 10, 40), 0)}
             </Text>
           )}
@@ -2212,7 +2221,7 @@ export function Notification(props: NotificationProps) {
   const body = props.body === undefined ? undefined : textOf("Notification", "body", props.body);
   const app = props.app === undefined ? "" : textOf("Notification", "app", props.app);
   const duration = durationOf("Notification", props.durationInFrames);
-  const initial = (app === "" ? title : app).charAt(0).toUpperCase();
+  const initial = firstLetter(app === "" ? title : app);
   return (
     <View style={{ position: "absolute", left: 0, right: 0, top: px(96), alignItems: "center", ...props.style }}>
       <View

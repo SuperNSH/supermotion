@@ -482,3 +482,52 @@ fn text_laid_out_at_its_measured_width_keeps_the_lines_it_was_measured_with() {
         }
     }
 }
+
+const STEM_REGULAR: &[u8] = include_bytes!("../../supermotion/tests/fixtures/fonts/Stem-Regular.ttf");
+const STEM_BOLD: &[u8] = include_bytes!("../../supermotion/tests/fixtures/fonts/Stem-Bold.ttf");
+const STEM_VARIABLE: &[u8] = include_bytes!("../../supermotion/tests/fixtures/fonts/StemVariable.ttf");
+
+fn stem_width(registry: &FontRegistry, family: &str, weight: u16) -> f32 {
+    let outline = registry.text_outline("I", family, weight, 1000.0).expect(family);
+    let xs = || outline.contours.iter().flatten().map(|point| point[0]);
+    (xs().fold(f32::MIN, f32::max) - xs().fold(f32::MAX, f32::min)).round()
+}
+
+fn registry_of(fonts: &[&[u8]]) -> FontRegistry {
+    let registry = FontRegistry::new(false);
+    for font in fonts {
+        registry.register(font).expect("a font");
+    }
+    registry
+}
+
+#[test]
+fn an_outline_takes_the_registered_face_css_weight_matching_picks() {
+    for fonts in [[STEM_REGULAR, STEM_BOLD], [STEM_BOLD, STEM_REGULAR]] {
+        let registry = registry_of(&fonts);
+        for (weight, stem) in [(100, 100.0), (400, 100.0), (500, 100.0), (501, 500.0), (700, 500.0), (900, 500.0)] {
+            assert_eq!(stem_width(&registry, "stem", weight), stem, "weight {weight}");
+        }
+    }
+}
+
+#[test]
+fn an_outline_of_a_variable_font_follows_its_weight_axis_and_stops_at_its_ends() {
+    let registry = registry_of(&[STEM_VARIABLE]);
+    for (weight, stem) in [(1, 80.0), (100, 80.0), (500, 400.0), (900, 720.0), (1000, 720.0)] {
+        assert_eq!(stem_width(&registry, "Stem Variable", weight), stem, "weight {weight}");
+    }
+}
+
+#[test]
+fn a_registered_face_of_a_bundled_family_leaves_its_other_weights_to_the_bundled_faces() {
+    let bundled = FontRegistry::new(false);
+    let registry = registry_of(&[include_bytes!("../fonts/Inter-Regular.ttf")]);
+    for weight in [400, 600, 700] {
+        assert_eq!(
+            registry.text_outline("Mo", "Inter", weight, 100.0),
+            bundled.text_outline("Mo", "Inter", weight, 100.0),
+            "weight {weight}"
+        );
+    }
+}

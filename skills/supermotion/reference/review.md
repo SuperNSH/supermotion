@@ -47,6 +47,7 @@ Headless verification (`check`, `still`, `strip`, `timeline`, `inspect`, `diff`,
 | `MOTION_W014` | warn | `--caption-zone`: text inside bottom `20%` (or custom percent). |
 | `MOTION_W015` | warn | Silent audio clip (peaks `< -80 dBFS` or `volume={0}`). |
 | `MOTION_W016` | warn | Style key NSH does not have, or a value it does not take (`colr`, `width: "40px"`). Names the file, line, value and nearest key. |
+| `MOTION_W017` | warn | SVG with `<animate>`, `<set>` or CSS `@keyframes` in an `Img`, `Image` or `Svg`: drawn still. |
 
 ## 2. Seven-Question Director Audit
 

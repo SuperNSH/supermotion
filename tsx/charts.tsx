@@ -1,5 +1,6 @@
 import { Canvas, computed, OffscreenCanvas } from "nsh";
 import type { CanvasRenderingContext2D } from "nsh";
+import { graphemes } from "./graphemes";
 import { FrameContext, isAudioPass } from "./host";
 import { ambientStyle, isStylePreset, toChartTheme, type CustomChartPalette, type StylePreset } from "./styles";
 
@@ -312,15 +313,22 @@ function inkOnFill(color: string): string {
   return luminance > 0.6 ? "#0b0b0b" : "#ffffff";
 }
 
-function measure(cx: CanvasRenderingContext2D, value: string, size: number, weight = 400): number {
+function measure(cx: CanvasRenderingContext2D, value: string, size: number, weight = 400, tabular = false): number {
   cx.font = weight + " " + size + "px " + chartFont;
+  cx.fontVariantNumeric = tabular ? "tabular-nums" : "normal";
   return cx.measureText(value).width;
 }
 
+function measureNumber(cx: CanvasRenderingContext2D, value: string, size: number, weight = 400): number {
+  return measure(cx, value, size, weight, true);
+}
+
 function widestOf(cx: CanvasRenderingContext2D, values: string[], size: number): number {
-  let widest = 0;
-  for (const value of values) widest = Math.max(widest, measure(cx, value, size));
-  return widest;
+  return Math.max(0, ...values.map((value) => measure(cx, value, size)));
+}
+
+function widestNumberOf(cx: CanvasRenderingContext2D, values: string[], size: number, weight = 400): number {
+  return Math.max(0, ...values.map((value) => measureNumber(cx, value, size, weight)));
 }
 
 function drawText(cx: CanvasRenderingContext2D, value: string, x: number, y: number, style: TextStyle): void {
@@ -335,14 +343,16 @@ function drawText(cx: CanvasRenderingContext2D, value: string, x: number, y: num
 
 function fitText(cx: CanvasRenderingContext2D, value: string, maxWidth: number, size: number, weight = 400): string {
   if (measure(cx, value, size, weight) <= maxWidth) return value;
+  const clusters = graphemes(value);
+  const cut = (count: number): string => clusters.slice(0, count).join("") + "…";
   let low = 0;
-  let high = value.length;
+  let high = clusters.length;
   while (low < high) {
     const middle = Math.ceil((low + high) / 2);
-    if (measure(cx, value.slice(0, middle) + "…", size, weight) <= maxWidth) low = middle;
+    if (measure(cx, cut(middle), size, weight) <= maxWidth) low = middle;
     else high = middle - 1;
   }
-  return value.slice(0, low) + "…";
+  return cut(low);
 }
 
 function wrapText(
@@ -493,7 +503,7 @@ function claimLabel(boxes: Rect[], box: Rect): boolean {
 }
 
 function tickLabelsFit(cx: CanvasRenderingContext2D, ticks: Ticks, span: number, format: NumberFormat | undefined): boolean {
-  const widest = widestOf(cx, ticks.values.map((value) => tickText(value, ticks, format)), TICK_SIZE);
+  const widest = widestNumberOf(cx, ticks.values.map((value) => tickText(value, ticks, format)), TICK_SIZE);
   return widest + 16 <= span / Math.max(1, ticks.values.length - 1);
 }
 
@@ -1064,14 +1074,14 @@ function paintBars(cx: CanvasRenderingContext2D, box: Box, model: BarModel, prog
   const valueTicks = (reserve: number) =>
     fitTicks(cx, (n) => ticksOf(model.name, model.scale, n), 7, valueRight - categoryRight - m.tickGap - reserve, format);
   const negativeReserve = (ticks: Ticks) =>
-    model.valueLabels && ticks.min < 0 ? measure(cx, tickText(ticks.min, ticks, format), m.value) + 8 : 0;
+    model.valueLabels && ticks.min < 0 ? measureNumber(cx, tickText(ticks.min, ticks, format), m.value) + 8 : 0;
   const ticks = horizontal
     ? valueTicks(negativeReserve(valueTicks(0)))
     : ticksFittingHeight(model.name, model.scale, plotBottom - plotTop, m.tick);
   const rect: Rect = horizontal
     ? { left: categoryRight + m.tickGap + negativeReserve(ticks), top: plotTop, right: valueRight, bottom: plotBottom }
     : {
-      left: m.pad + widestOf(cx, ticks.values.map((value) => tickText(value, ticks, format)), m.tick) + m.tickGap,
+      left: m.pad + widestNumberOf(cx, ticks.values.map((value) => tickText(value, ticks, format)), m.tick) + m.tickGap,
       top: plotTop,
       right: box.width - m.pad,
       bottom: plotBottom,
@@ -1090,7 +1100,7 @@ function paintBars(cx: CanvasRenderingContext2D, box: Box, model: BarModel, prog
   const labelAt = (value: number, end: number, center: number, alpha: number) => {
     const above = value >= 0;
     const label = tickText(value, ticks, format);
-    const width = measure(cx, label, m.value);
+    const width = measureNumber(cx, label, m.value);
     const box: Rect = horizontal
       ? above
         ? { left: end + 8, right: end + 8 + width, top: center - m.value / 2, bottom: center + m.value / 2 }
@@ -1319,7 +1329,7 @@ function paintLines(cx: CanvasRenderingContext2D, box: Box, model: LineModel, pr
   const count = categories.length;
   const plotBottom = header[1] - m.categoryLines * m.categoryLine - 8;
   const ticks = ticksFittingHeight(model.name, model.scale, plotBottom - header[0], m.tick);
-  const tickRoom = widestOf(cx, ticks.values.map((value) => tickText(value, ticks, format)), m.tick);
+  const tickRoom = widestNumberOf(cx, ticks.values.map((value) => tickText(value, ticks, format)), m.tick);
   const rightRoom = model.endLabels ? m.endLabelRoom : 0;
   const rect: Rect = {
     left: m.pad + tickRoom + m.tickGap,
@@ -1380,7 +1390,7 @@ function paintLines(cx: CanvasRenderingContext2D, box: Box, model: LineModel, pr
         const value = series[s].values[entry.c];
         const above = s % 2 === 0;
         const text = tickText(value, ticks, format);
-        const width = measure(cx, text, m.value);
+        const width = measureNumber(cx, text, m.value);
         const top = above ? point.y - 14 - m.value : point.y + 14;
         const box: Rect = { left: point.x - width / 2, right: point.x + width / 2, top, bottom: top + m.value };
         if (!claimLabel(labelBoxes, box)) return;
@@ -1536,7 +1546,7 @@ export function ScatterChart(props: ScatterChartProps) {
   return chartCanvas(width, height, (cx, box) => {
     const { ink, series, xs, yTicks, chrome } = layout();
     const header = drawChrome(cx, box, ink, chrome);
-    const tickRoom = widestOf(cx, yTicks.values.map((value) => tickText(value, yTicks, props.valueFormat)), TICK_SIZE);
+    const tickRoom = widestNumberOf(cx, yTicks.values.map((value) => tickText(value, yTicks, props.valueFormat)), TICK_SIZE);
     const rect: Rect = {
       left: PAD + tickRoom + 16,
       top: header[0],
@@ -1618,8 +1628,8 @@ export function PieChart(props: PieChartProps) {
     const legendFont = LEGEND_SIZE + 4;
     const percentTexts = slices.map((slice) => formatNumber(slice.value / total, { percent: true, decimals: 1 }));
     const valueTexts = slices.map((slice) => formatNumber(slice.value, props.valueFormat));
-    const legendPercentWidth = widestOf(cx, percentTexts, legendFont);
-    const legendValueWidth = widestOf(cx, valueTexts, legendFont);
+    const legendPercentWidth = widestNumberOf(cx, percentTexts, legendFont);
+    const legendValueWidth = widestNumberOf(cx, valueTexts, legendFont);
     const legendLabelWidth = Math.min(
       PIE_LEGEND_LABEL_MAX,
       widestOf(cx, slices.map((slice) => slice.label), legendFont),
@@ -1663,7 +1673,7 @@ export function PieChart(props: PieChartProps) {
       if (!full) cx.stroke();
       const percent = shareText(share);
       const arc = share * Math.PI * 2 * labelRadius;
-      const textWidth = measure(cx, percent, VALUE_SIZE, 600);
+      const textWidth = measureNumber(cx, percent, VALUE_SIZE, 600);
       const ringRoom = inner > 0 ? outer - inner >= textWidth : true;
       if (share >= 0.08 && amount >= 1 && ringRoom && arc >= textWidth + 8) {
         const middle = (start + end) / 2;
@@ -2407,8 +2417,8 @@ export function Funnel(props: FunnelProps) {
     );
     const valueWidth = Math.max(
       box.width * 0.18,
-      widestOf(cx, notes, TICK_SIZE) + 24,
-      widestOf(cx, stages.map((stage) => formatNumber(stage.value, props.valueFormat)), VALUE_SIZE + 4) + 24,
+      widestNumberOf(cx, notes, TICK_SIZE) + 24,
+      widestNumberOf(cx, stages.map((stage) => formatNumber(stage.value, props.valueFormat)), VALUE_SIZE + 4, 600) + 24,
     );
     const regionLeft = PAD + labelWidth;
     const regionRight = box.width - PAD - valueWidth;
@@ -2577,7 +2587,7 @@ function chromeFrame(props: ChartBaseProps, height: number): Range {
 function planeOf(cx: CanvasRenderingContext2D, name: string, props: ChartBaseProps, box: Box, x: Range, y: Range): Plane {
   const [top, bottom] = chromeFrame(props, box.height);
   const yTicks = fitTicks(cx, (count) => explicitTicks(name, "y", y, count), 6, bottom - top - 48, undefined);
-  const yWidest = widestOf(cx, yTicks.values.map((value) => tickText(value, yTicks, undefined)), TICK_SIZE);
+  const yWidest = widestNumberOf(cx, yTicks.values.map((value) => tickText(value, yTicks, undefined)), TICK_SIZE);
   const rect: Rect = {
     left: PAD + Math.max(64, yWidest + 18),
     top: top + 8,

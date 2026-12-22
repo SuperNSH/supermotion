@@ -14,8 +14,8 @@ use std::{
 };
 
 use nsh_core::{
-    AttachmentAlignments, AttributedText, DecorationStyle, EllipsizeMode, Points, ResolvedTextStyle, Size, TextAlign,
-    TextEngine, TextLayout, TextLine, TextOptions, geometry::px, platform::Locale,
+    AttachmentAlignments, AttributedText, DecorationStyle, EllipsizeMode, FontFeatureSettings, FontVariant, Points,
+    ResolvedTextStyle, Size, TextAlign, TextEngine, TextLayout, TextLine, TextOptions, geometry::px, platform::Locale,
 };
 use skia_safe::{
     Color, FontArguments, FontStyle, Paint as SkPaint, PaintStyle, Point,
@@ -817,6 +817,7 @@ pub struct TextShape {
     pub font_size: f32,
     pub font_weight: u16,
     pub italic: bool,
+    pub variant: FontVariant,
     pub letter_spacing: f32,
     pub line_height: f32,
     pub align: TextAlign,
@@ -942,7 +943,7 @@ impl TextShape {
             decoration_color: None,
             decoration_style: DecorationStyle::Solid,
             decoration_thickness: None,
-            features: Vec::new(),
+            features: FontFeatureSettings::default().effective(self.variant).collect(),
             background: None,
         };
         ParagraphSpec {
@@ -1027,6 +1028,7 @@ mod tests {
             font_size: size,
             font_weight: 400,
             italic: false,
+            variant: FontVariant::default(),
             letter_spacing: 0.0,
             line_height: 0.0,
             align: TextAlign::Left,

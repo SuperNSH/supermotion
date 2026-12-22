@@ -35,6 +35,7 @@ use skia_safe::{
 use crate::{
     images::Asset,
     painter::{Painter, conic_rotation, gradient_colors},
+    svg_motion::is_animated,
     text::{ParagraphSpec, RunStyle, ShadowSpec, TextRun, TextStroke, utf16_len},
 };
 
@@ -54,6 +55,7 @@ pub(crate) struct SvgImage {
     pub(crate) width: f32,
     pub(crate) height: f32,
     pub(crate) encoded: usize,
+    pub(crate) animated: bool,
 }
 
 const MAX_SVGZ_BYTES: usize = 32 << 20;
@@ -72,6 +74,7 @@ pub(crate) fn svg_image(bytes: &[u8]) -> Result<SvgImage, String> {
     let bytes: Cow<'_, [u8]> =
         if bytes.starts_with(&[0x1f, 0x8b]) { Cow::Owned(decompress_svgz(bytes)?) } else { Cow::Borrowed(bytes) };
     let text = std::str::from_utf8(&bytes).map_err(|_| "an SVG is not UTF-8 text".to_string())?;
+    let animated = is_animated(text);
     if !needs_skia_svg(text)
         && let Ok(drawing) = nsh_core::svg::drawing(text)
         && let Some(fit) = drawing.fit()
@@ -83,9 +86,10 @@ pub(crate) fn svg_image(bytes: &[u8]) -> Result<SvgImage, String> {
             width: natural.width.0,
             height: natural.height.0,
             encoded: bytes.len(),
+            animated,
         });
     }
-    skia_svg_image(&bytes)
+    skia_svg_image(&bytes, animated)
 }
 
 fn needs_skia_svg(text: &str) -> bool {
@@ -126,7 +130,7 @@ fn needs_skia_svg(text: &str) -> bool {
     false
 }
 
-fn skia_svg_image(bytes: &[u8]) -> Result<SvgImage, String> {
+fn skia_svg_image(bytes: &[u8], animated: bool) -> Result<SvgImage, String> {
     let dom = svg::Dom::from_bytes(bytes, FontMgr::empty()).map_err(|_| "invalid SVG document".to_string())?;
     let root = dom.root();
     let intrinsic = root.intrinsic_size();
@@ -146,7 +150,7 @@ fn skia_svg_image(bytes: &[u8]) -> Result<SvgImage, String> {
     } else {
         return Err("an SVG without a size".to_string());
     };
-    Ok(SvgImage { content: SvgContent::SkiaDom(Arc::from(bytes)), width, height, encoded: bytes.len() })
+    Ok(SvgImage { content: SvgContent::SkiaDom(Arc::from(bytes)), width, height, encoded: bytes.len(), animated })
 }
 
 pub(crate) fn draw_svg_content(

@@ -328,3 +328,47 @@ fn compact_line_and_bar_charts_with_title_and_legend_fit_their_plot() {
         .count();
     assert_eq!(bottom_row_ink, 0, "compact BarChart category labels must stay inside the bottom margin");
 }
+
+#[test]
+fn a_funnel_keeps_its_bars_clear_of_its_widest_value() {
+    let image = still("widths.tsx", None, 0).expect("renders");
+    let height = image.pixels.len() / 4 / image.width;
+    let background = image.pixels[..4].to_vec();
+    let row = |y: usize| -> Vec<bool> {
+        (0..image.width).map(|x| image.pixels[(y * image.width + x) * 4..][..4] != background[..]).collect()
+    };
+    let inked: Vec<bool> = (0..image.width).map(|x| (height / 4..height * 3 / 4).any(|y| row(y)[x])).collect();
+    let bar_row = (height / 4..height * 3 / 4).map(row).max_by_key(|row| longest_run(row).1).expect("rows");
+    let (start, length) = longest_run(&bar_row);
+    let gap = inked[start + length..].iter().take_while(|ink| !**ink).count();
+    assert!(gap >= 18, "the bar ends at {} and the value starts {gap} pixels later", start + length);
+}
+
+fn longest_run(row: &[bool]) -> (usize, usize) {
+    let mut best = (0, 0);
+    let mut start = 0;
+    for (x, ink) in row.iter().enumerate() {
+        if !ink {
+            start = x + 1;
+        } else if x + 1 - start > best.1 {
+            best = (start, x + 1 - start);
+        }
+    }
+    best
+}
+
+#[test]
+fn a_chart_title_is_cut_between_emoji_never_inside_one() {
+    let title = format!("ii{}", "1\u{FE0F}\u{20E3}".repeat(60));
+    let image = still("widths.tsx", Some(json!({ "title": title })), 0).expect("renders");
+    let pixel = |x: usize, y: usize| &image.pixels[(y * image.width + x) * 4..][..3];
+    let blue = |x: usize| (0..70).any(|y| pixel(x, y)[2] > pixel(x, y)[0].saturating_add(40));
+    let Some(last_emoji) = (0..image.width).rev().find(|&x| blue(x)) else {
+        eprintln!("skipped: no installed font draws a blue keycap");
+        return;
+    };
+    let background = pixel(0, 0);
+    let inked_rows =
+        (0..70).filter(|&y| (last_emoji + 2..image.width).any(|x| pixel(x, y)[0].abs_diff(background[0]) > 60)).count();
+    assert!((1..=8).contains(&inked_rows), "only the dots of the ellipsis follow the last keycap: {inked_rows} rows");
+}

@@ -22,8 +22,8 @@ use crate::{
     driver::CompositionMeta,
     ignored,
     render::{
-        FramePainter, MAX_CONCURRENCY, RenderJob, RenderSummary, Renderer, StepSetup, Stepper, left_out,
-        render as render_video, resolve_media,
+        ANIMATED_SVG, ANIMATED_SVG_FIX, FramePainter, MAX_CONCURRENCY, RenderJob, RenderSummary, Renderer, StepSetup,
+        Stepper, left_out, render as render_video, resolve_media,
     },
     studio_edits::{self, EditDocument, ImageCache},
     timespec::{Loader, TimeList, TimeRange, Timeline},
@@ -90,6 +90,7 @@ const W_READING: &str = "MOTION_W012";
 const W_SAFE_AREA: &str = "MOTION_W013";
 const W_CAPTION_ZONE: &str = "MOTION_W014";
 const W_AUDIO_SILENT: &str = "MOTION_W015";
+const W_ANIMATED_SVG: &str = "MOTION_W017";
 
 const SHEET_BACKGROUND: [u8; 3] = [11, 15, 20];
 const SHEET_MARGIN: u32 = 8;
@@ -558,6 +559,7 @@ pub fn check_with(source: &Source, options: &CheckOptions) -> Result<CheckReport
     );
     findings.extend(left_out_findings(|kind| session.stepper.views_left_out(kind)));
     findings.extend(ignored::findings(&warnings.take(), &session.files, &source.entry));
+    findings.extend(session.stepper.animated_svgs().into_iter().map(animated_svg_finding));
     drop(session);
     for finding in &mut findings {
         if finding.fix.is_none() {
@@ -878,6 +880,12 @@ fn short_fix(end: f64, fps: f64) -> String {
         "add loop to the <Audio>, lengthen the audio, or lower durationInFrames to {}",
         ((end * fps).ceil() as u64).max(1)
     )
+}
+
+fn animated_svg_finding(name: String) -> Finding {
+    Finding::new(W_ANIMATED_SVG, Severity::Warning, None, ANIMATED_SVG.to_owned())
+        .with_node(name)
+        .with_fix(ANIMATED_SVG_FIX.to_owned())
 }
 
 fn left_out_findings(views: impl Fn(&str) -> usize) -> Vec<Finding> {

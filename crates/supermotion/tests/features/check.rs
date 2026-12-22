@@ -451,3 +451,21 @@ fn adjacent_code_tokens_do_not_report_overlap() {
         .collect();
     assert!(overlaps.is_empty(), "{overlaps:?}");
 }
+
+#[test]
+fn an_animated_svg_that_is_drawn_still_is_a_warning_naming_it() {
+    let check_of = |which: &str| {
+        let mut source = source(fixture("animated-svg.tsx"));
+        source.props = Some(serde_json::json!({ "which": which }));
+        review::check(&source).expect("the composition checks")
+    };
+    let report = check_of("img");
+    let finding = one(&report, "MOTION_W017", Severity::Warning);
+    assert!(finding.node.as_deref().is_some_and(|node| node.contains("spinner")), "{finding:?}");
+    assert!(finding.fix.as_deref().is_some_and(|fix| fix.contains("Lottie")), "{finding:?}");
+    for which in ["canvas", "image"] {
+        let report = check_of(which);
+        assert_eq!(one(&report, "MOTION_W017", Severity::Warning).node.as_deref(), Some("inline SVG"), "{which}");
+    }
+    assert!(check_of("still").findings.iter().all(|finding| finding.code != "MOTION_W017"));
+}

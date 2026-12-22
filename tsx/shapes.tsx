@@ -1,6 +1,6 @@
 import { Canvas, computed, Image, View, type CanvasRenderingContext2D, type JSX, type ViewStyle } from "nsh";
 
-import { isAudioPass } from "./host";
+import { isAudioPass, send } from "./host";
 
 import { random } from "./math";
 import {
@@ -334,6 +334,7 @@ export function Svg(props: SvgProps) {
           }
           return <Image src={svgDataUri(src)} style={{ ...props.style, ...size }} />;
         }
+        if (scan.animated) send("supermotion:animated-svg", null);
         const fit = fitOf("Svg", props.width, props.height, scan.paths.viewBox);
         const view = scan.paths.viewBox;
         const pad = scan.paths.shapes.reduce(
