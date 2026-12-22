@@ -866,6 +866,7 @@ impl<M: TextEngine + 'static> Driver<M> {
 
     fn report_errors(&self) -> Result<(), Error> {
         if let Some(message) = lock(&self.sink.errors).first() {
+            crate::app_log::uncaught_reported(message);
             return Err(Error::engine(format!("the app failed: {message}")));
         }
         let shared = lock(&self.shared);

@@ -7,6 +7,7 @@ mod charts;
 mod check;
 mod code;
 mod data;
+mod diagnostics;
 mod effects;
 mod geo;
 mod glossy;

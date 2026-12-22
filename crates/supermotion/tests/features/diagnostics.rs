@@ -1,0 +1,227 @@
+use std::{
+    path::{Path, PathBuf},
+    process::{Command, Output},
+    sync::atomic::{AtomicUsize, Ordering},
+};
+
+use serde_json::Value;
+use supermotion::init::{Aspect, Template, scaffold_with};
+
+fn project(files: &[(&str, &str)]) -> tempfile::TempDir {
+    let dir = tempfile::Builder::new().prefix("supermotion-diagnostics-").tempdir().expect("a temp dir");
+    std::fs::write(dir.path().join("nsh.json"), "{}").expect("nsh.json");
+    for (name, text) in files {
+        let path = dir.path().join(name);
+        std::fs::create_dir_all(path.parent().expect("a directory")).expect("the directory");
+        std::fs::write(path, text).expect("a source file");
+    }
+    dir
+}
+
+fn video(imports: &str, body: &str) -> String {
+    format!(
+        r#"import {{ mount, Text, View }} from "nsh";
+import {{ Composition }} from "supermotion";
+{imports}
+
+function Scene() {{
+{body}
+}}
+
+mount(() => <Composition id="main" width={{320}} height={{180}} fps={{30}} durationInFrames={{3}} component={{Scene}} />);
+"#
+    )
+}
+
+fn supermotion(dir: &Path, arguments: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_supermotion")).current_dir(dir).args(arguments).output().expect("the CLI starts")
+}
+
+fn stderr(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+fn check(dir: &Path, entry: &str) -> Value {
+    let output = supermotion(dir, &["check", entry, "--every", "30", "--json"]);
+    serde_json::from_slice(&output.stdout).unwrap_or_else(|_| panic!("{entry}: {}", stderr(&output)))
+}
+
+fn findings<'a>(report: &'a Value, code: &str) -> Vec<&'a Value> {
+    let all = report["findings"].as_array().unwrap_or_else(|| panic!("no findings: {report}"));
+    all.iter().filter(|finding| finding["code"] == code).collect()
+}
+
+#[test]
+fn class_name_fails_the_bundle_at_its_line_and_class_does_not() {
+    let badge = r#"import { View } from "nsh";
+
+export const Badge = () => (
+  <View
+    className="p-4"
+  />
+);
+"#;
+    let source = video(r#"import { Badge } from "./ui/badge";"#, "  return <Badge />;");
+    let dir = project(&[("video.tsx", &source), ("ui/badge.tsx", badge)]);
+    let output = supermotion(dir.path(), &["still", "video.tsx", "-o", "a.png"]);
+    let message = stderr(&output);
+    assert_eq!(output.status.code(), Some(1), "{message}");
+    assert!(message.contains("ERR_MOTION_BUNDLE"), "{message}");
+    assert!(message.contains("<View> has no `className` prop; write `class`"), "{message}");
+    assert!(message.contains("at ui/badge.tsx:5:5"), "{message}");
+
+    let own = r#"  const Card = (props: { className: string }) => <View class={props.className} />;
+  return <Card className="p-4" />;"#;
+    let dir = project(&[("video.tsx", &video("", own))]);
+    let output = supermotion(dir.path(), &["still", "video.tsx", "-o", "a.png"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+}
+
+#[test]
+fn a_missing_export_is_reported_where_the_source_imports_it() {
+    let imports = r#"
+type Size = { width: number };
+
+import {
+  interpolate,
+  Bogus,
+} from "supermotion";
+import { helper } from "./lib";"#;
+    let body = "  return <View style={{ opacity: interpolate(1, [0, 1], [0, 1]) }}><Bogus />{helper()}</View>;";
+    let dir = project(&[("video.tsx", &video(imports, body)), ("lib.ts", "export const other = 1;\n")]);
+    let output = supermotion(dir.path(), &["compositions", "video.tsx"]);
+    let message = stderr(&output);
+    assert_eq!(output.status.code(), Some(1), "{message}");
+    assert!(message.contains("\"Bogus\" is not exported by \"supermotion\"\n  at video.tsx:8:3"), "{message}");
+    assert!(message.contains("\"helper\" is not exported by \"./lib\"\n  at video.tsx:10:10"), "{message}");
+    assert!(!message.contains("../"), "{message}");
+}
+
+#[test]
+fn check_places_ignored_styles_and_names_the_nearest_key() {
+    let body = r##"  const wide = true;
+  return (
+    <View style={{ flex: 1, backgroundColor: "#102030", padding: 8 }}>
+      <Text style={{ width: wide ? "40px" : 40, colr: "#ffffff" }}>Hello</Text>
+    </View>
+  );"##;
+    let dir = project(&[("video.tsx", &video("", body))]);
+    let report = check(dir.path(), "video.tsx");
+    let found = findings(&report, "MOTION_W016");
+    assert_eq!(found.len(), 2, "{report}");
+    let of = |key: &str| *found.iter().find(|finding| finding["node"] == key).expect("a finding for the key");
+    let (size, color) = (of("width"), of("colr"));
+    assert_eq!(size["location"], "video.tsx:9:22");
+    assert!(size["message"].as_str().unwrap().contains("40px"), "{size}");
+    assert!(size["fix"].as_str().unwrap().contains("`width: 40`"), "{size}");
+    assert_eq!(color["location"], "video.tsx:9:49");
+    assert!(color["message"].as_str().unwrap().contains("colr: \"#ffffff\""), "{color}");
+    assert!(color["fix"].as_str().unwrap().contains("`color`"), "{color}");
+    assert_eq!(color["severity"], "warning");
+
+    let printed = supermotion(dir.path(), &["check", "video.tsx"]);
+    assert!(String::from_utf8_lossy(&printed.stdout).contains("video.tsx:9:49: "));
+    assert!(printed.status.success(), "a style warning alone passes");
+}
+
+#[test]
+fn check_fails_on_an_image_named_by_a_relative_path_and_names_the_import() {
+    let body = r#"  return <Img src="./shot.png" style={{ width: 40, height: 40 }} />;"#;
+    let dir = project(&[("video.tsx", &video(r#"import { Img } from "supermotion";"#, body))]);
+    let output = supermotion(dir.path(), &["check", "video.tsx", "--json"]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    let report: Value = serde_json::from_slice(&output.stdout).expect("a report");
+    let found = findings(&report, "MOTION_E007");
+    assert_eq!(found.len(), 1, "{report}");
+    assert_eq!(found[0]["node"], "./shot.png");
+    assert!(found[0]["fix"].as_str().unwrap().contains("import shot from \"./shot.png\""), "{report}");
+
+    let still = supermotion(dir.path(), &["still", "video.tsx", "-o", "a.png"]);
+    assert!(stderr(&still).contains("import shot from \"./shot.png\""), "{}", stderr(&still));
+}
+
+#[test]
+fn a_missing_asset_file_says_to_import_it() {
+    let body = r#"  return <Img src="asset:/shot.png" style={{ width: 40, height: 40 }} />;"#;
+    let dir = project(&[("video.tsx", &video(r#"import { Img } from "supermotion";"#, body))]);
+    let output = supermotion(dir.path(), &["check", "video.tsx"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(stderr(&output).contains("import the file"), "{}", stderr(&output));
+}
+
+#[test]
+fn a_runtime_error_prints_one_stack_with_project_paths() {
+    let label = r#"import { interpolate, useCurrentFrame } from "supermotion";
+
+export function fade() {
+  const frame = useCurrentFrame() as unknown as number;
+  return interpolate(frame, [0, 10], [0, 1]);
+}
+"#;
+    let source = video(r#"import { fade } from "./lib/fade";"#, "  return <View style={{ opacity: fade() }} />;");
+    let dir = project(&[("video.tsx", &source), ("lib/fade.ts", label)]);
+    let output = supermotion(dir.path(), &["still", "video.tsx", "-o", "a.png"]);
+    let message = stderr(&output);
+    assert_eq!(output.status.code(), Some(1), "{message}");
+    assert_eq!(message.matches("got a function; call frame()").count(), 1, "{message}");
+    assert!(message.contains("(lib/fade.ts:5:"), "{message}");
+    assert!(message.contains("(supermotion/math.ts:"), "{message}");
+    assert!(!message.contains("../"), "{message}");
+}
+
+fn tsx_files(dir: &Path, files: &mut Vec<PathBuf>) {
+    for entry in std::fs::read_dir(dir).expect("a directory").map(|entry| entry.expect("an entry").path()) {
+        if entry.is_dir() {
+            tsx_files(&entry, files);
+        } else if entry.extension().is_some_and(|extension| extension == "tsx")
+            && std::fs::read_to_string(&entry).expect("a source file").contains("<Composition")
+        {
+            files.push(entry);
+        }
+    }
+}
+
+#[test]
+fn no_template_example_or_block_has_an_ignored_style_or_image() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut entries = Vec::new();
+    for template in Template::ALL {
+        let project = dir.path().join(template.info().name);
+        scaffold_with(&project, false, template, Aspect::Landscape).expect("a scaffold");
+        entries.push(project.join("video.tsx"));
+    }
+    for sources in
+        ["../../examples/captions", "../../examples/features", "../../examples/hello", "../../examples/showcase"]
+    {
+        tsx_files(&root.join(sources), &mut entries);
+    }
+    let shipped = entries.len();
+    for sources in ["tests/fixtures/blocks", "tests/fixtures/charts", "tests/fixtures/text"] {
+        tsx_files(&root.join(sources), &mut entries);
+    }
+    assert!(entries.len() > 40, "{entries:#?}");
+    let checked = AtomicUsize::new(0);
+    let next = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                loop {
+                    let index = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(entry) = entries.get(index) else { break };
+                    let report = check(entry.parent().expect("a project"), entry.to_str().expect("a UTF-8 path"));
+                    // why: some feature fixtures exist to throw, so they have no findings to read.
+                    if index >= shipped && report["type"] == "error" {
+                        continue;
+                    }
+                    checked.fetch_add(1, Ordering::Relaxed);
+                    for code in ["MOTION_W016", "MOTION_E007"] {
+                        assert!(findings(&report, code).is_empty(), "{}: {report}", entry.display());
+                    }
+                }
+            });
+        }
+    });
+    let checked = checked.into_inner();
+    assert!(checked + 10 > entries.len(), "{checked} of {} entries were checked", entries.len());
+}

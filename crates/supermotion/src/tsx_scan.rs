@@ -1,0 +1,305 @@
+use std::path::{Path, PathBuf};
+
+use nsh_core::js::host::style_patch_prop;
+use oxc::{
+    allocator::Allocator,
+    ast::ast::{
+        ImportDeclarationSpecifier, JSXAttribute, JSXAttributeItem, JSXAttributeName, JSXElementName,
+        JSXMemberExpressionObject, JSXOpeningElement, ModuleExportName, ObjectProperty, Program, Statement,
+    },
+    ast_visit::{Visit, walk},
+    parser::Parser,
+    span::{GetSpan, SourceType, Span},
+};
+use rustc_hash::FxHashSet;
+
+pub(crate) struct SourceFile {
+    name: String,
+    text: String,
+    kind: SourceType,
+}
+
+impl SourceFile {
+    pub(crate) fn read(path: &Path, root: &Path) -> Option<Self> {
+        let kind = SourceType::from_path(path).ok()?;
+        let text = std::fs::read_to_string(path).ok()?;
+        let name = path.strip_prefix(root).unwrap_or(path).to_string_lossy().replace('\\', "/");
+        Some(Self { name, text, kind })
+    }
+
+    fn parse<T>(&self, visit: impl FnOnce(&Program<'_>) -> T) -> Option<T> {
+        let allocator = Allocator::default();
+        let parsed = Parser::new(&allocator, &self.text, self.kind).parse();
+        parsed.diagnostics.is_empty().then(|| visit(&parsed.program))
+    }
+
+    fn location(&self, span: Span) -> String {
+        let (line, column, _) = self.line_at(span);
+        format!("{}:{line}:{column}", self.name)
+    }
+
+    fn line_at(&self, span: Span) -> (usize, usize, &str) {
+        let start = span.start as usize;
+        let line_start = self.text[..start].rfind('\n').map_or(0, |at| at + 1);
+        let number = self.text[..start].matches('\n').count() + 1;
+        let column = self.text[line_start..start].chars().count() + 1;
+        (number, column, self.text[line_start..].lines().next().unwrap_or_default())
+    }
+
+    fn framed(&self, span: Span) -> String {
+        let (number, column, line) = self.line_at(span);
+        let gutter = " ".repeat(number.to_string().len());
+        let lead: String = line.chars().take(column - 1).map(|c| if c == '\t' { '\t' } else { ' ' }).collect();
+        let marks = "^".repeat(self.text[span.start as usize..span.end as usize].chars().count().max(1));
+        format!("  at {}\n {number} | {line}\n {gutter} | {lead}{marks}", self.location(span))
+    }
+}
+
+pub(crate) fn read_all(files: &[PathBuf], root: &Path) -> Vec<SourceFile> {
+    files.iter().filter_map(|path| SourceFile::read(path, root)).collect()
+}
+
+pub(crate) fn class_name_error(files: &[PathBuf], root: &Path) -> Option<String> {
+    let messages: Vec<String> = files
+        .iter()
+        .filter_map(|path| SourceFile::read(path, root))
+        .filter(|file| file.text.contains("className"))
+        .flat_map(|file| {
+            let found = file.parse(|program| {
+                let mut scan = ClassNames { library: library_names(program), found: Vec::new() };
+                scan.visit_program(program);
+                scan.found
+            });
+            found
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(tag, span)| format!("<{tag}> has no `className` prop; write `class`\n{}", file.framed(span)))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    (!messages.is_empty()).then(|| messages.join("\n"))
+}
+
+fn is_library(specifier: &str) -> bool {
+    matches!(specifier, "nsh" | "supermotion" | "supermotion/player" | "nsh-webgpu")
+        || specifier.starts_with("nsh/")
+        || specifier.starts_with("nsh:")
+}
+
+fn library_names(program: &Program<'_>) -> FxHashSet<String> {
+    let mut names = FxHashSet::default();
+    for statement in &program.body {
+        if let Statement::ImportDeclaration(import) = statement
+            && is_library(import.source.value.as_str())
+        {
+            for specifier in import.specifiers.iter().flatten() {
+                names.insert(specifier.local().name.to_string());
+            }
+        }
+    }
+    names
+}
+
+struct ClassNames {
+    library: FxHashSet<String>,
+    found: Vec<(String, Span)>,
+}
+
+impl<'a> Visit<'a> for ClassNames {
+    fn visit_jsx_opening_element(&mut self, element: &JSXOpeningElement<'a>) {
+        let tag = match &element.name {
+            JSXElementName::IdentifierReference(name) => Some((name.name.to_string(), name.name.to_string())),
+            JSXElementName::MemberExpression(member) => match &member.object {
+                JSXMemberExpressionObject::IdentifierReference(object) => {
+                    Some((object.name.to_string(), format!("{}.{}", object.name, member.property.name)))
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some((binding, tag)) = tag
+            && self.library.contains(&binding)
+        {
+            for item in &element.attributes {
+                if let JSXAttributeItem::Attribute(attribute) = item
+                    && attribute_name(attribute) == Some("className")
+                {
+                    self.found.push((tag.clone(), attribute.name.span()));
+                }
+            }
+        }
+        walk::walk_jsx_opening_element(self, element);
+    }
+}
+
+fn attribute_name<'a>(attribute: &JSXAttribute<'a>) -> Option<&'a str> {
+    match &attribute.name {
+        JSXAttributeName::Identifier(name) => Some(name.name.as_str()),
+        JSXAttributeName::NamespacedName(_) => None,
+    }
+}
+
+const MISSING_EXPORT: &str = "[MISSING_EXPORT] ";
+
+pub(crate) fn locate_missing_exports(message: &str, root: &Path, resolve: impl Fn(&str) -> PathBuf) -> String {
+    let mut blocks: Vec<String> = Vec::new();
+    for line in message.lines() {
+        match blocks.last_mut() {
+            Some(block) if !line.starts_with('[') => {
+                block.push('\n');
+                block.push_str(line);
+            }
+            _ => blocks.push(line.to_owned()),
+        }
+    }
+    let located: Vec<String> = blocks
+        .into_iter()
+        .map(|block| match located_missing_export(&block, root, &resolve) {
+            Some(located) => located,
+            None => block,
+        })
+        .collect();
+    located.join("\n")
+}
+
+fn located_missing_export(block: &str, root: &Path, resolve: &impl Fn(&str) -> PathBuf) -> Option<String> {
+    let (name, rest) = block.strip_prefix(MISSING_EXPORT)?.strip_prefix('"')?.split_once('"')?;
+    let module = rest.split('"').nth(1)?;
+    let importer = rest.lines().find_map(|line| line.split_once("─[ ")?.1.strip_suffix(" ]"))?;
+    let importer = importer.rsplitn(3, ':').nth(2)?;
+    let file = SourceFile::read(&resolve(importer), root)?;
+    let candidates = file.parse(|program| import_sites(program, name))?;
+    let (specifier, span) =
+        candidates.iter().find(|(specifier, _)| names_module(specifier, module)).or_else(|| candidates.first())?;
+    Some(format!("{MISSING_EXPORT}\"{name}\" is not exported by \"{specifier}\"\n{}", file.framed(*span)))
+}
+
+fn names_module(specifier: &str, module: &str) -> bool {
+    let bare = |path: &str| {
+        let path = Path::new(path).with_extension("");
+        let path =
+            if path.ends_with("index") { path.parent().map(Path::to_path_buf).unwrap_or_default() } else { path };
+        path.file_name().map(|name| name.to_string_lossy().into_owned())
+    };
+    bare(specifier) == bare(module)
+}
+
+fn import_sites(program: &Program<'_>, name: &str) -> Vec<(String, Span)> {
+    let mut sites = Vec::new();
+    for statement in &program.body {
+        match statement {
+            Statement::ImportDeclaration(import) => {
+                for specifier in import.specifiers.iter().flatten() {
+                    let span = match specifier {
+                        ImportDeclarationSpecifier::ImportSpecifier(named)
+                            if !named.import_kind.is_type() && export_name(&named.imported) == name =>
+                        {
+                            named.imported.span()
+                        }
+                        ImportDeclarationSpecifier::ImportDefaultSpecifier(default) if name == "default" => {
+                            default.span
+                        }
+                        _ => continue,
+                    };
+                    sites.push((import.source.value.to_string(), span));
+                }
+            }
+            Statement::ExportFromDeclaration(export) => {
+                for specifier in &export.specifiers {
+                    if export_name(&specifier.local) == name {
+                        sites.push((export.source.value.to_string(), specifier.local.span()));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    sites
+}
+
+fn export_name<'a>(name: &'a ModuleExportName<'_>) -> &'a str {
+    match name {
+        ModuleExportName::IdentifierName(name) => name.name.as_str(),
+        ModuleExportName::IdentifierReference(name) => name.name.as_str(),
+        ModuleExportName::StringLiteral(name) => name.value.as_str(),
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct StyleSite {
+    pub(crate) location: String,
+    pub(crate) value: String,
+}
+
+pub(crate) fn style_sites(files: &[SourceFile], key: &str, value: Option<&str>) -> Vec<StyleSite> {
+    let mut in_style = Vec::new();
+    let mut elsewhere = Vec::new();
+    for file in files.iter().filter(|file| file.text.contains(key)) {
+        let found = file.parse(|program| {
+            let mut scan = StyleKeys { key, styles: 0, found: Vec::new() };
+            scan.visit_program(program);
+            scan.found
+        });
+        for (styled, key_span, value_span) in found.unwrap_or_default() {
+            let text = &file.text[value_span.start as usize..value_span.end as usize];
+            if value.is_none_or(|value| text.contains(value)) {
+                let site = StyleSite { location: file.location(key_span), value: text.to_owned() };
+                if styled { in_style.push(site) } else { elsewhere.push(site) }
+            }
+        }
+    }
+    if in_style.is_empty() { elsewhere } else { in_style }
+}
+
+struct StyleKeys<'k> {
+    key: &'k str,
+    styles: usize,
+    found: Vec<(bool, Span, Span)>,
+}
+
+impl<'a> Visit<'a> for StyleKeys<'_> {
+    fn visit_jsx_attribute(&mut self, attribute: &JSXAttribute<'a>) {
+        let style = attribute_name(attribute).is_some_and(|name| name == "style" || style_patch_prop(name).is_some());
+        self.styles += usize::from(style);
+        walk::walk_jsx_attribute(self, attribute);
+        self.styles -= usize::from(style);
+    }
+
+    fn visit_object_property(&mut self, property: &ObjectProperty<'a>) {
+        if !property.computed && property.key.static_name().as_deref() == Some(self.key) {
+            self.found.push((self.styles > 0, property.key.span(), property.value.span()));
+        }
+        walk::walk_object_property(self, property);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn file(text: &str) -> SourceFile {
+        SourceFile { name: "video.tsx".to_owned(), text: text.to_owned(), kind: SourceType::tsx() }
+    }
+
+    #[test]
+    fn a_style_site_prefers_a_style_attribute_over_an_object_of_the_same_key() {
+        let source = "const data = { colr: 1 };\nconst a = <View style={{ colr: \"red\" }} />;\n";
+        let sites = style_sites(&[file(source)], "colr", None);
+        assert_eq!(sites, [StyleSite { location: "video.tsx:2:26".to_owned(), value: "\"red\"".to_owned() }]);
+    }
+
+    #[test]
+    fn a_style_site_outside_a_style_attribute_is_found_by_key_and_value() {
+        let source = "const base = { fontSize: 40 };\nconst big = { fontSize: wide ? \"40px\" : 20 };\n";
+        let sites = style_sites(&[file(source)], "fontSize", Some("40px"));
+        assert_eq!(sites.len(), 1);
+        assert_eq!(sites[0].location, "video.tsx:2:15");
+    }
+
+    #[test]
+    fn a_frame_marks_the_span_under_its_line() {
+        let file = file("one\n  two three\n");
+        let framed = file.framed(Span::new(10, 15));
+        assert_eq!(framed, "  at video.tsx:2:7\n 2 |   two three\n   |       ^^^^^");
+    }
+}
