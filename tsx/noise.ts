@@ -1,4 +1,4 @@
-import { hashSeed, mulberry32 } from "./math";
+import { hashSeed, mulberry32, shownNumber } from "./math";
 
 export type FbmOptions = { octaves?: number; lacunarity?: number; gain?: number; seed?: number };
 
@@ -212,7 +212,7 @@ export function fbm(x: number, y: number, options: FbmOptions = {}): number {
 export function wiggle(frame: number, options: WiggleOptions = {}): number {
   const freq = options.freq ?? 0.05;
   const amp = options.amp ?? 1;
-  if (!Number.isFinite(frame)) throw new Error(`wiggle: frame must be a finite number, got ${frame}`);
+  if (!Number.isFinite(frame)) throw new Error(`wiggle: frame must be a finite number, got ${shownNumber(frame)}`);
   if (!Number.isFinite(freq) || freq <= 0) throw new Error(`wiggle: freq must be finite and positive, got ${freq}`);
   if (!Number.isFinite(amp)) throw new Error(`wiggle: amp must be a finite number, got ${amp}`);
   return amp * noise1D(frame * freq + OFF_LATTICE_PHASE, requireSeed("wiggle", options.seed ?? 0));

@@ -3,6 +3,7 @@ import { Canvas, type CanvasRenderingContext2D, type JSX, type ViewStyle } from 
 import { useKit } from "./kit";
 import { ConfigContext, FrameContext, isAudioPass } from "./host";
 import { interpolateColors } from "./color";
+import { rejectAccessor } from "./math";
 
 const BYTE = 255;
 const MAX_BANDS = 64;
@@ -59,6 +60,7 @@ function sampleAt(analysis: Analysis, bands: number): AudioData {
   const silent: AudioSample = { volume: 0, peak: 0, bands: new Array<number>(bands).fill(0) };
   return {
     at(frame: number): AudioSample {
+      rejectAccessor("useAudioData.at", "frame", frame);
       const index = Math.floor(frame);
       if (!(index >= 0 && index < analysis.frames)) return silent;
       const start = index * bands;
@@ -137,12 +139,14 @@ export type SmoothingOptions = {
 };
 
 export function smoothedBands(data: AudioData, frame: number, options: SmoothingOptions): number[] {
+  rejectAccessor("smoothedBands", "frame", frame);
   const fps = positive(options.fps, "smoothedBands", "fps");
   const release = positive(options.release ?? DEFAULT_RELEASE, "smoothedBands", "release");
   return releasedBands(data, Math.floor(frame), fps, release, data.at(frame).bands.length);
 }
 
 export function smoothedVolume(data: AudioData, frame: number, options: SmoothingOptions): number {
+  rejectAccessor("smoothedVolume", "frame", frame);
   const fps = positive(options.fps, "smoothedVolume", "fps");
   const release = positive(options.release ?? DEFAULT_RELEASE, "smoothedVolume", "release");
   return releasedLevel(data, Math.floor(frame), fps, release);
@@ -170,9 +174,11 @@ export function useBeats(src: string): Beats {
       return answer().beats;
     },
     beatAt(frame: number): number {
+      rejectAccessor("useBeats.beatAt", "frame", frame);
       return lastAtOrBefore(answer().beats, frame / fps);
     },
     pulse(frame: number, decay: number = DEFAULT_PULSE_DECAY): number {
+      rejectAccessor("useBeats.pulse", "frame", frame);
       if (!Number.isFinite(decay) || decay < 0) throw new Error(`useBeats: decay must be finite and not negative, got ${decay}`);
       const beats = answer().beats;
       const seconds = frame / fps;

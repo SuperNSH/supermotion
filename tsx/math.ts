@@ -36,6 +36,16 @@ function fail(message: string): never {
   throw new Error(message);
 }
 
+const ACCESSOR = "a function; call frame()";
+
+export function shownNumber(value: unknown): string {
+  return typeof value === "function" ? ACCESSOR : String(value);
+}
+
+export function rejectAccessor(name: string, argument: string, value: unknown): void {
+  if (typeof value === "function") fail(`${name}: ${argument} must be a number, got ${ACCESSOR}`);
+}
+
 function segment(
   input: number,
   inputRange: number[],
@@ -93,7 +103,7 @@ export function interpolate(
   outputRange: number[],
   options: InterpolateOptions = {},
 ): number {
-  if (!Number.isFinite(input)) fail("interpolate: input must be a finite number");
+  if (!Number.isFinite(input)) fail(`interpolate: input must be a finite number, got ${shownNumber(input)}`);
   if (inputRange.length < 2) fail("interpolate: inputRange needs at least two values");
   if (inputRange.length !== outputRange.length) fail("interpolate: inputRange and outputRange differ in length");
   for (let i = 0; i < inputRange.length; i++) {
@@ -220,7 +230,7 @@ function springRate(config: SpringConfig): { omega: number; zeta: number } {
 }
 
 export function spring(options: SpringOptions): number {
-  if (!Number.isFinite(options.frame)) fail("spring: frame must be a finite number");
+  if (!Number.isFinite(options.frame)) fail(`spring: frame must be a finite number, got ${shownNumber(options.frame)}`);
   if (!Number.isFinite(options.fps) || options.fps <= 0) fail("spring: fps must be finite and positive");
   const from = options.from ?? 0;
   const to = options.to ?? 1;

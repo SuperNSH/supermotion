@@ -1,7 +1,7 @@
 import type { AnimatedNode } from "nsh";
 import { FrameContext, type FrameInfo } from "./host";
 import { interpolateColors } from "./color";
-import { Easing } from "./math";
+import { Easing, shownNumber } from "./math";
 
 export type TimelineValue = number | string;
 
@@ -674,7 +674,7 @@ function compile<S extends TimelineShape>(
 }
 
 function readAt(compiled: Compiled, track: string, prop: string, frame: number): TimelineValue {
-  if (!Number.isFinite(frame)) throw new Error("timeline.at: frame must be a finite number; got " + describe(frame));
+  if (!Number.isFinite(frame)) throw new Error("timeline.at: frame must be a finite number; got " + shownNumber(frame));
   return readLane(laneAt(compiled.lanes, track, prop), frame);
 }
 
