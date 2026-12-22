@@ -122,13 +122,9 @@ impl Lighting {
                     shadow,
                 }),
                 LightKind::Spot { cone_degrees } => {
-                    let cone = cone_degrees.to_radians();
-                    let inner_scale = if light.penumbra > 0.0 { 1.0 - light.penumbra } else { 0.8 };
-                    let spot = Spot {
-                        axis: (light.target - light.position).normalize_or(Vec3::NEG_Y),
-                        cos_outer: cone.cos(),
-                        cos_inner: (cone * inner_scale).cos(),
-                    };
+                    let (cos_outer, cos_inner) = light.cone_cosines(cone_degrees);
+                    let spot =
+                        Spot { axis: (light.target - light.position).normalize_or(Vec3::NEG_Y), cos_outer, cos_inner };
                     direct.push(Direct::Local {
                         position: light.position,
                         radiance,

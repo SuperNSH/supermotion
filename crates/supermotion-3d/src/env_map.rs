@@ -92,6 +92,7 @@ impl EnvMap {
         self.mips.len() as f32
     }
 
+    #[cfg(feature = "gpu")]
     pub(crate) fn levels(&self) -> impl Iterator<Item = (u32, u32, &[Vec3])> {
         std::iter::once((self.width, self.height, self.texels.as_slice()))
             .chain(self.mips.iter().map(|mip| (mip.width, mip.height, mip.texels.as_slice())))

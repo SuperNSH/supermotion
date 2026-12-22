@@ -95,23 +95,22 @@ fn fs_main(@builtin(position) position: vec4f) -> @location(0) vec4f {
     let halation = post.halation.x;
     if halation > 0.0 {
         let threshold = post.halation.y;
-        let radius = max(round(min(size.x, size.y) * 0.015), 1.0);
-        let uv_radius = vec2f(radius) / size;
-        let diag = 0.70710678;
-        let dirs = array<vec2f, 8>(
-            vec2f(1.0, 0.0),
-            vec2f(-1.0, 0.0),
-            vec2f(0.0, 1.0),
-            vec2f(0.0, -1.0),
-            vec2f(diag, diag),
-            vec2f(-diag, diag),
-            vec2f(diag, -diag),
-            vec2f(-diag, -diag),
+        let straight = i32(post.halation.z);
+        let d = i32(post.halation.w);
+        let taps = array<vec2i, 8>(
+            vec2i(straight, 0),
+            vec2i(d, d),
+            vec2i(0, straight),
+            vec2i(-d, d),
+            vec2i(-straight, 0),
+            vec2i(-d, -d),
+            vec2i(0, -straight),
+            vec2i(d, -d),
         );
+        let last = vec2i(i32(post.width) - 1, i32(post.height) - 1);
         var halo = 0.0;
         for (var i = 0u; i < 8u; i++) {
-            let suv = clamp(uv + dirs[i] * uv_radius, vec2f(0.0), vec2f(1.0));
-            let s = textureSampleLevel(src, linear_sampler, suv, 0.0).rgb;
+            let s = textureLoad(src, clamp(coord + taps[i], vec2i(0), last), 0).rgb;
             let lin = select(pow((s + 0.055) / 1.055, vec3f(2.4)), s / 12.92, s <= vec3f(0.04045));
             let lum = dot(lin, vec3f(0.2126, 0.7152, 0.0722));
             halo += max(lum - threshold, 0.0);

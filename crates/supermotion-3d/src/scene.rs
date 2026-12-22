@@ -95,7 +95,15 @@ pub(crate) fn rect_area_basis(light: &Light) -> Result<(Vec3, Vec3, Vec3, f32, f
     Ok((right, up, forward, width * 0.5, height * 0.5))
 }
 
+pub(crate) const MAX_LIGHTS: usize = 32;
+
 pub(crate) fn check_lights(lights: &[Light]) -> Result<()> {
+    let count = lights.iter().filter(|light| light.kind != LightKind::Ambient).count();
+    if count > MAX_LIGHTS {
+        return Err(Error::new(format!(
+            "Scene3D: a scene takes up to {MAX_LIGHTS} lights besides ambient ones, this one has {count}; remove some or merge them"
+        )));
+    }
     for light in lights {
         if !(light.shadow_radius.is_finite() && light.shadow_radius >= 0.0) {
             return Err(Error::new(format!(
@@ -108,11 +116,10 @@ pub(crate) fn check_lights(lights: &[Light]) -> Result<()> {
         {
             return Err(Error::new(format!("Light: shadowBias must be a finite number 0 or above, not {bias}")));
         }
-        if !(light.penumbra.is_finite() && (0.0..=1.0).contains(&light.penumbra)) {
-            return Err(Error::new(format!(
-                "Light: penumbra must be a finite number from 0 to 1, not {}",
-                light.penumbra
-            )));
+        if let Some(penumbra) = light.penumbra
+            && !(0.0..=1.0).contains(&penumbra)
+        {
+            return Err(Error::new(format!("Light: penumbra must be a finite number from 0 to 1, not {penumbra}")));
         }
         if let Some(distance) = light.distance
             && !(distance.is_finite() && distance > 0.0)
@@ -140,7 +147,7 @@ pub struct Light {
     pub shadow_radius: f32,
     pub shadow_bias: Option<f32>,
     pub shadow_bounds: Option<f32>,
-    pub penumbra: f32,
+    pub penumbra: Option<f32>,
     pub distance: Option<f32>,
     pub cast_shadow: bool,
 }
@@ -159,10 +166,22 @@ impl Default for Light {
             shadow_radius: 0.0,
             shadow_bias: None,
             shadow_bounds: None,
-            penumbra: 0.0,
+            penumbra: None,
             distance: None,
             cast_shadow: true,
         }
+    }
+}
+
+const DEFAULT_PENUMBRA: f32 = 0.2;
+const MIN_CONE_EDGE: f32 = 1e-5;
+
+impl Light {
+    pub(crate) fn cone_cosines(&self, cone_degrees: f32) -> (f32, f32) {
+        let cone = cone_degrees.to_radians();
+        let outer = cone.cos();
+        let inner = (cone * (1.0 - self.penumbra.unwrap_or(DEFAULT_PENUMBRA))).cos();
+        (outer, inner.max(outer + MIN_CONE_EDGE))
     }
 }
 
@@ -306,7 +325,6 @@ impl ShaderMaterial {
                     vertex_wgsl.len()
                 )));
             }
-            validate_wgsl_source(vertex_wgsl)?;
         }
         if !self.time.is_finite() {
             return Err(Error::new(format!("material shader time must be a finite number, not {}", self.time)));
@@ -328,7 +346,27 @@ impl ShaderMaterial {
                 return Err(Error::new(format!("material shader duplicate uniform \"{name}\"")));
             }
         }
-        validate_wgsl_source(&self.wgsl)
+        let fragment = wgsl_module_names(&self.wgsl)?;
+        if !fragment.contains(&("shade_custom".to_owned(), true)) {
+            return Err(Error::new("material shader wgsl must define fn shade_custom(input: CustomInput) -> vec4f"));
+        }
+        let mut reserved = vec!["CustomInput", "normalize_or", "params", "sample_map"];
+        if let Some(vertex_wgsl) = &self.vertex_wgsl {
+            reserved.extend(["VertexInput", "VertexOutput"]);
+            let vertex = wgsl_module_names(vertex_wgsl)?;
+            if !vertex.contains(&("displace_vertex".to_owned(), true)) {
+                return Err(Error::new(
+                    "material shader vertexWgsl must define fn displace_vertex(input: VertexInput) -> VertexOutput",
+                ));
+            }
+            check_wgsl_names(&vertex, "vertexWgsl", &reserved)?;
+            if let Some((name, _)) = vertex.iter().find(|(name, _)| fragment.iter().any(|(other, _)| other == name)) {
+                return Err(Error::new(format!(
+                    "material shader wgsl and vertexWgsl both declare \"{name}\"; they compile as one module, so rename it in one of them"
+                )));
+            }
+        }
+        check_wgsl_names(&fragment, "wgsl", &reserved)
     }
 }
 
@@ -460,65 +498,69 @@ fn strip_wgsl_comments(source: &str) -> Vec<u8> {
     out
 }
 
-fn validate_wgsl_source(source: &str) -> Result<()> {
+fn wgsl_module_names(source: &str) -> Result<Vec<(String, bool)>> {
     let clean = strip_wgsl_comments(source);
+    let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut names = Vec::new();
+    let mut declaring: Option<bool> = None;
+    let mut braces = 0i32;
+    let mut angles = 0i32;
+    let mut after_dot = false;
+    let mut after_at = false;
     let mut i = 0;
-    let mut prev_fn = false;
-    let mut prev_dot = false;
-    let mut has_entry = false;
     while i < clean.len() {
         let b = clean[i];
         if b.is_ascii_whitespace() {
             i += 1;
             continue;
         }
-        if b == b'.' {
-            prev_dot = true;
-            prev_fn = false;
+        if !is_word(b) {
+            match b {
+                b'{' => braces += 1,
+                b'}' => braces -= 1,
+                b'<' if declaring.is_some() => angles += 1,
+                b'>' if declaring.is_some() => angles -= 1,
+                _ => {}
+            }
+            after_dot = b == b'.';
+            after_at = b == b'@';
             i += 1;
             continue;
         }
-        if b == b'@' {
+        let start = i;
+        while i < clean.len() && is_word(clean[i]) {
             i += 1;
-            while i < clean.len() && clean[i].is_ascii_whitespace() {
-                i += 1;
-            }
-            let start = i;
-            while i < clean.len() && (clean[i].is_ascii_alphanumeric() || clean[i] == b'_') {
-                i += 1;
-            }
-            let attr = std::str::from_utf8(&clean[start..i]).unwrap_or("");
-            if matches!(attr, "group" | "binding" | "vertex" | "fragment" | "compute" | "workgroup_size") {
-                return Err(Error::new(format!("material shader must not declare @{attr}")));
-            }
-            prev_fn = false;
-            prev_dot = false;
-            continue;
         }
-        if b.is_ascii_alphabetic() || b == b'_' {
-            let start = i;
-            while i < clean.len() && (clean[i].is_ascii_alphanumeric() || clean[i] == b'_') {
-                i += 1;
+        let word = std::str::from_utf8(&clean[start..i]).unwrap_or("");
+        let (member, attribute) = (std::mem::take(&mut after_dot), std::mem::take(&mut after_at));
+        if attribute {
+            if matches!(word, "group" | "binding" | "vertex" | "fragment" | "compute" | "workgroup_size") {
+                return Err(Error::new(format!("material shader must not declare @{word}")));
             }
-            let ident = std::str::from_utf8(&clean[start..i]).unwrap_or("");
-            if !prev_dot && matches!(ident, "enable" | "diagnostic" | "requires") {
-                return Err(Error::new(format!("material shader must not use directive \"{ident}\"")));
-            }
-            if prev_fn && ident == "shade_custom" {
-                has_entry = true;
-            }
-            prev_fn = !prev_dot && ident == "fn";
-            prev_dot = false;
+        } else if member || angles > 0 {
             continue;
+        } else if matches!(word, "enable" | "diagnostic" | "requires") {
+            return Err(Error::new(format!("material shader must not use directive \"{word}\"")));
+        } else if let Some(is_fn) = declaring.take() {
+            names.push((word.to_owned(), is_fn));
+        } else if braces == 0 {
+            declaring = match word {
+                "fn" => Some(true),
+                "struct" | "alias" | "const" | "override" | "var" => Some(false),
+                _ => None,
+            };
         }
-        prev_fn = false;
-        prev_dot = false;
-        i += 1;
     }
-    if !has_entry {
-        return Err(Error::new("material shader must define fn shade_custom(input: CustomInput) -> vec4f"));
+    Ok(names)
+}
+
+fn check_wgsl_names(names: &[(String, bool)], what: &str, reserved: &[&str]) -> Result<()> {
+    match names.iter().find(|(name, _)| name.starts_with("nsh_") || reserved.contains(&name.as_str())) {
+        Some((name, _)) => Err(Error::new(format!(
+            "material shader {what} declares \"{name}\", a name the renderer defines; rename it"
+        ))),
+        None => Ok(()),
     }
-    Ok(())
 }
 
 #[derive(Clone, Debug)]
@@ -846,6 +888,11 @@ impl Material {
         }
     }
 
+    #[cfg(feature = "gpu")]
+    pub(crate) fn displaces(&self) -> bool {
+        self.shader.as_ref().is_some_and(|shader| shader.vertex_wgsl.is_some())
+    }
+
     pub fn has_extra_maps(&self) -> bool {
         self.emissive_map.is_some()
             || self.normal_map.is_some()
@@ -1049,6 +1096,34 @@ pub(crate) fn check_reflector(
     Ok(())
 }
 
+pub(crate) fn check_contact_shadows(
+    width: f32,
+    depth: f32,
+    height: f32,
+    blur: f32,
+    opacity: f32,
+    color: Vec3,
+    matrix: &Mat4,
+) -> Result<()> {
+    let fail = |problem: String| Err(Error::new(format!("ContactShadows3D: {problem}")));
+    check_transform(matrix).map_err(|error| Error::new(format!("ContactShadows3D: {}", error.message())))?;
+    for (name, value) in [("width", width), ("depth", depth), ("height", height)] {
+        if !(value.is_finite() && value > 0.0) {
+            return fail(format!("{name} must be a finite number above 0, not {value}"));
+        }
+    }
+    if !(blur.is_finite() && blur >= 0.0) {
+        return fail(format!("blur must be a finite number of 0 or more, not {blur}"));
+    }
+    if !(0.0..=1.0).contains(&opacity) {
+        return fail(format!("opacity must be from 0 to 1, not {opacity}"));
+    }
+    if !color.is_finite() || color.min_element() < 0.0 {
+        return fail("color must be finite and non-negative".to_owned());
+    }
+    Ok(())
+}
+
 pub fn check_clip_plane(plane: Vec4) -> Result<Vec4> {
     if !plane.is_finite() {
         return Err(Error::new("material clipPlane must be finite numbers"));
@@ -1140,6 +1215,15 @@ pub enum Object {
         reflectivity: f32,
         fresnel: f32,
         roughness: f32,
+    },
+    ContactShadows {
+        width: f32,
+        depth: f32,
+        matrix: Mat4,
+        height: f32,
+        blur: f32,
+        opacity: f32,
+        color: Vec3,
     },
 }
 

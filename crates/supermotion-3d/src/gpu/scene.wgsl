@@ -1919,3 +1919,16 @@ fn fs_reflector(input: VertexOut) -> @location(0) vec4f {
     }
     return vec4f(sample.xyz * draw.color.xyz * strength, alpha);
 }
+
+@fragment
+fn fs_contact(input: VertexOut) -> @location(0) vec4f {
+    let alpha = textureSampleLevel(transmission_map, transmission_sampler, input.uv, 0.0).x * draw.color.w;
+    if alpha <= 0.0 {
+        discard;
+    }
+    var rgb = draw.color.xyz;
+    if frame.fog.w > 0.0 {
+        rgb = mix(rgb, frame.fog.xyz, fog_amount(input.world));
+    }
+    return vec4f(rgb * alpha, alpha);
+}

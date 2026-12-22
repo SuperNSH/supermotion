@@ -302,6 +302,15 @@ impl ShadowLayer {
     }
 }
 
+pub(crate) fn depth_map(
+    casters: &[([Vec3; 3], Option<Vec4>)],
+    view_projection: Mat4,
+    size: usize,
+    threads: usize,
+) -> Vec<f32> {
+    ShadowLayer::build(casters, view_projection, size, None, threads).depth
+}
+
 fn clip_code(clip: Vec4) -> u8 {
     u8::from(clip.x < -clip.w)
         | (u8::from(clip.x > clip.w) << 1)
