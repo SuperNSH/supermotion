@@ -249,7 +249,7 @@ arithmetic is pure (`tsx/playback.ts`).
 
 `tsx/native-studio.tsx` is the window's view: a top bar, the stage, a dock and a sidebar. The stage draws the
 composition through `CompositionStage`, then the overlay layers and the guides in a sibling view over it, all inside
-one scaled, clipped frame. A group's children are nested in the group's view. Overlay layers live in the studio store in
+one scaled, clipped frame. A group's children are nested in the group's view. The [stage section](#studio-stage) describes it. Overlay layers live in the studio store in
 composition pixels and frames, save to `<entry>.studio.json` and are not written back to the entry.
 
 The studio document is split into modules, all re-exported by `native-studio-state.ts`: `-model.ts` (types, limits,
@@ -290,6 +290,39 @@ register `globalThis.__superMotionPreviewAudio` before the entry loads. Inside N
 an explicit `audioSrc`) via NSH's `AudioPlayer`, syncing seeks within `0.18 s` drift, `0.5..=2.0` playback rates, volume
 and mute controls; `preview.rs` also provides host-side `PreviewAudioPlayer` (`AudioBackend::{Afplay, Ffplay}`, slicing
 WAV frames for `afplay` seeks or using `-ss`/`-volume`/`atempo` for `ffplay`).
+
+## Studio stage
+
+`tsx/native-studio-stage.tsx` puts the parts together; each part is a file named after its job.
+
+| module | job |
+|---|---|
+| `-stage-layers`, `-style`, `-mask`, `-look` | draw a layer as the renderer does |
+| `-stage-media`, `-fonts` | image and video elements, sound of layers, the renderer's fonts |
+| `-stage-exact` | the renderer's own picture over the paused stage |
+| `-stage-view`, `-geometry` | settings, zoom, pan, matrices, hit tests |
+| `-stage-gestures`, `-transform`, `-snap` | pointer to document |
+| `-stage-gizmo`, `-guides`, `-marks`, `-hud` | handles, rulers, motion paths, pills |
+| `-stage-session`, `-text` | editing text in place |
+| `-stage-drop`, `-commands` | media drops; the commands that menus, the palette and shortcuts run |
+
+- **Live drawing.** Layers are NSH views. Colour filters, feathered or inverted masks, and the blur and shadow inside them go
+  through WGSL in a `ShaderEffect`, because AppKit's `filter` takes only blur and brightness. A `ShaderEffect` cannot see a
+  video, so a layer that holds one keeps to CSS masks and those two filters.
+- **What a frame wakes.** Each layer compares its box, transform and opacity with those of the frame before and keeps the old
+  value when they are equal. A playing frame redraws the layers that move in it, and a drag the layers it moves.
+- **Exact picture.** After 150 ms without an edit, a scrub or playback, the stage asks the host for the frame at its own
+  pixel size with the unsaved document, and shows it once it is decoded. A request belongs to one document, frame, size and
+  source version; an answer for an older one is dropped, and any change shows the live stage again at once.
+- **Gestures.** A drag works from the values at the press and writes absolute ones with `PLACE_LAYERS`. It is one undo step;
+  Escape sends `CANCEL_GESTURE`, which restores the document, the selection and the redo list.
+- **Media.** A paused video is sought to the layer's own time. While it plays, a video or a sound that is out of step with the
+  playhead is sought again. Mute and the timeline's solo are followed. NSH's `AudioPlayer` has no pan, no gain above 1, and speeds from 0.5 to 2: a pan is not heard, a
+  louder volume plays at 1, and an audio layer outside those speeds is silent. A render has none of these limits.
+
+Known differences between the live stage and the renderer, all absent from the exact picture: gradients and blend modes mix in
+the display's colour space; a blend mode or a backdrop blur inside a masked or filtered group is not blended with what is under
+the group; video without colour tags below 720 lines is read as BT.709 by AVPlayer and as BT.601 by the renderer.
 
 ## Studio documents in a render
 
