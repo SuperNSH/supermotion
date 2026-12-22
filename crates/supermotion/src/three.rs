@@ -1,13 +1,13 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::Write as _;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{
     Arc, LazyLock, Mutex, OnceLock, PoisonError, RwLock, Weak,
     atomic::{AtomicUsize, Ordering},
 };
 
 use base64::Engine as _;
-use glam::Vec2;
+use glam::{Mat4, Vec2};
 use nsh_render::{FontRegistry, SharedGpuContext, TextureSource, rasterize_svg};
 use nsh_scene::{
     DisplayItem, DisplayList,
@@ -30,7 +30,7 @@ pub(crate) const MAX_SCENE_BYTES: usize = 8 << 20;
 const MAX_RENDERED: usize = 32;
 const MAX_MESHES: usize = 256;
 const MAX_MODELS: usize = 32;
-const MAX_ANIMATED_MODELS: usize = 16;
+const MAX_MODEL_ASSETS: usize = 16;
 const MAX_TEXTURES: usize = 128;
 const MAX_ENV_MAPS: usize = 16;
 const MAX_LUTS: usize = 16;
@@ -320,7 +320,7 @@ pub(crate) struct SceneAssets {
     outlines: RwLock<FxHashMap<String, Outline>>,
     meshes: Mutex<MeshCache>,
     models: Mutex<Lru<Arc<Vec<ModelPart>>>>,
-    animated_models: Mutex<Lru<Arc<ModelAsset>>>,
+    model_assets: Mutex<Lru<Arc<ModelAsset>>>,
     textures: Mutex<Lru<Arc<Texture>>>,
     env_maps: Mutex<Lru<Arc<EnvMap>>>,
     luts: Mutex<Lru<Arc<Lut3D>>>,
@@ -337,7 +337,7 @@ impl SceneAssets {
             outlines: RwLock::default(),
             meshes: Mutex::new(MeshCache::new(MAX_MESHES)),
             models: Mutex::default(),
-            animated_models: Mutex::default(),
+            model_assets: Mutex::default(),
             textures: Mutex::default(),
             env_maps: Mutex::default(),
             luts: Mutex::default(),
@@ -703,6 +703,34 @@ fn read(assets: &AssetResolver, src: &str) -> supermotion_3d::Result<Vec<u8>> {
     std::fs::read(&path).map_err(|error| supermotion_3d::Error::new(format!("reading {}: {error}", path.display())))
 }
 
+/// The path of a file that the model `src` names, relative to the model; see `supermotion_3d::gltf_external_files`.
+pub(crate) fn model_file(assets: &AssetResolver, src: &str, name: &str) -> supermotion_3d::Result<PathBuf> {
+    if crate::remote::is_remote(src) {
+        return Err(supermotion_3d::Error::new(format!(
+            "the model {src} names the file \"{name}\": a model loaded from a URL must be one self-contained .glb"
+        )));
+    }
+    let model =
+        resolve_media(src, assets, "3D asset").map_err(|error| supermotion_3d::Error::new(error.to_string()))?;
+    let folder = model.parent().unwrap_or(assets.root());
+    supermotion_3d::resolve_gltf_file(folder, assets.root(), name)
+}
+
+fn load_model(assets: &AssetResolver, src: &str) -> supermotion_3d::Result<ModelAsset> {
+    static WARNED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+    let asset = supermotion_3d::load_gltf_asset_with(&read(assets, src)?, &mut |name| {
+        let path = model_file(assets, src, name)?;
+        std::fs::read(&path).map_err(|error| supermotion_3d::Error::new(format!("reading {}: {error}", path.display())))
+    })?;
+    if !asset.warnings().is_empty() {
+        let warning = format!("warning: 3D model {src}: {}", asset.warnings().join("; "));
+        if WARNED.lock().unwrap_or_else(PoisonError::into_inner).insert(warning.clone()) {
+            let _ = writeln!(std::io::stderr(), "{warning}");
+        }
+    }
+    Ok(asset)
+}
+
 fn read_confined_svg_asset(assets: &AssetResolver, href: &str) -> Option<Vec<u8>> {
     if href.is_empty() {
         return None;
@@ -779,6 +807,19 @@ fn depth_exceeded() -> supermotion_3d::Error {
 }
 
 impl SharedLoader<'_> {
+    fn model_asset(&self, src: &str) -> supermotion_3d::Result<Arc<ModelAsset>> {
+        if let Some(asset) = self.assets.model_assets.lock().unwrap_or_else(PoisonError::into_inner).get(src) {
+            return Ok(asset.clone());
+        }
+        let asset = Arc::new(load_model(&self.assets.assets, src)?);
+        self.assets.model_assets.lock().unwrap_or_else(PoisonError::into_inner).insert_bounded(
+            src.to_owned(),
+            asset.clone(),
+            MAX_MODEL_ASSETS,
+        );
+        Ok(asset)
+    }
+
     fn render_child_rgba(&self, scene_json: &str, width: u32, height: u32) -> supermotion_3d::Result<(Vec<u8>, u8)> {
         if self.depth >= MAX_NESTING_DEPTH {
             return Err(depth_exceeded());
@@ -814,7 +855,7 @@ impl Assets for SharedLoader<'_> {
         if let Some(parts) = self.assets.models.lock().unwrap_or_else(PoisonError::into_inner).get(src) {
             return Ok(parts.clone());
         }
-        let parts = Arc::new(supermotion_3d::load_gltf(&read(&self.assets.assets, src)?)?);
+        let parts = Arc::new(self.model_asset(src)?.evaluate(None, 0.0, false)?);
         self.assets.models.lock().unwrap_or_else(PoisonError::into_inner).insert_bounded(
             src.to_owned(),
             parts.clone(),
@@ -829,19 +870,9 @@ impl Assets for SharedLoader<'_> {
         clip: Option<ClipSelector<'_>>,
         time: f32,
         looping: bool,
+        nodes: &[(String, Mat4)],
     ) -> supermotion_3d::Result<Vec<ModelPart>> {
-        if let Some(asset) =
-            self.assets.animated_models.lock().unwrap_or_else(PoisonError::into_inner).get(src).cloned()
-        {
-            return asset.evaluate(clip, time, looping);
-        }
-        let asset = Arc::new(supermotion_3d::load_gltf_asset(&read(&self.assets.assets, src)?)?);
-        self.assets.animated_models.lock().unwrap_or_else(PoisonError::into_inner).insert_bounded(
-            src.to_owned(),
-            asset.clone(),
-            MAX_ANIMATED_MODELS,
-        );
-        asset.evaluate(clip, time, looping)
+        self.model_asset(src)?.pose(clip, time, looping, nodes)
     }
 
     fn texture(&mut self, src: &str) -> supermotion_3d::Result<Arc<Texture>> {
@@ -1242,10 +1273,12 @@ mod tests {
         std::fs::write(dir.path().join("slider.gltf"), SLIDER_GLTF).unwrap();
         let mut loader =
             super::SharedLoader { assets: &scenes.scene_assets, gpu: None, depth: 0, max_subtree_depth: 0 };
-        let start = loader.animated_model("slider.gltf", Some(ClipSelector::Name("Slide")), 0.0, true).expect("poses");
-        let middle = loader.animated_model("slider.gltf", Some(ClipSelector::Name("Slide")), 0.5, true).expect("poses");
-        let spin = loader.animated_model("slider.gltf", Some(ClipSelector::Index(1)), 0.5, true).expect("poses");
-        let held = scenes.scene_assets.animated_models.lock().unwrap();
+        let start =
+            loader.animated_model("slider.gltf", Some(ClipSelector::Name("Slide")), 0.0, true, &[]).expect("poses");
+        let middle =
+            loader.animated_model("slider.gltf", Some(ClipSelector::Name("Slide")), 0.5, true, &[]).expect("poses");
+        let spin = loader.animated_model("slider.gltf", Some(ClipSelector::Index(1)), 0.5, true, &[]).expect("poses");
+        let held = scenes.scene_assets.model_assets.lock().unwrap();
         assert_eq!(held.len(), 1, "the model is parsed once for every clip and time");
         drop(held);
         assert_eq!(start[0].matrix.transform_point3(Vec3::ZERO), Vec3::new(-1.5, 0.0, 0.0));
@@ -1253,7 +1286,7 @@ mod tests {
         assert!(Arc::ptr_eq(&start[0].mesh, &middle[0].mesh), "a rigid pose reuses the parsed mesh");
         assert_ne!(spin[0].matrix.transform_vector3(Vec3::X), Vec3::X, "index 1 is the Spin clip");
         let error = loader
-            .animated_model("slider.gltf", Some(ClipSelector::Name("Nope")), 0.0, true)
+            .animated_model("slider.gltf", Some(ClipSelector::Name("Nope")), 0.0, true, &[])
             .err()
             .expect("no such clip")
             .message()

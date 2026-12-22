@@ -38,7 +38,7 @@ const RADIANCE: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 const GLOW: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const OUTPUT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
-const VERTEX_FLOATS: usize = 15;
+const VERTEX_FLOATS: usize = 17;
 const INSTANCE_FLOATS: usize = 29;
 const DRAW_BYTES: u64 = 416;
 const SHADER_PARAMS_BYTES: u64 = 16 + 16 * MAX_SHADER_UNIFORMS as u64;
@@ -2360,7 +2360,7 @@ impl GpuRenderer {
             let start = (world_floats.len() / VERTEX_FLOATS) as u32;
             for tri in reflector_quad(rw, rd, &matrix, normal) {
                 for v in tri {
-                    world_floats.extend_from_slice(&vertex(v.world, v.normal, v.uv, v.color, Vec3::ZERO));
+                    world_floats.extend_from_slice(&vertex(v.world, v.normal, [v.uv, v.uv1], v.color, Vec3::ZERO));
                 }
             }
             let mat = Material {
@@ -5412,8 +5412,14 @@ fn depth_state(write: bool, test: bool) -> wgpu::DepthStencilState {
 }
 
 fn vertex_layout() -> wgpu::VertexBufferLayout<'static> {
-    const ATTRIBUTES: [wgpu::VertexAttribute; 5] =
-        wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2, 3 => Float32x4, 4 => Float32x3];
+    const ATTRIBUTES: [wgpu::VertexAttribute; 6] = wgpu::vertex_attr_array![
+        0 => Float32x3,
+        1 => Float32x3,
+        2 => Float32x2,
+        3 => Float32x4,
+        4 => Float32x3,
+        13 => Float32x2
+    ];
     wgpu::VertexBufferLayout {
         array_stride: (VERTEX_FLOATS * 4) as u64,
         step_mode: wgpu::VertexStepMode::Vertex,
@@ -5634,10 +5640,10 @@ fn bloom_scale_used(bloom: Option<&PreparedBloom>) -> u32 {
     bloom.map_or(0, |b| b.glow_scale)
 }
 
-fn vertex(position: Vec3, normal: Vec3, uv: Vec2, color: Vec4, bary: Vec3) -> [f32; VERTEX_FLOATS] {
+fn vertex(position: Vec3, normal: Vec3, [uv, uv1]: [Vec2; 2], color: Vec4, bary: Vec3) -> [f32; VERTEX_FLOATS] {
     [
         position.x, position.y, position.z, normal.x, normal.y, normal.z, uv.x, uv.y, color.x, color.y, color.z,
-        color.w, bary.x, bary.y, bary.z,
+        color.w, bary.x, bary.y, bary.z, uv1.x, uv1.y,
     ]
 }
 
@@ -5648,7 +5654,7 @@ fn upload_mesh(device: &wgpu::Device, mesh: &Mesh, shape: Shape) -> Geometry {
         vertex(
             mesh.positions[index],
             normal,
-            mesh.uvs.get(index).copied().unwrap_or(Vec2::ZERO),
+            [&mesh.uvs, &mesh.uvs1].map(|uvs| uvs.get(index).copied().unwrap_or(Vec2::ZERO)),
             mesh.colors.get(index).copied().unwrap_or(Vec4::ONE),
             bary,
         )
@@ -5690,8 +5696,9 @@ fn upload_mesh(device: &wgpu::Device, mesh: &Mesh, shape: Shape) -> Geometry {
 
 fn push_world_tri(out: &mut Vec<WorldTriangle>, material: usize, corners: [crate::raster::WVertex; 3], key: f32) {
     out.push(WorldTriangle {
-        corners: [0, 1, 2]
-            .map(|k| vertex(corners[k].world, corners[k].normal, corners[k].uv, corners[k].color, CORNERS[k])),
+        corners: [0, 1, 2].map(|k| {
+            vertex(corners[k].world, corners[k].normal, [corners[k].uv, corners[k].uv1], corners[k].color, CORNERS[k])
+        }),
         key,
         material,
     });
@@ -5816,6 +5823,8 @@ fn same_material(a: &Material, b: &Material) -> bool {
         && same_opt_tex(&a.normal_map, &b.normal_map)
         && same_opt_tex(&a.roughness_map, &b.roughness_map)
         && same_opt_tex(&a.ao_map, &b.ao_map)
+        && a.normal_scale.to_bits() == b.normal_scale.to_bits()
+        && a.ao_strength.to_bits() == b.ao_strength.to_bits()
         && a.metalness_from_roughness == b.metalness_from_roughness
         && a.unlit == b.unlit
         && a.blending == b.blending
@@ -5899,7 +5908,7 @@ fn world_triangles(
             vertex(
                 world[k],
                 normal,
-                mesh.uvs.get(source).copied().unwrap_or(Vec2::ZERO),
+                [&mesh.uvs, &mesh.uvs1].map(|uvs| uvs.get(source).copied().unwrap_or(Vec2::ZERO)),
                 mesh.colors.get(source).copied().unwrap_or(Vec4::ONE) * tint,
                 CORNERS[k],
             )
@@ -5926,8 +5935,15 @@ fn line_triangles(points: &[Vec3], width: f32, matrix: &Mat4, eye: Vec3, index: 
         for corners in [[quad[0], quad[1], quad[2]], [quad[0], quad[2], quad[3]]] {
             let centroid = (corners[0].world + corners[1].world + corners[2].world) / 3.0;
             out.push(WorldTriangle {
-                corners: [0, 1, 2]
-                    .map(|k| vertex(corners[k].world, corners[k].normal, corners[k].uv, corners[k].color, CORNERS[k])),
+                corners: [0, 1, 2].map(|k| {
+                    vertex(
+                        corners[k].world,
+                        corners[k].normal,
+                        [corners[k].uv, corners[k].uv1],
+                        corners[k].color,
+                        CORNERS[k],
+                    )
+                }),
                 key: centroid.distance_squared(eye),
                 material: index,
             });
@@ -5962,8 +5978,15 @@ fn line_segment_triangles(
         for corners in [[quad[0], quad[1], quad[2]], [quad[0], quad[2], quad[3]]] {
             let centroid = (corners[0].world + corners[1].world + corners[2].world) / 3.0;
             out.push(WorldTriangle {
-                corners: [0, 1, 2]
-                    .map(|k| vertex(corners[k].world, corners[k].normal, corners[k].uv, corners[k].color, CORNERS[k])),
+                corners: [0, 1, 2].map(|k| {
+                    vertex(
+                        corners[k].world,
+                        corners[k].normal,
+                        [corners[k].uv, corners[k].uv1],
+                        corners[k].color,
+                        CORNERS[k],
+                    )
+                }),
                 key: centroid.distance_squared(eye),
                 material: index,
             });
@@ -6212,6 +6235,10 @@ fn uv_xform(texture: Option<&Arc<Texture>>) -> [f32; 4] {
     }
 }
 
+fn uv_set(texture: Option<&Arc<Texture>>) -> u32 {
+    texture.map_or(0, |texture| u32::from(texture.uv_set != 0))
+}
+
 fn push_draw(bytes: &mut Vec<u8>, material: &Material, matrix: &Mat4, mirrored: bool, alignment: u64) {
     let start = bytes.len();
     let stride = alignment as usize;
@@ -6230,7 +6257,12 @@ fn push_draw(bytes: &mut Vec<u8>, material: &Material, matrix: &Mat4, mirrored: 
     let ao_repeat = material.ao_map.as_ref().map_or(Vec2::ONE, |t| t.repeat);
     draw.f32s(&[material.clearcoat, material.clearcoat_roughness, ao_repeat.x, ao_repeat.y]);
     draw.vec4(material.sheen_color.extend(material.sheen));
-    draw.vec4(Vec4::new(material.iridescence, material.iridescence_ior, material.iridescence_thickness, 0.0));
+    draw.vec4(Vec4::new(
+        material.iridescence,
+        material.iridescence_ior,
+        material.iridescence_thickness,
+        material.normal_scale,
+    ));
     let albedo_repeat = material.texture.as_ref().map_or(Vec2::ONE, |t| t.repeat);
     let emissive_repeat = material.emissive_map.as_ref().map_or(Vec2::ONE, |t| t.repeat);
     let normal_repeat = material.normal_map.as_ref().map_or(Vec2::ONE, |t| t.repeat);
@@ -6254,7 +6286,11 @@ fn push_draw(bytes: &mut Vec<u8>, material: &Material, matrix: &Mat4, mirrored: 
         | (u32::from(material.ao_map.is_some()) << 9)
         | (u32::from(material.clip_plane.is_some()) << 10)
         | (u32::from(material.point_disc) << 11)
-        | ((material.toon_steps & 31) << 12);
+        | ((material.toon_steps & 31) << 12)
+        | (uv_set(material.emissive_map.as_ref()) << 17)
+        | (uv_set(material.normal_map.as_ref()) << 18)
+        | (uv_set(material.roughness_map.as_ref()) << 19)
+        | (uv_set(material.ao_map.as_ref()) << 20);
     draw.u32s(&[mode, u32::from(material.wireframe), u32::from(material.double_sided), bits]);
     draw.vec4(material.clip_plane.map_or(Vec4::ZERO, |plane| plane / plane.truncate().length()));
     draw.f32s(&[
@@ -6263,10 +6299,10 @@ fn push_draw(bytes: &mut Vec<u8>, material: &Material, matrix: &Mat4, mirrored: 
         material.thickness,
         attenuation_ratio(material.attenuation_distance),
     ]);
-    draw.f32s(&[material.attenuation_color.x, material.attenuation_color.y, material.attenuation_color.z, 0.0]);
+    draw.vec4(material.attenuation_color.extend(material.ao_strength));
     let (aniso_sin, aniso_cos) =
         if material.anisotropy > 0.0 { material.anisotropy_rotation.sin_cos() } else { (0.0, 1.0) };
-    draw.f32s(&[material.anisotropy, aniso_cos, aniso_sin, 0.0]);
+    draw.f32s(&[material.anisotropy, aniso_cos, aniso_sin, material.f0()]);
 }
 
 fn frame_uniform_with(

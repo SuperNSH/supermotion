@@ -79,6 +79,7 @@ struct VertexIn {
     @location(2) uv: vec2f,
     @location(3) color: vec4f,
     @location(4) bary: vec3f,
+    @location(13) uv1: vec2f,
 }
 
 struct InstanceIn {
@@ -99,6 +100,7 @@ struct VertexOut {
     @location(2) @interpolate(perspective, centroid) uv: vec2f,
     @location(3) @interpolate(perspective, centroid) color: vec4f,
     @location(4) bary: vec3f,
+    @location(5) @interpolate(perspective, centroid) uv1: vec2f,
 }
 
 struct VertexPlainIn {
@@ -142,6 +144,7 @@ fn vs_main(vertex: VertexIn) -> VertexOut {
     out.world = world.xyz;
     out.normal = normalize_or(normal_matrix * vertex.normal, vec3f(0.0, 1.0, 0.0));
     out.uv = vertex.uv;
+    out.uv1 = vertex.uv1;
     out.color = vertex.color;
     out.bary = vertex.bary;
     return out;
@@ -180,6 +183,7 @@ fn vs_instanced(vertex: VertexIn, inst: InstanceIn) -> VertexOut {
     out.world = world.xyz;
     out.normal = normalize_or(normal_matrix * vertex.normal, vec3f(0.0, 1.0, 0.0));
     out.uv = vertex.uv;
+    out.uv1 = vertex.uv1;
     out.color = vertex.color * inst.color;
     out.bary = vertex.bary;
     return out;
@@ -1018,7 +1022,7 @@ fn shade(
     let one_minus_alpha2 = 1.0 - alpha2;
     let nv2 = nv * nv;
     let nv_term = sqrt(nv2 * one_minus_alpha2 + alpha2);
-    let f0 = mix(vec3f(0.04), albedo, metalness);
+    let f0 = mix(vec3f(draw.aniso.w), albedo, metalness);
     let diffuse_albedo = albedo * (1.0 - metalness);
     let diffuse_div_pi = diffuse_albedo * (1.0 / PI);
     let diffuse_scale = 1.0 - transmission;
@@ -1388,7 +1392,7 @@ fn shade_no_coat(
     let alpha2 = alpha * alpha;
     let one_minus_alpha2 = 1.0 - alpha2;
     let nv_term = sqrt(nv * nv * one_minus_alpha2 + alpha2);
-    let f0 = mix(vec3f(0.04), albedo, metalness);
+    let f0 = mix(vec3f(draw.aniso.w), albedo, metalness);
     let diffuse_albedo = albedo * (1.0 - metalness);
     let diffuse_div_pi = diffuse_albedo * (1.0 / PI);
     let brdf = env_brdf(roughness, nv);
@@ -1709,7 +1713,8 @@ fn fs_shadow_catcher(input: VertexOutShadow, @builtin(front_facing) front_facing
 }
 
 fn perturb_normal(dp1: vec3f, dp2: vec3f, duv1: vec2f, duv2: vec2f, normal: vec3f, map_sample: vec3f) -> vec3f {
-    let ts = map_sample * 2.0 - vec3f(1.0);
+    let scale = draw.iridescence.w;
+    let ts = (map_sample * 2.0 - vec3f(1.0)) * vec3f(scale, scale, 1.0);
     let det = duv1.x * duv2.y - duv1.y * duv2.x;
     if abs(det) < 1e-12 {
         return normal;
@@ -1738,8 +1743,13 @@ fn shade_main(input: VertexOut, front_facing: bool) -> ShadedMain {
     let dp1 = dpdx(input.world);
     let dp2 = dpdy(input.world);
     let safe_uv = select(vec2f(0.0), input.uv, input.uv == input.uv & abs(input.uv) < vec2f(3.0e38));
-    let duv1 = dpdx(safe_uv);
-    let duv2 = dpdy(safe_uv);
+    let safe_uv1 = select(vec2f(0.0), input.uv1, input.uv1 == input.uv1 & abs(input.uv1) < vec2f(3.0e38));
+    let emissive_uv = select(safe_uv, safe_uv1, (draw.flags.w & 0x20000u) != 0u);
+    let normal_uv = select(safe_uv, safe_uv1, (draw.flags.w & 0x40000u) != 0u);
+    let roughness_uv = select(safe_uv, safe_uv1, (draw.flags.w & 0x80000u) != 0u);
+    let ao_uv = select(safe_uv, safe_uv1, (draw.flags.w & 0x100000u) != 0u);
+    let duv1 = dpdx(normal_uv);
+    let duv2 = dpdy(normal_uv);
     let wireframe = draw.flags.y != 0u;
     let double_sided = draw.flags.z != 0u;
     let mirrored = (draw.flags.w & 2u) != 0u;
@@ -1798,14 +1808,14 @@ fn shade_main(input: VertexOut, front_facing: bool) -> ShadedMain {
     var roughness = 0.0;
     if !wireframe {
         if (draw.flags.w & 64u) != 0u {
-            let uv = transform_uv(safe_uv, draw.uv_repeat_1.xy, draw.uv_xform_normal);
+            let uv = transform_uv(normal_uv, draw.uv_repeat_1.xy, draw.uv_xform_normal);
             let n_sample = textureSampleLevel(normal_map, normal_sampler, uv, 0.0).xyz;
             normal = perturb_normal(dp1, dp2, duv1, duv2, normal, n_sample);
         }
         var metalness = draw.surface.x;
         roughness = draw.surface.y;
         if (draw.flags.w & 128u) != 0u {
-            let uv = transform_uv(safe_uv, draw.uv_repeat_1.zw, draw.uv_xform_roughness);
+            let uv = transform_uv(roughness_uv, draw.uv_repeat_1.zw, draw.uv_xform_roughness);
             let r_sample = textureSampleLevel(roughness_map, roughness_sampler, uv, 0.0);
             roughness *= r_sample.y;
             if (draw.flags.w & 256u) != 0u {
@@ -1814,13 +1824,14 @@ fn shade_main(input: VertexOut, front_facing: bool) -> ShadedMain {
         }
         var emissive = draw.emissive.xyz;
         if (draw.flags.w & 32u) != 0u {
-            let uv = transform_uv(safe_uv, draw.uv_repeat_0.zw, draw.uv_xform_emissive);
+            let uv = transform_uv(emissive_uv, draw.uv_repeat_0.zw, draw.uv_xform_emissive);
             emissive *= textureSampleLevel(emissive_map, emissive_sampler, uv, 0.0).xyz;
         }
         var ao = 1.0;
         if (draw.flags.w & 512u) != 0u {
-            let uv = transform_uv(safe_uv, draw.coat.zw, draw.uv_xform_ao);
-            ao = textureSampleLevel(ao_map, ao_sampler, uv, 0.0).x;
+            let uv = transform_uv(ao_uv, draw.coat.zw, draw.uv_xform_ao);
+            let strength = draw.attenuation.w;
+            ao = textureSampleLevel(ao_map, ao_sampler, uv, 0.0).x * strength + (1.0 - strength);
         }
         let receive = (draw.flags.w & 4u) == 0u;
         shaded = shade(

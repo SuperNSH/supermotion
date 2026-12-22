@@ -313,6 +313,7 @@ pub fn polygon(points: &[Vec2]) -> Result<Mesh> {
         positions: Vec::with_capacity(n_pts),
         normals: Vec::with_capacity(n_pts),
         uvs: Vec::with_capacity(n_pts),
+        uvs1: Vec::new(),
         colors: Vec::new(),
         indices: Vec::with_capacity(n_pts.saturating_sub(2) * 3),
     };
@@ -1000,6 +1001,7 @@ fn subdivided_polyhedron(triangles: Vec<[Vec3; 3]>, radius: f32, detail: u32) ->
         positions: Vec::with_capacity(out_len),
         normals: Vec::with_capacity(out_len),
         uvs: Vec::with_capacity(out_len),
+        uvs1: Vec::new(),
         colors: Vec::new(),
         indices: Vec::with_capacity(out_len),
     };

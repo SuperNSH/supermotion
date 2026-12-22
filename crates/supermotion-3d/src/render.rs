@@ -492,6 +492,7 @@ fn ingest_mesh(
             world: matrix.transform_point3(mesh.positions[index]),
             normal: (normal_matrix * mesh.normals[index]).normalize_or(Vec3::Y),
             uv: mesh.uvs.get(index).copied().unwrap_or(Vec2::ZERO),
+            uv1: mesh.uvs1.get(index).copied().unwrap_or(Vec2::ZERO),
             color: mesh.colors.get(index).copied().unwrap_or(Vec4::ONE) * tint,
         })
         .collect();
@@ -733,7 +734,13 @@ pub(crate) fn point_quads(
         let rx = right * half;
         let uy = up * half;
         let vertex_color = colors.get(index).copied().unwrap_or(Vec4::ONE);
-        let make = |offset: Vec3, uv: Vec2| WVertex { world: world_center + offset, normal, uv, color: vertex_color };
+        let make = |offset: Vec3, uv: Vec2| WVertex {
+            world: world_center + offset,
+            normal,
+            uv,
+            uv1: Vec2::ZERO,
+            color: vertex_color,
+        };
         let bl = make(-rx - uy, Vec2::new(0.0, 1.0));
         let br = make(rx - uy, Vec2::new(1.0, 1.0));
         let tr = make(rx + uy, Vec2::new(1.0, 0.0));
@@ -803,6 +810,7 @@ pub(crate) fn sprite_quad(
         world: world_center + axis_x * lx + axis_y * ly,
         normal,
         uv,
+        uv1: Vec2::ZERO,
         color: Vec4::ONE,
     };
     let bl = make(x0, y0, Vec2::new(0.0, 1.0));
@@ -817,7 +825,7 @@ pub(crate) fn sprite_quad(
 const MITRE_MIN_COS: f32 = 0.2;
 
 pub(crate) fn line_vertex(position: Vec3, eye: Vec3, uv: Vec2) -> WVertex {
-    WVertex { world: position, normal: (eye - position).normalize_or(Vec3::Z), uv, color: Vec4::ONE }
+    WVertex { world: position, normal: (eye - position).normalize_or(Vec3::Z), uv, uv1: Vec2::ZERO, color: Vec4::ONE }
 }
 
 fn push_line_quad(
@@ -895,6 +903,7 @@ pub(crate) fn reflector_quad(width: f32, depth: f32, matrix: &Mat4, normal: Vec3
         world: matrix.transform_point3(Vec3::new(x, 0.0, z)),
         normal,
         uv,
+        uv1: Vec2::ZERO,
         color: Vec4::ONE,
     };
     let bl = make(-hw, hd, Vec2::new(0.0, 1.0));

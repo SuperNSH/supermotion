@@ -2237,3 +2237,109 @@ fn pcss_and_cube_lut_asset_render_with_parity_determinism_and_validation() {
         );
     }
 }
+
+/// `overrides.tsx` beside `model/quad.gltf`, a double-sided quad seen from behind whose buffer and white and blue
+/// texture are separate files.
+fn overrides_app() -> (tempfile::TempDir, PathBuf) {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let app = dir.path().join("app");
+    let model = app.join("model");
+    std::fs::create_dir_all(&model).expect("a folder");
+    let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/three/overrides.tsx");
+    std::fs::copy(fixture, app.join("overrides.tsx")).expect("the fixture");
+    let floats: [f32; 20] = [-1., 1., 0., 1., 1., 0., 1., -1., 0., -1., -1., 0., 0., 0., 1., 0., 1., 1., 0., 1.];
+    let mut buffer: Vec<u8> = floats.iter().flat_map(|value| value.to_le_bytes()).collect();
+    buffer.extend([0, 2, 1, 0, 3, 2]);
+    std::fs::write(model.join("quad.bin"), &buffer).expect("the buffer");
+    let mut texture = Vec::new();
+    let mut encoder = png::Encoder::new(&mut texture, 2, 1);
+    encoder.set_color(png::ColorType::Rgb);
+    encoder.write_header().expect("a header").write_image_data(&[255, 255, 255, 0, 0, 255]).expect("pixels");
+    std::fs::write(dir.path().join("secret.png"), &texture).expect("a file outside the app");
+    std::fs::write(model.join("half blue.png"), texture).expect("the texture");
+    let document = |image: &str| {
+        json!({
+            "asset": {"version": "2.0"},
+            "nodes": [{"name": "Lid", "mesh": 0}],
+            "meshes": [{"name": "Panel", "primitives": [
+                {"attributes": {"POSITION": 0, "TEXCOORD_0": 1}, "indices": 2, "material": 0}
+            ]}],
+            "materials": [{
+                "name": "Screen",
+                "doubleSided": true,
+                "pbrMetallicRoughness": {"metallicFactor": 0, "baseColorTexture": {"index": 0}},
+                "extensions": {"KHR_materials_clearcoat": {"clearcoatTexture": {"index": 0}}}
+            }],
+            "samplers": [{"magFilter": 9728}],
+            "images": [{"uri": image}],
+            "textures": [{"source": 0, "sampler": 0}],
+            "buffers": [{"byteLength": buffer.len(), "uri": "quad.bin"}],
+            "bufferViews": [
+                {"buffer": 0, "byteLength": 48},
+                {"buffer": 0, "byteOffset": 48, "byteLength": 32},
+                {"buffer": 0, "byteOffset": 80, "byteLength": 6}
+            ],
+            "accessors": [
+                {"bufferView": 0, "componentType": 5126, "count": 4, "type": "VEC3", "min": [-1, -1, 0], "max": [1, 1, 0]},
+                {"bufferView": 1, "componentType": 5126, "count": 4, "type": "VEC2"},
+                {"bufferView": 2, "componentType": 5121, "count": 6, "type": "SCALAR"}
+            ]
+        })
+        .to_string()
+    };
+    std::fs::write(model.join("quad.gltf"), document("half%20blue.png")).expect("the model");
+    std::fs::write(model.join("escape.gltf"), document("../../secret.png")).expect("the model");
+    (dir, app)
+}
+
+#[test]
+fn a_gltf_with_external_files_takes_overrides_by_name_that_keep_the_rest_of_its_material() {
+    let (_dir, app) = overrides_app();
+    let still = |props: serde_json::Value, renderer: Renderer| {
+        let out = app.join("still.png");
+        let mut job = StillJob::new(app.join("overrides.tsx"), &out);
+        job.props = Some(props);
+        job.renderer = renderer;
+        render_still(&job).map(|_| decode_still(&out))
+    };
+    let (white, blue, green, black) = ([255; 3], [0, 0, 255], [0, 255, 0], [0; 3]);
+    for renderer in [Renderer::Cpu, Renderer::Gpu] {
+        for (props, left, right) in [
+            (json!({}), blue, white),
+            (json!({"material": "Screen"}), black, green),
+            (json!({"material": "Panel"}), black, green),
+            (json!({"material": "0"}), black, green),
+            (json!({"node": "Lid"}), black, blue),
+        ] {
+            let (width, pixels) = still(props.clone(), renderer).expect("renders");
+            for (x, expected) in [(60, left), (100, right)] {
+                let found = pixel_at(width, &pixels, x, 60);
+                assert!(
+                    (0..3).all(|channel| found[channel].abs_diff(expected[channel]) <= 2),
+                    "{renderer:?} {props} at {x}: {found:?}, not {expected:?}"
+                );
+            }
+        }
+    }
+    let message = still(json!({"material": "Glass"}), Renderer::Cpu).expect_err("no such material").to_string();
+    assert!(message.contains("\"Glass\"") && message.contains("materials \"Screen\""), "{message}");
+    let message = still(json!({"src": "model/escape.gltf"}), Renderer::Cpu).expect_err("escapes").to_string();
+    assert!(message.contains("Mesh") && message.contains("outside its folder and the app"), "{message}");
+}
+
+#[test]
+fn a_model_field_that_is_not_drawn_prints_one_warning() {
+    let (_dir, app) = overrides_app();
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_supermotion"))
+        .arg("still")
+        .arg(app.join("overrides.tsx"))
+        .arg("-o")
+        .arg(app.join("still.png"))
+        .output()
+        .expect("the command runs");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    let warning =
+        "warning: 3D model model/quad.gltf: material \"Screen\" ignores clearcoatTexture (KHR_materials_clearcoat)";
+    assert_eq!(stderr.matches(warning).count(), 1, "{stderr}");
+}

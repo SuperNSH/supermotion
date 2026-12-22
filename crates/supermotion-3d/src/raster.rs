@@ -12,6 +12,7 @@ pub(crate) struct WVertex {
     pub world: Vec3,
     pub normal: Vec3,
     pub uv: Vec2,
+    pub uv1: Vec2,
     pub color: Vec4,
 }
 
@@ -47,6 +48,7 @@ impl Clipped {
                 world: a.world.lerp(b.world, t),
                 normal: a.normal.lerp(b.normal, t),
                 uv: a.uv.lerp(b.uv, t),
+                uv1: a.uv1.lerp(b.uv1, t),
                 color: a.color.lerp(b.color, t),
             },
         }
@@ -67,6 +69,12 @@ pub(crate) struct ScreenTri {
     heights: [f32; 3],
     pub(crate) bounds: [u32; 4],
     key: f32,
+}
+
+impl WVertex {
+    fn uv_of(&self, map: &Texture) -> Vec2 {
+        if map.uv_set == 0 { self.uv } else { self.uv1 }
+    }
 }
 
 impl ScreenTri {
@@ -359,11 +367,13 @@ fn shade_pixel(drawing: &Drawing, tri: &ScreenTri, material: &Material, weights:
     let mut world = Vec3::ZERO;
     let mut normal = Vec3::ZERO;
     let mut uv = Vec2::ZERO;
+    let mut uv1 = Vec2::ZERO;
     let mut vertex_color = Vec4::ZERO;
     for (vertex, weight) in tri.vertices.iter().zip(lambda) {
         world += vertex.world * weight;
         normal += vertex.normal * weight;
         uv += vertex.uv * weight;
+        uv1 += vertex.uv1 * weight;
         vertex_color += vertex.color * weight;
     }
     if let Some(plane) = material.clip_plane
@@ -434,14 +444,15 @@ fn shade_pixel(drawing: &Drawing, tri: &ScreenTri, material: &Material, weights:
     let mut shaded = if material.wireframe {
         albedo
     } else {
+        let sample_map = |map: &Texture| sample_texture(map, if map.uv_set == 0 { uv } else { uv1 });
         if let Some(normal_map) = &material.normal_map {
-            let sample = sample_texture(normal_map, uv).truncate();
-            normal = perturb_normal(tri, normal, sample);
+            let uvs = tri.vertices.map(|vertex| vertex.uv_of(normal_map));
+            normal = perturb_normal(tri, uvs, normal, sample_map(normal_map).truncate(), material.normal_scale);
         }
         let mut metalness = material.metalness;
         let mut roughness = material.roughness;
         if let Some(roughness_map) = &material.roughness_map {
-            let sample = sample_texture(roughness_map, uv);
+            let sample = sample_map(roughness_map);
             roughness *= sample.y;
             if material.metalness_from_roughness {
                 metalness *= sample.z;
@@ -449,9 +460,10 @@ fn shade_pixel(drawing: &Drawing, tri: &ScreenTri, material: &Material, weights:
         }
         let mut emissive = material.emissive;
         if let Some(emissive_map) = &material.emissive_map {
-            emissive *= sample_texture(emissive_map, uv).truncate();
+            emissive *= sample_map(emissive_map).truncate();
         }
-        let ao = material.ao_map.as_ref().map_or(1.0, |ao_map| sample_texture(ao_map, uv).x);
+        let strength = material.ao_strength;
+        let ao = material.ao_map.as_ref().map_or(1.0, |ao_map| sample_map(ao_map).x * strength + (1.0 - strength));
         if material.transmission > 0.0 {
             let refraction: &Refraction =
                 drawing.refraction.expect("transmissive triangles only draw in the pass that has an opaque snapshot");
@@ -461,6 +473,7 @@ fn shade_pixel(drawing: &Drawing, tri: &ScreenTri, material: &Material, weights:
             position: world,
             normal,
             albedo,
+            f0: material.f0(),
             metalness,
             roughness,
             clearcoat: material.clearcoat,
@@ -495,12 +508,12 @@ fn shade_pixel(drawing: &Drawing, tri: &ScreenTri, material: &Material, weights:
     Some([premultiplied.x, premultiplied.y, premultiplied.z, alpha])
 }
 
-fn perturb_normal(tri: &ScreenTri, normal: Vec3, map_sample: Vec3) -> Vec3 {
-    let ts = map_sample * 2.0 - Vec3::ONE;
+fn perturb_normal(tri: &ScreenTri, uvs: [Vec2; 3], normal: Vec3, map_sample: Vec3, scale: f32) -> Vec3 {
+    let ts = (map_sample * 2.0 - Vec3::ONE) * Vec3::new(scale, scale, 1.0);
     let dp1 = tri.vertices[1].world - tri.vertices[0].world;
     let dp2 = tri.vertices[2].world - tri.vertices[0].world;
-    let duv1 = tri.vertices[1].uv - tri.vertices[0].uv;
-    let duv2 = tri.vertices[2].uv - tri.vertices[0].uv;
+    let duv1 = uvs[1] - uvs[0];
+    let duv2 = uvs[2] - uvs[0];
     let det = duv1.x * duv2.y - duv1.y * duv2.x;
     if det.abs() < 1e-12 {
         return normal;

@@ -53,6 +53,7 @@ pub(crate) struct Surface {
     pub position: Vec3,
     pub normal: Vec3,
     pub albedo: Vec3,
+    pub f0: f32,
     pub metalness: f32,
     pub roughness: f32,
     pub clearcoat: f32,
@@ -187,7 +188,7 @@ impl Lighting {
         let roughness = surface.roughness.clamp(0.04, 1.0);
         let alpha = (roughness * roughness).max(1e-3);
         let alpha2 = alpha * alpha;
-        let f0 = Vec3::splat(0.04).lerp(surface.albedo, surface.metalness);
+        let f0 = Vec3::splat(surface.f0).lerp(surface.albedo, surface.metalness);
         let diffuse_albedo = surface.albedo * (1.0 - surface.metalness);
         let diffuse_scale = 1.0 - surface.transmission;
         let brdf = env_brdf(roughness, nv);

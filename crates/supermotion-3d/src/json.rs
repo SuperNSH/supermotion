@@ -21,11 +21,26 @@ use crate::scene::{
 };
 use crate::text3d::{self, FontBook, Text3DOptions, TextAlign};
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct ModelPart {
     pub mesh: Arc<Mesh>,
     pub material: Material,
     pub matrix: Mat4,
+    pub names: PartNames,
+}
+
+/// The names a model gives a part, which `materialOverrides` and `nodeOverrides` match.
+#[derive(Clone, Debug, Default)]
+pub struct PartNames {
+    pub material: Option<Arc<str>>,
+    pub mesh: Option<Arc<str>>,
+    pub node: Option<Arc<str>>,
+}
+
+impl PartNames {
+    fn by_kind(&self) -> [(&'static str, Option<&str>); 3] {
+        [("materials", self.material.as_deref()), ("meshes", self.mesh.as_deref()), ("nodes", self.node.as_deref())]
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -36,14 +51,25 @@ pub enum SvgEmbed {
 
 pub trait Assets {
     fn model(&mut self, src: &str) -> Result<Arc<Vec<ModelPart>>>;
+    /// The parts of `src` posed by a clip and by `nodes`, as [`crate::ModelAsset::pose`] does. This default has no
+    /// node hierarchy: it ignores the clip and takes part indexes only.
     fn animated_model(
         &mut self,
         src: &str,
         _clip: Option<ClipSelector<'_>>,
         _time: f32,
         _looping: bool,
+        nodes: &[(String, Mat4)],
     ) -> Result<Vec<ModelPart>> {
-        Ok((*self.model(src)?).clone())
+        let mut parts = (*self.model(src)?).clone();
+        for (key, transform) in nodes {
+            let count = parts.len();
+            let part = key.parse::<usize>().ok().and_then(|index| parts.get_mut(index)).ok_or_else(|| {
+                gltf_model::unknown_name(&format!("model nodeOverrides: the model has no node \"{key}\""), &[], count)
+            })?;
+            part.matrix *= *transform;
+        }
+        Ok(parts)
     }
     fn texture(&mut self, src: &str) -> Result<Arc<Texture>>;
     fn env_map(&mut self, src: &str) -> Result<Arc<EnvMap>> {
@@ -349,57 +375,45 @@ fn shapes(
                     }
                 },
             };
-            let animated = match fields.get("animationTime").filter(|v| !v.is_null()) {
+            let node_overrides = parse_node_overrides(fields.get("nodeOverrides")).map_err(fail)?;
+            let posed = match fields.get("animationTime").filter(|v| !v.is_null()) {
                 None => {
                     if animation.is_some() {
                         return Err(fail(Error::new("model animation needs animationTime")));
                     }
-                    None
+                    if node_overrides.is_empty() {
+                        assets.model(src).map_err(fail)?
+                    } else {
+                        Arc::new(assets.animated_model(src, None, 0.0, false, &node_overrides).map_err(fail)?)
+                    }
                 }
                 Some(value) => {
                     let time = number(Some(value), "model animationTime").map_err(fail)?;
                     let looping = flag(fields.get("animationLoop"), "model animationLoop", true).map_err(fail)?;
-                    Some(assets.animated_model(src, animation, time, looping).map_err(fail)?)
+                    Arc::new(assets.animated_model(src, animation, time, looping, &node_overrides).map_err(fail)?)
                 }
             };
             let override_material = match fields.get("material") {
                 None | Some(Value::Null) => None,
                 Some(_) => Some(material(fields.get("material"), assets).map_err(fail)?),
             };
-            let material_overrides = parse_material_overrides(fields.get("materialOverrides"), assets).map_err(fail)?;
-            let node_overrides = parse_node_overrides(fields.get("nodeOverrides")).map_err(fail)?;
+            let mut materials: Vec<Material> =
+                posed.iter().map(|part| override_material.clone().unwrap_or_else(|| part.material.clone())).collect();
+            apply_material_overrides(fields.get("materialOverrides"), &posed, &mut materials, assets).map_err(fail)?;
             let instances = match fields.get("instances").filter(|v| !v.is_null()) {
                 Some(value) => Some(parse_instances(value).map_err(fail)?),
                 None => None,
             };
-            let mut add = |parts: &[ModelPart]| {
-                out.reserve(parts.len());
-                for (part_index, part) in parts.iter().enumerate() {
-                    let key = part_index.to_string();
-                    let mat = material_overrides
-                        .get(&key)
-                        .cloned()
-                        .or_else(|| override_material.clone())
-                        .unwrap_or_else(|| part.material.clone());
-                    // Apply override in the part's local space before the model transform.
-                    let local_matrix =
-                        node_overrides.get(&key).map_or(part.matrix, |override_m| part.matrix * *override_m);
-                    let part_matrix = matrix * local_matrix;
-                    match &instances {
-                        None => out.push(Object::Mesh { mesh: part.mesh.clone(), matrix: part_matrix, material: mat }),
-                        Some(list) if list.is_empty() => {}
-                        Some(list) => out.push(Object::InstancedMesh {
-                            mesh: part.mesh.clone(),
-                            matrix: part_matrix,
-                            material: mat,
-                            instances: list.clone(),
-                        }),
+            out.reserve(posed.len());
+            for (part, material) in posed.iter().zip(materials) {
+                let (mesh, matrix) = (part.mesh.clone(), matrix * part.matrix);
+                match &instances {
+                    None => out.push(Object::Mesh { mesh, matrix, material }),
+                    Some(list) if list.is_empty() => {}
+                    Some(list) => {
+                        out.push(Object::InstancedMesh { mesh, matrix, material, instances: list.clone() });
                     }
                 }
-            };
-            match &animated {
-                Some(parts) => add(parts),
-                None => add(&assets.model(src).map_err(fail)?),
             }
             Ok(())
         }
@@ -884,29 +898,46 @@ fn light(value: &Value) -> Result<Light> {
 }
 
 fn material(value: Option<&Value>, assets: &mut dyn Assets) -> Result<Material> {
-    let mut material = Material::default();
+    material_over(Material::default(), value, assets)
+}
+
+/// `base` with the fields that `value` sets.
+fn material_over(base: Material, value: Option<&Value>, assets: &mut dyn Assets) -> Result<Material> {
+    let mut material = base;
     let Some(value) = value.filter(|value| !value.is_null()) else {
         return Ok(material);
     };
     let fields = object(value, "material")?;
-    let base = match fields.get("color") {
-        None | Some(Value::Null) => Vec4::ONE,
-        Some(_) => color4(fields.get("color"), "material color")?,
+    let color = match fields.get("color") {
+        None | Some(Value::Null) => None,
+        Some(_) => Some(color4(fields.get("color"), "material color")?),
     };
     let opacity = match fields.get("opacity") {
-        None | Some(Value::Null) => 1.0,
-        Some(_) => unit(fields.get("opacity"), "material opacity")?,
+        None | Some(Value::Null) => None,
+        Some(_) => Some(unit(fields.get("opacity"), "material opacity")?),
     };
-    material.color = Vec4::new(base.x, base.y, base.z, base.w * opacity);
-    material.metalness = unit_or(fields.get("metalness"), "material metalness", 0.0)?;
-    material.roughness = unit_or(fields.get("roughness"), "material roughness", 0.5)?.max(0.04);
+    if color.is_some() || opacity.is_some() {
+        // why: an opaque material ignores its own alpha, so it must not surface through an override
+        let opaque = material.alpha_mode == AlphaMode::Opaque;
+        let base_opacity = if opaque { 1.0 } else { material.color.w };
+        let color = color.unwrap_or(material.color.truncate().extend(1.0));
+        material.color = color.truncate().extend(color.w * opacity.unwrap_or(base_opacity));
+        if opaque && material.color.w < 1.0 {
+            material.alpha_mode = AlphaMode::Blend;
+        }
+    }
+    material.metalness = unit_or(fields.get("metalness"), "material metalness", material.metalness)?;
+    material.roughness = unit_or(fields.get("roughness"), "material roughness", material.roughness)?.max(0.04);
     let has_explicit_emissive = fields.get("emissive").is_some_and(|v| !v.is_null());
-    material.emissive =
-        if has_explicit_emissive { color3(fields.get("emissive"), "material emissive")? } else { Vec3::ZERO };
+    if has_explicit_emissive {
+        material.emissive = color3(fields.get("emissive"), "material emissive")?;
+    }
     if let Some(value) = fields.get("shadowCatcher").filter(|value| !value.is_null()) {
         material.shadow_catcher = Some(unit(Some(value), "material shadowCatcher")?);
     }
-    material.clip_plane = clip_plane(fields.get("clipPlane"))?;
+    if let Some(plane) = clip_plane(fields.get("clipPlane"))? {
+        material.clip_plane = Some(plane);
+    }
     if let Some(value) = fields.get("clearcoat").filter(|value| !value.is_null()) {
         material.clearcoat = unit(Some(value), "material clearcoat")?;
     }
@@ -933,7 +964,7 @@ fn material(value: Option<&Value>, assets: &mut dyn Assets) -> Result<Material> 
         }
         material.toon_steps = steps as u32;
     }
-    material.transmission = unit_or(fields.get("transmission"), "material transmission", 0.0)?;
+    material.transmission = unit_or(fields.get("transmission"), "material transmission", material.transmission)?;
     if let Some(value) = fields.get("ior").filter(|value| !value.is_null()) {
         material.ior = ior(Some(value))?;
     }
@@ -961,25 +992,34 @@ fn material(value: Option<&Value>, assets: &mut dyn Assets) -> Result<Material> 
     if let Some(value) = fields.get("iridescenceThickness").filter(|value| !value.is_null()) {
         material.iridescence_thickness = ranged(Some(value), "material iridescenceThickness", 0.0, 1200.0)?;
     }
-    material.wireframe = flag(fields.get("wireframe"), "material wireframe", false)?;
-    material.flat_shading = flag(fields.get("flatShading"), "material flatShading", false)?;
-    material.double_sided = flag(fields.get("doubleSided"), "material doubleSided", false)?;
-    material.unlit = flag(fields.get("unlit"), "material unlit", false)?;
-    material.blending = match fields.get("blending").and_then(Value::as_str).unwrap_or("normal") {
-        "normal" => Blending::Normal,
-        "additive" => Blending::Additive,
-        other => return Err(Error::new(format!("material blending must be normal or additive, not \"{other}\""))),
+    material.wireframe = flag(fields.get("wireframe"), "material wireframe", material.wireframe)?;
+    material.flat_shading = flag(fields.get("flatShading"), "material flatShading", material.flat_shading)?;
+    material.double_sided = flag(fields.get("doubleSided"), "material doubleSided", material.double_sided)?;
+    material.unlit = flag(fields.get("unlit"), "material unlit", material.unlit)?;
+    material.blending = match fields.get("blending").and_then(Value::as_str) {
+        None => material.blending,
+        Some("normal") => Blending::Normal,
+        Some("additive") => Blending::Additive,
+        Some(other) => {
+            return Err(Error::new(format!("material blending must be normal or additive, not \"{other}\"")));
+        }
     };
     let alpha_cutoff = match fields.get("alphaCutoff").filter(|v| !v.is_null()) {
         Some(v) => Some(unit(Some(v), "material alphaCutoff")?),
         None => None,
     };
+    let base_cutoff = match material.alpha_mode {
+        AlphaMode::Mask { cutoff } => cutoff,
+        AlphaMode::Auto | AlphaMode::Opaque | AlphaMode::Blend => 0.5,
+    };
+    let cutoff = alpha_cutoff.unwrap_or(base_cutoff);
     material.alpha_mode = match fields.get("alphaMode").filter(|v| !v.is_null()) {
-        None => AlphaMode::Auto,
+        None if matches!(material.alpha_mode, AlphaMode::Mask { .. }) => AlphaMode::Mask { cutoff },
+        None => material.alpha_mode,
         Some(v) => match text(Some(v), "material alphaMode")? {
             "auto" => AlphaMode::Auto,
             "opaque" => AlphaMode::Opaque,
-            "mask" => AlphaMode::Mask { cutoff: alpha_cutoff.unwrap_or(0.5) },
+            "mask" => AlphaMode::Mask { cutoff },
             "blend" => AlphaMode::Blend,
             other => {
                 return Err(Error::new(format!(
@@ -988,24 +1028,40 @@ fn material(value: Option<&Value>, assets: &mut dyn Assets) -> Result<Material> 
             }
         },
     };
-    material.texture = texture_field(fields.get("map"), "material map", false, assets)?;
-    material.emissive_map = texture_field(fields.get("emissiveMap"), "material emissiveMap", false, assets)?;
-    if material.emissive_map.is_some() && !has_explicit_emissive {
+    replace_map(&mut material.texture, texture_field(fields.get("map"), "material map", false, assets)?);
+    let emissive_map = texture_field(fields.get("emissiveMap"), "material emissiveMap", false, assets)?;
+    if emissive_map.is_some() && !has_explicit_emissive && material.emissive == Vec3::ZERO {
         material.emissive = Vec3::ONE;
     }
+    replace_map(&mut material.emissive_map, emissive_map);
     if let Some(value) = fields.get("emissiveIntensity").filter(|value| !value.is_null()) {
         material.emissive *= positive_or_zero(Some(value), "material emissiveIntensity")?;
     }
-    material.normal_map = texture_field(fields.get("normalMap"), "material normalMap", true, assets)?;
+    replace_map(&mut material.normal_map, texture_field(fields.get("normalMap"), "material normalMap", true, assets)?);
     if let Some(mr) = texture_field(fields.get("metalRoughMap"), "material metalRoughMap", true, assets)? {
-        material.roughness_map = Some(mr);
+        replace_map(&mut material.roughness_map, Some(mr));
         material.metalness_from_roughness = true;
-    } else {
-        material.roughness_map = texture_field(fields.get("roughnessMap"), "material roughnessMap", true, assets)?;
+    } else if let Some(map) = texture_field(fields.get("roughnessMap"), "material roughnessMap", true, assets)? {
+        replace_map(&mut material.roughness_map, Some(map));
+        material.metalness_from_roughness = false;
     }
-    material.ao_map = texture_field(fields.get("aoMap"), "material aoMap", true, assets)?;
-    material.shader = shader_field(fields.get("shader"))?;
+    replace_map(&mut material.ao_map, texture_field(fields.get("aoMap"), "material aoMap", true, assets)?);
+    if let Some(shader) = shader_field(fields.get("shader"))? {
+        material.shader = Some(shader);
+    }
     Ok(material)
+}
+
+/// Puts `map` in place of a model's own map, read through the same UV set.
+fn replace_map(slot: &mut Option<Arc<Texture>>, map: Option<Arc<Texture>>) {
+    let Some(mut map) = map else {
+        return;
+    };
+    let uv_set = slot.as_ref().map_or(0, |old| old.uv_set);
+    if map.uv_set != uv_set {
+        Arc::make_mut(&mut map).uv_set = uv_set;
+    }
+    *slot = Some(map);
 }
 
 fn shader_field(value: Option<&Value>) -> Result<Option<ShaderMaterial>> {
@@ -1292,7 +1348,7 @@ fn parse_custom_mesh(fields: &Map<String, Value>) -> Result<Mesh> {
         Some(v) => rgba_list(v, "custom colors")?,
         None => Vec::new(),
     };
-    let mesh = Mesh { positions, normals, uvs, colors, indices };
+    let mesh = Mesh { positions, normals, uvs, colors, indices, ..Mesh::default() };
     mesh.check()?;
     Ok(mesh)
 }
@@ -1716,26 +1772,54 @@ fn line_segments(value: Option<&Value>, what: &str) -> Result<Vec<[Vec3; 2]>> {
     }
 }
 
-fn parse_material_overrides(value: Option<&Value>, assets: &mut dyn Assets) -> Result<BTreeMap<String, Material>> {
+/// Merges each entry over the materials of the parts its key names: a material name, else a mesh name, else a node
+/// name, else a part index. Of two entries on one part, the kind named later in that list wins.
+fn apply_material_overrides(
+    value: Option<&Value>,
+    parts: &[ModelPart],
+    materials: &mut [Material],
+    assets: &mut dyn Assets,
+) -> Result<()> {
     let Some(value) = value.filter(|v| !v.is_null()) else {
-        return Ok(BTreeMap::new());
+        return Ok(());
     };
-    let map = object(value, "model materialOverrides")?;
-    let mut out = BTreeMap::new();
-    for (key, mat_val) in map {
-        let mat = material(Some(mat_val), assets)
-            .map_err(|e| Error::new(format!("model materialOverrides.{key}: {}", e.message())))?;
-        out.insert(key.clone(), mat);
+    const KINDS: usize = 3;
+    let named = |kind: usize, key: &str| -> Vec<usize> {
+        (0..parts.len()).filter(|&part| parts[part].names.by_kind()[kind].1 == Some(key)).collect()
+    };
+    let mut matched = Vec::new();
+    for (key, entry) in object(value, "model materialOverrides")? {
+        let index = || key.parse().ok().filter(|index| *index < parts.len()).map(|index| (KINDS, vec![index]));
+        let found = (0..KINDS).map(|kind| (kind, named(kind, key))).find(|(_, found)| !found.is_empty());
+        let Some((rank, found)) = found.or_else(index) else {
+            let lists: [(&str, Vec<&str>); KINDS] = std::array::from_fn(|kind| {
+                let names = parts.iter().map(|part| part.names.by_kind()[kind]);
+                (PartNames::default().by_kind()[kind].0, names.filter_map(|(_, name)| name).collect())
+            });
+            return Err(gltf_model::unknown_name(
+                &format!("model materialOverrides: the model has no material \"{key}\""),
+                &lists,
+                parts.len(),
+            ));
+        };
+        matched.push((rank, key, entry, found));
     }
-    Ok(out)
+    matched.sort_by_key(|(rank, ..)| *rank);
+    for (_, key, entry, found) in matched {
+        for part in found {
+            materials[part] = material_over(materials[part].clone(), Some(entry), assets)
+                .map_err(|error| Error::new(format!("model materialOverrides.{key}: {}", error.message())))?;
+        }
+    }
+    Ok(())
 }
 
-fn parse_node_overrides(value: Option<&Value>) -> Result<BTreeMap<String, Mat4>> {
+fn parse_node_overrides(value: Option<&Value>) -> Result<Vec<(String, Mat4)>> {
     let Some(value) = value.filter(|v| !v.is_null()) else {
-        return Ok(BTreeMap::new());
+        return Ok(Vec::new());
     };
     let map = object(value, "model nodeOverrides")?;
-    let mut out = BTreeMap::new();
+    let mut out = Vec::with_capacity(map.len());
     for (key, entry) in map {
         let label = format!("model nodeOverrides.{key}");
         let m = match entry {
@@ -1766,7 +1850,7 @@ fn parse_node_overrides(value: Option<&Value>) -> Result<BTreeMap<String, Mat4>>
             }
         };
         check_transform(&m).map_err(|e| Error::new(format!("{label}: {}", e.message())))?;
-        out.insert(key.clone(), m);
+        out.push((key.clone(), m));
     }
     Ok(out)
 }
@@ -2252,6 +2336,7 @@ mod tests {
                 mesh: Arc::new(Mesh::default()),
                 material: Material::default(),
                 matrix: Mat4::IDENTITY,
+                ..ModelPart::default()
             }]))
         }
 
@@ -2261,6 +2346,7 @@ mod tests {
             clip: Option<ClipSelector<'_>>,
             time: f32,
             looping: bool,
+            _nodes: &[(String, Mat4)],
         ) -> Result<Vec<ModelPart>> {
             let clip = match clip {
                 Some(ClipSelector::Name(name)) => Some(name.to_owned()),
@@ -2272,6 +2358,7 @@ mod tests {
                 mesh: Arc::new(Mesh::default()),
                 material: Material::default(),
                 matrix: Mat4::from_translation(Vec3::new(time, 0.0, 0.0)),
+                ..ModelPart::default()
             }])
         }
 
@@ -2530,6 +2617,7 @@ mod tests {
                         mesh,
                         material: Material::default(),
                         matrix: Mat4::from_translation(Vec3::new(2.0, 0.0, 0.0)),
+                        ..ModelPart::default()
                     }]));
                 }
                 if src == "dense.glb" {
@@ -2550,6 +2638,7 @@ mod tests {
                         mesh: Arc::new(mesh),
                         material: Material::default(),
                         matrix: Mat4::IDENTITY,
+                        ..ModelPart::default()
                     }]));
                 }
                 Err(Error::new(format!("no model {src}")))
@@ -2668,11 +2757,13 @@ mod tests {
                         mesh: mesh.clone(),
                         material: Material::default(),
                         matrix: Mat4::from_translation(Vec3::new(0.0, 1.0, 0.0)),
+                        ..ModelPart::default()
                     },
                     ModelPart {
                         mesh,
                         material: Material::default(),
                         matrix: Mat4::from_translation(Vec3::new(0.0, -1.0, 0.0)),
+                        ..ModelPart::default()
                     },
                 ]))
             }
@@ -2897,8 +2988,14 @@ mod tests {
                         mesh: mesh.clone(),
                         material: Material::default(),
                         matrix: Mat4::from_translation(Vec3::new(0.0, 1.0, 0.0)),
+                        ..ModelPart::default()
                     },
-                    ModelPart { mesh, material: m1, matrix: Mat4::from_translation(Vec3::new(0.0, -1.0, 0.0)) },
+                    ModelPart {
+                        mesh,
+                        material: m1,
+                        matrix: Mat4::from_translation(Vec3::new(0.0, -1.0, 0.0)),
+                        ..ModelPart::default()
+                    },
                 ]))
             }
             fn texture(&mut self, _src: &str) -> Result<Arc<Texture>> {
