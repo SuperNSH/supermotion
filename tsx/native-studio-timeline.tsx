@@ -4,7 +4,7 @@ import { Slider, type ScrollbarTheme } from "nsh/base";
 import { previewSequences } from "./host";
 import { clampFrame, PLAYBACK_RATES, timecode } from "./playback";
 import type { StudioStore } from "./native-studio-store";
-import type { KeyframeProp, StudioLayer, StudioTransition } from "./native-studio-state";
+import type { KeyframeProp, StudioKind, StudioLayer, StudioTransition } from "./native-studio-state";
 import { INK, LABEL, PANEL_STYLE, StudioButton, StudioSlider, TABULAR, TRACK_HEIGHT } from "./native-studio-ui";
 
 export const TIMELINE_GUTTER = 120;
@@ -45,7 +45,8 @@ const TICK_LABEL_WIDTH = 56;
 const MINOR_TICK_PX = 8;
 const RULER_STEPS = [1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 1500, 3000, 6000];
 const KEYFRAME_PROPS: readonly KeyframeProp[] = ["x", "y", "scale", "rotation", "opacity"];
-const KEYFRAME_COLORS: Record<KeyframeProp, string> = { x: INK.blue, y: INK.violet, scale: INK.emerald, rotation: INK.amber, opacity: INK.rose };
+const KEYFRAME_COLORS: Partial<Record<KeyframeProp, string>> = { x: INK.blue, y: INK.violet, scale: INK.emerald, rotation: INK.amber, opacity: INK.rose };
+const CLIP_COLORS: Record<StudioKind, string> = { text: INK.amber, shape: INK.violet, badge: INK.emerald, image: INK.image, video: INK.blue, audio: INK.emerald, group: INK.muted, caption: INK.amber };
 const FILL_STYLE = { position: "absolute", left: 0, right: 0, top: 0, bottom: 0 } as const;
 const SLOT_STYLE = { width: 18, height: TRACK_HEIGHT, alignItems: "center", justifyContent: "center", cursor: "pointer" } as const;
 const LABEL_STYLE = { color: INK.muted, fontSize: 11, numberOfLines: 1 } as const;
@@ -168,7 +169,7 @@ function playheadX(frame: number, laneWidth: number, view: TimelineView): number
 }
 
 function splitTargetsAtPlayhead(store: StudioStore): string[] {
-  const frame = store.state().frame;
+  const frame = store.frame();
   return store.selected().filter((layer) => !layer.locked && frame > layer.from && frame < layer.from + layer.duration).map((layer) => layer.id);
 }
 
@@ -177,18 +178,15 @@ export function splitAtPlayhead(store: StudioStore): void {
   if (targets.length === 0) return;
   store.endGesture();
   store.dispatch({ type: "BEGIN_GESTURE" });
-  for (const id of targets) store.dispatch({ type: "SPLIT_CLIP_AT", id, frame: store.state().frame });
+  for (const id of targets) store.dispatch({ type: "SPLIT_CLIP_AT", id, frame: store.frame() });
   store.dispatch({ type: "END_GESTURE" });
-}
-
-function clipColor(kind: StudioLayer["kind"]): string {
-  return kind === "text" ? INK.amber : kind === "shape" ? INK.violet : kind === "image" ? INK.image : INK.emerald;
 }
 
 function clipLabel(layer: StudioLayer): string {
   if (layer.kind === "text") return layer.text?.text ?? "";
   if (layer.kind === "badge") return `badge: ${layer.text?.text ?? ""}`;
-  if (layer.kind === "image") return `image: ${layer.src ?? ""}`;
+  if (layer.src !== null) return `${layer.kind}: ${layer.src}`;
+  if (layer.kind === "group" || layer.kind === "caption") return layer.name;
   return layer.shape ?? "rect";
 }
 
@@ -199,7 +197,6 @@ function keyframeLabel(layer: StudioLayer): string {
 
 export function StudioTimeline(props: { store: StudioStore }) {
   const store = props.store;
-  const state = store.state;
   const laneWidth = signal(0);
   const duration = () => Math.max(1, store.comp()?.duration ?? 0);
   const compKey = () => {
@@ -207,7 +204,7 @@ export function StudioTimeline(props: { store: StudioStore }) {
     return comp === null ? "" : `${comp.id}:${comp.duration}`;
   };
   const view = signal<TimelineView>(fitView(duration()));
-  const frame = () => state().frame;
+  const frame = () => store.frame();
   const fps = () => store.comp()?.fps ?? 30;
   const playheadLeft = () => TIMELINE_GUTTER + playheadX(frame(), laneWidth(), view());
 
@@ -366,15 +363,14 @@ export function StudioTimeline(props: { store: StudioStore }) {
 
 function Transport(props: { store: StudioStore; view: () => TimelineView; duration: () => number; onZoom: (value: number) => void; onFit: () => void }) {
   const store = props.store;
-  const state = store.state;
   const player = store.player;
-  const playing = () => state().playing;
-  const flagged = () => store.markers().some((marker) => marker.frame === state().frame);
-  const marked = () => state().inFrame !== null || state().outFrame !== null;
+  const playing = () => store.playing();
+  const flagged = () => store.markers().some((marker) => marker.frame === store.frame());
+  const marked = () => store.ui().inFrame !== null || store.ui().outFrame !== null;
   const muted = () => player.muted();
   const step = (by: number) => {
     store.dispatch({ type: "PAUSE" });
-    store.dispatch({ type: "SEEK", frame: state().frame + by });
+    store.dispatch({ type: "SEEK", frame: store.frame() + by });
   };
   return (
     <View testID="transport" style={{ height: TRANSPORT_HEIGHT, gap: TRANSPORT_GAP }}>
@@ -395,19 +391,19 @@ function Transport(props: { store: StudioStore; view: () => TimelineView; durati
           End
         </StudioButton>
         <View style={{ width: 4 }} />
-        <StudioButton label="Loop playback" selected={() => state().loop} onPress={() => store.dispatch({ type: "TOGGLE_LOOP" })} width={52}>
+        <StudioButton label="Loop playback" selected={() => store.ui().loop} onPress={() => store.dispatch({ type: "TOGGLE_LOOP" })} width={52}>
           Loop
         </StudioButton>
         {PLAYBACK_RATES.map((value) => (
-          <StudioButton label={`Playback speed ${value}x`} selected={() => state().rate === value} onPress={() => store.dispatch({ type: "SET_RATE", rate: value })} width={44}>
+          <StudioButton label={`Playback speed ${value}x`} selected={() => store.ui().rate === value} onPress={() => store.dispatch({ type: "SET_RATE", rate: value })} width={44}>
             {`${value}x`}
           </StudioButton>
         ))}
         <View style={{ width: 4 }} />
-        <StudioButton label="Set in point at the playhead" selected={() => state().inFrame !== null} onPress={() => store.dispatch({ type: "SET_IN" })} width={36}>
+        <StudioButton label="Set in point at the playhead" selected={() => store.ui().inFrame !== null} onPress={() => store.dispatch({ type: "SET_IN" })} width={36}>
           In
         </StudioButton>
-        <StudioButton label="Set out point at the playhead" selected={() => state().outFrame !== null} onPress={() => store.dispatch({ type: "SET_OUT" })} width={40}>
+        <StudioButton label="Set out point at the playhead" selected={() => store.ui().outFrame !== null} onPress={() => store.dispatch({ type: "SET_OUT" })} width={40}>
           Out
         </StudioButton>
         <If when={marked()}>
@@ -420,7 +416,7 @@ function Transport(props: { store: StudioStore; view: () => TimelineView; durati
         <StudioButton label="Split at playhead" disabled={() => splitTargetsAtPlayhead(store).length === 0} onPress={() => splitAtPlayhead(store)}>
           ✂ Split
         </StudioButton>
-        <StudioButton label={flagged() ? "Remove the marker at the playhead" : "Add a marker at the playhead"} onPress={() => { store.endGesture(); store.dispatch({ type: "ADD_MARKER", frame: state().frame }); }}>
+        <StudioButton label={flagged() ? "Remove the marker at the playhead" : "Add a marker at the playhead"} onPress={() => { store.endGesture(); store.dispatch({ type: "ADD_MARKER", frame: store.frame() }); }}>
           {flagged() ? "− Marker" : "+ Marker"}
         </StudioButton>
       </View>
@@ -444,7 +440,7 @@ function Transport(props: { store: StudioStore; view: () => TimelineView; durati
           )}
         </If>
         <View testID="timecode" style={{ minWidth: TIMECODE_WIDTH, flexShrink: 0, alignItems: "flex-end" }}>
-          <Text style={{ color: INK.text, fontSize: 13, fontWeight: 600, ...TABULAR }}>{timecodeLabel(state().frame, player.fps(), props.duration())}</Text>
+          <Text style={{ color: INK.text, fontSize: 13, fontWeight: 600, ...TABULAR }}>{timecodeLabel(store.frame(), player.fps(), props.duration())}</Text>
         </View>
       </View>
     </View>
@@ -453,13 +449,12 @@ function Transport(props: { store: StudioStore; view: () => TimelineView; durati
 
 function Ruler(props: { store: StudioStore; laneWidth: Signal<number>; view: () => TimelineView; duration: () => number; fps: () => number; handlers: LaneHandlers }) {
   const store = props.store;
-  const state = store.state;
   const width = props.laneWidth;
   const view = props.view;
   const step = () => rulerStep(view().span, width());
   const labels = () => rulerLabels(view(), width(), step());
   const minors = () => rulerMinorTicks(view(), width(), labels());
-  const range = () => (state().inFrame === null && state().outFrame === null ? null : { from: state().inFrame ?? 0, to: state().outFrame ?? props.duration() });
+  const range = () => (store.ui().inFrame === null && store.ui().outFrame === null ? null : { from: store.ui().inFrame ?? 0, to: store.ui().outFrame ?? props.duration() });
   return (
     <View style={{ flexDirection: "row", height: RULER_HEIGHT }}>
       <View style={{ width: TIMELINE_GUTTER, justifyContent: "center" }}>
@@ -511,7 +506,7 @@ function Ruler(props: { store: StudioStore; laneWidth: Signal<number>; view: () 
           min={view().start}
           max={view().start + view().span}
           step={1}
-          value={Math.min(Math.max(state().frame, view().start), view().start + view().span)}
+          value={Math.min(Math.max(store.frame(), view().start), view().start + view().span)}
           onChange={(e) => store.dispatch({ type: "SEEK", frame: clampFrame(e.value as number, props.duration()) })}
           trackStyle={SCRUB_TRACK}
           indicatorStyle={{ height: 2, borderRadius: 1, backgroundColor: INK.faint }}
@@ -660,7 +655,7 @@ export function LayerClip(props: { layer: () => StudioLayer; selected: () => boo
   const layer = props.layer;
   const left = () => clipX(layer().from, props.laneWidth(), props.view());
   const width = () => Math.max(2, clipX(layer().from + layer().duration, props.laneWidth(), props.view()) - left());
-  const color = () => clipColor(layer().kind);
+  const color = () => CLIP_COLORS[layer().kind];
   return (
     <View
       testID={`clip-${layer().id}`}

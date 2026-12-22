@@ -52,6 +52,14 @@ struct Draw {
     transmission: vec4f,
     attenuation: vec4f,
     aniso: vec4f,
+    specular: vec4f,
+    extra: vec4f,
+}
+
+struct SurfaceMap {
+    place: vec4u,
+    repeat_offset: vec4f,
+    turn: vec4f,
 }
 
 @group(0) @binding(0) var<uniform> frame: Frame;
@@ -70,6 +78,8 @@ struct Draw {
 @group(1) @binding(8) var roughness_sampler: sampler;
 @group(1) @binding(9) var ao_map: texture_2d<f32>;
 @group(1) @binding(10) var ao_sampler: sampler;
+@group(1) @binding(11) var surface_textures: texture_2d_array<f32>;
+@group(1) @binding(12) var<uniform> surface_maps: array<SurfaceMap, 12>;
 @group(2) @binding(0) var transmission_map: texture_2d<f32>;
 @group(2) @binding(1) var transmission_sampler: sampler;
 
@@ -787,6 +797,8 @@ fn shade_rect_area(
     iridescence: f32,
     irid_ior: f32,
     irid_thickness: f32,
+    f90: f32,
+    coat_specular: f32,
 ) -> vec3f {
     let light_pos = light.vector.xyz;
     let right = light.axis.xyz;
@@ -871,7 +883,7 @@ fn shade_rect_area(
         let q_ff = quantize_toon(form_factor, f32(toon_steps));
         diffuse = (vec3f(1.0) - f0) * diffuse_div_pi * q_ff;
     } else {
-        var fresnel_diff = f0 + (vec3f(1.0) - f0) * f_diff_pow5;
+        var fresnel_diff = f0 + (vec3f(f90) - f0) * f_diff_pow5;
         if has_iridescence {
             fresnel_diff = mix(fresnel_diff, eval_iridescence(1.0, irid_ior, vh_diff, irid_thickness, f0), iridescence);
         }
@@ -913,7 +925,7 @@ fn shade_rect_area(
         let vh = max(dot(view, half_vector), 0.0);
         let f_pow5 = pow5(1.0 - vh);
         if !is_toon && !has_sheen {
-            var fresnel = f0 + (vec3f(1.0) - f0) * f_pow5;
+            var fresnel = f0 + (vec3f(f90) - f0) * f_pow5;
             if has_iridescence {
                 fresnel = mix(fresnel, eval_iridescence(1.0, irid_ior, vh, irid_thickness, f0), iridescence);
             }
@@ -933,7 +945,7 @@ fn shade_rect_area(
                 let coat_norm = coat_ratio * coat_ratio;
                 let coat_spec = f_coat * ggx(nh, coat_alpha2)
                     * smith_pre(nl, nv, coat_nv_term, coat_alpha2, coat_one_minus_alpha2) * coat_norm;
-                base_spec = base_spec * (1.0 - f_coat) + vec3f(coat_spec);
+                base_spec = base_spec * (1.0 - f_coat) + vec3f(coat_spec * coat_specular);
             }
             specular_total = base_spec * (solid_angle * nl);
         } else if is_toon {
@@ -957,11 +969,11 @@ fn shade_rect_area(
                 let coat_norm = coat_ratio * coat_ratio;
                 let coat_spec = f_coat * ggx(nh, coat_alpha2)
                     * smith_pre(nl, nv, coat_nv_term, coat_alpha2, coat_one_minus_alpha2) * coat_norm * (solid_angle * nl);
-                base_spec = base_spec * (1.0 - f_coat) + vec3f(coat_spec);
+                base_spec = base_spec * (1.0 - f_coat) + vec3f(coat_spec * coat_specular);
             }
             specular_total = base_spec;
         } else {
-            var fresnel = f0 + (vec3f(1.0) - f0) * f_pow5;
+            var fresnel = f0 + (vec3f(f90) - f0) * f_pow5;
             if has_iridescence {
                 fresnel = mix(fresnel, eval_iridescence(1.0, irid_ior, vh, irid_thickness, f0), iridescence);
             }
@@ -983,12 +995,27 @@ fn shade_rect_area(
                 let coat_norm = coat_ratio * coat_ratio;
                 let coat_spec = f_coat * ggx(nh, coat_alpha2)
                     * smith_pre(nl, nv, coat_nv_term, coat_alpha2, coat_one_minus_alpha2) * coat_norm;
-                base_spec = base_spec * (1.0 - f_coat) + vec3f(coat_spec);
+                base_spec = base_spec * (1.0 - f_coat) + vec3f(coat_spec * coat_specular);
             }
             specular_total = base_spec * (solid_angle * nl);
         }
     }
     return (diffuse + specular_total) * light.radiance.xyz;
+}
+
+struct Layers {
+    dielectric_f0: vec3f,
+    specular: f32,
+    tangent: vec3f,
+    has_tangents: bool,
+    bitangent: vec3f,
+    coat_specular: f32,
+    coat_normal: vec3f,
+}
+
+fn dielectric_layers(specular_color: vec3f, specular: f32, normal: vec3f) -> Layers {
+    let f0 = min(specular_color * draw.aniso.w, vec3f(1.0)) * specular;
+    return Layers(f0, specular, vec3f(0.0), false, vec3f(0.0), 1.0, normal);
 }
 
 fn shade(
@@ -1013,6 +1040,7 @@ fn shade(
     ao: f32,
     receive: bool,
     transmission: f32,
+    layers: Layers,
 ) -> vec3f {
     let view = normalize_or(frame.eye.xyz - position, vec3f(0.0, 0.0, 1.0));
     let nv = max(dot(normal, view), 1e-4);
@@ -1022,7 +1050,9 @@ fn shade(
     let one_minus_alpha2 = 1.0 - alpha2;
     let nv2 = nv * nv;
     let nv_term = sqrt(nv2 * one_minus_alpha2 + alpha2);
-    let f0 = mix(vec3f(draw.aniso.w), albedo, metalness);
+    let f0 = mix(layers.dielectric_f0, albedo, metalness);
+    let f90 = 1.0 - (1.0 - layers.specular) * (1.0 - metalness);
+    let coat_specular = layers.coat_specular;
     let diffuse_albedo = albedo * (1.0 - metalness);
     let diffuse_div_pi = diffuse_albedo * (1.0 / PI);
     let diffuse_scale = 1.0 - transmission;
@@ -1069,8 +1099,12 @@ fn shade(
     var bv = 0.0;
     if has_aniso {
         let ref_up = select(vec3f(0.0, 1.0, 0.0), vec3f(1.0, 0.0, 0.0), abs(normal.y) > 0.99);
-        let t0 = normalize_or(cross(ref_up, normal), vec3f(1.0, 0.0, 0.0));
-        let b0 = cross(normal, t0);
+        var t0 = normalize_or(cross(ref_up, normal), vec3f(1.0, 0.0, 0.0));
+        var b0 = cross(normal, t0);
+        if layers.has_tangents {
+            t0 = layers.tangent;
+            b0 = layers.bitangent;
+        }
         tangent = t0 * aniso_cos + b0 * aniso_sin;
         bitangent = -t0 * aniso_sin + b0 * aniso_cos;
         at = max(mix(alpha, 1.0, anisotropy * anisotropy), 0.001);
@@ -1124,6 +1158,8 @@ fn shade(
                 iridescence,
                 irid_ior,
                 irid_thickness,
+                f90,
+                coat_specular,
             );
             continue;
         }
@@ -1170,7 +1206,7 @@ fn shade(
         let vh = max(dot(view, half_vector), 0.0);
         let f_pow5 = pow5(1.0 - vh);
         if !is_toon && !has_sheen {
-            var fresnel = f0 + (vec3f(1.0) - f0) * f_pow5;
+            var fresnel = f0 + (vec3f(f90) - f0) * f_pow5;
             if has_iridescence {
                 fresnel = mix(fresnel, eval_iridescence(1.0, irid_ior, vh, irid_thickness, f0), iridescence);
             }
@@ -1186,7 +1222,7 @@ fn shade(
                 let f_coat = (0.04 + 0.96 * f_pow5) * coat;
                 let coat_spec = f_coat * ggx(nh, coat_alpha2)
                     * smith_pre(nl, nv, coat_nv_term, coat_alpha2, coat_one_minus_alpha2);
-                contrib = contrib * (1.0 - f_coat) + vec3f(coat_spec);
+                contrib = contrib * (1.0 - f_coat) + vec3f(coat_spec * coat_specular);
             }
             color += contrib * radiance * (nl * visibility);
         } else if is_toon {
@@ -1209,11 +1245,11 @@ fn shade(
                 let f_coat = (0.04 + 0.96 * f_pow5) * coat;
                 let coat_spec = f_coat * ggx(nh, coat_alpha2)
                     * smith_pre(nl, nv, coat_nv_term, coat_alpha2, coat_one_minus_alpha2) * nl;
-                contrib = contrib * (1.0 - f_coat) + vec3f(coat_spec);
+                contrib = contrib * (1.0 - f_coat) + vec3f(coat_spec * coat_specular);
             }
             color += contrib * radiance * visibility;
         } else {
-            var fresnel = f0 + (vec3f(1.0) - f0) * f_pow5;
+            var fresnel = f0 + (vec3f(f90) - f0) * f_pow5;
             if has_iridescence {
                 fresnel = mix(fresnel, eval_iridescence(1.0, irid_ior, vh, irid_thickness, f0), iridescence);
             }
@@ -1230,7 +1266,7 @@ fn shade(
                 let f_coat = (0.04 + 0.96 * f_pow5) * coat;
                 let coat_spec = f_coat * ggx(nh, coat_alpha2)
                     * smith_pre(nl, nv, coat_nv_term, coat_alpha2, coat_one_minus_alpha2);
-                contrib = contrib * (1.0 - f_coat) + vec3f(coat_spec);
+                contrib = contrib * (1.0 - f_coat) + vec3f(coat_spec * coat_specular);
             }
             color += contrib * radiance * (nl * visibility);
         }
@@ -1244,7 +1280,7 @@ fn shade(
     if frame.info.y != 3u && env_scale > 0.0 {
         let env_normal = rotate_env(normal);
         let diffuse_light = max(irradiance_div_pi(env_normal), vec3f(0.0)) * env_scale;
-        var fss_ess = f0 * brdf.x + vec3f(brdf.y);
+        var fss_ess = f0 * brdf.x + vec3f(brdf.y * f90);
         if has_iridescence {
             let irid_f = eval_iridescence(1.0, irid_ior, nv, irid_thickness, f0);
             fss_ess = mix(fss_ess, irid_f * ess, iridescence);
@@ -1272,7 +1308,7 @@ fn shade(
             sheen_env += diffuse_light;
         }
         if coat > 0.0 {
-            let coat_brdf = env_brdf(coat_roughness, nv);
+            let coat_brdf = env_brdf(coat_roughness, max(dot(layers.coat_normal, view), 1e-4));
             coat_f = (0.04 * coat_brdf.x + coat_brdf.y) * coat;
             coat_prefiltered = mix(coat_env, env_blur, coat_roughness * coat_roughness * coat_roughness);
             has_coat_ibl = true;
@@ -1282,7 +1318,7 @@ fn shade(
         ibl = ibl * sheen_atten + sheen_tint * (rim_factor * 0.5) * sheen_env;
     }
     if has_coat_ibl {
-        ibl = ibl * (1.0 - coat_f) + coat_prefiltered * coat_f;
+        ibl = ibl * (1.0 - coat_f) + coat_prefiltered * (coat_f * coat_specular);
     }
     let out = color + ibl * ao + emissive;
     if has_sheen || is_toon || has_aniso || has_iridescence {
@@ -1369,6 +1405,7 @@ fn shade_opaque(input: VertexOut, normal: vec3f) -> vec4f {
         1.0,
         receive,
         0.0,
+        dielectric_layers(draw.specular.xyz, draw.specular.w, normal),
     );
     if frame.fog.w > 0.0 {
         shaded = mix(shaded, frame.fog.xyz, fog_amount(input.world));
@@ -1440,6 +1477,8 @@ fn shade_no_coat(
                 0.0,
                 1.3,
                 380.0,
+                1.0,
+                1.0,
             );
             continue;
         }
@@ -1573,6 +1612,7 @@ fn shade_plain(world: vec3f, normal: vec3f) -> vec4f {
         1.0,
         receive,
         0.0,
+        dielectric_layers(draw.specular.xyz, draw.specular.w, normal),
     );
     if frame.fog.w > 0.0 {
         shaded = mix(shaded, frame.fog.xyz, fog_amount(world));
@@ -1660,6 +1700,7 @@ fn shade_transparent(input: VertexOut, normal: vec3f) -> vec4f {
         1.0,
         receive,
         0.0,
+        dielectric_layers(draw.specular.xyz, draw.specular.w, normal),
     );
     if frame.fog.w > 0.0 {
         shaded = mix(shaded, frame.fog.xyz, fog_amount(input.world));
@@ -1712,20 +1753,123 @@ fn fs_shadow_catcher(input: VertexOutShadow, @builtin(front_facing) front_facing
     return vec4f(0.0, 0.0, 0.0, darkness);
 }
 
-fn perturb_normal(dp1: vec3f, dp2: vec3f, duv1: vec2f, duv2: vec2f, normal: vec3f, map_sample: vec3f) -> vec3f {
-    let scale = draw.iridescence.w;
-    let ts = (map_sample * 2.0 - vec3f(1.0)) * vec3f(scale, scale, 1.0);
+struct Tangents {
+    tangent: vec3f,
+    bitangent: vec3f,
+    valid: bool,
+}
+
+fn uv_tangents(dp1: vec3f, dp2: vec3f, duv1: vec2f, duv2: vec2f, normal: vec3f) -> Tangents {
     let det = duv1.x * duv2.y - duv1.y * duv2.x;
     if abs(det) < 1e-12 {
-        return normal;
+        return Tangents(vec3f(0.0), vec3f(0.0), false);
     }
     let inv_det = 1.0 / det;
     let raw_t = (dp1 * duv2.y - dp2 * duv1.y) * inv_det;
     let raw_b = (dp2 * duv1.x - dp1 * duv2.x) * inv_det;
     let t = normalize_or(raw_t - normal * dot(normal, raw_t), vec3f(1.0, 0.0, 0.0));
-    let sign = select(1.0, -1.0, dot(cross(normal, t), raw_b) < 0.0);
-    let b = cross(normal, t) * sign;
-    return normalize_or(t * ts.x + b * ts.y + normal * ts.z, normal);
+    // why: a normal map's green points up its image, and v grows down it
+    let sign = select(1.0, -1.0, dot(cross(normal, t), raw_b) > 0.0);
+    return Tangents(t, cross(normal, t) * sign, true);
+}
+
+fn perturb_normal(basis: Tangents, normal: vec3f, map_sample: vec3f, scale: f32) -> vec3f {
+    if !basis.valid {
+        return normal;
+    }
+    let ts = (map_sample * 2.0 - vec3f(1.0)) * vec3f(scale, scale, 1.0);
+    return normalize_or(basis.tangent * ts.x + basis.bitangent * ts.y + normal * ts.z, normal);
+}
+
+const CLEARCOAT_MAP: u32 = 0u;
+const CLEARCOAT_ROUGHNESS_MAP: u32 = 1u;
+const CLEARCOAT_NORMAL_MAP: u32 = 2u;
+const SHEEN_COLOR_MAP: u32 = 3u;
+const SHEEN_ROUGHNESS_MAP: u32 = 4u;
+const IRIDESCENCE_MAP: u32 = 5u;
+const IRIDESCENCE_THICKNESS_MAP: u32 = 6u;
+const ANISOTROPY_MAP: u32 = 7u;
+const TRANSMISSION_MAP: u32 = 8u;
+const THICKNESS_MAP: u32 = 9u;
+const SPECULAR_MAP: u32 = 10u;
+const SPECULAR_COLOR_MAP: u32 = 11u;
+
+const MAP_PRESENT: u32 = 1u;
+const MAP_NEAREST: u32 = 2u;
+const MAP_SECOND_UV: u32 = 4u;
+const MAP_SRGB: u32 = 8u;
+
+fn surface_map_bits(slot: u32) -> u32 {
+    return surface_maps[slot].place.w;
+}
+
+fn positive_modulo(value: i32, size: i32) -> i32 {
+    return ((value % size) + size) % size;
+}
+
+fn wrapped_index(index: i32, size: i32, wrap: u32) -> i32 {
+    if wrap == 1u {
+        return clamp(index, 0, size - 1);
+    }
+    if wrap == 2u {
+        let position = positive_modulo(index, size * 2);
+        return select(2 * size - 1 - position, position, position < size);
+    }
+    return positive_modulo(index, size);
+}
+
+fn wrapped_coord(coord: f32, wrap: u32) -> f32 {
+    if wrap == 1u {
+        return clamp(coord, 0.0, 1.0);
+    }
+    if wrap == 2u {
+        return coord - 2.0 * floor(coord * 0.5);
+    }
+    return fract(coord);
+}
+
+fn srgb_to_linear(value: vec3f) -> vec3f {
+    return select(pow((value + vec3f(0.055)) / 1.055, vec3f(2.4)), value / 12.92, value <= vec3f(0.04045));
+}
+
+fn surface_texel(slot: u32, x: i32, y: i32) -> vec4f {
+    let map = surface_maps[slot].place;
+    let texel = textureLoad(surface_textures, vec2i(x, y), i32(map.x), 0);
+    if (map.w & MAP_SRGB) != 0u {
+        return vec4f(srgb_to_linear(texel.xyz), texel.w);
+    }
+    return texel;
+}
+
+fn sample_surface(slot: u32, uv0: vec2f, uv1: vec2f) -> vec4f {
+    let map = surface_maps[slot];
+    let size = vec2i(map.place.yz);
+    let bits = map.place.w;
+    let wraps = vec2u((bits >> 4u) & 3u, (bits >> 6u) & 3u);
+    let scaled = select(uv0, uv1, (bits & MAP_SECOND_UV) != 0u) * map.repeat_offset.xy;
+    let uv = vec2f(
+        scaled.x * map.turn.x - scaled.y * map.turn.y + map.repeat_offset.z,
+        scaled.x * map.turn.y + scaled.y * map.turn.x + map.repeat_offset.w,
+    );
+    let position = vec2f(wrapped_coord(uv.x, wraps.x), wrapped_coord(uv.y, wraps.y)) * vec2f(size);
+    if (bits & MAP_NEAREST) != 0u {
+        let texel = vec2i(floor(position));
+        return surface_texel(
+            slot,
+            wrapped_index(min(texel.x, size.x * select(1, 2, wraps.x == 2u) - 1), size.x, wraps.x),
+            wrapped_index(min(texel.y, size.y * select(1, 2, wraps.y == 2u) - 1), size.y, wraps.y),
+        );
+    }
+    let base = floor(position - vec2f(0.5));
+    let blend = position - vec2f(0.5) - base;
+    let low = vec2i(base);
+    let x0 = wrapped_index(low.x, size.x, wraps.x);
+    let x1 = wrapped_index(low.x + 1, size.x, wraps.x);
+    let y0 = wrapped_index(low.y, size.y, wraps.y);
+    let y1 = wrapped_index(low.y + 1, size.y, wraps.y);
+    let top = mix(surface_texel(slot, x0, y0), surface_texel(slot, x1, y0), blend.x);
+    let bottom = mix(surface_texel(slot, x0, y1), surface_texel(slot, x1, y1), blend.x);
+    return mix(top, bottom, blend.y);
 }
 
 struct ShadedMain {
@@ -1737,6 +1881,8 @@ struct ShadedMain {
     alpha: f32,
     roughness: f32,
     refractive: bool,
+    transmission: f32,
+    thickness: f32,
 }
 
 fn shade_main(input: VertexOut, front_facing: bool) -> ShadedMain {
@@ -1748,8 +1894,10 @@ fn shade_main(input: VertexOut, front_facing: bool) -> ShadedMain {
     let normal_uv = select(safe_uv, safe_uv1, (draw.flags.w & 0x40000u) != 0u);
     let roughness_uv = select(safe_uv, safe_uv1, (draw.flags.w & 0x80000u) != 0u);
     let ao_uv = select(safe_uv, safe_uv1, (draw.flags.w & 0x100000u) != 0u);
-    let duv1 = dpdx(normal_uv);
-    let duv2 = dpdy(normal_uv);
+    let duv1 = dpdx(safe_uv);
+    let duv2 = dpdy(safe_uv);
+    let second_duv1 = dpdx(safe_uv1);
+    let second_duv2 = dpdy(safe_uv1);
     let wireframe = draw.flags.y != 0u;
     let double_sided = draw.flags.z != 0u;
     let mirrored = (draw.flags.w & 2u) != 0u;
@@ -1799,18 +1947,23 @@ fn shade_main(input: VertexOut, front_facing: bool) -> ShadedMain {
         if darkness <= 0.0 {
             discard;
         }
-        return ShadedMain(vec4f(0.0, 0.0, 0.0, darkness), input.world, normal, albedo, vec3f(0.0), alpha, 0.0, false);
+        return ShadedMain(vec4f(0.0, 0.0, 0.0, darkness), input.world, normal, albedo, vec3f(0.0), alpha, 0.0, false, 0.0, 0.0);
     }
     if (draw.flags.w & 16u) != 0u {
-        return ShadedMain(vec4f(albedo * alpha, alpha), input.world, normal, albedo, vec3f(0.0), alpha, 0.0, false);
+        return ShadedMain(vec4f(albedo * alpha, alpha), input.world, normal, albedo, vec3f(0.0), alpha, 0.0, false, 0.0, 0.0);
     }
     var shaded = albedo;
     var roughness = 0.0;
+    var transmission = draw.transmission.x;
+    var thickness = draw.transmission.z;
     if !wireframe {
+        let smooth_normal = normal;
         if (draw.flags.w & 64u) != 0u {
             let uv = transform_uv(normal_uv, draw.uv_repeat_1.xy, draw.uv_xform_normal);
             let n_sample = textureSampleLevel(normal_map, normal_sampler, uv, 0.0).xyz;
-            normal = perturb_normal(dp1, dp2, duv1, duv2, normal, n_sample);
+            let second = (draw.flags.w & 0x40000u) != 0u;
+            let tangents = uv_tangents(dp1, dp2, select(duv1, second_duv1, second), select(duv2, second_duv2, second), normal);
+            normal = perturb_normal(tangents, normal, n_sample, draw.iridescence.w);
         }
         var metalness = draw.surface.x;
         roughness = draw.surface.y;
@@ -1834,29 +1987,144 @@ fn shade_main(input: VertexOut, front_facing: bool) -> ShadedMain {
             ao = textureSampleLevel(ao_map, ao_sampler, uv, 0.0).x * strength + (1.0 - strength);
         }
         let receive = (draw.flags.w & 4u) == 0u;
+        let mapped = (draw.flags.w & 0x200000u) != 0u;
+        var coat = draw.coat.x;
+        var coat_roughness = draw.coat.y;
+        var coat_normal = normal;
+        if (draw.flags.w & 0x400000u) != 0u {
+            coat_normal = smooth_normal;
+        }
+        var sheen_color = draw.sheen.xyz;
+        var sheen_roughness = draw.emissive.w;
+        var iridescence = draw.iridescence.x;
+        var iridescence_thickness = draw.iridescence.z;
+        var anisotropy = draw.aniso.x;
+        var anisotropy_direction = draw.aniso.yz;
+        var tangent_uvs = 0u;
+        var specular = draw.specular;
+        if mapped {
+            if surface_map_bits(CLEARCOAT_MAP) != 0u {
+                coat *= sample_surface(CLEARCOAT_MAP, safe_uv, safe_uv1).x;
+            }
+            if surface_map_bits(CLEARCOAT_ROUGHNESS_MAP) != 0u {
+                coat_roughness *= sample_surface(CLEARCOAT_ROUGHNESS_MAP, safe_uv, safe_uv1).y;
+            }
+            let coat_bits = surface_map_bits(CLEARCOAT_NORMAL_MAP);
+            if coat_bits != 0u {
+                let second = (coat_bits & MAP_SECOND_UV) != 0u;
+                let tangents = uv_tangents(
+                    dp1,
+                    dp2,
+                    select(duv1, second_duv1, second),
+                    select(duv2, second_duv2, second),
+                    smooth_normal,
+                );
+                let sample = sample_surface(CLEARCOAT_NORMAL_MAP, safe_uv, safe_uv1).xyz;
+                coat_normal = perturb_normal(tangents, smooth_normal, sample, draw.extra.z);
+            }
+            if surface_map_bits(SHEEN_COLOR_MAP) != 0u {
+                sheen_color *= sample_surface(SHEEN_COLOR_MAP, safe_uv, safe_uv1).xyz;
+            }
+            if surface_map_bits(SHEEN_ROUGHNESS_MAP) != 0u {
+                sheen_roughness *= sample_surface(SHEEN_ROUGHNESS_MAP, safe_uv, safe_uv1).w;
+            }
+            if surface_map_bits(IRIDESCENCE_MAP) != 0u {
+                iridescence *= sample_surface(IRIDESCENCE_MAP, safe_uv, safe_uv1).x;
+            }
+            if surface_map_bits(IRIDESCENCE_THICKNESS_MAP) != 0u {
+                let amount = sample_surface(IRIDESCENCE_THICKNESS_MAP, safe_uv, safe_uv1).y;
+                iridescence_thickness = draw.extra.y + (iridescence_thickness - draw.extra.y) * amount;
+            }
+            tangent_uvs = surface_map_bits(ANISOTROPY_MAP);
+            if tangent_uvs != 0u && anisotropy > 0.0 {
+                let sample = sample_surface(ANISOTROPY_MAP, safe_uv, safe_uv1).xyz;
+                anisotropy *= sample.z;
+                let raw = sample.xy * 2.0 - vec2f(1.0);
+                let turn = normalize_or(vec3f(raw, 0.0), vec3f(1.0, 0.0, 0.0)).xy;
+                anisotropy_direction = vec2f(
+                    anisotropy_direction.x * turn.x - anisotropy_direction.y * turn.y,
+                    anisotropy_direction.x * turn.y + anisotropy_direction.y * turn.x,
+                );
+            }
+            if surface_map_bits(TRANSMISSION_MAP) != 0u {
+                transmission *= sample_surface(TRANSMISSION_MAP, safe_uv, safe_uv1).x;
+            }
+            if surface_map_bits(THICKNESS_MAP) != 0u {
+                thickness *= sample_surface(THICKNESS_MAP, safe_uv, safe_uv1).y;
+            }
+            if surface_map_bits(SPECULAR_MAP) != 0u {
+                specular.w *= sample_surface(SPECULAR_MAP, safe_uv, safe_uv1).w;
+            }
+            if surface_map_bits(SPECULAR_COLOR_MAP) != 0u {
+                specular = vec4f(specular.xyz * sample_surface(SPECULAR_COLOR_MAP, safe_uv, safe_uv1).xyz, specular.w);
+            }
+        }
+        var layers = dielectric_layers(specular.xyz, specular.w, coat_normal);
+        if anisotropy > 0.0 && (tangent_uvs != 0u || (draw.flags.w & 0x800000u) != 0u) {
+            let second = (tangent_uvs & MAP_SECOND_UV) != 0u;
+            let tangents = uv_tangents(
+                dp1,
+                dp2,
+                select(duv1, second_duv1, second),
+                select(duv2, second_duv2, second),
+                normal,
+            );
+            layers.tangent = tangents.tangent;
+            layers.bitangent = tangents.bitangent;
+            layers.has_tangents = tangents.valid;
+        }
+        let split_coat = coat > 0.0 && any(coat_normal != normal);
+        layers.coat_specular = select(1.0, 0.0, split_coat);
         shaded = shade(
             input.world,
             normal,
             albedo,
             metalness,
             roughness,
-            draw.coat.x,
-            draw.coat.y,
+            coat,
+            coat_roughness,
             draw.sheen.w,
-            draw.sheen.xyz,
-            draw.emissive.w,
+            sheen_color,
+            sheen_roughness,
             (draw.flags.w >> 12u) & 31u,
-            draw.aniso.x,
-            draw.aniso.y,
-            draw.aniso.z,
-            draw.iridescence.x,
+            anisotropy,
+            anisotropy_direction.x,
+            anisotropy_direction.y,
+            iridescence,
             draw.iridescence.y,
-            draw.iridescence.z,
+            iridescence_thickness,
             emissive,
             ao,
             receive,
-            draw.transmission.x,
+            transmission,
+            layers,
         );
+        if split_coat {
+            shaded += shade(
+                input.world,
+                coat_normal,
+                vec3f(0.0),
+                0.0,
+                roughness,
+                coat,
+                coat_roughness,
+                0.0,
+                vec3f(0.0),
+                1.0,
+                0u,
+                0.0,
+                1.0,
+                0.0,
+                0.0,
+                1.0,
+                0.0,
+                vec3f(0.0),
+                ao,
+                receive,
+                transmission,
+                dielectric_layers(vec3f(0.0), 0.0, coat_normal),
+            );
+        }
     }
     var fogged = shaded;
     if frame.fog.w > 0.0 {
@@ -1871,22 +2139,35 @@ fn shade_main(input: VertexOut, front_facing: bool) -> ShadedMain {
         alpha,
         roughness,
         draw.transmission.x > 0.0 && !wireframe,
+        transmission,
+        thickness,
     );
 }
 
-fn refractive_fragment(m: ShadedMain) -> vec4f {
-    let view = normalize_or(frame.eye.xyz - m.world, vec3f(0.0, 0.0, 1.0));
-    let facing = select(-m.normal, m.normal, dot(m.normal, view) >= 0.0);
-    let exit = m.world + refract(-view, facing, 1.0 / draw.transmission.y) * draw.transmission.z;
+fn sample_behind(m: ShadedMain, view: vec3f, facing: vec3f, ior: f32) -> vec4f {
+    let exit = m.world + refract(-view, facing, 1.0 / ior) * m.thickness;
     var clip = frame.view_projection * vec4f(exit, 1.0);
     if clip.w <= 0.0 {
         clip = frame.view_projection * vec4f(m.world, 1.0);
     }
     let uv = clamp(vec2f(clip.x / clip.w * 0.5 + 0.5, 0.5 - clip.y / clip.w * 0.5), vec2f(0.0), vec2f(1.0));
     let level = m.roughness * (f32(textureNumLevels(transmission_map)) - 1.0);
-    let behind = textureSampleLevel(transmission_map, transmission_sampler, uv, level);
-    let tint = exp(log(max(draw.attenuation.xyz, vec3f(1e-4))) * (draw.transmission.z * draw.transmission.w)) * m.albedo;
-    let transmission = draw.transmission.x;
+    return textureSampleLevel(transmission_map, transmission_sampler, uv, level);
+}
+
+fn refractive_fragment(m: ShadedMain) -> vec4f {
+    let view = normalize_or(frame.eye.xyz - m.world, vec3f(0.0, 0.0, 1.0));
+    let facing = select(-m.normal, m.normal, dot(m.normal, view) >= 0.0);
+    let ior = draw.transmission.y;
+    var behind = sample_behind(m, view, facing, ior);
+    if draw.extra.x > 0.0 {
+        let half_spread = (ior - 1.0) * 0.025 * draw.extra.x;
+        let red = sample_behind(m, view, facing, ior - half_spread);
+        let blue = sample_behind(m, view, facing, ior + half_spread);
+        behind = vec4f(red.x, behind.y, blue.z, (red.w + behind.w + blue.w) / 3.0);
+    }
+    let tint = exp(log(max(draw.attenuation.xyz, vec3f(1e-4))) * (m.thickness * draw.transmission.w)) * m.albedo;
+    let transmission = m.transmission;
     var straight = m.shaded + transmission * behind.xyz * tint;
     if frame.fog.w > 0.0 {
         straight = mix(straight, frame.fog.xyz, fog_amount(m.world));

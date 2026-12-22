@@ -17,6 +17,7 @@ pub mod init;
 mod inspect;
 mod kit;
 mod lottie;
+mod materialized;
 mod mcp;
 pub mod preview;
 mod preview_3d;

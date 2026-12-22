@@ -4,16 +4,21 @@ Video clips, animated images, CSS/WGSL effect chains, frosted glass, circular zo
 
 ## 1. Video, Images & Animated Images
 
-Import local files (`import clip from "./assets/clip.mp4"`; `import photo from "./assets/photo.png"`). Remote `http(s)` URLs require `--allow-network`. Plain relative path strings on `<Img>` draw nothing; `.apng` is not an importable asset and takes a path string (`src="./anim.apng"`).
+Import local files (`import clip from "./assets/clip.mp4"`; `import photo from "./assets/photo.png"`). Remote `http(s)` URLs require `--allow-network`. Plain relative path strings on `<Img>` draw nothing; a file type the bundler does not import (`.apng`, `.avif`, `.mkv`, `.flac`, `.ogg`, `.opus`) is imported as its URL: `import anim from "./anim.apng?url"`. `<Img>`, `<Audio>` and `<Video>` also take `data:` URIs.
 
 | Export | Signature | Notes |
 |---|---|---|
-| `Video` | `<Video src trimStart? trimEnd? playbackRate? muted? loop? reverse? freezeAt? resizeMode? ...SoundProps style? />` | Native frame-by-frame decode (6-frame lookahead). `trimStart`/`trimEnd` in clip seconds. `playbackRate` may be a number or `(localFrame) => number` (function requires `muted` and finite `<Sequence>`). Sound is mixed unless `muted`, `reverse`, or `freezeAt`. |
-| `Img` | `<Img src style? />` | Displays an imported image (PNG, JPEG, WebP, SVG, or gzip-compressed `.svgz` up to 32 MB inflated) or `--allow-network` URL. SVG animation plays at the composition's time (see [Animated SVG](#animated-svg)). |
+| `Video` | `<Video src trimStart? trimEnd? playbackRate? muted? loop? reverse? freezeAt? resizeMode? toneMapping? = "auto" ...SoundProps style? />` | Native frame-by-frame decode (6-frame lookahead). `trimStart`/`trimEnd` in clip seconds. `playbackRate` may be a number or `(localFrame) => number` (function requires `muted` and finite `<Sequence>`). Sound is mixed unless `muted`, `reverse`, or `freezeAt`. |
+| `Img` | `<Img src style? />` | Displays an imported image (PNG, JPEG, WebP, AVIF, HEIC, SVG, or gzip-compressed `.svgz` up to 32 MB inflated) or `--allow-network` URL. SVG animation plays at the composition's time (see [Animated SVG](#animated-svg)). |
 | `AnimatedImage` | `<AnimatedImage src trimStart? trimEnd? playbackRate? loop? = true reverse? freezeAt? resizeMode? style? />` | Plays `.gif`, `.webp`, or `.apng` using per-frame delays (muted). |
 | `useMediaInfo` | `(src: string) => () => MediaInfo \| null` | Reads `{ duration, width, height, fps, hasAudio, hasVideo }` (`null` in live preview). |
 
 Limits: `loop`, `reverse`, and function `playbackRate` require a finite `<Sequence>`. Constant `playbackRate * sequenceRate` must stay in `0.01..100` for unmuted clips. Never mount the same `const el = <Video />` JSX node twice — wrap in a component function or use `<Effects split={...}>`.
+
+- **HDR and 10-bit clips:** `toneMapping="auto"` maps PQ, HLG and BT.2020 clips to SDR BT.709 (BT.2390 roll-off to 203 nits, from the file's stated peak or 1000 nits). `"none"` shows the stored numbers, which look flat and grey. 10-bit and 12-bit clips are dithered to 8 bits by pixel position, so gradients do not band. The output is always 8-bit SDR.
+- **Small boxes:** a clip drawn at half its size or less is converted at 1/2, 1/4, 1/8 or 1/16 a side, chosen from the size it is drawn at in that frame. The codec still decodes every pixel. Clips with alpha or non-square pixels, and clips under perspective or inside a shader layer, stay at full size.
+- **Without ffmpeg:** on macOS, H.264, HEVC and ProRes clips in `.mp4`/`.mov` decode through AVFoundation when ffmpeg and ffprobe are not both installed. Everything else (VP9, AV1, GIF, WebP, APNG, `.webm`, `.mkv`) and other platforms need ffmpeg.
+- **AVIF and HEIC:** converted once to PNG in the media cache, with ffmpeg, or with `sips` on a Mac without ffmpeg. HDR stills are not tone mapped.
 
 ## 2. Effects, Frosted Glass, Loupe & Layer Compositing
 
@@ -155,11 +160,36 @@ Runs custom Skia SkSL (`vec4 main(vec2 fragCoord)`) with arbitrary named `unifor
 
 | Export | Signature | Notes |
 |---|---|---|
-| `Lottie` | `<Lottie src? \| data? playbackRate? = 1 loop? = false direction?: "forward"\|"reverse"\|"alternate" from? to? segment? resizeMode? = "contain" colors? style? />` | Plays Bodymovin JSON on the composition clock (`data` works in live preview; `src` loads via renderer and supports embedded image data URIs). `colors` maps `"#rrggbb"` fills/strokes to replacement CSS colors. |
-| `useLottieInfo` | `(src: string) => () => LottieInfo \| null` | Returns `{ width, height, fps, frames, duration, markers }` from a file. |
+| `Lottie` | `<Lottie src? \| data? animation? theme? slots? text? playbackRate? = 1 loop? = false direction?: "forward"\|"reverse"\|"alternate" marker? from? to? segment? resizeMode? = "contain" colors? style? />` | Plays Bodymovin JSON (`src` or `data`) or a `.lottie` archive (`src`) on the composition clock. Images and fonts the file names are read beside it or from the archive. |
+| `useLottieInfo` | `(src: string, animation?: string) => () => LottieInfo \| null` | Returns `{ width, height, fps, frames, duration, markers, animations, themes }` from a file. `animations` and `themes` list the ids in a `.lottie` archive and are empty for JSON. |
 | `getLottieInfo` | `(data: LottieData) => LottieInfo` | Reads header/markers synchronously from imported JSON. |
 
-Supports shape layers, paths, trim paths, repeaters, gradients, parenting, precomps, images, plain text, masks, track mattes, and layer blend modes (Normal to Luminosity, and Add; a blend mode set on a shape group or a fill inside a layer is ignored). Refuses expressions, 3D layers, AE effects/layer styles, and `.lottie` archives (unzip to JSON first).
+| Prop | Notes |
+|---|---|
+| `animation` | Id of an animation in a `.lottie` archive. Without it, the one the manifest names as initial plays, or the first. |
+| `theme` | Id of a theme in the archive. Without it, the animation's initial theme applies; `null` turns themes off. |
+| `slots` | Values for the slots of the file, by slot id: a number, `"#rrggbb"`, a vector, gradient stops `[{ offset, color }]`, a text string or `{ text, fontSize, fillColor, ... }`, an image path or `data:` URI, or a raw Lottie property `{ a, k }`. A slot prop wins over the theme. |
+| `text` | New text by text layer name: `text={{ Title: "Hello" }}`. |
+| `colors` | Maps `"#rrggbb"` fills and strokes to CSS colours. |
+| `marker` | Plays the part a marker covers; one without a duration runs to the next marker. Give `marker`, `segment`, or `from`/`to`, only one of them. |
+| `loop` | `true` loops for ever, a whole number plays that many times and holds the end. |
+
+```tsx
+<Lottie src="badge.lottie" animation="intro" theme="dark" slots={{ accent: "#ff4a00" }} text={{ Title: name }} marker="in" loop={2} />
+```
+
+An unknown animation, theme, slot, text layer or marker name fails the render and the error lists the names the file has.
+
+**Drawn, on the CPU and the GPU painter:**
+
+- Shapes: every shape, stroke and gradient kind with highlights and dashes, round stars, and trim, repeat, merge, offset, round corners, pucker/bloat and zig zag.
+- Layers: shape, solid, image, precomposition, null, text and camera layers, 3D layers, time remapping, every blend mode, alpha and luma mattes with their inverted forms, and every mask mode with feather and expansion.
+- Text: animators with range, wiggly and expression selectors, text on a path, strokes, boxes. A font comes from the file (`chars` or an embedded font), then from the fonts of the composition; a family that is missing prints a warning and the closest font is used.
+- Effects: Tint, Fill, Stroke, Tritone, Levels, Drop Shadow, Gaussian Blur, Set Matte, Transform and expression controls.
+- Layer styles: Stroke, Drop Shadow, Inner Shadow, Outer Glow, Inner Glow and Color Overlay.
+- Expressions: `time`, `value`, `thisComp`, `thisLayer`, `comp()`, layers, effects, shapes, masks and markers, `loopIn`/`loopOut`, `wiggle`, `linear`/`ease`, `random`, vector and colour helpers. The scripts cannot reach the clock, files or the network, and stop with an error past a step limit. `wiggle` and `random` give the same values in every render, but not the values After Effects gives.
+
+**Refused with an error that names the layer:** the Twist modifier, other effects (Mesh Warp, Turbulent Displace, ...), the Bevel, Satin and Gradient Overlay styles, glow noise, lights over 3D layers, adjustment and video layers, small capitals, scripts that need shaping such as Arabic, colour emoji, images over `http(s)`, LSS themes, encrypted archives, and a file over 32 MiB (64 MiB for one packed file, 256 MiB for an archive unpacked). State machines in an archive are ignored, and an audio layer is silent: play its sound with `<Audio>`. 3D layers that cross are drawn in order of depth and are not cut where they meet.
 
 ## 7. Glossy 3D Jelly, Liquid Morph, Glass HUD & Blur Reveal
 

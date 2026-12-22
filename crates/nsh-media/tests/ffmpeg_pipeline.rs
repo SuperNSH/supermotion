@@ -7,7 +7,7 @@ use std::{
 
 use nsh_media::{
     AudioInput, Codec, EncoderConfig, FfmpegEncoder, Fps, Frame, FrameSize, Hardware, ImageSequence, OrderedWriter,
-    probe, write_jpeg, write_png,
+    PixelFormat, probe, write_jpeg, write_png,
 };
 
 fn tool_available(binary: &str) -> bool {
@@ -160,6 +160,39 @@ fn an_envelope_of_64_points_mixes_with_ffmpeg() {
     let summary = encoder.finish().unwrap();
     assert_eq!(summary.frames, 30);
     assert!(probe(&output).unwrap().has_audio);
+}
+
+#[test]
+fn ten_bit_files_are_tagged_bt709_and_not_as_hdr() {
+    if !ffmpeg_available() || !tool_available(&nsh_media::ffprobe_binary()) {
+        note_skip("ten_bit_files_are_tagged_bt709_and_not_as_hdr");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let size = FrameSize::new(320, 240);
+    for (codec, name) in [(Codec::Hevc, "hevc.mp4"), (Codec::Av1, "av1.mp4"), (Codec::Vp9, "vp9.webm")] {
+        let output = dir.path().join(name);
+        let mut config = EncoderConfig::new(&output, size, Fps::new(30, 1), 4, codec);
+        config.hardware = Hardware::Software;
+        config.pix_fmt = Some(PixelFormat::Yuv420p10le);
+        let mut encoder = match FfmpegEncoder::spawn(config) {
+            Ok(encoder) => encoder,
+            Err(error) if error.to_string().contains("encoder") => {
+                note_skip(name);
+                continue;
+            }
+            Err(error) => panic!("{name}: {error}"),
+        };
+        for index in 0..4 {
+            encoder.write_frame(&synthetic_frame(size, index)).unwrap();
+        }
+        encoder.finish().unwrap();
+        let info = probe(&output).unwrap();
+        assert_eq!(info.pix_fmt, "yuv420p10le", "{name}");
+        let tags = [&info.color_space, &info.color_primaries, &info.color_transfer].map(|tag| tag.as_deref());
+        assert_eq!(tags, [Some("bt709"); 3], "{name}");
+        assert_eq!(info.color_range.as_deref(), Some("tv"), "{name}");
+    }
 }
 
 #[test]

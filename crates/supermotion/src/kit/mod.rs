@@ -30,7 +30,7 @@ const SHARED_CALLS: &[&str] = &[
     "code-tokenize",
     "tex-layout",
     "media-info",
-    "lottie-load",
+    "model-info",
     "lottie-info",
     "read-gzip-text",
 ];

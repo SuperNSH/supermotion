@@ -524,7 +524,10 @@ mod tests {
             [Vec3::X, Vec3::Y, Vec3::Z, Vec3::ZERO].map(|axis| axis * (255.0 / 128.0))
         );
         let not_an_image = EnvMap::load(b"not an image").unwrap_err().message().to_owned();
-        assert!(not_an_image.contains("an environment map is not a readable PNG, JPEG or WebP"), "{not_an_image}");
+        assert!(
+            not_an_image.contains("an environment map is not a readable PNG, JPEG, WebP or KTX2"),
+            "{not_an_image}"
+        );
         Ok(())
     }
 

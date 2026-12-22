@@ -75,7 +75,7 @@ Always pass **`--renderer gpu`** when a GPU is available (Skia Ganesh Metal/Vulk
 | `--codec` | render | `h264`, `hevc`, `hevc-alpha`, `prores-proxy`, `prores-lt`, `prores-422`, `prores-hq` (`prores`), `prores4444`, `vp9`, `av1`, `webp`, `apng`, `gif` |
 | `--crf` / `--preset` / `--tune` | render | Quality (`18` default), software speed (`ultrafast..veryslow`), tune (`film`, `animation`, `grain`, `stillimage`, `fastdecode`, `zerolatency`) |
 | `--gop` / `--max-rate` | render | Keyframe interval; VBV max bitrate (`12M`, `8000k`) |
-| `--pixel-format` | render | `yuv420p`, `yuv420p10`, `yuv422p10`, `yuv444p`. A transparent VP9 render picks `yuva420p` by itself; the flag does not take it |
+| `--pixel-format` | render | `yuv420p`, `yuv420p10`, `yuv422p10`, `yuv444p`. `yuv420p10` works with `h264`, `hevc`, `vp9` and `av1` and needs ffmpeg. Frames are painted in 8 bits, so a 10-bit file holds 8-bit pictures with less encoder banding; it is tagged BT.709, and there is no HDR output. A transparent VP9 render picks `yuva420p` by itself; the flag does not take it |
 | `--audio-bitrate` / `--muted` | render | Audio bitrate (`192k` for AAC/Opus/MP3); `--muted` drops audio |
 | `--loop-count` | render | `0..65535` plays for GIF/WebP/APNG (`0` = infinite loop) |
 | `--segments` | render | `N` (`2..128`) or `auto` for parallel software ffmpeg segment encoding; add `--cache [DIR]` to reuse segments whose inputs have not changed |
@@ -117,7 +117,7 @@ Five OFL families ship inside `nsh-render` and render identically offline on eve
 - **Add strip:** Title, Subtitle, Lower third, Pill, Shape, Arrow.
 - **Timeline:** a track per composition, `<Sequence name>` and overlay layer. Clips drag to move and trim at the edges; tracks lock and hide; markers and in/out points sit on the ruler.
 - **Sidebar tabs:** Style, Motion (keyframes with easings, in and out transitions), Layers (reorder, lock, hide, align), Project (Save, Copy TSX, Export MP4).
-- **Files:** Save writes `<entry>.studio.json`. `supermotion render|still|frames ENTRY --studio <entry>.studio.json` paints those layers. Copy TSX puts them on the clipboard as a TSX module. Export MP4 writes `out/<composition>.mp4` beside the entry.
+- **Files:** Save writes `<entry>.studio.json`. `supermotion render|still|frames ENTRY --studio <entry>.studio.json` paints those layers. Copy TSX puts them on the clipboard as a TSX module. The file is `"format": 1` until a layer needs format 2: groups (`parent`), video, audio and caption layers, `filters`, `mask`, `scaleX`/`scaleY`, outlined or animated text, keyframes on size, style and colour, `cubic-bezier(...)`, `hold`, `bounceOut` and `elasticOut` easings, guides, marker colours and composition `props`. A format 1 file that holds one of those is refused with its path. Export MP4 writes `out/<composition>.mp4` beside the entry.
 
 | Keys | Action |
 |---|---|

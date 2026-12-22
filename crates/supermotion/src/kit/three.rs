@@ -10,6 +10,7 @@ pub(super) fn run(name: &str, args: &Value, kit: &Kit) -> Option<Result<Value, S
     match name {
         "three-scene" => Some(store(args, kit)),
         "three-text" => Some(outline_handle(args, kit)),
+        "model-info" => Some(model_info(args, kit)),
         _ => None,
     }
 }
@@ -18,6 +19,39 @@ fn store(args: &Value, kit: &Kit) -> Result<Value, String> {
     let scene =
         args["scene"].as_str().ok_or_else(|| "Scene3D: the scene must be the JSON text of a scene".to_owned())?;
     kit.three.store(scene).map(Value::from).map_err(|error| error.to_string())
+}
+
+fn model_info(args: &Value, kit: &Kit) -> Result<Value, String> {
+    let src = args["src"].as_str().ok_or_else(|| "useModelInfo: src must be a string".to_owned())?;
+    let info = kit.three.model_info(src).map_err(|error| format!("useModelInfo: {}", error.message()))?;
+    let cameras: Vec<Value> = info
+        .cameras
+        .iter()
+        .map(|(name, camera)| {
+            json!({
+                "name": name,
+                "position": camera.position.to_array(),
+                "target": camera.target.to_array(),
+                "up": camera.up.to_array(),
+                "fov": camera.fov_y_degrees,
+                "orthoHeight": camera.ortho_height,
+                "near": camera.near,
+                "far": camera.far,
+            })
+        })
+        .collect();
+    Ok(json!({
+        "clips": info.clips.iter().map(|clip| json!({ "name": clip.name, "duration": clip.seconds })).collect::<Vec<_>>(),
+        "variants": info.variants,
+        "cameras": cameras,
+        "lights": info.lights,
+        "materials": info.materials,
+        "nodes": info.nodes,
+        "parts": info.parts,
+        "vertices": info.vertices,
+        "triangles": info.triangles,
+        "bounds": { "min": info.bounds[0].to_array(), "max": info.bounds[1].to_array() },
+    }))
 }
 
 fn outline_handle(args: &Value, kit: &Kit) -> Result<Value, String> {

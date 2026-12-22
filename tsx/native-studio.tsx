@@ -72,7 +72,6 @@ export function NativeStudio(props: { state: PlayerState; store?: StudioStore })
 
 function topBar(store: StudioStore): JSX.Element {
   const player = store.player;
-  const s = store.state();
   return (
     <Row style={{ height: 44 }}>
       <View style={{ width: 10, height: 10, borderRadius: 5, backgroundColor: INK.blue }} />
@@ -88,27 +87,27 @@ function topBar(store: StudioStore): JSX.Element {
         </StudioButton>
       ))}
       <View style={{ flex: 1 }} />
-      <StudioButton label="Undo the last edit" disabled={() => s.undoStack.length === 0} onPress={() => store.dispatch({ type: "UNDO" })} width={64}>
+      <StudioButton label="Undo the last edit" disabled={() => !store.canUndo()} onPress={() => store.dispatch({ type: "UNDO" })} width={64}>
         ↶ Undo
       </StudioButton>
-      <StudioButton label="Redo the undone edit" disabled={() => s.redoStack.length === 0} onPress={() => store.dispatch({ type: "REDO" })} width={64}>
+      <StudioButton label="Redo the undone edit" disabled={() => !store.canRedo()} onPress={() => store.dispatch({ type: "REDO" })} width={64}>
         ↷ Redo
       </StudioButton>
       <Spacer />
-      <StudioButton label="Fit zoom" selected={() => s.zoom === "fit"} onPress={() => store.dispatch({ type: "SET_ZOOM", zoom: "fit" })}>
+      <StudioButton label="Fit zoom" selected={() => store.zoom() === "fit"} onPress={() => store.dispatch({ type: "SET_ZOOM", zoom: "fit" })}>
         Fit
       </StudioButton>
-      <StudioButton label="50% zoom" selected={() => s.zoom === 0.5} onPress={() => store.dispatch({ type: "SET_ZOOM", zoom: 0.5 })}>
+      <StudioButton label="50% zoom" selected={() => store.zoom() === 0.5} onPress={() => store.dispatch({ type: "SET_ZOOM", zoom: 0.5 })}>
         50%
       </StudioButton>
-      <StudioButton label="100% zoom" selected={() => s.zoom === 1} onPress={() => store.dispatch({ type: "SET_ZOOM", zoom: 1 })}>
+      <StudioButton label="100% zoom" selected={() => store.zoom() === 1} onPress={() => store.dispatch({ type: "SET_ZOOM", zoom: 1 })}>
         100%
       </StudioButton>
       <Spacer />
-      <StudioButton label="Grid" selected={() => s.grid} onPress={() => store.dispatch({ type: "TOGGLE_GRID" })}>
+      <StudioButton label="Grid" selected={() => store.ui().grid} onPress={() => store.dispatch({ type: "TOGGLE_GRID" })}>
         Grid
       </StudioButton>
-      <StudioButton label="Safe areas" selected={() => s.safeAreas} onPress={() => store.dispatch({ type: "TOGGLE_SAFE" })}>
+      <StudioButton label="Safe areas" selected={() => store.ui().safeAreas} onPress={() => store.dispatch({ type: "TOGGLE_SAFE" })}>
         Safe
       </StudioButton>
       <Spacer />
@@ -126,12 +125,11 @@ function topBar(store: StudioStore): JSX.Element {
 }
 
 function toolRow(store: StudioStore): JSX.Element {
-  const s = store.state();
-  const status = saveStatusText(store);
+  const status = () => saveStatusText(store);
   return (
     <Row style={{ height: 32 }} gap={6}>
       {TOOLS.map(([tool, name, key]) => (
-        <StudioButton label={`${name} tool`} selected={() => s.tool === tool} onPress={() => store.dispatch({ type: "SELECT_TOOL", tool })}>
+        <StudioButton label={`${name} tool`} selected={() => store.tool() === tool} onPress={() => store.dispatch({ type: "SELECT_TOOL", tool })}>
           {`${key} ${name}`}
         </StudioButton>
       ))}
@@ -150,8 +148,8 @@ function toolRow(store: StudioStore): JSX.Element {
         </View>
       </View>
       <View style={{ flex: 1, alignItems: "flex-end" }}>
-        <Text testID="save-status" style={{ color: status.color, fontSize: 11, ...TABULAR, numberOfLines: 1 }}>
-          {status.text}
+        <Text testID="save-status" style={{ color: status().color, fontSize: 11, ...TABULAR, numberOfLines: 1 }}>
+          {status().text}
         </Text>
       </View>
     </Row>
@@ -168,7 +166,7 @@ function runPreset(store: StudioStore, add: (store: StudioStore, comp: StudioCom
 }
 
 function addLayer(store: StudioStore, action: Extract<StudioAction, { type: "ADD_LAYER" }>): StudioLayer | undefined {
-  const id = `layer-${store.state().nextId}`;
+  const id = `layer-${store.ui().nextId}`;
   store.dispatch(action);
   return store.layers().find((layer) => layer.id === id);
 }

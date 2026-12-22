@@ -9,7 +9,7 @@ use std::{
     path::{Path, PathBuf},
     process::{ChildStdout, Command, ExitStatus, Stdio},
     sync::{
-        Arc, Mutex, MutexGuard,
+        Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicU64, Ordering},
         mpsc::{self, Receiver, SyncSender},
     },
@@ -21,7 +21,10 @@ use serde_json::Value;
 use crate::{
     BufferPool, FrameSize, MediaError,
     ffmpeg::{FfmpegProcess, ffmpeg_binary},
+    picture::{Developer, Picture, View},
+    planes::{Chroma, Colour, Converter, PlaneFormat, Planes, Siting, YuvMatrix},
     probe::{ffprobe_binary, ffprobe_error, number, number_f64, parse_fps, text},
+    tone::{DEFAULT_PEAK_NITS, ToneMapping, Transfer},
     util::stderr_tail,
 };
 
@@ -36,6 +39,7 @@ const BACKWARD_WINDOW_BYTES: usize = 256 * 1024 * 1024;
 const BACKWARD_STEP: usize = 2;
 const MIN_WINDOW: usize = 1;
 const MAX_WINDOW: usize = 256;
+const LEVEL_TOLERANCE: f32 = 1e-3;
 pub const HARD_DECODER_CAP: usize = 24;
 
 #[cfg(windows)]
@@ -57,9 +61,42 @@ pub struct SourceInfo {
     pub vp9_alpha: bool,
     pub untagged_hd: bool,
     pub stretched_width: Option<u32>,
+    pub pix_fmt: String,
+    pub(crate) planes: Option<Planes>,
+    pub(crate) native: bool,
 }
 
 impl SourceInfo {
+    pub(crate) fn new(
+        video: VideoShape,
+        (pts, keys, last_duration): FrameTimes,
+        start_time: Seconds,
+        has_audio: bool,
+        native: bool,
+    ) -> Self {
+        Self {
+            codec: video.codec,
+            width: video.width,
+            height: video.height,
+            stream: video.stream,
+            pts,
+            keys,
+            last_duration,
+            start_time,
+            has_audio,
+            vp9_alpha: video.vp9_alpha,
+            untagged_hd: video.untagged_hd,
+            stretched_width: video.stretched_width,
+            pix_fmt: video.pix_fmt,
+            planes: video.planes,
+            native,
+        }
+    }
+
+    pub fn is_hdr(&self) -> bool {
+        self.planes.is_some_and(|planes| planes.colour.transfer != Transfer::Sdr)
+    }
+
     pub fn frames(&self) -> usize {
         self.pts.len()
     }
@@ -100,15 +137,34 @@ pub struct VideoShape {
     pub stream: u64,
     pub fps: Option<f64>,
     pub has_alpha: bool,
+    pub pix_fmt: String,
     pub vp9_alpha: bool,
     pub untagged_hd: bool,
     pub stretched_width: Option<u32>,
+    pub(crate) planes: Option<Planes>,
 }
 
 impl VideoShape {
-    pub fn thumbnail_filter(&self, width: u32, height: u32) -> String {
-        let matrix = if self.untagged_hd { ":in_color_matrix=bt709:in_range=tv" } else { "" };
-        format!("scale={width}:{height}:flags=area{matrix},setsar=1")
+    pub fn scaled(&self, width: u32, height: u32) -> ScaledPictures {
+        let scale = format!("scale={width}:{height}:flags=area");
+        let Some(planes) = self.planes.filter(Planes::is_tone_mapped) else {
+            let matrix = if self.untagged_hd { ":in_color_matrix=bt709:in_range=tv" } else { "" };
+            let frame_len = FrameSize::new(width, height).rgba_len();
+            return ScaledPictures {
+                filter: format!("{scale}{matrix},setsar=1"),
+                pixel_format: "rgba".into(),
+                frame_len,
+                converter: None,
+            };
+        };
+        let format = PlaneFormat { chroma: Chroma::Yuv444, ..planes.format };
+        let small = Planes { format, width: width as usize, height: height as usize, ..planes };
+        ScaledPictures {
+            filter: format!("{scale},setsar=1"),
+            pixel_format: format.name(),
+            frame_len: small.frame_len(),
+            converter: Some(Converter::new(small, ToneMapping::Auto)),
+        }
     }
 
     pub fn decoder_arguments(&self) -> &'static [&'static str] {
@@ -117,8 +173,38 @@ impl VideoShape {
     }
 }
 
+#[derive(Debug)]
+pub struct ScaledPictures {
+    filter: String,
+    pixel_format: String,
+    frame_len: usize,
+    converter: Option<Converter>,
+}
+
+impl ScaledPictures {
+    pub fn filter(&self) -> &str {
+        &self.filter
+    }
+
+    pub fn pixel_format(&self) -> &str {
+        &self.pixel_format
+    }
+
+    pub fn frame_len(&self) -> usize {
+        self.frame_len
+    }
+
+    pub fn rgba(&self, frame: &[u8]) -> Vec<u8> {
+        let Some(converter) = &self.converter else { return frame.to_vec() };
+        let mut rgba = vec![0; converter.output_len(0)];
+        converter.convert(frame, 0, &mut rgba);
+        rgba
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct MediaShape {
+    pub native: bool,
     pub seconds: Option<f64>,
     pub start_time: Seconds,
     pub audio: Option<AudioShape>,
@@ -133,6 +219,10 @@ pub struct AudioShape {
 }
 
 pub fn probe_shape(path: &Path, killer: &DecoderKill) -> Result<MediaShape, MediaError> {
+    #[cfg(target_os = "macos")]
+    if reads_natively() {
+        return crate::apple::video::shape(path);
+    }
     probe_shape_in(path, killer, killer.generation())
 }
 
@@ -147,6 +237,7 @@ fn probe_shape_in(path: &Path, killer: &DecoderKill, generation: u64) -> Result<
         stream["codec_type"].as_str() == Some("video") && stream["disposition"]["attached_pic"].as_i64() != Some(1)
     });
     Ok(MediaShape {
+        native: false,
         seconds: number_f64(&value["format"], "duration").filter(|seconds| seconds.is_finite()),
         start_time: number_f64(&value["format"], "start_time").filter(|start| start.is_finite()).unwrap_or(0.0),
         audio: streams.iter().find(|stream| stream["codec_type"].as_str() == Some("audio")).map(|audio| AudioShape {
@@ -182,17 +273,107 @@ fn video_shape(path: &Path, video: &Value) -> Result<VideoShape, MediaError> {
     let untagged = matches!(video["color_space"].as_str(), None | Some("unknown") | Some("unspecified"));
     let codec = text(video, "codec_name").unwrap_or_default();
     let vp9_alpha = codec == "vp9" && tag(video, "alpha_mode").as_deref() == Some("1");
+    let untagged_hd = untagged && height >= 720;
+    // why: ffprobe names the format of ffmpeg's own VP9 decoder, which drops the alpha that libvpx-vp9 keeps.
+    let pix_fmt = if vp9_alpha { "yuva420p".to_owned() } else { text(video, "pix_fmt").unwrap_or_default() };
+    let (picture_width, picture_height) = if rotated { (width, height) } else { (stored_width, stored_height) };
+    let planes =
+        PlaneFormat::from_name(&pix_fmt).zip(colour_of(video, &pix_fmt, untagged_hd)).map(|(format, colour)| Planes {
+            format,
+            colour,
+            premultiplied: format.alpha && codec == "hevc",
+            width: picture_width as usize,
+            height: picture_height as usize,
+        });
     Ok(VideoShape {
         codec,
         width,
         height,
         stream,
         fps: parse_fps(video).map(|fps| fps.as_f64()),
-        has_alpha: vp9_alpha || text(video, "pix_fmt").is_some_and(|format| holds_alpha(&format)),
+        has_alpha: holds_alpha(&pix_fmt),
         vp9_alpha,
-        untagged_hd: untagged && height >= 720,
+        untagged_hd,
         stretched_width,
+        pix_fmt,
+        planes,
     })
+}
+
+fn colour_of(video: &Value, pix_fmt: &str, untagged_hd: bool) -> Option<Colour> {
+    ColourTags {
+        transfer: video["color_transfer"].as_str(),
+        matrix: video["color_space"].as_str().filter(|matrix| !matches!(*matrix, "unknown" | "unspecified")),
+        wide_gamut: video["color_primaries"].as_str() == Some("bt2020"),
+        siting: video["chroma_location"].as_str(),
+        full_range: video["color_range"].as_str() == Some("pc") || pix_fmt.starts_with("yuvj"),
+        peak_nits: peak_nits(video),
+        quarter_turn: quarter_turn(video),
+    }
+    .colour(untagged_hd)
+}
+
+pub(crate) struct ColourTags<'a> {
+    pub(crate) transfer: Option<&'a str>,
+    pub(crate) matrix: Option<&'a str>,
+    pub(crate) wide_gamut: bool,
+    pub(crate) siting: Option<&'a str>,
+    pub(crate) full_range: bool,
+    pub(crate) peak_nits: f32,
+    pub(crate) quarter_turn: bool,
+}
+
+impl ColourTags<'_> {
+    pub(crate) fn colour(&self, untagged_hd: bool) -> Option<Colour> {
+        let transfer = match self.transfer {
+            Some("smpte2084") => Transfer::Pq,
+            Some("arib-std-b67") => Transfer::Hlg,
+            _ => Transfer::Sdr,
+        };
+        let matrix = match self.matrix {
+            Some("bt709") => YuvMatrix::Bt709,
+            Some("smpte170m" | "bt470bg") => YuvMatrix::Bt601,
+            Some("bt2020nc") => YuvMatrix::Bt2020,
+            Some("smpte240m") => YuvMatrix::Smpte240,
+            Some("fcc") => YuvMatrix::Fcc,
+            Some(_) => return None,
+            None if transfer != Transfer::Sdr => YuvMatrix::Bt2020,
+            None if untagged_hd => YuvMatrix::Bt709,
+            None => YuvMatrix::Bt601,
+        };
+        let siting = match self.siting {
+            _ if self.quarter_turn => Siting { left: false, top: false },
+            Some("center") => Siting { left: false, top: false },
+            Some("topleft") => Siting { left: true, top: true },
+            Some("top") => Siting { left: false, top: true },
+            _ => Siting { left: true, top: false },
+        };
+        Some(Colour {
+            matrix,
+            full_range: self.full_range,
+            transfer,
+            wide_gamut: transfer != Transfer::Sdr || self.wide_gamut,
+            siting,
+            peak_nits: self.peak_nits,
+        })
+    }
+}
+
+fn peak_nits(video: &Value) -> f32 {
+    let side_data = video["side_data_list"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let brightest_pixel = side_data.iter().find_map(|side| number_f64(side, "max_content"));
+    let mastering = side_data.iter().find_map(|side| rational(side["max_luminance"].as_str()?));
+    stated_peak(brightest_pixel, mastering)
+}
+
+pub(crate) fn stated_peak(brightest_pixel: Option<f64>, mastering: Option<f64>) -> f32 {
+    let stated = [brightest_pixel, mastering].into_iter().flatten().filter(|nits| *nits > 0.0);
+    stated.reduce(f64::min).map_or(DEFAULT_PEAK_NITS, |nits| nits as f32)
+}
+
+fn rational(text: &str) -> Option<f64> {
+    let (num, den) = text.split_once('/')?;
+    Some(num.parse::<f64>().ok()? / den.parse::<f64>().ok()?).filter(|value| value.is_finite())
 }
 
 fn holds_alpha(pixel_format: &str) -> bool {
@@ -201,28 +382,19 @@ fn holds_alpha(pixel_format: &str) -> bool {
 }
 
 pub fn probe_source(path: &Path, killer: &DecoderKill) -> Result<SourceInfo, MediaError> {
+    #[cfg(target_os = "macos")]
+    if reads_natively() {
+        return crate::apple::video::probe(path);
+    }
     let generation = killer.generation();
     let shape = probe_shape_in(path, killer, generation)?;
     let video = shape.video.ok_or_else(|| MediaError::NoVideoStream { path: path.display().to_string() })?;
     let step = video.fps.map_or(0.0, |fps| 1.0 / fps);
-    let (times, keys, last_duration) = frame_times(path, video.stream, step, killer, generation)?;
-    Ok(SourceInfo {
-        codec: video.codec,
-        width: video.width,
-        height: video.height,
-        stream: video.stream,
-        pts: times,
-        keys,
-        last_duration,
-        start_time: shape.start_time,
-        has_audio: shape.audio.is_some(),
-        vp9_alpha: video.vp9_alpha,
-        untagged_hd: video.untagged_hd,
-        stretched_width: video.stretched_width,
-    })
+    let frames = frame_times(path, video.stream, step, killer, generation)?;
+    Ok(SourceInfo::new(video, frames, shape.start_time, shape.audio.is_some(), false))
 }
 
-type FrameTimes = (Vec<f64>, Vec<usize>, Option<f64>);
+pub(crate) type FrameTimes = (Vec<f64>, Vec<usize>, Option<f64>);
 
 fn frame_times(
     path: &Path,
@@ -313,6 +485,14 @@ fn ffprobe_cancelled() -> MediaError {
 
 fn decode_cancelled() -> MediaError {
     MediaError::FfmpegFailed { status: "cancelled".into(), stderr_tail: String::new() }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn reads_natively() -> bool {
+    use crate::ffmpeg::installed;
+    let overridden =
+        ["FFMPEG", "FFPROBE"].iter().any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()));
+    !overridden && !(installed(&ffmpeg_binary()) && installed(&ffprobe_binary()))
 }
 
 fn ffprobe(path: &Path, args: &[&str], killer: &DecoderKill, generation: u64) -> Result<Vec<u8>, MediaError> {
@@ -489,11 +669,49 @@ fn tag(stream: &Value, key: &str) -> Option<String> {
 pub struct VideoSource {
     path: PathBuf,
     info: Arc<SourceInfo>,
+    developer: Option<Arc<Developer>>,
 }
 
 impl VideoSource {
     pub fn open(path: &Path, killer: &DecoderKill) -> Result<Self, MediaError> {
-        Ok(Self { path: path.to_path_buf(), info: Arc::new(probe_source(path, killer)?) })
+        Ok(Self::with_info(path, probe_source(path, killer)?))
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn open_native(path: &Path) -> Result<Self, MediaError> {
+        Ok(Self::with_info(path, crate::apple::video::probe(path)?))
+    }
+
+    fn with_info(path: &Path, info: SourceInfo) -> Self {
+        let developer = info.planes.map(|planes| Arc::new(Developer::new(planes, info.stretched_width)));
+        Self { path: path.to_path_buf(), info: Arc::new(info), developer }
+    }
+
+    pub fn level_for(&self, scale: f32) -> u32 {
+        let levels = self.developer.as_ref().map_or(0, |developer| developer.max_level());
+        (1..=levels).rev().find(|level| scale * (1u32 << level) as f32 <= 1.0 + LEVEL_TOLERANCE).unwrap_or(0)
+    }
+
+    fn nearest(&self, view: View) -> View {
+        self.developer.as_ref().map_or(View::default(), |developer| developer.nearest(view))
+    }
+
+    fn raw_len(&self) -> usize {
+        match &self.developer {
+            Some(developer) => developer.frame_len(),
+            None => self.rgba_len(),
+        }
+    }
+
+    fn rgba_len(&self) -> usize {
+        FrameSize::new(self.info.width, self.info.height).rgba_len()
+    }
+
+    fn held_len(&self, view: View) -> usize {
+        match &self.developer {
+            Some(developer) => developer.frame_len() + (self.rgba_len() >> (2 * view.level)),
+            None => self.rgba_len(),
+        }
     }
 
     pub fn path(&self) -> &Path {
@@ -519,6 +737,9 @@ impl VideoSource {
     }
 
     fn filter(&self) -> Option<String> {
+        if self.developer.is_some() {
+            return None;
+        }
         let mut filters = Vec::new();
         // why: ffmpeg decodes an untagged file as BT.601, while players take HD as BT.709.
         if self.info.untagged_hd {
@@ -528,39 +749,6 @@ impl VideoSource {
             filters.push(format!("scale={width}:{}", self.info.height));
         }
         (!filters.is_empty()).then(|| filters.join(","))
-    }
-}
-
-#[derive(Clone, Debug)]
-pub struct Picture {
-    width: u32,
-    height: u32,
-    rgba: Arc<Vec<u8>>,
-    pool: Option<BufferPool>,
-}
-
-impl Drop for Picture {
-    fn drop(&mut self) {
-        if let Some(pool) = self.pool.take()
-            && let Some(buffer) = Arc::get_mut(&mut self.rgba)
-            && buffer.capacity() > 0
-        {
-            pool.give(std::mem::take(buffer));
-        }
-    }
-}
-
-impl Picture {
-    pub fn width(&self) -> u32 {
-        self.width
-    }
-
-    pub fn height(&self) -> u32 {
-        self.height
-    }
-
-    pub fn rgba(&self) -> &Arc<Vec<u8>> {
-        &self.rgba
     }
 }
 
@@ -729,14 +917,92 @@ fn decode_arguments(source: &VideoSource, start: Option<f64>) -> Vec<OsString> {
         args.push("-vf".into());
         args.push(filter.into());
     }
-    args.extend(["-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1"].map(OsString::from));
+    let pix_fmt = if source.developer.is_some() { info.pix_fmt.as_str() } else { "rgba" };
+    args.extend(["-f", "rawvideo", "-pix_fmt", pix_fmt, "pipe:1"].map(OsString::from));
     args
 }
 
-type Frame = Result<(usize, Picture), MediaError>;
+struct Raw {
+    bytes: Vec<u8>,
+    pool: BufferPool,
+}
+
+impl Drop for Raw {
+    fn drop(&mut self) {
+        self.pool.give(std::mem::take(&mut self.bytes));
+    }
+}
+
+struct Decoded {
+    raw: Option<Raw>,
+    made: Vec<(View, Picture)>,
+}
+
+impl Decoded {
+    fn new(source: &VideoSource, bytes: Vec<u8>, demand: Demand, index: usize, pool: &BufferPool) -> Self {
+        let Some(developer) = &source.developer else {
+            let picture = Picture::pooled(source.info.width, source.info.height, bytes, pool);
+            return Self { raw: None, made: vec![(View::default(), picture)] };
+        };
+        let made = (index >= demand.from).then(|| (demand.view, developer.develop(&bytes, demand.view, pool)));
+        Self { raw: Some(Raw { bytes, pool: pool.clone() }), made: made.into_iter().collect() }
+    }
+
+    fn picture(&mut self, source: &VideoSource, view: View) -> Option<Picture> {
+        if let Some((_, picture)) = self.made.iter().find(|(made, _)| *made == view) {
+            return Some(picture.clone());
+        }
+        let (developer, raw) = (source.developer.as_ref()?, self.raw.as_ref()?);
+        let picture = developer.develop(&raw.bytes, view, &raw.pool);
+        self.made.push((view, picture.clone()));
+        Some(picture)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Demand {
+    from: usize,
+    view: View,
+}
+
+type Frame = Result<(usize, Decoded), MediaError>;
+
+enum Frames {
+    Ffmpeg(Decoder),
+    #[cfg(target_os = "macos")]
+    Apple(Box<crate::apple::video::FrameReader>),
+}
+
+impl Frames {
+    fn open(source: &VideoSource, start: usize, killer: &DecoderKill, generation: u64) -> Result<Self, MediaError> {
+        #[cfg(target_os = "macos")]
+        if source.info.native {
+            let reader = crate::apple::video::FrameReader::open(&source.path, &source.info, start)?;
+            return Ok(Self::Apple(Box::new(reader)));
+        }
+        Ok(Self::Ffmpeg(Decoder::open(source, start, killer, generation)?))
+    }
+
+    fn process(&self) -> Option<FfmpegProcess> {
+        match self {
+            Self::Ffmpeg(decoder) => Some(decoder.process.clone()),
+            #[cfg(target_os = "macos")]
+            Self::Apple(_) => None,
+        }
+    }
+
+    fn read_into(&mut self, frame: &mut [u8]) -> Result<bool, MediaError> {
+        match self {
+            Self::Ffmpeg(decoder) => decoder.read_into(frame),
+            #[cfg(target_os = "macos")]
+            Self::Apple(reader) => reader.read_into(frame),
+        }
+    }
+}
 
 struct Feed {
-    process: FfmpegProcess,
+    demand: Arc<Mutex<Demand>>,
+    process: Option<FfmpegProcess>,
     killer: DecoderKill,
     generation: u64,
     frames: Option<Receiver<Frame>>,
@@ -748,21 +1014,26 @@ impl Feed {
     fn open(
         source: &VideoSource,
         start: usize,
+        demand: Demand,
         killer: &DecoderKill,
         ahead: usize,
         generation: u64,
         pool: BufferPool,
     ) -> Result<Self, MediaError> {
-        let decoder = Decoder::open(source, start, killer, generation)?;
-        let process = decoder.process.clone();
+        let decoder = Frames::open(source, start, killer, generation)?;
+        let process = decoder.process();
         let worker_killer = killer.clone();
-        let (width, height) = (source.info().width, source.info().height);
+        let demand = Arc::new(Mutex::new(demand));
+        let (read_source, read_demand) = (source.clone(), Arc::clone(&demand));
         let (sender, frames) = mpsc::sync_channel(ahead);
         let worker = thread::Builder::new()
             .name("nsh-media-read-ahead".into())
-            .spawn(move || read_ahead(decoder, start, width, height, &sender, worker_killer, generation, pool))
+            .spawn(move || {
+                read_ahead(decoder, &read_source, start, &read_demand, &sender, worker_killer, generation, pool);
+            })
             .map_err(|error| MediaError::io("spawn the read-ahead thread", error))?;
         Ok(Self {
+            demand,
             process,
             killer: killer.clone(),
             generation,
@@ -772,7 +1043,11 @@ impl Feed {
         })
     }
 
-    fn next_frame(&mut self) -> Result<Option<(usize, Picture)>, MediaError> {
+    fn expect(&self, demand: Demand) {
+        *self.demand.lock().unwrap_or_else(PoisonError::into_inner) = demand;
+    }
+
+    fn next_frame(&mut self) -> Result<Option<(usize, Decoded)>, MediaError> {
         // why: read-ahead or ffmpeg may have buffered or finished frames before kill_all ran.
         if self.killer.generation() != self.generation {
             return Err(decode_cancelled());
@@ -785,16 +1060,16 @@ impl Feed {
             return Err(decode_cancelled());
         }
         match received {
-            Ok(Ok((index, picture))) => {
+            Ok(Ok((index, decoded))) => {
                 self.next = index + 1;
-                Ok(Some((index, picture)))
+                Ok(Some((index, decoded)))
             }
             Ok(Err(error)) => Err(error),
             Err(_) => self.ended(),
         }
     }
 
-    fn ended(&mut self) -> Result<Option<(usize, Picture)>, MediaError> {
+    fn ended(&mut self) -> Result<Option<(usize, Decoded)>, MediaError> {
         let panicked = self.worker.take().is_some_and(|worker| worker.join().is_err());
         if panicked {
             return Err(MediaError::io(
@@ -806,17 +1081,18 @@ impl Feed {
     }
 }
 
+#[allow(clippy::too_many_arguments, reason = "the state of one thread")]
 fn read_ahead(
-    mut decoder: Decoder,
+    mut decoder: Frames,
+    source: &VideoSource,
     start: usize,
-    width: u32,
-    height: u32,
+    demand: &Mutex<Demand>,
     sender: &SyncSender<Frame>,
     killer: DecoderKill,
     generation: u64,
     pool: BufferPool,
 ) {
-    let frame_len = FrameSize::new(width, height).rgba_len();
+    let frame_len = source.raw_len();
     let mut index = start;
     loop {
         if killer.generation() != generation {
@@ -825,7 +1101,10 @@ fn read_ahead(
         }
         let mut buffer = pool.take(frame_len);
         let frame = match decoder.read_into(&mut buffer) {
-            Ok(true) => Ok((index, Picture { width, height, rgba: Arc::new(buffer), pool: Some(pool.clone()) })),
+            Ok(true) => {
+                let demand = *demand.lock().unwrap_or_else(PoisonError::into_inner);
+                Ok((index, Decoded::new(source, buffer, demand, index, &pool)))
+            }
             Ok(false) => {
                 pool.give(buffer);
                 if killer.generation() != generation {
@@ -852,7 +1131,9 @@ fn read_ahead(
 
 impl Drop for Feed {
     fn drop(&mut self) {
-        self.process.kill();
+        if let Some(process) = &self.process {
+            process.kill();
+        }
         self.frames = None;
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
@@ -863,29 +1144,31 @@ impl Drop for Feed {
 struct Reader {
     source: VideoSource,
     feed: Option<Feed>,
-    window: VecDeque<(usize, Picture)>,
+    window: VecDeque<(usize, Decoded)>,
     window_len: usize,
     pass: u64,
     stamp: u64,
 }
 
 impl Reader {
-    fn held(&self) -> Option<&(usize, Picture)> {
-        self.window.back()
+    fn held(&self) -> Option<usize> {
+        self.window.back().map(|(at, _)| *at)
     }
 
-    fn get(&self, source: &VideoSource, index: usize) -> Option<Picture> {
-        if self.source.path() != source.path() {
-            return None;
-        }
-        self.window.iter().rev().find(|(at, _)| *at == index).map(|(_, picture)| picture.clone())
+    fn holds(&self, source: &VideoSource, index: usize) -> bool {
+        self.source.path() == source.path() && self.window.iter().any(|(at, _)| *at == index)
     }
 
-    fn push(&mut self, index: usize, picture: Picture) {
+    fn picture(&mut self, index: usize, view: View) -> Option<Picture> {
+        let (_, decoded) = self.window.iter_mut().rev().find(|(at, _)| *at == index)?;
+        decoded.picture(&self.source, view)
+    }
+
+    fn push(&mut self, index: usize, decoded: Decoded) {
         if self.window.len() == self.window_len {
             self.window.pop_front();
         }
-        self.window.push_back((index, picture));
+        self.window.push_back((index, decoded));
     }
 }
 
@@ -939,12 +1222,19 @@ impl Decoders {
     }
 
     pub fn frame(&mut self, source: &VideoSource, k: usize) -> Result<Picture, MediaError> {
+        self.picture(source, k, View::default())
+    }
+
+    pub fn picture(&mut self, source: &VideoSource, k: usize, view: View) -> Result<Picture, MediaError> {
         self.ensure_active()?;
         let k = k.min(source.info().frames().saturating_sub(1));
+        let view = source.nearest(view);
         self.stamp += 1;
         let (stamp, pass) = (self.stamp, self.pass);
         for reader in &mut self.readers {
-            if let Some(picture) = reader.get(source, k) {
+            if reader.holds(source, k)
+                && let Some(picture) = reader.picture(k, view)
+            {
                 (reader.stamp, reader.pass) = (stamp, pass);
                 return Ok(picture);
             }
@@ -952,22 +1242,20 @@ impl Decoders {
         let backward = self.backward_slot(source, k);
         let slot = backward.unwrap_or_else(|| self.slot_for(source, k));
         (self.readers[slot].stamp, self.readers[slot].pass) = (stamp, pass);
+        let from = if backward.is_some() { 0 } else { k };
+        let demand = Demand { from, view };
         if self.needs_restart(slot, source, k) {
             let window = if backward.is_some() { BACKWARD_WINDOW_BYTES } else { WINDOW_BYTES };
-            self.restart(slot, source, k, window)?;
+            self.restart(slot, source, k, demand, window)?;
         }
-        let advanced = self.advance(slot, k)?;
+        self.advance(slot, k, demand)?;
         self.ensure_active()?;
-        if let Some(picture) = advanced {
-            return Ok(picture);
-        }
-        match self.readers[slot].held() {
-            Some((_, picture)) => Ok(picture.clone()),
-            None => Err(MediaError::FfmpegFailed {
-                status: "no frames".into(),
-                stderr_tail: format!("ffmpeg produced no frame from {}", source.path().display()),
-            }),
-        }
+        // why: ffmpeg may end before a frame that ffprobe lists; the last frame it gave is held.
+        let reader = &mut self.readers[slot];
+        reader.held().and_then(|at| reader.picture(at, view)).ok_or_else(|| MediaError::FfmpegFailed {
+            status: "no frames".into(),
+            stderr_tail: format!("ffmpeg produced no frame from {}", source.path().display()),
+        })
     }
 
     pub fn forget(&mut self, path: &Path) {
@@ -1013,7 +1301,7 @@ impl Decoders {
             .iter()
             .enumerate()
             .filter(|(_, reader)| reader.source.path() == source.path())
-            .filter_map(|(slot, reader)| reader.held().map(|(at, _)| (*at, slot)))
+            .filter_map(|(slot, reader)| reader.held().map(|at| (at, slot)))
             .filter(|(at, _)| *at <= k && pts[k] - pts[*at] <= AHEAD_LIMIT_S)
             .max();
         if let Some((_, slot)) = near {
@@ -1060,20 +1348,27 @@ impl Decoders {
         }
         match reader.held() {
             None => true,
-            Some((at, _)) => pts[k] - pts[*at] > AHEAD_LIMIT_S && source.info().decode_start(k) > *at,
+            Some(at) => pts[k] - pts[at] > AHEAD_LIMIT_S && source.info().decode_start(k) > at,
         }
     }
 
-    fn restart(&mut self, slot: usize, source: &VideoSource, k: usize, window: usize) -> Result<(), MediaError> {
+    fn restart(
+        &mut self,
+        slot: usize,
+        source: &VideoSource,
+        k: usize,
+        demand: Demand,
+        window: usize,
+    ) -> Result<(), MediaError> {
         let start = source.info().decode_start(k);
-        let frame_len = FrameSize::new(source.info().width, source.info().height).rgba_len();
+        let frame_len = source.held_len(demand.view);
         let ahead = self.read_ahead_frames(slot, frame_len);
         let reader = &mut self.readers[slot];
         reader.feed = None;
         reader.window.clear();
         reader.source = source.clone();
         reader.window_len = (window / frame_len.max(1)).clamp(MIN_WINDOW, MAX_WINDOW);
-        reader.feed = Some(Feed::open(source, start, &self.killer, ahead, self.generation, self.pool.clone())?);
+        reader.feed = Some(Feed::open(source, start, demand, &self.killer, ahead, self.generation, self.pool.clone())?);
         self.starts += 1;
         Ok(())
     }
@@ -1084,24 +1379,17 @@ impl Decoders {
         (READ_AHEAD_BYTES / frame_len.max(1) / (others + 1)).min(self.ahead)
     }
 
-    fn advance(&mut self, slot: usize, target: usize) -> Result<Option<Picture>, MediaError> {
-        loop {
-            let reader = &mut self.readers[slot];
-            let Some(feed) = reader.feed.as_mut() else {
-                return Ok(None);
-            };
-            if feed.next > target {
-                return Ok(None);
-            }
-            let Some((index, picture)) = feed.next_frame()? else {
+    fn advance(&mut self, slot: usize, target: usize, demand: Demand) -> Result<(), MediaError> {
+        let reader = &mut self.readers[slot];
+        while let Some(feed) = reader.feed.as_mut().filter(|feed| feed.next <= target) {
+            feed.expect(demand);
+            let Some((index, decoded)) = feed.next_frame()? else {
                 reader.feed = None;
-                return Ok(None);
+                break;
             };
-            reader.push(index, picture.clone());
-            if index == target {
-                return Ok(Some(picture));
-            }
+            reader.push(index, decoded);
         }
+        Ok(())
     }
 }
 
@@ -1154,6 +1442,7 @@ mod tests {
     fn source(pts: Vec<f64>, keys: Vec<usize>, start_time: f64) -> VideoSource {
         VideoSource {
             path: PathBuf::from("clip.mov"),
+            developer: None,
             info: Arc::new(SourceInfo {
                 codec: "qtrle".into(),
                 width: 2,
@@ -1167,6 +1456,9 @@ mod tests {
                 vp9_alpha: false,
                 untagged_hd: false,
                 stretched_width: None,
+                pix_fmt: "rgb24".into(),
+                planes: None,
+                native: false,
             }),
         }
     }
@@ -1244,20 +1536,5 @@ mod tests {
         let filter = clip.filter().unwrap();
         assert!(filter.starts_with("scale=in_color_matrix=bt709:in_range=tv"), "{filter}");
         assert!(filter.ends_with("scale=4:2"), "{filter}");
-    }
-
-    #[test]
-    fn dropping_a_pooled_picture_returns_its_buffer_to_the_pool() {
-        let pool = BufferPool::default();
-        let buffer = pool.take(1024);
-        let ptr = buffer.as_ptr();
-        let picture = Picture { width: 16, height: 16, rgba: Arc::new(buffer), pool: Some(pool.clone()) };
-        let clone = picture.clone();
-        drop(picture);
-        let reused_early = pool.take(1024);
-        assert_ne!(reused_early.as_ptr(), ptr, "buffer stays live while a clone exists");
-        drop(clone);
-        let reused = pool.take(1024);
-        assert_eq!(reused.as_ptr(), ptr, "dropping the last picture returns its buffer to the pool");
     }
 }

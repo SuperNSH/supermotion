@@ -137,10 +137,34 @@ fn colors_recolour_the_fills_named_by_their_source_colour() {
 }
 
 #[test]
-fn an_expression_on_a_property_fails_the_render_by_name() {
-    let error = still("expression.tsx", 10, None).expect_err("expressions are not evaluated");
-    let message = error.to_string();
-    assert!(message.contains("expression") && message.contains("Ball"), "{message}");
+fn a_failing_expression_fails_the_render_by_layer_and_property() {
+    let message = still("expression.tsx", 10, Some(serde_json::json!({ "expression": "missing.value" })))
+        .expect_err("the expression throws")
+        .to_string();
+    assert!(message.contains("Ball") && message.contains("opacity") && message.contains("missing"), "{message}");
+}
+
+#[test]
+fn an_expression_that_never_ends_fails_the_render() {
+    let message = still("expression.tsx", 10, Some(serde_json::json!({ "expression": "while (true) {}" })))
+        .expect_err("the step limit stops it")
+        .to_string();
+    assert!(message.contains("Ball") && message.contains("ran longer than"), "{message}");
+}
+
+#[test]
+fn a_wiggle_paints_the_same_frames_for_any_painter_count_and_start_frame() {
+    let entry = fixture("expression.tsx");
+    let props = Some(serde_json::json!({ "expression": "wiggle(3, 40)" }));
+    let one = sequence_pixels(&entry, Renderer::Cpu, 1, props.clone());
+    assert_eq!(one, sequence_pixels(&entry, Renderer::Cpu, 4, props.clone()), "one painter and four agree");
+    assert_eq!(
+        one[3],
+        still_with("expression.tsx", 15, props, Renderer::Cpu).expect("renders").pixels,
+        "frame 15 alone is the same"
+    );
+    let steady = sequence_pixels(&entry, Renderer::Cpu, 1, Some(serde_json::json!({ "expression": "value" })));
+    assert_ne!(one, steady, "the wiggle changes the opacity");
 }
 
 #[test]
@@ -287,10 +311,17 @@ fn a_spatial_tangent_bends_the_path_between_its_keyframes() {
 }
 
 #[test]
-fn a_layer_style_fails_the_render_by_name() {
-    let error = still("layer_style.tsx", 0, None).expect_err("layer styles are not drawn");
-    let message = error.to_string();
-    assert!(message.contains("Card") && message.contains("Drop Shadow"), "{message}");
+fn a_layer_style_is_drawn_or_fails_the_render_by_name() {
+    let shadow = serde_json::json!({
+        "ty": 1, "nm": "Drop Shadow", "c": { "k": [1, 0, 0, 1] }, "o": { "k": 100 },
+        "a": { "k": 180 }, "d": { "k": 30 }, "s": { "k": 0 }
+    });
+    let frame = still("layer_style.tsx", 0, Some(serde_json::json!({ "style": shadow }))).expect("renders");
+    assert!(red(frame.at(435, 180)), "the shadow falls 30 px to the right: {:?}", frame.at(435, 180));
+    assert!(frame.at(320, 180).iter().all(|channel| *channel > 200), "the card covers its shadow");
+    let bevel = serde_json::json!({ "style": { "ty": 5, "nm": "Bevel and Emboss" } });
+    let message = still("layer_style.tsx", 0, Some(bevel)).expect_err("a bevel is not drawn").to_string();
+    assert!(message.contains("Card") && message.contains("Bevel and Emboss"), "{message}");
 }
 
 #[test]
@@ -521,6 +552,117 @@ fn a_layer_blend_mode_blends_the_layer_with_the_ones_below_it() {
 
 #[test]
 fn a_blend_mode_lottie_does_not_define_fails_the_render_by_layer() {
-    let message = still("blend.tsx", 0, Some(serde_json::json!({ "mode": 17 }))).expect_err("no such mode").to_string();
-    assert!(message.contains("Top") && message.contains("blend mode 17"), "{message}");
+    let message = still("blend.tsx", 0, Some(serde_json::json!({ "mode": 18 }))).expect_err("no such mode").to_string();
+    assert!(message.contains("Top") && message.contains("blend mode 18"), "{message}");
+}
+
+#[test]
+fn the_complete_fixture_draws_every_cell_alike_on_every_painter() {
+    const CELL: (usize, usize) = (80, 90);
+    let cpu = still_with("complete.tsx", 15, None, Renderer::Cpu).expect("renders");
+    let background = cpu.at(0, 0);
+    for index in 0..32 {
+        let (left, top) = (index % 8 * CELL.0, index / 8 * CELL.1);
+        let painted =
+            (0..CELL.0 * CELL.1).filter(|at| cpu.at(left + at % CELL.0, top + at / CELL.0) != background).count();
+        assert!(painted > 60, "cell {index} is empty: {painted} painted pixels");
+    }
+    let entry = fixture("complete.tsx");
+    let one = sequence_pixels(&entry, Renderer::Cpu, 1, None);
+    assert_eq!(one, sequence_pixels(&entry, Renderer::Cpu, 4, None), "one CPU painter and four agree");
+    assert_eq!(one[3], cpu.pixels, "frame 15 alone matches frame 15 of a sequence");
+    if let Ok(gpu) = still_with("complete.tsx", 15, None, Renderer::Gpu) {
+        let psnr = psnr_db(&cpu.pixels, &gpu.pixels);
+        assert!(psnr > 34.0, "CPU and GPU differ: {psnr:.2} dB");
+        let one = sequence_pixels(&entry, Renderer::Gpu, 1, None);
+        assert_eq!(one, sequence_pixels(&entry, Renderer::Gpu, 4, None), "one GPU painter and four agree");
+        assert_eq!(one[3], gpu.pixels, "frame 15 alone matches on the GPU");
+    }
+}
+
+fn pack_still(entry: &str, frame: u32, props: serde_json::Value) -> Result<Still, supermotion::Error> {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    for name in [entry, "pack.lottie"] {
+        std::fs::copy(fixture(name), dir.path().join(name)).expect("a fixture");
+    }
+    let out = dir.path().join("pack.png");
+    let mut job = StillJob::new(dir.path().join(entry), &out);
+    job.frame = frame;
+    job.props = Some(props);
+    render_still(&job)?;
+    Ok(decode(&out))
+}
+
+fn pack(frame: u32, props: serde_json::Value) -> Still {
+    pack_still("pack.tsx", frame, props).expect("the archive renders")
+}
+
+fn near(pixel: [u8; 3], expected: [u8; 3]) -> bool {
+    pixel.iter().zip(expected).all(|(value, wanted)| value.abs_diff(wanted) <= 2)
+}
+
+fn bar_x(still: &Still) -> usize {
+    (0..still.width).find(|x| still.at(*x, 92).iter().all(|channel| *channel > 240)).expect("the bar")
+}
+
+const FILE_BLUE: [u8; 3] = [51, 51, 204];
+const WARM: [u8; 3] = [204, 26, 26];
+const COOL: [u8; 3] = [26, 153, 153];
+
+#[test]
+fn a_lottie_archive_draws_its_first_animation_with_its_image_and_initial_theme() {
+    let frame = pack(0, serde_json::json!({}));
+    assert!(near(frame.at(100, 5), WARM), "the initial theme colours the card: {:?}", frame.at(100, 5));
+    assert!(near(frame.at(168, 18), [255, 0, 255]), "the packed image is drawn: {:?}", frame.at(168, 18));
+    let second = pack(0, serde_json::json!({ "animation": "second" }));
+    assert!(near(second.at(100, 50), [0, 204, 68]), "the second animation is green: {:?}", second.at(100, 50));
+    let missing =
+        pack_still("pack.tsx", 0, serde_json::json!({ "animation": "third" })).expect_err("no such animation");
+    assert!(missing.to_string().contains("third") && missing.to_string().contains("badge"), "{missing}");
+}
+
+#[test]
+fn a_theme_a_slot_and_a_text_prop_change_what_an_archive_shows() {
+    let card = |props| pack(0, props).at(100, 5);
+    assert!(near(card(serde_json::json!({ "theme": "cool" })), COOL));
+    assert!(near(card(serde_json::json!({ "theme": null })), FILE_BLUE));
+    let slot = card(serde_json::json!({ "slots": { "card": "#336699" } }));
+    assert!(near(slot, [51, 102, 153]), "a slot prop wins over the theme: {slot:?}");
+    let ink = |props| {
+        let frame = pack(0, props);
+        (20..150).flat_map(|x| (35..70).map(move |y| (x, y))).filter(|(x, y)| frame.at(*x, *y)[1] > 200).count()
+    };
+    let (short, long) = (ink(serde_json::json!({})), ink(serde_json::json!({ "text": { "Title": "Hi again" } })));
+    assert!(short > 50 && long > short * 2, "the replaced text is longer: {short} then {long} white pixels");
+    for props in [
+        serde_json::json!({ "theme": "none" }),
+        serde_json::json!({ "slots": { "none": 1 } }),
+        serde_json::json!({ "text": { "none": "Hi" } }),
+    ] {
+        let error = pack_still("pack.tsx", 0, props.clone()).expect_err("an unknown name fails").to_string();
+        assert!(error.contains("none"), "{props}: {error}");
+    }
+}
+
+#[test]
+fn a_marker_plays_its_part_and_a_loop_count_ends() {
+    let start = |frame, props| bar_x(&pack(frame, props));
+    assert_eq!(start(0, serde_json::json!({ "marker": "out" })), 100, "the marker starts at frame 30");
+    let twice = serde_json::json!({ "marker": "in", "loop": 2 });
+    assert_eq!(start(40, twice.clone()), start(10, twice.clone()), "the second play repeats the first");
+    assert_eq!(start(70, twice.clone()), start(110, twice.clone()), "after two plays the last frame holds");
+    assert!(start(70, twice.clone()) > start(40, twice), "it holds the end, not the start");
+    let backwards = serde_json::json!({ "marker": "in", "direction": "reverse", "playbackRate": 2 });
+    assert!(start(0, backwards.clone()) > start(10, backwards), "a marker plays in reverse");
+    let error = pack_still("pack.tsx", 0, serde_json::json!({ "marker": "none" })).expect_err("no such marker");
+    assert!(error.to_string().contains("none") && error.to_string().contains("out"), "{error}");
+}
+
+#[test]
+fn use_lottie_info_reads_the_animations_and_themes_of_an_archive() {
+    let info = pack_still("pack_info.tsx", 0, serde_json::json!({})).expect("renders");
+    for (row, width) in [60, 45, 20, 20].into_iter().enumerate() {
+        let y = row * 20 + 5;
+        assert!(info.lit(width - 1, y) && !info.lit(width, y), "row {row} is {width} px wide");
+    }
 }

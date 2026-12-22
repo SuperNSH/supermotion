@@ -5,10 +5,10 @@ use std::{
     time::SystemTime,
 };
 
-use nsh_media::{DecoderKill, Decoders, VideoSource};
+use nsh_media::{DecoderKill, Decoders, ToneMapping, VideoSource, View};
 use nsh_scene::{
     DisplayItem, DisplayList,
-    display::{Pixels, Size},
+    display::{Affine, ImageFit, Pixels, Size},
 };
 
 use crate::{Error, assets::AssetResolver, render::resolve_media};
@@ -17,9 +17,11 @@ use crate::{Error, assets::AssetResolver, render::resolve_media};
 use nsh_media::HARD_DECODER_CAP;
 use nsh_scene::display::ImageItem;
 #[cfg(test)]
-use nsh_scene::display::{AxisPosition, ImageFit, Radii, Rect, Rgba};
+use nsh_scene::display::{AxisPosition, Matrix, Radii, Rect, Rgba};
 
 pub(crate) const CARRIER: &str = "asset:/.supermotion-video/";
+
+const PLAIN: &str = ".plain";
 
 pub(crate) const MAX_DECODERS: usize = 6;
 
@@ -30,12 +32,73 @@ struct Probed {
 }
 
 type ResolvedFrame = (Arc<str>, Size, Arc<Pixels>);
+type Resolved = HashMap<(PathBuf, usize, View), ResolvedFrame>;
+
+#[derive(Clone, Copy)]
+struct Placement {
+    x: (f32, f32),
+    y: (f32, f32),
+}
+
+impl Placement {
+    const IDENTITY: Self = Self { x: (1.0, 0.0), y: (0.0, 1.0) };
+
+    fn then(self, inner: Affine) -> Self {
+        let along = |x: f32, y: f32| (self.x.0 * x + self.y.0 * y, self.x.1 * x + self.y.1 * y);
+        Self { x: along(inner.scale_x, inner.skew_y), y: along(inner.skew_x, inner.scale_y) }
+    }
+
+    fn largest_scale(self) -> f32 {
+        let (a, b, c, d) = (self.x.0, self.x.1, self.y.0, self.y.1);
+        0.5 * ((a + d).hypot(b - c) + (a - d).hypot(b + c))
+    }
+}
+
+struct PlacementStack {
+    current: Option<Placement>,
+    saved: Vec<Option<Placement>>,
+}
+
+impl PlacementStack {
+    fn new() -> Self {
+        Self { current: Some(Placement::IDENTITY), saved: Vec::new() }
+    }
+
+    fn step(&mut self, item: &DisplayItem) {
+        match item {
+            DisplayItem::Save
+            | DisplayItem::SaveLayerAlpha { .. }
+            | DisplayItem::SaveLayerFilter { .. }
+            | DisplayItem::SaveLayerBlend { .. }
+            | DisplayItem::BackdropFilter { .. } => self.saved.push(self.current),
+            DisplayItem::SaveLayerShader { .. } => {
+                self.saved.push(self.current);
+                self.current = None;
+            }
+            DisplayItem::Restore | DisplayItem::RestoreLayer => self.current = self.saved.pop().flatten(),
+            DisplayItem::Concat(matrix) => {
+                self.current = self.current.zip(matrix.affine()).map(|(placement, inner)| placement.then(inner));
+            }
+            _ => {}
+        }
+    }
+}
+
+fn fitted_scale(image: &ImageItem, natural: Size) -> f32 {
+    let (across, down) = (image.rect.width / natural.width, image.rect.height / natural.height);
+    match image.fit {
+        ImageFit::Stretch | ImageFit::Cover => across.max(down),
+        ImageFit::Contain => across.min(down),
+        ImageFit::Center => 1.0,
+        ImageFit::ScaleDown => across.min(down).min(1.0),
+    }
+}
 
 pub(crate) struct VideoFrames {
     assets: AssetResolver,
     decoders: Decoders,
     sources: HashMap<PathBuf, Probed>,
-    resolved: HashMap<(PathBuf, usize), ResolvedFrame>,
+    resolved: Resolved,
 }
 
 impl VideoFrames {
@@ -55,18 +118,20 @@ impl VideoFrames {
 
     pub(crate) fn resolve(&mut self, list: &mut DisplayList) -> Result<(), Error> {
         let mut failure = None;
-        list.visit_mut(&mut |item| {
+        let mut placements = PlacementStack::new();
+        list.visit_top_and_nested_mut(&mut |item, nested| {
+            if !nested {
+                placements.step(item);
+            }
+            let placement = placements.current.filter(|_| !nested);
             if let DisplayItem::Image(image) = item
                 && failure.is_none()
-                && let Err(error) = self.resolve_image(image)
+                && let Err(error) = self.resolve_image(image, placement)
             {
                 failure = Some(error);
             }
         });
-        if let Some(error) = failure {
-            return Err(error);
-        }
-        Ok(())
+        failure.map_or(Ok(()), Err)
     }
 
     pub(crate) fn end_pass(&mut self) {
@@ -74,33 +139,47 @@ impl VideoFrames {
         self.decoders.end_pass();
     }
 
-    pub(crate) fn decode_at(&mut self, src: &str, time_s: f64) -> Result<(Arc<str>, Size, Arc<Pixels>), Error> {
+    pub(crate) fn decode_at(&mut self, src: &str, time_s: f64) -> Result<ResolvedFrame, Error> {
+        self.decode_view(src, time_s, ToneMapping::Auto, |_| None)
+    }
+
+    fn decode_view(
+        &mut self,
+        src: &str,
+        time_s: f64,
+        tone: ToneMapping,
+        drawn_scale: impl FnOnce(Size) -> Option<f32>,
+    ) -> Result<ResolvedFrame, Error> {
         if !time_s.is_finite() || time_s < 0.0 {
             return Err(Error::invalid(format!("video time must be a finite number >= 0, got {time_s}")));
         }
         let path = resolve_media(src, &self.assets, "video")?;
         let probed = probe(&mut self.sources, &mut self.decoders, &mut self.resolved, &path)?;
         let index = probed.source.frame_index(time_s);
-        let cache_key = (path.clone(), index);
+        let info = probed.source.info();
+        let natural = Size::new(info.width as f32, info.height as f32);
+        let level = drawn_scale(natural).map_or(0, |scale| probed.source.level_for(scale));
+        let view = View { level, tone };
+        let cache_key = (path.clone(), index, view);
         if let Some((key, natural, pixels)) = self.resolved.get(&cache_key) {
             return Ok((Arc::clone(key), *natural, Arc::clone(pixels)));
         }
-        let picture = self.decoders.frame(&probed.source, index)?;
+        let picture = self.decoders.picture(&probed.source, index, view)?;
         let mtime = probed.mtime.and_then(|time| time.duration_since(SystemTime::UNIX_EPOCH).ok());
+        let plain = if tone == ToneMapping::None { "-plain" } else { "" };
         let key: Arc<str> = Arc::from(format!(
-            "supermotion-video:{}#{index}@{}-{}",
+            "supermotion-video:{}#{index}/{level}{plain}@{}-{}",
             path.display(),
             probed.len,
             mtime.map_or(0, |time| time.as_nanos())
         ));
         let (width, height) = (picture.width(), picture.height());
-        let natural = Size::new(width as f32, height as f32);
         let pixels = Arc::new(Pixels { width, height, rgba: Arc::clone(picture.rgba()).into(), premultiplied: false });
         self.resolved.insert(cache_key, (Arc::clone(&key), natural, Arc::clone(&pixels)));
         Ok((key, natural, pixels))
     }
 
-    fn resolve_image(&mut self, image: &mut ImageItem) -> Result<(), Error> {
+    fn resolve_image(&mut self, image: &mut ImageItem, placement: Option<Placement>) -> Result<(), Error> {
         let Some(carrier) = image.key.strip_prefix(CARRIER).map(str::to_owned) else {
             return Ok(());
         };
@@ -110,8 +189,10 @@ impl VideoFrames {
                 Some(Arc::new(Pixels { width: 1, height: 1, rgba: Arc::new(vec![0; 4]).into(), premultiplied: false }));
             return Ok(());
         }
-        let (micros, src) = parse_carrier(&carrier)?;
-        let (key, natural, pixels) = self.decode_at(&src, (micros as f64 + 0.5) / 1e6)?;
+        let Carrier { micros, tone, src } = parse_carrier(&carrier)?;
+        let (key, natural, pixels) = self.decode_view(&src, (micros as f64 + 0.5) / 1e6, tone, |natural| {
+            Some(placement?.largest_scale() * fitted_scale(image, natural))
+        })?;
         image.key = key;
         image.natural_size = Some(natural);
         image.pixels = Some(pixels);
@@ -122,7 +203,7 @@ impl VideoFrames {
 fn probe<'a>(
     sources: &'a mut HashMap<PathBuf, Probed>,
     decoders: &mut Decoders,
-    resolved: &mut HashMap<(PathBuf, usize), ResolvedFrame>,
+    resolved: &mut Resolved,
     path: &Path,
 ) -> Result<&'a Probed, Error> {
     let metadata =
@@ -131,23 +212,33 @@ fn probe<'a>(
     let current = sources.get(path).is_some_and(|probed| probed.len == len && probed.mtime == mtime);
     if !current {
         decoders.forget(path);
-        resolved.retain(|(cached_path, _), _| cached_path != path);
+        resolved.retain(|(cached_path, _, _), _| cached_path != path);
         let source = VideoSource::open(path, &decoders.killer())?;
         sources.insert(path.to_path_buf(), Probed { source, len, mtime });
     }
     Ok(&sources[path])
 }
 
-fn parse_carrier(rest: &str) -> Result<(u64, String), Error> {
-    let (micros, escaped) =
+struct Carrier {
+    micros: u64,
+    tone: ToneMapping,
+    src: String,
+}
+
+fn parse_carrier(rest: &str) -> Result<Carrier, Error> {
+    let (time, escaped) =
         rest.split_once('/').ok_or_else(|| Error::invalid("a <Video> picture has no source after its time"))?;
+    let (micros, tone) = match time.strip_suffix(PLAIN) {
+        Some(micros) => (micros, ToneMapping::None),
+        None => (time, ToneMapping::Auto),
+    };
     let micros =
         micros.parse::<u64>().map_err(|_| Error::invalid("a <Video> picture has no time in whole microseconds"))?;
     let src = unescape(escaped)?;
     if src.is_empty() {
         return Err(Error::invalid("a <Video> picture has no src"));
     }
-    Ok((micros, src))
+    Ok(Carrier { micros, tone, src })
 }
 
 pub(crate) fn unescape(escaped: &str) -> Result<String, Error> {
@@ -180,9 +271,11 @@ mod tests {
 
     #[test]
     fn a_carrier_names_its_time_and_its_source() {
-        let (micros, src) = parse_carrier(&format!("1500000/{ESCAPED}")).unwrap();
-        assert_eq!(micros, 1_500_000);
-        assert_eq!(src, "asset:/a b~c/ü.mp4");
+        let mapped = parse_carrier(&format!("1500000/{ESCAPED}")).unwrap();
+        assert_eq!((mapped.micros, mapped.tone), (1_500_000, ToneMapping::Auto));
+        assert_eq!(mapped.src, "asset:/a b~c/ü.mp4");
+        let plain = parse_carrier(&format!("1500000.plain/{ESCAPED}")).unwrap();
+        assert_eq!((plain.micros, plain.tone), (1_500_000, ToneMapping::None));
     }
 
     #[test]
@@ -290,6 +383,62 @@ mod tests {
         let mut visible = DisplayList::new(Size::new(64.0, 48.0), 1.0, Rgba::BLACK);
         visible.push(carrier_item("missing.mov", 0));
         assert!(videos.resolve(&mut visible).is_err(), "a visible item of a missing clip is an error");
+    }
+
+    fn half(scale: f32) -> DisplayItem {
+        let mut matrix = Matrix::IDENTITY;
+        (matrix.0[0], matrix.0[5]) = (scale, scale);
+        DisplayItem::Concat(matrix)
+    }
+
+    #[test]
+    fn a_clip_is_developed_at_the_size_it_is_drawn_at() {
+        let dir = tempfile::tempdir().unwrap();
+        let clip = dir.path().join("big.mp4");
+        let made = std::process::Command::new(nsh_media::ffmpeg_binary())
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=1280x960:r=30:d=0.2"])
+            .args(["-c:v", "libx264", "-pix_fmt", "yuv420p"])
+            .arg(&clip)
+            .status();
+        if !made.is_ok_and(|status| status.success()) {
+            return;
+        }
+        let mut videos =
+            VideoFrames::new(AssetResolver::new(dir.path(), &[]).expect("a resolver"), DecoderKill::default());
+        let mut list = DisplayList::new(Size::new(640.0, 480.0), 1.0, Rgba::BLACK);
+        let drawn = |width: f32| {
+            let mut item = carrier_item("big.mp4", 0);
+            if let DisplayItem::Image(image) = &mut item {
+                image.rect = Rect::new(0.0, 0.0, width, width * 0.75);
+            }
+            item
+        };
+        list.push(drawn(1280.0));
+        list.push(drawn(700.0));
+        list.push(drawn(640.0));
+        list.push(DisplayItem::Save);
+        list.push(half(0.5));
+        list.push(drawn(640.0));
+        list.push(DisplayItem::SaveLayerAlpha { alpha: 0.5 });
+        list.push(half(0.5));
+        list.push(drawn(640.0));
+        list.push(DisplayItem::Restore);
+        list.push(drawn(640.0));
+        list.push(DisplayItem::Restore);
+        list.push(drawn(640.0));
+        videos.resolve(&mut list).unwrap();
+        let widths: Vec<u32> = list
+            .items()
+            .iter()
+            .filter_map(|item| match item {
+                DisplayItem::Image(image) => {
+                    assert_eq!(image.natural_size, Some(Size::new(1280.0, 960.0)), "the layout sees the clip's size");
+                    image.pixels.as_ref().map(|pixels| pixels.width)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(widths, [1280, 1280, 640, 320, 160, 320, 640]);
     }
 
     #[test]

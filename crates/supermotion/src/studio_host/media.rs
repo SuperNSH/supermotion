@@ -1,39 +1,54 @@
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicU32, Ordering},
-    },
-    thread,
+    sync::{Arc, Mutex, OnceLock},
 };
 
-use nsh_media::{Frame, FrameSize, MediaShape, VideoShape, encode_jpeg, encode_png, probe_shape, read_ffmpeg};
-use nsh_scene::display::{AxisPosition, DisplayItem, DisplayList, ImageFit, ImageItem, Radii, Rect, Rgba, Size};
+use nsh_media::{
+    Frame, FrameSize, MediaShape, SoundReader, VideoShape, VideoSource, encode_jpeg, encode_png, probe_shape,
+};
+use nsh_render::Painter;
+use nsh_scene::display::{
+    AxisPosition, DisplayItem, DisplayList, ImageFit, ImageItem, Pixels, Radii, Rect, Rgba, Size,
+};
 use serde_json::{Value, json};
 
 use super::{
     cache::DiskCache,
     project::{Identity, Kind, kind_of_file},
     protocol::{HostError, Ticket, UNSUPPORTED},
+    reel::Reel,
 };
-use crate::{stage::lock, waveform::WavSamples};
+use crate::stage::lock;
 
-const FORMAT: &str = "media-1";
+const FORMAT: &str = "media-2";
 const JPEG_QUALITY: u8 = 82;
-const KEPT_SHAPES: usize = 512;
+const KEPT_CLIPS: usize = 512;
 const MAX_IMAGE_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_SHEET_WIDTH: u32 = 8192;
-const SEEKERS: usize = 6;
-const POSTER_SECONDS: f64 = 3.0;
-const CONTINUOUS_STEP_SECONDS: f64 = 0.5;
-const KEYFRAME_STEP_SECONDS: f64 = 8.0;
-const END_MARGIN_SECONDS: f64 = 0.05;
 
 pub(super) struct Media {
     disk: Arc<DiskCache>,
-    shapes: Mutex<BTreeMap<Identity, Arc<MediaShape>>>,
+    clips: Mutex<BTreeMap<Identity, Arc<Clip>>>,
     evicted: Box<dyn Fn(Vec<PathBuf>) + Send + Sync>,
+}
+
+pub(super) struct Clip {
+    pub(super) shape: MediaShape,
+    source: OnceLock<VideoSource>,
+}
+
+impl Clip {
+    pub(super) fn decoded(&self, ticket: &Ticket, path: &Path) -> Result<Option<VideoSource>, HostError> {
+        if !self.shape.native {
+            return Ok(None);
+        }
+        if let Some(source) = self.source.get() {
+            return Ok(Some(source.clone()));
+        }
+        let source = VideoSource::open(path, &ticket.children)?;
+        Ok(Some(self.source.get_or_init(|| source).clone()))
+    }
 }
 
 pub(super) struct Strip {
@@ -50,20 +65,21 @@ pub(super) struct Sheet {
     pub(super) height: u32,
 }
 
-struct Tile {
-    width: u32,
-    height: u32,
+#[derive(Clone, Copy)]
+pub(super) struct Tile {
+    pub(super) width: u32,
+    pub(super) height: u32,
 }
 
 impl Tile {
-    fn bytes(&self) -> usize {
+    pub(super) fn bytes(&self) -> usize {
         self.width as usize * self.height as usize * 4
     }
 }
 
 impl Media {
     pub(super) fn new(disk: Arc<DiskCache>, evicted: Box<dyn Fn(Vec<PathBuf>) + Send + Sync>) -> Self {
-        Self { disk, shapes: Mutex::default(), evicted }
+        Self { disk, clips: Mutex::default(), evicted }
     }
 
     pub(super) fn probe(&self, ticket: &Ticket, path: &Path) -> Result<Value, HostError> {
@@ -77,15 +93,10 @@ impl Media {
                     json!({ "kind": kind.name(), "width": width, "height": height, "hasAlpha": image_has_alpha(&bytes) }),
                 )
             }
-            Kind::Video | Kind::Audio => match self.shape(ticket, path) {
-                Ok(shape) => Ok(shape_json(&shape)),
-                Err(error) => match WavSamples::open(path) {
-                    Ok(wav) => {
-                        let seconds = wav.frames as f64 / f64::from(wav.rate);
-                        Ok(json!({ "kind": "audio", "seconds": seconds, "hasAudio": true }))
-                    }
-                    Err(_) => Err(error),
-                },
+            Kind::Video | Kind::Audio => match self.clip(ticket, path) {
+                Ok(clip) => Ok(shape_json(&clip.shape)),
+                Err(error) if kind == Kind::Audio && !error.is_cancelled() => sound_json(path).ok_or(error),
+                Err(error) => Err(error),
             },
         }
     }
@@ -100,14 +111,10 @@ impl Media {
         let (frame, has_alpha) = match kind {
             Kind::Image => paint_image(path, side)?,
             Kind::Video => {
-                let shape = self.shape(ticket, path)?;
-                let video = video_of(&shape, path)?;
+                let clip = self.clip(ticket, path)?;
+                let video = video_of(&clip.shape, path)?;
                 let tile = fit_within(video.width, video.height, side);
-                let at = shape.seconds.map_or(0.0, |seconds| (seconds * 0.1).min(POSTER_SECONDS));
-                let picture = match seek(ticket, path, video, at, &tile, false)? {
-                    Some(picture) => picture,
-                    None => first_picture(ticket, path, video, &tile)?,
-                };
+                let picture = Reel::new(ticket, path, &clip, video, tile)?.poster()?;
                 (Frame::new(FrameSize::new(tile.width, tile.height), picture)?, video.has_alpha)
             }
             Kind::Audio | Kind::Captions | Kind::Font => {
@@ -122,8 +129,8 @@ impl Media {
             return Err(HostError::new(UNSUPPORTED, "only a video has a filmstrip"));
         }
         let file = Identity::of(path)?;
-        let shape = self.shape(ticket, path)?;
-        let video = video_of(&shape, path)?;
+        let clip = self.clip(ticket, path)?;
+        let video = video_of(&clip.shape, path)?;
         let scaled = f64::from(video.width) * f64::from(strip.height) / f64::from(video.height);
         let tile = Tile { width: (scaled.round() as u32).clamp(1, MAX_SHEET_WIDTH), height: strip.height };
         let columns = (MAX_SHEET_WIDTH / tile.width).clamp(1, strip.count);
@@ -137,25 +144,25 @@ impl Media {
         let image = match self.find(&key) {
             Some(found) => found,
             None => {
-                let tiles = read_tiles(ticket, path, &shape, video, strip, &tile)?;
+                let tiles = Reel::new(ticket, path, &clip, video, tile)?.strip(strip)?;
                 self.keep(&key, &sheet(&tiles, columns, &tile)?, video.has_alpha)?
             }
         };
         Ok(Sheet { image, columns, width: tile.width, height: tile.height })
     }
 
-    fn shape(&self, ticket: &Ticket, path: &Path) -> Result<Arc<MediaShape>, HostError> {
+    fn clip(&self, ticket: &Ticket, path: &Path) -> Result<Arc<Clip>, HostError> {
         let file = Identity::of(path)?;
-        if let Some(shape) = lock(&self.shapes).get(&file) {
-            return Ok(shape.clone());
+        if let Some(clip) = lock(&self.clips).get(&file) {
+            return Ok(clip.clone());
         }
-        let shape = Arc::new(probe_shape(path, &ticket.children)?);
-        let mut shapes = lock(&self.shapes);
-        if shapes.len() >= KEPT_SHAPES {
-            shapes.clear();
+        let clip = Arc::new(Clip { shape: probe_shape(path, &ticket.children)?, source: OnceLock::new() });
+        let mut clips = lock(&self.clips);
+        if clips.len() >= KEPT_CLIPS {
+            clips.clear();
         }
-        shapes.insert(file, shape.clone());
-        Ok(shape)
+        clips.insert(file, clip.clone());
+        Ok(clip)
     }
 
     fn find(&self, key: &str) -> Option<PathBuf> {
@@ -196,6 +203,14 @@ fn shape_json(shape: &MediaShape) -> Value {
     body
 }
 
+fn sound_json(path: &Path) -> Option<Value> {
+    let mut body = json!({ "kind": "audio", "hasAudio": true });
+    if let Some(seconds) = SoundReader::open(path).ok()?.seconds().ok()? {
+        body["seconds"] = json!(seconds);
+    }
+    Some(body)
+}
+
 fn image_bytes(path: &Path) -> Result<Vec<u8>, HostError> {
     let failed = |error| HostError::io(path.display(), error);
     if std::fs::metadata(path).map_err(failed)?.len() > MAX_IMAGE_BYTES {
@@ -234,170 +249,46 @@ fn fit_within(width: u32, height: u32, side: u32) -> Tile {
 
 fn paint_image(path: &Path, side: u32) -> Result<(Frame, bool), HostError> {
     let bytes = image_bytes(path)?;
-    let (width, height) = image_size(path, &bytes)?;
+    let natural = image_size(path, &bytes)?;
     let has_alpha = image_has_alpha(&bytes);
-    let tile = fit_within(width, height, side);
+    let tile = fit_within(natural.0, natural.1, side);
+    let image = Image { key: path.to_string_lossy().into(), data: Some(bytes.into()), pixels: None, natural };
+    let pixels = paint(&mut Painter::new(), image, &tile)?;
+    Ok((Frame::new(FrameSize::new(tile.width, tile.height), pixels)?, has_alpha))
+}
+
+pub(super) struct Image {
+    pub(super) key: Arc<str>,
+    pub(super) data: Option<Arc<[u8]>>,
+    pub(super) pixels: Option<Arc<Pixels>>,
+    pub(super) natural: (u32, u32),
+}
+
+pub(super) fn paint(painter: &mut Painter, image: Image, tile: &Tile) -> Result<Vec<u8>, HostError> {
     let size = Size::new(tile.width as f32, tile.height as f32);
-    let natural = Size::new(width as f32, height as f32);
     let mut list = DisplayList::new(size, 1.0, Rgba::TRANSPARENT);
     list.push(DisplayItem::Image(Box::new(ImageItem {
-        pixelated: false,
         rect: Rect::new(0.0, 0.0, size.width, size.height),
         radii: Radii::default(),
-        key: path.to_string_lossy().into(),
-        data: Some(bytes.into()),
+        key: image.key,
+        data: image.data,
         fit: ImageFit::Stretch,
-        natural_size: Some(natural),
+        natural_size: Some(Size::new(image.natural.0 as f32, image.natural.1 as f32)),
         position_x: AxisPosition::CENTER,
         position_y: AxisPosition::CENTER,
         opacity: 1.0,
         tint: None,
         blur: 0.0,
-        pixels: None,
+        pixelated: false,
+        pixels: image.pixels,
     })));
     let mut pixels = vec![0; tile.bytes()];
-    let mut painter = nsh_render::Painter::new();
     let unreadable = |error: nsh_render::RenderError| HostError::new(UNSUPPORTED, error.to_string());
     if let Some(error) = painter.preload(&list).pop() {
         return Err(unreadable(error));
     }
     painter.paint(&list, &mut pixels).map_err(unreadable)?;
-    Ok((Frame::new(FrameSize::new(tile.width, tile.height), pixels)?, has_alpha))
-}
-
-fn read_pictures(
-    ticket: &Ticket,
-    path: &Path,
-    video: &VideoShape,
-    input: &[String],
-    output: &[String],
-    limit: usize,
-) -> Result<Vec<u8>, HostError> {
-    let mut args: Vec<std::ffi::OsString> = Vec::new();
-    args.extend(video.decoder_arguments().iter().map(Into::into));
-    args.extend(input.iter().map(Into::into));
-    args.extend(["-i".into(), path.as_os_str().to_owned()]);
-    args.extend(["-map".into(), format!("0:{}", video.stream).into()]);
-    args.extend(output.iter().map(Into::into));
-    args.extend(["-f", "rawvideo", "-pix_fmt", "rgba", "-"].map(Into::into));
-    let mut pixels = Vec::new();
-    let read = read_ffmpeg(args, &ticket.children, |bytes| {
-        pixels.extend_from_slice(&bytes[..bytes.len().min(limit.saturating_sub(pixels.len()))]);
-        true
-    });
-    ticket.ensure_running()?;
-    read?;
     Ok(pixels)
-}
-
-fn seek(
-    ticket: &Ticket,
-    path: &Path,
-    video: &VideoShape,
-    at: f64,
-    tile: &Tile,
-    keyframes: bool,
-) -> Result<Option<Vec<u8>>, HostError> {
-    let mut input: Vec<String> = vec!["-threads".into(), "2".into()];
-    if keyframes {
-        input.extend(["-skip_frame", "nokey", "-noaccurate_seek"].map(Into::into));
-    }
-    input.extend(["-ss".into(), format!("{at:.6}")]);
-    let filter = video.thumbnail_filter(tile.width, tile.height);
-    let output = ["-frames:v".into(), "1".into(), "-vf".into(), filter];
-    let pixels = read_pictures(ticket, path, video, &input, &output, tile.bytes())?;
-    Ok((pixels.len() == tile.bytes()).then_some(pixels))
-}
-
-fn first_picture(ticket: &Ticket, path: &Path, video: &VideoShape, tile: &Tile) -> Result<Vec<u8>, HostError> {
-    seek(ticket, path, video, 0.0, tile, false)?
-        .ok_or_else(|| HostError::new(UNSUPPORTED, format!("{} has no picture that can be read", path.display())))
-}
-
-fn read_tiles(
-    ticket: &Ticket,
-    path: &Path,
-    shape: &MediaShape,
-    video: &VideoShape,
-    strip: &Strip,
-    tile: &Tile,
-) -> Result<Vec<Vec<u8>>, HostError> {
-    let step = (strip.to - strip.from) / f64::from(strip.count);
-    let last = shape.seconds.map_or(f64::MAX, |seconds| (seconds - END_MARGIN_SECONDS).max(0.0));
-    let times: Vec<f64> =
-        (0..strip.count).map(|index| (strip.from + (f64::from(index) + 0.5) * step).clamp(0.0, last)).collect();
-    let mut tiles = if step <= CONTINUOUS_STEP_SECONDS && strip.count > 1 {
-        run_of_tiles(ticket, path, video, times[0], step, strip.count, tile)?
-    } else {
-        sought_tiles(ticket, path, video, &times, tile, step >= KEYFRAME_STEP_SECONDS)?
-    };
-    let fallback = match tiles.iter().flatten().next() {
-        Some(first) => first.clone(),
-        None => first_picture(ticket, path, video, tile)?,
-    };
-    let mut shown = fallback;
-    Ok(tiles
-        .drain(..)
-        .map(|tile| {
-            if let Some(tile) = tile {
-                shown = tile;
-            }
-            shown.clone()
-        })
-        .collect())
-}
-
-fn run_of_tiles(
-    ticket: &Ticket,
-    path: &Path,
-    video: &VideoShape,
-    from: f64,
-    step: f64,
-    count: u32,
-    tile: &Tile,
-) -> Result<Vec<Option<Vec<u8>>>, HostError> {
-    let input = ["-ss".into(), format!("{from:.6}")];
-    let every = format!("fps=fps={:.6}:start_time=0:round=up", 1.0 / step);
-    let filter = format!("{every},{}", video.thumbnail_filter(tile.width, tile.height));
-    let output = ["-frames:v".into(), count.to_string(), "-vf".into(), filter];
-    let pixels = read_pictures(ticket, path, video, &input, &output, tile.bytes() * count as usize)?;
-    let mut tiles: Vec<Option<Vec<u8>>> =
-        pixels.chunks_exact(tile.bytes()).map(|picture| Some(picture.to_vec())).collect();
-    tiles.resize(count as usize, None);
-    Ok(tiles)
-}
-
-fn sought_tiles(
-    ticket: &Ticket,
-    path: &Path,
-    video: &VideoShape,
-    times: &[f64],
-    tile: &Tile,
-    keyframes: bool,
-) -> Result<Vec<Option<Vec<u8>>>, HostError> {
-    type Sought = Result<Option<Vec<u8>>, HostError>;
-    let next = AtomicU32::new(0);
-    let done = AtomicU32::new(0);
-    let found: Mutex<BTreeMap<u32, Sought>> = Mutex::default();
-    thread::scope(|scope| {
-        for _ in 0..SEEKERS.min(times.len()) {
-            scope.spawn(|| {
-                loop {
-                    let index = next.fetch_add(1, Ordering::Relaxed);
-                    let Some(at) = times.get(index as usize).filter(|_| !ticket.is_cancelled()) else { return };
-                    let sought = seek(ticket, path, video, *at, tile, keyframes);
-                    if sought.is_err() {
-                        next.fetch_max(times.len() as u32, Ordering::Relaxed);
-                    }
-                    lock(&found).insert(index, sought);
-                    ticket.progress(u64::from(done.fetch_add(1, Ordering::Relaxed) + 1), times.len() as u64);
-                }
-            });
-        }
-    });
-    ticket.ensure_running()?;
-    let found = found.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
-    found.into_values().collect()
 }
 
 fn sheet(tiles: &[Vec<u8>], columns: u32, tile: &Tile) -> Result<Frame, HostError> {
