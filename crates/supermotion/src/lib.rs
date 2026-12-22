@@ -28,6 +28,7 @@ mod segment_cache;
 mod skill;
 mod sksl;
 pub mod studio_edits;
+mod svg_motion;
 mod three;
 pub mod timespec;
 mod tsx_scan;

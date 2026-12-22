@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
+  <style>
+    @keyframes spin { to { transform: rotate(360deg) } }
+    @keyframes pulse { 50% { fill: #00f } }
+    .arm { animation: spin 2s linear infinite; transform-origin: 50px 50px; fill: #ff0 }
+    .hub { transform-box: fill-box; transform-origin: center; animation: spin 2s linear infinite, pulse 2s linear infinite; fill: #f00 }
+  </style>
+  <rect class="arm" x="45" y="5" width="10" height="20"/>
+  <rect class="hub" x="40" y="40" width="20" height="20"/>
+</svg>

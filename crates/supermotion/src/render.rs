@@ -22,7 +22,7 @@ use nsh_media::{
     yuv420p_from_straight,
 };
 use nsh_render::{
-    FontRegistry, ImageStore, Painter, SkiaTextEngine,
+    FontRegistry, ImageStore, Painter, SkiaTextEngine, StillSvg,
     blend::{accumulate, resolve},
 };
 use nsh_scene::{DisplayItem, DisplayList, Scene};
@@ -735,8 +735,7 @@ struct RunOutcome {
     audio_left_out: bool,
 }
 
-pub(crate) const LEFT_OUT: [&str; 6] =
-    ["Component", "ComponentProps", "NativeProps", "GpuView", "Navigation header", "unsupported style effects"];
+pub(crate) const LEFT_OUT: [&str; 5] = ["Component", "ComponentProps", "NativeProps", "GpuView", "Navigation header"];
 
 pub(crate) fn left_out(views: impl Fn(&str) -> usize) -> Vec<(String, u64)> {
     LEFT_OUT
@@ -2568,8 +2567,7 @@ pub(crate) struct StepSetup<'a> {
     pub(crate) images: ImageStore,
 }
 
-pub(crate) const ANIMATED_SVG: &str =
-    "the animation in this SVG (<animate>, <set> or CSS @keyframes) is not played, so it is drawn still in every frame";
+pub(crate) const ANIMATED_SVG: &str = "is drawn still in every frame";
 pub(crate) const ANIMATED_SVG_FIX: &str =
     "animate it from the frame, with <Svg draw>, <Path>, <Morph> or a transform, or use a <Lottie> or a <Video>";
 
@@ -2585,6 +2583,7 @@ pub(crate) struct Stepper {
     three: Arc<crate::three::ThreeScenes>,
     sksl: Arc<crate::sksl::SkslShaders>,
     lottie: Arc<crate::lottie::LottieSlots>,
+    svgs: crate::svg_motion::SvgMotions,
     webgpu: crate::webgpu_views::WebGpuCanvases,
     gpu_views: Option<GpuFrames>,
     images: ImageStore,
@@ -2669,6 +2668,7 @@ impl Stepper {
             three,
             sksl,
             lottie,
+            svgs: crate::svg_motion::SvgMotions::new(setup.images.clone()),
             webgpu: crate::webgpu_views::WebGpuCanvases::default(),
             gpu_views: setup.gpu_views.then(GpuFrames::default),
             images: setup.images,
@@ -2732,19 +2732,19 @@ impl Stepper {
         self.scene.stats().views_left_out(kind)
     }
 
-    fn warn_of_animated_svgs(&self) {
+    fn warn_of_still_svgs(&self) {
         if self.driver.drew_animated_inline_svg() {
-            self.images.note_animated_svg("");
+            self.images.note_still_svg("", "an animated SVG with draw");
         }
         if self.warnings {
-            for name in self.images.take_unreported_animated_svgs() {
-                eprintln!("warning: {name}: {ANIMATED_SVG}; {ANIMATED_SVG_FIX}");
+            for StillSvg { image, part } in self.images.take_unreported_still_svgs() {
+                eprintln!("warning: {image}: {part} {ANIMATED_SVG}; {ANIMATED_SVG_FIX}");
             }
         }
     }
 
-    pub(crate) fn animated_svgs(&self) -> Vec<String> {
-        self.images.animated_svg_names()
+    pub(crate) fn still_svgs(&self) -> Vec<StillSvg> {
+        self.images.still_svgs()
     }
 
     pub(crate) fn step(&mut self, frame: u32, paint: bool) -> Result<Option<Stepped>, Error> {
@@ -2780,6 +2780,11 @@ impl Stepper {
             self.videos.resolve(&mut list)?;
             self.sksl.resolve(&mut list, &mut self.videos, &self.fonts)?;
             self.lottie.resolve(&mut list, output.time * self.meta.fps)?;
+            self.svgs.resolve(&mut list, output.time, |key| {
+                let path = self.preloader.image_path(key).ok()?;
+                self.assets.note(&path);
+                Some(path)
+            });
             self.three.resolve(&mut list)?;
             self.webgpu.resolve(&mut list)?;
             if let Some(views) = self.gpu_views.as_mut() {
@@ -2787,7 +2792,9 @@ impl Stepper {
             }
             if has_new_image(&list, &mut self.seen_images) {
                 visit_image_files(&list, |key| {
-                    if let Ok(path) = self.preloader.image_path(key) {
+                    if !key.starts_with(nsh_render::MOVED_SVG)
+                        && let Ok(path) = self.preloader.image_path(key)
+                    {
                         self.assets.note(&path);
                     }
                 });
@@ -2803,7 +2810,7 @@ impl Stepper {
         if !paint {
             return Ok(None);
         }
-        self.warn_of_animated_svgs();
+        self.warn_of_still_svgs();
         let (key, parts) = subframes.finish(self.samples);
         Ok(Some(Stepped { key, parts, total: self.samples }))
     }
@@ -4903,6 +4910,7 @@ mount(() => <Composition id="c" component={Comp} width={64} height={64} fps={30}
             opacity: 1.0,
             tint: None,
             blur: 0.0,
+            pixelated: false,
             pixels: None,
         }));
         let mut before = DisplayList::new(Size::new(64.0, 48.0), 1.0, Rgba::TRANSPARENT);
@@ -5396,6 +5404,7 @@ mod plane_tests {
             opacity: 1.0,
             tint: None,
             blur: 0.0,
+            pixelated: false,
             pixels: None,
         }))
     }

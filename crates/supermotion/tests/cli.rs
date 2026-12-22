@@ -777,12 +777,17 @@ fn a_props_file_with_a_byte_order_mark_is_read_and_an_empty_name_is_refused() {
 }
 
 #[test]
-fn an_animated_svg_prints_one_warning_a_render() {
+fn what_an_svg_animation_leaves_still_prints_one_warning_a_render() {
     let dir = scratch("animated-svg");
     let entry = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/check/animated-svg.tsx");
-    for (which, named) in
-        [("img", Some("spinner")), ("canvas", Some("inline SVG")), ("image", Some("inline SVG")), ("still", None)]
-    {
+    for (which, named) in [
+        ("glow", Some("filter in @keyframes glow")),
+        ("draw", Some("inline SVG")),
+        ("img", None),
+        ("canvas", None),
+        ("image", None),
+        ("still", None),
+    ] {
         let output = run(Command::new(binary())
             .arg("frames")
             .arg(&entry)

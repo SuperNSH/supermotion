@@ -1,4 +1,5 @@
 pub mod display;
+mod material;
 mod shader;
 mod tree;
 

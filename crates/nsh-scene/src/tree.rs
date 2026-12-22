@@ -4,24 +4,24 @@ use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::sync::Arc;
 
 use nsh_core::{
-    AttributedText, BackdropMaterial, BlendMode, BorderStyle as CoreBorderStyle, Borders, Bounds, ClipInset, ColorStop,
-    Command, EdgeInsets, Filter, GlassEffect, Gradient, GradientKind, GradientSize, ImageOptions, ImageSource,
-    InputConfig, LayoutAnimation, LayoutTransition, MountBatch, MountItem, Point, Points, PositionAxis, ROOT_ID,
-    ResizeMode, ResolvedTextStyle, Size, StickyCell, TextLayout, TextSpan, TransformKind, ViewKind, ViewStyle,
+    AttributedText, BlendMode, BorderStyle as CoreBorderStyle, Borders, Bounds, ClipInset, ColorStop, Command,
+    EdgeInsets, Filter, Gradient, GradientKind, GradientSize, ImageOptions, ImageSource, InputConfig, LayoutAnimation,
+    LayoutTransition, MountBatch, MountItem, Point, Points, PositionAxis, ROOT_ID, ResizeMode, ResolvedTextStyle, Size,
+    StickyCell, TextLayout, TextSpan, TransformKind, ViewKind, ViewStyle,
     animation::{AnimValues, AnimationValue, Animator, Finished},
     canvas::Drawing,
-    geometry::{Corners, DefiniteLength, REM_SIZE},
+    geometry::{DefiniteLength, REM_SIZE},
     shader::{ShaderInput, ShaderRole},
-    shape::{self, Segment},
     transition::{self, Extra, Live},
 };
 
 use crate::display::{
-    AxisOffset, AxisPosition, BorderStroke, BorderStyle as DisplayBorderStyle, CanvasItem, CanvasValue, ClipSegment,
-    ClipShape, ConicGradient, DisplayItem, DisplayList, GradientStop, ImageFit, ImageItem, LayerBlend, LayerFilter,
+    AxisOffset, AxisPosition, BorderStroke, BorderStyle as DisplayBorderStyle, CanvasItem, CanvasValue, ClipShape,
+    ConicGradient, DisplayItem, DisplayList, GradientStop, ImageFit, ImageItem, LayerBlend, LayerFilter,
     LinearGradient, Matrix, Paint, Point as DPoint, RadialGradient, Radii, Rect, Rgba, ShaderItem, Shadow,
     Size as DSize, TextItem,
 };
+use crate::material::Material;
 use crate::shader::{MAX_FROM_LEVELS, ShaderNode};
 
 const FIRST_PRIVATE_ID: u32 = u32::MAX / 2 + 1;
@@ -35,7 +35,6 @@ pub struct SceneStats {
     pub created: u64,
     pub deleted: u64,
     pub ignored: BTreeMap<&'static str, u64>,
-    pub unsupported_effects: u64,
     views: BTreeMap<&'static str, BTreeSet<u32>>,
 }
 
@@ -790,10 +789,6 @@ impl Scene {
                     self.drop_item(item);
                     return;
                 };
-                if unsupported_style(style) {
-                    self.stats.unsupported_effects += 1;
-                    self.stats.note_view("unsupported style effects", *id);
-                }
                 let mut next = style.clone();
                 match transition::restyle(&node.style, &mut next, false) {
                     Some(restyle) => {
@@ -1211,8 +1206,10 @@ impl Scene {
             return;
         }
         let effects = node.style.effects.as_deref();
+        let material = Material::of(&node.style);
         let background = anim.and_then(|a| a.background).unwrap_or(node.style.background_color);
         let draws_box = !background.is_transparent()
+            || material.is_some()
             || effective_borders(&node.style, anim).is_visible()
             || node.style.outline.is_visible()
             || effects.is_some_and(|e| {
@@ -1254,10 +1251,13 @@ impl Scene {
         let masks: Vec<Paint> = effects
             .map(|e| e.mask_images.iter().filter_map(|gradient| gradient_paint(gradient, rect, pr)).collect())
             .unwrap_or_default();
-        let backdrop = effects.map_or_else(Vec::new, |e| layer_filters(&e.backdrop_filters, pr));
+        let backdrop = match &material {
+            Some(material) => layer_filters(&material.backdrop, pr),
+            None => effects.map_or_else(Vec::new, |e| layer_filters(&e.backdrop_filters, pr)),
+        };
         if !backdrop.is_empty() {
             list.push(DisplayItem::Save);
-            push_clip(list, rect, radii, node.style.continuous_corners);
+            push_clip(list, rect, radii);
             list.push(DisplayItem::BackdropFilter { filters: backdrop, alpha: opacity });
             if !masks.is_empty() {
                 push_mask(list, rect, masks.clone());
@@ -1290,7 +1290,7 @@ impl Scene {
         }) {
             list.push(DisplayItem::ShaderBackdrop { item: Box::new(without_from(item)) });
         }
-        self.paint_box(node, anim, rect, radii, pr, list);
+        self.paint_box(node, anim, material.as_ref(), rect, radii, pr, list);
         let mut layer = None;
         match shader {
             Some(item) if item.role == ShaderRole::Fill => {
@@ -1316,6 +1316,7 @@ impl Scene {
                 opacity: 1.0,
                 tint: None,
                 blur: 0.0,
+                pixelated: false,
                 pixels: None,
             })));
         }
@@ -1326,7 +1327,7 @@ impl Scene {
                 list.push(DisplayItem::Save);
             }
             // why: CSS clips an element's content, not its own background, border or shadow.
-            push_clip(list, rect, radii, node.style.continuous_corners);
+            push_clip(list, rect, radii);
         }
         if let Some(text) = &node.text {
             let color = anim.and_then(|a| a.color).or_else(|| live.and_then(Live::text_color)).map(Rgba::from_color);
@@ -1365,6 +1366,7 @@ impl Scene {
                 opacity: 1.0,
                 tint: node.style.tint_color.map(Rgba::from_color),
                 blur: image.options.blur_radius.0 * pr,
+                pixelated: image.options.rendering.is_pixelated(),
                 pixels: None,
             })));
         }
@@ -1485,6 +1487,7 @@ impl Scene {
         &self,
         node: &Node,
         anim: Option<&AnimValues>,
+        material: Option<&Material>,
         rect: Rect,
         radii: Radii,
         pr: f32,
@@ -1499,14 +1502,23 @@ impl Scene {
             }
         }
 
+        if let Some(material) = material {
+            if !material.tint.is_transparent() {
+                push_fill(list, rect, radii, Paint::solid(material.tint));
+            }
+            if let Some(color) = material.rim {
+                list.push(DisplayItem::StrokeRRect { rect, radii, stroke: BorderStroke::uniform(pr, color) });
+            }
+        }
+
         let background = anim.and_then(|a| a.background).unwrap_or(node.style.background_color);
         if !background.is_transparent() {
-            push_fill(list, rect, radii, node.style.continuous_corners, Paint::solid(Rgba::from_color(background)));
+            push_fill(list, rect, radii, Paint::solid(Rgba::from_color(background)));
         }
         if let Some(effects) = effects {
             for gradient in effects.background_images.iter().rev() {
                 if let Some(paint) = gradient_paint(gradient, rect, pr) {
-                    push_fill(list, rect, radii, node.style.continuous_corners, paint);
+                    push_fill(list, rect, radii, paint);
                 }
             }
             for shadow in effects.box_shadows.iter().rev().filter(|s| s.inset) {
@@ -1555,29 +1567,21 @@ fn effective_borders(style: &ViewStyle, anim: Option<&AnimValues>) -> Borders {
     borders
 }
 
-fn unsupported_style(style: &ViewStyle) -> bool {
-    style.glass_effect != GlassEffect::None
-        || style.glass_tint_color.is_some()
-        || style.backdrop_material != BackdropMaterial::default()
-        || style.macos_backdrop.is_some()
-        || style.windows_backdrop.is_some()
-}
-
-fn push_fill(list: &mut DisplayList, rect: Rect, radii: Radii, continuous: bool, paint: Paint) {
+fn push_fill(list: &mut DisplayList, rect: Rect, radii: Radii, paint: Paint) {
     if radii.is_zero() {
         list.push(DisplayItem::FillRect { rect, paint });
-    } else if continuous {
-        list.push(DisplayItem::FillPath { shape: rounded_shape(rect, radii, true), paint });
+    } else if radii.continuous {
+        list.push(DisplayItem::FillPath { shape: ClipShape::rounded(rect, radii), paint });
     } else {
         list.push(DisplayItem::FillRRect { rect, radii, paint });
     }
 }
 
-fn push_clip(list: &mut DisplayList, rect: Rect, radii: Radii, continuous: bool) {
+fn push_clip(list: &mut DisplayList, rect: Rect, radii: Radii) {
     if radii.is_zero() {
         list.push(DisplayItem::ClipRect(rect));
-    } else if continuous {
-        list.push(DisplayItem::ClipPath { shape: rounded_shape(rect, radii, true) });
+    } else if radii.continuous {
+        list.push(DisplayItem::ClipPath { shape: ClipShape::rounded(rect, radii) });
     } else {
         list.push(DisplayItem::ClipRRect { rect, radii });
     }
@@ -1607,33 +1611,8 @@ fn inset_shape(clip: &ClipInset, width: f32, height: f32, pr: f32) -> ClipShape 
         radius.0 *= pr;
     }
     let mut segments = Vec::new();
-    scaled.outline(Size::new(Points(width), Points(height)), &mut |segment| segments.push(clip_segment(segment)));
+    scaled.outline(Size::new(Points(width), Points(height)), &mut |segment| segments.push(segment.into()));
     ClipShape { segments, even_odd: false, anti_alias: true }
-}
-
-fn rounded_shape(rect: Rect, radii: Radii, continuous: bool) -> ClipShape {
-    let bounds =
-        Bounds::new(Point::new(Points(rect.x), Points(rect.y)), Size::new(Points(rect.width), Points(rect.height)));
-    let corner = |radius: f32| Size::new(Points(radius), Points(radius));
-    let corners = Corners {
-        top_left: corner(radii.top_left),
-        top_right: corner(radii.top_right),
-        bottom_right: corner(radii.bottom_right),
-        bottom_left: corner(radii.bottom_left),
-    };
-    let mut segments = Vec::new();
-    shape::rounded_rect(bounds, corners, continuous, false, &mut |segment| segments.push(clip_segment(segment)));
-    ClipShape { segments, even_odd: false, anti_alias: true }
-}
-
-fn clip_segment(segment: Segment) -> ClipSegment {
-    let point = |p: Point<Points>| DPoint::new(p.x.0, p.y.0);
-    match segment {
-        Segment::Move(p) => ClipSegment::Move(point(p)),
-        Segment::Line(p) => ClipSegment::Line(point(p)),
-        Segment::Cubic([a, b, c]) => ClipSegment::Cubic([point(a), point(b), point(c)]),
-        Segment::Close => ClipSegment::Close,
-    }
 }
 
 fn outline_item(style: &ViewStyle, rect: Rect, radii: Radii, pr: f32) -> Option<DisplayItem> {
@@ -1646,12 +1625,7 @@ fn outline_item(style: &ViewStyle, rect: Rect, radii: Radii, pr: f32) -> Option<
     let grow = |radius: f32| if radius > 0.0 { (radius + reach).max(0.0) } else { 0.0 };
     Some(DisplayItem::StrokeRRect {
         rect: rect.inset(-reach),
-        radii: Radii {
-            top_left: grow(radii.top_left),
-            top_right: grow(radii.top_right),
-            bottom_right: grow(radii.bottom_right),
-            bottom_left: grow(radii.bottom_left),
-        },
+        radii: radii.map(grow),
         stroke: BorderStroke {
             widths: [width; 4],
             colors: [Rgba::from_color(outline.color); 4],
@@ -1741,24 +1715,14 @@ fn faces_away(matrix: &Matrix, width: f32, height: f32) -> bool {
 fn resolved_radii(style: &ViewStyle, width: f32, height: f32, pr: f32) -> Radii {
     let base = style.border_radius.0;
     let corner = |radius: Option<Points>| radius.map_or(base, |p| p.0) * pr;
-    let r = [
-        corner(style.corner_radius.top_left),
-        corner(style.corner_radius.top_right),
-        corner(style.corner_radius.bottom_right),
-        corner(style.corner_radius.bottom_left),
-    ];
-    clamp_radii(r, width, height)
-}
-
-fn clamp_radii(r: [f32; 4], width: f32, height: f32) -> Radii {
-    let mut factor = 1.0f32;
-    let sides = [(r[0] + r[1], width), (r[1] + r[2], height), (r[2] + r[3], width), (r[3] + r[0], height)];
-    for (sum, side) in sides {
-        if sum > side.max(0.0) && sum > 0.0 {
-            factor = factor.min(side.max(0.0) / sum);
-        }
-    }
-    Radii { top_left: r[0] * factor, top_right: r[1] * factor, bottom_right: r[2] * factor, bottom_left: r[3] * factor }
+    let radii = Radii {
+        top_left: corner(style.corner_radius.top_left),
+        top_right: corner(style.corner_radius.top_right),
+        bottom_right: corner(style.corner_radius.bottom_right),
+        bottom_left: corner(style.corner_radius.bottom_left),
+        continuous: false,
+    };
+    Radii { continuous: style.continuous_corners && !radii.is_zero(), ..radii }.fitted(width, height)
 }
 
 fn layer_filters(filters: &[Filter], pr: f32) -> Vec<LayerFilter> {
@@ -2683,30 +2647,7 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_style_fields_are_counted() {
-        let mut scene = Scene::new(Size::new(px(100.0), px(100.0)), 1.0);
-        let style = |style: ViewStyle| {
-            vec![
-                MountItem::Create { id: 2, kind: ViewKind::View },
-                MountItem::Insert { parent: ROOT_ID, child: 2, before: None },
-                MountItem::Frame { id: 2, frame: frame(0.0, 0.0, 50.0, 50.0) },
-                MountItem::ViewStyle { id: 2, style: Box::new(style) },
-            ]
-        };
-        scene.apply(&batch(style(ViewStyle::default())));
-        assert_eq!(scene.stats().unsupported_effects, 0);
-        let unsupported = [
-            ViewStyle { glass_effect: GlassEffect::Regular, ..Default::default() },
-            ViewStyle { backdrop_material: BackdropMaterial::Regular, ..Default::default() },
-        ];
-        for (count, style) in unsupported.into_iter().enumerate() {
-            scene.apply(&batch(vec![MountItem::ViewStyle { id: 2, style: Box::new(style) }]));
-            assert_eq!(scene.stats().unsupported_effects, count as u64 + 1);
-        }
-    }
-
-    #[test]
-    fn plus_darker_is_a_layer_with_its_own_blend_and_is_not_counted() {
+    fn plus_darker_is_a_layer_with_its_own_blend() {
         let mut scene = Scene::new(Size::new(px(100.0), px(100.0)), 1.0);
         scene.apply(&batch(vec![
             MountItem::Create { id: 2, kind: ViewKind::View },
@@ -2731,76 +2672,6 @@ mod tests {
             })
             .collect();
         assert_eq!(blends, vec![LayerBlend::Css(BlendMode::PlusDarker)]);
-        assert_eq!(scene.stats().unsupported_effects, 0);
-    }
-
-    #[test]
-    fn the_effects_the_display_list_draws_are_not_counted() {
-        let gradient = |repeating: bool| Gradient {
-            kind: GradientKind::Linear { angle: nsh_core::geometry::deg(90.0) },
-            stops: vec![
-                ColorStop { color: Color::rgba(255, 0, 0, 255), position: None },
-                ColorStop { color: Color::rgba(0, 0, 255, 255), position: None },
-            ],
-            repeating,
-        };
-        let mut clip = ClipInset::new();
-        clip.offsets.top = px(2.0);
-        let styles = [
-            ViewStyle { blend_mode: BlendMode::Multiply, ..Default::default() },
-            ViewStyle {
-                outline: nsh_core::Outline {
-                    width: px(2.0),
-                    color: Color::rgba(255, 255, 255, 255),
-                    ..Default::default()
-                },
-                ..Default::default()
-            },
-            ViewStyle { elevation: px(4.0), ..Default::default() },
-            ViewStyle { continuous_corners: true, ..Default::default() },
-            ViewStyle { backface_hidden: true, ..Default::default() },
-            ViewStyle {
-                effects: Some(Arc::new(Effects {
-                    filters: vec![Filter::DropShadow {
-                        offset_x: px(1.0),
-                        offset_y: px(1.0),
-                        blur: px(2.0),
-                        color: Color::BLACK,
-                    }],
-                    ..Default::default()
-                })),
-                ..Default::default()
-            },
-            ViewStyle {
-                effects: Some(Arc::new(Effects { clip_path: Some(clip), ..Default::default() })),
-                ..Default::default()
-            },
-            ViewStyle {
-                effects: Some(Arc::new(Effects { mask_images: vec![gradient(false)], ..Default::default() })),
-                ..Default::default()
-            },
-            ViewStyle {
-                effects: Some(Arc::new(Effects {
-                    backdrop_filters: vec![Filter::Blur(px(4.0))],
-                    ..Default::default()
-                })),
-                ..Default::default()
-            },
-            ViewStyle {
-                effects: Some(Arc::new(Effects { background_images: vec![gradient(true)], ..Default::default() })),
-                ..Default::default()
-            },
-        ];
-        let mut scene = Scene::new(Size::new(px(100.0), px(100.0)), 1.0);
-        scene.apply(&batch(vec![
-            MountItem::Create { id: 2, kind: ViewKind::View },
-            MountItem::Insert { parent: ROOT_ID, child: 2, before: None },
-            MountItem::Frame { id: 2, frame: frame(0.0, 0.0, 50.0, 50.0) },
-        ]));
-        for style in styles {
-            scene.apply(&batch(vec![MountItem::ViewStyle { id: 2, style: Box::new(style) }]));
-        }
-        assert_eq!(scene.stats().unsupported_effects, 0);
     }
 
     #[test]
@@ -3213,7 +3084,7 @@ mod tests {
         let fill_at = list.items().iter().position(|i| matches!(i, DisplayItem::FillRect { .. })).expect("fill");
         assert!(clip_at < fill_at);
         let DisplayItem::ClipPath { shape } = &list.items()[clip_at] else { unreachable!() };
-        assert_eq!(shape.segments[0], ClipSegment::Move(DPoint::new(0.0, 5.0)));
+        assert_eq!(shape.segments[0], crate::display::ClipSegment::Move(DPoint::new(0.0, 5.0)));
         assert!(!shape.even_odd && shape.anti_alias);
     }
 

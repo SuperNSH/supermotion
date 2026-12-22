@@ -1,7 +1,8 @@
 use std::sync::Arc;
 
 use nsh_core::{
-    AttributedText, FontFamily, ResolvedTextStyle, TextAlign, TextEngine, TextSpan,
+    AttachmentAlignments, AttributedText, FontFamily, ResolvedTextStyle, TextAlign, TextEngine, TextSpan,
+    VerticalAlign,
     geometry::{Points, Size, px},
 };
 use nsh_render::{FontRegistry, SkiaTextEngine, SkiaTextLayout};
@@ -45,9 +46,9 @@ fn wrapping_at_max_width_produces_more_lines() {
     let prepared = engine.prepare(&text(content, 20.0));
     let layout = engine.layout(&prepared, Size::new(px(120.0), px(400.0)));
     let layout = layout.downcast::<SkiaTextLayout>().expect("our layout");
-    assert!(layout.lines().len() > 1, "lines: {}", layout.lines().len());
-    assert!(layout.baseline() > 0.0);
-    assert!(layout.text_height() >= wrapped.height.0 - 0.001);
+    assert!(layout.lines.len() > 1, "lines: {}", layout.lines.len());
+    assert!(layout.baseline > 0.0);
+    assert!(layout.text_height >= wrapped.height.0 - 0.001);
 }
 
 #[test]
@@ -60,11 +61,11 @@ fn two_engines_on_two_threads_measure_and_lay_out_identically() {
         let layout = engine.layout(&prepared, Size::new(px(180.0), px(200.0)));
         let layout = layout.downcast::<SkiaTextLayout>().expect("our layout");
         let mut hash = measured.width.0.to_bits() as u64 ^ (measured.height.0.to_bits() as u64) << 32;
-        for line in layout.lines() {
+        for line in &layout.lines {
             hash = hash.rotate_left(7) ^ ((line.x.0.to_bits() as u64) << 32 | u64::from(line.y.0.to_bits()));
             hash = hash.rotate_left(7) ^ ((line.width.0.to_bits() as u64) << 32 | u64::from(line.height.0.to_bits()));
         }
-        hash ^ u64::from(layout.text_height().to_bits())
+        hash ^ u64::from(layout.text_height.to_bits())
     }
     let first = std::thread::spawn(run).join().unwrap();
     let second = std::thread::spawn(run).join().unwrap();
@@ -99,7 +100,7 @@ fn nowrap_lines_report_box_relative_x() {
         let prepared = engine.prepare(&styled);
         let layout = engine.layout(&prepared, Size::new(px(300.0), px(60.0)));
         let layout = layout.downcast::<SkiaTextLayout>().expect("our layout");
-        let line = &layout.lines()[0];
+        let line = &layout.lines[0];
         assert!(line.x.0.abs() < 0.5, "{align:?} line x {}", line.x.0);
     }
     let mut styled = text("CENTER", 24.0);
@@ -109,7 +110,7 @@ fn nowrap_lines_report_box_relative_x() {
     let prepared = engine.prepare(&styled);
     let layout = engine.layout(&prepared, Size::new(px(300.0), px(60.0)));
     let layout = layout.downcast::<SkiaTextLayout>().expect("our layout");
-    assert!(layout.lines()[0].x.0.abs() < 0.5, "rtl line x {}", layout.lines()[0].x.0);
+    assert!(layout.lines[0].x.0.abs() < 0.5, "rtl line x {}", layout.lines[0].x.0);
 }
 
 #[test]
@@ -126,11 +127,11 @@ fn paragraph_strut_keeps_the_root_line_height() {
     let prepared = engine.prepare(&styled);
     let layout = engine.layout(&prepared, Size::new(px(300.0), px(200.0)));
     let layout = layout.downcast::<SkiaTextLayout>().expect("our layout");
-    assert_eq!(layout.lines().len(), 2);
-    assert!((layout.text_height() - 80.0).abs() < 0.5, "strut height {}", layout.text_height());
-    let second = &layout.lines()[1];
+    assert_eq!(layout.lines.len(), 2);
+    assert!((layout.text_height - 80.0).abs() < 0.5, "strut height {}", layout.text_height);
+    let second = &layout.lines[1];
     let second_baseline = second.y.0 + second.ascender.0;
-    let baseline_gap = second_baseline - layout.baseline();
+    let baseline_gap = second_baseline - layout.baseline;
     assert!((baseline_gap - 40.0).abs() < 0.5, "second line baseline is 40 pt down ({baseline_gap})");
 }
 
@@ -530,4 +531,40 @@ fn a_registered_face_of_a_bundled_family_leaves_its_other_weights_to_the_bundled
             "weight {weight}"
         );
     }
+}
+
+fn attachment_top(height: f32, align: VerticalAlign, own_baseline: Option<f32>) -> (f32, f32) {
+    let style = ResolvedTextStyle { font_size: px(20.0), ..Default::default() };
+    let mut text = text("before ", 20.0);
+    let mut alignments = AttachmentAlignments::default();
+    let index = utf16_len(&text.text);
+    alignments.push(&mut text, Size::new(px(30.0), px(height)), align, style);
+    alignments.set_baseline(index, own_baseline.map(px));
+    let engine = SkiaTextEngine::new();
+    let prepared = engine.prepare_with(&text, &alignments, &Default::default());
+    let layout = engine.layout(&prepared, Size::new(px(300.0), px(100.0)));
+    let layout = layout.downcast::<SkiaTextLayout>().expect("our layout");
+    let top = layout.attachments[0].expect("a placed view").y.0;
+    (layout.baseline - top, layout.text_height)
+}
+
+#[test]
+fn a_view_in_text_stands_where_its_vertical_align_puts_it() {
+    let (baseline, _) = attachment_top(12.0, VerticalAlign::Baseline, None);
+    let (middle, _) = attachment_top(12.0, VerticalAlign::Middle, None);
+    let (text_top, _) = attachment_top(12.0, VerticalAlign::TextTop, None);
+    let (text_bottom, _) = attachment_top(12.0, VerticalAlign::TextBottom, None);
+    assert!((baseline - 12.0).abs() < 0.5, "on its bottom edge: {baseline}");
+    assert!(middle > 10.0 && middle < 13.0, "half its height and half the x-height: {middle}");
+    assert!(text_top > 17.0 && text_top < 21.0, "at the font's ascent: {text_top}");
+    assert!(text_bottom > 5.0 && text_bottom < 9.0, "above the font's descent: {text_bottom}");
+}
+
+#[test]
+fn a_view_with_a_baseline_of_its_own_puts_it_on_the_lines() {
+    let (own, height) = attachment_top(40.0, VerticalAlign::Baseline, Some(28.0));
+    let (bottom, taller) = attachment_top(40.0, VerticalAlign::Baseline, None);
+    assert!((own - 28.0).abs() < 0.5, "its baseline is 28 below its top: {own}");
+    assert!((bottom - 40.0).abs() < 0.5, "{bottom}");
+    assert!(height <= taller, "the line makes no more room than it needs: {height} of {taller}");
 }

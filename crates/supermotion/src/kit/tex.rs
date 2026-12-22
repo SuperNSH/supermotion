@@ -4,7 +4,7 @@ use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use nsh_base::MATH_FONTS;
 use ratex_font::{FontId, katex_ttf_glyph_char};
 use ratex_layout::{LayoutOptions, layout, to_display_list, validate_layout};
-use ratex_parser::ParseError;
+use ratex_parser::{ParseError, ParseNode, ParseResult, Parser};
 use ratex_types::{Color, DisplayItem, MathStyle, PathCommand};
 use serde_json::{Value, json};
 use skrifa::{
@@ -19,6 +19,19 @@ use super::Kit;
 
 const TEX_LAYOUT: &str = "tex-layout";
 const CACHE_LIMIT: usize = 256;
+const EXTRA_MACROS: [(&str, &str); 7] = [
+    ("\\mbox", "\\text{#1}"),
+    ("\\strut", "\\vphantom{(}"),
+    ("\\label", "\\message{#1}"),
+    ("\\idotsint", "\\int\\!\\cdots\\!\\int"),
+    (
+        "\\iddots",
+        "\\mathinner{\\kern1mu\\raisebox{1pt}{.}\\kern2mu\\raisebox{4pt}{.}\\kern2mu\\raisebox{7pt}{.}\\kern1mu}",
+    ),
+    ("\\prescript", "{\\vphantom{#3}}^{#1}_{#2}{#3}"),
+    ("\\sideset", "\\mathop{{\\vphantom{#3}}#1#3\\nolimits#2}"),
+];
+const DASH_THICKNESSES: f64 = 4.0;
 const PACKED_FONTS: [FontId; 19] = [
     FontId::AmsRegular,
     FontId::CaligraphicRegular,
@@ -165,12 +178,12 @@ impl Request {
     }
 
     fn typeset(&self) -> Result<Value, String> {
-        let checked = ratex_parser::parse(&self.source).map_err(|error| parse_failure(&self.source, &error))?;
+        let checked = parse(&self.source).map_err(|error| parse_failure(&self.source, &error))?;
         let nodes = if self.tints.is_empty() {
             checked
         } else {
             let tinted = tint(&self.source, &self.tints, &hex(self.color));
-            ratex_parser::parse(&tinted).map_err(|error| parse_failure(&tinted, &error))?
+            parse(&tinted).map_err(|error| parse_failure(&tinted, &error))?
         };
         let options = LayoutOptions {
             style: if self.display { MathStyle::Display } else { MathStyle::Text },
@@ -192,6 +205,20 @@ impl Request {
         let paths = list.items.iter().map(item_value).collect::<Result<Vec<_>, _>>()?;
         Ok(json!({ "width": list.width, "height": list.height, "depth": list.depth, "paths": paths }))
     }
+}
+
+fn parse(source: &str) -> ParseResult<Vec<ParseNode>> {
+    let mut parser = Parser::new(without_math_delimiters(source));
+    for (name, expansion) in EXTRA_MACROS {
+        parser.gullet.set_text_macro(name, expansion);
+    }
+    parser.parse()
+}
+
+fn without_math_delimiters(source: &str) -> &str {
+    let source = source.trim();
+    let inside = |mark: &str| source.strip_prefix(mark)?.strip_suffix(mark);
+    inside("$$").or_else(|| inside("$")).map_or(source, str::trim)
 }
 
 fn parse_failure(source: &str, error: &ParseError) -> String {
@@ -289,10 +316,8 @@ fn item_value(item: &DisplayItem) -> Result<Value, String> {
             Ok(path_value(&d, *x, *y, &glyph.to_string(), *color, true))
         }
         DisplayItem::Line { x, y, width, thickness, color, dashed } => {
-            if *dashed {
-                return Err("tex: \\hdashline is not supported".to_owned());
-            }
-            Ok(path_value(&rectangle(*width, *thickness), *x, y - thickness / 2.0, "", *color, true))
+            let d = if *dashed { dashes(*width, *thickness) } else { rectangle(*width, *thickness) };
+            Ok(path_value(&d, *x, y - thickness / 2.0, "", *color, true))
         }
         DisplayItem::Rect { x, y, width, height, color } => {
             Ok(path_value(&rectangle(*width, *height), *x, *y, "", *color, true))
@@ -309,6 +334,17 @@ fn path_value(d: &str, x: f64, y: f64, glyph: &str, color: Color, fill: bool) ->
 
 fn rectangle(width: f64, height: f64) -> String {
     format!("M0 0L{} 0L{} {}L0 {}Z", number(width), number(width), number(height), number(height))
+}
+
+fn dashes(width: f64, thickness: f64) -> String {
+    let dash = DASH_THICKNESSES * thickness;
+    let count = (width / (2.0 * dash)).ceil().max(0.0) as usize;
+    let edges = (0..count).map(|index| {
+        let start = index as f64 * 2.0 * dash;
+        (number(start), number((start + dash).min(width)))
+    });
+    let bottom = number(thickness);
+    edges.map(|(start, end)| format!("M{start} 0L{end} 0L{end} {bottom}L{start} {bottom}Z")).collect()
 }
 
 fn commands_d(commands: &[PathCommand]) -> String {
@@ -518,6 +554,37 @@ mod tests {
             .map(bounds)
             .find(|rule| rule[0] <= content[0] + 0.01 && rule[2] >= content[2] - 0.01 && rule[3] <= content[1]);
         assert!(rule.is_some(), "a rule above the content spans it: {content:?}");
+    }
+
+    #[test]
+    fn a_dashed_line_is_a_row_of_dashes_as_wide_as_the_solid_one() {
+        let line = |command: &str| {
+            let value = formula(&format!("\\begin{{array}}{{c}}a\\\\{command} b\\end{{array}}"));
+            let rule = rules(&value).pop().expect("a rule");
+            (bounds(rule), rule["d"].as_str().expect("d").matches('M').count())
+        };
+        let (solid, one) = line("\\hline");
+        let (dashed, many) = line("\\hdashline");
+        assert_eq!(one, 1);
+        assert!(many > 1, "{many} dashes");
+        assert!((dashed[1] - solid[1]).abs() < 1e-6 && dashed[2] <= solid[2] + 1e-6, "{dashed:?} against {solid:?}");
+        assert!(dashed[2] > solid[2] - 0.17, "the dashes reach the end: {dashed:?} against {solid:?}");
+    }
+
+    #[test]
+    fn latex_commands_the_parser_lacks_expand_to_ones_it_has() {
+        let alike = |source: &str, same: &str| assert_eq!(formula(source), formula(same), "{source}");
+        alike("\\mbox{if }x", "\\text{if }x");
+        alike("\\label{eq}x\\strut", "x\\vphantom{(}");
+        alike("$x$", "x");
+        alike("$$x$$", "x");
+        assert_eq!(glyphs(&formula("\\iddots")).len(), 3);
+        assert_eq!(glyphs(&formula("\\idotsint")).len(), 3);
+        let scripts = formula("\\prescript{a}{b}{X}");
+        let last = sorted_by(glyphs(&scripts), |path| bounds(path)[2]).pop().expect("a glyph")["char"].clone();
+        assert_eq!(last, "X", "the scripts stand before the letter");
+        let sided = formula("\\sideset{_a^b}{_c^d}\\sum_{k}");
+        assert_eq!(glyphs(&sided).len(), 6);
     }
 
     #[test]

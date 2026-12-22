@@ -39,7 +39,13 @@ type Cell = Arc<Mutex<Option<Made>>>;
 #[derive(Clone)]
 pub struct ImageStore {
     inner: Arc<Mutex<Store>>,
-    animated_svgs: Arc<Mutex<BTreeMap<String, Reported>>>,
+    still_svgs: Arc<Mutex<BTreeMap<StillSvg, Reported>>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct StillSvg {
+    pub image: String,
+    pub part: String,
 }
 
 type Reported = bool;
@@ -53,28 +59,29 @@ impl ImageStore {
             masks: Lru::new(byte_limit / MASK_SHARE),
             pending: FxHashMap::default(),
         };
-        Self { inner: Arc::new(Mutex::new(store)), animated_svgs: Arc::default() }
+        Self { inner: Arc::new(Mutex::new(store)), still_svgs: Arc::default() }
     }
 
-    pub fn note_animated_svg(&self, source: &str) {
-        let name = if source.is_empty() || source.starts_with("data:") { INLINE_SVG } else { source };
-        self.animated_svgs().entry(name.to_owned()).or_insert(false);
+    pub fn note_still_svg(&self, source: &str, part: &str) {
+        let image = if source.is_empty() || source.starts_with("data:") { INLINE_SVG } else { source };
+        let still = StillSvg { image: image.to_owned(), part: part.to_owned() };
+        self.noted_svgs().entry(still).or_insert(false);
     }
 
-    pub fn animated_svg_names(&self) -> Vec<String> {
-        self.animated_svgs().keys().cloned().collect()
+    pub fn still_svgs(&self) -> Vec<StillSvg> {
+        self.noted_svgs().keys().cloned().collect()
     }
 
-    pub fn take_unreported_animated_svgs(&self) -> Vec<String> {
-        let mut noted = self.animated_svgs();
+    pub fn take_unreported_still_svgs(&self) -> Vec<StillSvg> {
+        let mut noted = self.noted_svgs();
         noted
             .iter_mut()
-            .filter_map(|(name, reported)| (!std::mem::replace(reported, true)).then(|| name.clone()))
+            .filter_map(|(still, reported)| (!std::mem::replace(reported, true)).then(|| still.clone()))
             .collect()
     }
 
-    fn animated_svgs(&self) -> MutexGuard<'_, BTreeMap<String, Reported>> {
-        self.animated_svgs.lock().unwrap_or_else(PoisonError::into_inner)
+    fn noted_svgs(&self) -> MutexGuard<'_, BTreeMap<StillSvg, Reported>> {
+        self.still_svgs.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     pub(crate) fn get_or_make(&self, key: Key, make: impl FnOnce() -> Made) -> Made {
