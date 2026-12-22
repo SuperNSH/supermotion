@@ -114,6 +114,28 @@ fn lit(pixels: &[u8]) -> usize {
 }
 
 #[test]
+fn a_cached_segment_is_painted_again_when_its_downloaded_image_changes() {
+    if !crate::segment_cache::have_ffmpeg() {
+        return;
+    }
+    let cache = tempfile::tempdir().expect("a cache");
+    let _policy = policy(true, true, cache.path());
+    let picture = cache.path().join("red.png");
+    crate::segment_cache::solid_png(&picture, "red");
+    let image = std::fs::read(&picture).expect("the picture");
+    let server = serve(move |_, _| (200, vec![("Content-Type".into(), "image/png".into())], image.clone()));
+    let scene = format!(r#"<Img src="{}/picture.png" style={{box}} />"#, server.base);
+    let project = crate::segment_cache::Project::new(&scene, 12);
+    assert!(project.render().is_red());
+    assert_eq!(project.render().painted, 0);
+    let downloaded = std::fs::read_dir(cache.path().join("media")).expect("the media folder");
+    let downloaded = downloaded.map(|entry| entry.expect("an entry").path()).next().expect("the image");
+    crate::segment_cache::solid_png(&downloaded, "blue");
+    let refreshed = project.render();
+    assert!(refreshed.is_blue(), "{:?}", refreshed.colour);
+}
+
+#[test]
 fn a_remote_source_without_the_flag_is_refused_before_anything_is_sent() {
     let cache = tempfile::tempdir().expect("a cache");
     let _policy = policy(false, false, cache.path());

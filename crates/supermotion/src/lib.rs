@@ -23,6 +23,7 @@ pub mod render;
 mod report;
 pub mod review;
 mod runner;
+mod segment_cache;
 mod skill;
 mod sksl;
 pub mod studio_edits;

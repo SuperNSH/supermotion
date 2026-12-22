@@ -21,6 +21,7 @@ mod planes;
 mod reactivity;
 mod remote;
 mod runtime_shader;
+mod segment_cache;
 mod shapes;
 mod studio;
 mod styles;

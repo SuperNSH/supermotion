@@ -715,6 +715,7 @@ fn read_confined_svg_asset(assets: &AssetResolver, href: &str) -> Option<Vec<u8>
         let rest = &href[6..];
         let rest = rest.strip_prefix("//").unwrap_or(rest).trim_start_matches('/');
         if let Some(registered) = assets.files().get(rest) {
+            assets.note(registered);
             return std::fs::read(registered).ok();
         }
         rest
@@ -737,6 +738,7 @@ fn read_confined_svg_asset(assets: &AssetResolver, href: &str) -> Option<Vec<u8>
         return None;
     }
     let root = std::fs::canonicalize(assets.root()).ok()?;
+    assets.note(&root.join(rel_path));
     let candidate = std::fs::canonicalize(root.join(rel_path)).ok()?;
     if !candidate.starts_with(&root) {
         return None;
