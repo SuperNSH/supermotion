@@ -64,7 +64,7 @@ fn a_frame_accessor_passed_for_a_frame_says_to_call_it() {
     driver.select(None).expect("selects");
     let texts = step_texts(&mut driver, 0);
     let answers: Vec<&str> = texts[0].lines().collect();
-    assert_eq!(answers.len(), 15, "{answers:#?}");
+    assert_eq!(answers.len(), 17, "{answers:#?}");
     for answer in answers {
         assert!(answer.ends_with("a function; call frame()"), "{answer}");
     }

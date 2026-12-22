@@ -16,8 +16,8 @@ use crate::lut::Lut3D;
 use crate::scene::{
     AlphaMode, Blending, Bloom, Camera, Dof, Environment, Fog, Instance, Light, LightKind, MAX_IOR,
     MAX_SHADER_UNIFORMS, MIN_IOR, Material, Mesh, MotionBlur, Object, PostFx, Scene, ShaderMaterial, ShaderUniformKind,
-    Ssao, Texture, TextureFilter, TextureWrap, ToneMapping, check_clip_plane, check_points, check_reflector,
-    check_sprite, check_transform, rect_area_basis, srgb_color,
+    Ssao, Texture, TextureFilter, TextureWrap, ToneMapping, check_clip_plane, check_contact_shadows, check_points,
+    check_reflector, check_sprite, check_transform, rect_area_basis, srgb_color,
 };
 use crate::text3d::{self, FontBook, Text3DOptions, TextAlign};
 
@@ -177,8 +177,10 @@ fn drawables(value: &Value, index: usize, assets: &mut dyn Assets, out: &mut Vec
         Some("points") => "Points3D",
         Some("sprite") => "Sprite3D",
         Some("reflector") => "Reflector3D",
+        Some("contactShadows") => "ContactShadows3D",
         Some("edges") => "Edges3D",
-        Some("lineSegments") => "LineSegments",
+        Some("line") => "Line3D",
+        Some("lineSegments") => "LineSegments3D",
         _ => "Mesh",
     });
     let fail = |error: Error| Error::new(format!("{component}: {}", error.message()));
@@ -196,7 +198,8 @@ fn drawables(value: &Value, index: usize, assets: &mut dyn Assets, out: &mut Vec
             | Object::LineSegments { .. }
             | Object::Points { .. }
             | Object::Sprite { .. }
-            | Object::Reflector { .. } => {}
+            | Object::Reflector { .. }
+            | Object::ContactShadows { .. } => {}
         }
     }
     Ok(())
@@ -581,6 +584,21 @@ fn shapes(
             out.push(Object::Reflector { width, depth, matrix, color, reflectivity, fresnel, roughness });
             Ok(())
         }
+        "contactShadows" => {
+            let or = |key: &str, default: f32| match fields.get(key).filter(|v| !v.is_null()) {
+                Some(value) => number(Some(value), key).map_err(fail),
+                None => Ok(default),
+            };
+            let (width, depth) = (or("width", 4.0)?, or("depth", 4.0)?);
+            let (height, blur, opacity) = (or("height", 2.0)?, or("blur", 0.4)?, or("opacity", 0.4)?);
+            let color = match fields.get("color").filter(|v| !v.is_null()) {
+                Some(value) => color3(Some(value), "color").map_err(fail)?,
+                None => Vec3::ZERO,
+            };
+            check_contact_shadows(width, depth, height, blur, opacity, color, &matrix)?;
+            out.push(Object::ContactShadows { width, depth, matrix, height, blur, opacity, color });
+            Ok(())
+        }
         "edges" => {
             let geometry_name = match fields.get("geometry").filter(|v| !v.is_null()) {
                 Some(v) => Some(text(Some(v), "edges geometry").map_err(fail)?),
@@ -867,7 +885,10 @@ fn light(value: &Value) -> Result<Light> {
         Some(v) => Some(positive(Some(v), "light shadowBounds")?),
         None => None,
     };
-    let penumbra = unit_or(fields.get("penumbra"), "light penumbra", 0.0)?;
+    let penumbra = match fields.get("penumbra").filter(|v| !v.is_null()) {
+        Some(v) => Some(unit(Some(v), "light penumbra")?),
+        None => None,
+    };
     let distance = match fields.get("distance").filter(|v| !v.is_null()) {
         Some(v) => Some(positive(Some(v), "light distance")?),
         None => None,
@@ -2860,12 +2881,12 @@ mod tests {
         );
         let scene = parse_scene(&json, &mut StubAssets)?;
         assert_eq!(scene.lights[0].shadow_bias, Some(0.002));
-        assert_eq!(scene.lights[0].penumbra, 0.0);
+        assert_eq!(scene.lights[0].penumbra, None);
         assert_eq!(scene.lights[0].distance, None);
-        assert!((scene.lights[1].penumbra - 0.4).abs() < 1e-6);
+        assert_eq!(scene.lights[1].penumbra, Some(0.4));
         assert_eq!(scene.lights[1].distance, Some(12.5));
         assert_eq!(scene.lights[2].shadow_bias, None);
-        assert_eq!(scene.lights[2].penumbra, 0.0);
+        assert_eq!(scene.lights[2].penumbra, None);
         assert_eq!(scene.lights[2].distance, None);
 
         for (bad_light, needle) in [
@@ -2956,17 +2977,18 @@ mod tests {
     #[test]
     fn json_parses_shader_vertex_wgsl_and_alias() -> Result<()> {
         let valid_wgsl = "fn shade_custom(input: CustomInput) -> vec4f { return vec4f(1.0); }";
+        let valid_vertex = "fn displace_vertex(input: VertexInput) -> VertexOutput { return VertexOutput(input.position, input.normal); }";
         let json = format!(
             r#"{{{SCENE_HEAD},"objects":[
-                {{"kind":"mesh","geometry":"box","args":[1,1,1],"matrix":{IDENTITY_M},"material":{{"shader":{{"wgsl":"{valid_wgsl}","vertexWgsl":"{valid_wgsl}"}}}}}},
-                {{"kind":"mesh","geometry":"box","args":[1,1,1],"matrix":{IDENTITY_M},"material":{{"shader":{{"wgsl":"{valid_wgsl}","vertex":"{valid_wgsl}"}}}}}}
+                {{"kind":"mesh","geometry":"box","args":[1,1,1],"matrix":{IDENTITY_M},"material":{{"shader":{{"wgsl":"{valid_wgsl}","vertexWgsl":"{valid_vertex}"}}}}}},
+                {{"kind":"mesh","geometry":"box","args":[1,1,1],"matrix":{IDENTITY_M},"material":{{"shader":{{"wgsl":"{valid_wgsl}","vertex":"{valid_vertex}"}}}}}}
             ]}}"#
         );
         let scene = parse_scene(&json, &mut StubAssets)?;
         let Object::Mesh { material: m0, .. } = &scene.objects[0] else { panic!("mesh 0") };
-        assert_eq!(m0.shader.as_ref().unwrap().vertex_wgsl.as_deref(), Some(valid_wgsl));
+        assert_eq!(m0.shader.as_ref().unwrap().vertex_wgsl.as_deref(), Some(valid_vertex));
         let Object::Mesh { material: m1, .. } = &scene.objects[1] else { panic!("mesh 1") };
-        assert_eq!(m1.shader.as_ref().unwrap().vertex_wgsl.as_deref(), Some(valid_wgsl));
+        assert_eq!(m1.shader.as_ref().unwrap().vertex_wgsl.as_deref(), Some(valid_vertex));
 
         let empty_v = format!(
             r#"{{{SCENE_HEAD},"objects":[{{"kind":"mesh","geometry":"box","args":[1,1,1],"matrix":{IDENTITY_M},"material":{{"shader":{{"wgsl":"{valid_wgsl}","vertexWgsl":"   "}}}}}}]}}"#

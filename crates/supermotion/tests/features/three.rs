@@ -2011,6 +2011,50 @@ fn reactive_reflector_renders_with_cpu_gpu_parity_and_determinism() {
 }
 
 #[test]
+fn contact_shadows_follow_moving_meshes_and_reactive_props_on_both_renderers() {
+    let still = |mode: &str, frame: u32, renderer: Renderer| {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let out = dir.path().join("contact.png");
+        let entry = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/three/contact-shadows.tsx");
+        let mut job = StillJob::new(entry, &out);
+        job.composition = Some("contact".to_owned());
+        job.props = Some(json!({ "mode": mode }));
+        job.frame = frame;
+        job.renderer = renderer;
+        render_still(&job).map(|_| decode_still(&out))
+    };
+    let mut renderers = vec![Renderer::Cpu];
+    if cfg!(target_os = "macos") {
+        renderers.push(Renderer::Gpu);
+    }
+    for renderer in renderers {
+        for (frame, under) in [(0, 30), (1, 60), (2, 90)] {
+            let (width, pixels) = still("move", frame, renderer).expect("renders");
+            for x in [30, 60, 90] {
+                let red = pixel_at(width, &pixels, x, 60)[0];
+                let expected = if x == under { 143 } else { 255 };
+                assert!(red.abs_diff(expected) <= 3, "{renderer:?} frame {frame}: {red} at {x}, not {expected}");
+            }
+        }
+        let blues = [0, 1, 2].map(|frame| {
+            let (width, pixels) = still("fade", frame, renderer).expect("renders");
+            let [red, _, blue, _] = pixel_at(width, &pixels, 60, 60);
+            assert_eq!(blue, 255, "{renderer:?} frame {frame}: the shadow is blue");
+            red
+        });
+        assert!(blues[0] + 40 < blues[1] && blues[1] + 20 < blues[2], "{renderer:?}: opacity fades, {blues:?}");
+        assert_eq!(blues[2], 255, "{renderer:?}: zero opacity leaves the floor");
+        for mode in ["bad-size", "bad-opacity"] {
+            let error = still(mode, 0, renderer).expect_err("bad props fail").to_string();
+            assert!(error.contains("ContactShadows3D"), "{mode}: {error}");
+        }
+        let one = video_hashes_with_renderer("contact-shadows.tsx", "contact", 1, renderer);
+        assert_eq!(one.lines().count(), 3);
+        assert_eq!(one, video_hashes_with_renderer("contact-shadows.tsx", "contact", 4, renderer), "{renderer:?}");
+    }
+}
+
+#[test]
 fn scene3d_motion_blur_preserves_hdr_and_matches_cpu_gpu_deterministically() {
     let fixture = || {
         let dir = tempfile::tempdir().expect("a temp dir");

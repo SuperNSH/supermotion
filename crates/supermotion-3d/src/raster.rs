@@ -1,5 +1,6 @@
 use glam::{Mat4, Vec2, Vec3, Vec4};
 
+use crate::contact::ContactMap;
 use crate::refraction::{Refraction, refractive_output};
 use crate::render::reflector_strength;
 use crate::scene::{AlphaMode, Blending, Fog, Material, Texture, TextureFilter, TextureWrap};
@@ -24,13 +25,19 @@ pub(crate) struct ReflectorTarget {
     pub(crate) snapshot: Refraction,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Overlay {
+    Reflector(usize),
+    Contact(usize),
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct WTri {
     pub vertices: [WVertex; 3],
     pub material: u32,
     pub casts_shadow: bool,
     pub sort_key: Option<f32>,
-    pub reflector: Option<usize>,
+    pub overlay: Option<Overlay>,
 }
 
 #[derive(Clone, Copy)]
@@ -57,6 +64,7 @@ impl Clipped {
 
 pub(crate) struct ScreenTri {
     pixels: [Vec2; 3],
+    edges: [Edge; 3],
     depth: [f32; 3],
     inv_w: [f32; 3],
     vertices: [WVertex; 3],
@@ -64,7 +72,7 @@ pub(crate) struct ScreenTri {
     pub(crate) back: bool,
     pub(crate) transparent: bool,
     pub(crate) refractive: bool,
-    pub(crate) reflector: Option<usize>,
+    pub(crate) overlay: Option<Overlay>,
     inv_area: f32,
     heights: [f32; 3],
     pub(crate) bounds: [u32; 4],
@@ -86,8 +94,28 @@ impl ScreenTri {
     }
 
     fn weights(&self, point: Vec2) -> Option<[f32; 3]> {
-        let weights = self.barycentric(point);
-        weights.iter().all(|&weight| weight >= 0.0).then_some(weights)
+        self.edges.iter().all(|edge| edge.covers(point)).then(|| self.barycentric(point))
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Edge {
+    origin: Vec2,
+    step: Vec2,
+    closed: bool,
+}
+
+impl Edge {
+    fn new(from: Vec2, to: Vec2, clockwise: bool) -> Self {
+        let (origin, end, forward) =
+            if (from.x, from.y) < (to.x, to.y) { (from, to, clockwise) } else { (to, from, !clockwise) };
+        let step = if forward { end - origin } else { origin - end };
+        Self { origin, step, closed: step.y < 0.0 || (step.y == 0.0 && step.x > 0.0) }
+    }
+
+    fn covers(&self, point: Vec2) -> bool {
+        let side = cross2(self.step, point - self.origin);
+        side > 0.0 || (side == 0.0 && self.closed)
     }
 }
 
@@ -203,8 +231,10 @@ pub(crate) fn project_with_winding(
                     centroid.distance_squared(eye)
                 })
             });
+            let edge = |from: usize, to: usize| Edge::new(pixels[from], pixels[to], area > 0.0);
             out.push(ScreenTri {
                 pixels,
+                edges: [edge(1, 2), edge(2, 0), edge(0, 1)],
                 depth,
                 inv_w,
                 vertices: corners.map(|corner| corner.vertex),
@@ -214,7 +244,7 @@ pub(crate) fn project_with_winding(
                     || (material.alpha_mode == AlphaMode::Auto
                         && corners.iter().any(|corner| corner.vertex.color.w < 1.0)),
                 refractive: material.transmission > 0.0,
-                reflector: tri.reflector,
+                overlay: tri.overlay,
                 inv_area: 1.0 / area,
                 heights,
                 bounds: [min_x as u32, min_y as u32, max_x as u32, max_y as u32],
@@ -231,7 +261,7 @@ pub(crate) fn order(triangles: &mut [ScreenTri]) {
             if a.transparent {
                 b.refractive.cmp(&a.refractive).then_with(|| b.key.total_cmp(&a.key))
             } else {
-                a.reflector.is_some().cmp(&b.reflector.is_some()).then_with(|| a.key.total_cmp(&b.key))
+                a.overlay.cmp(&b.overlay).then_with(|| a.key.total_cmp(&b.key))
             }
         })
     });
@@ -261,6 +291,7 @@ pub(crate) struct Drawing<'a> {
     pub refraction: Option<&'a Refraction>,
     pub reflect_clip: Option<Vec4>,
     pub reflectors: &'a [ReflectorTarget],
+    pub contacts: &'a [ContactMap],
 }
 
 #[derive(Clone, Copy, Default)]
@@ -269,7 +300,7 @@ struct Hit {
     depth: f32,
 }
 
-const MAX_SAMPLES: usize = 16;
+const MAX_SAMPLES: usize = 4;
 
 pub(crate) fn draw_tile(
     drawing: &Drawing,
@@ -280,6 +311,8 @@ pub(crate) fn draw_tile(
     resume: Option<&TileSamples>,
 ) {
     let samples = drawing.samples;
+    let cells = if samples == 4 { 2 } else { 1 };
+    let per_cell = samples / cells;
     let stride = (tile.width * samples) as usize;
     let count = stride * (tile.height * samples) as usize;
     match resume {
@@ -302,13 +335,13 @@ pub(crate) fn draw_tile(
         let x1 = tri.bounds[2].min(tile.x + tile.width);
         let y0 = tri.bounds[1].max(tile.y);
         let y1 = tri.bounds[3].min(tile.y + tile.height);
-        for py in y0..y1 {
-            for px in x0..x1 {
+        for cy in y0 * cells..y1 * cells {
+            for cx in x0 * cells..x1 * cells {
                 let mut hit_count = 0;
                 let mut centre = Vec2::ZERO;
-                for sy in 0..samples {
-                    for sx in 0..samples {
-                        let (ux, uy) = (px * samples + sx, py * samples + sy);
+                for sy in 0..per_cell {
+                    for sx in 0..per_cell {
+                        let (ux, uy) = (cx * per_cell + sx, cy * per_cell + sy);
                         let point = Vec2::new((ux as f32 + 0.5) / samples as f32, (uy as f32 + 0.5) / samples as f32);
                         let Some(weights) = tri.weights(point) else {
                             continue;
@@ -348,7 +381,7 @@ pub(crate) fn draw_tile(
                             alpha + below[3] * behind,
                         ]
                     };
-                    if !tri.transparent {
+                    if !tri.transparent && !matches!(tri.overlay, Some(Overlay::Contact(_))) {
                         depth[hit.slot] = hit.depth;
                     }
                 }
@@ -386,7 +419,16 @@ fn shade_pixel(drawing: &Drawing, tri: &ScreenTri, material: &Material, weights:
     {
         return None;
     }
-    if let Some(index) = tri.reflector {
+    if let Some(Overlay::Contact(index)) = tri.overlay {
+        let map = &drawing.contacts[index];
+        let alpha = map.darkness(uv) * map.contact.opacity;
+        let mut rgb = map.contact.color;
+        if let Some(fog) = drawing.fog {
+            rgb = rgb.lerp(fog.color(), fog.amount_at(drawing.eye, world));
+        }
+        return (alpha > 0.0).then_some((rgb * alpha).extend(alpha).to_array());
+    }
+    if let Some(Overlay::Reflector(index)) = tri.overlay {
         let target = &drawing.reflectors[index];
         let normal = normal.try_normalize().unwrap_or(Vec3::Y);
         let view = (drawing.eye - world).normalize_or(Vec3::Z);
@@ -497,7 +539,7 @@ fn shade_pixel(drawing: &Drawing, tri: &ScreenTri, material: &Material, weights:
     if let Some(behind) = transmitted {
         let mut straight = shaded + material.transmission * behind.truncate() * albedo;
         if let Some(fog) = drawing.fog {
-            straight = straight.lerp(fog.color(), fog.amount(world.distance(drawing.eye)));
+            straight = straight.lerp(fog.color(), fog.amount_at(drawing.eye, world));
         }
         return Some(refractive_output(straight, material.transmission, behind.w, alpha));
     }

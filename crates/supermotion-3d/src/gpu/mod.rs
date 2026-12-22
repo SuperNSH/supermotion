@@ -9,25 +9,24 @@ use rustc_hash::FxHashMap;
 use glam::{Mat3, Mat4, Vec2, Vec3, Vec4};
 use wgpu::util::DeviceExt;
 
+use crate::contact::{self, Contact, local_bounds};
 use crate::env_map::EnvMap;
 use crate::error::{Error, Result};
 use crate::lut::Lut3D;
 use crate::refraction::{Refraction, attenuation_ratio};
 use crate::render::{
-    BLOOM_TAPS, Image, MAX_SIDE, bloom_weights, camera_basis, camera_up, check_material, face_normal, line_vertex,
-    point_quads, points_material, polyline_sides, reflection_matrix, reflector_plane, reflector_quad, sprite_material,
-    sprite_quad,
+    BLOOM_TAPS, Image, MAX_SIDE, bloom_weights, camera_basis, camera_up, check_material, face_normal, halation_steps,
+    line_material, line_quads, point_quads, points_material, reflection_matrix, reflector_plane, reflector_quad,
+    sprite_material, sprite_quad,
 };
 use crate::scene::{
-    AlphaMode, Blending, Dof, Environment, Fog, Instance, LightKind, MAX_SHADER_UNIFORMS, Material, Mesh, Object,
-    PostFx, Scene, ShaderMaterial, ShaderUniformKind, Ssao, Texture, TextureFilter, TextureWrap, ToneMapping,
-    check_clip_plane, check_lights, check_points, check_reflector, check_sprite, check_transform, linear_to_srgb,
-    rect_area_basis,
+    AlphaMode, Blending, Dof, Environment, Fog, Instance, LightKind, MAX_LIGHTS, MAX_SHADER_UNIFORMS, Material, Mesh,
+    Object, PostFx, Scene, ShaderMaterial, ShaderUniformKind, Ssao, Texture, TextureFilter, TextureWrap, ToneMapping,
+    check_clip_plane, check_lights, check_points, check_sprite, check_transform, linear_to_srgb, rect_area_basis,
 };
 use crate::shade::project;
 use crate::shadow::{self, DepthBias, MAX_LAYERS};
 
-const MAX_LIGHTS: usize = 32;
 const LIGHT_BYTES: usize = 96;
 const SHADOW_LAYER_BYTES: u64 = 64;
 const FRAME_HEAD_BYTES: usize = 64 + 16 + 16 + 16 * 9 + 16 + 16 + 16 + 16;
@@ -54,6 +53,8 @@ const MAX_LANES: usize = 16;
 const MAX_POOLED_OUTPUTS: usize = 16;
 const MAX_POOLED_READBACKS: usize = 4;
 const FIRST_PRUNE: usize = 32;
+const CONTACT: wgpu::TextureFormat = wgpu::TextureFormat::R16Float;
+const CONTACT_BLUR_BYTES: u64 = 16;
 
 type SamplerKey = (TextureWrap, TextureWrap, TextureFilter);
 type DrawGroupKey = ([usize; 5], [SamplerKey; 5]);
@@ -177,11 +178,15 @@ pub struct GpuRenderer {
     scene_layout: wgpu::PipelineLayout,
     shader_params_layout: wgpu::BindGroupLayout,
     custom_pipeline_layout: wgpu::PipelineLayout,
+    custom_shadow_layout: wgpu::PipelineLayout,
+    shadow_module: wgpu::ShaderModule,
     shader_compile: Mutex<()>,
     tone_pipeline: wgpu::RenderPipeline,
     shadow_sampler: wgpu::Sampler,
     linear_sampler: wgpu::Sampler,
     env_sampler: wgpu::Sampler,
+    contact_layouts: [wgpu::BindGroupLayout; 2],
+    contact_pipelines: [wgpu::RenderPipeline; 2],
     transmission_sampler: wgpu::Sampler,
     white: wgpu::TextureView,
     flat_normal: wgpu::TextureView,
@@ -212,6 +217,7 @@ enum PipelineKind {
     AlphaTest,
     Refractive,
     Reflector,
+    Contact,
     Transparent,
     TransparentBack,
     TransparentDouble,
@@ -256,7 +262,14 @@ struct CustomPipelineKey {
     cull_mode: u8,
     transparent: bool,
     instanced: bool,
-    reflected: bool,
+    pass: CustomPass,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum CustomPass {
+    Scene,
+    Reflection,
+    Shadow { clipped: bool },
 }
 
 #[derive(Default)]
@@ -318,13 +331,14 @@ struct Lane {
     dof_groups: FxHashMap<(u32, u32, u32), wgpu::BindGroup>,
     transmission: Option<TransmissionCache>,
     reflect_slots: Vec<ReflectSlot>,
+    contact_slots: Vec<ContactSlot>,
     blur_storage_groups: FxHashMap<(u32, u32), [wgpu::BindGroup; 2]>,
     ssao_depths: FxHashMap<(u32, u32), wgpu::TextureView>,
     ssao_occs: FxHashMap<(u32, u32), wgpu::TextureView>,
     ssao_buffer: Option<wgpu::Buffer>,
     ssao_depth_groups: FxHashMap<(u32, u32, u32), wgpu::BindGroup>,
     ssao_occ_groups: FxHashMap<(u32, u32, u32), wgpu::BindGroup>,
-    ssao_blur_groups: FxHashMap<(u32, u32, u32, u32), wgpu::BindGroup>,
+    ssao_blur_groups: FxHashMap<(u32, u32, u32), wgpu::BindGroup>,
     tone_buffer: Option<wgpu::Buffer>,
     tone_groups: FxHashMap<ToneGroupKey, wgpu::BindGroup>,
     accum_tone_groups: FxHashMap<AccumToneGroupKey, wgpu::BindGroup>,
@@ -364,6 +378,24 @@ struct ReflectSlot {
     frame_group_unshadowed: Option<(Option<wgpu::TextureView>, wgpu::BindGroup)>,
     tone_group: Option<(wgpu::TextureView, wgpu::BindGroup)>,
     snapshot: Option<TransmissionCache>,
+}
+
+struct ContactSlot {
+    side: u32,
+    layer_buffer: wgpu::Buffer,
+    blur_buffers: [wgpu::Buffer; 2],
+    depth: wgpu::TextureView,
+    across: wgpu::TextureView,
+    along: wgpu::TextureView,
+    layer_group: wgpu::BindGroup,
+    blur_groups: [wgpu::BindGroup; 2],
+    map_group: wgpu::BindGroup,
+}
+
+struct PreparedContact {
+    draw: PreparedDraw,
+    contact: Contact,
+    casters: Vec<(usize, std::ops::Range<u32>)>,
 }
 
 struct PreparedReflector {
@@ -421,9 +453,17 @@ struct PreparedDraw {
     world_bounds: Option<[Vec3; 2]>,
 }
 
+impl PreparedDraw {
+    fn instances(&self) -> std::ops::Range<u32> {
+        match &self.mesh {
+            DrawMesh::Instanced { instances, .. } => instances.clone(),
+            DrawMesh::Static(_) | DrawMesh::World => 0..1,
+        }
+    }
+}
+
 struct PreparedBloom {
     glow_size: (u32, u32),
-    glow_scale: u32,
     bytes: [[u8; BLOOM_BYTES]; 3],
     down_bright_bytes: Option<[u8; DOWN_BRIGHT_BYTES]>,
 }
@@ -444,6 +484,7 @@ struct PreparedFrame {
     bloom: Option<PreparedBloom>,
     refraction_levels: Option<u32>,
     reflectors: Vec<PreparedReflector>,
+    contacts: Vec<PreparedContact>,
     tone_bytes: [u8; TONE_BYTES],
     post: Option<[u8; POST_BYTES]>,
     post_lut: Option<([u8; 32], Weak<Lut3D>, wgpu::TextureView)>,
@@ -451,6 +492,7 @@ struct PreparedFrame {
     reflect_pipelines: FxHashMap<PipelineKind, wgpu::RenderPipeline>,
     custom_pipelines: Vec<wgpu::RenderPipeline>,
     custom_reflect_pipelines: Vec<Option<wgpu::RenderPipeline>>,
+    custom_shadow_pipelines: FxHashMap<(usize, bool), wgpu::RenderPipeline>,
 }
 
 #[derive(Clone, Copy)]
@@ -459,6 +501,7 @@ struct BoundBox {
     max: Vec3,
     matrix: Mat4,
     caster: bool,
+    displaced: bool,
 }
 
 struct ShadowSet {
@@ -489,6 +532,14 @@ struct WorldTriangle {
     corners: [[f32; VERTEX_FLOATS]; 3],
     key: f32,
     material: usize,
+}
+
+struct WorldScene {
+    opaque: Vec<WorldTriangle>,
+    transparent: Vec<WorldTriangle>,
+    materials: Vec<(Material, Mat4)>,
+    eye: Vec3,
+    reflected: bool,
 }
 
 impl GpuRenderer {
@@ -611,6 +662,12 @@ impl GpuRenderer {
                 entry(3, fragment, depth_1x),
             ],
         });
+        let contact_layouts = [(1, depth_1x), (2, filtered)].map(|(binding, source)| {
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("supermotion-3d contact blur"),
+                entries: &[entry(0, fragment, uniform(false)), entry(binding, fragment, source)],
+            })
+        });
         let post_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("supermotion-3d post"),
             entries: &[
@@ -673,6 +730,10 @@ impl GpuRenderer {
             label: Some("supermotion-3d post"),
             source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(include_str!("post.wgsl"))),
         });
+        let contact_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("supermotion-3d contact"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(include_str!("contact.wgsl"))),
+        });
         let mip_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("supermotion-3d transmission mip"),
             source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(include_str!("refraction.wgsl"))),
@@ -689,6 +750,7 @@ impl GpuRenderer {
         let custom_pipeline_layout = layout(&[&frame_layout, &draw_layout, &shader_params_layout]);
         let refraction_layout = layout(&[&frame_layout, &draw_layout, &transmission_layout]);
         let shadow_layout = layout(&[&shadow_frame_layout, &draw_layout]);
+        let custom_shadow_layout = layout(&[&shadow_frame_layout, &draw_layout, &shader_params_layout]);
         let tone_pipeline_layout = layout(&[&tone_layout, &tone_env_layout]);
         let bloom_pipeline_layout = layout(&[&bloom_layout]);
         let ssao_depth_pipeline_layout = layout(&[&ssao_depth_layout]);
@@ -874,6 +936,11 @@ impl GpuRenderer {
             })
         };
         let dof_single_pipeline = fullscreen(&dof_module, "fs_single", &dof_single_pipeline_layout, RADIANCE);
+        let [across_layout, along_layout] = [0, 1].map(|index| layout(&[&contact_layouts[index]]));
+        let contact_pipelines = [
+            fullscreen(&contact_module, "fs_across", &across_layout, CONTACT),
+            fullscreen(&contact_module, "fs_along", &along_layout, CONTACT),
+        ];
         let mip_pipeline = fullscreen(&mip_module, "fs_mip", &mip_pipeline_layout, RADIANCE);
         let backdrop_pipeline = fullscreen(&tone_module, "fs_backdrop", &tone_pipeline_layout, RADIANCE);
         let accum_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -1193,11 +1260,15 @@ impl GpuRenderer {
             scene_layout,
             shader_params_layout,
             custom_pipeline_layout,
+            custom_shadow_layout,
+            shadow_module,
             shader_compile: Mutex::new(()),
             tone_pipeline,
             shadow_sampler,
             linear_sampler,
             env_sampler,
+            contact_layouts,
+            contact_pipelines,
             transmission_sampler,
             white: white.create_view(&Default::default()),
             flat_normal: flat_normal.create_view(&Default::default()),
@@ -1480,7 +1551,7 @@ impl GpuRenderer {
             let down_bright_bytes = (self.down_bright.is_some() && factor == 2 && glow_scale == 2).then(|| {
                 down_bright_uniform(scene.exposure, bloom.threshold, (width * factor, height * factor), glow_size)
             });
-            PreparedBloom { glow_size, glow_scale, bytes, down_bright_bytes }
+            PreparedBloom { glow_size, bytes, down_bright_bytes }
         })
     }
 
@@ -1558,9 +1629,16 @@ impl GpuRenderer {
             DRAW_BYTES.next_multiple_of(u64::from(self.device.limits().min_uniform_buffer_offset_alignment));
         let shader_alignment =
             SHADER_PARAMS_BYTES.next_multiple_of(u64::from(self.device.limits().min_uniform_buffer_offset_alignment));
-        let mut opaque_world: Vec<WorldTriangle> = Vec::new();
-        let mut transparent_world: Vec<WorldTriangle> = Vec::new();
-        let mut world_materials: Vec<Material> = Vec::new();
+        let mut world = WorldScene {
+            opaque: Vec::new(),
+            transparent: Vec::new(),
+            materials: Vec::new(),
+            eye: camera.position,
+            reflected: scene
+                .objects
+                .iter()
+                .any(|object| matches!(object, Object::Reflector { reflectivity, .. } if *reflectivity > 0.0)),
+        };
         let mut shadow_boxes: Vec<BoundBox> = Vec::new();
         let mut has_casters = false;
         let mut draws: Vec<PreparedDraw> = Vec::with_capacity(scene.objects.len());
@@ -1582,11 +1660,17 @@ impl GpuRenderer {
                         if mesh.indices.is_empty() {
                             continue;
                         }
-                        if material.is_transparent() {
+                        if mesh_uses_world_triangles(mesh, material) {
                             if material.shadow_catcher.is_some() && scene.shadows {
                                 match cache.get_bounds(mesh) {
                                     Some(Some([min, max])) => {
-                                        shadow_boxes.push(BoundBox { min, max, matrix: *matrix, caster: false });
+                                        shadow_boxes.push(BoundBox {
+                                            min,
+                                            max,
+                                            matrix: *matrix,
+                                            caster: false,
+                                            displaced: false,
+                                        });
                                     }
                                     Some(None) => {}
                                     None => {
@@ -1611,7 +1695,7 @@ impl GpuRenderer {
                             && scene.shadows
                             && let Some([min, max]) = geometry.local_bounds
                         {
-                            shadow_boxes.push(BoundBox { min, max, matrix: *matrix, caster: true });
+                            shadow_boxes.push(caster_box(material, min, max, *matrix));
                             has_casters = true;
                         }
                         let count = geometry.count;
@@ -1635,7 +1719,6 @@ impl GpuRenderer {
                                 material.blending,
                                 material.double_sided,
                                 mirrored,
-                                false,
                                 false,
                                 false,
                             );
@@ -1669,7 +1752,7 @@ impl GpuRenderer {
                             None
                         };
                         let draw_offset = draw_bytes.len() as u32;
-                        let world_bounds = geometry.local_bounds.map(|[min, max]| transform_aabb(min, max, matrix));
+                        let world_bounds = cull_bounds(material, geometry.local_bounds, matrix);
                         push_draw(&mut draw_bytes, material, matrix, mirrored, alignment);
                         draws.push(PreparedDraw {
                             mesh: DrawMesh::Static(geometry),
@@ -1689,14 +1772,21 @@ impl GpuRenderer {
                         if mesh.indices.is_empty() || instances.is_empty() {
                             continue;
                         }
-                        if instanced_uses_world_transparent(mesh, material, instances, has_normal_transparent) {
+                        let (direct, sorted) = split_instances(mesh, material, instances, has_normal_transparent);
+                        if direct.is_empty() {
                             if material.shadow_catcher.is_some() && scene.shadows {
                                 match cache.get_bounds(mesh) {
                                     Some(Some([min, max])) => {
-                                        for inst in instances {
+                                        for inst in sorted.iter() {
                                             let combined = *matrix * inst.matrix;
                                             check_transform(&combined)?;
-                                            shadow_boxes.push(BoundBox { min, max, matrix: combined, caster: false });
+                                            shadow_boxes.push(BoundBox {
+                                                min,
+                                                max,
+                                                matrix: combined,
+                                                caster: false,
+                                                displaced: false,
+                                            });
                                         }
                                     }
                                     Some(None) => {}
@@ -1708,6 +1798,7 @@ impl GpuRenderer {
                             }
                             continue;
                         }
+                        let instances = &*direct;
                         let casts_shadow = !material.is_transparent() && !material.wireframe && material.cast_shadow;
                         let shape = if material.flat_shading || material.wireframe {
                             Shape::Expanded { flat: material.flat_shading }
@@ -1768,7 +1859,6 @@ impl GpuRenderer {
                                     mirrored,
                                     transparent,
                                     true,
-                                    false,
                                 );
                                 let Some(idx) = lookup_custom_cached(
                                     &cache,
@@ -1816,25 +1906,14 @@ impl GpuRenderer {
                             &mut draws,
                         )?;
                     }
-                    Object::Line { points, matrix, .. } => {
-                        if !matrix.is_finite() || points.iter().any(|point| !point.is_finite()) {
-                            return Err(Error::new("a line has a non-finite point or transform"));
-                        }
-                    }
-                    Object::LineSegments { segments, matrix, .. } => {
-                        if !matrix.is_finite() || segments.iter().flatten().any(|point| !point.is_finite()) {
-                            return Err(Error::new("a line segment has a non-finite point or transform"));
-                        }
-                    }
+                    Object::Line { .. } | Object::LineSegments { .. } => {}
                     Object::Points { positions, colors, sizes, size, color, texture, matrix, .. } => {
                         check_points(positions, colors, sizes, *size, *color, texture.as_deref(), matrix)?;
                     }
                     Object::Sprite { position, size, center, rotation, color, texture, matrix, .. } => {
                         check_sprite(*position, *size, *center, *rotation, *color, texture.as_deref(), matrix)?;
                     }
-                    Object::Reflector { width, depth, matrix, color, reflectivity, fresnel, roughness } => {
-                        check_reflector(*width, *depth, *color, *reflectivity, *fresnel, *roughness, matrix)?;
-                    }
+                    Object::Reflector { .. } | Object::ContactShadows { .. } => {}
                 }
             }
         }
@@ -1867,12 +1946,18 @@ impl GpuRenderer {
                         if mesh.indices.is_empty() {
                             continue;
                         }
-                        if material.is_transparent() {
+                        if mesh_uses_world_triangles(mesh, material) {
                             if material.shadow_catcher.is_some()
                                 && scene.shadows
                                 && let Some([min, max]) = cache.mesh_bounds(mesh)
                             {
-                                shadow_boxes.push(BoundBox { min, max, matrix: *matrix, caster: false });
+                                shadow_boxes.push(BoundBox {
+                                    min,
+                                    max,
+                                    matrix: *matrix,
+                                    caster: false,
+                                    displaced: false,
+                                });
                             }
                             continue;
                         }
@@ -1887,7 +1972,7 @@ impl GpuRenderer {
                             && scene.shadows
                             && let Some([min, max]) = geometry.local_bounds
                         {
-                            shadow_boxes.push(BoundBox { min, max, matrix: *matrix, caster: true });
+                            shadow_boxes.push(caster_box(material, min, max, *matrix));
                             has_casters = true;
                         }
                         let count = geometry.count;
@@ -1908,7 +1993,6 @@ impl GpuRenderer {
                                 material.blending,
                                 material.double_sided,
                                 mirrored,
-                                false,
                                 false,
                                 false,
                             );
@@ -1934,7 +2018,7 @@ impl GpuRenderer {
                             None
                         };
                         let draw_offset = draw_bytes.len() as u32;
-                        let world_bounds = geometry.local_bounds.map(|[min, max]| transform_aabb(min, max, matrix));
+                        let world_bounds = cull_bounds(material, geometry.local_bounds, matrix);
                         push_draw(&mut draw_bytes, material, matrix, mirrored, alignment);
                         draws.push(PreparedDraw {
                             mesh: DrawMesh::Static(geometry),
@@ -1954,19 +2038,27 @@ impl GpuRenderer {
                         if mesh.indices.is_empty() || instances.is_empty() {
                             continue;
                         }
-                        if instanced_uses_world_transparent(mesh, material, instances, has_normal_transparent) {
+                        let (direct, sorted) = split_instances(mesh, material, instances, has_normal_transparent);
+                        if direct.is_empty() {
                             if material.shadow_catcher.is_some()
                                 && scene.shadows
                                 && let Some([min, max]) = cache.mesh_bounds(mesh)
                             {
-                                for inst in instances {
+                                for inst in sorted.iter() {
                                     let combined = *matrix * inst.matrix;
                                     check_transform(&combined)?;
-                                    shadow_boxes.push(BoundBox { min, max, matrix: combined, caster: false });
+                                    shadow_boxes.push(BoundBox {
+                                        min,
+                                        max,
+                                        matrix: combined,
+                                        caster: false,
+                                        displaced: false,
+                                    });
                                 }
                             }
                             continue;
                         }
+                        let instances = &*direct;
                         let casts_shadow = !material.is_transparent() && !material.wireframe && material.cast_shadow;
                         let shape = if material.flat_shading || material.wireframe {
                             Shape::Expanded { flat: material.flat_shading }
@@ -2020,7 +2112,6 @@ impl GpuRenderer {
                                     mirrored,
                                     transparent,
                                     true,
-                                    false,
                                 );
                                 let idx = resolve_custom_pipeline(
                                     self,
@@ -2056,25 +2147,14 @@ impl GpuRenderer {
                             &mut draws,
                         )?;
                     }
-                    Object::Line { points, matrix, .. } => {
-                        if !matrix.is_finite() || points.iter().any(|point| !point.is_finite()) {
-                            return Err(Error::new("a line has a non-finite point or transform"));
-                        }
-                    }
-                    Object::LineSegments { segments, matrix, .. } => {
-                        if !matrix.is_finite() || segments.iter().flatten().any(|point| !point.is_finite()) {
-                            return Err(Error::new("a line segment has a non-finite point or transform"));
-                        }
-                    }
+                    Object::Line { .. } | Object::LineSegments { .. } => {}
                     Object::Points { positions, colors, sizes, size, color, texture, matrix, .. } => {
                         check_points(positions, colors, sizes, *size, *color, texture.as_deref(), matrix)?;
                     }
                     Object::Sprite { position, size, center, rotation, color, texture, matrix, .. } => {
                         check_sprite(*position, *size, *center, *rotation, *color, texture.as_deref(), matrix)?;
                     }
-                    Object::Reflector { width, depth, matrix, color, reflectivity, fresnel, roughness } => {
-                        check_reflector(*width, *depth, *color, *reflectivity, *fresnel, *roughness, matrix)?;
-                    }
+                    Object::Reflector { .. } | Object::ContactShadows { .. } => {}
                 }
             }
         }
@@ -2083,55 +2163,29 @@ impl GpuRenderer {
         });
         for object in &scene.objects {
             match object {
-                Object::Mesh { mesh, matrix, material } if !mesh.indices.is_empty() && material.is_transparent() => {
-                    let index = intern_material(&mut world_materials, material);
-                    world_triangles(mesh, matrix, material, Vec4::ONE, camera.position, index, &mut transparent_world);
+                Object::Mesh { mesh, matrix, material }
+                    if !mesh.indices.is_empty() && mesh_uses_world_triangles(mesh, material) =>
+                {
+                    world.mesh(mesh, matrix, material, Vec4::ONE);
                 }
                 Object::InstancedMesh { mesh, matrix, material, instances }
-                    if !mesh.indices.is_empty()
-                        && !instances.is_empty()
-                        && instanced_uses_world_transparent(mesh, material, instances, has_normal_transparent) =>
+                    if !mesh.indices.is_empty() && !instances.is_empty() =>
                 {
-                    let index = intern_material(&mut world_materials, material);
-                    for inst in instances {
+                    let (_, sorted) = split_instances(mesh, material, instances, has_normal_transparent);
+                    for inst in sorted.iter() {
                         let combined = *matrix * inst.matrix;
                         check_transform(&combined)?;
-                        world_triangles(
-                            mesh,
-                            &combined,
-                            material,
-                            inst.color,
-                            camera.position,
-                            index,
-                            &mut transparent_world,
-                        );
+                        world.mesh(mesh, &combined, material, inst.color);
                     }
                 }
-                Object::Line { points, width, color, matrix } => {
-                    let material = Material {
-                        color: Vec4::new(0.0, 0.0, 0.0, color.w),
-                        roughness: 1.0,
-                        emissive: color.truncate(),
-                        double_sided: true,
-                        ..Material::default()
-                    };
-                    let transparent = material.is_transparent();
-                    let index = intern_material(&mut world_materials, &material);
-                    let target = if transparent { &mut transparent_world } else { &mut opaque_world };
-                    line_triangles(points, *width, matrix, camera.position, index, target);
-                }
-                Object::LineSegments { segments, width, color, matrix } => {
-                    let material = Material {
-                        color: Vec4::new(0.0, 0.0, 0.0, color.w),
-                        roughness: 1.0,
-                        emissive: color.truncate(),
-                        double_sided: true,
-                        ..Material::default()
-                    };
-                    let transparent = material.is_transparent();
-                    let index = intern_material(&mut world_materials, &material);
-                    let target = if transparent { &mut transparent_world } else { &mut opaque_world };
-                    line_segment_triangles(segments, *width, matrix, camera.position, index, target);
+                Object::Line { color, .. } | Object::LineSegments { color, .. } => {
+                    let material = line_material(*color);
+                    let index = world.material(&material, Mat4::IDENTITY);
+                    let out = if material.is_transparent() { &mut world.transparent } else { &mut world.opaque };
+                    line_quads(object, camera.position, |corners| {
+                        let centroid = (corners[0].world + corners[1].world + corners[2].world) / 3.0;
+                        push_world_tri(out, index, corners, centroid.distance_squared(camera.position));
+                    });
                 }
                 Object::Points {
                     positions,
@@ -2148,7 +2202,7 @@ impl GpuRenderer {
                         continue;
                     }
                     let material = points_material(*color, *blending, texture);
-                    let index = intern_material(&mut world_materials, &material);
+                    let index = world.material(&material, Mat4::IDENTITY);
                     point_quads(
                         &camera,
                         height as f32,
@@ -2158,7 +2212,7 @@ impl GpuRenderer {
                         *size,
                         *size_attenuation,
                         matrix,
-                        |corners, sort_key| push_world_tri(&mut transparent_world, index, corners, sort_key),
+                        |corners, sort_key| push_world_tri(&mut world.transparent, index, corners, sort_key),
                     );
                 }
                 Object::Sprite {
@@ -2174,7 +2228,7 @@ impl GpuRenderer {
                     matrix,
                 } => {
                     let material = sprite_material(*color, *blending, *depth_test, texture);
-                    let index = intern_material(&mut world_materials, &material);
+                    let index = world.material(&material, Mat4::IDENTITY);
                     sprite_quad(
                         &camera,
                         height as f32,
@@ -2184,16 +2238,16 @@ impl GpuRenderer {
                         *rotation,
                         *size_attenuation,
                         matrix,
-                        |corners, sort_key| push_world_tri(&mut transparent_world, index, corners, sort_key),
+                        |corners, sort_key| push_world_tri(&mut world.transparent, index, corners, sort_key),
                     );
                 }
                 _ => {}
             }
         }
         let mut world_floats: Vec<f32> =
-            Vec::with_capacity((opaque_world.len() + transparent_world.len()) * 3 * VERTEX_FLOATS);
+            Vec::with_capacity((world.opaque.len() + world.transparent.len()) * 3 * VERTEX_FLOATS);
         let mut world_runs: Vec<(usize, std::ops::Range<u32>, bool)> = Vec::new();
-        for triangle in &opaque_world {
+        for triangle in &world.opaque {
             let start = (world_floats.len() / VERTEX_FLOATS) as u32;
             triangle.corners.iter().for_each(|corner| world_floats.extend_from_slice(corner));
             match world_runs.last_mut() {
@@ -2203,14 +2257,14 @@ impl GpuRenderer {
                 _ => world_runs.push((triangle.material, start..start + 3, false)),
             }
         }
-        if !transparent_world.is_empty() {
+        if !world.transparent.is_empty() {
             let mut order: Vec<(f32, u32)> =
-                transparent_world.iter().enumerate().map(|(i, tri)| (tri.key, i as u32)).collect();
+                world.transparent.iter().enumerate().map(|(i, tri)| (tri.key, i as u32)).collect();
             let refractive =
-                |index: u32| world_materials[transparent_world[index as usize].material].transmission > 0.0;
+                |index: u32| world.materials[world.transparent[index as usize].material].0.transmission > 0.0;
             order.sort_by(|a, b| refractive(b.1).cmp(&refractive(a.1)).then_with(|| b.0.total_cmp(&a.0)));
             for (_, idx) in order {
-                let triangle = &transparent_world[idx as usize];
+                let triangle = &world.transparent[idx as usize];
                 let start = (world_floats.len() / VERTEX_FLOATS) as u32;
                 triangle.corners.iter().for_each(|corner| world_floats.extend_from_slice(corner));
                 match world_runs.last_mut() {
@@ -2230,7 +2284,7 @@ impl GpuRenderer {
             {
                 let cache = self.cache_read();
                 for &(material_idx, ref range, transparent) in &world_runs {
-                    let mat = &world_materials[material_idx];
+                    let (mat, matrix) = &world.materials[material_idx];
                     let pipeline = pipeline_kind(mat, false, false, true, transparent);
                     let Some(maps) = cache.get_draw_maps(mat) else {
                         world_hit_all = false;
@@ -2244,7 +2298,6 @@ impl GpuRenderer {
                             mat.double_sided,
                             false,
                             transparent,
-                            false,
                             false,
                         );
                         let Some(idx) = lookup_custom_cached(
@@ -2272,7 +2325,7 @@ impl GpuRenderer {
                         None
                     };
                     let draw_offset = draw_bytes.len() as u32;
-                    push_draw(&mut draw_bytes, mat, &Mat4::IDENTITY, false, alignment);
+                    push_draw(&mut draw_bytes, mat, matrix, false, alignment);
                     draws.push(PreparedDraw {
                         mesh: DrawMesh::World,
                         range: range.clone(),
@@ -2296,7 +2349,7 @@ impl GpuRenderer {
                 custom_map.retain(|_, &mut idx| idx < base_custom_len);
                 let mut cache = self.cache_write();
                 for (material_idx, range, transparent) in world_runs {
-                    let mat = &world_materials[material_idx];
+                    let (mat, matrix) = &world.materials[material_idx];
                     let pipeline = pipeline_kind(mat, false, false, true, transparent);
                     let maps = cache.draw_maps(&self.device, &self.queue, mat);
                     let custom = if let Some(shader) = &mat.shader {
@@ -2307,7 +2360,6 @@ impl GpuRenderer {
                             mat.double_sided,
                             false,
                             transparent,
-                            false,
                             false,
                         );
                         let idx = resolve_custom_pipeline(
@@ -2327,7 +2379,7 @@ impl GpuRenderer {
                         None
                     };
                     let draw_offset = draw_bytes.len() as u32;
-                    push_draw(&mut draw_bytes, mat, &Mat4::IDENTITY, false, alignment);
+                    push_draw(&mut draw_bytes, mat, matrix, false, alignment);
                     draws.push(PreparedDraw {
                         mesh: DrawMesh::World,
                         range,
@@ -2377,6 +2429,28 @@ impl GpuRenderer {
             if scene.shadows && has_casters { shadow_set(scene, &shadow_boxes, self.shadow_stride)? } else { None };
         let (frame_bytes, frame_write_len) =
             frame_uniform_with(scene, view_projection, scene.camera.position, Vec4::ZERO, shadow.as_ref())?;
+        let contacts: Vec<Contact> = scene.objects.iter().filter_map(Contact::new).collect();
+        let mut custom_shadow_pipelines = FxHashMap::default();
+        if shadow.is_some() || !contacts.is_empty() {
+            for draw in draws.iter().filter(|draw| draw.casts_shadow) {
+                let Some((idx, _)) = draw.custom.filter(|&(idx, _)| custom_shaders[idx].1.vertex_wgsl.is_some()) else {
+                    continue;
+                };
+                if let std::collections::hash_map::Entry::Vacant(slot) =
+                    custom_shadow_pipelines.entry((idx, draw.clipped))
+                {
+                    let (key, shader) = custom_shaders[idx];
+                    let key = CustomPipelineKey {
+                        samples: 1,
+                        blending: Blending::Normal,
+                        cull_mode: 0,
+                        pass: CustomPass::Shadow { clipped: draw.clipped },
+                        ..key
+                    };
+                    slot.insert(self.cache_write().custom_pipeline(self, key, shader)?);
+                }
+            }
+        }
         let mut reflectors: Vec<PreparedReflector> = Vec::with_capacity(reflector_quads.len());
         let mut reflect_pipelines: FxHashMap<PipelineKind, wgpu::RenderPipeline> = FxHashMap::default();
         let mut custom_reflect_pipelines: Vec<Option<wgpu::RenderPipeline>> = vec![None; custom_pipelines.len()];
@@ -2396,7 +2470,7 @@ impl GpuRenderer {
                 if let Some((idx, _)) = draw.custom {
                     if custom_reflect_pipelines[idx].is_none() {
                         let (key, shader) = custom_shaders[idx];
-                        let reflected_key = CustomPipelineKey { reflected: true, ..key };
+                        let reflected_key = CustomPipelineKey { pass: CustomPass::Reflection, ..key };
                         let pipe = cache.custom_pipeline(self, reflected_key, shader)?;
                         custom_reflect_pipelines[idx] = Some(pipe);
                     }
@@ -2451,10 +2525,51 @@ impl GpuRenderer {
                 });
             }
         }
+        if !contacts.is_empty() {
+            let mut cache = self.cache_write();
+            pipelines
+                .entry(PipelineKind::Contact)
+                .or_insert_with(|| cache.pipeline(self, samples, PipelineKind::Contact));
+        }
+        let contacts = contacts
+            .into_iter()
+            .map(|contact| {
+                let start = (world_floats.len() / VERTEX_FLOATS) as u32;
+                for corner in contact.quad().as_flattened() {
+                    world_floats.extend_from_slice(&vertex(
+                        corner.world,
+                        corner.normal,
+                        [corner.uv, corner.uv1],
+                        corner.color,
+                        Vec3::ZERO,
+                    ));
+                }
+                let material = Material { color: contact.color.extend(contact.opacity), ..Material::default() };
+                let draw_offset = draw_bytes.len() as u32;
+                push_draw(&mut draw_bytes, &material, &Mat4::IDENTITY, false, alignment);
+                let displaced = |index: usize| custom_shaders[index].1.vertex_wgsl.is_some();
+                PreparedContact {
+                    casters: contact_casters(&contact, &draws, &draw_bytes, &instance_floats, displaced),
+                    draw: PreparedDraw {
+                        mesh: DrawMesh::World,
+                        range: start..start + 6,
+                        maps: self.cache_write().draw_maps(&self.device, &self.queue, &material),
+                        pipeline: PipelineKind::Contact,
+                        casts_shadow: false,
+                        clipped: false,
+                        draw_offset,
+                        custom: None,
+                        camera_dist_sq: f32::INFINITY,
+                        world_bounds: None,
+                    },
+                    contact,
+                }
+            })
+            .collect();
         let dof = scene.dof.filter(Dof::is_active).map(|dof| dof_uniform(dof, &camera, (height * factor) as f32));
         let bloom = self.prepare_bloom(scene, (width, height), factor);
         let ssao_bytes = scene.ssao.filter(|ssao| ssao.intensity > 0.0).map(|ssao| {
-            ssao_uniform(ssao, projection, camera.ortho_height.is_some(), (width * factor, height * factor), 1)
+            ssao_uniform(ssao, projection, camera.ortho_height.is_some(), (width * factor, height * factor))
         });
         let tone_factor = if bloom.as_ref().is_some_and(|b| b.down_bright_bytes.is_some()) { 1 } else { factor };
         let tone_bytes = tone_uniform(scene, tone_factor, scene.bloom.map(|bloom| bloom.intensity), (width, height));
@@ -2487,6 +2602,7 @@ impl GpuRenderer {
             bloom,
             refraction_levels,
             reflectors,
+            contacts,
             tone_bytes,
             post,
             post_lut,
@@ -2494,6 +2610,7 @@ impl GpuRenderer {
             reflect_pipelines,
             custom_pipelines,
             custom_reflect_pipelines,
+            custom_shadow_pipelines,
         })
     }
 
@@ -2664,7 +2781,6 @@ impl GpuRenderer {
             pass.set_bind_group(0, &post_group, &[]);
             pass.draw(0..3, 0..1);
         }
-        let _ = bloom_scale_used(prepared.bloom.as_ref());
         (GpuImage { texture: output, width, height }, encoder.finish())
     }
 
@@ -2701,7 +2817,10 @@ impl GpuRenderer {
             self.queue.write_buffer(&buffer, 0, bytes);
             buffer
         });
-        let default_group = (!prepared.draws.is_empty() || !prepared.reflectors.is_empty()).then(|| {
+        let default_group = (!prepared.draws.is_empty()
+            || !prepared.reflectors.is_empty()
+            || !prepared.contacts.is_empty())
+        .then(|| {
             let key = sampler_key(None);
             let cached = self.cache_read().samplers.get(&key).cloned();
             let sampler = cached.unwrap_or_else(|| self.cache_write().sampler_by_key(&self.device, key));
@@ -2751,37 +2870,66 @@ impl GpuRenderer {
                 pass.set_bind_group(0, &shadow_group, &[index as u32 * self.shadow_stride as u32]);
                 pass.set_viewport(0.0, 0.0, layer.size as f32, layer.size as f32, 0.0, 1.0);
                 let shadow_frustum = frustum_planes(layer.view_projection);
-                let mut bound_mesh: Option<usize> = None;
-                let mut shadow_active: Option<(bool, bool)> = None;
-                for draw in &prepared.draws {
-                    if !draw.casts_shadow {
-                        continue;
-                    }
-                    if let Some([min, max]) = draw.world_bounds
-                        && !aabb_in_frustum(&shadow_frustum, min, max)
-                    {
-                        continue;
-                    }
-                    let key = (matches!(draw.mesh, DrawMesh::Instanced { .. }), draw.clipped);
-                    if shadow_active != Some(key) {
-                        pass.set_pipeline(match key {
-                            (false, false) => &self.shadow_pipeline,
-                            (false, true) => &self.shadow_clip_pipeline,
-                            (true, false) => &self.shadow_instanced_pipeline,
-                            (true, true) => &self.shadow_clip_instanced_pipeline,
-                        });
-                        shadow_active = Some(key);
-                    }
-                    record(
+                let casters = prepared.draws.iter().filter(|draw| draw.casts_shadow).filter(|draw| {
+                    draw.world_bounds.is_none_or(|[min, max]| aabb_in_frustum(&shadow_frustum, min, max))
+                });
+                self.record_casters(
+                    &mut pass,
+                    prepared,
+                    casters.map(|draw| (draw, draw.instances())),
+                    default_group,
+                    shader_group.as_ref(),
+                    (world_buffer.as_ref(), instance_buffer.as_ref()),
+                );
+            }
+        }
+        let mut contact_groups: Vec<wgpu::BindGroup> = Vec::with_capacity(prepared.contacts.len());
+        if let Some(default_group) = &default_group {
+            for (index, PreparedContact { contact, casters, .. }) in prepared.contacts.iter().enumerate() {
+                let slot = lane.contact_slot(self, index, contact.side as u32);
+                let matrix = contact.view_projection.to_cols_array();
+                self.queue.write_buffer(&slot.layer_buffer, 0, bytemuck::cast_slice(&matrix));
+                for (buffer, sigma) in slot.blur_buffers.iter().zip(contact.sigma_texels().to_array()) {
+                    let mut bytes = [0u8; CONTACT_BLUR_BYTES as usize];
+                    let mut out = SliceBytes::new(&mut bytes);
+                    out.f32s(&[sigma]);
+                    out.u32s(&[contact::blur_reach(sigma, contact.side) as u32]);
+                    out.f32s(&[contact::SINK_HEIGHTS]);
+                    self.queue.write_buffer(buffer, 0, &bytes);
+                }
+                {
+                    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("supermotion-3d contact depth"),
+                        color_attachments: &[],
+                        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                            view: &slot.depth,
+                            depth_ops: Some(wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(1.0),
+                                store: wgpu::StoreOp::Store,
+                            }),
+                            stencil_ops: None,
+                        }),
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                        multiview_mask: None,
+                    });
+                    pass.set_bind_group(0, &slot.layer_group, &[0]);
+                    self.record_casters(
                         &mut pass,
-                        draw,
+                        prepared,
+                        casters.iter().map(|(index, instances)| (&prepared.draws[*index], instances.clone())),
                         default_group,
-                        world_buffer.as_ref(),
-                        instance_buffer.as_ref(),
-                        draw.draw_offset,
-                        &mut bound_mesh,
+                        shader_group.as_ref(),
+                        (world_buffer.as_ref(), instance_buffer.as_ref()),
                     );
                 }
+                for (step, target) in [&slot.across, &slot.along].into_iter().enumerate() {
+                    let mut pass = fullscreen_pass(encoder, "supermotion-3d contact blur", target);
+                    pass.set_pipeline(&self.contact_pipelines[step]);
+                    pass.set_bind_group(0, &slot.blur_groups[step], &[]);
+                    pass.draw(0..3, 0..1);
+                }
+                contact_groups.push(slot.map_group.clone());
             }
         }
         let target_key = (width * factor, height * factor, samples);
@@ -3035,7 +3183,22 @@ impl GpuRenderer {
                                 &mut bound_mesh,
                             );
                         }
-                        let _ = &bound_mesh;
+                    }
+                    if transparent && !contact_groups.is_empty() {
+                        pass.set_pipeline(&prepared.pipelines[&PipelineKind::Contact]);
+                        let mut bound_mesh: Option<usize> = None;
+                        for (contact, map_group) in prepared.contacts.iter().zip(&contact_groups) {
+                            pass.set_bind_group(2, map_group, &[]);
+                            record(
+                                &mut pass,
+                                &contact.draw,
+                                default_group,
+                                world_buffer.as_ref(),
+                                instance_buffer.as_ref(),
+                                contact.draw.draw_offset,
+                                &mut bound_mesh,
+                            );
+                        }
                     }
                     if transparent && refracts {
                         break;
@@ -3218,7 +3381,7 @@ impl GpuRenderer {
                 pass.set_bind_group(0, &occ_group, &[]);
                 pass.draw(0..3, 0..1);
             }
-            let blur_group = lane.ssao_blur_group(self, target_key, factor, &depth_1x, &ssao_occ);
+            let blur_group = lane.ssao_blur_group(self, target_key, &depth_1x, &ssao_occ);
             {
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("supermotion-3d ssao blur"),
@@ -3299,6 +3462,50 @@ impl GpuRenderer {
         (post_radiance, target_key, dof_active)
     }
 
+    fn record_casters<'a>(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        prepared: &PreparedFrame,
+        casters: impl Iterator<Item = (&'a PreparedDraw, std::ops::Range<u32>)>,
+        default_group: &wgpu::BindGroup,
+        shader_group: Option<&wgpu::BindGroup>,
+        (world_buffer, instance_buffer): (Option<&wgpu::Buffer>, Option<&wgpu::Buffer>),
+    ) {
+        let mut bound_mesh: Option<usize> = None;
+        let mut active: Option<(bool, bool, Option<usize>)> = None;
+        for (draw, instances) in casters {
+            let displaced = draw.custom.and_then(|(idx, shader_offset)| {
+                let pipeline = prepared.custom_shadow_pipelines.get(&(idx, draw.clipped))?;
+                Some((idx, shader_offset, pipeline))
+            });
+            let instanced = matches!(draw.mesh, DrawMesh::Instanced { .. });
+            let key = (instanced, draw.clipped, displaced.map(|(idx, ..)| idx));
+            if active != Some(key) {
+                pass.set_pipeline(match (displaced, instanced, draw.clipped) {
+                    (Some((_, _, pipeline)), ..) => pipeline,
+                    (None, false, false) => &self.shadow_pipeline,
+                    (None, false, true) => &self.shadow_clip_pipeline,
+                    (None, true, false) => &self.shadow_instanced_pipeline,
+                    (None, true, true) => &self.shadow_clip_instanced_pipeline,
+                });
+                active = Some(key);
+            }
+            if let (Some((_, shader_offset, _)), Some(group)) = (displaced, shader_group) {
+                pass.set_bind_group(2, group, &[shader_offset]);
+            }
+            record_instances(
+                pass,
+                draw,
+                default_group,
+                world_buffer,
+                instance_buffer,
+                draw.draw_offset,
+                instances,
+                &mut bound_mesh,
+            );
+        }
+    }
+
     fn scene_pipeline(&self, samples: u32, kind: PipelineKind, reflected: bool) -> wgpu::RenderPipeline {
         let additive_blend = Some(additive_blend_state());
         let (vs_entry, v_layout, instanced, fs_entry, cull_mode, depth_write, blend) = match kind {
@@ -3355,6 +3562,15 @@ impl GpuRenderer {
                 true,
                 Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
             ),
+            PipelineKind::Contact => (
+                "vs_main",
+                vertex_layout(),
+                false,
+                "fs_contact",
+                Some(wgpu::Face::Back),
+                false,
+                Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+            ),
             PipelineKind::Transparent | PipelineKind::TransparentNoDepth => (
                 "vs_main",
                 vertex_layout(),
@@ -3408,11 +3624,13 @@ impl GpuRenderer {
             if instanced { &buffers_instanced } else { &buffers_single };
         self.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("supermotion-3d scene"),
-            layout: Some(if matches!(kind, PipelineKind::Refractive | PipelineKind::Reflector) {
-                &self.refraction_layout
-            } else {
-                &self.scene_layout
-            }),
+            layout: Some(
+                if matches!(kind, PipelineKind::Refractive | PipelineKind::Reflector | PipelineKind::Contact) {
+                    &self.refraction_layout
+                } else {
+                    &self.scene_layout
+                },
+            ),
             vertex: wgpu::VertexState {
                 module: &self.scene_module,
                 entry_point: Some(vs_entry),
@@ -3462,38 +3680,48 @@ impl GpuRenderer {
             Blending::Normal if key.transparent => Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
             Blending::Normal => None,
         };
+        let radiance = [Some(wgpu::ColorTargetState { format: RADIANCE, blend, write_mask: wgpu::ColorWrites::ALL })];
+        let shaded = wgpu::FragmentState {
+            module: &module,
+            entry_point: Some("nsh_fs_custom"),
+            compilation_options: Default::default(),
+            targets: &radiance,
+        };
         let depth_write = !key.transparent && key.blending != Blending::Additive;
+        let (layout, vs_entries, fragment, depth_write) = match key.pass {
+            CustomPass::Scene | CustomPass::Reflection => {
+                (&self.custom_pipeline_layout, ["nsh_vs_main", "nsh_vs_instanced"], Some(shaded), depth_write)
+            }
+            CustomPass::Shadow { clipped } => {
+                let clip = wgpu::FragmentState {
+                    module: &self.shadow_module,
+                    entry_point: Some("fs_shadow_clip"),
+                    compilation_options: Default::default(),
+                    targets: &[],
+                };
+                let entries = ["nsh_vs_shadow", "nsh_vs_shadow_instanced"];
+                (&self.custom_shadow_layout, entries, clipped.then_some(clip), true)
+            }
+        };
         let single_layout = [Some(vertex_layout())];
         let instanced_layout = [Some(vertex_layout()), Some(instance_vertex_layout())];
-        let (vs_entry, buffers): (&str, &[Option<wgpu::VertexBufferLayout<'_>>]) =
-            if key.instanced { ("nsh_vs_instanced", &instanced_layout) } else { ("nsh_vs_main", &single_layout) };
+        let buffers: &[Option<wgpu::VertexBufferLayout<'_>>] =
+            if key.instanced { &instanced_layout } else { &single_layout };
+        let front_face = if key.pass == CustomPass::Reflection { wgpu::FrontFace::Cw } else { wgpu::FrontFace::Ccw };
         let pipe_scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
         let pipeline = self.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("supermotion-3d custom material"),
-            layout: Some(&self.custom_pipeline_layout),
+            layout: Some(layout),
             vertex: wgpu::VertexState {
                 module: &module,
-                entry_point: Some(vs_entry),
+                entry_point: Some(vs_entries[usize::from(key.instanced)]),
                 compilation_options: Default::default(),
                 buffers,
             },
-            primitive: wgpu::PrimitiveState {
-                front_face: if key.reflected { wgpu::FrontFace::Cw } else { wgpu::FrontFace::Ccw },
-                cull_mode,
-                ..Default::default()
-            },
+            primitive: wgpu::PrimitiveState { front_face, cull_mode, ..Default::default() },
             depth_stencil: Some(depth_state(depth_write, true)),
             multisample: wgpu::MultisampleState { count: key.samples, ..Default::default() },
-            fragment: Some(wgpu::FragmentState {
-                module: &module,
-                entry_point: Some("nsh_fs_custom"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: RADIANCE,
-                    blend,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
+            fragment,
             multiview_mask: None,
             cache: None,
         });
@@ -3527,7 +3755,6 @@ fn custom_pipeline_key(
     mirrored: bool,
     transparent: bool,
     instanced: bool,
-    reflected: bool,
 ) -> CustomPipelineKey {
     let mut hasher = blake3::Hasher::new();
     hasher.update(&(shader.wgsl.len() as u64).to_le_bytes());
@@ -3567,7 +3794,7 @@ fn custom_pipeline_key(
         cull_mode,
         transparent,
         instanced,
-        reflected,
+        pass: CustomPass::Scene,
     }
 }
 
@@ -3842,11 +4069,38 @@ struct VertexOutput {
     normal: vec3f,
 }
 
+struct nsh_Layer {
+    view_projection: mat4x4f,
+}
+
+struct nsh_ShadowOut {
+    @builtin(position) clip: vec4f,
+    @location(0) @interpolate(perspective, centroid) world: vec3f,
+}
+
+@group(0) @binding(0) var<uniform> nsh_layer: nsh_Layer;
+
 "#,
         );
         out.push_str(vertex_wgsl);
         out.push_str(
             r#"
+
+@vertex
+fn nsh_vs_shadow(vertex: nsh_VertexIn) -> nsh_ShadowOut {
+    let nsh_vi = VertexInput(vertex.position, vertex.normal, vertex.uv, vertex.color, params.clock.x);
+    let world = nsh_draw.model * vec4f(displace_vertex(nsh_vi).position, 1.0);
+    return nsh_ShadowOut(nsh_layer.view_projection * world, world.xyz);
+}
+
+@vertex
+fn nsh_vs_shadow_instanced(vertex: nsh_VertexIn, inst: nsh_InstanceIn) -> nsh_ShadowOut {
+    let color = vertex.color * inst.color;
+    let nsh_vi = VertexInput(vertex.position, vertex.normal, vertex.uv, color, params.clock.x);
+    let model = mat4x4f(inst.m0, inst.m1, inst.m2, inst.m3);
+    let world = model * vec4f(displace_vertex(nsh_vi).position, 1.0);
+    return nsh_ShadowOut(nsh_layer.view_projection * world, world.xyz);
+}
 
 @vertex
 fn nsh_vs_main(vertex: nsh_VertexIn) -> nsh_VertexOut {
@@ -3977,6 +4231,72 @@ fn nsh_fs_custom(input: nsh_VertexOut, @builtin(front_facing) front_facing: bool
 "#,
     );
     out
+}
+
+impl ContactSlot {
+    fn new(renderer: &GpuRenderer, side: u32) -> Self {
+        let device = &renderer.device;
+        let uniform = |label: &str, size: u64| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        };
+        let map = || {
+            device
+                .create_texture(&wgpu::TextureDescriptor {
+                    label: Some("supermotion-3d contact map"),
+                    size: extent(side, side),
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: CONTACT,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                })
+                .create_view(&Default::default())
+        };
+        let layer_buffer = uniform("supermotion-3d contact layer", SHADOW_LAYER_BYTES);
+        let blur_buffers = [(); 2].map(|()| uniform("supermotion-3d contact blur", CONTACT_BLUR_BYTES));
+        let depth = depth_target(device, "supermotion-3d contact depth", side, side, 1, true);
+        let (across, along) = (map(), map());
+        let layer_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("supermotion-3d contact layer"),
+            layout: &renderer.shadow_frame_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: &layer_buffer,
+                    offset: 0,
+                    size: wgpu::BufferSize::new(SHADOW_LAYER_BYTES),
+                }),
+            }],
+        });
+        let blur_groups = [(0, 1, &depth), (1, 2, &across)].map(|(step, binding, source)| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("supermotion-3d contact blur"),
+                layout: &renderer.contact_layouts[step],
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: blur_buffers[step].as_entire_binding() },
+                    wgpu::BindGroupEntry { binding, resource: wgpu::BindingResource::TextureView(source) },
+                ],
+            })
+        });
+        let map_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("supermotion-3d contact map"),
+            layout: &renderer.transmission_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&along) },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&renderer.transmission_sampler),
+                },
+            ],
+        });
+        Self { side, layer_buffer, blur_buffers, depth, across, along, layer_group, blur_groups, map_group }
+    }
 }
 
 impl Lane {
@@ -4381,6 +4701,18 @@ impl Lane {
         })
     }
 
+    fn contact_slot(&mut self, renderer: &GpuRenderer, index: usize, side: u32) -> &ContactSlot {
+        if self.contact_slots.get(index).is_none_or(|slot| slot.side != side) {
+            let slot = ContactSlot::new(renderer, side);
+            if index < self.contact_slots.len() {
+                self.contact_slots[index] = slot;
+            } else {
+                self.contact_slots.push(slot);
+            }
+        }
+        &self.contact_slots[index]
+    }
+
     fn shadow_frame_group(&mut self, renderer: &GpuRenderer) -> wgpu::BindGroup {
         if let Some(group) = &self.shadow_frame_group {
             return group.clone();
@@ -4734,12 +5066,10 @@ impl Lane {
     fn ssao_blur_group(
         &mut self,
         renderer: &GpuRenderer,
-        target_key: (u32, u32, u32),
-        factor: u32,
+        key: (u32, u32, u32),
         depth_1x: &wgpu::TextureView,
         occ: &wgpu::TextureView,
     ) -> wgpu::BindGroup {
-        let key = (target_key.0, target_key.1, target_key.2, factor);
         if let Some(group) = self.ssao_blur_groups.get(&key) {
             return group.clone();
         }
@@ -5275,6 +5605,20 @@ fn record(
     offset: u32,
     bound_mesh: &mut Option<usize>,
 ) {
+    let instances = draw.instances();
+    record_instances(pass, draw, group, world_buffer, instance_buffer, offset, instances, bound_mesh);
+}
+
+fn record_instances(
+    pass: &mut wgpu::RenderPass<'_>,
+    draw: &PreparedDraw,
+    group: &wgpu::BindGroup,
+    world_buffer: Option<&wgpu::Buffer>,
+    instance_buffer: Option<&wgpu::Buffer>,
+    offset: u32,
+    instances: std::ops::Range<u32>,
+    bound_mesh: &mut Option<usize>,
+) {
     pass.set_bind_group(1, group, &[offset]);
     match &draw.mesh {
         DrawMesh::Static(geometry) => {
@@ -5291,7 +5635,7 @@ fn record(
                 None => pass.draw(draw.range.clone(), 0..1),
             }
         }
-        DrawMesh::Instanced { geometry, instances } => {
+        DrawMesh::Instanced { geometry, .. } => {
             if let Some(inst_buf) = instance_buffer {
                 let key = Arc::as_ptr(geometry) as usize;
                 if *bound_mesh != Some(key) {
@@ -5303,8 +5647,8 @@ fn record(
                 }
                 pass.set_vertex_buffer(1, inst_buf.slice(..));
                 match &geometry.indices {
-                    Some(_) => pass.draw_indexed(draw.range.clone(), 0, instances.clone()),
-                    None => pass.draw(draw.range.clone(), instances.clone()),
+                    Some(_) => pass.draw_indexed(draw.range.clone(), 0, instances),
+                    None => pass.draw(draw.range.clone(), instances),
                 }
             }
         }
@@ -5479,7 +5823,9 @@ fn instance_vertex_layout() -> wgpu::VertexBufferLayout<'static> {
 fn scene_has_normal_transparent(scene: &Scene) -> bool {
     scene.objects.iter().any(|object| match object {
         Object::Mesh { mesh, material, .. } => {
-            !mesh.indices.is_empty() && material.is_transparent() && material.blending != Blending::Additive
+            !mesh.indices.is_empty()
+                && mesh_uses_world_triangles(mesh, material)
+                && material.blending != Blending::Additive
         }
         Object::InstancedMesh { mesh, material, instances, .. } => {
             !mesh.indices.is_empty()
@@ -5492,22 +5838,42 @@ fn scene_has_normal_transparent(scene: &Scene) -> bool {
         Object::Line { color, .. } | Object::LineSegments { color, .. } => color.w < 1.0,
         Object::Points { positions, blending, .. } => !positions.is_empty() && *blending != Blending::Additive,
         Object::Sprite { blending, .. } => *blending != Blending::Additive,
-        Object::Reflector { .. } => false,
+        Object::Reflector { .. } | Object::ContactShadows { .. } => false,
     })
 }
 
-fn instanced_uses_world_transparent(
+fn mesh_uses_world_triangles(mesh: &Mesh, material: &Material) -> bool {
+    material.is_transparent()
+        || (material.shader.is_none()
+            && material.alpha_mode == AlphaMode::Auto
+            && mesh.colors.iter().any(|color| color.w < 1.0))
+}
+
+fn split_instances<'a>(
     mesh: &Mesh,
     material: &Material,
-    instances: &[Instance],
+    instances: &'a [Instance],
     has_normal_transparent: bool,
-) -> bool {
+) -> (Cow<'a, [Instance]>, Cow<'a, [Instance]>) {
+    let (all, none) = (Cow::Borrowed(instances), Cow::Borrowed(&[][..]));
     if material.blending == Blending::Additive {
-        return has_normal_transparent;
+        return if has_normal_transparent { (none, all) } else { (all, none) };
     }
-    material.is_transparent()
-        || (material.alpha_mode == AlphaMode::Auto
-            && (mesh.colors.iter().any(|c| c.w < 1.0) || instances.iter().any(|inst| inst.color.w < 1.0)))
+    if material.is_transparent() {
+        return (none, all);
+    }
+    if material.alpha_mode != AlphaMode::Auto {
+        return (all, none);
+    }
+    if mesh.colors.iter().any(|color| color.w < 1.0) {
+        return (none, all);
+    }
+    if instances.iter().all(|instance| instance.color.w >= 1.0) {
+        return (all, none);
+    }
+    let (solid, translucent): (Vec<Instance>, Vec<Instance>) =
+        instances.iter().cloned().partition(|instance| instance.color.w >= 1.0);
+    (Cow::Owned(solid), Cow::Owned(translucent))
 }
 
 fn push_instanced_draws(
@@ -5536,7 +5902,7 @@ fn push_instanced_draws(
             && shadows
             && let Some([min, max]) = geometry.local_bounds
         {
-            shadow_boxes.push(BoundBox { min, max, matrix: combined, caster: true });
+            shadow_boxes.push(caster_box(material, min, max, combined));
             *has_casters = true;
         }
         if combined.determinant() < 0.0 {
@@ -5562,8 +5928,7 @@ fn push_instanced_draws(
             instance_floats.extend_from_slice(&n.y_axis.to_array());
             instance_floats.extend_from_slice(&n.z_axis.to_array());
             instance_floats.extend_from_slice(&color.to_array());
-            if let Some([min, max]) = geometry.local_bounds {
-                let [bmin, bmax] = transform_aabb(min, max, model);
+            if let Some([bmin, bmax]) = cull_bounds(material, geometry.local_bounds, model) {
                 world_bounds = Some(match world_bounds {
                     Some([cur_min, cur_max]) => [cur_min.min(bmin), cur_max.max(bmax)],
                     None => [bmin, bmax],
@@ -5605,6 +5970,55 @@ fn transform_aabb(min: Vec3, max: Vec3, matrix: &Mat4) -> [Vec3; 2] {
     [world_center - world_half, world_center + world_half]
 }
 
+fn cull_bounds(material: &Material, local: Option<[Vec3; 2]>, matrix: &Mat4) -> Option<[Vec3; 2]> {
+    local.filter(|_| !material.displaces()).map(|[min, max]| transform_aabb(min, max, matrix))
+}
+
+fn displaced_reach(displaced: bool, min: Vec3, max: Vec3) -> Vec3 {
+    if displaced { Vec3::splat(0.5 * min.distance(max)) } else { Vec3::ZERO }
+}
+
+fn caster_box(material: &Material, min: Vec3, max: Vec3, matrix: Mat4) -> BoundBox {
+    let displaced = material.displaces();
+    let reach = displaced_reach(displaced, min, max);
+    BoundBox { min: min - reach, max: max + reach, matrix, caster: true, displaced }
+}
+
+fn contact_casters(
+    contact: &Contact,
+    draws: &[PreparedDraw],
+    draw_bytes: &[u8],
+    instance_floats: &[f32],
+    displaced: impl Fn(usize) -> bool,
+) -> Vec<(usize, std::ops::Range<u32>)> {
+    let mut casters: Vec<(usize, std::ops::Range<u32>)> = Vec::new();
+    for (index, draw) in draws.iter().enumerate().filter(|(_, draw)| draw.casts_shadow) {
+        let (DrawMesh::Static(geometry) | DrawMesh::Instanced { geometry, .. }) = &draw.mesh else {
+            continue;
+        };
+        let Some([min, max]) = geometry.local_bounds else {
+            continue;
+        };
+        let reach = displaced_reach(draw.custom.is_some_and(|(shader, _)| displaced(shader)), min, max);
+        for instance in draw.instances() {
+            let model = if let DrawMesh::Instanced { .. } = draw.mesh {
+                Mat4::from_cols_slice(&instance_floats[instance as usize * INSTANCE_FLOATS..][..16])
+            } else {
+                let at = draw.draw_offset as usize;
+                Mat4::from_cols_array(&bytemuck::pod_read_unaligned(&draw_bytes[at..at + size_of::<Mat4>()]))
+            };
+            if !contact.catches([min - reach, max + reach], &model) {
+                continue;
+            }
+            match casters.last_mut() {
+                Some((last, range)) if *last == index && range.end == instance => range.end += 1,
+                _ => casters.push((index, instance..instance + 1)),
+            }
+        }
+    }
+    casters
+}
+
 fn frustum_planes(vp: Mat4) -> [Vec4; 6] {
     let r0 = vp.row(0);
     let r1 = vp.row(1);
@@ -5634,10 +6048,6 @@ fn draw_dist_sq(local_bounds: Option<[Vec3; 2]>, matrix: &Mat4, eye: Vec3) -> f3
         None => matrix.w_axis.truncate(),
     };
     center.distance_squared(eye)
-}
-
-fn bloom_scale_used(bloom: Option<&PreparedBloom>) -> u32 {
-    bloom.map_or(0, |b| b.glow_scale)
 }
 
 fn vertex(position: Vec3, normal: Vec3, [uv, uv1]: [Vec2; 2], color: Vec4, bary: Vec3) -> [f32; VERTEX_FLOATS] {
@@ -5795,20 +6205,6 @@ fn pipeline_kind(
     }
 }
 
-fn local_bounds(mesh: &Mesh) -> Option<[Vec3; 2]> {
-    if mesh.indices.is_empty() {
-        return None;
-    }
-    let mut low = Vec3::splat(f32::MAX);
-    let mut high = Vec3::splat(f32::MIN);
-    for &index in &mesh.indices {
-        let point = mesh.positions[index as usize];
-        low = low.min(point);
-        high = high.max(point);
-    }
-    Some([low, high])
-}
-
 fn same_opt_tex(a: &Option<Arc<Texture>>, b: &Option<Arc<Texture>>) -> bool {
     match (a, b) {
         (None, None) => true,
@@ -5870,126 +6266,55 @@ fn check_mesh_object(matrix: &Mat4, material: &Material) -> Result<()> {
     Ok(())
 }
 
-fn intern_material(materials: &mut Vec<Material>, material: &Material) -> usize {
-    if let Some(index) = materials.iter().position(|existing| same_material(existing, material)) {
-        return index;
-    }
-    let index = materials.len();
-    materials.push(material.clone());
-    index
-}
-
-fn world_triangles(
-    mesh: &Mesh,
-    matrix: &Mat4,
-    material: &Material,
-    tint: Vec4,
-    eye: Vec3,
-    index: usize,
-    out: &mut Vec<WorldTriangle>,
-) {
-    let normal_matrix = Mat3::from_mat4(*matrix).inverse().transpose();
-    let mirrored = matrix.determinant() < 0.0;
-    let cull_back = !material.double_sided;
-    out.reserve(mesh.indices.len() / 3);
-    for face in mesh.indices.as_chunks::<3>().0 {
-        let order = if mirrored { [face[0], face[2], face[1]] } else { *face };
-        let world = order.map(|index| matrix.transform_point3(mesh.positions[index as usize]));
-        let cross = (world[1] - world[0]).cross(world[2] - world[0]);
-        if cull_back && cross.dot(eye - world[0]) < -1e-6 {
-            continue;
+impl WorldScene {
+    fn material(&mut self, material: &Material, matrix: Mat4) -> usize {
+        if let Some(index) = self.materials.iter().position(|(held, at)| *at == matrix && same_material(held, material))
+        {
+            return index;
         }
-        let flat = if material.flat_shading { cross.normalize_or(Vec3::Y) } else { Vec3::Y };
-        let centroid = (world[0] + world[1] + world[2]) * (1.0 / 3.0);
-        let corners = [0, 1, 2].map(|k| {
-            let source = order[k] as usize;
-            let normal =
-                if material.flat_shading { flat } else { (normal_matrix * mesh.normals[source]).normalize_or(Vec3::Y) };
-            vertex(
-                world[k],
-                normal,
-                [&mesh.uvs, &mesh.uvs1].map(|uvs| uvs.get(source).copied().unwrap_or(Vec2::ZERO)),
-                mesh.colors.get(source).copied().unwrap_or(Vec4::ONE) * tint,
-                CORNERS[k],
-            )
-        });
-        out.push(WorldTriangle { corners, key: centroid.distance_squared(eye), material: index });
+        self.materials.push((material.clone(), matrix));
+        self.materials.len() - 1
     }
-}
 
-fn line_triangles(points: &[Vec3], width: f32, matrix: &Mat4, eye: Vec3, index: usize, out: &mut Vec<WorldTriangle>) {
-    let world: Vec<Vec3> = points.iter().map(|point| matrix.transform_point3(*point)).collect();
-    if world.len() < 2 {
-        return;
-    }
-    let sides = polyline_sides(&world, eye, width * 0.5);
-    for (segment, pair) in world.windows(2).enumerate() {
-        let (start, end) = (pair[0], pair[1]);
-        let (start_side, end_side) = (sides[segment], sides[segment + 1]);
-        let quad = [
-            line_vertex(start - start_side, eye, Vec2::new(0.0, 0.0)),
-            line_vertex(start + start_side, eye, Vec2::new(0.0, 1.0)),
-            line_vertex(end + end_side, eye, Vec2::new(1.0, 1.0)),
-            line_vertex(end - end_side, eye, Vec2::new(1.0, 0.0)),
-        ];
-        for corners in [[quad[0], quad[1], quad[2]], [quad[0], quad[2], quad[3]]] {
-            let centroid = (corners[0].world + corners[1].world + corners[2].world) / 3.0;
-            out.push(WorldTriangle {
-                corners: [0, 1, 2].map(|k| {
-                    vertex(
-                        corners[k].world,
-                        corners[k].normal,
-                        [corners[k].uv, corners[k].uv1],
-                        corners[k].color,
-                        CORNERS[k],
-                    )
-                }),
-                key: centroid.distance_squared(eye),
-                material: index,
+    fn mesh(&mut self, mesh: &Mesh, matrix: &Mat4, material: &Material, tint: Vec4) {
+        let displaced = material.displaces();
+        let index = self.material(material, if displaced { *matrix } else { Mat4::IDENTITY });
+        let normal_matrix = Mat3::from_mat4(*matrix).inverse().transpose();
+        let mirrored = matrix.determinant() < 0.0;
+        // why: a triangle that faces away from the camera can face its mirror image.
+        let cull_back = !material.double_sided && !displaced && !self.reflected;
+        let sorted = material.is_transparent() || material.shader.is_some();
+        for face in mesh.indices.as_chunks::<3>().0 {
+            let order = if mirrored { [face[0], face[2], face[1]] } else { *face };
+            let world = order.map(|index| matrix.transform_point3(mesh.positions[index as usize]));
+            let cross = (world[1] - world[0]).cross(world[2] - world[0]);
+            if cull_back && cross.dot(self.eye - world[0]) < -1e-6 {
+                continue;
+            }
+            let local = face.map(|index| mesh.positions[index as usize]);
+            let flat = match (material.flat_shading, displaced) {
+                (false, _) => None,
+                (true, false) => Some(cross.normalize_or(Vec3::Y)),
+                (true, true) => Some(face_normal(local[0], local[1], local[2])),
+            };
+            let centroid = (world[0] + world[1] + world[2]) * (1.0 / 3.0);
+            let colors = order.map(|index| mesh.colors.get(index as usize).copied().unwrap_or(Vec4::ONE) * tint);
+            let corners = [0, 1, 2].map(|k| {
+                let source = order[k] as usize;
+                let (position, smooth) = if displaced {
+                    (mesh.positions[source], mesh.normals[source])
+                } else {
+                    (world[k], (normal_matrix * mesh.normals[source]).normalize_or(Vec3::Y))
+                };
+                let uv = [&mesh.uvs, &mesh.uvs1].map(|uvs| uvs.get(source).copied().unwrap_or(Vec2::ZERO));
+                vertex(position, flat.unwrap_or(smooth), uv, colors[k], CORNERS[k])
             });
-        }
-    }
-}
-
-fn line_segment_triangles(
-    segments: &[[Vec3; 2]],
-    width: f32,
-    matrix: &Mat4,
-    eye: Vec3,
-    index: usize,
-    out: &mut Vec<WorldTriangle>,
-) {
-    let half = width * 0.5;
-    for pair in segments {
-        let start = matrix.transform_point3(pair[0]);
-        let end = matrix.transform_point3(pair[1]);
-        let dir = end - start;
-        if dir.length_squared() <= 1e-12 {
-            continue;
-        }
-        let view = eye - (start + end) * 0.5;
-        let side = dir.cross(view).normalize_or(Vec3::Y) * half;
-        let quad = [
-            line_vertex(start - side, eye, Vec2::new(0.0, 0.0)),
-            line_vertex(start + side, eye, Vec2::new(0.0, 1.0)),
-            line_vertex(end + side, eye, Vec2::new(1.0, 1.0)),
-            line_vertex(end - side, eye, Vec2::new(1.0, 0.0)),
-        ];
-        for corners in [[quad[0], quad[1], quad[2]], [quad[0], quad[2], quad[3]]] {
-            let centroid = (corners[0].world + corners[1].world + corners[2].world) / 3.0;
-            out.push(WorldTriangle {
-                corners: [0, 1, 2].map(|k| {
-                    vertex(
-                        corners[k].world,
-                        corners[k].normal,
-                        [corners[k].uv, corners[k].uv1],
-                        corners[k].color,
-                        CORNERS[k],
-                    )
-                }),
-                key: centroid.distance_squared(eye),
-                material: index,
-            });
+            let out = if sorted || colors.iter().any(|color| color.w < 1.0) {
+                &mut self.transparent
+            } else {
+                &mut self.opaque
+            };
+            out.push(WorldTriangle { corners, key: centroid.distance_squared(self.eye), material: index });
         }
     }
 }
@@ -6069,6 +6394,9 @@ fn texel_bounds(
     softness: f32,
     shadow_radius: f32,
 ) -> [f32; 4] {
+    if casters.iter().any(|b| b.displaced) {
+        return [0.0, 0.0, size, size];
+    }
     let mut min_u = size;
     let mut min_v = size;
     let mut max_u = 0.0f32;
@@ -6312,12 +6640,6 @@ fn frame_uniform_with(
     reflect_clip: Vec4,
     shadows: Option<&ShadowSet>,
 ) -> Result<([u8; FRAME_BYTES], usize)> {
-    let direct = scene.lights.iter().filter(|light| light.kind != LightKind::Ambient).count();
-    if direct > MAX_LIGHTS {
-        return Err(Error::new(format!(
-            "Scene3D: the GPU renderer takes up to {MAX_LIGHTS} lights, the scene has {direct}"
-        )));
-    }
     let mut out = [0u8; FRAME_BYTES];
     let mut ambient = Vec3::ZERO;
     let mut count = 0u32;
@@ -6359,13 +6681,12 @@ fn frame_uniform_with(
                 lights.f32s(&slot);
             }
             LightKind::Spot { cone_degrees } => {
-                let cone = cone_degrees.to_radians();
-                let inner = if light.penumbra == 0.0 { cone * 0.8 } else { cone * (1.0 - light.penumbra) };
+                let (outer, inner) = light.cone_cosines(cone_degrees);
                 lights.f32s(&[1.0, 1.0, radius, range]);
                 lights.vec4(light.position.extend(1.0));
                 lights.vec4(radiance.extend(bias));
                 lights.vec4((light.target - light.position).normalize_or(Vec3::NEG_Y).extend(0.0));
-                lights.f32s(&[cone.cos(), inner.cos(), 0.0, 0.0]);
+                lights.f32s(&[outer, inner, 0.0, 0.0]);
                 lights.f32s(&slot);
             }
             LightKind::RectArea { .. } => {
@@ -6451,7 +6772,7 @@ fn frame_uniform_with(
     Ok((out, write_len))
 }
 
-fn ssao_uniform(ssao: Ssao, projection: Mat4, ortho: bool, size: (u32, u32), factor: u32) -> [u8; SSAO_BYTES] {
+fn ssao_uniform(ssao: Ssao, projection: Mat4, ortho: bool, size: (u32, u32)) -> [u8; SSAO_BYTES] {
     let mut out = [0u8; SSAO_BYTES];
     let mut bytes = SliceBytes::new(&mut out);
     let p00 = projection.col(0).x;
@@ -6461,7 +6782,7 @@ fn ssao_uniform(ssao: Ssao, projection: Mat4, ortho: bool, size: (u32, u32), fac
     bytes.f32s(&[p00, p11, p22, p32]);
     bytes.f32s(&[1.0 / p00, 1.0 / p11, 0.0, 0.0]);
     bytes.f32s(&[ssao.radius, ssao.intensity, ssao.bias, if ortho { 1.0 } else { 0.0 }]);
-    bytes.u32s(&[size.0, size.1, factor, 0]);
+    bytes.u32s(&[size.0, size.1, 0, 0]);
     out
 }
 
@@ -6487,7 +6808,8 @@ fn post_uniform(post: &PostFx, size: (u32, u32)) -> [u8; POST_BYTES] {
     } else {
         w.f32s(&[0.0; 8]);
     }
-    w.f32s(&[post.halation, post.halation_threshold, 0.0, 0.0]);
+    let (straight, diagonal) = halation_steps(size);
+    w.f32s(&[post.halation, post.halation_threshold, straight as f32, diagonal as f32]);
     out
 }
 
@@ -6757,7 +7079,7 @@ mod tests {
         let (left, right) = (planned(&by_index), planned(&by_corner));
         let [min, max] = super::local_bounds(&mesh).expect("box bounds");
         let streamed =
-            super::shadow_set(&scene, &[super::BoundBox { min, max, matrix: Mat4::IDENTITY, caster: true }], 256)
+            super::shadow_set(&scene, &[super::caster_box(&Material::default(), min, max, Mat4::IDENTITY)], 256)
                 .expect("a shadow set")
                 .expect("a layer")
                 .layers

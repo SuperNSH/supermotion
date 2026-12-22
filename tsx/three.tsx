@@ -3,6 +3,7 @@ import { cleanup, computed, context, effect, Image, signal, Text, untracked, Vie
 import { parseColor, type Rgba } from "./color-parse";
 import { isAudioPass, isLive, isPreview, rootFrame, send, withSubframe } from "./host";
 import { useKit } from "./kit";
+import { shownNumber } from "./math";
 
 export type Vec2 = [number, number];
 export type Vec3 = [number, number, number];
@@ -395,14 +396,14 @@ export type LineSegments3DProps = Reactive3D<
   Transform3D & { segments: [Vec3, Vec3][]; width?: number; color?: ColorInput3D }
 >;
 
-export type ContactShadows3DProps = {
+export type ContactShadows3DProps = Reactive3D<{
+  position?: Vec3;
   size?: number | Vec2;
-  position?: Vec3Input;
-  rotation?: Vec3Input;
-  opacity?: number;
-  color?: string;
+  height?: number;
   blur?: number;
-};
+  opacity?: number;
+  color?: ColorInput3D;
+}>;
 
 export type GridHelper3DProps = Reactive3D<
   Transform3D & { size?: number; divisions?: number; colorCenter?: ColorInput3D; colorGrid?: ColorInput3D; lineWidth?: number }
@@ -550,7 +551,7 @@ function current<T extends object>(props: Reactive3D<T>): T {
 }
 
 function finite(component: string, prop: string, value: number): number {
-  if (!Number.isFinite(value)) throw new Error(`${component}: ${prop} must be a finite number, got ${value}`);
+  if (!Number.isFinite(value)) throw new Error(`${component}: ${prop} must be a finite number, got ${shownNumber(value)}`);
   return value;
 }
 
@@ -2375,33 +2376,22 @@ export function LineSegments3D(props: LineSegments3DProps): null {
   ]);
 }
 
-export function ContactShadows3D(props: ContactShadows3DProps): JSX.Element {
+export function ContactShadows3D(props: ContactShadows3DProps): null {
   const component = "ContactShadows3D";
-  requireParent(component, Scene3DContext());
-  const rawSize = props.size ?? 4;
-  const [width, depth]: Vec2 =
-    typeof rawSize === "number"
-      ? [positive(component, "size", rawSize), positive(component, "size", rawSize)]
-      : [positive(component, "size", vec2(component, "size", rawSize)[0]), positive(component, "size", vec2(component, "size", rawSize)[1])];
-  const opacity = props.opacity === undefined ? 0.4 : unit(component, "opacity", props.opacity);
-  const color = props.color ?? "#000000";
-  const [r, g, b] = parseColor(color, component);
-  const blur = props.blur === undefined ? 0.6 : unit(component, "blur", props.blur);
-  const innerStop = Math.round((1 - blur) * 55);
-  const hex = `rgb(${r},${g},${b})`;
-  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256"><defs><radialGradient id="s" cx="50%" cy="50%" r="50%"><stop offset="0%" stop-color="${hex}" stop-opacity="${opacity}"/><stop offset="${innerStop}%" stop-color="${hex}" stop-opacity="${opacity}"/><stop offset="100%" stop-color="${hex}" stop-opacity="0"/></radialGradient></defs><rect width="256" height="256" fill="url(#s)"/></svg>`;
-  const map = svgTexture(svg, 256, 256, { wrap: "clamp", filter: "linear" });
-  return (
-    <Mesh
-      geometry="plane"
-      args={[width, depth]}
-      position={props.position ?? [0, 0.002, 0]}
-      rotation={props.rotation ?? [-90, 0, 0]}
-      castShadow={false}
-      receiveShadow={false}
-      material={{ unlit: true, alphaMode: "blend", opacity: 1, map }}
-    />
-  );
+  const values = current(props);
+  const shadow: Part = () => {
+    const size = values.size ?? 4;
+    const [width, depth] = (typeof size === "number" ? [size, size] : vec2(component, "size", size)).map((side) =>
+      positive(component, "size", side),
+    );
+    const height = positive(component, "height", values.height ?? 2);
+    const blur = finite(component, "blur", values.blur ?? 0.4);
+    if (blur < 0) throw new Error(`${component}: blur must be 0 or more, got ${blur}`);
+    const opacity = unit(component, "opacity", values.opacity ?? 0.4);
+    const color = colorInputJson(component, values.color ?? [0, 0, 0]).slice(0, 3);
+    return `"kind":"contactShadows","component":"${component}","width":${width},"depth":${depth},"height":${height},"blur":${blur},"opacity":${opacity},"color":${JSON.stringify(color)}`;
+  };
+  return addObject(component, () => localMatrix(component, { position: values.position ?? [0, 0.002, 0] }), [shadow]);
 }
 
 function gridLines(size: number, divisions: number, axes: boolean): [Vec3, Vec3][] {

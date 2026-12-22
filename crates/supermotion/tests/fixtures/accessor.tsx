@@ -8,10 +8,12 @@ import {
   interpolatePaths,
   interpolateStyle,
   keyframes,
+  orbit,
   shake,
   smoothedBands,
   smoothedVolume,
   spring,
+  turntable,
   useAudioData,
   useBeats,
   useCurrentFrame,
@@ -39,6 +41,8 @@ function Scene() {
     smoothedVolume: () => smoothedVolume(audio(), frame, { fps: 30 }),
     beatAt: () => beats.beatAt(frame),
     pulse: () => beats.pulse(frame),
+    orbit: () => orbit(frame, { radius: 4, height: 1, speed: 0.1 }),
+    turntable: () => turntable(frame, 60),
   };
   const answers = Object.entries(helpers).map(([name, run]) => {
     try {

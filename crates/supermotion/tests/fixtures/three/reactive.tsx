@@ -58,7 +58,7 @@ const TILE_HEIGHT = 36;
 const FORMS = ["inline", "function", "spread", "conditional"] as const;
 
 type Form = (typeof FORMS)[number];
-type Place = "object" | "group" | "light" | "scene" | "blurred" | "mirror";
+type Place = "object" | "group" | "light" | "scene" | "blurred" | "beside";
 type Change = {
   at: (t: number) => unknown;
   base?: Record<string, unknown>;
@@ -218,8 +218,13 @@ const SUBJECTS: Subject[] = [
     width: ramp(0.05, 0.3),
     color,
   }),
-  subject<ContactShadows3DProps, "position">("ContactShadows3D", "object", ContactShadows3D, { position: [0, -0.7, 0] }, {
+  subject<ContactShadows3DProps>("ContactShadows3D", "beside", ContactShadows3D, { position: [0, -0.7, 0], opacity: 1 }, {
     position: { at: (t) => [t, -0.7, 0] },
+    size: ramp(0.6, 3),
+    height: ramp(0.4, 3),
+    blur: ramp(0, 1),
+    opacity: ramp(0.2, 1),
+    color,
   }),
   subject<GridHelper3DProps>("GridHelper3D", "object", GridHelper3D, { size: 2, divisions: 4, lineWidth: 0.06 }, {
     ...place,
@@ -259,7 +264,7 @@ const SUBJECTS: Subject[] = [
     depthTest: { ...step(true, false), base: { position: [0, -1.2, 0] } },
     map,
   }),
-  subject<Reflector3DProps>("Reflector3D", "mirror", Reflector3D, { width: 3, depth: 3, position: [0, -0.6, 0], reflectivity: 0.9 }, {
+  subject<Reflector3DProps>("Reflector3D", "beside", Reflector3D, { width: 3, depth: 3, position: [0, -0.6, 0], reflectivity: 0.9 }, {
     position: { at: (t) => [0, -0.6 + t * 0.4, 0] },
     rotation: { at: (t) => [t * 20, 0, 0] },
     scale,
@@ -364,7 +369,7 @@ function Stage(props: { place: Place; children?: JSX.Element }) {
       <Light type="ambient" intensity={lit ? 0.1 : 0.5} />
       {lit ? null : <Light type="directional" position={[2, 4, 3]} intensity={2} shadowMapSize={128} />}
       <Mesh geometry="box" args={[6, 0.1, 6]} position={[0, -0.9, 0]} material={{ color: "#e2e8f0" }} />
-      {lit || props.place === "mirror" ? <Mesh geometry="box" args={[0.8, 0.8, 0.8]} position={[0, 0, 0]} material={BLUE} /> : null}
+      {lit || props.place === "beside" ? <Mesh geometry="box" args={[0.8, 0.8, 0.8]} position={[0, 0, 0]} material={BLUE} /> : null}
       {props.children}
     </Scene3D>
   );

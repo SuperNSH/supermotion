@@ -1,4 +1,5 @@
 mod cache;
+mod contact;
 mod env_map;
 mod error;
 mod extrude;
