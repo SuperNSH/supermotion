@@ -37,8 +37,8 @@ sRGB. A property's range is the range of its field. At most 512 keyframes per pr
 | `scaleX`, `scaleY` | visual | multiply `scale`; -100..100, not 0. Negative flips. Default 1. |
 | `filters` | visual | `{ brightness, contrast, saturate: 0..4 (1), hue: -360..360 (0), grayscale, sepia, invert: 0..1 (0) }`, applied in that order. |
 | `mask` | visual | `{ shape: "rect" \| "ellipse", x, y, width, height: fractions of the box (-4..4, size above 0), radius: px, feather: 0..400 px, invert }`. |
-| `text.stroke`, `text.strokeWidth` | text, badge, caption | outline drawn under the fill; width 0..100. |
-| `text.verticalAlign` | text, caption | `top` (default), `middle`, `bottom` in the box. |
+| `textStroke`, `textStrokeWidth` | text, badge, caption | outline drawn under the fill; width 0..100. |
+| `verticalAlign` | text, caption | `top`, `middle` or `bottom` in the box. |
 | `textAnimation` | text | `{ in?: A, out?: A }`, A = `{ kind: "typewriter" \| "fade" \| "rise" \| "drop" \| "pop" \| "blur", unit: "character" \| "word" \| "line", duration: 1..240, stagger: 0..60, easing }`. |
 
 New kinds:
@@ -55,6 +55,44 @@ Media fields on `video` and `audio`: `trim` (seconds into the source, default 0)
 `loop` (default false), `volume` (0..4, default 1), `muted`, `fadeIn`, `fadeOut` (frames, default 0), `pan` (-1..1).
 Source paths follow the rules of image layers: project-relative, no `..`, no links out of the project.
 Video: `mp4 mov m4v webm mkv`. Audio: `wav mp3 m4a aac flac ogg opus`. Images gain nothing.
+
+## Details both sides follow
+
+Shape: the fields are flat keys of the layer, as in format 1. The text outline is `textStroke` and `textStrokeWidth` on
+text, badge and caption layers (a badge's `stroke` stays its box). Keyframes on `strokeWidth` and `stroke` move the box
+border where there is a box, else the outline. `colorKeyframes.fill` replaces a gradient with the solid colour. A format 2
+field on a kind that does not take it is refused; format 1 fields stay ignored on the wrong kind.
+
+Vertical align: format 1 centres a text in its box, so an absent `verticalAlign` is `middle` on a text layer and `top` on a
+caption. The default of the kind is not written.
+
+Defaults of the new kinds: video 640x360, fit `fill`, radius 0; group 320x240; caption 960x160, 48 px, weight 700, centred,
+`#ffffff`, `activeColor` `#ffd54a`, `captionStyle` `plain`. Names: Video, Audio, Group, Caption.
+
+Easing at p: `hold` is 0 below 1 and 1 at 1. `bounceOut` is the usual 7.5625 / 2.75 curve. `elasticOut` is 0 at 0, 1 at 1,
+else `2^(-10p) * sin((10p - 0.75) * 2pi/3) + 1`. Colours: channels times alpha, mixed and divided in f64, rounded half up to
+8 bits; the eased p is not clamped, the channels are.
+
+Transform: rotate(rotation) then scale(scale*scaleX, scale*scaleY) about the box centre. Slides use the composition's size,
+inside a group too. Inside a layer the order is filters, blur, mask, transition clip, opacity and blend. Mask blur sigma is
+feather / 2. `textStrokeWidth` is what shows outside the letters (the line is twice as wide), with round joins.
+
+Text animation: characters are graphemes without white space (Arabic and Indic text goes by word), words are runs without
+white space, lines are the laid out lines; n units, unit i. In: `q = clamp((local - i*stagger) / duration)`. Out:
+`q = clamp((local - (layerDuration - duration - (n-1-i)*stagger)) / duration)` and `p = 1 - ease(q)`. typewriter: shown from
+local >= i*stagger, on the way out hidden from its start. fade: opacity p. rise and drop: opacity p, offset
++/-(1-p)*0.5*fontSize. pop: the scalePop curve about the unit's centre, opacity 2.5p. blur: sigma (1-p)*fontSize/4, opacity
+1.5p. Opacity is clamped; in and out multiply. The easing defaults to `easeOut`.
+
+Captions: a cue shows for from <= local < to. `words` must be found in `text` in order, sorted and inside the cue. Without
+`words` the cue is split at white space and its time shared by each word's character count. karaoke: a word is `activeColor`
+from its start on. word: only while spoken. pop: as word, and scaled by 1 + 0.15*sin(pi*q) about its centre.
+
+Sound: gain = volume(local) * fadeIn (0.5-0.5cos(pi*local/fadeIn) while local < fadeIn) * fadeOut (the same with
+r = duration-1-local while r < fadeOut), cut to every parent group's window. A hidden layer or group is silent. Video time is
+trim + local*rate/fps; with `loop` it wraps over trim..end; past the end the last frame holds.
+
+`tests/fixtures/studio/eval-format2.json` holds layers, frames and the numbers both sides must give.
 
 ## Composition fields
 
