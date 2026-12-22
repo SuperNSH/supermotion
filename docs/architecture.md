@@ -234,6 +234,13 @@ one scaled, clipped frame. Overlay layers are a signal the window owns (`createS
 frames; they are not written back to the entry. `<Sequence>` adds its span to `previewSequences` (`tsx/host.ts`) while
 the app is the preview, which the dock shows as a row per sequence; a render never registers one.
 
+The window's tokens, icons and controls are in `tsx/native-studio-kit.tsx`, which exports one file per job
+(`native-studio-theme.ts`, `-icons`, `-number`, `-keys`, `-buttons`, `-fields`, `-color`, `-curve`, `-panels`,
+`-commands`). They style `nsh/base` and take values or accessors, so a change redraws only what reads it.
+[docs/plans/native-studio-ui.md](plans/native-studio-ui.md) is the reference. `tsx/native-studio-ui.tsx` holds the older
+controls, whose colours come from the same tokens. A file that preview needs is listed in `PREVIEW_FILES`
+(`crates/supermotion/src/preview.rs`).
+
 A render still builds its own scratch app. Its bundle carries no player code and no `nsh/base`: the player is reached
 only through the `supermotion/player` alias, which a render points at a copy it writes and imports only on use. `host.ts`
 and `index.tsx` gained the registry and the preview branch, which a render never runs.
