@@ -1258,6 +1258,22 @@ fn skill_out_writes_the_guide_and_refuses_to_overwrite_without_force() {
     let written = run(Command::new(binary()).arg("skill").arg("-o").arg(&path));
     assert!(written.status.success(), "{}", String::from_utf8_lossy(&written.stderr));
     assert_eq!(std::fs::read(&path).unwrap(), printed);
+    let sources = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../skills/supermotion/reference");
+    let pages = dir.path().join("skills/supermotion/reference");
+    let count = std::fs::read_dir(&sources).unwrap().map(Result::unwrap).fold(0, |count, page| {
+        let written = std::fs::read(pages.join(page.file_name())).expect("the page is written");
+        assert_eq!(written, std::fs::read(page.path()).unwrap(), "{:?}", page.file_name());
+        count + 1
+    });
+    assert_eq!(std::fs::read_dir(&pages).unwrap().count(), count);
+
+    std::fs::remove_file(&path).unwrap();
+    std::fs::write(pages.join("design.md"), "edited by hand").unwrap();
+    let refused = run(Command::new(binary()).arg("skill").arg("-o").arg(&path));
+    assert_eq!(refused.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("design.md"));
+    assert!(!path.exists(), "a refusal writes nothing");
+    assert_eq!(std::fs::read_to_string(pages.join("design.md")).unwrap(), "edited by hand");
 
     std::fs::write(&path, "edited by hand").unwrap();
     let refused = run(Command::new(binary()).arg("skill").arg("-o").arg(&path));

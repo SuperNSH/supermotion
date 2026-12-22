@@ -891,10 +891,10 @@ struct SkillArgs {
     /// A reference page to print instead of the guide: animation, text, effects, charts, …
     #[arg(conflicts_with_all = ["output", "force"])]
     area: Option<String>,
-    /// Write the guide to this file instead of printing it.
+    /// Write the guide to this file, and its pages to reference/ beside it, instead of printing it.
     #[arg(short = 'o', long = "out")]
     output: Option<PathBuf>,
-    /// Replace the file if it exists (with --out).
+    /// Replace the guide and its pages if they exist (with --out).
     #[arg(long, requires = "output")]
     force: bool,
 }
@@ -2763,8 +2763,9 @@ fn preview_output() -> PathBuf {
 fn run_skill(args: SkillArgs) -> Result<(), Error> {
     match args.output {
         Some(path) => {
-            skill::write(&path, args.force)?;
-            out!("wrote {}", path.display());
+            for written in skill::write(&path, args.force)? {
+                out!("wrote {}", written.display());
+            }
         }
         None => {
             let page = args.area.as_deref().map_or(Ok(skill::GUIDE), skill::reference)?;
