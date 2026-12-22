@@ -4,13 +4,20 @@ use std::path::Path;
 use std::sync::Arc;
 
 use base64::Engine as _;
-use glam::{Mat4, Vec3};
+use glam::Vec3;
 use serde_json::{Value, json};
 use supermotion_3d::{
-    Assets, ClipSelector, Environment, Image, Light, LightKind, ModelAsset, ModelPart, Object, Result, Scene, Texture,
+    Assets, Environment, Image, Light, LightKind, ModelAsset, ModelPart, Object, Result, Scene, Selector, Texture,
     ToneMapping, gltf_external_files, load_gltf, load_gltf_asset, load_gltf_asset_with, load_gltf_from_path,
     parse_scene, render, resolve_gltf_file,
 };
+
+#[path = "gltf/formats.rs"]
+mod formats;
+#[path = "gltf/materials.rs"]
+mod materials;
+#[path = "gltf/meshes.rs"]
+mod meshes;
 
 const SIZE: u32 = 64;
 const QUAD: [[f32; 3]; 4] = [[-0.5, 0.5, 0.0], [0.5, 0.5, 0.0], [0.5, -0.5, 0.0], [-0.5, -0.5, 0.0]];
@@ -74,7 +81,9 @@ impl Glb {
         document["asset"] = json!({"version": "2.0"});
         document["accessors"] = json!(self.accessors);
         document["bufferViews"] = json!(self.views);
-        document["buffers"] = json!([{"byteLength": self.bytes.len()}]);
+        let mut buffers = vec![json!({"byteLength": self.bytes.len()})];
+        buffers.extend(document["buffers"].as_array().into_iter().flatten().cloned());
+        document["buffers"] = json!(buffers);
         let mut text = document.to_string().into_bytes();
         text.resize(text.len().next_multiple_of(4), b' ');
         let mut bytes = self.bytes.clone();
@@ -104,7 +113,6 @@ fn data_uri(bytes: &[u8]) -> String {
     format!("data:application/octet-stream;base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes))
 }
 
-/// One quad with a mirrored second UV set, its material and one nearest-filtered, clamped texture.
 fn quad_model(material: Value, image: &[u8]) -> Vec<u8> {
     let mut glb = Glb::default();
     let quad = glb.quad(0);
@@ -160,7 +168,6 @@ fn device() -> Option<(wgpu::Device, wgpu::Queue)> {
     Some(pollster::block_on(adapter.request_device(&descriptor)).expect("the adapter opens a device"))
 }
 
-/// The CPU picture, checked against one and four threads, and the GPU picture where there is an adapter.
 fn pictures(scene: &Scene) -> Result<Vec<(&'static str, Image)>> {
     let cpu = render(scene, SIZE, SIZE, 1)?;
     assert_eq!(cpu.rgba, render(scene, SIZE, SIZE, 4)?.rgba, "one and four threads paint the same bytes");
@@ -206,7 +213,7 @@ fn a_cubic_spline_rotation_reaches_its_keys_and_stays_a_unit_turn_between_them()
     let (start, end) = ([0.0, 0.0, 0.0, 1.0], [0.0, 0.0, HALF, HALF]);
     let linear = turning_model("LINEAR", &[start, end])?;
     let spline = turning_model("CUBICSPLINE", &[still, start, still, still, end, still])?;
-    let pose = |asset: &ModelAsset, time| asset.evaluate(Some(ClipSelector::Index(0)), time, false);
+    let pose = |asset: &ModelAsset, time| asset.evaluate(Some(Selector::Index(0)), time, false);
     for time in [0.0, 1.0] {
         assert_eq!(
             render(&flat(pose(&spline, time)?), SIZE, SIZE, 1)?.rgba,
@@ -225,7 +232,6 @@ fn a_cubic_spline_rotation_reaches_its_keys_and_stays_a_unit_turn_between_them()
     Ok(())
 }
 
-/// A quad whose own node is far off screen, skinned to a joint that stands at the origin.
 fn skinned_model(broken_clip: bool) -> Vec<u8> {
     let mut glb = Glb::default();
     let mut quad = glb.quad(0);
@@ -279,15 +285,8 @@ impl Assets for Models {
         self.0.evaluate(None, 0.0, false).map(Arc::new)
     }
 
-    fn animated_model(
-        &mut self,
-        _src: &str,
-        clip: Option<ClipSelector<'_>>,
-        time: f32,
-        looping: bool,
-        nodes: &[(String, Mat4)],
-    ) -> Result<Vec<ModelPart>> {
-        self.0.pose(clip, time, looping, nodes)
+    fn model_asset(&mut self, _src: &str) -> Result<Option<Arc<ModelAsset>>> {
+        Ok(Some(self.0.clone()))
     }
 
     fn texture(&mut self, src: &str) -> Result<Arc<Texture>> {
@@ -314,7 +313,7 @@ fn a_still_skinned_model_and_its_edges_stand_where_the_skeleton_puts_them() -> R
 fn a_broken_clip_fails_when_it_plays_and_leaves_the_still_model_usable() -> Result<()> {
     let asset = load_gltf_asset(&skinned_model(true))?;
     assert_eq!(asset.evaluate(None, 0.0, false)?.len(), 1);
-    let message = error_of(asset.evaluate(Some(ClipSelector::Index(0)), 0.0, false));
+    let message = error_of(asset.evaluate(Some(Selector::Index(0)), 0.0, false));
     assert!(message.contains("keyframe times out of order"), "{message}");
     Ok(())
 }
@@ -336,6 +335,14 @@ fn every_documented_extension_loads_when_a_file_requires_it_and_others_fail_by_n
         ("KHR_mesh_quantization", false, Value::Null),
         ("KHR_texture_transform", true, json!({"scale": [2.0, 2.0]})),
         ("EXT_texture_webp", true, Value::Null),
+        ("EXT_meshopt_compression", false, Value::Null),
+        ("KHR_draco_mesh_compression", false, Value::Null),
+        ("KHR_lights_punctual", false, Value::Null),
+        ("KHR_materials_dispersion", false, json!({"dispersion": 0.3})),
+        ("KHR_materials_specular", false, json!({"specularFactor": 0.5})),
+        ("KHR_materials_variants", false, Value::Null),
+        ("KHR_meshopt_compression", false, Value::Null),
+        ("KHR_texture_basisu", true, Value::Null),
     ] {
         assert!(documented.contains(extension), "three.md names {extension}");
         let mut material = json!({"pbrMetallicRoughness": {"baseColorTexture": {"index": 0}}});
@@ -362,13 +369,13 @@ fn every_documented_extension_loads_when_a_file_requires_it_and_others_fail_by_n
     let mut glb = Glb::default();
     let quad = glb.quad(0);
     let message = error_of(load_gltf(&glb.finish(json!({
-        "extensionsUsed": ["KHR_draco_mesh_compression", "KHR_materials_unlit", "EXT_meshopt_compression"],
-        "extensionsRequired": ["KHR_draco_mesh_compression", "KHR_materials_unlit", "EXT_meshopt_compression"],
+        "extensionsUsed": ["EXT_mesh_gpu_instancing", "KHR_materials_unlit", "MSFT_lod"],
+        "extensionsRequired": ["EXT_mesh_gpu_instancing", "KHR_materials_unlit", "MSFT_lod"],
         "nodes": [{"mesh": 0}],
         "meshes": [{"primitives": [quad]}],
         "materials": [{}]
     }))));
-    assert!(message.ends_with("not supported: KHR_draco_mesh_compression, EXT_meshopt_compression"), "{message}");
+    assert!(message.ends_with("not supported: EXT_mesh_gpu_instancing, MSFT_lod"), "{message}");
     Ok(())
 }
 
@@ -456,7 +463,7 @@ fn integer_rotation_keys_are_read_as_a_turn() -> Result<()> {
             "channels": [{"sampler": 0, "target": {"node": 0, "path": "rotation"}}]
         }]
     })))?;
-    let half = asset.evaluate(Some(ClipSelector::Index(0)), 0.5, false)?[0].matrix.transform_vector3(Vec3::X);
+    let half = asset.evaluate(Some(Selector::Index(0)), 0.5, false)?[0].matrix.transform_vector3(Vec3::X);
     assert!((half - Vec3::Y).length() < 1e-5, "half of a 180 degree turn: {half}");
     Ok(())
 }
@@ -589,14 +596,14 @@ fn fields_that_are_not_drawn_are_listed_once_per_material() -> Result<()> {
             "occlusionTexture": {"index": 0, "texCoord": 2},
             "extensions": {
                 "KHR_materials_clearcoat": {"clearcoatFactor": 1.0, "clearcoatTexture": {"index": 0}},
-                "KHR_materials_specular": {"specularFactor": 0.5}
+                "KHR_materials_diffuse_transmission": {"diffuseTransmissionFactor": 0.5}
             }
         }),
         &white,
     );
     assert_eq!(
         load_gltf_asset(&bytes)?.warnings(),
-        ["material \"Coat\" ignores clearcoatTexture (KHR_materials_clearcoat), KHR_materials_specular, \
+        ["material \"Coat\" ignores KHR_materials_diffuse_transmission, \
           occlusionTexture (its texCoord 2 is a third UV set)"]
     );
     let plain = quad_model(json!({"extensions": {"KHR_materials_clearcoat": {"clearcoatFactor": 1.0}}}), &white);
@@ -604,7 +611,6 @@ fn fields_that_are_not_drawn_are_listed_once_per_material() -> Result<()> {
     Ok(())
 }
 
-/// A "Laptop" node with a "Lid" child; each holds the "Panel" mesh, whose two parts use "Case" and a textured "Screen".
 fn laptop() -> Vec<u8> {
     let mut glb = Glb::default();
     let (case, screen) = (glb.quad(0), glb.quad(1));

@@ -558,8 +558,6 @@ fn directional_spot_and_point_lights_each_cast_shadows_with_cpu_gpu_parity_and_d
     assert_ne!(one.lines().next(), one.lines().last(), "the turning camera changes the picture");
 }
 
-/// `animated.tsx` and its `slider.gltf`, copied side by side so the fixture's relative `src` resolves inside the
-/// temporary app; the render resolves asset paths from the nearest `nsh.json` directory, the repository here.
 fn animated_fixture() -> (tempfile::TempDir, PathBuf) {
     let dir = tempfile::tempdir().expect("a temp dir");
     for name in ["animated.tsx", "slider.gltf"] {
@@ -2282,8 +2280,6 @@ fn pcss_and_cube_lut_asset_render_with_parity_determinism_and_validation() {
     }
 }
 
-/// `overrides.tsx` beside `model/quad.gltf`, a double-sided quad seen from behind whose buffer and white and blue
-/// texture are separate files.
 fn overrides_app() -> (tempfile::TempDir, PathBuf) {
     let dir = tempfile::tempdir().expect("a temp dir");
     let app = dir.path().join("app");
@@ -2312,7 +2308,7 @@ fn overrides_app() -> (tempfile::TempDir, PathBuf) {
                 "name": "Screen",
                 "doubleSided": true,
                 "pbrMetallicRoughness": {"metallicFactor": 0, "baseColorTexture": {"index": 0}},
-                "extensions": {"KHR_materials_clearcoat": {"clearcoatTexture": {"index": 0}}}
+                "extensions": {"KHR_materials_diffuse_transmission": {}}
             }],
             "samplers": [{"magFilter": 9728}],
             "images": [{"uri": image}],
@@ -2383,9 +2379,106 @@ fn a_model_field_that_is_not_drawn_prints_one_warning() {
         .expect("the command runs");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{stderr}");
-    let warning =
-        "warning: 3D model model/quad.gltf: material \"Screen\" ignores clearcoatTexture (KHR_materials_clearcoat)";
+    let warning = "warning: 3D model model/quad.gltf: material \"Screen\" ignores KHR_materials_diffuse_transmission";
     assert_eq!(stderr.matches(warning).count(), 1, "{stderr}");
+}
+
+fn models_app() -> (tempfile::TempDir, PathBuf) {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let app = dir.path().join("app");
+    std::fs::create_dir_all(&app).expect("a folder");
+    let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/three/models.tsx");
+    std::fs::copy(fixture, app.join("models.tsx")).expect("the fixture");
+    let corners: [f32; 12] = [-0.5, 0.5, 0., 0.5, 0.5, 0., 0.5, -0.5, 0., -0.5, -0.5, 0.];
+    let times: [f32; 2] = [0., 2.];
+    let (left, up): ([f32; 6], [f32; 6]) = ([-1., 0., 0., -1., 0., 0.], [0., 1., 0., 0., 1., 0.]);
+    let floats = corners.iter().chain(&times).chain(&left).chain(&up);
+    let mut buffer: Vec<u8> = floats.flat_map(|value| value.to_le_bytes()).collect();
+    buffer.extend([0, 2, 1, 0, 3, 2]);
+    let moves = |name: &str, output: usize| {
+        json!({
+            "name": name,
+            "samplers": [{"input": 2, "output": output}],
+            "channels": [{"sampler": 0, "target": {"node": 0, "path": "translation"}}]
+        })
+    };
+    let paint = |name: &str, color: [f32; 4]| json!({"name": name, "pbrMetallicRoughness": {"metallicFactor": 0, "baseColorFactor": color}});
+    let view = |offset: usize, length: usize| json!({"buffer": 0, "byteOffset": offset, "byteLength": length});
+    let document = json!({
+        "asset": {"version": "2.0"},
+        "extensionsUsed": ["KHR_materials_variants", "KHR_lights_punctual"],
+        "extensions": {
+            "KHR_materials_variants": {"variants": [{"name": "Red"}, {"name": "Lime"}]},
+            "KHR_lights_punctual": {"lights": [{"name": "Key", "type": "directional", "intensity": 3.2}]}
+        },
+        "nodes": [
+            {"name": "Tile", "mesh": 0},
+            {"name": "Shot", "camera": 0, "translation": [0, 0, 4]},
+            {"name": "Key", "extensions": {"KHR_lights_punctual": {"light": 0}}}
+        ],
+        "cameras": [{"type": "orthographic", "orthographic": {"xmag": 2, "ymag": 1.5, "znear": 0.1, "zfar": 10}}],
+        "meshes": [{"primitives": [{
+            "attributes": {"POSITION": 0}, "indices": 1, "material": 0,
+            "extensions": {"KHR_materials_variants": {"mappings": [{"material": 1, "variants": [1]}]}}
+        }]}],
+        "materials": [paint("Red paint", [1., 0., 0., 1.]), paint("Lime paint", [0., 1., 0., 1.])],
+        "animations": [moves("Left", 3), moves("Up", 4)],
+        "buffers": [{"byteLength": buffer.len(), "uri": "tile.bin"}],
+        "bufferViews": [view(0, 48), view(48, 8), view(56, 24), view(80, 24), view(104, 6)],
+        "accessors": [
+            {"bufferView": 0, "componentType": 5126, "count": 4, "type": "VEC3", "min": [-0.5, -0.5, 0], "max": [0.5, 0.5, 0]},
+            {"bufferView": 4, "componentType": 5121, "count": 6, "type": "SCALAR"},
+            {"bufferView": 1, "componentType": 5126, "count": 2, "type": "SCALAR", "min": [0], "max": [2]},
+            {"bufferView": 2, "componentType": 5126, "count": 2, "type": "VEC3"},
+            {"bufferView": 3, "componentType": 5126, "count": 2, "type": "VEC3"}
+        ]
+    });
+    std::fs::write(app.join("tile.bin"), &buffer).expect("the buffer");
+    std::fs::write(app.join("tile.gltf"), document.to_string()).expect("the model");
+    let obj = "mtllib tile.mtl\nv -0.5 0.5 0\nv 0.5 0.5 0\nv 0.5 -0.5 0\nv -0.5 -0.5 0\nusemtl Sky\nf 1 4 3 2\n";
+    std::fs::write(app.join("tile.obj"), obj).expect("the model");
+    std::fs::write(app.join("tile.mtl"), "newmtl Sky\nKd 0 0 1\n").expect("its materials");
+    (dir, app)
+}
+
+#[test]
+fn a_model_brings_its_camera_lights_variants_and_crossfaded_clips_to_a_composition() {
+    let (_dir, app) = models_app();
+    let still = |props: serde_json::Value, renderer: Renderer| {
+        let out = app.join("still.png");
+        let mut job = StillJob::new(app.join("models.tsx"), &out);
+        job.props = Some(props);
+        job.renderer = renderer;
+        render_still(&job).map(|_| decode_still(&out))
+    };
+    let (home, left, up, half) = ((80, 60), (40, 60), (80, 20), (60, 40));
+    for renderer in [Renderer::Cpu, Renderer::Gpu] {
+        for (props, (x, y), channel) in [
+            (json!({}), left, 0),
+            (json!({"fade": 1}), up, 0),
+            (json!({"fade": 0.5}), half, 0),
+            (json!({"variant": "Lime"}), left, 1),
+            (json!({"src": "tile.obj"}), home, 2),
+        ] {
+            let (width, pixels) = still(props.clone(), renderer).expect("renders");
+            let found = pixel_at(width, &pixels, x, y);
+            let others = (0..3).filter(|&other| other != channel).all(|other| found[other] < 60);
+            assert!(found[channel] > 200 && others, "{renderer:?} {props} at {x},{y}: {found:?}");
+            let far = pixel_at(width, &pixels, 150, 60);
+            assert_eq!(&far[..3], [0; 3], "{renderer:?} {props}: nothing at the right");
+        }
+        let (width, pixels) = still(json!({"list": true}), renderer).expect("renders");
+        let bar = (0..width).filter(|&x| pixel_at(width, &pixels, x, 115)[0] > 200).count();
+        assert_eq!(bar, 40, "{renderer:?}: a bar as long as 10 px per second and clip");
+    }
+    for (props, reason) in [
+        (json!({"variant": "Blue"}), "variants are Red, Lime"),
+        (json!({"fade": -1}), "weight must be 0 or above"),
+        (json!({"list": true, "info": "gone.glb"}), "useModelInfo"),
+    ] {
+        let message = still(props, Renderer::Cpu).expect_err("fails").to_string();
+        assert!(message.contains(reason), "{message}");
+    }
 }
 
 #[test]

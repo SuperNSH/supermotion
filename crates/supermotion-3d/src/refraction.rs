@@ -4,6 +4,8 @@ use crate::raster::wrap_linear;
 use crate::scene::{Material, TextureWrap};
 
 const ATTENUATION_FLOOR: f32 = 1e-4;
+// why: KHR_materials_dispersion stores 20 over the Abbe number, and half the ior spread is (ior - 1) / (2 * Abbe)
+const DISPERSION_SPREAD: f32 = 0.025;
 
 pub(crate) struct Mip {
     pub(crate) width: u32,
@@ -51,10 +53,17 @@ impl Refraction {
         normal: Vec3,
         eye: Vec3,
         roughness: f32,
+        thickness: f32,
     ) -> Vec4 {
-        let uv = self.lookup(position, normal, eye, material.ior, material.thickness);
-        let behind = self.sample(uv, roughness * self.max_level());
-        behind * attenuation(material).extend(1.0)
+        let through =
+            |ior: f32| self.sample(self.lookup(position, normal, eye, ior, thickness), roughness * self.max_level());
+        let behind = if material.dispersion > 0.0 {
+            let [red, green, blue] = dispersed_iors(material).map(through);
+            Vec4::new(red.x, green.y, blue.z, (red.w + green.w + blue.w) / 3.0)
+        } else {
+            through(material.ior)
+        };
+        behind * attenuation(material, thickness).extend(1.0)
     }
 
     pub(crate) fn lookup(&self, position: Vec3, normal: Vec3, eye: Vec3, ior: f32, thickness: f32) -> Vec2 {
@@ -92,8 +101,13 @@ pub(crate) fn attenuation_ratio(distance: f32) -> f32 {
     if distance.is_infinite() { 0.0 } else { 1.0 / distance }
 }
 
-pub(crate) fn attenuation(material: &Material) -> Vec3 {
-    let scale = material.thickness * attenuation_ratio(material.attenuation_distance);
+fn dispersed_iors(material: &Material) -> [f32; 3] {
+    let half_spread = (material.ior - 1.0) * DISPERSION_SPREAD * material.dispersion;
+    [material.ior - half_spread, material.ior, material.ior + half_spread]
+}
+
+pub(crate) fn attenuation(material: &Material, thickness: f32) -> Vec3 {
+    let scale = thickness * attenuation_ratio(material.attenuation_distance);
     (material.attenuation_color.max(Vec3::splat(ATTENUATION_FLOOR)).ln() * scale).exp()
 }
 
@@ -211,17 +225,20 @@ mod tests {
     fn attenuation_follows_beer_lambert_and_ignores_an_infinite_distance() {
         let mut material =
             Material { attenuation_color: Vec3::new(0.25, 0.5, 1.0), thickness: 2.0, ..Material::default() };
-        assert_eq!(attenuation(&material), Vec3::ONE, "no attenuation distance means clear glass");
+        assert_eq!(attenuation(&material, material.thickness), Vec3::ONE, "no attenuation distance means clear glass");
         material.attenuation_distance = 4.0;
         assert!(
-            (attenuation(&material) - Vec3::new(0.5, 0.5f32.sqrt(), 1.0)).length() < 1e-6,
+            (attenuation(&material, material.thickness) - Vec3::new(0.5, 0.5f32.sqrt(), 1.0)).length() < 1e-6,
             "c^(thickness/distance)"
         );
         material.thickness = 0.0;
-        assert_eq!(attenuation(&material), Vec3::ONE, "no volume to go through");
+        assert_eq!(attenuation(&material, material.thickness), Vec3::ONE, "no volume to go through");
         material.attenuation_color = Vec3::ZERO;
         material.thickness = 1.0;
-        assert!(attenuation(&material).min_element() >= ATTENUATION_FLOOR, "a zero colour never goes black");
+        assert!(
+            attenuation(&material, material.thickness).min_element() >= ATTENUATION_FLOOR,
+            "a zero colour never goes black"
+        );
     }
 
     #[test]

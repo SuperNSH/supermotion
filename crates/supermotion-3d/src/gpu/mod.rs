@@ -13,6 +13,7 @@ use crate::contact::{self, Contact, local_bounds};
 use crate::env_map::EnvMap;
 use crate::error::{Error, Result};
 use crate::lut::Lut3D;
+use crate::raster::{WVertex, ordered_bits};
 use crate::refraction::{Refraction, attenuation_ratio};
 use crate::render::{
     BLOOM_TAPS, Image, MAX_SIDE, bloom_weights, camera_basis, camera_up, check_material, face_normal, halation_steps,
@@ -26,6 +27,7 @@ use crate::scene::{
 };
 use crate::shade::project;
 use crate::shadow::{self, DepthBias, MAX_LAYERS};
+use crate::surface_maps::SurfaceMap;
 
 const LIGHT_BYTES: usize = 96;
 const SHADOW_LAYER_BYTES: u64 = 64;
@@ -39,7 +41,8 @@ const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const OUTPUT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 const VERTEX_FLOATS: usize = 17;
 const INSTANCE_FLOATS: usize = 29;
-const DRAW_BYTES: u64 = 416;
+const DRAW_BYTES: u64 = 448;
+const SURFACE_MAP_BYTES: usize = 48;
 const SHADER_PARAMS_BYTES: u64 = 16 + 16 * MAX_SHADER_UNIFORMS as u64;
 const MAX_CUSTOM_PIPELINES: usize = 64;
 const BLOOM_BYTES: usize = 16 * 3 + 16 * 8;
@@ -57,7 +60,9 @@ const CONTACT: wgpu::TextureFormat = wgpu::TextureFormat::R16Float;
 const CONTACT_BLUR_BYTES: u64 = 16;
 
 type SamplerKey = (TextureWrap, TextureWrap, TextureFilter);
-type DrawGroupKey = ([usize; 5], [SamplerKey; 5]);
+type DrawGroupKey = ([usize; 5], [SamplerKey; 5], u64);
+type SurfaceTextures = [Option<Arc<Texture>>; SurfaceMap::COUNT];
+type SurfaceKey = [usize; SurfaceMap::COUNT];
 type DrawGroupEntry = ([Option<Weak<Texture>>; 5], wgpu::BindGroup, u64);
 type BloomGroupKey = (u32, u32, u32, u32, u32, bool);
 type AccumBloomGroupKey = ((u32, u32), (u32, u32));
@@ -190,6 +195,7 @@ pub struct GpuRenderer {
     transmission_sampler: wgpu::Sampler,
     white: wgpu::TextureView,
     flat_normal: wgpu::TextureView,
+    no_surface: GpuSurface,
     unshadowed: wgpu::TextureView,
     no_glow: wgpu::TextureView,
     no_lut: wgpu::TextureView,
@@ -272,11 +278,15 @@ enum CustomPass {
     Shadow { clipped: bool },
 }
 
+type HeldTextures = [Option<Weak<Texture>>; SurfaceMap::COUNT];
+
 #[derive(Default)]
 struct Cache {
     meshes: FxHashMap<(usize, Shape), (Weak<Mesh>, Arc<Geometry>)>,
     bounds: FxHashMap<usize, (Weak<Mesh>, Option<[Vec3; 2]>)>,
     textures: FxHashMap<usize, (Weak<Texture>, wgpu::TextureView)>,
+    surfaces: FxHashMap<SurfaceKey, (HeldTextures, GpuSurface)>,
+    surfaces_made: u64,
     env_maps: FxHashMap<usize, (Weak<EnvMap>, GpuEnv)>,
     luts: FxHashMap<[u8; 32], (Weak<Lut3D>, wgpu::TextureView)>,
     samplers: FxHashMap<SamplerKey, wgpu::Sampler>,
@@ -289,8 +299,16 @@ struct Cache {
     prune_meshes_at: usize,
     prune_bounds_at: usize,
     prune_textures_at: usize,
+    prune_surfaces_at: usize,
     prune_env_maps_at: usize,
     prune_luts_at: usize,
+}
+
+#[derive(Clone)]
+struct GpuSurface {
+    id: u64,
+    textures: wgpu::TextureView,
+    placements: wgpu::Buffer,
 }
 
 #[derive(Clone)]
@@ -321,6 +339,7 @@ struct Lane {
     draw_group_clock: u64,
     frame_draw_groups: Vec<Option<wgpu::BindGroup>>,
     world_buffer: Option<(wgpu::Buffer, u64)>,
+    world_indices: Option<(wgpu::Buffer, u64)>,
     instance_buffer: Option<(wgpu::Buffer, u64)>,
     bloom_buffers: Option<[wgpu::Buffer; 3]>,
     down_bright_buffer: Option<wgpu::Buffer>,
@@ -428,15 +447,17 @@ enum DrawMesh {
     World,
 }
 
+#[derive(Clone)]
 struct DrawMaps {
     textures: [Option<(Arc<Texture>, wgpu::TextureView)>; 5],
     sampler_keys: [SamplerKey; 5],
     samplers: [wgpu::Sampler; 5],
+    surface: Option<GpuSurface>,
 }
 
 impl DrawMaps {
     fn has_any(&self) -> bool {
-        self.textures.iter().any(Option::is_some)
+        self.surface.is_some() || self.textures.iter().any(Option::is_some)
     }
 }
 
@@ -472,6 +493,7 @@ struct PreparedFrame {
     view_projection: Mat4,
     draws: Vec<PreparedDraw>,
     world_floats: Vec<f32>,
+    world_indices: Vec<u32>,
     instance_floats: Vec<f32>,
     draw_bytes: Vec<u8>,
     shader_bytes: Vec<u8>,
@@ -529,12 +551,18 @@ struct ShadowLayer {
 }
 
 struct WorldTriangle {
-    corners: [[f32; VERTEX_FLOATS]; 3],
+    corners: [u32; 3],
     key: f32,
     material: usize,
 }
 
+struct WorldBuffers {
+    vertices: wgpu::Buffer,
+    indices: wgpu::Buffer,
+}
+
 struct WorldScene {
+    floats: Vec<f32>,
     opaque: Vec<WorldTriangle>,
     transparent: Vec<WorldTriangle>,
     materials: Vec<(Material, Mat4)>,
@@ -608,6 +636,16 @@ impl GpuRenderer {
                 entry(8, fragment, filtering_sampler),
                 entry(9, fragment, filtered),
                 entry(10, fragment, filtering_sampler),
+                entry(
+                    11,
+                    fragment,
+                    wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
+                        multisampled: false,
+                    },
+                ),
+                entry(12, fragment, uniform(false)),
             ],
         });
         let tone_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -1272,6 +1310,7 @@ impl GpuRenderer {
             transmission_sampler,
             white: white.create_view(&Default::default()),
             flat_normal: flat_normal.create_view(&Default::default()),
+            no_surface: upload_surface(device, queue, &Default::default(), 0),
             unshadowed: shadow_array(device, "supermotion-3d unshadowed", 1, 1).1,
             no_glow: no_glow.create_view(&Default::default()),
             no_lut,
@@ -1630,6 +1669,7 @@ impl GpuRenderer {
         let shader_alignment =
             SHADER_PARAMS_BYTES.next_multiple_of(u64::from(self.device.limits().min_uniform_buffer_offset_alignment));
         let mut world = WorldScene {
+            floats: Vec::new(),
             opaque: Vec::new(),
             transparent: Vec::new(),
             materials: Vec::new(),
@@ -2181,10 +2221,10 @@ impl GpuRenderer {
                 Object::Line { color, .. } | Object::LineSegments { color, .. } => {
                     let material = line_material(*color);
                     let index = world.material(&material, Mat4::IDENTITY);
-                    let out = if material.is_transparent() { &mut world.transparent } else { &mut world.opaque };
+                    let transparent = material.is_transparent();
                     line_quads(object, camera.position, |corners| {
                         let centroid = (corners[0].world + corners[1].world + corners[2].world) / 3.0;
-                        push_world_tri(out, index, corners, centroid.distance_squared(camera.position));
+                        world.triangle(corners, index, centroid.distance_squared(camera.position), transparent);
                     });
                 }
                 Object::Points {
@@ -2212,7 +2252,7 @@ impl GpuRenderer {
                         *size,
                         *size_attenuation,
                         matrix,
-                        |corners, sort_key| push_world_tri(&mut world.transparent, index, corners, sort_key),
+                        |corners, sort_key| world.triangle(corners, index, sort_key, true),
                     );
                 }
                 Object::Sprite {
@@ -2238,41 +2278,24 @@ impl GpuRenderer {
                         *rotation,
                         *size_attenuation,
                         matrix,
-                        |corners, sort_key| push_world_tri(&mut world.transparent, index, corners, sort_key),
+                        |corners, sort_key| world.triangle(corners, index, sort_key, true),
                     );
                 }
                 _ => {}
             }
         }
-        let mut world_floats: Vec<f32> =
-            Vec::with_capacity((world.opaque.len() + world.transparent.len()) * 3 * VERTEX_FLOATS);
+        let mut world_indices: Vec<u32> = Vec::with_capacity((world.opaque.len() + world.transparent.len()) * 3);
         let mut world_runs: Vec<(usize, std::ops::Range<u32>, bool)> = Vec::new();
-        for triangle in &world.opaque {
-            let start = (world_floats.len() / VERTEX_FLOATS) as u32;
-            triangle.corners.iter().for_each(|corner| world_floats.extend_from_slice(corner));
+        let opaque = world.opaque.iter().map(|triangle| (triangle, false));
+        let transparent = world.back_to_front().into_iter().map(|index| (&world.transparent[index], true));
+        for (triangle, transparent) in opaque.chain(transparent) {
+            let start = world_indices.len() as u32;
+            world_indices.extend(triangle.corners);
             match world_runs.last_mut() {
-                Some((material, range, false)) if *material == triangle.material && range.end == start => {
+                Some((material, range, held)) if (*material, *held) == (triangle.material, transparent) => {
                     range.end = start + 3;
                 }
-                _ => world_runs.push((triangle.material, start..start + 3, false)),
-            }
-        }
-        if !world.transparent.is_empty() {
-            let mut order: Vec<(f32, u32)> =
-                world.transparent.iter().enumerate().map(|(i, tri)| (tri.key, i as u32)).collect();
-            let refractive =
-                |index: u32| world.materials[world.transparent[index as usize].material].0.transmission > 0.0;
-            order.sort_by(|a, b| refractive(b.1).cmp(&refractive(a.1)).then_with(|| b.0.total_cmp(&a.0)));
-            for (_, idx) in order {
-                let triangle = &world.transparent[idx as usize];
-                let start = (world_floats.len() / VERTEX_FLOATS) as u32;
-                triangle.corners.iter().for_each(|corner| world_floats.extend_from_slice(corner));
-                match world_runs.last_mut() {
-                    Some((material, range, true)) if *material == triangle.material && range.end == start => {
-                        range.end = start + 3;
-                    }
-                    _ => world_runs.push((triangle.material, start..start + 3, true)),
-                }
+                _ => world_runs.push((triangle.material, start..start + 3, transparent)),
             }
         }
         if !world_runs.is_empty() {
@@ -2409,11 +2432,9 @@ impl GpuRenderer {
             if normal.dot(camera.position - origin) <= 0.0 {
                 continue;
             }
-            let start = (world_floats.len() / VERTEX_FLOATS) as u32;
-            for tri in reflector_quad(rw, rd, &matrix, normal) {
-                for v in tri {
-                    world_floats.extend_from_slice(&vertex(v.world, v.normal, [v.uv, v.uv1], v.color, Vec3::ZERO));
-                }
+            let start = world_indices.len() as u32;
+            for corners in reflector_quad(rw, rd, &matrix, normal) {
+                world_indices.extend(push_corners(&mut world.floats, corners));
             }
             let mat = Material {
                 color: color.extend(1.0),
@@ -2499,11 +2520,7 @@ impl GpuRenderer {
                 let mip_levels = if roughness > 0.0 { Refraction::mip_count((width, height)) } else { 1 };
                 let draw_offset = draw_bytes.len() as u32;
                 push_draw(&mut draw_bytes, &mat, &Mat4::IDENTITY, false, alignment);
-                let maps = DrawMaps {
-                    textures: empty_maps.textures.clone(),
-                    sampler_keys: empty_maps.sampler_keys,
-                    samplers: empty_maps.samplers.clone(),
-                };
+                let maps = empty_maps.clone();
                 reflectors.push(PreparedReflector {
                     draw: PreparedDraw {
                         mesh: DrawMesh::World,
@@ -2534,15 +2551,9 @@ impl GpuRenderer {
         let contacts = contacts
             .into_iter()
             .map(|contact| {
-                let start = (world_floats.len() / VERTEX_FLOATS) as u32;
-                for corner in contact.quad().as_flattened() {
-                    world_floats.extend_from_slice(&vertex(
-                        corner.world,
-                        corner.normal,
-                        [corner.uv, corner.uv1],
-                        corner.color,
-                        Vec3::ZERO,
-                    ));
+                let start = world_indices.len() as u32;
+                for corners in contact.quad() {
+                    world_indices.extend(push_corners(&mut world.floats, corners));
                 }
                 let material = Material { color: contact.color.extend(contact.opacity), ..Material::default() };
                 let draw_offset = draw_bytes.len() as u32;
@@ -2589,7 +2600,8 @@ impl GpuRenderer {
         Ok(PreparedFrame {
             view_projection,
             draws,
-            world_floats,
+            world_floats: world.floats,
+            world_indices,
             instance_floats,
             draw_bytes,
             shader_bytes,
@@ -2807,9 +2819,12 @@ impl GpuRenderer {
         });
         let world_buffer = (!prepared.world_floats.is_empty()).then(|| {
             let bytes = bytemuck::cast_slice(&prepared.world_floats);
-            let buffer = lane.world_buffer(&self.device, bytes.len() as u64).clone();
-            self.queue.write_buffer(&buffer, 0, bytes);
-            buffer
+            let vertices = lane.world_buffer(&self.device, bytes.len() as u64).clone();
+            self.queue.write_buffer(&vertices, 0, bytes);
+            let bytes = bytemuck::cast_slice(&prepared.world_indices);
+            let indices = lane.world_indices(&self.device, bytes.len() as u64).clone();
+            self.queue.write_buffer(&indices, 0, bytes);
+            WorldBuffers { vertices, indices }
         });
         let instance_buffer = (!prepared.instance_floats.is_empty()).then(|| {
             let bytes = bytemuck::cast_slice(&prepared.instance_floats);
@@ -3469,7 +3484,7 @@ impl GpuRenderer {
         casters: impl Iterator<Item = (&'a PreparedDraw, std::ops::Range<u32>)>,
         default_group: &wgpu::BindGroup,
         shader_group: Option<&wgpu::BindGroup>,
-        (world_buffer, instance_buffer): (Option<&wgpu::Buffer>, Option<&wgpu::Buffer>),
+        (world_buffer, instance_buffer): (Option<&WorldBuffers>, Option<&wgpu::Buffer>),
     ) {
         let mut bound_mesh: Option<usize> = None;
         let mut active: Option<(bool, bool, Option<usize>)> = None;
@@ -4830,6 +4845,7 @@ impl Lane {
             textures: [None, None, None, None, None],
             sampler_keys: [sampler_key; 5],
             samplers: [sampler.clone(), sampler.clone(), sampler.clone(), sampler.clone(), sampler.clone()],
+            surface: None,
         };
         let group = self.draw_group(renderer, &maps);
         self.default_draw_group = Some(group.clone());
@@ -4839,7 +4855,8 @@ impl Lane {
     fn draw_group(&mut self, renderer: &GpuRenderer, maps: &DrawMaps) -> wgpu::BindGroup {
         let tex_keys: [usize; 5] =
             std::array::from_fn(|i| maps.textures[i].as_ref().map_or(0, |(a, _)| Arc::as_ptr(a) as usize));
-        let key = (tex_keys, maps.sampler_keys);
+        let surface = maps.surface.as_ref().unwrap_or(&renderer.no_surface);
+        let key = (tex_keys, maps.sampler_keys, surface.id);
         if let Some((held, group, last_used)) = self.draw_groups.get_mut(&key) {
             let valid = held.iter().zip(&maps.textures).all(|(h, t)| match (h, t) {
                 (None, None) => true,
@@ -4882,6 +4899,8 @@ impl Lane {
                 wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::Sampler(&maps.samplers[3]) },
                 wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(views[4]) },
                 wgpu::BindGroupEntry { binding: 10, resource: wgpu::BindingResource::Sampler(&maps.samplers[4]) },
+                wgpu::BindGroupEntry { binding: 11, resource: wgpu::BindingResource::TextureView(&surface.textures) },
+                wgpu::BindGroupEntry { binding: 12, resource: surface.placements.as_entire_binding() },
             ],
         });
         if self.draw_groups.len() >= 128 && !self.draw_groups.contains_key(&key) {
@@ -4926,6 +4945,20 @@ impl Lane {
             self.world_buffer = Some((buffer, cap));
         }
         &self.world_buffer.as_ref().expect("world buffer created").0
+    }
+
+    fn world_indices(&mut self, device: &wgpu::Device, needed: u64) -> &wgpu::Buffer {
+        if self.world_indices.as_ref().is_none_or(|(_, cap)| *cap < needed) {
+            let cap = needed.max(4096).next_power_of_two();
+            let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("supermotion-3d world indices"),
+                size: cap,
+                usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.world_indices = Some((buffer, cap));
+        }
+        &self.world_indices.as_ref().expect("world indices created").0
     }
 
     fn bloom_buffers(&mut self, device: &wgpu::Device) -> &[wgpu::Buffer; 3] {
@@ -5212,6 +5245,10 @@ impl Cache {
             self.textures.retain(|_, (texture, _)| texture.strong_count() > 0);
             self.prune_textures_at = (self.textures.len() * 2).max(FIRST_PRUNE);
         }
+        if self.surfaces.len() >= self.prune_surfaces_at.max(FIRST_PRUNE) {
+            self.surfaces.retain(|_, (held, _)| held.iter().flatten().all(|texture| texture.strong_count() > 0));
+            self.prune_surfaces_at = (self.surfaces.len() * 2).max(FIRST_PRUNE);
+        }
         if self.env_maps.len() >= self.prune_env_maps_at.max(FIRST_PRUNE) {
             self.env_maps.retain(|_, (map, _)| map.strong_count() > 0);
             self.prune_env_maps_at = (self.env_maps.len() * 2).max(FIRST_PRUNE);
@@ -5345,7 +5382,31 @@ impl Cache {
             samplers_vec.push(self.samplers.get(&key)?.clone());
         }
         let samplers: [wgpu::Sampler; 5] = samplers_vec.try_into().ok()?;
-        Some(DrawMaps { textures, sampler_keys, samplers })
+        let surface = match &material.surface_maps {
+            Some(maps) => Some(self.get_surface(maps.slots())?),
+            None => None,
+        };
+        Some(DrawMaps { textures, sampler_keys, samplers, surface })
+    }
+
+    fn get_surface(&self, textures: &SurfaceTextures) -> Option<GpuSurface> {
+        let (held, surface) = self.surfaces.get(&surface_key(textures))?;
+        let alive = held.iter().zip(textures).all(|(held, texture)| match (held, texture) {
+            (Some(held), Some(texture)) => held.upgrade().is_some_and(|held| Arc::ptr_eq(&held, texture)),
+            _ => held.is_none() && texture.is_none(),
+        });
+        alive.then(|| surface.clone())
+    }
+
+    fn surface(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, textures: &SurfaceTextures) -> GpuSurface {
+        if let Some(existing) = self.get_surface(textures) {
+            return existing;
+        }
+        self.surfaces_made += 1;
+        let surface = upload_surface(device, queue, textures, self.surfaces_made);
+        let held = std::array::from_fn(|index| textures[index].as_ref().map(Arc::downgrade));
+        self.surfaces.insert(surface_key(textures), (held, surface.clone()));
+        surface
     }
 
     fn draw_maps(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, material: &Material) -> DrawMaps {
@@ -5369,7 +5430,8 @@ impl Cache {
             samplers_vec.push(self.sampler_by_key(device, key));
         }
         let samplers: [wgpu::Sampler; 5] = samplers_vec.try_into().expect("5 samplers");
-        DrawMaps { textures, sampler_keys, samplers }
+        let surface = material.surface_maps.as_ref().map(|maps| self.surface(device, queue, maps.slots()));
+        DrawMaps { textures, sampler_keys, samplers, surface }
     }
 
     fn pipeline(&mut self, renderer: &GpuRenderer, samples: u32, kind: PipelineKind) -> wgpu::RenderPipeline {
@@ -5465,12 +5527,89 @@ fn build_snapshot_cache(renderer: &GpuRenderer, size: (u32, u32), levels: u32) -
     TransmissionCache { size, levels: views, group, mip_groups }
 }
 
-fn upload_texture(device: &wgpu::Device, queue: &wgpu::Queue, texture: &Texture) -> wgpu::TextureView {
-    let encoded: Vec<u8>;
-    let bytes: &[u8] = match &texture.raw_rgba8 {
-        Some(raw) => raw.as_slice(),
+fn surface_key(textures: &SurfaceTextures) -> SurfaceKey {
+    std::array::from_fn(|index| textures[index].as_ref().map_or(0, |texture| Arc::as_ptr(texture) as usize))
+}
+
+fn upload_surface(device: &wgpu::Device, queue: &wgpu::Queue, textures: &SurfaceTextures, id: u64) -> GpuSurface {
+    let mut layers: Vec<(&Texture, Cow<'_, [u8]>)> = Vec::new();
+    let mut placements = [0u8; SURFACE_MAP_BYTES * SurfaceMap::COUNT];
+    for (texture, bytes) in textures.iter().zip(placements.as_chunks_mut::<SURFACE_MAP_BYTES>().0) {
+        let Some(texture) = texture.as_deref() else { continue };
+        let pixels = encoded_rgba8(texture);
+        let same = |(layer, held): &(&Texture, Cow<'_, [u8]>)| {
+            (layer.width, layer.height) == (texture.width, texture.height) && *held == pixels
+        };
+        let layer = layers.iter().position(same).unwrap_or_else(|| {
+            layers.push((texture, pixels));
+            layers.len() - 1
+        });
+        let wrap = |wrap: TextureWrap| match wrap {
+            TextureWrap::Repeat => 0,
+            TextureWrap::ClampToEdge => 1,
+            TextureWrap::MirroredRepeat => 2,
+        };
+        let bits = 1
+            | u32::from(texture.filter == TextureFilter::Nearest) << 1
+            | u32::from(texture.uv_set != 0) << 2
+            | u32::from(!texture.linear) << 3
+            | wrap(texture.wrap_u) << 4
+            | wrap(texture.wrap_v) << 6;
+        let (sin, cos) = texture.rotation.sin_cos();
+        let mut out = SliceBytes::new(bytes);
+        out.u32s(&[layer as u32, texture.width, texture.height, bits]);
+        out.f32s(&[texture.repeat.x, texture.repeat.y, texture.offset.x, texture.offset.y]);
+        out.f32s(&[cos, sin, 0.0, 0.0]);
+    }
+    let side = |pick: fn(&Texture) -> u32| layers.iter().map(|(texture, _)| pick(texture)).max().unwrap_or(1);
+    let array = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("supermotion-3d surface maps"),
+        size: wgpu::Extent3d {
+            width: side(|texture| texture.width),
+            height: side(|texture| texture.height),
+            depth_or_array_layers: layers.len().max(1) as u32,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    for (layer, (texture, pixels)) in layers.iter().enumerate() {
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &array,
+                mip_level: 0,
+                origin: wgpu::Origin3d { x: 0, y: 0, z: layer as u32 },
+                aspect: wgpu::TextureAspect::All,
+            },
+            pixels,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(texture.width * 4),
+                rows_per_image: Some(texture.height),
+            },
+            extent(texture.width, texture.height),
+        );
+    }
+    let placements = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("supermotion-3d surface map placements"),
+        contents: &placements,
+        usage: wgpu::BufferUsages::UNIFORM,
+    });
+    let textures = array.create_view(&wgpu::TextureViewDescriptor {
+        dimension: Some(wgpu::TextureViewDimension::D2Array),
+        ..Default::default()
+    });
+    GpuSurface { id, textures, placements }
+}
+
+fn encoded_rgba8(texture: &Texture) -> Cow<'_, [u8]> {
+    match &texture.raw_rgba8 {
+        Some(raw) => Cow::Borrowed(raw.as_slice()),
         None => {
-            encoded = texture
+            let encoded: Vec<u8> = texture
                 .texels
                 .iter()
                 .flat_map(|texel| {
@@ -5485,9 +5624,13 @@ fn upload_texture(device: &wgpu::Device, queue: &wgpu::Queue, texture: &Texture)
                     [encode(texel.x), encode(texel.y), encode(texel.z), (texel.w.clamp(0.0, 1.0) * 255.0).round() as u8]
                 })
                 .collect();
-            &encoded
+            Cow::Owned(encoded)
         }
-    };
+    }
+}
+
+fn upload_texture(device: &wgpu::Device, queue: &wgpu::Queue, texture: &Texture) -> wgpu::TextureView {
+    let bytes = encoded_rgba8(texture);
     let format = if texture.linear { wgpu::TextureFormat::Rgba8Unorm } else { wgpu::TextureFormat::Rgba8UnormSrgb };
     let uploaded = device.create_texture_with_data(
         queue,
@@ -5502,7 +5645,7 @@ fn upload_texture(device: &wgpu::Device, queue: &wgpu::Queue, texture: &Texture)
             view_formats: &[],
         },
         wgpu::util::TextureDataOrder::LayerMajor,
-        bytes,
+        &bytes,
     );
     uploaded.create_view(&Default::default())
 }
@@ -5600,7 +5743,7 @@ fn record(
     pass: &mut wgpu::RenderPass<'_>,
     draw: &PreparedDraw,
     group: &wgpu::BindGroup,
-    world_buffer: Option<&wgpu::Buffer>,
+    world_buffer: Option<&WorldBuffers>,
     instance_buffer: Option<&wgpu::Buffer>,
     offset: u32,
     bound_mesh: &mut Option<usize>,
@@ -5613,7 +5756,7 @@ fn record_instances(
     pass: &mut wgpu::RenderPass<'_>,
     draw: &PreparedDraw,
     group: &wgpu::BindGroup,
-    world_buffer: Option<&wgpu::Buffer>,
+    world_buffer: Option<&WorldBuffers>,
     instance_buffer: Option<&wgpu::Buffer>,
     offset: u32,
     instances: std::ops::Range<u32>,
@@ -5653,12 +5796,13 @@ fn record_instances(
             }
         }
         DrawMesh::World => {
-            if let Some(vertices) = world_buffer {
+            if let Some(WorldBuffers { vertices, indices }) = world_buffer {
                 if *bound_mesh != Some(0) {
                     pass.set_vertex_buffer(0, vertices.slice(..));
+                    pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint32);
                     *bound_mesh = Some(0);
                 }
-                pass.draw(draw.range.clone(), 0..1);
+                pass.draw_indexed(draw.range.clone(), 0, 0..1);
             }
         }
     }
@@ -5938,12 +6082,7 @@ fn push_instanced_draws(
         let end = (instance_floats.len() / INSTANCE_FLOATS) as u32;
         let draw_offset = draw_bytes.len() as u32;
         push_draw(draw_bytes, material, &Mat4::IDENTITY, mirrored, alignment);
-        let draw_maps = maps_opt.take().unwrap_or_else(|| {
-            let prev = draws.last().expect("previous batch").maps.samplers.clone();
-            let prev_keys = draws.last().expect("previous batch").maps.sampler_keys;
-            let prev_tex = draws.last().expect("previous batch").maps.textures.clone();
-            DrawMaps { textures: prev_tex, sampler_keys: prev_keys, samplers: prev }
-        });
+        let draw_maps = maps_opt.take().unwrap_or_else(|| draws.last().expect("previous batch").maps.clone());
         draws.push(PreparedDraw {
             mesh: DrawMesh::Instanced { geometry: geometry.clone(), instances: start..end },
             range: 0..count,
@@ -6104,16 +6243,6 @@ fn upload_mesh(device: &wgpu::Device, mesh: &Mesh, shape: Shape) -> Geometry {
     Geometry { vertices, indices, count, local_bounds: local_bounds(mesh), has_vertex_alpha, has_vertex_color }
 }
 
-fn push_world_tri(out: &mut Vec<WorldTriangle>, material: usize, corners: [crate::raster::WVertex; 3], key: f32) {
-    out.push(WorldTriangle {
-        corners: [0, 1, 2].map(|k| {
-            vertex(corners[k].world, corners[k].normal, [corners[k].uv, corners[k].uv1], corners[k].color, CORNERS[k])
-        }),
-        key,
-        material,
-    });
-}
-
 fn pipeline_kind(
     material: &Material,
     mirrored: bool,
@@ -6176,6 +6305,8 @@ fn pipeline_kind(
     }
     let plain = material.texture.is_none() && !has_vertex_color;
     let no_coat = material.clearcoat <= 0.0
+        && material.specular == 1.0
+        && material.specular_color == Vec3::ONE
         && material.sheen <= 0.0
         && material.toon_steps == 0
         && material.anisotropy <= 0.0
@@ -6213,6 +6344,14 @@ fn same_opt_tex(a: &Option<Arc<Texture>>, b: &Option<Arc<Texture>>) -> bool {
     }
 }
 
+fn same_surface_maps(a: &Material, b: &Material) -> bool {
+    match (&a.surface_maps, &b.surface_maps) {
+        (None, None) => true,
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b) || surface_key(a.slots()) == surface_key(b.slots()),
+        _ => false,
+    }
+}
+
 fn same_material(a: &Material, b: &Material) -> bool {
     same_opt_tex(&a.texture, &b.texture)
         && same_opt_tex(&a.emissive_map, &b.emissive_map)
@@ -6222,6 +6361,14 @@ fn same_material(a: &Material, b: &Material) -> bool {
         && a.normal_scale.to_bits() == b.normal_scale.to_bits()
         && a.ao_strength.to_bits() == b.ao_strength.to_bits()
         && a.metalness_from_roughness == b.metalness_from_roughness
+        && same_surface_maps(a, b)
+        && a.iridescence_thickness_min.to_bits() == b.iridescence_thickness_min.to_bits()
+        && a.specular.to_bits() == b.specular.to_bits()
+        && a.specular_color.to_array().map(f32::to_bits) == b.specular_color.to_array().map(f32::to_bits)
+        && a.dispersion.to_bits() == b.dispersion.to_bits()
+        && a.clearcoat_normal_scale.to_bits() == b.clearcoat_normal_scale.to_bits()
+        && a.smooth_clearcoat == b.smooth_clearcoat
+        && a.uv_anisotropy == b.uv_anisotropy
         && a.unlit == b.unlit
         && a.blending == b.blending
         && a.color.to_array().map(f32::to_bits) == b.color.to_array().map(f32::to_bits)
@@ -6284,6 +6431,24 @@ impl WorldScene {
         // why: a triangle that faces away from the camera can face its mirror image.
         let cull_back = !material.double_sided && !displaced && !self.reflected;
         let sorted = material.is_transparent() || material.shader.is_some();
+        let split = material.flat_shading || material.wireframe || material.shader.is_some();
+        let color = |index: usize| mesh.colors.get(index).copied().unwrap_or(Vec4::ONE) * tint;
+        let place = |index: usize, flat: Option<Vec3>, bary: Vec3| {
+            let (position, smooth) = if displaced {
+                (mesh.positions[index], mesh.normals[index])
+            } else {
+                let normal = (normal_matrix * mesh.normals[index]).normalize_or(Vec3::Y);
+                (matrix.transform_point3(mesh.positions[index]), normal)
+            };
+            let uv = [&mesh.uvs, &mesh.uvs1].map(|uvs| uvs.get(index).copied().unwrap_or(Vec2::ZERO));
+            vertex(position, flat.unwrap_or(smooth), uv, color(index), bary)
+        };
+        let first = self.next_vertex();
+        if !split {
+            self.floats.reserve(mesh.positions.len() * VERTEX_FLOATS);
+            (0..mesh.positions.len()).for_each(|index| self.floats.extend(place(index, None, Vec3::ZERO)));
+        }
+        let translucent = tint.w < 1.0 || mesh.colors.iter().any(|color| color.w < 1.0);
         for face in mesh.indices.as_chunks::<3>().0 {
             let order = if mirrored { [face[0], face[2], face[1]] } else { *face };
             let world = order.map(|index| matrix.transform_point3(mesh.positions[index as usize]));
@@ -6291,32 +6456,63 @@ impl WorldScene {
             if cull_back && cross.dot(self.eye - world[0]) < -1e-6 {
                 continue;
             }
-            let local = face.map(|index| mesh.positions[index as usize]);
-            let flat = match (material.flat_shading, displaced) {
-                (false, _) => None,
-                (true, false) => Some(cross.normalize_or(Vec3::Y)),
-                (true, true) => Some(face_normal(local[0], local[1], local[2])),
+            let corners = if split {
+                let flat = material.flat_shading.then(|| {
+                    if displaced {
+                        let [a, b, c] = face.map(|index| mesh.positions[index as usize]);
+                        face_normal(a, b, c)
+                    } else {
+                        cross.normalize_or(Vec3::Y)
+                    }
+                });
+                let next = self.next_vertex();
+                for (index, bary) in order.into_iter().zip(CORNERS) {
+                    self.floats.extend(place(index as usize, flat, bary));
+                }
+                [next, next + 1, next + 2]
+            } else {
+                order.map(|index| first + index)
             };
             let centroid = (world[0] + world[1] + world[2]) * (1.0 / 3.0);
-            let colors = order.map(|index| mesh.colors.get(index as usize).copied().unwrap_or(Vec4::ONE) * tint);
-            let corners = [0, 1, 2].map(|k| {
-                let source = order[k] as usize;
-                let (position, smooth) = if displaced {
-                    (mesh.positions[source], mesh.normals[source])
-                } else {
-                    (world[k], (normal_matrix * mesh.normals[source]).normalize_or(Vec3::Y))
-                };
-                let uv = [&mesh.uvs, &mesh.uvs1].map(|uvs| uvs.get(source).copied().unwrap_or(Vec2::ZERO));
-                vertex(position, flat.unwrap_or(smooth), uv, colors[k], CORNERS[k])
-            });
-            let out = if sorted || colors.iter().any(|color| color.w < 1.0) {
-                &mut self.transparent
-            } else {
-                &mut self.opaque
-            };
+            let transparent = sorted || (translucent && order.iter().any(|&index| color(index as usize).w < 1.0));
+            let out = if transparent { &mut self.transparent } else { &mut self.opaque };
             out.push(WorldTriangle { corners, key: centroid.distance_squared(self.eye), material: index });
         }
     }
+
+    fn next_vertex(&self) -> u32 {
+        (self.floats.len() / VERTEX_FLOATS) as u32
+    }
+
+    fn triangle(&mut self, corners: [WVertex; 3], material: usize, key: f32, transparent: bool) {
+        let corners = push_corners(&mut self.floats, corners);
+        let out = if transparent { &mut self.transparent } else { &mut self.opaque };
+        out.push(WorldTriangle { corners, key, material });
+    }
+
+    fn back_to_front(&self) -> Vec<usize> {
+        let refractive: Vec<bool> = self.materials.iter().map(|(material, _)| material.transmission > 0.0).collect();
+        let mut keys: Vec<u64> = self
+            .transparent
+            .iter()
+            .enumerate()
+            .map(|(index, triangle)| {
+                let farthest_first = u64::from(!ordered_bits(triangle.key)) << 31;
+                (u64::from(!refractive[triangle.material]) << 63) | farthest_first | index as u64
+            })
+            .collect();
+        keys.sort_unstable();
+        keys.into_iter().map(|key| (key & ((1 << 31) - 1)) as usize).collect()
+    }
+}
+
+fn push_corners(floats: &mut Vec<f32>, corners: [WVertex; 3]) -> [u32; 3] {
+    let next = (floats.len() / VERTEX_FLOATS) as u32;
+    for (corner, bary) in corners.into_iter().zip(CORNERS) {
+        let WVertex { world, normal, uv, uv1, color } = corner;
+        floats.extend(vertex(world, normal, [uv, uv1], color, bary));
+    }
+    [next, next + 1, next + 2]
 }
 
 fn box_corners(min: Vec3, max: Vec3) -> [Vec3; 8] {
@@ -6618,7 +6814,10 @@ fn push_draw(bytes: &mut Vec<u8>, material: &Material, matrix: &Mat4, mirrored: 
         | (uv_set(material.emissive_map.as_ref()) << 17)
         | (uv_set(material.normal_map.as_ref()) << 18)
         | (uv_set(material.roughness_map.as_ref()) << 19)
-        | (uv_set(material.ao_map.as_ref()) << 20);
+        | (uv_set(material.ao_map.as_ref()) << 20)
+        | (u32::from(material.surface_maps.is_some()) << 21)
+        | (u32::from(material.smooth_clearcoat) << 22)
+        | (u32::from(material.uv_anisotropy) << 23);
     draw.u32s(&[mode, u32::from(material.wireframe), u32::from(material.double_sided), bits]);
     draw.vec4(material.clip_plane.map_or(Vec4::ZERO, |plane| plane / plane.truncate().length()));
     draw.f32s(&[
@@ -6631,6 +6830,8 @@ fn push_draw(bytes: &mut Vec<u8>, material: &Material, matrix: &Mat4, mirrored: 
     let (aniso_sin, aniso_cos) =
         if material.anisotropy > 0.0 { material.anisotropy_rotation.sin_cos() } else { (0.0, 1.0) };
     draw.f32s(&[material.anisotropy, aniso_cos, aniso_sin, material.f0()]);
+    draw.vec4(material.specular_color.extend(material.specular));
+    draw.f32s(&[material.dispersion, material.iridescence_thickness_min, material.clearcoat_normal_scale, 0.0]);
 }
 
 fn frame_uniform_with(
@@ -7073,7 +7274,9 @@ mod tests {
         let by_index: Vec<Vec3> = mesh.indices.iter().map(|&index| mesh.positions[index as usize]).collect();
         let by_corner: Vec<Vec3> = used.iter().map(|&index| mesh.positions[index as usize]).collect();
         let planned = |points: &[Vec3]| {
-            let (center, radius) = crate::shadow::scene_bounds(points.iter().copied());
+            let [low, high] = crate::world::bounds_of(points);
+            let center = (low + high) / 2.0;
+            let radius = points.iter().map(|point| point.distance(center)).fold(1e-3f32, f32::max);
             crate::shadow::plan(&scene.lights, center, radius).expect("a plan").remove(0)
         };
         let (left, right) = (planned(&by_index), planned(&by_corner));

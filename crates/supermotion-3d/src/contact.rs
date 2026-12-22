@@ -5,7 +5,8 @@ use glam::{Mat4, Vec2, Vec3, Vec4};
 use crate::raster::{WVertex, wrap_linear};
 use crate::render::{casts_shadow, reflector_plane, reflector_quad};
 use crate::scene::{AlphaMode, Mesh, Object, Scene, TextureWrap};
-use crate::shadow;
+use crate::shadow::{self, CasterPart, Casters};
+use crate::world::bounds_of;
 
 const MAX_SIDE: usize = 512;
 const MIN_SIDE: usize = 16;
@@ -68,20 +69,24 @@ impl Contact {
         reflector_quad(self.size.x, self.size.y, &self.matrix, reflector_plane(&self.matrix).1)
     }
 
-    /// A body that never rises above the plane is the ground under it, not something resting on it.
     pub(crate) fn catches(&self, [min, max]: [Vec3; 2], model: &Mat4) -> bool {
         let up = (self.to_plane * *model).row(1);
         let half = (max - min) * 0.5;
         up.dot(((min + max) * 0.5).extend(1.0)) + up.truncate().abs().dot(half) > LEAST_RISE * self.height
     }
 
-    fn casters(&self, scene: &Scene) -> Vec<([Vec3; 3], Option<Vec4>)> {
-        let mut out = Vec::new();
+    fn depth_below(&self, scene: &Scene, threads: usize) -> Vec<f32> {
+        let mut positions = Vec::new();
+        let mut corners = Vec::new();
+        let mut parts = Vec::new();
         let mut add = |mesh: &Arc<Mesh>, model: &Mat4, clip_plane: Option<Vec4>| {
             if local_bounds(mesh).is_some_and(|bounds| self.catches(bounds, model)) {
-                let world: Vec<Vec3> = mesh.positions.iter().map(|&at| model.transform_point3(at)).collect();
-                let faces = mesh.indices.as_chunks::<3>().0;
-                out.extend(faces.iter().map(|face| (face.map(|index| world[index as usize]), clip_plane)));
+                let (first, start) = (positions.len(), corners.len());
+                positions.extend(mesh.positions.iter().map(|&at| model.transform_point3(at)));
+                corners
+                    .extend(mesh.indices.as_chunks::<3>().0.iter().map(|face| face.map(|index| first as u32 + index)));
+                let bounds = bounds_of(&positions[first..]);
+                parts.push(CasterPart { corners: start..corners.len(), bounds, clip_plane });
             }
         };
         for object in &scene.objects {
@@ -98,7 +103,8 @@ impl Contact {
                 _ => {}
             }
         }
-        out
+        let casters = Casters { positions: &positions, corners: &corners, parts };
+        shadow::depth_map(&casters, self.view_projection, self.side, threads)
     }
 }
 
@@ -124,7 +130,7 @@ pub(crate) struct ContactMap {
 impl ContactMap {
     pub(crate) fn paint(contact: Contact, scene: &Scene, threads: usize) -> Self {
         let side = contact.side;
-        let depth = shadow::depth_map(&contact.casters(scene), contact.view_projection, side, threads);
+        let depth = contact.depth_below(scene, threads);
         let raw: Vec<f32> =
             depth.iter().map(|z| 1.0 - (z * (SINK_HEIGHTS + 1.0) - SINK_HEIGHTS).clamp(0.0, 1.0)).collect();
         let sigma = contact.sigma_texels();
