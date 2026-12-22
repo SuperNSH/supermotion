@@ -185,7 +185,8 @@ fn a_replaced_file_that_a_gltf_model_names_is_drawn() {
         let uvs = accessors.len();
         accessors.push(serde_json::json!({ "bufferView": 0, "componentType": 5126, "count": 4, "type": "VEC2" }));
         model["meshes"][0]["primitives"][0]["attributes"]["TEXCOORD_0"] = serde_json::json!(uvs);
-        model["materials"][0]["pbrMetallicRoughness"] = serde_json::json!({ "baseColorTexture": { "index": 0 } });
+        model["materials"][0]["pbrMetallicRoughness"] =
+            serde_json::json!({ "baseColorTexture": { "index": 0 }, "metallicFactor": 0 });
         std::fs::write(path.with_file_name("model.gltf"), model.to_string()).expect("writes the model");
         solid_png(path, colour);
     });
