@@ -66,36 +66,6 @@ function capsuleArc(
   return parts;
 }
 
-function bananaTube(
-  p0: [number, number],
-  p1: [number, number],
-  p2: [number, number],
-  r0: number,
-  r1: number,
-  r2: number,
-  z: number,
-  color: SdfColor3D,
-): SdfNode3D {
-  const steps = 7;
-  const pts: Vec3[] = [];
-  const rads: number[] = [];
-  for (let i = 0; i <= steps; i++) {
-    const t = i / steps;
-    const u = 1 - t;
-    const x = u * u * p0[0] + 2 * u * t * p1[0] + t * t * p2[0];
-    const y = u * u * p0[1] + 2 * u * t * p1[1] + t * t * p2[1];
-    const r = t < 0.5 ? r0 + (r1 - r0) * (t * 2) : r1 + (r2 - r1) * ((t - 0.5) * 2);
-    pts.push([x, y, z]);
-    rads.push(r);
-  }
-  const segs: SdfNode3D[] = [];
-  for (let i = 0; i < steps; i++) {
-    const midR = (rads[i] + rads[i + 1]) * 0.5;
-    segs.push(sdf.capsule(pts[i], pts[i + 1], midR, color));
-  }
-  return sdf.union(segs, { smooth: 0.045, colorBlend: 0.04 });
-}
-
 const STAR_SVG =
   "M -6 -96 C -2 -101 2 -101 6 -96 C 25 -52 52 -25 96 -6 C 101 -2 101 2 96 6 C 52 25 25 52 6 96 C 2 101 -2 101 -6 96 C -25 52 -52 25 -96 6 C -101 2 -101 -2 -96 -6 C -52 -25 -25 -52 -6 -96 Z";
 
@@ -127,16 +97,28 @@ const DOC_FOLD_SVG =
   "M 14 -92 L 60 -46 L 28 -46 C 19 -46 14 -51 14 -60 Z";
 
 const DRIVE_GREEN_SVG =
-  "M -88 12 L -32 -72 C -18 -90 18 -90 32 -72 L 54 -36 L 0 14 L -78 24 Z";
+  "M -80 -6 L -34 -78 C -18 -96 18 -96 34 -78 L 54 -46 L 26 -6 Z";
 
 const DRIVE_BLUE_SVG =
-  "M -88 12 L 0 14 L 36 22 L 42 74 L -56 74 C -78 74 -94 56 -92 34 Z";
+  "M -80 -6 L 26 -6 L 0 40 L 20 74 L -56 74 C -82 74 -98 54 -92 26 Z";
 
 const DRIVE_YELLOW_SVG =
-  "M 54 -36 L 90 24 C 98 46 84 74 58 74 L 22 74 L 0 14 Z";
+  "M 54 -46 L 92 26 C 98 54 82 74 56 74 L 20 74 L 0 40 L 26 -6 Z";
 
 const DRIVE_HOLE_SVG =
-  "M 0 -14 L 22 20 L -22 20 Z";
+  "M -26 -6 L 26 -6 L 0 40 Z";
+
+const BANANA_FRONT_SVG =
+  "M 14 -56 C 52 -46 72 -8 65 36 C 60 66 36 86 8 88 C -6 89 -16 80 -10 68 C 4 44 10 12 4 -26 C 4 -40 8 -50 14 -56 Z";
+
+const BANANA_MID_SVG =
+  "M 10 -54 C 28 -22 22 20 -2 56 C -14 72 -32 78 -48 72 C -58 67 -58 54 -48 44 C -28 20 -12 -10 -2 -48 C 2 -54 7 -56 10 -54 Z";
+
+const BANANA_BACK_SVG =
+  "M 4 -52 C 4 -16 -18 20 -48 44 C -62 54 -76 52 -84 40 C -89 32 -84 20 -74 14 C -48 -4 -26 -24 -4 -50 C 0 -54 4 -55 4 -52 Z";
+
+const BANANA_STEM_SVG =
+  "M 2 -88 L 16 -88 C 18 -72 22 -60 28 -50 C 20 -46 4 -46 -4 -50 C 0 -60 2 -72 2 -88 Z";
 
 const CALENDAR_BODY_SVG =
   "M -82 -58 C -82 -72 -70 -82 -56 -82 L 56 -82 C 70 -82 82 -72 82 -58 L 80 0 L 82 58 C 82 72 70 84 56 84 L -56 84 C -70 84 -82 72 -82 58 L -80 0 Z";
@@ -296,32 +278,39 @@ function buildIcon(kind: IconId): SdfNode3D {
 
     case "drive": {
       const s = 0.0098;
-      const opts = { depth: 0.28, bevel: 0.105, dome: 0.07, scale: s, normalize: false };
+      const opts = { depth: 0.28, bevel: 0.105, dome: 0.075, scale: s, normalize: false };
       const grn = sdf.extrudeSvg(DRIVE_GREEN_SVG, {
         ...opts,
-        color: sdf.linear([-0.6, 0.4, 0], [0.3, -0.4, 0], [
-          [0.0, "#14c8d0"],
-          [0.5, "#00c056"],
-          [1.0, "#00b848"],
+        color: sdf.linear([-0.75, 0.15, 0], [0.25, 0.45, 0], [
+          [0.0, "#4ec8f0"],
+          [0.36, "#16c866"],
+          [1.0, "#00c250"],
         ]),
       });
       const blu = sdf.extrudeSvg(DRIVE_BLUE_SVG, {
         ...opts,
-        color: sdf.linear([-0.8, -0.6, 0], [0.4, -0.2, 0], [
-          [0.0, "#0c6cff"],
-          [1.0, "#4a8eff"],
+        color: sdf.linear([-0.75, -0.35, 0], [0.25, -0.75, 0], [
+          [0.0, "#1074ff"],
+          [0.68, "#2884ff"],
+          [1.0, "#7c94ff"],
         ]),
       });
-      const yel = sdf.extrudeSvg(DRIVE_YELLOW_SVG, { ...opts, color: "#ffd000" });
+      const yel = sdf.extrudeSvg(DRIVE_YELLOW_SVG, {
+        ...opts,
+        color: sdf.linear([0.25, -0.65, 0], [0.75, 0.25, 0], [
+          [0.0, "#ffcf00"],
+          [1.0, "#ffe424"],
+        ]),
+      });
       const hole = sdf.extrudeSvg(DRIVE_HOLE_SVG, {
         depth: 1.4,
-        bevel: 0.03,
+        bevel: 0.025,
         dome: 0,
         scale: s,
         normalize: false,
       });
-      const joined = sdf.union([grn, blu, yel], { smooth: 0.035, colorBlend: 0.004 });
-      return sdf.subtract(joined, hole, { smooth: 0.03 });
+      const joined = sdf.union([grn, blu, yel], { smooth: 0.018, colorBlend: 0.003 });
+      return sdf.subtract(joined, hole, { smooth: 0.026 });
     }
 
     case "calendar": {
@@ -354,25 +343,78 @@ function buildIcon(kind: IconId): SdfNode3D {
     }
 
     case "bananas": {
-      const b1 = bananaTube([0.22, 0.44], [0.54, -0.20], [0.06, -0.78], 0.14, 0.28, 0.10, 0.12, "#ffdc14");
-      const b2 = bananaTube([0.18, 0.44], [0.28, -0.18], [-0.18, -0.68], 0.135, 0.26, 0.095, 0.01, "#ffc208");
-      const b3 = bananaTube([0.14, 0.44], [0.04, -0.12], [-0.38, -0.52], 0.125, 0.23, 0.09, -0.10, "#eea404");
-      const stem = sdf.capsule([0.22, 0.84, 0.02], [0.18, 0.42, 0.02], 0.088, "#56b838");
-      const tip1 = sdf.sphere(0.07, "#5c3012");
-      const tip2 = sdf.sphere(0.064, "#5c3012");
-      const tip3 = sdf.sphere(0.06, "#5c3012");
-      return sdf.union(
-        [
-          b1,
-          b2,
-          b3,
-          stem,
-          sdf.transform(tip1, { translate: [0.03, -0.80, 0.12] }),
-          sdf.transform(tip2, { translate: [-0.21, -0.70, 0.01] }),
-          sdf.transform(tip3, { translate: [-0.41, -0.54, -0.10] }),
-        ],
-        { smooth: 0.036, colorBlend: 0.008 },
+      const s = 0.0096;
+      const b1 = sdf.transform(
+        sdf.extrudeSvg(BANANA_FRONT_SVG, {
+          depth: 0.24,
+          bevel: 0.105,
+          dome: 0.15,
+          scale: s,
+          normalize: false,
+          color: sdf.linear([0.55, 0.35, 0], [-0.1, -0.78, 0], [
+            [0.0, "#fff048"],
+            [0.52, "#ffdc18"],
+            [1.0, "#f8bc04"],
+          ]),
+        }),
+        { translate: [0, 0, 0.09] },
       );
+      const b2 = sdf.transform(
+        sdf.extrudeSvg(BANANA_MID_SVG, {
+          depth: 0.22,
+          bevel: 0.095,
+          dome: 0.13,
+          scale: s,
+          normalize: false,
+          color: sdf.linear([0.15, 0.3, 0], [-0.4, -0.68, 0], [
+            [0.0, "#ffe428"],
+            [0.55, "#ffca0a"],
+            [1.0, "#f0ab00"],
+          ]),
+        }),
+        { translate: [0, 0, 0.0] },
+      );
+      const b3 = sdf.transform(
+        sdf.extrudeSvg(BANANA_BACK_SVG, {
+          depth: 0.20,
+          bevel: 0.088,
+          dome: 0.11,
+          scale: s,
+          normalize: false,
+          color: sdf.linear([0.05, 0.28, 0], [-0.72, -0.38, 0], [
+            [0.0, "#ffdc1e"],
+            [0.6, "#f8be08"],
+            [1.0, "#e89f00"],
+          ]),
+        }),
+        { translate: [0, 0, -0.09] },
+      );
+      const stem = sdf.transform(
+        sdf.extrudeSvg(BANANA_STEM_SVG, {
+          depth: 0.18,
+          bevel: 0.06,
+          dome: 0.04,
+          scale: s,
+          normalize: false,
+          color: sdf.linear([0, 0.85, 0], [0, 0.45, 0], [
+            [0.0, "#24bd42"],
+            [0.65, "#42dc5c"],
+            [1.0, "#7ee868"],
+          ]),
+        }),
+        { translate: [0, 0, 0.01] },
+      );
+      const stemCap = sdf.transform(
+        sdf.box([0.14, 0.032, 0.12], { radius: 0.012, color: "#6a4c28" }),
+        { translate: [0.086, 0.855, 0.01] },
+      );
+      const tip1 = sdf.transform(sdf.sphere(0.064, "#5c3014"), { translate: [-0.08, -0.79, 0.09] });
+      const tip2 = sdf.transform(sdf.sphere(0.060, "#5c3014"), { translate: [-0.46, -0.64, 0.0] });
+      const tip3 = sdf.transform(sdf.sphere(0.056, "#5c3014"), { translate: [-0.79, -0.36, -0.09] });
+      return sdf.union([b1, b2, b3, stem, stemCap, tip1, tip2, tip3], {
+        smooth: 0.026,
+        colorBlend: 0.004,
+      });
     }
 
     case "gmail": {
