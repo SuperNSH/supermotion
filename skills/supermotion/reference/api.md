@@ -170,13 +170,13 @@ Star-exported from `tsx/glossy.tsx`; full props in `reference/media-fx.md` Secti
 
 | Export | Signature | Notes |
 |---|---|---|
-| `<GlossyJelly>` | `kind? shapes? colors? colorMode? colorAngle? squash? rotation? scale? bevel? gloss? rim? glow? smoothness? opacity? width? height? style?` | Analytic SkSL 3D jelly: SDF silhouette and gradient turned into an inflated dome with a crisp key specular, soft fill, Fresnel rim, inner translucency and ambient halo. 11 built-in kinds plus up to 4 primitives blended by a smooth minimum. |
-| `<GooeyMorph>` | `from to progress gooiness? fromColors? toColors? fromColorMode? toColorMode? ...` | Liquid-glass morph between two `JellyShape` values; `0.5` is one translucent liquid bridge, not a pixel dissolve. |
-| `<GlassPill>` | `theme? tint? edge? blur? radius? width? height? paddingX? gap? rimColor? rimIntensity? shadow? style?` | Frosted capsule HUD with a hairline border, top sheen and a coloured top-rim bleed cast by the glossy icon hovering above it. |
-| `<BlurRevealText>` | `text progress mode? maxBlur? driftX? driftY? spread? style?` | Left-to-right staggered de-blur, fade and drift; measured once so nothing jitters. |
-| `jellyShapeKinds` | `readonly JellyShapeKind[]` | `circle`, `roundedBox`, `squircle`, `ring`, `pin`, `sparkle`, `capsule`, `heart`, `bag`, `doc`, `envelope`. |
+| `<GlossyJelly>` | `kind? shapes? colors? colorMode? colorAngle? finish? squash? rotation? spinY? scale? bevel? gloss? rim? glow? smoothness? opacity? width? height? style?` | Analytic SkSL 3D jelly or luminous glass icon (`finish="jelly" \| "luminous"`): SDF silhouette and gradient or multi-zone `colorMode="brand"` shading, crisp bevel specular streaks, 3D Y-axis `spinY`, Fresnel rim and ambient halo. 18 built-in kinds plus up to 4 primitives blended by a smooth minimum. |
+| `<GooeyMorph>` | `from to progress gooiness? morphStyle? finish? fromColors? toColors? fromColorMode? toColorMode? spinY? ...` | Liquid-glass morph between two `JellyShape` values (`from`/`to` accept reactive accessors). `morphStyle="gooey"` bridges shapes with a smooth minimum; `morphStyle="marble"` contracts into a glossy 3D orb mid-transition before blooming into the target shape. |
+| `<GlassPill>` | `theme? tint? edge? blur? radius? width? height? paddingX? gap? rimColor? rimColors? rimIntensity? shadow? style?` | Frosted capsule HUD with a hairline border, centered top sheen, optional 3-stop chromatic `rimColors` hairline and a centered coloured top-rim bleed cast by the glossy icon hovering above it. |
+| `<BlurRevealText>` | `text progress mode? maxBlur? driftX? driftY? spread? style?` | Left-to-right staggered de-blur, fade and drift (`"word"` or `"char"`), preserving word spacing across async glyph measurement. |
+| `jellyShapeKinds` | `readonly JellyShapeKind[]` | `circle`, `roundedBox`, `squircle`, `ring`, `pin`, `sparkle`, `capsule`, `heart`, `bag`, `doc`, `envelope`, `letterG`, `plane`, `sheets`, `drive`, `calendar`, `bananas`, `gmail`. |
 
-Types: `GlossyJellyProps`, `GooeyMorphProps`, `GlassPillProps`, `BlurRevealTextProps`, `JellyShape`, `JellyShapeKind`, `JellyPrimitive`, `JellyColorMode`.
+Types: `GlossyJellyProps`, `GooeyMorphProps`, `GlassPillProps`, `BlurRevealTextProps`, `JellyShape`, `JellyShapeKind`, `JellyPrimitive`, `JellyColorMode`, `JellyFinish`, `GooeyMorphStyle`.
 
 - **Reactivity:** every animated prop is `T | (() => T)`. Read it inside the accessor (`progress={() => frame() / 30}`); a hoisted `const p = frame() / 30` freezes at frame 0, because components execute once at mount.
 - **Audio pass:** the three shader and reveal primitives skip their visual work there, and `<GlassPill>` still mounts its children, so audio inside a pill is preserved.
