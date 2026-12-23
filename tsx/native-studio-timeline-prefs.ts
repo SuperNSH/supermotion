@@ -1,7 +1,7 @@
 import { graphKind } from "./native-studio-graph";
 import type { GraphKind } from "./native-studio-graph-drag";
 import { isBoolean, keepSignals, oneOf, readKept, readStored, within, writeKept, type Checks, type Kept } from "./native-studio-prefs";
-import { FOLLOW_MODES, ROW_SIZES } from "./native-studio-timeline-commands";
+import { FOLLOW_TITLES, ROW_TITLES } from "./native-studio-timeline-commands";
 import type { TimeFormat } from "./native-studio-timeline-math";
 import { DEFAULT_DOCK_HEIGHT, MIN_DOCK_HEIGHT, timelineFollow, timelineFormat, timelineHeight, timelineRipple, timelineRowSize, timelineSnapping, type FollowMode } from "./native-studio-timeline-model";
 import type { RowSize } from "./native-studio-timeline-rows";
@@ -16,10 +16,10 @@ export const DEFAULT_TIMELINE: TimelineSettings = { height: DEFAULT_DOCK_HEIGHT,
 
 const CHECKS: Checks<TimelineSettings> = {
   height: within(MIN_DOCK_HEIGHT, MOST_STORED_HEIGHT),
-  rowSize: oneOf(...ROW_SIZES),
+  rowSize: oneOf(...(Object.keys(ROW_TITLES) as RowSize[])),
   snapping: isBoolean,
   ripple: isBoolean,
-  follow: oneOf(...FOLLOW_MODES),
+  follow: oneOf(...(Object.keys(FOLLOW_TITLES) as FollowMode[])),
   format: oneOf(...TIME_FORMATS),
   graph: oneOf<GraphKind>("value", "speed"),
 };

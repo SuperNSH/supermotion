@@ -20,6 +20,7 @@ export type BoundCommand = {
   enabled?: (store: StudioStore) => boolean;
   checked?: (store: StudioStore) => boolean;
   danger?: boolean;
+  needs?: string;
 };
 
 const timelineTool = (name: StudioTool, title: string, icon: IconName, shortcut: string): BoundCommand => ({

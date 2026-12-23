@@ -291,7 +291,16 @@ fn with_url_import_hint(message: String) -> String {
     if !message.contains("stream did not contain valid UTF-8") {
         return message;
     }
-    format!("{message}\n  help: import a file of this type as its URL: import file from \"./name.ext?url\"")
+    let file = message.lines().find_map(imported_file).unwrap_or("./name.ext");
+    format!("{message}\n  help: import a file of this type as its URL: import file from \"{file}?url\"")
+}
+
+fn imported_file(line: &str) -> Option<&str> {
+    let (_, import) = line.split_once("import ")?;
+    let start = import.find(['"', '\''])?;
+    let quoted = &import[start + 1..];
+    let file = &quoted[..quoted.find(['"', '\''])?];
+    file.starts_with('.').then_some(file)
 }
 
 pub(crate) fn app_root(entry: &Path) -> Result<PathBuf, Error> {

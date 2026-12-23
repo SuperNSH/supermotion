@@ -58,6 +58,7 @@ export class Timeline {
   readonly ghost = signal<Ghost | null>(null);
   readonly marquee = signal<Box | null>(null);
   readonly renaming = signal<Renaming | null>(null);
+  readonly goingTo = signal(false);
   readonly duration: Accessor<number>;
   readonly fps: Accessor<number>;
   readonly rows: Accessor<Row[]>;

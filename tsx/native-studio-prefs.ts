@@ -161,6 +161,11 @@ export function keepSignals<T extends object>(storageKey: string, signals: Kept<
   });
 }
 
+export function keysShown(command: { id: string; shortcut?: string }): string | undefined {
+  const chosen = studioPrefs().keys[command.id];
+  return chosen === null ? undefined : (chosen ?? command.shortcut);
+}
+
 export function resetPreferences(): void {
   setPrefs(DEFAULT_PREFS);
 }

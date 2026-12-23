@@ -9,8 +9,10 @@ import { appOf } from "../../../../tsx/native-studio-app";
 import type { StudioFiles } from "../../../../tsx/native-studio-files";
 import { StudioHost, StudioHostError, type HostChild } from "../../../../tsx/native-studio-host";
 import type { RenderChild } from "../../../../tsx/native-studio-render-queue";
+import { stageSettings } from "../../../../tsx/native-studio-stage-view";
 import { createStudioStore, documentsText, setStudioHost } from "../../../../tsx/native-studio-store";
 import { StudioButton } from "./button";
+import { sweepActions, sweepReport } from "./sweep";
 
 type Request = { id: number; method: string; params: Record<string, unknown> };
 type Exit = (result: { code: number | null }) => void;
@@ -209,6 +211,7 @@ const ACTIONS: Record<string, () => void> = {
     const layers = Array.from({ length: 300 }, (_, index) => ({ id: `many-${index}`, name: `Shape ${index}`, kind: "shape", from: 0, duration: 60, x: (index % 20) * 16, y: Math.floor(index / 20) * 12, width: 14, height: 10, fill: "#4f8cff" }));
     store.dispatch({ type: "LOAD_SIDECAR", json: { format: 1, compositions: { main: { layers } } } });
   },
+  ...sweepActions(store),
   "300 layers": () => {
     for (let index = 0; index < 300; index++) store.dispatch({ type: "ADD_LAYER", kind: "shape" });
   },
@@ -240,6 +243,8 @@ function Harness() {
         {cell("at-renders", () => JSON.stringify(renders()))}
         {cell("at-files", () => (written(), [...files.keys()].join("|")))}
         {cell("at-sidecar", () => (written(), layersOnDisk()))}
+        {cell("at-sweep", sweepReport)}
+        {cell("at-mode", () => stageSettings(store).mode()?.kind ?? "none")}
         {cell("at-asked", () => asked().join(","))}
       </View>
     </View>

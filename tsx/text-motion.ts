@@ -19,6 +19,7 @@ export const REST_POSE: TextUnitPose = { opacity: 1, dy: 0, scale: 1, blur: 0 };
 const TRAVEL_EM = 0.5;
 const BLUR_EM = 0.25;
 const WORD_POP = 0.15;
+const WORD_POP_LETTERS = 0.5;
 // why: these scripts join or stack their letters, so the renderer's text-units answers a split by character with words.
 const JOINED_SCRIPTS = /[\u0600-\u06ff\u0750-\u077f\u08a0-\u08ff\u0900-\u0dff\u0f00-\u0fff\u1000-\u109f\u1780-\u17ff\ufb50-\ufdff\ufe70-\ufeff]/;
 
@@ -111,5 +112,5 @@ export function wordLit(word: CueWord, style: CueStyle, frame: number): boolean 
 }
 
 export function wordScale(word: CueWord, style: CueStyle, frame: number): number {
-  return style === "pop" && wordLit(word, style, frame) ? 1 + WORD_POP * Math.sin((Math.PI * (frame - word.from)) / (word.to - word.from)) : 1;
+  return style === "pop" && wordLit(word, style, frame) ? 1 + Math.min(WORD_POP, WORD_POP_LETTERS / [...word.text].length) * Math.sin((Math.PI * (frame - word.from)) / (word.to - word.from)) : 1;
 }

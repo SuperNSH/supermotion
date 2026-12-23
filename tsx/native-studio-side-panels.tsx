@@ -1,7 +1,7 @@
-import { List, Text, View, computed, openUrl, signal, untracked, type JSX, type ViewStyle } from "nsh";
+import { List, Text, View, computed, signal, untracked, type JSX, type ViewStyle } from "nsh";
 import { Button as Pressable } from "nsh/base";
 
-import { appOf, checkProblems, openFile, projectRoot, watchProblems, type StudioApp } from "./native-studio-app";
+import { appOf, checkProblems, openSource, watchProblems, type StudioApp } from "./native-studio-app";
 import { TAB_TITLES } from "./native-studio-app-commands";
 import type { HostFinding } from "./native-studio-host";
 import { MotionTab, StyleTab } from "./native-studio-inspector";
@@ -10,7 +10,6 @@ import { inspectorSession } from "./native-studio-inspector-session";
 import { framesOf } from "./native-studio-inspector-transform";
 import { Button, EmptyState, FIGURES, Icon, IconButton, NumberField, Panel, PanelHeader, RADIUS, SPACE, ScrollArea, TYPE, TabBar, TextField, UI, focusRing } from "./native-studio-kit";
 import type { StudioLabel, StudioMarker } from "./native-studio-model";
-import { studioPrefs } from "./native-studio-prefs";
 import { STUDIO_TABS, type StudioTab } from "./native-studio-reducer";
 import { timeText } from "./native-studio-timeline-math";
 import { timelineFormat } from "./native-studio-timeline-model";
@@ -120,20 +119,6 @@ export function MarkersPanel(props: { store: StudioStore }): JSX.Element {
       }
     </View>
   );
-}
-
-const EDITOR_URL = { vscode: "vscode://file", cursor: "cursor://file", zed: "zed://file" } as const;
-
-export async function openSource(app: StudioApp, place: { file: string | null; line: number | null; column: number | null }): Promise<void> {
-  const file = place.file ?? app.store.entryPath();
-  if (file === null) return;
-  const path = file.startsWith("/") || /^[a-z]:/i.test(file) ? file : `${projectRoot(app)}/${file}`;
-  const { sourceEditor } = untracked(studioPrefs);
-  if (sourceEditor !== "default") {
-    const opened = await openUrl(`${EDITOR_URL[sourceEditor]}${encodeURI(path)}:${place.line ?? 1}:${place.column ?? 1}`).catch(() => null);
-    if (opened?.opened === true) return;
-  }
-  await openFile(path);
 }
 
 export function layerOf(app: StudioApp, finding: HostFinding): string | null {

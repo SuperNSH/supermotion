@@ -3,27 +3,24 @@ import { Menu, type MenuItem } from "nsh/desktop";
 
 import { PLAYBACK_RATES } from "./playback";
 import { EASING_NAMES, LABEL_COLORS, TRANSITION_KINDS, type StudioEasing, type TransitionKind } from "./native-studio-model";
-import { FOLLOW_MODES, ROW_SIZES, runTimelineCommand, setKeyEasing, setLabel, setTransition, timelineCommand } from "./native-studio-timeline-commands";
+import { FOLLOW_TITLES, FORMAT_TITLES, ROW_TITLES, runTimelineCommand, setKeyEasing, setLabel, setTransition, timelineCommand } from "./native-studio-timeline-commands";
 import { EASING_PRESETS } from "./native-studio-graph-math";
+import { keysShown } from "./native-studio-prefs";
 import { hitAt } from "./native-studio-timeline-hit";
-import { timelineFollow, timelineFormat, timelineRowSize, type Timeline } from "./native-studio-timeline-model";
-import type { TimeFormat } from "./native-studio-timeline-math";
+import type { Timeline } from "./native-studio-timeline-model";
 import type { StudioStore } from "./native-studio-store";
 
 const LINE: MenuItem = { type: "separator" };
 const TRANSITION_TITLES: Record<TransitionKind, string> = { fade: "Fade", slideUp: "Slide Up", slideDown: "Slide Down", slideLeft: "Slide Left", slideRight: "Slide Right", scalePop: "Scale Pop", blur: "Blur", wipe: "Wipe", circleIris: "Circle Iris" };
 const EASING_TITLES: Record<(typeof EASING_NAMES)[number], string> = { linear: "Linear", easeIn: "Ease in", easeOut: "Ease out", easeInOut: "Ease in and out", spring: "Spring", hold: "Hold", bounceOut: "Bounce", elasticOut: "Elastic" };
-const FOLLOW_TITLES = { page: "Page by page", smooth: "Keep the playhead centred", off: "Do not follow" } as const;
-const ROW_TITLES = { compact: "Compact", normal: "Normal", tall: "Tall" } as const;
-const FORMAT_TITLES: Record<TimeFormat, string> = { timecode: "Timecode", frames: "Frames", seconds: "Seconds" };
 
 const titled = (text: string): string => text[0].toUpperCase() + text.slice(1);
 
-function item(store: StudioStore, id: string, label?: string): MenuItem {
+export function item(store: StudioStore, id: string, label?: string): MenuItem {
   const command = timelineCommand(id);
   return {
     label: label ?? command.title,
-    shortcut: command.shortcut,
+    shortcut: keysShown(command),
     disabled: !(command.enabled?.(store) ?? true),
     checked: command.checked?.(store),
     destructive: command.danger,
@@ -43,18 +40,17 @@ function labelMenu(store: StudioStore): MenuItem {
   return { label: "Label colour", submenu: [pick("None", null), LINE, ...LABEL_COLORS.map((color) => pick(titled(color), color))] };
 }
 
-function toggleItem(store: StudioStore, type: "TOGGLE_VISIBLE" | "TOGGLE_LOCK", label: string): MenuItem {
-  return {
-    label,
-    onSelect: () => {
-      store.endGesture();
-      for (const id of store.selection()) store.dispatch({ type, id });
-    },
-  };
+export function shownItem(store: StudioStore): MenuItem {
+  return item(store, "timeline.visibility", store.selected()[0]?.visible === false ? "Show" : "Hide");
 }
 
+export function lockItem(store: StudioStore): MenuItem {
+  return item(store, "timeline.lock", store.selected()[0]?.locked === true ? "Unlock" : "Lock");
+}
+
+const choices = (store: StudioStore, id: string, titles: Record<string, string>): MenuItem[] => Object.entries(titles).map(([value, title]) => item(store, `timeline.${id}.${value}`, title));
+
 function clipMenu(store: StudioStore): MenuItem[] {
-  const first = store.selected()[0];
   const sound = store.selected().some((layer) => layer.media !== null);
   return [
     item(store, "timeline.split"),
@@ -77,8 +73,8 @@ function clipMenu(store: StudioStore): MenuItem[] {
     item(store, "timeline.ungroup"),
     item(store, "timeline.rename"),
     labelMenu(store),
-    toggleItem(store, "TOGGLE_VISIBLE", first?.visible === false ? "Show" : "Hide"),
-    toggleItem(store, "TOGGLE_LOCK", first?.locked === true ? "Unlock" : "Lock"),
+    shownItem(store),
+    lockItem(store),
     LINE,
     item(store, "timeline.keyframes"),
     item(store, "timeline.graph"),
@@ -130,7 +126,7 @@ export function rulerMenu(store: StudioStore, frame: number): MenuItem[] {
     { label: "Clear in and out", disabled: inFrame === null && outFrame === null, onSelect: () => store.dispatch({ type: "CLEAR_MARKS" }) },
     item(store, "timeline.zoomMarks"),
     LINE,
-    ...formatItems(),
+    ...choices(store, "format", FORMAT_TITLES),
   ];
 }
 
@@ -148,15 +144,11 @@ export function markerMenu(tl: Timeline, frame: number): MenuItem[] {
   ];
 }
 
-function formatItems(): MenuItem[] {
-  return (["timecode", "frames", "seconds"] as const).map((format) => ({ label: FORMAT_TITLES[format], checked: timelineFormat() === format, onSelect: () => timelineFormat.set(format) }));
-}
-
 export function viewMenu(store: StudioStore): MenuItem[] {
   return [
-    { label: "Row height", submenu: ROW_SIZES.map((size) => ({ label: ROW_TITLES[size], checked: timelineRowSize() === size, onSelect: () => timelineRowSize.set(size) })) },
-    { label: "Follow the playhead", submenu: FOLLOW_MODES.map((mode) => ({ label: FOLLOW_TITLES[mode], checked: timelineFollow() === mode, onSelect: () => timelineFollow.set(mode) })) },
-    { label: "Time format", submenu: formatItems() },
+    { label: "Row height", submenu: choices(store, "rows", ROW_TITLES) },
+    { label: "Follow the playhead", submenu: choices(store, "follow", FOLLOW_TITLES) },
+    { label: "Time format", submenu: choices(store, "format", FORMAT_TITLES) },
     LINE,
     item(store, "timeline.snapping"),
     item(store, "timeline.ripple"),

@@ -4,13 +4,14 @@ import { inspectorSession } from "./native-studio-inspector-session";
 import { isVisual, lockedIn, type StudioAlignEdge, type StudioAxis, type StudioLayer } from "./native-studio-state";
 import type { StudioStore } from "./native-studio-store";
 
-export type InspectorCommand = { id: string; title: string; section: string; icon: IconName; shortcut?: string; run: (store: StudioStore) => void; enabled: (store: StudioStore) => boolean };
+export type InspectorCommand = { id: string; title: string; section: string; icon: IconName; shortcut?: string; run: (store: StudioStore) => void; enabled: (store: StudioStore) => boolean; needs: string };
 
 function movable(store: StudioStore): StudioLayer[] {
   return store.selected().filter((layer) => isVisual(layer.kind) && !lockedIn(layer.parent === null ? [] : store.layers(), layer));
 }
 
 const atLeast = (count: number) => (store: StudioStore): boolean => movable(store).length >= count;
+const LAYER = "Select a layer that is not locked";
 const several = (store: StudioStore): boolean => store.selected().length > 1;
 
 function align(edge: StudioAlignEdge, title: string, icon: IconName): InspectorCommand {
@@ -20,6 +21,7 @@ function align(edge: StudioAlignEdge, title: string, icon: IconName): InspectorC
     section: "Arrange",
     icon,
     enabled: atLeast(1),
+    needs: LAYER,
     run: (store) => {
       const session = inspectorSession(store);
       session.act({ type: "ALIGN_SELECTED", edge, to: several(store) ? session.alignTo() : "stage" });
@@ -34,6 +36,7 @@ function distribute(axis: StudioAxis, title: string, icon: IconName): InspectorC
     section: "Arrange",
     icon,
     enabled: (store) => atLeast(inspectorSession(store).alignTo() === "stage" ? 2 : 3)(store),
+    needs: "Select three unlocked layers, or two when aligning to the stage",
     run: (store) => {
       const session = inspectorSession(store);
       session.act({ type: "DISTRIBUTE_SELECTED", axis, to: session.alignTo() });
@@ -53,13 +56,13 @@ export const ALIGN_COMMANDS: readonly InspectorCommand[] = [
 export const DISTRIBUTE_COMMANDS: readonly InspectorCommand[] = [distribute("horizontal", "Distribute across", "distributeX"), distribute("vertical", "Distribute down", "distributeY")];
 
 export const FLIP_COMMANDS: readonly InspectorCommand[] = [
-  { id: "stage.flipHorizontal", title: "Flip horizontally", section: "Arrange", shortcut: "shift+h", icon: "flipX", enabled: atLeast(1), run: (store) => inspectorSession(store).act({ type: "FLIP", axis: "horizontal" }) },
-  { id: "stage.flipVertical", title: "Flip vertically", section: "Arrange", shortcut: "shift+v", icon: "flipY", enabled: atLeast(1), run: (store) => inspectorSession(store).act({ type: "FLIP", axis: "vertical" }) },
+  { id: "stage.flipHorizontal", title: "Flip horizontally", section: "Arrange", shortcut: "shift+h", icon: "flipX", enabled: atLeast(1), needs: LAYER, run: (store) => inspectorSession(store).act({ type: "FLIP", axis: "horizontal" }) },
+  { id: "stage.flipVertical", title: "Flip vertically", section: "Arrange", shortcut: "shift+v", icon: "flipY", enabled: atLeast(1), needs: LAYER, run: (store) => inspectorSession(store).act({ type: "FLIP", axis: "vertical" }) },
 ];
 
 export const MATCH_COMMANDS: readonly InspectorCommand[] = [
-  { id: "stage.matchWidth", title: "Match width", section: "Arrange", icon: "matchWidth", enabled: atLeast(2), run: (store) => inspectorSession(store).act({ type: "MATCH_SIZE", dimension: "width" }) },
-  { id: "stage.matchHeight", title: "Match height", section: "Arrange", icon: "matchHeight", enabled: atLeast(2), run: (store) => inspectorSession(store).act({ type: "MATCH_SIZE", dimension: "height" }) },
+  { id: "stage.matchWidth", title: "Match width", section: "Arrange", icon: "matchWidth", enabled: atLeast(2), needs: "Select two unlocked layers", run: (store) => inspectorSession(store).act({ type: "MATCH_SIZE", dimension: "width" }) },
+  { id: "stage.matchHeight", title: "Match height", section: "Arrange", icon: "matchHeight", enabled: atLeast(2), needs: "Select two unlocked layers", run: (store) => inspectorSession(store).act({ type: "MATCH_SIZE", dimension: "height" }) },
 ];
 
 const editable = (store: StudioStore): boolean => !inspectorSession(store).locked();
@@ -72,6 +75,7 @@ export const STYLE_COMMANDS: readonly InspectorCommand[] = [
     shortcut: "mod+alt+c",
     icon: "copy",
     enabled: (store) => store.selected().length === 1,
+    needs: "Select one layer",
     run: (store) => inspectorSession(store).copiedStyle.set(styleOf(store.selected()[0])),
   },
   {
@@ -81,6 +85,7 @@ export const STYLE_COMMANDS: readonly InspectorCommand[] = [
     shortcut: "mod+alt+v",
     icon: "paste",
     enabled: (store) => inspectorSession(store).copiedStyle() !== null && editable(store),
+    needs: "Copy a style, then select an unlocked layer",
     run: (store) => {
       const session = inspectorSession(store);
       const style = session.copiedStyle();
@@ -96,6 +101,7 @@ export const ANIMATION_COMMANDS: readonly InspectorCommand[] = [
     section: "Edit",
     icon: "copy",
     enabled: (store) => store.selected().length === 1 && isAnimated(store.selected()[0]),
+    needs: "Select one layer that is animated",
     run: (store) => inspectorSession(store).copiedAnimation.set(animationOf(store.selected()[0])),
   },
   {
@@ -104,6 +110,7 @@ export const ANIMATION_COMMANDS: readonly InspectorCommand[] = [
     section: "Edit",
     icon: "paste",
     enabled: (store) => inspectorSession(store).copiedAnimation() !== null && editable(store),
+    needs: "Copy an animation, then select an unlocked layer",
     run: (store) => {
       const session = inspectorSession(store);
       const animation = session.copiedAnimation();
@@ -116,6 +123,7 @@ export const ANIMATION_COMMANDS: readonly InspectorCommand[] = [
     section: "Edit",
     icon: "trash",
     enabled: (store) => editable(store) && store.selected().some(isAnimated),
+    needs: "Select an unlocked layer that is animated",
     run: (store) => {
       const session = inspectorSession(store);
       session.once("Remove animation", () => session.patch(clearedAnimation));

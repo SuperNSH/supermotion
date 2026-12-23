@@ -2,12 +2,13 @@ import { ARROW_HEAD, type StudioComp, type StudioFilters, type StudioLayer, type
 import type { StudioAction } from "./native-studio-reducer";
 import type { IconName } from "./native-studio-icons";
 import { lockedIn, originOf, textMotionAt, transitionSpan } from "./native-studio-eval";
+import { stageSettings } from "./native-studio-stage-view";
 import type { StudioStore } from "./native-studio-store";
 
 type Size = { width: number; height: number };
 type Box = { x: number; y: number; width: number; height: number };
 type Scene = Size & { duration: number };
-type NewLayer = { kind: "text" | "shape" | "badge"; shape?: StudioShape; patch: StudioLayerPatch };
+type NewLayer = { kind: "text" | "shape" | "badge"; name?: string; shape?: StudioShape; patch: StudioLayerPatch };
 
 export type LibraryGroup = "text" | "shapes" | "elements";
 export type LibraryItem = { id: string; group: LibraryGroup; title: string; label: string; icon: IconName; section: string; make: (comp: Size) => NewLayer[] };
@@ -16,6 +17,7 @@ export type TransitionDrag = { kind: "transition"; transition: TransitionKind; d
 export type EffectDrag = { kind: "effect"; patch: StudioLayerPatch };
 export type Effect = { id: string; title: string; section: "Filters" | "Looks" | "Motion"; patch: StudioLayerPatch; only?: "text" };
 
+const shortSide = (comp: Size): number => Math.min(comp.width, comp.height);
 const WHOLE_CLIP = Number.POSITIVE_INFINITY;
 
 function place(comp: Size, x: number, y: number, width: number, height: number): Box {
@@ -23,7 +25,7 @@ function place(comp: Size, x: number, y: number, width: number, height: number):
 }
 
 function line(comp: Size, top: number, size: number, least: number, text: Partial<StudioTextStyle> & { text: string }, more: StudioLayerPatch = {}, lineHeight = 1.25): NewLayer[] {
-  const fontSize = Math.max(least, Math.round(comp.height * size));
+  const fontSize = Math.max(least, Math.round(shortSide(comp) * size));
   const lines = text.text.split("\n").length;
   return [
     {
@@ -38,8 +40,8 @@ function line(comp: Size, top: number, size: number, least: number, text: Partia
 }
 
 export function pillMetrics(comp: Size): Box & { fontSize: number; padding: number; radius: number } {
-  const fontSize = Math.max(10, Math.round(comp.height * 0.028));
-  const padding = Math.max(4, Math.round(comp.height * 0.013));
+  const fontSize = Math.max(10, Math.round(shortSide(comp) * 0.028));
+  const padding = Math.max(4, Math.round(shortSide(comp) * 0.013));
   // why: Inter's N, E and W advance 0.80, 0.60 and 1.00 em, so NEW needs 2.4 em of label; the extra tenth keeps the W off the edge.
   const width = Math.round(fontSize * 2.5 + 2 * padding);
   const height = Math.round(fontSize * 1.5 + 2 * padding);
@@ -48,7 +50,7 @@ export function pillMetrics(comp: Size): Box & { fontSize: number; padding: numb
 
 export function arrowMetrics(comp: Size): Box & { strokeWidth: number } {
   const width = Math.round(comp.width * 0.15);
-  const strokeWidth = Math.max(3, Math.round(comp.height / 135));
+  const strokeWidth = Math.max(3, Math.round(shortSide(comp) / 135));
   const height = ARROW_HEAD + strokeWidth;
   return { ...place(comp, Math.round(comp.width / 2 - width / 2), Math.round(comp.height / 2 - height / 2), width, height), strokeWidth };
 }
@@ -71,8 +73,8 @@ function pill(comp: Size, text: string, fill: string, color: string): NewLayer[]
 }
 
 function lowerThird(comp: Size): NewLayer[] {
-  const barHeight = Math.max(24, Math.round(comp.height * 0.065));
-  const barWidth = Math.round(comp.width * 0.34);
+  const barHeight = Math.max(24, Math.round(shortSide(comp) * 0.065));
+  const barWidth = Math.round(Math.max(comp.width * 0.34, shortSide(comp) * 0.5));
   const barX = Math.round(comp.width * 0.05);
   const barY = Math.round(comp.height * 0.8);
   const inset = Math.round(barHeight * 0.3);
@@ -80,9 +82,10 @@ function lowerThird(comp: Size): NewLayer[] {
   const lineHeight = Math.round(fontSize * 1.2);
   const transitionIn: StudioTransition = { kind: "slideRight", duration: 10, delay: 0, easing: "easeOut" };
   return [
-    { kind: "shape", shape: "rect", patch: { box: { fill: "#4f8cff", stroke: null, radius: 6 }, ...place(comp, barX, barY, barWidth, barHeight), transitionIn } },
+    { kind: "shape", name: "Lower third bar", shape: "rect", patch: { box: { fill: "#4f8cff", stroke: null, radius: 6 }, ...place(comp, barX, barY, barWidth, barHeight), transitionIn } },
     {
       kind: "text",
+      name: "Lower third name",
       patch: {
         text: { text: "Your name", fontSize, fontWeight: 700, color: "#0b0d11", align: "left" },
         ...place(comp, barX + inset, barY + Math.round((barHeight - lineHeight) / 2), barWidth - 2 * inset, lineHeight),
@@ -102,7 +105,7 @@ function arrow(comp: Size): NewLayer[] {
 }
 
 function progressBar(comp: Size): NewLayer[] {
-  const height = Math.max(4, Math.round(comp.height * 0.012));
+  const height = Math.max(4, Math.round(shortSide(comp) * 0.012));
   return [
     {
       kind: "shape",
@@ -115,15 +118,15 @@ function progressBar(comp: Size): NewLayer[] {
 function quote(comp: Size): NewLayer[] {
   const [text] = line(comp, 0.36, 0.055, 12, { text: "“A line worth\nremembering.”", fontWeight: 500, fontStyle: "italic" }, {}, 1.3);
   const [from] = line(comp, 0.56, 0.026, 9, { text: "Who said it", fontWeight: 600, color: "#94a3b8" });
-  return [text, from];
+  return [{ ...text, name: "Quote" }, { ...from, name: "Quote source" }];
 }
 
 export const LIBRARY: readonly LibraryItem[] = [
   { id: "title", group: "text", section: "Styles", title: "Title", label: "Add a text layer", icon: "text", make: (comp) => line(comp, 0.4, 0.088, 12, { text: "Title", fontWeight: 800 }) },
   { id: "subtitle", group: "text", section: "Styles", title: "Subtitle", label: "Add a Subtitle", icon: "text", make: (comp) => line(comp, 0.52, 0.04, 10, { text: "Subtitle", fontWeight: 500, color: "#cbd5e1" }, {}, 1.4) },
   { id: "body", group: "text", section: "Styles", title: "Body", label: "Add body text", icon: "text", make: (comp) => line(comp, 0.42, 0.032, 9, { text: "Write a short paragraph here.\nTwo lines read best.", fontWeight: 400, align: "left", color: "#e2e8f0" }, {}, 1.4) },
-  { id: "outline", group: "text", section: "Styles", title: "Outline", label: "Add outlined text", icon: "text", make: (comp) => line(comp, 0.4, 0.1, 14, { text: "OUTLINE", fontWeight: 900, stroke: "#0b0d11", strokeWidth: Math.max(1, Math.round(comp.height * 0.006)), color: "#ffd54a" }) },
-  { id: "neon", group: "text", section: "Styles", title: "Glow", label: "Add glowing text", icon: "text", make: (comp) => line(comp, 0.4, 0.09, 13, { text: "Glow", fontWeight: 700, color: "#e0f2fe" }, { shadows: [{ color: "#38bdf8", x: 0, y: 0, blur: Math.max(8, Math.round(comp.height * 0.03)), inset: false }] }) },
+  { id: "outline", group: "text", section: "Styles", title: "Outline", label: "Add outlined text", icon: "text", make: (comp) => line(comp, 0.4, 0.1, 14, { text: "OUTLINE", fontWeight: 900, stroke: "#0b0d11", strokeWidth: Math.max(1, Math.round(shortSide(comp) * 0.006)), color: "#ffd54a" }) },
+  { id: "neon", group: "text", section: "Styles", title: "Glow", label: "Add glowing text", icon: "text", make: (comp) => line(comp, 0.4, 0.09, 13, { text: "Glow", fontWeight: 700, color: "#e0f2fe" }, { shadows: [{ color: "#38bdf8", x: 0, y: 0, blur: Math.max(8, Math.round(shortSide(comp) * 0.03)), inset: false }] }) },
   { id: "typewriter", group: "text", section: "Animated", title: "Typewriter", label: "Add typewriter text", icon: "text", make: (comp) => line(comp, 0.42, 0.055, 11, { text: "Typed as you watch", fontWeight: 600 }, { textAnimation: { in: { kind: "typewriter", unit: "character", duration: 1, stagger: 2, easing: "linear" } } }) },
   { id: "rise", group: "text", section: "Animated", title: "Rising words", label: "Add rising words", icon: "text", make: (comp) => line(comp, 0.42, 0.07, 12, { text: "Words rise in", fontWeight: 800 }, { textAnimation: { in: { kind: "rise", unit: "word", duration: 14, stagger: 5, easing: "easeOut" } } }) },
   { id: "pop", group: "text", section: "Animated", title: "Popping letters", label: "Add popping letters", icon: "text", make: (comp) => line(comp, 0.42, 0.09, 13, { text: "Pop!", fontWeight: 900, color: "#fda4af" }, { textAnimation: { in: { kind: "pop", unit: "character", duration: 12, stagger: 3, easing: "spring" } } }) },
@@ -132,7 +135,7 @@ export const LIBRARY: readonly LibraryItem[] = [
   { id: "ellipse", group: "shapes", section: "Shapes", title: "Ellipse", label: "Add an ellipse", icon: "shape", make: shape("ellipse") },
   { id: "triangle", group: "shapes", section: "Shapes", title: "Triangle", label: "Add a triangle", icon: "shape", make: shape("triangle") },
   { id: "star", group: "shapes", section: "Shapes", title: "Star", label: "Add a star", icon: "shape", make: shape("star", { box: { fill: "#ffd54a" } }) },
-  { id: "line", group: "shapes", section: "Shapes", title: "Line", label: "Add a line", icon: "shape", make: (comp) => [{ kind: "shape", shape: "line", patch: { ...place(comp, Math.round(comp.width * 0.3), Math.round(comp.height * 0.5), Math.round(comp.width * 0.4), Math.max(2, Math.round(comp.height * 0.02))), box: { fill: null, stroke: "#ffffff", strokeWidth: Math.max(2, Math.round(comp.height / 180)) } } }] },
+  { id: "line", group: "shapes", section: "Shapes", title: "Line", label: "Add a line", icon: "shape", make: (comp) => [{ kind: "shape", shape: "line", patch: { ...place(comp, Math.round(comp.width * 0.3), Math.round(comp.height * 0.5), Math.round(comp.width * 0.4), Math.max(2, Math.round(shortSide(comp) * 0.02))), box: { fill: null, stroke: "#ffffff", strokeWidth: Math.max(2, Math.round(shortSide(comp) / 180)) } } }] },
   { id: "arrow", group: "shapes", section: "Shapes", title: "Arrow", label: "Add an Arrow", icon: "shape", make: arrow },
   { id: "frame", group: "shapes", section: "Shapes", title: "Outline box", label: "Add an outline box", icon: "shape", make: shape("rect", { box: { fill: null, stroke: "#ffffff", strokeWidth: 3, radius: 8 } }) },
   { id: "lower-third", group: "elements", section: "Titles", title: "Lower third", label: "Add a Lower third", icon: "layers", make: lowerThird },
@@ -237,7 +240,7 @@ export function addFromLibrary(store: StudioStore, item: LibraryItem, at: { x?: 
   store.endGesture();
   store.dispatch({ type: "BEGIN_GESTURE", label: `Add ${item.title.toLowerCase()}` });
   const added: string[] = [];
-  for (const { kind, shape: form, patch } of layers) {
+  for (const { kind, name, shape: form, patch } of layers) {
     const id = `layer-${store.ui().nextId}`;
     const point = at.x !== undefined && at.y !== undefined && patch.x === undefined ? { x: at.x, y: at.y } : undefined;
     store.dispatch({ type: "ADD_LAYER", kind, ...(form === undefined ? {} : { shape: form }), ...(point === undefined ? {} : { at: point }), ...(at.frame === undefined ? {} : { from: at.frame }) });
@@ -245,10 +248,11 @@ export function addFromLibrary(store: StudioStore, item: LibraryItem, at: { x?: 
     if (layer === undefined) continue;
     added.push(id);
     const box = patch.x === undefined || patch.y === undefined ? {} : { x: Math.round(patch.x + moved.x), y: Math.round(patch.y + moved.y) };
-    store.dispatch({ type: "UPDATE_LAYER", id, patch: { ...fitting(patch, layer.duration), ...box } });
+    store.dispatch({ type: "UPDATE_LAYER", id, patch: { ...fitting(patch, layer.duration), ...box, ...(name === undefined ? {} : { name }) } });
   }
   added.forEach((id, index) => store.dispatch({ type: "SELECT_LAYER", id, extend: index > 0 }));
   store.dispatch({ type: "END_GESTURE" });
+  stageSettings(store).lastPressed.set("stage");
   if (at.frame === undefined) showArrived(store, added);
 }
 

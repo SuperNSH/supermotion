@@ -91,8 +91,8 @@ test("the studio window shows the live stage, the dock and the sidebar", async (
     "Split at playhead",
     "Safe areas",
     "Grid",
-    "Save the sidecar",
-    "Shortcuts",
+    "Save",
+    "Help",
     "Media",
     "Text",
     "Shapes",
@@ -132,7 +132,7 @@ test("the studio window shows the live stage, the dock and the sidebar", async (
   expect(app.count("text:Title safe")).toBe(0);
   expect(app.enabled("label:Undo the last edit")).toBe(false);
   expect(app.enabled("label:Redo the undone edit")).toBe(false);
-  expect(text(app, "id:save-status")).toBe("No sidecar yet");
+  expect(text(app, "id:save-status")).toBe("Not saved yet");
   expect(text(app, "id:stage-fonts")).toBe("Fonts: system fallback (no fonts directory was published)");
   expect(app.accessibility("label:Safe areas")?.selected).not.toBe(true);
   expect(app.accessibility("label:Grid")?.selected).not.toBe(true);
@@ -188,18 +188,18 @@ test("Add a Lower third drops a bar and a centred name, both selected, as one un
   const bar = app.viewStyle("id:shape-layer-1")!;
   expect([bar.backgroundColor?.toLowerCase().startsWith("#4f8cff"), bar.borderTopLeftRadius ?? 6], "the bar's fill and radius").toEqual([true, 6]);
   await app.press("id:left-tab-layers");
-  expect([app.accessibility("label:Select layer Shape 1")?.selected, app.accessibility("label:Select layer Text 2")?.selected], "both selected").toEqual([true, true]);
-  await app.press("label:Select layer Shape 1");
+  expect([app.accessibility("label:Select layer Lower third bar")?.selected, app.accessibility("label:Select layer Lower third name")?.selected], "both selected").toEqual([true, true]);
+  await app.press("label:Select layer Lower third bar");
   await app.press("id:tab-inspector");
   expect([...box(app), insideComp(app), num(app, "start"), num(app, "duration"), num(app, "radius"), color(app)?.toLowerCase()]).toEqual([16, 144, 109, 24, true, 10, 50, 6, "#4f8cff"]);
   await app.press("id:left-tab-layers");
-  await app.press("label:Select layer Text 2");
+  await app.press("label:Select layer Lower third name");
   await app.press("id:tab-inspector");
   expect(app.value("id:inspector-text")).toBe("Your name");
   expect([...box(app), insideComp(app), num(app, "font-size"), num(app, "line-height")]).toEqual([23, 150, 95, 13, true, 11, 1.2]);
   expect([picked(app, "font-weight"), centred(app), color(app, "color")?.toLowerCase()]).toEqual(["Bold", false, "#0b0d11"]);
   await app.press("id:left-tab-layers");
-  await app.press("label:Select layer Shape 1");
+  await app.press("label:Select layer Lower third bar");
   await app.press("id:tab-animate");
   expect([picked(app, "in-transition"), num(app, "in-duration"), picked(app, "in-easing")]).toEqual(["Slide Right", 10, "Ease out"]);
   await undoRevertsTheWholePreset(app, 2);
@@ -430,7 +430,7 @@ test("the top bar reports unsaved edits over an earlier save", async () => {
   expect(text(app, "id:save-status")).toBe("Unsaved changes");
   if (!(await onRealHost(app))) return;
   await app.press("label:Point the sidecar at a file");
-  await app.press("label:Save the sidecar");
+  await app.press("label:Save");
   await app.waitUntil(() => app.shows("text:Saved studio-save.studio.json"), { timeout: 5000 });
   await add(app, "Add a shape layer");
   expect([app.shows("text:Unsaved changes"), app.shows("text:Saved studio-save.studio.json")]).toEqual([true, false]);
@@ -439,7 +439,7 @@ test("the top bar reports unsaved edits over an earlier save", async () => {
 
 test("while the sidecar's first read is pending, Save and Export are off, the status says it is loading, and nothing is written until the read settles", async () => {
   const app = await open("./pending.tsx", { width: 1175, height: 800, platform: "macos" });
-  expect([text(app, "id:pending-load"), text(app, "id:pending-writes"), text(app, "id:save-status"), app.shows("text:No sidecar yet")]).toEqual(["idle", "0", "Loading scene.studio.json…", false]);
+  expect([text(app, "id:pending-load"), text(app, "id:pending-writes"), text(app, "id:save-status"), app.shows("text:Not saved yet")]).toEqual(["idle", "0", "Loading scene.studio.json…", false]);
   expect([app.enabled("id:top-save"), app.enabled("id:top-export")]).toEqual([false, false]);
   await app.keyboard.press("mod+s");
   expect([text(app, "id:pending-writes"), text(app, "id:save-status")]).toEqual(["0", "Not saved: the sidecar is still loading"]);
@@ -533,11 +533,11 @@ test("saveStatusText orders saving, save errors, load errors, loading, saved but
   expect(saveStatusText(store({ saveStatus: () => "error", saveError: () => "disk full", dirty: () => true }))).toEqual({ text: "Not saved: disk full", color: UI.danger });
   expect(saveStatusText(store({ loadStatus: () => "error", loadError: () => "bad json", dirty: () => true }))).toEqual({ text: "Not loaded: bad json. The file was left unchanged; Save and Export are off until it loads.", color: UI.danger });
   expect(saveStatusText(store({ loadStatus: () => "error", loadError: () => "bad json", saveStatus: () => "error", saveError: () => "the sidecar could not be loaded, so it was left unchanged (bad json)", dirty: () => true }))).toEqual({ text: "Not saved: the sidecar could not be loaded, so it was left unchanged (bad json)", color: UI.danger });
-  expect(saveStatusText(store({ loadStatus: () => "missing" }))).toEqual({ text: "No sidecar yet", color: UI.textTertiary });
+  expect(saveStatusText(store({ loadStatus: () => "missing" }))).toEqual({ text: "Not saved yet", color: UI.textTertiary });
   expect(saveStatusText(store({ loadStatus: () => "loaded" }))).toEqual({ text: "Loaded reel.studio.json", color: UI.textSecondary });
   expect(saveStatusText(store({ loadStatus: () => "idle", dirty: () => true }))).toEqual({ text: "Loading reel.studio.json…", color: UI.textSecondary });
   expect(saveStatusText(store({ loadStatus: () => "idle", saveStatus: () => "error", saveError: () => "the sidecar is still loading" }))).toEqual({ text: "Not saved: the sidecar is still loading", color: UI.danger });
-  expect(saveStatusText(store({}))).toEqual({ text: "No sidecar yet", color: UI.textTertiary });
+  expect(saveStatusText(store({}))).toEqual({ text: "Not saved yet", color: UI.textTertiary });
 });
 
 test("an ellipse, triangle or star remounts its canvas when its fill or stroke changes", async () => {

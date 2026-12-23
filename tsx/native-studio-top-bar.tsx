@@ -24,7 +24,7 @@ export function saveStatusText(store: StudioStore): { text: string; color: strin
   if (store.dirty()) return { text: "Unsaved changes", color: UI.warning };
   if (store.saveStatus() === "saved") return { text: `Saved ${file}`, color: UI.success };
   if (store.loadStatus() === "loaded") return { text: `Loaded ${file}`, color: UI.textSecondary };
-  return { text: "No sidecar yet", color: UI.textTertiary };
+  return { text: "Not saved yet", color: UI.textTertiary };
 }
 
 function saveStatusWord(store: StudioStore): string {
@@ -46,6 +46,7 @@ function CommandButton(props: { commands: Commands; id: string; testID?: string;
       shortcut={command().shortcut}
       selected={props.toggle ? () => command().checked?.() ?? false : undefined}
       disabled={() => !(command().enabled?.() ?? true)}
+      needs={command().needs}
       onPress={() => command().run()}
     />
   );
@@ -67,7 +68,7 @@ export function TopBar(props: { app: StudioApp; commands: Commands }): JSX.Eleme
         <View style={{ width: 132, flexShrink: 1 }}>
           <Select testID="top-composition" label="Composition" options={() => store.ui().comps.map((comp) => ({ value: comp.id, label: comp.id }))} value={() => store.comp()?.id ?? null} onChange={(id) => store.dispatch({ type: "SWITCH_COMP", id })} />
         </View>
-        <IconButton testID="top-save" icon="save" label="Save the sidecar" shortcut="mod+s" color={() => (store.dirty() ? UI.warning : UI.textSecondary)} disabled={() => saveBlocked(store.loadStatus(), store.saveStatus())} onPress={() => save(store)} />
+        <IconButton testID="top-save" icon="save" label="Save" shortcut="mod+s" color={() => (store.dirty() ? UI.warning : UI.textSecondary)} disabled={() => saveBlocked(store.loadStatus(), store.saveStatus())} onPress={() => save(store)} />
         <CommandButton commands={commands} id="edit.undo" label="Undo the last edit" />
         <CommandButton commands={commands} id="edit.redo" label="Redo the undone edit" />
         <Rule />
@@ -95,7 +96,7 @@ export function TopBar(props: { app: StudioApp; commands: Commands }): JSX.Eleme
         />
         <IconButton icon="sidebarLeft" label="Show the left panel" selected={() => studioLayout().leftOpen} onPress={() => setLayout({ leftOpen: !studioLayout().leftOpen })} />
         <IconButton icon="sidebarRight" label="Show the right panel" selected={() => studioLayout().rightOpen} onPress={() => setLayout({ rightOpen: !studioLayout().rightOpen })} />
-        <IconButton icon="help" label="Shortcuts" shortcut="shift+/" selected={() => app.dialog() === "shortcuts"} onPress={() => app.dialog.set("shortcuts")} />
+        <CommandButton commands={commands} id="app.help" />
         <Button testID="top-export" label="Export" icon="export" tone="primary" disabled={() => !canExport(store)} onPress={() => openExport(app)} style={{ marginLeft: SPACE.xs }} />
       </View>
     </View>

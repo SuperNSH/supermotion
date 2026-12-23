@@ -1,4 +1,4 @@
-import { Notifications, computed, effect, signal, untracked, type Signal } from "nsh";
+import { Notifications, computed, effect, openUrl, signal, untracked, type Signal } from "nsh";
 import { openPath, revealPath, type WindowRef } from "nsh/desktop";
 
 import { directoryOf, diskFiles, fileName, wallClock, type StudioFiles } from "./native-studio-files";
@@ -102,15 +102,36 @@ export function projectRoot(app: StudioApp): string {
   return app.host?.projectRoot ?? directoryOf(app.store.entryPath() ?? "");
 }
 
+const EDITOR_URL = { vscode: "vscode://file", cursor: "cursor://file", zed: "zed://file" } as const;
+
+export async function openSource(app: StudioApp, place: { file: string | null; line: number | null; column: number | null }): Promise<void> {
+  const file = place.file ?? app.store.entryPath();
+  if (file === null) return;
+  const path = file.startsWith("/") || /^[a-z]:/i.test(file) ? file : `${projectRoot(app)}/${file}`;
+  const { sourceEditor } = untracked(studioPrefs);
+  if (sourceEditor !== "default") {
+    const opened = await openUrl(`${EDITOR_URL[sourceEditor]}${encodeURI(path)}:${place.line ?? 1}:${place.column ?? 1}`).catch(() => null);
+    if (opened?.opened === true) return;
+  }
+  await openFile(path);
+}
+
 export function canExport(store: StudioStore): boolean {
   const load = store.loadStatus();
   return store.comp() !== null && (load === "loaded" || load === "missing");
 }
 
+const settingsBefore = new WeakMap<StudioApp, ExportSettings>();
+
 export function openExport(app: StudioApp, changes: Partial<ExportSettings> = {}): void {
   const scene = untracked(app.scene);
   if (scene === null) return;
-  const settings = { ...untracked(app.exportSettings), ...changes };
+  const kept = settingsBefore.get(app) ?? untracked(app.exportSettings);
+  if (Object.keys(changes).length === 0) settingsBefore.delete(app);
+  else settingsBefore.set(app, kept);
+  const marked = scene.marks.in !== null || scene.marks.out !== null;
+  const range = kept.format === "still" ? "frame" : marked ? "marks" : "all";
+  const settings: ExportSettings = { ...kept, range, ...changes };
   const output = numbered(suggestedOutput(settings, scene.comp.id, `${projectRoot(app)}/out`), (path) => untracked(() => app.exports.writes(path)));
   app.exportSettings.set({ ...settings, output });
   app.dialog.set("export");

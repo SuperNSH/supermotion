@@ -1,8 +1,9 @@
-import { untracked, type Point } from "nsh";
+import { Clipboard, untracked, type Point } from "nsh";
 
 import type { HostMediaKind, StudioHost } from "./native-studio-host";
 import type { StudioKind, StudioLayer } from "./native-studio-model";
 import { toast } from "./native-studio-panels";
+import { stageSettings } from "./native-studio-stage-view";
 import type { StudioStore } from "./native-studio-store";
 
 export type MediaDrag = { kind: "media"; path: string; mediaKind: HostMediaKind };
@@ -11,6 +12,7 @@ export type MediaPlace = { at?: Point; from?: number; index?: number; parent?: s
 
 export const LAYER_KIND_OF: Partial<Record<HostMediaKind, StudioKind>> = { image: "image", video: "video", audio: "audio", captions: "caption" };
 export const STILL_SECONDS = 4;
+const LENGTH_TOLD_MS = 10_000;
 
 export function mediaDrag(value: unknown): MediaDrag | null {
   if (typeof value !== "object" || value === null) return null;
@@ -24,6 +26,22 @@ export function layerNameOf(path: string): string {
 
 export function reportUnread(path: string): (error: unknown) => void {
   return (error) => void toast({ title: `${path.slice(path.lastIndexOf("/") + 1)} could not be added`, message: error instanceof Error ? error.message : String(error), tone: "danger" });
+}
+
+const longestTold = new WeakMap<StudioStore, number>();
+
+function tellOfTheRest(store: StudioStore, path: string, needed: number): void {
+  const comp = untracked(store.comp);
+  if (comp === null || needed <= Math.max(comp.duration, longestTold.get(store) ?? 0)) return;
+  longestTold.set(store, needed);
+  const setting = `durationInFrames={${needed}}`;
+  toast({
+    title: `${path.slice(path.lastIndexOf("/") + 1)} is longer than the composition`,
+    message: `It ends with the composition, after ${(comp.duration / comp.fps).toFixed(1)} s. Set ${setting} in the <Composition> tag to have all of it.`,
+    tone: "info",
+    timeout: LENGTH_TOLD_MS,
+    action: { label: "Copy the length", run: () => void Clipboard.writeText(setting).catch(() => {}) },
+  });
 }
 
 export async function addMedia(store: StudioStore, host: MediaHost | null, media: { path: string; mediaKind: HostMediaKind }, place: MediaPlace = {}): Promise<StudioLayer | null> {
@@ -45,5 +63,7 @@ export async function addMedia(store: StudioStore, host: MediaHost | null, media
   const added = untracked(store.layers).find((candidate) => !before.includes(candidate)) ?? null;
   if (added !== null) store.dispatch({ type: "UPDATE_LAYER", id: added.id, patch: { name: layerNameOf(path) } });
   store.endGesture();
+  if (added !== null && kind !== "image") tellOfTheRest(store, path, added.from + duration);
+  stageSettings(store).lastPressed.set(at === undefined ? "timeline" : "stage");
   return added;
 }

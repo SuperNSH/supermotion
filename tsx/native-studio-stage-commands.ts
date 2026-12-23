@@ -5,7 +5,9 @@ import type { IconName } from "./native-studio-icons";
 import type { StudioCommand } from "./native-studio-commands";
 import { ALIGN_COMMANDS, DISTRIBUTE_COMMANDS, FLIP_COMMANDS, MATCH_COMMANDS } from "./native-studio-inspector-commands";
 import type { StudioStore } from "./native-studio-store";
-import { NUDGE, NUDGE_BIG, type StudioAction, type StudioTool } from "./native-studio-state";
+import { layerById, lockedIn, NUDGE, NUDGE_BIG, type StudioAction, type StudioTool } from "./native-studio-state";
+import { keysShown } from "./native-studio-prefs";
+import { item as clipItem, lockItem, shownItem } from "./native-studio-timeline-menus";
 import { beginTextEdit, editSelectedText } from "./native-studio-stage-session";
 import { moveMany, transformStart } from "./native-studio-stage-transform";
 import {
@@ -61,11 +63,13 @@ export type StageCommand = {
   enabled?: (store: StudioStore) => boolean;
   checked?: (store: StudioStore) => boolean;
   danger?: boolean;
+  needs?: string;
 };
 
 const LINE: MenuItem = { type: "separator" };
 
 const picked = (store: StudioStore): boolean => store.selection().length > 0;
+const selectable = (store: StudioStore): boolean => store.layers().some((layer) => !lockedIn(store.layers(), layer));
 const free = (store: StudioStore): boolean => movableOnStage(store).length > 0;
 
 function single(store: StudioStore, action: StudioAction): void {
@@ -75,15 +79,6 @@ function single(store: StudioStore, action: StudioAction): void {
 
 function act(action: StudioAction): (store: StudioStore) => void {
   return (store) => single(store, action);
-}
-
-function each(make: (id: string) => StudioAction, label: string): (store: StudioStore) => void {
-  return (store) => {
-    store.endGesture();
-    store.dispatch({ type: "BEGIN_GESTURE", label });
-    for (const id of store.selection()) store.dispatch(make(id));
-    store.endGesture();
-  };
 }
 
 export function nudge(store: StudioStore, dx: number, dy: number): void {
@@ -105,8 +100,16 @@ function tool(name: StudioTool, title: string, icon: IconName, shortcut: string)
   return { id: `stage.tool.${name}`, title, section: "Tools", icon, shortcut, run: act({ type: "SELECT_TOOL", tool: name }), checked: (store) => store.tool() === name };
 }
 
+function canReorder(store: StudioStore, up: boolean): boolean {
+  const layers = store.layers();
+  const layer = store.selection().length === 1 ? layerById(layers, store.selection()[0]) : undefined;
+  if (layer === undefined || lockedIn(layers, layer)) return false;
+  const siblings = layers.filter(({ parent }) => parent === layer.parent);
+  return siblings.at(up ? -1 : 0) !== layer;
+}
+
 function reorder(dir: "up" | "down" | "front" | "back", title: string, icon: IconName, shortcut: string): StageCommand {
-  return { id: `stage.order.${dir}`, title, section: "Arrange", icon, shortcut, run: (store) => single(store, { type: "REORDER_LAYER", id: store.selection()[0], dir }), enabled: (store) => store.selection().length === 1 };
+  return { id: `stage.order.${dir}`, title, section: "Arrange", icon, shortcut, run: (store) => single(store, { type: "REORDER_LAYER", id: store.selection()[0], dir }), enabled: (store) => canReorder(store, dir === "up" || dir === "front"), needs: dir === "up" || dir === "front" ? "Select one unlocked layer that is under another" : "Select one unlocked layer that is over another" };
 }
 
 const NUDGES: readonly StageCommand[] = [
@@ -124,6 +127,7 @@ const NUDGES: readonly StageCommand[] = [
       repeat: true,
       run: (store) => nudge(store, Number(x) * by, Number(y) * by),
       enabled: (store) => stageSettings(store).lastPressed() === "stage" && free(store),
+      needs: "Click an unlocked layer on the stage",
     }),
   ),
 );
@@ -134,17 +138,17 @@ export const stageCommandList: readonly StageCommand[] = [
   tool("shape", "Shape tool", "shape", "r"),
   tool("badge", "Badge tool", "badge", "b"),
   tool("hand", "Hand tool", "hand", "h"),
-  { id: "stage.selectAll", title: "Select all", section: "Select", shortcut: "mod+a", run: act({ type: "SELECT_ALL" }) },
-  { id: "stage.invert", title: "Invert selection", section: "Select", shortcut: "mod+shift+i", run: act({ type: "INVERT_SELECTION" }) },
-  { id: "stage.deselect", title: "Deselect", section: "Select", shortcut: "mod+shift+a", run: act({ type: "CLEAR_SELECTION" }), enabled: picked },
+  { id: "stage.selectAll", title: "Select all", section: "Select", shortcut: "mod+a", run: act({ type: "SELECT_ALL" }), enabled: selectable, needs: "There is no unlocked layer" },
+  { id: "stage.invert", title: "Invert selection", section: "Select", shortcut: "mod+shift+i", run: act({ type: "INVERT_SELECTION" }), enabled: selectable, needs: "There is no unlocked layer" },
+  { id: "stage.deselect", title: "Deselect", section: "Select", shortcut: "mod+shift+a", run: act({ type: "CLEAR_SELECTION" }), enabled: picked, needs: "Select a layer" },
   { id: "stage.enclose", title: "Marquee selects only enclosed layers", section: "Select", run: toggleEnclose, checked: (store) => stageSettings(store).encloses() },
-  { id: "stage.open", title: "Edit text or enter group", section: "Select", shortcut: "enter", run: openSelected, enabled: (store) => canEditText(store) || canEnterGroup(store) || canCrop(store) },
-  { id: "stage.enterGroup", title: "Enter group", section: "Select", run: enterGroup, enabled: canEnterGroup },
-  { id: "stage.leaveGroup", title: "Leave group", section: "Select", shortcut: "shift+enter", run: leaveGroup, enabled: insideGroup },
-  { id: "stage.editText", title: "Edit text", section: "Edit", icon: "text", run: editSelectedText, enabled: canEditText },
-  { id: "stage.crop", title: "Crop", section: "Edit", shortcut: "shift+c", run: toggleCropMode, enabled: canCrop, checked: (store) => stageSettings(store).mode()?.kind === "crop" },
-  { id: "stage.mask", title: "Edit mask", section: "Edit", icon: "mask", shortcut: "shift+m", run: toggleMaskMode, enabled: canMask, checked: (store) => stageSettings(store).mode()?.kind === "mask" },
-  { id: "stage.removeMask", title: "Remove mask", section: "Edit", run: removeMask, enabled: (store) => canMask(store) && store.selected()[0]?.mask !== null },
+  { id: "stage.open", title: "Edit text or enter group", section: "Select", shortcut: "enter", run: openSelected, enabled: (store) => canEditText(store) || canEnterGroup(store) || canCrop(store), needs: "Select one unlocked text, badge, group, picture or video" },
+  { id: "stage.enterGroup", title: "Enter group", section: "Select", run: enterGroup, enabled: canEnterGroup, needs: "Select one group that is not locked" },
+  { id: "stage.leaveGroup", title: "Leave group", section: "Select", shortcut: "shift+enter", run: leaveGroup, enabled: insideGroup, needs: "Enter a group first" },
+  { id: "stage.editText", title: "Edit text", section: "Edit", icon: "text", run: editSelectedText, enabled: canEditText, needs: "Select one text, badge or caption layer that is not locked" },
+  { id: "stage.crop", title: "Crop", section: "Edit", shortcut: "shift+c", run: toggleCropMode, enabled: canCrop, checked: (store) => stageSettings(store).mode()?.kind === "crop", needs: "Select one picture or video that is not locked" },
+  { id: "stage.mask", title: "Edit mask", section: "Edit", icon: "mask", shortcut: "shift+m", run: toggleMaskMode, enabled: canMask, checked: (store) => stageSettings(store).mode()?.kind === "mask", needs: "Select one unlocked layer that is not sound" },
+  { id: "stage.removeMask", title: "Remove mask", section: "Edit", run: removeMask, enabled: (store) => canMask(store) && store.selected()[0]?.mask !== null, needs: "Select one unlocked layer that has a mask" },
   ...ALIGN_COMMANDS,
   ...DISTRIBUTE_COMMANDS,
   ...MATCH_COMMANDS,
@@ -161,13 +165,13 @@ export const stageCommandList: readonly StageCommand[] = [
   { id: "stage.zoom50", title: "Zoom to 50%", section: "View", shortcut: "mod+1", run: zoomToScale(0.5) },
   { id: "stage.zoom100", title: "Zoom to 100%", section: "View", shortcut: "mod+0", run: zoomToScale(1) },
   { id: "stage.zoom200", title: "Zoom to 200%", section: "View", shortcut: "mod+2", run: zoomToScale(2) },
-  { id: "stage.zoomSelection", title: "Zoom to the selection", section: "View", shortcut: "shift+f", run: zoomSelection, enabled: picked },
+  { id: "stage.zoomSelection", title: "Zoom to the selection", section: "View", shortcut: "shift+f", run: zoomSelection, enabled: picked, needs: "Select a layer" },
   { id: "stage.fullscreen", title: "Full-screen preview", section: "View", shortcut: "mod+shift+f", run: toggleFullscreen, checked: (store) => stageSettings(store).fullscreen() },
   { id: "stage.snapping", title: "Snap on the stage", section: "View", icon: "snap", shortcut: "shift+n", run: toggleSnapping, checked: (store) => stageSettings(store).snapping() },
   { id: "stage.rulers", title: "Rulers", section: "View", shortcut: "shift+r", run: toggleRulers, checked: (store) => stageSettings(store).rulers() },
   { id: "stage.guides", title: "Guides", section: "View", shortcut: "mod+;", run: toggleGuides, checked: (store) => stageSettings(store).guidesShown() },
   { id: "stage.lockGuides", title: "Lock guides", section: "View", icon: "lock", shortcut: "mod+alt+;", run: toggleGuidesLocked, checked: (store) => stageSettings(store).guidesLocked() },
-  { id: "stage.clearGuides", title: "Delete all guides", section: "View", danger: true, run: clearGuides, enabled: (store) => !stageSettings(store).guidesLocked() && guidesOf(store).x.length + guidesOf(store).y.length > 0 },
+  { id: "stage.clearGuides", title: "Delete all guides", section: "View", danger: true, run: clearGuides, enabled: (store) => !stageSettings(store).guidesLocked() && guidesOf(store).x.length + guidesOf(store).y.length > 0, needs: "There are no guides, or they are locked" },
   { id: "stage.grid", title: "Grid", section: "View", icon: "grid", shortcut: "g", run: act({ type: "TOGGLE_GRID" }), checked: (store) => store.ui().grid },
   { id: "stage.safe", title: "Safe areas", section: "View", icon: "safeArea", shortcut: "s", run: act({ type: "TOGGLE_SAFE" }), checked: (store) => store.ui().safeAreas },
   { id: "stage.checkerboard", title: "Checkerboard behind transparency", section: "View", run: toggleCheckerboard, checked: (store) => stageSettings(store).checkerboard() },
@@ -202,7 +206,7 @@ function item(store: StudioStore, id: string, title?: string): MenuItem {
   const command = stageCommand(id);
   return {
     label: title ?? command.title,
-    shortcut: command.shortcut,
+    shortcut: keysShown(command),
     disabled: !(command.enabled?.(store) ?? true),
     checked: command.checked?.(store),
     destructive: command.danger,
@@ -230,24 +234,22 @@ export function layerMenu(store: StudioStore, under: readonly string[]): MenuIte
     item(store, "stage.mask"),
     ...(first?.mask == null ? [] : [item(store, "stage.removeMask")]),
     LINE,
-    plain(store, "Cut", (at) => {
-      single(at, { type: "COPY_SELECTED" });
-      single(at, { type: "DELETE_SELECTED" });
-    }, { shortcut: "mod+x" }),
-    plain(store, "Copy", act({ type: "COPY_SELECTED" }), { shortcut: "mod+c" }),
-    plain(store, "Paste", act({ type: "PASTE_CLIPBOARD" }), { shortcut: "mod+v", disabled: store.ui().clipboard.length === 0 }),
-    plain(store, "Duplicate", act({ type: "DUPLICATE_SELECTED" }), { shortcut: "mod+d" }),
-    plain(store, "Delete", act({ type: "DELETE_SELECTED" }), { shortcut: "backspace", destructive: true, disabled: !free(store) }),
+    clipItem(store, "timeline.cut"),
+    clipItem(store, "timeline.copy"),
+    clipItem(store, "timeline.paste"),
+    clipItem(store, "timeline.duplicate"),
+    clipItem(store, "timeline.delete"),
     LINE,
     ...layersUnder(store, under),
     { label: "Order", submenu: ["front", "up", "down", "back"].map((dir) => item(store, `stage.order.${dir}`)) },
     { label: "Align", submenu: [...["left", "centerH", "right"].map((edge) => item(store, `stage.align.${edge}`)), LINE, ...["top", "centerV", "bottom"].map((edge) => item(store, `stage.align.${edge}`)), LINE, item(store, "stage.distribute.horizontal"), item(store, "stage.distribute.vertical"), item(store, "stage.matchWidth"), item(store, "stage.matchHeight")] },
     { label: "Flip", submenu: [item(store, "stage.flipHorizontal"), item(store, "stage.flipVertical")] },
     LINE,
-    plain(store, "Group", act({ type: "GROUP_SELECTED" }), { shortcut: "mod+g" }),
-    plain(store, "Ungroup", act({ type: "UNGROUP_SELECTED" }), { shortcut: "mod+shift+g", disabled: !store.selected().some((layer) => layer.kind === "group") }),
-    plain(store, first?.locked === true ? "Unlock" : "Lock", each((id) => ({ type: "TOGGLE_LOCK", id }), "Lock or unlock")),
-    plain(store, "Hide", each((id) => ({ type: "TOGGLE_VISIBLE", id }), "Hide")),
+    clipItem(store, "timeline.group"),
+    clipItem(store, "timeline.ungroup"),
+    clipItem(store, "timeline.rename"),
+    shownItem(store),
+    lockItem(store),
     LINE,
     item(store, "stage.zoomSelection"),
   ];
@@ -309,7 +311,7 @@ export function viewMenu(store: StudioStore): MenuItem[] {
 export function emptyMenu(store: StudioStore, at: Point): MenuItem[] {
   return [
     addMenu(store, at),
-    plain(store, "Paste", act({ type: "PASTE_CLIPBOARD" }), { shortcut: "mod+v", disabled: store.ui().clipboard.length === 0 }),
+    clipItem(store, "timeline.paste"),
     LINE,
     item(store, "stage.selectAll"),
     item(store, "stage.invert"),

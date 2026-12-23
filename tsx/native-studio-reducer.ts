@@ -698,7 +698,7 @@ function newBox(kind: StudioKind, comp: StudioComp, size: unknown): Box {
     case "text":
       return { x: comp.width * 0.1, y: comp.height * 0.44, width: comp.width * 0.8, height: comp.height * 0.12 };
     case "shape":
-      return { x: comp.width * 0.36, y: comp.height * 0.3, width: comp.width * 0.28, height: comp.height * 0.4 };
+      return centred(comp.width * 0.28, Math.min(comp.height * 0.4, comp.width * 0.28), comp);
     case "caption":
       return { x: comp.width * 0.1, y: comp.height * 0.76, width: comp.width * 0.8, height: comp.height * 0.18 };
     case "image":
@@ -712,20 +712,22 @@ function newBox(kind: StudioKind, comp: StudioComp, size: unknown): Box {
   }
 }
 
+const shortSide = (comp: StudioComp): number => Math.min(comp.width, comp.height);
+
 function newStyle(base: StudioLayer, comp: StudioComp): Partial<StudioLayer> {
-  if (base.kind === "text") return { text: { ...(base.text as StudioTextStyle), text: "Title", fontSize: Math.round(comp.height / 11) } };
-  if (base.kind === "caption") return { text: { ...(base.text as StudioTextStyle), fontSize: Math.round(comp.height / 15) } };
+  if (base.kind === "text") return { text: { ...(base.text as StudioTextStyle), text: "Title", fontSize: Math.round(shortSide(comp) / 11) } };
+  if (base.kind === "caption") return { text: { ...(base.text as StudioTextStyle), fontSize: Math.round(shortSide(comp) / 15) } };
   if (base.kind === "image") return { fit: "contain", box: { fill: null, stroke: null, strokeWidth: 0, radius: 0, corners: null } };
   if (base.kind === "video") return { fit: "contain" };
   if (base.kind !== "shape") return {};
-  return { box: { fill: "#86aaff", stroke: null, strokeWidth: Math.max(2, Math.round(comp.height / 90)), radius: base.shape === "rect" ? Math.round(comp.height * 0.04) : null, corners: null } };
+  return { box: { fill: "#86aaff", stroke: null, strokeWidth: Math.max(2, Math.round(shortSide(comp) / 90)), radius: base.shape === "rect" ? Math.round(shortSide(comp) * 0.04) : null, corners: null } };
 }
 
 function boxAround(layer: StudioLayer, at: { x: number; y: number }, comp: StudioComp): Partial<StudioLayer> {
   let { width, height } = layer;
   const changes: Partial<StudioLayer> = {};
   if (layer.kind === "text") {
-    const fontSize = Math.round(comp.height / 11);
+    const fontSize = Math.round(shortSide(comp) / 11);
     [width, height] = [Math.min(comp.width * 0.5, 480), Math.round(fontSize * 1.3)];
     changes.text = { ...(layer.text as StudioTextStyle), fontSize, align: "center" };
   } else if (layer.kind === "shape") {

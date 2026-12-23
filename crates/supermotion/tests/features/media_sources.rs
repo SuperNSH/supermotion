@@ -133,6 +133,26 @@ fn a_plain_import_of_a_file_the_bundler_cannot_read_names_the_url_import() {
 }
 
 #[test]
+fn video_containers_the_bundler_does_not_list_play_through_a_url_import() {
+    if !ffmpeg_installed() {
+        return;
+    }
+    let dir = scratch("video-containers");
+    let red = ["-f", "lavfi", "-i", "color=red:s=160x120:r=30:d=1", "-c:v", "mpeg4", "-q:v", "2"];
+    for (name, format) in [("clip.mkv", "matroska"), ("clip.avi", "avi"), ("clip.mts", "mpegts"), ("clip.ts", "mpegts")]
+    {
+        ffmpeg(dir.path(), &[&red[..], &["-f", format, name]].concat());
+        let scene = "<Video muted src={clip} style={box} />";
+        let plain = write_entry(dir.path(), &format!("import clip from \"./{name}\";"), scene);
+        let error = render_frames(&FramesJob::new(&plain, dir.path().join("plain")), |_| {}).unwrap_err().to_string();
+        assert!(error.contains(&format!("\"./{name}?url\"")), "{name}: {error}");
+        let url = write_entry(dir.path(), &format!("import clip from \"./{name}?url\";"), scene);
+        let shown = centre(&frames(&url, &dir.path().join("url"), 2)[5]);
+        assert!(shown[0] > 240 && shown[1] < 12 && shown[2] < 12, "{name}: {shown:?}");
+    }
+}
+
+#[test]
 fn data_uris_play_as_sound_and_avif_and_heic_pictures_are_drawn() {
     if !ffmpeg_installed() {
         return;

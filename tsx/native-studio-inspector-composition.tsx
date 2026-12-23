@@ -7,6 +7,7 @@ import type { InspectorSession } from "./native-studio-inspector-session";
 import { Button, ColorField, EmptyState, FIGURES, IconButton, NumberField, PropertyGrid, PropertyRow, RADIUS, Select, SPACE, Switch, TextField, toast, TYPE, UI, type RowExtras } from "./native-studio-kit";
 import { documentProps, emptyValue, propFields, propsProblem, type PropNotes, type PropShape } from "./native-studio-props";
 import { sameData } from "./native-studio-state";
+import { appOf, openSource } from "./native-studio-app";
 import { timecode } from "./playback";
 
 const SIZES = [
@@ -199,6 +200,10 @@ function CompositionFacts(props: { session: InspectorSession }) {
       <PropertyRow label="Copy a size" tooltip="These settings live in the composition's <Composition> tag">
         <Select label="Copy a size for the Composition tag" testID="inspector-size-preset" placeholder="Choose a size" options={SIZES} value={null} onChange={copySize} />
       </PropertyRow>
+      <Text style={{ ...TYPE.small, color: UI.textTertiary, paddingTop: SPACE.xs }}>{"Size, frame rate, length and background are set in the <Composition> tag of your file."}</Text>
+      <View style={{ flexDirection: "row", paddingTop: SPACE.sm }}>
+        <Button label="Open the file" icon="file" size="sm" disabled={() => store.entryPath() === null} onPress={() => void openSource(appOf(store), { file: null, line: null, column: null })} />
+      </View>
     </PropertyGrid>
   );
 }

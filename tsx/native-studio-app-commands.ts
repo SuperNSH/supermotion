@@ -9,6 +9,7 @@ import { LEFT_TABS, setLayout, setPrefs, studioLayout, studioPrefs, useWorkspace
 import { NUDGE_BIG, STUDIO_TABS, unlistedDocuments, type StudioAction, type StudioTab } from "./native-studio-state";
 import { copyStudioTsx, type StudioStore } from "./native-studio-store";
 import { reportImport } from "./native-studio-media";
+import { FOLLOW_TITLES, FORMAT_TITLES, ROW_TITLES } from "./native-studio-timeline-commands";
 
 export const LEFT_TITLES: Record<LeftTab, string> = { media: "Media", text: "Text", shapes: "Shapes", elements: "Elements", effects: "Effects", captions: "Captions", layers: "Layers" };
 export const TAB_TITLES: Record<StudioTab, string> = { inspector: "Style", animate: "Motion", markers: "Markers", history: "History", problems: "Problems" };
@@ -25,6 +26,7 @@ const step = (by: number) => (store: StudioStore): void => {
   store.endGesture();
   store.dispatch({ type: "SEEK", frame: store.frame() + by });
 };
+const NO_COMP = "This file has no composition";
 const hasComp = (store: StudioStore): boolean => store.comp() !== null;
 const hasFile = (store: StudioStore): boolean => store.sidecarPath() !== null;
 const canSave = (store: StudioStore): boolean => store.saveStatus() !== "saving";
@@ -41,7 +43,7 @@ export async function importMedia(store: StudioStore): Promise<void> {
 
 async function copyTsx(store: StudioStore): Promise<void> {
   const result = await copyStudioTsx(store);
-  toast(result === "failed" ? { title: "The overlay was not copied", tone: "danger" } : { title: "Overlay copied as TSX", tone: "success" });
+  toast(result === "failed" ? { title: "The layers were not copied", tone: "danger" } : { title: "Layers copied as TSX", tone: "success" });
 }
 
 function switchWorkspace(store: StudioStore, name: WorkspaceName): void {
@@ -50,18 +52,18 @@ function switchWorkspace(store: StudioStore, name: WorkspaceName): void {
 }
 
 const SHELL_COMMANDS: readonly BoundCommand[] = [
-  { id: "file.import", title: "Import media…", section: "File", icon: "import", shortcut: "mod+i", keywords: ["add", "video", "picture", "sound"], run: (store) => void importMedia(store), enabled: (store) => appOf(store).host !== null },
-  { id: "file.save", title: "Save", section: "File", icon: "save", shortcut: "mod+s", keywords: ["sidecar"], run: save, enabled: canSave },
-  { id: "file.versions", title: "Versions and copies…", section: "File", icon: "history", shortcut: "mod+shift+s", keywords: ["snapshot", "save as", "backup", "restore"], run: show("versions"), enabled: hasFile },
-  { id: "file.copyOverlay", title: "Copy layers from a composition…", section: "File", icon: "duplicate", keywords: ["duplicate composition"], run: show("copyOverlay"), enabled: (store) => store.ui().comps.length > 1 || unlistedDocuments(store.ui().comps, store.ui().documents).length > 0 },
-  { id: "file.revert", title: "Revert to the saved file…", section: "File", icon: "reset", danger: true, run: show("revert"), enabled: (store) => hasFile(store) && store.dirty() },
-  { id: "file.export", title: "Export…", section: "File", icon: "export", shortcut: "mod+e", keywords: ["render", "mp4", "video", "gif"], run: (store) => openExport(appOf(store)), enabled: canExport },
-  { id: "file.exportFrame", title: "Export this frame…", section: "File", icon: "image", shortcut: "mod+shift+e", keywords: ["still", "png", "screenshot"], run: (store) => openExport(appOf(store), { format: "still", range: "frame" }), enabled: canExport },
-  { id: "file.copyTsx", title: "Copy the overlay as TSX", section: "File", icon: "copy", run: (store) => void copyTsx(store), enabled: hasComp },
+  { id: "file.import", title: "Import media…", section: "File", icon: "import", shortcut: "mod+i", keywords: ["add", "video", "picture", "sound"], run: (store) => void importMedia(store), enabled: (store) => appOf(store).host !== null, needs: "The helper process is not running" },
+  { id: "file.save", title: "Save", section: "File", icon: "save", shortcut: "mod+s", keywords: ["sidecar"], run: save, enabled: canSave, needs: "It is being saved" },
+  { id: "file.versions", title: "Versions and copies…", section: "File", icon: "history", shortcut: "mod+shift+s", keywords: ["snapshot", "save as", "backup", "restore"], run: show("versions"), enabled: hasFile, needs: "This project has no file to save to" },
+  { id: "file.copyOverlay", title: "Copy layers from a composition…", section: "File", icon: "duplicate", keywords: ["duplicate composition"], run: show("copyOverlay"), enabled: (store) => store.ui().comps.length > 1 || unlistedDocuments(store.ui().comps, store.ui().documents).length > 0, needs: "This file has one composition only" },
+  { id: "file.revert", title: "Revert to the saved file…", section: "File", icon: "reset", danger: true, run: show("revert"), enabled: (store) => hasFile(store) && store.dirty(), needs: "There is nothing to revert" },
+  { id: "file.export", title: "Export…", section: "File", icon: "export", shortcut: "mod+e", keywords: ["render", "mp4", "video", "gif"], run: (store) => openExport(appOf(store)), enabled: canExport, needs: NO_COMP },
+  { id: "file.exportFrame", title: "Export this frame…", section: "File", icon: "image", shortcut: "mod+shift+e", keywords: ["still", "png", "screenshot"], run: (store) => openExport(appOf(store), { format: "still", range: "frame" }), enabled: canExport, needs: NO_COMP },
+  { id: "file.copyTsx", title: "Copy the layers as TSX", section: "File", icon: "copy", run: (store) => void copyTsx(store), enabled: hasComp, needs: NO_COMP },
   { id: "file.queue", title: "Show the export queue", section: "File", icon: "export", run: (store) => appOf(store).queueShown.set(!appOf(store).queueShown()), checked: (store) => appOf(store).queueShown() },
   { id: "file.close", title: "Close the window", section: "File", shortcut: "mod+w", run: (store) => requestClose(store) },
-  { id: "edit.undo", title: "Undo", section: "Edit", icon: "undo", shortcut: "mod+z", repeat: true, run: act({ type: "UNDO" }), enabled: (store) => store.canUndo() },
-  { id: "edit.redo", title: "Redo", section: "Edit", icon: "redo", shortcut: "mod+shift+z", otherShortcuts: ["mod+y"], repeat: true, run: act({ type: "REDO" }), enabled: (store) => store.canRedo() },
+  { id: "edit.undo", title: "Undo", section: "Edit", icon: "undo", shortcut: "mod+z", repeat: true, run: act({ type: "UNDO" }), enabled: (store) => store.canUndo(), needs: "There is nothing to undo" },
+  { id: "edit.redo", title: "Redo", section: "Edit", icon: "redo", shortcut: "mod+shift+z", otherShortcuts: ["mod+y"], repeat: true, run: act({ type: "REDO" }), enabled: (store) => store.canRedo(), needs: "There is nothing to redo" },
   {
     id: "edit.release",
     title: "Clear the selection and take the Select tool",
@@ -72,19 +74,19 @@ const SHELL_COMMANDS: readonly BoundCommand[] = [
       act({ type: "SELECT_TOOL", tool: "select" })(store);
     },
   },
-  { id: "play.toggle", title: "Play or pause", section: "Playback", icon: "play", shortcut: "space", run: act({ type: "TOGGLE_PLAY" }) },
-  { id: "play.previous", title: "Previous frame", section: "Playback", icon: "previousFrame", shortcut: "left", repeat: true, run: step(-1) },
-  { id: "play.next", title: "Next frame", section: "Playback", icon: "nextFrame", shortcut: "right", repeat: true, run: step(1) },
-  { id: "play.back", title: `Back ${NUDGE_BIG} frames`, section: "Playback", shortcut: "shift+left", repeat: true, run: step(-NUDGE_BIG) },
-  { id: "play.forward", title: `Forward ${NUDGE_BIG} frames`, section: "Playback", shortcut: "shift+right", repeat: true, run: step(NUDGE_BIG) },
-  { id: "play.start", title: "Go to the start", section: "Playback", icon: "start", shortcut: "home", run: act({ type: "SEEK", frame: 0 }) },
-  { id: "play.end", title: "Go to the end", section: "Playback", icon: "end", shortcut: "end", run: (store) => act({ type: "SEEK", frame: (store.comp()?.duration ?? 1) - 1 })(store) },
-  { id: "play.loop", title: "Loop", section: "Playback", icon: "loop", shortcut: "l", run: act({ type: "TOGGLE_LOOP" }), checked: (store) => store.ui().loop },
-  { id: "play.in", title: "Set the in point", section: "Playback", icon: "markIn", shortcut: "i", run: act({ type: "SET_IN" }) },
-  { id: "play.out", title: "Set the out point", section: "Playback", icon: "markOut", shortcut: "o", run: act({ type: "SET_OUT" }) },
-  { id: "play.clearMarks", title: "Clear the in and out points", section: "Playback", shortcut: "alt+x", run: act({ type: "CLEAR_MARKS" }), enabled: (store) => store.ui().inFrame !== null || store.ui().outFrame !== null },
-  { id: "play.marker", title: "Add or remove a marker", section: "Playback", icon: "marker", shortcut: "m", keywords: ["note"], run: (store) => act({ type: "ADD_MARKER", frame: store.frame() })(store) },
-  ...LIBRARY.map((item): BoundCommand => ({ id: `add.${item.id}`, title: item.label, section: "Add", icon: item.icon, keywords: [item.title, "insert"], run: (store) => addFromLibrary(store, item), enabled: hasComp })),
+  { id: "play.toggle", title: "Play or pause", section: "Playback", icon: "play", shortcut: "space", run: act({ type: "TOGGLE_PLAY" }), enabled: hasComp, needs: NO_COMP },
+  { id: "play.previous", title: "Previous frame", section: "Playback", icon: "previousFrame", shortcut: "left", repeat: true, run: step(-1), enabled: hasComp, needs: NO_COMP },
+  { id: "play.next", title: "Next frame", section: "Playback", icon: "nextFrame", shortcut: "right", repeat: true, run: step(1), enabled: hasComp, needs: NO_COMP },
+  { id: "play.back", title: `Back ${NUDGE_BIG} frames`, section: "Playback", shortcut: "shift+left", repeat: true, run: step(-NUDGE_BIG), enabled: hasComp, needs: NO_COMP },
+  { id: "play.forward", title: `Forward ${NUDGE_BIG} frames`, section: "Playback", shortcut: "shift+right", repeat: true, run: step(NUDGE_BIG), enabled: hasComp, needs: NO_COMP },
+  { id: "play.start", title: "Go to the start", section: "Playback", icon: "start", shortcut: "home", run: act({ type: "SEEK", frame: 0 }), enabled: hasComp, needs: NO_COMP },
+  { id: "play.end", title: "Go to the end", section: "Playback", icon: "end", shortcut: "end", run: (store) => act({ type: "SEEK", frame: (store.comp()?.duration ?? 1) - 1 })(store), enabled: hasComp, needs: NO_COMP },
+  { id: "play.loop", title: "Loop", section: "Playback", icon: "loop", shortcut: "l", run: act({ type: "TOGGLE_LOOP" }), checked: (store) => store.ui().loop, enabled: hasComp, needs: NO_COMP },
+  { id: "play.in", title: "Set the in point", section: "Playback", icon: "markIn", shortcut: "i", run: act({ type: "SET_IN" }), enabled: hasComp, needs: NO_COMP },
+  { id: "play.out", title: "Set the out point", section: "Playback", icon: "markOut", shortcut: "o", run: act({ type: "SET_OUT" }), enabled: hasComp, needs: NO_COMP },
+  { id: "play.clearMarks", title: "Clear the in and out points", section: "Playback", shortcut: "alt+x", run: act({ type: "CLEAR_MARKS" }), enabled: (store) => store.ui().inFrame !== null || store.ui().outFrame !== null, needs: "There is no in or out point" },
+  { id: "play.marker", title: "Add or remove a marker", section: "Playback", icon: "marker", shortcut: "m", keywords: ["note"], run: (store) => act({ type: "ADD_MARKER", frame: store.frame() })(store), enabled: hasComp, needs: NO_COMP },
+  ...LIBRARY.map((item): BoundCommand => ({ id: `add.${item.id}`, title: item.label, section: "Add", icon: item.icon, keywords: [item.title, "insert"], run: (store) => addFromLibrary(store, item), enabled: hasComp, needs: NO_COMP })),
   ...LEFT_TABS.map((tab): BoundCommand => ({ id: `panel.${tab}`, title: `${LEFT_TITLES[tab]} panel`, section: "Panels", run: () => setLayout({ leftOpen: true, leftTab: tab }), checked: () => studioLayout().leftOpen && studioLayout().leftTab === tab })),
   { id: "panel.left", title: "Left panel", section: "Panels", icon: "sidebarLeft", shortcut: "mod+alt+[", run: () => setLayout({ leftOpen: !untracked(studioLayout).leftOpen }), checked: () => studioLayout().leftOpen },
   { id: "panel.right", title: "Right panel", section: "Panels", icon: "sidebarRight", shortcut: "mod+alt+]", run: () => setLayout({ rightOpen: !untracked(studioLayout).rightOpen }), checked: () => studioLayout().rightOpen },
@@ -201,13 +203,16 @@ export const STUDIO_MENUS: readonly MenuTitle[] = [
   { title: "Add", items: [{ title: "Text", icon: "text", items: added("text") }, { title: "Shape", icon: "shape", items: added("shapes") }, { title: "Element", icon: "layers", items: added("elements") }] },
   {
     title: "Clip",
-    items: ["timeline.split", "timeline.splitAll", "timeline.trimStart", "timeline.trimEnd", "timeline.rippleDelete", "timeline.closeGaps", "-", "timeline.group", "timeline.ungroup", "timeline.rename", "-", "timeline.nudgeLeft", "timeline.nudgeRight", "-", "timeline.mute", "timeline.solo"],
+    items: ["timeline.split", "timeline.splitAll", "timeline.trimStart", "timeline.trimEnd", "timeline.rippleDelete", "timeline.closeGaps", "-", "timeline.group", "timeline.ungroup", "timeline.visibility", "timeline.lock", "timeline.rename", "-", "timeline.nudgeLeft", "timeline.nudgeRight", "-", "timeline.mute", "timeline.solo"],
   },
   {
     title: "Timeline",
     items: [
       "timeline.snapping", "timeline.ripple", "-", "timeline.graph", "timeline.keyframes", "timeline.previousKeyframe", "timeline.nextKeyframe", "-",
-      "timeline.zoomIn", "timeline.zoomOut", "timeline.fit", "timeline.zoomSelection", "timeline.zoomMarks", "-", "timeline.follow", "timeline.format", "timeline.rows",
+      "timeline.zoomIn", "timeline.zoomOut", "timeline.fit", "timeline.zoomSelection", "timeline.zoomMarks", "-",
+      { title: "Row height", items: Object.keys(ROW_TITLES).map((name) => `timeline.rows.${name}`) },
+      { title: "Follow the playhead", items: Object.keys(FOLLOW_TITLES).map((name) => `timeline.follow.${name}`) },
+      { title: "Time format", items: Object.keys(FORMAT_TITLES).map((name) => `timeline.format.${name}`) },
     ],
   },
   {
@@ -218,7 +223,7 @@ export const STUDIO_MENUS: readonly MenuTitle[] = [
       "stage.distribute.horizontal", "stage.distribute.vertical", "stage.matchWidth", "stage.matchHeight", "-", "stage.flipHorizontal", "stage.flipVertical",
     ],
   },
-  { title: "Playback", items: ["play.toggle", "play.loop", "-", "play.previous", "play.next", "play.start", "play.end", "timeline.previousEdit", "timeline.nextEdit", "-", "play.in", "play.out", "timeline.marksToSelection", "play.clearMarks", "play.marker"] },
+  { title: "Playback", items: ["play.toggle", "play.loop", "-", "play.previous", "play.next", "play.start", "play.end", "timeline.previousEdit", "timeline.nextEdit", "timeline.goTo", "-", "play.in", "play.out", "timeline.marksToSelection", "play.clearMarks", "play.marker"] },
   {
     title: "View",
     items: [

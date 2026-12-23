@@ -13,6 +13,7 @@ pub(super) const BLUR_SIGMA: f32 = 24.0;
 pub(super) const UNIT_TRAVEL_EM: f32 = 0.5;
 pub(super) const UNIT_BLUR_EM: f32 = 0.25;
 pub(super) const WORD_POP: f32 = 0.15;
+const WORD_POP_LETTERS: f32 = 0.5;
 const BACK_TENSION: f32 = 1.70158;
 
 trait Timed {
@@ -267,6 +268,7 @@ pub(super) fn timed_words(cue: &Cue) -> Vec<TimedWord> {
 
 pub(super) fn spoken_words(captions: &Captions, cue: usize, local: u32) -> Vec<SpokenWord> {
     let at = f64::from(local);
+    let text = &captions.cues[cue].text;
     timed_words(&captions.cues[cue])
         .into_iter()
         .map(|word| {
@@ -279,7 +281,8 @@ pub(super) fn spoken_words(captions: &Captions, cue: usize, local: u32) -> Vec<S
                 },
                 scale: if spoken && captions.style == CaptionStyle::Pop {
                     let q = (at - word.from) / (word.to - word.from);
-                    1.0 + WORD_POP * (std::f64::consts::PI * q).sin() as f32
+                    let growth = WORD_POP.min(WORD_POP_LETTERS / text[word.bytes.clone()].chars().count() as f32);
+                    1.0 + growth * (std::f64::consts::PI * q).sin() as f32
                 } else {
                     1.0
                 },

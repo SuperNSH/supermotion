@@ -1951,7 +1951,7 @@
           "cue": 0,
           "words": [
             { "text": "Say", "color": "#eeeeee", "scale": 1 },
-            { "text": "hello,", "color": "#ff3366", "scale": 1.088168 },
+            { "text": "hello,", "color": "#ff3366", "scale": 1.048982 },
             { "text": "world", "color": "#eeeeee", "scale": 1 }
           ]
         }
@@ -2243,7 +2243,7 @@
           "cue": 0,
           "words": [
             { "text": "Say", "color": "#eeeeee", "scale": 1 },
-            { "text": "hello,", "color": "#ff3366", "scale": 1.15 },
+            { "text": "hello,", "color": "#ff3366", "scale": 1.083333 },
             { "text": "world", "color": "#eeeeee", "scale": 1 }
           ]
         }
@@ -2546,7 +2546,7 @@
           "cue": 0,
           "words": [
             { "text": "Say", "color": "#eeeeee", "scale": 1 },
-            { "text": "hello,", "color": "#ff3366", "scale": 1.121353 },
+            { "text": "hello,", "color": "#ff3366", "scale": 1.067418 },
             { "text": "world", "color": "#eeeeee", "scale": 1 }
           ]
         }
@@ -2848,7 +2848,7 @@
           "words": [
             { "text": "Say", "color": "#eeeeee", "scale": 1 },
             { "text": "hello,", "color": "#eeeeee", "scale": 1 },
-            { "text": "world", "color": "#ff3366", "scale": 1.057403 }
+            { "text": "world", "color": "#ff3366", "scale": 1.038269 }
           ]
         }
       }
@@ -3149,7 +3149,7 @@
           "words": [
             { "text": "Say", "color": "#eeeeee", "scale": 1 },
             { "text": "hello,", "color": "#eeeeee", "scale": 1 },
-            { "text": "world", "color": "#ff3366", "scale": 1.138582 }
+            { "text": "world", "color": "#ff3366", "scale": 1.092388 }
           ]
         }
       }
@@ -4366,7 +4366,7 @@
           "cue": 1,
           "words": [
             { "text": "no", "color": "#eeeeee", "scale": 1 },
-            { "text": "word", "color": "#ff3366", "scale": 1.127896 },
+            { "text": "word", "color": "#ff3366", "scale": 1.10658 },
             { "text": "times", "color": "#eeeeee", "scale": 1 }
           ]
         }
@@ -4514,7 +4514,7 @@
           "cue": 1,
           "words": [
             { "text": "no", "color": "#eeeeee", "scale": 1 },
-            { "text": "word", "color": "#ff3366", "scale": 1.142658 },
+            { "text": "word", "color": "#ff3366", "scale": 1.118882 },
             { "text": "times", "color": "#eeeeee", "scale": 1 }
           ]
         }
@@ -4662,7 +4662,7 @@
           "cue": 1,
           "words": [
             { "text": "no", "color": "#eeeeee", "scale": 1 },
-            { "text": "word", "color": "#ff3366", "scale": 1.015679 },
+            { "text": "word", "color": "#ff3366", "scale": 1.013066 },
             { "text": "times", "color": "#eeeeee", "scale": 1 }
           ]
         }
@@ -4811,7 +4811,7 @@
           "words": [
             { "text": "no", "color": "#eeeeee", "scale": 1 },
             { "text": "word", "color": "#eeeeee", "scale": 1 },
-            { "text": "times", "color": "#ff3366", "scale": 1.085607 }
+            { "text": "times", "color": "#ff3366", "scale": 1.057071 }
           ]
         }
       }
@@ -4913,7 +4913,7 @@
           "words": [
             { "text": "no", "color": "#eeeeee", "scale": 1 },
             { "text": "word", "color": "#eeeeee", "scale": 1 },
-            { "text": "times", "color": "#ff3366", "scale": 1.137032 }
+            { "text": "times", "color": "#ff3366", "scale": 1.091355 }
           ]
         }
       }

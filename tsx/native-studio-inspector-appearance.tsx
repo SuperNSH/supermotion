@@ -4,6 +4,7 @@ import { colorOf, DEFAULT_SHADOW, FILTER_FIELDS, narrowed, NO_COLOR, rowsOf, SHA
 import { documentColors, FieldRow, FieldSection, keyframeSlot } from "./native-studio-inspector-rows";
 import { hasTrack, trackPatch, traitsOf, type InspectorSession } from "./native-studio-inspector-session";
 import { Button, ColorField, GradientEditor, IconButton, PropertyGrid, PropertyRow, Segmented, Select, SPACE, type Gradient } from "./native-studio-kit";
+import { stageSettings, toggleMaskMode } from "./native-studio-stage-view";
 import { DEFAULT_FILTERS, DEFAULT_MASK, FILTER_NAMES, isGradient, isVisual, MAX_SHADOWS, sameData, takesBox, type FilterName, type StudioFill, type StudioFilters, type StudioGradient, type StudioLayer, type StudioLayerPatch } from "./native-studio-state";
 
 type FillKind = "none" | "color" | "gradient";
@@ -328,7 +329,10 @@ export function MaskSection(props: { session: InspectorSession }) {
       defaultOpen={false}
       toggle={{
         value: () => session.common((layer) => layer.mask !== null, visual),
-        onChange: (on) => session.once("Mask", () => session.patch((layer) => (on === (layer.mask !== null) ? null : { mask: on ? { ...DEFAULT_MASK } : null }), visual)),
+        onChange: (on) => {
+          session.once("Mask", () => session.patch((layer) => (on === (layer.mask !== null) ? null : { mask: on ? { ...DEFAULT_MASK } : null }), visual));
+          if ((stageSettings(session.store).mode()?.kind === "mask") !== on) toggleMaskMode(session.store);
+        },
       }}
     />
   );

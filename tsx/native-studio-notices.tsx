@@ -1,7 +1,6 @@
 import { Text, View, signal, type JSX } from "nsh";
 
-import { openSource } from "./native-studio-side-panels";
-import type { StudioApp } from "./native-studio-app";
+import { openSource, type StudioApp } from "./native-studio-app";
 import { importMedia } from "./native-studio-app-commands";
 import { fileName, wallTime } from "./native-studio-files";
 import { Button, Icon, IconButton, SPACE, TYPE, UI, popupSurface, toast, type IconName } from "./native-studio-kit";

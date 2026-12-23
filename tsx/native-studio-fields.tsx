@@ -131,14 +131,6 @@ export function NumberField(props: NumberFieldProps) {
   };
   const opening: KeyActions = Object.fromEntries(OPENING_KEYS.map(([key, text]) => [key, () => edit(text)]));
   const boxKeys = focusKeys({ ...arrowKeys("y", (_, by, keys) => model.nudge(by, keys)), ...opening });
-  const inputKeys = focusKeys({
-    ...arrowKeys("y", (_, by, keys) => {
-      model.enter(draft());
-      model.nudge(by, keys);
-      draft.set(model.text());
-    }),
-    escape: () => leave(false),
-  });
   return (
     <View
       ref={(node: ViewRef) => (box = node)}
@@ -188,6 +180,14 @@ export function NumberField(props: NumberFieldProps) {
         }
       >
         {() => {
+          const inputKeys = focusKeys({
+            ...arrowKeys("y", (_, by, keys) => {
+              model.enter(draft());
+              model.nudge(by, keys);
+              draft.set(model.text());
+            }),
+            escape: () => leave(false),
+          });
           const focus = typingIn({
             onFocus: inputKeys.onFocus,
             onBlur: () => {

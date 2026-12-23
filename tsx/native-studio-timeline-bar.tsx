@@ -1,10 +1,15 @@
-import { Text, View, computed, type ViewStyle } from "nsh";
+import { Text, View, computed, signal, untracked, type ViewStyle } from "nsh";
+import { Button as Pressable, Input } from "nsh/base";
 
 import { rateMenu, popup, viewMenu } from "./native-studio-timeline-menus";
 import { runTimelineCommand, timelineCommand } from "./native-studio-timeline-commands";
+import { keysShown } from "./native-studio-prefs";
+import { soundIn } from "./native-studio-timeline-hit";
 import { spanAt, timeText, zoomValue } from "./native-studio-timeline-math";
 import { timelineFormat, type Timeline } from "./native-studio-timeline-model";
-import { Button, FIGURES, IconButton, Slider, TYPE, UI } from "./native-studio-kit";
+import { framesOf } from "./native-studio-inspector-transform";
+import { Button, evaluateEntry, FIGURES, focusKeys, focusRing, hint, IconButton, RADIUS, Slider, TYPE, typingIn, UI } from "./native-studio-kit";
+import { clamp } from "./native-studio-model";
 
 const BAR_HEIGHT = 36;
 const GROUP: ViewStyle = { flexDirection: "row", alignItems: "center", gap: 1, flexShrink: 0 };
@@ -21,7 +26,8 @@ function CommandButton(props: { tl: Timeline; id: string; label?: string; testID
       testID={props.testID}
       icon={command.icon ?? "more"}
       label={props.label ?? command.title}
-      shortcut={command.shortcut}
+      shortcut={keysShown(command)}
+      needs={command.needs}
       disabled={computed(() => !(command.enabled?.(store) ?? true))}
       selected={command.checked === undefined ? undefined : computed(() => command.checked?.(store) ?? false)}
       onPress={() => void runTimelineCommand(store, props.id)}
@@ -38,6 +44,7 @@ export function TimelineBar(props: { tl: Timeline }) {
   const hasOut = computed(() => store.ui().outFrame !== null);
   const loops = computed(() => store.ui().loop);
   const rate = computed(() => `${store.ui().rate}x`);
+  const heard = computed(() => player.hasAudio() || store.layers().some((layer) => soundIn(tl, layer)));
   const step = (by: number): void => {
     store.dispatch({ type: "PAUSE" });
     store.dispatch({ type: "SEEK", frame: store.frame() + by });
@@ -67,7 +74,7 @@ export function TimelineBar(props: { tl: Timeline }) {
       </View>
       <View style={{ flex: 1 }} />
       <View testID="transport-options" style={GROUP}>
-        <If when={player.hasAudio()}>
+        <If when={heard()}>
           <IconButton icon={() => (player.muted() ? "mute" : "sound")} label={() => (player.muted() ? "Unmute sound" : "Mute sound")} selected={player.muted} onPress={() => player.toggleMute()} />
           <View style={{ width: 64, flexDirection: "row" }}>
             <Slider
@@ -97,14 +104,75 @@ export function TimelineBar(props: { tl: Timeline }) {
   );
 }
 
+const TIMECODE_WIDTH = 124;
+
 function Timecode(props: { tl: Timeline }) {
   const { tl } = props;
   const read = (frame: number): string => timeText(frame, tl.fps(), timelineFormat());
   return (
-    <View testID="timecode" style={{ flexDirection: "row", alignItems: "baseline", gap: 5, minWidth: 124, paddingHorizontal: 8, flexShrink: 0 }}>
-      <Text testID="timecode-now" style={{ ...TYPE.title, ...FIGURES, color: UI.text }}>{read(tl.store.frame())}</Text>
-      <Text testID="timecode-end" style={{ ...TYPE.small, ...FIGURES, color: UI.textTertiary }}>{read(tl.duration())}</Text>
-    </View>
+    <If when={!tl.goingTo()} else={<TimeEntry tl={tl} from={read(untracked(tl.store.frame))} />}>
+      {() => (
+        <Pressable
+          testID="timecode"
+          accessibilityLabel="Go to a time"
+          onPress={() => tl.goingTo.set(true)}
+          tooltip={hint(() => "Go to a time", "mod+j")}
+          style={{ flexDirection: "row", alignItems: "center", gap: 5, minWidth: TIMECODE_WIDTH, height: 26, paddingHorizontal: 8, borderRadius: RADIUS.control, flexShrink: 0 }}
+          hoverStyle={{ backgroundColor: UI.hover }}
+          focusVisibleStyle={focusRing()}
+        >
+          <Text testID="timecode-now" style={{ ...TYPE.title, ...FIGURES, color: UI.text }}>{read(tl.store.frame())}</Text>
+          <Text testID="timecode-end" style={{ ...TYPE.small, ...FIGURES, color: UI.textTertiary }}>{read(tl.duration())}</Text>
+        </Pressable>
+      )}
+    </If>
+  );
+}
+
+function TimeEntry(props: { tl: Timeline; from: string }) {
+  const { tl, from } = props;
+  const { store } = tl;
+  const draft = signal(from);
+  const unread = signal(false);
+  const close = (): void => tl.goingTo.set(false);
+  const go = (): void => {
+    const frame = framesOf(draft(), tl.fps()) ?? evaluateEntry(draft(), store.frame());
+    if (frame === null) {
+      unread.set(true);
+      return;
+    }
+    store.endGesture();
+    store.dispatch({ type: "PAUSE" });
+    store.dispatch({ type: "SEEK", frame: Math.round(clamp(frame, 0, tl.duration() - 1)) });
+    close();
+  };
+  const keys = focusKeys({ escape: close });
+  const focus = typingIn({
+    onFocus: keys.onFocus,
+    onBlur: () => {
+      keys.onBlur();
+      close();
+    },
+  });
+  return (
+    <Input
+      testID="timecode-input"
+      accessibilityLabel="Go to a time"
+      accessibilityHint="A timecode, seconds such as 1.5s, or frames"
+      autoFocus
+      selectTextOnFocus
+      autoCorrect={false}
+      submitBehavior="submit"
+      value={draft()}
+      onChange={(e) => {
+        unread.set(false);
+        draft.set(e.value);
+      }}
+      onSubmit={go}
+      onFocus={focus.onFocus}
+      onBlur={focus.onBlur}
+      style={{ ...TYPE.title, ...FIGURES, width: TIMECODE_WIDTH, height: 26, flexShrink: 0, paddingHorizontal: 8, paddingVertical: 0, borderRadius: RADIUS.control, borderWidth: 1, borderColor: unread() ? UI.danger : UI.focus, backgroundColor: UI.field, color: UI.text }}
+    />
   );
 }
 
