@@ -5,6 +5,10 @@ on:
     tags: ["v*"]
   workflow_dispatch:
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 permissions:
   contents: read
 
@@ -16,41 +20,55 @@ jobs:
   prepare:
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    permissions:
-      contents: write
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      prerelease: ${{ steps.version.outputs.prerelease }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-      - name: Check the tag against Cargo.toml
-        if: github.event_name == 'push'
-        shell: bash
-        run: |
-          set -euo pipefail
-          version="$(sed -n 's/^version = "\([^"]*\)".*/\1/p' Cargo.toml | head -n 1)"
-          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
-            echo "the tag $GITHUB_REF_NAME does not match the version $version in Cargo.toml: tag v$version, or change the version in Cargo.toml" >&2
-            exit 1
-          fi
-      - name: Create the draft release
-        if: github.event_name == 'push'
+        with:
+          persist-credentials: false
+      - id: version
         shell: bash
         env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
           set -euo pipefail
           version="$(sed -n 's/^version = "\([^"]*\)".*/\1/p' Cargo.toml | head -n 1)"
-          releases="$(gh release list --limit 1000 --json tagName --jq '.[].tagName')"
-          if grep -qxF "$GITHUB_REF_NAME" <<< "$releases"; then
-            exit 0
+          if [ "$EVENT_NAME" = "push" ] && [ "$REF_NAME" != "v$version" ]; then
+            echo "the tag $REF_NAME does not match the version $version in Cargo.toml: tag v$version, or change the version in Cargo.toml" >&2
+            exit 1
           fi
-          flags=(--draft --verify-tag --generate-notes --title "supermotion $GITHUB_REF_NAME")
+          echo "version=$version" >> "$GITHUB_OUTPUT"
           case "$version" in
-            *-*)
-              # why: GitHub's /releases/latest skips prereleases, so a version with a "-" suffix never becomes the latest release
-              flags+=(--prerelease)
-              ;;
+            *-*) echo "prerelease=true" >> "$GITHUB_OUTPUT" ;;
+            *) echo "prerelease=false" >> "$GITHUB_OUTPUT" ;;
           esac
-          gh release create "$GITHUB_REF_NAME" "${flags[@]}"
+
+  ci-passed:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    permissions:
+      actions: read
+    steps:
+      - name: Wait for ci.yml on this commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          for attempt in $(seq 1 240); do
+            run=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$GITHUB_SHA&per_page=1" \
+              --jq '.workflow_runs[0] // empty | "\(.status) \(.conclusion)"' || echo "api error")
+            echo "ci for $GITHUB_SHA: ${run:-no run}"
+            case "$run" in
+              "completed success") exit 0 ;;
+              completed*) echo "::error::ci.yml did not pass on $GITHUB_SHA: fix it, then tag a commit whose CI passed"; exit 1 ;;
+              "") [ "$attempt" -gt 20 ] && { echo "::error::no ci.yml run on $GITHUB_SHA: tag a commit on master"; exit 1; } ;;
+            esac
+            sleep 30
+          done
+          exit 1
 
   build:
     needs: prepare
@@ -58,8 +76,6 @@ jobs:
     runs-on: ${{ matrix.os }}
     container: ${{ matrix.container }}
     timeout-minutes: 180
-    permissions:
-      contents: write
     strategy:
       fail-fast: false
       matrix:
@@ -67,22 +83,35 @@ jobs:
           - os: macos-latest
             target: aarch64-apple-darwin
             exe: supermotion
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+            exe: supermotion
           # why: a binary needs the glibc it was linked against or a newer one, and GitHub retires the ubuntu-22.04 runner on 2027-04-17.
           - os: ubuntu-latest
             container: ubuntu:22.04
             glibc: "2.35"
             target: x86_64-unknown-linux-gnu
             exe: supermotion
+          - os: ubuntu-24.04-arm
+            container: ubuntu:22.04
+            glibc: "2.35"
+            target: aarch64-unknown-linux-gnu
+            exe: supermotion
           - os: windows-latest
             target: x86_64-pc-windows-msvc
+            exe: supermotion.exe
+          - os: windows-11-arm
+            target: aarch64-pc-windows-msvc
             exe: supermotion.exe
     steps:
       - name: Install the tools a runner has and the container lacks
         if: matrix.container
         run: |
           apt-get update
-          apt-get install -y build-essential ca-certificates curl gh git sudo
+          apt-get install -y build-essential ca-certificates curl git sudo
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
         with:
           toolchain: 1.99.1
@@ -104,6 +133,15 @@ jobs:
       - name: Install ffmpeg and LLVM (Windows)
         if: runner.os == 'Windows'
         run: choco install -y ffmpeg llvm --no-progress
+      # why: kache saves even when a job fails, and GitHub never replaces a saved key, so it starts after installs.
+      - uses: kunobi-ninja/kache-action@061011817fd04b0e460f79d6bb3c115b1fc8f029
+        with:
+          version: v2.5.1
+          cache-dir: ${{ runner.temp }}/kache
+          manifest-key: release-${{ matrix.target }}
+          cache-key-prefix: kache-release-${{ matrix.target }}
+          save-cache: ${{ github.event_name == 'push' }}
+          pr-comment: false
       - name: Build supermotion
         run: cargo build --release --locked -p supermotion
       - name: Check the glibc the binary needs
@@ -137,6 +175,7 @@ jobs:
         env:
           TARGET: ${{ matrix.target }}
           EXE: ${{ matrix.exe }}
+          VERSION: ${{ needs.prepare.outputs.version }}
           # why: bsdtar on macOS adds AppleDouble ._ files to an archive unless COPYFILE_DISABLE is set
           COPYFILE_DISABLE: "1"
         run: |
@@ -146,8 +185,7 @@ jobs:
             echo "this runner builds $built, not $TARGET: the archive would not match its name" >&2
             exit 1
           fi
-          version="$(sed -n 's/^version = "\([^"]*\)".*/\1/p' Cargo.toml | head -n 1)"
-          name="supermotion-$version-$TARGET"
+          name="supermotion-$VERSION-$TARGET"
           stage="$RUNNER_TEMP/$name"
           mkdir -p "$stage" dist
           cp "target/release/$EXE" "$stage/supermotion"
@@ -165,14 +203,14 @@ jobs:
         env:
           TARGET: ${{ matrix.target }}
           EXE: ${{ matrix.exe }}
+          VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           $ErrorActionPreference = 'Stop'
           $built = ((rustc -vV) | Where-Object { $_ -like 'host: *' }) -replace '^host: ', ''
           if ($built -ne $env:TARGET) {
             throw "this runner builds $built, not $env:TARGET: the archive would not match its name"
           }
-          $version = [regex]::Match((Get-Content -Raw Cargo.toml), '(?m)^version = "([^"]*)"').Groups[1].Value
-          $name = "supermotion-$version-$env:TARGET"
+          $name = "supermotion-$env:VERSION-$env:TARGET"
           $stage = Join-Path $env:RUNNER_TEMP $name
           New-Item -ItemType Directory -Force -Path $stage, 'dist' | Out-Null
           Copy-Item -Path "target/release/$env:EXE" -Destination (Join-Path $stage 'supermotion.exe')
@@ -180,24 +218,51 @@ jobs:
           Compress-Archive -Path (Join-Path $stage '*') -DestinationPath "dist/$name.zip"
           $hash = (Get-FileHash -Algorithm SHA256 -Path "dist/$name.zip").Hash.ToLowerInvariant()
           [System.IO.File]::WriteAllText((Join-Path (Get-Location) "dist/$name.zip.sha256"), "$hash  $name.zip" + [char]10)
-      - name: Upload to the draft release
-        if: github.event_name == 'push'
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: release-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    needs: [prepare, ci-passed, build]
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: release
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+      - name: Publish the release
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-        run: gh release upload "$GITHUB_REF_NAME" dist/* --clobber
-
-  publish:
-    needs: [prepare, build]
-    if: github.event_name == 'push'
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    permissions:
-      contents: write
-    steps:
-      - name: Publish the release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-        run: gh release edit "$GITHUB_REF_NAME" --draft=false
+          TAG: ${{ github.ref_name }}
+          PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          count="$(ls -1 dist | wc -l | tr -d ' ')"
+          if [ "$count" -ne 12 ]; then
+            echo "expected 12 release files (6 archives and 6 sha256 checksums), found $count:" >&2
+            ls -la dist >&2
+            exit 1
+          fi
+          releases="$(gh release list --limit 1000 --json tagName --jq '.[].tagName')"
+          if grep -qxF "$TAG" <<< "$releases"; then
+            gh release upload "$TAG" dist/* --clobber
+            gh release edit "$TAG" --draft=false
+          else
+            flags=(--verify-tag --generate-notes --title "supermotion $TAG")
+            if [ "$PRERELEASE" = "true" ]; then
+              # why: GitHub's /releases/latest skips prereleases, so a version with a "-" suffix never becomes the latest release
+              flags+=(--prerelease)
+            fi
+            gh release create "$TAG" dist/* "${flags[@]}"
+          fi

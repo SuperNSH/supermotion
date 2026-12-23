@@ -7,8 +7,8 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ci-${{ github.ref == 'refs/heads/master' && github.run_id || github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
@@ -16,6 +16,10 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
+  # why: debug info fills the macOS runner's disk and bloats shared build caches.
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  NSH_VERSION: v0.10.1
+  NSH_LINUX_SHA256: 2db39dbf996459f477d34d7ab95e730ec4af1902965fd0b6cb9ea34bc1a18ed6
 
 jobs:
   format:
@@ -23,6 +27,8 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
         with:
           toolchain: 1.99.1
@@ -30,14 +36,13 @@ jobs:
       - run: cargo fmt --all -- --check
 
   types:
-    name: types (tsx, templates, examples)
+    name: types and studio tests
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    env:
-      NSH_VERSION: v0.10.1
-      NSH_SHA256: 2db39dbf996459f477d34d7ab95e730ec4af1902965fd0b6cb9ea34bc1a18ed6
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
         with:
           toolchain: 1.99.1
@@ -48,10 +53,13 @@ jobs:
           archive="$RUNNER_TEMP/nsh.tar.gz"
           curl -fsSL --retry 3 -o "$archive" \
             "https://github.com/longbridge/nsh/releases/download/$NSH_VERSION/nsh-linux-x86_64.tar.gz"
-          echo "$NSH_SHA256  $archive" | sha256sum -c -
+          echo "$NSH_LINUX_SHA256  $archive" | sha256sum -c -
           tar -xzf "$archive" -C "$RUNNER_TEMP"
           echo "$RUNNER_TEMP/nsh/bin" >> "$GITHUB_PATH"
       - run: scripts/typecheck.sh
+      - name: Studio TSX tests
+        working-directory: crates/supermotion/tests/studio
+        run: nsh test
 
   rust:
     name: rust (${{ matrix.os }})
@@ -63,25 +71,18 @@ jobs:
         os: [ubuntu-latest, macos-latest, windows-latest]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
         with:
           toolchain: 1.99.1
           components: clippy
-      # The shared build cache is not enabled on Windows yet; that leg builds from a cold cache.
-      - uses: kunobi-ninja/kache-action@ad7317540dcdd71c904f7a60a87b620a0c0e67ed
-        if: runner.os != 'Windows'
-        with:
-          version: v2.1.1
-          cache-dir: ${{ runner.temp }}/kache
-          manifest-key: rust-${{ matrix.os }}
-          cache-key-prefix: kache-rust-${{ matrix.os }}
-          save-cache: ${{ github.ref == 'refs/heads/master' }}
-          pr-comment: false
+      - name: Free disk space (Linux)
+        if: runner.os == 'Linux'
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
       - name: Install ffmpeg (macOS)
         if: runner.os == 'macOS'
         run: brew install ffmpeg
-      # clang/libclang drive bindgen; the rest are what a Skia source build
-      # and link need when the prebuilt binary for the key is unavailable.
       - name: Install Linux packages
         if: runner.os == 'Linux'
         run: |
@@ -94,11 +95,9 @@ jobs:
             libzstd-dev fonts-dejavu fonts-noto-cjk ffmpeg mesa-vulkan-drivers \
             gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
             gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly gstreamer1.0-libav
-      # The Windows image has no ffmpeg or libclang for bindgen; Chocolatey provides both.
       - name: Install ffmpeg and LLVM (Windows)
         if: runner.os == 'Windows'
         run: choco install -y ffmpeg llvm --no-progress
-      # The native Windows encoder loads Media Foundation by name; this log shows whether the runner has it.
       - name: Report Media Foundation (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
@@ -107,22 +106,30 @@ jobs:
             $path = Join-Path $env:SystemRoot "System32\$dll"
             if (Test-Path $path) { "$dll present" } else { "$dll MISSING" }
           }
+      # why: kache saves even when a job fails, and GitHub never replaces a saved key, so it starts after installs.
+      - uses: kunobi-ninja/kache-action@061011817fd04b0e460f79d6bb3c115b1fc8f029
+        with:
+          version: v2.5.1
+          cache-dir: ${{ runner.temp }}/kache
+          manifest-key: rust-${{ matrix.os }}
+          cache-key-prefix: kache-rust-${{ matrix.os }}
+          save-cache: ${{ github.ref == 'refs/heads/master' }}
+          pr-comment: false
       - run: cargo clippy --workspace --all-targets --keep-going -- -D warnings
       - name: Test
         timeout-minutes: 90
-        # Shader tests fail, not skip, without a GPU adapter: macOS has one, Linux has lavapipe.
         env:
           NSH_REQUIRE_GPU: ${{ runner.os != 'Windows' && '1' || '' }}
+          RUNNER_OS_NAME: ${{ runner.os }}
         shell: bash
         run: |
-          if [ "${{ runner.os }}" = "Linux" ]; then
+          if [ "$RUNNER_OS_NAME" = "Linux" ]; then
             cargo test --workspace --exclude supermotion-3d --no-fail-fast
             # why: Mesa lavapipe segfaults when test threads open and destroy Vulkan devices concurrently.
             cargo test -p supermotion-3d --no-fail-fast -- --test-threads=1
           else
             cargo test --workspace --no-fail-fast
           fi
-      # Runs after the tests on every OS, with the debug binary they just built. Bash works on all three.
       - name: Render a scaffolded project
         shell: bash
         run: |
@@ -141,7 +148,6 @@ jobs:
             exit 1
           fi
 
-          # The RGBA hashes must not depend on the painter count.
           "$bin" render "$work/demo/video.tsx" -o "$work/one.mp4" --scale 0.5 --concurrency 1 \
             --frame-hashes "$work/one.txt" --quiet
           "$bin" render "$work/demo/video.tsx" -o "$work/four.mp4" --scale 0.5 --concurrency 4 \

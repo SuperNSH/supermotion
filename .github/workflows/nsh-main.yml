@@ -1,9 +1,5 @@
 name: NSH main
 
-# Nightly: does this repository still build against the current NSH main? Not a required check.
-# NSH's crates are pinned to crates.io versions; this run rewrites the pins to the checkout's versions
-# and patches crates.io to a checkout of main. nsh-webgpu is not in that repository and keeps its pin.
-# A newer version on main that nsh-webgpu's requirement does not accept fails this run.
 on:
   schedule:
     - cron: "17 4 * * *"
@@ -19,6 +15,7 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: "0"
 
 jobs:
   check:
@@ -29,14 +26,18 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           path: motion
+          persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: longbridge/nsh
           ref: main
           path: nsh
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
         with:
           toolchain: 1.99.1
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
       - name: Install Linux packages
         run: |
           sudo apt-get update
@@ -46,6 +47,14 @@ jobs:
             libgl-dev libegl-dev libgles-dev \
             libwayland-dev libx11-dev libvulkan-dev \
             libzstd-dev fonts-dejavu ffmpeg
+      - uses: kunobi-ninja/kache-action@061011817fd04b0e460f79d6bb3c115b1fc8f029
+        with:
+          version: v2.5.1
+          cache-dir: ${{ runner.temp }}/kache
+          manifest-key: nsh-main
+          cache-key-prefix: kache-nsh-main
+          save-cache: true
+          pr-comment: false
       - name: Patch NSH crates to the checkout (this run only)
         working-directory: motion
         shell: bash
@@ -70,7 +79,6 @@ jobs:
             sed -E "/^(version|nsh-[a-z0-9-]+) = /s/\"(=?)${main//./\\.}\"/\"\1$pin\"/" ../nsh/Cargo.toml > ../nsh/Cargo.toml.new
             mv ../nsh/Cargo.toml.new ../nsh/Cargo.toml
           fi
-          # A patch only applies where its version satisfies the requirement, so the pins take the checkout's versions.
           versions="$(cargo metadata --no-deps --format-version 1 --manifest-path ../nsh/Cargo.toml |
             jq -j '.packages[] | " \(.name)=\(.version)"')"
           for crate in $crates; do

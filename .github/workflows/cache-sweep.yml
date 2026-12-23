@@ -1,0 +1,39 @@
+name: Cache sweep
+
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+    inputs:
+      days:
+        description: "Delete caches unused for this many days"
+        type: string
+        default: "3"
+
+permissions:
+  actions: write
+
+concurrency:
+  group: cache-sweep
+  cancel-in-progress: false
+
+jobs:
+  sweep:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      DAYS: ${{ inputs.days || '3' }}
+    steps:
+      - run: |
+          if [[ ! "$DAYS" =~ ^[0-9]+$ ]]; then
+            echo "Invalid days value: $DAYS" >&2
+            exit 1
+          fi
+          gh cache list --limit 1000 --json id,key,lastAccessedAt |
+            jq -r --argjson days "$DAYS" '.[] | select((.lastAccessedAt | sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601) < (now - $days * 86400)) | [.id, .key] | @tsv' |
+            while IFS=$'\t' read -r id key; do
+              echo "Deleting $key"
+              gh cache delete "$id" || true
+            done
