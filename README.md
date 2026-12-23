@@ -29,7 +29,7 @@ Each area has a page in [skills/supermotion/reference](skills/supermotion/refere
 | Effects and transitions | `<Layer>` compositing, filters, WGSL effects, masks, particles, transitions and a camera ([effects](skills/supermotion/reference/media-fx.md), [transitions](skills/supermotion/reference/api.md)) |
 | Media | video clips with speed, reverse and loop, HDR clips tone mapped to SDR, animated images, mixing, spectrum and beat analysis, remote files and Google Fonts ([video](skills/supermotion/reference/media-fx.md), [audio](skills/supermotion/reference/audio-captions.md), [fonts](skills/supermotion/reference/review.md)) |
 | Output | H.264, HEVC, ProRes, VP9, AV1, GIF, WebP, APNG, audio only, stills and sequences ([output](skills/supermotion/reference/review.md)) |
-| Workflow | 20 templates, a native studio (`supermotion preview`) with a timeline, layers, keyframes, transitions and MP4 export, one video per data row, layout checks, visual diffs, a 12-tool MCP server ([studio](skills/supermotion/reference/review.md), [data](skills/supermotion/reference/api.md), [review](skills/supermotion/reference/review.md)) |
+| Workflow | 20 templates, a native video editor (`supermotion preview`) with a timeline, layers, captions, keyframes and an export queue, one video per data row, layout checks, visual diffs, a 12-tool MCP server ([studio](skills/supermotion/reference/review.md), [data](skills/supermotion/reference/api.md), [review](skills/supermotion/reference/review.md)) |
 
 ## Speed
 
@@ -272,78 +272,44 @@ Opens the composition in a native window that plays it live, through `nsh run`. 
 for a tie, so a Homebrew 0.4.0 no longer shadows a 0.9.0 in `~/.local/bin`. Without one, the command stops and prints
 the install line.
 
-- Play, pause, scrub, previous and next frame, jump to start and end, in and out points, loop, rates of 0.25, 0.5,
-  1 and 2, and a composition picker when the entry has more than one.
-- Keys: Space plays or pauses; Left and Right step a frame (Shift: ten), or nudge the selected layers by a pixel
-  (Shift: ten) when there is a selection; Up and Down nudge the selected layers by a pixel (Shift: ten); Home and End;
-  `i` and `o` set the in and out points; `l` toggles loop; the studio adds `v` `t` `r` `b` `h` `c` for the tools, `m` for
-  a marker, `Cmd/Ctrl+Z` for undo and `Cmd/Ctrl+Shift+Z` or `Cmd/Ctrl+Y` for redo, `Cmd/Ctrl+D`, `C`, `V`, `A`, `S`,
-  `Cmd/Ctrl+Shift+K` to split at the playhead, `Backspace` or `Delete` to delete the selection, `Escape` to deselect and
-  pick the Select tool, `[` `]` to reorder, `1`–`4` for the sidebar tabs, `f` Fit, `Cmd/Ctrl+0` and `Cmd/Ctrl+1` to
-  zoom to 100% and 50%, `g` grid, `s` safe areas, and `?` (`Shift+/`) for the shortcuts overlay.
-- Saving a file reloads the window and keeps the playhead. The preview lives inside your app: `.supermotion/` holds
+- Saving a source file rebuilds the composition; the playhead stays where it was, and on macOS the window offers *Reload*
+  (`Cmd+R`). The preview lives inside your app: `.supermotion/` holds
   its modules and one `preview-<hash>.tsx` entry per preview, and the app's `nsh.json` gets two aliases the first
   time (or is created) plus the capabilities the studio and the preview run under: `fs` read and write `.` in the
-  app, `process.execute` `supermotion`, and `clipboard` and `audio` (declaring any capability drops the rest). An existing `capabilities` keeps its entries and layout and gains only the
+  app, `process.execute` `supermotion`, `clipboard`, `audio`, the application menu, the file picker, notifications and links to
+  VS Code, Cursor and Zed (declaring any capability drops the rest). An existing `capabilities` keeps its entries and layout and gains only the
   missing ones. The `preview-<hash>.tsx` entry opens with `globalThis.__superMotionStudioPaths = { entry, sidecar, fontsDir }`,
   the paths of the entry, of its `<entry>.studio.json` and of `.supermotion/fonts/`, where the preview writes the renderer's
   bundled fonts (Inter, JetBrains Mono, Newsreader, Oswald, Space Grotesk) for the studio to register, so the stage sets text in
-  the fonts the render uses. The `nsh run` child gets the directory of the running `supermotion` first in `PATH`, so Export MP4
+  the fonts the render uses. The `nsh run` child gets the directory of the running `supermotion` first in `PATH`, so an export
   finds `supermotion` by name however the preview was launched. The preview writes a `.gitignore` into
   `.supermotion/`, so git ignores that directory; `init` also lists it in the project's `.gitignore`.
 - Audible composition tracks are pre-mixed into `.supermotion/audio/preview-<hash>-<idx>.wav` (via ffmpeg when installed, or the built-in 48 kHz WAV mixer) and played in sync through NSH's `AudioPlayer`, with a Sound/Muted button and volume slider in the transport (0.5x–2x playback rates; outside that range audio pauses). Host-side `PreviewAudioPlayer` also supports `afplay` and `ffplay`.
-- The window is the native studio. A two-row top bar holds the composition picker, Undo and Redo, Fit / 50% / 100%
-  zoom, Grid, Safe, Save, Copy TSX and the shortcuts overlay, then the tools (`V` Select, `T` Text, `R` Shape, `B`
-  Badge, `H` Hand, `C` Razor) and the Add strip (Title, Subtitle, Lower third, Pill, Shape, Arrow: one click drops a
-  styled layer at the playhead, one undo step removes it), beside the sidecar status. The stage shows the composition
-  live with the overlay layers drawn over it in composition pixels, their keyframes, easings and in/out transitions
-  evaluated at the playhead, images by their project path and fit, gradient fills, blend modes, blur and backdrop blur
-  included; layers are selected by click (Shift extends), moved and resized with the 8-handle gizmo,
-  rotated from its stem, snapped by their drawn edges (scaled or rotated) to the stage centre, edges and the other
-  layers (Alt bypasses), placed by a click with the Text, Shape or Badge tool, and panned with the Hand tool;
-  Ctrl-wheel zooms around the pointer. The dock holds the transport in two rows (Start, steps, Play, End, Loop, rates,
-  in and out points, Split at the playhead, markers; then the timeline zoom with Fit, sound when the composition has
-  audio, and the tabular timecode, which never leaves the window at any width from 960 up), a ruler with the amber
-  in/out range and clickable markers (`+ Marker` and `M` toggle one at the playhead, Alt-click deletes one), and a
-  track per composition, `<Sequence name>` and overlay layer with eye and lock toggles, clips colour-coded by kind
-  (text amber, shapes violet, badges green, images mint, sequences teal): a clip drags to move, its edges trim, the Razor tool or
-  Split splits at the playhead, transition strips (amber in, cyan out) and per-property keyframe diamonds show on the
-  clip. The sidebar has Style (text and presets, fonts, weight, style, transform, decoration and max width, shape,
-  fill, or the stroke a line or arrow draws with, radius, padding, shadow, transform, timing, an image's file, fit,
-  radius and stroke, then blend, blur and backdrop blur), Motion (keyframes per property with easings, in and out
-  transitions, every control disabled for a locked layer), Layers (topmost first: reorder, lock, hide, align) and
-  Project (composition, frame metadata, sidecar path and status, Save, Copy TSX, Export MP4, a TSX preview, preview
-  toggles). A gradient fill is the one field the window shows but does not edit: it reads as a gradient with its
-  angle and stops, and "Use a colour instead" or any swatch replaces it. Layers and markers are saved to
-  `<entry>.studio.json` beside the entry, the file `render --studio` reads, under the same limits as the browser
-  Studio's (1024 layers, 512 keyframes per property, keyframes inside the clip, 2 MiB per composition, the size of the
-  edit the browser Studio accepts); a sidecar the browser Studio wrote opens as it is (images, gradients, blend, blur,
-  backdrop blur, text style, markers) and Save keeps every field. While a sidecar is still loading or fails to load,
-  Save and Export MP4 are off and the status line says so, so the file that could not be read is never written over;
-  Copy TSX still works. Save and Export MP4 are off while a Save is writing too, and `Cmd/Ctrl+S` does nothing
-  then, so one Save is in flight at a time; Export waits for the one in flight, then saves and renders. A
-  composition past 2 MiB, counted in UTF-8 bytes, fails to load the same way, and Save refuses an edit that would
-  push a composition past it: nothing is written, and the status line names the composition.
-  An edit made while a Save is writing is not marked saved, and neither is an undo, a delete or a marker removed
-  meanwhile: the window is judged against the file the Save wrote, so the status line reads `Saved <sidecar file>,
-  except the changes made while it was saving` while the two differ and no edit has followed, `Unsaved changes`
-  after the next edit, `Saved` once an undo brings the window back to the file's content, and the next Save writes
-  the window.
-  Export MP4 runs `supermotion render --studio --renderer gpu` into `out/<composition>.mp4` beside the entry. The
-  stage, that painter and the copied TSX draw a layer the same way (a badge grown to its text, one clip formula per
-  transition edge on both edges of a clip, a line's or arrow's caps flush with the box under a clip transition, an
-  image clipped to its box and border, a gradient's angle and stops, a layer's blur added to its blur transition) and
-  differ only in anti-aliasing, except a badge's slide: the painter measures the grown plate and slides over it, the
-  stage and the copied TSX grow the plate by layout and slide over the stored box.
-  Copy TSX writes what the Rust `to_tsx` writes for the same sidecar, byte for byte
-  (`crates/supermotion/tests/fixtures/studio/export-parity.tsx` is both exporters' output for `export-parity.studio.json`),
-  except a badge, whose plate it grows by layout (`minWidth`/`minHeight`) where the Rust export writes the measured size.
-  Every edit is one undo step: a drag, a preset, a split, or a typing session in any
-  text field (Enter or the next edit ends it). The window is at most 1280×800 points, the stage taking the room a
-  300-point sidebar, an 84-point top bar and a 286-point dock (two transport rows, six track rows) leave it; a
-  1920×1080 entry opens at 1015×800. The sidecar takes the `easeIn` easing and the `slideDown` and `slideRight`
-  transitions beside the others. The state machine is `tsx/native-studio-state.ts` (pure), modelled in
-  `docs/specs/native_studio.tla` and checked after every transition by `crates/supermotion/tests/studio/state.test.tsx`.
+- The window is the native studio: a video editor over your composition. The composition plays live, overlay layers are
+  edited on top of it, and `supermotion render --studio` paints the same layers. What it does:
+  - **Layers:** text, badges, shapes, pictures, video, sound, captions and groups, with masks, filters, shadows, blend
+    modes, transitions, loops, text animation and keyframes on most properties.
+  - **Stage:** move, resize, rotate, round, crop and mask layers by hand, with smart guides, rulers, motion paths,
+    in-place text, safe areas for TV, TikTok, Reels and Shorts, and 5% to 1600% zoom. When playback rests, the picture
+    comes from the renderer itself, so it is the frame an export encodes.
+  - **Timeline:** film strips and waveforms, multi-selection, ripple, roll and slip edits, splitting, snapping, fades and
+    volume on the clip, markers, a keyframe lane per property and a graph editor.
+  - **Panels:** the project's media with import and relinking, libraries of text, shapes, elements and effects, a caption
+    editor for SRT and VTT files, every property of one or many layers with search, history, and the problems
+    `supermotion check` finds.
+  - **Export:** H.264, HEVC, ProRes, WebM, GIF, PNG frames, one picture or sound only. Exports queue and run on a copy, so
+    editing goes on.
+  - **Safety:** unsaved edits come back after a crash, the last 20 saves are kept as versions, and a file changed by
+    another program is never overwritten without asking.
+  - `Cmd/Ctrl+K` searches every command, `?` lists the keys and rebinds them, and on macOS the menu bar has them all.
+
+  The [studio reference](skills/supermotion/reference/review.md#5-native-studio--embedded-player) covers every panel,
+  gesture and key.
+- Layers and markers are saved to `<entry>.studio.json` beside the entry: at most 1024 layers, 512 keyframes per property
+  and 2 MiB per composition. The studio does not write to your TSX. *Copy the overlay as TSX* puts the layers on the
+  clipboard as a module. A composition's size, frame rate and duration are set in its `<Composition>` tag.
+- On the live stage, gradients and blend modes can look slightly different from the export, and pan, volume above 1 and
+  sound filters are not heard; the picture at rest and the export are exact.
 
 `supermotion preview <entry> --target <macos|linux|windows|web>` opens the preview in NSH's host for that platform (`nsh run
 --target`) instead of a window on this desktop; without `--target` nothing changes. `--window-size` goes to the desktop
@@ -384,8 +350,9 @@ above can differ slightly. It needs no `nsh` binary.
   and transition badges. The inspector's tabs are Edit, Props & Theme, Layers (the Studio layers, a history list and the
   paused frame's display list) and QA & Export.
 - Every edit is posted to `/api/edits`, which keeps a document per composition and holds its undo and redo stacks
-  (`/api/edits/undo`, `/api/edits/redo`). Save writes them to `<entry>.studio.json` next to the entry; `render`, `still`
-  and `frames` paint those layers when given `--studio <entry>.studio.json`. Copy TSX puts the same layers on the
+  (`/api/edits/undo`, `/api/edits/redo`). Save writes them to `<entry>.studio.json` next to the entry; `render`, `still`,
+  `frames`, `strip`, `check`, `inspect`, `timeline`, `bench`, `batch` and `audio analyze|at` use those layers when given
+  `--studio <entry>.studio.json`. Copy TSX puts the same layers on the
   clipboard as a TSX module. The QA & Export tab's check paints with the Studio layers, and its render dialog goes
   through the same document.
 - The server refuses a request whose Host, Origin or `Sec-Fetch-Site` names another site (403), a POST that is not
