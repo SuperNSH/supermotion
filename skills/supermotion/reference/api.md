@@ -175,6 +175,7 @@ Star-exported from `tsx/glossy.tsx`; full props in `reference/media-fx.md` Secti
 | `<GlassPill>` | `theme? tint? edge? blur? radius? width? height? paddingX? gap? rimColor? rimColors? rimIntensity? shadow? style?` | Frosted capsule HUD with a hairline border, centered top sheen, optional 3-stop chromatic `rimColors` hairline and a centered coloured top-rim bleed cast by the glossy icon hovering above it. |
 | `<BlurRevealText>` | `text progress mode? maxBlur? driftX? driftY? spread? style?` | Left-to-right staggered de-blur, fade and drift (`"word"` or `"char"`), preserving word spacing across async glyph measurement. |
 | `jellyShapeKinds` | `readonly JellyShapeKind[]` | `circle`, `roundedBox`, `squircle`, `ring`, `pin`, `sparkle`, `capsule`, `heart`, `bag`, `doc`, `envelope`, `letterG`, `plane`, `sheets`, `drive`, `calendar`, `bananas`, `gmail`. |
+| `<Sdf3D>` / `sdf` | `<Sdf3D node resolution? bounds? material? ... />`, `sdf.{sphere,box,capsule,torus,cylinder,ellipsoid,extrudeSvg,extrudePolygon,transform,twist,round,union,subtract,intersect,morph,linear,radial,polar,zones}` | Real 3D signed-distance-field geometry inside `<Scene3D>` with per-vertex color fields, immiscible smooth unions (`smooth` vs `colorBlend`), topology-changing morphs, and `material.emissiveFromColor`; see `reference/three.md`. |
 
 Types: `GlossyJellyProps`, `GooeyMorphProps`, `GlassPillProps`, `BlurRevealTextProps`, `JellyShape`, `JellyShapeKind`, `JellyPrimitive`, `JellyColorMode`, `JellyFinish`, `GooeyMorphStyle`.
 
