@@ -434,7 +434,7 @@ impl<'a> Reader<'a> {
         let shown = if path.starts_with("data:") { "data URI" } else { path };
         let failed = |message: String| format!("Lottie: {where_}: image {shown}: {message}");
         let folder = asset.get("u").and_then(Value::as_str).unwrap_or("");
-        let bytes = (self.load)(folder, path).map_err(&failed)?;
+        let bytes = (self.load)(folder, path).map_err(failed)?;
         let pixels = decode_image_pixels(&bytes, None, None).map_err(|error| failed(error.to_string()))?;
         let rgba = pixels.rgba.load().map_err(|error| failed(error.to_string()))?.clone();
         let image =
