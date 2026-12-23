@@ -286,6 +286,108 @@ fn blur_reveal_text_locks_earlier_words_first() {
 }
 
 #[test]
+fn blur_reveal_char_mode_preserves_word_spacing_at_full_reveal() {
+    let frame = still("blur_chars.tsx", 0).expect("renders");
+    let mut cols_with_ink = Vec::new();
+    for x in 0..frame.width {
+        let mut lit = false;
+        for y in 0..frame.height {
+            if frame.luma(x, y) > 120.0 {
+                lit = true;
+                break;
+            }
+        }
+        cols_with_ink.push(lit);
+    }
+    let first = cols_with_ink.iter().position(|&v| v).expect("leading ink");
+    let last = cols_with_ink.iter().rposition(|&v| v).expect("trailing ink");
+    let mut widest_gap = 0usize;
+    let mut run = 0usize;
+    for &lit in &cols_with_ink[first..=last] {
+        if lit {
+            widest_gap = widest_gap.max(run);
+            run = 0;
+        } else {
+            run += 1;
+        }
+    }
+    assert!(
+        widest_gap >= 10,
+        "char reveal must preserve the space between words, got widest gap {widest_gap}px (span {first}..{last})"
+    );
+    assert!(
+        last - first >= 165,
+        "char reveal must not collapse glyph advances, got span {}px ({first}..{last})",
+        last - first
+    );
+}
+
+#[test]
+fn glossy_jelly_luminous_brand_icons_render_distinct_multi_zone_colors() {
+    let frame = look(&fixture("luminous.tsx"), 0, Some("luminous-icons"), Renderer::Cpu).expect("renders");
+    for tile in 0..8u32 {
+        let tx = (tile % 4) * 120;
+        let ty = (tile / 4) * 120;
+        let lit = frame.lit(tx + 12, ty + 12, tx + 108, ty + 108, 70.0);
+        assert!(lit > 900, "icon tile {tile} renders a substantial solid silhouette: {lit} lit pixels");
+    }
+    let gmail_left = frame.at(28, 76);
+    let gmail_right_bot = frame.at(92, 86);
+    assert!(gmail_left[0] > gmail_left[2] + 80, "gmail left pillar is vivid red: {gmail_left:?}");
+    assert!(gmail_right_bot[2] > gmail_right_bot[0] + 50, "gmail bottom-right leg is blue: {gmail_right_bot:?}");
+
+    let drive_top = frame.at(180, 46);
+    let drive_right = frame.at(206, 86);
+    assert!(drive_top[1] > drive_top[0] + 40, "drive top ribbon is green: {drive_top:?}");
+    assert!(drive_right[0] > 180 && drive_right[1] > 150, "drive right ribbon is yellow: {drive_right:?}");
+}
+
+#[test]
+fn gooey_morph_marble_style_forms_a_glossy_orb_and_is_deterministic() {
+    let entry = fixture("luminous.tsx");
+    let start = look(&entry, 0, Some("marble-morph"), Renderer::Cpu).expect("start");
+    let mid = look(&entry, 5, Some("marble-morph"), Renderer::Cpu).expect("mid");
+    let end = look(&entry, 10, Some("marble-morph"), Renderer::Cpu).expect("end");
+    assert_ne!(start.pixels, mid.pixels);
+    assert_ne!(mid.pixels, end.pixels);
+    assert_ne!(start.pixels, end.pixels);
+    let orb_centre = mid.luma(120, 120);
+    assert!(orb_centre > 90.0, "marble morph fills the center with a lit spherical orb: {orb_centre}");
+
+    let pill = look(&entry, 0, Some("chromatic-pill"), Renderer::Cpu).expect("pill");
+    let top_center = pill.luma(180, 37);
+    let top_edge = pill.luma(68, 37);
+    assert!(
+        top_center > top_edge + 25.0,
+        "chromatic pill rim concentrates specular reflection near center: {top_center} vs {top_edge}"
+    );
+
+    let dir_a = scratch("marble-1t");
+    let dir_b = scratch("marble-4t");
+    let mut job_1 = RenderJob::new(&entry, dir_a.path().join("out.mp4"));
+    job_1.composition = Some("marble-morph".to_owned());
+    job_1.renderer = Renderer::Cpu;
+    job_1.concurrency = Some(1);
+    job_1.frame_hashes = Some(dir_a.path().join("h.txt"));
+    job_1.null_encoder = true;
+    supermotion::render(&job_1, |_| {}).expect("1T marble");
+
+    let mut job_4 = RenderJob::new(&entry, dir_b.path().join("out.mp4"));
+    job_4.composition = Some("marble-morph".to_owned());
+    job_4.renderer = Renderer::Cpu;
+    job_4.concurrency = Some(4);
+    job_4.frame_hashes = Some(dir_b.path().join("h.txt"));
+    job_4.null_encoder = true;
+    supermotion::render(&job_4, |_| {}).expect("4T marble");
+
+    assert_eq!(
+        std::fs::read_to_string(dir_a.path().join("h.txt")).expect("h1"),
+        std::fs::read_to_string(dir_b.path().join("h.txt")).expect("h4"),
+        "marble morph must be bit-identical across worker counts"
+    );
+}
+
+#[test]
 fn the_glossy_scene_is_bit_identical_for_any_worker_count() {
     let entry = fixture("scene.tsx");
     let cpu_1 = hashes(&entry, 1, Renderer::Cpu).expect("cpu 1T");
