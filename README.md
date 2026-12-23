@@ -23,11 +23,11 @@ Each area has a page in [skills/supermotion/reference](skills/supermotion/refere
 | Animation | springs, keyframes, easing, seeded noise, colour spaces, a generator timeline, motion blur ([animation](skills/supermotion/reference/api.md), [timeline](skills/supermotion/reference/api.md)) |
 | Text | split and kinetic text, fit to a box, text on a path, highlighted code and terminals ([text](skills/supermotion/reference/blocks.md), [code](skills/supermotion/reference/blocks.md)) |
 | Captions and voice | seven caption modes, SRT, VTT, Whisper and ElevenLabs input, speech synthesis and transcription with local tools ([captions](skills/supermotion/reference/audio-captions.md), [voice](skills/supermotion/reference/audio-captions.md)) |
-| Shapes and morphs | SVG paths, hand-drawn marks, shared-element and text morphs ([shapes](skills/supermotion/reference/media-fx.md), [morph](skills/supermotion/reference/api.md)) |
+| Shapes and morphs | SVG paths, animated SVG files, hand-drawn marks, shared-element and text morphs ([shapes](skills/supermotion/reference/media-fx.md), [morph](skills/supermotion/reference/api.md)) |
 | Charts, maps and diagrams | animated charts, a world map and globe, flow, org, Sankey and Gantt diagrams ([charts](skills/supermotion/reference/charts-geo.md), [geo](skills/supermotion/reference/charts-geo.md)) |
-| 3D, Lottie and maths | lit 3D scenes with glTF models (animation clips and skins included) and extruded text, Lottie files, TeX formulas ([three](skills/supermotion/reference/three.md), [lottie](skills/supermotion/reference/media-fx.md), [tex](skills/supermotion/reference/blocks.md)) |
+| 3D, Lottie and maths | lit 3D scenes with glTF, OBJ, STL and PLY models (animation clips and skins included) and extruded text, Lottie and dotLottie files with expressions, TeX formulas ([three](skills/supermotion/reference/three.md), [lottie](skills/supermotion/reference/media-fx.md), [tex](skills/supermotion/reference/blocks.md)) |
 | Effects and transitions | `<Layer>` compositing, filters, WGSL effects, masks, particles, transitions and a camera ([effects](skills/supermotion/reference/media-fx.md), [transitions](skills/supermotion/reference/api.md)) |
-| Media | video clips with speed, reverse and loop, animated images, mixing, spectrum and beat analysis, remote files and Google Fonts ([video](skills/supermotion/reference/media-fx.md), [audio](skills/supermotion/reference/audio-captions.md), [fonts](skills/supermotion/reference/review.md)) |
+| Media | video clips with speed, reverse and loop, HDR clips tone mapped to SDR, animated images, mixing, spectrum and beat analysis, remote files and Google Fonts ([video](skills/supermotion/reference/media-fx.md), [audio](skills/supermotion/reference/audio-captions.md), [fonts](skills/supermotion/reference/review.md)) |
 | Output | H.264, HEVC, ProRes, VP9, AV1, GIF, WebP, APNG, audio only, stills and sequences ([output](skills/supermotion/reference/review.md)) |
 | Workflow | 20 templates, a native studio (`supermotion preview`) with a timeline, layers, keyframes, transitions and MP4 export, one video per data row, layout checks, visual diffs, a 12-tool MCP server ([studio](skills/supermotion/reference/review.md), [data](skills/supermotion/reference/api.md), [review](skills/supermotion/reference/review.md)) |
 
@@ -63,16 +63,16 @@ binaries. macOS: `brew install ffmpeg`. Windows: `choco install ffmpeg`. They ar
 - `inspect` (ffprobe, or a composition frame's display list);
 - `timeline` (scenes and clips);
 - `capture` (a web page into `page.png`, `tokens.json` and `visible-text.txt`);
-- `<Video>` clips, which are decoded with ffmpeg and ffprobe whichever encoder writes the video;
+- `<Video>` clips, whichever encoder writes the video, except H.264, HEVC and ProRes clips on macOS;
 - `--encoder ffmpeg`, and `--encoder auto` while ffmpeg is installed;
-- Opus audio clips on every platform, and Ogg audio clips on macOS;
+- Opus audio clips on Windows and Linux;
 - the audio of `preview --exact`, which ffmpeg muxes.
 
 Without ffmpeg, `--encoder auto` writes with the platform's own encoder when it takes the codec: AVFoundation on macOS
 (H.264, HEVC, HEVC with alpha to `.mov` only, and ProRes, with AAC audio), Media Foundation on Windows (H.264 and HEVC, MP4 only), or GStreamer on Linux
 (H.264 and HEVC in MP4, VP9 in WebM with Opus audio, through `gst-launch-1.0`; it needs `gstreamer1.0-tools`,
-`-plugins-good`, `-plugins-bad`, `-plugins-ugly` and `gstreamer1.0-libav`). On Windows and Linux the audio is decoded and
-mixed in Rust at 48 kHz. Windows and Linux read Ogg Vorbis.
+`-plugins-good`, `-plugins-bad`, `-plugins-ugly` and `gstreamer1.0-libav`). The audio is decoded and mixed in Rust at
+48 kHz.
 
 CI builds, tests and renders on Linux, macOS and Windows.
 
@@ -658,8 +658,8 @@ repeat held stretches via the writer; `--segments` with `--cache` reuses encoded
 |---|---|
 | `crates/nsh-scene` | Retained view tree, display list, animation evaluation, stable hash |
 | `crates/nsh-render` | Skia text engine and painter (tight layer bounds, static-prefix snapshot cache, shared image store); wgpu for shader programs |
-| `crates/supermotion-3d` | PBR 3D renderer on the CPU and, with its `gpu` feature, on wgpu (multi-light PCF shadow maps, MSAA, ACES tone map); glTF model loader with animation clips and skins, PNG/JPEG/WebP texture and Radiance HDR/equirectangular environment map loaders, extruded `skrifa` Text3D |
-| `crates/nsh-media` | PNG/JPEG/WebP stills, SIMD NV12 and Apple NEON BGRA conversion, ffmpeg and native encoders, audio mixer, ordered writer, ffprobe |
+| `crates/supermotion-3d` | PBR 3D renderer on the CPU and, with its `gpu` feature, on wgpu (multi-light PCF shadow maps, MSAA, ACES tone map); glTF (Draco, meshopt and KTX2 included), OBJ, STL and PLY model loader with animation clips and skins, PNG/JPEG/WebP texture and Radiance HDR/equirectangular environment map loaders, extruded `skrifa` Text3D |
+| `crates/nsh-media` | PNG/JPEG/WebP stills, SIMD NV12 and Apple NEON BGRA conversion, ffmpeg and native encoders, clip decoding with tone mapping, audio mixer, ordered writer, ffprobe |
 | `crates/supermotion` | TSX bundling, `<Layer>`, frame driver, render pipeline, review/studio/MCP, CLI |
 
 ## Development
@@ -703,8 +703,7 @@ fixes it carries are released; see [docs/plans/upstream-switches.md](docs/plans/
   `hevc-alpha`, which has no software path and takes `--bitrate` only.
 - A GIF loops forever, has no sound, plays at most 50 fps and needs ffmpeg. `--scale 0.5` keeps it small: up to about 1 GB of
   raw frames (130 at 1080p) share one palette, and a longer one gets a palette per frame, which makes a much larger file.
-- Sound with `lowpass`, `highpass` or a composition `audio.loudness` needs ffmpeg: every native encoder refuses it with an error that names `--encoder ffmpeg`. The macOS native encoder also refuses `playbackRate`, `pitch`, `duckUnderVoice`, `audioStreamIndex`, a repeating loop volume curve, `pan` and a gain above 1 (`volume`, or a fade, duck or volume curve that reaches above 1), with the same hint.
-- `--encoder native` has no VP9 on macOS or Windows, no ProRes outside macOS, no HEVC with alpha outside macOS or to `.mp4`, and no Opus audio clips on any platform. On macOS the CRF maps to a quality setting that only Apple silicon honours. On Windows the CRF maps to a bit rate
+- `--encoder native` has no VP9 on macOS or Windows, no ProRes outside macOS, no HEVC with alpha outside macOS or to `.mp4`, and no Opus audio clips on Windows or Linux. On macOS the CRF maps to a quality setting that only Apple silicon honours. On Windows the CRF maps to a bit rate
   (12 Mbit/s at CRF 18, halved for every 6 steps higher). On Linux x264, x265 and VP9 take the CRF, and hardware encoders
   use a default bit rate. ProRes ignores `--crf` and `--bitrate`, as the ffmpeg path does.
 - The native encoder (macOS) fails with `ERR_MEDIA_NATIVE` when neither input accepts data for 120 s, which a loaded
@@ -716,14 +715,16 @@ fixes it carries are released; see [docs/plans/upstream-switches.md](docs/plans/
   background shows as black, and a translucent one shows its colour at its alpha over black. See [backgrounds and alpha](docs/api.md#backgrounds-and-alpha).
 - Motion blur runs one engine step and one display list per sub-frame. Each distinct sub-frame list is painted
   once, so a moving scene costs about its sample count in paint time.
-- Audio sources are local files or imported assets; `data:` audio is rejected, and `http(s)` audio downloads only with `--allow-network`.
+- The Windows and Linux native encoders' newer sound options (`lowpass`, `highpass`, `audio.loudness`) compile but have not been run
+  there.
+- `http(s)` audio downloads only with `--allow-network`.
 - Remote downloads ignore proxy variables (`HTTPS_PROXY`, `ALL_PROXY` and the like): the address check must see the address the connection uses.
-- `<Video>` decodes with ffmpeg and ffprobe, also when the output is written with `--encoder native`: the native encoder
-  needs no ffmpeg, decoding does. A clip is decoded at its own size, so a 4K clip in a small box is scaled by the painter
-  at full decode cost.
-- `<Video>` sound: a clip without an audio track is silent; `reverse`, `freezeAt` and `muted` have no sound, and a `playbackRate` function needs `muted`. Sound with `lowpass`, `highpass` or a composition `loudness` needs ffmpeg, and the macOS native encoder also refuses a `playbackRate` other than 1 and `pitch` (see the encoder limits).
-- `<AnimatedImage>` plays GIF, WebP and APNG files with their frame delays; pass `.apng` as a path string, since the bundler does not import it.
-- `<Video>` converts HDR and full-range sources to 8-bit sRGB with ffmpeg's default conversion, with no tone mapping.
+- `<Video>` needs ffmpeg and ffprobe, except for H.264, HEVC and ProRes clips on macOS. The codec always decodes at the
+  clip's own size; only the colour conversion after it is done at the size the clip is drawn.
+- `<Video>` sound: a clip without an audio track is silent; `reverse`, `freezeAt` and `muted` have no sound, and a `playbackRate` function needs `muted`.
+- `<AnimatedImage>` plays GIF, WebP and APNG files with their frame delays; import `.apng` files as `./x.apng?url`.
+- HDR clips are tone mapped to 8-bit SDR (`toneMapping="none"` turns it off). There is no HDR output, and HDR stills are
+  not tone mapped.
 - `<Video>` needs ffmpeg 5.1 or newer (it passes `-fps_mode`). Each clip is probed once for the times of its frames. A
   clip whose packets carry no times is timed by decoding it once, which takes as long as a decode of the clip.
 - `<Player>` runs inside an NSH app (`nsh run`) and is never imported by a render; `<Audio>` renders no view of its own,
@@ -733,10 +734,7 @@ fixes it carries are released; see [docs/plans/upstream-switches.md](docs/plans/
 - Video renders with audio (when `--muted` is off and the tree-shaken bundle retains audio emission) make a cheap
   engine-only pre-pass over the whole duration to collect `<Audio>` and `<Video>` sound clips before ffmpeg or the native
   encoder starts; silent compositions skip that pre-pass.
-- Views inside `<Text>` sit on the baseline, with their bottom edge on it. `verticalAlign` and a view's own baseline are
-  not applied: the display list does not hash them, so they cannot move the text. Not painted (nsh-scene counts them):
-  glass and native backdrop materials, and `borderCurve: "continuous"` on borders, box shadows
-  and image clips (circular there).
+- Glass and native backdrop materials are approximated with blur, saturation and tint; `elevation` is not painted.
 - Native content is not painted: `<WebView>`, NSH's own `Video` from `nsh` (supermotion's `<Video>` is painted),
   registered native components, and a GPU view without a renderer. Shaders and GPU views with a renderer are painted
   (see [Shaders](#shaders) and [GPU views](#gpu-views)). `render` prints one note naming what it left out when a video has any.
