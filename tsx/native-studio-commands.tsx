@@ -4,6 +4,7 @@ import { Menu as NativeMenu, type MenuItem as NativeMenuItem } from "nsh/desktop
 
 import { Kbd } from "./native-studio-buttons";
 import { Icon, type IconName } from "./native-studio-icons";
+import { typing } from "./native-studio-keys";
 import { DISABLED_OPACITY, MOTION, RADIUS, SPACE, TYPE, UI, live, popupSurface, type Live } from "./native-studio-theme";
 
 export type StudioCommand = {
@@ -142,15 +143,21 @@ export function CommandContextMenu(props: CommandMenuProps & { disabled?: Live<b
 
 const MODIFIED = /^(mod|ctrl|cmd|alt)\+/;
 
+// why: AppKit offers a menu key to the menu before the focused text field, and only an item with the standard role edits the text.
+const TEXT_ROLES: Record<string, NonNullable<Extract<NativeMenuItem, { label?: string }>["role"]>> = { "mod+a": "selectAll", "mod+c": "copy", "mod+x": "cut", "mod+v": "paste" };
+
 function nativeEntries(commands: Commands, entries: readonly MenuEntry[]): NativeMenuItem[] {
   return entries.map((entry): NativeMenuItem => {
     if (entry === "-") return { type: "separator" };
     if (typeof entry !== "string") return { label: entry.title, submenu: nativeEntries(commands, entry.items) };
     const command = commandOf(commands, entry);
+    const role = typing() ? TEXT_ROLES[command.shortcut ?? ""] : undefined;
+    if (role !== undefined) return { label: live(command.title), role };
     return {
       label: live(command.title),
       // why: a menu key without a modifier would take the letter from a focused text field on macOS.
       shortcut: command.shortcut !== undefined && MODIFIED.test(command.shortcut) ? command.shortcut : undefined,
+      when: "auto",
       disabled: !enabledOf(command),
       checked: command.checked?.(),
       destructive: command.danger,

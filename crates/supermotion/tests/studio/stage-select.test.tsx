@@ -93,7 +93,7 @@ test("the layer menu edits the layer under the pointer and lists the ones beneat
   const app = await stageApp(STACK);
   await contextMenu(app, 160, 140);
   const open = labels(app.menu());
-  expect([look(app).selection, open.includes("Duplicate"), open.includes("Select layer below > under"), open.includes("Flip > Flip horizontal")]).toEqual([["over"], true, true, true]);
+  expect([look(app).selection, open.includes("Duplicate"), open.includes("Select layer below > under"), open.includes("Flip > Flip horizontally")]).toEqual([["over"], true, true, true]);
   await app.chooseMenuItem("Duplicate");
   expect(look(app).order.length).toBe(3);
   await contextMenu(app, 500, 300);

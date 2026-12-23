@@ -1,4 +1,6 @@
 import { expect, test } from "nsh/test";
+import { contrast } from "./contrast";
+import { whyMissing } from "../../../../tsx/native-studio-stage-media";
 import { look, shape, stageApp, sweep, wide } from "./stage-drive";
 
 const MANY = Array.from({ length: 300 }, (_, index) => shape(`s${index}`, (index % 20) * 32, Math.floor(index / 20) * 24, 28, 20));
@@ -82,4 +84,15 @@ test("a file that cannot be read shows a placeholder with its name", async () =>
   const app = await stageApp([wide({ id: "pic", kind: "image", name: "pic", src: "media/gone.png", x: 100, y: 100, width: 200, height: 160 })]);
   await app.failImages("asset:/media/gone.png");
   expect([app.count("id:overlay-missing-pic"), app.texts().includes("Media missing"), app.texts().includes("gone.png")]).toEqual([1, true, true]);
+  expect(app.shows("text:The file is not where the project expects it. Relink it in the Media panel.")).toBe(true);
+  const surface = app.viewStyle("id:overlay-missing-pic")!.backgroundColor!;
+  for (const words of app.texts().slice(app.texts().indexOf("Media missing"), app.texts().indexOf("gone.png") + 2)) {
+    const { color, fontSize } = app.spanStyle(`id:overlay-missing-pic >> text:${words} >> nth=0`);
+    expect([contrast(color, surface) >= 4.5, fontSize >= 12], `${words}: ${color} at ${fontSize}`).toEqual([true, true]);
+  }
+});
+
+test("a missing file is named in plain words, and any other failure keeps its own", () => {
+  expect(whyMissing("The requested URL was not found on this server.")).toBe(whyMissing("failed to load asset:/a.png"));
+  expect(whyMissing("the codec av01 is not supported")).toBe("the codec av01 is not supported");
 });

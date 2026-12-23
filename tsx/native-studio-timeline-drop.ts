@@ -1,26 +1,23 @@
 import { untracked } from "nsh";
 
-import { isTransitionKind, isEasing, DEFAULT_TRANSITION, type StudioEasing, type StudioKind, type StudioLayerPatch, type TransitionKind } from "./native-studio-model";
-import type { HostMediaKind } from "./native-studio-host";
+import { isTransitionKind, isEasing, DEFAULT_TRANSITION, type StudioEasing, type StudioLayerPatch, type TransitionKind } from "./native-studio-model";
+import { addMedia, mediaDrag, reportUnread, STILL_SECONDS, type MediaDrag } from "./native-studio-media-add";
 import { snapTargets } from "./native-studio-timeline-drag";
 import { hitAt, type Point } from "./native-studio-timeline-hit";
 import { snapDelta, timeText } from "./native-studio-timeline-math";
 import { timelineFormat, timelineSnapping, type Timeline } from "./native-studio-timeline-model";
 import { dropPlace, type DropPlace, type LayerRow } from "./native-studio-timeline-rows";
 
-export type MediaDrop = { kind: "media"; path: string; mediaKind: HostMediaKind };
 export type TransitionDrop = { kind: "transition"; transition: TransitionKind; duration?: number; easing?: StudioEasing };
 export type EffectDrop = { kind: "effect"; patch: StudioLayerPatch };
-export type TimelineDrop = MediaDrop | TransitionDrop | EffectDrop;
+export type TimelineDrop = MediaDrag | TransitionDrop | EffectDrop;
 
-const LAYER_KINDS: Partial<Record<HostMediaKind, StudioKind>> = { image: "image", video: "video", audio: "audio", captions: "caption" };
-const STILL_SECONDS = 4;
 const NOTHING_MOVING: ReadonlySet<string> = new Set();
 
 export function timelineDrop(value: unknown): TimelineDrop | null {
   if (typeof value !== "object" || value === null) return null;
   const drop = value as Partial<Record<string, unknown>>;
-  if (drop.kind === "media") return typeof drop.path === "string" && LAYER_KINDS[drop.mediaKind as HostMediaKind] !== undefined ? (value as MediaDrop) : null;
+  if (drop.kind === "media") return mediaDrag(value);
   if (drop.kind === "transition") return isTransitionKind(drop.transition) ? (value as TransitionDrop) : null;
   if (drop.kind === "effect") return typeof drop.patch === "object" && drop.patch !== null ? (value as EffectDrop) : null;
   return null;
@@ -38,7 +35,7 @@ function landing(tl: Timeline, at: Point): { frame: number; place: DropPlace; sn
   return { frame: Math.min(tl.duration() - 1, snap.at ?? Math.round(wanted)), place, snap: snap.at };
 }
 
-function framesOf(tl: Timeline, drop: MediaDrop): number {
+function framesOf(tl: Timeline, drop: MediaDrag): number {
   const info = drop.mediaKind === "video" || drop.mediaKind === "audio" ? tl.strips.info(drop.path) : null;
   if (info?.status === "ready" && info.value.seconds !== undefined) return Math.max(1, Math.round(info.value.seconds * tl.fps()));
   return Math.round(STILL_SECONDS * tl.fps());
@@ -67,26 +64,6 @@ export function dragLeave(tl: Timeline): void {
   tl.snapAt.set(null);
 }
 
-async function addMedia(tl: Timeline, drop: MediaDrop, frame: number, place: DropPlace): Promise<void> {
-  const { store } = tl;
-  const kind = LAYER_KINDS[drop.mediaKind];
-  if (kind === undefined) return;
-  const host = untracked(tl.strips.host);
-  const fps = tl.fps();
-  const add = { type: "ADD_LAYER", kind, from: frame, index: place.index, parent: place.parent } as const;
-  if (kind === "caption") {
-    const cues = host === null ? [] : await host.captions(drop.path, fps).catch(() => []);
-    store.endGesture();
-    store.dispatch({ ...add, cues, duration: Math.max(1, ...cues.map((cue) => cue.to)) });
-    return;
-  }
-  const info = host === null ? null : await host.probe(drop.path).catch(() => null);
-  const size = info?.width !== undefined && info.height !== undefined ? { width: info.width, height: info.height } : undefined;
-  const seconds = kind === "image" ? STILL_SECONDS : (info?.seconds ?? STILL_SECONDS);
-  store.endGesture();
-  store.dispatch({ ...add, src: drop.path, size, duration: Math.max(1, Math.round(seconds * fps)) });
-}
-
 export async function dropOn(tl: Timeline, value: unknown, at: Point): Promise<void> {
   const drop = timelineDrop(value);
   const { store } = tl;
@@ -95,7 +72,8 @@ export async function dropOn(tl: Timeline, value: unknown, at: Point): Promise<v
   if (drop.kind === "media") {
     const { frame, place } = landing(tl, at);
     dragLeave(tl);
-    return addMedia(tl, drop, frame, place);
+    await addMedia(store, untracked(tl.strips.host), drop, { from: frame, index: place.index, parent: place.parent }).catch(reportUnread(drop.path));
+    return;
   }
   const row = clipUnder(tl, at);
   if (row === null) return;

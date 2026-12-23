@@ -3,10 +3,10 @@ import { cleanup, computed, effect, Image, pixelRatio, signal, untracked, View, 
 import { isStaleHostAnswer, StudioHostError, type StudioHost } from "./native-studio-host";
 import type { StudioStore } from "./native-studio-store";
 import { placementOf, stageSettings } from "./native-studio-stage-view";
-import { clamp, serializeDocument, EMPTY_DOCUMENT, type StudioDocument } from "./native-studio-state";
+import { clamp, drawnLayers, serializeDocument, EMPTY_DOCUMENT, type StudioDocument } from "./native-studio-state";
 
 export type ExactHost = Pick<StudioHost, "frame" | "probe" | "captions" | "sourcesVersion" | "sourceError">;
-export type ExactPhase = "live" | "waiting" | "rendering" | "exact" | "error" | "off";
+export type ExactPhase = "live" | "waiting" | "rendering" | "exact" | "missing" | "error" | "off";
 export type ExactStatus = { phase: ExactPhase; message: string | null };
 export type ExactPicture = { id: number; url: string; subject: string; scale: number };
 export type ExactView = { status: () => ExactStatus; pictures: Signal<ExactPicture[]>; shown: Signal<number | null>; loaded: (picture: ExactPicture) => void; failed: (picture: ExactPicture, message: string) => void };
@@ -80,6 +80,8 @@ export function useExactView(store: StudioStore, host: () => ExactHost | null): 
     const frame = resting ? store.frame() : -1;
     const asked = wanted();
     const pixels = scale();
+    const unread = settings.unread();
+    const missing = resting && comp !== null && unread.length > 0 && drawnLayers(document.layers, frame, comp).some(({ layer }) => unread.includes(layer.id));
     untracked(() => {
       const key = [comp?.id, frame, identityOf(document.layers), document.props === undefined ? "" : identityOf(document.props), sources].join("/");
       stop();
@@ -96,6 +98,11 @@ export function useExactView(store: StudioStore, host: () => ExactHost | null): 
       }
       if (!asked || !resting) {
         status.set(LIVE);
+        return;
+      }
+      if (missing) {
+        clear();
+        status.set({ phase: "missing", message: null });
         return;
       }
       if (pictures().some((picture) => picture.id === shown() && picture.subject === key && picture.scale === pixels)) {

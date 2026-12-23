@@ -1,10 +1,10 @@
-import { computed, Text, View, type JSX, type ViewStyle } from "nsh";
+import { computed, effect, signal, Text, untracked, View, type JSX, type Signal, type ViewStyle } from "nsh";
 
 import { FrameContext, type FrameInfo } from "./host";
 import { CueText, MotionText, type MotionTextStyle } from "./motion-text";
 import type { PlayerState } from "./player";
 import { Ellipse, Path } from "./shapes";
-import { placedAt, type Box } from "./native-studio-stage-geometry";
+import { momentOf, placedAt, type Box } from "./native-studio-stage-geometry";
 import { DropShadows, LookBox, needsLook } from "./native-studio-stage-mask";
 import { StageImage, StageVideo } from "./native-studio-stage-media";
 import {
@@ -37,7 +37,7 @@ import {
 import { CENTRE, isCentre, isVisual, layerAtFrame, ownShadow, type PlacedLayer, type StudioBoxStyle, type StudioLayer, type StudioTextStyle } from "./native-studio-state";
 
 export type StageComp = Box & { fps: number };
-export type LayerScene = { layers: () => StudioLayer[]; size: () => StageComp | null; player: PlayerState; frame: () => number; editing: () => string | null; audible: (layer: StudioLayer) => boolean; measured?: (src: string, size: Box) => void };
+export type LayerScene = { layers: () => StudioLayer[]; size: () => StageComp | null; player: PlayerState; frame: () => number; editing: () => string | null; audible: (layer: StudioLayer) => boolean; measured?: (src: string, size: Box) => void; unread?: (id: string) => () => void };
 
 type Tree = ReadonlyMap<string | null, StudioLayer[]>;
 type Look = { source: StudioLayer; layer: StudioLayer; key: string };
@@ -69,6 +69,7 @@ export function OverlayBody(props: { layer: StudioLayer; local?: () => number; a
   };
   const dropShadow = (): ViewStyle => dropShadowStyle(layer());
   const measured = (size: Box): void => props.scene?.measured?.(layer().src ?? "", size);
+  const unread = () => props.scene?.unread?.(layer().id) ?? (() => {});
   const styledText = () => outlineOfText(layer()) !== undefined || layer().textAnimation !== null;
   const textWidth = (): number => Math.min(layer().width, text().maxWidth ?? layer().width);
   const wrapped = (): MotionTextStyle => ({ ...(textStyle(text(), textShadow(), text().align) as MotionTextStyle), width: textWidth() });
@@ -80,7 +81,7 @@ export function OverlayBody(props: { layer: StudioLayer; local?: () => number; a
       <Each of={videos()} key={(item) => item.src}>
         {(item) => (
           <View testID={`overlay-video-${layer().id}`} style={imageBoxStyle(layer())}>
-            <StageVideo layer={layer} measured={measured} playhead={{ local: item().local, fps: () => item().scene.size()?.fps ?? 30, player: item().scene.player, audible: () => item().scene.audible(layer()), active: props.active ?? (() => true) }} />
+            <StageVideo layer={layer} measured={measured} unread={unread} playhead={{ local: item().local, fps: () => item().scene.size()?.fps ?? 30, player: item().scene.player, audible: () => item().scene.audible(layer()), active: props.active ?? (() => true) }} />
             <InsetShadow layer={layer} />
           </View>
         )}
@@ -111,7 +112,7 @@ export function OverlayBody(props: { layer: StudioLayer; local?: () => number; a
       <If when={layer().kind === "image"}>
         {() => (
           <View testID={`overlay-image-${layer().id}`} style={imageBoxStyle(layer())}>
-            <Each of={[layer().src ?? ""]} key={(src) => src}>{() => <StageImage layer={layer} measured={measured} />}</Each>
+            <Each of={[layer().src ?? ""]} key={(src) => src}>{() => <StageImage layer={layer} measured={measured} unread={unread} />}</Each>
             <InsetShadow layer={layer} />
           </View>
         )}
@@ -196,24 +197,46 @@ export function OverlayLayers(props: { scene: LayerScene }) {
   return <OverlayRows scene={props.scene} tree={tree} parent={null} frame={props.scene.frame} captured={false} />;
 }
 
+type Clock = { frame: () => number; wakes: Map<string, Signal<number>> };
+
+function wakeOf({ wakes }: Clock, id: string): Signal<number> {
+  let wake = wakes.get(id);
+  if (wake === undefined) wakes.set(id, (wake = signal(Number.NaN)));
+  return wake;
+}
+
 function OverlayRows(props: { scene: LayerScene; tree: () => Tree; parent: string | null; frame: () => number; captured: boolean }) {
+  const { scene } = props;
+  const rows = computed(() => props.tree().get(props.parent) ?? EMPTY);
+  const clock: Clock = { frame: props.frame, wakes: new Map() };
+  effect(() => {
+    const layers = rows();
+    const now = props.frame();
+    const preroll = PREROLL_SECONDS * (scene.size()?.fps ?? 30);
+    for (const layer of layers) wakeOf(clock, layer.id).set(momentOf(layer, now - layer.from, preroll));
+  });
   return (
-    <Each of={props.tree().get(props.parent) ?? EMPTY} key={(layer) => layer.id}>
-      {(layer) => <OverlayRow scene={props.scene} tree={props.tree} layer={layer} frame={props.frame} captured={props.captured} />}
+    <Each of={rows()} key={(layer) => layer.id}>
+      {(layer) => <OverlayRow scene={scene} tree={props.tree} layer={layer} clock={clock} captured={props.captured} />}
     </Each>
   );
 }
 
 export const rowRenders = { rows: 0, places: 0 };
 
-function OverlayRow(props: { scene: LayerScene; tree: () => Tree; layer: () => StudioLayer; frame: () => number; captured: boolean }) {
+function OverlayRow(props: { scene: LayerScene; tree: () => Tree; layer: () => StudioLayer; clock: Clock; captured: boolean }) {
   rowRenders.rows += 1;
   const { scene } = props;
   const layer = () => props.layer();
-  const local = () => props.frame() - layer().from;
+  const wake = wakeOf(props.clock, untracked(layer).id);
+  const frame = (): number => {
+    wake();
+    return untracked(props.clock.frame);
+  };
+  const local = () => frame() - layer().from;
   const placed = computed<PlacedLayer | null>((previous) => {
     const size = scene.size();
-    const next = size === null ? null : placedAt(layer(), props.frame(), size);
+    const next = size === null ? null : placedAt(layer(), frame(), size);
     if (previous !== undefined && samePlace(previous, next)) return previous;
     rowRenders.places += 1;
     return next;

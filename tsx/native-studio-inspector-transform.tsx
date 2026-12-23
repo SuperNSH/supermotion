@@ -10,7 +10,7 @@ import { timecode } from "./playback";
 
 const ANCHOR_CELL = 9;
 const ANCHOR_STOPS = [0, 0.5, 1] as const;
-const ANCHOR_NAMES = [["Top left", "Top", "Top right"], ["Left", "Center", "Right"], ["Bottom left", "Bottom", "Bottom right"]] as const;
+const ANCHOR_NAMES = [["Top left", "Top", "Top right"], ["Left", "Centre", "Right"], ["Bottom left", "Bottom", "Bottom right"]] as const;
 
 type Edge = { place: "x" | "y"; size: "width" | "height" };
 const ACROSS: Edge = { place: "x", size: "width" };

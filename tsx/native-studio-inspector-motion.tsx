@@ -233,7 +233,7 @@ function StaggerSection(props: { session: InspectorSession }) {
   );
 }
 
-const EXTRA_LABELS: Partial<Record<TrackProp, string>> = { stroke: "Stroke color", color: "Text color", fill: "Fill" };
+const EXTRA_LABELS: Partial<Record<TrackProp, string>> = { stroke: "Stroke colour", color: "Text colour", fill: "Fill" };
 const NUMBERS = new Map(ROWS.flatMap(fieldsIn).flatMap((field) => (field.type === "number" && field.track !== undefined ? [[field.track, field] as [TrackProp, NumberSpec]] : [])));
 
 export function trackLabel(prop: TrackProp): string {

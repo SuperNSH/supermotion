@@ -54,7 +54,6 @@ const PREVIEW_FILES: &[(&str, &str)] = &[
     ("native-studio-panels.tsx", include_str!("../../../tsx/native-studio-panels.tsx")),
     ("native-studio-commands.tsx", include_str!("../../../tsx/native-studio-commands.tsx")),
     ("native-studio-kit.tsx", include_str!("../../../tsx/native-studio-kit.tsx")),
-    ("native-studio-ui.tsx", include_str!("../../../tsx/native-studio-ui.tsx")),
     ("native-studio-stage.tsx", include_str!("../../../tsx/native-studio-stage.tsx")),
     ("native-studio-stage-commands.ts", include_str!("../../../tsx/native-studio-stage-commands.ts")),
     ("native-studio-stage-drop.ts", include_str!("../../../tsx/native-studio-stage-drop.ts")),
@@ -77,6 +76,7 @@ const PREVIEW_FILES: &[(&str, &str)] = &[
     ("native-studio-stage-text.tsx", include_str!("../../../tsx/native-studio-stage-text.tsx")),
     ("native-studio-stage-transform.ts", include_str!("../../../tsx/native-studio-stage-transform.ts")),
     ("native-studio-stage-view.ts", include_str!("../../../tsx/native-studio-stage-view.ts")),
+    ("native-studio-stage-prefs.ts", include_str!("../../../tsx/native-studio-stage-prefs.ts")),
     ("native-studio-shortcuts.tsx", include_str!("../../../tsx/native-studio-shortcuts.tsx")),
     ("native-studio-timeline-edits.ts", include_str!("../../../tsx/native-studio-timeline-edits.ts")),
     ("native-studio-timeline-math.ts", include_str!("../../../tsx/native-studio-timeline-math.ts")),
@@ -94,11 +94,30 @@ const PREVIEW_FILES: &[(&str, &str)] = &[
     ("native-studio-timeline-headers.tsx", include_str!("../../../tsx/native-studio-timeline-headers.tsx")),
     ("native-studio-timeline-ruler.tsx", include_str!("../../../tsx/native-studio-timeline-ruler.tsx")),
     ("native-studio-timeline-bar.tsx", include_str!("../../../tsx/native-studio-timeline-bar.tsx")),
+    ("native-studio-timeline-prefs.ts", include_str!("../../../tsx/native-studio-timeline-prefs.ts")),
     ("native-studio-graph-math.ts", include_str!("../../../tsx/native-studio-graph-math.ts")),
     ("native-studio-graph-drag.ts", include_str!("../../../tsx/native-studio-graph-drag.ts")),
     ("native-studio-graph.tsx", include_str!("../../../tsx/native-studio-graph.tsx")),
     ("native-studio-timeline.tsx", include_str!("../../../tsx/native-studio-timeline.tsx")),
     ("native-studio-inspector.tsx", include_str!("../../../tsx/native-studio-inspector.tsx")),
+    ("native-studio-files.ts", include_str!("../../../tsx/native-studio-files.ts")),
+    ("native-studio-prefs.ts", include_str!("../../../tsx/native-studio-prefs.ts")),
+    ("native-studio-safety.ts", include_str!("../../../tsx/native-studio-safety.ts")),
+    ("native-studio-media.ts", include_str!("../../../tsx/native-studio-media.ts")),
+    ("native-studio-media-add.ts", include_str!("../../../tsx/native-studio-media-add.ts")),
+    ("native-studio-render-queue.ts", include_str!("../../../tsx/native-studio-render-queue.ts")),
+    ("native-studio-library.ts", include_str!("../../../tsx/native-studio-library.ts")),
+    ("native-studio-app.ts", include_str!("../../../tsx/native-studio-app.ts")),
+    ("native-studio-bindings.ts", include_str!("../../../tsx/native-studio-bindings.ts")),
+    ("native-studio-app-commands.ts", include_str!("../../../tsx/native-studio-app-commands.ts")),
+    ("native-studio-media-bin.tsx", include_str!("../../../tsx/native-studio-media-bin.tsx")),
+    ("native-studio-library-panels.tsx", include_str!("../../../tsx/native-studio-library-panels.tsx")),
+    ("native-studio-side-panels.tsx", include_str!("../../../tsx/native-studio-side-panels.tsx")),
+    ("native-studio-export-dialog.tsx", include_str!("../../../tsx/native-studio-export-dialog.tsx")),
+    ("native-studio-dialogs.tsx", include_str!("../../../tsx/native-studio-dialogs.tsx")),
+    ("native-studio-notices.tsx", include_str!("../../../tsx/native-studio-notices.tsx")),
+    ("native-studio-top-bar.tsx", include_str!("../../../tsx/native-studio-top-bar.tsx")),
+    ("native-studio-drop.tsx", include_str!("../../../tsx/native-studio-drop.tsx")),
     ("native-studio-inspector-animation.ts", include_str!("../../../tsx/native-studio-inspector-animation.ts")),
     ("native-studio-inspector-appearance.tsx", include_str!("../../../tsx/native-studio-inspector-appearance.tsx")),
     ("native-studio-inspector-captions.tsx", include_str!("../../../tsx/native-studio-inspector-captions.tsx")),
@@ -111,7 +130,6 @@ const PREVIEW_FILES: &[(&str, &str)] = &[
     ("native-studio-inspector-media.tsx", include_str!("../../../tsx/native-studio-inspector-media.tsx")),
     ("native-studio-inspector-motion.tsx", include_str!("../../../tsx/native-studio-inspector-motion.tsx")),
     ("native-studio-inspector-presets.tsx", include_str!("../../../tsx/native-studio-inspector-presets.tsx")),
-    ("native-studio-inspector-project.tsx", include_str!("../../../tsx/native-studio-inspector-project.tsx")),
     ("native-studio-inspector-rows.tsx", include_str!("../../../tsx/native-studio-inspector-rows.tsx")),
     ("native-studio-inspector-session.ts", include_str!("../../../tsx/native-studio-inspector-session.ts")),
     ("native-studio-inspector-text.tsx", include_str!("../../../tsx/native-studio-inspector-text.tsx")),
@@ -129,12 +147,13 @@ const TEMPLATE_CONFIG: &str = include_str!("../templates/nsh.json");
 
 const MAX_WINDOW: (f64, f64) = (1280.0, 800.0);
 const STAGE_MARGIN: u32 = 12;
-const SIDEBAR_WIDTH: u32 = 300;
-const TOP_BAR_HEIGHT: u32 = 84;
-const DOCK_HEIGHT: u32 = 286;
-const MIN_WIDTH: u32 = 960;
-const STUDIO_WIDTH_CHROME: u32 = STAGE_MARGIN * 3 + SIDEBAR_WIDTH;
-const STUDIO_HEIGHT_CHROME: u32 = STAGE_MARGIN * 4 + TOP_BAR_HEIGHT + DOCK_HEIGHT;
+const LEFT_PANEL_WIDTH: u32 = 280;
+const RIGHT_PANEL_WIDTH: u32 = 304;
+const TOP_BAR_HEIGHT: u32 = 44;
+const DOCK_HEIGHT: u32 = 340;
+const MIN_WINDOW: (u32, u32) = (1100, 700);
+const STUDIO_WIDTH_CHROME: u32 = STAGE_MARGIN * 2 + LEFT_PANEL_WIDTH + RIGHT_PANEL_WIDTH;
+const STUDIO_HEIGHT_CHROME: u32 = STAGE_MARGIN * 2 + TOP_BAR_HEIGHT + DOCK_HEIGHT;
 
 const INSTALL: &str = "curl -fsSL https://nsh.dev/install.sh | sh";
 
@@ -217,7 +236,7 @@ fn ensure_config(path: &Path) -> Result<Option<String>, Error> {
             }
             if changes.capabilities {
                 lines.push(format!(
-                    "{name}: added capabilities.fs read/write in the app and process.execute supermotion (with FFMPEG and FFPROBE) for the studio's Save, Export and media"
+                    "{name}: added the capabilities the studio runs under: files in the app, supermotion as a child (with FFMPEG and FFPROBE), the clipboard, sound, the menu bar, file dialogs, notifications and links to a source editor"
                 ));
             }
             Ok(Some(lines.join("\n")))
@@ -285,13 +304,17 @@ fn plan(config: &Map<String, Value>) -> Result<Plan, String> {
     if !add.is_empty() {
         grants.insert("resolve".to_owned(), json!({ "alias": Value::Object(add) }));
     }
-    // why: nsh denies undeclared file writes, subprocesses, the clipboard and audio, and declaring any capability drops the rest; the studio saves the sidecar, spawns supermotion render and copies TSX, and the preview plays audio.
+    // why: nsh denies undeclared file writes, subprocesses, the clipboard and audio, and declaring any capability drops the rest; the studio saves the sidecar, spawns supermotion render, copies TSX, sets the menu bar, picks files, announces a finished export and opens a source line in an editor, and the preview plays audio.
     let capabilities = json!({
         "clipboard": true,
         "audio": true,
         "fs": { "read": ["."], "write": ["."] },
         // why: a child gets FFMPEG and FFPROBE only by name, and without them a custom ffmpeg is not found.
-        "process": { "execute": ["supermotion"], "env": ["FFMPEG", "FFPROBE"] }
+        "process": { "execute": ["supermotion"], "env": ["FFMPEG", "FFPROBE"] },
+        "application": true,
+        "picker": true,
+        "notifications": true,
+        "openUrl": { "schemes": ["vscode", "cursor", "zed"] }
     });
     if let Some(lacking) = lacking(config.get("capabilities"), &capabilities) {
         grants.insert("capabilities".to_owned(), lacking);
@@ -678,7 +701,7 @@ pub fn window_size(width: u32, height: u32) -> (u32, u32) {
     let scale = (room.0 / f64::from(width)).min(room.1 / f64::from(height));
     let frame_width = (f64::from(width) * scale).round() as u32;
     let frame_height = (f64::from(height) * scale).round() as u32;
-    ((frame_width + STUDIO_WIDTH_CHROME).max(MIN_WIDTH), frame_height + STUDIO_HEIGHT_CHROME)
+    ((frame_width + STUDIO_WIDTH_CHROME).max(MIN_WINDOW.0), (frame_height + STUDIO_HEIGHT_CHROME).max(MIN_WINDOW.1))
 }
 
 pub fn nsh_binary(
@@ -1773,29 +1796,21 @@ mod tests {
 
     #[test]
     fn the_window_keeps_the_composition_aspect_ratio_within_1280_by_800() {
-        let room = (1280 - STUDIO_WIDTH_CHROME, 800 - STUDIO_HEIGHT_CHROME);
-        assert_eq!(window_size(1920, 1080), (679 + STUDIO_WIDTH_CHROME, 800));
-        assert_eq!((f64::from(room.1) * 1920.0 / 1080.0).round() as u32, 679, "a 16:9 frame fills the stage's height");
+        assert_eq!(window_size(1920, 1080), (1280, 786), "a 16:9 frame fills the stage's width");
         assert_eq!(window_size(0, 0), window_size(16, 9));
         for (width, height) in [(1920, 1080), (1080, 1920), (3840, 2160), (100, 4000)] {
             let (w, h) = window_size(width, height);
             assert!(w <= 1280 && h <= 800, "{width}x{height} gives {w}x{h}");
-            assert!(w >= MIN_WIDTH, "{width}x{height} gives {w}x{h}");
+            assert!(w >= MIN_WINDOW.0 && h >= MIN_WINDOW.1, "{width}x{height} gives {w}x{h}");
         }
     }
 
     #[test]
     fn the_window_reserves_the_studio_chrome_around_the_stage() {
-        let room = (1280 - STUDIO_WIDTH_CHROME, 800 - STUDIO_HEIGHT_CHROME);
-        let (_, wide_h) = window_size(3840, 1080);
-        assert_eq!(
-            wide_h - STUDIO_HEIGHT_CHROME,
-            (f64::from(room.0) * 1080.0 / 3840.0).round() as u32,
-            "an ultrawide frame fills the stage's width"
-        );
+        assert_eq!(window_size(3840, 1080), (1280, MIN_WINDOW.1), "an ultrawide frame keeps the least window height");
         let (tall_w, tall_h) = window_size(1080, 1920);
         assert_eq!(tall_h, 800, "a tall frame is limited by the stage's height");
-        assert_eq!(tall_w, MIN_WIDTH, "a tall frame gets the minimum window width");
+        assert_eq!(tall_w, MIN_WINDOW.0, "a tall frame gets the minimum window width");
         assert_eq!(window_size(320, 180), window_size(1920, 1080), "a small frame is scaled up to the room");
     }
 
@@ -1825,7 +1840,6 @@ mod tests {
             "native-studio-reducer.ts",
             "native-studio-export.ts",
             "native-studio-store.ts",
-            "native-studio-ui.tsx",
             "native-studio-stage.tsx",
             "native-studio-stage-commands.ts",
             "native-studio-stage-drop.ts",
@@ -1848,6 +1862,7 @@ mod tests {
             "native-studio-stage-text.tsx",
             "native-studio-stage-transform.ts",
             "native-studio-stage-view.ts",
+            "native-studio-stage-prefs.ts",
             "native-studio-shortcuts.tsx",
             "native-studio-host.ts",
             "native-studio-timeline-edits.ts",
@@ -1866,6 +1881,7 @@ mod tests {
             "native-studio-timeline-headers.tsx",
             "native-studio-timeline-ruler.tsx",
             "native-studio-timeline-bar.tsx",
+            "native-studio-timeline-prefs.ts",
             "native-studio-graph-math.ts",
             "native-studio-graph-drag.ts",
             "native-studio-graph.tsx",
@@ -1883,7 +1899,6 @@ mod tests {
             "native-studio-inspector-media.tsx",
             "native-studio-inspector-motion.tsx",
             "native-studio-inspector-presets.tsx",
-            "native-studio-inspector-project.tsx",
             "native-studio-inspector-rows.tsx",
             "native-studio-inspector-session.ts",
             "native-studio-inspector-text.tsx",
@@ -1901,6 +1916,24 @@ mod tests {
             "native-studio-panels.tsx",
             "native-studio-commands.tsx",
             "native-studio-kit.tsx",
+            "native-studio-files.ts",
+            "native-studio-prefs.ts",
+            "native-studio-safety.ts",
+            "native-studio-media.ts",
+            "native-studio-media-add.ts",
+            "native-studio-render-queue.ts",
+            "native-studio-library.ts",
+            "native-studio-app.ts",
+            "native-studio-bindings.ts",
+            "native-studio-app-commands.ts",
+            "native-studio-media-bin.tsx",
+            "native-studio-library-panels.tsx",
+            "native-studio-side-panels.tsx",
+            "native-studio-export-dialog.tsx",
+            "native-studio-dialogs.tsx",
+            "native-studio-notices.tsx",
+            "native-studio-top-bar.tsx",
+            "native-studio-drop.tsx",
         ] {
             assert!(
                 std::fs::read_to_string(modules.join(name)).is_ok_and(|text| !text.is_empty()),
@@ -2130,7 +2163,7 @@ mod tests {
 
     #[test]
     fn aliases_already_in_place_change_nothing() {
-        let text = r#"{"resolve": {"alias": {"supermotion": "./.supermotion/supermotion/index.tsx", "supermotion/player": "./.supermotion/supermotion/player.tsx"}}, "capabilities": {"clipboard": true, "audio": true, "fs": {"read": ["."], "write": ["."]}, "process": {"execute": ["supermotion"], "env": ["FFMPEG", "FFPROBE"]}}}"#;
+        let text = r#"{"resolve": {"alias": {"supermotion": "./.supermotion/supermotion/index.tsx", "supermotion/player": "./.supermotion/supermotion/player.tsx"}}, "capabilities": {"clipboard": true, "audio": true, "fs": {"read": ["."], "write": ["."]}, "process": {"execute": ["supermotion"], "env": ["FFMPEG", "FFPROBE"]}, "application": true, "picker": true, "notifications": true, "openUrl": {"schemes": ["vscode", "cursor", "zed"]}}}"#;
         assert_eq!(config_updated(text), Ok(None));
     }
 
@@ -2148,7 +2181,7 @@ mod tests {
     }
 
     fn studio_capabilities() -> Value {
-        json!({ "clipboard": true, "audio": true, "fs": { "read": ["."], "write": ["."] }, "process": { "execute": ["supermotion"], "env": ["FFMPEG", "FFPROBE"] } })
+        json!({ "clipboard": true, "audio": true, "fs": { "read": ["."], "write": ["."] }, "process": { "execute": ["supermotion"], "env": ["FFMPEG", "FFPROBE"] }, "application": true, "picker": true, "notifications": true, "openUrl": { "schemes": ["vscode", "cursor", "zed"] } })
     }
 
     #[test]
@@ -2201,7 +2234,7 @@ mod tests {
         assert!(
             out.ends_with(
                 "  \"capabilities\": {\n    \"clipboard\": true,\n    \"fs\": {\n      \"read\": [\"./assets\", \".\"],\n      \
-                 \"write\": [\".\"]\n    },\n    \"audio\": true,\n    \"process\": {\n      \"execute\": [\"supermotion\"],\n      \"env\": [\"FFMPEG\", \"FFPROBE\"]\n    }\n  }\n}\n"
+                 \"write\": [\".\"]\n    },\n    \"audio\": true,\n    \"process\": {\n      \"execute\": [\"supermotion\"],\n      \"env\": [\"FFMPEG\", \"FFPROBE\"]\n    },\n    \"application\": true,\n    \"picker\": true,\n    \"notifications\": true,\n    \"openUrl\": {\n      \"schemes\": [\"vscode\", \"cursor\", \"zed\"]\n    }\n  }\n}\n"
             ),
             "{out}"
         );
@@ -2224,7 +2257,11 @@ mod tests {
     "clipboard": true,
     "audio": true,
     "fs": { "read": [".", "./assets"], "write": ["."] },
-    "process": { "execute": ["supermotion", "git"], "env": ["FFMPEG", "FFPROBE"] }
+    "process": { "execute": ["supermotion", "git"], "env": ["FFMPEG", "FFPROBE"] },
+    "application": true,
+    "picker": true,
+    "notifications": true,
+    "openUrl": { "schemes": ["https", "vscode", "cursor", "zed"] }
   }
 }
 "#;

@@ -92,7 +92,7 @@ import { closeGaps, rippleTrim, rollTrim, scaledFrames, type ClipEdge, type Clip
 import { clampFrame, clampMarks, PLAYBACK_RATES } from "./playback";
 import type { Cue } from "./text-motion";
 
-export type StudioTab = "inspector" | "animate" | "layers" | "project";
+export type StudioTab = "inspector" | "animate" | "markers" | "history" | "problems";
 export type StudioAlignEdge = "left" | "centerH" | "right" | "top" | "centerV" | "bottom";
 export type StudioAlignTarget = "stage" | "selection";
 export type StudioAxis = "horizontal" | "vertical";
@@ -187,6 +187,8 @@ export type StudioAction =
   | { type: "LOAD_SIDECAR"; json: unknown; documents?: never; format?: never }
   | { type: "LOAD_SIDECAR"; documents: StudioDocuments; format: number; json?: never }
   | { type: "MARK_SAVED"; documents?: StudioDocuments }
+  | { type: "RESTORE_DOCUMENTS"; documents: StudioDocuments }
+  | { type: "COPY_DOCUMENT"; from: string }
   | { type: "SYNC_PLAYBACK"; frame?: number; playing?: boolean; loop?: boolean; rate?: number; inFrame?: number | null; outFrame?: number | null; compId?: string }
   | { type: "LOAD_COMPS"; comps: StudioComp[] }
   | { type: "SELECT_LAYERS"; ids: string[]; extend?: boolean }
@@ -234,7 +236,7 @@ export type StudioAction =
 
 const COPY_OFFSET = 16;
 const TOOLS: readonly StudioTool[] = ["select", "text", "shape", "badge", "hand", "razor", "slip"];
-const TABS: readonly StudioTab[] = ["inspector", "animate", "layers", "project"];
+export const STUDIO_TABS: readonly StudioTab[] = ["inspector", "animate", "markers", "history", "problems"];
 const EDGES: readonly StudioAlignEdge[] = ["left", "centerH", "right", "top", "centerV", "bottom"];
 const AXES: readonly StudioAxis[] = ["horizontal", "vertical"];
 const DIRECTIONS: readonly ("up" | "down" | "front" | "back")[] = ["up", "down", "front", "back"];
@@ -280,7 +282,7 @@ const HISTORY_LABELS: Partial<Record<StudioAction["type"], string>> = {
   SLIP_CLIP: "Slip clip",
   SET_MEDIA: "Edit media",
   REPLACE_MEDIA: "Replace media",
-  SET_COLOR_KEYFRAME: "Set color keyframe",
+  SET_COLOR_KEYFRAME: "Set colour keyframe",
   DELETE_COLOR_KEYFRAME: "Delete keyframe",
   SET_COLOR_KEYFRAME_EASING: "Change easing",
   MOVE_KEYFRAMES: "Move keyframes",
@@ -294,6 +296,7 @@ const HISTORY_LABELS: Partial<Record<StudioAction["type"], string>> = {
   DELETE_GUIDE: "Delete guide",
   UPDATE_MARKER: "Edit marker",
   SET_PROPS: "Edit props",
+  COPY_DOCUMENT: "Copy overlay",
 };
 
 function historyLabel(action: StudioAction): string {
@@ -306,6 +309,10 @@ export type StudioHistory = { labels: string[]; index: number };
 export function historyOf(state: Pick<StudioState, "undoStack" | "redoStack">): StudioHistory {
   const labels = [...state.undoStack, ...state.redoStack.slice().reverse()].map((snapshot) => snapshot.label);
   return { labels, index: state.undoStack.length };
+}
+
+export function sameDocuments(a: StudioDocuments, b: StudioDocuments): boolean {
+  return documentsEqual(a, b);
 }
 
 export function initialStudioState(overrides: Partial<StudioState> = {}): StudioState {
@@ -325,7 +332,7 @@ export function initialStudioState(overrides: Partial<StudioState> = {}): Studio
     marksByComp: {},
     zoom: "fit",
     pan: { x: 0, y: 0 },
-    safeAreas: true,
+    safeAreas: false,
     grid: false,
     activeTab: "inspector",
     clipboard: [],
@@ -396,6 +403,8 @@ const ACTION_FIELDS: Record<StudioAction["type"], ActionFields> = {
   // why: the store hands LOAD_SIDECAR documents it parsed between macrotasks; json stays for one-call callers such as the model-checker mirror and the tests.
   LOAD_SIDECAR: { required: [], optional: [["json", "any"], ["documents", "object"], ["format", "number"]], either: [["json"], ["documents", "format"]] },
   MARK_SAVED: { required: [], optional: [["documents", "object"]] },
+  RESTORE_DOCUMENTS: { required: [["documents", "object"]], optional: [] },
+  COPY_DOCUMENT: { required: [["from", "string"]], optional: [] },
   SYNC_PLAYBACK: {
     required: [],
     optional: [["frame", "number"], ["playing", "boolean"], ["loop", "boolean"], ["rate", "number"], ["inFrame", "number|null"], ["outFrame", "number|null"], ["compId", "string"]],
@@ -675,9 +684,9 @@ function centred(width: number, height: number, comp: StudioComp): Box {
   return { x: (comp.width - width) / 2, y: (comp.height - height) / 2, width, height };
 }
 
-function contained(size: unknown, comp: StudioComp): Box {
+function contained(size: unknown, comp: StudioComp, largest: number): Box {
   const given = isRecord(size) && finite(size.width) && finite(size.height) && size.width > 0 && size.height > 0 ? { width: size.width, height: size.height } : { width: comp.width, height: comp.height };
-  const fit = Math.min(1, comp.width / given.width, comp.height / given.height);
+  const fit = Math.min(largest, comp.width / given.width, comp.height / given.height);
   return centred(Math.max(1, Math.round(given.width * fit)), Math.max(1, Math.round(given.height * fit)), comp);
 }
 
@@ -690,8 +699,9 @@ function newBox(kind: StudioKind, comp: StudioComp, size: unknown): Box {
     case "caption":
       return { x: comp.width * 0.1, y: comp.height * 0.76, width: comp.width * 0.8, height: comp.height * 0.18 };
     case "image":
+      return contained(size, comp, 1);
     case "video":
-      return contained(size, comp);
+      return contained(size, comp, Infinity);
     case "audio":
       return { x: 0, y: 0, width: 1, height: 1 };
     default:
@@ -1741,7 +1751,7 @@ function step(state: StudioState, action: StudioAction): StudioState {
       return apply(state, { pan: state.pan.x === x && state.pan.y === y ? state.pan : { x, y } });
     }
     case "SET_TAB":
-      return TABS.includes(action.tab) ? apply(state, { activeTab: action.tab }) : state;
+      return STUDIO_TABS.includes(action.tab) ? apply(state, { activeTab: action.tab }) : state;
     case "TOGGLE_SAFE":
       return apply(state, { safeAreas: !state.safeAreas });
     case "TOGGLE_GRID":
@@ -1765,6 +1775,13 @@ function step(state: StudioState, action: StudioAction): StudioState {
     case "MARK_SAVED": {
       const written = action.documents ?? state.documents;
       return state.saved !== null && documentsEqual(written, state.saved) ? state : apply(state, { saved: written });
+    }
+    case "RESTORE_DOCUMENTS":
+      return { ...loadSidecar(state, action.documents), saved: state.saved };
+    case "COPY_DOCUMENT": {
+      const source = state.documents[action.from];
+      if (source === undefined || action.from === state.activeCompId) return state;
+      return commit(state, historyLabel(action), () => source.layers, { selection: [], markers: source.markers, guides: source.guides, props: source.props });
     }
     case "SYNC_PLAYBACK": {
       const compId = action.compId === undefined ? state.activeCompId : state.comps.some((item) => item.id === action.compId) ? action.compId : state.activeCompId;

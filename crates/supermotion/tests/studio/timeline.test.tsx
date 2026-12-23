@@ -39,7 +39,7 @@ test("the transport seeks, steps, plays, loops, rates and marks the timeline", a
   expect([text(app, "id:timecode-now"), text(app, "id:timecode-end")]).toEqual(["00:00.00", "00:02.00"]);
   for (const label of [
     "Jump to start", "Previous frame", "Play", "Next frame", "Jump to end", "Loop playback",
-    "Playback speed", "Zoom in", "Zoom out", "Snapping", "Ripple edits", "Graph editor", "Timeline options",
+    "Playback speed", "Zoom in on the timeline", "Zoom out of the timeline", "Snap on the timeline", "Ripple edits", "Graph editor", "Timeline options",
     "Set in point at the playhead", "Set out point at the playhead", "Add a marker at the playhead", "Split at playhead",
     "Fit the timeline", "Timeline zoom",
   ]) {

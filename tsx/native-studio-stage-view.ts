@@ -1,4 +1,4 @@
-import { signal, type Signal } from "nsh";
+import { signal, untracked, type Signal } from "nsh";
 
 import type { StudioStore } from "./native-studio-store";
 import { framesItsCrop } from "./native-studio-stage-picture";
@@ -36,7 +36,9 @@ export type StageSettings = {
   reached: Signal<string | null>;
   spaceHeld: Signal<boolean>;
   toolShape: Signal<StudioShape>;
+  lastPressed: Signal<"stage" | "timeline">;
   pictures: Signal<ReadonlyMap<string, Box>>;
+  unread: Signal<readonly string[]>;
 };
 
 export const ZOOM_PRESETS = [0.25, 0.5, 1, 2, 4, 8] as const;
@@ -85,7 +87,9 @@ export function stageSettings(store: StudioStore): StageSettings {
     reached: signal<string | null>(null),
     spaceHeld: signal(false),
     toolShape: signal<StudioShape>("rect"),
+    lastPressed: signal<"stage" | "timeline">("stage"),
     pictures: signal<ReadonlyMap<string, Box>>(new Map()),
+    unread: signal<readonly string[]>([]),
   };
   settings.set(store, made);
   return made;
@@ -224,10 +228,6 @@ export function canCrop(store: StudioStore): boolean {
   return layer !== null && (layer.kind === "image" || layer.kind === "video") && Object.keys(layer.keyframes).every((prop) => prop !== "x" && prop !== "y");
 }
 
-export function wholeMask(store: StudioStore, layer: StudioLayer): void {
-  if (layer.mask === null) store.dispatch({ type: "UPDATE_LAYER", id: layer.id, patch: { mask: { shape: "rect", x: 0, y: 0, width: 1, height: 1 } } });
-}
-
 export function pictureSize(store: StudioStore, layer: StudioLayer): Box | undefined {
   return stageSettings(store).pictures().get(layer.src ?? "");
 }
@@ -237,6 +237,16 @@ export function measurePicture(store: StudioStore, src: string, size: Box): void
   const known = pictures().get(src);
   if (!(size.width > 0 && size.height > 0) || (known?.width === size.width && known.height === size.height)) return;
   pictures.set(new Map([...pictures(), [src, { width: size.width, height: size.height }]]));
+}
+
+export function holdUnread(store: StudioStore, id: string): () => void {
+  const { unread } = stageSettings(store);
+  unread.set([...untracked(unread), id]);
+  return () => {
+    const held = untracked(unread);
+    const at = held.indexOf(id);
+    unread.set(held.filter((_, index) => index !== at));
+  };
 }
 
 export function cropsByFraming(store: StudioStore, layer: StudioLayer): boolean {
@@ -251,7 +261,6 @@ export function toggleMaskMode(store: StudioStore): void {
     leaveMode(store);
     return;
   }
-  wholeMask(store, layer);
   mode.set({ kind: "mask", id: layer.id });
 }
 
@@ -263,7 +272,6 @@ export function toggleCropMode(store: StudioStore): void {
     leaveMode(store);
     return;
   }
-  if (!cropsByFraming(store, layer)) wholeMask(store, layer);
   mode.set({ kind: "crop", id: layer.id });
 }
 
@@ -275,12 +283,7 @@ export function removeMask(store: StudioStore): void {
 }
 
 export function leaveMode(store: StudioStore): void {
-  const { mode } = stageSettings(store);
-  const mask = layerById(store.layers(), mode()?.id ?? null)?.mask ?? null;
-  const id = mode()?.id;
-  mode.set(null);
-  const whole = mask !== null && mask.shape === "rect" && !mask.invert && mask.feather === 0 && mask.radius === 0 && mask.x === 0 && mask.y === 0 && mask.width === 1 && mask.height === 1;
-  if (whole && id !== undefined) store.dispatch({ type: "UPDATE_LAYER", id, patch: { mask: null } });
+  stageSettings(store).mode.set(null);
 }
 
 export function enterGroup(store: StudioStore): void {

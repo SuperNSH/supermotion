@@ -1,210 +1,149 @@
-import { Text, View, effect, keymap, signal } from "nsh";
+import { Text, View, effect, keymap, signal, untracked, type JSX } from "nsh";
+import { Button as Pressable } from "nsh/base";
 
-import { NUDGE, NUDGE_BIG } from "./native-studio-state";
-import { saveStudioSidecar, type StudioStore } from "./native-studio-store";
-import { splitAtPlayhead } from "./native-studio-timeline";
-import { INK, Kbd, LABEL, StudioButton } from "./native-studio-ui";
+import { appOf } from "./native-studio-app";
+import { canBind, keyConflicts, keysOf, keyTable, normalKeys, studioCommandList } from "./native-studio-app-commands";
+import type { BoundCommand } from "./native-studio-bindings";
+import { Button, EmptyState, IconButton, Kbd, Modal, SPACE, ScrollArea, SearchField, TYPE, UI, focusRing, fuzzyScore, RADIUS } from "./native-studio-kit";
+import { setPrefs, studioPrefs } from "./native-studio-prefs";
+import type { StudioStore } from "./native-studio-store";
 
-export const shortcutsOpen = signal(false);
+const SHEET_KEY = "app.shortcuts";
 
-type Run = (store: StudioStore) => void;
-export type ShortcutEntry = { keys: string[]; text: string };
-export type ShortcutGroup = { title: string; entries: ShortcutEntry[] };
-
-const KEY_COLUMN = 104;
-
-function step(store: StudioStore, by: number): void {
-  if (store.selection().length > 0) store.dispatch({ type: "NUDGE_SELECTED", dx: by, dy: 0 });
-  else store.dispatch({ type: "SEEK", frame: store.frame() + by });
-}
-
-function nudge(store: StudioStore, dy: number): void {
-  if (store.selection().length > 0) store.dispatch({ type: "NUDGE_SELECTED", dx: 0, dy });
-}
-
-function reorder(store: StudioStore, dir: "up" | "down"): void {
-  const selection = store.selection();
-  if (selection.length === 1) store.dispatch({ type: "REORDER_LAYER", id: selection[0], dir });
-}
-
-const SHORTCUTS: Record<string, Run> = {
-  v: (store) => store.dispatch({ type: "SELECT_TOOL", tool: "select" }),
-  t: (store) => store.dispatch({ type: "SELECT_TOOL", tool: "text" }),
-  r: (store) => store.dispatch({ type: "SELECT_TOOL", tool: "shape" }),
-  b: (store) => store.dispatch({ type: "SELECT_TOOL", tool: "badge" }),
-  h: (store) => store.dispatch({ type: "SELECT_TOOL", tool: "hand" }),
-  c: (store) => store.dispatch({ type: "SELECT_TOOL", tool: "razor" }),
-  space: (store) => store.dispatch({ type: "TOGGLE_PLAY" }),
-  left: (store) => step(store, -NUDGE),
-  right: (store) => step(store, NUDGE),
-  "shift+left": (store) => step(store, -NUDGE_BIG),
-  "shift+right": (store) => step(store, NUDGE_BIG),
-  up: (store) => nudge(store, -NUDGE),
-  down: (store) => nudge(store, NUDGE),
-  "shift+up": (store) => nudge(store, -NUDGE_BIG),
-  "shift+down": (store) => nudge(store, NUDGE_BIG),
-  home: (store) => store.dispatch({ type: "SEEK", frame: 0 }),
-  end: (store) => store.dispatch({ type: "SEEK", frame: (store.comp()?.duration ?? 1) - 1 }),
-  i: (store) => store.dispatch({ type: "SET_IN" }),
-  o: (store) => store.dispatch({ type: "SET_OUT" }),
-  m: (store) => store.dispatch({ type: "ADD_MARKER", frame: store.frame() }),
-  l: (store) => store.dispatch({ type: "TOGGLE_LOOP" }),
-  "mod+z": (store) => store.dispatch({ type: "UNDO" }),
-  "mod+shift+z": (store) => store.dispatch({ type: "REDO" }),
-  "mod+y": (store) => store.dispatch({ type: "REDO" }),
-  "mod+shift+k": (store) => splitAtPlayhead(store),
-  "mod+d": (store) => store.dispatch({ type: "DUPLICATE_SELECTED" }),
-  "mod+c": (store) => store.dispatch({ type: "COPY_SELECTED" }),
-  "mod+v": (store) => store.dispatch({ type: "PASTE_CLIPBOARD" }),
-  backspace: (store) => store.dispatch({ type: "DELETE_SELECTED" }),
-  delete: (store) => store.dispatch({ type: "DELETE_SELECTED" }),
-  "mod+a": (store) => {
-    store.dispatch({ type: "CLEAR_SELECTION" });
-    for (const layer of store.layers()) store.dispatch({ type: "SELECT_LAYER", id: layer.id, extend: true });
-  },
-  escape: (store) => {
-    store.dispatch({ type: "CLEAR_SELECTION" });
-    store.dispatch({ type: "SELECT_TOOL", tool: "select" });
-  },
-  "mod+s": (store) => {
-    // why: the Save buttons are off while a Save is in flight; the key must not queue a second write behind it.
-    if (store.saveStatus() !== "saving") void saveStudioSidecar(store);
-  },
-  "shift+/": () => shortcutsOpen.set(!shortcutsOpen()),
-  "[": (store) => reorder(store, "down"),
-  "]": (store) => reorder(store, "up"),
-  "1": (store) => store.dispatch({ type: "SET_TAB", tab: "inspector" }),
-  "2": (store) => store.dispatch({ type: "SET_TAB", tab: "animate" }),
-  "3": (store) => store.dispatch({ type: "SET_TAB", tab: "layers" }),
-  "4": (store) => store.dispatch({ type: "SET_TAB", tab: "project" }),
-  f: (store) => store.dispatch({ type: "SET_ZOOM", zoom: "fit" }),
-  "mod+0": (store) => store.dispatch({ type: "SET_ZOOM", zoom: 1 }),
-  "mod+1": (store) => store.dispatch({ type: "SET_ZOOM", zoom: 0.5 }),
-  g: (store) => store.dispatch({ type: "TOGGLE_GRID" }),
-  s: (store) => store.dispatch({ type: "TOGGLE_SAFE" }),
-};
-
-export const SHORTCUT_HELP: ShortcutGroup[] = [
-  {
-    title: "Tools",
-    entries: [
-      { keys: ["v"], text: "Select" },
-      { keys: ["t"], text: "Text" },
-      { keys: ["r"], text: "Shape" },
-      { keys: ["b"], text: "Badge" },
-      { keys: ["h"], text: "Hand" },
-      { keys: ["c"], text: "Razor" },
-    ],
-  },
-  {
-    title: "Playback",
-    entries: [
-      { keys: ["space"], text: "Play or pause" },
-      { keys: ["left", "right"], text: "Step a frame, or nudge the selection" },
-      { keys: ["shift+left", "shift+right"], text: `Step ${NUDGE_BIG} frames, or nudge ${NUDGE_BIG} px` },
-      { keys: ["home", "end"], text: "Start or end" },
-      { keys: ["i", "o"], text: "In or out point" },
-      { keys: ["m"], text: "Marker at the playhead (toggles)" },
-      { keys: [], text: "⌥-click a marker: delete it" },
-      { keys: ["l"], text: "Loop playback" },
-    ],
-  },
-  {
-    title: "Editing",
-    entries: [
-      { keys: ["mod+z"], text: "Undo" },
-      { keys: ["mod+shift+z", "mod+y"], text: "Redo" },
-      { keys: ["mod+shift+k"], text: "Split at playhead" },
-      { keys: ["mod+d"], text: "Duplicate" },
-      { keys: ["mod+c"], text: "Copy" },
-      { keys: ["mod+v"], text: "Paste" },
-      { keys: ["backspace", "delete"], text: "Delete" },
-      { keys: ["mod+a"], text: "Select every layer" },
-      { keys: ["up", "down"], text: `Nudge ${NUDGE} px` },
-      { keys: ["shift+up", "shift+down"], text: `Nudge ${NUDGE_BIG} px` },
-      { keys: ["["], text: "Send backward" },
-      { keys: ["]"], text: "Bring forward" },
-      { keys: ["mod+s"], text: "Save the sidecar" },
-      { keys: ["escape"], text: "Deselect, Select tool" },
-    ],
-  },
-  {
-    title: "View",
-    entries: [
-      { keys: ["f"], text: "Fit the stage" },
-      { keys: ["mod+0"], text: "Zoom to 100%" },
-      { keys: ["mod+1"], text: "Zoom to 50%" },
-      { keys: ["1", "2", "3", "4"], text: "Style to Project" },
-      { keys: ["g"], text: "Grid" },
-      { keys: ["s"], text: "Safe areas" },
-      { keys: ["shift+/"], text: "This window" },
-    ],
-  },
-];
-
-export function boundShortcuts(): string[] {
-  return Object.keys(SHORTCUTS);
-}
-
-function runShortcut(store: StudioStore, keystroke: string): void {
-  if (shortcutsOpen() && keystroke !== "shift+/") return;
+export function runKey(store: StudioStore, commands: readonly BoundCommand[]): boolean {
+  const command = commands.find((candidate) => candidate.enabled?.(store) ?? true);
+  if (command === undefined) return false;
   store.endGesture();
-  SHORTCUTS[keystroke]?.(store);
+  command.run(store);
+  return true;
 }
 
 export function useStudioShortcuts(store: StudioStore): void {
-  for (const keystroke of boundShortcuts()) {
-    if (keystroke !== "escape") keymap.bind(keystroke, () => runShortcut(store, keystroke), { when: "notEditing" });
-  }
-  effect(() => (shortcutsOpen() ? undefined : keymap.bind("escape", () => runShortcut(store, "escape"), { when: "notEditing" })));
+  const { dialog } = appOf(store);
+  effect(() => {
+    const table = keyTable(studioPrefs().keys);
+    const open = dialog();
+    const releases = [...table].flatMap(([keys, commands]) => {
+      const live = open === null ? commands : commands.filter(({ id }) => open === "shortcuts" && id === SHEET_KEY);
+      if (live.length === 0) return [];
+      const repeat = live.some((command) => command.repeat ?? false);
+      return [keymap.bind(keys, () => void untracked(() => runKey(store, live)), { repeat, ...(keys === "space" ? { overFocused: "pointer" as const } : {}) })];
+    });
+    return () => {
+      for (const release of releases) release();
+    };
+  });
 }
 
-function ShortcutList(props: { group: ShortcutGroup }) {
+type Group = { title: string; commands: BoundCommand[] };
+
+export function shortcutGroups(query: string, commands: readonly BoundCommand[] = studioCommandList): Group[] {
+  const { keys } = studioPrefs();
+  const groups = new Map<string, BoundCommand[]>();
+  for (const command of commands) {
+    const words = [command.title, ...(command.keywords ?? []), ...keysOf(command, keys).map((key) => keymap.label(key))];
+    if (query.trim() !== "" && words.every((word) => fuzzyScore(query, word) === null)) continue;
+    groups.set(command.section, [...(groups.get(command.section) ?? []), command]);
+  }
+  return [...groups].map(([title, found]) => ({ title, commands: found }));
+}
+
+export function setKeys(id: string, keys: string | null): void {
+  setPrefs({ keys: { ...untracked(studioPrefs).keys, [id]: keys } });
+}
+
+export function resetKeys(id: string): void {
+  const { [id]: _removed, ...rest } = untracked(studioPrefs).keys;
+  setPrefs({ keys: rest });
+}
+
+const PLAIN_KEYS = [..."abcdefghijklmnopqrstuvwxyz0123456789[];',./\\", "plus", "minus", "space", "enter", "backspace", "delete", "up", "down", "left", "right", "home", "end", "pageup", "pagedown", ...Array.from({ length: 12 }, (_, index) => `f${index + 1}`)];
+const HELD = ["", "mod+", "shift+", "alt+", "mod+shift+", "mod+alt+", "alt+shift+", "mod+alt+shift+"];
+
+function useCapture(waiting: () => string | null, take: (keys: string) => void, cancel: () => void): void {
+  effect(() => {
+    if (waiting() === null) return undefined;
+    const bindings: Record<string, () => void> = { escape: cancel };
+    for (const held of HELD) for (const key of PLAIN_KEYS) if (canBind(held + key)) bindings[held + key] = () => take(held + key);
+    return keymap.bind(bindings, { when: "always", overFocused: true });
+  });
+}
+
+function ShortcutRow(props: { command: BoundCommand; waiting: boolean; onChange: () => void }): JSX.Element {
+  const { command } = props;
+  const keys = () => keysOf(command, studioPrefs().keys);
+  const changed = () => studioPrefs().keys[command.id] !== undefined;
+  const clashes = () => [...new Set(keys().flatMap((key) => keyConflicts(command.id, key, studioPrefs().keys)))];
   return (
-    <View style={{ gap: 6 }}>
-      <Text style={LABEL}>{props.group.title}</Text>
-      {props.group.entries.map((entry) => (
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 10, minHeight: 20 }}>
-          <View style={{ flexDirection: "row", gap: 4, width: KEY_COLUMN, flexShrink: 0 }}>
-            {entry.keys.map((keystroke) => (
-              <Kbd>{keymap.label(keystroke)}</Kbd>
-            ))}
-          </View>
-          <Text style={{ flex: 1, color: INK.muted, fontSize: 12 }}>{entry.text}</Text>
-        </View>
-      ))}
+    <View testID={`shortcut-${command.id}`} style={{ minHeight: 28, flexDirection: "row", alignItems: "center", gap: SPACE.md }}>
+      <View style={{ flexGrow: 1, flexShrink: 1, flexBasis: 0 }}>
+        <Text style={{ ...TYPE.body, color: UI.text, numberOfLines: 1 }}>{command.title}</Text>
+        {() => (clashes().length === 0 ? null : <Text style={{ ...TYPE.small, color: UI.warning }}>{`Also: ${clashes().map((other) => other.title).join(", ")}`}</Text>)}
+      </View>
+      {() => (changed() ? <IconButton icon="reset" size="sm" label={`Reset the shortcut of ${command.title}`} onPress={() => resetKeys(command.id)} /> : null)}
+      {() => (keys().length > 0 && !props.waiting ? <IconButton icon="close" size="sm" label={`Remove the shortcut of ${command.title}`} onPress={() => setKeys(command.id, null)} /> : null)}
+      <Pressable
+        accessibilityLabel={`Change the shortcut of ${command.title}`}
+        onPress={props.onChange}
+        style={{ minWidth: 92, height: 24, paddingHorizontal: SPACE.sm, flexDirection: "row", alignItems: "center", justifyContent: "flex-end", gap: SPACE.xs, borderRadius: RADIUS.control, borderWidth: 1, borderColor: props.waiting ? UI.accent : UI.line }}
+        hoverStyle={{ backgroundColor: UI.hover }}
+        focusVisibleStyle={focusRing()}
+      >
+        {() =>
+          props.waiting ? (
+            <Text style={{ ...TYPE.small, color: UI.accent }}>Press keys…</Text>
+          ) : keys().length === 0 ? (
+            <Text style={{ ...TYPE.small, color: UI.textTertiary }}>None</Text>
+          ) : (
+            keys().map((key) => <Kbd keys={key} />)
+          )
+        }
+      </Pressable>
     </View>
   );
 }
 
-export function ShortcutsModal(props: { onClose: () => void }) {
-  keymap.bind("escape", () => props.onClose(), { when: "notEditing" });
+export function ShortcutList(): JSX.Element {
+  const query = signal("");
+  const waiting = signal<string | null>(null);
+  useCapture(
+    waiting,
+    (keys) => {
+      const id = untracked(waiting);
+      waiting.set(null);
+      if (id !== null) setKeys(id, normalKeys(keys));
+    },
+    () => waiting.set(null),
+  );
+  const groups = () => shortcutGroups(query());
   return (
-    <View
-      testID="shortcuts-backdrop"
-      accessibilityLabel="Shortcuts backdrop"
-      role="button"
-      onPress={props.onClose}
-      style={{ position: "absolute", left: 0, top: 0, right: 0, bottom: 0, backgroundColor: "#090b10b3", alignItems: "center", justifyContent: "center" }}
-    >
-      <View testID="shortcuts-modal" onPress={() => {}} style={{ width: 560, padding: 20, gap: 14, borderRadius: 12, borderWidth: 1, borderColor: INK.border, backgroundColor: INK.panel }}>
-        <Text style={{ color: INK.text, fontSize: 15, fontWeight: 700 }}>Keyboard shortcuts</Text>
-        <View style={{ flexDirection: "row", gap: 24 }}>
-          <View style={{ flex: 1, gap: 14 }}>
-            <ShortcutList group={SHORTCUT_HELP[0]} />
-            <ShortcutList group={SHORTCUT_HELP[1]} />
-          </View>
-          <View style={{ flex: 1, gap: 14 }}>
-            <ShortcutList group={SHORTCUT_HELP[2]} />
-            <ShortcutList group={SHORTCUT_HELP[3]} />
-          </View>
-        </View>
-        <View style={{ flexDirection: "row", justifyContent: "flex-end" }}>
-          <StudioButton label="Close shortcuts" onPress={props.onClose}>
-            Close
-          </StudioButton>
-        </View>
+    <View style={{ gap: SPACE.lg, flexShrink: 1, minHeight: 0 }}>
+      <View style={{ flexDirection: "row", gap: SPACE.md, alignItems: "center" }}>
+        <SearchField testID="shortcuts-search" label="Search shortcuts" placeholder="Search by name or key" value={query} onChange={(value) => query.set(value)} />
+        <Button label="Reset all" tone="ghost" icon="reset" disabled={() => Object.keys(studioPrefs().keys).length === 0} onPress={() => setPrefs({ keys: {} })} />
       </View>
+      <ScrollArea testID="shortcuts-list" style={{ height: 420 }} contentStyle={{ paddingRight: SPACE.lg, gap: SPACE.xl }}>
+        <Each of={groups()} key={(group) => group.title}>
+          {(group) => (
+            <View style={{ gap: SPACE.xxs }}>
+              <Text role="header" style={{ ...TYPE.small, fontWeight: 600, color: UI.textTertiary, marginBottom: SPACE.xs }}>{group().title}</Text>
+              <Each of={group().commands} key={(command) => command.id}>
+                {(command) => <ShortcutRow command={command()} waiting={waiting() === command().id} onChange={() => waiting.set(waiting() === command().id ? null : command().id)} />}
+              </Each>
+            </View>
+          )}
+        </Each>
+        {() => (groups().length === 0 ? <EmptyState icon="search" title="No shortcut matches" /> : null)}
+      </ScrollArea>
+      <Text style={{ ...TYPE.small, color: UI.textTertiary }}>Option-click a marker on the timeline to delete it. Shift-click adds to the selection.</Text>
     </View>
+  );
+}
+
+export function ShortcutsModal(props: { onClose: () => void; open?: () => boolean }): JSX.Element {
+  return (
+    <Modal testID="shortcuts-modal" open={props.open ?? true} title="Keyboard shortcuts" size="md" closeLabel="Close shortcuts" onClose={props.onClose}>
+      <ShortcutList />
+    </Modal>
   );
 }

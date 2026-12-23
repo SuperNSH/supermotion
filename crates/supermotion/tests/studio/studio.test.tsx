@@ -1,8 +1,7 @@
 import { expect, open, test, type App } from "nsh/test";
 import { arrowMetrics, pillMetrics, saveStatusText } from "../../../../tsx/native-studio.tsx";
-import { SHORTCUT_HELP, boundShortcuts } from "../../../../tsx/native-studio-shortcuts.tsx";
 import type { StudioStore } from "../../../../tsx/native-studio-store.ts";
-import { INK } from "../../../../tsx/native-studio-ui.tsx";
+import { UI } from "../../../../tsx/native-studio-kit.tsx";
 import { shapeKey } from "../../../../tsx/native-studio-stage.tsx";
 import { defaultLayer } from "../../../../tsx/native-studio-state.ts";
 import { choose, enter } from "./inspector-driver.ts";
@@ -14,6 +13,13 @@ async function studio(): Promise<App> {
 }
 
 const text = (app: App, selector: string): string => app.accessibility(selector)?.name ?? "";
+
+const PANEL_OF: Record<string, string> = { "Add a text layer": "text", "Add a Subtitle": "text", "Add a shape layer": "shapes", "Add an Arrow": "shapes", "Add a badge layer": "elements", "Add a Lower third": "elements" };
+
+async function add(app: App, label: string): Promise<void> {
+  await app.press(`id:left-tab-${PANEL_OF[label]}`);
+  await app.press(`label:${label}`);
+}
 
 async function onRealHost(app: App): Promise<boolean> {
   try {
@@ -47,7 +53,7 @@ async function seekFrame(app: App, frame: number): Promise<void> {
 const num = (app: App, id: string): number => parseFloat(app.accessibility(`id:inspector-${id}-number`)?.value ?? app.accessibility(`id:inspector-${id}`)?.value ?? "");
 const picked = (app: App, id: string): string => text(app, `id:inspector-${id}`);
 const color = (app: App, id = "fill"): string | null | undefined => app.accessibility(`id:inspector-${id}`)?.value;
-const centred = (app: App): boolean => app.accessibility("label:Align: Center text")?.checked === "true";
+const centred = (app: App): boolean => app.accessibility("label:Align: Centre text")?.checked === "true";
 
 async function recolor(app: App, hex: string, id = "fill"): Promise<void> {
   await app.press(`id:inspector-${id}`);
@@ -81,23 +87,21 @@ test("the studio window shows the live stage, the dock and the sidebar", async (
   const app = await studio();
   expect(app.shows("text:scene one 0")).toBe(true);
   expect(app.shows("text:scene two")).toBe(false);
-  expect(app.shows("text:NSH Studio")).toBe(true);
   for (const label of [
-    "Fit zoom",
-    "50% zoom",
-    "100% zoom",
-    "Add a text layer",
-    "Add a shape layer",
-    "Add a badge layer",
-    "Add a Subtitle",
-    "Add a Lower third",
-    "Add an Arrow",
     "Split at playhead",
     "Safe areas",
     "Grid",
     "Save the sidecar",
-    "Copy the overlay as TSX",
     "Shortcuts",
+    "Media",
+    "Text",
+    "Shapes",
+    "Elements",
+    "Effects",
+    "Captions",
+    "Layers",
+    "Export",
+    "Workspace",
     "Undo the last edit",
     "Redo the undone edit",
     "Select tool",
@@ -106,6 +110,7 @@ test("the studio window shows the live stage, the dock and the sidebar", async (
     "Badge tool",
     "Hand tool",
     "Razor tool",
+    "Slip tool",
     "Jump to start",
     "Previous frame",
     "Play",
@@ -120,16 +125,16 @@ test("the studio window shows the live stage, the dock and the sidebar", async (
   ]) {
     expect(app.count(`label:${label}`), label).toBe(1);
   }
-  for (const tab of ["inspector", "animate", "layers", "project"]) expect(app.count(`id:tab-${tab}`)).toBe(1);
+  for (const tab of ["inspector", "animate", "markers", "history", "problems"]) expect(app.count(`id:tab-${tab}`)).toBe(1);
   expect(text(app, "id:timecode-now")).toBe("00:00.00");
   expect(app.count("label:Sequence scene-two")).toBe(1);
-  expect([app.shows("text:Copy a size"), app.shows("text:Markers")]).toEqual([true, true]);
-  expect(app.count("text:Title safe")).toBe(1);
+  expect([app.shows("text:Copy a size"), app.count("text:Markers")]).toEqual([true, 1]);
+  expect(app.count("text:Title safe")).toBe(0);
   expect(app.enabled("label:Undo the last edit")).toBe(false);
   expect(app.enabled("label:Redo the undone edit")).toBe(false);
-  expect(app.shows("text:No sidecar yet")).toBe(true);
+  expect(text(app, "id:save-status")).toBe("No sidecar yet");
   expect(text(app, "id:stage-fonts")).toBe("Fonts: system fallback (no fonts directory was published)");
-  expect(app.accessibility("label:Safe areas")?.selected).toBe(true);
+  expect(app.accessibility("label:Safe areas")?.selected).not.toBe(true);
   expect(app.accessibility("label:Grid")?.selected).not.toBe(true);
 });
 
@@ -137,85 +142,79 @@ test("+ Text adds an overlay at the playhead that renders on the stage and in th
   const app = await studio();
   await app.press("label:Jump to end");
   expect(text(app, "id:timecode-now")).toBe("00:01.29");
-  await app.press("label:Add a text layer");
+  await add(app, "Add a text layer");
   expect([app.count("id:overlay-text-layer-1"), app.count("label:Layer Text 1")], "on the stage and in the timeline").toEqual([1, 1]);
   expect([num(app, "start"), num(app, "duration")]).toEqual([59, 1]);
   expect(app.value("id:inspector-text")).toBe("Title");
   expect(app.enabled("label:Undo the last edit")).toBe(true);
-  expect(app.shows("text:Unsaved changes")).toBe(true);
+  expect(text(app, "id:save-status")).toBe("Unsaved changes");
   await app.press("label:Jump to start");
   expect([app.count("id:overlay-text-layer-1"), app.count("label:Layer Text 1")], "the clip starts at frame 59").toEqual([0, 1]);
 });
 
-test("Add a Title drops a bold centred title at the playhead, with fades, as one undo step", async () => {
+test("Add a Title drops a bold centred title that shows at the playhead, as one undo step", async () => {
   const app = await studio();
   await seekFrame(app, 10);
-  await app.press("label:Add a text layer");
+  await add(app, "Add a text layer");
   expect([app.count("id:clip-layer-1"), app.count("id:overlay-text-layer-1"), app.count("id:shape-layer-1"), app.value("id:inspector-name")]).toEqual([1, 1, 0, "Text 1"]);
   expect(app.value("id:inspector-text")).toBe("Title");
   expect([...box(app), insideComp(app), num(app, "font-size"), num(app, "start"), num(app, "duration")]).toEqual([32, 72, 256, 20, true, 16, 10, 50]);
   expect([picked(app, "font-weight"), centred(app), color(app, "color")]).toEqual(["Extra bold", true, "#ffffff"]);
-  expect([app.count("label:Transition in fade 10f"), app.count("label:Transition out fade 8f")]).toEqual([1, 1]);
-  await app.press("id:tab-animate");
-  expect([picked(app, "in-transition"), num(app, "in-duration"), picked(app, "in-easing")]).toEqual(["Fade", 10, "Ease out"]);
-  expect([picked(app, "out-transition"), num(app, "out-duration"), picked(app, "out-easing")]).toEqual(["Fade", 8, "Ease in"]);
+  expect([app.viewStyle("id:overlay-layer-1")?.opacity ?? 1, text(app, "id:timecode-now")], "it shows where it was added").toEqual([1, "00:00.10"]);
   await seekFrame(app, 0);
   expect(app.count("id:overlay-text-layer-1"), "the clip starts at frame 10").toBe(0);
   await seekFrame(app, 20);
-  expect(app.count("id:overlay-text-layer-1"), "the clip shows once its fade is done").toBe(1);
+  expect(app.count("id:overlay-text-layer-1")).toBe(1);
   await undoRevertsTheWholePreset(app, 1);
 });
 
 test("Add a Subtitle drops a lighter line under the title as one undo step", async () => {
   const app = await studio();
   await seekFrame(app, 10);
-  await app.press("label:Add a Subtitle");
+  await add(app, "Add a Subtitle");
   expect([app.count("id:clip-layer-1"), app.count("id:overlay-text-layer-1"), app.value("id:inspector-text")]).toEqual([1, 1, "Subtitle"]);
   expect([...box(app), insideComp(app), num(app, "font-size"), num(app, "start")]).toEqual([32, 94, 256, 14, true, 10, 10]);
   expect([picked(app, "font-weight"), centred(app), color(app, "color")?.toLowerCase()]).toEqual(["Medium", true, "#cbd5e1"]);
-  expect([app.count("label:Transition in fade 10f"), app.count("label:Transition out fade 8f")]).toEqual([1, 0]);
   await undoRevertsTheWholePreset(app, 1);
 });
 
 test("Add a Lower third drops a bar and a centred name, both selected, as one undo step", async () => {
   const app = await studio();
   await seekFrame(app, 10);
-  await app.press("label:Add a Lower third");
+  await add(app, "Add a Lower third");
   expect([app.count("id:clip-layer-1"), app.count("id:clip-layer-2"), app.count("id:clip-layer-3"), app.count("text:2 layers selected"), app.count("label:Transition in slideRight 10f")]).toEqual([1, 1, 0, 1, 2]);
-  await seekFrame(app, 20);
+  expect(text(app, "id:timecode-now"), "the playhead waits where both have arrived").toBe("00:00.20");
   expect([app.count("id:overlay-text-layer-2"), app.count("id:shape-layer-1")]).toEqual([1, 1]);
   const bar = app.viewStyle("id:shape-layer-1")!;
   expect([bar.backgroundColor?.toLowerCase().startsWith("#4f8cff"), bar.borderTopLeftRadius ?? 6], "the bar's fill and radius").toEqual([true, 6]);
-  await app.press("id:tab-layers");
+  await app.press("id:left-tab-layers");
   expect([app.accessibility("label:Select layer Shape 1")?.selected, app.accessibility("label:Select layer Text 2")?.selected], "both selected").toEqual([true, true]);
   await app.press("label:Select layer Shape 1");
   await app.press("id:tab-inspector");
   expect([...box(app), insideComp(app), num(app, "start"), num(app, "duration"), num(app, "radius"), color(app)?.toLowerCase()]).toEqual([16, 144, 109, 24, true, 10, 50, 6, "#4f8cff"]);
-  await app.press("id:tab-layers");
+  await app.press("id:left-tab-layers");
   await app.press("label:Select layer Text 2");
   await app.press("id:tab-inspector");
   expect(app.value("id:inspector-text")).toBe("Your name");
   expect([...box(app), insideComp(app), num(app, "font-size"), num(app, "line-height")]).toEqual([23, 150, 95, 13, true, 11, 1.2]);
   expect([picked(app, "font-weight"), centred(app), color(app, "color")?.toLowerCase()]).toEqual(["Bold", false, "#0b0d11"]);
-  await app.press("id:tab-layers");
+  await app.press("id:left-tab-layers");
   await app.press("label:Select layer Shape 1");
   await app.press("id:tab-animate");
   expect([picked(app, "in-transition"), num(app, "in-duration"), picked(app, "in-easing")]).toEqual(["Slide Right", 10, "Ease out"]);
   await undoRevertsTheWholePreset(app, 2);
 });
 
-test("Add a badge layer drops a green pill above the centre with a pop as one undo step", async () => {
+test("Add a badge layer drops a green pill above the centre as one undo step", async () => {
   const app = await studio();
   await seekFrame(app, 10);
-  await app.press("label:Add a badge layer");
+  await add(app, "Add a badge layer");
   expect([app.count("id:clip-layer-1"), app.value("id:inspector-name")]).toEqual([1, "Badge 1"]);
   expect(app.value("id:inspector-text")).toBe("NEW");
   expect([...box(app), insideComp(app), num(app, "padding"), num(app, "radius")]).toEqual([144, 25, 33, 23, true, 4, 11.5]);
   expect(app.layout("id:overlay-layer-1")!.width, "no box over 40 % of the width").toBeLessThanOrEqual(FRAME_WIDTH * 0.4);
-  await seekFrame(app, 20);
-  expect(app.count("id:overlay-badge-label-layer-1"), "the pill shows once its pop is done").toBe(1);
-  expect([num(app, "font-size"), picked(app, "font-weight"), color(app, "color")?.toLowerCase(), app.count("label:Transition in scalePop 12f")]).toEqual([10, "Extra bold", "#06281c", 1]);
-  await app.press("id:tab-project");
+  expect(app.count("id:overlay-badge-label-layer-1")).toBe(1);
+  expect([num(app, "font-size"), picked(app, "font-weight"), color(app, "color")?.toLowerCase()]).toEqual([10, "Extra bold", "#06281c"]);
   const tsx = text(app, "id:tsx-preview");
   expect([tsx.includes('backgroundColor: "#34d399"'), tsx.includes("padding: 4"), tsx.includes("borderRadius: 11.5")], "the pill's fill, padding and radius in the exported TSX").toEqual([true, true, true]);
   await undoRevertsTheWholePreset(app, 1);
@@ -224,7 +223,7 @@ test("Add a badge layer drops a green pill above the centre with a pop as one un
 test("a label typed into the Inspector is one undo step in the studio: Add a badge layer, type a ten-character label, undo once and the label is NEW again", async () => {
   const app = await studio();
   await seekFrame(app, 10);
-  await app.press("label:Add a badge layer");
+  await add(app, "Add a badge layer");
   expect([app.value("id:inspector-name"), app.value("id:inspector-text")]).toEqual(["Badge 1", "NEW"]);
   await app.clear("id:inspector-text");
   await app.type("id:inspector-text", "Iris badge");
@@ -251,12 +250,10 @@ test("the Pill and the Arrow presets size from the composition: a 1080p pill hug
 test("Add an Arrow drops a violet outlined arrow across the centre as one undo step", async () => {
   const app = await studio();
   await seekFrame(app, 10);
-  await app.press("label:Add an Arrow");
+  await add(app, "Add an Arrow");
   expect([app.count("id:clip-layer-1"), app.count("id:shape-layer-1"), app.count("id:overlay-text-layer-1"), picked(app, "shape")]).toEqual([1, 0, 0, "Arrow"]);
   expect([...box(app), insideComp(app), num(app, "stroke"), app.count("id:inspector-fill-type")], "a stroked arrow has no fill to choose").toEqual([136, 77, 48, 27, true, 3, 0]);
   expect(num(app, "h"), "the box hugs the 24-pt head and its stroke").toBe(27);
-  expect(app.count("label:Transition in fade 10f")).toBe(0);
-  await app.press("id:tab-project");
   const tsx = text(app, "id:tsx-preview");
   expect([tsx.includes('stroke="#a78bfa"'), tsx.includes("strokeWidth={3}")], "the arrow's stroke in the exported TSX").toEqual([true, true]);
   await undoRevertsTheWholePreset(app, 1);
@@ -265,25 +262,24 @@ test("Add an Arrow drops a violet outlined arrow across the centre as one undo s
 test("the Arrow preset recolours by the stroke it draws with, and offers no fill", async () => {
   const app = await studio();
   await seekFrame(app, 24);
-  await app.press("label:Add an Arrow");
+  await add(app, "Add an Arrow");
   expect([color(app, "stroke-color")?.toLowerCase(), app.count("id:inspector-fill")]).toEqual(["#a78bfa", 0]);
   await recolor(app, "#fb7185", "stroke-color");
   expect(color(app, "stroke-color")?.toLowerCase()).toBe("#fb7185");
-  await app.press("id:tab-project");
   const tsx = text(app, "id:tsx-preview");
   expect([tsx.includes('stroke="#fb7185"'), tsx.includes('stroke="#a78bfa"'), tsx.includes('fill="none"')], "the exported arrow draws the new stroke").toEqual([true, false, true]);
 });
 
-test("a preset whose fade does not fit the remaining frames keeps no transition", async () => {
+test("a lower third whose slide does not fit the remaining frames keeps no transition", async () => {
   const app = await studio();
   await app.press("label:Jump to end");
-  await app.press("label:Add a text layer");
-  expect([num(app, "start"), num(app, "duration"), app.count("label:Transition in fade 10f"), app.count("id:overlay-text-layer-1")]).toEqual([59, 1, 0, 1]);
+  await add(app, "Add a Lower third");
+  expect([app.count("label:Transition in slideRight 10f"), app.count("id:shape-layer-1"), app.count("id:overlay-text-layer-2")]).toEqual([0, 1, 1]);
 });
 
 test("the inspector edits the selected layer's text, size, position and timing live", async () => {
   const app = await studio();
-  await app.press("label:Add a text layer");
+  await add(app, "Add a text layer");
   await app.clear("id:inspector-text");
   await app.type("id:inspector-text", "Hello studio");
   expect(app.count("text:Hello studio")).toBe(3);
@@ -303,50 +299,49 @@ test("the inspector edits the selected layer's text, size, position and timing l
   expect(app.count("text:Hello studio")).toBe(2);
 });
 
-test("layers can be picked in the Layers tab, hidden, duplicated and deleted", async () => {
+test("layers can be picked in the Layers panel, hidden, duplicated and deleted", async () => {
   const app = await studio();
-  await app.press("label:Add a text layer");
-  await app.press("label:Add a shape layer");
-  expect(app.count("text:Title")).toBe(3);
+  await add(app, "Add a text layer");
+  await add(app, "Add a shape layer");
+  expect(app.count("text:Title")).toBe(2);
   expect([app.count("id:clip-layer-1"), app.count("id:clip-layer-2")]).toEqual([1, 1]);
   expect(color(app)?.toLowerCase()).toBe("#86aaff");
   await recolor(app, "#f5b541");
   expect(color(app)?.toLowerCase()).toBe("#f5b541");
-  await app.press("id:tab-layers");
+  await app.press("id:left-tab-layers");
   expect(app.count("label:Select layer Text 1")).toBe(1);
   expect(app.count("label:Select layer Shape 2")).toBe(1);
   await app.press("label:Select layer Text 1");
   await app.press("id:tab-inspector");
   expect(app.value("id:inspector-text")).toBe("Title");
-  await app.press("id:tab-layers");
-  await app.press("id:layer-eye-layer-1");
-  expect(app.count("text:Title")).toBe(2);
-  await app.press("id:layer-eye-layer-1");
-  expect(app.count("text:Title")).toBe(3);
+  await app.press("id:left-tab-layers");
+  await app.press("label:Hide Text 1");
+  expect(app.count("id:overlay-text-layer-1")).toBe(0);
+  await app.press("label:Show Text 1");
+  expect(app.count("id:overlay-text-layer-1")).toBe(1);
   await app.press("id:tab-inspector");
   await app.press("label:Safe areas");
-  expect(app.accessibility("label:Safe areas")?.selected).not.toBe(true);
-  expect(app.count("text:Title safe")).toBe(0);
+  expect(app.accessibility("label:Safe areas")?.selected).toBe(true);
+  expect(app.count("text:Title safe")).toBe(1);
   await app.press("label:Safe areas");
-  await app.press("id:tab-layers");
+  await app.press("id:left-tab-layers");
   await app.press("label:Select layer Text 1");
   await app.press("id:tab-inspector");
   const before = app.count("text:Title");
   await app.press("label:Duplicate layer");
   expect(app.count("text:Title")).toBe(before + 2);
-  await app.press("id:tab-layers");
+  await app.press("id:left-tab-layers");
   expect(app.count("label:Select layer Text 3")).toBe(1);
   expect(app.count("label:Select layer Text 1")).toBe(1);
   await app.press("label:Select layer Text 3");
   await app.press("id:tab-inspector");
   await app.press("label:Delete layer");
-  await app.press("id:tab-layers");
+  await app.press("id:left-tab-layers");
   expect(app.count("label:Select layer Text 3")).toBe(0);
   expect(app.count("label:Select layer Text 1")).toBe(1);
-  expect(app.count("text:Title")).toBe(3);
-  await app.press("id:tab-project");
-  expect(app.count("text:320 × 180")).toBe(1);
-  expect(app.count("text:60 frames · 00:02.00")).toBe(1);
+  expect(app.count("text:Title")).toBe(2);
+  await app.keyboard.press("mod+shift+a");
+  expect([app.count("text:320 × 180"), app.count("text:00:02.00 · 60 frames")]).toEqual([1, 1]);
 });
 
 test("the timeline seeks from the ruler, a drag along it and the sequence bars", async () => {
@@ -382,12 +377,12 @@ test("the timeline seeks from the ruler, a drag along it and the sequence bars",
 
 test("overlay layers paint over the composition and are selectable on the stage", async () => {
   const app = await studio();
-  await app.press("label:100% zoom");
-  await app.press("label:Add a text layer");
+  await app.keyboard.press("mod+0");
+  await add(app, "Add a text layer");
   await app.press("id:overlay-layer-1");
   expect(app.value("id:inspector-name")).toBe("Text 1");
   expect(app.value("id:inspector-text")).toBe("Title");
-  await app.press("label:Add a shape layer");
+  await add(app, "Add a shape layer");
   expect(app.shows("text:scene one 0")).toBe(true);
   expect(app.value("id:inspector-name")).toBe("Shape 2");
   await enter(app, "inspector-x", "300");
@@ -399,7 +394,7 @@ test("overlay layers paint over the composition and are selectable on the stage"
 
 test("a layer's edits repaint its overlay on the stage", async () => {
   const app = await studio();
-  await app.press("label:Add a shape layer");
+  await add(app, "Add a shape layer");
   expect(app.viewStyle("id:shape-layer-1")?.backgroundColor).toMatch(/^#86aaff/);
   await recolor(app, "#f5b541");
   expect(app.viewStyle("id:shape-layer-1")?.backgroundColor).toMatch(/^#f5b541/);
@@ -419,49 +414,44 @@ test("a layer's edits repaint its overlay on the stage", async () => {
 test("zoom presets and safe areas change the stage", async () => {
   const app = await studio();
   expect(app.layout("id:stage-frame")!.width).toBeGreaterThan(320);
-  await app.press("label:100% zoom");
+  await app.keyboard.press("mod+0");
   expect(app.layout("id:stage-frame")!.width).toBe(320);
-  await app.press("label:50% zoom");
+  await app.keyboard.press("mod+1");
   expect(app.layout("id:stage-frame")!.width).toBe(160);
   await app.press("label:Safe areas");
-  expect(app.count("text:Title safe")).toBe(0);
+  expect(app.count("text:Title safe")).toBe(1);
   await app.press("label:Grid");
   expect(app.count("id:stage-grid")).toBe(1);
 });
 
 test("the top bar reports unsaved edits over an earlier save", async () => {
   const app = await studio();
-  await app.press("label:Add a text layer");
-  expect(app.shows("text:Unsaved changes")).toBe(true);
+  await add(app, "Add a text layer");
+  expect(text(app, "id:save-status")).toBe("Unsaved changes");
   if (!(await onRealHost(app))) return;
   await app.press("label:Point the sidecar at a file");
   await app.press("label:Save the sidecar");
   await app.waitUntil(() => app.shows("text:Saved studio-save.studio.json"), { timeout: 5000 });
-  await app.press("label:Add a shape layer");
+  await add(app, "Add a shape layer");
   expect([app.shows("text:Unsaved changes"), app.shows("text:Saved studio-save.studio.json")]).toEqual([true, false]);
   await app.press("label:Remove the sidecar");
 });
 
-test("while the sidecar's first read is pending, Save and Export MP4 are off in the top bar and on the Project tab, the status says it is loading, and nothing is written until the read settles", async () => {
+test("while the sidecar's first read is pending, Save and Export are off, the status says it is loading, and nothing is written until the read settles", async () => {
   const app = await open("./pending.tsx", { width: 1175, height: 800, platform: "macos" });
   expect([text(app, "id:pending-load"), text(app, "id:pending-writes"), text(app, "id:save-status"), app.shows("text:No sidecar yet")]).toEqual(["idle", "0", "Loading scene.studio.json…", false]);
-  expect([app.enabled("id:top-save"), app.enabled("label:Copy the overlay as TSX")]).toEqual([false, true]);
+  expect([app.enabled("id:top-save"), app.enabled("id:top-export")]).toEqual([false, false]);
   await app.keyboard.press("mod+s");
   expect([text(app, "id:pending-writes"), text(app, "id:save-status")]).toEqual(["0", "Not saved: the sidecar is still loading"]);
-  await app.press("id:tab-project");
-  expect([app.enabled("id:project-save"), app.enabled("id:project-export"), app.enabled("id:project-copy"), app.shows("text:Loading…"), app.shows("text:No sidecar yet"), app.shows("text:Not loaded")]).toEqual([false, false, true, true, false, false]);
-  await app.press("id:project-copy");
-  expect(app.texts().filter((t) => t.startsWith("Copied ")).length).toBe(1);
   await app.press("label:Settle the sidecar read");
   await app.waitUntil(() => text(app, "id:pending-load") === "loaded", { timeout: 5000 });
-  expect([text(app, "id:pending-layers"), text(app, "id:pending-markers"), text(app, "id:pending-writes"), text(app, "id:save-status"), app.shows("text:Loading…"), app.shows("text:No sidecar yet")]).toEqual(["original", "Keep me", "0", "Loaded scene.studio.json", false, false]);
-  expect([app.enabled("id:top-save"), app.enabled("id:project-save"), app.enabled("id:project-export")]).toEqual([true, true, true]);
-  await app.press("label:Add a text layer");
+  expect([text(app, "id:pending-layers"), text(app, "id:pending-markers"), text(app, "id:pending-writes"), text(app, "id:save-status")]).toEqual(["original", "Keep me", "0", "Loaded scene.studio.json"]);
+  expect([app.enabled("id:top-save"), app.enabled("id:top-export")]).toEqual([true, true]);
+  await add(app, "Add a text layer");
   expect([text(app, "id:pending-layers"), text(app, "id:save-status")]).toEqual(["original,layer-1", "Unsaved changes"]);
-  await app.press("id:tab-project");
-  await app.press("id:project-save");
+  await app.press("id:top-save");
   await app.waitUntil(() => text(app, "id:pending-writes") === "1", { timeout: 5000 });
-  expect([text(app, "id:pending-written"), text(app, "id:save-status"), app.shows("text:Saved")]).toEqual(["original,layer-1", "Saved scene.studio.json", true]);
+  expect([text(app, "id:pending-written"), text(app, "id:save-status")]).toEqual(["original,layer-1", "Saved scene.studio.json"]);
 });
 
 const EXCEPT = "Saved scene.studio.json, except the changes made while it was saving";
@@ -470,13 +460,7 @@ const PLAIN = "Saved scene.studio.json";
 async function saving(): Promise<App> {
   const app = await open("./saving.tsx", { width: 1175, height: 800, platform: "macos" });
   await app.waitUntil(() => text(app, "id:saving-load") === "loaded", { timeout: 5000 });
-  await app.press("id:tab-project");
   return app;
-}
-
-async function addLayer(app: App, label: string): Promise<void> {
-  await app.press(label);
-  await app.press("id:tab-project");
 }
 
 async function heldSave(app: App): Promise<void> {
@@ -489,92 +473,76 @@ async function released(app: App, landed: string): Promise<void> {
   await app.waitUntil(() => text(app, "id:saving-landed") === landed && text(app, "id:saving-held") === "0", { timeout: 5000 });
 }
 
-const verdict = (app: App): string[] => [text(app, "id:save-status"), text(app, "id:project-status")];
-const controls = (app: App): boolean[] => [app.enabled("id:top-save"), app.enabled("id:project-save"), app.enabled("id:project-export")];
-const UNSAVED = ["Unsaved changes", "Unsaved changes"];
+const verdict = (app: App): string => text(app, "id:save-status");
+const UNSAVED = "Unsaved changes";
 
-test("an undo during a Save is judged against the file: both status lines say the window differs from it until a Save writes the window, and an undo back to the file, a redo and a later edit move them together", async () => {
+test("an undo during a Save is judged against the file: the status says the window differs from it until a Save writes the window, and an undo back to the file, a redo and a later edit move it", async () => {
   const app = await saving();
-  expect([verdict(app), text(app, "id:saving-layers")]).toEqual([["Loaded scene.studio.json", "Saved"], "original"]);
-  await addLayer(app, "label:Add a text layer");
+  expect([verdict(app), text(app, "id:saving-layers")]).toEqual(["Loaded scene.studio.json", "original"]);
+  await add(app, "Add a text layer");
   expect(verdict(app)).toEqual(UNSAVED);
   await heldSave(app);
-  expect(verdict(app)).toEqual(["Saving…", "Unsaved changes"]);
+  expect(verdict(app)).toEqual("Saving…");
   await app.keyboard.press("mod+z");
   expect(text(app, "id:saving-layers")).toBe("original");
   await released(app, "1");
-  expect([text(app, "id:saving-written"), text(app, "id:saving-layers"), text(app, "id:saving-dirty"), verdict(app)], "the file holds the undone layer").toEqual(["original,layer-1", "original", "true", [EXCEPT, "Unsaved changes"]]);
+  expect([text(app, "id:saving-written"), text(app, "id:saving-layers"), text(app, "id:saving-dirty"), verdict(app)], "the file holds the undone layer").toEqual(["original,layer-1", "original", "true", EXCEPT]);
   await heldSave(app);
   await released(app, "2");
-  expect([text(app, "id:saving-written"), verdict(app)], "the next Save writes the window").toEqual(["original", [PLAIN, "Saved"]]);
-  await addLayer(app, "label:Add a text layer");
+  expect([text(app, "id:saving-written"), verdict(app)], "the next Save writes the window").toEqual(["original", PLAIN]);
+  await add(app, "Add a text layer");
   await heldSave(app);
-  await addLayer(app, "label:Add a shape layer");
+  await add(app, "Add a shape layer");
   await released(app, "3");
-  expect([text(app, "id:saving-written"), text(app, "id:saving-layers"), verdict(app)], "an edit during the Save").toEqual(["original,layer-2", "original,layer-2,layer-3", [EXCEPT, "Unsaved changes"]]);
+  expect([text(app, "id:saving-written"), text(app, "id:saving-layers"), verdict(app)], "an edit during the Save").toEqual(["original,layer-2", "original,layer-2,layer-3", EXCEPT]);
   await app.keyboard.press("mod+z");
-  expect(verdict(app), "an undo back to the file's content").toEqual([PLAIN, "Saved"]);
+  expect(verdict(app), "an undo back to the file's content").toEqual(PLAIN);
   await app.keyboard.press("mod+shift+z");
   expect(verdict(app), "a redo").toEqual(UNSAVED);
   await app.keyboard.press("mod+z");
-  expect(verdict(app)).toEqual([PLAIN, "Saved"]);
-  await addLayer(app, "label:Add a shape layer");
+  expect(verdict(app)).toEqual(PLAIN);
+  await add(app, "Add a shape layer");
   expect([verdict(app), text(app, "id:saving-written")], "a later edit").toEqual([UNSAVED, "original,layer-2"]);
 });
 
-test("while a Save is in flight Save, Cmd+S and Export MP4 are off and one write is pending; once it lands they are back on, and Export waits for the write in flight, then writes and renders once", async () => {
+test("while a Save is in flight Save and Cmd+S are off and one write is pending; once it lands they are back on", async () => {
   const app = await saving();
-  await addLayer(app, "label:Add a text layer");
+  await add(app, "Add a text layer");
   await heldSave(app);
-  expect([text(app, "id:save-status"), controls(app), app.enabled("id:project-copy")]).toEqual(["Saving…", [false, false, false], true]);
+  expect([verdict(app), app.enabled("id:top-save")]).toEqual(["Saving…", false]);
   await app.keyboard.press("mod+s");
-  await addLayer(app, "label:Add a shape layer");
+  await add(app, "Add a shape layer");
   await app.keyboard.press("mod+s");
-  await app.wait(100);
-  expect([text(app, "id:saving-held"), text(app, "id:saving-landed"), text(app, "id:saving-mp4")]).toEqual(["1", "0", "idle"]);
+  expect([text(app, "id:saving-held"), text(app, "id:saving-landed")]).toEqual(["1", "0"]);
   await released(app, "1");
-  expect([text(app, "id:saving-written"), verdict(app), controls(app)]).toEqual(["original,layer-1", [EXCEPT, "Unsaved changes"], [true, true, true]]);
-  await app.press("id:project-export");
-  await app.waitUntil(() => text(app, "id:saving-held") === "1", { timeout: 5000 });
-  expect([controls(app), text(app, "id:saving-mp4"), text(app, "id:saving-renders")], "Export's own Save is in flight").toEqual([[false, false, false], "idle", "0"]);
+  expect([text(app, "id:saving-written"), verdict(app), app.enabled("id:top-save")]).toEqual(["original,layer-1", EXCEPT, true]);
   await app.keyboard.press("mod+s");
-  await app.wait(100);
-  expect([text(app, "id:saving-held"), text(app, "id:saving-renders")]).toEqual(["1", "0"]);
+  await app.waitUntil(() => text(app, "id:saving-held") === "1");
   await released(app, "2");
-  expect([text(app, "id:saving-written"), verdict(app), text(app, "id:saving-renders")]).toEqual(["original,layer-1,layer-2", [PLAIN, "Saved"], "1"]);
-  await app.waitUntil(() => text(app, "id:saving-renders") === "1" && text(app, "id:saving-mp4") !== "rendering", { timeout: 5000 });
-  expect([text(app, "id:saving-mp4"), text(app, "id:saving-landed"), controls(app)]).toEqual(["error", "2", [true, true, true]]);
-  await heldSave(app);
-  const refused = await app.press("id:project-export").then(
-    () => "pressed",
-    (error: unknown) => (error instanceof Error ? error.message : String(error)),
-  );
-  expect([refused.includes("`id:project-export` is disabled"), text(app, "id:saving-held"), text(app, "id:saving-renders"), text(app, "id:saving-landed")], "Export pressed during a Save").toEqual([true, "1", "1", "2"]);
-  await released(app, "3");
-  expect([text(app, "id:saving-renders"), text(app, "id:saving-landed"), text(app, "id:saving-mp4")]).toEqual(["1", "3", "error"]);
+  expect([text(app, "id:saving-written"), verdict(app)]).toEqual(["original,layer-1,layer-2", PLAIN]);
 });
 
 test("saveStatusText orders saving, save errors, load errors, loading, saved but overtaken, dirty, saved, loaded and missing", () => {
   const store = (patch: Partial<Record<"saveStatus" | "saveError" | "editedWhileSaving" | "loadStatus" | "loadError" | "dirty" | "sidecarPath", () => unknown>>): StudioStore =>
     ({ saveStatus: () => "idle", saveError: () => null, editedWhileSaving: () => false, loadStatus: () => "missing", loadError: () => null, dirty: () => false, sidecarPath: () => "/tmp/reel.studio.json", ...patch }) as unknown as StudioStore;
-  expect(saveStatusText(store({ saveStatus: () => "saved", loadStatus: () => "loaded", dirty: () => true }))).toEqual({ text: "Unsaved changes", color: INK.amber });
-  expect(saveStatusText(store({ saveStatus: () => "saved", loadStatus: () => "loaded", dirty: () => true, editedWhileSaving: () => true }))).toEqual({ text: "Saved reel.studio.json, except the changes made while it was saving", color: INK.amber });
-  expect(saveStatusText(store({ saveStatus: () => "saved", loadStatus: () => "loaded", dirty: () => false, editedWhileSaving: () => true }))).toEqual({ text: "Saved reel.studio.json", color: INK.emerald });
-  expect(saveStatusText(store({ saveStatus: () => "saved", loadStatus: () => "loaded" }))).toEqual({ text: "Saved reel.studio.json", color: INK.emerald });
-  expect(saveStatusText(store({ saveStatus: () => "saving", loadStatus: () => "loaded", dirty: () => true, editedWhileSaving: () => true }))).toEqual({ text: "Saving…", color: INK.muted });
-  expect(saveStatusText(store({ saveStatus: () => "error", saveError: () => "disk full", dirty: () => true }))).toEqual({ text: "Not saved: disk full", color: INK.rose });
-  expect(saveStatusText(store({ loadStatus: () => "error", loadError: () => "bad json", dirty: () => true }))).toEqual({ text: "Not loaded: bad json. The file was left unchanged; Save and Export are off until it loads.", color: INK.rose });
-  expect(saveStatusText(store({ loadStatus: () => "error", loadError: () => "bad json", saveStatus: () => "error", saveError: () => "the sidecar could not be loaded, so it was left unchanged (bad json)", dirty: () => true }))).toEqual({ text: "Not saved: the sidecar could not be loaded, so it was left unchanged (bad json)", color: INK.rose });
-  expect(saveStatusText(store({ loadStatus: () => "missing" }))).toEqual({ text: "No sidecar yet", color: INK.faint });
-  expect(saveStatusText(store({ loadStatus: () => "loaded" }))).toEqual({ text: "Loaded reel.studio.json", color: INK.muted });
-  expect(saveStatusText(store({ loadStatus: () => "idle", dirty: () => true }))).toEqual({ text: "Loading reel.studio.json…", color: INK.muted });
-  expect(saveStatusText(store({ loadStatus: () => "idle", saveStatus: () => "error", saveError: () => "the sidecar is still loading" }))).toEqual({ text: "Not saved: the sidecar is still loading", color: INK.rose });
-  expect(saveStatusText(store({}))).toEqual({ text: "No sidecar yet", color: INK.faint });
+  expect(saveStatusText(store({ saveStatus: () => "saved", loadStatus: () => "loaded", dirty: () => true }))).toEqual({ text: "Unsaved changes", color: UI.warning });
+  expect(saveStatusText(store({ saveStatus: () => "saved", loadStatus: () => "loaded", dirty: () => true, editedWhileSaving: () => true }))).toEqual({ text: "Saved reel.studio.json, except the changes made while it was saving", color: UI.warning });
+  expect(saveStatusText(store({ saveStatus: () => "saved", loadStatus: () => "loaded", dirty: () => false, editedWhileSaving: () => true }))).toEqual({ text: "Saved reel.studio.json", color: UI.success });
+  expect(saveStatusText(store({ saveStatus: () => "saved", loadStatus: () => "loaded" }))).toEqual({ text: "Saved reel.studio.json", color: UI.success });
+  expect(saveStatusText(store({ saveStatus: () => "saving", loadStatus: () => "loaded", dirty: () => true, editedWhileSaving: () => true }))).toEqual({ text: "Saving…", color: UI.textSecondary });
+  expect(saveStatusText(store({ saveStatus: () => "error", saveError: () => "disk full", dirty: () => true }))).toEqual({ text: "Not saved: disk full", color: UI.danger });
+  expect(saveStatusText(store({ loadStatus: () => "error", loadError: () => "bad json", dirty: () => true }))).toEqual({ text: "Not loaded: bad json. The file was left unchanged; Save and Export are off until it loads.", color: UI.danger });
+  expect(saveStatusText(store({ loadStatus: () => "error", loadError: () => "bad json", saveStatus: () => "error", saveError: () => "the sidecar could not be loaded, so it was left unchanged (bad json)", dirty: () => true }))).toEqual({ text: "Not saved: the sidecar could not be loaded, so it was left unchanged (bad json)", color: UI.danger });
+  expect(saveStatusText(store({ loadStatus: () => "missing" }))).toEqual({ text: "No sidecar yet", color: UI.textTertiary });
+  expect(saveStatusText(store({ loadStatus: () => "loaded" }))).toEqual({ text: "Loaded reel.studio.json", color: UI.textSecondary });
+  expect(saveStatusText(store({ loadStatus: () => "idle", dirty: () => true }))).toEqual({ text: "Loading reel.studio.json…", color: UI.textSecondary });
+  expect(saveStatusText(store({ loadStatus: () => "idle", saveStatus: () => "error", saveError: () => "the sidecar is still loading" }))).toEqual({ text: "Not saved: the sidecar is still loading", color: UI.danger });
+  expect(saveStatusText(store({}))).toEqual({ text: "No sidecar yet", color: UI.textTertiary });
 });
 
 test("an ellipse, triangle or star remounts its canvas when its fill or stroke changes", async () => {
   const app = await studio();
-  await app.press("label:Add a shape layer");
+  await add(app, "Add a shape layer");
   expect(app.count("id:shape-layer-1")).toBe(1);
   await choose(app, "inspector-shape", "Ellipse");
   expect([app.count("id:shape-layer-1"), app.count(`id:${mount("ellipse", "#86aaff")}`)]).toEqual([0, 1]);
@@ -595,9 +563,9 @@ test("an ellipse, triangle or star remounts its canvas when its fill or stroke c
 
 test("a click on one layer of a multi-selection selects only it", async () => {
   const app = await studio();
-  await app.press("label:100% zoom");
-  await app.press("label:Add a shape layer");
-  await app.press("label:Add a text layer");
+  await app.keyboard.press("mod+0");
+  await add(app, "Add a shape layer");
+  await add(app, "Add a text layer");
   await app.keyboard.press("mod+a");
   expect(app.count("text:2 layers selected")).toBe(1);
   const stage = app.layout("id:stage")!;
@@ -608,7 +576,7 @@ test("a click on one layer of a multi-selection selects only it", async () => {
 
 test("Escape takes a running clip drag back and leaves the selection and the tool alone", async () => {
   const app = await studio();
-  await app.press("label:Add a text layer");
+  await add(app, "Add a text layer");
   await app.press("label:Razor tool");
   await app.press("label:Select tool");
   const before = app.layout("id:clip-layer-1")!;
@@ -635,21 +603,9 @@ test("the dock keeps the timecode inside the window at 1175 and 960 wide", async
   }
 });
 
-test("the Add strip leaves the save status room for a loaded file name at 1280, 1015 and 960 wide", async () => {
-  for (const width of [1280, 1015, 960]) {
-    const app = await open("./studio.tsx", { width, height: 800, platform: "macos" });
-    const strip = app.layout("id:add-strip")!;
-    const status = app.layout("id:save-status")!;
-    expect([strip.hidden, strip.clipped, status.hidden, status.clipped]).toEqual([false, false, false, false]);
-    expect(strip.x + strip.width, `${width}: the strip ends before the status`).toBeLessThan(status.x);
-    expect(status.x + status.width, `${width}: the status ends inside the window`).toBeLessThanOrEqual(width - 12);
-    expect(width - 12 - (strip.x + strip.width), `${width}: room for a loaded file name`).toBeGreaterThanOrEqual(128);
-  }
-});
-
 test("escape closes the shortcuts modal and keeps the selection", async () => {
   const app = await studio();
-  await app.press("label:Add a text layer");
+  await add(app, "Add a text layer");
   expect([app.value("id:inspector-name"), app.accessibility("label:Select tool")?.selected]).toEqual(["Text 1", true]);
   await app.keyboard.press("shift+/");
   expect(app.count("id:shortcuts-modal")).toBe(1);
@@ -660,7 +616,7 @@ test("escape closes the shortcuts modal and keeps the selection", async () => {
 test("mod+shift+k splits the selected clip at the playhead, and does nothing on a clip's edge", async () => {
   const app = await studio();
   await seekFrame(app, 10);
-  await app.press("label:Add a text layer");
+  await add(app, "Add a text layer");
   await app.keyboard.press("mod+shift+k");
   expect([app.count("id:clip-layer-1"), app.count("id:clip-layer-2")], "the playhead is on the clip's first frame").toEqual([1, 0]);
   await seekFrame(app, 30);
@@ -670,21 +626,3 @@ test("mod+shift+k splits the selected clip at the playhead, and does nothing on 
   expect(app.count("id:clip-layer-2")).toBe(0);
 });
 
-test("the shortcuts overlay lists every binding once, in its four groups", () => {
-  const listed = SHORTCUT_HELP.flatMap((group) => group.entries).flatMap((entry) => entry.keys);
-  expect(SHORTCUT_HELP.map((group) => group.title)).toEqual(["Tools", "Playback", "Editing", "View"]);
-  expect([...listed].sort(), "every binding is listed and every listed key is bound").toEqual(boundShortcuts().sort());
-  expect(new Set(listed).size).toBe(listed.length);
-  expect(SHORTCUT_HELP.flatMap((group) => group.entries).find((entry) => entry.text === "Split at playhead")?.keys).toEqual(["mod+shift+k"]);
-  expect(SHORTCUT_HELP.flatMap((group) => group.entries).find((entry) => entry.text === "⌥-click a marker: delete it")?.keys).toEqual([]);
-  expect(SHORTCUT_HELP.flatMap((group) => group.entries).find((entry) => entry.keys.includes("m"))?.text).toBe("Marker at the playhead (toggles)");
-});
-
-test("the shortcuts overlay names the tabs as the sidebar does: Style to Project, never Inspector", async () => {
-  const app = await studio();
-  await app.keyboard.press("shift+/");
-  expect(app.count("id:shortcuts-modal")).toBe(1);
-  const texts = app.texts();
-  expect([texts.includes("Style to Project"), texts.some((t) => t.startsWith("Inspector to"))]).toEqual([true, false]);
-  expect(["inspector", "animate", "layers", "project"].map((tab) => text(app, `id:tab-${tab}`))).toEqual(["Style", "Motion", "Layers", "Project"]);
-});

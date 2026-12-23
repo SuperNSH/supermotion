@@ -1,6 +1,5 @@
 import { signal, untracked } from "nsh";
 
-import type { StudioStore } from "./native-studio-store";
 
 type Json = null | boolean | number | string | Json[] | { [key: string]: Json | undefined };
 type JsonObject = { [key: string]: Json | undefined };
@@ -78,6 +77,7 @@ export type HostChild = {
 export type HostTransport = {
   spawn: (entry: string) => Promise<HostChild>;
   writeFile: (path: string, content: string) => Promise<void>;
+  writeBytes: (path: string, bytes: Uint8Array) => Promise<void>;
   after: (milliseconds: number, run: () => void) => () => void;
 };
 
@@ -183,6 +183,21 @@ export class StudioHost {
 
   importFile(source: string, name: string, options?: HostCallOptions): Promise<string> {
     return this.call("importFile", { source, name }, { repeatable: false, read: (result) => result.path }, options);
+  }
+
+  async importParts(name: string, parts: AsyncIterable<Uint8Array>, options?: HostCallOptions): Promise<string> {
+    await this.call("listMedia", {}, {}, options);
+    const files: string[] = [];
+    for await (const bytes of parts) {
+      const file = `${requestsDirectory}/${this.session}-${this.nextId++}.part`;
+      await this.transport.writeBytes(`${this.root ?? ""}/${file}`, bytes);
+      files.push(file);
+    }
+    return this.call("importParts", { name, parts: files }, { repeatable: false, read: (result) => result.path }, options);
+  }
+
+  get projectRoot(): string | null {
+    return this.root;
   }
 
   check(params: HostCheckParams, options?: HostCallOptions): Promise<HostFinding[]> {
@@ -567,6 +582,10 @@ function processTransport(): HostTransport {
       const fs = await import("fs/promises");
       await fs.writeFile(path, content);
     },
+    writeBytes: async (path, bytes) => {
+      const fs = await import("fs/promises");
+      await fs.writeFile(path, bytes);
+    },
     after: (milliseconds, run) => {
       const timer = setTimeout(run, milliseconds);
       return () => clearTimeout(timer);
@@ -606,16 +625,4 @@ function utf8Length(text: string): number {
     bytes += code < 0x80 ? 1 : code < 0x800 ? 2 : code < 0x10000 ? 3 : 4;
   }
   return bytes;
-}
-
-const hosts = new WeakMap<StudioStore, StudioHost>();
-
-export function studioHost(store: StudioStore): StudioHost | null {
-  const known = hosts.get(store);
-  if (known !== undefined) return known;
-  const entry = store.entryPath();
-  if (entry === null) return null;
-  const host = new StudioHost(entry);
-  hosts.set(store, host);
-  return host;
 }

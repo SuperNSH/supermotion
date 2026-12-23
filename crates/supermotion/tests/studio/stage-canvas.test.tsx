@@ -73,6 +73,8 @@ test("safe areas follow the format, and the pasteboard and the menus of the pill
   const app = await stageApp(BOX);
   const shown = (): string[] => app.texts().filter((text) => /safe$|clear of the interface$/.test(text));
   const seen: string[][] = [];
+  expect(shown(), "off until asked for").toEqual([]);
+  await run(app, "stage.safe");
   for (const safeKind of ["tv", "tiktok", "reels", "shorts"]) {
     await app.host.send("set", { safeKind });
     seen.push(shown());

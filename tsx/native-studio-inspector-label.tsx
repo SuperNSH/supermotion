@@ -52,7 +52,7 @@ export function LabelPicker(props: { label: string; value: () => StudioLabel | n
       <View style={{ flexDirection: "row", gap: SPACE.xs, padding: SPACE.sm }}>
         {[null, ...LABEL_COLORS].map((color) => (
           <Pressable
-            accessibilityLabel={color === null ? "No color" : `${color.charAt(0).toUpperCase()}${color.slice(1)}`}
+            accessibilityLabel={color === null ? "No colour" : `${color.charAt(0).toUpperCase()}${color.slice(1)}`}
             selected={props.value() === color}
             onPress={() => {
               props.onChange(color);

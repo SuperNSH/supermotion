@@ -16,6 +16,12 @@
     "process": {
       "execute": ["supermotion"],
       "env": ["FFMPEG", "FFPROBE"]
+    },
+    "application": true,
+    "picker": true,
+    "notifications": true,
+    "openUrl": {
+      "schemes": ["vscode", "cursor", "zed"]
     }
   }
 }

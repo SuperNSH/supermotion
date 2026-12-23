@@ -2,7 +2,7 @@ import { effect, Text, View, signal, untracked, type GestureResponderEvent, type
 import { Input, Select as SelectBase, Slider as SliderBase } from "nsh/base";
 
 import { Icon, type IconName } from "./native-studio-icons";
-import { arrowKeys, focusKeys, type KeyActions } from "./native-studio-keys";
+import { arrowKeys, focusKeys, typingIn, type KeyActions } from "./native-studio-keys";
 import { numberModel, type Gesture, type NumberModel, type NumberSpec } from "./native-studio-number";
 import { CONTROL_HEIGHT, DISABLED_OPACITY, DRAG_SLOP, FIGURES, RADIUS, SPACE, TYPE, UI, focusRing, live, popupSurface, type ControlSize, type Live } from "./native-studio-theme";
 
@@ -187,22 +187,30 @@ export function NumberField(props: NumberFieldProps) {
           </>
         }
       >
-        <Input
-          testID={props.testID === undefined ? undefined : `${props.testID}-input`}
-          accessibilityLabel={props.label}
-          autoFocus
-          selectTextOnFocus={untracked(() => draft() === model.text())}
-          autoCorrect={false}
-          value={draft()}
-          onChange={(e) => draft.set(e.value)}
-          onSubmit={() => leave(true)}
-          onFocus={inputKeys.onFocus}
-          onBlur={() => {
-            inputKeys.onBlur();
-            close(true);
-          }}
-          style={{ ...inputText(), ...FIGURES, flexGrow: 1, flexShrink: 1, minWidth: 0, height: CONTROL_HEIGHT[props.size ?? "md"] - 2, padding: 0, borderWidth: 0, backgroundColor: "transparent", textAlign: "right" }}
-        />
+        {() => {
+          const focus = typingIn({
+            onFocus: inputKeys.onFocus,
+            onBlur: () => {
+              inputKeys.onBlur();
+              close(true);
+            },
+          });
+          return (
+            <Input
+              testID={props.testID === undefined ? undefined : `${props.testID}-input`}
+              accessibilityLabel={props.label}
+              autoFocus
+              selectTextOnFocus={untracked(() => draft() === model.text())}
+              autoCorrect={false}
+              value={draft()}
+              onChange={(e) => draft.set(e.value)}
+              onSubmit={() => leave(true)}
+              onFocus={focus.onFocus}
+              onBlur={focus.onBlur}
+              style={{ ...inputText(), ...FIGURES, flexGrow: 1, flexShrink: 1, minWidth: 0, height: CONTROL_HEIGHT[props.size ?? "md"] - 2, padding: 0, borderWidth: 0, backgroundColor: "transparent", textAlign: "right" }}
+            />
+          );
+        }}
       </If>
     </View>
   );
@@ -295,12 +303,13 @@ export type TextFieldProps = Gesture & {
 export function TextField(props: TextFieldProps) {
   const lines = props.lines ?? 1;
   const off = () => live(props.disabled ?? false);
-  let typing = false;
+  let edited = false;
   const finish = (): void => {
-    if (!typing) return;
-    typing = false;
+    if (!edited) return;
+    edited = false;
     props.onEnd?.();
   };
+  const focus = typingIn({ onBlur: finish });
   return (
     <Input
       testID={props.testID}
@@ -312,13 +321,14 @@ export function TextField(props: TextFieldProps) {
       multiline={lines > 1}
       autoCorrect={false}
       onChange={(e) => {
-        if (!typing) {
-          typing = true;
+        if (!edited) {
+          edited = true;
           props.onBegin?.();
         }
         props.onChange(e.value);
       }}
-      onBlur={finish}
+      onFocus={focus.onFocus}
+      onBlur={focus.onBlur}
       onSubmit={() => {
         finish();
         props.onSubmit?.();
@@ -352,6 +362,16 @@ export function SearchField(props: { label: string; value: Live<string>; onChang
       else input?.blur();
     },
   });
+  const focus = typingIn({
+    onFocus: () => {
+      focused.set(true);
+      keys.onFocus();
+    },
+    onBlur: () => {
+      focused.set(false);
+      keys.onBlur();
+    },
+  });
   return (
     <View role="search" style={{ ...fieldBox(props.size ?? "md", focused()), flexGrow: 1, flexShrink: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: SPACE.sm, paddingLeft: SPACE.sm, paddingRight: SPACE.xs }}>
       <Icon name="search" size={12} color={() => UI.textTertiary} />
@@ -363,14 +383,8 @@ export function SearchField(props: { label: string; value: Live<string>; onChang
         value={live(props.value)}
         autoFocus={props.autoFocus ?? false}
         autoCorrect={false}
-        onFocus={() => {
-          focused.set(true);
-          keys.onFocus();
-        }}
-        onBlur={() => {
-          focused.set(false);
-          keys.onBlur();
-        }}
+        onFocus={focus.onFocus}
+        onBlur={focus.onBlur}
         onChange={(e) => props.onChange(e.value)}
         onSubmit={() => props.onSubmit?.()}
         style={{ ...inputText(), flexGrow: 1, flexShrink: 1, minWidth: 0, height: CONTROL_HEIGHT[props.size ?? "md"] - 2, padding: 0, borderWidth: 0, backgroundColor: "transparent" }}

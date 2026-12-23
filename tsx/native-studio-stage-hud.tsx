@@ -26,11 +26,11 @@ function Pill(props: { testID: string; label: string; onPress: (at: Point) => vo
   );
 }
 
-const PHASE_TITLES: Record<ExactPhase, string> = { live: "Live", waiting: "Live", rendering: "Rendering", exact: "Exact", error: "Error", off: "Live" };
+const PHASE_TITLES: Record<ExactPhase, string> = { live: "Live", waiting: "Live", rendering: "Rendering", exact: "Exact", missing: "Media missing", error: "Error", off: "Live" };
 
 function phaseColor(phase: ExactPhase): string {
   if (phase === "exact") return UI.success;
-  if (phase === "rendering") return UI.warning;
+  if (phase === "rendering" || phase === "missing") return UI.warning;
   return phase === "error" ? UI.danger : UI.textTertiary;
 }
 

@@ -1,5 +1,6 @@
 import { Clipboard, computed, effect, signal, untracked, type Signal } from "nsh";
 
+import { writeAtomic } from "./native-studio-files";
 import { StudioHost } from "./native-studio-host";
 import type { PlayerState } from "./player";
 import {
@@ -15,6 +16,7 @@ import {
   type StudioAction,
   type StudioComp,
   type StudioDocument,
+  type StudioDocuments,
   type StudioHistory,
   type StudioLayer,
   type StudioMarker,
@@ -25,7 +27,6 @@ import {
 
 export type LoadStatus = "idle" | "loaded" | "missing" | "error";
 export type SaveStatus = "idle" | "saving" | "saved" | "error";
-export type Mp4Status = "idle" | "rendering" | "done" | "error";
 
 export function saveBlocked(status: LoadStatus, save: SaveStatus): boolean {
   return status === "idle" || status === "error" || save === "saving";
@@ -62,8 +63,6 @@ export type StudioStore = {
   saveStatus: () => SaveStatus;
   saveError: () => string | null;
   editedWhileSaving: () => boolean;
-  mp4Status: () => Mp4Status;
-  mp4Message: () => string | null;
 };
 
 export type StudioStoreOptions = {
@@ -82,8 +81,6 @@ type Internals = {
   saveError: Signal<string | null>;
   editedWhileSaving: Signal<boolean>;
   inFlight: Promise<void> | null;
-  mp4Status: Signal<Mp4Status>;
-  mp4Message: Signal<string | null>;
 };
 
 const internals = new WeakMap<StudioStore, Internals>();
@@ -99,13 +96,6 @@ function messageOf(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-export function mp4StatusText(status: Mp4Status, message: string | null): string | null {
-  if (status === "idle" || message === null) return null;
-  if (status === "rendering") return `Rendering ${message}`;
-  if (status === "done") return `Exported ${message}`;
-  return `Export failed: ${message}`;
-}
-
 function pristine(state: StudioState): boolean {
   return !state.dirty && state.nextId === 1 && state.selectedIds.length === 0 && state.undoStack.length === 0 && state.redoStack.length === 0;
 }
@@ -113,16 +103,6 @@ function pristine(state: StudioState): boolean {
 async function readFile(path: string): Promise<string> {
   const fs = await import("fs/promises");
   return fs.readFile(path, "utf8");
-}
-
-async function writeFile(path: string, text: string): Promise<void> {
-  const fs = await import("fs/promises");
-  await fs.writeFile(path, text);
-}
-
-async function makeDirectory(path: string): Promise<void> {
-  const fs = await import("fs/promises");
-  await fs.mkdir(path, { recursive: true });
 }
 
 function project(player: PlayerState, state: StudioState): void {
@@ -149,8 +129,6 @@ export function createStudioStore(player: PlayerState, options: StudioStoreOptio
   const saveStatus = signal<SaveStatus>("idle");
   const saveError = signal<string | null>(null);
   const editedWhileSaving = signal(false);
-  const mp4Status = signal<Mp4Status>("idle");
-  const mp4Message = signal<string | null>(null);
 
   const dispatch = (action: StudioAction): void => {
     const current = untracked(state);
@@ -260,20 +238,16 @@ export function createStudioStore(player: PlayerState, options: StudioStoreOptio
     saveStatus,
     saveError,
     editedWhileSaving,
-    mp4Status,
-    mp4Message,
   };
   internals.set(store, {
     read: options.read ?? readFile,
-    write: options.write ?? writeFile,
+    write: options.write ?? writeAtomic,
     loadStatus,
     loadError,
     saveStatus,
     saveError,
     editedWhileSaving,
     inFlight: null,
-    mp4Status,
-    mp4Message,
   });
   if (options.load !== false) {
     const path = store.sidecarPath();
@@ -301,12 +275,36 @@ function samePaused(a: StudioUi, b: StudioUi): boolean {
 const UNSAVED_SIDECAR = "the sidecar could not be loaded, so it was left unchanged";
 const STILL_LOADING = "the sidecar is still loading";
 
-async function loadFrom(store: StudioStore, path: string): Promise<void> {
+export function readDocuments(store: StudioStore, text: string): Promise<{ format: number; documents: StudioDocuments }> {
+  return parseStudioSidecarText(text, (id) => untracked(store.state).comps.find((item) => item.id === id)?.fps ?? 30);
+}
+
+export function documentsText(store: StudioStore, documents: StudioDocuments): string {
+  return sidecarText(serializeStudioSidecar({ comps: untracked(store.state).comps, documents }));
+}
+
+export async function reloadSidecar(store: StudioStore): Promise<boolean> {
+  const path = store.sidecarPath();
+  if (path === null) return false;
+  await loadFrom(store, path, true);
+  return untracked(store.loadStatus) === "loaded";
+}
+
+export function allowReplacing(store: StudioStore): void {
+  const io = internals.get(store);
+  if (io === undefined || untracked(io.loadStatus) !== "error") return;
+  io.loadError.set(null);
+  io.loadStatus.set("missing");
+  io.saveError.set(null);
+  io.saveStatus.set("idle");
+}
+
+async function loadFrom(store: StudioStore, path: string, over = false): Promise<void> {
   const io = internals.get(store);
   if (io === undefined) return;
   // why: the parse yields between macrotasks, so an edit can begin while it runs; loading over one would wipe it, so it is checked before and after.
   const preempted = (): boolean => {
-    if (pristine(untracked(store.state))) return false;
+    if (over || pristine(untracked(store.state))) return false;
     io.loadError.set(`edits began before ${path} loaded, so it was not read; reopen to merge it`);
     io.loadStatus.set("error");
     return true;
@@ -314,8 +312,7 @@ async function loadFrom(store: StudioStore, path: string): Promise<void> {
   try {
     const text = await io.read(path);
     if (preempted()) return;
-    const fpsOf = (id: string): number => untracked(store.state).comps.find((item) => item.id === id)?.fps ?? 30;
-    const sidecar = await parseStudioSidecarText(text, fpsOf);
+    const sidecar = await readDocuments(store, text);
     if (preempted()) return;
     store.dispatch({ type: "LOAD_SIDECAR", documents: sidecar.documents, format: sidecar.format });
     io.loadError.set(null);
@@ -392,61 +389,6 @@ export async function copyStudioTsx(store: StudioStore): Promise<"written" | "fa
   }
 }
 
-function entryDirectory(entry: string): string {
-  const cut = Math.max(entry.lastIndexOf("/"), entry.lastIndexOf("\\"));
-  return cut < 0 ? "" : entry.slice(0, cut + 1);
-}
-
-export function exportStudioMp4(store: StudioStore, outputPath: string): Promise<void> {
-  const io = internals.get(store);
-  if (io === undefined) return Promise.reject(new Error("the store is gone"));
-  io.mp4Status.set("rendering");
-  io.mp4Message.set(outputPath);
-  const entry = store.entryPath();
-  const compId = untracked(store.state).activeCompId;
-  if (entry === null || compId === null) {
-    const message = entry === null ? "the studio has no entry path" : "the studio has no active composition";
-    io.mp4Status.set("error");
-    io.mp4Message.set(message);
-    return Promise.reject(new Error(message));
-  }
-  const sidecar = store.sidecarPath() ?? "";
-  return new Promise((resolve, reject) => {
-    void (async () => {
-      try {
-        const slash = outputPath.lastIndexOf("/");
-        if (slash > 0) await makeDirectory(outputPath.slice(0, slash));
-        const process = await import("process");
-        const child = process.spawn("supermotion", ["render", entry, "--composition", compId, "--studio", sidecar, "--renderer", "gpu", "-o", outputPath], {
-          cwd: entryDirectory(entry),
-          lines: true,
-        });
-        let stderr = "";
-        child.on("stderr", (text) => {
-          stderr += `${text}\n`;
-        });
-        child.on("exit", (result) => {
-          if (result.code === 0) {
-            io.mp4Status.set("done");
-            io.mp4Message.set(outputPath);
-            resolve();
-            return;
-          }
-          const message = stderr.trim() || result.error || `supermotion render exited with code ${String(result.code)}`;
-          io.mp4Status.set("error");
-          io.mp4Message.set(message);
-          reject(new Error(message));
-        });
-      } catch (error) {
-        const message = messageOf(error);
-        io.mp4Status.set("error");
-        io.mp4Message.set(message);
-        reject(error);
-      }
-    })();
-  });
-}
-
 const hosts = new WeakMap<StudioStore, StudioHost>();
 
 export function studioHost(store: StudioStore): StudioHost | null {
@@ -459,7 +401,6 @@ export function studioHost(store: StudioStore): StudioHost | null {
   return host;
 }
 
-export function outputSuggestions(store: StudioStore): string[] {
-  const compId = store.ui().activeCompId;
-  return store.entryPath() === null || compId === null ? [] : [`out/${compId}.mp4`];
+export function setStudioHost(store: StudioStore, host: StudioHost): void {
+  hosts.set(store, host);
 }

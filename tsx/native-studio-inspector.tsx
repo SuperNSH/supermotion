@@ -8,25 +8,14 @@ import { LabelPicker } from "./native-studio-inspector-label";
 import { MediaSections } from "./native-studio-inspector-media";
 import { MotionSections } from "./native-studio-inspector-motion";
 import { PresetsSection } from "./native-studio-inspector-presets";
-import { KIND_ICONS, LayersTab, ProjectTab } from "./native-studio-inspector-project";
 import { CommandButton, FieldSection } from "./native-studio-inspector-rows";
 import { inspectorSession, type InspectorSession } from "./native-studio-inspector-session";
 import { TextSection } from "./native-studio-inspector-text";
 import { ArrangeSection, TimingSection, TransformSection } from "./native-studio-inspector-transform";
 import { KIND_CAPTIONS } from "./native-studio-inspector-words";
-import { Button, EmptyState, Icon, IconButton, Panel, PanelHeader, ScrollArea, SearchField, SPACE, TabBar, TextField, TYPE, UI } from "./native-studio-kit";
-import type { StudioLabel, StudioTab } from "./native-studio-state";
+import { Button, EmptyState, Icon, IconButton, KIND_ICONS, ScrollArea, SearchField, SPACE, TextField, TYPE, UI } from "./native-studio-kit";
+import type { StudioLabel } from "./native-studio-state";
 import type { StudioStore } from "./native-studio-store";
-
-export { exportDisabled } from "./native-studio-inspector-project";
-
-const SIDEBAR_WIDTH = 300;
-const TABS: readonly { value: StudioTab; label: string }[] = [
-  { value: "inspector", label: "Style" },
-  { value: "animate", label: "Motion" },
-  { value: "layers", label: "Layers" },
-  { value: "project", label: "Project" },
-];
 
 function NameField(props: { session: InspectorSession }) {
   const { session } = props;
@@ -80,7 +69,7 @@ function SelectionHeader(props: { session: InspectorSession }) {
       }>
         {() => <Text style={{ ...TYPE.strong, color: UI.text, flexGrow: 1, flexShrink: 1, numberOfLines: 1 }}>{`${store.selected().length} layers selected`}</Text>}
       </If>
-      <LabelPicker label="Label color" testID="inspector-label" disabled={session.locked} value={() => (label() === "none" ? null : (label() as StudioLabel | null))} onChange={(next) => session.once("Label color", () => session.patch({ label: next }))} />
+      <LabelPicker label="Label colour" testID="inspector-label" disabled={session.locked} value={() => (label() === "none" ? null : (label() as StudioLabel | null))} onChange={(next) => session.once("Label colour", () => session.patch({ label: next }))} />
       <IconButton label={() => (visible() ? "Hide layer" : "Show layer")} testID="inspector-visible" icon={() => (visible() ? "eye" : "eyeOff")} size="sm" onPress={() => toggle("TOGGLE_VISIBLE", "visible", !visible(), "Show or hide")} />
       <IconButton label={() => (locked() ? "Unlock layer" : "Lock layer")} testID="inspector-lock" icon={() => (locked() ? "lock" : "unlock")} size="sm" selected={locked} onPress={() => toggle("TOGGLE_LOCK", "locked", !locked(), "Lock or unlock")} />
       <IconButton label="Duplicate layer" icon="duplicate" size="sm" disabled={session.locked} onPress={() => session.act({ type: "DUPLICATE_SELECTED" })} />
@@ -161,9 +150,9 @@ function PropertySearch(props: { session: InspectorSession }) {
   );
 }
 
-function StyleTab(props: { session: InspectorSession }) {
-  const { session } = props;
-  const { store } = session;
+export function StyleTab(props: { store: StudioStore }) {
+  const { store } = props;
+  const session = inspectorSession(store);
   const any = computed(() => store.selected().length > 0);
   return (
     <>
@@ -178,9 +167,9 @@ function StyleTab(props: { session: InspectorSession }) {
   );
 }
 
-function MotionTab(props: { session: InspectorSession }) {
-  const { session } = props;
-  const { store } = session;
+export function MotionTab(props: { store: StudioStore }) {
+  const { store } = props;
+  const session = inspectorSession(store);
   const moving = computed(() => store.selected().length > 0);
   return (
     <If when={moving()} else={<EmptyState icon="keyframe" title="Select a layer to animate it" message="In and out transitions, loops, text animation and keyframes are edited here." />}>
@@ -195,24 +184,5 @@ function MotionTab(props: { session: InspectorSession }) {
         </>
       )}
     </If>
-  );
-}
-
-export function StudioSidebar(props: { store: StudioStore; width?: number }) {
-  const { store } = props;
-  const session = inspectorSession(store);
-  const copyStatus = signal("");
-  const on = (tab: StudioTab) => computed(() => store.activeTab() === tab);
-  const [style, motion, layers, project] = [on("inspector"), on("animate"), on("layers"), on("project")];
-  return (
-    <Panel label="Inspector" style={{ width: props.width ?? SIDEBAR_WIDTH, borderLeftWidth: 1, borderLeftColor: UI.line }}>
-      <PanelHeader>
-        <TabBar label="Inspector tabs" tabs={TABS} value={store.activeTab} onChange={(tab) => store.dispatch({ type: "SET_TAB", tab })} />
-      </PanelHeader>
-      <If when={style()}>{() => <StyleTab session={session} />}</If>
-      <If when={motion()}>{() => <MotionTab session={session} />}</If>
-      <If when={layers()}>{() => <LayersTab store={store} />}</If>
-      <If when={project()}>{() => <ProjectTab store={store} copyStatus={copyStatus} />}</If>
-    </Panel>
   );
 }

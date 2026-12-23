@@ -1,4 +1,4 @@
-import { effect, mount, signal, Text, untracked, View } from "nsh";
+import { mount, signal, Text, View } from "nsh";
 import { Button } from "nsh/base";
 import { AbsoluteFill, Composition, useCurrentFrame } from "../../../../tsx/index.tsx";
 
@@ -20,7 +20,6 @@ const ORIGINAL = JSON.stringify({
 });
 const landed = signal<string[]>([]);
 const held = signal(0);
-const renders = signal(0);
 let release: (() => void) | null = null;
 
 (globalThis as { __superMotionStudioPaths?: unknown }).__superMotionStudioPaths = { entry: "/tmp/nsp-saving/scene.tsx", sidecar: SIDE };
@@ -48,9 +47,6 @@ function Harness() {
         };
       }),
   });
-  effect(() => {
-    if (store.mp4Status() === "rendering") renders.set(untracked(renders) + 1);
-  });
   const idsOf = (body: string): string => {
     const last = landed()[landed().length - 1];
     const main = last === undefined ? undefined : (JSON.parse(last).compositions as Record<string, { layers: { id: string }[] }>).main;
@@ -74,8 +70,6 @@ function Harness() {
         {readout("saving-written", () => idsOf())}
         {readout("saving-status", () => store.saveStatus())}
         {readout("saving-dirty", () => String(store.dirty()))}
-        {readout("saving-mp4", () => store.mp4Status())}
-        {readout("saving-renders", () => String(renders()))}
         {readout("saving-layers", () => store.layers().map((layer) => layer.id).join(","))}
       </View>
     </View>

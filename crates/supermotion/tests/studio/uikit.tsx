@@ -2,6 +2,7 @@ import { mount, Text, View, signal, type JSX } from "nsh";
 
 import {
   AngleField,
+  applicationMenu,
   Button,
   ColorField,
   CommandContextMenu,
@@ -95,6 +96,13 @@ const BLENDS = ["Normal", "Multiply", "Screen", "Overlay", "Darken", "Lighten", 
 }));
 const FONTS = ["Inter", "Helvetica Neue", "Georgia", "Menlo", "Avenir Next"].map((name) => ({ value: name, label: name, labelStyle: { fontFamily: name } }));
 const SWATCHES = ["#ffffff", "#0f172a", "#3b82f6", "#ff5f6d", "#ffc371", "#34d39980"];
+
+const TEXT_KEYS = [["all", "mod+a"], ["cut", "mod+x"], ["copy", "mod+c"], ["paste", "mod+v"], ["other", "mod+b"]].map(([id, shortcut]): StudioCommand => ({ id, title: id, shortcut, run: () => {} }));
+
+function menuRoles(): string {
+  const [edit] = applicationMenu(TEXT_KEYS, [{ title: "Edit", items: TEXT_KEYS.map(({ id }) => id) }]);
+  return ("submenu" in edit ? (edit.submenu ?? []) : []).map((item) => (item && "label" in item ? (item.role ?? item.shortcut ?? "") : "")).join(" ");
+}
 
 const commands: readonly StudioCommand[] = [
   { id: "save", title: "Save", icon: "save", shortcut: "mod+s", section: "File", run: () => note("save") },
@@ -263,6 +271,7 @@ function Gallery() {
         <Switch testID="lock" label="Lock the controls" value={locked} onChange={(on) => locked.set(on)} />
         <Button testID="unrelated" size="sm" tone="ghost" label={() => `Tick ${unrelated()}`} onPress={() => unrelated.set(unrelated() + 1)} />
         <Button testID="count-reads" size="sm" tone="ghost" label="Count reads" onPress={() => readings.set(JSON.stringify(reads))} />
+        <Text testID="menu-roles" style={{ ...TYPE.micro, color: UI.textTertiary, width: 60, numberOfLines: 1 }}>{menuRoles()}</Text>
         <Text testID="reads" style={{ ...TYPE.micro, color: UI.textTertiary, width: 60, numberOfLines: 1 }}>{readings()}</Text>
         <Text testID="log" style={{ ...TYPE.micro, color: UI.textTertiary, flexGrow: 1, flexShrink: 1, flexBasis: 0, numberOfLines: 1 }}>{events().join(" ")}</Text>
       </Panel>

@@ -15,6 +15,7 @@ import {
   parentMatrix,
   placedMatrix,
   samplePlaced,
+  transitionSpan,
   type Affine,
   type LayerBounds,
   type PlacedLayer,
@@ -110,6 +111,19 @@ export function turned(degrees: number): number {
 export function placedAt(layer: StudioLayer, frame: number, comp: Box): PlacedLayer | null {
   // why: evalLayerAtFrame answers null on a transition's first frame (opacity 0), which would drop the layer's outline and hit area there.
   return evalLayerAtFrame(layer, frame, comp) ?? evalLayerAtFrame(layer, frame + FADE_EPSILON, comp);
+}
+
+const STILL_KINDS = new Set<StudioLayer["kind"]>(["text", "shape", "badge", "image"]);
+
+export function momentOf(layer: StudioLayer, local: number, preroll: number): number {
+  if (local < 0) return layer.kind === "video" && local >= -preroll ? local : Number.NEGATIVE_INFINITY;
+  if (local >= layer.duration) return Number.POSITIVE_INFINITY;
+  const moving = !STILL_KINDS.has(layer.kind) || layer.textAnimation !== null || Object.keys(layer.keyframes).length > 0 || Object.keys(layer.colorKeyframes).length > 0;
+  if (moving) return local;
+  const enters = layer.transitionIn === null ? null : transitionSpan(layer.transitionIn, layer.duration, false);
+  const settled = enters === null ? 0 : enters.start + enters.length;
+  const leaves = layer.transitionOut === null ? layer.duration : transitionSpan(layer.transitionOut, layer.duration, true).start;
+  return local < settled || local >= leaves ? local : settled;
 }
 
 function stagedAt(layer: StudioLayer, frame: number, comp: Box): { placed: PlacedLayer; seen: boolean } | null {

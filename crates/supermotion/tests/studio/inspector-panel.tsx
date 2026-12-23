@@ -5,7 +5,8 @@ import { AbsoluteFill, Composition, Schema, Sequence } from "../../../../tsx/ind
 import "../../../../tsx/preview.ts";
 import { setPreviewView } from "../../../../tsx/host";
 import type { HostMediaFile } from "../../../../tsx/native-studio-host";
-import { StudioSidebar } from "../../../../tsx/native-studio-inspector";
+import { appOf } from "../../../../tsx/native-studio-app";
+import { RightPanel } from "../../../../tsx/native-studio-side-panels";
 import { setInspectorHost } from "../../../../tsx/native-studio-inspector-files";
 import { inspectorSession } from "../../../../tsx/native-studio-inspector-session";
 import { openStyles } from "../../../../tsx/native-studio-inspector-presets";
@@ -136,7 +137,7 @@ setPreviewView(() => {
         </Button>
         <Text testID="report" style={{ color: UI.textTertiary, fontSize: 9, numberOfLines: 2 }}>{report()}</Text>
       </View>
-      <StudioSidebar store={store} />
+      <RightPanel app={appOf(store)} style={{ width: 304, borderLeftWidth: 1, borderLeftColor: UI.line }} />
       <ToastHost />
     </View>
   );

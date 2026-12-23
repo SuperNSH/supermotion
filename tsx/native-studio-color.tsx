@@ -1,12 +1,12 @@
-import { Text, View, signal, type GestureResponderEvent, type ViewRef } from "nsh";
-import { ColorArea, ColorEyeDropper, ColorField as ColorInput, ColorPicker, ColorSlider, ColorSwatch, Popover } from "nsh/base";
+import { Text, View, cleanup, effect, keymap, signal, windowSize, type GestureResponderEvent, type ViewRef, type ViewStyle } from "nsh";
+import { ColorArea, ColorEyeDropper, ColorField as ColorInput, ColorPicker, ColorSlider, ColorSwatch, Dialog } from "nsh/base";
 import type { ColorChannel, ColorSpace } from "nsh/base";
 
 import { parseColor, type Rgba } from "./color-parse";
 import { IconButton, Segmented, hint } from "./native-studio-buttons";
 import { NumberField } from "./native-studio-fields";
 import { Icon } from "./native-studio-icons";
-import { arrowKeys, focusKeys } from "./native-studio-keys";
+import { arrowKeys, focusKeys, typingIn } from "./native-studio-keys";
 import { clampNumber, roundTo, type Gesture } from "./native-studio-number";
 import { CONTROL_HEIGHT, DISABLED_OPACITY, FIGURES, RADIUS, SPACE, TYPE, UI, focusRing, live, popupSurface, type ControlSize, type Live } from "./native-studio-theme";
 
@@ -104,8 +104,9 @@ const ALPHA: Channel = { space: "rgb", channel: "alpha", caption: "A", name: "Al
 const notation = signal<Notation>("hex");
 
 function ChannelInput(props: { channel?: Channel; caption: string; name: string; grow: number }) {
+  const focus = typingIn();
   return (
-    <View style={{ flexGrow: props.grow, flexShrink: 1, flexBasis: 0, minWidth: 0, gap: 2, alignItems: "stretch" }}>
+    <View onFocusIn={focus.onFocus} onFocusOut={focus.onBlur} style={{ flexGrow: props.grow, flexShrink: 1, flexBasis: 0, minWidth: 0, gap: 2, alignItems: "stretch" }}>
       <ColorInput
         channel={props.channel?.channel}
         colorSpace={props.channel?.space}
@@ -193,6 +194,19 @@ export function ColorPanel(props: ColorPanelProps) {
   );
 }
 
+const POPUP_GAP = 6;
+const POPUP_EDGE = 8;
+const POPUP_ROOM = 380;
+
+// why: on macOS NSH opens a Popover in a window of its own, whose text fields get no typing while the app's shortcuts do, so this popup is a Dialog.
+export function besideTrigger(trigger: { x: number; y: number; width: number; height: number }, room: { width: number; height: number }): ViewStyle {
+  const left = clampNumber(trigger.x + trigger.width - PICKER_WIDTH, POPUP_EDGE, Math.max(POPUP_EDGE, room.width - PICKER_WIDTH - POPUP_EDGE));
+  const above = trigger.y;
+  const below = room.height - trigger.y - trigger.height;
+  if (below >= POPUP_ROOM || below >= above) return { marginLeft: left, marginTop: trigger.y + trigger.height + POPUP_GAP };
+  return { marginLeft: left, marginTop: "auto", marginBottom: room.height - trigger.y + POPUP_GAP };
+}
+
 export type ColorFieldProps = ColorPanelProps & {
   label: string;
   compact?: boolean;
@@ -205,55 +219,74 @@ export function ColorField(props: ColorFieldProps) {
   const off = () => live(props.disabled ?? false);
   const color = () => live<string | null>(props.value);
   const box = CONTROL_HEIGHT[props.size ?? "md"];
+  const name = () => (/colou?r$/i.test(props.label) ? props.label : `${props.label} colour`);
+  const place = signal<ViewStyle | null>(null);
+  let trigger: ViewRef | null = null;
   let changed = false;
+  const show = async (): Promise<void> => {
+    const at = await trigger?.measure();
+    if (at != null && !off()) place.set(besideTrigger({ ...at.pagePosition, ...at.bounds.size }, windowSize()));
+  };
+  const hide = (): void => {
+    const last = color();
+    if (changed && last !== null) remember(last);
+    changed = false;
+    place.set(null);
+  };
+  effect(() => {
+    if (place() !== null) cleanup(keymap.bind("escape", hide, { when: "always", overFocused: true }));
+  });
   return (
-    <Popover
-      placement="bottom"
-      align="end"
-      offset={6}
-      margin={8}
-      popupStyle={popupSurface()}
-      onOpenChange={(e) => {
-        const last = color();
-        if (!e.open && changed && last !== null) remember(last);
-        changed = false;
-      }}
-      style={{ flexGrow: props.compact ? 0 : 1, flexShrink: props.compact ? 0 : 1, minWidth: 0 }}
-      trigger={
-        <View
-          testID={props.testID}
-          role="button"
-          accessibilityLabel={/colou?r$/i.test(props.label) ? props.label : `${props.label} colour`}
-          accessibilityValue={{ text: color() ?? "Mixed" }}
-          disabled={off()}
-          style={{ height: box, width: props.compact ? box : undefined, flexDirection: "row", alignItems: "center", gap: SPACE.md, padding: 3, paddingRight: props.compact ? 3 : SPACE.md, borderRadius: RADIUS.control, borderWidth: 1, borderColor: UI.fieldLine, backgroundColor: UI.field, opacity: off() ? DISABLED_OPACITY : 1 }}
-          hoverStyle={off() ? null : { borderColor: UI.lineStrong }}
-          focusVisibleStyle={focusRing()}
-        >
-          <View style={{ width: box - 8, height: box - 8, borderRadius: RADIUS.sm, overflow: "hidden", backgroundColor: UI.checkerLight, boxShadow: `0 0 0 1px ${UI.fieldLine}`, pointerEvents: "none" }} importantForAccessibility="no-hide-descendants">
-            <ColorSwatch color={color() ?? "transparent"} checkerboardColor={UI.checkerDark} checkerboardSize={CHECKER} style={{ width: box - 8, height: box - 8 }} />
-          </View>
-          {props.compact ? null : (
-            <>
-              <Text style={{ ...TYPE.small, ...FIGURES, flexGrow: 1, flexShrink: 1, color: UI.text, numberOfLines: 1 }}>{color() === null ? "Mixed" : colorText(color() ?? "")}</Text>
-              <Text style={{ ...TYPE.small, ...FIGURES, color: UI.textTertiary }}>{alphaText(color() ?? "")}</Text>
-            </>
-          )}
+    <>
+      <View
+        ref={(view) => void (trigger = view)}
+        testID={props.testID}
+        onPress={show}
+        role="button"
+        accessibilityState={{ expanded: place() !== null }}
+        accessibilityLabel={name()}
+        accessibilityValue={{ text: color() ?? "Mixed" }}
+        disabled={off()}
+        style={{ height: box, width: props.compact ? box : undefined, flexGrow: props.compact ? 0 : 1, flexShrink: props.compact ? 0 : 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: SPACE.md, padding: 3, paddingRight: props.compact ? 3 : SPACE.md, borderRadius: RADIUS.control, borderWidth: 1, borderColor: UI.fieldLine, backgroundColor: UI.field, opacity: off() ? DISABLED_OPACITY : 1 }}
+        hoverStyle={off() ? null : { borderColor: UI.lineStrong }}
+        focusVisibleStyle={focusRing()}
+      >
+        <View style={{ width: box - 8, height: box - 8, borderRadius: RADIUS.sm, overflow: "hidden", backgroundColor: UI.checkerLight, boxShadow: `0 0 0 1px ${UI.fieldLine}`, pointerEvents: "none" }} importantForAccessibility="no-hide-descendants">
+          <ColorSwatch color={color() ?? "transparent"} checkerboardColor={UI.checkerDark} checkerboardSize={CHECKER} style={{ width: box - 8, height: box - 8 }} />
         </View>
-      }
-    >
-      <ColorPanel
-        value={props.value}
-        swatches={props.swatches}
-        alpha={props.alpha}
-        onBegin={props.onBegin}
-        onEnd={props.onEnd}
-        onChange={(next) => {
-          changed = true;
-          props.onChange(next);
+        {props.compact ? null : (
+          <>
+            <Text style={{ ...TYPE.small, ...FIGURES, flexGrow: 1, flexShrink: 1, color: UI.text, numberOfLines: 1 }}>{color() === null ? "Mixed" : colorText(color() ?? "")}</Text>
+            <Text style={{ ...TYPE.small, ...FIGURES, color: UI.textTertiary }}>{alphaText(color() ?? "")}</Text>
+          </>
+        )}
+      </View>
+      <Dialog
+        testID="color-popup"
+        open={place() !== null}
+        animation="none"
+        closeOnEscape={false}
+        accessibilityLabel={name()}
+        onOpenChange={(e) => {
+          if (!e.open) hide();
         }}
-      />
-    </Popover>
+        backdropStyle={{ backgroundColor: "transparent" }}
+        backdropTestID="color-popup-backdrop"
+        style={{ ...popupSurface(), ...place(), alignSelf: "flex-start", width: PICKER_WIDTH }}
+      >
+        <ColorPanel
+          value={props.value}
+          swatches={props.swatches}
+          alpha={props.alpha}
+          onBegin={props.onBegin}
+          onEnd={props.onEnd}
+          onChange={(next) => {
+            changed = true;
+            props.onChange(next);
+          }}
+        />
+      </Dialog>
+    </>
   );
 }
 

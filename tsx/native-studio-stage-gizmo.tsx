@@ -7,7 +7,7 @@ import type { StageGestures } from "./native-studio-stage-gestures";
 import { featherDot, gripTarget, handlesOf, radiusDots, shownPath, wholePicture, type GripTarget } from "./native-studio-stage-marks";
 import type { SnapLabel, SnapLine } from "./native-studio-stage-snap";
 import { placementOf, selectedOnStage, stageSettings } from "./native-studio-stage-view";
-import { applyAffine, layerById, lockedIn, type LayerBounds } from "./native-studio-state";
+import { applyAffine, DEFAULT_MASK, layerById, lockedIn, type LayerBounds } from "./native-studio-state";
 
 const HANDLE_SIZE = 8;
 const ROTATE_SIZE = 10;
@@ -156,12 +156,12 @@ export function SelectionMarks(props: { store: StudioStore; gestures: StageGestu
     return kind !== "move" && kind !== "crop" && kind !== "maskMove" && kind !== "marquee";
   };
   const alone = computed(() => (items().length === 1 && !lockedIn(store.layers(), items()[0].layer) && settings.mode() === null ? items()[0] : null));
+  const picture = computed(() => (items().length === 1 ? wholePicture(store, items()[0]) : null));
   const masked = computed(() => {
     const mode = settings.mode();
     const [item] = items();
-    return mode === null || item === undefined || item.layer.id !== mode.id || item.layer.mask === null ? null : { item, mask: item.layer.mask, feather: mode.kind === "mask" ? featherDot(item, screen.scale()) : null };
+    return mode === null || item === undefined || item.layer.id !== mode.id || picture() !== null ? null : { item, mask: item.layer.mask ?? DEFAULT_MASK, feather: mode.kind === "mask" ? featherDot(item, screen.scale()) : null };
   });
-  const picture = computed(() => (items().length === 1 ? wholePicture(store, items()[0]) : null));
   return (
     <View testID="stage-marks" style={{ position: "absolute", left: 0, top: 0, right: 0, bottom: 0, ...NONE }}>
       <MotionPathMarks store={store} screen={screen} />

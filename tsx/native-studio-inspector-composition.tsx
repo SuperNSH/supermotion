@@ -4,11 +4,9 @@ import type { CompositionEntry } from "./host";
 import { reasonOf } from "./native-studio-inspector-files";
 import { FieldSection } from "./native-studio-inspector-rows";
 import type { InspectorSession } from "./native-studio-inspector-session";
-import { framesOf } from "./native-studio-inspector-transform";
-import { LABEL_INK, LabelPicker } from "./native-studio-inspector-label";
 import { Button, ColorField, EmptyState, FIGURES, IconButton, NumberField, PropertyGrid, PropertyRow, RADIUS, Select, SPACE, Switch, TextField, toast, TYPE, UI, type RowExtras } from "./native-studio-kit";
 import { documentProps, emptyValue, propFields, propsProblem, type PropNotes, type PropShape } from "./native-studio-props";
-import { sameData, type StudioMarker } from "./native-studio-state";
+import { sameData } from "./native-studio-state";
 import { timecode } from "./playback";
 
 const SIZES = [
@@ -19,8 +17,6 @@ const SIZES = [
   { value: "1080x1080", label: "Square 1:1 · 1080 × 1080" },
   { value: "2560x1080", label: "Wide 21:9 · 2560 × 1080" },
 ] as const;
-const MARKER_ROW = 30;
-const MARKERS_SHOWN = 6;
 const ITEM_INDENT = 10;
 const DEFAULT_BACKGROUND = "#000000";
 
@@ -207,59 +203,6 @@ function CompositionFacts(props: { session: InspectorSession }) {
   );
 }
 
-function MarkerRow(props: { session: InspectorSession; marker: () => StudioMarker }) {
-  const { session, marker } = props;
-  const { store } = session;
-  const fps = () => store.comp()?.fps ?? 30;
-  const empty = signal(false);
-  const typing = session.step("Marker name", "typing");
-  const moving = session.step("Move marker");
-  return (
-    <View style={{ height: MARKER_ROW, flexDirection: "row", alignItems: "center", gap: SPACE.xs, paddingHorizontal: SPACE.xs }}>
-      <IconButton label={() => `Go to ${marker().label}`} icon="marker" size="sm" color={() => LABEL_INK[marker().color ?? "none"]} onPress={() => store.dispatch({ type: "SEEK", frame: marker().frame })} />
-      <NumberField label={`Time of ${marker().label}`} size="sm" width={66} decimals={0} min={0} value={() => marker().frame} format={(frame) => timecode(frame, fps())} parse={(text) => framesOf(text, fps())} onBegin={moving.onBegin} onEnd={moving.onEnd} onChange={(frame) => moving.run(() => store.dispatch({ type: "UPDATE_MARKER", frame: marker().frame, patch: { frame } }))} />
-      <TextField
-        label="Marker name"
-        size="sm"
-        value={() => (empty() ? "" : marker().label)}
-        onBegin={typing.onBegin}
-        onEnd={() => {
-          empty.set(false);
-          typing.onEnd?.();
-        }}
-        onChange={(label) => {
-          empty.set(label === "");
-          if (label !== "") typing.run(() => store.dispatch({ type: "UPDATE_MARKER", frame: marker().frame, patch: { label } }));
-        }}
-      />
-      <LabelPicker label={`Color of ${marker().label}`} value={() => marker().color ?? null} onChange={(color) => session.act({ type: "UPDATE_MARKER", frame: marker().frame, patch: { color } })} />
-      <IconButton label={() => `Delete ${marker().label}`} icon="trash" size="sm" onPress={() => session.act({ type: "DELETE_MARKER", frame: marker().frame })} />
-    </View>
-  );
-}
-
-function Markers(props: { session: InspectorSession }) {
-  const { session } = props;
-  const { store } = session;
-  const here = computed(() => store.markers().some((marker) => marker.frame === store.frame()));
-  return (
-    <View style={{ gap: SPACE.sm, paddingRight: SPACE.sm }}>
-      <If when={store.markers().length > 0}>
-        {() => (
-          <View testID="inspector-markers" style={{ height: Math.min(MARKERS_SHOWN, store.markers().length) * MARKER_ROW + 2, borderRadius: RADIUS.control, borderWidth: 1, borderColor: UI.line, overflow: "hidden" }}>
-            <List each={store.markers()} keyExtractor={(_, index) => String(index)} estimatedItemSize={MARKER_ROW} style={{ flex: 1 }}>
-              {(marker) => <MarkerRow session={session} marker={marker} />}
-            </List>
-          </View>
-        )}
-      </If>
-      <View style={{ flexDirection: "row" }}>
-        <Button label="Add marker at the playhead" icon="marker" size="sm" disabled={here} onPress={() => session.act({ type: "ADD_MARKER", frame: untracked(store.frame) })} />
-      </View>
-    </View>
-  );
-}
-
 export function CompositionView(props: { session: InspectorSession }) {
   const { session } = props;
   const { player } = session.store;
@@ -282,7 +225,6 @@ export function CompositionView(props: { session: InspectorSession }) {
             when={propsOf}
             before={() => <Each of={entries()}>{(entry) => <PropsForm session={session} entry={entry()} />}</Each>}
           />
-          <FieldSection session={session} id="markers" title="Markers" rows={[]} words="marker chapter" before={() => <Markers session={session} />} />
         </>
       )}
     </If>

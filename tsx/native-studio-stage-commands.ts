@@ -3,8 +3,9 @@ import { Menu, type MenuItem } from "nsh/desktop";
 
 import type { IconName } from "./native-studio-icons";
 import type { StudioCommand } from "./native-studio-commands";
+import { ALIGN_COMMANDS, DISTRIBUTE_COMMANDS, FLIP_COMMANDS, MATCH_COMMANDS } from "./native-studio-inspector-commands";
 import type { StudioStore } from "./native-studio-store";
-import { NUDGE, NUDGE_BIG, type StudioAction, type StudioAlignEdge, type StudioTool } from "./native-studio-state";
+import { NUDGE, NUDGE_BIG, type StudioAction, type StudioTool } from "./native-studio-state";
 import { beginTextEdit, editSelectedText } from "./native-studio-stage-session";
 import { moveMany, transformStart } from "./native-studio-stage-transform";
 import {
@@ -65,7 +66,6 @@ export type StageCommand = {
 const LINE: MenuItem = { type: "separator" };
 
 const picked = (store: StudioStore): boolean => store.selection().length > 0;
-const several = (store: StudioStore): boolean => movableOnStage(store).length > 1;
 const free = (store: StudioStore): boolean => movableOnStage(store).length > 0;
 
 function single(store: StudioStore, action: StudioAction): void {
@@ -105,11 +105,7 @@ function tool(name: StudioTool, title: string, icon: IconName, shortcut: string)
   return { id: `stage.tool.${name}`, title, section: "Tools", icon, shortcut, run: act({ type: "SELECT_TOOL", tool: name }), checked: (store) => store.tool() === name };
 }
 
-function align(edge: StudioAlignEdge, title: string): StageCommand {
-  return { id: `stage.align.${edge}`, title, section: "Arrange", run: act({ type: "ALIGN_SELECTED", edge }), enabled: free };
-}
-
-function reorder(dir: "up" | "down" | "front" | "back", title: string, icon: IconName | undefined, shortcut: string): StageCommand {
+function reorder(dir: "up" | "down" | "front" | "back", title: string, icon: IconName, shortcut: string): StageCommand {
   return { id: `stage.order.${dir}`, title, section: "Arrange", icon, shortcut, run: (store) => single(store, { type: "REORDER_LAYER", id: store.selection()[0], dir }), enabled: (store) => store.selection().length === 1 };
 }
 
@@ -127,7 +123,7 @@ const NUDGES: readonly StageCommand[] = [
       shortcut: `${held}${key}`,
       repeat: true,
       run: (store) => nudge(store, Number(x) * by, Number(y) * by),
-      enabled: free,
+      enabled: (store) => stageSettings(store).lastPressed() === "stage" && free(store),
     }),
   ),
 );
@@ -149,21 +145,14 @@ export const stageCommandList: readonly StageCommand[] = [
   { id: "stage.crop", title: "Crop", section: "Edit", shortcut: "shift+c", run: toggleCropMode, enabled: canCrop, checked: (store) => stageSettings(store).mode()?.kind === "crop" },
   { id: "stage.mask", title: "Edit mask", section: "Edit", icon: "mask", shortcut: "shift+m", run: toggleMaskMode, enabled: canMask, checked: (store) => stageSettings(store).mode()?.kind === "mask" },
   { id: "stage.removeMask", title: "Remove mask", section: "Edit", run: removeMask, enabled: (store) => canMask(store) && store.selected()[0]?.mask !== null },
-  { id: "stage.flipHorizontal", title: "Flip horizontal", section: "Arrange", shortcut: "shift+h", run: act({ type: "FLIP", axis: "horizontal" }), enabled: free },
-  { id: "stage.flipVertical", title: "Flip vertical", section: "Arrange", shortcut: "shift+v", run: act({ type: "FLIP", axis: "vertical" }), enabled: free },
-  align("left", "Align left"),
-  align("centerH", "Align centres across"),
-  align("right", "Align right"),
-  align("top", "Align top"),
-  align("centerV", "Align centres down"),
-  align("bottom", "Align bottom"),
-  { id: "stage.distributeHorizontal", title: "Distribute across", section: "Arrange", run: act({ type: "DISTRIBUTE_SELECTED", axis: "horizontal" }), enabled: (store) => movableOnStage(store).length > 2 },
-  { id: "stage.distributeVertical", title: "Distribute down", section: "Arrange", run: act({ type: "DISTRIBUTE_SELECTED", axis: "vertical" }), enabled: (store) => movableOnStage(store).length > 2 },
-  { id: "stage.matchSize", title: "Match size", section: "Arrange", run: act({ type: "MATCH_SIZE", dimension: "both" }), enabled: several },
-  reorder("front", "Bring to front", undefined, "mod+shift+]"),
+  ...ALIGN_COMMANDS,
+  ...DISTRIBUTE_COMMANDS,
+  ...MATCH_COMMANDS,
+  ...FLIP_COMMANDS,
+  reorder("front", "Bring to front", "bringToFront", "mod+shift+]"),
   reorder("up", "Bring forward", "bringForward", "]"),
   reorder("down", "Send backward", "sendBackward", "["),
-  reorder("back", "Send to back", undefined, "mod+shift+["),
+  reorder("back", "Send to back", "sendToBack", "mod+shift+["),
   ...NUDGES,
   { id: "stage.zoomIn", title: "Zoom in on the stage", section: "View", icon: "zoomIn", shortcut: "mod+=", repeat: true, run: zoomIn },
   { id: "stage.zoomOut", title: "Zoom out of the stage", section: "View", icon: "zoomOut", shortcut: "mod+-", repeat: true, run: zoomOut },
@@ -175,12 +164,12 @@ export const stageCommandList: readonly StageCommand[] = [
   { id: "stage.zoomSelection", title: "Zoom to the selection", section: "View", shortcut: "shift+f", run: zoomSelection, enabled: picked },
   { id: "stage.fullscreen", title: "Full-screen preview", section: "View", shortcut: "mod+shift+f", run: toggleFullscreen, checked: (store) => stageSettings(store).fullscreen() },
   { id: "stage.snapping", title: "Snap on the stage", section: "View", icon: "snap", shortcut: "shift+n", run: toggleSnapping, checked: (store) => stageSettings(store).snapping() },
-  { id: "stage.rulers", title: "Rulers", section: "View", shortcut: "mod+r", run: toggleRulers, checked: (store) => stageSettings(store).rulers() },
+  { id: "stage.rulers", title: "Rulers", section: "View", shortcut: "shift+r", run: toggleRulers, checked: (store) => stageSettings(store).rulers() },
   { id: "stage.guides", title: "Guides", section: "View", shortcut: "mod+;", run: toggleGuides, checked: (store) => stageSettings(store).guidesShown() },
   { id: "stage.lockGuides", title: "Lock guides", section: "View", icon: "lock", shortcut: "mod+alt+;", run: toggleGuidesLocked, checked: (store) => stageSettings(store).guidesLocked() },
   { id: "stage.clearGuides", title: "Delete all guides", section: "View", danger: true, run: clearGuides, enabled: (store) => !stageSettings(store).guidesLocked() && guidesOf(store).x.length + guidesOf(store).y.length > 0 },
-  { id: "stage.grid", title: "Grid", section: "View", shortcut: "g", run: act({ type: "TOGGLE_GRID" }), checked: (store) => store.ui().grid },
-  { id: "stage.safe", title: "Safe areas", section: "View", shortcut: "s", run: act({ type: "TOGGLE_SAFE" }), checked: (store) => store.ui().safeAreas },
+  { id: "stage.grid", title: "Grid", section: "View", icon: "grid", shortcut: "g", run: act({ type: "TOGGLE_GRID" }), checked: (store) => store.ui().grid },
+  { id: "stage.safe", title: "Safe areas", section: "View", icon: "safeArea", shortcut: "s", run: act({ type: "TOGGLE_SAFE" }), checked: (store) => store.ui().safeAreas },
   { id: "stage.checkerboard", title: "Checkerboard behind transparency", section: "View", run: toggleCheckerboard, checked: (store) => stageSettings(store).checkerboard() },
   { id: "stage.motionPath", title: "Motion paths", section: "View", run: toggleMotionPath, checked: (store) => stageSettings(store).motionPath() },
   { id: "stage.exact", title: "Show the exact picture when paused", section: "View", run: toggleExact, checked: (store) => stageSettings(store).exact() === "auto" },
@@ -252,7 +241,7 @@ export function layerMenu(store: StudioStore, under: readonly string[]): MenuIte
     LINE,
     ...layersUnder(store, under),
     { label: "Order", submenu: ["front", "up", "down", "back"].map((dir) => item(store, `stage.order.${dir}`)) },
-    { label: "Align", submenu: [...["left", "centerH", "right"].map((edge) => item(store, `stage.align.${edge}`)), LINE, ...["top", "centerV", "bottom"].map((edge) => item(store, `stage.align.${edge}`)), LINE, item(store, "stage.distributeHorizontal"), item(store, "stage.distributeVertical"), item(store, "stage.matchSize")] },
+    { label: "Align", submenu: [...["left", "centerH", "right"].map((edge) => item(store, `stage.align.${edge}`)), LINE, ...["top", "centerV", "bottom"].map((edge) => item(store, `stage.align.${edge}`)), LINE, item(store, "stage.distribute.horizontal"), item(store, "stage.distribute.vertical"), item(store, "stage.matchWidth"), item(store, "stage.matchHeight")] },
     { label: "Flip", submenu: [item(store, "stage.flipHorizontal"), item(store, "stage.flipVertical")] },
     LINE,
     plain(store, "Group", act({ type: "GROUP_SELECTED" }), { shortcut: "mod+g" }),

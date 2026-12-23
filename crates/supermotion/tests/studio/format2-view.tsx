@@ -6,7 +6,7 @@ import { previewState } from "../../../../tsx/preview.ts";
 import { setPreviewView } from "../../../../tsx/host";
 import { NativeStudio } from "../../../../tsx/native-studio";
 import { createStudioStore, type StudioStore } from "../../../../tsx/native-studio-store";
-import { StudioButton } from "../../../../tsx/native-studio-ui";
+import { StudioButton } from "./button";
 import groups from "../fixtures/studio/format2-groups.studio.json";
 import layers from "../fixtures/studio/format2-layers.studio.json";
 import media from "../fixtures/studio/format2-media.studio.json";

@@ -60,10 +60,10 @@ test("a move snaps to other clips with a visible line, Shift moves freely, and t
   await drag(app, "id:clip-lost", { frames: -17, keys: "shift" });
   expect(clips(app).lost).toBe("423+120");
   await app.press("label:Undo");
-  await app.press("label:Snapping");
+  await app.press("label:Snap on the timeline");
   await drag(app, "id:clip-lost", { frames: -17 });
   expect(clips(app).lost).toBe("423+120");
-  await app.press("label:Snapping");
+  await app.press("label:Snap on the timeline");
 });
 
 test("Escape during a drag restores every clip and leaves no undo step", async () => {

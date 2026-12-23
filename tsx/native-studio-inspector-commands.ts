@@ -4,7 +4,7 @@ import { inspectorSession } from "./native-studio-inspector-session";
 import { isVisual, lockedIn, type StudioAlignEdge, type StudioAxis, type StudioLayer } from "./native-studio-state";
 import type { StudioStore } from "./native-studio-store";
 
-export type InspectorCommand = { id: string; title: string; icon: IconName; run: (store: StudioStore) => void; enabled: (store: StudioStore) => boolean };
+export type InspectorCommand = { id: string; title: string; section: string; icon: IconName; shortcut?: string; run: (store: StudioStore) => void; enabled: (store: StudioStore) => boolean };
 
 function movable(store: StudioStore): StudioLayer[] {
   return store.selected().filter((layer) => isVisual(layer.kind) && !lockedIn(layer.parent === null ? [] : store.layers(), layer));
@@ -15,8 +15,9 @@ const several = (store: StudioStore): boolean => store.selected().length > 1;
 
 function align(edge: StudioAlignEdge, title: string, icon: IconName): InspectorCommand {
   return {
-    id: `align-${edge}`,
+    id: `stage.align.${edge}`,
     title,
+    section: "Arrange",
     icon,
     enabled: atLeast(1),
     run: (store) => {
@@ -28,8 +29,9 @@ function align(edge: StudioAlignEdge, title: string, icon: IconName): InspectorC
 
 function distribute(axis: StudioAxis, title: string, icon: IconName): InspectorCommand {
   return {
-    id: `distribute-${axis}`,
+    id: `stage.distribute.${axis}`,
     title,
+    section: "Arrange",
     icon,
     enabled: (store) => atLeast(inspectorSession(store).alignTo() === "stage" ? 2 : 3)(store),
     run: (store) => {
@@ -41,38 +43,42 @@ function distribute(axis: StudioAxis, title: string, icon: IconName): InspectorC
 
 export const ALIGN_COMMANDS: readonly InspectorCommand[] = [
   align("left", "Align left", "alignLeft"),
-  align("centerH", "Align center horizontally", "alignCenterX"),
+  align("centerH", "Align centres across", "alignCenterX"),
   align("right", "Align right", "alignRight"),
   align("top", "Align top", "alignTop"),
-  align("centerV", "Align center vertically", "alignCenterY"),
+  align("centerV", "Align centres down", "alignCenterY"),
   align("bottom", "Align bottom", "alignBottom"),
 ];
 
-export const DISTRIBUTE_COMMANDS: readonly InspectorCommand[] = [distribute("horizontal", "Distribute horizontally", "distributeX"), distribute("vertical", "Distribute vertically", "distributeY")];
+export const DISTRIBUTE_COMMANDS: readonly InspectorCommand[] = [distribute("horizontal", "Distribute across", "distributeX"), distribute("vertical", "Distribute down", "distributeY")];
 
 export const FLIP_COMMANDS: readonly InspectorCommand[] = [
-  { id: "flip-horizontal", title: "Flip horizontally", icon: "flipX", enabled: atLeast(1), run: (store) => inspectorSession(store).act({ type: "FLIP", axis: "horizontal" }) },
-  { id: "flip-vertical", title: "Flip vertically", icon: "flipY", enabled: atLeast(1), run: (store) => inspectorSession(store).act({ type: "FLIP", axis: "vertical" }) },
+  { id: "stage.flipHorizontal", title: "Flip horizontally", section: "Arrange", shortcut: "shift+h", icon: "flipX", enabled: atLeast(1), run: (store) => inspectorSession(store).act({ type: "FLIP", axis: "horizontal" }) },
+  { id: "stage.flipVertical", title: "Flip vertically", section: "Arrange", shortcut: "shift+v", icon: "flipY", enabled: atLeast(1), run: (store) => inspectorSession(store).act({ type: "FLIP", axis: "vertical" }) },
 ];
 
 export const MATCH_COMMANDS: readonly InspectorCommand[] = [
-  { id: "match-width", title: "Match width", icon: "matchWidth", enabled: atLeast(2), run: (store) => inspectorSession(store).act({ type: "MATCH_SIZE", dimension: "width" }) },
-  { id: "match-height", title: "Match height", icon: "matchHeight", enabled: atLeast(2), run: (store) => inspectorSession(store).act({ type: "MATCH_SIZE", dimension: "height" }) },
+  { id: "stage.matchWidth", title: "Match width", section: "Arrange", icon: "matchWidth", enabled: atLeast(2), run: (store) => inspectorSession(store).act({ type: "MATCH_SIZE", dimension: "width" }) },
+  { id: "stage.matchHeight", title: "Match height", section: "Arrange", icon: "matchHeight", enabled: atLeast(2), run: (store) => inspectorSession(store).act({ type: "MATCH_SIZE", dimension: "height" }) },
 ];
 
 const editable = (store: StudioStore): boolean => !inspectorSession(store).locked();
 
 export const STYLE_COMMANDS: readonly InspectorCommand[] = [
   {
-    id: "copy-style",
+    id: "style.copy",
     title: "Copy style",
+    section: "Edit",
+    shortcut: "mod+alt+c",
     icon: "copy",
     enabled: (store) => store.selected().length === 1,
     run: (store) => inspectorSession(store).copiedStyle.set(styleOf(store.selected()[0])),
   },
   {
-    id: "paste-style",
+    id: "style.paste",
     title: "Paste style",
+    section: "Edit",
+    shortcut: "mod+alt+v",
     icon: "paste",
     enabled: (store) => inspectorSession(store).copiedStyle() !== null && editable(store),
     run: (store) => {
@@ -85,15 +91,17 @@ export const STYLE_COMMANDS: readonly InspectorCommand[] = [
 
 export const ANIMATION_COMMANDS: readonly InspectorCommand[] = [
   {
-    id: "copy-animation",
+    id: "animation.copy",
     title: "Copy animation",
+    section: "Edit",
     icon: "copy",
     enabled: (store) => store.selected().length === 1 && isAnimated(store.selected()[0]),
     run: (store) => inspectorSession(store).copiedAnimation.set(animationOf(store.selected()[0])),
   },
   {
-    id: "paste-animation",
+    id: "animation.paste",
     title: "Paste animation",
+    section: "Edit",
     icon: "paste",
     enabled: (store) => inspectorSession(store).copiedAnimation() !== null && editable(store),
     run: (store) => {
@@ -103,8 +111,9 @@ export const ANIMATION_COMMANDS: readonly InspectorCommand[] = [
     },
   },
   {
-    id: "remove-animation",
+    id: "animation.remove",
     title: "Remove animation",
+    section: "Edit",
     icon: "trash",
     enabled: (store) => editable(store) && store.selected().some(isAnimated),
     run: (store) => {

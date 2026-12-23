@@ -75,6 +75,11 @@ class FakeTransport implements HostTransport {
     return Promise.resolve();
   }
 
+  writeBytes(path: string, bytes: Uint8Array): Promise<void> {
+    this.files.set(path, String.fromCharCode(...bytes));
+    return Promise.resolve();
+  }
+
   after(milliseconds: number, run: () => void): () => void {
     const timer = { milliseconds, run };
     this.timers.push(timer);

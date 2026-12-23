@@ -40,7 +40,7 @@ test("a new frame wakes the values of animated properties and nothing else", asy
     await obey(app, load(shape("still"), shape("moving", { keyframes: { x: keys } })), ...orders, seek(10));
     return (await work(app, () => obey(app, seek(11)))).ops;
   };
-  const elsewhere = await cost({ type: "SET_TAB", tab: "project" });
+  const elsewhere = await cost({ type: "SET_TAB", tab: "problems" });
   const still = await cost({ type: "SET_TAB", tab: "inspector" }, select("still"));
   const moving = await cost(select("moving"));
   expect(shown(app, "inspector-x")).toBe("22");
@@ -58,12 +58,4 @@ test("a layer without keyframes on screen reads no frame at all", async () => {
   };
   const [still, moving] = [await reads("still"), await reads("moving")];
   expect([still, moving > 0 && moving <= 4], `${still} and ${moving} reads`).toEqual([0, true]);
-});
-
-test("the Layers tab builds only the rows in view", async () => {
-  const app = await inspector();
-  const few = await work(app, () => obey(app, { do: "many", count: 200 }, { type: "SET_TAB", tab: "layers" }));
-  const other = await inspector();
-  const many = await work(other, () => obey(other, { do: "many", count: 1024 }, { type: "SET_TAB", tab: "layers" }));
-  expect(many.mountItems - few.mountItems).toBeLessThan(20);
 });

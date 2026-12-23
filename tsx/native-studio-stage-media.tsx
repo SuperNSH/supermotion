@@ -27,9 +27,17 @@ function fileName(src: string | null): string {
   return src === null || src === "" ? "No file" : src.slice(src.lastIndexOf("/") + 1);
 }
 
-export function MissingMedia(props: { layer: () => StudioLayer; reason: () => string }) {
+const NOT_FOUND = /not found|no such file|failed to load|404/i;
+
+export function whyMissing(message: string): string {
+  return NOT_FOUND.test(message) ? "The file is not where the project expects it. Relink it in the Media panel." : message;
+}
+
+export function MissingMedia(props: { layer: () => StudioLayer; reason: () => string; hold?: () => () => void }) {
+  const release = untracked(() => props.hold?.());
+  if (release !== undefined) cleanup(release);
   const size = () => Math.min(props.layer().width, props.layer().height);
-  const fontSize = () => Math.max(6, Math.min(28, size() / 9));
+  const fontSize = () => Math.max(6, Math.min(48, size() / 9));
   return (
     <View
       testID={`overlay-missing-${props.layer().id}`}
@@ -38,7 +46,7 @@ export function MissingMedia(props: { layer: () => StudioLayer; reason: () => st
     >
       <Text style={{ color: UI.danger, fontSize: fontSize(), fontWeight: 700, textAlign: "center", numberOfLines: 1 }}>Media missing</Text>
       <Text style={{ color: "#ffffffcc", fontSize: fontSize() * 0.8, textAlign: "center", numberOfLines: 1 }}>{fileName(props.layer().src)}</Text>
-      <If when={size() > 120}>{() => <Text style={{ color: "#ffffff88", fontSize: fontSize() * 0.6, textAlign: "center", numberOfLines: 2 }}>{props.reason()}</Text>}</If>
+      <If when={size() > 120}>{() => <Text style={{ color: "#ffffffd9", fontSize: fontSize() * 0.8, textAlign: "center", numberOfLines: 2 }}>{whyMissing(props.reason())}</Text>}</If>
     </View>
   );
 }
@@ -57,7 +65,7 @@ function videoStyle(layer: StudioLayer, natural: Box | null): ViewStyle {
   return { position: "absolute", left: 0, top: 0, width: base.width, height: base.height, objectFit: "fill", transform: `translate(${left}px, ${top}px) scale(${layer.framing.zoom})`, transformOrigin: "0% 0%" };
 }
 
-export function StageImage(props: { layer: () => StudioLayer; measured?: (size: Box) => void }) {
+export function StageImage(props: { layer: () => StudioLayer; measured?: (size: Box) => void; unread?: () => () => void }) {
   const failure = signal<string | null>(null);
   return (
     <>
@@ -72,14 +80,14 @@ export function StageImage(props: { layer: () => StudioLayer; measured?: (size: 
           onError={(e) => failure.set(e.message)}
         />
       </View>
-      <If when={failure() !== null}>{() => <MissingMedia layer={props.layer} reason={() => failure() ?? ""} />}</If>
+      <If when={failure() !== null}>{() => <MissingMedia layer={props.layer} reason={() => failure() ?? ""} hold={props.unread} />}</If>
     </>
   );
 }
 
 export type Playhead = { local: () => number; fps: () => number; player: PlayerState; audible: () => boolean; active: () => boolean };
 
-export function StageVideo(props: { layer: () => StudioLayer; playhead: Playhead; measured?: (size: Box) => void }) {
+export function StageVideo(props: { layer: () => StudioLayer; playhead: Playhead; measured?: (size: Box) => void; unread?: () => () => void }) {
   const { player, local, fps } = props.playhead;
   const layer = () => props.layer();
   const failure = signal<string | null>(null);
@@ -139,7 +147,7 @@ export function StageVideo(props: { layer: () => StudioLayer; playhead: Playhead
           style={videoStyle(layer(), natural())}
         />
       </View>
-      <If when={failure() !== null}>{() => <MissingMedia layer={layer} reason={() => failure() ?? ""} />}</If>
+      <If when={failure() !== null}>{() => <MissingMedia layer={layer} reason={() => failure() ?? ""} hold={props.unread} />}</If>
     </>
   );
 }

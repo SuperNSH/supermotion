@@ -80,7 +80,10 @@ test("the mask handles move, resize and feather the mask; crop moves the picture
   const app = await stageApp([shape("box", 200, 100, 200, 100), { id: "pic", kind: "image", src: "media/card.png", fit: "cover", name: "pic", from: 0, duration: 60, x: 440, y: 100, width: 100, height: 100 }]);
   await click(app, 300, 150);
   await run(app, "stage.mask");
-  expect([app.count("id:gizmo-mask"), app.count("id:stage-mode"), look(app).layers.box.mask?.width]).toEqual([1, 1, 1]);
+  expect([app.count("id:gizmo-mask"), app.count("id:stage-mode"), look(app).undo]).toEqual([1, 1, 0]);
+  await app.press("id:stage-mode-done");
+  expect([look(app).layers.box.mask ?? null, look(app).undo], "opening and closing the mode is no edit").toEqual([null, 0]);
+  await run(app, "stage.mask");
   await sweep(app, [400, 200], [300, 200], { command: true });
   expect(look(app).layers.box.mask).toMatchObject({ x: 0, y: 0, width: 0.5, height: 1 });
   await app.drag("id:mask-feather", { x: 20, y: 0 });

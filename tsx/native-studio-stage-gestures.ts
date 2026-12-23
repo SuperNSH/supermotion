@@ -32,6 +32,7 @@ import {
   applyAffine,
   clamp,
   CORNER_NAMES,
+  DEFAULT_MASK,
   invert,
   layerById,
   lockedIn,
@@ -43,7 +44,6 @@ import {
   type LayerBounds,
   type LayerPlace,
   type StudioLayer,
-  type StudioMask,
 } from "./native-studio-state";
 
 export type StageKeys = { shift: boolean; alt: boolean; command: boolean };
@@ -404,7 +404,7 @@ export function createStageGestures(store: StudioStore): StageGestures {
   };
 
   const beginMask = (press: StagePress, item: StageLayer, handle: Handle, cropping: boolean): void => {
-    const mask = item.layer.mask as StudioMask;
+    const mask = item.layer.mask ?? DEFAULT_MASK;
     const area = maskArea(mask, item.placed.width, item.placed.height);
     const from = localOf(item, toComp(press.at));
     edits(cropping ? "Crop" : "Edit mask", press, "mask", (point, next) => {
@@ -416,7 +416,7 @@ export function createStageGestures(store: StudioStore): StageGestures {
     });
   };
   const beginMaskMove = (press: StagePress, item: StageLayer, cropping: boolean): void => {
-    const mask = item.layer.mask as StudioMask;
+    const mask = item.layer.mask ?? DEFAULT_MASK;
     const { width, height } = item.placed;
     const area = maskArea(mask, width, height);
     const from = localOf(item, toComp(press.at));

@@ -142,6 +142,10 @@ test("ADD_LAYER takes a source, a size and cues for the media kinds", () => {
   const empty = stateOf(sidecarOf([]), { frame: 10 });
   const video = docOf(run(empty, { type: "ADD_LAYER", kind: "video", src: "media/a.mp4", size: { width: 1920, height: 1080 }, duration: 30 })).layers[0];
   expect([video.src, video.width, video.height, video.from, video.duration]).toEqual(["media/a.mp4", 640, 360, 10, 30]);
+  const small = docOf(run(empty, { type: "ADD_LAYER", kind: "video", src: "media/b.mp4", size: { width: 160, height: 120 } })).layers[0];
+  expect([small.x, small.y, small.width, small.height], "footage fills the frame as far as its shape allows").toEqual([80, 0, 480, 360]);
+  const logo = docOf(run(empty, { type: "ADD_LAYER", kind: "image", src: "media/b.png", size: { width: 160, height: 120 } })).layers[0];
+  expect([logo.width, logo.height], "a picture keeps its size").toEqual([160, 120]);
   const audio = docOf(run(empty, { type: "ADD_LAYER", kind: "audio", src: "media/a.wav" })).layers[0];
   expect([audio.kind, audio.box, audio.media]).toEqual(["audio", null, S.DEFAULT_MEDIA]);
   const caption = docOf(run(empty, { type: "ADD_LAYER", kind: "caption", cues: [{ from: 0, to: 20, text: "Hello" }] })).layers[0];

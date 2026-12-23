@@ -86,7 +86,7 @@ test("the proportions lock keeps the ratio, and the reference point decides whic
   await enter(app, "inspector-w", "200");
   const wide = layerOf(await state(app), "a");
   expect([wide.width, wide.height, wide.x, wide.y]).toEqual([200, 120, 40, 30]);
-  await app.press("label:Measure from center");
+  await app.press("label:Measure from centre");
   expect([shown(app, "inspector-x"), shown(app, "inspector-y")]).toEqual(["140", "90"]);
   await enter(app, "inspector-w", "100");
   const narrow = layerOf(await state(app), "a");
@@ -152,7 +152,7 @@ test("the fill switches between none, a colour and a gradient and remembers the 
   await obey(app, load(shape("a")), select("a"));
   await app.press("label:Fill type: None");
   expect(layerOf(await state(app), "a").box?.fill).toBe(null);
-  await app.press("label:Fill type: Color");
+  await app.press("label:Fill type: Colour");
   expect(layerOf(await state(app), "a").box?.fill).toBe("#ff0000");
   await app.press("label:Fill type: Gradient");
   const fill = layerOf(await state(app), "a").box?.fill;
@@ -211,7 +211,7 @@ test("the font list searches, and text settings write the layer", async () => {
   await app.type("id:inspector-font-family-search", "jetb");
   await app.press("text:JetBrains Mono");
   await choose(app, "inspector-case", "UPPERCASE");
-  await app.press("label:Align: Center text");
+  await app.press("label:Align: Centre text");
   await app.press("label:Vertical: Align text to the bottom");
   const style = layerOf(await state(app), "t").text;
   expect([style?.fontFamily, style?.textTransform, style?.align, style?.verticalAlign]).toEqual(["JetBrains Mono", "uppercase", "center", "bottom"]);

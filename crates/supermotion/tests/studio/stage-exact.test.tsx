@@ -98,3 +98,18 @@ test("compare splits the stage between live and exact at a divider that drags, w
   await click(app, 240, 140);
   expect([look(app).selection, status(app)]).toEqual([["box"], "Exact"]);
 });
+
+test("while a layer's file cannot be read the stage stays live, so its placeholder shows, and other frames are still exact", async () => {
+  const app = await stageApp([...BOX, { id: "gone", kind: "image", name: "gone", src: "media/gone.png", from: 0, duration: 10, x: 20, y: 20, width: 100, height: 80 }]);
+  await app.clock.runFor(REST);
+  await answered(app);
+  expect(status(app)).toBe("Exact");
+  await app.failImages("asset:/media/gone.png");
+  expect([status(app), app.count("id:stage-exact-picture"), app.viewStyle("id:stage-live")?.opacity, app.count("id:overlay-missing-gone")]).toEqual(["Media missing", 0, 1, 1]);
+  await app.clock.runFor(REST);
+  expect(look(app).asked.length, "the renderer would leave the layer out").toBe(1);
+  await app.host.send("do", [{ type: "SEEK", frame: 20 }]);
+  await app.clock.runFor(REST);
+  await answered(app);
+  expect([status(app), look(app).asked.length]).toEqual(["Exact", 2]);
+});

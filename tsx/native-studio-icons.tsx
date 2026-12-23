@@ -1,6 +1,7 @@
 import { Canvas, Path2D } from "nsh";
 
 import { UI, live, type Live } from "./native-studio-theme";
+import type { StudioKind } from "./native-studio-model";
 
 const GRID = 16;
 const STROKE = 1.25;
@@ -15,6 +16,7 @@ export const ICONS = {
   pen: { line: "M2.5 13.5 L4 8 L9 5 L11 7 L8 12 Z M2.5 13.5 L6.5 9.5 M9.5 3 L13 6.5" },
   mask: { line: "M2.5 2.5 H13.5 V13.5 H2.5 Z M8 5.25 a2.75 2.75 0 1 0 0 5.5 a2.75 2.75 0 1 0 0 -5.5", fill: "M8 5.25 a2.75 2.75 0 0 1 0 5.5 Z" },
   razor: { line: "M6.25 11.75 a1.75 1.75 0 1 1 -3.5 0 a1.75 1.75 0 0 1 3.5 0 Z M13.25 11.75 a1.75 1.75 0 1 1 -3.5 0 a1.75 1.75 0 0 1 3.5 0 Z M5.5 10.3 L10.75 2.5 M10.5 10.3 L5.25 2.5" },
+  slip: { line: "M2.5 4.5 V2.5 H13.5 V4.5 M2.5 11.5 V13.5 H13.5 V11.5 M2.5 8 H13.5 M4.75 5.75 L2.5 8 L4.75 10.25 M11.25 5.75 L13.5 8 L11.25 10.25" },
   badge: { line: "M4.5 4.5 H11.5 a3.5 3.5 0 0 1 0 7 H4.5 a3.5 3.5 0 0 1 0 -7 Z M7.75 8 H11.25", fill: "M4.15 8 a1.1 1.1 0 1 0 2.2 0 a1.1 1.1 0 1 0 -2.2 0 Z" },
   split: { line: "M5.5 3.5 H2.5 V12.5 H5.5 M10.5 3.5 H13.5 V12.5 H10.5 M8 1.5 V14.5" },
   play: { line: "M5 3.25 L12.5 8 L5 12.75 Z", fill: "M5 3.25 L12.5 8 L5 12.75 Z" },
@@ -83,6 +85,7 @@ export const ICONS = {
   search: { line: "M11 6.75 a4.25 4.25 0 1 1 -8.5 0 a4.25 4.25 0 0 1 8.5 0 Z M9.9 9.9 L13.5 13.5" },
   zoomIn: { line: "M11 6.75 a4.25 4.25 0 1 1 -8.5 0 a4.25 4.25 0 0 1 8.5 0 Z M9.9 9.9 L13.5 13.5 M6.75 4.75 V8.75 M4.75 6.75 H8.75" },
   zoomOut: { line: "M11 6.75 a4.25 4.25 0 1 1 -8.5 0 a4.25 4.25 0 0 1 8.5 0 Z M9.9 9.9 L13.5 13.5 M4.75 6.75 H8.75" },
+  list: { line: "M2.5 4 H3.5 M6 4 H13.5 M2.5 8 H3.5 M6 8 H13.5 M2.5 12 H3.5 M6 12 H13.5" },
   grid: { line: "M2.5 2.5 H13.5 V13.5 H2.5 Z M6.5 2.5 V13.5 M9.5 2.5 V13.5 M2.5 6.5 H13.5 M2.5 9.5 H13.5" },
   guides: { line: "M5.5 1.5 V14.5 M1.5 5.5 H14.5", fill: "M8 8 H13 V13 H8 Z" },
   safeArea: { line: "M1.5 3.5 H14.5 V12.5 H1.5 Z M4.5 6 H11.5 V10 H4.5 Z" },
@@ -138,6 +141,8 @@ function outline(data: string): Path2D {
   parsed.set(data, path);
   return path;
 }
+
+export const KIND_ICONS: Readonly<Record<StudioKind, IconName>> = { text: "text", shape: "shape", badge: "badge", image: "image", video: "video", audio: "audio", group: "group", caption: "captions" };
 
 export function Icon(props: { name: Live<IconName>; size?: number; color?: Live<string>; testID?: string }) {
   return (

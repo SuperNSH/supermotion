@@ -5,7 +5,9 @@ import "../../../../tsx/preview.ts";
 import { previewState } from "../../../../tsx/preview.ts";
 import { setPreviewView } from "../../../../tsx/host";
 import { NativeStudio } from "../../../../tsx/native-studio";
-import { StudioButton } from "../../../../tsx/native-studio-ui";
+import { exportStudioTsx } from "../../../../tsx/native-studio-state";
+import { createStudioStore } from "../../../../tsx/native-studio-store";
+import { StudioButton } from "./button";
 
 function Scene() {
   const frame = useCurrentFrame();
@@ -28,9 +30,10 @@ function setPaths(sidecar: string | undefined): void {
 }
 
 function Harness() {
+  const store = createStudioStore(previewState);
   return (
     <View style={{ flex: 1 }}>
-      <NativeStudio state={previewState} />
+      <NativeStudio state={previewState} store={store} />
       <View style={{ flexDirection: "row", padding: 6, gap: 6 }}>
         <StudioButton label="Point the sidecar at a file" onPress={() => void import("fs/promises").then((fs) => fs.mkdir(".supermotion", { recursive: true })).then(() => setPaths(SIDECAR)).catch(() => setPaths(SIDECAR))}>
           sidecar
@@ -38,6 +41,7 @@ function Harness() {
         <StudioButton label="Remove the sidecar" onPress={() => void import("fs/promises").then((fs) => fs.unlink(SIDECAR)).then(() => setPaths(undefined)).catch(() => setPaths(undefined))}>
           remove
         </StudioButton>
+        <Text testID="tsx-preview" style={{ height: 10, numberOfLines: 1 }}>{exportStudioTsx(store.ui())}</Text>
       </View>
     </View>
   );

@@ -9,14 +9,13 @@ import { keysOf, pressHeader, type Pointer } from "./native-studio-timeline-inpu
 import { layerMenu, popup } from "./native-studio-timeline-menus";
 import type { Timeline } from "./native-studio-timeline-model";
 import { animatedProps, type LayerRow, type PropRow, type Row, type SequenceRow } from "./native-studio-timeline-rows";
-import { FIGURES, Icon, IconButton, KeyframeToggle, TRACKS, TYPE, UI, type IconName } from "./native-studio-kit";
+import { FIGURES, Icon, IconButton, KIND_ICONS, KeyframeToggle, TRACKS, TYPE, typingIn, UI } from "./native-studio-kit";
 import type { StudioStore } from "./native-studio-store";
 
 export function labelPaint(label: StudioLabel): string {
   return label === "red" ? UI.danger : TRACKS[label === "yellow" ? "amber" : label].line;
 }
 
-const KIND_ICONS: Record<StudioLayer["kind"], IconName> = { text: "text", shape: "shape", badge: "badge", image: "image", video: "video", audio: "audio", group: "group", caption: "captions" };
 const PROP_TITLES: Record<TrackProp, string> = {
   x: "Position X", y: "Position Y", scale: "Scale", rotation: "Rotation", opacity: "Opacity", width: "Width", height: "Height", scaleX: "Scale X", scaleY: "Scale Y",
   blur: "Blur", radius: "Corner radius", strokeWidth: "Stroke width", fontSize: "Font size", letterSpacing: "Letter spacing", volume: "Volume",
@@ -64,6 +63,7 @@ export function NameInput(props: { label: string; value: string; style?: ViewSty
     props.onDone(text);
   };
   keymap.bind("escape", () => finish(null));
+  const focus = typingIn({ onBlur: () => finish(draft()) });
   return (
     <Input
       testID="rename"
@@ -73,7 +73,8 @@ export function NameInput(props: { label: string; value: string; style?: ViewSty
       maxLength={120}
       onChange={(e) => draft.set(e.value)}
       onSubmit={() => finish(draft())}
-      onBlur={() => finish(draft())}
+      onFocus={focus.onFocus}
+      onBlur={focus.onBlur}
       style={{ flex: 1, height: 20, minWidth: 0, paddingHorizontal: 5, borderRadius: 3, borderWidth: 1, borderColor: UI.accent, backgroundColor: UI.field, color: UI.text, fontSize: 11, ...props.style }}
     />
   );

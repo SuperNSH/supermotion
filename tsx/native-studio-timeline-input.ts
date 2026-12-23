@@ -2,6 +2,7 @@ import type { GestureResponderEvent, Modifiers, MouseEvent, PressEvent } from "n
 
 import { lockedIn } from "./native-studio-eval";
 import { marqueeClips, dragFade, dragTransition, dragVolume, moveClips, moveKeys, moveRows, panView, slipClip, stretchKeys, trimClip, Dragger, type Keys, type Session } from "./native-studio-timeline-drag";
+import { stageSettings } from "./native-studio-stage-view";
 import { neighbourAt } from "./native-studio-timeline-edits";
 import { hitAt, type ClipZone, type Hit, type Point } from "./native-studio-timeline-hit";
 import { snapDelta, sortedFrames } from "./native-studio-timeline-math";
@@ -26,6 +27,7 @@ export class Pointer {
   press(e: PressEvent, at: Point): Point {
     this.origin = { x: e.pagePosition.x - at.x, y: e.pagePosition.y - at.y };
     this.keys = keysOf(e.modifiers);
+    stageSettings(this.tl.store).lastPressed.set("timeline");
     return at;
   }
 

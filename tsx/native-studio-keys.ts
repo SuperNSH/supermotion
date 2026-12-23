@@ -1,4 +1,4 @@
-import { cleanup, keymap } from "nsh";
+import { cleanup, keymap, signal, untracked } from "nsh";
 
 import type { StepKeys } from "./native-studio-number";
 
@@ -19,6 +19,30 @@ export function focusKeys(actions: KeyActions): FocusKeys {
       release = keymap.bind(actions, { when: "always", forFocus: true, overFocused: true, repeat: true });
     },
     onBlur: unbind,
+  };
+}
+
+const fields = signal(0);
+
+export const typing = (): boolean => fields() > 0;
+
+export function typingIn(own: Partial<FocusKeys> = {}): FocusKeys {
+  let here = false;
+  const count = (now: boolean): void => {
+    if (now === here) return;
+    here = now;
+    fields.set(untracked(fields) + (now ? 1 : -1));
+  };
+  cleanup(() => count(false));
+  return {
+    onFocus: () => {
+      count(true);
+      own.onFocus?.();
+    },
+    onBlur: () => {
+      count(false);
+      own.onBlur?.();
+    },
   };
 }
 

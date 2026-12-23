@@ -7,7 +7,7 @@ import { endTextEdit, writeTextEdit } from "./native-studio-stage-session";
 import { VERTICAL } from "./native-studio-stage-style";
 import { placementOf, stageSettings, type TextEdit } from "./native-studio-stage-view";
 import { layerAtFrame, layerById, type StudioLayer, type StudioTextStyle } from "./native-studio-state";
-import { UI } from "./native-studio-kit";
+import { typingIn, UI } from "./native-studio-kit";
 
 const CARET_ROOM = 6;
 
@@ -88,26 +88,30 @@ function Editor(props: { store: StudioStore; edit: TextEdit }) {
   };
   return (
     <If when={look()}>
-      {(at) => (
-        <View testID="stage-text-editor" style={at().box}>
-          <Input
-            testID="stage-text-input"
-            accessibilityLabel="Edit text"
-            multiline
-            autoFocus
-            selectTextOnFocus
-            autoCorrect={false}
-            autoCapitalize="none"
-            allowFontScaling={false}
-            scrollbar={false}
-            defaultValue={initial}
-            onChange={(e) => writeTextEdit(store, e.value)}
-            onContentSizeChange={(e) => contentHeight.set(e.size.height)}
-            onBlur={() => endTextEdit(store)}
-            style={{ ...at().input, caretColor: UI.accent }}
-          />
-        </View>
-      )}
+      {(at) => {
+        const focus = typingIn({ onBlur: () => endTextEdit(store) });
+        return (
+          <View testID="stage-text-editor" style={at().box}>
+            <Input
+              testID="stage-text-input"
+              accessibilityLabel="Edit text"
+              multiline
+              autoFocus
+              selectTextOnFocus
+              autoCorrect={false}
+              autoCapitalize="none"
+              allowFontScaling={false}
+              scrollbar={false}
+              defaultValue={initial}
+              onChange={(e) => writeTextEdit(store, e.value)}
+              onContentSizeChange={(e) => contentHeight.set(e.size.height)}
+              onFocus={focus.onFocus}
+              onBlur={focus.onBlur}
+              style={{ ...at().input, caretColor: UI.accent }}
+            />
+          </View>
+        );
+      }}
     </If>
   );
 }

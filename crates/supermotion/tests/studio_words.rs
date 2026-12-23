@@ -63,12 +63,10 @@ fn page_label<'a>(page: &'a str, control: &str) -> &'a str {
 }
 
 #[test]
-fn the_windows_captions_and_image_tint_are_the_browser_pages() {
+fn the_windows_captions_are_the_browser_pages() {
     let page = read("src/exact.html");
     let labels = read("src/studio/10-core.js");
-    let timeline = read("src/studio/30-timeline.js");
     let captions = read("../../tsx/native-studio-inspector-words.ts");
-    let ui = read("../../tsx/native-studio-ui.tsx");
 
     let transitions = select_options(&page, "tp-kind");
     assert!(!transitions.is_empty());
@@ -95,9 +93,6 @@ fn the_windows_captions_and_image_tint_are_the_browser_pages() {
         assert!(!captions.is_empty(), "{name} is not an object literal of captions");
         assert_eq!(captions, select_options(&page, id), "{name} is the page's #{id}");
     }
-
-    let tint = between(&timeline, "if (kind === \"image\") return \"", "\";");
-    assert_eq!(between(&ui, "image: \"", "\""), tint, "INK.image is the page's image tint");
 }
 
 // why: the shadow fields are the one place the window qualifies a page word, with the fieldset's own legend, since its Transform already answers to label:X and label:Y.

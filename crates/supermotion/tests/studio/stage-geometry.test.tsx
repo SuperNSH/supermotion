@@ -2,7 +2,8 @@ import { expect, test } from "nsh/test";
 import { arrowPath, boundsOf, gripCursor, heldInView, gripPoint, hitTestLayer, hitsAt, HANDLES, quadOf, rotatePoint, rotationFor, stageLayer, stageLayers, stagePlacement, starPath, targetsAt, trianglePath, wheelZoom, withinArea, zoomTo, type Handle, type Point, type StageLayer } from "../../../../tsx/native-studio-stage.tsx";
 import { applyResize, isUpright, keepsRatio, moveMany, resizeLayer, resizeMany, rotateMany, transformStart, type TransformStart } from "../../../../tsx/native-studio-stage-transform.ts";
 import { snapEdges, snapMove, snapPoint, type SnapScene } from "../../../../tsx/native-studio-stage-snap.ts";
-import { applyAffine, defaultLayer, selectionBounds, type LayerPlace, type StudioLayer } from "../../../../tsx/native-studio-state.ts";
+import { momentOf, placedAt } from "../../../../tsx/native-studio-stage-geometry.ts";
+import { applyAffine, defaultLayer, selectionBounds, TRANSITION_KINDS, type LayerPlace, type StudioLayer, type StudioTransition } from "../../../../tsx/native-studio-state.ts";
 
 const COMP = { width: 320, height: 180 };
 const near = (a: number, b: number, tolerance = 0.02): boolean => Math.abs(a - b) <= tolerance;
@@ -242,4 +243,27 @@ test("panning always leaves a strip of the composition in view", () => {
   const box = { width: 400, height: 300 };
   expect(heldInView({ zoom: 1, pan: { x: 5000, y: -5000 } }, COMP, box).pan).toEqual({ x: 320, y: -200 });
   expect(heldInView({ zoom: 1, pan: { x: 30, y: 40 } }, COMP, box).pan).toEqual({ x: 30, y: 40 });
+});
+
+test("two frames a still layer calls the same moment put it in the same place, and one that moves never skips a frame", () => {
+  const lengths = [1, 5, 40, 90];
+  const edges = [null, ...TRANSITION_KINDS.flatMap((kind) => lengths.map((duration): StudioTransition => ({ kind, duration, delay: duration % 3 === 0 ? 0 : duration, easing: "easeOut" })))];
+  let shared = 0;
+  for (const transitionIn of edges)
+    for (const transitionOut of [null, edges[2], edges[7], edges[12]]) {
+      const layer = rect("a", { from: 7, transitionIn, transitionOut });
+      const seen = new Map<number, string>();
+      for (let frame = 0; frame < 80; frame += 1) {
+        const moment = momentOf(layer, frame - layer.from, 0);
+        const shown = placedAt(layer, frame, COMP);
+        const place = JSON.stringify(shown === null ? null : { ...shown, local: 0 });
+        if (seen.has(moment)) shared += 1;
+        expect(seen.get(moment) ?? place, `${JSON.stringify([transitionIn, transitionOut])} at ${frame}`).toBe(place);
+        seen.set(moment, place);
+      }
+    }
+  expect(shared).toBeGreaterThan(1000);
+  const moving = rect("b", { keyframes: { x: [{ frame: 0, value: 0, easing: "linear" }, { frame: 50, value: 90, easing: "linear" }] } });
+  expect(new Set(Array.from({ length: 60 }, (_, local) => momentOf(moving, local, 0))).size).toBe(60);
+  expect([momentOf({ ...rect("c"), kind: "video" }, -10, 45), momentOf({ ...rect("c"), kind: "video" }, -50, 45)], "a video wakes ahead of its start to load").toEqual([-10, Number.NEGATIVE_INFINITY]);
 });

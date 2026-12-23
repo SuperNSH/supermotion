@@ -3,9 +3,6 @@ import { createPlayer, type PlayerState } from "../../../../tsx/player.tsx";
 import {
   copyStudioTsx,
   createStudioStore,
-  exportStudioMp4,
-  mp4StatusText,
-  outputSuggestions,
   saveStudioSidecar,
   type StudioStore,
 } from "../../../../tsx/native-studio-store.ts";
@@ -13,7 +10,7 @@ import { PLAYBACK_RATES } from "../../../../tsx/playback.ts";
 import * as S from "../../../../tsx/native-studio-state.ts";
 import { clipOf } from "../../../../tsx/native-studio-stage.tsx";
 import { saveStatusText } from "../../../../tsx/native-studio.tsx";
-import { INK } from "../../../../tsx/native-studio-ui.tsx";
+import { PALETTES } from "../../../../tsx/native-studio-theme.ts";
 import { isUndoable } from "./undoable.ts";
 import parity from "../fixtures/studio/export-parity.studio.json";
 import golden from "../fixtures/studio/export-parity.golden.json";
@@ -335,7 +332,7 @@ function checkInvariants(state: S.StudioState, label: string): void {
   const total = active?.duration ?? 0;
   if (!Number.isInteger(state.nextId) || state.nextId < 1) fail("TypeOK: nextId");
   if (!["select", "text", "shape", "badge", "hand", "razor"].includes(state.tool)) fail("TypeOK: tool");
-  if (!["inspector", "animate", "layers", "project"].includes(state.activeTab)) fail("TypeOK: activeTab");
+  if (!["inspector", "animate", "markers", "history", "problems"].includes(state.activeTab)) fail("TypeOK: activeTab");
   if (state.zoom !== "fit" && !(Number.isFinite(state.zoom) && state.zoom >= 0.05 && state.zoom <= S.MAX_ZOOM)) fail("TypeOK: zoom");
   if (!PLAYBACK_RATES.includes(state.rate)) fail("TypeOK: rate");
   if (total >= 1 && !(Number.isInteger(state.frame) && state.frame >= 0 && state.frame < total)) fail(`TypeOK: frame ${state.frame} of ${total}`);
@@ -754,7 +751,7 @@ const SHAPES: readonly S.StudioShape[] = ["rect", "ellipse", "triangle", "star",
 const EASINGS: readonly S.StudioEasing[] = ["linear", "easeIn", "easeOut", "easeInOut", "spring"];
 const TRANSITIONS: readonly S.TransitionKind[] = ["fade", "slideUp", "slideDown", "slideLeft", "slideRight", "scalePop", "blur", "wipe", "circleIris"];
 const EDGES: readonly S.StudioAlignEdge[] = ["left", "centerH", "right", "top", "centerV", "bottom"];
-const TABS: readonly S.StudioTab[] = ["inspector", "animate", "layers", "project"];
+const TABS: readonly S.StudioTab[] = ["inspector", "animate", "markers", "history", "problems"];
 const PROPS: readonly S.KeyframeProp[] = ["x", "y", "scale", "rotation", "opacity"];
 
 function pickFrom<T>(rng: () => number, items: readonly T[]): T {
@@ -1044,7 +1041,7 @@ counted("initialStudioState and isStudioAction", () => {
   const state = S.initialStudioState();
   check(state).toEqual({
     comps: [], activeCompId: null, documents: {}, tool: "select", selectedIds: [], enteredGroup: null, frame: 0, playing: false, loop: false, rate: 1,
-    inFrame: null, outFrame: null, marksByComp: {}, zoom: "fit", pan: { x: 0, y: 0 }, safeAreas: true, grid: false, activeTab: "inspector",
+    inFrame: null, outFrame: null, marksByComp: {}, zoom: "fit", pan: { x: 0, y: 0 }, safeAreas: false, grid: false, activeTab: "inspector",
     clipboard: [], selectedKeyframes: [], keyframeClipboard: [], undoStack: [], redoStack: [], dirty: false, saved: null, nextId: 1, gesture: null, copies: 0,
   });
   check(S.isStudioAction({ type: "SEEK", frame: 3 })).toBe(true);
@@ -2053,8 +2050,8 @@ counted("SET_ZOOM, SET_PAN, SET_TAB, TOGGLE_SAFE and TOGGLE_GRID change the view
   check(S.reduceStudio(base, { type: "SET_PAN", x: Number.POSITIVE_INFINITY, y: 0 })).toBe(base);
   check(S.reduceStudio(base, { type: "SET_TAB", tab: "animate" }).activeTab).toBe("animate");
   check(S.reduceStudio(base, { type: "SET_TAB", tab: "render" as S.StudioTab })).toBe(base);
-  check([S.reduceStudio(base, { type: "TOGGLE_SAFE" }).safeAreas, S.reduceStudio(base, { type: "TOGGLE_GRID" }).grid]).toEqual([false, true]);
-  for (const action of [{ type: "SET_TAB", tab: "layers" }, { type: "TOGGLE_GRID" }, { type: "SET_ZOOM", zoom: 1 }] as S.StudioAction[]) {
+  check([S.reduceStudio(base, { type: "TOGGLE_SAFE" }).safeAreas, S.reduceStudio(base, { type: "TOGGLE_GRID" }).grid]).toEqual([true, true]);
+  for (const action of [{ type: "SET_TAB", tab: "history" }, { type: "TOGGLE_GRID" }, { type: "SET_ZOOM", zoom: 1 }] as S.StudioAction[]) {
     check(S.reduceStudio(base, action).dirty).toBe(false);
   }
 });
@@ -2173,7 +2170,7 @@ counted("dirty is derived from the saved documents: an undo back to them cleans,
   const reloaded = S.reduceStudio(S.reduceStudio(marked, { type: "MOVE_SELECTED", dx: 1, dy: 0 }), { type: "LOAD_SIDECAR", json: EMPTY_SIDECAR });
   check([reloaded.dirty, reloaded.saved]).toEqual([false, reloaded.documents]);
   check(S.reduceStudio(S.reduceStudio(reloaded, { type: "ADD_LAYER", kind: "badge" }), { type: "UNDO" }).dirty).toBe(false);
-  for (const action of [{ type: "SEEK", frame: 9 }, { type: "SET_TAB", tab: "layers" }, { type: "TOGGLE_LOOP" }, { type: "SET_ZOOM", zoom: 2 }, { type: "BEGIN_GESTURE" }, { type: "END_GESTURE" }] as S.StudioAction[]) {
+  for (const action of [{ type: "SEEK", frame: 9 }, { type: "SET_TAB", tab: "history" }, { type: "TOGGLE_LOOP" }, { type: "SET_ZOOM", zoom: 2 }, { type: "BEGIN_GESTURE" }, { type: "END_GESTURE" }] as S.StudioAction[]) {
     check(S.reduceStudio(moved, action).dirty).toBe(true);
   }
 });
@@ -2980,7 +2977,6 @@ counted("the store loads the sidecar, saves it and reports every status", async 
   await settled(loaded);
   check([loaded.loadStatus(), loaded.loadError(), loaded.layers().length, loaded.selection()]).toEqual(["loaded", null, 6, []]);
   check([loaded.sidecarPath(), loaded.entryPath()]).toEqual(["/tmp/project/video.studio.json", "/tmp/project/video.tsx"]);
-  check(outputSuggestions(loaded)).toEqual(["out/reel.mp4"]);
   check(loaded.dirty()).toBe(false);
   loaded.dispatch({ type: "ADD_LAYER", kind: "text" });
   check([loaded.dirty(), loaded.layers().length, loaded.layers()[6].id]).toEqual([true, 7, "layer-1"]);
@@ -3352,9 +3348,9 @@ counted("a change that brings the window back to the saved content while a Save 
   };
   const shown = (store: StudioStore): string => json([store.layers().map((layer) => layer.id), store.layers()[0]?.x, store.markers()]);
   const view = (store: StudioStore): unknown[] => [store.dirty(), store.saveStatus(), store.saveError(), store.editedWhileSaving(), saveStatusText(store).text, saveStatusText(store).color];
-  const overtaken = [true, "saved", null, true, except, INK.amber];
-  const clean = [false, "saved", null, false, plain, INK.emerald];
-  const unsaved = [true, "saved", null, false, "Unsaved changes", INK.amber];
+  const overtaken = [true, "saved", null, true, except, PALETTES.dark.warning];
+  const clean = [false, "saved", null, false, plain, PALETTES.dark.success];
+  const unsaved = [true, "saved", null, false, "Unsaved changes", PALETTES.dark.warning];
   const add: S.StudioAction = { type: "ADD_LAYER", kind: "text" };
   const cases: [string, S.StudioAction[], S.StudioAction, boolean, boolean, unknown[]][] = [
     ["an undo of the saved edit", [add], { type: "UNDO" }, false, true, overtaken],
@@ -3467,31 +3463,6 @@ counted("a store created with a known sidecar path starts reading it at once", a
   (globalThis as { __superMotionStudioPaths?: unknown }).__superMotionStudioPaths = undefined;
 });
 
-counted("exportStudioMp4 reports an export that fails as an error with its reason", async () => {
-  (globalThis as { __superMotionStudioPaths?: unknown }).__superMotionStudioPaths = { entry: "/tmp/project/video.tsx", sidecar: "/tmp/project/video.studio.json" };
-  const store = createStudioStore(runnerPlayer(), { load: false });
-  check([store.mp4Status(), store.mp4Message()]).toEqual(["idle", null]);
-  store.dispatch({ type: "ADD_LAYER", kind: "text" });
-  await check(exportStudioMp4(store, "/tmp/nsp-out.mp4")).rejects.toThrow(/./);
-  check(store.mp4Status()).toBe("error");
-  check(store.mp4Message()).not.toBeNull();
-  check(store.mp4Message()!.length).toBeGreaterThan(3);
-  (globalThis as { __superMotionStudioPaths?: unknown }).__superMotionStudioPaths = undefined;
-  const noEntry = createStudioStore(runnerPlayer(), { load: false });
-  check(outputSuggestions(noEntry)).toEqual([]);
-  await check(exportStudioMp4(noEntry, "/tmp/x.mp4")).rejects.toThrow("no entry path");
-  check(noEntry.mp4Status()).toBe("error");
-});
-
-counted("mp4StatusText names each export status in words", () => {
-  check([mp4StatusText("idle", null), mp4StatusText("idle", "/tmp/a.mp4"), mp4StatusText("rendering", null), mp4StatusText("error", null)]).toEqual([null, null, null, null]);
-  check([mp4StatusText("rendering", "/tmp/a.mp4"), mp4StatusText("done", "/tmp/a.mp4"), mp4StatusText("error", "supermotion render exited with code 1")]).toEqual([
-    "Rendering /tmp/a.mp4",
-    "Exported /tmp/a.mp4",
-    "Export failed: supermotion render exited with code 1",
-  ]);
-});
-
 async function harness(options: Record<string, unknown>): Promise<App> {
   return open("./state.tsx", { width: 1175, height: 800, platform: "macos", host: { params: options } });
 }
@@ -3507,7 +3478,6 @@ counted("the harness app binds the store to the preview player", async () => {
   check(text(app, "id:state-load-status")).toBe("error");
   check(text(app, "id:state-load-error")).toContain("not granted");
   check(text(app, "id:state-sidecar")).toBe("/tmp/nsp-missing/state.studio.json");
-  check(text(app, "id:state-suggest")).toBe("out/main.mp4");
   check(text(app, "id:state-layers")).toBe("0");
   await app.press("label:Seek to 30");
   check(text(app, "id:state-frame")).toBe("30");
@@ -3541,9 +3511,6 @@ counted("the harness app binds the store to the preview player", async () => {
   check(text(app, "id:state-loop")).toBe("false");
   await app.press("label:Rate 2x");
   check(text(app, "id:state-player-rate")).toBe("2");
-  await app.press("label:Export mp4");
-  check(text(app, "id:state-mp4-status")).toBe("error");
-  check(text(app, "id:state-mp4-message")!.length).toBeGreaterThan(3);
   await app.press("label:Add a shape layer");
   check([text(app, "id:state-layers"), text(app, "id:state-selected")]).toEqual(["2", "layer-2"]);
 });
@@ -3552,7 +3519,6 @@ counted("the harness app reports a missing or loaded sidecar through the host pa
   const app = await harness({ sidecar: "/tmp/nsp-probe-fs/nsh.json" });
   check(text(app, "id:state-load-status")).toBe("error");
   check(text(app, "id:state-load-error")!.length).toBeGreaterThan(3);
-  check(text(app, "id:state-suggest")).toBe("");
   const none = await harness({});
   check([text(none, "id:state-load-status"), text(none, "id:state-sidecar"), text(none, "id:state-load-error")]).toEqual(["missing", "", ""]);
 });

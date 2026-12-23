@@ -1,4 +1,6 @@
+import { besideTrigger } from "../../../../tsx/native-studio-color";
 import { expect, open, test, type App } from "nsh/test";
+import { contrast } from "./contrast";
 
 import { CURVE_PRESETS, colorAt, mixColors } from "../../../../tsx/native-studio-kit";
 import { ICONS, ICON_NAMES } from "../../../../tsx/native-studio-icons";
@@ -7,23 +9,6 @@ import { applicationMenu, fuzzyScore, searchCommands, type StudioCommand } from 
 import { PALETTES, TRACK_PALETTES, TRACK_TONES, type Palette, type ThemeName } from "../../../../tsx/native-studio-theme";
 
 const NO_KEYS = { shift: false, alt: false };
-
-function channel(value: number): number {
-  const share = value / 255;
-  return share <= 0.04045 ? share / 12.92 : ((share + 0.055) / 1.055) ** 2.4;
-}
-
-function rgb(color: string, over = "#000000"): number[] {
-  const byte = (text: string, at: number) => parseInt(text.slice(at, at + 2), 16);
-  const alpha = color.length === 9 ? byte(color, 7) / 255 : 1;
-  return [1, 3, 5].map((at) => byte(color, at) * alpha + byte(over, at) * (1 - alpha));
-}
-
-function contrast(ink: string, surface: string, under = "#000000"): number {
-  const luminance = (parts: number[]) => 0.2126 * channel(parts[0]) + 0.7152 * channel(parts[1]) + 0.0722 * channel(parts[2]);
-  const [high, low] = [luminance(rgb(ink)), luminance(rgb(surface, under))].sort((a, b) => b - a);
-  return (high + 0.05) / (low + 0.05);
-}
 
 const SURFACES: (keyof Palette)[] = ["sunken", "base", "panel", "raised", "hover", "pressed", "highlight", "field", "overlay"];
 const RESTING: (keyof Palette)[] = ["base", "panel", "raised", "field", "overlay"];
@@ -130,6 +115,28 @@ test("the application menu carries the commands' state, and keys only with a mod
   const view = (menu[0] as { submenu: { submenu: { shortcut?: string }[] }[] }).submenu[2].submenu[0];
   expect(view.shortcut).toBe(undefined);
   expect(() => applicationMenu(list, [{ title: "File", items: ["missing"] }])).toThrow('no studio command "missing"');
+});
+
+test("while a text field has the focus the Edit menu's keys edit its text, and go back to the commands after it", async () => {
+  const app = await gallery();
+  const roles = (): string | undefined => app.accessibility("id:menu-roles")?.name;
+  const commands = "mod+a mod+x mod+c mod+v mod+b";
+  const text = "selectAll cut copy paste mod+b";
+  expect(roles()).toBe(commands);
+  await app.type("id:title", "!");
+  expect(roles()).toBe(text);
+  await app.press("id:mixed");
+  await app.type("id:mixed-input", "1");
+  expect(roles()).toBe(text);
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => app.count("id:mixed-input") === 0);
+  expect(roles(), "Escape takes the field away without a blur").toBe(commands);
+  await app.press("id:fill");
+  await app.type("id:color-hex", "1");
+  expect(roles()).toBe(text);
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => app.count("id:color-popup") === 0);
+  expect(roles()).toBe(commands);
 });
 
 const gallery = (): Promise<App> => open("./uikit.tsx", { width: 1180, height: 1400, platform: "macos" });
@@ -507,4 +514,12 @@ test("the theme follows its signal without rebuilding the controls", async () =>
   await app.type("id:x-input", "9");
   await app.press("id:theme");
   expect([app.viewStyle("id:gallery")?.backgroundColor, app.viewStyle("id:inspector")?.backgroundColor]).toEqual([`${PALETTES.light.base}ff`, `${PALETTES.light.panel}ff`]);
+});
+
+test("a colour popup opens under its button, above it when there is no room, and never past the window", () => {
+  const room = { width: 1000, height: 700 };
+  expect(besideTrigger({ x: 700, y: 100, width: 200, height: 28 }, room)).toEqual({ marginLeft: 660, marginTop: 134 });
+  expect(besideTrigger({ x: 700, y: 600, width: 200, height: 28 }, room)).toEqual({ marginLeft: 660, marginTop: "auto", marginBottom: 106 });
+  expect(besideTrigger({ x: 2, y: 100, width: 28, height: 28 }, room)).toMatchObject({ marginLeft: 8 });
+  expect(besideTrigger({ x: 960, y: 100, width: 40, height: 28 }, room)).toMatchObject({ marginLeft: 752 });
 });

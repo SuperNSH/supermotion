@@ -41,8 +41,8 @@ test("the keyframe lanes, a drag and the graph", async () => {
   await app.press("label:Expand title");
   await app.press("label:Select every Position X keyframe");
   await shot(app, "keyframes");
-  await app.press("label:Zoom in");
-  await app.press("label:Zoom in");
+  await app.press("label:Zoom in on the timeline");
+  await app.press("label:Zoom in on the timeline");
   await app.press("label:Graph editor");
   await shot(app, "graph");
   await app.press("label:Graph: Speed");

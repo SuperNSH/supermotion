@@ -90,11 +90,11 @@ test("zoom to selection, to in and out, and to fit", async () => {
   const app = await rich();
   await click(app, "lane-city", 300);
   await app.rightClick("id:clip-city");
-  await app.chooseMenuItem("Zoom to selection");
+  await app.chooseMenuItem("Zoom the timeline to the selection");
   expect([view(app).start < 240, view(app).start + view(app).span > 420, view(app).span < 260]).toEqual([true, true, true]);
   await app.press("label:Marks 120 to 400");
   await app.rightClick("id:ruler");
-  await app.chooseMenuItem("Zoom to in and out");
+  await app.chooseMenuItem("Zoom the timeline to in and out");
   expect([view(app).start < 120, view(app).start + view(app).span > 401, view(app).span < 340]).toEqual([true, true, true]);
   await app.press("label:Fit the timeline");
   expect(view(app)).toEqual({ start: 0, span: 600 });

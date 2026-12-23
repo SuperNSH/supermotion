@@ -61,7 +61,7 @@ test("a filter moves ahead of the one before it, and the standard order comes ba
   await obey(app, load(shape("a", { filters: { brightness: 1.5, invert: 1 } })), select("a"));
   await app.press("id:section-inspector-filters");
   expect(app.count("label:Standard filter order")).toBe(0);
-  await app.press("label:Apply invert colors earlier");
+  await app.press("label:Apply invert colours earlier");
   const moved = await state(app);
   expect([layerOf(moved, "a").filterOrder.slice(0, 2), moved.last]).toEqual([["invert", "brightness"], "Reorder filters"]);
   await app.press("label:Standard filter order");

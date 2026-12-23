@@ -68,7 +68,7 @@ export function FillSection(props: { session: InspectorSession }) {
     );
   const options = computed(() => [
     { value: "none" as const, label: "None" },
-    { value: "color" as const, label: "Color" },
+    { value: "color" as const, label: "Colour" },
     ...(session.traits().some(gradients) ? [{ value: "gradient" as const, label: "Gradient" }] : []),
   ]);
   return (
@@ -86,7 +86,7 @@ export function FillSection(props: { session: InspectorSession }) {
           </PropertyRow>
           <If when={kind() === "color" || (kind() === null && color() !== null && color() !== NO_COLOR)}>
             {() => (
-              <PropertyRow label="Color" disabled={session.locked} keyframe={keyframe}>
+              <PropertyRow label="Colour" disabled={session.locked} keyframe={keyframe}>
                 <ColorField label="Fill" testID="inspector-fill" value={color} alpha swatches={swatches} disabled={session.locked} onBegin={step.onBegin} onEnd={step.onEnd} onChange={(next) => step.run(() => session.set(FILL, next))} />
               </PropertyRow>
             )}

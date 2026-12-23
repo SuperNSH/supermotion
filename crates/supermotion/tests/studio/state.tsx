@@ -4,7 +4,7 @@ import { AbsoluteFill, Composition, Sequence, useCurrentFrame } from "../../../.
 
 import "../../../../tsx/preview.ts";
 import { setPreviewView } from "../../../../tsx/host";
-import { createStudioStore, exportStudioMp4, outputSuggestions, type StudioStore } from "../../../../tsx/native-studio-store";
+import { createStudioStore, type StudioStore } from "../../../../tsx/native-studio-store";
 import { previewState } from "../../../../tsx/preview.ts";
 import { playheadLabel } from "../../../../tsx/playback";
 
@@ -65,9 +65,6 @@ function Harness() {
       {readout("state-load-status", () => store.loadStatus())}
       {readout("state-load-error", () => store.loadError() ?? "")}
       {readout("state-save-status", () => store.saveStatus())}
-      {readout("state-mp4-status", () => store.mp4Status())}
-      {readout("state-mp4-message", () => store.mp4Message() ?? "")}
-      {readout("state-suggest", () => outputSuggestions(store).join(","))}
       {readout("state-sidecar", () => store.sidecarPath() ?? "")}
       {readout("state-params", () => JSON.stringify(host.params))}
       {readout("state-entry", () => store.entryPath() ?? "")}
@@ -87,9 +84,6 @@ function Harness() {
         {button("End gesture", () => store.dispatch({ type: "END_GESTURE" }))}
         {button("Set loop", () => store.dispatch({ type: "TOGGLE_LOOP" }))}
         {button("Rate 2x", () => store.dispatch({ type: "SET_RATE", rate: 2 }))}
-        {button("Export mp4", () => {
-          void exportStudioMp4(store, "/tmp/nsp-state-harness.mp4").catch(() => {});
-        })}
       </View>
     </View>
   );

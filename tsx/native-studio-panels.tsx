@@ -154,7 +154,7 @@ export type TabOption<T extends string> = { value: T; label: string; icon?: Icon
 export function TabBar<T extends string>(props: { label: string; tabs: readonly TabOption<T>[]; value: Live<T>; onChange: (value: T) => void }) {
   const on = (tab: TabOption<T>) => live<T>(props.value) === tab.value;
   return (
-    <Tabs accessibilityLabel={props.label} orientation="horizontal" style={{ flexDirection: "row", alignSelf: "stretch", alignItems: "stretch", gap: SPACE.xs }} indicatorStyle={{ bottom: 0, height: 2, borderRadius: 1, marginHorizontal: SPACE.md, backgroundColor: UI.accent }}>
+    <Tabs accessibilityLabel={props.label} orientation="horizontal" style={{ flexDirection: "row", alignSelf: "stretch", alignItems: "stretch", flexShrink: 1, minWidth: 0 }} indicatorStyle={{ bottom: 0, height: 2, borderRadius: 1, marginHorizontal: SPACE.md, backgroundColor: UI.accent }}>
       {props.tabs.map((tab) => (
         <Tab
           testID={`tab-${tab.value}`}
@@ -163,7 +163,7 @@ export function TabBar<T extends string>(props: { label: string; tabs: readonly 
           onPress={() => {
             if (!on(tab)) props.onChange(tab.value);
           }}
-          style={{ flexDirection: "row", alignItems: "center", justifyContent: "center", gap: SPACE.sm, paddingHorizontal: SPACE.md, borderRadius: RADIUS.sm }}
+          style={{ flexDirection: "row", alignItems: "center", justifyContent: "center", gap: SPACE.sm, flexShrink: 1, minWidth: 0, paddingHorizontal: SPACE.sm, borderRadius: RADIUS.sm }}
           focusVisibleStyle={focusRing(-3)}
         >
           {tab.icon === undefined ? null : <Icon name={tab.icon} size={14} color={() => (on(tab) ? UI.text : UI.textTertiary)} />}
@@ -248,7 +248,7 @@ export function Progress(props: { label: string; value: Live<number | null>; sho
 
 const MODAL_WIDTH = { sm: 360, md: 520, lg: 760 } as const;
 
-export function Modal(props: { open: Live<boolean>; title: string; onClose: () => void; size?: keyof typeof MODAL_WIDTH; footer?: JSX.Element; children?: JSX.Element; testID?: string }) {
+export function Modal(props: { open: Live<boolean>; title: string; onClose: () => void; size?: keyof typeof MODAL_WIDTH; closeLabel?: string; footer?: JSX.Element; children?: JSX.Element; testID?: string }) {
   return (
     <Dialog
       testID={props.testID}
@@ -266,7 +266,7 @@ export function Modal(props: { open: Live<boolean>; title: string; onClose: () =
         <Text role="header" style={{ ...TYPE.title, flexGrow: 1, flexShrink: 1, color: UI.text, numberOfLines: 1 }}>
           {props.title}
         </Text>
-        <IconButton icon="close" label="Close" shortcut="escape" onPress={props.onClose} />
+        <IconButton icon="close" label={props.closeLabel ?? "Close"} shortcut="escape" onPress={props.onClose} />
       </View>
       <View style={{ flexShrink: 1, minHeight: 0, paddingHorizontal: SPACE.xl, paddingBottom: SPACE.xl }}>{props.children}</View>
       {props.footer === undefined ? null : (

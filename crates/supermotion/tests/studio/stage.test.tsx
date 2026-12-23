@@ -3,7 +3,6 @@ import { badgeItemAlign, blendStyle, boxEffects, edgeClip, filterStyle, imageBox
 import { defaultLayer, evalLayerAtFrame, parseStudioSidecar, type StudioLayer, type StudioTransition } from "../../../../tsx/native-studio-state.ts";
 import { TRACKS } from "../../../../tsx/native-studio-kit";
 import superset from "../fixtures/studio/superset-sidecar.json";
-import { SHORTCUT_HELP, boundShortcuts } from "../../../../tsx/native-studio-shortcuts.tsx";
 
 const COMP = { width: 320, height: 180 };
 const HANDLES = ["nw", "n", "ne", "e", "se", "s", "sw", "w"];
@@ -413,7 +412,7 @@ test("a line shape draws its shadow, a press maps from the page position, and th
   const press = { position: { x: 60, y: 60 }, pagePosition: { x: 588, y: 302 } };
   expect([stagePoint(press, { x: 12, y: 12 }), stagePoint(press, null)]).toEqual([{ x: 576, y: 290 }, { x: 60, y: 60 }]);
   await app.press("label:? Shortcuts");
-  expect([app.texts().includes("Step a frame, or nudge the selection"), app.texts().includes("Step 10 frames, or nudge 10 px"), app.texts().some((t) => t.startsWith("Deselect"))]).toEqual([true, true, true]);
+  expect(["Move right 1 px", "Next frame", "Deselect"].map((title) => app.texts().includes(title))).toEqual([true, true, true]);
 });
 
 test("the stage says why it falls back to the system font, and never throws", async () => {
@@ -463,17 +462,17 @@ test("keyboard shortcuts switch tools, zoom and tabs", async () => {
   expect(text(app, "id:harness-zoom")).toBe("0.5");
   await app.keyboard.press("f");
   expect(text(app, "id:harness-zoom")).toBe("fit");
-  for (const [key, tab] of [["1", "inspector"], ["2", "animate"], ["3", "layers"], ["4", "project"]]) {
+  for (const [key, tab] of [["1", "inspector"], ["2", "animate"], ["3", "markers"], ["4", "history"], ["5", "problems"]]) {
     await app.keyboard.press(key);
     expect([key, text(app, "id:harness-tab")]).toEqual([key, tab]);
   }
-  expect([app.count("id:stage-grid"), app.count("id:stage-safe")]).toEqual([0, 1]);
+  expect([app.count("id:stage-grid"), app.count("id:stage-safe")]).toEqual([0, 0]);
   await app.keyboard.press("g");
   await app.keyboard.press("s");
-  expect([app.count("id:stage-grid"), app.count("id:stage-safe")]).toEqual([1, 0]);
+  expect([app.count("id:stage-grid"), app.count("id:stage-safe")]).toEqual([1, 1]);
   await app.keyboard.press("g");
   await app.keyboard.press("s");
-  expect([app.count("id:stage-grid"), app.count("id:stage-safe")]).toEqual([0, 1]);
+  expect([app.count("id:stage-grid"), app.count("id:stage-safe")]).toEqual([0, 0]);
 });
 
 test("keyboard shortcuts seek, nudge, mark, loop and play", async () => {
@@ -486,12 +485,12 @@ test("keyboard shortcuts seek, nudge, mark, loop and play", async () => {
   await app.keyboard.press("left");
   expect(text(app, "id:harness-frame")).toBe("10");
   await app.keyboard.press("up");
-  expect(text(app, "id:harness-frame")).toBe("10");
+  expect(text(app, "id:harness-frame"), "the edit before the playhead").toBe("0");
   await app.keyboard.press("l");
   expect(text(app, "id:harness-loop")).toBe("true");
   await app.keyboard.press("space");
   expect(text(app, "id:harness-playing")).toBe("true");
-  await app.waitUntil(() => text(app, "id:harness-frame") !== "10", { timeout: 5000 });
+  await app.waitUntil(() => text(app, "id:harness-frame") !== "0", { timeout: 5000 });
   await app.keyboard.press("space");
   expect(text(app, "id:harness-playing")).toBe("false");
   await app.keyboard.press("l");
@@ -612,14 +611,6 @@ test("the shape mount key carries every value the canvas reads", () => {
   const layer = { ...defaultLayer("shape", "ellipse", 30), id: "layer-1", width: 89.6, height: 72, box: { fill: "#86aaff", stroke: null, strokeWidth: 2, radius: null } };
   expect(shapeKey(layer)).toBe("layer-1-ellipse-5-0.45-86aaff-none-200-8960-7200");
   expect(new Set([shapeKey({ ...layer, box: { ...layer.box, fill: "#34d399" } }), shapeKey({ ...layer, box: { ...layer.box, stroke: "#ffffff", strokeWidth: 4 } }), shapeKey({ ...layer, width: 90 }), shapeKey({ ...layer, shape: "star" }), shapeKey({ ...layer, shape: "star", starPoints: 8 }), shapeKey(layer)]).size).toBe(6);
-});
-
-test("every shortcut the modal lists is bound, every binding is listed (or is the Shift form of one), and no key is listed twice", () => {
-  const listed = SHORTCUT_HELP.flatMap((group) => group.entries.flatMap((entry) => entry.keys)).sort();
-  const covered = new Set([...listed, ...listed.map((keystroke) => `shift+${keystroke}`)]);
-  expect(boundShortcuts().every((keystroke) => covered.has(keystroke))).toBe(true);
-  expect(listed.every((keystroke) => boundShortcuts().includes(keystroke))).toBe(true);
-  expect(new Set(listed).size).toBe(listed.length);
 });
 
 test("a rotated layer is hit in its drawn box on the stage, and a corner drag resizes it along its own axes", async () => {

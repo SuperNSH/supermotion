@@ -243,7 +243,7 @@ const SHAPE: Rowed[] = [
   plain("head-angle", "Head angle", "shape", shaped("arrow"), (layer) => layer.headAngle, (headAngle) => ({ headAngle }), { min: MIN_HEAD_ANGLE, max: MAX_HEAD_ANGLE, unit: "°", initial: 30, slider: true, words: "arrow" }),
 ];
 
-export const TEXT_COLOR = trackedColor("color", "Color", "text", "color", { words: "text fill colour" });
+export const TEXT_COLOR = trackedColor("color", "Colour", "text", "color", { words: "text fill colour" });
 export const FONT_FAMILY = choice("font-family", "Font", "text", texted, STUDIO_FONT_FAMILIES.map((family) => ({ value: family, label: family })), (layer) => layer.text?.fontFamily ?? "", (fontFamily) => ({ text: { fontFamily } }), { words: "typeface family" });
 export const FONT_WEIGHT = choice("font-weight", "Weight", "text", texted, Object.entries(WEIGHT_CAPTIONS).map(([value, label]) => ({ value, label })), (layer) => String(layer.text?.fontWeight ?? 400), (weight) => ({ text: { fontWeight: Number(weight) } }), { words: "bold light" });
 
@@ -256,7 +256,7 @@ const TEXT: Rowed[] = [
   tracked("letter-spacing", "Letter spacing", "text", "letterSpacing", { min: MIN_LETTER_SPACING, max: MAX_LETTER_SPACING, step: 0.1, unit: "px", initial: 0, words: "tracking kerning" }),
   choice("align", "Align", "text", texted, [
     { value: "left", label: "Align text left", icon: "textLeft" },
-    { value: "center", label: "Center text", icon: "textCenter" },
+    { value: "center", label: "Centre text", icon: "textCenter" },
     { value: "right", label: "Align text right", icon: "textRight" },
   ], (layer) => layer.text?.align ?? "left", (align) => ({ text: { align: align as StudioTextStyle["align"] } }), { segmented: true, words: "alignment horizontal" }),
   choice("vertical-align", "Vertical", "text", ({ kind }) => kind === "text" || kind === "caption", [
@@ -314,7 +314,7 @@ function shadowRows(index: number): Rowed[] {
   const offset = (key: "x" | "y", label: string): NumberSpec =>
     plain(`${id}-${key}`, `${title} ${label}`, "shadow", has, (layer) => shadow(layer)[key], patch(key), { min: -MAX_COORDINATE, max: MAX_COORDINATE, unit: "px", initial: DEFAULT_SHADOW[key], words: "offset" });
   return [
-    { type: "color", id: `${id}-color`, label: `${title} Color`, caption: "Color", section: "shadow", takes: has, read: (layer) => shadow(layer).color, edit: (layer, value) => ({ patch: patch("color")(value, layer) }), initial: DEFAULT_SHADOW.color, words: "colour" },
+    { type: "color", id: `${id}-color`, label: `${title} Colour`, caption: "Colour", section: "shadow", takes: has, read: (layer) => shadow(layer).color, edit: (layer, value) => ({ patch: patch("color")(value, layer) }), initial: DEFAULT_SHADOW.color, words: "colour" },
     pair(`${id}-offset`, "Offset", ["X", "Y"], [offset("x", "X"), offset("y", "Y")]),
     plain(`${id}-blur`, `${title} Blur`, "shadow", has, (layer) => shadow(layer).blur, patch("blur"), { min: 0, max: MAX_SHADOW_BLUR, unit: "px", initial: DEFAULT_SHADOW.blur, slider: true, caption: "Blur" }),
     { type: "switch", id: `${id}-inset`, label: `${title} Inside`, caption: "Inside", section: "shadow", words: "inner inset", takes: (traits) => has(traits) && rounded(traits), read: (layer) => shadow(layer).inset, edit: (layer, value) => ({ patch: patch("inset")(value, layer) }), initial: false },
@@ -339,7 +339,7 @@ export const FILTER_FIELDS: readonly NumberSpec[] = [
   filterField("hue", "Hue", { min: -MAX_HUE, max: MAX_HUE, unit: "°", origin: 0 }),
   filterField("grayscale", "Grayscale", SHARE),
   filterField("sepia", "Sepia", SHARE),
-  filterField("invert", "Invert colors", SHARE),
+  filterField("invert", "Invert colours", SHARE),
 ];
 
 const masked = (traits: Traits): boolean => traits.mask;
@@ -398,7 +398,7 @@ const AUDIO: Rowed[] = [
 
 const CAPTION: Rowed[] = [
   choice("cue-style", "Highlight", "caption-style", captioned, Object.entries(CUE_STYLE_CAPTIONS).map(([value, label]) => ({ value, label })), (layer) => layer.caption?.style ?? "plain", (style) => ({ caption: { style: style as NonNullable<StudioLayer["caption"]>["style"] } }), { initial: "plain", words: "karaoke word pop" }),
-  { type: "color", id: "active-color", label: "Word color", section: "caption-style", takes: captioned, read: (layer) => layer.caption?.activeColor ?? DEFAULT_ACTIVE_COLOR, edit: (_, activeColor) => ({ patch: { caption: { activeColor } } }), initial: DEFAULT_ACTIVE_COLOR, words: "active highlight colour" },
+  { type: "color", id: "active-color", label: "Word colour", section: "caption-style", takes: captioned, read: (layer) => layer.caption?.activeColor ?? DEFAULT_ACTIVE_COLOR, edit: (_, activeColor) => ({ patch: { caption: { activeColor } } }), initial: DEFAULT_ACTIVE_COLOR, words: "active highlight colour" },
 ];
 
 type EdgeName = "in" | "out";

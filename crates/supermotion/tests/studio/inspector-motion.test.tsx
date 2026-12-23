@@ -30,9 +30,9 @@ test("the diamond adds a keyframe with the value shown, walks the keyframes and 
 test("a colour animates like a number", async () => {
   const app = await inspector({ height: 1200 });
   await obey(app, load(text("t", { color: "#000000" })), select("t"));
-  await app.press("label:Add keyframe on Color");
+  await app.press("label:Add keyframe on Colour");
   await obey(app, seek(30));
-  await app.press("label:Add keyframe on Color");
+  await app.press("label:Add keyframe on Colour");
   expect(layerOf(await state(app), "t").colorKeyframes.color?.map(({ frame, value }) => [frame, value])).toEqual([[0, "#000000"], [30, "#000000"]]);
 });
 

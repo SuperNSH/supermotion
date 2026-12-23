@@ -4,6 +4,7 @@ import {
   applyAffine,
   clamp,
   cornerRadii,
+  DEFAULT_MASK,
   lockedIn,
   multiply,
   originOf,
@@ -38,10 +39,8 @@ function shift(x: number, y: number): Affine {
   return [1, 0, 0, 1, x, y];
 }
 
-export function maskTarget(item: StageLayer): GripTarget | null {
-  const { mask } = item.layer;
-  if (mask === null) return null;
-  const area = maskArea(mask, item.placed.width, item.placed.height);
+export function maskTarget(item: StageLayer): GripTarget {
+  const area = maskArea(item.layer.mask ?? DEFAULT_MASK, item.placed.width, item.placed.height);
   return { id: "mask", kind: "mask", matrix: multiply(item.matrix, shift(area.left, area.top)), width: area.right - area.left, height: area.bottom - area.top, rotates: false };
 }
 
@@ -118,16 +117,15 @@ export function radiusDotAt(item: StageLayer, point: Point, scale: number): Hand
   return radiusDots(item, scale).find(({ at }) => Math.hypot(at.x - point.x, at.y - point.y) * scale <= RADIUS_REACH)?.corner ?? null;
 }
 
-export function featherDot(item: StageLayer, scale: number): Point | null {
-  const { mask } = item.layer;
-  if (mask === null) return null;
+export function featherDot(item: StageLayer, scale: number): Point {
+  const mask = item.layer.mask ?? DEFAULT_MASK;
   const area = maskArea(mask, item.placed.width, item.placed.height);
   const across = Math.hypot(item.matrix[0], item.matrix[1]) * scale || 1;
   return applyAffine(item.matrix, area.right + mask.feather + FEATHER_GAP / across, (area.top + area.bottom) / 2);
 }
 
 export function featherFrom(item: StageLayer, local: Point, scale: number): number {
-  const area = maskArea(item.layer.mask as NonNullable<StudioLayer["mask"]>, item.placed.width, item.placed.height);
+  const area = maskArea(item.layer.mask ?? DEFAULT_MASK, item.placed.width, item.placed.height);
   const across = Math.hypot(item.matrix[0], item.matrix[1]) * scale || 1;
   return Math.max(0, Math.round(local.x - area.right - FEATHER_GAP / across));
 }

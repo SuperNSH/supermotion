@@ -6,8 +6,10 @@ import { previewState } from "../../../../tsx/preview.ts";
 import { setPreviewView } from "../../../../tsx/host";
 import { createStudioStore, saveStudioSidecar, type StudioStore } from "../../../../tsx/native-studio-store";
 import { StudioStage, loadStudioFonts } from "../../../../tsx/native-studio-stage";
-import { ShortcutsModal, shortcutsOpen, useStudioShortcuts } from "../../../../tsx/native-studio-shortcuts";
-import { INK, LABEL, StudioButton } from "../../../../tsx/native-studio-ui";
+import { appOf } from "../../../../tsx/native-studio-app";
+import { ShortcutsModal, useStudioShortcuts } from "../../../../tsx/native-studio-shortcuts";
+import { UI } from "../../../../tsx/native-studio-kit";
+import { StudioButton } from "./button";
 import superset from "../fixtures/studio/superset-sidecar.json";
 
 function Scene() {
@@ -160,7 +162,7 @@ function Controls(props: { store: StudioStore }) {
         {button("Badge tool", () => tool("badge"), 84)}
         {button("Hand tool", () => tool("hand"), 80)}
         {button("Razor tool", () => tool("razor"), 84)}
-        {button("? Shortcuts", () => shortcutsOpen.set(true), 84)}
+        {button("? Shortcuts", () => appOf(store).dialog.set("shortcuts"), 84)}
       </View>
       <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
         {button("Add animated text", addAnimatedText, 120)}
@@ -209,8 +211,8 @@ function Readout(props: { store: StudioStore }) {
   const number = (value: number): string => String(Number(value.toFixed(3)));
   const cell = (label: string, id: string, text: () => string): JSX.Element => (
     <View style={{ flexDirection: "row", gap: 4, alignItems: "baseline" }}>
-      <Text style={{ ...LABEL, lineHeight: 14 }}>{label}</Text>
-      <Text testID={id} style={{ color: INK.text, fontSize: 11, lineHeight: 14, fontVariant: ["tabular-nums"], numberOfLines: 1 }}>
+      <Text style={{ color: UI.textSecondary, fontSize: 11, lineHeight: 14 }}>{label}</Text>
+      <Text testID={id} style={{ color: UI.text, fontSize: 11, lineHeight: 14, fontVariant: ["tabular-nums"], numberOfLines: 1 }}>
         {text()}
       </Text>
     </View>
@@ -247,7 +249,7 @@ function Harness() {
       <StudioStage store={store} style={{ flex: 1 }} />
       <Readout store={store} />
       <Controls store={store} />
-      <If when={shortcutsOpen()}>{() => <ShortcutsModal onClose={() => shortcutsOpen.set(false)} />}</If>
+      <If when={appOf(store).dialog() === "shortcuts"}>{() => <ShortcutsModal onClose={() => appOf(store).dialog.set(null)} />}</If>
     </View>
   );
 }

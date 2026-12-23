@@ -1,9 +1,9 @@
-import { computed, type JSX } from "nsh";
+import { computed, View, type JSX } from "nsh";
 
 import { fieldsIn, NO_COLOR, rowsOf, type AnyField, type ChoiceSpec, type ColorSpec, type Field, type NumberSpec, type PairSpec, type Rowed, type SwitchSpec } from "./native-studio-inspector-fields";
 import type { InspectorCommand } from "./native-studio-inspector-commands";
 import type { EditStep, InspectorSession, Takes } from "./native-studio-inspector-session";
-import { Button, ColorField, IconButton, NumberField, NumberRow, PropertyGrid, PropertyRow, Section, Segmented, Select, setSectionOpen, SliderRow, Switch, type KeyframeSlot, type NumberFieldProps, type RowExtras, type SelectOption } from "./native-studio-kit";
+import { Button, ColorField, IconButton, NumberField, NumberRow, PropertyGrid, PropertyRow, Section, Segmented, Select, setSectionOpen, SliderRow, SPACE, Switch, type KeyframeSlot, type NumberFieldProps, type RowExtras, type SelectOption } from "./native-studio-kit";
 import { isColorProp, solidFill, type TrackProp } from "./native-studio-state";
 import type { StudioStore } from "./native-studio-store";
 
@@ -95,18 +95,20 @@ export function PairRow(props: { session: InspectorSession; pair: PairSpec }) {
   const resets = pair.fields.filter(({ initial }) => initial !== undefined);
   const changed = computed(() => resets.some((field) => session.changed(field)));
   const keyframe = keyframeSlot(session, pair.label, tracks, first.takes);
-  const box = (field: NumberSpec, prefix: string) => ({ ...numberProps(session, field, step), unit: field.unit === "px" ? undefined : field.unit, prefix, grow: true });
+  const tight = pair.middle !== undefined;
+  const box = (field: NumberSpec, prefix: string) => ({ ...numberProps(session, field, step), unit: tight || field.unit === "px" ? undefined : field.unit, prefix, grow: true });
   const [left, right] = [box(first, pair.prefixes[0]), box(second, pair.prefixes[1])];
   return (
     <PropertyRow
       label={pair.label}
+      caption={tight && first.unit === "%" ? `${pair.label} %` : undefined}
       disabled={session.locked}
       changed={changed}
       onReset={() => session.once(`Reset ${pair.label.toLowerCase()}`, () => session.reset(resets))}
       keyframe={keyframe}
     >
       <NumberField {...left} />
-      {pair.middle?.()}
+      {tight ? <View style={{ marginHorizontal: -SPACE.xs }}>{pair.middle?.()}</View> : null}
       <NumberField {...right} />
     </PropertyRow>
   );

@@ -3,8 +3,9 @@ import { currentWindow } from "nsh/desktop";
 
 import { CompositionStage } from "./player";
 import { TYPE, UI } from "./native-studio-kit";
-import { studioHost } from "./native-studio-host";
-import type { StudioStore } from "./native-studio-store";
+import { mediaDrag } from "./native-studio-media-add";
+import { stagedEntries } from "./native-studio-props";
+import { studioHost, type StudioStore } from "./native-studio-store";
 import { emptyMenu, guideMenu, layerMenu, popup } from "./native-studio-stage-commands";
 import { createStageDrop } from "./native-studio-stage-drop";
 import { CompareWipe, ExactLayer, useExactView, type ExactHost, type ExactView } from "./native-studio-stage-exact";
@@ -17,7 +18,7 @@ import { OverlayLayers, type LayerScene } from "./native-studio-stage-layers";
 import { useStageSound } from "./native-studio-stage-media";
 import { endTextEdit } from "./native-studio-stage-session";
 import { TextEditor } from "./native-studio-stage-text";
-import { insideGroup, leaveGroup, leaveMode, measurePicture, PASTEBOARDS, placementOf, setView, stageSettings } from "./native-studio-stage-view";
+import { holdUnread, insideGroup, leaveGroup, leaveMode, measurePicture, PASTEBOARDS, placementOf, setView, stageSettings } from "./native-studio-stage-view";
 import { timelineOf } from "./native-studio-timeline-model";
 import { fitStage } from "./playback";
 
@@ -54,11 +55,8 @@ function StagePicture(props: { store: StudioStore; exact: ExactView; placed: () 
     const now = player.frame();
     return player.playing() ? now - (now % (1 / quality())) : now;
   });
-  const scene: LayerScene = { layers: store.layers, size, player, frame, editing: () => editing()?.id ?? null, audible: (layer) => timelineOf(store).audible(layer), measured: (src, natural) => untracked(() => measurePicture(store, src, natural)) };
-  const stages = () => {
-    const current = entry();
-    return current === undefined ? [] : [current];
-  };
+  const scene: LayerScene = { layers: store.layers, size, player, frame, editing: () => editing()?.id ?? null, audible: (layer) => timelineOf(store).audible(layer), measured: (src, natural) => untracked(() => measurePicture(store, src, natural)), unread: (id) => holdUnread(store, id) };
+  const stages = stagedEntries(store);
   const covered = () => exact.shown() !== null && !compare();
   return (
     <View
@@ -67,7 +65,7 @@ function StagePicture(props: { store: StudioStore; exact: ExactView; placed: () 
     >
       <View testID="stage-live" style={{ width: size()?.width, height: size()?.height, transform: `scale(${placed().scale})`, transformOrigin: "top left", overflow: "hidden", opacity: covered() ? 0 : 1 }}>
         <View style={{ ...FILL, ...NONE }}>
-          <Each of={stages()} key={(item) => item.id}>
+          <Each of={stages()}>
             {(item) => <CompositionStage entry={item()} frame={frame} />}
           </Each>
         </View>
@@ -274,6 +272,7 @@ export function StudioStage(props: { store: StudioStore; style?: ViewStyle; host
         }}
         onBlur={() => settings.spaceHeld.set(false)}
         onPressDown={(e: PressEvent) => {
+          settings.lastPressed.set("stage");
           fix(e);
           gestures.press(pressAt(e, e.modifiers));
         }}
@@ -301,6 +300,7 @@ export function StudioStage(props: { store: StudioStore; style?: ViewStyle; host
           setView(store, zoomAround({ zoom: store.zoom(), pan: store.pan() }, locate(e), settings.box(), store.comp(), placed().scale * (1 + e.delta)));
         }}
         onContextMenu={menuAt}
+        canDrop={(value) => mediaDrag(value) !== null}
         onDragOver={(e) => drop.over(e.value, e)}
         onDragLeave={drop.leave}
         onDrop={(e) => void drop.drop(e.value, e)}
