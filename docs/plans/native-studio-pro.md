@@ -152,6 +152,7 @@ Beside `layers` and `markers`: `guides: { x: number[], y: number[] }` (compositi
 | `filmstrip` | `{ path, from, to, count, height }` | `{ image, columns, width, height }` |
 | `waveform` | `{ path, from, to, buckets }` | `{ peaks: number[] }` (0..1) |
 | `importFile` | `{ name, source }` (an absolute path the user picked) | `{ path }` in `assets/`, a free name |
+| `importParts` | `{ name, parts }`, files the window wrote to `.supermotion/studio/requests/` in order | `{ path }`, as `importFile` |
 | `frame` | `{ composition, frame, scale, document, props }` | `{ image, width, height }`: the renderer's own pixels, the unsaved document included |
 | `check` | `{ composition, document, props, every? }` | `{ findings: [{ code, severity, message, frame, end?, node?, box?, fix? }] }` |
 | `captions` | `{ path, fps }` | `{ cues }` from SRT, VTT, Whisper or ElevenLabs JSON |
@@ -187,4 +188,13 @@ whose progress lines drive the bar; closing the pipe or `kill()` cancels it.
 | `native-studio-host.ts` | client of `studio-host` |
 | `native-studio-timeline*.ts(x)` | the dock: tracks, clips, ruler, drags, menus and commands |
 | `native-studio-graph*.ts(x)` | the dock's curve view |
+| `native-studio.tsx`, `-top-bar.tsx` | the window: bars, panels, dialogs and what each is given |
+| `native-studio-app.ts` | one window's state: media, exports, safety, dialogs |
+| `native-studio-app-commands.ts`, `-bindings.ts`, `-shortcuts.tsx` | the command list, the commands of the stage and the dock in it, menus, keys and rebinding |
+| `native-studio-media.ts`, `-media-add.ts`, `-media-bin.tsx` | project files, import, adding a file as a layer, use counts, missing files |
+| `native-studio-library.ts`, `-library-panels.tsx`, `-drop.tsx` | text, shapes, elements, effects, transitions; what a drop does |
+| `native-studio-render-queue.ts`, `-export-dialog.tsx` | export settings, `render` arguments, the queue |
+| `native-studio-safety.ts`, `-files.ts` | recovery, versions, changes on disk, atomic writes |
+| `native-studio-prefs.ts`, `-stage-prefs.ts`, `-timeline-prefs.ts` | stored preferences, layout, stage and dock settings |
+| `native-studio-side-panels.tsx`, `-dialogs.tsx`, `-notices.tsx` | history, markers, problems; preferences, help, versions; error notices |
 | `native-studio-inspector*.ts(x)` | the sidebar: properties, motion, captions, style presets and commands |

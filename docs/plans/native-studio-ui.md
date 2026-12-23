@@ -1,8 +1,6 @@
 # Native studio: tokens, icons and controls
 
-New studio screens import from `tsx/native-studio-kit.tsx` and nothing else for their look. `tsx/native-studio-ui.tsx`
-is the old set (`INK`, `StudioButton`, `Kbd`); it stays until the last screen that uses it is rewritten.
-
+New studio screens import from `tsx/native-studio-kit.tsx` and nothing else for their look.
 See every control in `crates/supermotion/tests/studio/uikit.tsx`. In `crates/supermotion/tests/studio`:
 
 ```sh
@@ -65,7 +63,7 @@ Parts of a composite add a suffix to its `testID`: `x-input`, `opacity-number`, 
 | `TextField` | `value`, `onChange`, `onSubmit`, `placeholder`, `lines`, `invalid` | |
 | `SearchField` | `value`, `onChange`, `placeholder` | Escape clears, then leaves |
 | `Select` | `options` { value, label, group?, icon?, labelStyle? }, `value`, `onChange`, `preview`, `searchable`, `width` | searches long lists by itself |
-| `ColorField`, `ColorPanel` | `value`, `onChange`, `swatches`, `alpha`, `compact` | `ColorPanel` is the popover's content |
+| `ColorField`, `ColorPanel` | `value`, `onChange`, `swatches`, `alpha`, `compact` | `ColorPanel` is the popup's content. The popup is a `Dialog`: a `Popover`'s text fields get no keys on macOS |
 | `GradientEditor` | `value` { angle, stops }, `onChange`, `swatches` | press the bar to add, pull a stop off to delete |
 | `AngleField` | `value`, `onChange` | Shift snaps to 15° |
 | `CurveEditor` | `value` [x1, y1, x2, y2], `onChange`, `presets` | |
@@ -77,7 +75,7 @@ Parts of a composite add a suffix to its `testID`: `x-input`, `opacity-number`, 
 | `TabBar` | `tabs` { value, label, icon? }, `value`, `onChange` | inside `PanelHeader` |
 | `ScrollArea` | `horizontal`, `contentStyle`, `scrollRef`, `onScroll` | |
 | `SplitPane`, `Pane` | `axis`, `onResize`; `size`, `minSize`, `maxSize`, `fixed` | |
-| `Modal` | `open`, `title`, `onClose`, `size` sm, md, lg, `footer` | Escape closes |
+| `Modal` | `open`, `title`, `onClose`, `size` sm, md, lg, `footer`, `closeLabel` | Escape closes; `closeLabel` names the close button when the footer has a Close too |
 | `toast`, `ToastHost` | { title, message, tone, action, timeout }; `bottom` | one host per window; `danger` stays until dismissed |
 | `Progress` | `value` 0 to 1, or `null` for unknown | |
 | `EmptyState` | `icon`, `title`, `message`, `action` | no `label` |

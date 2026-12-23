@@ -259,7 +259,7 @@ so a reload of the composition keeps it. The stage renders the selected composit
 playhead, so `<Sequence>`, `<Loop>` and `<Freeze>` run unchanged. The preview posts nothing to a host. The playhead
 arithmetic is pure (`tsx/playback.ts`).
 
-`tsx/native-studio.tsx` is the window's view: a top bar, the stage, a dock and a sidebar. The stage draws the
+`tsx/native-studio.tsx` is the window's view: a top bar, a left panel, the stage, a right panel and the dock. The stage draws the
 composition through `CompositionStage`, then the overlay layers and the guides in a sibling view over it, all inside
 one scaled, clipped frame. A group's children are nested in the group's view. The [stage section](#studio-stage) describes it. Overlay layers live in the studio store in
 composition pixels and frames, save to `<entry>.studio.json` and are not written back to the entry.
@@ -279,9 +279,23 @@ the app is the preview, which the dock shows as a row per sequence; a render nev
 The window's tokens, icons and controls are in `tsx/native-studio-kit.tsx`, which exports one file per job
 (`native-studio-theme.ts`, `-icons`, `-number`, `-keys`, `-buttons`, `-fields`, `-color`, `-curve`, `-panels`,
 `-commands`). They style `nsh/base` and take values or accessors, so a change redraws only what reads it.
-[docs/plans/native-studio-ui.md](plans/native-studio-ui.md) is the reference. `tsx/native-studio-ui.tsx` holds the older
-controls, whose colours come from the same tokens. A file that preview needs is listed in `PREVIEW_FILES`
+[docs/plans/native-studio-ui.md](plans/native-studio-ui.md) is the reference. A file that preview needs is listed in `PREVIEW_FILES`
 (`crates/supermotion/src/preview.rs`).
+
+Every command is in one list, `studioCommandList` (`native-studio-app-commands.ts`), which drives the macOS menu bar, the
+context menus, the palette and the keys. `native-studio-bindings.ts` joins the lists of the stage, the dock and the inspector; each command is defined in one of them.
+Rebound keys, preferences, panel sizes and the settings of the dock and the stage are stored per user with NSH's `Storage`,
+never in the project. What a file becomes when it is added, from the media panel or by a drop, is in
+`native-studio-media-add.ts`.
+
+`native-studio-safety.ts` guards the document. A save writes a temporary file and renames it. Unsaved edits are written to
+`.supermotion/recovery/` and offered again when the window opens after a crash; each save is also kept in
+`.supermotion/versions/`. Before a save the sidecar is compared with what was last read, so a change made by another program
+asks instead of being overwritten.
+
+An export (`native-studio-render-queue.ts`) copies the document to `.supermotion/exports/` and runs `supermotion render
+--json --stop-with-stdin` on the copy, so editing goes on while it runs. Exports run one at a time, and closing the pipe
+cancels one.
 
 The dock is `native-studio-timeline.tsx`. `-timeline-model.ts` holds its state for one store (view, rows, folds, drag
 feedback), and `-rows`, `-math`, `-hit` and `-edits` are pure. `-headers`, `-clips`, `-ruler` and `-bar` draw it, and
@@ -291,14 +305,17 @@ identity until its layer changes. A drag replays its actions over the document a
 `-media.ts` asks the studio host for film strips and waveforms in fixed chunks of the visible range, four at a time.
 `native-studio-graph.tsx` is the curve view of the same dock.
 
-The sidebar is `native-studio-inspector.tsx`. `-inspector-fields.ts` lists every property once: its label, section, search
+The right panel is `RightPanel` in `native-studio-side-panels.tsx`: one row of tabs, driven by the store's `activeTab`, for
+Style, Motion, Markers, History and Problems. Layers are listed in the left panel only. Style and Motion are the inspector,
+`native-studio-inspector.tsx`. `-inspector-fields.ts` lists every property once: its label, section, search
 words, which layers take it, how to read and write it, its default and its keyframe track. `-inspector-rows.tsx` draws a
 row from that entry, and the other files (`-transform`, `-appearance`, `-text`, `-media`, `-captions`, `-motion`,
-`-presets`, `-composition`, `-project`) add what a plain row cannot do. `-inspector-session.ts` holds the state of one
-store's sidebar and turns each control's begin, change and end into one undo step; Escape sends `CANCEL_GESTURE`.
+`-presets`, `-composition`) add what a plain row cannot do. `-inspector-session.ts` holds the state of one
+store's inspector and turns each control's begin, change and end into one undo step; Escape sends `CANCEL_GESTURE`.
 `-inspector-commands.ts` lists what a menu, a palette or a shortcut can run. A control reads the playhead only when its
 property is animated. In a component, make a `computed` in a `const` and pass it: a call written inside a JSX attribute
-runs again on every read of the prop.
+runs again on every read of the prop. NSH frees a `computed` with the component that made it, so state the window shares
+(`inspectorSession`, `timelineOf`) is made in the window's root.
 
 Style presets are in `supermotion.styles.json` beside the entry, one file for the entries of a folder. Only the window
 reads it, so it cannot change a render. A file the window cannot read is named and left as it is.
@@ -336,10 +353,12 @@ WAV frames for `afplay` seeks or using `-ss`/`-volume`/`atempo` for `ffplay`).
   gets a view for each. A `ShaderEffect` cannot see a
   video, so a layer that holds one keeps to CSS masks and those two filters.
 - **What a frame wakes.** Each layer compares its box, transform and opacity with those of the frame before and keeps the old
-  value when they are equal. A playing frame redraws the layers that move in it, and a drag the layers it moves.
+  value when they are equal. `momentOf` tells which layers can look different at a frame: one that is off the stage, or that has no
+  keyframe, transition or footage running, is not woken. A playing frame redraws the layers that move in it, and a drag the layers it moves.
 - **Exact picture.** After 150 ms without an edit, a scrub or playback, the stage asks the host for the frame at its own
   pixel size with the unsaved document, and shows it once it is decoded. A request belongs to one document, frame, size and
-  source version; an answer for an older one is dropped, and any change shows the live stage again at once.
+  source version; an answer for an older one is dropped, and any change shows the live stage again at once. The host
+  leaves out a layer whose file is gone, so while one is in the frame the stage stays live, where its placeholder shows.
 - **Gestures.** A drag works from the values at the press and writes absolute ones with `PLACE_LAYERS`. It is one undo step;
   Escape sends `CANCEL_GESTURE`, which restores the document, the selection and the redo list.
 - **Media.** A paused video is sought to the layer's own time. While it plays, a video or a sound that is out of step with the
@@ -423,7 +442,8 @@ speak JSON lines over stdin and stdout; the methods are listed in
 - **Files** go to `.supermotion/studio/`, named by a hash of the source's path, size and modification time and of the
   request. Frames may take 192 MiB and media 320 MiB; the least recently used go first, and an `evicted` event names them.
 - **Paths** are relative to the project; `..`, absolute paths and links that leave it are refused. Only `importFile` takes
-  an absolute path, and it copies the file into `assets/` under a free name.
+  an absolute path, and it copies the file into `assets/` under a free name. NSH's file picker gives bytes and no path, so
+  the window writes them to `.supermotion/studio/requests/` in parts and `importParts` joins them.
 - **The end.** Closed stdin, a signal, or on macOS and Linux a parent that is gone ends the host and the ffmpeg processes
   it started.
 

@@ -111,46 +111,64 @@ Five OFL families ship inside `nsh-render` and render identically offline on eve
 
 ## 5. Native Studio & Embedded Player
 
-`supermotion preview ENTRY` opens the native studio: the composition plays live, and overlay layers are edited on top of it. It needs the `nsh` command. Saving a source file reloads the window and keeps the playhead.
+`supermotion preview ENTRY` opens the native studio: the composition plays live, and overlay layers are edited on top of it. It needs the `nsh` command. Saving a source file rebuilds the composition; on macOS the window then offers **Reload** (`Cmd+R`), which keeps the playhead.
 
 - **Stage, selecting:** click selects a layer, `Shift` adds, a second click on the same spot takes the layer below, `Cmd/Ctrl`-click takes a layer inside a group, and a drag on the empty stage selects what it touches. Double click enters a group or edits a text, badge or caption cue in place; `Esc` steps back out.
 - **Stage, transforming:** drag to move, eight handles resize (`Alt` from the centre, `Shift` keeps the ratio of shapes and frees that of images and video), the round handle rotates (`Shift` in steps), corner dots round a rectangle (`Alt`: only that corner), and the diamonds of an animated layer's path move its keyframes. Dragging snaps to the frame, thirds, guides, the grid, and the edges, gaps and sizes of other layers; hold `Cmd/Ctrl` or `Alt` to bypass, `Shift` to stay on one axis, `Esc` to cancel. The layer menu (right click) has crop, mask, flip, align and order.
 - **Stage, view:** 5% to 1600% zoom by pinch, `Cmd/Ctrl`-wheel or keys; `Space`-drag or the middle button pans. Rulers with guides, grid, checkerboard, and safe areas for TV, TikTok, Reels and Shorts. Drop a media file to add it where it lands, or on the Replace mark of a picture to swap its file.
-- **Live and exact:** the stage plays layers live, sound included, except pan, volume above 1, low-pass and high-pass, and audio speeds outside 0.5 to 2. The system's player decides how HDR video looks there. When it rests, the picture comes from the renderer (`Exact` in the corner), so judge colours, blending and masks on that. *Compare live and exact* splits the stage. A source error shows there with its file and line.
-- **Add strip:** Title, Subtitle, Lower third, Pill, Shape, Arrow.
+- **Live and exact:** the stage plays layers live, sound included, except pan, volume above 1, low-pass and high-pass, and audio speeds outside 0.5 to 2. The system's player decides how HDR video looks there. When it rests, the picture comes from the renderer (`Exact` in the corner), so judge colours, blending and masks on that. *Compare live and exact* splits the stage. A source error shows there with its file and line. While a file in the frame cannot be read the stage stays live and shows a placeholder in its place; an export stops and names the file.
+- **Top bar:** the menu (`Cmd/Ctrl+K` searches every command), composition, Save and undo, tools (Slip drags the source under a clip), grid and safe areas, workspace (Edit, Animate, Captions, Colour), panels, Export. Panels resize, close and keep their sizes.
+- **Media:** the project's files with thumbnails, length and use count; search, filter, sort, grid or list. Import with the button or drop files from the Finder; they are copied to `assets/`. Double-click adds at the playhead; a drag, or a file dropped on the stage or the timeline, lands where it is let go. Footage fills the frame, a picture keeps its own size unless it is larger than the frame. Right-click to replace, reveal or see where a file is used. A missing file is listed with **Relink**.
+- **Text, Shapes, Elements, Effects, Captions, Layers:** click a tile to add it at the playhead or apply it to the selection; drag it to place it. A new layer is selected and shows at once: titles and badges carry no transition, and after a tile that animates in the playhead moves to where the layer has arrived. **Layers** lists every layer to pick, hide, lock or search.
+- **History, Markers, Problems:** jump to any earlier state, write notes on markers, and list what `supermotion check` finds with the overlay included. A problem selects its layer or opens its source line.
 - **Timeline tracks:** a row per overlay layer, then one per `<Sequence name>` and one for the composition. Groups fold. A row's header has its name (double-click renames), eye and lock, and mute and solo where there is sound; drag a header to reorder it or to move it into or out of a group. Solo is kept for the session: playback follows it, a render does not. The gear sets the row height, the time format and how the view follows the playhead.
 - **Timeline clips:** drag to move, across rows too, and drag an edge to trim. `Shift`-click selects a range, `Cmd/Ctrl`-click adds one, and a drag from empty space selects what it touches. `Alt`-drag copies a clip; `Alt` on an edge rolls the cut to its neighbour, `Cmd/Ctrl` on an edge ripples what follows, and `Cmd/Ctrl+Alt`-drag slips the source under the clip. Holding `Shift` in a drag turns snapping off, and `Esc` takes the drag back. A selected clip shows handles for fades, volume and transitions. Right-click a clip, a keyframe, the ruler, a marker or empty space for its menu.
 - **Keyframes and curves:** the arrow beside a layer opens a lane per animated property. Keyframes select, drag, copy with `Alt` and stretch by the ends of the bar above a selection. The graph button shows the curves of the selection: drag a handle to write a `cubic-bezier` easing, or switch to Speed.
 - **Ruler:** drag to scrub, drag the in and out brackets or the range between them, and drag markers. `Cmd/Ctrl`-wheel zooms around the pointer, `Shift`-wheel scrolls sideways, and the ends of the bar under the tracks zoom.
-- **Sidebar tabs:** Style, Motion, Layers (reorder, lock, hide, align), Project (Save, Copy TSX, Export MP4).
-- **Style tab:** with nothing selected it shows the composition, a control for each of its props, and the markers. Size, frame rate, duration and background are set in the `<Composition>` tag; "Copy a size" copies the attributes to paste there. With layers selected it shows their properties; several layers show "Mixed" or a dash where they differ, and one entry changes them all (`+=10` adds to each). The search field filters properties, the dot beside a row resets it, and the diamond adds a keyframe. Numbers take arithmetic, times take frames, `1.5s` or `00:01.15`.
+- **Style tab:** with nothing selected it shows the composition, and a control for each of its props. Size, frame rate, duration and background are set in the `<Composition>` tag; "Copy a size" copies the attributes to paste there. With layers selected it shows their properties; several layers show "Mixed" or a dash where they differ, and one entry changes them all (`+=10` adds to each). The search field filters properties, the dot beside a row resets it, and the diamond adds a keyframe. Numbers take arithmetic, times take frames, `1.5s` or `00:01.15`.
 - **Media and captions:** replace a file, trim, change speed, play a video in reverse (it is then silent), choose how HDR is shown, set volume in dB, fades, a low-pass and a high-pass, or normalize the peak to -1 dB. "Picture" and "Picture zoom" place the picture in its box; put keyframes on them for a pan and zoom across a still. The stage's crop mode writes those and the box; for a stretched, masked or moving picture it writes a mask. The caption editor adds, splits, merges, deletes and times cues, and imports the project's SRT and VTT files.
 - **Look of a layer:** "Each corner" gives a rectangle, badge, image or video four radii. A layer takes up to 8 shadows, the first on top; those of the same four kinds can fall inside. The arrow beside a filter applies it before the one above. "Anchor" is the point the layer turns and scales about and is saved with it; "Measure from" only sets which point X and Y name.
 - **Motion tab:** in and out transitions with a delay, text presets with a preview button and a curve editor, loops written as keyframes, stagger over several layers, and the exact time and value of each keyframe. Copy and paste a whole animation or selected keyframes.
 - **Style presets:** save the look of a layer under a name and apply it to others. They are kept in `supermotion.styles.json` beside the entry, which a render never reads.
-- **Files:** Save writes `<entry>.studio.json`. `supermotion render|still|frames ENTRY --studio <entry>.studio.json` paints those layers. Copy TSX puts them on the clipboard as a TSX module. The file is `"format": 1` until a layer needs format 2: groups (`parent`), video, audio and caption layers, `filters`, `filterOrder`, `mask`, `scaleX`/`scaleY`, `anchor`, `corners`, `shadows`, `framing`, a transition `delay`, `lowpass`/`highpass`, `reverse`, `toneMapping`, outlined or animated text, keyframes on size, style, colour and framing, `cubic-bezier(...)`, `hold`, `bounceOut` and `elasticOut` easings, guides, marker colours and composition `props`. A format 1 file that holds one of those is refused with its path. Export MP4 writes `out/<composition>.mp4` beside the entry.
+- **Files:** Save writes `<entry>.studio.json`. `supermotion render|still|frames ENTRY --studio <entry>.studio.json` paints those layers. Copy TSX puts them on the clipboard as a TSX module. The file is `"format": 1` until a layer needs format 2: groups (`parent`), video, audio and caption layers, `filters`, `filterOrder`, `mask`, `scaleX`/`scaleY`, `anchor`, `corners`, `shadows`, `framing`, a transition `delay`, `lowpass`/`highpass`, `reverse`, `toneMapping`, outlined or animated text, keyframes on size, style, colour and framing, `cubic-bezier(...)`, `hold`, `bounceOut` and `elasticOut` easings, guides, marker colours and composition `props`. A format 1 file that holds one of those is refused with its path.
+- **Export** (`Cmd/Ctrl+E`): H.264, HEVC, ProRes, WebM, GIF, PNG frames, one picture or sound only, with size, frame rate, range (all, in to out, this frame), quality, encoder and sound. It runs `supermotion render` on a copy of the document, unsaved edits included, so editing goes on. Exports queue, and a failed one shows its log.
+- **Safety:** unsaved edits are copied to `.supermotion/recovery/` and offered after a crash. Every save is kept in `.supermotion/versions/` (File > Versions and copies). A sidecar changed by another program asks: keep, reload or compare. Closing with unsaved edits or a running export asks first.
+- **Without ffmpeg** the window says what still works and how to install it. Help > Check this computer shows what `supermotion doctor` finds.
+- **Capabilities:** `preview` adds what the window needs to the app's `nsh.json`: files in the project, running `supermotion`, clipboard, sound, the application menu, the file picker, notifications, and links to VS Code, Cursor and Zed.
 
 - **`--studio FILE`** also works on `strip`, `check`, `inspect`, `timeline`, `bench`, `batch`, `audio analyze` and `audio at`, and the MCP tools `still`, `render`, `strip`, `check`, `timeline`, `inspect`, `audio_analyze` and `audio_at` take a `studio` path inside the working folder. The layers' pictures, videos and sound are then part of what is painted, checked and measured. The document's `props` go over `defaultProps`, and `--props` over both. The file is not read unless you pass it.
 
 | Keys | Action |
 |---|---|
-| `V` `T` `R` `B` `H` `C` | Select, Text, Shape, Badge, Hand, Razor tool |
+| `V` `T` `R` `B` `H` `C` `Y` | Select, Text, Shape, Badge, Hand, Razor, Slip tool |
 | `Space` | Play or pause |
-| `←` `→` | Step 1 frame, or nudge the selection 1 px (`Shift`: 10) |
-| `↑` `↓` | Nudge the selection 1 px (`Shift`: 10) |
+| `←` `→` | Step 1 frame (`Shift`: 10); with a selection, after a click on the stage, nudge it 1 px (`Shift`: 10) |
+| `↑` `↓` | Previous and next edit; with a selection, after a click on the stage, nudge it 1 px (`Shift`: 10) |
 | `Home` `End` | First and last frame |
 | `I` `O` `L` | In point, out point, loop |
 | `M` | Add or remove a marker at the playhead (`Alt`-click a marker deletes it) |
 | `Cmd/Ctrl+Z`, `Cmd/Ctrl+Shift+Z` or `Cmd/Ctrl+Y` | Undo, redo |
-| `Cmd/Ctrl+C` `V` `D` `A` | Copy, paste, duplicate, select every layer |
-| `Cmd/Ctrl+Shift+K` | Split at the playhead |
-| `Backspace` or `Delete` | Delete the selection |
+| `Cmd/Ctrl+C` `X` `V` `D` `A` | Copy, cut, paste, duplicate, select every layer |
+| `Cmd/Ctrl+B`, `Cmd/Ctrl+Shift+B` | Split the selection, or every clip, at the playhead |
+| `Q` `W` | Trim the start or the end to the playhead |
+| `,` `.` | Move clips a frame earlier or later |
+| `Cmd/Ctrl+G`, `Cmd/Ctrl+Shift+G` | Group, ungroup |
+| `U` `J` `K` `Shift+G` | Keyframe lanes, previous and next keyframe, graph editor |
+| `Backspace` or `Delete` | Delete the selection (`Shift`: and close the gap) |
 | `[` `]` | Send backward, bring forward |
-| `Cmd/Ctrl+S` | Save the sidecar |
+| `Cmd/Ctrl+S`, `Cmd/Ctrl+Shift+S` | Save the sidecar, versions and copies |
+| `Cmd/Ctrl+E`, `Cmd/Ctrl+Shift+E`, `Cmd/Ctrl+I` | Export, export this frame, import media |
+| `Cmd/Ctrl+K`, `Cmd/Ctrl+,`, `F1` | Search commands, preferences, help |
+| `Cmd/Ctrl+Alt+[` `]` | Left panel, right panel |
 | `Esc` | Deselect and pick the Select tool |
 | `F`, `Cmd/Ctrl+0`, `Cmd/Ctrl+1` | Fit, 100%, 50% zoom |
-| `1` `2` `3` `4` | Style, Motion, Layers, Project tab |
+| `1` `2` `3` `4` `5` | Style, Motion, Markers, History, Problems |
 | `G` `S` `?` | Grid, safe areas, shortcut list |
+| `Shift+C` `Shift+R` `Shift+H` `Shift+V` | Crop, rulers, flip across, flip upside down |
+
+While a text field has the focus, `Cmd/Ctrl+A`, `C`, `X` and `V` edit its text; `Esc` leaves it.
+
+The shortcut list is searchable and rebinds keys; a key that is taken says by what.
 
 - **`supermotion preview --exact ENTRY`** is the old web studio. It is legacy, deprecated and no longer maintained. It still serves exact renderer frames in a browser; `?` there lists its keys. With `--host 0.0.0.0`, anyone on the LAN can trigger renders and save props.
 - **Embedded player (`supermotion/player`):** `<Player component width height fps durationInFrames controller? inputProps? inFrame? outFrame? loop? clickToPlay? spaceKey? onFrame? onEnded? />`, `<Thumbnail frame ... />`, and `createPlayerController()`.
