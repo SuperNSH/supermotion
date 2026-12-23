@@ -314,3 +314,52 @@ test("a file url escapes its path", () => {
   expect(fileUrl("/a b/#1/é.png")).toBe("file:///a%20b/%231/%C3%A9.png");
   expect(fileUrl("C:\\x\\a.png")).toBe("file:///C:/x/a.png");
 });
+
+test("crashing with a waiting frame supersedes the stale frame and retries only the newest after restart", async () => {
+  const { host, transport } = create();
+  const first = errorOf(host.frame(frameAt(1)));
+  const child = await greet(transport);
+  const newest = host.frame(frameAt(2));
+  child.crash("segfault");
+  expect((await first).code).toBe("ERR_HOST_SUPERSEDED");
+  expect(host.status().state).toBe("restarting");
+  transport.fire();
+  const next = await greet(transport);
+  expect(next.asked("frame").map((request) => request.params?.frame)).toEqual([2]);
+  next.answer(next.asked("frame")[0], { image: "2.png", width: 2, height: 1 });
+  expect((await newest).image).toBe("2.png");
+});
+
+test("a crash during restart before greeting retries with backoff instead of giving up", async () => {
+  const { host, transport } = create();
+  const pending = host.probe("a.png");
+  const first = await greet(transport);
+  first.crash("crash 1");
+  transport.fire();
+  await settle();
+  transport.child.crash("killed during restart");
+  expect(host.status().state).toBe("restarting");
+  transport.fire();
+  const recovered = await greet(transport);
+  recovered.answer(recovered.asked("probe")[0], { kind: "image" });
+  expect((await pending).kind).toBe("image");
+});
+
+test("malformed stdout lines and thousands of frame requests stay healthy and bounded", async () => {
+  const { host, transport } = create();
+  const first = host.frame(frameAt(0));
+  const child = await greet(transport);
+  (child as unknown as { stdout: (line: string) => void }).stdout("not json at all");
+  child.say({ id: 999999, result: { ok: true } });
+  child.answer(child.asked("frame")[0], { image: "0.png", width: 10, height: 10 });
+  expect((await first).width).toBe(10);
+
+  for (let frame = 1; frame <= 1000; frame += 1) {
+    const req = host.frame(frameAt(frame));
+    const sent = child.asked("frame").at(-1)!;
+    child.answer(sent, { image: `${frame}.png`, width: 10, height: 10 });
+    expect((await req).image).toBe(`${frame}.png`);
+  }
+  const cacheSize = (host as unknown as { results: Map<string, unknown> }).results.size;
+  expect(cacheSize).toBeLessThanOrEqual(600);
+});

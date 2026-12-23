@@ -426,7 +426,7 @@ export class StudioHost {
         child.on("exit", (result) => {
           const ending = result.error ?? `supermotion studio-host exited with code ${String(result.code)}`;
           const reason = this.stderrTail.trim() || ending;
-          if (this.child === child && this.root === null) {
+          if (this.child === child && this.root === null && this.crashes === 0) {
             this.child = null;
             this.giveUp(reason);
           } else {
@@ -449,6 +449,27 @@ export class StudioHost {
     if (this.crashes >= crashesBeforeGivingUp) {
       this.giveUp(reason);
       return;
+    }
+    for (const slot of this.frames.values()) {
+      slot.stopTimer?.();
+      slot.stopTimer = null;
+      if (slot.waiting !== null) {
+        const stale = slot.active;
+        const waiting = slot.waiting;
+        slot.waiting = null;
+        if (stale !== null) {
+          stale.onSettled = null;
+          slot.active = null;
+          this.fail(stale, new StudioHostError(hostSuperseded, "a newer frame took this one's place"));
+        }
+        slot.active = waiting;
+        waiting.onSettled = () => {
+          if (slot.active !== waiting) return;
+          slot.active = null;
+          this.sendWaitingFrame(slot);
+        };
+        this.unsent.add(waiting);
+      }
     }
     for (const call of [...this.calls.values()]) {
       if (this.unsent.has(call) || this.isWaitingFrame(call)) continue;
@@ -501,7 +522,13 @@ export class StudioHost {
       return;
     }
     this.crashes = 0;
-    const value = call.read(asObject(message.result) ?? {});
+    let value: unknown;
+    try {
+      value = call.read(asObject(message.result) ?? {});
+    } catch (error) {
+      this.fail(call, new StudioHostError("ERR_HOST_BAD_RESPONSE", messageOf(error)));
+      return;
+    }
     if (call.cache !== null && call.epoch === this.epochs[call.cache]) this.remember(call.key, call.cache, value);
     const callers = [...call.callers];
     call.callers.clear();

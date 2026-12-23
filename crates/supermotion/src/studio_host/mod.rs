@@ -105,7 +105,7 @@ pub(crate) fn run(config: HostConfig, stop: &Cancel) -> Result<(), Error> {
     wait_until(|| stop.is_cancelled() || parent.is_gone(), STOP_POLL);
     stop.cancel();
     registry.cancel_all();
-    host.waveforms.children.kill_all();
+    host.waveforms.kill_all();
     host.frames.end();
     Ok(())
 }
@@ -205,15 +205,23 @@ impl Host {
     fn take(self: &Arc<Self>, line: &str, registry: &Registry, lanes: &Lanes) -> Result<(), HostError> {
         let mut request: Value =
             serde_json::from_str(line).map_err(|error| HostError::bad(format!("the request is not JSON: {error}")))?;
-        let method = request["method"].as_str().ok_or_else(|| HostError::bad("a request needs a method"))?.to_owned();
-        if method == "cancel" {
+        if !request.is_object() {
+            return Err(HostError::bad("a request must be a JSON object"));
+        }
+        if request["method"].as_str() == Some("cancel") {
             registry.cancel(&request["params"]["id"]);
+            self.waveforms.cancel_idle();
             return Ok(());
         }
         let ticket = registry.open(request["id"].take())?;
-        let params = match request["paramsFile"].as_str() {
-            Some(file) => self.params_file(file).and_then(Params::new),
-            None => Params::new(request["params"].take()),
+        let Some(method) = request["method"].as_str().map(str::to_owned) else {
+            ticket.finish(Err(HostError::bad("a request needs a method")));
+            return Ok(());
+        };
+        let params = match request.get("paramsFile") {
+            None | Some(Value::Null) => Params::new(request["params"].take()),
+            Some(Value::String(file)) => self.params_file(file).and_then(Params::new),
+            Some(_) => Err(HostError::bad("paramsFile must be a string")),
         };
         match params {
             Ok(params) => self.answer(&method, ticket, params, lanes),
@@ -232,8 +240,18 @@ impl Host {
     }
 
     fn import_parts(&self, ticket: &Ticket, params: &Params) -> Result<Value, HostError> {
-        let parts =
-            params.texts("parts")?.into_iter().map(|part| self.request_file(part)).collect::<Result<Vec<_>, _>>()?;
+        let mut parts = Vec::new();
+        for part in params.texts("parts")? {
+            match self.request_file(part) {
+                Ok(path) => parts.push(path),
+                Err(error) => {
+                    for kept in &parts {
+                        let _ = fs::remove_file(kept);
+                    }
+                    return Err(error);
+                }
+            }
+        }
         let placed = self.project.import_parts(ticket, params.text("name")?, &parts);
         for part in &parts {
             let _ = fs::remove_file(part);
@@ -334,11 +352,11 @@ impl Host {
             Ok(asked) => asked,
             Err(error) => return ticket.finish(Err(error)),
         };
-        if self.waveforms.join(file.clone(), ticket, range) {
+        if let Some(serial) = self.waveforms.join(file.clone(), ticket, range) {
             let host = self.clone();
             let refused = file.clone();
-            if let Err(error) = lane.queue(move || host.waveforms.decode(&file)) {
-                self.waveforms.refuse(&refused, &error);
+            if let Err(error) = lane.queue(move || host.waveforms.decode(&file, serial)) {
+                self.waveforms.refuse(&refused, serial, &error);
             }
         }
     }

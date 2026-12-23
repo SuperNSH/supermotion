@@ -809,4 +809,85 @@ mod processes {
         shell.wait().unwrap();
         wait_for("the host notices", || !is_running(id.trim()));
     }
+
+    #[test]
+    fn a_cancelled_waveform_does_not_wedge_the_next_waveform_request() {
+        let (_dir, root) = project(MOVING);
+        ffmpeg(&["-f", "lavfi", "-i", "sine=frequency=440:duration=2", "-c:a", "ac3"], &root.join("sound.mkv"));
+        let (tool, note) = slow_tool(&root);
+        let mut host = Host::start_with(&root, &[], &[("FFMPEG", tool.to_str().unwrap())]);
+        let first = host.send("waveform", json!({ "path": "sound.mkv", "from": 0.0, "to": 1.0, "buckets": 8 }));
+        wait_for("the slow tool starts", || std::fs::read_to_string(&note).is_ok_and(|id| id.ends_with('\n')));
+        host.write(&json!({ "method": "cancel", "params": { "id": first } }).to_string());
+        assert_eq!(host.answer(first)["error"]["code"], "ERR_HOST_CANCELLED");
+        let tool_id = std::fs::read_to_string(&note).unwrap().trim().to_owned();
+        wait_for("the tool ends", || !is_running(&tool_id));
+
+        let second = host.send("waveform", json!({ "path": "sound.mkv", "from": 0.0, "to": 1.0, "buckets": 8 }));
+        wait_for("the second decode starts", || {
+            std::fs::read_to_string(&note).is_ok_and(|id| id.trim() != tool_id && id.ends_with('\n'))
+        });
+        host.write(&json!({ "method": "cancel", "params": { "id": second } }).to_string());
+        assert_eq!(host.answer(second)["error"]["code"], "ERR_HOST_CANCELLED");
+    }
+}
+
+#[test]
+fn malformed_requests_huge_lines_and_path_traversal_return_typed_errors_and_keep_the_host_alive() {
+    let (_dir, root) = project(MOVING);
+    std::fs::create_dir_all(root.join(".git")).unwrap();
+    std::fs::write(root.join(".git/secret.png"), "x").unwrap();
+    let requests_dir = root.join(".supermotion/studio/requests");
+    std::fs::create_dir_all(&requests_dir).unwrap();
+    std::fs::write(requests_dir.join("part1.part"), b"hello").unwrap();
+    let mut host = Host::start(&root);
+
+    host.write(r#"{"id":41,"method":123}"#);
+    assert_eq!(host.answer(41)["error"]["code"], "ERR_HOST_BAD_REQUEST");
+
+    host.write(r#"{"id":42,"method":"hello","paramsFile":99}"#);
+    assert_eq!(host.answer(42)["error"]["code"], "ERR_HOST_BAD_REQUEST");
+
+    let huge = format!(r#"{{"id":43,"method":"hello","pad":"{}"}}"#, "x".repeat(4 * 1024 * 1024 + 64));
+    host.write(&huge);
+    assert_eq!(host.answer(0)["error"]["code"], "ERR_HOST_BAD_REQUEST");
+
+    let git_import = host.refusal("importFile", json!({ "source": root.join(".git/secret.png") }));
+    assert_eq!(git_import["code"], "ERR_HOST_OUTSIDE_PROJECT");
+
+    let bad_parts = host.refusal(
+        "importParts",
+        json!({ "name": "clip.mp4", "parts": [".supermotion/studio/requests/part1.part", "../video.tsx"] }),
+    );
+    assert_eq!(bad_parts["code"], "ERR_HOST_OUTSIDE_PROJECT");
+    assert!(!requests_dir.join("part1.part").exists(), "validated parts are cleaned up when a later part fails");
+
+    assert!(host.ask("hello", json!({}))["version"].is_string());
+}
+
+#[test]
+fn concurrent_out_of_order_requests_and_sustained_frames_stay_bounded() {
+    let (_dir, root) = project(MOVING);
+    let mut host = Host::start_with(&root, &["--cache-bytes", "65536"], &[]);
+    let a = host.send("hello", json!({}));
+    let b = host.send("listMedia", json!({}));
+    let c = host.send("frame", frame(10, json!(null)));
+    let d = host.send("hello", json!({}));
+    assert!(host.answer(d)["result"]["version"].is_string());
+    assert!(host.answer(b)["result"]["files"].is_array());
+    assert!(host.answer(a)["result"]["version"].is_string());
+    assert_eq!(host.answer(c)["result"]["width"], 160);
+
+    for step in 0..120u32 {
+        let f = step % 60;
+        let result = host.ask("frame", frame(f, studio_text(&format!("v{step}"))));
+        assert_eq!(result["width"], 160);
+    }
+    let frames_dir = root.join(".supermotion/studio/frames");
+    let total_bytes: u64 = std::fs::read_dir(&frames_dir)
+        .unwrap()
+        .flatten()
+        .filter_map(|entry| entry.metadata().ok().map(|meta| meta.len()))
+        .sum();
+    assert!(total_bytes <= 65536 + 16384, "disk frame cache grew to {total_bytes} bytes");
 }

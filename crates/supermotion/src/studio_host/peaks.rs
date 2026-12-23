@@ -146,39 +146,96 @@ impl Range {
 
 type Waiting = Vec<(Ticket, Range)>;
 
+struct ActiveDecode {
+    serial: u64,
+    children: DecoderKill,
+    waiting: Waiting,
+}
+
 pub(super) struct Waveforms {
     disk: Arc<DiskCache>,
-    decoding: Mutex<BTreeMap<Identity, Waiting>>,
+    decoding: Mutex<BTreeMap<Identity, ActiveDecode>>,
+    serial: Mutex<u64>,
     kept: Mutex<Vec<(Identity, Arc<Peaks>)>>,
-    pub(super) children: DecoderKill,
     pub(super) evicted: Box<dyn Fn(Vec<PathBuf>) + Send + Sync>,
 }
 
 impl Waveforms {
     pub(super) fn new(disk: Arc<DiskCache>, evicted: Box<dyn Fn(Vec<PathBuf>) + Send + Sync>) -> Self {
-        Self { disk, decoding: Mutex::default(), kept: Mutex::default(), children: DecoderKill::default(), evicted }
+        Self { disk, decoding: Mutex::default(), serial: Mutex::new(0), kept: Mutex::default(), evicted }
     }
 
-    pub(super) fn join(&self, file: Identity, ticket: Ticket, range: Range) -> bool {
+    pub(super) fn join(&self, file: Identity, ticket: Ticket, range: Range) -> Option<u64> {
         if let Some(peaks) = self.known(&file) {
             ticket.finish(Ok(range.answer(&peaks)));
-            return false;
+            return None;
         }
         let mut decoding = lock(&self.decoding);
-        let waiting = decoding.entry(file).or_default();
-        waiting.push((ticket, range));
-        waiting.len() == 1
+        if let Some(active) = decoding.get_mut(&file) {
+            active.waiting.push((ticket, range));
+            return None;
+        }
+        let mut next = lock(&self.serial);
+        *next += 1;
+        let serial = *next;
+        decoding
+            .insert(file, ActiveDecode { serial, children: DecoderKill::default(), waiting: vec![(ticket, range)] });
+        Some(serial)
     }
 
-    pub(super) fn refuse(&self, file: &Identity, error: &HostError) {
-        for (ticket, _) in lock(&self.decoding).remove(file).unwrap_or_default() {
-            ticket.finish(Err(error.clone()));
+    pub(super) fn cancel_idle(&self) {
+        let mut decoding = lock(&self.decoding);
+        let idle: Vec<Identity> = decoding
+            .iter()
+            .filter(|(_, active)| active.waiting.iter().all(|(ticket, _)| ticket.is_cancelled()))
+            .map(|(file, _)| file.clone())
+            .collect();
+        for file in idle {
+            if let Some(active) = decoding.remove(&file) {
+                active.children.kill_all();
+            }
         }
     }
 
-    pub(super) fn decode(&self, file: &Identity) {
-        let outcome = self.stored(file).map_or_else(|| self.read(file), Ok);
+    pub(super) fn kill_all(&self) {
+        for active in std::mem::take(&mut *lock(&self.decoding)).into_values() {
+            active.children.kill_all();
+        }
+    }
+
+    pub(super) fn refuse(&self, file: &Identity, serial: u64, error: &HostError) {
+        let mut decoding = lock(&self.decoding);
+        if decoding.get(file).is_some_and(|active| active.serial == serial)
+            && let Some(active) = decoding.remove(file)
+        {
+            drop(decoding);
+            for (ticket, _) in active.waiting {
+                ticket.finish(Err(error.clone()));
+            }
+        }
+    }
+
+    pub(super) fn decode(&self, file: &Identity, serial: u64) {
+        let Some(children) = lock(&self.decoding)
+            .get(file)
+            .filter(|active| active.serial == serial)
+            .map(|active| active.children.clone())
+        else {
+            return;
+        };
+        let outcome = self.stored(file).map_or_else(|| self.read(file, serial, &children), Ok);
+        let waiting = {
+            let mut decoding = lock(&self.decoding);
+            if decoding.get(file).is_some_and(|active| active.serial == serial) {
+                decoding.remove(file).map(|active| active.waiting).unwrap_or_default()
+            } else {
+                Vec::new()
+            }
+        };
         if outcome.as_ref().is_err_and(HostError::is_cancelled) {
+            for (ticket, _) in waiting {
+                ticket.finish(Err(HostError::cancelled()));
+            }
             return;
         }
         if let Ok(peaks) = &outcome {
@@ -186,7 +243,7 @@ impl Waveforms {
             kept.insert(0, (file.clone(), peaks.clone()));
             kept.truncate(KEPT_FILES);
         }
-        for (ticket, range) in lock(&self.decoding).remove(file).unwrap_or_default() {
+        for (ticket, range) in waiting {
             ticket.finish(outcome.as_ref().map(|peaks| range.answer(peaks)).map_err(Clone::clone));
         }
     }
@@ -204,32 +261,33 @@ impl Waveforms {
         Peaks::from_bytes(&bytes).map(Arc::new)
     }
 
-    fn read(&self, file: &Identity) -> Result<Arc<Peaks>, HostError> {
-        let peaks = Arc::new(match self.read_directly(file) {
+    fn read(&self, file: &Identity, serial: u64, children: &DecoderKill) -> Result<Arc<Peaks>, HostError> {
+        let peaks = Arc::new(match self.read_directly(file, serial) {
             Ok(peaks) => peaks,
             Err(error) if error.is_cancelled() => return Err(error),
-            Err(_) => self.read_media(file)?,
+            Err(_) => self.read_media(file, serial, children)?,
         });
         (self.evicted)(self.disk.store(&disk_name(file), &peaks.to_bytes())?.evicted);
         Ok(peaks)
     }
 
-    fn read_directly(&self, file: &Identity) -> Result<Peaks, HostError> {
+    fn read_directly(&self, file: &Identity, serial: u64) -> Result<Peaks, HostError> {
         if let Ok(mut wav) = WavSamples::open(&file.path) {
             let (rate, channels, frames) = (wav.rate, wav.channels, wav.frames);
-            return self.read_samples(file, rate, channels, frames, |chunk| {
+            return self.read_samples(file, serial, rate, channels, frames, |chunk| {
                 wav.read(chunk).map_err(|error| HostError::io(file.path.display(), error))
             });
         }
         let mut sound = SoundReader::open(&file.path)?;
         let (rate, channels) = (sound.rate(), sound.channels());
         let frames = (sound.stated_seconds().unwrap_or(0.0) * f64::from(rate)) as u64;
-        self.read_samples(file, rate, channels, frames, |chunk| Ok(sound.read(chunk)?))
+        self.read_samples(file, serial, rate, channels, frames, |chunk| Ok(sound.read(chunk)?))
     }
 
     fn read_samples(
         &self,
         file: &Identity,
+        serial: u64,
         rate: u32,
         channels: usize,
         frames: u64,
@@ -240,13 +298,13 @@ impl Waveforms {
         let mut chunk = Vec::new();
         while read(&mut chunk)? {
             chunk.drain(..).for_each(|sample| cells.push(sample));
-            self.pulse(file, &mut pulse, cells.samples)?;
+            self.pulse(file, serial, &mut pulse, cells.samples)?;
         }
         Ok(cells.finish(rate, channels))
     }
 
-    fn read_media(&self, file: &Identity) -> Result<Peaks, HostError> {
-        let shape = probe_shape(&file.path, &self.children)?;
+    fn read_media(&self, file: &Identity, serial: u64, children: &DecoderKill) -> Result<Peaks, HostError> {
+        let shape = probe_shape(&file.path, children)?;
         let Some(audio) = shape.audio else {
             return Err(HostError::new(NO_SOUND, format!("{} has no sound", file.path.display())));
         };
@@ -275,7 +333,7 @@ impl Waveforms {
             "-".into(),
         ];
         let sample = |low: u8, high: u8| f32::from(i16::from_le_bytes([low, high])) / 32_768.0;
-        let read = read_ffmpeg(args, &self.children, |mut bytes| {
+        let read = read_ffmpeg(args, children, |mut bytes| {
             if let (Some(low), Some((high, rest))) = (half, bytes.split_first()) {
                 cells.push(sample(low, *high));
                 half = None;
@@ -284,7 +342,7 @@ impl Waveforms {
             let (pairs, rest) = bytes.as_chunks::<2>();
             pairs.iter().for_each(|pair| cells.push(sample(pair[0], pair[1])));
             half = rest.first().copied().or(half);
-            stopped = self.pulse(file, &mut pulse, cells.samples);
+            stopped = self.pulse(file, serial, &mut pulse, cells.samples);
             stopped.is_ok()
         });
         stopped?;
@@ -292,18 +350,22 @@ impl Waveforms {
         Ok(cells.finish(audio.sample_rate, channels))
     }
 
-    fn pulse(&self, file: &Identity, pulse: &mut Pulse, done: u64) -> Result<(), HostError> {
+    fn pulse(&self, file: &Identity, serial: u64, pulse: &mut Pulse, done: u64) -> Result<(), HostError> {
         if pulse.at.elapsed() < PROGRESS_EVERY {
             return Ok(());
         }
         pulse.at = Instant::now();
         let mut decoding = lock(&self.decoding);
-        let waiting = decoding.get(file).map(Vec::as_slice).unwrap_or_default();
-        if waiting.iter().all(|(ticket, _)| ticket.is_cancelled()) {
-            decoding.remove(file);
+        let Some(active) = decoding.get(file).filter(|active| active.serial == serial) else {
+            return Err(HostError::cancelled());
+        };
+        if active.waiting.iter().all(|(ticket, _)| ticket.is_cancelled()) {
+            if let Some(removed) = decoding.remove(file) {
+                removed.children.kill_all();
+            }
             return Err(HostError::cancelled());
         }
-        for (ticket, _) in waiting {
+        for (ticket, _) in &active.waiting {
             ticket.progress(done.min(pulse.total), pulse.total);
         }
         Ok(())

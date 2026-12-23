@@ -170,7 +170,16 @@ impl Project {
             let message = format!("{} is not an image, video, sound, caption or font file", source.display());
             return Err(HostError::new(UNSUPPORTED, message));
         }
-        if source.starts_with(&self.root) {
+        if let Ok(inside) = source.strip_prefix(&self.root) {
+            if inside
+                .components()
+                .any(|part| matches!(part, Component::Normal(name) if name.eq_ignore_ascii_case(".git")))
+            {
+                return Err(HostError::new(
+                    OUTSIDE_PROJECT,
+                    format!("{} is not a media path inside {}", source.display(), self.root.display()),
+                ));
+            }
             return Ok(source);
         }
         let own_name = source.file_name().unwrap_or_default().to_string_lossy().into_owned();

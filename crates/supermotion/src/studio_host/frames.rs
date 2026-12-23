@@ -144,14 +144,19 @@ impl Frames {
             Ok(ready) => ready,
             Err(error) => return ticket.finish(Err(error)),
         };
-        let (frames, retired, cancel) = (self.clone(), stage.retired, ticket.cancel.clone());
-        let reply = Answer::new(move |reply| {
-            let outcome = frames.outcome(&ticket, reply, &retired);
-            ticket.finish(outcome);
+        let (frames, retired_slot, cancel) = (self.clone(), Arc::new(Mutex::new(stage.retired)), ticket.cancel.clone());
+        let reply = Answer::new({
+            let retired_slot = retired_slot.clone();
+            move |reply| {
+                let retired = lock(&retired_slot).clone();
+                let outcome = frames.outcome(&ticket, reply, &retired);
+                ticket.finish(outcome);
+            }
         });
         if let Err(mpsc::SendError(request)) = stage.requests.send(Request { wanted, cancel, reply }) {
             warm.stages.retain(|warm| warm.composition != ask.composition);
             if let Ok((fresh, _)) = self.wanted(warm, ask) {
+                *lock(&retired_slot) = fresh.retired;
                 let _ = fresh.requests.send(request);
             }
         }
@@ -172,6 +177,7 @@ impl Frames {
         };
         warm.stages.insert(0, stage);
         warm.stages.drain(WARM_STAGES.min(warm.stages.len())..).for_each(|stage| stage.retire());
+        warm.prune_cache();
         let stage = &warm.stages[0];
         if ask.frame >= stage.meta.duration_in_frames {
             let message = format!(
@@ -276,6 +282,14 @@ impl WarmStages {
             *lock(&self.fonts) = None;
         }
         self.stages = kept;
+        if !stale.is_empty() {
+            self.prune_cache();
+        }
+    }
+
+    fn prune_cache(&self) {
+        let live: Vec<u64> = self.stages.iter().map(|stage| stage.stage.id).collect();
+        lock(&self.cache).retain(|key| live.contains(&key.version));
     }
 }
 
