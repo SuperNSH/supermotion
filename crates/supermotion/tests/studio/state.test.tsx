@@ -346,7 +346,7 @@ function checkInvariants(state: S.StudioState, label: string): void {
     const doc = state.documents[comp.id];
     if (doc === undefined) fail(`TypeOK: document ${comp.id} missing`);
   }
-  for (const id of Object.keys(state.documents)) if (!state.comps.some((comp) => comp.id === id)) fail(`TypeOK: document ${id} has no comp`);
+  for (const [id, doc] of Object.entries(state.documents)) if (!state.comps.some((comp) => comp.id === id) && doc.layers.length + doc.markers.length === 0) fail(`TypeOK: empty document ${id} has no comp`);
   for (const [id, doc] of Object.entries(state.documents)) {
     if (doc.layers.length > S.MAX_LAYERS) fail(`TypeOK: ${id} holds more than MAX_LAYERS layers`);
     const ids = new Set<string>();
@@ -449,7 +449,7 @@ function checkInvariants(state: S.StudioState, label: string): void {
   if (state.dirty !== derivedDirty(state)) fail("DirtyDerived: dirty does not match the documents against the saved ones");
 
   function comp_duration(id: string): number {
-    return state.comps.find((comp) => comp.id === id)?.duration ?? 0;
+    return state.comps.find((comp) => comp.id === id)?.duration ?? Infinity;
   }
 }
 
@@ -1126,7 +1126,7 @@ counted("UPDATE_LAYER clamps every field, skips locked and missing layers and me
   check(shaped.box).toEqual({ fill: "#86aaff", stroke: null, strokeWidth: S.MAX_STROKE_WIDTH, radius: null, corners: null });
   check(shaped.shape).toBe("ellipse");
   const backToRect = layersOf(S.reduceStudio(withLayers([shaped]), { type: "UPDATE_LAYER", id: "b", patch: { shape: "rect" } }))[0];
-  check([backToRect.shape, backToRect.box?.radius]).toEqual(["rect", null]);
+  check([backToRect.shape, backToRect.box?.radius]).toEqual(["rect", 0]);
   const unrounded = layersOf(S.reduceStudio(withLayers([layer("r", "shape", { box: { fill: "#86aaff", stroke: null, strokeWidth: 0, radius: 12 } })]), { type: "UPDATE_LAYER", id: "r", patch: { shape: "arrow" } }))[0];
   check([unrounded.shape, unrounded.box?.radius]).toEqual(["arrow", null]);
   const rounded = layersOf(S.reduceStudio(withLayers([backToRect]), { type: "UPDATE_LAYER", id: "b", patch: { box: { radius: 12.6 } } }))[0];
@@ -1186,7 +1186,7 @@ counted("editing an animated property writes the keyframe at the playhead", () =
 
 counted("a rect that came back from another shape serialises its square corners, so a reload draws the same box", () => {
   const back = layersOf(S.reduceStudio(S.reduceStudio(S.reduceStudio(studio(), { type: "ADD_LAYER", kind: "shape", shape: "rect" }), { type: "UPDATE_LAYER", id: "layer-1", patch: { shape: "ellipse" } }), { type: "UPDATE_LAYER", id: "layer-1", patch: { shape: "rect" } }))[0];
-  check([back.shape, back.box?.radius]).toEqual(["rect", null]);
+  check([back.shape, back.box?.radius]).toEqual(["rect", 0]);
   const text = S.sidecarText(S.serializeStudioSidecar(withLayers([back])));
   const reloaded = S.parseStudioSidecar(text, fpsOf).reel.layers[0];
   check([S.serializeLayer(back).radius, reloaded.box?.radius, json(S.serializeLayer(reloaded))]).toEqual([0, 0, json(S.serializeLayer(back))]);
@@ -2681,12 +2681,12 @@ counted("exportStudioTsx mirrors the Rust export for the fixture", () => {
     "          minWidth: 120,\n          minHeight: 40,\n          backgroundColor: \"#f5b541\",\n          borderRadius: 8,\n          borderWidth: 1,\n          borderColor: \"#00000040\",\n          boxShadow: \"2px 3px 4px #00000080\",\n          padding: 12,\n          justifyContent: \"center\",\n        }}\n      >\n        <Text ",
     "<Text style={{ fontSize: 20, fontFamily: \"Inter\", fontWeight: 600, lineHeight: 24, textAlign: \"center\", color: \"#0b0d11\" }}>{\"NEW\"}</Text>",
     "const irisEnter = () => enter() * Math.hypot(60, 60);",
-    "<View style={{ position: \"absolute\", left: 60 - irisEnter(), top: 60 - irisEnter(), borderRadius: irisEnter(), width: irisEnter() * 2, height: irisEnter() * 2, overflow: \"hidden\" }}>",
+    "<View style={{ position: \"absolute\", left: 60 - irisEnter(), top: 60 - irisEnter(), borderRadius: irisEnter(), width: irisEnter() * 2, height: irisEnter() * 2, overflow: enter() < 1 ? \"hidden\" : \"visible\" }}>",
     "left: -60 + irisEnter(),\n              top: -60 + irisEnter(),\n              width: 120,\n              height: 120,",
     "filter: `blur(${(1 - leave()) * 24}px)`",
     "<Star fill=\"#34d399\" cx={60} cy={60} outerRadius={60} innerRadius={27} points={5} stroke=\"none\" />",
     "<Arrow fill=\"none\" from={[0, 10]} to={[200, 10]} headLength={24} headAngle={30} stroke=\"#a78bfa\" strokeWidth={4} cap=\"round\" join=\"round\" />",
-    "clipPath: `inset(0 ${(1 - enter()) * 100}% 0 0)`",
+    "clipPath: enter() < 1 ? `inset(0 ${(1 - enter()) * 100}% 0 0)` : \"none\"",
     "<Text style={{ fontSize: 64, fontFamily: \"Space Grotesk\", fontWeight: 700, letterSpacing: -1, lineHeight: 70.4, textAlign: \"left\", color: \"#ffffff\" }}>{\"Reel\"}</Text>",
     "<Text style={{ fontSize: 24, fontFamily: \"JetBrains Mono\", fontWeight: 500, lineHeight: 28.800001, textAlign: \"left\", color: \"#ffffff\" }}>{\"nsh\"}</Text>",
     "        opacity: 0.6,\n",
@@ -2762,16 +2762,16 @@ counted("exportStudioTsx nests a layer's two clips as the Rust export does, writ
     "const enter = () => interpolate(frame(), [0, 10], [0, 1], { easing: EASE.linear, extrapolateLeft: \"clamp\", extrapolateRight: \"clamp\" });",
     "const leave = () => 1 - interpolate(frame(), [5, 15], [0, 1], { easing: EASE.linear, extrapolateLeft: \"clamp\", extrapolateRight: \"clamp\" });",
     "const irisLeave = () => leave() * Math.hypot(200, 150);",
-    "        left: 300,\n        top: 300,\n        width: 400,\n        height: 300,\n      }}\n    >\n      <View style={{ position: \"absolute\", left: 0, top: 0, width: 400, height: 300, clipPath: `inset(0 ${(1 - enter()) * 100}% 0 0)` }}>\n          <View style={{ position: \"absolute\", left: 200 - irisLeave(), top: 150 - irisLeave(), borderRadius: irisLeave(), width: irisLeave() * 2, height: irisLeave() * 2, overflow: \"hidden\" }}>\n              <View\n                style={{\n                  position: \"absolute\",\n                  left: -200 + irisLeave(),\n                  top: -150 + irisLeave(),\n                  width: 400,\n                  height: 300,\n                  backgroundColor: \"#86aaff\",\n                  borderRadius: 0,\n                }}\n              />\n          </View>\n        </View>\n    </View>\n",
+    "        left: 300,\n        top: 300,\n        width: 400,\n        height: 300,\n      }}\n    >\n      <View style={{ position: \"absolute\", left: 0, top: 0, width: 400, height: 300, clipPath: enter() < 1 ? `inset(0 ${(1 - enter()) * 100}% 0 0)` : \"none\" }}>\n          <View style={{ position: \"absolute\", left: 200 - irisLeave(), top: 150 - irisLeave(), borderRadius: irisLeave(), width: irisLeave() * 2, height: irisLeave() * 2, overflow: leave() < 1 ? \"hidden\" : \"visible\" }}>\n              <View\n                style={{\n                  position: \"absolute\",\n                  left: -200 + irisLeave(),\n                  top: -150 + irisLeave(),\n                  width: 400,\n                  height: 300,\n                  backgroundColor: \"#86aaff\",\n                  borderRadius: 0,\n                }}\n              />\n          </View>\n        </View>\n    </View>\n",
   ]) {
     check(both).toContain(needle);
   }
   const wiped = component(S.exportStudioTsx(withLayers([{ ...clipRect, transitionOut: null }])), "Layer_Clip_rect");
   check([wiped.match(/<View/g)?.length, wiped.match(/clipPath:/g)?.length, wiped.includes("irisLeave")]).toEqual([3, 1, false]);
-  check(wiped).toContain("      <View style={{ position: \"absolute\", left: 0, top: 0, width: 400, height: 300, clipPath: `inset(0 ${(1 - enter()) * 100}% 0 0)` }}>\n          <View\n            style={{\n              position: \"absolute\",\n              left: 0,\n              top: 0,\n              width: 400,\n              height: 300,\n              backgroundColor: \"#86aaff\",\n              borderRadius: 0,\n            }}\n          />\n      </View>\n    </View>\n");
+  check(wiped).toContain("      <View style={{ position: \"absolute\", left: 0, top: 0, width: 400, height: 300, clipPath: enter() < 1 ? `inset(0 ${(1 - enter()) * 100}% 0 0)` : \"none\" }}>\n          <View\n            style={{\n              position: \"absolute\",\n              left: 0,\n              top: 0,\n              width: 400,\n              height: 300,\n              backgroundColor: \"#86aaff\",\n              borderRadius: 0,\n            }}\n          />\n      </View>\n    </View>\n");
   const irised = component(S.exportStudioTsx(withLayers([{ ...clipRect, transitionIn: null }])), "Layer_Clip_rect");
   check([irised.match(/<View/g)?.length, irised.includes("clipPath"), irised.includes("const enter")]).toEqual([3, false, false]);
-  check(irised).toContain("      <View style={{ position: \"absolute\", left: 200 - irisLeave(), top: 150 - irisLeave(), borderRadius: irisLeave(), width: irisLeave() * 2, height: irisLeave() * 2, overflow: \"hidden\" }}>\n          <View\n            style={{\n              position: \"absolute\",\n              left: -200 + irisLeave(),\n");
+  check(irised).toContain("      <View style={{ position: \"absolute\", left: 200 - irisLeave(), top: 150 - irisLeave(), borderRadius: irisLeave(), width: irisLeave() * 2, height: irisLeave() * 2, overflow: leave() < 1 ? \"hidden\" : \"visible\" }}>\n          <View\n            style={{\n              position: \"absolute\",\n              left: -200 + irisLeave(),\n");
   const clipBadge: S.StudioLayer = {
     ...S.defaultLayer("badge", "rect", 30),
     id: "clip-badge",
@@ -2793,13 +2793,13 @@ counted("exportStudioTsx nests a layer's two clips as the Rust export does, writ
   for (const needle of [
     "const irisLeave = () => leave() * Math.hypot(60, 20);",
     "const irisLeaveRound = () => { const r = irisLeave(); const m = Math.min(60, 20); return Math.max(0, r <= m ? r : (m * (Math.hypot(60, 20) - r)) / (Math.hypot(60, 20) - m)); };",
-    "        left: 300,\n        top: 700,\n        clipPath: `inset(0 ${(1 - enter()) * 100}% 0 0)`,\n      }}\n    >\n      <View style={{ position: \"absolute\", left: 0, top: 0, width: \"100%\", height: \"100%\", clipPath: `inset(${20 - Math.min(20, irisLeave())}px ${60 - Math.min(60, irisLeave())}px ${20 - Math.min(20, irisLeave())}px ${60 - Math.min(60, irisLeave())}px round ${irisLeaveRound()}px)` }}>\n        <View\n          style={{\n            minWidth: 120,\n            minHeight: 40,\n            backgroundColor: \"#f5b541\",\n            borderRadius: 8,\n            borderWidth: 1,\n            borderColor: \"#00000040\",\n            boxShadow: \"2px 3px 4px #00000080\",\n            padding: 12,\n            justifyContent: \"center\",\n          }}\n        >\n          <Text style={{ fontSize: 20, fontFamily: \"Inter\", fontWeight: 600, lineHeight: 24, textAlign: \"center\", color: \"#0b0d11\" }}>{\"Both\"}</Text>\n        </View>\n      </View>\n    </View>\n",
+    "        left: 300,\n        top: 700,\n        clipPath: enter() < 1 ? `inset(0 ${(1 - enter()) * 100}% 0 0)` : \"none\",\n      }}\n    >\n      <View style={{ clipPath: leave() < 1 ? `inset(${20 - Math.min(20, irisLeave())}px ${60 - Math.min(60, irisLeave())}px ${20 - Math.min(20, irisLeave())}px ${60 - Math.min(60, irisLeave())}px round ${irisLeaveRound()}px)` : \"none\" }}>\n        <View\n          style={{\n            minWidth: 120,\n            minHeight: 40,\n            backgroundColor: \"#f5b541\",\n            borderRadius: 8,\n            borderWidth: 1,\n            borderColor: \"#00000040\",\n            boxShadow: \"2px 3px 4px #00000080\",\n            padding: 12,\n            justifyContent: \"center\",\n          }}\n        >\n          <Text style={{ fontSize: 20, fontFamily: \"Inter\", fontWeight: 600, lineHeight: 24, textAlign: \"center\", color: \"#0b0d11\" }}>{\"Both\"}</Text>\n        </View>\n      </View>\n    </View>\n",
   ]) {
     check(bothBadge).toContain(needle);
   }
   const singleBadge = component(S.exportStudioTsx(withLayers([{ ...clipBadge, transitionOut: null }])), "Layer_Clip_badge");
   check([singleBadge.match(/<View/g)?.length, singleBadge.match(/clipPath:/g)?.length]).toEqual([2, 1]);
-  check(singleBadge).toContain("        clipPath: `inset(0 ${(1 - enter()) * 100}% 0 0)`,\n      }}\n    >\n      <View\n        style={{\n          minWidth: 120,\n");
+  check(singleBadge).toContain("        clipPath: enter() < 1 ? `inset(0 ${(1 - enter()) * 100}% 0 0)` : \"none\",\n      }}\n    >\n      <View\n        style={{\n          minWidth: 120,\n");
   const hollow = component(S.exportStudioTsx(withLayers([{ ...clipBadge, id: "hollow", name: "Hollow", text: { ...(clipBadge.text as S.StudioTextStyle), text: "" }, transitionIn: null, transitionOut: null }])), "Layer_Hollow");
   check(hollow).toContain("        top: 700,\n      }}\n    >\n      <View\n        style={{\n          minWidth: 120,\n          minHeight: 40,\n          justifyContent: \"center\",\n        }}\n      >\n        <Text style={{ fontSize: 20, fontFamily: \"Inter\", fontWeight: 600, lineHeight: 24, textAlign: \"center\", color: \"#0b0d11\" }}>{\"\"}</Text>\n");
   check([hollow.includes("backgroundColor"), hollow.includes("padding"), hollow.includes("const frame")]).toEqual([false, false, false]);
@@ -3203,7 +3203,7 @@ counted("LOAD_SIDECAR with the documents of a chunked parse reaches the state it
   const viaJson = S.reduceStudio(base, { type: "LOAD_SIDECAR", json: text });
   const viaDocuments = S.reduceStudio(base, { type: "LOAD_SIDECAR", documents: parsed.documents, format: parsed.format });
   check(viaDocuments).toEqual(viaJson);
-  check([Object.keys(viaDocuments.documents), viaDocuments.documents.reel.layers.map((layer) => layer.id), viaDocuments.documents.still.layers[0].id, viaDocuments.documents.reel.markers, viaDocuments.selectedIds, viaDocuments.undoStack, viaDocuments.redoStack, viaDocuments.dirty, viaDocuments.saved === viaDocuments.documents, viaDocuments.nextId]).toEqual([["reel", "still"], ["l_text01", "l_rect01"], "layer-7", [{ frame: 3, label: "Intro" }], [], [], [], false, true, 8]);
+  check([Object.keys(viaDocuments.documents), viaDocuments.documents.reel.layers.map((layer) => layer.id), viaDocuments.documents.still.layers[0].id, viaDocuments.documents.reel.markers, viaDocuments.selectedIds, viaDocuments.undoStack, viaDocuments.redoStack, viaDocuments.dirty, viaDocuments.saved === viaDocuments.documents, viaDocuments.nextId]).toEqual([["reel", "still", "ghost"], ["l_text01", "l_rect01"], "layer-7", [{ frame: 3, label: "Intro" }], [], [], [], false, true, 8]);
   check(() => S.reduceStudio(base, { type: "LOAD_SIDECAR", documents: parsed.documents, format: 3 })).toThrow("the sidecar's format must be 1 or 2");
   check(() => S.reduceStudio(base, { type: "LOAD_SIDECAR", json: { ...JSON.parse(text), format: 3 } })).toThrow("the sidecar's format must be 1 or 2");
 });

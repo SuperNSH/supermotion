@@ -14,6 +14,7 @@ export const DEFAULT_TRANSITION = 12;
 export const MAX_DOCUMENT_BYTES = 2 * 1024 * 1024;
 export const MAX_MARKER_LABEL = 120;
 export const MAX_COORDINATE = 100_000;
+export const MAX_SIZE = 3.4e38;
 export const MAX_ROTATION = 36_000;
 export const MAX_FRAMES = 10_000_000;
 export const MAX_IMAGE_SRC = 512;
@@ -95,6 +96,7 @@ export const CORNER_KEYFRAME_PROPS = ["radiusTopLeft", "radiusTopRight", "radius
 export const FRAMING_KEYFRAME_PROPS = ["framingX", "framingY", "framingZoom"] as const;
 export const TONE_MAPPINGS = ["auto", "none"] as const;
 export const KEYFRAME_PROPS = [...BASE_KEYFRAME_PROPS, "width", "height", "scaleX", "scaleY", "blur", "radius", "strokeWidth", "fontSize", "letterSpacing", "volume", ...FILTER_KEYFRAME_PROPS, ...CORNER_KEYFRAME_PROPS, ...FRAMING_KEYFRAME_PROPS] as const;
+export const CLAMPED_PROPS: readonly KeyframeProp[] = ["x", "y", "rotation", "opacity"];
 export const COLOR_PROPS = ["fill", "stroke", "color"] as const;
 export const EMPTY_DOCUMENT: StudioDocument = { layers: [], markers: [] };
 export const DEFAULT_FILTERS: StudioFilters = { brightness: 1, contrast: 1, saturate: 1, hue: 0, grayscale: 0, sepia: 0, invert: 0 };
@@ -563,7 +565,8 @@ export function takesBox(kind: StudioKind): boolean {
   return kind === "shape" || kind === "badge" || kind === "image" || kind === "video";
 }
 
-export function takesKeyframes(kind: StudioKind, prop: KeyframeProp): boolean {
+export function takesKeyframes(layer: Pick<StudioLayer, "kind" | "shape">, prop: KeyframeProp): boolean {
+  const { kind } = layer;
   switch (prop) {
     case "volume":
       return takesMedia(kind);
@@ -575,7 +578,7 @@ export function takesKeyframes(kind: StudioKind, prop: KeyframeProp): boolean {
     case "radiusTopRight":
     case "radiusBottomRight":
     case "radiusBottomLeft":
-      return takesBox(kind);
+      return rounds(layer);
     case "framingX":
     case "framingY":
     case "framingZoom":
@@ -605,7 +608,7 @@ export function keyframeRange(kind: StudioKind, prop: KeyframeProp): [min: numbe
       return [0, 1];
     case "width":
     case "height":
-      return [0, Number.MAX_VALUE];
+      return [0, MAX_SIZE];
     case "scaleX":
     case "scaleY":
       return [-MAX_AXIS_SCALE, MAX_AXIS_SCALE];

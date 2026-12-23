@@ -1,6 +1,7 @@
 import {
   baseValue,
   clamp,
+  CLAMPED_PROPS,
   COLOR_PROPS,
   CORNER_KEYFRAME_PROPS,
   DEFAULT_FILTERS,
@@ -145,6 +146,8 @@ import { cueSpans, type Cue } from "./text-motion";
 
 // why: the sidecar refuses a scale keyframe below 0.01, and the frames a spring pop dips under it are already at opacity 0.
 const BAKED_SCALE_FLOOR = MIN_SCALE;
+const SMALLEST_BAKED = 0.001;
+const ROUNDED_PROPS: readonly KeyframeProp[] = ["radius", ...CORNER_KEYFRAME_PROPS];
 const PLACE_PROPS = ["x", "y", "scale", "rotation", "opacity", "width", "height", "scaleX", "scaleY", "blur"] as const;
 
 type Track<V> = { frame: number; value: V; easing: StudioEasing };
@@ -168,9 +171,14 @@ function boundedValue(layer: StudioLayer, prop: KeyframeProp, value: number): nu
   return clamp(value, min, max);
 }
 
+function fittingValue(layer: StudioLayer, prop: KeyframeProp, value: number): number {
+  const bounded = boundedValue(layer, prop, value);
+  return keyframeFits(layer.kind, prop, bounded) ? bounded : SMALLEST_BAKED;
+}
+
 export function setAnimated(layer: StudioLayer, prop: KeyframeProp, value: number, localFrame: number): StudioLayer {
   const bounded = boundedValue(layer, prop, value);
-  if (!keyframeFits(layer.kind, prop, bounded)) return layer;
+  if (!takesKeyframes(layer, prop) || !keyframeFits(layer.kind, prop, bounded)) return layer;
   const list = layer.keyframes[prop];
   if (list === undefined || list.length === 0) return withBaseValue(layer, prop, bounded);
   // why: a keyframe on the clip's last frame is the farthest the sidecar accepts, so a playhead past the end lands there.
@@ -191,6 +199,7 @@ export function setAnimatedColor(layer: StudioLayer, prop: ColorProp, value: str
 }
 
 export function mapAnimated(layer: StudioLayer, prop: KeyframeProp, map: (value: number) => number): StudioLayer {
+  if (!takesKeyframes(layer, prop)) return layer;
   const list = layer.keyframes[prop];
   const based = withBaseValue(layer, prop, boundedValue(layer, prop, map(baseValue(layer, prop))));
   if (list === undefined || list.length === 0) return based;
@@ -217,11 +226,11 @@ function normalizeTrack<V>(raw: unknown, read: (value: unknown) => V | null): Tr
 function normalizeKeyframes(input: Record<string, unknown>, layer: StudioLayer): StudioKeyframes {
   const out: StudioKeyframes = {};
   for (const prop of KEYFRAME_PROPS) {
-    if (!takesKeyframes(layer.kind, prop)) continue;
+    if (!takesKeyframes(layer, prop)) continue;
     const list = normalizeTrack(input[prop], (value) => {
       if (!finite(value)) return null;
-      const held = prop === "opacity" ? clamp(value, 0, 1) : value;
-      return prop === "x" || prop === "y" || prop === "rotation" || keyframeFits(layer.kind, prop, held) ? held : null;
+      const held = CLAMPED_PROPS.includes(prop) ? boundedValue(layer, prop, value) : value;
+      return keyframeFits(layer.kind, prop, held) ? held : null;
     });
     if (list.length > 0) out[prop] = list;
   }
@@ -380,7 +389,7 @@ function mergeText(layer: StudioLayer, patch: Partial<StudioTextStyle>): StudioT
   const base = layer.text;
   if (base === null) return null;
   const next: StudioTextStyle = { ...base };
-  if (typeof patch.text === "string" && patch.text.length > 0) next.text = [...patch.text].slice(0, MAX_TEXT_LENGTH).join("");
+  if (layer.kind !== "caption" && typeof patch.text === "string" && patch.text.length > 0) next.text = [...patch.text].slice(0, MAX_TEXT_LENGTH).join("");
   if (typeof patch.fontFamily === "string") {
     const family = [...patch.fontFamily];
     if (family.length >= 1 && family.length <= MAX_FONT_FAMILY_LENGTH && isPrintableText(patch.fontFamily)) next.fontFamily = patch.fontFamily;
@@ -452,7 +461,7 @@ export function applyPatch(layer: StudioLayer, patch: StudioLayerPatch, total: n
   let base = layer;
   if ((patch.from !== undefined || patch.duration !== undefined) && total >= 1) {
     const from = finite(patch.from) ? clamp(Math.round(patch.from), 0, total - 1) : layer.from;
-    duration = Math.min(finite(patch.duration) ? Math.max(1, Math.round(patch.duration)) : layer.duration, total - from);
+    duration = clamp(finite(patch.duration) ? Math.round(patch.duration) : layer.duration, 1, Math.max(1, total - from));
     if (duration !== layer.duration && comp !== null) {
       const inWindow = transitionReach(layer.transitionIn, layer.duration);
       base = pieceOf(layer, 0, duration, { from, duration, transitionIn: inWindow > duration ? null : layer.transitionIn, transitionOut: duration < layer.duration ? null : layer.transitionOut }, comp, { in: "keep", out: "keep" });
@@ -478,7 +487,7 @@ export function applyPatch(layer: StudioLayer, patch: StudioLayerPatch, total: n
   }
   const shape = layer.kind === "shape" ? (isShape(patch.shape) ? patch.shape : (layer.shape ?? "rect")) : null;
   if (shape !== null && shape !== layer.shape) changes.shape = shape;
-  if (isBlend(patch.blend)) changes.blend = patch.blend;
+  if (isVisual(layer.kind) && isBlend(patch.blend)) changes.blend = patch.blend;
   if (finite(patch.backdropBlur)) changes.backdropBlur = clamp(patch.backdropBlur, 0, MAX_BLUR);
   if (layer.kind !== "badge" && shape !== "rect" && (changes.backdropBlur !== undefined || layer.backdropBlur !== 0)) changes.backdropBlur = 0;
   if (typeof patch.src === "string" && isSourceFor(layer.kind, patch.src)) changes.src = patch.src;
@@ -495,7 +504,8 @@ export function applyPatch(layer: StudioLayer, patch: StudioLayerPatch, total: n
   if (isRecord(patch.box) && box !== null) box = mergeBox(box, patch.box as Partial<StudioBoxStyle>, layer.kind === "shape" || layer.kind === "badge", roundsAs(shape));
   if (box !== null && !roundsAs(shape) && (box.radius !== null || box.corners !== null)) box = { ...box, radius: null, corners: null };
   if (box !== null && shape !== "rect" && layer.kind === "shape" && isGradient(box.fill)) box = { ...box, fill: null };
-  if (box !== layer.box) changes.box = box;
+  if (box !== null && roundsAs(shape) && box.radius === null) box = { ...box, radius: 0 };
+  if (box !== layer.box && !sameData(box, layer.box)) changes.box = box;
   if (finite(patch.padding) && layer.padding !== null) changes.padding = clamp(patch.padding, 0, MAX_PADDING);
   const wanted = Array.isArray(patch.shadows) ? patch.shadows.map(readShadow).filter((shadow) => shadow !== null) : layer.shadows;
   const shadows = isVisual(layer.kind) ? wanted.filter((shadow) => takesShadow({ kind: layer.kind, shape }, shadow)).slice(0, MAX_SHADOWS) : layer.shadows;
@@ -509,7 +519,11 @@ export function applyPatch(layer: StudioLayer, patch: StudioLayerPatch, total: n
     const clipped = clipTracks(edited, 0, duration);
     for (const key of ["keyframes", "colorKeyframes"] as const) if (!sameData(base[key], clipped[key])) changes[key] = clipped[key];
   }
-  for (const edge of ["transitionIn", "transitionOut"] as const) {
+  if (!roundsAs(shape)) {
+    const tracks = withoutTracks({ ...layer, keyframes: (changes.keyframes as StudioKeyframes | undefined) ?? layer.keyframes }, ROUNDED_PROPS).keyframes;
+    if (!sameData(tracks, layer.keyframes)) changes.keyframes = tracks;
+  }
+  if (isVisual(layer.kind)) for (const edge of ["transitionIn", "transitionOut"] as const) {
     const transition = normalizeTransition(patch[edge]);
     if (transition === undefined) continue;
     if (!sameData(layer[edge], transition)) changes[edge] = transition;
@@ -566,7 +580,7 @@ function clipTracks(layer: StudioLayer, lo: number, hi: number): Pick<StudioLaye
   const keyframes: StudioKeyframes = {};
   for (const prop of KEYFRAME_PROPS) {
     const list = layer.keyframes[prop];
-    if (list !== undefined && list.length > 0) keyframes[prop] = clipTrack(list, lo, hi, numberAtFrame);
+    if (list !== undefined && list.length > 0) keyframes[prop] = clipTrack(list, lo, hi, (track, frame) => fittingValue(layer, prop, numberAtFrame(track, frame)));
   }
   const colorKeyframes: StudioColorKeyframes = {};
   for (const prop of COLOR_PROPS) {
@@ -622,13 +636,18 @@ function bakedValue(prop: BakeableProp, values: SampledValues): number {
   return prop === "scale" ? Math.max(values.scale, BAKED_SCALE_FLOOR) : values[prop];
 }
 
+function thinned(list: Keyframe[]): Keyframe[] {
+  if (list.length <= MAX_KEYFRAMES) return list;
+  return Array.from({ length: MAX_KEYFRAMES }, (_, index) => list[Math.round((index * (list.length - 1)) / (MAX_KEYFRAMES - 1))]);
+}
+
 function mergeBaked(keyframes: StudioKeyframes, baked: Partial<Record<KeyframeProp, Keyframe[]>>, from: number, to: number, shift: number): StudioKeyframes {
   const out: StudioKeyframes = { ...keyframes };
   for (const prop of KEYFRAME_PROPS) {
     const list = baked[prop];
     if (list === undefined || list.length === 0) continue;
     const kept = (out[prop] ?? []).filter((keyframe) => keyframe.frame < from - shift || keyframe.frame > to - shift);
-    out[prop] = [...kept, ...list.map((keyframe) => ({ ...keyframe, frame: keyframe.frame - shift }))].sort((a, b) => a.frame - b.frame);
+    out[prop] = thinned([...kept, ...list.map((keyframe) => ({ ...keyframe, frame: keyframe.frame - shift }))].sort((a, b) => a.frame - b.frame));
   }
   return out;
 }
@@ -831,7 +850,7 @@ function bakeFrames(duration: number): number[] {
 
 function withTrack(layer: StudioLayer, prop: KeyframeProp, frames: readonly number[], values: readonly number[], at: number): StudioLayer {
   const { [prop]: _replaced, ...rest } = layer.keyframes;
-  const held = values.map((value) => boundedValue(layer, prop, value));
+  const held = values.map((value) => fittingValue(layer, prop, value));
   if (held.every((value) => Math.abs(value - held[0]) < 1e-9)) return { ...withBaseValue(layer, prop, held[0]), keyframes: rest };
   const nearest = frames.reduce((best, frame, index) => (Math.abs(frame - at) < Math.abs(frames[best] - at) ? index : best), 0);
   return { ...withBaseValue(layer, prop, held[nearest]), keyframes: { ...rest, [prop]: frames.map((frame, index) => ({ frame, value: held[index], easing: "linear" as const })) } };

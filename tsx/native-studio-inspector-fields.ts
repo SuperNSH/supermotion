@@ -162,7 +162,7 @@ function tracked(id: string, label: string, section: string, track: KeyframeProp
     label,
     section,
     track,
-    takes: ({ kind }) => takesKeyframes(kind, track),
+    takes: (traits) => takesKeyframes(traits, track),
     read: (layer, local) => propAt(layer, track, local),
     edit: (_, value) => ({ values: [[track, value]] }),
     ...rest,

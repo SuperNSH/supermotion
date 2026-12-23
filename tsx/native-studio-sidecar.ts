@@ -373,8 +373,13 @@ export function serializeDocument(document: StudioDocument): SerializedDocument 
   return out;
 }
 
+export function unlistedDocuments(comps: readonly StudioComp[], documents: StudioDocuments): string[] {
+  const listed = new Set(comps.map((comp) => comp.id));
+  return Object.keys(documents).filter((id) => !listed.has(id) && !sameData(documents[id], EMPTY_DOCUMENT));
+}
+
 export function serializeStudioSidecar(state: { comps: readonly StudioComp[]; documents: StudioDocuments }, compIds?: readonly string[]): StudioSidecar {
-  const ids = [...new Set(compIds ?? state.comps.map((comp) => comp.id))].sort();
+  const ids = [...new Set(compIds ?? [...state.comps.map((comp) => comp.id), ...unlistedDocuments(state.comps, state.documents)])].sort();
   const compositions: Record<string, SerializedDocument> = {};
   for (const id of ids) compositions[id] = serializeDocument(state.documents[id] ?? EMPTY_DOCUMENT);
   const plain = ids.every((id) => isPlainDocument(state.documents[id] ?? EMPTY_DOCUMENT));
@@ -797,12 +802,12 @@ function parseKeyframes(value: unknown, at: string, kind: StudioKind, format: nu
   for (const key of Object.keys(fields)) {
     const field = `${at}.${key}`;
     if (!isKeyframeProp(key) || (format === 1 && !isBaseProp(key))) fail(`${field} is not a keyframed property`);
-    if (!isBaseProp(key) && !takesKeyframes(kind, key)) fail(`${field} is not keyframed on ${kindName(kind)}`);
+    if (!isBaseProp(key) && !takesKeyframes({ kind, shape: "rect" }, key)) fail(`${field} is not keyframed on ${kindName(kind)}`);
     const list = parseTrack(fields[key], field, format, numberAt);
     if (key === "opacity" && list.some((keyframe) => keyframe.value < 0 || keyframe.value > 1)) fail(`${field} values must be between 0 and 1`);
     if (key === "scale" && list.some((keyframe) => keyframe.value < MIN_SCALE || keyframe.value > MAX_SCALE)) fail(`${field} values must be between ${MIN_SCALE} and ${MAX_SCALE}`);
     if (!isBaseProp(key)) checkRange(list, field, kind, key);
-    if (takesKeyframes(kind, key)) out[key] = list;
+    if (takesKeyframes({ kind, shape: "rect" }, key)) out[key] = list;
   }
   return out;
 }
@@ -1103,6 +1108,8 @@ function parseLayer(value: unknown, at: string, { fps, format }: ReadOptions): S
     if (index >= 0) fail(`${at}.colorKeyframes.${prop}[${index}].frame is beyond the layer's duration`);
   }
   const rounded = rounds(layer);
+  const misplaced = KEYFRAME_PROPS.find((prop) => layer.keyframes[prop] !== undefined && !takesKeyframes(layer, prop));
+  if (misplaced !== undefined) fail(`${at}.keyframes.${misplaced} is for rect, badge, image and video layers`);
   if (fill !== undefined && isGradient(fill) && !rounded) fail(`${at}.fill gradients are for rect and badge`);
   if (box !== null) {
     if (fill !== undefined) box.fill = fill;
