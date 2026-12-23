@@ -1,7 +1,3 @@
-//! `install.sh` against a stand-in for a release on 127.0.0.1: GitHub's `/releases/latest` redirect, and the archive
-//! and its `.sha256` under the tag's download path. `uname` is a fake on PATH, so every machine gets the Linux x86_64
-//! archive. Unix only: the installer is a shell script.
-
 #![cfg(unix)]
 
 use std::{
@@ -23,7 +19,6 @@ enum Reply {
     Redirect(String),
 }
 
-/// Serves `routes` by their exact request path until the test process ends; any other path is a 404. Returns the base URL.
 fn serve(routes: Vec<(String, Reply)>) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").expect("a local port");
     let base = format!("http://{}", listener.local_addr().expect("the port's address"));
@@ -59,8 +54,6 @@ fn serve(routes: Vec<(String, Reply)>) -> String {
     base
 }
 
-/// The routes of a release: `latest` answers `/releases/latest` when given, and the archive and its checksum file are
-/// served under the download path of `VERSION`.
 fn release_routes(latest: Option<Reply>, archive: Vec<u8>, checksum_file: String) -> Vec<(String, Reply)> {
     let download = format!("/releases/download/v{VERSION}/{ARCHIVE}");
     let mut routes = Vec::new();
@@ -72,7 +65,6 @@ fn release_routes(latest: Option<Reply>, archive: Vec<u8>, checksum_file: String
     routes
 }
 
-/// A published release: the latest redirect names `VERSION`'s tag, and the checksum file names the archive.
 fn published(archive: Vec<u8>, checksum: &str) -> Vec<(String, Reply)> {
     release_routes(
         Some(Reply::Redirect(format!("/releases/tag/v{VERSION}"))),
@@ -89,15 +81,18 @@ fn scratch(name: &str) -> tempfile::TempDir {
     tempfile::Builder::new().prefix(&format!("supermotion-install-{name}-")).tempdir().expect("a temp dir")
 }
 
-/// A PATH directory with a `uname` that reports Linux and `machine`.
-fn fake_uname(dir: &Path, machine: &str) -> PathBuf {
+fn fake_uname_os(dir: &Path, os: &str, machine: &str) -> PathBuf {
     let bin = dir.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     let uname = bin.join("uname");
-    std::fs::write(&uname, format!("#!/bin/sh\ncase \"$1\" in\n  -s) echo Linux ;;\n  -m) echo {machine} ;;\nesac\n"))
+    std::fs::write(&uname, format!("#!/bin/sh\ncase \"$1\" in\n  -s) echo {os} ;;\n  -m) echo {machine} ;;\nesac\n"))
         .unwrap();
     std::fs::set_permissions(&uname, std::fs::Permissions::from_mode(0o755)).unwrap();
     bin
+}
+
+fn fake_uname(dir: &Path, machine: &str) -> PathBuf {
+    fake_uname_os(dir, "Linux", machine)
 }
 
 fn sha256(path: &Path) -> String {
@@ -109,7 +104,6 @@ fn sha256(path: &Path) -> String {
     String::from_utf8(output.stdout).unwrap().split_whitespace().next().unwrap().to_owned()
 }
 
-/// The release archive, holding only a `supermotion` script, and the checksum of its bytes.
 fn release(dir: &Path) -> (Vec<u8>, String) {
     let stage = dir.join("stage");
     std::fs::create_dir_all(&stage).unwrap();
@@ -257,4 +251,40 @@ fn an_unsupported_processor_is_pointed_at_cargo_install() {
     assert!(!output.status.success(), "{}", text(&output));
     assert!(combined(&output).contains(CARGO_INSTALL), "{}", text(&output));
     assert!(!installed(dir.path()).exists(), "{}", text(&output));
+}
+
+#[test]
+fn arm64_linux_and_intel_macos_download_their_matching_target_archives() {
+    for (os, machine, target) in
+        [("Linux", "aarch64", "aarch64-unknown-linux-gnu"), ("Darwin", "x86_64", "x86_64-apple-darwin")]
+    {
+        let dir = scratch(target);
+        let archive_name = format!("supermotion-{VERSION}-{target}.tar.gz");
+        let stage = dir.path().join("stage");
+        std::fs::create_dir_all(&stage).unwrap();
+        std::fs::write(stage.join("supermotion"), "#!/bin/sh\necho fake supermotion\n").unwrap();
+        let archive_path = dir.path().join(&archive_name);
+        let status = Command::new("tar")
+            .env("COPYFILE_DISABLE", "1")
+            .args(["-czf"])
+            .arg(&archive_path)
+            .args(["-C"])
+            .arg(&stage)
+            .arg("supermotion")
+            .status()
+            .expect("tar runs");
+        assert!(status.success());
+        let bytes = std::fs::read(&archive_path).unwrap();
+        let checksum = sha256(&archive_path);
+        let download = format!("/releases/download/v{VERSION}/{archive_name}");
+        let base = serve(vec![
+            ("/releases/latest".to_owned(), Reply::Redirect(format!("/releases/tag/v{VERSION}"))),
+            (download.clone(), Reply::Body(bytes)),
+            (format!("{download}.sha256"), Reply::Body(format!("{checksum}  {archive_name}\n").into_bytes())),
+        ]);
+        let bin = fake_uname_os(dir.path(), os, machine);
+        let output = run_installer(dir.path(), &bin, &base, None);
+        assert!(output.status.success(), "{target}: {}", text(&output));
+        assert!(installed(dir.path()).exists(), "{target}: {}", text(&output));
+    }
 }

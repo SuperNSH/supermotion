@@ -19,9 +19,11 @@ detect_target() {
     machine=$(uname -m)
     case "$os-$machine" in
         Darwin-arm64 | Darwin-aarch64) target=aarch64-apple-darwin ;;
+        Darwin-x86_64) target=x86_64-apple-darwin ;;
         Linux-x86_64 | Linux-amd64) target=x86_64-unknown-linux-gnu ;;
+        Linux-aarch64 | Linux-arm64) target=aarch64-unknown-linux-gnu ;;
         *)
-            fail "no prebuilt supermotion for $os $machine (published: macOS on Apple silicon, Linux on x86_64). Build it with Rust instead: cargo install --locked --git https://github.com/SuperNSH/supermotion supermotion"
+            fail "no prebuilt supermotion for $os $machine (published: macOS arm64/x86_64, Linux x86_64/arm64). Build it with Rust instead: cargo install --locked --git https://github.com/SuperNSH/supermotion supermotion"
             ;;
     esac
 }

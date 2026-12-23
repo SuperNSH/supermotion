@@ -23,8 +23,12 @@ function Invoke-Install {
     if ($env:SUPERMOTION_INSTALL_DIR) { $installDir = $env:SUPERMOTION_INSTALL_DIR }
 
     $architecture = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture
-    if ($architecture -ne [System.Runtime.InteropServices.Architecture]::X64) {
-        throw "no prebuilt supermotion for Windows $architecture (published: Windows on x64). Build it with Rust instead: cargo install --locked --git https://github.com/SuperNSH/supermotion supermotion"
+    switch ($architecture) {
+        ([System.Runtime.InteropServices.Architecture]::X64) { $target = 'x86_64-pc-windows-msvc' }
+        ([System.Runtime.InteropServices.Architecture]::Arm64) { $target = 'aarch64-pc-windows-msvc' }
+        default {
+            throw "no prebuilt supermotion for Windows $architecture (published: Windows x64 and arm64). Build it with Rust instead: cargo install --locked --git https://github.com/SuperNSH/supermotion supermotion"
+        }
     }
 
     if ($env:SUPERMOTION_VERSION) {
@@ -53,7 +57,7 @@ function Invoke-Install {
     }
     $tag = "v$version"
 
-    $archive = "supermotion-$version-x86_64-pc-windows-msvc.zip"
+    $archive = "supermotion-$version-$target.zip"
     $work = Join-Path ([System.IO.Path]::GetTempPath()) ([System.Guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path $work | Out-Null
     $staged = Join-Path $installDir ".supermotion.$PID.tmp"
