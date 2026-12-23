@@ -1,67 +1,9 @@
 import { expect, test } from "nsh/test";
 
-import { createPlayer } from "../../../../tsx/player.tsx";
-import { createStudioStore, documentsText, type StudioStore } from "../../../../tsx/native-studio-store.ts";
+import { documentsText } from "../../../../tsx/native-studio-store.ts";
 import { DEFAULT_PREFS, studioPrefs } from "../../../../tsx/native-studio-prefs.ts";
-import { differences, StudioSafety, versionOf } from "../../../../tsx/native-studio-safety.ts";
-import type { StudioFiles } from "../../../../tsx/native-studio-files.ts";
-
-const SIDECAR = "/app/scene.studio.json";
-const ENTRIES = [
-  { id: "main", width: 320, height: 180, fps: 30, durationInFrames: 60, component: () => null, defaultProps: {} },
-  { id: "other", width: 320, height: 180, fps: 30, durationInFrames: 60, component: () => null, defaultProps: {} },
-];
-
-class Disk implements StudioFiles {
-  readonly files = new Map<string, { text: string; at: number }>();
-  clock = 1_700_000_000_000;
-  read = async (path: string): Promise<string> => {
-    const file = this.files.get(path);
-    if (file === undefined) throw Object.assign(new Error(`no ${path}`), { code: "ENOENT" });
-    return file.text;
-  };
-  write = async (path: string, text: string): Promise<void> => {
-    this.clock += 1;
-    this.files.set(path, { text, at: this.clock });
-  };
-  modified = async (path: string): Promise<number | null> => this.files.get(path)?.at ?? null;
-  names = async (directory: string): Promise<string[]> => [...this.files.keys()].filter((path) => path.startsWith(`${directory}/`)).map((path) => path.slice(directory.length + 1));
-  remove = async (path: string): Promise<void> => void this.files.delete(path);
-  kept = (kind: string): string[] => [...this.files.keys()].filter((path) => path.includes(`/${kind}/`)).sort();
-}
-
-const settle = async (): Promise<void> => {
-  for (let index = 0; index < 30; index++) await new Promise((resolve) => setTimeout(resolve, 0));
-};
-
-async function open(disk: Disk): Promise<{ store: StudioStore; safety: StudioSafety; fire: () => Promise<void> }> {
-  (globalThis as { __superMotionStudioPaths?: unknown }).__superMotionStudioPaths = { entry: "/app/scene.tsx", sidecar: SIDECAR };
-  studioPrefs.set(DEFAULT_PREFS);
-  const store = createStudioStore(createPlayer({ entries: () => ENTRIES as never }), { read: disk.read, write: disk.write });
-  let due: (() => void) | null = null;
-  const safety = new StudioSafety(store, {
-    files: disk,
-    now: () => ++disk.clock,
-    every: () => () => {},
-    after: (_milliseconds, run) => {
-      due = run;
-      return () => {
-        due = null;
-      };
-    },
-  });
-  safety.start();
-  await settle();
-  const fire = async (): Promise<void> => {
-    const run = due;
-    due = null;
-    run?.();
-    await settle();
-  };
-  return { store, safety, fire };
-}
-
-const addText = (store: StudioStore): void => store.dispatch({ type: "ADD_LAYER", kind: "text" });
+import { differences, versionOf } from "../../../../tsx/native-studio-safety.ts";
+import { addText, Disk, open, settle, SIDECAR } from "./safety-driver.ts";
 
 test("unsaved edits go to a recovery file, come back after a crash, and the file goes away with a save", async () => {
   const disk = new Disk();
@@ -92,7 +34,7 @@ test("an old recovery file asks first, and edits made meanwhile do not overwrite
   addText(second.store);
   await second.fire();
   expect(disk.files.get(path)?.text).toBe(kept);
-  second.safety.restoreRecovered();
+  await second.safety.restoreRecovered();
   expect([second.store.layers().length, second.store.dirty()]).toEqual([1, true]);
 });
 

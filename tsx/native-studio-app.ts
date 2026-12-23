@@ -37,6 +37,7 @@ export type StudioApp = {
 export type StudioAppOptions = { files?: StudioFiles; safety?: SafetyOptions; runner?: ExportRunner };
 
 const apps = new WeakMap<StudioStore, StudioApp>();
+let frozenSerial = 0;
 
 export function appOf(store: StudioStore, options: StudioAppOptions = {}): StudioApp {
   const known = apps.get(store);
@@ -125,7 +126,7 @@ export async function startExport(app: StudioApp, settings: ExportSettings): Pro
   }
   const at = { ...scene, frame: untracked(app.store.frame) };
   const sidecar = app.store.sidecarPath();
-  const frozen = sidecar === null ? null : `${directoryOf(entry)}/.supermotion/exports/${wallClock()}-${untracked(app.exports.jobs).length}.studio.json`;
+  const frozen = sidecar === null ? null : `${directoryOf(entry)}/.supermotion/exports/${wallClock()}-${++frozenSerial}.studio.json`;
   try {
     if (frozen !== null) await files.write(frozen, documentsText(app.store, untracked(app.store.ui).documents));
   } catch (error) {

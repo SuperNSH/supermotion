@@ -275,7 +275,9 @@ function samePaused(a: StudioUi, b: StudioUi): boolean {
 const UNSAVED_SIDECAR = "the sidecar could not be loaded, so it was left unchanged";
 const STILL_LOADING = "the sidecar is still loading";
 
-export function readDocuments(store: StudioStore, text: string): Promise<{ format: number; documents: StudioDocuments }> {
+export type ReadSidecar = { format: number; documents: StudioDocuments };
+
+export function readDocuments(store: StudioStore, text: string): Promise<ReadSidecar> {
   return parseStudioSidecarText(text, (id) => untracked(store.state).comps.find((item) => item.id === id)?.fps ?? 30);
 }
 
@@ -283,11 +285,33 @@ export function documentsText(store: StudioStore, documents: StudioDocuments): s
   return sidecarText(serializeStudioSidecar({ comps: untracked(store.state).comps, documents }));
 }
 
-export async function reloadSidecar(store: StudioStore): Promise<boolean> {
+export async function readSidecar(store: StudioStore): Promise<ReadSidecar | null> {
   const path = store.sidecarPath();
-  if (path === null) return false;
-  await loadFrom(store, path, true);
-  return untracked(store.loadStatus) === "loaded";
+  const io = internals.get(store);
+  if (path === null || io === undefined) return null;
+  try {
+    return await readDocuments(store, await io.read(path));
+  } catch (error) {
+    notLoaded(io, error);
+    return null;
+  }
+}
+
+function notLoaded(io: Internals, error: unknown): void {
+  io.loadError.set(messageOf(error));
+  io.loadStatus.set((error as { code?: unknown }).code === "ENOENT" ? "missing" : "error");
+}
+
+export function adoptSidecar(store: StudioStore, { format, documents }: ReadSidecar): void {
+  store.dispatch({ type: "LOAD_SIDECAR", documents, format });
+  const io = internals.get(store);
+  io?.loadError.set(null);
+  io?.loadStatus.set("loaded");
+}
+
+export function sidecarRefused(store: StudioStore): boolean {
+  const load = untracked(store.loadStatus);
+  return load === "idle" || load === "error";
 }
 
 export function allowReplacing(store: StudioStore): void {
@@ -299,12 +323,12 @@ export function allowReplacing(store: StudioStore): void {
   io.saveStatus.set("idle");
 }
 
-async function loadFrom(store: StudioStore, path: string, over = false): Promise<void> {
+async function loadFrom(store: StudioStore, path: string): Promise<void> {
   const io = internals.get(store);
   if (io === undefined) return;
   // why: the parse yields between macrotasks, so an edit can begin while it runs; loading over one would wipe it, so it is checked before and after.
   const preempted = (): boolean => {
-    if (over || pristine(untracked(store.state))) return false;
+    if (pristine(untracked(store.state))) return false;
     io.loadError.set(`edits began before ${path} loaded, so it was not read; reopen to merge it`);
     io.loadStatus.set("error");
     return true;
@@ -314,12 +338,9 @@ async function loadFrom(store: StudioStore, path: string, over = false): Promise
     if (preempted()) return;
     const sidecar = await readDocuments(store, text);
     if (preempted()) return;
-    store.dispatch({ type: "LOAD_SIDECAR", documents: sidecar.documents, format: sidecar.format });
-    io.loadError.set(null);
-    io.loadStatus.set("loaded");
+    adoptSidecar(store, sidecar);
   } catch (error) {
-    io.loadError.set(messageOf(error));
-    io.loadStatus.set((error as { code?: unknown }).code === "ENOENT" ? "missing" : "error");
+    notLoaded(io, error);
   } finally {
     // why: a settled read retires the still-loading refusal, or the status line would keep saying it once the file is in.
     if (untracked(io.saveError) === STILL_LOADING) {

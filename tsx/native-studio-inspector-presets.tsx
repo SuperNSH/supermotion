@@ -1,6 +1,7 @@
 import { List, Text, View, computed, signal, untracked, type Signal } from "nsh";
 import { Button as Pressable } from "nsh/base";
 
+import { writeAtomic } from "./native-studio-files";
 import { applyStyle, styleOf } from "./native-studio-inspector-animation";
 import { STYLE_COMMANDS } from "./native-studio-inspector-commands";
 import { reasonOf } from "./native-studio-inspector-files";
@@ -62,35 +63,37 @@ function besideSidecar(store: StudioStore): StyleFiles | null {
         throw error;
       }
     },
-    write: async (text) => {
-      const fs = await import("fs/promises");
-      await fs.writeFile(path, text);
-    },
+    write: (text) => writeAtomic(path, text),
   };
 }
 
 export function openStyles(store: StudioStore, files: StyleFiles | null = besideSidecar(store)): StyleLibrary {
   const presets = signal<readonly StylePreset[]>([]);
+  const loaded = signal(false);
   const problem = signal<string | null>(files === null ? "Style presets need a project file: open the window with supermotion preview." : null);
+  let writes: Promise<void> = Promise.resolve();
   const library: StyleLibrary = {
     presets,
     problem,
     save: async (next) => {
       if (files === null || problem() !== null) return;
+      if (!untracked(loaded)) throw new Error(`${STYLES_FILE} is still loading`);
       const before = presets();
       presets.set(next);
+      const written = writes.then(() => files.write(stylesText(next)));
+      writes = written.catch(() => {});
       try {
-        await files.write(stylesText(next));
+        await written;
       } catch (error) {
         presets.set(before);
         throw error;
       }
     },
   };
-  files?.read().then(
+  void files?.read().then(
     (text) => presets.set(text === null ? [] : parseStyles(text)),
     (error: unknown) => problem.set(reasonOf(error)),
-  ).catch((error: unknown) => problem.set(`${reasonOf(error)}. The file was left unchanged.`));
+  ).catch((error: unknown) => problem.set(`${reasonOf(error)}. The file was left unchanged.`)).then(() => loaded.set(true));
   libraries.set(store, library);
   return library;
 }

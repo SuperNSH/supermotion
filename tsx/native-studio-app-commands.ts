@@ -6,7 +6,7 @@ import type { MenuEntry, MenuTitle, StudioCommand } from "./native-studio-comman
 import { addFromLibrary, LIBRARY, type LibraryGroup } from "./native-studio-library";
 import { toast } from "./native-studio-panels";
 import { LEFT_TABS, setLayout, setPrefs, studioLayout, studioPrefs, useWorkspace, WORKSPACE_TITLES, type LeftTab, type WorkspaceName } from "./native-studio-prefs";
-import { NUDGE_BIG, STUDIO_TABS, type StudioAction, type StudioTab } from "./native-studio-state";
+import { NUDGE_BIG, STUDIO_TABS, unlistedDocuments, type StudioAction, type StudioTab } from "./native-studio-state";
 import { copyStudioTsx, type StudioStore } from "./native-studio-store";
 import { reportImport } from "./native-studio-media";
 
@@ -53,7 +53,7 @@ const SHELL_COMMANDS: readonly BoundCommand[] = [
   { id: "file.import", title: "Import media…", section: "File", icon: "import", shortcut: "mod+i", keywords: ["add", "video", "picture", "sound"], run: (store) => void importMedia(store), enabled: (store) => appOf(store).host !== null },
   { id: "file.save", title: "Save", section: "File", icon: "save", shortcut: "mod+s", keywords: ["sidecar"], run: save, enabled: canSave },
   { id: "file.versions", title: "Versions and copies…", section: "File", icon: "history", shortcut: "mod+shift+s", keywords: ["snapshot", "save as", "backup", "restore"], run: show("versions"), enabled: hasFile },
-  { id: "file.copyOverlay", title: "Copy layers from a composition…", section: "File", icon: "duplicate", keywords: ["duplicate composition"], run: show("copyOverlay"), enabled: (store) => store.ui().comps.length > 1 },
+  { id: "file.copyOverlay", title: "Copy layers from a composition…", section: "File", icon: "duplicate", keywords: ["duplicate composition"], run: show("copyOverlay"), enabled: (store) => store.ui().comps.length > 1 || unlistedDocuments(store.ui().comps, store.ui().documents).length > 0 },
   { id: "file.revert", title: "Revert to the saved file…", section: "File", icon: "reset", danger: true, run: show("revert"), enabled: (store) => hasFile(store) && store.dirty() },
   { id: "file.export", title: "Export…", section: "File", icon: "export", shortcut: "mod+e", keywords: ["render", "mp4", "video", "gif"], run: (store) => openExport(appOf(store)), enabled: canExport },
   { id: "file.exportFrame", title: "Export this frame…", section: "File", icon: "image", shortcut: "mod+shift+e", keywords: ["still", "png", "screenshot"], run: (store) => openExport(appOf(store), { format: "still", range: "frame" }), enabled: canExport },
@@ -113,9 +113,19 @@ const SHELL_COMMANDS: readonly BoundCommand[] = [
 
 export function requestClose(store: StudioStore): void {
   const app = appOf(store);
-  const busy = untracked(app.exports.jobs).some((job) => job.state === "running" || job.state === "waiting");
-  if (untracked(store.dirty) || busy) app.dialog.set("close");
-  else app.window?.close();
+  const busy = (): boolean => untracked(app.exports.jobs).some((job) => job.state === "running" || job.state === "waiting");
+  if (untracked(store.dirty) || busy()) {
+    app.dialog.set("close");
+    return;
+  }
+  if (untracked(store.saveStatus) === "saving" || app.safety.isSaving()) {
+    void app.safety.whenSaved().then(() => {
+      if (untracked(store.dirty) || untracked(store.saveStatus) === "error" || busy()) app.dialog.set("close");
+      else app.window?.close();
+    });
+    return;
+  }
+  app.window?.close();
 }
 
 export const studioCommandList: readonly BoundCommand[] = [...editorCommands, ...SHELL_COMMANDS];

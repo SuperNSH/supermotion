@@ -2,6 +2,7 @@ import {
   CENTRE,
   cap,
   clamp,
+  CLAMPED_PROPS,
   DEFAULT_LAYER_DURATION,
   DEFAULT_MEDIA,
   defaultLayer,
@@ -18,11 +19,13 @@ import {
   isSourceFor,
   isVisual,
   keyframeFits,
+  keyframeRange,
   MAX_COORDINATE,
   MAX_GROUP_DEPTH,
   MAX_GUIDES,
   MAX_LAYERS,
   MAX_MARKER_LABEL,
+  MAX_SIZE,
   MAX_TRIM,
   MAX_UNDO,
   MAX_ZOOM,
@@ -87,7 +90,7 @@ import {
   withLayer,
   withRoot,
 } from "./native-studio-edits";
-import { fail, parseCueList, parseStudioSidecar, RICH_SIDECAR_FORMAT, SIDECAR_FORMAT } from "./native-studio-sidecar";
+import { fail, parseCueList, parseStudioSidecar, RICH_SIDECAR_FORMAT, SIDECAR_FORMAT, unlistedDocuments } from "./native-studio-sidecar";
 import { closeGaps, rippleTrim, rollTrim, scaledFrames, type ClipEdge, type ClipTrims } from "./native-studio-timeline-edits";
 import { clampFrame, clampMarks, PLAYBACK_RATES } from "./playback";
 import type { Cue } from "./text-motion";
@@ -735,6 +738,10 @@ function isBox(value: unknown): value is Box {
   return isRecord(value) && [value.x, value.y, value.width, value.height].every(finite) && (value.width as number) >= 1 && (value.height as number) >= 1;
 }
 
+function heldBox({ x, y, width, height }: Box): Box {
+  return { x: clamp(x, -MAX_COORDINATE, MAX_COORDINATE), y: clamp(y, -MAX_COORDINATE, MAX_COORDINATE), width: Math.min(width, MAX_SIZE), height: Math.min(height, MAX_SIZE) };
+}
+
 function newLayer(state: StudioState, comp: StudioComp, action: AddLayer): StudioLayer | null {
   const { kind, src, at } = action;
   if (kind === "group") return null;
@@ -745,7 +752,7 @@ function newLayer(state: StudioState, comp: StudioComp, action: AddLayer): Studi
   if (sourced) layer.src = src ?? null;
   if (layer.caption !== null && action.cues !== undefined) layer.caption = { ...layer.caption, cues: parseCueList(action.cues) ?? [] };
   if (at !== undefined && finite(at.x) && finite(at.y) && isVisual(kind)) layer = { ...layer, ...boxAround(layer, at, comp) };
-  if (isBox(action.box) && isVisual(kind)) layer = { ...layer, x: action.box.x, y: action.box.y, width: action.box.width, height: action.box.height };
+  if (isBox(action.box) && isVisual(kind)) layer = { ...layer, ...heldBox(action.box) };
   const from = clampFrame(finite(action.from) ? action.from : state.frame, comp.duration);
   const wanted = finite(action.duration) ? Math.round(action.duration) : DEFAULT_LAYER_DURATION;
   return { ...layer, id: `layer-${state.nextId}`, name: `${cap(kind)} ${state.nextId}`, from, duration: Math.max(1, Math.min(wanted, comp.duration - from)) };
@@ -938,7 +945,7 @@ function groupSelected(state: StudioState, comp: StudioComp, label: string): Stu
   const frame = state.frame - (parent === null ? 0 : originOf(layers, roots[0]));
   const seen = roots.filter((root) => isVisual(root.kind)).map((root) => rotatedBounds(samplePlaced(root, frame)));
   const bounds = selectionBounds(seen) ?? { left: 0, top: 0, right: comp.width, bottom: comp.height };
-  const [left, top] = [Math.floor(bounds.left), Math.floor(bounds.top)];
+  const { x: left, y: top, width, height } = heldBox({ x: Math.floor(bounds.left), y: Math.floor(bounds.top), width: Math.max(1, Math.ceil(bounds.right) - Math.floor(bounds.left)), height: Math.max(1, Math.ceil(bounds.bottom) - Math.floor(bounds.top)) });
   const from = Math.min(...roots.map((root) => root.from));
   const end = Math.max(...roots.map((root) => root.from + root.duration));
   const id = `layer-${state.nextId}`;
@@ -951,8 +958,8 @@ function groupSelected(state: StudioState, comp: StudioComp, label: string): Stu
     duration: end - from,
     x: left,
     y: top,
-    width: Math.max(1, Math.ceil(bounds.right) - left),
-    height: Math.max(1, Math.ceil(bounds.bottom) - top),
+    width,
+    height,
   };
   const inside = blocks.flatMap((block, index) => withRoot(block, { ...mappedOnce(roots[index], [1, 0, 0, 1, -left, -top], 0), parent: id, from: roots[index].from - from }));
   const siblings = siblingRoots(layers, parent);
@@ -1082,7 +1089,7 @@ function splitClip(state: StudioState, id: string, frame: number, comp: StudioCo
 function uniquePieceName(used: Set<string>, name: string): string {
   const base = name.replace(/ \d+$/, "");
   for (let n = 2; ; n++) {
-    const candidate = [...`${base} ${n}`].slice(0, 80).join("");
+    const candidate = `${[...base].slice(0, 80 - 1 - String(n).length).join("")} ${n}`;
     if (used.has(candidate)) continue;
     used.add(candidate);
     return candidate;
@@ -1130,7 +1137,7 @@ function isTrackProp(value: unknown): value is TrackProp {
 }
 
 function takesTrack(layer: StudioLayer, prop: TrackProp): boolean {
-  return isColorProp(prop) ? takesColorKeyframes(layer.kind, prop) : takesKeyframes(layer.kind, prop);
+  return isColorProp(prop) ? takesColorKeyframes(layer.kind, prop) : takesKeyframes(layer, prop);
 }
 
 function refsIn(keys: readonly unknown[]): KeyframeRef[] {
@@ -1204,9 +1211,10 @@ function duplicateKeyframes(state: StudioState, keys: readonly KeyframeRef[], de
       for (const { prop, frame } of held.filter(({ id }) => id === layer.id)) {
         const source = trackOf(layer, prop).find((keyframe) => keyframe.frame === frame);
         if (source === undefined) continue;
-        const merged = upsertKeyframe<number | string>(trackOf(out, prop).slice(), frame + by, source.value, source.easing) as (Keyframe | ColorKeyframe)[] | null;
+        const track = trackOf(out, prop) as (Keyframe | ColorKeyframe)[];
+        const merged = upsertKeyframe<number | string>(track, frame + by, source.value, source.easing) as (Keyframe | ColorKeyframe)[] | null;
         if (merged === null) continue;
-        out = withTrack(out, prop, merged);
+        if (merged !== track) out = withTrack(out, prop, merged);
         copies.push({ id: layer.id, prop, frame: frame + by });
       }
       return out;
@@ -1434,7 +1442,7 @@ function setValues(layers: StudioLayer[], values: readonly LayerValue[], frame: 
   return mapLayers(layers, targets, (layer) => {
     const local = localOf(layers, layer, frame);
     return (wanted.get(layer.id) ?? []).reduce((next, { prop, value }) => {
-      if (isKeyframeProp(prop)) return finite(value) && takesKeyframes(layer.kind, prop) ? setAnimated(next, prop, value, local) : next;
+      if (isKeyframeProp(prop)) return finite(value) && takesKeyframes(layer, prop) ? setAnimated(next, prop, value, local) : next;
       const color = typeof value === "string" ? normalizeColor(value) : null;
       return color !== null && isColorProp(prop) && takesColorKeyframes(layer.kind, prop) ? setAnimatedColor(next, prop, color, local) : next;
     }, layer);
@@ -1641,9 +1649,10 @@ function step(state: StudioState, action: StudioAction): StudioState {
     case "SET_KEYFRAME": {
       const { prop, value, easing } = action;
       if (!isKeyframeProp(prop) || !finite(value) || !finite(action.frame) || (easing !== undefined && !isEasing(easing))) return state;
-      const held = prop === "opacity" ? clamp(value, 0, 1) : value;
       const kind = layerById(doc.layers, action.id)?.kind;
-      if (kind === undefined || (prop !== "x" && prop !== "y" && prop !== "rotation" && !keyframeFits(kind, prop, held))) return state;
+      if (kind === undefined) return state;
+      const held = CLAMPED_PROPS.includes(prop) ? clamp(value, ...keyframeRange(kind, prop)) : value;
+      if (!keyframeFits(kind, prop, held)) return state;
       return change((layers) => setKeyframe(layers, action.id, prop, action.frame, held, easing ?? "linear"));
     }
     case "SET_COLOR_KEYFRAME": {
@@ -1780,7 +1789,7 @@ function step(state: StudioState, action: StudioAction): StudioState {
       return { ...loadSidecar(state, action.documents), saved: state.saved };
     case "COPY_DOCUMENT": {
       const source = state.documents[action.from];
-      if (source === undefined || action.from === state.activeCompId) return state;
+      if (source === undefined || action.from === state.activeCompId || sameData(source, documentOf(state))) return state;
       return commit(state, historyLabel(action), () => source.layers, { selection: [], markers: source.markers, guides: source.guides, props: source.props });
     }
     case "SYNC_PLAYBACK": {
@@ -1815,8 +1824,7 @@ function step(state: StudioState, action: StudioAction): StudioState {
     case "LOAD_COMPS": {
       const comps = action.comps.filter((item) => isRecord(item) && typeof item.id === "string").map((item) => ({ id: item.id, width: item.width, height: item.height, fps: item.fps, duration: item.duration }));
       if (sameComps(comps, state.comps)) return state;
-      const documents: Record<string, StudioDocument> = {};
-      for (const item of comps) documents[item.id] = state.documents[item.id] ?? { layers: [], markers: [] };
+      const documents = documentsFor(comps, state.documents);
       const active = state.activeCompId !== null && comps.some((item) => item.id === state.activeCompId) ? state.activeCompId : (comps[0]?.id ?? null);
       const known = new Set(comps.map((item) => item.id));
       const next = withActiveComp({ ...state, comps, documents }, active, comps.find((item) => item.id === active) ?? null, active !== state.activeCompId);
@@ -1843,14 +1851,19 @@ function sameComps(a: readonly StudioComp[], b: readonly StudioComp[]): boolean 
   );
 }
 
+function documentsFor(comps: readonly StudioComp[], held: StudioDocuments): StudioDocuments {
+  const documents: StudioDocuments = {};
+  for (const item of comps) documents[item.id] = held[item.id] ?? { layers: [], markers: [] };
+  for (const id of unlistedDocuments(comps, held)) documents[id] = held[id];
+  return documents;
+}
+
 // why: both LOAD_SIDECAR payloads share this tail, so LoadSidecar in docs/specs/native_studio.tla stays one step.
 function loadSidecar(state: StudioState, parsed: StudioDocuments): StudioState {
-  const documents: StudioDocuments = {};
+  const documents = documentsFor(state.comps, parsed);
   let highest = 0;
-  for (const item of state.comps) {
-    const parsedDocument = parsed[item.id];
-    documents[item.id] = parsedDocument ?? { layers: [], markers: [] };
-    for (const layer of documents[item.id].layers) {
+  for (const document of Object.values(documents)) {
+    for (const layer of document.layers) {
       const match = /^layer-(\d+)$/.exec(layer.id);
       if (match !== null) highest = Math.max(highest, Number(match[1]));
     }
@@ -1875,13 +1888,15 @@ function switchMarks(state: StudioState, compId: string, duration: number): { in
 }
 
 function withActiveComp(state: StudioState, compId: string | null, comp: StudioComp | null, switched: boolean): StudioState {
-  const marks = switched && compId !== null ? switchMarks(state, compId, comp?.duration ?? 0) : null;
+  const duration = comp?.duration ?? 0;
+  const marks = switched && compId !== null ? switchMarks(state, compId, duration) : null;
+  const clamped = marks === null && comp !== null ? clampMarks(state.inFrame, state.outFrame, duration) : null;
   return {
     ...state,
     activeCompId: compId,
-    frame: switched ? clampFrame(state.frame, comp?.duration ?? 0) : state.frame,
-    inFrame: marks === null ? state.inFrame : marks.inFrame,
-    outFrame: marks === null ? state.outFrame : marks.outFrame,
+    frame: comp !== null || switched ? clampFrame(state.frame, duration) : state.frame,
+    inFrame: marks !== null ? marks.inFrame : clamped !== null ? clamped.inPoint : state.inFrame,
+    outFrame: marks !== null ? marks.outFrame : clamped !== null ? clamped.outPoint : state.outFrame,
     marksByComp: marks === null ? state.marksByComp : marks.marksByComp,
     selectedIds: switched ? [] : state.selectedIds,
     undoStack: switched ? [] : state.undoStack,

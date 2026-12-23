@@ -8,6 +8,8 @@ import { Button, Icon, IconButton, SPACE, TYPE, UI, popupSurface, toast, type Ic
 import { addFromLibrary, libraryItem } from "./native-studio-library";
 import { messageOf } from "./native-studio-media";
 import { setLayout, setPrefs, studioPrefs } from "./native-studio-prefs";
+import { unlistedDocuments } from "./native-studio-state";
+import type { StudioStore } from "./native-studio-store";
 
 type NoticeProps = { id: string; icon: IconName; tone: "warning" | "danger" | "info"; text: string; children?: JSX.Element; onDismiss?: () => void };
 
@@ -37,10 +39,20 @@ async function replaceUnreadable(app: StudioApp): Promise<void> {
   }
 }
 
+export function notReplaced(error: unknown): void {
+  toast({ title: "Your edits were left as they are", message: `They could not be kept as a version first: ${messageOf(error)}`, tone: "danger" });
+}
+
+function conflictText(store: StudioStore, problem: string | null): string {
+  const file = fileName(store.sidecarPath() ?? "The studio file");
+  return problem === null ? `${file} was changed by another program.` : `${file} was changed by another program and cannot be read: ${problem}. Saving keeps a copy of it.`;
+}
+
 export function Notices(props: { app: StudioApp }): JSX.Element {
   const { app } = props;
   const { safety, host, store } = app;
   const ffmpegSeen = signal(false);
+  const unlistedSeen = signal<string | null>(null);
   return (
     <>
       {() => {
@@ -66,7 +78,7 @@ export function Notices(props: { app: StudioApp }): JSX.Element {
         const found = safety.recovered();
         return found === null ? null : (
           <Notice id="recovered" icon="history" tone="warning" text={`Unsaved edits from ${wallTime(found.savedAt)} were found.`}>
-            <Button size="sm" tone="primary" label="Restore them" onPress={() => safety.restoreRecovered()} />
+            <Button size="sm" tone="primary" label="Restore them" onPress={() => void safety.restoreRecovered().catch(notReplaced)} />
             <Button size="sm" tone="ghost" label="Discard them" onPress={() => void safety.discardRecovered()} />
           </Notice>
         );
@@ -81,16 +93,25 @@ export function Notices(props: { app: StudioApp }): JSX.Element {
       }}
       {() =>
         safety.conflict() === null ? null : (
-          <Notice id="conflict" icon="warning" tone="warning" text={`${fileName(store.sidecarPath() ?? "The studio file")} was changed by another program.`}>
-            <Button size="sm" label="Compare" onPress={() => app.dialog.set("compare")} />
-            <Button size="sm" label="Use the file" onPress={() => void safety.takeTheirs()} />
-            <Button size="sm" label="Keep mine and save" onPress={() => void safety.keepMine()} />
+          <Notice id="conflict" icon="warning" tone="warning" text={conflictText(store, safety.conflict()?.problem ?? null)}>
+            {() => (safety.conflict()?.problem == null ? <Button size="sm" label="Compare" onPress={() => app.dialog.set("compare")} /> : null)}
+            {() => (safety.conflict()?.problem == null ? <Button size="sm" label="Use the file" onPress={() => void safety.takeTheirs().catch(notReplaced)} /> : null)}
+            <Button size="sm" label="Keep mine and save" onPress={() => void safety.keepMine().catch(notReplaced)} />
           </Notice>
         )
       }
       {() => {
+        const unlisted = unlistedDocuments(store.ui().comps, store.ui().documents);
+        const names = unlisted.join(", ");
+        return unlisted.length === 0 || unlistedSeen() === names ? null : (
+          <Notice id="unlisted" icon="info" tone="info" text={`The studio file also holds layers for ${names}, which the source does not have. They stay in the file.`} onDismiss={() => unlistedSeen.set(names)}>
+            <Button size="sm" label="Copy them here…" onPress={() => app.dialog.set("copyOverlay")} />
+          </Notice>
+        );
+      }}
+      {() => {
         const error = safety.recoveryError();
-        return error === null ? null : <Notice id="recovery-error" icon="warning" tone="warning" text={`The recovery copy could not be written: ${error}`} onDismiss={() => safety.recoveryError.set(null)} />;
+        return error === null ? null : <Notice id="recovery-error" icon="warning" tone="warning" text={error} onDismiss={() => safety.recoveryError.set(null)} />;
       }}
       {() =>
         store.loadStatus() === "error" ? (

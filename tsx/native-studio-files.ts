@@ -39,24 +39,41 @@ export function isMissing(error: unknown): boolean {
 
 export function pathOfUri(uri: string): string | null {
   if (!uri.startsWith("file:")) return null;
-  const path = decodeURIComponent(uri.replace(/^file:\/\/(localhost)?/, ""));
+  const raw = uri.replace(/^file:\/\/(localhost)?/, "");
+  const path = raw.replace(/(?:%[0-9a-fA-F]{2})+/g, (run) => {
+    try {
+      return decodeURIComponent(run);
+    } catch {
+      return run;
+    }
+  });
   return /^\/[A-Za-z]:\//.test(path) ? path.slice(1) : path;
 }
 
-async function targetOf(path: string): Promise<string> {
+const LINKS_FOLLOWED = 40;
+
+export async function followLinks(path: string, linkAt: (path: string) => Promise<string | null>): Promise<string> {
+  let target = path;
+  for (let followed = 0; followed < LINKS_FOLLOWED; followed++) {
+    const link = await linkAt(target);
+    if (link === null) return target;
+    target = /^(?:[/\\]|[A-Za-z]:)/.test(link) ? link : `${directoryOf(target)}/${link}`;
+  }
+  throw new Error(`${path} is a link that leads in a circle`);
+}
+
+async function linkOnDisk(path: string): Promise<string | null> {
   const fs = await import("fs/promises");
   try {
-    if (!(await fs.lstat(path)).isSymbolicLink()) return path;
-    const link = await fs.readlink(path);
-    return link.startsWith("/") ? link : `${directoryOf(path)}/${link}`;
+    return (await fs.lstat(path)).isSymbolicLink() ? await fs.readlink(path) : null;
   } catch {
-    return path;
+    return null;
   }
 }
 
 export async function writeAtomic(path: string, text: string): Promise<void> {
   const fs = await import("fs/promises");
-  const target = await targetOf(path);
+  const target = await followLinks(path, linkOnDisk);
   const directory = directoryOf(target);
   if (directory !== "") await fs.mkdir(directory, { recursive: true });
   const temporary = `${target}.tmp-${Math.floor(Math.random() * 0xffffffff).toString(36)}`;

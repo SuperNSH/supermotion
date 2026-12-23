@@ -9,8 +9,10 @@ import { DEFAULT_PREFS, resetPreferences, setPrefs, studioPrefs, type SourceEdit
 import type { TimeFormat } from "./native-studio-timeline-math";
 import { timelineFormat, timelineSnapping } from "./native-studio-timeline-model";
 import { DEFAULT_TIMELINE, readTimeline, setTimeline } from "./native-studio-timeline-prefs";
+import { notReplaced } from "./native-studio-notices";
 import { differences } from "./native-studio-safety";
 import { ShortcutList, ShortcutsModal } from "./native-studio-shortcuts";
+import { unlistedDocuments } from "./native-studio-state";
 import { DEFAULT_STAGE, readStage, setStage } from "./native-studio-stage-prefs";
 import { stageSettings, type StageQuality } from "./native-studio-stage-view";
 import { studioTheme, type ThemeName } from "./native-studio-theme";
@@ -215,8 +217,8 @@ export function CompareDialog(props: { app: StudioApp }): JSX.Element {
       onClose={close}
       footer={
         <>
-          <Button label="Keep mine and save" onPress={() => { close(); void safety.keepMine(); }} />
-          <Button label="Use the file" onPress={() => { close(); void safety.takeTheirs(); }} />
+          <Button label="Keep mine and save" onPress={() => { close(); void safety.keepMine().catch(notReplaced); }} />
+          <Button label="Use the file" onPress={() => { close(); void safety.takeTheirs().catch(notReplaced); }} />
         </>
       }
     >
@@ -237,7 +239,7 @@ export function CloseDialog(props: { app: StudioApp }): JSX.Element {
   };
   const running = () => exports.jobs().some((job) => job.state === "running" || job.state === "waiting");
   const save = async (): Promise<void> => {
-    if (await safety.save()) leave();
+    if ((await safety.save()) && !untracked(store.dirty)) leave();
     else stay();
   };
   return (
@@ -286,22 +288,23 @@ export function RevertDialog(props: { app: StudioApp }): JSX.Element {
 export function CopyOverlayDialog(props: { app: StudioApp }): JSX.Element {
   const { app } = props;
   const { store } = app;
-  const others = () => store.ui().comps.filter((comp) => comp.id !== store.comp()?.id);
+  const others = () => [...store.ui().comps.map((comp) => comp.id).filter((id) => id !== store.comp()?.id), ...unlistedDocuments(store.ui().comps, store.ui().documents)];
+  const listed = (id: string): boolean => store.ui().comps.some((comp) => comp.id === id);
   return (
     <Modal testID="copy-overlay-dialog" size="sm" open={() => app.dialog() === "copyOverlay"} title={`Copy layers into ${store.comp()?.id ?? ""}`} onClose={() => app.dialog.set(null)}>
       <View style={{ gap: SPACE.md }}>
         <Text style={body()}>The layers and markers here are replaced by those of the composition you choose. Undo brings them back.</Text>
         {() =>
-          others().map((comp) => {
-            const count = store.ui().documents[comp.id]?.layers.length ?? 0;
+          others().map((id) => {
+            const count = store.ui().documents[id]?.layers.length ?? 0;
             return (
               <Button
-                label={`${comp.id} · ${count} layers`}
+                label={`${id} · ${count} layers${listed(id) ? "" : " · not in the source"}`}
                 disabled={count === 0}
                 onPress={() => {
                   app.dialog.set(null);
                   store.endGesture();
-                  store.dispatch({ type: "COPY_DOCUMENT", from: comp.id });
+                  store.dispatch({ type: "COPY_DOCUMENT", from: id });
                 }}
               />
             );
