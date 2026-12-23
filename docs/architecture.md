@@ -89,7 +89,8 @@ painting, readback and encoding scale with threads.
 - nsh-core keeps the lines of a text while its box rounds to the same device pixels, although it breaks and aligns them
   at the width before rounding. What it kept would depend on the frames before, so after a step that laid anything out
   (`EngineControl::work_counts`) the driver has every text typeset again (`Driver::typeset_afresh`). `onTextLayout`
-  handlers are called again for it. A step with a layout costs about 10 µs more for each text.
+  handlers are called again for it. `SkiaTextEngine` keeps the last 1,024 shaped paragraphs by what they say and how they
+  look, and lays one out again only when its width changes, so a step with a layout costs about 2 µs more for each text.
 - `--frame-hashes` writes a blake3 digest of every frame's straight RGBA. `--concurrency 1` and
   `--concurrency 4` produce identical files, and their decoded ffmpeg `framemd5` streams match.
 
@@ -189,6 +190,10 @@ is hashed. It reads each SVG image once into an `nsh_render::MovingSvg`, asks it
 that text in `ImageItem::data` and renames the key to a hash of the source key and the text. An SVG without animation
 keeps its key and its hash; a frame where nothing moved hashes like the one before it.
 
+Skia draws an SVG by recursion and follows every `<use>`, mask, pattern and filter link, so a small file can ask for
+endless work. `crates/nsh-render/src/svg_cost.rs` counts what each SVG would draw before Skia reads it, and refuses one
+that nests deeper than 512 elements, draws more than 1,000,000, or has a pattern tile a million times as long as wide.
+
 `crates/nsh-render/src/svg_motion` does the evaluation. `clock.rs` works out from time zero when each SMIL animation
 begins and ends, so `id.end` chains need no state between frames. `css.rs` and `keyframes.rs` cascade the `animation`
 properties and mix the keyframes. The result is written back into the source text: attributes, inline style and
@@ -223,7 +228,9 @@ decodes H.264, HEVC and ProRes through AVFoundation. It gives the same planes to
 clips are byte-identical to ffmpeg's, ProRes is above 50 dB PSNR. Windows and Linux have no such decoder.
 
 `nsh_media::Decoders` reads the frames. Each file is probed once: ffprobe lists the presentation time of every frame,
-and frame `k` is the `k`-th of them, so the file's own timeline is kept. A frame is read forward from the last one
+and frame `k` is the `k`-th of them, so the file's own timeline is kept, counted from the file's start time as ffmpeg
+counts the sound (an MPEG-TS file starts at 1.4 s). A sound that starts after its picture in the file keeps that delay in
+both mixers, and Matroska and WebM times, which are rounded to a millisecond, get half a millisecond of slack. A frame is read forward from the last one
 decoded when it is near. Otherwise the decoder starts at the keyframe before the last keyframe at or before the frame
 (seeking to the midpoint before that keyframe, minus the file's start time) and reads on; that keyframe order is what
 open GOPs need. Both give the same bytes. The pool runs six ffmpeg processes over all clips; a frame that needs more

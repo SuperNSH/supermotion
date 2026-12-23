@@ -90,7 +90,8 @@ Path geometry (`tsx/path.ts`) represents SVG paths as `PathData` cubic contours 
 
 - **SMIL:** `<animate>`, `<animateTransform>`, `<animateMotion>` (`path`, `mpath`, `keyPoints`, `rotate`), `<set>` and `<discard>`, with `begin` and `end` lists including `id.end+1s`, `repeatCount`, `repeatDur`, `fill`, `restart`, `calcMode`, `keyTimes`, `keySplines`, `additive` and `accumulate`.
 - **CSS:** `@keyframes` with every `animation-*` property but `animation-composition`, `cubic-bezier()`, `steps()`, `linear()`, `var()`, `transform-origin` and `transform-box`. SVG paint and geometry properties, `d`, `transform`, `translate`, `rotate` and `scale` animate.
-- **Still:** an animation that begins on an event such as `click`, a CSS `filter: blur()` or `clip-path: inset()`, `offset-path`, `calc()`, `perspective()`, CSS transitions, and an animated SVG that a `<Canvas>` draws as an image. All but transitions print one warning naming the part, and `check` reports `MOTION_W017`.
+- **Still:** an animation that begins on an event such as `click`, a CSS `filter: blur()` or `clip-path: inset()`, `offset-path`, `calc()`, `perspective()`, CSS transitions, and an animated SVG that a `<Canvas>`, a 3D texture or a `<RuntimeShader>` image draws. All but transitions print one warning naming the part, and `check` reports `MOTION_W017`.
+- **Limits:** any SVG that nests deeper than 512 elements, draws more than 1,000,000 elements counting each `<use>`, mask and filter step, or has a pattern tile a million times as long as wide is an error.
 
 Paint props: `stroke` (default `#f8fafc`, none if `fill` set), `fill`, `strokeWidth` (default `6`), `draw` (`0..1` or accessor), `dash`, `cap`, `join`, `style`.
 
@@ -187,7 +188,8 @@ An unknown animation, theme, slot, text layer or marker name fails the render an
 - Text: animators with range, wiggly and expression selectors, text on a path, strokes, boxes. A font comes from the file (`chars` or an embedded font), then from the fonts of the composition; a family that is missing prints a warning and the closest font is used.
 - Effects: Tint, Fill, Stroke, Tritone, Levels, Drop Shadow, Gaussian Blur, Set Matte, Transform and expression controls.
 - Layer styles: Stroke, Drop Shadow, Inner Shadow, Outer Glow, Inner Glow and Color Overlay.
-- Expressions: `time`, `value`, `thisComp`, `thisLayer`, `comp()`, layers, effects, shapes, masks and markers, `loopIn`/`loopOut`, `wiggle`, `linear`/`ease`, `random`, vector and colour helpers. The scripts cannot reach the clock, files or the network, and stop with an error past a step limit. `wiggle` and `random` give the same values in every render, but not the values After Effects gives.
+- Expressions: `time`, `value`, `thisComp`, `thisLayer`, `comp()`, layers, effects, shapes, masks and markers, `loopIn`/`loopOut`, `wiggle`, `linear`/`ease`, `random`, vector and colour helpers. The scripts cannot reach the clock, files or the network, and stop with an error past a step limit. A value a script changes or leaves in a global does not reach another frame or layer. `wiggle` and `random` give the same values in every render, but not the values After Effects gives.
+- Limits: a frame that draws more than 20,000 layers (counting each use of a precomposition) or 2,000,000 path points, and a chain of more than 512 parents, are errors.
 
 **Refused with an error that names the layer:** the Twist modifier, other effects (Mesh Warp, Turbulent Displace, ...), the Bevel, Satin and Gradient Overlay styles, glow noise, lights over 3D layers, adjustment and video layers, small capitals, scripts that need shaping such as Arabic, colour emoji, images over `http(s)`, LSS themes, encrypted archives, and a file over 32 MiB (64 MiB for one packed file, 256 MiB for an archive unpacked). State machines in an archive are ignored, and an audio layer is silent: play its sound with `<Audio>`. 3D layers that cross are drawn in order of depth and are not cut where they meet.
 
