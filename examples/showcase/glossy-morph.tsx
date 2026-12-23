@@ -5,31 +5,438 @@ import {
   Composition,
   Easing,
   GlassPill,
-  GlossyJelly,
-  GooeyMorph,
+  Light,
+  Scene3D,
+  Sdf3D,
   Sequence,
   interpolate,
   interpolateColors,
+  sdf,
   useCurrentFrame,
-  type JellyShapeKind,
+  type SdfColor3D,
+  type SdfNode3D,
+  type Vec3,
 } from "supermotion";
 
 const WIDTH = 1080;
 const HEIGHT = 1080;
 const FPS = 30;
 const DURATION = 762;
-const ICON_BOX = 640;
-const PILL_HEIGHT = 218;
+const SCENE_BOX = 760;
+const PILL_HEIGHT = 198;
 const TEXT_FONT = "Avenir Next";
+
+type IconId =
+  | "sparkle"
+  | "letterG"
+  | "plane"
+  | "pin"
+  | "bag"
+  | "doc"
+  | "sheets"
+  | "drive"
+  | "calendar"
+  | "bananas"
+  | "gmail";
+
+function capsuleArc(
+  cx: number,
+  cy: number,
+  radius: number,
+  startDeg: number,
+  endDeg: number,
+  tube: number,
+  segments: number,
+  z: number,
+  color: SdfColor3D,
+): SdfNode3D[] {
+  const parts: SdfNode3D[] = [];
+  for (let i = 0; i < segments; i++) {
+    const a0 = ((startDeg + ((endDeg - startDeg) * i) / segments) * Math.PI) / 180;
+    const a1 = ((startDeg + ((endDeg - startDeg) * (i + 1)) / segments) * Math.PI) / 180;
+    parts.push(
+      sdf.capsule(
+        [cx + Math.cos(a0) * radius, cy + Math.sin(a0) * radius, z],
+        [cx + Math.cos(a1) * radius, cy + Math.sin(a1) * radius, z],
+        tube,
+        color,
+      ),
+    );
+  }
+  return parts;
+}
+
+function bananaTube(
+  p0: [number, number],
+  p1: [number, number],
+  p2: [number, number],
+  r0: number,
+  r1: number,
+  r2: number,
+  z: number,
+  color: SdfColor3D,
+): SdfNode3D {
+  const steps = 7;
+  const pts: Vec3[] = [];
+  const rads: number[] = [];
+  for (let i = 0; i <= steps; i++) {
+    const t = i / steps;
+    const u = 1 - t;
+    const x = u * u * p0[0] + 2 * u * t * p1[0] + t * t * p2[0];
+    const y = u * u * p0[1] + 2 * u * t * p1[1] + t * t * p2[1];
+    const r = t < 0.5 ? r0 + (r1 - r0) * (t * 2) : r1 + (r2 - r1) * ((t - 0.5) * 2);
+    pts.push([x, y, z]);
+    rads.push(r);
+  }
+  const segs: SdfNode3D[] = [];
+  for (let i = 0; i < steps; i++) {
+    const midR = (rads[i] + rads[i + 1]) * 0.5;
+    segs.push(sdf.capsule(pts[i], pts[i + 1], midR, color));
+  }
+  return sdf.union(segs, { smooth: 0.045, colorBlend: 0.04 });
+}
+
+const STAR_SVG =
+  "M -6 -96 C -2 -101 2 -101 6 -96 C 25 -52 52 -25 96 -6 C 101 -2 101 2 96 6 C 52 25 25 52 6 96 C 2 101 -2 101 -6 96 C -25 52 -52 25 -96 6 C -101 2 -101 -2 -96 -6 C -52 -25 -25 -52 -6 -96 Z";
+
+const G_SVG =
+  "M 70.6 -63.5 A 95 95 0 1 0 94.8 -6 L 4 -6 L 4 28 L 48.2 28 A 56 56 0 1 1 41.6 -37.5 Z";
+
+const PIN_SVG =
+  "M 0 -100 C 57 -100 94 -55 94 -5 C 94 46 46 88 12 128 C 5 136 -5 136 -12 128 C -46 88 -94 46 -94 -5 C -94 -55 -57 -100 0 -100 Z";
+
+const BAG_YELLOW_SVG =
+  "M -38 -68 L 62 -68 C 74 -68 79 -58 77 -46 L 74 -22 L 0 0 Z";
+
+const BAG_GREEN_SVG =
+  "M 74 -22 L 62 56 C 60 66 52 72 40 72 L 32 72 L 0 0 Z";
+
+const BAG_RED_SVG =
+  "M 32 72 L -46 72 C -58 72 -64 64 -66 52 L -68 38 L 0 0 Z";
+
+const BAG_BLUE_SVG =
+  "M -68 38 L -77 -46 C -79 -58 -72 -68 -60 -68 L -38 -68 L 0 0 Z";
+
+const BAG_STAR_CUT_SVG =
+  "M -36 -36 C -10 -12 10 -12 36 -36 C 12 -10 12 10 36 36 C 10 12 -10 12 -36 36 C -12 10 -12 -10 -36 -36 Z";
+
+const DOC_BODY_SVG =
+  "M -54 -92 L 14 -92 L 60 -46 L 60 74 C 60 86 50 96 38 96 L -44 96 C -56 96 -66 86 -66 74 L -66 -80 C -66 -86 -60 -92 -54 -92 Z";
+
+const DOC_FOLD_SVG =
+  "M 14 -92 L 60 -46 L 28 -46 C 19 -46 14 -51 14 -60 Z";
+
+const DRIVE_GREEN_SVG =
+  "M -88 12 L -32 -72 C -18 -90 18 -90 32 -72 L 54 -36 L 0 14 L -78 24 Z";
+
+const DRIVE_BLUE_SVG =
+  "M -88 12 L 0 14 L 36 22 L 42 74 L -56 74 C -78 74 -94 56 -92 34 Z";
+
+const DRIVE_YELLOW_SVG =
+  "M 54 -36 L 90 24 C 98 46 84 74 58 74 L 22 74 L 0 14 Z";
+
+const DRIVE_HOLE_SVG =
+  "M 0 -14 L 22 20 L -22 20 Z";
+
+const CALENDAR_BODY_SVG =
+  "M -82 -58 C -82 -72 -70 -82 -56 -82 L 56 -82 C 70 -82 82 -72 82 -58 L 80 0 L 82 58 C 82 72 70 84 56 84 L -56 84 C -70 84 -82 72 -82 58 L -80 0 Z";
+
+const G_COLOR: SdfColor3D = sdf.polar(
+  [
+    [0.0, "#0c6cff"],
+    [0.06, "#0c6cff"],
+    [0.12, "#ff1c24"],
+    [0.32, "#ff2226"],
+    [0.42, "#ffd000"],
+    [0.57, "#ffca00"],
+    [0.67, "#00c248"],
+    [0.82, "#00c450"],
+    [0.91, "#0c6cff"],
+    [1.0, "#0c6cff"],
+  ],
+  { angleOffset: 0 },
+);
+
+function buildIcon(kind: IconId): SdfNode3D {
+  switch (kind) {
+    case "sparkle":
+      return sdf.extrudeSvg(STAR_SVG, {
+        depth: 0.18,
+        bevel: 0.115,
+        dome: 0.22,
+        scale: 0.96,
+        color: sdf.zones("#0c62ff", [
+          { position: [0, 0.92, 0], radius: 0.64, color: "#ff1c4c", sharpness: 1.85 },
+          { position: [-0.90, 0, 0], radius: 0.72, color: "#ffe000", sharpness: 1.75 },
+          { position: [0, -0.92, 0], radius: 0.62, color: "#00de64", sharpness: 1.85 },
+          { position: [0.85, 0, 0], radius: 0.68, color: "#1678ff", sharpness: 1.6 },
+        ]),
+      });
+
+    case "letterG":
+      return sdf.extrudeSvg(G_SVG, {
+        depth: 0.26,
+        bevel: 0.095,
+        dome: 0.085,
+        scale: 0.96,
+        color: G_COLOR,
+      });
+
+    case "plane": {
+      const planeColor = sdf.linear([-0.85, -0.85, 0], [0.85, 0.85, 0], [
+        [0.0, "#0042ff"],
+        [0.48, "#0c6eff"],
+        [1.0, "#24b4ff"],
+      ]);
+      const body = sdf.union(
+        [
+          sdf.capsule([0, -0.66, 0], [0, 0.78, 0], 0.17, planeColor),
+          sdf.capsule([0, 0.26, 0], [0.78, -0.18, 0], 0.155, planeColor),
+          sdf.capsule([0, 0.26, 0], [-0.78, -0.18, 0], 0.155, planeColor),
+          sdf.capsule([0, -0.44, 0], [0.42, -0.68, 0], 0.125, planeColor),
+          sdf.capsule([0, -0.44, 0], [-0.42, -0.68, 0], 0.125, planeColor),
+        ],
+        { smooth: 0.09, colorBlend: 0.12 },
+      );
+      return sdf.transform(body, { rotate: [0, 0, -45] });
+    }
+
+    case "pin": {
+      const pinColor = sdf.zones("#1470ff", [
+        { position: [-0.52, 0.50, 0], radius: 0.68, color: "#ff163c", sharpness: 1.95 },
+        { position: [-0.58, -0.12, 0], radius: 0.56, color: "#ffd400", sharpness: 1.95 },
+        { position: [0.02, -0.80, 0], radius: 0.82, color: "#00c448", sharpness: 1.75 },
+        { position: [0.54, 0.36, 0], radius: 0.66, color: "#1470ff", sharpness: 1.75 },
+      ]);
+      const outer = sdf.extrudeSvg(PIN_SVG, {
+        depth: 0.30,
+        bevel: 0.115,
+        dome: 0.08,
+        scale: 0.94,
+        color: pinColor,
+      });
+      const hole = sdf.transform(sdf.cylinder(0.38, 1.3, { bevel: 0.025 }), {
+        translate: [0, 0.22, 0],
+        rotate: [90, 0, 0],
+      });
+      return sdf.subtract(outer, hole, { smooth: 0.045 });
+    }
+
+    case "bag": {
+      const s = 0.0102;
+      const lobeOpts = { depth: 0.26, bevel: 0.10, dome: 0.08, scale: s, normalize: false };
+      const yellow = sdf.extrudeSvg(BAG_YELLOW_SVG, { ...lobeOpts, color: "#ffd000" });
+      const green = sdf.extrudeSvg(BAG_GREEN_SVG, { ...lobeOpts, color: "#00b848" });
+      const red = sdf.extrudeSvg(BAG_RED_SVG, { ...lobeOpts, color: "#f21c18" });
+      const blue = sdf.extrudeSvg(BAG_BLUE_SVG, { ...lobeOpts, color: "#1e74ff" });
+      const starCut = sdf.extrudeSvg(BAG_STAR_CUT_SVG, {
+        depth: 1.4,
+        bevel: 0.02,
+        dome: 0,
+        scale: s,
+        normalize: false,
+      });
+      const joined = sdf.union([yellow, green, red, blue], { smooth: 0.032, colorBlend: 0.004 });
+      const carved = sdf.subtract(joined, starCut, { smooth: 0.025 });
+      const body = sdf.transform(carved, { translate: [0, -0.14, 0] });
+      const handleSegs = capsuleArc(0, 0.62, 0.27, 4, 176, 0.056, 12, 0, "#3884ff");
+      const handle = sdf.union(handleSegs, { smooth: 0.018, colorBlend: 0.02 });
+      return sdf.union([body, handle], { smooth: 0.0, colorBlend: 0.004 });
+    }
+
+    case "doc": {
+      const s = 0.0096;
+      const bodyColor = sdf.linear([0, 0.9, 0], [0, -0.9, 0], [
+        [0.0, "#0c68ff"],
+        [0.55, "#2480ff"],
+        [1.0, "#4e96ff"],
+      ]);
+      const main = sdf.extrudeSvg(DOC_BODY_SVG, {
+        depth: 0.28,
+        bevel: 0.095,
+        dome: 0.06,
+        scale: s,
+        normalize: false,
+        color: bodyColor,
+      });
+      const flap = sdf.transform(
+        sdf.extrudeSvg(DOC_FOLD_SVG, {
+          depth: 0.24,
+          bevel: 0.075,
+          dome: 0.04,
+          scale: s,
+          normalize: false,
+          color: "#60b8ff",
+        }),
+        { translate: [0, 0, 0.03] },
+      );
+      const line1 = sdf.capsule([-0.30, -0.24, 0.19], [0.30, -0.24, 0.19], 0.068, "#ffffff");
+      const line2 = sdf.capsule([-0.30, -0.46, 0.19], [0.08, -0.46, 0.19], 0.068, "#ffffff");
+      return sdf.union([main, flap, line1, line2], { smooth: 0.02, colorBlend: 0.005 });
+    }
+
+    case "sheets": {
+      const cardColor = sdf.linear([-0.8, 0, 0], [0.8, 0, 0], [
+        [0.0, "#00b848"],
+        [0.56, "#00c88a"],
+        [1.0, "#2cd4e8"],
+      ]);
+      const front = sdf.transform(
+        sdf.box([1.46, 1.06, 0.28], { radius: 0.14, color: cardColor }),
+        { translate: [-0.06, 0, 0.04] },
+      );
+      const back = sdf.transform(
+        sdf.box([1.28, 0.88, 0.24], { radius: 0.12, color: "#0a9848" }),
+        { translate: [0.16, 0, -0.06] },
+      );
+      const hBar = sdf.capsule([-0.58, 0.16, 0.19], [0.22, 0.16, 0.19], 0.056, "#ffffff");
+      const vBar = sdf.capsule([-0.36, 0.36, 0.19], [-0.36, -0.34, 0.19], 0.056, "#ffffff");
+      return sdf.union([front, back, hBar, vBar], { smooth: 0.022, colorBlend: 0.005 });
+    }
+
+    case "drive": {
+      const s = 0.0098;
+      const opts = { depth: 0.28, bevel: 0.105, dome: 0.07, scale: s, normalize: false };
+      const grn = sdf.extrudeSvg(DRIVE_GREEN_SVG, {
+        ...opts,
+        color: sdf.linear([-0.6, 0.4, 0], [0.3, -0.4, 0], [
+          [0.0, "#14c8d0"],
+          [0.5, "#00c056"],
+          [1.0, "#00b848"],
+        ]),
+      });
+      const blu = sdf.extrudeSvg(DRIVE_BLUE_SVG, {
+        ...opts,
+        color: sdf.linear([-0.8, -0.6, 0], [0.4, -0.2, 0], [
+          [0.0, "#0c6cff"],
+          [1.0, "#4a8eff"],
+        ]),
+      });
+      const yel = sdf.extrudeSvg(DRIVE_YELLOW_SVG, { ...opts, color: "#ffd000" });
+      const hole = sdf.extrudeSvg(DRIVE_HOLE_SVG, {
+        depth: 1.4,
+        bevel: 0.03,
+        dome: 0,
+        scale: s,
+        normalize: false,
+      });
+      const joined = sdf.union([grn, blu, yel], { smooth: 0.035, colorBlend: 0.004 });
+      return sdf.subtract(joined, hole, { smooth: 0.03 });
+    }
+
+    case "calendar": {
+      const s = 0.0098;
+      const pageColor = sdf.linear([0, 0.85, 0], [0, -0.85, 0], [
+        [0.0, "#5ca2ff"],
+        [0.42, "#1678ff"],
+        [1.0, "#0a68ff"],
+      ]);
+      const front = sdf.transform(
+        sdf.extrudeSvg(CALENDAR_BODY_SVG, {
+          depth: 0.28,
+          bevel: 0.105,
+          dome: 0.06,
+          scale: s,
+          normalize: false,
+          color: pageColor,
+        }),
+        { translate: [0, -0.06, 0.04] },
+      );
+      const back = sdf.transform(
+        sdf.box([1.42, 0.96, 0.24], { radius: 0.14, color: "#98dcff" }),
+        { translate: [0, 0.26, -0.07] },
+      );
+      const top3 = capsuleArc(-0.22, 0.15, 0.185, -95, 130, 0.072, 10, 0.22, "#ffffff");
+      const bot3 = capsuleArc(-0.22, -0.20, 0.20, -135, 95, 0.072, 10, 0.22, "#ffffff");
+      const stem1 = sdf.capsule([0.28, 0.34, 0.22], [0.28, -0.36, 0.22], 0.076, "#ffffff");
+      const serif1 = sdf.capsule([0.14, 0.21, 0.22], [0.28, 0.34, 0.22], 0.07, "#ffffff");
+      return sdf.union([front, back, ...top3, ...bot3, stem1, serif1], { smooth: 0.02, colorBlend: 0.005 });
+    }
+
+    case "bananas": {
+      const b1 = bananaTube([0.22, 0.44], [0.54, -0.20], [0.06, -0.78], 0.14, 0.28, 0.10, 0.12, "#ffdc14");
+      const b2 = bananaTube([0.18, 0.44], [0.28, -0.18], [-0.18, -0.68], 0.135, 0.26, 0.095, 0.01, "#ffc208");
+      const b3 = bananaTube([0.14, 0.44], [0.04, -0.12], [-0.38, -0.52], 0.125, 0.23, 0.09, -0.10, "#eea404");
+      const stem = sdf.capsule([0.22, 0.84, 0.02], [0.18, 0.42, 0.02], 0.088, "#56b838");
+      const tip1 = sdf.sphere(0.07, "#5c3012");
+      const tip2 = sdf.sphere(0.064, "#5c3012");
+      const tip3 = sdf.sphere(0.06, "#5c3012");
+      return sdf.union(
+        [
+          b1,
+          b2,
+          b3,
+          stem,
+          sdf.transform(tip1, { translate: [0.03, -0.80, 0.12] }),
+          sdf.transform(tip2, { translate: [-0.21, -0.70, 0.01] }),
+          sdf.transform(tip3, { translate: [-0.41, -0.54, -0.10] }),
+        ],
+        { smooth: 0.036, colorBlend: 0.008 },
+      );
+    }
+
+    case "gmail": {
+      const leftLeg = sdf.capsule([-0.74, -0.52, 0], [-0.74, 0.50, 0], 0.205, "#ff1424");
+      const leftDiag = sdf.capsule(
+        [-0.74, 0.50, 0],
+        [0.0, -0.10, 0],
+        0.205,
+        sdf.linear([-0.74, 0.50, 0], [0.0, -0.10, 0], [
+          [0.0, "#ff2868"],
+          [0.45, "#ff1c28"],
+          [1.0, "#ff4018"],
+        ]),
+      );
+      const rightDiag = sdf.capsule(
+        [0.0, -0.10, 0],
+        [0.74, 0.50, 0],
+        0.205,
+        sdf.linear([0.0, -0.10, 0], [0.74, 0.50, 0], [
+          [0.0, "#ff5412"],
+          [0.62, "#ff9e08"],
+          [1.0, "#ffd200"],
+        ]),
+      );
+      const rightLeg = sdf.capsule(
+        [0.74, 0.50, 0],
+        [0.74, -0.52, 0],
+        0.205,
+        sdf.linear([0.74, 0.50, 0], [0.74, -0.52, 0], [
+          [0.0, "#ffd000"],
+          [0.44, "#00c458"],
+          [0.74, "#1488ff"],
+          [1.0, "#1070ff"],
+        ]),
+      );
+      return sdf.union([leftLeg, leftDiag, rightDiag, rightLeg], { smooth: 0.055, colorBlend: 0.06 });
+    }
+  }
+}
+
+const ICONS: Record<IconId, SdfNode3D> = {
+  sparkle: buildIcon("sparkle"),
+  letterG: buildIcon("letterG"),
+  plane: buildIcon("plane"),
+  pin: buildIcon("pin"),
+  bag: buildIcon("bag"),
+  doc: buildIcon("doc"),
+  sheets: buildIcon("sheets"),
+  drive: buildIcon("drive"),
+  calendar: buildIcon("calendar"),
+  bananas: buildIcon("bananas"),
+  gmail: buildIcon("gmail"),
+};
 
 type Beat = {
   readonly start: number;
-  readonly kind: JellyShapeKind;
+  readonly kind: IconId;
   readonly caption: string;
   readonly pillWidth: number;
   readonly pillY: number;
   readonly iconY: number;
   readonly iconScale: number;
+  readonly morphBulge: number;
+  readonly morphEnd: number;
   readonly rimColor: string;
   readonly rimColors: readonly [string, string, string];
   readonly auraColor: string;
@@ -41,158 +448,184 @@ const BEATS: readonly Beat[] = [
     start: 48,
     kind: "sparkle",
     caption: "Let's go!",
-    pillWidth: 446,
-    pillY: 578,
-    iconY: 420,
-    iconScale: 0.78,
-    rimColor: "#22d3a8",
-    rimColors: ["#ffd41c", "#dcfff0", "#3895ff"],
-    auraColor: "rgba(38, 130, 255, 0.22)",
+    pillWidth: 432,
+    pillY: 540,
+    iconY: 410,
+    iconScale: 0.88,
+    morphBulge: 0.85,
+    morphEnd: 10,
+    rimColor: "#14d898",
+    rimColors: ["#ffd400", "#dcfff0", "#2288ff"],
+    auraColor: "rgba(28, 120, 255, 0.28)",
   },
   {
     start: 78,
     kind: "letterG",
     caption: "Tracking it down",
-    pillWidth: 706,
-    pillY: 580,
-    iconY: 420,
-    iconScale: 0.76,
-    rimColor: "#16c964",
-    rimColors: ["#ffd41c", "#b8ffd4", "#3b8eff"],
-    auraColor: "rgba(42, 160, 120, 0.16)",
+    pillWidth: 696,
+    pillY: 562,
+    iconY: 424,
+    iconScale: 0.88,
+    morphBulge: 0.42,
+    morphEnd: 9.0,
+    rimColor: "#00c854",
+    rimColors: ["#ffd400", "#a8ffd0", "#2482ff"],
+    auraColor: "rgba(30, 150, 110, 0.18)",
   },
   {
     start: 138,
     kind: "plane",
     caption: "Looking up flights",
-    pillWidth: 754,
-    pillY: 592,
-    iconY: 422,
-    iconScale: 0.79,
-    rimColor: "#48a6ff",
-    rimColors: ["#ffd0a0", "#eef7ff", "#2d7eff"],
-    auraColor: "rgba(32, 120, 255, 0.22)",
+    pillWidth: 744,
+    pillY: 572,
+    iconY: 428,
+    iconScale: 0.88,
+    morphBulge: 1.0,
+    morphEnd: 10.0,
+    rimColor: "#2892ff",
+    rimColors: ["#ffd0a0", "#eef7ff", "#146eff"],
+    auraColor: "rgba(20, 110, 255, 0.26)",
   },
   {
     start: 198,
     kind: "pin",
     caption: "Planning your route",
-    pillWidth: 808,
-    pillY: 587,
-    iconY: 420,
-    iconScale: 0.76,
-    rimColor: "#16c964",
-    rimColors: ["#ffb86c", "#d2ffe4", "#388eff"],
-    auraColor: "rgba(36, 150, 160, 0.16)",
+    pillWidth: 796,
+    pillY: 570,
+    iconY: 424,
+    iconScale: 0.86,
+    morphBulge: 0.85,
+    morphEnd: 10.0,
+    rimColor: "#00c854",
+    rimColors: ["#ffb86c", "#d2ffe4", "#2080ff"],
+    auraColor: "rgba(24, 145, 155, 0.18)",
   },
   {
     start: 258,
     kind: "bag",
     caption: "Shopping for you",
-    pillWidth: 734,
-    pillY: 578,
-    iconY: 420,
-    iconScale: 0.74,
-    rimColor: "#ff5a4a",
-    rimColors: ["#ffbe78", "#fff0e8", "#3b82ff"],
-    auraColor: "rgba(48, 120, 255, 0.18)",
+    pillWidth: 724,
+    pillY: 562,
+    iconY: 428,
+    iconScale: 0.88,
+    morphBulge: 0.56,
+    morphEnd: 10.0,
+    rimColor: "#ff3e30",
+    rimColors: ["#ffbe78", "#fff0e8", "#2478ff"],
+    auraColor: "rgba(38, 110, 255, 0.20)",
   },
   {
     start: 318,
     kind: "sparkle",
     caption: "Done!",
-    pillWidth: 388,
-    pillY: 578,
-    iconY: 420,
-    iconScale: 0.78,
-    rimColor: "#22d3a8",
-    rimColors: ["#ffd41c", "#dcfff0", "#3895ff"],
-    auraColor: "rgba(56, 178, 140, 0.34)",
+    pillWidth: 382,
+    pillY: 552,
+    iconY: 422,
+    iconScale: 0.86,
+    morphBulge: 0.95,
+    morphEnd: 8.5,
+    rimColor: "#14d898",
+    rimColors: ["#ffd400", "#dcfff0", "#2288ff"],
+    auraColor: "rgba(44, 178, 130, 0.36)",
     isDone: true,
   },
   {
     start: 348,
     kind: "doc",
     caption: "Editing your doc",
-    pillWidth: 706,
-    pillY: 580,
-    iconY: 413,
-    iconScale: 0.74,
-    rimColor: "#6c9cff",
-    rimColors: ["#9ab8ff", "#dceaff", "#4c88ff"],
-    auraColor: "rgba(48, 130, 255, 0.24)",
+    pillWidth: 696,
+    pillY: 562,
+    iconY: 420,
+    iconScale: 0.86,
+    morphBulge: 0.85,
+    morphEnd: 10.0,
+    rimColor: "#4c8cff",
+    rimColors: ["#88b0ff", "#dceaff", "#3278ff"],
+    auraColor: "rgba(36, 120, 255, 0.26)",
   },
   {
     start: 408,
     kind: "sheets",
     caption: "Creating analysis",
-    pillWidth: 728,
-    pillY: 566,
-    iconY: 437,
-    iconScale: 0.72,
-    rimColor: "#24d692",
-    rimColors: ["#8cffb4", "#e2fff4", "#42c8f0"],
-    auraColor: "rgba(24, 196, 118, 0.22)",
+    pillWidth: 718,
+    pillY: 552,
+    iconY: 438,
+    iconScale: 0.86,
+    morphBulge: 0.85,
+    morphEnd: 10.0,
+    rimColor: "#00d484",
+    rimColors: ["#7cffb0", "#e2fff4", "#28c4ec"],
+    auraColor: "rgba(16, 190, 112, 0.24)",
   },
   {
     start: 468,
     kind: "drive",
     caption: "Updating your files",
-    pillWidth: 788,
-    pillY: 568,
-    iconY: 420,
-    iconScale: 0.76,
-    rimColor: "#62a8ff",
-    rimColors: ["#ffe066", "#e0f4ff", "#3b88ff"],
-    auraColor: "rgba(48, 148, 220, 0.18)",
+    pillWidth: 778,
+    pillY: 554,
+    iconY: 426,
+    iconScale: 0.88,
+    morphBulge: 0.85,
+    morphEnd: 10.0,
+    rimColor: "#4898ff",
+    rimColors: ["#ffe040", "#e0f4ff", "#247cff"],
+    auraColor: "rgba(36, 140, 220, 0.20)",
   },
   {
     start: 528,
     kind: "calendar",
     caption: "Scheduling it",
-    pillWidth: 592,
-    pillY: 563,
-    iconY: 420,
-    iconScale: 0.74,
-    rimColor: "#52a8ff",
-    rimColors: ["#98ccff", "#e6f6ff", "#3888ff"],
-    auraColor: "rgba(48, 142, 255, 0.24)",
+    pillWidth: 584,
+    pillY: 552,
+    iconY: 424,
+    iconScale: 0.86,
+    morphBulge: 0.98,
+    morphEnd: 9.5,
+    rimColor: "#3898ff",
+    rimColors: ["#88c4ff", "#e6f6ff", "#207cff"],
+    auraColor: "rgba(36, 134, 255, 0.26)",
   },
   {
     start: 588,
     kind: "bananas",
     caption: "Creating it",
-    pillWidth: 516,
-    pillY: 585,
-    iconY: 404,
-    iconScale: 0.80,
-    rimColor: "#ffda48",
-    rimColors: ["#ffb830", "#fff5cc", "#ffcf38"],
-    auraColor: "rgba(255, 206, 48, 0.20)",
+    pillWidth: 508,
+    pillY: 568,
+    iconY: 416,
+    iconScale: 0.90,
+    morphBulge: 0.85,
+    morphEnd: 10.0,
+    rimColor: "#ffd420",
+    rimColors: ["#ffb418", "#fff5cc", "#ffca18"],
+    auraColor: "rgba(255, 200, 24, 0.24)",
   },
   {
     start: 648,
     kind: "gmail",
     caption: "Sending your email",
-    pillWidth: 795,
-    pillY: 578,
-    iconY: 429,
-    iconScale: 0.76,
-    rimColor: "#ff6a64",
-    rimColors: ["#ff8452", "#ffffff", "#4a9cff"],
-    auraColor: "rgba(220, 74, 88, 0.16)",
+    pillWidth: 786,
+    pillY: 562,
+    iconY: 432,
+    iconScale: 0.86,
+    morphBulge: 0.85,
+    morphEnd: 10.0,
+    rimColor: "#ff504a",
+    rimColors: ["#ff7840", "#ffffff", "#308eff"],
+    auraColor: "rgba(220, 56, 72, 0.18)",
   },
   {
     start: 708,
     kind: "sparkle",
     caption: "Done!",
-    pillWidth: 388,
-    pillY: 578,
-    iconY: 420,
-    iconScale: 0.78,
-    rimColor: "#22d3a8",
-    rimColors: ["#ffd41c", "#dcfff0", "#3895ff"],
-    auraColor: "rgba(38, 130, 255, 0.22)",
+    pillWidth: 382,
+    pillY: 552,
+    iconY: 422,
+    iconScale: 0.86,
+    morphBulge: 1.0,
+    morphEnd: 8.0,
+    rimColor: "#14d898",
+    rimColors: ["#ffd400", "#dcfff0", "#2288ff"],
+    auraColor: "rgba(28, 120, 255, 0.24)",
     isDone: true,
   },
 ];
@@ -225,35 +658,46 @@ function springBounceY(dt: number): number {
   return interpolate(dt, [27, 32], [-5, 0], { easing: Easing.out(Easing.quad), ...CLAMP });
 }
 
-function transitionTilt(dt: number, isDone: boolean): number {
+function transitionRot(dt: number, isDone: boolean): Vec3 {
   if (isDone) {
-    if (dt < 5) return interpolate(dt, [0, 5], [0, 12], { ...CLAMP });
-    return interpolate(dt, [5, 14], [-8, 0], { easing: Easing.out(Easing.cubic), ...CLAMP });
+    const rz =
+      dt < 5
+        ? interpolate(dt, [0, 5], [0, -10], { ...CLAMP })
+        : interpolate(dt, [5, 16], [10, 0], { easing: Easing.out(Easing.cubic), ...CLAMP });
+    const ry =
+      dt < 5
+        ? interpolate(dt, [0, 5], [0, -55], { easing: Easing.in(Easing.quad), ...CLAMP })
+        : interpolate(dt, [5, 8, 12, 18], [-115, -66, -18, 0], { ...CLAMP });
+    const rx = interpolate(dt, [4, 10, 18], [0, -6, 0], { easing: Easing.inOut(Easing.quad), ...CLAMP });
+    return [rx, ry, rz];
   }
-  if (dt < 5) return interpolate(dt, [0, 5], [0, 16], { easing: Easing.in(Easing.quad), ...CLAMP });
-  if (dt < 10) return interpolate(dt, [5, 10], [-22, -14], { easing: Easing.out(Easing.quad), ...CLAMP });
-  if (dt < 22) return interpolate(dt, [10, 22], [-14, 2.5], { easing: Easing.inOut(Easing.cubic), ...CLAMP });
-  return interpolate(dt, [22, 29], [2.5, 0], { easing: Easing.out(Easing.quad), ...CLAMP });
-}
-
-function transitionSpinY(dt: number, isDone: boolean): number {
-  if (!isDone) return 0;
-  if (dt < 5.5) return 0;
-  if (dt <= 14.5) {
-    return interpolate(dt, [5.5, 14.5], [84, 0], { easing: Easing.out(Easing.cubic), ...CLAMP });
-  }
-  return 0;
+  const rz =
+    dt < 5
+      ? interpolate(dt, [0, 5], [0, -18], { easing: Easing.in(Easing.quad), ...CLAMP })
+      : dt < 10
+        ? interpolate(dt, [5, 10], [24, 14], { easing: Easing.out(Easing.quad), ...CLAMP })
+        : dt < 22
+          ? interpolate(dt, [10, 22], [14, -2.5], { easing: Easing.inOut(Easing.cubic), ...CLAMP })
+          : interpolate(dt, [22, 29], [-2.5, 0], { easing: Easing.out(Easing.quad), ...CLAMP });
+  const ry =
+    dt < 5
+      ? interpolate(dt, [0, 5], [0, -44], { easing: Easing.in(Easing.quad), ...CLAMP })
+      : interpolate(dt, [5, 18], [52, 0], { easing: Easing.out(Easing.cubic), ...CLAMP });
+  const rx =
+    dt < 5
+      ? interpolate(dt, [0, 5], [0, 14], { ...CLAMP })
+      : interpolate(dt, [5, 17], [-16, 0], { easing: Easing.out(Easing.cubic), ...CLAMP });
+  return [rx, ry, rz];
 }
 
 type FramePose = {
-  readonly fromKind: JellyShapeKind;
-  readonly toKind: JellyShapeKind;
+  readonly fromKind: IconId;
+  readonly toKind: IconId;
   readonly morph: number;
+  readonly morphBulge: number;
   readonly iconY: number;
   readonly iconScale: number;
-  readonly iconRot: number;
-  readonly iconSpinY: number;
-  readonly iconGlow: number;
+  readonly iconRot: Vec3;
   readonly pillVisible: boolean;
   readonly pillOpacity: number;
   readonly pillWidth: number;
@@ -263,10 +707,8 @@ type FramePose = {
   readonly auraColor: string;
   readonly auraSize: number;
   readonly auraOpacity: number;
-  readonly prevCaption: string;
   readonly prevCaptionOpacity: number;
   readonly prevCaptionBlur: number;
-  readonly nextCaption: string;
   readonly nextCaptionProgress: number;
   readonly beatIndex: number;
 };
@@ -275,26 +717,28 @@ function poseAt(frame: number): FramePose {
   const first = BEATS[0];
   if (frame < first.start) {
     let iconY = 595;
-    let iconScale = 0.52;
-    let iconSpinY = 0;
-    let iconRot = 0;
+    let iconScale = 0.56;
+    let ry = 0;
+    let rz = 0;
+    let rx = 0;
     let auraSize = 420;
-    let auraOpacity = 0.15;
+    let auraOpacity = 0.16;
     if (frame <= 10) {
-      iconScale = interpolate(frame, [0, 10], [0.52, 0.78], { easing: Easing.out(Easing.quad), ...CLAMP });
+      iconScale = interpolate(frame, [0, 10], [0.56, 0.84], { easing: Easing.out(Easing.quad), ...CLAMP });
       iconY = interpolate(frame, [0, 10], [595, 565], { easing: Easing.out(Easing.quad), ...CLAMP });
       auraSize = interpolate(frame, [0, 10], [420, 620], { ...CLAMP });
       auraOpacity = interpolate(frame, [0, 10], [0.16, 0.52], { ...CLAMP });
     } else if (frame <= 26) {
       const t = clamp01((frame - 10) / 14);
-      iconScale = interpolate(frame, [10, 24], [0.78, 0.25], { easing: Easing.inOut(Easing.cubic), ...CLAMP });
+      iconScale = interpolate(frame, [10, 24], [0.84, 0.28], { easing: Easing.inOut(Easing.cubic), ...CLAMP });
       iconY = interpolate(frame, [10, 24], [565, 376], { easing: Easing.inOut(Easing.cubic), ...CLAMP });
-      iconSpinY = interpolate(t, [0, 1], [0, 360], { easing: Easing.inOut(Easing.quad) });
-      iconRot = Math.sin(t * Math.PI) * 14;
-      auraSize = interpolate(frame, [10, 22], [620, 960], { ...CLAMP });
+      ry = interpolate(t, [0, 1], [0, 360], { easing: Easing.inOut(Easing.quad) });
+      rz = -Math.sin(t * Math.PI) * 14;
+      rx = Math.sin(t * Math.PI) * 12;
+      auraSize = interpolate(frame, [10, 22], [620, 940], { ...CLAMP });
       auraOpacity = interpolate(frame, [10, 15, 26], [0.58, 0.78, 0.14], { ...CLAMP });
     } else {
-      iconScale = interpolate(frame, [26, 48], [0.25, 0.34], { easing: Easing.out(Easing.quad), ...CLAMP });
+      iconScale = interpolate(frame, [26, 48], [0.28, 0.36], { easing: Easing.out(Easing.quad), ...CLAMP });
       iconY = interpolate(frame, [26, 48], [376, 386], { easing: Easing.out(Easing.quad), ...CLAMP });
       auraSize = 360;
       auraOpacity = interpolate(frame, [26, 34], [0.12, 0.0], { ...CLAMP });
@@ -303,11 +747,10 @@ function poseAt(frame: number): FramePose {
       fromKind: "sparkle",
       toKind: "sparkle",
       morph: 0,
+      morphBulge: 0.85,
       iconY,
       iconScale,
-      iconRot,
-      iconSpinY,
-      iconGlow: 0.72,
+      iconRot: [rx, ry, rz],
       pillVisible: false,
       pillOpacity: 0,
       pillWidth: first.pillWidth,
@@ -317,10 +760,8 @@ function poseAt(frame: number): FramePose {
       auraColor: "rgba(32, 118, 255, 0.45)",
       auraSize,
       auraOpacity,
-      prevCaption: "",
       prevCaptionOpacity: 0,
       prevCaptionBlur: 0,
-      nextCaption: first.caption,
       nextCaptionProgress: 0,
       beatIndex: 0,
     };
@@ -332,18 +773,20 @@ function poseAt(frame: number): FramePose {
   const dt = frame - curr.start;
 
   if (idx === 0) {
-    const enterT = clamp01(dt / 18);
-    const iconScale = interpolate(dt, [0, 16, 21], [0.34, 0.82, curr.iconScale], {
+    const iconScale = interpolate(dt, [0, 14, 21], [0.36, 0.90, curr.iconScale], {
       easing: Easing.out(Easing.cubic),
       ...CLAMP,
     });
-    const iconY = interpolate(dt, [0, 16, 22], [386, 434, curr.iconY], {
+    const iconY = interpolate(dt, [0, 14, 22], [386, 434, curr.iconY], {
       easing: Easing.inOut(Easing.cubic),
       ...CLAMP,
     });
-    const iconSpinY = interpolate(enterT, [0, 1], [0, 360], { easing: Easing.inOut(Easing.quad) });
+    const ry = interpolate(dt, [0, 8, 9, 10, 11, 12, 13, 14, 17], [0, 10, 96, 188, 270, 292, 310, 340, 360], {
+      ...CLAMP,
+    });
+    const rx = interpolate(dt, [6, 11, 16], [0, 2, 0], { easing: Easing.inOut(Easing.quad), ...CLAMP });
     const pillOpacity = interpolate(dt, [1, 5], [0, 1], { ...CLAMP });
-    const pillScaleW = interpolate(dt, [1, 10], [320, curr.pillWidth], {
+    const pillScaleW = interpolate(dt, [1, 10], [312, curr.pillWidth], {
       easing: Easing.out(Easing.cubic),
       ...CLAMP,
     });
@@ -352,11 +795,10 @@ function poseAt(frame: number): FramePose {
       fromKind: curr.kind,
       toKind: curr.kind,
       morph: 0,
+      morphBulge: curr.morphBulge,
       iconY,
       iconScale,
-      iconRot: 0,
-      iconSpinY,
-      iconGlow: 0.62,
+      iconRot: [rx, ry, 0],
       pillVisible: dt >= 1,
       pillOpacity,
       pillWidth: pillScaleW,
@@ -365,19 +807,16 @@ function poseAt(frame: number): FramePose {
       rimColors: curr.rimColors,
       auraColor: curr.auraColor,
       auraSize: 560,
-      auraOpacity: 0.5,
-      prevCaption: "",
+      auraOpacity: 0.55,
       prevCaptionOpacity: 0,
       prevCaptionBlur: 0,
-      nextCaption: curr.caption,
       nextCaptionProgress,
       beatIndex: 0,
     };
   }
 
   const isDone = curr.isDone === true;
-  const morphEnd = isDone ? 8.5 : 10;
-  const morph = clamp01((dt - 0.5) / morphEnd);
+  const morph = clamp01((dt - 0.5) / curr.morphEnd);
   const bounceY = isDone
     ? interpolate(dt, [4, 10, 18], [0, -14, 0], { easing: Easing.inOut(Easing.quad), ...CLAMP })
     : springBounceY(dt);
@@ -390,7 +829,7 @@ function poseAt(frame: number): FramePose {
   const baseScale = prev.iconScale + (curr.iconScale - prev.iconScale) * clamp01((dt - 2) / 8);
   const scalePulse = isDone
     ? 1 + 0.06 * Math.sin(clamp01((dt - 6) / 10) * Math.PI)
-    : 1 - 0.14 * Math.sin(morph * Math.PI) + 0.06 * Math.sin(clamp01((dt - 7) / 11) * Math.PI);
+    : 1 - 0.06 * Math.sin(morph * Math.PI) + 0.06 * Math.sin(clamp01((dt - 7) / 11) * Math.PI);
 
   const colorT = clamp01((dt - 3) / 8);
   const rimColor = interpolateColors(colorT, [0, 1], [prev.rimColor, curr.rimColor]);
@@ -413,7 +852,7 @@ function poseAt(frame: number): FramePose {
   let finalIconY = baseIconY + bounceY;
   let finalIconScale = baseScale * scalePulse;
   let auraSize = idx === 5 ? 700 : 540;
-  let auraOpacity = idx === 5 ? 0.78 : 0.45;
+  let auraOpacity = idx === 5 ? 0.78 : 0.48;
 
   if (idx === BEATS.length - 1 && frame >= 742) {
     pillOpacity = interpolate(frame, [742, 748], [1, 0], { ...CLAMP });
@@ -423,11 +862,11 @@ function poseAt(frame: number): FramePose {
         easing: Easing.inOut(Easing.cubic),
         ...CLAMP,
       });
-      finalIconScale = interpolate(frame, [750, 761], [curr.iconScale, 0.52], {
+      finalIconScale = interpolate(frame, [750, 761], [curr.iconScale, 0.56], {
         easing: Easing.inOut(Easing.cubic),
         ...CLAMP,
       });
-      auraOpacity = interpolate(frame, [750, 761], [0.45, 0.16], { ...CLAMP });
+      auraOpacity = interpolate(frame, [750, 761], [0.48, 0.16], { ...CLAMP });
     }
   }
 
@@ -435,11 +874,10 @@ function poseAt(frame: number): FramePose {
     fromKind: prev.kind,
     toKind: curr.kind,
     morph,
+    morphBulge: curr.morphBulge,
     iconY: finalIconY,
     iconScale: finalIconScale,
-    iconRot: transitionTilt(dt, isDone),
-    iconSpinY: transitionSpinY(dt, isDone),
-    iconGlow: idx === 5 ? 0.95 : 0.58,
+    iconRot: transitionRot(dt, isDone),
     pillVisible,
     pillOpacity,
     pillWidth,
@@ -449,13 +887,20 @@ function poseAt(frame: number): FramePose {
     auraColor: curr.auraColor,
     auraSize,
     auraOpacity,
-    prevCaption: prev.caption,
     prevCaptionOpacity,
     prevCaptionBlur,
-    nextCaption: curr.caption,
     nextCaptionProgress,
     beatIndex: idx,
   };
+}
+
+function activeSdfNode(pose: FramePose): SdfNode3D {
+  if (pose.fromKind === pose.toKind || pose.morph <= 0.001) return ICONS[pose.fromKind];
+  if (pose.morph >= 0.999) return ICONS[pose.toKind];
+  return sdf.morph(ICONS[pose.fromKind], ICONS[pose.toKind], pose.morph, {
+    bulge: pose.morphBulge,
+    colorBlend: 0.16,
+  });
 }
 
 const CAPTION_STYLE = {
@@ -463,8 +908,64 @@ const CAPTION_STYLE = {
   fontSize: 64,
   fontWeight: 300,
   letterSpacing: -0.4,
-  color: "#f4f5f7",
+  color: "#f6f7f9",
 } as const;
+
+const LIQUID_GLASS_MATERIAL = {
+  color: "#ffffff",
+  roughness: 0.09,
+  metalness: 0.0,
+  ior: 1.85,
+  clearcoat: 1.0,
+  clearcoatRoughness: 0.042,
+  specular: 1.0,
+  emissiveFromColor: 0.56,
+} as const;
+
+function StudioLights() {
+  return (
+    <>
+      <Light type="ambient" color="#ffffff" intensity={0.04} />
+      <Light
+        type="rectArea"
+        color="#ffffff"
+        intensity={46.0}
+        position={[3.1, 2.3, 0.18]}
+        target={[0, 0, 0]}
+        width={0.55}
+        height={3.2}
+      />
+      <Light
+        type="rectArea"
+        color="#f6fbff"
+        intensity={44.0}
+        position={[3.1, -2.1, -0.05]}
+        target={[0, 0, 0]}
+        width={0.50}
+        height={2.8}
+      />
+      <Light
+        type="rectArea"
+        color="#eef6ff"
+        intensity={26.0}
+        position={[-3.2, 1.8, 0.15]}
+        target={[0, 0, 0]}
+        width={0.48}
+        height={2.6}
+      />
+      <Light
+        type="rectArea"
+        color="#ffffff"
+        intensity={18.0}
+        position={[1.4, 2.6, 2.6]}
+        target={[0, 0, 0]}
+        width={0.45}
+        height={2.0}
+      />
+      <Light type="directional" color="#ffffff" intensity={0.65} position={[1.4, 2.2, 3.6]} target={[0, 0, 0]} />
+    </>
+  );
+}
 
 function GlossyMorphShowcase() {
   const frame = useCurrentFrame();
@@ -495,14 +996,14 @@ function GlossyMorphShowcase() {
       >
         <GlassPill
           theme="dark"
-          tint="rgba(23, 23, 25, 0.92)"
-          edge="rgba(255, 255, 255, 0.10)"
+          tint="rgba(25, 25, 28, 0.92)"
+          edge="rgba(255, 255, 255, 0.12)"
           width={() => pose().pillWidth}
           height={PILL_HEIGHT}
           paddingX={0}
           rimColor={() => pose().rimColor}
           rimColors={() => pose().rimColors}
-          rimIntensity={1.15}
+          rimIntensity={1.0}
           shadow={0.6}
         >
           <View
@@ -563,30 +1064,33 @@ function GlossyMorphShowcase() {
       <View
         style={{
           position: "absolute",
-          left: WIDTH / 2 - ICON_BOX / 2,
-          top: pose().iconY - ICON_BOX / 2,
-          width: ICON_BOX,
-          height: ICON_BOX,
+          left: WIDTH / 2 - SCENE_BOX / 2,
+          top: pose().iconY - SCENE_BOX / 2,
+          width: SCENE_BOX,
+          height: SCENE_BOX,
         }}
       >
-        <GooeyMorph
-          from={() => pose().fromKind}
-          to={() => pose().toKind}
-          progress={() => pose().morph}
-          morphStyle="marble"
-          finish="luminous"
-          fromColorMode="brand"
-          toColorMode="brand"
-          width={ICON_BOX}
-          height={ICON_BOX}
-          scale={() => pose().iconScale}
-          rotation={() => pose().iconRot}
-          spinY={() => pose().iconSpinY}
-          glow={() => pose().iconGlow}
-          gloss={1.15}
-          rim={1.0}
-          bevel={0.13}
-        />
+        <Scene3D
+          width={SCENE_BOX}
+          height={SCENE_BOX}
+          background={null}
+          environment="studio"
+          envIntensity={0.28}
+          toneMapping="neutral"
+          exposure={1.04}
+          antialias={4}
+          bloom={{ threshold: 1.06, intensity: 0.36, radius: 0.026 }}
+          camera={{ position: [0, 0, 5.2], target: [0, 0, 0], fov: 36 }}
+        >
+          <StudioLights />
+          <Sdf3D
+            node={() => activeSdfNode(pose())}
+            resolution={76}
+            scale={() => pose().iconScale}
+            rotation={() => pose().iconRot}
+            material={LIQUID_GLASS_MATERIAL}
+          />
+        </Scene3D>
       </View>
     </AbsoluteFill>
   );
@@ -611,7 +1115,21 @@ mount(() => [
     background="#000000"
     component={() => (
       <AbsoluteFill style={{ backgroundColor: "#000000", alignItems: "center", justifyContent: "center" }}>
-        <GlossyJelly kind="sparkle" colorMode="brand" finish="luminous" width={640} height={640} scale={0.78} glow={0.7} />
+        <Scene3D
+          width={SCENE_BOX}
+          height={SCENE_BOX}
+          background={null}
+          environment="studio"
+          envIntensity={0.28}
+          toneMapping="neutral"
+          exposure={1.04}
+          antialias={4}
+          bloom={{ threshold: 1.06, intensity: 0.36, radius: 0.026 }}
+          camera={{ position: [0, 0, 5.2], target: [0, 0, 0], fov: 36 }}
+        >
+          <StudioLights />
+          <Sdf3D node={ICONS.sparkle} resolution={76} scale={0.86} material={LIQUID_GLASS_MATERIAL} />
+        </Scene3D>
       </AbsoluteFill>
     )}
   />,
