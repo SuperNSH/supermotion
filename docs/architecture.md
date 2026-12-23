@@ -86,6 +86,10 @@ painting, readback and encoding scale with threads.
 - Painter threads receive complete display lists. They never see engine state, node ids or clock
   time, and each has its own Skia surface. The display-list hash ignores `NodeId`s.
 - The pump assigns output indices in composition order regardless of which painter finished first.
+- nsh-core keeps the lines of a text while its box rounds to the same device pixels, although it breaks and aligns them
+  at the width before rounding. What it kept would depend on the frames before, so after a step that laid anything out
+  (`EngineControl::work_counts`) the driver has every text typeset again (`Driver::typeset_afresh`). `onTextLayout`
+  handlers are called again for it. A step with a layout costs about 10 µs more for each text.
 - `--frame-hashes` writes a blake3 digest of every frame's straight RGBA. `--concurrency 1` and
   `--concurrency 4` produce identical files, and their decoded ffmpeg `framemd5` streams match.
 
@@ -94,7 +98,8 @@ painting, readback and encoding scale with threads.
 A static composition would repaint identical pixels for every frame. The engine compares each
 display list's stable hash with the previous **painted** frame's; when they match it dispatches a
 held frame instead of a paint task. The pump writes the previous frame's pixels again at the new
-index. A 20-frame static clip paints once and writes 20 frames.
+index. A 20-frame static clip paints once and writes 20 frames. A text whose width is not a whole number of pixels
+puts that width in the hash, since its lines can move while its box stays.
 
 Dedupe only applies to video. PNG stills and sequences always paint, because each file must exist.
 
