@@ -61,14 +61,12 @@ export function clipOf(placed: PlacedLayer): string | undefined {
   return undefined;
 }
 
-const FULL_BOX_CLIP: Record<"wipe" | "circleIris", string> = { wipe: "inset(0 0% 0 0)", circleIris: "inset(0px 0px 0px 0px round 0px)" };
-
 export function edgeClip(layer: StudioLayer, placed: PlacedLayer, edge: "in" | "out"): string | undefined {
   const transition = edge === "in" ? layer.transitionIn : layer.transitionOut;
   if (transition === null || (transition.kind !== "wipe" && transition.kind !== "circleIris")) return undefined;
   const p = transitionProgress(transition, placed.local, layer.duration, edge === "out");
-  // why: the export's clamped interpolate keeps the clipPath on every frame of the clip, so the MP4 cuts a stroke's round caps flush with the box outside the window.
-  if (p === null) return FULL_BOX_CLIP[transition.kind];
+  // why: nsh clips outset shadows and stroke caps to an active inset clipPath even at 0%, while "none" disables clipping without unmounting.
+  if (p === null) return "none";
   return clipOf({ ...placed, wipe: transition.kind === "wipe" ? p : null, iris: transition.kind === "circleIris" ? p * Math.hypot(placed.width / 2, placed.height / 2) : null });
 }
 

@@ -27,8 +27,13 @@ impl Tree {
                 continue;
             };
             tree.children[parent].push(index);
-            tree.blends_inside[parent] |=
-                tree.blends_inside[index] || layer.blend != BlendMode::Normal || layer.backdrop_blur > 0.0;
+            if layer.blend != BlendMode::Normal || layer.backdrop_blur > 0.0 {
+                let mut ancestor = Some(parent);
+                while let Some(group) = ancestor {
+                    tree.blends_inside[group] = true;
+                    ancestor = layers[group].parent.as_deref().and_then(|id| places.get(id).copied());
+                }
+            }
         }
         tree
     }

@@ -381,7 +381,9 @@ and `text` turn that into display items, `media` and `stage` open the images and
 
 - **Pictures.** The engine thread appends the layers to the composition's display list, so painters, held frames, motion
   blur, `--segments` and `check` see one list. A layer that does not change keeps its display item from the frame before.
-  A group, a mask, or text with an outline, an animation or a caption style is painted as one picture, then blended.
+  A group, a mask, or text with an outline, an animation or a caption style is painted as one picture, then blended. In
+  Copy TSX, a blended child inside a plain group (one with no opacity, blend, mask, filter, blur or shadow of its own)
+  blends against the composition instead of the group alone, because NSH has no CSS `isolation`.
 - **Videos** go through the same decoders as `<Video>`: the frame is chosen from the layer's trim, rate, loop and direction,
   never from the frame painted before it, so any worker or segment can start anywhere.
 - **Sound.** Video and audio layers become tracks of the render's mix, with volume keyframes, fades, pan, rate, loop,

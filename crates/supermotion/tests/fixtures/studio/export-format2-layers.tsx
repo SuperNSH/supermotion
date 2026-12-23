@@ -78,7 +78,7 @@ function Layer_Star() {
         height: heightAt(frame()),
       }}
     >
-      <View style={{ position: "absolute", left: widthAt(frame()) / 2 - irisEnter(), top: heightAt(frame()) / 2 - irisEnter(), borderRadius: irisEnter(), width: irisEnter() * 2, height: irisEnter() * 2, overflow: "hidden" }}>
+      <View style={{ position: "absolute", left: widthAt(frame()) / 2 - irisEnter(), top: heightAt(frame()) / 2 - irisEnter(), borderRadius: irisEnter(), width: irisEnter() * 2, height: irisEnter() * 2, overflow: enter() < 1 ? "hidden" : "visible" }}>
           <View
             style={{
               position: "absolute",
@@ -140,7 +140,7 @@ function Layer_Hole() {
         height: 120,
       }}
     >
-      <View style={{ position: "absolute", left: 0, top: 0, width: 160, height: 120, clipPath: `inset(0 ${(1 - enter()) * 100}% 0 0)` }}>
+      <View style={{ position: "absolute", left: 0, top: 0, width: 160, height: 120, clipPath: enter() < 1 ? `inset(0 ${(1 - enter()) * 100}% 0 0)` : "none" }}>
           <Layer style={{ position: "absolute", left: -256, top: -256, width: 672, height: 632 }} matte={{ element: <View style={{ position: "absolute", left: 296, top: 286, width: 80, height: 60, backgroundColor: "#ffffff", borderRadius: 12 }} />, invert: true }}>
               <View
                 style={{

@@ -440,14 +440,14 @@ pub(super) fn box_size(layer: &Layer, engine: &SkiaTextEngine) -> (f32, f32) {
 }
 
 pub fn badge_size(layer: &Layer, engine: &SkiaTextEngine) -> (f32, f32) {
-    let padding = layer.padding.unwrap_or(0.0);
+    let inset = layer.padding.unwrap_or(0.0) + layer.border().map_or(0.0, |(_, width)| width);
     let Some(text) = &layer.text else { return (layer.width, layer.height) };
     let attributed = attributed(text, &text.text, None);
     let prepared = engine.prepare(&attributed);
-    let wrap = text.max_width.map(|max| (max - 2.0 * padding).max(1.0));
+    let wrap = text.max_width.map(|max| (max - 2.0 * inset).max(1.0));
     let measured = engine.measure(&prepared, wrap.map(px));
-    let width = layer.width.max(measured.width.0 + 2.0 * padding);
-    (text.max_width.map_or(width, |max| width.min(max)), layer.height.max(measured.height.0 + 2.0 * padding))
+    let width = layer.width.max(measured.width.0 + 2.0 * inset);
+    (text.max_width.map_or(width, |max| width.min(max)), layer.height.max(measured.height.0 + 2.0 * inset))
 }
 
 pub fn measured(document: &EditDocument, engine: &SkiaTextEngine) -> BTreeMap<String, (f32, f32)> {

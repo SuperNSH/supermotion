@@ -119,11 +119,21 @@ export function kitArgs(
   };
 }
 
+function canvasFamily(family: string): string {
+  return family
+    .split(",")
+    .map((part) => {
+      const trimmed = part.trim();
+      return trimmed.includes(" ") && !/^["'].*["']$/.test(trimmed) ? JSON.stringify(trimmed) : trimmed;
+    })
+    .join(", ");
+}
+
 export function setCanvasFont(context: CanvasRenderingContext2D, font: Font): void {
   const variants = font.fontVariant.split(" ");
   const italic = font.fontStyle === "italic" ? "italic " : "";
   const caps = variants.includes("small-caps") ? "small-caps " : "";
-  context.font = `${italic}${caps}${font.fontWeight} ${font.fontSize}px ${font.fontFamily ?? "Inter"}`;
+  context.font = `${italic}${caps}${font.fontWeight} ${font.fontSize}px ${canvasFamily(font.fontFamily ?? "Inter")}`;
   const numeric = variants.filter((name) => name !== "small-caps").join(" ");
   context.fontVariantNumeric = numeric === "" ? "normal" : numeric;
 }

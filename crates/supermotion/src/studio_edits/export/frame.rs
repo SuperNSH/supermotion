@@ -10,7 +10,7 @@ const INVERTED_MASK_MARGIN: f64 = INVERTED_MASK_REACH as f64;
 
 pub(super) enum TsxClip {
     Wipe(String),
-    Iris(String),
+    Iris(String, String),
 }
 
 pub(super) struct TsxMask {
@@ -277,7 +277,7 @@ impl TsxClip {
                     height.code()
                 )
             }
-            Self::Iris(iris) => {
+            Self::Iris(iris, progress) => {
                 let call = format!("{iris}()");
                 let centered = |origin: &Offset, extent: &Value| {
                     origin.clone().add(extent.half().offset()).add(Offset::term(false, call.clone())).code()
@@ -286,7 +286,7 @@ impl TsxClip {
                 let back = |extent: &Value| extent.half().offset().negated().add(Offset::term(true, call.clone()));
                 *origin = (back(width), back(height));
                 format!(
-                    "<View style={{{{ position: \"absolute\", left: {left}, top: {top}, borderRadius: {call}, width: {call} * 2, height: {call} * 2, overflow: \"hidden\" }}}}>"
+                    "<View style={{{{ position: \"absolute\", left: {left}, top: {top}, borderRadius: {call}, width: {call} * 2, height: {call} * 2, overflow: {progress} < 1 ? \"hidden\" : \"visible\" }}}}>"
                 )
             }
         }
@@ -371,6 +371,8 @@ pub(super) fn badge_jsx(
     let (outer, inner_clip) = if enter.is_some() { (enter, leave) } else { (leave, None) };
     if mask.is_none() {
         style.extend(filter.clone());
+    } else {
+        style.extend([format!("minWidth: {}", size.0.code()), format!("minHeight: {}", size.1.code())]);
     }
     style.extend(blend);
     style.extend(outer.map(|clip| format!("clipPath: {clip}")));
@@ -390,9 +392,12 @@ pub(super) fn badge_jsx(
         );
     }
     if let Some(clip) = inner_clip {
-        body = format!(
-            "<View style={{{{ position: \"absolute\", left: 0, top: 0, width: \"100%\", height: \"100%\", clipPath: {clip} }}}}>\n{deep}{body}\n{inner}</View>"
-        );
+        let inner_style = if mask.is_some() {
+            format!("position: \"absolute\", left: 0, top: 0, width: \"100%\", height: \"100%\", clipPath: {clip}")
+        } else {
+            format!("clipPath: {clip}")
+        };
+        body = format!("<View style={{{{ {inner_style} }}}}>\n{deep}{body}\n{inner}</View>");
     }
     let mut out = format!("{indent}<View\n{indent}  style={{{{\n");
     for prop in &style {

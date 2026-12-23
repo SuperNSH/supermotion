@@ -229,7 +229,7 @@ function Layer_Pair() {
         transformOrigin: "25% 75%",
       }}
     >
-      <View style={{ position: "absolute", left: 80 - irisEnter(), top: 42.5 - irisEnter(), borderRadius: irisEnter(), width: irisEnter() * 2, height: irisEnter() * 2, overflow: "hidden" }}>
+      <View style={{ position: "absolute", left: 80 - irisEnter(), top: 42.5 - irisEnter(), borderRadius: irisEnter(), width: irisEnter() * 2, height: irisEnter() * 2, overflow: enter() < 1 ? "hidden" : "visible" }}>
           <View
             style={{
               position: "absolute",

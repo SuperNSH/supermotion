@@ -942,11 +942,20 @@ impl TextShaper<'_> {
         paragraph.layout(wrap);
         let width =
             if spec.no_wrap { paragraph.max_intrinsic_width() } else { paragraph.max_intrinsic_width().min(wrap) };
-        if !matches!(spec.align, TextAlign::Left) {
-            let aligned = ParagraphSpec { no_wrap: false, ..spec.clone() };
-            paragraph = build_paragraph(&self.fonts, &aligned);
-            paragraph.layout(width.max(1.0));
-        }
+        let align_shift = if !spec.no_wrap && wrap > width {
+            match spec.align {
+                TextAlign::Center => (wrap - width) / 2.0,
+                TextAlign::Right => wrap - width,
+                TextAlign::Left | TextAlign::Justify | TextAlign::Auto => 0.0,
+            }
+        } else {
+            if spec.no_wrap && !matches!(spec.align, TextAlign::Left) {
+                let aligned = ParagraphSpec { no_wrap: false, ..spec.clone() };
+                paragraph = build_paragraph(&self.fonts, &aligned);
+                paragraph.layout(width.max(1.0));
+            }
+            0.0
+        };
         let height = paragraph.height();
         let ascent = paragraph.alphabetic_baseline();
         let lines: Vec<ShapedLine> = collect_lines(&spec.text, &paragraph)
@@ -955,7 +964,7 @@ impl TextShaper<'_> {
                 text: line.text,
                 start: line.start,
                 end: line.end,
-                x: line.x.0,
+                x: line.x.0 - align_shift,
                 y: line.y.0,
                 width: line.width.0,
                 height: line.height.0,
@@ -980,7 +989,7 @@ impl TextShaper<'_> {
                         range,
                         text: text.clone(),
                         line: line_index,
-                        x: text_box.rect.left,
+                        x: text_box.rect.left - align_shift,
                         y: text_box.rect.top,
                         width: text_box.rect.width(),
                         height: text_box.rect.height(),

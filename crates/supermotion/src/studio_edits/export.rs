@@ -233,11 +233,13 @@ fn transitions(code: &mut Component<'_>, size: &(Value, Value), canvas: (f32, f3
                 out.blurs.push(format!("(1 - {p}) * {}", num(BLUR_SIGMA * CSS_BLUR_RADIUS_PER_SIGMA)));
                 out.opacities.push(clamp(&format!("1.5 * {p}")));
             }
-            TransitionKind::Wipe => *clip = Some(TsxClip::Wipe(format!("`inset(0 ${{(1 - {p}) * 100}}% 0 0)`"))),
+            TransitionKind::Wipe => {
+                *clip = Some(TsxClip::Wipe(format!("{p} < 1 ? `inset(0 ${{(1 - {p}) * 100}}% 0 0)` : \"none\"")));
+            }
             TransitionKind::CircleIris => {
                 let (half_w, half_h) = (size.0.half().code(), size.1.half().code());
                 code.consts.push_str(&format!("  const iris{edge} = () => {p} * Math.hypot({half_w}, {half_h});\n"));
-                *clip = Some(TsxClip::Iris(format!("iris{edge}")));
+                *clip = Some(TsxClip::Iris(format!("iris{edge}"), p));
             }
         }
     }
@@ -245,9 +247,9 @@ fn transitions(code: &mut Component<'_>, size: &(Value, Value), canvas: (f32, f3
 }
 
 fn badge_clip_path(code: &mut Component<'_>, clip: TsxClip, size: &(Value, Value)) -> String {
-    let iris = match clip {
+    let (iris, p) = match clip {
         TsxClip::Wipe(expression) => return expression,
-        TsxClip::Iris(iris) => iris,
+        TsxClip::Iris(iris, p) => (iris, p),
     };
     let (half_w, half_h) = (size.0.half().code(), size.1.half().code());
     let smaller = if half_w == half_h { half_w.clone() } else { format!("Math.min({half_w}, {half_h})") };
@@ -257,7 +259,7 @@ fn badge_clip_path(code: &mut Component<'_>, clip: TsxClip, size: &(Value, Value
     ));
     let inset = |half: &str| format!("${{{half} - Math.min({half}, {iris}())}}px");
     let (x, y) = (inset(&half_w), inset(&half_h));
-    format!("`inset({y} {x} {y} {x} round ${{{iris}Round()}}px)`")
+    format!("{p} < 1 ? `inset({y} {x} {y} {x} round ${{{iris}Round()}}px)` : \"none\"")
 }
 
 fn layer_view(code: &mut Component<'_>, canvas: (f32, f32), engine: &SkiaTextEngine, nested: Vec<String>) -> String {

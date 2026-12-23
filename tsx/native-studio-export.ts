@@ -14,6 +14,7 @@ import {
   isCornerProp,
   KEYFRAME_PROPS,
   keyframeRange,
+  MAX_SIZE,
   ownShadow,
   parseBezier,
   solidFill,
@@ -351,7 +352,7 @@ function videoJsx(layer: StudioLayer, framing: string[], silent: boolean, consts
 
 type TsxClip =
   | { kind: "wipe"; expression: string }
-  | { kind: "iris"; name: string }
+  | { kind: "iris"; name: string; progress: string }
   | { kind: "mask"; left: Value; top: Value; width: Value; height: Value; matte: string };
 type Offset = { constant: number; terms: [plus: boolean, term: string][] };
 
@@ -485,7 +486,7 @@ function layerJsx(indent: string, frame: string[], clips: TsxClip[], content: st
       const back = offset(0, [false, call]);
       const left = sum(sum(origin[0], offsetOf(half(size.width))), back);
       const top = sum(sum(origin[1], offsetOf(half(size.height))), back);
-      out += `${inner}<View style={{ position: "absolute", left: ${placed(left)}, top: ${placed(top)}, borderRadius: ${call}, width: ${call} * 2, height: ${call} * 2, overflow: "hidden" }}>\n`;
+      out += `${inner}<View style={{ position: "absolute", left: ${placed(left)}, top: ${placed(top)}, borderRadius: ${call}, width: ${call} * 2, height: ${call} * 2, overflow: ${clip.progress} < 1 ? "hidden" : "visible" }}>\n`;
       origin = [sum(negated(offsetOf(half(size.width))), offset(0, [true, call])), sum(negated(offsetOf(half(size.height))), offset(0, [true, call]))];
     } else {
       const left = sum(origin[0], offsetOf(clip.left));
@@ -527,15 +528,18 @@ function badgeJsx(layer: StudioLayer, shown: Shown, indent: string, frame: strin
   const inner = `${indent}  `;
   const deep = innerClip === null ? inner : `${inner}  `;
   const plateIndent = mask === null ? deep : `${deep}    `;
-  const plate = viewJsx(plateIndent, [`minWidth: ${shown.value("width").code}`, `minHeight: ${shown.value("height").code}`, ...boxProps(layer, shown)], [textJsx(layer, shown, imports)]);
+  const least = [`minWidth: ${shown.value("width").code}`, `minHeight: ${shown.value("height").code}`];
+  const plate = viewJsx(plateIndent, [...least, ...boxProps(layer, shown)], [textJsx(layer, shown, imports)]);
   const cover = 'position: "absolute", left: 0, top: 0, width: "100%", height: "100%"';
+  const outer = mask === null ? frame : [...frame, ...least];
   let body = plate;
   if (mask !== null && mask.kind === "mask") {
     const at = `left: ${placed(negated(offsetOf(mask.left)))}, top: ${placed(negated(offsetOf(mask.top)))}`;
     body = `<Layer style={{ position: "absolute", left: ${mask.left.code}, top: ${mask.top.code}, width: ${mask.width.code}, height: ${mask.height.code} }} matte={${mask.matte}}>\n${deep}  <View style={{ ${['position: "absolute"', at, ...filter].join(", ")} }}>\n${plateIndent}${plate}\n${deep}  </View>\n${deep}</Layer>`;
   }
-  const child = innerClip === null ? body : `<View style={{ ${cover}, clipPath: ${innerClip} }}>\n${deep}${body}\n${inner}</View>`;
-  return `${indent}${viewJsx(indent, frame, [child])}\n`;
+  const innerStyle = mask === null ? `clipPath: ${innerClip}` : `${cover}, clipPath: ${innerClip}`;
+  const child = innerClip === null ? body : `<View style={{ ${innerStyle} }}>\n${deep}${body}\n${inner}</View>`;
+  return `${indent}${viewJsx(indent, outer, [child])}\n`;
 }
 
 function easingCode(easing: StudioEasing): string {
@@ -564,7 +568,7 @@ function readerOf(layer: StudioLayer, silent: boolean, consts: string[], imports
     if (!(BASE_KEYFRAME_PROPS as readonly string[]).includes(prop) && frames.some((keyframe) => overshoots(keyframe.easing))) {
       imports.add("held");
       const [min, max] = keyframeRange(layer.kind, prop);
-      read = `held(${read}, ${num(min)}, ${num(max)})`;
+      read = `held(${read}, ${num(min)}, ${max >= MAX_SIZE ? "Infinity" : num(max)})`;
     }
     consts.push(`  const ${prop}At = ${read};\n`);
     codes.set(prop, `${prop}At(frame())`);
@@ -678,23 +682,25 @@ function layerComponent(layer: StudioLayer, name: string, width: number, height:
         blurs.push(`(1 - ${p}) * ${num(BLUR_SIGMA * CSS_BLUR_RADIUS_PER_SIGMA)}`);
         factors.push(clamp01(`1.5 * ${p}`));
         break;
-      case "wipe":
-        if (badge) clip(out, "`inset(0 ${(1 - " + p + ") * 100}% 0 0)`");
-        else clips.push({ kind: "wipe", expression: "`inset(0 ${(1 - " + p + ") * 100}% 0 0)`" });
+      case "wipe": {
+        const wipe = `${p} < 1 ? \`inset(0 \${(1 - ${p}) * 100}% 0 0)\` : "none"`;
+        if (badge) clip(out, wipe);
+        else clips.push({ kind: "wipe", expression: wipe });
         break;
+      }
       case "circleIris": {
         const iris = `iris${out ? "Leave" : "Enter"}`;
         const halfW = half(size.width).code;
         const halfH = half(size.height).code;
         consts.push(`  const ${iris} = () => ${p} * Math.hypot(${halfW}, ${halfH});\n`);
         if (!badge) {
-          clips.push({ kind: "iris", name: iris });
+          clips.push({ kind: "iris", name: iris, progress: p });
           break;
         }
         const smaller = halfW === halfH ? halfW : `Math.min(${halfW}, ${halfH})`;
         consts.push(`  const ${iris}Round = () => { const r = ${iris}(); const m = ${smaller}; return Math.max(0, r <= m ? r : (m * (Math.hypot(${halfW}, ${halfH}) - r)) / (Math.hypot(${halfW}, ${halfH}) - m)); };\n`);
         const inset = (half: string): string => `${half} - Math.min(${half}, ${iris}())`;
-        clip(out, "`inset(${" + inset(halfH) + "}px ${" + inset(halfW) + "}px ${" + inset(halfH) + "}px ${" + inset(halfW) + "}px round ${" + iris + "Round()}px)`");
+        clip(out, `${p} < 1 ? \`inset(\${${inset(halfH)}}px \${${inset(halfW)}}px \${${inset(halfH)}}px \${${inset(halfW)}}px round \${${iris}Round()}px)\` : "none"`);
         break;
       }
     }

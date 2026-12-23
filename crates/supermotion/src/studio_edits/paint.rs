@@ -242,7 +242,8 @@ impl Overlay<'_> {
         let style = layer.text.as_ref().expect("a text style");
         let rect = if layer.kind == Kind::Badge {
             paint_box(list, layer, rect, pr);
-            rect.inset(layer.padding.unwrap_or(0.0) * pr)
+            let border = layer.border().map_or(0.0, |(_, width)| width);
+            rect.inset((layer.padding.unwrap_or(0.0) + border) * pr)
         } else {
             rect
         };

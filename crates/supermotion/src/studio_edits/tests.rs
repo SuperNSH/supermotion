@@ -984,8 +984,8 @@ fn both_clips_of_a_layer_are_intersected() {
     assert_eq!(kinds(&list).iter().filter(|kind| **kind == "clip-rect").count(), 2, "{:?}", kinds(&list));
     let tsx = to_tsx(&doc, 320, 180, &engine);
     assert!(
-        tsx.contains("clipPath: `inset(0 ${(1 - enter()) * 100}% 0 0)`")
-            && tsx.contains("clipPath: `inset(0 ${(1 - leave()) * 100}% 0 0)`"),
+        tsx.contains("clipPath: enter() < 1 ? `inset(0 ${(1 - enter()) * 100}% 0 0)` : \"none\"")
+            && tsx.contains("clipPath: leave() < 1 ? `inset(0 ${(1 - leave()) * 100}% 0 0)` : \"none\""),
         "{tsx}"
     );
     assert_eq!(place(&doc.layers[0], 0, 320.0, 180.0, &engine), None, "a wipe at p = 0 hides the layer");
@@ -1131,8 +1131,8 @@ fn the_tsx_export_carries_the_new_styles() {
         "top: 50 - (1 - enter()) * (50 + 240),",
         "filter: `blur(${(1 - enter()) * 24}px)`",
         "filter: `blur(${3 + (1 - enter()) * 24 + (1 - leave()) * 24}px)`",
-        "<View style={{ position: \"absolute\", left: 80 - irisEnter(), top: 30 - irisEnter(), borderRadius: irisEnter(), width: irisEnter() * 2, height: irisEnter() * 2, overflow: \"hidden\" }}>",
-        "<View style={{ position: \"absolute\", left: -80 + irisEnter(), top: -30 + irisEnter(), width: 160, height: 60, clipPath: `inset(0 ${(1 - leave()) * 100}% 0 0)` }}>",
+        "<View style={{ position: \"absolute\", left: 80 - irisEnter(), top: 30 - irisEnter(), borderRadius: irisEnter(), width: irisEnter() * 2, height: irisEnter() * 2, overflow: enter() < 1 ? \"hidden\" : \"visible\" }}>",
+        "<View style={{ position: \"absolute\", left: -80 + irisEnter(), top: -30 + irisEnter(), width: 160, height: 60, clipPath: leave() < 1 ? `inset(0 ${(1 - leave()) * 100}% 0 0)` : \"none\" }}>",
         "<Text style={{ fontSize: 48, fontFamily: \"Inter\", fontWeight: 700, lineHeight: 57.600002, textAlign: \"left\", color: \"#ffffff\" }}>{\"\"}</Text>",
     ] {
         assert!(tsx.contains(needle), "{needle:?} is missing from\n{tsx}");
@@ -1232,4 +1232,45 @@ fn the_bundled_fonts_are_served_by_family_and_the_defaults_are_sorted() {
         assert_eq!(&bytes[..4], &[0x00, 0x01, 0x00, 0x00], "a TrueType signature for {family}");
     }
     assert!(bundled_font("Comic Sans").is_none());
+}
+
+#[test]
+fn badge_size_and_text_inset_include_border_width() {
+    let (_, engine) = engine();
+    let plain = document(vec![
+        json!({ "id": "l_1", "kind": "badge", "text": "NEW", "x": 10, "y": 20, "width": 1, "height": 1, "padding": 8, "strokeWidth": 0 }),
+    ]);
+    let bordered = document(vec![
+        json!({ "id": "l_1", "kind": "badge", "text": "NEW", "x": 10, "y": 20, "width": 1, "height": 1, "padding": 8, "stroke": "#ffffff", "strokeWidth": 6 }),
+    ]);
+    let plain_box = place(&plain.layers[0], 0, 320.0, 180.0, &engine).expect("plain badge");
+    let bordered_box = place(&bordered.layers[0], 0, 320.0, 180.0, &engine).expect("bordered badge");
+    assert!((bordered_box.width - plain_box.width - 12.0).abs() < 1e-4, "width adds 2 * border");
+    assert!((bordered_box.height - plain_box.height - 12.0).abs() < 1e-4, "height adds 2 * border");
+    let text_origin = |doc: &EditDocument| {
+        overlay_of(doc, 0, 1.0, &engine)
+            .items()
+            .iter()
+            .find_map(|item| match item {
+                DisplayItem::Text(text) => Some((text.origin.x, text.origin.y)),
+                _ => None,
+            })
+            .expect("badge text")
+    };
+    let (px, py) = text_origin(&plain);
+    let (bx, by) = text_origin(&bordered);
+    assert!((bx - px - 6.0).abs() < 1e-4, "text x shifts by border: {px} -> {bx}");
+    assert!((by - py - 6.0).abs() < 1e-4, "text y shifts by border: {py} -> {by}");
+}
+
+#[test]
+fn tree_blends_inside_propagates_through_nested_groups() {
+    let doc = document(vec![
+        json!({ "id": "child", "kind": "shape", "shape": "rect", "parent": "g_inner", "x": 0, "y": 0, "width": 40, "height": 20, "blend": "multiply" }),
+        json!({ "id": "g_inner", "kind": "group", "parent": "g_outer", "x": 0, "y": 0, "width": 100, "height": 50 }),
+        json!({ "id": "g_outer", "kind": "group", "x": 0, "y": 0, "width": 200, "height": 100 }),
+    ]);
+    let tree = super::tree::Tree::of(&doc);
+    assert!(tree.blends_inside(1), "inner group sees child blend");
+    assert!(tree.blends_inside(2), "outer group sees nested blend");
 }

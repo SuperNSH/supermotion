@@ -206,6 +206,8 @@ function Outline(props: { look: Look; layout: TextLayout; glyphs: readonly Glyph
   const originY = () => props.origin?.y ?? 0;
   const reach = (edge: (glyph: Glyph) => number): number => props.glyphs.reduce((most, glyph) => Math.max(most, edge(glyph)), 0);
   const pad = () => outlinePad(props.look);
+  // why: layout.ascent is line 0's baseline from y = 0, while glyph.y starts at line 0's top (which can be negative under lineHeight).
+  const firstLineY = () => props.layout.units[0]?.y ?? 0;
   return (
     <Canvas
       style={{
@@ -217,15 +219,18 @@ function Outline(props: { look: Look; layout: TextLayout; glyphs: readonly Glyph
       }}
       draw={(context: CanvasRenderingContext2D) => {
         strokeWith(context, props.look);
-        for (const glyph of props.glyphs) context.strokeText(glyph.text, pad() + glyph.x - originX(), pad() + glyph.y - originY() + props.layout.ascent);
+        const baseline = props.layout.ascent - firstLineY();
+        for (const glyph of props.glyphs) context.strokeText(glyph.text, pad() + glyph.x - originX(), pad() + glyph.y - originY() + baseline);
       }}
     />
   );
 }
 
-function Run(props: { look: Look; text: string; color?: string }) {
+function Run(props: { look: Look; text: string; firstLineY: number; color?: string }) {
+  // why: Skia's CSS letter-spacing offsets the first glyph by half the spacing, and line 0 starts at firstLineY; box already includes both.
+  const lead = () => -props.look.font.letterSpacing / 2;
   return (
-    <View style={{ position: "absolute", left: 0, top: 0, width: 100000 }}>
+    <View style={{ position: "absolute", left: 0, top: 0, translate: [lead(), -props.firstLineY], width: 100000 }}>
       <Text style={{ ...runStyle(props.look), ...(props.color === undefined ? {} : { color: props.color }) }}>{props.text}</Text>
     </View>
   );
@@ -395,7 +400,7 @@ export function MotionText(props: MotionTextProps): JSX.Element {
         ))}
         {pieces().map(({ box, pose }) => (
           <View style={{ ...placedAt(box), ...poseStyle(pose(), box) }}>
-            <Run look={look()} text={box.text} />
+            <Run look={look()} text={box.text} firstLineY={layout()?.units[0]?.y ?? 0} />
           </View>
         ))}
       </Block>
@@ -482,7 +487,7 @@ function CueLine(props: { cue: Cue; mode: CueStyle; activeColor: string; look: L
               return (
                 <View style={{ ...placedAt(box), translate: [box.x, box.y], transform: scaleOf(segment()) }}>
                   <If when={look().outline !== null}>{() => <Outline look={look()} layout={layout() ?? NO_TEXT} glyphs={run} origin={box} />}</If>
-                  <Run look={look()} text={box.text} color={props.activeColor} />
+                  <Run look={look()} text={box.text} firstLineY={layout()?.units[0]?.y ?? 0} color={props.activeColor} />
                 </View>
               );
             })

@@ -237,7 +237,7 @@ export function Video(props: VideoProps) {
   const elapsed = elapsedSeconds(rate, localFrames, fps, freezeAt);
   const seconds = (end: number | undefined): number =>
     clipSeconds(elapsed(info.frame()), trimStart, end, loop, reverse);
-  const box: ImageStyle = { objectFit: props.resizeMode ?? "contain", width: "100%", height: "100%", ...props.style };
+  const box = (): ImageStyle => ({ objectFit: props.resizeMode ?? "contain", width: "100%", height: "100%", ...props.style });
   if (isLive()) {
     let player: VideoRef | undefined;
     effect(() => {
@@ -252,7 +252,7 @@ export function Video(props: VideoProps) {
         }}
         paused
         muted
-        style={box}
+        style={box()}
       />
     );
   }
@@ -261,7 +261,7 @@ export function Video(props: VideoProps) {
     const tone = toneMapping === "none" ? PLAIN : "";
     return `${VIDEO_URL}${clipMicros(seconds(end), end)}${tone}/${escapeSource(src)}`;
   };
-  return <Image src={picture()} style={box} />;
+  return <Image src={picture()} style={box()} />;
 }
 
 export function AnimatedImage(props: AnimatedImageProps) {
@@ -269,5 +269,5 @@ export function AnimatedImage(props: AnimatedImageProps) {
   if (!ANIMATED_IMAGE.test(animatedPath(src))) {
     throw new Error(`<AnimatedImage>: src ${JSON.stringify(src)} must be a .gif, .webp or .apng file`);
   }
-  return Video({ ...props, muted: true, loop: props.loop ?? true });
+  return <Video {...props} muted loop={props.loop ?? true} />;
 }

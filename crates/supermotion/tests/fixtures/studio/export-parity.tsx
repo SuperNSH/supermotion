@@ -50,8 +50,8 @@ function Layer_Plate__glass() {
         mixBlendMode: "multiply",
       }}
     >
-      <View style={{ position: "absolute", left: 0, top: 0, width: 120, height: 60, clipPath: `inset(0 ${(1 - enter()) * 100}% 0 0)` }}>
-          <View style={{ position: "absolute", left: 60 - irisLeave(), top: 30 - irisLeave(), borderRadius: irisLeave(), width: irisLeave() * 2, height: irisLeave() * 2, overflow: "hidden" }}>
+      <View style={{ position: "absolute", left: 0, top: 0, width: 120, height: 60, clipPath: enter() < 1 ? `inset(0 ${(1 - enter()) * 100}% 0 0)` : "none" }}>
+          <View style={{ position: "absolute", left: 60 - irisLeave(), top: 30 - irisLeave(), borderRadius: irisLeave(), width: irisLeave() * 2, height: irisLeave() * 2, overflow: leave() < 1 ? "hidden" : "visible" }}>
               <View
                 style={{
                   position: "absolute",
@@ -88,7 +88,7 @@ function Layer_Orb() {
         filter: "blur(1.5px)",
       }}
     >
-      <View style={{ position: "absolute", left: 40 - irisLeave(), top: 40 - irisLeave(), borderRadius: irisLeave(), width: irisLeave() * 2, height: irisLeave() * 2, overflow: "hidden" }}>
+      <View style={{ position: "absolute", left: 40 - irisLeave(), top: 40 - irisLeave(), borderRadius: irisLeave(), width: irisLeave() * 2, height: irisLeave() * 2, overflow: leave() < 1 ? "hidden" : "visible" }}>
           <View
             style={{
               position: "absolute",
@@ -179,7 +179,7 @@ function Layer_Arrow() {
         height: 16,
       }}
     >
-      <View style={{ position: "absolute", left: 0, top: 0, width: 110, height: 16, clipPath: `inset(0 ${(1 - enter()) * 100}% 0 0)` }}>
+      <View style={{ position: "absolute", left: 0, top: 0, width: 110, height: 16, clipPath: enter() < 1 ? `inset(0 ${(1 - enter()) * 100}% 0 0)` : "none" }}>
           <View
             style={{
               position: "absolute",

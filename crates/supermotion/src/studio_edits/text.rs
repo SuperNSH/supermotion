@@ -80,6 +80,7 @@ struct Shaped {
 struct BadgeBox {
     font_size: f32,
     letter_spacing: f32,
+    border: f32,
     minimum: (f32, f32),
     size: (f32, f32),
 }
@@ -111,15 +112,17 @@ impl TextCache {
     pub(super) fn badge_size(&mut self, slot: usize, layer: &Layer, engine: &SkiaTextEngine) -> (f32, f32) {
         let Some(text) = &layer.text else { return (layer.width, layer.height) };
         let minimum = (layer.width, layer.height);
+        let border = layer.border().map_or(0.0, |(_, width)| width);
         if let Some(badge) = self.badges.get(&slot)
             && badge.font_size == text.font_size
             && badge.letter_spacing == text.letter_spacing
+            && badge.border == border
             && badge.minimum == minimum
         {
             return badge.size;
         }
         let size = super::eval::badge_size(layer, engine);
-        let badge = BadgeBox { font_size: text.font_size, letter_spacing: text.letter_spacing, minimum, size };
+        let badge = BadgeBox { font_size: text.font_size, letter_spacing: text.letter_spacing, border, minimum, size };
         self.badges.insert(slot, badge);
         size
     }
