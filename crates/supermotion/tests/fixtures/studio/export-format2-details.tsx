@@ -7,7 +7,6 @@ const EASE = {
   easeOut: Easing.out(Easing.cubic),
   easeInOut: Easing.inOut(Easing.cubic),
   spring: (t: number) => 1 - Math.exp(-6 * t) * Math.cos(2.5 * Math.PI * t),
-  hold: (t: number) => (t < 1 ? 0 : 1),
 };
 
 function Layer_Card() {
@@ -109,7 +108,7 @@ function Layer_Back() {
 
 function Layer_Pill() {
   const frame = useCurrentFrame();
-  const widthAt = keyframes([{ at: 0, value: 150, easing: EASE.hold }, { at: 50, value: 170 }]);
+  const widthAt = keyframes([{ at: 0, value: 150 }, { at: 50, value: 170 }]);
   return (
     <View
       style={{

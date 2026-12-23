@@ -4,7 +4,7 @@ use std::{
 };
 
 use serde_json::Value;
-use supermotion::{FrameRange, FramesJob, Renderer, render_frames};
+use supermotion::{EditDocument, FrameRange, FramesJob, Renderer, render_frames, to_tsx};
 
 const NAMES: [&str; 5] = ["details", "groups", "layers", "media", "text"];
 const BACKGROUND: [u8; 3] = [24, 37, 64];
@@ -135,5 +135,28 @@ fn each_format_2_export_paints_a_frame_the_same_alone_as_in_a_run() {
         }
         let painted = run[25].as_chunks::<4>().0.iter().filter(|pixel| pixel[..3] != BACKGROUND).count();
         assert!(painted > 2_000, "{name}: only {painted} pixels differ from the background at frame 25");
+    }
+}
+
+#[test]
+fn an_exported_badge_of_animated_width_keeps_its_text_in_place_from_any_start_frame() {
+    let source = include_str!("fixtures/studio/format2-details.studio.json");
+    let engine = nsh_render::SkiaTextEngine::with_fonts(std::sync::Arc::new(nsh_render::FontRegistry::new(false)));
+    for align in ["center", "right"] {
+        let mut document: Value = serde_json::from_str(source).expect("the document");
+        let layers = document["compositions"]["main"]["layers"].as_array_mut().expect("the layers");
+        layers.retain(|layer| layer["id"] == "pill");
+        layers[0]["align"] = align.into();
+        let main = EditDocument::read_sidecar(&document.to_string(), |_| 30.0).expect("reads").remove("main");
+        let dir = project("groups");
+        let tsx = to_tsx(&main.expect("the composition"), 640, 360, &engine);
+        std::fs::write(dir.path().join("studio-overlay.tsx"), tsx).expect("the exported module");
+        let run = pictures(dir.path(), "run", 0, 47, 4);
+        for from in [16, 25] {
+            let late = pictures(dir.path(), &format!("from-{from}"), from, 47, 1);
+            let moved: Vec<u32> =
+                (from..48).filter(|frame| run[*frame as usize] != late[(frame - from) as usize]).collect();
+            assert!(moved.is_empty(), "{align}: started at frame {from}, frames {moved:?} differ from the run");
+        }
     }
 }

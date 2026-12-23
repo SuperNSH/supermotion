@@ -268,7 +268,7 @@
               {
                 "frame": 0,
                 "value": 150,
-                "easing": "hold"
+                "easing": "linear"
               },
               {
                 "frame": 50,
