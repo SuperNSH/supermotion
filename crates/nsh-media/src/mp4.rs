@@ -40,6 +40,54 @@ pub(crate) fn audio_edit(path: &Path, ordinal: usize) -> Option<AudioEdit> {
     audio_edit_in_moov(&moov, ordinal)
 }
 
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Starts {
+    pub(crate) file_s: f64,
+    audio_s: Vec<f64>,
+}
+
+impl Starts {
+    pub(crate) fn read(path: &Path) -> Self {
+        let moov = is_mp4(path).then(|| File::open(path).ok()).flatten().and_then(|mut file| read_moov(&mut file));
+        moov.map(|moov| Self::in_moov(&moov)).unwrap_or_default()
+    }
+
+    fn in_moov(moov: &[u8]) -> Self {
+        let top = boxes(moov);
+        let scale = body_of(&top, b"mvhd").and_then(timescale_of).unwrap_or(0);
+        let (mut first, mut audio_s) = (f64::INFINITY, Vec::new());
+        for (_, trak) in top.iter().filter(|(kind, _)| kind == b"trak") {
+            let trak = boxes(trak);
+            let handler = body_of(&trak, b"mdia").and_then(|mdia| body_of(&boxes(mdia), b"hdlr")?.get(8..12));
+            let start = body_of(&trak, b"edts").and_then(|edts| body_of(&boxes(edts), b"elst")).and_then(empty_edit);
+            let start = start.filter(|_| scale > 0).map_or(0.0, |units| units as f64 / f64::from(scale));
+            match handler {
+                Some(b"soun") => audio_s.push(start),
+                Some(b"vide") => {}
+                _ => continue,
+            }
+            first = first.min(start);
+        }
+        Self { file_s: if first.is_finite() { first } else { 0.0 }, audio_s }
+    }
+
+    pub(crate) fn audio_lead_s(&self, ordinal: usize) -> f64 {
+        self.audio_s.get(ordinal).map_or(0.0, |start| start - self.file_s)
+    }
+}
+
+fn empty_edit(elst: &[u8]) -> Option<u64> {
+    let (length, media_time) = match *elst.first()? {
+        1 => (be_u64(elst, 8)?, be_u64(elst, 16)? as i64),
+        _ => (u64::from(be_u32(elst, 8)?), i64::from(be_u32(elst, 12)? as i32)),
+    };
+    (be_u32(elst, 4)? > 0 && media_time == -1).then_some(length)
+}
+
+fn timescale_of(header: &[u8]) -> Option<u32> {
+    be_u32(header, if *header.first()? == 1 { 20 } else { 12 })
+}
+
 /// Finds the `moov` box at the top level and returns its body. Other top-level boxes are skipped by their sizes.
 fn read_moov(file: &mut File) -> Option<Vec<u8>> {
     let length = file.metadata().ok()?.len();
@@ -92,12 +140,7 @@ fn audio_trak_edit(trak: &[u8]) -> Option<AudioEdit> {
     if handler.get(8..12)? != b"soun" {
         return None;
     }
-    let mdhd = body_of(&mdia, b"mdhd")?;
-    // The media time scale: version 0 keeps it at byte 12, version 1 at byte 20.
-    let timescale = match mdhd.first()? {
-        1 => be_u32(mdhd, 20)?,
-        _ => be_u32(mdhd, 12)?,
-    };
+    let timescale = timescale_of(body_of(&mdia, b"mdhd")?)?;
     let media_time =
         body_of(&trak_boxes, b"edts").and_then(|edts| body_of(&boxes(edts), b"elst")).and_then(first_media_time);
     Some(AudioEdit { media_time, timescale })
@@ -194,6 +237,21 @@ mod tests {
         let moov = boxed(b"moov", &boxed(b"trak", &audio_trak(1024)));
         let edit = audio_edit_in_moov(&moov[8..], 0).unwrap();
         assert_eq!(edit, AudioEdit { media_time: Some(1024), timescale: 48_000 });
+    }
+
+    #[test]
+    fn a_late_track_leads_in_by_what_it_starts_after_the_file() {
+        let header = |start: usize| [vec![0u8; start], 1_000u32.to_be_bytes().to_vec()].concat();
+        let track = |kind: &[u8; 4], late: u32| {
+            let edits = [2, late, u32::MAX, 0x1_0000, 5_000, 0, 0x1_0000].map(u32::to_be_bytes).concat();
+            let handler = boxed(b"hdlr", &[&[0; 8], kind.as_slice()].concat());
+            let edits = boxed(b"edts", &boxed(b"elst", &[vec![0; 4], edits].concat()));
+            boxed(b"trak", &[boxed(b"mdia", &handler), edits].concat())
+        };
+        let moov = |tracks: &[Vec<u8>]| Starts::in_moov(&[boxed(b"mvhd", &header(12)), tracks.concat()].concat());
+        let starts = moov(&[track(b"vide", 200), track(b"tmcd", 0), track(b"soun", 700), track(b"soun", 200)]);
+        assert_eq!((starts.file_s, starts.audio_lead_s(0), starts.audio_lead_s(1)), (0.2, 0.7 - 0.2, 0.0));
+        assert_eq!(moov(&[]), Starts { file_s: 0.0, audio_s: Vec::new() });
     }
 
     #[test]

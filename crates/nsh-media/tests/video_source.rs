@@ -147,7 +147,6 @@ fn a_clip_with_an_audio_track_from_zero_and_a_late_video_start_seeks_exactly() {
     );
     let clip = dir.path().join("late_start.mov");
     assert!(source(&clip).info().has_audio);
-    assert!((source(&clip).info().start_time).abs() < 1e-9, "audio from zero keeps the file's start at zero");
     assert!((source(&clip).info().pts[0] - 0.5).abs() < 1e-6, "the video starts at 0.5 s");
     assert_same_as_forward(&clip);
 }
@@ -161,8 +160,41 @@ fn a_file_whose_timeline_starts_late_seeks_exactly() {
     variable_rate_clip(dir.path());
     ffmpeg(dir.path(), &["-itsoffset", "0.5", "-i", "vfr.mov", "-c", "copy", "shifted.mov"]);
     let clip = dir.path().join("shifted.mov");
-    let info = source(&clip).info().clone();
-    assert!((info.start_time - 0.5).abs() < 1e-6, "every stream starts at 0.5 s, so the file does too");
+    assert!(source(&clip).info().pts[0].abs() < 1e-6, "every stream starts at 0.5 s, so the file does too");
+    assert_same_as_forward(&clip);
+}
+
+#[test]
+fn a_matroska_clip_shows_a_new_picture_in_every_frame() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    for (rate, fps) in [("24", 24.0), ("30000/1001", 30000.0 / 1001.0), ("60", 60.0)] {
+        let input = format!("testsrc=s=64x48:r={rate}:d=2");
+        ffmpeg(dir.path(), &["-y", "-f", "lavfi", "-i", &input, "clip.mkv"]);
+        let source = source(&dir.path().join("clip.mkv"));
+        for k in 0..source.info().frames() {
+            assert_eq!(source.frame_index(k as f64 / fps), k, "at {rate} frames per second");
+        }
+    }
+}
+
+#[test]
+fn a_transport_stream_shows_its_first_frames_at_once_as_its_sound_plays() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    ffmpeg(
+        dir.path(),
+        &["-f", "lavfi", "-i", "testsrc=s=64x48:r=30:d=2", "-f", "lavfi", "-i", "sine=d=2", "-c:a", "aac", "clip.ts"],
+    );
+    let clip = dir.path().join("clip.ts");
+    let source = source(&clip);
+    let first = source.info().pts[0];
+    assert!((0.0..0.1).contains(&first), "the first frame is at {first} s");
+    assert_eq!(source.frame_index(first + 1.0), 30);
     assert_same_as_forward(&clip);
 }
 

@@ -39,6 +39,7 @@ use super::{audio::seconds, dictionary, native_error, number};
 use crate::{
     AudioShape, MediaError, MediaInfo, MediaShape, SourceInfo, VideoShape,
     decode::{ColourTags, stated_peak},
+    mp4::Starts,
     planes::{Chroma, PlaneFormat, Planes},
 };
 
@@ -144,7 +145,7 @@ impl FrameReader {
         let settings = dictionary(vec![(pixel_format_key(), number(NSNumber::numberWithUnsignedInt(pixel_format)))]);
         let (reader, output) = track_reader(&asset, &track, Some(&settings), path)?;
         if start > 0 {
-            let from = (info.pts[start - 1] + info.pts[start]) / 2.0;
+            let from = (info.pts[start - 1] + info.pts[start]) / 2.0 - info.start_time;
             // SAFETY: values only; the reader has not started.
             unsafe {
                 reader.setTimeRange(CMTimeRange::new(CMTime::with_seconds(from, 1_000_000), kCMTimePositiveInfinity))
@@ -157,7 +158,7 @@ impl FrameReader {
         Ok(Self {
             reader,
             output,
-            times: info.pts.clone(),
+            times: info.pts.iter().map(|time| time - info.start_time).collect(),
             next: start,
             pixel_format,
             planes: format.planes,
@@ -667,9 +668,10 @@ pub(crate) fn probe(path: &Path) -> Result<SourceInfo, MediaError> {
     let samples = clip.times(path)?;
     let keys = samples.iter().enumerate().filter(|(_, sample)| sample.key).map(|(index, _)| index).collect();
     let last_duration = samples.last().and_then(|sample| sample.duration);
-    let times = samples.iter().map(|sample| sample.time).collect();
+    let start = Starts::read(path).file_s;
+    let times = samples.iter().map(|sample| sample.time - start).collect();
     let has_audio = !tracks(&clip.asset, constant!(AVMediaTypeAudio)).is_empty();
-    Ok(SourceInfo::new(video, (times, keys, last_duration), 0.0, has_audio, true))
+    Ok(SourceInfo::new(video, (times, keys, last_duration), -start, has_audio, true))
 }
 
 pub(crate) fn shape(path: &Path) -> Result<MediaShape, MediaError> {
@@ -680,7 +682,7 @@ pub(crate) fn shape(path: &Path) -> Result<MediaShape, MediaError> {
         return Err(unreadable(path));
     }
     // SAFETY: a read of the asset's duration.
-    let length = microseconds(unsafe { asset.duration() });
+    let length = microseconds(unsafe { asset.duration() }) - Starts::read(path).file_s;
     let audio = audio.map(|track| {
         let (rate, channels) = super::pcm::shape(&track).unwrap_or_default();
         AudioShape { stream: stream_of(&track), channels, sample_rate: rate as u32 }
@@ -738,6 +740,7 @@ fn video_shape(track: &AVAssetTrack, format: &Format, path: &Path) -> Result<Vid
             width: width as usize,
             height: height as usize,
         }),
+        in_milliseconds: false,
     })
 }
 
@@ -747,7 +750,7 @@ pub(crate) fn describe(path: &Path) -> Result<MediaInfo, MediaError> {
     let video = video_track(&asset)?;
     let audio = !tracks(&asset, constant!(AVMediaTypeAudio)).is_empty();
     // SAFETY: a read of the asset's duration.
-    let duration = seconds(unsafe { asset.duration() });
+    let duration = seconds(unsafe { asset.duration() }) - Starts::read(path).file_s;
     if video.is_none() && !audio {
         return Err(unreadable(path));
     }

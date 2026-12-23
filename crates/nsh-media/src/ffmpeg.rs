@@ -1663,7 +1663,8 @@ fn audio_graph(
         if let Some(end) = input.trim_end_s {
             chain.push_str(&format!(":end={}", seconds(end)));
         }
-        chain.push_str(",asetpts=PTS-STARTPTS");
+        // why: a sound stream can start after the picture, and amix ignores the time of a first sample.
+        chain.push_str(&format!(",asetpts=PTS-{}/TB,aresample=async=1:first_pts=0", seconds(input.trim_start_s)));
         if input.changes_speed() {
             chain.push_str(&speed_filters(input));
         }
@@ -2839,7 +2840,7 @@ mod tests {
         let graph = value_of(&args, "-filter_complex");
         assert_eq!(
             graph,
-            "[1:a]atrim=start=0.000000,asetpts=PTS-STARTPTS,aformat=sample_rates=48000:channel_layouts=stereo,\
+            "[1:a]atrim=start=0.000000,asetpts=PTS-0.000000/TB,aresample=async=1:first_pts=0,aformat=sample_rates=48000:channel_layouts=stereo,\
              asetnsamples=n=256:p=0,volume='(gte(t,0.000000)*lt(t,1.000000)*(0.000000+(1.000000)*(t-0.000000)/(1.000000))\
              +gte(t,1.000000)*1.000000)':eval=frame,afade=t=out:st=0.995000:d=0.005000,adelay=0S:all=1[a0];\
              [a0]amix=inputs=1:normalize=0:dropout_transition=0,alimiter=limit=0.891251:attack=5:release=80:level=disabled:latency=1[aout]"
@@ -2858,7 +2859,7 @@ mod tests {
         let args = args(&config);
         assert_eq!(
             value_of(&args, "-filter_complex"),
-            "[1:a]atrim=start=0.250000:end=0.500000,asetpts=PTS-STARTPTS,aformat=sample_rates=48000,\
+            "[1:a]atrim=start=0.250000:end=0.500000,asetpts=PTS-0.250000/TB,aresample=async=1:first_pts=0,aformat=sample_rates=48000,\
              aloop=loop=-1:size=2147483647,asetpts=N/SR/TB,atrim=end=2.000000,aformat=sample_rates=48000:channel_layouts=stereo,\
              volume=1.000000,afade=t=out:st=0.995000:d=0.005000,adelay=0S:all=1[a0];\
              [a0]amix=inputs=1:normalize=0:dropout_transition=0,alimiter=limit=0.891251:attack=5:release=80:level=disabled:latency=1[aout]"
@@ -2874,7 +2875,7 @@ mod tests {
         let graph = audio_graph(&[clip], &[], f64::INFINITY, 1, None);
         assert_eq!(
             graph,
-            "[1:a]atrim=start=0.250000,asetpts=PTS-STARTPTS,aformat=sample_rates=48000,\
+            "[1:a]atrim=start=0.250000,asetpts=PTS-0.250000/TB,aresample=async=1:first_pts=0,aformat=sample_rates=48000,\
              aloop=loop=-1:size=2147483647,asetpts=N/SR/TB,atrim=start=0.100000,asetpts=PTS-STARTPTS,\
              aformat=sample_rates=48000:channel_layouts=stereo,volume=1.000000,afade=t=in:d=0.005000,adelay=0S:all=1[a0];\
              [a0]amix=inputs=1:normalize=0:dropout_transition=0,alimiter=limit=0.891251:attack=5:release=80:level=disabled:latency=1[aout]"
@@ -2891,7 +2892,7 @@ mod tests {
         let graph = audio_graph(&[clip], &[], f64::INFINITY, 1, None);
         assert_eq!(
             graph,
-            "[1:a]atrim=start=0.000000,asetpts=PTS-STARTPTS,aformat=sample_rates=48000,\
+            "[1:a]atrim=start=0.000000,asetpts=PTS-0.000000/TB,aresample=async=1:first_pts=0,aformat=sample_rates=48000,\
              aloop=loop=-1:size=2147483647,asetpts=N/SR/TB,atrim=start=0.500000:end=1.500000,asetpts=PTS-STARTPTS,\
              aformat=sample_rates=48000:channel_layouts=stereo,asetnsamples=n=256:p=0,\
              volume='(gte(t,0.000000)*lt(t,1.000000)*(1.000000+(-1.000000)*(t-0.000000)/(1.000000))\

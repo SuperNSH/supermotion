@@ -26,6 +26,7 @@ use crate::{apple::pcm::PcmReader, mix::MIX_RATE};
 
 const AAC_PRIMING_FRAMES: u64 = 1024;
 const MAX_SILENCE_FRAMES: u64 = 1 << 16;
+const MAX_LEAD_S: f64 = 3600.0;
 
 pub(crate) enum Packet {
     Samples(Range<usize>),
@@ -41,6 +42,9 @@ pub(crate) struct PacketDecoder {
     stream: usize,
     buffer: Option<SampleBuffer<f32>>,
     skip: u64,
+    lead_s: f64,
+    lead: u64,
+    held: Option<Range<usize>>,
     seconds: Option<f64>,
     time_base: Option<TimeBase>,
     pub(crate) format: Option<(u32, Channels)>,
@@ -75,6 +79,8 @@ impl PacketDecoder {
         let decoder = get_codecs().make(&params, &DecoderOptions::default()).map_err(|error| {
             audio_failure(path, &format!("no decoder for this codec ({error}); use --encoder ffmpeg"))
         })?;
+        let lead_s = mp4::Starts::read(path).audio_lead_s(stream).min(MAX_LEAD_S);
+        let stated = params.n_frames.zip(params.sample_rate).map(|(frames, rate)| frames as f64 / f64::from(rate));
         Ok(Self {
             path: path.to_path_buf(),
             reader,
@@ -83,7 +89,10 @@ impl PacketDecoder {
             stream,
             buffer: None,
             skip: 0,
-            seconds: params.n_frames.zip(params.sample_rate).map(|(frames, rate)| frames as f64 / f64::from(rate)),
+            lead_s,
+            lead: 0,
+            held: None,
+            seconds: stated.map(|seconds| seconds + lead_s),
             time_base: params.time_base,
             format: None,
             aac: params.codec == CODEC_TYPE_AAC,
@@ -104,6 +113,14 @@ impl PacketDecoder {
 
     pub(crate) fn next(&mut self) -> Result<Packet, MediaError> {
         loop {
+            if self.lead > 0 {
+                let piece = self.lead.min(MAX_SILENCE_FRAMES);
+                self.lead -= piece;
+                return Ok(Packet::Silence(piece));
+            }
+            if let Some(range) = self.held.take() {
+                return Ok(Packet::Samples(range));
+            }
             let packet = match self.reader.next_packet() {
                 Ok(packet) => packet,
                 Err(SymphoniaError::IoError(error)) if error.kind() == ErrorKind::UnexpectedEof => {
@@ -120,6 +137,7 @@ impl PacketDecoder {
                     match self.format {
                         None => {
                             self.skip = lead_in_frames(&self.path, self.aac, spec.0, self.stream);
+                            self.lead = (self.lead_s * f64::from(spec.0)).round() as u64;
                             self.format = Some(spec);
                         }
                         Some(known) if known != spec => {
@@ -134,7 +152,12 @@ impl PacketDecoder {
                     let channels = spec.1.count();
                     let skipped = self.skip.min((samples / channels.max(1)) as u64);
                     self.skip -= skipped;
-                    return Ok(Packet::Samples(skipped as usize * channels..samples));
+                    let heard = skipped as usize * channels..samples;
+                    if self.lead == 0 {
+                        return Ok(Packet::Samples(heard));
+                    }
+                    self.held = Some(heard);
+                    continue;
                 }
                 Err(SymphoniaError::DecodeError(_)) => {}
                 Err(SymphoniaError::ResetRequired) => self.decoder.reset(),
@@ -160,7 +183,7 @@ impl PacketDecoder {
                 Err(error) => return Err(audio_error(&self.path, error)),
             }
         }
-        Ok(Some(units as f64 * f64::from(base.numer) / f64::from(base.denom)))
+        Ok(Some(units as f64 * f64::from(base.numer) / f64::from(base.denom) + self.lead_s))
     }
 }
 

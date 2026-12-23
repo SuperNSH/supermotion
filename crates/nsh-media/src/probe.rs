@@ -160,7 +160,7 @@ pub(crate) fn audio_stream(path: &std::path::Path, stream: usize) -> StreamShape
     let output = Command::new(ffprobe_binary())
         .args(["-v", "error", "-select_streams"])
         .arg(format!("a:{stream}"))
-        .args(["-show_entries", "stream=channels,duration:format=duration", "-of", "json"])
+        .args(["-show_entries", "stream=channels,duration,start_time:format=duration,start_time", "-of", "json"])
         .arg(path)
         .output();
     match output {
@@ -173,10 +173,11 @@ fn parse_stream_shape(json: &[u8]) -> StreamShape {
     let Ok(value) = serde_json::from_slice::<serde_json::Value>(json) else {
         return StreamShape::default();
     };
-    let stream = &value["streams"][0];
+    let (stream, file) = (&value["streams"][0], &value["format"]);
+    let late = number_f64(stream, "start_time").zip(number_f64(file, "start_time")).map_or(0.0, |(own, all)| own - all);
     StreamShape {
         channels: number(stream, "channels").map(|channels| channels as u32),
-        seconds: number_f64(stream, "duration").or_else(|| number_f64(&value["format"], "duration")),
+        seconds: number_f64(stream, "duration").map(|length| length + late).or_else(|| number_f64(file, "duration")),
     }
 }
 

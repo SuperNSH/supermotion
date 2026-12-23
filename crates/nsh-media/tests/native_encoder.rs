@@ -345,6 +345,64 @@ fn codecs_the_platform_cannot_take_are_refused_before_a_file_is_made() {
 }
 
 #[test]
+fn a_sound_that_starts_after_its_picture_keeps_its_delay() {
+    if !can_run("a_sound_that_starts_after_its_picture_keeps_its_delay", Codec::H264) {
+        return;
+    }
+    watchdog(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let tone = dir.path().join("tone.wav");
+        sine_wav(&tone, 440, 2);
+        for (name, picture_late, sound_late, codec) in [
+            ("sound", "0", "0.5", "aac"),
+            ("both", "0.5", "1", "aac"),
+            ("flac", "0", "0.5", "flac"),
+            ("all", "0.5", "0.5", "aac"),
+        ] {
+            let clip = dir.path().join(format!("{name}.mp4"));
+            let status = std::process::Command::new(nsh_media::ffmpeg_binary())
+                .args([
+                    "-v",
+                    "error",
+                    "-y",
+                    "-itsoffset",
+                    picture_late,
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc=s=64x48:r=30:d=3",
+                ])
+                .args(["-itsoffset", sound_late, "-i"])
+                .arg(&tone)
+                .args(["-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", codec])
+                .arg(&clip)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            let due = if name == "all" { 0.0 } else { 0.5 };
+            for trim in [0.0, 0.2, 0.7] {
+                let mut sound = AudioInput::new(&clip);
+                sound.trim_start_s = trim;
+                let (native, ffmpeg) =
+                    (dir.path().join(format!("{name}{trim}.mp4")), dir.path().join(format!("{name}{trim}.wav")));
+                let config = av_config(&native, 60, vec![sound.clone()]);
+                encode(config, (0..60).map(|index| gradient(FrameSize::new(320, 180), index))).unwrap();
+                nsh_media::encode_audio(&ffmpeg, &[sound], 2.0, None, None, || false).unwrap();
+                for output in [&native, &ffmpeg] {
+                    let samples = &nsh_media::decode_mono(output, 48_000).unwrap().samples;
+                    let heard = samples.iter().position(|sample| sample.abs() > 0.02).unwrap() as f64 / 48_000.0;
+                    let due = f64::max(due - trim, 0.0);
+                    assert!((heard - due).abs() < 0.03, "{name} from {trim}: {} starts at {heard}", output.display());
+                }
+            }
+            let own = &nsh_media::decode_mono(&clip, 48_000).unwrap().samples;
+            let heard = own.iter().position(|sample| sample.abs() > 0.02).unwrap() as f64 / 48_000.0;
+            assert!((heard - due).abs() < 0.03, "{name}: the waveform starts at {heard}");
+        }
+    });
+}
+
+#[test]
 fn every_sound_feature_is_mixed_as_ffmpeg_mixes_it() {
     if !can_run("every_sound_feature_is_mixed_as_ffmpeg_mixes_it", Codec::H264) {
         return;

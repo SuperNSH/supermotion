@@ -18,7 +18,7 @@ use super::{
     audio::{FRAME_BYTES, frames, pcm_settings, seconds},
     native_error,
 };
-use crate::MediaError;
+use crate::{MediaError, mp4::Starts};
 
 // why: AVFoundation decodes what symphonia cannot, such as HE-AAC, and hands it over at the mix rate.
 pub(crate) struct PcmReader {
@@ -32,6 +32,7 @@ pub(crate) struct PcmReader {
     pub(crate) mono: bool,
     pub(crate) rate: f64,
     pub(crate) seconds: Option<f64>,
+    start_s: f64,
 }
 
 impl PcmReader {
@@ -51,7 +52,8 @@ impl PcmReader {
             message: format!("AVFoundation gives no audio format for {}", path.display()),
         })?;
         // SAFETY: a read of the asset's duration.
-        let length = seconds(unsafe { asset.duration() });
+        let start_s = Starts::read(path).file_s;
+        let length = seconds(unsafe { asset.duration() }) - start_s;
         // SAFETY: the asset is live; the reader is owned by the returned value.
         let reader = unsafe { AVAssetReader::assetReaderWithAsset_error(&asset) }
             .map_err(|error| native_error(&format!("reading {}", path.display()), &error))?;
@@ -81,6 +83,7 @@ impl PcmReader {
             mono: channels == 1,
             rate,
             seconds: (length.is_finite() && length > 0.0).then_some(length),
+            start_s,
         })
     }
 
@@ -134,7 +137,7 @@ impl PcmReader {
             return Err(MediaError::Native { message: format!("reading {} failed ({status})", self.path.display()) });
         }
         let end = self.at as i64 + self.window.len() as i64;
-        let first = Some(seconds(first)).filter(|at| at.is_finite()).map_or(end, frames);
+        let first = Some(seconds(first) - self.start_s).filter(|at| at.is_finite()).map_or(end, frames);
         for _ in end..first {
             self.window.push_back([0.0; 2]);
         }

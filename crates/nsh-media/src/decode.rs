@@ -63,6 +63,7 @@ pub struct SourceInfo {
     pub stretched_width: Option<u32>,
     pub pix_fmt: String,
     pub(crate) planes: Option<Planes>,
+    pub(crate) in_milliseconds: bool,
     pub(crate) native: bool,
 }
 
@@ -89,6 +90,7 @@ impl SourceInfo {
             stretched_width: video.stretched_width,
             pix_fmt: video.pix_fmt,
             planes: video.planes,
+            in_milliseconds: video.in_milliseconds,
             native,
         }
     }
@@ -111,7 +113,8 @@ impl SourceInfo {
     }
 
     pub fn frame_index(&self, seconds: f64) -> usize {
-        let at = seconds + 1e-6;
+        // why: Matroska and WebM round every time to a millisecond, so a frame can be stamped after it is due.
+        let at = seconds + if self.in_milliseconds { 0.0005 } else { 0.0 } + 1e-6;
         self.pts.partition_point(|pts| *pts <= at).saturating_sub(1)
     }
 
@@ -142,6 +145,7 @@ pub struct VideoShape {
     pub untagged_hd: bool,
     pub stretched_width: Option<u32>,
     pub(crate) planes: Option<Planes>,
+    pub(crate) in_milliseconds: bool,
 }
 
 impl VideoShape {
@@ -297,6 +301,7 @@ fn video_shape(path: &Path, video: &Value) -> Result<VideoShape, MediaError> {
         stretched_width,
         pix_fmt,
         planes,
+        in_milliseconds: video["time_base"].as_str() == Some("1/1000"),
     })
 }
 
@@ -390,8 +395,14 @@ pub fn probe_source(path: &Path, killer: &DecoderKill) -> Result<SourceInfo, Med
     let shape = probe_shape_in(path, killer, generation)?;
     let video = shape.video.ok_or_else(|| MediaError::NoVideoStream { path: path.display().to_string() })?;
     let step = video.fps.map_or(0.0, |fps| 1.0 / fps);
-    let frames = frame_times(path, video.stream, step, killer, generation)?;
-    Ok(SourceInfo::new(video, frames, shape.start_time, shape.audio.is_some(), false))
+    let (mut pts, keys, last_duration) = frame_times(path, video.stream, step, killer, generation)?;
+    // why: ffmpeg takes the file's start time off its sound, and an MPEG-TS file starts at 1.4 s.
+    let late = shape.start_time.max(0.0);
+    for time in &mut pts {
+        *time -= late;
+    }
+    let frames = (pts, keys, last_duration);
+    Ok(SourceInfo::new(video, frames, shape.start_time - late, shape.audio.is_some(), false))
 }
 
 pub(crate) type FrameTimes = (Vec<f64>, Vec<usize>, Option<f64>);
@@ -731,7 +742,7 @@ impl VideoSource {
             return None;
         }
         let pts = &self.info.pts;
-        // why: ffmpeg's -ss counts from the file's start time, not from zero.
+        // why: ffmpeg's -ss counts from the file's start time, which is below zero when the sound has priming.
         let seconds = (pts[k - 1] + pts[k]) / 2.0 - self.info.start_time;
         (seconds > 0.0).then_some(seconds)
     }
@@ -1439,7 +1450,7 @@ mod tests {
         assert!((rows[2] - 0.066666).abs() < 1e-9, "{rows:?}");
     }
 
-    fn source(pts: Vec<f64>, keys: Vec<usize>, start_time: f64) -> VideoSource {
+    fn source(pts: Vec<f64>, keys: Vec<usize>) -> VideoSource {
         VideoSource {
             path: PathBuf::from("clip.mov"),
             developer: None,
@@ -1450,14 +1461,15 @@ mod tests {
                 stream: 0,
                 pts,
                 keys,
-                start_time,
                 last_duration: None,
+                start_time: 0.0,
                 has_audio: false,
                 vp9_alpha: false,
                 untagged_hd: false,
                 stretched_width: None,
                 pix_fmt: "rgb24".into(),
                 planes: None,
+                in_milliseconds: false,
                 native: false,
             }),
         }
@@ -1465,7 +1477,7 @@ mod tests {
 
     #[test]
     fn the_frame_shown_at_a_time_is_the_last_one_that_has_started() {
-        let clip = source(vec![0.0, 0.5, 0.6, 1.0], vec![0], 0.0);
+        let clip = source(vec![0.0, 0.5, 0.6, 1.0], vec![0]);
         let info = clip.info();
         assert_eq!(info.frame_index(-3.0), 0, "a time before the first frame shows the first");
         assert_eq!(info.frame_index(0.4), 0);
@@ -1475,17 +1487,29 @@ mod tests {
     }
 
     #[test]
-    fn a_seek_is_the_midpoint_before_the_frame_on_the_file_timeline() {
-        let clip = source(vec![0.5, 0.6, 0.7, 0.9], vec![0], 0.5);
+    fn a_frame_stamped_a_rounding_late_is_shown_when_it_is_due() {
+        let stamps = (0..90).map(|k| (f64::from(k) / 30.0 * 1000.0).round() / 1000.0).collect();
+        let info = SourceInfo { in_milliseconds: true, ..source(stamps, vec![0]).info().clone() };
+        for k in 0..90 {
+            assert_eq!(info.frame_index(k as f64 / 30.0), k);
+        }
+    }
+
+    #[test]
+    fn a_seek_is_the_midpoint_before_the_frame() {
+        let clip = source(vec![0.0, 0.1, 0.2, 0.4], vec![0]);
         assert_eq!(clip.seek_for(0), None, "frame 0 needs no seek");
         assert!((clip.seek_for(2).unwrap() - 0.15).abs() < 1e-9);
-        let early = source(vec![0.0, 0.1], vec![0], 0.5);
+        let early = source(vec![-0.5, -0.4], vec![0]);
         assert_eq!(early.seek_for(1), None, "a midpoint before the start reads from the start");
+        let info = SourceInfo { start_time: -0.007, ..clip.info().clone() };
+        let primed = VideoSource { info: Arc::new(info), ..clip };
+        assert!((primed.seek_for(2).unwrap() - 0.157).abs() < 1e-9);
     }
 
     #[test]
     fn a_decoder_starts_at_the_keyframe_before_the_last_one() {
-        let info = source((0..30).map(f64::from).collect(), vec![0, 12, 24], 0.0).info().clone();
+        let info = source((0..30).map(f64::from).collect(), vec![0, 12, 24]).info().clone();
         assert_eq!(info.decode_start(10), 0, "the keyframe before the last at or before 10 is none: the start");
         assert_eq!(info.decode_start(22), 0);
         assert_eq!(info.decode_start(23), 0);
@@ -1496,29 +1520,28 @@ mod tests {
 
     #[test]
     fn a_file_where_every_frame_is_a_keyframe_or_has_none_seeks_to_the_frame() {
-        let all = source(vec![0.0, 1.0, 2.0], vec![0, 1, 2], 0.0).info().clone();
+        let all = source(vec![0.0, 1.0, 2.0], vec![0, 1, 2]).info().clone();
         assert_eq!(all.decode_start(2), 2);
-        let none = source(vec![0.0, 1.0, 2.0], vec![], 0.0).info().clone();
+        let none = source(vec![0.0, 1.0, 2.0], vec![]).info().clone();
         assert_eq!(none.decode_start(2), 2);
     }
 
     #[test]
     fn a_source_without_a_last_packet_duration_ends_one_gap_after_its_last_frame() {
-        let info = source(vec![0.0, 0.1, 0.3], vec![0], 0.0).info().clone();
+        let info = source(vec![0.0, 0.1, 0.3], vec![0]).info().clone();
         assert!((info.duration().unwrap() - 0.5).abs() < 1e-9);
-        assert_eq!(source(vec![], vec![], 0.0).info().duration(), None);
+        assert_eq!(source(vec![], vec![]).info().duration(), None);
     }
 
     #[test]
     fn the_last_packet_duration_is_the_hold_on_the_last_frame_whatever_the_gap_before_it() {
-        let info =
-            SourceInfo { last_duration: Some(0.6), ..source(vec![0.0, 0.12, 0.24], vec![0], 0.0).info().clone() };
+        let info = SourceInfo { last_duration: Some(0.6), ..source(vec![0.0, 0.12, 0.24], vec![0]).info().clone() };
         assert!((info.duration().unwrap() - 0.84).abs() < 1e-9, "{:?}", info.duration());
     }
 
     #[test]
     fn a_one_frame_source_lasts_its_packet_duration_and_no_more() {
-        let still = source(vec![0.0], vec![0], 0.0).info().clone();
+        let still = source(vec![0.0], vec![0]).info().clone();
         assert_eq!(still.duration(), None, "a single frame with no packet duration has no span");
         let untimed = SourceInfo { last_duration: Some(0.0), ..still.clone() };
         assert_eq!(untimed.duration(), None, "a frame with a zero delay has no span either");
@@ -1528,7 +1551,7 @@ mod tests {
 
     #[test]
     fn untagged_hd_adds_the_bt709_matrix_and_sar_stretches_the_width() {
-        let mut clip = source(vec![0.0], vec![0], 0.0);
+        let mut clip = source(vec![0.0], vec![0]);
         assert_eq!(clip.filter(), None);
         let info = Arc::make_mut(&mut clip.info);
         info.untagged_hd = true;

@@ -75,7 +75,7 @@ fn run_ffmpeg(path: &Path, sample_rate: u32, max_seconds: u32) -> Result<Pcm, Me
     let mut child = Command::new(&binary)
         .args(["-nostdin", "-v", "error", "-i"])
         .arg(path)
-        .args(["-map", "0:a:0", "-vn", "-sn", "-dn", "-ac", "1", "-ar"])
+        .args(["-map", "0:a:0", "-vn", "-sn", "-dn", "-af", "aresample=async=1:first_pts=0", "-ac", "1", "-ar"])
         .arg(sample_rate.to_string())
         .args(["-f", "f32le", "-c:a", "pcm_f32le", "pipe:1"])
         .stdin(Stdio::null())
