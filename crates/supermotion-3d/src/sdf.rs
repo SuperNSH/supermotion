@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::f32::consts::{PI, TAU};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -1898,10 +1899,154 @@ pub fn sdf_to_mesh(node: &SdfNode, options: SdfOptions) -> Result<Mesh> {
         }
     }
 
+    refine_color_seams(&compiled, grad_eps, cell, &mut positions, &mut normals, &mut colors, &mut indices);
+
     let uvs = vec![Vec2::ZERO; positions.len()];
     let mesh = Mesh { positions, normals, uvs, uvs1: Vec::new(), colors, indices };
     mesh.check()?;
     Ok(mesh)
+}
+
+fn refine_color_seams(
+    compiled: &CompiledNode,
+    grad_eps: f32,
+    cell: f32,
+    positions: &mut Vec<Vec3>,
+    normals: &mut Vec<Vec3>,
+    colors: &mut Vec<Vec4>,
+    indices: &mut Vec<u32>,
+) {
+    const SEAM_THRESHOLD: f32 = 0.08;
+    const MAX_PASSES: usize = 2;
+    let min_edge = cell * 0.18;
+    let min_edge_sq = min_edge * min_edge;
+    let fine_eps = (grad_eps * 0.5).max(1e-4);
+
+    for _ in 0..MAX_PASSES {
+        let mut split_edges: BTreeMap<(u32, u32), (u32, bool)> = BTreeMap::new();
+        for &[a, b, c] in indices.as_chunks::<3>().0 {
+            let pairs = [(a, b), (b, c), (c, a)];
+            let mut has_seam = false;
+            for &(u, v) in &pairs {
+                let diff = (colors[u as usize].truncate() - colors[v as usize].truncate()).abs().max_element();
+                if diff > SEAM_THRESHOLD && positions[u as usize].distance_squared(positions[v as usize]) > min_edge_sq
+                {
+                    has_seam = true;
+                    break;
+                }
+            }
+            if !has_seam {
+                continue;
+            }
+            for &(u, v) in &pairs {
+                if positions[u as usize].distance_squared(positions[v as usize]) <= min_edge_sq {
+                    continue;
+                }
+                let key = if u < v { (u, v) } else { (v, u) };
+                let edge_seam = (colors[u as usize].truncate() - colors[v as usize].truncate()).abs().max_element()
+                    > SEAM_THRESHOLD;
+                split_edges.entry(key).and_modify(|e| e.1 |= edge_seam).or_insert((u32::MAX, edge_seam));
+            }
+        }
+        if split_edges.is_empty() {
+            break;
+        }
+
+        for (&(u, v), (mid_idx, edge_seam)) in &mut split_edges {
+            let pu = positions[u as usize];
+            let pv = positions[v as usize];
+            let mut m = if *edge_seam {
+                let cu = colors[u as usize].truncate();
+                let cv = colors[v as usize].truncate();
+                let mut lo = 0.0f32;
+                let mut hi = 1.0f32;
+                for _ in 0..5 {
+                    let t = 0.5 * (lo + hi);
+                    let srgb = compiled.eval_color(pu.lerp(pv, t)).1.clamp(Vec3::ZERO, Vec3::ONE);
+                    let cm = srgb_color(srgb.x, srgb.y, srgb.z);
+                    if cm.distance_squared(cu) <= cm.distance_squared(cv) {
+                        lo = t;
+                    } else {
+                        hi = t;
+                    }
+                }
+                pu.lerp(pv, (0.5 * (lo + hi)).clamp(0.15, 0.85))
+            } else {
+                (pu + pv) * 0.5
+            };
+            let proj_clamp = pu.distance(pv) * 0.35;
+            for _ in 0..2 {
+                let dv = compiled.eval_d(m);
+                let g = compiled.gradient(m, fine_eps);
+                let g2 = g.length_squared();
+                if g2 > 1e-10 {
+                    m -= g * (dv / g2).clamp(-proj_clamp, proj_clamp);
+                }
+            }
+            let n = compiled
+                .gradient(m, fine_eps)
+                .normalize_or((normals[u as usize] + normals[v as usize]).normalize_or(Vec3::Y));
+            let srgb = compiled.eval_color(m).1.clamp(Vec3::ZERO, Vec3::ONE);
+            let lin = srgb_color(srgb.x, srgb.y, srgb.z);
+            let idx = positions.len() as u32;
+            positions.push(m);
+            normals.push(n);
+            colors.push(lin.extend(1.0));
+            *mid_idx = idx;
+        }
+
+        let lookup = |u: u32, v: u32| -> Option<u32> {
+            let key = if u < v { (u, v) } else { (v, u) };
+            split_edges.get(&key).map(|&(idx, _)| idx)
+        };
+
+        let mut next_indices: Vec<u32> = Vec::with_capacity(indices.len() + split_edges.len() * 6);
+        for &[a, b, c] in indices.as_chunks::<3>().0 {
+            let mab = lookup(a, b);
+            let mbc = lookup(b, c);
+            let mca = lookup(c, a);
+            match (mab, mbc, mca) {
+                (None, None, None) => next_indices.extend([a, b, c]),
+                (Some(m), None, None) => next_indices.extend([a, m, c, m, b, c]),
+                (None, Some(m), None) => next_indices.extend([a, b, m, a, m, c]),
+                (None, None, Some(m)) => next_indices.extend([a, b, m, m, b, c]),
+                (Some(m1), Some(m2), None) => {
+                    next_indices.extend([m1, b, m2]);
+                    if positions[a as usize].distance_squared(positions[m2 as usize])
+                        <= positions[c as usize].distance_squared(positions[m1 as usize])
+                    {
+                        next_indices.extend([a, m1, m2, a, m2, c]);
+                    } else {
+                        next_indices.extend([a, m1, c, m1, m2, c]);
+                    }
+                }
+                (None, Some(m2), Some(m3)) => {
+                    next_indices.extend([m2, c, m3]);
+                    if positions[b as usize].distance_squared(positions[m3 as usize])
+                        <= positions[a as usize].distance_squared(positions[m2 as usize])
+                    {
+                        next_indices.extend([b, m2, m3, b, m3, a]);
+                    } else {
+                        next_indices.extend([b, m2, a, m2, m3, a]);
+                    }
+                }
+                (Some(m1), None, Some(m3)) => {
+                    next_indices.extend([m3, a, m1]);
+                    if positions[c as usize].distance_squared(positions[m1 as usize])
+                        <= positions[b as usize].distance_squared(positions[m3 as usize])
+                    {
+                        next_indices.extend([c, m3, m1, c, m1, b]);
+                    } else {
+                        next_indices.extend([c, m3, b, m3, m1, b]);
+                    }
+                }
+                (Some(m1), Some(m2), Some(m3)) => {
+                    next_indices.extend([a, m1, m3, m1, b, m2, m3, m2, c, m1, m2, m3]);
+                }
+            }
+        }
+        *indices = next_indices;
+    }
 }
 
 #[cfg(test)]
@@ -1989,5 +2134,34 @@ mod tests {
         assert!(sdf_to_mesh(&bad, SdfOptions::default()).is_err());
         let bad_res = SdfNode::Sphere { radius: 1.0, color: None };
         assert!(sdf_to_mesh(&bad_res, SdfOptions { resolution: 4, bounds: None }).is_err());
+    }
+
+    #[test]
+    fn diagonal_color_seam_refinement_snaps_vertices_and_keeps_watertight_winding() {
+        let a = SdfNode::Transform {
+            translate: Vec3::new(-0.32, 0.32, 0.0),
+            rotate: Vec3::ZERO,
+            scale: Vec3::ONE,
+            child: Box::new(SdfNode::Sphere { radius: 0.72, color: Some(SdfColor::Solid(Vec3::new(0.0, 0.85, 0.2))) }),
+            color: None,
+        };
+        let b = SdfNode::Transform {
+            translate: Vec3::new(0.32, -0.32, 0.0),
+            rotate: Vec3::ZERO,
+            scale: Vec3::ONE,
+            child: Box::new(SdfNode::Sphere { radius: 0.72, color: Some(SdfColor::Solid(Vec3::new(1.0, 0.82, 0.0))) }),
+            color: None,
+        };
+        let node = SdfNode::Union { children: vec![a, b], smooth: 0.06, color_blend: 0.003, color: None };
+        let mesh = sdf_to_mesh(&node, SdfOptions { resolution: 24, bounds: None }).expect("diagonal seam mesh");
+        let seam_verts = mesh.positions.iter().filter(|p| (p.x - p.y).abs() < 0.015).count();
+        assert!(seam_verts >= 16, "expected refined vertices snapped along x == y seam, got {seam_verts}");
+        for tri in mesh.indices.as_chunks::<3>().0 {
+            let [p0, p1, p2] = tri.map(|i| mesh.positions[i as usize]);
+            let geo_n = (p1 - p0).cross(p2 - p0);
+            let avg_n =
+                (mesh.normals[tri[0] as usize] + mesh.normals[tri[1] as usize] + mesh.normals[tri[2] as usize]) / 3.0;
+            assert!(geo_n.dot(avg_n) >= -1e-4, "refined triangle winding inverted");
+        }
     }
 }
