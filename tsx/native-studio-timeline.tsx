@@ -31,7 +31,7 @@ export function StudioTimeline(props: { store: StudioStore; host?: MediaHost | n
   tl.watch();
   tl.strips.watch();
   tl.strips.host.set(props.host === undefined ? studioHost(store) : props.host);
-  effect(() => (tl.dragging() ? keymap.bind("escape", () => pointer.cancel()) : undefined));
+  effect(() => (tl.dragging() ? keymap.bind("escape", () => pointer.cancel(), { when: "always", overFocused: true }) : undefined));
   return (
     <View testID="timeline-dock" style={{ height: timelineHeight(), flexShrink: 0, position: "relative", overflow: "hidden", borderRadius: RADIUS.panel, borderWidth: 1, borderColor: UI.line, backgroundColor: UI.panel }}>
       <TimelineBar tl={tl} />
@@ -111,6 +111,7 @@ function Lanes(props: { tl: Timeline; pointer: Pointer }) {
   return (
     <View
       testID="tracks"
+      focusable={false}
       accessibilityLabel="Tracks"
       style={{ flex: 1, minHeight: 0, position: "relative", overflow: "hidden", backgroundColor: UI.base, cursor: tl.cursor() }}
       onLayout={({ bounds }) => tl.laneHeight.set(bounds.size.height)}

@@ -212,6 +212,7 @@ export function StudioStage(props: { store: StudioStore; style?: ViewStyle; host
   };
   const touchMove = (e: GestureResponderEvent): void => {
     gestures.move(pressAt({ position: { x: e.locationX, y: e.locationY }, pagePosition: { x: e.pageX, y: e.pageY } }, e.modifiers));
+    if (settings.spaceHeld()) panned = true;
   };
   const spaceDown = (): void => {
     if (gestures.pointer() === null || settings.editing() !== null) {

@@ -37,9 +37,9 @@ export function LabelPicker(props: { label: string; value: () => StudioLabel | n
         <View
           testID={props.testID}
           accessibilityLabel={props.label}
-          accessibilityState={{ disabled: off() }}
+          accessibilityState={{ disabled: off(), expanded: open() }}
           role="button"
-          focusable
+          focusable={!off()}
           tooltip={hint(() => props.label)}
           style={{ width: CONTROL_HEIGHT.sm, height: CONTROL_HEIGHT.sm, borderRadius: RADIUS.control, alignItems: "center", justifyContent: "center", opacity: off() ? DISABLED_OPACITY : 1 }}
           hoverStyle={{ backgroundColor: UI.hover }}

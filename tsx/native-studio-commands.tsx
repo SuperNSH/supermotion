@@ -1,4 +1,4 @@
-import { Text, View, effect, keymap, signal, type JSX } from "nsh";
+import { Text, View, effect, keymap, reduceMotion, signal, type JSX } from "nsh";
 import { Command as CommandList, ContextMenu, Dialog, Menu, MenuBar, MenuItem, MenuSeparator, Submenu } from "nsh/base";
 import { Menu as NativeMenu, type MenuItem as NativeMenuItem } from "nsh/desktop";
 
@@ -20,6 +20,7 @@ export type StudioCommand = {
   enabled?: () => boolean;
   checked?: () => boolean;
   danger?: boolean;
+  needs?: string;
 };
 
 export type Commands = Live<readonly StudioCommand[]>;
@@ -30,6 +31,10 @@ const ITEM_HEIGHT = 26;
 
 export function enabledOf(command: StudioCommand): boolean {
   return command.enabled?.() ?? true;
+}
+
+export function lackOf(command: StudioCommand): string | null {
+  return enabledOf(command) ? null : (command.needs ?? null);
 }
 
 export function commandOf(commands: Commands, id: string): StudioCommand {
@@ -93,6 +98,7 @@ function menuEntries(commands: Commands, entries: readonly MenuEntry[]): JSX.Ele
       <MenuItem
         testID={`menu-${command.id}`}
         accessibilityLabel={live(command.title)}
+        accessibilityHint={lackOf(command) ?? undefined}
         disabled={off()}
         destructive={command.danger ?? false}
         checked={command.checked?.()}
@@ -234,7 +240,7 @@ export function CommandPalette(props: { commands: Commands; open: Live<boolean>;
     <Dialog
       testID="command-palette"
       open={live(props.open)}
-      animation="fade"
+      animation={reduceMotion() ? "none" : "fade"}
       accessibilityLabel="Commands"
       onOpenChange={(e) => {
         if (!e.open) close();
@@ -262,13 +268,16 @@ export function CommandPalette(props: { commands: Commands; open: Live<boolean>;
         searchStyle={{ ...TYPE.title, fontWeight: 400, flexGrow: 1, height: 42, color: UI.text, placeholderColor: UI.textTertiary, borderWidth: 0, backgroundColor: "transparent" }}
         listStyle={{ maxHeight: 340, padding: SPACE.sm }}
         itemStyle={{ height: 32, borderRadius: RADIUS.control }}
-        itemClass={`focus:bg-[${UI.highlight}] disabled:opacity-40`}
+        itemClass={`focus:bg-[${UI.highlight}]`}
         renderItem={(entry) => {
-          const icon = commandOf(props.commands, entry.id).icon;
+          const command = commandOf(props.commands, entry.id);
+          const { icon } = command;
+          const lack = lackOf(command);
           return (
             <View style={{ height: 32, flexDirection: "row", alignItems: "center", gap: SPACE.lg, paddingHorizontal: SPACE.lg }}>
-              <View style={{ width: 16, height: 16 }}>{icon === undefined ? null : <Icon name={icon} />}</View>
-              <Text style={{ ...TYPE.body, flexGrow: 1, flexShrink: 1, color: UI.text, numberOfLines: 1 }}>{entry.label}</Text>
+              <View style={{ width: 16, height: 16 }}>{icon === undefined ? null : <Icon name={icon} color={() => (entry.disabled ? UI.textTertiary : UI.textSecondary)} />}</View>
+              <Text style={{ ...TYPE.body, flexGrow: 1, flexShrink: 0, color: entry.disabled ? UI.textTertiary : UI.text, numberOfLines: 1 }}>{entry.label}</Text>
+              {lack === null ? null : <Text testID={`needs-${entry.id}`} style={{ ...TYPE.small, flexShrink: 1, color: UI.textTertiary, numberOfLines: 1 }}>{lack}</Text>}
               {entry.checked ? <Icon name="check" size={14} color={() => UI.accent} /> : null}
               {entry.shortcut == null ? null : <Kbd keys={entry.shortcut} />}
             </View>

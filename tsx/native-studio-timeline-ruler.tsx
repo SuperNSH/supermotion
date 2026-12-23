@@ -88,6 +88,7 @@ export function Ruler(props: { tl: Timeline; pointer: Pointer; pan: (at: Point) 
       role="adjustable"
       accessibilityLabel="Scrub the playhead"
       accessibilityValue={{ min: 0, max: tl.duration() - 1 }}
+      focusable={false}
       style={{ height: RULER_HEIGHT, position: "relative", overflow: "hidden", backgroundColor: UI.panel, borderBottomWidth: 1, borderBottomColor: UI.line, cursor: store.tool() === "hand" ? "grab" : "default" }}
       onLayout={({ bounds }) => tl.laneWidth.set(Math.max(0, bounds.size.width - SCROLLBAR_ROOM))}
       onPressDown={(e) => {
@@ -225,6 +226,7 @@ export function Minimap(props: { tl: Timeline; pointer: Pointer }) {
   return (
     <View
       testID="minimap"
+      focusable={false}
       accessibilityLabel="Timeline overview"
       style={{ height: MINIMAP_HEIGHT, position: "relative", overflow: "hidden", backgroundColor: UI.base, borderTopWidth: 1, borderTopColor: UI.line }}
       onPressDown={(e) => {
@@ -281,6 +283,7 @@ export function RowScrollbar(props: { tl: Timeline; pointer: Pointer }) {
     <If when={tl.mostScroll() > 0}>
       <View
         testID="rows-scrollbar"
+        focusable={false}
         accessibilityLabel="Scroll the tracks"
         onPressDown={(e) => {
           const at = pointer.press(e, e.position);

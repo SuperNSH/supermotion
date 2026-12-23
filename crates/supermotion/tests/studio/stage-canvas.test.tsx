@@ -115,3 +115,13 @@ test("dropping on the Replace mark of a picture swaps its file and keeps its box
   await app.drag("id:chip-image", "id:at");
   expect([look(app).order, look(app).layers.pic.src, boxOf(app, "pic")]).toEqual([["pic"], "media/card.png", [200, 100, 200, 120]]);
 });
+
+test("Space over the stage holds for pan, drags pan without moving layers, and a plain Space tap plays", async () => {
+  const app = await stageApp(BOX);
+  await run(app, "stage.zoom100");
+  await app.hover("id:stage");
+  await app.keyboard.press("space");
+  expect([look(app).settings.spaceHeld, look(app).playing]).toEqual([true, false]);
+  await sweep(app, [260, 140], [310, 180]);
+  expect([look(app).pan, boxOf(app, "box").slice(0, 2), look(app).playing]).toEqual([{ x: 50, y: 40 }, [200, 100], false]);
+});

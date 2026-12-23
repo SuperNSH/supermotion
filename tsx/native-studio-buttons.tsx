@@ -2,7 +2,7 @@ import { Text, View, keymap, type JSX, type ViewStyle } from "nsh";
 import { Button as Pressable, Radio, RadioGroup, Switch as SwitchBase, Tooltip } from "nsh/base";
 
 import { Icon, type IconName } from "./native-studio-icons";
-import { CONTROL_HEIGHT, DISABLED_OPACITY, MOTION, RADIUS, SPACE, TOOLTIP_DELAY, TYPE, UI, focusRing, live, type ControlSize, type Live } from "./native-studio-theme";
+import { CONTROL_HEIGHT, DISABLED_OPACITY, MOTION, RADIUS, SPACE, TOOLTIP_DELAY, TYPE, UI, focusRing, live, motionDuration, type ControlSize, type Live } from "./native-studio-theme";
 
 const ICON_IN: Record<ControlSize, number> = { sm: 14, md: 16, lg: 18 };
 const PADDING_IN: Record<ControlSize, number> = { sm: 8, md: 10, lg: 14 };
@@ -39,7 +39,7 @@ export function hint(label: () => string, shortcut?: string): JSX.Element {
         backgroundColor: UI.overlay,
         boxShadow: UI.popShadow,
         transitionProperty: "opacity",
-        transitionDuration: MOTION.fast,
+        transitionDuration: motionDuration(MOTION.fast),
       }}
     >
       <Text style={{ ...TYPE.small, color: UI.text }}>{label()}</Text>
@@ -73,6 +73,7 @@ type PressableProps = {
   disabled?: Live<boolean>;
   selected?: Live<boolean>;
   shortcut?: string;
+  needs?: string;
   testID?: string;
 };
 
@@ -140,7 +141,8 @@ export function IconButton(props: IconButtonProps) {
       selected={on()}
       disabled={off()}
       onPress={props.onPress}
-      tooltip={hint(() => live(props.label), props.shortcut)}
+      accessibilityHint={off() ? props.needs : undefined}
+      tooltip={hint(() => (off() && props.needs !== undefined ? `${live(props.label)}. ${props.needs}` : live(props.label)), props.shortcut)}
       style={{
         width: CONTROL_HEIGHT[size()],
         height: CONTROL_HEIGHT[size()],
@@ -226,8 +228,8 @@ export function Switch(props: { label: string; value: Live<boolean>; onChange: (
       hitSlop={4}
       style={{ borderRadius: SWITCH.height / 2, opacity: off() ? DISABLED_OPACITY : 1 }}
       focusVisibleStyle={focusRing()}
-      trackStyle={{ width: SWITCH.width, height: SWITCH.height, padding: 2, borderRadius: SWITCH.height / 2, backgroundColor: on() ? UI.accentFill : UI.lineStrong, transitionProperty: "background-color", transitionDuration: MOTION.base }}
-      thumbStyle={{ width: SWITCH.thumb, height: SWITCH.thumb, borderRadius: SWITCH.thumb / 2, backgroundColor: UI.onAccent, transform: `translateX(${on() ? SWITCH.width - SWITCH.thumb - 4 : 0}px)`, transitionProperty: "transform", transitionDuration: MOTION.base }}
+      trackStyle={{ width: SWITCH.width, height: SWITCH.height, padding: 2, borderRadius: SWITCH.height / 2, backgroundColor: on() ? UI.accentFill : UI.lineStrong, transitionProperty: "background-color", transitionDuration: motionDuration(MOTION.base) }}
+      thumbStyle={{ width: SWITCH.thumb, height: SWITCH.thumb, borderRadius: SWITCH.thumb / 2, backgroundColor: UI.onAccent, transform: `translateX(${on() ? SWITCH.width - SWITCH.thumb - 4 : 0}px)`, transitionProperty: "transform", transitionDuration: motionDuration(MOTION.base) }}
     />
   );
 }

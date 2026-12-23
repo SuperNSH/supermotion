@@ -1,4 +1,4 @@
-import { Scroll, Storage, Text, View, context, signal, type JSX, type ScrollProps, type ViewStyle } from "nsh";
+import { Scroll, Storage, Text, View, context, reduceMotion, signal, type JSX, type ScrollProps, type ViewStyle } from "nsh";
 import { Button as Pressable, Collapsible, Dialog, Progress as ProgressBase, ResizablePanel, ResizablePanelGroup, Tab, Tabs, Toast, ToastManager, ToastStack } from "nsh/base";
 
 import { Button, IconButton, KeyframeToggle, ResetDot, hint, type KeyframeSlot } from "./native-studio-buttons";
@@ -239,7 +239,7 @@ export function Progress(props: { label: string; value: Live<number | null>; sho
       indeterminate={share() === null}
       style={{ flexDirection: "row", alignItems: "center", gap: SPACE.md, flexGrow: 1 }}
       trackStyle={{ flexGrow: 1, height: 4, borderRadius: 2, backgroundColor: UI.pressed, overflow: "hidden" }}
-      indicatorStyle={{ height: 4, borderRadius: 2, backgroundColor: UI.accent, ...(share() === null ? { width: "100%", animationName: "pulse", animationDuration: 1200, animationIterationCount: "infinite" } : {}) }}
+      indicatorStyle={{ height: 4, borderRadius: 2, backgroundColor: UI.accent, ...(share() === null ? (reduceMotion() ? { width: "100%" } : { width: "100%", animationName: "pulse", animationDuration: 1200, animationIterationCount: "infinite" }) : {}) }}
     >
       {props.showValue === false || share() === null ? null : <Text style={{ ...TYPE.small, fontVariant: ["tabular-nums"], color: UI.textSecondary, width: 32, textAlign: "right" }}>{`${percent()}%`}</Text>}
     </ProgressBase>
@@ -253,7 +253,7 @@ export function Modal(props: { open: Live<boolean>; title: string; onClose: () =
     <Dialog
       testID={props.testID}
       open={live(props.open)}
-      animation="fade"
+      animation={reduceMotion() ? "none" : "fade"}
       accessibilityLabel={props.title}
       onOpenChange={(e) => {
         if (!e.open) props.onClose();
@@ -295,7 +295,7 @@ let paused = false;
 let toastCount = 0;
 
 function toastManager(): ToastManager {
-  manager ??= new ToastManager({ duration: MOTION.slow, exitDuration: MOTION.base });
+  manager ??= new ToastManager({ duration: reduceMotion() ? 0 : MOTION.slow, exitDuration: reduceMotion() ? 0 : MOTION.base });
   return manager;
 }
 
@@ -357,9 +357,9 @@ export function ToastHost(props: { bottom?: number }) {
                 role={tone() === "danger" ? "alert" : "status"}
                 accessibilityLabel={[item().message.title, item().message.message].filter(Boolean).join(". ")}
                 onDismissRequest={() => dismissToast(item().id)}
-                class="transition-opacity duration-150"
-                startingClass="opacity-0"
-                endingClass="opacity-0"
+                class={reduceMotion() ? undefined : "transition-opacity duration-150"}
+                startingClass={reduceMotion() ? undefined : "opacity-0"}
+                endingClass={reduceMotion() ? undefined : "opacity-0"}
                 style={{ ...popupSurface(), width: TOAST_WIDTH, flexDirection: "row", alignItems: "flex-start", gap: SPACE.md, padding: SPACE.lg, paddingRight: SPACE.md }}
               >
                 <View style={{ height: TYPE.strong.lineHeight, justifyContent: "center" }}>

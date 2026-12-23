@@ -11,7 +11,6 @@ import { PALETTES, TRACK_PALETTES, TRACK_TONES, type Palette, type ThemeName } f
 const NO_KEYS = { shift: false, alt: false };
 
 const SURFACES: (keyof Palette)[] = ["sunken", "base", "panel", "raised", "hover", "pressed", "highlight", "field", "overlay"];
-const RESTING: (keyof Palette)[] = ["base", "panel", "raised", "field", "overlay"];
 
 test("text meets WCAG AA on every surface it is used on, in both themes", () => {
   const low: string[] = [];
@@ -20,8 +19,7 @@ test("text meets WCAG AA on every surface it is used on, in both themes", () => 
   };
   for (const theme of ["dark", "light"] as ThemeName[]) {
     const palette = PALETTES[theme];
-    for (const surface of SURFACES) for (const ink of ["text", "textSecondary"] as const) need(`${theme} ${ink} on ${surface}`, contrast(palette[ink], palette[surface]), 4.5);
-    for (const surface of RESTING) need(`${theme} textTertiary on ${surface}`, contrast(palette.textTertiary, palette[surface]), 4.5);
+    for (const surface of SURFACES) for (const ink of ["text", "textSecondary", "textTertiary"] as const) need(`${theme} ${ink} on ${surface}`, contrast(palette[ink], palette[surface]), 4.5);
     for (const surface of ["base", "panel", "overlay"] as const) {
       for (const ink of ["accent", "danger", "warning", "success"] as const) need(`${theme} ${ink} on ${surface}`, contrast(palette[ink], palette[surface]), 4.5);
       for (const mark of ["keyframe", "focus", "playhead"] as const) need(`${theme} ${mark} mark on ${surface}`, contrast(palette[mark], palette[surface]), 3);
@@ -300,6 +298,7 @@ test("a colour field opens a picker whose drag is one gesture, reads hex, RGB an
   expect(app.count("id:color-area")).toBe(0);
   await app.press("id:fill");
   expect(app.count("label:Recent colour #ff5f6d")).toBe(1);
+  expect(app.count("label:Pick a colour from the screen")).toBe(1);
 });
 
 test("a gradient gains, moves, recolours and loses stops", async () => {

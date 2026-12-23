@@ -65,7 +65,7 @@ function PointPicker(props: { label: string; testID: string; value: () => Studio
           {names.map((name, column) => {
             const on = () => at("x") === column && at("y") === row;
             return (
-              <View role="radio" accessibilityLabel={`${props.label} ${name.toLowerCase()}`} accessibilityState={{ checked: on() }} onPress={() => choose(column, row)} style={{ width: ANCHOR_CELL, height: ANCHOR_CELL, alignItems: "center", justifyContent: "center" }}>
+              <View role="radio" focusable={false} accessibilityLabel={`${props.label} ${name.toLowerCase()}`} accessibilityState={{ checked: on() }} onPress={() => choose(column, row)} style={{ width: ANCHOR_CELL, height: ANCHOR_CELL, alignItems: "center", justifyContent: "center" }}>
                 <View style={{ width: on() ? 6 : 3, height: on() ? 6 : 3, borderRadius: 1, backgroundColor: on() ? UI.accent : UI.textTertiary, pointerEvents: "none" }} />
               </View>
             );

@@ -1,5 +1,5 @@
 import { Text, View, keymap, signal, type ViewStyle } from "nsh";
-import { Input } from "nsh/base";
+import { Button as Pressable, Input } from "nsh/base";
 
 import { isColorProp, type StudioLabel, type StudioLayer } from "./native-studio-model";
 import { trackOf, type TrackProp } from "./native-studio-reducer";
@@ -8,8 +8,8 @@ import { stepKey, toggleKeyAt, toggleKeyLanes, toggleMuted, valueAt } from "./na
 import { keysOf, pressHeader, type Pointer } from "./native-studio-timeline-input";
 import { layerMenu, popup } from "./native-studio-timeline-menus";
 import type { Timeline } from "./native-studio-timeline-model";
-import { animatedProps, type LayerRow, type PropRow, type Row, type SequenceRow } from "./native-studio-timeline-rows";
-import { FIGURES, Icon, IconButton, KIND_ICONS, KeyframeToggle, TRACKS, TYPE, typingIn, UI } from "./native-studio-kit";
+import { animatedProps, hasAnimatedProps, type LayerRow, type PropRow, type Row, type SequenceRow } from "./native-studio-timeline-rows";
+import { FIGURES, Icon, IconButton, KIND_ICONS, KeyframeToggle, TRACKS, TYPE, focusRing, typingIn, UI } from "./native-studio-kit";
 import type { StudioStore } from "./native-studio-store";
 
 export function labelPaint(label: StudioLabel): string {
@@ -105,7 +105,7 @@ function LayerHeader(props: { tl: Timeline; pointer: Pointer; row: () => LayerRo
     const now = tl.renaming();
     return now?.kind === "layer" && now.id === id;
   };
-  const folds = () => layer().kind === "group" || animatedProps(layer()).length > 0;
+  const folds = () => layer().kind === "group" || hasAnimatedProps(layer());
   const open = () => (layer().kind === "group" ? !row().folded : row().expanded);
   const fold = (): void => (layer().kind === "group" ? tl.toggle(tl.folded, id) : toggleKeyLanes(store, [id]));
   const rename = (text: string | null): void => {
@@ -124,9 +124,13 @@ function LayerHeader(props: { tl: Timeline; pointer: Pointer; row: () => LayerRo
         const at = pointer.press(e, { x: -1, y: row().top - tl.scrollTop() + e.position.y });
         pressHeader(tl, pointer.dragger, row(), at, keysOf(e.modifiers), e.clickCount);
       }}
-      onPress={pointer.release}
+      onPress={(e) => {
+        if (e.clickCount === 0) store.dispatch({ type: "SELECT_LAYER", id });
+        else pointer.release();
+      }}
       onContextMenu={(e) => popup(layerMenu(tl, id), e.pagePosition)}
       style={{ ...props.place(), backgroundColor: selected() ? UI.accentSoft : UI.panel }}
+      focusVisibleStyle={focusRing(-2)}
     >
       <View style={{ position: "absolute", left: 0, top: 0, bottom: 0, width: 3, backgroundColor: layer().label === null ? "transparent" : labelPaint(layer().label as StudioLabel) }} />
       <View style={{ width: 16, flexShrink: 0 }}>
@@ -151,9 +155,9 @@ function LayerHeader(props: { tl: Timeline; pointer: Pointer; row: () => LayerRo
 
 function FoldButton(props: { label: () => string; open: () => boolean; onPress: () => void }) {
   return (
-    <View role="button" accessibilityLabel={props.label()} onPress={props.onPress} style={{ width: 16, height: 18, alignItems: "center", justifyContent: "center", borderRadius: 3 }} hoverStyle={{ backgroundColor: UI.hover }}>
+    <Pressable accessibilityLabel={props.label()} expanded={props.open()} onPress={props.onPress} style={{ width: 16, height: 18, alignItems: "center", justifyContent: "center", borderRadius: 3 }} hoverStyle={{ backgroundColor: UI.hover }} focusVisibleStyle={focusRing()}>
       <Icon name={() => (props.open() ? "chevronDown" : "chevronRight")} size={12} color={UI.textTertiary} />
-    </View>
+    </Pressable>
   );
 }
 
@@ -168,9 +172,9 @@ function PropHeader(props: { tl: Timeline; row: () => PropRow; place: () => View
   return (
     <View style={{ ...props.place(), backgroundColor: UI.base }}>
       <View style={{ width: 22, flexShrink: 0 }} />
-      <View role="button" accessibilityLabel={`Select every ${propTitle(row().prop)} keyframe`} onPress={all} style={{ flex: 1, minWidth: 0 }}>
+      <Pressable accessibilityLabel={`Select every ${propTitle(row().prop)} keyframe`} onPress={all} style={{ flex: 1, minWidth: 0, borderRadius: 3 }} focusVisibleStyle={focusRing(-1)}>
         <Text style={{ ...TYPE.small, color: UI.textSecondary, numberOfLines: 1 }}>{propTitle(row().prop)}</Text>
-      </View>
+      </Pressable>
       <If when={isColorProp(row().prop)}>
         <View style={{ width: 12, height: 12, borderRadius: 2, borderWidth: 1, borderColor: UI.lineStrong, backgroundColor: String(value()) }} />
       </If>

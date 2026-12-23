@@ -1,6 +1,7 @@
 import { Text, View, type JSX, type Point, type ViewStyle } from "nsh";
+import { Button as Pressable } from "nsh/base";
 
-import { Button, FIGURES, Icon, RADIUS, SPACE, TYPE, UI } from "./native-studio-kit";
+import { Button, FIGURES, Icon, RADIUS, SPACE, TYPE, UI, focusRing } from "./native-studio-kit";
 import type { StudioStore } from "./native-studio-store";
 import { pictureMenu, popup, zoomMenu } from "./native-studio-stage-commands";
 import { middleOf, REPLACE_ZONE, type StageDrop } from "./native-studio-stage-drop";
@@ -20,7 +21,7 @@ function plate(): ViewStyle {
 
 function Pill(props: { testID: string; label: string; onPress: (at: Point) => void; children: JSX.Element }) {
   return (
-    <View testID={props.testID} role="button" accessibilityLabel={props.label} onPress={(e) => props.onPress(e.pagePosition)} hoverStyle={{ backgroundColor: UI.hover }} style={{ ...plate(), cursor: "pointer" }}>
+    <View testID={props.testID} role="button" accessibilityLabel={props.label} onPress={(e) => props.onPress(e.pagePosition)} hoverStyle={{ backgroundColor: UI.hover }} focusVisibleStyle={focusRing()} style={{ ...plate(), cursor: "pointer" }}>
       {props.children}
     </View>
   );
@@ -85,14 +86,25 @@ export function Breadcrumb(props: { store: StudioStore }) {
     <If when={trail().length > 0}>
       {() => (
         <View testID="stage-breadcrumb" style={{ position: "absolute", left: EDGE, top: EDGE, ...plate() }}>
-          <Text role="button" onPress={() => go(null)} style={{ ...TYPE.small, color: UI.textSecondary, cursor: "pointer" }}>Stage</Text>
+          <Pressable accessibilityLabel="Return to stage" onPress={() => go(null)} style={{ borderRadius: RADIUS.sm, paddingHorizontal: 2 }} focusVisibleStyle={focusRing()}>
+            <Text style={{ ...TYPE.small, color: UI.textSecondary, cursor: "pointer" }}>Stage</Text>
+          </Pressable>
           <Each of={trail()} key={(group) => group.id}>
             {(group) => {
               const last = () => group().id === store.ui().enteredGroup;
               return (
                 <>
                   <Icon name="chevronRight" size={12} color={() => UI.textTertiary} />
-                  <Text testID={`crumb-${group().id}`} role="button" onPress={() => (last() ? undefined : go(group().id))} style={{ ...TYPE.small, color: last() ? UI.text : UI.textSecondary, cursor: last() ? "default" : "pointer", numberOfLines: 1 }}>{group().name}</Text>
+                  <If
+                    when={last()}
+                    else={
+                      <Pressable testID={`crumb-${group().id}`} accessibilityLabel={`Return to ${group().name}`} onPress={() => go(group().id)} style={{ borderRadius: RADIUS.sm, paddingHorizontal: 2 }} focusVisibleStyle={focusRing()}>
+                        <Text style={{ ...TYPE.small, color: UI.textSecondary, cursor: "pointer", numberOfLines: 1 }}>{group().name}</Text>
+                      </Pressable>
+                    }
+                  >
+                    <Text testID={`crumb-${group().id}`} style={{ ...TYPE.small, color: UI.text, numberOfLines: 1 }}>{group().name}</Text>
+                  </If>
                 </>
               );
             }}

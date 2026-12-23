@@ -1,4 +1,4 @@
-import { signal, type Accessor, type TextStyle, type ViewStyle } from "nsh";
+import { reduceMotion, signal, type Accessor, type TextStyle, type ViewStyle } from "nsh";
 
 export type ThemeName = "dark" | "light";
 export type TrackTone = "blue" | "teal" | "green" | "amber" | "orange" | "violet" | "pink" | "slate";
@@ -63,8 +63,8 @@ const DARK_PALETTE: Palette = {
   lineStrong: "#45454b",
   fieldLine: "#323236",
   text: "#ededef",
-  textSecondary: "#b0b0b7",
-  textTertiary: "#94949c",
+  textSecondary: "#bcbcc4",
+  textTertiary: "#a9a9b2",
   accent: "#74a7ff",
   accentFill: "#2c6be0",
   accentFillHover: "#3370e3",
@@ -106,8 +106,8 @@ const LIGHT_PALETTE: Palette = {
   lineStrong: "#aeaeb5",
   fieldLine: "#c6c6cc",
   text: "#1a1a1c",
-  textSecondary: "#4c4c53",
-  textTertiary: "#5f5f67",
+  textSecondary: "#404047",
+  textTertiary: "#505058",
   accent: "#1652bd",
   accentFill: "#2362d6",
   accentFillHover: "#1c58c6",
@@ -193,6 +193,7 @@ export const PANEL_HEADER_HEIGHT = 34;
 export const LABEL_WIDTH = 84;
 export const DISABLED_OPACITY = 0.4;
 export const MOTION = { fast: 80, base: 140, slow: 220 } as const;
+export const motionDuration = (ms: number): number => (reduceMotion() ? 0 : ms);
 export const TOOLTIP_DELAY = 450;
 export const DRAG_SLOP = 3;
 

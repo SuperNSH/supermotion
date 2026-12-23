@@ -1,4 +1,5 @@
 import { Canvas, Text, View, computed, signal, type ViewStyle } from "nsh";
+import { Button as Pressable } from "nsh/base";
 
 import { EASING_PRESETS, curvePoints, valueAtFrame, valueTicks, type GraphView } from "./native-studio-graph-math";
 import { bendCurve, focusOf, graphHit, graphTracks, handlePoint, keyPoint, marqueeGraph, moveGraphKeys, plotY, shownHandles, trackKey, trackView, type GraphKind, type Plot, type Track } from "./native-studio-graph-drag";
@@ -11,7 +12,7 @@ import { rangeView } from "./native-studio-timeline-math";
 import { keyframeMenu, popup, viewMenu } from "./native-studio-timeline-menus";
 import type { Timeline } from "./native-studio-timeline-model";
 import { wheelLanes } from "./native-studio-timeline-ruler";
-import { FIGURES, IconButton, Segmented, TRACKS, TYPE, Button, UI, type TrackTone } from "./native-studio-kit";
+import { FIGURES, IconButton, Segmented, TRACKS, TYPE, Button, UI, focusRing, hint, type TrackTone } from "./native-studio-kit";
 import type { StudioEasing } from "./native-studio-model";
 
 export const graphKind = signal<GraphKind>("value");
@@ -50,19 +51,19 @@ export function GraphList(props: { tl: Timeline }) {
     <View testID="graph-list" style={{ flex: 1, minHeight: 0, overflow: "hidden", backgroundColor: UI.panel, paddingTop: 4 }}>
       <Each of={tracks()} key={trackKey}>
         {(track) => (
-          <View
-            role="button"
+          <Pressable
             accessibilityLabel={`Curve of ${propTitle(track().prop)} on ${track().name}`}
-            accessibilityState={{ selected: focused().has(trackKey(track())) }}
+            selected={focused().has(trackKey(track()))}
             onPress={() => store.dispatch({ type: "SELECT_KEYFRAMES", keys: allKeys(track()) })}
             style={{ height: LIST_ROW, flexDirection: "row", alignItems: "center", gap: 7, paddingHorizontal: 10, opacity: focused().has(trackKey(track())) ? 1 : 0.5 }}
             hoverStyle={{ backgroundColor: UI.hover }}
+            focusVisibleStyle={focusRing(-2)}
           >
             <View style={{ width: 9, height: 9, borderRadius: 2, backgroundColor: toneAt(tracks(), track()) }} />
             <Text style={{ ...TYPE.small, color: UI.text, numberOfLines: 1 }}>{propTitle(track().prop)}</Text>
             <Text style={{ ...TYPE.small, color: UI.textTertiary, numberOfLines: 1, flex: 1 }}>{track().name}</Text>
             <Text style={{ ...TYPE.small, ...FIGURES, color: UI.textSecondary }}>{readout(valueAtFrame(track().keys, store.frame() - track().start))}</Text>
-          </View>
+          </Pressable>
         )}
       </Each>
     </View>
@@ -94,6 +95,7 @@ export function GraphPlot(props: { tl: Timeline; pointer: Pointer; layout: (heig
   return (
     <View
       testID="graph"
+      focusable={false}
       accessibilityLabel={graphKind() === "value" ? "Value graph" : "Speed graph"}
       style={{ flex: 1, minHeight: 0, position: "relative", overflow: "hidden", backgroundColor: UI.sunken, cursor: tl.cursor() }}
       onLayout={({ bounds }) => props.layout(bounds.size.height)}
@@ -223,7 +225,14 @@ export function GraphPlot(props: { tl: Timeline; pointer: Pointer; layout: (heig
 function CurveChip(props: { title: string; easing: StudioEasing; onPress: () => void }) {
   const keys = [{ frame: 0, value: 0, easing: props.easing }, { frame: 100, value: 1, easing: "linear" as const }];
   return (
-    <View role="button" accessibilityLabel={`${props.title} easing`} onPress={props.onPress} style={{ width: 24, height: 22, borderRadius: 4, alignItems: "center", justifyContent: "center" }} hoverStyle={{ backgroundColor: UI.hover }}>
+    <Pressable
+      accessibilityLabel={`${props.title} easing`}
+      tooltip={hint(() => props.title)}
+      onPress={props.onPress}
+      style={{ width: 24, height: 22, borderRadius: 4, alignItems: "center", justifyContent: "center" }}
+      hoverStyle={{ backgroundColor: UI.hover }}
+      focusVisibleStyle={focusRing()}
+    >
       <Canvas
         style={{ width: 18, height: 18, pointerEvents: "none" }}
         draw={(cx, size) => {
@@ -234,6 +243,6 @@ function CurveChip(props: { title: string; easing: StudioEasing; onPress: () => 
           cx.stroke();
         }}
       />
-    </View>
+    </Pressable>
   );
 }
