@@ -2031,3 +2031,26 @@ fn a_hidden_run_keeps_its_place_and_paints_neither_ink_nor_shadow() {
         }
     }
 }
+
+#[test]
+fn a_shadow_of_a_huge_box_has_the_edge_of_a_small_one() {
+    let shadow_of = |side: f32| {
+        let mut list = DisplayList::new(ListSize::new(WIDTH as f32, HEIGHT as f32), 1.0, Rgba::WHITE);
+        list.push(DisplayItem::BoxShadow(Shadow {
+            rect: Rect::new(40.0, 50.0, side, side),
+            radii: Radii::uniform(8.0),
+            offset_x: 0.0,
+            offset_y: 0.0,
+            blur: 12.0,
+            spread: 0.0,
+            color: Rgba::BLACK,
+            inset: false,
+        }));
+        paint(&list)
+    };
+    let (small, huge) = (shadow_of(600.0), shadow_of(4.0e9));
+    for (x, y) in [(20, 20), (34, 120), (40, 120), (46, 120), (42, 52), (200, 50), (200, 200)] {
+        let (small, huge) = (pixel(&small, x, y)[0], pixel(&huge, x, y)[0]);
+        assert!(small.abs_diff(huge) <= 4, "at {x},{y} the small shadow is {small} and the huge one {huge}");
+    }
+}

@@ -464,8 +464,17 @@ fn the_part_of_an_svg_animation_that_is_drawn_still_is_a_warning_naming_it() {
     assert!(finding.node.as_deref().is_some_and(|node| node.contains("glow.svg")), "{finding:?}");
     assert!(finding.message.contains("filter in @keyframes glow is drawn still"), "{finding:?}");
     assert!(finding.fix.as_deref().is_some_and(|fix| fix.contains("Lottie")), "{finding:?}");
-    let report = check_of("draw");
-    assert_eq!(one(&report, "MOTION_W017", Severity::Warning).node.as_deref(), Some("inline SVG"));
+    for (which, part) in [
+        ("draw", "SVG with draw"),
+        ("texture", "SVG in a 3D texture"),
+        ("shader", "SVG in a RuntimeShader"),
+        ("shaderFile", "SVG in a RuntimeShader"),
+    ] {
+        let report = check_of(which);
+        let finding = one(&report, "MOTION_W017", Severity::Warning);
+        assert_eq!(finding.node.as_deref(), Some("inline SVG"));
+        assert!(finding.message.contains(part), "{finding:?}");
+    }
     for which in ["img", "canvas", "image", "still"] {
         assert!(check_of(which).findings.iter().all(|finding| finding.code != "MOTION_W017"), "{which}");
     }

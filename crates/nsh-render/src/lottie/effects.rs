@@ -18,6 +18,7 @@ const BLUR_SIGMA: f64 = 0.3;
 const SHADOW_SIGMA: f64 = 0.25;
 const DEFAULT_GLOW_RANGE: f64 = 50.0;
 const OUTLINE_EDGE_PIXELS: f32 = 0.6;
+const OUTLINE_RINGS: f32 = 12.0;
 
 const TONES_SKSL: &str = "uniform float4 dark; uniform float4 middle; uniform float4 light; uniform float amount;
 half4 main(half4 c) {
@@ -34,13 +35,14 @@ half4 main(half4 c) {
     float coverage = clamp(mix(float(c.a), 1 - float(c.a), curve.x) * curve.y, 0, 1);
     return half4(color * (coverage * curve.z));
 }";
-const OUTLINE_SKSL: &str = "uniform shader content; uniform float2 radius;
+const OUTLINE_SKSL: &str = "uniform shader content; uniform float2 radius; uniform float rings;
 half4 main(float2 at) {
     float reached = content.eval(at).a;
     for (int ring = 1; ring <= 12; ring++) {
+        if (float(ring) > rings) { break; }
         for (int turn = 0; turn < 40; turn++) {
             float angle = float(turn) * 0.15707963;
-            float2 step = float2(cos(angle), sin(angle)) * radius * (float(ring) / 12);
+            float2 step = float2(cos(angle), sin(angle)) * radius * (float(ring) / rings);
             reached = max(reached, float(content.eval(at + step).a));
         }
     }
@@ -478,11 +480,14 @@ impl Style {
                 let invert = if from_center { 0.0 } else { 1.0 };
                 inside(image_filters::color_filter(paint(invert, gain), soft(Point::default())?, None))
             }
+            StyleKind::Outline if size <= 0.0 => None,
             StyleKind::Outline => {
                 let effect = RuntimeEffect::make_for_shader(OUTLINE_SKSL, None).expect("the outline shader compiles");
                 let mut builder = RuntimeShaderBuilder::new(effect);
                 let radius = size as f32;
+                let rings = (radius / pixel).ceil().clamp(1.0, OUTLINE_RINGS);
                 builder.set_uniform_float("radius", &[radius, radius]).expect("the outline shader has a radius");
+                builder.set_uniform_float("rings", &[rings]).expect("the outline shader has rings");
                 let grown = image_filters::runtime_shader_with_options(&builder, radius, "content", None, false)?;
                 let edge = pixel * OUTLINE_EDGE_PIXELS;
                 let smooth = image_filters::blur((edge, edge), TileMode::Decal, grown, None)?;

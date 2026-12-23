@@ -118,7 +118,7 @@ impl Media {
                 (Frame::new(FrameSize::new(tile.width, tile.height), picture)?, video.has_alpha)
             }
             Kind::Audio | Kind::Captions | Kind::Font => {
-                return Err(HostError::new(UNSUPPORTED, format!("a {} file has no thumbnail", kind.name())));
+                return Err(HostError::new(UNSUPPORTED, format!("no thumbnail for a file of type {}", kind.name())));
             }
         };
         self.keep(&key, &frame, has_alpha)

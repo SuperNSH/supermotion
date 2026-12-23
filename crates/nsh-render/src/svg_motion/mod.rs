@@ -144,7 +144,7 @@ fn is_drawn(node: &Node) -> bool {
     node.is_element() && node.tag_name().namespace().is_none_or(|space| space == SVG_NAMESPACE)
 }
 
-pub(crate) fn is_animated(svg: &str) -> bool {
+pub fn is_animated(svg: &str) -> bool {
     parsed(svg).is_some_and(|document| moves(&document))
 }
 
@@ -203,6 +203,7 @@ fn unzipped(bytes: &[u8]) -> Option<Cow<'_, str>> {
 impl MovingSvg {
     pub fn read(bytes: &[u8]) -> Option<Self> {
         let source = unzipped(bytes)?;
+        crate::svg_cost::check(source.as_bytes()).ok()?;
         let document = parsed(&source).filter(moves)?;
         let page = Page::read(document.root_element());
         let mut still = BTreeSet::new();

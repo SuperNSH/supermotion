@@ -6,7 +6,6 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 
-use base64::Engine as _;
 use glam::Vec2;
 use nsh_render::{FontRegistry, SharedGpuContext, TextureSource, rasterize_svg};
 use nsh_scene::{
@@ -14,6 +13,7 @@ use nsh_scene::{
     display::{ImageItem, PixelBytes, Pixels, Size},
 };
 use rustc_hash::FxHashMap;
+use serde_json::Value;
 use supermotion_3d::{
     Assets, EnvMap, Lut3D, Mesh, MeshCache, MeshKey, ModelAsset, ModelInfo, ModelPart, Scene, SvgEmbed, Texture,
     gpu::GpuRenderer,
@@ -454,6 +454,24 @@ struct State {
     description_bytes: usize,
     slots: FxHashMap<String, (String, StoredScene)>,
     rendered: Lru<Arc<Pixels>>,
+    has_animated_svg: bool,
+}
+
+fn holds_animated_svg(scene: &Value) -> bool {
+    match scene {
+        Value::Object(fields) => {
+            fields.get("svg").and_then(Value::as_str).is_some_and(nsh_render::is_animated_svg)
+                || fields.values().any(holds_animated_svg)
+        }
+        Value::Array(items) => items.iter().any(holds_animated_svg),
+        Value::String(nested) => nested.starts_with('{') && has_animated_texture(nested),
+        _ => false,
+    }
+}
+
+fn has_animated_texture(scene: &str) -> bool {
+    ["<animate", "<set", "keyframes"].iter().any(|mark| scene.contains(mark))
+        && serde_json::from_str(scene).is_ok_and(|scene| holds_animated_svg(&scene))
 }
 
 impl ThreeScenes {
@@ -549,6 +567,10 @@ impl ThreeScenes {
         }
         state.slots.insert(id.to_owned(), (hash.clone(), StoredScene::Multi(Arc::from(interned))));
         Ok(hash)
+    }
+
+    pub(crate) fn drew_animated_svg(&self) -> bool {
+        self.lock().has_animated_svg
     }
 
     pub(crate) fn drop_slot(&self, id: &str) {
@@ -671,6 +693,7 @@ impl State {
     }
 
     fn add_description_arc(&mut self, hash: String, scene: Arc<str>) {
+        self.has_animated_svg = self.has_animated_svg || has_animated_texture(&scene);
         self.description_bytes += scene.len();
         self.descriptions.insert(hash, scene);
         while self.descriptions.len() > MAX_DESCRIPTIONS || self.description_bytes > MAX_DESCRIPTION_BYTES {
@@ -787,23 +810,6 @@ fn read_confined_svg_asset(assets: &AssetResolver, href: &str) -> Option<Vec<u8>
         return None;
     }
     std::fs::read(&candidate).ok()
-}
-
-fn decode_data_uri(uri: &str) -> supermotion_3d::Result<Vec<u8>> {
-    let Some((header, payload)) = uri.split_once(',') else {
-        return Err(supermotion_3d::Error::new("data URI has no comma"));
-    };
-    if !header.ends_with(";base64") {
-        return Err(supermotion_3d::Error::new("data URI must be base64 encoded"));
-    }
-    let cleaned: std::borrow::Cow<'_, str> = if payload.bytes().any(|b| b.is_ascii_whitespace()) {
-        std::borrow::Cow::Owned(payload.chars().filter(|c| !c.is_ascii_whitespace()).collect())
-    } else {
-        std::borrow::Cow::Borrowed(payload)
-    };
-    base64::engine::general_purpose::STANDARD
-        .decode(cleaned.as_bytes())
-        .map_err(|error| supermotion_3d::Error::new(format!("decoding data URI: {error}")))
 }
 
 fn encode_embed_png(width: u32, height: u32, rgba: &[u8]) -> supermotion_3d::Result<Vec<u8>> {
@@ -987,7 +993,7 @@ impl Assets for SharedLoader<'_> {
             let bytes = match embed {
                 SvgEmbed::Image(src) => {
                     if src.starts_with("data:") {
-                        decode_data_uri(src)?
+                        nsh_render::decode_data_uri(src).map_err(supermotion_3d::Error::new)?
                     } else {
                         read(&self.assets.assets, src)?
                     }

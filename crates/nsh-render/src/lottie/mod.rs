@@ -32,7 +32,7 @@ use self::{
     expression::Program,
     geometry::Mat,
     json::{Object, number_of, positive_of, rec_of},
-    parse::{Comp, Reader, decode_data_uri, join_path, modernize},
+    parse::{Comp, Reader, join_path, modernize},
     text::FontBook,
 };
 use crate::{
@@ -407,7 +407,7 @@ pub fn parse_animation(bytes: &[u8], source: &LottieSource<'_>) -> Result<Arc<Lo
     let program = Program::of(object)?;
     let load = |folder: &str, path: &str| -> Result<Vec<u8>, String> {
         if path.starts_with("data:") {
-            return decode_data_uri(path);
+            return crate::decode_data_uri(path);
         }
         if path.starts_with("http://") || path.starts_with("https://") {
             return Err("a render does not read files from the network: put the file beside the animation".to_owned());

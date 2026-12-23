@@ -6,9 +6,10 @@ use std::{
     time::SystemTime,
 };
 
+use nsh_render::decode_data_uri;
 use nsh_scene::{DisplayItem, DisplayList};
 
-use crate::{Error, assets::AssetResolver, remote, sksl::decode_data_uri};
+use crate::{Error, assets::AssetResolver, remote};
 
 static FILES: Mutex<BTreeMap<(PathBuf, String), PathBuf>> = Mutex::new(BTreeMap::new());
 

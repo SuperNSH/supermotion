@@ -65,6 +65,7 @@ pub(crate) fn svg_image(bytes: &[u8]) -> Result<SvgImage, String> {
     let bytes: Cow<'_, [u8]> =
         if bytes.starts_with(&[0x1f, 0x8b]) { Cow::Owned(decompress_svgz(bytes)?) } else { Cow::Borrowed(bytes) };
     let text = std::str::from_utf8(&bytes).map_err(|_| "an SVG is not UTF-8 text".to_string())?;
+    crate::svg_cost::check(&bytes)?;
     let animated = is_animated(text);
     if !needs_skia_svg(text)
         && let Ok(drawing) = nsh_core::svg::drawing(text)
@@ -122,7 +123,7 @@ fn needs_skia_svg(text: &str) -> bool {
 }
 
 fn skia_svg_image(bytes: &[u8], animated: bool) -> Result<SvgImage, String> {
-    let dom = svg::Dom::from_bytes(bytes, FontMgr::empty()).map_err(|_| "invalid SVG document".to_string())?;
+    let dom = load_svg(bytes, FontMgr::empty()).ok_or("invalid SVG document")?;
     let root = dom.root();
     let intrinsic = root.intrinsic_size();
     let (width, height) = if intrinsic.width.is_finite()
@@ -173,6 +174,10 @@ struct SvgResourceProvider {
     resolve_image: SvgImageResolver,
 }
 
+pub(crate) fn load_svg(bytes: &[u8], font_mgr: FontMgr) -> Option<svg::Dom> {
+    svg::Dom::from_bytes(bytes, SvgResourceProvider { font_mgr, resolve_image: Box::new(|_| None) }).ok()
+}
+
 impl skia_safe::resources::ResourceProvider for SvgResourceProvider {
     fn load(&self, resource_path: &str, resource_name: &str) -> Option<skia_safe::Data> {
         let href = if resource_path.is_empty() {
@@ -184,6 +189,10 @@ impl skia_safe::resources::ResourceProvider for SvgResourceProvider {
         };
         if let Some(bytes) = (self.resolve_image)(&href) {
             return Some(skia_safe::Data::new_copy(&bytes));
+        }
+        // why: skia-safe's data URI reader indexes past the end when there is no comma, and a panic cannot cross Skia.
+        if !resource_name.contains(',') {
+            return None;
         }
         match skia_safe::resources::helpers::identify_resource_kind(resource_path, resource_name) {
             skia_safe::resources::helpers::ResourceKind::Base64(data) if !data.is_empty() => Some(data),
@@ -381,6 +390,7 @@ pub fn rasterize_svg(
     if width == 0 || height == 0 || width > MAX_SVG_RASTER_SIDE || height > MAX_SVG_RASTER_SIDE {
         return Err(format!("SVG texture dimensions must be from 1 to {MAX_SVG_RASTER_SIDE}, not {width}x{height}"));
     }
+    crate::svg_cost::check(svg)?;
     // why: Skia's SkSVGDOM parses xlink:href on <image> and ignores SVG 2 bare href.
     let normalized = normalize_svg_image_hrefs(svg);
     let provider = SvgResourceProvider {
@@ -1659,6 +1669,20 @@ mod tests {
             text2.contains(r#"<svg xmlns:xlink="http://www.w3.org/1999/xlink">"#),
             "inserted xmlns:xlink on <svg>: {text2}"
         );
+    }
+
+    #[test]
+    fn a_picture_link_without_data_is_left_out_of_an_svg() {
+        let link = |uri: &str| {
+            format!(
+                r##"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="4" height="4"><rect width="4" height="4" fill="#f00"/><image width="4" height="4" xlink:href="{uri}"/></svg>"##
+            )
+        };
+        for uri in ["data:image/png;base64", "data:;base64,", "data:image/png;base64,***", ";base64"] {
+            let rgba = rasterize_svg(link(uri).as_bytes(), 4, 4, &FontRegistry::new(false), |_| None).expect("an SVG");
+            assert_eq!(rgba[..4], [255, 0, 0, 255], "{uri}");
+            assert!(svg_image(link(uri).as_bytes()).is_ok(), "{uri}");
+        }
     }
 
     #[test]

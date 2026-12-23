@@ -2726,6 +2726,12 @@ impl Stepper {
         if self.driver.drew_animated_inline_svg() {
             self.images.note_still_svg("", "an animated SVG with draw");
         }
+        if self.three.drew_animated_svg() {
+            self.images.note_still_svg("", "an animated SVG in a 3D texture");
+        }
+        if self.sksl.drew_animated_svg() {
+            self.images.note_still_svg("", "an animated SVG in a RuntimeShader");
+        }
         if self.warnings {
             for StillSvg { image, part } in self.images.take_unreported_still_svgs() {
                 eprintln!("warning: {image}: {part} {ANIMATED_SVG}; {ANIMATED_SVG_FIX}");

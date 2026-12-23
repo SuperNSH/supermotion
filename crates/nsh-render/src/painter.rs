@@ -54,6 +54,7 @@ const RESOURCE_CACHE_BYTES: usize = 256 << 20;
 const MIN_PREFIX_LEN: usize = 4;
 const FROM_PICTURES: usize = 4;
 const SOFT_DEVICE_SIGMA: f32 = 4.0;
+const MAX_MASK_PIXELS: f32 = 8192.0 * 8192.0;
 static CACHE_LIMITS: Once = Once::new();
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1794,7 +1795,7 @@ impl Painter {
         {
             return Some(dom.clone());
         }
-        let mut dom = skia_safe::svg::Dom::from_bytes(bytes, self.fonts.svg_font_mgr_for(bytes)).ok()?;
+        let mut dom = canvas::load_svg(bytes, self.fonts.svg_font_mgr_for(bytes))?;
         dom.set_container_size((width, height));
         if self.svg_doms.len() >= SVG_DOM_CACHE_LIMIT {
             self.svg_doms.retain(|_, (held, _)| held.strong_count() > 0);
@@ -1888,13 +1889,8 @@ impl Painter {
             }
             return Ok(Asset::Svg(Arc::new(svg)));
         }
-        decode_srgb(&bytes)
-            .and_then(|image| {
-                image.make_raster_image(
-                    None::<&mut skia_safe::gpu::DirectContext>,
-                    skia_safe::image::CachingHint::Disallow,
-                )
-            })
+        decode_srgb(&bytes)?
+            .make_raster_image(None::<&mut skia_safe::gpu::DirectContext>, skia_safe::image::CachingHint::Disallow)
             .map(Asset::Raster)
             .ok_or_else(|| format!("{} bytes are not a decodable image", bytes.len()))
     }
@@ -1913,6 +1909,10 @@ impl Painter {
             return;
         }
         let pad = mask_pad(sigma);
+        if (shape.width + pad * 2.0) * (shape.height + pad * 2.0) > MAX_MASK_PIXELS {
+            draw_rounded(canvas, shape, shadow.radii, &shadow_paint(rgba_color(shadow.color), sigma));
+            return;
+        }
         let Some(mask) = self.shadow_mask(shape, shadow.radii, sigma, pad) else {
             self.skipped += 1;
             return;
@@ -1952,18 +1952,23 @@ impl Painter {
     }
 }
 
+fn shadow_paint(color: Color, sigma: f32) -> SkPaint {
+    let mut paint = SkPaint::default();
+    paint.set_anti_alias(true);
+    paint.set_color(color);
+    if sigma > 0.01 {
+        paint.set_mask_filter(MaskFilter::blur(skia_safe::BlurStyle::Normal, sigma, None));
+    }
+    paint
+}
+
 fn shadow_mask_image(width: i32, height: i32, radii: scene::Radii, sigma: f32, pad: f32) -> Option<Image> {
     let pad_px = pad as i32;
     let mut surface = raster_n32_premul((width + pad_px * 2, height + pad_px * 2))?;
     {
         let canvas = surface.canvas();
         canvas.clear(Color::TRANSPARENT);
-        let mut paint = SkPaint::default();
-        paint.set_anti_alias(true);
-        paint.set_color(Color::WHITE);
-        if sigma > 0.01 {
-            paint.set_mask_filter(MaskFilter::blur(skia_safe::BlurStyle::Normal, sigma, None));
-        }
+        let paint = shadow_paint(Color::WHITE, sigma);
         draw_rounded(canvas, SceneRect::new(pad, pad, width as f32, height as f32), radii, &paint);
     }
     Some(surface.image_snapshot())

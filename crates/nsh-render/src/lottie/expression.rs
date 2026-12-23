@@ -9,7 +9,8 @@ use std::{
 };
 
 use rquickjs::{
-    CatchResultExt, CaughtError, Context, Ctx, FromJs, Function, Persistent, Runtime, convert::Coerced, prelude::Func,
+    CatchResultExt, CaughtError, Context, Ctx, Exception, FromJs, Function, Persistent, Runtime, convert::Coerced,
+    prelude::Func,
 };
 use serde_json::{Value, json};
 
@@ -297,7 +298,7 @@ impl Engine {
         runtime.set_memory_limit(MEMORY_LIMIT);
         runtime.set_max_stack_size(STACK_LIMIT);
         let checks_left = Rc::new(Cell::new(u32::MAX));
-        let counter = checks_left.clone();
+        let (counter, meter) = (checks_left.clone(), checks_left.clone());
         runtime.set_interrupt_handler(Some(Box::new(move || {
             counter.set(counter.get().saturating_sub(1));
             counter.get() == 0
@@ -312,6 +313,15 @@ impl Engine {
                     Func::from(move |id: u32, time: f64| values.sample(id, time)),
                     Func::from(move |id: u32, time: f64| paths.sample_path(id, time)),
                     Func::from(move |id: u32| keys.key_times(id)),
+                    Func::from(move |ctx: Ctx<'_>, size: f64| {
+                        let checks = (size / f64::from(STEPS_PER_CHECK)).ceil() as u32;
+                        meter.set(meter.get().saturating_sub(checks));
+                        if meter.get() == 0 {
+                            Err(Exception::throw_message(&ctx, "the work is too long"))
+                        } else {
+                            Ok(())
+                        }
+                    }),
                 ))?;
                 Ok(Persistent::save(ctx, entry))
             };
@@ -450,7 +460,73 @@ mod tests {
     }
 
     #[test]
+    fn long_work_inside_one_call_is_stopped() {
+        for source in [
+            "var a = []; a.length = 4294967295; a.join('').length",
+            "var a = []; a.length = 4294967295; a.reverse().length",
+            "var a = []; a.length = 4294967295; a.sort().length",
+            "Array.prototype.lastIndexOf.call({ length: 9007199254740991 }, 1)",
+            "var s = 'a'.repeat(5e7); s.indexOf('a'.repeat(2e7) + 'b')",
+            "var s = 'a'.repeat(5e7); while (true) s.indexOf('b')",
+        ] {
+            let error = at(source, 0.0).unwrap_err();
+            assert!(error.contains("steps"), "{source}: {error}");
+        }
+    }
+
+    #[test]
+    fn nothing_an_expression_leaves_behind_changes_a_later_frame() {
+        for source in [
+            "Reflect.n = (Reflect.n || 0) + 1; Reflect.n || 0",
+            "isNaN.n = (isNaN.n || 0) + 1; isNaN.n || 0",
+            "var p = Object.getPrototypeOf(Uint8Array.prototype); p.n = (p.n || 0) + 1; p.n || 0",
+            "var p = Object.getPrototypeOf([][Symbol.iterator]()); p.n = (p.n || 0) + 1; p.n || 0",
+            "var p = (function* () {}).constructor; p.n = (p.n || 0) + 1; p.n || 0",
+            "var p = $bm_sum.constructor.prototype; p.n = (p.n || 0) + 1; p.n || 0",
+            "var c = arguments.callee; c.n = (c.n || 0) + 1; c.n || 0; $bm_rt = c.n || 0",
+            "var before = parseInt('3'); parseInt = function () { return 9; }; before",
+            "Reflect = 5; Object = 6; [3].map(function (n) { return n; })[0]",
+            "var before = typeof Reflect === 'object' ? 1 : 0; delete globalThis.Reflect; before",
+            "var layer = thisComp.layer('Control'); layer.transform.position.value[0] += 1; layer.transform.position[0]",
+        ] {
+            let warm = program(source, json!(4), json!({}));
+            let first = warm.vector(0, 0.0);
+            assert_eq!(first, warm.vector(0, 1.0), "{source}");
+            assert_eq!(first, program(source, json!(4), json!({})).vector(0, 1.0), "{source}");
+        }
+    }
+
+    #[test]
+    fn a_changed_copy_of_another_value_does_not_change_that_layer() {
+        let more = json!({"layers": [
+            {"ty": 3, "nm": "Reader", "ind": 1, "ip": 0, "op": 60, "ks": {"p": {"a": 0, "k": [0, 0],
+                "x": "var v = thisComp.layer('Source').transform.position.value; v[0] += 10; v"}}},
+            {"ty": 3, "nm": "Source", "ind": 2, "ip": 0, "op": 60, "ks": {"p": {"a": 0, "k": [1, 2], "x": "[time, 5]"}}}
+        ]});
+        let program = program("0", json!(0), more);
+        assert_eq!(program.vector(0, 20.0).unwrap(), [12.0, 5.0]);
+        assert_eq!(program.vector(1, 20.0).unwrap(), [2.0, 5.0]);
+    }
+
+    #[test]
+    fn layers_that_read_each_other_give_the_same_value_from_any_start_frame() {
+        let read = |other: &str| format!("thisComp.layer('{other}').transform.rotation.valueAtTime(time - 0.1) + 1");
+        let turned = |name: &str, other: &str| json!({"ty": 3, "nm": name, "ip": 0, "op": 60, "ks": {"r": {"a": 0, "k": 0, "x": read(other)}}});
+        let more = json!({"layers": [turned("A", "B"), turned("B", "A")]});
+        let warm = program("0", json!(0), more.clone());
+        for frame in 0..8 {
+            for id in [0, 1] {
+                let cold = program("0", json!(0), more.clone()).vector(id, f64::from(frame)).unwrap();
+                assert_eq!(warm.vector(id, f64::from(frame)).unwrap(), cold, "value {id} at frame {frame}");
+            }
+        }
+    }
+
+    #[test]
     fn the_clock_and_unseeded_chance_are_out_of_reach() {
+        for name in ["Date", "performance", "Atomics", "SharedArrayBuffer"] {
+            assert_eq!(at(&format!("typeof {name} === 'undefined' ? 1 : 0"), 0.0).unwrap(), [1.0], "{name}");
+        }
         assert!(at("Date.now()", 0.0).unwrap_err().contains("Date"));
         assert!(at("new Function('return typeof Date')() === 'undefined' ? 1 : 0", 0.0).unwrap() == [1.0]);
         assert!(at("Math.random()", 0.0).unwrap_err().contains("random()"));

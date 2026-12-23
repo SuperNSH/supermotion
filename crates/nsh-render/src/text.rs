@@ -1,5 +1,6 @@
 use std::{
-    cell::{Cell, RefCell},
+    cell::{Cell, RefCell, RefMut},
+    rc::Rc,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -7,6 +8,7 @@ use std::{
 };
 
 use nsh_scene::display::ParagraphLayout;
+use rustc_hash::FxHashMap;
 
 use nsh_core::{
     AttachmentAlignments, AttributedText, DecorationStyle, EllipsizeMode, FontExtent, FontFeatureSettings, FontVariant,
@@ -31,24 +33,51 @@ use crate::{
 
 // why: Skia needs a finite layout width.
 const NATURAL_WIDTH: f32 = 1.0e7;
+const MAX_SHAPED: usize = 1024;
 
 static FALLBACK_WARNED: AtomicBool = AtomicBool::new(false);
 
-pub struct SkiaPrepared {
-    spec: Arc<ParagraphSpec>,
+pub struct SkiaPrepared(Rc<ShapedParagraph>);
+
+struct ShapedParagraph {
+    spec: ParagraphSpec,
     paragraph: RefCell<Paragraph>,
-    measured: Cell<Option<(f32, f32, f32)>>,
+    wrapped_at: Cell<Option<f32>>,
+    natural_size: Cell<Option<Size<Points>>>,
+    laid_out: RefCell<Option<(Size<Points>, TextLayout)>>,
+}
+
+impl ShapedParagraph {
+    fn wrap_width(&self, width: Points) -> f32 {
+        if self.spec.no_wrap { NATURAL_WIDTH } else { width.0.max(1.0) }
+    }
+
+    fn wrapped(&self, width: f32) -> RefMut<'_, Paragraph> {
+        let mut paragraph = self.paragraph.borrow_mut();
+        if self.wrapped_at.replace(Some(width)) != Some(width) {
+            paragraph.layout(width);
+        }
+        paragraph
+    }
+
+    fn measure(&self, wrap: f32) -> Size<Points> {
+        let paragraph = self.wrapped(wrap);
+        let natural = paragraph.max_intrinsic_width();
+        let width = if self.spec.no_wrap { natural } else { natural.min(wrap) };
+        Size::new(Points(width), Points(paragraph.height()))
+    }
 }
 
 impl std::fmt::Debug for SkiaPrepared {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SkiaPrepared").field("text", &self.spec.text).field("runs", &self.spec.runs.len()).finish()
+        f.debug_struct("SkiaPrepared").field("text", &self.0.spec.text).field("runs", &self.0.spec.runs.len()).finish()
     }
 }
 
 pub struct SkiaTextEngine {
     registry: Arc<FontRegistry>,
     fonts: RefCell<FontSet>,
+    shaped: RefCell<FxHashMap<u64, Rc<ShapedParagraph>>>,
     warn: bool,
     warned: RefCell<Vec<String>>,
 }
@@ -74,7 +103,13 @@ impl SkiaTextEngine {
 
     pub fn with_fonts(registry: Arc<FontRegistry>) -> Self {
         let fonts = FontSet::new(registry.system_fonts());
-        Self { registry, fonts: RefCell::new(fonts), warn: true, warned: RefCell::new(Vec::new()) }
+        Self {
+            registry,
+            fonts: RefCell::new(fonts),
+            shaped: RefCell::default(),
+            warn: true,
+            warned: RefCell::new(Vec::new()),
+        }
     }
 
     pub fn warnings(mut self, enabled: bool) -> Self {
@@ -83,8 +118,7 @@ impl SkiaTextEngine {
     }
 
     pub fn range_boxes(&self, prepared: &SkiaPrepared, width: Points, ranges: &[(u32, u32)]) -> Vec<Option<TextArea>> {
-        let mut paragraph = prepared.paragraph.borrow_mut();
-        paragraph.layout(if prepared.spec.no_wrap { NATURAL_WIDTH } else { width.0.max(1.0) });
+        let paragraph = prepared.0.wrapped(prepared.0.wrap_width(width));
         ranges
             .iter()
             .map(|(start, end)| {
@@ -101,7 +135,9 @@ impl SkiaTextEngine {
     }
 
     fn sync_fonts(&self) {
-        self.fonts.borrow_mut().sync(&self.registry, self.registry.version());
+        if self.fonts.borrow_mut().sync(&self.registry, self.registry.version()) {
+            self.shaped.borrow_mut().clear();
+        }
     }
 
     fn warn_unknown(&self, spec: &ParagraphSpec, fonts: &FontSet) {
@@ -149,40 +185,38 @@ impl TextEngine for SkiaTextEngine {
         self.sync_fonts();
         let fonts = self.fonts.borrow();
         let ascents = attachment_ascents(&fonts, text, alignments);
-        let spec = Arc::new(ParagraphSpec::from_attributed(text).with_ascents(&ascents));
-        self.warn_unknown(&spec, &fonts);
-        self.warn_fallback(&spec, &fonts);
-        let paragraph = build_paragraph(&fonts, &spec);
-        SkiaPrepared { spec, paragraph: RefCell::new(paragraph), measured: Cell::new(None) }
-    }
-
-    fn measure(&self, prepared: &SkiaPrepared, max_width: Option<Points>) -> Size<Points> {
-        let wrap = match max_width {
-            Some(width) if !prepared.spec.no_wrap => width.0.max(1.0),
-            _ => NATURAL_WIDTH,
-        };
-        if let Some((cached, width, height)) = prepared.measured.get()
-            && cached == wrap
-        {
-            return Size::new(Points(width), Points(height));
+        let spec = ParagraphSpec::from_attributed(text).with_ascents(&ascents);
+        let mut hash = Fnv::new();
+        spec.hash_into(&mut hash);
+        let mut shaped = self.shaped.borrow_mut();
+        if shaped.len() >= MAX_SHAPED {
+            shaped.clear();
         }
-        let mut paragraph = prepared.paragraph.borrow_mut();
-        paragraph.layout(wrap);
-        let width = if prepared.spec.no_wrap {
-            paragraph.max_intrinsic_width()
-        } else {
-            paragraph.max_intrinsic_width().min(wrap)
-        };
-        let height = paragraph.height();
-        prepared.measured.set(Some((wrap, width, height)));
-        Size::new(Points(width), Points(height))
+        let paragraph = shaped.entry(hash.finish()).or_insert_with(|| {
+            self.warn_unknown(&spec, &fonts);
+            self.warn_fallback(&spec, &fonts);
+            Rc::new(ShapedParagraph {
+                paragraph: RefCell::new(build_paragraph(&fonts, &spec)),
+                spec,
+                wrapped_at: Cell::new(None),
+                natural_size: Cell::new(None),
+                laid_out: RefCell::new(None),
+            })
+        });
+        SkiaPrepared(Rc::clone(paragraph))
     }
 
-    fn first_baseline(&self, prepared: &SkiaPrepared, width: Points) -> Option<Points> {
-        let wrap = if prepared.spec.no_wrap { NATURAL_WIDTH } else { width.0.max(1.0) };
-        let mut paragraph = prepared.paragraph.borrow_mut();
-        paragraph.layout(wrap);
-        Some(Points(paragraph.alphabetic_baseline()))
+    fn measure(&self, SkiaPrepared(prepared): &SkiaPrepared, max_width: Option<Points>) -> Size<Points> {
+        if let Some(width) = max_width {
+            return prepared.measure(prepared.wrap_width(width));
+        }
+        let size = prepared.natural_size.get().unwrap_or_else(|| prepared.measure(NATURAL_WIDTH));
+        prepared.natural_size.set(Some(size));
+        size
+    }
+
+    fn first_baseline(&self, SkiaPrepared(prepared): &SkiaPrepared, width: Points) -> Option<Points> {
+        Some(Points(prepared.wrapped(prepared.wrap_width(width)).alphabetic_baseline()))
     }
 
     // why: SkParagraph breaks lines greedily, so widths between the measured one and its maximum wrap alike.
@@ -194,11 +228,15 @@ impl TextEngine for SkiaTextEngine {
         false
     }
 
-    fn layout(&self, prepared: &SkiaPrepared, size: Size<Points>) -> TextLayout {
-        let spec = prepared.spec.clone();
-        let mut paragraph = prepared.paragraph.borrow_mut();
-        let wrap = if spec.no_wrap { NATURAL_WIDTH } else { size.width.0.max(1.0) };
-        paragraph.layout(wrap);
+    fn layout(&self, SkiaPrepared(prepared): &SkiaPrepared, size: Size<Points>) -> TextLayout {
+        if let Some((held, layout)) = &*prepared.laid_out.borrow()
+            && *held == size
+        {
+            return layout.clone();
+        }
+        let spec = &prepared.spec;
+        let wrap = prepared.wrap_width(size.width);
+        let paragraph = prepared.wrapped(wrap);
         let lines = collect_lines(&spec.text, &paragraph);
         let shift = if spec.no_wrap {
             let text_width = paragraph.max_intrinsic_width();
@@ -217,7 +255,9 @@ impl TextEngine for SkiaTextEngine {
             attachments: placeholder_points(&paragraph, &spec.placeholders, shift),
             raised_attachments: spec.raised_attachments(),
         };
-        TextLayout(Arc::new(layout))
+        let layout = TextLayout(Arc::new(layout));
+        *prepared.laid_out.borrow_mut() = Some((size, layout.clone()));
+        layout
     }
 
     fn lines(&self, layout: &TextLayout) -> Vec<TextLine> {
@@ -1036,6 +1076,46 @@ mod tests {
     #[test]
     fn a_font_list_where_nothing_resolves_warns_about_each_name() {
         assert_eq!(warnings_for("Nope, Nada"), 2);
+    }
+
+    #[test]
+    fn a_text_seen_before_is_not_shaped_again_and_lays_out_as_a_new_one_does() {
+        let text = AttributedText { text: "One two three four five six".to_owned(), ..Default::default() };
+        let engine = SkiaTextEngine::new();
+        let first = engine.prepare(&text);
+        for width in [60.0, 400.0, 90.5, 60.0] {
+            let again = engine.prepare(&text);
+            assert!(Rc::ptr_eq(&first.0, &again.0));
+            let size = engine.measure(&again, Some(Points(width)));
+            let new = SkiaTextEngine::new();
+            let fresh = new.prepare(&text);
+            assert_eq!(size, new.measure(&fresh, Some(Points(width))), "at {width}");
+            assert_eq!(engine.first_baseline(&again, size.width), new.first_baseline(&fresh, size.width));
+            let (held, laid) = (engine.layout(&again, size), new.layout(&fresh, size));
+            assert_eq!(format!("{held:?}"), format!("{laid:?}"), "at {width}");
+            assert_eq!(engine.measure(&again, None), new.measure(&fresh, None));
+        }
+    }
+
+    #[test]
+    fn a_font_that_arrives_later_is_used_by_a_text_seen_before() {
+        use nsh_core::{FontFamily, TextSpan};
+        let registry = Arc::new(FontRegistry::new(false));
+        let engine = SkiaTextEngine::with_fonts(registry.clone());
+        let style = ResolvedTextStyle { font_family: Some(FontFamily::new("Custom")), ..Default::default() };
+        let text = AttributedText {
+            text: "MMMM".to_owned(),
+            spans: vec![TextSpan { start: 0, end: 4, style }],
+            ..Default::default()
+        };
+        let before = engine.measure(&engine.prepare(&text), None);
+        registry
+            .register(include_bytes!("../../supermotion/tests/fixtures/fonts/Custom.ttf"))
+            .expect("Custom is a font");
+        let after = engine.measure(&engine.prepare(&text), None);
+        let new = SkiaTextEngine::with_fonts(registry);
+        assert_ne!(before, after);
+        assert_eq!(after, new.measure(&new.prepare(&text), None));
     }
 
     #[test]

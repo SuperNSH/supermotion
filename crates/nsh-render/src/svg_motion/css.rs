@@ -1,4 +1,7 @@
-use std::{collections::BTreeMap, rc::Rc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    rc::Rc,
+};
 
 use roxmltree::Node;
 
@@ -349,24 +352,28 @@ impl Selector {
     }
 
     fn matches(&self, node: Node) -> bool {
-        self.matches_up_to(self.parts.len() - 1, node)
+        self.matches_up_to(self.parts.len() - 1, node, &mut BTreeSet::new())
     }
 
-    fn matches_up_to(&self, last: usize, node: Node) -> bool {
+    fn matches_up_to(&self, last: usize, node: Node, failed: &mut BTreeSet<(usize, usize)>) -> bool {
         let (combinator, compound) = &self.parts[last];
-        if !compound.matches(node) {
+        if !compound.matches(node) || failed.contains(&(last, node.id().get_usize())) {
             return false;
         }
         if last == 0 {
             return true;
         }
-        let before = |node| self.matches_up_to(last - 1, node);
-        match combinator {
+        let before = |node| self.matches_up_to(last - 1, node, failed);
+        let is_found = match combinator {
             Combinator::Descendant => node.ancestors().skip(1).filter(Node::is_element).any(before),
             Combinator::Child => node.parent_element().is_some_and(before),
             Combinator::Next => node.prev_sibling_element().is_some_and(before),
             Combinator::Later => node.prev_siblings().skip(1).filter(Node::is_element).any(before),
+        };
+        if !is_found {
+            failed.insert((last, node.id().get_usize()));
         }
+        is_found
     }
 }
 
@@ -524,8 +531,8 @@ impl Test {
                 } else {
                     node.prev_siblings().filter(counts).count()
                 } as i64;
-                let past = index - offset;
-                if *step == 0 { past == 0 } else { past % step == 0 && past / step >= 0 }
+                let past = index.saturating_sub(*offset);
+                past == 0 || (past.checked_rem(*step) == Some(0) && (past > 0) == (*step > 0))
             }
             Self::Not(inside) => !inside.matches(node),
         }
@@ -564,6 +571,7 @@ mod tests {
             ("rect ~ circle", ["gray", "gray", "red", "red"]),
             ("svg [data-n='3']", ["gray", "gray", "gray", "red"]),
             ("g :last-child", ["gray", "gray", "gray", "red"]),
+            ("circle:nth-child(-n-9223372036854775807)", ["gray", "gray", "gray", "gray"]),
             ("circle:hover", ["gray", "gray", "gray", "gray"]),
         ] {
             assert_eq!(told(&fills(&format!("{selector}{{fill:red}}").replace('>', "&gt;"))), expected, "{selector}");
@@ -575,6 +583,19 @@ mod tests {
         assert_eq!(told(&fills("#row .dot{fill:red}.dot{fill:blue}"))[0], "red");
         assert_eq!(told(&fills(".dot{fill:red}.dot{fill:blue}"))[0], "blue");
         assert_eq!(told(&fills(".dot{fill:red!important}#row .dot{fill:blue}"))[0], "red");
+    }
+
+    #[test]
+    fn a_long_selector_that_never_matches_ends_quickly() {
+        for (selector, body) in [
+            (format!("text {}circle", "g ".repeat(12)), format!("{}<circle/>{}", "<g>".repeat(60), "</g>".repeat(60))),
+            (format!("text ~ {}circle", "g ~ ".repeat(12)), format!("{}<circle/>", "<g/>".repeat(60))),
+        ] {
+            let source = format!("<svg><style>{selector}{{fill:red}}</style>{body}</svg>");
+            let document = Document::parse(&source).expect("an SVG");
+            let circle = document.descendants().find(|node| node.has_tag_name("circle")).expect("a circle");
+            assert_eq!(Sheet::read(document.root_element()).specified(circle, "fill"), None);
+        }
     }
 
     #[test]

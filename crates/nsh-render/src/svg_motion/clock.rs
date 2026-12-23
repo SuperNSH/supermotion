@@ -85,8 +85,17 @@ impl Ord for Time {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Follower {
+    clock: usize,
+    begins: bool,
+    edge: Edge,
+    offset: f64,
+}
+
 struct Timeline<'a> {
     clocks: &'a [Clock],
+    followers: Vec<Vec<Follower>>,
     queue: BTreeMap<(Time, usize), Event>,
     queued: usize,
     intervals: Vec<Vec<Interval>>,
@@ -127,9 +136,25 @@ impl Clock {
     }
 }
 
+fn followers(clocks: &[Clock]) -> Vec<Vec<Follower>> {
+    let mut followers = vec![Vec::new(); clocks.len()];
+    for (index, clock) in clocks.iter().enumerate() {
+        let lists = [(true, Some(&clock.begins)), (false, clock.ends.as_ref())];
+        for (begins, moment) in
+            lists.into_iter().flat_map(|(begins, list)| list.into_iter().flatten().map(move |m| (begins, m)))
+        {
+            if let Moment::After { clock: source, edge, offset } = *moment {
+                followers[source].push(Follower { clock: index, begins, edge, offset });
+            }
+        }
+    }
+    followers
+}
+
 pub(super) fn intervals(clocks: &[Clock], until: f64) -> Vec<Vec<Interval>> {
     let mut timeline = Timeline {
         clocks,
+        followers: followers(clocks),
         queue: BTreeMap::new(),
         queued: 0,
         intervals: vec![Vec::new(); clocks.len()],
@@ -219,32 +244,21 @@ impl Timeline<'_> {
     }
 
     fn tell(&mut self, source: usize, started: bool) {
-        let clocks = self.clocks;
         let interval = self.intervals[source].len() - 1;
         let Interval { begin, end } = self.intervals[source][interval];
-        for (index, clock) in clocks.iter().enumerate() {
-            let lists = [(true, Some(&clock.begins)), (false, clock.ends.as_ref())];
-            for (begins, moment) in
-                lists.into_iter().flat_map(|(begins, list)| list.into_iter().flatten().map(move |m| (begins, m)))
-            {
-                let Moment::After { clock: base, edge, offset } = moment else {
-                    continue;
-                };
-                if *base != source {
-                    continue;
-                }
-                let cause = Some(Cause { clock: source, interval, end });
-                match edge {
-                    Edge::Begin if started => self.queue(begin + offset, Event { clock: index, begins, cause: None }),
-                    Edge::End if !started => self.queue(end + offset, Event { clock: index, begins, cause }),
-                    Edge::Repeat(count) if started => {
-                        let at = begin + f64::from(*count) * clocks[source].duration.unwrap_or(f64::INFINITY);
-                        if at < end {
-                            self.queue(at + offset, Event { clock: index, begins, cause });
-                        }
+        for follower in 0..self.followers[source].len() {
+            let Follower { clock, begins, edge, offset } = self.followers[source][follower];
+            let cause = Some(Cause { clock: source, interval, end });
+            match edge {
+                Edge::Begin if started => self.queue(begin + offset, Event { clock, begins, cause: None }),
+                Edge::End if !started => self.queue(end + offset, Event { clock, begins, cause }),
+                Edge::Repeat(count) if started => {
+                    let at = begin + f64::from(count) * self.clocks[source].duration.unwrap_or(f64::INFINITY);
+                    if at < end {
+                        self.queue(at + offset, Event { clock, begins, cause });
                     }
-                    _ => {}
                 }
+                _ => {}
             }
         }
     }
@@ -340,6 +354,15 @@ mod tests {
         let mut kept = clocks.to_vec();
         kept[0].restart = Restart::WhenNotActive;
         assert_eq!(told(&kept, 9.0), [vec![(0.0, 4.0)], vec![(4.0, 5.0)]]);
+    }
+
+    #[test]
+    fn many_animations_that_start_together_are_timed_quickly() {
+        let mut clocks = vec![clock(vec![Moment::At(0.0)], 1.0); 20_000];
+        clocks.push(clock(vec![after(3, Edge::End, 0.5)], 1.0));
+        let start = std::time::Instant::now();
+        assert_eq!(told(&clocks, 9.0)[20_000], [(1.5, 2.5)]);
+        assert!(start.elapsed().as_secs() < 5);
     }
 
     #[test]

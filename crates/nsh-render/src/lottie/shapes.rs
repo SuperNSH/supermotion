@@ -448,6 +448,7 @@ fn evaluate(items: &[ShapeItem], cx: &Cx<'_>, time: f64, arena: &mut Vec<Geom>) 
                 continue;
             }
             ShapeItem::Paint(paint) => {
+                scope.leaves.iter().try_for_each(|(index, _)| cx.count_points(points_of(&arena[*index]).max(1)))?;
                 scope.nodes.push(Node::Paint(PaintNode {
                     leaves: scope.leaves.clone(),
                     style: paint.color.at(cx, time),
@@ -459,13 +460,16 @@ fn evaluate(items: &[ShapeItem], cx: &Cx<'_>, time: f64, arena: &mut Vec<Geom>) 
                 continue;
             }
             ShapeItem::Modify(modifier) => {
-                modify(modifier, cx, time, &scope.leaves, arena);
+                modify(modifier, cx, time, &scope.leaves, arena)?;
                 continue;
             }
             ShapeItem::Merge(mode) => {
                 let placed: Vec<Geom> =
                     scope.leaves.iter().map(|(index, matrix)| transform_geom(&arena[*index], matrix)).collect();
                 scope = Scope::default();
+                if *mode != MergeMode::Merge {
+                    cx.count_joined(placed.iter().map(points_of).sum())?;
+                }
                 merge_geoms(&placed, *mode).map_err(|error| format!("Lottie: {error}"))?
             }
             ShapeItem::Repeat(repeat) => {
@@ -473,13 +477,18 @@ fn evaluate(items: &[ShapeItem], cx: &Cx<'_>, time: f64, arena: &mut Vec<Geom>) 
                 continue;
             }
         };
+        cx.count_points(points_of(&geom))?;
         scope.leaves.push((arena.len(), IDENTITY));
         arena.push(geom);
     }
     Ok(scope)
 }
 
-fn modify(modifier: &Modifier, cx: &Cx<'_>, time: f64, leaves: &[LeafRef], arena: &mut [Geom]) {
+fn points_of(geom: &Geom) -> usize {
+    geom.iter().map(|contour| contour.points.len()).sum()
+}
+
+fn modify(modifier: &Modifier, cx: &Cx<'_>, time: f64, leaves: &[LeafRef], arena: &mut [Geom]) -> Result<(), String> {
     let used: Vec<bool> = {
         let mut used = vec![false; arena.len()];
         leaves.iter().for_each(|(index, _)| used[*index] = true);
@@ -503,12 +512,17 @@ fn modify(modifier: &Modifier, cx: &Cx<'_>, time: f64, leaves: &[LeafRef], arena
             let ridges = cx.num(ridges, time).clamp(0.0, MAX_RIDGES);
             let smooth = cx.num(points, time) == 2.0;
             let size = cx.num(size, time);
+            let points: usize = geoms.iter().map(|geom| points_of(geom)).sum();
+            cx.count_points(points.saturating_mul(ridges as usize + 1))?;
             geoms.iter_mut().for_each(|geom| zig_zag(geom, size, ridges, smooth));
         }
         Modifier::Offset { amount, join, miter } => {
+            let mut contours = geoms.iter().flat_map(|geom| geom.iter());
+            contours.try_for_each(|contour| cx.count_joined(contour.points.len()))?;
             offset_geoms(&mut geoms, cx.num(amount, time), *join, cx.num(miter, time));
         }
     }
+    Ok(())
 }
 
 fn stroke_at(stroke: &StrokeDef, cx: &Cx<'_>, time: f64) -> StrokeStyle {
@@ -533,6 +547,8 @@ fn repeat_scope(
     let shapes = source.leaves.len() + source.nodes.iter().map(Node::count).sum::<usize>();
     cx.count_repeated(shapes.saturating_mul(copies.len()))?;
     let mut scope = Scope::default();
+    let points: usize = source.leaves.iter().map(|(index, _)| points_of(&arena[*index])).sum();
+    cx.count_points(points.saturating_mul(copies.len()))?;
     for (matrix, alpha) in copies {
         let base = arena.len();
         for (index, own) in &source.leaves {

@@ -487,3 +487,32 @@ fn a_group_transform_that_overflows_is_an_error() {
     let error = expect_error(still(&animation(json!([shapes(json!([group]))]), json!({})), 0.0));
     assert!(error.contains("not finite"), "{error}");
 }
+
+#[test]
+fn a_frame_that_multiplies_its_layers_is_refused() {
+    let uses = |next: usize| json!(vec![json!({"ty": 0, "refId": format!("c{next}"), "w": 16, "h": 16}); 8]);
+    let mut assets: Vec<Value> =
+        (0..5).map(|index| json!({"id": format!("c{index}"), "layers": uses(index + 1)})).collect();
+    assets.push(json!({"id": "c5", "layers": [{"ty": 3, "nm": "End"}]}));
+    let error = expect_error(still(&animation(uses(0), json!({"assets": assets})), 0.0));
+    assert!(error.contains("20000 layers"), "{error}");
+}
+
+#[test]
+fn shapes_with_too_many_points_are_refused() {
+    let star = |points: u32| json!({"ty": "sr", "sy": 1, "pt": {"k": points}, "p": {"k": [8, 8]}, "or": {"k": 6}, "ir": {"k": 3}});
+    let zig_zag = json!({"ty": "zz", "s": {"k": 1}, "r": {"k": 900}});
+    let error = expect_error(still(&animation(json!([shapes(json!([star(9999), zig_zag]))]), json!({})), 0.0));
+    assert!(error.contains("2000000 points"), "{error}");
+    let offset = json!({"ty": "op", "a": {"k": 1}});
+    let error = expect_error(still(&animation(json!([shapes(json!([star(9999), offset]))]), json!({})), 0.0));
+    assert!(error.contains("offset") && error.contains("too many points"), "{error}");
+}
+
+#[test]
+fn an_outline_without_a_size_draws_nothing() {
+    let mut layer = shapes(json!([rect(4.0, 4.0, 8.0, 8.0), fill([0.0, 0.0, 1.0])]));
+    let bare = draw(json!([layer]));
+    layer["sy"] = json!([{"ty": 0, "nm": "Stroke", "c": {"k": [1, 0, 0, 1]}, "s": {"k": 0}}]);
+    assert_eq!(draw(json!([layer])), bare);
+}

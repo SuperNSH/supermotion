@@ -831,7 +831,7 @@ impl Selector {
 
     fn by_expression(&self, cx: &Cx<'_>, time: f64, unit: usize, total: usize) -> [f64; 3] {
         let raw = self.amount.track.sample(time);
-        let (Some(id), Some(program)) = (self.amount.expression, cx.program) else {
+        let (Some(id), Some(program), false) = (self.amount.expression, cx.program, cx.has_failed()) else {
             return [raw.first().copied().unwrap_or(0.0) / 100.0; 3];
         };
         let scope = Scope { text_index: unit as f64 + 1.0, text_total: total as f64, selector_value: 100.0 };

@@ -3,7 +3,6 @@ use std::{
     sync::Arc,
 };
 
-use base64::Engine as _;
 use serde_json::{Value, json};
 
 use super::{
@@ -18,6 +17,7 @@ use super::{
 use crate::runtime_shader::decode_image_pixels;
 
 const MAX_PRECOMP_DEPTH: usize = 16;
+const MAX_PARENTS: usize = 512;
 const CLOSED_ON_PATH_SINCE: [u32; 3] = [4, 4, 18];
 const UNIT_COLORS_SINCE: [u32; 3] = [4, 1, 9];
 
@@ -143,8 +143,8 @@ fn close_path(prop: Option<&mut Value>, closed: &Value) {
         return;
     };
     each_value(prop, &|value| {
-        let path = if value.is_array() { &mut value[0] } else { value };
-        if let Some(path) = path.as_object_mut() {
+        let path = if value.is_array() { value.get_mut(0) } else { Some(value) };
+        if let Some(path) = path.and_then(Value::as_object_mut) {
             path.insert("c".to_owned(), closed.clone());
         }
     });
@@ -205,35 +205,6 @@ pub(super) fn join_path(parts: &[&str]) -> String {
         }
     }
     out
-}
-
-pub(super) fn decode_data_uri(uri: &str) -> Result<Vec<u8>, String> {
-    let rest = uri.strip_prefix("data:").ok_or("not a data URI")?;
-    let (meta, payload) = rest.split_once(',').ok_or("data URI is missing ','")?;
-    if !meta.to_ascii_lowercase().ends_with(";base64") {
-        return percent_decode(payload);
-    }
-    let compact: String = payload.chars().filter(|ch| !ch.is_ascii_whitespace()).collect();
-    base64::engine::general_purpose::STANDARD
-        .decode(compact.as_bytes())
-        .map_err(|error| format!("invalid base64 data URI: {error}"))
-}
-
-fn percent_decode(input: &str) -> Result<Vec<u8>, String> {
-    let mut out = Vec::with_capacity(input.len());
-    let mut bytes = input.bytes();
-    while let Some(byte) = bytes.next() {
-        if byte != b'%' {
-            out.push(byte);
-            continue;
-        }
-        let mut nibble = || bytes.next().and_then(|digit| char::from(digit).to_digit(16));
-        let (Some(high), Some(low)) = (nibble(), nibble()) else {
-            return Err("invalid percent-encoding in data URI".to_owned());
-        };
-        out.push((high * 16 + low) as u8);
-    }
-    Ok(out)
 }
 
 fn hex_triplet(text: &str) -> Option<[f64; 3]> {
@@ -320,8 +291,11 @@ impl<'a> Reader<'a> {
             while let Some(parent) = above {
                 above = comp.layers[parent].parent;
                 steps += 1;
-                if steps > comp.layers.len() {
-                    return Err(format!("Lottie: layer {:?}: its parent layers form a loop", comp.layers[index].name));
+                if steps > MAX_PARENTS {
+                    let name = &comp.layers[index].name;
+                    return Err(format!(
+                        "Lottie: layer {name:?}: its parent layers form a loop, or are more than {MAX_PARENTS}"
+                    ));
                 }
             }
         }
@@ -501,6 +475,15 @@ mod tests {
     }
 
     #[test]
+    fn a_very_long_chain_of_parents_is_refused() {
+        let chain = |count: usize| -> Vec<Value> {
+            (0..count).map(|index| json!({"ty": 3, "ind": index, "parent": (index > 0).then(|| index - 1)})).collect()
+        };
+        assert!(comp(json!({"layers": chain(500)})).is_ok());
+        assert!(failure(json!({"layers": chain(100_000)})).contains("more than 512"));
+    }
+
+    #[test]
     fn a_precomposition_inside_itself_is_refused() {
         let inner = json!([{"ty": 0, "nm": "Again", "refId": "loop"}]);
         let error = failure(json!({"assets": [{"id": "loop", "layers": inner}], "layers": inner}));
@@ -532,15 +515,15 @@ mod tests {
     }
 
     #[test]
-    fn paths_join_with_one_slash() {
-        assert_eq!(join_path(&["art/", "/images/", "a.png"]), "art/images/a.png");
-        assert_eq!(join_path(&["", "images", "a.png"]), "images/a.png");
+    fn an_old_file_with_an_empty_path_does_not_panic() {
+        let mut root = json!({"v": "4.1.5", "layers": [{"ty": 4, "shapes": [{"ty": "sh", "ks": {"k": []}}]}]});
+        modernize(root.as_object_mut().unwrap());
+        assert_eq!(root["layers"][0]["shapes"][0]["ks"]["k"], json!([]));
     }
 
     #[test]
-    fn data_uris_may_be_base64_or_percent_encoded() {
-        assert_eq!(decode_data_uri("data:text/plain;base64,aGk=").unwrap(), b"hi");
-        assert_eq!(decode_data_uri("data:,a%20b").unwrap(), b"a b");
-        assert!(decode_data_uri("data:,a%2").is_err());
+    fn paths_join_with_one_slash() {
+        assert_eq!(join_path(&["art/", "/images/", "a.png"]), "art/images/a.png");
+        assert_eq!(join_path(&["", "images", "a.png"]), "images/a.png");
     }
 }

@@ -5,7 +5,6 @@ use std::{
     time::SystemTime,
 };
 
-use base64::Engine as _;
 use nsh_render::{
     FontRegistry, SkiaImage, SkiaImageContext, SkiaImageSource,
     runtime_shader::{
@@ -133,6 +132,7 @@ struct State {
     slots: FxHashMap<String, (String, Arc<str>)>,
     assets: Lru<CachedAsset>,
     rendered: Lru<Arc<Pixels>>,
+    has_animated_svg: bool,
 }
 
 impl State {
@@ -221,6 +221,17 @@ impl SkslShaders {
         match failure {
             Some(error) => Err(error),
             None => Ok(()),
+        }
+    }
+
+    pub(crate) fn drew_animated_svg(&self) -> bool {
+        self.lock().has_animated_svg
+    }
+
+    fn note_animation(&self, image: &[u8]) {
+        let svg = nsh_core::svg::sniff(image).then(|| std::str::from_utf8(image).ok()).flatten();
+        if svg.is_some_and(nsh_render::is_animated_svg) {
+            self.lock().has_animated_svg = true;
         }
     }
 
@@ -405,6 +416,7 @@ impl SkslShaders {
         if let Some(cached) = self.lock().assets.get(&cache_key).cloned() {
             return Ok((cached.pixels, cached.hash));
         }
+        self.note_animation(svg.as_bytes());
         let pixels = Arc::new(
             rasterize_svg_pixels(svg.as_bytes(), Some(fonts), target_size)
                 .map_err(|message| Error::invalid(format!("RuntimeShader: image {name:?}: {message}")))?,
@@ -425,13 +437,14 @@ impl SkslShaders {
         let font_tag = format!("{}:{}", u8::from(fonts.system_fonts()), fonts.version());
 
         if src.starts_with("data:") {
-            let bytes = decode_data_uri(src)
+            let bytes = nsh_render::decode_data_uri(src)
                 .map_err(|message| Error::invalid(format!("RuntimeShader: image {name:?}: {message}")))?;
             let content_hash = blake3::hash(&bytes).to_hex().to_string();
             let cache_key = format!("data:{content_hash}:{size_tag}:{font_tag}");
             if let Some(cached) = self.lock().assets.get(&cache_key).cloned() {
                 return Ok((cached.pixels, cached.hash));
             }
+            self.note_animation(&bytes);
             let pixels = Arc::new(
                 decode_image_pixels(&bytes, Some(fonts), target_size)
                     .map_err(|message| Error::invalid(format!("RuntimeShader: image {name:?}: {message}")))?,
@@ -467,6 +480,7 @@ impl SkslShaders {
         } else {
             format!("img-file:{content_hash}")
         };
+        self.note_animation(&bytes);
         let pixels = Arc::new(
             decode_image_pixels(&bytes, Some(fonts), target_size)
                 .map_err(|message| Error::invalid(format!("RuntimeShader: image {name:?}: {message}")))?,
@@ -498,49 +512,6 @@ fn resolve_asset_path(src: &str, assets: &AssetResolver, name: &str) -> Result<P
         return Err(Error::invalid(format!("RuntimeShader: image {name:?} not found at {}", path.display())));
     }
     Ok(path)
-}
-
-pub(crate) fn decode_data_uri(uri: &str) -> Result<Vec<u8>, String> {
-    let rest = uri.strip_prefix("data:").ok_or("not a data URI")?;
-    let (meta, payload) = rest.split_once(',').ok_or("data URI is missing ','")?;
-    if meta.to_ascii_lowercase().ends_with(";base64") {
-        let compact: String = payload.chars().filter(|ch| !ch.is_ascii_whitespace()).collect();
-        base64::engine::general_purpose::STANDARD
-            .decode(compact.as_bytes())
-            .map_err(|error| format!("invalid base64 data URI: {error}"))
-    } else {
-        percent_decode(payload)
-    }
-}
-
-fn percent_decode(input: &str) -> Result<Vec<u8>, String> {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            if i + 2 >= bytes.len() {
-                return Err("truncated percent-encoding in data URI".to_owned());
-            }
-            let hi = hex_nibble(bytes[i + 1])?;
-            let lo = hex_nibble(bytes[i + 2])?;
-            out.push(hi * 16 + lo);
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    Ok(out)
-}
-
-fn hex_nibble(b: u8) -> Result<u8, String> {
-    match b {
-        b'0'..=b'9' => Ok(b - b'0'),
-        b'a'..=b'f' => Ok(b - b'a' + 10),
-        b'A'..=b'F' => Ok(b - b'A' + 10),
-        _ => Err("invalid percent-encoding in data URI".to_owned()),
-    }
 }
 
 fn parse_uniforms(

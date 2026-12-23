@@ -1,4 +1,4 @@
-(function (json, sample, samplePath, keyTimes) {
+(function (json, sample, samplePath, keyTimes, charge) {
   "use strict";
   const root = JSON.parse(json);
   const fps = root.fr;
@@ -8,11 +8,13 @@
   const EASE_SPLITS = 48;
   const VELOCITY_STEP = 0.001;
   const MEMO_LIMIT = 4096;
+  const FREE_LENGTH = 1024;
   let memo = new Map();
+  let used = new Set();
 
-  delete globalThis.Date;
-  delete globalThis.WeakRef;
-  delete globalThis.FinalizationRegistry;
+  for (const name of ["Date", "performance", "WeakRef", "FinalizationRegistry", "Atomics", "SharedArrayBuffer"]) {
+    delete globalThis[name];
+  }
 
   const fail = (message) => {
     throw new Error(message);
@@ -102,8 +104,8 @@
   };
   const pathOf = (flat) => {
     const pairs = (list) => Array.from({ length: list.length / 2 }, (_, index) => [list[index * 2], list[index * 2 + 1]]);
-    const path = { flat };
-    return hidden(path, {
+    [flat, ...flat].forEach(Object.freeze);
+    return hidden({ flat }, {
       points: () => pairs(flat[1]),
       inTangents: () => pairs(flat[2]),
       outTangents: () => pairs(flat[3]),
@@ -145,6 +147,7 @@
     if (node === null || typeof node !== "object") return;
     if (node.$id !== undefined) owners.set(node.$id, { prop: node, layer, comp, groups });
     for (const key of Object.keys(node)) if (key !== "k" || node.$id === undefined) register(node[key], layer, comp, groups);
+    Object.freeze(node);
   };
   for (const comp of comps.values()) {
     for (const layer of comp.data.layers) {
@@ -170,14 +173,29 @@
   };
   const valueAt = (id, frame) => {
     const { prop } = owners.get(id);
-    if (!prop.x || active.has(id)) return rawAt(id, frame);
-    const key = id + "@" + frame;
-    if (!memo.has(key)) {
-      const value = run(id, frame, {});
-      if (memo.size >= MEMO_LIMIT) memo = new Map();
-      memo.set(key, value);
+    if (!prop.x) return rawAt(id, frame);
+    if (active.has(id)) {
+      used.add(id);
+      return rawAt(id, frame);
     }
-    return memo.get(key);
+    const isFree = (ids) => active.size === 0 || ![...ids].some((other) => active.has(other));
+    const key = id + "@" + frame;
+    let held = memo.get(key);
+    if (held === undefined || !isFree(held.used)) {
+      const outer = used;
+      used = new Set([id]);
+      try {
+        held = { value: run(id, frame, {}), used };
+      } finally {
+        used = outer;
+      }
+      if (isFree(held.used)) {
+        if (memo.size >= MEMO_LIMIT) memo = new Map();
+        memo.set(key, held);
+      }
+    }
+    held.used.forEach((other) => used.add(other));
+    return Array.isArray(held.value) ? held.value.slice() : held.value;
   };
 
   const keysOf = (id) => (owners.get(id).prop.$kind === "text" ? [] : keyTimes(id));
@@ -680,11 +698,11 @@
     if (!compiled.has(id)) {
       const keepsResult = /\$bm_rt\b/.test(source);
       const body = keepsResult ? source : "return eval(" + JSON.stringify(source) + ")";
-      compiled.set(id, { keepsResult, body: new Function("$scope", "with ($scope) { " + body + "\n}") });
+      compiled.set(id, { keepsResult, body: frozen(new Function("$scope", "with ($scope) { " + body + "\n}")) });
     }
     return compiled.get(id);
   };
-  const baseline = new Set(Object.getOwnPropertyNames(globalThis));
+  const baseline = new Set();
   const takeGlobals = () => {
     const taken = [];
     for (const key of Object.getOwnPropertyNames(globalThis)) {
@@ -701,7 +719,7 @@
       if (typeof result === "string" || typeof result === "number") return String(result);
       return fail("it gives no text");
     }
-    if (prop.$kind === "path") return result !== null && typeof result === "object" && result.flat ? result : fail("it gives no path");
+    if (prop.$kind === "path") return Array.isArray(result?.flat) ? Object.freeze(pathOf(result.flat)) : fail("it gives no path");
     const list = Array.isArray(result) ? result : [result];
     if (list.length === 0 || !list.every((entry) => typeof entry === "number" && Number.isFinite(entry))) {
       return fail("it gives " + (typeof result === "function" ? "a function" : String(JSON.stringify(result))) + ", not a number");
@@ -727,15 +745,52 @@
     }
   };
 
-  for (const intrinsic of [Object, Function, Array, String, Boolean, RegExp, Error, Map, Set, Promise, Symbol]) {
-    Object.freeze(intrinsic);
-    Object.freeze(intrinsic.prototype);
-  }
-  Object.freeze(Number);
-  Object.freeze(Number.prototype);
   Math.random = () => fail("Math.random gives a different picture every time: use random()");
-  Object.freeze(Math);
-  Object.freeze(JSON);
+  const metered = (owner, sizeOf) => {
+    for (const [name, member] of Object.entries(Object.getOwnPropertyDescriptors(owner))) {
+      const native = member.value;
+      if (name === "constructor" || typeof native !== "function") continue;
+      const method = function (...values) {
+        const size = sizeOf(this, values);
+        if (size > FREE_LENGTH) charge(size);
+        return Reflect.apply(native, this, values);
+      };
+      Object.defineProperty(owner, name, { ...member, value: method });
+    }
+  };
+  const lengthOf = (target) => (target === undefined || target === null ? 0 : Number(target.length) || 0);
+  const lengthOfText = (text) => (typeof text === "string" ? text.length : 0);
+  metered(Array.prototype, lengthOf);
+  metered(Object.getPrototypeOf(Uint8Array.prototype), lengthOf);
+  metered(String.prototype, (text, [other]) => lengthOf(text) * Math.max(lengthOfText(other), 1));
+  metered(RegExp.prototype, (_, [text]) => lengthOfText(text));
+  metered(JSON, (_, [text]) => lengthOfText(text));
+
+  const frozen = (start) => {
+    const waiting = [start];
+    while (waiting.length > 0) {
+      const target = waiting.pop();
+      const isObject = (typeof target === "object" && target !== null) || typeof target === "function";
+      if (!isObject || Object.isFrozen(target)) continue;
+      Object.freeze(target);
+      waiting.push(Object.getPrototypeOf(target));
+      for (const key of Reflect.ownKeys(target)) {
+        const { value, get, set } = Object.getOwnPropertyDescriptor(target, key);
+        waiting.push(value, get, set);
+      }
+    }
+    return start;
+  };
+  const iterators = [[], "", new Map(), new Set()].map((list) => list[Symbol.iterator]());
+  const hiddenKinds = [function* () {}, async function () {}, async function* () {}, "".matchAll(/a/g), Iterator.from({ next() {} })];
+  [...iterators, iterators[0].map((entry) => entry), ...hiddenKinds].forEach(frozen);
+  for (const key of Object.getOwnPropertyNames(globalThis)) {
+    if (key !== "globalThis") frozen(globalThis[key]);
+    baseline.add(key);
+    if (Object.getOwnPropertyDescriptor(globalThis, key).writable) {
+      Object.defineProperty(globalThis, key, { writable: false, configurable: false });
+    }
+  }
 
   return (id, frame, textIndex, textTotal, selectorValue) => {
     active.clear();

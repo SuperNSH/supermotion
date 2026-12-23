@@ -170,6 +170,9 @@ impl<'a> Painter<'a> {
     }
 
     pub(super) fn comp(&self, comp: &Comp, time: f64, size: [f64; 2]) {
+        if self.cx.has_failed() {
+            return;
+        }
         if self.depth.get() >= MAX_LAYER_DEPTH {
             self.cx.fail("Lottie: layers are nested too deeply, or their mattes form a loop".to_owned());
             return;
@@ -241,6 +244,12 @@ impl<'a> Painter<'a> {
 
     fn layer(&self, stage: &Stage<'_>, index: usize) {
         let (cx, time) = (&self.cx, stage.time);
+        if cx.has_failed() {
+            return;
+        }
+        if let Err(error) = cx.count_layer() {
+            return cx.fail(error);
+        }
         let layer = &stage.comp.layers[index];
         let opacity = layer.transform.opacity(cx, time);
         if opacity <= 0.0 {

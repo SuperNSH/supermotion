@@ -597,8 +597,7 @@ pub fn decode_image_pixels(
     if bytes.starts_with(&[0x1f, 0x8b]) || nsh_core::svg::sniff(bytes) {
         return rasterize_svg_pixels(bytes, fonts, target_size);
     }
-    let image =
-        decode_srgb(bytes).ok_or_else(|| format!("RuntimeShader: {} bytes are not a decodable image", bytes.len()))?;
+    let image = decode_srgb(bytes).map_err(|error| format!("RuntimeShader: {error}"))?;
     let width = u32::try_from(image.width()).ok().filter(|&w| w > 0).ok_or("RuntimeShader: image has zero width")?;
     let height = u32::try_from(image.height()).ok().filter(|&h| h > 0).ok_or("RuntimeShader: image has zero height")?;
     if width > MAX_DIMENSION || height > MAX_DIMENSION {
@@ -623,11 +622,12 @@ pub fn rasterize_svg_pixels(
     } else {
         Cow::Borrowed(svg_bytes)
     };
+    crate::svg_cost::check(&raw)?;
     let font_mgr = match fonts {
         Some(registry) => registry.svg_font_mgr(&raw),
         None => FontSet::new(false).svg_font_mgr_for(&raw),
     };
-    let mut dom = svg::Dom::from_bytes(&raw, font_mgr).map_err(|_| "RuntimeShader: invalid SVG document".to_owned())?;
+    let mut dom = canvas::load_svg(&raw, font_mgr).ok_or("RuntimeShader: invalid SVG document")?;
     let (src_w, src_h) = svg_intrinsic_size(&dom)?;
     let (width, height) = match target_size {
         Some((w, h)) if w > 0 && h > 0 => (w, h),

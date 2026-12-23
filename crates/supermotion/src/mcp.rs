@@ -39,12 +39,12 @@ pub(crate) fn serve(
     cwd: &Path,
     extensions: &Extensions,
 ) -> Result<(), Error> {
-    for line in input.lines() {
+    for line in input.split(b'\n') {
         let line = line.map_err(|error| Error::io("reading an MCP request", error))?;
-        if line.trim().is_empty() {
+        if line.trim_ascii().is_empty() {
             continue;
         }
-        let response = match serde_json::from_str::<Value>(&line) {
+        let response = match serde_json::from_slice::<Value>(&line) {
             Ok(request) => handle(&request, cwd, extensions),
             Err(error) => Some(failure(Value::Null, PARSE_ERROR, format!("the request is not JSON: {error}"))),
         };
@@ -1272,6 +1272,18 @@ mod tests {
         let response = reply(&request("initialize", json!({})));
         assert_eq!(response["result"]["protocolVersion"], PROTOCOL_VERSION);
         assert!(response["result"]["capabilities"]["tools"].is_object());
+    }
+
+    #[test]
+    fn a_line_that_is_not_utf8_is_answered_and_the_next_request_still_works() {
+        let lines = [b"\xff\xfe\n".as_slice(), b"\n", request("ping", json!({})).to_string().as_bytes()].concat();
+        let mut output = Vec::new();
+        serve(lines.as_slice(), &mut output, Path::new("."), &Extensions::default()).expect("the server goes on");
+        let replies: Vec<Value> =
+            output.split(|byte| *byte == b'\n').filter_map(|line| serde_json::from_slice(line).ok()).collect();
+        assert_eq!(replies.len(), 2);
+        assert_eq!(replies[0]["error"]["code"], PARSE_ERROR);
+        assert_eq!(replies[1]["id"], 1);
     }
 
     #[test]
