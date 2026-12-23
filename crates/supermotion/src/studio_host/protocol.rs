@@ -347,6 +347,15 @@ impl Params {
         }
     }
 
+    pub(super) fn texts(&self, name: &str) -> Result<Vec<&str>, HostError> {
+        self.0
+            .get(name)
+            .and_then(Value::as_array)
+            .filter(|items| !items.is_empty())
+            .and_then(|items| items.iter().map(Value::as_str).collect())
+            .ok_or_else(|| HostError::bad(format!("{name} must be a list of strings that is not empty")))
+    }
+
     pub(super) fn number(&self, name: &str, least: f64, most: f64) -> Result<f64, HostError> {
         self.0
             .get(name)

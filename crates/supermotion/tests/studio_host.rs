@@ -532,6 +532,29 @@ fn an_import_never_replaces_a_file() {
 }
 
 #[test]
+fn an_import_in_parts_joins_them_in_order_and_removes_them() {
+    let (_dir, root) = project(MOVING);
+    let mut host = Host::start(&root);
+    host.ask("listMedia", json!({}));
+    let requests = root.join(".supermotion/studio/requests");
+    let part = |name: &str, bytes: &[u8]| {
+        std::fs::write(requests.join(name), bytes).unwrap();
+        format!(".supermotion/studio/requests/{name}")
+    };
+    let parts = [part("a.part", b"RIFF"), part("b.part", b"wave")];
+    let placed = host.ask("importParts", json!({ "name": "../Take 1.WAV", "parts": parts }));
+    assert_eq!(placed["path"], "assets/Take 1.wav");
+    assert_eq!(std::fs::read(root.join("assets/Take 1.wav")).unwrap(), b"RIFFwave");
+    assert_eq!(std::fs::read_dir(&requests).unwrap().count(), 0, "the parts are removed");
+    std::fs::write(root.join("notes.txt"), "no").unwrap();
+    let outside = host.refusal("importParts", json!({ "name": "x.wav", "parts": ["notes.txt"] }));
+    assert_eq!(outside["code"], "ERR_HOST_BAD_REQUEST");
+    let program = host.refusal("importParts", json!({ "name": "x.sh", "parts": [part("c.part", b"#!")] }));
+    assert_eq!(program["code"], "ERR_HOST_UNSUPPORTED");
+    assert_eq!(std::fs::read_dir(&requests).unwrap().count(), 0, "a refused import removes its parts");
+}
+
+#[test]
 fn a_frame_has_the_pixels_of_a_still_with_the_unsaved_document() {
     let (_dir, root) = project(MOVING);
     let mut host = Host::start(&root);

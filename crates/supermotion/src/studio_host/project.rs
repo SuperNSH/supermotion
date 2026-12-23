@@ -175,15 +175,34 @@ impl Project {
         }
         let own_name = source.file_name().unwrap_or_default().to_string_lossy().into_owned();
         let (stem, extension) = import_name(name.unwrap_or(&own_name), &source)?;
+        self.place(&stem, &extension, |target| copy(ticket, &source, target, metadata.len()))
+    }
+
+    pub(super) fn import_parts(&self, ticket: &Ticket, name: &str, parts: &[PathBuf]) -> Result<PathBuf, HostError> {
+        let named = Path::new(name);
+        if kind_of_file(named).is_none() {
+            let message = format!("{name} is not an image, video, sound, caption or font file");
+            return Err(HostError::new(UNSUPPORTED, message));
+        }
+        let (stem, extension) = import_name(name, named)?;
+        self.place(&stem, &extension, |target| join(ticket, parts, target))
+    }
+
+    fn place(
+        &self,
+        stem: &str,
+        extension: &str,
+        fill: impl FnOnce(&Path) -> Result<(), HostError>,
+    ) -> Result<PathBuf, HostError> {
         let assets = self.root.join("assets");
         fs::create_dir_all(&assets).map_err(|error| HostError::io("creating assets", error))?;
         let assets = assets.canonicalize().map_err(|error| HostError::io("opening assets", error))?;
         if !assets.starts_with(&self.root) {
             return Err(HostError::new(OUTSIDE_PROJECT, "assets is a link out of the project"));
         }
-        let temporary = Discarded(temporary_beside(&assets.join(&own_name)));
-        copy(ticket, &source, &temporary.0, metadata.len())?;
-        settle(&temporary.0, &assets, &stem, &extension)
+        let temporary = Discarded(temporary_beside(&assets.join(format!("{stem}.{extension}"))));
+        fill(&temporary.0)?;
+        settle(&temporary.0, &assets, stem, extension)
     }
 }
 
@@ -271,6 +290,18 @@ fn copy(ticket: &Ticket, source: &Path, target: &Path, total: u64) -> Result<(),
         done += read as u64;
         ticket.progress(done, total.max(done));
     }
+}
+
+fn join(ticket: &Ticket, parts: &[PathBuf], target: &Path) -> Result<(), HostError> {
+    let writing = |error| HostError::io(format!("writing {}", target.display()), error);
+    let mut to = fs::File::create(target).map_err(writing)?;
+    for (done, part) in parts.iter().enumerate() {
+        ticket.ensure_running()?;
+        let mut from = fs::File::open(part).map_err(|error| HostError::io(part.display(), error))?;
+        std::io::copy(&mut from, &mut to).map_err(writing)?;
+        ticket.progress(done as u64 + 1, parts.len() as u64);
+    }
+    Ok(())
 }
 
 #[cfg(test)]

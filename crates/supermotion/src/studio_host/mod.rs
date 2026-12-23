@@ -222,12 +222,27 @@ impl Host {
         Ok(())
     }
 
-    fn params_file(&self, requested: &str) -> Result<Value, HostError> {
+    fn request_file(&self, requested: &str) -> Result<PathBuf, HostError> {
         let path = self.project.file(requested)?;
         if path.parent() != self.requests.canonicalize().ok().as_deref() {
             let place = self.project.relative(&self.requests);
-            return Err(HostError::bad(format!("paramsFile must be a file directly in {place}")));
+            return Err(HostError::bad(format!("{requested} must be a file directly in {place}")));
         }
+        Ok(path)
+    }
+
+    fn import_parts(&self, ticket: &Ticket, params: &Params) -> Result<Value, HostError> {
+        let parts =
+            params.texts("parts")?.into_iter().map(|part| self.request_file(part)).collect::<Result<Vec<_>, _>>()?;
+        let placed = self.project.import_parts(ticket, params.text("name")?, &parts);
+        for part in &parts {
+            let _ = fs::remove_file(part);
+        }
+        Ok(json!({ "path": self.project.relative(&placed?) }))
+    }
+
+    fn params_file(&self, requested: &str) -> Result<Value, HostError> {
+        let path = self.request_file(requested)?;
         let length = fs::metadata(&path).map_or(0, |metadata| metadata.len());
         let text = if length > MAX_PARAMS_FILE_BYTES {
             Err(HostError::bad(format!("paramsFile holds {length} bytes; the limit is {MAX_PARAMS_FILE_BYTES}")))
@@ -263,6 +278,7 @@ impl Host {
                 let path = host.project.import(ticket, params.optional_text("name")?, params.text("source")?)?;
                 Ok(json!({ "path": host.project.relative(&path) }))
             }),
+            "importParts" => lanes.copies.run(ticket, move |ticket| host.import_parts(ticket, &params)),
             "frame" => match frame_ask(params) {
                 Ok(ask) => self.frames.ask(ticket, ask),
                 Err(error) => ticket.finish(Err(error)),
