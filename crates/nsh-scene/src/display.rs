@@ -15,6 +15,7 @@ const CONTINUOUS_CORNERS: u8 = 0xf0;
 const PIXELATED: u8 = 0xf1;
 const PLACED_ATTACHMENTS: u8 = 0xf2;
 const SHIFTED_BASELINE: u8 = 0xf3;
+const FRACTIONAL_WRAP: u8 = 0xf4;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Rgba {
@@ -932,7 +933,15 @@ fn hash_item(h: &mut HashWriter, item: &DisplayItem) {
                 h.rgba(outline.color);
             }
             hash_attributed(h, &text.text);
-            if let Some(layout) = text.layout.downcast::<ParagraphLayout>()
+            let layout = text.layout.downcast::<ParagraphLayout>();
+            if let Some(layout) = layout
+                && !text.text.no_wrap
+                && layout.wrap_width * text.scale != text.size.width
+            {
+                h.u8(FRACTIONAL_WRAP);
+                h.f32(layout.wrap_width);
+            }
+            if let Some(layout) = layout
                 && !layout.raised_attachments.is_empty()
             {
                 h.u8(PLACED_ATTACHMENTS);
@@ -1726,6 +1735,28 @@ mod tests {
     fn text_hashes_its_content_not_its_layout_payload() {
         assert_eq!(text_list("same").hash(), text_list("same").hash());
         assert_ne!(text_list("same").hash(), text_list("other").hash());
+    }
+
+    #[test]
+    fn text_in_a_fractional_box_hashes_the_width_its_lines_are_broken_at() {
+        let list = |wrap_width: f32| {
+            let mut list = text_list("same");
+            let mut items = list.items().to_vec();
+            let DisplayItem::Text(text) = &mut items[0] else { unreachable!() };
+            text.layout = TextLayout(Arc::new(ParagraphLayout {
+                wrap_width,
+                text_width: 2.0,
+                text_height: 4.0,
+                baseline: 3.0,
+                lines: Vec::new(),
+                attachments: Vec::new(),
+                raised_attachments: Vec::new(),
+            }));
+            list.items = Arc::new(items);
+            list.hash()
+        };
+        assert_ne!(list(2.9), list(3.1));
+        assert_eq!(list(3.0), text_list("same").hash(), "a box of whole width keeps its hash");
     }
 
     #[test]

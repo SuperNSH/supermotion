@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     sync::{
         Arc, Mutex, MutexGuard,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -8,7 +8,7 @@ use std::{
 };
 
 use nsh_core::{
-    Color, Edges, EventKind, EventPayload, JsonValue, MountBatch, Point, Points, Size, TextEngine,
+    Color, Edges, EventKind, EventPayload, JsonValue, MountBatch, MountItem, Point, Points, Size, TextEngine,
     animation::{Animator, Finished},
     platform::{ColorScheme, Locale, TimeZone},
     time::Clock,
@@ -253,6 +253,26 @@ impl MountSink for Sink {
     }
 }
 
+fn replace_sent_texts(batches: &mut [MountBatch], sent: usize) {
+    let (earlier, later) = batches.split_at_mut(sent);
+    let mut places = HashMap::new();
+    for (batch, items) in earlier.iter().enumerate() {
+        for (index, item) in items.items.iter().enumerate() {
+            if let MountItem::Text { id, .. } = item {
+                places.insert(*id, (batch, index));
+            }
+        }
+    }
+    for batch in later {
+        batch.items.retain_mut(|item| {
+            let MountItem::Text { id, .. } = item else { return true };
+            let Some(&(batch, index)) = places.get(id) else { return true };
+            std::mem::swap(&mut earlier[batch].items[index], item);
+            false
+        });
+    }
+}
+
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
@@ -281,6 +301,7 @@ pub struct Driver<M: TextEngine + 'static> {
     next_frame: u32,
     sub_offset: f64,
     steps: u32,
+    typeset_layouts: u64,
     settling: Arc<SettleState>,
 }
 
@@ -455,6 +476,7 @@ impl<M: TextEngine + 'static> Driver<M> {
             next_frame: 0,
             sub_offset: 0.0,
             steps: 0,
+            typeset_layouts: 0,
             settling: Arc::default(),
         };
         driver.settle()?;
@@ -689,6 +711,7 @@ impl<M: TextEngine + 'static> Driver<M> {
         self.sink.frame_wanted.store(false, Ordering::Relaxed);
         self.settle_ready()?;
         self.tick(time)?;
+        self.typeset_afresh()?;
         let batches = std::mem::take(&mut self.pending);
         self.sub_offset = offset;
         if offset == 0.0 {
@@ -758,6 +781,7 @@ impl<M: TextEngine + 'static> Driver<M> {
 
     pub fn settle_batches(&mut self) -> Result<Vec<MountBatch>, Error> {
         self.settle_ready()?;
+        self.typeset_afresh()?;
         Ok(std::mem::take(&mut self.pending))
     }
 
@@ -768,6 +792,34 @@ impl<M: TextEngine + 'static> Driver<M> {
     pub fn restore_pending(&mut self, mut batches: Vec<MountBatch>) {
         batches.append(&mut self.pending);
         self.pending = batches;
+    }
+
+    // why: nsh-core keeps a text's lines while its box rounds to the same pixels, so they would depend on the frames before.
+    fn typeset_afresh(&mut self) -> Result<(), Error> {
+        for _ in 0..MAX_TYPESET_ROUNDS {
+            let before = self.work_counts()?;
+            if before.layouts == self.typeset_layouts {
+                return Ok(());
+            }
+            let sent = self.pending.len();
+            self.control.fonts_changed();
+            self.settle_ready()?;
+            let after = self.work_counts()?;
+            self.typeset_layouts = after.layouts;
+            if after.ops == before.ops {
+                replace_sent_texts(&mut self.pending, sent);
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+
+    fn work_counts(&mut self) -> Result<nsh_core::WorkCounts, Error> {
+        let counts = Arc::new(Mutex::new(None));
+        let answer = Arc::clone(&counts);
+        self.control.work_counts(move |work| *lock(&answer) = Some(work));
+        self.engine.pump();
+        lock(&counts).take().ok_or_else(|| Error::engine("the engine stopped before it could count its work"))
     }
 
     fn advance_to(&mut self, position: f64) -> Result<(), Error> {
@@ -912,6 +964,7 @@ impl<M: TextEngine + 'static> Driver<M> {
 }
 
 const MAX_FINISH_ROUNDS: usize = 64;
+const MAX_TYPESET_ROUNDS: usize = 8;
 
 fn frame_duration(position: f64, fps: f64) -> Duration {
     Duration::from_nanos(((position / fps) * 1_000_000_000.0).round() as u64)

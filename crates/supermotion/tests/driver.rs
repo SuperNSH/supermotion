@@ -46,6 +46,22 @@ fn texts(batches: &[MountBatch]) -> Vec<String> {
     out
 }
 
+fn mounted_texts(batches: &[MountBatch]) -> Vec<String> {
+    let items = || batches.iter().flat_map(|batch| batch.items.iter());
+    let created: Vec<_> = items()
+        .filter_map(|item| match item {
+            MountItem::Create { id, .. } => Some(*id),
+            _ => None,
+        })
+        .collect();
+    items()
+        .filter_map(|item| match item {
+            MountItem::Text { id, text, .. } if created.contains(id) => Some(text.text.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
 fn images(batches: &[MountBatch]) -> usize {
     batches.iter().flat_map(|batch| batch.items.iter()).filter(|item| matches!(item, MountItem::Image { .. })).count()
 }
@@ -857,7 +873,7 @@ fn a_transition_series_overlaps_its_items_by_the_transition_length() {
     for frame in 0..22 {
         let output = driver.step(frame).expect("steps");
         let expected: Vec<&str> = mounts.iter().filter(|(at, _)| *at == frame).map(|(_, text)| *text).collect();
-        assert_eq!(texts(&output.batches), expected, "frame {frame}");
+        assert_eq!(mounted_texts(&output.batches), expected, "frame {frame}");
         assert_eq!(removals(&output.batches) > 0, removes.contains(&frame), "frame {frame}");
     }
 }
