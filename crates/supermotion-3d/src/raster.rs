@@ -733,6 +733,7 @@ fn shade_pixel(
         if let Some(emissive_map) = &material.emissive_map {
             emissive *= sample_map(emissive_map).truncate();
         }
+        emissive += albedo * material.emissive_from_color;
         let strength = material.ao_strength;
         let ao = material.ao_map.as_ref().map_or(1.0, |ao_map| sample_map(ao_map).x * strength + (1.0 - strength));
         if material.transmission > 0.0 {

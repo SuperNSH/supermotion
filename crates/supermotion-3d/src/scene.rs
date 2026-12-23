@@ -876,6 +876,7 @@ pub struct Material {
     pub uv_anisotropy: bool,
     pub surface_maps: Option<Arc<SurfaceMaps>>,
     pub emissive: Vec3,
+    pub emissive_from_color: f32,
     pub wireframe: bool,
     pub flat_shading: bool,
     pub double_sided: bool,
@@ -930,6 +931,7 @@ impl Default for Material {
             uv_anisotropy: false,
             surface_maps: None,
             emissive: Vec3::ZERO,
+            emissive_from_color: 0.0,
             wireframe: false,
             flat_shading: false,
             double_sided: false,
@@ -1061,6 +1063,12 @@ impl Material {
             return Err(Error::new(format!(
                 "material dispersion must be a finite number 0 or above, not {}",
                 self.dispersion
+            )));
+        }
+        if !(self.emissive_from_color.is_finite() && self.emissive_from_color >= 0.0) {
+            return Err(Error::new(format!(
+                "material emissiveFromColor must be a finite number 0 or above, not {}",
+                self.emissive_from_color
             )));
         }
         if !self.clearcoat_normal_scale.is_finite() {

@@ -1401,7 +1401,7 @@ fn shade_opaque(input: VertexOut, normal: vec3f) -> vec4f {
         draw.iridescence.x,
         draw.iridescence.y,
         draw.iridescence.z,
-        draw.emissive.xyz,
+        draw.emissive.xyz + albedo * draw.extra.w,
         1.0,
         receive,
         0.0,
@@ -1557,7 +1557,7 @@ fn shade_plain_no_coat(world: vec3f, normal: vec3f) -> vec4f {
         draw.color.xyz,
         draw.surface.x,
         draw.surface.y,
-        draw.emissive.xyz,
+        draw.emissive.xyz + draw.color.xyz * draw.extra.w,
         receive,
     );
     if frame.fog.w > 0.0 {
@@ -1608,7 +1608,7 @@ fn shade_plain(world: vec3f, normal: vec3f) -> vec4f {
         draw.iridescence.x,
         draw.iridescence.y,
         draw.iridescence.z,
-        draw.emissive.xyz,
+        draw.emissive.xyz + draw.color.xyz * draw.extra.w,
         1.0,
         receive,
         0.0,
@@ -1696,7 +1696,7 @@ fn shade_transparent(input: VertexOut, normal: vec3f) -> vec4f {
         draw.iridescence.x,
         draw.iridescence.y,
         draw.iridescence.z,
-        draw.emissive.xyz,
+        draw.emissive.xyz + albedo * draw.extra.w,
         1.0,
         receive,
         0.0,
@@ -1980,6 +1980,7 @@ fn shade_main(input: VertexOut, front_facing: bool) -> ShadedMain {
             let uv = transform_uv(emissive_uv, draw.uv_repeat_0.zw, draw.uv_xform_emissive);
             emissive *= textureSampleLevel(emissive_map, emissive_sampler, uv, 0.0).xyz;
         }
+        emissive += albedo * draw.extra.w;
         var ao = 1.0;
         if (draw.flags.w & 512u) != 0u {
             let uv = transform_uv(ao_uv, draw.coat.zw, draw.uv_xform_ao);

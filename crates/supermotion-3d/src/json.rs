@@ -19,6 +19,10 @@ use crate::scene::{
     Ssao, Texture, TextureFilter, TextureWrap, ToneMapping, check_clip_plane, check_contact_shadows, check_points,
     check_reflector, check_sprite, check_transform, rect_area_basis, srgb_color,
 };
+use crate::sdf::{
+    self, DEFAULT_SDF_RESOLUTION, MAX_SDF_RESOLUTION, MIN_SDF_RESOLUTION, SdfColor, SdfColorZone, SdfNode, SdfOptions,
+    TwistAxis,
+};
 use crate::surface_maps::SurfaceMap;
 use crate::text3d::{self, FontBook, Text3DOptions, TextAlign};
 
@@ -500,6 +504,33 @@ fn shapes(
                 None => outlines(fields.get("contours"), "extrude contours").map_err(fail)?.into(),
             };
             let mesh = extruded(&contours, depth, bevel_size, bevel_segments, assets).map_err(fail)?;
+            let mat = material(fields.get("material"), assets).map_err(fail)?;
+            push_mesh_object(mesh, matrix, mat, fields, out).map_err(fail)
+        }
+        "sdf" => {
+            let node = sdf_node(fields.get("node")).map_err(fail)?;
+            let resolution = match fields.get("resolution").filter(|v| !v.is_null()) {
+                Some(v) => {
+                    u32_range(Some(v), "Sdf3D resolution", MIN_SDF_RESOLUTION, MAX_SDF_RESOLUTION).map_err(fail)?
+                }
+                None => DEFAULT_SDF_RESOLUTION,
+            };
+            let bounds = match fields.get("bounds").filter(|v| !v.is_null()) {
+                Some(v) => {
+                    let arr = v.as_array().ok_or_else(|| fail(Error::new("Sdf3D bounds must be [min, max]")))?;
+                    if arr.len() != 2 {
+                        return Err(fail(Error::new("Sdf3D bounds must be [min, max]")));
+                    }
+                    Some([
+                        vec3(Some(&arr[0]), "Sdf3D bounds min").map_err(fail)?,
+                        vec3(Some(&arr[1]), "Sdf3D bounds max").map_err(fail)?,
+                    ])
+                }
+                None => None,
+            };
+            let options = SdfOptions { resolution, bounds };
+            let key = MeshKey::hashed("sdf", node.digest(options));
+            let mesh = assets.mesh(key, &mut || sdf::sdf_to_mesh(&node, options)).map_err(fail)?;
             let mat = material(fields.get("material"), assets).map_err(fail)?;
             push_mesh_object(mesh, matrix, mat, fields, out).map_err(fail)
         }
@@ -1144,6 +1175,9 @@ fn material_over(base: Material, value: Option<&Value>, assets: &mut dyn Assets)
     replace_map(&mut material.emissive_map, emissive_map);
     if let Some(value) = fields.get("emissiveIntensity").filter(|value| !value.is_null()) {
         material.emissive *= positive_or_zero(Some(value), "material emissiveIntensity")?;
+    }
+    if let Some(value) = fields.get("emissiveFromColor").filter(|value| !value.is_null()) {
+        material.emissive_from_color = positive_or_zero(Some(value), "material emissiveFromColor")?;
     }
     replace_map(&mut material.normal_map, texture_field(fields.get("normalMap"), "material normalMap", true, assets)?);
     if let Some(mr) = texture_field(fields.get("metalRoughMap"), "material metalRoughMap", true, assets)? {
@@ -2022,6 +2056,239 @@ fn color3(value: Option<&Value>, what: &str) -> Result<Vec3> {
         return Err(Error::new(format!("{what} needs three sRGB numbers, not {}", array.len())));
     }
     Ok(srgb_color(number(Some(&array[0]), what)?, number(Some(&array[1]), what)?, number(Some(&array[2]), what)?))
+}
+
+fn srgb3(value: Option<&Value>, what: &str) -> Result<Vec3> {
+    let array =
+        value.and_then(Value::as_array).ok_or_else(|| Error::new(format!("{what} must be an array of numbers")))?;
+    if array.len() != 3 && array.len() != 4 {
+        for item in array {
+            number(Some(item), what)?;
+        }
+        return Err(Error::new(format!("{what} needs three sRGB numbers, not {}", array.len())));
+    }
+    Ok(Vec3::new(number(Some(&array[0]), what)?, number(Some(&array[1]), what)?, number(Some(&array[2]), what)?))
+}
+
+fn sdf_stops(value: Option<&Value>, what: &str) -> Result<Vec<(f32, Vec3)>> {
+    let arr = value.and_then(Value::as_array).ok_or_else(|| Error::new(format!("{what} must be an array of stops")))?;
+    let mut stops = Vec::with_capacity(arr.len());
+    for item in arr {
+        let pair = item.as_array().ok_or_else(|| Error::new(format!("{what} stop must be [offset, color]")))?;
+        if pair.len() != 2 {
+            return Err(Error::new(format!("{what} stop must be [offset, color]")));
+        }
+        stops.push((number(Some(&pair[0]), what)?, srgb3(Some(&pair[1]), what)?));
+    }
+    Ok(stops)
+}
+
+fn sdf_color(value: Option<&Value>) -> Result<Option<SdfColor>> {
+    let Some(value) = value.filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    if value.is_array() {
+        return Ok(Some(SdfColor::Solid(srgb3(Some(value), "Sdf3D color")?)));
+    }
+    let fields = value.as_object().ok_or_else(|| Error::new("Sdf3D color must be a color array or gradient object"))?;
+    match text(fields.get("type"), "Sdf3D color type")? {
+        "solid" => Ok(Some(SdfColor::Solid(srgb3(fields.get("color"), "Sdf3D solid color")?))),
+        "linear" => Ok(Some(SdfColor::Linear {
+            from: vec3(fields.get("from"), "Sdf3D linear color from")?,
+            to: vec3(fields.get("to"), "Sdf3D linear color to")?,
+            stops: sdf_stops(fields.get("stops"), "Sdf3D linear color stops")?,
+        })),
+        "radial" => Ok(Some(SdfColor::Radial {
+            center: vec3(fields.get("center"), "Sdf3D radial color center")?,
+            radius: positive(fields.get("radius"), "Sdf3D radial color radius")?,
+            stops: sdf_stops(fields.get("stops"), "Sdf3D radial color stops")?,
+        })),
+        "polar" => {
+            let center = match fields.get("center").filter(|v| !v.is_null()) {
+                Some(v) => {
+                    let arr = v.as_array().ok_or_else(|| Error::new("Sdf3D polar center must be [x, y]"))?;
+                    if arr.len() != 2 {
+                        return Err(Error::new("Sdf3D polar center must be [x, y]"));
+                    }
+                    Vec2::new(
+                        number(Some(&arr[0]), "Sdf3D polar center")?,
+                        number(Some(&arr[1]), "Sdf3D polar center")?,
+                    )
+                }
+                None => Vec2::ZERO,
+            };
+            let angle_offset = match fields.get("angleOffset").filter(|v| !v.is_null()) {
+                Some(v) => number(Some(v), "Sdf3D polar angleOffset")?,
+                None => 0.0,
+            };
+            Ok(Some(SdfColor::Polar {
+                center,
+                angle_offset,
+                stops: sdf_stops(fields.get("stops"), "Sdf3D polar color stops")?,
+            }))
+        }
+        "zones" => {
+            let base = srgb3(fields.get("base"), "Sdf3D zones base")?;
+            let list = fields
+                .get("zones")
+                .and_then(Value::as_array)
+                .ok_or_else(|| Error::new("Sdf3D zones must be an array"))?;
+            let mut zones = Vec::with_capacity(list.len());
+            for item in list {
+                let obj = item.as_object().ok_or_else(|| Error::new("Sdf3D color zone must be an object"))?;
+                let sharpness = match obj.get("sharpness").filter(|v| !v.is_null()) {
+                    Some(v) => positive(Some(v), "Sdf3D zone sharpness")?,
+                    None => 2.0,
+                };
+                zones.push(SdfColorZone {
+                    position: vec3(obj.get("position"), "Sdf3D zone position")?,
+                    radius: positive(obj.get("radius"), "Sdf3D zone radius")?,
+                    color: srgb3(obj.get("color"), "Sdf3D zone color")?,
+                    sharpness,
+                });
+            }
+            Ok(Some(SdfColor::Zones { base, zones }))
+        }
+        other => Err(Error::new(format!("Sdf3D: unknown color type \"{other}\""))),
+    }
+}
+
+fn sdf_node(value: Option<&Value>) -> Result<SdfNode> {
+    let fields = value.and_then(Value::as_object).ok_or_else(|| Error::new("Sdf3D: node must be an object"))?;
+    let color = sdf_color(fields.get("color"))?;
+    let opt_non_neg = |name: &str, default: f32| -> Result<f32> {
+        match fields.get(name).filter(|v| !v.is_null()) {
+            Some(v) => positive_or_zero(Some(v), &format!("Sdf3D {name}")),
+            None => Ok(default),
+        }
+    };
+    match text(fields.get("op"), "Sdf3D op")? {
+        "sphere" => Ok(SdfNode::Sphere { radius: positive(fields.get("radius"), "Sdf3D sphere radius")?, color }),
+        "box" => Ok(SdfNode::Box {
+            size: vec3(fields.get("size"), "Sdf3D box size")?,
+            radius: opt_non_neg("radius", 0.0)?,
+            color,
+        }),
+        "capsule" => Ok(SdfNode::Capsule {
+            from: vec3(fields.get("from"), "Sdf3D capsule from")?,
+            to: vec3(fields.get("to"), "Sdf3D capsule to")?,
+            radius: positive(fields.get("radius"), "Sdf3D capsule radius")?,
+            color,
+        }),
+        "torus" => Ok(SdfNode::Torus {
+            major: positive(fields.get("major"), "Sdf3D torus major")?,
+            minor: positive(fields.get("minor"), "Sdf3D torus minor")?,
+            color,
+        }),
+        "cylinder" => Ok(SdfNode::Cylinder {
+            radius: positive(fields.get("radius"), "Sdf3D cylinder radius")?,
+            height: positive(fields.get("height"), "Sdf3D cylinder height")?,
+            bevel: opt_non_neg("bevel", 0.0)?,
+            color,
+        }),
+        "ellipsoid" => Ok(SdfNode::Ellipsoid { radii: vec3(fields.get("radii"), "Sdf3D ellipsoid radii")?, color }),
+        "extrudeSvg" => {
+            let path = text(fields.get("path"), "Sdf3D extrudeSvg path")?.to_owned();
+            let depth = positive(fields.get("depth"), "Sdf3D extrudeSvg depth")?;
+            let bevel = opt_non_neg("bevel", 0.0)?;
+            let dome = opt_non_neg("dome", 0.0)?;
+            let scale = match fields.get("scale").filter(|v| !v.is_null()) {
+                Some(v) => positive(Some(v), "Sdf3D extrudeSvg scale")?,
+                None => 1.0,
+            };
+            let normalize = flag(fields.get("normalize"), "Sdf3D extrudeSvg normalize", true)?;
+            Ok(SdfNode::ExtrudeSvg { path, depth, bevel, dome, scale, normalize, color })
+        }
+        "extrudePolygon" => {
+            let points = points2(fields.get("points"), "Sdf3D extrudePolygon points")?;
+            let holes = match fields.get("holes").filter(|v| !v.is_null()) {
+                Some(v) => outlines(Some(v), "Sdf3D extrudePolygon holes")?,
+                None => Vec::new(),
+            };
+            let depth = positive(fields.get("depth"), "Sdf3D extrudePolygon depth")?;
+            let bevel = opt_non_neg("bevel", 0.0)?;
+            let dome = opt_non_neg("dome", 0.0)?;
+            Ok(SdfNode::ExtrudePolygon { points, holes, depth, bevel, dome, color })
+        }
+        "transform" => {
+            let translate = match fields.get("translate").filter(|v| !v.is_null()) {
+                Some(v) => vec3(Some(v), "Sdf3D transform translate")?,
+                None => Vec3::ZERO,
+            };
+            let rotate = match fields.get("rotate").filter(|v| !v.is_null()) {
+                Some(v) => vec3(Some(v), "Sdf3D transform rotate")?,
+                None => Vec3::ZERO,
+            };
+            let scale = match fields.get("scale").filter(|v| !v.is_null()) {
+                Some(v) if v.is_number() => Vec3::splat(number(Some(v), "Sdf3D transform scale")?),
+                Some(v) => vec3(Some(v), "Sdf3D transform scale")?,
+                None => Vec3::ONE,
+            };
+            let child = Box::new(sdf_node(fields.get("child"))?);
+            Ok(SdfNode::Transform { translate, rotate, scale, child, color })
+        }
+        "twist" => {
+            let axis = match text(fields.get("axis"), "Sdf3D twist axis")? {
+                "x" => TwistAxis::X,
+                "y" => TwistAxis::Y,
+                "z" => TwistAxis::Z,
+                other => return Err(Error::new(format!("Sdf3D: twist axis must be x, y or z, not \"{other}\""))),
+            };
+            let angle = number(fields.get("angle"), "Sdf3D twist angle")?;
+            let child = Box::new(sdf_node(fields.get("child"))?);
+            Ok(SdfNode::Twist { axis, angle, child, color })
+        }
+        "round" => Ok(SdfNode::Round {
+            radius: opt_non_neg("radius", 0.0)?,
+            child: Box::new(sdf_node(fields.get("child"))?),
+            color,
+        }),
+        "union" => {
+            let list = fields
+                .get("children")
+                .and_then(Value::as_array)
+                .ok_or_else(|| Error::new("Sdf3D: union children must be an array"))?;
+            let mut children = Vec::with_capacity(list.len());
+            for child in list {
+                children.push(sdf_node(Some(child))?);
+            }
+            let smooth = opt_non_neg("smooth", 0.0)?;
+            let color_blend = match fields.get("colorBlend").filter(|v| !v.is_null()) {
+                Some(v) => positive_or_zero(Some(v), "Sdf3D union colorBlend")?,
+                None => smooth,
+            };
+            Ok(SdfNode::Union { children, smooth, color_blend, color })
+        }
+        "subtract" => Ok(SdfNode::Subtract {
+            base: Box::new(sdf_node(fields.get("base"))?),
+            cut: Box::new(sdf_node(fields.get("cut"))?),
+            smooth: opt_non_neg("smooth", 0.0)?,
+            color,
+        }),
+        "intersect" => {
+            let smooth = opt_non_neg("smooth", 0.0)?;
+            let color_blend = match fields.get("colorBlend").filter(|v| !v.is_null()) {
+                Some(v) => positive_or_zero(Some(v), "Sdf3D intersect colorBlend")?,
+                None => smooth,
+            };
+            Ok(SdfNode::Intersect {
+                a: Box::new(sdf_node(fields.get("a"))?),
+                b: Box::new(sdf_node(fields.get("b"))?),
+                smooth,
+                color_blend,
+                color,
+            })
+        }
+        "morph" => {
+            let from = Box::new(sdf_node(fields.get("from"))?);
+            let to = Box::new(sdf_node(fields.get("to"))?);
+            let t = number(fields.get("t"), "Sdf3D morph t")?;
+            let bulge = opt_non_neg("bulge", 0.0)?;
+            let color_blend = opt_non_neg("colorBlend", 0.14)?;
+            Ok(SdfNode::Morph { from, to, t, bulge, color_blend, color })
+        }
+        other => Err(Error::new(format!("Sdf3D: unknown op \"{other}\""))),
+    }
 }
 
 fn color4(value: Option<&Value>, what: &str) -> Result<Vec4> {

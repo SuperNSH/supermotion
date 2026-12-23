@@ -21,6 +21,7 @@ mod raster;
 mod refraction;
 mod render;
 mod scene;
+mod sdf;
 mod shade;
 mod shadow;
 mod stl;
@@ -47,6 +48,10 @@ pub use scene::{
     AlphaMode, Blending, Bloom, Camera, Dof, Environment, Fog, Instance, Light, LightKind, MAX_SHADER_BYTES,
     MAX_SHADER_UNIFORMS, Material, Mesh, MotionBlur, Object, PostFx, Scene, ShaderMaterial, ShaderUniformKind, Ssao,
     Texture, TextureFilter, TextureWrap, ToneMapping, linear_to_srgb, srgb_color, srgb_to_linear,
+};
+pub use sdf::{
+    DEFAULT_SDF_RESOLUTION, MAX_SDF_RESOLUTION, MIN_SDF_RESOLUTION, SdfColor, SdfColorZone, SdfNode, SdfOptions,
+    TwistAxis, sdf_to_mesh,
 };
 pub use surface_maps::{SurfaceMap, SurfaceMaps};
 pub use text3d::{FontBook, Text3DOptions, TextAlign, text_contours, text_mesh};

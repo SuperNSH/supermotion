@@ -139,6 +139,7 @@ export type Material3D = {
   specularMap?: TextureSource3D;
   specularColorMap?: TextureSource3D;
   emissiveIntensity?: number;
+  emissiveFromColor?: number;
   shadowCatcher?: number;
   clipPlane?: [number, number, number, number] | null;
   shader?: ShaderMaterial3D | null;
@@ -197,6 +198,64 @@ export type LightDesc3D = {
   castShadow?: boolean;
 };
 
+export type SdfColorStop3D = [number, ColorInput3D];
+
+export type SdfColorZone3D = {
+  position: Vec3;
+  radius: number;
+  color: ColorInput3D;
+  sharpness?: number;
+};
+
+export type SdfColor3D =
+  | ColorInput3D
+  | { type: "solid"; color: ColorInput3D }
+  | { type: "linear"; from: Vec3; to: Vec3; stops: SdfColorStop3D[] }
+  | { type: "radial"; center: Vec3; radius: number; stops: SdfColorStop3D[] }
+  | { type: "polar"; center?: Vec2; angleOffset?: number; stops: SdfColorStop3D[] }
+  | { type: "zones"; base: ColorInput3D; zones: SdfColorZone3D[] };
+
+export type SdfNode3D =
+  | { op: "sphere"; radius: number; color?: SdfColor3D }
+  | { op: "box"; size: Vec3 | number; radius?: number; color?: SdfColor3D }
+  | { op: "capsule"; from: Vec3; to: Vec3; radius: number; color?: SdfColor3D }
+  | { op: "torus"; major: number; minor: number; color?: SdfColor3D }
+  | { op: "cylinder"; radius: number; height: number; bevel?: number; color?: SdfColor3D }
+  | { op: "ellipsoid"; radii: Vec3; color?: SdfColor3D }
+  | {
+      op: "extrudeSvg";
+      path: string;
+      depth: number;
+      bevel?: number;
+      dome?: number;
+      scale?: number;
+      normalize?: boolean;
+      color?: SdfColor3D;
+    }
+  | {
+      op: "extrudePolygon";
+      points: Vec2[];
+      holes?: Vec2[][];
+      depth: number;
+      bevel?: number;
+      dome?: number;
+      color?: SdfColor3D;
+    }
+  | {
+      op: "transform";
+      translate?: Vec3;
+      rotate?: Vec3;
+      scale?: number | Vec3;
+      child: SdfNode3D;
+      color?: SdfColor3D;
+    }
+  | { op: "twist"; axis: "x" | "y" | "z"; angle: number; child: SdfNode3D; color?: SdfColor3D }
+  | { op: "round"; radius: number; child: SdfNode3D; color?: SdfColor3D }
+  | { op: "union"; children: SdfNode3D[]; smooth?: number; colorBlend?: number; color?: SdfColor3D }
+  | { op: "subtract"; base: SdfNode3D; cut: SdfNode3D; smooth?: number; color?: SdfColor3D }
+  | { op: "intersect"; a: SdfNode3D; b: SdfNode3D; smooth?: number; colorBlend?: number; color?: SdfColor3D }
+  | { op: "morph"; from: SdfNode3D; to: SdfNode3D; t: number; bulge?: number; colorBlend?: number; color?: SdfColor3D };
+
 export type ObjectDesc3D = ShadowFlags3D & ModelPose3D & {
   kind:
     | "mesh"
@@ -207,6 +266,7 @@ export type ObjectDesc3D = ShadowFlags3D & ModelPose3D & {
     | "polygon"
     | "tube"
     | "extrude"
+    | "sdf"
     | "surface"
     | "line"
     | "lineSegments"
@@ -215,6 +275,9 @@ export type ObjectDesc3D = ShadowFlags3D & ModelPose3D & {
     | "reflector"
     | "edges"
     | "text";
+  node?: SdfNode3D;
+  resolution?: number;
+  bounds?: [Vec3, Vec3];
   component?: string;
   geometry?: Geometry;
   args?: number[];
@@ -387,6 +450,10 @@ export type Tube3DProps = Reactive3D<
 
 export type Extrude3DProps = Reactive3D<
   Solid3D & { contours: Vec2[][]; depth: number; bevelSize?: number; bevelSegments?: number }
+>;
+
+export type Sdf3DProps = Reactive3D<
+  Solid3D & { node: SdfNode3D; resolution?: number; bounds?: [Vec3, Vec3] }
 >;
 
 export type CustomMesh3DProps = Reactive3D<
@@ -977,6 +1044,7 @@ const KIND_COMPONENTS: Record<ObjectDesc3D["kind"], string> = {
   polygon: "Polygon3D",
   tube: "Tube3D",
   extrude: "Extrude3D",
+  sdf: "Sdf3D",
   surface: "Surface3D",
   line: "Line3D",
   lineSegments: "LineSegments3D",
@@ -1079,6 +1147,9 @@ function normalizeSceneDesc(desc: Scene3DDesc): Record<string, unknown> {
         Array.isArray(ring) && Array.isArray(ring[0]) ? (ring as Vec2[]).flatMap((p) => vec2(label, "contours", p)) : ring,
       );
     }
+    if (obj.node !== undefined) out.node = sdfNodeJson(label, obj.node);
+    if (obj.resolution !== undefined) out.resolution = integer(label, "resolution", obj.resolution);
+    if (obj.bounds !== undefined) out.bounds = [vec3(label, "bounds min", obj.bounds[0]), vec3(label, "bounds max", obj.bounds[1])];
     if (obj.positions !== undefined) out.positions = obj.positions;
     if (obj.indices !== undefined) out.indices = obj.indices;
     if (obj.normals !== undefined) out.normals = obj.normals;
@@ -1380,6 +1451,7 @@ function materialJson(component: string, material: Material3D | null | undefined
     aoMap: textureSourceJson(component, "material aoMap", material.aoMap),
     ...surfaceMapsJson(component, material),
     emissiveIntensity: optionalFinite(component, "material emissiveIntensity", material.emissiveIntensity),
+    emissiveFromColor: optionalFinite(component, "material emissiveFromColor", material.emissiveFromColor),
     shadowCatcher: optionalFinite(component, "material shadowCatcher", material.shadowCatcher),
     clipPlane: clipPlaneJson(component, material.clipPlane),
     shader: shaderJson(component, material.shader),
@@ -2333,6 +2405,282 @@ export function Extrude3D(props: Extrude3DProps): null {
     const bevels = bevelSegments === undefined ? null : integer(component, "bevelSegments", bevelSegments);
     const contours = values.contours.map((ring) => ring.flatMap((p) => vec2(component, "contours", p)));
     return `"kind":"extrude","component":"Extrude3D","depth":${depth},"bevelSize":${bevelSize},"bevelSegments":${bevels},"contours":${JSON.stringify(contours)}`;
+  };
+  return addObject(component, () => localMatrix(component, values), [shape, ...solidParts(component, values)]);
+}
+
+function sdfColorJson(component: string, color: SdfColor3D | undefined): Record<string, unknown> | null {
+  if (color === undefined) return null;
+  if (typeof color === "string" || Array.isArray(color)) {
+    return { type: "solid", color: colorInputJson(component, color).slice(0, 3) };
+  }
+  switch (color.type) {
+    case "solid":
+      return { type: "solid", color: colorInputJson(component, color.color).slice(0, 3) };
+    case "linear":
+      return {
+        type: "linear",
+        from: vec3(component, "linear color from", color.from),
+        to: vec3(component, "linear color to", color.to),
+        stops: color.stops.map(([offset, c]) => [finite(component, "stop offset", offset), colorInputJson(component, c).slice(0, 3)]),
+      };
+    case "radial":
+      return {
+        type: "radial",
+        center: vec3(component, "radial color center", color.center),
+        radius: positive(component, "radial color radius", color.radius),
+        stops: color.stops.map(([offset, c]) => [finite(component, "stop offset", offset), colorInputJson(component, c).slice(0, 3)]),
+      };
+    case "polar":
+      return {
+        type: "polar",
+        center: color.center === undefined ? [0, 0] : vec2(component, "polar color center", color.center),
+        angleOffset: finite(component, "polar color angleOffset", color.angleOffset ?? 0),
+        stops: color.stops.map(([offset, c]) => [finite(component, "stop offset", offset), colorInputJson(component, c).slice(0, 3)]),
+      };
+    case "zones":
+      return {
+        type: "zones",
+        base: colorInputJson(component, color.base).slice(0, 3),
+        zones: color.zones.map((z) => ({
+          position: vec3(component, "zone position", z.position),
+          radius: positive(component, "zone radius", z.radius),
+          color: colorInputJson(component, z.color).slice(0, 3),
+          sharpness: z.sharpness === undefined ? 2 : positive(component, "zone sharpness", z.sharpness),
+        })),
+      };
+    default:
+      throw new Error(`${component}: unknown SDF color type`);
+  }
+}
+
+function sdfNodeJson(component: string, node: SdfNode3D): Record<string, unknown> {
+  if (node === null || typeof node !== "object" || Array.isArray(node)) {
+    throw new Error(`${component}: node must be an SDF node object`);
+  }
+  const color = sdfColorJson(component, node.color);
+  switch (node.op) {
+    case "sphere":
+      return { op: "sphere", radius: positive(component, "sphere radius", node.radius), color };
+    case "box": {
+      const size: Vec3 =
+        typeof node.size === "number"
+          ? [positive(component, "box size", node.size), positive(component, "box size", node.size), positive(component, "box size", node.size)]
+          : vec3(component, "box size", node.size);
+      return { op: "box", size, radius: optionalFinite(component, "box radius", node.radius) ?? 0, color };
+    }
+    case "capsule":
+      return {
+        op: "capsule",
+        from: vec3(component, "capsule from", node.from),
+        to: vec3(component, "capsule to", node.to),
+        radius: positive(component, "capsule radius", node.radius),
+        color,
+      };
+    case "torus":
+      return {
+        op: "torus",
+        major: positive(component, "torus major", node.major),
+        minor: positive(component, "torus minor", node.minor),
+        color,
+      };
+    case "cylinder":
+      return {
+        op: "cylinder",
+        radius: positive(component, "cylinder radius", node.radius),
+        height: positive(component, "cylinder height", node.height),
+        bevel: optionalFinite(component, "cylinder bevel", node.bevel) ?? 0,
+        color,
+      };
+    case "ellipsoid":
+      return { op: "ellipsoid", radii: vec3(component, "ellipsoid radii", node.radii), color };
+    case "extrudeSvg":
+      return {
+        op: "extrudeSvg",
+        path: node.path,
+        depth: positive(component, "extrudeSvg depth", node.depth),
+        bevel: optionalFinite(component, "extrudeSvg bevel", node.bevel) ?? 0,
+        dome: optionalFinite(component, "extrudeSvg dome", node.dome) ?? 0,
+        scale: node.scale === undefined ? 1 : positive(component, "extrudeSvg scale", node.scale),
+        normalize: node.normalize ?? true,
+        color,
+      };
+    case "extrudePolygon":
+      return {
+        op: "extrudePolygon",
+        points: node.points.map((p) => vec2(component, "extrudePolygon points", p)),
+        holes:
+          node.holes === undefined
+            ? []
+            : node.holes.map((hole) =>
+                Array.isArray(hole) && Array.isArray(hole[0])
+                  ? (hole as Vec2[]).flatMap((p) => vec2(component, "extrudePolygon holes", p))
+                  : hole,
+              ),
+        depth: positive(component, "extrudePolygon depth", node.depth),
+        bevel: optionalFinite(component, "extrudePolygon bevel", node.bevel) ?? 0,
+        dome: optionalFinite(component, "extrudePolygon dome", node.dome) ?? 0,
+        color,
+      };
+    case "transform":
+      return {
+        op: "transform",
+        translate: node.translate === undefined ? [0, 0, 0] : vec3(component, "transform translate", node.translate),
+        rotate: node.rotate === undefined ? [0, 0, 0] : vec3(component, "transform rotate", node.rotate),
+        scale: scale3(component, node.scale),
+        child: sdfNodeJson(component, node.child),
+        color,
+      };
+    case "twist":
+      return {
+        op: "twist",
+        axis: node.axis,
+        angle: finite(component, "twist angle", node.angle),
+        child: sdfNodeJson(component, node.child),
+        color,
+      };
+    case "round":
+      return {
+        op: "round",
+        radius: finite(component, "round radius", node.radius),
+        child: sdfNodeJson(component, node.child),
+        color,
+      };
+    case "union": {
+      const smooth = optionalFinite(component, "union smooth", node.smooth) ?? 0;
+      const colorBlend = optionalFinite(component, "union colorBlend", node.colorBlend);
+      return {
+        op: "union",
+        children: node.children.map((c) => sdfNodeJson(component, c)),
+        smooth,
+        colorBlend: colorBlend === null ? smooth : colorBlend,
+        color,
+      };
+    }
+    case "subtract":
+      return {
+        op: "subtract",
+        base: sdfNodeJson(component, node.base),
+        cut: sdfNodeJson(component, node.cut),
+        smooth: optionalFinite(component, "subtract smooth", node.smooth) ?? 0,
+        color,
+      };
+    case "intersect": {
+      const smooth = optionalFinite(component, "intersect smooth", node.smooth) ?? 0;
+      const colorBlend = optionalFinite(component, "intersect colorBlend", node.colorBlend);
+      return {
+        op: "intersect",
+        a: sdfNodeJson(component, node.a),
+        b: sdfNodeJson(component, node.b),
+        smooth,
+        colorBlend: colorBlend === null ? smooth : colorBlend,
+        color,
+      };
+    }
+    case "morph":
+      return {
+        op: "morph",
+        from: sdfNodeJson(component, node.from),
+        to: sdfNodeJson(component, node.to),
+        t: finite(component, "morph t", node.t),
+        bulge: optionalFinite(component, "morph bulge", node.bulge) ?? 0,
+        colorBlend: optionalFinite(component, "morph colorBlend", node.colorBlend) ?? 0.14,
+        color,
+      };
+    default:
+      throw new Error(`${component}: unknown SDF op "${String((node as { op?: unknown }).op)}"`);
+  }
+}
+
+export const sdf = {
+  sphere: (radius: number, color?: SdfColor3D): SdfNode3D => ({ op: "sphere", radius, color }),
+  box: (size: Vec3 | number, opts?: { radius?: number; color?: SdfColor3D }): SdfNode3D => ({
+    op: "box",
+    size,
+    radius: opts?.radius,
+    color: opts?.color,
+  }),
+  capsule: (from: Vec3, to: Vec3, radius: number, color?: SdfColor3D): SdfNode3D => ({
+    op: "capsule",
+    from,
+    to,
+    radius,
+    color,
+  }),
+  torus: (major: number, minor: number, color?: SdfColor3D): SdfNode3D => ({ op: "torus", major, minor, color }),
+  cylinder: (radius: number, height: number, opts?: { bevel?: number; color?: SdfColor3D }): SdfNode3D => ({
+    op: "cylinder",
+    radius,
+    height,
+    bevel: opts?.bevel,
+    color: opts?.color,
+  }),
+  ellipsoid: (radii: Vec3, color?: SdfColor3D): SdfNode3D => ({ op: "ellipsoid", radii, color }),
+  extrudeSvg: (
+    path: string,
+    opts: { depth: number; bevel?: number; dome?: number; scale?: number; normalize?: boolean; color?: SdfColor3D },
+  ): SdfNode3D => ({ op: "extrudeSvg", path, ...opts }),
+  extrudePolygon: (
+    points: Vec2[],
+    opts: { holes?: Vec2[][]; depth: number; bevel?: number; dome?: number; color?: SdfColor3D },
+  ): SdfNode3D => ({ op: "extrudePolygon", points, ...opts }),
+  transform: (
+    child: SdfNode3D,
+    opts: { translate?: Vec3; rotate?: Vec3; scale?: number | Vec3; color?: SdfColor3D },
+  ): SdfNode3D => ({ op: "transform", child, ...opts }),
+  twist: (child: SdfNode3D, axis: "x" | "y" | "z", angle: number, color?: SdfColor3D): SdfNode3D => ({
+    op: "twist",
+    axis,
+    angle,
+    child,
+    color,
+  }),
+  round: (child: SdfNode3D, radius: number, color?: SdfColor3D): SdfNode3D => ({ op: "round", radius, child, color }),
+  union: (children: SdfNode3D[], opts?: { smooth?: number; colorBlend?: number; color?: SdfColor3D }): SdfNode3D => ({
+    op: "union",
+    children,
+    smooth: opts?.smooth,
+    colorBlend: opts?.colorBlend,
+    color: opts?.color,
+  }),
+  subtract: (base: SdfNode3D, cut: SdfNode3D, opts?: { smooth?: number; color?: SdfColor3D }): SdfNode3D => ({
+    op: "subtract",
+    base,
+    cut,
+    smooth: opts?.smooth,
+    color: opts?.color,
+  }),
+  intersect: (
+    a: SdfNode3D,
+    b: SdfNode3D,
+    opts?: { smooth?: number; colorBlend?: number; color?: SdfColor3D },
+  ): SdfNode3D => ({ op: "intersect", a, b, smooth: opts?.smooth, colorBlend: opts?.colorBlend, color: opts?.color }),
+  morph: (
+    from: SdfNode3D,
+    to: SdfNode3D,
+    t: number,
+    opts?: { bulge?: number; colorBlend?: number; color?: SdfColor3D },
+  ): SdfNode3D => ({ op: "morph", from, to, t, bulge: opts?.bulge, colorBlend: opts?.colorBlend, color: opts?.color }),
+  linear: (from: Vec3, to: Vec3, stops: SdfColorStop3D[]): SdfColor3D => ({ type: "linear", from, to, stops }),
+  radial: (center: Vec3, radius: number, stops: SdfColorStop3D[]): SdfColor3D => ({ type: "radial", center, radius, stops }),
+  polar: (stops: SdfColorStop3D[], opts?: { center?: Vec2; angleOffset?: number }): SdfColor3D => ({
+    type: "polar",
+    center: opts?.center,
+    angleOffset: opts?.angleOffset,
+    stops,
+  }),
+  zones: (base: ColorInput3D, zones: SdfColorZone3D[]): SdfColor3D => ({ type: "zones", base, zones }),
+};
+
+export function Sdf3D(props: Sdf3DProps): null {
+  const component = "Sdf3D";
+  const values = current(props);
+  const shape: Part = () => {
+    const node = sdfNodeJson(component, values.node);
+    const res = values.resolution === undefined ? null : integer(component, "resolution", values.resolution);
+    const bounds =
+      values.bounds === undefined ? null : [vec3(component, "bounds min", values.bounds[0]), vec3(component, "bounds max", values.bounds[1])];
+    return `"kind":"sdf","component":"Sdf3D","node":${JSON.stringify(node)},"resolution":${res},"bounds":${JSON.stringify(bounds)}`;
   };
   return addObject(component, () => localMatrix(component, values), [shape, ...solidParts(component, values)]);
 }

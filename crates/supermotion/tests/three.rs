@@ -215,3 +215,28 @@ fn the_glass_preset_refracts_on_both_renderers() {
     let psnr = 10.0 * (255.0_f64.powi(2) * cpu.1.len() as f64 / squares.max(1.0)).log10();
     assert!(psnr > 40.0, "the renderers agree to only {psnr:.1} dB");
 }
+
+#[test]
+fn sdf3d_builders_morph_and_emissive_from_color_render_identically_across_workers_and_backends() {
+    let stage = Stage::new();
+    let cpu1 = stage.render("sdf.tsx", "sdf", |job| job.concurrency = Some(1)).expect("renders 1T CPU");
+    let cpu4 = stage.render("sdf.tsx", "sdf", |job| job.concurrency = Some(4)).expect("renders 4T CPU");
+    assert_eq!(cpu1, cpu4, "Sdf3D CPU renders must be bit-identical across worker counts");
+    assert_eq!(cpu1.len(), 3);
+    assert_ne!(cpu1[0], cpu1[1], "Sdf3D morph must animate between frames");
+    assert_ne!(cpu1[1], cpu1[2], "Sdf3D morph must reach target shape");
+    let final_frame = &cpu1[2];
+    let left = pixel(final_frame, 44, 60);
+    let right = pixel(final_frame, 76, 60);
+    assert!(left[0] > 140 && left[0] > left[2] + 60, "left immiscible lobe must stay red: {left:?}");
+    assert!(right[2] > 140 && right[2] > right[0] + 60, "right immiscible lobe must stay blue: {right:?}");
+    if !have_gpu() {
+        return;
+    }
+    let gpu = stage.render("sdf.tsx", "sdf", |job| job.renderer = Renderer::Gpu).expect("renders GPU");
+    for (idx, (c, g)) in cpu1.iter().zip(&gpu).enumerate() {
+        let squares: f64 = c.1.iter().zip(&g.1).map(|(a, b)| f64::from(a.abs_diff(*b)).powi(2)).sum();
+        let psnr = 10.0 * (255.0_f64.powi(2) * c.1.len() as f64 / squares.max(1.0)).log10();
+        assert!(psnr > 36.0, "Sdf3D frame {idx} CPU vs GPU PSNR too low: {psnr:.1} dB");
+    }
+}

@@ -6386,6 +6386,7 @@ fn same_material(a: &Material, b: &Material) -> bool {
         && a.iridescence_ior.to_bits() == b.iridescence_ior.to_bits()
         && a.iridescence_thickness.to_bits() == b.iridescence_thickness.to_bits()
         && a.emissive.to_array().map(f32::to_bits) == b.emissive.to_array().map(f32::to_bits)
+        && a.emissive_from_color.to_bits() == b.emissive_from_color.to_bits()
         && a.wireframe == b.wireframe
         && a.flat_shading == b.flat_shading
         && a.double_sided == b.double_sided
@@ -6831,7 +6832,12 @@ fn push_draw(bytes: &mut Vec<u8>, material: &Material, matrix: &Mat4, mirrored: 
         if material.anisotropy > 0.0 { material.anisotropy_rotation.sin_cos() } else { (0.0, 1.0) };
     draw.f32s(&[material.anisotropy, aniso_cos, aniso_sin, material.f0()]);
     draw.vec4(material.specular_color.extend(material.specular));
-    draw.f32s(&[material.dispersion, material.iridescence_thickness_min, material.clearcoat_normal_scale, 0.0]);
+    draw.f32s(&[
+        material.dispersion,
+        material.iridescence_thickness_min,
+        material.clearcoat_normal_scale,
+        material.emissive_from_color,
+    ]);
 }
 
 fn frame_uniform_with(
