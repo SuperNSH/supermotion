@@ -103,7 +103,7 @@ pub fn load_asset_with(bytes: &[u8], read: &mut ReadFile<'_>) -> Result<ModelAss
     let mut parts = Vec::new();
     let mut lights = Vec::new();
     let mut cameras = Vec::new();
-    for node in scene_roots(&document, &parent) {
+    for node in drawn_nodes(&document, &parent) {
         collect_parts(&node, &nodes, &buffers, &mut cache, &mut parts)?;
         collect_views(&node, &document, &mut lights, &mut cameras)?;
     }
@@ -171,6 +171,11 @@ fn typed_document(root: Value) -> Result<gltf::Document> {
 
 fn parse_root(bytes: &[u8]) -> Result<(Value, Option<Vec<u8>>)> {
     let (json, blob) = if bytes.starts_with(b"glTF") {
+        // why: the gltf crate subtracts the 12 bytes of the header from the length in it without a check
+        let length = bytes.as_chunks::<4>().0.get(2).map_or(0, |length| u32::from_le_bytes(*length));
+        if length < 12 {
+            return Err(unreadable("its header is cut short"));
+        }
         let glb = gltf::Glb::from_slice(bytes).map_err(unreadable)?;
         (glb.json, glb.bin.map(Cow::into_owned))
     } else {
@@ -197,13 +202,45 @@ fn parse_root(bytes: &[u8]) -> Result<(Value, Option<Vec<u8>>)> {
             texture["source"] = source;
         }
     }
-    for image in root.get_mut("images").and_then(Value::as_array_mut).into_iter().flatten() {
-        // why: the gltf crate panics on an embedded image without the mimeType that glTF requires
-        if image.get("bufferView").is_some() && image.get("mimeType").is_none() {
+    for (index, image) in root.get_mut("images").and_then(Value::as_array_mut).into_iter().flatten().enumerate() {
+        let has = |key: &str| image.get(key).is_some_and(|value| !value.is_null());
+        // why: the gltf crate panics on an image without a source, and on an embedded one without its mimeType
+        if !has("bufferView") && !has("uri") {
+            return Err(Error::new(format!("a model image {index} has neither a uri nor a bufferView")));
+        }
+        if has("bufferView") && !has("mimeType") {
             image["mimeType"] = Value::from("image/png");
         }
     }
+    check_links(&root)?;
     Ok((root, blob))
+}
+
+// why: the gltf crate checks every other link of a file, and panics on these ones
+fn check_links(root: &Value) -> Result<()> {
+    let within = |index: &Value, key: &str| {
+        index.as_u64().is_some_and(|index| usize::try_from(index).is_ok_and(|index| index < list(root, key).len()))
+    };
+    for primitive in list(root, "meshes").iter().flat_map(|mesh| list(mesh, "primitives")) {
+        for (name, accessor) in primitive.get("attributes").and_then(Value::as_object).into_iter().flatten() {
+            if !within(accessor, "accessors") {
+                return Err(Error::new(format!(
+                    "a model primitive has the {name} accessor {accessor}, which is missing"
+                )));
+            }
+        }
+    }
+    for target in list(root, "animations").iter().flat_map(|animation| list(animation, "channels")) {
+        let target = target.get("target").unwrap_or(&Value::Null);
+        let (node, path) = (target.get("node").unwrap_or(&Value::Null), target.get("path").and_then(Value::as_str));
+        if !within(node, "nodes") {
+            return Err(Error::new(format!("a model animation moves the node {node}, which is missing")));
+        }
+        if !matches!(path, Some("translation" | "rotation" | "scale" | "weights")) {
+            return Err(Error::new(format!("a model animation has the unknown path {path:?}")));
+        }
+    }
+    Ok(())
 }
 
 fn read_buffers(root: &Value, mut blob: Option<Vec<u8>>, read: &mut ReadFile<'_>) -> Result<Vec<Vec<u8>>> {
@@ -230,11 +267,23 @@ fn read_buffers(root: &Value, mut blob: Option<Vec<u8>>, read: &mut ReadFile<'_>
         .collect()
 }
 
-fn scene_roots<'a>(document: &'a gltf::Document, parent: &[Option<usize>]) -> Vec<gltf::Node<'a>> {
-    match document.default_scene().or_else(|| document.scenes().next()) {
+fn drawn_nodes<'a>(document: &'a gltf::Document, parent: &[Option<usize>]) -> Vec<gltf::Node<'a>> {
+    let mut waiting: Vec<gltf::Node> = match document.default_scene().or_else(|| document.scenes().next()) {
         Some(scene) => scene.nodes().collect(),
         None => document.nodes().filter(|node| parent[node.index()].is_none()).collect(),
+    };
+    waiting.reverse();
+    let mut is_seen = vec![false; parent.len()];
+    let mut drawn = Vec::new();
+    while let Some(node) = waiting.pop() {
+        if !std::mem::replace(&mut is_seen[node.index()], true) {
+            let from = waiting.len();
+            waiting.extend(node.children());
+            waiting[from..].reverse();
+            drawn.push(node);
+        }
     }
+    drawn
 }
 
 const MAX_MORPH_TARGETS: usize = 64;
@@ -258,17 +307,19 @@ fn skeleton(skin: gltf::Skin, buffers: &[Vec<u8>]) -> Result<Skeleton> {
     {
         return Err(Error::new("a model skin has inverse bind matrices that are not MAT4 float"));
     }
+    if let Some(accessor) = skin.inverse_bind_matrices()
+        && (accessor.count() != joints.len() || joints.is_empty())
+    {
+        return Err(Error::new(format!(
+            "a model skin has {} joints and {} inverse bind matrices",
+            joints.len(),
+            accessor.count()
+        )));
+    }
     let inverse_bind: Vec<Mat4> = match skin.reader(get_buffer_data).read_inverse_bind_matrices() {
         Some(matrices) => matrices.map(|matrix| Mat4::from_cols_array_2d(&matrix)).collect(),
         None => vec![Mat4::IDENTITY; joints.len()],
     };
-    if inverse_bind.len() != joints.len() {
-        return Err(Error::new(format!(
-            "a model skin has {} joints and {} inverse bind matrices",
-            joints.len(),
-            inverse_bind.len()
-        )));
-    }
     Ok(Skeleton { joints, inverse_bind })
 }
 
@@ -462,6 +513,9 @@ fn components<T: gltf::accessor::Item + Copy, U>(
     convert: impl Fn(T) -> U,
 ) -> Option<Vec<U>> {
     use gltf::accessor::Iter;
+    if accessor.count() == 0 {
+        return Some(Vec::new());
+    }
     let get = |buffer: gltf::Buffer| buffers.get(buffer.index()).map(Vec::as_slice);
     let accessor = accessor.clone();
     Some(match accessor.dimensions() {
@@ -582,9 +636,6 @@ fn collect_parts(
             parts.push(AssetPart { look: default, variants, node: node.index(), skin, morph });
         }
     }
-    for child in node.children() {
-        collect_parts(&child, nodes, buffers, cache, parts)?;
-    }
     Ok(())
 }
 
@@ -629,9 +680,6 @@ fn collect_views(
     if let Some(camera) = node.camera() {
         let name = node.name().or(camera.name()).map(str::to_owned);
         cameras.push(AssetCamera { name, node: node.index(), lens: lens(&camera)? });
-    }
-    for child in node.children() {
-        collect_views(&child, document, lights, cameras)?;
     }
     Ok(())
 }

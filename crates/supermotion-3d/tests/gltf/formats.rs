@@ -475,3 +475,64 @@ fn an_accessor_that_leaves_its_buffer_is_an_error_before_anything_is_read() {
     let index = error_of(load_gltf(&glb.finish(checkered(quad))));
     assert!(index.contains("an index 200 past its 4 vertices"), "{index}");
 }
+
+#[test]
+fn links_to_missing_parts_and_unknown_words_are_errors_and_never_a_panic() {
+    let model = skinned_model(false);
+    let animated = |target: Value| {
+        edited(&model, |document| {
+            document["animations"] =
+                json!([{"samplers": [{"input": 0, "output": 0}], "channels": [{"sampler": 0, "target": target}]}]);
+        })
+    };
+    let primitive = |field: &'static str, value: Value| {
+        edited(&model, |document| document["meshes"][0]["primitives"][0]["attributes"][field] = value.clone())
+    };
+    for (model, expected) in [
+        (primitive("POSITION", json!(99)), "the POSITION accessor 99, which is missing"),
+        (primitive("POSITION", json!(65536)), "the POSITION accessor 65536, which is missing"),
+        (animated(json!({"node": 9, "path": "scale"})), "the node 9, which is missing"),
+        (animated(json!({"node": 1, "path": "colour"})), "the unknown path Some(\"colour\")"),
+        (edited(&model, |document| document["images"] = json!([{"name": "none"}])), "neither a uri nor a bufferView"),
+        (
+            edited(&model, |document| document["images"] = json!([{"bufferView": null}])),
+            "neither a uri nor a bufferView",
+        ),
+        (
+            edited(&model, |document| {
+                let empty = json!({"bufferView": 0, "componentType": 5126, "type": "MAT4", "count": 0});
+                let accessors = document["accessors"].as_array_mut().expect("accessors");
+                accessors.push(empty);
+                document["skins"][0]["inverseBindMatrices"] = json!(accessors.len() - 1);
+            }),
+            "1 joints and 0 inverse bind matrices",
+        ),
+    ] {
+        let message = error_of(load_gltf(&model));
+        assert!(message.contains(expected), "{message}");
+    }
+    let mut cut = model.clone();
+    cut[8..12].copy_from_slice(&4u32.to_le_bytes());
+    assert!(error_of(load_gltf(&cut)).contains("header is cut short"));
+    let empty = edited(&model, |document| document["accessors"][4]["count"] = json!(0));
+    assert_eq!(load_gltf(&empty).expect("an empty mesh").len(), 1);
+}
+
+#[test]
+fn nodes_shared_by_many_parents_are_drawn_once_and_a_deep_chain_loads() -> Result<()> {
+    let chain = |copies: usize, length: usize| {
+        let mut glb = Glb::default();
+        let quad = glb.quad(0);
+        let mut nodes: Vec<Value> = (0..length).map(|node| json!({"children": vec![node + 1; copies]})).collect();
+        nodes.push(json!({"mesh": 0}));
+        load_gltf(&glb.finish(json!({
+            "scenes": [{"nodes": [0]}],
+            "nodes": nodes,
+            "meshes": [{"primitives": [quad]}],
+            "materials": [{}]
+        })))
+    };
+    assert_eq!(chain(2, 24)?.len(), 1);
+    assert_eq!(chain(1, 50_000)?.len(), 1);
+    Ok(())
+}

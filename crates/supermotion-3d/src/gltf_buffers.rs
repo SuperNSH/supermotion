@@ -273,6 +273,9 @@ fn check_accessor(root: &Value, buffers: &[Vec<u8>], accessor: &Value) -> Result
     }
     let Some(sparse) = accessor.get("sparse") else { return Ok(()) };
     let changed = size(sparse, "count")?;
+    if changed == 0 {
+        return Err(Error::new("it has 0 sparse values"));
+    }
     if changed > count {
         return Err(Error::new(format!("{changed} sparse values are more than its {count} elements")));
     }

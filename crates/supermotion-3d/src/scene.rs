@@ -2,7 +2,7 @@ use std::io::Cursor;
 use std::sync::Arc;
 
 use glam::{Mat4, Vec2, Vec3, Vec4};
-use image::{ImageDecoder, ImageReader};
+use image::{DynamicImage, ImageDecoder, ImageReader};
 
 use crate::env_map::EnvMap;
 use crate::error::{Error, Result};
@@ -775,12 +775,22 @@ impl Texture {
 
 const KTX2_MAGIC: [u8; 12] = [0xAB, b'K', b'T', b'X', b' ', b'2', b'0', 0xBB, b'\r', b'\n', 0x1A, b'\n'];
 const MAX_KTX2_SIDE: u32 = 8192;
+const MAX_TEXTURE_TEXELS: u64 = 8192 * 8192;
 
 pub(crate) struct Decoded {
     pub(crate) width: u32,
     pub(crate) height: u32,
     pub(crate) rgba: Vec<u8>,
     pub(crate) icc: Option<Vec<u8>>,
+}
+
+fn check_texture_size(width: u32, height: u32, what: &str) -> Result<()> {
+    if u64::from(width) * u64::from(height) > MAX_TEXTURE_TEXELS {
+        return Err(Error::new(format!(
+            "{what} of {width}x{height} pixels is over the limit of {MAX_TEXTURE_TEXELS} pixels (8192x8192)"
+        )));
+    }
+    Ok(())
 }
 
 pub(crate) fn decode_encoded(bytes: &[u8], what: &str) -> Result<Decoded> {
@@ -790,14 +800,16 @@ pub(crate) fn decode_encoded(bytes: &[u8], what: &str) -> Result<Decoded> {
     if bytes.starts_with(&KTX2_MAGIC) {
         return decode_ktx2(bytes, what);
     }
-    let decoded = image::load_from_memory(bytes)
-        .map_err(|error| Error::new(format!("{what} is not a readable PNG, JPEG, WebP or KTX2: {error}")))?;
-    let rgba = decoded.to_rgba8();
-    let icc = ImageReader::new(Cursor::new(bytes))
+    let unreadable = |error| Error::new(format!("{what} is not a readable PNG, JPEG, WebP or KTX2: {error}"));
+    let mut decoder = ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
-        .ok()
-        .and_then(|reader| reader.into_decoder().ok())
-        .and_then(|mut decoder| decoder.icc_profile().ok().flatten());
+        .map_err(image::ImageError::IoError)
+        .and_then(ImageReader::into_decoder)
+        .map_err(unreadable)?;
+    let (width, height) = decoder.dimensions();
+    check_texture_size(width, height, what)?;
+    let icc = decoder.icc_profile().ok().flatten();
+    let rgba = DynamicImage::from_decoder(decoder).map_err(unreadable)?.into_rgba8();
     Ok(Decoded { width: rgba.width(), height: rgba.height(), rgba: rgba.into_raw(), icc })
 }
 
@@ -805,6 +817,7 @@ fn decode_webp(bytes: &[u8], what: &str) -> Result<Decoded> {
     let mut decoder = image_webp::WebPDecoder::new(Cursor::new(bytes))
         .map_err(|error| Error::new(format!("{what} is not a readable WebP: {error}")))?;
     let (width, height) = decoder.dimensions();
+    check_texture_size(width, height, what)?;
     let size = decoder
         .output_buffer_size()
         .ok_or_else(|| Error::new(format!("{what} is a WebP that exceeds address space")))?;
@@ -1823,6 +1836,16 @@ mod tests {
 
         assert!(Texture::from_encoded(b"not an image").is_err());
         Ok(())
+    }
+
+    #[test]
+    fn a_texture_over_the_size_limit_is_refused_before_it_is_decoded() {
+        let mut bytes = Vec::new();
+        let mut writer = png::Encoder::new(&mut bytes, 8193, 8193).write_header().expect("header");
+        writer.write_chunk(png::chunk::IDAT, &[0x78, 0x9c]).expect("data");
+        drop(writer);
+        let error = Texture::from_encoded(&bytes).expect_err("too large").to_string();
+        assert!(error.contains("8193x8193") && error.contains("over the limit"), "{error}");
     }
 
     #[test]
