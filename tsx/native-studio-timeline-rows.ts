@@ -18,6 +18,12 @@ const BASE_ROW_HEIGHT = 24;
 const ROW_GAP = 1;
 const INTO_ZONE = 0.3;
 
+export function hasAnimatedProps(layer: StudioLayer): boolean {
+  for (const prop of KEYFRAME_PROPS) if ((layer.keyframes[prop]?.length ?? 0) > 0) return true;
+  for (const prop of COLOR_PROPS) if ((layer.colorKeyframes[prop]?.length ?? 0) > 0) return true;
+  return false;
+}
+
 export function animatedProps(layer: StudioLayer): TrackProp[] {
   const numbers = KEYFRAME_PROPS.filter((prop) => (layer.keyframes[prop]?.length ?? 0) > 0);
   const colors = COLOR_PROPS.filter((prop) => (layer.colorKeyframes[prop]?.length ?? 0) > 0);

@@ -1,14 +1,17 @@
+import type { Signal } from "nsh";
+
 import { layerById, lockedIn, originOf, propAt, sampleColor } from "./native-studio-eval";
 import type { StudioCommand } from "./native-studio-commands";
 import { baseColor, clamp, isColorProp, type StudioEasing, type StudioLabel, type StudioLayer, type TransitionKind } from "./native-studio-model";
 import { trackOf, type StudioAction, type TrackProp } from "./native-studio-reducer";
-import { rootsOf } from "./native-studio-timeline-edits";
-import { fitView, rangeView, sortedFrames } from "./native-studio-timeline-math";
+import { stageSettings } from "./native-studio-stage-view";
+import { closeGaps, rootsOf } from "./native-studio-timeline-edits";
+import { fitView, rangeView, sortedFrames, type TimeFormat } from "./native-studio-timeline-math";
 import { timelineFollow, timelineFormat, timelineOf, timelineRipple, timelineRowSize, timelineSnapping, type FollowMode } from "./native-studio-timeline-model";
-import { animatedProps, type RowSize } from "./native-studio-timeline-rows";
+import { animatedProps, hasAnimatedProps, type RowSize } from "./native-studio-timeline-rows";
 import type { StudioStore } from "./native-studio-store";
 
-export type TimelineCommand = Pick<StudioCommand, "id" | "shortcut" | "otherShortcuts" | "repeat" | "icon" | "danger"> & {
+export type TimelineCommand = Pick<StudioCommand, "id" | "shortcut" | "otherShortcuts" | "repeat" | "icon" | "danger" | "needs"> & {
   title: string;
   run: (store: StudioStore) => void;
   enabled?: (store: StudioStore) => boolean;
@@ -17,8 +20,14 @@ export type TimelineCommand = Pick<StudioCommand, "id" | "shortcut" | "otherShor
 
 const ZOOM_STEP = 1.5;
 const NUDGE_FRAMES = 10;
-export const FOLLOW_MODES: readonly FollowMode[] = ["page", "smooth", "off"];
-export const ROW_SIZES: readonly RowSize[] = ["compact", "normal", "tall"];
+export const FOLLOW_TITLES: Record<FollowMode, string> = { page: "Page by page", smooth: "Keep the playhead centred", off: "Do not follow" };
+export const ROW_TITLES: Record<RowSize, string> = { compact: "Compact", normal: "Normal", tall: "Tall" };
+export const FORMAT_TITLES: Record<TimeFormat, string> = { timecode: "Timecode", frames: "Frames", seconds: "Seconds" };
+
+const CLIP = "Select a clip that is not locked";
+const CLIP_OR_KEYS = "Select a clip that is not locked, or keyframes";
+const CLIP_UNDER = "Put the playhead over a clip that is not locked";
+const SELECTION = "Select a layer or keyframes";
 
 function oneStep(store: StudioStore, label: string, actions: readonly StudioAction[]): void {
   if (actions.length === 0) return;
@@ -36,6 +45,13 @@ function single(store: StudioStore, action: StudioAction): void {
 function openClips(store: StudioStore): StudioLayer[] {
   const layers = store.layers();
   return rootsOf(layers, store.selection()).filter((layer) => !lockedIn(layers, layer));
+}
+
+function onClips(run: (store: StudioStore) => void): (store: StudioStore) => void {
+  return (store) => {
+    stageSettings(store).lastPressed.set("timeline");
+    run(store);
+  };
 }
 
 const hasClips = (store: StudioStore): boolean => openClips(store).length > 0;
@@ -76,6 +92,23 @@ function everyClip(store: StudioStore): StudioLayer[] {
   return store.layers().filter((layer) => layer.parent === null && !layer.locked);
 }
 
+function canSplitAll(store: StudioStore): boolean {
+  const frame = store.frame();
+  for (const layer of store.layers()) {
+    if (layer.parent === null && !layer.locked && layer.media?.loop !== true && frame > layer.from && frame < layer.from + layer.duration) return true;
+  }
+  return false;
+}
+
+function canTrim(store: StudioStore): boolean {
+  const frame = store.frame();
+  if (store.selection().length > 0) return openClips(store).some((layer) => under(store, layer, frame));
+  for (const layer of store.layers()) {
+    if (layer.parent === null && !layer.locked && frame > layer.from && frame < layer.from + layer.duration) return true;
+  }
+  return false;
+}
+
 export function splitAllAtPlayhead(store: StudioStore): void {
   split(store, splittable(store, everyClip(store)));
 }
@@ -114,9 +147,21 @@ export function pasteAtPlayhead(store: StudioStore): void {
   single(store, keys ? { type: "PASTE_KEYFRAMES", frame: store.frame() } : { type: "PASTE_CLIPBOARD", frame: store.frame() });
 }
 
-export function closeClipGaps(store: StudioStore): void {
+function gapped(store: StudioStore): string[] {
   const chosen = openClips(store);
-  single(store, { type: "CLOSE_GAPS", ids: (chosen.length > 1 ? chosen : everyClip(store)).map(({ id }) => id) });
+  return (chosen.length > 1 ? chosen : everyClip(store)).map(({ id }) => id);
+}
+
+const hasGaps = (store: StudioStore): boolean => closeGaps(store.layers(), gapped(store)) !== store.layers();
+
+export function closeClipGaps(store: StudioStore): void {
+  single(store, { type: "CLOSE_GAPS", ids: gapped(store) });
+}
+
+export function flipSelected(store: StudioStore, key: "visible" | "locked"): void {
+  const now = store.selected()[0]?.[key];
+  const label = key === "visible" ? (now ? "Hide" : "Show") : now ? "Unlock" : "Lock";
+  oneStep(store, label, store.selected().filter((layer) => layer[key] === now).map(({ id }) => ({ type: key === "visible" ? "TOGGLE_VISIBLE" : "TOGGLE_LOCK", id })));
 }
 
 export function nudgeClips(store: StudioStore, frames: number): void {
@@ -180,13 +225,54 @@ export function toggleKeyAt(store: StudioStore, id: string, prop: TrackProp, fra
   else single(store, { type: "SET_KEYFRAME", id, prop, frame: local, value: Number(value), easing });
 }
 
-export function stepKey(store: StudioStore, dir: 1 | -1, only?: { id: string; prop: TrackProp }): void {
+const keyframeMemo = new WeakMap<StudioStore, { layers: readonly StudioLayer[]; selected: readonly StudioLayer[]; keys: readonly number[] }>();
+
+function keyframeTimeline(store: StudioStore): readonly number[] {
+  const layers = store.layers();
+  const selected = store.selected();
+  const cached = keyframeMemo.get(store);
+  if (cached !== undefined && cached.layers === layers && cached.selected === selected) return cached.keys;
+  const targets = selected.length > 0 ? selected : layers;
+  const out: number[] = [];
+  for (const layer of targets) {
+    if (!hasAnimatedProps(layer)) continue;
+    const start = (layer.parent === null ? 0 : originOf(layers, layer)) + layer.from;
+    for (const prop of animatedProps(layer)) {
+      for (const key of trackOf(layer, prop)) out.push(start + key.frame);
+    }
+  }
+  const keys = sortedFrames(out);
+  keyframeMemo.set(store, { layers, selected, keys });
+  return keys;
+}
+
+function hasKeyAround(store: StudioStore, dir: 1 | -1): boolean {
+  const keys = keyframeTimeline(store);
+  if (keys.length === 0) return false;
   const at = store.frame();
-  const layers = only === undefined ? (store.selected().length > 0 ? store.selected() : store.layers()) : store.layers().filter(({ id }) => id === only.id);
-  const frames = layers.flatMap((layer) => (only === undefined ? animatedProps(layer) : [only.prop]).flatMap((prop) => trackOf(layer, prop).map(({ frame }) => startOf(store, layer) + frame)));
-  const next = dir === 1 ? Math.min(...frames.filter((frame) => frame > at)) : Math.max(...frames.filter((frame) => frame < at));
+  return dir === 1 ? keys[keys.length - 1] > at : keys[0] < at;
+}
+
+function nextKey(store: StudioStore, dir: 1 | -1, only?: { id: string; prop: TrackProp }): number {
+  const at = store.frame();
+  if (only === undefined) {
+    const keys = keyframeTimeline(store);
+    if (dir === 1) return keys.find((frame) => frame > at) ?? Number.POSITIVE_INFINITY;
+    for (let index = keys.length - 1; index >= 0; index--) if (keys[index] < at) return keys[index];
+    return Number.NEGATIVE_INFINITY;
+  }
+  const layers = store.layers().filter(({ id }) => id === only.id);
+  const frames = layers.flatMap((layer) => trackOf(layer, only.prop).map(({ frame }) => startOf(store, layer) + frame));
+  return dir === 1 ? Math.min(...frames.filter((frame) => frame > at)) : Math.max(...frames.filter((frame) => frame < at));
+}
+
+export function stepKey(store: StudioStore, dir: 1 | -1, only?: { id: string; prop: TrackProp }): void {
+  const next = nextKey(store, dir, only);
   if (Number.isFinite(next)) store.dispatch({ type: "SEEK", frame: next });
 }
+
+const choice = <T extends string>(id: string, name: string, titles: Record<T, string>, value: Signal<T>): TimelineCommand[] =>
+  (Object.keys(titles) as T[]).map((option) => ({ id: `timeline.${id}.${option}`, title: `${name}: ${titles[option].toLowerCase()}`, run: () => value.set(option), checked: () => value() === option }));
 
 export function stepEdit(store: StudioStore, dir: 1 | -1): void {
   const at = store.frame();
@@ -239,53 +325,52 @@ export function renameSelected(store: StudioStore): void {
   timelineOf(store).renaming.set({ kind: "layer", id });
 }
 
-function cycle<T>(list: readonly T[], now: T): T {
-  return list[(list.indexOf(now) + 1) % list.length];
-}
-
 export function toggleMode(store: StudioStore): void {
   const { mode } = timelineOf(store);
   mode.set(mode() === "graph" ? "clips" : "graph");
 }
 
 export const timelineCommands: readonly TimelineCommand[] = [
-  { id: "timeline.split", title: "Split at playhead", icon: "split", shortcut: "mod+b", otherShortcuts: ["mod+shift+k"], run: splitAtPlayhead, enabled: canSplitSelected },
-  { id: "timeline.splitAll", title: "Split all at playhead", shortcut: "mod+shift+b", run: splitAllAtPlayhead, enabled: (store) => splittable(store, everyClip(store)).length > 0 },
-  { id: "timeline.trimStart", title: "Trim start to playhead", shortcut: "q", run: trimStartToPlayhead, enabled: (store) => trimTargets(store).length > 0 },
-  { id: "timeline.trimEnd", title: "Trim end to playhead", shortcut: "w", run: trimEndToPlayhead, enabled: (store) => trimTargets(store).length > 0 },
-  { id: "timeline.delete", title: "Delete", icon: "trash", shortcut: "backspace", otherShortcuts: ["delete"], danger: true, run: deleteSelection, enabled: (store) => hasKeys(store) || hasClips(store) },
-  { id: "timeline.rippleDelete", title: "Ripple delete", shortcut: "shift+backspace", otherShortcuts: ["shift+delete"], danger: true, run: (store) => single(store, { type: "RIPPLE_DELETE" }), enabled: hasClips },
-  { id: "timeline.closeGaps", title: "Close gaps", run: closeClipGaps, enabled: (store) => everyClip(store).length > 1 },
-  { id: "timeline.copy", title: "Copy", icon: "copy", shortcut: "mod+c", run: copySelection, enabled: (store) => hasKeys(store) || hasClips(store) },
-  { id: "timeline.cut", title: "Cut", shortcut: "mod+x", run: (store) => { copySelection(store); deleteSelection(store); }, enabled: (store) => hasKeys(store) || hasClips(store) },
-  { id: "timeline.paste", title: "Paste at playhead", icon: "paste", shortcut: "mod+v", run: pasteAtPlayhead, enabled: (store) => store.ui().clipboard.length > 0 || store.ui().keyframeClipboard.length > 0 },
-  { id: "timeline.duplicate", title: "Duplicate", icon: "duplicate", shortcut: "mod+d", run: (store) => single(store, { type: "DUPLICATE_SELECTED" }), enabled: hasClips },
-  { id: "timeline.group", title: "Group", icon: "group", shortcut: "mod+g", run: (store) => single(store, { type: "GROUP_SELECTED" }), enabled: hasClips },
-  { id: "timeline.ungroup", title: "Ungroup", icon: "ungroup", shortcut: "mod+shift+g", run: (store) => single(store, { type: "UNGROUP_SELECTED" }), enabled: (store) => openClips(store).some(({ kind }) => kind === "group") },
-  { id: "timeline.rename", title: "Rename", run: renameSelected, enabled: (store) => store.selection().length === 1 },
-  { id: "timeline.nudgeLeft", title: "Move clips a frame earlier", shortcut: ",", run: (store) => nudgeClips(store, -1), enabled: (store) => hasKeys(store) || hasClips(store) },
-  { id: "timeline.nudgeRight", title: "Move clips a frame later", shortcut: ".", run: (store) => nudgeClips(store, 1), enabled: (store) => hasKeys(store) || hasClips(store) },
-  { id: "timeline.nudgeLeftMore", title: `Move clips ${NUDGE_FRAMES} frames earlier`, shortcut: "shift+,", run: (store) => nudgeClips(store, -NUDGE_FRAMES), enabled: (store) => hasKeys(store) || hasClips(store) },
-  { id: "timeline.nudgeRightMore", title: `Move clips ${NUDGE_FRAMES} frames later`, shortcut: "shift+.", run: (store) => nudgeClips(store, NUDGE_FRAMES), enabled: (store) => hasKeys(store) || hasClips(store) },
-  { id: "timeline.mute", title: "Mute or unmute", icon: "mute", run: (store) => toggleMuted(store), enabled: (store) => soundClips(store).length > 0 },
-  { id: "timeline.solo", title: "Solo", icon: "solo", run: (store) => { for (const { id } of soundClips(store)) timelineOf(store).toggle(timelineOf(store).soloed, id); }, enabled: (store) => soundClips(store).length > 0 },
-  { id: "timeline.keyframes", title: "Show or hide keyframes", icon: "keyframe", shortcut: "u", run: (store) => toggleKeyLanes(store), enabled: (store) => store.selected().some((layer) => animatedProps(layer).length > 0) },
-  { id: "timeline.previousKeyframe", title: "Previous keyframe", icon: "previousKeyframe", shortcut: "j", run: (store) => stepKey(store, -1) },
-  { id: "timeline.nextKeyframe", title: "Next keyframe", icon: "nextKeyframe", shortcut: "k", run: (store) => stepKey(store, 1) },
+  { id: "timeline.split", title: "Split at playhead", icon: "split", shortcut: "mod+b", otherShortcuts: ["mod+shift+k"], run: onClips(splitAtPlayhead), enabled: canSplitSelected, needs: "Select a clip under the playhead; a looping clip cannot be split" },
+  { id: "timeline.splitAll", title: "Split all at playhead", shortcut: "mod+shift+b", run: onClips(splitAllAtPlayhead), enabled: canSplitAll, needs: "Put the playhead over a clip that is not locked and does not loop" },
+  { id: "timeline.trimStart", title: "Trim start to playhead", shortcut: "q", run: onClips(trimStartToPlayhead), enabled: canTrim, needs: CLIP_UNDER },
+  { id: "timeline.trimEnd", title: "Trim end to playhead", shortcut: "w", run: onClips(trimEndToPlayhead), enabled: canTrim, needs: CLIP_UNDER },
+  { id: "timeline.delete", title: "Delete", icon: "trash", shortcut: "backspace", otherShortcuts: ["delete"], danger: true, run: deleteSelection, enabled: (store) => hasKeys(store) || hasClips(store), needs: CLIP_OR_KEYS },
+  { id: "timeline.rippleDelete", title: "Ripple delete", shortcut: "shift+backspace", otherShortcuts: ["shift+delete"], danger: true, run: onClips((store) => single(store, { type: "RIPPLE_DELETE" })), enabled: hasClips, needs: CLIP },
+  { id: "timeline.closeGaps", title: "Close gaps", run: onClips(closeClipGaps), enabled: hasGaps, needs: "There is no gap between the clips" },
+  { id: "timeline.copy", title: "Copy", icon: "copy", shortcut: "mod+c", run: copySelection, enabled: (store) => hasKeys(store) || hasClips(store), needs: CLIP_OR_KEYS },
+  { id: "timeline.cut", title: "Cut", shortcut: "mod+x", run: (store) => { copySelection(store); deleteSelection(store); }, enabled: (store) => hasKeys(store) || hasClips(store), needs: CLIP_OR_KEYS },
+  { id: "timeline.paste", title: "Paste at playhead", icon: "paste", shortcut: "mod+v", run: pasteAtPlayhead, enabled: (store) => store.ui().clipboard.length > 0 || store.ui().keyframeClipboard.length > 0, needs: "Copy something first" },
+  { id: "timeline.duplicate", title: "Duplicate", icon: "duplicate", shortcut: "mod+d", run: (store) => single(store, { type: "DUPLICATE_SELECTED" }), enabled: hasClips, needs: CLIP },
+  { id: "timeline.group", title: "Group", icon: "group", shortcut: "mod+g", run: (store) => single(store, { type: "GROUP_SELECTED" }), enabled: hasClips, needs: CLIP },
+  { id: "timeline.ungroup", title: "Ungroup", icon: "ungroup", shortcut: "mod+shift+g", run: (store) => single(store, { type: "UNGROUP_SELECTED" }), enabled: (store) => openClips(store).some(({ kind }) => kind === "group"), needs: "Select a group that is not locked" },
+  { id: "timeline.visibility", title: "Hide or show", icon: "eye", shortcut: "mod+shift+h", run: (store) => flipSelected(store, "visible"), enabled: (store) => store.selection().length > 0, needs: "Select a layer" },
+  { id: "timeline.lock", title: "Lock or unlock", icon: "lock", shortcut: "mod+l", run: (store) => flipSelected(store, "locked"), enabled: (store) => store.selection().length > 0, needs: "Select a layer" },
+  { id: "timeline.rename", title: "Rename", run: renameSelected, enabled: (store) => store.selection().length === 1, needs: "Select one layer" },
+  { id: "timeline.nudgeLeft", title: "Move clips a frame earlier", shortcut: ",", run: onClips((store) => nudgeClips(store, -1)), enabled: (store) => hasKeys(store) || hasClips(store), needs: CLIP_OR_KEYS },
+  { id: "timeline.nudgeRight", title: "Move clips a frame later", shortcut: ".", run: onClips((store) => nudgeClips(store, 1)), enabled: (store) => hasKeys(store) || hasClips(store), needs: CLIP_OR_KEYS },
+  { id: "timeline.nudgeLeftMore", title: `Move clips ${NUDGE_FRAMES} frames earlier`, shortcut: "shift+,", run: onClips((store) => nudgeClips(store, -NUDGE_FRAMES)), enabled: (store) => hasKeys(store) || hasClips(store), needs: CLIP_OR_KEYS },
+  { id: "timeline.nudgeRightMore", title: `Move clips ${NUDGE_FRAMES} frames later`, shortcut: "shift+.", run: onClips((store) => nudgeClips(store, NUDGE_FRAMES)), enabled: (store) => hasKeys(store) || hasClips(store), needs: CLIP_OR_KEYS },
+  { id: "timeline.mute", title: "Mute or unmute", icon: "mute", run: (store) => toggleMuted(store), enabled: (store) => soundClips(store).length > 0, needs: "Select a video or sound clip that is not locked" },
+  { id: "timeline.solo", title: "Solo", icon: "solo", run: (store) => { for (const { id } of soundClips(store)) timelineOf(store).toggle(timelineOf(store).soloed, id); }, enabled: (store) => soundClips(store).length > 0, needs: "Select a video or sound clip that is not locked" },
+  { id: "timeline.keyframes", title: "Show or hide keyframes", icon: "keyframe", shortcut: "u", run: (store) => toggleKeyLanes(store), enabled: (store) => store.selected().some(hasAnimatedProps), needs: "Select a layer that has keyframes" },
+  { id: "timeline.previousKeyframe", title: "Previous keyframe", icon: "previousKeyframe", shortcut: "j", run: (store) => stepKey(store, -1), enabled: (store) => hasKeyAround(store, -1), needs: "There is no keyframe before the playhead" },
+  { id: "timeline.nextKeyframe", title: "Next keyframe", icon: "nextKeyframe", shortcut: "k", run: (store) => stepKey(store, 1), enabled: (store) => hasKeyAround(store, 1), needs: "There is no keyframe after the playhead" },
   { id: "timeline.previousEdit", title: "Previous edit or marker", shortcut: "pageup", otherShortcuts: ["up"], run: (store) => stepEdit(store, -1) },
   { id: "timeline.nextEdit", title: "Next edit or marker", shortcut: "pagedown", otherShortcuts: ["down"], run: (store) => stepEdit(store, 1) },
-  { id: "timeline.marksToSelection", title: "Set in and out to the selection", shortcut: "x", run: marksToSelection, enabled: (store) => selectedSpan(store) !== null },
+  { id: "timeline.goTo", title: "Go to a time…", shortcut: "mod+j", run: (store) => timelineOf(store).goingTo.set(true), enabled: (store) => store.comp() !== null, needs: "This file has no composition" },
+  { id: "timeline.marksToSelection", title: "Set in and out to the selection", shortcut: "x", run: marksToSelection, enabled: (store) => selectedSpan(store) !== null, needs: SELECTION },
   { id: "timeline.zoomIn", title: "Zoom in on the timeline", icon: "zoomIn", shortcut: "=", run: (store) => zoomBy(store, 1 / ZOOM_STEP) },
   { id: "timeline.zoomOut", title: "Zoom out of the timeline", icon: "zoomOut", shortcut: "-", run: (store) => zoomBy(store, ZOOM_STEP) },
   { id: "timeline.fit", title: "Fit the timeline", icon: "fit", shortcut: "shift+z", run: zoomToFit },
-  { id: "timeline.zoomSelection", title: "Zoom the timeline to the selection", run: (store) => zoomToRange(store, selectedSpan(store)), enabled: (store) => selectedSpan(store) !== null },
-  { id: "timeline.zoomMarks", title: "Zoom the timeline to in and out", run: (store) => zoomToRange(store, marks(store)), enabled: (store) => marks(store) !== null },
+  { id: "timeline.zoomSelection", title: "Zoom the timeline to the selection", run: (store) => zoomToRange(store, selectedSpan(store)), enabled: (store) => selectedSpan(store) !== null, needs: SELECTION },
+  { id: "timeline.zoomMarks", title: "Zoom the timeline to in and out", run: (store) => zoomToRange(store, marks(store)), enabled: (store) => marks(store) !== null, needs: "Set an in or out point" },
   { id: "timeline.snapping", title: "Snap on the timeline", icon: "snap", shortcut: "n", run: () => timelineSnapping.set(!timelineSnapping()), checked: () => timelineSnapping() },
   { id: "timeline.ripple", title: "Ripple edits", icon: "ripple", run: () => timelineRipple.set(!timelineRipple()), checked: () => timelineRipple() },
   { id: "timeline.graph", title: "Graph editor", icon: "curve", shortcut: "shift+g", run: toggleMode, checked: (store) => timelineOf(store).mode() === "graph" },
-  { id: "timeline.follow", title: "Change how the view follows the playhead", run: () => timelineFollow.set(cycle(FOLLOW_MODES, timelineFollow())) },
-  { id: "timeline.format", title: "Change the time format", run: () => timelineFormat.set(cycle(["timecode", "frames", "seconds"], timelineFormat())) },
-  { id: "timeline.rows", title: "Change the row height", run: () => timelineRowSize.set(cycle(ROW_SIZES, timelineRowSize())) },
+  ...choice("follow", "Follow the playhead", FOLLOW_TITLES, timelineFollow),
+  ...choice("format", "Time format", FORMAT_TITLES, timelineFormat),
+  ...choice("rows", "Row height", ROW_TITLES, timelineRowSize),
 ];
 
 export function timelineCommand(id: string): TimelineCommand {

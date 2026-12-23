@@ -96,3 +96,26 @@ test("a missing file is named in plain words, and any other failure keeps its ow
   expect(whyMissing("The requested URL was not found on this server.")).toBe(whyMissing("failed to load asset:/a.png"));
   expect(whyMissing("the codec av01 is not supported")).toBe("the codec av01 is not supported");
 });
+
+test("static clips enter, fade and leave cleanly across single steps, backward seeks and long jumps", async () => {
+  const app = await stageApp([
+    { ...shape("plain", 20, 20, 40, 40), from: 10, duration: 20 },
+    { ...shape("fading", 80, 20, 40, 40), from: 15, duration: 30, transitionIn: { kind: "fade", duration: 10, delay: 0, easing: "linear" }, transitionOut: { kind: "fade", duration: 10, delay: 0, easing: "linear" } },
+  ]);
+  const seen = (): [number, number] => [app.count("id:overlay-plain"), app.count("id:overlay-fading")];
+  expect(seen()).toEqual([0, 0]);
+  await app.host.send("do", [{ type: "SEEK", frame: 10 }]);
+  expect(seen()).toEqual([1, 0]);
+  await app.host.send("do", [{ type: "SEEK", frame: 20 }]);
+  expect(seen()).toEqual([1, 1]);
+  const midOpacity = app.viewStyle("id:overlay-fading")?.opacity ?? 0;
+  expect(midOpacity > 0.3 && midOpacity < 0.7).toBe(true);
+  await app.host.send("do", [{ type: "SEEK", frame: 40 }]);
+  expect(seen()).toEqual([0, 1]);
+  await app.host.send("do", [{ type: "SEEK", frame: 50 }]);
+  expect(seen()).toEqual([0, 0]);
+  await app.host.send("do", [{ type: "SEEK", frame: 12 }]);
+  expect(seen()).toEqual([1, 0]);
+  await app.host.send("do", [{ type: "SEEK", frame: 5 }]);
+  expect(seen()).toEqual([0, 0]);
+});

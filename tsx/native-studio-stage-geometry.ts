@@ -1,6 +1,7 @@
 import type { ViewStyle } from "nsh";
 
 import { fitStage } from "./playback";
+import { hasOwnKeys } from "./native-studio-eval";
 import {
   ancestorsOf,
   applyAffine,
@@ -115,11 +116,21 @@ export function placedAt(layer: StudioLayer, frame: number, comp: Box): PlacedLa
 
 const STILL_KINDS = new Set<StudioLayer["kind"]>(["text", "shape", "badge", "image"]);
 
+export function isStillLayer(layer: StudioLayer): boolean {
+  return STILL_KINDS.has(layer.kind) && layer.textAnimation === null && !hasOwnKeys(layer.keyframes) && !hasOwnKeys(layer.colorKeyframes);
+}
+
+export function stillBounds(layer: StudioLayer): { from: number; settled: number; leaves: number; end: number } {
+  const enters = layer.transitionIn === null ? null : transitionSpan(layer.transitionIn, layer.duration, false);
+  const settled = enters === null ? 0 : enters.start + enters.length;
+  const leaves = layer.transitionOut === null ? layer.duration : transitionSpan(layer.transitionOut, layer.duration, true).start;
+  return { from: layer.from, settled: layer.from + settled, leaves: layer.from + leaves, end: layer.from + layer.duration };
+}
+
 export function momentOf(layer: StudioLayer, local: number, preroll: number): number {
   if (local < 0) return layer.kind === "video" && local >= -preroll ? local : Number.NEGATIVE_INFINITY;
   if (local >= layer.duration) return Number.POSITIVE_INFINITY;
-  const moving = !STILL_KINDS.has(layer.kind) || layer.textAnimation !== null || Object.keys(layer.keyframes).length > 0 || Object.keys(layer.colorKeyframes).length > 0;
-  if (moving) return local;
+  if (!isStillLayer(layer)) return local;
   const enters = layer.transitionIn === null ? null : transitionSpan(layer.transitionIn, layer.duration, false);
   const settled = enters === null ? 0 : enters.start + enters.length;
   const leaves = layer.transitionOut === null ? layer.duration : transitionSpan(layer.transitionOut, layer.duration, true).start;

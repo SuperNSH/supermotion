@@ -1,4 +1,4 @@
-import { Canvas, Text, View, cleanup, computed, effect, type ViewStyle } from "nsh";
+import { Canvas, Text, View, cleanup, computed, effect, untracked, type ViewStyle } from "nsh";
 
 import { baseValue, type StudioLayer } from "./native-studio-model";
 import { trackOf } from "./native-studio-reducer";
@@ -53,14 +53,17 @@ function LayerLane(props: { tl: Timeline; row: () => LayerRow }) {
     const next = { offset, width: Math.max(0, Math.min(width(), tl.laneWidth() - left()) - offset) };
     return previous !== undefined && previous.offset === next.offset && previous.width === next.width ? previous : next;
   });
-  const asks = computed(() => clipAsks(tl, row(), shown()));
-  const owner = {};
-  effect(() => {
-    const { film, peaks } = asks();
-    const path = layer().src;
-    if (path !== null) tl.strips.want(owner, [...(film === null ? [] : film.chunks.map((chunk) => tl.strips.filmAsk(path, chunk, film.height))), ...peaks.map((chunk) => tl.strips.peakAsk(path, chunk))]);
-  });
-  cleanup(() => tl.strips.want(owner, []));
+  const kind = untracked(layer).kind;
+  const asks = kind === "video" || kind === "audio" || kind === "image" ? computed(() => clipAsks(tl, row(), shown())) : () => ({ film: null, peaks: [] });
+  if (kind === "video" || kind === "audio" || kind === "image") {
+    const owner = {};
+    effect(() => {
+      const { film, peaks } = asks();
+      const path = layer().src;
+      if (path !== null) tl.strips.want(owner, [...(film === null ? [] : film.chunks.map((chunk) => tl.strips.filmAsk(path, chunk, film.height))), ...peaks.map((chunk) => tl.strips.peakAsk(path, chunk))]);
+    });
+    cleanup(() => tl.strips.want(owner, []));
+  }
   const missing = () => {
     const { src, media, kind } = layer();
     if (src === null || (media === null && kind !== "image")) return false;
@@ -78,8 +81,12 @@ function LayerLane(props: { tl: Timeline; row: () => LayerRow }) {
         <Canvas testID={`keyframes-${layer().id}`} accessibilityLabel={keyframeLabel(layer())} style={{ position: "absolute", left: shown().offset, width: shown().width, top: 0, bottom: 0, pointerEvents: "none" }} draw={(cx) => drawClip(cx, tl, row(), shown(), asks(), active())} />
         <View style={{ position: "absolute", left: 0, top: 0, bottom: 0, width: 3, backgroundColor: colors().line, pointerEvents: "none" }} />
         <ClipName tl={tl} row={row} offset={() => shown().offset} missing={missing} />
-        <Transition layer={layer} edge="in" px={tl.px} />
-        <Transition layer={layer} edge="out" px={tl.px} />
+        <If when={layer().transitionIn !== null || layer().transitionOut !== null}>
+          <>
+            <Transition layer={layer} edge="in" px={tl.px} />
+            <Transition layer={layer} edge="out" px={tl.px} />
+          </>
+        </If>
         <If when={active() && !row().locked}>
           <ClipHandles tl={tl} row={row} width={width} shown={shown} />
         </If>
@@ -153,7 +160,9 @@ function ClipEdge(props: { id: string; edge: "start" | "end"; on: () => boolean 
   const side = props.edge === "start" ? { left: 0 } : { right: 0 };
   return (
     <View testID={`clip-${props.id}-${props.edge}`} style={{ position: "absolute", top: 0, bottom: 0, width: EDGE_WIDTH, maxWidth: "25%", ...side, justifyContent: "center", alignItems: "center", backgroundColor: props.on() ? UI.text : "transparent", pointerEvents: "none" }}>
-      <View style={{ width: 1.5, height: 10, borderRadius: 1, backgroundColor: props.on() ? UI.sunken : "transparent" }} />
+      <If when={props.on()}>
+        <View style={{ width: 1.5, height: 10, borderRadius: 1, backgroundColor: UI.sunken }} />
+      </If>
     </View>
   );
 }

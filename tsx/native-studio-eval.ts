@@ -102,24 +102,37 @@ export function sampleColor(keyframes: readonly ColorKeyframe[], frame: number):
 }
 
 const HELD_PROPS = KEYFRAME_PROPS.filter((prop) => !["x", "y", "scale", "rotation", "opacity"].includes(prop));
-const STYLE_PROPS = HELD_PROPS.filter((prop) => prop !== "scaleX" && prop !== "scaleY");
+const HELD_SET = new Set<KeyframeProp>(HELD_PROPS);
+const STYLE_SET = new Set<KeyframeProp>(HELD_PROPS.filter((prop) => prop !== "scaleX" && prop !== "scaleY"));
+
+export function hasOwnKeys(record: object): boolean {
+  for (const _ in record) return true;
+  return false;
+}
 
 export function propAt(layer: StudioLayer, prop: KeyframeProp, local: number): number {
   const list = layer.keyframes[prop];
   const base = baseValue(layer, prop);
   if (list === undefined || list.length === 0) return base;
   const value = sample(list, local, base);
-  if (!HELD_PROPS.includes(prop)) return value;
+  if (!HELD_SET.has(prop)) return value;
   const [min, max] = keyframeRange(layer.kind, prop);
   return clamp(value, min, max);
 }
 
 export function layerAtFrame(layer: StudioLayer, local: number): StudioLayer {
   let out = layer;
-  for (const prop of STYLE_PROPS) if (layer.keyframes[prop] !== undefined) out = withBaseValue(out, prop, propAt(layer, prop, local));
-  for (const prop of COLOR_PROPS) {
-    const list = layer.colorKeyframes[prop];
-    if (list !== undefined && list.length > 0) out = withBaseColor(out, prop, sampleColor(list, local));
+  if (hasOwnKeys(layer.keyframes)) {
+    for (const key in layer.keyframes) {
+      const prop = key as KeyframeProp;
+      if (STYLE_SET.has(prop) && layer.keyframes[prop] !== undefined) out = withBaseValue(out, prop, propAt(layer, prop, local));
+    }
+  }
+  if (hasOwnKeys(layer.colorKeyframes)) {
+    for (const prop of COLOR_PROPS) {
+      const list = layer.colorKeyframes[prop];
+      if (list !== undefined && list.length > 0) out = withBaseColor(out, prop, sampleColor(list, local));
+    }
   }
   return out;
 }

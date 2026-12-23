@@ -7,7 +7,7 @@ import type { HostFilmstrip } from "./native-studio-host";
 import { clipBands, hasVolumeLine, soundIn, transitionPx, volumeY, type Band } from "./native-studio-timeline-hit";
 import { columnsOf, filmChunks, missingFile, noFfmpeg, noSound, PEAK_PX, peakChunks, PEAKS_PER_CHUNK, peakRate, stripHeight, TILES_PER_CHUNK, tileSeconds, type StripSpan } from "./native-studio-timeline-media";
 import type { Timeline } from "./native-studio-timeline-model";
-import { animatedProps, type LayerRow } from "./native-studio-timeline-rows";
+import { animatedProps, hasAnimatedProps, type LayerRow } from "./native-studio-timeline-rows";
 import { TRACKS, TRACK_TONE_OF, UI, type TrackTone } from "./native-studio-kit";
 
 export type Shown = { offset: number; width: number };
@@ -195,6 +195,7 @@ function drawCues(cx: Cx, layer: StudioLayer, height: number, px: number, shown:
 }
 
 function drawTicks(cx: Cx, layer: StudioLayer, height: number, px: number, shown: Shown): void {
+  if (!hasAnimatedProps(layer)) return;
   const frames = new Set(animatedProps(layer).flatMap((prop) => trackOf(layer, prop).map(({ frame }) => frame)));
   cx.fillStyle = UI.keyframe;
   for (const frame of frames) {

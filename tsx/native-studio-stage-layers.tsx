@@ -4,7 +4,7 @@ import { FrameContext, type FrameInfo } from "./host";
 import { CueText, MotionText, type MotionTextStyle } from "./motion-text";
 import type { PlayerState } from "./player";
 import { Ellipse, Path } from "./shapes";
-import { momentOf, placedAt, type Box } from "./native-studio-stage-geometry";
+import { isStillLayer, momentOf, placedAt, stillBounds, type Box } from "./native-studio-stage-geometry";
 import { DropShadows, LookBox, needsLook } from "./native-studio-stage-mask";
 import { StageImage, StageVideo } from "./native-studio-stage-media";
 import {
@@ -59,25 +59,16 @@ function SolidShape(props: { layer: () => StudioLayer; children: (key: string) =
 
 export function OverlayBody(props: { layer: StudioLayer; local?: () => number; active?: () => boolean; scene?: LayerScene; children?: JSX.Element }) {
   const layer = () => props.layer;
+  const kind = untracked(layer).kind;
+  if (kind === "group") return <>{props.children}</>;
   const text = () => layer().text as StudioTextStyle;
   const box = () => layer().box as StudioBoxStyle;
-  const shape = () => (layer().kind === "shape" ? (layer().shape ?? "rect") : null);
-  const line = () => lineStyle(box());
-  const textShadow = () => {
-    const shadow = ownShadow(layer());
-    return shadow === null ? undefined : shadowCss(shadow);
-  };
-  const dropShadow = (): ViewStyle => dropShadowStyle(layer());
   const measured = (size: Box): void => props.scene?.measured?.(layer().src ?? "", size);
   const unread = () => props.scene?.unread?.(layer().id) ?? (() => {});
-  const styledText = () => outlineOfText(layer()) !== undefined || layer().textAnimation !== null;
-  const textWidth = (): number => Math.min(layer().width, text().maxWidth ?? layer().width);
-  const wrapped = (): MotionTextStyle => ({ ...(textStyle(text(), textShadow(), text().align) as MotionTextStyle), width: textWidth() });
   const hidden = (): ViewStyle => (props.scene?.editing() === layer().id ? { opacity: 0 } : {});
-  const videos = () => (layer().kind === "video" && props.scene !== undefined && props.local !== undefined ? [{ scene: props.scene, local: props.local, src: layer().src ?? "" }] : []);
-  return (
-    <>
-      <If when={layer().kind === "group"}>{() => props.children}</If>
+  if (kind === "video") {
+    const videos = () => (props.scene !== undefined && props.local !== undefined ? [{ scene: props.scene, local: props.local, src: layer().src ?? "" }] : []);
+    return (
       <Each of={videos()} key={(item) => item.src}>
         {(item) => (
           <View testID={`overlay-video-${layer().id}`} style={imageBoxStyle(layer())}>
@@ -86,14 +77,46 @@ export function OverlayBody(props: { layer: StudioLayer; local?: () => number; a
           </View>
         )}
       </Each>
-      <If when={layer().kind === "caption"}>
-        {() => (
-          <View testID={`overlay-caption-${layer().id}`} style={hidden()}>
-            <CueText cues={layer().caption?.cues ?? []} mode={layer().caption?.style} activeColor={layer().caption?.activeColor} style={wrapped()} outline={outlineOfText(layer())} />
-          </View>
-        )}
-      </If>
-      <If when={layer().kind === "text" && styledText()}>
+    );
+  }
+  if (kind === "image") {
+    return (
+      <View testID={`overlay-image-${layer().id}`} style={imageBoxStyle(layer())}>
+        <Each of={[layer().src ?? ""]} key={(src) => src}>{() => <StageImage layer={layer} measured={measured} unread={unread} />}</Each>
+        <InsetShadow layer={layer} />
+      </View>
+    );
+  }
+  if (kind === "caption") {
+    const textWidth = (): number => Math.min(layer().width, text().maxWidth ?? layer().width);
+    const textShadow = () => {
+      const shadow = ownShadow(layer());
+      return shadow === null ? undefined : shadowCss(shadow);
+    };
+    const wrapped = (): MotionTextStyle => ({ ...(textStyle(text(), textShadow(), text().align) as MotionTextStyle), width: textWidth() });
+    return (
+      <View testID={`overlay-caption-${layer().id}`} style={hidden()}>
+        <CueText cues={layer().caption?.cues ?? []} mode={layer().caption?.style} activeColor={layer().caption?.activeColor} style={wrapped()} outline={outlineOfText(layer())} />
+      </View>
+    );
+  }
+  if (kind === "text") {
+    const textShadow = () => {
+      const shadow = ownShadow(layer());
+      return shadow === null ? undefined : shadowCss(shadow);
+    };
+    const styledText = () => outlineOfText(layer()) !== undefined || layer().textAnimation !== null;
+    const textWidth = (): number => Math.min(layer().width, text().maxWidth ?? layer().width);
+    const wrapped = (): MotionTextStyle => ({ ...(textStyle(text(), textShadow(), text().align) as MotionTextStyle), width: textWidth() });
+    return (
+      <If
+        when={styledText()}
+        else={
+          <Text testID={`overlay-text-${layer().id}`} style={{ width: text().maxWidth === null ? "100%" : textWidth(), textAlignVertical: "top", ...textStyle(text(), textShadow(), text().align), ...hidden() }}>
+            {text().text}
+          </Text>
+        }
+      >
         {() => (
           <View testID={`overlay-text-${layer().id}`} style={hidden()}>
             <MotionText style={wrapped()} outline={outlineOfText(layer())} enter={stepOf(layer().textAnimation?.in)} leave={stepOf(layer().textAnimation?.out)} durationInFrames={layer().duration}>
@@ -102,45 +125,37 @@ export function OverlayBody(props: { layer: StudioLayer; local?: () => number; a
           </View>
         )}
       </If>
-      <If when={layer().kind === "text" && !styledText()}>
-        {() => (
-          <Text testID={`overlay-text-${layer().id}`} style={{ width: text().maxWidth === null ? "100%" : textWidth(), textAlignVertical: "top", ...textStyle(text(), textShadow(), text().align), ...hidden() }}>
-            {text().text}
-          </Text>
-        )}
-      </If>
-      <If when={layer().kind === "image"}>
-        {() => (
-          <View testID={`overlay-image-${layer().id}`} style={imageBoxStyle(layer())}>
-            <Each of={[layer().src ?? ""]} key={(src) => src}>{() => <StageImage layer={layer} measured={measured} unread={unread} />}</Each>
-            <InsetShadow layer={layer} />
-          </View>
-        )}
-      </If>
-      <If when={layer().kind === "badge"}>
-        {() => (
-          <View
-            testID={`overlay-badge-${layer().id}`}
-            style={{
-              minWidth: layer().width,
-              minHeight: layer().height,
-              ...fillStyle(box()),
-              ...outlineOf(box()),
-              ...radiusStyle(layer()),
-              padding: layer().padding ?? 0,
-              maxWidth: text().maxWidth ?? undefined,
-              boxShadow: boxShadowCss(layer().shadows),
-              ...boxEffects(layer()),
-              alignItems: badgeItemAlign(text().align),
-              justifyContent: "center",
-            }}
-          >
-            <Text testID={`overlay-badge-label-${layer().id}`} style={{ ...textStyle(text(), undefined, text().align), flexShrink: 0, ...hidden() }}>
-              {text().text}
-            </Text>
-          </View>
-        )}
-      </If>
+    );
+  }
+  if (kind === "badge") {
+    return (
+      <View
+        testID={`overlay-badge-${layer().id}`}
+        style={{
+          minWidth: layer().width,
+          minHeight: layer().height,
+          ...fillStyle(box()),
+          ...outlineOf(box()),
+          ...radiusStyle(layer()),
+          padding: layer().padding ?? 0,
+          maxWidth: text().maxWidth ?? undefined,
+          boxShadow: boxShadowCss(layer().shadows),
+          ...boxEffects(layer()),
+          alignItems: badgeItemAlign(text().align),
+          justifyContent: "center",
+        }}
+      >
+        <Text testID={`overlay-badge-label-${layer().id}`} style={{ ...textStyle(text(), undefined, text().align), flexShrink: 0, ...hidden() }}>
+          {text().text}
+        </Text>
+      </View>
+    );
+  }
+  const shape = () => layer().shape ?? "rect";
+  const line = () => lineStyle(box());
+  const dropShadow = (): ViewStyle => dropShadowStyle(layer());
+  return (
+    <>
       <If when={shape() === "rect"}>
         {() => <View testID={`shape-${layer().id}`} style={{ ...FULL, ...fillStyle(box()), ...outlineOf(box()), ...radiusStyle(layer()), boxShadow: boxShadowCss(layer().shadows), ...boxEffects(layer()) }} />}
       </If>
@@ -205,15 +220,81 @@ function wakeOf({ wakes }: Clock, id: string): Signal<number> {
   return wake;
 }
 
+type StillItem = { wake: Signal<number>; from: number; settled: number; leaves: number; end: number };
+type WakeEdge = { frame: number; item: StillItem };
+type WakeSchedule = { dynamic: { wake: Signal<number>; layer: StudioLayer }[]; still: StillItem[]; fading: StillItem[]; edges: WakeEdge[] };
+
+function stillMoment(item: StillItem, now: number): number {
+  const local = now - item.from;
+  if (local < 0) return Number.NEGATIVE_INFINITY;
+  if (now >= item.end) return Number.POSITIVE_INFINITY;
+  return now < item.settled || now >= item.leaves ? local : item.settled - item.from;
+}
+
+function firstEdgeAfter(edges: readonly WakeEdge[], frame: number): number {
+  let low = 0;
+  let high = edges.length;
+  while (low < high) {
+    const mid = (low + high) >> 1;
+    if (edges[mid].frame <= frame) low = mid + 1;
+    else high = mid;
+  }
+  return low;
+}
+
 function OverlayRows(props: { scene: LayerScene; tree: () => Tree; parent: string | null; frame: () => number; captured: boolean }) {
   const { scene } = props;
   const rows = computed(() => props.tree().get(props.parent) ?? EMPTY);
   const clock: Clock = { frame: props.frame, wakes: new Map() };
-  effect(() => {
+  const schedule = computed<WakeSchedule>(() => {
     const layers = rows();
+    const keep = new Set<string>();
+    const dynamic: WakeSchedule["dynamic"] = [];
+    const still: StillItem[] = [];
+    const fading: StillItem[] = [];
+    const edges: WakeEdge[] = [];
+    for (const layer of layers) {
+      keep.add(layer.id);
+      const wake = wakeOf(clock, layer.id);
+      if (!isStillLayer(layer)) {
+        dynamic.push({ wake, layer });
+        continue;
+      }
+      const item: StillItem = { wake, ...stillBounds(layer) };
+      still.push(item);
+      edges.push({ frame: item.from, item }, { frame: item.end, item });
+      if (item.settled > item.from) edges.push({ frame: item.settled, item });
+      if (item.leaves < item.end) edges.push({ frame: item.leaves, item });
+      if (item.settled > item.from || item.leaves < item.end) fading.push(item);
+    }
+    for (const id of clock.wakes.keys()) if (!keep.has(id)) clock.wakes.delete(id);
+    edges.sort((a, b) => a.frame - b.frame);
+    return { dynamic, still, fading, edges };
+  });
+  let lastPlan: WakeSchedule | null = null;
+  let lastFrame = Number.NaN;
+  effect(() => {
+    const plan = schedule();
     const now = props.frame();
     const preroll = PREROLL_SECONDS * (scene.size()?.fps ?? 30);
-    for (const layer of layers) wakeOf(clock, layer.id).set(momentOf(layer, now - layer.from, preroll));
+    for (const entry of plan.dynamic) entry.wake.set(momentOf(entry.layer, now - entry.layer.from, preroll));
+    if (plan !== lastPlan || Number.isNaN(lastFrame)) {
+      for (const item of plan.still) item.wake.set(stillMoment(item, now));
+    } else if (now !== lastFrame) {
+      const lo = Math.min(lastFrame, now);
+      const hi = Math.max(lastFrame, now);
+      for (const item of plan.fading) {
+        if ((item.settled > item.from && hi >= item.from && lo <= item.settled) || (item.leaves < item.end && hi >= item.leaves && lo <= item.end)) {
+          item.wake.set(stillMoment(item, now));
+        }
+      }
+      for (let index = firstEdgeAfter(plan.edges, lo); index < plan.edges.length && plan.edges[index].frame <= hi; index++) {
+        const { item } = plan.edges[index];
+        item.wake.set(stillMoment(item, now));
+      }
+    }
+    lastPlan = plan;
+    lastFrame = now;
   });
   return (
     <Each of={rows()} key={(layer) => layer.id}>
@@ -263,14 +344,16 @@ function OverlayFrame(props: { scene: LayerScene; tree: () => Tree; layer: () =>
     return previous !== undefined && previous.source === layer() && previous.key === key ? previous : { source: layer(), layer: shown, key };
   });
   const shown = () => look().layer;
+  const kind = untracked(layer).kind;
   const shadowless = computed(() => (shown().shadows.every(({ inset }) => inset) ? shown() : { ...shown(), shadows: shown().shadows.filter(({ inset }) => inset) }));
-  const video = computed(() => hasVideo(props.tree(), layer()));
+  const video = kind === "video" || kind === "group" ? computed(() => hasVideo(props.tree(), layer())) : () => false;
   const info: FrameInfo = { frame: props.local, start: 0, end: Infinity, rate: 1, trimBefore: 0, toAbsolute: (frame) => frame, looped: false };
-  const badge = () => layer().kind === "badge";
-  const align = () => (badge() ? "center" : VERTICAL[layer().text?.verticalAlign ?? "middle"]);
+  const badge = kind === "badge";
+  const align = () => (badge ? "center" : VERTICAL[layer().text?.verticalAlign ?? "middle"]);
   const blur = () => shown().blur + p().blur;
   const boxed = computed(() => needsLook(shown(), blur(), props.captured));
-  const looked = computed(() => clips(layer().transitionIn) || clips(layer().transitionOut) || boxed());
+  const hasClips = computed(() => clips(layer().transitionIn) || clips(layer().transitionOut));
+  const looked = computed(() => hasClips() || boxed());
   const clip = (edge: "in" | "out") => (): ViewStyle | undefined => {
     const path = props.placed() === null ? undefined : edgeClip(layer(), { ...p(), local: props.local() }, edge);
     return path === undefined ? undefined : { clipPath: path, justifyContent: align() };
@@ -278,7 +361,7 @@ function OverlayFrame(props: { scene: LayerScene; tree: () => Tree; layer: () =>
   const body = (captured: boolean) => (
     <FrameContext.Provider value={info}>
       <OverlayBody layer={captured ? shadowless() : shown()} local={props.local} active={() => props.placed() !== null} scene={scene}>
-        <OverlayRows scene={scene} tree={props.tree} parent={layer().id} frame={props.local} captured={captured} />
+        {kind === "group" ? <OverlayRows scene={scene} tree={props.tree} parent={layer().id} frame={props.local} captured={captured} /> : undefined}
       </OverlayBody>
     </FrameContext.Provider>
   );
@@ -287,7 +370,16 @@ function OverlayFrame(props: { scene: LayerScene; tree: () => Tree; layer: () =>
       {body(props.captured)}
     </DropShadows>
   );
-  const sized = () => !badge() || boxed();
+  const inner = () => (
+    <If when={looked()} else={plain()}>
+      {() => (
+        <LookBox layer={shown} placed={p} hasVideo={video} captured={props.captured} align={align}>
+          {body}
+        </LookBox>
+      )}
+    </If>
+  );
+  const sized = () => !badge || boxed();
   return (
     <View
       testID={`overlay-${layer().id}`}
@@ -307,17 +399,15 @@ function OverlayFrame(props: { scene: LayerScene; tree: () => Tree; layer: () =>
         pointerEvents: "none",
       }}
     >
-      <Wrapped testID={`overlay-clip-in-${layer().id}`} style={clip("in")}>
-        <Wrapped testID={`overlay-clip-out-${layer().id}`} style={clip("out")}>
-          <If when={looked()} else={plain()}>
-            {() => (
-              <LookBox layer={shown} placed={p} hasVideo={video} captured={props.captured} align={align}>
-                {body}
-              </LookBox>
-            )}
-          </If>
-        </Wrapped>
-      </Wrapped>
+      <If when={hasClips()} else={inner()}>
+        {() => (
+          <Wrapped testID={`overlay-clip-in-${layer().id}`} style={clip("in")}>
+            <Wrapped testID={`overlay-clip-out-${layer().id}`} style={clip("out")}>
+              {inner()}
+            </Wrapped>
+          </Wrapped>
+        )}
+      </If>
     </View>
   );
 }
