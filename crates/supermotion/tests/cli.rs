@@ -1043,8 +1043,10 @@ fn cache_info_and_clear_cover_the_rendered_segments() {
         run(Command::new(binary()).args(arguments).current_dir(dir.path()).env("SUPERMOTION_CACHE", &cache))
     };
     let entry = entry.to_string_lossy();
-    let rendered =
-        supermotion(&["render", &entry, "-o", "out.mp4", "--frames", "0-7", "--segments", "2", "--cache", "--json"]);
+    // why: segments need a software encoder, and auto takes VideoToolbox on a Mac with few cores.
+    let hardware = ["--hardware", "software"];
+    let render = ["render", &entry, "-o", "out.mp4", "--frames", "0-7", "--segments", "2", "--cache", "--json"];
+    let rendered = supermotion(&[&render[..], &hardware].concat());
     assert!(rendered.status.success(), "{rendered:?}");
     let info = last_json(&supermotion(&["cache", "info", "--json"]));
     assert_eq!(info["segments"]["directory"], cache.join("segments").display().to_string());
