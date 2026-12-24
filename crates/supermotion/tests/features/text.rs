@@ -245,3 +245,26 @@ fn a_scramble_charset_of_emoji_draws_each_whole() {
     let scrambled = still("clusters.tsx", json!({ "text": "abc", "charset": coder }), 0);
     assert_eq!(differing(&expected, &scrambled), 0);
 }
+
+#[test]
+fn an_outlined_letter_is_two_contours_above_the_baseline_and_can_be_stroked() {
+    let picture = still("outline.tsx", json!({}), 0);
+    let at = |x: usize, y: usize| picture.pixels[(y * picture.width + x) * 4..][..3].to_vec();
+    assert_eq!(at(10, 10), [0, 255, 0], "O has two contours, one glyph, and sits above the baseline");
+    let white = picture
+        .pixels
+        .chunks(4)
+        .enumerate()
+        .filter(|(index, pixel)| pixel[..3].iter().all(|&channel| channel > 200) && index / picture.width < 130);
+    assert!(white.count() > 200, "the stroked outline paints");
+}
+
+#[test]
+fn outlining_with_an_unknown_font_fails_the_render() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let entry = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/text/outline.tsx");
+    let mut job = StillJob::new(entry, dir.path().join("text.png"));
+    job.props = Some(json!({ "font": "Foo" }));
+    let error = render_still(&job).expect_err("there is no font named Foo");
+    assert!(error.to_string().contains("useTextOutline: no font named Foo: register it, or use Inter"), "{error}");
+}

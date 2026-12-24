@@ -25,6 +25,7 @@ Direct exports of `tsx/index.tsx` (re-exported from `supermotion`):
 | `useKit` | `<T>(name: string, payload?: object) => () => T \| null` | Reactive host kit query; resolves before the frame paints. |
 | `readGzipText` | `(assetPath: string) => Promise<string>` | Decompresses a gzipped UTF-8 asset (e.g. `.paths.gz`, confined to asset root, capped at 32 MB inflated, cached in `KitAnswers`). |
 | `useKitLive` | `<T>(name: string, args: () => object, fallback: T) => () => T` | Like `useKit`, but asks again when `args()` changes; the answer is there before that frame paints. |
+| `useTextOutline` | `({ text, fontFamily?, fontWeight?, fontSize }) => () => { d, advance, glyphs }` | Glyph outlines of one line as `PathData` (y down, baseline at 0); draw `d` with `Path`. No kerning or shaping. Bundled or registered fonts only, up to 2,000 characters. |
 | `useGzipText` | `(assetPath: string) => () => string \| null` | Reactive accessor wrapper around `readGzipText`; settles before frame 0. |
 | `Audio` | `<Audio src from? trimStart? trimEnd? loop? ...SoundProps />` | Places an audio clip; see `reference/audio-captions.md`. |
 | `Img` | `<Img src style? />` | Renders an imported image (PNG, JPEG, WebP, SVG, `.svgz`) or `--allow-network` URL; see `reference/media-fx.md`. |
