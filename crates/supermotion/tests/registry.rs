@@ -345,3 +345,45 @@ fn chapter_bar_fills_as_the_video_plays() {
     let late = magenta_pixels(&still(dir.path(), "45"));
     assert!(late > early * 2, "{early} {late}");
 }
+const MARK: fn(&[u8; 4]) -> bool = |p| p[0] > 230 && p[1] < 25 && p[2] > 230;
+const INK: fn(&[u8; 4]) -> bool = |p| p[0] > 150 && p[1] > 150 && p[2] > 150;
+
+fn portrait(project: &Path, frame: &str) -> std::path::PathBuf {
+    let entry = std::fs::read_to_string(project.join("video.tsx")).expect("the entry");
+    let sized = entry.replace("width={640} height={360}", "width={1080} height={1920}");
+    std::fs::write(project.join("video.tsx"), sized).expect("the sized entry");
+    still(project, frame)
+}
+
+fn bounds(path: &Path, wanted: fn(&[u8; 4]) -> bool) -> (usize, usize, usize, usize) {
+    let file = std::io::BufReader::new(std::fs::File::open(path).expect("the still"));
+    let mut reader = png::Decoder::new(file).read_info().expect("a PNG header");
+    let mut pixels = vec![0; reader.output_buffer_size().expect("a PNG size")];
+    let width = reader.next_frame(&mut pixels).expect("PNG pixels").width as usize;
+    let mut bounds = (usize::MAX, usize::MAX, 0, 0);
+    for (at, p) in pixels.as_chunks::<4>().0.iter().enumerate() {
+        if wanted(p) {
+            let (x, y) = (at % width, at / width);
+            bounds = (bounds.0.min(x), bounds.1.min(y), bounds.2.max(x), bounds.3.max(y));
+        }
+    }
+    assert!(bounds.0 <= bounds.2, "nothing was drawn");
+    bounds
+}
+
+fn assert_inside(inner: (usize, usize, usize, usize), outer: (usize, usize, usize, usize)) {
+    assert!(
+        inner.0 >= outer.0 && inner.1 >= outer.1 && inner.2 <= outer.2 && inner.3 <= outer.3,
+        "{inner:?} leaves {outer:?}"
+    );
+}
+
+#[test]
+fn headline_of_wide_capitals_stays_inside_its_margins_in_portrait() {
+    let dir = project_with(
+        "headline-slam",
+        "HeadlineSlam",
+        r##"<HeadlineSlam headline="MAXIMUM MOMENTUM" theme={{ foreground: "#ff00ff", accent: "#000000" }} />"##,
+    );
+    assert_inside(bounds(&portrait(dir.path(), "40"), MARK), (90, 0, 990, 1919));
+}

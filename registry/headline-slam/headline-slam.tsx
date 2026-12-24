@@ -1,5 +1,5 @@
 import { Text, View } from "nsh";
-import { Easing, interpolate, toBlockTheme, useCurrentFrame, useTheme, useUnit, useVideoConfig, type BlockTheme } from "supermotion";
+import { Easing, interpolate, toBlockTheme, useCurrentFrame, useMeasureText, useTheme, useUnit, useVideoConfig, type BlockTheme } from "supermotion";
 
 const MAX_CHARS = 40;
 
@@ -30,8 +30,13 @@ export function HeadlineSlam(props: HeadlineSlamProps) {
   const theme = { ...toBlockTheme(useTheme()), ...props.theme };
   const headline = textOf("headline", props.headline).trim();
   if (headline.length > MAX_CHARS) throw new Error(`HeadlineSlam: headline must be at most ${MAX_CHARS} characters`);
-  const longest = Math.max(...headline.split(/\s+/).map((word) => word.length));
-  const size = Math.min(px(190), Math.floor((video.width - 2 * px(90)) / (longest * 0.68)));
+  const words = useMeasureText({
+    text: headline.toUpperCase().split(/\s+/).join("\n"),
+    fontFamily: theme.fontFamily,
+    fontSize: px(190),
+    fontWeight: 900,
+  });
+  const size = (): number => Math.floor(px(190) * Math.min(1, ((video.width - 2 * px(90)) * 0.98) / words().width));
   const hit = (): number =>
     interpolate(frame(), [2, 10], [0, 1], { easing: Easing.in(Easing.cubic), extrapolateLeft: "clamp", extrapolateRight: "clamp" });
   const shake = (): number => (frame() < 10 ? 0 : Math.sin((frame() - 10) * 2.4) * px(18) * Math.max(0, 1 - (frame() - 10) / 10));
@@ -51,9 +56,9 @@ export function HeadlineSlam(props: HeadlineSlamProps) {
       <Text
         style={{
           fontFamily: theme.fontFamily,
-          fontSize: size,
+          fontSize: size(),
           fontWeight: 900,
-          lineHeight: Math.round(size * 1.05),
+          lineHeight: Math.round(size() * 1.05),
           textAlign: "center",
           textTransform: "uppercase",
           color: theme.foreground,
