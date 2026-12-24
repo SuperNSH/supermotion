@@ -70,6 +70,13 @@ Limits: `Icon` takes `path` or `svg` (no icon library is bundled). `ListReveal` 
 | `headline-slam` | `import { HeadlineSlam } from "./components/headline-slam"` | Full-frame headline that slams in: `headline` (at most 40 characters), `theme?, durationInFrames?`. |
 | `title-lockup` | `import { TitleLockup } from "./components/title-lockup"` | Full-frame label, headline and subline: `headline, label?, subline?, theme?, durationInFrames?`. |
 | `chapter-card` | `import { ChapterCard } from "./components/chapter-card"` | Full-frame section number and title: `number` (0 to 99), `title, theme?, durationInFrames?`. |
+| `callout-circle` | `import { CalloutCircle } from "./components/callout-circle"` | Hand-drawn mark on a spot: `target` {x, y, width, height} as fractions of the frame, `label?, variant? = ring|box|underline|arrow, theme?, durationInFrames?`. |
+| `step-badge` | `import { StepBadge } from "./components/step-badge"` | Numbered markers over a screenshot: `steps` (1 to 8 of {x, y, label?}, fractions), `everyFrames? = 15, theme?, durationInFrames?`. |
+| `click-ripple` | `import { ClickRipple } from "./components/click-ripple"` | Pointer that ripples on each click: `clicks` (1 to 20 of {x, y, frame}), `variant? = click|tap, theme?, durationInFrames?`. |
+| `zoom-callout` | `import { ZoomCallout } from "./components/zoom-callout"` | Magnified inset of a region of its children: `region` {x, y, width, height} as fractions, `zoom? = 2.5, label?, theme?, durationInFrames?`. The children are drawn twice. |
+| `keystroke` | `import { Keystroke } from "./components/keystroke"` | Keys pressed one after another: `keys` (1 to 5, at most 10 characters each), `label?, theme?, durationInFrames?`. |
+| `cta-lockup` | `import { CtaLockup } from "./components/cta-lockup"` | Full-frame ending with a button, the link and its QR code: `label, url, title?, theme?, durationInFrames?`. |
+| `progress-chapters` | `import { ProgressChapters } from "./components/progress-chapters"` | Progress bar split into chapters: `chapters` (1 to 8 of {label, from}, the first from 0), `theme?, durationInFrames?`. |
 
 ### Sizes: `useUnit()`
 

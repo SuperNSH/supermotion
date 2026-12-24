@@ -134,6 +134,46 @@ const WORD_AND_TITLE_ITEMS: &[Look] = &[
     ),
 ];
 
+const CALLOUT_ITEMS: &[Look] = &[
+    (
+        "callout-circle",
+        "CalloutCircle",
+        r##"target={{ x: 0.3, y: 0.4, width: 0.3, height: 0.2 }} label="Here" theme={{ accent: "#ff00ff" }} durationInFrames={60}"##,
+        &["ring", "box", "underline", "arrow"],
+    ),
+    (
+        "step-badge",
+        "StepBadge",
+        r##"steps={[{ x: 0.3, y: 0.4, label: "Open" }, { x: 0.6, y: 0.6 }]} theme={{ accent: "#ff00ff" }} durationInFrames={60}"##,
+        &[],
+    ),
+    (
+        "click-ripple",
+        "ClickRipple",
+        r##"clicks={[{ x: 0.5, y: 0.5, frame: 24 }]} theme={{ accent: "#ff00ff" }} durationInFrames={60}"##,
+        &["click", "tap"],
+    ),
+    (
+        "zoom-callout",
+        "ZoomCallout",
+        r##"region={{ x: 0.1, y: 0.1, width: 0.2, height: 0.2 }} theme={{ accent: "#ff00ff" }} durationInFrames={60}><AbsoluteFill /></ZoomCallout"##,
+        &[],
+    ),
+    ("keystroke", "Keystroke", r##"keys={["Ctrl", "K"]} theme={{ accent: "#ff00ff" }} durationInFrames={60}"##, &[]),
+    (
+        "cta-lockup",
+        "CtaLockup",
+        r##"label="Get it" url="example.com" theme={{ accent: "#ff00ff" }} durationInFrames={60}"##,
+        &[],
+    ),
+    (
+        "progress-chapters",
+        "ProgressChapters",
+        r##"chapters={[{ label: "Intro", from: 0 }, { label: "Setup", from: 20 }]} theme={{ accent: "#ff00ff" }} durationInFrames={60}"##,
+        &[],
+    ),
+];
+
 fn magenta_pixels(path: &Path) -> usize {
     let file = std::io::BufReader::new(std::fs::File::open(path).expect("the still"));
     let mut reader = png::Decoder::new(file).read_info().expect("a PNG header");
@@ -149,27 +189,32 @@ fn still(project: &Path, frame: &str) -> std::path::PathBuf {
     project.join(out)
 }
 
+fn element(component: &str, variant: &str, props: &str) -> String {
+    let close = if props.ends_with(&format!("</{component}")) { ">" } else { " />" };
+    format!("<{component} {variant} {props}{close}")
+}
+
 #[test]
-fn word_and_title_items_show_their_accent_while_on_screen_and_every_variant_differs() {
-    for (name, component, props, variants) in WORD_AND_TITLE_ITEMS {
+fn items_show_their_accent_while_on_screen_and_every_variant_differs() {
+    for (name, component, props, variants) in WORD_AND_TITLE_ITEMS.iter().chain(CALLOUT_ITEMS) {
         let dir = tempfile::Builder::new().prefix("supermotion-look-").tempdir().expect("a temp dir");
         let project = dir.path();
         supermotion(project, &["add", name]);
         let imports = format!("import {{ {component} }} from \"./components/{name}\";");
-        write_entry(project, "video.tsx", &imports, &format!("<{component} {props} />"));
+        write_entry(project, "video.tsx", &imports, &element(component, "", props));
         assert!(magenta_pixels(&still(project, "30")) > 20, "{name}: no accent at frame 30");
         for frame in ["0", "59"] {
             assert_eq!(magenta_pixels(&still(project, frame)), 0, "{name}: accent at frame {frame}");
         }
         let mut seen: Vec<Vec<u8>> = Vec::new();
         for variant in *variants {
-            write_entry(project, "video.tsx", &imports, &format!("<{component} variant=\"{variant}\" {props} />"));
+            write_entry(project, "video.tsx", &imports, &element(component, &format!("variant=\"{variant}\""), props));
             let pixels = std::fs::read(still(project, "30")).expect("the still");
             assert!(!seen.contains(&pixels), "{name}: {variant} looks like an earlier variant");
             seen.push(pixels);
         }
         if !variants.is_empty() {
-            write_entry(project, "video.tsx", &imports, &format!("<{component} variant=\"nope\" {props} />"));
+            write_entry(project, "video.tsx", &imports, &element(component, "variant=\"nope\"", props));
             let output = Command::new(env!("CARGO_BIN_EXE_supermotion"))
                 .args(["still", "video.tsx", "-o", "bad.png", "--renderer", "cpu"])
                 .current_dir(project)
@@ -229,4 +274,74 @@ fn caption_subtitle_keeps_a_wrapped_page_inside_its_strip() {
     let ink = rows(|p| p[0] > 230 && p[1] > 230 && p[2] > 230);
     assert!(!ink.is_empty() && !strip.is_empty(), "nothing was drawn");
     assert!(ink.first() >= strip.first() && ink.last() <= strip.last(), "text {ink:?} leaves the strip {strip:?}");
+}
+
+fn magenta_bounds(path: &Path) -> (usize, usize, usize, usize) {
+    let file = std::io::BufReader::new(std::fs::File::open(path).expect("the still"));
+    let mut reader = png::Decoder::new(file).read_info().expect("a PNG header");
+    let mut pixels = vec![0; reader.output_buffer_size().expect("a PNG size")];
+    let width = reader.next_frame(&mut pixels).expect("PNG pixels").width as usize;
+    let mut bounds = (usize::MAX, usize::MAX, 0, 0);
+    for (at, p) in pixels.as_chunks::<4>().0.iter().enumerate() {
+        if p[0] > 230 && p[1] < 25 && p[2] > 230 {
+            let (x, y) = (at % width, at / width);
+            bounds = (bounds.0.min(x), bounds.1.min(y), bounds.2.max(x), bounds.3.max(y));
+        }
+    }
+    bounds
+}
+
+fn project_with(name: &str, component: &str, element: &str) -> tempfile::TempDir {
+    let dir = tempfile::Builder::new().prefix("supermotion-callout-").tempdir().expect("a temp dir");
+    supermotion(dir.path(), &["add", name]);
+    let imports = format!("import {{ View }} from \"nsh\";\nimport {{ {component} }} from \"./components/{name}\";");
+    write_entry(dir.path(), "video.tsx", &imports, element);
+    dir
+}
+
+#[test]
+fn callout_ring_surrounds_its_target_and_leaves_it_clear() {
+    let dir = project_with(
+        "callout-circle",
+        "CalloutCircle",
+        r##"<CalloutCircle target={{ x: 0.3, y: 0.4, width: 0.3, height: 0.2 }} theme={{ accent: "#ff00ff" }} />"##,
+    );
+    let (left, top, right, bottom) = magenta_bounds(&still(dir.path(), "40"));
+    assert!(left < 192 && top < 144 && right > 384 && bottom > 216, "{left} {top} {right} {bottom}");
+    assert!(left > 100 && top > 80 && right < 480 && bottom < 290, "{left} {top} {right} {bottom}");
+}
+
+#[test]
+fn step_badges_arrive_one_after_another() {
+    let dir = project_with(
+        "step-badge",
+        "StepBadge",
+        r##"<StepBadge steps={[{ x: 0.3, y: 0.5 }, { x: 0.7, y: 0.5 }]} everyFrames={30} theme={{ accent: "#ff00ff" }} />"##,
+    );
+    let (_, _, first, _) = magenta_bounds(&still(dir.path(), "25"));
+    let (_, _, both, _) = magenta_bounds(&still(dir.path(), "55"));
+    assert!(first < 320 && both > 420, "{first} {both}");
+}
+
+#[test]
+fn zoom_callout_draws_its_region_larger_in_the_inset() {
+    let dir = project_with(
+        "zoom-callout",
+        "ZoomCallout",
+        r##"<ZoomCallout region={{ x: 0.1, y: 0.1, width: 0.2, height: 0.2 }} zoom={2} theme={{ accent: "#000000" }}><View style={{ position: "absolute", left: 108, top: 62, width: 20, height: 20, backgroundColor: "#ff00ff" }} /></ZoomCallout>"##,
+    );
+    let pixels = magenta_pixels(&still(dir.path(), "45"));
+    assert!((1700..2300).contains(&pixels), "a 400 pixel square and its 1600 pixel copy, got {pixels}");
+}
+
+#[test]
+fn chapter_bar_fills_as_the_video_plays() {
+    let dir = project_with(
+        "progress-chapters",
+        "ProgressChapters",
+        r##"<ProgressChapters chapters={[{ label: "Intro", from: 0 }, { label: "Setup", from: 30 }]} theme={{ accent: "#ff00ff" }} />"##,
+    );
+    let early = magenta_pixels(&still(dir.path(), "15"));
+    let late = magenta_pixels(&still(dir.path(), "45"));
+    assert!(late > early * 2, "{early} {late}");
 }
