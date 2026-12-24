@@ -214,8 +214,8 @@ const parts = series(items);
 Types are exported for every prop and option: `CompositionProps`, `StillProps`, `SequenceProps`, `LoopProps`,
 `FreezeProps`, `AudioProps`, `VideoProps`, `ImgProps`, `AbsoluteFillProps`, `SeriesItem`, `VideoConfig`, `FrameInfo`,
 `InterpolateOptions`, `Extrapolate`, `SpringConfig`, `SpringOptions`, `MeasureSpringOptions`, and
-`AnimatedNode` (the type of `useAnimatedFrame()`), `Transition`, `TransitionItem`, `TransitionDirection` and
-`TransitionStyle` (the transition types). `PlayerProps`, `PlayerController` and `AudioStatus` are exported from `supermotion/player`.
+`AnimatedNode` (the type of `useAnimatedFrame()`), `Transition`, `TransitionItem`, `TransitionDirection`,
+`TransitionShader` and `TransitionStyle` (the transition types). `PlayerProps`, `PlayerController` and `AudioStatus` are exported from `supermotion/player`.
 
 ## Backgrounds and alpha
 
