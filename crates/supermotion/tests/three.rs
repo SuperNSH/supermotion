@@ -213,6 +213,38 @@ fn a_text3d_letter_callback_moves_each_glyph_on_its_own() {
 }
 
 #[test]
+fn tube_and_line_draw_on_by_length() {
+    let stage = Stage::new();
+    let draw = |mode: &str, workers: usize, frames: Option<(u32, u32)>| {
+        stage.render("draw.tsx", "draw", |job| {
+            job.props = Some(serde_json::json!({ "mode": mode }));
+            job.concurrency = Some(workers);
+            job.frames = frames.map(|(start, end)| supermotion::FrameRange { start, end }.into());
+        })
+    };
+    let columns = |mode: &str, frame: usize| {
+        let image = &draw(mode, 1, None).expect("renders")[frame];
+        let red: Vec<usize> = (0..320).filter(|&x| pixel(image, x, 120)[0] > 128).collect();
+        red.first().zip(red.last()).map(|(&lo, &hi)| (lo, hi))
+    };
+    let near = |found: Option<(usize, usize)>, lo: usize, hi: usize, what: &str| {
+        let (a, b) = found.unwrap_or_else(|| panic!("{what}: nothing drawn"));
+        assert!(a.abs_diff(lo) <= 2 && b.abs_diff(hi) <= 2, "{what}: columns {a}..{b}, not {lo}..{hi}");
+    };
+    near(columns("full", 0), 0, 319, "full tube");
+    near(columns("half", 0), 0, 159, "half tube");
+    near(columns("window", 0), 80, 239, "middle of the tube");
+    near(columns("line-full", 0), 0, 319, "full line");
+    near(columns("line", 0), 0, 159, "half line");
+    assert_eq!(columns("grow", 0), None, "an empty range draws nothing");
+    let grown = draw("grow", 1, None).expect("renders");
+    assert!(draw("grow", 4, None).expect("renders") == grown, "the worker count changes the pixels");
+    assert!(draw("grow", 1, Some((2, 3))).expect("renders") == grown[2..], "a later start changes the pixels");
+    let Err(error) = draw("bad", 1, None) else { panic!("draw above 1 fails the render") };
+    assert!(error.contains("Tube3D: draw must be within 0..1"), "{error}");
+}
+
+#[test]
 fn grid_helper_paints_its_centre_lines_in_color_center() {
     let stage = Stage::new();
     let frames = stage.render("grid.tsx", "grid", |_| {}).expect("renders");

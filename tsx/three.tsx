@@ -302,7 +302,9 @@ export type ObjectDesc3D = ShadowFlags3D & ModelPose3D & {
   phiLength?: number;
   innerRadius?: number;
   outerRadius?: number;
-  radius?: number;
+  radius?: number | number[];
+  draw?: Draw3D;
+  caps?: boolean;
   tubularSegments?: number;
   radialSegments?: number;
   closed?: boolean;
@@ -444,8 +446,18 @@ export type Ring3DProps = Reactive3D<Solid3D & { innerRadius?: number; outerRadi
 
 export type Polygon3DProps = Reactive3D<Solid3D & { points: Vec2[] }>;
 
+export type Draw3D = number | [number, number];
+
 export type Tube3DProps = Reactive3D<
-  Solid3D & { path: Vec3[]; radius: number; tubularSegments?: number; radialSegments?: number; closed?: boolean }
+  Solid3D & {
+    path: Vec3[];
+    radius: number | number[];
+    draw?: Draw3D;
+    caps?: boolean;
+    tubularSegments?: number;
+    radialSegments?: number;
+    closed?: boolean;
+  }
 >;
 
 export type Extrude3DProps = Reactive3D<
@@ -495,7 +507,9 @@ type SurfaceValues = ShadowFlags3D &
 
 export type Surface3DProps = Reactive3D<SurfaceValues> & { fn: (u: number, v: number) => Vec3 };
 
-export type Line3DProps = Reactive3D<Transform3D & { points: Vec3[]; width?: number; color?: ColorInput3D }>;
+export type Line3DProps = Reactive3D<
+  Transform3D & { points: Vec3[]; width?: number; color?: ColorInput3D; draw?: Draw3D }
+>;
 
 export type LineSegments3DProps = Reactive3D<
   Transform3D & { segments: [Vec3, Vec3][]; width?: number; color?: ColorInput3D }
@@ -1180,7 +1194,9 @@ function normalizeSceneDesc(desc: Scene3DDesc): Record<string, unknown> {
     if (obj.phiLength !== undefined) out.phiLength = positive(label, "phiLength", obj.phiLength);
     if (obj.innerRadius !== undefined) out.innerRadius = finite(label, "innerRadius", obj.innerRadius);
     if (obj.outerRadius !== undefined) out.outerRadius = positive(label, "outerRadius", obj.outerRadius);
-    if (obj.radius !== undefined) out.radius = positive(label, "radius", obj.radius);
+    if (obj.radius !== undefined) out.radius = radiusJson(label, obj.radius);
+    if (obj.draw !== undefined) out.draw = drawJson(label, obj.draw);
+    if (obj.caps !== undefined) out.caps = Boolean(obj.caps);
     if (obj.tubularSegments !== undefined) out.tubularSegments = integer(label, "tubularSegments", obj.tubularSegments);
     if (obj.radialSegments !== undefined) out.radialSegments = integer(label, "radialSegments", obj.radialSegments);
     if (obj.closed !== undefined) out.closed = Boolean(obj.closed);
@@ -2397,16 +2413,37 @@ export function Polygon3D(props: Polygon3DProps): null {
   return addObject(component, () => localMatrix(component, values), [shape, ...solidParts(component, values)]);
 }
 
+function radiusJson(component: string, radius: number | number[]): number | number[] {
+  if (!Array.isArray(radius)) return positive(component, "radius", radius);
+  if (!radius.every((r) => Number.isFinite(r) && r >= 0) || !radius.some((r) => r > 0)) {
+    throw new Error(`${component}: radius values must be 0 or above, one above 0`);
+  }
+  return radius;
+}
+
+function drawJson(component: string, draw: Draw3D): Draw3D {
+  const ends = Array.isArray(draw) ? draw : [draw];
+  if (ends.length !== (Array.isArray(draw) ? 2 : 1) || !ends.every((end) => end >= 0 && end <= 1)) {
+    throw new Error(`${component}: draw must be within 0..1`);
+  }
+  return draw;
+}
+
+function drawPart(component: string, draw: Draw3D | undefined): string {
+  return draw === undefined ? "" : `,"draw":${JSON.stringify(drawJson(component, draw))}`;
+}
+
 export function Tube3D(props: Tube3DProps): null {
   const component = "Tube3D";
   const values = current(props);
   const shape: Part = () => {
     const { tubularSegments, radialSegments } = values;
-    const radius = positive(component, "radius", values.radius);
+    const radius = JSON.stringify(radiusJson(component, values.radius));
+    const trim = `${drawPart(component, values.draw)}${values.caps ? `,"caps":true` : ""}`;
     const tubular = tubularSegments === undefined ? null : integer(component, "tubularSegments", tubularSegments);
     const radial = radialSegments === undefined ? null : integer(component, "radialSegments", radialSegments);
     const path = values.path.map((p) => vec3(component, "path", p));
-    return `"kind":"tube","component":"Tube3D","radius":${radius},"tubularSegments":${tubular},"radialSegments":${radial},"closed":${values.closed ?? false},"path":${JSON.stringify(path)}`;
+    return `"kind":"tube","component":"Tube3D","radius":${radius},"tubularSegments":${tubular},"radialSegments":${radial},"closed":${values.closed ?? false},"path":${JSON.stringify(path)}${trim}`;
   };
   return addObject(component, () => localMatrix(component, values), [shape, ...solidParts(component, values)]);
 }
@@ -2847,7 +2884,7 @@ export function Line3D(props: Line3DProps): null {
     () => {
       const points = values.points;
       if (!Array.isArray(points) || points.length < 2) throw new Error(`${component}: points needs at least two points`);
-      return `"kind":"line","component":"Line3D","points":${JSON.stringify(points.flatMap((point) => vec3(component, "point", point)))}`;
+      return `"kind":"line","component":"Line3D","points":${JSON.stringify(points.flatMap((point) => vec3(component, "point", point)))}${drawPart(component, values.draw)}`;
     },
     () => strokeJson(component, values),
   ]);

@@ -429,7 +429,12 @@ fn shapes(
         }
         "tube" => {
             let path = points3_any(fields.get("path"), "tube path").map_err(fail)?;
-            let radius = positive(fields.get("radius"), "tube radius").map_err(fail)?;
+            let radii = match fields.get("radius") {
+                value @ Some(Value::Array(_)) => numbers(value, "tube radius").map_err(fail)?,
+                value => vec![positive(value, "tube radius").map_err(fail)?],
+            };
+            let draw = draw_range(fields.get("draw")).map_err(fail)?;
+            let caps = flag(fields.get("caps"), "tube caps", false).map_err(fail)?;
             let tubular = match fields.get("tubularSegments").filter(|v| !v.is_null()) {
                 Some(v) => Some(u32_range(Some(v), "tube tubularSegments", 1, 2048).map_err(fail)?),
                 None => None,
@@ -446,13 +451,21 @@ fn shapes(
                     hasher.update(&f.to_bits().to_le_bytes());
                 }
             }
-            hasher.update(&radius.to_bits().to_le_bytes());
+            hasher.update(&(radii.len() as u64).to_le_bytes());
+            for f in radii.iter().chain(&draw) {
+                hasher.update(&f.to_bits().to_le_bytes());
+            }
+            hasher.update(&[u8::from(caps)]);
             hasher.update(&tubular.unwrap_or(0).to_le_bytes());
             hasher.update(&radial.to_le_bytes());
             hasher.update(&[u8::from(closed)]);
             let key = MeshKey::hashed("tube", *hasher.finalize().as_bytes());
-            let mesh =
-                assets.mesh(key, &mut || geometry::tube(&path, radius, tubular, radial, closed)).map_err(fail)?;
+            let mesh = assets
+                .mesh(key, &mut || geometry::tube(&path, &radii, draw, caps, tubular, radial, closed))
+                .map_err(fail)?;
+            if mesh.indices.is_empty() {
+                return Ok(());
+            }
             let mat = material(fields.get("material"), assets).map_err(fail)?;
             push_mesh_object(mesh, matrix, mat, fields, out).map_err(fail)
         }
@@ -558,7 +571,11 @@ fn shapes(
             }
             let width = positive(fields.get("width"), "line width").map_err(fail)?;
             let color = color4(fields.get("color"), "line color").map_err(fail)?;
-            out.push(Object::Line { points, width, color, matrix });
+            let draw = draw_range(fields.get("draw")).map_err(fail)?;
+            let points = geometry::cut_polyline(&points, draw).map_err(fail)?;
+            if !points.is_empty() {
+                out.push(Object::Line { points, width, color, matrix });
+            }
             Ok(())
         }
         "lineSegments" => {
@@ -1563,6 +1580,15 @@ fn points2(value: Option<&Value>, what: &str) -> Result<Vec<Vec2>> {
         }
         Ok(vals.as_chunks::<2>().0.iter().map(|p| Vec2::new(p[0], p[1])).collect())
     }
+}
+
+fn draw_range(value: Option<&Value>) -> Result<[f32; 2]> {
+    let range = match value {
+        None | Some(Value::Null) => return Ok([0.0, 1.0]),
+        value @ Some(Value::Array(_)) => numbers(value, "draw")?,
+        value => vec![0.0, number(value, "draw")?],
+    };
+    <[f32; 2]>::try_from(range).map_err(|_| Error::new("draw must be within 0..1"))
 }
 
 fn points3_any(value: Option<&Value>, what: &str) -> Result<Vec<Vec3>> {

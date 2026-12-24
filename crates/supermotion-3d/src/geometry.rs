@@ -395,9 +395,131 @@ fn point_in_tri(p: Vec2, a: Vec2, b: Vec2, c: Vec2) -> bool {
     c0 >= -1e-9 && c1 >= -1e-9 && c2 >= -1e-9
 }
 
+struct Ring {
+    center: Vec3,
+    tangent: Vec3,
+    normal: Vec3,
+    v: f32,
+    at: f32,
+}
+
+fn check_draw([from, to]: [f32; 2]) -> Result<()> {
+    if (0.0..=1.0).contains(&from) && (0.0..=1.0).contains(&to) {
+        Ok(())
+    } else {
+        Err(Error::new("draw must be within 0..1"))
+    }
+}
+
+fn lengths(points: &[Vec3]) -> Vec<f32> {
+    let mut total = 0.0f32;
+    let mut out = Vec::with_capacity(points.len());
+    out.push(0.0);
+    for pair in points.windows(2) {
+        total += pair[0].distance(pair[1]);
+        out.push(total);
+    }
+    out
+}
+
+fn position_at(cum: &[f32], distance: f32) -> (usize, f32) {
+    let segment = cum.partition_point(|&c| c <= distance).clamp(1, cum.len() - 1) - 1;
+    let part = (distance - cum[segment]) / (cum[segment + 1] - cum[segment]).max(1e-9);
+    match part {
+        p if p <= 1e-4 => (segment, 0.0),
+        p if p >= 1.0 - 1e-4 => (segment + 1, 0.0),
+        p => (segment, p),
+    }
+}
+
+pub fn cut_polyline(points: &[Vec3], draw: [f32; 2]) -> Result<Vec<Vec3>> {
+    check_draw(draw)?;
+    if draw == [0.0, 1.0] || points.len() < 2 {
+        return Ok(points.to_vec());
+    }
+    let cum = lengths(points);
+    let total = cum[cum.len() - 1];
+    if (draw[1] - draw[0]) * total <= total * 1e-6 {
+        return Ok(Vec::new());
+    }
+    let point = |(i, f): (usize, f32)| if f == 0.0 { points[i] } else { points[i].lerp(points[i + 1], f) };
+    let (from, to) = (position_at(&cum, draw[0] * total), position_at(&cum, draw[1] * total));
+    let mut out = vec![point(from)];
+    out.extend((from.0 + 1..points.len()).take_while(|&i| (i, 0.0) < to).map(|i| points[i]));
+    out.push(point(to));
+    Ok(out)
+}
+
+fn cut_rings(rings: Vec<Ring>, cum: &[f32], draw: [f32; 2]) -> Vec<Ring> {
+    let total = cum[cum.len() - 1];
+    if draw == [0.0, 1.0] {
+        return rings;
+    }
+    if (draw[1] - draw[0]) * total <= total * 1e-6 {
+        return Vec::new();
+    }
+    let sample = |(i, f): (usize, f32)| {
+        let a = &rings[i];
+        if f == 0.0 {
+            return Ring { ..*a };
+        }
+        let b = &rings[i + 1];
+        let tangent = a.tangent.lerp(b.tangent, f).normalize_or(a.tangent);
+        let normal = a.normal.lerp(b.normal, f);
+        Ring {
+            center: a.center.lerp(b.center, f),
+            tangent,
+            normal: (normal - tangent * normal.dot(tangent)).normalize_or(a.normal),
+            v: a.v + (b.v - a.v) * f,
+            at: a.at + (b.at - a.at) * f,
+        }
+    };
+    let (from, to) = (position_at(cum, draw[0] * total), position_at(cum, draw[1] * total));
+    let mut out = vec![sample(from)];
+    out.extend((from.0 + 1..rings.len()).take_while(|&i| (i, 0.0) < to).map(|i| Ring { ..rings[i] }));
+    out.push(sample(to));
+    out
+}
+
+fn radius_at(radii: &[f32], at: f32, total: f32) -> (f32, f32) {
+    let [first, ..] = radii else { return (0.0, 0.0) };
+    if radii.len() == 1 {
+        return (*first, 0.0);
+    }
+    let spans = (radii.len() - 1) as f32;
+    let x = at * spans;
+    let i = (x.floor() as usize).min(radii.len() - 2);
+    let step = radii[i + 1] - radii[i];
+    (radii[i] + step * (x - i as f32), step * spans / total.max(1e-9))
+}
+
+fn cap(mesh: &mut Mesh, ring: &Ring, radius: f32, outward: Vec3, radial_segments: u32) {
+    if radius <= 0.0 {
+        return;
+    }
+    let side = ring.tangent.cross(ring.normal).normalize_or(Vec3::Z);
+    let base = mesh.positions.len() as u32;
+    mesh.positions.push(ring.center);
+    mesh.normals.push(outward);
+    mesh.uvs.push(Vec2::splat(0.5));
+    for col in 0..=radial_segments {
+        let (sin, cos) = (col as f32 / radial_segments as f32 * TAU).sin_cos();
+        mesh.positions.push(ring.center + (ring.normal * cos + side * sin) * radius);
+        mesh.normals.push(outward);
+        mesh.uvs.push(Vec2::new(0.5 + 0.5 * cos, 0.5 + 0.5 * sin));
+    }
+    let forward = ring.normal.cross(side).dot(outward) >= 0.0;
+    for col in 1..=radial_segments {
+        let (a, b) = if forward { (col, col + 1) } else { (col + 1, col) };
+        mesh.indices.extend_from_slice(&[base, base + a, base + b]);
+    }
+}
+
 pub fn tube(
     path: &[Vec3],
-    radius: f32,
+    radii: &[f32],
+    draw: [f32; 2],
+    caps: bool,
     tubular_segments: Option<u32>,
     radial_segments: u32,
     closed: bool,
@@ -409,9 +531,16 @@ pub fn tube(
     if path.iter().any(|p| !p.is_finite()) {
         return Err(Error::new("tube path points must be finite"));
     }
-    if !(radius.is_finite() && radius > 0.0) {
-        return Err(Error::new(format!("tube radius must be above 0, not {radius}")));
+    match radii {
+        [radius] if !(radius.is_finite() && *radius > 0.0) => {
+            return Err(Error::new(format!("tube radius must be above 0, not {radius}")));
+        }
+        _ if !radii.iter().all(|r| r.is_finite() && *r >= 0.0) || !radii.iter().any(|&r| r > 0.0) => {
+            return Err(Error::new("radius values must be 0 or above, one above 0"));
+        }
+        _ => {}
     }
+    check_draw(draw)?;
     if !(3..=256).contains(&radial_segments) {
         return Err(Error::new(format!("tube radialSegments must be from 3 to 256, not {radial_segments}")));
     }
@@ -472,42 +601,54 @@ pub fn tube(
             }
             normal = (normal - t * normal.dot(t)).normalize_or(normal);
         }
-        frames.push((centers[i], t, normal));
+        frames.push(Ring { center: centers[i], tangent: t, normal, v: i as f32 / rings as f32, at: 0.0 });
     }
     if closed {
-        let (_, t0, n0) = frames[0];
-        let (_, _, n_end) = frames[rings];
+        let (t0, n0, n_end) = (frames[0].tangent, frames[0].normal, frames[rings].normal);
         let twist = n_end.cross(n0).dot(t0).atan2(n_end.dot(n0));
-        for (i, (_, t, n)) in frames.iter_mut().enumerate() {
+        for (i, ring) in frames.iter_mut().enumerate() {
             let angle = twist * (i as f32 / rings as f32);
             let (s, c) = angle.sin_cos();
-            *n = (*n * c + t.cross(*n) * s).normalize_or(*n);
+            ring.normal = (ring.normal * c + ring.tangent.cross(ring.normal) * s).normalize_or(ring.normal);
         }
     }
-    let columns = radial_segments + 1;
+    let cum = lengths(&centers);
+    let total = cum[rings];
+    for (ring, &distance) in frames.iter_mut().zip(&cum) {
+        ring.at = distance / total.max(1e-9);
+    }
+    let frames = cut_rings(frames, &cum, draw);
     let mut mesh = Mesh::default();
-    mesh.positions.reserve((rings + 1) * columns as usize);
-    mesh.normals.reserve((rings + 1) * columns as usize);
-    mesh.uvs.reserve((rings + 1) * columns as usize);
-    for (row, &(center, tangent, n)) in frames.iter().enumerate() {
+    let Some(spans) = frames.len().checked_sub(1) else { return Ok(mesh) };
+    let columns = radial_segments + 1;
+    mesh.positions.reserve(frames.len() * columns as usize);
+    mesh.normals.reserve(frames.len() * columns as usize);
+    mesh.uvs.reserve(frames.len() * columns as usize);
+    for ring in &frames {
+        let Ring { center, tangent, normal: n, v, at } = *ring;
         let b = tangent.cross(n).normalize_or(Vec3::Z);
-        let v = row as f32 / rings as f32;
+        let (radius, slope) = radius_at(radii, at, total);
         for col in 0..columns {
             let u = col as f32 / radial_segments as f32;
             let (sin, cos) = (u * TAU).sin_cos();
             let radial = (n * cos + b * sin).normalize_or(n);
             mesh.positions.push(center + radial * radius);
-            mesh.normals.push(radial);
+            mesh.normals.push(if slope == 0.0 { radial } else { (radial - tangent * slope).normalize_or(radial) });
             mesh.uvs.push(Vec2::new(u, v));
         }
     }
-    for row in 0..rings as u32 {
+    for row in 0..spans as u32 {
         for col in 0..radial_segments {
             let a = row * columns + col;
             push_quad(&mut mesh, a, a + columns, a + columns + 1, a + 1);
         }
     }
-    let mesh = finish(mesh);
+    let mut mesh = finish(mesh);
+    if caps && !(closed && draw == [0.0, 1.0]) {
+        let (first, last) = (&frames[0], &frames[spans]);
+        cap(&mut mesh, first, radius_at(radii, first.at, total).0, -first.tangent, radial_segments);
+        cap(&mut mesh, last, radius_at(radii, last.at, total).0, last.tangent, radial_segments);
+    }
     mesh.check()?;
     Ok(mesh)
 }
@@ -1216,6 +1357,44 @@ mod tests {
     }
 
     #[test]
+    fn a_drawn_tube_is_cut_by_length_without_turning_and_tapers() {
+        let path = [Vec3::ZERO, Vec3::new(1.0, 0.0, 0.0), Vec3::new(1.0, 3.0, 0.0)];
+        let build =
+            |radii: &[f32], draw, caps| super::tube(&path, radii, draw, caps, Some(16), 8, false).expect("tube");
+        let full = build(&[0.1], [0.0, 1.0], false);
+        let half = build(&[0.1], [0.0, 0.5], false);
+        assert_eq!(half.positions[..9], full.positions[..9], "ring 0 stays");
+        assert_eq!(half.positions[9..81], full.positions[9..81], "whole rings behind the tip do not turn");
+        let centre =
+            |mesh: &super::Mesh, ring: usize| mesh.positions[ring * 9..ring * 9 + 8].iter().sum::<Vec3>() / 8.0;
+        let rings = half.positions.len() / 9;
+        assert!((centre(&half, rings - 1) - Vec3::new(1.0, 1.0, 0.0)).length() < 1e-5, "ends at mid length");
+
+        let odd = build(&[0.1], [0.3, 0.55], false);
+        assert!((centre(&odd, 0) - Vec3::new(1.0, 0.2, 0.0)).length() < 1e-5);
+        assert!((centre(&odd, odd.positions.len() / 9 - 1) - Vec3::new(1.0, 1.2, 0.0)).length() < 1e-5);
+
+        let taper = build(&[0.2, 0.02], [0.0, 1.0], false);
+        assert!((taper.positions[0].distance(centre(&taper, 0)) - 0.2).abs() < 1e-5);
+        assert!((taper.positions[16 * 9].distance(centre(&taper, 16)) - 0.02).abs() < 1e-5);
+
+        let capped = build(&[0.1], [0.0, 0.5], true);
+        assert_eq!(capped.triangle_count(), half.triangle_count() + 16);
+        for tri in capped.indices[half.indices.len()..].as_chunks::<3>().0 {
+            let [a, b, c] = tri.map(|i| capped.positions[i as usize]);
+            assert!((b - a).cross(c - a).dot(capped.normals[tri[0] as usize]) > 0.0, "caps face out");
+        }
+        assert_eq!(build(&[0.2, 0.0], [0.0, 1.0], true).triangle_count(), 16 * 16 + 8, "a point needs no cap");
+
+        assert!(build(&[0.1], [0.4, 0.4], true).indices.is_empty());
+        let error = |radii: &[f32], draw| {
+            super::tube(&path, radii, draw, false, None, 8, false).expect_err("an error").message().to_owned()
+        };
+        assert_eq!(error(&[0.1], [0.0, 1.5]), "draw must be within 0..1");
+        assert_eq!(error(&[0.0, 0.0], [0.0, 1.0]), "radius values must be 0 or above, one above 0");
+    }
+
+    #[test]
     fn ring_lathe_polygon_and_tube_build_valid_outward_meshes() {
         use glam::{Vec2, Vec4};
         use std::f32::consts::TAU;
@@ -1262,7 +1441,7 @@ mod tests {
         assert!((area - 3.0).abs() < 1e-5, "concave L polygon area {area}");
 
         let path = [Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 0.5, 0.0), Vec3::new(2.0, 0.0, 1.0)];
-        let open_tube = super::tube(&path, 0.15, Some(12), 8, false).expect("open tube");
+        let open_tube = super::tube(&path, &[0.15], [0.0, 1.0], false, Some(12), 8, false).expect("open tube");
         assert_eq!(open_tube.triangle_count(), 12 * 8 * 2);
 
         let loop_path: Vec<Vec3> = (0..16)
@@ -1271,7 +1450,7 @@ mod tests {
                 Vec3::new(a.cos(), 0.2 * (2.0 * a).sin(), a.sin())
             })
             .collect();
-        let closed_tube = super::tube(&loop_path, 0.1, Some(32), 8, true).expect("closed tube");
+        let closed_tube = super::tube(&loop_path, &[0.1], [0.0, 1.0], false, Some(32), 8, true).expect("closed tube");
         let stride = 9usize;
         let closure = closed_tube.normals[0].dot(closed_tube.normals[32 * stride]);
         assert!(closure > 0.99, "closed tube frame closes smoothly: {closure}");
