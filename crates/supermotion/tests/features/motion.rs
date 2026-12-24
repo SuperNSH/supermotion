@@ -1,6 +1,8 @@
 use std::path::PathBuf;
 
+use serde_json::{Value, json};
 use supermotion::{StillJob, render_still};
+use supermotion_3d::noise::{FbmOptions, FieldSpec, Seed, curl2d, curl3d, fbm, field, mulberry32, noise2d, noise3d};
 
 fn still(fixture: &str, props: Option<serde_json::Value>) -> Result<(), supermotion::Error> {
     let dir = tempfile::tempdir().expect("a temp dir");
@@ -13,4 +15,114 @@ fn still(fixture: &str, props: Option<serde_json::Value>) -> Result<(), supermot
 #[test]
 fn curl_noise_cell_noise_and_fields_behave() {
     still("noise.tsx", None).expect("renders");
+}
+
+fn seed_json(seed: &Seed) -> Value {
+    match seed {
+        Seed::Number(number) => json!(number),
+        Seed::Text(text) => json!(text),
+    }
+}
+
+fn point(at: usize) -> [f64; 3] {
+    const EDGES: [f64; 10] = [0.0, -1.0, 1.0, 255.0, -256.0, 512.0, 1e9 + 0.5, -1e12 - 0.25, 4_294_967_301.0, 1e-9];
+    if at < EDGES.len() * 3 {
+        return [EDGES[at % 10], EDGES[(at + 3) % 10], EDGES[(at / 10 + at) % 10]];
+    }
+    let mut next = mulberry32(u32::try_from(at).expect("a small index"));
+    let spread = if at.is_multiple_of(5) { 1e5 } else { 40.0 };
+    let mut axis = || (next() - 0.5) * spread;
+    let whole = at.is_multiple_of(7);
+    [axis(), axis(), axis()].map(|value| if whole { value.floor() } else { value })
+}
+
+fn fields() -> Vec<(Value, Vec<FieldSpec>)> {
+    let wind = (json!({ "type": "wind", "x": 3.5, "y": -0.1 }), FieldSpec::Wind { x: 3.5, y: -0.1, z: 0.0 });
+    let gust = (json!({ "type": "wind", "x": 0.2, "y": 0.3, "z": 0.7 }), FieldSpec::Wind { x: 0.2, y: 0.3, z: 0.7 });
+    let swirl = (
+        json!({ "type": "noise", "scale": 0.013, "strength": 61.7, "speed": 0.37, "seed": "smoke" }),
+        FieldSpec::Noise { scale: 0.013, strength: 61.7, speed: 0.37, seed: Seed::from("smoke") },
+    );
+    let still = (
+        json!({ "type": "noise", "scale": 0.4, "strength": -2.0 }),
+        FieldSpec::Noise { scale: 0.4, strength: -2.0, speed: 0.0, seed: Seed::default() },
+    );
+    let vortex = (
+        json!({ "type": "vortex", "x": 3.0, "y": -4.0, "strength": 90.0, "radius": 55.0 }),
+        FieldSpec::Vortex { x: 3.0, y: -4.0, strength: 90.0, radius: 55.0 },
+    );
+    let pull = (
+        json!({ "type": "point", "x": -5.0, "y": 2.0, "z": 1.5, "strength": 33.3, "radius": 61.0 }),
+        FieldSpec::Point { x: -5.0, y: 2.0, z: 1.5, strength: 33.3, radius: 61.0 },
+    );
+    let push = (
+        json!({ "type": "point", "x": 0.0, "y": 0.0, "strength": -12.0, "radius": 30.0 }),
+        FieldSpec::Point { x: 0.0, y: 0.0, z: 0.0, strength: -12.0, radius: 30.0 },
+    );
+    let all = [wind, gust, swirl, still, vortex, pull, push];
+    let mut out: Vec<(Value, Vec<FieldSpec>)> =
+        all.iter().map(|(data, spec)| (json!([data]), vec![spec.clone()])).collect();
+    out.push((
+        Value::Array(all.iter().map(|(data, _)| data.clone()).collect()),
+        all.iter().map(|(_, spec)| spec.clone()).collect(),
+    ));
+    out
+}
+
+#[test]
+fn the_rust_noise_has_the_same_bits_as_the_tsx_noise() {
+    let seeds = [Seed::Number(0), Seed::Number(7), Seed::Number(u32::MAX), Seed::from("a"), Seed::from("s\u{1f30a}e")];
+    let numbers = [0_u32, 7, 123_456, u32::MAX];
+    let mut randoms = Vec::new();
+    for seed in &seeds {
+        let mut next = mulberry32(supermotion_3d::noise::hash_seed(seed));
+        randoms.push(json!([seed_json(seed), [next(), next(), next(), next()]]));
+    }
+    let (mut flat, mut solid, mut layered, mut swirls, mut swirls3) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for at in 0..600 {
+        let [x, y, z] = point(at);
+        let number = numbers[at % numbers.len()];
+        let seed = &seeds[at % seeds.len()];
+        flat.push(json!([x, y, number, noise2d(x, y, number)]));
+        solid.push(json!([x, y, z, number, noise3d(x, y, z, number)]));
+        let options = FbmOptions {
+            octaves: 1 + u32::try_from(at % 6).expect("small"),
+            lacunarity: 2.1,
+            gain: 0.55,
+            seed: number,
+        };
+        layered.push(json!([
+            x,
+            y,
+            { "octaves": options.octaves, "lacunarity": options.lacunarity, "gain": options.gain, "seed": number },
+            fbm(x, y, &options),
+        ]));
+        swirls.push(json!([x, y, z, seed_json(seed), curl2d(x, y, z, seed)]));
+        swirls3.push(json!([x, y, z, seed_json(seed), curl3d(x, y, z, seed)]));
+    }
+    layered.push(json!([0.3, 0.7, {}, fbm(0.3, 0.7, &FbmOptions::default())]));
+    let forces: Vec<Value> = fields()
+        .into_iter()
+        .map(|(data, specs)| {
+            let samples: Vec<Value> = (0..300)
+                .map(|at| {
+                    let [x, y, z] = if at < 2 { [0.0, 0.0, 0.0] } else { point(at).map(|value| value % 97.0) };
+                    let time = at as f64 * 0.041;
+                    json!([x, y, z, time, field(&specs, x, y, z, time)])
+                })
+                .collect();
+            json!([data, samples])
+        })
+        .collect();
+    let props = json!({
+        "randoms": randoms,
+        "noise2d": flat,
+        "noise3d": solid,
+        "fbm": layered,
+        "curl2d": swirls,
+        "curl3d": swirls3,
+        "fields": forces,
+    });
+    still("parity.tsx", Some(props)).expect("the TSX noise equals the Rust noise");
 }
