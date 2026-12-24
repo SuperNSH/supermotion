@@ -49,7 +49,7 @@ Headless verification (`check`, `still`, `strip`, `timeline`, `inspect`, `diff`,
 | `MOTION_W015` | warn | Silent audio clip (peaks `< -80 dBFS` or `volume={0}`). |
 | `MOTION_W016` | warn | Style key NSH does not have, or a value it does not take (`colr`, `width: "40px"`). Names the file, line, value and nearest key. |
 | `MOTION_W017` | warn | Part of an SVG's animation is drawn still, such as an animation that begins on a click, or an animated SVG given to `<Svg draw>`, a `<Canvas>`, a 3D texture or a `<RuntimeShader>`. The message names the part. |
-| `MOTION_W018` | warn | More than 3 flashes in any second (brightness, or saturated red) over more than a quarter of a window one third of the frame wide and high, after WCAG 2.3.1. A screening aid, not a certification. Skipped, with a note, under `--every` above 1. `--renderer cpu` is the reference. |
+| `MOTION_W018` | warn | More than 3 flashes in any second (brightness, or saturated red) over more than a quarter of a window one third of the frame wide and high, after WCAG 2.3.1. A red too dim to show ((R-G-B)x320 of 20 or less in linear light) is not counted. A screening aid, not a certification. Skipped, with a note, under `--every` above 1. `--renderer cpu` is the reference. |
 | `MOTION_W019` | warn | A `<Captions>` page needs more than 20 characters a second (`--max-cps N` changes it). |
 
 ## 2. Seven-Question Director Audit

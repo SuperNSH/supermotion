@@ -471,7 +471,8 @@ installs, so a program that calls `check_with` as a library does not get these t
 
 `flash.rs` screens for `MOTION_W018` on the frames `check` already paints: each cell of a 32x18 grid holds its mean linear
 light (integer sRGB table), a transition is a change of 0.1 relative luminance with the darker side under 0.8, or into or
-out of saturated red with a u'v' distance over 0.2, and eight transitions inside one second in enough cells of an 11x6 window
+out of saturated red with a u'v' distance over 0.2 (a red whose (R-G-B)x320 is 20 or less counts as black, the floor of
+WCAG 2.0's working definition), and eight transitions inside one second in enough cells of an 11x6 window
 warn. WCAG states its area for a 1024x768 screen, so the frame is taken to fill one. `<Captions>` posts its pages
 (`supermotion:captions`) when it mounts and `reading_speed.rs` turns those over the limit into `MOTION_W019`. A page
 carries no composition frame, so that finding has none, and one mounted outside `--frames` is still reported.

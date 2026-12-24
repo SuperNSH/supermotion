@@ -11,6 +11,8 @@ const FULL: u64 = 65_535;
 const CHANGE: u64 = 6_554;
 const DARK: u64 = 52_428;
 const RED_DISTANCE: f64 = 0.2;
+const RED_SCALE: u64 = 320;
+const DIMMEST_RED: u64 = 20 * FULL;
 const MAX_FLASHES: usize = 3;
 const TRIPPING: usize = 2 * (MAX_FLASHES + 1);
 const FLASHING: &str = "MOTION_W018";
@@ -84,8 +86,10 @@ struct Hue {
 
 impl Hue {
     fn of([r, g, b]: [u64; 3]) -> Self {
-        let red = r > 0 && 5 * r >= 4 * (r + g + b);
-        let [r, g, b] = [r, g, b].map(|channel| channel as f64 / FULL as f64);
+        let saturated = r > 0 && 5 * r >= 4 * (r + g + b);
+        // why: WCAG 2.0's working definition scores a red as (R-G-B)x320 and ignores 20 or less; 2.2's ratio alone counts near-black.
+        let red = saturated && RED_SCALE * (r - g - b) > DIMMEST_RED;
+        let [r, g, b] = [r, g, b].map(|channel| if saturated && !red { 0.0 } else { channel as f64 / FULL as f64 });
         let x = 0.4124 * r + 0.3576 * g + 0.1805 * b;
         let y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
         let z = 0.0193 * r + 0.1192 * g + 0.9505 * b;

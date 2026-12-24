@@ -408,3 +408,19 @@ fn sixty_characters_in_one_second_are_too_fast_and_in_four_are_not() {
     let loose = checked(&captioned(1), &["--max-cps", "60"]);
     assert!(findings(&loose, "MOTION_W019").is_empty(), "{loose}");
 }
+
+#[test]
+fn flicker_in_a_red_too_dim_to_see_does_not_warn_and_a_dark_red_that_shows_does() {
+    let against_black = |red: &str| {
+        let color = format!(r##"Math.floor((frame() * 12) / 30) % 2 ? "{red}" : "#000000""##);
+        checked(&animated(2, &filled(&color, WHOLE)), &[])
+    };
+    for red in ["#020000", "#0a0000", "#400000"] {
+        let report = against_black(red);
+        assert!(findings(&report, "MOTION_W018").is_empty(), "{red}: {report}");
+    }
+    let report = against_black("#800000");
+    let found = findings(&report, "MOTION_W018");
+    assert_eq!(found.len(), 1, "{report}");
+    assert!(found[0]["message"].as_str().is_some_and(|text| text.contains("saturated red")), "{report}");
+}
