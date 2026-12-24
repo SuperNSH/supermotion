@@ -38,7 +38,7 @@ cat > "$app/tsconfig.json" <<'JSON'
     "./.nsh/types/nsh/tokens.d.ts",
     "./.nsh/types/nsh/translations.d.ts"
   ],
-  "include": ["../../tsx", "../../crates/supermotion/templates", "../../examples"]
+  "include": ["../../tsx", "../../crates/supermotion/templates", "../../examples", "../../registry"]
 }
 JSON
 
@@ -55,4 +55,4 @@ if [ -n "$errors" ]; then
   echo "$(grep -cE '^[^ ].*:[0-9]+:[0-9]+: ' <<< "$errors") type errors" >&2
   exit 1
 fi
-echo "no type errors in tsx/, the templates and the examples"
+echo "no type errors in tsx/, the templates, the examples and the registry"

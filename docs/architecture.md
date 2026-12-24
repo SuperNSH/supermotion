@@ -493,7 +493,7 @@ is read from its source path, and any other path from the app's directory. The r
 ## Component registry
 
 The official items live in `registry/<name>/`: an `item.json` and the source files it lists. `build.rs` embeds them in the
-binary, and `crates/supermotion/src/registry.rs` validates them in `cargo test`. No command installs them yet.
+binary, and `crates/supermotion/src/registry.rs` validates them in `cargo test`. `supermotion add <name>` copies them into a project; `add --list` prints them.
 
 - Required: `name`, `type` (`registry:component`, `block`, `hook` or `theme`), `description`, `files` and, under `meta`,
   `version`, `license`, `maintainer`, `released` (YYYY-MM-DD), `engine` (x.y.z), `plain` and `technical`. `title`,
@@ -505,6 +505,14 @@ binary, and `crates/supermotion/src/registry.rs` validates them in `cargo test`.
 - A file may import `"supermotion"`, the UI, reactivity and animation names of `"nsh"`, and the files of the item and its
   dependencies. The rest of `"nsh"` reaches storage, the clipboard, host calls and native modules. This check catches
   mistakes and is not a sandbox: an item runs with the project's capabilities.
+
+`add` writes into `components/`, or the `--dir` folder inside the current directory, and records each file's blake3 hash in
+`supermotion.lock.json`. A file that matches neither its recorded hash nor the incoming source is the user's, and only
+`--force` replaces it. Every item is checked before the first write.
+
+`crates/supermotion/tests/registry.rs` adds each official item to an empty folder, renders `meta.example` with `check`,
+`still` and `frames`, and compares all 60 frames at 1 and 4 painters and a render of frames 31 to 59. It also fails on an
+export name that `"supermotion"` already has.
 
 The format follows shadcn's [registry item schema](https://ui.shadcn.com/schema/registry-item.json). `registry/divider/item.json`
 was checked against it by hand on 2026-12-24: the schema requires `name` and `type`, and `path` and `type` for each file
@@ -526,8 +534,8 @@ Release binaries build with thin LTO (`lto = "thin"`, `codegen-units = 1`, `stri
 runner's own version does not decide which systems it runs on. Dev builds keep line tables for this workspace's crates and
 no debug info for dependencies.
 
-`just types` (`scripts/typecheck.sh`, and the `types` job in CI) runs `nsh check` over `tsx/`, the templates and the
-examples. It needs the `nsh` version pinned in `Cargo.toml`. nsh-webgpu's native classes have no declarations there, so
+`just types` (`scripts/typecheck.sh`, and the `types` job in CI) runs `nsh check` over `tsx/`, the templates, the
+examples and `registry/`. It needs the `nsh` version pinned in `Cargo.toml`. nsh-webgpu's native classes have no declarations there, so
 calls into them are not checked.
 
 The authoring module lives in `tsx/` and is embedded into the binary (`include_str!`) and extracted
