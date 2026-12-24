@@ -63,6 +63,7 @@ Limits: `Icon` takes `path` or `svg` (no icon library is bundled). `ListReveal` 
 | `caption-one-word` | `import { CaptionOneWord } from "./components/caption-one-word"` | One huge word at a time: `words, theme?, placement? = center`. |
 | `caption-speaker` | `import { CaptionSpeaker } from "./components/caption-speaker"` | Colours and names per speaker: `words` (each with `speaker`, at most 8 speakers), `names?, theme?, placement?`. |
 | `caption-subtitle` | `import { CaptionSubtitle } from "./components/caption-subtitle"` | Calm two-line subtitle on a dark strip: `words, theme?, placement?`. |
+| `lower-third-bar` | `import { LowerThirdBar } from "./components/lower-third-bar"` | Name and role with an accent: `name, role?, variant? = bar|underline|side-rule, theme?, durationInFrames?`. |
 
 ### Sizes: `useUnit()`
 
