@@ -2,6 +2,7 @@ import { context, ShaderEffect, View, type JSX, type ViewStyle } from "nsh";
 
 import { ConfigContext, FrameContext, type FrameInfo, narrowLoop } from "./host";
 import { measureSpring, spring, type SpringConfig } from "./math";
+import { checkShaderValue, checkWgsl, leakWgsl, smearWgsl, type ShaderParam } from "./wgsl";
 
 export type TransitionDirection =
   | "left"
@@ -37,7 +38,9 @@ export type TransitionType =
   | "ripple"
   | "swirl"
   | "burn"
-  | "pixelate";
+  | "pixelate"
+  | "whip"
+  | "light-leak";
 
 export type TransitionStyle = (progress: number, entering: boolean) => ViewStyle;
 
@@ -54,8 +57,16 @@ export type SpringTiming = {
 
 export type TransitionTiming = LinearTiming | SpringTiming;
 
+export type TransitionShader = {
+  readonly name: string;
+  readonly source: string;
+  readonly params?: Readonly<Record<string, ShaderParam>>;
+  readonly author?: string;
+  readonly licence?: string;
+};
+
 export type Transition = {
-  type: TransitionType | TransitionStyle;
+  type: TransitionType | TransitionStyle | TransitionShader;
   direction?: TransitionDirection;
   timing?: TransitionTiming;
   durationInFrames?: number;
@@ -110,6 +121,8 @@ const TYPES: readonly string[] = [
   "swirl",
   "burn",
   "pixelate",
+  "whip",
+  "light-leak",
 ];
 
 const FEATHERED: readonly string[] = ["wipe", "clock-wipe", "blinds", "barn-door"];
@@ -127,6 +140,7 @@ const DIRECTIONLESS: readonly string[] = [
   "swirl",
   "burn",
   "pixelate",
+  "light-leak",
 ];
 
 const COLOR =
@@ -237,9 +251,43 @@ fn shade(uv: vec2f) -> vec4f {
   }
   return select(sample_backdrop(uv), glitched(uv, shift, split), switched);
 }`,
+  whip: `struct Uniforms {
+  direction: vec2f,
+}
+${smearWgsl("smear")}
+fn shade(uv: vec2f) -> vec4f {
+  let reach = sin(3.14159265 * nsh.progress) * 0.12 * max(nsh.size.x, nsh.size.y);
+  if (reach <= 0.001) {
+    return sample_content(uv);
+  }
+  return smear(uv, uniforms.direction * reach / nsh.size);
+}`,
+  "light-leak": `struct Uniforms {
+  leaving: f32,
+  color: vec4f,
+}
+${leakWgsl("leak")}
+fn shade(uv: vec2f) -> vec4f {
+  let t = smoothstep(0.35, 0.65, nsh.progress);
+  if (uniforms.leaving > 0.5) {
+    return select(sample_content(uv), vec4f(0.0), t >= 1.0);
+  }
+  let base = mix(sample_backdrop(uv), sample_content(uv), t);
+  let strength = sin(3.14159265 * nsh.progress);
+  if (strength <= 0.001) {
+    return base;
+  }
+  let origin = vec2f(0.2 + 0.6 * nsh.progress, 0.3);
+  return vec4f(leak(base.rgb, uv, origin, uniforms.color.rgb, 1.6 * strength, 1.5), base.a);
+}`,
 } as const;
 
 type ShaderType = keyof typeof SHADER_SOURCES;
+
+type Program = {
+  source: string;
+  uniforms: (phase: Phase | undefined, leaving: boolean) => Readonly<Record<string, ShaderParam>>;
+};
 
 const ProgressContext = context<{ progress: () => number }>({ progress: () => 1 });
 
@@ -290,6 +338,38 @@ function isShaderType(value: unknown): value is ShaderType {
   return typeof value === "string" && Object.prototype.hasOwnProperty.call(SHADER_SOURCES, value);
 }
 
+function isCustom(value: unknown): value is TransitionShader {
+  return typeof value === "object" && value !== null;
+}
+
+function checkCustom(label: string, shader: TransitionShader): void {
+  if (typeof shader.name !== "string" || shader.name === "" || typeof shader.source !== "string") {
+    throw new Error(`${label}: a shader transition needs a name and a WGSL source`);
+  }
+  for (const [name, value] of Object.entries(shader.params ?? {})) {
+    checkShaderValue(`${label}: param "${name}"`, value);
+  }
+}
+
+function programOf(transition: Transition | undefined, leaving: boolean): Program | undefined {
+  const type = transition?.type;
+  if (type === "whip") return { source: SHADER_SOURCES.whip, uniforms: () => ({ direction: unitOf(transition as Transition) }) };
+  if (type === "light-leak") {
+    const color = transition?.color ?? "#ff9a3c";
+    return { source: SHADER_SOURCES[type], uniforms: (_phase, isLeaving) => ({ leaving: isLeaving ? 1 : 0, color }) };
+  }
+  if (isShaderType(type)) return { source: SHADER_SOURCES[type], uniforms: shaderUniforms };
+  if (leaving || !isCustom(type)) return undefined;
+  const source = type.source.replace(/\bsample_from\b/g, "sample_backdrop").replace(/\bsample_to\b/g, "sample_content");
+  return { source, uniforms: () => type.params ?? {} };
+}
+
+function unitOf(transition: Transition): Vector {
+  const [fx, fy] = vectorOf(transition);
+  const length = Math.hypot(fx, fy);
+  return [fx / length, fy / length];
+}
+
 function clamp01(value: number): number {
   return Math.min(1, Math.max(0, value));
 }
@@ -301,8 +381,13 @@ function vectorOf(transition: Transition): Vector {
 
 function resolve(transition: Transition, index: number, rate: () => number): Resolved {
   const label = `transitionSeries: item ${index}'s transition`;
-  if (typeof transition.type !== "function" && !TYPES.includes(transition.type)) {
-    throw new Error(`${label} has the unknown type "${transition.type}"`);
+  const custom = isCustom(transition.type) ? transition.type : undefined;
+  if (custom !== undefined) checkCustom(label, custom);
+  else if (typeof transition.type !== "function" && !TYPES.includes(transition.type as string)) {
+    throw new Error(`${label} has the unknown type "${String(transition.type)}"`);
+  }
+  if (custom !== undefined && transition.direction !== undefined) {
+    throw new Error(`${label}: "${custom.name}" takes no direction`);
   }
   if (transition.direction !== undefined && !isDirection(transition.direction)) {
     throw new Error(`${label} has the unknown direction "${transition.direction}"`);
@@ -318,7 +403,9 @@ function resolve(transition: Transition, index: number, rate: () => number): Res
     }
   }
   if (transition.color !== undefined) {
-    if (transition.type !== "dip-to-color") throw new Error(`${label}: only "dip-to-color" takes a color`);
+    if (transition.type !== "dip-to-color" && transition.type !== "light-leak") {
+      throw new Error(`${label}: only "dip-to-color" takes a color (and "light-leak")`);
+    }
     if (!COLOR.test(transition.color)) throw new Error(`${label} has the unsupported color "${transition.color}"`);
   }
   if (transition.seed !== undefined) {
@@ -329,7 +416,8 @@ function resolve(transition: Transition, index: number, rate: () => number): Res
   }
   if (transition.feather !== undefined) {
     if (named === undefined || !FEATHERED.includes(named)) {
-      throw new Error(`${label}: "${String(transition.type)}" takes no feather; only ${FEATHERED.join(", ")} do`);
+      const shown = custom?.name ?? String(transition.type);
+      throw new Error(`${label}: "${shown}" takes no feather; only ${FEATHERED.join(", ")} do`);
     }
     if (typeof transition.feather !== "number" || !(transition.feather >= 0 && transition.feather <= 1)) {
       throw new Error(`${label}: feather must be a number from 0 to 1, not ${transition.feather}`);
@@ -432,12 +520,12 @@ export function transitionSeries(items: TransitionItem[]): JSX.Element[] {
     const Item = item.component;
     const slot = placed[index];
     return (
-      <Window start={slot.start} length={slot.length} enter={slot.enter} leave={slot.leave} item={Item} />
+      <Window index={index} start={slot.start} length={slot.length} enter={slot.enter} leave={slot.leave} item={Item} />
     );
   });
 }
 
-type WindowProps = Placed & { item: () => JSX.Element };
+type WindowProps = Placed & { index: number; item: () => JSX.Element };
 
 function Window(props: WindowProps) {
   const parent = FrameContext();
@@ -457,19 +545,27 @@ function Window(props: WindowProps) {
   };
   const shown = () => parent.frame() >= start && parent.toAbsolute(parent.frame()) < info.end;
   const progress = { progress: () => phaseAt(props, local())?.progress ?? 1 };
-  const enterShader = shaderOf(props.enter);
-  const leaveShader = shaderOf(props.leave);
-  const running = () => shaderPhase(props, local());
+  const enterShader = programOf(props.enter?.transition, false);
+  const leaveShader = programOf(props.leave?.transition, true);
+  const running = (): "idle" | "enter" | "leave" => {
+    const phase = phaseAt(props, local());
+    if (phase === undefined || (phase.entering ? enterShader : leaveShader) === undefined) return "idle";
+    return phase.entering ? "enter" : "leave";
+  };
+  if (props.enter !== undefined && isCustom(props.enter.transition.type) && enterShader !== undefined) {
+    const params = enterShader.uniforms(undefined, false);
+    checkWgsl(`transitionSeries: item ${props.index}'s transition`, enterShader.source, params);
+  }
   const Item = props.item;
   const leaveDip = props.leave?.transition.type === "dip-to-color" ? props.leave.transition : undefined;
   const overlay = props.enter?.transition.overlay;
   const width = config.width;
   const height = config.height;
-  const shaded = (type: ShaderType, leaving: boolean) => (
+  const shaded = (program: Program, leaving: boolean) => (
     <ShaderEffect
-      source={SHADER_SOURCES[type]}
+      source={program.source}
       progress={clamp01(phaseAt(props, local())?.progress ?? 1)}
-      uniforms={shaderUniforms(phaseAt(props, local()), leaving)}
+      uniforms={program.uniforms(phaseAt(props, local()), leaving)}
       style={boxOf(width, height)}
     >
       <Copy item={Item} />
@@ -506,17 +602,6 @@ function Window(props: WindowProps) {
       </ProgressContext.Provider>
     </FrameContext.Provider>
   );
-}
-
-function shaderOf(resolved: Resolved | undefined): ShaderType | undefined {
-  const type = resolved?.transition.type;
-  return isShaderType(type) ? type : undefined;
-}
-
-function shaderPhase(placed: Placed, local: number): "idle" | "enter" | "leave" {
-  const phase = phaseAt(placed, local);
-  if (phase === undefined || !isShaderType(phase.transition.type)) return "idle";
-  return phase.entering ? "enter" : "leave";
 }
 
 function shaderUniforms(phase: Phase | undefined, leaving: boolean): { leaving: number; seed: number; frame: number } {
@@ -603,6 +688,7 @@ function outerStyle(phase: Phase | undefined, width: number, height: number): Vi
         ? { ...fill, opacity: progress, transform: `scale(${0.5 + 0.5 * progress})` }
         : { ...fill, opacity: 1 - progress, transform: `scale(${1 + 0.5 * progress})` };
     case "slide":
+    case "whip":
       return { ...fill, translate: slideOffset(vector, progress, entering, width, height) };
     case "push":
       return entering

@@ -214,8 +214,8 @@ const parts = series(items);
 Types are exported for every prop and option: `CompositionProps`, `StillProps`, `SequenceProps`, `LoopProps`,
 `FreezeProps`, `AudioProps`, `VideoProps`, `ImgProps`, `AbsoluteFillProps`, `SeriesItem`, `VideoConfig`, `FrameInfo`,
 `InterpolateOptions`, `Extrapolate`, `SpringConfig`, `SpringOptions`, `MeasureSpringOptions`, and
-`AnimatedNode` (the type of `useAnimatedFrame()`), `Transition`, `TransitionItem`, `TransitionDirection` and
-`TransitionStyle` (the transition types). `PlayerProps`, `PlayerController` and `AudioStatus` are exported from `supermotion/player`.
+`AnimatedNode` (the type of `useAnimatedFrame()`), `Transition`, `TransitionItem`, `TransitionDirection`,
+`TransitionShader` and `TransitionStyle` (the transition types). `PlayerProps`, `PlayerController` and `AudioStatus` are exported from `supermotion/player`.
 
 ## Backgrounds and alpha
 
@@ -270,10 +270,13 @@ Its `transition` overlaps the two items by the transition's length: `durationInF
 |---|---|---|
 | `"fade"` | opacity rises | opacity falls |
 | `"slide"` | moves in from `direction` | moves out the other way |
+| `"whip"` | moves in from `direction`, smeared along it | moves out the other way, smeared |
+| `"light-leak"` | cross-fades in under a warm flare (`color`) that peaks half way; no `direction` | stays beneath |
 | `"wipe"` | revealed from `direction` by a clip box that grows, or a soft edge with `feather` | stays in place |
 | `"zoom"` | scales from 0.5 up to 1 while fading in | scales from 1 up to 1.5 while fading out |
 | `"push"`, `"slide-fade"`, `"blur"`, `"blur-slide"`, `"iris"`, `"circle-reveal"`, `"clock-wipe"`, `"blinds"`, `"barn-door"`, `"diagonal-wipe"`, `"flip"`, `"cube"`, `"none"`, `"dip-to-color"`, `"glitch"`, `"dissolve"`, `"ripple"`, `"swirl"`, `"burn"`, `"pixelate"` | see the reference | see the reference |
 | a function `(progress, entering) => ViewStyle` | its style | its style |
+| a `TransitionShader` | drawn by its WGSL, over both scenes | drawn plain beneath it |
 
 `direction` is `"left"` (the default), `"right"`, `"top"`, `"bottom"` or a corner such as `"top-right"`. `easing` maps progress from 0 to 1. A
 transition may not be longer than either neighbour, and the two transitions on one item may not overlap. The first
@@ -286,6 +289,27 @@ const items = [
 ];
 <Sequence>{transitionSeries(items)}</Sequence>; // the composition's durationInFrames is transitionSeriesDuration(items)
 ```
+
+### Your own shader transition
+
+`type` also takes a `TransitionShader`: `{ name, source, params?, author?, licence? }`. The source is a
+`fn shade(uv)` program where `sample_from(uv)` is the outgoing scene, `sample_to(uv)` the incoming one and `nsh.progress`
+runs 0 to 1. `params` fills the `struct Uniforms` the source declares: every member needs a value of its type, and a
+missing, misspelled or wrongly typed one fails the render.
+
+```tsx
+const wipe: TransitionShader = {
+  name: "step-wipe",
+  source: `fn shade(uv: vec2f) -> vec4f { return mix(sample_from(uv), sample_to(uv), step(uv.x, nsh.progress)); }`,
+};
+
+{ durationInFrames: 40, transition: { type: wipe, timing: linearTiming({ durationInFrames: 20 }) }, component: () => <Body /> }
+```
+
+The program runs on the incoming scene, so the outgoing one is read from what is behind it. Inside a parent with
+opacity or a filter it cannot be seen, and the background behind the series is part of it. Where the program returns
+transparent pixels, the outgoing scene shows through. The render fails when the source does not compile or reads
+`nsh.time`; a shader transition takes no `direction`.
 
 ## Captions
 
@@ -455,7 +479,10 @@ pure function of the composition frame (`useCurrentFrame()`, read inside JSX).
   - `blend`: CSS `mixBlendMode`; `opacity`: finite `number | AnimatedNode`.
   - Keep structural modes (`clip` family, `matte` branch, CPU vs WGSL `filters`) fixed at mount while animating parameters. Types exported: `LayerProps`, `LayerClip`, `LayerClipLength`, `LayerMatte`, `LayerMatteMode`, `LayerMatteObject`, `LayerImageFit`, `LayerFilters`, `LayerFilter`, `LayerFilterObject`, `LayerDropShadow`, `LayerOutline`, `LayerOutlineStyle`, `LayerBlendMode`, `LayerPoint`.
 - `<Effects chain={[Fx.blur(4), Fx.tint({ color, amount })]} style?>` runs its children through the chain in order; `[]`
-  draws them unchanged. `Fx` has 42 builders: CSS filters where one exists, WGSL passes otherwise, neighbouring colour
+  draws them unchanged. `Fx.custom({ source, uniforms? })` runs your own WGSL program as one pass: `fn shade(uv)` reads the
+  layer with `sample_content(uv)`, and `uniforms` (numbers, colors or lists, read from the frame to animate) fill the
+  `struct Uniforms` it declares, one value of the right type for each member. A source that does not compile or reads
+  `nsh.time`, and a missing, misspelled or wrongly typed uniform, fail the render. `Fx` has 44 builders: CSS filters where one exists, WGSL passes otherwise, neighbouring colour
   steps fused into one pass. Option values read from the frame animate; the chain's shape is fixed at mount.
 - `<Glass blur? saturate? radius? tint? edge?>`, `<Reveal kind start? durationInFrames? softness? easing?>` (12 kinds,
   `RevealKind`), `<ClipTo circle | rounded | path box? feather?>` (`path` takes the whole SVG path grammar and several outlines).

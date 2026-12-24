@@ -4,6 +4,7 @@ import { ConfigContext, FrameContext, isAudioPass } from "./host";
 import { interpolate } from "./math";
 import { walkPath } from "./path-grammar";
 import { ambientStyle } from "./styles";
+import { blankWgslComments, checkShaderValue, checkWgsl, leakWgsl, smearWgsl, type ShaderParam } from "./wgsl";
 
 type UniformInput = number | string | AnimatedNode | readonly (number | string | readonly number[])[];
 
@@ -18,9 +19,16 @@ type ShaderStep = {
   readonly alone?: true;
 };
 
+type ProgramStep = {
+  readonly kind: "program";
+  readonly source: string;
+  readonly uniforms: Readonly<Record<string, ShaderParam | AnimatedNode>>;
+};
+
 export type EffectStep =
   | { readonly kind: "css"; readonly filter: string; readonly splitSteps?: readonly ShaderStep[] }
-  | ShaderStep;
+  | ShaderStep
+  | ProgramStep;
 
 export type Effect = { readonly steps: readonly EffectStep[] };
 
@@ -473,13 +481,74 @@ fn F.run(c: vec4f, uv: vec2f) -> vec4f {
 }
 `;
 
+function withSplitFields(source: string): string {
+  const fields = "fx_split: f32, fx_split_side: f32,";
+  const code = blankWgslComments(source);
+  const edits: { from: number; to: number; text: string }[] = [];
+  const entry = /\bfn\s+shade\b/.exec(code);
+  if (entry) {
+    const end = entry.index + entry[0].length;
+    edits.push({ from: end - "shade".length, to: end, text: "fx_custom" });
+  }
+  const struct = /\bstruct\s+Uniforms\s*\{/.exec(code);
+  if (struct) {
+    const end = struct.index + struct[0].length;
+    edits.push({ from: end, to: end, text: ` ${fields}` });
+  }
+  const renamed = edits
+    .sort((a, b) => b.from - a.from)
+    .reduce((text, edit) => text.slice(0, edit.from) + edit.text + text.slice(edit.to), source);
+  return struct ? renamed : `${renamed}\nstruct Uniforms { ${fields} }`;
+}
+
+function programPass(step: ProgramStep, index: number, hasSplit: boolean): ShaderPass {
+  let source = step.source;
+  if (hasSplit) {
+    source = withSplitFields(source);
+    source += `
+fn shade(uv: vec2f) -> vec4f {
+  let fx_active = select(uv.x >= uniforms.fx_split, uv.x < uniforms.fx_split, uniforms.fx_split_side < 0.5);
+  if (!fx_active) { return sample_content(uv); }
+  return fx_custom(uv);
+}`;
+  }
+  return { kind: "shader", source, slots: [{ index, functions: step.source }], usesTime: false, usesRate: false };
+}
+
 export const Fx = {
+  custom({ source, uniforms = {} }: { source: string; uniforms?: ProgramStep["uniforms"] }): Effect {
+    if (typeof source !== "string" || source.trim() === "") {
+      throw new Error("Fx.custom: source must be a WGSL program with fn shade(uv: vec2f) -> vec4f");
+    }
+    for (const [name, value] of Object.entries(uniforms)) {
+      const animated = typeof value === "object" && value !== null && !Array.isArray(value);
+      if (!animated) checkShaderValue(`Fx.custom: uniform "${name}"`, value);
+    }
+    return { steps: [{ kind: "program", source, uniforms }] };
+  },
   blur(radius: number = 4): Effect {
     const r = number("Fx.blur", "radius", radius, 0, 500);
     return css(`blur(${r}px)`, [
       { kind: "head", functions: BLUR_H_WGSL, fields: [field("radius", "f32", r)] },
       { kind: "head", functions: BLUR_V_WGSL, fields: [field("radius", "f32", r)] },
     ]);
+  },
+  directionalBlur(radius: number = 24, { angle = 0 }: { angle?: number } = {}): Effect {
+    const r = number("Fx.directionalBlur", "radius", radius, 0, 500);
+    const degrees = number("Fx.directionalBlur", "angle", angle, -36000, 36000);
+    return wgsl(
+      "head",
+      `${smearWgsl("F.smear")}
+fn F.run(uv: vec2f) -> vec4f {
+  if (U.radius <= 0.001) {
+    return sample_content(uv);
+  }
+  let a = U.angle * 0.017453292519943295;
+  return F.smear(uv, vec2f(cos(a), sin(a)) * U.radius / nsh.size);
+}
+`,
+      [field("radius", "f32", r), field("angle", "f32", degrees)],
+    );
   },
   brightness(factor: number = 1.2): Effect {
     const v = number("Fx.brightness", "factor", factor, 0, 10);
@@ -651,14 +720,11 @@ fn F.run(c: vec4f, uv: vec2f) -> vec4f {
   lightLeak({ color = "#ff9a3c", intensity = 0.7, speed = 0.05, x = 0, y = 0.2, spread = 3 }: { color?: string; intensity?: number; speed?: number; x?: number; y?: number; spread?: number } = {}): Effect {
     return wgsl(
       "color",
-      `
+      `${leakWgsl("F.leak")}
 fn F.run(c: vec4f, uv: vec2f) -> vec4f {
-  let aspect = nsh.size.x / nsh.size.y;
   let phase = 6.2831853 * U.speed * U.frame / U.fps;
   let origin = U.origin + vec2f(0.18 * sin(phase), 0.1 * cos(phase * 0.7));
-  let p = (uv - origin) * vec2f(aspect, 1.0);
-  let leak = clamp(U.color.rgb * exp(-dot(p, p) * U.spread) * U.intensity, vec3f(0.0), vec3f(1.0));
-  return vec4f(vec3f(1.0) - (vec3f(1.0) - c.rgb) * (vec3f(1.0) - leak), c.a);
+  return vec4f(F.leak(c.rgb, uv, origin, U.color.rgb, U.intensity, U.spread), c.a);
 }
 `,
       [
@@ -1238,9 +1304,9 @@ function planPasses(steps: readonly EffectStep[], hasSplit = false): number[][] 
   const overhead: FieldType[] = hasSplit ? ["f32", "f32", "f32", "f32"] : ["f32", "f32"];
   steps.forEach((step, index) => {
     const css = step.kind === "css";
-    const stepTypes: FieldType[] = step.kind === "css" ? [] : step.fields.map((item) => item.wgsl);
+    const stepTypes: FieldType[] = step.kind === "css" || step.kind === "program" ? [] : step.fields.map((item) => item.wgsl);
     const fits = uniformBytes([...types, ...stepTypes, ...overhead]) <= UNIFORM_LIMIT;
-    if (group.length > 0 && (css !== groupIsCss || step.kind === "head" || !fits || groupAlone)) {
+    if (group.length > 0 && (css !== groupIsCss || step.kind === "head" || step.kind === "program" || !fits || groupAlone)) {
       plan.push(group);
       group = [];
       types = [];
@@ -1252,19 +1318,23 @@ function planPasses(steps: readonly EffectStep[], hasSplit = false): number[][] 
     group.push(index);
     types.push(...stepTypes);
     groupIsCss = css;
-    groupAlone = step.kind !== "css" && step.alone === true;
+    groupAlone = step.kind === "program" || (step.kind !== "css" && step.alone === true);
   });
   if (group.length > 0) plan.push(group);
   return plan;
 }
 
 function shaderPass(steps: readonly EffectStep[], indices: readonly number[], hasSplit = false): ShaderPass {
+  const only = steps[indices[0]];
+  if (only.kind === "program") return programPass(only, indices[0], hasSplit);
   const declarations: string[] = [];
   const slots: Slot[] = [];
   let body = "";
   for (const index of indices) {
     const step = steps[index];
-    if (step.kind === "css") throw new Error(`<Effects>: a css filter cannot share a shader pass`);
+    if (step.kind === "css" || step.kind === "program") {
+      throw new Error(`<Effects>: a css filter or a custom program cannot share a shader pass`);
+    }
     const names = new Set(step.fields.map((item) => item.name));
     body += step.functions
       .replace(/\bF\.(\w+)/g, (_match, name: string) => `fx${index}_${name}`)
@@ -1368,10 +1438,11 @@ function uniformsOf(
   const uniforms: Uniforms = {};
   for (const slot of pass.slots) {
     const step = steps[slot.index];
-    if (step.kind === "css" || step.functions !== slot.functions) {
+    if (step.kind === "css" || (step.kind === "program" ? step.source : step.functions) !== slot.functions) {
       throw new Error(`<Effects>: chain step ${slot.index} changed between frames; keep the same effects in the same order`);
     }
-    for (const item of step.fields) uniforms[`fx${slot.index}_${item.name}`] = item.value;
+    if (step.kind === "program") Object.assign(uniforms, step.uniforms);
+    else for (const item of step.fields) uniforms[`fx${slot.index}_${item.name}`] = item.value;
   }
   if (pass.usesTime && time !== undefined) uniforms.frame = time;
   if (pass.usesRate) uniforms.fps = fps;
@@ -1399,9 +1470,17 @@ export function Effects(props: EffectsProps) {
   const hasSplit = props.split !== undefined;
   if (props.splitSide !== undefined) splitSideValue(props.splitSide);
   if (hasSplit) splitSpecOf(props.split, props.splitSide);
-  const count = stepsOf(props.chain, hasSplit).length;
+  const mounted = stepsOf(props.chain, hasSplit);
+  for (const step of mounted) if (step.kind === "program") checkWgsl("Fx.custom", step.source, step.uniforms);
+  const count = mounted.length;
+  const passes = passesOf(props.chain, time, hasSplit);
+  if (hasSplit) {
+    for (const pass of passes) {
+      if (pass.kind === "shader" && mounted[pass.slots[0].index].kind === "program") checkWgsl("Fx.custom", pass.source);
+    }
+  }
   let content = props.children;
-  for (const pass of passesOf(props.chain, time, hasSplit)) {
+  for (const pass of passes) {
     content =
       pass.kind === "css"
         ? cssLayer(props, pass, count, content)

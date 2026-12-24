@@ -68,6 +68,50 @@ fn frames_at_concurrency(entry: &str, id: &str, first: u32, last: u32, concurren
         .collect()
 }
 
+const CUSTOM: &str = "custom.tsx";
+
+#[test]
+fn a_custom_step_wipe_shows_both_scenes_half_way() {
+    let mid = still_at(CUSTOM, "wipe", 20);
+    assert_colour(&mid, 80, 90, BLUE, "left of the edge is the incoming scene");
+    assert_colour(&mid, 240, 90, RED, "right of the edge is the outgoing scene");
+    assert_colour(&still_at(CUSTOM, "wipe", 10), 160, 90, RED, "the transition starts on the outgoing scene");
+    assert_colour(&still_at(CUSTOM, "wipe", 30), 160, 90, BLUE, "and settles on the incoming scene");
+}
+
+#[test]
+fn a_custom_transition_reads_its_params() {
+    let mid = still_at(CUSTOM, "params", 20);
+    assert_colour(&mid, 160, 10, GREEN, "the colour param");
+    assert_colour(&mid, 40, 90, BLUE, "left of the edge param");
+    assert_colour(&mid, 120, 90, RED, "right of the edge param");
+}
+
+#[test]
+fn a_custom_transition_is_the_same_on_one_and_four_workers_and_alone() {
+    let one = frames_at_concurrency(CUSTOM, "wipe", 8, 32, 1);
+    let four = frames_at_concurrency(CUSTOM, "wipe", 8, 32, 4);
+    assert!(one == four, "1 and 4 workers draw the same frames");
+    let alone = frames_at_concurrency(CUSTOM, "wipe", 20, 20, 1);
+    assert!(alone[0] == one[12], "frame 20 alone equals frame 20 in a run");
+}
+
+#[test]
+fn a_custom_transition_that_cannot_render_fails_by_name() {
+    for (id, needles) in [
+        ("timed", ["item 1's transition", "nsh.time counts from when the frame was first drawn"]),
+        ("broken", ["item 1's transition", "does not compile"]),
+        ("bad-param", ["item 1's transition", "\"turns\" must be"]),
+        ("with-direction", ["\"step-wipe\"", "takes no direction"]),
+        ("wrong-type", ["item 1's transition", "uniform `edge` is a `f32`"]),
+        ("misspelled", ["item 1's transition", "uniform `egde`"]),
+        ("missing", ["item 1's transition", "uniform `edge` has no value"]),
+    ] {
+        let error = still(CUSTOM, id, 20).expect_err(id).to_string();
+        assert!(needles.iter().all(|needle| error.contains(needle)), "{id}: {error}");
+    }
+}
+
 const TYPES: &str = "types.tsx";
 const CAMERA: &str = "camera.tsx";
 
@@ -98,6 +142,8 @@ fn every_transition_starts_on_the_outgoing_scene_and_settles_on_the_incoming_one
         "swirl",
         "burn",
         "pixelate",
+        "whip",
+        "light-leak",
     ];
     for id in types {
         let start = still_at(TYPES, id, 10);
@@ -106,6 +152,54 @@ fn every_transition_starts_on_the_outgoing_scene_and_settles_on_the_incoming_one
         assert_colour(&settled, 160, 90, BLUE, &format!("{id} settles on the incoming scene"));
         assert_colour(&settled, 2, 2, BLUE, &format!("{id} covers the whole frame when settled"));
     }
+}
+
+#[test]
+fn a_whip_and_a_light_leak_start_and_end_exactly_on_the_scenes() {
+    for id in ["whip", "light-leak"] {
+        for (edge, scene) in [(10, 0), (30, 35)] {
+            let pixels = still_at(TYPES, id, edge);
+            let plain = still_at(TYPES, id, scene);
+            let worst = pixels.iter().zip(&plain).map(|(a, b)| a.abs_diff(*b)).max();
+            assert!(worst <= Some(1), "{id} at frame {edge} is the plain scene, off by {worst:?}");
+        }
+    }
+}
+
+const WHIP: &str = "whip.tsx";
+
+fn stripe_contrast(pixels: &[u8], channel: usize, columns: std::ops::Range<u32>) -> u8 {
+    let values: Vec<u8> = columns.map(|x| colour_at(pixels, x, 90)[channel]).collect();
+    values.iter().max().expect("a column") - values.iter().min().expect("a column")
+}
+
+#[test]
+fn a_whip_smears_the_two_scenes_across_the_cut() {
+    let slide = still_at(WHIP, "slide", 20);
+    let whip = still_at(WHIP, "whip", 20);
+    for (channel, columns, scene) in [(2, 60..100, "incoming"), (0, 220..260, "outgoing")] {
+        let sharp = stripe_contrast(&slide, channel, columns.clone());
+        assert!(sharp > 250, "a slide keeps the {scene} stripes sharp: {sharp}");
+        let smeared = stripe_contrast(&whip, channel, columns);
+        assert!(smeared < 100, "a whip smears the {scene} stripes: {smeared}");
+    }
+    let edge = still_at(WHIP, "whip", 10);
+    assert!(stripe_contrast(&edge, 0, 60..100) > 250, "the stripes are sharp before the whip moves");
+}
+
+#[test]
+fn a_whip_and_a_light_leak_are_the_same_on_one_and_four_workers() {
+    for (entry, id) in [(WHIP, "whip"), (TYPES, "light-leak")] {
+        assert!(frames_at_concurrency(entry, id, 12, 28, 1) == frames_at_concurrency(entry, id, 12, 28, 4), "{id}");
+    }
+}
+
+#[test]
+fn a_light_leak_adds_its_colour_over_the_cut() {
+    let [_, green, _] = colour_at(&still_at(TYPES, "light-leak-green", 20), 160, 60);
+    assert!(green > 120, "the leak peaks half way: {green}");
+    let error = still(TYPES, "light-leak-direction", 20).expect_err("a light leak has no direction");
+    assert!(error.to_string().contains("takes no direction"), "{error}");
 }
 
 #[test]
