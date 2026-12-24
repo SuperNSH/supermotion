@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use glam::{Mat3, Mat4, Quat, Vec3, Vec4};
@@ -43,6 +44,7 @@ impl<'a> ClipLayer<'a> {
 pub struct Posing<'a> {
     pub layers: &'a [ClipLayer<'a>],
     pub nodes: &'a [(String, Mat4)],
+    pub morphs: &'a [(String, f32)],
     pub variant: Option<Selector<'a>>,
 }
 
@@ -60,6 +62,7 @@ pub struct ModelInfo {
     pub lights: Vec<Option<String>>,
     pub materials: Vec<String>,
     pub nodes: Vec<String>,
+    pub morphs: Vec<String>,
     pub parts: usize,
     pub vertices: usize,
     pub triangles: usize,
@@ -142,6 +145,7 @@ pub(crate) struct Skeleton {
 }
 
 pub(crate) struct MorphTargets {
+    pub(crate) names: Vec<String>,
     pub(crate) positions: Vec<Vec3>,
     pub(crate) normals: Vec<Vec3>,
     pub(crate) flat: bool,
@@ -332,10 +336,18 @@ impl ModelAsset {
     pub fn pose(&self, posing: &Posing<'_>) -> Result<Vec<ModelPart>> {
         let variant = posing.variant.map(|variant| self.variant(variant)).transpose()?;
         let (world, node_weights) = self.world(posing)?;
+        let overrides = self.morph_overrides(posing.morphs)?;
         let mut parts = Vec::with_capacity(self.parts.len());
-        for part in &self.parts {
+        for (part, overrides) in self.parts.iter().zip(overrides) {
             let matrix = world[part.node];
             let weights = node_weights[part.node].as_deref().unwrap_or(&self.nodes[part.node].rest.weights);
+            let mut weights = Cow::Borrowed(weights);
+            for (target, weight) in overrides {
+                if let Some(held) = weights.to_mut().get_mut(target) {
+                    *held = weight;
+                }
+            }
+            let weights = weights.as_ref();
             let varied = variant.and_then(|variant| part.variants.iter().find(|(names, _)| names.contains(&variant)));
             let Look { mesh, material, names } = varied.map_or(&part.look, |(_, look)| look);
             let morphed = match &part.morph {
@@ -354,6 +366,53 @@ impl ModelAsset {
             parts.push(ModelPart { mesh, material: material.clone(), matrix, names: names.clone() });
         }
         Ok(parts)
+    }
+
+    fn morph_overrides(&self, given: &[(String, f32)]) -> Result<Vec<Vec<(usize, f32)>>> {
+        let mut out = vec![Vec::new(); self.parts.len()];
+        for (key, weight) in given {
+            if !weight.is_finite() {
+                return Err(Error::new(format!("a model morph weight must be finite, not {weight}")));
+            }
+            let named = self.morph_names().any(|(_, _, name)| name == Some(key));
+            let index = key.parse::<usize>().ok();
+            let mut found = false;
+            for (part, target, name) in self.morph_names() {
+                if if named { name == Some(key) } else { index == Some(target) } {
+                    out[part].push((target, *weight));
+                    found = true;
+                }
+            }
+            if !found {
+                let targets = self.morph_labels();
+                let listed = if targets.is_empty() {
+                    "it has none".to_owned()
+                } else {
+                    format!("its targets are {}", targets.join(", "))
+                };
+                return Err(Error::new(format!("the model has no morph target \"{key}\"; {listed}")));
+            }
+        }
+        Ok(out)
+    }
+
+    fn morph_names(&self) -> impl Iterator<Item = (usize, usize, Option<&String>)> {
+        self.parts.iter().enumerate().flat_map(|(part, held)| {
+            let morph = held.morph.as_ref();
+            let count = morph.map_or(0, |morph| morph.positions.len() / held.look.mesh.positions.len().max(1));
+            (0..count).map(move |target| (part, target, morph.and_then(|morph| morph.names.get(target))))
+        })
+    }
+
+    fn morph_labels(&self) -> Vec<String> {
+        let mut labels: Vec<String> = Vec::new();
+        for (_, target, name) in self.morph_names() {
+            let label = name.cloned().unwrap_or_else(|| target.to_string());
+            if !labels.contains(&label) {
+                labels.push(label);
+            }
+        }
+        labels
     }
 
     pub fn posed_lights(&self, posing: &Posing<'_>, matrix: Mat4) -> Result<Vec<Light>> {
@@ -415,6 +474,7 @@ impl ModelAsset {
             lights: self.lights.iter().map(|light| light.name.clone()).collect(),
             materials: unique(&mut parts.iter().map(|part| part.names.material.as_ref())),
             nodes: unique(&mut self.nodes.iter().map(|node| node.name.as_ref())),
+            morphs: self.morph_labels(),
             parts: parts.len(),
             vertices: parts.iter().map(|part| part.mesh.positions.len()).sum(),
             triangles: parts.iter().map(|part| part.mesh.indices.len() / 3).sum(),

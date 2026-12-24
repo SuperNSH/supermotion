@@ -294,6 +294,7 @@ export type ObjectDesc3D = ShadowFlags3D & ModelPose3D & {
   variant?: string | number;
   lights?: boolean | number;
   materialOverrides?: Record<string, Material3D>;
+  morphWeights?: Record<string, number>;
   points?: Vec2[] | Vec3[];
   path?: Vec3[];
   contours?: Vec2[][];
@@ -311,7 +312,9 @@ export type ObjectDesc3D = ShadowFlags3D & ModelPose3D & {
   phiLength?: number;
   innerRadius?: number;
   outerRadius?: number;
-  radius?: number;
+  radius?: number | number[];
+  draw?: Draw3D;
+  caps?: boolean;
   tubularSegments?: number;
   radialSegments?: number;
   closed?: boolean;
@@ -454,6 +457,7 @@ export type MeshProps = Reactive3D<
     lights?: boolean | number;
     materialOverrides?: Record<string, Material3D>;
     colors?: ColorInput3D[];
+    morphWeights?: Record<string, number>;
   }
 >;
 
@@ -465,8 +469,18 @@ export type Ring3DProps = Reactive3D<Solid3D & { innerRadius?: number; outerRadi
 
 export type Polygon3DProps = Reactive3D<Solid3D & { points: Vec2[] }>;
 
+export type Draw3D = number | [number, number];
+
 export type Tube3DProps = Reactive3D<
-  Solid3D & { path: Vec3[]; radius: number; tubularSegments?: number; radialSegments?: number; closed?: boolean }
+  Solid3D & {
+    path: Vec3[];
+    radius: number | number[];
+    draw?: Draw3D;
+    caps?: boolean;
+    tubularSegments?: number;
+    radialSegments?: number;
+    closed?: boolean;
+  }
 >;
 
 export type Extrude3DProps = Reactive3D<
@@ -516,7 +530,9 @@ type SurfaceValues = ShadowFlags3D &
 
 export type Surface3DProps = Reactive3D<SurfaceValues> & { fn: (u: number, v: number) => Vec3 };
 
-export type Line3DProps = Reactive3D<Transform3D & { points: Vec3[]; width?: number; color?: ColorInput3D }>;
+export type Line3DProps = Reactive3D<
+  Transform3D & { points: Vec3[]; width?: number; color?: ColorInput3D; draw?: Draw3D }
+>;
 
 export type LineSegments3DProps = Reactive3D<
   Transform3D & { segments: [Vec3, Vec3][]; width?: number; color?: ColorInput3D }
@@ -591,25 +607,29 @@ export type Edges3DProps = Reactive3D<
 
 export type TextAlign3D = "left" | "center" | "right";
 
-export type Text3DProps = Reactive3D<
-  ShadowFlags3D &
-    Transform3D & {
-      children?: string;
-      size?: number;
-      depth?: number;
-      bevelSize?: number;
-      bevelSegments?: number;
-      lineHeight?: number;
-      font?: string;
-      fontFamily?: string;
-      fontWeight?: number;
-      fontPath?: string;
-      fontSrc?: string;
-      fontData?: string;
-      align?: TextAlign3D;
-      material?: Material3D;
-    }
->;
+export type Letter3D = { index: number; count: number; line: number; char: string };
+
+export type LetterPose3D = { position?: Vec3; rotation?: Vec3; scale?: number | Vec3 };
+
+type TextValues = ShadowFlags3D &
+  Transform3D & {
+    children?: string;
+    size?: number;
+    depth?: number;
+    bevelSize?: number;
+    bevelSegments?: number;
+    lineHeight?: number;
+    font?: string;
+    fontFamily?: string;
+    fontWeight?: number;
+    fontPath?: string;
+    fontSrc?: string;
+    fontData?: string;
+    align?: TextAlign3D;
+    material?: Material3D;
+  };
+
+export type Text3DProps = Reactive3D<TextValues> & { letter?: (letter: Letter3D) => LetterPose3D };
 
 export type ScreenPoint = { x: number; y: number; depth: number };
 
@@ -617,6 +637,9 @@ type Matrix = number[];
 type Emit = (parent: Matrix, lights: string[], objects: string[], objectId: number) => void;
 type Collector = { add: (emit: Emit) => () => void; bump: () => void };
 type TextOutline = { outline: string; count: number };
+type TextGlyphs = { glyphs: { index: number; x: number; y: number; outline: string }[] };
+type Piece = { fields: string; matrix: Matrix };
+type Pose = Required<Omit<LetterPose3D, "scale">> & { scale: Vec3 };
 
 const Scene3DContext = context<Collector | null>(null);
 let nextSceneSlot = 0;
@@ -887,6 +910,11 @@ function modelPose(component: string, pose: ModelPose3D): Record<string, unknown
   out.animationTime = finite(component, "animationTime", animationTime);
   if (animationLoop !== undefined) out.animationLoop = boolean(component, "animationLoop", animationLoop);
   return out;
+}
+
+function morphWeightsJson(component: string, weights: Record<string, number>): Record<string, number> {
+  for (const [target, weight] of Object.entries(weights)) finite(component, `morphWeights.${target}`, weight);
+  return weights;
 }
 
 function modelLights(component: string, lights: boolean | number | undefined): boolean | number {
@@ -1172,6 +1200,7 @@ function normalizeSceneDesc(desc: Scene3DDesc, size?: PictureSize): Record<strin
     if (obj.variant !== undefined) out.variant = modelName(label, "variant", "variant", obj.variant);
     if (obj.lights !== undefined) out.lights = modelLights(label, obj.lights);
     Object.assign(out, modelPose(label, obj));
+    if (obj.morphWeights !== undefined) out.morphWeights = morphWeightsJson(label, obj.morphWeights);
     if (obj.materialOverrides !== undefined) {
       const overrides = materialOverridesJson(label, obj.materialOverrides);
       if (overrides !== null) out.materialOverrides = overrides;
@@ -1219,7 +1248,9 @@ function normalizeSceneDesc(desc: Scene3DDesc, size?: PictureSize): Record<strin
     if (obj.phiLength !== undefined) out.phiLength = positive(label, "phiLength", obj.phiLength);
     if (obj.innerRadius !== undefined) out.innerRadius = finite(label, "innerRadius", obj.innerRadius);
     if (obj.outerRadius !== undefined) out.outerRadius = positive(label, "outerRadius", obj.outerRadius);
-    if (obj.radius !== undefined) out.radius = positive(label, "radius", obj.radius);
+    if (obj.radius !== undefined) out.radius = radiusJson(label, obj.radius);
+    if (obj.draw !== undefined) out.draw = drawJson(label, obj.draw);
+    if (obj.caps !== undefined) out.caps = Boolean(obj.caps);
     if (obj.tubularSegments !== undefined) out.tubularSegments = integer(label, "tubularSegments", obj.tubularSegments);
     if (obj.radialSegments !== undefined) out.radialSegments = integer(label, "radialSegments", obj.radialSegments);
     if (obj.closed !== undefined) out.closed = Boolean(obj.closed);
@@ -2325,7 +2356,13 @@ function objectIdOf(component: string, value: number | undefined): number {
   return value;
 }
 
-function addObject(component: string, values: { objectId?: number }, local: () => Matrix, parts: Part[]): null {
+function addObject(
+  component: string,
+  values: { objectId?: number },
+  local: () => Matrix,
+  parts: Part[],
+  pieces?: () => Piece[] | null | undefined,
+): null {
   const parent = requireParent(component, Scene3DContext());
   if (isAudioPass()) return null;
   const readLocal = reactive(local);
@@ -2340,25 +2377,34 @@ function addObject(component: string, values: { objectId?: number }, local: () =
     }
     return fields.join(",");
   });
+  const readPieces = pieces === undefined ? undefined : reactive(pieces);
   let cachedWorld: Matrix | null = null;
   let cachedLocal: Matrix | null = null;
   let cachedBody = "";
   let cachedId = 0;
+  let cachedPieces: Piece[] | undefined;
   let cachedJson = "";
   const remove = parent.add((world, _lights, objects, inherited) => {
     const body = readBody();
     if (body === null) return;
     const matrix = readLocal();
     const id = readId() || inherited;
-    if (world !== cachedWorld || matrix !== cachedLocal || body !== cachedBody || id !== cachedId) {
+    const list = readPieces?.();
+    if (list === null) return;
+    if (world !== cachedWorld || matrix !== cachedLocal || body !== cachedBody || id !== cachedId || list !== cachedPieces) {
       cachedWorld = world;
       cachedLocal = matrix;
       cachedBody = body;
       cachedId = id;
+      cachedPieces = list;
       const tag = id === 0 ? "" : `,"objectId":${id}`;
-      cachedJson = `{${body},"matrix":${formatMatrix(multiply(world, matrix))}${tag}}`;
+      const placed = multiply(world, matrix);
+      cachedJson =
+        list === undefined
+          ? `{${body},"matrix":${formatMatrix(placed)}${tag}}`
+          : list.map((piece) => `{${piece.fields},${body},"matrix":${formatMatrix(multiply(placed, piece.matrix))}${tag}}`).join(",");
     }
-    objects.push(cachedJson);
+    if (cachedJson !== "") objects.push(cachedJson);
   });
   cleanup(remove);
   return null;
@@ -2403,6 +2449,7 @@ export type ModelInfo3D = {
   readonly lights: readonly (string | null)[];
   readonly materials: readonly string[];
   readonly nodes: readonly string[];
+  readonly morphs: readonly string[];
   readonly parts: number;
   readonly vertices: number;
   readonly triangles: number;
@@ -2416,6 +2463,7 @@ const EMPTY_MODEL: ModelInfo3D = {
   lights: [],
   materials: [],
   nodes: [],
+  morphs: [],
   parts: 0,
   vertices: 0,
   triangles: 0,
@@ -2444,6 +2492,8 @@ export function Mesh(props: MeshProps): null {
   };
   const pose: Part = () => {
     const pose = values.src === undefined ? {} : modelPose(component, values);
+    const weights = values.src === undefined ? undefined : values.morphWeights;
+    if (weights !== undefined) pose.morphWeights = morphWeightsJson(component, weights);
     return JSON.stringify({ nodeOverrides: null, ...pose }).slice(1, -1);
   };
   return addObject(component, values, () => localMatrix(component, values), [shape, pose, ...solidParts(component, values)]);
@@ -2485,16 +2535,37 @@ export function Polygon3D(props: Polygon3DProps): null {
   return addObject(component, values, () => localMatrix(component, values), [shape, ...solidParts(component, values)]);
 }
 
+function radiusJson(component: string, radius: number | number[]): number | number[] {
+  if (!Array.isArray(radius)) return positive(component, "radius", radius);
+  if (!radius.every((r) => Number.isFinite(r) && r >= 0) || !radius.some((r) => r > 0)) {
+    throw new Error(`${component}: radius values must be 0 or above, one above 0`);
+  }
+  return radius;
+}
+
+function drawJson(component: string, draw: Draw3D): Draw3D {
+  const ends = Array.isArray(draw) ? draw : [draw];
+  if (ends.length !== (Array.isArray(draw) ? 2 : 1) || !ends.every((end) => end >= 0 && end <= 1)) {
+    throw new Error(`${component}: draw must be within 0..1`);
+  }
+  return draw;
+}
+
+function drawPart(component: string, draw: Draw3D | undefined): string {
+  return draw === undefined ? "" : `,"draw":${JSON.stringify(drawJson(component, draw))}`;
+}
+
 export function Tube3D(props: Tube3DProps): null {
   const component = "Tube3D";
   const values = current(props);
   const shape: Part = () => {
     const { tubularSegments, radialSegments } = values;
-    const radius = positive(component, "radius", values.radius);
+    const radius = JSON.stringify(radiusJson(component, values.radius));
+    const trim = `${drawPart(component, values.draw)}${values.caps ? `,"caps":true` : ""}`;
     const tubular = tubularSegments === undefined ? null : integer(component, "tubularSegments", tubularSegments);
     const radial = radialSegments === undefined ? null : integer(component, "radialSegments", radialSegments);
     const path = values.path.map((p) => vec3(component, "path", p));
-    return `"kind":"tube","component":"Tube3D","radius":${radius},"tubularSegments":${tubular},"radialSegments":${radial},"closed":${values.closed ?? false},"path":${JSON.stringify(path)}`;
+    return `"kind":"tube","component":"Tube3D","radius":${radius},"tubularSegments":${tubular},"radialSegments":${radial},"closed":${values.closed ?? false},"path":${JSON.stringify(path)}${trim}`;
   };
   return addObject(component, values, () => localMatrix(component, values), [shape, ...solidParts(component, values)]);
 }
@@ -2936,7 +3007,7 @@ export function Line3D(props: Line3DProps): null {
     () => {
       const points = values.points;
       if (!Array.isArray(points) || points.length < 2) throw new Error(`${component}: points needs at least two points`);
-      return `"kind":"line","component":"Line3D","points":${JSON.stringify(points.flatMap((point) => vec3(component, "point", point)))}`;
+      return `"kind":"line","component":"Line3D","points":${JSON.stringify(points.flatMap((point) => vec3(component, "point", point)))}${drawPart(component, values.draw)}`;
     },
     () => strokeJson(component, values),
   ]);
@@ -3121,9 +3192,33 @@ export function Edges3D(props: Edges3DProps): null {
   return addObject(component, values, () => localMatrix(component, values), [lines]);
 }
 
+function letterPoses(component: string, letter: (letter: Letter3D) => LetterPose3D, text: string): (Pose | null)[] {
+  const chars = text.split("\n").flatMap((raw, line) => Array.from(raw.replace(/\r$/, "")).map((char) => ({ line, char })));
+  return chars.map(({ line, char }, index) => {
+    if (char === " ") return null;
+    const pose: unknown = letter({ index, count: chars.length, line, char });
+    if (
+      typeof pose !== "object" ||
+      pose === null ||
+      Array.isArray(pose) ||
+      Object.keys(pose).some((key) => key !== "position" && key !== "rotation" && key !== "scale")
+    ) {
+      throw new Error(`${component}: letter must return { position?, rotation?, scale? }`);
+    }
+    const { position, rotation, scale } = pose as LetterPose3D;
+    const sized = scale3(component, scale);
+    if (sized.includes(0)) return null;
+    return {
+      position: position === undefined ? [0, 0, 0] : vec3(component, "position", position),
+      rotation: rotation === undefined ? [0, 0, 0] : vec3(component, "rotation", rotation),
+      scale: sized,
+    };
+  });
+}
+
 export function Text3D(props: Text3DProps): null {
   const component = "Text3D";
-  const values = current(props);
+  const values = current<TextValues>(props);
   const kitArgs = (): Record<string, unknown> => {
     const received: unknown = values.children ?? "";
     if (typeof received !== "string") {
@@ -3152,9 +3247,19 @@ export function Text3D(props: Text3DProps): null {
     if (fontData !== undefined) args.fontData = fontData;
     return args;
   };
-  const letters: Part = () => {
+  const shape: Part = () => {
     const args = kitArgs();
-    if (isPreview()) return `"kind":"text","component":"Text3D",${JSON.stringify(args).slice(1, -1)}`;
+    const { letter } = props;
+    if (isPreview()) {
+      const letters =
+        letter === undefined
+          ? undefined
+          : letterPoses(component, letter, args.text as string).map((pose) =>
+              pose === null ? null : transform(pose.position, pose.rotation, pose.scale),
+            );
+      return `"kind":"text","component":"Text3D",${JSON.stringify({ ...args, letters }).slice(1, -1)}`;
+    }
+    if (letter !== undefined) return `"component":"Text3D"`;
     const outline = useKit<TextOutline | null>("three-text", args, null)();
     if (outline === null || outline.count === 0) return null;
     return `"kind":"extrude","component":"Text3D","outline":${JSON.stringify(outline.outline)}`;
@@ -3166,12 +3271,27 @@ export function Text3D(props: Text3DProps): null {
     const bevels = bevelSegments === undefined ? null : integer(component, "bevelSegments", bevelSegments);
     return `"depth":${depth},"bevelSize":${bevelSize},"bevelSegments":${bevels}`;
   };
-  return addObject(component, values, () => localMatrix(component, values), [
-    letters,
-    extrusion,
-    () => materialPart(component, values),
-    () => shadowPart(component, values),
-  ]);
+  const glyphs = (): Piece[] | null | undefined => {
+    const { letter } = props;
+    if (letter === undefined || isPreview()) return undefined;
+    const args = kitArgs();
+    const poses = letterPoses(component, letter, args.text as string);
+    const split = useKit<TextGlyphs | null>("three-text", { ...args, split: true }, null)();
+    if (split === null) return null;
+    return split.glyphs.flatMap(({ index, x, y, outline }) => {
+      const pose = poses[index];
+      if (!pose) return [];
+      const middle: Vec3 = [x + pose.position[0], y + pose.position[1], pose.position[2]];
+      return [{ fields: `"kind":"extrude","outline":${JSON.stringify(outline)}`, matrix: transform(middle, pose.rotation, pose.scale) }];
+    });
+  };
+  return addObject(
+    component,
+    values,
+    () => localMatrix(component, values),
+    [shape, extrusion, () => materialPart(component, values), () => shadowPart(component, values)],
+    glyphs,
+  );
 }
 
 export function projectToScreen(
@@ -3291,6 +3411,26 @@ export function svgTexture(
   if (options.wrap !== undefined) out.wrap = options.wrap;
   if (options.filter !== undefined) out.filter = options.filter;
   return out;
+}
+
+export function spriteFrame(
+  src: string,
+  options: { columns: number; rows: number; frame: number },
+): TextureSource3D {
+  const component = "spriteFrame";
+  const columns = positive(component, "columns", options.columns);
+  const rows = positive(component, "rows", options.rows);
+  if (!Number.isInteger(columns) || !Number.isInteger(rows)) {
+    throw new Error(`${component}: columns and rows must be whole numbers`);
+  }
+  const cells = columns * rows;
+  const cell = ((Math.floor(finite(component, "frame", options.frame)) % cells) + cells) % cells;
+  return {
+    src,
+    repeat: [1 / columns, 1 / rows],
+    offset: [(cell % columns) / columns, Math.floor(cell / columns) / rows],
+    wrap: "clamp",
+  };
 }
 
 export function sceneTexture(

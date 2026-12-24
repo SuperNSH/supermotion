@@ -245,6 +245,125 @@ fn a_matcap_paints_the_ball_image_on_both_renderers() {
 }
 
 #[test]
+fn a_text3d_letter_callback_moves_each_glyph_on_its_own() {
+    let stage = Stage::new();
+    let draw = |mode: &str, workers: usize, frames: Option<(u32, u32)>| {
+        stage.render("letters.tsx", "letters", |job| {
+            job.props = Some(serde_json::json!({ "mode": mode }));
+            job.concurrency = Some(workers);
+            job.frames = frames.map(|(start, end)| supermotion::FrameRange { start, end }.into());
+        })
+    };
+    let plain = draw("none", 1, None).expect("renders");
+    assert_eq!(draw("identity", 1, None).expect("renders"), plain, "an identity callback changes nothing");
+
+    let columns_changed = |mode: &str| {
+        let moved = draw(mode, 1, None).expect("renders");
+        let (a, b) = (&plain[0], &moved[0]);
+        (0..320 * 240)
+            .filter(|at| pixel(a, at % 320, at / 320) != pixel(b, at % 320, at / 320))
+            .map(|at| at % 320)
+            .fold(None, |span: Option<(usize, usize)>, x| Some(span.map_or((x, x), |(lo, hi)| (lo.min(x), hi.max(x)))))
+    };
+    for mode in ["lift", "hide"] {
+        let (lo, hi) = columns_changed(mode).expect("the second letter moves");
+        assert!(lo > 100 && hi < 220, "{mode}: only the middle glyph may change, got columns {lo}..{hi}");
+    }
+
+    let turned = draw("turn", 1, None).expect("renders");
+    assert_ne!(turned[0], turned[3], "the callback follows the frame");
+    assert!(draw("turn", 4, None).expect("renders") == turned, "the worker count changes the pixels");
+    assert!(draw("turn", 1, Some((2, 3))).expect("renders") == turned[2..], "a later start changes the pixels");
+
+    let Err(error) = draw("bad", 1, None) else { panic!("an unknown key fails the render") };
+    assert!(error.contains("Text3D: letter must return { position?, rotation?, scale? }"), "{error}");
+    let Err(report) = draw("report", 1, None) else { panic!("the fixture reports") };
+    assert!(report.contains("seen 0/5/0/A 1/5/0/B 2/5/1/C 4/5/1/D"), "{report}");
+}
+
+#[test]
+fn tube_and_line_draw_on_by_length() {
+    let stage = Stage::new();
+    let draw = |mode: &str, workers: usize, frames: Option<(u32, u32)>| {
+        stage.render("draw.tsx", "draw", |job| {
+            job.props = Some(serde_json::json!({ "mode": mode }));
+            job.concurrency = Some(workers);
+            job.frames = frames.map(|(start, end)| supermotion::FrameRange { start, end }.into());
+        })
+    };
+    let columns = |mode: &str, frame: usize| {
+        let image = &draw(mode, 1, None).expect("renders")[frame];
+        let red: Vec<usize> = (0..320).filter(|&x| pixel(image, x, 120)[0] > 128).collect();
+        red.first().zip(red.last()).map(|(&lo, &hi)| (lo, hi))
+    };
+    let near = |found: Option<(usize, usize)>, lo: usize, hi: usize, what: &str| {
+        let (a, b) = found.unwrap_or_else(|| panic!("{what}: nothing drawn"));
+        assert!(a.abs_diff(lo) <= 2 && b.abs_diff(hi) <= 2, "{what}: columns {a}..{b}, not {lo}..{hi}");
+    };
+    near(columns("full", 0), 0, 319, "full tube");
+    near(columns("half", 0), 0, 159, "half tube");
+    near(columns("window", 0), 80, 239, "middle of the tube");
+    near(columns("line-full", 0), 0, 319, "full line");
+    near(columns("line", 0), 0, 159, "half line");
+    assert_eq!(columns("grow", 0), None, "an empty range draws nothing");
+    let grown = draw("grow", 1, None).expect("renders");
+    assert!(draw("grow", 4, None).expect("renders") == grown, "the worker count changes the pixels");
+    assert!(draw("grow", 1, Some((2, 3))).expect("renders") == grown[2..], "a later start changes the pixels");
+    let Err(error) = draw("bad", 1, None) else { panic!("draw above 1 fails the render") };
+    assert!(error.contains("Tube3D: draw must be within 0..1"), "{error}");
+}
+
+#[test]
+fn morph_weights_move_named_and_indexed_targets() {
+    let stage = Stage::new();
+    let source = std::fs::read(stage.entry("morph.gltf")).expect("the morph model");
+    let mut model: serde_json::Value = serde_json::from_slice(&source).expect("JSON");
+    model["meshes"][0]["extras"] = serde_json::json!({ "targetNames": ["Tall", "Wide"] });
+    std::fs::write(stage.entry("named.gltf"), model.to_string()).expect("writes the model");
+    let draw = |mode: &str, workers: usize, frames: Option<(u32, u32)>| {
+        stage.render("morph_weights.tsx", "face", |job| {
+            job.props = Some(serde_json::json!({ "mode": mode }));
+            job.concurrency = Some(workers);
+            job.frames = frames.map(|(start, end)| supermotion::FrameRange { start, end }.into());
+        })
+    };
+    let plain = draw("none", 1, None).expect("renders");
+    let named = draw("name", 1, None).expect("renders");
+    assert!(named[0] != plain[0], "a weight changes the shape");
+    assert!(draw("index", 1, None).expect("renders") == named, "an index and its name are the same target");
+    let clip = draw("clip", 1, None).expect("renders");
+    assert!(draw("clip", 4, None).expect("renders") == clip, "the worker count changes the pixels");
+    assert!(draw("clip", 1, Some((2, 3))).expect("renders") == clip[2..], "a later start changes the pixels");
+    let Err(error) = draw("bad", 1, None) else { panic!("an unknown target fails the render") };
+    assert!(error.contains("Mesh: the model has no morph target \"smil\"; its targets are Tall, Wide"), "{error}");
+    let Err(report) = draw("report", 1, None) else { panic!("the joined names are no target") };
+    assert!(report.contains("no morph target \"Tall Wide\""), "{report}");
+}
+
+#[test]
+fn sprite_frame_shows_one_cell_of_a_sheet() {
+    let stage = Stage::new();
+    let cells = [[255, 0, 0], [0, 255, 0], [0, 0, 255], [255, 255, 255]];
+    let sheet: Vec<u8> =
+        (0..64 * 64).flat_map(|at| cells[usize::from(at % 64 >= 32) + 2 * usize::from(at / 64 >= 32)]).collect();
+    let file = std::fs::File::create(stage.entry("sheet.png")).expect("the sheet");
+    let mut encoder = png::Encoder::new(file, 64, 64);
+    encoder.set_color(png::ColorType::Rgb);
+    encoder.write_header().and_then(|mut writer| writer.write_image_data(&sheet)).expect("writes the sheet");
+    let frames = stage.render("sprite_frame.tsx", "sheet", |_| {}).expect("renders");
+    let colours: Vec<[u8; 3]> = frames.iter().map(|image| pixel(image, 32, 32)).collect();
+    assert_eq!(colours[..4], cells, "cells run along the row, then down");
+    assert_eq!(colours[4..], cells[..2], "the sheet loops");
+    let later = stage
+        .render("sprite_frame.tsx", "sheet", |job| {
+            job.concurrency = Some(4);
+            job.frames = Some(supermotion::FrameRange { start: 3, end: 5 }.into());
+        })
+        .expect("renders");
+    assert!(later == frames[3..], "workers or a later start change the pixels");
+}
+
+#[test]
 fn grid_helper_paints_its_centre_lines_in_color_center() {
     let stage = Stage::new();
     let frames = stage.render("grid.tsx", "grid", |_| {}).expect("renders");

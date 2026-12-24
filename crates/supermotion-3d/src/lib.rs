@@ -56,4 +56,4 @@ pub use sdf::{
     TwistAxis, sdf_to_mesh,
 };
 pub use surface_maps::{SurfaceMap, SurfaceMaps};
-pub use text3d::{FontBook, Text3DOptions, TextAlign, text_contours, text_mesh};
+pub use text3d::{FontBook, Glyph3D, Text3DOptions, TextAlign, text_contours, text_glyphs, text_mesh};

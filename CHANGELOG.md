@@ -4,6 +4,10 @@
 
 - `supermotion`: `sfx("whoosh")` as a sound's `src` makes a sound effect on the spot (whoosh, impact, tick, click, pop, ding, riser, braam), and `supermotion audio sfx` writes one to a WAV file.
 - `supermotion`: `useBeats` also gives `onsets`, `onsetAt` and `onsetPulse` for every hit in a file.
+- `supermotion`: `spriteFrame` shows one cell of a sprite sheet as a 3D texture or sprite.
+- `supermotion`: `<Mesh morphWeights={...}>` sets a model's morph targets (smile, blink) by name or index, and `useModelInfo` lists them in `morphs`.
+- `supermotion`: `<Tube3D>` takes `draw`, a list of radii and `caps`, and `<Line3D>` takes `draw`, so tubes and lines can draw themselves and taper.
+- `supermotion`: `<Text3D letter={...}>` moves, turns and scales each letter of a 3D text on its own.
 - `nsh-render`: the GPU renderer draws text in perspective as the CPU renderer does, so **pixels change** in tilted text on the GPU. On Linux it could differ from one render to the next.
 - `supermotion`: every push to `master` publishes its builds for the six desktop targets as the `latest` prerelease. `install.sh` and `install.ps1` take it with `SUPERMOTION_VERSION=latest`, and on their own while no versioned release exists.
 - `supermotion`: moved to NSH 0.11.0. `preview` needs `nsh` 0.11.0 or newer, and says so when it finds an older one.

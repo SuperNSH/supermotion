@@ -180,6 +180,7 @@ fn model_lights(value: &Value, assets: &mut dyn Assets, out: &mut Vec<Light>) ->
 struct ModelRequest<'a> {
     layers: Vec<ClipLayer<'a>>,
     nodes: Vec<(String, Mat4)>,
+    morphs: Vec<(String, f32)>,
     variant: Option<Selector<'a>>,
 }
 
@@ -204,22 +205,23 @@ impl<'a> ModelRequest<'a> {
         Ok(Self {
             layers,
             nodes: parse_node_overrides(fields.get("nodeOverrides"))?,
+            morphs: parse_morph_weights(fields.get("morphWeights"))?,
             variant: selector(fields.get("variant"), "model variant", "variant")?,
         })
     }
 
     fn posing(&self) -> Posing<'_> {
-        Posing { layers: &self.layers, nodes: &self.nodes, variant: self.variant }
+        Posing { layers: &self.layers, nodes: &self.nodes, morphs: &self.morphs, variant: self.variant }
     }
 
     fn parts(&self, src: &str, assets: &mut dyn Assets) -> Result<Arc<Vec<ModelPart>>> {
-        if self.layers.is_empty() && self.nodes.is_empty() && self.variant.is_none() {
+        if self.layers.is_empty() && self.nodes.is_empty() && self.morphs.is_empty() && self.variant.is_none() {
             return assets.model(src);
         }
         if let Some(asset) = assets.model_asset(src)? {
             return asset.pose(&self.posing()).map(Arc::new);
         }
-        if !self.layers.is_empty() || self.variant.is_some() {
+        if !self.layers.is_empty() || !self.morphs.is_empty() || self.variant.is_some() {
             return Err(without_hierarchy(src));
         }
         let mut parts = (*assets.model(src)?).clone();
@@ -432,7 +434,12 @@ fn shapes(
         }
         "tube" => {
             let path = points3_any(fields.get("path"), "tube path").map_err(fail)?;
-            let radius = positive(fields.get("radius"), "tube radius").map_err(fail)?;
+            let radii = match fields.get("radius") {
+                value @ Some(Value::Array(_)) => numbers(value, "tube radius").map_err(fail)?,
+                value => vec![positive(value, "tube radius").map_err(fail)?],
+            };
+            let draw = draw_range(fields.get("draw")).map_err(fail)?;
+            let caps = flag(fields.get("caps"), "tube caps", false).map_err(fail)?;
             let tubular = match fields.get("tubularSegments").filter(|v| !v.is_null()) {
                 Some(v) => Some(u32_range(Some(v), "tube tubularSegments", 1, 2048).map_err(fail)?),
                 None => None,
@@ -449,13 +456,21 @@ fn shapes(
                     hasher.update(&f.to_bits().to_le_bytes());
                 }
             }
-            hasher.update(&radius.to_bits().to_le_bytes());
+            hasher.update(&(radii.len() as u64).to_le_bytes());
+            for f in radii.iter().chain(&draw) {
+                hasher.update(&f.to_bits().to_le_bytes());
+            }
+            hasher.update(&[u8::from(caps)]);
             hasher.update(&tubular.unwrap_or(0).to_le_bytes());
             hasher.update(&radial.to_le_bytes());
             hasher.update(&[u8::from(closed)]);
             let key = MeshKey::hashed("tube", *hasher.finalize().as_bytes());
-            let mesh =
-                assets.mesh(key, &mut || geometry::tube(&path, radius, tubular, radial, closed)).map_err(fail)?;
+            let mesh = assets
+                .mesh(key, &mut || geometry::tube(&path, &radii, draw, caps, tubular, radial, closed))
+                .map_err(fail)?;
+            if mesh.indices.is_empty() {
+                return Ok(());
+            }
             let mat = material(fields.get("material"), assets).map_err(fail)?;
             push_mesh_object(mesh, matrix, mat, fields, out).map_err(fail)
         }
@@ -561,7 +576,11 @@ fn shapes(
             }
             let width = positive(fields.get("width"), "line width").map_err(fail)?;
             let color = color4(fields.get("color"), "line color").map_err(fail)?;
-            out.push(Object::Line { points, width, color, matrix });
+            let draw = draw_range(fields.get("draw")).map_err(fail)?;
+            let points = geometry::cut_polyline(&points, draw).map_err(fail)?;
+            if !points.is_empty() {
+                out.push(Object::Line { points, width, color, matrix });
+            }
             Ok(())
         }
         "lineSegments" => {
@@ -763,10 +782,6 @@ fn shapes(
         "text" => {
             let content = text(fields.get("text"), "text").map_err(fail)?;
             let options = text_options(fields, assets).map_err(fail)?;
-            let contours = text3d::text_contours(content, &options.0, &options.1).map_err(fail)?;
-            if contours.is_empty() {
-                return Ok(());
-            }
             let bevel_size = match fields.get("bevelSize").filter(|v| !v.is_null()) {
                 Some(v) => positive_or_zero(Some(v), "text bevelSize").map_err(fail)?,
                 None => 0.0,
@@ -781,9 +796,36 @@ fn shapes(
                     }
                 }
             };
-            let mesh = extruded(&contours, options.0.depth, bevel_size, bevel_segments, assets).map_err(fail)?;
+            let pieces: Vec<(Mat4, Vec<Vec<Vec2>>)> = match fields.get("letters").filter(|v| !v.is_null()) {
+                None => {
+                    let contours = text3d::text_contours(content, &options.0, &options.1).map_err(fail)?;
+                    if contours.is_empty() { Vec::new() } else { vec![(matrix, contours)] }
+                }
+                Some(value) => {
+                    let letters = value.as_array().ok_or_else(|| fail(Error::new("text letters must be an array")))?;
+                    let mut pieces = Vec::new();
+                    for glyph in text3d::text_glyphs(content, &options.0, &options.1).map_err(fail)? {
+                        let pose = letters.get(glyph.index).filter(|pose| !pose.is_null());
+                        let (Some((middle, contours)), Some(pose)) = (glyph.centred(), pose) else {
+                            continue;
+                        };
+                        let placed = matrix
+                            * Mat4::from_translation(middle.extend(0.0))
+                            * self::matrix(Some(pose)).map_err(fail)?;
+                        check_transform(&placed).map_err(fail)?;
+                        pieces.push((placed, contours));
+                    }
+                    pieces
+                }
+            };
+            if pieces.is_empty() {
+                return Ok(());
+            }
             let material = material(fields.get("material"), assets).map_err(fail)?;
-            out.push(Object::Mesh { mesh, matrix, material });
+            for (matrix, contours) in pieces {
+                let mesh = extruded(&contours, options.0.depth, bevel_size, bevel_segments, assets).map_err(fail)?;
+                out.push(Object::Mesh { mesh, matrix, material: material.clone() });
+            }
             Ok(())
         }
         other => Err(fail(Error::new(format!("unknown object kind \"{other}\" at object {index}")))),
@@ -1547,6 +1589,15 @@ fn points2(value: Option<&Value>, what: &str) -> Result<Vec<Vec2>> {
     }
 }
 
+fn draw_range(value: Option<&Value>) -> Result<[f32; 2]> {
+    let range = match value {
+        None | Some(Value::Null) => return Ok([0.0, 1.0]),
+        value @ Some(Value::Array(_)) => numbers(value, "draw")?,
+        value => vec![0.0, number(value, "draw")?],
+    };
+    <[f32; 2]>::try_from(range).map_err(|_| Error::new("draw must be within 0..1"))
+}
+
 fn points3_any(value: Option<&Value>, what: &str) -> Result<Vec<Vec3>> {
     let arr = value.and_then(Value::as_array).ok_or_else(|| Error::new(format!("{what} must be an array")))?;
     if arr.is_empty() {
@@ -2012,6 +2063,16 @@ fn apply_material_overrides(
         }
     }
     Ok(())
+}
+
+fn parse_morph_weights(value: Option<&Value>) -> Result<Vec<(String, f32)>> {
+    let Some(value) = value.filter(|value| !value.is_null()) else {
+        return Ok(Vec::new());
+    };
+    object(value, "model morphWeights")?
+        .iter()
+        .map(|(key, weight)| Ok((key.clone(), number(Some(weight), &format!("model morphWeights.{key}"))?)))
+        .collect()
 }
 
 fn parse_node_overrides(value: Option<&Value>) -> Result<Vec<(String, Mat4)>> {
@@ -2935,6 +2996,23 @@ mod tests {
         assert!(
             error(r#""animationTime":0,"animationLoop":"yes""#).contains("model animationLoop must be true or false")
         );
+    }
+
+    #[test]
+    fn text_letters_place_each_glyph_and_skip_null_ones() -> Result<()> {
+        let draw = |letters: &str| -> Result<Vec<u8>> {
+            let json = format!(
+                r#"{{{SCENE_HEAD},"objects":[{{"kind":"text","component":"Text3D","text":"I I","size":0.8{letters},"matrix":{IDENTITY_M},"material":{{"color":[1,0.1,0.1]}}}}]}}"#
+            );
+            let scene = parse_scene(&json, &mut StubAssets)?;
+            Ok(crate::render::render(&scene, 96, 64, 1)?.rgba)
+        };
+        let still = draw(&format!(r#","letters":[{IDENTITY_M},null,{IDENTITY_M}]"#))?;
+        assert_eq!(still, draw("")?);
+        let gone = draw(&format!(r#","letters":[null,null,{IDENTITY_M}]"#))?;
+        assert_ne!(gone, still);
+        assert_ne!(gone, draw(r#","letters":[null,null,null]"#)?);
+        Ok(())
     }
 
     #[test]
