@@ -6,13 +6,15 @@ use std::{
 use oxc::{
     allocator::Allocator,
     ast::ast::{
-        BindingPattern, Declaration, Expression, FormalParameters, ImportDeclarationSpecifier, ModuleExportName,
-        Program, Statement, TSInterfaceDeclaration, TSLiteral, TSSignature, TSType, TSTypeAliasDeclaration, TSTypeName,
+        BindingPattern, Declaration, Expression, FormalParameters, ImportDeclarationSpecifier, Program, Statement,
+        TSInterfaceDeclaration, TSLiteral, TSSignature, TSType, TSTypeAliasDeclaration, TSTypeName,
         TSTypeOperatorOperator, TSTypeParameterDeclaration,
     },
     parser::Parser,
     span::{GetSpan, SourceType},
 };
+
+use crate::tsx_scan::export_name;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Shape {
@@ -201,14 +203,6 @@ impl<'p, 'a> Module<'p, 'a> {
             _ => Value::Plain,
         };
         self.values.insert(name, value);
-    }
-}
-
-fn export_name<'p>(name: &'p ModuleExportName<'_>) -> &'p str {
-    match name {
-        ModuleExportName::IdentifierName(name) => name.name.as_str(),
-        ModuleExportName::IdentifierReference(name) => name.name.as_str(),
-        ModuleExportName::StringLiteral(name) => name.value.as_str(),
     }
 }
 
