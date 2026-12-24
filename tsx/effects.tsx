@@ -2152,6 +2152,59 @@ fn shade(uv: vec2f) -> vec4f {
 `,
 );
 
+const VOLUME_FIELDS = "  speed: f32,\n  scale: f32,\n  density: f32,\n  seed: f32,\n  palette: array<vec4f, 4>,";
+
+const VOLUME_HELPERS = String.raw`
+fn volume_point(uv: vec2f) -> vec2f {
+  let shift = vec2f(fx_hash(vec2f(uniforms.seed, 1.0)), fx_hash(vec2f(uniforms.seed, 2.0))) * 64.0;
+  return uv * vec2f(nsh.size.x / nsh.size.y, 1.0) * uniforms.scale + shift;
+}
+`;
+
+const FIRE = fillSource(
+  VOLUME_FIELDS,
+  `${VOLUME_HELPERS}${String.raw`
+fn shade(uv: vec2f) -> vec4f {
+  let t = uniforms.frame / uniforms.fps * uniforms.speed;
+  let p = volume_point(uv) * vec2f(1.6, 1.0);
+  let warp = vec2f(fx_fbm(p + vec2f(0.0, t * 1.3)), fx_fbm(p + vec2f(5.2, 1.3 + t * 1.7)));
+  let n = fx_fbm(p + warp + vec2f(0.0, t * 2.4));
+  let heat = clamp((n - 0.5) * 1.8 + 0.35 + uniforms.density - (1.0 - uv.y) * 1.5, 0.0, 1.0);
+  let alpha = smoothstep(0.02, 0.35, heat) * smoothstep(0.03, 0.25, uv.y);
+  return vec4f(fill_ramp(heat), alpha);
+}
+`}`,
+);
+
+const SMOKE = fillSource(
+  VOLUME_FIELDS,
+  `${VOLUME_HELPERS}${String.raw`
+fn shade(uv: vec2f) -> vec4f {
+  let t = uniforms.frame / uniforms.fps * uniforms.speed;
+  let p = volume_point(uv);
+  let warp = vec2f(fx_fbm(p + vec2f(t * 0.2, t * 0.5)), fx_fbm(p + vec2f(5.2 - t * 0.15, 1.3 + t * 0.4)));
+  let n = fx_fbm(p + 1.6 * warp + vec2f(0.0, t * 0.7));
+  let edge = 0.62 - 0.35 * uniforms.density;
+  let alpha = smoothstep(edge, edge + 0.3, n) * smoothstep(0.0, 0.4, uv.y);
+  return vec4f(fill_ramp(n * 1.6 - 0.4), alpha);
+}
+`}`,
+);
+
+const CLOUDS = fillSource(
+  VOLUME_FIELDS,
+  `${VOLUME_HELPERS}${String.raw`
+fn shade(uv: vec2f) -> vec4f {
+  let t = uniforms.frame / uniforms.fps * uniforms.speed;
+  let p = volume_point(uv) * vec2f(1.0, 1.8) + vec2f(t * 0.25, 0.0);
+  let warp = vec2f(fx_fbm(p + vec2f(t * 0.06, 0.0)), fx_fbm(p + vec2f(5.2, 1.3 - t * 0.05)));
+  let n = fx_fbm(p + 1.2 * warp);
+  let edge = 0.65 - 0.4 * uniforms.density;
+  return vec4f(fill_ramp(smoothstep(edge, edge + 0.4, n)), smoothstep(edge, edge + 0.3, n));
+}
+`}`,
+);
+
 export type FillOptions = { colors?: readonly string[]; speed?: number; style?: ViewStyle };
 
 const PALETTE_SIZE = 4;
@@ -2339,6 +2392,40 @@ export function Waves(props: WavesProps) {
       style={props.style}
     />
   );
+}
+
+export type FireProps = FillOptions & { scale?: number; density?: number; seed?: number };
+export type SmokeProps = FireProps;
+export type CloudsProps = FireProps;
+
+function volumeFill(who: string, source: string, props: FireProps, scale: number, colors: readonly string[]) {
+  return (
+    <FillBox
+      source={source}
+      uniforms={{
+        frame: timeOf(who),
+        fps: ConfigContext().fps,
+        speed: number(who, "speed", props.speed ?? 1, -20, 20),
+        scale: number(who, "scale", props.scale ?? scale, 0.05, 100),
+        density: number(who, "density", props.density ?? 0.5, 0, 1),
+        seed: integer(who, "seed", props.seed ?? 1, 0, 100000),
+        palette: paletteOf(who, props.colors, colors),
+      }}
+      style={props.style}
+    />
+  );
+}
+
+export function Fire(props: FireProps) {
+  return volumeFill("<Fire>", FIRE, props, 3, ["#7f1d1d", "#ea580c", "#fbbf24", "#fef9c3"]);
+}
+
+export function Smoke(props: SmokeProps) {
+  return volumeFill("<Smoke>", SMOKE, props, 3, ["#374151", "#6b7280", "#9ca3af", "#d1d5db"]);
+}
+
+export function Clouds(props: CloudsProps) {
+  return volumeFill("<Clouds>", CLOUDS, props, 2.5, ["#94a3b8", "#cbd5e1", "#f1f5f9", "#ffffff"]);
 }
 
 export type NoiseFillProps = FillOptions & { scale?: number; seed?: number };

@@ -67,10 +67,15 @@ fn near(actual: [u8; 4], expected: [u8; 4], tolerance: i32) -> bool {
 }
 
 fn hashes(entry: &str, workers: usize) -> Vec<String> {
+    hashes_comp(entry, None, workers)
+}
+
+fn hashes_comp(entry: &str, composition: Option<&str>, workers: usize) -> Vec<String> {
     let dir = scratch("hashes");
     let output = dir.path().join("out.mp4");
     let hashes = dir.path().join("hashes.txt");
     let mut job = RenderJob::new(fixture(entry), &output);
+    job.composition = composition.map(str::to_owned);
     job.concurrency = Some(workers);
     job.frame_hashes = Some(hashes.clone());
     job.hardware = Hardware::Software;
@@ -176,6 +181,32 @@ fn a_fill_moves_with_the_frame_clock_and_is_the_same_for_any_worker_count() {
     let one = hashes("plasma.tsx", 1);
     assert_eq!(one.len(), 12);
     assert_eq!(one, hashes("plasma.tsx", 4));
+}
+
+#[test]
+fn fire_smoke_and_clouds_move_repeat_exactly_and_layer_over_what_is_behind() {
+    if !have_gpu() {
+        return;
+    }
+    let ground = [16, 32, 64, 255];
+    let shot = |name: &str, frame| still_comp("volumes.tsx", name, frame).expect("renders");
+    for name in ["fire", "smoke", "clouds"] {
+        let (start, later) = (shot(name, 0), shot(name, 30));
+        assert_ne!(start.pixels, later.pixels, "{name} moves between frames");
+        assert_eq!(later.pixels, shot(name, 30).pixels, "{name} repeats");
+        let pixels = || (0..72).flat_map(|y| (0..128).map(move |x| (x, y)));
+        assert!(pixels().any(|(x, y)| !near(later.at(x, y), ground, 8)), "{name} paints something");
+        assert!(pixels().any(|(x, y)| near(later.at(x, y), ground, 8)), "{name} lets the ground show");
+    }
+    let fire = shot("fire", 30);
+    assert!((0..128).all(|x| near(fire.at(x, 0), ground, 1)), "the top of a fire box is transparent");
+    let refused = still_comp("volumes.tsx", "dense", 0).expect_err("a density over 1 is refused");
+    assert!(refused.to_string().contains("<Fire>: density"), "{refused}");
+    if have_ffmpeg() {
+        let one = hashes_comp("volumes.tsx", Some("fire"), 1);
+        assert_eq!(one.len(), 31);
+        assert_eq!(one, hashes_comp("volumes.tsx", Some("fire"), 4));
+    }
 }
 
 #[test]
