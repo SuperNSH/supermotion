@@ -8,7 +8,7 @@ use oxc::ast::ast::{
 };
 use oxc::parser::Parser;
 use oxc::span::SourceType;
-use supermotion::catalogue::{self, Entry};
+use supermotion::catalogue::{self, Entry, Term};
 use supermotion::init::Template;
 
 const MEMBER_OBJECTS: &[(&str, &str)] = &[
@@ -614,7 +614,8 @@ fn every_catalogue_file_is_loaded() {
         .map(|file| file.expect("a file").file_name().to_string_lossy().into_owned())
         .filter(|name| name.ends_with(".json"))
         .collect();
-    let loaded: BTreeSet<String> = catalogue::FILES.iter().map(|(name, _)| (*name).to_owned()).collect();
+    let mut loaded: BTreeSet<String> = catalogue::FILES.iter().map(|(name, _)| (*name).to_owned()).collect();
+    loaded.insert(catalogue::GLOSSARY.0.to_owned());
     assert_eq!(on_disk, loaded);
 }
 
@@ -679,6 +680,69 @@ fn related_names_exist() {
                     .filter(move |other| !named.contains(other.as_str()))
                     .map(move |other| format!("{} -> {other}", entry.name))
             })
+            .collect(),
+    );
+}
+
+fn glossary() -> Vec<Term> {
+    catalogue::glossary().unwrap_or_else(|error| panic!("{error}"))
+}
+
+fn spaced(text: &str) -> String {
+    let words: Vec<String> = text
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect();
+    format!(" {} ", words.join(" "))
+}
+
+#[test]
+fn glossary_terms_are_unique() {
+    let mut seen = BTreeSet::new();
+    none(
+        glossary()
+            .into_iter()
+            .flat_map(|term| [term.term].into_iter().chain(term.aliases))
+            .filter(|word| !seen.insert(spaced(word)))
+            .collect(),
+    );
+}
+
+#[test]
+fn glossary_terms_point_to_real_entries() {
+    let named: BTreeSet<String> = entries().into_iter().map(|entry| entry.name).collect();
+    none(
+        glossary()
+            .into_iter()
+            .flat_map(|term| {
+                let missing: Vec<String> =
+                    term.points_to.iter().filter(|name| !named.contains(*name)).cloned().collect();
+                let none_given = term.points_to.is_empty().then(|| "nothing".to_owned());
+                missing.into_iter().chain(none_given).map(move |name| format!("{} -> {name}", term.term))
+            })
+            .collect(),
+    );
+}
+
+#[test]
+fn every_glossary_term_is_listed_by_an_entry() {
+    let listed: Vec<String> = entries()
+        .iter()
+        .flat_map(|entry| [&entry.name].into_iter().chain(&entry.plain).chain(&entry.technical))
+        .map(|phrase| spaced(phrase))
+        .collect();
+    none(
+        glossary()
+            .into_iter()
+            .filter(|term| {
+                ![&term.term].into_iter().chain(&term.aliases).any(|word| {
+                    let word = spaced(word);
+                    let plural = format!("{}s ", word.trim_end());
+                    listed.iter().any(|phrase| phrase.contains(&word) || phrase.contains(&plural))
+                })
+            })
+            .map(|term| term.term)
             .collect(),
     );
 }

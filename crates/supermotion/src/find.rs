@@ -1,6 +1,9 @@
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::catalogue::{self, Entry};
+use crate::catalogue::{self, Entry, Term};
+
+const BOOST: i64 = 1000;
 
 const STOP: &[&str] = &[
     "a", "an", "and", "add", "build", "create", "for", "get", "how", "i", "in", "into", "like", "make", "my", "need",
@@ -8,10 +11,12 @@ const STOP: &[&str] = &[
 ];
 
 pub struct Answer<'a> {
+    pub terms: Vec<&'a Term>,
     pub matches: Vec<&'a Entry>,
 }
 
 pub struct Finder {
+    terms: Vec<Term>,
     docs: Vec<Doc>,
     frequency: BTreeMap<String, usize>,
 }
@@ -23,10 +28,10 @@ struct Doc {
 
 impl Finder {
     pub fn load() -> Result<Self, String> {
-        Ok(Self::new(catalogue::load()?))
+        Ok(Self::new(catalogue::load()?, catalogue::glossary()?))
     }
 
-    pub fn new(entries: Vec<Entry>) -> Self {
+    pub fn new(entries: Vec<Entry>, terms: Vec<Term>) -> Self {
         let mut frequency = BTreeMap::new();
         let docs: Vec<Doc> = entries
             .into_iter()
@@ -42,7 +47,7 @@ impl Finder {
                 Doc { entry, words }
             })
             .collect();
-        Self { docs, frequency }
+        Self { terms, docs, frequency }
     }
 
     pub fn entries(&self) -> impl Iterator<Item = &Entry> {
@@ -51,17 +56,46 @@ impl Finder {
 
     pub fn find(&self, need: &str, kind: Option<&str>, limit: usize) -> Answer<'_> {
         let query = query(need);
+        let terms = self.mentioned(need);
+        let targets: BTreeSet<&str> = terms.iter().flat_map(|term| &term.points_to).map(String::as_str).collect();
         let mut scored: Vec<(i64, &Entry)> = self
             .docs
             .iter()
             .filter(|doc| kind.is_none_or(|kind| doc.entry.kind == kind))
             .filter_map(|doc| {
-                let score = self.score(need, &query, doc);
+                let boost = if targets.contains(doc.entry.name.as_str()) { BOOST } else { 0 };
+                let score = self.score(need, &query, doc) + boost;
                 (score >= 3).then_some((score, &doc.entry))
             })
             .collect();
         scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.name.cmp(&b.1.name)));
-        Answer { matches: scored.into_iter().take(limit).map(|(_, entry)| entry).collect() }
+        Answer { terms, matches: scored.into_iter().take(limit).map(|(_, entry)| entry).collect() }
+    }
+
+    fn mentioned(&self, need: &str) -> Vec<&Term> {
+        let asked = raw(need);
+        let mut phrases: Vec<(Vec<String>, &Term)> = self
+            .terms
+            .iter()
+            .flat_map(|term| [&term.term].into_iter().chain(&term.aliases).map(move |phrase| (raw(phrase), term)))
+            .collect();
+        phrases.sort_by_key(|(words, term)| (Reverse((words.len(), words.concat().len())), &term.term));
+        let mut taken = vec![false; asked.len()];
+        let mut found: Vec<&Term> = Vec::new();
+        for (words, term) in phrases {
+            for start in 0..(asked.len() + 1).saturating_sub(words.len()) {
+                let span = start..start + words.len();
+                let same = asked[span.clone()].iter().zip(&words).all(|(a, w)| a == w || *a == format!("{w}s"));
+                if !same || taken[span.clone()].contains(&true) {
+                    continue;
+                }
+                taken[span].fill(true);
+                if !found.contains(&term) {
+                    found.push(term);
+                }
+            }
+        }
+        found
     }
 
     fn score(&self, need: &str, query: &[String], doc: &Doc) -> i64 {

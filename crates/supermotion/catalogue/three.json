@@ -13,7 +13,7 @@
     "kind": "component",
     "one_line": "Soft blurred shadow drawn on a floor plane under objects, so they look like they sit on the ground.",
     "plain": ["object looks like it is floating", "soft shadow under my product", "make it sit on the floor", "dark smudge under an object"],
-    "technical": ["contact shadow", "grounding shadow"],
+    "technical": ["contact shadow", "grounding shadow", "shadow catcher"],
     "related": ["Scene3D", "Light"],
     "example": "<ContactShadows3D size={6} height={2} blur={0.4} opacity={0.5} />"
   },
@@ -31,7 +31,7 @@
     "kind": "component",
     "one_line": "Draws lines along the sharp edges of a built-in shape or model, where faces meet at more than threshold degrees (default 15).",
     "plain": ["draw lines around a 3d box", "blueprint style outlines", "show the hard edges", "sketchy outline on a model"],
-    "technical": ["edge geometry", "feature edges", "crease angle"],
+    "technical": ["edge geometry", "feature edges", "crease angle", "wireframe"],
     "related": ["Mesh", "LineSegments3D"],
     "example": "<Edges3D geometry=\"box\" args={[1, 1, 1]} threshold={20} color=\"#ffffff\" />"
   },
@@ -292,7 +292,7 @@
     "kind": "setting",
     "one_line": "Turns on shadows cast by the lights; a light opts out with castShadow={false}.",
     "plain": ["objects should cast shadows", "no shadows are showing", "real shadow on the floor", "shadows follow the light"],
-    "technical": ["shadow mapping", "cast shadows"],
+    "technical": ["shadow mapping", "cast shadows", "shadow map"],
     "related": ["Light", "ContactShadows3D", "Scene3D.ssao"],
     "example": "<Scene3D width={1920} height={1080} camera={{ position: [0, 1, 5], target: [0, 0, 0], fov: 35 }} shadows>{children}</Scene3D>"
   },
@@ -436,7 +436,7 @@
     "kind": "function",
     "one_line": "Ready-made surfaces: chrome, gold, plastic, matte and glass.",
     "plain": ["what surface looks can i use", "ready made shiny or dull looks", "make it look like metal", "pick a surface style"],
-    "technical": ["material presets", "pbr", "roughness"],
+    "technical": ["material presets", "pbr", "roughness", "albedo", "clearcoat", "sheen", "iridescence", "emissive", "specular", "toon shading"],
     "related": ["materials.chrome", "materials.gold", "materials.glass", "shaderMaterial"],
     "example": "<Mesh geometry=\"sphere\" material={materials.chrome} />"
   },
@@ -445,7 +445,7 @@
     "kind": "setting",
     "one_line": "Ready-made polished chrome surface: light grey, fully metal, very smooth.",
     "plain": ["make it mirror shiny", "polished silver metal", "chrome like a car bumper", "reflective liquid metal look", "look like real metal"],
-    "technical": ["metalness", "low roughness", "chrome"],
+    "technical": ["metalness", "low roughness", "chrome", "anisotropy"],
     "related": ["materials.gold", "materials.glass"],
     "example": "<Mesh geometry=\"sphere\" material={materials.chrome} />"
   },
@@ -454,7 +454,7 @@
     "kind": "setting",
     "one_line": "Ready-made clear glass surface with a slight blue tint.",
     "plain": ["make it see through", "looks like a crystal ball", "clear glass object", "bends what is behind it"],
-    "technical": ["transmission", "ior", "refraction"],
+    "technical": ["transmission", "ior", "refraction", "dispersion"],
     "related": ["materials.chrome", "materials.gold", "Scene3D.environment"],
     "example": "<Mesh geometry=\"sphere\" material={materials.glass} />"
   },

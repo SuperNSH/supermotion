@@ -2975,7 +2975,9 @@ fn run_find(args: FindArgs) -> Result<ExitCode, Error> {
                         })
                     })
                     .collect();
-                json!({ "need": need, "matches": matches })
+                let terms: Vec<_> =
+                    answer.terms.iter().map(|term| json!({ "term": term.term, "line": term.line })).collect();
+                json!({ "need": need, "terms": terms, "matches": matches })
             })
             .collect();
         report::emit(&json!({ "type": "find", "results": results }));
@@ -2984,6 +2986,9 @@ fn run_find(args: FindArgs) -> Result<ExitCode, Error> {
     for (index, (need, answer)) in answers.iter().enumerate() {
         if answers.len() > 1 {
             out!("{}{need}:", if index == 0 { "" } else { "\n" });
+        }
+        for term in &answer.terms {
+            out!("{}: {}.", term.term, term.line);
         }
         if answer.matches.is_empty() {
             out!("No match for \"{need}\". Try other words, or run supermotion find --list.");

@@ -9,6 +9,8 @@ pub const FILES: &[(&str, &str)] = &[
     ("three.json", include_str!("../catalogue/three.json")),
 ];
 
+pub const GLOSSARY: (&str, &str) = ("glossary.json", include_str!("../catalogue/glossary.json"));
+
 pub const KINDS: &[&str] =
     &["component", "function", "effect", "transition", "style", "template", "cli", "setting", "recipe"];
 
@@ -26,12 +28,46 @@ pub struct Entry {
     pub hidden: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Term {
+    pub term: String,
+    pub aliases: Vec<String>,
+    pub line: String,
+    pub points_to: Vec<String>,
+}
+
 pub fn load() -> Result<Vec<Entry>, String> {
     let mut entries = Vec::new();
     for (file, text) in FILES {
         entries.extend(parse(text).map_err(|error| format!("{file}: {error}"))?);
     }
     Ok(entries)
+}
+
+pub fn glossary() -> Result<Vec<Term>, String> {
+    let (file, text) = GLOSSARY;
+    parse_glossary(text).map_err(|error| format!("{file}: {error}"))
+}
+
+fn parse_glossary(text: &str) -> Result<Vec<Term>, String> {
+    let value: Value = serde_json::from_str(text).map_err(|error| error.to_string())?;
+    let items = value.as_array().ok_or("expected a JSON array of terms")?;
+    items.iter().map(term).collect()
+}
+
+fn term(value: &Value) -> Result<Term, String> {
+    let object = value.as_object().ok_or("a term is not an object")?;
+    let term = text(object, "term").map_err(|error| format!("a term: {error}"))?;
+    let fail = |error: String| format!("{term}: {error}");
+    if let Some(key) = object.keys().find(|key| !["term", "aliases", "line", "points_to"].contains(&key.as_str())) {
+        return Err(fail(format!("unknown field {key}")));
+    }
+    Ok(Term {
+        aliases: list(object, "aliases").map_err(fail)?,
+        line: text(object, "line").map_err(fail)?,
+        points_to: list(object, "points_to").map_err(fail)?,
+        term,
+    })
 }
 
 pub fn parse(text: &str) -> Result<Vec<Entry>, String> {

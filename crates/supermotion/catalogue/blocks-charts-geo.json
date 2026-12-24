@@ -499,7 +499,7 @@
     "kind": "component",
     "one_line": "Overlay of safe-area guides for reels, landscape or square formats, to keep text inside the visible zone.",
     "plain": ["keep text from being cut off", "where apps cover my video", "guides for reels and tiktok", "stay inside the visible part"],
-    "technical": ["title safe", "safe zone", "safe margins"],
+    "technical": ["title safe", "safe zone", "safe margins", "safe area margins"],
     "related": ["Watermark", "PhoneFrame", "SplitScreen"],
     "example": "<SafeArea format=\"reels\" guides />"
   },

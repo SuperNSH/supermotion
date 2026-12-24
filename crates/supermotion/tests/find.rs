@@ -97,3 +97,29 @@ fn the_list_names_every_entry_of_a_kind() {
     assert_eq!(text.lines().count(), effects);
     assert!(text.contains("\nFx.chromaKey (effect): "), "{text}");
 }
+
+#[test]
+fn a_trade_term_ranks_its_setting_and_explains_it() {
+    let finder = Finder::load().unwrap();
+    for (need, wanted, term) in [
+        ("HDRI", "Scene3D.environment", "HDRI"),
+        ("normal map", "Mesh", "normal map"),
+        ("kerning", "AnimatedText", "kerning"),
+    ] {
+        assert!(top(&finder, need, 3).iter().any(|name| name == wanted), "{need}");
+        let (status, text) = run(&[need]);
+        assert_eq!(status, Some(0), "{need}");
+        let first = text.lines().next().unwrap_or_default();
+        assert!(first.starts_with(&format!("{term}: ")), "{need}: {text}");
+    }
+}
+
+#[test]
+fn the_longest_term_wins_and_its_targets_come_first() {
+    let finder = Finder::load().unwrap();
+    let answer = finder.find("add a shadow map", None, 3);
+    assert_eq!(answer.terms.iter().map(|term| term.term.as_str()).collect::<Vec<_>>(), ["shadow map"]);
+    assert_eq!(answer.matches[0].name, "Scene3D.shadows");
+    assert_eq!(finder.find("LUFS", None, 1).matches[0].name, "cli:audio analyze");
+    assert_eq!(finder.find("image based lighting", None, 1).terms[0].term, "IBL");
+}
