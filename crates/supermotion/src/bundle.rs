@@ -30,6 +30,7 @@ pub(crate) const TSX_FILES: &[(&str, &str)] = &[
     ("graphemes.ts", include_str!("../../../tsx/graphemes.ts")),
     ("text-layout.ts", include_str!("../../../tsx/text-layout.ts")),
     ("text.tsx", include_str!("../../../tsx/text.tsx")),
+    ("text-animator.tsx", include_str!("../../../tsx/text-animator.tsx")),
     ("text-motion.ts", include_str!("../../../tsx/text-motion.ts")),
     ("motion-text.tsx", include_str!("../../../tsx/motion-text.tsx")),
     ("path.ts", include_str!("../../../tsx/path.ts")),

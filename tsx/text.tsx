@@ -6,14 +6,20 @@ import { useKit } from "./kit";
 import { interpolate, random } from "./math";
 import {
   atLeast,
+  containerStyle,
+  content,
   fail,
   finite,
+  inked,
   kitArgs,
+  placedStyle,
   positive,
   resolveFont,
   setCanvasFont,
+  textBy,
   textStyle,
   type Font,
+  type Placed,
   type TextBy,
   type TextFont,
   type TextLayout,
@@ -155,8 +161,6 @@ type Pose = {
   blur: number;
 };
 
-type Placed = { unit: TextUnit; index: number };
-
 const DEFAULT_STAGGER: Record<TextBy, number> = { char: 2, word: 5, line: 12 };
 const DEFAULT_CHARSET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789!@#$%&*+?";
 const FILL: ViewStyle = { position: "absolute", left: 0, top: 0, width: "100%", height: "100%" };
@@ -183,42 +187,9 @@ function unitInterval(component: string, name: string, value: number): number {
   return value;
 }
 
-function content(component: string, value: unknown, name = "children"): string {
-  if (typeof value !== "string") fail(component, `${name} must be a string, not ${String(value)}`);
-  return value;
-}
-
-function textBy(component: string, value: string): TextBy {
-  if (value === "char" || value === "word" || value === "line") return value;
-  return fail(component, `by must be char, word or line, not "${value}"`);
-}
-
 function textPreset(component: string, value: string): TextPreset {
   if ((textPresets as readonly string[]).includes(value)) return value as TextPreset;
   return fail(component, `preset must be one of ${textPresets.join(", ")}, not "${value}"`);
-}
-
-function placedStyle(unit: TextUnit, font: Font): TextStyle {
-  return {
-    ...textStyle(font),
-    position: "absolute",
-    left: unit.x,
-    top: unit.y,
-    width: unit.width + font.fontSize,
-    height: unit.height,
-    numberOfLines: 1,
-    textAlign: "left",
-  };
-}
-
-function containerStyle(value: TextLayout | null): ViewStyle {
-  if (value === null) return { position: "relative" };
-  return { position: "relative", width: value.width, height: value.height };
-}
-
-function inked(value: TextLayout | null): Placed[] {
-  if (value === null) return [];
-  return value.units.flatMap((unit, index) => (unit.text.trim() === "" ? [] : [{ unit, index }]));
 }
 
 function colored(font: Font, props: TextFont): () => Font {

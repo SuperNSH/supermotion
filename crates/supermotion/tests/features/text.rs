@@ -1,7 +1,8 @@
 use std::path::PathBuf;
 
+use nsh_media::Hardware;
 use serde_json::{Value, json};
-use supermotion::{StillJob, render_still};
+use supermotion::{FrameSpan, RenderJob, StillJob, render, render_still};
 
 const PRESETS: [&str; 10] = ["rise", "fade", "drop", "scale", "blur", "wave", "flip", "slide", "typewriter", "bounce"];
 
@@ -267,4 +268,131 @@ fn outlining_with_an_unknown_font_fails_the_render() {
     job.props = Some(json!({ "font": "Foo" }));
     let error = render_still(&job).expect_err("there is no font named Foo");
     assert!(error.to_string().contains("useTextOutline: no font named Foo: register it, or use Inter"), "{error}");
+}
+
+fn animator(mode: &str, text: &str, change: Value, frame: u32) -> Picture {
+    still("animator.tsx", json!({ "mode": mode, "text": text, "change": change }), frame)
+}
+
+fn plain(text: &str) -> Picture {
+    animator("plain", text, json!({}), 0)
+}
+
+fn bounds(picture: &Picture) -> [usize; 4] {
+    let mut found = [usize::MAX, usize::MAX, 0, 0];
+    for (index, _) in picture.pixels.chunks(4).enumerate().filter(|(_, pixel)| lit(pixel)) {
+        let (x, y) = (index % picture.width, index / picture.width);
+        found = [found[0].min(x), found[1].min(y), found[2].max(x), found[3].max(y)];
+    }
+    found
+}
+
+fn differing_columns(left: &Picture, right: &Picture, columns: std::ops::Range<usize>) -> usize {
+    left.pixels
+        .chunks(4)
+        .zip(right.pixels.chunks(4))
+        .enumerate()
+        .filter(|(index, (a, b))| columns.contains(&(index % left.width)) && a != b)
+        .count()
+}
+
+#[test]
+fn range_selector_weights_match_the_lottie_table() {
+    let cases: Value = serde_json::from_str(include_str!("../../../nsh-render/tests/fixtures/selector-weights.json"))
+        .expect("the table is JSON");
+    still("selectors.tsx", json!({ "cases": cases }), 0);
+}
+
+#[test]
+fn a_text_animator_at_rest_looks_like_plain_text() {
+    assert_matches(&plain("HHHH"), &animator("rest", "HHHH", json!({ "y": 40, "rotate": 30 }), 0), "TextAnimator");
+}
+
+#[test]
+fn a_half_way_ramp_moves_the_first_letter_and_leaves_the_last_at_rest() {
+    let still = animator("rest", "HHHH", json!({ "y": 40 }), 0);
+    let moved = animator("ramp", "HHHH", json!({ "y": 40 }), 0);
+    let [left, _, right, _] = bounds(&still);
+    assert!(differing_columns(&still, &moved, left..left + 40) > 200, "the first letter moves");
+    assert_eq!(differing_columns(&still, &moved, right - 40..right + 1), 0, "the last letter stays");
+}
+
+#[test]
+fn several_selectors_multiply() {
+    assert_matches(&plain("HHHH"), &animator("both", "HHHH", json!({ "y": 40 }), 0), "a zero selector");
+}
+
+#[test]
+fn a_text_animator_changes_colour_and_opacity_by_weight() {
+    let red = animator("all", "HHHH", json!({ "color": "#ff0000" }), 0);
+    let painted = |test: fn(&[u8]) -> bool| red.pixels.chunks(4).filter(|pixel| test(pixel)).count();
+    assert!(painted(|pixel| pixel[0] > 200 && pixel[1] < 40) > 500, "the letters are red");
+    assert_eq!(painted(|pixel| pixel[1] > 96), 0, "no white is left");
+    assert_eq!(ink(&animator("all", "HHHH", json!({ "opacity": -1 }), 0)), 0, "the letters are hidden");
+}
+
+#[test]
+fn tracking_and_word_spacing_push_the_letters_that_follow() {
+    let rest = bounds(&plain("HH HH"));
+    let tracked = bounds(&animator("all", "HH HH", json!({ "tracking": 10 }), 0));
+    let spaced = bounds(&animator("all", "HH HH", json!({ "wordSpacing": 30 }), 0));
+    assert_eq!(tracked[0], rest[0]);
+    assert!(tracked[2].abs_diff(rest[2] + 40) <= 2, "four gaps of 10: {} to {}", rest[2], tracked[2]);
+    assert!(spaced[2].abs_diff(rest[2] + 30) <= 2, "one word gap of 30: {} to {}", rest[2], spaced[2]);
+}
+
+#[test]
+fn a_letter_scales_about_its_own_centre() {
+    let rest = bounds(&plain("H"));
+    let grown = bounds(&animator("all", "H", json!({ "scale": 0.5 }), 0));
+    assert!(grown[2] - grown[0] > rest[2] - rest[0] + 15, "the letter is wider");
+    assert!((grown[0] + grown[2]).abs_diff(rest[0] + rest[2]) <= 3, "centre x: {rest:?} to {grown:?}");
+    assert!((grown[1] + grown[3]).abs_diff(rest[1] + rest[3]) <= 8, "centre y: {rest:?} to {grown:?}");
+}
+
+#[test]
+fn a_wiggly_selector_changes_with_the_frame_and_repeats_exactly() {
+    let at = |frame| animator("wiggly", "HHHH", json!({ "y": 60 }), frame);
+    let first = at(12);
+    assert_eq!(first.pixels, at(12).pixels);
+    assert!(differing(&first, &at(30)) > 0, "the letters move between frames");
+}
+
+#[test]
+fn a_text_animator_names_the_value_it_refuses() {
+    let refused = |mode: &str, change: Value| {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let entry = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/text/animator.tsx");
+        let mut job = StillJob::new(entry, dir.path().join("bad.png"));
+        job.props = Some(json!({ "mode": mode, "text": "HH", "change": change }));
+        render_still(&job).expect_err("the value is refused").to_string()
+    };
+    let message = refused("all", json!({ "wght": 400 }));
+    assert!(message.contains("TextAnimator") && message.contains("wght"), "{message}");
+    let message = refused("bad-shape", json!({}));
+    assert!(message.contains("rangeSelector") && message.contains("saw"), "{message}");
+    let message = refused("bad-weight", json!({}));
+    assert!(message.contains("TextAnimator") && message.contains('2'), "{message}");
+}
+
+#[test]
+fn a_text_animator_draws_the_same_frames_for_any_start_and_any_worker_count() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let entry = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/text/animator.tsx");
+    let hashes = |workers: usize, frames: Option<FrameSpan>, name: &str| -> Vec<String> {
+        let hash_path = dir.path().join(format!("{name}.txt"));
+        let mut job = RenderJob::new(&entry, dir.path().join(format!("{name}.mp4")));
+        job.concurrency = Some(workers);
+        job.frames = frames;
+        job.props = Some(json!({ "mode": "wiggly", "text": "HHHH", "change": { "y": 60, "color": "#ff0000" } }));
+        job.frame_hashes = Some(hash_path.clone());
+        job.hardware = Hardware::Software;
+        render(&job, |_| {}).expect("renders");
+        let lines = std::fs::read_to_string(hash_path).expect("reads hashes");
+        lines.lines().filter_map(|line| line.split_whitespace().last().map(str::to_owned)).collect()
+    };
+    let one = hashes(1, None, "one");
+    assert_eq!(one.len(), 60);
+    assert_eq!(one, hashes(4, None, "four"));
+    assert_eq!(hashes(1, Some("40-40".parse().expect("a span")), "alone"), [one[40].clone()]);
 }

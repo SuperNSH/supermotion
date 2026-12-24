@@ -808,8 +808,8 @@ impl Selector {
         let to = self.end.as_ref().map_or(total as f64, |end| cx.num(end, time) * scale) + offset;
         let (from, to) = (from.min(to), from.max(to));
         let (high, low) = (cx.num(&self.ease_high, time) / 100.0, cx.num(&self.ease_low, time) / 100.0);
-        let ease = Ease::new([low.max(0.0), (-low).max(0.0)], [1.0 - high.max(0.0), 1.0 + high.min(0.0)]);
-        let smoothness = (cx.num(&self.smoothness, time) / 100.0).max(1.0e-8);
+        let ease = selector_ease(high, low);
+        let smoothness = cx.num(&self.smoothness, time) / 100.0;
         let mut memo: HashMap<usize, [f64; 3]> = HashMap::new();
         units
             .into_iter()
@@ -818,11 +818,7 @@ impl Selector {
                     if self.by_expression {
                         return self.by_expression(cx, time, unit, total);
                     }
-                    let weight = coverage(self.shape, unit as f64, from, to);
-                    let eased = ease.at(weight);
-                    let threshold = 0.5 - smoothness / 2.0;
-                    let smooth =
-                        if smoothness == 1.0 { eased } else { ((eased - threshold) / smoothness).clamp(0.0, 1.0) };
+                    let smooth = smoothed(ease.at(coverage(self.shape, unit as f64, from, to)), smoothness);
                     [smooth * cx.num(&self.amount, time) / 100.0; 3]
                 })
             })
@@ -843,6 +839,16 @@ impl Selector {
             }
         }
     }
+}
+
+fn selector_ease(high: f64, low: f64) -> Ease {
+    Ease::new([low.max(0.0), (-low).max(0.0)], [1.0 - high.max(0.0), 1.0 + high.min(0.0)])
+}
+
+fn smoothed(eased: f64, smoothness: f64) -> f64 {
+    let smoothness = smoothness.max(1.0e-8);
+    let threshold = 0.5 - smoothness / 2.0;
+    if smoothness == 1.0 { eased } else { ((eased - threshold) / smoothness).clamp(0.0, 1.0) }
 }
 
 fn shuffled(count: usize, seed: u64) -> Vec<usize> {
@@ -1073,5 +1079,34 @@ impl Guide {
         let at = [from[0] + (to[0] - from[0]) * share, from[1] + (to[1] - from[1]) * share];
         let angle = if self.perpendicular { (to[1] - from[1]).atan2(to[0] - from[0]) } else { 0.0 };
         (at, angle)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{coverage, selector_ease, smoothed};
+
+    #[test]
+    fn selector_weights_match_the_table_the_tsx_selectors_are_tested_on() {
+        let cases: Vec<serde_json::Value> =
+            serde_json::from_str(include_str!("../../tests/fixtures/selector-weights.json"))
+                .expect("the table is JSON");
+        for case in &cases {
+            let number = |key: &str, rest: f64| case[key].as_f64().unwrap_or(rest);
+            let shape = ["square", "ramp-up", "ramp-down", "triangle", "round", "smooth"]
+                .iter()
+                .position(|name| case["shape"] == *name)
+                .expect("a known shape") as i64
+                + 1;
+            let scale = number("total", 0.0) / 100.0;
+            let (from, to) = (number("start", 0.0) * scale, number("end", 100.0) * scale);
+            let ease = selector_ease(number("easeHigh", 0.0) / 100.0, number("easeLow", 0.0) / 100.0);
+            for (index, want) in case["weights"].as_array().expect("weights").iter().enumerate() {
+                let Some(want) = want.as_f64() else { continue };
+                let raw = coverage(shape, index as f64, from.min(to), from.max(to));
+                let got = smoothed(ease.at(raw), number("smoothness", 100.0) / 100.0);
+                assert!((got - want).abs() < 1e-5, "{case} letter {index}: {got}");
+            }
+        }
     }
 }
