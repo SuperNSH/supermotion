@@ -7,7 +7,7 @@
  },
  {
   "absent": "HDR video output",
-  "plain": ["export hdr video", "save as high dynamic range", "render in hdr"],
+  "plain": ["export hdr video", "save as high dynamic range", "render in hdr", "video in hdr"],
   "technical": ["hdr10", "hdr video output"],
   "nearest": ["cli:render"],
   "note": "HDR footage is read and tone mapped; the video written is standard range"

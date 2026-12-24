@@ -134,6 +134,27 @@ fn metal_requests_offer_the_polished_metal_recipe() {
 }
 
 #[test]
+fn words_scattered_over_a_request_do_not_report_a_missing_feature() {
+    let finder = Finder::load().unwrap();
+    for need in [
+        "load the hdr environment and render the video in 3d",
+        "render my hdr environment in the scene",
+        "render in the style of hdr lighting",
+        "add a face to the audio track",
+    ] {
+        let answer = finder.find(need, None, 3);
+        let reported: Vec<&str> = answer.unsupported.iter().map(|missing| missing.absent.as_str()).collect();
+        assert!(reported.is_empty(), "{need}: {reported:?}");
+        assert!(!answer.matches.is_empty(), "{need}");
+    }
+    for (need, missing) in [("render the video in hdr", "HDR video output"), ("can it track my face", "face tracking")]
+    {
+        let answer = finder.find(need, None, 3);
+        assert_eq!(answer.unsupported.first().map(|found| found.absent.as_str()), Some(missing), "{need}");
+    }
+}
+
+#[test]
 fn a_missing_feature_is_said_to_be_missing() {
     let needs = queries("queries-absent.json");
     assert_eq!(needs.len(), 12);

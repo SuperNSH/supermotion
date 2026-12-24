@@ -5,6 +5,8 @@ use crate::catalogue::{self, Absent, Entry, Term};
 
 const BOOST: i64 = 1000;
 
+const DETERMINERS: &[&str] = &["a", "an", "the", "my", "our", "your", "this", "that", "some"];
+
 const STOP: &[&str] = &[
     "a", "an", "and", "add", "build", "create", "for", "get", "how", "i", "in", "into", "like", "make", "my", "need",
     "of", "on", "or", "some", "the", "to", "video", "want", "with", "effect", "scene",
@@ -79,13 +81,13 @@ impl Finder {
     }
 
     fn missing(&self, need: &str) -> Vec<&Absent> {
-        let asked: BTreeSet<String> = stems(need).into_iter().collect();
+        let asked = said(need);
         self.absent
             .iter()
             .filter(|absent| {
                 absent.plain.iter().chain(&absent.technical).any(|phrase| {
-                    let words = stems(phrase);
-                    !words.is_empty() && words.iter().all(|word| asked.contains(word))
+                    let words = said(phrase);
+                    !words.is_empty() && asked.windows(words.len()).any(|run| run == words)
                 })
             })
             .collect()
@@ -138,6 +140,10 @@ impl Finder {
 
 pub fn stems(text: &str) -> Vec<String> {
     raw(text).iter().map(|word| stem(word)).collect()
+}
+
+fn said(text: &str) -> Vec<String> {
+    raw(text).iter().filter(|word| !DETERMINERS.contains(&word.as_str())).map(|word| stem(word)).collect()
 }
 
 fn bonus(kind: &str) -> f64 {
