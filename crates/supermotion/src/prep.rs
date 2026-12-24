@@ -4,7 +4,7 @@ use std::{
     process::{Command, Stdio},
 };
 
-use nsh_media::{DecoderKill, ffmpeg_binary, probe_source};
+use nsh_media::{DecoderKill, ffmpeg_binary, ffprobe_binary, probe_source};
 use serde_json::{Value, json};
 
 use crate::{Error, doctor};
@@ -267,22 +267,39 @@ fn transcode(job: &Job, clip: &Clip, partial: &Path) -> Result<(), Error> {
         Filter::Deflicker => "deflicker".to_owned(),
         Filter::Scenes => unreachable!("scenes writes JSON"),
     };
+    // why: LGPL builds of ffmpeg carry no libx264; every build has its own mpeg4 encoder.
+    let x264 = listed("-encoders")?.split_whitespace().any(|name| name == "libx264");
     let mut command = reading(job);
     // why: yuv420p holds only even sides.
     command.args(["-map", "0:v:0", "-vf"]).arg(format!("{filter},crop=trunc(iw/2)*2:trunc(ih/2)*2"));
     if let Filter::Slowmo { factor, .. } = job.filter {
         command.arg("-frames:v").arg((clip.frames * factor as usize).to_string()).arg("-an");
     } else {
-        command.args(["-fps_mode", "passthrough", "-map", "0:a?", "-c:a", "aac", "-b:a", "192k"]);
+        // why: ffmpeg otherwise times the encoder by the average frame rate and rounds uneven frames onto that grid.
+        command.args(["-fps_mode", "passthrough", "-enc_time_base", &encoder_time_base(&job.input, x264)?]);
+        command.args(["-map", "0:a?", "-c:a", "aac", "-b:a", "192k"]);
     }
-    // why: LGPL builds of ffmpeg carry no libx264; every build has its own mpeg4 encoder.
-    if listed("-encoders")?.split_whitespace().any(|name| name == "libx264") {
+    if x264 {
         command.args(["-c:v", "libx264", "-crf", "16"]);
     } else {
         command.args(["-c:v", "mpeg4", "-q:v", "2"]);
     }
     command.args(["-pix_fmt", "yuv420p"]).arg(partial);
     finish(command).map(drop)
+}
+
+fn encoder_time_base(input: &Path, x264: bool) -> Result<String, Error> {
+    let output = Command::new(ffprobe_binary())
+        .args(["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=time_base", "-of", "csv=p=0"])
+        .arg(input)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|error| Error::io(format!("running {}", ffprobe_binary()), error))?;
+    let stated = String::from_utf8_lossy(&output.stdout);
+    let base = stated.trim().trim_end_matches(',');
+    // why: MPEG-4 Part 2 takes no time base finer than 1/65535.
+    let fits = |(_, denominator): (&str, &str)| x264 || denominator.parse::<u32>().is_ok_and(|d| d <= 65535);
+    Ok(if base.split_once('/').is_some_and(fits) { base.to_owned() } else { "1/60000".to_owned() })
 }
 
 fn scenes(job: &Job, clip: &Clip, partial: &Path) -> Result<(), Error> {

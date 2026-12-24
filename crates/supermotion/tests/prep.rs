@@ -67,6 +67,14 @@ fn frame_times(dir: &Path, name: &str) -> Vec<f64> {
         .collect()
 }
 
+fn jittered(dir: &Path, name: &str) {
+    let source = "testsrc2=size=64x48:rate=30:duration=1";
+    let times = "settb=1/60000,setpts='N*2000+mod(N*N*977\\,1400)'";
+    let args = ["-f", "lavfi", "-i", source, "-vf", times, "-fps_mode", "passthrough", "-enc_time_base", "1/60000"];
+    make(dir, &[&args[..], &["-pix_fmt", "yuv420p", "base.mp4"]].concat());
+    make(dir, &["-i", "base.mp4", "-c", "copy", "-video_track_timescale", "90000", name]);
+}
+
 fn json(path: &Path) -> Value {
     serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
 }
@@ -114,6 +122,25 @@ fn cleaning_filters_keep_every_frame_at_its_time() {
         assert_eq!(written.len(), times.len(), "{args:?}");
         for (written, source) in written.iter().zip(&times) {
             assert!((written - source).abs() < 0.002, "{args:?}: {written} for {source}");
+        }
+    }
+}
+
+#[test]
+fn cleaning_filters_keep_irregular_frame_times() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    jittered(dir.path(), "j.mp4");
+    let times = frame_times(dir.path(), "j.mp4");
+    assert_eq!(times.len(), 30);
+    for out in ["d.mp4", "d.mov", "d.mkv"] {
+        succeeds(dir.path(), &["deflicker", "j.mp4", "-o", out]);
+        let written = frame_times(dir.path(), out);
+        assert_eq!(written.len(), times.len(), "{out}");
+        for (written, source) in written.iter().zip(&times) {
+            assert!((written - source).abs() < 0.0006, "{out}: {written} for {source}");
         }
     }
 }
@@ -207,4 +234,11 @@ fn a_missing_filter_is_named_and_a_missing_x264_falls_back() {
         .output()
         .unwrap();
     assert_eq!(String::from_utf8_lossy(&probed.stdout).trim(), "mpeg4");
+
+    jittered(dir.path(), "j.mp4");
+    let output = with_ffmpeg(dir.path(), &fake, &["deflicker", "j.mp4", "-o", "j2.mp4"]);
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    for (written, source) in frame_times(dir.path(), "j2.mp4").iter().zip(frame_times(dir.path(), "j.mp4")) {
+        assert!((written - source).abs() < 0.0001, "{written} for {source}");
+    }
 }
