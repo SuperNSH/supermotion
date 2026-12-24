@@ -101,6 +101,7 @@ export * from "./animate";
 export * from "./timeline";
 export * from "./camera";
 export * from "./text";
+export * from "./text-animator";
 export * from "./motion-text";
 export * from "./path";
 export * from "./svg";
@@ -156,7 +157,9 @@ export {
 } from "./styles";
 export { ThemeProvider, type ThemeProviderProps } from "./theme";
 export { AnimatedImage, useMediaInfo, Video, type AnimatedImageProps, type MediaInfo, type VideoProps, type VideoSource } from "./video";
-export { kitCall, readGzipText, useGzipText, useKit, useTextFile, useCsv } from "./kit";
+export { kitCall, readGzipText, useGzipText, useKit, useKitLive, useTextFile, useCsv } from "./kit";
+export { usePathBoolean, usePathOffset, useRoundedPath, type PathBooleanOperation, type PathOffsetOptions } from "./path-tools";
+export { useTextOutline, type TextOutlineData, type TextOutlineOptions } from "./text-outline";
 export type { LoopVolumeCurveBehavior, SoundProps, VoiceDuck } from "./gain";
 
 export type CompositionProps<P extends object = Record<string, unknown>> = {

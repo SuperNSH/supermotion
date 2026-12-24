@@ -1,16 +1,13 @@
-use skia_safe::{
-    Matrix, Paint as SkPaint, PaintJoin, PaintStyle, Path, PathBuilder, PathFillType, PathOp, PathVerb, Point,
-    path_utils::fill_path_with_paint,
-};
+use skia_safe::Matrix;
 
 use super::value::PathValue;
+pub(super) use crate::path_tools::{
+    Contour, Geom, MergeMode, Pt, Vertex, distance, merge_geoms, offset_geoms, round_corners, to_path,
+};
+use crate::path_tools::{KAPPA, NEAR, Segment, mix};
 
-const KAPPA: f64 = 0.5522847498;
 const LENGTH_SAMPLES: usize = 32;
-const NEAR: f64 = 1.0e-6;
-const OUTLINE_PRECISION: f32 = 16.0;
 
-pub(super) type Pt = [f64; 2];
 pub(super) type Mat = [f64; 6];
 pub(super) const IDENTITY: Mat = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
 
@@ -56,58 +53,9 @@ pub(super) fn to_skia_matrix(m: &Mat) -> Matrix {
     Matrix::new_all(m[0] as f32, m[2] as f32, m[4] as f32, m[1] as f32, m[3] as f32, m[5] as f32, 0.0, 0.0, 1.0)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) struct Vertex {
-    pub(super) p: Pt,
-    pub(super) i: Pt,
-    pub(super) o: Pt,
-}
-
-impl Vertex {
-    fn corner(p: Pt) -> Self {
-        Self { p, i: p, o: p }
-    }
-
-    fn is_corner(&self) -> bool {
-        distance(self.p, self.i) < NEAR && distance(self.p, self.o) < NEAR
-    }
-}
-
-#[derive(Clone, Debug, Default, PartialEq)]
-pub(super) struct Contour {
-    pub(super) closed: bool,
-    pub(super) points: Vec<Vertex>,
-}
-
-pub(super) type Geom = Vec<Contour>;
-type Segment = [Pt; 4];
-
 impl Contour {
-    fn segment_count(&self) -> usize {
-        if self.closed { self.points.len() } else { self.points.len().saturating_sub(1) }
-    }
-
-    pub(super) fn segments(&self) -> impl Iterator<Item = Segment> + '_ {
-        (0..self.segment_count()).map(|index| self.segment(index))
-    }
-
-    fn segment(&self, index: usize) -> Segment {
-        let from = self.points[index];
-        let to = self.points[(index + 1) % self.points.len()];
-        [from.p, from.o, to.i, to.p]
-    }
-
     pub(super) fn length(&self) -> f64 {
         self.segments().map(|segment| Arc::of(segment).length()).sum()
-    }
-
-    fn reversed(&self) -> Self {
-        let turn = |vertex: &Vertex| Vertex { p: vertex.p, i: vertex.o, o: vertex.i };
-        let mut points: Vec<Vertex> = self.points.iter().rev().map(turn).collect();
-        if self.closed && !points.is_empty() {
-            points.rotate_right(1);
-        }
-        Self { closed: self.closed, points }
     }
 
     fn slice(&self, from: f64, to: f64) -> Self {
@@ -131,14 +79,6 @@ impl Contour {
         }
         Self { closed: false, points }
     }
-}
-
-pub(super) fn distance(a: Pt, b: Pt) -> f64 {
-    (a[0] - b[0]).hypot(a[1] - b[1])
-}
-
-fn mix(a: Pt, b: Pt, t: f64) -> Pt {
-    [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]
 }
 
 pub(super) fn cubic_at(segment: &Segment, t: f64) -> Pt {
@@ -370,37 +310,6 @@ pub(super) fn trim_geoms(geoms: &mut [&mut Geom], start_pct: f64, end_pct: f64, 
     }
 }
 
-pub(super) fn round_corners(geom: &mut Geom, radius: f64) {
-    if radius.is_nan() || radius <= 0.0 {
-        return;
-    }
-    for contour in geom {
-        let count = contour.points.len();
-        if count < 2 {
-            continue;
-        }
-        let mut points = Vec::with_capacity(count * 2);
-        for (index, vertex) in contour.points.iter().enumerate() {
-            let at_end = !contour.closed && (index == 0 || index == count - 1);
-            if at_end || !vertex.is_corner() {
-                points.push(*vertex);
-                continue;
-            }
-            let before = contour.points[(index + count - 1) % count].p;
-            let after = contour.points[(index + 1) % count].p;
-            let cut = |other: Pt| {
-                let reach = distance(vertex.p, other);
-                if reach > 0.0 { (reach / 2.0).min(radius) / reach } else { 0.0 }
-            };
-            let entry = mix(vertex.p, before, cut(before));
-            let exit = mix(vertex.p, after, cut(after));
-            points.push(Vertex { p: entry, i: entry, o: mix(entry, vertex.p, KAPPA) });
-            points.push(Vertex { p: exit, i: mix(exit, vertex.p, KAPPA), o: exit });
-        }
-        contour.points = points;
-    }
-}
-
 pub(super) fn pucker_bloat(geom: &mut Geom, amount_pct: f64) {
     let amount = amount_pct / 100.0;
     if !amount.is_finite() || amount == 0.0 {
@@ -468,169 +377,12 @@ pub(super) fn zig_zag(geom: &mut Geom, amplitude: f64, ridges: f64, smooth: bool
     }
 }
 
-pub(super) fn signed_area(contour: &Contour) -> f64 {
-    let cross = |a: Pt, b: Pt| a[0] * b[1] - b[0] * a[1];
-    let beside = |[start, first, second, end]: Segment| {
-        let [a, b, c] = [first, second, end].map(|point| [point[0] - start[0], point[1] - start[1]]);
-        cross(start, end) / 2.0 + 0.15 * (cross(a, b) + cross(a, c) + 2.0 * cross(b, c))
-    };
-    contour.segments().map(beside).sum()
-}
-
-pub(super) fn offset_geoms(geoms: &mut [&mut Geom], amount: f64, join: PaintJoin, miter: f64) {
-    if !amount.is_finite() || amount == 0.0 {
-        return;
-    }
-    let solids: Vec<(Path, f64)> = geoms
-        .iter()
-        .flat_map(|geom| geom.iter())
-        .filter(|contour| contour.closed)
-        .map(|contour| (to_path(std::iter::once(contour), false), signed_area(contour)))
-        .collect();
-    for geom in geoms {
-        let mut grown = Vec::new();
-        for contour in geom.iter() {
-            let Some(start) = contour.points.first() else {
-                continue;
-            };
-            let outline = outline_of(contour, amount.abs() * 2.0, join, miter);
-            if !contour.closed {
-                grown.extend(from_path(&outline));
-                continue;
-            }
-            let area = signed_area(contour);
-            let at = Point::new(start.p[0] as f32, start.p[1] as f32);
-            let is_hole = solids
-                .iter()
-                .any(|(solid, other)| other * area < 0.0 && other.abs() > area.abs() && solid.contains(at));
-            let grows = (amount > 0.0) != is_hole;
-            let body = to_path(std::iter::once(contour), false);
-            let operation = if grows { PathOp::Union } else { PathOp::Difference };
-            let result = body.op(&outline, operation).and_then(|path| path.as_winding()).unwrap_or(body);
-            let mut moved = from_path(&result);
-            if moved.iter().map(signed_area).sum::<f64>() * area < 0.0 {
-                moved = moved.iter().map(Contour::reversed).collect();
-            }
-            grown.extend(moved);
-        }
-        **geom = grown;
-    }
-}
-
-fn outline_of(contour: &Contour, width: f64, join: PaintJoin, miter: f64) -> Path {
-    let mut paint = SkPaint::default();
-    paint.set_style(PaintStyle::Stroke).set_stroke_width(width as f32).set_stroke_join(join);
-    paint.set_stroke_miter(miter as f32);
-    let path = to_path(std::iter::once(contour), false);
-    let mut outline = PathBuilder::new();
-    fill_path_with_paint(&path, &paint, &mut outline, None, Matrix::scale((OUTLINE_PRECISION, OUTLINE_PRECISION)));
-    let outline = outline.detach();
-    outline.simplify().and_then(|path| path.as_winding()).unwrap_or(outline)
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum MergeMode {
-    Merge,
-    Add,
-    Subtract,
-    Intersect,
-    Exclude,
-}
-
-pub(super) fn merge_geoms(geoms: &[Geom], mode: MergeMode) -> Result<Geom, String> {
-    let operation = match mode {
-        MergeMode::Merge => return Ok(geoms.concat()),
-        MergeMode::Add => PathOp::Union,
-        MergeMode::Subtract => PathOp::Difference,
-        MergeMode::Intersect => PathOp::Intersect,
-        MergeMode::Exclude => PathOp::XOR,
-    };
-    let mut paths = geoms.iter().map(|geom| to_path(geom, false));
-    let Some(mut merged) = paths.next() else {
-        return Ok(Vec::new());
-    };
-    for path in paths {
-        merged = merged.op(&path, operation).ok_or("a merge of these paths cannot be computed")?;
-    }
-    Ok(from_path(&merged.as_winding().unwrap_or(merged)))
-}
-
-pub(super) fn to_path<'a>(contours: impl IntoIterator<Item = &'a Contour>, even_odd: bool) -> Path {
-    let mut builder =
-        PathBuilder::new_with_fill_type(if even_odd { PathFillType::EvenOdd } else { PathFillType::Winding });
-    let point = |p: Pt| Point::new(p[0] as f32, p[1] as f32);
-    for contour in contours {
-        if contour.points.len() < 2 {
-            continue;
-        }
-        builder.move_to(point(contour.points[0].p));
-        for [start, out, into, end] in contour.segments() {
-            if start == out && into == end {
-                builder.line_to(point(end));
-            } else {
-                builder.cubic_to(point(out), point(into), point(end));
-            }
-        }
-        if contour.closed {
-            builder.close();
-        }
-    }
-    builder.detach()
-}
-
-pub(super) fn from_path(path: &Path) -> Geom {
-    let mut geom: Geom = Vec::new();
-    let mut points: Vec<Vertex> = Vec::new();
-    let flat = |point: &Point| [f64::from(point.x), f64::from(point.y)];
-    let finish = |points: &mut Vec<Vertex>, closed: bool, geom: &mut Geom| {
-        let mut points = std::mem::take(points);
-        if closed && points.len() > 1 && distance(points[0].p, points[points.len() - 1].p) < NEAR {
-            let seam = points.remove(points.len() - 1);
-            points[0].i = seam.i;
-        }
-        if points.len() > 1 {
-            geom.push(Contour { closed, points });
-        }
-    };
-    let bend = |points: &mut Vec<Vertex>, out: Pt, into: Pt, end: Pt| {
-        if let Some(last) = points.last_mut() {
-            last.o = out;
-        }
-        points.push(Vertex { p: end, i: into, o: end });
-    };
-    let quad = |points: &mut Vec<Vertex>, control: Pt, end: Pt| {
-        if let Some(start) = points.last().map(|last| last.p) {
-            bend(points, mix(start, control, 2.0 / 3.0), mix(end, control, 2.0 / 3.0), end);
-        }
-    };
-    for record in path.iter() {
-        let at = record.points();
-        match record.verb() {
-            PathVerb::Move => {
-                finish(&mut points, false, &mut geom);
-                points.push(Vertex::corner(flat(&at[0])));
-            }
-            PathVerb::Line => points.push(Vertex::corner(flat(&at[1]))),
-            PathVerb::Quad => quad(&mut points, flat(&at[1]), flat(&at[2])),
-            PathVerb::Conic => {
-                let mut quads = [Point::default(); 9];
-                let count = Path::convert_conic_to_quads(at[0], at[1], at[2], record.conic_weight(), &mut quads, 2)
-                    .unwrap_or(0);
-                for pair in quads[1..=count * 2].as_chunks::<2>().0 {
-                    quad(&mut points, flat(&pair[0]), flat(&pair[1]));
-                }
-            }
-            PathVerb::Cubic => bend(&mut points, flat(&at[1]), flat(&at[2]), flat(&at[3])),
-            PathVerb::Close => finish(&mut points, true, &mut geom),
-        }
-    }
-    finish(&mut points, false, &mut geom);
-    geom
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use skia_safe::PaintJoin;
+
+    use crate::path_tools::signed_area;
 
     fn square(size: f64) -> Geom {
         rect_geom([0.0, 0.0], [size, size], 0.0, false)

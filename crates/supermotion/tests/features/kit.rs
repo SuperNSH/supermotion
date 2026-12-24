@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 
-use supermotion::{StillJob, render_still};
+use nsh_media::Hardware;
+use supermotion::{FrameSpan, RenderJob, StillJob, render, render_still};
 
 fn still(props: Option<serde_json::Value>) -> Result<Vec<u8>, supermotion::Error> {
     let dir = tempfile::tempdir().expect("a temp dir");
@@ -147,4 +148,61 @@ mount(() => <Composition id="gz" width={64} height={64} fps={30} durationInFrame
     let mut pixels = vec![0u8; reader.output_buffer_size().expect("size")];
     reader.next_frame(&mut pixels).expect("frame");
     assert!(pixels[0] < 30 && pixels[1] > 200 && pixels[2] < 100, "got {:?}", &pixels[..4]);
+}
+
+#[test]
+fn a_live_answer_follows_the_frame_from_any_start_and_for_any_worker_count() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    std::fs::write(dir.path().join("nsh.json"), "{}").expect("nsh.json");
+    let entry = dir.path().join("video.tsx");
+    std::fs::write(
+        &entry,
+        r##"import { mount, View } from "nsh";
+import { Composition, useCurrentFrame, useKit, useKitLive } from "supermotion";
+
+function Comp() {
+  const frame = useCurrentFrame();
+  const live = useKitLive("measure-text", () => ({ text: "I".repeat(frame()), fontSize: 20 }), { width: 0 });
+  const fixed = useKit("measure-text", { text: "I".repeat(40), fontSize: 20 }, { width: 0 });
+  return (
+    <View style={{ width: 320, height: 40, backgroundColor: "#000000" }}>
+      <View style={{ width: live().width, height: 20, backgroundColor: "#ffffff" }} />
+      <View style={{ width: fixed().width, height: 20, backgroundColor: "#ff0000" }} />
+    </View>
+  );
+}
+
+mount(() => <Composition id="live" width={320} height={40} fps={30} durationInFrames={44} component={Comp} />);
+"##,
+    )
+    .expect("write entry");
+
+    let out = dir.path().join("out.png");
+    let mut still = StillJob::new(&entry, &out);
+    still.frame = 40;
+    render_still(&still).expect("renders frame 40");
+    let decoder = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(out).expect("open png")));
+    let mut reader = decoder.read_info().expect("info");
+    let mut pixels = vec![0u8; reader.output_buffer_size().expect("size")];
+    reader.next_frame(&mut pixels).expect("frame");
+    let width_of = |row: usize| pixels[row * 320 * 4..(row + 1) * 320 * 4].chunks(4).filter(|p| p[0] > 128).count();
+    assert!(width_of(30) > 0, "the fixed bar is painted");
+    assert_eq!(width_of(10), width_of(30), "the live answer at frame 40 is the one for frame 40");
+
+    let hashes = |workers: usize, frames: Option<FrameSpan>, name: &str| -> Vec<String> {
+        let hash_path = dir.path().join(format!("{name}.txt"));
+        let mut job = RenderJob::new(&entry, dir.path().join(format!("{name}.mp4")));
+        job.concurrency = Some(workers);
+        job.frames = frames;
+        job.frame_hashes = Some(hash_path.clone());
+        job.hardware = Hardware::Software;
+        render(&job, |_| {}).expect("renders");
+        std::fs::read_to_string(hash_path).expect("reads hashes").lines().map(str::to_owned).collect()
+    };
+    let one = hashes(1, None, "one");
+    assert_eq!(one.len(), 44);
+    assert_eq!(one, hashes(4, None, "four"));
+    let alone = hashes(1, Some("40-40".parse().expect("a span")), "alone");
+    assert_eq!(alone.len(), 1);
+    assert_eq!(alone[0].split_whitespace().last(), one[40].split_whitespace().last());
 }

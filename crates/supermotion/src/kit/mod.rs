@@ -17,6 +17,7 @@ mod files;
 mod fonts;
 mod lottie;
 mod media;
+mod path;
 mod tex;
 pub(crate) mod text;
 pub(crate) mod three;
@@ -39,7 +40,7 @@ const SHARED_CALLS: &[&str] = &[
     "cast-frames",
 ];
 
-const FONT_SHARED_CALLS: &[&str] = &["measure-text", "text-units", "fit-text", "text-fit"];
+const FONT_SHARED_CALLS: &[&str] = &["measure-text", "text-units", "fit-text", "text-fit", "text-outline"];
 
 type Answer = Result<Value, String>;
 
@@ -155,6 +156,8 @@ impl Kit {
                 "three-text" => return Ok(json!({ "outline": "", "count": 0 })),
                 "tex-layout" => return Ok(json!({ "width": 0.0, "height": 0.0, "depth": 0.0, "paths": [] })),
                 "lottie-info" => return Ok(Value::Null),
+                "text-outline" => return Ok(json!({ "contours": [], "glyphEnds": [], "advance": 0.0 })),
+                "path-tool" => return Ok(json!([])),
                 _ => {}
             }
         }
@@ -180,6 +183,7 @@ impl Kit {
     fn run(&self, name: &str, args: &Value) -> Result<Value, String> {
         [
             text::run,
+            path::run,
             audio::run,
             code::run,
             media::run,

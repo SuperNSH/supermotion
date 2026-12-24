@@ -1,4 +1,4 @@
-import type { CanvasRenderingContext2D, TextStyle } from "nsh";
+import type { CanvasRenderingContext2D, TextStyle, ViewStyle } from "nsh";
 
 import { fontVariantOf } from "./style";
 
@@ -136,4 +136,39 @@ export function setCanvasFont(context: CanvasRenderingContext2D, font: Font): vo
   context.font = `${italic}${caps}${font.fontWeight} ${font.fontSize}px ${canvasFamily(font.fontFamily ?? "Inter")}`;
   const numeric = variants.filter((name) => name !== "small-caps").join(" ");
   context.fontVariantNumeric = numeric === "" ? "normal" : numeric;
+}
+
+export type Placed = { unit: TextUnit; index: number };
+
+export function content(component: string, value: unknown, name = "children"): string {
+  if (typeof value !== "string") fail(component, `${name} must be a string, not ${String(value)}`);
+  return value;
+}
+
+export function textBy(component: string, value: string): TextBy {
+  if (value === "char" || value === "word" || value === "line") return value;
+  return fail(component, `by must be char, word or line, not "${value}"`);
+}
+
+export function placedStyle(unit: TextUnit, font: Font): TextStyle {
+  return {
+    ...textStyle(font),
+    position: "absolute",
+    left: unit.x,
+    top: unit.y,
+    width: unit.width + font.fontSize,
+    height: unit.height,
+    numberOfLines: 1,
+    textAlign: "left",
+  };
+}
+
+export function containerStyle(value: TextLayout | null): ViewStyle {
+  if (value === null) return { position: "relative" };
+  return { position: "relative", width: value.width, height: value.height };
+}
+
+export function inked(value: TextLayout | null): Placed[] {
+  if (value === null) return [];
+  return value.units.flatMap((unit, index) => (unit.text.trim() === "" ? [] : [{ unit, index }]));
 }

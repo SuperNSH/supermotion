@@ -1,19 +1,28 @@
-import { Canvas, host, Text, View, type CanvasRenderingContext2D, type JSX, type TextStyle, type ViewStyle } from "nsh";
+import { Canvas, computed, host, Text, View, type CanvasRenderingContext2D, type JSX, type TextStyle, type ViewStyle } from "nsh";
 
 import { graphemes } from "./graphemes";
 import { ConfigContext, FrameContext } from "./host";
 import { useKit } from "./kit";
 import { interpolate, random } from "./math";
+import { createRandom } from "./noise";
+import { parsePath, pathLength, pointAtLength, tangentAtLength, type PathData, type PathInput } from "./path";
+import { lineCurve } from "./path-grammar";
 import {
   atLeast,
+  containerStyle,
+  content,
   fail,
   finite,
+  inked,
   kitArgs,
+  placedStyle,
   positive,
   resolveFont,
   setCanvasFont,
+  textBy,
   textStyle,
   type Font,
+  type Placed,
   type TextBy,
   type TextFont,
   type TextLayout,
@@ -96,6 +105,9 @@ export type ScrambleProps = TextFont & {
   delay?: number;
   durationInFrames?: number;
   charset?: string;
+  from?: "start" | "end" | "center" | "random";
+  seed?: number;
+  by?: "char" | "word";
 };
 
 export type OutlineTextProps = TextFont & {
@@ -139,12 +151,15 @@ export type RollingTextProps = TextFont & {
 
 export type TextPathProps = TextFont & {
   children: string;
-  points: [number, number][];
+  points?: [number, number][];
+  d?: PathInput;
   width: number;
   height: number;
   progress?: number | (() => number);
   offset?: number;
 };
+
+type ScrambleFrom = NonNullable<ScrambleProps["from"]>;
 
 type Pose = {
   opacity: number;
@@ -155,10 +170,9 @@ type Pose = {
   blur: number;
 };
 
-type Placed = { unit: TextUnit; index: number };
-
 const DEFAULT_STAGGER: Record<TextBy, number> = { char: 2, word: 5, line: 12 };
 const DEFAULT_CHARSET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789!@#$%&*+?";
+const SCRAMBLE_FROM = ["start", "end", "center", "random"];
 const FILL: ViewStyle = { position: "absolute", left: 0, top: 0, width: "100%", height: "100%" };
 const REST: Pose = { opacity: 1, x: 0, y: 0, scale: 1, rotateX: 0, blur: 0 };
 const HIDDEN: Pose = { opacity: 0, x: 0, y: 0, scale: 1, rotateX: 0, blur: 0 };
@@ -183,42 +197,9 @@ function unitInterval(component: string, name: string, value: number): number {
   return value;
 }
 
-function content(component: string, value: unknown, name = "children"): string {
-  if (typeof value !== "string") fail(component, `${name} must be a string, not ${String(value)}`);
-  return value;
-}
-
-function textBy(component: string, value: string): TextBy {
-  if (value === "char" || value === "word" || value === "line") return value;
-  return fail(component, `by must be char, word or line, not "${value}"`);
-}
-
 function textPreset(component: string, value: string): TextPreset {
   if ((textPresets as readonly string[]).includes(value)) return value as TextPreset;
   return fail(component, `preset must be one of ${textPresets.join(", ")}, not "${value}"`);
-}
-
-function placedStyle(unit: TextUnit, font: Font): TextStyle {
-  return {
-    ...textStyle(font),
-    position: "absolute",
-    left: unit.x,
-    top: unit.y,
-    width: unit.width + font.fontSize,
-    height: unit.height,
-    numberOfLines: 1,
-    textAlign: "left",
-  };
-}
-
-function containerStyle(value: TextLayout | null): ViewStyle {
-  if (value === null) return { position: "relative" };
-  return { position: "relative", width: value.width, height: value.height };
-}
-
-function inked(value: TextLayout | null): Placed[] {
-  if (value === null) return [];
-  return value.units.flatMap((unit, index) => (unit.text.trim() === "" ? [] : [{ unit, index }]));
 }
 
 function colored(font: Font, props: TextFont): () => Font {
@@ -630,11 +611,35 @@ export function NumberWheel(props: NumberWheelProps): JSX.Element {
   return <View style={{ flexDirection: "row", alignItems: "center" }}>{cells}</View>;
 }
 
-function scrambled(characters: string[], resolveAt: number[], charset: string[], frame: number): string {
+function scrambleUnits(characters: string[], by: "char" | "word"): number[] {
+  if (by === "char") return characters.map((_, index) => index);
+  let word = -1;
+  return characters.map((character, index) => {
+    if (character.trim() !== "" && (index === 0 || characters[index - 1].trim() === "")) word++;
+    return Math.max(word, 0);
+  });
+}
+
+function settleRanks(total: number, from: ScrambleFrom, seed: number): number[] {
+  const order = Array.from({ length: total }, (_, index) => index);
+  if (from === "end") return order.reverse();
+  if (from === "center") return order.map((index) => Math.floor(Math.abs(index - (total - 1) / 2)));
+  if (from === "random") return createRandom(seed).shuffle(order);
+  return order;
+}
+
+function scrambled(
+  characters: string[],
+  resolveAt: number[],
+  charset: string[],
+  frame: number,
+  seed: number | undefined,
+): string {
+  const prefix = seed === undefined ? "" : `${seed}:`;
   let out = "";
   characters.forEach((character, index) => {
     if (character.trim() === "" || frame >= resolveAt[index]) out += character;
-    else out += charset[Math.floor(random(`${index}:${Math.floor(frame)}`) * charset.length)];
+    else out += charset[Math.floor(random(`${prefix}${index}:${Math.floor(frame)}`) * charset.length)];
   });
   return out;
 }
@@ -648,10 +653,19 @@ export function Scramble(props: ScrambleProps): JSX.Element {
   const charset = graphemes(props.charset ?? DEFAULT_CHARSET);
   if (charset.length === 0) fail(component, "charset must not be empty");
   const characters = graphemes(text);
-  const resolveAt = characters.map((_, index) => delay + ((index + 1) * duration) / characters.length);
+  const from = props.from ?? "start";
+  if (!SCRAMBLE_FROM.includes(from)) fail(component, `from must be one of ${SCRAMBLE_FROM.join(", ")}, not "${from}"`);
+  const by = props.by ?? "char";
+  if (by !== "char" && by !== "word") fail(component, `by must be char or word, not "${by}"`);
+  const seed = optionalWhole(component, "seed", props.seed, 0);
+  const units = scrambleUnits(characters, by);
+  const total = Math.max(...units, -1) + 1;
+  const ranks = settleRanks(total, from, seed ?? 0);
+  const steps = Math.max(...ranks, -1) + 1;
+  const resolveAt = units.map((unit) => delay + ((ranks[unit] + 1) * duration) / steps);
   const frame = FrameContext().frame;
   const painted = colored(font, props);
-  return <Text style={textStyle(painted())}>{scrambled(characters, resolveAt, charset, frame())}</Text>;
+  return <Text style={textStyle(painted())}>{scrambled(characters, resolveAt, charset, frame(), seed)}</Text>;
 }
 
 function canvasSize(layout: TextLayout, pad: number): ViewStyle {
@@ -878,40 +892,35 @@ export function RollingText(props: RollingTextProps): JSX.Element {
   );
 }
 
-type PathSample = { x: number; y: number; angle: number };
-
-function pathSampler(points: [number, number][]): { length: number; at: (distance: number) => PathSample } {
-  const lengths = [0];
-  for (let index = 1; index < points.length; index++) {
-    const [ax, ay] = points[index - 1];
-    const [bx, by] = points[index];
-    const step = Math.hypot(bx - ax, by - ay);
-    if (step === 0) fail("TextPath", `points ${index - 1} and ${index} are the same point`);
-    lengths.push(lengths[index - 1] + step);
+function polyline(points: [number, number][]): PathData {
+  if (!Array.isArray(points) || points.length < 2) fail("TextPath", "points needs at least two points");
+  for (const [x, y] of points) {
+    finite("TextPath", "point x", x);
+    finite("TextPath", "point y", y);
   }
-  const length = lengths[lengths.length - 1];
-  const at = (distance: number): PathSample => {
-    const along = Math.min(length, Math.max(0, distance));
-    let segment = 1;
-    while (segment < points.length - 1 && lengths[segment] < along) segment++;
-    const [ax, ay] = points[segment - 1];
-    const [bx, by] = points[segment];
-    const span = lengths[segment] - lengths[segment - 1];
-    const t = (along - lengths[segment - 1]) / span;
-    return {
-      x: ax + (bx - ax) * t,
-      y: ay + (by - ay) * t,
-      angle: (Math.atan2(by - ay, bx - ax) * 180) / Math.PI,
-    };
-  };
-  return { length, at };
+  const curves = points.slice(1).map(([x, y], index) => {
+    const [px, py] = points[index];
+    if (x === px && y === py) fail("TextPath", `points ${index} and ${index + 1} are the same point`);
+    return lineCurve(px, py, x, y);
+  });
+  return [{ x: points[0][0], y: points[0][1], curves, closed: false }];
 }
 
-function checkOnPath(value: TextLayout, path: { length: number }, offset: number): void {
+function trackOf(props: TextPathProps): { data: PathData; length: number } {
+  const { points, d } = props;
+  if ((points === undefined) === (d === undefined)) fail("TextPath", "give either points or d, one of the two");
+  const data = d === undefined ? polyline(points as [number, number][]) : typeof d === "string" ? parsePath(d) : d;
+  const length = pathLength(data);
+  const awaitingAnswer = Array.isArray(d) && d.length === 0;
+  if (!(length > 0) && !awaitingAnswer) fail("TextPath", "d must trace a path with length");
+  return { data, length };
+}
+
+function checkOnPath(value: TextLayout, length: number, offset: number): void {
   const needed = offset + value.width;
-  if (needed > path.length) {
+  if (needed > length) {
     host.post("supermotion:cancel-render", {
-      message: `TextPath: the text needs ${needed.toFixed(1)} points of path, but the path is ${path.length.toFixed(1)} points long`,
+      message: `TextPath: the text needs ${needed.toFixed(1)} points of path, but the path is ${length.toFixed(1)} points long`,
     });
   }
 }
@@ -920,32 +929,30 @@ export function TextPath(props: TextPathProps): JSX.Element {
   const component = "TextPath";
   const text = content(component, props.children);
   const font = resolveFont(component, props);
-  if (!Array.isArray(props.points) || props.points.length < 2) fail(component, "points needs at least two points");
-  for (const [x, y] of props.points) {
-    finite(component, "point x", x);
-    finite(component, "point y", y);
-  }
-  const path = pathSampler(props.points);
-  if (!(path.length > 0)) fail(component, "points must trace a path with length");
+  const track = computed(() => trackOf(props));
   const width = positive(component, "width", props.width);
   const height = positive(component, "height", props.height);
   const offset = finite(component, "offset", props.offset ?? 0);
   const revealed = (): number => {
     const progress = typeof props.progress === "function" ? props.progress() : (props.progress ?? 1);
-    return unitInterval(component, "progress", progress) * path.length;
+    return unitInterval(component, "progress", progress) * track().length;
   };
   const painted = colored(font, props);
   const estimate = estimateLayout(font, text, "char");
   const measured = useKit<TextLayout | null>("text-units", kitArgs(font, text, { by: "char" }), null);
   const placed = (): Placed[] => {
+    const { length } = track();
+    if (length === 0) return [];
     const answer = measured();
-    if (answer !== null) checkOnPath(answer, path, offset);
+    if (answer !== null) checkOnPath(answer, length, offset);
     return inked(answer ?? estimate);
   };
   return (
     <View style={{ position: "relative", width, height }}>
       {placed().map(({ unit }) => {
-        const sample = path.at(offset + unit.x + unit.width / 2);
+        const along = offset + unit.x + unit.width / 2;
+        const sample = pointAtLength(track().data, along);
+        const { angle } = tangentAtLength(track().data, along);
         const boxWidth = unit.width + font.fontSize;
         return (
           <Text
@@ -958,8 +965,8 @@ export function TextPath(props: TextPathProps): JSX.Element {
               height: unit.height,
               numberOfLines: 1,
               textAlign: "center",
-              transform: `rotate(${sample.angle}deg)`,
-              opacity: offset + unit.x + unit.width / 2 <= revealed() ? 1 : 0,
+              transform: `rotate(${angle}deg)`,
+              opacity: along <= revealed() ? 1 : 0,
             }}
           >
             {unit.text}

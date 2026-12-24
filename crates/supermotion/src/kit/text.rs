@@ -2,13 +2,14 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use nsh_core::{FontVariant, TextAlign};
-use nsh_render::{FontRegistry, ShapedBox, TextShape, TextShaper};
+use nsh_render::{DEFAULT_FONT_FAMILY, FontRegistry, ShapedBox, TextShape, TextShaper};
 use serde_json::{Value, json};
 use unicode_segmentation::UnicodeSegmentation;
 
 use super::Kit;
 
 const FIT_STEPS: u32 = 20;
+const MAX_OUTLINE_CHARS: usize = 2000;
 
 pub(super) fn run(name: &str, args: &Value, kit: &Kit) -> Option<Result<Value, String>> {
     match name {
@@ -16,6 +17,7 @@ pub(super) fn run(name: &str, args: &Value, kit: &Kit) -> Option<Result<Value, S
         "text-units" => Some(units(args, kit)),
         "fit-text" => Some(fit(args, kit)),
         "text-fit" => Some(text_fit(args, kit)),
+        "text-outline" => Some(outline(args, kit)),
         _ => None,
     }
 }
@@ -114,6 +116,26 @@ fn measure(args: &Value, kit: &Kit) -> Result<Value, String> {
         "descent": shaped.descent,
         "lines": lines,
     }))
+}
+
+fn outline(args: &Value, kit: &Kit) -> Result<Value, String> {
+    const CALL: &str = "useTextOutline";
+    let fonts = registry(kit, CALL)?;
+    let size = font_size(args, CALL)?;
+    let shape = shape_of(args, CALL, size)?;
+    if shape.text.contains(['\n', '\r']) {
+        return Err(format!("{CALL}: text must be one line"));
+    }
+    let length = shape.text.chars().count();
+    if length > MAX_OUTLINE_CHARS {
+        return Err(format!("{CALL}: text must be at most {MAX_OUTLINE_CHARS} characters, not {length}"));
+    }
+    let family = shape.family.as_deref().unwrap_or(DEFAULT_FONT_FAMILY);
+    let found =
+        fonts.text_outline(&shape.text, family, shape.font_weight, size).map_err(|error| format!("{CALL}: {error}"))?;
+    let contours: Vec<Vec<f32>> =
+        found.contours.iter().map(|contour| contour.iter().flat_map(|&[x, y]| [x, -y]).collect()).collect();
+    Ok(json!({ "contours": contours, "glyphEnds": found.glyph_ends, "advance": found.advance }))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

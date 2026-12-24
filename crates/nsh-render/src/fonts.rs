@@ -138,6 +138,7 @@ impl FontRegistry {
 #[non_exhaustive]
 pub struct TextOutline {
     pub contours: Vec<Vec<[f32; 2]>>,
+    pub glyph_ends: Vec<usize>,
     pub advance: f32,
 }
 
@@ -174,7 +175,7 @@ impl FontRegistry {
     pub fn text_outline(&self, text: &str, family: &str, weight: u16, size: f32) -> Result<TextOutline, String> {
         let font = Font::from_typeface(self.outline_face(family, weight)?, OUTLINE_EM);
         let scale = size / OUTLINE_EM;
-        let mut outline = TextOutline { contours: Vec::new(), advance: 0.0 };
+        let mut outline = TextOutline { contours: Vec::new(), glyph_ends: Vec::new(), advance: 0.0 };
         for character in text.chars() {
             let glyph = font.unichar_to_glyph(character as Unichar);
             if glyph == 0 {
@@ -185,6 +186,7 @@ impl FontRegistry {
             if let Some(path) = font.get_path(glyph) {
                 flatten(&path, outline.advance, scale, &mut outline.contours);
             }
+            outline.glyph_ends.push(outline.contours.len());
             outline.advance += width[0] * scale;
         }
         Ok(outline)

@@ -17,6 +17,7 @@ mod images;
 mod layer_cache;
 pub mod lottie;
 mod painter;
+mod path_tools;
 pub mod runtime_shader;
 mod svg_cost;
 mod svg_motion;
@@ -36,6 +37,7 @@ pub use lottie::{
 };
 pub use nsh_scene::display::ParagraphLayout as SkiaTextLayout;
 pub use painter::{Painter, SkiaImageContext, SkiaImageSource, TextureSource};
+pub use path_tools::{OffsetJoin, PathBoolean, Subpath, combine_paths, offset_path, round_path};
 pub use skia_safe::Image as SkiaImage;
 pub use svg_motion::{MOVED_SVG, MovingSvg, is_animated as is_animated_svg};
 pub use text::{ShapedBox, ShapedLine, ShapedText, SkiaPrepared, SkiaTextEngine, TextArea, TextShape, TextShaper};
