@@ -296,19 +296,29 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p dist
-          built=()
+          releases="$(gh release list --limit 1000 --json tagName --jq '.[].tagName')"
+          built=0
+          files=()
+          kept=()
           missing=()
           for target in aarch64-apple-darwin x86_64-apple-darwin x86_64-unknown-linux-gnu \
             aarch64-unknown-linux-gnu x86_64-pc-windows-msvc aarch64-pc-windows-msvc; do
             archive="supermotion-latest-$target.tar.gz"
             case "$target" in *windows*) archive="supermotion-latest-$target.zip" ;; esac
             if [ -s "dist/$archive" ] && [ -s "dist/$archive.sha256" ]; then
-              built+=("dist/$archive" "dist/$archive.sha256")
+              built=$((built + 1))
+              files+=("dist/$archive" "dist/$archive.sha256")
+            # why: GitHub drops a job that no macOS runner takes in time, and that must not remove the target from the release.
+            elif grep -qxF latest <<< "$releases" \
+              && gh release download latest --dir old --pattern "$archive" --pattern "$archive.sha256" \
+              && [ -s "old/$archive" ] && [ -s "old/$archive.sha256" ]; then
+              files+=("old/$archive" "old/$archive.sha256")
+              kept+=("$target")
             else
               missing+=("$target")
             fi
           done
-          if [ "${#built[@]}" -eq 0 ]; then
+          if [ "$built" -eq 0 ]; then
             echo "no target was built, so the latest release stays as it is" >&2
             exit 1
           fi
@@ -324,13 +334,16 @@ jobs:
             echo '```sh'
             echo "curl -fsSL https://raw.githubusercontent.com/$GH_REPO/master/install.sh | SUPERMOTION_VERSION=latest sh"
             echo '```'
+            if [ "${#kept[@]}" -gt 0 ]; then
+              echo
+              echo "Not built for this commit, so these are from an earlier one: ${kept[*]}."
+            fi
             if [ "${#missing[@]}" -gt 0 ]; then
               echo
               echo "Not built for this commit: ${missing[*]}."
             fi
           } > notes.md
 
-          releases="$(gh release list --limit 1000 --json tagName --jq '.[].tagName')"
           if grep -qxF latest <<< "$releases"; then
             gh release delete latest --yes
           fi
@@ -340,5 +353,5 @@ jobs:
             gh api --method DELETE "repos/$GH_REPO/git/refs/tags/latest"
           fi
           # why: a prerelease never becomes GitHub's /releases/latest, which install.sh reads to find a versioned release.
-          gh release create latest "${built[@]}" --target "$GITHUB_SHA" --prerelease \
+          gh release create latest "${files[@]}" --target "$GITHUB_SHA" --prerelease \
             --title "Latest build ($short)" --notes-file notes.md

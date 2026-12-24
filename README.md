@@ -66,7 +66,7 @@ irm https://raw.githubusercontent.com/SuperNSH/supermotion/master/install.ps1 | 
 Both take the newest versioned release, or the latest build of `master` while there is none. `SUPERMOTION_VERSION` chooses:
 `latest` for the build of `master`, or a version such as `0.1.0`. The builds are for macOS, Linux (glibc 2.35 or newer) and
 Windows, each on x86-64 and arm64. Each one has rendered a short video on its own platform, but a build of `master` does not wait for
-the full tests.
+the full tests. When a platform's build fails, `latest` keeps the previous one, and the release says so.
 
 From source:
 
