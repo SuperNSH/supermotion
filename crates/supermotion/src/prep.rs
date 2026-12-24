@@ -91,6 +91,7 @@ struct Clip {
     frames: usize,
     duration: f64,
     rate: f64,
+    last_held: f64,
 }
 
 struct PrepCache {
@@ -170,7 +171,9 @@ fn measure(job: &Job) -> Result<Clip, Error> {
     let duration = source.duration().filter(|duration| *duration > 0.0);
     let from = job.from.unwrap_or(0.0);
     let to = job.to.unwrap_or(f64::INFINITY);
-    let frames = source.pts.iter().filter(|time| **time >= from - 1e-6 && **time < to - 1e-6).count();
+    let first = source.pts.partition_point(|time| *time < from - 1e-6);
+    let past = source.pts.partition_point(|time| *time < to - 1e-6);
+    let frames = past.saturating_sub(first);
     if frames == 0 {
         return Err(Error::invalid(format!("{} has no frame in the chosen part", job.input.display())));
     }
@@ -179,7 +182,9 @@ fn measure(job: &Job) -> Result<Clip, Error> {
     if duration.min(to) - from > LONGEST_WHOLE_CLIP {
         return Err(Error::invalid("prep takes at most 10 minutes at a time: choose a part with --from and --to"));
     }
-    Ok(Clip { frames, duration, rate: source.frames() as f64 / duration })
+    let end = source.pts.get(past).copied().unwrap_or(duration);
+    let rate = frames as f64 / (end - source.pts[first]);
+    Ok(Clip { frames, duration, rate, last_held: end - source.pts[past - 1] })
 }
 
 fn hash(path: &Path) -> Result<String, Error> {
@@ -255,7 +260,11 @@ fn transcode(job: &Job, clip: &Clip, partial: &Path) -> Result<(), Error> {
                 SlowMode::Motion => "mci",
             };
             // why: minterpolate drops the frames it cannot look ahead of, so the last one is repeated for it.
-            format!("tpad=stop_mode=clone:stop=3,setpts={factor}*PTS,minterpolate=fps={}:mi_mode={mode}", clip.rate)
+            let held = clip.last_held + 3.0 / clip.rate;
+            format!(
+                "tpad=stop_mode=clone:stop_duration={held:.6},setpts={factor}*PTS,minterpolate=fps={}:mi_mode={mode}",
+                clip.rate
+            )
         }
         Filter::Stabilize => "deshake".to_owned(),
         Filter::Denoise { strength } => match strength {

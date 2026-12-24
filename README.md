@@ -257,7 +257,7 @@ Writes word-timed captions from an audio file with whisper.cpp (`whisper-cli`, w
 
 Runs one of ffmpeg's slow filters over a clip once and saves the result, which the composition then uses like any other file.
 
-- `slowmo CLIP --factor 4 -o slow.mp4`: 2 to 8 times slower, at the clip's own frame rate, with no sound. `--mode motion` (default) follows moving things; `--mode blend` cross-fades.
+- `slowmo CLIP --factor 4 -o slow.mp4`: 2 to 8 times slower, at the average frame rate of the frames it takes, with no sound. `--mode motion` (default) follows moving things; `--mode blend` cross-fades.
 - `stabilize`, `denoise` (`--strength light|medium|strong`, medium by default) and `deflicker`: every frame keeps its time, and sound is re-encoded as AAC.
 - `scenes CLIP -o cuts.json`: `{"kind":"supermotion-scenes","version":1,"duration":12.5,"cuts":[{"t":2.4024,"score":14.2}]}`, where `t` is the first frame of a new shot in seconds on the clip's clock.
 

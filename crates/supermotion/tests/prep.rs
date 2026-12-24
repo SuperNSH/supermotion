@@ -146,6 +146,30 @@ fn cleaning_filters_keep_irregular_frame_times() {
 }
 
 #[test]
+fn slow_motion_of_a_part_of_an_uneven_clip_keeps_all_of_it() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let source = "testsrc2=size=64x48:rate=30:duration=2";
+    let uneven = "select='lt(n\\,30)+not(mod(n\\,6))'";
+    let args = ["-f", "lavfi", "-i", source, "-vf", uneven, "-fps_mode", "passthrough", "-pix_fmt", "yuv420p"];
+    make(dir.path(), &[&args[..], &["vfr.mp4"]].concat());
+    let times = frame_times(dir.path(), "vfr.mp4");
+    assert_eq!(times.len(), 35);
+    for mode in ["motion", "blend"] {
+        for (part, frames, rate) in [(["--from", "1s"], 10, 6.0), (["--to", "1s"], 60, 30.0)] {
+            let args = ["slowmo", "vfr.mp4", "--factor", "2", "--mode", mode, part[0], part[1], "-o", "s.mp4"];
+            succeeds(dir.path(), &args);
+            let written = frame_times(dir.path(), "s.mp4");
+            assert_eq!(written.len(), frames, "{mode} {part:?}: {written:?}");
+            let step = (written[frames - 1] - written[0]) / (frames - 1) as f64;
+            assert!((1.0 / step - rate).abs() < rate * 0.01, "{mode} {part:?}: {} frames a second", 1.0 / step);
+        }
+    }
+}
+
+#[test]
 fn a_two_colour_clip_has_one_cut() {
     if !have_ffmpeg() {
         return;
