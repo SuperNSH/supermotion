@@ -128,6 +128,7 @@ export type Material3D = {
   unlit?: boolean;
   blending?: Blending3D;
   map?: TextureSource3D;
+  matcap?: TextureSource3D;
   emissiveMap?: TextureSource3D;
   normalMap?: TextureSource3D;
   roughnessMap?: TextureSource3D;
@@ -1492,6 +1493,7 @@ function materialJson(component: string, material: Material3D | null | undefined
     unlit: material.unlit ?? null,
     blending: material.blending ?? null,
     map: textureSourceJson(component, "material map", material.map),
+    matcap: textureSourceJson(component, "material matcap", material.matcap),
     emissiveMap: textureSourceJson(component, "material emissiveMap", material.emissiveMap),
     normalMap: textureSourceJson(component, "material normalMap", material.normalMap),
     roughnessMap: textureSourceJson(component, "material roughnessMap", material.roughnessMap),

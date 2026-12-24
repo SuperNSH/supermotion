@@ -1171,6 +1171,7 @@ fn material_over(base: Material, value: Option<&Value>, assets: &mut dyn Assets)
         },
     };
     replace_map(&mut material.texture, texture_field(fields.get("map"), "material map", false, assets)?);
+    replace_map(&mut material.matcap, texture_field(fields.get("matcap"), "material matcap", false, assets)?);
     let emissive_map = texture_field(fields.get("emissiveMap"), "material emissiveMap", false, assets)?;
     if emissive_map.is_some() && !has_explicit_emissive && material.emissive == Vec3::ZERO {
         material.emissive = Vec3::ONE;

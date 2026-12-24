@@ -5453,7 +5453,7 @@ impl Cache {
     fn get_draw_maps(&self, material: &Material) -> Option<DrawMaps> {
         let slots: [Option<&Arc<Texture>>; 5] = [
             material.texture.as_ref(),
-            material.emissive_map.as_ref(),
+            material.matcap.as_ref().or(material.emissive_map.as_ref()),
             material.normal_map.as_ref(),
             material.roughness_map.as_ref(),
             material.ao_map.as_ref(),
@@ -5501,7 +5501,7 @@ impl Cache {
     fn draw_maps(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, material: &Material) -> DrawMaps {
         let slots: [Option<&Arc<Texture>>; 5] = [
             material.texture.as_ref(),
-            material.emissive_map.as_ref(),
+            material.matcap.as_ref().or(material.emissive_map.as_ref()),
             material.normal_map.as_ref(),
             material.roughness_map.as_ref(),
             material.ao_map.as_ref(),
@@ -6443,6 +6443,7 @@ fn same_surface_maps(a: &Material, b: &Material) -> bool {
 
 fn same_material(a: &Material, b: &Material) -> bool {
     same_opt_tex(&a.texture, &b.texture)
+        && same_opt_tex(&a.matcap, &b.matcap)
         && same_opt_tex(&a.emissive_map, &b.emissive_map)
         && same_opt_tex(&a.normal_map, &b.normal_map)
         && same_opt_tex(&a.roughness_map, &b.roughness_map)
@@ -6877,14 +6878,15 @@ fn push_draw(bytes: &mut Vec<u8>, material: &Material, matrix: &Mat4, mirrored: 
         material.iridescence_thickness,
         material.normal_scale,
     ));
+    let glow_slot = material.matcap.as_ref().or(material.emissive_map.as_ref());
     let albedo_repeat = material.texture.as_ref().map_or(Vec2::ONE, |t| t.repeat);
-    let emissive_repeat = material.emissive_map.as_ref().map_or(Vec2::ONE, |t| t.repeat);
+    let emissive_repeat = glow_slot.map_or(Vec2::ONE, |t| t.repeat);
     let normal_repeat = material.normal_map.as_ref().map_or(Vec2::ONE, |t| t.repeat);
     let rough_repeat = material.roughness_map.as_ref().map_or(Vec2::ONE, |t| t.repeat);
     draw.f32s(&[albedo_repeat.x, albedo_repeat.y, emissive_repeat.x, emissive_repeat.y]);
     draw.f32s(&[normal_repeat.x, normal_repeat.y, rough_repeat.x, rough_repeat.y]);
     draw.f32s(&uv_xform(material.texture.as_ref()));
-    draw.f32s(&uv_xform(material.emissive_map.as_ref()));
+    draw.f32s(&uv_xform(glow_slot));
     draw.f32s(&uv_xform(material.normal_map.as_ref()));
     draw.f32s(&uv_xform(material.roughness_map.as_ref()));
     draw.f32s(&uv_xform(material.ao_map.as_ref()));
@@ -6901,13 +6903,14 @@ fn push_draw(bytes: &mut Vec<u8>, material: &Material, matrix: &Mat4, mirrored: 
         | (u32::from(material.clip_plane.is_some()) << 10)
         | (u32::from(material.point_disc) << 11)
         | ((material.toon_steps & 31) << 12)
-        | (uv_set(material.emissive_map.as_ref()) << 17)
+        | (uv_set(glow_slot) << 17)
         | (uv_set(material.normal_map.as_ref()) << 18)
         | (uv_set(material.roughness_map.as_ref()) << 19)
         | (uv_set(material.ao_map.as_ref()) << 20)
         | (u32::from(material.surface_maps.is_some()) << 21)
         | (u32::from(material.smooth_clearcoat) << 22)
-        | (u32::from(material.uv_anisotropy) << 23);
+        | (u32::from(material.uv_anisotropy) << 23)
+        | (u32::from(material.matcap.is_some()) << 24);
     draw.u32s(&[mode, u32::from(material.wireframe), u32::from(material.double_sided), bits]);
     draw.vec4(material.clip_plane.map_or(Vec4::ZERO, |plane| plane / plane.truncate().length()));
     draw.f32s(&[

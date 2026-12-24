@@ -904,6 +904,7 @@ pub struct Material {
     pub blending: Blending,
     pub alpha_mode: AlphaMode,
     pub texture: Option<Arc<Texture>>,
+    pub matcap: Option<Arc<Texture>>,
     pub emissive_map: Option<Arc<Texture>>,
     pub normal_map: Option<Arc<Texture>>,
     pub normal_scale: f32,
@@ -960,6 +961,7 @@ impl Default for Material {
             blending: Blending::Normal,
             alpha_mode: AlphaMode::Auto,
             texture: None,
+            matcap: None,
             emissive_map: None,
             normal_map: None,
             normal_scale: 1.0,
@@ -1012,7 +1014,8 @@ impl Material {
     }
 
     pub fn has_extra_maps(&self) -> bool {
-        self.emissive_map.is_some()
+        self.matcap.is_some()
+            || self.emissive_map.is_some()
             || self.normal_map.is_some()
             || self.roughness_map.is_some()
             || self.ao_map.is_some()
@@ -1104,6 +1107,7 @@ impl Material {
         }
         for (slot, texture) in [
             ("material map", self.texture.as_deref()),
+            ("material matcap", self.matcap.as_deref()),
             ("material emissiveMap", self.emissive_map.as_deref()),
             ("material normalMap", self.normal_map.as_deref()),
             ("material roughnessMap", self.roughness_map.as_deref()),
@@ -1143,6 +1147,17 @@ impl Material {
             )?;
             if !self.attenuation_color.is_finite() {
                 return Err(Error::new("a material's attenuationColor must be finite"));
+            }
+        }
+        if self.matcap.is_some() {
+            for (name, present) in [
+                ("shader", self.shader.is_some()),
+                ("transmission", self.transmission > 0.0),
+                ("shadowCatcher", self.shadow_catcher.is_some()),
+            ] {
+                if present {
+                    return Err(Error::new(format!("Material: matcap cannot be combined with {name}")));
+                }
             }
         }
         if let Some(shader) = &self.shader {

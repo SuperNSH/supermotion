@@ -3051,3 +3051,32 @@ fn post_cube_lut_matches_cpu_with_intensity_and_determinism() -> Result<()> {
     assert!(gpu_hashes.iter().all(|h| *h == expected), "LUT GPU 1T == 4T");
     Ok(())
 }
+
+#[test]
+fn the_gpu_renderer_matches_the_cpu_on_a_matcap() -> Result<()> {
+    let Some((device, queue)) = device() else {
+        return Ok(());
+    };
+    let ball: Vec<u8> =
+        (0..64u32 * 64).flat_map(|at| [((at % 64) * 4) as u8, ((at / 64) * 4) as u8, 96, 255]).collect();
+    let mut painted = material(Vec4::new(1.0, 0.9, 0.8, 1.0), 0.0, 0.5);
+    painted.matcap = Some(Arc::new(Texture::from_srgb_rgba8(64, 64, &ball)?));
+    let mut glassy = painted.clone();
+    glassy.color.w = 0.5;
+    let mut scene = Scene::default();
+    scene.camera.position = Vec3::new(1.5, 1.5, 4.5);
+    scene.fog = Some(Fog::Linear { near: 3.0, far: 9.0, color: Vec3::new(0.2, 0.2, 0.3) });
+    scene.objects = vec![
+        mesh("torus", &[0.8, 0.3, 32.0, 64.0], Mat4::from_rotation_x(0.5), painted)?,
+        mesh("sphere", &[0.4, 32.0, 16.0], Mat4::from_translation(Vec3::new(0.6, 0.3, 1.2)), glassy)?,
+    ];
+    scene.antialias = 1;
+    let cpu = render(&scene, 160, 120, 0)?;
+    assert_eq!(cpu.rgba, render(&scene, 160, 120, 1)?.rgba);
+    let gpu = gpu_image(&device, &queue, &scene, 160, 120);
+    let similar = ssim(&cpu.rgba, &gpu.rgba, 160, 120);
+    let closeness = psnr(&cpu.rgba, &gpu.rgba);
+    eprintln!("matcap: SSIM {similar:.5}, {closeness:.1} dB");
+    assert!(similar >= 0.98 && closeness >= 40.0, "SSIM {similar:.5}, {closeness:.1} dB");
+    Ok(())
+}

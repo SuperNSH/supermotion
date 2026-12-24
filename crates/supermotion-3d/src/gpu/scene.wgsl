@@ -1872,6 +1872,13 @@ fn sample_surface(slot: u32, uv0: vec2f, uv1: vec2f) -> vec4f {
     return mix(top, bottom, blend.y);
 }
 
+fn matcap_uv(world: vec3f, normal: vec3f) -> vec2f {
+    let view = normalize_or(frame.eye.xyz - world, vec3f(0.0, 0.0, 1.0));
+    let row = vec3f(frame.view_projection[0].y, frame.view_projection[1].y, frame.view_projection[2].y);
+    let right = normalize_or(cross(normalize_or(row, vec3f(0.0, 1.0, 0.0)), view), vec3f(1.0, 0.0, 0.0));
+    return vec2f(0.5) + vec2f(dot(right, normal), -dot(cross(view, right), normal)) * 0.495;
+}
+
 struct Surface {
     albedo: vec3f,
     alpha: f32,
@@ -1961,6 +1968,22 @@ fn shade_main(input: VertexOut, front_facing: bool) -> ShadedMain {
             discard;
         }
         return ShadedMain(vec4f(0.0, 0.0, 0.0, darkness), input.world, normal, albedo, vec3f(0.0), alpha, 0.0, false, 0.0, 0.0);
+    }
+    if (draw.flags.w & 0x1000000u) != 0u {
+        var facing = normal;
+        if !wireframe && (draw.flags.w & 64u) != 0u {
+            let uv = transform_uv(normal_uv, draw.uv_repeat_1.xy, draw.uv_xform_normal);
+            let n_sample = textureSampleLevel(normal_map, normal_sampler, uv, 0.0).xyz;
+            let second = (draw.flags.w & 0x40000u) != 0u;
+            let tangents = uv_tangents(dp1, dp2, select(duv1, second_duv1, second), select(duv2, second_duv2, second), normal);
+            facing = perturb_normal(tangents, normal, n_sample, draw.iridescence.w);
+        }
+        let ball = transform_uv(matcap_uv(input.world, facing), draw.uv_repeat_0.zw, draw.uv_xform_emissive);
+        var painted = albedo * textureSampleLevel(emissive_map, emissive_sampler, ball, 0.0).xyz;
+        if frame.fog.w > 0.0 {
+            painted = mix(painted, frame.fog.xyz, fog_amount(input.world));
+        }
+        return ShadedMain(vec4f(painted * alpha, alpha), input.world, facing, albedo, vec3f(0.0), alpha, 0.0, false, 0.0, 0.0);
     }
     if (draw.flags.w & 16u) != 0u {
         return ShadedMain(vec4f(albedo * alpha, alpha), input.world, normal, albedo, vec3f(0.0), alpha, 0.0, false, 0.0, 0.0);

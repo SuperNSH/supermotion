@@ -180,6 +180,7 @@ pub(crate) struct Screen<'a> {
     world: &'a World,
     batches: Vec<Batch>,
     tiles: usize,
+    up: Vec3,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -208,7 +209,8 @@ impl<'a> Screen<'a> {
             if units.is_empty() { Vec::new() } else { clip_positions(&world.positions, view.view_projection, threads) };
         let batches =
             parallel::map(units.len(), threads, |index| Batch::project(world, materials, view, &clips, &units[index]));
-        Self { world, batches, tiles: (view.size.0.div_ceil(TILE) * view.size.1.div_ceil(TILE)) as usize }
+        let up = view.view_projection.row(1).truncate().normalize_or(Vec3::Y);
+        Self { world, batches, tiles: (view.size.0.div_ceil(TILE) * view.size.1.div_ceil(TILE)) as usize, up }
     }
 
     pub(crate) fn tiles(&self) -> usize {
@@ -665,6 +667,23 @@ fn shade_pixel(
         let facing = if tri.back && material.double_sided { -facing } else { facing };
         return Some(data.color(world, facing).extend(1.0).to_array());
     }
+    if let Some(matcap) = &material.matcap {
+        let mut normal = normal.try_normalize().unwrap_or(Vec3::Y);
+        if tri.back && material.double_sided {
+            normal = -normal;
+        }
+        if let Some(normal_map) = material.normal_map.as_ref().filter(|_| !material.wireframe) {
+            let uvs = vertices.map(|vertex| vertex.uv_of(normal_map));
+            let sample = sample_texture(normal_map, if normal_map.uv_set == 0 { uv } else { uv1 });
+            normal = perturb_normal(vertices, uvs, normal, sample.truncate(), material.normal_scale);
+        }
+        let ball = matcap_uv(drawing.screen.up, (drawing.eye - world).normalize_or(Vec3::Z), normal);
+        let mut shaded = albedo * sample_texture(matcap, ball).truncate();
+        if let Some(fog) = drawing.fog {
+            shaded = shaded.lerp(fog.color(), fog.amount_at(drawing.eye, world));
+        }
+        return Some((shaded * alpha).extend(alpha).to_array());
+    }
     if material.unlit && material.shadow_catcher.is_none() {
         let premultiplied = albedo * alpha;
         return Some([premultiplied.x, premultiplied.y, premultiplied.z, alpha]);
@@ -787,6 +806,11 @@ fn shade_pixel(
     }
     let premultiplied = shaded * alpha;
     Some([premultiplied.x, premultiplied.y, premultiplied.z, alpha])
+}
+
+fn matcap_uv(up: Vec3, view: Vec3, normal: Vec3) -> Vec2 {
+    let right = up.cross(view).normalize_or(Vec3::X);
+    Vec2::new(0.5, 0.5) + Vec2::new(right.dot(normal), -view.cross(right).dot(normal)) * 0.495
 }
 
 fn perturb_normal(vertices: &[WVertex; 3], uvs: [Vec2; 3], normal: Vec3, map_sample: Vec3, scale: f32) -> Vec3 {

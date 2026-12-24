@@ -1443,3 +1443,41 @@ fn iridescence_rejects_invalid_values_and_parses_json() -> Result<()> {
     check_bad(|m| m.iridescence_thickness = f32::NAN, "iridescenceThickness");
     Ok(())
 }
+
+fn quadrant_ball() -> Result<Arc<Texture>> {
+    let rgba: Vec<u8> = (0..64 * 64)
+        .flat_map(|at| match ((at % 64) < 32, (at / 64) < 32) {
+            (true, true) => [255, 0, 0, 255],
+            (false, true) => [0, 255, 0, 255],
+            (true, false) => [0, 0, 255, 255],
+            (false, false) => [255, 255, 255, 255],
+        })
+        .collect();
+    Ok(Arc::new(Texture::from_srgb_rgba8(64, 64, &rgba)?))
+}
+
+#[test]
+fn a_matcap_takes_its_colour_from_the_view_normal_and_ignores_lights() -> Result<()> {
+    let mut material = Material::default();
+    material.matcap = Some(quadrant_ball()?);
+    let mut scene = Scene::default();
+    scene.tone_mapping = ToneMapping::Linear;
+    scene.lights = Vec::new();
+    scene.environment = Environment::None;
+    scene.camera.position = Vec3::new(0.0, 0.0, 4.0);
+    scene.camera.target = Vec3::ZERO;
+    scene.objects =
+        vec![Object::Mesh { mesh: Arc::new(primitive("sphere", &[1.0])?), matrix: Mat4::IDENTITY, material }];
+    let dark = render(&scene, 64, 64, 1)?;
+    let quadrants = |image: &Image| [(26, 26), (38, 26), (26, 38), (38, 38)].map(|(x, y)| pixel(image, x, y));
+    let expected = [[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255], [255, 255, 255, 255]];
+    assert_eq!(quadrants(&dark), expected);
+    scene.camera.position = Vec3::new(4.0, 0.0, 0.0);
+    assert_eq!(quadrants(&render(&scene, 64, 64, 1)?), expected, "the ball turns with the camera");
+    scene.camera.position = Vec3::new(0.0, 0.0, 4.0);
+    scene.lights = vec![sun()];
+    scene.environment = Environment::Studio;
+    assert_eq!(render(&scene, 64, 64, 1)?.rgba, dark.rgba, "lights change nothing");
+    assert_eq!(render(&scene, 64, 64, 4)?.rgba, dark.rgba);
+    Ok(())
+}

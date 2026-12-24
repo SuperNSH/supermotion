@@ -234,6 +234,17 @@ fn a_surface_material_animates_the_same_at_any_worker_count_and_start_frame_and_
 }
 
 #[test]
+fn a_matcap_paints_the_ball_image_on_both_renderers() {
+    let stage = Stage::new();
+    let renderers = if have_gpu() { vec![Renderer::Cpu, Renderer::Gpu] } else { vec![Renderer::Cpu] };
+    for renderer in renderers {
+        let frames = stage.render("materials3d.tsx", "matcap", |job| job.renderer = renderer).expect("renders");
+        assert_eq!(pixel(&frames[0], 48, 32), [255, 0, 0], "{renderer:?}: the top of the ball is red");
+        assert_eq!(pixel(&frames[0], 48, 64), [0, 0, 255], "{renderer:?}: the bottom of the ball is blue");
+    }
+}
+
+#[test]
 fn grid_helper_paints_its_centre_lines_in_color_center() {
     let stage = Stage::new();
     let frames = stage.render("grid.tsx", "grid", |_| {}).expect("renders");
