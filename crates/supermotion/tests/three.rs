@@ -176,6 +176,19 @@ fn every_scene_description_kind_renders_raw_and_already_normalized() {
 }
 
 #[test]
+fn a_focal_length_camera_frames_like_its_field_of_view_and_f_stop_blurs() {
+    let stage = Stage::new();
+    let draw = |id: &str, workers: usize| {
+        stage.render("lens.tsx", id, |job| job.concurrency = Some(workers)).expect("renders")
+    };
+    let lens = draw("lens", 1);
+    assert!(lens == draw("fov", 1), "50 mm on a 36 mm sensor is that field of view");
+    let blurred = draw("fstop", 1);
+    assert!(blurred != lens, "a wide aperture blurs what is out of focus");
+    assert!(blurred == draw("fstop", 4), "the worker count changes nothing");
+}
+
+#[test]
 fn grid_helper_paints_its_centre_lines_in_color_center() {
     let stage = Stage::new();
     let frames = stage.render("grid.tsx", "grid", |_| {}).expect("renders");

@@ -361,6 +361,9 @@ export type Camera3D = {
   target: Vec3;
   up?: Vec3;
   fov?: number;
+  focalLength?: number;
+  sensorWidth?: number;
+  fStop?: number;
   orthoHeight?: number;
   near?: number;
   far?: number;
@@ -874,7 +877,30 @@ function modelLights(component: string, lights: boolean | number | undefined): b
   return scale;
 }
 
-function cameraJson(component: string, camera: Camera3D | ModelCamera3D): Record<string, unknown> {
+type PictureSize = { width: number; height: number };
+
+const DEFAULT_SENSOR_MM = 36;
+const DEFAULT_MAX_BLUR = 0.02;
+
+function sensorHeightMm(component: string, camera: Camera3D, size: PictureSize): number {
+  const sensorWidth = positive(component, "camera sensorWidth", camera.sensorWidth ?? DEFAULT_SENSOR_MM);
+  return (sensorWidth * size.height) / size.width;
+}
+
+function cameraFov(component: string, camera: Camera3D, size: PictureSize | undefined): number {
+  if (camera.focalLength === undefined) {
+    if (camera.sensorWidth !== undefined) throw new Error("camera: sensorWidth needs focalLength");
+    if (camera.fStop !== undefined) throw new Error("camera: fStop needs focalLength");
+    return finite(component, "camera fov", camera.fov ?? 45);
+  }
+  if (camera.fov !== undefined) throw new Error("camera: give fov or focalLength, not both");
+  if (camera.orthoHeight !== undefined) throw new Error("camera: give orthoHeight or focalLength, not both");
+  if (size === undefined) throw new Error("camera: focalLength needs the picture size; use sceneTexture, or give fov");
+  const focalLength = positive(component, "camera focalLength", camera.focalLength);
+  return (2 * Math.atan(sensorHeightMm(component, camera, size) / (2 * focalLength)) * 180) / Math.PI;
+}
+
+function cameraJson(component: string, camera: Camera3D | ModelCamera3D, size: PictureSize | undefined): Record<string, unknown> {
   if ("src" in camera) {
     const out: Record<string, unknown> = { src: camera.src, ...modelPose(component, camera) };
     if (camera.camera !== undefined) out.camera = modelName(component, "camera camera", "camera", camera.camera);
@@ -887,7 +913,7 @@ function cameraJson(component: string, camera: Camera3D | ModelCamera3D): Record
     position: vec3(component, "camera position", camera.position),
     target: vec3(component, "camera target", camera.target),
     up: camera.up === undefined ? [0, 1, 0] : vec3(component, "camera up", camera.up),
-    fov: finite(component, "camera fov", camera.fov ?? 45),
+    fov: cameraFov(component, camera, size),
   };
   if (camera.orthoHeight !== undefined) {
     out.orthoHeight = positive(component, "camera orthoHeight", camera.orthoHeight);
@@ -982,7 +1008,7 @@ function textureSourceJson(component: string, prop: string, source: TextureSourc
           embeds[key] = entry;
         } else {
           embeds[key] = {
-            scene: typeof entry.scene === "string" ? entry.scene : normalizeSceneDesc(entry.scene),
+            scene: typeof entry.scene === "string" ? entry.scene : normalizeSceneDesc(entry.scene, entry),
             width: integer(component, `${prop} embeds.${key} width`, entry.width),
             height: integer(component, `${prop} embeds.${key} height`, entry.height),
           };
@@ -1000,7 +1026,7 @@ function textureSourceJson(component: string, prop: string, source: TextureSourc
     const width = integer(component, `${prop} width`, source.width);
     const height = integer(component, `${prop} height`, source.height);
     const out: Record<string, unknown> = {
-      scene: typeof source.scene === "string" ? source.scene : normalizeSceneDesc(source.scene),
+      scene: typeof source.scene === "string" ? source.scene : normalizeSceneDesc(source.scene, { width, height }),
       width,
       height,
     };
@@ -1055,7 +1081,7 @@ const KIND_COMPONENTS: Record<ObjectDesc3D["kind"], string> = {
   text: "Text3D",
 };
 
-function normalizeSceneDesc(desc: Scene3DDesc): Record<string, unknown> {
+function normalizeSceneDesc(desc: Scene3DDesc, size?: PictureSize): Record<string, unknown> {
   if (normalized.has(desc)) return desc as unknown as Record<string, unknown>;
   const component = "Scene3D";
   const environment = environmentValue(component, desc.environment);
@@ -1063,7 +1089,7 @@ function normalizeSceneDesc(desc: Scene3DDesc): Record<string, unknown> {
   if (antialias !== 1 && antialias !== 2 && antialias !== 4) {
     throw new Error(`${component}: antialias must be 1, 2 or 4, got ${antialias}`);
   }
-  const camera = cameraJson(component, desc.camera);
+  const camera = cameraJson(component, desc.camera, size);
   const lights = (desc.lights ?? []).map((l) => {
     if (!LIGHT_TYPES.includes(l.type)) throw new Error(`Light: unknown type "${l.type}"`);
     const out: Record<string, unknown> = {
@@ -1219,7 +1245,7 @@ function normalizeSceneDesc(desc: Scene3DDesc): Record<string, unknown> {
     fog: desc.fog === null ? null : fogJson(component, desc.fog),
     bloom: desc.bloom === null ? null : bloomJson(component, desc.bloom),
     ssao: ssaoJson(component, desc.ssao),
-    dof: desc.dof === null ? null : dofJson(component, desc.dof),
+    dof: dofJson(component, desc.dof, desc.camera, size),
     post: desc.post === null ? null : postJson(component, desc.post),
     lights,
     objects,
@@ -1520,13 +1546,33 @@ function ssaoJson(
   return { radius, intensity, bias };
 }
 
-function dofJson(component: string, dof: Dof3D | null | undefined): Record<string, unknown> | null {
-  if (dof === undefined || dof === null) return null;
-  return {
+function dofJson(
+  component: string,
+  dof: Dof3D | null | undefined,
+  camera: Camera3D | ModelCamera3D,
+  size: PictureSize | undefined,
+): Record<string, unknown> | null {
+  const lens = !("src" in camera) && camera.fStop !== undefined ? camera : undefined;
+  if (dof === null) return null;
+  if (lens !== undefined && dof?.focusDistance === undefined) {
+    throw new Error("dof: camera.fStop needs dof.focusDistance");
+  }
+  if (dof === undefined) return null;
+  const out = {
     focusDistance: optionalFinite(component, "dof focusDistance", dof.focusDistance),
     aperture: optionalFinite(component, "dof aperture", dof.aperture),
     maxBlur: optionalFinite(component, "dof maxBlur", dof.maxBlur),
   };
+  if (lens === undefined || size === undefined) return out;
+  if (out.aperture !== null) throw new Error("dof: give aperture or camera.fStop, not both");
+  const focal = positive(component, "camera focalLength", lens.focalLength as number) / 1000;
+  const fStop = positive(component, "camera fStop", lens.fStop as number);
+  const focus = out.focusDistance as number;
+  if (!(focus > focal)) throw new Error("dof: focusDistance must be farther than the focal length");
+  const sensorHeight = sensorHeightMm(component, lens, size) / 1000;
+  const maxBlur = out.maxBlur ?? DEFAULT_MAX_BLUR;
+  out.aperture = maxBlur > 0 ? focal ** 2 / (2 * fStop * (focus - focal) * sensorHeight * maxBlur) : 0;
+  return out;
 }
 
 function postJson(component: string, post: PostFx3D | null | undefined): Record<string, unknown> | null {
@@ -2001,7 +2047,7 @@ function createSceneDescriptor(values: SceneValues, emitters: Emit[], revision: 
     const fog = fogJson(component, values.fog);
     const bloom = bloomJson(component, values.bloom);
     const fields = `"background":${JSON.stringify(background)},"envIntensity":${envIntensity},"exposure":${exposure},"fog":${JSON.stringify(fog)},"bloom":${JSON.stringify(bloom)},`;
-    const camera = JSON.stringify(cameraJson(component, values.camera));
+    const camera = JSON.stringify(cameraJson(component, values.camera, values));
     const envRotation =
       values.envRotation === undefined ? "" : `"envRotation":${finite(component, "envRotation", values.envRotation)},`;
     const backgroundRotation =
@@ -2013,7 +2059,8 @@ function createSceneDescriptor(values: SceneValues, emitters: Emit[], revision: 
         ? ""
         : `"backgroundBlurriness":${unit(component, "backgroundBlurriness", values.backgroundBlurriness)},`;
     const ssao = `"ssao":${JSON.stringify(ssaoJson(component, values.ssao))},`;
-    const dof = values.dof === undefined ? "" : `"dof":${JSON.stringify(dofJson(component, values.dof))},`;
+    const lensDof = dofJson(component, values.dof, values.camera, values);
+    const dof = values.dof === undefined ? "" : `"dof":${JSON.stringify(lensDof)},`;
     const post = values.post === undefined ? "" : `"post":${JSON.stringify(postJson(component, values.post))},`;
     const lights: string[] = [];
     const objects: string[] = [];
@@ -3099,7 +3146,7 @@ export function projectToScreen(
       depth: (z - near) / (far - near),
     };
   }
-  const fovY = ((camera.fov ?? 45) * Math.PI) / 180;
+  const fovY = (cameraFov(component, camera, options) * Math.PI) / 180;
   const focal = 1 / Math.tan(fovY / 2);
   if (z <= 0) return { x: Number.NaN, y: Number.NaN, depth: Number.NaN };
   const clipX = (x * focal) / aspect;
@@ -3116,6 +3163,7 @@ export function pixelSize(
   worldPoint: Vec3,
   worldDiameter: number,
   viewportHeight: number,
+  viewportWidth?: number,
 ): number {
   const component = "pixelSize";
   const eye = vec3(component, "camera position", camera.position);
@@ -3130,7 +3178,11 @@ export function pixelSize(
     return (diameter * height) / orthoHeight;
   }
   if (depth <= 0) return 0;
-  const fovY = ((camera.fov ?? 45) * Math.PI) / 180;
+  if (camera.focalLength !== undefined && viewportWidth === undefined) {
+    throw new Error("pixelSize: a focalLength camera needs viewportWidth");
+  }
+  const size = viewportWidth === undefined ? undefined : { width: positive(component, "viewportWidth", viewportWidth), height };
+  const fovY = (cameraFov(component, camera, size) * Math.PI) / 180;
   return (diameter * height) / (2 * depth * Math.tan(fovY / 2));
 }
 
@@ -3199,7 +3251,7 @@ export function sceneTexture(
     wrap?: TextureWrap3D;
     filter?: TextureFilter3D;
   } = {
-    scene: typeof scene === "string" ? scene : sceneDesc(scene),
+    scene: typeof scene === "string" ? scene : (normalizeSceneDesc(scene, { width, height }) as unknown as Scene3DDesc),
     width,
     height,
   };
@@ -3235,6 +3287,38 @@ export function turntable(frame: number, durationInFrames: number, options: { ra
     height: options.height ?? 1.2,
     speed: (2 * Math.PI) / durationInFrames,
   });
+}
+
+export function dollyZoom(camera: Camera3D, options: { distance: number }): Camera3D {
+  const component = "dollyZoom";
+  const target = vec3(component, "camera target", camera.target);
+  const offset = sub(vec3(component, "camera position", camera.position), target);
+  const before = Math.hypot(...offset);
+  const back = normalize(offset, "dollyZoom: the camera position and target must differ");
+  const distance = positive(component, "distance", options.distance);
+  const position: Vec3 = [target[0] + back[0] * distance, target[1] + back[1] * distance, target[2] + back[2] * distance];
+  if (camera.orthoHeight !== undefined) return { ...camera, position };
+  if (camera.focalLength !== undefined) {
+    return { ...camera, position, focalLength: (camera.focalLength * distance) / before };
+  }
+  const half = (finite(component, "camera fov", camera.fov ?? 45) * Math.PI) / 360;
+  return { ...camera, position, fov: (2 * Math.atan((Math.tan(half) * before) / distance) * 180) / Math.PI };
+}
+
+export function stereoCameras(camera: Camera3D, options: { separation: number }): [Camera3D, Camera3D] {
+  const component = "stereoCameras";
+  const eye = vec3(component, "camera position", camera.position);
+  const target = vec3(component, "camera target", camera.target);
+  const forward = normalize(sub(target, eye), "stereoCameras: the camera position and target must differ");
+  const requested = camera.up === undefined ? ([0, 1, 0] as Vec3) : vec3(component, "camera up", camera.up);
+  const up = cameraUp(forward, normalize(requested, "stereoCameras: the camera up must not be zero"));
+  const right = normalize(cross(forward, up), "stereoCameras: the camera up must not be zero");
+  const half = finite(component, "separation", options.separation) / 2;
+  const shifted = (point: Vec3, by: number): Vec3 => [point[0] + right[0] * by, point[1] + right[1] * by, point[2] + right[2] * by];
+  return [
+    { ...camera, position: shifted(eye, -half), target: shifted(target, -half) },
+    { ...camera, position: shifted(eye, half), target: shifted(target, half) },
+  ];
 }
 
 const MAX_SPLINE_POINTS = 65536;
