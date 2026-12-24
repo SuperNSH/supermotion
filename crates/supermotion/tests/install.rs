@@ -228,6 +228,42 @@ fn a_latest_redirect_to_releases_means_no_release_is_published_yet() {
     assert!(!installed(dir.path()).exists(), "{}", text(&output));
 }
 
+fn rolling(dir: &Path) -> Vec<(String, Reply)> {
+    let (archive, checksum) = release(dir);
+    let name = "supermotion-latest-x86_64-unknown-linux-gnu.tar.gz";
+    let download = format!("/releases/download/latest/{name}");
+    vec![
+        ("/releases/tag/latest".to_owned(), Reply::Body(Vec::new())),
+        (download.clone(), Reply::Body(archive)),
+        (format!("{download}.sha256"), Reply::Body(format!("{checksum}  {name}\n").into_bytes())),
+    ]
+}
+
+#[test]
+fn the_build_of_master_is_installed_while_no_versioned_release_exists() {
+    let dir = scratch("rolling");
+    let mut routes = rolling(dir.path());
+    routes.push(("/releases/latest".to_owned(), Reply::Redirect("/releases".to_owned())));
+    let base = serve(routes);
+    let bin = fake_uname(dir.path(), "x86_64");
+    let output = run_installer(dir.path(), &bin, &base, None);
+    assert!(output.status.success(), "{}", text(&output));
+    assert!(combined(&output).contains("newest build of master"), "{}", text(&output));
+    assert!(installed(dir.path()).exists(), "{}", text(&output));
+}
+
+#[test]
+fn asking_for_latest_takes_the_build_of_master_over_a_versioned_release() {
+    let dir = scratch("ask-latest");
+    let mut routes = rolling(dir.path());
+    routes.push(("/releases/latest".to_owned(), Reply::Redirect(format!("/releases/tag/v{VERSION}"))));
+    let base = serve(routes);
+    let bin = fake_uname(dir.path(), "x86_64");
+    let output = run_installer(dir.path(), &bin, &base, Some("latest"));
+    assert!(output.status.success(), "{}", text(&output));
+    assert!(installed(dir.path()).exists(), "{}", text(&output));
+}
+
 #[test]
 fn a_missing_latest_release_is_no_release_and_not_a_connection_problem() {
     let dir = scratch("latest-404");

@@ -31,10 +31,12 @@ function Invoke-Install {
         }
     }
 
-    if ($env:SUPERMOTION_VERSION) {
+    if ($env:SUPERMOTION_VERSION -ceq 'latest') {
+        $version = 'latest'
+    } elseif ($env:SUPERMOTION_VERSION) {
         $version = $env:SUPERMOTION_VERSION.TrimStart('v')
         if ($version -notmatch $versionPattern) {
-            throw "'$env:SUPERMOTION_VERSION' is not a release version. Use one that starts with a digit and has only letters, digits, '.' and '-', such as 0.1.0"
+            throw "'$env:SUPERMOTION_VERSION' is not a release version. Use latest for the newest build of master, or one that starts with a digit and has only letters, digits, '.' and '-', such as 0.1.0"
         }
     } else {
         $request = [System.Net.HttpWebRequest]::Create("$base/releases/latest")
@@ -43,19 +45,33 @@ function Invoke-Install {
             $response = $request.GetResponse()
         } catch [System.Net.WebException] {
             $failure = $_.Exception.Response
-            if ($failure -and [int]$failure.StatusCode -eq 404) { throw $noRelease }
-            throw "could not reach $base/releases/latest: $($_.Exception.Message). Check your connection, or set SUPERMOTION_VERSION to a release such as 0.1.0"
+            if (-not $failure -or [int]$failure.StatusCode -ne 404) {
+                throw "could not reach $base/releases/latest: $($_.Exception.Message). Check your connection, or set SUPERMOTION_VERSION to a release such as 0.1.0"
+            }
+            $response = $null
         }
-        try {
-            $code = [int]$response.StatusCode
-            $raw = ([string]$response.Headers['Location'] -split '/')[-1]
-        } finally {
-            $response.Close()
+        $code = 404
+        $raw = ''
+        if ($response) {
+            try {
+                $code = [int]$response.StatusCode
+                $raw = ([string]$response.Headers['Location'] -split '/')[-1]
+            } finally {
+                $response.Close()
+            }
         }
         $version = $raw.TrimStart('v')
-        if ($code -ne 302 -or $version -notmatch $versionPattern) { throw $noRelease }
+        if ($code -ne 302 -or $version -notmatch $versionPattern) {
+            try {
+                Invoke-WebRequest -Uri "$base/releases/tag/latest" -UseBasicParsing | Out-Null
+            } catch {
+                throw $noRelease
+            }
+            Write-Output 'no versioned release has been published yet, so this installs the newest build of master'
+            $version = 'latest'
+        }
     }
-    $tag = "v$version"
+    $tag = if ($version -ceq 'latest') { 'latest' } else { "v$version" }
 
     $archive = "supermotion-$version-$target.zip"
     $work = Join-Path ([System.IO.Path]::GetTempPath()) ([System.Guid]::NewGuid().ToString('N'))

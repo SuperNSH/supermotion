@@ -12,7 +12,8 @@ A render compiles the TSX to QuickJS bytecode, steps the composition on an NSH e
 clock, paints its view tree with Skia (on the CPU, or with Ganesh on the GPU; see `--renderer`), and
 pipes straight RGBA frames to ffmpeg or the platform encoder. The worker count never changes a pixel.
 
-Status: **in development**, with no release yet. It is tested on macOS; the Linux and Windows builds are tested by CI only.
+Status: **in development**, with no versioned release yet. Every push to `master` replaces the
+[latest build](https://github.com/SuperNSH/supermotion/releases/tag/latest). It is tested on macOS; the Linux and Windows builds are tested by CI only.
 
 ## What it does
 
@@ -49,6 +50,25 @@ committed. Treat both columns as one past measurement. A different scene or mach
 To run a reproducible suite across scenes (`simple`, `kinetic`, `hold`, `blur16`, `4k`, `webgpu`, `three3d`) on each renderer (`--renderer cpu,auto,gpu`) with `--concurrency 1` vs default scaling, frame-hash verification and GPU-vs-CPU parity, see [bench/README.md](bench/README.md) (`python3 bench/run.py`) or `supermotion bench`.
 
 ## Install
+
+macOS and Linux:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/SuperNSH/supermotion/master/install.sh | sh
+```
+
+Windows (PowerShell):
+
+```powershell
+irm https://raw.githubusercontent.com/SuperNSH/supermotion/master/install.ps1 | iex
+```
+
+Both take the newest versioned release, or the latest build of `master` while there is none. `SUPERMOTION_VERSION` chooses:
+`latest` for the build of `master`, or a version such as `0.1.0`. The builds are for macOS, Linux (glibc 2.35 or newer) and
+Windows, each on x86-64 and arm64. Each one has rendered a short video on its own platform, but a build of `master` does not wait for
+the full tests.
+
+From source:
 
 ```sh
 cargo install --locked --git https://github.com/SuperNSH/supermotion supermotion

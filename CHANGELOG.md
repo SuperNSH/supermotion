@@ -2,6 +2,7 @@
 
 ## [Unreleased]
 
+- `supermotion`: every push to `master` publishes its builds for the six desktop targets as the `latest` prerelease. `install.sh` and `install.ps1` take it with `SUPERMOTION_VERSION=latest`, and on their own while no versioned release exists.
 - `supermotion`: moved to NSH 0.11.0. `preview` needs `nsh` 0.11.0 or newer, and says so when it finds an older one.
 - `supermotion`: NSH 0.11 rounds a `borderWidth` down to whole pixels, one at least, as browsers do, so **pixels change** where a border is fractional or its width animates. Studio layers round the same way.
 - `nsh-scene`: `clipPath` takes polygons.
