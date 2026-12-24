@@ -58,6 +58,7 @@ Limits: `Icon` takes `path` or `svg` (no icon library is bundled). `ListReveal` 
 | Item | Import | Draws |
 |---|---|---|
 | `divider` | `import { Divider } from "./components/divider"` | A rounded line that draws itself from the middle: `color?, width? = 480, thickness? = 4, drawInFrames? = 20`. |
+| `caption-box` | `import { CaptionBox } from "./components/caption-box"` | The spoken word gets a filled box: `words, variant? = box|marker|underline, theme?, placement?`. |
 
 ### Sizes: `useUnit()`
 
