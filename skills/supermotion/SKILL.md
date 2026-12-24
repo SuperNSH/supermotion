@@ -19,6 +19,7 @@ Plan the film before writing a single line of TSX. Read `reference/design.md` fo
    - Technical / explainer / data: `swiss-precision`, `drafting-vellum`, `atelier-bloom`
    - High-energy / vertical / print: `kinetic-broadcast`, `risograph-cobalt`, `neobrutal-zine`, `tactile-candy`
 4. **Keep holds gently alive.** Primary headlines and cards settle cleanly at full fps with `spring({ ..., config: theme.motion.enterSpring })` or `Easing.out(Easing.cubic)` — never `posterize` on primary entrances. Once settled, keep subtle secondary life running (gliding `<Code activeLine>`, pulsing status dot, thin progress hairline, ticking counter, or slow ambient float).
+5. **Stop for approval.** Show the beat sheet and wait before writing TSX, unless you were told to run unattended.
 
 ### Never Ship This
 
@@ -99,16 +100,19 @@ const PLINTH_TOP = 0.25;
 ## 3. The Loop, Six Hard TSX Rules & Key Gotchas
 
 ### The Loop
-1. **Scaffold:** `supermotion init my-video [--template NAME] [--format 16:9|9:16|1:1] [--style STYLE]`. (`supermotion init --list` lists all 20 templates.)
-2. **Verify mount:** `supermotion compositions my-video/video.tsx` must print your composition id (it does not run component bodies).
-3. **Check & storyboard:** Run `supermotion check my-video/video.tsx` (fix all `MOTION_E*` errors) and `supermotion strip my-video/video.tsx -o out/board.png --every 1s --cols 6`.
-4. **Inspect key stills:** Run `mkdir -p out` first (renders never create parent folders), then:
-   `supermotion still my-video/video.tsx --frame 0,45,end -o out/still.png --renderer gpu`
-   Read every PNG. Check margins, contrast, overlap, and 3D floor contact before rendering video.
-5. **Final render:** Always pass `--renderer gpu` when a GPU is available:
+1. **Storyboard, then stop:** write the beat sheet (Section 1, Plan First), one line per beat with its seconds, the words on screen, the picture and the sound. Show it and wait for approval before writing TSX. Do not stop only if you were told to run unattended.
+2. **Scaffold:** `supermotion init my-video [--template NAME] [--format 16:9|9:16|1:1] [--style STYLE]`. (`supermotion init --list` lists all 20 templates.)
+3. **Verify mount:** `supermotion compositions my-video/video.tsx` must print your composition id (it does not run component bodies).
+4. **Check:** `supermotion check my-video/video.tsx`. Fix every `MOTION_E*` error and fix or explain every warning.
+5. **One still per beat:** run `mkdir -p out` first (renders never create parent folders). Pick for each beat a time where it has settled, then pass those times in place of `0,2s,end`:
+   `supermotion strip my-video/video.tsx --at 0,2s,end -o out/beats.png`
+   `supermotion still my-video/video.tsx --frame 0,2s,end -o out/still.png --renderer gpu`
+   The stills are written as `out/still-00000.png` and so on, named by frame.
+6. **Reviewer pass:** give the beat sheet and the stills to a second agent; without one, do a separate second pass over the PNG files. For each still the reviewer answers the seven questions of `supermotion skill review` (Section 2 there) and marks each problem P0, P1 or P2. Also check margins, contrast, overlap and 3D floor contact. Fix, run `check` again and review the new stills. Repeat at most twice, then report what is still open.
+7. **Final render:** pass `--renderer gpu` when a GPU is available:
    `supermotion render my-video/video.tsx -o out/video.mp4 --renderer gpu`
    Alpha: `--codec prores4444 -o out/x.mov` or `--codec vp9 -o out/x.webm` (`background="transparent"`). GIF: `--scale 0.5 --fps 30` (50 fps max).
-6. **Verify output:** `supermotion inspect out/video.mp4` and `supermotion audio analyze my-video/video.tsx`. When matching a reference, `supermotion diff out/video.mp4 ref.mp4` names the worst frame; judge only on individual full-res `[nsh | ref]` pairs (Section 9.6), never a 16-tile strip.
+8. **Verify output:** `supermotion inspect out/video.mp4` and, when the video has sound, `supermotion audio analyze my-video/video.tsx`. When matching a reference, `supermotion diff out/video.mp4 ref.mp4` names the worst frame; judge only on individual full-res `[nsh | ref]` pairs (Section 9.6), never a 16-tile strip.
 
 ### Six Hard TSX Rules
 1. **`frame()` is an accessor, not a number.** Components execute once at mount. Call `frame()` inside JSX or inside functions JSX reads. `const f = frame()` at the top of a component freezes at frame 0 forever.
