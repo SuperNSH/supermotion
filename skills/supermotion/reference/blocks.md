@@ -60,6 +60,7 @@ Limits: `Icon` takes `path` or `svg` (no icon library is bundled). `ListReveal` 
 | `divider` | `import { Divider } from "./components/divider"` | A rounded line that draws itself from the middle: `color?, width? = 480, thickness? = 4, drawInFrames? = 20`. |
 | `caption-box` | `import { CaptionBox } from "./components/caption-box"` | The spoken word gets a filled box: `words, variant? = box|marker|underline, theme?, placement?`. |
 | `caption-bounce` | `import { CaptionBounce } from "./components/caption-bounce"` | Each word comes in as spoken: `words, variant? = pop|drop|rise|stamp, theme?, placement?`. |
+| `caption-one-word` | `import { CaptionOneWord } from "./components/caption-one-word"` | One huge word at a time: `words, theme?, placement? = center`. |
 
 ### Sizes: `useUnit()`
 
