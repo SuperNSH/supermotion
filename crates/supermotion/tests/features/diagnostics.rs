@@ -424,3 +424,18 @@ fn flicker_in_a_red_too_dim_to_see_does_not_warn_and_a_dark_red_that_shows_does(
     assert_eq!(found.len(), 1, "{report}");
     assert!(found[0]["message"].as_str().is_some_and(|text| text.contains("saturated red")), "{report}");
 }
+
+#[test]
+fn a_sequence_played_faster_shortens_the_time_its_captions_are_read() {
+    let scene = |rate: u32| {
+        let captions = r#"<Captions words={[{ text: "aaaaaaaaaaaaaaaaaa", startMs: 0, endMs: 1000 }]} />"#;
+        let body = format!("  return <Sequence playbackRate={{{rate}}}>{captions}</Sequence>;");
+        video(r#"import { Captions, Sequence } from "supermotion";"#, &body)
+    };
+    let normal = checked(&scene(1), &[]);
+    assert!(findings(&normal, "MOTION_W019").is_empty(), "{normal}");
+    let fast = checked(&scene(4), &[]);
+    let found = findings(&fast, "MOTION_W019");
+    assert_eq!(found.len(), 1, "{fast}");
+    assert!(found[0]["message"].as_str().is_some_and(|text| text.contains("needs 72 characters")), "{fast}");
+}

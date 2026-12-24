@@ -347,7 +347,7 @@ function CaptionsPage(page: { captions: CaptionsProps; sideMargin: number }) {
   const clusters = pages.map(clusterWords);
   send(
     "supermotion:captions",
-    pages.map(({ startMs, endMs, words }) => ({ text: pageText(words), startMs, endMs })),
+    pages.map(({ startMs, endMs, words }) => ({ text: pageText(words), shownMs: (endMs - startMs) / parent.rate })),
   );
   const clockMs = (): number => (parent.frame() * 1000) / config.fps - (props.offsetMs ?? 0);
   const shownIndex = (): number => captionPageAt(pages, clockMs());
