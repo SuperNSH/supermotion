@@ -992,6 +992,124 @@ export function Terminal(props: TerminalProps): JSX.Element {
   );
 }
 
+export type TerminalReplayProps = CodeStyle & {
+  src: string;
+  speed?: number;
+  idleLimit?: number;
+  style?: StyleProp;
+};
+
+type CastColour = null | number | string;
+
+type CastRun = [column: number, cells: number, text: string, fg: CastColour, bg: CastColour];
+
+type CastCursor = [row: number, column: number] | null;
+
+type CastFilm = {
+  cols: number;
+  rows: number;
+  steps: [frame: number, cursor: CastCursor, changed: [row: number, runs: CastRun[]][]][];
+};
+
+type CastScreen = { frame: number; cursor: CastCursor; rows: CastRun[][] };
+
+const ANSI_ON_DARK = [
+  "#000000", "#cd3131", "#0dbc79", "#e5e510", "#2472c8", "#bc3fbc", "#11a8cd", "#e5e5e5",
+  "#666666", "#f14c4c", "#23d18b", "#f5f543", "#3b8eea", "#d670d6", "#29b8db", "#ffffff",
+];
+
+const ANSI_ON_LIGHT = [
+  "#000000", "#cd3131", "#107c10", "#949800", "#0451a5", "#bc05bc", "#0598bc", "#555555",
+  "#666666", "#cd3131", "#14ce14", "#b5ba00", "#0451a5", "#bc05bc", "#0598bc", "#a5a5a5",
+];
+
+const castScreens = new WeakMap<CastFilm, CastScreen[]>();
+
+function screensOf(film: CastFilm): CastScreen[] {
+  let screens = castScreens.get(film);
+  if (screens === undefined) {
+    let rows: CastRun[][] = Array.from({ length: film.rows }, () => []);
+    screens = film.steps.map(([frame, cursor, changed]) => {
+      rows = rows.slice();
+      for (const [row, runs] of changed) rows[row] = runs;
+      return { frame, cursor, rows };
+    });
+    castScreens.set(film, screens);
+  }
+  return screens;
+}
+
+function screenAt(screens: CastScreen[], elapsed: number): CastScreen {
+  let low = 0;
+  let high = screens.length - 1;
+  while (low < high) {
+    const middle = Math.ceil((low + high) / 2);
+    if (screens[middle].frame <= elapsed) low = middle;
+    else high = middle - 1;
+  }
+  return screens[low];
+}
+
+function replayNodes(layout: Layout, screen: CastScreen): JSX.Element[] {
+  const { palette, pad, unit, lineHeight } = layout;
+  const ansi = isDarkSurface(palette.background) ? ANSI_ON_DARK : ANSI_ON_LIGHT;
+  const colourOf = (colour: CastColour, fallback: string): string => {
+    if (colour === null) return fallback;
+    if (typeof colour === "string") return colour;
+    if (colour === -1) return palette.foreground;
+    return colour === -2 ? palette.background : ansi[colour];
+  };
+  const nodes: JSX.Element[] = [];
+  screen.rows.forEach((runs, row) => {
+    const top = pad + row * lineHeight;
+    for (const [column, cells, text, fg, bg] of runs) {
+      const left = pad + column * unit;
+      if (bg !== null) {
+        const fill = colourOf(bg, palette.background);
+        nodes.push(
+          <View style={{ position: "absolute", left, top, width: cells * unit, height: lineHeight, backgroundColor: fill }} />,
+        );
+      }
+      nodes.push(...glyphNodes(layout, text, left, top, colourOf(fg, palette.foreground)));
+    }
+  });
+  if (screen.cursor !== null) {
+    const [row, column] = screen.cursor;
+    nodes.push(Caret(layout, pad + column * unit, pad + row * lineHeight));
+  }
+  return nodes;
+}
+
+export function TerminalReplay(props: TerminalReplayProps): JSX.Element {
+  if (isAudioPass()) return null;
+  const fps = positive("TerminalReplay", "fps", ConfigContext().fps);
+  const frame = FrameContext();
+  return (
+    <View style={styleOf(props.style)}>
+      {() => {
+        const src = textOf("TerminalReplay", "src", props.src);
+        const speed = props.speed ?? 1;
+        if (!(speed >= 0.1 && speed <= 20)) {
+          throw new Error(`TerminalReplay: speed must be from 0.1 to 20, not ${speed}`);
+        }
+        const idleLimit =
+          props.idleLimit === undefined ? undefined : positive("TerminalReplay", "idleLimit", props.idleLimit);
+        const layout = layoutOf("TerminalReplay", props);
+        const film = useKit<CastFilm | null>("cast-frames", { src, fps, speed, idleLimit }, null)();
+        if (film === null) return null;
+        const screens = screensOf(film);
+        const width = layout.pad * 2 + film.cols * layout.unit;
+        const height = layout.pad * 2 + film.rows * layout.lineHeight;
+        return (
+          <Panel layout={layout} width={width} height={height}>
+            {() => replayNodes(layout, screenAt(screens, frame.frame()))}
+          </Panel>
+        );
+      }}
+    </View>
+  );
+}
+
 export type CodeWindowProps = {
   title?: string;
   theme?: CodeThemeName;

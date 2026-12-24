@@ -214,11 +214,12 @@ fn runs_of(cells: &[Cell]) -> Value {
     while start < cells.len() {
         let colours = cells[start].pen.colours();
         let wide = |at: usize| cells.get(at + 1).is_some_and(Cell::is_tail);
+        let alone = |at: usize| wide(at) || cells[at].text.chars().nth(1).is_some();
         let mut end = start + 1;
         if wide(start) {
             end += 1;
-        } else {
-            while end < cells.len() && !wide(end) && cells[end].pen.colours() == colours {
+        } else if !alone(start) {
+            while end < cells.len() && !alone(end) && cells[end].pen.colours() == colours {
                 end += 1;
             }
         }
@@ -720,6 +721,10 @@ mod tests {
                 [4, 2, "👍\u{1f3fd}", null, null],
                 [6, 1, "b", null, null]
             ])
+        );
+        assert_eq!(
+            runs("\u{26a0}\u{fe0f} x"),
+            json!([[0, 1, "\u{26a0}\u{fe0f}", null, null], [1, 2, " x", null, null]])
         );
         assert_eq!(lines("1234567890123456789漢")[..2], ["1234567890123456789", "漢"]);
     }
