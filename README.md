@@ -176,13 +176,24 @@ A Ctrl-C that arrives after the render has handed its last frame to ffmpeg does 
 finishes and is kept, unless ffmpeg stalls while finishing. A process killed with SIGKILL can leave an
 `out.partial-<pid>.mp4` behind; that file is safe to delete.
 
-### `supermotion still <entry> -o out.png|out.jpg|out.webp [--frame TIMES] [--scale F] [--crop x,y,w,h] [--ids]`
+### `supermotion still <entry> -o out.png|out.jpg|out.webp [--frame TIMES] [--scale F] [--crop x,y,w,h] [--ids] [--scope NAME]`
 
 `--frame` takes a frame, a time, a percent, `end`, a `<Sequence>` scene or a scene offset (`120`, `3.2s`, `1:05.5`, `50%`, `Intro`, `#2`, `Intro@1.2s`); a comma-separated list writes `out-00012.png` and so on, one per frame. Without `--scale`, `--size` or `--draft`, `--crop` is in composition pixels and renders zoomed to about 960 pixels wide. `--ids` draws a numbered box over each text and image of a PNG and prints what each number is. The grammar is in [review](skills/supermotion/reference/review.md).
 
 Renders one composition frame: a lossless PNG (alpha kept), a JPEG for `.jpg`/`.jpeg`, or a WebP for `.webp` (other extensions are refused). `--quality 1–100`
 (default 90) sets JPEG and WebP quality and is ignored for PNG. `--crop x,y,w,h`, `--size`, `--draft`, `--motion-blur`, `--shutter`,
 `--composition`, `--props`, `--fps`, `--timeout`, `--system-fonts` and `--json` work as expected.
+
+`--scope waveform|parade|vectorscope|histogram` writes a graph of the frame in place of the frame, to judge a grade by numbers. It counts the pixels of the rendered frame after `--crop`, with transparent parts over black, and cannot be combined with `--ids`.
+
+| Scope | Image | Reads as |
+|---|---|---|
+| `waveform` | 512x256 | left to right as the frame, brightness (Rec. 709 luma) 0 at the bottom to 255 at the top |
+| `parade` | 768x256 | the same for red, green and blue side by side |
+| `vectorscope` | 256x256 | colour around the centre (Rec. 709 Cb across, Cr up); greys sit in the centre |
+| `histogram` | 256x256 | brightness 0 to 255 left to right, bar height the share of pixels, the tallest bar full |
+
+Faint lines mark levels 64, 128 and 192, or the centre of the vectorscope.
 
 ### `supermotion frames <entry> -o <dir> [--frames SPAN] [--scale F]`
 

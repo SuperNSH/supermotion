@@ -15,7 +15,7 @@ use crate::remote::{self, RemoteAccess};
 use crate::render::draft_scale;
 use crate::{
     Cancel, CompositionMeta, Crop, Driver, EditDocument, Encoding, Error, Extensions, FrameSpan, FramesJob,
-    ImageFormat, MotionBlur, Progress, RenderJob, Renderer, Segments, StillJob, audio_qa,
+    ImageFormat, MotionBlur, Progress, RenderJob, Renderer, Scope, Segments, StillJob, audio_qa,
     batch::{self, BatchJob},
     bundle::{CompileOptions, compile_with},
     capture, compositions_with, doctor,
@@ -588,6 +588,13 @@ struct StillArgs {
     /// Draw a numbered box over each text and image on the PNG, and print what each number is.
     #[arg(long)]
     ids: bool,
+    #[arg(
+        long,
+        value_enum,
+        conflicts_with = "ids",
+        help = "Write a graph of the frame's brightness or colour instead of the frame."
+    )]
+    scope: Option<Scope>,
     /// The composition id; defaults to the first registered one.
     #[arg(long)]
     composition: Option<String>,
@@ -1751,6 +1758,7 @@ fn run_still(args: StillArgs, cancel: &Cancel, extensions: &Extensions) -> Resul
         job.motion_blur = motion_blur;
         job.system_fonts = args.system_fonts;
         job.crop = crop;
+        job.scope = args.scope;
         job.renderer = args.renderer.into();
         job.studio = source.studio.clone();
         let summary = render_still(&job)?;
@@ -3383,6 +3391,16 @@ mod review_cli_tests {
         assert!(args.frame.uses_scenes());
         assert_eq!(args.crop, Some(Crop::new(10, 10, 100, 50)));
         assert!(args.ids && args.scale.is_none());
+    }
+
+    #[test]
+    fn still_takes_a_scope_but_not_together_with_ids() {
+        let Cmd::Still(args) = parse(&["still", "app.tsx", "-o", "a.png", "--scope", "vectorscope"]) else {
+            panic!("expected still");
+        };
+        assert_eq!(args.scope, Some(Scope::Vectorscope));
+        let both = ["supermotion", "still", "app.tsx", "-o", "a.png", "--scope", "parade", "--ids"];
+        assert!(Cli::try_parse_from(both).is_err());
     }
 
     #[test]

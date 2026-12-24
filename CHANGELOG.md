@@ -2,6 +2,7 @@
 
 ## [Unreleased]
 
+- `supermotion`: `still --scope waveform|parade|vectorscope|histogram` writes a graph of a frame's brightness or colour.
 - `nsh-render`: the GPU renderer draws text in perspective as the CPU renderer does, so **pixels change** in tilted text on the GPU. On Linux it could differ from one render to the next.
 - `supermotion`: every push to `master` publishes its builds for the six desktop targets as the `latest` prerelease. `install.sh` and `install.ps1` take it with `SUPERMOTION_VERSION=latest`, and on their own while no versioned release exists.
 - `supermotion`: moved to NSH 0.11.0. `preview` needs `nsh` 0.11.0 or newer, and says so when it finds an older one.
