@@ -134,6 +134,27 @@ fn metal_requests_offer_the_polished_metal_recipe() {
 }
 
 #[test]
+fn an_exact_name_ranks_first() {
+    let finder = Finder::load().unwrap();
+    let names: Vec<&str> = finder.entries().map(|entry| entry.name.as_str()).collect();
+    let buried: Vec<String> = names
+        .iter()
+        .filter_map(|name| {
+            let found = top(&finder, name, 3);
+            (found.first().map(String::as_str) != Some(*name)).then(|| format!("{name}: {found:?}"))
+        })
+        .collect();
+    assert!(buried.is_empty(), "{} of {} names:\n{}", buried.len(), names.len(), buried.join("\n"));
+}
+
+#[test]
+fn a_term_inside_a_component_name_does_not_outrank_it() {
+    let finder = Finder::load().unwrap();
+    assert_eq!(top(&finder, "mesh gradient background", 3)[0], "MeshGradient");
+    assert!(finder.find("mesh gradient background", None, 3).terms.is_empty());
+}
+
+#[test]
 fn words_scattered_over_a_request_do_not_report_a_missing_feature() {
     let finder = Finder::load().unwrap();
     for need in [

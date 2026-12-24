@@ -66,18 +66,20 @@ impl Finder {
             return Answer { terms, matches: Vec::new(), unsupported };
         }
         let targets: BTreeSet<&str> = terms.iter().flat_map(|term| &term.points_to).map(String::as_str).collect();
-        let mut scored: Vec<(i64, &Entry)> = self
+        let asked = need.trim();
+        let mut scored: Vec<(u8, i64, &Entry)> = self
             .docs
             .iter()
             .filter(|doc| kind.is_none_or(|kind| doc.entry.kind == kind))
             .filter_map(|doc| {
                 let boost = if targets.contains(doc.entry.name.as_str()) { BOOST } else { 0 };
                 let score = self.score(need, &query, doc) + boost;
-                (score >= 3).then_some((score, &doc.entry))
+                let exact = exactness(asked, &doc.entry.name);
+                (exact > 0 || score >= 3).then_some((exact, score, &doc.entry))
             })
             .collect();
-        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.name.cmp(&b.1.name)));
-        Answer { terms, matches: scored.into_iter().take(limit).map(|(_, entry)| entry).collect(), unsupported }
+        scored.sort_by(|a, b| (b.0, b.1).cmp(&(a.0, a.1)).then_with(|| a.2.name.cmp(&b.2.name)));
+        Answer { terms, matches: scored.into_iter().take(limit).map(|(_, _, entry)| entry).collect(), unsupported }
     }
 
     fn missing(&self, need: &str) -> Vec<&Absent> {
@@ -95,12 +97,17 @@ impl Finder {
 
     fn mentioned(&self, need: &str) -> Vec<&Term> {
         let asked = raw(need);
-        let mut phrases: Vec<(Vec<String>, &Term)> = self
+        let named =
+            self.docs.iter().map(|doc| raw(&doc.entry.name)).filter(|words| words.len() > 1).map(|words| (words, None));
+        let mut phrases: Vec<(Vec<String>, Option<&Term>)> = self
             .terms
             .iter()
-            .flat_map(|term| [&term.term].into_iter().chain(&term.aliases).map(move |phrase| (raw(phrase), term)))
+            .flat_map(|term| [&term.term].into_iter().chain(&term.aliases).map(move |phrase| (raw(phrase), Some(term))))
+            .chain(named)
             .collect();
-        phrases.sort_by_key(|(words, term)| (Reverse((words.len(), words.concat().len())), &term.term));
+        phrases.sort_by_key(|(words, term)| {
+            (Reverse((words.len(), words.concat().len())), term.is_none(), term.map(|term| &term.term))
+        });
         let mut taken = vec![false; asked.len()];
         let mut found: Vec<&Term> = Vec::new();
         for (words, term) in phrases {
@@ -111,7 +118,9 @@ impl Finder {
                     continue;
                 }
                 taken[span].fill(true);
-                if !found.contains(&term) {
+                if let Some(term) = term
+                    && !found.contains(&term)
+                {
                     found.push(term);
                 }
             }
@@ -136,6 +145,10 @@ impl Finder {
         }
         (total + bonus(&entry.kind)).round() as i64
     }
+}
+
+fn exactness(asked: &str, name: &str) -> u8 {
+    if asked == name { 2 } else { u8::from(asked.eq_ignore_ascii_case(name)) }
 }
 
 pub fn stems(text: &str) -> Vec<String> {
