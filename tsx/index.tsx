@@ -63,6 +63,7 @@ export {
   type Transition,
   type TransitionDirection,
   type TransitionItem,
+  type TransitionShader,
   type TransitionStyle,
   type TransitionTiming,
   type TransitionType,

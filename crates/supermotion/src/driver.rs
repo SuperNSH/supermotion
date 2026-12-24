@@ -11,6 +11,7 @@ use nsh_core::{
     Color, Edges, EventKind, EventPayload, JsonValue, MountBatch, MountItem, Point, Points, Size, TextEngine,
     animation::{Animator, Finished},
     platform::{ColorScheme, Locale, TimeZone},
+    shader::Shader,
     time::Clock,
 };
 use nsh_engine::{EngineConfig, EngineControl, EnvironmentPins, HostChannel, LocalEngine, MountSink};
@@ -36,6 +37,7 @@ pub const THREE_SCENE_POST: &str = "supermotion:three-scene";
 pub const THREE_SCENE_DROP: &str = "supermotion:three-scene-drop";
 pub const RUNTIME_SHADER_POST: &str = "supermotion:runtime-shader";
 pub const RUNTIME_SHADER_DROP: &str = "supermotion:runtime-shader-drop";
+const WGSL_CHECK_POST: &str = "supermotion:wgsl-check";
 pub const LOTTIE_POST: &str = "supermotion:lottie";
 pub const LOTTIE_DROP: &str = "supermotion:lottie-drop";
 
@@ -230,6 +232,18 @@ fn register(shared: &mut Shared, entry: Entry) {
     }
 }
 
+fn wgsl_problem(data: &Value) -> Option<String> {
+    let text = |key| data.get(key).and_then(Value::as_str).unwrap_or_default();
+    let who = text("who");
+    match Shader::compile(text("source")) {
+        Err(error) => Some(format!("{who}: the shader does not compile: {error}")),
+        Ok(shader) if shader.animated() => {
+            Some(format!("{who}: nsh.time counts from when the frame was first drawn; pass the time through uniforms"))
+        }
+        Ok(_) => None,
+    }
+}
+
 #[derive(Clone, Default)]
 struct Sink {
     batches: Arc<Mutex<Vec<MountBatch>>>,
@@ -413,6 +427,16 @@ impl<M: TextEngine + 'static> Driver<M> {
         host.handle(RUNTIME_SHADER_DROP, move |call| {
             if let Some(id) = call.data().get("id").and_then(Value::as_str) {
                 sksl_drop.drop_slot(id);
+            }
+        });
+        let wgsl_kit = kit.clone();
+        let wgsl_state = shared.clone();
+        host.handle(WGSL_CHECK_POST, move |call| {
+            if wgsl_kit.is_audio_pass() {
+                return;
+            }
+            if let Some(problem) = wgsl_problem(call.data()) {
+                lock(&wgsl_state).errors.push(problem);
             }
         });
         let lottie = kit.lottie.clone();

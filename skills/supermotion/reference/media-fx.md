@@ -38,6 +38,20 @@ Limits: `loop`, `reverse`, and function `playbackRate` require a finite `<Sequen
 - **Resample passes:** `Fx.wave`, `Fx.ripple`, `Fx.swirl`, `Fx.fisheye(strength = 0.35)`, `Fx.pixelate(size = 16)`, `Fx.mirror(axis = "x"|"y"|"both")`, `Fx.kaleidoscope({ segments, rotation })`, `Fx.glitch({ amount, shift, split, bands })`, `Fx.chromaticAberration(amount = 4)`, `Fx.zoomBlur({ strength, x, y })`, `Fx.halftone({ size, paper, angle, shape, invert, colorMode, ink })`, `Fx.vhs({ burst, jitter, bleed })`, `Fx.crt({ curvature, scanlines, vignette })`.
 - **Kernel passes:** `Fx.edge({ amount })`, `Fx.emboss({ strength, angle })`, `Fx.bloom({ intensity, threshold, radius })` (spills into transparent pixels), `Fx.anamorphicFlare({ threshold, intensity, length, color })`, `Fx.tiltShift({ focus, range, blur, angle })`, `Fx.lensBlur({ radius, threshold })`, `Fx.sharpen(amount = 0.6)`.
 
+### Raw WGSL: `ShaderEffect` and friends (from `"nsh"`)
+
+A program is `fn shade(uv: vec2f) -> vec4f`, with `nsh.size`, `nsh.scale`, `nsh.progress` and an optional `struct Uniforms` set by name through the `uniforms` prop. It runs on the GPU under every renderer and needs an adapter. Do not read `nsh.time` in a video: pass the time as a uniform from `useCurrentFrame()`.
+
+| Component | Draws | Reads |
+|---|---|---|
+| `<Shader source>` | its box, under its children | built-ins, uniforms |
+| `<ShaderEffect source>` | its children, through the program | `sample_content(uv)`, `sample_backdrop(uv)` |
+| `<ShaderTransition source value>` | children change when `value` changes, over `duration` ms | `sample_from`, `sample_to`, `nsh.progress` |
+| `<ScreenEffect source>` | the whole frame | `sample_content(uv)` |
+| `<ScreenTransition source value>` | the whole frame changes when `value` changes | `sample_from`, `sample_to` |
+
+A program that does not compile only logs a warning and draws the children unchanged. Inside a video prefer `Effects` with `Fx`, or a `TransitionShader` (`reference/api.md`), which are driven by the frame.
+
 ### Procedural Fills & Particle Layers
 - **Fills (up to 4 colors, full parent by default):** `Plasma`, `Starfield`, `Aurora`, `Voronoi`, `LightRays`, `DotGrid`, `MeshGradient`, `AnimatedGradient`, `Waves`, `NoiseFill`.
 - **Particles (`count` <= 5000, up to 16 colors, seeded):** `Confetti`, `Snow`, `Rain`, `Sparks`, `Bubbles`, `Fireworks`, `Embers`.

@@ -274,6 +274,7 @@ Its `transition` overlaps the two items by the transition's length: `durationInF
 | `"zoom"` | scales from 0.5 up to 1 while fading in | scales from 1 up to 1.5 while fading out |
 | `"push"`, `"slide-fade"`, `"blur"`, `"blur-slide"`, `"iris"`, `"circle-reveal"`, `"clock-wipe"`, `"blinds"`, `"barn-door"`, `"diagonal-wipe"`, `"flip"`, `"cube"`, `"none"`, `"dip-to-color"`, `"glitch"`, `"dissolve"`, `"ripple"`, `"swirl"`, `"burn"`, `"pixelate"` | see the reference | see the reference |
 | a function `(progress, entering) => ViewStyle` | its style | its style |
+| a `TransitionShader` | drawn by its WGSL, over both scenes | drawn plain beneath it |
 
 `direction` is `"left"` (the default), `"right"`, `"top"`, `"bottom"` or a corner such as `"top-right"`. `easing` maps progress from 0 to 1. A
 transition may not be longer than either neighbour, and the two transitions on one item may not overlap. The first
@@ -286,6 +287,26 @@ const items = [
 ];
 <Sequence>{transitionSeries(items)}</Sequence>; // the composition's durationInFrames is transitionSeriesDuration(items)
 ```
+
+### Your own shader transition
+
+`type` also takes a `TransitionShader`: `{ name, source, params?, author?, licence? }`. The source is a
+`fn shade(uv)` program where `sample_from(uv)` is the outgoing scene, `sample_to(uv)` the incoming one and `nsh.progress`
+runs 0 to 1. `params` fills the `struct Uniforms` the source declares.
+
+```tsx
+const wipe: TransitionShader = {
+  name: "step-wipe",
+  source: `fn shade(uv: vec2f) -> vec4f { return mix(sample_from(uv), sample_to(uv), step(uv.x, nsh.progress)); }`,
+};
+
+{ durationInFrames: 40, transition: { type: wipe, timing: linearTiming({ durationInFrames: 20 }) }, component: () => <Body /> }
+```
+
+The program runs on the incoming scene, so the outgoing one is read from what is behind it. Inside a parent with
+opacity or a filter it cannot be seen, and the background behind the series is part of it. Where the program returns
+transparent pixels, the outgoing scene shows through. The render fails when the source does not compile or reads
+`nsh.time`; a shader transition takes no `direction`.
 
 ## Captions
 

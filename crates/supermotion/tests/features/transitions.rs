@@ -68,6 +68,47 @@ fn frames_at_concurrency(entry: &str, id: &str, first: u32, last: u32, concurren
         .collect()
 }
 
+const CUSTOM: &str = "custom.tsx";
+
+#[test]
+fn a_custom_step_wipe_shows_both_scenes_half_way() {
+    let mid = still_at(CUSTOM, "wipe", 20);
+    assert_colour(&mid, 80, 90, BLUE, "left of the edge is the incoming scene");
+    assert_colour(&mid, 240, 90, RED, "right of the edge is the outgoing scene");
+    assert_colour(&still_at(CUSTOM, "wipe", 10), 160, 90, RED, "the transition starts on the outgoing scene");
+    assert_colour(&still_at(CUSTOM, "wipe", 30), 160, 90, BLUE, "and settles on the incoming scene");
+}
+
+#[test]
+fn a_custom_transition_reads_its_params() {
+    let mid = still_at(CUSTOM, "params", 20);
+    assert_colour(&mid, 160, 10, GREEN, "the colour param");
+    assert_colour(&mid, 40, 90, BLUE, "left of the edge param");
+    assert_colour(&mid, 120, 90, RED, "right of the edge param");
+}
+
+#[test]
+fn a_custom_transition_is_the_same_on_one_and_four_workers_and_alone() {
+    let one = frames_at_concurrency(CUSTOM, "wipe", 8, 32, 1);
+    let four = frames_at_concurrency(CUSTOM, "wipe", 8, 32, 4);
+    assert!(one == four, "1 and 4 workers draw the same frames");
+    let alone = frames_at_concurrency(CUSTOM, "wipe", 20, 20, 1);
+    assert!(alone[0] == one[12], "frame 20 alone equals frame 20 in a run");
+}
+
+#[test]
+fn a_custom_transition_that_cannot_render_fails_by_name() {
+    for (id, needles) in [
+        ("timed", ["item 1's transition", "nsh.time counts from when the frame was first drawn"]),
+        ("broken", ["item 1's transition", "does not compile"]),
+        ("bad-param", ["item 1's transition", "\"turns\" must be"]),
+        ("with-direction", ["\"step-wipe\"", "takes no direction"]),
+    ] {
+        let error = still(CUSTOM, id, 20).expect_err(id).to_string();
+        assert!(needles.iter().all(|needle| error.contains(needle)), "{id}: {error}");
+    }
+}
+
 const TYPES: &str = "types.tsx";
 const CAMERA: &str = "camera.tsx";
 
