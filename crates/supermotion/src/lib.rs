@@ -33,6 +33,7 @@ mod sksl;
 mod stage;
 pub mod studio_edits;
 mod studio_host;
+mod suggest;
 mod svg_motion;
 mod three;
 pub mod timespec;
