@@ -902,6 +902,60 @@ fn missing_features_name_real_neighbours() {
 }
 
 #[test]
+fn every_3d_scene_example_renders() {
+    let examples: Vec<Entry> =
+        entries().into_iter().filter(|entry| entry.kind != "recipe" && entry.example.starts_with("<Scene3D")).collect();
+    assert!(examples.len() >= 20, "{} examples", examples.len());
+    let scratch = tempfile::tempdir().expect("a scratch directory");
+    let directory = scratch.path();
+    let assets = directory.join("assets");
+    std::fs::create_dir_all(&assets).expect("the example directory");
+    let environment = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/three/studio.hdr");
+    for name in ["studio.hdr", "sky.hdr"] {
+        std::fs::copy(&environment, assets.join(name)).expect("an environment map");
+    }
+    let components: String = examples
+        .iter()
+        .enumerate()
+        .map(|(frame, entry)| format!("function E{frame}() {{ return {}; }}\n", entry.example))
+        .collect();
+    let scenes: String = (0..examples.len())
+        .map(|frame| {
+            format!("<Sequence from={{{frame}}} durationInFrames={{1}}><AbsoluteFill><E{frame} /></AbsoluteFill></Sequence>\n")
+        })
+        .collect();
+    let source = format!(
+        "import {{ AbsoluteFill, AxesHelper3D, Composition, Mesh, Scene3D, Sequence, useCurrentFrame }} from \"supermotion\";\n\
+         import {{ mount }} from \"nsh\";\n\
+         const cam = {{ position: [0, 1, 5], target: [0, 0, 0] }};\n\
+         const children = () => <Mesh geometry=\"box\" />;\n\
+         const frame = () => 0;\n\
+         {components}\
+         function Examples() {{ return <>{scenes}</>; }}\n\
+         mount(() => <Composition id=\"examples\" component={{Examples}} width={{1920}} height={{1080}} fps={{30}} \
+         durationInFrames={{{}}} />);\n",
+        examples.len()
+    );
+    let entry = directory.join("examples.tsx");
+    std::fs::write(&entry, source).expect("the example entry");
+    let failed: Vec<String> = (0..examples.len())
+        .filter_map(|frame| {
+            let output = std::process::Command::new(env!("CARGO_BIN_EXE_supermotion"))
+                .current_dir(directory)
+                .arg("still")
+                .arg(&entry)
+                .args(["--frame", &frame.to_string(), "--size", "160x90", "--renderer", "cpu", "--out"])
+                .arg(directory.join("example.png"))
+                .output()
+                .expect("supermotion runs");
+            (!output.status.success())
+                .then(|| format!("{}: {}", examples[frame].name, String::from_utf8_lossy(&output.stderr)))
+        })
+        .collect();
+    none(failed);
+}
+
+#[test]
 fn every_recipe_bundles_and_renders() {
     let recipes: Vec<Entry> = entries().into_iter().filter(|entry| entry.kind == "recipe").collect();
     assert!(recipes.len() >= 15, "{} recipes", recipes.len());

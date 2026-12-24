@@ -177,7 +177,7 @@
     "plain": ["blur the room behind", "soft hazy sky behind", "backdrop is too busy", "out of focus surroundings"],
     "technical": ["mip blur", "environment blur"],
     "related": ["Scene3D.background", "Scene3D.dof"],
-    "example": "<Scene3D width={1920} height={1080} camera={{ position: [0, 1, 5], target: [0, 0, 0], fov: 35 }} background=\"environment\" backgroundBlurriness={0.6}>{children}</Scene3D>"
+    "example": "<Scene3D width={1920} height={1080} camera={{ position: [0, 1, 5], target: [0, 0, 0], fov: 35 }} environment={{ src: \"assets/sky.hdr\" }} background=\"environment\" backgroundBlurriness={0.6}>{children}</Scene3D>"
   },
   {
     "name": "Scene3D.backgroundRotation",
@@ -186,7 +186,7 @@
     "plain": ["turn the sky behind only", "pick another part of backdrop", "spin the backdrop without relighting", "move the sun out of view"],
     "technical": ["skybox yaw", "backdrop rotation"],
     "related": ["Scene3D.envRotation", "Scene3D.background"],
-    "example": "<Scene3D width={1920} height={1080} camera={{ position: [0, 1, 5], target: [0, 0, 0], fov: 35 }} background=\"environment\" backgroundRotation={0.5}>{children}</Scene3D>"
+    "example": "<Scene3D width={1920} height={1080} camera={{ position: [0, 1, 5], target: [0, 0, 0], fov: 35 }} environment={{ src: \"assets/sky.hdr\" }} background=\"environment\" backgroundRotation={0.5}>{children}</Scene3D>"
   },
   {
     "name": "Scene3D.bloom",
