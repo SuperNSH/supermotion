@@ -34,7 +34,7 @@ fn read_csv(args: &Value, kit: &Kit) -> Result<Value, String> {
     Ok(Value::Array(rows))
 }
 
-fn read_text(call: &str, args: &Value, kit: &Kit, gzip_only: bool) -> Result<(String, String), String> {
+pub(super) fn read_text(call: &str, args: &Value, kit: &Kit, gzip_only: bool) -> Result<(String, String), String> {
     let src = args["src"]
         .as_str()
         .or_else(|| args["path"].as_str())

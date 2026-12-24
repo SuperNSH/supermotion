@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use crate::assets::{AssetResolver, Reads};
 
 pub(crate) mod audio;
+mod cast;
 mod code;
 mod files;
 mod fonts;
@@ -35,6 +36,7 @@ const SHARED_CALLS: &[&str] = &[
     "read-gzip-text",
     "read-text-file",
     "read-csv",
+    "cast-frames",
 ];
 
 const FONT_SHARED_CALLS: &[&str] = &["measure-text", "text-units", "fit-text", "text-fit"];
@@ -176,10 +178,21 @@ impl Kit {
     }
 
     fn run(&self, name: &str, args: &Value) -> Result<Value, String> {
-        [text::run, audio::run, code::run, media::run, fonts::run, files::run, lottie::run, tex::run, three::run]
-            .iter()
-            .find_map(|module| module(name, args, self))
-            .unwrap_or_else(|| Err(format!("supermotion has no `{name}`")))
+        [
+            text::run,
+            audio::run,
+            code::run,
+            media::run,
+            fonts::run,
+            files::run,
+            cast::run,
+            lottie::run,
+            tex::run,
+            three::run,
+        ]
+        .iter()
+        .find_map(|module| module(name, args, self))
+        .unwrap_or_else(|| Err(format!("supermotion has no `{name}`")))
     }
 }
 

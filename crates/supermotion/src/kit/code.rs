@@ -188,7 +188,7 @@ fn kind_of(stack: &ScopeStack) -> &'static str {
         .unwrap_or(PLAIN)
 }
 
-fn column_of(character: char) -> usize {
+pub(super) fn column_of(character: char) -> usize {
     let code = u32::from(character);
     if code < WIDE_RANGES[0].0 {
         return 1;
