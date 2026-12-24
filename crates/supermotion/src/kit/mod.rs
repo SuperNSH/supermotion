@@ -223,6 +223,24 @@ mod tests {
     }
 
     #[test]
+    fn the_beats_answer_of_a_click_track_lists_each_click() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        std::fs::write(dir.path().join("nsh.json"), "{}").expect("an app file");
+        std::fs::copy(
+            concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/audio_data/clicks-120.wav"),
+            dir.path().join("clicks.wav"),
+        )
+        .expect("the clip is copied");
+        let answer = kit(dir.path()).answer("audio-beats", &json!({ "src": "clicks.wav" })).expect("analyses");
+        let onsets: Vec<f64> = serde_json::from_value(answer["onsets"].clone()).expect("onsets in seconds");
+        for click in 1..16 {
+            let at = f64::from(click) * 0.5;
+            assert!(onsets.iter().any(|onset| (onset - at).abs() < 0.02), "no onset near {at}: {onsets:?}");
+        }
+        assert!(onsets.len() <= 16, "{onsets:?}");
+    }
+
+    #[test]
     fn concurrent_kits_sharing_answers_run_shared_call_once() {
         use std::sync::{
             Barrier,

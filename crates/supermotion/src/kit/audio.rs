@@ -79,9 +79,8 @@ fn waveform(samples: &[f32], points: usize) -> Vec<u8> {
 
 fn audio_beats(args: &Value, kit: &Kit) -> Result<Value, String> {
     let pcm = source(args, "audio-beats", kit)?;
-    let beats = beats::track(&pcm.samples, pcm.sample_rate);
-    let times: Vec<f64> = beats.times.iter().map(|&time| round(time, 1000.0)).collect();
-    Ok(json!({ "bpm": round(beats.bpm, 100.0), "beats": times }))
+    let found = analyse_beats(&pcm);
+    Ok(json!({ "bpm": found.bpm, "beats": found.beats, "onsets": found.onsets }))
 }
 
 pub(crate) struct FileBeats {
@@ -93,13 +92,18 @@ pub(crate) struct FileBeats {
 
 pub(crate) fn file_beats(path: &std::path::Path) -> Result<FileBeats, nsh_media::MediaError> {
     let pcm = decode_mono(path, RATE)?;
+    Ok(analyse_beats(&pcm))
+}
+
+fn analyse_beats(pcm: &Pcm) -> FileBeats {
     let tracked = beats::track(&pcm.samples, pcm.sample_rate);
-    Ok(FileBeats {
+    let times = |found: &[f64]| found.iter().map(|&time| round(time, 1000.0)).collect();
+    FileBeats {
         seconds: pcm.seconds(),
         bpm: round(tracked.bpm, 100.0),
-        beats: tracked.times.iter().map(|&time| round(time, 1000.0)).collect(),
-        onsets: beats::onsets(&pcm.samples, pcm.sample_rate).iter().map(|&time| round(time, 1000.0)).collect(),
-    })
+        beats: times(&tracked.times),
+        onsets: times(&beats::onsets(&pcm.samples, pcm.sample_rate)),
+    }
 }
 
 fn audio_silences(args: &Value, kit: &Kit) -> Result<Value, String> {

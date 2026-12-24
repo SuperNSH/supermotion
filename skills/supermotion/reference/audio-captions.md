@@ -63,7 +63,7 @@ Analysis hooks decode the first audio stream via `ffmpeg` (mono 22.05 kHz, max 2
 | `getWaveformPortion` | `(data, { startTimeInSeconds, durationInSeconds, numberOfSamples }) => WaveformBar[]` | `{ index, low, high, amplitude }` slice for zoomed waveforms. |
 | `smoothedBands` | `(data, frame, { fps, release? = 0.12 }) => number[]` | Band levels with exponential peak release (seconds). |
 | `smoothedVolume` | `(data, frame, { fps, release? = 0.12 }) => number` | Volume with peak release. |
-| `useBeats` | `(src) => Beats` | `{ bpm, beats, beatAt(frame), pulse(frame, decay?) }` for steady 60–180 BPM tracks. |
+| `useBeats` | `(src) => Beats` | `{ bpm, beats, beatAt(frame), pulse(frame, decay?), onsets, onsetAt(frame), onsetPulse(frame, decay?) }`. `beats` is the steady grid of a 60–180 BPM track; `onsets` is every hit, in seconds. |
 | `useSilences` | `(src, { threshold? = -50, minSeconds? = 0.5 }?) => () => readonly SilenceSpan[]` | Quiet `{ start, end }` spans in seconds. |
 | `Spectrum` | `<Spectrum src bands? = 32 kind?: "bars"\|"line"\|"circle"\|"mirror" color? release? = 0.12 style? />` | Log-spaced spectrum canvas (default `960x320`). |
 | `Waveform` | `<Waveform src points? = 160 progress color? style? />` | Full waveform highlighted up to `progress()`. |
