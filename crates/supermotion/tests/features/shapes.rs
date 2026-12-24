@@ -176,3 +176,27 @@ fn an_animated_svg_follows_the_composition_time() {
     lit(10, &[(90, 50, red), (120, 50, green), (290, 50, blue), (350, 85, yellow), (350, 50, blue)]);
     lit(15, &[(90, 50, red), (290, 50, blue), (315, 50, yellow), (350, 85, dark)]);
 }
+
+#[test]
+fn path_tools_offset_round_and_combine_shapes() {
+    let frame = still("path-tools.tsx", None, 5).expect("renders");
+    for (index, name) in
+        ["offset", "moving offset", "offset hole", "difference", "rounded", "text halo"].iter().enumerate()
+    {
+        assert!(green(frame.at(index * 20 + 10, 10)), "{name} is wrong");
+    }
+    assert_eq!(frame.at(22, 42)[..3], [255, 255, 255], "the offset ring is painted");
+    assert_eq!(frame.at(50, 70)[..3], [0, 0, 0], "the hole is not painted");
+}
+
+#[test]
+fn path_tools_name_the_argument_they_refuse() {
+    for (bad, message) in [
+        ("amount", "usePathOffset: amount must be a finite number, got NaN"),
+        ("radius", "useRoundedPath: radius must be a finite number of at least 0, got -1"),
+        ("operation", "usePathBoolean: operation must be union, difference, intersect or exclude, got minus"),
+    ] {
+        let error = still("path-tools.tsx", Some(serde_json::json!({ "bad": bad })), 0).expect_err("is refused");
+        assert!(error.to_string().contains(message), "{error}");
+    }
+}

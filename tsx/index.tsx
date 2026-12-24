@@ -156,6 +156,7 @@ export {
 export { ThemeProvider, type ThemeProviderProps } from "./theme";
 export { AnimatedImage, useMediaInfo, Video, type AnimatedImageProps, type MediaInfo, type VideoProps, type VideoSource } from "./video";
 export { kitCall, readGzipText, useGzipText, useKit, useKitLive } from "./kit";
+export { usePathBoolean, usePathOffset, useRoundedPath, type PathBooleanOperation, type PathOffsetOptions } from "./path-tools";
 export { useTextOutline, type TextOutlineData, type TextOutlineOptions } from "./text-outline";
 export type { LoopVolumeCurveBehavior, SoundProps, VoiceDuck } from "./gain";
 
