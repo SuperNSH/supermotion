@@ -398,3 +398,38 @@ fn lower_third_bar_wraps_a_long_role_inside_its_card() {
     let frame = portrait(dir.path(), "40");
     assert_inside(bounds(&frame, INK), bounds(&frame, MARK));
 }
+
+#[test]
+fn callout_label_wraps_inside_the_frame_and_stays_off_its_target() {
+    let label = "An extraordinarily long callout label that will not fit on one line at all ok";
+    let dir = project_with(
+        "callout-circle",
+        "CalloutCircle",
+        &format!(
+            r##"<CalloutCircle target={{{{ x: 0.85, y: 0.6, width: 0.1, height: 0.05 }}}} label="{label}" theme={{{{ background: "#ff00ff", foreground: "#ffffff", accent: "#000000" }}}} />"##
+        ),
+    );
+    let frame = portrait(dir.path(), "40");
+    let pill = bounds(&frame, MARK);
+    assert_inside(pill, (48, 48, 1032, 1151));
+    assert_inside(bounds(&frame, INK), pill);
+}
+
+#[test]
+fn callout_label_has_a_length_limit() {
+    let dir = project_with(
+        "callout-circle",
+        "CalloutCircle",
+        &format!(
+            r##"<CalloutCircle target={{{{ x: 0.3, y: 0.4, width: 0.3, height: 0.2 }}}} label="{}" />"##,
+            "a".repeat(81)
+        ),
+    );
+    let output = Command::new(env!("CARGO_BIN_EXE_supermotion"))
+        .args(["still", "video.tsx", "-o", "long.png", "--renderer", "cpu"])
+        .current_dir(dir.path())
+        .output()
+        .expect("the CLI starts");
+    let message = String::from_utf8_lossy(&output.stderr);
+    assert!(message.contains("CalloutCircle: label must be at most 80 characters"), "{message}");
+}

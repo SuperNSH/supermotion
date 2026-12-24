@@ -2,6 +2,7 @@ import { Canvas, Text, View, type CanvasRenderingContext2D } from "nsh";
 import { Easing, interpolate, toBlockTheme, useCurrentFrame, useTheme, useUnit, useVideoConfig, type BlockTheme } from "supermotion";
 
 const VARIANTS = ["ring", "box", "underline", "arrow"] as const;
+const MAX_LABEL = 80;
 
 export type CalloutCircleProps = {
   target: { x: number; y: number; width: number; height: number };
@@ -63,6 +64,7 @@ export function CalloutCircle(props: CalloutCircleProps) {
   const variant = props.variant ?? "ring";
   if (!VARIANTS.includes(variant)) throw new Error(`CalloutCircle: variant "${variant}" is not one of ${VARIANTS.join(", ")}`);
   const label = props.label === undefined ? undefined : textOf("label", props.label);
+  if (label !== undefined && label.length > MAX_LABEL) throw new Error(`CalloutCircle: label must be at most ${MAX_LABEL} characters`);
   const w = fraction("target.width", props.target?.width) * video.width;
   const h = fraction("target.height", props.target?.height) * video.height;
   const left = fraction("target.x", props.target?.x) * video.width;
@@ -119,6 +121,8 @@ export function CalloutCircle(props: CalloutCircleProps) {
   const labelWidth = Math.min(video.width - margin * 2, px(720));
   const labelAt: Point =
     variant === "arrow" ? [start[0], start[1] + (above ? -px(44) : px(44))] : [cx, above ? edge - px(56) : under + px(56)];
+  const clampY = (value: number): number => Math.min(video.height - margin - px(80), Math.max(margin, value));
+  const labelY = above ? { bottom: clampY(video.height - labelAt[1] - px(40)) } : { top: clampY(labelAt[1] - px(40)) };
   return (
     <View
       style={{ position: "absolute", left: 0, top: 0, width: video.width, height: video.height, opacity: leave(frame(), props.durationInFrames) }}
@@ -144,7 +148,7 @@ export function CalloutCircle(props: CalloutCircleProps) {
           style={{
             position: "absolute",
             left: Math.min(video.width - margin - labelWidth, Math.max(margin, labelAt[0] - labelWidth / 2)),
-            top: Math.min(video.height - margin - px(80), Math.max(margin, labelAt[1] - px(40))),
+            ...labelY,
             width: labelWidth,
             flexDirection: "row",
             justifyContent: "center",
@@ -152,7 +156,7 @@ export function CalloutCircle(props: CalloutCircleProps) {
             transform: `translateY(${(1 - ramp(frame(), 18, 14)) * px(24)}px)`,
           }}
         >
-          <View style={{ paddingHorizontal: px(30), paddingVertical: px(14), borderRadius: px(16), backgroundColor: theme.background }}>
+          <View style={{ flexShrink: 1, paddingHorizontal: px(30), paddingVertical: px(14), borderRadius: px(16), backgroundColor: theme.background }}>
             <Text style={{ fontFamily: theme.fontFamily, fontSize: px(40), fontWeight: 700, color: theme.foreground }}>{label}</Text>
           </View>
         </View>
