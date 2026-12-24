@@ -69,6 +69,7 @@ Limits: `Icon` takes `path` or `svg` (no icon library is bundled). `ListReveal` 
 | `lower-third-reveal` | `import { LowerThirdReveal } from "./components/lower-third-reveal"` | Name wiped up from behind a mask: `name, role?, theme?, durationInFrames?`. |
 | `headline-slam` | `import { HeadlineSlam } from "./components/headline-slam"` | Full-frame headline that slams in: `headline` (at most 40 characters), `theme?, durationInFrames?`. |
 | `title-lockup` | `import { TitleLockup } from "./components/title-lockup"` | Full-frame label, headline and subline: `headline, label?, subline?, theme?, durationInFrames?`. |
+| `chapter-card` | `import { ChapterCard } from "./components/chapter-card"` | Full-frame section number and title: `number` (0 to 99), `title, theme?, durationInFrames?`. |
 
 ### Sizes: `useUnit()`
 
