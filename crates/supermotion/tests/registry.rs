@@ -444,3 +444,22 @@ fn caption_speaker_takes_a_page_down_when_the_next_speaker_starts() {
     assert!(magenta_pixels(&still(dir.path(), "54")) > 20, "the first speaker is not on screen");
     assert_eq!(magenta_pixels(&still(dir.path(), "58")), 0, "both speakers are on screen");
 }
+
+#[test]
+fn add_says_what_a_partial_name_could_be() {
+    let dir = tempfile::Builder::new().prefix("supermotion-hint-").tempdir().expect("a temp dir");
+    for (typed, hint) in [
+        ("lowerthird", "did you mean lower-third-bar, lower-third-block, lower-third-pill or lower-third-reveal?"),
+        ("lower-third", "did you mean lower-third-bar, lower-third-block, lower-third-pill or lower-third-reveal?"),
+        ("caption", "did you mean caption-bounce, caption-box, caption-one-word, caption-speaker or caption-subtitle?"),
+        ("zzz", "see `supermotion add --list`"),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_supermotion"))
+            .args(["add", typed])
+            .current_dir(dir.path())
+            .output()
+            .expect("the CLI starts");
+        let message = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success() && message.contains(hint), "{typed}: {message}");
+    }
+}

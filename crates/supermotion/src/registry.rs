@@ -379,9 +379,8 @@ pub fn add(project: &Path, names: &[String], dir: &str, force: bool, dry_run: bo
     let mut wanted: Vec<&str> = Vec::new();
     for name in names {
         if !official.iter().any(|item| item.name == *name) {
-            let near = suggest::nearest(name, official.iter().map(|item| item.name.as_str()));
-            let hint = near.map_or_else(String::new, |near| format!("; did you mean {near}?"));
-            return Err(refusal(format!("no item {name:?}{hint}")));
+            let hint = hint(name, official.iter().map(|item| item.name.as_str()));
+            return Err(refusal(format!("no item {name:?}; {hint}")));
         }
         if !wanted.contains(&name.as_str()) {
             wanted.push(name);
@@ -427,6 +426,21 @@ pub fn add(project: &Path, names: &[String], dir: &str, force: bool, dry_run: bo
         write(&lock_path, &format!("{lock:#}\n"))?;
     }
     Ok(Added { items: set.into_iter().map(|item| item.name).collect(), files, imports })
+}
+
+fn hint<'a>(typed: &str, known: impl Iterator<Item = &'a str> + Clone) -> String {
+    if let Some(near) = suggest::nearest(typed, known.clone()) {
+        return format!("did you mean {near}?");
+    }
+    let joined = |name: &str| name.replace('-', "").to_lowercase();
+    let start = joined(typed);
+    let mut family: Vec<&str> = known.filter(|name| start.len() >= 4 && joined(name).starts_with(&start)).collect();
+    family.sort_unstable();
+    match family.split_last() {
+        None => "see `supermotion add --list`".to_owned(),
+        Some((only, [])) => format!("did you mean {only}?"),
+        Some((last, rest)) => format!("did you mean {} or {last}?", rest.join(", ")),
+    }
 }
 
 fn import_line(set: &[Item], name: &str, folder: &str) -> Option<ImportLine> {
