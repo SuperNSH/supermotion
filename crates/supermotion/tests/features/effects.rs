@@ -696,6 +696,28 @@ fn a_custom_program_chains_with_other_effects_and_reads_frame_driven_uniforms() 
 }
 
 #[test]
+fn a_custom_program_with_comments_still_runs_under_a_split() {
+    if !have_gpu() {
+        return;
+    }
+    let frame = custom_still(custom_job("split-commented", 0));
+    assert!(near(frame.at(40, 90), [255, 0, 0, 255], 3), "left of the split is untouched: {:?}", frame.at(40, 90));
+    assert!(near(frame.at(280, 90), [0, 255, 255, 255], 3), "right of it inverts: {:?}", frame.at(280, 90));
+}
+
+#[test]
+fn a_custom_program_that_only_breaks_under_a_split_fails_the_render() {
+    if !have_gpu() {
+        return;
+    }
+    let dir = scratch("custom-split");
+    let mut job = custom_job("split-clashing", 0);
+    job.output = dir.path().join("frame.png");
+    let error = render_still(&job).expect_err("the split program redefines fx_custom").to_string();
+    assert!(error.contains("Fx.custom: the shader does not compile"), "{error}");
+}
+
+#[test]
 fn a_custom_program_that_cannot_render_fails_by_name() {
     for (id, needle) in
         [("broken", "does not compile"), ("timed", "nsh.time counts from when the frame was first drawn")]

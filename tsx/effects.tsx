@@ -4,7 +4,7 @@ import { ConfigContext, FrameContext, isAudioPass } from "./host";
 import { interpolate } from "./math";
 import { walkPath } from "./path-grammar";
 import { ambientStyle } from "./styles";
-import { checkShaderValue, checkWgsl, leakWgsl, smearWgsl, type ShaderParam } from "./wgsl";
+import { blankWgslComments, checkShaderValue, checkWgsl, leakWgsl, smearWgsl, type ShaderParam } from "./wgsl";
 
 type UniformInput = number | string | AnimatedNode | readonly (number | string | readonly number[])[];
 
@@ -481,13 +481,30 @@ fn F.run(c: vec4f, uv: vec2f) -> vec4f {
 }
 `;
 
+function withSplitFields(source: string): string {
+  const fields = "fx_split: f32, fx_split_side: f32,";
+  const code = blankWgslComments(source);
+  const edits: { from: number; to: number; text: string }[] = [];
+  const entry = /\bfn\s+shade\b/.exec(code);
+  if (entry) {
+    const end = entry.index + entry[0].length;
+    edits.push({ from: end - "shade".length, to: end, text: "fx_custom" });
+  }
+  const struct = /\bstruct\s+Uniforms\s*\{/.exec(code);
+  if (struct) {
+    const end = struct.index + struct[0].length;
+    edits.push({ from: end, to: end, text: ` ${fields}` });
+  }
+  const renamed = edits
+    .sort((a, b) => b.from - a.from)
+    .reduce((text, edit) => text.slice(0, edit.from) + edit.text + text.slice(edit.to), source);
+  return struct ? renamed : `${renamed}\nstruct Uniforms { ${fields} }`;
+}
+
 function programPass(step: ProgramStep, index: number, hasSplit: boolean): ShaderPass {
   let source = step.source;
   if (hasSplit) {
-    const fields = "fx_split: f32, fx_split_side: f32,";
-    const declared = /\bstruct\s+Uniforms\s*\{/;
-    source = source.replace(/\bfn(\s+)shade\b/, "fn$1fx_custom");
-    source = declared.test(source) ? source.replace(declared, `$& ${fields}`) : `${source}\nstruct Uniforms { ${fields} }`;
+    source = withSplitFields(source);
     source += `
 fn shade(uv: vec2f) -> vec4f {
   let fx_active = select(uv.x >= uniforms.fx_split, uv.x < uniforms.fx_split, uniforms.fx_split_side < 0.5);
@@ -1456,8 +1473,14 @@ export function Effects(props: EffectsProps) {
   const mounted = stepsOf(props.chain, hasSplit);
   for (const step of mounted) if (step.kind === "program") checkWgsl("Fx.custom", step.source);
   const count = mounted.length;
+  const passes = passesOf(props.chain, time, hasSplit);
+  if (hasSplit) {
+    for (const pass of passes) {
+      if (pass.kind === "shader" && mounted[pass.slots[0].index].kind === "program") checkWgsl("Fx.custom", pass.source);
+    }
+  }
   let content = props.children;
-  for (const pass of passesOf(props.chain, time, hasSplit)) {
+  for (const pass of passes) {
     content =
       pass.kind === "css"
         ? cssLayer(props, pass, count, content)

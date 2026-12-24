@@ -30,6 +30,21 @@ const CHAINS: Record<string, readonly Effect[]> = {
   timed: [Fx.custom({ source: "fn shade(uv: vec2f) -> vec4f { return sample_content(uv) * fract(nsh.time); }" })],
 };
 
+const COMMENTED = `// fn shade inverts
+/* struct Uniforms { /* nested */ } is not needed */
+${INVERT}`;
+
+const CLASHING = `const fx_custom = 1.0;
+fn shade(uv: vec2f) -> vec4f { return sample_content(uv) * fx_custom; }`;
+
+function Split(props: { source: string }) {
+  return (
+    <Effects split={0.5} chain={[Fx.custom({ source: props.source })]}>
+      <AbsoluteFill style={{ backgroundColor: "#ff0000" }} />
+    </Effects>
+  );
+}
+
 mount(() => [
   <Composition id="animated" width={320} height={180} fps={30} durationInFrames={20} component={Stepped} />,
   ...Object.entries(CHAINS).map(([id, chain]) => (
@@ -44,4 +59,6 @@ mount(() => [
       <AbsoluteFill style={{ backgroundColor: "#ff0000" }} />
     </Effects>
   )} />,
+  <Composition id="split-commented" width={320} height={180} fps={30} durationInFrames={20} component={() => <Split source={COMMENTED} />} />,
+  <Composition id="split-clashing" width={320} height={180} fps={30} durationInFrames={20} component={() => <Split source={CLASHING} />} />,
 ]);

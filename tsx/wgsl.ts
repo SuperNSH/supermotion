@@ -19,6 +19,27 @@ export function checkWgsl(who: string, source: string): void {
   send("supermotion:wgsl-check", { who, source });
 }
 
+export function blankWgslComments(source: string): string {
+  let out = "";
+  let depth = 0;
+  for (let at = 0; at < source.length; at++) {
+    const pair = source.slice(at, at + 2);
+    if (depth === 0 && pair === "//") {
+      const end = source.indexOf("\n", at);
+      const stop = end < 0 ? source.length : end;
+      out += " ".repeat(stop - at);
+      at = stop - 1;
+    } else if (pair === "/*" || (depth > 0 && pair === "*/")) {
+      depth += pair === "/*" ? 1 : -1;
+      out += "  ";
+      at++;
+    } else {
+      out += depth > 0 && source[at] !== "\n" ? " " : source[at];
+    }
+  }
+  return out;
+}
+
 export function smearWgsl(name: string): string {
   return `
 fn ${name}(uv: vec2f, offset: vec2f) -> vec4f {
