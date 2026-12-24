@@ -1,0 +1,32 @@
+{
+  "$schema": "https://ui.shadcn.com/schema/registry-item.json",
+  "name": "caption-speaker",
+  "type": "registry:component",
+  "title": "Caption by speaker",
+  "description": "Captions coloured and labelled by who is speaking.",
+  "files": [
+    {
+      "path": "caption-speaker.tsx",
+      "type": "registry:component"
+    }
+  ],
+  "registryDependencies": [],
+  "meta": {
+    "version": "1.0.0",
+    "license": "MIT",
+    "maintainer": "supermotion",
+    "released": "2026-12-24",
+    "engine": "0.1.0",
+    "plain": [
+      "captions for two people talking",
+      "show who is speaking",
+      "different colour per person",
+      "podcast subtitles with names"
+    ],
+    "technical": [
+      "speaker diarization captions",
+      "speaker labels"
+    ],
+    "example": "<CaptionSpeaker words={[{ text: \"Ready?\", startMs: 200, endMs: 800, speaker: \"Ana\" }, { text: \"Ready.\", startMs: 900, endMs: 1800, speaker: \"Ben\" }]} />"
+  }
+}
