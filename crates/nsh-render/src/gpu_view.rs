@@ -567,6 +567,11 @@ mod tests {
         views.views.insert(1, RenderView::new(Box::new(Notifies(Arc::clone(&done))), 0.0));
         views.draw(1, size(px(70.0), px(8.0)), 1.0, 0.0).expect("the view draws");
         shared.device().poll(wgpu::PollType::wait_indefinitely()).expect("the GPU finishes");
+        // why: tests share the device, and a poll on another thread can take this callback and still be about to run it.
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !done.load(Ordering::SeqCst) && std::time::Instant::now() < until {
+            std::thread::yield_now();
+        }
         assert!(done.load(Ordering::SeqCst), "the callback runs once the submitted frame is done");
     }
 

@@ -1,5 +1,5 @@
 import { Text, View, computed, effect, keymap, platform, signal, untracked, type JSX } from "nsh";
-import { pickSavePath } from "nsh/desktop";
+import { FileDialog } from "nsh/desktop";
 
 import { openFile, projectRoot, reveal, startExport, type StudioApp } from "./native-studio-app";
 import { extensionOf, fileName, wallTime } from "./native-studio-files";
@@ -89,7 +89,7 @@ export function ExportDialog(props: { app: StudioApp }): JSX.Element {
   const pick = async (): Promise<void> => {
     const { output } = untracked(settings);
     const extension = extensionOf(output);
-    const chosen = await pickSavePath({ title: "Export to", buttonLabel: "Choose", fileName: fileName(output), directory: projectRoot(app), filters: extension === "" ? undefined : [{ name: extension.toUpperCase(), extensions: [extension] }] }).catch((error: unknown) => {
+    const chosen = await FileDialog.saveFile({ title: "Export to", buttonLabel: "Choose", fileName: fileName(output), directory: projectRoot(app), filters: extension === "" ? undefined : [{ name: extension.toUpperCase(), extensions: [extension] }] }).catch((error: unknown) => {
       toast({ title: "The save dialog could not open", message: `${messageOf(error)} Type the path instead.`, tone: "danger" });
       return null;
     });

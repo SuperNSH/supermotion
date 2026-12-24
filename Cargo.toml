@@ -16,19 +16,19 @@ homepage = "https://supermotion.fyi"
 # why: vendored until rust-skia#1405 and #1406 are released; see docs/plans/upstream-switches.md.
 skia-safe = { package = "nsh-skia-safe", version = "=0.158.0", features = ["textlayout", "svg", "webp"] }
 # why: exact, so a newer NSH does not change the build; nsh-webgpu's requirement must accept this version (docs/plans/upstream-switches.md).
-nsh-base = { version = "=0.10.1" }
-nsh-bundler = { version = "=0.10.1" }
-nsh-core = { version = "=0.10.1", features = ["svg"] }
-nsh-engine = { version = "=0.10.1" }
-nsh-gpu = { version = "=0.10.1" }
-nsh-js = { version = "=0.10.1" }
-nsh-webgpu = { version = "=0.3.0", default-features = false }
+nsh-base = { version = "=0.11.0" }
+nsh-bundler = { version = "=0.11.0" }
+nsh-core = { version = "=0.11.0", features = ["svg"] }
+nsh-engine = { version = "=0.11.0" }
+nsh-gpu = { version = "=0.11.0" }
+nsh-js = { version = "=0.11.0" }
+nsh-webgpu = { version = "=0.4.0", default-features = false }
 # why: oxc must be the version nsh-bundler uses, so one parser is linked and both read the same syntax.
 oxc = { version = "=0.153.0", default-features = false, features = ["ast_visit"] }
 base64 = "0.22"
 blake3 = "1"
 flate2 = "1"
-rquickjs = { package = "quickjs-jit", version = "=0.15.1", default-features = false, features = ["std"] }
+rquickjs = { package = "quickjs-jit", version = "=0.15.3", default-features = false, features = ["std"] }
 ctrlc = { version = "3", features = ["termination"] }
 log = "0.4"
 libc = "0.2"
@@ -93,4 +93,8 @@ debug = false
 
 # why: decoding converts every pixel of a video in Rust, which is about 20 times slower unoptimized.
 [profile.dev.package.nsh-media]
+opt-level = 2
+
+# why: a call into JS has 2 s, which CI's Windows runner has overrun; NSH optimizes this crate in its own dev profile too.
+[profile.dev.package.quickjs-jit-sys]
 opt-level = 2

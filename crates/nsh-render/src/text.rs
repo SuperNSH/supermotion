@@ -16,7 +16,7 @@ use nsh_core::{
     geometry::px, platform::Locale,
 };
 use skia_safe::{
-    Color, Font, FontArguments, FontStyle, Paint as SkPaint, PaintJoin, PaintStyle, Point,
+    Color, Font, FontArguments, FontStyle, Paint as SkPaint, PaintJoin, PaintStyle, Point, Rect,
     font_arguments::{VariationPosition, variation_position},
     font_style::{Slant, Weight, Width},
     textlayout::{
@@ -27,6 +27,7 @@ use skia_safe::{
 };
 
 use crate::{
+    bounds::{GLYPH_REACH, SIGMA_REACH},
     fonts::{FontRegistry, FontSet, WGHT},
     hash::Fnv,
 };
@@ -34,6 +35,8 @@ use crate::{
 // why: Skia needs a finite layout width.
 const NATURAL_WIDTH: f32 = 1.0e7;
 const MAX_SHAPED: usize = 1024;
+// why: a sharp corner reaches half the stroke width times Skia's default miter limit of 4.
+const MITER_REACH: f32 = 2.0;
 
 static FALLBACK_WARNED: AtomicBool = AtomicBool::new(false);
 
@@ -353,6 +356,20 @@ pub(crate) struct ShadowSpec {
 }
 
 impl ParagraphSpec {
+    /// Where `paragraph`, laid out from this spec, can leave ink, from its top left corner.
+    pub(crate) fn ink(&self, paragraph: &Paragraph) -> Rect {
+        let lines = paragraph.get_line_metrics();
+        let left = lines.iter().map(|line| line.left as f32).fold(0.0, f32::min);
+        let right = lines.iter().map(|line| (line.left + line.width) as f32).fold(0.0, f32::max);
+        let font = self.runs.iter().map(|run| run.style.font_size).fold(0.0, f32::max);
+        let shadow = self.shadow.as_ref().map_or(0.0, |shadow| {
+            shadow.offset_x.abs().max(shadow.offset_y.abs()) + shadow.sigma.max(0.0) * SIGMA_REACH
+        });
+        let stroke = self.stroke.map_or(0.0, |stroke| stroke.width * MITER_REACH);
+        let reach = font * GLYPH_REACH + shadow + stroke;
+        Rect::new(left, 0.0, right, paragraph.height()).with_outset((reach, reach))
+    }
+
     pub(crate) fn from_attributed(text: &AttributedText) -> Self {
         let total = utf16_len(&text.text);
         let mut runs = Vec::with_capacity(text.spans.len());

@@ -153,7 +153,13 @@ fn flat(parts: Vec<ModelPart>) -> Scene {
     scene(parts, vec![light(LightKind::Ambient, Vec3::ZERO, 1.0)])
 }
 
+// why: Dx12's software adapter hangs, and Mesa's crashes, when test threads open and drop devices concurrently.
 fn device() -> Option<(wgpu::Device, wgpu::Queue)> {
+    static SHARED: std::sync::OnceLock<Option<(wgpu::Device, wgpu::Queue)>> = std::sync::OnceLock::new();
+    SHARED.get_or_init(open_device).clone()
+}
+
+fn open_device() -> Option<(wgpu::Device, wgpu::Queue)> {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
     let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).ok();
     let Some(adapter) = adapter else {

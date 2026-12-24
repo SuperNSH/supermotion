@@ -146,6 +146,32 @@ mount(() => <Composition id="inset" width={120} height={120} fps={30} durationIn
 }
 
 #[test]
+fn a_polygon_clip_path_cuts_to_its_points_under_either_fill_rule() {
+    let star = |name: &str, rule: &str| {
+        let tsx = r##"import { mount, View } from "nsh";
+import { AbsoluteFill, Composition } from "supermotion";
+function Scene() {
+  return (
+    <AbsoluteFill style={{ backgroundColor: "#000000" }}>
+      <View style={{ width: 120, height: 120, backgroundColor: "#ff0000", clipPath: "polygon(RULE, 50% 0, 95px 90%, 3px 41px, 117px 41px, 25px 90%)" }} />
+    </AbsoluteFill>
+  );
+}
+mount(() => <Composition id="star" width={120} height={120} fps={30} durationInFrames={1} component={Scene} />);
+"##;
+        render_tsx(name, &tsx.replace("RULE", rule)).expect("renders")
+    };
+    let (red, black) = ([255, 0, 0, 255], [0, 0, 0, 255]);
+    let (filled, hollow) = (star("polygon-nonzero", "nonzero"), star("polygon-evenodd", "evenodd"));
+    for (frame, middle) in [(&filled, red), (&hollow, black)] {
+        assert!(near(frame.at(60, 60), middle, 2), "middle: {:?}", frame.at(60, 60));
+        assert!(near(frame.at(60, 25), red, 2), "top arm: {:?}", frame.at(60, 25));
+        assert!(near(frame.at(10, 10), black, 2), "corner: {:?}", frame.at(10, 10));
+        assert!(near(frame.at(60, 110), black, 2), "between the legs: {:?}", frame.at(60, 110));
+    }
+}
+
+#[test]
 fn rect_clip_with_outline_keeps_outline_outside_the_clip() {
     let frame = render_tsx(
         "rect-outline",

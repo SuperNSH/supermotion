@@ -40,10 +40,14 @@ check_version() {
 }
 
 release_version() {
-    if [ -n "${SUPERMOTION_VERSION:-}" ]; then
+    if [ "${SUPERMOTION_VERSION:-}" = latest ]; then
+        version=latest
+        tag=latest
+    elif [ -n "${SUPERMOTION_VERSION:-}" ]; then
         version=${SUPERMOTION_VERSION#v}
         check_version "$version" ||
-            fail "'$SUPERMOTION_VERSION' is not a release version. Use one that starts with a digit and has only letters, digits, '.' and '-', such as 0.1.0"
+            fail "'$SUPERMOTION_VERSION' is not a release version. Use latest for the newest build of master, or one that starts with a digit and has only letters, digits, '.' and '-', such as 0.1.0"
+        tag=v$version
     else
         probe=$(curl -sS -o /dev/null -w '%{http_code} %{redirect_url}' "$base/releases/latest") ||
             fail "could not reach $base/releases/latest. Check your connection, or set SUPERMOTION_VERSION to a release such as 0.1.0"
@@ -52,7 +56,12 @@ release_version() {
         tag=${tag##*/}
         version=${tag#v}
         if [ "$code" != 302 ] || ! check_version "$version"; then
-            no_release
+            code=$(curl -sS -o /dev/null -w '%{http_code}' "$base/releases/tag/latest") ||
+                fail "could not reach $base/releases/tag/latest. Check your connection"
+            [ "$code" = 200 ] || no_release
+            say "no versioned release has been published yet, so this installs the newest build of master"
+            version=latest
+            tag=latest
         fi
     fi
 }
@@ -148,7 +157,7 @@ main() {
     detect_target
     release_version
     archive="supermotion-$version-$target.tar.gz"
-    url="$base/releases/download/v$version/$archive"
+    url="$base/releases/download/$tag/$archive"
     tmp=$(mktemp -d)
     staged="$install_dir/.supermotion.$$"
     trap 'rm -rf "$tmp"; rm -f "$staged"' EXIT

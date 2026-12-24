@@ -4,14 +4,15 @@ use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::sync::Arc;
 
 use nsh_core::{
-    AttributedText, BlendMode, BorderStyle as CoreBorderStyle, Borders, Bounds, ClipInset, ColorStop, Command,
-    EdgeInsets, Filter, Gradient, GradientKind, GradientSize, ImageOptions, ImageSource, InputConfig, LayoutAnimation,
-    LayoutTransition, MountBatch, MountItem, Point, Points, PositionAxis, ROOT_ID, ResizeMode, ResolvedTextStyle, Size,
-    StickyCell, TextLayout, TextSpan, TransformKind, ViewKind, ViewStyle,
+    AttributedText, BlendMode, BorderStyle as CoreBorderStyle, Borders, Bounds, ClipInset, ClipPath, ColorStop,
+    Command, EdgeInsets, Filter, Gradient, GradientKind, GradientSize, ImageOptions, ImageSource, InputConfig,
+    LayoutAnimation, LayoutTransition, MountBatch, MountItem, Point, Points, PositionAxis, ROOT_ID, ResizeMode,
+    ResolvedTextStyle, Size, StickyCell, TextLayout, TextSpan, TransformKind, ViewKind, ViewStyle,
     animation::{AnimValues, AnimationValue, Animator, Finished},
-    canvas::Drawing,
+    canvas::{Drawing, FillRule},
     geometry::{DefiniteLength, REM_SIZE},
     shader::{ShaderInput, ShaderRole},
+    shape::Segment,
     transition::{self, Extra, Live},
 };
 
@@ -854,7 +855,8 @@ impl Scene {
                     _ => {}
                 }
             }
-            MountItem::ShaderTransition { id, duration } => {
+            // why: the core decides `reverse` on the system clock, so following it would make frames depend on render speed.
+            MountItem::ShaderTransition { id, duration, reverse: _ } => {
                 let role = self.nodes.get(id).and_then(|node| node.shader.as_deref()).and_then(ShaderNode::role);
                 let Some(role) = role else {
                     self.drop_item(item);
@@ -1246,7 +1248,7 @@ impl Scene {
             list.push(DisplayItem::Concat(local));
         }
         if let Some(clip) = effects.and_then(|e| e.clip_path.as_ref()) {
-            list.push(DisplayItem::ClipPath { shape: inset_shape(clip, width, height, pr) });
+            list.push(DisplayItem::ClipPath { shape: clip_shape(clip, width, height, pr) });
         }
         let masks: Vec<Paint> = effects
             .map(|e| e.mask_images.iter().filter_map(|gradient| gradient_paint(gradient, rect, pr)).collect())
@@ -1594,6 +1596,24 @@ fn push_mask(list: &mut DisplayList, rect: Rect, masks: Vec<Paint>) {
         list.push(DisplayItem::FillRect { rect, paint });
     }
     list.push(DisplayItem::Restore);
+}
+
+fn clip_shape(clip: &ClipPath, width: f32, height: f32, pr: f32) -> ClipShape {
+    if let ClipPath::Inset(inset) = clip {
+        return inset_shape(inset, width, height, pr);
+    }
+    let scaled = |p: Point<Points>| Point::new(p.x * pr, p.y * pr);
+    let mut segments = Vec::new();
+    clip.outline(Size::new(Points(width / pr), Points(height / pr)), &mut |segment| {
+        let segment = match segment {
+            Segment::Move(p) => Segment::Move(scaled(p)),
+            Segment::Line(p) => Segment::Line(scaled(p)),
+            Segment::Cubic(points) => Segment::Cubic(points.map(scaled)),
+            Segment::Close => Segment::Close,
+        };
+        segments.push(segment.into());
+    });
+    ClipShape { segments, even_odd: clip.fill_rule() == FillRule::EvenOdd, anti_alias: true }
 }
 
 fn inset_shape(clip: &ClipInset, width: f32, height: f32, pr: f32) -> ClipShape {
@@ -2920,7 +2940,7 @@ mod tests {
         if on(5) {
             let mut clip = ClipInset::new();
             clip.offsets.top = px(2.0);
-            effects.clip_path = Some(clip);
+            effects.clip_path = Some(clip.into());
         }
         if on(9) {
             effects.box_shadows = vec![nsh_core::BoxShadow {
@@ -3073,7 +3093,7 @@ mod tests {
     fn a_clip_path_is_an_inset_path_set_before_the_box_is_painted() {
         let mut clip = ClipInset::new();
         clip.offsets.top = px(5.0);
-        let effects = Arc::new(Effects { clip_path: Some(clip), ..Default::default() });
+        let effects = Arc::new(Effects { clip_path: Some(clip.into()), ..Default::default() });
         let list = styled_list(
             ViewStyle {
                 background_color: Color::rgba(255, 255, 255, 255),
@@ -3930,7 +3950,7 @@ mod tests {
             MountItem::Component { id: 2, name: "com.example.map".into() },
             MountItem::Shader { id: 3, layer: None },
             MountItem::GpuView { id: 4, source: None },
-            MountItem::ShaderTransition { id: 5, duration: std::time::Duration::from_millis(0) },
+            MountItem::ShaderTransition { id: 5, duration: std::time::Duration::from_millis(0), reverse: false },
             MountItem::ComponentProps { id: 2, props: Vec::new() },
             MountItem::Command { id: ROOT_ID, command: Command::Focus },
             MountItem::ScrollBehavior { id: 2, behavior: Box::default() },

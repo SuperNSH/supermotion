@@ -2,6 +2,7 @@ name: Release
 
 on:
   push:
+    branches: [master]
     tags: ["v*"]
   workflow_dispatch:
 
@@ -32,10 +33,14 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
           REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
         run: |
           set -euo pipefail
           version="$(sed -n 's/^version = "\([^"]*\)".*/\1/p' Cargo.toml | head -n 1)"
-          if [ "$EVENT_NAME" = "push" ] && [ "$REF_NAME" != "v$version" ]; then
+          if [ "$EVENT_NAME" = "push" ] && [ "$REF_TYPE" = "branch" ]; then
+            # why: install.sh and install.ps1 look for the archives of the "latest" release under this name.
+            version=latest
+          elif [ "$EVENT_NAME" = "push" ] && [ "$REF_NAME" != "v$version" ]; then
             echo "the tag $REF_NAME does not match the version $version in Cargo.toml: tag v$version, or change the version in Cargo.toml" >&2
             exit 1
           fi
@@ -46,7 +51,7 @@ jobs:
           esac
 
   ci-passed:
-    if: github.event_name == 'push'
+    if: github.event_name == 'push' && github.ref_type == 'tag'
     runs-on: ubuntu-latest
     timeout-minutes: 120
     permissions:
@@ -115,9 +120,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
         with:
           toolchain: 1.99.1
-      - name: Install ffmpeg (macOS)
-        if: runner.os == 'macOS'
-        run: brew install ffmpeg
       - name: Install Linux packages
         if: runner.os == 'Linux'
         run: |
@@ -140,7 +142,8 @@ jobs:
           cache-dir: ${{ runner.temp }}/kache
           manifest-key: release-${{ matrix.target }}
           cache-key-prefix: kache-release-${{ matrix.target }}
-          save-cache: ${{ github.event_name == 'push' }}
+          # why: only a cache saved on master can be read by later runs; one saved on a tag is read by that tag alone.
+          save-cache: ${{ github.ref == 'refs/heads/master' }}
           pr-comment: false
       - name: Build supermotion
         run: cargo build --release --locked -p supermotion
@@ -227,7 +230,7 @@ jobs:
 
   publish:
     needs: [prepare, ci-passed, build]
-    if: github.event_name == 'push'
+    if: github.event_name == 'push' && github.ref_type == 'tag'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     environment: release
@@ -266,3 +269,86 @@ jobs:
             fi
             gh release create "$TAG" dist/* "${flags[@]}"
           fi
+
+  publish-latest:
+    needs: [prepare, build]
+    # why: a target that fails to build turns the run red, but must not hold back the others.
+    if: ${{ !cancelled() && needs.prepare.result == 'success' && github.event_name == 'push' && github.ref_type == 'branch' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: release
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+      - name: Replace the latest release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          releases="$(gh release list --limit 1000 --json tagName --jq '.[].tagName')"
+          built=0
+          files=()
+          kept=()
+          missing=()
+          for target in aarch64-apple-darwin x86_64-apple-darwin x86_64-unknown-linux-gnu \
+            aarch64-unknown-linux-gnu x86_64-pc-windows-msvc aarch64-pc-windows-msvc; do
+            archive="supermotion-latest-$target.tar.gz"
+            case "$target" in *windows*) archive="supermotion-latest-$target.zip" ;; esac
+            if [ -s "dist/$archive" ] && [ -s "dist/$archive.sha256" ]; then
+              built=$((built + 1))
+              files+=("dist/$archive" "dist/$archive.sha256")
+            # why: GitHub drops a job that no macOS runner takes in time, and that must not remove the target from the release.
+            elif grep -qxF latest <<< "$releases" \
+              && gh release download latest --dir old --pattern "$archive" --pattern "$archive.sha256" \
+              && [ -s "old/$archive" ] && [ -s "old/$archive.sha256" ]; then
+              files+=("old/$archive" "old/$archive.sha256")
+              kept+=("$target")
+            else
+              missing+=("$target")
+            fi
+          done
+          if [ "$built" -eq 0 ]; then
+            echo "no target was built, so the latest release stays as it is" >&2
+            exit 1
+          fi
+
+          short="${GITHUB_SHA:0:7}"
+          {
+            echo "Built from [\`$short\`](https://github.com/$GH_REPO/commit/$GITHUB_SHA) on master. Every push to master replaces this release."
+            echo
+            echo "Each program rendered a short video on its own platform before it was uploaded. This release does not wait for the full tests: see [CI on master](https://github.com/$GH_REPO/actions/workflows/ci.yml?query=branch%3Amaster)."
+            echo
+            echo "macOS and Linux:"
+            echo
+            echo '```sh'
+            echo "curl -fsSL https://raw.githubusercontent.com/$GH_REPO/master/install.sh | SUPERMOTION_VERSION=latest sh"
+            echo '```'
+            if [ "${#kept[@]}" -gt 0 ]; then
+              echo
+              echo "Not built for this commit, so these are from an earlier one: ${kept[*]}."
+            fi
+            if [ "${#missing[@]}" -gt 0 ]; then
+              echo
+              echo "Not built for this commit: ${missing[*]}."
+            fi
+          } > notes.md
+
+          if grep -qxF latest <<< "$releases"; then
+            gh release delete latest --yes
+          fi
+          # why: a release made on a tag that exists keeps that tag's commit and ignores --target.
+          tags="$(gh api "repos/$GH_REPO/git/matching-refs/tags/latest" --jq '.[].ref')"
+          if grep -qxF refs/tags/latest <<< "$tags"; then
+            gh api --method DELETE "repos/$GH_REPO/git/refs/tags/latest"
+          fi
+          # why: a prerelease never becomes GitHub's /releases/latest, which install.sh reads to find a versioned release.
+          gh release create latest "${files[@]}" --target "$GITHUB_SHA" --prerelease \
+            --title "Latest build ($short)" --notes-file notes.md

@@ -356,7 +356,7 @@ fn scene(dice: &mut Dice, index: u32) -> Vec<Value> {
     let isolates =
         ["opacity", "blend", "mask", "filters", "blur", "shadows"].iter().any(|key| group.contains_key(*key));
     if !isolates {
-        // why: nsh-core 0.10.1 has no CSS isolation: "isolate", so a plain group cannot isolate a blended child in exported TSX.
+        // why: nsh-core 0.11.0 has no CSS isolation: "isolate", so a plain group cannot isolate a blended child in exported TSX.
         for layer in &mut layers {
             if let Some(object) = layer.as_object_mut() {
                 object.remove("blend");

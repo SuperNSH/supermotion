@@ -1,5 +1,5 @@
 import { Text, View, computed, effect, signal, untracked, type JSX } from "nsh";
-import { pickSavePath } from "nsh/desktop";
+import { FileDialog } from "nsh/desktop";
 
 import { checkSystem, projectRoot, type StudioApp } from "./native-studio-app";
 import { fileName, wallTime } from "./native-studio-files";
@@ -159,7 +159,7 @@ export function VersionsDialog(props: { app: StudioApp }): JSX.Element {
   };
   const copy = async (): Promise<void> => {
     const sidecar = app.store.sidecarPath() ?? "";
-    const path = await pickSavePath({ title: "Save a copy", fileName: fileName(sidecar).replace(/\.studio\.json$/, "-copy.studio.json"), directory: projectRoot(app), filters: [{ name: "Studio file", extensions: ["json"] }] });
+    const path = await FileDialog.saveFile({ title: "Save a copy", fileName: fileName(sidecar).replace(/\.studio\.json$/, "-copy.studio.json"), directory: projectRoot(app), filters: [{ name: "Studio file", extensions: ["json"] }] });
     if (path === null) return;
     await safety.saveCopy(path);
     toast({ title: `${fileName(path)} was saved`, message: `Render it with --studio ${path}`, tone: "success" });

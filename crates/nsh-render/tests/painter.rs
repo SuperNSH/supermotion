@@ -1189,7 +1189,7 @@ fn effects_scene(bits: u32) -> DisplayList {
     if on(5) {
         let mut clip = ClipInset::new();
         clip.offsets.top = px(2.0);
-        effects.clip_path = Some(clip);
+        effects.clip_path = Some(clip.into());
     }
     if on(9) {
         effects.box_shadows = vec![nsh_core::BoxShadow {

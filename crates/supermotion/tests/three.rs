@@ -47,10 +47,11 @@ impl Stage {
 }
 
 fn have_gpu() -> bool {
-    let available = nsh_render::Gpu::lazy().available();
+    // why: the GPU renderer needs Metal or Vulkan, and a Windows runner has only a Dx12 adapter.
+    let ready = nsh_render::SharedGpuContext::get().and_then(|shared| shared.ganesh_available());
     let required = std::env::var_os("NSH_REQUIRE_GPU").is_some_and(|value| !value.is_empty());
-    assert!(available || !required, "NSH_REQUIRE_GPU is set, and this machine has no GPU adapter");
-    available
+    assert!(ready.is_ok() || !required, "NSH_REQUIRE_GPU is set, and this machine has no GPU renderer: {ready:?}");
+    ready.is_ok()
 }
 
 fn decode(path: &Path) -> Image {

@@ -357,7 +357,8 @@ fn a_sound_that_starts_after_its_picture_keeps_its_delay() {
             ("sound", "0", "0.5", "aac"),
             ("both", "0.5", "1", "aac"),
             ("flac", "0", "0.5", "flac"),
-            ("all", "0.5", "0.5", "aac"),
+            // why: ffmpeg 8.0 leaves AAC priming audible in a file where no track starts at zero; FLAC has none.
+            ("all", "0.5", "0.5", "flac"),
         ] {
             let clip = dir.path().join(format!("{name}.mp4"));
             let status = std::process::Command::new(nsh_media::ffmpeg_binary())

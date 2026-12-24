@@ -18,8 +18,8 @@ env:
   CARGO_INCREMENTAL: 0
   # why: debug info fills the macOS runner's disk and bloats shared build caches.
   CARGO_PROFILE_DEV_DEBUG: "0"
-  NSH_VERSION: v0.10.1
-  NSH_LINUX_SHA256: 2db39dbf996459f477d34d7ab95e730ec4af1902965fd0b6cb9ea34bc1a18ed6
+  NSH_VERSION: v0.11.0
+  NSH_LINUX_SHA256: 518c8536ce9c4bbcf47b5827af70404027a2bb7d287c05f1537d0dbbdd4dc287
 
 jobs:
   format:
@@ -116,6 +116,24 @@ jobs:
           save-cache: ${{ github.ref == 'refs/heads/master' }}
           pr-comment: false
       - run: cargo clippy --workspace --all-targets --keep-going -- -D warnings
+      # why: the WARP in the runner's Windows draws textured 3D wrong and crashes; Windows loads this one from beside the program.
+      - name: Install WARP (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          WARP_VERSION: 1.0.20
+          WARP_SHA256: e5fe5de661ce98b58ef9cfb736e73c0a7a2623d3bbf5f14839b2d55566d87e40
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $archive = Join-Path $env:RUNNER_TEMP 'warp.zip'
+          $unpacked = Join-Path $env:RUNNER_TEMP 'warp'
+          Invoke-WebRequest "https://www.nuget.org/api/v2/package/Microsoft.Direct3D.WARP/$env:WARP_VERSION" -OutFile $archive -MaximumRetryCount 3 -RetryIntervalSec 5
+          if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne $env:WARP_SHA256) { throw 'WARP checksum mismatch' }
+          Expand-Archive $archive $unpacked
+          foreach ($dir in 'target\debug', 'target\debug\deps') {
+            New-Item -ItemType Directory -Force $dir | Out-Null
+            Copy-Item (Join-Path $unpacked 'build\native\bin\x64\d3d10warp.dll') $dir
+          }
       - name: Test
         timeout-minutes: 90
         env:
@@ -124,9 +142,11 @@ jobs:
         shell: bash
         run: |
           if [ "$RUNNER_OS_NAME" = "Linux" ]; then
-            cargo test --workspace --exclude supermotion-3d --no-fail-fast
+            status=0
+            cargo test --workspace --exclude supermotion-3d --no-fail-fast || status=$?
             # why: Mesa lavapipe segfaults when test threads open and destroy Vulkan devices concurrently.
-            cargo test -p supermotion-3d --no-fail-fast -- --test-threads=1
+            cargo test -p supermotion-3d --no-fail-fast -- --test-threads=1 || status=$?
+            exit "$status"
           else
             cargo test --workspace --no-fail-fast
           fi

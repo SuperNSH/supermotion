@@ -434,7 +434,7 @@ fn a_waveform_is_loud_where_the_sound_is() {
 fn without_ffmpeg_images_wave_files_and_frames_still_work() {
     let (_dir, root) = project(MOVING);
     colour_clip(&root.join("clip.mp4"));
-    ffmpeg(&["-i", root.join("clip.mp4").to_str().unwrap(), "-vn"], &root.join("sound.wav"));
+    ffmpeg(&["-f", "lavfi", "-i", "sine=duration=12"], &root.join("sound.wav"));
     ffmpeg(&["-f", "lavfi", "-i", "color=c=red:size=64x64", "-frames:v", "1"], &root.join("a.jpg"));
     let missing = root.join("no-such-tool");
     let missing = missing.to_str().unwrap();
@@ -458,8 +458,11 @@ fn sound_is_probed_and_drawn_without_ffmpeg() {
     let (_dir, root) = project(MOVING);
     colour_clip(&root.join("clip.mp4"));
     let clip = root.join("clip.mp4");
-    for (name, codec) in [("a.mp3", "libmp3lame"), ("a.m4a", "aac"), ("a.flac", "flac"), ("a.ogg", "libvorbis")] {
-        ffmpeg(&["-i", clip.to_str().unwrap(), "-vn", "-c:a", codec], &root.join(name));
+    // why: Homebrew's ffmpeg has no libvorbis; ffmpeg's own Vorbis encoder is experimental and takes only stereo.
+    let vorbis: &[&str] = &["vorbis", "-strict", "experimental", "-af", "pan=stereo|c0=c0|c1=c0"];
+    for (name, codec) in [("a.mp3", &["libmp3lame"][..]), ("a.m4a", &["aac"]), ("a.flac", &["flac"]), ("a.ogg", vorbis)]
+    {
+        ffmpeg(&[&["-i", clip.to_str().unwrap(), "-vn", "-c:a"], codec].concat(), &root.join(name));
     }
     let missing = root.join("no-such-tool");
     let missing = missing.to_str().unwrap();
@@ -494,7 +497,7 @@ mount(() => <Composition id="main" component={Scene} width={320} height={180} fp
             &["-f", "lavfi", "-i", "color=c=0x9a7060:size=640x360:rate=30:duration=2", "-c:v", "libx265"]
                 .into_iter()
                 .chain(["-x265-params", "log-level=none", "-pix_fmt", "yuv420p10le", "-tag:v", "hvc1"])
-                .chain(["-vf", "scale=out_color_matrix=bt2020nc:out_range=tv,setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc"])
+                .chain(["-vf", "scale=out_color_matrix=bt2020:out_range=tv,setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc"])
                 .collect::<Vec<_>>(),
             &root.join("hdr.mp4"),
         );
@@ -525,7 +528,9 @@ fn an_import_never_replaces_a_file() {
     let inside = root.join("assets/Photo 1.png");
     let again = host.ask("importFile", json!({ "name": "x.png", "source": inside.to_str().unwrap() }));
     assert_eq!(again["path"], "assets/Photo 1.png", "a file of the project is used where it is");
-    let entry = host.refusal("importFile", json!({ "name": "x", "source": "/etc/hosts" }));
+    let hosts = root.parent().unwrap().join("hosts");
+    std::fs::write(&hosts, "127.0.0.1 localhost").unwrap();
+    let entry = host.refusal("importFile", json!({ "name": "x", "source": hosts.to_str().unwrap() }));
     assert_eq!(entry["code"], "ERR_HOST_UNSUPPORTED");
     let names: Vec<_> = std::fs::read_dir(root.join("assets")).unwrap().map(|file| file.unwrap().file_name()).collect();
     assert_eq!(names.len(), 2, "no temporary file is left: {names:?}");

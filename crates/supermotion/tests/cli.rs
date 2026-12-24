@@ -101,18 +101,34 @@ fn stalled_ffmpeg(dir: &Path) -> PathBuf {
 
 fn run(command: &mut Command) -> Output {
     let mut child = command.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("the CLI starts");
+    // why: a pipe holds about 64 KB, and a child that fills one never exits unless it is read meanwhile.
+    let (stdout, stderr) = (drain(child.stdout.take().unwrap()), drain(child.stderr.take().unwrap()));
     let deadline = Instant::now() + TIMEOUT;
-    loop {
+    let status = loop {
         match child.try_wait().expect("the CLI is waited on") {
-            Some(_) => return child.wait_with_output().expect("the CLI output"),
+            Some(status) => break status,
             None if Instant::now() >= deadline => {
                 let _ = child.kill();
-                let output = child.wait_with_output().expect("the CLI output");
-                panic!("the CLI did not exit within {TIMEOUT:?}; stderr: {}", String::from_utf8_lossy(&output.stderr));
+                let _ = child.wait();
+                let stderr = stderr.join().expect("the CLI's stderr");
+                panic!("the CLI did not exit within {TIMEOUT:?}; stderr: {}", String::from_utf8_lossy(&stderr));
             }
             None => std::thread::sleep(Duration::from_millis(10)),
         }
+    };
+    Output {
+        status,
+        stdout: stdout.join().expect("the CLI's stdout"),
+        stderr: stderr.join().expect("the CLI's stderr"),
     }
+}
+
+fn drain(mut pipe: impl std::io::Read + Send + 'static) -> std::thread::JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        pipe.read_to_end(&mut bytes).expect("the CLI output");
+        bytes
+    })
 }
 
 #[cfg(unix)]
@@ -1027,9 +1043,11 @@ fn cache_info_and_clear_cover_the_rendered_segments() {
         run(Command::new(binary()).args(arguments).current_dir(dir.path()).env("SUPERMOTION_CACHE", &cache))
     };
     let entry = entry.to_string_lossy();
-    let rendered =
-        supermotion(&["render", &entry, "-o", "out.mp4", "--frames", "0-7", "--segments", "2", "--cache", "--json"]);
-    assert!(rendered.status.success(), "{}", String::from_utf8_lossy(&rendered.stderr));
+    // why: segments need a software encoder, and auto takes VideoToolbox on a Mac with few cores.
+    let hardware = ["--hardware", "software"];
+    let render = ["render", &entry, "-o", "out.mp4", "--frames", "0-7", "--segments", "2", "--cache", "--json"];
+    let rendered = supermotion(&[&render[..], &hardware].concat());
+    assert!(rendered.status.success(), "{rendered:?}");
     let info = last_json(&supermotion(&["cache", "info", "--json"]));
     assert_eq!(info["segments"]["directory"], cache.join("segments").display().to_string());
     assert!(info["segments"]["files"].as_u64().expect("a count") >= 2, "{info}");

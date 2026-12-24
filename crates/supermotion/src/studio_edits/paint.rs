@@ -242,8 +242,7 @@ impl Overlay<'_> {
         let style = layer.text.as_ref().expect("a text style");
         let rect = if layer.kind == Kind::Badge {
             paint_box(list, layer, rect, pr);
-            let border = layer.border().map_or(0.0, |(_, width)| width);
-            rect.inset((layer.padding.unwrap_or(0.0) + border) * pr)
+            rect.inset(layer.padding.unwrap_or(0.0) * pr + border_width(layer, pr))
         } else {
             rect
         };
@@ -471,11 +470,16 @@ fn push_box_shadows(list: &mut DisplayList, layer: &Layer, inset: bool, rect: Re
     }
 }
 
+// why: nsh rounds a border down to whole device pixels, one at least, and the stage and exported TSX draw what nsh lays out.
+fn border_width(layer: &Layer, pr: f32) -> f32 {
+    layer.border().map_or(0.0, |(_, width)| (width * pr + 1e-3).floor().max(1.0))
+}
+
 fn border(layer: &Layer, rect: Rect, radii: Radii, pr: f32) -> Option<DisplayItem> {
-    layer.border().map(|(color, width)| DisplayItem::StrokeRRect {
+    layer.border().map(|(color, _)| DisplayItem::StrokeRRect {
         rect,
         radii,
-        stroke: BorderStroke::uniform(width * pr, color.rgba()),
+        stroke: BorderStroke::uniform(border_width(layer, pr), color.rgba()),
     })
 }
 
@@ -524,9 +528,9 @@ fn zoomed(zoom: f32, (x, y): (f32, f32)) -> Matrix {
 fn paint_picture(list: &mut DisplayList, layer: &Layer, rect: &Rect, pr: f32, picture: Picture) {
     let radii = scaled_radii(layer, rect, pr, 0.0);
     push_box_shadows(list, layer, false, *rect, radii, pr);
-    let border_width = layer.border().map_or(0.0, |(_, width)| width) * pr;
-    let inner = rect.inset(border_width);
-    let inner_radii = scaled_radii(layer, rect, pr, border_width);
+    let border_inset = border_width(layer, pr);
+    let inner = rect.inset(border_inset);
+    let inner_radii = scaled_radii(layer, rect, pr, border_inset);
     let Framing { at, zoom } = layer.framing;
     if zoom != 1.0 {
         list.push(DisplayItem::Save);

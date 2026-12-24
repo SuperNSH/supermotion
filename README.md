@@ -12,7 +12,8 @@ A render compiles the TSX to QuickJS bytecode, steps the composition on an NSH e
 clock, paints its view tree with Skia (on the CPU, or with Ganesh on the GPU; see `--renderer`), and
 pipes straight RGBA frames to ffmpeg or the platform encoder. The worker count never changes a pixel.
 
-Status: **in development**, with no release yet. It is tested on macOS; the Linux and Windows builds are tested by CI only.
+Status: **in development**, with no versioned release yet. Every push to `master` replaces the
+[latest build](https://github.com/SuperNSH/supermotion/releases/tag/latest). It is tested on macOS; the Linux and Windows builds are tested by CI only.
 
 ## What it does
 
@@ -50,11 +51,30 @@ To run a reproducible suite across scenes (`simple`, `kinetic`, `hold`, `blur16`
 
 ## Install
 
+macOS and Linux:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/SuperNSH/supermotion/master/install.sh | sh
+```
+
+Windows (PowerShell):
+
+```powershell
+irm https://raw.githubusercontent.com/SuperNSH/supermotion/master/install.ps1 | iex
+```
+
+Both take the newest versioned release, or the latest build of `master` while there is none. `SUPERMOTION_VERSION` chooses:
+`latest` for the build of `master`, or a version such as `0.1.0`. The builds are for macOS, Linux (glibc 2.35 or newer) and
+Windows, each on x86-64 and arm64. Each one has rendered a short video on its own platform, but a build of `master` does not wait for
+the full tests. When a platform's build fails, `latest` keeps the previous one, and the release says so.
+
+From source:
+
 ```sh
 cargo install --locked --git https://github.com/SuperNSH/supermotion supermotion
 ```
 
-`--locked` builds with the repository's `Cargo.lock`. The NSH crates are pinned to 0.10.1 from crates.io, so a newer NSH does
+`--locked` builds with the repository's `Cargo.lock`. The NSH crates are pinned to 0.11.0 from crates.io, so a newer NSH does
 not change this build until the pin is moved on purpose.
 
 `ffmpeg` and `ffprobe` are runtime dependencies (not linked). They must be on `PATH`, or point `FFMPEG` and `FFPROBE` at the
@@ -269,8 +289,8 @@ prints the same object as the MCP `inspect` tool.
 
 Opens the composition in a native window that plays it live, through `nsh run`. The `nsh` command is the one the
 `NSH` variable names, or the newest by `nsh --version` among `~/.local/bin`, `~/.nsh/bin` and `PATH`, in that order
-for a tie, so a Homebrew 0.4.0 no longer shadows a 0.9.0 in `~/.local/bin`. Without one, the command stops and prints
-the install line.
+for a tie, so a Homebrew 0.4.0 no longer shadows a 0.9.0 in `~/.local/bin`. Without one, or with one older than
+0.11.0, the command stops and prints the install line.
 
 - Saving a source file rebuilds the composition; the playhead stays where it was, and on macOS the window offers *Reload*
   (`Cmd+R`). The preview lives inside your app: `.supermotion/` holds
@@ -475,7 +495,7 @@ supermotion render my-app/video.tsx -o out.mp4   # builds the runner first, then
 Not supported:
 
 - Packages with Rust that come through `nsh.json` `"dependencies"`: only the crates listed in `"rust"` are linked.
-- Crates that use another nsh-core than the one supermotion builds with: they must ask for NSH crates at 0.10.1 from
+- Crates that use another nsh-core than the one supermotion builds with: they must ask for NSH crates at 0.11.0 from
   crates.io (a `longbridge/nsh` git pin in supermotion's `Cargo.toml` is patched into their build).
 
 ## Authoring
@@ -636,7 +656,7 @@ Local builds and tests are allowed in this repo: the output has to be verified l
 ```sh
 just check    # cargo fmt --check + clippy -D warnings
 just test     # cargo test --workspace
-just types    # type checks tsx/, the templates and the examples; needs jq and nsh 0.10.1
+just types    # type checks tsx/, the templates and the examples; needs jq and nsh 0.11.0
 ```
 
 Skia comes from the vendored `nsh-skia-safe = "=0.158.0"` with `textlayout`, `svg` and `webp`, plus `ganesh`
@@ -660,6 +680,7 @@ fixes it carries are released; see [docs/plans/upstream-switches.md](docs/plans/
   back once. On Vulkan the canvas gets its own device and is read back. See [docs/api.md](docs/api.md#webgpu-canvases).
 - A composition that uses a shader needs a GPU adapter; without one its render fails with `ERR_RENDER_SHADER` and the
   message `this composition uses a shader, and no GPU adapter was found`. A software adapter (lavapipe, WARP) counts.
+  The WARP on GitHub's Windows runners (10.0.26100) draws some 3D materials wrong, so CI runs the tests with version 1.0.20.
   Shader output can differ by a rounding step between GPUs; it does not differ between runs or worker counts.
 - A composition that draws a GPU view needs a GPU adapter too. Without one its render fails with `ERR_RENDER_GPU_VIEW` and
   the message `this composition draws a GPU view, and no GPU adapter was found`. A renderer that panics fails its render the same way.
@@ -702,6 +723,7 @@ fixes it carries are released; see [docs/plans/upstream-switches.md](docs/plans/
   engine-only pre-pass over the whole duration to collect `<Audio>` and `<Video>` sound clips before ffmpeg or the native
   encoder starts; silent compositions skip that pre-pass.
 - Glass and native backdrop materials are approximated with blur, saturation and tint; `elevation` is not painted.
+- `backgroundClip: "text"` and `fontVariationSettings`, new in NSH 0.11, have no effect yet.
 - Native content is not painted: `<WebView>`, NSH's own `Video` from `nsh` (supermotion's `<Video>` is painted),
   registered native components, and a GPU view without a renderer. Shaders and GPU views with a renderer are painted
   (see [Shaders](#shaders) and [GPU views](#gpu-views)). `render` prints one note naming what it left out when a video has any.
