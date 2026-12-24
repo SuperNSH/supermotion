@@ -20,7 +20,9 @@ use crate::{
     assets::AssetResolver,
     bundle::{CompileOptions, app_root, compile_with},
     driver::CompositionMeta,
+    flash::FlashScreen,
     ignored,
+    reading_speed::{self, DEFAULT_MAX_CPS},
     render::{
         ANIMATED_SVG, ANIMATED_SVG_FIX, FramePainter, MAX_CONCURRENCY, RenderJob, RenderSummary, Renderer, StepSetup,
         Stepper, left_out, render as render_video, resolve_media,
@@ -435,6 +437,7 @@ pub struct CheckOptions {
     pub safe_area: bool,
     pub caption_zone: Option<f32>,
     pub snapshots: Option<PathBuf>,
+    pub max_cps: Option<f64>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -448,6 +451,7 @@ pub struct CheckReport {
     pub checked: FrameRange,
     pub step: u32,
     pub findings: Vec<Finding>,
+    pub notes: Vec<String>,
 }
 
 impl CheckReport {
@@ -494,6 +498,7 @@ pub(crate) fn check_watched(
     let mut ledger = Ledger::new(step, checked.end);
     let mut text = TextChecker::new(session.fonts.clone());
     let mut reading = Reading::default();
+    let mut flashes = (step == 1).then(FlashScreen::default);
     let mut blank = Vec::with_capacity(sampled.len());
     let mut hashes = Vec::with_capacity(sampled.len());
     let mut blocks = Vec::with_capacity(sampled.len());
@@ -515,6 +520,9 @@ pub(crate) fn check_watched(
             first_black = is_black(&image);
         }
         grid = grid_of(image.size());
+        if let Some(screen) = &mut flashes {
+            screen.see(index, &image);
+        }
         blank.push(is_blank(&image));
         hashes.push(*blake3::hash(image.data()).as_bytes());
         blocks.push(previous.as_ref().map_or([0.0; CELLS], |prior| block_changes(prior, &image)));
@@ -567,6 +575,13 @@ pub(crate) fn check_watched(
     findings.extend(ignored::findings(&warnings.take(), &session.files, &source.entry));
     findings.extend(unknown_props::findings(&session.files));
     findings.extend(session.stepper.still_svgs().into_iter().map(still_svg_finding));
+    findings
+        .extend(reading_speed::findings(&session.stepper.caption_pages(), options.max_cps.unwrap_or(DEFAULT_MAX_CPS)));
+    let mut notes = Vec::new();
+    match &flashes {
+        Some(screen) => findings.extend(screen.findings(fps, meta.width, meta.height)),
+        None => notes.push("the flash screen (MOTION_W018) needs every frame, so --every skipped it".to_owned()),
+    }
     drop(session);
     for finding in &mut findings {
         if finding.fix.is_none() {
@@ -586,6 +601,7 @@ pub(crate) fn check_watched(
         checked,
         step,
         findings,
+        notes,
     })
 }
 
@@ -1512,7 +1528,7 @@ fn contrast(first: f64, second: f64) -> f64 {
     (lighter + 0.05) / (darker + 0.05)
 }
 
-fn node_name(text: &str) -> String {
+pub(crate) fn node_name(text: &str) -> String {
     let line = text.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or("");
     let mut name: String = line.chars().take(NODE_CHARS).collect();
     if line.chars().count() > NODE_CHARS {

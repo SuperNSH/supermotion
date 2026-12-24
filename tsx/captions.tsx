@@ -1,7 +1,7 @@
 import { computed, Text, View, type JSX, type TextStyle, type ViewStyle } from "nsh";
 
 import type { CaptionMetadata, CaptionWord } from "./caption-io";
-import { ConfigContext, FrameContext, isAudioPass } from "./host";
+import { ConfigContext, FrameContext, isAudioPass, send } from "./host";
 import { ambientStyle, toCaptionTheme, type CaptionTheme, type StyleId, type StylePreset } from "./styles";
 
 export type CaptionPage = { startMs: number; endMs: number; words: CaptionWord[] };
@@ -345,6 +345,10 @@ function CaptionsPage(page: { captions: CaptionsProps; sideMargin: number }) {
     maxEm: (maxLines * ((config.width - 2 * sideMargin) * LINE_FILL - boxPadding)) / fontSize,
   });
   const clusters = pages.map(clusterWords);
+  send(
+    "supermotion:captions",
+    pages.map(({ startMs, endMs, words }) => ({ text: pageText(words), startMs, endMs })),
+  );
   const clockMs = (): number => (parent.frame() * 1000) / config.fps - (props.offsetMs ?? 0);
   const shownIndex = (): number => captionPageAt(pages, clockMs());
   const shownClusters = (): WordSlot[][] => {
@@ -578,6 +582,13 @@ function choose<T extends string>(value: T | undefined, options: readonly T[], f
     throw new Error(`Captions: ${prop} "${chosen}" is not one of ${options.join(", ")}`);
   }
   return chosen;
+}
+
+function pageText(words: CaptionWord[]): string {
+  return words.reduce(
+    (text, word, index) => text + (index === 0 || joins(words[index - 1], word) ? "" : " ") + word.text,
+    "",
+  );
 }
 
 function clusterWords(page: CaptionPage): WordSlot[][] {

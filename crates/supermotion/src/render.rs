@@ -2739,6 +2739,10 @@ impl Stepper {
         }
     }
 
+    pub(crate) fn caption_pages(&self) -> Vec<crate::reading_speed::CaptionPage> {
+        self.driver.caption_pages()
+    }
+
     pub(crate) fn still_svgs(&self) -> Vec<StillSvg> {
         self.images.still_svgs()
     }
@@ -3715,6 +3719,8 @@ struct AudioStepper {
     sksl: Arc<crate::sksl::SkslShaders>,
     #[cfg(test)]
     lottie: Arc<crate::lottie::LottieSlots>,
+    #[cfg(test)]
+    captions: Vec<crate::reading_speed::CaptionPage>,
     meta: CompositionMeta,
 }
 
@@ -3926,6 +3932,8 @@ fn step_audio_pass_with_engine<M: nsh_core::TextEngine + 'static>(
         }
     }
     Ok(AudioStepper {
+        #[cfg(test)]
+        captions: driver.caption_pages(),
         clips: driver.mix_clips(),
         studio: driver.studio(),
         #[cfg(test)]
@@ -4604,6 +4612,43 @@ mount(() => <Composition id="c" component={Comp} width={64} height={64} fps={30}
         let stepper = step_audio_pass(&bundle, pass, &Cancel::new()).expect("the pre-pass");
         assert_eq!(stepper.mix_clips().len(), 1);
         assert_eq!(stepper.sksl.description_count(), 0, "does not post RuntimeShader payloads during audio pre-pass");
+    }
+
+    #[test]
+    fn audio_prepass_posts_no_caption_pages() {
+        let dir = tempfile::tempdir().unwrap();
+        let entry = dir.path().join("captions-audio.tsx");
+        std::fs::write(
+            &entry,
+            r#"
+import { mount, View } from "nsh";
+import { Audio, Captions, Composition } from "supermotion";
+
+function Comp() {
+  return (
+    <View style={{ width: 640, height: 360 }}>
+      <Captions words={[{ text: "hello", startMs: 0, endMs: 100 }]} />
+      <Audio src="root.wav" />
+    </View>
+  );
+}
+
+mount(() => <Composition id="c" component={Comp} width={640} height={360} fps={30} durationInFrames={3} />);
+"#,
+        )
+        .unwrap();
+        let bundle = crate::bundle::compile(&entry).unwrap();
+        let pass = AudioPass {
+            answers: KitAnswers::default(),
+            props: None,
+            composition: None,
+            system_fonts: false,
+            scale: 1.0,
+            delay_timeout: DriverOptions::default().delay_timeout,
+        };
+        let stepper = step_audio_pass(&bundle, pass, &Cancel::new()).expect("the pre-pass");
+        assert_eq!(stepper.mix_clips().len(), 1);
+        assert!(stepper.captions.is_empty(), "{:?}", stepper.captions);
     }
 
     #[test]

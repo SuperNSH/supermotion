@@ -292,3 +292,119 @@ fn no_template_example_or_block_has_an_ignored_style_image_or_prop() {
     let checked = checked.into_inner();
     assert!(checked + 10 > entries.len(), "{checked} of {} entries were checked", entries.len());
 }
+
+fn animated(seconds: u32, scene: &str) -> String {
+    format!(
+        r##"import {{ mount, View }} from "nsh";
+import {{ Captions, Composition, useCurrentFrame }} from "supermotion";
+
+function Scene() {{
+  const frame = useCurrentFrame();
+  return (
+    {scene}
+  );
+}}
+
+mount(() => <Composition id="main" width={{640}} height={{360}} fps={{30}} durationInFrames={{{frames}}} component={{Scene}} />);
+"##,
+        frames = seconds * 30
+    )
+}
+
+fn filled(color: &str, size: &str) -> String {
+    format!(
+        r##"<View style={{{{ width: "100%", height: "100%", backgroundColor: "#000000" }}}}>
+      <View style={{{{ {size}, backgroundColor: {color} }}}} />
+    </View>"##
+    )
+}
+
+const WHOLE: &str = r##"width: "100%", height: "100%""##;
+const SQUARE_WAVE: &str = r##"Math.floor((frame() * 12) / 30) % 2 ? "#ffffff" : "#000000""##;
+
+fn checked(source: &str, extra: &[&str]) -> Value {
+    let dir = project(&[("video.tsx", source)]);
+    let mut arguments = vec!["check", "video.tsx", "--json"];
+    arguments.extend_from_slice(extra);
+    let output = supermotion(dir.path(), &arguments);
+    serde_json::from_slice(&output.stdout).unwrap_or_else(|_| panic!("{}", stderr(&output)))
+}
+
+#[test]
+fn six_flashes_a_second_warn_and_say_it_is_only_a_screen() {
+    let source = animated(2, &filled(SQUARE_WAVE, WHOLE));
+    let report = checked(&source, &[]);
+    let found = findings(&report, "MOTION_W018");
+    assert_eq!(found.len(), 1, "{report}");
+    let message = found[0]["message"].as_str().expect("a message");
+    assert!(message.contains("flashes"), "{message}");
+    assert!(message.contains("screening aid, not a certification"), "{message}");
+    assert!(found[0]["fix"].as_str().is_some_and(|fix| fix.contains("3")), "{report}");
+    assert_eq!(found[0]["crop"], "0,0,640,360");
+    assert_eq!(checked(&source, &[])["findings"], report["findings"]);
+    let part = checked(&source, &["--frames", "30-59"]);
+    assert_eq!(findings(&part, "MOTION_W018").len(), 1, "{part}");
+}
+
+#[test]
+fn a_cut_a_slow_fade_three_flashes_and_a_small_patch_do_not_warn() {
+    let cut = filled(r##"frame() < 30 ? "#000000" : "#ffffff""##, WHOLE);
+    let fade = filled(r##"`rgb(${frame() * 4}, ${frame() * 4}, ${frame() * 4})`"##, WHOLE);
+    let three = filled(r##"Math.floor(frame() / 5) % 2 ? "#ffffff" : "#000000""##, WHOLE);
+    let patch = filled(SQUARE_WAVE, r##"width: "10%", height: "10%""##);
+    let bright = filled(r##"Math.floor((frame() * 12) / 30) % 2 ? "#ffffff" : "#eeeeee""##, WHOLE);
+    for (name, scene) in [("cut", cut), ("fade", fade), ("three", three), ("patch", patch), ("bright", bright)] {
+        let report = checked(&animated(2, &scene), &[]);
+        assert!(findings(&report, "MOTION_W018").is_empty(), "{name}: {report}");
+    }
+}
+
+#[test]
+fn saturated_red_flashes_warn_though_they_hardly_change_in_brightness() {
+    let scene = filled(r##"Math.floor((frame() * 12) / 30) % 2 ? "#ff0000" : "#7f7f7f""##, WHOLE);
+    let report = checked(&animated(2, &scene), &[]);
+    let found = findings(&report, "MOTION_W018");
+    assert_eq!(found.len(), 1, "{report}");
+    assert!(found[0]["message"].as_str().is_some_and(|text| text.contains("saturated red")), "{report}");
+}
+
+#[test]
+fn a_sparse_check_skips_the_flash_screen_and_says_so() {
+    let source = animated(2, &filled(SQUARE_WAVE, WHOLE));
+    let report = checked(&source, &["--every", "2"]);
+    assert!(findings(&report, "MOTION_W018").is_empty(), "{report}");
+    assert!(report["notes"][0].as_str().is_some_and(|note| note.contains("MOTION_W018")), "{report}");
+    let dir = project(&[("video.tsx", &source)]);
+    let output = supermotion(dir.path(), &["check", "video.tsx", "--every", "2"]);
+    let printed = String::from_utf8_lossy(&output.stdout);
+    assert!(printed.contains("note: ") && printed.contains("MOTION_W018"), "{printed}");
+    assert!(checked(&source, &[]).get("notes").is_none());
+}
+
+fn captioned(seconds: u32) -> String {
+    let words: Vec<String> = (0..4u32)
+        .map(|index| {
+            let start = index * seconds * 250;
+            let text = if index == 3 { "abcdefghijklmno" } else { "abcdefghijklmn" };
+            format!(r#"{{ text: "{text}", startMs: {start}, endMs: {end} }}"#, end = start + seconds * 250)
+        })
+        .collect();
+    let scene = format!("<Captions words={{[{}]}} maxWords={{4}} maxLines={{4}} />", words.join(", "));
+    animated(4, &scene)
+}
+
+#[test]
+fn sixty_characters_in_one_second_are_too_fast_and_in_four_are_not() {
+    let fast = checked(&captioned(1), &[]);
+    let found = findings(&fast, "MOTION_W019");
+    assert_eq!(found.len(), 1, "{fast}");
+    let message = found[0]["message"].as_str().expect("a message");
+    assert!(message.contains("needs 60 characters a second"), "{message}");
+    assert!(message.contains("maxWords") && message.contains("narration"), "{message}");
+    let slow = checked(&captioned(4), &[]);
+    assert!(findings(&slow, "MOTION_W019").is_empty(), "{slow}");
+    let strict = checked(&captioned(4), &["--max-cps", "10"]);
+    assert_eq!(findings(&strict, "MOTION_W019").len(), 1, "{strict}");
+    let loose = checked(&captioned(1), &["--max-cps", "60"]);
+    assert!(findings(&loose, "MOTION_W019").is_empty(), "{loose}");
+}

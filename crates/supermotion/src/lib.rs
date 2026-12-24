@@ -11,6 +11,7 @@ mod doctor;
 pub mod driver;
 pub mod error;
 pub mod exact;
+mod flash;
 mod gpu_views;
 mod ignored;
 pub mod init;
@@ -24,6 +25,7 @@ mod preview_3d;
 mod progress_lines;
 #[doc(hidden)]
 pub mod props;
+mod reading_speed;
 pub mod remote;
 pub mod render;
 mod report;
