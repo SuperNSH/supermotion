@@ -439,3 +439,18 @@ fn a_sequence_played_faster_shortens_the_time_its_captions_are_read() {
     assert_eq!(found.len(), 1, "{fast}");
     assert!(found[0]["message"].as_str().is_some_and(|text| text.contains("needs 72 characters")), "{fast}");
 }
+
+#[test]
+fn a_misspelled_required_prop_is_named_beside_the_runtime_error_it_causes() {
+    for from in [0, 1] {
+        let body = format!(r#"  return <Sequence from={{{from}}}><LowerThird nmae="x" /></Sequence>;"#);
+        let source = video(r#"import { LowerThird, Sequence } from "supermotion";"#, &body);
+        let dir = project(&[("video.tsx", &source)]);
+        let output = supermotion(dir.path(), &["check", "video.tsx"]);
+        let message = stderr(&output);
+        assert_eq!(output.status.code(), Some(1), "{message}");
+        assert!(message.contains("name must be a non-empty string"), "{message}");
+        assert!(message.contains("MOTION_E008 video.tsx:6:"), "{message}");
+        assert!(message.contains("<LowerThird> has no prop `nmae`; did you mean `name`?"), "{message}");
+    }
+}

@@ -18,7 +18,7 @@ use crate::{
     AudioClip, Cancel, Crop, DriverOptions, Error, Extensions, FrameRange,
     app_log::Warnings,
     assets::AssetResolver,
-    bundle::{CompileOptions, app_root, compile_with},
+    bundle::{Bundle, CompileOptions, app_root, compile_with},
     driver::CompositionMeta,
     flash::FlashScreen,
     ignored,
@@ -482,7 +482,32 @@ pub(crate) fn check_watched(
     keep_going: &mut dyn FnMut(u32, u32) -> bool,
 ) -> Result<CheckReport, Error> {
     let warnings = Warnings::collect();
-    let mut session = Session::open(source)?;
+    let (bundle, files) = Session::compile(source)?;
+    let unknown = unknown_props::findings(&files);
+    let report = Session::start(source, &bundle, files)
+        .and_then(|session| check_frames(source, options, keep_going, &warnings, session, &unknown));
+    report.map_err(|error| with_unknown_props(error, &unknown))
+}
+
+fn with_unknown_props(error: Error, unknown: &[Finding]) -> Error {
+    let Error::Engine(mut message) = error else {
+        return error;
+    };
+    for finding in unknown {
+        let location = finding.location.as_deref().unwrap_or_default();
+        message.push_str(&format!("\n{} {location}: {}", finding.code, finding.message));
+    }
+    Error::Engine(message)
+}
+
+fn check_frames(
+    source: &Source,
+    options: &CheckOptions,
+    keep_going: &mut dyn FnMut(u32, u32) -> bool,
+    warnings: &Warnings,
+    mut session: Session,
+    unknown: &[Finding],
+) -> Result<CheckReport, Error> {
     let total = session.total();
     if total == 0 {
         return Err(Error::invalid("the composition has no frames to check"));
@@ -573,7 +598,7 @@ pub(crate) fn check_watched(
     audio_findings(&session.audio_clips(), &session.stepper.assets(), f64::from(total) / fps, fps, &mut findings);
     findings.extend(left_out_findings(|kind| session.stepper.views_left_out(kind)));
     findings.extend(ignored::findings(&warnings.take(), &session.files, &source.entry));
-    findings.extend(unknown_props::findings(&session.files));
+    findings.extend_from_slice(unknown);
     findings.extend(session.stepper.still_svgs().into_iter().map(still_svg_finding));
     findings
         .extend(reading_speed::findings(&session.stepper.caption_pages(), options.max_cps.unwrap_or(DEFAULT_MAX_CPS)));
@@ -1998,6 +2023,11 @@ struct Session {
 
 impl Session {
     fn open(source: &Source) -> Result<Self, Error> {
+        let (bundle, files) = Self::compile(source)?;
+        Self::start(source, &bundle, files)
+    }
+
+    fn compile(source: &Source) -> Result<(Bundle, Vec<SourceFile>), Error> {
         if !(source.scale.is_finite() && source.scale > 0.0) {
             return Err(Error::invalid(format!("scale must be positive, got {}", source.scale)));
         }
@@ -2005,12 +2035,16 @@ impl Session {
             CompileOptions { extensions: source.extensions.clone(), fps: source.fps, ..CompileOptions::default() };
         let bundle = compile_with(&source.entry, &options)?;
         let files = tsx_scan::read_all(&bundle.user_files, &app_root(bundle.entry())?);
+        Ok((bundle, files))
+    }
+
+    fn start(source: &Source, bundle: &Bundle, files: Vec<SourceFile>) -> Result<Self, Error> {
         let gpu = Gpu::lazy();
         let images = ImageStore::default();
         let decoders = DecoderKill::default();
         let props = props_over_studio(source.studio.as_ref(), source.props.clone());
         let stepper = Stepper::start(
-            &bundle,
+            bundle,
             StepSetup {
                 scale: source.scale,
                 props: props.as_ref(),
