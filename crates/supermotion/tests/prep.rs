@@ -75,6 +75,12 @@ fn jittered(dir: &Path, name: &str) {
     make(dir, &["-i", "base.mp4", "-c", "copy", "-video_track_timescale", "90000", name]);
 }
 
+#[cfg(unix)]
+fn mode(path: &Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+}
+
 fn json(path: &Path) -> Value {
     serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
 }
@@ -167,6 +173,30 @@ fn slow_motion_of_a_part_of_an_uneven_clip_keeps_all_of_it() {
             assert!((1.0 / step - rate).abs() < rate * 0.01, "{mode} {part:?}: {} frames a second", 1.0 / step);
         }
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn prep_outputs_have_the_usual_file_mode_and_keep_an_existing_one() {
+    if !have_ffmpeg() {
+        return;
+    }
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    clip(dir.path(), "a.mp4");
+    std::fs::write(dir.path().join("usual"), "").unwrap();
+    let usual = mode(&dir.path().join("usual"));
+    for args in [["deflicker", "a.mp4", "-o", "o.mp4"], ["scenes", "a.mp4", "-o", "c.json"]] {
+        succeeds(dir.path(), &args);
+        assert_eq!(mode(&dir.path().join(args[3])), usual, "{args:?}");
+    }
+    for entry in std::fs::read_dir(dir.path().join(".supermotion/prep-cache")).unwrap() {
+        assert_eq!(mode(&entry.unwrap().path()), usual);
+    }
+    let shared = dir.path().join("o.mp4");
+    std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o664)).unwrap();
+    succeeds(dir.path(), &["deflicker", "a.mp4", "-o", "o.mp4"]);
+    assert_eq!(mode(&shared), 0o664);
 }
 
 #[test]

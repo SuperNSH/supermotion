@@ -112,13 +112,11 @@ impl PrepCache {
         }
         let failed = |error| Error::io(format!("writing {}", entry.display()), error);
         std::fs::create_dir_all(&self.dir).map_err(failed)?;
-        let partial = tempfile::Builder::new()
-            .suffix(&format!(".{extension}"))
-            .tempfile_in(&self.dir)
-            .map_err(failed)?
-            .into_temp_path();
+        // why: tempfile creates files readable by their owner only, so the writer makes its own inside a temporary folder.
+        let partial_dir = tempfile::tempdir_in(&self.dir).map_err(failed)?;
+        let partial = partial_dir.path().join(format!("partial.{extension}"));
         make(&partial)?;
-        partial.persist(&entry).map_err(|error| failed(error.error))?;
+        std::fs::rename(&partial, &entry).map_err(failed)?;
         Ok((entry, false))
     }
 }
@@ -149,12 +147,17 @@ pub(crate) fn run(job: &Job) -> Result<bool, Error> {
         Filter::Scenes => scenes(job, &clip, partial),
         _ => transcode(job, &clip, partial),
     })?;
-    std::fs::copy(&entry, &job.output)
+    copy_contents(&entry, &job.output)
         .map_err(|error| Error::io(format!("writing {}", job.output.display()), error))?;
     let beside = job.output.with_extension("prep.json");
     std::fs::write(&beside, format!("{facts:#}\n"))
         .map_err(|error| Error::io(format!("writing {}", beside.display()), error))?;
     Ok(cached)
+}
+
+// why: std::fs::copy also copies the permission bits, which would change the mode of a file that already exists.
+fn copy_contents(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::io::copy(&mut std::fs::File::open(from)?, &mut std::fs::File::create(to)?).map(drop)
 }
 
 fn video_extension(output: &Path) -> Result<String, Error> {
