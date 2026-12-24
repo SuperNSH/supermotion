@@ -123,3 +123,29 @@ fn the_longest_term_wins_and_its_targets_come_first() {
     assert_eq!(finder.find("LUFS", None, 1).matches[0].name, "cli:audio analyze");
     assert_eq!(finder.find("image based lighting", None, 1).terms[0].term, "IBL");
 }
+
+#[test]
+fn metal_requests_offer_the_polished_metal_recipe() {
+    let finder = Finder::load().unwrap();
+    for need in ["polished metal", "shiny", "make it look like real metal", "PBR"] {
+        let found = top(&finder, need, 3);
+        assert!(found.iter().any(|name| name == "recipe:polished-metal"), "{need}: {found:?}");
+    }
+}
+
+#[test]
+fn a_missing_feature_is_said_to_be_missing() {
+    let needs = queries("queries-absent.json");
+    assert_eq!(needs.len(), 12);
+    for (need, _) in needs {
+        let (status, text) = run(&[&need]);
+        assert_eq!(status, Some(1), "{need}: {text}");
+        assert!(text.lines().any(|line| line.starts_with("Not supported: ")), "{need}: {text}");
+        assert!(!text.contains("\n1. "), "{need}: {text}");
+    }
+    let (status, text) = run(&["word cloud", "--json"]);
+    assert_eq!(status, Some(1));
+    let report: serde_json::Value = serde_json::from_str(&text).expect("one JSON object");
+    assert_eq!(report["results"][0]["unsupported"][0]["absent"], "word cloud");
+    assert_eq!(report["results"][0]["unsupported"][0]["nearest"][0], "MotionText");
+}

@@ -8,7 +8,8 @@ use oxc::ast::ast::{
 };
 use oxc::parser::Parser;
 use oxc::span::SourceType;
-use supermotion::catalogue::{self, Entry, Term};
+use supermotion::catalogue::{self, Absent, Entry, Term};
+use supermotion::find::stems;
 use supermotion::init::Template;
 
 const MEMBER_OBJECTS: &[(&str, &str)] = &[
@@ -368,6 +369,7 @@ const PENDING_3D_SETTINGS: &[&str] = &[
 const MAX_WORDS: usize = 6;
 const MIN_PLAIN: usize = 4;
 const MAX_SHARED: usize = 3;
+const BLANK_PNG_BYTES: u64 = 3000;
 
 fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -616,6 +618,7 @@ fn every_catalogue_file_is_loaded() {
         .collect();
     let mut loaded: BTreeSet<String> = catalogue::FILES.iter().map(|(name, _)| (*name).to_owned()).collect();
     loaded.insert(catalogue::GLOSSARY.0.to_owned());
+    loaded.insert(catalogue::ABSENT.0.to_owned());
     assert_eq!(on_disk, loaded);
 }
 
@@ -843,4 +846,112 @@ fn no_phrase_is_shared_by_more_than_three_entries() {
             .map(|(phrase, names)| format!("{phrase:?}: {names:?}"))
             .collect(),
     );
+}
+
+fn absent() -> Vec<Absent> {
+    catalogue::absent().unwrap_or_else(|error| panic!("{error}"))
+}
+
+fn overlaps(entries: &[Entry], absent: &[Absent]) -> Vec<String> {
+    let mut problems = Vec::new();
+    for missing in absent {
+        for phrase in missing.plain.iter().chain(&missing.technical) {
+            for entry in entries {
+                if entry.plain.iter().chain(&entry.technical).any(|other| stems(other) == stems(phrase)) {
+                    problems.push(format!("{}: {phrase:?} is also a phrase of {}", missing.absent, entry.name));
+                }
+            }
+        }
+    }
+    problems
+}
+
+#[test]
+fn a_feature_listed_as_missing_and_present_is_reported() {
+    let entry = catalogue::parse(
+        r#"[{"name":"Cloud","kind":"component","one_line":"x","plain":["Word Clouds"],
+             "technical":[],"related":[],"example":"<Cloud />"}]"#,
+    )
+    .unwrap();
+    let missing = catalogue::parse_absent(
+        r#"[{"absent":"word cloud","plain":["word cloud"],"technical":[],"nearest":[],"note":"x"}]"#,
+    )
+    .unwrap();
+    assert_eq!(overlaps(&entry, &missing), ["word cloud: \"word cloud\" is also a phrase of Cloud"]);
+}
+
+#[test]
+fn no_missing_feature_is_also_offered() {
+    none(overlaps(&entries(), &absent()));
+}
+
+#[test]
+fn missing_features_name_real_neighbours() {
+    let named: BTreeSet<String> = entries().into_iter().map(|entry| entry.name).collect();
+    none(
+        absent()
+            .into_iter()
+            .flat_map(|missing| {
+                let unknown: Vec<String> =
+                    missing.nearest.iter().filter(|name| !named.contains(*name)).cloned().collect();
+                let none_given = missing.nearest.is_empty().then(|| "nothing".to_owned());
+                unknown.into_iter().chain(none_given).map(move |name| format!("{} -> {name}", missing.absent))
+            })
+            .collect(),
+    );
+}
+
+#[test]
+fn every_recipe_bundles_and_renders() {
+    let recipes: Vec<Entry> = entries().into_iter().filter(|entry| entry.kind == "recipe").collect();
+    assert!(recipes.len() >= 15, "{} recipes", recipes.len());
+    let scenes: String = recipes
+        .iter()
+        .enumerate()
+        .map(|(frame, recipe)| {
+            let example = &recipe.example;
+            let body = if example.starts_with("<Scene3D") {
+                example.clone()
+            } else {
+                format!(
+                    "<Scene3D width={{1920}} height={{1080}} \
+                     camera={{{{ position: [0, 0, 4], target: [0, 0, 0], fov: 35 }}}}>{example}</Scene3D>"
+                )
+            };
+            format!(
+                "<Sequence from={{{frame}}} durationInFrames={{1}}><AbsoluteFill>{body}</AbsoluteFill></Sequence>\n"
+            )
+        })
+        .collect();
+    let source = format!(
+        "import {{ AbsoluteFill, Composition, Light, Mesh, Scene3D, Sequence, materials }} from \"supermotion\";\n\
+         import {{ mount }} from \"nsh\";\n\
+         function Recipes() {{ return <>{scenes}</>; }}\n\
+         mount(() => <Composition id=\"recipes\" component={{Recipes}} width={{1920}} height={{1080}} fps={{30}} \
+         background=\"#1b1f2a\" durationInFrames={{{}}} />);\n",
+        recipes.len()
+    );
+    let directory = root().join("target/tmp/recipes");
+    std::fs::create_dir_all(&directory).expect("the recipe directory");
+    let entry = directory.join("recipes.tsx");
+    std::fs::write(&entry, source).expect("the recipe entry");
+    let frames: Vec<String> = (0..recipes.len()).map(|frame| frame.to_string()).collect();
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_supermotion"))
+        .arg("still")
+        .arg(&entry)
+        .args(["--frame", &frames.join(","), "--size", "480x270", "--renderer", "cpu", "--out"])
+        .arg(directory.join("recipe.png"))
+        .output()
+        .expect("supermotion runs");
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let blank: Vec<&str> = recipes
+        .iter()
+        .enumerate()
+        .filter(|(frame, _)| {
+            let still = directory.join(format!("recipe-{frame:05}.png"));
+            std::fs::metadata(&still).expect("a still").len() < BLANK_PNG_BYTES
+        })
+        .map(|(_, recipe)| recipe.name.as_str())
+        .collect();
+    assert!(blank.is_empty(), "nothing visible: {blank:?}");
 }

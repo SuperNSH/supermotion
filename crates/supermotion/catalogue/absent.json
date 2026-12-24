@@ -1,0 +1,92 @@
+[{
+  "absent": "FBX import", "plain": [
+   "import an fbx file", "use my fbx character"],
+  "technical": ["fbx"],
+  "nearest": ["Mesh"],
+  "note": "Mesh loads glTF, GLB, OBJ, STL and PLY; export the model as glTF first"
+ },
+ {
+  "absent": "HDR video output",
+  "plain": ["export hdr video", "save as high dynamic range", "render in hdr"],
+  "technical": ["hdr10", "hdr video output"],
+  "nearest": ["cli:render"],
+  "note": "HDR footage is read and tone mapped; the video written is standard range"
+ },
+ {
+  "absent": "face tracking",
+  "plain": ["track a face", "follow my face", "stick a hat on a face"],
+  "technical": ["face tracking", "face detection"],
+  "nearest": ["MotionPath"],
+  "note": "nothing finds faces in footage; give the positions yourself"
+ },
+ {
+  "absent": "object tracking",
+  "plain": ["track an object", "follow something in the footage", "pin text to a moving thing"],
+  "technical": ["object tracking", "motion tracking"],
+  "nearest": ["MotionPath"],
+  "note": "nothing follows things in footage; keyframe a path yourself"
+ },
+ {
+  "absent": "live streaming",
+  "plain": ["stream live", "go live on youtube", "live stream"],
+  "technical": ["rtmp", "live streaming"],
+  "nearest": ["cli:render"],
+  "note": "it writes video files; stream the file with another tool"
+ },
+ {
+  "absent": "word cloud",
+  "plain": ["word cloud", "cloud of words"],
+  "technical": ["tag cloud"],
+  "nearest": ["MotionText"],
+  "note": "animates words you place; does not lay out by frequency"
+ },
+ {
+  "absent": "candlestick chart",
+  "plain": ["candlestick chart", "stock candle chart", "open high low close chart"],
+  "technical": ["candlestick", "ohlc"],
+  "nearest": ["LineChart", "BarChart"],
+  "note": "no candle shape; draw closing prices as a line"
+ },
+ {
+  "absent": "ragdoll and rigid body physics",
+  "plain": ["objects fall and collide", "things bounce off each other", "limp falling body"],
+  "technical": ["ragdoll", "rigid body", "physics simulation", "physics engine"],
+  "nearest": ["spring"],
+  "note": "springs move one value; nothing collides"
+ },
+ {
+  "absent": "fluid simulation",
+  "plain": ["simulate flowing water", "simulate pouring liquid"],
+  "technical": ["fluid simulation", "fluid dynamics", "liquid simulation"],
+  "nearest": ["GooeyMorph"],
+  "note": "blobs merge as shapes; no fluid is solved"
+ },
+ {
+  "absent": "gaussian splats",
+  "plain": ["load a splat scan", "show a photo scan cloud"],
+  "technical": ["gaussian splat", "gaussian splatting", "3dgs"],
+  "nearest": ["Points3D"],
+  "note": "draws plain points, not splats"
+ },
+ {
+  "absent": "background removal",
+  "plain": ["remove the background", "cut me out of the video", "erase the background without green screen"],
+  "technical": ["background removal", "rotoscoping", "segmentation"],
+  "nearest": ["Fx.chromaKey"],
+  "note": "removes one colour, such as a green screen"
+ },
+ {
+  "absent": "lip sync",
+  "plain": ["lip sync", "make the mouth match speech", "talking avatar mouth"],
+  "technical": ["lipsync", "viseme"],
+  "nearest": ["Mesh"],
+  "note": "plays a model's own animation clips; nothing matches a mouth to speech"
+ },
+ {
+  "absent": "displacement maps",
+  "plain": ["displacement map", "height map bumps", "push the surface out with image"],
+  "technical": ["displacement mapping", "height map"],
+  "nearest": ["Surface3D", "shaderMaterial"],
+  "note": "bumps come from a shape function or a vertex shader, not a picture"
+ }
+]

@@ -4,12 +4,15 @@ pub const FILES: &[(&str, &str)] = &[
     ("blocks-charts-geo.json", include_str!("../catalogue/blocks-charts-geo.json")),
     ("core-cli.json", include_str!("../catalogue/core-cli.json")),
     ("effects.json", include_str!("../catalogue/effects.json")),
+    ("recipes.json", include_str!("../catalogue/recipes.json")),
     ("shapes.json", include_str!("../catalogue/shapes.json")),
     ("text-audio.json", include_str!("../catalogue/text-audio.json")),
     ("three.json", include_str!("../catalogue/three.json")),
 ];
 
 pub const GLOSSARY: (&str, &str) = ("glossary.json", include_str!("../catalogue/glossary.json"));
+
+pub const ABSENT: (&str, &str) = ("absent.json", include_str!("../catalogue/absent.json"));
 
 pub const KINDS: &[&str] =
     &["component", "function", "effect", "transition", "style", "template", "cli", "setting", "recipe"];
@@ -34,6 +37,43 @@ pub struct Term {
     pub aliases: Vec<String>,
     pub line: String,
     pub points_to: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Absent {
+    pub absent: String,
+    pub plain: Vec<String>,
+    pub technical: Vec<String>,
+    pub nearest: Vec<String>,
+    pub note: String,
+}
+
+pub fn absent() -> Result<Vec<Absent>, String> {
+    let (file, text) = ABSENT;
+    parse_absent(text).map_err(|error| format!("{file}: {error}"))
+}
+
+pub fn parse_absent(text: &str) -> Result<Vec<Absent>, String> {
+    let value: Value = serde_json::from_str(text).map_err(|error| error.to_string())?;
+    let items = value.as_array().ok_or("expected a JSON array of missing features")?;
+    items.iter().map(missing).collect()
+}
+
+fn missing(value: &Value) -> Result<Absent, String> {
+    let object = value.as_object().ok_or("a missing feature is not an object")?;
+    let absent = text(object, "absent").map_err(|error| format!("a missing feature: {error}"))?;
+    let fail = |error: String| format!("{absent}: {error}");
+    let fields = ["absent", "plain", "technical", "nearest", "note"];
+    if let Some(key) = object.keys().find(|key| !fields.contains(&key.as_str())) {
+        return Err(fail(format!("unknown field {key}")));
+    }
+    Ok(Absent {
+        plain: list(object, "plain").map_err(fail)?,
+        technical: list(object, "technical").map_err(fail)?,
+        nearest: list(object, "nearest").map_err(fail)?,
+        note: text(object, "note").map_err(fail)?,
+        absent,
+    })
 }
 
 pub fn load() -> Result<Vec<Entry>, String> {

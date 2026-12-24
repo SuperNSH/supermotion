@@ -2977,7 +2977,12 @@ fn run_find(args: FindArgs) -> Result<ExitCode, Error> {
                     .collect();
                 let terms: Vec<_> =
                     answer.terms.iter().map(|term| json!({ "term": term.term, "line": term.line })).collect();
-                json!({ "need": need, "terms": terms, "matches": matches })
+                let unsupported: Vec<_> = answer
+                    .unsupported
+                    .iter()
+                    .map(|absent| json!({ "absent": absent.absent, "nearest": absent.nearest, "note": absent.note }))
+                    .collect();
+                json!({ "need": need, "terms": terms, "matches": matches, "unsupported": unsupported })
             })
             .collect();
         report::emit(&json!({ "type": "find", "results": results }));
@@ -2990,7 +2995,10 @@ fn run_find(args: FindArgs) -> Result<ExitCode, Error> {
         for term in &answer.terms {
             out!("{}: {}.", term.term, term.line);
         }
-        if answer.matches.is_empty() {
+        for absent in &answer.unsupported {
+            out!("Not supported: {}. Nearest: {} ({}).", absent.absent, absent.nearest.join(", "), absent.note);
+        }
+        if answer.matches.is_empty() && answer.unsupported.is_empty() {
             out!("No match for \"{need}\". Try other words, or run supermotion find --list.");
         }
         for (place, entry) in answer.matches.iter().enumerate() {

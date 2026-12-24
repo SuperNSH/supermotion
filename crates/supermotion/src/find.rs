@@ -1,7 +1,7 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::catalogue::{self, Entry, Term};
+use crate::catalogue::{self, Absent, Entry, Term};
 
 const BOOST: i64 = 1000;
 
@@ -13,10 +13,12 @@ const STOP: &[&str] = &[
 pub struct Answer<'a> {
     pub terms: Vec<&'a Term>,
     pub matches: Vec<&'a Entry>,
+    pub unsupported: Vec<&'a Absent>,
 }
 
 pub struct Finder {
     terms: Vec<Term>,
+    absent: Vec<Absent>,
     docs: Vec<Doc>,
     frequency: BTreeMap<String, usize>,
 }
@@ -28,10 +30,10 @@ struct Doc {
 
 impl Finder {
     pub fn load() -> Result<Self, String> {
-        Ok(Self::new(catalogue::load()?, catalogue::glossary()?))
+        Ok(Self::new(catalogue::load()?, catalogue::glossary()?, catalogue::absent()?))
     }
 
-    pub fn new(entries: Vec<Entry>, terms: Vec<Term>) -> Self {
+    pub fn new(entries: Vec<Entry>, terms: Vec<Term>, absent: Vec<Absent>) -> Self {
         let mut frequency = BTreeMap::new();
         let docs: Vec<Doc> = entries
             .into_iter()
@@ -47,7 +49,7 @@ impl Finder {
                 Doc { entry, words }
             })
             .collect();
-        Self { terms, docs, frequency }
+        Self { terms, absent, docs, frequency }
     }
 
     pub fn entries(&self) -> impl Iterator<Item = &Entry> {
@@ -57,6 +59,10 @@ impl Finder {
     pub fn find(&self, need: &str, kind: Option<&str>, limit: usize) -> Answer<'_> {
         let query = query(need);
         let terms = self.mentioned(need);
+        let unsupported = self.missing(need);
+        if !unsupported.is_empty() {
+            return Answer { terms, matches: Vec::new(), unsupported };
+        }
         let targets: BTreeSet<&str> = terms.iter().flat_map(|term| &term.points_to).map(String::as_str).collect();
         let mut scored: Vec<(i64, &Entry)> = self
             .docs
@@ -69,7 +75,20 @@ impl Finder {
             })
             .collect();
         scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.name.cmp(&b.1.name)));
-        Answer { terms, matches: scored.into_iter().take(limit).map(|(_, entry)| entry).collect() }
+        Answer { terms, matches: scored.into_iter().take(limit).map(|(_, entry)| entry).collect(), unsupported }
+    }
+
+    fn missing(&self, need: &str) -> Vec<&Absent> {
+        let asked: BTreeSet<String> = stems(need).into_iter().collect();
+        self.absent
+            .iter()
+            .filter(|absent| {
+                absent.plain.iter().chain(&absent.technical).any(|phrase| {
+                    let words = stems(phrase);
+                    !words.is_empty() && words.iter().all(|word| asked.contains(word))
+                })
+            })
+            .collect()
     }
 
     fn mentioned(&self, need: &str) -> Vec<&Term> {
@@ -115,6 +134,10 @@ impl Finder {
         }
         (total + bonus(&entry.kind)).round() as i64
     }
+}
+
+pub fn stems(text: &str) -> Vec<String> {
+    raw(text).iter().map(|word| stem(word)).collect()
 }
 
 fn bonus(kind: &str) -> f64 {
