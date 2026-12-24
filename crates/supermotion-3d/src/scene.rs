@@ -283,6 +283,7 @@ pub struct ShaderMaterial {
     pub uniforms: [Vec4; MAX_SHADER_UNIFORMS],
     pub uniform_layout: Vec<(String, ShaderUniformKind)>,
     pub transparent: bool,
+    pub surface: bool,
 }
 
 impl PartialEq for ShaderMaterial {
@@ -291,6 +292,7 @@ impl PartialEq for ShaderMaterial {
             && self.vertex_wgsl.as_deref() == other.vertex_wgsl.as_deref()
             && self.time.to_bits() == other.time.to_bits()
             && self.transparent == other.transparent
+            && self.surface == other.surface
             && self.uniform_layout == other.uniform_layout
             && self
                 .uniforms
@@ -309,7 +311,17 @@ impl ShaderMaterial {
             uniforms: [Vec4::ZERO; MAX_SHADER_UNIFORMS],
             uniform_layout: Vec::new(),
             transparent: false,
+            surface: false,
         }
+    }
+
+    pub fn surface(wgsl: impl Into<Arc<str>>) -> Self {
+        Self { surface: true, ..Self::new(wgsl) }
+    }
+
+    pub(crate) fn cpu_error(&self) -> Error {
+        let what = if self.surface { "surfaceMaterial" } else { "custom WGSL shader material" };
+        Error::new(format!("Material: {what} requires the GPU renderer (--renderer gpu)"))
     }
 
     pub fn check(&self) -> Result<()> {
@@ -354,10 +366,18 @@ impl ShaderMaterial {
             }
         }
         let fragment = wgsl_module_names(&self.wgsl)?;
-        if !fragment.contains(&("shade_custom".to_owned(), true)) {
-            return Err(Error::new("material shader wgsl must define fn shade_custom(input: CustomInput) -> vec4f"));
+        let (entry, signature) = if self.surface {
+            ("surface", "fn surface(input: CustomInput, s: Surface) -> Surface")
+        } else {
+            ("shade_custom", "fn shade_custom(input: CustomInput) -> vec4f")
+        };
+        if !fragment.contains(&(entry.to_owned(), true)) {
+            return Err(Error::new(format!("material shader wgsl must define {signature}")));
         }
         let mut reserved = vec!["CustomInput", "normalize_or", "params", "sample_map"];
+        if self.surface {
+            reserved.push("Surface");
+        }
         if let Some(vertex_wgsl) = &self.vertex_wgsl {
             reserved.extend(["VertexInput", "VertexOutput"]);
             let vertex = wgsl_module_names(vertex_wgsl)?;
@@ -1126,6 +1146,19 @@ impl Material {
             }
         }
         if let Some(shader) = &self.shader {
+            if shader.surface {
+                for (name, present) in [
+                    ("vertexWgsl", shader.vertex_wgsl.is_some()),
+                    ("unlit", self.unlit),
+                    ("wireframe", self.wireframe),
+                    ("transmission", self.transmission > 0.0),
+                    ("shadowCatcher", self.shadow_catcher.is_some()),
+                ] {
+                    if present {
+                        return Err(Error::new(format!("Material: surfaceMaterial cannot be combined with {name}")));
+                    }
+                }
+            }
             shader.check()?;
         }
         Ok(())

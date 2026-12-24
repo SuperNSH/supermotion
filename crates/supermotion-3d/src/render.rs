@@ -124,9 +124,10 @@ fn render_radiance(
     let mut reflector_specs = Vec::new();
     for object in &scene.objects {
         check_material(object)?;
-        if matches!(object, Object::Mesh { material, .. } | Object::InstancedMesh { material, .. } if material.shader.is_some())
+        if let Object::Mesh { material, .. } | Object::InstancedMesh { material, .. } = object
+            && let Some(shader) = &material.shader
         {
-            return Err(Error::new("Material: custom WGSL shader material requires the GPU renderer (--renderer gpu)"));
+            return Err(shader.cpu_error());
         }
         if let Object::Reflector { width, depth, matrix, color, reflectivity, fresnel, roughness } = *object {
             if reflectivity > 0.0 {

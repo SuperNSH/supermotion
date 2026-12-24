@@ -1872,6 +1872,19 @@ fn sample_surface(slot: u32, uv0: vec2f, uv1: vec2f) -> vec4f {
     return mix(top, bottom, blend.y);
 }
 
+struct Surface {
+    albedo: vec3f,
+    alpha: f32,
+    roughness: f32,
+    metalness: f32,
+    emissive: vec3f,
+    normal: vec3f,
+}
+
+const SURFACE_HOOKED: bool = false;
+
+fn surface_hook(input: VertexOut, normal: vec3f, front: bool, s: Surface) -> Surface { return s; }
+
 struct ShadedMain {
     out: vec4f,
     world: vec3f,
@@ -2059,6 +2072,26 @@ fn shade_main(input: VertexOut, front_facing: bool) -> ShadedMain {
             if surface_map_bits(SPECULAR_COLOR_MAP) != 0u {
                 specular = vec4f(specular.xyz * sample_surface(SPECULAR_COLOR_MAP, safe_uv, safe_uv1).xyz, specular.w);
             }
+        }
+        if SURFACE_HOOKED {
+            let given = Surface(albedo, alpha, roughness, metalness, emissive, normal);
+            let s = surface_hook(input, smooth_normal, !back, given);
+            albedo = s.albedo;
+            alpha = s.alpha;
+            roughness = s.roughness;
+            metalness = s.metalness;
+            emissive = s.emissive;
+            if alpha <= 0.0 || (draw.flags.x == 2u && alpha < draw.surface.z) {
+                discard;
+            }
+            if draw.flags.x != 0u {
+                alpha = 1.0;
+            }
+            let hooked_normal = normalize_or(s.normal, normal);
+            if all(coat_normal == normal) {
+                coat_normal = hooked_normal;
+            }
+            normal = hooked_normal;
         }
         var layers = dielectric_layers(specular.xyz, specular.w, coat_normal);
         if anisotropy > 0.0 && (tangent_uvs != 0u || (draw.flags.w & 0x800000u) != 0u) {

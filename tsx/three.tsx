@@ -70,6 +70,13 @@ export type ShaderMaterial3D = {
   time?: number;
   uniforms?: Record<string, ShaderUniformValue3D> | ShaderUniformValue3D[];
   transparent?: boolean;
+  surface?: boolean;
+};
+
+export type SurfaceMaterialOptions3D = {
+  time?: number;
+  uniforms?: Record<string, ShaderUniformValue3D> | ShaderUniformValue3D[];
+  map?: TextureSource3D;
 };
 
 export type ShaderMaterialOptions3D = {
@@ -1342,6 +1349,7 @@ function shaderJson(component: string, shader: ShaderMaterial3D | null | undefin
     }
   }
   const out: Record<string, unknown> = { wgsl: shader.wgsl, time, transparent, uniforms };
+  if (shader.surface !== undefined) out.surface = boolean(component, "material shader surface", shader.surface);
   if (shader.vertexWgsl !== undefined) {
     if (typeof shader.vertexWgsl !== "string" || shader.vertexWgsl.trim().length === 0) {
       throw new Error(`${component}: material shader vertexWgsl must be a non-empty string`);
@@ -3659,6 +3667,19 @@ export function shaderMaterial(wgsl: string, options: ShaderMaterialOptions3D = 
   if (options.flatShading !== undefined) mat.flatShading = options.flatShading;
   if (options.color !== undefined) mat.color = options.color;
   if (options.opacity !== undefined) mat.opacity = options.opacity;
+  return mat;
+}
+
+export function surfaceMaterial(wgsl: string, options: SurfaceMaterialOptions3D = {}): Material3D {
+  const mat: Material3D = {
+    shader: {
+      wgsl,
+      surface: true,
+      ...(options.time !== undefined ? { time: options.time } : {}),
+      ...(options.uniforms !== undefined ? { uniforms: options.uniforms } : {}),
+    },
+  };
+  if (options.map !== undefined) mat.map = options.map;
   return mat;
 }
 

@@ -212,6 +212,28 @@ fn a_side_output_reaches_a_2d_effect_byte_for_byte_and_a_matte_puts_text_behind_
 }
 
 #[test]
+fn a_surface_material_animates_the_same_at_any_worker_count_and_start_frame_and_needs_the_gpu() {
+    let stage = Stage::new();
+    let error = stage.render("materials3d.tsx", "dissolve", |_| {}).expect_err("the CPU cannot run WGSL");
+    assert!(error.contains("surfaceMaterial requires the GPU renderer (--renderer gpu)"), "{error}");
+    if !have_gpu() {
+        return;
+    }
+    let draw = |workers, span: Option<&str>| {
+        let frames = stage.render("materials3d.tsx", "dissolve", |job| {
+            job.renderer = Renderer::Gpu;
+            job.concurrency = Some(workers);
+            job.frames = span.map(|span| span.parse().expect("a span"));
+        });
+        frames.expect("renders")
+    };
+    let all = draw(1, None);
+    assert!(all[0] != all[1] && all[1] != all[2], "time and uniforms animate");
+    assert!(all == draw(4, None), "the worker count changes nothing");
+    assert!(all[2] == draw(1, Some("2..2"))[0], "a frame alone is the frame in the range");
+}
+
+#[test]
 fn grid_helper_paints_its_centre_lines_in_color_center() {
     let stage = Stage::new();
     let frames = stage.render("grid.tsx", "grid", |_| {}).expect("renders");

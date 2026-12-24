@@ -1235,6 +1235,7 @@ fn shader_field(value: Option<&Value>) -> Result<Option<ShaderMaterial>> {
         None => 0.0,
     };
     shader.transparent = flag(fields.get("transparent"), "material shader transparent", false)?;
+    shader.surface = flag(fields.get("surface"), "material shader surface", false)?;
     match fields.get("uniforms").filter(|v| !v.is_null()) {
         None => {}
         Some(Value::Array(items)) => {

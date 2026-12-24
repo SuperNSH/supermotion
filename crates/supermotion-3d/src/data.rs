@@ -191,7 +191,7 @@ fn surface(material: &Material, data: DataShade, gpu: bool) -> Result<Material> 
     };
     if let Some(shader) = &material.shader {
         if !gpu {
-            return Err(Error::new("Material: custom WGSL shader material requires the GPU renderer (--renderer gpu)"));
+            return Err(shader.cpu_error());
         }
         if shader.vertex_wgsl.is_some() {
             return Err(Error::new("Scene3D: output cannot follow a shaderMaterial that has a vertexShader"));

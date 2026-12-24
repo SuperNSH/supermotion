@@ -3783,6 +3783,7 @@ fn custom_pipeline_key(
     instanced: bool,
 ) -> CustomPipelineKey {
     let mut hasher = blake3::Hasher::new();
+    hasher.update(&[u8::from(shader.surface)]);
     hasher.update(&(shader.wgsl.len() as u64).to_le_bytes());
     hasher.update(shader.wgsl.as_bytes());
     match &shader.vertex_wgsl {
@@ -3888,8 +3889,122 @@ fn resolve_custom_pipeline<'a>(
     Ok(idx)
 }
 
-fn compose_custom_wgsl(shader: &ShaderMaterial) -> String {
+fn push_params_struct(out: &mut String, shader: &ShaderMaterial) {
     use std::fmt::Write as _;
+    if shader.uniform_layout.is_empty() {
+        out.push_str(
+            r#"struct nsh_Params {
+    clock: vec4f,
+    u: array<vec4f, 16>,
+}
+"#,
+        );
+    } else {
+        out.push_str("struct nsh_CustomUniforms {\n");
+        for (slot, (name, kind)) in shader.uniform_layout.iter().enumerate() {
+            match kind {
+                ShaderUniformKind::Float => {
+                    let _ = writeln!(
+                        out,
+                        "    {name}: f32,\n    nsh_pad_{slot}_0: f32,\n    nsh_pad_{slot}_1: f32,\n    nsh_pad_{slot}_2: f32,"
+                    );
+                }
+                ShaderUniformKind::Vec2 => {
+                    let _ = writeln!(out, "    {name}: vec2f,\n    nsh_pad_{slot}_0: f32,\n    nsh_pad_{slot}_1: f32,");
+                }
+                ShaderUniformKind::Vec3 => {
+                    let _ = writeln!(out, "    {name}: vec3f,\n    nsh_pad_{slot}_0: f32,");
+                }
+                ShaderUniformKind::Vec4 => {
+                    let _ = writeln!(out, "    {name}: vec4f,");
+                }
+            }
+        }
+        out.push_str(
+            r#"}
+struct nsh_Params {
+    clock: vec4f,
+    u: nsh_CustomUniforms,
+}
+"#,
+        );
+    }
+}
+
+fn compose_surface_wgsl(shader: &ShaderMaterial) -> String {
+    let scene = include_str!("scene.wgsl");
+    let shaded = scene.find("fn sample_behind(").map_or(scene, |end| &scene[..end]);
+    let mut out = shaded
+        .replace("const SURFACE_HOOKED: bool = false;", "const SURFACE_HOOKED: bool = true;")
+        .replace(
+            "fn surface_hook(input: VertexOut, normal: vec3f, front: bool, s: Surface) -> Surface { return s; }",
+            "",
+        )
+        .replace("fn vs_main(", "fn nsh_vs_main(")
+        .replace("fn vs_instanced(", "fn nsh_vs_instanced(");
+    push_params_struct(&mut out, shader);
+    out.push_str(
+        r#"@group(2) @binding(0) var<uniform> params: nsh_Params;
+
+struct CustomInput {
+    world: vec3f,
+    normal: vec3f,
+    uv: vec2f,
+    color: vec4f,
+    view_dir: vec3f,
+    time: f32,
+    eye: vec3f,
+    front_facing: bool,
+}
+
+fn sample_map(uv: vec2f) -> vec4f {
+    if (draw.flags.w & 1u) == 0u {
+        return vec4f(1.0);
+    }
+    let safe_uv = select(vec2f(0.0), uv, uv == uv & abs(uv) < vec2f(3.0e38));
+    let mapped = transform_uv(safe_uv, draw.uv_repeat_0.xy, draw.uv_xform_albedo);
+    return textureSampleLevel(albedo_map, albedo_sampler, mapped, 0.0);
+}
+
+fn surface_hook(input: VertexOut, normal: vec3f, front: bool, s: Surface) -> Surface {
+    let safe_uv = select(vec2f(0.0), input.uv, input.uv == input.uv & abs(input.uv) < vec2f(3.0e38));
+    let view_dir = normalize_or(frame.eye.xyz - input.world, vec3f(0.0, 0.0, 1.0));
+    let ci = CustomInput(
+        input.world,
+        normal,
+        safe_uv,
+        draw.color * input.color,
+        view_dir,
+        params.clock.x,
+        frame.eye.xyz,
+        front,
+    );
+    var out = surface(ci, s);
+    if params.clock.y == 0.0 && draw.flags.x == 0u && out.alpha > 0.0 {
+        out.alpha = 1.0;
+    }
+    return out;
+}
+
+"#,
+    );
+    out.push_str(&shader.wgsl);
+    out.push_str(
+        r#"
+
+@fragment
+fn nsh_fs_custom(input: VertexOut, @builtin(front_facing) front_facing: bool) -> @location(0) vec4f {
+    return shade_main(input, front_facing).out;
+}
+"#,
+    );
+    out
+}
+
+fn compose_custom_wgsl(shader: &ShaderMaterial) -> String {
+    if shader.surface {
+        return compose_surface_wgsl(shader);
+    }
     let mut out = String::with_capacity(shader.wgsl.len() + 3072);
     out.push_str(
         r#"struct nsh_Frame {
@@ -3932,44 +4047,7 @@ struct nsh_Draw {
 @group(1) @binding(2) var nsh_albedo_sampler: sampler;
 "#,
     );
-    if shader.uniform_layout.is_empty() {
-        out.push_str(
-            r#"struct nsh_Params {
-    clock: vec4f,
-    u: array<vec4f, 16>,
-}
-"#,
-        );
-    } else {
-        out.push_str("struct nsh_CustomUniforms {\n");
-        for (slot, (name, kind)) in shader.uniform_layout.iter().enumerate() {
-            match kind {
-                ShaderUniformKind::Float => {
-                    let _ = writeln!(
-                        out,
-                        "    {name}: f32,\n    nsh_pad_{slot}_0: f32,\n    nsh_pad_{slot}_1: f32,\n    nsh_pad_{slot}_2: f32,"
-                    );
-                }
-                ShaderUniformKind::Vec2 => {
-                    let _ = writeln!(out, "    {name}: vec2f,\n    nsh_pad_{slot}_0: f32,\n    nsh_pad_{slot}_1: f32,");
-                }
-                ShaderUniformKind::Vec3 => {
-                    let _ = writeln!(out, "    {name}: vec3f,\n    nsh_pad_{slot}_0: f32,");
-                }
-                ShaderUniformKind::Vec4 => {
-                    let _ = writeln!(out, "    {name}: vec4f,");
-                }
-            }
-        }
-        out.push_str(
-            r#"}
-struct nsh_Params {
-    clock: vec4f,
-    u: nsh_CustomUniforms,
-}
-"#,
-        );
-    }
+    push_params_struct(&mut out, shader);
     out.push_str(
         r#"@group(2) @binding(0) var<uniform> params: nsh_Params;
 
