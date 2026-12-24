@@ -51,6 +51,28 @@ Types: `ChartTheme`, `ChartProgress`, `NumberFormat`, `ChartSeries`, `ChartDatum
 />
 ```
 
+### Data from a CSV file
+
+`useCsv(src)` returns `null` until the file is read, then one object per row, keyed by the header names. It settles before frame 0. It reads with the same parser and typing rules as `supermotion batch --data rows.csv`: a bare `true`, `false` or number is typed, a quoted cell stays text, and an empty bare cell is left out of its row. The file is UTF-8, plain or gzipped, up to 32 MB, inside the app folder. `.xlsx` is not read; export it to CSV first.
+
+```tsx
+const rows = useCsv("assets/sales.csv");
+
+<>
+  {() => {
+    const found = rows();
+    return found ? (
+      <BarChart
+        width={860}
+        height={460}
+        categories={found.map((row) => String(row.month))}
+        series={[{ name: "Sales", values: found.map((row) => Number(row.sales)) }]}
+      />
+    ) : null;
+  }}
+</>
+```
+
 ## 2. World Maps & Spinning Globes
 
 Country outlines use public-domain Natural Earth 1:110m data (`tsx/geo-data.ts`: `GEO_DATA_UNIT_DEGREES`, `GEO_COUNTRY_DATA`, 176 countries keyed by ISO A2 plus `TW`, `XS`, `XK`) plus built-in microstate point hubs (`GEO_MICROSTATE_DATA`: `GeoMicrostate` entries such as `SG`, `HK`, `MT`, `BH`, `MC`, drawn automatically as hub dots when passed in `highlight` or `values`). Antimeridian rings unwrap seamlessly without vertical seam lines.

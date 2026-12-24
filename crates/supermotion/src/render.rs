@@ -3782,6 +3782,8 @@ fn bundle_needs_clock_for_audio(bundle: &Bundle) -> bool {
                 || line.contains("kitCall")
                 || line.contains("readGzipText")
                 || line.contains("useGzipText")
+                || line.contains("useTextFile")
+                || line.contains("useCsv")
                 || line.contains("useMediaInfo")
                 || line.contains("useAudioData")
                 || line.contains("useBeats")

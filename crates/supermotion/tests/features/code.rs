@@ -340,3 +340,42 @@ fn typing_shows_an_emoji_whole_or_not_at_all() {
     let other = still_at(&format!("{coder}uvwxyz"), 2);
     assert!(two.pixels != other.pixels, "the second typed character is the letter after the emoji");
 }
+
+const ANSI_GREEN: [u8; 3] = [13, 188, 121];
+const ANSI_BLUE: [u8; 3] = [36, 114, 200];
+
+fn replay(props: Value, frame: u32) -> Still {
+    still("replay.tsx", props, frame).expect("the replay renders")
+}
+
+#[test]
+fn a_replay_shows_the_screen_the_recording_had_at_that_time() {
+    let (early, late) = (replay(json!({}), 20), replay(json!({}), 50));
+    assert_eq!(early.pixels, replay(json!({ "which": "early" }), 20).pixels, "the half-done progress bar");
+    assert_eq!(late.pixels, replay(json!({ "which": "late" }), 50).pixels, "the finished screen");
+    let area = (0, 0, late.width, late.height);
+    assert!(late.count_near(area, ANSI_GREEN) > 20, "green text");
+    assert!(late.count_near(area, ANSI_BLUE) > 500, "a blue background");
+    assert_eq!(early.count_near(area, ANSI_GREEN), 0);
+    assert_eq!(replay(json!({ "speed": 2 }), 25).pixels, late.pixels, "twice the speed");
+}
+
+#[test]
+fn a_replay_drawn_from_a_middle_frame_matches_the_full_render() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let out = dir.path().join("frames");
+    let entry = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/code/replay.tsx");
+    let mut job = FramesJob::new(entry, &out);
+    job.concurrency = Some(3);
+    render_frames(&job, |_| {}).expect("renders");
+    for frame in [0, 29, 30, 50] {
+        let whole = decode(&out.join(format!("frame-{frame:05}.png")));
+        assert!(whole.pixels == replay(json!({}), frame).pixels, "frame {frame}");
+    }
+}
+
+#[test]
+fn a_replay_refuses_a_speed_outside_its_range() {
+    let error = still("replay.tsx", json!({ "speed": 50 }), 0).expect_err("too fast");
+    assert!(error.to_string().contains("TerminalReplay: speed must be from 0.1 to 20, not 50"), "{error}");
+}

@@ -61,6 +61,7 @@ Tokenization runs in the renderer via syntect (`code-tokenize` kit call) over ba
 | `CodeMorph` | `steps: string[], lang?, at: number, theme?, fontSize?, ...` | LCS word-level morph between `steps` (`at` in `0..steps.length - 1`); sized to the largest step so the panel never jumps. |
 | `CodeTyping` | `source, lang?, cps? = 28, theme?, fontSize?` | Code-point typing with cursor; panel pre-sized to full source. |
 | `Terminal` | `lines: { command, output? }[], prompt? = "$", cps?, outputDelay?, pause?, theme?, fontSize?` | Types commands then prints outputs sequentially. |
+| `TerminalReplay` | `src, speed? = 1, idleLimit? = 2, theme?, fontSize?, charWidth?, lineHeight?, fontFamily?, style?` | Replays an asciicast v2 or v3 recording with its colours and timing. See below. |
 | `codeThemes` | `Record<"dark" \| "light" \| "dracula" \| "nord" \| "github" \| "monokai", CodePalette>` | Built-in code palettes. |
 | `parseCodeHighlight` | `(spec: string \| undefined, lineCount: number) => Set<number>` | Parses 1-based specs (`"3"`, `"3-5"`, `"1, 4-6"`). |
 | `useCodeTokens` | `(source: string, lang: string) => () => CodeLine[]` | Reactive token accessor (plain text in live preview). |
@@ -70,6 +71,22 @@ Tokenization runs in the renderer via syntect (`code-tokenize` kit call) over ba
   <Code theme="auto" lang="tsx" source={SRC} lineNumbers activeLine={interpolate(frame(), [20, 80], [2, 6], { easing: Easing.inOut(Easing.cubic), extrapolateLeft: "clamp", extrapolateRight: "clamp" })} fontSize={28} />
 </CodeWindow>
 ```
+
+### Replaying a recording
+
+`asciinema rec demo.cast` writes the file. Check it for passwords, tokens and private paths before you publish the video: everything printed is in it.
+
+```tsx
+import demo from "./demo.cast?url";
+
+<TerminalReplay src={demo} speed={1.5} idleLimit={2} fontSize={32} />
+```
+
+- `speed` is 0.1 to 20. `idleLimit` cuts every pause to that many seconds before the speed applies; left out, it is the recording's own `idle_time_limit`, else 2. The last screen stays once the recording ends.
+- Drawn: text, 16, 256 and true colours, reverse video, the cursor, cursor movement, clearing, scroll regions and the alternate screen. Bold, italic and underline are drawn as plain text, and other control codes are ignored.
+- The panel is as large as the recording: its columns times `charWidth * fontSize`, its rows times `lineHeight * fontSize`. Set `fontSize` to make it larger; `style` places the block and its width does not scale the panel.
+- Limits: a 32 MB file (gzip is read too), 300 columns, 100 rows. A bad line fails the render: `TerminalReplay: line 12 is not an asciicast event`.
+- Characters the registered fonts lack, such as Chinese, need a registered font to look the same on every machine.
 
 ## 3. Measured & Kinetic Text
 

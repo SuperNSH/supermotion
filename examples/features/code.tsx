@@ -8,10 +8,12 @@ import {
   Composition,
   Sequence,
   Terminal,
+  TerminalReplay,
   interpolate,
   useCurrentFrame,
   type CodeTheme,
 } from "supermotion";
+import build from "./assets/build.cast?url";
 
 const STAGE = "#0b1020";
 const MUTED = "#94a3b8";
@@ -130,6 +132,16 @@ function Themes() {
   );
 }
 
+function Replaying() {
+  return (
+    <AbsoluteFill style={{ justifyContent: "center", alignItems: "center" }}>
+      <CodeWindow title="zsh" theme="dracula">
+        <TerminalReplay src={build} theme="dracula" fontSize={34} />
+      </CodeWindow>
+    </AbsoluteFill>
+  );
+}
+
 function Reel() {
   return (
     <AbsoluteFill style={{ backgroundColor: STAGE }}>
@@ -148,8 +160,12 @@ function Reel() {
       <Sequence from={270} durationInFrames={90}>
         <Themes />
       </Sequence>
+      <Sequence from={360} durationInFrames={90}>
+        <Caption title="<TerminalReplay> of a recording" detail="an asciicast file, with its colours and timing" />
+        <Replaying />
+      </Sequence>
     </AbsoluteFill>
   );
 }
 
-mount(() => <Composition id="code" width={1920} height={1080} fps={30} durationInFrames={360} component={Reel} />);
+mount(() => <Composition id="code" width={1920} height={1080} fps={30} durationInFrames={450} component={Reel} />);

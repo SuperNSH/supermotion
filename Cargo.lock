@@ -5810,6 +5810,7 @@ dependencies = [
  "two-face",
  "unicode-segmentation",
  "ureq",
+ "vte",
  "wgpu",
  "zstd",
 ]

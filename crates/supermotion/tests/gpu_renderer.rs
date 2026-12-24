@@ -42,7 +42,7 @@ fn png_frames(renderer: Renderer, dir: &Path) -> Vec<(u32, u32, Vec<u8>)> {
 }
 
 fn png_frames_of(entry: &str, renderer: Renderer, dir: &Path) -> Vec<(u32, u32, Vec<u8>)> {
-    let out = dir.join(format!("{entry}-{renderer:?}"));
+    let out = dir.join(format!("{}-{renderer:?}", entry.replace(['.', '/'], "-")));
     let mut job = FramesJob::new(fixture(entry), &out);
     job.renderer = renderer;
     render_frames(&job, |_| {}).expect("renders the frames");
@@ -128,6 +128,22 @@ fn the_gpu_renderer_matches_the_cpu_renderer_within_psnr_and_ssim() {
     let gpu = png_frames(Renderer::Gpu, dir.path());
     assert_eq!(cpu.len(), 8);
     assert_eq!(cpu.len(), gpu.len());
+    for (index, ((width, height, a), (_, _, b))) in cpu.iter().zip(&gpu).enumerate() {
+        let channels = a.len() / (*width as usize * *height as usize);
+        let (db, similar) = (psnr(a, b), ssim(a, b, *width as usize, *height as usize, channels));
+        assert!(db >= 40.0 && similar >= 0.995, "frame {index}: {db:.2} dB, SSIM {similar:.5}");
+    }
+}
+
+#[test]
+fn a_terminal_replay_matches_between_the_renderers() {
+    if !have_gpu() {
+        return;
+    }
+    let dir = scratch("gpu-replay");
+    let cpu = png_frames_of("../code/replay.tsx", Renderer::Cpu, dir.path());
+    let gpu = png_frames_of("../code/replay.tsx", Renderer::Gpu, dir.path());
+    assert_eq!((cpu.len(), gpu.len()), (60, 60));
     for (index, ((width, height, a), (_, _, b))) in cpu.iter().zip(&gpu).enumerate() {
         let channels = a.len() / (*width as usize * *height as usize);
         let (db, similar) = (psnr(a, b), ssim(a, b, *width as usize, *height as usize, channels));
