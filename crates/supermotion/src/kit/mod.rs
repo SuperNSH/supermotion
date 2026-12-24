@@ -34,6 +34,7 @@ const SHARED_CALLS: &[&str] = &[
     "lottie-info",
     "read-gzip-text",
     "read-text-file",
+    "read-csv",
 ];
 
 const FONT_SHARED_CALLS: &[&str] = &["measure-text", "text-units", "fit-text", "text-fit"];
@@ -184,7 +185,7 @@ impl Kit {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
+    use serde_json::{Value, json};
 
     use super::*;
     use crate::{assets::AssetResolver, three::ThreeScenes};
@@ -347,6 +348,38 @@ mod tests {
 
         let utf8_err = first.answer("read-gzip-text", &json!({ "src": "binary.gz" })).expect_err("non-utf8");
         assert!(utf8_err.contains("UTF-8"), "{utf8_err}");
+    }
+
+    #[test]
+    fn a_csv_file_gives_the_same_rows_as_batch() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        std::fs::write(dir.path().join("nsh.json"), "{}").expect("an app file");
+        let file = dir.path().join("rows.csv");
+        std::fs::write(
+            &file,
+            "\u{feff}id,title,hue,visible,code,note\r\nred,\"Lamps, large\",120,true,\"007\",\"say \"\"hi\"\"\"\nlime,plain,3.5,false,,\n",
+        )
+        .expect("write csv");
+
+        let kit = kit(dir.path());
+        let rows = kit.answer("read-csv", &json!({ "src": "rows.csv" })).expect("the rows");
+        let batch: Vec<Value> =
+            crate::batch::load_rows(&file).expect("batch reads it").into_iter().map(|row| row.props).collect();
+        assert_eq!(rows, Value::Array(batch));
+        assert_eq!(
+            rows[0],
+            json!({ "id": "red", "title": "Lamps, large", "hue": 120, "visible": true, "code": "007", "note": "say \"hi\"" })
+        );
+        assert_eq!(
+            rows[0].as_object().expect("a row").keys().collect::<Vec<_>>(),
+            ["id", "title", "hue", "visible", "code", "note"]
+        );
+
+        std::fs::write(dir.path().join("ragged.csv"), "a,b\n1\n").expect("write ragged");
+        let error = kit.answer("read-csv", &json!({ "src": "ragged.csv" })).expect_err("ragged");
+        assert_eq!(error, "useCsv: ragged.csv: record 2 has 1 cells, the header has 2");
+        let outside = kit.answer("read-csv", &json!({ "src": "../rows.csv" })).expect_err("outside");
+        assert_eq!(outside, "useCsv \"../rows.csv\": outside the app directory");
     }
 
     #[test]

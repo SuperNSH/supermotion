@@ -13,12 +13,25 @@ const MAX_TEXT_BYTES: usize = 32 << 20;
 const GZIP_MAGIC: [u8; 2] = [0x1f, 0x8b];
 
 pub(super) fn run(name: &str, args: &Value, kit: &Kit) -> Option<Result<Value, String>> {
+    if name == "read-csv" {
+        return Some(read_csv(args, kit));
+    }
     let (call, gzip_only) = match name {
         "read-gzip-text" => ("readGzipText", true),
         "read-text-file" => ("useTextFile", false),
         _ => return None,
     };
     Some(read_text(call, args, kit, gzip_only).map(|(_, text)| Value::String(text)))
+}
+
+fn read_csv(args: &Value, kit: &Kit) -> Result<Value, String> {
+    let (src, text) = read_text("useCsv", args, kit, false)?;
+    let rows =
+        crate::batch::csv_rows(text.trim_start_matches('\u{feff}'), Path::new(&src)).map_err(|error| match error {
+            crate::Error::Invalid(message) => format!("useCsv: {message}"),
+            other => format!("useCsv: {other}"),
+        })?;
+    Ok(Value::Array(rows))
 }
 
 fn read_text(call: &str, args: &Value, kit: &Kit, gzip_only: bool) -> Result<(String, String), String> {

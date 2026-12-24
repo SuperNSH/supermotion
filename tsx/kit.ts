@@ -43,6 +43,13 @@ export function useTextFile(src: string): () => string | null {
   return useKit<string | null>("read-text-file", { src }, null);
 }
 
+export function useCsv(src: string): () => Record<string, string | number | boolean>[] | null {
+  if (typeof src !== "string" || src.length === 0) {
+    throw new Error(`useCsv: src must be a non-empty string, got ${JSON.stringify(src)}`);
+  }
+  return useKit<Record<string, string | number | boolean>[] | null>("read-csv", { src }, null);
+}
+
 export function useGzipText(assetPath: string): () => string | null {
   if (typeof assetPath !== "string" || assetPath.length === 0) {
     throw new Error(`useGzipText: assetPath must be a non-empty string, got ${JSON.stringify(assetPath)}`);
