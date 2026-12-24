@@ -1,4 +1,5 @@
 use serde_json::{Value, json};
+use unicode_segmentation::UnicodeSegmentation;
 use vte::{Params, Parser, Perform};
 
 use super::{Kit, code::column_of, files::read_text};
@@ -364,14 +365,11 @@ impl Screen {
             col -= 1;
         }
         let Some(cell) = col.checked_sub(1).map(|at| &mut line.cells[at]) else {
-            return is_zero_width(c);
+            return push_if_joined(&mut " ".to_owned(), c);
         };
-        if !is_zero_width(c) && !cell.text.ends_with('\u{200d}') {
-            return false;
-        }
-        cell.text.push(c);
-        line.dirty = true;
-        true
+        let joined = push_if_joined(&mut cell.text, c);
+        line.dirty |= joined;
+        joined
     }
 
     fn put(&mut self, c: char) {
@@ -476,19 +474,16 @@ impl Screen {
     }
 }
 
-fn is_zero_width(c: char) -> bool {
-    matches!(
-        c,
-        '\u{300}'..='\u{36f}'
-            | '\u{1ab0}'..='\u{1aff}'
-            | '\u{1dc0}'..='\u{1dff}'
-            | '\u{200b}'..='\u{200f}'
-            | '\u{20d0}'..='\u{20ff}'
-            | '\u{fe00}'..='\u{fe0f}'
-            | '\u{fe20}'..='\u{fe2f}'
-            | '\u{1f3fb}'..='\u{1f3ff}'
-            | '\u{e0020}'..='\u{e007f}'
-    )
+fn push_if_joined(cluster: &mut String, c: char) -> bool {
+    if c.is_ascii() && cluster.is_ascii() || ('\u{1f1e6}'..='\u{1f1ff}').contains(&c) {
+        return false;
+    }
+    cluster.push(c);
+    let joined = matches!(c, '\u{200b}' | '\u{200e}' | '\u{200f}') || cluster.graphemes(true).nth(1).is_none();
+    if !joined {
+        cluster.pop();
+    }
+    joined
 }
 
 impl Perform for Screen {
@@ -727,6 +722,24 @@ mod tests {
             json!([[0, 1, "\u{26a0}\u{fe0f}", null, null], [1, 2, " x", null, null]])
         );
         assert_eq!(lines("1234567890123456789漢")[..2], ["1234567890123456789", "漢"]);
+    }
+
+    #[test]
+    fn marks_of_other_scripts_stay_in_the_cell_they_mark() {
+        assert_eq!(runs("กีกี|"), json!([[0, 1, "กี", null, null], [1, 1, "กี", null, null], [2, 1, "|", null, null]]));
+        assert_eq!(
+            runs("\u{5e9}\u{5c1}\u{5b8}\u{628}\u{64e}\u{915}\u{93e}\u{e19}\u{e33}|"),
+            json!([
+                [0, 1, "\u{5e9}\u{5c1}\u{5b8}", null, null],
+                [1, 1, "\u{628}\u{64e}", null, null],
+                [2, 1, "\u{915}\u{93e}", null, null],
+                [3, 1, "\u{e19}\u{e33}", null, null],
+                [4, 1, "|", null, null]
+            ])
+        );
+        assert_eq!(answer(&cast(&[(0.0, "กีกี")]))["steps"][0][1], json!([0, 2]), "the cursor");
+        assert_eq!(runs("🇹🇭|"), json!([[0, 3, "🇹🇭|", null, null]]), "a flag keeps two cells");
+        assert_eq!(lines("\u{e35}\u{200b}a\u{200e}b")[0], "a\u{200e}b");
     }
 
     #[test]
