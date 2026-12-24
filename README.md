@@ -181,13 +181,24 @@ A Ctrl-C that arrives after the render has handed its last frame to ffmpeg does 
 finishes and is kept, unless ffmpeg stalls while finishing. A process killed with SIGKILL can leave an
 `out.partial-<pid>.mp4` behind; that file is safe to delete.
 
-### `supermotion still <entry> -o out.png|out.jpg|out.webp [--frame TIMES] [--scale F] [--crop x,y,w,h] [--ids]`
+### `supermotion still <entry> -o out.png|out.jpg|out.webp [--frame TIMES] [--scale F] [--crop x,y,w,h] [--ids] [--scope NAME]`
 
 `--frame` takes a frame, a time, a percent, `end`, a `<Sequence>` scene or a scene offset (`120`, `3.2s`, `1:05.5`, `50%`, `Intro`, `#2`, `Intro@1.2s`); a comma-separated list writes `out-00012.png` and so on, one per frame. Without `--scale`, `--size` or `--draft`, `--crop` is in composition pixels and renders zoomed to about 960 pixels wide. `--ids` draws a numbered box over each text and image of a PNG and prints what each number is. The grammar is in [review](skills/supermotion/reference/review.md).
 
 Renders one composition frame: a lossless PNG (alpha kept), a JPEG for `.jpg`/`.jpeg`, or a WebP for `.webp` (other extensions are refused). `--quality 1–100`
 (default 90) sets JPEG and WebP quality and is ignored for PNG. `--crop x,y,w,h`, `--size`, `--draft`, `--motion-blur`, `--shutter`,
 `--composition`, `--props`, `--fps`, `--timeout`, `--system-fonts` and `--json` work as expected.
+
+`--scope waveform|parade|vectorscope|histogram` writes a graph of the frame in place of the frame, to judge a grade by numbers. It counts the pixels of the rendered frame after `--crop`, with transparent parts over black, and cannot be combined with `--ids`.
+
+| Scope | Image | Reads as |
+|---|---|---|
+| `waveform` | 512x256 | left to right as the frame, brightness (Rec. 709 luma) 0 at the bottom to 255 at the top |
+| `parade` | 768x256 | the same for red, green and blue side by side |
+| `vectorscope` | 256x256 | colour around the centre (Rec. 709 Cb across, Cr up); greys sit in the centre |
+| `histogram` | 256x256 | brightness 0 to 255 left to right, bar height the share of pixels, the tallest bar full |
+
+Faint lines mark levels 64, 128 and 192, or the centre of the vectorscope.
 
 ### `supermotion frames <entry> -o <dir> [--frames SPAN] [--scale F]`
 
@@ -232,7 +243,7 @@ leaves out a row whose video exists. Exit status is 0 when every row rendered or
 
 ### `supermotion doctor [--json]`
 
-Checks ffmpeg and ffprobe, the encoders the renders use, the platform's native encoder, the fonts, a GPU adapter, the
+Checks ffmpeg and ffprobe, the encoders the renders use, the filters `prep` uses, the platform's native encoder, the fonts, a GPU adapter, the
 painter count, the speech engines and the transcribers. A failed check exits 1; a warning does not.
 
 ### `supermotion voice SCRIPT -o voice.wav`
@@ -246,6 +257,16 @@ Lists the voices of each speech engine found on this machine.
 ### `supermotion transcribe AUDIO -o captions.json|.srt|.vtt`
 
 Writes word-timed captions from an audio file with whisper.cpp (`whisper-cli`, with `--model PATH` to a ggml model), openai `whisper`, or `--command "tool {audio} {out}"`, which writes whisper-style JSON to `{out}`. `.json` keeps the words; `.srt` and `.vtt` write cues.
+
+### `supermotion prep slowmo|stabilize|denoise|deflicker|scenes CLIP -o OUT`
+
+Runs one of ffmpeg's slow filters over a clip once and saves the result, which the composition then uses like any other file.
+
+- `slowmo CLIP --factor 4 -o slow.mp4`: 2 to 8 times slower, at the average frame rate of the frames it takes, with no sound. `--mode motion` (default) follows moving things; `--mode blend` cross-fades.
+- `stabilize`, `denoise` (`--strength light|medium|strong`, medium by default) and `deflicker`: every frame keeps its time, and sound is re-encoded as AAC.
+- `scenes CLIP -o cuts.json`: `{"kind":"supermotion-scenes","version":1,"duration":12.5,"cuts":[{"t":2.4024,"score":14.2}]}`, where `t` is the first frame of a new shot in seconds on the clip's clock.
+
+Video is written to `.mp4`, `.mov` or `.mkv` as 8-bit H.264 (MPEG-4 Part 2 when ffmpeg has no libx264), with odd sides cropped by one pixel and no alpha. `--from 2s` and `--to 8s` take a part; a part or clip longer than 10 minutes is refused. Results are kept in `.supermotion/prep-cache`, so the same command on the same file and ffmpeg version is a copy, and `OUT` gets a `.prep.json` beside it that records those facts. Another ffmpeg build or CPU may write slightly different bytes, so keep the result with your project's footage. A missing filter is named in the error and in `doctor`; `denoise` needs an ffmpeg built with GPL parts.
 
 ### `supermotion fonts list [dir] [--json]` and `supermotion fonts add <family> [--json]`
 

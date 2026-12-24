@@ -5,8 +5,8 @@ use std::{
 
 use nsh_media::{Backend, Codec, Preset, ffmpeg_binary, media_info, probe};
 use supermotion::{
-    Crop, Extensions, FrameRange, FramesJob, ImageFormat, RenderJob, StillJob, render, render_audio, render_frames,
-    render_still, scale_to,
+    Crop, Extensions, FrameRange, FramesJob, ImageFormat, RenderJob, Scope, StillJob, render, render_audio,
+    render_frames, render_still, scale_to,
 };
 
 fn fixture(name: &str) -> PathBuf {
@@ -372,4 +372,50 @@ fn the_native_encoder_refuses_ffmpeg_only_options() {
     let error = render(&job, |_| {}).expect_err("the native encoder takes no preset");
     assert!(error.to_string().contains("--preset needs ffmpeg"), "{error}");
     assert!(!out.exists());
+}
+
+fn grey_scope(scope: Scope) -> (u32, u32, Vec<u8>) {
+    let dir = scratch("scope");
+    let entry = dir.path().join("grey.tsx");
+    std::fs::write(
+        &entry,
+        r##"import { mount } from "nsh";
+import { AbsoluteFill, Composition } from "supermotion";
+
+mount(() => (
+  <Composition id="main" width={320} height={180} fps={30} durationInFrames={1}
+    component={() => <AbsoluteFill style={{ backgroundColor: "#606060" }} />} />
+));
+"##,
+    )
+    .expect("the entry");
+    let out = dir.path().join("scope.png");
+    let mut job = StillJob::new(&entry, &out);
+    job.scope = Some(scope);
+    let summary = render_still(&job).expect("the scope");
+    let decoded = decode_png(&out);
+    assert_eq!((summary.width, summary.height), (decoded.0, decoded.1));
+    decoded
+}
+
+fn lit_pixels((width, _, rgba): &(u32, u32, Vec<u8>)) -> Vec<(u32, u32)> {
+    let lit = |(_, pixel): &(usize, &[u8; 4])| pixel[..3].iter().any(|&channel| channel >= 96);
+    let at = |(index, _): (usize, &[u8; 4])| (index as u32 % width, index as u32 / width);
+    rgba.as_chunks::<4>().0.iter().enumerate().filter(lit).map(at).collect()
+}
+
+#[test]
+fn a_flat_grey_frame_draws_one_waveform_line_at_its_level() {
+    let image = grey_scope(Scope::Waveform);
+    assert_eq!((image.0, image.1), (512, 256));
+    let lit = lit_pixels(&image);
+    assert_eq!(lit, (0..512).map(|x| (x, 255 - 0x60)).collect::<Vec<_>>());
+}
+
+#[test]
+fn a_flat_grey_frame_draws_one_histogram_bar() {
+    let image = grey_scope(Scope::Histogram);
+    assert_eq!((image.0, image.1), (256, 256));
+    let lit = lit_pixels(&image);
+    assert_eq!(lit, (0..256).map(|y| (0x60, y)).collect::<Vec<_>>());
 }

@@ -36,6 +36,7 @@ use crate::{
     driver::CompositionMeta,
     gpu_views::GpuFrames,
     kit::{KitAnswers, SharedFonts},
+    scope::Scope,
     segment_cache::SegmentStore,
     studio_edits::{self, ChosenDocument, EditDocument, Stage, StageSetup, props_over_studio, studio_sounds},
     video::VideoFrames,
@@ -379,6 +380,7 @@ pub struct StillJob {
     pub cancel: Cancel,
     pub delay_timeout: Duration,
     pub crop: Option<Crop>,
+    pub scope: Option<Scope>,
     pub extensions: Extensions,
     pub renderer: Renderer,
     pub studio: Option<(String, EditDocument)>,
@@ -393,6 +395,7 @@ impl StillJob {
             output: output.into(),
             frame: 0,
             crop: None,
+            scope: None,
             format: ImageFormat::Png,
             motion_blur: None,
             scale: 1.0,
@@ -547,16 +550,11 @@ pub fn render_still(job: &StillJob) -> Result<StillSummary, Error> {
         profiler: Arc::new(Profiler::default()),
         renderer: job.renderer,
         studio: job.studio.clone(),
-        mode: Mode::Still { path: job.output.clone(), format: job.format, crop: job.crop },
+        mode: Mode::Still { path: job.output.clone(), format: job.format, crop: job.crop, scope: job.scope },
     };
     let (outcome, _, _) = spawn(config, |_| {})?;
-    Ok(StillSummary {
-        frame: job.frame,
-        path: job.output.clone(),
-        width: outcome.width,
-        height: outcome.height,
-        elapsed: started.elapsed(),
-    })
+    let (width, height) = job.scope.map_or((outcome.width, outcome.height), Scope::size);
+    Ok(StillSummary { frame: job.frame, path: job.output.clone(), width, height, elapsed: started.elapsed() })
 }
 
 pub fn render_frames(job: &FramesJob, progress: impl FnMut(Progress) + Send + 'static) -> Result<FramesSummary, Error> {
@@ -722,6 +720,7 @@ enum Mode {
         path: PathBuf,
         format: ImageFormat,
         crop: Option<Crop>,
+        scope: Option<Scope>,
     },
 }
 
@@ -859,7 +858,7 @@ enum FrameKind {
 enum Sink {
     Pump(SyncSender<FrameJob>),
     Sequence { sequence: ImageSequence, flatten: bool },
-    Still { path: PathBuf, format: ImageFormat, crop: Option<Crop> },
+    Still { path: PathBuf, format: ImageFormat, crop: Option<Crop>, scope: Option<Scope> },
 }
 
 impl Sink {
@@ -880,9 +879,13 @@ impl Sink {
                 let _ = events.send(Event::Wrote { duplicate: false });
                 Ok(())
             }
-            Self::Still { path, format, crop } => {
+            Self::Still { path, format, crop, scope } => {
                 let frame = match crop {
                     Some(crop) => nsh_media::crop(&frame, crop.x, crop.y, crop.width, crop.height)?,
+                    None => frame,
+                };
+                let frame = match scope {
+                    Some(scope) => scope.draw(&flatten_over_black(&frame)?)?,
                     None => frame,
                 };
                 match format {
@@ -1452,8 +1455,8 @@ fn run_pass(mut config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, 
                 flatten: matches!(format, ImageFormat::Jpeg { .. }),
             },
         },
-        Mode::Still { path, format, crop } => {
-            LaneTarget::Frames { sink: Sink::Still { path: path.clone(), format: *format, crop: *crop } }
+        Mode::Still { path, format, crop, scope } => {
+            LaneTarget::Frames { sink: Sink::Still { path: path.clone(), format: *format, crop: *crop, scope: *scope } }
         }
     };
 

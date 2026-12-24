@@ -24,6 +24,7 @@ mod kit;
 mod lottie;
 mod materialized;
 mod mcp;
+mod prep;
 pub mod preview;
 mod preview_3d;
 mod progress_lines;
@@ -35,6 +36,7 @@ pub mod render;
 mod report;
 pub mod review;
 mod runner;
+mod scope;
 mod segment_cache;
 mod skill;
 mod sksl;
@@ -63,6 +65,7 @@ pub use render::{
     Progress, RenderJob, RenderSummary, Renderer, Segments, StillJob, StillSummary, compositions, compositions_with,
     partial_path, render, render_audio, render_frames, render_still, scale_to,
 };
+pub use scope::Scope;
 pub use studio_edits::{
     EditDocument, ImageCache, Kind, Layer, MAX_UNDO, SIDECAR_FORMAT, bundled_font, check_images, composite, fonts,
     measured, overlay, parse_hide, project_root, to_tsx,

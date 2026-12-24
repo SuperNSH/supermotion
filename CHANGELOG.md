@@ -8,6 +8,8 @@
 - `supermotion`: `<Mesh morphWeights={...}>` sets a model's morph targets (smile, blink) by name or index, and `useModelInfo` lists them in `morphs`.
 - `supermotion`: `<Tube3D>` takes `draw`, a list of radii and `caps`, and `<Line3D>` takes `draw`, so tubes and lines can draw themselves and taper.
 - `supermotion`: `<Text3D letter={...}>` moves, turns and scales each letter of a 3D text on its own.
+- `supermotion`: `prep slowmo|stabilize|denoise|deflicker|scenes` runs a slow ffmpeg filter over a clip once and saves a new clip, or the times of its cuts as JSON. `doctor` lists the filters it needs.
+- `supermotion`: `still --scope waveform|parade|vectorscope|histogram` writes a graph of a frame's brightness or colour.
 - `nsh-render`: the GPU renderer draws text in perspective as the CPU renderer does, so **pixels change** in tilted text on the GPU. On Linux it could differ from one render to the next.
 - `supermotion`: every push to `master` publishes its builds for the six desktop targets as the `latest` prerelease. `install.sh` and `install.ps1` take it with `SUPERMOTION_VERSION=latest`, and on their own while no versioned release exists.
 - `supermotion`: moved to NSH 0.11.0. `preview` needs `nsh` 0.11.0 or newer, and says so when it finds an older one.

@@ -15,14 +15,16 @@ use crate::remote::{self, RemoteAccess};
 use crate::render::draft_scale;
 use crate::{
     Cancel, CompositionMeta, Crop, Driver, EditDocument, Encoding, Error, Extensions, FrameSpan, FramesJob,
-    ImageFormat, MotionBlur, Progress, RenderJob, Renderer, Segments, StillJob, audio_qa,
+    ImageFormat, MotionBlur, Progress, RenderJob, Renderer, Scope, Segments, StillJob, audio_qa,
     batch::{self, BatchJob},
     bundle::{CompileOptions, compile_with},
     capture, catalogue, compositions_with, doctor,
     exact::{ExactOptions, Server},
     find::Finder,
     init::{Aspect, Style, Template, listing, scaffold_styled},
-    mcp, render, render_audio, render_frames, render_still, report, review, runner, scale_to, skill,
+    mcp,
+    prep::{self, Filter, SlowMode, Strength},
+    render, render_audio, render_frames, render_still, report, review, runner, scale_to, skill,
     timespec::{self, TimeList, TimePoint, TimeRange},
     voice,
     watch::{Entry, snapshot},
@@ -133,6 +135,11 @@ enum Cmd {
     Voices,
     #[command(about = "Write word-timed captions for an audio file: JSON words, SRT or WebVTT.")]
     Transcribe(TranscribeArgs),
+    #[command(about = "Run a slow filter over a clip once and save the result as a new file.")]
+    Prep {
+        #[command(subcommand)]
+        command: PrepCmd,
+    },
     #[command(about = "List the fonts in a folder, or add a Google Font to it.")]
     Fonts {
         #[command(subcommand)]
@@ -606,6 +613,13 @@ struct StillArgs {
     /// Draw a numbered box over each text and image on the PNG, and print what each number is.
     #[arg(long)]
     ids: bool,
+    #[arg(
+        long,
+        value_enum,
+        conflicts_with = "ids",
+        help = "Write a graph of the frame's brightness or colour instead of the frame."
+    )]
+    scope: Option<Scope>,
     /// The composition id; defaults to the first registered one.
     #[arg(long)]
     composition: Option<String>,
@@ -896,6 +910,49 @@ struct TranscribeArgs {
         help = "With --engine command: the command, run without a shell, with {audio} and {out} filled in; it writes whisper JSON to {out}."
     )]
     command: Option<String>,
+}
+
+#[derive(Subcommand)]
+enum PrepCmd {
+    #[command(about = "Slow a clip down, making the frames in between. The result has no sound.")]
+    Slowmo {
+        #[command(flatten)]
+        clip: PrepArgs,
+        #[arg(long, value_parser = clap::value_parser!(u32).range(2..=8), help = "How many times slower: 2 to 8.")]
+        factor: u32,
+        #[arg(
+            long,
+            value_enum,
+            default_value = "motion",
+            help = "motion follows moving things; blend cross-fades neighbouring frames."
+        )]
+        mode: SlowMode,
+    },
+    #[command(about = "Steady a shaky clip.")]
+    Stabilize(PrepArgs),
+    #[command(about = "Remove grain from a clip.")]
+    Denoise {
+        #[command(flatten)]
+        clip: PrepArgs,
+        #[arg(long, value_enum, default_value = "medium")]
+        strength: Strength,
+    },
+    #[command(about = "Even out light that flickers between frames.")]
+    Deflicker(PrepArgs),
+    #[command(about = "Find the cuts in a clip and write their times as JSON.")]
+    Scenes(PrepArgs),
+}
+
+#[derive(Args)]
+struct PrepArgs {
+    #[arg(help = "The video file.")]
+    input: PathBuf,
+    #[arg(short = 'o', long, help = "The file to write: .mp4, .mov or .mkv, or the cuts JSON of scenes.")]
+    output: PathBuf,
+    #[arg(long, value_parser = parse_clip_time, help = "Start here, on the clip's own clock: 2s or 500ms.")]
+    from: Option<f64>,
+    #[arg(long, value_parser = parse_clip_time, help = "Stop here; clips over 10 minutes need --from or --to.")]
+    to: Option<f64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -1393,6 +1450,7 @@ fn command_json(command: &Cmd) -> bool {
         | Cmd::Voice(_)
         | Cmd::Voices
         | Cmd::Transcribe(_)
+        | Cmd::Prep { .. }
         | Cmd::Mcp => false,
     }
 }
@@ -1426,6 +1484,7 @@ fn entry_of(command: &Cmd) -> Option<&Path> {
         | Cmd::Voice(_)
         | Cmd::Voices
         | Cmd::Transcribe(_)
+        | Cmd::Prep { .. }
         | Cmd::Fonts { .. }
         | Cmd::Cache { .. }
         | Cmd::Mcp => None,
@@ -1516,6 +1575,7 @@ fn dispatch(command: Cmd, cancel: &Cancel, extensions: &Extensions) -> Result<Ex
         Cmd::Voice(args) => run_voice(args).map(|()| ExitCode::SUCCESS),
         Cmd::Voices => run_voices().map(|()| ExitCode::SUCCESS),
         Cmd::Transcribe(args) => run_transcribe(args).map(|()| ExitCode::SUCCESS),
+        Cmd::Prep { command } => run_prep(command).map(|()| ExitCode::SUCCESS),
         Cmd::Fonts { command } => run_fonts(command).map(|()| ExitCode::SUCCESS),
         Cmd::Cache { command } => run_cache(command).map(|()| ExitCode::SUCCESS),
         Cmd::Mcp => run_mcp(extensions).map(|()| ExitCode::SUCCESS),
@@ -1809,6 +1869,7 @@ fn run_still(args: StillArgs, cancel: &Cancel, extensions: &Extensions) -> Resul
         job.motion_blur = motion_blur;
         job.system_fonts = args.system_fonts;
         job.crop = crop;
+        job.scope = args.scope;
         job.renderer = args.renderer.into();
         job.studio = source.studio.clone();
         let summary = render_still(&job)?;
@@ -2649,6 +2710,20 @@ fn run_transcribe(args: TranscribeArgs) -> Result<(), Error> {
     Ok(())
 }
 
+fn run_prep(command: PrepCmd) -> Result<(), Error> {
+    let (args, filter) = match command {
+        PrepCmd::Slowmo { clip, factor, mode } => (clip, Filter::Slowmo { factor, mode }),
+        PrepCmd::Stabilize(clip) => (clip, Filter::Stabilize),
+        PrepCmd::Denoise { clip, strength } => (clip, Filter::Denoise { strength }),
+        PrepCmd::Deflicker(clip) => (clip, Filter::Deflicker),
+        PrepCmd::Scenes(clip) => (clip, Filter::Scenes),
+    };
+    let job = prep::Job { input: args.input, output: args.output, from: args.from, to: args.to, filter };
+    let cached = prep::run(&job)?;
+    out!("wrote {}{}", job.output.display(), if cached { " (from the cache)" } else { "" });
+    Ok(())
+}
+
 fn remote_access(command: &Cmd, cancel: &Cancel) -> Option<RemoteAccess> {
     let access = match command {
         Cmd::Render(args) => args.remote.access(),
@@ -3168,6 +3243,13 @@ fn parse_timeout(text: &str) -> Result<Duration, String> {
 }
 
 fn parse_interval(text: &str) -> Result<f64, String> {
+    parse_clip_time(text)
+        .ok()
+        .filter(|seconds| *seconds > 0.0)
+        .ok_or_else(|| format!("expected a positive time such as 1s, 500ms or 2.5s, got {text:?}"))
+}
+
+fn parse_clip_time(text: &str) -> Result<f64, String> {
     let (number, seconds_per_unit) = match text.strip_suffix("ms") {
         Some(number) => (number, 0.001),
         None => (text.strip_suffix('s').unwrap_or(text), 1.0),
@@ -3175,9 +3257,9 @@ fn parse_interval(text: &str) -> Result<f64, String> {
     number
         .parse::<f64>()
         .ok()
-        .filter(|value| value.is_finite() && *value > 0.0)
+        .filter(|value| value.is_finite() && *value >= 0.0)
         .map(|value| value * seconds_per_unit)
-        .ok_or_else(|| format!("expected a positive time such as 1s, 500ms or 2.5s, got {text:?}"))
+        .ok_or_else(|| format!("expected a time such as 0s, 500ms or 2.5s, got {text:?}"))
 }
 
 fn parse_bitrate(text: &str) -> Result<u64, Error> {
@@ -3531,6 +3613,16 @@ mod review_cli_tests {
         assert!(args.frame.uses_scenes());
         assert_eq!(args.crop, Some(Crop::new(10, 10, 100, 50)));
         assert!(args.ids && args.scale.is_none());
+    }
+
+    #[test]
+    fn still_takes_a_scope_but_not_together_with_ids() {
+        let Cmd::Still(args) = parse(&["still", "app.tsx", "-o", "a.png", "--scope", "vectorscope"]) else {
+            panic!("expected still");
+        };
+        assert_eq!(args.scope, Some(Scope::Vectorscope));
+        let both = ["supermotion", "still", "app.tsx", "-o", "a.png", "--scope", "parade", "--ids"];
+        assert!(Cli::try_parse_from(both).is_err());
     }
 
     #[test]
