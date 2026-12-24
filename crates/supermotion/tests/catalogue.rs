@@ -694,7 +694,7 @@ fn examples_are_valid_syntax_or_real_commands() {
     let mut problems = Vec::new();
     for entry in entries() {
         let example = &entry.example;
-        let valid = if entry.kind == "cli" {
+        let valid = if matches!(entry.kind.as_str(), "cli" | "template") {
             example.starts_with("supermotion ")
                 && command.clone().try_get_matches_from(example.split_whitespace()).is_ok()
         } else {
