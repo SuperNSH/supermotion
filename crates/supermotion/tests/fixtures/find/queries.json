@@ -1,0 +1,293 @@
+[
+ [
+  "make text fall apart",
+  [
+   "Scramble",
+   "MotionText",
+   "textPresets"
+  ]
+ ],
+ [
+  "confetti",
+  [
+   "Confetti"
+  ]
+ ],
+ [
+  "zoom into a map",
+  [
+   "MapZoom"
+  ]
+ ],
+ [
+  "before and after slider",
+  [
+   "Effects",
+   "Comparison",
+   "SplitScreen"
+  ]
+ ],
+ [
+  "typing effect",
+  [
+   "Typewriter",
+   "CodeTyping"
+  ]
+ ],
+ [
+  "numbers counting up",
+  [
+   "Counter",
+   "CountFlip",
+   "NumberWheel",
+   "StatCard",
+   "RollingText"
+  ]
+ ],
+ [
+  "bar chart race",
+  [
+   "RaceChart",
+   "template:bar-race"
+  ]
+ ],
+ [
+  "slow zoom on a photo",
+  [
+   "KenBurns"
+  ]
+ ],
+ [
+  "green screen removal",
+  [
+   "Fx.chromaKey"
+  ]
+ ],
+ [
+  "old TV look",
+  [
+   "Fx.crt",
+   "Fx.scanlines",
+   "Fx.filmGrain",
+   "Fx.vhs"
+  ]
+ ],
+ [
+  "subtitles from an srt file",
+  [
+   "parseSrt",
+   "Captions",
+   "template:captions"
+  ]
+ ],
+ [
+  "highlight words as they are spoken",
+  [
+   "Captions",
+   "CueText",
+   "narrationWords"
+  ]
+ ],
+ [
+  "audio visualizer bars",
+  [
+   "Spectrum",
+   "useAudioData",
+   "Waveform",
+   "smoothedBands"
+  ]
+ ],
+ [
+  "draw a line along a path",
+  [
+   "evolvePath",
+   "Path",
+   "Line"
+  ]
+ ],
+ [
+  "morph one shape into another",
+  [
+   "Morph",
+   "interpolatePaths",
+   "morphPath",
+   "GooeyMorph"
+  ]
+ ],
+ [
+  "move an object along a curve",
+  [
+   "MotionPath"
+  ]
+ ],
+ [
+  "show my app inside a phone",
+  [
+   "PhoneFrame",
+   "DeviceShowcase"
+  ]
+ ],
+ [
+  "fake mouse pointer clicking a button",
+  [
+   "Cursor"
+  ]
+ ],
+ [
+  "magnifying glass over part of the screen",
+  [
+   "Loupe"
+  ]
+ ],
+ [
+  "frosted glass panel",
+  [
+   "Glass",
+   "GlassPill"
+  ]
+ ],
+ [
+  "spinning 3d logo",
+  [
+   "Extrude3D",
+   "LogoReveal",
+   "turntable",
+   "Text3D",
+   "Mesh"
+  ]
+ ],
+ [
+  "camera shake",
+  [
+   "shake",
+   "Camera",
+   "CameraLayer"
+  ]
+ ],
+ [
+  "falling snow",
+  [
+   "Snow"
+  ]
+ ],
+ [
+  "fireworks celebration",
+  [
+   "Fireworks",
+   "Confetti"
+  ]
+ ],
+ [
+  "flight route between two cities",
+  [
+   "MapRoute",
+   "greatCircle",
+   "Globe"
+  ]
+ ],
+ [
+  "org chart of a team",
+  [
+   "OrgChart"
+  ]
+ ],
+ [
+  "project schedule timeline",
+  [
+   "Gantt",
+   "Milestones"
+  ]
+ ],
+ [
+  "animated math equation",
+  [
+   "TexWrite",
+   "Tex",
+   "TexMorph"
+  ]
+ ],
+ [
+  "glitchy cut between scenes",
+  [
+   "transition:glitch"
+  ]
+ ],
+ [
+  "page flip between slides",
+  [
+   "transition:flip",
+   "transition:cube"
+  ]
+ ],
+ [
+  "news ticker scrolling along the bottom",
+  [
+   "Ticker",
+   "Marquee",
+   "template:news"
+  ]
+ ],
+ [
+  "name tag at the bottom of the screen",
+  [
+   "LowerThird"
+  ]
+ ],
+ [
+  "QR code",
+  [
+   "QrCode"
+  ]
+ ],
+ [
+  "lower the music while someone is talking",
+  [
+   "duck",
+   "Narration",
+   "Audio"
+  ]
+ ],
+ [
+  "depth of field blur background in 3d",
+  [
+   "Scene3D.dof",
+   "recipe:blurry-background"
+  ]
+ ],
+ [
+  "soft shadows in 3d scene",
+  [
+   "Scene3D.shadows",
+   "ContactShadows3D"
+  ]
+ ],
+ [
+  "make a gif of my video",
+  [
+   "cli:render"
+  ]
+ ],
+ [
+  "find problems like text overflowing the screen",
+  [
+   "cli:check",
+   "SafeArea",
+   "FitText"
+  ]
+ ],
+ [
+  "what fonts can I use",
+  [
+   "cli:fonts list",
+   "cli:fonts",
+   "loadFont"
+  ]
+ ],
+ [
+  "text to speech voiceover",
+  [
+   "cli:voice",
+   "Narration"
+  ]
+ ]
+]

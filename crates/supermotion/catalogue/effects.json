@@ -1,0 +1,1073 @@
+[
+  {
+    "name": "Animate",
+    "kind": "component",
+    "one_line": "Wraps children with an enter and exit motion preset (fade, slide, zoom, flip, roll and more), timed inside the parent Sequence.",
+    "plain": ["make something fly in", "pop in and out", "fade away at the end", "make a title appear nicely", "slide up into view"],
+    "technical": ["entrance animation", "exit animation", "motion preset"],
+    "related": ["animatePresets", "Stagger", "Idle", "AnimatedText"],
+    "example": "<Animate in=\"fade-up\" out=\"fade\" distance={60}><Text>Hello</Text></Animate>"
+  },
+  {
+    "name": "AnimatedGradient",
+    "kind": "component",
+    "one_line": "Full-area animated gradient shader that flows through a color palette at a set speed and angle.",
+    "plain": ["slowly changing background colours", "colours flowing across the screen", "moving rainbow background", "background that shifts colour"],
+    "technical": ["gradient shader", "linear gradient"],
+    "related": ["MeshGradient", "Aurora", "Plasma"],
+    "example": "<AnimatedGradient colors={[\"#f97316\",\"#6366f1\"]} speed={0.5} angle={90} />"
+  },
+  {
+    "name": "AnimatedImage",
+    "kind": "component",
+    "one_line": "Plays a GIF, WebP or APNG animated image as a muted, looping video layer; throws for any other file type.",
+    "plain": ["play a gif", "put a moving sticker on screen", "looping meme picture", "add an animated emoji file"],
+    "technical": ["animated gif", "animated webp", "apng"],
+    "related": ["Video", "useMediaInfo"],
+    "example": "<AnimatedImage src=\"assets/sticker.gif\" style={{ width: 400 }} />"
+  },
+  {
+    "name": "Aurora",
+    "kind": "component",
+    "one_line": "Full-area northern-lights shader with a background color, intensity and palette.",
+    "plain": ["northern lights background", "glowing green sky", "curtains of coloured light", "arctic night sky glow"],
+    "technical": ["aurora borealis shader"],
+    "related": ["AnimatedGradient", "LightRays", "Starfield"],
+    "example": "<Aurora intensity={1.5} background=\"#02060c\" />"
+  },
+  {
+    "name": "BlurRevealText",
+    "kind": "component",
+    "one_line": "Text that resolves from blur as progress goes 0 to 1, word by word or char by char, with drift and spread.",
+    "plain": ["words come into focus", "text fades in from fuzzy", "words appear one at a time", "blurry title becomes sharp"],
+    "technical": ["blur-in text", "kinetic typography"],
+    "related": ["Reveal", "GlassPill", "GooeyMorph"],
+    "example": "<BlurRevealText text=\"Hello world\" progress={p} mode=\"word\" maxBlur={12} />"
+  },
+  {
+    "name": "Bubbles",
+    "kind": "component",
+    "one_line": "Particle layer of rising, drifting bubbles with count, seed, colors and speed.",
+    "plain": ["floating bubbles", "soap bubbles drifting up", "underwater fizz over the video", "champagne bubbles rising"],
+    "technical": ["particle system"],
+    "related": ["Embers", "Snow", "Confetti"],
+    "example": "<Bubbles count={40} colors={[\"#9bd3ff\",\"#ffffff\"]} />"
+  },
+  {
+    "name": "Camera",
+    "kind": "component",
+    "one_line": "Applies a 2D camera (x, y, zoom, rotation) to the CameraLayer elements inside it. Each prop is a number or a function returning one.",
+    "plain": ["zoom into part of the screen", "move the whole view sideways", "tilt the whole scene", "pretend a camera is filming"],
+    "technical": ["2d virtual camera", "pan and zoom"],
+    "related": ["CameraLayer", "cameraPath", "KenBurns"],
+    "example": "<Camera zoom={() => 1 + frame() * 0.002}><CameraLayer>{scene}</CameraLayer></Camera>"
+  },
+  {
+    "name": "CameraLayer",
+    "kind": "component",
+    "one_line": "Layer inside a Camera that moves at a depth. Depth 1 follows the camera; larger depth moves less, which gives parallax.",
+    "plain": ["background moves slower than foreground", "fake depth when panning", "far things drift less", "layered scenery when scrolling"],
+    "technical": ["parallax layer", "depth layer"],
+    "related": ["Camera", "Parallax"],
+    "example": "<Camera x={() => frame() * 4}><CameraLayer depth={3}>{background}</CameraLayer></Camera>"
+  },
+  {
+    "name": "ClipTo",
+    "kind": "component",
+    "one_line": "Clips its children to a circle, a rounded box or an SVG path, with an optional feathered edge; give exactly one shape.",
+    "plain": ["crop to a circle", "round the corners of a video", "cut a picture into a shape", "soft edged round crop"],
+    "technical": ["clipping mask", "svg path clip", "feathering"],
+    "related": ["Layer", "Reveal", "Glass"],
+    "example": "<ClipTo circle={0.8} feather={0.05}><Video src=\"clip.mp4\" /></ClipTo>"
+  },
+  {
+    "name": "Confetti",
+    "kind": "component",
+    "one_line": "Particle layer of falling colored confetti pieces with count, seed, colors, speed and gravity.",
+    "plain": ["celebration paper falling", "party popper effect", "coloured bits raining down", "congratulations moment"],
+    "technical": ["particle system", "confetti burst"],
+    "related": ["Fireworks", "Sparks", "Rain"],
+    "example": "<Confetti count={300} colors={[\"#f43f5e\",\"#facc15\",\"#22d3ee\"]} gravity={1} />"
+  },
+  {
+    "name": "DotGrid",
+    "kind": "component",
+    "one_line": "Full-area animated grid of dots with spacing and background color.",
+    "plain": ["dotted background", "graph paper dots", "background of little dots", "tech style dot pattern"],
+    "technical": ["dot matrix pattern"],
+    "related": ["NoiseFill", "Waves", "Voronoi"],
+    "example": "<DotGrid spacing={28} background=\"#0b0b10\" />"
+  },
+  {
+    "name": "Effects",
+    "kind": "component",
+    "one_line": "Applies a chain of Fx effects to its children, optionally split at a position (number or function) so only one side is processed.",
+    "plain": ["put a filter on a video", "stack several filters together", "before and after split screen", "change how the footage looks"],
+    "technical": ["effect chain", "post processing", "split view comparison"],
+    "related": ["Fx", "Loupe", "Layer"],
+    "example": "<Effects chain={[Fx.vignette(), Fx.grain()]} split={0.5} splitSide=\"left\"><Video src=\"clip.mp4\" /></Effects>"
+  },
+  {
+    "name": "Embers",
+    "kind": "component",
+    "one_line": "Particle layer of glowing embers rising from the bottom with count, seed, colors and speed.",
+    "plain": ["sparks rising from a fire", "campfire glow floating up", "little orange specks floating", "burning ash in the air"],
+    "technical": ["ember particles"],
+    "related": ["Sparks", "Bubbles", "Fireworks"],
+    "example": "<Embers count={120} colors={[\"#ffb020\",\"#ff5a1f\"]} />"
+  },
+  {
+    "name": "Fireworks",
+    "kind": "component",
+    "one_line": "Particle layer of firework bursts launched on a period, with gravity, count, seed and colors.",
+    "plain": ["fireworks show", "rockets exploding in the sky", "new year celebration", "colourful bursts in the night"],
+    "technical": ["pyrotechnic particles"],
+    "related": ["Confetti", "Sparks", "Embers"],
+    "example": "<Fireworks period={1.5} gravity={0.6} colors={[\"#fde047\",\"#f472b6\"]} />"
+  },
+  {
+    "name": "Fx",
+    "kind": "function",
+    "one_line": "Object of visual effect builders (Fx.blur, Fx.bloom and so on) that each return an Effect for the Effects chain.",
+    "plain": ["list of video filters", "what filters can i use", "instagram style filters", "make footage look different"],
+    "technical": ["effect builders", "shader effects"],
+    "related": ["Effects", "Fx.blur", "Fx.tint"],
+    "example": "import { Fx } from \"supermotion\"; <Effects chain={[Fx.blur(4), Fx.bloom({ intensity: 0.5 })]}>{children}</Effects>"
+  },
+  {
+    "name": "Fx.anamorphicFlare",
+    "kind": "effect",
+    "one_line": "Horizontal lens streak flare from bright areas, with threshold, intensity, length and colour.",
+    "plain": ["horizontal light streak", "blue movie lens streak", "bright lights smear sideways", "sci-fi flare across the screen"],
+    "technical": ["anamorphic flare", "lens flare"],
+    "related": ["Fx.bloom", "Fx.lightLeak"],
+    "example": "<Effects chain={[Fx.anamorphicFlare({ intensity: 0.8 })]}>{children}</Effects>"
+  },
+  {
+    "name": "Fx.bloom",
+    "kind": "effect",
+    "one_line": "Glow around bright areas that spills into transparent pixels; intensity, threshold and radius.",
+    "plain": ["make bright things glow", "soft halo around lights", "dreamy glow over footage", "neon sign glow"],
+    "technical": ["bloom", "glow threshold"],
+    "related": ["Fx.anamorphicFlare", "Fx.lensBlur", "Fx.lightLeak"],
+    "example": "<Effects chain={[Fx.bloom({ intensity: 0.6, threshold: 0.7 })]}>{children}</Effects>"
+  },
+  {
+    "name": "Fx.blur",
+    "kind": "effect",
+    "one_line": "Gaussian blur of the layer, two passes, radius in px (0 to 500).",
+    "plain": ["make it blurry", "hide details behind fuzziness", "soften the whole picture", "blur the background clip"],
+    "technical": ["gaussian blur"],
+    "related": ["Fx.lensBlur", "Fx.zoomBlur", "Fx.tiltShift"],
+    "example": "<Effects chain={[Fx.blur(8)]}>{children}</Effects>"
+  },
+  {
+    "name": "Fx.brightness",
+    "kind": "effect",
+    "one_line": "CSS-style brightness multiplier on the layer (0 to 10, 1 is unchanged).",
+    "plain": ["make the picture brighter", "footage is too dark", "dim the video", "lighten everything"],
+    "technical": ["brightness filter", "luminance gain"],
+    "related": ["Fx.contrast", "Fx.levels", "Fx.temperature"],
+    "example": "<Effects chain={[Fx.brightness(1.3)]}>{children}</Effects>"
+  },
+  {
+    "name": "Fx.chromaKey",
+    "kind": "effect",
+    "one_line": "Removes pixels close to a key colour (green screen), making them transparent, with tolerance and softness.",
+    "plain": ["remove green screen", "cut out the green background", "make one colour see through", "replace what is behind me"],
+    "technical": ["chroma key", "keying"],
+    "related": ["Fx.lut", "Fx.levels"],
+    "example": "<Effects chain={[Fx.chromaKey({ color: \"#00ff00\", tolerance: 0.2 })]}>{children}</Effects>"
+  },
+  {
+    "name": "Fx.chromaticAberration",
+    "kind": "effect",
+    "one_line": "Splits red, green and blue apart from the centre to make colour fringes; amount in pixels.",
+    "plain": ["red and blue edges", "cheap lens colour fringes", "colours split apart at edges", "3d glasses look"],
+    "technical": ["chromatic aberration", "rgb split"],
+    "related": ["Fx.glitch", "Fx.vhs", "Fx.anamorphicFlare"],
+    "example": "<Effects chain={[Fx.chromaticAberration(4)]}>{children}</Effects>"
+  },
+  {
+    "name": "Fx.contrast",
+    "kind": "effect",
+    "one_line": "Contrast multiplier around mid grey (0 to 10, 1 is unchanged).",
+    "plain": ["washed out footage fix", "make darks and lights stronger", "punchier picture", "flat looking video"],
+    "technical": ["contrast adjustment"],
+    "related": ["Fx.brightness", "Fx.levels", "Fx.vibrance"],
+    "example": "<Effects chain={[Fx.contrast(1.4)]}>{children}</Effects>"
+  },
+  {
+    "name": "Fx.crt",
+    "kind": "effect",
+    "one_line": "Old CRT monitor: barrel curvature, scanlines and vignette together.",
+    "plain": ["old tube tv look", "curved retro screen", "80s computer monitor", "arcade cabinet screen"],
+    "technical": ["crt emulation", "barrel curvature"],
+    "related": ["Fx.scanlines", "Fx.vignette", "Fx.vhs"],
+    "example": "<Effects chain={[Fx.crt({ curvature: 0.15, scanlines: 0.25 })]}>{children}</Effects>"
+  },
+  {
+    "name": "Fx.dither",
+    "kind": "effect",
+    "one_line": "Quantises to levels with a dither pattern, giving a retro stepped texture.",
+    "plain": ["old game console graphics", "1 bit black and white dots", "grainy stepped retro shading", "early computer picture look"],
+    "technical": ["ordered dithering", "bayer matrix"],
+    "related": ["Fx.posterize", "Fx.pixelate", "Fx.halftone"],
+    "example": "<Effects chain={[Fx.dither({ levels: 4 })]}>{children}</Effects>"
+  },
+  {
+    "name": "Fx.duotone",
+    "kind": "effect",
+    "one_line": "Maps the image to two colours, dark and light, from luminance; amount sets the mix.",
+    "plain": ["two colour poster look", "recolour photo with two shades", "spotify style cover colours", "dark blue and yellow photo"],
+    "technical": ["duotone", "gradient map"],
+    "related": ["Fx.tint", "Fx.grayscale", "Fx.posterize"],
+    "example": "<Effects chain={[Fx.duotone({ dark: \"#1b0b3b\", light: \"#ffd27a\" })]}>{children}</Effects>"
+  },
+  {
+    "name": "Fx.edge",
+    "kind": "effect",
+    "one_line": "Edge detection: paints the edges in the picture white over the original; amount sets the strength.",
+    "plain": ["show only the outlines", "make photo look like sketch", "highlight the borders of things", "glowing lines around objects"],
+    "technical": ["edge detection", "sobel filter"],
+    "related": ["Fx.emboss", "Fx.sharpen"],
+    "example": "<Effects chain={[Fx.edge({ amount: 0.8 })]}>{children}</Effects>"
+  },
+  {
+    "name": "Fx.emboss",
+    "kind": "effect",
+    "one_line": "Turns the picture into grey relief, lit from an angle, with a set strength.",
+    "plain": ["raised relief look", "looks carved into stone", "stamped into paper", "grey 3d engraving"],
+    "technical": ["emboss filter", "relief shading"],
+    "related": ["Fx.edge", "Fx.sharpen"],
+    "example": "<Effects chain={[Fx.emboss({ strength: 1, angle: 135 })]}>{children}</Effects>"
+  },
+  {
+    "name": "Fx.filmGrain",
+    "kind": "effect",
+    "one_line": "Film grain weighted to midtones, amount 0.08 and size 1.5 by default.",
+    "plain": ["old movie speckle", "make footage look like film", "subtle cinema noise", "analog camera texture"],
+    "technical": ["film grain"],
+    "related": ["Fx.grain", "Fx.vignette", "Fx.lightLeak"],
+    "example": "<Effects chain={[Fx.filmGrain({ amount: 0.06 })]}>{children}</Effects>"
+  },
+  {
+    "name": "Fx.fisheye",
+    "kind": "effect",
+    "one_line": "Bulges the image like a fisheye lens; strength 0.35 by default.",
+    "plain": ["bulging lens", "gopro style round distortion", "peephole view", "puff out the middle"],
+    "technical": ["fisheye distortion", "barrel distortion"],
+    "related": ["Fx.swirl", "Fx.crt", "Fx.mirror"],
+    "example": "<Effects chain={[Fx.fisheye(0.5)]}>{children}</Effects>"
+  },
+  {
+    "name": "Fx.glitch",
+    "kind": "effect",
+    "one_line": "Digital glitch: horizontal bands shifted, with RGB split, amount, shift and band count.",
+    "plain": ["broken digital screen", "video looks corrupted", "hacked screen jitter", "picture tearing into strips"],
+    "technical": ["glitch effect", "datamosh look"],
+    "related": ["transition:glitch", "Fx.vhs", "Fx.chromaticAberration"],
+    "example": "<Effects chain={[Fx.glitch({ amount: 0.2, bands: 30 })]}>{children}</Effects>"
+  },
+  {
+    "name": "Fx.grain",
+    "kind": "effect",
+    "one_line": "Adds fine noise over the picture with amount and grain size.",
+    "plain": ["add noise to picture", "grainy gritty texture", "static speckles over video", "sandy rough look"],
+    "technical": ["noise overlay", "grain filter"],
+    "related": ["Fx.filmGrain", "Fx.scanlines", "Fx.vignette"],
+    "example": "<Effects chain={[Fx.grain({ amount: 0.08 })]}>{children}</Effects>"
+  },
+  {
+    "name": "Fx.grayscale",
+    "kind": "effect",
+    "one_line": "Converts to black and white; amount from 0 (colour) to 1 (full grey).",
+    "plain": ["black and white", "make it monochrome", "take the colour out", "turn footage grey"],
+    "technical": ["grayscale", "desaturation"],
+    "related": ["Fx.sepia", "Fx.saturate", "Fx.duotone"],
+    "example": "<Effects chain={[Fx.grayscale(1)]}>{children}</Effects>"
+  },
+  {
+    "name": "Fx.halftone",
+    "kind": "effect",
+    "one_line": "Redraws the image as a screen of dots, squares or lines, with spacing, angle, paper and ink colours.",
+    "plain": ["newspaper dot printing", "comic book dots", "pop art dot pattern", "printed magazine look"],
+    "technical": ["halftone screen", "ben day dots"],
+    "related": ["Fx.posterize", "Fx.dither", "Fx.pixelate"],
+    "example": "<Effects chain={[Fx.halftone({ spacing: 10, shape: \"circle\", angle: 15 })]}>{children}</Effects>"
+  },
+  {
+    "name": "Fx.hue",
+    "kind": "effect",
+    "one_line": "Rotates every colour around the hue wheel by a number of degrees.",
+    "plain": ["change all the colours", "turn red things green", "cycle through rainbow tints", "recolour the whole clip"],
+    "technical": ["hue rotation"],
+    "related": ["Fx.saturate", "Fx.duotone", "Fx.tint"],
+    "example": "<Effects chain={[Fx.hue(120)]}>{children}</Effects>"
+  },
+  {
+    "name": "Fx.invert",
+    "kind": "effect",
+    "one_line": "Inverts colours into a negative; amount from 0 to 1.",
+    "plain": ["photo negative", "flip colours to opposite", "white becomes black", "x-ray style picture"],
+    "technical": ["color inversion"],
+    "related": ["Fx.hue", "Fx.grayscale"],
+    "example": "<Effects chain={[Fx.invert()]}>{children}</Effects>"
+  },
+  {
+    "name": "Fx.kaleidoscope",
+    "kind": "effect",
+    "one_line": "Radial mirror into segments around the centre, with rotation.",
+    "plain": ["mandala pattern from video", "repeating mirrored slices", "trippy symmetrical picture", "looking through a toy tube"],
+    "technical": ["kaleidoscope", "radial symmetry"],
+    "related": ["Fx.mirror", "Fx.swirl"],
+    "example": "<Effects chain={[Fx.kaleidoscope({ segments: 8, rotation: 30 })]}>{children}</Effects>"
+  },
+  {
+    "name": "Fx.lensBlur",
+    "kind": "effect",
+    "one_line": "Bokeh-style disc blur where bright highlights bloom into shapes; radius and threshold.",
+    "plain": ["soft round light blobs", "out of focus city lights", "camera style background blur", "dreamy circles from highlights"],
+    "technical": ["bokeh", "lens blur"],
+    "related": ["Fx.blur", "Fx.tiltShift", "Fx.bloom"],
+    "example": "<Effects chain={[Fx.lensBlur({ radius: 10, threshold: 0.8 })]}>{children}</Effects>"
+  },
+  {
+    "name": "Fx.levels",
+    "kind": "effect",
+    "one_line": "Sets black point, white point, gamma and output range, like Photoshop levels.",
+    "plain": ["make blacks darker", "fix a hazy picture", "adjust shadows and highlights", "photoshop style tone fix"],
+    "technical": ["levels", "gamma correction", "black point"],
+    "related": ["Fx.brightness", "Fx.contrast", "Fx.lut"],
+    "example": "<Effects chain={[Fx.levels({ black: 0.05, white: 0.95, gamma: 1.1 })]}>{children}</Effects>"
+  },
+  {
+    "name": "Fx.lightLeak",
+    "kind": "effect",
+    "one_line": "Animated coloured light leak drifting over the frame, like film light bleeding in.",
+    "plain": ["warm light spilling in", "sun glare on old film", "orange glow drifting over video", "vintage camera leak"],
+    "technical": ["light leak"],
+    "related": ["Fx.anamorphicFlare", "Fx.tint", "Fx.bloom"],
+    "example": "<Effects chain={[Fx.lightLeak({ color: \"#ff9a3c\", intensity: 0.6 })]}>{children}</Effects>"
+  },
+  {
+    "name": "Fx.lut",
+    "kind": "effect",
+    "one_line": "Applies a .cube colour lookup table (1D or 3D) with intensity 0 to 1.",
+    "plain": ["movie colour look from file", "apply my cube file", "hollywood colour preset", "match the client colour look"],
+    "technical": ["lut", "color grading"],
+    "related": ["Fx.levels", "Fx.vibrance", "Fx.duotone"],
+    "example": "<Effects chain={[Fx.lut({ cube: cubeText, intensity: 0.8 })]}>{children}</Effects>"
+  },
+  {
+    "name": "Fx.mirror",
+    "kind": "effect",
+    "one_line": "Mirrors the image across the x axis, y axis or both.",
+    "plain": ["mirror the picture", "reflect one half onto other", "make it symmetrical", "double face effect"],
+    "technical": ["mirror distortion"],
+    "related": ["Fx.kaleidoscope", "Fx.fisheye", "Fx.swirl"],
+    "example": "<Effects chain={[Fx.mirror(\"both\")]}>{children}</Effects>"
+  },
+  {
+    "name": "Fx.pixelate",
+    "kind": "effect",
+    "one_line": "Mosaic: the image is sampled into square blocks of a given size in pixels.",
+    "plain": ["censor with big squares", "blocky mosaic picture", "hide a face with blocks", "chunky 8 bit look"],
+    "technical": ["mosaic", "pixelation"],
+    "related": ["Fx.dither", "Fx.halftone", "transition:pixelate"],
+    "example": "<Effects chain={[Fx.pixelate(24)]}>{children}</Effects>"
+  },
+  {
+    "name": "Fx.posterize",
+    "kind": "effect",
+    "one_line": "Reduces colours to a few flat levels per channel, for a poster look.",
+    "plain": ["fewer flat colours", "cartoon colour bands", "screen print poster look", "simplify the shades"],
+    "technical": ["posterization", "color quantization"],
+    "related": ["Fx.dither", "Fx.duotone", "Fx.halftone"],
+    "example": "<Effects chain={[Fx.posterize(4)]}>{children}</Effects>"
+  },
+  {
+    "name": "Fx.ripple",
+    "kind": "effect",
+    "one_line": "Concentric water ripples expanding from a point, distorting the image.",
+    "plain": ["water drop rings", "pond surface distortion", "circles spreading from a spot", "shockwave across the picture"],
+    "technical": ["ripple distortion"],
+    "related": ["Fx.wave", "Fx.swirl", "Waves"],
+    "example": "<Effects chain={[Fx.ripple({ x: 0.5, y: 0.5, amplitude: 14 })]}>{children}</Effects>"
+  },
+  {
+    "name": "Fx.saturate",
+    "kind": "effect",
+    "one_line": "Colour saturation multiplier (0 to 10); above 1 makes colours stronger, 0 is grey.",
+    "plain": ["make colours more vivid", "colours look dull", "tone down the colour", "richer brighter colours"],
+    "technical": ["saturation"],
+    "related": ["Fx.vibrance", "Fx.grayscale", "Fx.hue"],
+    "example": "<Effects chain={[Fx.saturate(1.6)]}>{children}</Effects>"
+  },
+  {
+    "name": "Fx.scanlines",
+    "kind": "effect",
+    "one_line": "Horizontal scanline stripes at a set period and opacity, as on an old monitor.",
+    "plain": ["thin lines across screen", "retro monitor stripes", "old television lines", "security camera stripe look"],
+    "technical": ["scanlines"],
+    "related": ["Fx.crt", "Fx.vhs", "Fx.grain"],
+    "example": "<Effects chain={[Fx.scanlines({ opacity: 0.2, period: 3 })]}>{children}</Effects>"
+  },
+  {
+    "name": "Fx.sepia",
+    "kind": "effect",
+    "one_line": "Old-photo brown tint; amount from 0 to 1.",
+    "plain": ["old brown photograph", "antique picture tone", "vintage memory look", "wild west photo colour"],
+    "technical": ["sepia tone"],
+    "related": ["Fx.grayscale", "Fx.duotone", "Fx.filmGrain"],
+    "example": "<Effects chain={[Fx.sepia(0.8)]}>{children}</Effects>"
+  },
+  {
+    "name": "Fx.sharpen",
+    "kind": "effect",
+    "one_line": "Unsharp-style sharpening; amount 0.6 by default.",
+    "plain": ["make it crisper", "footage looks soft", "bring out fine detail", "fix slightly blurry video"],
+    "technical": ["unsharp mask", "sharpening"],
+    "related": ["Fx.edge", "Fx.emboss", "Fx.lensBlur"],
+    "example": "<Effects chain={[Fx.sharpen(0.8)]}>{children}</Effects>"
+  },
+  {
+    "name": "Fx.swirl",
+    "kind": "effect",
+    "one_line": "Twists the image around a centre point by an angle within a radius.",
+    "plain": ["twist the picture", "whirlpool distortion", "spiral warp in the middle", "drain swirl look"],
+    "technical": ["twirl distortion"],
+    "related": ["Fx.ripple", "Fx.fisheye", "Fx.kaleidoscope"],
+    "example": "<Effects chain={[Fx.swirl({ angle: 120, radius: 500 })]}>{children}</Effects>"
+  },
+  {
+    "name": "Fx.temperature",
+    "kind": "effect",
+    "one_line": "Shifts white balance warm or cool; amount 0.3 by default.",
+    "plain": ["make it warmer", "make it look cold", "orange or blue tint overall", "golden hour feel"],
+    "technical": ["color temperature", "white balance"],
+    "related": ["Fx.tint", "Fx.tiltShift", "Fx.brightness"],
+    "example": "<Effects chain={[Fx.temperature(0.4)]}>{children}</Effects>"
+  },
+  {
+    "name": "Fx.tiltShift",
+    "kind": "effect",
+    "one_line": "Miniature-model look: a sharp band across the frame with blur above and below it.",
+    "plain": ["make city look like toys", "fake miniature model", "blur top and bottom only", "sharp strip in the middle"],
+    "technical": ["tilt shift", "selective focus"],
+    "related": ["Fx.blur", "Fx.lensBlur"],
+    "example": "<Effects chain={[Fx.tiltShift({ focus: 0.5, range: 0.15, blur: 8 })]}>{children}</Effects>"
+  },
+  {
+    "name": "Fx.tint",
+    "kind": "effect",
+    "one_line": "Blends the layer toward a colour by amount, a fused colour pass.",
+    "plain": ["colour wash over footage", "tint everything orange", "make video all one colour", "brand colour over photo"],
+    "technical": ["color tint", "monochrome toning"],
+    "related": ["Fx.duotone", "Fx.temperature", "Fx.lightLeak"],
+    "example": "<Effects chain={[Fx.tint({ color: \"#ff8a3d\", amount: 0.5 })]}>{children}</Effects>"
+  },
+  {
+    "name": "Fx.vhs",
+    "kind": "effect",
+    "one_line": "VHS tape look: tracking bursts, horizontal jitter and colour bleed.",
+    "plain": ["old videotape look", "home video from the 90s", "tape tracking jitter", "rewinding cassette distortion"],
+    "technical": ["vhs", "analog video artifacts"],
+    "related": ["Fx.crt", "Fx.glitch", "Fx.scanlines"],
+    "example": "<Effects chain={[Fx.vhs({ burst: 0.1, jitter: 8 })]}>{children}</Effects>"
+  },
+  {
+    "name": "Fx.vibrance",
+    "kind": "effect",
+    "one_line": "Boosts muted colours more than already vivid ones, so skin tones stay natural.",
+    "plain": ["boost dull colours only", "more colour without orange skin", "gentle colour lift", "liven up faded footage"],
+    "technical": ["vibrance"],
+    "related": ["Fx.saturate", "Fx.levels"],
+    "example": "<Effects chain={[Fx.vibrance({ amount: 0.4 })]}>{children}</Effects>"
+  },
+  {
+    "name": "Fx.vignette",
+    "kind": "effect",
+    "one_line": "Darkens the corners to draw the eye to the centre; strength, radius and softness.",
+    "plain": ["darken the corners", "dark edges around frame", "draw eyes to the middle", "spotlight feel on photo"],
+    "technical": ["vignette"],
+    "related": ["Fx.grain", "Fx.crt", "Fx.filmGrain"],
+    "example": "<Effects chain={[Fx.vignette({ strength: 0.7 })]}>{children}</Effects>"
+  },
+  {
+    "name": "Fx.wave",
+    "kind": "effect",
+    "one_line": "Sinusoidal wobble of the image: amplitude, wavelength and speed in pixels and frames.",
+    "plain": ["wavy wobbling picture", "heat haze shimmer", "underwater sway", "flag like ripple sideways"],
+    "technical": ["sine wave distortion"],
+    "related": ["Fx.ripple", "Fx.swirl", "Waves"],
+    "example": "<Effects chain={[Fx.wave({ amplitude: 12, speed: 0.5 })]}>{children}</Effects>"
+  },
+  {
+    "name": "Fx.zoomBlur",
+    "kind": "effect",
+    "one_line": "Radial blur streaking outward from a point, with strength and centre.",
+    "plain": ["speed rush toward centre", "streaks bursting outward", "warp speed feeling", "sudden punch in smear"],
+    "technical": ["radial blur", "zoom blur"],
+    "related": ["Fx.blur", "Fx.swirl"],
+    "example": "<Effects chain={[Fx.zoomBlur({ strength: 0.3, x: 0.5, y: 0.5 })]}>{children}</Effects>"
+  },
+  {
+    "name": "Glass",
+    "kind": "component",
+    "one_line": "Frosted glass panel that blurs and saturates what sits behind it, with tint, edge and a thin top specular rim.",
+    "plain": ["see through blurred panel", "iphone style frosted card", "blurry window behind text", "translucent box over photo"],
+    "technical": ["glassmorphism", "backdrop blur"],
+    "related": ["GlassPill", "Layer", "BlurRevealText"],
+    "example": "<Glass blur={20} radius={24} tint=\"rgba(255,255,255,0.1)\"><Text>Hi</Text></Glass>"
+  },
+  {
+    "name": "GlassPill",
+    "kind": "component",
+    "one_line": "Frosted glass pill container with theme, tint, rim colors, blur, shadow and sized children.",
+    "plain": ["rounded see through button", "capsule shaped badge", "floating frosted label", "apple style glass bar"],
+    "technical": ["liquid glass", "pill component"],
+    "related": ["Glass", "GlossyJelly", "BlurRevealText"],
+    "example": "<GlassPill theme=\"dark\" radius={40} paddingX={24} height={64}><Text>Start</Text></GlassPill>"
+  },
+  {
+    "name": "GlossyJelly",
+    "kind": "component",
+    "one_line": "Glossy 3D jelly blob built from built-in shape kinds, with colors, color mode, gloss, rim, squash and spin.",
+    "plain": ["shiny squishy 3d icon", "candy like blob", "wobbly jelly heart", "puffy glossy logo shape"],
+    "technical": ["jelly shader", "sdf shading"],
+    "related": ["GooeyMorph", "jellyShapeKinds", "GlassPill"],
+    "example": "<GlossyJelly kind=\"heart\" colors={[\"#ff4d8d\",\"#ffb3c7\"]} colorMode=\"gradient\" spinY={20} />"
+  },
+  {
+    "name": "GooeyMorph",
+    "kind": "component",
+    "one_line": "Morphs one jelly shape into another across progress 0 to 1, in a gooey or marble style with per-side colors.",
+    "plain": ["blob turns into another shape", "shapes melt into each other", "liquid icon change", "circle becomes a heart"],
+    "technical": ["metaball morph", "shape morphing"],
+    "related": ["GlossyJelly", "jellyShapeKinds", "BlurRevealText"],
+    "example": "<GooeyMorph from=\"circle\" to=\"heart\" progress={p} morphStyle=\"gooey\" />"
+  },
+  {
+    "name": "Idle",
+    "kind": "component",
+    "one_line": "Continuous ambient loop on children: pulse, float, spin or shake, with period and amount.",
+    "plain": ["keep it gently floating", "slow breathing pulse", "spin forever", "little constant wiggle"],
+    "technical": ["idle loop animation"],
+    "related": ["Animate", "Stagger"],
+    "example": "<Idle kind=\"float\" period={90} amount={12} style={{ width: 200, height: 200 }}><Text>Hi</Text></Idle>"
+  },
+  {
+    "name": "KenBurns",
+    "kind": "component",
+    "one_line": "Slow zoom and pan across its children for the length of the sequence. from and to set the start and end camera states.",
+    "plain": ["slowly zoom into a photo", "make still picture move", "documentary style drift", "slow push in on image"],
+    "technical": ["ken burns effect", "pan and zoom"],
+    "related": ["Camera", "cameraPath"],
+    "example": "<KenBurns to={{ zoom: 1.2, x: -80 }} durationInFrames={150}>{photo}</KenBurns>"
+  },
+  {
+    "name": "Layer",
+    "kind": "component",
+    "one_line": "Wraps children with clip, matte, filters, outline, blend mode and opacity, applied together as one layer.",
+    "plain": ["blend this over that", "make a whole group see through", "cut an element with another", "put an outline around it"],
+    "technical": ["compositing", "blend mode", "track matte"],
+    "related": ["ClipTo", "Effects", "Glass"],
+    "example": "<Layer opacity={0.6} blend=\"multiply\" style={{ width: 300 }}>{child}</Layer>"
+  },
+  {
+    "name": "LightRays",
+    "kind": "component",
+    "one_line": "Full-area animated light rays radiating from an origin point, with ray count and background.",
+    "plain": ["sunbeams from the top", "light shining through clouds", "spotlight beams background", "heavenly glowing shafts"],
+    "technical": ["god rays", "volumetric light look"],
+    "related": ["Aurora", "Starfield", "AnimatedGradient"],
+    "example": "<LightRays rays={24} origin={[0.5, 0.2]} background=\"#05060a\" />"
+  },
+  {
+    "name": "Lottie",
+    "kind": "component",
+    "one_line": "Plays a Lottie animation (JSON or .lottie) from a src URL or a data object, locked to the video clock. Supports slots, text, colours and segments.",
+    "plain": ["play an after effects export", "add an animated icon file", "use a lottiefiles animation", "animated illustration from designer"],
+    "technical": ["lottie player", "bodymovin", "dotlottie"],
+    "related": ["getLottieInfo", "useLottieInfo"],
+    "example": "<Lottie src=\"loader.json\" loop style={{ width: 300, height: 300 }} />"
+  },
+  {
+    "name": "Loupe",
+    "kind": "component",
+    "one_line": "Magnifier lens that follows a focus point over content, with zoom, size, border, crosshair and label.",
+    "plain": ["magnifying glass over screenshot", "zoom in on small detail", "show this bit bigger", "circle that enlarges text"],
+    "technical": ["loupe zoom", "magnifier callout"],
+    "related": ["Effects", "Layer", "Video"],
+    "example": "<Loupe focusX={() => x()} focusY={() => y()} contentWidth={1920} contentHeight={1080} zoom={3}>{child}</Loupe>"
+  },
+  {
+    "name": "MeshGradient",
+    "kind": "component",
+    "one_line": "Full-area smooth animated mesh gradient with a color palette and speed.",
+    "plain": ["soft blurry colour blobs", "modern wallpaper background", "dreamy pastel backdrop", "colours blending like paint"],
+    "technical": ["multi-point gradient"],
+    "related": ["AnimatedGradient", "Aurora", "Plasma"],
+    "example": "<MeshGradient colors={[\"#f472b6\",\"#818cf8\"]} speed={0.6} />"
+  },
+  {
+    "name": "MotionBlurTrail",
+    "kind": "component",
+    "one_line": "Renders its children (a function) at several sub-frame times across a shutter window and stacks them, giving motion blur.",
+    "plain": ["blur a fast moving object", "smear when things move quickly", "movement looks too choppy", "make motion feel filmed"],
+    "technical": ["motion blur", "shutter angle"],
+    "related": ["Trail", "KenBurns"],
+    "example": "<MotionBlurTrail samples={12} shutterAngle={180}>{() => <Circle cx={960} cy={540} radius={20} fill=\"#ffffff\" />}</MotionBlurTrail>"
+  },
+  {
+    "name": "NoiseFill",
+    "kind": "component",
+    "one_line": "Full-area animated noise field shader with scale and seed.",
+    "plain": ["drifting smoke background", "cloudy marbled texture", "slowly churning fog pattern", "organic moving backdrop"],
+    "technical": ["fbm noise", "domain warping"],
+    "related": ["Plasma", "Voronoi", "Fx.grain"],
+    "example": "<NoiseFill scale={3} seed={7} colors={[\"#111\",\"#444\"]} />"
+  },
+  {
+    "name": "Plasma",
+    "kind": "component",
+    "one_line": "Full-area animated plasma shader with scale and palette.",
+    "plain": ["psychedelic colour waves", "trippy moving background", "retro demo colour swirls", "lava lamp colours"],
+    "technical": ["plasma shader"],
+    "related": ["AnimatedGradient", "NoiseFill", "Waves"],
+    "example": "<Plasma scale={2} colors={[\"#22d3ee\",\"#a78bfa\"]} />"
+  },
+  {
+    "name": "Rain",
+    "kind": "component",
+    "one_line": "Particle layer of falling rain streaks with count, color, speed and slant.",
+    "plain": ["falling rain", "rainy day overlay", "storm drops on screen", "wet weather mood"],
+    "technical": ["rain particles"],
+    "related": ["Snow", "Sparks", "Confetti"],
+    "example": "<Rain count={400} slant={0.2} color=\"#9fb8d6\" />"
+  },
+  {
+    "name": "Reveal",
+    "kind": "component",
+    "one_line": "Reveals its children with a directional wipe-style mask, starting at a frame with softness and easing.",
+    "plain": ["uncover picture from the side", "wipe something into view", "show it bit by bit", "circle opens to show content"],
+    "technical": ["mask reveal", "soft wipe"],
+    "related": ["ClipTo", "BlurRevealText", "transition:wipe"],
+    "example": "<Reveal kind=\"left\" start={10} durationInFrames={30} softness={0.2}>{child}</Reveal>"
+  },
+  {
+    "name": "RuntimeShader",
+    "kind": "component",
+    "one_line": "Runs your own SkSL fragment shader with uniforms and images, sized by width and height.",
+    "plain": ["write my own visual effect", "run custom graphics code", "make a filter from scratch", "port a shadertoy effect"],
+    "technical": ["sksl", "fragment shader"],
+    "related": ["Fx", "Effects"],
+    "example": "<RuntimeShader source={sksl} uniforms={{ t: frame }} width={1280} height={720} />"
+  },
+  {
+    "name": "Snow",
+    "kind": "component",
+    "one_line": "Particle layer of falling snowflakes with count, seed, color, speed and wind.",
+    "plain": ["falling snow", "snowy christmas overlay", "winter weather on video", "snowflakes drifting down"],
+    "technical": ["snow particles"],
+    "related": ["Rain", "Confetti", "Bubbles"],
+    "example": "<Snow count={200} wind={0.3} color=\"#ffffff\" />"
+  },
+  {
+    "name": "Sparks",
+    "kind": "component",
+    "one_line": "Particle layer of sparks shot from an origin point, pulled down by gravity.",
+    "plain": ["welding sparks", "metal grinding shower", "burst of hot dots", "sparkler shooting from a point"],
+    "technical": ["spark particles"],
+    "related": ["Fireworks", "Embers", "Confetti"],
+    "example": "<Sparks origin={[0.5, 0.5]} count={80} gravity={1} />"
+  },
+  {
+    "name": "Stagger",
+    "kind": "component",
+    "one_line": "Delays each Animate child by a fixed number of frames in mount order, so they enter one after another.",
+    "plain": ["items appear one after another", "list entries pop in turn", "cascade the cards", "delay each one a bit"],
+    "technical": ["staggered animation"],
+    "related": ["Animate", "stagger", "Idle"],
+    "example": "<Stagger each={6}><Animate in=\"fade-up\"><Text>One</Text></Animate><Animate in=\"fade-up\"><Text>Two</Text></Animate></Stagger>"
+  },
+  {
+    "name": "Starfield",
+    "kind": "component",
+    "one_line": "Full-area star field with density, seed and background color.",
+    "plain": ["starry night sky", "outer space background", "twinkling stars behind text", "fly through the galaxy"],
+    "technical": ["star field shader"],
+    "related": ["Aurora", "LightRays", "Voronoi"],
+    "example": "<Starfield density={0.6} background=\"#000008\" />"
+  },
+  {
+    "name": "Trail",
+    "kind": "component",
+    "one_line": "Draws the content with faded copies of earlier frames behind it, so a moving object leaves a ghost trail.",
+    "plain": ["ghost copies follow movement", "comet tail behind object", "echo of earlier positions", "leave a fading path"],
+    "technical": ["echo effect", "onion skinning"],
+    "related": ["MotionBlurTrail"],
+    "example": "<Trail layers={6} lag={2}>{() => <Circle cx={960} cy={540} radius={12} fill=\"#ff9900\" />}</Trail>"
+  },
+  {
+    "name": "Video",
+    "kind": "component",
+    "one_line": "Plays a video file frame-locked to the composition clock, with trim, speed, reverse, freeze, loop, resize and tone mapping.",
+    "plain": ["put a video clip in", "cut the start of clip", "play footage in slow motion", "play clip backwards"],
+    "technical": ["video playback", "trim", "playback rate"],
+    "related": ["AnimatedImage", "useMediaInfo", "Effects"],
+    "example": "<Video src=\"assets/clip.mp4\" trimStart={1} trimEnd={4} playbackRate={0.5} />"
+  },
+  {
+    "name": "Voronoi",
+    "kind": "component",
+    "one_line": "Full-area animated Voronoi cell pattern with scale and seed.",
+    "plain": ["cracked cell pattern", "stained glass background", "honeycomb like blobs", "organic tile backdrop"],
+    "technical": ["voronoi diagram", "cellular noise"],
+    "related": ["NoiseFill", "DotGrid", "Plasma"],
+    "example": "<Voronoi scale={4} seed={3} />"
+  },
+  {
+    "name": "Waves",
+    "kind": "component",
+    "one_line": "Full-area animated wave pattern with amplitude, frequency and background.",
+    "plain": ["ocean waves background", "layered sea at bottom", "gentle water stripes", "rolling hills of colour"],
+    "technical": ["sine wave shader"],
+    "related": ["Fx.wave", "Fx.ripple", "AnimatedGradient"],
+    "example": "<Waves amplitude={30} frequency={2} background=\"#03213f\" />"
+  },
+  {
+    "name": "animatePresets",
+    "kind": "function",
+    "one_line": "Readonly list of the 21 preset names that Animate accepts for its in and out props.",
+    "plain": ["which entrance animations exist", "names of all in and out", "list the ways to appear", "what moves can i choose"],
+    "technical": ["preset list"],
+    "related": ["Animate", "textPresets"],
+    "example": "animatePresets.includes(\"zoom\")"
+  },
+  {
+    "name": "cameraPath",
+    "kind": "function",
+    "one_line": "Builds a function of frame that moves the camera through keyed x, y, zoom and rotation values, with easing per key.",
+    "plain": ["plan the camera journey", "zoom here then there", "move between spots over time", "guided tour of a picture"],
+    "technical": ["camera keyframes"],
+    "related": ["Camera", "KenBurns", "shake"],
+    "example": "const cam = cameraPath([{ frame: 0 }, { frame: 90, zoom: 2, x: 300 }]); const state = cam(frame());"
+  },
+  {
+    "name": "getLottieInfo",
+    "kind": "function",
+    "one_line": "Reads size, frame rate, frame count, duration and markers from a Lottie JSON object without rendering it.",
+    "plain": ["how long is this lottie", "size of an animated icon", "frames in imported animation json", "read lottie details without playing"],
+    "technical": ["lottie metadata"],
+    "related": ["useLottieInfo", "Lottie"],
+    "example": "const info = getLottieInfo(lottieJson);"
+  },
+  {
+    "name": "jellyShapeKinds",
+    "kind": "function",
+    "one_line": "Constant list of built-in jelly shape names accepted by GlossyJelly and GooeyMorph; a lookup list, not a visual.",
+    "plain": ["which blob shapes exist", "names of glossy shapes", "list of jelly icons", "what shapes can i morph"],
+    "technical": ["shape kind list"],
+    "related": ["GlossyJelly", "GooeyMorph"],
+    "example": "import { jellyShapeKinds } from \"supermotion\"; console.log(jellyShapeKinds);"
+  },
+  {
+    "name": "linearTiming",
+    "kind": "function",
+    "one_line": "Builds a fixed-length transition timing from a frame count and an optional easing curve.",
+    "plain": ["transition that takes exact frames", "steady speed scene change", "set how long cut lasts", "same length every time"],
+    "technical": ["fixed duration timing", "easing curve"],
+    "related": ["springTiming", "transitionSeries"],
+    "example": "transition: { type: \"fade\", timing: linearTiming({ durationInFrames: 24 }) }"
+  },
+  {
+    "name": "shake",
+    "kind": "function",
+    "one_line": "Returns a function of frame giving smooth x and y offsets from noise, for screen or object shake.",
+    "plain": ["shake the screen", "earthquake rumble", "impact jolt on hit", "handheld wobble"],
+    "technical": ["camera shake", "noise offset"],
+    "related": ["wiggle", "Camera"],
+    "example": "const s = shake({ seed: 4, amp: 18, freq: 0.3 }); <Camera x={() => s(frame()).x} y={() => s(frame()).y}>{scene}</Camera>"
+  },
+  {
+    "name": "springTiming",
+    "kind": "function",
+    "one_line": "Builds a transition timing that is settled by spring physics instead of a fixed frame count.",
+    "plain": ["bouncy scene change", "transition that settles naturally", "springy slide between scenes", "overshoot then rest"],
+    "technical": ["spring physics", "damping"],
+    "related": ["linearTiming", "transitionSeriesDuration"],
+    "example": "transition: { type: \"slide\", timing: springTiming({ config: { damping: 20 } }) }"
+  },
+  {
+    "name": "transition:barn-door",
+    "kind": "transition",
+    "one_line": "Two halves of the frame open from the middle like barn doors, cardinal edges only.",
+    "plain": ["doors open to next scene", "split open from the middle", "curtains part to reveal", "two halves slide apart"],
+    "technical": ["barn door wipe", "split wipe"],
+    "related": ["transition:blinds", "transition:wipe"],
+    "example": "transition: { type: \"barn-door\", direction: \"left\", durationInFrames: 24 }"
+  },
+  {
+    "name": "transition:blinds",
+    "kind": "transition",
+    "one_line": "Venetian blinds: slats reveal the next scene in a row of strips; cardinal edges only.",
+    "plain": ["window blinds between scenes", "strips open to next shot", "slats reveal the next picture", "striped scene change"],
+    "technical": ["venetian blinds wipe"],
+    "related": ["transition:barn-door", "transition:wipe"],
+    "example": "transition: { type: \"blinds\", direction: \"top\", durationInFrames: 24 }"
+  },
+  {
+    "name": "transition:blur",
+    "kind": "transition",
+    "one_line": "Crossfade with a blur that peaks mid-transition, so the scene defocuses and sharpens.",
+    "plain": ["go fuzzy between scenes", "out of focus then sharp", "soft dreamy scene change", "blur into next clip"],
+    "technical": ["blur dissolve"],
+    "related": ["transition:blur-slide", "Fx.blur"],
+    "example": "transition: { type: \"blur\", durationInFrames: 24 }"
+  },
+  {
+    "name": "transition:blur-slide",
+    "kind": "transition",
+    "one_line": "Slide transition with blur on the moving scene.",
+    "plain": ["fast blurry swipe", "whoosh to next scene", "smeared sliding change", "quick flick between shots"],
+    "technical": ["whip pan", "motion blur swipe"],
+    "related": ["transition:blur", "transition:slide"],
+    "example": "transition: { type: \"blur-slide\", direction: \"left\", durationInFrames: 24 }"
+  },
+  {
+    "name": "transition:burn",
+    "kind": "transition",
+    "one_line": "Paper-burn style transition: the next scene shows through a burning front that moves across.",
+    "plain": ["burning paper to next scene", "fire eats the picture away", "scorched edge change", "old film catching fire"],
+    "technical": ["burn transition"],
+    "related": ["transition:dissolve", "Fx.lightLeak"],
+    "example": "transition: { type: \"burn\", durationInFrames: 36 }"
+  },
+  {
+    "name": "transition:circle-reveal",
+    "kind": "transition",
+    "one_line": "Circle mask grows from a point (set by direction) to reveal the incoming scene.",
+    "plain": ["circle grows from a corner", "next scene spreads in circle", "spotlight widens to new shot", "round opening from a side"],
+    "technical": ["circular mask reveal"],
+    "related": ["transition:iris", "transition:clock-wipe"],
+    "example": "transition: { type: \"circle-reveal\", direction: \"bottom-left\", durationInFrames: 30 }"
+  },
+  {
+    "name": "transition:clock-wipe",
+    "kind": "transition",
+    "one_line": "Radial sweep like a clock hand reveals the next scene; feather softens the hand.",
+    "plain": ["sweep like a clock hand", "timer style scene change", "radar sweep to next", "circular countdown swipe"],
+    "technical": ["clock wipe", "radial wipe"],
+    "related": ["transition:iris", "transition:circle-reveal"],
+    "example": "transition: { type: \"clock-wipe\", feather: 0.05, durationInFrames: 30 }"
+  },
+  {
+    "name": "transition:cube",
+    "kind": "transition",
+    "one_line": "3D cube: the scene rotates like the face of a cube to the next scene; cardinal edges only.",
+    "plain": ["spinning box between scenes", "rotate like a cube", "3d block turns over", "next scene on other face"],
+    "technical": ["cube transition"],
+    "related": ["transition:flip", "transition:push"],
+    "example": "transition: { type: \"cube\", direction: \"left\", durationInFrames: 30 }"
+  },
+  {
+    "name": "transition:diagonal-wipe",
+    "kind": "transition",
+    "one_line": "Wipe along a diagonal; the default starts from the top-left corner.",
+    "plain": ["slanted swipe to next scene", "sweep from corner to corner", "angled line reveals next", "tilted change between shots"],
+    "technical": ["diagonal wipe"],
+    "related": ["transition:wipe", "transition:barn-door"],
+    "example": "transition: { type: \"diagonal-wipe\", direction: \"bottom-right\", durationInFrames: 24 }"
+  },
+  {
+    "name": "transition:dip-to-color",
+    "kind": "transition",
+    "one_line": "Fades the outgoing scene to a solid colour and back in; set color, default black.",
+    "plain": ["fade to black then back", "flash white between scenes", "go dark before next part", "fade through brand colour"],
+    "technical": ["dip to black", "dip to color"],
+    "related": ["transition:fade", "transition:dissolve"],
+    "example": "transition: { type: \"dip-to-color\", color: \"#000000\", durationInFrames: 30 }"
+  },
+  {
+    "name": "transition:dissolve",
+    "kind": "transition",
+    "one_line": "Noisy pixel dissolve: scattered pixels from one scene replace the other.",
+    "plain": ["pixels scatter into next scene", "crumbles into the next picture", "sandy speckled change", "random dots replace scene"],
+    "technical": ["noise dissolve"],
+    "related": ["transition:fade", "transition:pixelate"],
+    "example": "transition: { type: \"dissolve\", durationInFrames: 30 }"
+  },
+  {
+    "name": "transition:fade",
+    "kind": "transition",
+    "one_line": "Crossfade: outgoing scene fades out as the incoming fades in.",
+    "plain": ["gently fade to next scene", "one picture melts into another", "smooth change between clips", "soft change no movement"],
+    "technical": ["crossfade", "cross dissolve"],
+    "related": ["transition:dissolve", "transition:dip-to-color"],
+    "example": "transition: { type: \"fade\", durationInFrames: 20 }"
+  },
+  {
+    "name": "transition:flip",
+    "kind": "transition",
+    "one_line": "3D card flip: the outgoing scene rotates away and the incoming one turns into place; cardinal edges only.",
+    "plain": ["turn over like a card", "page flip to next", "spin around to show back", "3d flip between scenes"],
+    "technical": ["card flip"],
+    "related": ["transition:cube", "transition:push"],
+    "example": "transition: { type: \"flip\", direction: \"top\", durationInFrames: 30 }"
+  },
+  {
+    "name": "transition:glitch",
+    "kind": "transition",
+    "one_line": "Digital glitch break-up between scenes; takes a seed for a repeatable pattern.",
+    "plain": ["glitchy cut between shots", "broken screen scene change", "digital static between shots", "hacker style cut", "picture tears into next"],
+    "technical": ["glitch transition"],
+    "related": ["Fx.glitch", "transition:pixelate"],
+    "example": "transition: { type: \"glitch\", seed: 7, durationInFrames: 20 }"
+  },
+  {
+    "name": "transition:iris",
+    "kind": "transition",
+    "one_line": "Circular iris: the next scene opens from the centre in a growing circle.",
+    "plain": ["circle opens from the middle", "old cartoon opening", "growing porthole to next scene", "expanding round window"],
+    "technical": ["iris wipe", "iris in"],
+    "related": ["transition:circle-reveal", "transition:clock-wipe"],
+    "example": "transition: { type: \"iris\", durationInFrames: 30 }"
+  },
+  {
+    "name": "transition:none",
+    "kind": "transition",
+    "one_line": "Cut with no animation: the next scene replaces the old one as soon as it starts.",
+    "plain": ["just switch scenes", "no animation between clips", "snap straight to next", "change instantly"],
+    "technical": ["hard cut", "jump cut"],
+    "related": ["transition:fade"],
+    "example": "transition: { type: \"none\", durationInFrames: 1 }"
+  },
+  {
+    "name": "transition:pixelate",
+    "kind": "transition",
+    "one_line": "Scenes pixelate into a mosaic and resolve into the next scene.",
+    "plain": ["turns into big squares", "blocky change between scenes", "8 bit style scene change", "mosaic then new picture"],
+    "technical": ["pixelate transition"],
+    "related": ["Fx.pixelate", "transition:dissolve"],
+    "example": "transition: { type: \"pixelate\", durationInFrames: 24 }"
+  },
+  {
+    "name": "transition:push",
+    "kind": "transition",
+    "one_line": "Incoming scene pushes the outgoing one off the frame in a direction.",
+    "plain": ["shove old scene off screen", "new scene pushes old out", "one picture bumps another away", "swipe both together"],
+    "technical": ["push transition"],
+    "related": ["transition:slide", "transition:cube"],
+    "example": "transition: { type: \"push\", direction: \"top\", durationInFrames: 24 }"
+  },
+  {
+    "name": "transition:ripple",
+    "kind": "transition",
+    "one_line": "Water-ripple distortion across the cut, a shader transition that runs only while active.",
+    "plain": ["water drop between scenes", "wobbly pond scene change", "dream sequence wave", "ripples into next shot"],
+    "technical": ["ripple transition"],
+    "related": ["Fx.ripple", "transition:swirl"],
+    "example": "transition: { type: \"ripple\", durationInFrames: 30 }"
+  },
+  {
+    "name": "transition:slide",
+    "kind": "transition",
+    "one_line": "Scenes slide sideways in the chosen direction; direction takes the eight compass directions.",
+    "plain": ["swipe to next slide", "next scene slides in", "move in from the side", "scene comes from below"],
+    "technical": ["slide transition"],
+    "related": ["transition:push", "transition:slide-fade"],
+    "example": "transition: { type: \"slide\", direction: \"left\", durationInFrames: 24 }"
+  },
+  {
+    "name": "transition:slide-fade",
+    "kind": "transition",
+    "one_line": "Slide combined with a fade, so the incoming scene moves in while it becomes opaque.",
+    "plain": ["slide in while fading", "gentle glide to next scene", "soft drift in change", "new shot floats in"],
+    "technical": ["slide fade transition"],
+    "related": ["transition:slide", "transition:fade"],
+    "example": "transition: { type: \"slide-fade\", durationInFrames: 24 }"
+  },
+  {
+    "name": "transition:swirl",
+    "kind": "transition",
+    "one_line": "Swirling distortion that twists one scene into the next, a shader transition.",
+    "plain": ["twist into next scene", "whirlpool between shots", "spiral away to new picture", "drain spin change"],
+    "technical": ["swirl transition"],
+    "related": ["Fx.swirl", "transition:ripple"],
+    "example": "transition: { type: \"swirl\", durationInFrames: 30 }"
+  },
+  {
+    "name": "transition:wipe",
+    "kind": "transition",
+    "one_line": "Hard-edged wipe revealing the next scene from one side; feather softens the edge.",
+    "plain": ["line sweeps across to next", "windscreen wiper scene change", "reveal next scene from one side", "hard edged sweep"],
+    "technical": ["wipe transition", "edge wipe"],
+    "related": ["transition:clock-wipe", "transition:diagonal-wipe", "transition:barn-door"],
+    "example": "transition: { type: \"wipe\", direction: \"right\", feather: 0.1, durationInFrames: 20 }"
+  },
+  {
+    "name": "transition:zoom",
+    "kind": "transition",
+    "one_line": "Scale transition: the scene zooms in or out while it cross-fades.",
+    "plain": ["zoom into next scene", "dive forward to new shot", "grow and fade change", "punch through to next"],
+    "technical": ["zoom transition"],
+    "related": ["transition:blur", "transition:slide"],
+    "example": "transition: { type: \"zoom\", durationInFrames: 24 }"
+  },
+  {
+    "name": "transitionSeries",
+    "kind": "function",
+    "one_line": "Lays out scenes so consecutive ones overlap through their transitions and returns the positioned elements.",
+    "plain": ["join scenes with transitions", "put clips one after another", "chain slides into one video", "overlap scenes smoothly"],
+    "technical": ["scene sequencing", "timeline overlap"],
+    "related": ["transitionSeriesDuration", "transition:fade", "useTransitionProgress"],
+    "example": "{transitionSeries([{ durationInFrames: 90, component: Intro }, { durationInFrames: 90, component: Main, transition: { type: \"wipe\", direction: \"right\", durationInFrames: 20 } }])}"
+  },
+  {
+    "name": "transitionSeriesDuration",
+    "kind": "function",
+    "one_line": "Returns the total frame count a transitionSeries will take, counting the overlaps; pass fps with springTiming.",
+    "plain": ["how long is the whole video", "total length with overlaps", "add up scene lengths", "set composition length from scenes"],
+    "technical": ["composition duration"],
+    "related": ["transitionSeries", "springTiming"],
+    "example": "const frames = transitionSeriesDuration(scenes, 30);"
+  },
+  {
+    "name": "useBaked",
+    "kind": "function",
+    "one_line": "Samples a frame function over a whole-frame range into a native animated node, for expensive per-frame math.",
+    "plain": ["custom motion runs too slowly", "turn a formula into animation", "precompute movement ahead of time", "my own curve per frame"],
+    "technical": ["keyframe baking", "animated node"],
+    "related": ["interpolate", "keyframes", "useCurrentFrame"],
+    "example": "const y = useBaked((f) => Math.sin(f / 10) * 80, { from: 0, to: 300 });"
+  },
+  {
+    "name": "useLottieInfo",
+    "kind": "function",
+    "one_line": "Hook that loads the Lottie metadata for a file through the kit. The returned accessor gives null until it has loaded.",
+    "plain": ["wait for animation file details", "get lottie length from file", "match scene to icon length", "load lottie size in component"],
+    "technical": ["lottie metadata hook"],
+    "related": ["getLottieInfo", "Lottie"],
+    "example": "const info = useLottieInfo(\"loader.json\"); const current = info();"
+  },
+  {
+    "name": "useMediaInfo",
+    "kind": "function",
+    "one_line": "Hook that returns a getter for a media file's metadata, or null until it has loaded; the src must be a non-empty string.",
+    "plain": ["how long is my video", "get width of a clip", "does the file have sound", "match scene length to footage"],
+    "technical": ["media metadata", "ffprobe info"],
+    "related": ["Video", "AnimatedImage"],
+    "example": "const info = useMediaInfo(\"assets/clip.mp4\"); const meta = info();"
+  },
+  {
+    "name": "useTransitionProgress",
+    "kind": "function",
+    "one_line": "Hook that returns a getter for the eased progress of the enclosing series item: 1 between transitions, moving through the transition.",
+    "plain": ["react while scenes are changing", "move text during the changeover", "know how far transition is", "fade something with the cut"],
+    "technical": ["transition progress hook"],
+    "related": ["transitionSeries", "linearTiming"],
+    "example": "const progress = useTransitionProgress(); const o = 1 - progress();"
+  }
+]

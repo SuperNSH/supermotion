@@ -5,6 +5,8 @@ mod batch;
 pub mod bundle;
 pub mod capture;
 #[doc(hidden)]
+pub mod catalogue;
+#[doc(hidden)]
 pub mod cli;
 mod code_frame;
 mod doctor;
@@ -12,6 +14,8 @@ pub mod driver;
 pub mod error;
 pub mod exact;
 mod flash;
+#[doc(hidden)]
+pub mod find;
 mod gpu_views;
 mod ignored;
 pub mod init;

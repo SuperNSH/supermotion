@@ -1,0 +1,767 @@
+[
+  {
+    "name": "AxesHelper3D",
+    "kind": "component",
+    "one_line": "Draws red, green and blue lines from a point along the X, Y and Z axes, to check directions while building a scene.",
+    "plain": ["show me which way is up", "where is my scene centre", "three coloured direction arrows", "which direction is left and forward"],
+    "technical": ["axes helper", "orientation gizmo"],
+    "related": ["GridHelper3D", "Line3D"],
+    "example": "<Scene3D width={1920} height={1080} camera={cam}><AxesHelper3D size={2} /></Scene3D>"
+  },
+  {
+    "name": "ContactShadows3D",
+    "kind": "component",
+    "one_line": "Soft blurred shadow drawn on a floor plane under objects, so they look like they sit on the ground.",
+    "plain": ["object looks like it is floating", "soft shadow under my product", "make it sit on the floor", "dark smudge under an object"],
+    "technical": ["contact shadow", "grounding shadow", "shadow catcher"],
+    "related": ["Scene3D", "Light"],
+    "example": "<ContactShadows3D size={6} height={2} blur={0.4} opacity={0.5} />"
+  },
+  {
+    "name": "CustomMesh3D",
+    "kind": "component",
+    "one_line": "Builds a 3D shape from your own lists of points, triangle indices, normals, UVs and colours.",
+    "plain": ["make my own 3d shape", "build a shape from points", "turn my data into a solid", "draw my own triangles"],
+    "technical": ["custom mesh", "vertex buffer", "procedural geometry"],
+    "related": ["Mesh", "Points3D"],
+    "example": "<CustomMesh3D positions={[[0,0,0],[1,0,0],[0,1,0]]} indices={[0,1,2]} material={materials.matte} />"
+  },
+  {
+    "name": "Edges3D",
+    "kind": "component",
+    "one_line": "Draws lines along the sharp edges of a built-in shape or model, where faces meet at more than threshold degrees (default 15).",
+    "plain": ["draw lines around a 3d box", "blueprint style outlines", "show the hard edges", "sketchy outline on a model"],
+    "technical": ["edge geometry", "feature edges", "crease angle", "wireframe"],
+    "related": ["Mesh", "LineSegments3D"],
+    "example": "<Edges3D geometry=\"box\" args={[1, 1, 1]} threshold={20} color=\"#ffffff\" />"
+  },
+  {
+    "name": "Extrude3D",
+    "kind": "component",
+    "one_line": "Pulls flat closed outlines (lists of 2D points) into a solid of a given depth, with an optional bevel.",
+    "plain": ["give a flat shape thickness", "turn my logo outline into 3d", "make a chunky 3d badge", "thick cut out letters shape"],
+    "technical": ["extrude", "bevelled extrusion", "contours"],
+    "related": ["Polygon3D", "Text3D", "sdf.extrudePolygon", "Lathe3D"],
+    "example": "<Extrude3D depth={0.3} bevelSize={0.03} contours={[[[0,0],[1,0],[0.5,1]]]} material={materials.gold} />"
+  },
+  {
+    "name": "GridHelper3D",
+    "kind": "component",
+    "one_line": "Draws a flat grid of lines on the floor plane as a reference.",
+    "plain": ["squared lines on the floor", "retro synthwave floor", "graph paper ground", "lines to judge distance"],
+    "technical": ["grid helper", "ground plane grid"],
+    "related": ["AxesHelper3D", "ContactShadows3D"],
+    "example": "<GridHelper3D size={20} divisions={20} colorGrid=\"#334155\" />"
+  },
+  {
+    "name": "Group3D",
+    "kind": "component",
+    "one_line": "Puts several 3D objects under one position, rotation and scale so they move together.",
+    "plain": ["move several objects together", "rotate a whole set at once", "attach parts to each other", "spin the whole model group"],
+    "technical": ["group node", "parent transform", "scene graph"],
+    "related": ["Mesh", "Scene3D"],
+    "example": "<Group3D position={[0, 1, 0]} rotation={() => [0, frame() * 2, 0]}><Mesh geometry=\"box\" /></Group3D>"
+  },
+  {
+    "name": "Lathe3D",
+    "kind": "component",
+    "one_line": "Spins a 2D profile of (radius, height) points around the upright axis to make a vase, bottle or bowl.",
+    "plain": ["make a vase or bottle", "make a bowl or cup", "pottery wheel shape", "spin a side outline around"],
+    "technical": ["lathe geometry", "surface of revolution", "profile curve"],
+    "related": ["Extrude3D", "Ring3D", "Tube3D"],
+    "example": "<Lathe3D points={[[0.4,0],[0.6,0.5],[0.3,1]]} segments={48} material={materials.glass} />"
+  },
+  {
+    "name": "Light",
+    "kind": "component",
+    "one_line": "A light in a 3D scene: directional, point, spot, ambient, hemisphere or rectArea, optionally casting shadows.",
+    "plain": ["add a lamp to the scene", "the object is too dark", "add a sun or spotlight", "studio soft box lighting", "light it from the side"],
+    "technical": ["light source", "key light", "rim light", "area light"],
+    "related": ["Scene3D", "ContactShadows3D", "Scene3D.shadows"],
+    "example": "<Light type=\"directional\" intensity={2.5} position={[4, 7, 4]} />"
+  },
+  {
+    "name": "Line3D",
+    "kind": "component",
+    "one_line": "Draws one connected line through 3D points with a given width and colour.",
+    "plain": ["draw a line in 3d", "show a flight path", "connect points with a stroke", "draw a route through space"],
+    "technical": ["polyline", "3d stroke"],
+    "related": ["catmullRom3", "cubicBezier3", "Tube3D", "LineSegments3D"],
+    "example": "<Line3D points={catmullRom3([[0,0,0],[1,1,0],[2,0,0]])} width={0.05} color=\"#38bdf8\" />"
+  },
+  {
+    "name": "LineSegments3D",
+    "kind": "component",
+    "one_line": "Draws separate straight lines, each from its own start point to its own end point.",
+    "plain": ["many separate short lines", "connect dots into a network", "lines between pairs of points", "draw a wire cage"],
+    "technical": ["line segments", "line list"],
+    "related": ["Line3D", "GridHelper3D", "Edges3D"],
+    "example": "<LineSegments3D segments={[[[0,0,0],[1,0,0]],[[0,0,0],[0,1,0]]]} width={0.02} />"
+  },
+  {
+    "name": "Mesh",
+    "kind": "component",
+    "one_line": "One 3D object: a built-in shape (geometry) or a model file (src: glTF/GLB, OBJ, STL, PLY), with material and transform.",
+    "plain": ["add a 3d cube or ball", "put my 3d model in", "show a product in 3d", "make a spinning donut", "open a blender export"],
+    "technical": ["primitive geometry", "gltf model", "polygon mesh", "normal map"],
+    "related": ["Group3D", "CustomMesh3D", "materials", "useModelInfo"],
+    "example": "<Mesh geometry=\"torus\" args={[1, 0.3]} material={materials.gold} rotation={[90, 0, 0]} />"
+  },
+  {
+    "name": "Points3D",
+    "kind": "component",
+    "one_line": "Draws many points in 3D as dots that face the camera, each with optional colour and size.",
+    "plain": ["starry sky around the object", "floating dust specks", "cloud of tiny dots", "scatter data points in space"],
+    "technical": ["point cloud", "point sprites", "particle field"],
+    "related": ["Sprite3D", "gridInstances"],
+    "example": "<Points3D positions={[[0,0,0],[0.5,0.3,0],[-0.4,0.6,0.2]]} size={0.05} color=\"#ffffff\" />"
+  },
+  {
+    "name": "Polygon3D",
+    "kind": "component",
+    "one_line": "A flat filled face built from a list of 2D points, lit and textured like any other object.",
+    "plain": ["flat custom shape in 3d", "flat triangle or star panel", "draw a filled outline flat", "flat card with odd shape"],
+    "technical": ["polygon geometry", "planar face"],
+    "related": ["Extrude3D", "Ring3D", "Tube3D"],
+    "example": "<Polygon3D points={[[0,0],[1,0],[0.5,1]]} material={{ color: \"#e11d48\" }} />"
+  },
+  {
+    "name": "Reflector3D",
+    "kind": "component",
+    "one_line": "A flat mirror floor that reflects the scene above it, with reflectivity, fresnel and roughness controls.",
+    "plain": ["shiny floor under my product", "see its reflection below", "wet glossy ground", "mirror under the object"],
+    "technical": ["planar reflection", "fresnel", "mirror plane"],
+    "related": ["ContactShadows3D", "Scene3D", "GridHelper3D"],
+    "example": "<Reflector3D width={10} depth={10} reflectivity={0.5} roughness={0.1} />"
+  },
+  {
+    "name": "Ring3D",
+    "kind": "component",
+    "one_line": "A flat ring between an inner and an outer radius.",
+    "plain": ["flat circle with a hole", "loading ring in 3d", "planet rings like saturn", "flat halo around something"],
+    "technical": ["annulus", "ring geometry"],
+    "related": ["Lathe3D", "Polygon3D", "Mesh"],
+    "example": "<Ring3D innerRadius={0.8} outerRadius={1} rotation={[90, 0, 0]} material={materials.gold} />"
+  },
+  {
+    "name": "Scene3D",
+    "kind": "component",
+    "one_line": "Renders its 3D children to a width x height picture, with camera, lights, environment and post effects.",
+    "plain": ["put 3d in my video", "show a product in 3d", "make it look three dimensional", "real lighting on objects", "3d animation in a clip"],
+    "technical": ["3d viewport", "pbr renderer", "scene graph"],
+    "related": ["Light", "Mesh", "fitCamera", "orbit", "Sdf3D"],
+    "example": "<Scene3D width={1920} height={1080} camera={{ position: [0, 1, 5], target: [0, 0, 0] }} environment=\"studio\">{children}</Scene3D>"
+  },
+  {
+    "name": "Scene3D.antialias",
+    "kind": "setting",
+    "one_line": "Edge smoothing for the 3D render: 1 or 2 while previewing, 4 for the final video.",
+    "plain": ["edges look jagged", "stair steps on the outline", "smoother 3d edges", "final render looks rough"],
+    "technical": ["antialiasing", "msaa", "supersampling"],
+    "related": ["Scene3D.width", "Scene3D.shadows"],
+    "example": "<Scene3D width={1920} height={1080} camera={{ position: [0, 1, 5], target: [0, 0, 0], fov: 35 }} antialias={4}>{children}</Scene3D>"
+  },
+  {
+    "name": "Scene3D.background",
+    "kind": "setting",
+    "one_line": "What is behind the objects: a colour, \"environment\" to show the environment map, or nothing.",
+    "plain": ["change colour behind the object", "show the sky behind it", "see through 3d background", "plain backdrop behind product"],
+    "technical": ["clear colour", "skybox", "alpha background"],
+    "related": ["Scene3D.environment", "Scene3D.backgroundRotation", "Scene3D.backgroundBlurriness"],
+    "example": "<Scene3D width={1920} height={1080} camera={{ position: [0, 1, 5], target: [0, 0, 0], fov: 35 }} background=\"#0b1020\">{children}</Scene3D>"
+  },
+  {
+    "name": "Scene3D.backgroundBlurriness",
+    "kind": "setting",
+    "one_line": "Blurs the environment backdrop, from 0 (sharp) to 1 (one flat average colour).",
+    "plain": ["blur the room behind", "soft hazy sky behind", "backdrop is too busy", "out of focus surroundings"],
+    "technical": ["mip blur", "environment blur"],
+    "related": ["Scene3D.background", "Scene3D.dof"],
+    "example": "<Scene3D width={1920} height={1080} camera={{ position: [0, 1, 5], target: [0, 0, 0], fov: 35 }} environment={{ src: \"assets/sky.hdr\" }} background=\"environment\" backgroundBlurriness={0.6}>{children}</Scene3D>"
+  },
+  {
+    "name": "Scene3D.backgroundRotation",
+    "kind": "setting",
+    "one_line": "Turns only the visible backdrop, in radians around the upright axis; unset, it follows envRotation.",
+    "plain": ["turn the sky behind only", "pick another part of backdrop", "spin the backdrop without relighting", "move the sun out of view"],
+    "technical": ["skybox yaw", "backdrop rotation"],
+    "related": ["Scene3D.envRotation", "Scene3D.background"],
+    "example": "<Scene3D width={1920} height={1080} camera={{ position: [0, 1, 5], target: [0, 0, 0], fov: 35 }} environment={{ src: \"assets/sky.hdr\" }} background=\"environment\" backgroundRotation={0.5}>{children}</Scene3D>"
+  },
+  {
+    "name": "Scene3D.bloom",
+    "kind": "setting",
+    "one_line": "Makes very bright areas glow, set by threshold, intensity and radius.",
+    "plain": ["make the lights glow", "neon sign glow", "soft halo around bright spots", "dreamy shining highlights"],
+    "technical": ["bloom", "light bleed", "glow threshold"],
+    "related": ["Scene3D.post", "Scene3D.toneMapping"],
+    "example": "<Scene3D width={1920} height={1080} camera={{ position: [0, 1, 5], target: [0, 0, 0], fov: 35 }} bloom={{ threshold: 1.1, intensity: 0.4, radius: 0.02 }}>{children}</Scene3D>"
+  },
+  {
+    "name": "Scene3D.camera",
+    "kind": "setting",
+    "one_line": "Where the camera is and what it looks at: position, target, up, fov in degrees, near, far; orthoHeight removes perspective.",
+    "plain": ["move the camera closer", "look at it from above", "wide angle or zoomed look", "flat isometric view", "change the viewing angle"],
+    "technical": ["perspective camera", "field of view", "orthographic"],
+    "related": ["orbit", "fitCamera", "turntable"],
+    "example": "<Scene3D width={1920} height={1080} camera={{ position: [0, 1, 5], target: [0, 0, 0], fov: 35 }}>{children}</Scene3D>"
+  },
+  {
+    "name": "Scene3D.dof",
+    "kind": "setting",
+    "one_line": "Blurs what is nearer or farther than focusDistance; aperture sets how fast, maxBlur (0 to 0.1) how much at most.",
+    "plain": ["blur the background", "sharp object soft surroundings", "portrait mode look", "focus on one thing"],
+    "technical": ["depth of field", "bokeh", "aperture"],
+    "related": ["Scene3D.backgroundBlurriness", "Scene3D.camera"],
+    "example": "<Scene3D width={1920} height={1080} camera={{ position: [0, 1, 5], target: [0, 0, 0], fov: 35 }} dof={{ focusDistance: 5, aperture: 0.05, maxBlur: 0.02 }}>{children}</Scene3D>"
+  },
+  {
+    "name": "Scene3D.envIntensity",
+    "kind": "setting",
+    "one_line": "Brightens or dims the surrounding light and reflections; 0 turns them off, backdrop included.",
+    "plain": ["reflections are too strong", "less light from surroundings", "dimmer reflections on metal", "turn off the room light"],
+    "technical": ["environment intensity", "ibl strength"],
+    "related": ["Scene3D.environment", "Scene3D.exposure"],
+    "example": "<Scene3D width={1920} height={1080} camera={{ position: [0, 1, 5], target: [0, 0, 0], fov: 35 }} envIntensity={0.5}>{children}</Scene3D>"
+  },
+  {
+    "name": "Scene3D.envRotation",
+    "kind": "setting",
+    "one_line": "Turns the surrounding light and reflections around the upright axis, in radians; can animate each frame.",
+    "plain": ["move where the reflections fall", "light coming from another side", "sweeping glint across the metal", "spin the room around it"],
+    "technical": ["environment rotation", "hdri yaw"],
+    "related": ["Scene3D.backgroundRotation", "Scene3D.environment"],
+    "example": "<Scene3D width={1920} height={1080} camera={{ position: [0, 1, 5], target: [0, 0, 0], fov: 35 }} envRotation={() => frame() * 0.01}>{children}</Scene3D>"
+  },
+  {
+    "name": "Scene3D.environment",
+    "kind": "setting",
+    "one_line": "What surrounds and lights the scene: \"studio\" (default), \"sunset\", \"night\", \"none\", or { src } with a panorama image.",
+    "plain": ["realistic lighting like a photo", "something for metal to reflect", "studio or sunset lighting", "use my own 360 photo", "warm evening light", "looks fake make it realistic"],
+    "technical": ["image based lighting", "hdri", "equirectangular map"],
+    "related": ["Scene3D.envIntensity", "Scene3D.envRotation", "materials"],
+    "example": "<Scene3D width={1920} height={1080} camera={{ position: [0, 1, 5], target: [0, 0, 0], fov: 35 }} environment={{ src: \"assets/sky.hdr\" }}>{children}</Scene3D>"
+  },
+  {
+    "name": "Scene3D.exposure",
+    "kind": "setting",
+    "one_line": "Multiplies the overall brightness of the 3D picture; must be above 0.",
+    "plain": ["whole 3d picture is too dark", "picture is washed out", "make it all brighter", "brighten the render"],
+    "technical": ["exposure", "linear gain"],
+    "related": ["Scene3D.toneMapping", "Scene3D.envIntensity"],
+    "example": "<Scene3D width={1920} height={1080} camera={{ position: [0, 1, 5], target: [0, 0, 0], fov: 35 }} exposure={1.2}>{children}</Scene3D>"
+  },
+  {
+    "name": "Scene3D.fog",
+    "kind": "setting",
+    "one_line": "Fades objects into a colour with distance or height: linear, exp2 or height.",
+    "plain": ["misty or foggy atmosphere", "far things fade away", "hide the edge of floor", "hazy depth like mountains"],
+    "technical": ["fog", "exponential fog", "height fog"],
+    "related": ["Scene3D.background", "Scene3D.bloom"],
+    "example": "<Scene3D width={1920} height={1080} camera={{ position: [0, 1, 5], target: [0, 0, 0], fov: 35 }} fog={{ type: \"exp2\", density: 0.05, color: \"#0b1020\" }}>{children}</Scene3D>"
+  },
+  {
+    "name": "Scene3D.height",
+    "kind": "setting",
+    "one_line": "Height of the 3D picture in points, a whole number of at least 1.",
+    "plain": ["how tall is the 3d", "3d area is cut off vertically", "make the 3d view taller", "set size of 3d box"],
+    "technical": ["viewport height", "render resolution"],
+    "related": ["Scene3D.width", "Scene3D.antialias"],
+    "example": "<Scene3D width={1920} height={1080} camera={cam}>{children}</Scene3D>"
+  },
+  {
+    "name": "Scene3D.motionBlur",
+    "kind": "setting",
+    "one_line": "Averages several in-between renders to smear movement; set samples and shutterAngle (0 to 360 degrees).",
+    "plain": ["fast movement looks choppy", "smear on spinning objects", "natural blur when things move", "looks like a real camera"],
+    "technical": ["motion blur", "shutter angle", "temporal supersampling"],
+    "related": ["Scene3D.post", "Scene3D.dof"],
+    "example": "<Scene3D width={1920} height={1080} camera={{ position: [0, 1, 5], target: [0, 0, 0], fov: 35 }} motionBlur={{ samples: 4, shutterAngle: 180 }}>{children}</Scene3D>"
+  },
+  {
+    "name": "Scene3D.post",
+    "kind": "setting",
+    "one_line": "Colour finishing on the 3D picture: vignette, chromatic aberration, saturation, contrast, LUT, halation and grain.",
+    "plain": ["make it look like film", "darken the picture corners", "more vivid or faded colours", "grainy retro camera look"],
+    "technical": ["post processing", "colour grading", "lut", "film grain"],
+    "related": ["Scene3D.toneMapping", "Scene3D.bloom", "Scene3D.motionBlur"],
+    "example": "<Scene3D width={1920} height={1080} camera={{ position: [0, 1, 5], target: [0, 0, 0], fov: 35 }} post={{ vignette: 0.4, grain: 0.04, grainSeed: frame() }}>{children}</Scene3D>"
+  },
+  {
+    "name": "Scene3D.shadows",
+    "kind": "setting",
+    "one_line": "Turns on shadows cast by the lights; a light opts out with castShadow={false}.",
+    "plain": ["objects should cast shadows", "no shadows are showing", "real shadow on the floor", "shadows follow the light"],
+    "technical": ["shadow mapping", "cast shadows", "shadow map"],
+    "related": ["Light", "ContactShadows3D", "Scene3D.ssao"],
+    "example": "<Scene3D width={1920} height={1080} camera={{ position: [0, 1, 5], target: [0, 0, 0], fov: 35 }} shadows>{children}</Scene3D>"
+  },
+  {
+    "name": "Scene3D.ssao",
+    "kind": "setting",
+    "one_line": "Darkens creases and places where things touch; true, or { radius, intensity, bias }.",
+    "plain": ["dark in the cracks", "parts look flat and washed", "more depth in the corners", "soft shade where things touch"],
+    "technical": ["ambient occlusion", "ssao"],
+    "related": ["Scene3D.shadows", "ContactShadows3D"],
+    "example": "<Scene3D width={1920} height={1080} camera={{ position: [0, 1, 5], target: [0, 0, 0], fov: 35 }} ssao={{ radius: 0.5, intensity: 1 }}>{children}</Scene3D>"
+  },
+  {
+    "name": "Scene3D.toneMapping",
+    "kind": "setting",
+    "one_line": "How very bright light is squeezed onto the screen: \"aces\" (default), \"neutral\" or \"linear\".",
+    "plain": ["bright areas are blown out", "colours look different than chosen", "cinematic film look", "keep my brand colour accurate"],
+    "technical": ["tone mapping", "aces", "highlight rolloff"],
+    "related": ["Scene3D.exposure", "Scene3D.post"],
+    "example": "<Scene3D width={1920} height={1080} camera={{ position: [0, 1, 5], target: [0, 0, 0], fov: 35 }} toneMapping=\"aces\">{children}</Scene3D>"
+  },
+  {
+    "name": "Scene3D.width",
+    "kind": "setting",
+    "one_line": "Width of the 3D picture in points, a whole number of at least 1.",
+    "plain": ["how wide is the 3d", "3d area is cut off sideways", "make the 3d view wider", "3d should fill the screen"],
+    "technical": ["viewport width", "render resolution"],
+    "related": ["Scene3D.height", "Scene3D.antialias"],
+    "example": "<Scene3D width={1920} height={1080} camera={cam}>{children}</Scene3D>"
+  },
+  {
+    "name": "Sdf3D",
+    "kind": "component",
+    "one_line": "Turns an sdf.* shape tree into a smooth solid mesh with per-point colour.",
+    "plain": ["melting blobs that merge", "soft clay like shape", "shapes that flow into each other", "sculpt a smooth custom object"],
+    "technical": ["signed distance field", "metaballs", "surface nets"],
+    "related": ["sdf", "sdf.union", "materials"],
+    "example": "<Sdf3D node={sdf.union([sdf.sphere(1), sdf.sphere(0.7)], { smooth: 0.4 })} resolution={96} material={materials.chrome} />"
+  },
+  {
+    "name": "Sprite3D",
+    "kind": "component",
+    "one_line": "A flat unlit picture card placed in 3D that always faces the camera.",
+    "plain": ["icon floating beside the object", "label that always faces me", "put a picture in space", "glow or flare dot"],
+    "technical": ["billboard", "sprite"],
+    "related": ["svgTexture", "Points3D", "projectToScreen"],
+    "example": "<Sprite3D map={svgTexture('<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"64\" height=\"64\"><circle cx=\"32\" cy=\"32\" r=\"30\" fill=\"#38bdf8\"/></svg>', 64, 64)} size={1} />"
+  },
+  {
+    "name": "Surface3D",
+    "kind": "component",
+    "one_line": "Draws a surface from a function fn(u, v) that returns a 3D point; can be coloured by height.",
+    "plain": ["wavy rippling sheet", "hills and valleys from maths", "3d graph of a function", "waving flag shape"],
+    "technical": ["parametric surface", "height map plot"],
+    "related": ["Sdf3D", "Mesh", "Points3D"],
+    "example": "<Surface3D fn={(u, v) => [u, Math.sin(u * 6) * v * 0.5, v]} steps={48} colorBy=\"height\" />"
+  },
+  {
+    "name": "Text3D",
+    "kind": "component",
+    "one_line": "Solid 3D letters from one string, with depth, bevel, font, weight and alignment.",
+    "plain": ["make 3d letters", "chunky title with thickness", "gold metal headline", "words that stand up solid"],
+    "technical": ["extruded text", "bevelled letters", "3d typography"],
+    "related": ["Extrude3D", "sdf.extrudeSvg", "Scene3D"],
+    "example": "<Text3D size={1} depth={0.2} bevelSize={0.02} fontWeight={800}>Hello</Text3D>"
+  },
+  {
+    "name": "Tube3D",
+    "kind": "component",
+    "one_line": "Sweeps a round tube along a list of 3D points, optionally closing the loop.",
+    "plain": ["make a pipe or cable", "thick rope along a path", "bendy neon tube", "snake like line with volume"],
+    "technical": ["tube geometry", "sweep along path"],
+    "related": ["catmullRom3", "Line3D", "cubicBezier3"],
+    "example": "<Tube3D path={catmullRom3([[0,0,0],[1,1,0],[2,0,0]])} radius={0.05} />"
+  },
+  {
+    "name": "catmullRom3",
+    "kind": "function",
+    "one_line": "Returns many points on a smooth curve that passes through every point you give it.",
+    "plain": ["smooth curve through my points", "round off a jagged path", "camera flies through waypoints", "curve that hits every stop"],
+    "technical": ["catmull-rom spline", "interpolation"],
+    "related": ["cubicBezier3", "Tube3D", "Line3D"],
+    "example": "const path = catmullRom3([[0,0,0],[1,1,0],[2,0,0]], { segments: 24 });"
+  },
+  {
+    "name": "composeMatrix",
+    "kind": "function",
+    "one_line": "Builds a 4x4 transform from position, rotation in degrees and scale, for instance lists.",
+    "plain": ["place each copy by hand", "my own layout of copies", "position turn and size in one", "custom scatter of objects"],
+    "technical": ["transform matrix", "4x4 matrix", "instancing"],
+    "related": ["gridInstances", "ringInstances", "Mesh"],
+    "example": "const m = composeMatrix({ position: [1, 0, 0], scale: 2 });"
+  },
+  {
+    "name": "createPreview3dClient",
+    "kind": "function",
+    "one_line": "Internal client for the studio 3D preview process; video code does not call it.",
+    "plain": ["studio 3d preview helper", "3d preview process connection", "internal preview renderer client", "how studio shows 3d live"],
+    "technical": ["preview transport", "child process client"],
+    "related": ["previewPathsFrom"],
+    "example": "const client = createPreview3dClient();"
+  },
+  {
+    "name": "cubicBezier3",
+    "kind": "function",
+    "one_line": "Returns points on a curve from a start to an end point, bent by two control points.",
+    "plain": ["swoosh from here to there", "arc an object over another", "curved flight path", "bend a line with handles"],
+    "technical": ["cubic bezier", "control points"],
+    "related": ["catmullRom3", "Tube3D", "Line3D"],
+    "example": "const arc = cubicBezier3([0,0,0],[0,2,0],[2,2,0],[2,0,0], 32);"
+  },
+  {
+    "name": "fitCamera",
+    "kind": "function",
+    "one_line": "Returns a camera that fits a box of min and max bounds in the frame with padding.",
+    "plain": ["model is too big on screen", "fit the whole object in view", "auto frame the product", "centre the shot on it"],
+    "technical": ["camera framing", "fit to bounds"],
+    "related": ["useModelInfo", "orbit", "turntable", "Scene3D"],
+    "example": "const cam = fitCamera(info().bounds, { fov: 40, padding: 1.2 });"
+  },
+  {
+    "name": "gridInstances",
+    "kind": "function",
+    "one_line": "Lays out rows x cols copies of one object in a flat grid, with optional colours per copy.",
+    "plain": ["many cubes in rows and columns", "wall or floor of blocks", "repeat an object in a grid", "hundreds of copies cheaply"],
+    "technical": ["instancing", "instance matrices"],
+    "related": ["ringInstances", "Mesh", "composeMatrix"],
+    "example": "<Mesh geometry=\"box\" instances={gridInstances(10, 10, 0.5)} material={materials.matte} />"
+  },
+  {
+    "name": "lookAtAngles",
+    "kind": "function",
+    "one_line": "Returns the rotation in degrees that turns an object at one point to face another.",
+    "plain": ["make it face a point", "aim an arrow at something", "turn toward the middle", "which angle points at target"],
+    "technical": ["look-at rotation", "euler angles"],
+    "related": ["ringInstances", "fitCamera", "Mesh"],
+    "example": "const rot = lookAtAngles([0, 0, 0], [1, 0, 1]);"
+  },
+  {
+    "name": "materials",
+    "kind": "function",
+    "one_line": "Ready-made surfaces: chrome, gold, plastic, matte and glass.",
+    "plain": ["what surface looks can i use", "ready made shiny or dull looks", "make it look like metal", "pick a surface style"],
+    "technical": ["material presets", "pbr", "roughness", "albedo", "clearcoat", "sheen", "iridescence", "emissive", "specular", "toon shading"],
+    "related": ["materials.chrome", "materials.gold", "materials.glass", "shaderMaterial"],
+    "example": "<Mesh geometry=\"sphere\" material={materials.chrome} />"
+  },
+  {
+    "name": "materials.chrome",
+    "kind": "setting",
+    "one_line": "Ready-made polished chrome surface: light grey, fully metal, very smooth.",
+    "plain": ["make it mirror shiny", "polished silver metal", "chrome like a car bumper", "reflective liquid metal look", "look like real metal"],
+    "technical": ["metalness", "low roughness", "chrome", "anisotropy"],
+    "related": ["materials.gold", "materials.glass"],
+    "example": "<Mesh geometry=\"sphere\" material={materials.chrome} />"
+  },
+  {
+    "name": "materials.glass",
+    "kind": "setting",
+    "one_line": "Ready-made clear glass surface with a slight blue tint.",
+    "plain": ["make it see through", "looks like a crystal ball", "clear glass object", "bends what is behind it"],
+    "technical": ["transmission", "ior", "refraction", "dispersion"],
+    "related": ["materials.chrome", "materials.gold", "Scene3D.environment"],
+    "example": "<Mesh geometry=\"sphere\" material={materials.glass} />"
+  },
+  {
+    "name": "materials.gold",
+    "kind": "setting",
+    "one_line": "Ready-made gold metal surface.",
+    "plain": ["make it look like gold", "luxury golden trophy look", "shiny yellow metal", "golden award finish"],
+    "technical": ["metallic pbr", "gold preset"],
+    "related": ["materials.chrome", "materials.plastic", "Text3D"],
+    "example": "<Mesh geometry=\"sphere\" material={materials.gold} />"
+  },
+  {
+    "name": "materials.matte",
+    "kind": "setting",
+    "one_line": "Ready-made flat, non-shiny light grey surface.",
+    "plain": ["no shine at all", "chalky clay render look", "dull flat surface", "soft paper like finish"],
+    "technical": ["high roughness", "diffuse surface"],
+    "related": ["materials.plastic", "materials.chrome", "materials"],
+    "example": "<Mesh geometry=\"sphere\" material={materials.matte} />"
+  },
+  {
+    "name": "materials.plastic",
+    "kind": "setting",
+    "one_line": "Ready-made glossy red plastic surface.",
+    "plain": ["looks like a toy", "shiny coloured plastic", "candy red glossy surface", "smooth but not metal"],
+    "technical": ["dielectric", "plastic preset"],
+    "related": ["materials.matte", "materials.gold", "materials"],
+    "example": "<Mesh geometry=\"sphere\" material={materials.plastic} />"
+  },
+  {
+    "name": "orbit",
+    "kind": "function",
+    "one_line": "Returns a camera circling a target at speed radians per frame, at a fixed radius and height.",
+    "plain": ["camera circles the object", "fly around it slowly", "keep rotating the view", "walk around the product"],
+    "technical": ["orbit camera", "radians per frame"],
+    "related": ["turntable", "fitCamera", "Scene3D.camera"],
+    "example": "const cam = orbit(frame(), { radius: 5, height: 1, speed: 0.02 });"
+  },
+  {
+    "name": "pixelSize",
+    "kind": "function",
+    "one_line": "Returns how many pixels wide something of a given 3D size looks from the camera.",
+    "plain": ["how big does it look", "size on screen of object", "scale a label with distance", "match 2d circle to 3d"],
+    "technical": ["projected size", "screen space"],
+    "related": ["projectToScreen", "Scene3D.camera"],
+    "example": "const px = pixelSize(cam, [0, 0, 0], 1, 1080);"
+  },
+  {
+    "name": "previewPathsFrom",
+    "kind": "function",
+    "one_line": "Internal helper that works out the studio 3D preview folders; video code does not call it.",
+    "plain": ["studio preview folder paths", "where preview files are written", "internal preview path helper", "3d preview output directory"],
+    "technical": ["preview paths", "studio internals"],
+    "related": ["createPreview3dClient"],
+    "example": "previewPathsFrom({ entry: \"/app/src/video.tsx\" })"
+  },
+  {
+    "name": "projectToScreen",
+    "kind": "function",
+    "one_line": "Returns the screen x, y and depth of a 3D point, to pin 2D text or shapes to it.",
+    "plain": ["label that follows a 3d part", "arrow pointing at the model", "stick text onto 3d point", "where is it on screen"],
+    "technical": ["3d to 2d projection", "screen coordinates"],
+    "related": ["pixelSize", "Sprite3D", "orbit"],
+    "example": "const p = projectToScreen([0, 1, 0], { camera: cam, width: 1920, height: 1080 });"
+  },
+  {
+    "name": "ringInstances",
+    "kind": "function",
+    "one_line": "Places count copies of one object evenly around a circle, optionally facing the centre.",
+    "plain": ["objects arranged in a circle", "carousel of items", "ring of pillars", "copies all facing inward"],
+    "technical": ["instancing", "radial array"],
+    "related": ["gridInstances", "lookAtAngles", "Mesh"],
+    "example": "<Mesh geometry=\"box\" instances={ringInstances(12, 2, { faceCenter: true })} />"
+  },
+  {
+    "name": "sceneDesc",
+    "kind": "function",
+    "one_line": "Checks and normalises a plain-object description of a 3D scene, for sceneTexture or an SVG embed.",
+    "plain": ["describe a 3d scene as data", "small scene without tags", "data for a screen inside", "check my scene object"],
+    "technical": ["scene description", "serialisable scene graph"],
+    "related": ["sceneTexture", "svgTexture"],
+    "example": "sceneDesc({ camera: { position: [0, 0, 4], target: [0, 0, 0] }, objects: [] })"
+  },
+  {
+    "name": "sceneTexture",
+    "kind": "function",
+    "one_line": "Uses a rendered 3D scene as the picture on another object.",
+    "plain": ["a screen showing another scene", "3d inside a tv", "picture in picture on object", "live monitor on a model"],
+    "technical": ["render to texture", "render target"],
+    "related": ["sceneDesc", "svgTexture", "shaderMaterial"],
+    "example": "sceneTexture({ camera: { position: [0, 0, 4], target: [0, 0, 0] }, objects: [] }, 512, 512)"
+  },
+  {
+    "name": "sdf",
+    "kind": "function",
+    "one_line": "Kit of math-defined solids you merge, cut, twist and colour, then draw with Sdf3D.",
+    "plain": ["sculpt shapes by combining them", "cut and merge solids", "make blobby organic objects", "build a shape from simple parts"],
+    "technical": ["signed distance field", "csg", "constructive solid geometry"],
+    "related": ["Sdf3D", "sdf.sphere", "sdf.union", "sdf.morph"],
+    "example": "<Sdf3D node={sdf.round(sdf.box(1), 0.1)} material={materials.plastic} />"
+  },
+  {
+    "name": "sdf.box",
+    "kind": "function",
+    "one_line": "A box solid from one size or a width, height and depth, with optional rounded corners.",
+    "plain": ["soft rounded cube", "brick or slab piece", "dice like block", "box part for sculpting"],
+    "technical": ["box primitive", "rounded box"],
+    "related": ["sdf.round", "sdf.cylinder"],
+    "example": "sdf.box([1, 0.5, 1], { radius: 0.1 })"
+  },
+  {
+    "name": "sdf.capsule",
+    "kind": "function",
+    "one_line": "A rod with rounded ends between two points.",
+    "plain": ["pill or capsule shape", "stick with round ends", "arm or leg piece", "sausage shaped part"],
+    "technical": ["capsule primitive", "line swept sphere"],
+    "related": ["sdf.sphere", "sdf.cylinder", "sdf.torus"],
+    "example": "sdf.capsule([0, -0.5, 0], [0, 0.5, 0], 0.2)"
+  },
+  {
+    "name": "sdf.cylinder",
+    "kind": "function",
+    "one_line": "A cylinder of a given radius and height, with optional rounded rim.",
+    "plain": ["tin can shape", "coin or disc piece", "round pillar part", "puck with soft rim"],
+    "technical": ["cylinder primitive", "rounded rim bevel"],
+    "related": ["sdf.box", "sdf.capsule", "sdf.round"],
+    "example": "sdf.cylinder(0.5, 1.2, { bevel: 0.05 })"
+  },
+  {
+    "name": "sdf.ellipsoid",
+    "kind": "function",
+    "one_line": "A stretched or squashed ball with its own radius on each axis.",
+    "plain": ["egg shape", "squashed ball", "flattened pebble", "oval blob part"],
+    "technical": ["ellipsoid", "per axis radii"],
+    "related": ["sdf.sphere", "sdf.box"],
+    "example": "sdf.ellipsoid([1, 0.6, 0.8])"
+  },
+  {
+    "name": "sdf.extrudePolygon",
+    "kind": "function",
+    "one_line": "Pulls a 2D outline, with optional holes, into a solid with bevel and puffy dome.",
+    "plain": ["puffy shape from my outline", "thick star with rounded edges", "shape with holes made solid", "inflated cushion from points"],
+    "technical": ["extrude", "polygon with holes", "dome"],
+    "related": ["sdf.extrudeSvg", "Extrude3D", "Polygon3D"],
+    "example": "sdf.extrudePolygon([[0,0],[1,0],[0.5,1]], { depth: 0.2 })"
+  },
+  {
+    "name": "sdf.extrudeSvg",
+    "kind": "function",
+    "one_line": "Turns an SVG path into a thick solid, with bevel and puffy dome.",
+    "plain": ["make my svg logo 3d", "inflate an icon like balloon", "puffy logo", "thick 3d version of icon"],
+    "technical": ["svg path extrusion", "extrusion bevel", "dome"],
+    "related": ["sdf.extrudePolygon", "Extrude3D", "Sdf3D"],
+    "example": "sdf.extrudeSvg(\"M0 0 L1 0 L0.5 1 Z\", { depth: 0.2, bevel: 0.02, dome: 0.1 })"
+  },
+  {
+    "name": "sdf.intersect",
+    "kind": "function",
+    "one_line": "Keeps only the part where two solids overlap.",
+    "plain": ["keep only where they overlap", "trim one shape with another", "lens from two balls", "shared part of two shapes"],
+    "technical": ["boolean intersection", "csg overlap"],
+    "related": ["sdf.subtract", "sdf.union"],
+    "example": "sdf.intersect(sdf.box(1), sdf.sphere(0.7))"
+  },
+  {
+    "name": "sdf.linear",
+    "kind": "function",
+    "one_line": "A colour gradient running from one 3D point to another through colour stops.",
+    "plain": ["colour fades top to bottom", "two colour 3d object", "gradient across the blob", "rainbow from end to end"],
+    "technical": ["linear gradient", "colour stops"],
+    "related": ["sdf.radial", "sdf.polar", "sdf.zones"],
+    "example": "sdf.linear([0,-1,0], [0,1,0], [[0, \"#38bdf8\"], [1, \"#f472b6\"]])"
+  },
+  {
+    "name": "sdf.morph",
+    "kind": "function",
+    "one_line": "Blends one solid into another as t goes from 0 to 1, with an optional swirl (bulge).",
+    "plain": ["turn a ball into donut", "one shape melts into another", "transform between two objects", "animated shape change"],
+    "technical": ["shape morphing", "sdf interpolation"],
+    "related": ["sdf.union", "sdf.linear", "Sdf3D"],
+    "example": "sdf.morph(sdf.sphere(1), sdf.torus(1, 0.3), frame() / 60)"
+  },
+  {
+    "name": "sdf.polar",
+    "kind": "function",
+    "one_line": "Colour that changes with the angle around a point in the front-facing (XY) plane.",
+    "plain": ["colour wheel on a ring", "stripes going around a circle", "pie slice colouring", "rainbow donut"],
+    "technical": ["angular gradient", "conic gradient"],
+    "related": ["sdf.radial", "sdf.zones", "sdf.torus"],
+    "example": "sdf.polar([[0, \"#ef4444\"], [0.5, \"#22c55e\"], [1, \"#3b82f6\"]])"
+  },
+  {
+    "name": "sdf.radial",
+    "kind": "function",
+    "one_line": "A colour gradient that spreads outward from a point over a radius.",
+    "plain": ["colour spreading from the middle", "hot centre cool edges", "bullseye style colouring", "one spot fading outwards"],
+    "technical": ["radial gradient", "colour stops"],
+    "related": ["sdf.linear", "sdf.polar"],
+    "example": "sdf.radial([0, 0, 0], 1, [[0, \"#fde68a\"], [1, \"#1e293b\"]])"
+  },
+  {
+    "name": "sdf.round",
+    "kind": "function",
+    "one_line": "Rounds off the edges of a solid by adding a radius to it, which also makes it slightly bigger.",
+    "plain": ["edges are too sharp", "make corners smooth and soft", "puff a shape up slightly", "pebble like smoothing"],
+    "technical": ["sdf offset", "fillet"],
+    "related": ["sdf.box", "sdf.union", "sdf.twist"],
+    "example": "sdf.round(sdf.box(1), 0.15)"
+  },
+  {
+    "name": "sdf.sphere",
+    "kind": "function",
+    "one_line": "A ball of a given radius, optionally coloured.",
+    "plain": ["plain ball piece", "round blob to merge", "bubble part", "dot shaped solid"],
+    "technical": ["sphere primitive", "radius"],
+    "related": ["sdf.ellipsoid", "sdf.box", "Sdf3D"],
+    "example": "sdf.sphere(1, \"#ffffff\")"
+  },
+  {
+    "name": "sdf.subtract",
+    "kind": "function",
+    "one_line": "Cuts one solid out of another, with an optional soft edge.",
+    "plain": ["poke a hole in it", "scoop a bite out", "carve one shape from another", "hollow out a bowl"],
+    "technical": ["boolean difference", "csg cut"],
+    "related": ["sdf.union", "sdf.intersect"],
+    "example": "sdf.subtract(sdf.box(1), sdf.sphere(0.6), { smooth: 0.1 })"
+  },
+  {
+    "name": "sdf.torus",
+    "kind": "function",
+    "one_line": "A donut solid from a ring radius and a tube thickness, its hole facing the camera.",
+    "plain": ["donut shape", "tyre or inner tube", "thick hoop to merge", "chunky ring part"],
+    "technical": ["torus primitive", "major minor radius"],
+    "related": ["sdf.capsule", "sdf.cylinder", "Mesh"],
+    "example": "sdf.torus(1, 0.3, \"#f59e0b\")"
+  },
+  {
+    "name": "sdf.transform",
+    "kind": "function",
+    "one_line": "Moves, rotates (degrees) or scales one solid inside a shape tree.",
+    "plain": ["shift one part sideways", "tilt a piece of the sculpture", "stretch one of the pieces", "where each part goes"],
+    "technical": ["translate rotate scale", "local transform"],
+    "related": ["sdf.union", "sdf.twist", "sdf.round"],
+    "example": "sdf.transform(sdf.sphere(0.5), { translate: [1, 0, 0], scale: 2 })"
+  },
+  {
+    "name": "sdf.twist",
+    "kind": "function",
+    "one_line": "Twists a solid around the x, y or z axis; the angle is radians per unit of length.",
+    "plain": ["twisted candy stick", "corkscrew a shape", "wring it like a towel", "spiral column"],
+    "technical": ["twist deformer", "radians per unit"],
+    "related": ["sdf.transform", "sdf.round", "sdf.box"],
+    "example": "sdf.twist(sdf.box([0.4, 2, 0.4]), \"y\", 3)"
+  },
+  {
+    "name": "sdf.union",
+    "kind": "function",
+    "one_line": "Merges several solids into one; smooth melts the joins and colorBlend mixes their colours.",
+    "plain": ["glue shapes into one", "liquid drops joining together", "soft join between parts", "stack parts into a figure"],
+    "technical": ["smooth union", "csg merge", "metaballs"],
+    "related": ["sdf.subtract", "sdf.intersect", "sdf.morph"],
+    "example": "sdf.union([sdf.sphere(1), sdf.sphere(0.7)], { smooth: 0.4, colorBlend: 0.004 })"
+  },
+  {
+    "name": "sdf.zones",
+    "kind": "function",
+    "one_line": "Paints soft round colour patches onto a solid over a base colour.",
+    "plain": ["paint spots on the blob", "coloured patches like a cow", "highlight one area in colour", "splotches of another colour"],
+    "technical": ["vertex painting", "colour zones"],
+    "related": ["sdf.radial", "sdf.polar"],
+    "example": "sdf.zones(\"#e5e7eb\", [{ position: [0.5, 0, 0], radius: 0.4, color: \"#f97316\" }])"
+  },
+  {
+    "name": "shaderMaterial",
+    "kind": "function",
+    "one_line": "A surface drawn by your own WGSL fragment shader, with uniforms and time; GPU renderer only.",
+    "plain": ["write my own surface effect", "hologram or scanline look", "animated pattern on a shape", "custom gpu code for colour"],
+    "technical": ["wgsl", "fragment shader", "uniforms"],
+    "related": ["materials", "sceneTexture", "Mesh"],
+    "example": "<Mesh geometry=\"sphere\" material={shaderMaterial(\"fn shade_custom(input: CustomInput) -> vec4f { return vec4f(input.uv, 1.0, 1.0); }\", { time: frame() / 30 })} />"
+  },
+  {
+    "name": "svgTexture",
+    "kind": "function",
+    "one_line": "Turns SVG markup into a picture you can wrap onto a 3D object.",
+    "plain": ["put a logo on a box", "write text on a surface", "wrap a drawing around it", "label on a bottle"],
+    "technical": ["vector texture", "uv map"],
+    "related": ["sceneTexture", "Sprite3D", "Mesh"],
+    "example": "svgTexture('<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"64\" height=\"64\"><rect width=\"64\" height=\"64\" fill=\"#38bdf8\"/></svg>', 512, 512, { wrap: \"clamp\" })"
+  },
+  {
+    "name": "turntable",
+    "kind": "function",
+    "one_line": "Returns a camera that circles the target exactly once over the given number of frames.",
+    "plain": ["show all sides of product", "one full spin around it", "360 degree view", "loop that rotates once"],
+    "technical": ["full revolution camera", "orbit camera"],
+    "related": ["orbit", "fitCamera", "Scene3D"],
+    "example": "const cam = turntable(frame(), 120, { radius: 4.5, height: 1.2 });"
+  },
+  {
+    "name": "useModelInfo",
+    "kind": "function",
+    "one_line": "Reads a model file and tells you its animation clips, cameras, lights, materials, parts and size.",
+    "plain": ["what is inside my model", "list the animations in it", "how big is this model", "names of the parts"],
+    "technical": ["gltf metadata", "model bounds"],
+    "related": ["Mesh", "fitCamera"],
+    "example": "const info = useModelInfo(\"assets/car.glb\"); const clips = info().clips;"
+  }
+]

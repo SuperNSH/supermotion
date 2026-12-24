@@ -18,15 +18,16 @@ use crate::{
     ImageFormat, MotionBlur, Progress, RenderJob, Renderer, Segments, StillJob, audio_qa,
     batch::{self, BatchJob},
     bundle::{CompileOptions, compile_with},
-    capture, compositions_with, doctor,
+    capture, catalogue, compositions_with, doctor,
     exact::{ExactOptions, Server},
+    find::Finder,
     init::{Aspect, Style, Template, listing, scaffold_styled},
     mcp, render, render_audio, render_frames, render_still, report, review, runner, scale_to, skill,
     timespec::{self, TimeList, TimePoint, TimeRange},
     voice,
     watch::{Entry, snapshot},
 };
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap::{Args, Parser, Subcommand, ValueEnum, builder::PossibleValuesParser, value_parser};
 use nsh_media::{Backend, Codec, Container, Hardware, PixelFormat, Preset, Tune, probe, resolve_hardware};
 use serde_json::{Value, json};
 
@@ -63,6 +64,9 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Say what you want in your own words and get the component, effect, setting or command for it, with an
+    /// example to paste. Exits 1 when a need has no match.
+    Find(FindArgs),
     /// Scaffold a project in DIR (default: the current directory).
     Init {
         /// Where to write video.tsx, nsh.json, README.md and .gitignore.
@@ -808,6 +812,31 @@ struct BatchArgs {
 }
 
 #[derive(Args)]
+struct FindArgs {
+    #[arg(
+        required_unless_present_any = ["more", "list"],
+        conflicts_with = "list",
+        help = "What you want, such as \"shiny metal\" or \"HDRI\"."
+    )]
+    need: Option<String>,
+    #[arg(
+        long = "need",
+        value_name = "NEED",
+        conflicts_with = "list",
+        help = "Another need to answer in the same run."
+    )]
+    more: Vec<String>,
+    #[arg(long, value_parser = PossibleValuesParser::new(catalogue::KINDS.iter().copied()), help = "Answer with this kind only.")]
+    kind: Option<String>,
+    #[arg(long, default_value_t = 3, value_parser = value_parser!(u8).range(1..), help = "Matches for each need.")]
+    limit: u8,
+    #[arg(long, help = "Print every name with its one line.")]
+    list: bool,
+    #[arg(long, help = "Print one JSON object.")]
+    json: bool,
+}
+
+#[derive(Args)]
 struct DoctorArgs {
     #[arg(long, help = "Print one JSON object per check, then a result.")]
     json: bool,
@@ -1258,6 +1287,10 @@ impl From<HardwareArg> for Hardware {
     }
 }
 
+pub fn command() -> clap::Command {
+    <Cli as clap::CommandFactory>::command()
+}
+
 pub fn run(extensions: Extensions) -> ExitCode {
     let command = std::thread::Builder::new()
         .name("supermotion-command".into())
@@ -1321,6 +1354,7 @@ fn command_json(command: &Cmd) -> bool {
         Cmd::Inspect(args) => args.json,
         Cmd::Batch(args) => args.json,
         Cmd::Doctor(args) => args.json,
+        Cmd::Find(args) => args.json,
         Cmd::Check(args) => args.json,
         Cmd::Timeline(args) => args.json,
         Cmd::Capture(args) => args.json,
@@ -1376,6 +1410,7 @@ fn entry_of(command: &Cmd) -> Option<&Path> {
         | Cmd::Diff(_)
         | Cmd::Skill(_)
         | Cmd::Doctor(_)
+        | Cmd::Find(_)
         | Cmd::Voice(_)
         | Cmd::Voices
         | Cmd::Transcribe(_)
@@ -1426,6 +1461,7 @@ fn dispatch(command: Cmd, cancel: &Cancel, extensions: &Extensions) -> Result<Ex
         remote::install(access);
     }
     match command {
+        Cmd::Find(args) => run_find(args),
         Cmd::Init { dir, force, template, format, style, list } => {
             if list {
                 out!("{}", listing());
@@ -2913,6 +2949,83 @@ pub(crate) fn watch_decision(changed: &[PathBuf], in_runner: bool) -> (bool, boo
 
 fn preview_output() -> PathBuf {
     std::env::temp_dir().join("supermotion").join(format!("preview-{}.mp4", std::process::id()))
+}
+
+fn run_find(args: FindArgs) -> Result<ExitCode, Error> {
+    let finder = Finder::load().map_err(Error::engine)?;
+    let kind = args.kind.as_deref();
+    if args.list {
+        let mut listed: Vec<_> = finder.entries().filter(|entry| kind.is_none_or(|kind| entry.kind == kind)).collect();
+        listed.sort_by(|a, b| a.name.cmp(&b.name));
+        if args.json {
+            let entries: Vec<_> = listed
+                .iter()
+                .map(|entry| json!({ "name": entry.name, "kind": entry.kind, "one_line": entry.one_line }))
+                .collect();
+            report::emit(&json!({ "type": "find", "entries": entries }));
+        } else {
+            for entry in listed {
+                out!("{} ({}): {}", entry.name, entry.kind, entry.one_line);
+            }
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+    let needs: Vec<String> = args.need.into_iter().chain(args.more).collect();
+    let answers: Vec<_> = needs.iter().map(|need| (need, finder.find(need, kind, usize::from(args.limit)))).collect();
+    let status =
+        if answers.iter().any(|(_, answer)| answer.matches.is_empty()) { ExitCode::FAILURE } else { ExitCode::SUCCESS };
+    if args.json {
+        let results: Vec<_> = answers
+            .iter()
+            .map(|(need, answer)| {
+                let matches: Vec<_> = answer
+                    .matches
+                    .iter()
+                    .map(|entry| {
+                        json!({
+                            "name": entry.name,
+                            "kind": entry.kind,
+                            "one_line": entry.one_line,
+                            "example": entry.example,
+                            "related": entry.related,
+                        })
+                    })
+                    .collect();
+                let terms: Vec<_> =
+                    answer.terms.iter().map(|term| json!({ "term": term.term, "line": term.line })).collect();
+                let unsupported: Vec<_> = answer
+                    .unsupported
+                    .iter()
+                    .map(|absent| json!({ "absent": absent.absent, "nearest": absent.nearest, "note": absent.note }))
+                    .collect();
+                json!({ "need": need, "terms": terms, "matches": matches, "unsupported": unsupported })
+            })
+            .collect();
+        report::emit(&json!({ "type": "find", "results": results }));
+        return Ok(status);
+    }
+    for (index, (need, answer)) in answers.iter().enumerate() {
+        if answers.len() > 1 {
+            out!("{}{need}:", if index == 0 { "" } else { "\n" });
+        }
+        for term in &answer.terms {
+            out!("{}: {}.", term.term, term.line);
+        }
+        for absent in &answer.unsupported {
+            out!("Not supported: {}. Nearest: {} ({}).", absent.absent, absent.nearest.join(", "), absent.note);
+        }
+        if answer.matches.is_empty() && answer.unsupported.is_empty() {
+            out!("No match for \"{need}\". Try other words, or run supermotion find --list.");
+        }
+        for (place, entry) in answer.matches.iter().enumerate() {
+            out!("{}. {} ({}): {}", place + 1, entry.name, entry.kind, entry.one_line);
+            out!("   {}", entry.example.replace('\n', "\n   "));
+            if !entry.related.is_empty() {
+                out!("   see also: {}", entry.related.join(", "));
+            }
+        }
+    }
+    Ok(status)
 }
 
 fn run_skill(args: SkillArgs) -> Result<(), Error> {
