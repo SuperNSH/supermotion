@@ -68,6 +68,7 @@ Limits: `Icon` takes `path` or `svg` (no icon library is bundled). `ListReveal` 
 | `lower-third-pill` | `import { LowerThirdPill } from "./components/lower-third-pill"` | Rounded name pill: `name, role?, avatar?, variant? = soft|glass|outline, theme?, durationInFrames?`. |
 | `lower-third-reveal` | `import { LowerThirdReveal } from "./components/lower-third-reveal"` | Name wiped up from behind a mask: `name, role?, theme?, durationInFrames?`. |
 | `headline-slam` | `import { HeadlineSlam } from "./components/headline-slam"` | Full-frame headline that slams in: `headline` (at most 40 characters), `theme?, durationInFrames?`. |
+| `title-lockup` | `import { TitleLockup } from "./components/title-lockup"` | Full-frame label, headline and subline: `headline, label?, subline?, theme?, durationInFrames?`. |
 
 ### Sizes: `useUnit()`
 
