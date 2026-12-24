@@ -1,6 +1,11 @@
 import { mount, View } from "nsh";
 import {
   AbsoluteFill,
+  Aurora,
+  Loop,
+  SeamlessLoop,
+  useCurrentFrame,
+  useUnit,
   Badge,
   Comparison,
   Composition,
@@ -137,6 +142,59 @@ function BadIcon() {
   );
 }
 
+function Units() {
+  const px = useUnit();
+  return (
+    <AbsoluteFill style={{ backgroundColor: "#000000" }}>
+      <View style={{ width: px(100), height: px(100), backgroundColor: "#00ff00" }} />
+    </AbsoluteFill>
+  );
+}
+
+function Ramp() {
+  const frame = useCurrentFrame();
+  const value = () => 100 + frame();
+  return <AbsoluteFill style={{ backgroundColor: `rgb(${value()}, ${value()}, ${value()})` }} />;
+}
+
+function Seamless() {
+  return (
+    <SeamlessLoop durationInFrames={60} blendFrames={20}>
+      <Ramp />
+    </SeamlessLoop>
+  );
+}
+
+function SeamlessAurora() {
+  return (
+    <SeamlessLoop durationInFrames={60} blendFrames={20}>
+      <Aurora />
+    </SeamlessLoop>
+  );
+}
+
+function RestartingAurora() {
+  return (
+    <Loop durationInFrames={60}>
+      <Aurora />
+    </Loop>
+  );
+}
+
+function SeamlessBadBlend() {
+  return (
+    <SeamlessLoop durationInFrames={60} blendFrames={60}>
+      <Ramp />
+    </SeamlessLoop>
+  );
+}
+
+mount(() => <Composition id="unit-portrait" width={1080} height={1920} fps={30} durationInFrames={30} component={Units} />);
+mount(() => <Composition id="unit-4k" width={3840} height={2160} fps={30} durationInFrames={30} component={Units} />);
+mount(() => <Composition id="seamless" width={320} height={180} fps={30} durationInFrames={180} component={Seamless} />);
+mount(() => <Composition id="seamless-aurora" width={320} height={180} fps={30} durationInFrames={180} component={SeamlessAurora} />);
+mount(() => <Composition id="loop-aurora" width={320} height={180} fps={30} durationInFrames={180} component={RestartingAurora} />);
+mount(() => <Composition id="seamless-bad" width={320} height={180} fps={30} durationInFrames={60} component={SeamlessBadBlend} />);
 mount(() => <Composition id="badge" width={1920} height={1080} fps={30} durationInFrames={60} component={Badges} />);
 mount(() => <Composition id="badge-leaves" width={1920} height={1080} fps={30} durationInFrames={60} component={BadgeLeaves} />);
 mount(() => <Composition id="lower-third" width={1920} height={1080} fps={30} durationInFrames={60} component={LowerThirds} />);

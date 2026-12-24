@@ -100,6 +100,7 @@ const PLINTH_TOP = 0.25;
 
 ### The Loop
 1. **Scaffold:** `supermotion init my-video [--template NAME] [--format 16:9|9:16|1:1] [--style STYLE]`. (`supermotion init --list` lists all 20 templates.)
+- **Ready-made pieces:** `supermotion add --list`, then `supermotion add <name>` copies the source into `components/` to edit (`reference/blocks.md`).
 2. **Verify mount:** `supermotion compositions my-video/video.tsx` must print your composition id (it does not run component bodies).
 3. **Check & storyboard:** Run `supermotion check my-video/video.tsx` (fix all `MOTION_E*` errors) and `supermotion strip my-video/video.tsx -o out/board.png --every 1s --cols 6`.
 4. **Inspect key stills:** Run `mkdir -p out` first (renders never create parent folders), then:

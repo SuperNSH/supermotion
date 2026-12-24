@@ -1963,3 +1963,86 @@ fn add_lists_the_official_items_and_answers_in_json() {
     let failed: serde_json::Value = serde_json::from_str(&stdout).expect("JSON");
     assert!(!ok && failed["type"] == "error", "{stdout}");
 }
+
+#[cfg(unix)]
+#[test]
+fn the_changelog_recipe_turns_git_tags_into_the_changelog_template_props() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let page = std::fs::read_to_string(root.join("skills/supermotion/reference/review.md")).unwrap();
+    let (_, after) = page.split_once("### Changelog from git tags").expect("the recipe");
+    let (_, fenced) = after.split_once("```sh\n").expect("a shell block");
+    let (recipe, _) = fenced.split_once("```").expect("the block closes");
+    let (make_props, render) = recipe.split_once("supermotion render ").expect("the render line");
+    assert!(render.contains("--props @props.json"), "{render}");
+
+    let dir = scratch("changelog-recipe");
+    let shell = |script: &str| {
+        let output = run(Command::new("sh")
+            .args(["-euc", script])
+            .current_dir(dir.path())
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_NAME", "a")
+            .env("GIT_AUTHOR_EMAIL", "a@example.com")
+            .env("GIT_COMMITTER_NAME", "a")
+            .env("GIT_COMMITTER_EMAIL", "a@example.com"));
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    };
+    shell(
+        r#"git init -q
+for n in 1 2 3 4 5 6; do
+  GIT_COMMITTER_DATE="2026-0$n-10T12:00:00Z" git commit -q --allow-empty -m "Release $n adds \"quoted\" things and a very long sentence that runs well past sixty characters"
+  git tag "v1.$n.0"
+done"#,
+    );
+    shell(make_props);
+    let props: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.path().join("props.json")).unwrap()).unwrap();
+    assert_eq!(props["version"], "1.6.0");
+    assert_eq!(props["date"], "2026-06-10");
+    let changes = props["changes"].as_array().unwrap();
+    assert_eq!(changes.len(), 5);
+    assert!(changes[0].as_str().unwrap().starts_with("v1.6.0: Release 6 adds \"quoted\""), "{changes:?}");
+
+    let project = dir.path().join("video");
+    let output = run(Command::new(binary()).arg("init").arg(&project).args(["--template", "changelog"]));
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let out = dir.path().join("still.png");
+    let output = run(Command::new(binary())
+        .current_dir(dir.path())
+        .arg("still")
+        .arg(project.join("video.tsx"))
+        .args(["--frame", "end", "--scale", "0.25", "--props", "@props.json", "-o"])
+        .arg(&out));
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+}
+
+#[test]
+fn a_seamless_loop_renders_the_same_from_any_worker_count_and_start_frame() {
+    let dir = scratch("seamless-workers");
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/blocks/blocks.tsx");
+    let frames = |out: &str, extra: &[&str]| {
+        let out = dir.path().join(out);
+        let output = run(Command::new(binary())
+            .arg("frames")
+            .arg(&fixture)
+            .arg("-o")
+            .arg(&out)
+            .args(["--composition", "seamless-aurora", "--renderer", "cpu"])
+            .args(extra));
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let mut written: Vec<(std::ffi::OsString, Vec<u8>)> = std::fs::read_dir(out)
+            .unwrap()
+            .map(|entry| entry.unwrap())
+            .map(|entry| (entry.file_name(), std::fs::read(entry.path()).unwrap()))
+            .collect();
+        written.sort();
+        written
+    };
+    let one = frames("one", &["--concurrency", "1", "--frames", "0..70"]);
+    assert_eq!(one.len(), 71);
+    assert_eq!(frames("four", &["--concurrency", "4", "--frames", "0..70"]), one);
+    let late = frames("late", &["--concurrency", "4", "--frames", "49..70"]);
+    assert_eq!(late.len(), 22);
+    assert!(late.iter().all(|frame| one.contains(frame)), "a render that starts inside the blend differs");
+}

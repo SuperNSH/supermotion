@@ -199,3 +199,17 @@ The shortcut list is searchable and rebinds keys; a key that is taken says by wh
 | `showreel` | `neobrutal-zine` | `signature` |
 | `social` | `tactile-candy` | — |
 | `stats` | `signal-magazine` | `year`, `frames`, `videos`, `templates` |
+
+### Changelog from git tags
+
+Run in the repository whose tags are the releases. The last five tags become the five rows, newest first; the newest one gives the version and date. It needs `git` and `jq`, and at least one tag.
+
+```sh
+git for-each-ref refs/tags --sort=-creatordate --count=5 \
+  --format='%(refname:short)%09%(creatordate:short)%09%(subject)' |
+  jq -Rn '[inputs | split("\t")]
+    | {version: (.[0][0] | ltrimstr("v")), date: .[0][1], changes: map("\(.[0]): \(.[2])"[0:60])}' > props.json
+supermotion render video/video.tsx --props @props.json -o changelog.mp4
+```
+
+`video` is a project from `supermotion init video --template changelog`. A change is cut to 60 characters and a version may have at most 16. Each row is badged with its tag.

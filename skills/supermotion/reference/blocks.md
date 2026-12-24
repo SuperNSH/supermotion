@@ -16,6 +16,7 @@ Common props (`BlockBase`): `durationInFrames` (fades out over its last 12 frame
 | Export | Key Props | Draws |
 |---|---|---|
 | `DEFAULT_BLOCK_THEME` | `BlockTheme` | Default fallback block palette. |
+| `useUnit` | — | Returns `(points) => pixels` for this frame; see below. |
 | `BrowserFrame` | `url?, theme?: "auto" \| "dark" \| "light", children?` | Browser window with traffic lights and address bar around `children`. |
 | `PhoneFrame` | `theme?: "auto" \| "dark" \| "light", children?` | Phone bezel around `children`. |
 | `LaptopFrame` | `children?` | Laptop lid and base around `children`. |
@@ -49,6 +50,18 @@ Common props (`BlockBase`): `durationInFrames` (fades out over its last 12 frame
 | `qrMatrix` | `(value, ecc?) => boolean[][]` | Raw QR boolean matrix. |
 
 Limits: `Icon` takes `path` or `svg` (no icon library is bundled). `ListReveal` caps at 7 rows, `Milestones` at 5 vertical / 6 horizontal, `Countdown` at 99 s, `QrCode` at version 10. Place `Cursor` and `Connector` in the same parent as the targets they point at.
+
+### Copy-in items (`supermotion add`)
+
+`supermotion add <name>` writes an item's source to `components/` and records it in `supermotion.lock.json`; the file is yours to edit. `--list` shows what there is, `--dry-run` writes nothing, `--force` replaces a file you changed.
+
+| Item | Import | Draws |
+|---|---|---|
+| `divider` | `import { Divider } from "./components/divider"` | A rounded line that draws itself from the middle: `color?, width? = 480, thickness? = 4, drawInFrames? = 20`. |
+
+### Sizes: `useUnit()`
+
+`const px = useUnit(); px(48)` gives 48 points on a frame whose short side is 1080, scaled with `min(width, height) / 1080` and rounded, as the blocks above are.
 
 ## 2. Code & Terminal
 
