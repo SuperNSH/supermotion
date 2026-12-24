@@ -12,6 +12,12 @@ A render compiles the TSX to QuickJS bytecode, steps the composition on an NSH e
 clock, paints its view tree with Skia (on the CPU, or with Ganesh on the GPU; see `--renderer`), and
 pipes straight RGBA frames to ffmpeg or the platform encoder. The worker count never changes a pixel.
 
+supermotion is free under the MIT licence ([LICENSE](LICENSE); the bundled fonts keep their own, [NOTICE.md](NOTICE.md)).
+A render needs no browser and no Chromium: Skia paints the frames ([crates/nsh-render](crates/nsh-render)). `capture` is
+the command that drives a headless browser, and the legacy `preview --exact` shows its page in yours. `ffmpeg` is needed
+unless the platform's own encoder writes the video (`--encoder native`), and some inputs and outputs need it either way:
+see [Install](#install).
+
 Status: **in development**, with no versioned release yet. Every push to `master` replaces the
 [latest build](https://github.com/SuperNSH/supermotion/releases/tag/latest). It is tested on macOS; the Linux and Windows builds are tested by CI only.
 
@@ -80,9 +86,8 @@ not change this build until the pin is moved on purpose.
 `ffmpeg` and `ffprobe` are runtime dependencies (not linked). They must be on `PATH`, or point `FFMPEG` and `FFPROBE` at the
 binaries. macOS: `brew install ffmpeg`. Windows: `choco install ffmpeg`. They are needed for:
 
-- `inspect` (ffprobe, or a composition frame's display list);
-- `timeline` (scenes and clips);
-- `capture` (a web page into `page.png`, `tokens.json` and `visible-text.txt`);
+- `inspect` of a video file (ffprobe);
+- GIF, WebP, APNG, AV1 and sound-only output (`.wav`, `.mp3`, `.m4a`), and WebP stills;
 - `<Video>` clips, whichever encoder writes the video, except H.264, HEVC and ProRes clips on macOS;
 - `--encoder ffmpeg`, and `--encoder auto` while ffmpeg is installed;
 - Opus audio clips on Windows and Linux;
@@ -195,7 +200,7 @@ Writes a PNG contact sheet labelled with each frame number and timestamp (up to 
 
 ### `supermotion check <entry> [--scale F] [--json] [--frames RANGE] [--every DUR|N] [--fail-on warning] [--safe-area] [--caption-zone [PCT]] [--snapshots DIR]`
 
-Renders at reduced scale (default `0.25`) and flags clipped, tiny or overlapping text, low contrast (with a `suggestedColor` that passes), text shown too briefly to read, NaN or infinite values in the display list, blank or frozen spans, localized pops and one-frame glitches (with `--crop x,y,w,h`), missing glyphs, audio that is unreadable, silent or off the video's length, SVG animation that is drawn still (`MOTION_W017`), native views the render leaves unpainted, images that are not drawn (`MOTION_E007`), and style keys or values NSH ignores, such as `colr` or `width: "40px"`, with the file, line and nearest key (`MOTION_W016`). Codes are `MOTION_E*` / `MOTION_W*`. Most findings carry a `fix` line naming the change that clears them. `--safe-area` and `--caption-zone` add the title-safe and caption checks; `--snapshots DIR` writes a cropped PNG of each finding. `--renderer`, `--system-fonts` and `--timeout` work as in `render`. Exits 1 when any error is found, or any finding with `--fail-on warning`.
+Renders at reduced scale (default `0.25`) and flags clipped, tiny or overlapping text, low contrast (with a `suggestedColor` that passes), text shown too briefly to read, NaN or infinite values in the display list, blank or frozen spans, localized pops and one-frame glitches (with `--crop x,y,w,h`), missing glyphs, audio that is unreadable, silent or off the video's length, SVG animation that is drawn still (`MOTION_W017`), native views the render leaves unpainted, images that are not drawn (`MOTION_E007`), and style keys or values NSH ignores, such as `colr` or `width: "40px"`, with the file, line and nearest key (`MOTION_W016`), and props a supermotion component does not have, such as `<LowerThird titel="..">`, or a misspelled key in `material={{ roughnes: 0.2 }}`, with the file, line and nearest name (`MOTION_E008`; `render` does not stop on them). A misspelled required prop makes the component throw, so `check` prints no report: the `MOTION_E008` lines follow the runtime error instead. It also screens for flashing that can harm some viewers: more than 3 flashes, or saturated-red flashes, in any second over more than a quarter of a third-by-third window of the frame (`MOTION_W018`, after the thresholds of WCAG 2.3.1, and a red too dim to show, such as `#400000`, is not counted; a screening aid, not a certification). That needs every frame, so `--every` above 1 skips it and `check` says so. A `<Captions>` page that takes more than 20 characters a second to read is `MOTION_W019`; `--max-cps N` changes the limit. Codes are `MOTION_E*` / `MOTION_W*`. Most findings carry a `fix` line naming the change that clears them. `--safe-area` and `--caption-zone` add the title-safe and caption checks; `--snapshots DIR` writes a cropped PNG of each finding. `--renderer`, `--system-fonts` and `--timeout` work as in `render`. Exits 1 when any error is found, or any finding with `--fail-on warning`.
 
 ### `supermotion timeline <entry> [--composition ID] [--props JSON] [--json]`
 

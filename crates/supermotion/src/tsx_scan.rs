@@ -27,13 +27,13 @@ impl SourceFile {
         Some(Self { name, text, kind })
     }
 
-    fn parse<T>(&self, visit: impl FnOnce(&Program<'_>) -> T) -> Option<T> {
+    pub(crate) fn parse<T>(&self, visit: impl FnOnce(&Program<'_>) -> T) -> Option<T> {
         let allocator = Allocator::default();
         let parsed = Parser::new(&allocator, &self.text, self.kind).parse();
         parsed.diagnostics.is_empty().then(|| visit(&parsed.program))
     }
 
-    fn location(&self, span: Span) -> String {
+    pub(crate) fn location(&self, span: Span) -> String {
         let (line, column, _) = self.line_at(span);
         format!("{}:{line}:{column}", self.name)
     }
@@ -132,7 +132,7 @@ impl<'a> Visit<'a> for ClassNames {
     }
 }
 
-fn attribute_name<'a>(attribute: &JSXAttribute<'a>) -> Option<&'a str> {
+pub(crate) fn attribute_name<'a>(attribute: &JSXAttribute<'a>) -> Option<&'a str> {
     match &attribute.name {
         JSXAttributeName::Identifier(name) => Some(name.name.as_str()),
         JSXAttributeName::NamespacedName(_) => None,
@@ -217,7 +217,7 @@ fn import_sites(program: &Program<'_>, name: &str) -> Vec<(String, Span)> {
     sites
 }
 
-fn export_name<'a>(name: &'a ModuleExportName<'_>) -> &'a str {
+pub(crate) fn export_name<'a>(name: &'a ModuleExportName<'_>) -> &'a str {
     match name {
         ModuleExportName::IdentifierName(name) => name.name.as_str(),
         ModuleExportName::IdentifierReference(name) => name.name.as_str(),

@@ -497,6 +497,9 @@ struct CheckArgs {
     /// Write a cropped PNG of each finding with a frame to DIR, named finding-NN-CODE.png.
     #[arg(long, value_name = "DIR")]
     snapshots: Option<PathBuf>,
+    /// Flag a caption page that needs more than N characters a second to read (20 unless given).
+    #[arg(long, value_name = "N")]
+    max_cps: Option<f64>,
     /// Painter: auto paints heavy frames (4K, motion blur, filters, shaders) on the GPU when there is one; cpu or gpu
     /// forces one, and gpu fails without a GPU.
     #[arg(long, value_enum, default_value = "auto")]
@@ -1994,7 +1997,13 @@ fn run_check(args: CheckArgs, extensions: &Extensions) -> Result<ExitCode, Error
     source.system_fonts = args.system_fonts;
     source.delay_timeout = args.timeout.unwrap_or(source.delay_timeout);
     system_fonts_note(args.system_fonts);
-    let options = check_options(args.frames, args.every, args.safe_area, args.caption_zone, args.snapshots)?;
+    let mut options = check_options(args.frames, args.every, args.safe_area, args.caption_zone, args.snapshots)?;
+    if let Some(limit) = args.max_cps {
+        if !(limit.is_finite() && limit > 0.0) {
+            return Err(Error::invalid(format!("--max-cps takes a number above 0, got {limit}")));
+        }
+        options.max_cps = Some(limit);
+    }
     let report = review::check_with(&source, &options)?;
     let fail_on_warning = args.fail_on == FailOnArg::Warning;
     if args.json {
@@ -2021,7 +2030,7 @@ pub(crate) fn check_options(
             }
         })
         .transpose()?;
-    Ok(review::CheckOptions { frames, every, safe_area, caption_zone, snapshots })
+    Ok(review::CheckOptions { frames, every, safe_area, caption_zone, snapshots, max_cps: None })
 }
 
 fn print_check(report: &review::CheckReport) {
@@ -2052,6 +2061,9 @@ fn print_check(report: &review::CheckReport) {
         if let Some(path) = &finding.snapshot {
             out!("  {:<33} snapshot {}", "", path.display());
         }
+    }
+    for note in &report.notes {
+        out!("note: {note}");
     }
     out!("{} errors, {} warnings", report.errors(), report.warnings());
 }
@@ -2088,7 +2100,7 @@ pub(crate) fn check_json(report: &review::CheckReport, fail_on_warning: bool) ->
             entry
         })
         .collect();
-    json!({
+    let mut result = json!({
         "type": "result",
         "command": "check",
         "passed": check_passed(report, fail_on_warning),
@@ -2101,7 +2113,11 @@ pub(crate) fn check_json(report: &review::CheckReport, fail_on_warning: bool) ->
         "errors": report.errors(),
         "warnings": report.warnings(),
         "findings": findings,
-    })
+    });
+    if !report.notes.is_empty() {
+        result["notes"] = json!(report.notes);
+    }
+    result
 }
 
 fn run_diff(args: DiffArgs) -> Result<ExitCode, Error> {

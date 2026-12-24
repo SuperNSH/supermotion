@@ -1,0 +1,72 @@
+pub(crate) fn nearest<'a>(input: &str, known: impl IntoIterator<Item = &'a str>) -> Option<&'a str> {
+    let typed = input.to_lowercase();
+    let allowed = (typed.chars().count() / 4).max(1);
+    let mut typo: Option<(usize, &str)> = None;
+    let mut part: Option<&str> = None;
+    for name in known {
+        let lower = name.to_lowercase();
+        let distance = edit_distance(&typed, &lower);
+        if distance <= allowed && typo.is_none_or(|(best, _)| distance < best) {
+            typo = Some((distance, name));
+        }
+        let inside = lower.chars().count() >= SHORTEST_PART && (typed.starts_with(&lower) || typed.ends_with(&lower));
+        if inside && part.is_none_or(|best| name.len() > best.len()) {
+            part = Some(name);
+        }
+    }
+    typo.map(|(_, name)| name).or(part)
+}
+
+const SHORTEST_PART: usize = 4;
+
+fn edit_distance(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let mut before = vec![0; b.len() + 1];
+    let mut previous: Vec<usize> = (0..=b.len()).collect();
+    let mut row = vec![0; b.len() + 1];
+    for i in 1..=a.len() {
+        row[0] = i;
+        for j in 1..=b.len() {
+            let kept = previous[j - 1] + usize::from(a[i - 1] != b[j - 1]);
+            row[j] = kept.min(previous[j] + 1).min(row[j - 1] + 1);
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                row[j] = row[j].min(before[j - 2] + 1);
+            }
+        }
+        std::mem::swap(&mut before, &mut previous);
+        std::mem::swap(&mut previous, &mut row);
+    }
+    previous[b.len()]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PROPS: [&str; 5] = ["name", "title", "side", "style", "theme"];
+
+    #[test]
+    fn a_swap_of_two_letters_is_one_edit() {
+        assert_eq!(nearest("titel", PROPS), Some("title"));
+    }
+
+    #[test]
+    fn a_name_inside_the_input_is_offered_when_no_typo_fits() {
+        assert_eq!(nearest("subtitle", PROPS), Some("title"));
+        assert_eq!(nearest("titleText", PROPS), Some("title"));
+    }
+
+    #[test]
+    fn case_is_ignored_and_the_first_of_equals_wins() {
+        assert_eq!(nearest("TITLE", PROPS), Some("title"));
+        assert_eq!(nearest("sade", ["side", "safe"]), Some("side"));
+    }
+
+    #[test]
+    fn a_name_that_is_nothing_like_the_others_gets_no_suggestion() {
+        assert_eq!(nearest("zzz", PROPS), None);
+        assert_eq!(nearest("photo", ["to"]), None);
+        assert_eq!(nearest("", PROPS), None);
+    }
+}

@@ -18,9 +18,11 @@ use crate::{
     AudioClip, Cancel, Crop, DriverOptions, Error, Extensions, FrameRange,
     app_log::Warnings,
     assets::AssetResolver,
-    bundle::{CompileOptions, app_root, compile_with},
+    bundle::{Bundle, CompileOptions, app_root, compile_with},
     driver::CompositionMeta,
+    flash::FlashScreen,
     ignored,
+    reading_speed::{self, DEFAULT_MAX_CPS},
     render::{
         ANIMATED_SVG, ANIMATED_SVG_FIX, FramePainter, MAX_CONCURRENCY, RenderJob, RenderSummary, Renderer, StepSetup,
         Stepper, left_out, render as render_video, resolve_media,
@@ -28,6 +30,7 @@ use crate::{
     studio_edits::{self, EditDocument, Stage, StageSetup, props_over_studio},
     timespec::{Loader, TimeList, TimeRange, Timeline},
     tsx_scan::{self, SourceFile},
+    unknown_props,
 };
 
 pub const DEFAULT_SCALE: f32 = 0.25;
@@ -434,6 +437,7 @@ pub struct CheckOptions {
     pub safe_area: bool,
     pub caption_zone: Option<f32>,
     pub snapshots: Option<PathBuf>,
+    pub max_cps: Option<f64>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -447,6 +451,7 @@ pub struct CheckReport {
     pub checked: FrameRange,
     pub step: u32,
     pub findings: Vec<Finding>,
+    pub notes: Vec<String>,
 }
 
 impl CheckReport {
@@ -477,7 +482,32 @@ pub(crate) fn check_watched(
     keep_going: &mut dyn FnMut(u32, u32) -> bool,
 ) -> Result<CheckReport, Error> {
     let warnings = Warnings::collect();
-    let mut session = Session::open(source)?;
+    let (bundle, files) = Session::compile(source)?;
+    let unknown = unknown_props::findings(&files);
+    let report = Session::start(source, &bundle, files)
+        .and_then(|session| check_frames(source, options, keep_going, &warnings, session, &unknown));
+    report.map_err(|error| with_unknown_props(error, &unknown))
+}
+
+fn with_unknown_props(error: Error, unknown: &[Finding]) -> Error {
+    let Error::Engine(mut message) = error else {
+        return error;
+    };
+    for finding in unknown {
+        let location = finding.location.as_deref().unwrap_or_default();
+        message.push_str(&format!("\n{} {location}: {}", finding.code, finding.message));
+    }
+    Error::Engine(message)
+}
+
+fn check_frames(
+    source: &Source,
+    options: &CheckOptions,
+    keep_going: &mut dyn FnMut(u32, u32) -> bool,
+    warnings: &Warnings,
+    mut session: Session,
+    unknown: &[Finding],
+) -> Result<CheckReport, Error> {
     let total = session.total();
     if total == 0 {
         return Err(Error::invalid("the composition has no frames to check"));
@@ -493,6 +523,7 @@ pub(crate) fn check_watched(
     let mut ledger = Ledger::new(step, checked.end);
     let mut text = TextChecker::new(session.fonts.clone());
     let mut reading = Reading::default();
+    let mut flashes = (step == 1).then(FlashScreen::default);
     let mut blank = Vec::with_capacity(sampled.len());
     let mut hashes = Vec::with_capacity(sampled.len());
     let mut blocks = Vec::with_capacity(sampled.len());
@@ -514,6 +545,9 @@ pub(crate) fn check_watched(
             first_black = is_black(&image);
         }
         grid = grid_of(image.size());
+        if let Some(screen) = &mut flashes {
+            screen.see(index, &image);
+        }
         blank.push(is_blank(&image));
         hashes.push(*blake3::hash(image.data()).as_bytes());
         blocks.push(previous.as_ref().map_or([0.0; CELLS], |prior| block_changes(prior, &image)));
@@ -564,7 +598,15 @@ pub(crate) fn check_watched(
     audio_findings(&session.audio_clips(), &session.stepper.assets(), f64::from(total) / fps, fps, &mut findings);
     findings.extend(left_out_findings(|kind| session.stepper.views_left_out(kind)));
     findings.extend(ignored::findings(&warnings.take(), &session.files, &source.entry));
+    findings.extend_from_slice(unknown);
     findings.extend(session.stepper.still_svgs().into_iter().map(still_svg_finding));
+    findings
+        .extend(reading_speed::findings(&session.stepper.caption_pages(), options.max_cps.unwrap_or(DEFAULT_MAX_CPS)));
+    let mut notes = Vec::new();
+    match &flashes {
+        Some(screen) => findings.extend(screen.findings(fps, meta.width, meta.height)),
+        None => notes.push("the flash screen (MOTION_W018) needs every frame, so --every skipped it".to_owned()),
+    }
     drop(session);
     for finding in &mut findings {
         if finding.fix.is_none() {
@@ -584,6 +626,7 @@ pub(crate) fn check_watched(
         checked,
         step,
         findings,
+        notes,
     })
 }
 
@@ -1510,7 +1553,7 @@ fn contrast(first: f64, second: f64) -> f64 {
     (lighter + 0.05) / (darker + 0.05)
 }
 
-fn node_name(text: &str) -> String {
+pub(crate) fn node_name(text: &str) -> String {
     let line = text.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or("");
     let mut name: String = line.chars().take(NODE_CHARS).collect();
     if line.chars().count() > NODE_CHARS {
@@ -1980,6 +2023,11 @@ struct Session {
 
 impl Session {
     fn open(source: &Source) -> Result<Self, Error> {
+        let (bundle, files) = Self::compile(source)?;
+        Self::start(source, &bundle, files)
+    }
+
+    fn compile(source: &Source) -> Result<(Bundle, Vec<SourceFile>), Error> {
         if !(source.scale.is_finite() && source.scale > 0.0) {
             return Err(Error::invalid(format!("scale must be positive, got {}", source.scale)));
         }
@@ -1987,12 +2035,16 @@ impl Session {
             CompileOptions { extensions: source.extensions.clone(), fps: source.fps, ..CompileOptions::default() };
         let bundle = compile_with(&source.entry, &options)?;
         let files = tsx_scan::read_all(&bundle.user_files, &app_root(bundle.entry())?);
+        Ok((bundle, files))
+    }
+
+    fn start(source: &Source, bundle: &Bundle, files: Vec<SourceFile>) -> Result<Self, Error> {
         let gpu = Gpu::lazy();
         let images = ImageStore::default();
         let decoders = DecoderKill::default();
         let props = props_over_studio(source.studio.as_ref(), source.props.clone());
         let stepper = Stepper::start(
-            &bundle,
+            bundle,
             StepSetup {
                 scale: source.scale,
                 props: props.as_ref(),

@@ -31,6 +31,7 @@ Headless verification (`check`, `still`, `strip`, `timeline`, `inspect`, `diff`,
 | `MOTION_E005` | error | Missing/unreadable audio file or no audio stream. |
 | `MOTION_E006` | error | Unpaintable view (`<WebView>`, `nsh` `Video`, unregistered native view, GPU view without renderer). |
 | `MOTION_E007` | error | Image not drawn, such as `<Img src="./photo.png" />`. The fix names the `import` to write. |
+| `MOTION_E008` | error | Prop a supermotion component does not have (`<LowerThird titel="..">`). Also a key of an object written directly in a typed prop (`material={{ roughnes: 0.2 }}`). Names the file, line, the nearest name and the names it takes. Spread contents, variables and your own components are not checked; `render` ignores the prop as before. When the component throws (a misspelled required prop), there is no report and these lines follow the error. |
 | `MOTION_W001` | warn | Blank/background-only frame stretch `>= 1 s`. |
 | `MOTION_W002` | warn | Frozen identical frames `>= 2 s`. |
 | `MOTION_W003` | warn | Visual pop or single-frame glitch (`8x8` grid heuristic; includes `--crop`). |
@@ -48,6 +49,8 @@ Headless verification (`check`, `still`, `strip`, `timeline`, `inspect`, `diff`,
 | `MOTION_W015` | warn | Silent audio clip (peaks `< -80 dBFS` or `volume={0}`). |
 | `MOTION_W016` | warn | Style key NSH does not have, or a value it does not take (`colr`, `width: "40px"`). Names the file, line, value and nearest key. |
 | `MOTION_W017` | warn | Part of an SVG's animation is drawn still, such as an animation that begins on a click, or an animated SVG given to `<Svg draw>`, a `<Canvas>`, a 3D texture or a `<RuntimeShader>`. The message names the part. |
+| `MOTION_W018` | warn | More than 3 flashes in any second (brightness, or saturated red) over more than a quarter of a window one third of the frame wide and high, after WCAG 2.3.1. A red too dim to show ((R-G-B)x320 of 20 or less in linear light) is not counted. A screening aid, not a certification. Skipped, with a note, under `--every` above 1. `--renderer cpu` is the reference. |
+| `MOTION_W019` | warn | A `<Captions>` page needs more than 20 characters a second (`--max-cps N` changes it). |
 
 ## 2. Seven-Question Director Audit
 
