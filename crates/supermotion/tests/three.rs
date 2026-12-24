@@ -272,6 +272,29 @@ fn morph_weights_move_named_and_indexed_targets() {
 }
 
 #[test]
+fn sprite_frame_shows_one_cell_of_a_sheet() {
+    let stage = Stage::new();
+    let cells = [[255, 0, 0], [0, 255, 0], [0, 0, 255], [255, 255, 255]];
+    let sheet: Vec<u8> =
+        (0..64 * 64).flat_map(|at| cells[usize::from(at % 64 >= 32) + 2 * usize::from(at / 64 >= 32)]).collect();
+    let file = std::fs::File::create(stage.entry("sheet.png")).expect("the sheet");
+    let mut encoder = png::Encoder::new(file, 64, 64);
+    encoder.set_color(png::ColorType::Rgb);
+    encoder.write_header().and_then(|mut writer| writer.write_image_data(&sheet)).expect("writes the sheet");
+    let frames = stage.render("sprite_frame.tsx", "sheet", |_| {}).expect("renders");
+    let colours: Vec<[u8; 3]> = frames.iter().map(|image| pixel(image, 32, 32)).collect();
+    assert_eq!(colours[..4], cells, "cells run along the row, then down");
+    assert_eq!(colours[4..], cells[..2], "the sheet loops");
+    let later = stage
+        .render("sprite_frame.tsx", "sheet", |job| {
+            job.concurrency = Some(4);
+            job.frames = Some(supermotion::FrameRange { start: 3, end: 5 }.into());
+        })
+        .expect("renders");
+    assert!(later == frames[3..], "workers or a later start change the pixels");
+}
+
+#[test]
 fn grid_helper_paints_its_centre_lines_in_color_center() {
     let stage = Stage::new();
     let frames = stage.render("grid.tsx", "grid", |_| {}).expect("renders");

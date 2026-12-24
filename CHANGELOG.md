@@ -2,6 +2,7 @@
 
 ## [Unreleased]
 
+- `supermotion`: `spriteFrame` shows one cell of a sprite sheet as a 3D texture or sprite.
 - `supermotion`: `<Mesh morphWeights={...}>` sets a model's morph targets (smile, blink) by name or index, and `useModelInfo` lists them in `morphs`.
 - `supermotion`: `<Tube3D>` takes `draw`, a list of radii and `caps`, and `<Line3D>` takes `draw`, so tubes and lines can draw themselves and taper.
 - `supermotion`: `<Text3D letter={...}>` moves, turns and scales each letter of a 3D text on its own.

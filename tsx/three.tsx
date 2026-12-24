@@ -3296,6 +3296,26 @@ export function svgTexture(
   return out;
 }
 
+export function spriteFrame(
+  src: string,
+  options: { columns: number; rows: number; frame: number },
+): TextureSource3D {
+  const component = "spriteFrame";
+  const columns = positive(component, "columns", options.columns);
+  const rows = positive(component, "rows", options.rows);
+  if (!Number.isInteger(columns) || !Number.isInteger(rows)) {
+    throw new Error(`${component}: columns and rows must be whole numbers`);
+  }
+  const cells = columns * rows;
+  const cell = ((Math.floor(finite(component, "frame", options.frame)) % cells) + cells) % cells;
+  return {
+    src,
+    repeat: [1 / columns, 1 / rows],
+    offset: [(cell % columns) / columns, Math.floor(cell / columns) / rows],
+    wrap: "clamp",
+  };
+}
+
 export function sceneTexture(
   scene: Scene3DDesc | string,
   width: number,
