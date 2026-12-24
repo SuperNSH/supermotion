@@ -13,12 +13,10 @@ fn top(finder: &Finder, need: &str, limit: usize) -> Vec<String> {
 
 fn score(file: &str) -> (usize, usize, Vec<String>) {
     let finder = Finder::load().unwrap();
-    let recipes: Vec<String> =
-        catalogue::load().unwrap().into_iter().filter(|entry| entry.kind == "recipe").map(|entry| entry.name).collect();
     let (mut first, mut three, mut missed) = (0, 0, Vec::new());
     for (need, wanted) in queries(file) {
         let found = top(&finder, &need, 3);
-        let hit = |name: &String| wanted.contains(name) || recipes.contains(name);
+        let hit = |name: &String| wanted.contains(name);
         first += usize::from(found.first().is_some_and(hit));
         if found.iter().any(hit) {
             three += 1;

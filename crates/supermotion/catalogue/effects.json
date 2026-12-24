@@ -921,7 +921,7 @@
     "name": "transition:glitch",
     "kind": "transition",
     "one_line": "Digital glitch break-up between scenes; takes a seed for a repeatable pattern.",
-    "plain": ["broken screen scene change", "digital static between shots", "hacker style cut", "picture tears into next"],
+    "plain": ["glitchy cut between shots", "broken screen scene change", "digital static between shots", "hacker style cut", "picture tears into next"],
     "technical": ["glitch transition"],
     "related": ["Fx.glitch", "transition:pixelate"],
     "example": "transition: { type: \"glitch\", seed: 7, durationInFrames: 20 }"

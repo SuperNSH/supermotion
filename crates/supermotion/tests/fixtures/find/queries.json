@@ -250,7 +250,8 @@
  [
   "depth of field blur background in 3d",
   [
-   "Scene3D.dof"
+   "Scene3D.dof",
+   "recipe:blurry-background"
   ]
  ],
  [

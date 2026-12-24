@@ -273,7 +273,7 @@
     "name": "LowerThird",
     "kind": "component",
     "one_line": "Lower-third banner with a name and title on the left or right, like a news caption.",
-    "plain": ["name under the person speaking", "caption bar with job title", "tv news name banner", "who is talking label"],
+    "plain": ["name tag on screen", "name under the person speaking", "caption bar with job title", "tv news name banner", "who is talking label"],
     "technical": ["chyron", "name super"],
     "related": ["TitleCard", "Badge", "Testimonial"],
     "example": "<LowerThird name=\"Ada Lovelace\" title=\"Engineer\" side=\"left\" />"
