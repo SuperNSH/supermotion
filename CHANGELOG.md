@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+- `supermotion`: moved to NSH 0.11.0. `preview` needs `nsh` 0.11.0 or newer, and says so when it finds an older one.
+- `supermotion`: NSH 0.11 rounds a `borderWidth` down to whole pixels, one at least, as browsers do, so **pixels change** where a border is fractional or its width animates. Studio layers round the same way.
+- `nsh-scene`: `clipPath` takes polygons.
 - `supermotion`: `preview` opens a native video editor. Its document (`<entry>.studio.json`, format 2; format 1 files still open) holds text, badges, shapes, pictures, video, sound, captions and groups, with masks, crops, up to 8 shadows, ordered filters, a radius per corner, blend modes, animated and outlined text, transitions with a delay, keyframes on size, style, colour and position, `cubic-bezier` easings and guides.
 - `supermotion`: the studio's stage plays every kind of layer with its sound, shows the renderer's own frame when it rests, and compares the two. It moves, resizes, rotates, crops and masks one or many layers, with smart guides, rulers, motion paths, in-place text, safe areas and 5% to 1600% zoom.
 - `supermotion`: the studio's timeline has film strips, waveforms, groups, multi-selection, ripple, roll and slip edits, snapping, fades and volume on the clip, notes on markers, keyframe lanes and a graph editor.

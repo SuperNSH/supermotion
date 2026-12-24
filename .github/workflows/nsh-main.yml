@@ -91,6 +91,14 @@ jobs:
             sed -E "/^\[workspace\.dependencies\]/,/^\[/s#^($crate = [{] version = )\"=[^\"]+\"#\1\"=$version\"#" Cargo.toml > Cargo.toml.new
             mv Cargo.toml.new Cargo.toml
           done
+          # why: NSH pins quickjs-jit exactly, and two exact pins that differ never resolve.
+          quickjs="$(sed -n 's/^rquickjs = { package = "quickjs-jit", version = "\(=[^"]*\)".*/\1/p' ../nsh/Cargo.toml)"
+          if [ -z "$quickjs" ]; then
+            echo "rquickjs has no quickjs-jit version in the NSH checkout" >&2
+            exit 1
+          fi
+          sed -E "s/^(rquickjs = [{] package = \"quickjs-jit\", version = )\"[^\"]+\"/\1\"$quickjs\"/" Cargo.toml > Cargo.toml.new
+          mv Cargo.toml.new Cargo.toml
           {
             echo ""
             echo "[patch.crates-io]"
@@ -98,7 +106,7 @@ jobs:
               echo "$crate = { path = \"../nsh/crates/$crate\" }"
             done
           } >> Cargo.toml
-          grep -E '^(\[patch|nsh-)' Cargo.toml
+          grep -E '^(\[patch|nsh-|rquickjs)' Cargo.toml
       - name: Check the workspace
         working-directory: motion
         run: cargo check --workspace --all-targets

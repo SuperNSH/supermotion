@@ -24,7 +24,7 @@ When a skia-safe release contains both:
 
 ## Typesetting every text again after a layout
 
-nsh-core 0.10.1 keeps a text's layout while its rounded content box stays the same (`flush_text` in `core/layout.rs`),
+nsh-core 0.11.0 keeps a text's layout while its rounded content box stays the same (`flush_text` in `core/layout.rs`),
 but typesets it at the width before rounding (`typeset_width`). In a box of animated fractional width, aligned text then
 sits where an earlier frame put it, and a wrapped text can keep an earlier frame's line breaks.
 `Driver::typeset_afresh` calls `EngineControl::fonts_changed` after each step that ran a layout, which drops what the
@@ -35,5 +35,5 @@ When a release also compares the width a text was typeset at, delete `typeset_af
 
 ## nsh-webgpu from a git commit (done)
 
-Switched to `nsh-webgpu = "=0.3.0"` from crates.io in `[workspace.dependencies]`, which requires `nsh-core ^0.10.1`
-and `wgpu ^30`. `cargo tree -i nsh-core` shows one copy (`0.10.1`) and `cargo tree -i wgpu@29` finds nothing.
+`nsh-webgpu = "=0.4.0"` comes from crates.io in `[workspace.dependencies]`, and requires `nsh-core ^0.11.0`
+and `wgpu ^30`. `cargo tree -i nsh-core` shows one copy (`0.11.0`) and `cargo tree -i wgpu@29` finds nothing.

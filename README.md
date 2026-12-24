@@ -54,7 +54,7 @@ To run a reproducible suite across scenes (`simple`, `kinetic`, `hold`, `blur16`
 cargo install --locked --git https://github.com/SuperNSH/supermotion supermotion
 ```
 
-`--locked` builds with the repository's `Cargo.lock`. The NSH crates are pinned to 0.10.1 from crates.io, so a newer NSH does
+`--locked` builds with the repository's `Cargo.lock`. The NSH crates are pinned to 0.11.0 from crates.io, so a newer NSH does
 not change this build until the pin is moved on purpose.
 
 `ffmpeg` and `ffprobe` are runtime dependencies (not linked). They must be on `PATH`, or point `FFMPEG` and `FFPROBE` at the
@@ -269,8 +269,8 @@ prints the same object as the MCP `inspect` tool.
 
 Opens the composition in a native window that plays it live, through `nsh run`. The `nsh` command is the one the
 `NSH` variable names, or the newest by `nsh --version` among `~/.local/bin`, `~/.nsh/bin` and `PATH`, in that order
-for a tie, so a Homebrew 0.4.0 no longer shadows a 0.9.0 in `~/.local/bin`. Without one, the command stops and prints
-the install line.
+for a tie, so a Homebrew 0.4.0 no longer shadows a 0.9.0 in `~/.local/bin`. Without one, or with one older than
+0.11.0, the command stops and prints the install line.
 
 - Saving a source file rebuilds the composition; the playhead stays where it was, and on macOS the window offers *Reload*
   (`Cmd+R`). The preview lives inside your app: `.supermotion/` holds
@@ -475,7 +475,7 @@ supermotion render my-app/video.tsx -o out.mp4   # builds the runner first, then
 Not supported:
 
 - Packages with Rust that come through `nsh.json` `"dependencies"`: only the crates listed in `"rust"` are linked.
-- Crates that use another nsh-core than the one supermotion builds with: they must ask for NSH crates at 0.10.1 from
+- Crates that use another nsh-core than the one supermotion builds with: they must ask for NSH crates at 0.11.0 from
   crates.io (a `longbridge/nsh` git pin in supermotion's `Cargo.toml` is patched into their build).
 
 ## Authoring
@@ -636,7 +636,7 @@ Local builds and tests are allowed in this repo: the output has to be verified l
 ```sh
 just check    # cargo fmt --check + clippy -D warnings
 just test     # cargo test --workspace
-just types    # type checks tsx/, the templates and the examples; needs jq and nsh 0.10.1
+just types    # type checks tsx/, the templates and the examples; needs jq and nsh 0.11.0
 ```
 
 Skia comes from the vendored `nsh-skia-safe = "=0.158.0"` with `textlayout`, `svg` and `webp`, plus `ganesh`
@@ -702,6 +702,7 @@ fixes it carries are released; see [docs/plans/upstream-switches.md](docs/plans/
   engine-only pre-pass over the whole duration to collect `<Audio>` and `<Video>` sound clips before ffmpeg or the native
   encoder starts; silent compositions skip that pre-pass.
 - Glass and native backdrop materials are approximated with blur, saturation and tint; `elevation` is not painted.
+- `backgroundClip: "text"` and `fontVariationSettings`, new in NSH 0.11, have no effect yet.
 - Native content is not painted: `<WebView>`, NSH's own `Video` from `nsh` (supermotion's `<Video>` is painted),
   registered native components, and a GPU view without a renderer. Shaders and GPU views with a renderer are painted
   (see [Shaders](#shaders) and [GPU views](#gpu-views)). `render` prints one note naming what it left out when a video has any.

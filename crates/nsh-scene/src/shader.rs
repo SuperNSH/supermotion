@@ -366,7 +366,11 @@ mod tests {
         items.extend(view_in(2, 3, 0.0, 0.0, 5.0, 5.0, Color::rgba(255, 0, 0, 255)));
         scene.apply(&batch(items));
         scene.tick(0.0);
-        scene.apply(&batch(vec![MountItem::ShaderTransition { id: 2, duration: Duration::from_millis(300) }]));
+        scene.apply(&batch(vec![MountItem::ShaderTransition {
+            id: 2,
+            duration: Duration::from_millis(300),
+            reverse: false,
+        }]));
         scene.apply(&batch(vec![MountItem::ViewStyle {
             id: 3,
             style: Box::new(ViewStyle { background_color: Color::rgba(0, 0, 255, 255), ..Default::default() }),
@@ -388,6 +392,28 @@ mod tests {
     }
 
     #[test]
+    fn a_transition_that_turns_back_paints_the_same_whether_or_not_the_core_calls_it_reversed() {
+        let progress = |reverse: bool| {
+            let mut scene = scene();
+            let mut items = view(2, 0.0, 0.0, 50.0, 50.0, Color::TRANSPARENT);
+            items.push(MountItem::Shader { id: 2, layer: Some(layer(CROSSFADE, &[], ShaderRole::Transition)) });
+            items.extend(view_in(2, 3, 0.0, 0.0, 5.0, 5.0, Color::rgba(255, 0, 0, 255)));
+            scene.apply(&batch(items));
+            scene.tick(0.0);
+            let turn = |reverse| MountItem::ShaderTransition { id: 2, duration: Duration::from_millis(300), reverse };
+            scene.apply(&batch(vec![turn(false)]));
+            scene.tick(0.0);
+            scene.tick(0.1);
+            scene.apply(&batch(vec![turn(reverse)]));
+            scene.tick(0.1);
+            scene.tick(0.2);
+            let list = scene.display_list();
+            (shaders(&list)[0].progress, list.hash())
+        };
+        assert_eq!(progress(false), progress(true));
+    }
+
+    #[test]
     fn a_transition_picture_is_part_of_the_hash() {
         let hash = |before: Color| {
             let mut scene = scene();
@@ -396,7 +422,11 @@ mod tests {
             items.extend(view_in(2, 3, 0.0, 0.0, 5.0, 5.0, before));
             scene.apply(&batch(items));
             scene.tick(0.0);
-            scene.apply(&batch(vec![MountItem::ShaderTransition { id: 2, duration: Duration::from_millis(300) }]));
+            scene.apply(&batch(vec![MountItem::ShaderTransition {
+                id: 2,
+                duration: Duration::from_millis(300),
+                reverse: false,
+            }]));
             scene.apply(&batch(vec![MountItem::ViewStyle {
                 id: 3,
                 style: Box::new(ViewStyle { background_color: Color::rgba(0, 255, 0, 255), ..Default::default() }),
@@ -469,7 +499,11 @@ mod tests {
         let mut levels = Vec::new();
         for step in 1..=6 {
             let now = f64::from(step);
-            scene.apply(&batch(vec![MountItem::ShaderTransition { id: 2, duration: Duration::from_millis(300) }]));
+            scene.apply(&batch(vec![MountItem::ShaderTransition {
+                id: 2,
+                duration: Duration::from_millis(300),
+                reverse: false,
+            }]));
             scene.tick(now);
             let list = scene.display_list();
             let from = shaders(&list)[0].from.clone().expect("the transition's picture");
@@ -519,7 +553,11 @@ mod tests {
         items.extend(view_in(2, 3, 0.0, 0.0, 5.0, 5.0, Color::rgba(0, 0, 255, 255)));
         scene.apply(&batch(items));
         scene.tick(0.0);
-        scene.apply(&batch(vec![MountItem::ShaderTransition { id: 2, duration: Duration::from_millis(300) }]));
+        scene.apply(&batch(vec![MountItem::ShaderTransition {
+            id: 2,
+            duration: Duration::from_millis(300),
+            reverse: false,
+        }]));
         scene.tick(0.1);
         let list = scene.display_list();
         let backdrop = list

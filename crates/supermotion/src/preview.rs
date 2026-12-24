@@ -156,6 +156,8 @@ const STUDIO_WIDTH_CHROME: u32 = STAGE_MARGIN * 2 + LEFT_PANEL_WIDTH + RIGHT_PAN
 const STUDIO_HEIGHT_CHROME: u32 = STAGE_MARGIN * 2 + TOP_BAR_HEIGHT + DOCK_HEIGHT;
 
 const INSTALL: &str = "curl -fsSL https://nsh.dev/install.sh | sh";
+// why: the editor's save dialogs are `FileDialog` of `nsh/desktop`, which 0.10 does not export.
+const NSH_NEEDED: (u64, u64, u64) = (0, 11, 0);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Launch {
@@ -750,6 +752,24 @@ pub fn nsh_binary(
              To render a half-scale MP4 without it, use `supermotion preview --video <entry>`."
         ))
     })
+}
+
+/// Refuses an `nsh` whose TSX API is older than the one the editor is written for.
+pub fn require_nsh(binary: &Path) -> Result<(), Error> {
+    let version = version_of(binary);
+    // why: 0.0.0 stands for a version that could not be read, and such a binary may still be a wrapper that works.
+    if version == (0, 0, 0) || version >= NSH_NEEDED {
+        return Ok(());
+    }
+    let ((major, minor, patch), needed) = (version, NSH_NEEDED);
+    Err(Error::invalid(format!(
+        "the preview needs nsh {}.{}.{} or newer, and {} is {major}.{minor}.{patch}. Update it with `{INSTALL}`. \
+         To render a half-scale MP4 without it, use `supermotion preview --video <entry>`.",
+        needed.0,
+        needed.1,
+        needed.2,
+        binary.display()
+    )))
 }
 
 fn version_of(candidate: &Path) -> (u64, u64, u64) {
@@ -2049,6 +2069,17 @@ mod tests {
         assert_eq!(found, modern, "the older one is {older:?}");
         std::fs::remove_file(&modern).expect("removes");
         assert_eq!(nsh_binary(None, Some(search_path(&[&old, &new]).as_os_str()), None).expect("found"), older);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_nsh_older_than_the_editor_needs_is_refused_with_its_version() {
+        let root = tempfile::tempdir().expect("a temp dir");
+        let old = fake_nsh(&root.path().join("old"), "0.10.1 (24aaed6)");
+        let message = require_nsh(&old).expect_err("0.10.1 lacks FileDialog").to_string();
+        assert!(message.contains("0.10.1") && message.contains("0.11.0") && message.contains(INSTALL), "{message}");
+        require_nsh(&fake_nsh(&root.path().join("new"), "0.11.0 (02c8f4f)")).expect("0.11.0 is enough");
+        require_nsh(&fake_nsh(&root.path().join("odd"), "a wrapper")).expect("an unreadable version is let through");
     }
 
     #[cfg(unix)]

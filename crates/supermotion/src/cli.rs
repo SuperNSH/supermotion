@@ -2731,6 +2731,7 @@ fn run_player(args: PreviewArgs, cancel: &Cancel, extensions: &Extensions) -> Re
         std::env::var_os("PATH").as_deref(),
         std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).as_deref(),
     )?;
+    crate::preview::require_nsh(&nsh)?;
     let (width, height) =
         compositions_with(&args.entry, extensions)?.first().map_or((1920, 1080), |meta| (meta.width, meta.height));
     let prepared = crate::preview::prepare(&args.entry)?;

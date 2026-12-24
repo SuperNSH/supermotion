@@ -18,8 +18,8 @@ env:
   CARGO_INCREMENTAL: 0
   # why: debug info fills the macOS runner's disk and bloats shared build caches.
   CARGO_PROFILE_DEV_DEBUG: "0"
-  NSH_VERSION: v0.10.1
-  NSH_LINUX_SHA256: 2db39dbf996459f477d34d7ab95e730ec4af1902965fd0b6cb9ea34bc1a18ed6
+  NSH_VERSION: v0.11.0
+  NSH_LINUX_SHA256: 518c8536ce9c4bbcf47b5827af70404027a2bb7d287c05f1537d0dbbdd4dc287
 
 jobs:
   format:
