@@ -460,3 +460,41 @@ fn an_avatar_initial_is_a_whole_emoji() {
         assert!(alone != partial, "{which}: the initial is the coder, not the woman its first code point draws");
     }
 }
+
+#[test]
+fn use_unit_reads_points_at_a_1080_short_side() {
+    let green = |composition: &str| still(composition, 0).expect("renders").count(is_accent);
+    assert_eq!(green("unit-portrait"), 100 * 100);
+    assert_eq!(green("unit-4k"), 200 * 200);
+}
+
+fn mean_difference(a: &Image, b: &Image) -> f64 {
+    assert_eq!(a.pixels.len(), b.pixels.len());
+    let total: u64 = a.pixels.iter().zip(&b.pixels).map(|(x, y)| u64::from(x.abs_diff(*y))).sum();
+    total as f64 / a.pixels.len() as f64
+}
+
+#[test]
+fn a_seamless_loop_joins_its_last_frame_to_its_first_without_a_jump() {
+    let at = |frame: u32| still("seamless", frame).expect("renders");
+    assert_eq!(at(60).pixels, at(0).pixels);
+    assert_eq!(at(125).pixels, at(5).pixels);
+    assert_eq!(at(30).at(10, 10), [130, 130, 130], "outside the blend the child plays as it is");
+    let middle = at(49).at(10, 10)[0];
+    assert!((118..=120).contains(&middle), "half way through the blend: {middle}");
+    assert_eq!(at(59).at(10, 10), [99, 99, 99], "the last frame is the child one frame before zero");
+}
+
+#[test]
+fn a_seamless_loop_moves_less_at_the_join_than_a_shader_that_restarts() {
+    let at = |composition: &str, frame: u32| still(composition, frame).expect("renders");
+    let join = mean_difference(&at("seamless-aurora", 59), &at("seamless-aurora", 60));
+    let restart = mean_difference(&at("loop-aurora", 59), &at("loop-aurora", 60));
+    assert!(join < restart / 4.0, "join {join}, plain restart {restart}");
+}
+
+#[test]
+fn a_seamless_loop_refuses_a_blend_as_long_as_the_loop() {
+    let error = still("seamless-bad", 0).expect_err("refused");
+    assert!(error.to_string().contains("SeamlessLoop: blendFrames must be"), "{error}");
+}

@@ -1,0 +1,32 @@
+{
+  "$schema": "https://ui.shadcn.com/schema/registry-item.json",
+  "name": "caption-one-word",
+  "type": "registry:component",
+  "title": "Caption, one word",
+  "description": "One huge word at a time, centred, as it is spoken.",
+  "files": [
+    {
+      "path": "caption-one-word.tsx",
+      "type": "registry:component"
+    }
+  ],
+  "registryDependencies": [],
+  "meta": {
+    "version": "1.0.0",
+    "license": "MIT",
+    "maintainer": "supermotion",
+    "released": "2026-12-24",
+    "engine": "0.1.0",
+    "plain": [
+      "one big word at a time",
+      "huge single word captions",
+      "shorts style big words",
+      "show only the current word"
+    ],
+    "technical": [
+      "single word captions",
+      "word by word subtitles"
+    ],
+    "example": "<CaptionOneWord words={[{ text: \"Just\", startMs: 200, endMs: 700 }, { text: \"one\", startMs: 700, endMs: 1200 }, { text: \"word\", startMs: 1200, endMs: 1800 }]} />"
+  }
+}

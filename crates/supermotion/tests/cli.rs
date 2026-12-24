@@ -1866,3 +1866,214 @@ fn audio_beats_prints_the_tempo_beats_and_onsets_of_a_file() {
     assert!(report["beats"].as_array().unwrap().len() >= 4, "{report}");
     assert!(report["onsets"].as_array().unwrap().len() >= 4, "{report}");
 }
+
+fn project_of(name: &str) -> tempfile::TempDir {
+    let dir = scratch(name);
+    let output = run(Command::new(binary()).arg("init").current_dir(dir.path()));
+    assert!(output.status.success(), "{output:?}");
+    dir
+}
+
+fn add(dir: &Path, args: &[&str]) -> (bool, String, String) {
+    let output = run(Command::new(binary()).arg("add").args(args).current_dir(dir));
+    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+    (output.status.success(), text(&output.stdout), text(&output.stderr))
+}
+
+fn lock_of(dir: &Path) -> serde_json::Value {
+    serde_json::from_slice(&std::fs::read(dir.join("supermotion.lock.json")).expect("a lock file")).expect("JSON")
+}
+
+#[test]
+fn add_writes_the_item_and_a_lock_file_and_prints_the_import() {
+    let project = project_of("add");
+    let (ok, stdout, stderr) = add(project.path(), &["divider"]);
+    assert!(ok, "{stderr}");
+    assert!(stdout.contains("wrote components/divider.tsx"), "{stdout}");
+    assert!(stdout.contains(r#"import { Divider } from "./components/divider";"#), "{stdout}");
+    let source = std::fs::read(project.path().join("components/divider.tsx")).unwrap();
+    let entry = &lock_of(project.path())["items"]["divider"];
+    assert_eq!(entry["source"], "official");
+    for field in ["version", "license", "maintainer", "released"] {
+        assert!(entry[field].as_str().is_some_and(|value| !value.is_empty()), "{field}: {entry}");
+    }
+    assert_eq!(entry["files"]["components/divider.tsx"], blake3::hash(&source).to_hex().to_string());
+}
+
+#[test]
+fn add_leaves_an_edited_file_alone_until_forced() {
+    let project = project_of("add-edited");
+    assert!(add(project.path(), &["divider"]).0);
+    let file = project.path().join("components/divider.tsx");
+    let original = std::fs::read_to_string(&file).unwrap();
+    let (ok, stdout, stderr) = add(project.path(), &["divider"]);
+    assert!(ok && stdout.contains("unchanged components/divider.tsx"), "{stdout}{stderr}");
+    std::fs::write(&file, "mine\n").unwrap();
+    let lock = std::fs::read(project.path().join("supermotion.lock.json")).unwrap();
+    let (ok, _, stderr) = add(project.path(), &["divider"]);
+    assert!(!ok);
+    assert!(stderr.contains("add: components/divider.tsx has your changes; pass --force to replace it"), "{stderr}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "mine\n");
+    assert_eq!(std::fs::read(project.path().join("supermotion.lock.json")).unwrap(), lock);
+    assert!(add(project.path(), &["divider", "--force"]).0);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
+}
+
+#[test]
+fn add_replaces_a_file_that_still_matches_its_lock_hash() {
+    let project = project_of("add-older");
+    assert!(add(project.path(), &["divider"]).0);
+    let file = project.path().join("components/divider.tsx");
+    let mut lock = lock_of(project.path());
+    lock["items"]["divider"]["files"]["components/divider.tsx"] = blake3::hash(b"older\n").to_hex().to_string().into();
+    std::fs::write(project.path().join("supermotion.lock.json"), lock.to_string()).unwrap();
+    std::fs::write(&file, "older\n").unwrap();
+    let (ok, stdout, stderr) = add(project.path(), &["divider"]);
+    assert!(ok && stdout.contains("wrote components/divider.tsx"), "{stdout}{stderr}");
+    assert!(std::fs::read_to_string(&file).unwrap().contains("Divider"));
+}
+
+#[test]
+fn add_suggests_the_name_it_thinks_was_meant_and_writes_nothing() {
+    let project = project_of("add-unknown");
+    let (ok, _, stderr) = add(project.path(), &["divider", "dividr"]);
+    assert!(!ok);
+    assert!(stderr.contains(r#"add: no item "dividr"; did you mean divider?"#), "{stderr}");
+    assert!(!project.path().join("components").exists());
+    assert!(!project.path().join("supermotion.lock.json").exists());
+}
+
+#[test]
+fn add_dry_run_writes_nothing_and_dir_picks_the_folder() {
+    let project = project_of("add-dir");
+    let (ok, stdout, stderr) = add(project.path(), &["divider", "--dir", "src/parts", "--dry-run"]);
+    assert!(ok && stdout.contains("would write src/parts/divider.tsx"), "{stdout}{stderr}");
+    assert!(!project.path().join("src").exists());
+    assert!(!project.path().join("supermotion.lock.json").exists());
+    let (ok, stdout, stderr) = add(project.path(), &["divider", "--dir", "./src/parts/"]);
+    assert!(ok && stdout.contains(r#"from "./src/parts/divider";"#), "{stdout}{stderr}");
+    assert!(project.path().join("src/parts/divider.tsx").is_file());
+}
+
+#[test]
+fn add_refuses_a_folder_outside_the_project() {
+    let project = project_of("add-outside");
+    let outside = scratch("add-outside-target");
+    let absolute = outside.path().to_str().unwrap().to_owned();
+    for dir in ["../elsewhere", &absolute] {
+        let (ok, _, stderr) = add(project.path(), &["divider", "--dir", dir]);
+        assert!(!ok && stderr.contains("is not inside the project"), "{dir}: {stderr}");
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(outside.path(), project.path().join("components")).unwrap();
+        let (ok, _, stderr) = add(project.path(), &["divider", "--force"]);
+        assert!(!ok && stderr.contains("leaves the project through a link"), "{stderr}");
+    }
+    assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn add_lists_the_official_items_and_answers_in_json() {
+    let project = scratch("add-list");
+    let (ok, stdout, stderr) = add(project.path(), &["--list"]);
+    assert!(ok, "{stderr}");
+    let line = stdout.lines().find(|line| line.starts_with("divider")).expect("the divider is listed");
+    for part in ["1.0.0", "MIT", "2026-12-24", "supermotion", "A rounded line"] {
+        assert!(line.contains(part), "{line}");
+    }
+    let (ok, stdout, _) = add(project.path(), &["--list", "--json"]);
+    let listed: serde_json::Value = serde_json::from_str(&stdout).expect("JSON");
+    assert!(ok && listed["items"].as_array().unwrap().iter().any(|item| item["name"] == "divider"), "{stdout}");
+    let (ok, stdout, _) = add(project.path(), &["divider", "--json"]);
+    let added: serde_json::Value = serde_json::from_str(&stdout).expect("JSON");
+    assert!(ok, "{stdout}");
+    assert_eq!(added["files"][0]["path"], "components/divider.tsx");
+    assert_eq!(added["imports"][0]["names"], serde_json::json!(["Divider"]));
+    let (ok, stdout, _) = add(project.path(), &["nothing-like-it", "--json"]);
+    let failed: serde_json::Value = serde_json::from_str(&stdout).expect("JSON");
+    assert!(!ok && failed["type"] == "error", "{stdout}");
+}
+
+#[cfg(unix)]
+#[test]
+fn the_changelog_recipe_turns_git_tags_into_the_changelog_template_props() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let page = std::fs::read_to_string(root.join("skills/supermotion/reference/review.md")).unwrap();
+    let (_, after) = page.split_once("### Changelog from git tags").expect("the recipe");
+    let (_, fenced) = after.split_once("```sh\n").expect("a shell block");
+    let (recipe, _) = fenced.split_once("```").expect("the block closes");
+    let (make_props, render) = recipe.split_once("supermotion render ").expect("the render line");
+    assert!(render.contains("--props @props.json"), "{render}");
+
+    let dir = scratch("changelog-recipe");
+    let shell = |script: &str| {
+        let output = run(Command::new("sh")
+            .args(["-euc", script])
+            .current_dir(dir.path())
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_NAME", "a")
+            .env("GIT_AUTHOR_EMAIL", "a@example.com")
+            .env("GIT_COMMITTER_NAME", "a")
+            .env("GIT_COMMITTER_EMAIL", "a@example.com"));
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    };
+    shell(
+        r#"git init -q
+for n in 1 2 3 4 5 6; do
+  GIT_COMMITTER_DATE="2026-0$n-10T12:00:00Z" git commit -q --allow-empty -m "Release $n adds \"quoted\" things and a very long sentence that runs well past sixty characters"
+  git tag "v1.$n.0"
+done"#,
+    );
+    shell(make_props);
+    let props: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.path().join("props.json")).unwrap()).unwrap();
+    assert_eq!(props["version"], "1.6.0");
+    assert_eq!(props["date"], "2026-06-10");
+    let changes = props["changes"].as_array().unwrap();
+    assert_eq!(changes.len(), 5);
+    assert!(changes[0].as_str().unwrap().starts_with("v1.6.0: Release 6 adds \"quoted\""), "{changes:?}");
+
+    let project = dir.path().join("video");
+    let output = run(Command::new(binary()).arg("init").arg(&project).args(["--template", "changelog"]));
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let out = dir.path().join("still.png");
+    let output = run(Command::new(binary())
+        .current_dir(dir.path())
+        .arg("still")
+        .arg(project.join("video.tsx"))
+        .args(["--frame", "end", "--scale", "0.25", "--props", "@props.json", "-o"])
+        .arg(&out));
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+}
+
+#[test]
+fn a_seamless_loop_renders_the_same_from_any_worker_count_and_start_frame() {
+    let dir = scratch("seamless-workers");
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/blocks/blocks.tsx");
+    let frames = |out: &str, extra: &[&str]| {
+        let out = dir.path().join(out);
+        let output = run(Command::new(binary())
+            .arg("frames")
+            .arg(&fixture)
+            .arg("-o")
+            .arg(&out)
+            .args(["--composition", "seamless-aurora", "--renderer", "cpu"])
+            .args(extra));
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let mut written: Vec<(std::ffi::OsString, Vec<u8>)> = std::fs::read_dir(out)
+            .unwrap()
+            .map(|entry| entry.unwrap())
+            .map(|entry| (entry.file_name(), std::fs::read(entry.path()).unwrap()))
+            .collect();
+        written.sort();
+        written
+    };
+    let one = frames("one", &["--concurrency", "1", "--frames", "0..70"]);
+    assert_eq!(one.len(), 71);
+    assert_eq!(frames("four", &["--concurrency", "4", "--frames", "0..70"]), one);
+    let late = frames("late", &["--concurrency", "4", "--frames", "49..70"]);
+    assert_eq!(late.len(), 22);
+    assert!(late.iter().all(|frame| one.contains(frame)), "a render that starts inside the blend differs");
+}

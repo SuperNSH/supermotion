@@ -4,12 +4,15 @@ use nsh_core::js::host::style_patch_prop;
 use oxc::{
     allocator::Allocator,
     ast::ast::{
-        ImportDeclarationSpecifier, JSXAttribute, JSXAttributeItem, JSXAttributeName, JSXElementName,
+        ExportAllDeclaration, ExportFromDeclaration, Expression, IdentifierReference, ImportDeclaration,
+        ImportDeclarationSpecifier, ImportExpression, JSXAttribute, JSXAttributeItem, JSXAttributeName, JSXElementName,
         JSXMemberExpressionObject, JSXOpeningElement, ModuleExportName, ObjectProperty, Program, Statement,
+        TSExternalModuleReference,
     },
     ast_visit::{Visit, walk},
     parser::Parser,
     span::{GetSpan, SourceType, Span},
+    syntax::module_record::ExportExportName,
 };
 use rustc_hash::FxHashSet;
 
@@ -136,6 +139,103 @@ pub(crate) fn attribute_name<'a>(attribute: &JSXAttribute<'a>) -> Option<&'a str
     match &attribute.name {
         JSXAttributeName::Identifier(name) => Some(name.name.as_str()),
         JSXAttributeName::NamespacedName(_) => None,
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct Import {
+    pub(crate) specifier: Option<String>,
+    pub(crate) names: Option<Vec<String>>,
+}
+
+pub(crate) fn imports(path: &str, text: &str) -> Option<Vec<Import>> {
+    let kind = SourceType::from_path(path).ok()?;
+    let file = SourceFile { name: path.to_owned(), text: text.to_owned(), kind };
+    file.parse(|program| {
+        let mut scan = Imports { found: Vec::new() };
+        scan.visit_program(program);
+        scan.found
+    })
+}
+
+pub(crate) fn value_exports(path: &str, text: &str) -> Option<Vec<String>> {
+    let kind = SourceType::from_path(path).ok()?;
+    let allocator = Allocator::default();
+    let parsed = Parser::new(&allocator, text, kind).parse();
+    if !parsed.diagnostics.is_empty() {
+        return None;
+    }
+    let record = parsed.module_record;
+    let entries = record.local_export_entries.iter().chain(record.indirect_export_entries.iter());
+    let names = entries.filter(|entry| !entry.is_type).filter_map(|entry| match &entry.export_name {
+        ExportExportName::Name(name) => Some(name.name.to_string()),
+        _ => None,
+    });
+    Some(names.collect())
+}
+
+struct Imports {
+    found: Vec<Import>,
+}
+
+impl Imports {
+    fn push(&mut self, specifier: Option<&str>, names: Option<Vec<String>>) {
+        self.found.push(Import { specifier: specifier.map(str::to_owned), names });
+    }
+}
+
+impl<'a> Visit<'a> for Imports {
+    fn visit_import_declaration(&mut self, import: &ImportDeclaration<'a>) {
+        let names = if import.import_kind.is_type() {
+            Some(Vec::new())
+        } else {
+            import
+                .specifiers
+                .iter()
+                .flatten()
+                .filter_map(|specifier| match specifier {
+                    ImportDeclarationSpecifier::ImportSpecifier(named) => {
+                        (!named.import_kind.is_type()).then(|| Some(export_name(&named.imported).to_owned()))
+                    }
+                    _ => Some(None),
+                })
+                .collect()
+        };
+        self.push(Some(import.source.value.as_str()), names);
+    }
+
+    fn visit_export_from_declaration(&mut self, export: &ExportFromDeclaration<'a>) {
+        let names = export
+            .specifiers
+            .iter()
+            .filter(|specifier| !export.export_kind.is_type() && !specifier.export_kind.is_type())
+            .map(|specifier| export_name(&specifier.local).to_owned())
+            .collect();
+        self.push(Some(export.source.value.as_str()), Some(names));
+    }
+
+    fn visit_export_all_declaration(&mut self, export: &ExportAllDeclaration<'a>) {
+        let names = export.export_kind.is_type().then(Vec::new);
+        self.push(Some(export.source.value.as_str()), names);
+    }
+
+    fn visit_import_expression(&mut self, import: &ImportExpression<'a>) {
+        let specifier = match &import.source {
+            Expression::StringLiteral(literal) => Some(literal.value.as_str()),
+            _ => None,
+        };
+        self.push(specifier, None);
+        walk::walk_import_expression(self, import);
+    }
+
+    fn visit_identifier_reference(&mut self, identifier: &IdentifierReference<'a>) {
+        if identifier.name == "require" {
+            self.push(None, None);
+        }
+    }
+
+    fn visit_ts_external_module_reference(&mut self, reference: &TSExternalModuleReference<'a>) {
+        self.push(Some(reference.expression.value.as_str()), None);
     }
 }
 

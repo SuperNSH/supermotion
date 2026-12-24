@@ -1,0 +1,32 @@
+{
+  "$schema": "https://ui.shadcn.com/schema/registry-item.json",
+  "name": "caption-box",
+  "type": "registry:component",
+  "title": "Caption box",
+  "description": "Captions where the spoken word gets a filled box, a marker stroke or an underline.",
+  "files": [
+    {
+      "path": "caption-box.tsx",
+      "type": "registry:component"
+    }
+  ],
+  "registryDependencies": [],
+  "meta": {
+    "version": "1.0.0",
+    "license": "MIT",
+    "maintainer": "supermotion",
+    "released": "2026-12-24",
+    "engine": "0.1.0",
+    "plain": [
+      "words that light up as i talk",
+      "box around the spoken word",
+      "highlight each word i say",
+      "marker pen captions"
+    ],
+    "technical": [
+      "karaoke captions",
+      "word-level captions"
+    ],
+    "example": "<CaptionBox words={[{ text: \"Every\", startMs: 200, endMs: 700 }, { text: \"word\", startMs: 700, endMs: 1200 }, { text: \"lands\", startMs: 1200, endMs: 1800 }]} />"
+  }
+}

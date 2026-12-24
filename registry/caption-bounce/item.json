@@ -1,0 +1,32 @@
+{
+  "$schema": "https://ui.shadcn.com/schema/registry-item.json",
+  "name": "caption-bounce",
+  "type": "registry:component",
+  "title": "Caption bounce",
+  "description": "Captions where each word pops, drops, rises or stamps in as it is spoken.",
+  "files": [
+    {
+      "path": "caption-bounce.tsx",
+      "type": "registry:component"
+    }
+  ],
+  "registryDependencies": [],
+  "meta": {
+    "version": "1.0.0",
+    "license": "MIT",
+    "maintainer": "supermotion",
+    "released": "2026-12-24",
+    "engine": "0.1.0",
+    "plain": [
+      "subtitles that pop",
+      "words jump in as i speak",
+      "bouncy captions",
+      "words that drop in one by one"
+    ],
+    "technical": [
+      "kinetic captions",
+      "spring captions"
+    ],
+    "example": "<CaptionBounce words={[{ text: \"Each\", startMs: 200, endMs: 700 }, { text: \"word\", startMs: 700, endMs: 1200 }, { text: \"pops\", startMs: 1200, endMs: 1800 }]} />"
+  }
+}

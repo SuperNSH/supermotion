@@ -102,6 +102,7 @@ const PLINTH_TOP = 0.25;
 ### The Loop
 1. **Storyboard, then stop:** write the beat sheet (Section 1, Plan First), one line per beat with its seconds, the words on screen, the picture and the sound. Show it and wait for approval before writing TSX. Do not stop only if you were told to run unattended.
 2. **Scaffold:** `supermotion init my-video [--template NAME] [--format 16:9|9:16|1:1] [--style STYLE]`. (`supermotion init --list` lists all 20 templates.)
+   **Ready-made pieces:** `supermotion add --list`, then `supermotion add <name>` copies the source into `components/` to edit (`reference/blocks.md`).
 3. **Verify mount:** `supermotion compositions my-video/video.tsx` must print your composition id (it does not run component bodies).
 4. **Check:** `supermotion check my-video/video.tsx`. Fix every `MOTION_E*` error and fix or explain every warning.
 5. **One still per beat:** run `mkdir -p out` first (renders never create parent folders). Pick for each beat a time where it has settled, then pass those times in place of `0,2s,end`:

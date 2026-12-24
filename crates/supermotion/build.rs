@@ -8,23 +8,37 @@ fn main() {
     let manifest = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR"));
     let package = webgpu_package(&manifest.join("Cargo.toml"));
     let mut files = Vec::new();
-    collect(&package.join("tsx"), &mut files);
+    collect(&package.join("tsx"), &["ts", "tsx"], &mut files);
     files.push(package.join("nsh.json"));
     files.sort();
-    let entries: String = files
-        .iter()
-        .map(|path| {
-            let relative =
-                path.strip_prefix(&package).expect("a file of the package").to_string_lossy().replace('\\', "/");
-            format!("    ({relative:?}, include_str!({:?})),\n", path.to_string_lossy())
-        })
-        .collect();
+    let entries = embedded(&package, &files);
     let out = PathBuf::from(env::var_os("OUT_DIR").expect("cargo sets OUT_DIR")).join("webgpu_tsx.rs");
     fs::write(out, format!("pub(crate) const WEBGPU_TSX: &[(&str, &str)] = &[\n{entries}];\n"))
         .expect("writing the nsh-webgpu module list");
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed={}", package.join("tsx").display());
     studio_page(&manifest.join("src"));
+    registry(&manifest.join("../../registry"));
+}
+
+fn registry(root: &Path) {
+    let mut files = Vec::new();
+    collect(root, &["json", "svg", "ts", "tsx"], &mut files);
+    files.sort();
+    let out = PathBuf::from(env::var_os("OUT_DIR").expect("cargo sets OUT_DIR")).join("registry_files.rs");
+    fs::write(out, format!("const FILES: &[(&str, &str)] = &[\n{}];\n", embedded(root, &files)))
+        .expect("writing the registry file list");
+    println!("cargo:rerun-if-changed={}", root.display());
+}
+
+fn embedded(root: &Path, files: &[PathBuf]) -> String {
+    files
+        .iter()
+        .map(|path| {
+            let relative = path.strip_prefix(root).expect("a file under its root").to_string_lossy().replace('\\', "/");
+            format!("    ({relative:?}, include_str!({:?})),\n", path.to_string_lossy())
+        })
+        .collect()
 }
 
 fn studio_page(src: &Path) {
@@ -76,12 +90,16 @@ fn webgpu_package(manifest: &Path) -> PathBuf {
     Path::new(path).parent().expect("a manifest has a directory").to_path_buf()
 }
 
-fn collect(dir: &Path, files: &mut Vec<PathBuf>) {
+fn collect(dir: &Path, extensions: &[&str], files: &mut Vec<PathBuf>) {
     for entry in fs::read_dir(dir).unwrap_or_else(|error| panic!("reading {}: {error}", dir.display())) {
         let path = entry.expect("a directory entry").path();
         if path.is_dir() {
-            collect(&path, files);
-        } else if path.extension().is_some_and(|extension| extension == "ts" || extension == "tsx") {
+            collect(&path, extensions, files);
+        } else if path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| extensions.contains(&extension))
+        {
             files.push(path);
         }
     }

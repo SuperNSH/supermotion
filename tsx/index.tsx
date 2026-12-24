@@ -558,6 +558,48 @@ export function Loop(props: LoopProps) {
   );
 }
 
+export type SeamlessLoopProps = {
+  durationInFrames: number;
+  blendFrames: number;
+  children?: JSX.Element;
+};
+
+export function SeamlessLoop(props: SeamlessLoopProps) {
+  const parent = FrameContext();
+  const length = props.durationInFrames;
+  const blend = props.blendFrames;
+  if (!Number.isInteger(length) || length < 2) {
+    throw new Error("SeamlessLoop: durationInFrames must be an integer of 2 or more");
+  }
+  if (!Number.isInteger(blend) || blend < 1 || blend >= length) {
+    throw new Error(`SeamlessLoop: blendFrames must be an integer from 1 to ${length - 1}, got ${blend}`);
+  }
+  const wrapped = () => parent.frame() % length;
+  const incoming = () => Math.max(0, (wrapped() - (length - blend) + 1) / blend);
+  const clock = parent.animated?.add(WRAP_EPSILON).mod(length).sub(WRAP_EPSILON);
+  const copy = (shift: number): FrameInfo => ({
+    frame: () => wrapped() - shift,
+    start: parent.start,
+    end: parent.end,
+    rate: parent.rate,
+    trimBefore: 0,
+    toAbsolute: parent.toAbsolute,
+    animated: shift === 0 ? clock : clock?.sub(shift),
+    looped: true,
+    loop: parent.looped ? undefined : { length, times: Infinity, start: parent.start, end: parent.end, to: length },
+  });
+  return (
+    <View style={FILL}>
+      <FrameContext.Provider value={copy(0)}>
+        <View style={FILL}>{props.children}</View>
+      </FrameContext.Provider>
+      <FrameContext.Provider value={copy(length)}>
+        <If when={incoming() > 0}>{() => <View style={{ ...FILL, opacity: incoming() }}>{props.children}</View>}</If>
+      </FrameContext.Provider>
+    </View>
+  );
+}
+
 export type FreezeProps = {
   frame: number;
   children?: JSX.Element;

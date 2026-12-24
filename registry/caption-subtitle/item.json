@@ -1,0 +1,32 @@
+{
+  "$schema": "https://ui.shadcn.com/schema/registry-item.json",
+  "name": "caption-subtitle",
+  "type": "registry:component",
+  "title": "Film subtitle",
+  "description": "A calm two-line subtitle on a backing strip.",
+  "files": [
+    {
+      "path": "caption-subtitle.tsx",
+      "type": "registry:component"
+    }
+  ],
+  "registryDependencies": [],
+  "meta": {
+    "version": "1.0.0",
+    "license": "MIT",
+    "maintainer": "supermotion",
+    "released": "2026-12-24",
+    "engine": "0.1.0",
+    "plain": [
+      "calm subtitles at the bottom",
+      "movie style subtitles",
+      "two line subtitles with background",
+      "plain readable captions"
+    ],
+    "technical": [
+      "open captions",
+      "subtitle backing strip"
+    ],
+    "example": "<CaptionSubtitle words={[{ text: \"Nothing\", startMs: 200, endMs: 600 }, { text: \"moves\", startMs: 600, endMs: 1000 }, { text: \"until\", startMs: 1000, endMs: 1400 }, { text: \"spring.\", startMs: 1400, endMs: 1800 }]} />"
+  }
+}

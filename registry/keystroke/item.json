@@ -1,0 +1,32 @@
+{
+  "$schema": "https://ui.shadcn.com/schema/registry-item.json",
+  "name": "keystroke",
+  "type": "registry:component",
+  "title": "Keystroke",
+  "description": "Keyboard keys that appear and are pressed one after another.",
+  "files": [
+    {
+      "path": "keystroke.tsx",
+      "type": "registry:component"
+    }
+  ],
+  "registryDependencies": [],
+  "meta": {
+    "version": "1.0.0",
+    "license": "MIT",
+    "maintainer": "supermotion",
+    "released": "2026-12-24",
+    "engine": "0.1.0",
+    "plain": [
+      "show keyboard shortcut",
+      "keys being pressed",
+      "press control k",
+      "what keys to type"
+    ],
+    "technical": [
+      "keystroke overlay",
+      "keycap"
+    ],
+    "example": "<Keystroke keys={[\"Ctrl\", \"K\"]} label=\"Search\" />"
+  }
+}

@@ -31,6 +31,8 @@ mod progress_lines;
 #[doc(hidden)]
 pub mod props;
 mod reading_speed;
+#[doc(hidden)]
+pub mod registry;
 pub mod remote;
 pub mod render;
 mod report;

@@ -16,6 +16,7 @@ Common props (`BlockBase`): `durationInFrames` (fades out over its last 12 frame
 | Export | Key Props | Draws |
 |---|---|---|
 | `DEFAULT_BLOCK_THEME` | `BlockTheme` | Default fallback block palette. |
+| `useUnit` | — | Returns `(points) => pixels` for this frame; see below. |
 | `BrowserFrame` | `url?, theme?: "auto" \| "dark" \| "light", children?` | Browser window with traffic lights and address bar around `children`. |
 | `PhoneFrame` | `theme?: "auto" \| "dark" \| "light", children?` | Phone bezel around `children`. |
 | `LaptopFrame` | `children?` | Laptop lid and base around `children`. |
@@ -49,6 +50,37 @@ Common props (`BlockBase`): `durationInFrames` (fades out over its last 12 frame
 | `qrMatrix` | `(value, ecc?) => boolean[][]` | Raw QR boolean matrix. |
 
 Limits: `Icon` takes `path` or `svg` (no icon library is bundled). `ListReveal` caps at 7 rows, `Milestones` at 5 vertical / 6 horizontal, `Countdown` at 99 s, `QrCode` at version 10. Place `Cursor` and `Connector` in the same parent as the targets they point at.
+
+### Copy-in items (`supermotion add`)
+
+`supermotion add <name>` writes an item's source to `components/` and records it in `supermotion.lock.json`; the file is yours to edit. `--list` shows what there is, `--dry-run` writes nothing, `--force` replaces a file you changed.
+
+| Item | Import | Draws |
+|---|---|---|
+| `divider` | `import { Divider } from "./components/divider"` | A rounded line that draws itself from the middle: `color?, width? = 480, thickness? = 4, drawInFrames? = 20`. |
+| `caption-box` | `import { CaptionBox } from "./components/caption-box"` | The spoken word gets a filled box: `words, variant? = box\|marker\|underline, theme?, placement?`. |
+| `caption-bounce` | `import { CaptionBounce } from "./components/caption-bounce"` | Each word comes in as spoken: `words, variant? = pop\|drop\|rise\|stamp, theme?, placement?`. |
+| `caption-one-word` | `import { CaptionOneWord } from "./components/caption-one-word"` | One huge word at a time: `words, theme?, placement? = center`. |
+| `caption-speaker` | `import { CaptionSpeaker } from "./components/caption-speaker"` | Colours and names per speaker: `words` (each with `speaker`, at most 8 speakers), `names?, theme?, placement?`. One speaker shows at a time: a word ends when the next one starts. |
+| `caption-subtitle` | `import { CaptionSubtitle } from "./components/caption-subtitle"` | Calm two-line subtitle on a dark strip: `words, theme?, placement?`. |
+| `lower-third-bar` | `import { LowerThirdBar } from "./components/lower-third-bar"` | Name and role with an accent: `name, role?, variant? = bar\|underline\|side-rule, theme?, durationInFrames?`. |
+| `lower-third-block` | `import { LowerThirdBlock } from "./components/lower-third-block"` | Name in colour blocks: `name, role?, variant? = block\|stacked\|kicker, theme?, durationInFrames?`. |
+| `lower-third-pill` | `import { LowerThirdPill } from "./components/lower-third-pill"` | Rounded name pill: `name, role?, avatar?, variant? = soft\|glass\|outline, theme?, durationInFrames?`. |
+| `lower-third-reveal` | `import { LowerThirdReveal } from "./components/lower-third-reveal"` | Name wiped up from behind a mask: `name, role?, theme?, durationInFrames?`. |
+| `headline-slam` | `import { HeadlineSlam } from "./components/headline-slam"` | Full-frame headline that slams in: `headline` (at most 40 characters), `theme?, durationInFrames?`. |
+| `title-lockup` | `import { TitleLockup } from "./components/title-lockup"` | Full-frame label, headline and subline: `headline, label?, subline?, theme?, durationInFrames?`. |
+| `chapter-card` | `import { ChapterCard } from "./components/chapter-card"` | Full-frame section number and title: `number` (0 to 99), `title, theme?, durationInFrames?`. |
+| `callout-circle` | `import { CalloutCircle } from "./components/callout-circle"` | Hand-drawn mark on a spot: `target` {x, y, width, height} as fractions of the frame, `label?` (at most 80 characters), `variant? = ring\|box\|underline\|arrow, theme?, durationInFrames?`. |
+| `step-badge` | `import { StepBadge } from "./components/step-badge"` | Numbered markers over a screenshot: `steps` (1 to 8 of {x, y, label?}, fractions), `everyFrames? = 15, theme?, durationInFrames?`. |
+| `click-ripple` | `import { ClickRipple } from "./components/click-ripple"` | Pointer that ripples on each click: `clicks` (1 to 20 of {x, y, frame}), `variant? = click\|tap, theme?, durationInFrames?`. |
+| `zoom-callout` | `import { ZoomCallout } from "./components/zoom-callout"` | Magnified inset of a region of its children: `region` {x, y, width, height} as fractions, `zoom? = 2.5, label?, theme?, durationInFrames?`. The children are drawn twice. |
+| `keystroke` | `import { Keystroke } from "./components/keystroke"` | Keys pressed one after another: `keys` (1 to 5, at most 10 characters each), `label?, theme?, durationInFrames?`. |
+| `cta-lockup` | `import { CtaLockup } from "./components/cta-lockup"` | Full-frame ending with a button, the link and its QR code: `label, url, title?, theme?, durationInFrames?`. |
+| `progress-chapters` | `import { ProgressChapters } from "./components/progress-chapters"` | Progress bar split into chapters: `chapters` (1 to 8 of {label, from}, the first from 0), `theme?, durationInFrames?`. |
+
+### Sizes: `useUnit()`
+
+`const px = useUnit(); px(48)` gives 48 points on a frame whose short side is 1080, scaled with `min(width, height) / 1080` and rounded, as the blocks above are.
 
 ## 2. Code & Terminal
 

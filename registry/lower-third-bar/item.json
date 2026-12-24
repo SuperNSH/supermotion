@@ -1,0 +1,33 @@
+{
+  "$schema": "https://ui.shadcn.com/schema/registry-item.json",
+  "name": "lower-third-bar",
+  "type": "registry:component",
+  "title": "Lower third, bar",
+  "description": "Name and role beside an accent bar, over an underline or after a side rule.",
+  "files": [
+    {
+      "path": "lower-third-bar.tsx",
+      "type": "registry:component"
+    }
+  ],
+  "registryDependencies": [],
+  "meta": {
+    "version": "1.0.0",
+    "license": "MIT",
+    "maintainer": "supermotion",
+    "released": "2026-12-24",
+    "engine": "0.1.0",
+    "plain": [
+      "show who is speaking",
+      "name strip at the bottom",
+      "name and job title on screen",
+      "introduce the person talking"
+    ],
+    "technical": [
+      "lower third",
+      "chyron",
+      "name super"
+    ],
+    "example": "<LowerThirdBar name=\"Ada Okafor\" role=\"Product designer\" />"
+  }
+}

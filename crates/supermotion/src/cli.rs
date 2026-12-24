@@ -24,7 +24,7 @@ use crate::{
     init::{Aspect, Style, Template, listing, scaffold_styled},
     mcp,
     prep::{self, Filter, SlowMode, Strength},
-    render, render_audio, render_frames, render_still, report, review, runner, scale_to, skill,
+    registry, render, render_audio, render_frames, render_still, report, review, runner, scale_to, skill,
     timespec::{self, TimeList, TimePoint, TimeRange},
     voice,
     watch::{Entry, snapshot},
@@ -89,6 +89,8 @@ enum Cmd {
         #[arg(long)]
         list: bool,
     },
+    /// Copy a ready-made item's source into this project, where it is yours to edit.
+    Add(AddArgs),
     /// Render a composition to a video file.
     Render(RenderArgs),
     /// Render one frame to a PNG, JPEG or WebP.
@@ -157,6 +159,22 @@ enum Cmd {
         #[command(subcommand)]
         command: AudioCmd,
     },
+}
+
+#[derive(Args)]
+struct AddArgs {
+    #[arg(help = "The names of the items to add.", required_unless_present = "list")]
+    names: Vec<String>,
+    #[arg(long, default_value = "components", help = "The folder to write to, inside the current directory.")]
+    dir: String,
+    #[arg(long, help = "Print what would be written, and write nothing.")]
+    dry_run: bool,
+    #[arg(long, help = "Replace files that have your changes.")]
+    force: bool,
+    #[arg(long, conflicts_with = "names", help = "Print each official item and write nothing.")]
+    list: bool,
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Subcommand)]
@@ -1415,6 +1433,7 @@ fn run_command(extensions: Extensions) -> ExitCode {
 
 fn command_json(command: &Cmd) -> bool {
     match command {
+        Cmd::Add(args) => args.json,
         Cmd::Render(args) => args.json,
         Cmd::Still(args) => args.json,
         Cmd::Frames(args) => args.json,
@@ -1475,6 +1494,7 @@ fn entry_of(command: &Cmd) -> Option<&Path> {
         Cmd::Inspect(args) if is_composition(&args.video) => Some(&args.video),
         Cmd::Audio { .. }
         | Cmd::Init { .. }
+        | Cmd::Add(_)
         | Cmd::Inspect(_)
         | Cmd::Capture(_)
         | Cmd::Diff(_)
@@ -1544,6 +1564,7 @@ fn dispatch(command: Cmd, cancel: &Cancel, extensions: &Extensions) -> Result<Ex
             out!("next: supermotion render video.tsx -o out.mp4");
             Ok(ExitCode::SUCCESS)
         }
+        Cmd::Add(args) => run_add(args).map(|()| ExitCode::SUCCESS),
         Cmd::Render(args) => run_render(args, cancel, extensions).map(|()| ExitCode::SUCCESS),
         Cmd::Still(args) => run_still(args, cancel, extensions).map(|()| ExitCode::SUCCESS),
         Cmd::Frames(args) => run_frames(args, cancel, extensions).map(|()| ExitCode::SUCCESS),
@@ -1585,6 +1606,62 @@ fn dispatch(command: Cmd, cancel: &Cancel, extensions: &Extensions) -> Result<Ex
         Cmd::Bench(args) => run_bench(args, cancel, extensions).map(|()| ExitCode::SUCCESS),
         Cmd::Audio { command } => run_audio(command, cancel, extensions).map(|()| ExitCode::SUCCESS),
     }
+}
+
+fn run_add(args: AddArgs) -> Result<(), Error> {
+    if args.list {
+        let items = registry::official()?;
+        if args.json {
+            let entries: Vec<Value> = items
+                .iter()
+                .map(|item| {
+                    json!({
+                        "name": item.name,
+                        "version": item.version,
+                        "license": item.license,
+                        "released": item.released,
+                        "maintainer": item.maintainer,
+                        "description": item.description,
+                    })
+                })
+                .collect();
+            report::emit(&json!({ "type": "result", "command": "add --list", "items": entries }));
+            return Ok(());
+        }
+        for item in items {
+            let registry::Item { name, version, license, released, maintainer, description, .. } = item;
+            out!("{name}\t{version}\t{license}\t{released}\t{maintainer}\t{description}");
+        }
+        return Ok(());
+    }
+    let added = registry::add(Path::new("."), &args.names, &args.dir, args.force, args.dry_run)?;
+    if args.json {
+        let files: Vec<Value> =
+            added.files.iter().map(|file| json!({ "path": file.path, "changed": file.changed })).collect();
+        let imports: Vec<Value> =
+            added.imports.iter().map(|line| json!({ "from": line.from, "names": line.names })).collect();
+        report::emit(&json!({
+            "type": "result",
+            "command": "add",
+            "dryRun": args.dry_run,
+            "items": added.items,
+            "files": files,
+            "imports": imports,
+        }));
+        return Ok(());
+    }
+    for file in added.files {
+        let done = match (file.changed, args.dry_run) {
+            (false, _) => "unchanged",
+            (true, true) => "would write",
+            (true, false) => "wrote",
+        };
+        out!("{done} {}", file.path);
+    }
+    for line in added.imports {
+        out!("import {{ {} }} from \"{}\";", line.names.join(", "), line.from);
+    }
+    Ok(())
 }
 
 fn run_audio(command: AudioCmd, cancel: &Cancel, extensions: &Extensions) -> Result<(), Error> {

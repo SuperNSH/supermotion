@@ -137,6 +137,29 @@ The starting compositions, as `supermotion init --list` prints them:
 | `pitch` | 18 s | A five-slide startup deck with push transitions |
 | `showreel` | 15.4 s | Fifteen cuts, each with its own transition and backdrop |
 
+### `supermotion add <name>... [--dir DIR] [--dry-run] [--force] [--json]` and `supermotion add --list [--json]`
+
+Copies the source of a ready-made item into the project, where it is yours to edit. The official items are built into
+the program, so no network is used. Files go to `components/` (or `--dir`, inside the current directory) and
+`supermotion.lock.json` records each item's version, licence and file hashes. It prints the import line to add:
+
+```sh
+supermotion add --list
+supermotion add divider     # wrote components/divider.tsx
+```
+
+```tsx
+import { Divider } from "./components/divider";
+
+<Divider width={640} color="#38bdf8" />;
+```
+
+A file you have changed is not replaced without `--force`. `--dry-run` prints what would be written and writes
+nothing. `supermotion add --list` shows the official items: `divider`, five caption looks, four lower thirds, `headline-slam`,
+`title-lockup`, `chapter-card`, `callout-circle`, `step-badge`, `click-ripple`, `zoom-callout`, `keystroke`,
+`cta-lockup` and `progress-chapters`. A test adds each one to an empty project, runs `check` and `still`, and compares CPU
+frames at 1 and 4 painter threads and from a later start frame.
+
 ### `supermotion render <entry> -o <out>`
 
 | flag | default | meaning |

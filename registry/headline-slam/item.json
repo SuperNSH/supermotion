@@ -1,0 +1,32 @@
+{
+  "$schema": "https://ui.shadcn.com/schema/registry-item.json",
+  "name": "headline-slam",
+  "type": "registry:component",
+  "title": "Headline slam",
+  "description": "A short headline that hits the screen hard, shakes and gets underlined.",
+  "files": [
+    {
+      "path": "headline-slam.tsx",
+      "type": "registry:component"
+    }
+  ],
+  "registryDependencies": [],
+  "meta": {
+    "version": "1.0.0",
+    "license": "MIT",
+    "maintainer": "supermotion",
+    "released": "2026-12-24",
+    "engine": "0.1.0",
+    "plain": [
+      "big headline that slams in",
+      "text that hits the screen",
+      "loud opening title",
+      "punchy announcement text"
+    ],
+    "technical": [
+      "impact title",
+      "kinetic headline"
+    ],
+    "example": "<HeadlineSlam headline=\"Ship it today\" />"
+  }
+}

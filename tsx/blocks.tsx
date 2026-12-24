@@ -169,6 +169,10 @@ function unitOf(config: VideoConfig): (points: number) => number {
   return (points) => Math.round(points * scale);
 }
 
+export function useUnit(): (points: number) => number {
+  return unitOf(ConfigContext());
+}
+
 const clamp01 = (value: number): number => Math.min(1, Math.max(0, value));
 
 function ramp(frame: number, start: number, length: number): number {

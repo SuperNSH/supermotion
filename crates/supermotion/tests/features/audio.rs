@@ -73,6 +73,18 @@ fn a_loop_posts_one_clip_per_pass_from_the_frame_each_pass_starts() {
 }
 
 #[test]
+fn a_seamless_loop_posts_its_sound_once_a_pass_not_once_a_copy() {
+    let mut driver = driver("loop-seamless.tsx");
+    driver.select(None).expect("selects");
+    for frame in 0..30 {
+        driver.step(frame).expect("steps");
+    }
+    let clips = driver.audio_clips();
+    let starts: Vec<f64> = clips.iter().map(|clip| (clip.start_s * 30.0).round()).collect();
+    assert_eq!(starts, [0.0, 10.0, 20.0], "{clips:?}");
+}
+
+#[test]
 fn a_loop_without_a_pass_count_plays_until_the_composition_ends() {
     let clips = clips_of("loop-open.tsx", json!({}));
     assert_eq!(clips.len(), 3, "{clips:?}");
