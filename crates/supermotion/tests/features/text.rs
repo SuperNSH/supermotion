@@ -247,6 +247,88 @@ fn a_scramble_charset_of_emoji_draws_each_whole() {
     assert_eq!(differing(&expected, &scrambled), 0);
 }
 
+fn scrambling(options: Value, frame: u32) -> Picture {
+    still("clusters.tsx", json!({ "text": "abcde fghij", "charset": "x", "options": options }), frame)
+}
+
+fn reads(text: &str) -> Picture {
+    still("clusters.tsx", json!({ "plain": text }), 0)
+}
+
+#[test]
+fn a_scramble_from_the_end_settles_the_last_letter_first() {
+    let options = json!({ "from": "end", "durationInFrames": 11 });
+    assert_eq!(differing(&reads("xxxxx xxhij"), &scrambling(options, 3)), 0);
+}
+
+#[test]
+fn a_scramble_from_the_center_settles_outwards() {
+    let options = json!({ "from": "center", "durationInFrames": 12 });
+    assert_eq!(differing(&reads("xxxde fgxxx"), &scrambling(options, 6)), 0);
+}
+
+#[test]
+fn a_scramble_by_word_settles_whole_words() {
+    let options = json!({ "by": "word", "from": "end" });
+    assert_eq!(differing(&reads("xxxxx fghij"), &scrambling(options, 5)), 0);
+}
+
+#[test]
+fn a_random_scramble_order_follows_its_seed() {
+    let at = |seed: u32| scrambling(json!({ "from": "random", "seed": seed }), 5);
+    let first = at(1);
+    assert_eq!(first.pixels, at(1).pixels);
+    assert!(differing(&first, &at(2)) > 0, "another seed settles other letters");
+    assert!(differing(&first, &scrambling(json!({}), 5)) > 0, "the order is not from the start");
+    assert_eq!(differing(&reads("abcde fghij"), &scrambling(json!({ "from": "random", "seed": 1 }), 10)), 0);
+}
+
+#[test]
+fn a_scramble_names_the_value_it_refuses() {
+    for (name, options) in
+        [("from", json!({ "from": "middle" })), ("by", json!({ "by": "line" })), ("seed", json!({ "seed": -1 }))]
+    {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let entry = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/text/clusters.tsx");
+        let mut job = StillJob::new(entry, dir.path().join("bad.png"));
+        job.props = Some(json!({ "text": "ab", "options": options }));
+        let message = render_still(&job).expect_err("the value is refused").to_string();
+        assert!(message.contains(&format!("Scramble: {name} must be")), "{message}");
+    }
+}
+
+#[test]
+fn text_on_a_path_follows_a_quarter_circle() {
+    let arc = still("text-path.tsx", json!({}), 0);
+    let lit_at: Vec<(f64, f64)> = arc
+        .pixels
+        .chunks(4)
+        .enumerate()
+        .filter(|(_, pixel)| lit(pixel))
+        .map(|(index, _)| ((index % arc.width) as f64, (index / arc.width) as f64))
+        .collect();
+    assert!(lit_at.len() > 500, "the text paints");
+    for &(x, y) in &lit_at {
+        let radius = (x - 360.0).hypot(y - 360.0);
+        assert!((290.0..=350.0).contains(&radius), "({x}, {y}) is {radius:.1} from the centre of the arc");
+    }
+    assert!(lit_at.iter().any(|&(x, y)| x < 90.0 && y > 240.0), "the first letters stand by the start of the arc");
+    assert!(lit_at.iter().any(|&(x, y)| x > 220.0 && y < 90.0), "the last letters reach its top");
+    assert_eq!(arc.pixels, still("text-path.tsx", json!({ "mode": "data" }), 0).pixels, "PathData draws as its string");
+}
+
+#[test]
+fn text_on_a_path_takes_points_or_d() {
+    for mode in ["both", "neither"] {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let entry = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/text/text-path.tsx");
+        let mut job = StillJob::new(entry, dir.path().join("bad.png"));
+        job.props = Some(json!({ "mode": mode }));
+        let message = render_still(&job).expect_err("one of points and d").to_string();
+        assert!(message.contains("TextPath: give either points or d"), "{message}");
+    }
+}
+
 #[test]
 fn an_outlined_letter_is_two_contours_above_the_baseline_and_can_be_stroked() {
     let picture = still("outline.tsx", json!({}), 0);

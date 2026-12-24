@@ -91,14 +91,14 @@ Layout and splitting run through the renderer's own font shaping so animated gly
 | `Typewriter` | `<Typewriter speed cursor delay maxWidth>text</Typewriter>` | Fixed-position character reveal (no layout jitter). |
 | `Counter` | `<Counter from? to durationInFrames? decimals? separators? prefix? suffix? format? easing? />` | Animated counter in tabular figures (`format` overrides `prefix`/`suffix`). |
 | `NumberWheel` | `<NumberWheel from? to durationInFrames? decimals? digitWidth? = 0.62 separators? = "," />` | Rolling digit wheels (`>= 0`, max `value * 10^decimals < 2^53`). **`digitWidth` is an em-multiplier in `(0, 4]` (default `0.62`), NOT pixels!** Passing `digitWidth={60}` throws. |
-| `Scramble` | `<Scramble delay? durationInFrames? charset?>text</Scramble>` | Random glyphs settling left-to-right. Text and `charset` split by grapheme cluster, so an emoji or an accented letter settles whole. |
+| `Scramble` | `<Scramble delay? durationInFrames? charset? from? = "start" seed? by? = "char">text</Scramble>` | Random glyphs settling in order: `from` is `start`, `end`, `center` (outwards from the middle) or `random`. `by="word"` settles each word at once. `seed` (a whole number from 0) picks the random order and the glyphs. Text and `charset` split by grapheme cluster, so an emoji or an accented letter settles whole. |
 | `MotionText` | `<MotionText style? outline? enter? leave? durationInFrames?>text</MotionText>` | Text that enters and leaves by `unit` (`"character"` (default), `"word"`, `"line"`). A step is `{ kind, unit?, duration, stagger?, easing? }` in frames; `kind`: `"fade"`, `"rise"`, `"drop"`, `"pop"`, `"blur"`, `"typewriter"`. `outline`: `{ color, width }` drawn outside the fill. `leave` ends at `durationInFrames` (default: the enclosing `<Sequence>`'s length). |
 | `OutlineText` | `<OutlineText strokeColor strokeWidth color>text</OutlineText>` | Round-join stroked text behind fill. |
 | `GradientText` | `<GradientText colors angle? shift?>text</GradientText>` | Linear gradient fill (`shift` loops in pt/frame). |
 | `HighlightText` | `<HighlightText highlight delay? stagger? duration?>text</HighlightText>` | Sweeping highlight behind each word. |
 | `UnderlineText` | `<UnderlineText lineColor thickness? offset? delay? stagger? duration?>text</UnderlineText>` | Left-to-right word underlines. |
 | `RollingText` | `<RollingText from to delay? stagger? duration? />` | Character-by-character vertical roll from `from` to `to`. |
-| `TextPath` | `<TextPath points width height progress offset?>text</TextPath>` | Characters placed along a polyline (`progress` accessor to animate; fails if text exceeds path length). |
+| `TextPath` | `<TextPath points\|d width height progress offset?>text</TextPath>` | Characters centred on a polyline (`points`) or any path (`d`: an SVG path string or `PathData`, such as `useTextOutline().d`). Give one of the two. `progress` accessor to animate; fails if text exceeds path length. |
 
 Limits: Arabic, Indic, Khmer, Myanmar, and Tibetan split by word rather than character to preserve shaping; everything else splits by Unicode grapheme cluster (UAX #29), never inside an emoji sequence, a flag or a combining mark. Live preview has no renderer layout kit and falls back to ~0.56 em width estimates.
 
