@@ -12,8 +12,8 @@ use crate::assets::{AssetResolver, Reads};
 
 pub(crate) mod audio;
 mod code;
+mod files;
 mod fonts;
-mod gzip;
 mod lottie;
 mod media;
 mod tex;
@@ -33,6 +33,7 @@ const SHARED_CALLS: &[&str] = &[
     "model-info",
     "lottie-info",
     "read-gzip-text",
+    "read-text-file",
 ];
 
 const FONT_SHARED_CALLS: &[&str] = &["measure-text", "text-units", "fit-text", "text-fit"];
@@ -174,7 +175,7 @@ impl Kit {
     }
 
     fn run(&self, name: &str, args: &Value) -> Result<Value, String> {
-        [text::run, audio::run, code::run, media::run, fonts::run, gzip::run, lottie::run, tex::run, three::run]
+        [text::run, audio::run, code::run, media::run, fonts::run, files::run, lottie::run, tex::run, three::run]
             .iter()
             .find_map(|module| module(name, args, self))
             .unwrap_or_else(|| Err(format!("supermotion has no `{name}`")))
@@ -346,5 +347,35 @@ mod tests {
 
         let utf8_err = first.answer("read-gzip-text", &json!({ "src": "binary.gz" })).expect_err("non-utf8");
         assert!(utf8_err.contains("UTF-8"), "{utf8_err}");
+    }
+
+    #[test]
+    fn text_files_are_read_plain_or_gzipped_and_stay_inside_the_app() {
+        use std::io::Write;
+
+        let dir = tempfile::tempdir().expect("a temp dir");
+        std::fs::write(dir.path().join("nsh.json"), "{}").expect("an app file");
+        let outside = tempfile::tempdir().expect("an outside dir");
+        let secret = outside.path().join("secret.txt");
+        std::fs::write(&secret, "secret").expect("write outside");
+        std::fs::write(dir.path().join("notes.txt"), "héllo\nworld\n").expect("write plain");
+        std::fs::write(dir.path().join("one.txt"), "x").expect("write one byte");
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(b"packed").expect("write");
+        std::fs::write(dir.path().join("notes.gz"), encoder.finish().expect("finish")).expect("write gz");
+        std::fs::write(dir.path().join("huge.txt"), vec![b'a'; (32 << 20) + 1]).expect("write huge");
+        std::fs::write(dir.path().join("binary.txt"), [0xff, 0xfe, 0xfd]).expect("write binary");
+
+        let kit = kit(dir.path());
+        let read = |src: &str| kit.answer("read-text-file", &json!({ "src": src }));
+        assert_eq!(read("notes.txt"), Ok(json!("héllo\nworld\n")));
+        assert_eq!(read("one.txt"), Ok(json!("x")));
+        assert_eq!(read("notes.gz"), Ok(json!("packed")));
+        for src in ["../escape.txt".to_owned(), secret.to_string_lossy().into_owned()] {
+            let error = read(&src).expect_err("outside the app");
+            assert_eq!(error, format!("useTextFile {src:?}: outside the app directory"));
+        }
+        assert!(read("huge.txt").expect_err("too big").contains("limit"));
+        assert!(read("binary.txt").expect_err("not text").contains("UTF-8"));
     }
 }

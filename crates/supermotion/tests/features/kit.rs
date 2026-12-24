@@ -31,6 +31,37 @@ fn a_question_that_fails_fails_the_render() {
 }
 
 #[test]
+fn use_text_file_reads_a_plain_file_before_the_first_frame() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    std::fs::write(dir.path().join("nsh.json"), "{}").expect("nsh.json");
+    std::fs::write(dir.path().join("color.txt"), "#10e050").expect("write color");
+
+    let entry = dir.path().join("video.tsx");
+    std::fs::write(
+        &entry,
+        r##"import { mount, View } from "nsh";
+import { Composition, useTextFile } from "supermotion";
+
+function Comp() {
+  const text = useTextFile("color.txt");
+  return <View style={{ width: 64, height: 64, backgroundColor: text() ?? "#000000" }} />;
+}
+
+mount(() => <Composition id="text" width={64} height={64} fps={30} durationInFrames={1} component={Comp} />);
+"##,
+    )
+    .expect("write entry");
+
+    let out = dir.path().join("out.png");
+    render_still(&StillJob::new(&entry, &out)).expect("renders the composition");
+    let decoder = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(out).expect("open png")));
+    let mut reader = decoder.read_info().expect("info");
+    let mut pixels = vec![0u8; reader.output_buffer_size().expect("size")];
+    reader.next_frame(&mut pixels).expect("frame");
+    assert!(pixels[0] < 30 && pixels[1] > 200 && pixels[2] < 100, "got {:?}", &pixels[..4]);
+}
+
+#[test]
 fn read_gzip_text_loads_compressed_asset_in_composition() {
     use std::io::Write;
 

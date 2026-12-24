@@ -25,6 +25,7 @@ Direct exports of `tsx/index.tsx` (re-exported from `supermotion`):
 | `useKit` | `<T>(name: string, payload?: object) => () => T \| null` | Reactive host kit query; resolves before the frame paints. |
 | `readGzipText` | `(assetPath: string) => Promise<string>` | Decompresses a gzipped UTF-8 asset (e.g. `.paths.gz`, confined to asset root, capped at 32 MB inflated, cached in `KitAnswers`). |
 | `useGzipText` | `(assetPath: string) => () => string \| null` | Reactive accessor wrapper around `readGzipText`; settles before frame 0. |
+| `useTextFile` | `(src: string) => () => string \| null` | Reads a UTF-8 text file, plain or gzipped, before frame 0. Same folder confinement as `readGzipText`, capped at 32 MB. |
 | `Audio` | `<Audio src from? trimStart? trimEnd? loop? ...SoundProps />` | Places an audio clip; see `reference/audio-captions.md`. |
 | `Img` | `<Img src style? />` | Renders an imported image (PNG, JPEG, WebP, SVG, `.svgz`) or `--allow-network` URL; see `reference/media-fx.md`. |
 | `Video` | `<Video src trimStart? trimEnd? playbackRate? muted? loop? reverse? freezeAt? toneMapping? ...SoundProps />` | Decodes a video clip frame by frame; see `reference/media-fx.md`. |
