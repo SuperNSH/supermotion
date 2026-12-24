@@ -13,9 +13,9 @@ mod doctor;
 pub mod driver;
 pub mod error;
 pub mod exact;
-mod flash;
 #[doc(hidden)]
 pub mod find;
+mod flash;
 mod gpu_views;
 mod ignored;
 pub mod init;
