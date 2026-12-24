@@ -285,6 +285,7 @@ export type ObjectDesc3D = ShadowFlags3D & ModelPose3D & {
   variant?: string | number;
   lights?: boolean | number;
   materialOverrides?: Record<string, Material3D>;
+  morphWeights?: Record<string, number>;
   points?: Vec2[] | Vec3[];
   path?: Vec3[];
   contours?: Vec2[][];
@@ -435,6 +436,7 @@ export type MeshProps = Reactive3D<
     lights?: boolean | number;
     materialOverrides?: Record<string, Material3D>;
     colors?: ColorInput3D[];
+    morphWeights?: Record<string, number>;
   }
 >;
 
@@ -888,6 +890,11 @@ function modelPose(component: string, pose: ModelPose3D): Record<string, unknown
   return out;
 }
 
+function morphWeightsJson(component: string, weights: Record<string, number>): Record<string, number> {
+  for (const [target, weight] of Object.entries(weights)) finite(component, `morphWeights.${target}`, weight);
+  return weights;
+}
+
 function modelLights(component: string, lights: boolean | number | undefined): boolean | number {
   if (lights === undefined || typeof lights === "boolean") return lights ?? false;
   const scale = finite(component, "lights", lights);
@@ -1147,6 +1154,7 @@ function normalizeSceneDesc(desc: Scene3DDesc): Record<string, unknown> {
     if (obj.variant !== undefined) out.variant = modelName(label, "variant", "variant", obj.variant);
     if (obj.lights !== undefined) out.lights = modelLights(label, obj.lights);
     Object.assign(out, modelPose(label, obj));
+    if (obj.morphWeights !== undefined) out.morphWeights = morphWeightsJson(label, obj.morphWeights);
     if (obj.materialOverrides !== undefined) {
       const overrides = materialOverridesJson(label, obj.materialOverrides);
       if (overrides !== null) out.materialOverrides = overrides;
@@ -2331,6 +2339,7 @@ export type ModelInfo3D = {
   readonly lights: readonly (string | null)[];
   readonly materials: readonly string[];
   readonly nodes: readonly string[];
+  readonly morphs: readonly string[];
   readonly parts: number;
   readonly vertices: number;
   readonly triangles: number;
@@ -2344,6 +2353,7 @@ const EMPTY_MODEL: ModelInfo3D = {
   lights: [],
   materials: [],
   nodes: [],
+  morphs: [],
   parts: 0,
   vertices: 0,
   triangles: 0,
@@ -2372,6 +2382,8 @@ export function Mesh(props: MeshProps): null {
   };
   const pose: Part = () => {
     const pose = values.src === undefined ? {} : modelPose(component, values);
+    const weights = values.src === undefined ? undefined : values.morphWeights;
+    if (weights !== undefined) pose.morphWeights = morphWeightsJson(component, weights);
     return JSON.stringify({ nodeOverrides: null, ...pose }).slice(1, -1);
   };
   return addObject(component, () => localMatrix(component, values), [shape, pose, ...solidParts(component, values)]);

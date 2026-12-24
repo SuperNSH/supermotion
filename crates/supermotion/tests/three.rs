@@ -245,6 +245,33 @@ fn tube_and_line_draw_on_by_length() {
 }
 
 #[test]
+fn morph_weights_move_named_and_indexed_targets() {
+    let stage = Stage::new();
+    let source = std::fs::read(stage.entry("morph.gltf")).expect("the morph model");
+    let mut model: serde_json::Value = serde_json::from_slice(&source).expect("JSON");
+    model["meshes"][0]["extras"] = serde_json::json!({ "targetNames": ["Tall", "Wide"] });
+    std::fs::write(stage.entry("named.gltf"), model.to_string()).expect("writes the model");
+    let draw = |mode: &str, workers: usize, frames: Option<(u32, u32)>| {
+        stage.render("morph_weights.tsx", "face", |job| {
+            job.props = Some(serde_json::json!({ "mode": mode }));
+            job.concurrency = Some(workers);
+            job.frames = frames.map(|(start, end)| supermotion::FrameRange { start, end }.into());
+        })
+    };
+    let plain = draw("none", 1, None).expect("renders");
+    let named = draw("name", 1, None).expect("renders");
+    assert!(named[0] != plain[0], "a weight changes the shape");
+    assert!(draw("index", 1, None).expect("renders") == named, "an index and its name are the same target");
+    let clip = draw("clip", 1, None).expect("renders");
+    assert!(draw("clip", 4, None).expect("renders") == clip, "the worker count changes the pixels");
+    assert!(draw("clip", 1, Some((2, 3))).expect("renders") == clip[2..], "a later start changes the pixels");
+    let Err(error) = draw("bad", 1, None) else { panic!("an unknown target fails the render") };
+    assert!(error.contains("Mesh: the model has no morph target \"smil\"; its targets are Tall, Wide"), "{error}");
+    let Err(report) = draw("report", 1, None) else { panic!("the joined names are no target") };
+    assert!(report.contains("no morph target \"Tall Wide\""), "{report}");
+}
+
+#[test]
 fn grid_helper_paints_its_centre_lines_in_color_center() {
     let stage = Stage::new();
     let frames = stage.render("grid.tsx", "grid", |_| {}).expect("renders");

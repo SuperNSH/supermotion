@@ -47,6 +47,7 @@ fn model_info(args: &Value, kit: &Kit) -> Result<Value, String> {
         "lights": info.lights,
         "materials": info.materials,
         "nodes": info.nodes,
+        "morphs": info.morphs,
         "parts": info.parts,
         "vertices": info.vertices,
         "triangles": info.triangles,

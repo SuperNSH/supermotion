@@ -177,6 +177,7 @@ fn model_lights(value: &Value, assets: &mut dyn Assets, out: &mut Vec<Light>) ->
 struct ModelRequest<'a> {
     layers: Vec<ClipLayer<'a>>,
     nodes: Vec<(String, Mat4)>,
+    morphs: Vec<(String, f32)>,
     variant: Option<Selector<'a>>,
 }
 
@@ -201,22 +202,23 @@ impl<'a> ModelRequest<'a> {
         Ok(Self {
             layers,
             nodes: parse_node_overrides(fields.get("nodeOverrides"))?,
+            morphs: parse_morph_weights(fields.get("morphWeights"))?,
             variant: selector(fields.get("variant"), "model variant", "variant")?,
         })
     }
 
     fn posing(&self) -> Posing<'_> {
-        Posing { layers: &self.layers, nodes: &self.nodes, variant: self.variant }
+        Posing { layers: &self.layers, nodes: &self.nodes, morphs: &self.morphs, variant: self.variant }
     }
 
     fn parts(&self, src: &str, assets: &mut dyn Assets) -> Result<Arc<Vec<ModelPart>>> {
-        if self.layers.is_empty() && self.nodes.is_empty() && self.variant.is_none() {
+        if self.layers.is_empty() && self.nodes.is_empty() && self.morphs.is_empty() && self.variant.is_none() {
             return assets.model(src);
         }
         if let Some(asset) = assets.model_asset(src)? {
             return asset.pose(&self.posing()).map(Arc::new);
         }
-        if !self.layers.is_empty() || self.variant.is_some() {
+        if !self.layers.is_empty() || !self.morphs.is_empty() || self.variant.is_some() {
             return Err(without_hierarchy(src));
         }
         let mut parts = (*assets.model(src)?).clone();
@@ -2014,6 +2016,16 @@ fn apply_material_overrides(
         }
     }
     Ok(())
+}
+
+fn parse_morph_weights(value: Option<&Value>) -> Result<Vec<(String, f32)>> {
+    let Some(value) = value.filter(|value| !value.is_null()) else {
+        return Ok(Vec::new());
+    };
+    object(value, "model morphWeights")?
+        .iter()
+        .map(|(key, weight)| Ok((key.clone(), number(Some(weight), &format!("model morphWeights.{key}"))?)))
+        .collect()
 }
 
 fn parse_node_overrides(value: Option<&Value>) -> Result<Vec<(String, Mat4)>> {
