@@ -53,13 +53,17 @@ fn still(entry: &str, frame: u32) -> Result<Still, supermotion::Error> {
     let mut job = StillJob::new(fixture(entry), &output);
     job.frame = frame;
     render_still(&job)?;
-    let decoder = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(&output).expect("the still")));
+    Ok(decoded(&output))
+}
+
+fn decoded(output: &std::path::Path) -> Still {
+    let decoder = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(output).expect("the still")));
     let mut reader = decoder.read_info().expect("a PNG");
     let mut pixels = vec![0; reader.output_buffer_size().expect("a buffer size")];
     let info = reader.next_frame(&mut pixels).expect("PNG pixels");
     assert_eq!(info.color_type, png::ColorType::Rgba);
     pixels.truncate(info.buffer_size());
-    Ok(Still { width: info.width, pixels })
+    Still { width: info.width, pixels }
 }
 
 fn near(actual: [u8; 4], expected: [u8; 4], tolerance: i32) -> bool {
@@ -663,4 +667,67 @@ mount(() => [
     let base_bytes = std::fs::read(&base_out).expect("reads base wav");
     let loupe_bytes = std::fs::read(&loupe_out).expect("reads loupe wav");
     assert_eq!(base_bytes, loupe_bytes, "Loupe must not duplicate child Audio during isAudioPass()");
+}
+
+#[test]
+fn a_custom_program_inverts_its_content() {
+    if !have_gpu() {
+        return;
+    }
+    let frame = custom_still(custom_job("invert", 0));
+    assert!(near(frame.at(40, 90), [0, 255, 255, 255], 2), "red inverts: {:?}", frame.at(40, 90));
+    assert!(near(frame.at(280, 90), [255, 255, 0, 255], 2), "blue inverts: {:?}", frame.at(280, 90));
+}
+
+#[test]
+fn a_custom_program_chains_with_other_effects_and_reads_frame_driven_uniforms() {
+    if !have_gpu() {
+        return;
+    }
+    let chained = custom_still(custom_job("chained", 0));
+    let edge = chained.at(160, 90);
+    assert!((40..=90).contains(&edge[0]) && (40..=90).contains(&edge[2]), "blurred, inverted, then dimmed: {edge:?}");
+    assert!(near(chained.at(40, 90), [0, 128, 128, 255], 3), "away from the edge: {:?}", chained.at(40, 90));
+    let half = custom_still(custom_job("animated", 5));
+    assert!(near(half.at(40, 90), [128, 0, 0, 255], 3), "amount 0.5 at frame 5: {:?}", half.at(40, 90));
+    let split = custom_still(custom_job("split", 0));
+    assert!(near(split.at(40, 90), [255, 0, 0, 255], 3), "left of the split is untouched: {:?}", split.at(40, 90));
+    assert!(near(split.at(280, 90), [0, 128, 128, 255], 3), "right of it runs both programs: {:?}", split.at(280, 90));
+}
+
+#[test]
+fn a_custom_program_that_cannot_render_fails_by_name() {
+    for (id, needle) in
+        [("broken", "does not compile"), ("timed", "nsh.time counts from when the frame was first drawn")]
+    {
+        let dir = scratch("custom-error");
+        let mut job = custom_job(id, 0);
+        job.output = dir.path().join("frame.png");
+        let error = render_still(&job).expect_err(id).to_string();
+        assert!(error.contains("Fx.custom") && error.contains(needle), "{id}: {error}");
+    }
+}
+
+fn custom_job(id: &str, frame: u32) -> StillJob {
+    let mut job = StillJob::new(fixture("custom.tsx"), "frame.png");
+    job.composition = Some(id.to_owned());
+    job.frame = frame;
+    job
+}
+
+fn custom_still(mut job: StillJob) -> Still {
+    let dir = scratch("custom");
+    job.output = dir.path().join("frame.png");
+    render_still(&job).expect("renders");
+    decoded(&job.output)
+}
+
+#[test]
+fn a_custom_program_is_the_same_on_one_and_four_workers() {
+    if !have_gpu() || !have_ffmpeg() {
+        return;
+    }
+    let one = hashes("custom.tsx", 1);
+    assert_eq!(one.len(), 20, "one hash a frame");
+    assert_eq!(one, hashes("custom.tsx", 4));
 }

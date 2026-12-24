@@ -458,7 +458,9 @@ pure function of the composition frame (`useCurrentFrame()`, read inside JSX).
   - `blend`: CSS `mixBlendMode`; `opacity`: finite `number | AnimatedNode`.
   - Keep structural modes (`clip` family, `matte` branch, CPU vs WGSL `filters`) fixed at mount while animating parameters. Types exported: `LayerProps`, `LayerClip`, `LayerClipLength`, `LayerMatte`, `LayerMatteMode`, `LayerMatteObject`, `LayerImageFit`, `LayerFilters`, `LayerFilter`, `LayerFilterObject`, `LayerDropShadow`, `LayerOutline`, `LayerOutlineStyle`, `LayerBlendMode`, `LayerPoint`.
 - `<Effects chain={[Fx.blur(4), Fx.tint({ color, amount })]} style?>` runs its children through the chain in order; `[]`
-  draws them unchanged. `Fx` has 42 builders: CSS filters where one exists, WGSL passes otherwise, neighbouring colour
+  draws them unchanged. `Fx.custom({ source, uniforms? })` runs your own WGSL program as one pass: `fn shade(uv)` reads the
+  layer with `sample_content(uv)`, and `uniforms` (numbers, colors or lists, read from the frame to animate) fill the
+  `struct Uniforms` it declares. A source that does not compile or reads `nsh.time` fails the render. `Fx` has 43 builders: CSS filters where one exists, WGSL passes otherwise, neighbouring colour
   steps fused into one pass. Option values read from the frame animate; the chain's shape is fixed at mount.
 - `<Glass blur? saturate? radius? tint? edge?>`, `<Reveal kind start? durationInFrames? softness? easing?>` (12 kinds,
   `RevealKind`), `<ClipTo circle | rounded | path box? feather?>` (`path` takes the whole SVG path grammar and several outlines).
