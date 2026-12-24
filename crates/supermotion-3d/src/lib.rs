@@ -14,6 +14,7 @@ mod json;
 mod lut;
 mod mesh_files;
 mod model;
+pub mod noise;
 mod obj;
 mod parallel;
 mod ply;

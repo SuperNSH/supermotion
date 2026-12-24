@@ -99,11 +99,26 @@ Types: `AbsoluteFillProps`, `AnimatedImageProps`, `AnimatedNode`, `AudioProps`, 
 | `noise2D` / `noise3D` | `(x, y, seed?)` / `(x, y, z, seed?)` | Seeded gradient noise (~`-1..1`, integer seed `0..4294967295`). |
 | `noise4D` | `(seed, x, y, z, w) => number` | 4D noise (integer or string seed); move `w` on a circle for seamless 3D loops. |
 | `fbm` | `(x, y, { octaves?, lacunarity?, gain?, seed? }?) => number` | Fractional Brownian motion over `noise2D` (defaults: 4, 2, 0.5). |
+| `curlNoise2D` | `(x, y, { z?, seed? }?) => { x, y }` | Swirls with no sources or sinks, from the slope of `noise3D` (string or integer seed). |
+| `curlNoise3D` | `(x, y, z, seed?) => { x, y, z }` | The same in 3D. |
+| `worley2D` | `(x, y, seed?) => { f1, f2, id }` | Cell noise: distance to the nearest and second nearest point, one point per unit cell; `id` names the nearest cell. |
+| `fieldOf` | `(specs: FieldSpec[]) => (x, y, z, time) => { x, y, z }` | Sum of `wind` (`x, y, z?`), `noise` (`scale, strength, speed?, seed?`: flat curl noise at `position * scale`, `z = time * speed`), `vortex` (`x, y, strength, radius`; positive turns clockwise on screen) and `point` (`x, y, z?, strength, radius`; positive pulls). `vortex` and `point` fade as `1 - d / radius`. |
+| `gridPlaces` | `(columns, rows, { width, height, x?, y? }) => Place[]` | Cell centres, row by row. A `Place` is `{ x, y, angle, index, t }` (degrees clockwise, `t` 0..1 in order). At most 5000 places. |
+| `circlePlaces` | `(count, { radius, x?, y?, start? = 0, sweep? = 360 }) => Place[]` | A ring from 3 o'clock, clockwise; an arc under 360 holds both ends. `angle` follows the circle. |
+| `pathPlaces` | `(path, count, { from? = 0, to? = 1, offset? = 0 }?) => Place[]` | Even steps along a path, `angle` = tangent. `from`, `to` and `offset` are fractions of the length; `offset` wraps round. |
+| `phyllotaxisPlaces` | `(count, { spacing, x?, y? }) => Place[]` | Sunflower spiral, golden angle. `angle` points outward. |
+| `scatterPlaces` | `(box, { distance, seed?, count? }) => Place[]` | Even random scatter, no two closer than `distance`. `count` keeps at most that many of them. |
+| `nearPairs` | `(points, maxDistance) => { a, b, distance }[]` | Index pairs no further apart than `maxDistance`, for connecting lines. |
+| `staggerDelays` | `(countOrPoints, { each \| total, from? = "first", axis?, ease?, jitter?, seed? }) => number[]` | A delay in frames per item. `from`: `"first"`, `"last"`, `"center"`, `"edges"`, `"random"`, an index or a point. Delay is `ease(u) * total`, `u` the distance from there scaled to 0..1; `total` defaults to `each * (n - 1)`. `jitter` adds up to that many frames. |
+| `falloff` | `(point, { x, y, radius, inner? = 0, ease? }) => number` | 1 within `inner` of the centre, 0 from `radius` outward. |
+| `streamline` | `(field, start, { steps, step, time? = 0 }) => PathData` | The line that follows a field's direction in x and y, `step` pixels at a time; stops where the field is still. At most 5000 steps. |
+| `ballistic` | `(age, { velocity, from?, gravity? = 0, drag? = 0 }) => Vec3` | Where a thrown point is after `age` seconds, for `Points3D`: `gravity` pulls toward -y, `drag` slows it. |
+| `drift` | `(velocity, acceleration, damping, age) => number` | The same motion along one axis. |
 | `wiggle` | `(frame, { freq?, amp?, seed? }?) => number` | Smooth 1D seeded noise in `[-amp, amp]` (defaults: `freq 0.05`, `amp 1`). |
 | `createRandom` | `(seed: string \| number) => Random` | `{ next(), int(min, max), pick(items), shuffle(items), gaussian(mean?, sd?) }`. |
 | `animatePresets` | `readonly AnimatePreset[]` | 21 names: `fade`, `fade-up/down/left/right`, `slide-up/down/left/right`, `zoom`, `zoom-out`, `pop`, `blur`, `flip-x/y`, `rotate`, `swing`, `drop`, `expand`, `skew`, `roll`. |
 | `<Animate>` | `{ in?, out?, inFrames? = 15, outFrames? = 15, delay? = 0, distance? = 40, stagger? = 0, easing?, style?, children }` | Enters with `in` and exits `outFrames` before the enclosing `<Sequence>` ends (`out` throws inside `<Loop>`). |
-| `<Stagger>` | `{ each: number, children }` | Delays each `<Animate>` child in mount order by `each` frames. Keep children mounted from frame 0. |
+| `<Stagger>` | `{ each?: number, delays?: number[], children }` | Delays each `<Animate>` child in mount order: by `each` frames more than the one before, or by `delays[k]` for the k-th. Give one of the two. Keep children mounted from frame 0. |
 | `<Idle>` | `{ kind: "pulse" \| "float" \| "spin" \| "shake", period?, amount?, style?, children }` | Continuous ambient loop; give `style` width/height so `spin` pivots cleanly. |
 | `useBaked` | `(fn: (frame) => number, { from, to }) => AnimatedNode` | Samples `fn` over whole frames (max 20,000 frames, up to 512 kept stops) into a native `AnimatedNode`. |
 

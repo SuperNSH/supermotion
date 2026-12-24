@@ -1,7 +1,9 @@
-import { Canvas, Shader, ShaderEffect, Text, View, type AnimatedNode, type CanvasRenderingContext2D, type JSX, type ViewStyle } from "nsh";
+import { Canvas, Shader, ShaderEffect, Text, View, type AnimatedNode, type CanvasRenderingContext2D, type ImageAsset, type JSX, type ViewStyle } from "nsh";
 
 import { ConfigContext, FrameContext, isAudioPass } from "./host";
-import { interpolate } from "./math";
+import { hashSeed, interpolate } from "./math";
+import { drift, type XY } from "./motion";
+import { curlNoise2D, type Seed } from "./noise";
 import { walkPath } from "./path-grammar";
 import { ambientStyle } from "./styles";
 import { blankWgslComments, checkShaderValue, checkWgsl, leakWgsl, smearWgsl, type ShaderParam } from "./wgsl";
@@ -2229,6 +2231,59 @@ fn shade(uv: vec2f) -> vec4f {
 `,
 );
 
+const VOLUME_FIELDS = "  speed: f32,\n  scale: f32,\n  density: f32,\n  seed: f32,\n  palette: array<vec4f, 4>,";
+
+const VOLUME_HELPERS = String.raw`
+fn volume_point(uv: vec2f) -> vec2f {
+  let shift = vec2f(fx_hash(vec2f(uniforms.seed, 1.0)), fx_hash(vec2f(uniforms.seed, 2.0))) * 64.0;
+  return uv * vec2f(nsh.size.x / nsh.size.y, 1.0) * uniforms.scale + shift;
+}
+`;
+
+const FIRE = fillSource(
+  VOLUME_FIELDS,
+  `${VOLUME_HELPERS}${String.raw`
+fn shade(uv: vec2f) -> vec4f {
+  let t = uniforms.frame / uniforms.fps * uniforms.speed;
+  let p = volume_point(uv) * vec2f(1.6, 1.0);
+  let warp = vec2f(fx_fbm(p + vec2f(0.0, t * 1.3)), fx_fbm(p + vec2f(5.2, 1.3 + t * 1.7)));
+  let n = fx_fbm(p + warp + vec2f(0.0, t * 2.4));
+  let heat = clamp((n - 0.5) * 1.8 + 0.35 + uniforms.density - (1.0 - uv.y) * 1.5, 0.0, 1.0);
+  let alpha = smoothstep(0.02, 0.35, heat) * smoothstep(0.03, 0.25, uv.y);
+  return vec4f(fill_ramp(heat), alpha);
+}
+`}`,
+);
+
+const SMOKE = fillSource(
+  VOLUME_FIELDS,
+  `${VOLUME_HELPERS}${String.raw`
+fn shade(uv: vec2f) -> vec4f {
+  let t = uniforms.frame / uniforms.fps * uniforms.speed;
+  let p = volume_point(uv);
+  let warp = vec2f(fx_fbm(p + vec2f(t * 0.2, t * 0.5)), fx_fbm(p + vec2f(5.2 - t * 0.15, 1.3 + t * 0.4)));
+  let n = fx_fbm(p + 1.6 * warp + vec2f(0.0, t * 0.7));
+  let edge = 0.62 - 0.35 * uniforms.density;
+  let alpha = smoothstep(edge, edge + 0.3, n) * smoothstep(0.0, 0.4, uv.y);
+  return vec4f(fill_ramp(n * 1.6 - 0.4), alpha);
+}
+`}`,
+);
+
+const CLOUDS = fillSource(
+  VOLUME_FIELDS,
+  `${VOLUME_HELPERS}${String.raw`
+fn shade(uv: vec2f) -> vec4f {
+  let t = uniforms.frame / uniforms.fps * uniforms.speed;
+  let p = volume_point(uv) * vec2f(1.0, 1.8) + vec2f(t * 0.25, 0.0);
+  let warp = vec2f(fx_fbm(p + vec2f(t * 0.06, 0.0)), fx_fbm(p + vec2f(5.2, 1.3 - t * 0.05)));
+  let n = fx_fbm(p + 1.2 * warp);
+  let edge = 0.65 - 0.4 * uniforms.density;
+  return vec4f(fill_ramp(smoothstep(edge, edge + 0.4, n)), smoothstep(edge, edge + 0.3, n));
+}
+`}`,
+);
+
 export type FillOptions = { colors?: readonly string[]; speed?: number; style?: ViewStyle };
 
 const PALETTE_SIZE = 4;
@@ -2418,6 +2473,40 @@ export function Waves(props: WavesProps) {
   );
 }
 
+export type FireProps = FillOptions & { scale?: number; density?: number; seed?: number };
+export type SmokeProps = FireProps;
+export type CloudsProps = FireProps;
+
+function volumeFill(who: string, source: string, props: FireProps, scale: number, colors: readonly string[]) {
+  return (
+    <FillBox
+      source={source}
+      uniforms={{
+        frame: timeOf(who),
+        fps: ConfigContext().fps,
+        speed: number(who, "speed", props.speed ?? 1, -20, 20),
+        scale: number(who, "scale", props.scale ?? scale, 0.05, 100),
+        density: number(who, "density", props.density ?? 0.5, 0, 1),
+        seed: integer(who, "seed", props.seed ?? 1, 0, 100000),
+        palette: paletteOf(who, props.colors, colors),
+      }}
+      style={props.style}
+    />
+  );
+}
+
+export function Fire(props: FireProps) {
+  return volumeFill("<Fire>", FIRE, props, 3, ["#7f1d1d", "#ea580c", "#fbbf24", "#fef9c3"]);
+}
+
+export function Smoke(props: SmokeProps) {
+  return volumeFill("<Smoke>", SMOKE, props, 3, ["#374151", "#6b7280", "#9ca3af", "#d1d5db"]);
+}
+
+export function Clouds(props: CloudsProps) {
+  return volumeFill("<Clouds>", CLOUDS, props, 2.5, ["#94a3b8", "#cbd5e1", "#f1f5f9", "#ffffff"]);
+}
+
 export type NoiseFillProps = FillOptions & { scale?: number; seed?: number };
 
 export function NoiseFill(props: NoiseFillProps) {
@@ -2474,11 +2563,6 @@ function unit(seed: number, index: number, salt: number): number {
 
 function wrap(value: number): number {
   return value - Math.floor(value);
-}
-
-function drift(velocity: number, acceleration: number, damping: number, age: number): number {
-  const settle = (1 - Math.exp(-damping * age)) / damping;
-  return (acceleration / damping) * age + (velocity - acceleration / damping) * settle;
 }
 
 function cycleAge(time: number, period: number, seed: number, index: number): { cycle: number; age: number } {
@@ -2791,6 +2875,134 @@ function embersPainter(who: string, options: EmbersProps): Painter {
     cx.globalAlpha = 1;
     cx.globalCompositeOperation = "source-over";
   };
+}
+
+export type EmitterProps = {
+  rate?: number;
+  life?: number;
+  origin?: XY | ((frame: number) => XY);
+  speed?: number | readonly [number, number];
+  angle?: number;
+  spread?: number;
+  gravity?: number;
+  drag?: number;
+  turbulence?: { scale: number; strength: number };
+  toward?: XY & { strength: number };
+  size?: number | readonly [number, number];
+  colors?: readonly string[];
+  opacity?: number | readonly [number, number];
+  shape?: "circle" | "square" | "streak";
+  image?: string | ImageAsset;
+  seed?: Seed;
+  style?: ViewStyle;
+};
+
+const MAX_EMITTED = 5000;
+const STREAK_SECONDS = 0.05;
+const FAR = 1000000;
+
+function pairOf(label: string, value: number | readonly [number, number], min: number, max: number): [number, number] {
+  const [first, second] = typeof value === "number" ? [value, value] : value;
+  return [number("<Emitter>", label, first, min, max), number("<Emitter>", label, second, min, max)];
+}
+
+function pointOf(label: string, point: XY): XY {
+  return {
+    x: number("<Emitter>", `${label} x`, point.x, -FAR, FAR),
+    y: number("<Emitter>", `${label} y`, point.y, -FAR, FAR),
+  };
+}
+
+function emitterPainter(props: EmitterProps, fps: number): Painter {
+  const who = "<Emitter>";
+  const rate = number(who, "rate", props.rate ?? 60, 0.01, 100000);
+  const life = number(who, "life", props.life ?? 2, 0.01, 600);
+  if (rate * life > MAX_EMITTED) {
+    throw new Error(`${who}: rate x life must be at most ${MAX_EMITTED} particles, got ${rate * life}`);
+  }
+  const [slow, fast] = pairOf("speed", props.speed ?? [120, 320], 0, 100000);
+  const angle = number(who, "angle", props.angle ?? -90, -36000, 36000);
+  const spread = number(who, "spread", props.spread ?? 40, 0, 360);
+  const gravity = number(who, "gravity", props.gravity ?? 0, -100000, 100000);
+  const drag = number(who, "drag", props.drag ?? 0, 0, 100);
+  const [bornSize, endSize] = pairOf("size", props.size ?? [10, 0], 0, 10000);
+  const [bornAlpha, endAlpha] = pairOf("opacity", props.opacity ?? [1, 0], 0, 1);
+  const colors = particleColors(who, props.colors, ["#ffffff"]);
+  const shape = props.shape ?? "circle";
+  if (shape !== "circle" && shape !== "square" && shape !== "streak") {
+    throw new Error(`${who}: shape must be circle, square or streak, got ${String(shape)}`);
+  }
+  const turbulence = props.turbulence && {
+    scale: number(who, "turbulence scale", props.turbulence.scale, 0, 1000),
+    strength: number(who, "turbulence strength", props.turbulence.strength, -100000, 100000),
+  };
+  const toward = props.toward && {
+    ...pointOf("toward", props.toward),
+    strength: number(who, "toward strength", props.toward.strength, 0, 1),
+  };
+  const seed = props.seed ?? 1;
+  const pick = typeof seed === "string" ? hashSeed(seed) : integer(who, "seed", seed, 0, 2147483647);
+  const { origin, image } = props;
+  return (cx, width, height, time) => {
+    const last = Math.floor(time * rate) + 1;
+    for (let index = Math.max(0, Math.floor((time - life) * rate)); index <= last; index++) {
+      const born = index / rate;
+      const age = time - born;
+      if (age < 0 || age >= life) continue;
+      const start = pointOf(
+        "origin",
+        typeof origin === "function" ? origin(born * fps) : (origin ?? { x: width / 2, y: height / 2 }),
+      );
+      const heading = ((angle + (unit(pick, index, 1) - 0.5) * spread) * Math.PI) / 180;
+      const launch = slow + (fast - slow) * unit(pick, index, 2);
+      const at = (when: number): XY => {
+        let x = start.x + drift(Math.cos(heading) * launch, 0, drag, when);
+        let y = start.y + drift(Math.sin(heading) * launch, gravity, drag, when);
+        if (turbulence) {
+          const swirl = curlNoise2D(x * turbulence.scale, y * turbulence.scale, { z: when, seed });
+          const reach = turbulence.strength * (when / life);
+          x += swirl.x * reach;
+          y += swirl.y * reach;
+        }
+        if (toward) {
+          const u = when / life;
+          const pull = toward.strength * u * u * (3 - 2 * u);
+          x += (toward.x - x) * pull;
+          y += (toward.y - y) * pull;
+        }
+        return { x, y };
+      };
+      const u = age / life;
+      const size = bornSize + (endSize - bornSize) * u;
+      const alpha = bornAlpha + (endAlpha - bornAlpha) * u;
+      if (size <= 0 || alpha <= 0) continue;
+      const color = colors[Math.floor(unit(pick, index, 3) * colors.length)];
+      const head = at(age);
+      cx.globalAlpha = alpha;
+      if (image !== undefined) {
+        cx.drawImage(image, head.x - size / 2, head.y - size / 2, size, size);
+      } else if (shape === "square") {
+        cx.fillStyle = color;
+        cx.fillRect(head.x - size / 2, head.y - size / 2, size, size);
+      } else if (shape === "streak") {
+        const tail = at(Math.max(0, age - STREAK_SECONDS));
+        cx.strokeStyle = color;
+        cx.lineCap = "round";
+        cx.lineWidth = size;
+        cx.beginPath();
+        cx.moveTo(tail.x, tail.y);
+        cx.lineTo(head.x, head.y);
+        cx.stroke();
+      } else {
+        disc(cx, head.x, head.y, size / 2, color, alpha);
+      }
+    }
+    cx.globalAlpha = 1;
+  };
+}
+
+export function Emitter(props: EmitterProps) {
+  return <ParticleLayer paint={emitterPainter(props, ConfigContext().fps)} style={props.style} />;
 }
 
 export function Confetti(props: ConfettiProps) {

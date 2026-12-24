@@ -488,6 +488,8 @@ pure function of the composition frame (`useCurrentFrame()`, read inside JSX).
   `RevealKind`), `<ClipTo circle | rounded | path box? feather?>` (`path` takes the whole SVG path grammar and several outlines).
 - Fills: `Plasma`, `Starfield`, `Aurora`, `Voronoi`, `LightRays`, `DotGrid`, `MeshGradient`, `AnimatedGradient`,
   `Waves`, `NoiseFill` (`colors` of one to four, `speed`).
+- `Fire`, `Smoke`, `Clouds` (`colors`, `speed`, `scale`, `density` `0..1`, `seed`): transparent where empty, so they layer
+  over content; they need a GPU adapter.
 - Particles on `Canvas`: `Confetti`, `Snow`, `Rain`, `Sparks`, `Bubbles`, `Fireworks`, `Embers` (`count`, `seed`, `speed`).
 
 The builders, their options and the WGSL details are in [effects.md](../skills/supermotion/reference/media-fx.md).

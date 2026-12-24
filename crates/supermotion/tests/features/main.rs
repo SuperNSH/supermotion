@@ -16,6 +16,7 @@ mod layer;
 mod lottie;
 mod media_sources;
 mod morph;
+mod motion;
 mod output;
 mod paint;
 mod parity;
