@@ -1495,7 +1495,44 @@ fn tone_map(tone: ToneMapping, color: Vec3) -> Vec3 {
         ToneMapping::Aces => aces(color),
         ToneMapping::Linear => color.clamp(Vec3::ZERO, Vec3::ONE),
         ToneMapping::Neutral => neutral(color.max(Vec3::ZERO)),
+        ToneMapping::AgX => agx(color.max(Vec3::ZERO)),
     }
+}
+
+// AgX tone mapping adapted from three.js r188, Copyright © 2010-2026 three.js authors, MIT License (see NOTICE.md).
+fn agx(color: Vec3) -> Vec3 {
+    const MIN_EV: f32 = -12.47393;
+    const MAX_EV: f32 = 4.026069;
+    let to_rec2020 = Mat3::from_cols(
+        Vec3::new(0.6274, 0.0691, 0.0164),
+        Vec3::new(0.3293, 0.9195, 0.0880),
+        Vec3::new(0.0433, 0.0113, 0.8956),
+    );
+    let from_rec2020 = Mat3::from_cols(
+        Vec3::new(1.6605, -0.1246, -0.0182),
+        Vec3::new(-0.5876, 1.1329, -0.1006),
+        Vec3::new(-0.0728, -0.0083, 1.1187),
+    );
+    let inset = Mat3::from_cols(
+        Vec3::new(0.856_627_15, 0.137_318_97, 0.111_898_21),
+        Vec3::new(0.095_121_24, 0.761_242, 0.076_799_42),
+        Vec3::new(0.048_251_607, 0.101_439_04, 0.811_302_36),
+    );
+    let outset = Mat3::from_cols(
+        Vec3::new(1.127_100_6, -0.141_329_76, -0.141_329_76),
+        Vec3::new(-0.110_606_64, 1.157_823_7, -0.110_606_64),
+        Vec3::new(-0.016_493_94, -0.016_493_94, 1.251_936_4),
+    );
+    let linear = inset * (to_rec2020 * color);
+    let ev = Vec3::new(linear.x.max(1e-10).log2(), linear.y.max(1e-10).log2(), linear.z.max(1e-10).log2());
+    let x = ((ev - MIN_EV) / (MAX_EV - MIN_EV)).clamp(Vec3::ZERO, Vec3::ONE);
+    let x2 = x * x;
+    let x4 = x2 * x2;
+    let curved =
+        15.5 * x4 * x2 - 40.14 * x4 * x + 31.96 * x4 - 6.868 * x2 * x + 0.4298 * x2 + 0.1191 * x - Vec3::splat(0.00232);
+    let graded = (outset * curved).max(Vec3::ZERO);
+    let decoded = Vec3::new(graded.x.powf(2.2), graded.y.powf(2.2), graded.z.powf(2.2));
+    (from_rec2020 * decoded).clamp(Vec3::ZERO, Vec3::ONE)
 }
 
 // why: Khronos PBR Neutral keeps hue and saturation below 0.76 so brand colours survive; constants are its spec's.

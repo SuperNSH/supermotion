@@ -1678,8 +1678,9 @@ fn tone_mapping(value: Option<&Value>) -> Result<ToneMapping> {
     match value.and_then(Value::as_str).unwrap_or("aces") {
         "aces" => Ok(ToneMapping::Aces),
         "neutral" => Ok(ToneMapping::Neutral),
+        "agx" => Ok(ToneMapping::AgX),
         "linear" => Ok(ToneMapping::Linear),
-        other => Err(Error::new(format!("toneMapping must be aces, neutral or linear, not \"{other}\""))),
+        other => Err(Error::new(format!("toneMapping must be aces, neutral, agx or linear, not \"{other}\""))),
     }
 }
 
@@ -2635,6 +2636,14 @@ mod tests {
         format!(
             r#"{{"camera":{{"position":[0,0,4],"target":[0,0,0],"up":[0,1,0],"fov":40,"near":0.1,"far":100}},"environment":{environment},"background":{background},"toneMapping":"linear","antialias":1,"objects":[{{"kind":"mesh","component":"Mesh","geometry":"sphere","matrix":{IDENTITY_M},"material":{{"metalness":1,"roughness":0.1}}}}]}}"#
         )
+    }
+
+    #[test]
+    fn tone_mapping_reads_agx_and_names_the_choices_for_another_word() -> Result<()> {
+        assert_eq!(tone_mapping(Some(&serde_json::json!("agx")))?, ToneMapping::AgX);
+        let message = tone_mapping(Some(&serde_json::json!("filmic"))).err().map(|error| error.message().to_owned());
+        assert_eq!(message.as_deref(), Some("toneMapping must be aces, neutral, agx or linear, not \"filmic\""));
+        Ok(())
     }
 
     #[test]

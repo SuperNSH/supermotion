@@ -7050,6 +7050,7 @@ fn tone_uniform_with_opts(
         ToneMapping::Aces => 0,
         ToneMapping::Neutral => 1,
         ToneMapping::Linear => 2,
+        ToneMapping::AgX => 3,
     };
     let sky = allow_sky && scene.background_environment && scene.env_map.is_some();
     let backdrop = if sky { 2 } else { u32::from(scene.background.is_some()) };

@@ -55,6 +55,28 @@ fn neutral_tone_mapping_keeps_the_hue_of_a_mid_colour() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn agx_tone_mapping_rolls_a_bright_ramp_off_to_the_recorded_values() -> Result<()> {
+    let mut scene = brand_square([0.9, 0.5, 0.2])?;
+    let recorded = [
+        (0.25, [134, 74, 32, 255]),
+        (1.0, [200, 139, 92, 255]),
+        (4.0, [243, 200, 161, 255]),
+        (16.0, [255, 238, 218, 255]),
+    ];
+    for (exposure, expected) in recorded {
+        scene.exposure = exposure;
+        scene.tone_mapping = ToneMapping::Aces;
+        let aces = pixel(&render(&scene, 64, 64, 1)?, 32, 32);
+        scene.tone_mapping = ToneMapping::AgX;
+        let agx = pixel(&render(&scene, 64, 64, 1)?, 32, 32);
+        assert!(near(agx, expected, 1), "exposure {exposure}: {agx:?}, recorded {expected:?}");
+        assert!(!near(agx, aces, 4), "exposure {exposure}: ACES gives {aces:?}, AgX {agx:?}");
+        assert_eq!(render(&scene, 64, 64, 4)?.rgba, render(&scene, 64, 64, 1)?.rgba);
+    }
+    Ok(())
+}
+
 fn fog_scene(fog: Fog) -> Result<Scene> {
     let mut scene = dark_scene(vec![
         glowing("plane", &[1.0, 1.0], Mat4::from_translation(Vec3::new(1.5, 0.0, 0.0)), Vec3::ONE)?,

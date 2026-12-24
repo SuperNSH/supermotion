@@ -1384,6 +1384,7 @@ pub enum ToneMapping {
     #[default]
     Aces,
     Neutral,
+    AgX,
     Linear,
 }
 

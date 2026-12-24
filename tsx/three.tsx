@@ -368,7 +368,7 @@ export type Camera3D = {
 
 export type Environment3D = "studio" | "sunset" | "night" | "none" | { src: string };
 
-export type ToneMapping3D = "aces" | "neutral" | "linear";
+export type ToneMapping3D = "aces" | "neutral" | "agx" | "linear";
 
 export type Fog3D =
   | { type: "linear"; near: number; far: number; color?: ColorInput3D }

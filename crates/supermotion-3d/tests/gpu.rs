@@ -265,6 +265,22 @@ fn the_gpu_renderer_matches_the_cpu_on_fog_bloom_tone_mapping_and_a_shadow_catch
 }
 
 #[test]
+fn the_gpu_renderer_matches_the_cpu_on_agx_highlights() -> Result<()> {
+    let Some((device, queue)) = device() else {
+        return Ok(());
+    };
+    let mut scene = look::look_scene()?;
+    scene.tone_mapping = supermotion_3d::ToneMapping::AgX;
+    scene.exposure = 6.0;
+    let cpu = render(&scene, 240, 180, 4)?;
+    let gpu = gpu_image(&device, &queue, &scene, 240, 180);
+    let (db, similar) = (psnr(&cpu.rgba, &gpu.rgba), ssim(&cpu.rgba, &gpu.rgba, 240, 180));
+    eprintln!("agx: {db:.2} dB, SSIM {similar:.5}");
+    assert!(db >= 37.0 && similar >= 0.99, "agx: {db:.2} dB, SSIM {similar:.5}");
+    Ok(())
+}
+
+#[test]
 fn the_gpu_shadow_catcher_is_dark_in_shadow_and_clear_where_lit() -> Result<()> {
     let Some((device, queue)) = device() else {
         return Ok(());
