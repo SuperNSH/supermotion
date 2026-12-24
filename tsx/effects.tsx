@@ -521,7 +521,7 @@ export const Fx = {
       throw new Error("Fx.custom: source must be a WGSL program with fn shade(uv: vec2f) -> vec4f");
     }
     for (const [name, value] of Object.entries(uniforms)) {
-      const animated = typeof value === "object" && !Array.isArray(value);
+      const animated = typeof value === "object" && value !== null && !Array.isArray(value);
       if (!animated) checkShaderValue(`Fx.custom: uniform "${name}"`, value);
     }
     return { steps: [{ kind: "program", source, uniforms }] };
@@ -1471,7 +1471,7 @@ export function Effects(props: EffectsProps) {
   if (props.splitSide !== undefined) splitSideValue(props.splitSide);
   if (hasSplit) splitSpecOf(props.split, props.splitSide);
   const mounted = stepsOf(props.chain, hasSplit);
-  for (const step of mounted) if (step.kind === "program") checkWgsl("Fx.custom", step.source);
+  for (const step of mounted) if (step.kind === "program") checkWgsl("Fx.custom", step.source, step.uniforms);
   const count = mounted.length;
   const passes = passesOf(props.chain, time, hasSplit);
   if (hasSplit) {

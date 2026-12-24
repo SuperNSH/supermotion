@@ -294,7 +294,8 @@ const items = [
 
 `type` also takes a `TransitionShader`: `{ name, source, params?, author?, licence? }`. The source is a
 `fn shade(uv)` program where `sample_from(uv)` is the outgoing scene, `sample_to(uv)` the incoming one and `nsh.progress`
-runs 0 to 1. `params` fills the `struct Uniforms` the source declares.
+runs 0 to 1. `params` fills the `struct Uniforms` the source declares: every member needs a value of its type, and a
+missing, misspelled or wrongly typed one fails the render.
 
 ```tsx
 const wipe: TransitionShader = {
@@ -462,7 +463,8 @@ pure function of the composition frame (`useCurrentFrame()`, read inside JSX).
 - `<Effects chain={[Fx.blur(4), Fx.tint({ color, amount })]} style?>` runs its children through the chain in order; `[]`
   draws them unchanged. `Fx.custom({ source, uniforms? })` runs your own WGSL program as one pass: `fn shade(uv)` reads the
   layer with `sample_content(uv)`, and `uniforms` (numbers, colors or lists, read from the frame to animate) fill the
-  `struct Uniforms` it declares. A source that does not compile or reads `nsh.time` fails the render. `Fx` has 44 builders: CSS filters where one exists, WGSL passes otherwise, neighbouring colour
+  `struct Uniforms` it declares, one value of the right type for each member. A source that does not compile or reads
+  `nsh.time`, and a missing, misspelled or wrongly typed uniform, fail the render. `Fx` has 44 builders: CSS filters where one exists, WGSL passes otherwise, neighbouring colour
   steps fused into one pass. Option values read from the frame animate; the chain's shape is fixed at mount.
 - `<Glass blur? saturate? radius? tint? edge?>`, `<Reveal kind start? durationInFrames? softness? easing?>` (12 kinds,
   `RevealKind`), `<ClipTo circle | rounded | path box? feather?>` (`path` takes the whole SVG path grammar and several outlines).

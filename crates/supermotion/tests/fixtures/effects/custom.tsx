@@ -28,6 +28,9 @@ const CHAINS: Record<string, readonly Effect[]> = {
   chained: [Fx.blur(8), Fx.custom({ source: INVERT }), Fx.brightness(0.5)],
   broken: [Fx.custom({ source: "fn shade(uv: vec2f) -> vec4f { return nothing; }" })],
   timed: [Fx.custom({ source: "fn shade(uv: vec2f) -> vec4f { return sample_content(uv) * fract(nsh.time); }" })],
+  "wrong-type": [Fx.custom({ source: FADE, uniforms: { amount: "#ff0000" } })],
+  misspelled: [Fx.custom({ source: FADE, uniforms: { amuont: 1 } })],
+  missing: [Fx.custom({ source: FADE })],
 };
 
 const COMMENTED = `// fn shade inverts
@@ -61,4 +64,9 @@ mount(() => [
   )} />,
   <Composition id="split-commented" width={320} height={180} fps={30} durationInFrames={20} component={() => <Split source={COMMENTED} />} />,
   <Composition id="split-clashing" width={320} height={180} fps={30} durationInFrames={20} component={() => <Split source={CLASHING} />} />,
+  <Composition id="null-uniform" width={320} height={180} fps={30} durationInFrames={20} component={() => (
+    <Effects chain={[Fx.custom({ source: FADE, uniforms: { amount: null as unknown as number } })]}>
+      <Half />
+    </Effects>
+  )} />,
 ]);

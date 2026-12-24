@@ -11,7 +11,7 @@ use nsh_core::{
     Color, Edges, EventKind, EventPayload, JsonValue, MountBatch, MountItem, Point, Points, Size, TextEngine,
     animation::{Animator, Finished},
     platform::{ColorScheme, Locale, TimeZone},
-    shader::Shader,
+    shader::{Shader, ShaderLayer, UniformValue},
     time::Clock,
 };
 use nsh_engine::{EngineConfig, EngineControl, EnvironmentPins, HostChannel, LocalEngine, MountSink};
@@ -240,7 +240,34 @@ fn wgsl_problem(data: &Value) -> Option<String> {
         Ok(shader) if shader.animated() => {
             Some(format!("{who}: nsh.time counts from when the frame was first drawn; pass the time through uniforms"))
         }
-        Ok(_) => None,
+        Ok(shader) => {
+            let problem = uniform_problem(shader, data.get("values")?.as_object()?)?;
+            Some(format!("{who}: {problem}"))
+        }
+    }
+}
+
+fn uniform_problem(shader: Shader, values: &serde_json::Map<String, Value>) -> Option<String> {
+    let mut packed = Vec::with_capacity(values.len());
+    for (name, value) in values {
+        let Some(value) = uniform_value(value) else {
+            return Some(format!("uniform `{name}` has a value no shader can take"));
+        };
+        packed.push((Arc::from(name.as_str()), value));
+    }
+    let mut warnings = Vec::new();
+    ShaderLayer::new(shader.clone(), &packed, &mut warnings);
+    let missing = shader.uniforms().iter().find(|field| !values.contains_key(&*field.name));
+    warnings.into_iter().next().or_else(|| missing.map(|field| format!("uniform `{}` has no value", field.name)))
+}
+
+fn uniform_value(value: &Value) -> Option<UniformValue> {
+    match value {
+        Value::Number(number) => number.as_f64().map(|number| UniformValue::Number(number as f32)),
+        Value::String(text) => Color::parse(text).map(UniformValue::Color),
+        Value::Array(items) => items.iter().map(uniform_value).collect::<Option<Vec<_>>>().map(UniformValue::List),
+        Value::Object(_) => Some(UniformValue::Animated(0)),
+        Value::Null | Value::Bool(_) => None,
     }
 }
 

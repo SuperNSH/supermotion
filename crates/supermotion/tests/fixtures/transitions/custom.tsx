@@ -25,7 +25,16 @@ const BROKEN: TransitionShader = { name: "broken", source: "fn shade(uv: vec2f) 
 
 const BAD_PARAM: TransitionShader = { name: "bad-param", source: WIPE.source, params: { turns: Number.NaN } };
 
+const WRONG_TYPE: TransitionShader = { ...EDGE, params: { edge: "#ffffff", tint: "#00ff00" } };
+
+const MISSPELLED: TransitionShader = { ...EDGE, params: { egde: 0.5, tint: "#00ff00" } };
+
+const MISSING: TransitionShader = { ...EDGE, params: { tint: "#00ff00" } };
+
 const CASES: Record<string, Transition> = {
+  "wrong-type": { type: WRONG_TYPE, durationInFrames: 20 },
+  misspelled: { type: MISSPELLED, durationInFrames: 20 },
+  missing: { type: MISSING, durationInFrames: 20 },
   wipe: { type: WIPE, timing: linearTiming({ durationInFrames: 20 }) },
   params: { type: EDGE, durationInFrames: 20 },
   timed: { type: TIMED, durationInFrames: 20 },

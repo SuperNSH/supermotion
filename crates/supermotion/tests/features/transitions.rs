@@ -103,6 +103,9 @@ fn a_custom_transition_that_cannot_render_fails_by_name() {
         ("broken", ["item 1's transition", "does not compile"]),
         ("bad-param", ["item 1's transition", "\"turns\" must be"]),
         ("with-direction", ["\"step-wipe\"", "takes no direction"]),
+        ("wrong-type", ["item 1's transition", "uniform `edge` is a `f32`"]),
+        ("misspelled", ["item 1's transition", "uniform `egde`"]),
+        ("missing", ["item 1's transition", "uniform `edge` has no value"]),
     ] {
         let error = still(CUSTOM, id, 20).expect_err(id).to_string();
         assert!(needles.iter().all(|needle| error.contains(needle)), "{id}: {error}");

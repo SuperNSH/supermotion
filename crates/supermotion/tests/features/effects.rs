@@ -718,6 +718,22 @@ fn a_custom_program_that_only_breaks_under_a_split_fails_the_render() {
 }
 
 #[test]
+fn a_uniform_that_would_be_left_out_fails_the_render() {
+    for (id, needle) in [
+        ("wrong-type", "uniform `amount` is a `f32`"),
+        ("misspelled", "uniform `amuont`"),
+        ("missing", "uniform `amount` has no value"),
+        ("null-uniform", "uniform \"amount\" must be"),
+    ] {
+        let dir = scratch("custom-uniform");
+        let mut job = custom_job(id, 0);
+        job.output = dir.path().join("frame.png");
+        let error = render_still(&job).expect_err(id).to_string();
+        assert!(error.contains("Fx.custom") && error.contains(needle), "{id}: {error}");
+    }
+}
+
+#[test]
 fn a_custom_program_that_cannot_render_fails_by_name() {
     for (id, needle) in
         [("broken", "does not compile"), ("timed", "nsh.time counts from when the frame was first drawn")]

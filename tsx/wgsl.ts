@@ -15,8 +15,8 @@ export function checkShaderValue(label: string, value: unknown): void {
   if (!valid) throw new Error(`${label} must be a finite number, a color or a list of numbers, got ${String(value)}`);
 }
 
-export function checkWgsl(who: string, source: string): void {
-  send("supermotion:wgsl-check", { who, source });
+export function checkWgsl(who: string, source: string, values?: Readonly<Record<string, unknown>>): void {
+  send("supermotion:wgsl-check", { who, source, values });
 }
 
 export function blankWgslComments(source: string): string {

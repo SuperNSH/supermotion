@@ -553,7 +553,8 @@ function Window(props: WindowProps) {
     return phase.entering ? "enter" : "leave";
   };
   if (props.enter !== undefined && isCustom(props.enter.transition.type) && enterShader !== undefined) {
-    checkWgsl(`transitionSeries: item ${props.index}'s transition`, enterShader.source);
+    const params = enterShader.uniforms(undefined, false);
+    checkWgsl(`transitionSeries: item ${props.index}'s transition`, enterShader.source, params);
   }
   const Item = props.item;
   const leaveDip = props.leave?.transition.type === "dip-to-color" ? props.leave.transition : undefined;
