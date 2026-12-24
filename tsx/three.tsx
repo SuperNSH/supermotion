@@ -569,25 +569,29 @@ export type Edges3DProps = Reactive3D<
 
 export type TextAlign3D = "left" | "center" | "right";
 
-export type Text3DProps = Reactive3D<
-  ShadowFlags3D &
-    Transform3D & {
-      children?: string;
-      size?: number;
-      depth?: number;
-      bevelSize?: number;
-      bevelSegments?: number;
-      lineHeight?: number;
-      font?: string;
-      fontFamily?: string;
-      fontWeight?: number;
-      fontPath?: string;
-      fontSrc?: string;
-      fontData?: string;
-      align?: TextAlign3D;
-      material?: Material3D;
-    }
->;
+export type Letter3D = { index: number; count: number; line: number; char: string };
+
+export type LetterPose3D = { position?: Vec3; rotation?: Vec3; scale?: number | Vec3 };
+
+type TextValues = ShadowFlags3D &
+  Transform3D & {
+    children?: string;
+    size?: number;
+    depth?: number;
+    bevelSize?: number;
+    bevelSegments?: number;
+    lineHeight?: number;
+    font?: string;
+    fontFamily?: string;
+    fontWeight?: number;
+    fontPath?: string;
+    fontSrc?: string;
+    fontData?: string;
+    align?: TextAlign3D;
+    material?: Material3D;
+  };
+
+export type Text3DProps = Reactive3D<TextValues> & { letter?: (letter: Letter3D) => LetterPose3D };
 
 export type ScreenPoint = { x: number; y: number; depth: number };
 
@@ -595,6 +599,9 @@ type Matrix = number[];
 type Emit = (parent: Matrix, lights: string[], objects: string[]) => void;
 type Collector = { add: (emit: Emit) => () => void; bump: () => void };
 type TextOutline = { outline: string; count: number };
+type TextGlyphs = { glyphs: { index: number; x: number; y: number; outline: string }[] };
+type Piece = { fields: string; matrix: Matrix };
+type Pose = Required<Omit<LetterPose3D, "scale">> & { scale: Vec3 };
 
 const Scene3DContext = context<Collector | null>(null);
 let nextSceneSlot = 0;
@@ -2226,7 +2233,7 @@ export function Scene3D(props: Scene3DProps): JSX.Element {
 
 type Part = () => string | null;
 
-function addObject(component: string, local: () => Matrix, parts: Part[]): null {
+function addObject(component: string, local: () => Matrix, parts: Part[], pieces?: () => Piece[] | null | undefined): null {
   const parent = requireParent(component, Scene3DContext());
   if (isAudioPass()) return null;
   const readLocal = reactive(local);
@@ -2240,21 +2247,30 @@ function addObject(component: string, local: () => Matrix, parts: Part[]): null 
     }
     return fields.join(",");
   });
+  const readPieces = pieces === undefined ? undefined : reactive(pieces);
   let cachedWorld: Matrix | null = null;
   let cachedLocal: Matrix | null = null;
   let cachedBody = "";
+  let cachedPieces: Piece[] | undefined;
   let cachedJson = "";
   const remove = parent.add((world, _lights, objects) => {
     const body = readBody();
     if (body === null) return;
     const matrix = readLocal();
-    if (world !== cachedWorld || matrix !== cachedLocal || body !== cachedBody) {
+    const list = readPieces?.();
+    if (list === null) return;
+    if (world !== cachedWorld || matrix !== cachedLocal || body !== cachedBody || list !== cachedPieces) {
       cachedWorld = world;
       cachedLocal = matrix;
       cachedBody = body;
-      cachedJson = `{${body},"matrix":${formatMatrix(multiply(world, matrix))}}`;
+      cachedPieces = list;
+      const placed = multiply(world, matrix);
+      cachedJson =
+        list === undefined
+          ? `{${body},"matrix":${formatMatrix(placed)}}`
+          : list.map((piece) => `{${piece.fields},${body},"matrix":${formatMatrix(multiply(placed, piece.matrix))}}`).join(",");
     }
-    objects.push(cachedJson);
+    if (cachedJson !== "") objects.push(cachedJson);
   });
   cleanup(remove);
   return null;
@@ -3016,9 +3032,33 @@ export function Edges3D(props: Edges3DProps): null {
   return addObject(component, () => localMatrix(component, values), [lines]);
 }
 
+function letterPoses(component: string, letter: (letter: Letter3D) => LetterPose3D, text: string): (Pose | null)[] {
+  const chars = text.split("\n").flatMap((raw, line) => Array.from(raw.replace(/\r$/, "")).map((char) => ({ line, char })));
+  return chars.map(({ line, char }, index) => {
+    if (char === " ") return null;
+    const pose: unknown = letter({ index, count: chars.length, line, char });
+    if (
+      typeof pose !== "object" ||
+      pose === null ||
+      Array.isArray(pose) ||
+      Object.keys(pose).some((key) => key !== "position" && key !== "rotation" && key !== "scale")
+    ) {
+      throw new Error(`${component}: letter must return { position?, rotation?, scale? }`);
+    }
+    const { position, rotation, scale } = pose as LetterPose3D;
+    const sized = scale3(component, scale);
+    if (sized.includes(0)) return null;
+    return {
+      position: position === undefined ? [0, 0, 0] : vec3(component, "position", position),
+      rotation: rotation === undefined ? [0, 0, 0] : vec3(component, "rotation", rotation),
+      scale: sized,
+    };
+  });
+}
+
 export function Text3D(props: Text3DProps): null {
   const component = "Text3D";
-  const values = current(props);
+  const values = current<TextValues>(props);
   const kitArgs = (): Record<string, unknown> => {
     const received: unknown = values.children ?? "";
     if (typeof received !== "string") {
@@ -3047,9 +3087,19 @@ export function Text3D(props: Text3DProps): null {
     if (fontData !== undefined) args.fontData = fontData;
     return args;
   };
-  const letters: Part = () => {
+  const shape: Part = () => {
     const args = kitArgs();
-    if (isPreview()) return `"kind":"text","component":"Text3D",${JSON.stringify(args).slice(1, -1)}`;
+    const { letter } = props;
+    if (isPreview()) {
+      const letters =
+        letter === undefined
+          ? undefined
+          : letterPoses(component, letter, args.text as string).map((pose) =>
+              pose === null ? null : transform(pose.position, pose.rotation, pose.scale),
+            );
+      return `"kind":"text","component":"Text3D",${JSON.stringify({ ...args, letters }).slice(1, -1)}`;
+    }
+    if (letter !== undefined) return `"component":"Text3D"`;
     const outline = useKit<TextOutline | null>("three-text", args, null)();
     if (outline === null || outline.count === 0) return null;
     return `"kind":"extrude","component":"Text3D","outline":${JSON.stringify(outline.outline)}`;
@@ -3061,12 +3111,26 @@ export function Text3D(props: Text3DProps): null {
     const bevels = bevelSegments === undefined ? null : integer(component, "bevelSegments", bevelSegments);
     return `"depth":${depth},"bevelSize":${bevelSize},"bevelSegments":${bevels}`;
   };
-  return addObject(component, () => localMatrix(component, values), [
-    letters,
-    extrusion,
-    () => materialPart(component, values),
-    () => shadowPart(component, values),
-  ]);
+  const glyphs = (): Piece[] | null | undefined => {
+    const { letter } = props;
+    if (letter === undefined || isPreview()) return undefined;
+    const args = kitArgs();
+    const poses = letterPoses(component, letter, args.text as string);
+    const split = useKit<TextGlyphs | null>("three-text", { ...args, split: true }, null)();
+    if (split === null) return null;
+    return split.glyphs.flatMap(({ index, x, y, outline }) => {
+      const pose = poses[index];
+      if (!pose) return [];
+      const middle: Vec3 = [x + pose.position[0], y + pose.position[1], pose.position[2]];
+      return [{ fields: `"kind":"extrude","outline":${JSON.stringify(outline)}`, matrix: transform(middle, pose.rotation, pose.scale) }];
+    });
+  };
+  return addObject(
+    component,
+    () => localMatrix(component, values),
+    [shape, extrusion, () => materialPart(component, values), () => shadowPart(component, values)],
+    glyphs,
+  );
 }
 
 export function projectToScreen(

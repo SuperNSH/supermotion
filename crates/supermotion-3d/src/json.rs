@@ -760,10 +760,6 @@ fn shapes(
         "text" => {
             let content = text(fields.get("text"), "text").map_err(fail)?;
             let options = text_options(fields, assets).map_err(fail)?;
-            let contours = text3d::text_contours(content, &options.0, &options.1).map_err(fail)?;
-            if contours.is_empty() {
-                return Ok(());
-            }
             let bevel_size = match fields.get("bevelSize").filter(|v| !v.is_null()) {
                 Some(v) => positive_or_zero(Some(v), "text bevelSize").map_err(fail)?,
                 None => 0.0,
@@ -778,9 +774,36 @@ fn shapes(
                     }
                 }
             };
-            let mesh = extruded(&contours, options.0.depth, bevel_size, bevel_segments, assets).map_err(fail)?;
+            let pieces: Vec<(Mat4, Vec<Vec<Vec2>>)> = match fields.get("letters").filter(|v| !v.is_null()) {
+                None => {
+                    let contours = text3d::text_contours(content, &options.0, &options.1).map_err(fail)?;
+                    if contours.is_empty() { Vec::new() } else { vec![(matrix, contours)] }
+                }
+                Some(value) => {
+                    let letters = value.as_array().ok_or_else(|| fail(Error::new("text letters must be an array")))?;
+                    let mut pieces = Vec::new();
+                    for glyph in text3d::text_glyphs(content, &options.0, &options.1).map_err(fail)? {
+                        let pose = letters.get(glyph.index).filter(|pose| !pose.is_null());
+                        let (Some((middle, contours)), Some(pose)) = (glyph.centred(), pose) else {
+                            continue;
+                        };
+                        let placed = matrix
+                            * Mat4::from_translation(middle.extend(0.0))
+                            * self::matrix(Some(pose)).map_err(fail)?;
+                        check_transform(&placed).map_err(fail)?;
+                        pieces.push((placed, contours));
+                    }
+                    pieces
+                }
+            };
+            if pieces.is_empty() {
+                return Ok(());
+            }
             let material = material(fields.get("material"), assets).map_err(fail)?;
-            out.push(Object::Mesh { mesh, matrix, material });
+            for (matrix, contours) in pieces {
+                let mesh = extruded(&contours, options.0.depth, bevel_size, bevel_segments, assets).map_err(fail)?;
+                out.push(Object::Mesh { mesh, matrix, material: material.clone() });
+            }
             Ok(())
         }
         other => Err(fail(Error::new(format!("unknown object kind \"{other}\" at object {index}")))),
@@ -2850,6 +2873,23 @@ mod tests {
         assert!(
             error(r#""animationTime":0,"animationLoop":"yes""#).contains("model animationLoop must be true or false")
         );
+    }
+
+    #[test]
+    fn text_letters_place_each_glyph_and_skip_null_ones() -> Result<()> {
+        let draw = |letters: &str| -> Result<Vec<u8>> {
+            let json = format!(
+                r#"{{{SCENE_HEAD},"objects":[{{"kind":"text","component":"Text3D","text":"I I","size":0.8{letters},"matrix":{IDENTITY_M},"material":{{"color":[1,0.1,0.1]}}}}]}}"#
+            );
+            let scene = parse_scene(&json, &mut StubAssets)?;
+            Ok(crate::render::render(&scene, 96, 64, 1)?.rgba)
+        };
+        let still = draw(&format!(r#","letters":[{IDENTITY_M},null,{IDENTITY_M}]"#))?;
+        assert_eq!(still, draw("")?);
+        let gone = draw(&format!(r#","letters":[null,null,{IDENTITY_M}]"#))?;
+        assert_ne!(gone, still);
+        assert_ne!(gone, draw(r#","letters":[null,null,null]"#)?);
+        Ok(())
     }
 
     #[test]

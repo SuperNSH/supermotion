@@ -176,6 +176,43 @@ fn every_scene_description_kind_renders_raw_and_already_normalized() {
 }
 
 #[test]
+fn a_text3d_letter_callback_moves_each_glyph_on_its_own() {
+    let stage = Stage::new();
+    let draw = |mode: &str, workers: usize, frames: Option<(u32, u32)>| {
+        stage.render("letters.tsx", "letters", |job| {
+            job.props = Some(serde_json::json!({ "mode": mode }));
+            job.concurrency = Some(workers);
+            job.frames = frames.map(|(start, end)| supermotion::FrameRange { start, end }.into());
+        })
+    };
+    let plain = draw("none", 1, None).expect("renders");
+    assert_eq!(draw("identity", 1, None).expect("renders"), plain, "an identity callback changes nothing");
+
+    let columns_changed = |mode: &str| {
+        let moved = draw(mode, 1, None).expect("renders");
+        let (a, b) = (&plain[0], &moved[0]);
+        (0..320 * 240)
+            .filter(|at| pixel(a, at % 320, at / 320) != pixel(b, at % 320, at / 320))
+            .map(|at| at % 320)
+            .fold(None, |span: Option<(usize, usize)>, x| Some(span.map_or((x, x), |(lo, hi)| (lo.min(x), hi.max(x)))))
+    };
+    for mode in ["lift", "hide"] {
+        let (lo, hi) = columns_changed(mode).expect("the second letter moves");
+        assert!(lo > 100 && hi < 220, "{mode}: only the middle glyph may change, got columns {lo}..{hi}");
+    }
+
+    let turned = draw("turn", 1, None).expect("renders");
+    assert_ne!(turned[0], turned[3], "the callback follows the frame");
+    assert!(draw("turn", 4, None).expect("renders") == turned, "the worker count changes the pixels");
+    assert!(draw("turn", 1, Some((2, 3))).expect("renders") == turned[2..], "a later start changes the pixels");
+
+    let Err(error) = draw("bad", 1, None) else { panic!("an unknown key fails the render") };
+    assert!(error.contains("Text3D: letter must return { position?, rotation?, scale? }"), "{error}");
+    let Err(report) = draw("report", 1, None) else { panic!("the fixture reports") };
+    assert!(report.contains("seen 0/5/0/A 1/5/0/B 2/5/1/C 4/5/1/D"), "{report}");
+}
+
+#[test]
 fn grid_helper_paints_its_centre_lines_in_color_center() {
     let stage = Stage::new();
     let frames = stage.render("grid.tsx", "grid", |_| {}).expect("renders");

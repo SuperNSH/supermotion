@@ -1,5 +1,5 @@
 use serde_json::{Value, json};
-use supermotion_3d::{FontBook, Text3DOptions, TextAlign, text_contours};
+use supermotion_3d::{FontBook, Glyph3D, Text3DOptions, TextAlign, text_contours, text_glyphs};
 
 use super::Kit;
 use crate::render::resolve_media;
@@ -55,6 +55,9 @@ fn model_info(args: &Value, kit: &Kit) -> Result<Value, String> {
 }
 
 fn outline_handle(args: &Value, kit: &Kit) -> Result<Value, String> {
+    if args["split"].as_bool() == Some(true) {
+        return glyph_handles(args, kit);
+    }
     let contours = outline(args, kit)?;
     let count = contours.len();
     let points = contours
@@ -64,7 +67,18 @@ fn outline_handle(args: &Value, kit: &Kit) -> Result<Value, String> {
     Ok(json!({ "outline": kit.three.store_outline(points), "count": count }))
 }
 
-fn outline(args: &Value, kit: &Kit) -> Result<Vec<Vec<f32>>, String> {
+fn glyph_handles(args: &Value, kit: &Kit) -> Result<Value, String> {
+    let glyphs: Vec<Value> = glyphs(args, kit)?
+        .into_iter()
+        .filter_map(|glyph| {
+            let (middle, contours) = glyph.centred()?;
+            Some(json!({ "index": glyph.index, "x": middle.x, "y": middle.y, "outline": kit.three.store_outline(contours) }))
+        })
+        .collect();
+    Ok(json!({ "glyphs": glyphs }))
+}
+
+fn request<'a>(args: &'a Value) -> Result<TextRequest<'a>, String> {
     let text = args["text"].as_str().ok_or_else(|| "Text3D: text must be a string".to_owned())?;
     let weight = args["fontWeight"]
         .as_u64()
@@ -102,11 +116,33 @@ fn outline(args: &Value, kit: &Kit) -> Result<Vec<Vec<f32>>, String> {
     };
 
     let spec = TextSpec { size, line_height, align, weight, family };
-    if font_path.is_some() || font_data.is_some() {
-        outline_custom(text, &spec, font_path, font_data, kit)
-    } else {
-        outline_registered(text, &spec, kit)
+    Ok(TextRequest { text, spec, font_path, font_data })
+}
+
+fn outline(args: &Value, kit: &Kit) -> Result<Vec<Vec<f32>>, String> {
+    let TextRequest { text, spec, font_path, font_data } = request(args)?;
+    if font_path.is_none() && font_data.is_none() {
+        return outline_registered(text, &spec, kit);
     }
+    let (book, options) = custom_font(&spec, font_path, font_data, kit)?;
+    let raw = text_contours(text, &options, &book).map_err(|error| error.message().to_owned())?;
+    Ok(raw.into_iter().map(|contour| contour.into_iter().flat_map(|point| [point.x, point.y]).collect()).collect())
+}
+
+fn glyphs(args: &Value, kit: &Kit) -> Result<Vec<Glyph3D>, String> {
+    let TextRequest { text, spec, font_path, font_data } = request(args)?;
+    if font_path.is_none() && font_data.is_none() {
+        return registered_glyphs(text, &spec, kit);
+    }
+    let (book, options) = custom_font(&spec, font_path, font_data, kit)?;
+    text_glyphs(text, &options, &book).map_err(|error| error.message().to_owned())
+}
+
+struct TextRequest<'a> {
+    text: &'a str,
+    spec: TextSpec<'a>,
+    font_path: Option<&'a str>,
+    font_data: Option<&'a str>,
 }
 
 struct TextSpec<'a> {
@@ -117,13 +153,12 @@ struct TextSpec<'a> {
     family: Option<&'a str>,
 }
 
-fn outline_custom(
-    text: &str,
+fn custom_font(
     spec: &TextSpec<'_>,
     font_path: Option<&str>,
     font_data: Option<&str>,
     kit: &Kit,
-) -> Result<Vec<Vec<f32>>, String> {
+) -> Result<(FontBook, Text3DOptions), String> {
     let mut book = FontBook::new();
     let mut registered_family = None;
     if let Some(src) = font_path {
@@ -141,8 +176,42 @@ fn outline_custom(
     options.align = spec.align;
     options.font_weight = spec.weight;
     options.font_family = spec.family.map(str::to_owned).or(registered_family).unwrap_or_else(|| "Inter".to_owned());
-    let raw = text_contours(text, &options, &book).map_err(|error| error.message().to_owned())?;
-    Ok(raw.into_iter().map(|contour| contour.into_iter().flat_map(|point| [point.x, point.y]).collect()).collect())
+    Ok((book, options))
+}
+
+fn registered_glyphs(text: &str, spec: &TextSpec<'_>, kit: &Kit) -> Result<Vec<Glyph3D>, String> {
+    let family = spec.family.unwrap_or("Inter");
+    let fonts = kit.fonts().ok_or_else(|| "Text3D needs the renderer's fonts, and this run has none".to_owned())?;
+    let mut placed = Vec::new();
+    let mut index = 0;
+    for (line_index, raw_line) in text.split('\n').enumerate() {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let first = placed.len();
+        let mut pen = 0.0;
+        for character in line.chars() {
+            let glyph = fonts
+                .text_outline(character.encode_utf8(&mut [0; 4]), family, spec.weight, spec.size)
+                .map_err(|error| format!("Text3D: {error}"))?;
+            let contours = glyph
+                .contours
+                .iter()
+                .map(|contour| contour.iter().map(|&[x, y]| glam::Vec2::new(x, y)).collect())
+                .collect();
+            let origin = glam::Vec2::new(pen, -(line_index as f32) * spec.size * spec.line_height);
+            placed.push(Glyph3D { index, origin, contours });
+            index += 1;
+            pen += glyph.advance;
+        }
+        let shift = match spec.align {
+            TextAlign::Left => 0.0,
+            TextAlign::Center => -pen / 2.0,
+            TextAlign::Right => -pen,
+        };
+        for glyph in &mut placed[first..] {
+            glyph.origin.x += shift;
+        }
+    }
+    Ok(placed)
 }
 
 fn outline_registered(text: &str, spec: &TextSpec<'_>, kit: &Kit) -> Result<Vec<Vec<f32>>, String> {
@@ -331,6 +400,23 @@ mod tests {
         assert!(answer.get("contours").is_none(), "the contours stay in the renderer");
         assert_eq!(answer["count"].as_u64(), Some(outline(&args, &kit).expect("contours").len() as u64));
         assert_eq!(outline_handle(&args, &kit).expect("a handle"), answer, "equal text has one handle");
+    }
+
+    #[test]
+    fn split_text_answers_one_centred_outline_per_drawn_glyph() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        std::fs::write(dir.path().join("Custom.ttf"), CUSTOM_FONT).expect("write font");
+        let kit = test_kit(dir.path(), true);
+        for font in [json!({ "fontFamily": "Inter" }), json!({ "fontPath": "Custom.ttf" })] {
+            let mut args = json!({ "text": "l l", "fontWeight": 700, "size": 1.0, "align": "center", "split": true });
+            args.as_object_mut().expect("an object").extend(font.as_object().expect("an object").clone());
+            let answer = outline_handle(&args, &kit).expect("glyphs");
+            let glyphs = answer["glyphs"].as_array().expect("glyphs");
+            assert_eq!(glyphs.iter().map(|glyph| glyph["index"].as_u64()).collect::<Vec<_>>(), [Some(0), Some(2)]);
+            assert_eq!(glyphs[0]["outline"], glyphs[1]["outline"], "equal letters share one outline: {font}");
+            let (left, right) = (glyphs[0]["x"].as_f64().expect("x"), glyphs[1]["x"].as_f64().expect("x"));
+            assert!((left + right).abs() < 0.01 && left < 0.0, "centred text mirrors about 0: {left} {right}");
+        }
     }
 
     #[test]
