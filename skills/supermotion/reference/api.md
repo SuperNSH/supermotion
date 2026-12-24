@@ -92,6 +92,10 @@ Types: `AbsoluteFillProps`, `AnimatedImageProps`, `AnimatedNode`, `AudioProps`, 
 | `noise2D` / `noise3D` | `(x, y, seed?)` / `(x, y, z, seed?)` | Seeded gradient noise (~`-1..1`, integer seed `0..4294967295`). |
 | `noise4D` | `(seed, x, y, z, w) => number` | 4D noise (integer or string seed); move `w` on a circle for seamless 3D loops. |
 | `fbm` | `(x, y, { octaves?, lacunarity?, gain?, seed? }?) => number` | Fractional Brownian motion over `noise2D` (defaults: 4, 2, 0.5). |
+| `curlNoise2D` | `(x, y, { z?, seed? }?) => { x, y }` | Swirls with no sources or sinks, from the slope of `noise3D` (string or integer seed). |
+| `curlNoise3D` | `(x, y, z, seed?) => { x, y, z }` | The same in 3D. |
+| `worley2D` | `(x, y, seed?) => { f1, f2, id }` | Cell noise: distance to the nearest and second nearest point, one point per unit cell; `id` names the nearest cell. |
+| `fieldOf` | `(specs: FieldSpec[]) => (x, y, z, time) => { x, y, z }` | Sum of `wind` (`x, y, z?`), `noise` (`scale, strength, speed?, seed?`: flat curl noise at `position * scale`, `z = time * speed`), `vortex` (`x, y, strength, radius`; positive turns clockwise on screen) and `point` (`x, y, z?, strength, radius`; positive pulls). `vortex` and `point` fade as `1 - d / radius`. |
 | `wiggle` | `(frame, { freq?, amp?, seed? }?) => number` | Smooth 1D seeded noise in `[-amp, amp]` (defaults: `freq 0.05`, `amp 1`). |
 | `createRandom` | `(seed: string \| number) => Random` | `{ next(), int(min, max), pick(items), shuffle(items), gaussian(mean?, sd?) }`. |
 | `animatePresets` | `readonly AnimatePreset[]` | 21 names: `fade`, `fade-up/down/left/right`, `slide-up/down/left/right`, `zoom`, `zoom-out`, `pop`, `blur`, `flip-x/y`, `rotate`, `swing`, `drop`, `expand`, `skew`, `roll`. |
