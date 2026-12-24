@@ -731,3 +731,26 @@ fn a_custom_program_is_the_same_on_one_and_four_workers() {
     assert_eq!(one.len(), 20, "one hash a frame");
     assert_eq!(one, hashes("custom.tsx", 4));
 }
+
+#[test]
+fn a_directional_blur_smears_along_its_angle_only() {
+    if !have_gpu() {
+        return;
+    }
+    let shot = |id: &str| {
+        let mut job = StillJob::new(fixture("directional.tsx"), "frame.png");
+        job.composition = Some(id.to_owned());
+        custom_still(job)
+    };
+    let across = shot("angle-0");
+    assert!((40..=215).contains(&across.at(80, 90)[0]), "the vertical edge smears: {:?}", across.at(80, 90));
+    assert!(near(across.at(160, 43), [0, 0, 0, 255], 2), "above the top edge stays black: {:?}", across.at(160, 43));
+    assert!(near(across.at(160, 47), [255, 255, 255, 255], 2), "below it stays white: {:?}", across.at(160, 47));
+    let down = shot("angle-90");
+    assert!((40..=215).contains(&down.at(160, 45)[0]), "the horizontal edge smears: {:?}", down.at(160, 45));
+    assert!(near(down.at(78, 90), [0, 0, 0, 255], 2), "left of the left edge stays black: {:?}", down.at(78, 90));
+    assert!(near(down.at(82, 90), [255, 255, 255, 255], 2), "right of it stays white: {:?}", down.at(82, 90));
+    let long = shot("long");
+    let step = (40..120).map(|x| long.at(x + 1, 90)[0].abs_diff(long.at(x, 90)[0])).max();
+    assert!(step <= Some(4), "a long smear is a smooth ramp, not ghost copies: a step of {step:?}");
+}

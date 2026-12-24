@@ -139,6 +139,8 @@ fn every_transition_starts_on_the_outgoing_scene_and_settles_on_the_incoming_one
         "swirl",
         "burn",
         "pixelate",
+        "whip",
+        "light-leak",
     ];
     for id in types {
         let start = still_at(TYPES, id, 10);
@@ -147,6 +149,42 @@ fn every_transition_starts_on_the_outgoing_scene_and_settles_on_the_incoming_one
         assert_colour(&settled, 160, 90, BLUE, &format!("{id} settles on the incoming scene"));
         assert_colour(&settled, 2, 2, BLUE, &format!("{id} covers the whole frame when settled"));
     }
+}
+
+#[test]
+fn a_whip_and_a_light_leak_start_and_end_exactly_on_the_scenes() {
+    for id in ["whip", "light-leak"] {
+        for (edge, scene) in [(10, 0), (30, 35)] {
+            let pixels = still_at(TYPES, id, edge);
+            let plain = still_at(TYPES, id, scene);
+            let worst = pixels.iter().zip(&plain).map(|(a, b)| a.abs_diff(*b)).max();
+            assert!(worst <= Some(1), "{id} at frame {edge} is the plain scene, off by {worst:?}");
+        }
+    }
+}
+
+#[test]
+fn a_whip_smears_the_two_scenes_across_the_cut() {
+    let mid = still_at(TYPES, "whip", 20);
+    assert_colour(&mid, 40, 90, BLUE, "the incoming scene arrives from the left");
+    assert_colour(&mid, 280, 90, RED, "the outgoing scene leaves to the right");
+    let [r, _, b] = colour_at(&mid, 160, 90);
+    assert!(r > 0 || b > 0, "the join is drawn: {r} {b}");
+}
+
+#[test]
+fn a_whip_and_a_light_leak_are_the_same_on_one_and_four_workers() {
+    for id in ["whip", "light-leak"] {
+        assert!(frames_at_concurrency(TYPES, id, 12, 28, 1) == frames_at_concurrency(TYPES, id, 12, 28, 4), "{id}");
+    }
+}
+
+#[test]
+fn a_light_leak_adds_its_colour_over_the_cut() {
+    let [_, green, _] = colour_at(&still_at(TYPES, "light-leak-green", 20), 160, 60);
+    assert!(green > 120, "the leak peaks half way: {green}");
+    let error = still(TYPES, "light-leak-direction", 20).expect_err("a light leak has no direction");
+    assert!(error.to_string().contains("takes no direction"), "{error}");
 }
 
 #[test]

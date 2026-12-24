@@ -2,7 +2,7 @@ import { context, ShaderEffect, View, type JSX, type ViewStyle } from "nsh";
 
 import { ConfigContext, FrameContext, type FrameInfo, narrowLoop } from "./host";
 import { measureSpring, spring, type SpringConfig } from "./math";
-import { checkShaderValue, checkWgsl, type ShaderParam } from "./wgsl";
+import { checkShaderValue, checkWgsl, leakWgsl, smearWgsl, type ShaderParam } from "./wgsl";
 
 export type TransitionDirection =
   | "left"
@@ -38,7 +38,9 @@ export type TransitionType =
   | "ripple"
   | "swirl"
   | "burn"
-  | "pixelate";
+  | "pixelate"
+  | "whip"
+  | "light-leak";
 
 export type TransitionStyle = (progress: number, entering: boolean) => ViewStyle;
 
@@ -119,6 +121,8 @@ const TYPES: readonly string[] = [
   "swirl",
   "burn",
   "pixelate",
+  "whip",
+  "light-leak",
 ];
 
 const FEATHERED: readonly string[] = ["wipe", "clock-wipe", "blinds", "barn-door"];
@@ -136,6 +140,7 @@ const DIRECTIONLESS: readonly string[] = [
   "swirl",
   "burn",
   "pixelate",
+  "light-leak",
 ];
 
 const COLOR =
@@ -246,6 +251,35 @@ fn shade(uv: vec2f) -> vec4f {
   }
   return select(sample_backdrop(uv), glitched(uv, shift, split), switched);
 }`,
+  whip: `struct Uniforms {
+  direction: vec2f,
+}
+${smearWgsl("smear")}
+fn shade(uv: vec2f) -> vec4f {
+  let reach = sin(3.14159265 * nsh.progress) * 0.12 * max(nsh.size.x, nsh.size.y);
+  if (reach <= 0.001) {
+    return sample_content(uv);
+  }
+  return smear(uv, uniforms.direction * reach / nsh.size);
+}`,
+  "light-leak": `struct Uniforms {
+  leaving: f32,
+  color: vec4f,
+}
+${leakWgsl("leak")}
+fn shade(uv: vec2f) -> vec4f {
+  let t = smoothstep(0.35, 0.65, nsh.progress);
+  if (uniforms.leaving > 0.5) {
+    return select(sample_content(uv), vec4f(0.0), t >= 1.0);
+  }
+  let base = mix(sample_backdrop(uv), sample_content(uv), t);
+  let strength = sin(3.14159265 * nsh.progress);
+  if (strength <= 0.001) {
+    return base;
+  }
+  let origin = vec2f(0.2 + 0.6 * nsh.progress, 0.3);
+  return vec4f(leak(base.rgb, uv, origin, uniforms.color.rgb, 1.6 * strength, 1.5), base.a);
+}`,
 } as const;
 
 type ShaderType = keyof typeof SHADER_SOURCES;
@@ -319,10 +353,21 @@ function checkCustom(label: string, shader: TransitionShader): void {
 
 function programOf(transition: Transition | undefined, leaving: boolean): Program | undefined {
   const type = transition?.type;
+  if (type === "whip") return { source: SHADER_SOURCES.whip, uniforms: () => ({ direction: unitOf(transition as Transition) }) };
+  if (type === "light-leak") {
+    const color = transition?.color ?? "#ff9a3c";
+    return { source: SHADER_SOURCES[type], uniforms: (_phase, isLeaving) => ({ leaving: isLeaving ? 1 : 0, color }) };
+  }
   if (isShaderType(type)) return { source: SHADER_SOURCES[type], uniforms: shaderUniforms };
   if (leaving || !isCustom(type)) return undefined;
   const source = type.source.replace(/\bsample_from\b/g, "sample_backdrop").replace(/\bsample_to\b/g, "sample_content");
   return { source, uniforms: () => type.params ?? {} };
+}
+
+function unitOf(transition: Transition): Vector {
+  const [fx, fy] = vectorOf(transition);
+  const length = Math.hypot(fx, fy);
+  return [fx / length, fy / length];
 }
 
 function clamp01(value: number): number {
@@ -358,7 +403,9 @@ function resolve(transition: Transition, index: number, rate: () => number): Res
     }
   }
   if (transition.color !== undefined) {
-    if (transition.type !== "dip-to-color") throw new Error(`${label}: only "dip-to-color" takes a color`);
+    if (transition.type !== "dip-to-color" && transition.type !== "light-leak") {
+      throw new Error(`${label}: only "dip-to-color" takes a color (and "light-leak")`);
+    }
     if (!COLOR.test(transition.color)) throw new Error(`${label} has the unsupported color "${transition.color}"`);
   }
   if (transition.seed !== undefined) {
@@ -640,6 +687,7 @@ function outerStyle(phase: Phase | undefined, width: number, height: number): Vi
         ? { ...fill, opacity: progress, transform: `scale(${0.5 + 0.5 * progress})` }
         : { ...fill, opacity: 1 - progress, transform: `scale(${1 + 0.5 * progress})` };
     case "slide":
+    case "whip":
       return { ...fill, translate: slideOffset(vector, progress, entering, width, height) };
     case "push":
       return entering

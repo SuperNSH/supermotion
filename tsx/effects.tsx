@@ -4,7 +4,7 @@ import { ConfigContext, FrameContext, isAudioPass } from "./host";
 import { interpolate } from "./math";
 import { walkPath } from "./path-grammar";
 import { ambientStyle } from "./styles";
-import { checkShaderValue, checkWgsl, type ShaderParam } from "./wgsl";
+import { checkShaderValue, checkWgsl, leakWgsl, smearWgsl, type ShaderParam } from "./wgsl";
 
 type UniformInput = number | string | AnimatedNode | readonly (number | string | readonly number[])[];
 
@@ -516,6 +516,23 @@ export const Fx = {
       { kind: "head", functions: BLUR_V_WGSL, fields: [field("radius", "f32", r)] },
     ]);
   },
+  directionalBlur(radius: number = 24, { angle = 0 }: { angle?: number } = {}): Effect {
+    const r = number("Fx.directionalBlur", "radius", radius, 0, 500);
+    const degrees = number("Fx.directionalBlur", "angle", angle, -36000, 36000);
+    return wgsl(
+      "head",
+      `${smearWgsl("F.smear")}
+fn F.run(uv: vec2f) -> vec4f {
+  if (U.radius <= 0.001) {
+    return sample_content(uv);
+  }
+  let a = U.angle * 0.017453292519943295;
+  return F.smear(uv, vec2f(cos(a), sin(a)) * U.radius / nsh.size);
+}
+`,
+      [field("radius", "f32", r), field("angle", "f32", degrees)],
+    );
+  },
   brightness(factor: number = 1.2): Effect {
     const v = number("Fx.brightness", "factor", factor, 0, 10);
     return css(`brightness(${v})`, [{ kind: "color", functions: BRIGHTNESS_WGSL, fields: [field("factor", "f32", v)] }]);
@@ -686,14 +703,11 @@ fn F.run(c: vec4f, uv: vec2f) -> vec4f {
   lightLeak({ color = "#ff9a3c", intensity = 0.7, speed = 0.05, x = 0, y = 0.2, spread = 3 }: { color?: string; intensity?: number; speed?: number; x?: number; y?: number; spread?: number } = {}): Effect {
     return wgsl(
       "color",
-      `
+      `${leakWgsl("F.leak")}
 fn F.run(c: vec4f, uv: vec2f) -> vec4f {
-  let aspect = nsh.size.x / nsh.size.y;
   let phase = 6.2831853 * U.speed * U.frame / U.fps;
   let origin = U.origin + vec2f(0.18 * sin(phase), 0.1 * cos(phase * 0.7));
-  let p = (uv - origin) * vec2f(aspect, 1.0);
-  let leak = clamp(U.color.rgb * exp(-dot(p, p) * U.spread) * U.intensity, vec3f(0.0), vec3f(1.0));
-  return vec4f(vec3f(1.0) - (vec3f(1.0) - c.rgb) * (vec3f(1.0) - leak), c.a);
+  return vec4f(F.leak(c.rgb, uv, origin, U.color.rgb, U.intensity, U.spread), c.a);
 }
 `,
       [

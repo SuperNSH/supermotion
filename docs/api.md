@@ -270,6 +270,8 @@ Its `transition` overlaps the two items by the transition's length: `durationInF
 |---|---|---|
 | `"fade"` | opacity rises | opacity falls |
 | `"slide"` | moves in from `direction` | moves out the other way |
+| `"whip"` | moves in from `direction`, smeared along it | moves out the other way, smeared |
+| `"light-leak"` | cross-fades in under a warm flare (`color`) that peaks half way; no `direction` | stays beneath |
 | `"wipe"` | revealed from `direction` by a clip box that grows, or a soft edge with `feather` | stays in place |
 | `"zoom"` | scales from 0.5 up to 1 while fading in | scales from 1 up to 1.5 while fading out |
 | `"push"`, `"slide-fade"`, `"blur"`, `"blur-slide"`, `"iris"`, `"circle-reveal"`, `"clock-wipe"`, `"blinds"`, `"barn-door"`, `"diagonal-wipe"`, `"flip"`, `"cube"`, `"none"`, `"dip-to-color"`, `"glitch"`, `"dissolve"`, `"ripple"`, `"swirl"`, `"burn"`, `"pixelate"` | see the reference | see the reference |
@@ -460,7 +462,7 @@ pure function of the composition frame (`useCurrentFrame()`, read inside JSX).
 - `<Effects chain={[Fx.blur(4), Fx.tint({ color, amount })]} style?>` runs its children through the chain in order; `[]`
   draws them unchanged. `Fx.custom({ source, uniforms? })` runs your own WGSL program as one pass: `fn shade(uv)` reads the
   layer with `sample_content(uv)`, and `uniforms` (numbers, colors or lists, read from the frame to animate) fill the
-  `struct Uniforms` it declares. A source that does not compile or reads `nsh.time` fails the render. `Fx` has 43 builders: CSS filters where one exists, WGSL passes otherwise, neighbouring colour
+  `struct Uniforms` it declares. A source that does not compile or reads `nsh.time` fails the render. `Fx` has 44 builders: CSS filters where one exists, WGSL passes otherwise, neighbouring colour
   steps fused into one pass. Option values read from the frame animate; the chain's shape is fixed at mount.
 - `<Glass blur? saturate? radius? tint? edge?>`, `<Reveal kind start? durationInFrames? softness? easing?>` (12 kinds,
   `RevealKind`), `<ClipTo circle | rounded | path box? feather?>` (`path` takes the whole SVG path grammar and several outlines).
