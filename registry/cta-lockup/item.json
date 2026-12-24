@@ -1,0 +1,33 @@
+{
+  "$schema": "https://ui.shadcn.com/schema/registry-item.json",
+  "name": "cta-lockup",
+  "type": "registry:component",
+  "title": "Call to action with QR code",
+  "description": "A closing screen with a button, the link as text and its QR code.",
+  "files": [
+    {
+      "path": "cta-lockup.tsx",
+      "type": "registry:component"
+    }
+  ],
+  "registryDependencies": [],
+  "meta": {
+    "version": "1.0.0",
+    "license": "MIT",
+    "maintainer": "supermotion",
+    "released": "2026-12-24",
+    "engine": "0.1.0",
+    "plain": [
+      "end screen with a link",
+      "scan this code",
+      "ending with a button",
+      "tell viewers to visit"
+    ],
+    "technical": [
+      "call to action",
+      "end card",
+      "QR code"
+    ],
+    "example": "<CtaLockup title=\"Try it today\" label=\"Get started\" url=\"example.com\" />"
+  }
+}
