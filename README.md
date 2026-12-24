@@ -680,6 +680,7 @@ fixes it carries are released; see [docs/plans/upstream-switches.md](docs/plans/
   back once. On Vulkan the canvas gets its own device and is read back. See [docs/api.md](docs/api.md#webgpu-canvases).
 - A composition that uses a shader needs a GPU adapter; without one its render fails with `ERR_RENDER_SHADER` and the
   message `this composition uses a shader, and no GPU adapter was found`. A software adapter (lavapipe, WARP) counts.
+  The WARP on GitHub's Windows runners (10.0.26100) draws some 3D materials wrong, so CI runs the tests with version 1.0.20.
   Shader output can differ by a rounding step between GPUs; it does not differ between runs or worker counts.
 - A composition that draws a GPU view needs a GPU adapter too. Without one its render fails with `ERR_RENDER_GPU_VIEW` and
   the message `this composition draws a GPU view, and no GPU adapter was found`. A renderer that panics fails its render the same way.
