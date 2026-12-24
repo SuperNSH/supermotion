@@ -98,7 +98,7 @@ Layout and splitting run through the renderer's own font shaping so animated gly
 | `HighlightText` | `<HighlightText highlight delay? stagger? duration?>text</HighlightText>` | Sweeping highlight behind each word. |
 | `UnderlineText` | `<UnderlineText lineColor thickness? offset? delay? stagger? duration?>text</UnderlineText>` | Left-to-right word underlines. |
 | `RollingText` | `<RollingText from to delay? stagger? duration? />` | Character-by-character vertical roll from `from` to `to`. |
-| `TextPath` | `<TextPath points\|d width height progress offset?>text</TextPath>` | Characters centred on a polyline (`points`) or any path (`d`: an SVG path string or `PathData`, such as `useTextOutline().d`). Give one of the two. `progress` accessor to animate; fails if text exceeds path length. |
+| `TextPath` | `<TextPath points\|d width height progress offset?>text</TextPath>` | Characters centred on a polyline (`points`) or any path (`d`: an SVG path string or `PathData`, such as `word().d` after `const word = useTextOutline({ text, fontSize })`). Give one of the two. `progress` accessor to animate; fails if text exceeds path length. |
 
 Limits: Arabic, Indic, Khmer, Myanmar, and Tibetan split by word rather than character to preserve shaping; everything else splits by Unicode grapheme cluster (UAX #29), never inside an emoji sequence, a flag or a combining mark. Live preview has no renderer layout kit and falls back to ~0.56 em width estimates.
 
