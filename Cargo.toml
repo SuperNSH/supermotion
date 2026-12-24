@@ -84,6 +84,14 @@ lto = "thin"
 codegen-units = 1
 strip = "symbols"
 
+# why: LTO alone takes GitHub's Intel Mac 9 minutes on every push to master.
+[profile.latest]
+inherits = "release"
+lto = false
+
+[profile.latest.package.supermotion]
+codegen-units = 16
+
 # why: full debug info gives the CLI a dSYM of about 1.5 GB; line tables keep file and line in backtraces.
 [profile.dev]
 debug = "line-tables-only"

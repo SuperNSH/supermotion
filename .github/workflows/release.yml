@@ -24,6 +24,7 @@ jobs:
     outputs:
       version: ${{ steps.version.outputs.version }}
       prerelease: ${{ steps.version.outputs.prerelease }}
+      profile: ${{ steps.version.outputs.profile }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -45,6 +46,11 @@ jobs:
             exit 1
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
+          if [ "$REF_TYPE" = "tag" ]; then
+            echo "profile=release" >> "$GITHUB_OUTPUT"
+          else
+            echo "profile=latest" >> "$GITHUB_OUTPUT"
+          fi
           case "$version" in
             *-*) echo "prerelease=true" >> "$GITHUB_OUTPUT" ;;
             *) echo "prerelease=false" >> "$GITHUB_OUTPUT" ;;
@@ -85,12 +91,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-latest
-            target: aarch64-apple-darwin
-            exe: supermotion
-          - os: macos-15-intel
-            target: x86_64-apple-darwin
-            exe: supermotion
           # why: a binary needs the glibc it was linked against or a newer one, and GitHub retires the ubuntu-22.04 runner on 2027-04-17.
           - os: ubuntu-latest
             container: ubuntu:22.04
@@ -108,7 +108,7 @@ jobs:
           - os: windows-11-arm
             target: aarch64-pc-windows-msvc
             exe: supermotion.exe
-    steps:
+    steps: &build-steps
       - name: Install the tools a runner has and the container lacks
         if: matrix.container
         run: |
@@ -137,25 +137,28 @@ jobs:
         run: choco install -y ffmpeg llvm --no-progress
       # why: kache saves even when a job fails, and GitHub never replaces a saved key, so it starts after installs.
       - uses: kunobi-ninja/kache-action@061011817fd04b0e460f79d6bb3c115b1fc8f029
+        if: needs.prepare.outputs.profile == 'latest'
         with:
           version: v2.5.1
           cache-dir: ${{ runner.temp }}/kache
-          manifest-key: release-${{ matrix.target }}
-          cache-key-prefix: kache-release-${{ matrix.target }}
-          # why: only a cache saved on master can be read by later runs; one saved on a tag is read by that tag alone.
+          manifest-key: latest-${{ matrix.target }}
+          cache-key-prefix: kache-latest-${{ matrix.target }}
+          # why: GitHub keeps 10 GB of caches per repository and drops the ones used least recently.
+          max-size: 4GiB
+          # why: a cache saved on another branch can be read by that branch alone.
           save-cache: ${{ github.ref == 'refs/heads/master' }}
           pr-comment: false
       - name: Build supermotion
-        run: cargo build --release --locked -p supermotion
+        run: cargo build --profile ${{ needs.prepare.outputs.profile }} --locked -p supermotion
       - name: Check the glibc the binary needs
         if: matrix.glibc
         shell: bash
         env:
-          EXE: ${{ matrix.exe }}
+          BIN: target/${{ needs.prepare.outputs.profile }}/${{ matrix.exe }}
           GLIBC: ${{ matrix.glibc }}
         run: |
           set -euo pipefail
-          needed="$(objdump -T "target/release/$EXE" | grep -o 'GLIBC_[0-9.]*' | sed 's/^GLIBC_//' | sort -Vu | tail -n 1)"
+          needed="$(objdump -T "$BIN" | grep -o 'GLIBC_[0-9.]*' | sed 's/^GLIBC_//' | sort -Vu | tail -n 1)"
           echo "needs glibc $needed"
           if [ "$(printf '%s\n' "$needed" "$GLIBC" | sort -V | tail -n 1)" != "$GLIBC" ]; then
             echo "the binary needs glibc $needed, and releases support $GLIBC" >&2
@@ -164,10 +167,10 @@ jobs:
       - name: Smoke test
         shell: bash
         env:
-          EXE: ${{ matrix.exe }}
+          BIN: target/${{ needs.prepare.outputs.profile }}/${{ matrix.exe }}
         run: |
           set -euo pipefail
-          bin="$PWD/target/release/$EXE"
+          bin="$PWD/$BIN"
           work="$(mktemp -d)"
           "$bin" init "$work/demo"
           "$bin" render "$work/demo/video.tsx" -o "$work/demo/out.mp4" --scale 0.25 --frames 0-9 --quiet
@@ -177,7 +180,7 @@ jobs:
         shell: bash
         env:
           TARGET: ${{ matrix.target }}
-          EXE: ${{ matrix.exe }}
+          BIN: target/${{ needs.prepare.outputs.profile }}/${{ matrix.exe }}
           VERSION: ${{ needs.prepare.outputs.version }}
           # why: bsdtar on macOS adds AppleDouble ._ files to an archive unless COPYFILE_DISABLE is set
           COPYFILE_DISABLE: "1"
@@ -191,7 +194,7 @@ jobs:
           name="supermotion-$VERSION-$TARGET"
           stage="$RUNNER_TEMP/$name"
           mkdir -p "$stage" dist
-          cp "target/release/$EXE" "$stage/supermotion"
+          cp "$BIN" "$stage/supermotion"
           cp LICENSE NOTICE.md README.md "$stage/"
           tar -czf "dist/$name.tar.gz" -C "$stage" supermotion LICENSE NOTICE.md README.md
           cd dist
@@ -205,7 +208,7 @@ jobs:
         shell: pwsh
         env:
           TARGET: ${{ matrix.target }}
-          EXE: ${{ matrix.exe }}
+          BIN: target/${{ needs.prepare.outputs.profile }}/${{ matrix.exe }}
           VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           $ErrorActionPreference = 'Stop'
@@ -216,7 +219,7 @@ jobs:
           $name = "supermotion-$env:VERSION-$env:TARGET"
           $stage = Join-Path $env:RUNNER_TEMP $name
           New-Item -ItemType Directory -Force -Path $stage, 'dist' | Out-Null
-          Copy-Item -Path "target/release/$env:EXE" -Destination (Join-Path $stage 'supermotion.exe')
+          Copy-Item -Path $env:BIN -Destination (Join-Path $stage 'supermotion.exe')
           Copy-Item -Path 'LICENSE', 'NOTICE.md', 'README.md' -Destination $stage
           Compress-Archive -Path (Join-Path $stage '*') -DestinationPath "dist/$name.zip"
           $hash = (Get-FileHash -Algorithm SHA256 -Path "dist/$name.zip").Hash.ToLowerInvariant()
@@ -228,8 +231,25 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+  build-macos:
+    needs: prepare
+    name: build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            exe: supermotion
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+            exe: supermotion
+    steps: *build-steps
+
   publish:
-    needs: [prepare, ci-passed, build]
+    needs: [prepare, ci-passed, build, build-macos]
     if: github.event_name == 'push' && github.ref_type == 'tag'
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -279,7 +299,7 @@ jobs:
     environment: release
     permissions:
       contents: write
-    steps:
+    steps: &publish-latest-steps
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           pattern: release-*
@@ -333,11 +353,11 @@ jobs:
             echo '```'
             if [ "${#kept[@]}" -gt 0 ]; then
               echo
-              echo "Not built for this commit, so these are from an earlier one: ${kept[*]}."
+              echo "Not built for this commit yet, so these are from an earlier one: ${kept[*]}."
             fi
             if [ "${#missing[@]}" -gt 0 ]; then
               echo
-              echo "Not built for this commit: ${missing[*]}."
+              echo "Not built for this commit yet: ${missing[*]}."
             fi
           } > notes.md
 
@@ -352,3 +372,14 @@ jobs:
           # why: a prerelease never becomes GitHub's /releases/latest, which install.sh reads to find a versioned release.
           gh release create latest "${files[@]}" --target "$GITHUB_SHA" --prerelease \
             --title "Latest build ($short)" --notes-file notes.md
+
+  # why: GitHub can take over an hour to find a free Mac, so the other targets are published before this.
+  publish-latest-macos:
+    needs: [prepare, build-macos, publish-latest]
+    if: ${{ !cancelled() && needs.prepare.result == 'success' && github.event_name == 'push' && github.ref_type == 'branch' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: release
+    permissions:
+      contents: write
+    steps: *publish-latest-steps
