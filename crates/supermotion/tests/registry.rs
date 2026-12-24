@@ -88,3 +88,145 @@ fn every_official_item_renders_the_same_from_any_worker_count_and_start_frame() 
         }
     }
 }
+
+type Look = (&'static str, &'static str, &'static str, &'static [&'static str]);
+
+const WORDS: &str = r##"words={[{ text: "Every", startMs: 200, endMs: 700 }, { text: "word", startMs: 700, endMs: 1200 }, { text: "lands", startMs: 1200, endMs: 1800 }]} theme={{ accent: "#ff00ff" }}"##;
+const NAMED: &str = r##"name="Ada Okafor" role="Designer" theme={{ accent: "#ff00ff" }} durationInFrames={60}"##;
+
+const WORD_AND_TITLE_ITEMS: &[Look] = &[
+    ("caption-box", "CaptionBox", WORDS, &["box", "marker", "underline"]),
+    ("caption-bounce", "CaptionBounce", WORDS, &["pop", "drop", "rise", "stamp"]),
+    ("caption-one-word", "CaptionOneWord", WORDS, &[]),
+    (
+        "caption-speaker",
+        "CaptionSpeaker",
+        r##"words={[{ text: "Ready", startMs: 200, endMs: 1600, speaker: "Ana" }, { text: "go", startMs: 1600, endMs: 1800, speaker: "Ben" }]} theme={{ accent: "#ff00ff" }}"##,
+        &[],
+    ),
+    (
+        "caption-subtitle",
+        "CaptionSubtitle",
+        r##"words={[{ text: "Spring", startMs: 200, endMs: 1800 }]} theme={{ background: "#ff00ff" }}"##,
+        &[],
+    ),
+    ("lower-third-bar", "LowerThirdBar", NAMED, &["bar", "underline", "side-rule"]),
+    ("lower-third-block", "LowerThirdBlock", NAMED, &["block", "stacked", "kicker"]),
+    ("lower-third-pill", "LowerThirdPill", NAMED, &["soft", "glass", "outline"]),
+    ("lower-third-reveal", "LowerThirdReveal", NAMED, &[]),
+    (
+        "headline-slam",
+        "HeadlineSlam",
+        r##"headline="Ship it" theme={{ accent: "#ff00ff" }} durationInFrames={60}"##,
+        &[],
+    ),
+    (
+        "title-lockup",
+        "TitleLockup",
+        r##"label="New" headline="Faster" subline="Same pixels" theme={{ accent: "#ff00ff" }} durationInFrames={60}"##,
+        &[],
+    ),
+    (
+        "chapter-card",
+        "ChapterCard",
+        r##"number={2} title="Setup" theme={{ accent: "#ff00ff" }} durationInFrames={60}"##,
+        &[],
+    ),
+];
+
+fn magenta_pixels(path: &Path) -> usize {
+    let file = std::io::BufReader::new(std::fs::File::open(path).expect("the still"));
+    let mut reader = png::Decoder::new(file).read_info().expect("a PNG header");
+    let mut pixels = vec![0; reader.output_buffer_size().expect("a PNG size")];
+    let info = reader.next_frame(&mut pixels).expect("PNG pixels");
+    assert_eq!(info.color_type, png::ColorType::Rgba);
+    pixels.as_chunks::<4>().0.iter().filter(|p| p[0] > 230 && p[1] < 25 && p[2] > 230).count()
+}
+
+fn still(project: &Path, frame: &str) -> std::path::PathBuf {
+    let out = format!("{frame}.png");
+    supermotion(project, &["still", "video.tsx", "-o", &out, "--frame", frame, "--renderer", "cpu"]);
+    project.join(out)
+}
+
+#[test]
+fn word_and_title_items_show_their_accent_while_on_screen_and_every_variant_differs() {
+    for (name, component, props, variants) in WORD_AND_TITLE_ITEMS {
+        let dir = tempfile::Builder::new().prefix("supermotion-look-").tempdir().expect("a temp dir");
+        let project = dir.path();
+        supermotion(project, &["add", name]);
+        let imports = format!("import {{ {component} }} from \"./components/{name}\";");
+        write_entry(project, "video.tsx", &imports, &format!("<{component} {props} />"));
+        assert!(magenta_pixels(&still(project, "30")) > 20, "{name}: no accent at frame 30");
+        for frame in ["0", "59"] {
+            assert_eq!(magenta_pixels(&still(project, frame)), 0, "{name}: accent at frame {frame}");
+        }
+        let mut seen: Vec<Vec<u8>> = Vec::new();
+        for variant in *variants {
+            write_entry(project, "video.tsx", &imports, &format!("<{component} variant=\"{variant}\" {props} />"));
+            let pixels = std::fs::read(still(project, "30")).expect("the still");
+            assert!(!seen.contains(&pixels), "{name}: {variant} looks like an earlier variant");
+            seen.push(pixels);
+        }
+        if !variants.is_empty() {
+            write_entry(project, "video.tsx", &imports, &format!("<{component} variant=\"nope\" {props} />"));
+            let output = Command::new(env!("CARGO_BIN_EXE_supermotion"))
+                .args(["still", "video.tsx", "-o", "bad.png", "--renderer", "cpu"])
+                .current_dir(project)
+                .output()
+                .expect("the CLI starts");
+            let message = String::from_utf8_lossy(&output.stderr);
+            assert!(message.contains(&format!("{component}: variant \"nope\"")), "{name}: {message}");
+        }
+    }
+}
+
+#[test]
+fn official_items_pass_check_in_landscape_portrait_and_square() {
+    for item in registry::official().expect("the embedded items") {
+        let dir = tempfile::Builder::new().prefix("supermotion-sizes-").tempdir().expect("a temp dir");
+        let project = dir.path();
+        add_to(project, &item);
+        for (width, height) in [(1920, 1080), (1080, 1920), (1080, 1080)] {
+            let entry = std::fs::read_to_string(project.join("video.tsx")).expect("the entry");
+            let sized = entry.replace("width={640} height={360}", &format!("width={{{width}}} height={{{height}}}"));
+            std::fs::write(project.join("sized.tsx"), sized).expect("the sized entry");
+            supermotion(project, &["check", "sized.tsx"]);
+        }
+    }
+}
+
+#[test]
+fn caption_subtitle_keeps_a_wrapped_page_inside_its_strip() {
+    let dir = tempfile::Builder::new().prefix("supermotion-strip-").tempdir().expect("a temp dir");
+    let project = dir.path();
+    supermotion(project, &["add", "caption-subtitle"]);
+    let text = "Nothing whatsoever moves anywhere throughout the mountainous valley until springtime eventually thaws everything";
+    let words: Vec<String> = text
+        .split(' ')
+        .enumerate()
+        .map(|(at, word)| format!("{{ text: \"{word}\", startMs: {}, endMs: 1900 }}", 100 + at * 20))
+        .collect();
+    write_entry(
+        project,
+        "video.tsx",
+        "import { CaptionSubtitle } from \"./components/caption-subtitle\";",
+        &format!("<CaptionSubtitle words={{[{}]}} theme={{{{ background: \"#ff00ff\" }}}} />", words.join(", ")),
+    );
+    let file = std::io::BufReader::new(std::fs::File::open(still(project, "30")).expect("the still"));
+    let mut reader = png::Decoder::new(file).read_info().expect("a PNG header");
+    let mut pixels = vec![0; reader.output_buffer_size().expect("a PNG size")];
+    let width = reader.next_frame(&mut pixels).expect("PNG pixels").width as usize;
+    let rows = |wanted: fn(&[u8; 4]) -> bool| -> Vec<usize> {
+        pixels
+            .chunks_exact(width * 4)
+            .enumerate()
+            .filter(|(_, row)| row.as_chunks::<4>().0.iter().any(wanted))
+            .map(|(y, _)| y)
+            .collect()
+    };
+    let strip = rows(|p| p[0] > 230 && p[1] < 25 && p[2] > 230);
+    let ink = rows(|p| p[0] > 230 && p[1] > 230 && p[2] > 230);
+    assert!(!ink.is_empty() && !strip.is_empty(), "nothing was drawn");
+    assert!(ink.first() >= strip.first() && ink.last() <= strip.last(), "text {ink:?} leaves the strip {strip:?}");
+}

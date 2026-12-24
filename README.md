@@ -150,9 +150,9 @@ import { Divider } from "./components/divider";
 ```
 
 A file you have changed is not replaced without `--force`. `--dry-run` prints what would be written and writes
-nothing. There is one official item so far, `divider`, a line that draws itself from the middle. A test adds it to an
-empty project, runs `check` and `still`, and compares CPU frames at 1 and 4 painter threads and from a later start
-frame.
+nothing. `supermotion add --list` shows the official items: `divider`, five caption looks, four lower thirds, `headline-slam`,
+`title-lockup` and `chapter-card`. A test adds each one to an empty project, runs `check` and `still`, and compares CPU
+frames at 1 and 4 painter threads and from a later start frame.
 
 ### `supermotion render <entry> -o <out>`
 
