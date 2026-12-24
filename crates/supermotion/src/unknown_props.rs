@@ -1,7 +1,7 @@
 use oxc::{
     ast::ast::{
-        BindingIdentifier, ImportDeclarationSpecifier, JSXAttributeItem, JSXElementName, JSXMemberExpressionObject,
-        JSXOpeningElement, Program, Statement,
+        BindingIdentifier, Expression, ImportDeclarationSpecifier, JSXAttributeItem, JSXAttributeValue, JSXElementName,
+        JSXMemberExpressionObject, JSXOpeningElement, ObjectPropertyKind, Program, Statement,
     },
     ast_visit::{Visit, walk},
     span::{GetSpan, Span},
@@ -135,6 +135,29 @@ struct Scan {
     found: Vec<Unknown>,
 }
 
+impl Scan {
+    fn literal(&mut self, value: &Expression<'_>, shape: &Shape, path: &str, tag: &str) {
+        let (Expression::ObjectExpression(object), Shape::Object(keys)) = (value.get_inner_expression(), shape) else {
+            return;
+        };
+        for property in &object.properties {
+            let ObjectPropertyKind::ObjectProperty(property) = property else {
+                continue;
+            };
+            let Some(name) = property.key.static_name().filter(|_| !property.computed) else {
+                continue;
+            };
+            match keys.get(name.as_ref()) {
+                Some(prop) => self.literal(&property.value, &prop.shape, &format!("{path}.{name}"), tag),
+                None => {
+                    let subject = format!("`{path}` of <{tag}>");
+                    self.found.push(Unknown::new(property.key.span(), &name, &subject, "key", keys));
+                }
+            }
+        }
+    }
+}
+
 impl<'a> Visit<'a> for Scan {
     fn visit_jsx_opening_element(&mut self, element: &JSXOpeningElement<'a>) {
         if let Some((tag, keys)) = self.names.component(&element.name) {
@@ -145,8 +168,18 @@ impl<'a> Visit<'a> for Scan {
                 let Some(name) = attribute_name(attribute) else {
                     continue;
                 };
-                if !keys.contains_key(name) && name != "key" && name != "children" {
-                    self.found.push(Unknown::new(attribute.name.span(), name, &format!("<{tag}>"), "prop", keys));
+                match keys.get(name) {
+                    Some(prop) => {
+                        if let Some(JSXAttributeValue::ExpressionContainer(container)) = &attribute.value
+                            && let Some(value) = container.expression.as_expression()
+                        {
+                            self.literal(value, &prop.shape, name, &tag);
+                        }
+                    }
+                    None if name != "key" && name != "children" => {
+                        self.found.push(Unknown::new(attribute.name.span(), name, &format!("<{tag}>"), "prop", keys));
+                    }
+                    None => {}
                 }
             }
         }

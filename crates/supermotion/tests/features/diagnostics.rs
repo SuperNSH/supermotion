@@ -161,6 +161,37 @@ import * as sm from "supermotion";"#;
 }
 
 #[test]
+fn check_reports_unknown_keys_of_object_literals_written_in_a_typed_prop() {
+    let body = r##"  const base = { metalnes: 1 };
+  const made = { position: [0, 0, 5], target: [0, 0, 0], fvo: 1 };
+  return (
+    <View style={{ flex: 1 }}>
+      <Scene3D width={320} height={180} camera={made} dof={{ focusDistanc: 2 } as const}>
+        <Mesh geometry="box" material={{ ...base, roughnes: 0.2, color: "#ffffff" }} />
+      </Scene3D>
+    </View>
+  );"##;
+    let source = video(r#"import { Mesh, Scene3D } from "supermotion";"#, body);
+    let dir = project(&[("video.tsx", &source)]);
+    let report = check(dir.path(), "video.tsx");
+    let found = findings(&report, "MOTION_E008");
+    let seen: Vec<(&str, &str)> = found
+        .iter()
+        .map(|finding| (finding["location"].as_str().unwrap(), finding["message"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            ("video.tsx:10:62", "`dof` of <Scene3D> has no key `focusDistanc`; did you mean `focusDistance`?"),
+            ("video.tsx:11:51", "`material` of <Mesh> has no key `roughnes`; did you mean `roughness`?"),
+        ],
+        "{report}"
+    );
+    assert!(found[1]["fix"].as_str().unwrap().starts_with("keys: "), "{report}");
+    assert!(found[1]["fix"].as_str().unwrap().contains("roughness"), "{report}");
+}
+
+#[test]
 fn check_fails_on_an_image_named_by_a_relative_path_and_names_the_import() {
     let body = r#"  return <Img src="./shot.png" style={{ width: 40, height: 40 }} />;"#;
     let dir = project(&[("video.tsx", &video(r#"import { Img } from "supermotion";"#, body))]);
