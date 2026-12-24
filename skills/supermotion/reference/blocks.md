@@ -61,7 +61,7 @@ Limits: `Icon` takes `path` or `svg` (no icon library is bundled). `ListReveal` 
 | `caption-box` | `import { CaptionBox } from "./components/caption-box"` | The spoken word gets a filled box: `words, variant? = box\|marker\|underline, theme?, placement?`. |
 | `caption-bounce` | `import { CaptionBounce } from "./components/caption-bounce"` | Each word comes in as spoken: `words, variant? = pop\|drop\|rise\|stamp, theme?, placement?`. |
 | `caption-one-word` | `import { CaptionOneWord } from "./components/caption-one-word"` | One huge word at a time: `words, theme?, placement? = center`. |
-| `caption-speaker` | `import { CaptionSpeaker } from "./components/caption-speaker"` | Colours and names per speaker: `words` (each with `speaker`, at most 8 speakers), `names?, theme?, placement?`. |
+| `caption-speaker` | `import { CaptionSpeaker } from "./components/caption-speaker"` | Colours and names per speaker: `words` (each with `speaker`, at most 8 speakers), `names?, theme?, placement?`. One speaker shows at a time: a word ends when the next one starts. |
 | `caption-subtitle` | `import { CaptionSubtitle } from "./components/caption-subtitle"` | Calm two-line subtitle on a dark strip: `words, theme?, placement?`. |
 | `lower-third-bar` | `import { LowerThirdBar } from "./components/lower-third-bar"` | Name and role with an accent: `name, role?, variant? = bar\|underline\|side-rule, theme?, durationInFrames?`. |
 | `lower-third-block` | `import { LowerThirdBlock } from "./components/lower-third-block"` | Name in colour blocks: `name, role?, variant? = block\|stacked\|kicker, theme?, durationInFrames?`. |

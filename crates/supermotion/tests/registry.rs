@@ -433,3 +433,14 @@ fn callout_label_has_a_length_limit() {
     let message = String::from_utf8_lossy(&output.stderr);
     assert!(message.contains("CalloutCircle: label must be at most 80 characters"), "{message}");
 }
+
+#[test]
+fn caption_speaker_takes_a_page_down_when_the_next_speaker_starts() {
+    let dir = project_with(
+        "caption-speaker",
+        "CaptionSpeaker",
+        r##"<CaptionSpeaker words={[{ text: "Ready", startMs: 1000, endMs: 2000, speaker: "Ben" }, { text: "go", startMs: 1900, endMs: 2000, speaker: "Ana" }]} theme={{ accent: "#ff00ff" }} />"##,
+    );
+    assert!(magenta_pixels(&still(dir.path(), "54")) > 20, "the first speaker is not on screen");
+    assert_eq!(magenta_pixels(&still(dir.path(), "58")), 0, "both speakers are on screen");
+}

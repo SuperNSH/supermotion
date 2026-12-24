@@ -10,9 +10,14 @@ export type CaptionSpeakerProps = {
   placement?: CaptionPlacement;
 };
 
+function oneAtATime(words: CaptionWord[]): CaptionWord[] {
+  const sorted = [...words].sort((a, b) => a.startMs - b.startMs);
+  return sorted.map((word, at) => ({ ...word, endMs: Math.min(word.endMs, sorted[at + 1]?.startMs ?? word.endMs) }));
+}
+
 function turnsOf(words: CaptionWord[]): CaptionWord[][] {
   const turns: CaptionWord[][] = [];
-  for (const word of words) {
+  for (const word of oneAtATime(words)) {
     const turn = turns[turns.length - 1];
     if (turn !== undefined && turn[0].speaker === word.speaker) turn.push(word);
     else turns.push([word]);
