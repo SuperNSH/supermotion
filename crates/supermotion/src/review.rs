@@ -28,6 +28,7 @@ use crate::{
     studio_edits::{self, EditDocument, Stage, StageSetup, props_over_studio},
     timespec::{Loader, TimeList, TimeRange, Timeline},
     tsx_scan::{self, SourceFile},
+    unknown_props,
 };
 
 pub const DEFAULT_SCALE: f32 = 0.25;
@@ -564,6 +565,7 @@ pub(crate) fn check_watched(
     audio_findings(&session.audio_clips(), &session.stepper.assets(), f64::from(total) / fps, fps, &mut findings);
     findings.extend(left_out_findings(|kind| session.stepper.views_left_out(kind)));
     findings.extend(ignored::findings(&warnings.take(), &session.files, &source.entry));
+    findings.extend(unknown_props::findings(&session.files));
     findings.extend(session.stepper.still_svgs().into_iter().map(still_svg_finding));
     drop(session);
     for finding in &mut findings {

@@ -40,6 +40,7 @@ mod svg_motion;
 mod three;
 pub mod timespec;
 mod tsx_scan;
+mod unknown_props;
 mod video;
 mod voice;
 pub mod watch;

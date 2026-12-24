@@ -31,6 +31,7 @@ Headless verification (`check`, `still`, `strip`, `timeline`, `inspect`, `diff`,
 | `MOTION_E005` | error | Missing/unreadable audio file or no audio stream. |
 | `MOTION_E006` | error | Unpaintable view (`<WebView>`, `nsh` `Video`, unregistered native view, GPU view without renderer). |
 | `MOTION_E007` | error | Image not drawn, such as `<Img src="./photo.png" />`. The fix names the `import` to write. |
+| `MOTION_E008` | error | Prop a supermotion component does not have (`<LowerThird titel="..">`). Names the file, line, the nearest prop and the props it takes. Spread contents, variables and your own components are not checked; `render` ignores the prop as before. |
 | `MOTION_W001` | warn | Blank/background-only frame stretch `>= 1 s`. |
 | `MOTION_W002` | warn | Frozen identical frames `>= 2 s`. |
 | `MOTION_W003` | warn | Visual pop or single-frame glitch (`8x8` grid heuristic; includes `--crop`). |

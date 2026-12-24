@@ -461,7 +461,8 @@ and gives up after five.
 ## Source errors and check warnings
 
 `tsx_scan.rs` reads the project's own source files with oxc, the parser the bundler uses. It finds `className` on NSH
-elements, places missing exports at the import in the source, and places ignored styles. Source-map names are written
+elements, places missing exports at the import in the source, places ignored styles and finds unknown
+component props (`unknown_props.rs`, against the table `props.rs` reads from the embedded TSX types). Source-map names are written
 relative to the project folder, so stacks read `lib/fade.ts:5:22`, and library frames read `supermotion/math.ts`.
 
 NSH reports an ignored style or image only as a log line. `check` collects those lines on its own thread

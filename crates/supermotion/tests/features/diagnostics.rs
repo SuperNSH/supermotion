@@ -125,6 +125,42 @@ fn check_places_ignored_styles_and_names_the_nearest_key() {
 }
 
 #[test]
+fn check_reports_unknown_props_at_their_line_with_the_right_name() {
+    let imports = r#"import { LowerThird, LowerThird as Name } from "supermotion";
+import * as sm from "supermotion";"#;
+    let body = r#"  const rest = { titel: "spread contents are not read" };
+  const Own = (props: { titel: string }) => <Text>{props.titel}</Text>;
+  return (
+    <View style={{ flex: 1 }}>
+      <LowerThird key="a" name="Ada" subtitle="x" titel="y" {...rest} />
+      <Name name="Ada" nmae="x" />
+      <sm.LowerThird name="Ada" sdie="left" />
+      <Own titel="mine" />
+    </View>
+  );"#;
+    let dir = project(&[("video.tsx", &video(imports, body))]);
+    let output = supermotion(dir.path(), &["check", "video.tsx", "--json"]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    let report: Value = serde_json::from_slice(&output.stdout).expect("a report");
+    let found = findings(&report, "MOTION_E008");
+    let seen: Vec<(&str, &str)> = found
+        .iter()
+        .map(|finding| (finding["location"].as_str().unwrap(), finding["message"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            ("video.tsx:11:38", "<LowerThird> has no prop `subtitle`; did you mean `title`?"),
+            ("video.tsx:11:51", "<LowerThird> has no prop `titel`; did you mean `title`?"),
+            ("video.tsx:12:24", "<Name> has no prop `nmae`; did you mean `name`?"),
+            ("video.tsx:13:33", "<sm.LowerThird> has no prop `sdie`; did you mean `side`?"),
+        ]
+    );
+    assert_eq!(found[0]["severity"], "error");
+    assert_eq!(found[0]["fix"], "props: durationInFrames, name, side, style, theme, title");
+}
+
+#[test]
 fn check_fails_on_an_image_named_by_a_relative_path_and_names_the_import() {
     let body = r#"  return <Img src="./shot.png" style={{ width: 40, height: 40 }} />;"#;
     let dir = project(&[("video.tsx", &video(r#"import { Img } from "supermotion";"#, body))]);
@@ -182,7 +218,7 @@ fn tsx_files(dir: &Path, files: &mut Vec<PathBuf>) {
 }
 
 #[test]
-fn no_template_example_or_block_has_an_ignored_style_or_image() {
+fn no_template_example_or_block_has_an_ignored_style_image_or_prop() {
     let dir = tempfile::tempdir().expect("a temp dir");
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut entries = Vec::new();
@@ -215,7 +251,7 @@ fn no_template_example_or_block_has_an_ignored_style_or_image() {
                         continue;
                     }
                     checked.fetch_add(1, Ordering::Relaxed);
-                    for code in ["MOTION_W016", "MOTION_E007"] {
+                    for code in ["MOTION_W016", "MOTION_E007", "MOTION_E008"] {
                         assert!(findings(&report, code).is_empty(), "{}: {report}", entry.display());
                     }
                 }
