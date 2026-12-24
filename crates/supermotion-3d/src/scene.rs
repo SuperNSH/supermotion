@@ -283,6 +283,7 @@ pub struct ShaderMaterial {
     pub uniforms: [Vec4; MAX_SHADER_UNIFORMS],
     pub uniform_layout: Vec<(String, ShaderUniformKind)>,
     pub transparent: bool,
+    pub surface: bool,
 }
 
 impl PartialEq for ShaderMaterial {
@@ -291,6 +292,7 @@ impl PartialEq for ShaderMaterial {
             && self.vertex_wgsl.as_deref() == other.vertex_wgsl.as_deref()
             && self.time.to_bits() == other.time.to_bits()
             && self.transparent == other.transparent
+            && self.surface == other.surface
             && self.uniform_layout == other.uniform_layout
             && self
                 .uniforms
@@ -309,7 +311,17 @@ impl ShaderMaterial {
             uniforms: [Vec4::ZERO; MAX_SHADER_UNIFORMS],
             uniform_layout: Vec::new(),
             transparent: false,
+            surface: false,
         }
+    }
+
+    pub fn surface(wgsl: impl Into<Arc<str>>) -> Self {
+        Self { surface: true, ..Self::new(wgsl) }
+    }
+
+    pub(crate) fn cpu_error(&self) -> Error {
+        let what = if self.surface { "surfaceMaterial" } else { "custom WGSL shader material" };
+        Error::new(format!("Material: {what} requires the GPU renderer (--renderer gpu)"))
     }
 
     pub fn check(&self) -> Result<()> {
@@ -354,10 +366,18 @@ impl ShaderMaterial {
             }
         }
         let fragment = wgsl_module_names(&self.wgsl)?;
-        if !fragment.contains(&("shade_custom".to_owned(), true)) {
-            return Err(Error::new("material shader wgsl must define fn shade_custom(input: CustomInput) -> vec4f"));
+        let (entry, signature) = if self.surface {
+            ("surface", "fn surface(input: CustomInput, s: Surface) -> Surface")
+        } else {
+            ("shade_custom", "fn shade_custom(input: CustomInput) -> vec4f")
+        };
+        if !fragment.contains(&(entry.to_owned(), true)) {
+            return Err(Error::new(format!("material shader wgsl must define {signature}")));
         }
         let mut reserved = vec!["CustomInput", "normalize_or", "params", "sample_map"];
+        if self.surface {
+            reserved.push("Surface");
+        }
         if let Some(vertex_wgsl) = &self.vertex_wgsl {
             reserved.extend(["VertexInput", "VertexOutput"]);
             let vertex = wgsl_module_names(vertex_wgsl)?;
@@ -884,6 +904,7 @@ pub struct Material {
     pub blending: Blending,
     pub alpha_mode: AlphaMode,
     pub texture: Option<Arc<Texture>>,
+    pub matcap: Option<Arc<Texture>>,
     pub emissive_map: Option<Arc<Texture>>,
     pub normal_map: Option<Arc<Texture>>,
     pub normal_scale: f32,
@@ -903,6 +924,7 @@ pub struct Material {
     pub attenuation_color: Vec3,
     pub attenuation_distance: f32,
     pub shader: Option<ShaderMaterial>,
+    pub(crate) data: Option<crate::data::DataShade>,
 }
 
 impl Default for Material {
@@ -939,6 +961,7 @@ impl Default for Material {
             blending: Blending::Normal,
             alpha_mode: AlphaMode::Auto,
             texture: None,
+            matcap: None,
             emissive_map: None,
             normal_map: None,
             normal_scale: 1.0,
@@ -958,6 +981,7 @@ impl Default for Material {
             attenuation_color: Vec3::ONE,
             attenuation_distance: f32::INFINITY,
             shader: None,
+            data: None,
         }
     }
 }
@@ -990,7 +1014,8 @@ impl Material {
     }
 
     pub fn has_extra_maps(&self) -> bool {
-        self.emissive_map.is_some()
+        self.matcap.is_some()
+            || self.emissive_map.is_some()
             || self.normal_map.is_some()
             || self.roughness_map.is_some()
             || self.ao_map.is_some()
@@ -1082,6 +1107,7 @@ impl Material {
         }
         for (slot, texture) in [
             ("material map", self.texture.as_deref()),
+            ("material matcap", self.matcap.as_deref()),
             ("material emissiveMap", self.emissive_map.as_deref()),
             ("material normalMap", self.normal_map.as_deref()),
             ("material roughnessMap", self.roughness_map.as_deref()),
@@ -1123,7 +1149,31 @@ impl Material {
                 return Err(Error::new("a material's attenuationColor must be finite"));
             }
         }
+        if self.matcap.is_some() {
+            for (name, present) in [
+                ("shader", self.shader.is_some()),
+                ("transmission", self.transmission > 0.0),
+                ("shadowCatcher", self.shadow_catcher.is_some()),
+            ] {
+                if present {
+                    return Err(Error::new(format!("Material: matcap cannot be combined with {name}")));
+                }
+            }
+        }
         if let Some(shader) = &self.shader {
+            if shader.surface {
+                for (name, present) in [
+                    ("vertexWgsl", shader.vertex_wgsl.is_some()),
+                    ("unlit", self.unlit),
+                    ("wireframe", self.wireframe),
+                    ("transmission", self.transmission > 0.0),
+                    ("shadowCatcher", self.shadow_catcher.is_some()),
+                ] {
+                    if present {
+                        return Err(Error::new(format!("Material: surfaceMaterial cannot be combined with {name}")));
+                    }
+                }
+            }
             shader.check()?;
         }
         Ok(())
@@ -1379,11 +1429,45 @@ pub enum Object {
     },
 }
 
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum Output {
+    #[default]
+    Color,
+    Depth {
+        near: f32,
+        far: f32,
+    },
+    Normal,
+    ObjectId,
+    Matte {
+        ids: Vec<u8>,
+    },
+}
+
+impl Output {
+    pub(crate) fn is_middle_frame_only(&self) -> bool {
+        matches!(self, Self::Depth { .. } | Self::Normal | Self::ObjectId)
+    }
+
+    pub(crate) fn check(&self) -> Result<()> {
+        match self {
+            Self::Depth { near, far } if !(near.is_finite() && far.is_finite() && *near >= 0.0 && far > near) => {
+                Err(Error::new(format!("Scene3D: output depth needs 0 <= near < far, not near {near} and far {far}")))
+            }
+            Self::Matte { ids } if ids.is_empty() || ids.contains(&0) => {
+                Err(Error::new("Scene3D: output matte needs ids from 1 to 255"))
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ToneMapping {
     #[default]
     Aces,
     Neutral,
+    AgX,
     Linear,
 }
 
@@ -1733,6 +1817,8 @@ pub struct Scene {
     pub dof: Option<Dof>,
     pub post: Option<PostFx>,
     pub motion_blur: Option<MotionBlur>,
+    pub output: Output,
+    pub object_ids: Vec<u8>,
 }
 
 impl Default for Scene {
@@ -1759,6 +1845,8 @@ impl Default for Scene {
             dof: None,
             post: None,
             motion_blur: None,
+            output: Output::Color,
+            object_ids: Vec::new(),
         }
     }
 }

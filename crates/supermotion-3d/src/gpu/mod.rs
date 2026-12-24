@@ -10,6 +10,7 @@ use glam::{Mat3, Mat4, Vec2, Vec3, Vec4};
 use wgpu::util::DeviceExt;
 
 use crate::contact::{self, Contact, local_bounds};
+use crate::data::data_scene;
 use crate::env_map::EnvMap;
 use crate::error::{Error, Result};
 use crate::lut::Lut3D;
@@ -22,8 +23,9 @@ use crate::render::{
 };
 use crate::scene::{
     AlphaMode, Blending, Dof, Environment, Fog, Instance, LightKind, MAX_LIGHTS, MAX_SHADER_UNIFORMS, Material, Mesh,
-    Object, PostFx, Scene, ShaderMaterial, ShaderUniformKind, Ssao, Texture, TextureFilter, TextureWrap, ToneMapping,
-    check_clip_plane, check_lights, check_points, check_sprite, check_transform, linear_to_srgb, rect_area_basis,
+    Object, Output, PostFx, Scene, ShaderMaterial, ShaderUniformKind, Ssao, Texture, TextureFilter, TextureWrap,
+    ToneMapping, check_clip_plane, check_lights, check_points, check_sprite, check_transform, linear_to_srgb,
+    rect_area_basis,
 };
 use crate::shade::project;
 use crate::shadow::{self, DepthBias, MAX_LAYERS};
@@ -1405,6 +1407,8 @@ impl GpuRenderer {
     }
 
     pub fn encode_and_submit(&self, scene: &Scene, width: u32, height: u32) -> Result<GpuImage> {
+        let data = data_scene(scene, height, true)?;
+        let scene = data.as_ref().unwrap_or(scene);
         let (samples, factor) = self.scene_sample_config(scene, width, height)?;
         let prepared = self.prepare(scene, (width, height), samples, factor)?;
         let output = self.output(width, height);
@@ -1427,8 +1431,15 @@ impl GpuRenderer {
         if rest.is_empty() {
             return self.encode_and_submit(first, width, height);
         }
+        let center = scenes[scenes.len() / 2];
+        if center.output.is_middle_frame_only() {
+            return self.encode_and_submit(center, width, height);
+        }
+        let data = scenes.iter().map(|scene| data_scene(scene, height, true)).collect::<Result<Vec<_>>>()?;
+        let scenes: Vec<&Scene> =
+            scenes.iter().zip(&data).map(|(&scene, data)| data.as_ref().unwrap_or(scene)).collect();
         let mut prepared_scenes = Vec::with_capacity(scenes.len());
-        for &scene in scenes {
+        for &scene in &scenes {
             let (samples, factor) = self.scene_sample_config(scene, width, height)?;
             let prepared = self.prepare(scene, (width, height), samples, factor)?;
             prepared_scenes.push((scene, samples, factor, prepared));
@@ -3772,6 +3783,7 @@ fn custom_pipeline_key(
     instanced: bool,
 ) -> CustomPipelineKey {
     let mut hasher = blake3::Hasher::new();
+    hasher.update(&[u8::from(shader.surface)]);
     hasher.update(&(shader.wgsl.len() as u64).to_le_bytes());
     hasher.update(shader.wgsl.as_bytes());
     match &shader.vertex_wgsl {
@@ -3877,8 +3889,122 @@ fn resolve_custom_pipeline<'a>(
     Ok(idx)
 }
 
-fn compose_custom_wgsl(shader: &ShaderMaterial) -> String {
+fn push_params_struct(out: &mut String, shader: &ShaderMaterial) {
     use std::fmt::Write as _;
+    if shader.uniform_layout.is_empty() {
+        out.push_str(
+            r#"struct nsh_Params {
+    clock: vec4f,
+    u: array<vec4f, 16>,
+}
+"#,
+        );
+    } else {
+        out.push_str("struct nsh_CustomUniforms {\n");
+        for (slot, (name, kind)) in shader.uniform_layout.iter().enumerate() {
+            match kind {
+                ShaderUniformKind::Float => {
+                    let _ = writeln!(
+                        out,
+                        "    {name}: f32,\n    nsh_pad_{slot}_0: f32,\n    nsh_pad_{slot}_1: f32,\n    nsh_pad_{slot}_2: f32,"
+                    );
+                }
+                ShaderUniformKind::Vec2 => {
+                    let _ = writeln!(out, "    {name}: vec2f,\n    nsh_pad_{slot}_0: f32,\n    nsh_pad_{slot}_1: f32,");
+                }
+                ShaderUniformKind::Vec3 => {
+                    let _ = writeln!(out, "    {name}: vec3f,\n    nsh_pad_{slot}_0: f32,");
+                }
+                ShaderUniformKind::Vec4 => {
+                    let _ = writeln!(out, "    {name}: vec4f,");
+                }
+            }
+        }
+        out.push_str(
+            r#"}
+struct nsh_Params {
+    clock: vec4f,
+    u: nsh_CustomUniforms,
+}
+"#,
+        );
+    }
+}
+
+fn compose_surface_wgsl(shader: &ShaderMaterial) -> String {
+    let scene = include_str!("scene.wgsl");
+    let shaded = scene.find("fn sample_behind(").map_or(scene, |end| &scene[..end]);
+    let mut out = shaded
+        .replace("const SURFACE_HOOKED: bool = false;", "const SURFACE_HOOKED: bool = true;")
+        .replace(
+            "fn surface_hook(input: VertexOut, normal: vec3f, front: bool, s: Surface) -> Surface { return s; }",
+            "",
+        )
+        .replace("fn vs_main(", "fn nsh_vs_main(")
+        .replace("fn vs_instanced(", "fn nsh_vs_instanced(");
+    push_params_struct(&mut out, shader);
+    out.push_str(
+        r#"@group(2) @binding(0) var<uniform> params: nsh_Params;
+
+struct CustomInput {
+    world: vec3f,
+    normal: vec3f,
+    uv: vec2f,
+    color: vec4f,
+    view_dir: vec3f,
+    time: f32,
+    eye: vec3f,
+    front_facing: bool,
+}
+
+fn sample_map(uv: vec2f) -> vec4f {
+    if (draw.flags.w & 1u) == 0u {
+        return vec4f(1.0);
+    }
+    let safe_uv = select(vec2f(0.0), uv, uv == uv & abs(uv) < vec2f(3.0e38));
+    let mapped = transform_uv(safe_uv, draw.uv_repeat_0.xy, draw.uv_xform_albedo);
+    return textureSampleLevel(albedo_map, albedo_sampler, mapped, 0.0);
+}
+
+fn surface_hook(input: VertexOut, normal: vec3f, front: bool, s: Surface) -> Surface {
+    let safe_uv = select(vec2f(0.0), input.uv, input.uv == input.uv & abs(input.uv) < vec2f(3.0e38));
+    let view_dir = normalize_or(frame.eye.xyz - input.world, vec3f(0.0, 0.0, 1.0));
+    let ci = CustomInput(
+        input.world,
+        normal,
+        safe_uv,
+        draw.color * input.color,
+        view_dir,
+        params.clock.x,
+        frame.eye.xyz,
+        front,
+    );
+    var out = surface(ci, s);
+    if params.clock.y == 0.0 && draw.flags.x == 0u && out.alpha > 0.0 {
+        out.alpha = 1.0;
+    }
+    return out;
+}
+
+"#,
+    );
+    out.push_str(&shader.wgsl);
+    out.push_str(
+        r#"
+
+@fragment
+fn nsh_fs_custom(input: VertexOut, @builtin(front_facing) front_facing: bool) -> @location(0) vec4f {
+    return shade_main(input, front_facing).out;
+}
+"#,
+    );
+    out
+}
+
+fn compose_custom_wgsl(shader: &ShaderMaterial) -> String {
+    if shader.surface {
+        return compose_surface_wgsl(shader);
+    }
     let mut out = String::with_capacity(shader.wgsl.len() + 3072);
     out.push_str(
         r#"struct nsh_Frame {
@@ -3921,44 +4047,7 @@ struct nsh_Draw {
 @group(1) @binding(2) var nsh_albedo_sampler: sampler;
 "#,
     );
-    if shader.uniform_layout.is_empty() {
-        out.push_str(
-            r#"struct nsh_Params {
-    clock: vec4f,
-    u: array<vec4f, 16>,
-}
-"#,
-        );
-    } else {
-        out.push_str("struct nsh_CustomUniforms {\n");
-        for (slot, (name, kind)) in shader.uniform_layout.iter().enumerate() {
-            match kind {
-                ShaderUniformKind::Float => {
-                    let _ = writeln!(
-                        out,
-                        "    {name}: f32,\n    nsh_pad_{slot}_0: f32,\n    nsh_pad_{slot}_1: f32,\n    nsh_pad_{slot}_2: f32,"
-                    );
-                }
-                ShaderUniformKind::Vec2 => {
-                    let _ = writeln!(out, "    {name}: vec2f,\n    nsh_pad_{slot}_0: f32,\n    nsh_pad_{slot}_1: f32,");
-                }
-                ShaderUniformKind::Vec3 => {
-                    let _ = writeln!(out, "    {name}: vec3f,\n    nsh_pad_{slot}_0: f32,");
-                }
-                ShaderUniformKind::Vec4 => {
-                    let _ = writeln!(out, "    {name}: vec4f,");
-                }
-            }
-        }
-        out.push_str(
-            r#"}
-struct nsh_Params {
-    clock: vec4f,
-    u: nsh_CustomUniforms,
-}
-"#,
-        );
-    }
+    push_params_struct(&mut out, shader);
     out.push_str(
         r#"@group(2) @binding(0) var<uniform> params: nsh_Params;
 
@@ -5364,7 +5453,7 @@ impl Cache {
     fn get_draw_maps(&self, material: &Material) -> Option<DrawMaps> {
         let slots: [Option<&Arc<Texture>>; 5] = [
             material.texture.as_ref(),
-            material.emissive_map.as_ref(),
+            material.matcap.as_ref().or(material.emissive_map.as_ref()),
             material.normal_map.as_ref(),
             material.roughness_map.as_ref(),
             material.ao_map.as_ref(),
@@ -5412,7 +5501,7 @@ impl Cache {
     fn draw_maps(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, material: &Material) -> DrawMaps {
         let slots: [Option<&Arc<Texture>>; 5] = [
             material.texture.as_ref(),
-            material.emissive_map.as_ref(),
+            material.matcap.as_ref().or(material.emissive_map.as_ref()),
             material.normal_map.as_ref(),
             material.roughness_map.as_ref(),
             material.ao_map.as_ref(),
@@ -6354,6 +6443,7 @@ fn same_surface_maps(a: &Material, b: &Material) -> bool {
 
 fn same_material(a: &Material, b: &Material) -> bool {
     same_opt_tex(&a.texture, &b.texture)
+        && same_opt_tex(&a.matcap, &b.matcap)
         && same_opt_tex(&a.emissive_map, &b.emissive_map)
         && same_opt_tex(&a.normal_map, &b.normal_map)
         && same_opt_tex(&a.roughness_map, &b.roughness_map)
@@ -6788,14 +6878,15 @@ fn push_draw(bytes: &mut Vec<u8>, material: &Material, matrix: &Mat4, mirrored: 
         material.iridescence_thickness,
         material.normal_scale,
     ));
+    let glow_slot = material.matcap.as_ref().or(material.emissive_map.as_ref());
     let albedo_repeat = material.texture.as_ref().map_or(Vec2::ONE, |t| t.repeat);
-    let emissive_repeat = material.emissive_map.as_ref().map_or(Vec2::ONE, |t| t.repeat);
+    let emissive_repeat = glow_slot.map_or(Vec2::ONE, |t| t.repeat);
     let normal_repeat = material.normal_map.as_ref().map_or(Vec2::ONE, |t| t.repeat);
     let rough_repeat = material.roughness_map.as_ref().map_or(Vec2::ONE, |t| t.repeat);
     draw.f32s(&[albedo_repeat.x, albedo_repeat.y, emissive_repeat.x, emissive_repeat.y]);
     draw.f32s(&[normal_repeat.x, normal_repeat.y, rough_repeat.x, rough_repeat.y]);
     draw.f32s(&uv_xform(material.texture.as_ref()));
-    draw.f32s(&uv_xform(material.emissive_map.as_ref()));
+    draw.f32s(&uv_xform(glow_slot));
     draw.f32s(&uv_xform(material.normal_map.as_ref()));
     draw.f32s(&uv_xform(material.roughness_map.as_ref()));
     draw.f32s(&uv_xform(material.ao_map.as_ref()));
@@ -6812,13 +6903,14 @@ fn push_draw(bytes: &mut Vec<u8>, material: &Material, matrix: &Mat4, mirrored: 
         | (u32::from(material.clip_plane.is_some()) << 10)
         | (u32::from(material.point_disc) << 11)
         | ((material.toon_steps & 31) << 12)
-        | (uv_set(material.emissive_map.as_ref()) << 17)
+        | (uv_set(glow_slot) << 17)
         | (uv_set(material.normal_map.as_ref()) << 18)
         | (uv_set(material.roughness_map.as_ref()) << 19)
         | (uv_set(material.ao_map.as_ref()) << 20)
         | (u32::from(material.surface_maps.is_some()) << 21)
         | (u32::from(material.smooth_clearcoat) << 22)
-        | (u32::from(material.uv_anisotropy) << 23);
+        | (u32::from(material.uv_anisotropy) << 23)
+        | (u32::from(material.matcap.is_some()) << 24);
     draw.u32s(&[mode, u32::from(material.wireframe), u32::from(material.double_sided), bits]);
     draw.vec4(material.clip_plane.map_or(Vec4::ZERO, |plane| plane / plane.truncate().length()));
     draw.f32s(&[
@@ -7046,10 +7138,17 @@ fn tone_uniform_with_opts(
     let mut out = [0u8; TONE_BYTES];
     let mut tone = SliceBytes::new(&mut out);
     tone.vec4(scene.background.unwrap_or(Vec4::ZERO));
-    let mode = match scene.tone_mapping {
-        ToneMapping::Aces => 0,
-        ToneMapping::Neutral => 1,
-        ToneMapping::Linear => 2,
+    let mode = match scene.output {
+        Output::Color => match scene.tone_mapping {
+            ToneMapping::Aces => 0,
+            ToneMapping::Neutral => 1,
+            ToneMapping::Linear => 2,
+            ToneMapping::AgX => 3,
+        },
+        Output::Depth { .. } => 4,
+        Output::Normal => 5,
+        Output::ObjectId => 6,
+        Output::Matte { .. } => 7,
     };
     let sky = allow_sky && scene.background_environment && scene.env_map.is_some();
     let backdrop = if sky { 2 } else { u32::from(scene.background.is_some()) };

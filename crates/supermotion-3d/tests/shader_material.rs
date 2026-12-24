@@ -465,3 +465,180 @@ fn shade_custom(input: CustomInput) -> vec4f {
     assert!(hashes.iter().all(|h| *h == one), "GPU shader material 1T == 4T");
     Ok(())
 }
+
+fn lit_floor_under_a_box(material: Material) -> Result<Scene> {
+    let mut scene = base_scene();
+    scene.shadows = true;
+    scene.camera.position = Vec3::new(0.0, 4.0, 4.0);
+    let mut sun = Light::default();
+    sun.kind = LightKind::Directional;
+    sun.position = Vec3::new(0.0, 6.0, 0.0);
+    sun.intensity = 2.0;
+    sun.cast_shadow = true;
+    let mut fill = Light::default();
+    fill.kind = LightKind::Ambient;
+    fill.intensity = 0.2;
+    scene.lights = vec![sun, fill];
+    scene.objects = vec![
+        Object::Mesh {
+            mesh: Arc::new(primitive("plane", &[6.0, 6.0])?),
+            matrix: Mat4::from_rotation_x(-std::f32::consts::FRAC_PI_2),
+            material,
+        },
+        Object::Mesh {
+            mesh: Arc::new(primitive("box", &[1.0, 0.2, 1.0])?),
+            matrix: Mat4::from_translation(Vec3::new(0.0, 1.0, 0.0)),
+            material: Material::default(),
+        },
+    ];
+    Ok(scene)
+}
+
+fn surface_of(body: &str) -> Material {
+    mat_with(ShaderMaterial::surface(format!(
+        "fn surface(input: CustomInput, s: Surface) -> Surface {{ var out = s; {body} return out; }}"
+    )))
+}
+
+#[test]
+fn a_surface_hook_changes_the_albedo_and_stays_lit_and_shadowed() -> Result<()> {
+    let Some((device, queue)) = device() else {
+        return Ok(());
+    };
+    let renderer = GpuRenderer::new(&device, &queue)?;
+    let scene = lit_floor_under_a_box(surface_of("out.albedo = vec3f(1.0, 0.0, 0.0);"))?;
+    let image = renderer.encode_and_submit(&scene, 96, 96)?.read(&device, &queue)?;
+    let shadowed = pixel(&image, 48, 52);
+    let lit = pixel(&image, 16, 52);
+    assert!(lit[0] > 80 && lit[1] < 40, "the lit floor is red: {lit:?}");
+    assert!(shadowed[0] + 40 < lit[0], "the box still shadows the floor: {shadowed:?} against {lit:?}");
+    Ok(())
+}
+
+#[test]
+fn an_identity_surface_hook_draws_the_plain_material() -> Result<()> {
+    let Some((device, queue)) = device() else {
+        return Ok(());
+    };
+    let renderer = GpuRenderer::new(&device, &queue)?;
+    let mut plain = Material::default();
+    plain.color = Vec4::new(0.7, 0.4, 0.2, 1.0);
+    plain.roughness = 0.35;
+    plain.metalness = 0.3;
+    let mut hooked = plain.clone();
+    hooked.shader = surface_of("").shader;
+    let draw = |material: Material| -> Result<Image> {
+        let mut scene = lit_floor_under_a_box(material)?;
+        scene.environment = Environment::Studio;
+        renderer.encode_and_submit(&scene, 96, 96)?.read(&device, &queue)
+    };
+    let (a, b) = (draw(plain)?, draw(hooked)?);
+    let most = a.rgba.iter().zip(&b.rgba).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
+    assert!(most <= 1, "an identity hook changes a channel by {most}");
+    Ok(())
+}
+
+#[test]
+fn a_surface_hook_alpha_cuts_holes_and_its_uniforms_and_time_arrive() -> Result<()> {
+    let Some((device, queue)) = device() else {
+        return Ok(());
+    };
+    let renderer = GpuRenderer::new(&device, &queue)?;
+    let mut shader = ShaderMaterial::surface(
+        "fn surface(input: CustomInput, s: Surface) -> Surface {
+            var out = s;
+            out.emissive = params.u.tint.xyz * input.time;
+            out.albedo = vec3f(0.0);
+            if input.uv.x < 0.5 { out.alpha = 0.0; }
+            return out;
+        }",
+    );
+    shader.time = 1.0;
+    shader.uniform_layout = vec![("tint".to_owned(), ShaderUniformKind::Vec4)];
+    shader.uniforms[0] = Vec4::new(0.0, 1.0, 0.0, 1.0);
+    let mut scene = base_scene();
+    scene.objects.push(Object::Mesh {
+        mesh: Arc::new(primitive("plane", &[2.0, 2.0])?),
+        matrix: Mat4::IDENTITY,
+        material: mat_with(shader),
+    });
+    let image = renderer.encode_and_submit(&scene, 64, 64)?.read(&device, &queue)?;
+    assert_eq!(pixel(&image, 22, 32), [0, 0, 0, 255], "the left half is cut away");
+    assert!(pixel(&image, 42, 32)[1] > 200, "the right half glows green: {:?}", pixel(&image, 42, 32));
+    Ok(())
+}
+
+#[test]
+fn a_surface_hook_fails_cleanly_on_the_cpu_and_beside_things_it_cannot_follow() -> Result<()> {
+    let mut scene = base_scene();
+    scene.objects.push(Object::Mesh {
+        mesh: Arc::new(primitive("plane", &[2.0, 2.0])?),
+        matrix: Mat4::IDENTITY,
+        material: surface_of(""),
+    });
+    let error = render(&scene, 32, 32, 1).expect_err("the CPU cannot run WGSL").to_string();
+    assert!(error.contains("surfaceMaterial requires the GPU renderer (--renderer gpu)"), "{error}");
+    for (change, name) in [
+        ((|m: &mut Material| m.unlit = true) as fn(&mut Material), "unlit"),
+        (|m| m.wireframe = true, "wireframe"),
+        (|m| m.transmission = 0.5, "transmission"),
+        (|m| m.shadow_catcher = Some(0.5), "shadowCatcher"),
+    ] {
+        let mut material = surface_of("");
+        change(&mut material);
+        let error = material.check().expect_err(name).to_string();
+        assert!(error.contains(&format!("surfaceMaterial cannot be combined with {name}")), "{error}");
+    }
+    let error = mat_with(ShaderMaterial::surface("fn other() {}")).check().expect_err("no surface").to_string();
+    assert!(error.contains("fn surface(input: CustomInput, s: Surface) -> Surface"), "{error}");
+    Ok(())
+}
+
+#[test]
+fn a_surface_hook_follows_instances_and_reflections() -> Result<()> {
+    let Some((device, queue)) = device() else {
+        return Ok(());
+    };
+    let renderer = GpuRenderer::new(&device, &queue)?;
+    let draw = |material: Material| -> Result<Image> {
+        let mut scene = base_scene();
+        scene.environment = Environment::Studio;
+        scene.camera.position = Vec3::new(0.0, 2.0, 4.0);
+        scene.objects = vec![
+            Object::InstancedMesh {
+                mesh: Arc::new(primitive("sphere", &[0.4])?),
+                matrix: Mat4::IDENTITY,
+                material,
+                instances: [-0.8, 0.8]
+                    .map(|x| Instance { matrix: Mat4::from_translation(Vec3::new(x, 0.3, 0.0)), color: Vec4::ONE })
+                    .into(),
+            },
+            Object::Reflector {
+                width: 5.0,
+                depth: 5.0,
+                matrix: Mat4::from_translation(Vec3::new(0.0, -0.3, 0.0)),
+                color: Vec3::ONE,
+                reflectivity: 0.8,
+                fresnel: 0.0,
+                roughness: 0.0,
+            },
+        ];
+        renderer.encode_and_submit(&scene, 96, 96)?.read(&device, &queue)
+    };
+    let plain = draw(Material::default())?;
+    let hooked = draw(surface_of(""))?;
+    let red = draw(surface_of("out.albedo = vec3f(1.0, 0.0, 0.0);"))?;
+    let most = plain.rgba.iter().zip(&hooked.rgba).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
+    assert!(most <= 1, "an identity hook changes a channel by {most}");
+    let reddened = red
+        .rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(plain.rgba.as_chunks::<4>().0)
+        .skip(96 * 60)
+        .filter(|(a, b)| a != b)
+        .count();
+    assert!(reddened > 100, "the reflections are hooked too: {reddened} pixels");
+    Ok(())
+}

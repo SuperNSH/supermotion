@@ -15,9 +15,9 @@ use crate::lut::Lut3D;
 use crate::model::{ClipLayer, ModelAsset, Posing, Selector, unknown_name};
 use crate::scene::{
     AlphaMode, Blending, Bloom, Camera, Dof, Environment, Fog, Instance, Light, LightKind, MAX_IOR,
-    MAX_SHADER_UNIFORMS, MIN_IOR, Material, Mesh, MotionBlur, Object, PostFx, Scene, ShaderMaterial, ShaderUniformKind,
-    Ssao, Texture, TextureFilter, TextureWrap, ToneMapping, check_clip_plane, check_contact_shadows, check_points,
-    check_reflector, check_sprite, check_transform, rect_area_basis, srgb_color,
+    MAX_SHADER_UNIFORMS, MIN_IOR, Material, Mesh, MotionBlur, Object, Output, PostFx, Scene, ShaderMaterial,
+    ShaderUniformKind, Ssao, Texture, TextureFilter, TextureWrap, ToneMapping, check_clip_plane, check_contact_shadows,
+    check_points, check_reflector, check_sprite, check_transform, rect_area_basis, srgb_color,
 };
 use crate::sdf::{
     self, DEFAULT_SDF_RESOLUTION, MAX_SDF_RESOLUTION, MIN_SDF_RESOLUTION, SdfColor, SdfColorZone, SdfNode, SdfOptions,
@@ -135,6 +135,7 @@ pub fn parse_scene(json: &str, assets: &mut dyn Assets) -> Result<Scene> {
         dof: dof(root.get("dof")).map_err(scene_error)?,
         post: post(root.get("post"), assets).map_err(scene_error)?,
         motion_blur: motion_blur(root.get("motionBlur")).map_err(scene_error)?,
+        output: output(root.get("output")).map_err(scene_error)?,
         ..Scene::default()
     };
     if let Some(lights) = root.get("lights").and_then(Value::as_array) {
@@ -147,6 +148,8 @@ pub fn parse_scene(json: &str, assets: &mut dyn Assets) -> Result<Scene> {
         scene.objects.reserve(objects.len());
         for (index, value) in objects.iter().enumerate() {
             drawables(value, index, assets, &mut scene.objects)?;
+            let id = object_id(value).map_err(scene_error)?;
+            scene.object_ids.resize(scene.objects.len(), id);
             model_lights(value, assets, &mut scene.lights)
                 .map_err(|error| Error::new(format!("Mesh: {}", error.message())))?;
         }
@@ -1168,6 +1171,7 @@ fn material_over(base: Material, value: Option<&Value>, assets: &mut dyn Assets)
         },
     };
     replace_map(&mut material.texture, texture_field(fields.get("map"), "material map", false, assets)?);
+    replace_map(&mut material.matcap, texture_field(fields.get("matcap"), "material matcap", false, assets)?);
     let emissive_map = texture_field(fields.get("emissiveMap"), "material emissiveMap", false, assets)?;
     if emissive_map.is_some() && !has_explicit_emissive && material.emissive == Vec3::ZERO {
         material.emissive = Vec3::ONE;
@@ -1232,6 +1236,7 @@ fn shader_field(value: Option<&Value>) -> Result<Option<ShaderMaterial>> {
         None => 0.0,
     };
     shader.transparent = flag(fields.get("transparent"), "material shader transparent", false)?;
+    shader.surface = flag(fields.get("surface"), "material shader surface", false)?;
     match fields.get("uniforms").filter(|v| !v.is_null()) {
         None => {}
         Some(Value::Array(items)) => {
@@ -1674,12 +1679,54 @@ fn environment(value: Option<&Value>, assets: &mut dyn Assets) -> Result<(Enviro
     }
 }
 
+fn object_id(value: &Value) -> Result<u8> {
+    match object(value, "object")?.get("objectId").filter(|value| !value.is_null()) {
+        None => Ok(0),
+        value => Ok(u32_range(value, "objectId", 1, 255)? as u8),
+    }
+}
+
+fn output(value: Option<&Value>) -> Result<Output> {
+    let unknown = || Error::new("output must be color, normal, objectId, depth or matte");
+    let output = match value {
+        None | Some(Value::Null) => Output::Color,
+        Some(Value::String(name)) => match name.as_str() {
+            "color" => Output::Color,
+            "normal" => Output::Normal,
+            "objectId" => Output::ObjectId,
+            _ => return Err(unknown()),
+        },
+        Some(Value::Object(fields)) => match fields.get("kind").and_then(Value::as_str) {
+            Some("depth") => Output::Depth {
+                near: number(fields.get("near"), "output near")?,
+                far: number(fields.get("far"), "output far")?,
+            },
+            Some("matte") => {
+                let ids = fields
+                    .get("ids")
+                    .and_then(Value::as_array)
+                    .ok_or_else(|| Error::new("output matte needs ids from 1 to 255"))?;
+                let ids = ids
+                    .iter()
+                    .map(|id| u32_range(Some(id), "output matte id", 1, 255).map(|id| id as u8))
+                    .collect::<Result<_>>()?;
+                Output::Matte { ids }
+            }
+            _ => return Err(unknown()),
+        },
+        Some(_) => return Err(unknown()),
+    };
+    output.check()?;
+    Ok(output)
+}
+
 fn tone_mapping(value: Option<&Value>) -> Result<ToneMapping> {
     match value.and_then(Value::as_str).unwrap_or("aces") {
         "aces" => Ok(ToneMapping::Aces),
         "neutral" => Ok(ToneMapping::Neutral),
+        "agx" => Ok(ToneMapping::AgX),
         "linear" => Ok(ToneMapping::Linear),
-        other => Err(Error::new(format!("toneMapping must be aces, neutral or linear, not \"{other}\""))),
+        other => Err(Error::new(format!("toneMapping must be aces, neutral, agx or linear, not \"{other}\""))),
     }
 }
 
@@ -2635,6 +2682,44 @@ mod tests {
         format!(
             r#"{{"camera":{{"position":[0,0,4],"target":[0,0,0],"up":[0,1,0],"fov":40,"near":0.1,"far":100}},"environment":{environment},"background":{background},"toneMapping":"linear","antialias":1,"objects":[{{"kind":"mesh","component":"Mesh","geometry":"sphere","matrix":{IDENTITY_M},"material":{{"metalness":1,"roughness":0.1}}}}]}}"#
         )
+    }
+
+    #[test]
+    fn tone_mapping_reads_agx_and_names_the_choices_for_another_word() -> Result<()> {
+        assert_eq!(tone_mapping(Some(&serde_json::json!("agx")))?, ToneMapping::AgX);
+        let message = tone_mapping(Some(&serde_json::json!("filmic"))).err().map(|error| error.message().to_owned());
+        assert_eq!(message.as_deref(), Some("toneMapping must be aces, neutral, agx or linear, not \"filmic\""));
+        Ok(())
+    }
+
+    #[test]
+    fn output_and_object_ids_are_read_and_checked() -> Result<()> {
+        let mesh = |id: &str| {
+            format!(r#"{{"kind":"mesh","component":"Mesh","geometry":"box","args":[1,1,1],"matrix":{IDENTITY_M}{id}}}"#)
+        };
+        let parse = |output: &str, objects: &str| {
+            parse_scene(&format!(r#"{{{SCENE_HEAD}{output},"objects":[{objects}]}}"#), &mut StubAssets)
+        };
+        let scene =
+            parse(r#","output":{"kind":"matte","ids":[7]}"#, &format!("{},{}", mesh(""), mesh(r#","objectId":7"#)))?;
+        assert_eq!(scene.output, Output::Matte { ids: vec![7] });
+        assert_eq!(scene.object_ids, [0, 7]);
+        assert_eq!(parse(r#","output":"objectId""#, "")?.output, Output::ObjectId);
+        assert_eq!(
+            parse(r#","output":{"kind":"depth","near":1,"far":3}"#, "")?.output,
+            Output::Depth { near: 1.0, far: 3.0 }
+        );
+        for (output, object, wanted) in [
+            (r#","output":"normals""#, "", "output must be color, normal, objectId, depth or matte"),
+            (r#","output":{"kind":"depth","near":3,"far":1}"#, "", "needs 0 <= near < far"),
+            (r#","output":{"kind":"matte","ids":[]}"#, "", "needs ids from 1 to 255"),
+            ("", r#","objectId":300"#, "objectId must be a whole number from 1 to 255"),
+        ] {
+            let objects = if object.is_empty() { String::new() } else { mesh(object) };
+            let message = parse(output, &objects).err().map(|error| error.message().to_owned()).unwrap_or_default();
+            assert!(message.contains(wanted), "{message}");
+        }
+        Ok(())
     }
 
     #[test]

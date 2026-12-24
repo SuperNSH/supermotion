@@ -1872,6 +1872,30 @@ fn sample_surface(slot: u32, uv0: vec2f, uv1: vec2f) -> vec4f {
     return mix(top, bottom, blend.y);
 }
 
+fn matcap_uv(world: vec3f, normal: vec3f) -> vec2f {
+    let columns = frame.view_projection;
+    var view = normalize_or(frame.eye.xyz - world, vec3f(0.0, 0.0, 1.0));
+    if all(vec3f(columns[0].w, columns[1].w, columns[2].w) == vec3f(0.0)) {
+        view = normalize_or(-vec3f(columns[0].z, columns[1].z, columns[2].z), vec3f(0.0, 0.0, 1.0));
+    }
+    let row = vec3f(columns[0].y, columns[1].y, columns[2].y);
+    let right = normalize_or(cross(normalize_or(row, vec3f(0.0, 1.0, 0.0)), view), vec3f(1.0, 0.0, 0.0));
+    return vec2f(0.5) + vec2f(dot(right, normal), -dot(cross(view, right), normal)) * 0.495;
+}
+
+struct Surface {
+    albedo: vec3f,
+    alpha: f32,
+    roughness: f32,
+    metalness: f32,
+    emissive: vec3f,
+    normal: vec3f,
+}
+
+const SURFACE_HOOKED: bool = false;
+
+fn surface_hook(input: VertexOut, normal: vec3f, front: bool, s: Surface) -> Surface { return s; }
+
 struct ShadedMain {
     out: vec4f,
     world: vec3f,
@@ -1948,6 +1972,22 @@ fn shade_main(input: VertexOut, front_facing: bool) -> ShadedMain {
             discard;
         }
         return ShadedMain(vec4f(0.0, 0.0, 0.0, darkness), input.world, normal, albedo, vec3f(0.0), alpha, 0.0, false, 0.0, 0.0);
+    }
+    if (draw.flags.w & 0x1000000u) != 0u {
+        var facing = normal;
+        if !wireframe && (draw.flags.w & 64u) != 0u {
+            let uv = transform_uv(normal_uv, draw.uv_repeat_1.xy, draw.uv_xform_normal);
+            let n_sample = textureSampleLevel(normal_map, normal_sampler, uv, 0.0).xyz;
+            let second = (draw.flags.w & 0x40000u) != 0u;
+            let tangents = uv_tangents(dp1, dp2, select(duv1, second_duv1, second), select(duv2, second_duv2, second), normal);
+            facing = perturb_normal(tangents, normal, n_sample, draw.iridescence.w);
+        }
+        let ball = transform_uv(matcap_uv(input.world, facing), draw.uv_repeat_0.zw, draw.uv_xform_emissive);
+        var painted = albedo * textureSampleLevel(emissive_map, emissive_sampler, ball, 0.0).xyz;
+        if frame.fog.w > 0.0 {
+            painted = mix(painted, frame.fog.xyz, fog_amount(input.world));
+        }
+        return ShadedMain(vec4f(painted * alpha, alpha), input.world, facing, albedo, vec3f(0.0), alpha, 0.0, false, 0.0, 0.0);
     }
     if (draw.flags.w & 16u) != 0u {
         return ShadedMain(vec4f(albedo * alpha, alpha), input.world, normal, albedo, vec3f(0.0), alpha, 0.0, false, 0.0, 0.0);
@@ -2059,6 +2099,26 @@ fn shade_main(input: VertexOut, front_facing: bool) -> ShadedMain {
             if surface_map_bits(SPECULAR_COLOR_MAP) != 0u {
                 specular = vec4f(specular.xyz * sample_surface(SPECULAR_COLOR_MAP, safe_uv, safe_uv1).xyz, specular.w);
             }
+        }
+        if SURFACE_HOOKED {
+            let given = Surface(albedo, alpha, roughness, metalness, emissive, normal);
+            let s = surface_hook(input, smooth_normal, !back, given);
+            albedo = s.albedo;
+            alpha = s.alpha;
+            roughness = s.roughness;
+            metalness = s.metalness;
+            emissive = s.emissive;
+            if alpha <= 0.0 || (draw.flags.x == 2u && alpha < draw.surface.z) {
+                discard;
+            }
+            if draw.flags.x != 0u {
+                alpha = 1.0;
+            }
+            let hooked_normal = normalize_or(s.normal, normal);
+            if all(coat_normal == normal) {
+                coat_normal = hooked_normal;
+            }
+            normal = hooked_normal;
         }
         var layers = dielectric_layers(specular.xyz, specular.w, coat_normal);
         if anisotropy > 0.0 && (tangent_uvs != 0u || (draw.flags.w & 0x800000u) != 0u) {

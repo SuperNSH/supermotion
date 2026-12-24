@@ -4,13 +4,14 @@ use std::sync::{Arc, OnceLock};
 use glam::{Mat3, Mat4, Vec2, Vec3, Vec4};
 
 use crate::contact::{Contact, ContactMap};
+use crate::data::{self, data_scene};
 use crate::env_map::EnvMap;
 use crate::error::{Error, Result};
 use crate::parallel;
 use crate::raster::{self, Drawing, Overlay, Pass, ReflectorTarget, Screen, TILE, Tile, TileSamples, View, WVertex};
 use crate::refraction::{Mip, Refraction};
 use crate::scene::{
-    AlphaMode, Blending, Bloom, Camera, Dof, Fog, Light, Material, Mesh, Object, PostFx, Scene, Ssao, Texture,
+    AlphaMode, Blending, Bloom, Camera, Dof, Fog, Light, Material, Mesh, Object, Output, PostFx, Scene, Ssao, Texture,
     ToneMapping, check_clip_plane, check_contact_shadows, check_lights, check_points, check_reflector, check_sprite,
     check_transform, linear_to_srgb,
 };
@@ -38,7 +39,12 @@ fn check_image_size(width: u32, height: u32) -> Result<()> {
 }
 
 pub fn render(scene: &Scene, width: u32, height: u32, threads: usize) -> Result<Image> {
+    let data = data_scene(scene, height, false)?;
+    let scene = data.as_ref().unwrap_or(scene);
     let (radiance, look, active_post) = render_radiance(scene, width, height, threads)?;
+    if scene.output != Output::Color {
+        return Ok(data::encode(&radiance, (width, height), &scene.output));
+    }
     let image = finish(&radiance, (width, height), look, scene.bloom, threads);
     Ok(match active_post {
         Some(post) => apply_post(&image, &post, threads),
@@ -53,11 +59,16 @@ pub fn render_scenes(scenes: &[&Scene], width: u32, height: u32, threads: usize)
     if rest.is_empty() {
         return render(first, width, height, threads);
     }
+    let center = scenes[scenes.len() / 2];
+    if center.output.is_middle_frame_only() {
+        return render(center, width, height, threads);
+    }
     check_image_size(width, height)?;
     let weight = 1.0 / scenes.len() as f32;
     let mut accum = vec![[0.0f32; 4]; width as usize * height as usize];
     for &scene in scenes {
-        let (radiance, look, _) = render_radiance(scene, width, height, threads)?;
+        let data = data_scene(scene, height, false)?;
+        let (radiance, look, _) = render_radiance(data.as_ref().unwrap_or(scene), width, height, threads)?;
         if look.sky.is_some() {
             let folded = snapshot(&radiance, &look, (width, height));
             for (dst, src) in accum.iter_mut().zip(&folded) {
@@ -75,7 +86,9 @@ pub fn render_scenes(scenes: &[&Scene], width: u32, height: u32, threads: usize)
             }
         }
     }
-    let center = scenes[scenes.len() / 2];
+    if center.output != Output::Color {
+        return Ok(data::encode(&accum, (width, height), &center.output));
+    }
     let final_look =
         Look { tone: center.tone_mapping, exposure: center.exposure, background: center.background, sky: None };
     let active_post = center.post.as_ref().filter(|post| post.is_active());
@@ -111,9 +124,10 @@ fn render_radiance(
     let mut reflector_specs = Vec::new();
     for object in &scene.objects {
         check_material(object)?;
-        if matches!(object, Object::Mesh { material, .. } | Object::InstancedMesh { material, .. } if material.shader.is_some())
+        if let Object::Mesh { material, .. } | Object::InstancedMesh { material, .. } = object
+            && let Some(shader) = &material.shader
         {
-            return Err(Error::new("Material: custom WGSL shader material requires the GPU renderer (--renderer gpu)"));
+            return Err(shader.cpu_error());
         }
         if let Object::Reflector { width, depth, matrix, color, reflectivity, fresnel, roughness } = *object {
             if reflectivity > 0.0 {
@@ -1495,7 +1509,44 @@ fn tone_map(tone: ToneMapping, color: Vec3) -> Vec3 {
         ToneMapping::Aces => aces(color),
         ToneMapping::Linear => color.clamp(Vec3::ZERO, Vec3::ONE),
         ToneMapping::Neutral => neutral(color.max(Vec3::ZERO)),
+        ToneMapping::AgX => agx(color.max(Vec3::ZERO)),
     }
+}
+
+// AgX tone mapping adapted from three.js r188, Copyright © 2010-2026 three.js authors, MIT License (see NOTICE.md).
+fn agx(color: Vec3) -> Vec3 {
+    const MIN_EV: f32 = -12.47393;
+    const MAX_EV: f32 = 4.026069;
+    let to_rec2020 = Mat3::from_cols(
+        Vec3::new(0.6274, 0.0691, 0.0164),
+        Vec3::new(0.3293, 0.9195, 0.0880),
+        Vec3::new(0.0433, 0.0113, 0.8956),
+    );
+    let from_rec2020 = Mat3::from_cols(
+        Vec3::new(1.6605, -0.1246, -0.0182),
+        Vec3::new(-0.5876, 1.1329, -0.1006),
+        Vec3::new(-0.0728, -0.0083, 1.1187),
+    );
+    let inset = Mat3::from_cols(
+        Vec3::new(0.856_627_15, 0.137_318_97, 0.111_898_21),
+        Vec3::new(0.095_121_24, 0.761_242, 0.076_799_42),
+        Vec3::new(0.048_251_607, 0.101_439_04, 0.811_302_36),
+    );
+    let outset = Mat3::from_cols(
+        Vec3::new(1.127_100_6, -0.141_329_76, -0.141_329_76),
+        Vec3::new(-0.110_606_64, 1.157_823_7, -0.110_606_64),
+        Vec3::new(-0.016_493_94, -0.016_493_94, 1.251_936_4),
+    );
+    let linear = inset * (to_rec2020 * color);
+    let ev = Vec3::new(linear.x.max(1e-10).log2(), linear.y.max(1e-10).log2(), linear.z.max(1e-10).log2());
+    let x = ((ev - MIN_EV) / (MAX_EV - MIN_EV)).clamp(Vec3::ZERO, Vec3::ONE);
+    let x2 = x * x;
+    let x4 = x2 * x2;
+    let curved =
+        15.5 * x4 * x2 - 40.14 * x4 * x + 31.96 * x4 - 6.868 * x2 * x + 0.4298 * x2 + 0.1191 * x - Vec3::splat(0.00232);
+    let graded = (outset * curved).max(Vec3::ZERO);
+    let decoded = Vec3::new(graded.x.powf(2.2), graded.y.powf(2.2), graded.z.powf(2.2));
+    (from_rec2020 * decoded).clamp(Vec3::ZERO, Vec3::ONE)
 }
 
 // why: Khronos PBR Neutral keeps hue and saturation below 0.76 so brand colours survive; constants are its spec's.

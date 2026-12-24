@@ -2,8 +2,9 @@ use std::sync::Arc;
 
 use glam::{Mat4, Vec3, Vec4};
 use supermotion_3d::{
-    Assets, Bloom, Dof, Environment, Fog, Image, Light, LightKind, Material, ModelPart, Object, PostFx, Result, Scene,
-    Ssao, Texture, ToneMapping, linear_to_srgb, parse_scene, primitive, render, srgb_color, srgb_to_linear,
+    Assets, Bloom, Dof, Environment, Fog, Image, Light, LightKind, Material, ModelPart, Object, Output, PostFx, Result,
+    Scene, Ssao, Texture, ToneMapping, linear_to_srgb, parse_scene, primitive, render, render_scenes, srgb_color,
+    srgb_to_linear,
 };
 
 #[path = "support/look_scene.rs"]
@@ -52,6 +53,121 @@ fn neutral_tone_mapping_keeps_the_hue_of_a_mid_colour() -> Result<()> {
     let drawn = hue(f32::from(neutral[0]) / 255.0, f32::from(neutral[1]) / 255.0, f32::from(neutral[2]) / 255.0);
     assert!((source - drawn).abs() < 3.0, "hue {source} becomes {drawn}: {neutral:?}");
     assert!(neutral[0] < neutral[1] && neutral[1] < neutral[2], "the channel order holds: {neutral:?}");
+    Ok(())
+}
+
+#[test]
+fn agx_tone_mapping_rolls_a_bright_ramp_off_to_the_recorded_values() -> Result<()> {
+    let mut scene = brand_square([0.9, 0.5, 0.2])?;
+    let recorded = [
+        (0.25, [134, 74, 32, 255]),
+        (1.0, [200, 139, 92, 255]),
+        (4.0, [243, 200, 161, 255]),
+        (16.0, [255, 238, 218, 255]),
+    ];
+    for (exposure, expected) in recorded {
+        scene.exposure = exposure;
+        scene.tone_mapping = ToneMapping::Aces;
+        let aces = pixel(&render(&scene, 64, 64, 1)?, 32, 32);
+        scene.tone_mapping = ToneMapping::AgX;
+        let agx = pixel(&render(&scene, 64, 64, 1)?, 32, 32);
+        assert!(near(agx, expected, 1), "exposure {exposure}: {agx:?}, recorded {expected:?}");
+        assert!(!near(agx, aces, 4), "exposure {exposure}: ACES gives {aces:?}, AgX {agx:?}");
+        assert_eq!(render(&scene, 64, 64, 4)?.rgba, render(&scene, 64, 64, 1)?.rgba);
+    }
+    Ok(())
+}
+
+fn solid(shape: &str, args: &[f32], matrix: Mat4, material: Material) -> Result<Object> {
+    Ok(Object::Mesh { mesh: Arc::new(primitive(shape, args)?), matrix, material })
+}
+
+fn two_boxes(output: Output) -> Result<Scene> {
+    let mut scene = Scene::default();
+    scene.camera.position = Vec3::new(0.0, 0.0, 5.0);
+    scene.camera.target = Vec3::ZERO;
+    scene.antialias = 4;
+    scene.objects = vec![
+        solid("box", &[1.0, 1.0, 1.0], Mat4::from_translation(Vec3::new(0.0, 0.0, 0.5)), Material::default())?,
+        solid("box", &[3.0, 3.0, 1.0], Mat4::from_translation(Vec3::new(0.0, 0.0, -1.0)), Material::default())?,
+    ];
+    scene.object_ids = vec![1, 2];
+    scene.output = output;
+    Ok(scene)
+}
+
+fn both_counts(scene: &Scene) -> Result<Image> {
+    let image = render(scene, 64, 64, 1)?;
+    assert_eq!(image.rgba, render(scene, 64, 64, 4)?.rgba);
+    Ok(image)
+}
+
+#[test]
+fn the_object_id_output_names_the_front_most_surface_without_smoothing() -> Result<()> {
+    let image = both_counts(&two_boxes(Output::ObjectId)?)?;
+    assert_eq!(pixel(&image, 32, 32), [1, 1, 1, 255]);
+    assert_eq!(pixel(&image, 16, 32), [2, 2, 2, 255]);
+    assert_eq!(pixel(&image, 1, 1), [0, 0, 0, 255]);
+    let odd = image.rgba.as_chunks::<4>().0.iter().find(|p| p[0] > 2 || p[3] != 255);
+    assert_eq!(odd, None, "an id is never blended");
+    Ok(())
+}
+
+#[test]
+fn a_matte_is_transparent_where_the_chosen_object_is_hidden() -> Result<()> {
+    let image = both_counts(&two_boxes(Output::Matte { ids: vec![2] })?)?;
+    assert_eq!(pixel(&image, 32, 32)[3], 0, "box 2 is behind box 1 here");
+    assert_eq!(pixel(&image, 16, 32), [255, 255, 255, 255]);
+    assert_eq!(pixel(&image, 1, 1)[3], 0);
+    Ok(())
+}
+
+#[test]
+fn the_depth_output_is_black_near_and_white_far_and_behind() -> Result<()> {
+    let image = both_counts(&two_boxes(Output::Depth { near: 3.0, far: 7.0 })?)?;
+    assert_eq!(pixel(&image, 32, 32), [64, 64, 64, 255], "the front face is 4 from the camera");
+    assert_eq!(pixel(&image, 16, 32), [159, 159, 159, 255], "the back face is 5.5 from the camera");
+    assert_eq!(pixel(&image, 1, 1), [255, 255, 255, 255]);
+    Ok(())
+}
+
+#[test]
+fn the_normal_output_is_the_view_space_normal_as_a_colour() -> Result<()> {
+    let mut scene = two_boxes(Output::Normal)?;
+    scene.lights = vec![sun()];
+    let image = both_counts(&scene)?;
+    assert_eq!(pixel(&image, 32, 32), [128, 128, 255, 255]);
+    assert_eq!(pixel(&image, 1, 1), [0, 0, 0, 0]);
+    Ok(())
+}
+
+#[test]
+fn a_mostly_clear_surface_is_ignored_and_lines_still_count() -> Result<()> {
+    let mut scene = two_boxes(Output::ObjectId)?;
+    let mut glass = Material::default();
+    glass.color.w = 0.4;
+    scene.objects.push(solid("box", &[1.0, 1.0, 0.1], Mat4::from_translation(Vec3::new(0.0, 0.0, 2.0)), glass)?);
+    scene.objects.push(Object::Line {
+        points: vec![Vec3::new(-2.0, 1.2, 1.0), Vec3::new(2.0, 1.2, 1.0)],
+        width: 0.3,
+        color: Vec4::ONE,
+        matrix: Mat4::IDENTITY,
+    });
+    scene.object_ids.extend([3, 4]);
+    let image = render(&scene, 64, 64, 1)?;
+    assert_eq!(pixel(&image, 32, 32), [1, 1, 1, 255]);
+    assert!(image.rgba.as_chunks::<4>().0.iter().any(|p| p[0] == 4), "the line has its own id");
+    assert!(!image.rgba.as_chunks::<4>().0.iter().any(|p| p[0] == 3));
+    Ok(())
+}
+
+#[test]
+fn a_motion_blurred_data_output_is_the_middle_sub_frame() -> Result<()> {
+    let middle = two_boxes(Output::ObjectId)?;
+    let mut early = middle.clone();
+    early.objects.truncate(1);
+    let image = render_scenes(&[&early, &middle, &early], 64, 64, 1)?;
+    assert_eq!(image.rgba, render(&middle, 64, 64, 1)?.rgba);
     Ok(())
 }
 
@@ -1325,5 +1441,76 @@ fn iridescence_rejects_invalid_values_and_parses_json() -> Result<()> {
     check_bad(|m| m.iridescence_ior = f32::INFINITY, "iridescenceIor");
     check_bad(|m| m.iridescence_thickness = -10.0, "iridescenceThickness");
     check_bad(|m| m.iridescence_thickness = f32::NAN, "iridescenceThickness");
+    Ok(())
+}
+
+fn quadrant_ball() -> Result<Arc<Texture>> {
+    let rgba: Vec<u8> = (0..64 * 64)
+        .flat_map(|at| match ((at % 64) < 32, (at / 64) < 32) {
+            (true, true) => [255, 0, 0, 255],
+            (false, true) => [0, 255, 0, 255],
+            (true, false) => [0, 0, 255, 255],
+            (false, false) => [255, 255, 255, 255],
+        })
+        .collect();
+    Ok(Arc::new(Texture::from_srgb_rgba8(64, 64, &rgba)?))
+}
+
+#[test]
+fn a_matcap_looks_the_same_anywhere_in_an_orthographic_frame() -> Result<()> {
+    let rgba: Vec<u8> =
+        (0..64u32 * 64).flat_map(|at| [((at % 64) * 4) as u8, ((at / 64) * 4) as u8, 96, 255]).collect();
+    let mut material = Material::default();
+    material.matcap = Some(Arc::new(Texture::from_srgb_rgba8(64, 64, &rgba)?));
+    let ball = Arc::new(primitive("sphere", &[0.5, 64.0, 32.0])?);
+    let mut scene = Scene::default();
+    scene.tone_mapping = ToneMapping::Linear;
+    scene.camera.position = Vec3::new(0.0, 0.0, 5.0);
+    scene.camera.target = Vec3::ZERO;
+    scene.camera.ortho_height = Some(4.0);
+    let mut at = |x: f32| -> Result<Image> {
+        scene.objects = vec![Object::Mesh {
+            mesh: ball.clone(),
+            matrix: Mat4::from_translation(Vec3::new(x, 0.0, 0.0)),
+            material: material.clone(),
+        }];
+        render(&scene, 64, 64, 1)
+    };
+    let (centred, moved) = (at(0.0)?, at(-1.25)?);
+    for y in 26..38 {
+        for x in 26..38 {
+            let (here, there) = (pixel(&centred, x, y), pixel(&moved, x - 20, y));
+            assert!(
+                here.iter().zip(there).all(|(a, b)| a.abs_diff(b) <= 2),
+                "at {x},{y} the centred ball is {here:?} and the moved one {there:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_matcap_takes_its_colour_from_the_view_normal_and_ignores_lights() -> Result<()> {
+    let mut material = Material::default();
+    material.matcap = Some(quadrant_ball()?);
+    let mut scene = Scene::default();
+    scene.tone_mapping = ToneMapping::Linear;
+    scene.lights = Vec::new();
+    scene.environment = Environment::None;
+    scene.camera.position = Vec3::new(0.0, 0.0, 4.0);
+    scene.camera.target = Vec3::ZERO;
+    scene.objects =
+        vec![Object::Mesh { mesh: Arc::new(primitive("sphere", &[1.0])?), matrix: Mat4::IDENTITY, material }];
+    let dark = render(&scene, 64, 64, 1)?;
+    let quadrants = |image: &Image| [(26, 26), (38, 26), (26, 38), (38, 38)].map(|(x, y)| pixel(image, x, y));
+    let expected = [[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255], [255, 255, 255, 255]];
+    assert_eq!(quadrants(&dark), expected);
+    scene.camera.position = Vec3::new(4.0, 0.0, 0.0);
+    assert_eq!(quadrants(&render(&scene, 64, 64, 1)?), expected, "the ball turns with the camera");
+    scene.camera.position = Vec3::new(0.0, 0.0, 4.0);
+    scene.lights = vec![sun()];
+    scene.environment = Environment::Studio;
+    assert_eq!(render(&scene, 64, 64, 1)?.rgba, dark.rgba, "lights change nothing");
+    assert_eq!(render(&scene, 64, 64, 4)?.rgba, dark.rgba);
     Ok(())
 }
