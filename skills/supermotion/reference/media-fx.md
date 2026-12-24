@@ -20,6 +20,15 @@ Limits: `loop`, `reverse`, and function `playbackRate` require a finite `<Sequen
 - **Without ffmpeg:** on macOS, H.264, HEVC and ProRes clips in `.mp4`/`.mov` decode through AVFoundation when ffmpeg and ffprobe are not both installed. Everything else (VP9, AV1, GIF, WebP, APNG, `.webm`, `.mkv`) and other platforms need ffmpeg.
 - **AVIF and HEIC:** converted once to PNG in the media cache, with ffmpeg, or with `sips` on a Mac without ffmpeg. HDR stills are not tone mapped.
 
+### Preparing footage: `supermotion prep`
+
+Run once, then import the result. Renders never run these filters.
+
+- `prep slowmo clip.mp4 --factor 4 [--mode motion|blend] -o slow.mp4`: smooth slow motion, 2 to 8 times; no sound.
+- `prep stabilize|denoise|deflicker clip.mp4 -o out.mp4`: steady a shaky clip, remove grain (`--strength light|medium|strong`), stop flicker.
+- `prep scenes clip.mp4 -o cuts.json`: `cuts[].t` is each new shot's first frame in clip seconds. Start a sequence there with `from={Math.round((cut.t - trimStart) * fps / playbackRate)}`.
+- All take `--from`/`--to`, and need one for more than 10 minutes. Outputs are 8-bit SDR files without alpha.
+
 ## 2. Effects, Frosted Glass, Loupe & Layer Compositing
 
 | Export | Signature | Notes |

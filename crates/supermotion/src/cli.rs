@@ -21,7 +21,9 @@ use crate::{
     capture, compositions_with, doctor,
     exact::{ExactOptions, Server},
     init::{Aspect, Style, Template, listing, scaffold_styled},
-    mcp, render, render_audio, render_frames, render_still, report, review, runner, scale_to, skill,
+    mcp,
+    prep::{self, Filter, SlowMode, Strength},
+    render, render_audio, render_frames, render_still, report, review, runner, scale_to, skill,
     timespec::{self, TimeList, TimePoint, TimeRange},
     voice,
     watch::{Entry, snapshot},
@@ -129,6 +131,11 @@ enum Cmd {
     Voices,
     #[command(about = "Write word-timed captions for an audio file: JSON words, SRT or WebVTT.")]
     Transcribe(TranscribeArgs),
+    #[command(about = "Run a slow filter over a clip once and save the result as a new file.")]
+    Prep {
+        #[command(subcommand)]
+        command: PrepCmd,
+    },
     #[command(about = "List the fonts in a folder, or add a Google Font to it.")]
     Fonts {
         #[command(subcommand)]
@@ -862,6 +869,49 @@ struct TranscribeArgs {
     command: Option<String>,
 }
 
+#[derive(Subcommand)]
+enum PrepCmd {
+    #[command(about = "Slow a clip down, making the frames in between. The result has no sound.")]
+    Slowmo {
+        #[command(flatten)]
+        clip: PrepArgs,
+        #[arg(long, value_parser = clap::value_parser!(u32).range(2..=8), help = "How many times slower: 2 to 8.")]
+        factor: u32,
+        #[arg(
+            long,
+            value_enum,
+            default_value = "motion",
+            help = "motion follows moving things; blend cross-fades neighbouring frames."
+        )]
+        mode: SlowMode,
+    },
+    #[command(about = "Steady a shaky clip.")]
+    Stabilize(PrepArgs),
+    #[command(about = "Remove grain from a clip.")]
+    Denoise {
+        #[command(flatten)]
+        clip: PrepArgs,
+        #[arg(long, value_enum, default_value = "medium")]
+        strength: Strength,
+    },
+    #[command(about = "Even out light that flickers between frames.")]
+    Deflicker(PrepArgs),
+    #[command(about = "Find the cuts in a clip and write their times as JSON.")]
+    Scenes(PrepArgs),
+}
+
+#[derive(Args)]
+struct PrepArgs {
+    #[arg(help = "The video file.")]
+    input: PathBuf,
+    #[arg(short = 'o', long, help = "The file to write: .mp4, .mov or .mkv, or the cuts JSON of scenes.")]
+    output: PathBuf,
+    #[arg(long, value_parser = parse_clip_time, help = "Start here, on the clip's own clock: 2s or 500ms.")]
+    from: Option<f64>,
+    #[arg(long, value_parser = parse_clip_time, help = "Stop here; clips over 10 minutes need --from or --to.")]
+    to: Option<f64>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 enum PreviewTargetArg {
     Macos,
@@ -1351,6 +1401,7 @@ fn command_json(command: &Cmd) -> bool {
         | Cmd::Voice(_)
         | Cmd::Voices
         | Cmd::Transcribe(_)
+        | Cmd::Prep { .. }
         | Cmd::Mcp => false,
     }
 }
@@ -1383,6 +1434,7 @@ fn entry_of(command: &Cmd) -> Option<&Path> {
         | Cmd::Voice(_)
         | Cmd::Voices
         | Cmd::Transcribe(_)
+        | Cmd::Prep { .. }
         | Cmd::Fonts { .. }
         | Cmd::Cache { .. }
         | Cmd::Mcp => None,
@@ -1472,6 +1524,7 @@ fn dispatch(command: Cmd, cancel: &Cancel, extensions: &Extensions) -> Result<Ex
         Cmd::Voice(args) => run_voice(args).map(|()| ExitCode::SUCCESS),
         Cmd::Voices => run_voices().map(|()| ExitCode::SUCCESS),
         Cmd::Transcribe(args) => run_transcribe(args).map(|()| ExitCode::SUCCESS),
+        Cmd::Prep { command } => run_prep(command).map(|()| ExitCode::SUCCESS),
         Cmd::Fonts { command } => run_fonts(command).map(|()| ExitCode::SUCCESS),
         Cmd::Cache { command } => run_cache(command).map(|()| ExitCode::SUCCESS),
         Cmd::Mcp => run_mcp(extensions).map(|()| ExitCode::SUCCESS),
@@ -2586,6 +2639,20 @@ fn run_transcribe(args: TranscribeArgs) -> Result<(), Error> {
     Ok(())
 }
 
+fn run_prep(command: PrepCmd) -> Result<(), Error> {
+    let (args, filter) = match command {
+        PrepCmd::Slowmo { clip, factor, mode } => (clip, Filter::Slowmo { factor, mode }),
+        PrepCmd::Stabilize(clip) => (clip, Filter::Stabilize),
+        PrepCmd::Denoise { clip, strength } => (clip, Filter::Denoise { strength }),
+        PrepCmd::Deflicker(clip) => (clip, Filter::Deflicker),
+        PrepCmd::Scenes(clip) => (clip, Filter::Scenes),
+    };
+    let job = prep::Job { input: args.input, output: args.output, from: args.from, to: args.to, filter };
+    let cached = prep::run(&job)?;
+    out!("wrote {}{}", job.output.display(), if cached { " (from the cache)" } else { "" });
+    Ok(())
+}
+
 fn remote_access(command: &Cmd, cancel: &Cancel) -> Option<RemoteAccess> {
     let access = match command {
         Cmd::Render(args) => args.remote.access(),
@@ -3028,6 +3095,13 @@ fn parse_timeout(text: &str) -> Result<Duration, String> {
 }
 
 fn parse_interval(text: &str) -> Result<f64, String> {
+    parse_clip_time(text)
+        .ok()
+        .filter(|seconds| *seconds > 0.0)
+        .ok_or_else(|| format!("expected a positive time such as 1s, 500ms or 2.5s, got {text:?}"))
+}
+
+fn parse_clip_time(text: &str) -> Result<f64, String> {
     let (number, seconds_per_unit) = match text.strip_suffix("ms") {
         Some(number) => (number, 0.001),
         None => (text.strip_suffix('s').unwrap_or(text), 1.0),
@@ -3035,9 +3109,9 @@ fn parse_interval(text: &str) -> Result<f64, String> {
     number
         .parse::<f64>()
         .ok()
-        .filter(|value| value.is_finite() && *value > 0.0)
+        .filter(|value| value.is_finite() && *value >= 0.0)
         .map(|value| value * seconds_per_unit)
-        .ok_or_else(|| format!("expected a positive time such as 1s, 500ms or 2.5s, got {text:?}"))
+        .ok_or_else(|| format!("expected a time such as 0s, 500ms or 2.5s, got {text:?}"))
 }
 
 fn parse_bitrate(text: &str) -> Result<u64, Error> {

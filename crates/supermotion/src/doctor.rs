@@ -8,7 +8,7 @@ use std::{
 use nsh_media::{ffmpeg_binary, ffprobe_binary};
 use nsh_render::Gpu;
 
-use crate::voice;
+use crate::{prep, voice};
 
 const ENCODERS: [&str; 5] = ["libx264", "libx265", "libvpx-vp9", "prores_ks", "gif"];
 
@@ -70,6 +70,7 @@ pub(crate) fn run() -> Vec<Check> {
             ),
         },
         encoders_check(ffmpeg.is_some()),
+        filters_check(ffmpeg.is_some()),
         native_check(),
         fonts_check(),
         gpu_check(),
@@ -79,7 +80,7 @@ pub(crate) fn run() -> Vec<Check> {
     ]
 }
 
-fn version_line(binary: &str) -> Option<String> {
+pub(crate) fn version_line(binary: &str) -> Option<String> {
     let output = Command::new(binary)
         .arg("-version")
         .stdin(Stdio::null())
@@ -108,6 +109,26 @@ fn encoders_check(ffmpeg_runs: bool) -> Check {
         Check::new("encoders", Status::Ok, present.join(", "))
     } else {
         Check::new("encoders", Status::Warn, format!("missing {}; present {}", missing.join(", "), present.join(", ")))
+    }
+}
+
+fn filters_check(ffmpeg_runs: bool) -> Check {
+    if !ffmpeg_runs {
+        return Check::new("prep filters", WITHOUT_FFMPEG, "ffmpeg is needed by prep");
+    }
+    let listing = Command::new(ffmpeg_binary())
+        .args(["-hide_banner", "-filters"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
+        .unwrap_or_default();
+    let available = prep::filter_names(&listing);
+    let missing: Vec<&str> = prep::FILTERS.into_iter().filter(|name| !available.contains(name)).collect();
+    if missing.is_empty() {
+        Check::new("prep filters", Status::Ok, prep::FILTERS.join(", "))
+    } else {
+        Check::new("prep filters", Status::Warn, format!("prep cannot run without {}", missing.join(", ")))
     }
 }
 
@@ -231,7 +252,18 @@ mod tests {
         let names: Vec<&str> = run().iter().map(|check| check.name).collect();
         assert_eq!(
             names,
-            ["ffmpeg", "ffprobe", "encoders", "native", "fonts", "gpu", "painters", "speech", "transcribe"]
+            [
+                "ffmpeg",
+                "ffprobe",
+                "encoders",
+                "prep filters",
+                "native",
+                "fonts",
+                "gpu",
+                "painters",
+                "speech",
+                "transcribe"
+            ]
         );
     }
 }
