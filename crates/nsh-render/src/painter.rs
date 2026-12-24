@@ -1615,7 +1615,7 @@ impl Painter {
                 run.style.color = color;
             }
         }
-        let paragraph = self.paragraph(&spec, wrap, override_color, &canvas.local_to_device_as_3x3());
+        let paragraph = self.paragraph(&spec, wrap, override_color);
         canvas.save();
         if opacity < 1.0 {
             canvas.save_layer_alpha_f(None, opacity);
@@ -1635,20 +1635,14 @@ impl Painter {
             }
         }
         draw_text_backgrounds(canvas, paragraph, &spec);
-        paint_text(canvas, || paragraph.paint(canvas, (0.0, 0.0)));
+        paint_text(canvas, spec.ink(paragraph), |canvas| paragraph.paint(canvas, (0.0, 0.0)));
         if opacity < 1.0 {
             canvas.restore();
         }
         canvas.restore();
     }
 
-    pub(crate) fn paragraph(
-        &mut self,
-        spec: &ParagraphSpec,
-        wrap: f32,
-        override_color: Option<u32>,
-        matrix: &SkMatrix,
-    ) -> &Paragraph {
+    pub(crate) fn paragraph(&mut self, spec: &ParagraphSpec, wrap: f32, override_color: Option<u32>) -> &Paragraph {
         let mut hash = Fnv::new();
         spec.hash_into(&mut hash);
         hash.f32(wrap);
@@ -1660,8 +1654,7 @@ impl Painter {
             None => hash.u8(0),
         }
         let key = hash.finish();
-        // why: Ganesh keeps the glyph size it chose for a perspective text blob, so an animated tilt needs new blobs.
-        if !matrix.has_perspective() && self.paragraphs.contains_key(&key) {
+        if self.paragraphs.contains_key(&key) {
             return self.paragraphs.get(&key).expect("checked above");
         }
         let mut paragraph = paragraph_from_spec(&self.fonts, spec);
@@ -4357,6 +4350,85 @@ mod tests {
         let mut expected = vec![0u8; 160 * 120 * 4];
         fresh.paint(&shader_scene(1), &mut expected).expect("a fresh CPU paint");
         assert_eq!(out, expected);
+    }
+
+    #[test]
+    fn text_in_perspective_on_the_gpu_is_the_text_the_cpu_paints() {
+        let Some(mut gpu) = gpu_painter() else {
+            return;
+        };
+        let engine = SkiaTextEngine::new();
+        let label = "Weekly signups";
+        let item = |y: f32, shadow: bool, outline: Option<scene::TextOutline>| {
+            let style = ResolvedTextStyle {
+                font_size: px(26.0),
+                color: nsh_core::Color::rgba(255, 255, 255, 255),
+                font_weight: 700,
+                ..Default::default()
+            };
+            let text = AttributedText {
+                text: label.to_owned(),
+                spans: vec![TextSpan { start: 0, end: label.len() as u32, style }],
+                shadow: shadow.then(|| nsh_core::TextShadow {
+                    color: nsh_core::Color::rgba(255, 0, 0, 255),
+                    offset_x: px(3.0),
+                    offset_y: px(3.0),
+                    radius: px(0.0),
+                }),
+                ..Default::default()
+            };
+            let layout = engine.layout(&engine.prepare(&text), Size::new(px(300.0), px(60.0)));
+            DisplayItem::Text(TextItem {
+                origin: Point::new(20.0, y),
+                size: SceneSize::new(300.0, 60.0),
+                scale: 1.0,
+                layout,
+                text: Arc::new(text),
+                color: None,
+                opacity: 1.0,
+                center_y: false,
+                outline,
+            })
+        };
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="300" height="60"><text x="4" y="40" font-size="26" fill="#ffffff">Weekly signups</text></svg>"##;
+        let picture = DisplayItem::Image(Box::new(ImageItem {
+            rect: SceneRect::new(20.0, 200.0, 300.0, 60.0),
+            radii: Radii::default(),
+            key: Arc::from("memory://tilted-text"),
+            data: Some(Arc::from(svg.as_bytes())),
+            fit: ImageFit::Stretch,
+            natural_size: None,
+            position_x: AxisPosition::CENTER,
+            position_y: AxisPosition::CENTER,
+            opacity: 1.0,
+            tint: None,
+            blur: 0.0,
+            pixelated: false,
+            pixels: None,
+        }));
+        let outline = scene::TextOutline { line_width: 2.0, color: Rgba::new(0, 255, 0, 255) };
+        // why: a transparent layer rounds once more, and the CPU rounds coverage again under an SVG's antialiased clip.
+        for (name, rounding, item) in [
+            ("plain", 2, item(10.0, false, None)),
+            ("sharp shadow", 2, item(70.0, true, None)),
+            ("outline", 2, item(130.0, false, Some(outline))),
+            ("svg", 8, picture),
+        ] {
+            let mut list = DisplayList::new(SceneSize::new(360.0, 280.0), 1.0, Rgba::new(10, 12, 18, 255));
+            let mut tilt = nsh_scene::display::Matrix::IDENTITY;
+            tilt.0[3] = 0.0012;
+            tilt.0[7] = 0.0006;
+            list.push(DisplayItem::Save);
+            list.push(DisplayItem::Concat(tilt));
+            list.push(item);
+            list.push(DisplayItem::Restore);
+            let (mut on_gpu, mut on_cpu) = (vec![0u8; 360 * 280 * 4], vec![0u8; 360 * 280 * 4]);
+            gpu.paint(&list, &mut on_gpu).expect("a GPU paint");
+            Painter::new().paint(&list, &mut on_cpu).expect("a CPU paint");
+            assert!(on_cpu.as_chunks::<4>().0.iter().any(|pixel| pixel[1] > 200), "{name}: the CPU paints the text");
+            let off = on_gpu.iter().zip(&on_cpu).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
+            assert!(off <= rounding, "{name}: a byte differs by {off}");
+        }
     }
 
     #[test]

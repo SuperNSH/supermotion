@@ -22,6 +22,20 @@ When a skia-safe release contains both:
 3. Run `just check`, `just test` and `cargo clippy -p nsh-render --all-targets --target x86_64-unknown-linux-gnu`, which
    checks the Vulkan code from a Mac.
 
+## Text in perspective on the GPU
+
+For text in perspective, Skia's Ganesh backend draws distance field glyphs, and its shader takes screen derivatives of the
+sampled distance (`GrDistanceFieldA8TextGeoProc`). At a glyph's edge those samples reach past the glyph into atlas texels
+that Skia never cleared (`GrDrawOpAtlas::activateNewPage`). With Mesa's lavapipe the pixels then change from run to run:
+with image memory filled with one value, 6 renders of `gpu-tilted-text.tsx` were identical, and another value gave other
+pixels. Skia's main branch had the same code on 2026-12-24.
+
+`paint_text` in `crates/nsh-render/src/gpu_context.rs` draws such text on the CPU and gives the canvas the picture.
+
+When a Skia release clears the atlas, let `paint_text` draw on the GPU again only if
+`text_tilted_in_perspective_hashes_the_same_frames_for_any_painter_count` passes on Linux. The glyph's place in the atlas
+also changed the rounding, which needed `free_gpu_resources` before each text.
+
 ## Typesetting every text again after a layout
 
 nsh-core 0.11.0 keeps a text's layout while its rounded content box stays the same (`flush_text` in `core/layout.rs`),

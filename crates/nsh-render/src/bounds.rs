@@ -8,10 +8,10 @@ use nsh_scene::{
 use skia_safe::{Canvas, Rect as SkRect};
 
 const EDGE: f32 = 2.0;
-const SIGMA_REACH: f32 = 3.0;
+pub(crate) const SIGMA_REACH: f32 = 3.0;
 const MAX_BLUR_DEVICE_SIGMA: f32 = 100.0;
 const DEFAULT_FONT_SIZE: f32 = 16.0;
-const GLYPH_REACH: f32 = 1.5;
+pub(crate) const GLYPH_REACH: f32 = 1.5;
 const MIN_SCALE: f32 = 0.01;
 const EMPTY: Span = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
 

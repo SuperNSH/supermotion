@@ -160,7 +160,7 @@ pub(crate) fn draw_svg_content(
                 canvas.save();
                 canvas.reset_matrix();
                 canvas.concat(&Matrix::concat(&root, &base));
-                dom.render(canvas);
+                paint_text(canvas, SkRect::from_wh(svg.width, svg.height), |canvas| dom.render(canvas));
                 canvas.restore();
             }
         }
@@ -1116,7 +1116,8 @@ fn draw_text(
     gradient: Option<Paint>,
     shadow: Option<ImageFilter>,
 ) {
-    let paragraph = painter.paragraph(spec, NO_WRAP, None, &layout.device);
+    let paragraph = painter.paragraph(spec, NO_WRAP, None);
+    let ink = spec.ink(paragraph);
     let width = paragraph.max_intrinsic_width();
     let ascent = paragraph.alphabetic_baseline();
     let descent = paragraph.height() - ascent;
@@ -1146,17 +1147,17 @@ fn draw_text(
         let mut paint = Paint::default();
         paint.set_image_filter(filter);
         canvas.save_layer(&SaveLayerRec::default().paint(&paint));
-        paint_text(canvas, || paragraph.paint(canvas, (0.0, 0.0)));
+        paint_text(canvas, ink, |canvas| paragraph.paint(canvas, (0.0, 0.0)));
         canvas.restore();
     } else if let Some(paint) = gradient {
         canvas.save_layer(&SaveLayerRec::default());
-        paint_text(canvas, || paragraph.paint(canvas, (0.0, 0.0)));
+        paint_text(canvas, ink, |canvas| paragraph.paint(canvas, (0.0, 0.0)));
         canvas.reset_matrix();
         canvas.concat(&layout.device);
         canvas.draw_paint(&paint);
         canvas.restore();
     } else {
-        paint_text(canvas, || paragraph.paint(canvas, (0.0, 0.0)));
+        paint_text(canvas, ink, |canvas| paragraph.paint(canvas, (0.0, 0.0)));
     }
 }
 

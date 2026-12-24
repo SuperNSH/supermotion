@@ -3,7 +3,7 @@ use std::{
     sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError},
 };
 
-use skia_safe::gpu::DirectContext;
+use skia_safe::{Canvas, IRect, Rect, RoundOut, gpu::DirectContext, surfaces::raster_n32_premul};
 
 use crate::gpu::{NO_ADAPTER, device_limits, open_device};
 
@@ -103,18 +103,26 @@ impl SharedGpuContext {
     }
 }
 
-/// Runs `paint`, which draws text, so that its GPU pixels do not depend on what the context drew before.
-pub(crate) fn paint_text(canvas: &skia_safe::Canvas, paint: impl FnOnce()) {
-    let tilted = canvas.local_to_device_as_3x3().has_perspective();
-    let Some(mut context) = tilted.then(|| canvas.direct_context()).flatten() else {
-        return paint();
+/// Runs `paint`, which draws text within `ink`, so that its GPU pixels do not depend on what the context drew before.
+pub(crate) fn paint_text(canvas: &Canvas, ink: Rect, paint: impl Fn(&Canvas)) {
+    let matrix = canvas.local_to_device_as_3x3();
+    if !matrix.has_perspective() || canvas.direct_context().is_none() {
+        return paint(canvas);
+    }
+    let device = matrix.map_rect(ink).0.round_out();
+    let Some(area) = canvas.device_clip_bounds().and_then(|clip| IRect::intersect(&device, &clip)) else {
+        return;
     };
-    let shared = SharedGpuContext::get().ok();
-    let _queue = shared.map(SharedGpuContext::lock_queue);
-    // why: Ganesh filters perspective text from its glyph atlas, and where a glyph sits there changes the rounding.
-    context.free_gpu_resources();
-    paint();
-    let _ = context.flush_and_submit();
+    // why: Ganesh's shader for text in perspective reads glyph atlas texels that nothing wrote, so the CPU draws this text.
+    let Some(mut surface) = raster_n32_premul(area.size()) else {
+        return paint(canvas);
+    };
+    surface.canvas().translate((-area.left, -area.top)).concat(&matrix);
+    paint(surface.canvas());
+    canvas.save();
+    canvas.reset_matrix();
+    canvas.draw_image(surface.image_snapshot(), (area.left, area.top), None);
+    canvas.restore();
 }
 
 fn context_options() -> skia_safe::gpu::ContextOptions {
