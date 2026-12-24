@@ -58,21 +58,21 @@ Limits: `Icon` takes `path` or `svg` (no icon library is bundled). `ListReveal` 
 | Item | Import | Draws |
 |---|---|---|
 | `divider` | `import { Divider } from "./components/divider"` | A rounded line that draws itself from the middle: `color?, width? = 480, thickness? = 4, drawInFrames? = 20`. |
-| `caption-box` | `import { CaptionBox } from "./components/caption-box"` | The spoken word gets a filled box: `words, variant? = box|marker|underline, theme?, placement?`. |
-| `caption-bounce` | `import { CaptionBounce } from "./components/caption-bounce"` | Each word comes in as spoken: `words, variant? = pop|drop|rise|stamp, theme?, placement?`. |
+| `caption-box` | `import { CaptionBox } from "./components/caption-box"` | The spoken word gets a filled box: `words, variant? = box\|marker\|underline, theme?, placement?`. |
+| `caption-bounce` | `import { CaptionBounce } from "./components/caption-bounce"` | Each word comes in as spoken: `words, variant? = pop\|drop\|rise\|stamp, theme?, placement?`. |
 | `caption-one-word` | `import { CaptionOneWord } from "./components/caption-one-word"` | One huge word at a time: `words, theme?, placement? = center`. |
 | `caption-speaker` | `import { CaptionSpeaker } from "./components/caption-speaker"` | Colours and names per speaker: `words` (each with `speaker`, at most 8 speakers), `names?, theme?, placement?`. |
 | `caption-subtitle` | `import { CaptionSubtitle } from "./components/caption-subtitle"` | Calm two-line subtitle on a dark strip: `words, theme?, placement?`. |
-| `lower-third-bar` | `import { LowerThirdBar } from "./components/lower-third-bar"` | Name and role with an accent: `name, role?, variant? = bar|underline|side-rule, theme?, durationInFrames?`. |
-| `lower-third-block` | `import { LowerThirdBlock } from "./components/lower-third-block"` | Name in colour blocks: `name, role?, variant? = block|stacked|kicker, theme?, durationInFrames?`. |
-| `lower-third-pill` | `import { LowerThirdPill } from "./components/lower-third-pill"` | Rounded name pill: `name, role?, avatar?, variant? = soft|glass|outline, theme?, durationInFrames?`. |
+| `lower-third-bar` | `import { LowerThirdBar } from "./components/lower-third-bar"` | Name and role with an accent: `name, role?, variant? = bar\|underline\|side-rule, theme?, durationInFrames?`. |
+| `lower-third-block` | `import { LowerThirdBlock } from "./components/lower-third-block"` | Name in colour blocks: `name, role?, variant? = block\|stacked\|kicker, theme?, durationInFrames?`. |
+| `lower-third-pill` | `import { LowerThirdPill } from "./components/lower-third-pill"` | Rounded name pill: `name, role?, avatar?, variant? = soft\|glass\|outline, theme?, durationInFrames?`. |
 | `lower-third-reveal` | `import { LowerThirdReveal } from "./components/lower-third-reveal"` | Name wiped up from behind a mask: `name, role?, theme?, durationInFrames?`. |
 | `headline-slam` | `import { HeadlineSlam } from "./components/headline-slam"` | Full-frame headline that slams in: `headline` (at most 40 characters), `theme?, durationInFrames?`. |
 | `title-lockup` | `import { TitleLockup } from "./components/title-lockup"` | Full-frame label, headline and subline: `headline, label?, subline?, theme?, durationInFrames?`. |
 | `chapter-card` | `import { ChapterCard } from "./components/chapter-card"` | Full-frame section number and title: `number` (0 to 99), `title, theme?, durationInFrames?`. |
-| `callout-circle` | `import { CalloutCircle } from "./components/callout-circle"` | Hand-drawn mark on a spot: `target` {x, y, width, height} as fractions of the frame, `label?, variant? = ring|box|underline|arrow, theme?, durationInFrames?`. |
+| `callout-circle` | `import { CalloutCircle } from "./components/callout-circle"` | Hand-drawn mark on a spot: `target` {x, y, width, height} as fractions of the frame, `label?, variant? = ring\|box\|underline\|arrow, theme?, durationInFrames?`. |
 | `step-badge` | `import { StepBadge } from "./components/step-badge"` | Numbered markers over a screenshot: `steps` (1 to 8 of {x, y, label?}, fractions), `everyFrames? = 15, theme?, durationInFrames?`. |
-| `click-ripple` | `import { ClickRipple } from "./components/click-ripple"` | Pointer that ripples on each click: `clicks` (1 to 20 of {x, y, frame}), `variant? = click|tap, theme?, durationInFrames?`. |
+| `click-ripple` | `import { ClickRipple } from "./components/click-ripple"` | Pointer that ripples on each click: `clicks` (1 to 20 of {x, y, frame}), `variant? = click\|tap, theme?, durationInFrames?`. |
 | `zoom-callout` | `import { ZoomCallout } from "./components/zoom-callout"` | Magnified inset of a region of its children: `region` {x, y, width, height} as fractions, `zoom? = 2.5, label?, theme?, durationInFrames?`. The children are drawn twice. |
 | `keystroke` | `import { Keystroke } from "./components/keystroke"` | Keys pressed one after another: `keys` (1 to 5, at most 10 characters each), `label?, theme?, durationInFrames?`. |
 | `cta-lockup` | `import { CtaLockup } from "./components/cta-lockup"` | Full-frame ending with a button, the link and its QR code: `label, url, title?, theme?, durationInFrames?`. |
