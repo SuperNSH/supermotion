@@ -1,0 +1,33 @@
+{
+  "$schema": "https://ui.shadcn.com/schema/registry-item.json",
+  "name": "lower-third-pill",
+  "type": "registry:component",
+  "title": "Lower third, pill",
+  "description": "A rounded name pill, soft, glass or outlined, with an optional avatar.",
+  "files": [
+    {
+      "path": "lower-third-pill.tsx",
+      "type": "registry:component"
+    }
+  ],
+  "registryDependencies": [],
+  "meta": {
+    "version": "1.0.0",
+    "license": "MIT",
+    "maintainer": "supermotion",
+    "released": "2026-12-24",
+    "engine": "0.1.0",
+    "plain": [
+      "rounded name tag",
+      "name bubble with photo",
+      "soft name label",
+      "name with profile picture"
+    ],
+    "technical": [
+      "lower third",
+      "pill",
+      "avatar chip"
+    ],
+    "example": "<LowerThirdPill name=\"Ada Okafor\" role=\"Product designer\" />"
+  }
+}

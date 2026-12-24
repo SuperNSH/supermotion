@@ -65,6 +65,7 @@ Limits: `Icon` takes `path` or `svg` (no icon library is bundled). `ListReveal` 
 | `caption-subtitle` | `import { CaptionSubtitle } from "./components/caption-subtitle"` | Calm two-line subtitle on a dark strip: `words, theme?, placement?`. |
 | `lower-third-bar` | `import { LowerThirdBar } from "./components/lower-third-bar"` | Name and role with an accent: `name, role?, variant? = bar|underline|side-rule, theme?, durationInFrames?`. |
 | `lower-third-block` | `import { LowerThirdBlock } from "./components/lower-third-block"` | Name in colour blocks: `name, role?, variant? = block|stacked|kicker, theme?, durationInFrames?`. |
+| `lower-third-pill` | `import { LowerThirdPill } from "./components/lower-third-pill"` | Rounded name pill: `name, role?, avatar?, variant? = soft|glass|outline, theme?, durationInFrames?`. |
 
 ### Sizes: `useUnit()`
 
