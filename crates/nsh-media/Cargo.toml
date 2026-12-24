@@ -13,6 +13,7 @@ workspace = true
 
 [dependencies]
 jpeg-encoder.workspace = true
+libm.workspace = true
 log.workspace = true
 png.workspace = true
 serde_json.workspace = true
@@ -61,3 +62,5 @@ objc2-core-video = { workspace = true, features = ["std", "CVBase", "CVBuffer", 
 objc2-io-surface = { workspace = true, features = ["std", "IOSurfaceRef", "objc2-core-foundation"] }
 objc2-foundation = { workspace = true, features = ["std", "NSArray", "NSDictionary", "NSError", "NSString", "NSURL", "NSValue"] }
 
+[dev-dependencies]
+blake3.workspace = true

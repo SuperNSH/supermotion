@@ -20,6 +20,7 @@ mod probe;
 mod sound;
 mod still;
 mod stretch;
+mod synth;
 mod time;
 mod tone;
 mod util;
@@ -52,6 +53,7 @@ pub use sound::SoundReader;
 pub use still::{
     ImageSequence, convert_still, crop, encode_jpeg, encode_png, flatten_over_black, write_jpeg, write_png,
 };
+pub use synth::{SFX, Sfx};
 pub use time::{Fps, FrameSize};
 pub use tone::ToneMapping;
 #[cfg(target_os = "windows")]

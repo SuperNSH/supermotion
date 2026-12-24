@@ -32,6 +32,7 @@ rquickjs = { package = "quickjs-jit", version = "=0.15.3", default-features = fa
 ctrlc = { version = "3", features = ["termination"] }
 log = "0.4"
 libc = "0.2"
+libm = "0.2"
 toml = "0.8"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }

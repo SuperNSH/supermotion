@@ -13,7 +13,8 @@ use std::{
 
 use crate::{
     AudioInput, Codec, Container, Fps, FrameSize, Hardware, MediaError,
-    mix::{MIX_RATE, Mixer, to_i16},
+    mix::{Mixer, to_i16},
+    pcm::wav_header,
 };
 #[cfg(target_os = "linux")]
 use crate::{
@@ -242,27 +243,6 @@ pub(crate) fn padded_stride(width: u32) -> usize {
     (width as usize).div_ceil(4) * 4
 }
 
-/// The 44-byte header of a 16-bit stereo 48 kHz WAV file with `frames` frames.
-pub(crate) fn wav_header(frames: u64) -> Result<[u8; 44], MediaError> {
-    let data_len = u32::try_from(frames * 4).map_err(|_| {
-        MediaError::invalid_config("the audio is longer than a WAV file can hold; trim it or use --encoder ffmpeg")
-    })?;
-    let mut header = [0u8; 44];
-    header[0..4].copy_from_slice(b"RIFF");
-    header[4..8].copy_from_slice(&(36 + data_len).to_le_bytes());
-    header[8..16].copy_from_slice(b"WAVEfmt ");
-    header[16..20].copy_from_slice(&16u32.to_le_bytes());
-    header[20..22].copy_from_slice(&1u16.to_le_bytes());
-    header[22..24].copy_from_slice(&2u16.to_le_bytes());
-    header[24..28].copy_from_slice(&MIX_RATE.to_le_bytes());
-    header[28..32].copy_from_slice(&(MIX_RATE * 4).to_le_bytes());
-    header[32..34].copy_from_slice(&4u16.to_le_bytes());
-    header[34..36].copy_from_slice(&16u16.to_le_bytes());
-    header[36..40].copy_from_slice(b"data");
-    header[40..44].copy_from_slice(&data_len.to_le_bytes());
-    Ok(header)
-}
-
 /// Writes the whole mix of `clips` to a WAV file at `path`, before the pipeline starts reading it.
 pub(crate) fn write_mix_wav(
     path: &Path,
@@ -273,7 +253,7 @@ pub(crate) fn write_mix_wav(
     let mut mixer = Mixer::open(clips, duration_s, loudness)?;
     let mut file = File::create(path).map_err(|error| MediaError::io(format!("create {}", path.display()), error))?;
     let io = |error: std::io::Error| MediaError::io(format!("write {}", path.display()), error);
-    file.write_all(&wav_header(mixer.total_frames())?).map_err(io)?;
+    file.write_all(&wav_header(mixer.total_frames(), 2)?).map_err(io)?;
     let mut block = Vec::new();
     loop {
         let frames = mixer.next_block(&mut block)?;
@@ -779,7 +759,7 @@ mod tests {
 
     #[test]
     fn the_mix_wav_header_describes_sixteen_bit_stereo_at_48_khz() {
-        let header = wav_header(48_000).unwrap();
+        let header = wav_header(48_000, 2).unwrap();
         assert_eq!(&header[0..4], b"RIFF");
         assert_eq!(u32::from_le_bytes(header[4..8].try_into().unwrap()), 36 + 192_000);
         assert_eq!(u32::from_le_bytes(header[24..28].try_into().unwrap()), 48_000);

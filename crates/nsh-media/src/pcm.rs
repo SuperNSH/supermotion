@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::SystemTime;
 
 use crate::ffmpeg::read_stderr;
+use crate::mix::MIX_RATE;
 use crate::util::stderr_tail;
 use crate::{MediaError, ffmpeg_binary};
 
@@ -128,6 +129,28 @@ fn read_capped(pipe: &mut impl Read, limit: usize) -> std::io::Result<Option<Vec
             return Ok(None);
         }
     }
+}
+
+/// The 44-byte header of a 16-bit 48 kHz WAV file with `frames` frames of `channels` samples.
+pub(crate) fn wav_header(frames: u64, channels: u16) -> Result<[u8; 44], MediaError> {
+    let block = 2 * channels;
+    let data_len = u32::try_from(frames * u64::from(block)).map_err(|_| {
+        MediaError::invalid_config("the audio is longer than a WAV file can hold; trim it or use --encoder ffmpeg")
+    })?;
+    let mut header = [0u8; 44];
+    header[0..4].copy_from_slice(b"RIFF");
+    header[4..8].copy_from_slice(&(36 + data_len).to_le_bytes());
+    header[8..16].copy_from_slice(b"WAVEfmt ");
+    header[16..20].copy_from_slice(&16u32.to_le_bytes());
+    header[20..22].copy_from_slice(&1u16.to_le_bytes());
+    header[22..24].copy_from_slice(&channels.to_le_bytes());
+    header[24..28].copy_from_slice(&MIX_RATE.to_le_bytes());
+    header[28..32].copy_from_slice(&(MIX_RATE * u32::from(block)).to_le_bytes());
+    header[32..34].copy_from_slice(&block.to_le_bytes());
+    header[34..36].copy_from_slice(&16u16.to_le_bytes());
+    header[36..40].copy_from_slice(b"data");
+    header[40..44].copy_from_slice(&data_len.to_le_bytes());
+    Ok(header)
 }
 
 #[cfg(test)]

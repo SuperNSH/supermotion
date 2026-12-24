@@ -353,6 +353,21 @@ import { BeatPulse } from "supermotion";
 - Decoding needs `ffmpeg`. Sounds longer than 20 minutes fail the render. The limits and the beat tracking are in
   `skills/supermotion/reference/audio-captions.md`.
 
+## Sound effects
+
+```tsx
+import { Audio, Sequence, sfx } from "supermotion";
+
+<Sequence from={30}>
+  <Audio src={sfx("impact", { seed: 2, seconds: 0.8 })} />
+</Sequence>;
+```
+
+`sfx(name, { seed?, seconds? })` returns a source string such as `sfx:impact?seed=2&seconds=0.8`. The sound is
+generated as a mono 48 kHz WAV; no file is needed. Names: `whoosh`, `impact`, `tick`, `click`, `pop`, `ding`,
+`riser`, `braam`. A wrong name, seed or length fails the render. Where each one is loudest, and the
+`supermotion audio sfx` command, are in `skills/supermotion/reference/audio-captions.md`.
+
 ## Blocks
 
 ```tsx

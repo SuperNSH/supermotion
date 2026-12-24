@@ -2923,8 +2923,10 @@ dependencies = [
 name = "nsh-media"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "block2",
  "jpeg-encoder",
+ "libm",
  "log",
  "objc2",
  "objc2-av-foundation",
