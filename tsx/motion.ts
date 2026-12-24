@@ -1,6 +1,8 @@
+import type { EasingFunction } from "./easing";
 import { shownNumber } from "./math";
-import { createRandom, type Random, type Seed } from "./noise";
-import { parsePath, pathLength, pointAtLength, tangentAtLength, type PathInput } from "./path";
+import { createRandom, type Field, type Random, type Seed } from "./noise";
+import { parsePath, pathLength, pointAtLength, tangentAtLength, type PathData, type PathInput } from "./path";
+import { lineCurve } from "./path-grammar";
 
 export type { Seed };
 
@@ -10,7 +12,10 @@ export type Place = XY & { readonly angle: number; readonly index: number; reado
 
 export type Box = { readonly width: number; readonly height: number; readonly x?: number; readonly y?: number };
 
+export type Origin = "first" | "last" | "center" | "edges" | "random" | number | XY;
+
 const MAX_PLACES = 5000;
+const MAX_STREAMLINE_STEPS = 5000;
 const SCATTER_TRIES = 30;
 const MAX_SCATTER_CELLS = 40000;
 const GOLDEN_ANGLE = 180 * (3 - Math.sqrt(5));
@@ -205,4 +210,148 @@ export function nearPairs(points: readonly XY[], maxDistance: number): { a: numb
     }
   });
   return pairs.sort((p, q) => p.a - q.a || p.b - q.b);
+}
+
+type StaggerOptions = {
+  each?: number;
+  total?: number;
+  from?: Origin;
+  axis?: "x" | "y";
+  ease?: EasingFunction;
+  jitter?: number;
+  seed?: Seed;
+};
+
+function requireNotNegative(name: string, argument: string, value: number): void {
+  if (!Number.isFinite(value) || value < 0) {
+    throw new Error(`${name}: ${argument} must be a finite number not below 0, got ${shownNumber(value)}`);
+  }
+}
+
+function originIndex(from: "first" | "last" | number, count: number): number {
+  if (from === "first") return 0;
+  if (from === "last") return count - 1;
+  if (!Number.isInteger(from) || from < 0 || from >= count) {
+    throw new Error(`staggerDelays: from must be an index from 0 to ${count - 1}, got ${shownNumber(from)}`);
+  }
+  return from;
+}
+
+function staggerDistances(
+  count: number,
+  points: readonly XY[] | undefined,
+  from: Exclude<Origin, "random">,
+  axis: "x" | "y" | undefined,
+): number[] {
+  const indices = Array.from({ length: count }, (_, index) => index);
+  const between = (a: XY, b: XY) => Math.hypot(axis === "y" ? 0 : a.x - b.x, axis === "x" ? 0 : a.y - b.y);
+  if (typeof from === "object") {
+    if (points === undefined) throw new Error("staggerDelays: a point needs items with positions");
+    requirePoint("staggerDelays", "from", from);
+    return points.map((point) => between(point, from));
+  }
+  if (from !== "center" && from !== "edges") {
+    const origin = originIndex(from, count);
+    return points === undefined ? indices.map((i) => Math.abs(i - origin)) : points.map((p) => between(p, points[origin]));
+  }
+  if (points === undefined) {
+    return indices.map((i) => (from === "center" ? Math.abs(i - (count - 1) / 2) : Math.min(i, count - 1 - i)));
+  }
+  const sides = (["x", "y"] as const).map((key) => {
+    const values = points.map((point) => point[key]);
+    return { key, low: values.reduce((a, b) => Math.min(a, b)), high: values.reduce((a, b) => Math.max(a, b)) };
+  });
+  if (from === "center") {
+    const centre = { x: (sides[0].low + sides[0].high) / 2, y: (sides[1].low + sides[1].high) / 2 };
+    return points.map((point) => between(point, centre));
+  }
+  const live = sides.filter((side) => (axis === undefined ? side.high > side.low : side.key === axis));
+  return points.map((point) =>
+    live.length === 0 ? 0 : Math.min(...live.map(({ key, low, high }) => Math.min(point[key] - low, high - point[key]))),
+  );
+}
+
+export function staggerDelays(items: number | readonly XY[], options: StaggerOptions): number[] {
+  const { each, total, from = "first", axis, ease, jitter = 0, seed = 0 } = options;
+  if ((each === undefined) === (total === undefined)) {
+    throw new Error("staggerDelays: exactly one of each and total must be given");
+  }
+  if (each !== undefined) requireNotNegative("staggerDelays", "each", each);
+  if (total !== undefined) requireNotNegative("staggerDelays", "total", total);
+  requireNotNegative("staggerDelays", "jitter", jitter);
+  const points = typeof items === "number" ? undefined : items;
+  const count = typeof items === "number" ? items : items.length;
+  if (!Number.isInteger(count) || count < 0) {
+    throw new Error(`staggerDelays: items must be a whole number not below 0, got ${shownNumber(count)}`);
+  }
+  if (axis !== undefined && points === undefined) throw new Error("staggerDelays: axis needs items with positions");
+  points?.forEach((point, index) => requirePoint("staggerDelays", `items[${index}]`, point));
+  if (count === 0) return [];
+  const span = total ?? (each as number) * (count - 1);
+  const random = createRandom(seed);
+  let distances: number[];
+  if (from === "random") {
+    distances = random.shuffle(Array.from({ length: count }, (_, index) => index));
+  } else {
+    distances = staggerDistances(count, points, from, axis);
+  }
+  const low = distances.reduce((a, b) => Math.min(a, b));
+  const range = distances.reduce((a, b) => Math.max(a, b)) - low;
+  return distances.map((distance) => {
+    const u = range === 0 ? 0 : (distance - low) / range;
+    return (ease === undefined ? u : ease(u)) * span + (jitter === 0 ? 0 : jitter * random.next());
+  });
+}
+
+export function falloff(
+  point: XY,
+  options: { x: number; y: number; radius: number; inner?: number; ease?: EasingFunction },
+): number {
+  const { x, y, radius, inner = 0, ease } = options;
+  requirePoint("falloff", "point", point);
+  requireFinite("falloff", "x", x);
+  requireFinite("falloff", "y", y);
+  requirePositive("falloff", "radius", radius);
+  if (!(inner >= 0 && inner <= radius)) {
+    throw new Error(`falloff: inner must be from 0 to the radius, got ${shownNumber(inner)}`);
+  }
+  const distance = Math.hypot(point.x - x, point.y - y);
+  if (distance <= inner) return 1;
+  if (distance >= radius) return 0;
+  const near = (radius - distance) / (radius - inner);
+  return ease === undefined ? near : ease(near);
+}
+
+export function streamline(
+  field: Field,
+  start: XY,
+  options: { steps: number; step: number; time?: number },
+): PathData {
+  const { steps, step, time = 0 } = options;
+  requirePoint("streamline", "start", start);
+  if (!Number.isInteger(steps) || steps < 1 || steps > MAX_STREAMLINE_STEPS) {
+    throw new Error(
+      `streamline: steps must be a whole number from 1 to ${MAX_STREAMLINE_STEPS}, got ${shownNumber(steps)}`,
+    );
+  }
+  requirePositive("streamline", "step", step);
+  requireFinite("streamline", "time", time);
+  const heading = (x: number, y: number): XY | undefined => {
+    const at = field(x, y, 0, time);
+    const size = Math.hypot(at.x, at.y);
+    return size > 0 && Number.isFinite(size) ? { x: at.x / size, y: at.y / size } : undefined;
+  };
+  let { x, y } = start;
+  const curves = [];
+  for (let taken = 0; taken < steps; taken++) {
+    const here = heading(x, y);
+    const middle = here && heading(x + (here.x * step) / 2, y + (here.y * step) / 2);
+    if (middle === undefined) break;
+    const nextX = x + middle.x * step;
+    const nextY = y + middle.y * step;
+    curves.push(lineCurve(x, y, nextX, nextY));
+    x = nextX;
+    y = nextY;
+  }
+  return [{ x: start.x, y: start.y, curves, closed: false }];
 }

@@ -66,7 +66,8 @@ export type AnimateProps = {
 };
 
 export type StaggerProps = {
-  each: number;
+  each?: number;
+  delays?: readonly number[];
   children?: JSX.Element | JSX.Element[];
 };
 
@@ -152,7 +153,7 @@ const IDLE_DEFAULTS: Record<IdleKind, { period: number; amount: number }> = {
   shake: { period: 6, amount: 8 },
 };
 
-type StaggerSlots = { each: number; next: number };
+type StaggerSlots = { delayOf: (index: number) => number; next: number };
 
 const StaggerContext = context<StaggerSlots | null>(null);
 
@@ -262,8 +263,7 @@ export function Animate(props: AnimateProps) {
   requireFinite("Animate", "distance", distance);
   requireAtLeast("Animate", "stagger", stagger, 0);
   const slots = StaggerContext();
-  const slotDelay = slots === null ? 0 : slots.each * slots.next;
-  if (slots !== null) slots.next++;
+  const slotDelay = slots === null ? 0 : slots.delayOf(slots.next++);
   const children = props.children;
   if (Array.isArray(children) && stagger > 0) {
     return (
@@ -320,8 +320,20 @@ export function Animate(props: AnimateProps) {
 }
 
 export function Stagger(props: StaggerProps) {
-  requireAtLeast("Stagger", "each", props.each, 0);
-  const slots: StaggerSlots = { each: props.each, next: 0 };
+  const { each, delays } = props;
+  if ((each === undefined) === (delays === undefined)) {
+    throw new Error("Stagger: exactly one of each and delays must be given");
+  }
+  if (each !== undefined) requireAtLeast("Stagger", "each", each, 0);
+  delays?.forEach((delay, index) => requireAtLeast("Stagger", `delays[${index}]`, delay, 0));
+  const delayOf = (index: number): number => {
+    if (delays === undefined) return (each as number) * index;
+    if (index >= delays.length) {
+      throw new Error(`Stagger: delays has ${delays.length} entries, too few for child ${index + 1}`);
+    }
+    return delays[index];
+  };
+  const slots: StaggerSlots = { delayOf, next: 0 };
   return <StaggerContext.Provider value={slots}>{props.children}</StaggerContext.Provider>;
 }
 

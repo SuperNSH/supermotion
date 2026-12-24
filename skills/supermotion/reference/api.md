@@ -102,11 +102,14 @@ Types: `AbsoluteFillProps`, `AnimatedImageProps`, `AnimatedNode`, `AudioProps`, 
 | `phyllotaxisPlaces` | `(count, { spacing, x?, y? }) => Place[]` | Sunflower spiral, golden angle. `angle` points outward. |
 | `scatterPlaces` | `(box, { distance, seed?, count? }) => Place[]` | Even random scatter, no two closer than `distance`. `count` keeps at most that many of them. |
 | `nearPairs` | `(points, maxDistance) => { a, b, distance }[]` | Index pairs no further apart than `maxDistance`, for connecting lines. |
+| `staggerDelays` | `(countOrPoints, { each \| total, from? = "first", axis?, ease?, jitter?, seed? }) => number[]` | A delay in frames per item. `from`: `"first"`, `"last"`, `"center"`, `"edges"`, `"random"`, an index or a point. Delay is `ease(u) * total`, `u` the distance from there scaled to 0..1; `total` defaults to `each * (n - 1)`. `jitter` adds up to that many frames. |
+| `falloff` | `(point, { x, y, radius, inner? = 0, ease? }) => number` | 1 within `inner` of the centre, 0 from `radius` outward. |
+| `streamline` | `(field, start, { steps, step, time? = 0 }) => PathData` | The line that follows a field's direction in x and y, `step` pixels at a time; stops where the field is still. At most 5000 steps. |
 | `wiggle` | `(frame, { freq?, amp?, seed? }?) => number` | Smooth 1D seeded noise in `[-amp, amp]` (defaults: `freq 0.05`, `amp 1`). |
 | `createRandom` | `(seed: string \| number) => Random` | `{ next(), int(min, max), pick(items), shuffle(items), gaussian(mean?, sd?) }`. |
 | `animatePresets` | `readonly AnimatePreset[]` | 21 names: `fade`, `fade-up/down/left/right`, `slide-up/down/left/right`, `zoom`, `zoom-out`, `pop`, `blur`, `flip-x/y`, `rotate`, `swing`, `drop`, `expand`, `skew`, `roll`. |
 | `<Animate>` | `{ in?, out?, inFrames? = 15, outFrames? = 15, delay? = 0, distance? = 40, stagger? = 0, easing?, style?, children }` | Enters with `in` and exits `outFrames` before the enclosing `<Sequence>` ends (`out` throws inside `<Loop>`). |
-| `<Stagger>` | `{ each: number, children }` | Delays each `<Animate>` child in mount order by `each` frames. Keep children mounted from frame 0. |
+| `<Stagger>` | `{ each?: number, delays?: number[], children }` | Delays each `<Animate>` child in mount order: by `each` frames more than the one before, or by `delays[k]` for the k-th. Give one of the two. Keep children mounted from frame 0. |
 | `<Idle>` | `{ kind: "pulse" \| "float" \| "spin" \| "shake", period?, amount?, style?, children }` | Continuous ambient loop; give `style` width/height so `spin` pivots cleanly. |
 | `useBaked` | `(fn: (frame) => number, { from, to }) => AnimatedNode` | Samples `fn` over whole frames (max 20,000 frames, up to 512 kept stops) into a native `AnimatedNode`. |
 

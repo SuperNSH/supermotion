@@ -69,6 +69,51 @@ fn a_scatter_repeats_with_its_seed_and_changes_with_another() {
 }
 
 #[test]
+fn a_wave_from_the_middle_lights_the_middle_first_and_the_corners_together() {
+    let cells = [10, 30, 50, 70, 90];
+    let corners = [(10, 10), (90, 10), (10, 90), (90, 90)];
+    let start = picture("stagger.tsx", 1, json!({ "kind": "wave" }));
+    for y in cells {
+        for x in cells {
+            assert_eq!(start.lit(x, y), (x, y) == (50, 50), "frame 1 at {x}, {y}");
+        }
+    }
+    let late = picture("stagger.tsx", 47, json!({ "kind": "wave" }));
+    assert!(late.lit(10, 30), "the cells beside a corner are lit before it");
+    assert!(corners.iter().all(|&(x, y)| !late.lit(x, y)), "no corner is lit before the last delay");
+    let end = picture("stagger.tsx", 49, json!({ "kind": "wave" }));
+    assert!(corners.iter().all(|&(x, y)| end.lit(x, y)), "the corners light together");
+}
+
+#[test]
+fn stagger_takes_one_delay_for_each_child_in_mount_order() {
+    let shown = |frame| {
+        let picture = picture("stagger.tsx", frame, json!({ "kind": "order" }));
+        [20, 50, 80].map(|x| picture.lit(x, 50))
+    };
+    assert_eq!(shown(3), [false, true, false]);
+    assert_eq!(shown(8), [false, true, true]);
+    assert_eq!(shown(12), [true, true, true]);
+    for (kind, message) in [
+        ("short", "Stagger: delays has 2 entries, too few for child 3"),
+        ("both", "Stagger: exactly one of each and delays must be given"),
+        ("neither", "Stagger: exactly one of each and delays must be given"),
+    ] {
+        let error = still("stagger.tsx", Some(json!({ "kind": kind }))).expect_err("refused").to_string();
+        assert!(error.contains(message), "{kind}: {error}");
+    }
+}
+
+#[test]
+fn a_streamline_follows_its_field() {
+    let shown = picture("stagger.tsx", 0, json!({ "kind": "line" }));
+    for (x, y) in [(80, 50), (71, 71), (50, 80), (29, 71)] {
+        assert!(shown.lit(x, y), "no line at {x}, {y}");
+    }
+    assert!(!shown.lit(50, 20) && !shown.lit(50, 50), "the line stops after half a turn");
+}
+
+#[test]
 fn curl_noise_cell_noise_and_fields_behave() {
     still("noise.tsx", None).expect("renders");
 }
