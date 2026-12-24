@@ -660,6 +660,11 @@ fn shade_pixel(
     if alpha <= 0.0 {
         return None;
     }
+    if let Some(data) = &material.data {
+        let facing = normal.try_normalize().unwrap_or(Vec3::Y);
+        let facing = if tri.back && material.double_sided { -facing } else { facing };
+        return Some(data.color(world, facing).extend(1.0).to_array());
+    }
     if material.unlit && material.shadow_catcher.is_none() {
         let premultiplied = albedo * alpha;
         return Some([premultiplied.x, premultiplied.y, premultiplied.z, alpha]);

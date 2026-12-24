@@ -10,6 +10,7 @@ use glam::{Mat3, Mat4, Vec2, Vec3, Vec4};
 use wgpu::util::DeviceExt;
 
 use crate::contact::{self, Contact, local_bounds};
+use crate::data::data_scene;
 use crate::env_map::EnvMap;
 use crate::error::{Error, Result};
 use crate::lut::Lut3D;
@@ -22,8 +23,9 @@ use crate::render::{
 };
 use crate::scene::{
     AlphaMode, Blending, Dof, Environment, Fog, Instance, LightKind, MAX_LIGHTS, MAX_SHADER_UNIFORMS, Material, Mesh,
-    Object, PostFx, Scene, ShaderMaterial, ShaderUniformKind, Ssao, Texture, TextureFilter, TextureWrap, ToneMapping,
-    check_clip_plane, check_lights, check_points, check_sprite, check_transform, linear_to_srgb, rect_area_basis,
+    Object, Output, PostFx, Scene, ShaderMaterial, ShaderUniformKind, Ssao, Texture, TextureFilter, TextureWrap,
+    ToneMapping, check_clip_plane, check_lights, check_points, check_sprite, check_transform, linear_to_srgb,
+    rect_area_basis,
 };
 use crate::shade::project;
 use crate::shadow::{self, DepthBias, MAX_LAYERS};
@@ -1405,6 +1407,8 @@ impl GpuRenderer {
     }
 
     pub fn encode_and_submit(&self, scene: &Scene, width: u32, height: u32) -> Result<GpuImage> {
+        let data = data_scene(scene, height, true)?;
+        let scene = data.as_ref().unwrap_or(scene);
         let (samples, factor) = self.scene_sample_config(scene, width, height)?;
         let prepared = self.prepare(scene, (width, height), samples, factor)?;
         let output = self.output(width, height);
@@ -1427,8 +1431,15 @@ impl GpuRenderer {
         if rest.is_empty() {
             return self.encode_and_submit(first, width, height);
         }
+        let center = scenes[scenes.len() / 2];
+        if center.output.is_middle_frame_only() {
+            return self.encode_and_submit(center, width, height);
+        }
+        let data = scenes.iter().map(|scene| data_scene(scene, height, true)).collect::<Result<Vec<_>>>()?;
+        let scenes: Vec<&Scene> =
+            scenes.iter().zip(&data).map(|(&scene, data)| data.as_ref().unwrap_or(scene)).collect();
         let mut prepared_scenes = Vec::with_capacity(scenes.len());
-        for &scene in scenes {
+        for &scene in &scenes {
             let (samples, factor) = self.scene_sample_config(scene, width, height)?;
             let prepared = self.prepare(scene, (width, height), samples, factor)?;
             prepared_scenes.push((scene, samples, factor, prepared));
@@ -7046,11 +7057,17 @@ fn tone_uniform_with_opts(
     let mut out = [0u8; TONE_BYTES];
     let mut tone = SliceBytes::new(&mut out);
     tone.vec4(scene.background.unwrap_or(Vec4::ZERO));
-    let mode = match scene.tone_mapping {
-        ToneMapping::Aces => 0,
-        ToneMapping::Neutral => 1,
-        ToneMapping::Linear => 2,
-        ToneMapping::AgX => 3,
+    let mode = match scene.output {
+        Output::Color => match scene.tone_mapping {
+            ToneMapping::Aces => 0,
+            ToneMapping::Neutral => 1,
+            ToneMapping::Linear => 2,
+            ToneMapping::AgX => 3,
+        },
+        Output::Depth { .. } => 4,
+        Output::Normal => 5,
+        Output::ObjectId => 6,
+        Output::Matte { .. } => 7,
     };
     let sky = allow_sky && scene.background_environment && scene.env_map.is_some();
     let backdrop = if sky { 2 } else { u32::from(scene.background.is_some()) };

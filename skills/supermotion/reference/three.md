@@ -49,6 +49,35 @@ Every prop of `Scene3D` and of the 3D components takes a value or a function ret
 - **Lens instead of angles:** `camera={{ position, target, focalLength: 50, sensorWidth: 36, fStop: 1.8 }}`. `focalLength` and `sensorWidth` (default `36`) are millimetres; the vertical field of view comes from them and the picture's aspect (50 mm at 16:9 is 22.9°). `fStop` needs `dof={{ focusDistance }}` and sets the aperture, taking one world unit as one metre; `maxBlur` still caps the blur. Give `fov` or `focalLength`, and `aperture` or `fStop`, not both. `sceneDesc` does not know the picture size, so a `focalLength` camera there is an error; `sceneTexture` works.
 - **Tone mapping:** `"aces"` (default, filmic AP1 RRT+ODT, rich contrast on dark studio scenes), `"neutral"` (Khronos PBR Neutral, preserves brand hues on light grounds, crushes darks below `#505050`), `"agx"` (very bright light rolls off softly towards white instead of saturating; flatter than `aces`), `"linear"` (exact hex match for unlit/emissive graphics). Multiply `exposure` (default `1`) to fine-tune.
 
+### Side outputs: depth, normals, ids and mattes
+
+`output` on `Scene3D` (or in a `sceneDesc` scene) draws data about the front-most surface in place of the picture. Give surfaces an id with `objectId={1..255}` on any object or `Group3D`; children inherit it and their own wins.
+
+| `output` | Picture |
+|---|---|
+| `"color"` (default) | The normal render |
+| `{ kind: "depth", near, far }` | Grey by distance along the view: black at `near`, white at `far` and for the background |
+| `"normal"` | View-space normal as `n·0.5+0.5`; transparent background |
+| `"objectId"` | Grey level equal to the id, background `0`, never anti-aliased |
+| `{ kind: "matte", ids: [1] }` | White, with alpha equal to the visible coverage of those ids |
+
+The result is an ordinary image, so a `Layer` matte or a shader effect can read it. Text behind an object is the scene, then the text, then the same scene again masked by its matte:
+
+```tsx
+<Scene3D width={1280} height={720} camera={camera}>{objects}</Scene3D>
+<Title />
+<Layer matte={{ element: <Scene3D width={1280} height={720} camera={camera} output={{ kind: "matte", ids: [1] }}>{objects}</Scene3D> }}>
+  <Scene3D width={1280} height={720} camera={camera}>{objects}</Scene3D>
+</Layer>
+```
+
+- Lights, shadows, fog, bloom, ambient occlusion, depth of field, `post` and tone mapping do not apply.
+- A surface under half opacity is not there; shadow catchers and contact shadows never are.
+- Eight bits of depth are coarse: keep `near` and `far` close around the subject.
+- With `motionBlur`, depth, normal and id use the middle sub-frame; a matte is blurred.
+- A `shaderMaterial` is drawn as a solid surface (its `discard` and alpha are not seen); one with `vertexWgsl` is an error.
+- Each output draws the scene once more.
+
 ### Clamped 2-Line `projectToScreen` Callouts
 Always check visibility (`!Number.isNaN(pt.depth)`) and clamp label coordinates inside safe margins (`96 pt` at 1080p) so callouts never clip or orphan their leader line:
 
@@ -108,7 +137,7 @@ Format callouts as crisp 2-line spec badges (`TITLE` uppercase mono + `MATERIAL 
 | `materials` | `Record<"chrome" \| "gold" \| "plastic" \| "matte" \| "glass", Material3D>` | Built-in PBR presets. `glass` is real transmission (`transmission: 1, ior: 1.5, thickness: 0.5`): it refracts the opaque scene and the backdrop on both renderers, casts no shadow, and does not show other glass behind it. For see-through tint without refraction use `{ color, opacity }`. |
 | `shaderMaterial` | `(wgsl, options?) => Material3D` | Builds a custom WGSL fragment material (`fn shade_custom(input: CustomInput) -> vec4f`) with `time`, up to 16 `uniforms`, `vertexWgsl`, `transparent`, `blending`, `doubleSided`, `map`, `clipPlane`, `wireframe`, and `flatShading` (GPU renderer only). |
 
-Types: `Vec2`, `Vec3`, `ColorInput3D`, `Blending3D`, `Camera3D` (`position`, `target`, `up?`, `fov?`, `focalLength?`, `sensorWidth?`, `fStop?`, `orthoHeight?`, `near?`, `far?`), `ModelCamera3D` (`src`, `camera?` and the props under "glTF cameras"), `AnimationLayer3D` (`clip`, `time`, `loop?`, `weight?`, `additive?`), `ModelInfo3D`, `Material3D` (`color`, `metalness`, `roughness`, `clearcoat`, `clearcoatRoughness`, `sheen`, `sheenColor`, `sheenRoughness`, `toonSteps`, `anisotropy`, `anisotropyRotation`, `iridescence`, `iridescenceIor`, `iridescenceThickness`, `iridescenceThicknessMin`, `specular`, `specularColor`, `transmission`, `ior`, `dispersion`, `thickness`, `attenuationColor`, `attenuationDistance`, `emissive`, `emissiveIntensity`, `emissiveFromColor`, `opacity`, `wireframe`, `flatShading`, `doubleSided`, `unlit`, `blending`, `alphaMode`, `alphaCutoff`, `map`, `emissiveMap`, `normalMap`, `roughnessMap`, `metalRoughMap`, `aoMap`, `clearcoatMap`, `clearcoatRoughnessMap`, `clearcoatNormalMap`, `sheenColorMap`, `sheenRoughnessMap`, `iridescenceMap`, `iridescenceThicknessMap`, `anisotropyMap`, `transmissionMap`, `thicknessMap`, `specularMap`, `specularColorMap`, `shadowCatcher`, `clipPlane`, `shader`), `ShaderMaterial3D`, `ShaderMaterialOptions3D`, `ShaderUniformValue3D`, `TextureSource3D`, `TextureWrap3D` (`"repeat" | "clamp" | "mirror"`), `TextureFilter3D` (`"linear" | "nearest"`), `AlphaMode3D` (`"auto" | "opaque" | "mask" | "blend"`), `SvgEmbed3D`, `Instances3D`, `Sdf3DProps`, `SdfNode3D`, `SdfColor3D`, `SdfColorStop3D`, `SdfColorZone3D`, `GridHelper3DProps`, `AxesHelper3DProps`, `Points3DProps`, `Sprite3DProps`, `Reflector3DProps`, `Edges3DProps`, `LineSegments3DProps`, `ContactShadows3DProps`, `Scene3DDesc`, `LightDesc3D`, `ObjectDesc3D`, `Geometry`, `Environment3D` (`"studio" | "sunset" | "night" | "none" | { src: string }`), `ToneMapping3D` (`"aces" | "neutral" | "agx" | "linear"`), `Fog3D`, `Bloom3D`, `Ssao3D`, `Dof3D`, `MotionBlur3D`, `PostFx3D`, `ShadowFlags3D`, `ScreenPoint`.
+Types: `Vec2`, `Vec3`, `ColorInput3D`, `Blending3D`, `Camera3D` (`position`, `target`, `up?`, `fov?`, `focalLength?`, `sensorWidth?`, `fStop?`, `orthoHeight?`, `near?`, `far?`), `ModelCamera3D` (`src`, `camera?` and the props under "glTF cameras"), `AnimationLayer3D` (`clip`, `time`, `loop?`, `weight?`, `additive?`), `ModelInfo3D`, `Material3D` (`color`, `metalness`, `roughness`, `clearcoat`, `clearcoatRoughness`, `sheen`, `sheenColor`, `sheenRoughness`, `toonSteps`, `anisotropy`, `anisotropyRotation`, `iridescence`, `iridescenceIor`, `iridescenceThickness`, `iridescenceThicknessMin`, `specular`, `specularColor`, `transmission`, `ior`, `dispersion`, `thickness`, `attenuationColor`, `attenuationDistance`, `emissive`, `emissiveIntensity`, `emissiveFromColor`, `opacity`, `wireframe`, `flatShading`, `doubleSided`, `unlit`, `blending`, `alphaMode`, `alphaCutoff`, `map`, `emissiveMap`, `normalMap`, `roughnessMap`, `metalRoughMap`, `aoMap`, `clearcoatMap`, `clearcoatRoughnessMap`, `clearcoatNormalMap`, `sheenColorMap`, `sheenRoughnessMap`, `iridescenceMap`, `iridescenceThicknessMap`, `anisotropyMap`, `transmissionMap`, `thicknessMap`, `specularMap`, `specularColorMap`, `shadowCatcher`, `clipPlane`, `shader`), `ShaderMaterial3D`, `ShaderMaterialOptions3D`, `ShaderUniformValue3D`, `TextureSource3D`, `TextureWrap3D` (`"repeat" | "clamp" | "mirror"`), `TextureFilter3D` (`"linear" | "nearest"`), `AlphaMode3D` (`"auto" | "opaque" | "mask" | "blend"`), `SvgEmbed3D`, `Instances3D`, `Sdf3DProps`, `SdfNode3D`, `SdfColor3D`, `SdfColorStop3D`, `SdfColorZone3D`, `GridHelper3DProps`, `AxesHelper3DProps`, `Points3DProps`, `Sprite3DProps`, `Reflector3DProps`, `Edges3DProps`, `LineSegments3DProps`, `ContactShadows3DProps`, `Scene3DDesc`, `LightDesc3D`, `ObjectDesc3D`, `Geometry`, `Environment3D` (`"studio" | "sunset" | "night" | "none" | { src: string }`), `ToneMapping3D` (`"aces" | "neutral" | "agx" | "linear"`), `Output3D`, `Fog3D`, `Bloom3D`, `Ssao3D`, `Dof3D`, `MotionBlur3D`, `PostFx3D`, `ShadowFlags3D`, `ScreenPoint`.
 
 ## 4. PBR Look, Materials, Nested Textures, Fog, Bloom, Depth of Field, Post-Processing & glTF
 

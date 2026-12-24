@@ -181,12 +181,30 @@ fn fs_accum(@builtin(position) position: vec4f) -> @location(0) vec4f {
     return pixel * tone.grade.z;
 }
 
+fn data_bytes(average: vec4f) -> vec4f {
+    var out = vec4f(average.xyz, 1.0);
+    if tone.info.z == 4u {
+        out = vec4f(vec3f(average.x + (1.0 - average.w)), 1.0);
+    } else if tone.info.z == 5u {
+        out = vec4f(0.0);
+        if average.w > 0.0 {
+            out = vec4f(average.xyz / average.w, average.w);
+        }
+    } else if tone.info.z == 7u {
+        out = vec4f(1.0, 1.0, 1.0, average.x);
+    }
+    return round(clamp(out, vec4f(0.0), vec4f(1.0)) * 255.0) / 255.0;
+}
+
 @fragment
 fn fs_main(@builtin(position) position: vec4f) -> @location(0) vec4f {
     let factor = tone.info.y;
     let rad_size = vec2f(textureDimensions(radiance));
     let uv = position.xy * f32(factor) / rad_size;
     let average = resolved_pixel(position);
+    if tone.info.z >= 4u {
+        return data_bytes(average);
+    }
     var light = average.xyz * tone.grade.x;
     var alpha = average.w;
     if tone.info.w != 0u {

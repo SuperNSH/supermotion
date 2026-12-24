@@ -189,6 +189,29 @@ fn a_focal_length_camera_frames_like_its_field_of_view_and_f_stop_blurs() {
 }
 
 #[test]
+fn a_side_output_reaches_a_2d_effect_byte_for_byte_and_a_matte_puts_text_behind_an_object() {
+    let stage = Stage::new();
+    let draw = |id: &str, renderer, workers| {
+        let frames = stage.render("outputs.tsx", id, |job| {
+            job.renderer = renderer;
+            job.concurrency = Some(workers);
+        });
+        frames.expect("renders").into_iter().next().expect("a frame")
+    };
+    let renderers = if have_gpu() { vec![Renderer::Cpu, Renderer::Gpu] } else { vec![Renderer::Cpu] };
+    for renderer in renderers {
+        let ids = draw("ids", renderer, 1);
+        assert!(ids == draw("ids", renderer, 4), "{renderer:?}");
+        assert_eq!(pixel(&ids, 32, 32), [37, 37, 37], "{renderer:?}: the group's id");
+        assert_eq!(pixel(&ids, 58, 32), [200, 200, 200], "{renderer:?}: the mesh's own id");
+        assert_eq!(pixel(&ids, 2, 2), [0, 0, 0], "{renderer:?}");
+        let behind = draw("behind", renderer, 1);
+        assert_eq!(pixel(&behind, 32, 32), [255, 0, 0], "{renderer:?}: the box hides the bar");
+        assert_eq!(pixel(&behind, 8, 32), [0, 255, 0], "{renderer:?}: the bar shows beside it");
+    }
+}
+
+#[test]
 fn grid_helper_paints_its_centre_lines_in_color_center() {
     let stage = Stage::new();
     let frames = stage.render("grid.tsx", "grid", |_| {}).expect("renders");

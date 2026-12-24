@@ -1,5 +1,6 @@
 mod cache;
 mod contact;
+mod data;
 mod env_map;
 mod error;
 mod extrude;
@@ -46,8 +47,8 @@ pub use model::{ClipInfo, ClipLayer, ModelAsset, ModelInfo, Posing, Selector};
 pub use render::{Image, render, render_scenes};
 pub use scene::{
     AlphaMode, Blending, Bloom, Camera, Dof, Environment, Fog, Instance, Light, LightKind, MAX_SHADER_BYTES,
-    MAX_SHADER_UNIFORMS, Material, Mesh, MotionBlur, Object, PostFx, Scene, ShaderMaterial, ShaderUniformKind, Ssao,
-    Texture, TextureFilter, TextureWrap, ToneMapping, linear_to_srgb, srgb_color, srgb_to_linear,
+    MAX_SHADER_UNIFORMS, Material, Mesh, MotionBlur, Object, Output, PostFx, Scene, ShaderMaterial, ShaderUniformKind,
+    Ssao, Texture, TextureFilter, TextureWrap, ToneMapping, linear_to_srgb, srgb_color, srgb_to_linear,
 };
 pub use sdf::{
     DEFAULT_SDF_RESOLUTION, MAX_SDF_RESOLUTION, MIN_SDF_RESOLUTION, SdfColor, SdfColorZone, SdfNode, SdfOptions,

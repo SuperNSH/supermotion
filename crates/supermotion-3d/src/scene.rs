@@ -903,6 +903,7 @@ pub struct Material {
     pub attenuation_color: Vec3,
     pub attenuation_distance: f32,
     pub shader: Option<ShaderMaterial>,
+    pub(crate) data: Option<crate::data::DataShade>,
 }
 
 impl Default for Material {
@@ -958,6 +959,7 @@ impl Default for Material {
             attenuation_color: Vec3::ONE,
             attenuation_distance: f32::INFINITY,
             shader: None,
+            data: None,
         }
     }
 }
@@ -1379,6 +1381,39 @@ pub enum Object {
     },
 }
 
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum Output {
+    #[default]
+    Color,
+    Depth {
+        near: f32,
+        far: f32,
+    },
+    Normal,
+    ObjectId,
+    Matte {
+        ids: Vec<u8>,
+    },
+}
+
+impl Output {
+    pub(crate) fn is_middle_frame_only(&self) -> bool {
+        matches!(self, Self::Depth { .. } | Self::Normal | Self::ObjectId)
+    }
+
+    pub(crate) fn check(&self) -> Result<()> {
+        match self {
+            Self::Depth { near, far } if !(near.is_finite() && far.is_finite() && *near >= 0.0 && far > near) => {
+                Err(Error::new(format!("Scene3D: output depth needs 0 <= near < far, not near {near} and far {far}")))
+            }
+            Self::Matte { ids } if ids.is_empty() || ids.contains(&0) => {
+                Err(Error::new("Scene3D: output matte needs ids from 1 to 255"))
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ToneMapping {
     #[default]
@@ -1734,6 +1769,8 @@ pub struct Scene {
     pub dof: Option<Dof>,
     pub post: Option<PostFx>,
     pub motion_blur: Option<MotionBlur>,
+    pub output: Output,
+    pub object_ids: Vec<u8>,
 }
 
 impl Default for Scene {
@@ -1760,6 +1797,8 @@ impl Default for Scene {
             dof: None,
             post: None,
             motion_blur: None,
+            output: Output::Color,
+            object_ids: Vec::new(),
         }
     }
 }

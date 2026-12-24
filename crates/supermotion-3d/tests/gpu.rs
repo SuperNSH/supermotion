@@ -2,12 +2,12 @@
 
 use std::sync::Arc;
 
-use glam::{Mat4, Vec3, Vec4};
+use glam::{Mat4, Vec2, Vec3, Vec4};
 use supermotion_3d::gpu::{GpuRenderer, render_gpu};
 use supermotion_3d::{
     AlphaMode, Blending, Bloom, Dof, Environment, Fog, FontBook, Image, Instance, Light, LightKind, Material, Mesh,
-    Object, PostFx, Result, Scene, Ssao, Text3DOptions, Texture, TextureFilter, TextureWrap, ToneMapping, lathe_mesh,
-    primitive, render, srgb_color, text_mesh,
+    Object, Output, PostFx, Result, Scene, Ssao, Text3DOptions, Texture, TextureFilter, TextureWrap, ToneMapping,
+    lathe_mesh, primitive, render, srgb_color, text_mesh,
 };
 
 // why: Dx12's software adapter hangs, and Mesa's crashes, when test threads open and drop devices concurrently.
@@ -261,6 +261,64 @@ fn the_gpu_renderer_matches_the_cpu_on_fog_bloom_tone_mapping_and_a_shadow_catch
         handles.into_iter().map(|handle| handle.join().expect("a thread")).collect()
     });
     assert!(hashes.iter().all(|hash| *hash == one), "four threads paint the bytes one does");
+    Ok(())
+}
+
+#[test]
+fn the_gpu_renderer_matches_the_cpu_on_every_side_output() -> Result<()> {
+    let Some((device, queue)) = device() else {
+        return Ok(());
+    };
+    let outputs =
+        [Output::Depth { near: 2.0, far: 9.0 }, Output::Normal, Output::ObjectId, Output::Matte { ids: vec![2] }];
+    let mut scene = Scene::default();
+    scene.camera.position = Vec3::new(1.5, 1.5, 4.5);
+    scene.antialias = 2;
+    let turned = Mat4::from_translation(Vec3::new(0.0, 0.0, 0.6)) * Mat4::from_rotation_y(0.5);
+    scene.objects = vec![
+        mesh("box", &[1.0, 1.0, 1.0], turned, Material::default())?,
+        mesh("sphere", &[1.0, 32.0, 16.0], Mat4::from_translation(Vec3::new(-0.5, 0.0, -1.0)), Material::default())?,
+        Object::Line {
+            points: vec![Vec3::new(-2.0, 1.3, 0.0), Vec3::new(2.0, 1.3, 0.0)],
+            width: 0.2,
+            color: Vec4::ONE,
+            matrix: Mat4::IDENTITY,
+        },
+        Object::Sprite {
+            position: Vec3::new(1.2, -0.8, 0.5),
+            size: Vec2::splat(0.8),
+            center: Vec2::splat(0.5),
+            rotation: 0.3,
+            color: Vec4::ONE,
+            size_attenuation: true,
+            blending: Blending::Normal,
+            depth_test: true,
+            texture: None,
+            matrix: Mat4::IDENTITY,
+        },
+    ];
+    scene.object_ids = vec![1, 2, 3, 4];
+    for (output, antialias) in outputs.iter().flat_map(|output| [(output, 1), (output, 2)]) {
+        scene.output = output.clone();
+        scene.antialias = antialias;
+        let cpu = render(&scene, 160, 120, 0)?;
+        let gpu = gpu_image(&device, &queue, &scene, 160, 120);
+        let off = cpu
+            .rgba
+            .chunks(4)
+            .zip(gpu.rgba.chunks(4))
+            .filter(|(a, b)| a.iter().zip(*b).any(|(x, y)| x.abs_diff(*y) > 1))
+            .count();
+        let similar = ssim(&cpu.rgba, &gpu.rgba, 160, 120);
+        eprintln!("{output:?} antialias {antialias}: {off} pixels off, SSIM {similar:.5}");
+        assert!(similar >= 0.98, "{output:?} antialias {antialias}: SSIM {similar:.5}");
+        if antialias == 1 || *output == Output::ObjectId {
+            assert!(off <= 20, "{output:?} antialias {antialias}: {off} pixels differ");
+        }
+        let renderer = GpuRenderer::new(&device, &queue)?;
+        let blurred = renderer.encode_and_submit_scenes(&[&scene, &scene, &scene], 160, 120)?.read(&device, &queue)?;
+        assert!(psnr(&blurred.rgba, &gpu.rgba) >= 48.0, "{output:?}: motion blur of a still scene changes it");
+    }
     Ok(())
 }
 

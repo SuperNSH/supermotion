@@ -2,8 +2,9 @@ use std::sync::Arc;
 
 use glam::{Mat4, Vec3, Vec4};
 use supermotion_3d::{
-    Assets, Bloom, Dof, Environment, Fog, Image, Light, LightKind, Material, ModelPart, Object, PostFx, Result, Scene,
-    Ssao, Texture, ToneMapping, linear_to_srgb, parse_scene, primitive, render, srgb_color, srgb_to_linear,
+    Assets, Bloom, Dof, Environment, Fog, Image, Light, LightKind, Material, ModelPart, Object, Output, PostFx, Result,
+    Scene, Ssao, Texture, ToneMapping, linear_to_srgb, parse_scene, primitive, render, render_scenes, srgb_color,
+    srgb_to_linear,
 };
 
 #[path = "support/look_scene.rs"]
@@ -74,6 +75,99 @@ fn agx_tone_mapping_rolls_a_bright_ramp_off_to_the_recorded_values() -> Result<(
         assert!(!near(agx, aces, 4), "exposure {exposure}: ACES gives {aces:?}, AgX {agx:?}");
         assert_eq!(render(&scene, 64, 64, 4)?.rgba, render(&scene, 64, 64, 1)?.rgba);
     }
+    Ok(())
+}
+
+fn solid(shape: &str, args: &[f32], matrix: Mat4, material: Material) -> Result<Object> {
+    Ok(Object::Mesh { mesh: Arc::new(primitive(shape, args)?), matrix, material })
+}
+
+fn two_boxes(output: Output) -> Result<Scene> {
+    let mut scene = Scene::default();
+    scene.camera.position = Vec3::new(0.0, 0.0, 5.0);
+    scene.camera.target = Vec3::ZERO;
+    scene.antialias = 4;
+    scene.objects = vec![
+        solid("box", &[1.0, 1.0, 1.0], Mat4::from_translation(Vec3::new(0.0, 0.0, 0.5)), Material::default())?,
+        solid("box", &[3.0, 3.0, 1.0], Mat4::from_translation(Vec3::new(0.0, 0.0, -1.0)), Material::default())?,
+    ];
+    scene.object_ids = vec![1, 2];
+    scene.output = output;
+    Ok(scene)
+}
+
+fn both_counts(scene: &Scene) -> Result<Image> {
+    let image = render(scene, 64, 64, 1)?;
+    assert_eq!(image.rgba, render(scene, 64, 64, 4)?.rgba);
+    Ok(image)
+}
+
+#[test]
+fn the_object_id_output_names_the_front_most_surface_without_smoothing() -> Result<()> {
+    let image = both_counts(&two_boxes(Output::ObjectId)?)?;
+    assert_eq!(pixel(&image, 32, 32), [1, 1, 1, 255]);
+    assert_eq!(pixel(&image, 16, 32), [2, 2, 2, 255]);
+    assert_eq!(pixel(&image, 1, 1), [0, 0, 0, 255]);
+    let odd = image.rgba.as_chunks::<4>().0.iter().find(|p| p[0] > 2 || p[3] != 255);
+    assert_eq!(odd, None, "an id is never blended");
+    Ok(())
+}
+
+#[test]
+fn a_matte_is_transparent_where_the_chosen_object_is_hidden() -> Result<()> {
+    let image = both_counts(&two_boxes(Output::Matte { ids: vec![2] })?)?;
+    assert_eq!(pixel(&image, 32, 32)[3], 0, "box 2 is behind box 1 here");
+    assert_eq!(pixel(&image, 16, 32), [255, 255, 255, 255]);
+    assert_eq!(pixel(&image, 1, 1)[3], 0);
+    Ok(())
+}
+
+#[test]
+fn the_depth_output_is_black_near_and_white_far_and_behind() -> Result<()> {
+    let image = both_counts(&two_boxes(Output::Depth { near: 3.0, far: 7.0 })?)?;
+    assert_eq!(pixel(&image, 32, 32), [64, 64, 64, 255], "the front face is 4 from the camera");
+    assert_eq!(pixel(&image, 16, 32), [159, 159, 159, 255], "the back face is 5.5 from the camera");
+    assert_eq!(pixel(&image, 1, 1), [255, 255, 255, 255]);
+    Ok(())
+}
+
+#[test]
+fn the_normal_output_is_the_view_space_normal_as_a_colour() -> Result<()> {
+    let mut scene = two_boxes(Output::Normal)?;
+    scene.lights = vec![sun()];
+    let image = both_counts(&scene)?;
+    assert_eq!(pixel(&image, 32, 32), [128, 128, 255, 255]);
+    assert_eq!(pixel(&image, 1, 1), [0, 0, 0, 0]);
+    Ok(())
+}
+
+#[test]
+fn a_mostly_clear_surface_is_ignored_and_lines_still_count() -> Result<()> {
+    let mut scene = two_boxes(Output::ObjectId)?;
+    let mut glass = Material::default();
+    glass.color.w = 0.4;
+    scene.objects.push(solid("box", &[1.0, 1.0, 0.1], Mat4::from_translation(Vec3::new(0.0, 0.0, 2.0)), glass)?);
+    scene.objects.push(Object::Line {
+        points: vec![Vec3::new(-2.0, 1.2, 1.0), Vec3::new(2.0, 1.2, 1.0)],
+        width: 0.3,
+        color: Vec4::ONE,
+        matrix: Mat4::IDENTITY,
+    });
+    scene.object_ids.extend([3, 4]);
+    let image = render(&scene, 64, 64, 1)?;
+    assert_eq!(pixel(&image, 32, 32), [1, 1, 1, 255]);
+    assert!(image.rgba.as_chunks::<4>().0.iter().any(|p| p[0] == 4), "the line has its own id");
+    assert!(!image.rgba.as_chunks::<4>().0.iter().any(|p| p[0] == 3));
+    Ok(())
+}
+
+#[test]
+fn a_motion_blurred_data_output_is_the_middle_sub_frame() -> Result<()> {
+    let middle = two_boxes(Output::ObjectId)?;
+    let mut early = middle.clone();
+    early.objects.truncate(1);
+    let image = render_scenes(&[&early, &middle, &early], 64, 64, 1)?;
+    assert_eq!(image.rgba, render(&middle, 64, 64, 1)?.rgba);
     Ok(())
 }
 

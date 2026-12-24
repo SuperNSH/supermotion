@@ -4,13 +4,14 @@ use std::sync::{Arc, OnceLock};
 use glam::{Mat3, Mat4, Vec2, Vec3, Vec4};
 
 use crate::contact::{Contact, ContactMap};
+use crate::data::{self, data_scene};
 use crate::env_map::EnvMap;
 use crate::error::{Error, Result};
 use crate::parallel;
 use crate::raster::{self, Drawing, Overlay, Pass, ReflectorTarget, Screen, TILE, Tile, TileSamples, View, WVertex};
 use crate::refraction::{Mip, Refraction};
 use crate::scene::{
-    AlphaMode, Blending, Bloom, Camera, Dof, Fog, Light, Material, Mesh, Object, PostFx, Scene, Ssao, Texture,
+    AlphaMode, Blending, Bloom, Camera, Dof, Fog, Light, Material, Mesh, Object, Output, PostFx, Scene, Ssao, Texture,
     ToneMapping, check_clip_plane, check_contact_shadows, check_lights, check_points, check_reflector, check_sprite,
     check_transform, linear_to_srgb,
 };
@@ -38,7 +39,12 @@ fn check_image_size(width: u32, height: u32) -> Result<()> {
 }
 
 pub fn render(scene: &Scene, width: u32, height: u32, threads: usize) -> Result<Image> {
+    let data = data_scene(scene, height, false)?;
+    let scene = data.as_ref().unwrap_or(scene);
     let (radiance, look, active_post) = render_radiance(scene, width, height, threads)?;
+    if scene.output != Output::Color {
+        return Ok(data::encode(&radiance, (width, height), &scene.output));
+    }
     let image = finish(&radiance, (width, height), look, scene.bloom, threads);
     Ok(match active_post {
         Some(post) => apply_post(&image, &post, threads),
@@ -53,11 +59,16 @@ pub fn render_scenes(scenes: &[&Scene], width: u32, height: u32, threads: usize)
     if rest.is_empty() {
         return render(first, width, height, threads);
     }
+    let center = scenes[scenes.len() / 2];
+    if center.output.is_middle_frame_only() {
+        return render(center, width, height, threads);
+    }
     check_image_size(width, height)?;
     let weight = 1.0 / scenes.len() as f32;
     let mut accum = vec![[0.0f32; 4]; width as usize * height as usize];
     for &scene in scenes {
-        let (radiance, look, _) = render_radiance(scene, width, height, threads)?;
+        let data = data_scene(scene, height, false)?;
+        let (radiance, look, _) = render_radiance(data.as_ref().unwrap_or(scene), width, height, threads)?;
         if look.sky.is_some() {
             let folded = snapshot(&radiance, &look, (width, height));
             for (dst, src) in accum.iter_mut().zip(&folded) {
@@ -75,7 +86,9 @@ pub fn render_scenes(scenes: &[&Scene], width: u32, height: u32, threads: usize)
             }
         }
     }
-    let center = scenes[scenes.len() / 2];
+    if center.output != Output::Color {
+        return Ok(data::encode(&accum, (width, height), &center.output));
+    }
     let final_look =
         Look { tone: center.tone_mapping, exposure: center.exposure, background: center.background, sky: None };
     let active_post = center.post.as_ref().filter(|post| post.is_active());
