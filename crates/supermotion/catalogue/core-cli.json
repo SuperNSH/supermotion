@@ -1,0 +1,1100 @@
+[
+  {
+    "name": "AbsoluteFill",
+    "kind": "component",
+    "one_line": "A box covering the whole frame with position absolute, used to stack layers on top of each other. Takes children and style.",
+    "plain": ["full screen layer", "fill the whole frame", "stack layers", "overlay container", "full size background box", "absolute positioned wrapper"],
+    "technical": [],
+    "related": ["Sequence", "Img", "ThemeProvider"],
+    "example": "<AbsoluteFill style={{ background: \"#111\" }}>{children}</AbsoluteFill>"
+  },
+  {
+    "name": "Audio",
+    "kind": "component",
+    "one_line": "Plays an audio file from src in the composition from a frame, with trimStart, trimEnd and loop. Draws nothing.",
+    "plain": ["add background music", "play a sound effect", "mp3 or wav file", "loop a music bed"],
+    "technical": ["voice over track", "trim an audio clip"],
+    "related": ["Sequence", "cli:audio analyze", "cli:voice"],
+    "example": "<Audio src=\"music.mp3\" from={30} loop />"
+  },
+  {
+    "name": "Composition",
+    "kind": "component",
+    "one_line": "Registers one composition by id with its size, fps, length and component for the CLI; calculateMetadata can set size or length.",
+    "plain": ["register a video", "set video size and length", "make a renderable scene", "set frame rate and resolution"],
+    "technical": ["named composition", "fps and duration setup"],
+    "related": ["Still", "Sequence", "cli:compositions", "cli:render"],
+    "example": "<Composition id=\"intro\" width={1920} height={1080} fps={30} durationInFrames={150} component={Intro} />"
+  },
+  {
+    "name": "Ease",
+    "kind": "function",
+    "one_line": "Extra easing curves: quart, quint, expo, bounce, back(s), elastic(bounciness) and steps(n).",
+    "plain": ["stepped animation", "quartic ease", "anticipation motion"],
+    "technical": ["bounce easing", "elastic easing", "overshoot easing"],
+    "related": ["Easing", "interpolate", "spring"],
+    "example": "interpolate(frame(), [0, 24], [0, 1], { easing: Ease.bounce })"
+  },
+  {
+    "name": "Ease.back",
+    "kind": "function",
+    "one_line": "Back curve: pulls slightly past the start before moving on, with an overshoot amount s (default 1.70158).",
+    "plain": ["anticipation motion", "pull back before moving", "wind up then go"],
+    "technical": ["overshoot easing", "back easing", "anticipation wind up easing"],
+    "related": ["Ease.elastic", "Ease.bounce"],
+    "example": "interpolate(frame(), [0, 24], [0, 1], { easing: Ease.back(1.2) })"
+  },
+  {
+    "name": "Ease.bounce",
+    "kind": "function",
+    "one_line": "Bounce-out curve: overshoots the target and bounces a few times before it settles.",
+    "plain": ["bounce effect", "bouncy landing", "ball drop bounce", "boing animation", "bounce to rest"],
+    "technical": ["bouncing ball easing"],
+    "related": ["Ease.elastic", "spring"],
+    "example": "interpolate(frame(), [0, 24], [0, 1], { easing: Ease.bounce })"
+  },
+  {
+    "name": "Ease.elastic",
+    "kind": "function",
+    "one_line": "Elastic curve that wobbles past the target and oscillates before it stops, with a bounciness amount (default 1).",
+    "plain": ["elastic wobble", "springy overshoot", "jelly wobble motion", "wiggle to a stop", "rubber band wobble"],
+    "technical": ["rubber band easing"],
+    "related": ["Ease.bounce", "spring"],
+    "example": "interpolate(frame(), [0, 24], [0, 1], { easing: Ease.elastic(1.5) })"
+  },
+  {
+    "name": "Ease.expo",
+    "kind": "function",
+    "one_line": "Exponential ease-in curve under the Ease name; zero at the start and a steep climb toward the end.",
+    "plain": ["expo ease", "accelerate sharply at the end", "launch motion curve"],
+    "technical": ["steep finish easing", "rocket style easing", "steep climb easing"],
+    "related": ["Easing.exp", "Ease.quint"],
+    "example": "interpolate(frame(), [0, 30], [0, 1], { easing: Ease.expo })"
+  },
+  {
+    "name": "Ease.quart",
+    "kind": "function",
+    "one_line": "Quartic ease-in curve (t to the fourth): slower start and a sharper finish than cubic.",
+    "plain": ["sharper acceleration", "fast finish curve", "t to the fourth curve"],
+    "technical": ["quartic easing", "strong ease in", "heavy ease in"],
+    "related": ["Ease.quint", "Easing.cubic"],
+    "example": "interpolate(frame(), [0, 30], [0, 1], { easing: Ease.quart })"
+  },
+  {
+    "name": "Ease.quint",
+    "kind": "function",
+    "one_line": "Quintic ease-in curve (t to the fifth): even sharper acceleration than quart.",
+    "plain": ["very strong acceleration", "sudden finish curve", "t to the fifth curve"],
+    "technical": ["quintic easing", "extreme ease in", "dramatic ease in"],
+    "related": ["Ease.quart", "Ease.expo"],
+    "example": "interpolate(frame(), [0, 30], [0, 1], { easing: Ease.quint })"
+  },
+  {
+    "name": "Ease.steps",
+    "kind": "function",
+    "one_line": "Stepped curve: n equal jumps instead of smooth motion; n must be a positive integer.",
+    "plain": ["stepped animation", "frame by frame jumps", "choppy motion", "stop motion steps", "discrete jumps", "pixel steps"],
+    "technical": [],
+    "related": ["Easing.linear", "Ease.expo"],
+    "example": "interpolate(frame(), [0, 30], [0, 1], { easing: Ease.steps(4) })"
+  },
+  {
+    "name": "Easing",
+    "kind": "function",
+    "one_line": "Object of easing curves (linear, quad, cubic, sin, exp, circle), plus bezier and in/out/inOut modifiers.",
+    "plain": ["animation timing curve", "motion curve function", "acceleration curve", "smooth movement curve"],
+    "technical": ["easing curves", "ease in and out"],
+    "related": ["Ease", "interpolate", "spring", "keyframes"],
+    "example": "interpolate(frame(), [0, 30], [0, 1], { easing: Easing.inOut(Easing.cubic) })"
+  },
+  {
+    "name": "Easing.bezier",
+    "kind": "function",
+    "one_line": "Builds a custom easing curve from two control points (x1, y1, x2, y2), like CSS cubic-bezier.",
+    "plain": ["own curve", "control point curve", "design your own ease"],
+    "technical": ["custom easing curve", "cubic bezier easing", "css cubic-bezier"],
+    "related": ["Easing.circle", "Easing.inOut"],
+    "example": "interpolate(frame(), [0, 30], [0, 1], { easing: Easing.bezier(0.2, 0, 0, 1) })"
+  },
+  {
+    "name": "Easing.circle",
+    "kind": "function",
+    "one_line": "Circular ease-in curve that follows the arc of a circle.",
+    "plain": ["arc motion curve", "curved acceleration", "circle shaped ease"],
+    "technical": ["circular easing", "round ease in", "circle ease in"],
+    "related": ["Easing.sin", "Easing.bezier"],
+    "example": "interpolate(frame(), [0, 30], [0, 1], { easing: Easing.circle })"
+  },
+  {
+    "name": "Easing.cubic",
+    "kind": "function",
+    "one_line": "Cubic ease-in curve: a slower start and stronger acceleration than quad.",
+    "plain": ["accelerating motion curve", "pick up speed"],
+    "technical": ["cubic easing", "strong ease in", "heavier ease in", "cubic ease in"],
+    "related": ["Easing.quad", "Easing.out", "Ease.quart"],
+    "example": "interpolate(frame(), [0, 30], [0, 1], { easing: Easing.cubic })"
+  },
+  {
+    "name": "Easing.exp",
+    "kind": "function",
+    "one_line": "Exponential ease-in curve: almost no motion at first, then a sharp rise to the end.",
+    "plain": ["sudden acceleration", "snap at the end", "explosive start curve"],
+    "technical": ["exponential easing", "dramatic ease in", "exp ease in"],
+    "related": ["Ease.expo", "Easing.cubic"],
+    "example": "interpolate(frame(), [0, 30], [0, 1], { easing: Easing.exp })"
+  },
+  {
+    "name": "Easing.in",
+    "kind": "function",
+    "one_line": "Returns the given easing unchanged; it exists to make ease-in explicit, so it does nothing on its own.",
+    "plain": ["accelerate only"],
+    "technical": ["ease in modifier", "explicit ease in", "start slow easing", "easing name in code", "ease in wrapper"],
+    "related": ["Easing.out", "Easing.inOut"],
+    "example": "interpolate(frame(), [0, 30], [0, 1], { easing: Easing.in(Easing.cubic) })"
+  },
+  {
+    "name": "Easing.inOut",
+    "kind": "function",
+    "one_line": "Makes an easing ease-in-out: slow at both ends, faster in the middle.",
+    "plain": ["smooth start and stop", "slow at both ends", "natural motion curve", "soft start and end"],
+    "technical": ["ease in and out", "ease in out curve"],
+    "related": ["Easing.out", "Easing.in", "Easing.bezier"],
+    "example": "interpolate(frame(), [0, 30], [0, 1], { easing: Easing.inOut(Easing.cubic) })"
+  },
+  {
+    "name": "Easing.linear",
+    "kind": "function",
+    "one_line": "Constant-speed easing: the value moves at the same rate from start to end.",
+    "plain": ["linear motion", "constant speed", "even movement", "straight line motion", "constant speed motion"],
+    "technical": ["no easing"],
+    "related": ["Easing.quad", "Easing.cubic", "interpolate"],
+    "example": "interpolate(frame(), [0, 30], [0, 1], { easing: Easing.linear })"
+  },
+  {
+    "name": "Easing.out",
+    "kind": "function",
+    "one_line": "Flips an easing so it decelerates: a fast start that slows to a stop.",
+    "plain": ["decelerate to a stop", "fast start slow end", "settle into place", "slow down at the end", "smooth stop"],
+    "technical": ["ease out"],
+    "related": ["Easing.in", "Easing.inOut", "Easing.cubic"],
+    "example": "interpolate(frame(), [0, 30], [0, 1], { easing: Easing.out(Easing.cubic) })"
+  },
+  {
+    "name": "Easing.quad",
+    "kind": "function",
+    "one_line": "Quadratic ease-in curve: a slow start that speeds up.",
+    "plain": ["quadratic ease", "gentle acceleration", "soft accelerate"],
+    "technical": ["slow start easing", "ease in curve", "quad ease in"],
+    "related": ["Easing.cubic", "Easing.out", "Easing.linear"],
+    "example": "interpolate(frame(), [0, 30], [0, 1], { easing: Easing.quad })"
+  },
+  {
+    "name": "Easing.sin",
+    "kind": "function",
+    "one_line": "Sine ease-in curve: a soft, gentle start.",
+    "plain": ["gentle start curve", "sinusoidal motion"],
+    "technical": ["sine easing", "soft ease in", "wave like easing", "sine ease in"],
+    "related": ["Easing.quad", "Easing.inOut"],
+    "example": "interpolate(frame(), [0, 30], [0, 1], { easing: Easing.sin })"
+  },
+  {
+    "name": "Freeze",
+    "kind": "component",
+    "one_line": "Holds its children on one fixed frame number, so a scene stops moving while time passes.",
+    "plain": ["freeze a frame", "hold a still picture", "pause animation at a frame", "stop motion on a scene", "hold the last frame", "freeze the clock"],
+    "technical": [],
+    "related": ["Loop", "Sequence", "Still"],
+    "example": "<Freeze frame={45}><Scene /></Freeze>"
+  },
+  {
+    "name": "Img",
+    "kind": "component",
+    "one_line": "Shows an image from src (a path or an ImageAsset) with a style, as a plain picture.",
+    "plain": ["show a picture", "place an image", "add a png or jpg", "insert a photo", "display an image file", "logo on screen"],
+    "technical": [],
+    "related": ["AbsoluteFill", "cli:capture", "Schema.string"],
+    "example": "<Img src=\"logo.png\" style={{ width: 400 }} />"
+  },
+  {
+    "name": "Loop",
+    "kind": "component",
+    "one_line": "Repeats its children every durationInFrames, up to times passes or forever, so a motion can run on a cycle.",
+    "plain": ["repeat an animation", "loop forever", "cycle every few seconds", "repeating pulse or spin", "wrap time to zero"],
+    "technical": ["play a clip on repeat"],
+    "related": ["Freeze", "Sequence", "Tl.loop"],
+    "example": "<Loop durationInFrames={60}><Spinner /></Loop>"
+  },
+  {
+    "name": "Schema",
+    "kind": "function",
+    "one_line": "The input schema builder: Schema.string, textarea, number, boolean, enum, color, array, object and optional define editable props.",
+    "plain": ["define editable inputs", "form fields for a template", "typed settings for a video"],
+    "technical": ["props schema", "validate video props", "input types for a composition"],
+    "related": ["styleSchema", "Schema.string", "Composition"],
+    "example": "schema: Schema.object({ title: Schema.string({ default: \"Hello\" }) })"
+  },
+  {
+    "name": "Schema.array",
+    "kind": "function",
+    "one_line": "A list of items for props, where each item follows a given schema.",
+    "plain": ["list of items", "repeatable input", "multiple rows of data", "array of values", "list field", "several entries"],
+    "technical": [],
+    "related": ["Schema.object", "Schema.string"],
+    "example": "Schema.array(Schema.string(), { minItems: 1 })"
+  },
+  {
+    "name": "Schema.boolean",
+    "kind": "function",
+    "one_line": "A true or false input for props, such as a show or hide switch.",
+    "plain": ["on off switch", "yes or no option", "toggle setting", "checkbox input", "show or hide flag", "true false field"],
+    "technical": [],
+    "related": ["Schema.enum", "Schema.optional"],
+    "example": "Schema.boolean({ default: true })"
+  },
+  {
+    "name": "Schema.color",
+    "kind": "function",
+    "one_line": "A CSS colour input for props, such as #38bdf8 or tomato, checked as a valid colour.",
+    "plain": ["colour picker", "pick a colour input", "hex colour field", "accent colour setting", "background colour option", "css colour value"],
+    "technical": [],
+    "related": ["Schema.string", "readableInk"],
+    "example": "Schema.color({ default: \"#38bdf8\" })"
+  },
+  {
+    "name": "Schema.enum",
+    "kind": "function",
+    "one_line": "A choice from a fixed list of strings for props, such as a dropdown of options.",
+    "plain": ["dropdown of options", "pick one from a list", "choice field", "select option", "fixed set of values", "enum picker"],
+    "technical": [],
+    "related": ["styleSchema", "Schema.boolean", "Schema.string"],
+    "example": "Schema.enum([\"left\", \"right\"], { default: \"left\" })"
+  },
+  {
+    "name": "Schema.number",
+    "kind": "function",
+    "one_line": "A numeric input for props with optional min, max and integer rules.",
+    "plain": ["number field", "numeric setting", "slider value input", "count or amount input", "integer input", "range limit for a value"],
+    "technical": [],
+    "related": ["Schema.string", "Schema.optional"],
+    "example": "Schema.number({ min: 0, max: 100, integer: true })"
+  },
+  {
+    "name": "Schema.object",
+    "kind": "function",
+    "one_line": "A group of named fields for props, each built with a Schema.* builder.",
+    "plain": ["group of fields", "nested settings", "structured input", "record of fields", "object input", "several related fields"],
+    "technical": [],
+    "related": ["Schema.array", "Schema.optional"],
+    "example": "Schema.object({ title: Schema.string() })"
+  },
+  {
+    "name": "Schema.optional",
+    "kind": "function",
+    "one_line": "Marks a field as optional, so it can be left out; it cannot also have a default.",
+    "plain": ["optional field", "can be left blank", "not required input", "may be missing", "skippable setting", "leave this out"],
+    "technical": [],
+    "related": ["Schema.string", "Schema.object"],
+    "example": "Schema.optional(Schema.string())"
+  },
+  {
+    "name": "Schema.string",
+    "kind": "function",
+    "one_line": "A text input field for props, with optional min and max length and a default.",
+    "plain": ["text field", "text input line", "title input", "name field", "free text setting", "short text option"],
+    "technical": [],
+    "related": ["Schema.textarea", "Schema.optional", "Schema.object"],
+    "example": "Schema.string({ default: \"Hello\" })"
+  },
+  {
+    "name": "Schema.textarea",
+    "kind": "function",
+    "one_line": "A multi-line text input for props, such as a script or body copy.",
+    "plain": ["long text box", "paragraph input", "multi line text field", "script text area", "body copy input", "big text input"],
+    "technical": [],
+    "related": ["Schema.string", "Schema.array"],
+    "example": "Schema.textarea({ rows: 6 })"
+  },
+  {
+    "name": "Sequence",
+    "kind": "component",
+    "one_line": "Places children at a frame for a duration, with their own local clock, and can preload them and trim or slow their media.",
+    "plain": ["scene starts at a frame", "time a scene", "one scene after another", "show from second 2", "delay a layer"],
+    "technical": ["trim a clip"],
+    "related": ["series", "Loop", "Still", "Tl.sequence"],
+    "example": "<Sequence from={30} durationInFrames={90}><Title /></Sequence>"
+  },
+  {
+    "name": "Still",
+    "kind": "component",
+    "one_line": "A Composition that is one frame long at 30 fps, for a single still image render.",
+    "plain": ["single image", "one frame picture", "poster frame", "thumbnail image", "still render", "render one image"],
+    "technical": [],
+    "related": ["Composition", "cli:still", "Freeze"],
+    "example": "<Still id=\"poster\" width={1080} height={1080} component={Poster} />"
+  },
+  {
+    "name": "Tl",
+    "kind": "function",
+    "one_line": "The timeline vocabulary: wait, delay, chain, sequence, stagger, all, any, loop, loopFor, every, spawn, join, cancel, for makeTimeline.",
+    "plain": ["animation script", "chain animation steps", "timing helpers", "run steps in parallel"],
+    "technical": ["sequence tweens", "keyframe choreography"],
+    "related": ["makeTimeline", "useTimeline", "Tl.sequence"],
+    "example": "const tl = makeTimeline((t) => Tl.chain(Tl.wait(10), Tl.wait(20)));"
+  },
+  {
+    "name": "Tl.all",
+    "kind": "function",
+    "one_line": "Runs all steps at the same time and finishes when the last one ends.",
+    "plain": ["run together", "do these at once", "parallel animations", "wait for all to finish", "at the same time"],
+    "technical": ["simultaneous tweens"],
+    "related": ["Tl.any", "Tl.stagger", "Tl.join"],
+    "example": "Tl.all(moveX, fadeIn)"
+  },
+  {
+    "name": "Tl.any",
+    "kind": "function",
+    "one_line": "Runs all steps at the same time and finishes when the first one ends.",
+    "plain": ["first one to finish wins", "race between animations", "whichever ends first", "race two motions", "stop at first finish", "first to complete"],
+    "technical": [],
+    "related": ["Tl.all", "Tl.cancel", "Tl.spawn"],
+    "example": "Tl.any(tween, Tl.wait(60))"
+  },
+  {
+    "name": "Tl.cancel",
+    "kind": "function",
+    "one_line": "Stops a spawned task so its remaining steps never run.",
+    "plain": ["stop a background animation", "kill a task", "abort a spawned step", "end an animation early", "stop the loop"],
+    "technical": ["cancel a running tween"],
+    "related": ["Tl.spawn", "Tl.join", "Tl.any"],
+    "example": "Tl.cancel(task)"
+  },
+  {
+    "name": "Tl.chain",
+    "kind": "function",
+    "one_line": "Runs steps one after another with no gap between them.",
+    "plain": ["one after another", "run animations in order", "step by step animation", "chain motion steps", "back to back motion"],
+    "technical": ["sequential tweens"],
+    "related": ["Tl.sequence", "Tl.all", "Tl.stagger"],
+    "example": "Tl.chain(slideIn, fadeOut)"
+  },
+  {
+    "name": "Tl.delay",
+    "kind": "function",
+    "one_line": "Waits a number of frames, then runs one step.",
+    "plain": ["delay one animation", "push back an animation", "start after a pause", "offset a step by frames"],
+    "technical": ["start a tween later", "late start for a tween"],
+    "related": ["Tl.wait", "Tl.stagger", "Tl.spawn"],
+    "example": "Tl.delay(20, fadeIn)"
+  },
+  {
+    "name": "Tl.every",
+    "kind": "function",
+    "one_line": "Runs a body a number of times, starting a new pass every fixed number of frames.",
+    "plain": ["repeat every few frames", "periodic action", "recurring tick", "emit something every n frames", "regular interval animation", "timed repeats"],
+    "technical": [],
+    "related": ["Tl.loop", "Tl.loopFor", "Tl.stagger"],
+    "example": "Tl.every(15, 4, () => sparkle)"
+  },
+  {
+    "name": "Tl.join",
+    "kind": "function",
+    "one_line": "Waits until a spawned task has finished.",
+    "plain": ["wait for a background task", "wait until it is done", "sync with a started animation", "join a task", "finish before continuing", "wait for the spawned step"],
+    "technical": [],
+    "related": ["Tl.spawn", "Tl.cancel"],
+    "example": "Tl.join(task)"
+  },
+  {
+    "name": "Tl.loop",
+    "kind": "function",
+    "one_line": "Repeats a step a fixed number of passes, where each pass must take time.",
+    "plain": ["repeat an animation", "pulse three times", "loop a motion n times", "repeat passes", "bounce n times", "do it again several times"],
+    "technical": [],
+    "related": ["Tl.loopFor", "Tl.every", "Loop"],
+    "example": "Tl.loop(3, () => pulse)"
+  },
+  {
+    "name": "Tl.loopFor",
+    "kind": "function",
+    "one_line": "Repeats a body of steps for a total number of frames, then stops.",
+    "plain": ["repeat for some seconds", "loop until a time", "keep animating for a duration", "run motion for a while", "endless loop for a span", "keep going until time ends"],
+    "technical": [],
+    "related": ["Tl.loop", "Tl.every", "Loop"],
+    "example": "Tl.loopFor(90, () => blink)"
+  },
+  {
+    "name": "Tl.sequence",
+    "kind": "function",
+    "one_line": "Runs steps one after another with an optional gap in frames between each step.",
+    "plain": ["one after another with gaps", "sequence animations with spacing", "timed list of motions", "gap between each animation", "spaced sequence"],
+    "technical": ["ordered tween list"],
+    "related": ["Tl.chain", "Tl.stagger", "Tl.wait"],
+    "example": "Tl.sequence([a, b, c], 10)"
+  },
+  {
+    "name": "Tl.spawn",
+    "kind": "function",
+    "one_line": "Starts a step in the background and returns a task handle to join or cancel later.",
+    "plain": ["start in background", "run alongside", "fire and keep going", "background animation", "parallel task handle"],
+    "technical": ["start a tween without waiting"],
+    "related": ["Tl.join", "Tl.cancel", "Tl.all"],
+    "example": "const task = Tl.spawn(shake)"
+  },
+  {
+    "name": "Tl.stagger",
+    "kind": "function",
+    "one_line": "Starts each step a fixed number of frames after the one before, all running in parallel.",
+    "plain": ["staggered entrance", "cascade of items", "items appear one after another", "wave of motion", "offset each list item"],
+    "technical": ["domino reveal"],
+    "related": ["Tl.sequence", "Tl.all", "Tl.delay"],
+    "example": "Tl.stagger([card1, card2, card3], 6)"
+  },
+  {
+    "name": "Tl.wait",
+    "kind": "function",
+    "one_line": "Pauses the timeline for a number of frames before the next step.",
+    "plain": ["pause for frames", "wait some time", "hold before the next move", "gap between steps", "delay by frames", "sit still for a while"],
+    "technical": [],
+    "related": ["Tl.waitUntil", "Tl.delay", "Tl.chain"],
+    "example": "Tl.chain(Tl.wait(15), Tl.wait(15))"
+  },
+  {
+    "name": "Tl.waitUntil",
+    "kind": "function",
+    "one_line": "Pauses the timeline until a named marker from makeTimeline's markers is reached.",
+    "plain": ["wait for a marker", "pause until a named point", "sync to a cue", "hold until a label", "wait for the beat drop", "jump to a named moment"],
+    "technical": [],
+    "related": ["Tl.wait", "makeTimeline"],
+    "example": "Tl.waitUntil(\"drop\")"
+  },
+  {
+    "name": "blendColors",
+    "kind": "function",
+    "one_line": "Returns the colour a fraction t of the way from one colour to another, in the chosen colour space.",
+    "plain": ["mix two colours halfway", "tint between two colours", "colour midpoint", "colour at a given amount", "mix two colours", "colour between two others", "tint toward a colour", "colour amount blend"],
+    "technical": [],
+    "related": ["interpolateColors"],
+    "example": "const mid = blendColors(\"#ff3b30\", \"#0a84ff\", 0.5, \"oklab\");"
+  },
+  {
+    "name": "cancelRender",
+    "kind": "function",
+    "one_line": "Aborts the render with a message, for when the composition cannot produce a valid frame.",
+    "plain": ["stop render with error", "abort the video export", "fail the render", "give up rendering", "kill export on bad data", "throw a fatal render error"],
+    "technical": [],
+    "related": ["delayRender", "continueRender"],
+    "example": "cancelRender(\"asset missing\");"
+  },
+  {
+    "name": "cli:audio",
+    "kind": "cli",
+    "one_line": "Groups the audio commands: analyze loudness, at (clips playing at a time) and beats.",
+    "plain": ["audio tools", "sound analysis group", "audio commands", "mix measurements", "audio helpers", "sound checks"],
+    "technical": [],
+    "related": ["cli:audio analyze", "cli:audio at", "cli:audio beats"],
+    "example": "supermotion audio analyze video.tsx"
+  },
+  {
+    "name": "cli:audio analyze",
+    "kind": "cli",
+    "one_line": "Measures loudness per EBU R128 (integrated LUFS, range, peaks, clipping, silences) and each Sequence.",
+    "plain": ["measure loudness", "is the audio too loud", "silence detection", "audio levels"],
+    "technical": ["lufs of the mix", "clipping check"],
+    "related": ["cli:audio", "cli:audio beats", "cli:check"],
+    "example": "supermotion audio analyze video.tsx --waveform wave.png"
+  },
+  {
+    "name": "cli:audio at",
+    "kind": "cli",
+    "one_line": "Lists the clips playing at each time you give, with file time, gain, ducking, rate and pan.",
+    "plain": ["clips playing at a time", "audio at a moment", "what sound is playing", "clips at a timestamp", "debug audio timing", "gain and ducking"],
+    "technical": [],
+    "related": ["cli:audio", "cli:timeline"],
+    "example": "supermotion audio at video.tsx 1.5s,scene"
+  },
+  {
+    "name": "cli:audio beats",
+    "kind": "cli",
+    "one_line": "Prints the tempo, beat times and onset times of an audio file.",
+    "plain": ["bpm of a song", "beat detection", "find the beats", "music tempo", "onset times", "sync cuts to music"],
+    "technical": [],
+    "related": ["cli:audio", "Audio"],
+    "example": "supermotion audio beats song.mp3 --json"
+  },
+  {
+    "name": "cli:batch",
+    "kind": "cli",
+    "one_line": "Renders one video per row of a .jsonl, .json or .csv file, each row's fields as the composition's props.",
+    "plain": ["many videos from a spreadsheet", "personalised videos", "one video per row", "render a csv of videos", "bulk render with data", "template videos from a list"],
+    "technical": [],
+    "related": ["cli:render", "cli:compositions"],
+    "example": "supermotion batch video.tsx --data rows.csv -o out/{id}.mp4"
+  },
+  {
+    "name": "cli:bench",
+    "kind": "cli",
+    "one_line": "Renders a composition at several painter counts and prints how long each run takes.",
+    "plain": ["benchmark render speed", "how fast is rendering", "time the export", "concurrency test", "performance of the render", "speed by worker count"],
+    "technical": [],
+    "related": ["cli:render", "cli:diff"],
+    "example": "supermotion bench video.tsx --concurrency 1,4"
+  },
+  {
+    "name": "cli:cache",
+    "kind": "cli",
+    "one_line": "Shows or clears the content cache of downloaded media and fonts.",
+    "plain": ["clear download cache", "cache size", "free disk space from renders", "reset cached files", "where are downloads stored", "cached media"],
+    "technical": [],
+    "related": ["cli:cache info", "cli:cache clear"],
+    "example": "supermotion cache info"
+  },
+  {
+    "name": "cli:cache clear",
+    "kind": "cli",
+    "one_line": "Deletes every downloaded file and rendered segment in the content cache.",
+    "plain": ["delete cache", "clear downloads", "remove cached renders", "empty the cache", "free space by clearing", "reset render cache"],
+    "technical": [],
+    "related": ["cli:cache", "cli:cache info"],
+    "example": "supermotion cache clear"
+  },
+  {
+    "name": "cli:cache info",
+    "kind": "cli",
+    "one_line": "Prints the cache folders of downloaded media and rendered segments, with file counts and sizes.",
+    "plain": ["how big is the cache", "cache folder size", "what is cached", "downloaded media size", "cache file counts", "disk use of renders"],
+    "technical": [],
+    "related": ["cli:cache", "cli:cache clear"],
+    "example": "supermotion cache info --json"
+  },
+  {
+    "name": "cli:capture",
+    "kind": "cli",
+    "one_line": "Captures a web page or local .html file into a folder: page.png, tokens.json and visible-text.txt for use with Img.",
+    "plain": ["screenshot a website", "grab a web page", "capture a site", "page screenshot and text", "turn a url into images", "save a web page"],
+    "technical": [],
+    "related": ["Img", "cli:fonts"],
+    "example": "supermotion capture https://example.com -o site/"
+  },
+  {
+    "name": "cli:check",
+    "kind": "cli",
+    "one_line": "Renders at reduced scale and reports clipped or tiny text, low contrast, blank or frozen spans, pops and missing glyphs; exits 1 on error.",
+    "plain": ["check for problems", "find visual bugs", "lint my video", "is the text too small", "contrast problems", "quality check before export"],
+    "technical": [],
+    "related": ["cli:diff", "cli:audio analyze", "cli:inspect"],
+    "example": "supermotion check video.tsx --json"
+  },
+  {
+    "name": "cli:compositions",
+    "kind": "cli",
+    "one_line": "Lists the compositions an entry registers, with --json for size, timing and props schema.",
+    "plain": ["which scenes are registered", "videos in the project", "available videos"],
+    "technical": ["list compositions", "props schema as json", "show composition ids"],
+    "related": ["Composition", "cli:inspect"],
+    "example": "supermotion compositions video.tsx --json"
+  },
+  {
+    "name": "cli:dev",
+    "kind": "cli",
+    "one_line": "Prints the compositions and what the first frames commit, for a quick check without rendering.",
+    "plain": ["quick check of the project", "what first frames draw", "dry run", "sanity check the entry", "fast startup check", "print first frame state"],
+    "technical": [],
+    "related": ["cli:preview", "cli:compositions"],
+    "example": "supermotion dev video.tsx --frames 1"
+  },
+  {
+    "name": "cli:diff",
+    "kind": "cli",
+    "one_line": "Compares two videos or two folders of PNG frames frame by frame and exits 1 when a frame differs past the threshold.",
+    "plain": ["compare two videos", "visual regression test", "what changed between renders", "pixel difference", "diff of frames", "check frames unchanged"],
+    "technical": [],
+    "related": ["cli:check", "cli:bench"],
+    "example": "supermotion diff old.mp4 new.mp4 -o diff.png"
+  },
+  {
+    "name": "cli:doctor",
+    "kind": "cli",
+    "one_line": "Checks ffmpeg, its encoders, the fonts and the GPU, and reports what is missing.",
+    "plain": ["is my setup working", "check ffmpeg installed", "why does render fail", "environment diagnostics", "missing dependencies"],
+    "technical": ["gpu and encoder check"],
+    "related": ["cli:fonts", "cli:cache"],
+    "example": "supermotion doctor --json"
+  },
+  {
+    "name": "cli:fonts",
+    "kind": "cli",
+    "one_line": "Lists the fonts in a folder, or adds a Google Font to it.",
+    "plain": ["list installed fonts", "download a google font", "add a typeface", "font files in a folder", "install a video font", "font family list"],
+    "technical": [],
+    "related": ["cli:fonts list", "cli:fonts add", "cli:doctor"],
+    "example": "supermotion fonts add Poppins --weights 400,700"
+  },
+  {
+    "name": "cli:fonts add",
+    "kind": "cli",
+    "one_line": "Downloads a Google Font's TrueType files into a folder with chosen weights and italics, and prints its licence location.",
+    "plain": ["download google font", "add a typeface from google", "get font weights", "install italic font", "font download", "bring in a web font"],
+    "technical": [],
+    "related": ["cli:fonts", "cli:fonts list"],
+    "example": "supermotion fonts add Inter --weights 400,700 --italic"
+  },
+  {
+    "name": "cli:fonts list",
+    "kind": "cli",
+    "one_line": "Lists the font families of the font files in a folder, with --json.",
+    "plain": ["list font families", "show my fonts", "available typefaces", "font names", "fonts folder contents", "which fonts are on disk"],
+    "technical": [],
+    "related": ["cli:fonts", "cli:fonts add"],
+    "example": "supermotion fonts list fonts --json"
+  },
+  {
+    "name": "cli:frames",
+    "kind": "cli",
+    "one_line": "Renders a frame range to numbered image files in a folder, named by composition frame.",
+    "plain": ["export every frame as png", "image sequence", "frame by frame images", "png sequence", "all frames to files", "frames folder"],
+    "technical": [],
+    "related": ["cli:still", "cli:render"],
+    "example": "supermotion frames video.tsx -o frames/"
+  },
+  {
+    "name": "cli:init",
+    "kind": "cli",
+    "one_line": "Scaffolds a project with video.tsx, nsh.json, README.md and .gitignore; --template picks a starting composition, --list prints them.",
+    "plain": ["start a new video project", "create a project folder", "scaffold a video", "new project from template", "list starter templates", "set up a video repo"],
+    "technical": [],
+    "related": ["template:blank", "style:editorial-folio", "cli:skill"],
+    "example": "supermotion init my-video --template explainer"
+  },
+  {
+    "name": "cli:inspect",
+    "kind": "cli",
+    "one_line": "Prints ffprobe facts for a video, or for a composition the display list, texts, element boxes and tracks of one frame.",
+    "plain": ["what is in this frame", "element positions", "list texts on screen", "probe a video file", "debug a frame", "ffprobe details"],
+    "technical": [],
+    "related": ["cli:timeline", "cli:check"],
+    "example": "supermotion inspect video.tsx --frame 45 --json"
+  },
+  {
+    "name": "cli:mcp",
+    "kind": "cli",
+    "one_line": "Serves the commands as MCP tools over stdio, one JSON-RPC message per line, for AI agents.",
+    "plain": ["tools for an ai agent", "model context protocol", "let an agent call tools", "agent tool server"],
+    "technical": ["mcp server", "stdio json rpc"],
+    "related": ["cli:skill", "cli:render"],
+    "example": "supermotion mcp"
+  },
+  {
+    "name": "cli:preview",
+    "kind": "cli",
+    "one_line": "Opens the native studio window for an entry; --video renders a half-scale MP4 and opens it.",
+    "plain": ["open the editor window", "live preview", "studio window", "watch the video while editing", "half size preview movie"],
+    "technical": ["preview my composition"],
+    "related": ["cli:dev", "player:Player"],
+    "example": "supermotion preview video.tsx --video"
+  },
+  {
+    "name": "cli:render",
+    "kind": "cli",
+    "one_line": "Renders a composition to a video file with -o; takes codec, crf, bitrate, encoder and frame range options.",
+    "plain": ["make the video file", "final export", "create the movie", "encode the video"],
+    "technical": ["export mp4", "render to mp4 or webm"],
+    "related": ["cli:still", "cli:frames", "cli:batch"],
+    "example": "supermotion render video.tsx -o out.mp4"
+  },
+  {
+    "name": "cli:skill",
+    "kind": "cli",
+    "one_line": "Prints the guide that teaches an AI coding agent to make videos, optionally one area of it, or writes it to a folder.",
+    "plain": ["guide for ai agents", "instructions for coding assistants", "agent docs", "print the skill", "teach an agent the library", "reference for claude or codex"],
+    "technical": [],
+    "related": ["cli:mcp", "cli:init"],
+    "example": "supermotion skill timeline"
+  },
+  {
+    "name": "cli:still",
+    "kind": "cli",
+    "one_line": "Renders one frame of a composition to a PNG, JPEG or WebP at a given frame time.",
+    "plain": ["export a single image", "screenshot of a frame", "thumbnail from video", "render one frame", "png of a frame", "poster image"],
+    "technical": [],
+    "related": ["cli:frames", "cli:strip", "Still"],
+    "example": "supermotion still video.tsx -o frame.png --frame 30"
+  },
+  {
+    "name": "cli:strip",
+    "kind": "cli",
+    "one_line": "Writes a contact sheet of frames, each labelled with its frame number and time.",
+    "plain": ["contact sheet", "storyboard image", "grid of frames", "overview of the video", "thumbnail grid"],
+    "technical": ["preview sheet of the timeline"],
+    "related": ["cli:frames", "cli:check"],
+    "example": "supermotion strip video.tsx -o sheet.png --count 12"
+  },
+  {
+    "name": "cli:timeline",
+    "kind": "cli",
+    "one_line": "Prints a composition's size, fps, length, its Sequence scenes and its audio and video clips.",
+    "plain": ["scene list with times", "timing of each scene", "which clips play when", "outline of scenes"],
+    "technical": ["length and fps", "show the timeline"],
+    "related": ["Sequence", "cli:inspect", "cli:audio at"],
+    "example": "supermotion timeline video.tsx --json"
+  },
+  {
+    "name": "cli:transcribe",
+    "kind": "cli",
+    "one_line": "Writes word-timed captions for an audio file as JSON words, SRT or WebVTT.",
+    "plain": ["speech to text captions", "word timings", "auto captions"],
+    "technical": ["transcribe audio", "make subtitles from audio", "srt from a recording"],
+    "related": ["cli:voice", "Schema.string"],
+    "example": "supermotion transcribe talk.mp3 -o captions.srt"
+  },
+  {
+    "name": "cli:voice",
+    "kind": "cli",
+    "one_line": "Synthesises a script into one voice-over WAV plus the word timings that Narration reads.",
+    "plain": ["text to speech", "generate narration audio", "read the script aloud", "ai voice for video"],
+    "technical": ["voice over narration", "tts wav file"],
+    "related": ["cli:voices", "cli:transcribe", "Audio"],
+    "example": "supermotion voice script.md -o voice.wav --voice Samantha"
+  },
+  {
+    "name": "cli:voices",
+    "kind": "cli",
+    "one_line": "Lists the voices of the speech engines found on this machine.",
+    "plain": ["which voices are available", "list text to speech voices", "pick a narrator voice", "voice names", "speech engine voices"],
+    "technical": ["tts voices installed"],
+    "related": ["cli:voice"],
+    "example": "supermotion voices"
+  },
+  {
+    "name": "continueRender",
+    "kind": "function",
+    "one_line": "Releases a delayRender handle so the renderer can move on to the next frame.",
+    "plain": ["resume the render", "finish waiting for an image", "unblock rendering", "let the frame go on", "mark loading finished", "release the wait"],
+    "technical": [],
+    "related": ["delayRender", "cancelRender"],
+    "example": "continueRender(handle);"
+  },
+  {
+    "name": "createRandom",
+    "kind": "function",
+    "one_line": "Seeded random generator with int, pick, shuffle and gaussian. The same seed gives the same sequence on every render.",
+    "plain": ["repeatable random numbers", "random that matches every render", "deterministic random values", "random pick from items", "random list shuffle", "repeatable random generator"],
+    "technical": ["seeded randomness", "seeded random picks"],
+    "related": ["noise2D", "wiggle", "shake"],
+    "example": "const rng = createRandom(\"confetti-1\"); const x = rng.int(0, 1920);"
+  },
+  {
+    "name": "delayRender",
+    "kind": "function",
+    "one_line": "Holds rendering on the current frame until a matching continueRender, for loading an image or font before it is drawn.",
+    "plain": ["wait for image to load", "pause the render until ready", "wait for a font", "async data before drawing", "stop frame until loaded", "delay export until ready"],
+    "technical": [],
+    "related": ["continueRender", "cancelRender", "Img"],
+    "example": "const handle = delayRender(\"loading logo\"); img.onload = () => continueRender(handle);"
+  },
+  {
+    "name": "fbm",
+    "kind": "function",
+    "one_line": "Fractal Brownian motion: 2D noise summed over several octaves, for cloud, smoke or terrain-like variation.",
+    "plain": ["terrain height variation"],
+    "technical": ["cloudy noise texture", "smoke like noise", "layered organic noise", "fractal noise", "turbulent noise field"],
+    "related": ["noise2D", "noise3D", "wiggle"],
+    "example": "const v = fbm(x * 0.01, y * 0.01 + frame() * 0.005, { octaves: 5, seed: 3 });"
+  },
+  {
+    "name": "interpolate",
+    "kind": "function",
+    "one_line": "Maps a number from an input range onto an output range, with clamping, per-segment easing and optional posterize steps.",
+    "plain": ["map value to another range", "remap a number", "scale a value over frames", "stepped quantized value"],
+    "technical": ["linear interpolation", "tween a number"],
+    "related": ["spring", "keyframes", "interpolateStyle", "Easing"],
+    "example": "const x = interpolate(frame(), [0, 30], [0, 400], { extrapolateRight: \"clamp\" });"
+  },
+  {
+    "name": "interpolateColors",
+    "kind": "function",
+    "one_line": "Maps a frame or value through an input range to a colour, blending the colour stops in rgb, oklab, oklch or hsl space.",
+    "plain": ["fade between colours over time", "smooth colour ramp", "blend colours perceptually", "colour change over time", "colour that follows progress"],
+    "technical": ["colour gradient driven by progress", "gradient by frame number"],
+    "related": ["blendColors", "interpolate"],
+    "example": "const c = interpolateColors(frame(), [0, 60], [\"#ff3b30\", \"#0a84ff\"], { space: \"oklch\" });"
+  },
+  {
+    "name": "interpolateStyle",
+    "kind": "function",
+    "one_line": "Interpolates CSS values with a shared unit (such as 10px or 50%) across an input range and returns a string.",
+    "plain": ["animate css length", "pixel value over time", "animate width in px", "percent value over frames", "transition a css unit value", "angle string over time"],
+    "technical": [],
+    "related": ["interpolate", "keyframes"],
+    "example": "const w = interpolateStyle(frame(), [0, 30], [\"0px\", \"400px\"]);"
+  },
+  {
+    "name": "keyframes",
+    "kind": "function",
+    "one_line": "Builds a function of frame from a list of { at, value, easing } stops, for numbers, number arrays or strings.",
+    "plain": ["animate through several values", "multi step animation", "animate points over time"],
+    "technical": ["keyframe animation", "timeline of values", "value at keyframes"],
+    "related": ["interpolate", "interpolateStyle", "Easing"],
+    "example": "const y = keyframes([{ at: 0, value: 0 }, { at: 30, value: 200 }])(frame());"
+  },
+  {
+    "name": "kitCall",
+    "kind": "function",
+    "one_line": "Runs a named helper on the renderer side and returns its result as a promise; throws in a live app.",
+    "plain": ["call a renderer helper", "run a native function", "ask the engine for data", "renderer side call", "one-off async helper", "fetch value from host"],
+    "technical": [],
+    "related": ["useKit", "readGzipText"],
+    "example": "const text = await kitCall<string>(\"read-gzip-text\", { src: \"a.gz\" });"
+  },
+  {
+    "name": "makeTimeline",
+    "kind": "function",
+    "one_line": "Builds a timeline from a function of Tl steps, compiled once into per-track values that can be read by frame.",
+    "plain": ["scripted animation", "compile animation steps", "reusable animation sequence"],
+    "technical": ["build a timeline", "keyframed motion track", "timeline object"],
+    "related": ["useTimeline", "Tl"],
+    "example": "const tl = makeTimeline((t) => Tl.wait(30));"
+  },
+  {
+    "name": "measureSpring",
+    "kind": "function",
+    "one_line": "Returns how many frames a spring config takes to settle within a threshold, so the next step can be timed to it.",
+    "plain": ["how long a spring takes", "spring settle time", "frames until spring stops", "spring duration in frames", "time a bounce to finish", "spring length in frames"],
+    "technical": [],
+    "related": ["spring", "springPresets", "seconds"],
+    "example": "const settle = measureSpring({ fps: 30, config: springPresets.bouncy });"
+  },
+  {
+    "name": "ms",
+    "kind": "function",
+    "one_line": "Converts milliseconds to frames at the composition fps, or at a given fps.",
+    "plain": ["milliseconds to frames", "convert ms to frames", "timing in milliseconds", "millisecond duration", "frame count from ms", "ms to frame count"],
+    "technical": [],
+    "related": ["seconds"],
+    "example": "<Sequence from={ms(500)} durationInFrames={ms(2000)} />"
+  },
+  {
+    "name": "noise",
+    "kind": "function",
+    "one_line": "Smooth seeded 1D value noise in -1..1, for organic wobble and drift over time.",
+    "plain": ["organic random wobble", "smooth random motion", "natural jitter over time", "wiggle values"],
+    "technical": ["perlin style noise", "procedural drift"],
+    "related": ["random", "spring", "interpolate"],
+    "example": "const wobble = noise(frame() / 20, 7) * 12;"
+  },
+  {
+    "name": "noise2D",
+    "kind": "function",
+    "one_line": "Smooth 2D gradient noise, roughly -1 to 1, for a given numeric seed.",
+    "plain": ["smooth random field", "wobbly value over a plane", "soft random pattern"],
+    "technical": ["perlin noise 2d", "random hills texture", "value noise grid"],
+    "related": ["fbm", "noise3D"],
+    "example": "const n = noise2D(x * 0.01, y * 0.01, 7);"
+  },
+  {
+    "name": "noise3D",
+    "kind": "function",
+    "one_line": "Smooth 3D gradient noise. Pass time as z for organic motion that changes over frames.",
+    "plain": ["organic animated motion", "swirling motion field"],
+    "technical": ["animated noise over time", "3d perlin noise", "flowing noise field", "noise that evolves"],
+    "related": ["noise2D", "noise4D", "fbm"],
+    "example": "const n = noise3D(x * 0.01, y * 0.01, frame() * 0.02, 1);"
+  },
+  {
+    "name": "noise4D",
+    "kind": "function",
+    "one_line": "Smooth 4D gradient noise. The seed comes first and may be a string or number; the extra axis gives a second time-like dimension.",
+    "plain": [],
+    "technical": ["four dimensional noise", "noise with two time axes", "seeded string noise", "noise field for loops", "tileable animated noise", "complex organic noise"],
+    "related": ["noise3D", "noise2D"],
+    "example": "const n = noise4D(\"swirl\", x * 0.01, y * 0.01, frame() * 0.01, 0);"
+  },
+  {
+    "name": "player:CompositionStage",
+    "kind": "component",
+    "one_line": "Renders a composition at a frame as a component, with its clock set to the playhead so a scrub or step moves it at once.",
+    "plain": ["stage that renders a scene", "frame view in the app", "scrub target", "render scene in a view", "frame bound preview"],
+    "technical": ["composition inside an app"],
+    "related": ["player:Player", "player:createPlayer"],
+    "example": "<CompositionStage entry={entry} frame={frame} />"
+  },
+  {
+    "name": "player:Player",
+    "kind": "component",
+    "one_line": "A player component for an app UI: plays a composition with controls, autoplay, loop, mute and volume, sized by width, height and fps.",
+    "plain": ["embed a video player", "video player in a web app", "video player with controls", "preview video in my app", "playback widget", "in app video viewer"],
+    "technical": [],
+    "related": ["player:Thumbnail", "player:createPlayer", "player:createPlayerController"],
+    "example": "<Player component={Intro} width={1280} height={720} fps={30} durationInFrames={150} controls />"
+  },
+  {
+    "name": "player:Thumbnail",
+    "kind": "component",
+    "one_line": "Renders one still frame of a composition at a chosen frame as a sized picture for a preview card.",
+    "plain": ["thumbnail of the video", "poster frame in the app", "preview card image", "still frame in a list", "video cover image", "frame image in the ui"],
+    "technical": [],
+    "related": ["player:Player", "cli:still"],
+    "example": "<Thumbnail component={Intro} frame={30} width={320} height={180} fps={30} durationInFrames={150} />"
+  },
+  {
+    "name": "player:attachPlayerController",
+    "kind": "function",
+    "one_line": "Connects a controller from createPlayerController to a player state, so play, pause and seek calls reach the player.",
+    "plain": ["connect controls to the player", "wire a play button", "bind controller to player", "external transport control", "hook controller to state", "link buttons to playback"],
+    "technical": [],
+    "related": ["player:createPlayerController", "player:createPlayer"],
+    "example": "attachPlayerController(controller, state);"
+  },
+  {
+    "name": "player:createPlayer",
+    "kind": "function",
+    "one_line": "Builds the player state from entries and options: frame, duration, play and seek, with in and out marks and selection among entries.",
+    "plain": ["make a player state", "playback state object", "control playback in code", "play pause and seek logic", "in and out points", "player without the ui"],
+    "technical": [],
+    "related": ["player:Player", "player:createPlayerController", "player:attachPlayerController"],
+    "example": "const state = createPlayer({ entries: () => [entry], autoPlay: true });"
+  },
+  {
+    "name": "player:createPlayerController",
+    "kind": "function",
+    "one_line": "Makes a controller with play, pause, toggle and seekTo methods that act on a player once one is attached.",
+    "plain": ["remote control for playback", "play pause from code", "seek to a frame", "controller object for the player", "button actions for the video", "programmatic playback control"],
+    "technical": [],
+    "related": ["player:attachPlayerController", "player:Player"],
+    "example": "const controller = createPlayerController(); controller.seekTo(60);"
+  },
+  {
+    "name": "player:previewWindow",
+    "kind": "function",
+    "one_line": "Returns a component that shows the native preview window's view (picker and transport) over a player state.",
+    "plain": ["preview window view", "studio preview layout", "picker and transport bar", "window view for the studio", "editor preview ui"],
+    "technical": ["preview panel for the composition"],
+    "related": ["cli:preview", "player:createPlayer"],
+    "example": "const View = previewWindow(state);"
+  },
+  {
+    "name": "random",
+    "kind": "function",
+    "one_line": "Deterministic pseudo-random number in 0..1 from a string or number seed; the same seed gives the same value every render.",
+    "plain": ["repeatable random", "deterministic random", "same random every render", "random value per item", "random for each element"],
+    "technical": ["seeded random number"],
+    "related": ["noise", "stagger"],
+    "example": "const r = random(`bar-${i}`);"
+  },
+  {
+    "name": "readGzipText",
+    "kind": "function",
+    "one_line": "Reads a gzip-compressed text file from an asset path and returns its contents as a promise.",
+    "plain": ["read a gzipped file", "load compressed text", "open a .gz text asset", "decompress a text file", "read a gz data file"],
+    "technical": ["load a zipped json"],
+    "related": ["useGzipText", "kitCall"],
+    "example": "const data = await readGzipText(\"data.json.gz\");"
+  },
+  {
+    "name": "seconds",
+    "kind": "function",
+    "one_line": "Converts seconds to frames at the composition fps, or at a given fps.",
+    "plain": ["seconds to frames", "convert seconds to frames", "duration in seconds", "frame count from seconds", "how many frames is this", "seconds to frame count"],
+    "technical": [],
+    "related": ["ms"],
+    "example": "<Sequence durationInFrames={seconds(3)} />"
+  },
+  {
+    "name": "series",
+    "kind": "function",
+    "one_line": "Lays out items back to back in time: each item gets durationInFrames and starts where the last one ends, with an optional offset.",
+    "plain": ["scenes one after another", "back to back scenes", "chain clips in sequence", "automatic timing for slides", "list of scenes with durations", "play slides in order"],
+    "technical": [],
+    "related": ["Sequence", "Tl.sequence"],
+    "example": "const scenes = series([{ durationInFrames: 60, component: () => <A /> }, { durationInFrames: 90, component: () => <B /> }]);"
+  },
+  {
+    "name": "spring",
+    "kind": "function",
+    "one_line": "Spring physics value at a frame from mass, stiffness and damping, with from, to, delay, velocity and reverse options.",
+    "plain": ["spring animation", "bouncy motion", "overshoot and settle", "natural spring movement", "elastic motion curve"],
+    "technical": ["physics based easing"],
+    "related": ["springPresets", "measureSpring", "interpolate"],
+    "example": "const s = spring({ frame: frame() - 10, fps: 30, config: springPresets.snappy });"
+  },
+  {
+    "name": "springPresets",
+    "kind": "function",
+    "one_line": "Named spring configs (gentle, snappy, bouncy, stiff, wobbly) to pass as config to spring() or measureSpring().",
+    "plain": ["bounce amount settings", "soft spring config", "snappy motion settings", "wobbly animation config", "stiff spring"],
+    "technical": [],
+    "related": ["spring", "measureSpring"],
+    "example": "spring({ frame: frame(), fps: 30, config: springPresets.wobbly })"
+  },
+  {
+    "name": "stagger",
+    "kind": "function",
+    "one_line": "Returns index times step: the frame delay for the Nth item in a list.",
+    "plain": ["delay each item in list", "sequential start times", "cascade items one after another", "offset per item index", "index based delay"],
+    "technical": ["stagger delay"],
+    "related": ["Stagger", "Animate", "random"],
+    "example": "const delay = stagger(i, 4);"
+  },
+  {
+    "name": "useAnimatedFrame",
+    "kind": "function",
+    "one_line": "Returns the animated frame clock as a node, to drive tweens from the frame instead of a number; must be called inside a Composition.",
+    "plain": ["animated frame value", "animate from the clock", "animated time node", "motion driven by frame"],
+    "technical": ["smooth time value for tweens", "tween from current time"],
+    "related": ["useCurrentFrame", "useTimeline"],
+    "example": "const t = useAnimatedFrame();"
+  },
+  {
+    "name": "useCurrentFrame",
+    "kind": "function",
+    "one_line": "Returns a function that gives the current frame number of the scene it is in.",
+    "plain": ["current frame number", "what frame am i on", "time in the scene", "read the playhead", "frame counter", "get the time index"],
+    "technical": [],
+    "related": ["useAnimatedFrame", "useVideoConfig", "useTimeline"],
+    "example": "const frame = useCurrentFrame(); const x = frame() * 4;"
+  },
+  {
+    "name": "useGzipText",
+    "kind": "function",
+    "one_line": "Hook that returns a getter for the text of a gzip file, or null until it has loaded.",
+    "plain": ["hook to read gzipped text", "load gz file in component", "text from a gz asset", "reactive gz file read", "compressed data in a scene", "read .gz in a component"],
+    "technical": [],
+    "related": ["readGzipText", "useKit"],
+    "example": "const text = useGzipText(\"data.json.gz\"); const body = text() ?? \"\";"
+  },
+  {
+    "name": "useKit",
+    "kind": "function",
+    "one_line": "Hook that calls a named renderer helper and returns a getter with a fallback until the value arrives.",
+    "plain": ["hook for a renderer helper", "reactive helper result", "engine value in component", "getter with fallback", "call native code in scene", "async value in a component"],
+    "technical": [],
+    "related": ["kitCall", "useGzipText"],
+    "example": "const size = useKit(\"measure\", { text: \"hi\" }, 0); const w = size();"
+  },
+  {
+    "name": "useTimeline",
+    "kind": "function",
+    "one_line": "Hook that runs a timeline from makeTimeline in the current scene and returns a view of its tracks by frame.",
+    "plain": ["animation script in scene", "frame based animation hook", "values for current frame"],
+    "technical": ["timeline inside a component", "use a timeline hook", "hook for keyframes"],
+    "related": ["makeTimeline", "Tl", "useCurrentFrame"],
+    "example": "const view = useTimeline((t) => Tl.wait(30));"
+  },
+  {
+    "name": "useVideoConfig",
+    "kind": "function",
+    "one_line": "Hook that returns the composition's config: width, height, fps and durationInFrames.",
+    "plain": ["video size in a component", "total length of the video", "video width and height hook", "frame rate and duration"],
+    "technical": ["fps inside a scene", "read the composition settings"],
+    "related": ["useCurrentFrame", "Composition"],
+    "example": "const { fps, durationInFrames } = useVideoConfig();"
+  },
+  {
+    "name": "wiggle",
+    "kind": "function",
+    "one_line": "One dimensional smooth noise over frames, for an organic sway or jitter added to a position.",
+    "plain": ["organic jitter", "gentle wobble over time", "natural sway", "smooth random drift", "hand held camera feel", "wobble a value softly"],
+    "technical": [],
+    "related": ["shake", "noise3D"],
+    "example": "<View style={{ left: 400 + wiggle(frame(), { amp: 12, freq: 0.08 }) }} />"
+  }
+]

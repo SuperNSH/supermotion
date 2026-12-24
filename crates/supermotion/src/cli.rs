@@ -1255,6 +1255,10 @@ impl From<HardwareArg> for Hardware {
     }
 }
 
+pub fn command() -> clap::Command {
+    <Cli as clap::CommandFactory>::command()
+}
+
 pub fn run(extensions: Extensions) -> ExitCode {
     let command = std::thread::Builder::new()
         .name("supermotion-command".into())

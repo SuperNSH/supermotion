@@ -5,6 +5,8 @@ mod batch;
 pub mod bundle;
 pub mod capture;
 #[doc(hidden)]
+pub mod catalogue;
+#[doc(hidden)]
 pub mod cli;
 mod code_frame;
 mod doctor;

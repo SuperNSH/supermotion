@@ -1,0 +1,578 @@
+[
+  {
+    "name": "AnimatedText",
+    "kind": "component",
+    "one_line": "Animates text per word, character or line with a preset: rise, fade, drop, scale, blur, wave, flip, slide, typewriter or bounce.",
+    "plain": ["animated headline", "words rise in", "text entrance effect", "word by word text animation"],
+    "technical": ["letter by letter reveal", "kinetic typography"],
+    "related": ["MotionText", "Typewriter", "RollingText", "Scramble", "textPresets"],
+    "example": "<AnimatedText by=\"word\" preset=\"rise\" stagger={5}>Make it move</AnimatedText>"
+  },
+  {
+    "name": "BeatPulse",
+    "kind": "component",
+    "one_line": "Disc that pulses on the beats detected in an audio file.",
+    "plain": ["music beat circle", "pulse to the beat", "beat synced circle", "bpm visual", "beat reactive shape", "kick drum pulse"],
+    "technical": [],
+    "related": ["useBeats", "Spectrum", "VolumeMeter"],
+    "example": "<BeatPulse src=\"assets/track.mp3\" size={300} color=\"#f472b6\" />"
+  },
+  {
+    "name": "Captions",
+    "kind": "component",
+    "one_line": "Word-timed subtitles that highlight each word as it is spoken, with pages, presets, placement and safe-area margins.",
+    "plain": ["closed captions", "word by word text highlight", "burned in captions", "spoken words lit up"],
+    "technical": ["subtitles on video", "karaoke style subtitles"],
+    "related": ["captionPages", "CueText", "captionsFromWhisper", "narrationWords"],
+    "example": "<Captions words={words} mode=\"karaoke\" preset=\"glass\" placement=\"bottom\" />"
+  },
+  {
+    "name": "Code",
+    "kind": "component",
+    "one_line": "Syntax-highlighted source listing with optional line numbers, highlighted lines, an active line and diff markers.",
+    "plain": ["show source code", "code snippet with highlighting", "syntax highlight block", "code listing with line numbers", "diff of code lines", "highlight a line of code"],
+    "technical": [],
+    "related": ["CodeTyping", "CodeWindow", "CodeMorph"],
+    "example": "<Code source={\"const a = 1;\"} lang=\"ts\" lineNumbers highlight=\"1\" />"
+  },
+  {
+    "name": "CodeMorph",
+    "kind": "component",
+    "one_line": "Shows several code snippets in turn and morphs from one to the next at position at.",
+    "plain": ["code changes into another version", "code transforms", "refactor animation", "code step by step change"],
+    "technical": ["morph between code snippets", "before and after code morph"],
+    "related": ["Code", "CodeTyping", "CodeWindow"],
+    "example": "<CodeMorph steps={[\"let x = 1\", \"const x = 1\"]} at={0.5} lang=\"ts\" />"
+  },
+  {
+    "name": "CodeTyping",
+    "kind": "component",
+    "one_line": "Types source code character by character at cps characters per second, with a blinking cursor.",
+    "plain": ["typing code animation", "code being typed", "code typing effect", "live coding look", "code appearing letter by letter"],
+    "technical": ["typewriter code"],
+    "related": ["Code", "Terminal", "CodeWindow"],
+    "example": "<CodeTyping source={\"console.log(1)\"} lang=\"ts\" cps={28} />"
+  },
+  {
+    "name": "CodeWindow",
+    "kind": "component",
+    "one_line": "Code editor window frame with title bar, optional badge, footer status line and theme; wraps children.",
+    "plain": ["code editor window", "ide screenshot frame", "mac code window with dots", "editor mockup", "code window with title", "code panel with status bar"],
+    "technical": [],
+    "related": ["Code", "Terminal", "BrowserFrame"],
+    "example": "<CodeWindow title=\"app.ts\" theme=\"dark\" status=\"ok\"><Code source={\"x\"} /></CodeWindow>"
+  },
+  {
+    "name": "Counter",
+    "kind": "component",
+    "one_line": "Counts a number from `from` to `to` over frames, with decimals, separators, prefix and suffix.",
+    "plain": ["count up number", "animated counter", "number ticking up", "stat counting animation", "animate a total", "percentage count up"],
+    "technical": [],
+    "related": ["NumberWheel", "FitText", "interpolate"],
+    "example": "<Counter from={0} to={1250} durationInFrames={60} prefix=\"$\" separators=\",\" />"
+  },
+  {
+    "name": "CueText",
+    "kind": "component",
+    "one_line": "Shows one caption cue at a time from frame-timed cues, with plain, karaoke, word or pop highlighting.",
+    "plain": ["caption cue highlight", "word lit as spoken", "lyrics highlight", "timed caption lines", "pop word captions"],
+    "technical": ["karaoke subtitle"],
+    "related": ["Captions", "MotionText", "captionPages"],
+    "example": "<CueText cues={[{ from: 0, to: 60, text: \"Hello there\" }]} mode=\"karaoke\" activeColor=\"#ffd54a\" />"
+  },
+  {
+    "name": "FitText",
+    "kind": "component",
+    "one_line": "Sizes the font so the text fits a width within min and max font sizes and a line count.",
+    "plain": ["auto size text", "shrink text to fit", "fit text to a box", "resize font to fit width", "text that fills the width", "responsive font size"],
+    "technical": [],
+    "related": ["textFit", "AnimatedText", "breakLines"],
+    "example": "<FitText within={900} max={200} lines={1}>Headline that must fit</FitText>"
+  },
+  {
+    "name": "GradientText",
+    "kind": "component",
+    "one_line": "Text filled with a color gradient across the letters, with angle and an optional shift over time.",
+    "plain": ["rainbow text fill", "colorful headline", "two color text fill"],
+    "technical": ["text with color gradient", "animated gradient letters"],
+    "related": ["OutlineText", "HighlightText"],
+    "example": "<GradientText colors={[\"#f472b6\", \"#38bdf8\"]} angle={90}>Hello</GradientText>"
+  },
+  {
+    "name": "HighlightText",
+    "kind": "component",
+    "one_line": "Draws a highlight marker that sweeps behind the text, with delay, stagger and duration.",
+    "plain": ["highlighter marker effect", "highlight words", "marker swipe behind text", "emphasis background behind text", "yellow highlight animation", "text highlight"],
+    "technical": [],
+    "related": ["UnderlineText", "GradientText"],
+    "example": "<HighlightText highlight=\"#fde047\" delay={10}>key point</HighlightText>"
+  },
+  {
+    "name": "MotionText",
+    "kind": "component",
+    "one_line": "Text with enter and leave motion steps (typewriter, fade, rise, drop, pop, blur) applied per character, word or line.",
+    "plain": ["animate text in and out", "per letter text motion", "text enter effect", "text leave animation", "character by character rise", "text motion steps"],
+    "technical": [],
+    "related": ["AnimatedText", "CueText", "Typewriter"],
+    "example": "<MotionText enter={{ kind: \"rise\", unit: \"word\", duration: 18 }} leave={{ kind: \"fade\", duration: 12 }}>Hello world</MotionText>"
+  },
+  {
+    "name": "Narration",
+    "kind": "component",
+    "one_line": "Plays a narration audio file as voice and gives optional word and scene timings to its children.",
+    "plain": ["narration audio", "speech track with scenes", "narrated video", "voice timing for scenes"],
+    "technical": ["voiceover track", "voice over video"],
+    "related": ["NarrationScene", "narrationDuration", "narrationWords", "sceneSequence"],
+    "example": "<Narration src=\"assets/voice.wav\" timings={timings}><NarrationScene id=\"intro\"><Text>Intro</Text></NarrationScene></Narration>"
+  },
+  {
+    "name": "NarrationScene",
+    "kind": "component",
+    "one_line": "Mounts its children only during the scene window named by id inside a Narration.",
+    "plain": ["scene timed to narration", "sync visuals to voice", "scene window for narration", "narration scene container"],
+    "technical": ["show scene during voiceover", "voiceover scene section"],
+    "related": ["Narration", "useScene", "sceneSequence"],
+    "example": "<NarrationScene id=\"intro\"><Text>Intro</Text></NarrationScene>"
+  },
+  {
+    "name": "NumberWheel",
+    "kind": "component",
+    "one_line": "Digits roll like a slot machine wheel to the target number, one wheel per digit, with decimals and separators.",
+    "plain": ["slot machine numbers", "odometer counter", "rolling digits", "flip counter digits", "number wheel animation", "digit roll"],
+    "technical": [],
+    "related": ["Counter", "RollingText"],
+    "example": "<NumberWheel from={0} to={2024} durationInFrames={50} />"
+  },
+  {
+    "name": "OutlineText",
+    "kind": "component",
+    "one_line": "Renders text with a stroke outline of a set color and width.",
+    "plain": ["outlined text", "hollow letters", "text outline effect", "letters with border"],
+    "technical": ["text with stroke", "stroke around letters"],
+    "related": ["GradientText", "TextPath"],
+    "example": "<OutlineText strokeColor=\"#ffffff\" strokeWidth={4}>Bold</OutlineText>"
+  },
+  {
+    "name": "RollingText",
+    "kind": "component",
+    "one_line": "Rolls the characters from one string to another one position at a time, like a departure board.",
+    "plain": ["text flip board", "split flap text", "letters change one by one", "rolling word change", "text swap animation", "departure board text"],
+    "technical": [],
+    "related": ["NumberWheel", "AnimatedText", "Scramble"],
+    "example": "<RollingText from=\"Loading\" to=\"Done\" duration={18} />"
+  },
+  {
+    "name": "Scramble",
+    "kind": "component",
+    "one_line": "Shows random characters that resolve one by one into the final text, like a decoding reveal.",
+    "plain": ["decode text effect", "hacker text", "random letters resolve"],
+    "technical": ["scramble text reveal", "glitch text reveal", "matrix style text"],
+    "related": ["RollingText", "Typewriter", "AnimatedText"],
+    "example": "<Scramble durationInFrames={40}>ACCESS GRANTED</Scramble>"
+  },
+  {
+    "name": "Spectrum",
+    "kind": "component",
+    "one_line": "Frequency spectrum drawn as bars, a line, a circle or mirrored bars, driven by an audio file.",
+    "plain": ["audio visualizer bars", "frequency bars", "music spectrum", "sound visualiser circle", "mirrored audio bars"],
+    "technical": ["equalizer visual"],
+    "related": ["Waveform", "VolumeMeter", "useAudioData"],
+    "example": "<Spectrum src=\"assets/track.mp3\" kind=\"mirror\" bands={32} />"
+  },
+  {
+    "name": "Terminal",
+    "kind": "component",
+    "one_line": "Terminal window that types each command, then prints its output lines, with pauses between commands.",
+    "plain": ["terminal animation", "command line typing", "shell demo", "console demo", "bash window animation", "cli recording look"],
+    "technical": [],
+    "related": ["CodeTyping", "CodeWindow", "Code"],
+    "example": "<Terminal lines={[{command:\"npm test\",output:[\"ok 12 tests\"]}]} prompt=\"$\" />"
+  },
+  {
+    "name": "Tex",
+    "kind": "component",
+    "one_line": "Renders a LaTeX formula as vector art. The children are the TeX source string; size, colour and display mode are props.",
+    "plain": ["latex formula", "math equation rendering", "show an equation", "tex math", "formula on screen", "mathematical notation"],
+    "technical": [],
+    "related": ["TexWrite", "TexMorph", "texLayout"],
+    "example": "<Tex size={72} color=\"#ffffff\">{\"E = mc^2\"}</Tex>"
+  },
+  {
+    "name": "TexMorph",
+    "kind": "component",
+    "one_line": "Morphs one TeX formula into the next across steps at set frames.",
+    "plain": ["equation transforms", "formula changes step by step", "math derivation animation", "algebra steps animated", "formula step by step change"],
+    "technical": ["morph between equations", "equation morph between steps"],
+    "related": ["Tex", "TexWrite", "TextMorph"],
+    "example": "<TexMorph steps={[\"a^2+b^2\", \"c^2\"]} at={[0, 60]} size={72} />"
+  },
+  {
+    "name": "TexWrite",
+    "kind": "component",
+    "one_line": "Writes a TeX formula on by revealing its glyphs in order, like a pen writing the equation.",
+    "plain": ["handwritten equation", "equation writes itself", "formula drawn on", "animated math writing", "pen writing an equation", "chalk style math writing"],
+    "technical": ["chalkboard math reveal", "stroke by stroke formula reveal"],
+    "related": ["Tex", "TexMorph"],
+    "example": "<TexWrite in={0} stagger={2} duration={60} size={72}>{\"e = mc^2\"}</TexWrite>"
+  },
+  {
+    "name": "TextPath",
+    "kind": "component",
+    "one_line": "Places text along a polyline of points and reveals it along the path as progress advances.",
+    "plain": ["curved text", "text on a line", "text following a curve", "text follows route"],
+    "technical": ["text along a path", "warped text along a path"],
+    "related": ["OutlineText", "AnimatedText"],
+    "example": "<TextPath points={[[0, 200], [400, 50], [800, 200]]} width={800} height={300} progress={0.6}>Follow the path</TextPath>"
+  },
+  {
+    "name": "Typewriter",
+    "kind": "component",
+    "one_line": "Types text one character at a time at a set speed, with a blinking cursor.",
+    "plain": ["typing effect", "text typed out", "terminal typing", "character by character text", "blinking cursor typing"],
+    "technical": ["typewriter text"],
+    "related": ["AnimatedText", "MotionText", "Scramble"],
+    "example": "<Typewriter speed={30} cursor=\"_\">npm install supermotion</Typewriter>"
+  },
+  {
+    "name": "UnderlineText",
+    "kind": "component",
+    "one_line": "Animated underline drawn under text, with color, thickness, offset, delay and stagger.",
+    "plain": ["underline animation", "text underline effect", "underline draws across", "animated underline", "line under headline"],
+    "technical": ["underline stroke"],
+    "related": ["HighlightText", "GradientText"],
+    "example": "<UnderlineText lineColor=\"#38bdf8\" delay={12}>Important</UnderlineText>"
+  },
+  {
+    "name": "VolumeMeter",
+    "kind": "component",
+    "one_line": "Vertical or horizontal loudness meter from -50 to 0 dBFS with peak hold, driven by an audio file.",
+    "plain": ["loudness meter", "volume bar", "audio level meter", "vu meter", "dbfs meter", "sound level indicator"],
+    "technical": [],
+    "related": ["Spectrum", "smoothedVolume", "BeatPulse"],
+    "example": "<VolumeMeter src=\"assets/voice.wav\" orientation=\"horizontal\" />"
+  },
+  {
+    "name": "Waveform",
+    "kind": "component",
+    "one_line": "Full audio waveform drawn on a canvas, lit up to the value of progress().",
+    "plain": ["sound wave graphic", "show audio as a wave", "audio shape visual"],
+    "technical": ["audio waveform", "waveform shape", "waveform progress bar"],
+    "related": ["useWaveform", "getWaveformPortion", "Spectrum"],
+    "example": "<Waveform src=\"assets/voice.wav\" points={200} progress={() => progress} />"
+  },
+  {
+    "name": "breakLines",
+    "kind": "function",
+    "one_line": "Returns a function that gives the text split into wrapped lines fitting a max width.",
+    "plain": ["wrap text into lines", "line breaks for text", "word wrap to width", "split paragraph into lines", "text wrapping", "wrap text to width"],
+    "technical": [],
+    "related": ["useMeasureText", "textFit", "FitText"],
+    "example": "const lines = breakLines(\"a long sentence to wrap\", 600, { fontSize: 48 })();"
+  },
+  {
+    "name": "captionPages",
+    "kind": "function",
+    "one_line": "Groups timed caption words into on-screen pages by word count, pause gap and width, so line breaks stay natural.",
+    "plain": ["split captions into pages", "caption page breaks", "chunk words for display"],
+    "technical": ["group subtitle words", "words per subtitle screen", "subtitle screen layout"],
+    "related": ["Captions", "chunkCaptions", "captionsFromWhisper"],
+    "example": "const pages = captionPages(words, { maxWords: 5, maxGapMs: 500 });"
+  },
+  {
+    "name": "captionsFromElevenLabs",
+    "kind": "function",
+    "one_line": "Turns an ElevenLabs speech-to-text JSON response into timed caption words, dropping spacing and non-word events.",
+    "plain": ["elevenlabs speech timing"],
+    "technical": ["elevenlabs transcript captions", "elevenlabs subtitles", "speech to text json captions", "transcription json word timings"],
+    "related": ["captionsFromOpenAi", "captionsFromWhisper", "Captions"],
+    "example": "const words = captionsFromElevenLabs(transcriptJson);"
+  },
+  {
+    "name": "captionsFromOpenAi",
+    "kind": "function",
+    "one_line": "Turns an OpenAI transcription response (verbose_json, with words or segments) into timed caption words.",
+    "plain": ["openai speech to text captions", "timed words from openai", "openai word timing list"],
+    "technical": ["openai transcript captions", "whisper api subtitles", "verbose json to captions"],
+    "related": ["captionsFromWhisper", "captionsFromElevenLabs", "Captions"],
+    "example": "const words = captionsFromOpenAi(transcriptJson);"
+  },
+  {
+    "name": "captionsFromWhisper",
+    "kind": "function",
+    "one_line": "Turns Whisper output (word timestamps or segments) into timed caption words.",
+    "plain": ["whisper word timestamps", "whisper segments to words"],
+    "technical": ["whisper transcript to captions", "whisper json subtitles", "automatic transcription captions", "speech recognition output subtitles"],
+    "related": ["captionsFromOpenAi", "captionsFromElevenLabs", "parseSrt"],
+    "example": "const words = captionsFromWhisper(JSON.parse(whisperJsonText));"
+  },
+  {
+    "name": "chunkCaptions",
+    "kind": "function",
+    "one_line": "Groups caption words into export cues bounded by character count, duration and silence gap; splits on speaker change.",
+    "plain": ["break captions into lines"],
+    "technical": ["split subtitles into cues", "subtitle line length", "max characters per subtitle", "group words for srt export", "subtitle cue grouping"],
+    "related": ["captionPages", "serializeSrt", "serializeVtt"],
+    "example": "const cues = chunkCaptions(words, { maxChars: 36, maxMs: 3000 });"
+  },
+  {
+    "name": "codeThemes",
+    "kind": "function",
+    "one_line": "Built-in dark and light color palettes for code: background, keywords, strings, comments and more.",
+    "plain": ["code color themes", "syntax colors", "dark code palette", "light code theme colors", "theme for code block", "keyword and string colors"],
+    "technical": [],
+    "related": ["Code", "CodeWindow", "parseCodeHighlight"],
+    "example": "import { codeThemes } from \"supermotion\"; codeThemes.dark.keyword // \"#c084fc\""
+  },
+  {
+    "name": "crossfade",
+    "kind": "function",
+    "one_line": "Returns fadeOut and fadeIn volume curves that cross over at a frame, over a set duration.",
+    "plain": ["fade one track into another", "music transition fade", "blend between audio clips", "swap music smoothly", "fade out then in"],
+    "technical": ["crossfade two clips"],
+    "related": ["duck"],
+    "example": "const { fadeOut, fadeIn } = crossfade({ at: 90, duration: 30 });"
+  },
+  {
+    "name": "duck",
+    "kind": "function",
+    "one_line": "Returns a volume curve that lowers audio to a level under given frame spans, with a fade in and out.",
+    "plain": ["lower music under voice", "audio ducking", "music dips when speaking", "volume dip during narration", "background music ducking"],
+    "technical": ["sidechain music"],
+    "related": ["crossfade", "Narration"],
+    "example": "const music = duck({ under: [{ from: 60, to: 180 }], to: 0.2, fade: 8 });"
+  },
+  {
+    "name": "getWaveformPortion",
+    "kind": "function",
+    "one_line": "Slices waveform data into bars for a time window, for zoomed-in waveform views.",
+    "plain": [],
+    "technical": ["zoomed waveform", "part of a waveform", "waveform window", "crop waveform to a time", "detail waveform section", "waveform bars for range"],
+    "related": ["useWaveform", "Waveform"],
+    "example": "const bars = getWaveformPortion(waveform, { startTimeInSeconds: 2, durationInSeconds: 4, numberOfSamples: 200 });"
+  },
+  {
+    "name": "loadFont",
+    "kind": "function",
+    "one_line": "Registers a font family by name at the given weights and returns the family name for use in styles.",
+    "plain": ["use a google font", "load a font by name", "set font family", "font weights", "install typeface by name", "custom font family"],
+    "technical": [],
+    "related": ["loadFontFile", "useFont"],
+    "example": "const family = loadFont(\"Inter\", { weights: [400, 700] });"
+  },
+  {
+    "name": "loadFontFile",
+    "kind": "function",
+    "one_line": "Loads a font from a file path, asset URL or remote URL and returns a function giving its family name.",
+    "plain": ["custom ttf font", "font from a local file", "font from a url", "embed otf font", "use my own font file"],
+    "technical": [],
+    "related": ["loadFont", "useFont"],
+    "example": "const family = loadFontFile(\"assets/brand.otf\")();"
+  },
+  {
+    "name": "measureTextUnits",
+    "kind": "function",
+    "one_line": "Returns a function giving per-unit text layout (characters, words or lines) for a named component; mostly internal.",
+    "plain": ["measure text layout", "glyph positions", "text unit boxes", "text size measuring", "text layout per word"],
+    "technical": ["text bounding box per word"],
+    "related": ["useMeasureText", "breakLines"],
+    "example": "const layout = measureTextUnits(\"MyText\", { fontSize: 48 }, \"Hello world\", \"word\")();"
+  },
+  {
+    "name": "narrationDuration",
+    "kind": "function",
+    "one_line": "Returns the length of a voice timing in whole frames at the given fps, at least 1.",
+    "plain": ["narration length in frames", "voice track length", "total frames of narration", "narration frame count"],
+    "technical": ["voiceover duration", "composition length from voice"],
+    "related": ["narrationWords", "sceneSequence", "Narration"],
+    "example": "const durationInFrames = narrationDuration(timings, 30);"
+  },
+  {
+    "name": "narrationWords",
+    "kind": "function",
+    "one_line": "Flattens every scene's word timings in a voice timing into one list of caption words.",
+    "plain": ["narration words for captions", "all words with timestamps", "voice word timings", "narration word timing list"],
+    "technical": ["voiceover word list", "subtitles from voice timings"],
+    "related": ["Captions", "narrationDuration", "Narration"],
+    "example": "<Captions words={narrationWords(timings)} />"
+  },
+  {
+    "name": "parseCodeHighlight",
+    "kind": "function",
+    "one_line": "Parses a highlight spec such as \"3\" or \"3-5,8\" into a set of line numbers; throws on a malformed spec.",
+    "plain": ["which lines to highlight", "highlight line ranges", "parse line numbers for code", "range of lines spec", "highlight lines 3 to 5", "line selection string"],
+    "technical": [],
+    "related": ["Code", "codeThemes", "useCodeTokens"],
+    "example": "import { parseCodeHighlight } from \"supermotion\"; parseCodeHighlight(\"3-5,8\", 10)"
+  },
+  {
+    "name": "parseSrt",
+    "kind": "function",
+    "one_line": "Parses an SRT subtitle file string into timed caption words.",
+    "plain": [],
+    "technical": ["read srt subtitles", "import srt file", "srt to captions", "load subtitle file", "convert srt into words", "subtitle file parsing"],
+    "related": ["parseVtt", "serializeSrt", "chunkCaptions"],
+    "example": "const words = parseSrt(readText(\"subs.srt\"));"
+  },
+  {
+    "name": "parseVtt",
+    "kind": "function",
+    "one_line": "Parses a WebVTT file string into timed caption words; the WEBVTT header is required.",
+    "plain": ["import webvtt file", "webvtt parsing"],
+    "technical": ["read vtt subtitles", "vtt to captions", "load web subtitle file", "timed words from vtt"],
+    "related": ["parseSrt", "serializeVtt", "chunkCaptions"],
+    "example": "const words = parseVtt(readText(\"subs.vtt\"));"
+  },
+  {
+    "name": "sceneSequence",
+    "kind": "function",
+    "one_line": "Computes the from and duration in frames for each narration scene, with optional padding frames.",
+    "plain": ["scene start and length", "timing of each scene", "split video by scene timings", "scene slots", "voice scene slot frames"],
+    "technical": ["sequence scenes from voiceover"],
+    "related": ["useScene", "NarrationScene", "narrationDuration"],
+    "example": "const slots = sceneSequence(timings, 30, { pad: 6 });"
+  },
+  {
+    "name": "serializeSrt",
+    "kind": "function",
+    "one_line": "Writes caption cues as an SRT subtitle file string.",
+    "plain": [],
+    "technical": ["export srt file", "write subtitles as srt", "make srt from captions", "save srt subtitles", "subtitle file output", "srt text output"],
+    "related": ["serializeVtt", "chunkCaptions", "parseSrt"],
+    "example": "writeFileSync(\"out.srt\", serializeSrt(chunkCaptions(words)));"
+  },
+  {
+    "name": "serializeVtt",
+    "kind": "function",
+    "one_line": "Writes caption cues as a WebVTT file string, starting with the WEBVTT header.",
+    "plain": [],
+    "technical": ["export vtt file", "write webvtt subtitles", "make vtt from captions", "web subtitle file output", "save vtt captions", "vtt text output"],
+    "related": ["serializeSrt", "chunkCaptions", "parseVtt"],
+    "example": "writeFileSync(\"out.vtt\", serializeVtt(chunkCaptions(words)));"
+  },
+  {
+    "name": "smoothedBands",
+    "kind": "function",
+    "one_line": "Per-band audio levels at a frame, with exponential release so peaks fall smoothly.",
+    "plain": ["smooth spectrum levels", "eased audio bands", "soft audio visualizer values", "decaying frequency bars", "band levels with decay"],
+    "technical": ["smoothed equalizer levels"],
+    "related": ["smoothedVolume", "useAudioData", "Spectrum"],
+    "example": "const bands = smoothedBands(data, frame(), { fps: 30 });"
+  },
+  {
+    "name": "smoothedVolume",
+    "kind": "function",
+    "one_line": "Overall volume at a frame as one number from 0 to 1, with peak release so it falls gradually.",
+    "plain": ["smooth loudness value", "eased volume level", "audio level with decay", "volume that falls gradually", "scale an element by volume", "volume value with decay"],
+    "technical": [],
+    "related": ["smoothedBands", "useAudioData", "VolumeMeter"],
+    "example": "const v = smoothedVolume(data, frame(), { fps: 30 }); const scale = 1 + v * 0.3;"
+  },
+  {
+    "name": "texLayout",
+    "kind": "function",
+    "one_line": "Lays out a TeX formula without drawing it. Returns a function that gives the layout, or null until it is ready. Tex is built on it.",
+    "plain": ["measure a formula size", "tex layout geometry", "where the glyphs sit", "measure a formula", "formula layout geometry", "tex glyph positions", "measure equation size"],
+    "technical": ["formula bounding box"],
+    "related": ["Tex"],
+    "example": "const layout = texLayout(\"x^2\", { display: true }); const box = layout();"
+  },
+  {
+    "name": "textFit",
+    "kind": "function",
+    "one_line": "Returns a function giving the text cut to fit one line of a max width, with clip or ellipsis overflow.",
+    "plain": ["truncate text", "ellipsis text", "cut long text", "text too long for box", "limit text width", "add three dots to text"],
+    "technical": [],
+    "related": ["FitText", "breakLines", "useTextFit"],
+    "example": "const t = textFit(\"A very long title\", 500, { fontSize: 40 }, \"ellipsis\")();"
+  },
+  {
+    "name": "textPresets",
+    "kind": "function",
+    "one_line": "The 10 preset names AnimatedText accepts: rise, fade, drop, scale, blur, wave, flip, slide, typewriter, bounce.",
+    "plain": ["text animation presets", "list of text effects", "which text presets exist", "word animation styles", "available text motions", "text preset names"],
+    "technical": [],
+    "related": ["AnimatedText", "animatePresets"],
+    "example": "textPresets.includes(\"wave\")"
+  },
+  {
+    "name": "useAudioData",
+    "kind": "function",
+    "one_line": "Hook that analyses an audio file and gives volume, peak and band levels for any frame via at(frame).",
+    "plain": ["audio analysis", "react to music", "sound level per frame", "audio reactive animation", "music volume data", "frequency data from audio"],
+    "technical": [],
+    "related": ["smoothedBands", "smoothedVolume", "useWaveform"],
+    "example": "const audio = useAudioData(\"assets/track.mp3\", { bands: 32 }); const level = audio().at(frame()).volume;"
+  },
+  {
+    "name": "useBeats",
+    "kind": "function",
+    "one_line": "Hook giving the BPM, beat times and a pulse(frame) value for a steady-tempo track.",
+    "plain": ["detect bpm", "beat detection", "tempo of a song", "beat timestamps", "sync animation to the beat", "find beats in music"],
+    "technical": [],
+    "related": ["BeatPulse", "useSilences", "useAudioData"],
+    "example": "const beats = useBeats(\"assets/track.mp3\"); const p = beats.pulse(frame());"
+  },
+  {
+    "name": "useCodeTokens",
+    "kind": "function",
+    "one_line": "Hook that returns a function giving the highlighted tokens of source in a language; for custom code rendering.",
+    "plain": ["custom code rendering", "tokenize code", "own code highlighter"],
+    "technical": ["get syntax tokens", "token colors for code", "code tokens for custom layout"],
+    "related": ["Code", "parseCodeHighlight", "codeThemes"],
+    "example": "const tokens = useCodeTokens(source, \"ts\"); const lines = tokens();"
+  },
+  {
+    "name": "useFont",
+    "kind": "function",
+    "one_line": "Hook form of loadFont: registers a family inside a component and returns a getter for its name.",
+    "plain": ["font inside a component", "load font in a hook", "font family hook", "font registration in component", "hook for a font name", "font name getter"],
+    "technical": [],
+    "related": ["loadFont", "loadFontFile"],
+    "example": "const family = useFont(\"Inter\", { weights: [700] });"
+  },
+  {
+    "name": "useMeasureText",
+    "kind": "function",
+    "one_line": "Hook returning a text's width, height, ascent, descent and wrapped lines for a max width and max lines.",
+    "plain": ["measure text size", "how big is this text", "text width and height", "count lines of text", "text dimensions", "wrapped line count"],
+    "technical": [],
+    "related": ["breakLines", "measureTextUnits", "useTextFit"],
+    "example": "const m = useMeasureText({ text: \"Hello\", fontSize: 48, maxWidth: 800 })(); const w = m.width;"
+  },
+  {
+    "name": "useScene",
+    "kind": "function",
+    "one_line": "Hook returning the from and durationInFrames window of a named scene inside a Narration.",
+    "plain": ["scene window in frames", "when does this scene start", "scene duration", "narration scene timing hook", "scene start frame", "scene length in frames"],
+    "technical": [],
+    "related": ["sceneSequence", "NarrationScene"],
+    "example": "const { from, durationInFrames } = useScene(\"intro\");"
+  },
+  {
+    "name": "useSilences",
+    "kind": "function",
+    "one_line": "Hook returning the quiet spans of an audio file as start and end times in seconds.",
+    "plain": ["find silence in audio", "detect pauses", "quiet parts of a recording", "dead air detection", "trim silence", "gaps in speech"],
+    "technical": [],
+    "related": ["useBeats", "useAudioData"],
+    "example": "const gaps = useSilences(\"assets/voice.wav\", { threshold: -40, minSeconds: 0.4 })();"
+  },
+  {
+    "name": "useTextFit",
+    "kind": "function",
+    "one_line": "Hook behind textFit: returns the text shortened to a width with clip or ellipsis overflow, and whether it was truncated.",
+    "plain": ["truncate text hook", "text overflow handling", "shorten text to width", "ellipsis in a hook", "detect truncated text", "text overflow check"],
+    "technical": [],
+    "related": ["textFit", "useMeasureText"],
+    "example": "const t = useTextFit({ text: \"Long title\", maxWidth: 400, fontSize: 40 })();"
+  },
+  {
+    "name": "useWaveform",
+    "kind": "function",
+    "one_line": "Hook returning peak min/max pairs and duration of an audio file, for drawing a waveform.",
+    "plain": ["peak data from audio", "audio amplitude data", "audio shape data", "audio peak values"],
+    "technical": ["waveform data", "waveform points"],
+    "related": ["Waveform", "getWaveformPortion"],
+    "example": "const wave = useWaveform(\"assets/voice.wav\", { points: 512 })();"
+  }
+]
