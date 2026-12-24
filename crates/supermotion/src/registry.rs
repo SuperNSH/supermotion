@@ -1,11 +1,16 @@
-use std::collections::BTreeSet;
+use std::{
+    collections::BTreeSet,
+    path::{Component, Path, PathBuf},
+};
 
-use serde_json::Value;
+use serde_json::{Map, Value, json};
 
 use crate::{
-    Error,
+    Error, suggest,
     tsx_scan::{self, Import},
 };
+
+const LOCK: &str = "supermotion.lock.json";
 
 const MIB: usize = 1 << 20;
 const MAX_FILES: usize = 32;
@@ -61,13 +66,13 @@ pub enum ItemType {
     Theme,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ItemFile {
     pub path: String,
     pub content: String,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Item {
     pub name: String,
     pub kind: ItemType,
@@ -348,6 +353,154 @@ fn is_own_file(from: &str, specifier: &str, own: &BTreeSet<&str>) -> bool {
     ["", ".tsx", ".ts", "/index.tsx", "/index.ts"]
         .iter()
         .any(|suffix| own.contains(format!("{target}{suffix}").as_str()))
+}
+
+#[derive(Debug)]
+pub struct Added {
+    pub items: Vec<String>,
+    pub files: Vec<AddedFile>,
+    pub imports: Vec<ImportLine>,
+}
+
+#[derive(Debug)]
+pub struct AddedFile {
+    pub path: String,
+    pub changed: bool,
+}
+
+#[derive(Debug)]
+pub struct ImportLine {
+    pub from: String,
+    pub names: Vec<String>,
+}
+
+pub fn add(project: &Path, names: &[String], dir: &str, force: bool, dry_run: bool) -> Result<Added, Error> {
+    let official = official()?;
+    let mut wanted: Vec<&str> = Vec::new();
+    for name in names {
+        if !official.iter().any(|item| item.name == *name) {
+            let near = suggest::nearest(name, official.iter().map(|item| item.name.as_str()));
+            let hint = near.map_or_else(String::new, |near| format!("; did you mean {near}?"));
+            return Err(refusal(format!("no item {name:?}{hint}")));
+        }
+        if !wanted.contains(&name.as_str()) {
+            wanted.push(name);
+        }
+    }
+    let set = install_set(&wanted, &mut |name| Ok(official.iter().find(|item| item.name == name).cloned()))?;
+
+    let folder = folder(dir)?;
+    let lock_path = inside(project, LOCK)?;
+    let mut lock = read_lock(&lock_path)?;
+    let mut files = Vec::new();
+    let mut writes = Vec::new();
+    for item in &set {
+        let mut hashes = lock["items"][&item.name]["files"].as_object().cloned().unwrap_or_default();
+        for file in &item.files {
+            let path = format!("{folder}{}", file.path);
+            let target = inside(project, &path)?;
+            let current = read_existing(&target)?;
+            let changed = current.as_deref() != Some(file.content.as_bytes());
+            if changed && !force && current.is_some_and(|current| !is_locked(&lock, &path, &current)) {
+                return Err(refusal(format!("{path} has your changes; pass --force to replace it")));
+            }
+            hashes.insert(path.clone(), hash(file.content.as_bytes()).into());
+            if changed {
+                writes.push((target, &file.content));
+            }
+            files.push(AddedFile { path, changed });
+        }
+        lock["items"][&item.name] = json!({
+            "source": "official",
+            "version": item.version,
+            "license": item.license,
+            "maintainer": item.maintainer,
+            "released": item.released,
+            "files": hashes,
+        });
+    }
+    let imports = wanted.iter().filter_map(|name| import_line(&set, name, &folder)).collect();
+    if !dry_run {
+        for (target, content) in writes {
+            write(&target, content)?;
+        }
+        write(&lock_path, &format!("{lock:#}\n"))?;
+    }
+    Ok(Added { items: set.into_iter().map(|item| item.name).collect(), files, imports })
+}
+
+fn import_line(set: &[Item], name: &str, folder: &str) -> Option<ImportLine> {
+    let item = set.iter().find(|item| item.name == name)?;
+    let file = item.files.iter().find(|file| file.path.ends_with(".tsx") || file.path.ends_with(".ts"))?;
+    let names = tsx_scan::value_exports(&file.path, &file.content).filter(|names| !names.is_empty())?;
+    let (stem, _) = file.path.rsplit_once('.')?;
+    Some(ImportLine { from: format!("./{folder}{stem}"), names })
+}
+
+fn folder(dir: &str) -> Result<String, Error> {
+    let mut folder = String::new();
+    for component in Path::new(dir).components() {
+        match component {
+            Component::CurDir => {}
+            Component::Normal(part) if part.to_str().is_some() => {
+                folder.push_str(&part.to_string_lossy());
+                folder.push('/');
+            }
+            _ => {
+                return Err(refusal(format!("--dir {dir} is not inside the project; give a folder relative to it")));
+            }
+        }
+    }
+    Ok(folder)
+}
+
+fn inside(project: &Path, relative: &str) -> Result<PathBuf, Error> {
+    let root = project.canonicalize().map_err(|error| Error::io(format!("reading {}", project.display()), error))?;
+    let mut at = project.to_path_buf();
+    let mut parts = relative.split('/').peekable();
+    while let Some(part) = parts.next() {
+        at.push(part);
+        let Ok(found) = at.symlink_metadata() else { continue };
+        if found.is_symlink() && !at.canonicalize().is_ok_and(|real| real.starts_with(&root)) {
+            return Err(refusal(format!("{relative} leaves the project through a link")));
+        }
+        if parts.peek().is_some() && !at.is_dir() {
+            return Err(refusal(format!("{relative}: {part} is not a folder")));
+        }
+    }
+    Ok(at)
+}
+
+fn read_existing(path: &Path) -> Result<Option<Vec<u8>>, Error> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(Error::io(format!("reading {}", path.display()), error)),
+    }
+}
+
+fn read_lock(path: &Path) -> Result<Value, Error> {
+    let Some(bytes) = read_existing(path)? else { return Ok(json!({ "items": Map::new() })) };
+    let lock: Value = serde_json::from_slice(&bytes).map_err(|error| refusal(format!("{LOCK}: {error}")))?;
+    let entries = lock["items"].as_object().ok_or_else(|| refusal(format!("{LOCK} has no items")))?;
+    if !entries.values().all(Value::is_object) {
+        return Err(refusal(format!("{LOCK} has an item that is not an object")));
+    }
+    Ok(lock)
+}
+
+fn is_locked(lock: &Value, path: &str, current: &[u8]) -> bool {
+    let hash = hash(current);
+    lock["items"].as_object().is_some_and(|items| items.values().any(|item| item["files"][path] == hash.as_str()))
+}
+
+fn hash(bytes: &[u8]) -> String {
+    blake3::hash(bytes).to_hex().to_string()
+}
+
+fn write(path: &Path, content: &str) -> Result<(), Error> {
+    let written = path.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| std::fs::write(path, content));
+    written.map_err(|error| Error::io(format!("writing {}", path.display()), error))
 }
 
 #[cfg(test)]

@@ -12,6 +12,7 @@ use oxc::{
     ast_visit::{Visit, walk},
     parser::Parser,
     span::{GetSpan, SourceType, Span},
+    syntax::module_record::ExportExportName,
 };
 use rustc_hash::FxHashSet;
 
@@ -155,6 +156,22 @@ pub(crate) fn imports(path: &str, text: &str) -> Option<Vec<Import>> {
         scan.visit_program(program);
         scan.found
     })
+}
+
+pub(crate) fn value_exports(path: &str, text: &str) -> Option<Vec<String>> {
+    let kind = SourceType::from_path(path).ok()?;
+    let allocator = Allocator::default();
+    let parsed = Parser::new(&allocator, text, kind).parse();
+    if !parsed.diagnostics.is_empty() {
+        return None;
+    }
+    let record = parsed.module_record;
+    let entries = record.local_export_entries.iter().chain(record.indirect_export_entries.iter());
+    let names = entries.filter(|entry| !entry.is_type).filter_map(|entry| match &entry.export_name {
+        ExportExportName::Name(name) => Some(name.name.to_string()),
+        _ => None,
+    });
+    Some(names.collect())
 }
 
 struct Imports {
