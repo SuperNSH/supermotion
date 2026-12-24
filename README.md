@@ -12,6 +12,12 @@ A render compiles the TSX to QuickJS bytecode, steps the composition on an NSH e
 clock, paints its view tree with Skia (on the CPU, or with Ganesh on the GPU; see `--renderer`), and
 pipes straight RGBA frames to ffmpeg or the platform encoder. The worker count never changes a pixel.
 
+supermotion is free under the MIT licence ([LICENSE](LICENSE); the bundled fonts keep their own, [NOTICE.md](NOTICE.md)).
+A render needs no browser and no Chromium: Skia paints the frames ([crates/nsh-render](crates/nsh-render)). `capture` is
+the command that drives a headless browser, and the legacy `preview --exact` shows its page in yours. `ffmpeg` is needed
+unless the platform's own encoder writes the video (`--encoder native`), and some inputs and outputs need it either way:
+see [Install](#install).
+
 Status: **in development**, with no versioned release yet. Every push to `master` replaces the
 [latest build](https://github.com/SuperNSH/supermotion/releases/tag/latest). It is tested on macOS; the Linux and Windows builds are tested by CI only.
 
@@ -80,9 +86,8 @@ not change this build until the pin is moved on purpose.
 `ffmpeg` and `ffprobe` are runtime dependencies (not linked). They must be on `PATH`, or point `FFMPEG` and `FFPROBE` at the
 binaries. macOS: `brew install ffmpeg`. Windows: `choco install ffmpeg`. They are needed for:
 
-- `inspect` (ffprobe, or a composition frame's display list);
-- `timeline` (scenes and clips);
-- `capture` (a web page into `page.png`, `tokens.json` and `visible-text.txt`);
+- `inspect` of a video file (ffprobe);
+- GIF, WebP, APNG, AV1 and sound-only output (`.wav`, `.mp3`, `.m4a`), and WebP stills;
 - `<Video>` clips, whichever encoder writes the video, except H.264, HEVC and ProRes clips on macOS;
 - `--encoder ffmpeg`, and `--encoder auto` while ffmpeg is installed;
 - Opus audio clips on Windows and Linux;
