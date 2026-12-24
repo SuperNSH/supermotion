@@ -22,6 +22,8 @@ mod mcp;
 pub mod preview;
 mod preview_3d;
 mod progress_lines;
+#[doc(hidden)]
+pub mod props;
 pub mod remote;
 pub mod render;
 mod report;
