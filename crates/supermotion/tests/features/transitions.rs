@@ -166,19 +166,31 @@ fn a_whip_and_a_light_leak_start_and_end_exactly_on_the_scenes() {
     }
 }
 
+const WHIP: &str = "whip.tsx";
+
+fn stripe_contrast(pixels: &[u8], channel: usize, columns: std::ops::Range<u32>) -> u8 {
+    let values: Vec<u8> = columns.map(|x| colour_at(pixels, x, 90)[channel]).collect();
+    values.iter().max().expect("a column") - values.iter().min().expect("a column")
+}
+
 #[test]
 fn a_whip_smears_the_two_scenes_across_the_cut() {
-    let mid = still_at(TYPES, "whip", 20);
-    assert_colour(&mid, 40, 90, BLUE, "the incoming scene arrives from the left");
-    assert_colour(&mid, 280, 90, RED, "the outgoing scene leaves to the right");
-    let [r, _, b] = colour_at(&mid, 160, 90);
-    assert!(r > 0 || b > 0, "the join is drawn: {r} {b}");
+    let slide = still_at(WHIP, "slide", 20);
+    let whip = still_at(WHIP, "whip", 20);
+    for (channel, columns, scene) in [(2, 60..100, "incoming"), (0, 220..260, "outgoing")] {
+        let sharp = stripe_contrast(&slide, channel, columns.clone());
+        assert!(sharp > 250, "a slide keeps the {scene} stripes sharp: {sharp}");
+        let smeared = stripe_contrast(&whip, channel, columns);
+        assert!(smeared < 100, "a whip smears the {scene} stripes: {smeared}");
+    }
+    let edge = still_at(WHIP, "whip", 10);
+    assert!(stripe_contrast(&edge, 0, 60..100) > 250, "the stripes are sharp before the whip moves");
 }
 
 #[test]
 fn a_whip_and_a_light_leak_are_the_same_on_one_and_four_workers() {
-    for id in ["whip", "light-leak"] {
-        assert!(frames_at_concurrency(TYPES, id, 12, 28, 1) == frames_at_concurrency(TYPES, id, 12, 28, 4), "{id}");
+    for (entry, id) in [(WHIP, "whip"), (TYPES, "light-leak")] {
+        assert!(frames_at_concurrency(entry, id, 12, 28, 1) == frames_at_concurrency(entry, id, 12, 28, 4), "{id}");
     }
 }
 
