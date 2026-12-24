@@ -34,6 +34,7 @@ function flight(): void {
 }
 
 const STILL: EmitterProps = { speed: 0, size: 8, opacity: 1, rate: 30, colors: ["#ffffff"] };
+const ONE: EmitterProps = { ...STILL, rate: 0.1, life: 4 };
 const moving = (frame: number) => ({ x: 20 + 4 * frame, y: 50 });
 
 const KINDS: Record<string, EmitterProps> = {
@@ -55,6 +56,11 @@ const KINDS: Record<string, EmitterProps> = {
     shape: "streak",
     seed: "spray",
   },
+  fall: { ...ONE, origin: { x: 100, y: 40 }, gravity: 100 },
+  drag: { ...ONE, origin: { x: 20, y: 100 }, speed: 100, angle: 0, spread: 0, drag: 2 },
+  toward: { ...ONE, origin: { x: 40, y: 40 }, life: 2, toward: { x: 160, y: 160, strength: 0.5 } },
+  swirl: { ...ONE, origin: { x: 100, y: 100 }, life: 2, turbulence: { scale: 0.021, strength: 60 } },
+  streak: { ...ONE, origin: { x: 20, y: 100 }, speed: 600, angle: 0, spread: 0, shape: "streak" },
   square: { ...STILL, origin: { x: 100, y: 50 }, rate: 1, life: 9, size: 20, shape: "square" },
   image: { ...STILL, origin: { x: 100, y: 50 }, rate: 1, life: 9, size: 40, image: dot },
   crowded: { rate: 5001, life: 1 },

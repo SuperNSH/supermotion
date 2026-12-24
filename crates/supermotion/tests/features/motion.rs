@@ -132,6 +132,34 @@ fn a_moving_origin_leaves_a_trail_as_long_as_the_particles_live() {
 }
 
 #[test]
+fn gravity_drag_and_toward_move_an_emitted_particle() {
+    for (kind, there, not_there) in
+        [("fall", (100, 90), (100, 40)), ("drag", (63, 100), (120, 100)), ("toward", (70, 70), (40, 40))]
+    {
+        let shown = picture("emitter.tsx", 30, json!({ "kind": kind }));
+        assert!(shown.lit(there.0, there.1), "{kind}: no particle at {there:?}");
+        assert!(!shown.lit(not_there.0, not_there.1), "{kind}: a particle at {not_there:?}");
+    }
+}
+
+#[test]
+fn turbulence_offsets_a_particle_by_the_curl_noise_at_its_path() {
+    let swirl = curl2d(100.0 * 0.021, 100.0 * 0.021, 1.0, &Seed::Number(1));
+    let [x, y] = [swirl[0], swirl[1]].map(|push| (100.0 + push * 60.0 * 0.5).round() as usize);
+    assert!(x.abs_diff(100).max(y.abs_diff(100)) > 8, "the push is too small to see: {x}, {y}");
+    let shown = picture("emitter.tsx", 30, json!({ "kind": "swirl" }));
+    assert!(shown.lit(x, y), "no particle at {x}, {y}");
+    assert!(!shown.lit(100, 100), "the particle stayed on its path");
+}
+
+#[test]
+fn a_streak_reaches_back_along_its_path() {
+    let shown = picture("emitter.tsx", 6, json!({ "kind": "streak" }));
+    assert!(shown.lit(139, 100) && shown.lit(112, 100), "no tail behind the head");
+    assert!(!shown.lit(95, 100) && !shown.lit(155, 100), "the streak is too long");
+}
+
+#[test]
 fn an_emitter_draws_squares_and_images() {
     let square = picture("emitter.tsx", 3, json!({ "kind": "square" }));
     assert!(square.lit(91, 41) && square.lit(108, 58), "the corners of a square");
