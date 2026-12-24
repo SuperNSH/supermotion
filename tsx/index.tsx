@@ -96,6 +96,7 @@ export * from "./timing";
 export * from "./easing";
 export * from "./color";
 export * from "./noise";
+export * from "./motion";
 export * from "./keyframes";
 export * from "./animate";
 export * from "./timeline";

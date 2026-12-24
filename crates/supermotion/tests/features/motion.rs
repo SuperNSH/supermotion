@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::{fs::File, io::BufReader, path::PathBuf};
 
 use serde_json::{Value, json};
 use supermotion::{StillJob, render_still};
@@ -10,6 +10,62 @@ fn still(fixture: &str, props: Option<serde_json::Value>) -> Result<(), supermot
     let mut job = StillJob::new(entry, dir.path().join("still.png"));
     job.props = props;
     render_still(&job).map(drop)
+}
+
+type Layout = (&'static str, &'static [(usize, usize)], &'static [(usize, usize)]);
+
+struct Picture {
+    width: usize,
+    pixels: Vec<u8>,
+}
+
+impl Picture {
+    fn lit(&self, x: usize, y: usize) -> bool {
+        self.pixels[(y * self.width + x) * self.pixels.len() / (self.width * self.width)] > 128
+    }
+}
+
+fn picture(fixture: &str, frame: u32, props: Value) -> Picture {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let out = dir.path().join("still.png");
+    let entry = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/motion").join(fixture);
+    let mut job = StillJob::new(entry, &out);
+    job.frame = frame;
+    job.props = Some(props);
+    render_still(&job).expect("renders");
+    let mut reader =
+        png::Decoder::new(BufReader::new(File::open(&out).expect("the still"))).read_info().expect("a PNG");
+    let width = reader.info().width as usize;
+    let mut pixels = vec![0; reader.output_buffer_size().expect("a size")];
+    reader.next_frame(&mut pixels).expect("pixels");
+    Picture { width, pixels }
+}
+
+#[test]
+fn each_layout_puts_its_dots_where_it_says() {
+    let expected: [Layout; 4] = [
+        ("grid", &[(25, 75), (175, 75), (25, 125), (175, 125)], &[(100, 100), (25, 100)]),
+        ("circle", &[(180, 100), (100, 180), (20, 100), (100, 20)], &[(100, 100)]),
+        ("path", &[(20, 100), (60, 100), (100, 100), (140, 100), (180, 100)], &[(40, 100), (100, 60)]),
+        ("phyllotaxis", &[(100, 100), (91, 108)], &[(106, 100), (190, 190)]),
+    ];
+    for (layout, lit, dark) in expected {
+        let shown = picture("places.tsx", 0, json!({ "layout": layout }));
+        for &(x, y) in lit {
+            assert!(shown.lit(x, y), "{layout}: no dot at {x}, {y}");
+        }
+        for &(x, y) in dark {
+            assert!(!shown.lit(x, y), "{layout}: a dot at {x}, {y}");
+        }
+    }
+}
+
+#[test]
+fn a_scatter_repeats_with_its_seed_and_changes_with_another() {
+    let scatter = |seed: &str| picture("places.tsx", 0, json!({ "layout": "scatter", "seed": seed })).pixels;
+    let first = scatter("a");
+    assert!(first == scatter("a"), "the same seed gives the same picture");
+    assert!(first != scatter("b"), "another seed gives another picture");
 }
 
 #[test]
