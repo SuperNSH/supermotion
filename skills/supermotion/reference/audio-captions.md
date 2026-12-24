@@ -35,7 +35,7 @@ Audio mixing, automatic voice ducking, local speech synthesis and transcription,
 
 ### Generated sound effects
 
-`sfx(name, { seed? = 0, seconds? })` gives a `src` for a sound made on the spot: no files and no licences.
+`sfx` gives a `src` for a sound made on the spot, as `sfx(name, { seed? = 0, seconds? })`: no files and no licences.
 
 ```tsx
 <Sequence from={cut - 9}>
