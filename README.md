@@ -273,9 +273,9 @@ Paths must stay inside the working directory. Unknown arguments are refused (`ad
 `--json` on `render`, `still`, `frames`, `compositions`, `inspect`, `timeline`, `capture`, `batch`, `check`, `doctor`, `fonts list|add`, `cache info|clear` and `audio analyze|at|beats` prints one JSON object per line on
 stdout, each result with `"type": "result"` and its `command` (`check` adds `passed`), as the MCP tools return it; a failure prints an `error` line with its `code`. Other messages go to stderr.
 
-### `supermotion audio analyze|at|beats`
+### `supermotion audio analyze|at|beats|sfx`
 
-`audio analyze <entry-or-file>` reports integrated loudness, loudness range, momentary and short-term maxima, sample and true peak, clipped samples, silent ranges and each `<Sequence>`'s loudness; `--waveform out.png` draws the mix. `audio at <entry> Intro@50%,1:05.5,90,end` lists the clips playing at those times (the same time grammar as `still`) with their file time, gain, duck, rate and pan. `audio beats <file>` prints tempo, beats and onsets. All take `--json`. See `skills/supermotion/reference/audio-captions.md`.
+`audio analyze <entry-or-file>` reports integrated loudness, loudness range, momentary and short-term maxima, sample and true peak, clipped samples, silent ranges and each `<Sequence>`'s loudness; `--waveform out.png` draws the mix. `audio at <entry> Intro@50%,1:05.5,90,end` lists the clips playing at those times (the same time grammar as `still`) with their file time, gain, duck, rate and pan. `audio beats <file>` prints tempo, beats and onsets. These three take `--json`. `audio sfx whoosh -o out.wav` writes a generated sound effect, the same one `sfx("whoosh")` plays in a composition. See `skills/supermotion/reference/audio-captions.md`.
 
 ### `supermotion skill [AREA] [-o SKILL.md] [--force]`
 

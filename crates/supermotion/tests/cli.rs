@@ -1648,6 +1648,37 @@ fn make_tone(path: &Path, source: &str) -> bool {
         .is_ok_and(|status| status.success())
 }
 
+#[test]
+fn audio_sfx_writes_the_named_sound_to_a_wav_file() {
+    let dir = scratch("audio-sfx");
+    let out = dir.path().join("out.wav");
+    let made = run(Command::new(binary())
+        .args(["audio", "sfx", "whoosh", "--seed", "2", "--seconds", "0.25", "-o"])
+        .arg(&out));
+    assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+    let whoosh = &nsh_media::SFX[0];
+    assert_eq!(std::fs::read(&out).expect("the file"), whoosh.wav(2, 0.25).expect("a WAV"));
+    let refused = run(Command::new(binary()).args(["audio", "sfx", "woosh", "-o"]).arg(&out));
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(!refused.status.success() && stderr.contains("did you mean \"whoosh\"?"), "{stderr}");
+}
+
+#[test]
+fn check_and_audio_at_accept_a_generated_sound() {
+    let dir = scratch("sfx-check");
+    let entry = dir.path().join("video.tsx");
+    std::fs::write(
+        &entry,
+        "import { mount } from \"nsh\";\nimport { AbsoluteFill, Audio, Composition, sfx } from \"supermotion\";\n\nfunction Scene() {\n  return <AbsoluteFill style={{ backgroundColor: \"#202830\" }}><Audio src={sfx(\"ding\")} /></AbsoluteFill>;\n}\n\nmount(() => <Composition id=\"sfx\" width={320} height={180} fps={30} durationInFrames={36} component={Scene} />);\n",
+    )
+    .expect("writes the composition");
+    let at = last_json(&run(Command::new(binary()).args(["audio", "at"]).arg(&entry).args(["0", "--json"])));
+    assert!(at["times"][0]["clips"][0]["file"].as_str().is_some_and(|file| file.ends_with(".wav")), "{at}");
+    let checked = run(Command::new(binary()).arg("check").arg(&entry).arg("--json"));
+    let report = String::from_utf8_lossy(&checked.stdout);
+    assert!(checked.status.success() && !report.contains("E_AUDIO") && !report.contains("W_AUDIO"), "{report}");
+}
+
 fn last_json(output: &Output) -> serde_json::Value {
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));

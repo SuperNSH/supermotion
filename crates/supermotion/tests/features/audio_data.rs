@@ -100,6 +100,21 @@ fn a_beat_pulse_swells_on_the_beat_and_has_fallen_by_the_next_third() {
 }
 
 #[test]
+fn a_composition_flashes_on_each_onset_and_counts_them() {
+    let props = json!({ "src": sound("clicks-120.wav") });
+    let at = |frame| still("onsets.tsx", frame, props.clone()).expect("renders");
+    for click in [1, 4, 9] {
+        let before = at(click * 15 - 2);
+        let on = at(click * 15 + 1);
+        let held = at(click * 15 + 12);
+        assert!(on.lit(80, 100), "click {click} flashes");
+        assert!(!before.lit(80, 100) && !held.lit(80, 100), "the flash of click {click} has a start and an end");
+        assert_eq!(on.lit_in_row(10), before.lit_in_row(10) + 8, "click {click} is one more onset");
+        assert_eq!(held.lit_in_row(10), on.lit_in_row(10), "the count holds until the next click");
+    }
+}
+
+#[test]
 fn a_waveform_is_full_up_to_its_progress_and_dim_after_it() {
     let picture = still("waveform.tsx", 15, json!({ "src": sound("tone-1k.wav"), "progress": 0.5 })).expect("renders");
     assert!(picture.red(42, 60) > 200, "the played part is full brightness");

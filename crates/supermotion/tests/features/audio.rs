@@ -4,9 +4,13 @@ use std::{
 };
 
 use nsh_core::{ApproxTextEngine, Points, Size};
-use nsh_media::{AudioInput, Duck, LoopCurve, ffmpeg_binary};
+use nsh_media::{AudioInput, Backend, Duck, LoopCurve, ffmpeg_binary};
 use serde_json::json;
-use supermotion::{AudioClip, ClipMix, Driver, FrameRange, MixClip, RenderJob, compile, render, render_audio};
+use supermotion::{
+    AssetResolver, AudioClip, ClipMix, Driver, FrameRange, MixClip, RenderJob, compile,
+    preview::{mix_wav_clips_to_file, parse_wav_pcm16},
+    render, render_audio,
+};
 
 fn fixture(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/audio").join(name)
@@ -580,4 +584,69 @@ mount(() => <Composition id="main" width={640} height={360} fps={30} durationInF
         "audio inside Effects/Glass/CodeWindow is preserved during audio pass: rms={level}, len={}",
         samples.len()
     );
+}
+
+fn write_sfx_composition(dir: &Path, src: &str) {
+    let source = format!(
+        "import {{ mount }} from \"nsh\";\nimport {{ Audio, Composition, Sequence, sfx }} from \"supermotion\";\n\nfunction Scene() {{\n  return <Sequence from={{30}}><Audio src={{{src}}} /></Sequence>;\n}}\n\nmount(() => <Composition id=\"mix\" width={{320}} height={{180}} fps={{30}} durationInFrames={{60}} component={{Scene}} />);\n"
+    );
+    std::fs::write(dir.join("video.tsx"), source).expect("writes the composition");
+}
+
+#[test]
+fn a_generated_sound_is_heard_from_its_frame_on_both_mixers() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let dir = scratch("sfx");
+    write_sfx_composition(dir.path(), r#"sfx("impact", { seed: 4 })"#);
+    let backends: &[Backend] =
+        if cfg!(target_os = "macos") { &[Backend::Ffmpeg, Backend::Native] } else { &[Backend::Ffmpeg] };
+    for &backend in backends {
+        let output = dir.path().join(format!("{backend:?}.mp4"));
+        let mut job = RenderJob::new(dir.path().join("video.tsx"), &output);
+        job.backend = backend;
+        render(&job, |_| {}).expect("renders");
+        let samples = mono_samples(&output);
+        let loudest = |from: usize, to: usize| samples[from..to].iter().fold(0.0f32, |peak, s| peak.max(s.abs()));
+        assert!(loudest(0, 45_000) < 0.01, "{backend:?}: sound before frame 30");
+        assert!(loudest(48_000, 52_800) > 0.2, "{backend:?}: no sound at frame 30");
+    }
+}
+
+#[test]
+fn the_preview_mixer_plays_a_generated_sound() {
+    let dir = scratch("sfx-preview");
+    write_sfx_composition(dir.path(), r#"sfx("tick")"#);
+    let bundle = compile(&dir.path().join("video.tsx")).expect("compiles");
+    let size = Size::new(Points(320.0), Points(180.0));
+    let mut driver = Driver::start(&bundle, size, 1.0, ApproxTextEngine).expect("starts");
+    driver.select(None).expect("selects");
+    for frame in 0..=30 {
+        driver.step(frame).expect("steps");
+    }
+    let assets = AssetResolver::new(dir.path(), &[]).expect("assets");
+    let out = dir.path().join("mix.wav");
+    assert!(mix_wav_clips_to_file(&driver.audio_clips(), &assets, 2.0, &out).expect("mixes"));
+    let bytes = std::fs::read(&out).expect("the mix");
+    let wav = parse_wav_pcm16(&bytes).expect("a WAV");
+    assert!(wav.samples[48_000 * 2..48_500 * 2].iter().any(|sample| sample.unsigned_abs() > 1_000));
+}
+
+#[test]
+fn a_wrong_generated_sound_is_refused_with_what_to_write_instead() {
+    if !have_ffmpeg() {
+        return;
+    }
+    for (src, needles) in [
+        (r#"sfx("woosh" as "whoosh")"#, ["sfx: unknown sound \"woosh\"", "did you mean \"whoosh\"?"]),
+        (r#"sfx("pop", { seconds: 11 })"#, ["seconds", "0.02 to 10"]),
+        (r#"sfx("pop", { seed: 1.5 })"#, ["seed", "whole number"]),
+    ] {
+        let dir = scratch("sfx-bad");
+        write_sfx_composition(dir.path(), src);
+        let job = RenderJob::new(dir.path().join("video.tsx"), dir.path().join("out.wav"));
+        let error = render_audio(&job).expect_err("refused").to_string();
+        assert!(needles.iter().all(|needle| error.contains(needle)), "{src}: {error}");
+    }
 }

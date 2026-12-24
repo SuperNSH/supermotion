@@ -33,6 +33,35 @@ Audio mixing, automatic voice ducking, local speech synthesis and transcription,
 <Narration src="assets/voice.wav" timings={timings} />
 ```
 
+### Generated sound effects
+
+`sfx(name, { seed? = 0, seconds? })` gives a `src` for a sound made on the spot: no files and no licences.
+
+```tsx
+<Sequence from={cut - 9}>
+  <Audio src={sfx("whoosh", { seed: 2 })} />
+</Sequence>
+<Sequence from={cut}>
+  <Audio src={sfx("impact")} volume={0.8} />
+</Sequence>
+```
+
+| Name | Default length | Loudest at | Peak |
+|---|---|---|---|
+| `whoosh` | 0.5 s | 60% of its length | -6 dBFS |
+| `impact` | 1 s | its start | -2 dBFS |
+| `tick` | 0.05 s | its start | -9 dBFS |
+| `click` | 0.03 s | its start | -8 dBFS |
+| `pop` | 0.12 s | its start | -6 dBFS |
+| `ding` | 1.2 s | its start | -8 dBFS |
+| `riser` | 2 s | its end | -6 dBFS |
+| `braam` | 2 s | swells over its first 5% | -3 dBFS |
+
+- A sound that is loudest later than its start must be placed early by that much: a 2 s `riser` starts 2 s before the drop.
+- `seconds` is 0.02 to 10. `seed` is a whole number from 0 to 4294967295; another seed gives another take.
+- The result is a mono 48 kHz WAV, so `volume`, `pan`, `pitch`, the filters and `useAudioData` work on it.
+- `supermotion audio sfx <name> -o out.wav [--seed N] [--seconds S]` writes one to a file.
+
 ## 2. Local Voice-Over & Transcription
 
 Offline speech synthesis and transcription using local tools (`supermotion doctor` lists available engines):
@@ -63,7 +92,7 @@ Analysis hooks decode the first audio stream via `ffmpeg` (mono 22.05 kHz, max 2
 | `getWaveformPortion` | `(data, { startTimeInSeconds, durationInSeconds, numberOfSamples }) => WaveformBar[]` | `{ index, low, high, amplitude }` slice for zoomed waveforms. |
 | `smoothedBands` | `(data, frame, { fps, release? = 0.12 }) => number[]` | Band levels with exponential peak release (seconds). |
 | `smoothedVolume` | `(data, frame, { fps, release? = 0.12 }) => number` | Volume with peak release. |
-| `useBeats` | `(src) => Beats` | `{ bpm, beats, beatAt(frame), pulse(frame, decay?) }` for steady 60–180 BPM tracks. |
+| `useBeats` | `(src) => Beats` | `{ bpm, beats, beatAt(frame), pulse(frame, decay?), onsets, onsetAt(frame), onsetPulse(frame, decay?) }`. `beats` is the steady grid of a 60–180 BPM track; `onsets` is every hit, in seconds. |
 | `useSilences` | `(src, { threshold? = -50, minSeconds? = 0.5 }?) => () => readonly SilenceSpan[]` | Quiet `{ start, end }` spans in seconds. |
 | `Spectrum` | `<Spectrum src bands? = 32 kind?: "bars"\|"line"\|"circle"\|"mirror" color? release? = 0.12 style? />` | Log-spaced spectrum canvas (default `960x320`). |
 | `Waveform` | `<Waveform src points? = 160 progress color? style? />` | Full waveform highlighted up to `progress()`. |
@@ -74,6 +103,7 @@ Analysis hooks decode the first audio stream via `ffmpeg` (mono 22.05 kHz, max 2
 - `supermotion audio analyze <entry-or-file> [--frames RANGE] [--waveform out.png] [--json]`: ITU-R BS.1770 / EBU R128 integrated LUFS, LRA, momentary/short-term max, sample & 4× true peak, clipped samples, silent ranges, and per-`<Sequence>` loudness.
 - `supermotion audio at <entry> <TIMES> [--json]`: Lists active clips, file time, gain, `voice`, ducked dB, rate, and pan at any time spec (`0.5s,Intro@50%,end`).
 - `supermotion audio beats <file> [--json]`: Prints detected BPM, beat timestamps, and onset timestamps.
+- `supermotion audio sfx <name> -o out.wav`: Writes a generated sound effect (section 1).
 
 ## 4. Word-Timed Captions
 

@@ -167,6 +167,17 @@ enum AudioCmd {
         #[arg(long)]
         json: bool,
     },
+    #[command(about = "Make a sound effect as a 48 kHz WAV file.")]
+    Sfx {
+        #[arg(help = "whoosh, impact, tick, click, pop, ding, riser or braam.")]
+        name: String,
+        #[arg(short, long, help = "The WAV file to write.")]
+        output: PathBuf,
+        #[arg(long, default_value_t = 0, help = "Another number gives another take of the sound.")]
+        seed: u32,
+        #[arg(long, help = "Length from 0.02 to 10; each sound has its own default.")]
+        seconds: Option<f64>,
+    },
 }
 
 #[derive(Args)]
@@ -1368,6 +1379,7 @@ fn command_json(command: &Cmd) -> bool {
             AudioCmd::Analyze(args) => args.json,
             AudioCmd::At(args) => args.json,
             AudioCmd::Beats { json, .. } => *json,
+            AudioCmd::Sfx { .. } => false,
         },
         Cmd::Strip(_)
         | Cmd::Diff(_)
@@ -1558,6 +1570,13 @@ fn run_audio(command: AudioCmd, cancel: &Cancel, extensions: &Extensions) -> Res
             (audio_qa::at_job(&job)?, args.json)
         }
         AudioCmd::Beats { file, json } => (audio_qa::beats_job(&file)?, json),
+        AudioCmd::Sfx { name, output, seed, seconds } => {
+            let seconds = seconds.map(|seconds| seconds.to_string());
+            let wav =
+                crate::materialized::sfx_wav(&name, &seed.to_string(), seconds.as_deref()).map_err(Error::invalid)?;
+            return std::fs::write(&output, wav)
+                .map_err(|error| Error::io(format!("writing {}", output.display()), error));
+        }
     };
     if json {
         report::emit(&report);

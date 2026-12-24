@@ -4305,6 +4305,11 @@ pub(crate) fn resolve_media(src: &str, assets: &AssetResolver, what: &str) -> Re
         assets.note(&path);
         return Ok(path);
     }
+    if src.starts_with("sfx:") {
+        let path = crate::materialized::sfx_file(src).map_err(Error::invalid)?;
+        assets.note(&path);
+        return Ok(path);
+    }
     let path = if let Some(rest) = src.strip_prefix("asset:/") {
         assets.file(rest)
     } else if Path::new(src).is_absolute() {

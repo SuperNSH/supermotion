@@ -155,17 +155,29 @@ export function smoothedVolume(data: AudioData, frame: number, options: Smoothin
 export type Beats = {
   readonly bpm: number;
   readonly beats: readonly number[];
+  readonly onsets: readonly number[];
   beatAt(frame: number): number;
   pulse(frame: number, decay?: number): number;
+  onsetAt(frame: number): number;
+  onsetPulse(frame: number, decay?: number): number;
 };
 
-type BeatAnswer = { bpm: number; beats: number[] };
+type BeatAnswer = { bpm: number; beats: number[]; onsets: number[] };
 
-const NO_BEATS: BeatAnswer = { bpm: 0, beats: [] };
+const NO_BEATS: BeatAnswer = { bpm: 0, beats: [], onsets: [] };
 
 export function useBeats(src: string): Beats {
   const fps = ConfigContext().fps;
   const answer = useKit<BeatAnswer>("audio-beats", { src }, NO_BEATS);
+  const indexAt = (helper: string, times: readonly number[], frame: number): number => {
+    rejectAccessor(helper, "frame", frame);
+    return lastAtOrBefore(times, frame / fps);
+  };
+  const decayAt = (helper: string, times: readonly number[], frame: number, decay: number): number => {
+    const index = indexAt(helper, times, frame);
+    if (!Number.isFinite(decay) || decay < 0) throw new Error(`useBeats: decay must be finite and not negative, got ${decay}`);
+    return index < 0 ? 0 : Math.exp(-decay * (frame / fps - times[index]));
+  };
   return {
     get bpm() {
       return answer().bpm;
@@ -173,17 +185,20 @@ export function useBeats(src: string): Beats {
     get beats() {
       return answer().beats;
     },
+    get onsets() {
+      return answer().onsets;
+    },
     beatAt(frame: number): number {
-      rejectAccessor("useBeats.beatAt", "frame", frame);
-      return lastAtOrBefore(answer().beats, frame / fps);
+      return indexAt("useBeats.beatAt", answer().beats, frame);
     },
     pulse(frame: number, decay: number = DEFAULT_PULSE_DECAY): number {
-      rejectAccessor("useBeats.pulse", "frame", frame);
-      if (!Number.isFinite(decay) || decay < 0) throw new Error(`useBeats: decay must be finite and not negative, got ${decay}`);
-      const beats = answer().beats;
-      const seconds = frame / fps;
-      const index = lastAtOrBefore(beats, seconds);
-      return index < 0 ? 0 : Math.exp(-decay * (seconds - beats[index]));
+      return decayAt("useBeats.pulse", answer().beats, frame, decay);
+    },
+    onsetAt(frame: number): number {
+      return indexAt("useBeats.onsetAt", answer().onsets, frame);
+    },
+    onsetPulse(frame: number, decay: number = DEFAULT_PULSE_DECAY): number {
+      return decayAt("useBeats.onsetPulse", answer().onsets, frame, decay);
     },
   };
 }

@@ -343,12 +343,30 @@ import { BeatPulse } from "supermotion";
 
 - `useAudioData(src, { bands? })` returns an accessor of `AudioData`; `at(frame)` gives the frame's `volume` (RMS),
   `peak` and `bands`, each 0 to 1. `bands` is 1 to 64 (default 32).
-- `useBeats(src)` gives `bpm`, `beats` (seconds), `beatAt(frame)` and `pulse(frame, decay?)`. `useSilences(src,
-  { threshold?, minSeconds? })` returns the quiet spans as an accessor.
+- `useBeats(src)` gives `bpm`, `beats` (seconds), `beatAt(frame)` and `pulse(frame, decay?)` for the steady beat, and
+  `onsets` (seconds), `onsetAt(frame)` and `onsetPulse(frame, decay?)` for every hit in the file. `beatAt` and
+  `onsetAt` give the index of the last one at or before the frame, -1 before the first. The pulses are 1 on a hit and
+  fall by `exp(-decay * seconds)`.
+- `useSilences(src, { threshold?, minSeconds? })` returns the quiet spans as an accessor.
 - `<Spectrum>` (`kind`: `bars`, `line`, `circle` or `mirror`), `<Waveform>`, `<VolumeMeter>` and `<BeatPulse>`
   draw them; `style` sets the canvas size and, on `<BeatPulse>`, its position.
 - Decoding needs `ffmpeg`. Sounds longer than 20 minutes fail the render. The limits and the beat tracking are in
   `skills/supermotion/reference/audio-captions.md`.
+
+## Sound effects
+
+```tsx
+import { Audio, Sequence, sfx } from "supermotion";
+
+<Sequence from={30}>
+  <Audio src={sfx("impact", { seed: 2, seconds: 0.8 })} />
+</Sequence>;
+```
+
+`sfx(name, { seed?, seconds? })` returns a source string such as `sfx:impact?seed=2&seconds=0.8`. The sound is
+generated as a mono 48 kHz WAV; no file is needed. Names: `whoosh`, `impact`, `tick`, `click`, `pop`, `ding`,
+`riser`, `braam`. A wrong name, seed or length fails the render. Where each one is loudest, and the
+`supermotion audio sfx` command, are in `skills/supermotion/reference/audio-captions.md`.
 
 ## Blocks
 

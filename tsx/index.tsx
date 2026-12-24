@@ -107,6 +107,7 @@ export * from "./svg";
 export * from "./shapes";
 export * from "./audio-data";
 export * from "./audio-mix";
+export * from "./sfx";
 export * from "./layer";
 export * from "./effects";
 export * from "./charts";
