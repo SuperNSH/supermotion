@@ -387,3 +387,14 @@ fn headline_of_wide_capitals_stays_inside_its_margins_in_portrait() {
     );
     assert_inside(bounds(&portrait(dir.path(), "40"), MARK), (90, 0, 990, 1919));
 }
+
+#[test]
+fn lower_third_bar_wraps_a_long_role_inside_its_card() {
+    let dir = project_with(
+        "lower-third-bar",
+        "LowerThirdBar",
+        r##"<LowerThirdBar name="Ada" role="Senior Principal Engineer, Platform Infrastructure and Developer Experience" theme={{ background: "#ff00ff", foreground: "#ffffff" }} />"##,
+    );
+    let frame = portrait(dir.path(), "40");
+    assert_inside(bounds(&frame, INK), bounds(&frame, MARK));
+}

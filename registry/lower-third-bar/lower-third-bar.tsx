@@ -78,7 +78,7 @@ export function LowerThirdBar(props: LowerThirdBarProps) {
             transform: `scaleX(${ramp(frame(), 8, 20)})`,
           }}
         />
-        <View style={{ flexDirection: "row", alignItems: "center", gap: px(16), display: role === undefined ? "none" : "flex" }}>
+        <View style={{ maxWidth: "100%", flexDirection: "row", alignItems: "center", gap: px(16), display: role === undefined ? "none" : "flex" }}>
           <View
             style={{
               width: variant === "side-rule" ? px(70) * ramp(frame(), 8, 20) : 0,
@@ -87,7 +87,9 @@ export function LowerThirdBar(props: LowerThirdBarProps) {
               display: variant === "side-rule" ? "flex" : "none",
             }}
           />
-          <Text style={{ fontFamily: theme.fontFamily, fontSize: px(32), fontWeight: 500, color: theme.foreground, opacity: 0.75 }}>
+          <Text
+            style={{ flexShrink: 1, fontFamily: theme.fontFamily, fontSize: px(32), fontWeight: 500, color: theme.foreground, opacity: 0.75 }}
+          >
             {role ?? ""}
           </Text>
         </View>
