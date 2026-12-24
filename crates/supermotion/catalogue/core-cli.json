@@ -147,7 +147,7 @@
     "name": "Easing.in",
     "kind": "function",
     "one_line": "Returns the given easing unchanged; it exists to make ease-in explicit, so it does nothing on its own.",
-    "plain": ["slow at the start only", "speed up, never slow down", "wrap a curve as accelerating", "keep a curve as it is"],
+    "plain": ["slow at the start only", "speed up, never slow down", "wrap a curve as accelerating", "keep a curve as it is", "starts slow then speeds up"],
     "technical": ["ease in"],
     "related": ["Easing.out", "Easing.inOut"],
     "example": "interpolate(frame(), [0, 30], [0, 1], { easing: Easing.in(Easing.cubic) })"
@@ -484,6 +484,15 @@
     "technical": ["fatal error", "render abort"],
     "related": ["delayRender", "continueRender"],
     "example": "cancelRender(\"asset missing\");"
+  },
+  {
+    "name": "cli:find",
+    "kind": "cli",
+    "one_line": "Says what you want in your own words and answers with the matching components, effects, settings or commands, each with an example.",
+    "plain": ["how do i make", "search for a feature", "what can it do", "which component do i use"],
+    "technical": ["catalogue search", "discovery"],
+    "related": ["cli:skill"],
+    "example": "supermotion find HDRI"
   },
   {
     "name": "cli:audio",

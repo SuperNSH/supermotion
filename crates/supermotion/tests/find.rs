@@ -1,0 +1,99 @@
+use supermotion::catalogue;
+use supermotion::find::Finder;
+
+fn queries(file: &str) -> Vec<(String, Vec<String>)> {
+    let path = format!("{}/tests/fixtures/find/{file}", env!("CARGO_MANIFEST_DIR"));
+    let text = std::fs::read_to_string(&path).unwrap_or_else(|error| panic!("{path}: {error}"));
+    serde_json::from_str(&text).unwrap_or_else(|error| panic!("{path}: {error}"))
+}
+
+fn top(finder: &Finder, need: &str, limit: usize) -> Vec<String> {
+    finder.find(need, None, limit).matches.iter().map(|entry| entry.name.clone()).collect()
+}
+
+fn score(file: &str) -> (usize, usize, Vec<String>) {
+    let finder = Finder::load().unwrap();
+    let recipes: Vec<String> =
+        catalogue::load().unwrap().into_iter().filter(|entry| entry.kind == "recipe").map(|entry| entry.name).collect();
+    let (mut first, mut three, mut missed) = (0, 0, Vec::new());
+    for (need, wanted) in queries(file) {
+        let found = top(&finder, &need, 3);
+        let hit = |name: &String| wanted.contains(name) || recipes.contains(name);
+        first += usize::from(found.first().is_some_and(hit));
+        if found.iter().any(hit) {
+            three += 1;
+        } else {
+            missed.push(format!("{need:?} wants {wanted:?}, got {found:?}"));
+        }
+    }
+    (first, three, missed)
+}
+
+#[test]
+fn every_jargon_probe_is_in_the_top_three() {
+    let (_, three, missed) = score("probe-jargon.json");
+    assert_eq!((three, missed), (18, Vec::new()));
+}
+
+#[test]
+fn plain_requests_keep_their_floor() {
+    let (first, three, missed) = score("queries.json");
+    assert!(first >= 33 && three >= 36, "top1 {first}, top3 {three}, missed:\n{}", missed.join("\n"));
+}
+
+#[test]
+fn blind_requests_keep_their_floor() {
+    let (first, three, missed) = score("queries-blind.json");
+    assert!(first >= 41 && three >= 52, "top1 {first}, top3 {three}, missed:\n{}", missed.join("\n"));
+}
+
+fn run(arguments: &[&str]) -> (Option<i32>, String) {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_supermotion"))
+        .arg("find")
+        .args(arguments)
+        .output()
+        .expect("supermotion runs");
+    (output.status.code(), String::from_utf8(output.stdout).expect("text"))
+}
+
+#[test]
+fn a_match_is_printed_with_its_example_and_exits_zero() {
+    let (status, text) = run(&["Loupe"]);
+    assert_eq!(status, Some(0));
+    assert!(text.starts_with("1. Loupe (component): "), "{text}");
+    assert!(text.contains("\n   <Loupe "), "{text}");
+    assert!(text.contains("\n   see also: "), "{text}");
+    assert!(!text.contains("\n4. "), "{text}");
+    assert_eq!(run(&["Loupe"]).1, text);
+}
+
+#[test]
+fn no_match_exits_one_and_bad_usage_exits_two() {
+    let (status, text) = run(&["qqqqzzzz"]);
+    assert_eq!(status, Some(1));
+    assert!(text.starts_with("No match for \"qqqqzzzz\""), "{text}");
+    assert_eq!(run(&[]).0, Some(2));
+    assert_eq!(run(&["a", "--limit", "0"]).0, Some(2));
+    assert_eq!(run(&["a", "--kind", "widget"]).0, Some(2));
+    assert_eq!(run(&["a", "--list"]).0, Some(2));
+}
+
+#[test]
+fn several_needs_and_a_kind_are_answered_as_json() {
+    let (status, text) = run(&["confetti", "--need", "falling snow", "--kind", "component", "--limit", "1", "--json"]);
+    assert_eq!(status, Some(0));
+    let report: serde_json::Value = serde_json::from_str(&text).expect("one JSON object");
+    assert_eq!(report["results"][0]["need"], "confetti");
+    assert_eq!(report["results"][0]["matches"][0]["name"], "Confetti");
+    assert_eq!(report["results"][1]["matches"][0]["name"], "Snow");
+    assert_eq!(report["results"][1]["matches"].as_array().map(Vec::len), Some(1));
+}
+
+#[test]
+fn the_list_names_every_entry_of_a_kind() {
+    let (status, text) = run(&["--list", "--kind", "effect"]);
+    assert_eq!(status, Some(0));
+    let effects = catalogue::load().unwrap().into_iter().filter(|entry| entry.kind == "effect").count();
+    assert_eq!(text.lines().count(), effects);
+    assert!(text.contains("\nFx.chromaKey (effect): "), "{text}");
+}

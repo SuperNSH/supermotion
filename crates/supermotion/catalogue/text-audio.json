@@ -12,7 +12,7 @@
     "technical": [
       "kinetic typography",
       "staggered text reveal"
-    ],
+    , "kerning"],
     "related": [
       "MotionText",
       "Typewriter",

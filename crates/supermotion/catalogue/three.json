@@ -103,7 +103,7 @@
     "kind": "component",
     "one_line": "One 3D object: a built-in shape (geometry) or a model file (src: glTF/GLB, OBJ, STL, PLY), with material and transform.",
     "plain": ["add a 3d cube or ball", "put my 3d model in", "show a product in 3d", "make a spinning donut", "open a blender export"],
-    "technical": ["primitive geometry", "gltf model", "polygon mesh"],
+    "technical": ["primitive geometry", "gltf model", "polygon mesh", "normal map"],
     "related": ["Group3D", "CustomMesh3D", "materials", "useModelInfo"],
     "example": "<Mesh geometry=\"torus\" args={[1, 0.3]} material={materials.gold} rotation={[90, 0, 0]} />"
   },
@@ -237,7 +237,7 @@
     "name": "Scene3D.environment",
     "kind": "setting",
     "one_line": "What surrounds and lights the scene: \"studio\" (default), \"sunset\", \"night\", \"none\", or { src } with a panorama image.",
-    "plain": ["realistic lighting like a photo", "something for metal to reflect", "studio or sunset lighting", "use my own 360 photo", "warm evening light"],
+    "plain": ["realistic lighting like a photo", "something for metal to reflect", "studio or sunset lighting", "use my own 360 photo", "warm evening light", "looks fake make it realistic"],
     "technical": ["image based lighting", "hdri", "equirectangular map"],
     "related": ["Scene3D.envIntensity", "Scene3D.envRotation", "materials"],
     "example": "<Scene3D width={1920} height={1080} camera={{ position: [0, 1, 5], target: [0, 0, 0], fov: 35 }} environment={{ src: \"assets/sky.hdr\" }}>{children}</Scene3D>"
@@ -436,7 +436,7 @@
     "kind": "function",
     "one_line": "Ready-made surfaces: chrome, gold, plastic, matte and glass.",
     "plain": ["what surface looks can i use", "ready made shiny or dull looks", "make it look like metal", "pick a surface style"],
-    "technical": ["material presets", "pbr"],
+    "technical": ["material presets", "pbr", "roughness"],
     "related": ["materials.chrome", "materials.gold", "materials.glass", "shaderMaterial"],
     "example": "<Mesh geometry=\"sphere\" material={materials.chrome} />"
   },
@@ -444,7 +444,7 @@
     "name": "materials.chrome",
     "kind": "setting",
     "one_line": "Ready-made polished chrome surface: light grey, fully metal, very smooth.",
-    "plain": ["make it mirror shiny", "polished silver metal", "chrome like a car bumper", "reflective liquid metal look"],
+    "plain": ["make it mirror shiny", "polished silver metal", "chrome like a car bumper", "reflective liquid metal look", "look like real metal"],
     "technical": ["metalness", "low roughness", "chrome"],
     "related": ["materials.gold", "materials.glass"],
     "example": "<Mesh geometry=\"sphere\" material={materials.chrome} />"

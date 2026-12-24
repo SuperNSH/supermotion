@@ -13,6 +13,8 @@ mod doctor;
 pub mod driver;
 pub mod error;
 pub mod exact;
+#[doc(hidden)]
+pub mod find;
 mod gpu_views;
 mod ignored;
 pub mod init;
