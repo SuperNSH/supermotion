@@ -41,6 +41,7 @@ Limits: `loop`, `reverse`, and function `playbackRate` require a finite `<Sequen
 ### Procedural Fills & Particle Layers
 - **Fills (up to 4 colors, full parent by default):** `Plasma`, `Starfield`, `Aurora`, `Voronoi`, `LightRays`, `DotGrid`, `MeshGradient`, `AnimatedGradient`, `Waves`, `NoiseFill`.
 - **Particles (`count` <= 5000, up to 16 colors, seeded):** `Confetti`, `Snow`, `Rain`, `Sparks`, `Bubbles`, `Fireworks`, `Embers`.
+- **Your own particles:** `<Emitter rate? = 60 life? = 2 origin? speed? = [120, 320] angle? = -90 spread? = 40 gravity? = 0 drag? = 0 turbulence? toward? size? = [10, 0] colors? = ["#ffffff"] opacity? = [1, 0] shape? = "circle" image? seed? = 1 style? />`. Positions, sizes and speeds are canvas pixels and seconds; angles are degrees clockwise. `origin` is a point (default: the centre) or `(frame) => point`, called with each particle's birth frame, which may be a fraction, so a moving origin leaves a trail. `size` and `opacity` run from birth to death; each particle picks one of `colors`. `turbulence={{ scale, strength }}` pushes particles off their path by up to about `strength` pixels as they age, `toward={{ x, y, strength }}` (strength `0..1`) pulls them to a point by the end of their life. `shape` is `circle`, `square` or `streak`; `image` (an imported file or `asset:/` URL, drawn square) replaces the shape and colour. `rate x life` is at most 5000.
 
 ```tsx
 <BrowserFrame theme="dark" url="app.example.com/grade" style={{ width: 1120, height: 680 }}>

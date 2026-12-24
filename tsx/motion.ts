@@ -1,4 +1,5 @@
 import type { EasingFunction } from "./easing";
+import type { Vec3 } from "./three";
 import { shownNumber } from "./math";
 import { createRandom, type Field, type Random, type Seed } from "./noise";
 import { parsePath, pathLength, pointAtLength, tangentAtLength, type PathData, type PathInput } from "./path";
@@ -354,4 +355,26 @@ export function streamline(
     y = nextY;
   }
   return [{ x: start.x, y: start.y, curves, closed: false }];
+}
+
+export function drift(velocity: number, acceleration: number, damping: number, age: number): number {
+  if (damping < 1e-6) return velocity * age + (acceleration * age * age) / 2;
+  const settle = (1 - Math.exp(-damping * age)) / damping;
+  return (acceleration / damping) * age + (velocity - acceleration / damping) * settle;
+}
+
+export function ballistic(age: number, options: { from?: Vec3; velocity: Vec3; gravity?: number; drag?: number }): Vec3 {
+  const { from = [0, 0, 0], velocity, gravity = 0, drag = 0 } = options;
+  requireNotNegative("ballistic", "age", age);
+  requireNotNegative("ballistic", "drag", drag);
+  requireFinite("ballistic", "gravity", gravity);
+  for (let axis = 0; axis < 3; axis++) {
+    requireFinite("ballistic", `from[${axis}]`, from[axis]);
+    requireFinite("ballistic", `velocity[${axis}]`, velocity[axis]);
+  }
+  return [
+    from[0] + drift(velocity[0], 0, drag, age),
+    from[1] + drift(velocity[1], -gravity, drag, age),
+    from[2] + drift(velocity[2], 0, drag, age),
+  ];
 }

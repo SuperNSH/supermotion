@@ -1,7 +1,8 @@
-use std::{fs::File, io::BufReader, path::PathBuf};
+use std::{fs::File, io::BufReader, path::PathBuf, process::Command};
 
+use nsh_media::ffmpeg_binary;
 use serde_json::{Value, json};
-use supermotion::{StillJob, render_still};
+use supermotion::{FrameRange, RenderJob, StillJob, render, render_still};
 use supermotion_3d::noise::{FbmOptions, FieldSpec, Seed, curl2d, curl3d, fbm, field, mulberry32, noise2d, noise3d};
 
 fn still(fixture: &str, props: Option<serde_json::Value>) -> Result<(), supermotion::Error> {
@@ -116,6 +117,65 @@ fn a_streamline_follows_its_field() {
 #[test]
 fn curl_noise_cell_noise_and_fields_behave() {
     still("noise.tsx", None).expect("renders");
+}
+
+#[test]
+fn a_moving_origin_leaves_a_trail_as_long_as_the_particles_live() {
+    let trail = picture("emitter.tsx", 40, json!({ "kind": "trail" }));
+    for x in [24, 100, 180] {
+        assert!(trail.lit(x, 50), "no particle left at {x}");
+    }
+    assert!(!trail.lit(100, 20) && !trail.lit(195, 50), "a particle away from the path");
+    let short = picture("emitter.tsx", 40, json!({ "kind": "short" }));
+    assert!(short.lit(180, 50) && short.lit(128, 50), "the young particles stay");
+    assert!(!short.lit(100, 50), "the old particles are gone");
+}
+
+#[test]
+fn an_emitter_draws_squares_and_images() {
+    let square = picture("emitter.tsx", 3, json!({ "kind": "square" }));
+    assert!(square.lit(91, 41) && square.lit(108, 58), "the corners of a square");
+    let image = picture("emitter.tsx", 3, json!({ "kind": "image" }));
+    assert!(image.lit(81, 31) && image.lit(118, 68) && !image.lit(75, 50), "the image fills its square");
+}
+
+#[test]
+fn an_emitter_refuses_bad_settings() {
+    for (kind, message) in [
+        ("crowded", "<Emitter>: rate x life must be at most 5000 particles, got 5001"),
+        ("dead", "<Emitter>: life must be a number from 0.01 to 600, got 0"),
+        ("shape", "<Emitter>: shape must be circle, square or streak, got star"),
+        ("still", "<Emitter>: colors takes from 1 to 16 colors, got 0"),
+        ("lost", "<Emitter>: origin x must be a number from -1000000 to 1000000, got NaN"),
+    ] {
+        let error = still("emitter.tsx", Some(json!({ "kind": kind }))).expect_err("refused").to_string();
+        assert!(error.contains(message), "{kind}: {error}");
+    }
+}
+
+#[test]
+fn every_emitter_frame_is_the_same_for_any_worker_count_and_start_frame() {
+    if Command::new(ffmpeg_binary()).arg("-version").output().is_err() {
+        return;
+    }
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let hashes = |name: &str, frames: Option<FrameRange>, workers: usize| -> Vec<String> {
+        let entry = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/motion/emitter.tsx");
+        let mut job = RenderJob::new(entry, dir.path().join(format!("{name}.mp4")));
+        let list = dir.path().join(format!("{name}.txt"));
+        job.props = Some(json!({ "kind": "spray" }));
+        job.frames = Some(frames.unwrap_or_else(|| FrameRange::new(0, 40).expect("a range")).into());
+        job.concurrency = Some(workers);
+        job.frame_hashes = Some(list.clone());
+        job.hardware = nsh_media::Hardware::Software;
+        render(&job, |_| {}).expect("renders");
+        std::fs::read_to_string(list).expect("the hashes").lines().map(str::to_owned).collect()
+    };
+    let one = hashes("one", None, 1);
+    assert_eq!(one.len(), 41);
+    assert_eq!(one, hashes("four", None, 4));
+    assert_eq!(hashes("alone", Some(FrameRange::new(40, 40).expect("a range")), 1), one[40..]);
+    assert_ne!(one[20].split_whitespace().last(), one[40].split_whitespace().last(), "the spray moves");
 }
 
 fn seed_json(seed: &Seed) -> Value {
