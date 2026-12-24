@@ -345,7 +345,8 @@ mod tests {
             let made = Command::new(ffmpeg_binary())
                 .args(["-v", "error", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100:duration=3"])
                 .args(["-af", "volume=4,pan=stereo|c0=c0|c1=0*c0"])
-                .args(if name == "a.ogg" { &["-c:a", "libvorbis"][..] } else { &[] })
+                // why: Homebrew's ffmpeg has no libvorbis, and ffmpeg's own Vorbis encoder is experimental.
+                .args(if name == "a.ogg" { &["-c:a", "vorbis", "-strict", "experimental"][..] } else { &[] })
                 .arg(&path)
                 .status();
             assert!(made.unwrap().success(), "{name}");

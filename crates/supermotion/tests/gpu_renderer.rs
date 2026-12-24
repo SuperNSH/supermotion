@@ -115,7 +115,12 @@ fn text_tilted_in_perspective_hashes_the_same_frames_for_any_painter_count() {
     let one = hashes_of("gpu-tilted-text.tsx", Renderer::Gpu, 1, dir.path());
     let four = hashes_of("gpu-tilted-text.tsx", Renderer::Gpu, 4, dir.path());
     let differing: Vec<_> = one.iter().zip(&four).filter(|(a, b)| a != b).map(|(a, _)| &a[..5]).collect();
-    assert!(differing.is_empty(), "frames {differing:?} depend on the painter count");
+    // why: one painter that disagrees with itself is a race, and one that agrees leaves state between frames.
+    let steady = differing.is_empty() || one == hashes_of("gpu-tilted-text.tsx", Renderer::Gpu, 1, dir.path());
+    assert!(
+        differing.is_empty(),
+        "frames {differing:?} depend on the painter count; one painter agrees with itself: {steady}"
+    );
 }
 
 #[test]

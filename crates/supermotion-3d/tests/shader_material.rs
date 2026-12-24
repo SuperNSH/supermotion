@@ -9,7 +9,13 @@ use supermotion_3d::{
     Scene, ShaderMaterial, ShaderUniformKind, Texture, ToneMapping, primitive, render,
 };
 
+// why: Dx12's software adapter hangs, and Mesa's crashes, when test threads open and drop devices concurrently.
 fn device() -> Option<(wgpu::Device, wgpu::Queue)> {
+    static SHARED: std::sync::OnceLock<Option<(wgpu::Device, wgpu::Queue)>> = std::sync::OnceLock::new();
+    SHARED.get_or_init(open_device).clone()
+}
+
+fn open_device() -> Option<(wgpu::Device, wgpu::Queue)> {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
         backends: wgpu::Backends::PRIMARY | wgpu::Backends::GL,
         ..wgpu::InstanceDescriptor::new_without_display_handle()

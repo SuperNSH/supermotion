@@ -36,6 +36,14 @@ fn still(props: Option<serde_json::Value>) -> Result<(usize, Vec<u8>), supermoti
     still_of("cube.tsx", props, 0)
 }
 
+// why: the GPU renderer needs Metal or Vulkan, and a Windows runner has only a Dx12 adapter.
+fn renderers() -> Vec<Renderer> {
+    let ready = nsh_render::SharedGpuContext::get().and_then(|shared| shared.ganesh_available());
+    let required = std::env::var_os("NSH_REQUIRE_GPU").is_some_and(|value| !value.is_empty());
+    assert!(ready.is_ok() || !required, "NSH_REQUIRE_GPU is set, and this machine has no GPU renderer: {ready:?}");
+    if ready.is_ok() { vec![Renderer::Cpu, Renderer::Gpu] } else { vec![Renderer::Cpu] }
+}
+
 fn centre_pixel(width: usize, pixels: &[u8]) -> [u8; 4] {
     let height = pixels.len() / (width * 4);
     pixel_at(width, pixels, width / 2, height / 2)
@@ -2343,7 +2351,7 @@ fn a_gltf_with_external_files_takes_overrides_by_name_that_keep_the_rest_of_its_
         render_still(&job).map(|_| decode_still(&out))
     };
     let (white, blue, green, black) = ([255; 3], [0, 0, 255], [0, 255, 0], [0; 3]);
-    for renderer in [Renderer::Cpu, Renderer::Gpu] {
+    for renderer in renderers() {
         for (props, left, right) in [
             (json!({}), blue, white),
             (json!({"material": "Screen"}), black, green),
@@ -2452,7 +2460,7 @@ fn a_model_brings_its_camera_lights_variants_and_crossfaded_clips_to_a_compositi
         render_still(&job).map(|_| decode_still(&out))
     };
     let (home, left, up, half) = ((80, 60), (40, 60), (80, 20), (60, 40));
-    for renderer in [Renderer::Cpu, Renderer::Gpu] {
+    for renderer in renderers() {
         for (props, (x, y), channel) in [
             (json!({}), left, 0),
             (json!({"fade": 1}), up, 0),
