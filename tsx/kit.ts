@@ -1,4 +1,4 @@
-import { host, signal } from "nsh";
+import { effect, host, signal } from "nsh";
 import { isLive } from "./host";
 
 const entries = new Map<string, () => unknown>();
@@ -25,6 +25,29 @@ export function useKit<T>(name: string, args: Record<string, unknown>, fallback:
   const found = entry;
   return () => {
     const answer = found();
+    return answer === undefined ? fallback : (answer as T);
+  };
+}
+
+export function useKitLive<T>(name: string, args: () => Record<string, unknown>, fallback: T): () => T {
+  if (isLive()) return () => fallback;
+  const value = signal<unknown>(undefined);
+  let asked: string | undefined;
+  effect(() => {
+    const payload = args();
+    const key = JSON.stringify(payload);
+    if (key === asked) return;
+    asked = key;
+    kitCall(name, payload).then(
+      (answer) => {
+        if (key === asked) value.set(answer);
+      },
+      (reason: unknown) =>
+        host.post("supermotion:cancel-render", { message: reason instanceof Error ? reason.message : String(reason) }),
+    );
+  });
+  return () => {
+    const answer = value();
     return answer === undefined ? fallback : (answer as T);
   };
 }
