@@ -1873,8 +1873,12 @@ fn sample_surface(slot: u32, uv0: vec2f, uv1: vec2f) -> vec4f {
 }
 
 fn matcap_uv(world: vec3f, normal: vec3f) -> vec2f {
-    let view = normalize_or(frame.eye.xyz - world, vec3f(0.0, 0.0, 1.0));
-    let row = vec3f(frame.view_projection[0].y, frame.view_projection[1].y, frame.view_projection[2].y);
+    let columns = frame.view_projection;
+    var view = normalize_or(frame.eye.xyz - world, vec3f(0.0, 0.0, 1.0));
+    if all(vec3f(columns[0].w, columns[1].w, columns[2].w) == vec3f(0.0)) {
+        view = normalize_or(-vec3f(columns[0].z, columns[1].z, columns[2].z), vec3f(0.0, 0.0, 1.0));
+    }
+    let row = vec3f(columns[0].y, columns[1].y, columns[2].y);
     let right = normalize_or(cross(normalize_or(row, vec3f(0.0, 1.0, 0.0)), view), vec3f(1.0, 0.0, 0.0));
     return vec2f(0.5) + vec2f(dot(right, normal), -dot(cross(view, right), normal)) * 0.495;
 }

@@ -181,6 +181,7 @@ pub(crate) struct Screen<'a> {
     batches: Vec<Batch>,
     tiles: usize,
     up: Vec3,
+    parallel_view: Option<Vec3>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -210,7 +211,10 @@ impl<'a> Screen<'a> {
         let batches =
             parallel::map(units.len(), threads, |index| Batch::project(world, materials, view, &clips, &units[index]));
         let up = view.view_projection.row(1).truncate().normalize_or(Vec3::Y);
-        Self { world, batches, tiles: (view.size.0.div_ceil(TILE) * view.size.1.div_ceil(TILE)) as usize, up }
+        let parallel_view = (view.view_projection.row(3).truncate() == Vec3::ZERO)
+            .then(|| (-view.view_projection.row(2).truncate()).normalize_or(Vec3::Z));
+        let tiles = (view.size.0.div_ceil(TILE) * view.size.1.div_ceil(TILE)) as usize;
+        Self { world, batches, tiles, up, parallel_view }
     }
 
     pub(crate) fn tiles(&self) -> usize {
@@ -677,7 +681,8 @@ fn shade_pixel(
             let sample = sample_texture(normal_map, if normal_map.uv_set == 0 { uv } else { uv1 });
             normal = perturb_normal(vertices, uvs, normal, sample.truncate(), material.normal_scale);
         }
-        let ball = matcap_uv(drawing.screen.up, (drawing.eye - world).normalize_or(Vec3::Z), normal);
+        let view = drawing.screen.parallel_view.unwrap_or_else(|| (drawing.eye - world).normalize_or(Vec3::Z));
+        let ball = matcap_uv(drawing.screen.up, view, normal);
         let mut shaded = albedo * sample_texture(matcap, ball).truncate();
         if let Some(fog) = drawing.fog {
             shaded = shaded.lerp(fog.color(), fog.amount_at(drawing.eye, world));

@@ -1457,6 +1457,39 @@ fn quadrant_ball() -> Result<Arc<Texture>> {
 }
 
 #[test]
+fn a_matcap_looks_the_same_anywhere_in_an_orthographic_frame() -> Result<()> {
+    let rgba: Vec<u8> =
+        (0..64u32 * 64).flat_map(|at| [((at % 64) * 4) as u8, ((at / 64) * 4) as u8, 96, 255]).collect();
+    let mut material = Material::default();
+    material.matcap = Some(Arc::new(Texture::from_srgb_rgba8(64, 64, &rgba)?));
+    let ball = Arc::new(primitive("sphere", &[0.5, 64.0, 32.0])?);
+    let mut scene = Scene::default();
+    scene.tone_mapping = ToneMapping::Linear;
+    scene.camera.position = Vec3::new(0.0, 0.0, 5.0);
+    scene.camera.target = Vec3::ZERO;
+    scene.camera.ortho_height = Some(4.0);
+    let mut at = |x: f32| -> Result<Image> {
+        scene.objects = vec![Object::Mesh {
+            mesh: ball.clone(),
+            matrix: Mat4::from_translation(Vec3::new(x, 0.0, 0.0)),
+            material: material.clone(),
+        }];
+        render(&scene, 64, 64, 1)
+    };
+    let (centred, moved) = (at(0.0)?, at(-1.25)?);
+    for y in 26..38 {
+        for x in 26..38 {
+            let (here, there) = (pixel(&centred, x, y), pixel(&moved, x - 20, y));
+            assert!(
+                here.iter().zip(there).all(|(a, b)| a.abs_diff(b) <= 2),
+                "at {x},{y} the centred ball is {here:?} and the moved one {there:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn a_matcap_takes_its_colour_from_the_view_normal_and_ignores_lights() -> Result<()> {
     let mut material = Material::default();
     material.matcap = Some(quadrant_ball()?);

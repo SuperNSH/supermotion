@@ -3080,3 +3080,34 @@ fn the_gpu_renderer_matches_the_cpu_on_a_matcap() -> Result<()> {
     assert!(similar >= 0.98 && closeness >= 40.0, "SSIM {similar:.5}, {closeness:.1} dB");
     Ok(())
 }
+
+#[test]
+fn a_gpu_matcap_looks_the_same_anywhere_in_an_orthographic_frame() -> Result<()> {
+    let Some((device, queue)) = device() else {
+        return Ok(());
+    };
+    let ball: Vec<u8> =
+        (0..64u32 * 64).flat_map(|at| [((at % 64) * 4) as u8, ((at / 64) * 4) as u8, 96, 255]).collect();
+    let mut painted = material(Vec4::ONE, 0.0, 0.5);
+    painted.matcap = Some(Arc::new(Texture::from_srgb_rgba8(64, 64, &ball)?));
+    let mut scene = Scene::default();
+    scene.camera.position = Vec3::new(0.0, 0.0, 5.0);
+    scene.camera.target = Vec3::ZERO;
+    scene.camera.ortho_height = Some(4.0);
+    let mut at = |x: f32| -> Result<Image> {
+        scene.objects =
+            vec![mesh("sphere", &[0.5, 64.0, 32.0], Mat4::from_translation(Vec3::new(x, 0.0, 0.0)), painted.clone())?];
+        Ok(gpu_image(&device, &queue, &scene, 64, 64))
+    };
+    let (centred, moved) = (at(0.0)?, at(-1.25)?);
+    for y in 26..38 {
+        for x in 26..38 {
+            let (here, there) = (pixel_at(&centred, x, y), pixel_at(&moved, x - 20, y));
+            assert!(
+                here.iter().zip(there).all(|(a, b)| a.abs_diff(b) <= 2),
+                "at {x},{y} the centred ball is {here:?} and the moved one {there:?}"
+            );
+        }
+    }
+    Ok(())
+}
