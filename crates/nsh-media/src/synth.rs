@@ -9,20 +9,19 @@ const TAIL_FADE: usize = 480;
 pub struct Sfx {
     pub name: &'static str,
     pub seconds: f64,
-    pub hit: f64,
     peak_dbfs: f64,
     make: fn(usize, &mut Noise) -> Vec<f64>,
 }
 
 pub const SFX: [Sfx; 8] = [
-    Sfx { name: "whoosh", seconds: 0.5, hit: WHOOSH_PEAK, peak_dbfs: -6.0, make: whoosh },
-    Sfx { name: "impact", seconds: 1.0, hit: 0.0, peak_dbfs: -2.0, make: impact },
-    Sfx { name: "tick", seconds: 0.05, hit: 0.0, peak_dbfs: -9.0, make: tick },
-    Sfx { name: "click", seconds: 0.03, hit: 0.0, peak_dbfs: -8.0, make: click },
-    Sfx { name: "pop", seconds: 0.12, hit: 0.0, peak_dbfs: -6.0, make: pop },
-    Sfx { name: "ding", seconds: 1.2, hit: 0.0, peak_dbfs: -8.0, make: ding },
-    Sfx { name: "riser", seconds: 2.0, hit: 1.0, peak_dbfs: -6.0, make: riser },
-    Sfx { name: "braam", seconds: 2.0, hit: BRAAM_PEAK, peak_dbfs: -3.0, make: braam },
+    Sfx { name: "whoosh", seconds: 0.5, peak_dbfs: -6.0, make: whoosh },
+    Sfx { name: "impact", seconds: 1.0, peak_dbfs: -2.0, make: impact },
+    Sfx { name: "tick", seconds: 0.05, peak_dbfs: -9.0, make: tick },
+    Sfx { name: "click", seconds: 0.03, peak_dbfs: -8.0, make: click },
+    Sfx { name: "pop", seconds: 0.12, peak_dbfs: -6.0, make: pop },
+    Sfx { name: "ding", seconds: 1.2, peak_dbfs: -8.0, make: ding },
+    Sfx { name: "riser", seconds: 2.0, peak_dbfs: -6.0, make: riser },
+    Sfx { name: "braam", seconds: 2.0, peak_dbfs: -3.0, make: braam },
 ];
 
 const WHOOSH_PEAK: f64 = 0.6;
@@ -251,7 +250,6 @@ mod tests {
                 let sound = sound(name);
                 let at = loudest_at(&sound.samples(seed, sound.seconds), window_ms * 48);
                 assert!((from..=to).contains(&at), "{name} seed {seed}: loudest at {at}");
-                assert!((from - 0.08..=to).contains(&sound.hit), "{name}: documented hit {}", sound.hit);
             }
         }
     }
