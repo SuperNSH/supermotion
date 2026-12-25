@@ -1641,7 +1641,7 @@
     "name": "ImplicitPlot",
     "kind": "component",
     "one_line": "Draws the curve where a formula of x and y equals a value, with several levels as contours",
-    "plain": ["draw a circle from its equation", "graph an equation", "lines of equal height", "draw a graph"],
+    "plain": ["draw a circle from its equation", "graph an equation", "lines of equal height", "shape from a maths formula"],
     "technical": ["isoline", "contour levels", "marching squares"],
     "related": ["FunctionPlot", "ParametricPlot", "VectorField"],
     "example": "<ImplicitPlot fn={(x, y) => x * x + y * y} levels={[1, 4, 9]} />"

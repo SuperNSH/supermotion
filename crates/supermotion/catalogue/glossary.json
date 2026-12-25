@@ -2,7 +2,7 @@
   { "term": "PBR", "aliases": [], "line": "Materials that react to light like real stuff", "points_to": ["recipe:polished-metal", "recipe:realistic-scene", "materials.chrome", "materials", "Scene3D.environment", "Mesh", "material.roughness", "material.metalness"] },
   { "term": "mesh", "aliases": [], "line": "A 3D shape made of small triangles", "points_to": ["Mesh", "CustomMesh3D", "Extrude3D"] },
   { "term": "vertex", "aliases": [], "line": "One corner point of a mesh", "points_to": ["CustomMesh3D", "shaderMaterial", "CustomMesh3D.positions"] },
-  { "term": "texture", "aliases": [], "line": "A picture wrapped onto a 3D shape", "points_to": ["svgTexture", "sceneTexture", "Mesh", "material.map"] },
+  { "term": "texture", "aliases": [], "line": "A picture wrapped onto a 3D shape", "points_to": ["svgTexture", "sceneTexture", "proceduralTexture", "Mesh", "material.map"] },
   { "term": "UV", "aliases": [], "line": "Coordinates that say where a picture sits on a shape", "points_to": ["CustomMesh3D", "svgTexture", "material.map", "CustomMesh3D.uvs"] },
   { "term": "material", "aliases": [], "line": "What a surface is made of: colour, shine, see-through", "points_to": ["materials", "Mesh", "material.color"] },
   { "term": "albedo", "aliases": [], "line": "The plain colour of a surface, without light", "points_to": ["materials", "Mesh", "material.color", "material.map"] },
