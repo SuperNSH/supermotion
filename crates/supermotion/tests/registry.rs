@@ -296,6 +296,11 @@ fn bg_grid_loops_in_every_pattern() {
 }
 
 #[test]
+fn bg_floor_grid_loops() {
+    loops_as_a_background("bg-floor-grid", "BgFloorGrid", &[]);
+}
+
+#[test]
 fn caption_subtitle_keeps_a_wrapped_page_inside_its_strip() {
     let dir = tempfile::Builder::new().prefix("supermotion-strip-").tempdir().expect("a temp dir");
     let project = dir.path();
