@@ -12,10 +12,12 @@ use crate::{
     Cancel, Crop, Error, Extensions, ImageFormat, RenderJob, StillJob, audio_qa,
     bundle::{CompileOptions, compile_with},
     catalogue,
-    cli::{check_json, check_options, default_codec, still_format, studio_document, timeline_json},
+    cli::{
+        add_json, add_list_json, check_json, check_options, default_codec, still_format, studio_document, timeline_json,
+    },
     compositions_with, doctor,
     find::{self, Finder},
-    render,
+    registry, remote, render,
     render::{StepSetup, Stepper},
     render_still, report,
     review::{
@@ -370,6 +372,23 @@ fn tools() -> Value {
                 "additionalProperties": false,
             },
         },
+        {
+            "name": "add",
+            "description": "Copy the source of a ready-made item (a divider, caption look, lower third and so on) into the project, or list the official ones. Nothing is downloaded.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "names": { "type": "array", "items": { "type": "string" }, "description": "Official item names, or an item's folder or item.json." },
+                    "list": { "type": "boolean", "description": "List the official items and write nothing. Do not pass names with it." },
+                    "dir": { "type": "string", "description": "The folder to write to (default components)." },
+                    "dryRun": { "type": "boolean", "description": "Report what would be written, and write nothing." },
+                    "force": { "type": "boolean", "description": "Replace files that have the user's changes." },
+                    "diff": { "type": "boolean", "description": "Report how the files differ from the incoming ones, and write nothing." },
+                    "allowLicense": { "type": "array", "items": { "type": "string" }, "description": "Also accept items under these licences (SPDX ids)." },
+                },
+                "additionalProperties": false,
+            },
+        },
     ])
 }
 
@@ -398,11 +417,12 @@ fn call(params: &Value, cwd: &Path, extensions: &Extensions) -> Result<Value, (i
         "audio_at" => audio_at_tool(&arguments, cwd, extensions),
         "find" => find_tool(&arguments),
         "show" => show_tool(&arguments),
+        "add" => add_tool(&arguments, cwd),
         other => {
             return Err((
                 INVALID_PARAMS,
                 format!(
-                    "no tool named {other}; the tools are compositions, still, render, strip, check, timeline, diff, inspect, doctor, skill, audio_analyze, audio_at, find, show"
+                    "no tool named {other}; the tools are compositions, still, render, strip, check, timeline, diff, inspect, doctor, skill, audio_analyze, audio_at, find, show, add"
                 ),
             ));
         }
@@ -429,6 +449,62 @@ fn check_arguments(name: &str, arguments: &Value) -> Result<(), String> {
         Some(key) if allowed.is_empty() => Err(format!("{name} takes no arguments, got {key:?}")),
         Some(key) => Err(format!("{name} takes no argument named {key:?}; its arguments are {}", allowed.join(", "))),
         None => Ok(()),
+    }
+}
+
+fn add_tool(arguments: &Value, cwd: &Path) -> Result<String, String> {
+    let names = optional_texts(arguments, "names")?;
+    let dry_run = optional_bool(arguments, "dryRun")?.unwrap_or(false);
+    let force = optional_bool(arguments, "force")?.unwrap_or(false);
+    let diff = optional_bool(arguments, "diff")?.unwrap_or(false);
+    if optional_bool(arguments, "list")?.unwrap_or(false) {
+        if !names.is_empty() || diff {
+            return Err("pass list without names and diff".to_owned());
+        }
+        let items = registry::official().map_err(|error| error.to_string())?;
+        return Ok(add_list_json(&items).to_string());
+    }
+    if names.is_empty() {
+        return Err("pass names, or list".to_owned());
+    }
+    if diff && force {
+        return Err("pass diff or force, not both".to_owned());
+    }
+    for name in &names {
+        if remote::is_remote(name) {
+            return Err(format!("add: {name}: run `supermotion add` on the command line to download an item"));
+        }
+        if registry::is_path(name) {
+            item_inside(cwd, name)?;
+        }
+    }
+    let request = registry::Request {
+        names: &names,
+        dir: optional_text(arguments, "dir")?.unwrap_or("components"),
+        allowed_licenses: &optional_texts(arguments, "allowLicense")?,
+        force,
+        dry_run,
+        diff,
+    };
+    let added = registry::add(cwd, &request).map_err(|error| error.to_string())?;
+    let mut report = add_json(&added, dry_run || diff);
+    if !added.unofficial.is_empty() {
+        report["unofficial"] = json!(added.unofficial);
+        report["warning"] = "not official: this code runs when you render, with the project's permissions".into();
+    }
+    Ok(report.to_string())
+}
+
+fn item_inside(cwd: &Path, name: &str) -> Result<(), String> {
+    confined(cwd, name, false)?;
+    let root = cwd.canonicalize().map_err(|error| format!("the working directory: {error}"))?;
+    let given = cwd.join(name);
+    let manifest = if given.is_dir() { given.join("item.json") } else { given };
+    match manifest.canonicalize() {
+        Ok(real) if !real.starts_with(&root) => {
+            Err(format!("{name} is outside the working directory {}", root.display()))
+        }
+        _ => Ok(()),
     }
 }
 
@@ -1237,6 +1313,16 @@ fn optional_text<'a>(arguments: &'a Value, key: &str) -> Result<Option<&'a str>,
     }
 }
 
+fn optional_texts(arguments: &Value, key: &str) -> Result<Vec<String>, String> {
+    match arguments.get(key) {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(value) => value
+            .as_array()
+            .and_then(|list| list.iter().map(|item| item.as_str().map(str::to_owned)).collect())
+            .ok_or_else(|| format!("`{key}` must be a list of strings, got {value}")),
+    }
+}
+
 fn optional_u32(arguments: &Value, key: &str) -> Result<Option<u32>, String> {
     match arguments.get(key) {
         None | Some(Value::Null) => Ok(None),
@@ -1377,7 +1463,7 @@ mod tests {
     }
 
     #[test]
-    fn tools_list_offers_all_fourteen_tools() {
+    fn tools_list_offers_all_fifteen_tools() {
         let response = reply(&request("tools/list", json!({})));
         let names: Vec<&str> = response["result"]["tools"]
             .as_array()
@@ -1402,6 +1488,7 @@ mod tests {
                 "audio_at",
                 "find",
                 "show",
+                "add",
             ]
         );
     }
@@ -1486,6 +1573,78 @@ mod tests {
         assert_eq!(String::from_utf8_lossy(&listed.stdout).trim(), "mov_text,eng");
         let outside = json!({ "entry": "silent.tsx", "output": "b.mp4", "subtitles": ["eng=/etc/en.srt"] });
         assert!(render_tool(&outside, dir.path(), &Extensions::default()).is_err());
+    }
+
+    #[test]
+    fn add_tool_copies_items_and_keeps_to_the_working_directory() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let root = dir.path().canonicalize().expect("canonical");
+        let (err, listed) = call_in(&root, "add", json!({ "list": true }));
+        assert!(!err, "{listed}");
+        assert!(listed["items"].as_array().is_some_and(|items| items.iter().any(|item| item["name"] == "divider")));
+
+        let (err, report) = call_in(&root, "add", json!({ "names": ["divider"], "dryRun": true }));
+        assert!(!err, "{report}");
+        assert!(!root.join("components").exists());
+
+        let (err, report) = call_in(&root, "add", json!({ "names": ["divider"] }));
+        assert!(!err, "{report}");
+        assert_eq!(report["files"][0]["path"], "components/divider.tsx");
+        assert!(root.join("supermotion.lock.json").is_file());
+        assert!(report.get("warning").is_none(), "{report}");
+
+        std::fs::write(root.join("components/divider.tsx"), "mine\n").expect("edit");
+        let (err, message) = call_in(&root, "add", json!({ "names": ["divider"] }));
+        assert!(err && message.to_string().contains("has your changes"), "{message}");
+        let (err, report) = call_in(&root, "add", json!({ "names": ["divider"], "diff": true }));
+        assert!(!err && report["files"][0]["diff"].as_str().is_some_and(|diff| diff.contains("-mine")), "{report}");
+
+        for (arguments, expected) in [
+            (json!({ "names": ["divider"], "dir": "../out" }), "not inside the project"),
+            (json!({ "names": ["../elsewhere"] }), "outside the working directory"),
+            (json!({ "names": ["https://example.com/a.json"] }), "command line"),
+            (json!({ "names": ["divider"], "diff": true, "force": true }), "not both"),
+            (json!({}), "names"),
+        ] {
+            let (err, message) = call_in(&root, "add", arguments.clone());
+            assert!(err && message.to_string().contains(expected), "{arguments}: {message}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn add_tool_does_not_follow_an_item_file_out_of_the_working_directory() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let outside = tempfile::tempdir().expect("a temp dir");
+        let root = dir.path().canonicalize().expect("canonical");
+        std::fs::create_dir(root.join("item")).expect("item");
+        std::fs::write(outside.path().join("item.json"), "{}").expect("manifest");
+        std::os::unix::fs::symlink(outside.path().join("item.json"), root.join("item/item.json")).expect("link");
+        std::fs::create_dir(outside.path().join("deep")).expect("deep");
+        std::os::unix::fs::symlink(outside.path().join("deep"), root.join("deep")).expect("link");
+        for name in ["./item", "item/item.json", "deep/../item.json"] {
+            let (err, message) = call_in(&root, "add", json!({ "names": [name] }));
+            assert!(err && message.to_string().contains("outside the working directory"), "{name}: {message}");
+        }
+    }
+
+    #[test]
+    fn add_tool_warns_that_an_item_from_a_folder_is_not_official() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let root = dir.path().canonicalize().expect("canonical");
+        std::fs::create_dir(root.join("item")).expect("item");
+        let manifest = json!({
+            "name": "card", "type": "registry:component", "description": "A card.",
+            "files": [{ "path": "card.tsx", "type": "registry:component",
+                "content": "import { View } from \"nsh\";\nexport const Card = () => <View />;\n" }],
+            "meta": { "version": "1.0.0", "license": "MIT", "maintainer": "someone", "released": "2026-12-24",
+                "engine": "0.1.0", "plain": ["a box"], "technical": ["card"] }
+        });
+        std::fs::write(root.join("item/item.json"), manifest.to_string()).expect("manifest");
+        let (err, report) = call_in(&root, "add", json!({ "names": ["./item"] }));
+        assert!(!err, "{report}");
+        assert_eq!(report["unofficial"], json!(["components/card.tsx"]));
+        assert!(report["warning"].as_str().is_some_and(|text| text.contains("runs when you render")), "{report}");
     }
 
     #[test]

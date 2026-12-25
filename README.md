@@ -37,7 +37,7 @@ Each area has a page in [skills/supermotion/reference](skills/supermotion/refere
 | Effects and transitions | `<Layer>` compositing, filters, WGSL effects, masks, particles, transitions and a camera ([effects](skills/supermotion/reference/media-fx.md), [transitions](skills/supermotion/reference/api.md)) |
 | Media | video clips with speed, reverse and loop, HDR clips tone mapped to SDR, animated images, mixing, spectrum and beat analysis, remote files and Google Fonts ([video](skills/supermotion/reference/media-fx.md), [audio](skills/supermotion/reference/audio-captions.md), [fonts](skills/supermotion/reference/review.md)) |
 | Output | H.264, HEVC, ProRes, VP9, AV1, GIF, WebP, APNG, audio only, stills and sequences ([output](skills/supermotion/reference/review.md)) |
-| Workflow | 20 templates, a native video editor (`supermotion preview`) with a timeline, layers, captions, keyframes and an export queue, one video per data row, layout checks, visual diffs, a 14-tool MCP server ([studio](skills/supermotion/reference/review.md), [data](skills/supermotion/reference/api.md), [review](skills/supermotion/reference/review.md)) |
+| Workflow | 20 templates, a native video editor (`supermotion preview`) with a timeline, layers, captions, keyframes and an export queue, one video per data row, layout checks, visual diffs, a 15-tool MCP server ([studio](skills/supermotion/reference/review.md), [data](skills/supermotion/reference/api.md), [review](skills/supermotion/reference/review.md)) |
 
 ## Speed
 
@@ -140,7 +140,7 @@ The starting compositions, as `supermotion init --list` prints them:
 | `pitch` | 18 s | A five-slide startup deck with push transitions |
 | `showreel` | 15.4 s | Fifteen cuts, each with its own transition and backdrop |
 
-### `supermotion add <name>... [--dir DIR] [--dry-run] [--force] [--json]` and `supermotion add --list [--json]`
+### `supermotion add <name|folder|url>... [--dir DIR] [--dry-run] [--force] [--diff] [--json]` and `supermotion add --list [--json]`
 
 Copies the source of a ready-made item into the project, where it is yours to edit. The official items are built into
 the program, so no network is used. Files go to `components/` (or `--dir`, inside the current directory) and
@@ -157,8 +157,21 @@ import { Divider } from "./components/divider";
 <Divider width={640} color="#38bdf8" />;
 ```
 
-A file you have changed is not replaced without `--force`. `--dry-run` prints what would be written and writes
-nothing. `supermotion add --list` shows the official items: `divider`, five caption looks, four lower thirds, `headline-slam`,
+A file you have changed, or one the lock gives to another item or source, is not replaced without `--force`. `--dry-run` prints what would be written and writes
+nothing; `--diff` prints how your files differ from the incoming ones and writes nothing.
+
+An item of your own or someone else's is a folder with an `item.json`, or the http(s) address of one:
+
+```sh
+supermotion add ./my-item
+supermotion add https://example.com/items/badge.json --allow-network
+```
+
+An address is downloaded again on every `add`, and a private or loopback host also needs `--allow-private-network`.
+A licence outside the accepted list needs `--allow-license <id>`. Such an item is code that runs when you render, with
+the project's capabilities; `add` says so and lists the files.
+
+ `supermotion add --list` shows the official items: `divider`, five caption looks, four lower thirds, `headline-slam`,
 `title-lockup`, `chapter-card`, `callout-circle`, `step-badge`, `click-ripple`, `zoom-callout`, `keystroke`,
 `cta-lockup` and `progress-chapters`. A test adds each one to an empty project, runs `check` and `still`, and compares CPU
 frames at 1 and 4 painter threads and from a later start frame.
@@ -308,7 +321,7 @@ The content cache holds the downloaded remote files in `.supermotion/cache/media
 
 ### `supermotion mcp`
 
-Serves fourteen tools as JSON-RPC 2.0 over stdin and stdout, for an AI agent:
+Serves fifteen tools as JSON-RPC 2.0 over stdin and stdout, for an AI agent:
 
 - `compositions`, `still`, `render`, `skill`
 - `find` (`needs`, `kind`, `limit`) and `show` (`names`), which answer with the same JSON as `supermotion find --json` and `show --json`
@@ -318,6 +331,7 @@ Serves fourteen tools as JSON-RPC 2.0 over stdin and stdout, for an AI agent:
 - `diff` (compares two `.png` stills, PNG directories, or videos)
 - `inspect` (returns composition metadata, studio `tracks`, `texts`, `displayListHash`, `itemCount`, the nested display-list tree and, with `elements: true`, element boxes at a frame; `frame` takes a time or scene such as `Intro@end`)
 - `doctor` (checks ffmpeg, encoders, fonts, GPU, painters, speech and transcription)
+- `add` (`supermotion add`: `names`, `list`, `dir`, `dryRun`, `force`, `diff`, `allowLicense`; official names and item folders only, addresses are not downloaded)
 - `audio_analyze` (EBU R128 loudness, peaks, clipping, silences and per-sequence loudness of a mix or file, with an optional waveform PNG) and `audio_at` (the clips playing at given times)
 
 Paths must stay inside the working directory. Unknown arguments are refused (`additionalProperties: false`).

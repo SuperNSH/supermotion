@@ -63,7 +63,7 @@ Types: `CursorZoomOptions`, `CursorZoom`.
 
 ### Copy-in items (`supermotion add`)
 
-`supermotion add <name>` writes an item's source to `components/` and records it in `supermotion.lock.json`; the file is yours to edit. `--list` shows what there is, `--dry-run` writes nothing, `--force` replaces a file you changed.
+`supermotion add <name>` writes an item's source to `components/` and records it in `supermotion.lock.json`; the file is yours to edit. `--list` shows what there is, `--dry-run` writes nothing, `--force` replaces a file you changed or one another item (or the same name from another source) installed, `--diff` prints how your files differ from the incoming ones. A folder with an `item.json`, or its http(s) address (`--allow-network`), works in place of a name; `--allow-license <id>` accepts another licence. That code runs when you render.
 
 | Item | Import | Draws |
 |---|---|---|

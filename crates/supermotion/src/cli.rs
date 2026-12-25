@@ -172,7 +172,10 @@ enum Cmd {
 
 #[derive(Args)]
 struct AddArgs {
-    #[arg(help = "The names of the items to add.", required_unless_present = "list")]
+    #[arg(
+        help = "Official item names, or an item's folder, item.json or http(s) address.",
+        required_unless_present = "list"
+    )]
     names: Vec<String>,
     #[arg(long, default_value = "components", help = "The folder to write to, inside the current directory.")]
     dir: String,
@@ -180,8 +183,20 @@ struct AddArgs {
     dry_run: bool,
     #[arg(long, help = "Replace files that have your changes.")]
     force: bool,
-    #[arg(long, conflicts_with = "names", help = "Print each official item and write nothing.")]
+    #[arg(
+        long,
+        conflicts_with = "force",
+        help = "Print how your files differ from the incoming ones, and write nothing."
+    )]
+    diff: bool,
+    #[arg(long, conflicts_with_all = ["names", "diff"], help = "Print each official item and write nothing.")]
     list: bool,
+    #[arg(long, value_name = "ID", help = "Also accept an item under this licence (SPDX id). May be repeated.")]
+    allow_license: Vec<String>,
+    #[arg(long, help = "Download items given as an http(s) address.")]
+    allow_network: bool,
+    #[arg(long, requires = "allow_network", help = "Let item addresses reach private, loopback and link-local hosts.")]
+    allow_private_network: bool,
     #[arg(long)]
     json: bool,
 }
@@ -1679,20 +1694,7 @@ fn run_add(args: AddArgs) -> Result<(), Error> {
     if args.list {
         let items = registry::official()?;
         if args.json {
-            let entries: Vec<Value> = items
-                .iter()
-                .map(|item| {
-                    json!({
-                        "name": item.name,
-                        "version": item.version,
-                        "license": item.license,
-                        "released": item.released,
-                        "maintainer": item.maintainer,
-                        "description": item.description,
-                    })
-                })
-                .collect();
-            report::emit(&json!({ "type": "result", "command": "add --list", "items": entries }));
+            report::emit(&add_list_json(&items));
             return Ok(());
         }
         for item in items {
@@ -1701,34 +1703,83 @@ fn run_add(args: AddArgs) -> Result<(), Error> {
         }
         return Ok(());
     }
-    let added = registry::add(Path::new("."), &args.names, &args.dir, args.force, args.dry_run)?;
+    let request = registry::Request {
+        names: &args.names,
+        dir: &args.dir,
+        allowed_licenses: &args.allow_license,
+        force: args.force,
+        dry_run: args.dry_run,
+        diff: args.diff,
+    };
+    let added = registry::add(Path::new("."), &request)?;
+    if !added.unofficial.is_empty() {
+        eprintln!(
+            "add: not official: this code runs when you render, with the project's permissions:\n  {}",
+            added.unofficial.join("\n  ")
+        );
+    }
+    let dry_run = args.dry_run || args.diff;
     if args.json {
-        let files: Vec<Value> =
-            added.files.iter().map(|file| json!({ "path": file.path, "changed": file.changed })).collect();
-        let imports: Vec<Value> =
-            added.imports.iter().map(|line| json!({ "from": line.from, "names": line.names })).collect();
-        report::emit(&json!({
-            "type": "result",
-            "command": "add",
-            "dryRun": args.dry_run,
-            "items": added.items,
-            "files": files,
-            "imports": imports,
-        }));
+        report::emit(&add_json(&added, dry_run));
         return Ok(());
     }
     for file in added.files {
-        let done = match (file.changed, args.dry_run) {
+        if let Some(diff) = file.diff {
+            out!("{}", diff.trim_end_matches('\n'));
+            continue;
+        }
+        let done = match (file.changed, dry_run) {
             (false, _) => "unchanged",
             (true, true) => "would write",
             (true, false) => "wrote",
         };
         out!("{done} {}", file.path);
     }
-    for line in added.imports {
+    for line in added.imports.iter().filter(|_| !args.diff) {
         out!("import {{ {} }} from \"{}\";", line.names.join(", "), line.from);
     }
     Ok(())
+}
+
+pub(crate) fn add_list_json(items: &[registry::Item]) -> Value {
+    let entries: Vec<Value> = items
+        .iter()
+        .map(|item| {
+            json!({
+                "name": item.name,
+                "version": item.version,
+                "license": item.license,
+                "released": item.released,
+                "maintainer": item.maintainer,
+                "description": item.description,
+            })
+        })
+        .collect();
+    json!({ "type": "result", "command": "add --list", "items": entries })
+}
+
+pub(crate) fn add_json(added: &registry::Added, dry_run: bool) -> Value {
+    let files: Vec<Value> = added
+        .files
+        .iter()
+        .map(|file| {
+            let mut entry = json!({ "path": file.path, "changed": file.changed });
+            if let Some(diff) = &file.diff {
+                entry["diff"] = diff.as_str().into();
+            }
+            entry
+        })
+        .collect();
+    let imports: Vec<Value> =
+        added.imports.iter().map(|line| json!({ "from": line.from, "names": line.names })).collect();
+    json!({
+        "type": "result",
+        "command": "add",
+        "dryRun": dry_run,
+        "items": added.items,
+        "files": files,
+        "imports": imports,
+    })
 }
 
 fn run_audio(command: AudioCmd, cancel: &Cancel, extensions: &Extensions) -> Result<(), Error> {
@@ -2915,6 +2966,7 @@ fn remote_access(command: &Cmd, cancel: &Cancel) -> Option<RemoteAccess> {
         Cmd::Audio { command: AudioCmd::Analyze(args) } => args.remote.access(),
         Cmd::Audio { command: AudioCmd::At(args) } => args.remote.access(),
         Cmd::Fonts { command: FontsCmd::Add { .. } } => RemoteAccess::new(true, false),
+        Cmd::Add(args) => RemoteAccess::new(args.allow_network, args.allow_private_network),
         _ => return None,
     };
     Some(access.with_cancel(cancel.clone()))

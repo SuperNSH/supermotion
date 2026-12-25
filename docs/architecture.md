@@ -531,7 +531,15 @@ binary, and `crates/supermotion/src/registry.rs` validates them in `cargo test`.
 
 `add` writes into `components/`, or the `--dir` folder inside the current directory, and records each file's blake3 hash in
 `supermotion.lock.json`. A file that matches neither its recorded hash nor the incoming source is the user's, and only
-`--force` replaces it. Every item is checked before the first write.
+`--force` replaces it. Nor does `add` replace, without `--force`, a file the lock gives to another item or to the same
+name from another source; `--force` moves it to the new item in the lock. Every item is checked before the first write.
+
+Control and text-direction characters in `--diff` output and refusal messages are printed as escapes.
+
+An item can also come from a folder or an http(s) address. Its files are given inline as `content` or read by `path` next to
+`item.json`; a folder's files may not link out of it. Downloads go through `remote.rs` (private-address, redirect and
+1 MiB checks) and skip the content cache, so a second `add` sees a new version. Its `registryDependencies` are official
+names or addresses, and the lock file records where each item came from.
 
 `crates/supermotion/tests/registry.rs` adds each official item to an empty folder, renders `meta.example` with `check`,
 `still` and `frames`, and compares all 60 frames at 1 and 4 painters and a render of frames 31 to 59. It also fails on an
@@ -550,7 +558,7 @@ The shadcn command line was not run on an item.
 | `crates/nsh-render` | `SkiaTextEngine` (measurement/layout), `Painter` (CPU raster, tight layer bounds, static-prefix pixel snapshot cache, `ImageStore`) and `Gpu` (shader programs, wgpu per-submission waits) | `nsh-core`, `nsh-scene`, `nsh-gpu`, `skia-safe`, `wgpu`, `pollster`, `blake3` |
 | `crates/supermotion-3d` | CPU PBR rasterizer and, behind `gpu`, a wgpu renderer (MSAA, ACES), both with PCF shadow maps per light (2048² for a directional light, 1024² for a spot light and for each of a point light's six faces, or `shadowMapSize`) plus contact shadows and planar reflections, whose texture Ganesh draws directly; model loader (`load_model_asset_with`) for glTF/GLB with Draco, meshopt and KTX2 compression, OBJ with MTL, STL and PLY, whose `ModelAsset::pose` blends animation clips, skins and morph targets and picks a material variant, extruded `skrifa` multiline & custom-font `Text3D` | `glam`, `gltf`, `draco-core`, `meshopt-pure`, `basisu`, `image`, `image-webp`, `base64`, `blake3`, `rustc-hash`, `skrifa`, `serde_json`; `wgpu`, `pollster`, `bytemuck` (`gpu`) |
 | `crates/nsh-media` | PNG/JPEG/WebP stills, ffmpeg encoder subprocess, native encoders (AVFoundation with `aarch64` NEON BGRA fill in `apple.rs`, Media Foundation on Windows, `gst-launch-1.0` on Linux), audio mixer (`mix.rs`), sound files (`sound.rs`), filters (`biquad.rs`), loudness meter (`loudness.rs`) and master limiter (`master.rs`), clip decoding (`decode.rs`, `apple/video.rs`) with YUV conversion (`planes.rs`) and tone mapping (`tone.rs`), SIMD NEON/AVX2 NV12 conversion (`yuv.rs`), ordered writer, ffprobe | `png`, `jpeg-encoder`, `serde_json`, `symphonia`; on macOS the `objc2` family and `block2`; on Windows the `windows` crate |
-| `crates/supermotion` | TSX bundling (`<Layer>` and authoring modules), frame driver, render pipeline (`--timings`, `--cache`, `--encoder null`), segmented encode, 3D scene/font loader & kit (`PNG`/`JPEG`/`WebP` `material.map`, multiline/custom-font `Text3D`), `review` (`check`, `strip --onion`, `diff`, `bench`), native preview audio (`AudioPlayer` & `PreviewAudioPlayer`), `fonts`/`cache` CLI (`--json`), 14-tool stdio `mcp`, checkpointed `exact` studio, CLI | all of the above, `nsh-engine`, `clap` |
+| `crates/supermotion` | TSX bundling (`<Layer>` and authoring modules), frame driver, render pipeline (`--timings`, `--cache`, `--encoder null`), segmented encode, 3D scene/font loader & kit (`PNG`/`JPEG`/`WebP` `material.map`, multiline/custom-font `Text3D`), `review` (`check`, `strip --onion`, `diff`, `bench`), native preview audio (`AudioPlayer` & `PreviewAudioPlayer`), `fonts`/`cache` CLI (`--json`), 15-tool stdio `mcp`, checkpointed `exact` studio, CLI | all of the above, `nsh-engine`, `clap` |
 
 Release binaries build with thin LTO (`lto = "thin"`, `codegen-units = 1`, `strip = "symbols"` in `Cargo.toml`).
 `release.yml` builds the Linux binary in an `ubuntu:22.04` container and fails if it needs a glibc newer than 2.35, so the

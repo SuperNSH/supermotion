@@ -398,6 +398,7 @@ fn the_mcp_server_answers_tools_and_keeps_paths_inside_its_directory() {
             "audio_at",
             "find",
             "show",
+            "add",
         ]
     );
     assert_eq!(replies[2]["result"]["isError"], false);

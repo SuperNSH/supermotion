@@ -88,6 +88,22 @@ pub fn fetch(url: &str) -> Result<PathBuf, Error> {
     fetch_file(url).map_err(Error::invalid)
 }
 
+pub(crate) struct Fetched {
+    pub url: String,
+    pub bytes: Vec<u8>,
+}
+
+pub(crate) fn fetch_fresh(url: &str, limit: u64) -> Result<Fetched, String> {
+    let access = current();
+    if !access.network {
+        return Err(format!("{url} needs --allow-network"));
+    }
+    let dir = tempfile::tempdir().map_err(|error| format!("a temporary folder: {error}"))?;
+    let found = download(url, &access, dir.path(), limit)?;
+    let bytes = std::fs::read(found.file.path()).map_err(|error| format!("reading {url}: {error}"))?;
+    Ok(Fetched { url: found.url, bytes })
+}
+
 pub(crate) fn media_directory() -> Result<PathBuf, String> {
     let cache = current().cache;
     std::path::absolute(cache.join(MEDIA)).map_err(|error| format!("the cache folder {}: {error}", cache.display()))
@@ -111,7 +127,7 @@ fn fetch_file(url: &str) -> Result<PathBuf, String> {
         if let Some(path) = cached(&dir, &key) {
             return Ok(path);
         }
-        download(url, &access, &dir)?.store(&dir, &key, url)
+        download(url, &access, &dir, MAX_BYTES)?.store(&dir, &key, url)
     })?;
     lock(&RESOLVED).insert(memo, path.clone());
     Ok(path)
@@ -193,6 +209,7 @@ enum Attempt {
 }
 
 struct Download {
+    url: String,
     file: tempfile::NamedTempFile,
     head: Vec<u8>,
     content_type: Option<String>,
@@ -206,11 +223,11 @@ impl Download {
     }
 }
 
-fn download(url: &str, access: &RemoteAccess, dir: &Path) -> Result<Download, String> {
+fn download(url: &str, access: &RemoteAccess, dir: &Path, limit: u64) -> Result<Download, String> {
     std::fs::create_dir_all(dir).map_err(|error| format!("creating {}: {error}", dir.display()))?;
     let mut retries: u32 = 0;
     loop {
-        match get(url, access, dir) {
+        match get(url, access, dir, limit) {
             Ok(found) => return Ok(found),
             Err(Attempt::Retry(_)) if retries < RETRIES && !access.cancel.is_cancelled() => {
                 retries += 1;
@@ -232,7 +249,7 @@ fn tls_config() -> ureq::tls::TlsConfig {
         .build()
 }
 
-fn get(url: &str, access: &RemoteAccess, dir: &Path) -> Result<Download, Attempt> {
+fn get(url: &str, access: &RemoteAccess, dir: &Path, limit: u64) -> Result<Download, Attempt> {
     let agent = ureq::Agent::new_with_config(
         ureq::Agent::config_builder()
             .http_status_as_error(false)
@@ -272,13 +289,13 @@ fn get(url: &str, access: &RemoteAccess, dir: &Path) -> Result<Download, Attempt
             .get("content-length")
             .and_then(|value| value.to_str().ok())
             .and_then(|value| value.parse::<u64>().ok());
-        if declared.is_some_and(|length| length > MAX_BYTES) {
-            return Err(Attempt::Fail(too_large(url)));
+        if declared.is_some_and(|length| length > limit) {
+            return Err(Attempt::Fail(too_large(url, limit)));
         }
         let mut file = tempfile::NamedTempFile::new_in(dir)
             .map_err(|error| Attempt::Fail(format!("writing {}: {error}", dir.display())))?;
-        let head = read_body(response.into_body().into_reader(), &mut file, url, access)?;
-        return Ok(Download { file, head, content_type });
+        let head = read_body(response.into_body().into_reader(), &mut file, url, access, limit)?;
+        return Ok(Download { url: current, file, head, content_type });
     }
     Err(Attempt::Fail(format!("{url}: more than {MAX_REDIRECTS} redirects")))
 }
@@ -317,7 +334,7 @@ fn scheme_of(location: &str) -> Option<&str> {
     valid.then_some(scheme)
 }
 
-fn resolve_location(base: &str, location: &str) -> Option<String> {
+pub(crate) fn resolve_location(base: &str, location: &str) -> Option<String> {
     if is_remote(location) {
         return Some(location.to_owned());
     }
@@ -377,6 +394,7 @@ fn read_body(
     file: &mut tempfile::NamedTempFile,
     url: &str,
     access: &RemoteAccess,
+    limit: u64,
 ) -> Result<Vec<u8>, Attempt> {
     let mut head = Vec::with_capacity(HEAD_BYTES);
     let mut total: u64 = 0;
@@ -390,8 +408,8 @@ fn read_body(
             return Ok(head);
         }
         total += read as u64;
-        if total > MAX_BYTES {
-            return Err(Attempt::Fail(too_large(url)));
+        if total > limit {
+            return Err(Attempt::Fail(too_large(url, limit)));
         }
         let room = HEAD_BYTES - head.len();
         head.extend_from_slice(&chunk[..read.min(room)]);
@@ -409,8 +427,8 @@ fn io_failure(url: &str, error: io::Error) -> Attempt {
     if timed_out { Attempt::Retry(message) } else { Attempt::Fail(message) }
 }
 
-fn too_large(url: &str) -> String {
-    format!("{url}: larger than {} MB", MAX_BYTES >> 20)
+fn too_large(url: &str, limit: u64) -> String {
+    format!("{url}: larger than {} MB", limit >> 20)
 }
 
 fn check_address(host: &str, port: u16, access: &RemoteAccess) -> Result<(), String> {
