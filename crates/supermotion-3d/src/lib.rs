@@ -25,6 +25,7 @@ mod obj;
 mod parallel;
 mod path;
 mod ply;
+mod procedural;
 mod raster;
 mod rays;
 mod refraction;

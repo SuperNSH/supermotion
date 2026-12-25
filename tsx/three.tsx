@@ -36,6 +36,17 @@ export type SvgEmbed3D = string | { scene: Scene3DDesc | string; width: number; 
 export type TextureWrap3D = "repeat" | "clamp" | "mirror";
 export type TextureFilter3D = "linear" | "nearest";
 export type AlphaMode3D = "auto" | "opaque" | "mask" | "blend";
+export type ProceduralKind3D = "wood" | "marble" | "brick" | "concrete";
+export type ProceduralOptions3D = {
+  seed?: number;
+  size?: number;
+  colors?: [ColorInput3D, ColorInput3D];
+  repeat?: Vec2;
+  offset?: Vec2;
+  rotation?: number;
+  wrap?: TextureWrap3D;
+  filter?: TextureFilter3D;
+};
 
 export type TextureSource3D =
   | string
@@ -60,7 +71,8 @@ export type TextureSource3D =
       rotation?: number;
       wrap?: TextureWrap3D;
       filter?: TextureFilter3D;
-    };
+    }
+  | ({ procedural: ProceduralKind3D } & ProceduralOptions3D);
 
 export type ShaderUniformValue3D = number | Vec2 | Vec3 | [number, number, number, number] | string;
 
@@ -1202,7 +1214,18 @@ function textureSourceJson(component: string, prop: string, source: TextureSourc
     textureSamplerProps(component, prop, source, out);
     return out;
   }
-  throw new Error(`${component}: ${prop} must be a string or { src | svg | scene } object`);
+  if ("procedural" in source) {
+    const out: Record<string, unknown> = { procedural: source.procedural };
+    if (source.seed !== undefined) out.seed = finite(component, `${prop} seed`, source.seed);
+    if (source.size !== undefined) out.size = integer(component, `${prop} size`, source.size);
+    if (source.colors !== undefined) out.colors = colorListJson(component, `${prop} colors`, source.colors);
+    if (repeat !== undefined) out.repeat = repeat;
+    if (offset !== undefined) out.offset = offset;
+    if (rotation !== undefined) out.rotation = rotation;
+    textureSamplerProps(component, prop, source, out);
+    return out;
+  }
+  throw new Error(`${component}: ${prop} must be a string or { src | svg | scene | procedural } object`);
 }
 
 export function sunDirection(elevation: number, azimuth: number): Vec3 {
@@ -3781,6 +3804,10 @@ export function svgTexture(
   if (options.wrap !== undefined) out.wrap = options.wrap;
   if (options.filter !== undefined) out.filter = options.filter;
   return out;
+}
+
+export function proceduralTexture(kind: ProceduralKind3D, options: ProceduralOptions3D = {}): TextureSource3D {
+  return { ...options, procedural: kind };
 }
 
 export function spriteFrame(

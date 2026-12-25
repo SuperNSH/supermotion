@@ -16,6 +16,7 @@ use crate::geometry;
 use crate::ik::{LookAt, Reach};
 use crate::lut::Lut3D;
 use crate::model::{ClipLayer, ModelAsset, Posing, Selector, unknown_name};
+use crate::procedural::{self, Kind, Procedural};
 use crate::scene::{
     AlphaMode, Blending, Bloom, Camera, Dof, Environment, Fog, GodRays, Instance, Light, LightKind, MAX_GOBOS, MAX_IOR,
     MAX_PATH_BOUNCES, MAX_PATH_SAMPLES, MAX_SHADER_UNIFORMS, MIN_IOR, Material, Mesh, MotionBlur, Object, Output,
@@ -1634,6 +1635,46 @@ fn shader_uniform_value(value: &Value, what: &str) -> Result<(Vec4, ShaderUnifor
     }
 }
 
+fn procedural_texture(
+    kind: &Value,
+    fields: &Map<String, Value>,
+    what: &str,
+    linear: bool,
+    assets: &mut dyn Assets,
+) -> Result<Arc<Texture>> {
+    let kind = kind
+        .as_str()
+        .and_then(Kind::named)
+        .ok_or_else(|| Error::new(format!("{what} procedural must be wood, marble, brick or concrete, not {kind}")))?;
+    let seed = match fields.get("seed").filter(|v| !v.is_null()) {
+        Some(value) => u32_range(Some(value), &format!("{what} seed"), 0, u32::MAX)?,
+        None => 0,
+    };
+    let size = match fields.get("size").filter(|v| !v.is_null()) {
+        Some(value) => u32_range(Some(value), &format!("{what} size"), procedural::MIN_SIZE, procedural::MAX_SIZE)?,
+        None => procedural::DEFAULT_SIZE,
+    };
+    let colors = match fields.get("colors").filter(|v| !v.is_null()) {
+        None => kind.colors(),
+        Some(value) => {
+            let wrong = || Error::new(format!("{what} colors must be two colors"));
+            let [first, second] = value.as_array().map(Vec::as_slice).ok_or_else(wrong)? else {
+                return Err(wrong());
+            };
+            let color = |value: &Value| -> Result<[f32; 3]> {
+                let channels = numbers(Some(value), &format!("{what} colors"))?;
+                match channels[..] {
+                    [r, g, b] | [r, g, b, _] => Ok([r, g, b]),
+                    _ => Err(wrong()),
+                }
+            };
+            [color(first)?, color(second)?]
+        }
+    };
+    let procedural = Procedural { kind, seed, size, colors };
+    assets.derived_texture(procedural.key(linear), &mut || procedural.texture(linear))
+}
+
 fn texture_field(
     value: Option<&Value>,
     what: &str,
@@ -1681,7 +1722,9 @@ fn texture_field(
                     }
                 },
             };
-            let tex = if let Some(src) = fields.get("src").and_then(Value::as_str) {
+            let tex = if let Some(kind) = fields.get("procedural").filter(|v| !v.is_null()) {
+                procedural_texture(kind, fields, what, linear, assets)?
+            } else if let Some(src) = fields.get("src").and_then(Value::as_str) {
                 load_texture_src(src, linear, assets)?
             } else if let Some(svg) = fields.get("svg").and_then(Value::as_str) {
                 let width = u32_range(fields.get("width"), &format!("{what} width"), 1, 8192)?;
@@ -1699,7 +1742,7 @@ fn texture_field(
                 };
                 assets.scene_texture(&scene_json, width, height)?
             } else {
-                return Err(Error::new(format!("{what} object must have src, svg, or scene")));
+                return Err(Error::new(format!("{what} object must have src, svg, scene, or procedural")));
             };
             (tex, repeat, offset, rotation, wrap, filter)
         }
