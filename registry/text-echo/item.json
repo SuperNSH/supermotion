@@ -27,6 +27,6 @@
       "text echo",
       "outline repeat"
     ],
-    "example": "<TextEcho text=\"LOUD\" />"
+    "example": "<TextEcho text=\"LOUD\" backdrop />"
   }
 }

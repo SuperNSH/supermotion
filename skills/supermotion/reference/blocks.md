@@ -81,6 +81,8 @@ Types: `CursorZoomOptions`, `CursorZoom`.
 
 `supermotion add <name>` writes an item's source to `components/` and records it in `supermotion.lock.json`; the file is yours to edit. `--list` shows what there is, `--dry-run` writes nothing, `--force` replaces a file you changed or one another item (or the same name from another source) installed, `--diff` prints how your files differ from the incoming ones. A folder with an `item.json`, or its http(s) address (`--allow-network`), works in place of a name; `--allow-license <id>` accepts another licence. That code runs when you render.
 
+The `text-*` items paint only their letters, so they sit over a background, a picture or a video. `backdrop` also fills the frame with `theme.background`.
+
 | Item | Import | Draws |
 |---|---|---|
 | `divider` | `import { Divider } from "./components/divider"` | A rounded line that draws itself from the middle: `color?, width? = 480, thickness? = 4, drawInFrames? = 20`. |
@@ -129,11 +131,11 @@ Types: `CursorZoomOptions`, `CursorZoom`.
 | `photo-card` | `import { PhotoCard } from "./components/photo-card"` | Photo with a caption and a slow zoom: `src, caption?, variant? = polaroid\|frame, tilt?` (-15 to 15)`, theme?, durationInFrames?`. |
 | `photo-grid` | `import { PhotoGrid } from "./components/photo-grid"` | Collage that moves between three layouts (two photos: side by side and stacked): `photos` (2 to 6), `caption?, everyFrames? = 45, theme?, durationInFrames?`. |
 | `spec-row` | `import { SpecRow } from "./components/spec-row"` | Icons with numbers: `specs` (1 to 5 of {value, label, icon? = bed\|bath\|area\|car\|calendar\|pin, path?}), `theme?, durationInFrames?`. |
-| `text-shimmer` | `import { TextShimmer } from "./components/text-shimmer"` | A light in the accent colour passes across the letters: `text` (at most 24 characters), `everyFrames? = 45, theme?, durationInFrames?`. |
-| `text-swap` | `import { TextSwap } from "./components/text-swap"` | One word of a sentence keeps changing: `words` (2 to 6, at most 16 characters each), `before?, after?` (at most 30), `everyFrames? = 30, theme?, durationInFrames?`. A sentence too long for one row is stacked. |
-| `text-echo` | `import { TextEcho } from "./components/text-echo"` | Fading outline copies above and below a word: `text` (at most 14 characters), `copies? = 3` (1 to 5 on each side), `theme?, durationInFrames?`. |
-| `text-fold` | `import { TextFold } from "./components/text-fold"` | Letters swing down into place one after another: `text` (at most 24 characters), `stagger? = 2, theme?, durationInFrames?`. |
-| `text-wave` | `import { TextWave } from "./components/text-wave"` | Letters ride a wave: `text` (at most 24 characters), `variant? = wave\|warp` (`warp` also bunches and spreads them), `periodFrames? = 30, theme?, durationInFrames?`. |
+| `text-shimmer` | `import { TextShimmer } from "./components/text-shimmer"` | A light in the accent colour passes across the letters: `text` (at most 24 characters), `everyFrames? = 45, backdrop?, theme?, durationInFrames?`. |
+| `text-swap` | `import { TextSwap } from "./components/text-swap"` | One word of a sentence keeps changing: `words` (2 to 6, at most 16 characters each), `before?, after?` (at most 30), `everyFrames? = 30, backdrop?, theme?, durationInFrames?`. A sentence too long for one row is stacked. |
+| `text-echo` | `import { TextEcho } from "./components/text-echo"` | Fading outline copies above and below a word: `text` (at most 14 characters), `copies? = 3` (1 to 5 on each side), `backdrop?, theme?, durationInFrames?`. Each copy is filled with `theme.background`, so over another layer set that to a colour that suits it. |
+| `text-fold` | `import { TextFold } from "./components/text-fold"` | Letters swing down into place one after another: `text` (at most 24 characters), `stagger? = 2, backdrop?, theme?, durationInFrames?`. |
+| `text-wave` | `import { TextWave } from "./components/text-wave"` | Letters ride a wave: `text` (at most 24 characters), `variant? = wave\|warp` (`warp` also bunches and spreads them), `periodFrames? = 30, backdrop?, theme?, durationInFrames?`. |
 | `bg-grid` | `import { BgGrid } from "./components/bg-grid"` | Full-frame drifting pattern with a soft glow: `variant? = grid\|dots\|hexagons\|stripes\|checks, loopFrames? = 180, theme?, durationInFrames?`. Frame `loopFrames` equals frame 0; `durationInFrames` adds a fade in and out. |
 | `bg-floor-grid` | `import { BgFloorGrid } from "./components/bg-floor-grid"` | Full-frame grid floor running to a glowing horizon: `loopFrames? = 180, theme?, durationInFrames?`. Frame `loopFrames` equals frame 0; `durationInFrames` adds a fade in and out. |
 | `bg-streaks` | `import { BgStreaks } from "./components/bg-streaks"` | Full-frame moving streaks: `variant? = meteors\|beams\|speed-lines, loopFrames? = 180, theme?, durationInFrames?`. Frame `loopFrames` equals frame 0; `durationInFrames` adds a fade in and out. |

@@ -27,6 +27,6 @@
       "shimmer text",
       "light sweep"
     ],
-    "example": "<TextShimmer text=\"Now shipping\" />"
+    "example": "<TextShimmer text=\"Now shipping\" backdrop />"
   }
 }

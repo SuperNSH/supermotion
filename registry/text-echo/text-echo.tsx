@@ -8,6 +8,7 @@ const SPREAD = 0.42;
 export type TextEchoProps = {
   text: string;
   copies?: number;
+  backdrop?: boolean;
   theme?: Partial<BlockTheme>;
   durationInFrames?: number;
 };
@@ -59,7 +60,7 @@ export function TextEcho(props: TextEchoProps) {
         height: "100%",
         alignItems: "center",
         justifyContent: "center",
-        backgroundColor: theme.background,
+        backgroundColor: props.backdrop ? theme.background : "transparent",
       }}
     >
       <View

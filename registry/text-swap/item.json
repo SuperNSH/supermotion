@@ -27,6 +27,6 @@
       "word rotator",
       "text swap"
     ],
-    "example": "<TextSwap before=\"Made for\" words={[\"teams\", \"you\"]} />"
+    "example": "<TextSwap before=\"Made for\" words={[\"teams\", \"you\"]} backdrop />"
   }
 }

@@ -27,6 +27,6 @@
       "per-letter rotateX",
       "fold reveal"
     ],
-    "example": "<TextFold text=\"Unfolded\" />"
+    "example": "<TextFold text=\"Unfolded\" backdrop />"
   }
 }

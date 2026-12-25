@@ -6,6 +6,7 @@ const MAX_CHARS = 24;
 export type TextShimmerProps = {
   text: string;
   everyFrames?: number;
+  backdrop?: boolean;
   theme?: Partial<BlockTheme>;
   durationInFrames?: number;
 };
@@ -47,7 +48,7 @@ export function TextShimmer(props: TextShimmerProps) {
         height: "100%",
         alignItems: "center",
         justifyContent: "center",
-        backgroundColor: theme.background,
+        backgroundColor: props.backdrop ? theme.background : "transparent",
       }}
     >
       <View

@@ -11,6 +11,7 @@ export type TextSwapProps = {
   before?: string;
   after?: string;
   everyFrames?: number;
+  backdrop?: boolean;
   theme?: Partial<BlockTheme>;
   durationInFrames?: number;
 };
@@ -91,7 +92,7 @@ export function TextSwap(props: TextSwapProps) {
         height: "100%",
         alignItems: "center",
         justifyContent: "center",
-        backgroundColor: theme.background,
+        backgroundColor: props.backdrop ? theme.background : "transparent",
       }}
     >
       <View

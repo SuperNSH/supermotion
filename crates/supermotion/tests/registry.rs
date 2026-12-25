@@ -1627,3 +1627,23 @@ fn stage_3d_stands_its_children_on_a_shaded_floor() {
     let bad = scene_with("stage-3d", "Stage3D", "<Stage3D size={0} />");
     refuses(bad.path(), "Stage3D: size");
 }
+
+#[test]
+fn a_text_look_paints_only_its_letters_until_it_is_given_a_backdrop() {
+    for (name, component, props) in [
+        ("text-shimmer", "TextShimmer", r#"text="Over""#),
+        ("text-swap", "TextSwap", r#"words={["one", "two"]}"#),
+        ("text-echo", "TextEcho", r#"text="Over""#),
+        ("text-fold", "TextFold", r#"text="Over""#),
+        ("text-wave", "TextWave", r#"text="Over""#),
+    ] {
+        let look = |backdrop: &str| {
+            let element = format!(r##"<{component} {props} theme={{{{ background: "#00ff00" }}}} {backdrop} />"##);
+            rgba_of(&still(project_with(name, component, &element).path(), "30"))
+        };
+        let (alone, filled) = (look(""), look("backdrop"));
+        assert_eq!(alone[0], [16, 24, 32, 255], "{name} hides the layer behind it");
+        assert_eq!(filled[0], [0, 255, 0, 255], "{name} has no backdrop");
+        assert!(alone.iter().any(|pixel| *pixel != alone[0]), "{name} paints nothing");
+    }
+}
