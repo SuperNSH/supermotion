@@ -895,3 +895,97 @@ fn grading_that_moves_with_the_frame_is_the_same_on_one_and_four_workers() {
     assert_ne!(one[0][6..], one[7][6..], "the grade moves");
     assert_eq!(one, hashes_comp("grading.tsx", Some("moving"), 4));
 }
+
+#[test]
+fn key_and_luma_key_remove_what_they_name_and_despill_takes_the_green_fringe() {
+    if !have_gpu() {
+        return;
+    }
+    let frame = still_comp("keying.tsx", "key", 0).expect("renders");
+    let expected: [(&str, [u8; 3]); 10] = [
+        ("a darker screen green is removed", [255, 0, 255]),
+        ("a red subject stays", [255, 0, 0]),
+        ("a green fringe loses its green", [64, 64, 64]),
+        ("despill 0 keeps the fringe", [64, 192, 64]),
+        ("grey is left alone", [128, 128, 128]),
+        ("a blue screen despills blue", [64, 64, 64]),
+        ("luma key removes black", [255, 0, 255]),
+        ("luma key keeps grey", [128, 128, 128]),
+        ("an inverted luma key removes grey", [255, 0, 255]),
+        ("grey between low and high is half there", [190, 62, 190]),
+    ];
+    for (index, (name, [r, g, b])) in expected.into_iter().enumerate() {
+        let index = index as u32;
+        let actual = frame.at(index % 5 * 100 + 50, index / 5 * 100 + 50);
+        assert!(near(actual, [r, g, b, 255], 4), "{name}: {actual:?}");
+    }
+}
+
+#[test]
+fn matte_choke_shrinks_grows_and_feathers_the_edge() {
+    if !have_gpu() {
+        return;
+    }
+    let frame = still_comp("keying.tsx", "choke", 0).expect("renders");
+    let across = |tile: u32, x: u32| frame.at(tile * 100 + x, 50);
+    let white = [255, 255, 255, 255];
+    let black = [0, 0, 0, 255];
+    for (name, tile, first, last, color) in [
+        ("the default changes nothing", 0, 40, 59, white),
+        ("shrink 1 removes one pixel", 1, 41, 58, white),
+        ("shrink -1 adds one pixel of the edge colour", 2, 39, 60, [255, 0, 0, 255]),
+    ] {
+        for (x, expected) in [(first - 1, black), (first, color), (last, color), (last + 1, black)] {
+            assert!(near(across(tile, x), expected, 2), "{name} at {x}: {:?}", across(tile, x));
+        }
+        let column = frame.at(tile * 100 + 50, first);
+        assert!(near(column, color, 2), "{name} from the top: {column:?}");
+        let above = frame.at(tile * 100 + 50, first - 1);
+        assert!(near(above, black, 2), "{name} above the top: {above:?}");
+    }
+    let soft = [36, 39, 42, 50].map(|x| across(3, x)[0]);
+    assert!(soft[0] < soft[1] && soft[1] < soft[2] && soft[2] < soft[3], "a ramp: {soft:?}");
+    assert!(soft[1] > 20 && soft[2] < 235 && soft[3] > 250, "soft only near the edge: {soft:?}");
+    assert!(near(across(4, 41), [128, 128, 128, 255], 3), "shrink 1.5 is halfway: {:?}", across(4, 41));
+}
+
+#[test]
+fn matte_choke_counts_composition_pixels_at_any_scale() {
+    if !have_gpu() {
+        return;
+    }
+    let dir = scratch("choke-scale");
+    let output = dir.path().join("frame.png");
+    let mut job = StillJob::new(fixture("keying.tsx"), &output);
+    job.composition = Some("choke".to_owned());
+    job.scale = 2.0;
+    render_still(&job).expect("renders");
+    let frame = decoded(&output);
+    let row = [80, 81, 82, 117, 118, 119].map(|x| frame.at(200 + x, 100)[0]);
+    assert!(row[0] < 3 && row[1] < 3 && row[2] > 252 && row[3] > 252 && row[4] < 3 && row[5] < 3, "{row:?}");
+}
+
+#[test]
+fn a_bad_keying_argument_names_the_builder() {
+    for (composition, needle) in [
+        ("despill", "Fx.key"),
+        ("color", "Fx.key"),
+        ("luma", "Fx.lumaKey"),
+        ("choke", "Fx.matteChoke"),
+        ("feather", "Fx.matteChoke"),
+    ] {
+        let error = still_comp("keying_bad.tsx", composition, 0).expect_err("a bad argument must fail").to_string();
+        assert!(error.contains(needle), "{composition}: {error}");
+    }
+}
+
+#[test]
+fn keying_that_moves_with_the_frame_is_the_same_on_one_and_four_workers() {
+    if !have_gpu() || !have_ffmpeg() {
+        return;
+    }
+    let one = hashes_comp("keying.tsx", Some("moving"), 1);
+    assert_eq!(one.len(), 8, "one hash a frame");
+    assert_ne!(one[0][6..], one[7][6..], "the key moves");
+    assert_eq!(one, hashes_comp("keying.tsx", Some("moving"), 4));
+}

@@ -503,6 +503,103 @@ fn F.run(c: vec4f, uv: vec2f) -> vec4f {
 }
 `;
 
+const KEY_WGSL = `
+fn F.chroma(c: vec3f) -> vec3f {
+  let sum = c.r + c.g + c.b;
+  if (sum <= 0.004) {
+    return vec3f(1.0 / 3.0);
+  }
+  return c / sum;
+}
+
+fn F.run(c: vec4f, uv: vec2f) -> vec4f {
+  let k = smoothstep(U.tolerance, U.tolerance + U.softness, distance(F.chroma(c.rgb), F.chroma(U.color.rgb)));
+  let key = U.color.rgb;
+  var screen = vec3f(0.0);
+  if (key.g > max(key.r, key.b)) {
+    screen = vec3f(0.0, 1.0, 0.0);
+  } else if (key.b > max(key.r, key.g)) {
+    screen = vec3f(0.0, 0.0, 1.0);
+  } else if (key.r > max(key.g, key.b)) {
+    screen = vec3f(1.0, 0.0, 0.0);
+  }
+  let others = c.rgb * (vec3f(1.0) - screen);
+  let spill = max(dot(c.rgb, screen) - max(others.r, max(others.g, others.b)), 0.0);
+  return vec4f(c.rgb - screen * spill * U.despill, c.a * k);
+}
+`;
+
+const LUMA_KEY_WGSL = `
+fn F.run(c: vec4f, uv: vec2f) -> vec4f {
+  let k = smoothstep(U.low, U.high, fx_luma(c.rgb));
+  return vec4f(c.rgb, c.a * mix(k, 1.0 - k, U.invert));
+}
+`;
+
+const CHOKE_WGSL = `
+fn F.run(uv: vec2f) -> vec4f {
+  let c = sample_content(uv);
+  let r = abs(U.shrink) * nsh.scale;
+  if (r <= 0.001) {
+    return c;
+  }
+  let step = U.axis / (nsh.size * nsh.scale);
+  let grow = U.shrink < 0.0;
+  let whole = i32(floor(r));
+  var inner = c.a;
+  var outer = c.a;
+  var donor = c;
+  for (var i = 1; i <= i32(ceil(r)); i++) {
+    let a = sample_content(uv - step * f32(i));
+    let b = sample_content(uv + step * f32(i));
+    if (grow) {
+      outer = max(outer, max(a.a, b.a));
+      if (a.a > donor.a) {
+        donor = a;
+      }
+      if (b.a > donor.a) {
+        donor = b;
+      }
+    } else {
+      outer = min(outer, min(a.a, b.a));
+    }
+    if (i <= whole) {
+      inner = outer;
+    }
+  }
+  let alpha = mix(inner, outer, fract(r));
+  if (c.a <= 0.0) {
+    return vec4f(donor.rgb, alpha);
+  }
+  return vec4f(c.rgb, alpha);
+}
+`;
+
+const FEATHER_WGSL = `
+fn F.run(uv: vec2f) -> vec4f {
+  let c = sample_content(uv);
+  let r = U.feather * nsh.scale;
+  if (r <= 0.001) {
+    return c;
+  }
+  let step = U.axis / (nsh.size * nsh.scale);
+  let sigma = r * 0.5;
+  let n = i32(ceil(r));
+  var sum = vec4f(0.0);
+  var weight = 0.0;
+  for (var i = -n; i <= n; i++) {
+    let w = exp(-f32(i * i) / (2.0 * sigma * sigma));
+    sum += fx_premul(sample_content(uv + step * f32(i))) * w;
+    weight += w;
+  }
+  let alpha = sum.a / weight;
+  if (c.a <= 0.0) {
+    return vec4f(fx_unpremul(sum / weight).rgb, alpha);
+  }
+  return vec4f(c.rgb, alpha);
+}
+`;
+
 const HALFTONE_SHAPES = ["circle", "square", "line"] as const;
 
 type HalftoneOptions = {
@@ -789,6 +886,31 @@ fn F.run(c: vec4f, uv: vec2f) -> vec4f {
         field("softness", "f32", number("Fx.chromaKey", "softness", softness, 0.001, 1)),
       ],
     );
+  },
+  key({ color = "#00ff00", tolerance = 0.15, softness = 0.1, despill = 1 }: { color?: string; tolerance?: number; softness?: number; despill?: number } = {}): Effect {
+    return wgsl("color", KEY_WGSL, [
+      field("color", "vec4f", colorOf("Fx.key", "color", color)),
+      field("tolerance", "f32", number("Fx.key", "tolerance", tolerance, 0, 1)),
+      field("softness", "f32", number("Fx.key", "softness", softness, 0.001, 1)),
+      field("despill", "f32", number("Fx.key", "despill", despill, 0, 1)),
+    ]);
+  },
+  lumaKey({ low = 0, high = 0.1, invert = false }: { low?: number; high?: number; invert?: boolean } = {}): Effect {
+    const from = number("Fx.lumaKey", "low", low, 0, 1);
+    const to = number("Fx.lumaKey", "high", high, 0, 1);
+    if (!(to > from)) throw new Error(`Fx.lumaKey: high must be above low, got ${to} and ${from}`);
+    return wgsl("color", LUMA_KEY_WGSL, [field("low", "f32", from), field("high", "f32", to), field("invert", "f32", invert ? 1 : 0)]);
+  },
+  matteChoke({ shrink = 0, feather = 0 }: { shrink?: number; feather?: number } = {}): Effect {
+    const choke = number("Fx.matteChoke", "shrink", shrink, -32, 32);
+    const soft = number("Fx.matteChoke", "feather", feather, 0, 32);
+    const axes = [[1, 0], [0, 1]];
+    return {
+      steps: [
+        ...axes.map((axis): ShaderStep => ({ kind: "head", functions: CHOKE_WGSL, fields: [field("shrink", "f32", choke), field("axis", "vec2f", axis)] })),
+        ...axes.map((axis): ShaderStep => ({ kind: "head", functions: FEATHER_WGSL, fields: [field("feather", "f32", soft), field("axis", "vec2f", axis)] })),
+      ],
+    };
   },
   posterize(levels: number = 6): Effect {
     return wgsl(

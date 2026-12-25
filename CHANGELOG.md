@@ -2,6 +2,7 @@
 
 ## [Unreleased]
 
+- `supermotion`: `Fx.key` removes a green or blue screen and the glow it leaves on the subject, `Fx.lumaKey` removes dark pixels, and `Fx.matteChoke` shrinks, grows or feathers a cut-out edge.
 - `supermotion`: `Fx.cdl`, `Fx.curves` and `Fx.hsl` grade colour: slope, offset, power and saturation; tone curves; and a change to one range of hues only.
 - `supermotion`: `sfx("whoosh")` as a sound's `src` makes a sound effect on the spot (whoosh, impact, tick, click, pop, ding, riser, braam), and `supermotion audio sfx` writes one to a WAV file.
 - `supermotion`: `useBeats` also gives `onsets`, `onsetAt` and `onsetPulse` for every hit in a file.
