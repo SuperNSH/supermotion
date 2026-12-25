@@ -1,7 +1,7 @@
 use std::{path::PathBuf, sync::Arc};
 
 use nsh_media::{Backend, Hardware};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use supermotion_3d::bake::Bake;
 
 use super::{BAKES, Bakes, Request};
@@ -202,6 +202,12 @@ fn a_spec_that_cannot_be_simulated_says_why() {
         json!({ "bodies": { "ball": body } })
     };
     let many: Vec<[u32; 3]> = vec![[0, 0, 0]; 10_001];
+    let groups: Map<String, Value> = (0..65)
+        .map(|item| {
+            let body = json!({ "shape": "sphere", "radius": 1, "positions": [0, 0, 0], "spin": [3e38, 0, 0] });
+            (format!("g{item}"), body)
+        })
+        .collect();
     for (mut spec, message) in [
         (json!({}), "bodies is missing"),
         (json!({ "bodies": {} }), "bodies is empty"),
@@ -239,6 +245,7 @@ fn a_spec_that_cannot_be_simulated_says_why() {
             "bodies.a.points do not enclose a volume",
         ),
         (ball("positions", json!(many)), "10001 bodies; the limit is 10000"),
+        (json!({ "bodies": groups }), "65 body groups; the limit is 64"),
         (
             ball("spin", json!([3e38, 0, 0])),
             "body ball[0] left the finite range at 0.0 s; lower the speed or raise stepsPerSecond",

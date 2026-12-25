@@ -33,7 +33,7 @@ Units are metres and seconds, y is up. Each body group is one pose track with th
 | `type` | `dynamic` | Or `fixed`, or `kinematic`: one body that follows `path` and pushes others without being pushed. |
 | `path` | | Kinematic only, instead of `positions`, `rotations`, `velocity` and `spin`: `[{ frame, position, rotation? }]`, blended linearly and held at both ends. |
 | `joints` | `[]` | Ties between two bodies (below), 10,000 at most. |
-| `positions` | required | One `[x, y, z]` or one per body. 10,000 bodies in all. |
+| `positions` | required | One `[x, y, z]` or one per body. 10,000 bodies in all, in 64 body groups at most. |
 | `rotations`, `velocity`, `spin` | 0 | Degrees as in `Mesh`, m/s, degrees per second. One value or one per body. The solver caps speed at 400 m/s. |
 | `density`, `friction`, `restitution` | 1, 0.5, 0 | Where two surfaces touch, their values are averaged; the floor has 0.5 and 0. |
 | `start` | 0 | A frame, or one per body. Until then the body is neither in the world nor drawn. |

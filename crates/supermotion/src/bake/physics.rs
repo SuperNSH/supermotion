@@ -4,7 +4,7 @@ use rapier3d::{
     math::{Pose, Vector},
 };
 use serde_json::{Map, Value};
-use supermotion_3d::bake::{BakeData, MAX_BYTES, TrackData, Values, blend};
+use supermotion_3d::bake::{BakeData, MAX_BYTES, MAX_TRACKS, TrackData, Values, blend};
 
 use super::{Job, Kind};
 use crate::Error;
@@ -202,6 +202,9 @@ fn scene(spec: &Value) -> Result<Scene, Error> {
     };
     if listed.is_empty() {
         return Err(refused("bodies is empty".to_owned()));
+    }
+    if listed.len() > MAX_TRACKS {
+        return Err(refused(format!("{} body groups; the limit is {MAX_TRACKS}", listed.len())));
     }
     let mut names: Vec<&String> = listed.keys().collect();
     names.sort();
