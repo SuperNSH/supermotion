@@ -50,6 +50,28 @@ function Choke() {
   );
 }
 
+function Grow() {
+  return (
+    <AbsoluteFill style={{ backgroundColor: "#ff00ff" }}>
+      <Effects chain={[Fx.key({ color: "#00b140" }), Fx.matteChoke({ shrink: -6 })]} style={{ position: "absolute", left: 0, top: 0, width: 200, height: 200 }}>
+        <View style={{ position: "absolute", left: 0, top: 0, width: 200, height: 200, backgroundColor: "#00b140" }} />
+        <View style={{ position: "absolute", left: 30, top: 50, width: 140, height: 100, borderRadius: 50, backgroundColor: "#d8a070" }} />
+      </Effects>
+    </AbsoluteFill>
+  );
+}
+
+function GrowThin() {
+  return (
+    <AbsoluteFill style={{ backgroundColor: "#ff00ff" }}>
+      <Effects chain={[Fx.key({ color: "#00b140" }), Fx.matteChoke({ shrink: -4 })]} style={{ position: "absolute", left: 0, top: 0, width: 100, height: 100 }}>
+        <View style={{ position: "absolute", left: 0, top: 0, width: 100, height: 100, backgroundColor: "#00b140" }} />
+        <View style={{ position: "absolute", left: 48, top: 10, width: 3, height: 80, backgroundColor: "#d8a070", transform: [{ rotate: "12deg" }] }} />
+      </Effects>
+    </AbsoluteFill>
+  );
+}
+
 function Moving() {
   const frame = useCurrentFrame();
   const at = () => frame() / 7;
@@ -71,5 +93,7 @@ function Moving() {
 mount(() => [
   <Composition id="key" width={500} height={200} fps={30} durationInFrames={1} component={Key} />,
   <Composition id="choke" width={500} height={100} fps={30} durationInFrames={1} component={Choke} />,
+  <Composition id="grow" width={200} height={200} fps={30} durationInFrames={1} component={Grow} />,
+  <Composition id="grow-thin" width={100} height={100} fps={30} durationInFrames={1} component={GrowThin} />,
   <Composition id="moving" width={100} height={100} fps={30} durationInFrames={8} component={Moving} />,
 ]);

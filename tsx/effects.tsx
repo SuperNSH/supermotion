@@ -536,6 +536,42 @@ fn F.run(c: vec4f, uv: vec2f) -> vec4f {
 }
 `;
 
+const BLEED_WGSL = `
+fn F.solid(at: vec2f, reach: i32) -> bool {
+  for (var y = -reach; y <= reach; y += reach) {
+    for (var x = -reach; x <= reach; x += reach) {
+      if (sample_content(at + vec2f(f32(x), f32(y)) / nsh.size).a < 0.999) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+fn F.run(uv: vec2f) -> vec4f {
+  let c = sample_content(uv);
+  if (U.shrink >= 0.0 || c.a <= 0.0 || F.solid(uv, 2)) {
+    return c;
+  }
+  var color = c.rgb;
+  var best = 200;
+  for (var y = -4; y <= 4; y++) {
+    for (var x = -4; x <= 4; x++) {
+      let at = uv + vec2f(f32(x), f32(y)) / nsh.size;
+      let away = x * x + y * y;
+      if (away < best && F.solid(at, 2)) {
+        color = sample_content(at).rgb;
+        best = away;
+      } else if (away + 100 < best && F.solid(at, 1)) {
+        color = sample_content(at).rgb;
+        best = away + 100;
+      }
+    }
+  }
+  return vec4f(color, c.a);
+}
+`;
+
 const CHOKE_WGSL = `
 fn F.run(uv: vec2f) -> vec4f {
   let c = sample_content(uv);
@@ -567,11 +603,7 @@ fn F.run(uv: vec2f) -> vec4f {
       inner = outer;
     }
   }
-  let alpha = mix(inner, outer, fract(r));
-  if (c.a <= 0.0) {
-    return vec4f(donor.rgb, alpha);
-  }
-  return vec4f(c.rgb, alpha);
+  return vec4f(mix(donor.rgb, c.rgb, c.a), mix(inner, outer, fract(r)));
 }
 `;
 
@@ -907,6 +939,7 @@ fn F.run(c: vec4f, uv: vec2f) -> vec4f {
     const axes = [[1, 0], [0, 1]];
     return {
       steps: [
+        { kind: "head", functions: BLEED_WGSL, fields: [field("shrink", "f32", choke)] },
         ...axes.map((axis): ShaderStep => ({ kind: "head", functions: CHOKE_WGSL, fields: [field("shrink", "f32", choke), field("axis", "vec2f", axis)] })),
         ...axes.map((axis): ShaderStep => ({ kind: "head", functions: FEATHER_WGSL, fields: [field("feather", "f32", soft), field("axis", "vec2f", axis)] })),
       ],

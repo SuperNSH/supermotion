@@ -950,6 +950,43 @@ fn matte_choke_shrinks_grows_and_feathers_the_edge() {
 }
 
 #[test]
+fn matte_choke_grows_a_keyed_soft_edge_in_the_subject_colour() {
+    if !have_gpu() {
+        return;
+    }
+    let frame = still_comp("keying.tsx", "grow", 0).expect("renders");
+    let [subject, ground] = [[216.0, 160.0, 112.0], [255.0, 0.0, 255.0]];
+    let stray: Vec<_> = (0..200 * 200)
+        .map(|at| (at % 200, at / 200, frame.at(at % 200, at / 200)))
+        .filter(|(_, _, pixel)| {
+            let part = f64::from(pixel[1]) / subject[1];
+            [0, 2].into_iter().any(|channel: usize| {
+                let due = ground[channel] + (subject[channel] - ground[channel]) * part;
+                (f64::from(pixel[channel]) - due).abs() > 4.0
+            })
+        })
+        .collect();
+    assert!(
+        stray.is_empty(),
+        "{} pixels are neither the subject nor the ground, first {:?}",
+        stray.len(),
+        stray.first()
+    );
+    assert!(near(frame.at(26, 100), [216, 160, 112, 255], 3), "the edge moved out: {:?}", frame.at(26, 100));
+}
+
+#[test]
+fn matte_choke_grows_a_thin_keyed_part_in_its_own_colour() {
+    if !have_gpu() {
+        return;
+    }
+    let frame = still_comp("keying.tsx", "grow-thin", 0).expect("renders");
+    let dark: Vec<_> =
+        (20..80).map(|y| (y, frame.at(49, y))).filter(|(_, pixel)| pixel[1] < 140 && pixel[0] < 200).collect();
+    assert!(dark.is_empty(), "the grown band carries the fringe colour: {dark:?}");
+}
+
+#[test]
 fn matte_choke_counts_composition_pixels_at_any_scale() {
     if !have_gpu() {
         return;
