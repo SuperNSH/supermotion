@@ -195,8 +195,7 @@ pub fn hevc_alpha_decode_gap() -> Option<String> {
     }
 }
 
-/// The first frame as straight RGBA, read as BT.709. ffmpeg's HEVC decoder ignores the MP4's own colour tags, and
-/// Microsoft's HEVC encoder writes them nowhere else.
+/// The first frame as straight RGBA, read as BT.709, as the file is tagged.
 pub fn first_frame_rgba_bt709(path: &Path, size: FrameSize) -> Vec<u8> {
     let output = Command::new(nsh_media::ffmpeg_binary())
         .args(["-hide_banner", "-loglevel", "error", "-i"])

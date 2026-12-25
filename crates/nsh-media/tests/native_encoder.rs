@@ -6,8 +6,8 @@ mod common;
 use std::time::{Duration, Instant};
 
 use common::{
-    audio_clip, audio_duration, av_config, can_run, encode, extension, first_frame_rgba, first_frame_rgba_bt709,
-    gradient, native_config, platform_codecs, sine_wav, sine_wav_with, watchdog,
+    audio_clip, audio_duration, av_config, can_run, encode, extension, first_frame_rgba, gradient, native_config,
+    platform_codecs, sine_wav, sine_wav_with, watchdog,
 };
 use nsh_media::{AudioInput, Codec, Encoder, Fps, Frame, FrameSize, code, probe};
 
@@ -74,7 +74,7 @@ fn first_frame_colours_survive_the_round_trip() {
                 let config = native_config(&output, size, Fps::new(30, 1), 1, codec);
                 encode(config, [Frame::filled(size, rgba)]).unwrap();
                 assert_eq!(probe(&output).unwrap().color_space.as_deref(), Some("bt709"), "{codec} {name}");
-                let pixels = first_frame_rgba_bt709(&output, size);
+                let pixels = first_frame_rgba(&output, size);
                 let centre = (32 * 64 + 32) * 4;
                 for channel in 0..3 {
                     let got = pixels[centre + channel];

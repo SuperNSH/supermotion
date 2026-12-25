@@ -1,6 +1,8 @@
 #[cfg(target_os = "macos")]
 mod apple;
 mod biquad;
+#[cfg(any(target_os = "windows", test))]
+mod colour_tags;
 mod decode;
 mod duck;
 mod effects;
