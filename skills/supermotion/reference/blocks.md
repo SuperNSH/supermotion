@@ -80,6 +80,7 @@ Limits: `Icon` takes `path` or `svg` (no icon library is bundled). `ListReveal` 
 | `bg-grid` | `import { BgGrid } from "./components/bg-grid"` | Full-frame drifting pattern with a soft glow: `variant? = grid\|dots\|hexagons\|stripes\|checks, loopFrames? = 180, theme?, durationInFrames?`. Frame `loopFrames` equals frame 0; `durationInFrames` adds a fade in and out. |
 | `bg-floor-grid` | `import { BgFloorGrid } from "./components/bg-floor-grid"` | Full-frame grid floor running to a glowing horizon: `loopFrames? = 180, theme?, durationInFrames?`. Frame `loopFrames` equals frame 0; `durationInFrames` adds a fade in and out. |
 | `bg-streaks` | `import { BgStreaks } from "./components/bg-streaks"` | Full-frame moving streaks: `variant? = meteors\|beams\|speed-lines, loopFrames? = 180, theme?, durationInFrames?`. Frame `loopFrames` equals frame 0; `durationInFrames` adds a fade in and out. |
+| `bg-flow` | `import { BgFlow } from "./components/bg-flow"` | Full-frame slow liquid colour: `variant? = silk\|liquid-metal\|domain-warp, loopFrames? = 240, theme?, durationInFrames?`. Frame `loopFrames` equals frame 0; `durationInFrames` adds a fade in and out. |
 
 ### Sizes: `useUnit()`
 

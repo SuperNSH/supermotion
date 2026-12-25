@@ -306,6 +306,11 @@ fn bg_streaks_loops_in_every_style() {
 }
 
 #[test]
+fn bg_flow_loops_in_every_liquid() {
+    loops_as_a_background("bg-flow", "BgFlow", &["silk", "liquid-metal", "domain-warp"]);
+}
+
+#[test]
 fn caption_subtitle_keeps_a_wrapped_page_inside_its_strip() {
     let dir = tempfile::Builder::new().prefix("supermotion-strip-").tempdir().expect("a temp dir");
     let project = dir.path();
