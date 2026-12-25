@@ -26,7 +26,7 @@ use crate::{
     prep::{self, Filter, SlowMode, Strength},
     registry, render, render_audio, render_frames, render_still, report, review, runner, scale_to, skill,
     timespec::{self, TimeList, TimePoint, TimeRange},
-    types::refresh_types,
+    types::{refresh_types, unused_tsconfig},
     voice,
     watch::{Entry, snapshot},
 };
@@ -1567,6 +1567,12 @@ fn dispatch(command: Cmd, cancel: &Cancel, extensions: &Extensions) -> Result<Ex
             let dir = dir.unwrap_or_else(|| PathBuf::from("."));
             if types {
                 out!("wrote {} in {}", names(&refresh_types(&dir, extensions)?), dir.display());
+                if let Some(own) = unused_tsconfig(&dir) {
+                    say!(
+                        "supermotion: {} does not extend ./.supermotion/tsconfig.json, so it does not use these types: add that path to \"extends\"",
+                        own.display()
+                    );
+                }
                 return Ok(ExitCode::SUCCESS);
             }
             let scaffolded = scaffold_styled(&dir, force, template.into(), format.into(), style.map(Style::from))?;

@@ -178,7 +178,7 @@ The shortcut list is searchable and rebinds keys; a key that is taken says by wh
 
 ## 6. Templates (`supermotion init`)
 
-`supermotion init [dir] --template NAME --format 16:9|9:16|1:1 --style STYLE` scaffolds one of 20 responsive compositions wrapped in `<ThemeProvider theme={STYLE}>` (`supermotion init --list` prints lengths and descriptions). It also writes `tsconfig.json` and `.supermotion/types/`, so `tsc -p .` or an editor flags wrong props; `supermotion init [dir] --types` rewrites only those types:
+`supermotion init [dir] --template NAME --format 16:9|9:16|1:1 --style STYLE` scaffolds one of 20 responsive compositions wrapped in `<ThemeProvider theme={STYLE}>` (`supermotion init --list` prints lengths and descriptions). It also writes `tsconfig.json` and `.supermotion/types/`, so `tsc -p .` or an editor flags wrong props; `supermotion init [dir] --types` rewrites only those types, and keeps a `tsconfig.json` you already have, telling you if it does not extend `./.supermotion/tsconfig.json`:
 
 | Template | Default Style | Schema Props |
 |---|---|---|

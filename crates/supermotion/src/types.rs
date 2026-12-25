@@ -41,6 +41,12 @@ pub fn refresh_types(dir: &Path, extensions: &Extensions) -> Result<Vec<PathBuf>
     Ok(written)
 }
 
+pub(crate) fn unused_tsconfig(dir: &Path) -> Option<PathBuf> {
+    let own = dir.join(TSCONFIG);
+    let text = std::fs::read_to_string(&own).ok()?;
+    (!text.contains(".supermotion/tsconfig.json")).then_some(own)
+}
+
 fn declarations(extensions: &Extensions) -> Vec<(String, String)> {
     let sets: Vec<SetDescription> =
         extensions.ui_sets().iter().flat_map(Registry::sets).map(SetDescription::from).collect();

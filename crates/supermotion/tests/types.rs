@@ -111,3 +111,23 @@ fn the_types_declare_the_ui_sets_the_binary_links() {
 
     assert!(read(&dir.path().join(".supermotion/types/probe/native.d.ts")).contains("Probe"));
 }
+
+#[test]
+fn init_types_says_when_the_tsconfig_does_not_use_the_types() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let own = dir.path().join("tsconfig.json");
+    std::fs::write(&own, r#"{ "extends": "./.nsh/tsconfig.json" }"#).expect("writes");
+
+    let output = supermotion(&["init", "--types"], dir.path());
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(stderr.contains("tsconfig.json does not extend ./.supermotion/tsconfig.json"), "{stderr}");
+    assert_eq!(read(&own), r#"{ "extends": "./.nsh/tsconfig.json" }"#);
+
+    std::fs::write(&own, r#"{ "extends": ["./.nsh/tsconfig.json", "./.supermotion/tsconfig.json"] }"#).expect("writes");
+    let output = supermotion(&["init", "--types"], dir.path());
+
+    assert!(output.status.success());
+    assert_eq!(String::from_utf8_lossy(&output.stderr), "");
+}
