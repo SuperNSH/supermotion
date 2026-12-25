@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use nsh_core::{ApproxTextEngine, Points, Size};
+use nsh_core::{ApproxTextEngine, MountItem, Points, Size};
 use nsh_media::LoopCurve;
 #[cfg(unix)]
 use serde_json::Value;
@@ -354,6 +354,35 @@ fn each_narration_scene_mounts_only_in_its_own_frames() {
     assert!(!is_red(first_of_b.rgb(red_box.0, red_box.1)), "scene a has ended");
     let end = still(59, &src);
     assert!(is_green(end.rgb(green_box.0, green_box.1)), "scene b runs through frame 59");
+}
+
+#[test]
+fn a_words_spelling_gives_mouth_shapes_that_weigh_into_each_frame() {
+    let bundle = compile(&fixture("lipsync.tsx")).expect("compiles");
+    let mut driver =
+        Driver::start(&bundle, Size::new(Points(320.0), Points(180.0)), 1.0, ApproxTextEngine).expect("starts");
+    driver.select(Some("lipsync")).expect("selects");
+    let shown: Vec<String> = driver
+        .step(0)
+        .expect("steps")
+        .batches
+        .iter()
+        .flat_map(|batch| batch.items.iter())
+        .filter_map(|item| match item {
+            MountItem::Text { text, .. } => Some(text.text.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        shown,
+        [
+            "closed 1000-1100, open 1100-1300, closed 1300-1400",
+            "rest 1.00 / open 1.00 / rest 1.00",
+            "open 0.50 closed 0.50 / open 1.00 / rest 0.50 closed 0.50",
+            "Make=closed open; the=teeth wide; moon,=closed round; five=teeth wide teeth; she=round wide; \
+             Été=wide; 2026=open; ...=",
+        ]
+    );
 }
 
 #[test]

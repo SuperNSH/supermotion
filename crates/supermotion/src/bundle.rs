@@ -45,6 +45,7 @@ pub(crate) const TSX_FILES: &[(&str, &str)] = &[
     ("audio-data.tsx", include_str!("../../../tsx/audio-data.tsx")),
     ("audio-mix.ts", include_str!("../../../tsx/audio-mix.ts")),
     ("sfx.ts", include_str!("../../../tsx/sfx.ts")),
+    ("lipsync.ts", include_str!("../../../tsx/lipsync.ts")),
     ("layer.tsx", include_str!("../../../tsx/layer.tsx")),
     ("effects.tsx", include_str!("../../../tsx/effects.tsx")),
     ("charts.tsx", include_str!("../../../tsx/charts.tsx")),

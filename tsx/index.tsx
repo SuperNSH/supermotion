@@ -111,6 +111,7 @@ export * from "./shapes";
 export * from "./audio-data";
 export * from "./audio-mix";
 export * from "./sfx";
+export * from "./lipsync";
 export * from "./layer";
 export * from "./effects";
 export * from "./charts";

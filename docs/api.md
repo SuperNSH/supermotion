@@ -359,6 +359,11 @@ Narration reads the WAV and timings that `supermotion voice` writes (see [voice]
 
 Types: `VoiceTimings`, `VoiceSceneTiming`, `SceneWindow`, `SceneSlot`, `NarrationProps` and `NarrationSceneProps`.
 
+`visemes(words)` turns caption words into mouth cues, `{ fromMs, toMs, shape }`, from their spelling (English rules;
+other languages are rough). `mouthWeights(cues, frame, { fps, blend? })` gives the frame's weight of each shape:
+`rest`, `open`, `wide`, `round`, `closed` and `teeth`. `blend` is in frames (default 2). Types: `MouthShape`,
+`VisemeCue`, `MouthWeights` and `MouthWeightsOptions`. See `skills/supermotion/reference/audio-captions.md`.
+
 ## Audio analysis
 
 ```tsx

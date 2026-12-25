@@ -104,6 +104,26 @@ Offline speech synthesis and transcription using local tools (`supermotion docto
 
 Types: `VoiceTimings`, `VoiceSceneTiming`, `SceneWindow`, `SceneSlot`, `NarrationProps`, `NarrationSceneProps`.
 
+### Mouth cues
+
+A viseme is the mouth shape for a group of sounds. These give a drawn or 3D character a mouth that follows the words.
+
+```tsx
+const cues = visemes(narrationWords(timings));
+const weights = mouthWeights(cues, frame(), { fps, blend: 2 });
+```
+
+| Export | Signature | Gives |
+|---|---|---|
+| `visemes` | `(words: CaptionWord[]) => VisemeCue[]` | `{ fromMs, toMs, shape }` in time order. `shape`: `rest`, `open`, `wide`, `round`, `closed`, `teeth`. |
+| `mouthWeights` | `(cues, frame, { fps, blend? = 2 }) => MouthWeights` | How much of each shape is in the frame: six numbers, `0..1`, adding to 1. `blend` is the number of frames a change is spread over; `0` gives one shape. |
+
+- Shapes come from the spelling, with English rules: `map` is `closed`, `open`, `closed`. Other languages are rough, and a word in another script or in digits only opens the mouth.
+- Each word's time is shared among its shapes, vowels twice as long as consonants. No sound file is read.
+- `frame` counts from the start of the timings. Draw a mouth per shape, or mix sizes by the weights (`examples/features/voice.tsx`).
+
+Types: `MouthShape`, `VisemeCue`, `MouthWeights`, `MouthWeightsOptions`.
+
 ## 3. Audio-Reactive Visuals & Mix Analysis
 
 Analysis hooks decode the first audio stream via `ffmpeg` (mono 22.05 kHz, max 20 min, up to 4 cached files per process) starting from file sample 0 at the component's local frame 0.
