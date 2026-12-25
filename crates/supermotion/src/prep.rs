@@ -4,7 +4,7 @@ use std::{
     process::{Command, Stdio},
 };
 
-use nsh_media::{DecoderKill, ffmpeg_binary, ffprobe_binary, probe_source};
+use nsh_media::{DecoderKill, ffmpeg_binary, ffprobe_binary, media_info, probe_source};
 use serde_json::{Value, json};
 
 use crate::{Error, doctor, track};
@@ -157,7 +157,8 @@ pub(crate) fn run(job: &Job) -> Result<Done, Error> {
         Filter::Scenes => scenes(job, &clip, partial),
         Filter::Track { points } => {
             let frames = clip.first..clip.first + clip.frames;
-            write_json(partial, &track::track(&job.input, frames, clip.duration, points)?)
+            let duration = media_info(&job.input)?.duration;
+            write_json(partial, &track::track(&job.input, frames, duration, points)?)
         }
         _ => transcode(job, &clip, partial),
     })?;

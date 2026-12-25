@@ -640,31 +640,26 @@ fn centre_of(path: &Path, wanted: impl Fn([u8; 3]) -> bool) -> (f64, f64) {
     (middle(|pixel| pixel.0), middle(|pixel| pixel.1))
 }
 
-#[test]
-fn a_tracked_marker_stays_on_the_square_of_a_slowed_and_trimmed_clip() {
-    if !have_ffmpeg() {
-        return;
-    }
-    let dir = scratch("tracked");
-    lossless_frames(dir.path(), "clip.mov", 24, 16, square_frame);
+fn assert_tracked_marker_stays(dir: &Path, clip: &str, timing: &str, hook: &str) {
     let track = Command::new(env!("CARGO_BIN_EXE_supermotion"))
-        .current_dir(dir.path())
-        .args(["prep", "track", "clip.mov", "--point", "10,24", "-o", "pin.json"])
+        .current_dir(dir)
+        .args(["prep", "track", clip, "--point", "10,24", "-o", "pin.json"])
         .output()
         .expect("prep runs");
     assert!(track.status.success(), "{}", String::from_utf8_lossy(&track.stderr));
     let marker = r##"
 function Marker() {
-  const at = useTrackedPoint(pin, { trimStart: 0.125, playbackRate: 0.5, width: 64, height: 48 });
+  const at = useTrackedPoint(pin, { __HOOK__, width: 64, height: 48 });
   return <View style={{ position: "absolute", left: at().x - 2, top: at().y - 2, width: 4, height: 4, backgroundColor: "#ff0000" }} />;
 }
-"##;
+"##
+    .replace("__HOOK__", hook);
     let extra = format!(
         "import {{ View }} from \"nsh\";\nimport {{ useTrackedPoint }} from \"supermotion\";\nimport pin from \"./pin.json\";{marker}"
     );
-    let scene = format!("{}<Marker />", video("muted trimStart={0.125} playbackRate={0.5}"));
-    let entry = entry(dir.path(), "clip.mov", 30, 30, &scene, &extra);
-    let output = dir.path().join("frames");
+    let scene = format!("{}<Marker />", video(&format!("muted {timing}")));
+    let entry = entry(dir, clip, 30, 30, &scene, &extra);
+    let output = dir.join("frames");
     render_frames(&FramesJob::new(&entry, &output), |_| {}).expect("renders");
     for frame in 0..30 {
         let path = output.join(format!("frame-{frame:05}.png"));
@@ -672,7 +667,41 @@ function Marker() {
         let marker = centre_of(&path, |[r, g, b]| r > 128 && g < 128 && b < 128);
         assert!(
             (square.0 - marker.0).abs() <= 0.5 && (square.1 - marker.1).abs() <= 0.5,
-            "frame {frame}: square at {square:?}, marker at {marker:?}"
+            "{timing}, frame {frame}: square at {square:?}, marker at {marker:?}"
         );
+    }
+}
+
+#[test]
+fn a_tracked_marker_stays_on_the_square_of_a_slowed_and_trimmed_clip() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let dir = scratch("tracked");
+    lossless_frames(dir.path(), "clip.mov", 24, 16, square_frame);
+    assert_tracked_marker_stays(
+        dir.path(),
+        "clip.mov",
+        "trimStart={0.125} playbackRate={0.5}",
+        "trimStart: 0.125, playbackRate: 0.5",
+    );
+}
+
+#[test]
+fn a_tracked_marker_loops_and_reverses_with_a_clip_whose_sound_outlasts_its_picture() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let dir = scratch("tracked-sound");
+    lossless_frames(dir.path(), "picture.mov", 24, 16, square_frame);
+    let status = Command::new(ffmpeg_binary())
+        .current_dir(dir.path())
+        .args(["-v", "error", "-y", "-i", "picture.mov", "-f", "lavfi", "-i", "sine=duration=1"])
+        .args(["-c:v", "copy", "-c:a", "aac", "clip.mov"])
+        .status()
+        .expect("ffmpeg runs");
+    assert!(status.success());
+    for (timing, hook) in [("loop", "loop: true"), ("reverse", "reverse: true")] {
+        assert_tracked_marker_stays(dir.path(), "clip.mov", timing, hook);
     }
 }
