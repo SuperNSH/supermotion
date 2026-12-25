@@ -308,6 +308,17 @@ mod tests {
     }
 
     #[test]
+    fn a_refused_source_is_reported_with_its_own_name() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let path = dir.path().join("long.wav");
+        sine_wav(&path, 48_000, 440.0, 0.5, 0.5);
+        let long = crate::mix::decode_capped(&path, 0, 4_800).expect_err("too long").to_string();
+        assert!(long.contains("long.wav: is longer than") && !long.contains("decoded.wav"), "{long}");
+        let stream = effected_wav(&path, 3, &room(), true).expect_err("no such stream").to_string();
+        assert!(stream.ends_with("long.wav: the file has no audio stream 3"), "{stream}");
+    }
+
+    #[test]
     fn a_boost_past_full_scale_is_kept_for_the_volume_to_bring_down() {
         let dir = tempfile::tempdir().expect("a temp dir");
         let path = dir.path().join("loud.wav");

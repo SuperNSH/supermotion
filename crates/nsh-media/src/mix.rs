@@ -444,37 +444,46 @@ impl Source {
 }
 
 pub(crate) fn decode_whole(path: &Path, stream: usize) -> Result<(Vec<[f64; 2]>, bool), MediaError> {
-    decode_source(path, stream).or_else(|error| {
-        if matches!(error, MediaError::Io { .. }) || !ffmpeg_installed() {
-            return Err(error);
+    decode_capped(path, stream, u64::from(MAX_DECODE_SECONDS) * u64::from(MIX_RATE))
+}
+
+pub(crate) fn decode_capped(path: &Path, stream: usize, cap: u64) -> Result<(Vec<[f64; 2]>, bool), MediaError> {
+    let decoded = match decode_source(path, stream, cap) {
+        Err(error) if !matches!(error, MediaError::Io { .. }) && ffmpeg_installed() => {
+            decode_through_ffmpeg(path, stream, cap).map_err(|_| error)?
         }
-        let dir = tempfile::tempdir().map_err(|error| MediaError::io("make a temporary folder", error))?;
-        let wav = dir.path().join("decoded.wav");
-        let map = format!("0:a:{stream}");
-        let mut args: Vec<OsString> = vec!["-i".into(), path.into(), "-map".into(), map.into()];
-        args.extend(["-c:a", "pcm_f32le", "-ar", "48000"].map(OsString::from));
-        args.push(wav.clone().into_os_string());
-        read_ffmpeg(args, &DecoderKill::default(), |_| true)?;
-        decode_source(&wav, 0)
+        read => read?,
+    };
+    decoded.ok_or_else(|| {
+        audio_failure(path, &format!("is longer than {MAX_DECODE_SECONDS} seconds, too long for sound effects"))
     })
 }
 
-fn decode_source(path: &Path, stream: usize) -> Result<(Vec<[f64; 2]>, bool), MediaError> {
+type Decoded = Option<(Vec<[f64; 2]>, bool)>;
+
+fn decode_through_ffmpeg(path: &Path, stream: usize, cap: u64) -> Result<Decoded, MediaError> {
+    let dir = tempfile::tempdir().map_err(|error| MediaError::io("make a temporary folder", error))?;
+    let wav = dir.path().join("decoded.wav");
+    let map = format!("0:a:{stream}");
+    let mut args: Vec<OsString> = vec!["-i".into(), path.into(), "-map".into(), map.into()];
+    args.extend(["-c:a", "pcm_f32le", "-ar", "48000"].map(OsString::from));
+    args.push(wav.clone().into_os_string());
+    read_ffmpeg(args, &DecoderKill::default(), |_| true)?;
+    decode_source(&wav, 0, cap)
+}
+
+fn decode_source(path: &Path, stream: usize, cap: u64) -> Result<Decoded, MediaError> {
     let mut source = Source::open(path, stream)?;
     let mono = source.is_mono();
     let gain = if mono { std::f64::consts::SQRT_2 } else { 1.0 };
-    let cap = u64::from(MAX_DECODE_SECONDS) * u64::from(MIX_RATE);
     let mut frames = Vec::new();
     while let Some(frame) = source.frame(frames.len() as u64)? {
         if frames.len() as u64 == cap {
-            return Err(audio_failure(
-                path,
-                &format!("is longer than {MAX_DECODE_SECONDS} seconds, too long for sound effects"),
-            ));
+            return Ok(None);
         }
         frames.push(frame.map(|sample| f64::from(sample) * gain));
     }
-    Ok((frames, mono))
+    Ok(Some((frames, mono)))
 }
 
 struct FileSource {
