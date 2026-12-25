@@ -6,6 +6,7 @@ use base64::Engine as _;
 use glam::{EulerRot, Mat4, Quat, Vec2, Vec3, Vec4};
 use serde_json::{Map, Value};
 
+use crate::bake::{Bake, Track, TrackKind};
 use crate::cache::MeshKey;
 use crate::env_map::EnvMap;
 use crate::error::{Error, Result};
@@ -90,6 +91,9 @@ pub trait Assets {
     fn scene_texture(&mut self, _scene_json: &str, _width: u32, _height: u32) -> Result<Arc<Texture>> {
         Err(Error::new("nested 3D scene textures require a scene renderer"))
     }
+    fn bake(&mut self, key: &str) -> Result<Arc<Bake>> {
+        Err(Error::new(format!("the bake {key} was not stored")))
+    }
 }
 
 pub fn parse_scene(json: &str, assets: &mut dyn Assets) -> Result<Scene> {
@@ -167,7 +171,8 @@ fn model_lights(value: &Value, assets: &mut dyn Assets, out: &mut Vec<Light>) ->
     };
     let src = text(fields.get("src"), "model src")?;
     let request = ModelRequest::read(fields)?;
-    for mut light in hierarchy(src, assets)?.posed_lights(&request.posing(), placement(fields)?)? {
+    let Some(matrix) = baked_placement(fields, assets)? else { return Ok(()) };
+    for mut light in hierarchy(src, assets)?.posed_lights(&request.posing(), matrix)? {
         light.intensity *= scale;
         out.push(light);
     }
@@ -305,6 +310,7 @@ fn push_mesh_object(
     matrix: Mat4,
     material: Material,
     fields: &Map<String, Value>,
+    assets: &mut dyn Assets,
     out: &mut Vec<Object>,
 ) -> Result<()> {
     match fields.get("instances").filter(|v| !v.is_null()) {
@@ -312,7 +318,7 @@ fn push_mesh_object(
             out.push(Object::Mesh { mesh, matrix, material });
         }
         Some(value) => {
-            let instances = parse_instances(value)?;
+            let instances = parse_instances(value, assets)?;
             if !instances.is_empty() {
                 out.push(Object::InstancedMesh { mesh, matrix, material, instances });
             }
@@ -329,7 +335,7 @@ fn shapes(
     out: &mut Vec<Object>,
 ) -> Result<()> {
     let fail = |error: Error| Error::new(format!("{component}: {}", error.message()));
-    let matrix = placement(fields).map_err(fail)?;
+    let Some(matrix) = baked_placement(fields, assets).map_err(fail)? else { return Ok(()) };
     check_transform(&matrix).map_err(fail)?;
     match text(fields.get("kind"), "object kind").map_err(fail)? {
         "mesh" => {
@@ -346,12 +352,12 @@ fn shapes(
                 mesh = Arc::new(cloned);
             }
             let mat = material(fields.get("material"), assets).map_err(fail)?;
-            push_mesh_object(mesh, matrix, mat, fields, out).map_err(fail)
+            push_mesh_object(mesh, matrix, mat, fields, assets, out).map_err(fail)
         }
         "custom" => {
             let mesh = parse_custom_mesh(fields).map_err(fail)?;
             let mat = material(fields.get("material"), assets).map_err(fail)?;
-            push_mesh_object(Arc::new(mesh), matrix, mat, fields, out).map_err(fail)
+            push_mesh_object(Arc::new(mesh), matrix, mat, fields, assets, out).map_err(fail)
         }
         "lathe" => {
             let pts = points2(fields.get("points"), "lathe points").map_err(fail)?;
@@ -393,7 +399,7 @@ fn shapes(
                 .mesh(key, &mut || geometry::lathe_mesh(&pts, segments, phi_start, phi_length, colors.as_deref()))
                 .map_err(fail)?;
             let mat = material(fields.get("material"), assets).map_err(fail)?;
-            push_mesh_object(mesh, matrix, mat, fields, out).map_err(fail)
+            push_mesh_object(mesh, matrix, mat, fields, assets, out).map_err(fail)
         }
         "ring" => {
             let inner = match fields.get("innerRadius").filter(|v| !v.is_null()) {
@@ -412,7 +418,7 @@ fn shapes(
             let key = MeshKey::primitive("ring", &args);
             let mesh = assets.mesh(key, &mut || geometry::ring(inner, outer, segments)).map_err(fail)?;
             let mat = material(fields.get("material"), assets).map_err(fail)?;
-            push_mesh_object(mesh, matrix, mat, fields, out).map_err(fail)
+            push_mesh_object(mesh, matrix, mat, fields, assets, out).map_err(fail)
         }
         "polygon" => {
             let pts = points2(fields.get("points"), "polygon points").map_err(fail)?;
@@ -425,7 +431,7 @@ fn shapes(
             let key = MeshKey::hashed("polygon", *hasher.finalize().as_bytes());
             let mesh = assets.mesh(key, &mut || geometry::polygon(&pts)).map_err(fail)?;
             let mat = material(fields.get("material"), assets).map_err(fail)?;
-            push_mesh_object(mesh, matrix, mat, fields, out).map_err(fail)
+            push_mesh_object(mesh, matrix, mat, fields, assets, out).map_err(fail)
         }
         "tube" => {
             let path = points3_any(fields.get("path"), "tube path").map_err(fail)?;
@@ -454,7 +460,7 @@ fn shapes(
             let mesh =
                 assets.mesh(key, &mut || geometry::tube(&path, radius, tubular, radial, closed)).map_err(fail)?;
             let mat = material(fields.get("material"), assets).map_err(fail)?;
-            push_mesh_object(mesh, matrix, mat, fields, out).map_err(fail)
+            push_mesh_object(mesh, matrix, mat, fields, assets, out).map_err(fail)
         }
         "model" => {
             let src = text(fields.get("src"), "model src").map_err(fail)?;
@@ -467,7 +473,7 @@ fn shapes(
                 posed.iter().map(|part| override_material.clone().unwrap_or_else(|| part.material.clone())).collect();
             apply_material_overrides(fields.get("materialOverrides"), &posed, &mut materials, assets).map_err(fail)?;
             let instances = match fields.get("instances").filter(|v| !v.is_null()) {
-                Some(value) => Some(parse_instances(value).map_err(fail)?),
+                Some(value) => Some(parse_instances(value, assets).map_err(fail)?),
                 None => None,
             };
             out.reserve(posed.len());
@@ -505,7 +511,7 @@ fn shapes(
             };
             let mesh = extruded(&contours, depth, bevel_size, bevel_segments, assets).map_err(fail)?;
             let mat = material(fields.get("material"), assets).map_err(fail)?;
-            push_mesh_object(mesh, matrix, mat, fields, out).map_err(fail)
+            push_mesh_object(mesh, matrix, mat, fields, assets, out).map_err(fail)
         }
         "sdf" => {
             let node = sdf_node(fields.get("node")).map_err(fail)?;
@@ -532,7 +538,7 @@ fn shapes(
             let key = MeshKey::hashed("sdf", node.digest(options));
             let mesh = assets.mesh(key, &mut || sdf::sdf_to_mesh(&node, options)).map_err(fail)?;
             let mat = material(fields.get("material"), assets).map_err(fail)?;
-            push_mesh_object(mesh, matrix, mat, fields, out).map_err(fail)
+            push_mesh_object(mesh, matrix, mat, fields, assets, out).map_err(fail)
         }
         "surface" => {
             let columns = count(fields.get("columns"), "surface columns").map_err(fail)?;
@@ -1437,16 +1443,42 @@ fn parse_svg_embeds(value: Option<&Value>, what: &str) -> Result<Vec<(String, Sv
     Ok(out)
 }
 
-fn parse_instances(value: &Value) -> Result<Vec<Instance>> {
+fn baked_instances(value: &Value, colors: Option<Vec<Vec4>>, assets: &mut dyn Assets) -> Result<Vec<Instance>> {
+    let poses = BakedPoses::read(object(value, "instances.baked")?, assets)?;
+    let track = poses.track()?;
+    if let Some(colors) = &colors
+        && colors.len() != track.items as usize
+    {
+        return Err(Error::new(format!(
+            "instances.colors length {} must match the {} items of track \"{}\"",
+            colors.len(),
+            track.items,
+            poses.name
+        )));
+    }
+    let mut out = Vec::with_capacity(track.items as usize);
+    for item in 0..track.items {
+        let Some(matrix) = poses.bake.matrix(track, item, poses.at) else { continue };
+        check_transform(&matrix)?;
+        let color = colors.as_ref().map_or(Vec4::ONE, |colors| colors[item as usize]);
+        out.push(Instance { matrix, color });
+    }
+    Ok(out)
+}
+
+fn parse_instances(value: &Value, assets: &mut dyn Assets) -> Result<Vec<Instance>> {
     let fields = object(value, "instances")?;
-    let mats_arr = fields
-        .get("matrices")
-        .and_then(Value::as_array)
-        .ok_or_else(|| Error::new("instances.matrices must be an array of 16-number matrices"))?;
     let colors: Option<Vec<Vec4>> = match fields.get("colors").filter(|v| !v.is_null()) {
         Some(v) => Some(rgba_list(v, "instances.colors")?),
         None => None,
     };
+    if let Some(baked) = fields.get("baked").filter(|v| !v.is_null()) {
+        return baked_instances(baked, colors, assets);
+    }
+    let mats_arr = fields
+        .get("matrices")
+        .and_then(Value::as_array)
+        .ok_or_else(|| Error::new("instances.matrices must be an array of 16-number matrices"))?;
     if let Some(c) = &colors
         && c.len() != mats_arr.len()
     {
@@ -1854,6 +1886,49 @@ fn placement(fields: &Map<String, Value>) -> Result<Mat4> {
         Some(value) => matrix(Some(value)),
         None => Ok(Mat4::IDENTITY),
     }
+}
+
+struct BakedPoses<'a> {
+    bake: Arc<Bake>,
+    name: &'a str,
+    at: f64,
+}
+
+impl<'a> BakedPoses<'a> {
+    fn read(fields: &'a Map<String, Value>, assets: &mut dyn Assets) -> Result<Self> {
+        let bake = assets.bake(text(fields.get("key"), "baked key")?)?;
+        let name = text(fields.get("track"), "baked track")?;
+        let at = fields.get("at").and_then(Value::as_f64).filter(|at| at.is_finite());
+        let at = at.ok_or_else(|| Error::new("baked at must be a finite number"))?;
+        Ok(Self { bake, name, at })
+    }
+
+    fn track(&self) -> Result<&Track> {
+        let name = self.name;
+        let track = self.bake.track(name).ok_or_else(|| Error::new(format!("the bake has no track \"{name}\"")))?;
+        let held = match track.kind {
+            TrackKind::Pose => return Ok(track),
+            TrackKind::Points => "points",
+            TrackKind::Scalar => "numbers",
+            TrackKind::Indices => "indices",
+            TrackKind::Grid => "grids",
+        };
+        Err(Error::new(format!("track \"{name}\" holds {held}, not poses")))
+    }
+}
+
+fn baked_placement(fields: &Map<String, Value>, assets: &mut dyn Assets) -> Result<Option<Mat4>> {
+    let own = placement(fields)?;
+    let Some(value) = fields.get("baked").filter(|value| !value.is_null()) else { return Ok(Some(own)) };
+    let baked = object(value, "baked")?;
+    let poses = BakedPoses::read(baked, assets)?;
+    let track = poses.track()?;
+    let item = u32_range(baked.get("item"), "baked item", 0, u32::MAX)?;
+    if item >= track.items {
+        let (name, items) = (poses.name, track.items);
+        return Err(Error::new(format!("track \"{name}\" has no item {item}; it has {items}")));
+    }
+    Ok(poses.bake.matrix(track, item, poses.at).map(|pose| own * pose))
 }
 
 fn matrix(value: Option<&Value>) -> Result<Mat4> {

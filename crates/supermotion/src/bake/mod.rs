@@ -17,6 +17,8 @@ use crate::{
 #[cfg(test)]
 mod declare_tests;
 #[cfg(test)]
+mod draw_tests;
+#[cfg(test)]
 mod lines;
 
 pub(crate) const BAKES: &str = "bakes";
@@ -147,6 +149,24 @@ impl Bakes {
         drop(held);
         self.keep(&path, bake.size());
         Ok(Baked { key, bake, cached })
+    }
+
+    pub(crate) fn by_key(&self, key: &str, cache: &Path) -> Result<Arc<Bake>, String> {
+        if key.len() != 64 || !key.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(format!("\"{key}\" is not a bake key"));
+        }
+        let path = cache.join(BAKES).join(format!("{key}.smbake"));
+        let slot = self.slot(&path);
+        let mut held = slot.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(bake) = held.clone() {
+            return Ok(bake);
+        }
+        let saved = load(&path).map_err(|why| format!("{}: {why}", path.display()))?;
+        let bake = Arc::new(saved.ok_or_else(|| format!("the bake {key} was not stored"))?);
+        *held = Some(bake.clone());
+        drop(held);
+        self.keep(&path, bake.size());
+        Ok(bake)
     }
 
     fn slot(&self, path: &Path) -> Slot {
@@ -400,6 +420,21 @@ mod tests {
         }
         assert!(run.get(&bakes, &a).cached, "used after b, so still held");
         assert!(!run.get(&bakes, &b).cached, "dropped to make room for c");
+    }
+
+    #[test]
+    fn a_scene_reads_a_bake_by_its_key_from_memory_or_the_file() {
+        let run = Run::new();
+        let spec = spec("by key");
+        let baked = run.get(&process(), &spec);
+        let bakes = process();
+        let read = bakes.by_key(&baked.key, run.dir.path()).expect("reads the file");
+        std::fs::remove_file(run.file(&baked)).expect("removes the bake");
+        let held = bakes.by_key(&baked.key, run.dir.path()).expect("is still held");
+        assert!(Arc::ptr_eq(&read, &held));
+        let message = |key: &str| process().by_key(key, run.dir.path()).expect_err("refused");
+        assert_eq!(message(&baked.key), format!("the bake {} was not stored", baked.key));
+        assert_eq!(message("../other"), "\"../other\" is not a bake key");
     }
 
     #[test]

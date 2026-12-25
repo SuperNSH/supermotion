@@ -16,7 +16,7 @@ use rustc_hash::FxHashMap;
 use serde_json::Value;
 use supermotion_3d::{
     Assets, EnvMap, Lut3D, Mesh, MeshCache, MeshKey, ModelAsset, ModelInfo, ModelPart, Scene, SvgEmbed, Texture,
-    gpu::GpuRenderer,
+    bake::Bake, gpu::GpuRenderer,
 };
 
 use crate::{Error, assets::AssetResolver, kit::SharedFonts, render::Renderer, render::resolve_media};
@@ -861,6 +861,10 @@ impl SharedLoader<'_> {
 }
 
 impl Assets for SharedLoader<'_> {
+    fn bake(&mut self, key: &str) -> supermotion_3d::Result<Arc<Bake>> {
+        crate::bake::shared().by_key(key, crate::remote::current().cache()).map_err(supermotion_3d::Error::new)
+    }
+
     fn model(&mut self, src: &str) -> supermotion_3d::Result<Arc<Vec<ModelPart>>> {
         if let Some(parts) = self.assets.models.lock().unwrap_or_else(PoisonError::into_inner).get(src) {
             return Ok(parts.clone());

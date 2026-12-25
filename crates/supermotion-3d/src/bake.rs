@@ -1,5 +1,6 @@
 use std::collections::BTreeSet;
 
+use glam::{Mat4, Quat, Vec3};
 use serde_json::{Map, Value, json};
 
 use crate::error::{Error, Result};
@@ -590,6 +591,13 @@ impl Bake {
             }
         }
         Some(Pose { position: [pose[0], pose[1], pose[2]], rotation: [pose[3], pose[4], pose[5], pose[6]] })
+    }
+
+    pub fn matrix(&self, track: &Track, item: u32, at: f64) -> Option<Mat4> {
+        let pose = self.pose(track, item, at)?;
+        let scale = track.scale.as_ref().map_or(Vec3::ONE, |scale| Vec3::from_array(scale[item as usize]));
+        let rotation = Quat::from_array(pose.rotation).normalize();
+        Some(Mat4::from_scale_rotation_translation(scale, rotation, Vec3::from_array(pose.position)))
     }
 
     pub fn values(&self, track: &Track, item: u32, at: f64, out: &mut [f32]) -> bool {

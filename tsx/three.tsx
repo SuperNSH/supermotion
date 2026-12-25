@@ -150,6 +150,13 @@ export type Instances3D = {
   colors?: ColorInput3D[];
 };
 
+export type BakedInstances3D = {
+  baked: { key: string; track: string; at: number };
+  colors?: ColorInput3D[];
+};
+
+export type Baked3D = { key: string; track: string; item: number; at: number };
+
 export type AnimationLayer3D = {
   clip: string | number;
   time: number;
@@ -330,7 +337,7 @@ export type ObjectDesc3D = ShadowFlags3D & ModelPose3D & {
   rotation?: Vec3 | number;
   scale?: number | Vec3;
   matrix?: number[];
-  instances?: Instances3D;
+  instances?: Instances3D | BakedInstances3D;
   material?: Material3D;
 };
 
@@ -398,7 +405,7 @@ export type ShadowFlags3D = { castShadow?: boolean; receiveShadow?: boolean };
 export type Reactive3D<T> = { [K in keyof T]: Value<T[K]> };
 
 type Transform3D = { position?: Vec3; rotation?: Vec3; scale?: number | Vec3 };
-type Solid3D = ShadowFlags3D & Transform3D & { instances?: Instances3D; material?: Material3D };
+type Solid3D = ShadowFlags3D & Transform3D & { instances?: Instances3D | BakedInstances3D; material?: Material3D };
 
 type SceneValues = {
   width: number;
@@ -433,6 +440,7 @@ export type MeshProps = Reactive3D<
     lights?: boolean | number;
     materialOverrides?: Record<string, Material3D>;
     colors?: ColorInput3D[];
+    baked?: Baked3D | null;
   }
 >;
 
@@ -901,8 +909,16 @@ const TEXTURE_WRAPS: readonly TextureWrap3D[] = ["repeat", "clamp", "mirror"];
 const TEXTURE_FILTERS: readonly TextureFilter3D[] = ["linear", "nearest"];
 const ALPHA_MODES: readonly AlphaMode3D[] = ["auto", "opaque", "mask", "blend"];
 
-function instancesJsonString(component: string, instances: Instances3D | null | undefined): string {
+function bakedInstancesJson(component: string, instances: BakedInstances3D): Record<string, unknown> {
+  const { key, track, at } = instances.baked;
+  const baked = { key, track, at: finite(component, "instances.baked.at", at) };
+  const colors = colorListJson(component, "instances.colors", instances.colors);
+  return colors === null ? { baked } : { baked, colors };
+}
+
+function instancesJsonString(component: string, instances: Instances3D | BakedInstances3D | null | undefined): string {
   if (instances === undefined || instances === null) return "null";
+  if ("baked" in instances) return JSON.stringify(bakedInstancesJson(component, instances));
   if (!Array.isArray(instances.matrices)) {
     throw new Error(`${component}: instances.matrices must be an array of 16-number matrices`);
   }
@@ -919,8 +935,12 @@ function instancesJsonString(component: string, instances: Instances3D | null | 
   return colors === null ? `{"matrices":[${mats.join(",")}]}` : `{"matrices":[${mats.join(",")}],"colors":${JSON.stringify(colors)}}`;
 }
 
-function instancesJson(component: string, instances: Instances3D | null | undefined): Record<string, unknown> | null {
+function instancesJson(
+  component: string,
+  instances: Instances3D | BakedInstances3D | null | undefined,
+): Record<string, unknown> | null {
   if (instances === undefined || instances === null) return null;
+  if ("baked" in instances) return bakedInstancesJson(component, instances);
   if (!Array.isArray(instances.matrices)) {
     throw new Error(`${component}: instances.matrices must be an array of 16-number matrices`);
   }
@@ -2339,8 +2359,14 @@ export function Mesh(props: MeshProps): null {
     return `"kind":"model","component":"Mesh",${primitive},"colors":${colors},"materialOverrides":${materials},${look}`;
   };
   const pose: Part = () => {
+    const baked = values.baked;
+    if (baked === null) return null;
     const pose = values.src === undefined ? {} : modelPose(component, values);
-    return JSON.stringify({ nodeOverrides: null, ...pose }).slice(1, -1);
+    const json = JSON.stringify({ nodeOverrides: null, ...pose }).slice(1, -1);
+    if (baked === undefined) return json;
+    const { key, track, item } = baked;
+    const at = finite(component, "baked.at", baked.at);
+    return `${json},"baked":${JSON.stringify({ key, track, item: finite(component, "baked.item", item), at })}`;
   };
   return addObject(component, () => localMatrix(component, values), [shape, pose, ...solidParts(component, values)]);
 }
