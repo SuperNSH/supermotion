@@ -290,6 +290,56 @@ fn word_times(scene: &Value) -> Vec<(String, i64, i64)> {
 }
 
 #[cfg(unix)]
+fn aligned_voice(dir: &Path, script: &str, template: &str, heard: Vec<Value>) -> Output {
+    std::fs::write(dir.join("heard.json"), json!({ "transcription": heard }).to_string()).expect("heard");
+    std::fs::write(dir.join("fake-transcriber.sh"), "#!/bin/sh\ncp \"$(dirname \"$0\")/heard.json\" \"$2\"\n")
+        .expect("the fake transcriber is written");
+    let listen = format!("sh {}/fake-transcriber.sh {{audio}} {{out}}", dir.display());
+    cli(
+        dir,
+        &[
+            "voice",
+            script,
+            "-o",
+            "voice.wav",
+            "--engine",
+            "command",
+            "--command",
+            template,
+            "--align",
+            "--align-command",
+            &listen,
+        ],
+    )
+}
+
+#[cfg(unix)]
+#[test]
+fn every_aligned_word_lasts_even_when_it_is_unheard_or_heard_with_no_length() {
+    for (script, heard) in [
+        ("Um hello world", vec![(" hello", 0, 500), (" world", 500, 900)]),
+        ("hello world", vec![(" hello", 500, 500)]),
+        ("one two three", vec![(" one", 0, 700), (" two", 700, 700), (" three", 700, 1200)]),
+        ("hello um", vec![(" hello", 0, 2000)]),
+    ] {
+        let dir = scratch();
+        let template = fake_engine(dir.path());
+        long_tone(dir.path(), 2);
+        write_script(dir.path(), "talk.txt", script);
+        let heard =
+            heard.iter().map(|(text, from, to)| json!({"text": text, "offsets": {"from": from, "to": to}})).collect();
+        let output = aligned_voice(dir.path(), "talk.txt", &template, heard);
+        assert!(output.status.success(), "{}", words_of(&output));
+        let words = word_times(&timings_of(dir.path())["scenes"][0]);
+        let mut after = 0;
+        for (text, start, end) in &words {
+            assert!(*start >= after && end - start >= 40 && *end <= 2000, "{script}: {text} in {words:?}");
+            after = *end;
+        }
+    }
+}
+
+#[cfg(unix)]
 #[test]
 fn aligned_words_take_the_heard_times_and_a_missed_word_is_placed_between_them() {
     let dir = scratch();
@@ -310,26 +360,7 @@ fn aligned_words_take_the_heard_times_and_a_missed_word_is_placed_between_them()
     .iter()
     .map(|(text, from, to)| json!({"text": text, "offsets": {"from": from, "to": to}}))
     .collect();
-    std::fs::write(dir.path().join("heard.json"), json!({ "transcription": heard }).to_string()).expect("heard");
-    std::fs::write(dir.path().join("fake-transcriber.sh"), "#!/bin/sh\ncp \"$(dirname \"$0\")/heard.json\" \"$2\"\n")
-        .expect("the fake transcriber is written");
-    let listen = format!("sh {}/fake-transcriber.sh {{audio}} {{out}}", dir.path().display());
-    let output = cli(
-        dir.path(),
-        &[
-            "voice",
-            "talk.json",
-            "-o",
-            "voice.wav",
-            "--engine",
-            "command",
-            "--command",
-            &template,
-            "--align",
-            "--align-command",
-            &listen,
-        ],
-    );
+    let output = aligned_voice(dir.path(), "talk.json", &template, heard);
     assert!(output.status.success(), "{}", words_of(&output));
     let timings = timings_of(dir.path());
     assert_eq!(timings["wordTiming"], "aligned");

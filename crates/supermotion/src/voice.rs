@@ -683,7 +683,7 @@ fn heard_in(transcriber: &Transcriber, wav: &[u8]) -> Result<Vec<CaptionWord>, E
 
 fn align_words(scenes: &mut [Spoken], heard: &[CaptionWord]) -> Result<(), Error> {
     let mut matched = 0;
-    for scene in scenes {
+    for scene in scenes.iter_mut() {
         let inside: Vec<&CaptionWord> = heard
             .iter()
             .filter(|word| {
@@ -707,6 +707,7 @@ fn align_words(scenes: &mut [Spoken], heard: &[CaptionWord]) -> Result<(), Error
     if matched == 0 {
         return Err(Error::invalid("--align: the transcriber heard none of the script's words"));
     }
+    scenes.iter_mut().for_each(lengthen);
     Ok(())
 }
 
@@ -764,6 +765,22 @@ fn place(scene: &mut Spoken, anchors: &[Option<(f64, f64)>]) {
         }
         share(&mut scene.words[first..past], from, to.max(from));
         index = past;
+    }
+}
+
+fn lengthen(scene: &mut Spoken) {
+    let least = MIN_WORD_MS.min((scene.end_ms - scene.start_ms) / scene.words.len() as f64);
+    let mut after = scene.start_ms;
+    for word in &mut scene.words {
+        word.start_ms = word.start_ms.max(after);
+        word.end_ms = word.end_ms.max(word.start_ms + least);
+        after = word.end_ms;
+    }
+    let mut before = scene.end_ms;
+    for word in scene.words.iter_mut().rev() {
+        word.end_ms = word.end_ms.min(before);
+        word.start_ms = word.start_ms.min(word.end_ms - least);
+        before = word.start_ms;
     }
 }
 
