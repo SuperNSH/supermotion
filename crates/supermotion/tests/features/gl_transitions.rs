@@ -200,7 +200,7 @@ fn a_gl_transition_leaves_the_page_around_transparent_scenes_alone() {
     for (x, y) in [(20, 20), (300, 20), (20, 160), (300, 160)] {
         assert_eq!((at(&cards[0], x, y), at(&cards[15], x, y)), (PAGE, PAGE), "({x}, {y})");
     }
-    assert_eq!(at(&cards[15], 160, 90), [0, 0, 255], "the incoming card shows inside the heart");
+    assert_eq!(at(&cards[15], 160, 90), [0, 51, 204], "the incoming card shows inside the heart");
 }
 
 #[test]
@@ -222,7 +222,7 @@ fn a_gl_transition_that_cannot_run_says_why() {
         ("not-boolean", "param \"downward\" must be true or false, not 1"),
         ("zero-cells", "param \"size\" must be a list of 2 whole numbers above 0, not 0,6"),
     ] {
-        let error = frames(id, 15, 15, 1).expect_err(id).to_string();
+        let error = frames(id, 15, 15, 1).err().unwrap_or_else(|| panic!("{id} rendered")).to_string();
         assert!(error.contains(needle), "{id}: {error}");
     }
 }

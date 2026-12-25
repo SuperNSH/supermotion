@@ -113,7 +113,7 @@ const CASES: Record<string, () => JSX.Element> = {
   "zero-cells": () => <Page>{change(glTransition("SplitFlap", { size: [0, 6] }))}</Page>,
   params: () => <Page>{change(glTransition("TvTurnOff", { color: "#ffff00", glow: 0 }))}</Page>,
   cards: () => (
-    <Page>
+    <Page style={{ opacity: 0.8 }}>
       {transitionSeries([
         { durationInFrames: 25, component: () => <Card color="#ff0000" /> },
         { durationInFrames: 25, transition: { type: glTransition("HeartWipe", { glow: 0 }), durationInFrames: 20 }, component: () => <Card color="#0000ff" /> },
