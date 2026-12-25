@@ -29,6 +29,7 @@ mod shadow;
 mod stl;
 mod surface_maps;
 mod text3d;
+mod water;
 mod world;
 
 pub use cache::{MeshCache, MeshKey, contours_key};

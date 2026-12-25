@@ -3111,3 +3111,36 @@ fn a_gpu_matcap_looks_the_same_anywhere_in_an_orthographic_frame() -> Result<()>
     }
     Ok(())
 }
+
+#[test]
+fn the_gpu_renderer_matches_the_cpu_on_water() -> Result<()> {
+    struct NoFiles;
+    impl supermotion_3d::Assets for NoFiles {
+        fn model(&mut self, src: &str) -> Result<Arc<Vec<supermotion_3d::ModelPart>>> {
+            Err(supermotion_3d::Error::new(format!("no model {src}")))
+        }
+
+        fn texture(&mut self, src: &str) -> Result<Arc<Texture>> {
+            Err(supermotion_3d::Error::new(format!("no texture {src}")))
+        }
+    }
+    let Some((device, queue)) = device() else {
+        return Ok(());
+    };
+    let scene = supermotion_3d::parse_scene(
+        r#"{"camera":{"position":[0,2.5,7],"target":[0,0,0],"up":[0,1,0],"fov":45,"near":0.1,"far":100},
+        "environment":"studio","antialias":4,
+        "lights":[{"type":"directional","color":[1,1,1],"intensity":1.5,"position":[3,5,2],"target":[0,0,0]}],
+        "objects":[{"kind":"water","component":"Water3D","size":[12,12],"segments":96,"height":0.35,"wavelength":4,
+        "foam":0.5,"seed":3,"time":1.2,"material":{"color":[0.02,0.2,0.3,1],"roughness":0.15}}]}"#,
+        &mut NoFiles,
+    )?;
+    let cpu = render(&scene, 240, 160, 1)?;
+    assert_eq!(cpu.rgba, render(&scene, 240, 160, 4)?.rgba);
+    let gpu = gpu_image(&device, &queue, &scene, 240, 160);
+    let similar = ssim(&cpu.rgba, &gpu.rgba, 240, 160);
+    let closeness = psnr(&cpu.rgba, &gpu.rgba);
+    eprintln!("water: SSIM {similar:.5}, {closeness:.1} dB");
+    assert!(similar >= 0.98 && closeness >= 35.0, "SSIM {similar:.5}, {closeness:.1} dB");
+    Ok(())
+}

@@ -25,6 +25,7 @@ use crate::sdf::{
 };
 use crate::surface_maps::SurfaceMap;
 use crate::text3d::{self, FontBook, Text3DOptions, TextAlign};
+use crate::water::Water;
 
 #[derive(Clone, Default)]
 pub struct ModelPart {
@@ -474,6 +475,17 @@ fn shapes(
             let mat = material(fields.get("material"), assets).map_err(fail)?;
             push_mesh_object(mesh, matrix, mat, fields, out).map_err(fail)
         }
+        "water" => {
+            let water = parse_water(fields).map_err(fail)?;
+            let mut material = material(fields.get("material"), assets).map_err(fail)?;
+            let colour = material.color.truncate();
+            if water.foam > 0.0 {
+                material.color = Vec3::ONE.extend(material.color.w);
+            }
+            let key = MeshKey::hashed("water", water.digest(colour));
+            let mesh = assets.mesh(key, &mut || Ok(water.mesh(colour))).map_err(fail)?;
+            push_mesh_object(mesh, matrix, material, fields, out).map_err(fail)
+        }
         "model" => {
             let src = text(fields.get("src"), "model src").map_err(fail)?;
             let posed = ModelRequest::read(fields).and_then(|request| request.parts(src, assets)).map_err(fail)?;
@@ -882,6 +894,34 @@ fn with_primitive_args<T>(
         }
     };
     build(args)
+}
+
+fn parse_water(fields: &Map<String, Value>) -> Result<Water> {
+    let given = |name: &str| fields.get(name).filter(|value| !value.is_null());
+    let size = match given("size") {
+        Some(value) => vec2_pair(Some(value), "size")?,
+        None => Vec2::splat(10.0),
+    };
+    if size.min_element() <= 0.0 {
+        return Err(Error::new(format!("size must be above 0, not {} by {}", size.x, size.y)));
+    }
+    let whole = |name: &str, fallback: u32, min: u32, max: u32| {
+        given(name).map_or(Ok(fallback), |value| u32_range(Some(value), name, min, max))
+    };
+    let real = |name: &str, fallback: f32, read: fn(Option<&Value>, &str) -> Result<f32>| {
+        given(name).map_or(Ok(fallback), |value| read(Some(value), name))
+    };
+    Ok(Water {
+        size: size.to_array(),
+        segments: whole("segments", 128, 8, 400)?,
+        waves: whole("waves", 8, 1, 32)?,
+        height: real("height", 0.2, positive_or_zero)?,
+        wavelength: real("wavelength", 4.0, positive)?,
+        direction: real("direction", 0.0, number)?,
+        foam: real("foam", 0.0, unit)?,
+        seed: whole("seed", 0, 0, u32::MAX)?,
+        time: real("time", 0.0, number)?,
+    })
 }
 
 fn extruded(

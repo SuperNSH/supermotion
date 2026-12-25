@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use base64::Engine as _;
-use supermotion::{FramesJob, Renderer, compositions, render_frames};
+use supermotion::{FrameRange, FramesJob, Renderer, compositions, render_frames};
 use tempfile::TempDir;
 
 const TILE: (usize, usize) = (48, 36);
@@ -91,7 +91,7 @@ fn red_pixels((width, rgba): &Image, left: usize, size: usize) -> usize {
 fn every_3d_prop_animates_the_same_inline_spread_conditional_and_as_a_function() {
     let stage = Stage::new();
     let pages = compositions(&stage.entry("reactive.tsx")).expect("lists the pages");
-    assert_eq!(pages.len(), 23);
+    assert_eq!(pages.len(), 24);
     let mut wrong = Vec::new();
     for page in &pages {
         let frames = match stage.render("reactive.tsx", &page.id, |job| job.every = 10) {
@@ -140,6 +140,7 @@ fn every_scene_description_kind_renders_raw_and_already_normalized() {
         "tube",
         "extrude",
         "surface",
+        "water",
         "line",
         "lineSegments",
         "points",
@@ -186,6 +187,24 @@ fn a_focal_length_camera_frames_like_its_field_of_view_and_f_stop_blurs() {
     let blurred = draw("fstop", 1);
     assert!(blurred != lens, "a wide aperture blurs what is out of focus");
     assert!(blurred == draw("fstop", 4), "the worker count changes nothing");
+}
+
+#[test]
+fn moving_water_is_the_same_at_any_worker_count_and_from_any_start_frame() {
+    let stage = Stage::new();
+    let draw = |workers: usize, range: Option<(u32, u32)>| {
+        stage
+            .render("water.tsx", "sea", |job| {
+                job.concurrency = Some(workers);
+                job.frames = range.map(|(start, end)| FrameRange::new(start, end).expect("a range").into());
+            })
+            .expect("renders")
+    };
+    let all = draw(1, None);
+    assert_eq!(all.len(), 6);
+    assert!(all.windows(2).all(|pair| pair[0] != pair[1]), "the sea moves every frame");
+    assert!(all == draw(4, None), "the worker count changes nothing");
+    assert!(draw(1, Some((4, 4))) == all[4..5], "a frame alone is the frame inside the range");
 }
 
 #[test]

@@ -766,7 +766,7 @@ fn resample_polyline(points: &[Vec3], segments: usize) -> Vec<Vec3> {
     out
 }
 
-fn push_quad(mesh: &mut Mesh, a: u32, b: u32, c: u32, d: u32) {
+pub(crate) fn push_quad(mesh: &mut Mesh, a: u32, b: u32, c: u32, d: u32) {
     mesh.indices.extend_from_slice(&[a, b, c, a, c, d]);
 }
 

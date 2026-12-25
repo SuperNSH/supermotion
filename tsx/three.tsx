@@ -277,6 +277,7 @@ export type ObjectDesc3D = ShadowFlags3D & ModelPose3D & {
     | "extrude"
     | "sdf"
     | "surface"
+    | "water"
     | "line"
     | "lineSegments"
     | "points"
@@ -331,6 +332,13 @@ export type ObjectDesc3D = ShadowFlags3D & ModelPose3D & {
   map?: TextureSource3D;
   text?: string;
   size?: number | Vec2;
+  waves?: number;
+  height?: number;
+  wavelength?: number;
+  direction?: number;
+  foam?: number;
+  seed?: number;
+  time?: number;
   reflectivity?: number;
   fresnel?: number;
   roughness?: number;
@@ -529,6 +537,20 @@ type SurfaceValues = ShadowFlags3D &
   };
 
 export type Surface3DProps = Reactive3D<SurfaceValues> & { fn: (u: number, v: number) => Vec3 };
+
+type WaterValues = {
+  size?: number | Vec2;
+  segments?: number;
+  waves?: number;
+  height?: number;
+  wavelength?: number;
+  direction?: number;
+  foam?: number;
+  seed?: number;
+  time?: number;
+};
+
+export type Water3DProps = Reactive3D<Solid3D & WaterValues>;
 
 export type Line3DProps = Reactive3D<
   Transform3D & { points: Vec3[]; width?: number; color?: ColorInput3D; draw?: Draw3D }
@@ -1119,6 +1141,7 @@ const KIND_COMPONENTS: Record<ObjectDesc3D["kind"], string> = {
   extrude: "Extrude3D",
   sdf: "Sdf3D",
   surface: "Surface3D",
+  water: "Water3D",
   line: "Line3D",
   lineSegments: "LineSegments3D",
   points: "Points3D",
@@ -1267,7 +1290,8 @@ function normalizeSceneDesc(desc: Scene3DDesc, size?: PictureSize): Record<strin
     if (spriteRotation) out.rotation = (finite(label, "rotation", obj.rotation as number) * Math.PI) / 180;
     if (obj.map !== undefined) out.map = textureSourceJson(label, "map", obj.map);
     if (obj.text !== undefined) out.text = obj.text;
-    if (obj.size !== undefined) {
+    if (obj.kind === "water") Object.assign(out, waterFields(label, obj as WaterValues));
+    else if (obj.size !== undefined) {
       out.size =
         obj.kind === "sprite" && typeof obj.size !== "number"
           ? spriteSize(label, obj.size)
@@ -2993,6 +3017,23 @@ export function Surface3D(props: Surface3DProps): null {
     () => materialPart(component, values),
     () => shadowPart(component, values),
   ]);
+}
+
+function waterFields(component: string, values: WaterValues): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  if (values.size !== undefined) out.size = spriteSize(component, values.size);
+  for (const prop of ["segments", "waves", "height", "wavelength", "direction", "foam", "seed", "time"] as const) {
+    const value = values[prop];
+    if (value !== undefined) out[prop] = finite(component, prop, value);
+  }
+  return out;
+}
+
+export function Water3D(props: Water3DProps): null {
+  const component = "Water3D";
+  const values = current<Solid3D & WaterValues>(props);
+  const shape: Part = () => JSON.stringify({ kind: "water", component, ...waterFields(component, values) }).slice(1, -1);
+  return addObject(component, values, () => localMatrix(component, values), [shape, ...solidParts(component, values)]);
 }
 
 function strokeJson(component: string, values: { width?: number; color?: ColorInput3D }): string {
