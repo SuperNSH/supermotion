@@ -1796,11 +1796,15 @@ fn audio_graph(
     match normalize {
         None => chains.push(format!("{mix},{MASTER_LIMITER}[aout]")),
         Some(filter) => {
-            chains.push(format!("{mix}[mix]"));
+            chains.push(format!("{mix}{}[mix]", silence_until(duration_s)));
             chains.push(format!("[mix]{filter},{MASTER_LIMITER}[aout]"));
         }
     }
     chains.join(";")
+}
+
+fn silence_until(end_s: f64) -> String {
+    if end_s.is_finite() { format!(",apad=whole_dur={}", seconds(end_s)) } else { String::new() }
 }
 
 fn envelope_filter(input: &AudioInput) -> String {
@@ -2059,6 +2063,9 @@ impl AudioFilter {
     }
 }
 
+// why: loudnorm counts the last 3 s of a mix twice, except in the linear mode that made-up measured values select.
+const COUNT_ALL_ONCE: &str = ":linear=true:measured_I=-24:measured_TP=-99:measured_LRA=1:measured_thresh=-34";
+
 fn loudness_measure_filter(target: f64, pad_s: f64) -> String {
     let pad = if pad_s > 0.0 { format!("apad=pad_dur={pad_s:.2},") } else { String::new() };
     format!("{pad}loudnorm=I={target:.2}:TP={LOUDNESS_TRUE_PEAK_DBTP:.2}:LRA={LOUDNESS_RANGE_LU:.2}:print_format=json")
@@ -2091,7 +2098,7 @@ fn run_loudness_measure(
     filter: &str,
 ) -> Result<Option<LoudnessMeasure>, MediaError> {
     let binary = ffmpeg_binary();
-    let filter = format!("{MASTER_LIMITER},{filter}");
+    let filter = format!("{MASTER_LIMITER},aresample=192000,{filter}{COUNT_ALL_ONCE}");
     let graph = AudioFilter::new(audio_graph(audio, &stream_shapes(audio), duration_s, 0, Some(&filter)))?;
     let mut args: Vec<OsString> = Vec::new();
     for name in ["-hide_banner", "-nostats", "-v", "info", "-y"] {

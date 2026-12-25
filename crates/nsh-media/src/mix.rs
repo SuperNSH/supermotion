@@ -1485,6 +1485,23 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn loudness_matches_ffmpeg_when_the_sound_ends_before_the_picture() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tone.wav");
+        let tone = |index| ((index / 2) as f64 / 48_000.0 * 440.0 * 2.0 * PI).sin() * 8_000.0;
+        write_wav(&path, 48_000, 2, &(0..96_000).map(|index| tone(index) as i16).collect::<Vec<_>>());
+        let clips = [clip(&path)];
+        let ours = drain(Mixer::open(&clips, 3.0, Some(-24.0)).unwrap());
+        let Some(theirs) = mix_with_ffmpeg(dir.path(), &clips, 3.0, Some(-24.0)) else {
+            eprintln!("skipping: ffmpeg is not available");
+            return;
+        };
+        let level = |samples: &[f32]| 10.0 * samples.iter().map(|v| f64::from(v * v)).sum::<f64>().log10();
+        let gap = level(&ours) - level(&theirs);
+        assert!(gap.abs() < 0.1, "{gap:.3} dB apart");
+    }
+
+    #[test]
     fn a_loudness_target_is_reached_and_peaks_stay_under_the_true_peak_limit() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("noise.wav");
