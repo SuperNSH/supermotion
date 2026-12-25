@@ -131,3 +131,11 @@ fn init_types_says_when_the_tsconfig_does_not_use_the_types() {
     assert!(output.status.success());
     assert_eq!(String::from_utf8_lossy(&output.stderr), "");
 }
+
+#[test]
+fn init_types_ignores_what_it_generates_in_a_folder_init_did_not_scaffold() {
+    let dir = tempfile::tempdir().expect("a directory");
+    init(&["init", "--types"], dir.path());
+
+    assert_eq!(read(&dir.path().join(".supermotion/.gitignore")), "*\n");
+}

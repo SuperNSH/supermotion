@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use nsh_core::element::{Registry, description::SetDescription};
 use serde_json::{Value, json};
 
-use crate::{Error, Extensions, bundle};
+use crate::{Error, Extensions, bundle, preview::ensure_ignore};
 
 pub(crate) const TSCONFIG: &str = "tsconfig.json";
 pub(crate) const GENERATED: &str = ".supermotion";
@@ -20,6 +20,7 @@ pub(crate) fn own_tsconfig() -> &'static str {
 
 pub(crate) fn write_generated(dir: &Path, extensions: &Extensions) -> Result<(), Error> {
     let root = dir.join(GENERATED);
+    ensure_ignore(&root)?;
     let types = root.join("types");
     if types.symlink_metadata().is_ok() {
         std::fs::remove_dir_all(&types).map_err(|error| Error::io(format!("removing {}", types.display()), error))?;
