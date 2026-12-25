@@ -363,6 +363,65 @@ fn official_items_pass_check_in_landscape_portrait_and_square() {
     }
 }
 
+fn filled(length: usize) -> String {
+    let mut text: String = "We map new demand among markets ".chars().cycle().take(length).collect();
+    if text.ends_with(' ') {
+        text.replace_range(length - 1.., "s");
+    }
+    text
+}
+
+#[test]
+fn items_filled_to_their_limits_fit_every_size() {
+    let plan = |price: &str, period: &str| {
+        let features = format!("\"{}\", ", filled(32)).repeat(4);
+        format!(
+            r##"{{ name: "{}", price: "{price}", period: "{period}", features: [{features}], action: "{}" }}"##,
+            filled(20),
+            filled(18)
+        )
+    };
+    let cases = [
+        (
+            "pricing-cards",
+            "PricingCards",
+            format!(
+                "<PricingCards plans={{[{}]}} />",
+                [plan("$9999.99", &filled(12)), plan("$9999.99", "month"), plan("$9999.99", "month")].join(", ")
+            ),
+        ),
+        (
+            "pricing-cards",
+            "PricingCards",
+            format!(
+                "<PricingCards plans={{[{}]}} />",
+                [plan("$1299.99", "month"), plan("$2499.99", "month"), plan("$4999.99", "month")].join(", ")
+            ),
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (name, component, element) in cases {
+        let dir = project_with(name, component, &element);
+        let entry = std::fs::read_to_string(dir.path().join("video.tsx")).expect("the entry");
+        for (width, height) in [(1920, 1080), (1080, 1920), (1080, 1080)] {
+            let sized = entry
+                .replace("width={640} height={360}", &format!("width={{{width}}} height={{{height}}}"))
+                .replace("durationInFrames={60}", "durationInFrames={150}");
+            std::fs::write(dir.path().join("sized.tsx"), sized).expect("the sized entry");
+            let output = Command::new(env!("CARGO_BIN_EXE_supermotion"))
+                .args(["check", "sized.tsx"])
+                .current_dir(dir.path())
+                .output()
+                .expect("the CLI starts");
+            if !output.status.success() {
+                let report = String::from_utf8_lossy(&output.stdout).into_owned();
+                failures.push(format!("{name} {width}x{height}\n{report}"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
 const SOLID: fn(&[u8; 4]) -> Option<usize> =
     |p| (0..3).find(|&at| p[at] > 230 && (0..3).all(|other| other == at || p[other] < 25));
 

@@ -1,5 +1,5 @@
 import { Text, View } from "nsh";
-import { Icon, Easing, interpolate, toBlockTheme, useCurrentFrame, useTheme, useUnit, useVideoConfig, type BlockTheme } from "supermotion";
+import { Icon, Easing, interpolate, toBlockTheme, useCurrentFrame, useMeasureText, useTheme, useUnit, useVideoConfig, type BlockTheme } from "supermotion";
 
 const MAX_LINES = 4;
 
@@ -60,6 +60,17 @@ export function PricingCards(props: PricingCardsProps) {
   const cardWidth = Math.min((video.width - px(120) - gap * (across - 1)) / across, px(stacked ? 860 : 500));
   const narrow = cardWidth < px(400);
   const font = { fontFamily: theme.fontFamily, color: theme.foreground } as const;
+  const inner = cardWidth - px(narrow ? 52 : 84);
+  const priceSize = px(narrow ? 66 : 84);
+  const amounts = plans.map((plan) => ({
+    price: useMeasureText({ text: plan.price, fontFamily: theme.fontFamily, fontSize: priceSize, fontWeight: 800 }),
+    period: plan.period === undefined ? undefined : useMeasureText({ text: `/ ${plan.period}`, fontFamily: theme.fontFamily, fontSize: px(26) }),
+  }));
+  const below = (index: number): boolean => {
+    const { price, period } = amounts[index];
+    return period !== undefined && price().width + px(10) + period().width > inner;
+  };
+  const shrunk = (index: number): number => priceSize * Math.min(1, inner / amounts[index].price().width);
   return (
     <View style={{ position: "absolute", left: 0, top: 0, width: video.width, height: video.height, alignItems: "center", justifyContent: "center", flexDirection: stacked ? "column" : "row", gap, opacity: leave(frame(), props.durationInFrames) }}>
       {plans.map((plan, index) => {
@@ -82,10 +93,10 @@ export function PricingCards(props: PricingCardsProps) {
             }}
           >
             <Text style={{ ...font, fontSize: px(34), fontWeight: 700, color: raised ? theme.accent : theme.foreground }}>{plan.name}</Text>
-            <View style={{ flexDirection: "row", alignItems: "flex-end", gap: px(10) }}>
-              <Text style={{ ...font, fontSize: px(narrow ? 66 : 84), fontWeight: 800 }}>{plan.price}</Text>
+            <View style={{ flexDirection: below(index) ? "column" : "row", alignItems: below(index) ? "flex-start" : "flex-end", gap: px(below(index) ? 0 : 10) }}>
+              <Text style={{ ...font, fontSize: shrunk(index), fontWeight: 800 }}>{plan.price}</Text>
               {plan.period === undefined ? null : (
-                <Text style={{ ...font, fontSize: px(26), opacity: 0.6, paddingBottom: px(16) }}>{`/ ${plan.period}`}</Text>
+                <Text style={{ ...font, fontSize: px(26), opacity: 0.6, paddingBottom: px(below(index) ? 0 : 16) }}>{`/ ${plan.period}`}</Text>
               )}
             </View>
             {plan.features.map((line) => (
@@ -101,13 +112,14 @@ export function PricingCards(props: PricingCardsProps) {
                 marginTop: px(stacked ? 8 : 18),
                 alignItems: "center",
                 paddingVertical: px(stacked ? 14 : 20),
+                paddingHorizontal: px(16),
                 borderRadius: px(50),
                 borderWidth: px(3),
                 borderColor: raised ? theme.accent : "rgba(127, 127, 127, 0.45)",
                 backgroundColor: raised ? theme.accent : "rgba(127, 127, 127, 0)",
               }}
             >
-              <Text style={{ ...font, fontSize: px(30), fontWeight: 700, color: raised ? theme.background : theme.foreground }}>
+              <Text style={{ ...font, fontSize: px(30), fontWeight: 700, textAlign: "center", color: raised ? theme.background : theme.foreground }}>
                 {plan.action}
               </Text>
             </View>
