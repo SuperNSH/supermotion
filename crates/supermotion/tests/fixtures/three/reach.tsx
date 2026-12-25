@@ -15,7 +15,7 @@ function Arm(props: Props) {
     if (props.mode === "reach") return [{ end: "Hand", target: [0, 1, 0] as [number, number, number] }];
     if (props.mode === "floor") return [{ end: "Hand", target: [0, -1, 0] as [number, number, number] }];
     if (props.mode === "move") return [{ end: "Hand", target: [0, 0.25 * frame(), 0] as [number, number, number], pole: [0, 0, 2] as [number, number, number] }];
-    if (props.mode === "chain") return [{ end: "Tip", target: [0, 0.5 * frame(), 0] as [number, number, number], chain: 3 }];
+    if (props.mode === "chain") return [{ end: "Tip", target: [-0.9 * frame(), 0.4 * frame(), 0] as [number, number, number], chain: 3 }];
     if (props.mode === "bad") return [{ end: "Paw", target: [0, 1, 0] as [number, number, number] }];
     return undefined;
   };

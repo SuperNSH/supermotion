@@ -842,7 +842,7 @@ fn reach_and_look_at_pose_a_model_towards_a_point() {
     assert!(draw("move", 1, Some((2, 3))).expect("renders") == moving[2..], "a later start changes the pixels");
     let curled = draw("chain", 1, None).expect("renders");
     assert!(lit("tail", rest.0, rest.1), "the tail rests to the right");
-    assert!(pixel(&curled[2], raised.0, raised.1)[0] > 60, "the tip of a three bone chain lands on the target");
+    assert!(pixel(&curled[2], 12, 54)[0] > 60, "the tip of a three bone chain lands on the target");
     assert!(draw("chain", 4, None).expect("renders") == curled, "the worker count changes the pixels");
     assert!(draw("chain", 1, Some((2, 3))).expect("renders") == curled[2..], "a later start changes the pixels");
     let Err(error) = draw("bad", 1, None) else { panic!("an unknown node fails the render") };
