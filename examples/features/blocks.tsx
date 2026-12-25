@@ -10,6 +10,7 @@ import {
   Connector,
   Countdown,
   Cursor,
+  cursorZoom,
   EndScreen,
   Icon,
   LaptopFrame,
@@ -205,26 +206,31 @@ function SocialAct() {
 }
 
 function DeviceAct() {
+  const frame = useCurrentFrame();
+  const path = [{ frame: 0, x: 420, y: 760 }, { frame: 16, x: 560, y: 560 }];
+  const zoom = () => cursorZoom(path, [18], frame(), { scale: 1.3, ramp: 10, hold: 8 });
   return (
     <AbsoluteFill>
-      <ActLabel number={8} text="BrowserFrame · PhoneFrame · Cursor · Connector" length={ACT} />
-      <BrowserFrame url="app.example.com/checkout" style={{ position: "absolute", left: 120, top: 230, width: 1040, height: 640 }} {...EXIT}>
-        <View style={{ padding: 56, gap: 24, backgroundColor: SURFACE, height: "100%" }}>
-          <Text style={{ color: "#f8fafc", fontSize: 44, fontWeight: 700 }}>Checkout</Text>
-          <Text style={{ color: "#94a3b8", fontSize: 26 }}>Two items · total 42.00</Text>
-          <View style={{ marginTop: 20, width: 300, height: 76, borderRadius: 38, backgroundColor: "#38bdf8", alignItems: "center", justifyContent: "center" }}>
-            <Text style={{ color: "#0b1220", fontSize: 28, fontWeight: 700 }}>Pay now</Text>
+      <ActLabel number={8} text="BrowserFrame · PhoneFrame · Cursor · cursorZoom" length={ACT} />
+      <AbsoluteFill style={{ transformOrigin: "0px 0px", transform: `translate(${zoom().x}px, ${zoom().y}px) scale(${zoom().scale})` }}>
+        <BrowserFrame url="app.example.com/checkout" style={{ position: "absolute", left: 120, top: 230, width: 1040, height: 640 }} {...EXIT}>
+          <View style={{ padding: 56, gap: 24, backgroundColor: SURFACE, height: "100%" }}>
+            <Text style={{ color: "#f8fafc", fontSize: 44, fontWeight: 700 }}>Checkout</Text>
+            <Text style={{ color: "#94a3b8", fontSize: 26 }}>Two items · total 42.00</Text>
+            <View style={{ marginTop: 20, width: 300, height: 76, borderRadius: 38, backgroundColor: "#38bdf8", alignItems: "center", justifyContent: "center" }}>
+              <Text style={{ color: "#0b1220", fontSize: 28, fontWeight: 700 }}>Pay now</Text>
+            </View>
           </View>
-        </View>
-      </BrowserFrame>
-      <PhoneFrame style={{ position: "absolute", right: 170, top: 200, width: 400, height: 780 }} {...EXIT}>
-        <View style={{ padding: 40, gap: 18, backgroundColor: SURFACE, height: "100%" }}>
-          <Text style={{ color: "#f8fafc", fontSize: 36, fontWeight: 700 }}>Receipt</Text>
-          <Text style={{ color: "#94a3b8", fontSize: 24 }}>Order 1042</Text>
-        </View>
-      </PhoneFrame>
-      <Connector from={{ x: 1180, y: 540 }} to={{ x: 1290, y: 560 }} bend={-0.3} {...EXIT} />
-      <Cursor path={[{ frame: 0, x: 420, y: 760 }, { frame: 16, x: 560, y: 560 }]} clicks={[18]} {...EXIT} />
+        </BrowserFrame>
+        <PhoneFrame style={{ position: "absolute", right: 170, top: 200, width: 400, height: 780 }} {...EXIT}>
+          <View style={{ padding: 40, gap: 18, backgroundColor: SURFACE, height: "100%" }}>
+            <Text style={{ color: "#f8fafc", fontSize: 36, fontWeight: 700 }}>Receipt</Text>
+            <Text style={{ color: "#94a3b8", fontSize: 24 }}>Order 1042</Text>
+          </View>
+        </PhoneFrame>
+        <Connector from={{ x: 1180, y: 540 }} to={{ x: 1290, y: 560 }} bend={-0.3} {...EXIT} />
+        <Cursor path={path} clicks={[18]} {...EXIT} />
+      </AbsoluteFill>
     </AbsoluteFill>
   );
 }

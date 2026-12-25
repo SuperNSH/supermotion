@@ -498,3 +498,25 @@ fn a_seamless_loop_refuses_a_blend_as_long_as_the_loop() {
     let error = still("seamless-bad", 0).expect_err("refused");
     assert!(error.to_string().contains("SeamlessLoop: blendFrames must be"), "{error}");
 }
+
+#[test]
+fn cursor_zoom_grows_around_the_click_and_never_jumps() {
+    let shot = |frame| {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let out = dir.path().join("zoom.png");
+        let mut job = StillJob::new(fixture("cursor-zoom.tsx"), &out);
+        job.frame = frame;
+        render_still(&job).expect("renders");
+        decode(&out)
+    };
+    let green = |pixel: [u8; 3]| pixel[1] > 200 && pixel[0] < 60 && pixel[2] < 60;
+    let before = shot(0);
+    assert_eq!(before.span_in(0..180, green), Some((90, 109)));
+    let on_click = shot(30);
+    assert_eq!(on_click.span_in(0..180, green), Some((80, 119)), "twice as wide around x = 100");
+
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let job = StillJob::new(fixture("cursor-zoom-bad.tsx"), dir.path().join("bad.png"));
+    let error = render_still(&job).expect_err("a scale below 1").to_string();
+    assert!(error.contains("cursorZoom: scale must be a finite number of at least 1"), "{error}");
+}
