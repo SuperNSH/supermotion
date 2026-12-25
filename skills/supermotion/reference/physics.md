@@ -66,7 +66,7 @@ A joint is `{ type, a, b, anchorA?, anchorB? }`. `a` and `b` are body names (`"b
 
 `multibody: true` on a `hinge`, `slider`, `ball` or `fixed` joint makes `b` a link that hangs from `a`. Such a chain cannot stretch or come apart, however heavy or fast it is, and otherwise swings as it would without `multibody`. Use it for a ragdoll or an arm, with `limits` on hinges to stop elbows bending backwards.
 
-The chain must be a tree: a body hangs from one parent at most, and a joint that closes a loop stays without `multibody`. `b` is dynamic with no `velocity` or `spin`; give those to the first body and the whole chain is thrown. Neither end takes a `release`, and `a` cannot be kinematic (tie a moving body to the chain with an ordinary joint).
+The chain must be a tree: a body hangs from one parent at most, and a joint that closes a loop stays without `multibody`. `b` is dynamic with no `velocity` or `spin`; give those to the first body and the whole chain is thrown. Neither end takes a `release`, and `a` cannot be kinematic (tie a moving body to the chain with an ordinary joint). Any joint without `multibody`, `rope` and `spring` included, may tie another body to a link.
 
 A body that hangs in a chain can take a `goal` (a `PhysicsGoal`): `{ path: [{ frame, position }], anchor? }`. The joints above it turn so the point `anchor` (from the body's centre, in its own frame) follows the path, and what the arm hits is pushed. A single key is a fixed target. The arm jumps to wherever the path is, so start the path where the anchor is. A target out of reach leaves the arm stretched towards it, and joint limits still hold. A goal overrides the motors of the joints it turns.
 

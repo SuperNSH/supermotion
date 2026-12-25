@@ -143,6 +143,45 @@ fn a_light_limb_swings_the_same_with_and_without_multibody() {
     }
 }
 
+fn hung(multibody: bool, joints: Value) -> Value {
+    let mut ties = vec![json!({ "type": "fixed", "a": "base", "b": "arm", "anchorA": [0.15, 0, 0],
+                                "anchorB": [-0.85, 0, 0], "multibody": multibody })];
+    ties.extend(joints.as_array().expect("joints").iter().cloned());
+    let load = |x: f64| json!({ "shape": "box", "size": [0.3, 0.3, 0.3], "positions": [x, 1.4, 0] });
+    json!({ "ground": true, "bodies": {
+        "base": { "shape": "box", "size": [0.3, 0.3, 0.3], "type": "fixed", "positions": [-1, 2, 0] },
+        "arm": { "shape": "box", "size": [1.6, 0.12, 0.5], "positions": [0, 2, 0] },
+        "one": load(0.6),
+        "two": load(-0.2),
+    }, "joints": ties })
+}
+
+#[test]
+fn a_rope_and_a_spring_hold_what_hangs_from_a_multibody_chain() {
+    let tie = |kind: &str, body: &str, x: f64| {
+        json!({ "type": kind, "a": "arm", "b": body,
+        "anchorA": [x, -0.06, 0], "anchorB": [0, 0.15, 0] })
+    };
+    let turned = |mut joint: Value| {
+        for (one, two) in [("a", "b"), ("anchorA", "anchorB")] {
+            let (from, to) = (joint[one].clone(), joint[two].clone());
+            (joint[one], joint[two]) = (to, from);
+        }
+        joint
+    };
+    for joints in [
+        json!([tie("rope", "one", 0.6), tie("spring", "two", -0.2)]),
+        json!([turned(tie("rope", "one", 0.6)), turned(tie("spring", "two", -0.2))]),
+        json!([tie("rope", "one", 0.1), tie("spring", "two", 0.6)]),
+    ] {
+        let [chained, plain] = [true, false].map(|multibody| physics(hung(multibody, joints.clone()), 60));
+        for (name, frame) in [("one", 10), ("one", 30), ("one", 59), ("two", 10), ("two", 30), ("two", 59)] {
+            let [a, b] = [&chained, &plain].map(|bake| Vector::from_array(position(bake, name, 0, frame)));
+            assert!((a - b).length() < 0.05, "{name} at {frame}: {a} against {b}, {joints}");
+        }
+    }
+}
+
 #[test]
 fn a_multibody_hinge_keeps_its_limits_and_runs_its_motor() {
     let turn = |joint: Value| {
