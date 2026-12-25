@@ -327,3 +327,28 @@ fn a_slideshow_puts_its_sample_captions_only_on_its_sample_pictures() {
     let captioned = own.replace("]}", r#"],"captions":["Mine"]}"#);
     assert_eq!(shown(&captioned), "Mine");
 }
+
+#[test]
+fn the_templates_are_readable_and_do_not_flash() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    for (template, shape) in [
+        (Template::Event, Aspect::Landscape),
+        (Template::Listicle, Aspect::Landscape),
+        (Template::Listing, Aspect::Landscape),
+        (Template::Quiz, Aspect::Landscape),
+        (Template::Social, Aspect::Landscape),
+        (Template::Stats, Aspect::Square),
+        (Template::Lyrics, Aspect::Square),
+    ] {
+        let name = template.info().name;
+        let project = dir.path().join(name);
+        scaffold_with(&project, false, template, shape).unwrap_or_else(|error| panic!("{name}: {error}"));
+        let report = review::check(&Source::new(project.join("video.tsx"))).expect("the template checks");
+        let wrong: Vec<_> = report
+            .findings
+            .iter()
+            .filter(|finding| ["MOTION_W006", "MOTION_W009", "MOTION_W018"].contains(&finding.code))
+            .collect();
+        assert!(wrong.is_empty(), "{name}: {wrong:?}");
+    }
+}
