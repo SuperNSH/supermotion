@@ -66,8 +66,21 @@ fn every_template_paints_its_middle_frame_in_every_shape() {
     }
 }
 
-const STYLED: [&str; 10] =
-    ["quote", "news", "code", "pitch", "lyrics", "event", "social", "listicle", "explainer", "stats"];
+const STYLED: [&str; 13] = [
+    "quote",
+    "news",
+    "code",
+    "pitch",
+    "lyrics",
+    "event",
+    "social",
+    "listicle",
+    "explainer",
+    "stats",
+    "promo",
+    "listing",
+    "slideshow",
+];
 
 #[test]
 fn the_styled_templates_draw_from_style_presets_and_bundled_fonts() {
@@ -200,4 +213,117 @@ fn the_template_reference_lists_every_shipped_template() {
         let name = template.info().name;
         assert!(page.contains(&format!("`{name}`")), "review.md does not list template `{name}`");
     }
+}
+
+#[test]
+fn the_ad_templates_render_one_video_per_data_row() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    for (name, rows) in [
+        (
+            "promo",
+            r#"{"id":"bag","headline":"Bag week","price":"$40"}
+{"id":"lamp","headline":"Lamp week","price":"$25"}"#,
+        ),
+        (
+            "listing",
+            r#"{"id":"alder","title":"Flat on Alder Lane","price":"$410,000","beds":1}
+{"id":"birch","title":"House on Birch Road","price":"$920,000","beds":4}"#,
+        ),
+        (
+            "slideshow",
+            r#"{"id":"coast","title":"A week on the coast"}
+{"id":"hills","title":"A week in the hills"}"#,
+        ),
+    ] {
+        let project = dir.path().join(name);
+        let run = |args: &[&str]| {
+            let output = Command::new(env!("CARGO_BIN_EXE_supermotion"))
+                .current_dir(&project)
+                .args(args)
+                .output()
+                .expect("the CLI starts");
+            assert!(output.status.success(), "{name}: {}", String::from_utf8_lossy(&output.stderr));
+        };
+        std::fs::create_dir_all(&project).expect("a project dir");
+        run(&["init", ".", "--template", name]);
+        std::fs::write(project.join("rows.jsonl"), rows).expect("the rows");
+        run(&["batch", "video.tsx", "--data", "rows.jsonl", "--out", "{id}.mp4", "--scale", "0.1"]);
+        let videos: Vec<Vec<u8>> = rows
+            .lines()
+            .map(|row| {
+                let id = row.split('"').nth(3).expect("an id");
+                std::fs::read(project.join(format!("{id}.mp4"))).expect("a video")
+            })
+            .collect();
+        assert_eq!(videos.len(), 2);
+        assert!(videos[0] != videos[1], "{name}: the rows changed nothing");
+    }
+}
+
+fn texts_of(template: &str, shape: &str, props: &str) -> Vec<serde_json::Value> {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let run = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_supermotion"))
+            .current_dir(dir.path())
+            .args(args)
+            .output()
+            .expect("the CLI starts");
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        output.stdout
+    };
+    run(&["init", ".", "--template", template, "--format", shape]);
+    let report = run(&["inspect", "video.tsx", "--frame", "180", "--props", props, "--json"]);
+    let report: serde_json::Value = serde_json::from_slice(&report).expect("JSON");
+    report["texts"].as_array().expect("the texts").clone()
+}
+
+fn words(texts: &[serde_json::Value]) -> Vec<&str> {
+    texts.iter().map(|text| text["text"].as_str().expect("a string")).collect()
+}
+
+fn lines_of(texts: &[serde_json::Value], wanted: &str) -> u32 {
+    let text = texts.iter().find(|text| text["text"] == wanted).unwrap_or_else(|| panic!("no {wanted}"));
+    let number = |value: &serde_json::Value| value.as_f64().expect("a number");
+    (number(&text["rect"]["height"]) / (number(&text["fontSize"]) * 1.25)).round().max(1.0) as u32
+}
+
+#[test]
+fn a_listing_never_breaks_a_price_or_an_area() {
+    let texts = texts_of("listing", "16:9", r#"{"price":"$12,500,000","area":"12,500 m²"}"#);
+    assert_eq!(lines_of(&texts, "$12,500,000"), 1);
+    assert_eq!(lines_of(&texts, "12,500 m²"), 1);
+}
+
+#[test]
+fn a_listing_with_its_longest_values_stays_in_the_frame() {
+    let props = r#"{"status":"WWWWWWWW MMMMMMMM WWWWWW","title":"MMMMMMMM WWWWWWWW MMMMMMMM WWWWWWWW MMMMMMMMMMMM","address":"WWWWWWWW MMMMMMMM WWWWWWWW MMMMMMMM WWWWWWWWWWWW","price":"$999,999,999,999","beds":99,"baths":99,"area":"100,000 m²"}"#;
+    for (shape, height) in [("16:9", 1080.0), ("9:16", 1920.0), ("1:1", 1080.0)] {
+        for text in texts_of("listing", shape, props) {
+            let (top, bottom) = (text["bounds"]["top"].as_f64(), text["bounds"]["bottom"].as_f64());
+            assert!(top >= Some(0.0) && bottom <= Some(height), "{shape}: {text}");
+        }
+    }
+}
+
+#[test]
+fn a_listing_counts_one_bed_and_one_bath() {
+    let one = texts_of("listing", "16:9", r#"{"beds":1,"baths":1}"#);
+    assert!(words(&one).contains(&"bed") && words(&one).contains(&"bath"), "{:?}", words(&one));
+    let none = texts_of("listing", "16:9", r#"{"beds":0,"baths":2}"#);
+    assert!(words(&none).contains(&"beds") && words(&none).contains(&"baths"), "{:?}", words(&none));
+}
+
+#[test]
+fn a_slideshow_puts_its_sample_captions_only_on_its_sample_pictures() {
+    let sample = "Out on the water";
+    let own =
+        r#"{"photos":["data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='8' height='6'/>"]}"#;
+    let shown = |props: &str| {
+        let texts = texts_of("slideshow", "16:9", props);
+        words(&texts).join(" | ")
+    };
+    assert!(shown("{}").contains(sample), "{}", shown("{}"));
+    assert_eq!(shown(own), "");
+    let captioned = own.replace("]}", r#"],"captions":["Mine"]}"#);
+    assert_eq!(shown(&captioned), "Mine");
 }

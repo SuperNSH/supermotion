@@ -1,0 +1,33 @@
+{
+  "$schema": "https://ui.shadcn.com/schema/registry-item.json",
+  "name": "price-tag",
+  "type": "registry:component",
+  "title": "Price tag",
+  "description": "An old price struck through, then the new price pops.",
+  "files": [
+    {
+      "path": "price-tag.tsx",
+      "type": "registry:component"
+    }
+  ],
+  "registryDependencies": [],
+  "meta": {
+    "version": "1.0.0",
+    "license": "MIT",
+    "maintainer": "supermotion",
+    "released": "2026-12-24",
+    "engine": "0.1.0",
+    "plain": [
+      "show a sale price",
+      "cross out the old price",
+      "was and now price",
+      "how much it costs"
+    ],
+    "technical": [
+      "price tag",
+      "strikethrough pricing",
+      "anchor price"
+    ],
+    "example": "<PriceTag label=\"Today only\" was=\"$120\" price=\"$79\" />"
+  }
+}

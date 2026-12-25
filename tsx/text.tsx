@@ -1,4 +1,4 @@
-import { Canvas, computed, host, Text, View, type CanvasRenderingContext2D, type JSX, type TextStyle, type ViewStyle } from "nsh";
+import { Canvas, computed, host, Path2D, Text, View, type CanvasRenderingContext2D, type JSX, type TextStyle, type ViewStyle } from "nsh";
 
 import { graphemes } from "./graphemes";
 import { ConfigContext, FrameContext } from "./host";
@@ -134,6 +134,14 @@ export type HighlightTextProps = TextFont & {
   delay?: number;
   stagger?: number;
   duration?: number;
+};
+
+export type TextBoxProps = TextFont & {
+  text: string;
+  maxWidth?: number;
+  radius?: number;
+  padding?: number;
+  background?: string;
 };
 
 export type UnderlineTextProps = TextFont & {
@@ -820,6 +828,116 @@ export function HighlightText(props: HighlightTextProps): JSX.Element {
           <Text style={placedStyle(unit, painted())}>{unit.text}</Text>
         ))}
       </View>
+    </View>
+  );
+}
+
+type BoxRow = { left: number; right: number };
+
+function levelled(edges: number[], step: number, outer: (a: number, b: number) => number): number[] {
+  const level = [...edges];
+  for (let changed = true; changed; ) {
+    changed = false;
+    for (let row = 1; row < level.length; row++) {
+      const above = level[row - 1];
+      const below = level[row];
+      if (above === below || Math.abs(above - below) >= step) continue;
+      level[row - 1] = level[row] = outer(above, below);
+      changed = true;
+    }
+  }
+  return level;
+}
+
+function boxOutline(rows: BoxRow[], top: number, lineHeight: number, padding: number, radius: number): string {
+  const corner = Math.min(radius, lineHeight / 2, ...rows.map((row) => (row.right - row.left) / 2));
+  const lefts = levelled(rows.map((row) => row.left), 2 * corner, Math.min);
+  const rights = levelled(rows.map((row) => row.right), 2 * corner, Math.max);
+  const last = rows.length - 1;
+  const bottom = top + rows.length * lineHeight + 2 * padding;
+  const turn = (x: number, y: number, clockwise: boolean): string =>
+    `A ${corner} ${corner} 0 0 ${clockwise ? 1 : 0} ${x} ${y}`;
+  const boundary = (row: number): number => top + padding + row * lineHeight;
+  const path = [`M ${lefts[0] + corner} ${top}`, `H ${rights[0] - corner}`, turn(rights[0], top + corner, true)];
+  for (let row = 1; row <= last; row++) {
+    const step = Math.sign(rights[row] - rights[row - 1]);
+    if (step === 0) continue;
+    const y = boundary(row);
+    path.push(`V ${y - corner}`, turn(rights[row - 1] + step * corner, y, step < 0));
+    path.push(`H ${rights[row] - step * corner}`, turn(rights[row], y + corner, step > 0));
+  }
+  path.push(`V ${bottom - corner}`, turn(rights[last] - corner, bottom, true));
+  path.push(`H ${lefts[last] + corner}`, turn(lefts[last], bottom - corner, true));
+  for (let row = last; row > 0; row--) {
+    const step = Math.sign(lefts[row - 1] - lefts[row]);
+    if (step === 0) continue;
+    const y = boundary(row);
+    path.push(`V ${y + corner}`, turn(lefts[row] + step * corner, y, step > 0));
+    path.push(`H ${lefts[row - 1] - step * corner}`, turn(lefts[row - 1], y - corner, step < 0));
+  }
+  path.push(`V ${top + corner}`, turn(lefts[0] + corner, top, true), "Z");
+  return path.join(" ");
+}
+
+export function TextBox(props: TextBoxProps): JSX.Element {
+  const component = "TextBox";
+  const text = content(component, props.text, "text");
+  const font = resolveFont(component, props);
+  const radius = atLeast(component, "radius", props.radius ?? font.fontSize * 0.3, 0);
+  const padding = atLeast(component, "padding", props.padding ?? font.fontSize * 0.25, 0);
+  const background = props.background ?? "rgba(0, 0, 0, 0.8)";
+  const measured = useMeasureText({ ...props, text });
+  const painted = colored(font, { color: props.color ?? "#ffffff" });
+  const shape = computed(() => {
+    const { lines, height } = measured();
+    const lineHeight = height / Math.max(1, lines.length);
+    const widest = lines.reduce((width, line) => Math.max(width, line.width), 0);
+    const lean = font.align === "center" ? 0.5 : font.align === "right" ? 1 : 0;
+    const placed = lines.map((line, index) => ({
+      text: line.text,
+      width: line.width,
+      left: (widest - line.width) * lean,
+      top: padding + index * lineHeight,
+    }));
+    const outlines: string[] = [];
+    let run: BoxRow[] = [];
+    let start = 0;
+    [...placed, null].forEach((line, index) => {
+      if (line !== null && line.text.trim() !== "") {
+        if (run.length === 0) start = index;
+        run.push({ left: line.left, right: line.left + line.width + 2 * padding });
+      } else if (run.length > 0) {
+        outlines.push(boxOutline(run, start * lineHeight, lineHeight, padding, radius));
+        run = [];
+      }
+    });
+    return { lines: placed, outlines, lineHeight, width: widest + 2 * padding, height: height + 2 * padding };
+  });
+  return (
+    <View style={extentStyle(shape().width, shape().height)}>
+      <Canvas
+        style={{ position: "absolute", left: 0, top: 0, width: shape().width, height: shape().height }}
+        draw={(context) => {
+          context.fillStyle = background;
+          for (const outline of shape().outlines) context.fill(new Path2D(outline));
+        }}
+      />
+      {shape().lines.map((line) => (
+        <Text
+          style={{
+            ...textStyle(painted()),
+            position: "absolute",
+            left: line.left + padding,
+            top: line.top,
+            width: line.width + font.fontSize,
+            height: shape().lineHeight,
+            numberOfLines: 1,
+            textAlign: "left",
+          }}
+        >
+          {line.text}
+        </Text>
+      ))}
     </View>
   );
 }

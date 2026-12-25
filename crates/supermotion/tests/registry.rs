@@ -292,6 +292,34 @@ fn social_items_name_themselves_when_a_limit_is_broken() {
     }
 }
 
+const AD_ITEMS: &[Look] = &[
+    ("price-tag", "PriceTag", r##"was="$120" price="$79" theme={{ accent: "#ff00ff" }} durationInFrames={60}"##, &[]),
+    (
+        "sale-burst",
+        "SaleBurst",
+        r##"text="50%" theme={{ accent: "#ff00ff" }} durationInFrames={60}"##,
+        &["starburst", "ribbon", "corner"],
+    ),
+    (
+        "photo-card",
+        "PhotoCard",
+        r##"src="data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='80' height='60'><rect width='80' height='60' fill='teal'/></svg>" caption="Harbour" theme={{ accent: "#ff00ff" }} durationInFrames={60}"##,
+        &["polaroid", "frame"],
+    ),
+    (
+        "photo-grid",
+        "PhotoGrid",
+        r##"photos={["data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='80' height='60'><rect width='80' height='60' fill='teal'/></svg>", "data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='80' height='60'><rect width='80' height='60' fill='navy'/></svg>", "data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='80' height='60'><rect width='80' height='60' fill='olive'/></svg>"]} caption="Summer" theme={{ accent: "#ff00ff" }} durationInFrames={60}"##,
+        &[],
+    ),
+    (
+        "spec-row",
+        "SpecRow",
+        r##"specs={[{ icon: "bed", value: 3, label: "Beds" }, { icon: "bath", value: 2, label: "Baths" }]} theme={{ accent: "#ff00ff" }} durationInFrames={60}"##,
+        &[],
+    ),
+];
+
 fn magenta_pixels(path: &Path) -> usize {
     let file = std::io::BufReader::new(std::fs::File::open(path).expect("the still"));
     let mut reader = png::Decoder::new(file).read_info().expect("a PNG header");
@@ -315,7 +343,7 @@ fn element(component: &str, variant: &str, props: &str) -> String {
 #[test]
 fn items_show_their_accent_while_on_screen_and_every_variant_differs() {
     for (name, component, props, variants) in
-        WORD_AND_TITLE_ITEMS.iter().chain(CALLOUT_ITEMS).chain(PRODUCT_ITEMS).chain(SOCIAL_ITEMS)
+        WORD_AND_TITLE_ITEMS.iter().chain(CALLOUT_ITEMS).chain(PRODUCT_ITEMS).chain(SOCIAL_ITEMS).chain(AD_ITEMS)
     {
         let dir = tempfile::Builder::new().prefix("supermotion-look-").tempdir().expect("a temp dir");
         let project = dir.path();
@@ -967,4 +995,165 @@ fn add_says_what_a_partial_name_could_be() {
         let message = String::from_utf8_lossy(&output.stderr);
         assert!(!output.status.success() && message.contains(hint), "{typed}: {message}");
     }
+}
+
+fn refusal(name: &str, component: &str, element: &str) -> String {
+    let dir = project_with(name, component, element);
+    let output = Command::new(env!("CARGO_BIN_EXE_supermotion"))
+        .args(["still", "video.tsx", "-o", "bad.png", "--renderer", "cpu"])
+        .current_dir(dir.path())
+        .output()
+        .expect("the CLI starts");
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+#[test]
+fn price_tag_shows_the_old_price_before_striking_it() {
+    let dir = project_with(
+        "price-tag",
+        "PriceTag",
+        r##"<PriceTag was="$120" price="$79" theme={{ accent: "#ff00ff", foreground: "#ffffff" }} />"##,
+    );
+    let early = still(dir.path(), "11");
+    assert_eq!(magenta_pixels(&early), 0, "struck before it could be read");
+    bounds(&early, INK);
+    let struck = magenta_pixels(&still(dir.path(), "24"));
+    let priced = magenta_pixels(&still(dir.path(), "45"));
+    assert!(struck > 100 && priced > struck * 3, "{struck} {priced}");
+}
+
+#[test]
+fn a_long_price_stays_inside_its_margins_in_portrait() {
+    let dir =
+        project_with("price-tag", "PriceTag", r##"<PriceTag price="CHF 1,249,000" theme={{ accent: "#ff00ff" }} />"##);
+    assert_inside(bounds(&portrait(dir.path(), "45"), MARK), (60, 0, 1019, 1919));
+}
+
+#[test]
+fn sale_burst_variants_take_their_places() {
+    for (variant, place) in [("starburst", (320, 0, 639, 200)), ("corner", (320, 0, 639, 250))] {
+        let dir = project_with(
+            "sale-burst",
+            "SaleBurst",
+            &format!(r##"<SaleBurst text="Sale" variant="{variant}" theme={{{{ accent: "#ff00ff" }}}} />"##),
+        );
+        assert_inside(bounds(&still(dir.path(), "40"), MARK), place);
+    }
+}
+
+#[test]
+fn photo_grid_moves_its_photos_between_layouts() {
+    let dir = project_with(
+        "photo-grid",
+        "PhotoGrid",
+        r##"<PhotoGrid photos={["data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='80' height='60'><rect width='80' height='60' fill='magenta'/></svg>", "data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='80' height='60'><rect width='80' height='60' fill='navy'/></svg>", "data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='80' height='60'><rect width='80' height='60' fill='olive'/></svg>"]} everyFrames={30} />"##,
+    );
+    let first = bounds(&still(dir.path(), "25"), MARK);
+    let second = bounds(&still(dir.path(), "55"), MARK);
+    assert!(first != second, "{first:?} {second:?}");
+}
+
+#[test]
+fn specs_arrive_one_after_another() {
+    let dir = project_with(
+        "spec-row",
+        "SpecRow",
+        r##"<SpecRow specs={[{ icon: "bed", value: 3, label: "Beds" }, { icon: "area", value: 120, label: "m2" }]} theme={{ accent: "#ff00ff" }} />"##,
+    );
+    let (_, _, first, _) = magenta_bounds(&still(dir.path(), "8"));
+    let (_, _, both, _) = magenta_bounds(&still(dir.path(), "45"));
+    assert!(first < 320 && both > 320, "{first} {both}");
+}
+
+#[test]
+fn ad_items_name_what_they_refuse() {
+    for (name, component, element, wanted) in [
+        (
+            "price-tag",
+            "PriceTag",
+            r##"<PriceTag price="" />"##,
+            "PriceTag: price must be a string of 1 to 14 characters",
+        ),
+        (
+            "sale-burst",
+            "SaleBurst",
+            r##"<SaleBurst text="Everything must go" />"##,
+            "SaleBurst: text must be a string of 1 to 10 characters",
+        ),
+        (
+            "sale-burst",
+            "SaleBurst",
+            r##"<SaleBurst text="Sale" caption="today" variant="corner" />"##,
+            "SaleBurst: the corner variant has no room for a caption",
+        ),
+        (
+            "photo-card",
+            "PhotoCard",
+            r##"<PhotoCard src="a.png" tilt={40} />"##,
+            "PhotoCard: tilt must be a number from -15 to 15",
+        ),
+        (
+            "photo-grid",
+            "PhotoGrid",
+            r##"<PhotoGrid photos={["a.png"]} />"##,
+            "PhotoGrid: photos must list 2 to 6 images",
+        ),
+        (
+            "spec-row",
+            "SpecRow",
+            r##"<SpecRow specs={[{ icon: "bad", value: 1, label: "x" }]} />"##,
+            "SpecRow: specs[0].icon \"bad\" is not one of",
+        ),
+    ] {
+        let message = refusal(name, component, element);
+        assert!(message.contains(wanted), "{name}: {message}");
+    }
+}
+
+#[test]
+fn spec_row_keeps_every_value_and_label_in_its_own_cell() {
+    let specs = [("12,500", "Sqft"), ("12", "Bedrooms"), ("10", "Bathrooms"), ("4", "Garage"), ("1998", "Built")]
+        .map(|(value, label)| format!("{{ value: \"{value}\", label: \"{label}\" }}"))
+        .join(", ");
+    let dir = project_with(
+        "spec-row",
+        "SpecRow",
+        &format!(r##"<SpecRow specs={{[{specs}]}} theme={{{{ foreground: "#ff00ff", background: "#000000" }}}} />"##),
+    );
+    let entry = std::fs::read_to_string(dir.path().join("video.tsx")).expect("the entry");
+    std::fs::write(dir.path().join("video.tsx"), entry.replace("height={360}", "height={640}"))
+        .expect("a square entry");
+    let file = std::io::BufReader::new(std::fs::File::open(still(dir.path(), "59")).expect("the still"));
+    let mut reader = png::Decoder::new(file).read_info().expect("a PNG header");
+    let mut pixels = vec![0; reader.output_buffer_size().expect("a PNG size")];
+    let width = reader.next_frame(&mut pixels).expect("PNG pixels").width as usize;
+    let mut columns = vec![false; width];
+    for (at, p) in pixels.as_chunks::<4>().0.iter().enumerate() {
+        columns[at % width] |= p[0] > 80 && p[2] > 80 && p[1] < 40;
+    }
+    let mut words = 0;
+    let mut blank = usize::MAX;
+    for inked in columns {
+        words += usize::from(inked && blank > 7);
+        blank = if inked { 0 } else { blank.saturating_add(1) };
+    }
+    assert_eq!(words, 5, "neighbouring cells run into each other");
+}
+
+#[test]
+fn a_long_sale_caption_stays_on_one_line_inside_the_ring() {
+    let dir = project_with("sale-burst", "SaleBurst", r##"<SaleBurst text="50%" caption="on all winter bags" />"##);
+    let output = supermotion(dir.path(), &["inspect", "video.tsx", "--frame", "40", "--json"]);
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).expect("JSON");
+    let caption = report["texts"]
+        .as_array()
+        .expect("the texts")
+        .iter()
+        .find(|text| text["text"].as_str().is_some_and(|text| text.eq_ignore_ascii_case("on all winter bags")))
+        .expect("the caption");
+    let number = |value: &serde_json::Value| value.as_f64().expect("a number");
+    let (size, height) = (number(&caption["fontSize"]), number(&caption["rect"]["height"]));
+    assert!(height < size * 1.6, "the caption wraps: {height} at {size}");
+    let across = number(&caption["bounds"]["right"]) - number(&caption["bounds"]["left"]);
+    assert!(across <= 92.0, "the caption is {across} wide, the ring holds 90");
 }

@@ -1261,21 +1261,40 @@ export function BrowserFrame(props: BrowserFrameProps) {
 
 export type PhoneFrameProps = Omit<BlockBase, "theme"> & {
   theme?: ChromeTheme | Partial<BlockTheme>;
+  variant?: "notch" | "island" | "punch-hole";
   children?: JSX.Element;
 };
 
-export function PhoneFrame(props: PhoneFrameProps) {
+export type TabletFrameProps = Omit<BlockBase, "theme"> & {
+  theme?: ChromeTheme | Partial<BlockTheme>;
+  children?: JSX.Element;
+};
+
+const PHONE_VARIANTS = ["notch", "island", "punch-hole"];
+const DEVICE_BORDER = 2;
+
+type DeviceBody = {
+  component: string;
+  width: number;
+  height: number;
+  bezel: number;
+  radius: number;
+  screenRadius: number;
+  mode: "dark" | "light";
+  durationInFrames?: number;
+  style?: ViewStyle;
+  screen?: JSX.Element;
+  screenFit?: ViewStyle;
+  cutout: ViewStyle;
+};
+
+function DeviceShell(props: DeviceBody) {
   const parent = FrameContext();
   const config = ConfigContext();
-  const { mode } = resolveChrome("PhoneFrame", props.theme);
-  const dark = mode === "dark";
+  const dark = props.mode === "dark";
   const ambient = ambientStyle();
-  const duration = durationOf("PhoneFrame", props.durationInFrames);
-  const height = Math.round(config.height * 0.82);
-  const width = Math.round(height * (9 / 19.5));
-  const bezel = Math.round(width * 0.035);
-  const notchWidth = Math.round(width * 0.3);
-  const notchHeight = Math.round(width * 0.085);
+  const duration = durationOf(props.component, props.durationInFrames);
+  const { width, height, bezel } = props;
   const bezelBg = dark ? "#0b0f19" : "#e2e8f0";
   const borderColor = dark ? "rgba(255, 255, 255, 0.12)" : "rgba(15, 23, 42, 0.16)";
   const screenBg = dark
@@ -1283,7 +1302,6 @@ export function PhoneFrame(props: PhoneFrameProps) {
     : ambient !== null && luminanceOf(ambient.palette.surface) > 0.5
       ? ambient.palette.surface
       : "#ffffff";
-  const notchBg = dark ? "#000000" : "#0f172a";
   const shadow = dark
     ? `0 ${Math.round(height * 0.04)}px ${Math.round(height * 0.09)}px rgba(0, 0, 0, 0.55)`
     : `0 ${Math.round(height * 0.03)}px ${Math.round(height * 0.07)}px rgba(15, 23, 42, 0.18)`;
@@ -1293,9 +1311,9 @@ export function PhoneFrame(props: PhoneFrameProps) {
         width,
         height,
         padding: bezel,
-        borderRadius: Math.round(width * 0.15),
+        borderRadius: props.radius,
         backgroundColor: bezelBg,
-        borderWidth: 2,
+        borderWidth: DEVICE_BORDER,
         borderColor,
         boxShadow: shadow,
         opacity: presence(parent.frame(), duration),
@@ -1306,25 +1324,117 @@ export function PhoneFrame(props: PhoneFrameProps) {
       <View
         style={{
           flexGrow: 1,
-          borderRadius: Math.round(width * 0.12),
+          borderRadius: props.screenRadius,
           overflow: "hidden",
           backgroundColor: screenBg,
+          ...props.screenFit,
         }}
       >
-        {props.children}
+        {props.screen}
       </View>
-      <View
-        style={{
-          position: "absolute",
-          top: bezel + Math.round(width * 0.04),
-          left: Math.round((width - notchWidth) / 2),
-          width: notchWidth,
-          height: notchHeight,
-          borderRadius: Math.round(notchHeight / 2),
-          backgroundColor: notchBg,
-        }}
-      />
+      <View style={{ position: "absolute", ...props.cutout }} />
     </View>
+  );
+}
+
+export function PhoneFrame(props: PhoneFrameProps) {
+  const config = ConfigContext();
+  const { mode } = resolveChrome("PhoneFrame", props.theme);
+  const variant = props.variant ?? "island";
+  if (!PHONE_VARIANTS.includes(variant)) {
+    fail("PhoneFrame", `variant must be "notch", "island" or "punch-hole"; got ${describe(variant)}`);
+  }
+  const height = Math.round(config.height * 0.82);
+  const width = Math.round(height * (9 / 19.5));
+  const bezel = Math.round(width * 0.035);
+  const color = mode === "dark" ? "#000000" : "#0f172a";
+  const centred = (size: number): number => Math.round((width - 2 * DEVICE_BORDER - size) / 2);
+  const cutout = (): ViewStyle => {
+    if (variant === "notch") {
+      const notchWidth = Math.round(width * 0.46);
+      const corner = Math.round(width * 0.045);
+      return {
+        top: bezel,
+        left: centred(notchWidth),
+        width: notchWidth,
+        height: Math.round(width * 0.07),
+        borderBottomLeftRadius: corner,
+        borderBottomRightRadius: corner,
+        backgroundColor: color,
+      };
+    }
+    if (variant === "punch-hole") {
+      const hole = Math.round(width * 0.055);
+      return {
+        top: bezel + Math.round(width * 0.035),
+        left: centred(hole),
+        width: hole,
+        height: hole,
+        borderRadius: hole / 2,
+        backgroundColor: color,
+      };
+    }
+    const islandWidth = Math.round(width * 0.3);
+    const islandHeight = Math.round(width * 0.085);
+    return {
+      top: bezel + Math.round(width * 0.04),
+      left: Math.round((width - islandWidth) / 2),
+      width: islandWidth,
+      height: islandHeight,
+      borderRadius: Math.round(islandHeight / 2),
+      backgroundColor: color,
+    };
+  };
+  return (
+    <DeviceShell
+      component="PhoneFrame"
+      width={width}
+      height={height}
+      bezel={bezel}
+      radius={Math.round(width * 0.15)}
+      screenRadius={Math.round(width * 0.12)}
+      mode={mode}
+      durationInFrames={props.durationInFrames}
+      style={props.style}
+      cutout={cutout()}
+      screen={props.children}
+    />
+  );
+}
+
+export function TabletFrame(props: TabletFrameProps) {
+  const config = ConfigContext();
+  const { mode } = resolveChrome("TabletFrame", props.theme);
+  const wide = config.width > config.height;
+  const long = Math.round(
+    wide ? Math.min(config.width * 0.86, (config.height * 0.82 * 4) / 3) : Math.min(config.height * 0.82, (config.width * 0.86 * 4) / 3),
+  );
+  const short = Math.round((long * 3) / 4);
+  const width = wide ? long : short;
+  const bezel = Math.round(short * 0.04);
+  const camera = Math.round(bezel * 0.36);
+  return (
+    <DeviceShell
+      component="TabletFrame"
+      width={width}
+      height={wide ? short : long}
+      bezel={bezel}
+      radius={Math.round(short * 0.065)}
+      screenRadius={Math.round(short * 0.028)}
+      mode={mode}
+      durationInFrames={props.durationInFrames}
+      style={props.style}
+      cutout={{
+        top: Math.round((bezel - camera) / 2),
+        left: Math.round((width - 2 * DEVICE_BORDER - camera) / 2),
+        width: camera,
+        height: camera,
+        borderRadius: camera / 2,
+        backgroundColor: mode === "dark" ? "#334155" : "#0f172a",
+      }}
+      screen={props.children}
+      screenFit={{ flexBasis: 0, minHeight: 0 }}
+    />
   );
 }
 

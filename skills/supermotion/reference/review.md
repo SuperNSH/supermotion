@@ -1,6 +1,6 @@
 # Review, Output Codecs, Fonts, Studio & Templates
 
-Headless verification (`check`, `still`, `strip`, `timeline`, `inspect`, `diff`, `bench`), the 7-question director audit, GPU rendering & output codecs, bundled OFL fonts & remote media cache, the native studio, and the 20 starter templates.
+Headless verification (`check`, `still`, `strip`, `timeline`, `inspect`, `diff`, `bench`), the 7-question director audit, GPU rendering & output codecs, bundled OFL fonts & remote media cache, the native studio, and the 23 starter templates.
 
 ## 1. Review Commands & Unified Time Grammar
 
@@ -179,7 +179,7 @@ The shortcut list is searchable and rebinds keys; a key that is taken says by wh
 
 ## 6. Templates (`supermotion init`)
 
-`supermotion init [dir] --template NAME --format 16:9|9:16|1:1 --style STYLE` scaffolds one of 20 responsive compositions wrapped in `<ThemeProvider theme={STYLE}>` (`supermotion init --list` prints lengths and descriptions). It also writes `tsconfig.json` and `.supermotion/types/`, so `tsc -p .` or an editor flags wrong props; `supermotion init [dir] --types` rewrites only those types, and keeps a `tsconfig.json` you already have, telling you if it does not extend `./.supermotion/tsconfig.json`:
+`supermotion init [dir] --template NAME --format 16:9|9:16|1:1 --style STYLE` scaffolds one of 23 responsive compositions wrapped in `<ThemeProvider theme={STYLE}>` (`supermotion init --list` prints lengths and descriptions). It also writes `tsconfig.json` and `.supermotion/types/`, so `tsc -p .` or an editor flags wrong props; `supermotion init [dir] --types` rewrites only those types, and keeps a `tsconfig.json` you already have, telling you if it does not extend `./.supermotion/tsconfig.json`:
 
 | Template | Default Style | Schema Props |
 |---|---|---|
@@ -193,16 +193,29 @@ The shortcut list is searchable and rebinds keys; a key that is taken says by wh
 | `event` | `broadside-poster` | `name`, `date`, `place`, `link` |
 | `explainer` | `atelier-bloom` | — |
 | `listicle` | `risograph-cobalt` | `title`, `items` (`1..5`) |
+| `listing` | `editorial-folio` | `status`, `title`, `address`, `price`, `beds`, `baths`, `area`, `photos` (`<= 4`), `agent`, `contact` |
 | `lyrics` | `neobrutal-zine` | `credit` |
 | `news` | `kinetic-broadcast` | `channel`, `clock` |
 | `pitch` | `swiss-precision` | `company`, `tagline`, `raise` |
 | `podcast` | `atelier-bloom` | `show`, `episode`, `host`, `src` |
 | `product` | `signal-magazine` | — |
+| `promo` | `neobrutal-zine` | `store`, `headline`, `discount`, `product`, `was`, `price`, `photo`, `until`, `link` |
 | `quiz` | `tactile-candy` | `question`, `options` (`2..4`), `answer`, `explanation` |
 | `quote` | `editorial-folio` | `quote`, `author`, `role` |
 | `showreel` | `neobrutal-zine` | `signature` |
+| `slideshow` | `atelier-bloom` | `title`, `subtitle`, `photos` (`<= 6`), `captions` (`<= 6`), `ending` |
 | `social` | `tactile-candy` | — |
 | `stats` | `signal-magazine` | `year`, `frames`, `videos`, `templates` |
+
+### Ads and photos, one video per row
+
+`promo`, `listing` and `slideshow` draw sample pictures until a row names its own photos. `slideshow` writes its sample captions only over its sample pictures.
+
+```sh
+supermotion init ads --template promo
+printf '%s\n' '{"id":"bag","headline":"Bag week","price":"$40"}' '{"id":"lamp","headline":"Lamp week","price":"$25"}' > ads/rows.jsonl
+supermotion batch ads/video.tsx --data ads/rows.jsonl --out 'out/{id}.mp4'
+```
 
 ### Changelog from git tags
 
