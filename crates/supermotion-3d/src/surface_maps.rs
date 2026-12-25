@@ -71,9 +71,7 @@ pub(crate) fn texture_digest(texture: &Texture, purpose: &str, amount: f32) -> [
     for value in [amount, repeat_u, repeat_v, offset_u, offset_v, texture.rotation, f32::from(texture.uv_set)] {
         hasher.update(&value.to_bits().to_le_bytes());
     }
-    for texel in &texture.texels {
-        hasher.update(&texel.to_array().map(f32::to_bits).map(u32::to_le_bytes).concat());
-    }
+    hasher.update(&texture.pixel_digest());
     *hasher.finalize().as_bytes()
 }
 

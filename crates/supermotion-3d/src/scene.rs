@@ -1,5 +1,5 @@
 use std::io::Cursor;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use glam::{Mat4, Vec2, Vec3, Vec4};
 use image::{DynamicImage, ImageDecoder, ImageReader};
@@ -607,6 +607,7 @@ pub struct Texture {
     pub uv_set: u8,
     pub(crate) raw_rgba8: Option<Vec<u8>>,
     unconverted_rgba8: Option<Vec<u8>>,
+    pixel_digest: Arc<OnceLock<[u8; 32]>>,
 }
 
 pub(crate) fn srgb_u8_to_linear_lut() -> &'static [f32; 256] {
@@ -651,6 +652,7 @@ impl Texture {
             uv_set: 0,
             raw_rgba8: Some(rgba.to_vec()),
             unconverted_rgba8: None,
+            pixel_digest: Arc::default(),
         })
     }
 
@@ -689,6 +691,7 @@ impl Texture {
             uv_set: 0,
             raw_rgba8: Some(rgba.to_vec()),
             unconverted_rgba8: None,
+            pixel_digest: Arc::default(),
         })
     }
 
@@ -741,6 +744,7 @@ impl Texture {
                 uv_set: self.uv_set,
                 raw_rgba8: None,
                 unconverted_rgba8: None,
+                pixel_digest: Arc::default(),
             }
         };
         out.wrap_u = self.wrap_u;
@@ -777,6 +781,29 @@ impl Texture {
     pub fn with_rotation(mut self, rotation: f32) -> Self {
         self.rotation = rotation;
         self
+    }
+
+    pub(crate) fn pixel_digest(&self) -> [u8; 32] {
+        *self.pixel_digest.get_or_init(|| {
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(&[u8::from(self.linear)]);
+            if let Some(raw) = &self.raw_rgba8 {
+                hasher.update(raw);
+                if let Some(unconverted) = &self.unconverted_rgba8 {
+                    hasher.update(unconverted);
+                }
+            } else {
+                let mut block = [0; 4096];
+                for texels in self.texels.chunks(block.len() / 16) {
+                    let values = texels.iter().flat_map(|texel| texel.to_array());
+                    for (bytes, value) in block.as_chunks_mut::<4>().0.iter_mut().zip(values) {
+                        *bytes = value.to_bits().to_le_bytes();
+                    }
+                    hasher.update(&block[..texels.len() * 16]);
+                }
+            }
+            *hasher.finalize().as_bytes()
+        })
     }
 
     pub(crate) fn check(&self, what: &str) -> Result<()> {

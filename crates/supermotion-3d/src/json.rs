@@ -1360,7 +1360,7 @@ fn material_over(base: Material, value: Option<&Value>, assets: &mut dyn Assets)
         material.emissive_from_color = positive_or_zero(Some(value), "material emissiveFromColor")?;
     }
     let normal_map = texture_field(fields.get("normalMap"), "material normalMap", true, assets)?;
-    let bump_map = texture_field(fields.get("bumpMap"), "material bumpMap", true, assets)?;
+    let bump_map = texture_field(fields.get("bumpMap"), "material bumpMap", false, assets)?;
     if normal_map.is_some() && bump_map.is_some() {
         return Err(Error::new("material: give normalMap or bumpMap, not both"));
     }
@@ -1371,7 +1371,7 @@ fn material_over(base: Material, value: Option<&Value>, assets: &mut dyn Assets)
             None => 1.0,
         };
         let key = texture_digest(&heights, "bump", scale);
-        let baked = assets.derived_texture(key, &mut || normal_from_height(&heights, scale))?;
+        let baked = assets.derived_texture(key, &mut || normal_from_height(&heights.as_linear_data(), scale))?;
         replace_map(&mut material.normal_map, Some(baked));
         material.normal_scale = 1.0;
     }
