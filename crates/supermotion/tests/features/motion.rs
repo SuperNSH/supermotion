@@ -343,3 +343,102 @@ fn the_rust_noise_has_the_same_bits_as_the_tsx_noise() {
     });
     still("parity.tsx", Some(props)).expect("the TSX noise equals the Rust noise");
 }
+
+fn grey(shown: &Picture, x: usize, y: usize) -> u8 {
+    shown.pixels[(y * shown.width + x) * shown.pixels.len() / (shown.width * shown.width)]
+}
+
+fn water(kind: &str, frame: u32) -> Picture {
+    picture("ripple.tsx", frame, json!({ "kind": kind }))
+}
+
+fn every(shown: &Picture) -> Vec<u8> {
+    (0..shown.width * shown.width).map(|at| grey(shown, at % shown.width, at / shown.width)).collect()
+}
+
+#[test]
+fn a_grid_track_shows_in_an_img_and_on_a_3d_map() {
+    let flat = water("img", 3);
+    assert!(grey(&flat, 45, 45) > 250, "the raised water is the high colour");
+    assert_eq!(grey(&flat, 120, 45), 128, "still water is half way between the colours");
+    assert_eq!(grey(&flat, 45, 120), 128);
+    let solid = water("map", 3);
+    let [mark, right, above] = [(45, 115), (115, 115), (45, 45)].map(|(x, y)| grey(&solid, x, y));
+    assert!(mark > 180 && right.abs_diff(above) < 4 && mark - right > 60, "{mark} {right} {above}");
+}
+
+#[test]
+fn a_moving_disc_leaves_a_wake_and_a_standing_one_does_not() {
+    let calm = every(&water("calm", 30));
+    assert!(calm.iter().all(|&value| value == calm[0]), "nothing disturbs the water");
+    assert!(every(&water("standing", 30)) == calm, "a disc that stands still pushes nothing");
+    let wake = water("wake", 30);
+    let disturbed = (30..90).filter(|&x| grey(&wake, x, 80).abs_diff(calm[0]) > 8).count();
+    assert!(disturbed > 10, "only {disturbed} pixels behind the disc moved");
+}
+
+#[test]
+fn an_image_sets_the_first_height_of_the_water() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let image = dir.path().join("start.svg");
+    std::fs::write(
+        &image,
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><rect x="8" width="8" height="16" fill="#ffffff"/></svg>"##,
+    )
+    .expect("writes the image");
+    let shown = picture("ripple.tsx", 0, json!({ "kind": "picture", "image": image }));
+    assert_eq!((grey(&shown, 40, 80), grey(&shown, 120, 80)), (128, 255));
+}
+
+#[test]
+fn drops_repeat_with_their_seed_and_change_with_another() {
+    let drops = |seed: &str| every(&picture("ripple.tsx", 20, json!({ "kind": "drops", "seed": seed })));
+    let first = drops("a");
+    assert!(first.iter().any(|&value| value != first[0]), "no drop fell");
+    assert!(first == drops("a"), "the same seed gives the same water");
+    assert!(first != drops("b"), "another seed gives other water");
+}
+
+#[test]
+fn water_is_the_same_for_any_worker_count_and_start_frame() {
+    if Command::new(ffmpeg_binary()).arg("-version").output().is_err() {
+        return;
+    }
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let hashes = |name: &str, frames: Option<FrameRange>, workers: usize| -> Vec<String> {
+        let entry = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/motion/ripple.tsx");
+        let mut job = RenderJob::new(entry, dir.path().join(format!("{name}.mp4")));
+        let list = dir.path().join(format!("{name}.txt"));
+        job.props = Some(json!({ "kind": "wake" }));
+        job.frames = frames.map(Into::into);
+        job.concurrency = Some(workers);
+        job.frame_hashes = Some(list.clone());
+        job.hardware = nsh_media::Hardware::Software;
+        render(&job, |_| {}).expect("renders");
+        std::fs::read_to_string(list).expect("the hashes").lines().map(str::to_owned).collect()
+    };
+    let one = hashes("one", None, 1);
+    assert_eq!(one.len(), 40);
+    assert_eq!(one, hashes("four", None, 4));
+    assert_eq!(hashes("late", Some(FrameRange::new(30, 39).expect("a range")), 2), one[30..]);
+    assert_ne!(one[10].split_whitespace().last(), one[30].split_whitespace().last(), "the water moves");
+}
+
+#[test]
+fn water_refuses_bad_settings() {
+    for (kind, message) in [
+        ("crowded", "gridSim: width x height must be at most 262144 cells, got 480000"),
+        ("narrow", "gridSim: width must be a whole number from 16 to 1024, got 8"),
+        ("rule", r#"gridSim: rule must be "ripple", got "smoke""#),
+        ("field", "gridSim: feed is not a field"),
+        ("fast", "gridSim: speed must be a number from 0 to 0.7, got 0.9"),
+        ("eager", "gridSim: stepsPerFrame must be a whole number from 1 to 64, got 65"),
+        ("lost", "gridSim: obstacles[0].path is empty"),
+        ("colour", r#"gridSim: colors[1] is not a colour: "wet""#),
+        ("poses", r#"bake "water": track "water" holds poses, not a grid"#),
+        ("nan", r#"bake "water": image frame must be a finite number, got NaN"#),
+    ] {
+        let error = still("ripple.tsx", Some(json!({ "kind": kind }))).expect_err(kind).to_string();
+        assert!(error.contains(message), "{kind}: {error}");
+    }
+}

@@ -19,11 +19,13 @@ use crate::{
 mod declare_tests;
 #[cfg(test)]
 mod draw_tests;
+mod grid;
 #[cfg(test)]
 mod lines;
 mod physics;
 #[cfg(test)]
 mod physics_tests;
+pub(crate) mod picture;
 #[cfg(test)]
 mod report_tests;
 
@@ -44,13 +46,13 @@ pub(crate) struct Job<'a> {
     pub(crate) spec: &'a Value,
     pub(crate) fps: f64,
     pub(crate) frames: u32,
-    #[cfg_attr(not(test), expect(dead_code))]
     pub(crate) files: &'a [PathBuf],
     pub(crate) cancelled: &'a dyn Fn() -> bool,
 }
 
 const KINDS: &[Kind] = &[
     physics::KIND,
+    grid::KIND,
     #[cfg(test)]
     lines::KIND,
 ];
@@ -485,7 +487,7 @@ mod tests {
         let message = |spec: Value| run.get_at(&process(), &spec, 30.0).expect_err("fails").to_string();
         assert_eq!(
             message(json!({ "kind": "fluid" })),
-            "ERR_MOTION_INVALID: bake \"pile\": unknown kind \"fluid\"; this build has physics, lines"
+            "ERR_MOTION_INVALID: bake \"pile\": unknown kind \"fluid\"; this build has physics, gridSim, lines"
         );
         assert_eq!(message(json!({})), "ERR_MOTION_INVALID: bake \"pile\": it has no \"kind\"");
         let mut missing = spec("missing");

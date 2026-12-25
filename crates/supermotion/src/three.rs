@@ -905,7 +905,13 @@ impl Assets for SharedLoader<'_> {
         if let Some(texture) = self.assets.textures.lock().unwrap_or_else(PoisonError::into_inner).get(src) {
             return Ok(texture.clone());
         }
-        let texture = Arc::new(Texture::from_encoded(&read(&self.assets.assets, src)?)?);
+        let texture = Arc::new(match src.strip_prefix(crate::bake::picture::CARRIER) {
+            Some(rest) => {
+                let picture = crate::bake::picture::read(rest).map_err(supermotion_3d::Error::new)?;
+                Texture::from_srgb_rgba8(picture.width, picture.height, &picture.rgba)?
+            }
+            None => Texture::from_encoded(&read(&self.assets.assets, src)?)?,
+        });
         self.assets.textures.lock().unwrap_or_else(PoisonError::into_inner).insert_bounded(
             src.to_owned(),
             texture.clone(),

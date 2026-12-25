@@ -93,7 +93,7 @@ Types: `AbsoluteFillProps`, `AnimatedImageProps`, `AnimatedNode`, `AudioProps`, 
 
 ## Bakes
 
-A bake runs a motion once, from frame 0 over the whole composition, saves every frame of it, and frames then only read it. The one kind that ships is `physics` ([physics.md](physics.md)).
+A bake runs a motion once, from frame 0 over the whole composition, saves every frame of it, and frames then only read it. Two kinds ship: `physics` ([physics.md](physics.md)) and `gridSim` (water ripples, below).
 
 `<Composition bakes>` is an object of specs, or a function of `(props, { width, height, fps, durationInFrames })` that returns one. A spec is plain data with a `kind`: functions and non-finite numbers are errors. A composition takes 16 bakes, and a spec up to 16 MiB of JSON.
 
@@ -104,10 +104,37 @@ A bake runs a motion once, from frame 0 over the whole composition, saves every 
 | `events({ kind }?)` | `{ frame, sub, kind, a, b, strength, position }` in (frame, kind, a, b) order, known from frame 0; at most 20,000. |
 | `instances(track, at, { colors }?)` | For the `instances` prop of a 3D solid: one copy per item of a pose track. |
 | `transform(track, item, at)` | For the `baked` prop of `Mesh`. |
+| `image(track, at)` | A picture of a grid track, as a string for `<Img src>` or a 3D `map`. `<Img>` needs a width and height in its style. |
 
 `at` is a frame on the clock you pass, so inside a `<Sequence>` the motion starts with the sequence. It may be fractional, and it holds the first and last frame outside the range. To play a sound on an event, put `<Audio>` in a `<Sequence from={event.frame}>`.
 
 Bakes are saved in `.supermotion/cache/bakes` under a hash of the spec, fps, length, input files and the supermotion program, so changing colours or text reads the saved bake. `check --json` lists them, `render --timings` reports `bake_ms` and `bake_cached`, and `cache clear` removes them.
+
+### Water ripples (`gridSim`)
+
+`gridSim({ rule: "ripple", width, height, ... })` (`GridSimOptions`; an obstacle key is a `GridPathKey`) runs waves on a grid of cells and writes one grid track, `grid`. Positions and radii are in cells, and `[0, 0]` is the top left.
+
+```tsx
+<Composition bakes={{ pool: gridSim({ rule: "ripple", width: 320, height: 180, colors: ["#0b2a4a", "#9bd8ff"],
+  drops: { rate: 4, strength: 1.5 }, obstacles: [{ radius: 6, path: [{ frame: 0, position: [40, 90] }, { frame: 89, position: [280, 90] }] }] }) }} ... />
+
+const pool = useBake("pool");
+<Img src={pool.image("grid", frame())} style={{ width: 640, height: 360 }} />
+```
+
+| Option | Default | Notes |
+|---|---|---|
+| `width`, `height` | required | Cells, 16 to 1024 each, at most 262,144 in all. |
+| `stepsPerFrame` | 2 | 1 to 64. More steps make waves travel further per frame. |
+| `speed` | 0.5 | Cells per step, 0 to 0.7. |
+| `damping` | 0.01 | Part of the height lost each step, 0 to 1. |
+| `start` | flat | `{ circles: [[x, y, radius]] }` raises humps; `{ image }` sets the height from a picture's brightness, stretched to the grid. |
+| `drops` | none | `{ rate, strength }`: `rate` drops a second at seeded places; `strength` from -10 to 10. |
+| `obstacles` | none | Up to 64 moving discs `{ radius, path: [{ frame, position }] }`, straight between keys. A moving disc leaves a wake; a still one does nothing. |
+| `colors` | grey | `[low, high]`. Still water is half way between them. |
+| `seed` | 0 | Places the drops. |
+
+The waves bounce off the edges. A grid takes one byte per cell per frame, or four with `colors`, up to 512 MiB.
 
 ## Animation Helpers, Noise & Motion Components
 

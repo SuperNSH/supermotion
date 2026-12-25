@@ -16,7 +16,10 @@ export type BakeHandle = {
   events: (filter?: { kind?: string }) => BakeEvent[];
   instances: (track: string, at: number, options?: { colors?: ColorInput3D[] }) => Instances3D | BakedInstances3D;
   transform: (track: string, item: number, at: number) => Baked3D | null;
+  image: (track: string, at: number) => string;
 };
+
+const BLANK = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgAAIAAAUAAXpeqz8AAAAASUVORK5CYII=";
 
 const NOT_READY: BakeHandle = {
   ready: false,
@@ -26,6 +29,7 @@ const NOT_READY: BakeHandle = {
   events: () => [],
   instances: () => ({ matrices: [] }),
   transform: () => null,
+  image: () => BLANK,
 };
 
 function quoted(names: string[]): string {
@@ -58,6 +62,16 @@ export function useBake(name: string): BakeHandle {
       colors: options?.colors,
     }),
     transform: (wanted, item, at) => ({ key: bake.key, track: track(wanted).name, item, at }),
+    image: (wanted, at) => {
+      const found = track(wanted);
+      if (found.type !== "grid") {
+        throw new Error(`bake "${name}": track "${wanted}" holds ${found.type === "pose" ? "poses" : found.type}, not a grid`);
+      }
+      if (!Number.isFinite(at)) {
+        throw new Error(`bake "${name}": image frame must be a finite number, got ${at}`);
+      }
+      return `asset:/.supermotion-bake/${bake.key}/${at}/${found.name}`;
+    },
   };
 }
 
