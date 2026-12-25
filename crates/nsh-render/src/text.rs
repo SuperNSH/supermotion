@@ -935,6 +935,7 @@ pub struct ShapedText {
     pub height: f32,
     pub ascent: f32,
     pub descent: f32,
+    pub min_width: f32,
     pub lines: Vec<ShapedLine>,
     pub boxes: Vec<ShapedBox>,
 }
@@ -1014,7 +1015,8 @@ impl TextShaper<'_> {
                 }
             }
         }
-        ShapedText { width, height, ascent, descent: height - ascent, lines, boxes }
+        let min_width = paragraph.min_intrinsic_width();
+        ShapedText { width, height, ascent, descent: height - ascent, min_width, lines, boxes }
     }
 }
 

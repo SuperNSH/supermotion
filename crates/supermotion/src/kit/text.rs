@@ -106,8 +106,12 @@ fn lines_of(args: &Value, call: &str, key: &str) -> Result<u32, String> {
 fn measure(args: &Value, kit: &Kit) -> Result<Value, String> {
     const CALL: &str = "measure-text";
     let fonts = registry(kit, CALL)?;
-    let shape = shape_of(args, CALL, font_size(args, CALL)?)?;
-    let shaped = TextShaper::new(fonts).shape(&shape, &[]);
+    let mut shape = shape_of(args, CALL, font_size(args, CALL)?)?;
+    let mut shaper = TextShaper::new(fonts);
+    if args["balance"] == true {
+        shape.max_width = balanced_width(&mut shaper, &shape);
+    }
+    let shaped = shaper.shape(&shape, &[]);
     let lines: Vec<Value> = shaped.lines.iter().map(|line| json!({ "text": line.text, "width": line.width })).collect();
     Ok(json!({
         "width": shaped.width,
@@ -258,12 +262,28 @@ fn fit(args: &Value, kit: &Kit) -> Result<Value, String> {
     }
     let shape = shape_of(args, CALL, smallest)?;
     let mut shaper = TextShaper::new(fonts);
-    let mut fits = |size: f32| fits_at(&mut shaper, &shape, size, width, lines);
+    let size = largest_size(&mut shaper, &shape, width, lines, smallest, largest);
+    if args["balance"] != true || lines < 2 {
+        return Ok(json!({ "fontSize": size }));
+    }
+    let sized = TextShape { font_size: size, max_width: Some(width), ..shape };
+    Ok(json!({ "fontSize": size, "width": balanced_width(&mut shaper, &sized) }))
+}
+
+fn largest_size(
+    shaper: &mut TextShaper<'_>,
+    shape: &TextShape,
+    width: f32,
+    lines: u32,
+    smallest: f32,
+    largest: f32,
+) -> f32 {
+    let mut fits = |size: f32| fits_at(shaper, shape, size, width, lines);
     if !fits(smallest) {
-        return Ok(json!({ "fontSize": smallest }));
+        return smallest;
     }
     if fits(largest) {
-        return Ok(json!({ "fontSize": largest }));
+        return largest;
     }
     let (mut low, mut high) = (smallest, largest);
     for _ in 0..FIT_STEPS {
@@ -274,7 +294,29 @@ fn fit(args: &Value, kit: &Kit) -> Result<Value, String> {
             high = middle;
         }
     }
-    Ok(json!({ "fontSize": (low * 100.0).floor() / 100.0 }))
+    (low * 100.0).floor() / 100.0
+}
+
+fn balanced_width(shaper: &mut TextShaper<'_>, shape: &TextShape) -> Option<f32> {
+    let limit = shape.max_width?;
+    let mut trial = TextShape { max_lines: 0, ..shape.clone() };
+    let greedy = shaper.shape(&trial, &[]);
+    let count = greedy.lines.len();
+    let truncated = shape.max_lines > 0 && count > shape.max_lines as usize;
+    if count < 2 || truncated || greedy.min_width >= limit {
+        return shape.max_width;
+    }
+    let (mut low, mut high) = (greedy.min_width.ceil(), limit);
+    for _ in 0..FIT_STEPS {
+        let middle = (low + high) / 2.0;
+        trial.max_width = Some(middle);
+        if shaper.shape(&trial, &[]).lines.len() <= count {
+            high = middle;
+        } else {
+            low = middle;
+        }
+    }
+    Some(high.ceil().min(limit))
 }
 
 fn fits_at(shaper: &mut TextShaper<'_>, shape: &TextShape, size: f32, width: f32, lines: u32) -> bool {
@@ -407,6 +449,21 @@ mod tests {
         assert!(joins_across_letters("مرحبا"));
         assert!(joins_across_letters("नमस्ते"));
         assert!(!joins_across_letters("hello 世界"));
+    }
+
+    #[test]
+    fn balancing_keeps_the_line_count_and_whole_words() {
+        let registry = FontRegistry::new(false);
+        let mut shaper = TextShaper::new(&registry);
+        let args = json!({ "text": "An extraordinarily long word", "fontSize": 40, "maxWidth": 400 });
+        let shape = shape_of(&args, "measure-text", 40.0).expect("a shape");
+        let greedy = shaper.shape(&shape, &[]);
+        let width = balanced_width(&mut shaper, &shape);
+        let even = shaper.shape(&TextShape { max_width: width, ..shape.clone() }, &[]);
+        assert_eq!(even.lines.len(), greedy.lines.len());
+        assert!(even.lines.iter().any(|line| line.text.contains("extraordinarily")), "{:?}", even.lines);
+        let cut = TextShape { max_lines: 1, ..shape.clone() };
+        assert_eq!(balanced_width(&mut shaper, &cut), cut.max_width, "truncated text is left alone");
     }
 
     #[test]

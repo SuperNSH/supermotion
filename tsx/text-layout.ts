@@ -101,7 +101,7 @@ export function textStyle(font: Font): TextStyle {
 export function kitArgs(
   font: Font,
   text: string,
-  extra: { by?: TextBy; maxWidth?: number; maxLines?: number },
+  extra: { by?: TextBy; maxWidth?: number; maxLines?: number; balance?: boolean },
 ): Record<string, unknown> {
   return {
     text,
@@ -116,6 +116,7 @@ export function kitArgs(
     by: extra.by ?? "char",
     maxWidth: extra.maxWidth ?? null,
     maxLines: extra.maxLines ?? 0,
+    balance: extra.balance === true,
   };
 }
 

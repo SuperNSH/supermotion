@@ -130,8 +130,8 @@ Layout and splitting run through the renderer's own font shaping so animated gly
 | `measureTextUnits` | `(component, font, text, by: "line" \| "word" \| "char") => () => TextLayout` | Renderer glyph/word/line boxes. |
 | `textFit` | `(text, maxWidth, style?, overflow?: "clip" \| "ellipsis" \| string) => () => TextFitResult` | Truncates to fit one line of `maxWidth`. |
 | `useTextFit` | `({ text, maxWidth, overflow?, ...font }) => () => TextFitResult` | Object-options form of `textFit`. |
-| `breakLines` | `(text, maxWidth, style?) => () => string[]` | Wrapped line strings at `maxWidth`. |
-| `FitText` | `<FitText within max min lines? = 1>text</FitText>` | Largest font size in `[min, max]` fitting `within` on `<= lines` lines. |
+| `breakLines` | `(text, maxWidth, style?, { balance? }?) => () => string[]` | Wrapped line strings at `maxWidth`. `balance` wraps at the narrowest width that keeps the line count, so the lines come out even. `useMeasureText` takes it too. Types: `BreakLinesOptions`. |
+| `FitText` | `<FitText within max min lines? = 1 balance?>text</FitText>` | Largest font size in `[min, max]` fitting `within` on `<= lines` lines. `balance` evens out two or more lines. |
 | `AnimatedText` | `<AnimatedText by? = "word" preset? = "rise" stagger? duration? = 18 delay? maxWidth? maxLines?>text</AnimatedText>` | Splits by `char`, `word`, or `line` (`textPresets`: `rise`, `fade`, `drop`, `scale`, `blur`, `wave`, `flip`, `slide`, `typewriter`, `bounce`). |
 | `textPresets` | `readonly TextPreset[]` | The 10 `AnimatedText` presets. |
 | `TextAnimator` | `<TextAnimator by? = "char" selectors change ...font>text</TextAnimator>` | Changes each letter (or `word`, `line`) by its weight from 0 to 1. `change` adds to the rest pose: `x`, `y`, `rotate` (degrees), `scale` (0.5 is 1.5x), `opacity` (-1 hides), `color` (needs the `color` prop), `tracking`, `wordSpacing`. Several `selectors` multiply; `(index, total, frame) => weight` is a selector too. Layout is measured at mount, so letters that move do not rewrap the line. |

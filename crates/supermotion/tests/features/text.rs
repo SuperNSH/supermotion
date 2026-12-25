@@ -87,6 +87,44 @@ fn fit_text_never_overflows_the_width_it_is_given() {
     assert!(right > 150, "the headline is far smaller than its width: column {right}");
 }
 
+fn line_spans(picture: &Picture) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    let mut open: Option<(usize, usize)> = None;
+    for row in picture.pixels.chunks(picture.width * 4) {
+        let columns: Vec<usize> = row.chunks(4).enumerate().filter(|(_, pixel)| lit(pixel)).map(|(x, _)| x).collect();
+        match (columns.first(), columns.last()) {
+            (Some(&left), Some(&right)) => {
+                let (from, to) = open.unwrap_or((left, right));
+                open = Some((from.min(left), to.max(right)));
+            }
+            _ => spans.extend(open.take()),
+        }
+    }
+    spans.extend(open);
+    spans
+}
+
+#[test]
+fn balanced_lines_are_more_even_than_greedy_ones() {
+    let greedy = still("balance.tsx", json!({ "mode": "greedy" }), 0);
+    let balanced = still("balance.tsx", json!({ "mode": "balance" }), 0);
+    let uneven = |picture: &Picture| {
+        let spans = line_spans(picture);
+        assert_eq!(spans.len(), 2, "two lines of ink, got {spans:?}");
+        assert!(spans.iter().all(|&(left, right)| (left + right).abs_diff(640) < 24), "not centred: {spans:?}");
+        (spans[0].1 - spans[0].0).abs_diff(spans[1].1 - spans[1].0)
+    };
+    let (before, after) = (uneven(&greedy), uneven(&balanced));
+    assert!(after + 60 < before, "the lines differ by {after} balanced and {before} greedy");
+    let broken = still("balance.tsx", json!({ "mode": "lines" }), 0);
+    let (fitted, broken) = (line_spans(&balanced), line_spans(&broken));
+    let close = |a: &(usize, usize), b: &(usize, usize)| a.0.abs_diff(b.0) <= 2 && a.1.abs_diff(b.1) <= 2;
+    assert!(
+        fitted.len() == broken.len() && fitted.iter().zip(&broken).all(|(a, b)| close(a, b)),
+        "breakLines and FitText balance the same way: {fitted:?} and {broken:?}"
+    );
+}
+
 #[test]
 fn a_counter_settles_on_the_text_it_formats() {
     let plain = still("counter.tsx", json!({ "mode": "plain" }), 90);
