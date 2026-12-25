@@ -1,6 +1,6 @@
 import type { EasingFunction } from "./easing";
 import type { Vec3 } from "./three";
-import { shownNumber } from "./math";
+import { firstLevelAbove, shownNumber, sortedLevels } from "./math";
 import { createRandom, type Field, type Random, type Seed } from "./noise";
 import { parsePath, pathLength, pointAtLength, tangentAtLength, type PathData, type PathInput } from "./path";
 import { lineCurve } from "./path-grammar";
@@ -419,35 +419,42 @@ function polygonPath(points: readonly XY[], closed: boolean): PathData[number] {
   return { x: points[0].x, y: points[0].y, curves, closed };
 }
 
-function marchingSquares({ columns, rows, x, y, samples }: ReturnType<typeof contourGrid>, level: number): PathData {
+type ContourGrid = ReturnType<typeof contourGrid>;
+
+function crossedCells({ columns, rows, samples }: ContourGrid, levels: readonly number[]): number[][] {
+  const stride = columns + 1;
+  const crossed: number[][] = levels.map(() => []);
+  const sorted = sortedLevels(levels);
+  for (let row = 0; row < rows; row++) {
+    for (let at = row * stride; at < row * stride + columns; at++) {
+      const low = Math.min(samples[at], samples[at + 1], samples[at + stride], samples[at + stride + 1]);
+      const high = Math.max(samples[at], samples[at + 1], samples[at + stride], samples[at + stride + 1]);
+      for (let rank = firstLevelAbove(sorted, low); sorted.values[rank] <= high; rank++) {
+        crossed[sorted.order[rank]].push(at);
+      }
+    }
+  }
+  return crossed;
+}
+
+function marchingSquares({ columns, x, y, samples }: ContourGrid, level: number, cells: readonly number[]): PathData {
   const stride = columns + 1;
   const next = new Map<number, number>();
   const entered = new Set<number>();
-  for (let row = 0; row < rows; row++) {
-    for (let column = 0; column < columns; column++) {
-      const at = row * stride + column;
-      const above = samples[at] >= level;
-      if (
-        above === samples[at + 1] >= level &&
-        above === samples[at + stride] >= level &&
-        above === samples[at + stride + 1] >= level
-      ) {
-        continue;
-      }
-      const corners = [samples[at], samples[at + 1], samples[at + stride + 1], samples[at + stride]];
-      const edges = [2 * at, 2 * (at + 1) + 1, 2 * (at + stride), 2 * at + 1];
-      const exits: number[] = [];
-      const entries: number[] = [];
-      for (let side = 0; side < 4; side++) {
-        const here = corners[side] >= level;
-        if (here !== corners[(side + 1) % 4] >= level) (here ? exits : entries).push(side);
-      }
-      const joined = (corners[0] + corners[1] + corners[2] + corners[3]) / 4 >= level;
-      for (const side of exits) {
-        const to = exits.length === 1 ? entries[0] : (side + (joined ? 1 : 3)) % 4;
-        next.set(edges[side], edges[to]);
-        entered.add(edges[to]);
-      }
+  for (const at of cells) {
+    const corners = [samples[at], samples[at + 1], samples[at + stride + 1], samples[at + stride]];
+    const edges = [2 * at, 2 * (at + 1) + 1, 2 * (at + stride), 2 * at + 1];
+    const exits: number[] = [];
+    const entries: number[] = [];
+    for (let side = 0; side < 4; side++) {
+      const here = corners[side] >= level;
+      if (here !== corners[(side + 1) % 4] >= level) (here ? exits : entries).push(side);
+    }
+    const joined = (corners[0] + corners[1] + corners[2] + corners[3]) / 4 >= level;
+    for (const side of exits) {
+      const to = exits.length === 1 ? entries[0] : (side + (joined ? 1 : 3)) % 4;
+      next.set(edges[side], edges[to]);
+      entered.add(edges[to]);
     }
   }
   const crossing = (edge: number): XY => {
@@ -498,7 +505,8 @@ export function contourLines(
   if (work > MAX_CONTOUR_WORK) {
     throw new Error(`contourLines: cells x levels must be at most ${MAX_CONTOUR_WORK}, got ${work}`);
   }
-  return levels.map((level) => marchingSquares(grid, level));
+  const crossed = crossedCells(grid, levels);
+  return levels.map((level, index) => marchingSquares(grid, level, crossed[index]));
 }
 
 export function blobPaths(balls: readonly Ball[], box: Box, options: { cell?: number } = {}): PathData {
@@ -518,7 +526,7 @@ export function blobPaths(balls: readonly Ball[], box: Box, options: { cell?: nu
       if (row === 0 || column === 0 || row === rows || column === columns) samples[row * (columns + 1) + column] = 0;
     }
   }
-  return marchingSquares(grid, 1);
+  return marchingSquares(grid, 1, crossedCells(grid, [1])[0]);
 }
 
 type Corner = XY & { readonly neighbour: number };

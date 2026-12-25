@@ -2,7 +2,7 @@ import { Canvas, computed, OffscreenCanvas } from "nsh";
 import type { CanvasRenderingContext2D } from "nsh";
 import { graphemes } from "./graphemes";
 import { FrameContext, isAudioPass } from "./host";
-import { random } from "./math";
+import { firstLevelAbove, random, sortedLevels } from "./math";
 import { ambientStyle, isStylePreset, toChartTheme, type CustomChartPalette, type StylePreset } from "./styles";
 
 export type ChartTheme = "light" | "dark" | StylePreset | CustomChartPalette;
@@ -3805,27 +3805,39 @@ export function AreaBetween(props: AreaBetweenProps) {
 
 const BISECTIONS = 8;
 
-function crossingOf(at: (x: number, y: number) => number, a: Point, b: Point, va: number, vb: number): Point | null {
+function crossingOf(
+  at: (x: number, y: number) => number,
+  level: number,
+  a: Point,
+  b: Point,
+  va: number,
+  vb: number,
+): Point | null {
   const limit = Math.max(Math.abs(va), Math.abs(vb));
-  let low = a;
-  let high = b;
+  let lowX = a.x;
+  let lowY = a.y;
+  let highX = b.x;
+  let highY = b.y;
   let below = va;
   let above = vb;
   for (let i = 0; i < BISECTIONS; i++) {
-    const middle = { x: (low.x + high.x) / 2, y: (low.y + high.y) / 2 };
-    const value = at(middle.x, middle.y);
+    const x = (lowX + highX) / 2;
+    const y = (lowY + highY) / 2;
+    const value = at(x, y) - level;
     if (!Number.isFinite(value)) return null;
     if (value >= 0 === below >= 0) {
-      low = middle;
+      lowX = x;
+      lowY = y;
       below = value;
     } else {
-      high = middle;
+      highX = x;
+      highY = y;
       above = value;
     }
   }
   const t = below === above ? 0.5 : below / (below - above);
-  const point = { x: lerp(low.x, high.x, t), y: lerp(low.y, high.y, t) };
-  return Math.abs(at(point.x, point.y)) <= limit ? point : null;
+  const point = { x: lerp(lowX, highX, t), y: lerp(lowY, highY, t) };
+  return Math.abs(at(point.x, point.y) - level) <= limit ? point : null;
 }
 
 function traceLevels(
@@ -3842,6 +3854,24 @@ function traceLevels(
     for (let i = 0; i <= cells; i++) values.push(at(xAt(i), yAt(j)));
   }
   const curves: [Point, Point][][] = levels.map(() => []);
+  const crossings = levels.map(() => new Map<number, Point | null>());
+  const edge = (index: number, i: number, j: number, upright: boolean): Point | null => {
+    const from = j * (cells + 1) + i;
+    const id = 2 * from + Number(upright);
+    const held = crossings[index].get(id);
+    if (held !== undefined) return held;
+    const level = levels[index];
+    const start = { x: xAt(i), y: yAt(j) };
+    const end = upright ? { x: start.x, y: yAt(j + 1) } : { x: xAt(i + 1), y: start.y };
+    const to = from + (upright ? cells + 1 : 1);
+    const found = crossingOf(at, level, start, end, values[from] - level, values[to] - level);
+    crossings[index].set(id, found);
+    return found;
+  };
+  const join = (index: number, from: Point | null, to: Point | null) => {
+    if (from !== null && to !== null) curves[index].push([from, to]);
+  };
+  const sorted = sortedLevels(levels);
   for (let j = 0; j < cells; j++) {
     for (let i = 0; i < cells; i++) {
       const first = j * (cells + 1) + i;
@@ -3851,35 +3881,27 @@ function traceLevels(
       const d = values[first + cells + 1];
       const low = Math.min(a, b, c, d);
       const high = Math.max(a, b, c, d);
-      for (let index = 0; index < levels.length; index++) {
-        const level = levels[index];
-        if (!(low < level && high >= level)) continue;
-        const corner = [a - level, b - level, c - level, d - level];
-        if (!corner.every(Number.isFinite)) continue;
-        const inside = corner.map((value) => value >= 0);
-        const place = [
-          { x: xAt(i), y: yAt(j) },
-          { x: xAt(i + 1), y: yAt(j) },
-          { x: xAt(i + 1), y: yAt(j + 1) },
-          { x: xAt(i), y: yAt(j + 1) },
-        ];
-        const shifted = (px: number, py: number) => at(px, py) - level;
-        const edge = (from: number, to: number) => crossingOf(shifted, place[from], place[to], corner[from], corner[to]);
-        const bottom = () => edge(0, 1);
-        const right = () => edge(1, 2);
-        const top = () => edge(3, 2);
-        const left = () => edge(0, 3);
-        const add = (from: Point | null, to: Point | null) => {
-          if (from !== null && to !== null) curves[index].push([from, to]);
-        };
-        const crossed = [bottom, right, top, left].filter((_, side) => inside[side] !== inside[(side + 1) % 4]);
-        if (crossed.length === 2) add(crossed[0](), crossed[1]());
-        else if ((corner[0] + corner[1] + corner[2] + corner[3] >= 0) === inside[0]) {
-          add(bottom(), right());
-          add(top(), left());
+      for (let rank = firstLevelAbove(sorted, low); sorted.values[rank] <= high; rank++) {
+        const level = sorted.values[rank];
+        const index = sorted.order[rank];
+        if (!Number.isFinite(high - low)) continue;
+        const insideA = a >= level;
+        const insideB = b >= level;
+        const insideC = c >= level;
+        const insideD = d >= level;
+        const crossed: (Point | null)[] = [];
+        if (insideA !== insideB) crossed.push(edge(index, i, j, false));
+        if (insideB !== insideC) crossed.push(edge(index, i + 1, j, true));
+        if (insideC !== insideD) crossed.push(edge(index, i, j + 1, false));
+        if (insideD !== insideA) crossed.push(edge(index, i, j, true));
+        const [bottom, right, top, left] = crossed;
+        if (crossed.length === 2) join(index, bottom, right);
+        else if (a - level + (b - level) + (c - level) + (d - level) >= 0 === insideA) {
+          join(index, bottom, right);
+          join(index, top, left);
         } else {
-          add(bottom(), left());
-          add(right(), top());
+          join(index, bottom, left);
+          join(index, right, top);
         }
       }
     }
@@ -3904,7 +3926,8 @@ export function ImplicitPlot(props: ImplicitPlotProps) {
   const progress = progressOf(name, () => props.progress, () => DEFAULT_FRAMES);
   const layout = layoutCache({ width, height }, (cx, box) => {
     const ink = inkOf(name, props.theme);
-    if (typeof props.fn !== "function") fail(name, "fn must be a function of (x, y), not " + String(props.fn));
+    const { fn } = props;
+    if (typeof fn !== "function") fail(name, "fn must be a function of (x, y), not " + String(fn));
     const x = rangeOf(name, "x", props.x, [-5, 5]);
     const y = rangeOf(name, "y", props.y, [-5, 5]);
     const cells = countOf(name, "cells", props.cells, 128, 8, 512);
@@ -3913,7 +3936,7 @@ export function ImplicitPlot(props: ImplicitPlotProps) {
     const plane = planeOf(cx, name, props, box, x, y);
     const heights = levels.map((entry, index) => finiteOf(name, "levels[" + index + "]", entry));
     const at = (px: number, py: number) => {
-      const value = props.fn(px, py);
+      const value = fn(px, py);
       if (typeof value !== "number") {
         fail(name, "fn returned " + String(value) + " at (" + px + ", " + py + "); it must return a number");
       }
