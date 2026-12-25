@@ -28,7 +28,7 @@ Audio mixing, automatic voice ducking, local speech synthesis and transcription,
 | `duck` | `({ under: { from, to }[], to: 0..1, fade? = 8 }) => VolumeCurve` | Manual frame-based ducking curve. |
 | `crossfade` | `({ at, duration }) => { fadeOut: VolumeCurve, fadeIn: VolumeCurve }` | Equal-power crossfade curves over `duration` frames. |
 
-- **Master limiter & loudness:** All mixes pass through a stereo-linked -1 dBFS limiter (5 ms lookahead) and 5 ms edge anti-click fades. `<Composition audio={{ loudness: -14 }}>` sets one gain for the whole mix to reach that integrated loudness (`-70..-5` LUFS). It never compresses: when peaks would pass -1.5 dBTP the gain stops there and the render warns with the LUFS it got.
+- **Master limiter & loudness:** All mixes pass through a stereo-linked -1 dBFS limiter (5 ms lookahead) and 5 ms edge anti-click fades. `<Composition audio={{ loudness: -14 }}>` sets one gain for the whole mix to reach that integrated loudness (`-70..-5` LUFS). It never compresses: when peaks would pass -1.5 dBTP the gain stops there and the render warns with the LUFS it got. A `--frames` range gets the gain of the whole composition.
 - **Encoders:** every sound feature works with `--encoder ffmpeg` and with `--encoder native` on macOS, Windows and Linux; the native encoders share one mixer. Opus clips with a native encoder need macOS. `src` takes a file, an import (`.wav`, `.mp3`, `.m4a`, `.aac`; other types as `"./tone.flac?url"`), a `data:` URI, or an `http(s)` URL with `--allow-network`. Inside `<Loop>`, max 1,000 passes; nested `<Loop>` refuses audio.
 
 ```tsx

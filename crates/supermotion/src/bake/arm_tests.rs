@@ -119,6 +119,70 @@ fn a_multibody_chain_never_stretches() {
 }
 
 #[test]
+fn a_light_limb_swings_the_same_with_and_without_multibody() {
+    let limb = |x: f64| json!({ "shape": "box", "size": [0.4, 0.1, 0.1], "positions": [x, 0, 0] });
+    for joint in ["ball", "hinge"] {
+        let tie = |a: &str, b: &str, at: f64, multibody| {
+            json!({ "type": joint, "a": a, "b": b,
+            "anchorA": [at, 0, 0], "anchorB": [-0.2, 0, 0], "multibody": multibody })
+        };
+        let [chained, plain] = [true, false].map(|multibody| {
+            physics(
+                json!({ "bodies": {
+                    "base": { "shape": "sphere", "radius": 0.05, "positions": [0, 0, 0], "type": "fixed" },
+                    "upper": limb(0.2),
+                    "fore": limb(0.6),
+                }, "joints": [tie("base", "upper", 0.0, multibody), tie("upper", "fore", 0.2, multibody)] }),
+                30,
+            )
+        });
+        for (name, frame) in [("upper", 10), ("upper", 20), ("fore", 10), ("fore", 20), ("fore", 29)] {
+            let [a, b] = [&chained, &plain].map(|bake| Vector::from_array(position(bake, name, 0, frame)));
+            assert!((a - b).length() < 0.03, "{joint} {name} at {frame}: {a} against {b}");
+        }
+    }
+}
+
+fn hung(multibody: bool, joints: Value) -> Value {
+    let mut ties = vec![json!({ "type": "fixed", "a": "base", "b": "arm", "anchorA": [0.15, 0, 0],
+                                "anchorB": [-0.85, 0, 0], "multibody": multibody })];
+    ties.extend(joints.as_array().expect("joints").iter().cloned());
+    let load = |x: f64| json!({ "shape": "box", "size": [0.3, 0.3, 0.3], "positions": [x, 1.4, 0] });
+    json!({ "ground": true, "bodies": {
+        "base": { "shape": "box", "size": [0.3, 0.3, 0.3], "type": "fixed", "positions": [-1, 2, 0] },
+        "arm": { "shape": "box", "size": [1.6, 0.12, 0.5], "positions": [0, 2, 0] },
+        "one": load(0.6),
+        "two": load(-0.2),
+    }, "joints": ties })
+}
+
+#[test]
+fn a_rope_and_a_spring_hold_what_hangs_from_a_multibody_chain() {
+    let tie = |kind: &str, body: &str, x: f64| {
+        json!({ "type": kind, "a": "arm", "b": body,
+        "anchorA": [x, -0.06, 0], "anchorB": [0, 0.15, 0] })
+    };
+    let turned = |mut joint: Value| {
+        for (one, two) in [("a", "b"), ("anchorA", "anchorB")] {
+            let (from, to) = (joint[one].clone(), joint[two].clone());
+            (joint[one], joint[two]) = (to, from);
+        }
+        joint
+    };
+    for joints in [
+        json!([tie("rope", "one", 0.6), tie("spring", "two", -0.2)]),
+        json!([turned(tie("rope", "one", 0.6)), turned(tie("spring", "two", -0.2))]),
+        json!([tie("rope", "one", 0.1), tie("spring", "two", 0.6)]),
+    ] {
+        let [chained, plain] = [true, false].map(|multibody| physics(hung(multibody, joints.clone()), 60));
+        for (name, frame) in [("one", 10), ("one", 30), ("one", 59), ("two", 10), ("two", 30), ("two", 59)] {
+            let [a, b] = [&chained, &plain].map(|bake| Vector::from_array(position(bake, name, 0, frame)));
+            assert!((a - b).length() < 0.05, "{name} at {frame}: {a} against {b}, {joints}");
+        }
+    }
+}
+
+#[test]
 fn a_multibody_hinge_keeps_its_limits_and_runs_its_motor() {
     let turn = |joint: Value| {
         let spec = json!({ "gravity": [0, 0, 0], "bodies": {
@@ -169,8 +233,10 @@ fn a_moving_body_carries_a_chain_through_an_ordinary_joint() {
     for frame in [15, 45, 89] {
         let hand = Vector::from_array(position(&bake, "hand", 0, frame));
         close((tip(&bake, "bag", [0.0, 1.0, 0.0], frame) - hand).length(), 0.0, 0.02);
+        let bag = Vector::from_array(position(&bake, "bag", 0, frame));
+        close((tip(&bake, "tag", [0.0, 0.5, 0.0], frame) - bag).length(), 0.0, 0.002);
     }
-    assert!(position(&bake, "tag", 0, 89)[0] > 1.0);
+    assert!(position(&bake, "tag", 0, 45)[0] > 2.0);
 }
 
 #[test]

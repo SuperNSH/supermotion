@@ -12,7 +12,7 @@ use std::{
 };
 
 use crate::{
-    AudioInput, Codec, Container, Fps, FrameSize, Hardware, MediaError,
+    AudioInput, Codec, Container, Fps, FrameSize, Hardware, Loudness, MediaError,
     mix::{Mixer, to_i16},
     pcm::wav_header,
 };
@@ -248,7 +248,7 @@ pub(crate) fn write_mix_wav(
     path: &Path,
     clips: &[AudioInput],
     duration_s: f64,
-    loudness: Option<f64>,
+    loudness: Option<&Loudness>,
 ) -> Result<(), MediaError> {
     let mut mixer = Mixer::open(clips, duration_s, loudness)?;
     let mut file = File::create(path).map_err(|error| MediaError::io(format!("create {}", path.display()), error))?;
@@ -339,7 +339,7 @@ impl GStreamerEncoder {
         let wav = audio_name.map(|_| audio_path(&config.output));
         // A partial WAV is removed on error; the mixing error is the one to report.
         if let Some(wav) = &wav
-            && let Err(error) = write_mix_wav(wav, &config.audio, config.duration_s(), config.loudness)
+            && let Err(error) = write_mix_wav(wav, &config.audio, config.duration_s(), config.loudness.as_ref())
         {
             let _ = std::fs::remove_file(wav);
             return Err(error);

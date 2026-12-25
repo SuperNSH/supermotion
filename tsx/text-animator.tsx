@@ -11,6 +11,7 @@ import {
   fail,
   finite,
   inked,
+  ONE_TEXT,
   placedStyle,
   positive,
   resolveFont,
@@ -233,7 +234,7 @@ export function TextAnimator(props: TextAnimatorProps): JSX.Element {
   const change = computed(() => checkChange(props.change, props.color, rest));
   const weighted = computed(() => place(layout().by, inked(layout()), props.selectors, change(), frame()));
   return (
-    <View style={containerStyle(layout())}>
+    <View nativeID={ONE_TEXT} style={containerStyle(layout())}>
       {inked(layout()).map((_, position) => (
         <Text style={posed(weighted()[position], painted(), change(), rest)}>{weighted()[position].unit.text}</Text>
       ))}

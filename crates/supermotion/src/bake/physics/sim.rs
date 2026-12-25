@@ -3,8 +3,8 @@ use std::sync::mpsc;
 use rapier3d::{
     control::DynamicRayCastVehicleController,
     dynamics::{
-        LockedAxes, MassProperties, MultibodyJointHandle, RigidBodyBuilder, RigidBodyHandle, RigidBodyType,
-        SoftBodyTearEvent,
+        ImpulseJointHandle, LockedAxes, MassProperties, MultibodyJointHandle, RigidBodyBuilder, RigidBodyHandle,
+        RigidBodyType, SoftBodyTearEvent,
     },
     geometry::{ColliderBuilder, SharedShape},
     math::{Pose, Rotation, Vector},
@@ -15,8 +15,9 @@ use super::{
     Body, Group, Scene,
     arm::{self, Reach},
     events::Contacts,
-    refused,
+    joints, refused,
     soft::Kind,
+    stand_in,
     tear::Pieces,
     wind::Air,
 };
@@ -31,6 +32,9 @@ pub(super) struct Sim<'a> {
     waiting: Vec<(u64, usize)>,
     held: Vec<(u64, usize)>,
     joints: Vec<usize>,
+    chained: Vec<bool>,
+    lines: Vec<ImpulseJointHandle>,
+    stand_ins: Vec<Option<RigidBodyHandle>>,
     soft: Vec<Pieces>,
     attachments: Vec<(usize, u32, usize)>,
     hanging: Vec<Option<MultibodyJointHandle>>,
@@ -45,10 +49,11 @@ impl<'a> Sim<'a> {
         world.gravity = scene.gravity;
         world.integration_parameters.dt = 1.0 / scene.rate as f32;
         if scene.ground {
-            world.insert_collider(ColliderBuilder::new(SharedShape::halfspace(Vector::Y)), None);
+            let ground = ColliderBuilder::new(SharedShape::halfspace(Vector::Y));
+            world.insert_collider(ground.collision_groups(stand_in::RIGID), None);
         }
         for wall in &scene.walls {
-            world.insert_collider(wall.clone(), None);
+            world.insert_collider(wall.clone().collision_groups(stand_in::RIGID), None);
         }
         let bodies: Vec<_> = scene
             .groups
@@ -78,17 +83,24 @@ impl<'a> Sim<'a> {
             .enumerate()
             .flat_map(|(index, soft)| soft.attached.iter().map(move |&(particle, body)| (index, particle, body)))
             .collect();
+        let mut chained = vec![false; bodies.len()];
+        for joint in scene.joints.iter().filter(|joint| joint.multibody) {
+            (chained[joint.a], chained[joint.b]) = (true, true);
+        }
         Self {
             scene,
             fps,
             world,
             handles: vec![None; bodies.len()],
+            stand_ins: vec![None; bodies.len()],
             hanging: vec![None; bodies.len()],
             car: None,
             bodies,
             waiting,
             held,
             joints: (0..scene.joints.len()).collect(),
+            chained,
+            lines: Vec::new(),
             soft,
             attachments,
             contacts: Contacts::default(),
@@ -130,6 +142,7 @@ impl<'a> Sim<'a> {
                 .density(group.density)
                 .friction(group.friction)
                 .restitution(group.restitution)
+                .collision_groups(stand_in::RIGID)
                 .user_data(index as u128 + 1);
             if let Some(radius) = group.disc {
                 // why: rapier only has a ball for a round flat body, whose 3D mass is not a disc's.
@@ -137,7 +150,13 @@ impl<'a> Sim<'a> {
                 let inertia = Vector::splat(0.5 * mass * radius * radius);
                 collider = collider.mass_properties(MassProperties::new(Vector::ZERO, mass, inertia));
             }
-            self.handles[index] = Some(self.world.insert(builder, collider).0);
+            if self.chained[index] && group.kind.is_dynamic() && !self.scene.soft.is_empty() {
+                let [link, stand_in] = stand_in::insert(&mut self.world, builder, collider, group.density);
+                self.handles[index] = Some(link);
+                self.stand_ins[index] = Some(stand_in);
+            } else {
+                self.handles[index] = Some(self.world.insert(builder, collider).0);
+            }
         }
         let mut waiting = Vec::new();
         let mut hung = Vec::new();
@@ -154,13 +173,16 @@ impl<'a> Sim<'a> {
                 self.hanging[joint.b] = Some(handle);
                 hung.push(handle);
             } else {
-                self.world.insert_impulse_joint(a, b, data);
+                let handle = self.world.insert_impulse_joint(a, b, data);
+                if joint.is_line() && (self.chained[joint.a] || self.chained[joint.b]) {
+                    self.lines.push(handle);
+                }
             }
         }
         self.joints = waiting;
-        let (handles, soft, world) = (&self.handles, &self.soft, &mut self.world);
+        let (handles, stand_ins, soft, world) = (&self.handles, &self.stand_ins, &self.soft, &mut self.world);
         self.attachments.retain(|&(index, particle, body)| {
-            let Some(body) = handles[body] else { return true };
+            let Some(body) = stand_ins[body].or(handles[body]) else { return true };
             let (handle, particle) = soft[index].particle(particle as usize);
             if let Some(soft) = world.soft_bodies.get_mut(handle) {
                 soft.attach_particle(particle as usize, body, &world.bodies);
@@ -196,6 +218,7 @@ impl<'a> Sim<'a> {
         self.blow();
         self.reach(next);
         self.drive();
+        self.aim();
         self.contacts.before_step(&self.world);
         let tears = self.world_step();
         self.contacts.after_step(&self.world, self.step);
@@ -298,7 +321,7 @@ impl<'a> Sim<'a> {
         let Some(vehicle) = &self.scene.vehicle else { return };
         let Some(chassis) = self.handles[vehicle.chassis] else { return };
         let frame = self.frame_of(self.step);
-        let car = self.car.get_or_insert_with(|| vehicle.controller(chassis));
+        let car = self.car.get_or_insert_with(|| vehicle.controller(chassis, &self.world.bodies[chassis]));
         vehicle.drive(car, &mut self.world, frame);
     }
 
@@ -308,6 +331,16 @@ impl<'a> Sim<'a> {
             Some(vehicle.wheel_poses(chassis, self.car.as_ref()))
         });
         driven.into_iter().flatten().enumerate().map(|(wheel, pose)| (self.bodies.len() + wheel, pose))
+    }
+
+    fn aim(&mut self) {
+        let PhysicsWorld { bodies, impulse_joints, .. } = &mut self.world;
+        for &handle in &self.lines {
+            if let Some(joint) = impulse_joints.get_mut(handle, false) {
+                let poses = [joint.body1(), joint.body2()].map(|body| bodies[body].position());
+                joints::aim(&mut joint.data, poses);
+            }
+        }
     }
 
     fn reach(&mut self, frame: f64) {
@@ -349,7 +382,8 @@ impl<'a> Sim<'a> {
             move |(index, handle)| {
                 let pose = *self.world.bodies[handle].position();
                 let finite = pose.translation.is_finite() && pose.rotation.is_finite();
-                if lost.contains(&handle) || !finite {
+                let half_lost = self.stand_ins[index].is_some_and(|stand_in| lost.contains(&stand_in));
+                if lost.contains(&handle) || half_lost || !finite {
                     let (group, item, _) = self.bodies[index];
                     return Err(refused(format!(
                         "body {}[{item}] left the finite range at {:.1} s; lower the speed or raise stepsPerSecond",

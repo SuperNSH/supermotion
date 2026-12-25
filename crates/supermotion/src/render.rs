@@ -16,10 +16,10 @@ use std::{
 use nsh_core::{Points, Size};
 use nsh_media::{
     AudioInput, Backend, BufferPool, Codec, Container, DecoderKill, Encoder, EncoderCancel, EncoderConfig, Fps, Frame,
-    FrameLayout, FrameSender, FrameSize, Hardware, ImageSequence, OrderedWriter, PixelFormat, Preset, SubtitleTrack,
-    Tune, USER_LOG_TARGET, WRITER_STOPPED, add_subtitles, encode_segment_audio, encode_webp, ffmpeg_installed,
-    flatten_over_black, join_segments_with_audio, nv12_from_premultiplied, nv12_from_straight, subtitle_codec,
-    write_jpeg, yuv420p_from_premultiplied, yuv420p_from_straight,
+    FrameLayout, FrameSender, FrameSize, Hardware, ImageSequence, Loudness, OrderedWriter, PixelFormat, Preset,
+    SubtitleTrack, Tune, USER_LOG_TARGET, WRITER_STOPPED, WholeMix, add_subtitles, encode_segment_audio, encode_webp,
+    ffmpeg_installed, flatten_over_black, join_segments_with_audio, nv12_from_premultiplied, nv12_from_straight,
+    subtitle_codec, write_jpeg, yuv420p_from_premultiplied, yuv420p_from_straight,
 };
 use nsh_render::{
     FontRegistry, ImageStore, Painter, SkiaTextEngine, StillSvg,
@@ -1427,7 +1427,7 @@ fn run_pass(mut config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, 
             } else {
                 (vec![temp.clone()], None)
             };
-            let settings = VideoSettings {
+            let mut settings = VideoSettings {
                 codec: *codec,
                 crf: *crf,
                 bitrate: *bitrate,
@@ -1438,7 +1438,7 @@ fn run_pass(mut config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, 
                 fps,
                 alpha_background,
                 layout,
-                loudness: meta.loudness,
+                loudness: meta.loudness.map(Loudness::from),
                 segment_threads: seg_threads,
             };
             for ((file, &count), &cached) in files.iter().zip(&counts).zip(&cached_lanes) {
@@ -1462,7 +1462,9 @@ fn run_pass(mut config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, 
             let inputs = if silent || deferred_audio.is_some() {
                 Vec::new()
             } else {
-                audio_inputs(&audio, &assets.unrecorded(), stepper.videos(), range_start_s, range_duration_s)?
+                let (assets, videos) = (assets.unrecorded(), stepper.videos());
+                settings.loudness = span_loudness(&audio, &assets, videos, &meta, range_start_s, range_duration_s)?;
+                audio_inputs(&audio, &assets, videos, range_start_s, range_duration_s)?
             };
             if let Some(directory) = directory {
                 let mut joined = settings.encoder(&temp, range.count(), true);
@@ -1477,7 +1479,6 @@ fn run_pass(mut config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, 
                         audio_path,
                         container,
                         encoding.audio_bitrate,
-                        meta.loudness,
                         config.cancel.clone(),
                     )?);
                 } else if !inputs.is_empty() {
@@ -1487,12 +1488,12 @@ fn run_pass(mut config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, 
                         container,
                         range_duration_s,
                         encoding.audio_bitrate,
-                        meta.loudness,
+                        settings.loudness.clone(),
                         config.cancel.clone(),
                     )?);
                 }
                 joined.audio = inputs.clone();
-                joined.loudness = meta.loudness;
+                joined.loudness = settings.loudness.clone();
                 join = Some(JoinPlan { config: joined, files: files.clone(), list: directory.join("segments.txt") });
             }
             LaneTarget::Video { settings, files, inputs, segmented, deferred_audio }
@@ -2074,7 +2075,7 @@ struct VideoSettings {
     fps: Fps,
     alpha_background: bool,
     layout: FrameLayout,
-    loudness: Option<f64>,
+    loudness: Option<Loudness>,
     segment_threads: Option<u32>,
 }
 
@@ -2099,7 +2100,7 @@ impl VideoSettings {
             config.pix_fmt = Some(format);
         }
         config.input = self.layout;
-        config.loudness = if segment { None } else { self.loudness };
+        config.loudness = if segment { None } else { self.loudness.clone() };
         config.faststart = !segment;
         config.threads = if segment { self.segment_threads } else { None };
         config
@@ -2320,6 +2321,14 @@ impl Lanes {
                                     &clips,
                                     &deferred.assets,
                                     &mut videos,
+                                    deferred.range_start_s,
+                                    deferred.range_duration_s,
+                                )?;
+                                encoder.loudness = span_loudness(
+                                    &clips,
+                                    &deferred.assets,
+                                    &mut videos,
+                                    &audio_meta,
                                     deferred.range_start_s,
                                     deferred.range_duration_s,
                                 )?;
@@ -3679,7 +3688,6 @@ fn spawn_segment_audio_from_deferred(
     output: PathBuf,
     container: Container,
     bitrate: Option<u64>,
-    loudness: Option<f64>,
     cancel: Cancel,
 ) -> Result<PendingSegmentAudio, Error> {
     let abort = Arc::new(AtomicBool::new(false));
@@ -3710,7 +3718,9 @@ fn spawn_segment_audio_from_deferred(
                 if inputs.is_empty() {
                     return Ok(None);
                 }
-                encode_segment_audio(&output, container, &inputs, deferred.range_duration_s, bitrate, loudness, || {
+                let (start_s, duration_s) = (deferred.range_start_s, deferred.range_duration_s);
+                let loudness = span_loudness(&clips, &deferred.assets, &mut videos, &audio_meta, start_s, duration_s)?;
+                encode_segment_audio(&output, container, &inputs, duration_s, bitrate, loudness.as_ref(), || {
                     cancel.is_cancelled() || thread_abort.load(Ordering::Acquire)
                 })
                 .map_err(Error::Media)?;
@@ -3731,7 +3741,7 @@ fn spawn_segment_audio(
     container: Container,
     duration_s: f64,
     bitrate: Option<u64>,
-    loudness: Option<f64>,
+    loudness: Option<Loudness>,
     cancel: Cancel,
 ) -> Result<PendingSegmentAudio, Error> {
     let abort = Arc::new(AtomicBool::new(false));
@@ -3741,11 +3751,12 @@ fn spawn_segment_audio(
     let handle = thread::Builder::new()
         .name("supermotion-seg-audio".into())
         .spawn(move || {
-            let result = encode_segment_audio(&output, container, &inputs, duration_s, bitrate, loudness, || {
-                cancel.is_cancelled() || thread_abort.load(Ordering::Acquire)
-            })
-            .map_err(Error::Media)
-            .map(|()| Some(output));
+            let result =
+                encode_segment_audio(&output, container, &inputs, duration_s, bitrate, loudness.as_ref(), || {
+                    cancel.is_cancelled() || thread_abort.load(Ordering::Acquire)
+                })
+                .map_err(Error::Media)
+                .map(|()| Some(output));
             if result.is_err() {
                 thread_failed.store(true, Ordering::Release);
             }
@@ -4058,6 +4069,7 @@ pub(crate) struct MixRequest<'a> {
 
 pub(crate) struct MixPlan {
     pub(crate) inputs: Vec<AudioInput>,
+    pub(crate) loudness: Option<Loudness>,
     pub(crate) meta: CompositionMeta,
     pub(crate) range: FrameRange,
     pub(crate) studio: crate::driver::StudioInfo,
@@ -4095,7 +4107,8 @@ pub(crate) fn mix_plan(request: MixRequest<'_>, cancel: &Cancel) -> Result<MixPl
     let assets = AssetResolver::new(bundle.asset_root(), bundle.extensions.ui_sets())?;
     let mut videos = VideoFrames::new(assets.clone(), DecoderKill::default());
     let inputs = audio_inputs(&clips, &assets, &mut videos, start_s, duration_s)?;
-    Ok(MixPlan { inputs, meta, range, studio })
+    let loudness = span_loudness(&clips, &assets, &mut videos, &meta, start_s, duration_s)?;
+    Ok(MixPlan { inputs, loudness, meta, range, studio })
 }
 
 pub(crate) fn audio_track(
@@ -4145,8 +4158,10 @@ fn write_audio(
     if inputs.is_empty() {
         return Ok(None);
     }
-    let encoded =
-        nsh_media::encode_audio(output, &inputs, duration_s, options.bitrate, meta.loudness, || cancel.is_cancelled());
+    let loudness = span_loudness(&clips, &assets, &mut videos, &meta, start_s, duration_s)?;
+    let encoded = nsh_media::encode_audio(output, &inputs, duration_s, options.bitrate, loudness.as_ref(), || {
+        cancel.is_cancelled()
+    });
     if cancel.is_cancelled() {
         return Err(Error::Cancelled);
     }
@@ -4282,6 +4297,23 @@ fn check_crop(crop: Crop, size: FrameSize) -> Result<(), Error> {
             crop.x, crop.y, crop.width, crop.height
         )))
     }
+}
+
+fn span_loudness(
+    clips: &[crate::MixClip],
+    assets: &AssetResolver,
+    videos: &mut VideoFrames,
+    meta: &CompositionMeta,
+    range_start_s: f64,
+    range_duration_s: f64,
+) -> Result<Option<Loudness>, Error> {
+    let Some(target) = meta.loudness else { return Ok(None) };
+    let duration_s = f64::from(meta.duration_in_frames) / meta.fps;
+    if range_start_s == 0.0 && range_duration_s == duration_s {
+        return Ok(Some(target.into()));
+    }
+    let audio = audio_inputs(clips, assets, videos, 0.0, duration_s)?;
+    Ok(Some(Loudness { target, cut_from: Some(WholeMix { audio, duration_s }) }))
 }
 
 fn audio_inputs(

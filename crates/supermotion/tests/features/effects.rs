@@ -1650,6 +1650,30 @@ fn linear_averages_real_light_in_every_blur() {
 }
 
 #[test]
+fn a_linear_blur_before_a_large_cube_averages_light_and_then_grades_it() {
+    if !have_gpu() {
+        return;
+    }
+    let edge = |id: &str| (99..=100).map(|x| i32::from(shot("lut_layer.tsx", id, 0).at(x, 50)[0])).sum::<i32>() / 2;
+    let (plain, lit) = (edge("blur-lut"), edge("blur-lut-linear"));
+    assert!((plain - 127).abs() <= 6, "the inverted middle of the stored values: {plain}");
+    assert!((lit - 67).abs() <= 10, "the inverted middle of the light: {lit}");
+}
+
+#[test]
+fn a_large_cube_leaves_nothing_below_a_turned_or_scaled_layer() {
+    if !have_gpu() {
+        return;
+    }
+    for (id, below) in [("rotated", 64), ("scaled", 50), ("split", 64)] {
+        let frame = shot("lut_layer.tsx", id, 0);
+        assert!(near(frame.at(100, 30), [128, 128, 128, 255], 2), "{id}: the box is drawn: {:?}", frame.at(100, 30));
+        let stray = (0..200).flat_map(|x| (below..100).map(move |y| (x, y))).find(|&(x, y)| frame.at(x, y) != [255; 4]);
+        assert_eq!(stray.map(|(x, y)| (x, y, frame.at(x, y))), None, "{id}: only the page is below the box");
+    }
+}
+
+#[test]
 fn a_wide_linear_blur_of_a_thin_line_fades_without_stripes() {
     if !have_gpu() {
         return;

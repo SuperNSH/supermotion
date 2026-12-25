@@ -565,12 +565,36 @@ fn select_and_step_reject_misuse() {
 }
 
 #[test]
+fn compositions_made_by_the_only_child_of_a_fragment_register_once() {
+    for (id, frames, text) in
+        [("a", 10, "a 0"), ("b", 10, "b 0"), ("c", 20, "c measured 1 0"), ("d", 20, "d measured 1 0")]
+    {
+        let mut driver = start("lone-list.tsx");
+        let meta = driver.select(Some(id)).unwrap_or_else(|error| panic!("{id}: {error}"));
+        assert_eq!(meta.duration_in_frames, frames, "{id}");
+        assert_eq!(step_texts(&mut driver, 0), [text]);
+        assert_eq!(step_texts(&mut driver, 1), [text.replace(" 0", " 1")]);
+        assert_eq!(driver.audio_clips().len(), 1, "{id}: one sound");
+    }
+
+    let mut driver = start("lone-list.tsx");
+    driver.resolve_compositions(None).expect("resolves c and d");
+    let listed: Vec<(String, u32)> =
+        driver.compositions().into_iter().map(|meta| (meta.id, meta.duration_in_frames)).collect();
+    assert_eq!(listed, [("a", 10), ("b", 10), ("c", 20), ("d", 20)].map(|(id, frames)| (id.to_owned(), frames)));
+    driver.select(Some("c")).expect("selects");
+    assert_eq!(step_texts(&mut driver, 0), ["c measured 1 0"]);
+}
+
+#[test]
 fn duplicate_composition_ids_fail_the_build() {
-    let bundle = compile(&fixture("dup.tsx")).expect("compiles");
-    let error = Driver::start(&bundle, Size::new(Points(WIDTH), Points(HEIGHT)), 1.0, ApproxTextEngine)
-        .err()
-        .expect("two compositions share an id");
-    assert!(matches!(&error, Error::Composition(message) if message.contains("two compositions")), "{error}");
+    for entry in ["dup.tsx", "lone-duplicates.tsx"] {
+        let bundle = compile(&fixture(entry)).expect("compiles");
+        let error = Driver::start(&bundle, Size::new(Points(WIDTH), Points(HEIGHT)), 1.0, ApproxTextEngine)
+            .err()
+            .expect("two compositions share an id");
+        assert!(matches!(&error, Error::Composition(message) if message.contains("two compositions")), "{error}");
+    }
 }
 
 #[test]

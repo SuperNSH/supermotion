@@ -292,6 +292,8 @@ function constantLevel(level: number): (frame: number) => number {
   return () => level;
 }
 
+const FRAME_TOLERANCE = 1e-6;
+
 export type ClipWindow = { start: number; end: number | null };
 
 export function clipWindows(component: string, info: FrameInfo, from: number, durationInFrames: number): ClipWindow[] {
@@ -299,6 +301,12 @@ export function clipWindows(component: string, info: FrameInfo, from: number, du
   if (info.start + shifted < 0) {
     throw new Error(
       `${component} starts at frame ${info.start + shifted}, before the composition's first frame: a <Sequence> inside a trimBefore sequence whose from is below the trim starts in the frames the trim skips`,
+    );
+  }
+  const visibleFrom = info.visibleFrom ?? 0;
+  if (info.start + shifted < visibleFrom - FRAME_TOLERANCE) {
+    throw new Error(
+      `${component} starts at frame ${info.start + shifted}, before the <Sequence> around it shows, at frame ${visibleFrom}: a <Sequence> whose from is below an enclosing trimBefore, or below 0, starts in frames that are skipped; start the sound later or leave it out`,
     );
   }
   if (!info.looped) {

@@ -2,7 +2,7 @@ type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
 
 type JsonObject = { [key: string]: Json };
 
-type Read<T> = (value: unknown, path: string) => T;
+type Read<T> = (value: unknown, path: string, partial?: boolean) => T;
 
 type Common<T> = {
   readonly default?: T;
@@ -22,7 +22,7 @@ type ArrayOptions<T> = Common<T[]> & { readonly minItems?: number; readonly maxI
 export interface SchemaType<T, Optional extends boolean = false> {
   readonly optional: Optional;
   readonly fallback: { readonly value: T } | undefined;
-  parse(value: unknown, path?: string): T;
+  parse(value: unknown, path?: string, partial?: boolean): T;
   describe(): JsonObject;
 }
 
@@ -132,7 +132,7 @@ function build<T>(label: string, kind: JsonObject, read: Read<T>, common: Common
   return {
     optional: false,
     fallback,
-    parse: (value: unknown, path: string = DEFAULT_PATH): T => read(value, path),
+    parse: (value: unknown, path: string = DEFAULT_PATH, partial = false): T => read(value, path, partial),
     describe: (): JsonObject => ({
       ...kind,
       ...(description === undefined ? {} : { description }),
@@ -408,7 +408,7 @@ function objectSchema<F extends ObjectFields>(fields: F, options: Common<SchemaV
     schemas[name] = field;
     properties[name] = { ...field.describe(), required: !field.optional && field.fallback === undefined };
   }
-  const read: Read<SchemaValue<F>> = (value, path) => {
+  const read: Read<SchemaValue<F>> = (value, path, partial) => {
     if (!isRecord(value)) throw new Error(`${path} must be an object, got ${show(value)}`);
     const out: Record<string, unknown> = { ...value };
     for (const name of Object.keys(schemas)) {
@@ -421,7 +421,7 @@ function objectSchema<F extends ObjectFields>(fields: F, options: Common<SchemaV
         out[name] = field.fallback.value;
       } else if (field.optional) {
         delete out[name];
-      } else {
+      } else if (!partial) {
         throw new Error(`${fieldPath} is required`);
       }
     }

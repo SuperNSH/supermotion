@@ -59,6 +59,8 @@ const SILENCE_RATE: u32 = 8000;
 const SILENT_PEAK: f32 = 1e-4;
 const SNAPSHOT_PAD: f32 = 24.0;
 const ID_COLORS: [[u8; 3]; 4] = [[255, 64, 129], [0, 230, 118], [41, 182, 246], [255, 214, 0]];
+const ONE_TEXT: &str = "supermotion:text";
+const SCENE_OF: &str = "supermotion:scene:";
 const SMALL_TEXT_SHARE: f32 = 0.02;
 const MIN_CONTRAST: f64 = 3.0;
 const VISIBLE_OPACITY: f32 = 0.05;
@@ -1110,14 +1112,35 @@ struct Zones {
     caption_zone: Option<f32>,
 }
 
+#[derive(Clone)]
+struct Holder {
+    layer: usize,
+    node: u32,
+    name: Arc<str>,
+}
+
+impl Holder {
+    fn overlaps_by_design(&self, other: &Self) -> bool {
+        let same_node = self.node == other.node;
+        self.layer == other.layer
+            && self.name == other.name
+            && if same_node { &*self.name == ONE_TEXT } else { self.name.starts_with(SCENE_OF) }
+    }
+}
+
 struct Visible {
     text: String,
     node: Option<String>,
     opacity: f32,
     bounds: Option<Edges>,
+    holders: Vec<Holder>,
 }
 
 impl Visible {
+    fn overlaps_by_design(&self, other: &Self) -> bool {
+        self.holders.iter().any(|a| other.holders.iter().any(|b| a.overlaps_by_design(b)))
+    }
+
     fn node(&self) -> String {
         self.node.clone().unwrap_or_else(|| node_name(&self.text))
     }
@@ -1155,6 +1178,7 @@ fn check_text(
                 node: place.node.clone(),
                 opacity: place.opacity,
                 bounds: shown_ink.or(shown),
+                holders: place.holders.clone(),
             });
         }
         if place.size < SMALL_TEXT_SHARE * canvas.height {
@@ -1278,6 +1302,9 @@ fn overlaps(visible: &[Visible]) -> Vec<(usize, usize, Edges)> {
                 continue;
             };
             if a.text == b.text || a.opacity < OVERLAP_OPACITY || b.opacity < OVERLAP_OPACITY {
+                continue;
+            }
+            if a.overlaps_by_design(b) {
                 continue;
             }
             let shared = ab.intersect(bb);
@@ -1721,6 +1748,7 @@ struct TextPlace {
     bounds: Option<Edges>,
     ink_bounds: Option<Edges>,
     clip: Option<Edges>,
+    holders: Vec<Holder>,
 }
 
 impl TextPlace {
@@ -1728,7 +1756,7 @@ impl TextPlace {
         self.node.clone().unwrap_or_else(|| node_name(&self.text))
     }
 
-    fn new(item: &TextItem, pose: Pose, node: Option<String>) -> Self {
+    fn new(item: &TextItem, pose: Pose, node: Option<String>, holders: Vec<Holder>) -> Self {
         let color = text_color(item);
         let bounds = pose
             .exact
@@ -1744,6 +1772,7 @@ impl TextPlace {
             bounds,
             ink_bounds,
             clip: pose.clip,
+            holders,
         }
     }
 }
@@ -1809,15 +1838,20 @@ pub(crate) fn split_text(item: &TextItem) -> Option<SplitText<'_>> {
     split.then_some((item.text.text.as_str(), item.origin.x, item.origin.y))
 }
 
-fn text_places(list: &DisplayList, node: Option<&str>) -> Vec<TextPlace> {
+fn holders_of(list: &DisplayList, item: usize, layer: usize) -> Vec<Holder> {
+    let holding = list.named().iter().filter(|named| named.items.contains(&item));
+    holding.map(|named| Holder { layer, node: named.id, name: Arc::clone(&named.name) }).collect()
+}
+
+fn text_places(list: &DisplayList, layer: usize, node: Option<&str>) -> Vec<TextPlace> {
     let mut places: Vec<TextPlace> = Vec::new();
     let mut last = None;
-    placed(list, |item, pose| {
+    placed(list, |index, item, pose| {
         let DisplayItem::Text(text) = item else { return };
         if text.outline.is_some() {
             return;
         }
-        let place = TextPlace::new(text, pose, node.map(str::to_owned));
+        let place = TextPlace::new(text, pose, node.map(str::to_owned), holders_of(list, index, layer));
         let split = split_text(text);
         match places.last_mut().filter(|_| split.is_some() && split == last) {
             Some(shown) if place.opacity > shown.opacity => *shown = place,
@@ -1829,10 +1863,10 @@ fn text_places(list: &DisplayList, node: Option<&str>) -> Vec<TextPlace> {
     places
 }
 
-fn placed<'a>(list: &'a DisplayList, mut visit: impl FnMut(&'a DisplayItem, Pose)) {
+fn placed<'a>(list: &'a DisplayList, mut visit: impl FnMut(usize, &'a DisplayItem, Pose)) {
     let mut saved: Vec<Pose> = Vec::new();
     let mut pose = Pose::ROOT;
-    for item in list.items() {
+    for (index, item) in list.items().iter().enumerate() {
         match item {
             DisplayItem::SaveLayerAlpha { alpha } | DisplayItem::SaveLayerBlend { alpha, .. } => {
                 saved.push(pose);
@@ -1851,7 +1885,7 @@ fn placed<'a>(list: &'a DisplayList, mut visit: impl FnMut(&'a DisplayItem, Pose
             DisplayItem::ClipRect(rect) => pose.clip_to(pose.xf.edges(*rect)),
             DisplayItem::ClipRRect { rect, .. } => pose.clip_to(pose.xf.edges(*rect)),
             DisplayItem::ClipPath { .. } => pose.exact = false,
-            other => visit(other, pose),
+            other => visit(index, other, pose),
         }
     }
 }
@@ -1868,7 +1902,7 @@ pub struct ElementId {
 pub(crate) fn element_boxes(list: &DisplayList) -> Vec<(&'static str, String, Edges)> {
     let mut boxes = Vec::new();
     let mut boxed = None;
-    placed(list, |item, pose| {
+    placed(list, |_, item, pose| {
         let split = match item {
             DisplayItem::Text(text) => split_text(text),
             _ => None,
@@ -2123,8 +2157,8 @@ impl Session {
     fn overlay(&mut self, frame: u32, canvas: Size, places: &mut Vec<TextPlace>) -> Result<DisplayList, Error> {
         let mut overlay = DisplayList::new(canvas, self.scale, Rgba::TRANSPARENT);
         let Some(studio) = &mut self.studio else { return Ok(overlay) };
-        for (name, part) in studio.each(frame)? {
-            places.extend(text_places(&part, Some(&name)));
+        for (index, (name, part)) in studio.each(frame)?.into_iter().enumerate() {
+            places.extend(text_places(&part, index + 1, Some(&name)));
             for item in part.items() {
                 overlay.push(item.clone());
             }
@@ -2145,7 +2179,7 @@ impl Session {
         let Some((list, _)) = stepped.parts.first() else {
             return Err(Error::engine(format!("frame {index} has no display list")));
         };
-        let mut places = text_places(list, None);
+        let mut places = text_places(list, 0, None);
         let overlay = self.overlay(index, list.size(), &mut places)?;
         let stepped = if overlay.is_empty() { stepped } else { studio_edits::stepped_with(&stepped, &overlay) };
         let image = self.painter.paint(&stepped)?;
@@ -2817,7 +2851,8 @@ mount(() => <Composition id="moving" width={120} height={60} fps={30} durationIn
     }
 
     fn shown(text: &str, opacity: f32, left: f32, top: f32, right: f32, bottom: f32) -> Visible {
-        Visible { text: text.to_owned(), node: None, opacity, bounds: Some(Edges { left, top, right, bottom }) }
+        let bounds = Some(Edges { left, top, right, bottom });
+        Visible { text: text.to_owned(), node: None, opacity, bounds, holders: Vec::new() }
     }
 
     #[test]
@@ -3408,12 +3443,14 @@ mount(() => <Composition id="scene" width={{200}} height={{100}} fps={{10}} dura
                 node: None,
                 bounds: Some(Edges { left: 100.0, top: 40.0, right: 107.9, bottom: 50.0 }),
                 opacity: 1.0,
+                holders: Vec::new(),
             },
             Visible {
                 text: "]".to_owned(),
                 node: None,
                 bounds: Some(Edges { left: 107.0, top: 40.0, right: 110.45, bottom: 50.0 }),
                 opacity: 1.0,
+                holders: Vec::new(),
             },
         ];
         assert!(overlaps(&visible).is_empty(), "a 0.9px hinting sliver on a 1-char token is not a text collision");

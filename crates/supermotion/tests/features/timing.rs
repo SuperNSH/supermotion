@@ -6,8 +6,8 @@ use std::{
 
 use nsh_core::{ApproxTextEngine, Points, Size};
 use supermotion::{
-    Driver, Extensions, FrameBound, FrameSpan, FramesJob, RenderJob, StillJob, compile, compositions_with, render,
-    render_frames, render_still,
+    Driver, Extensions, FrameBound, FrameRange, FrameSpan, FramesJob, RenderJob, StillJob, compile, compositions_with,
+    render, render_frames, render_still,
 };
 
 fn fixture(name: &str) -> PathBuf {
@@ -69,6 +69,27 @@ fn still_in(
     let mut pixels = vec![0; reader.output_buffer_size().expect("a size")];
     reader.next_frame(&mut pixels).expect("pixels");
     Ok(Picture { width: summary.width as usize, pixels })
+}
+
+fn nested(kind: &str, first: u32, last: u32) -> Vec<Vec<u8>> {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let mut job = FramesJob::new(fixture("nested.tsx"), dir.path().join("frames"));
+    job.frames = Some(FrameRange::new(first, last).expect("a range").into());
+    job.props = Some(serde_json::json!({ "kind": kind }));
+    render_frames(&job, |_| {}).unwrap_or_else(|error| panic!("{kind}: {error}"));
+    let mut files: Vec<PathBuf> = std::fs::read_dir(dir.path().join("frames"))
+        .expect("the frames")
+        .map(|entry| entry.expect("an entry").path())
+        .collect();
+    files.sort();
+    files.iter().map(|path| std::fs::read(path).expect("a frame")).collect()
+}
+
+fn red_bar(png: &[u8]) -> usize {
+    let mut reader = png::Decoder::new(std::io::Cursor::new(png)).read_info().expect("a PNG");
+    let mut pixels = vec![0; reader.output_buffer_size().expect("a size")];
+    let info = reader.next_frame(&mut pixels).expect("pixels");
+    Picture { width: info.width as usize, pixels }.row_count(50, red)
 }
 
 fn near(actual: usize, expected: usize) {
@@ -283,4 +304,103 @@ fn a_sound_that_starts_before_the_composition_is_refused() {
     driver.set_props(serde_json::json!({ "src": tone() })).expect("sets props");
     let error = driver.select(None).and_then(|_| driver.step(0)).expect_err("the clip starts at frame -30");
     assert!(error.to_string().contains("before the composition's first frame"), "{error}");
+}
+
+#[test]
+fn a_lone_child_of_a_sequence_that_shows_later_is_drawn_and_goes_on_time() {
+    let bar = |shown: std::ops::Range<usize>, from: usize| -> Vec<usize> {
+        (0..24).map(|frame| if shown.contains(&frame) { (10 + (frame - from) * 10).min(160) } else { 0 }).collect()
+    };
+    let expected = bar(7..12, 7);
+    let conditions = bar(7..12, 4);
+    let growing = bar(4..24, 4);
+    for (kind, expected) in [
+        ("sequence", &expected),
+        ("component", &expected),
+        ("bare", &expected),
+        ("premounted", &expected),
+        ("bounded", &expected),
+        ("deep", &expected),
+        ("themed", &expected),
+        ("series", &expected),
+        ("loop", &expected),
+        ("if", &conditions),
+        ("each", &conditions),
+        ("function", &conditions),
+        ("function-child", &expected),
+        ("function-child-no-frame", &expected),
+        ("function-child-no-frame-bare", &expected),
+        ("function-child-reads-frame", &growing),
+    ] {
+        let whole = nested(kind, 0, 23);
+        let widths: Vec<usize> = whole.iter().map(|png| red_bar(png)).collect();
+        assert_eq!(&widths, expected, "{kind}: the bar's width on every frame");
+        for first in [5, 9, 13] {
+            assert!(
+                nested(kind, first, 23) == whole[first as usize..],
+                "{kind}: frames {first}-23 differ from the whole render"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_formula_alone_in_a_sequence_is_drawn_from_its_first_frame() {
+    for kind in ["tex", "tex-write", "tex-morph"] {
+        let whole = nested(kind, 0, 11);
+        let blank = &whole[0];
+        let shown: Vec<usize> = (0..12).filter(|&frame| whole[frame] != *blank).collect();
+        let first = if kind == "tex-write" { 5 } else { 4 };
+        assert_eq!(shown, (first..12).collect::<Vec<_>>(), "{kind}: the frames that show the formula");
+        assert!(nested(kind, 6, 11) == whole[6..], "{kind}: frames 6-11 differ from the whole render");
+    }
+}
+
+#[test]
+fn a_sound_that_starts_before_the_sequence_around_it_shows_is_refused() {
+    let clips = |kind: &str| {
+        let mut driver = started("audio-before-trim.tsx");
+        driver.set_props(serde_json::json!({ "kind": kind })).expect("sets props");
+        driver.select(None)?;
+        for frame in 0..=20 {
+            driver.step(frame)?;
+        }
+        Ok::<Vec<f64>, supermotion::Error>(driver.audio_clips().iter().map(|clip| clip.start_s * 30.0).collect())
+    };
+    for kind in ["below-trim", "below-zero", "deeper", "frozen", "trail", "transitions", "video"] {
+        let error = clips(kind).expect_err(kind);
+        assert_eq!(error.code(), "ERR_MOTION_ENGINE", "{kind}");
+        assert!(error.to_string().contains("before the <Sequence> around it shows, at frame 10"), "{kind}: {error}");
+    }
+    for (kind, starts) in [
+        ("at-trim", vec![10.0]),
+        ("after-trim", vec![13.0]),
+        ("lagging-trail", vec![10.0]),
+        ("motion-blur", vec![9.75, 10.25]),
+        ("muted-video", vec![]),
+        ("fast-trim", vec![10.0]),
+    ] {
+        assert_eq!(clips(kind).expect(kind), starts, "{kind}: the frames the sounds start at");
+    }
+}
+
+#[test]
+fn a_prop_that_breaks_the_metadata_is_named_by_the_schema() {
+    let error = |props: serde_json::Value| {
+        let error = still("metadata-schema.tsx", 0, Some(props)).expect_err("a prop is wrong");
+        assert_eq!(error.code(), "ERR_MOTION_METADATA");
+        error.to_string()
+    };
+    let text = error(serde_json::json!({ "hold": "x" }));
+    assert!(text.contains("props.hold must be a finite number, got \"x\""), "{text}");
+    assert!(text.contains("durationInFrames NaN"), "{text}");
+    let text = error(serde_json::json!({ "mode": "throw" }));
+    assert!(text.contains("the rows did not load"), "{text}");
+    assert!(!text.contains("props.rows"), "a prop only the metadata gives is not blamed: {text}");
+}
+
+#[test]
+fn a_required_prop_may_come_from_the_metadata() {
+    let picture = still("metadata-schema.tsx", 0, None).expect("renders");
+    near(picture.row_count(20, red), 30);
 }

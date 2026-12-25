@@ -156,6 +156,10 @@ const BLINDS = 10;
 
 const BLUR_REACH = 3;
 
+const OUTGOING = `fn sm_outgoing(uv: vec2f) -> vec4f {
+  return sample_backdrop(uv);
+}`;
+
 const HASH = `struct Uniforms {
   leaving: f32,
   seed: f32,
@@ -163,7 +167,14 @@ const HASH = `struct Uniforms {
 }
 fn hash(p: vec2f) -> f32 {
   return fract(sin(dot(p, vec2f(12.9898, 78.233))) * 43758.5453);
-}`;
+}
+fn crossed(outgoing: vec4f, incoming: vec4f, t: f32) -> vec4f {
+  if (outgoing.a > 0.999 && incoming.a > 0.999) {
+    return mix(outgoing, incoming, t);
+  }
+  return vec4f(incoming.rgb, incoming.a * t);
+}
+${OUTGOING}`;
 
 const SHADER_SOURCES = {
   dissolve: `${HASH}
@@ -173,7 +184,7 @@ fn shade(uv: vec2f) -> vec4f {
   if (uniforms.leaving > 0.5) {
     return select(sample_content(uv), vec4f(0.0), t >= 1.0);
   }
-  return mix(sample_backdrop(uv), sample_content(uv), t);
+  return crossed(sm_outgoing(uv), sample_content(uv), t);
 }`,
   ripple: `${HASH}
 fn shade(uv: vec2f) -> vec4f {
@@ -185,7 +196,7 @@ fn shade(uv: vec2f) -> vec4f {
   if (uniforms.leaving > 0.5) {
     return select(sample_content(warped), vec4f(0.0), t >= 1.0);
   }
-  return mix(sample_backdrop(uv), sample_content(warped), t);
+  return crossed(sm_outgoing(uv), sample_content(warped), t);
 }`,
   swirl: `${HASH}
 fn rotate(v: vec2f, angle: f32) -> vec2f {
@@ -204,7 +215,7 @@ fn shade(uv: vec2f) -> vec4f {
   }
   let incoming = rotate(centre, 3.0 * falloff * (nsh.progress - 1.0)) / nsh.size + vec2f(0.5, 0.5);
   let arriving = clamp(incoming, vec2f(0.0, 0.0), vec2f(1.0, 1.0));
-  return mix(sample_backdrop(uv), sample_content(arriving), nsh.progress);
+  return crossed(sm_outgoing(uv), sample_content(arriving), nsh.progress);
 }`,
   burn: `${HASH}
 fn shade(uv: vec2f) -> vec4f {
@@ -216,8 +227,11 @@ fn shade(uv: vec2f) -> vec4f {
   if (uniforms.leaving > 0.5) {
     return select(sample_content(uv), vec4f(0.0), burnt > 0.5);
   }
-  let base = mix(sample_backdrop(uv), sample_content(uv), burnt);
   let ember = (1.0 - smoothstep(0.0, 0.05, abs(v - front))) * sin(3.14159265 * p);
+  if (ember <= 0.0) {
+    return crossed(sm_outgoing(uv), sample_content(uv), burnt);
+  }
+  let base = mix(sm_outgoing(uv), sample_content(uv), burnt);
   let fire = vec3f(1.0, 0.45, 0.1) * ember * base.a;
   return vec4f(min(base.rgb + fire, vec3f(base.a)), base.a);
 }`,
@@ -233,7 +247,7 @@ fn shade(uv: vec2f) -> vec4f {
   if (uniforms.leaving > 0.5) {
     return select(sample_content(cell), vec4f(0.0), p >= 0.5);
   }
-  return select(sample_backdrop(uv), sample_content(cell), p >= 0.5);
+  return crossed(sm_outgoing(uv), sample_content(cell), step(0.5, p));
 }`,
   glitch: `${HASH}
 fn glitched(uv: vec2f, shift: f32, split: f32) -> vec4f {
@@ -255,7 +269,7 @@ fn shade(uv: vec2f) -> vec4f {
   if (uniforms.leaving > 0.5) {
     return select(glitched(uv, shift, split), vec4f(0.0), switched);
   }
-  return select(sample_backdrop(uv), glitched(uv, shift, split), switched);
+  return crossed(sm_outgoing(uv), glitched(uv, shift, split), select(0.0, 1.0, switched));
 }`,
   whip: `struct Uniforms {
   direction: vec2f,
@@ -273,12 +287,21 @@ fn shade(uv: vec2f) -> vec4f {
   color: vec4f,
 }
 ${leakWgsl("leak")}
+${OUTGOING}
+fn both(outgoing: vec4f, incoming: vec4f, t: f32) -> vec4f {
+  if (outgoing.a > 0.999 && incoming.a > 0.999) {
+    return mix(outgoing, incoming, t);
+  }
+  let shown = incoming.a * t;
+  let kept = outgoing.a * (1.0 - shown);
+  return vec4f((incoming.rgb * shown + outgoing.rgb * kept) / max(shown + kept, 0.0001), shown + kept);
+}
 fn shade(uv: vec2f) -> vec4f {
   let t = smoothstep(0.35, 0.65, nsh.progress);
   if (uniforms.leaving > 0.5) {
     return select(sample_content(uv), vec4f(0.0), t >= 1.0);
   }
-  let base = mix(sample_backdrop(uv), sample_content(uv), t);
+  let base = both(sm_outgoing(uv), sample_content(uv), t);
   let strength = sin(3.14159265 * nsh.progress);
   if (strength <= 0.001) {
     return base;
@@ -384,8 +407,8 @@ function programOf(transition: Transition | undefined, leaving: boolean): Progra
   }
   if (isShaderType(type)) return { source: SHADER_SOURCES[type], uniforms: shaderUniforms };
   if (leaving || !isCustom(type)) return undefined;
-  const source = type.source.replace(/\bsample_from\b/g, "sample_backdrop").replace(/\bsample_to\b/g, "sample_content");
-  return { source, uniforms: () => type.params ?? {} };
+  const body = type.source.replace(/\bsample_from\b/g, "sm_outgoing").replace(/\bsample_to\b/g, "sample_content");
+  return { source: `${body}\n${OUTGOING}\n`, uniforms: () => type.params ?? {} };
 }
 
 function MattePicture(props: { matte: NonNullable<Transition["matte"]> }) {
@@ -566,19 +589,22 @@ export function transitionSeriesDuration(items: TransitionItem[], fps?: number):
   return last.start + last.length;
 }
 
+let seriesCount = 0;
+
 export function transitionSeries(items: TransitionItem[]): JSX.Element[] {
+  const series = seriesCount++;
   const composition = ConfigContext().fps;
   const placed = layOut(items, () => composition);
   return items.map((item, index) => {
     const Item = item.component;
     const slot = placed[index];
     return (
-      <Window index={index} start={slot.start} length={slot.length} enter={slot.enter} leave={slot.leave} item={Item} />
+      <Window series={series} index={index} start={slot.start} length={slot.length} enter={slot.enter} leave={slot.leave} item={Item} />
     );
   });
 }
 
-type WindowProps = Placed & { index: number; item: () => JSX.Element };
+type WindowProps = Placed & { series: number; index: number; item: () => JSX.Element };
 
 function Window(props: WindowProps) {
   const parent = FrameContext();
@@ -595,6 +621,7 @@ function Window(props: WindowProps) {
     animated: parent.animated?.sub(start),
     looped: parent.looped,
     loop: narrowLoop(parent.loop, parent.toAbsolute(start), props.length),
+    visibleFrom: Math.max(parent.visibleFrom ?? 0, parent.toAbsolute(start)),
   };
   const shown = () => parent.frame() >= start && parent.toAbsolute(parent.frame()) < info.end;
   const progress = { progress: () => phaseAt(props, local())?.progress ?? 1 };
@@ -649,7 +676,7 @@ function Window(props: WindowProps) {
         ) : null}
         <If when={shown()}>
           {() => (
-            <View style={outerStyle(phaseAt(props, local()), width, height)}>
+            <View nativeID={`supermotion:scene:${props.series}`} style={outerStyle(phaseAt(props, local()), width, height)}>
               <View style={innerStyle(phaseAt(props, local()), width, height)}>
                 <If when={running() === "idle"}>{() => <Copy item={Item} />}</If>
                 {enterShader !== undefined ? (

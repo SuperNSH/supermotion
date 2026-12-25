@@ -70,6 +70,27 @@ const CAMERA_CASES = {
       <EchoTunnel scale={0}>{() => <Bar />}</EchoTunnel>
     </Plain>
   ),
+  "tunnel-element": () => (
+    <Plain>
+      <EchoTunnel>
+        <Bar />
+      </EchoTunnel>
+    </Plain>
+  ),
+  "trail-element": () => (
+    <Plain>
+      <Trail>
+        <Bar />
+      </Trail>
+    </Plain>
+  ),
+  "motion-blur-element": () => (
+    <Plain>
+      <MotionBlurTrail>
+        <Bar />
+      </MotionBlurTrail>
+    </Plain>
+  ),
   "kenburns-series": () => (
     <Plain>
       {transitionSeries([

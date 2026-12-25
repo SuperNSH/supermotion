@@ -1,11 +1,13 @@
+use std::collections::HashSet;
+
 use rapier3d::{
     dynamics::{SoftBodyBuilder, SoftBodyMaterial, SpringCoefficients},
     geometry::ColliderBuilder,
-    math::Vector,
+    math::{Rotation, Vector},
 };
 use serde_json::{Map, Value};
 
-use super::{Group, above_zero, joints, refused, space, space::Space, vector};
+use super::{Group, above_zero, joints, refused, space, space::Space, stand_in, vector};
 use crate::Error;
 
 const KINDS: [Kind; 4] = [Kind::Cloth, Kind::Rope, Kind::Jelly, Kind::Balloon];
@@ -13,6 +15,39 @@ const MAX_PARTICLES: u64 = 10_000;
 const MAX_SEGMENTS: u64 = 200;
 const SHARED_FIELDS: [&str; 7] = ["density", "friction", "stiffness", "damping", "drag", "pins", "attach"];
 const THICKNESS: f32 = 0.02;
+const LINKS: u64 = 20;
+const CELLS: u64 = 3;
+const HALVINGS: u64 = 2;
+
+struct Grid {
+    turn: Rotation,
+    finer: Vector,
+    longest: u64,
+}
+
+impl Grid {
+    fn even(finer: f32, longest: u64) -> Self {
+        Self { turn: Rotation::IDENTITY, finer: Vector::splat(finer), longest }
+    }
+
+    fn cells(turn: Rotation, size: Vector, segments: [u64; 3], usual: u64) -> Self {
+        let counts = Vector::from_array(segments.map(|count| count as f32));
+        let finer = size.max_element() * counts / (size * usual as f32);
+        Self { turn, finer, longest: segments.into_iter().fold(1, u64::max) }
+    }
+}
+
+// why: rapier sizes a spring by the mass at its ends, so a shorter one must be quicker for the whole to stay as stiff.
+fn firmer(along: Vector, finer: Vector) -> f32 {
+    (along * finer).length() / along.length()
+}
+
+fn cell_edges(cells: &[[u32; 4]]) -> Vec<[u32; 2]> {
+    let mut seen = HashSet::new();
+    let corners = [[0, 1], [0, 2], [0, 3], [1, 2], [1, 3], [2, 3]];
+    let edges = cells.iter().flat_map(|cell| corners.map(|[a, b]| [cell[a].min(cell[b]), cell[a].max(cell[b])]));
+    edges.filter(|edge| seen.insert(*edge)).collect()
+}
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Kind {
@@ -166,10 +201,10 @@ fn one(name: &str, kind: Kind, value: &Value, groups: &[Group], particles: &mut 
         }
         Ok(dims.map(|side| side as usize))
     };
-    let (builder, dims, measure) = match kind {
+    let (mut builder, dims, measure, grid) = match kind {
         Kind::Cloth => {
             let [width, height] = sides(&at, fields, "two")?;
-            let [columns, rows] = segments(&at, fields, "two", [20, 20])?;
+            let [columns, rows] = segments(&at, fields, "two", [LINKS; 2])?;
             let (turn, centre) = (turn()?, point("position")?);
             let dims = add([columns + 1, rows + 1, 1])?;
             let builder = SoftBodyBuilder::cloth(
@@ -180,7 +215,8 @@ fn one(name: &str, kind: Kind, value: &Value, groups: &[Group], particles: &mut 
                 dims[1],
             )
             .particle_radius(amount("thickness", THICKNESS)?);
-            (builder, dims, width * height)
+            let grid = Grid::cells(turn, Vector::new(width, height, width), [columns, rows, columns], LINKS);
+            (builder, dims, width * height, grid)
         }
         Kind::Rope => {
             let (from, to) = (point("from")?, point("to")?);
@@ -189,29 +225,30 @@ fn one(name: &str, kind: Kind, value: &Value, groups: &[Group], particles: &mut 
                 return Err(refused(format!("{at}.from and to are the same point")));
             }
             let links = match fields.get("segments") {
-                None => 20,
+                None => LINKS,
                 Some(value) => count(value).ok_or_else(|| {
                     refused(format!("{at}.segments must be a whole number from 1 to {MAX_SEGMENTS}, got {value}"))
                 })?,
             };
             let dims = add([links + 1, 1, 1])?;
             let builder = SoftBodyBuilder::rope(from, to, dims[0]).particle_radius(amount("radius", THICKNESS)?);
-            (builder, dims, length)
+            (builder, dims, length, Grid::even(links as f32 / LINKS as f32, links))
         }
         Kind::Jelly => {
             let size = Vector::from_array(sides(&at, fields, "three")?);
-            let [x, y, z] = segments(&at, fields, "three", [3, 3, 3])?;
+            let [x, y, z] = segments(&at, fields, "three", [CELLS; 3])?;
             let (turn, centre) = (turn()?, point("position")?);
             let dims = add([x + 1, y + 1, z + 1])?;
             let mut builder = SoftBodyBuilder::cuboid(Vector::ZERO, size / 2.0, dims[0], dims[1], dims[2])
                 .particle_radius(amount("thickness", THICKNESS)?);
             builder.positions.iter_mut().for_each(|position| *position = centre + turn * *position);
-            (builder, dims, size.x * size.y * size.z)
+            builder.edges = cell_edges(&builder.cells);
+            (builder, dims, size.x * size.y * size.z, Grid::cells(turn, size, [x, y, z], CELLS))
         }
         Kind::Balloon => {
             let radius = above_zero(&format!("{at}.radius"), fields.get("radius"))?;
             let halvings = match fields.get("segments") {
-                None => 2,
+                None => HALVINGS,
                 Some(value) => value
                     .as_u64()
                     .filter(|halvings| (1..=4).contains(halvings))
@@ -221,22 +258,40 @@ fn one(name: &str, kind: Kind, value: &Value, groups: &[Group], particles: &mut 
             let builder = SoftBodyBuilder::sphere(point("position")?, radius, halvings as usize)
                 .volume_factor(amount("pressure", 1.0)?)
                 .particle_radius(amount("thickness", THICKNESS)?);
-            (builder, dims, 4.0 * std::f32::consts::PI * radius * radius)
+            let finer = 2.0f32.powi(halvings as i32 - HALVINGS as i32);
+            let around = 5 << halvings;
+            (builder, dims, 4.0 * std::f32::consts::PI * radius * radius, Grid::even(finer, around))
         }
     };
     let (stiffness, damping) = if kind == Kind::Jelly { (4.0, 0.2) } else { (30.0, 1.0) };
     let (stiffness, damping) = (amount("stiffness", stiffness)?, from_zero("damping", damping)?);
-    let firm = SpringCoefficients::new(stiffness, damping);
+    let spring = |frequency: f32, scale: f32| SpringCoefficients::new(frequency * scale, damping * scale);
     let tear =
         fields.get("tearStrain").map(|value| above_zero(&format!("{at}.tearStrain"), Some(value))).transpose()?;
-    let limp = SpringCoefficients::new(stiffness / 3.0, damping);
+    let limp = stiffness / 3.0;
+    let edges = builder.edges.iter().map(|edge| (stiffness, edge));
+    let edges = edges.chain(builder.bend_edges.iter().map(|edge| (limp, edge)));
+    let at_rest = |particle: u32| builder.positions[particle as usize];
+    builder.edge_softness = (0..)
+        .zip(edges)
+        .map(|(index, (frequency, &[a, b]))| {
+            let along = grid.turn.inverse() * (at_rest(b) - at_rest(a));
+            (index, spring(frequency, firmer(along, grid.finer)))
+        })
+        .collect();
+    let bulk = if kind == Kind::Jelly { firmer(Vector::ONE, grid.finer) } else { 1.0 };
     let mut builder = builder.mass(amount("density", 1.0)? * measure).material(SoftBodyMaterial {
-        bend_softness: limp,
-        shape_matching_softness: limp,
+        bend_softness: spring(limp, grid.finer.x),
+        volume_softness: spring(stiffness, bulk),
         tear_strain: tear,
-        ..SoftBodyMaterial::uniform(firm)
+        ..SoftBodyMaterial::default()
     });
-    builder.collider_template = Some(ColliderBuilder::ball(0.05).density(0.0).friction(from_zero("friction", 0.5)?));
+    let passes = &mut builder.particle_settings.additional_pgs_iterations;
+    // why: a pull crosses one spring per solver pass, and rapier's few passes only settle about 20 in a row.
+    *passes = (*passes * grid.longest as usize).div_ceil(LINKS as usize).max(*passes);
+    builder.collider_template = Some(
+        ColliderBuilder::ball(0.05).density(0.0).friction(from_zero("friction", 0.5)?).collision_groups(stand_in::SOFT),
+    );
     let entries = |field: &str| match fields.get(field) {
         None => Ok(&[] as &[Value]),
         Some(value) => {

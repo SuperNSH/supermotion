@@ -21,6 +21,7 @@ export type FrameInfo = {
   looped: boolean;
   loop?: LoopSpan;
   depth?: number;
+  visibleFrom?: number;
 };
 
 export type LoopSpan = { length: number; times: number; start: number; end: number; to: number };

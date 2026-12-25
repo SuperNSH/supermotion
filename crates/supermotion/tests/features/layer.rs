@@ -415,6 +415,37 @@ mount(() => <Composition id="path" width={200} height={200} fps={30} durationInF
 }
 
 #[test]
+fn a_matte_object_without_a_picture_names_its_keys() {
+    for (matte, keys) in [
+        (
+            r##"{ mask: <View style={{ width: 40, height: 40, backgroundColor: "#ffffff" }} />, mode: "alpha" }"##,
+            "mask, mode",
+        ),
+        (r##"{ source: "mask.png" }"##, "source"),
+        ("{}", "no keys"),
+    ] {
+        let tsx = format!(
+            r##"import {{ mount, View }} from "nsh";
+import {{ AbsoluteFill, Composition, Layer }} from "supermotion";
+function Scene() {{
+  return (
+    <AbsoluteFill style={{{{ backgroundColor: "#000000" }}}}>
+      <Layer matte={{{matte}}} style={{{{ width: 40, height: 40 }}}}>
+        <View style={{{{ width: 40, height: 40, backgroundColor: "#ff0000" }}}} />
+      </Layer>
+    </AbsoluteFill>
+  );
+}}
+mount(() => <Composition id="matte" width={{40}} height={{40}} fps={{30}} durationInFrames={{1}} component={{Scene}} />);
+"##
+        );
+        let error = render_tsx("matte-key", &tsx).err().unwrap_or_else(|| panic!("{matte}: the matte is refused"));
+        let needle = format!("<Layer>: matte needs element, src or gradient, got {keys}");
+        assert!(error.to_string().contains(&needle), "{matte}: {error}");
+    }
+}
+
+#[test]
 fn node_alpha_luminance_and_inverted_mattes_render_with_gpu() {
     if !have_gpu() {
         return;

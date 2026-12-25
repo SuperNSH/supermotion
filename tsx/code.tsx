@@ -4,6 +4,7 @@ import { graphemes } from "./graphemes";
 import { ConfigContext, FrameContext, isAudioPass } from "./host";
 import { useKit } from "./kit";
 import { styleOf, type StyleProp } from "./style";
+import { ONE_TEXT } from "./text-layout";
 import { ambientStyle, contrastRatio, readableInk, useTheme, type StylePreset } from "./styles";
 
 export type CodeTheme = "dark" | "light" | "dracula" | "nord" | "github" | "monokai";
@@ -459,6 +460,7 @@ function Panel(props: PanelProps): JSX.Element {
   const { layout } = props;
   return (
     <View
+      nativeID={ONE_TEXT}
       style={{
         width: props.width,
         height: props.height,

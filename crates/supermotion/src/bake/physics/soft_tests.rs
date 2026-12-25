@@ -163,6 +163,125 @@ fn an_attachment_waits_for_a_body_that_starts_later() {
     assert!(drift < 0.05, "{drift}");
 }
 
+fn arm_scene(joint: &str, multibody: bool) -> Value {
+    json!({ "ground": true, "bodies": {
+        "base": { "shape": "box", "size": [0.3, 0.3, 0.3], "type": "fixed", "positions": [-1, 2, 0] },
+        "arm": { "shape": "box", "size": [1.6, 0.12, 0.5], "positions": [0, 2, 0] },
+    }, "joints": [{ "type": joint, "a": "base", "b": "arm", "anchorA": [0.15, 0, 0], "anchorB": [-0.85, 0, 0],
+                    "multibody": multibody }] })
+}
+
+#[test]
+fn cloth_and_rope_tied_to_a_link_of_a_chain_stay_tied() {
+    for (joint, within) in [("fixed", 0.02), ("ball", 0.08)] {
+        let [chained, plain] = [true, false].map(|multibody| {
+            let mut spec = arm_scene(joint, multibody);
+            spec["cloth"] = json!({ "flag": { "size": [0.8, 0.8], "position": [0.2, 1.52, 0], "segments": [8, 8],
+                "attach": [{ "point": "top", "to": "arm" }] } });
+            spec["softRope"] = json!({ "cord": { "from": [-0.4, 1.92, 0], "to": [-0.4, 1.3, 0], "segments": 6,
+                "attach": [{ "point": "start", "to": "arm" }] } });
+            soft(spec, 45)
+        });
+        for frame in 0..45 {
+            for (name, corner) in [("flag", 0), ("flag", 72), ("cord", 0)] {
+                let [a, b] = [&chained, &plain].map(|bake| points(bake, name, frame)[corner]);
+                assert!(distance(a, b) < within, "{joint} {name} at {frame}: {a:?} against {b:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_flag_and_a_rope_follow_the_thrown_first_body_of_a_chain() {
+    let bake = soft(
+        json!({ "bodies": {
+            "cart": { "shape": "box", "size": [1, 0.2, 0.6], "positions": [0, 2, 0], "velocity": [3, 4, 0] },
+            "mast": { "shape": "box", "size": [0.1, 1, 0.1], "positions": [0, 2.7, 0] },
+        }, "joints": [{ "type": "fixed", "a": "cart", "b": "mast", "anchorA": [0, 0.15, 0], "anchorB": [0, -0.55, 0],
+                        "multibody": true }],
+        "cloth": { "flag": { "size": [0.6, 0.4], "position": [-0.35, 3, 0], "segments": [6, 4], "density": 0.1,
+            "attach": [{ "point": "right", "to": "mast" }] } },
+        "softRope": { "tow": { "from": [-0.5, 2, 0], "to": [-1, 2, 0], "segments": 6, "density": 0.1,
+            "attach": [{ "point": "start", "to": "cart" }] } } }),
+        30,
+    );
+    let reach = |body: &str, name: &str, tied: usize, frame: u32| {
+        let centre = bake.pose(bake.track(body).expect("a track"), 0, f64::from(frame)).expect("a pose").position;
+        distance(centre, points(&bake, name, frame)[tied])
+    };
+    for (body, name, tied) in [("mast", "flag", 30), ("mast", "flag", 34), ("cart", "tow", 0)] {
+        let first = reach(body, name, tied, 0);
+        for frame in 0..30 {
+            let now = reach(body, name, tied, frame);
+            assert!((now - first).abs() < 0.03, "{name}[{tied}] at {frame}: {now} from {body}, {first} at the start");
+        }
+    }
+}
+
+#[test]
+fn soft_bodies_land_on_a_link_of_a_chain() {
+    let mut spec = arm_scene("fixed", true);
+    spec["jelly"] = json!({ "cube": { "size": [0.4, 0.4, 0.4], "position": [0.45, 2.5, 0] } });
+    spec["balloon"] = json!({ "ball": { "radius": 0.2, "position": [-0.45, 2.5, 0] } });
+    spec["cloth"] = json!({ "sheet": { "size": [0.3, 0.3], "position": [0, 2.3, 0], "rotation": [-90, 0, 0],
+        "segments": [6, 6] } });
+    let bake = soft(spec, 60);
+    for name in ["cube", "ball", "sheet"] {
+        let bottom = lowest(&points(&bake, name, 59));
+        assert!(bottom > 2.0, "{name} fell through the arm to {bottom}");
+    }
+}
+
+#[test]
+fn a_falling_limb_is_caught_by_a_cloth() {
+    let limb = |y: f64| json!({ "shape": "box", "size": [0.2, 0.4, 0.2], "positions": [0, y, 0] });
+    let bake = soft(
+        json!({ "ground": true,
+            "cloth": { "net": { "size": [2, 2], "position": [0, 1, 0], "rotation": [-90, 0, 0], "segments": [16, 16],
+                "pins": ["left", "right", "top", "bottom"] } },
+            "bodies": { "body": limb(1.9), "leg": limb(1.45) },
+            "joints": [{ "type": "hinge", "a": "body", "b": "leg", "anchorA": [0, -0.225, 0], "anchorB": [0, 0.225, 0],
+                         "multibody": true }],
+        }),
+        90,
+    );
+    for name in ["body", "leg"] {
+        let at = bake.pose(bake.track(name).expect("a track"), 0, 89.0).expect("a pose").position;
+        assert!(at[1] > 0.6, "{name} fell through the net to {at:?}");
+    }
+}
+
+#[test]
+fn a_cloth_far_away_leaves_a_chain_and_a_car_alone() {
+    let wheels: Vec<Value> = [-0.75, 0.75]
+        .iter()
+        .flat_map(|x| [-0.65, 0.65].map(|z| json!({ "position": [x, -0.1, z], "radius": 0.3 })))
+        .collect();
+    let mut spec = json!({ "ground": true, "wind": [{ "type": "wind", "x": 1, "y": 0 }], "bodies": {
+        "base": { "shape": "sphere", "radius": 0.1, "type": "fixed", "positions": [0, 3, 0] },
+        "one": { "shape": "box", "size": [0.5, 0.1, 0.3], "positions": [0.3, 3, 0], "drag": 0.01 },
+        "two": { "shape": "box", "size": [0.5, 0.1, 0.3], "positions": [0.85, 3, 0], "drag": 0.01 },
+        "car": { "shape": "box", "size": [2, 0.4, 1.1], "positions": [-4, 0.8, 5], "density": 100 },
+        "mast": { "shape": "box", "size": [0.1, 1, 0.1], "positions": [-4, 1.55, 5], "density": 100 },
+    }, "joints": [
+        { "type": "ball", "a": "base", "b": "one", "anchorB": [-0.3, 0, 0], "multibody": true },
+        { "type": "ball", "a": "one", "b": "two", "anchorA": [0.275, 0, 0], "anchorB": [-0.275, 0, 0], "multibody": true },
+        { "type": "fixed", "a": "car", "b": "mast", "anchorA": [0, 0.25, 0], "anchorB": [0, -0.5, 0], "multibody": true },
+    ], "vehicle": { "chassis": "car", "wheels": wheels, "throttle": [{ "frame": 0, "value": 2.5 }] } });
+    let alone = soft(spec.clone(), 60);
+    spec["cloth"] =
+        json!({ "far": { "size": [0.4, 0.4], "position": [20, 1.5, 0], "segments": [2, 2], "pins": ["top"] } });
+    let beside = soft(spec, 60);
+    for name in ["one", "two", "car", "mast"] {
+        for frame in 0..60 {
+            let [a, b] = [&beside, &alone].map(|bake| {
+                bake.pose(bake.track(name).expect("a track"), 0, f64::from(frame)).expect("a pose").position
+            });
+            assert!(distance(a, b) < 0.03, "{name} at {frame}: {a:?} against {b:?}");
+        }
+    }
+}
+
 #[test]
 fn a_jelly_squashes_when_it_lands_and_springs_back() {
     let bake = soft(json!({ "ground": true, "jelly": { "cube": { "size": [1, 1, 1], "position": [0, 1.5, 0] } } }), 90);
@@ -213,7 +332,7 @@ fn a_soft_scene_bakes_the_committed_bytes_on_every_system() {
     assert_eq!(bake(spec, 45).expect("bakes").1, file, "two runs on one machine");
     assert_eq!(
         blake3::hash(&file).to_hex().as_str(),
-        "866c89c579aa82fb17f5a67e01f1009948e23b4c7ca77171d55b617e3d94ba1b"
+        "04107b4eae73fe47ba17b247d92d654fe831ceb15adea61f58d949d0278568e2"
     );
 }
 
@@ -355,6 +474,69 @@ fn a_strip_without_tear_strain_only_stretches() {
     assert_eq!(bake.track("strip").expect("a track").items, 105);
     let message = self::bake(pulled_strip(json!({ "tearStrain": 0 })), 1).expect_err("refused").to_string();
     assert_eq!(message, "ERR_MOTION_INVALID: physics: cloth.strip.tearStrain must be above 0, got 0");
+}
+
+#[test]
+fn a_cloth_hangs_the_same_at_any_segments() {
+    let lows = [[12, 12], [20, 20], [12, 40], [40, 12], [12, 120]].map(|segments| {
+        let bake = soft(
+            json!({ "cloth": { "sheet": { "size": [1.2, 1.6], "position": [0, 2, 0], "segments": segments,
+                "tearStrain": 0.4, "pins": ["top"] } } }),
+            45,
+        );
+        assert!(bake.events().is_empty(), "{segments:?} tore under its own weight");
+        [10, 20, 30, 44].map(|frame| lowest(&points(&bake, "sheet", frame)))
+    });
+    for low in lows {
+        assert!(low.iter().zip(lows[1]).all(|(a, b)| (a - b).abs() < 0.1), "{lows:?}");
+    }
+}
+
+#[test]
+fn a_jelly_stands_as_tall_at_any_segments() {
+    let heights = [[3, 3, 3], [2, 2, 2], [3, 8, 3], [8, 8, 8]].map(|segments| {
+        let bake = soft(
+            json!({ "ground": true, "jelly": { "cube": { "size": [0.6, 0.6, 0.6], "position": [0, 0.34, 0],
+                "segments": segments } } }),
+            60,
+        );
+        [15, 59].map(|frame| {
+            let at = points(&bake, "cube", frame);
+            highest(&at) - lowest(&at)
+        })
+    });
+    assert!(heights.iter().flatten().all(|height| *height > 0.36), "{heights:?}");
+}
+
+#[test]
+fn a_soft_rope_and_a_balloon_keep_their_size_at_any_segments() {
+    let lengths = [20, 5, 160].map(|segments| {
+        let bake = soft(
+            json!({ "softRope": { "cord": { "from": [0, 4, 0], "to": [1.5, 4, 0], "segments": segments,
+                "pins": ["start"] } } }),
+            45,
+        );
+        [15, 30, 44].map(|frame| -> f32 {
+            points(&bake, "cord", frame).windows(2).map(|pair| distance(pair[0], pair[1])).sum()
+        })
+    });
+    for length in lengths {
+        assert!(length.iter().zip(lengths[0]).all(|(a, b)| (a - b).abs() < 0.05), "{lengths:?}");
+    }
+    let heights = [2, 1, 3].map(|segments| {
+        let bake = soft(
+            json!({ "ground": true, "balloon": { "ball": { "radius": 0.4, "position": [0, 0.8, 0],
+                "segments": segments } } }),
+            60,
+        );
+        [15, 59].map(|frame| {
+            let at = points(&bake, "ball", frame);
+            highest(&at) - lowest(&at)
+        })
+    });
+    for height in heights {
+        assert!(height.iter().zip(heights[0]).all(|(a, b)| (a - b).abs() < 0.05), "{heights:?}");
+    }
 }
 
 #[test]

@@ -34,7 +34,7 @@ mount(() => <Composition id="main" width={1920} height={1080} fps={30} durationI
 | export | props | behaviour |
 |---|---|---|
 | `<Composition>` | `id: string`, `width: number`, `height: number`, `fps: number`, `durationInFrames: number`, `component: (props) => JSX`, `defaultProps?: object`, `seed?: number`, `background?: string`, `motionBlur?: { samples: number; shutterAngle?: number }`, `audio?: { loudness?: number }`, `schema?: SchemaType`, `calculateMetadata?: ({ props, media }) => …` | Registers the composition when it mounts and renders `component` only while the driver has selected this `id`. `defaultProps` are merged under the renderer's props (`supermotion render --props`, `Driver::set_props`), which win. `seed` reseeds `Math.random`; the last composition with a seed wins. `background` is what the scene is cleared to (default `"#000000"`; see [backgrounds and alpha](#backgrounds-and-alpha)). `motionBlur` averages sub-frames across the shutter (see [motion blur](#motion-blur)). `calculateMetadata` returns `durationInFrames`, `fps`, `width`, `height` and `props` before the first frame; `media(src)` probes a file. `audio.loudness` sets the gain of the whole mix so that it has that integrated loudness in LUFS, from -70 to -5 (see the audio reference). The gain stops where the true peak reaches -1.5 dBTP, and the render then warns with the loudness it got. `schema` checks the merged props and fills their defaults (see [data](../skills/supermotion/reference/api.md)). See [timing](../skills/supermotion/reference/api.md). |
-| `<Sequence>` | `from?: number` (default 0), `durationInFrames?: number`, `trimBefore?: number`, `playbackRate?: number`, `premountFor?: number`, `postmountFor?: number`, `layout?: "absolute-fill" \| "none"`, `name?: string`, `children: JSX \| (frame: () => number) => JSX` | Mounts its children only while the composition's frame is in `from..from + durationInFrames`. Components inside it see the rebased frame when they call `useCurrentFrame()`; JSX children are evaluated in the parent's scope, so an inline expression still reads the parent frame (same as Remotion). A function child is called inside the sequence, untracked, with its frame accessor (read `frame()` inside JSX), so `{(frame) => <Text>{`${frame()}`}</Text>}` reads the local frame. `trimBefore` skips that many frames of the sequence's own timeline before its first frame, and `playbackRate` plays it that many times faster (2) or slower (0.5); nested rates multiply. `premountFor` mounts the children that many frames early and `postmountFor` keeps them that many frames late, transparent and on the sequence's first or last frame. `layout="none"` drops the full-size wrapper so the children take part in the parent's layout. See [timing](../skills/supermotion/reference/api.md#timing--calculatemetadata). |
+| `<Sequence>` | `from?: number` (default 0), `durationInFrames?: number`, `trimBefore?: number`, `playbackRate?: number`, `premountFor?: number`, `postmountFor?: number`, `layout?: "absolute-fill" \| "none"`, `name?: string`, `children: JSX \| (frame: () => number) => JSX` | Mounts its children only while the composition's frame is in `from..from + durationInFrames`. Components inside it see the rebased frame when they call `useCurrentFrame()`; JSX children are evaluated in the parent's scope, so an inline expression still reads the parent frame (same as Remotion). A function child with a parameter is called inside the sequence, untracked, with its frame accessor (read `frame()` inside JSX), so `{(frame) => <Text>{`${frame()}`}</Text>}` reads the local frame; one without parameters runs again when a value it reads changes. `trimBefore` skips that many frames of the sequence's own timeline before its first frame, and `playbackRate` plays it that many times faster (2) or slower (0.5); nested rates multiply. `premountFor` mounts the children that many frames early and `postmountFor` keeps them that many frames late, transparent and on the sequence's first or last frame. `layout="none"` drops the full-size wrapper so the children take part in the parent's layout. See [timing](../skills/supermotion/reference/api.md#timing--calculatemetadata). |
 | `<AbsoluteFill>` | `style?: ViewStyle` | A view covering the whole composition, for stacking layers. |
 | `<Still>` | `id`, `width`, `height`, `component`, `defaultProps?`, `seed?`, `background?`, `motionBlur?` | A `<Composition>` of one frame at 30 fps (`durationInFrames={1}`), for a poster or a thumbnail. `supermotion still` renders it and `compositions` lists it. |
 | `<Loop>` | `durationInFrames: number`, `times?: number`, `children` | Plays its children `times` passes (unset: for the whole enclosing range). Each pass has a local frame from 0 that wraps at `durationInFrames`; `useCurrentFrame()` and `useAnimatedFrame()` wrap with it. `durationInFrames` and `times` (when set) are positive integers. `<Audio>` and `<Video>` sound inside a loop posts one clip per pass, at most 1000 passes. |
@@ -322,10 +322,10 @@ const wipe: TransitionShader = {
 { durationInFrames: 40, transition: { type: wipe, timing: linearTiming({ durationInFrames: 20 }) }, component: () => <Body /> }
 ```
 
-The program runs on the incoming scene, so the outgoing one is read from what is behind it. Inside a parent with
-opacity or a filter it cannot be seen, and the background behind the series is part of it. Where the program returns
-transparent pixels, the outgoing scene shows through. The render fails when the source does not compile or reads
-`nsh.time`; a shader transition takes no `direction`.
+The program runs on the incoming scene, so the outgoing one is read from what is behind it, and the background behind
+the series is part of it. Inside a parent with opacity, a filter, a blend mode or a mask, only what that parent draws is
+part of it. Where the program returns transparent pixels, the outgoing scene shows through. The render fails when the
+source does not compile or reads `nsh.time`; a shader transition takes no `direction`.
 
 ## Captions
 
@@ -488,9 +488,8 @@ Behaviour:
   is rendered at a lower scale and stretched over the box.
 - `ShaderEffect` and `ScreenEffect` read their children (or the whole frame) as premultiplied pixels. Their output replaces
   the children; the box's own background stays underneath.
-- `sample_backdrop` reads the pixels of the surface behind the box before the box draws. It does not see content
-  inside an enclosing opacity or filter layer, and under a rotated or scaled box it reads the axis-aligned rectangle
-  the box's corner maps to.
+- `sample_backdrop` reads the pixels of the surface behind the box before the box draws, in their place when the box or a
+  parent is scaled or rotated. It does not see content inside an enclosing opacity or filter layer.
 - `onReady` fires once per source, before the next frame is built; a change it makes shows from that frame on. A program
   the GPU refuses fails the render.
 - A program that does not compile is reported as a warning and its view shows its children; a program the GPU refuses,

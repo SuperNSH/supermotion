@@ -244,9 +244,10 @@ pub fn scaffold_styled(
     style: Option<Style>,
 ) -> Result<Scaffold, Error> {
     let video = styled(&frame(template.source(aspect), aspect), style);
+    let config = NSH_JSON.replacen('{', "{\n  \"entry\": \"video.tsx\",", 1);
     let files = [
         ("video.tsx", video.as_str()),
-        ("nsh.json", NSH_JSON),
+        ("nsh.json", config.as_str()),
         ("README.md", README),
         (".gitignore", GITIGNORE),
         (types::TSCONFIG, types::own_tsconfig()),

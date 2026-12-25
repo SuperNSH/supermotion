@@ -19,8 +19,8 @@ use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use skia_safe::{
     AlphaType, BlendMode, Blender, Canvas, ClipOp, Color, Color4f, ColorType, Data, FilterMode, IRect, Image,
     ImageInfo, M44, MaskFilter, Matrix as SkMatrix, MipmapMode, Paint as SkPaint, PaintJoin, PaintStyle, PathBuilder,
-    PathDirection, PathFillType, Point as SkPoint, RRect, Rect as SkRect, RuntimeEffect, SamplingOptions, Surface,
-    TileMode, Vector,
+    PathDirection, PathFillType, Point as SkPoint, RRect, Rect as SkRect, RoundOut, RuntimeEffect, SamplingOptions,
+    Surface, TileMode, Vector,
     canvas::SaveLayerRec,
     color_filters,
     gradient::{Colors as GradientColors, Gradient, Interpolation, interpolation::InPremul, shaders},
@@ -35,7 +35,7 @@ use crate::{
     canvas::{self, SvgImage},
     decode::decode_srgb,
     fonts::{FontRegistry, FontSet},
-    gpu::{Gpu, NO_ADAPTER, Picture, RenderedFrame, picture_size},
+    gpu::{Gpu, MAX_SIDE, NO_ADAPTER, Picture, RenderedFrame, picture_size},
     gpu_blend::{BATCH, Batch, Resolve},
     gpu_context::{SharedGpuContext, paint_text},
     gpu_filter::{self, FilterTile},
@@ -55,6 +55,8 @@ const MIN_PREFIX_LEN: usize = 4;
 const FROM_PICTURES: usize = 4;
 const SOFT_DEVICE_SIGMA: f32 = 4.0;
 const MAX_MASK_PIXELS: f32 = 8192.0 * 8192.0;
+const UPRIGHT: f32 = 1e-3;
+const OUTGOING_SCENE: &str = "fn sm_outgoing(";
 static CACHE_LIMITS: Once = Once::new();
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -75,10 +77,24 @@ struct PrefixSnapshot {
     skipped: usize,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+struct Place {
+    x: f32,
+    y: f32,
+    zoom: (f32, f32),
+}
+
+struct Fitted<'a> {
+    item: Cow<'a, scene::ShaderItem>,
+    matrix: SkMatrix,
+    place: Place,
+    area: SkRect,
+}
+
 struct FromPicture {
     list: Arc<DisplayList>,
     size: (u32, u32),
-    offset_bits: u32,
+    place: Place,
     clear: scene::Rgba,
     frame: RenderedFrame,
 }
@@ -147,6 +163,7 @@ pub struct Painter {
     skipped: usize,
     gpu: Option<Arc<Gpu>>,
     backdrops: Vec<RenderedFrame>,
+    page: Option<(Surface, (i32, i32))>,
     prefix_cache: Option<PrefixSnapshot>,
     prev_list: Option<PrevDisplayList>,
     prefix_hits: usize,
@@ -193,6 +210,7 @@ impl Painter {
             skipped: 0,
             gpu: None,
             backdrops: Vec::new(),
+            page: None,
             prefix_cache: None,
             prev_list: None,
             prefix_hits: 0,
@@ -813,6 +831,11 @@ impl Painter {
         let mut rest = items;
         while let Some((item, after)) = rest.split_first() {
             rest = after;
+            if let Some(end) = transition_group(item, after) {
+                self.draw_apart(canvas, item, &after[..end])?;
+                rest = &after[end + 1..];
+                continue;
+            }
             match item {
                 DisplayItem::SaveLayerShader { item } => {
                     let end = layer_end(after).ok_or_else(|| RenderError::shader("a shader layer is never closed"))?;
@@ -893,16 +916,7 @@ impl Painter {
                 DisplayItem::Text(text) => self.draw_text(canvas, text),
                 DisplayItem::Image(image) => self.draw_image(canvas, image),
                 DisplayItem::SaveLayerBlend { alpha, blend } => {
-                    let mut paint = SkPaint::default();
-                    paint.set_alpha_f(alpha.clamp(0.0, 1.0));
-                    match blend {
-                        LayerBlend::Css(nsh_core::BlendMode::PlusDarker) => {
-                            paint.set_blender(self.plus_darker.clone());
-                        }
-                        blend => {
-                            paint.set_blend_mode(sk_blend(*blend));
-                        }
-                    }
+                    let paint = self.blend_paint(*alpha, *blend);
                     // why: DstIn erases what is below wherever the layer is empty, so a matte must cover the whole clip.
                     let straight = canvas.local_to_device_as_3x3().is_scale_translate();
                     let bounds = (*blend == LayerBlend::Css(nsh_core::BlendMode::Normal)
@@ -919,6 +933,61 @@ impl Painter {
                 DisplayItem::Canvas(canvas_item) => canvas::draw_canvas(self, canvas, canvas_item),
             }
         }
+        Ok(())
+    }
+
+    fn blend_paint(&self, alpha: f32, blend: LayerBlend) -> SkPaint {
+        let mut paint = SkPaint::default();
+        paint.set_alpha_f(alpha.clamp(0.0, 1.0));
+        match blend {
+            LayerBlend::Css(nsh_core::BlendMode::PlusDarker) => {
+                paint.set_blender(self.plus_darker.clone());
+            }
+            blend => {
+                paint.set_blend_mode(sk_blend(blend));
+            }
+        }
+        paint
+    }
+
+    // why: Skia reads pixels back only from a surface's base layer, so a layer whose pixels are read needs its own.
+    fn draw_apart(&mut self, canvas: &Canvas, group: &DisplayItem, content: &[DisplayItem]) -> Result<(), RenderError> {
+        let mut paint = SkPaint::default();
+        match group {
+            DisplayItem::SaveLayerAlpha { alpha } => {
+                paint.set_alpha_f(alpha.clamp(0.0, 1.0));
+            }
+            DisplayItem::SaveLayerFilter { filters } => {
+                paint.set_image_filter(filter_chain(filters, None));
+            }
+            DisplayItem::SaveLayerBlend { alpha, blend } => paint = self.blend_paint(*alpha, *blend),
+            _ => {}
+        }
+        save_layer(canvas, &paint, None);
+        if let Some(seen) = canvas.device_clip_bounds() {
+            let size = (seen.width(), seen.height());
+            let made = match &mut self.lane {
+                Some(lane) => lane.surface(size),
+                None => raster_n32_premul(size),
+            };
+            let mut surface = made.ok_or(RenderError::Surface { width: size.0 as u32, height: size.1 as u32 })?;
+            let apart = surface.canvas();
+            apart.clear(Color::TRANSPARENT);
+            apart.translate((-seen.left, -seen.top));
+            apart.concat_44(&canvas.local_to_device());
+            let page = self.page.take();
+            self.page = match &page {
+                Some((page, at)) => Some((page.clone(), (at.0 + seen.left, at.1 + seen.top))),
+                // SAFETY: the canvas belongs to a surface that outlives this call; the handle adds its own reference.
+                None => unsafe { canvas.surface() }.map(|page| (page, (seen.left, seen.top))),
+            };
+            let drawn = self.draw_items(apart, content);
+            self.page = page;
+            drawn?;
+            canvas.reset_matrix();
+            canvas.draw_image(surface.image_snapshot(), (seen.left, seen.top), None);
+        }
+        canvas.restore();
         Ok(())
     }
 
@@ -1349,18 +1418,19 @@ impl Painter {
         radii: scene::Radii,
     ) -> Result<(), RenderError> {
         let backdrop = self.take_backdrop(item);
-        let (width, height) = picture_size(item);
+        let fitted = at_device_scale(canvas, item);
+        let (width, height) = picture_size(&fitted.item);
         if width == 0 || height == 0 {
             return Ok(());
         }
-        let frame = self.frame_of(item, None, None, backdrop.as_ref())?;
+        let frame = self.frame_of(&fitted.item, None, None, backdrop.as_ref())?;
         canvas.save();
         clip_rrect(
             canvas,
             SceneRect::new(0.0, 0.0, item.size.width * item.scale, item.size.height * item.scale),
             radii,
         );
-        let drawn = self.draw_frame(canvas, frame, item);
+        let drawn = self.draw_frame(canvas, frame, &fitted);
         canvas.restore();
         drawn
     }
@@ -1373,8 +1443,14 @@ impl Painter {
     }
 
     fn push_backdrop(&mut self, canvas: &Canvas, item: &scene::ShaderItem) -> Result<(), RenderError> {
-        let (width, height) = picture_size(item);
-        let picture = self.snapshot(canvas, item, width, height)?;
+        let mut fitted = at_device_scale(canvas, item);
+        let picture = match self.page.clone().filter(|_| !reads_outgoing(item)) {
+            Some((mut page, at)) => {
+                fitted.matrix.post_translate(at);
+                self.snapshot(page.canvas(), &fitted)?
+            }
+            None => self.snapshot(canvas, &fitted)?,
+        };
         self.backdrops.push(picture);
         Ok(())
     }
@@ -1386,18 +1462,18 @@ impl Painter {
         content: &[DisplayItem],
     ) -> Result<(), RenderError> {
         let backdrop = self.take_backdrop(item);
-        let (width, height) = picture_size(item);
+        let fitted = at_device_scale(canvas, item);
+        let (width, height) = picture_size(&fitted.item);
         if width == 0 || height == 0 {
             return self.draw_items(canvas, content);
         }
-        let offset = item.overflow * item.scale;
-        let picture = self.picture(content, width, height, offset, item.clear, false)?;
+        let picture = self.picture(content, width, height, fitted.place, item.clear, false)?;
         let from = match &item.from {
-            Some(list) => Some(self.transition_from(list, width, height, offset, item.clear)?),
+            Some(list) => Some(self.transition_from(list, width, height, fitted.place, item.clear)?),
             None => None,
         };
-        let frame = self.frame_of(item, Some(&picture), from.as_ref(), backdrop.as_ref())?;
-        self.draw_frame(canvas, frame, item)
+        let frame = self.frame_of(&fitted.item, Some(&picture), from.as_ref(), backdrop.as_ref())?;
+        self.draw_frame(canvas, frame, &fitted)
     }
 
     fn frame_of(
@@ -1433,25 +1509,24 @@ impl Painter {
         list: &Arc<DisplayList>,
         width: u32,
         height: u32,
-        offset: f32,
+        place: Place,
         clear: scene::Rgba,
     ) -> Result<RenderedFrame, RenderError> {
         let size = (width, height);
         let held = self.from_pictures.iter().find(|held| {
             held.size == size
-                && held.offset_bits == offset.to_bits()
+                && held.place == place
                 && held.clear == clear
                 && (Arc::ptr_eq(&held.list, list) || display_list_eq(&held.list, list))
         });
         if let Some(held) = held {
             return Ok(held.frame.clone());
         }
-        let frame = self.picture(list.items(), width, height, offset, clear, true)?;
+        let frame = self.picture(list.items(), width, height, place, clear, true)?;
         if self.from_pictures.len() >= FROM_PICTURES {
             self.from_pictures.remove(0);
         }
-        let offset_bits = offset.to_bits();
-        self.from_pictures.push(FromPicture { list: Arc::clone(list), size, offset_bits, clear, frame: frame.clone() });
+        self.from_pictures.push(FromPicture { list: Arc::clone(list), size, place, clear, frame: frame.clone() });
         Ok(frame)
     }
 
@@ -1460,9 +1535,26 @@ impl Painter {
         items: &[DisplayItem],
         width: u32,
         height: u32,
-        offset: f32,
+        place: Place,
         clear: scene::Rgba,
         kept: bool,
+    ) -> Result<RenderedFrame, RenderError> {
+        self.rasterised(width, height, kept, |painter, canvas| {
+            canvas.clear(Color4f::from(rgba_color(clear)));
+            canvas.translate((place.x, place.y));
+            if place.zoom != (1.0, 1.0) {
+                canvas.scale(place.zoom);
+            }
+            painter.draw_items(canvas, items)
+        })
+    }
+
+    fn rasterised(
+        &mut self,
+        width: u32,
+        height: u32,
+        kept: bool,
+        draw: impl FnOnce(&mut Self, &Canvas) -> Result<(), RenderError>,
     ) -> Result<RenderedFrame, RenderError> {
         let (w, h) = (width as i32, height as i32);
         let resident = self.lane.as_mut().map(|lane| {
@@ -1475,12 +1567,9 @@ impl Painter {
             Some(None) => return Err(RenderError::Surface { width, height }),
             None => (raster_n32_premul((w, h)).ok_or(RenderError::Surface { width, height })?, None),
         };
-        let drawn = {
-            let canvas = surface.canvas();
-            canvas.clear(Color4f::from(rgba_color(clear)));
-            canvas.translate((offset, offset));
-            self.draw_items(canvas, items)
-        };
+        let page = self.page.take();
+        let drawn = draw(self, surface.canvas());
+        self.page = page;
         drawn?;
         if let Some(texture) = texture {
             if !self.lane_mut().hand_back(&mut surface) {
@@ -1497,15 +1586,14 @@ impl Painter {
         Ok(RenderedFrame::Pixels(Picture { width, height, pixels }))
     }
 
-    fn snapshot(
-        &mut self,
-        canvas: &Canvas,
-        item: &scene::ShaderItem,
-        width: u32,
-        height: u32,
-    ) -> Result<RenderedFrame, RenderError> {
-        let offset = item.overflow * item.scale;
-        let corner = canvas.local_to_device_as_3x3().map_point((-offset, -offset));
+    fn snapshot(&mut self, canvas: &Canvas, fitted: &Fitted) -> Result<RenderedFrame, RenderError> {
+        let (width, height) = picture_size(&fitted.item);
+        let offset = fitted.item.overflow * fitted.item.scale;
+        if !fitted.matrix.is_translate() {
+            let to_device = SkMatrix::concat(&fitted.matrix, &SkMatrix::translate((-offset, -offset)));
+            return self.snapshot_through(canvas, &to_device, width, height);
+        }
+        let corner = fitted.matrix.map_point((-offset, -offset));
         let (x0, y0) = (corner.x.round() as i32, corner.y.round() as i32);
         let base = canvas.base_layer_size();
         let (left, top) = (x0.max(0), y0.max(0));
@@ -1528,6 +1616,37 @@ impl Painter {
             }
         }
         Ok(RenderedFrame::Pixels(Picture { width, height, pixels }))
+    }
+
+    fn snapshot_through(
+        &mut self,
+        canvas: &Canvas,
+        to_device: &SkMatrix,
+        width: u32,
+        height: u32,
+    ) -> Result<RenderedFrame, RenderError> {
+        let base = canvas.base_layer_size();
+        let (reach, _) = to_device.map_rect(SkRect::from_wh(width as f32, height as f32));
+        let reach: IRect = reach.with_outset((1.0, 1.0)).round_out();
+        let seen = IRect::intersect(&reach, &IRect::from_size(base));
+        let behind = match (to_device.invert(), seen) {
+            (Some(to_picture), Some(seen)) => {
+                // SAFETY: the canvas belongs to a surface that outlives this call; the handle adds its own reference.
+                let source = unsafe { canvas.surface() };
+                let image = source.and_then(|mut source| source.image_snapshot_with_bounds(seen));
+                Some((image.ok_or(RenderError::Readback { width, height })?, seen, to_picture))
+            }
+            _ => None,
+        };
+        self.rasterised(width, height, false, |_, canvas| {
+            canvas.clear(Color::TRANSPARENT);
+            if let Some((image, seen, to_picture)) = &behind {
+                canvas.concat(to_picture);
+                let sampling = SamplingOptions::new(FilterMode::Linear, MipmapMode::None);
+                canvas.draw_image_with_sampling_options(image, (seen.left, seen.top), sampling, None);
+            }
+            Ok(())
+        })
     }
 
     fn snapshot_on_gpu(
@@ -1556,12 +1675,7 @@ impl Painter {
         Ok(RenderedFrame::GpuTexture { texture, width, height, premultiplied: true })
     }
 
-    fn draw_frame(
-        &mut self,
-        canvas: &Canvas,
-        frame: RenderedFrame,
-        item: &scene::ShaderItem,
-    ) -> Result<(), RenderError> {
+    fn draw_frame(&mut self, canvas: &Canvas, frame: RenderedFrame, fitted: &Fitted) -> Result<(), RenderError> {
         let image = match frame {
             RenderedFrame::Pixels(picture) => {
                 let info = ImageInfo::new(
@@ -1577,20 +1691,18 @@ impl Painter {
             }
         }
         .ok_or_else(|| RenderError::shader("the GPU's frame does not wrap as an image"))?;
-        let overflow = item.overflow * item.scale;
-        let dst = sk_rect(SceneRect::new(
-            -overflow,
-            -overflow,
-            (item.size.width + 2.0 * item.overflow) * item.scale,
-            (item.size.height + 2.0 * item.overflow) * item.scale,
-        ));
+        canvas.save();
+        if matches!(fitted.item, Cow::Owned(_)) {
+            canvas.set_matrix(&M44::from(fitted.matrix));
+        }
         canvas.draw_image_rect_with_sampling_options(
             &image,
             None,
-            dst,
+            fitted.area,
             SamplingOptions::new(FilterMode::Linear, MipmapMode::None),
             &SkPaint::default(),
         );
+        canvas.restore();
         Ok(())
     }
 
@@ -1998,6 +2110,48 @@ fn frame_bytes(list: &DisplayList, out: &[u8]) -> Result<(i32, i32), RenderError
     Ok((width, height))
 }
 
+fn at_device_scale<'a>(canvas: &Canvas, item: &'a scene::ShaderItem) -> Fitted<'a> {
+    let matrix = canvas.local_to_device_as_3x3();
+    let grown = (item.size.width + 2.0 * item.overflow, item.size.height + 2.0 * item.overflow);
+    let reach = item.overflow * item.scale;
+    let plain = Fitted {
+        item: Cow::Borrowed(item),
+        matrix,
+        place: Place { x: reach, y: reach, zoom: (1.0, 1.0) },
+        area: SkRect::from_xywh(-reach, -reach, grown.0 * item.scale, grown.1 * item.scale),
+    };
+    if matrix.is_translate() || matrix.has_perspective() || !item.shader.inputs().contains(ShaderInput::Backdrop) {
+        return plain;
+    }
+    let growth = (matrix.scale_x() * matrix.scale_y() - matrix.skew_x() * matrix.skew_y()).abs().sqrt();
+    let largest = MAX_SIDE as f32 / (grown.0.max(grown.1) * item.scale);
+    let zoom = growth.min(largest.max(1.0));
+    let scaled = scene::ShaderItem { scale: item.scale * zoom, ..item.clone() };
+    let (width, height) = picture_size(&scaled);
+    if !zoom.is_finite() || width == 0 || height == 0 {
+        return plain;
+    }
+    let reach = item.overflow * scaled.scale;
+    let mut unit = matrix;
+    unit.pre_scale((1.0 / zoom, 1.0 / zoom), None);
+    let off = [unit.scale_x() - 1.0, unit.scale_y() - 1.0, unit.skew_x(), unit.skew_y()];
+    if off.iter().all(|value| value.abs() < UPRIGHT) {
+        let corner = (unit.translate_x() - reach, unit.translate_y() - reach);
+        unit = SkMatrix::translate((corner.0.round() + reach, corner.1.round() + reach));
+    }
+    let stretch = (width as f32 / grown.0, height as f32 / grown.1);
+    Fitted {
+        item: Cow::Owned(scaled),
+        matrix: unit,
+        place: Place {
+            x: item.overflow * stretch.0,
+            y: item.overflow * stretch.1,
+            zoom: (stretch.0 / item.scale, stretch.1 / item.scale),
+        },
+        area: SkRect::from_xywh(-reach, -reach, width as f32, height as f32),
+    }
+}
+
 fn save_layer(canvas: &Canvas, paint: &SkPaint, bounds: Option<SkRect>) {
     match bounds {
         Some(bounds) => canvas.save_layer(&SaveLayerRec::default().bounds(&bounds).paint(paint)),
@@ -2347,6 +2501,37 @@ fn tile_mode(repeat: Option<(f32, f32)>) -> TileMode {
 
 fn along(from: scene::Point, to: scene::Point, t: f32) -> scene::Point {
     scene::Point::new(from.x + (to.x - from.x) * t, from.y + (to.y - from.y) * t)
+}
+
+fn reads_outgoing(item: &scene::ShaderItem) -> bool {
+    item.shader.inputs().contains(ShaderInput::Backdrop) && item.shader.source().contains(OUTGOING_SCENE)
+}
+
+fn transition_group(group: &DisplayItem, after: &[DisplayItem]) -> Option<usize> {
+    match group {
+        DisplayItem::SaveLayerAlpha { alpha } if *alpha < 1.0 => {}
+        DisplayItem::SaveLayerFilter { .. } | DisplayItem::SaveLayerBlend { .. } => {}
+        _ => return None,
+    }
+    let mut depth = 0usize;
+    let mut found = false;
+    let mut index = 0;
+    while let Some(item) = after.get(index) {
+        match item {
+            DisplayItem::Save
+            | DisplayItem::SaveLayerAlpha { .. }
+            | DisplayItem::SaveLayerFilter { .. }
+            | DisplayItem::SaveLayerBlend { .. }
+            | DisplayItem::BackdropFilter { .. } => depth += 1,
+            DisplayItem::Restore if depth == 0 => return found.then_some(index),
+            DisplayItem::Restore => depth -= 1,
+            DisplayItem::SaveLayerShader { .. } => index += layer_end(&after[index + 1..])? + 1,
+            DisplayItem::ShaderBackdrop { item } => found |= reads_outgoing(item),
+            _ => {}
+        }
+        index += 1;
+    }
+    None
 }
 
 fn layer_end(items: &[DisplayItem]) -> Option<usize> {

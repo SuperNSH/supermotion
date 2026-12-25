@@ -237,6 +237,21 @@ function registration<P extends object>(props: CompositionProps<P>, settings: Se
   };
 }
 
+const mounts = new Map<string, { live: boolean; state: unknown }>();
+
+// why: NSH calls the only dynamic child of a fragment again when what it shows changes, after disposing what the last call made.
+function startOnce<T>(key: string, start: () => T): T {
+  if (isLive()) return start();
+  const last = mounts.get(key);
+  const mount = last === undefined || last.live ? { live: true, state: start() } : last;
+  mount.live = true;
+  mounts.set(key, mount);
+  cleanup(() => {
+    mount.live = false;
+  });
+  return mount.state as T;
+}
+
 function wholeValue(id: string, field: string, value: number | undefined, fallback: number): number {
   if (value === undefined) return fallback;
   if (!Number.isFinite(value) || Math.round(value) < 1) {
@@ -379,27 +394,39 @@ function mountComposition<P extends object>(
   );
 }
 
+function schemaProblem<P extends object>(props: CompositionProps<P>, given: P): string | null {
+  try {
+    props.schema?.parse(given, undefined, true);
+    return null;
+  } catch (reason) {
+    return messageOf(reason);
+  }
+}
+
 function calculatedComposition<P extends object>(
   props: CompositionProps<P>,
   calculate: (input: MetadataInput<P>) => MetadataResult<P> | Promise<MetadataResult<P>>,
 ): JSX.Element {
   const id = props.id;
-  const token = nextMetadataToken();
-  const resolution = signal<Resolution<P> | null>(null);
-  send("supermotion:composition", { id, token, state: "pending" });
+  const request = startOnce(id, () => {
+    const token = nextMetadataToken();
+    send("supermotion:composition", { id, token, state: "pending" });
+    return { token, asked: false, resolution: signal<Resolution<P> | null>(null) };
+  });
+  const { token, resolution } = request;
   const resolve = async (): Promise<void> => {
+    const given = { ...props.defaultProps, ...untracked(() => propsOverride()) } as P;
     try {
-      const defaults = (props.defaultProps ?? {}) as P;
-      const input: MetadataInput<P> = {
-        props: { ...defaults, ...(untracked(() => propsOverride()) ?? {}) } as P,
-        media: mediaInfo,
-      };
-      const result = await untracked(() => calculate(input));
+      const result = await untracked(() => calculate({ props: given, media: mediaInfo }));
       const next = resolveSettings(props, result);
       send("supermotion:composition", { ...registration(props, next.settings), token, state: "resolved" });
       resolution.set(next);
     } catch (reason) {
-      const message = `calculateMetadata of "${id}" failed: ${messageOf(reason)}`;
+      const problem = schemaProblem(props, given);
+      const message =
+        problem === null
+          ? `calculateMetadata of "${id}" failed: ${messageOf(reason)}`
+          : `Composition "${id}": ${problem}; calculateMetadata failed with these props: ${messageOf(reason)}`;
       if (isLive()) {
         resolution.set({ settings: staticSettings(props), props: {}, notice: message });
         return;
@@ -411,7 +438,9 @@ function calculatedComposition<P extends object>(
     void resolve();
   } else {
     effect(() => {
-      if (resolveRequest() === id) void resolve();
+      if (resolveRequest() !== id || request.asked) return;
+      request.asked = true;
+      void resolve();
     });
   }
   return (
@@ -427,7 +456,8 @@ function calculatedComposition<P extends object>(
 export function Composition<P extends object>(props: CompositionProps<P>): JSX.Element {
   if (props.calculateMetadata === undefined) {
     const settings = staticSettings(props);
-    send("supermotion:composition", registration(props, settings));
+    const declared = registration(props, settings);
+    startOnce(JSON.stringify(declared), () => send("supermotion:composition", declared));
     return mountComposition(props, settings, () => ({}));
   }
   return calculatedComposition(props, props.calculateMetadata);
@@ -502,14 +532,17 @@ export function Sequence(props: SequenceProps) {
     looped: parent.looped,
     loop: narrowLoop(parent.loop, start, duration),
     depth,
+    visibleFrom: Math.max(parent.visibleFrom ?? 0, start),
   };
   const active = () => parent.frame() >= offset && parent.toAbsolute(parent.frame()) < end;
   const mounted = () =>
     !empty && parent.frame() >= offset - premountFor && parent.toAbsolute(parent.frame() - postmountFor) < end;
   // why: NSH runs components untracked, so a function child must run inside the provider to read the sequence frame.
-  const body = () => {
+  const body = (): JSX.Element => {
     const children = props.children;
-    return typeof children === "function" ? untracked(() => children(info.frame)) : children;
+    // why: NSH gives a component whose root is an `<If>` as a function without parameters, which it must call itself to follow.
+    if (typeof children === "function" && children.length > 0) return untracked(() => children(info.frame));
+    return children as JSX.Element;
   };
   return (
     <FrameContext.Provider value={info}>
@@ -585,6 +618,7 @@ export function Loop(props: LoopProps) {
     animated: parent.animated?.add(WRAP_EPSILON).mod(length).sub(WRAP_EPSILON),
     looped: true,
     loop: parent.looped ? undefined : { length, times, start: parent.start, end: parent.end, to: length },
+    visibleFrom: parent.visibleFrom,
   };
   const shown = () => parent.frame() < times * length;
   return (
@@ -625,6 +659,7 @@ export function SeamlessLoop(props: SeamlessLoopProps) {
     animated: shift === 0 ? clock : clock?.sub(shift),
     looped: true,
     loop: parent.looped ? undefined : { length, times: Infinity, start: parent.start, end: parent.end, to: length },
+    visibleFrom: parent.visibleFrom,
   });
   return (
     <View style={FILL}>
@@ -663,6 +698,7 @@ export function Freeze(props: FreezeProps) {
     animated,
     looped: parent.looped,
     loop: parent.loop,
+    visibleFrom: parent.visibleFrom,
   };
   return <FrameContext.Provider value={info}>{props.children}</FrameContext.Provider>;
 }
