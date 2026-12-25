@@ -465,7 +465,8 @@ function resolve(transition: Transition, index: number, rate: () => number): Res
     throw new Error(`${label}: "${custom.name}" takes no direction`);
   }
   if (transition.direction !== undefined && !isDirection(transition.direction)) {
-    throw new Error(`${label} has the unknown direction "${transition.direction}"`);
+    const known = Object.keys(DIRECTIONS).join(", ");
+    throw new Error(`${label} has the unknown direction "${transition.direction}"; use ${known}`);
   }
   const named = typeof transition.type === "string" ? transition.type : undefined;
   if (named !== undefined && transition.direction !== undefined && DIRECTIONLESS.includes(named)) {

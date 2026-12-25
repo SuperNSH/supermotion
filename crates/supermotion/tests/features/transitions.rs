@@ -606,7 +606,10 @@ fn a_kenburns_in_a_series_item_zooms_over_its_own_length() {
 fn bad_transition_input_fails_the_composition_and_names_the_mistake() {
     let cases = [
         ("bad-type", "has the unknown type \"sideways\""),
-        ("bad-direction", "has the unknown direction \"up\""),
+        (
+            "bad-direction",
+            "has the unknown direction \"up\"; use left, right, top, bottom, top-left, top-right, bottom-left, bottom-right",
+        ),
         ("bad-axis", "\"flip\" takes left, right, top or bottom"),
         ("bad-timing", "takes either timing or durationInFrames and easing, not both"),
         ("bad-duration", "needs a positive integer durationInFrames"),
