@@ -393,6 +393,28 @@ fn text3d_letters_sit_on_a_path() {
 }
 
 #[test]
+fn use_scatter_places_copies_alike_for_any_worker_count_and_start_frame() {
+    let stage = Stage::new();
+    let draw = |workers, start| {
+        stage
+            .render("scatter.tsx", "scatter", |job| {
+                job.concurrency = Some(workers);
+                job.frames = start;
+            })
+            .expect("renders")
+    };
+    let frames = draw(1, None);
+    let lit = |channel: usize| frames[0].1.chunks(4).filter(|pixel| pixel[channel] > 128).count();
+    assert!(lit(0) > 300, "only {} floor pixels", lit(0));
+    assert!(lit(1) > 40, "only {} sphere pixels", lit(1));
+    assert!(lit(2) > 20, "only {} model pixels", lit(2));
+    assert!(frames[0] != frames[1], "the floor turns");
+    assert!(draw(4, None) == frames, "the worker count changes the pixels");
+    let later = draw(1, Some(supermotion::FrameRange { start: 2, end: 2 }.into()));
+    assert!(later == frames[2..], "a later start changes the pixels");
+}
+
+#[test]
 fn a_geojson_polygon_extrudes_with_its_hole_open() {
     let stage = Stage::new();
     let frames = stage.render("city.tsx", "city", |_| {}).expect("renders");

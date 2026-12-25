@@ -3,7 +3,7 @@ import { cleanup, computed, context, effect, Image, signal, Text, untracked, Vie
 import { parseColor, type Rgba } from "./color-parse";
 import { isAudioPass, isLive, isPreview, rootFrame, send, withSubframe } from "./host";
 import { useKit } from "./kit";
-import { shownNumber } from "./math";
+import { hashSeed, shownNumber } from "./math";
 
 export type Vec2 = [number, number];
 export type Vec3 = [number, number, number];
@@ -2967,26 +2967,93 @@ export function Light(props: LightProps): null {
   return null;
 }
 
+function surfaceSteps(component: string, steps = 32): number {
+  if (!Number.isInteger(steps) || steps < 1 || steps > 256) {
+    throw new Error(`${component}: steps must be a whole number from 1 to 256, got ${steps}`);
+  }
+  return steps;
+}
+
+function surfacePoints(
+  component: string,
+  fn: (u: number, v: number) => Vec3,
+  uRange: [number, number] = [0, 1],
+  vRange: [number, number] = [0, 1],
+  steps: number,
+): number[] {
+  const [u0, u1] = vec2(component, "u", uRange);
+  const [v0, v1] = vec2(component, "v", vRange);
+  const points: number[] = [];
+  for (let row = 0; row <= steps; row++) {
+    for (let column = 0; column <= steps; column++) {
+      const u = u0 + ((u1 - u0) * column) / steps;
+      const v = v0 + ((v1 - v0) * row) / steps;
+      const p = vec3(component, "fn result", fn(u, v));
+      points.push(p[0], p[1], p[2]);
+    }
+  }
+  return points;
+}
+
+export type ScatterSource3D =
+  | { src: string }
+  | { geometry: Geometry; args?: number[] }
+  | { fn: (u: number, v: number) => Vec3; u?: [number, number]; v?: [number, number]; steps?: number };
+
+export type ScatterOptions3D = {
+  count: number;
+  seed?: string | number;
+  distance?: number;
+  density?: { scale: number; seed?: string | number };
+  upright?: boolean;
+  scale?: [number, number];
+};
+
+export type Scatter3D = { readonly instances: Instances3D; readonly positions: readonly Vec3[] };
+
+export function useScatter(source: ScatterSource3D, options: ScatterOptions3D): () => Scatter3D {
+  const component = "useScatter";
+  const { count, seed = 0, distance, density, upright = false, scale = [1, 1] } = options;
+  if (!Number.isInteger(count) || count < 0 || count > 10000) {
+    throw new Error(`${component}: count must be a whole number from 0 to 10000, got ${count}`);
+  }
+  const [small, large] = vec2(component, "scale", scale);
+  if (!(small > 0 && large >= small)) {
+    throw new Error(`${component}: scale must be [smallest, largest] above 0, got ${JSON.stringify(scale)}`);
+  }
+  let shape: Record<string, unknown>;
+  if ("fn" in source) {
+    const steps = surfaceSteps(component, source.steps);
+    shape = { columns: steps + 1, points: surfacePoints(component, source.fn, source.u, source.v, steps) };
+  } else {
+    shape = JSON.parse(`{${primitiveJson(component, source)}}`) as Record<string, unknown>;
+  }
+  const args = {
+    ...shape,
+    count,
+    seed: hashSeed(seed),
+    distance: distance === undefined ? null : positive(component, "distance", distance),
+    density:
+      density === undefined
+        ? null
+        : { scale: positive(component, "density.scale", density.scale), seed: hashSeed(density.seed ?? 0) },
+    upright,
+    scale: [small, large],
+  };
+  const answer = useKit<{ matrices: number[][]; positions: Vec3[] }>("scatter", args, { matrices: [], positions: [] });
+  return () => {
+    const { matrices, positions } = answer();
+    return { instances: { matrices }, positions };
+  };
+}
+
 export function Surface3D(props: Surface3DProps): null {
   const component = "Surface3D";
   const values = current<SurfaceValues>(props);
   const shape: Part = () => {
     const fn = props.fn;
-    const steps = values.steps ?? 32;
-    if (!Number.isInteger(steps) || steps < 1 || steps > 256) {
-      throw new Error(`${component}: steps must be a whole number from 1 to 256, got ${steps}`);
-    }
-    const [u0, u1] = vec2(component, "u", values.u ?? [0, 1]);
-    const [v0, v1] = vec2(component, "v", values.v ?? [0, 1]);
-    const points: number[] = [];
-    for (let row = 0; row <= steps; row++) {
-      for (let column = 0; column <= steps; column++) {
-        const u = u0 + ((u1 - u0) * column) / steps;
-        const v = v0 + ((v1 - v0) * row) / steps;
-        const p = vec3(component, "fn result", fn(u, v));
-        points.push(p[0], p[1], p[2]);
-      }
-    }
+    const steps = surfaceSteps(component, values.steps);
+    const points = surfacePoints(component, fn, values.u, values.v, steps);
     return `"kind":"surface","component":"Surface3D","columns":${steps + 1},"rows":${steps + 1},"points":${JSON.stringify(points)}`;
   };
   return addObject(component, values, () => localMatrix(component, values), [

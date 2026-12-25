@@ -582,6 +582,10 @@ impl ThreeScenes {
         self.scene_assets.store_outline(contours)
     }
 
+    pub(crate) fn model_parts(&self, src: &str) -> supermotion_3d::Result<Vec<ModelPart>> {
+        self.scene_assets.model_asset(src)?.evaluate(None, 0.0, false)
+    }
+
     pub(crate) fn model_info(&self, src: &str) -> supermotion_3d::Result<ModelInfo> {
         self.scene_assets.model_asset(src)?.info()
     }

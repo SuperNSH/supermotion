@@ -22,6 +22,7 @@ mod ply;
 mod raster;
 mod refraction;
 mod render;
+mod scatter;
 mod scene;
 mod sdf;
 mod shade;
@@ -46,6 +47,7 @@ pub use lut::Lut3D;
 pub use mesh_files::load_model_asset_with;
 pub use model::{ClipInfo, ClipLayer, ModelAsset, ModelInfo, Posing, Selector};
 pub use render::{Image, render, render_scenes};
+pub use scatter::{Clumps, ScatterOptions, scatter, triangles};
 pub use scene::{
     AlphaMode, Blending, Bloom, Camera, Dof, Environment, Fog, Instance, Light, LightKind, MAX_SHADER_BYTES,
     MAX_SHADER_UNIFORMS, Material, Mesh, MotionBlur, Object, Output, PostFx, Scene, ShaderMaterial, ShaderUniformKind,

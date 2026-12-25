@@ -1,5 +1,8 @@
 use serde_json::{Value, json};
-use supermotion_3d::{FontBook, Glyph3D, Text3DOptions, TextAlign, text_contours, text_glyphs};
+use supermotion_3d::{
+    Clumps, FontBook, Glyph3D, ScatterOptions, Text3DOptions, TextAlign, primitive, scatter, surface, text_contours,
+    text_glyphs, triangles,
+};
 
 use super::Kit;
 use crate::render::resolve_media;
@@ -11,6 +14,7 @@ pub(super) fn run(name: &str, args: &Value, kit: &Kit) -> Option<Result<Value, S
         "three-scene" => Some(store(args, kit)),
         "three-text" => Some(outline_handle(args, kit)),
         "model-info" => Some(model_info(args, kit)),
+        "scatter" => Some(scattered(args, kit).map_err(|error| format!("useScatter: {error}"))),
         _ => None,
     }
 }
@@ -19,6 +23,55 @@ fn store(args: &Value, kit: &Kit) -> Result<Value, String> {
     let scene =
         args["scene"].as_str().ok_or_else(|| "Scene3D: the scene must be the JSON text of a scene".to_owned())?;
     kit.three.store(scene).map(Value::from).map_err(|error| error.to_string())
+}
+
+fn scattered(args: &Value, kit: &Kit) -> Result<Value, String> {
+    let number = |value: &Value, what: &str| value.as_f64().ok_or_else(|| format!("{what} must be a number"));
+    let count = args["count"].as_u64().ok_or("count must be a whole number")? as usize;
+    let clumps = match &args["density"] {
+        Value::Null => None,
+        density => Some(Clumps {
+            scale: number(&density["scale"], "density.scale")? as f32,
+            seed: number(&density["seed"], "density.seed")? as u32,
+        }),
+    };
+    let options = ScatterOptions {
+        count,
+        seed: number(&args["seed"], "seed")? as u32,
+        distance: args["distance"].as_f64().map(|distance| distance as f32),
+        clumps,
+        upright: args["upright"].as_bool() == Some(true),
+        scale: [number(&args["scale"][0], "scale")? as f32, number(&args["scale"][1], "scale")? as f32],
+    };
+    let places = scatter(&source_triangles(args, kit)?, &options).map_err(|error| error.message().to_owned())?;
+    Ok(json!({
+        "matrices": places.iter().map(|place| place.to_cols_array().to_vec()).collect::<Vec<_>>(),
+        "positions": places.iter().map(|place| place.w_axis.truncate().to_array()).collect::<Vec<_>>(),
+    }))
+}
+
+fn source_triangles(args: &Value, kit: &Kit) -> Result<Vec<[glam::Vec3; 3]>, String> {
+    let message = |error: supermotion_3d::Error| error.message().to_owned();
+    if let Some(src) = args["src"].as_str() {
+        let parts = kit.three.model_parts(src).map_err(message)?;
+        return Ok(parts.iter().flat_map(|part| triangles(&part.mesh, part.matrix)).collect());
+    }
+    let numbers = |value: &Value| -> Result<Vec<f32>, String> {
+        let list = value.as_array().ok_or("the source must have src, geometry or fn")?;
+        list.iter()
+            .map(|item| item.as_f64().map(|item| item as f32).ok_or_else(|| "the source takes numbers".to_owned()))
+            .collect()
+    };
+    let mesh = match args["geometry"].as_str() {
+        Some(kind) => primitive(kind, &numbers(&args["args"])?),
+        None => {
+            let points: Vec<glam::Vec3> =
+                numbers(&args["points"])?.as_chunks::<3>().0.iter().map(|&p| p.into()).collect();
+            let columns = args["columns"].as_u64().ok_or("the source must have src, geometry or fn")? as u32;
+            surface(columns, columns, &points, None)
+        }
+    };
+    Ok(triangles(&mesh.map_err(message)?, glam::Mat4::IDENTITY).collect())
 }
 
 fn model_info(args: &Value, kit: &Kit) -> Result<Value, String> {
