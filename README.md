@@ -32,12 +32,12 @@ Each area has a page in [skills/supermotion/reference](skills/supermotion/refere
 | Captions and voice | seven caption modes, SRT, VTT, Whisper and ElevenLabs input, speech synthesis and transcription with local tools ([captions](skills/supermotion/reference/audio-captions.md), [voice](skills/supermotion/reference/audio-captions.md)) |
 | Shapes and morphs | SVG paths, animated SVG files, hand-drawn marks, shared-element and text morphs ([shapes](skills/supermotion/reference/media-fx.md), [morph](skills/supermotion/reference/api.md)) |
 | Charts, maps and diagrams | animated charts, a world map and globe, flow, org, Sankey and Gantt diagrams ([charts](skills/supermotion/reference/charts-geo.md), [geo](skills/supermotion/reference/charts-geo.md)) |
-| 3D, Lottie and maths | lit 3D scenes with glTF, OBJ, STL and PLY models (animation clips and skins included) and extruded text, Lottie and dotLottie files with expressions, TeX formulas ([three](skills/supermotion/reference/three.md), [lottie](skills/supermotion/reference/media-fx.md), [tex](skills/supermotion/reference/blocks.md)) |
+| 3D, Lottie and maths | lit 3D scenes with glTF, OBJ, STL and PLY models (animation clips and skins included), extruded text, water, decals, a physical sky and a path-traced mode, Lottie and dotLottie files with expressions, TeX formulas ([three](skills/supermotion/reference/three.md), [lottie](skills/supermotion/reference/media-fx.md), [tex](skills/supermotion/reference/blocks.md)) |
 | Physics | rigid bodies that fall, collide and swing on joints, a sound on each impact, simulated once and saved; hanging ropes without a simulation ([physics](skills/supermotion/reference/physics.md), [rope](skills/supermotion/reference/three.md)). Run on macOS (Apple silicon) only |
 | Effects and transitions | `<Layer>` compositing, filters, WGSL effects, masks, particles, transitions and a camera ([effects](skills/supermotion/reference/media-fx.md), [transitions](skills/supermotion/reference/api.md)) |
 | Media | video clips with speed, reverse and loop, HDR clips tone mapped to SDR, animated images, mixing, spectrum and beat analysis, remote files and Google Fonts ([video](skills/supermotion/reference/media-fx.md), [audio](skills/supermotion/reference/audio-captions.md), [fonts](skills/supermotion/reference/review.md)) |
 | Output | H.264, HEVC, ProRes, VP9, AV1, GIF, WebP, APNG, audio only, stills and sequences ([output](skills/supermotion/reference/review.md)) |
-| Workflow | 23 templates, a native video editor (`supermotion preview`) with a timeline, layers, captions, keyframes and an export queue, one video per data row, layout checks, visual diffs, a 15-tool MCP server ([studio](skills/supermotion/reference/review.md), [data](skills/supermotion/reference/api.md), [review](skills/supermotion/reference/review.md)) |
+| Workflow | 23 templates, 57 ready-made items (`supermotion add`), a search over what it can do (`supermotion find`), a native video editor (`supermotion preview`) with a timeline, layers, captions, keyframes and an export queue, one video per data row, layout checks, visual diffs, a 15-tool MCP server ([studio](skills/supermotion/reference/review.md), [data](skills/supermotion/reference/api.md), [review](skills/supermotion/reference/review.md)) |
 
 ## Speed
 
@@ -174,10 +174,21 @@ An address is downloaded again on every `add`, and a private or loopback host al
 A licence outside the accepted list needs `--allow-license <id>`. Such an item is code that runs when you render, with
 the project's capabilities; `add` says so and lists the files.
 
- `supermotion add --list` shows the official items: `divider`, five caption looks, four lower thirds, `headline-slam`,
-`title-lockup`, `chapter-card`, `callout-circle`, `step-badge`, `click-ripple`, `zoom-callout`, `keystroke`,
-`cta-lockup`, `progress-chapters`, `kinetic-stack`, `spotlight-steps`, `logo-sting`, `follow-card`, `outro-grid` and
-the backgrounds `bg-grid`, `bg-floor-grid`, `bg-streaks`, `bg-flow`, `bg-topo`, `bg-rings` and `bg-bokeh`. A test adds each one to an empty project, runs `check` and `still`, and compares CPU
+`supermotion add --list` shows the 57 official items:
+
+- captions: `caption-box`, `caption-bounce`, `caption-one-word`, `caption-speaker`, `caption-subtitle`;
+- titles and lower thirds: `lower-third-bar`, `lower-third-block`, `lower-third-pill`, `lower-third-reveal`,
+  `headline-slam`, `title-lockup`, `chapter-card`, `kinetic-stack`, `logo-sting`;
+- pointing at things: `callout-circle`, `step-badge`, `click-ripple`, `zoom-callout`, `keystroke`, `spotlight-steps`,
+  `progress-chapters`, `divider`;
+- app scenes: `ai-chat`, `agent-run`, `file-tree`, `diff-view`, `search-type`, `toggle-settings`, `toast-stack`,
+  `node-beam`, `orbit-icons`, `bento-grid`, `feature-list`, `pricing-cards`, `card-stack`, `carousel`;
+- social and endings: `post-card`, `comment-thread`, `rating-stars`, `logo-wall`, `avatar-cluster`, `big-stat`,
+  `follow-card`, `cta-lockup`, `outro-grid`;
+- ads and photos: `price-tag`, `sale-burst`, `photo-card`, `photo-grid`, `spec-row`;
+- backgrounds: `bg-grid`, `bg-floor-grid`, `bg-streaks`, `bg-flow`, `bg-topo`, `bg-rings`, `bg-bokeh`.
+
+A test adds each one to an empty project, runs `check` and `still`, and compares CPU
 frames at 1 and 4 painter threads and from a later start frame.
 
 ### `supermotion render <entry> -o <out>`
@@ -189,6 +200,7 @@ frames at 1 and 4 painter threads and from a later start frame.
 | `--codec` | `h264` (`vp9` for `.webm`; `gif`/`webp`/`apng` from extension) | `h264`, `hevc`, `hevc-alpha` (macOS, keeps transparency: `.mov` with either encoder, `.mp4` with ffmpeg only), `prores-proxy`, `prores-lt`, `prores-422`, `prores`, `prores4444`, `vp9`, `av1`, `webp`, `apng`, `gif`. |
 | `--crf N` | codec default | Quality for x264, x265, VP9 and AV1. VideoToolbox ignores it (see Limits). |
 | `--bitrate 12M` | - | Bitrate; wins over `--crf`. `12M`, `8000k` or bps. |
+| `--renderer` | `auto` | `auto`, `cpu` or `gpu`: which Skia painter draws the frames (see Limits). |
 | `--hardware` | `auto` | `auto`, `software`, `videotoolbox` (ffmpeg on macOS). `auto` takes x264 for H.264 on 8 or more cores, where it is faster, and VideoToolbox for HEVC and on smaller Macs. The native Windows and Linux encoders take `auto` and `software`. `hevc-alpha` takes `auto` or `videotoolbox` only. |
 | `--encoder` | `auto` | `auto` uses ffmpeg when it is installed, else the native encoder if `FFMPEG` is unset, the codec has one on this platform and `--hardware` is `auto` (otherwise the render fails and asks for ffmpeg). `ffmpeg` and `native` (macOS: H.264, HEVC, ProRes 422 HQ and 4444, and HEVC with alpha to `.mov`; Windows: H.264, HEVC; Linux: H.264, HEVC, VP9); `null` (hidden) drains frames without invoking an encoder to benchmark render throughput. |
 | `--frames SPAN` | whole | Render only these frames, both ends included: `A-B` (frames), `1.5s..4s` (seconds), `10%..50%` (percent), `90..` (to the end) or `..end` (from the start). See `skills/supermotion/reference/api.md`. |
@@ -207,7 +219,7 @@ frames at 1 and 4 painter threads and from a later start frame.
 | `--subtitles LANG=FILE` | - | A subtitle track viewers can switch on: a three-letter language code and an SRT or VTT file, such as `eng=en.srt`. Repeat it for more languages. `.mp4`, `.mov`, `.webm`, `.mkv`; needs ffmpeg; not with `--frames` or `hevc-alpha`. |
 | `--segments N\|auto` | off | Encode N segments concurrently via ffmpeg and join with stream copy (software H.264, HEVC, VP9, AV1). |
 | `--preset`, `--tune`, `--gop`, `--max-rate`, `--pixel-format`, `--audio-bitrate`, `--loop-count`, `--muted`, `--system-fonts` | codec defaults / off | Fine-grained encoder tuning, pixel formats, looping, muted video and installed fallback fonts. See `skills/supermotion/reference/review.md`. |
-| `--allow-network` | off | Downloads `http(s)` media (images, clips, sounds, animated images, font files and kit file reads) and Google Fonts into the content cache, once per URL. Also on `still`, `frames`, `strip`, `check`, `bench`, `preview`, `batch`, `timeline`, `inspect`, `compositions` and `audio analyze|at`. See `skills/supermotion/reference/review.md`. |
+| `--allow-network` | off | Downloads `http(s)` media (images, clips, sounds, animated images, font files and kit file reads) and Google Fonts into the content cache, once per URL. Also on `still`, `frames`, `strip`, `check`, `bench`, `preview`, `batch`, `timeline`, `inspect`, `compositions` and `audio analyze\|at`. See `skills/supermotion/reference/review.md`. |
 | `--allow-private-network` | off | Lets remote sources reach private, loopback and link-local addresses. Needs `--allow-network`. |
 | `--quiet`, `--json` | off | Suppress progress output, or print one NDJSON status/result object per line to stdout. |
 
@@ -372,7 +384,7 @@ prints the same object as the MCP `inspect` tool.
 
 Opens the composition in a native window that plays it live, through `nsh run`. The `nsh` command is the one the
 `NSH` variable names, or the newest by `nsh --version` among `~/.local/bin`, `~/.nsh/bin` and `PATH`, in that order
-for a tie, so a Homebrew 0.4.0 no longer shadows a 0.9.0 in `~/.local/bin`. Without one, or with one older than
+for a tie, so a Homebrew 0.4.0 does not shadow a 0.9.0 in `~/.local/bin`. Without one, or with one older than
 0.11.0, the command stops and prints the install line.
 
 - Saving a source file rebuilds the composition; the playhead stays where it was, and on macOS the window offers *Reload*

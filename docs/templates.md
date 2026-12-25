@@ -28,7 +28,10 @@
 | `listing` | 14 s | A property for sale: photos, price, rooms and who to call |
 | `slideshow` | 15 s | Photos with slow zooms, cross-fades, captions and a title |
 
-Every template is meant to render its middle frame in 16:9, 9:16 and 1:1. `supermotion check` reports no errors on the 14 newer templates in any shape; the warnings it still gives come from transitions, hard colour cuts and held frames the templates use on purpose.
+Every template is meant to render its middle frame in 16:9, 9:16 and 1:1. On 2026-12-25 `supermotion check` reported no errors
+for 21 of the 23 templates in all three shapes. `code` and `showreel` report `MOTION_E003` (overlapping text) in all three,
+where the listing morphs and the cuts run. Warnings remain in the templates, from transitions, hard colour cuts and held
+frames among other things.
 
 ## Choosing one
 

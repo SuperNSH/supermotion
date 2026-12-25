@@ -34,7 +34,7 @@ mount(() => <Composition id="main" width={1920} height={1080} fps={30} durationI
 | export | props | behaviour |
 |---|---|---|
 | `<Composition>` | `id: string`, `width: number`, `height: number`, `fps: number`, `durationInFrames: number`, `component: (props) => JSX`, `defaultProps?: object`, `seed?: number`, `background?: string`, `motionBlur?: { samples: number; shutterAngle?: number }`, `audio?: { loudness?: number }`, `schema?: SchemaType`, `calculateMetadata?: ({ props, media }) => …` | Registers the composition when it mounts and renders `component` only while the driver has selected this `id`. `defaultProps` are merged under the renderer's props (`supermotion render --props`, `Driver::set_props`), which win. `seed` reseeds `Math.random`; the last composition with a seed wins. `background` is what the scene is cleared to (default `"#000000"`; see [backgrounds and alpha](#backgrounds-and-alpha)). `motionBlur` averages sub-frames across the shutter (see [motion blur](#motion-blur)). `calculateMetadata` returns `durationInFrames`, `fps`, `width`, `height` and `props` before the first frame; `media(src)` probes a file. `audio.loudness` sets the gain of the whole mix so that it has that integrated loudness in LUFS, from -70 to -5 (see the audio reference). The gain stops where the true peak reaches -1.5 dBTP, and the render then warns with the loudness it got. `schema` checks the merged props and fills their defaults (see [data](../skills/supermotion/reference/api.md)). See [timing](../skills/supermotion/reference/api.md). |
-| `<Sequence>` | `from?: number` (default 0), `durationInFrames?: number`, `trimBefore?: number`, `playbackRate?: number`, `premountFor?: number`, `postmountFor?: number`, `layout?: "absolute-fill" \| "none"`, `name?: string`, `children: JSX \| (frame: () => number) => JSX` | Mounts its children only while the composition's frame is in `from..from + durationInFrames`. Components inside it see the rebased frame when they call `useCurrentFrame()`; JSX children are evaluated in the parent's scope, so an inline expression still reads the parent frame (same as Remotion). A function child is called inside the sequence, untracked, with its frame accessor (read `frame()` inside JSX), so `{(frame) => <Text>{`${frame()}`}</Text>}` reads the local frame. `trimBefore` skips that many frames of the sequence's own timeline before its first frame, and `playbackRate` plays it that many times faster (2) or slower (0.5); nested rates multiply. `premountFor` mounts the children that many frames early and `postmountFor` keeps them that many frames late, transparent and on the sequence's first or last frame. `layout="none"` drops the full-size wrapper so the children take part in the parent's layout. See [timing](../skills/supermotion/reference/api.md#sequence-trim-and-speed). |
+| `<Sequence>` | `from?: number` (default 0), `durationInFrames?: number`, `trimBefore?: number`, `playbackRate?: number`, `premountFor?: number`, `postmountFor?: number`, `layout?: "absolute-fill" \| "none"`, `name?: string`, `children: JSX \| (frame: () => number) => JSX` | Mounts its children only while the composition's frame is in `from..from + durationInFrames`. Components inside it see the rebased frame when they call `useCurrentFrame()`; JSX children are evaluated in the parent's scope, so an inline expression still reads the parent frame (same as Remotion). A function child is called inside the sequence, untracked, with its frame accessor (read `frame()` inside JSX), so `{(frame) => <Text>{`${frame()}`}</Text>}` reads the local frame. `trimBefore` skips that many frames of the sequence's own timeline before its first frame, and `playbackRate` plays it that many times faster (2) or slower (0.5); nested rates multiply. `premountFor` mounts the children that many frames early and `postmountFor` keeps them that many frames late, transparent and on the sequence's first or last frame. `layout="none"` drops the full-size wrapper so the children take part in the parent's layout. See [timing](../skills/supermotion/reference/api.md#timing--calculatemetadata). |
 | `<AbsoluteFill>` | `style?: ViewStyle` | A view covering the whole composition, for stacking layers. |
 | `<Still>` | `id`, `width`, `height`, `component`, `defaultProps?`, `seed?`, `background?`, `motionBlur?` | A `<Composition>` of one frame at 30 fps (`durationInFrames={1}`), for a poster or a thumbnail. `supermotion still` renders it and `compositions` lists it. |
 | `<Loop>` | `durationInFrames: number`, `times?: number`, `children` | Plays its children `times` passes (unset: for the whole enclosing range). Each pass has a local frame from 0 that wraps at `durationInFrames`; `useCurrentFrame()` and `useAnimatedFrame()` wrap with it. `durationInFrames` and `times` (when set) are positive integers. `<Audio>` and `<Video>` sound inside a loop posts one clip per pass, at most 1000 passes. |
@@ -336,7 +336,7 @@ Every word lights up`);
   paste its text, or pass the words in a `--props @data.json` object.
 - `captionPages(words, { maxWords, maxGapMs, maxEm })` groups words into pages (4 words and 600 ms unless given; `maxEm` caps a page's width in em).
 - `<Captions>` takes `words`, `mode` (`page`, `word`, `highlight`, `karaoke`, `reveal`, `pop`, `pill`), `preset` (`bold`,
-  `clean`, `news`, `neon`, `tiktok`), `placement`, `safeArea`, `maxLines`, `maxWords`, `maxGapMs`, `offsetMs` (positive shows the
+  `clean`, `news`, `neon`, `tiktok`, `glass`), `placement`, `safeArea`, `maxLines`, `maxWords`, `maxGapMs`, `offsetMs` (positive shows the
   captions later), `style`, `wordStyle`, `activeStyle`, `spokenStyle`, `upcomingStyle` and `renderWord`. The default is the
   page mode with the bold preset: white with the spoken word in yellow, 64 points tall when the shorter side is 1080, at
   the bottom, counting time from its `<Sequence>`. Arabic and Hebrew pages run right to left. Han and Kana characters are
@@ -507,7 +507,7 @@ pure function of the composition frame (`useCurrentFrame()`, read inside JSX).
   height, so a layer taller than 2048 pixels passes the 4096 limit and is rendered at a lower scale.
   `Fx.displace({ map, x, y })` pushes pixels by the map's red (sideways) and green (up and down), by up to `x` and `y`
   pixels: full red or green pushes right or down, none pushes left or up, and 128 or a transparent map leaves them. `Fx.turbulentDisplace` bends a layer and `Fx.roughenEdges` breaks up its edges with seeded noise that changes
-  with the frame. `Fx.grow`, `Fx.shrink`, `Fx.outline` and `Fx.edgeGlow` follow the layer's transparency. `Fx.lens`, `Fx.pinch` and `Fx.shockwave` warp it. `Fx` has 54 builders: CSS filters where one exists, WGSL passes otherwise, neighbouring colour
+  with the frame. `Fx.grow`, `Fx.shrink`, `Fx.outline` and `Fx.edgeGlow` follow the layer's transparency. `Fx.lens`, `Fx.pinch` and `Fx.shockwave` warp it. `Fx` has 61 builders: CSS filters where one exists, WGSL passes otherwise, neighbouring colour
   steps fused into one pass. Option values read from the frame animate; the chain's shape is fixed at mount.
 - `<Glass blur? saturate? radius? tint? edge?>`, `<Reveal kind start? durationInFrames? softness? easing?>` (12 kinds,
   `RevealKind`), `<ClipTo circle | rounded | path box? feather?>` (`path` takes the whole SVG path grammar and several outlines).
@@ -517,11 +517,11 @@ pure function of the composition frame (`useCurrentFrame()`, read inside JSX).
   over content; they need a GPU adapter.
 - Particles on `Canvas`: `Confetti`, `Snow`, `Rain`, `Sparks`, `Bubbles`, `Fireworks`, `Embers` (`count`, `seed`, `speed`).
 
-The builders, their options and the WGSL details are in [effects.md](../skills/supermotion/reference/media-fx.md).
+The builders, their options and the WGSL details are in [media-fx.md](../skills/supermotion/reference/media-fx.md).
 
 ## Morph
 
-`import { MagicMove, TextMorph, CrossMorph, Flip, CountFlip, Ticker, Marker, ZoomTo, FocusBox, Scrolly, Parallax, LogoGrid, DeviceShowcase } from "supermotion"`: motion between the states you give. Boxes, glyphs and cards move between explicit states, and every export is a pure function of the frame. Props, defaults and limits are in [morph.md](../skills/supermotion/reference/api.md).
+`import { MagicMove, TextMorph, CrossMorph, Flip, CountFlip, Ticker, Marker, ZoomTo, FocusBox, Scrolly, Parallax, LogoGrid, DeviceShowcase } from "supermotion"`: motion between the states you give. Boxes, glyphs and cards move between explicit states, and every export is a pure function of the frame. Props, defaults and limits are in [api.md](../skills/supermotion/reference/api.md#morph--state-transitions).
 
 ## Fonts
 
@@ -532,7 +532,7 @@ families are Inter (400, 600, 700), JetBrains Mono (400, 700), Newsreader (400, 
   registered before the first frame. `.ttf`, `.otf`, `.woff` and `.woff2` files are accepted.
 - `registerFont(url)`, from `nsh`, registers a font while the composition runs (`url` is an `asset:/` file of the
   app). Frames from the frame that mounts the call use the font.
-- `loadFont(family, { weights?, italic? })`, `useFont` and `loadFontFile(src)`, from `supermotion`, register a font by name: the app's `fonts/` folder, then the installed fonts, then Google Fonts with `--allow-network`. The render stops with the family and the places it looked when none has it. See [fonts.md](../skills/supermotion/reference/review.md).
+- `loadFont(family, { weights?, italic? })`, `useFont` and `loadFontFile(src)`, from `supermotion`, register a font by name: the app's `fonts/` folder, then the installed fonts, then Google Fonts with `--allow-network`. The render stops with the family and the places it looked when none has it. See [review.md](../skills/supermotion/reference/review.md#4-bundled-ofl-fonts--remote-media).
 - A family usually ships as several files. Files registered under one family name are its faces: the
   weight and the style pick one, and a weight with no face takes the nearest one. Bundled Inter has
   400, 600 and 700, so 500 takes 400 or 600, 800 takes 700, and `italic` slants the upright face.
@@ -574,7 +574,7 @@ Textures take `wrap` (`repeat`, `clamp`, `mirror`) and `filter` (`linear`, `near
 ## WebGPU canvases
 
 `import { Canvas, useCanvasRef } from "nsh-webgpu"` works in a composition without installing anything: the build bundles
-[nsh-webgpu](https://github.com/SuperNSH/webgpu) (`=0.3.0` from crates.io) and puts `navigator.gpu` and the `GPU*` globals in
+[nsh-webgpu](https://github.com/SuperNSH/webgpu) (`=0.4.0` from crates.io) and puts `navigator.gpu` and the `GPU*` globals in
 place. In a render, `Canvas` is headless. `ref.getContext("webgpu")` returns a context sized to the canvas box times
 `--scale`, `configure`, `getCurrentTexture` and `present` work as in a browser, and the frame a render shows is the last
 one presented when the composition's frame settles. Draw in an `effect` that reads `useCurrentFrame()`, and hold the first

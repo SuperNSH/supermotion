@@ -2,6 +2,26 @@
 
 ## [Unreleased]
 
+- `supermotion`: `supermotion find` searches every component, setting, effect, command and recipe in your own words, and `supermotion show` prints what one name takes. The MCP server has both.
+- `supermotion`: `supermotion add` copies one of 57 ready-made items (captions, lower thirds, titles, app and social scenes, ads, backgrounds) or an item of your own into the project, with `--diff` and `--dry-run`. The MCP server has `add` for official names and folders.
+- `supermotion`: Templates `promo`, `listing` and `slideshow`.
+- `supermotion`: `TabletFrame`, camera cutouts on `PhoneFrame`, `TextBox`, `useUnit`, `SeamlessLoop` and `cursorZoom`.
+- `supermotion`: `physics()` simulates rigid bodies with joints, kinematic bodies and flat scenes, once, and saves the result: `<Composition bakes>`, `useBake`, `<Mesh baked>`, a sound on each impact. `catenary` hangs a rope without a simulation. Physics was run on macOS (Apple silicon) only.
+- `supermotion`: `Scene3D quality={{ mode: "path" }}` path traces a scene on the CPU.
+- `supermotion`: 3D surfaces and light: `Water3D`, bump maps (MTL `map_Bump` included), `<Mesh decals>`, `godRays`, shaped bokeh, a physical sky and light panels as environments, soft shadows from `rectArea` lights (`shadowSamples`), triplanar mapping and spot light maps with caustics.
+- `supermotion`: `Scene3D output` draws depth, normals, object ids or a matte; `surfaceMaterial` changes a lit surface with WGSL; `material={{ matcap }}`; `toneMapping="agx"`; `focalLength` and `fStop` cameras, `dollyZoom` and `stereoCameras`.
+- `supermotion`: `useScatter` spreads copies over a surface; `Text3D path` and `pathInstances` place along a path; `geoContours` extrudes GeoJSON; `useImageGrid` turns a picture into terrain or blocks; `<Mesh reach lookAt floor>` poses a model's limbs; `<Limb>` and `twoBone` draw two-part limbs.
+- `supermotion`: Your own WGSL: `Fx.custom` (with a second picture as a map) and a shader as a transition `type`. A missing, misspelled or wrongly typed uniform fails the render.
+- `supermotion`: Transitions `whip`, `light-leak` and `matte`. Effects `Fx.directionalBlur`, `Fx.displace`, `Fx.turbulentDisplace`, `Fx.roughenEdges`, `Fx.grow`, `Fx.shrink`, `Fx.outline`, `Fx.edgeGlow`, `Fx.lens`, `Fx.pinch`, `Fx.shockwave` and `Fx.meshWarp`. `<Fire>`, `<Smoke>` and `<Clouds>`.
+- `supermotion`: Motion: curl and cell noise, force fields, grid, ring, path, spiral and scatter layouts, stagger and falloff, `<Emitter>`, contour, blob, cell, curve and attractor generators, growth (L-systems, lightning, veins, coral), formation pairing, and custom, bounce and inertia easing.
+- `supermotion`: Text: `TextAnimator`, `useTextOutline`, `TextPath` on any path, more `Scramble` orders, variable font axes, `balance` in `breakLines` and `FitText`, and `backgroundClip: "text"`. Text outlines and 3D text are now kerned and shaped, so **pixels change** there.
+- `supermotion`: Paths and strokes: `usePathOffset`, `useRoundedPath` and `usePathBoolean`; taper, width profiles, gradients and arrowheads on strokes; `hatchPath`, `stampsAlong` and `roughenPath`.
+- `supermotion`: `useCsv`, `useTextFile` and `useKitLive`; `TerminalReplay` replays asciicast recordings.
+- `supermotion`: Sound: `eq`, `compress` and `reverb` on `<Audio>` and `<Video>`, and `visemes` and `mouthWeights` for mouth shapes from word times.
+- `supermotion`: `supermotion voice --align` takes word times from a transcriber, `maxSeconds` fits a long scene, and `render --subtitles LANG=FILE` adds switchable subtitle tracks.
+- `supermotion`: `capture --full-page` saves a whole web page, and `MapRoute points` with `parseGpx` draws a GPX route.
+- `supermotion`: `init` writes editor types, so a wrong prop is flagged; `init --types` writes them again.
+- `supermotion`: `check` reports unknown props and misspelled keys (`MOTION_E008`), harmful flashing (`MOTION_W018`) and captions too fast to read (`MOTION_W019`). A mistyped command, flag or export gets the nearest name.
 - `supermotion`: `Fx.key` removes a green or blue screen and the glow it leaves on the subject, `Fx.lumaKey` removes dark pixels, and `Fx.matteChoke` shrinks, grows or feathers a cut-out edge.
 - `supermotion`: `Fx.cdl`, `Fx.curves` and `Fx.hsl` grade colour: slope, offset, power and saturation; tone curves; and a change to one range of hues only.
 - `supermotion`: `sfx("whoosh")` as a sound's `src` makes a sound effect on the spot (whoosh, impact, tick, click, pop, ding, riser, braam), and `supermotion audio sfx` writes one to a WAV file.
