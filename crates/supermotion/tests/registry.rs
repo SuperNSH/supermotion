@@ -174,6 +174,124 @@ const CALLOUT_ITEMS: &[Look] = &[
     ),
 ];
 
+const SOCIAL_ITEMS: &[Look] = &[
+    (
+        "post-card",
+        "PostCard",
+        r##"author="Ada Okafor" handle="@ada" text="Shipped the new build today." likes={1280} replies={42} theme={{ accent: "#ff00ff" }} durationInFrames={60}"##,
+        &[],
+    ),
+    (
+        "comment-thread",
+        "CommentThread",
+        r##"comment={{ author: "Ada", text: "Is this live yet?" }} replies={[{ author: "Ben", text: "Since this morning." }]} theme={{ accent: "#ff00ff" }} durationInFrames={60}"##,
+        &[],
+    ),
+    (
+        "rating-stars",
+        "RatingStars",
+        r##"score={4.5} count={1280} theme={{ accent: "#ff00ff" }} durationInFrames={60}"##,
+        &[],
+    ),
+    (
+        "logo-wall",
+        "LogoWall",
+        r##"logos={[{ name: "Northwind" }, { name: "Lumen" }, { name: "Harbor" }, { name: "Quill" }]} theme={{ accent: "#ff00ff" }} durationInFrames={60}"##,
+        &["grid", "rows"],
+    ),
+    (
+        "avatar-cluster",
+        "AvatarCluster",
+        r##"people={[{ name: "Ada Okafor" }, { name: "Ben Ito" }, { name: "Cleo Marsh" }]} more={24} theme={{ accent: "#ff00ff" }} durationInFrames={60}"##,
+        &[],
+    ),
+    (
+        "big-stat",
+        "BigStat",
+        r##"value={98} suffix="%" label="Builds passing" change={12} theme={{ accent: "#ff00ff" }} durationInFrames={60}"##,
+        &[],
+    ),
+];
+
+#[test]
+fn social_items_build_up_and_count_as_the_video_plays() {
+    let cases = [
+        (
+            "comment-thread",
+            "CommentThread",
+            r##"<CommentThread comment={{ author: "Ada", text: "Live yet?" }} replies={[{ author: "Ben", text: "Yes." }, { author: "Cleo", text: "Nice." }]} theme={{ accent: "#ff00ff" }} />"##,
+        ),
+        (
+            "logo-wall",
+            "LogoWall",
+            r##"<LogoWall logos={[{ name: "One" }, { name: "Two" }, { name: "Three" }, { name: "Four" }]} theme={{ foreground: "#ff00ff" }} />"##,
+        ),
+        (
+            "avatar-cluster",
+            "AvatarCluster",
+            r##"<AvatarCluster people={[{ name: "Ada" }, { name: "Ben" }, { name: "Cleo" }]} more={5} theme={{ accent: "#ff00ff" }} />"##,
+        ),
+    ];
+    for (name, component, element) in cases {
+        let dir = project_with(name, component, element);
+        let early = magenta_pixels(&still(dir.path(), "8"));
+        let late = magenta_pixels(&still(dir.path(), "55"));
+        assert!(late > early + early / 4 && late > 20, "{name}: {early} then {late}");
+    }
+    for (name, component, element) in [
+        ("post-card", "PostCard", r##"<PostCard author="Ada" text="Shipped." likes={98765} />"##),
+        ("big-stat", "BigStat", r##"<BigStat value={98765} label="Downloads" />"##),
+        (
+            "logo-wall",
+            "LogoWall",
+            r##"<LogoWall variant="rows" logos={[{ name: "One" }, { name: "Two" }, { name: "Three" }, { name: "Four" }]} />"##,
+        ),
+    ] {
+        let dir = project_with(name, component, element);
+        let first = std::fs::read(still(dir.path(), "30")).expect("the still");
+        let later = std::fs::read(still(dir.path(), "55")).expect("the still");
+        assert!(first != later, "{name}: frame 55 looks like frame 30");
+    }
+}
+
+#[test]
+fn rating_stars_fill_to_the_score() {
+    let lit = |score: &str| {
+        let element = format!(r##"<RatingStars score={{{score}}} theme={{{{ accent: "#ff00ff" }}}} />"##);
+        let dir = project_with("rating-stars", "RatingStars", &element);
+        magenta_pixels(&still(dir.path(), "55"))
+    };
+    let (two, five) = (lit("2"), lit("5"));
+    assert!(two > 100 && five > two * 2 && five < two * 3, "{two} {five}");
+}
+
+#[test]
+fn social_items_name_themselves_when_a_limit_is_broken() {
+    let cases = [
+        ("post-card", "PostCard", r##"<PostCard author="Ada" text="" />"##, "PostCard: text"),
+        (
+            "comment-thread",
+            "CommentThread",
+            r##"<CommentThread comment={{ author: "Ada", text: "Hi" }} replies={[]} />"##,
+            "CommentThread: replies",
+        ),
+        ("rating-stars", "RatingStars", r##"<RatingStars score={6} />"##, "RatingStars: score"),
+        ("logo-wall", "LogoWall", r##"<LogoWall logos={[{ name: "One" }]} />"##, "LogoWall: logos"),
+        ("avatar-cluster", "AvatarCluster", r##"<AvatarCluster people={[]} />"##, "AvatarCluster: people"),
+        ("big-stat", "BigStat", r##"<BigStat value={1} label="" />"##, "BigStat: label"),
+    ];
+    for (name, component, element, wanted) in cases {
+        let dir = project_with(name, component, element);
+        let output = Command::new(env!("CARGO_BIN_EXE_supermotion"))
+            .args(["still", "video.tsx", "-o", "bad.png", "--renderer", "cpu"])
+            .current_dir(dir.path())
+            .output()
+            .expect("the CLI starts");
+        let message = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success() && message.contains(wanted), "{name}: {message}");
+    }
+}
+
 fn magenta_pixels(path: &Path) -> usize {
     let file = std::io::BufReader::new(std::fs::File::open(path).expect("the still"));
     let mut reader = png::Decoder::new(file).read_info().expect("a PNG header");
@@ -196,7 +314,9 @@ fn element(component: &str, variant: &str, props: &str) -> String {
 
 #[test]
 fn items_show_their_accent_while_on_screen_and_every_variant_differs() {
-    for (name, component, props, variants) in WORD_AND_TITLE_ITEMS.iter().chain(CALLOUT_ITEMS).chain(PRODUCT_ITEMS) {
+    for (name, component, props, variants) in
+        WORD_AND_TITLE_ITEMS.iter().chain(CALLOUT_ITEMS).chain(PRODUCT_ITEMS).chain(SOCIAL_ITEMS)
+    {
         let dir = tempfile::Builder::new().prefix("supermotion-look-").tempdir().expect("a temp dir");
         let project = dir.path();
         supermotion(project, &["add", name]);

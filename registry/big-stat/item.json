@@ -1,0 +1,32 @@
+{
+  "$schema": "https://ui.shadcn.com/schema/registry-item.json",
+  "name": "big-stat",
+  "type": "registry:component",
+  "title": "Big number",
+  "description": "One huge number with a label and a change arrow.",
+  "files": [
+    {
+      "path": "big-stat.tsx",
+      "type": "registry:component"
+    }
+  ],
+  "registryDependencies": [],
+  "meta": {
+    "version": "1.0.0",
+    "license": "MIT",
+    "maintainer": "supermotion",
+    "released": "2026-12-25",
+    "engine": "0.1.0",
+    "plain": [
+      "one huge number",
+      "show a big figure",
+      "growth percentage with arrow",
+      "how much it went up"
+    ],
+    "technical": [
+      "stat callout",
+      "kpi counter"
+    ],
+    "example": "<BigStat value={98} suffix=\"%\" label=\"of builds pass\" change={12} />"
+  }
+}

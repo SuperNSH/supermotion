@@ -1,0 +1,32 @@
+{
+  "$schema": "https://ui.shadcn.com/schema/registry-item.json",
+  "name": "comment-thread",
+  "type": "registry:component",
+  "title": "Comment thread",
+  "description": "A comment and its replies appearing one by one.",
+  "files": [
+    {
+      "path": "comment-thread.tsx",
+      "type": "registry:component"
+    }
+  ],
+  "registryDependencies": [],
+  "meta": {
+    "version": "1.0.0",
+    "license": "MIT",
+    "maintainer": "supermotion",
+    "released": "2026-12-25",
+    "engine": "0.1.0",
+    "plain": [
+      "show the comments",
+      "people replying",
+      "a conversation under a post",
+      "what people said"
+    ],
+    "technical": [
+      "comment thread",
+      "nested replies"
+    ],
+    "example": "<CommentThread comment={{ author: \"Ada\", text: \"Is this live yet?\" }} replies={[{ author: \"Ben\", text: \"Since this morning.\" }]} />"
+  }
+}

@@ -91,6 +91,12 @@ Limits: `Icon` takes `path` or `svg` (no icon library is bundled). `ListReveal` 
 | `orbit-icons` | `import { OrbitIcons } from "./components/orbit-icons"` | Icons circling a name: `center` (at most 10 characters), `icons?` (2 to 10 SVG paths in a 24-unit box), `theme?, durationInFrames?`. |
 | `card-stack` | `import { CardStack } from "./components/card-stack"` | Cards brought to the front one by one: `cards` (2 to 5 of {title, body?}), `variant? = "stack" \| "fan" \| "swipe", theme?, durationInFrames?`. |
 | `carousel` | `import { Carousel } from "./components/carousel"` | Slides turning one step at a time: `slides` (3 to 8 of {title?, image?}; import a picture and pass it as `image`), `variant? = "flat" \| "ring" \| "arc", theme?, durationInFrames?`. |
+| `post-card` | `import { PostCard } from "./components/post-card"` | A post whose counts tick up: `author` (at most 30 characters), `text` (at most 240), `handle?, avatar?` (an imported picture), `likes?, replies?, reposts?` (whole numbers), `theme?, durationInFrames?`. |
+| `comment-thread` | `import { CommentThread } from "./components/comment-thread"` | A comment, then its replies: `comment` ({author, text}, text at most 120), `replies` (1 to 3 of {author, text}, text at most 90), `theme?, durationInFrames?`. |
+| `rating-stars` | `import { RatingStars } from "./components/rating-stars"` | Stars filling to a score: `score` (0 to 5), `count?, label?, theme?, durationInFrames?`. |
+| `logo-wall` | `import { LogoWall } from "./components/logo-wall"` | Names or logos in a grid or moving rows: `logos` (3 to 12 of {name, image?}, name at most 14 characters), `heading?, variant? = "grid" \| "rows", theme?, durationInFrames?`. |
+| `avatar-cluster` | `import { AvatarCluster } from "./components/avatar-cluster"` | Overlapping faces with `+N`: `people` (2 to 7 of {name, image?}; initials without a picture), `more?, caption?, theme?, durationInFrames?`. |
+| `big-stat` | `import { BigStat } from "./components/big-stat"` | One large number counting up: `value, label, prefix?, suffix?, decimals?` (0 to 2), `change?` (a percentage, its sign picks the arrow), `theme?, durationInFrames?`. |
 
 ### Sizes: `useUnit()`
 
