@@ -434,6 +434,16 @@ fn parses(source: &str) -> bool {
 }
 
 #[test]
+fn no_example_puts_an_escape_in_a_quoted_attribute() {
+    let problems = entries()
+        .into_iter()
+        .filter(|entry| entry.example.split("=\"").skip(1).any(|rest| rest.split('"').next().unwrap().contains('\\')))
+        .map(|entry| format!("{}: {}", entry.name, entry.example))
+        .collect();
+    none(problems);
+}
+
+#[test]
 fn examples_are_valid_syntax_or_real_commands() {
     let command = supermotion::cli::command();
     let mut problems = Vec::new();
