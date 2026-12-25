@@ -211,7 +211,24 @@ fn strings(value: &Value) -> Option<Vec<String>> {
 }
 
 fn refusal(message: impl std::fmt::Display) -> Error {
-    Error::invalid(format!("add: {message}"))
+    Error::invalid(format!("add: {}", printable(&message.to_string())))
+}
+
+fn is_hidden(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
+fn printable(text: &str) -> String {
+    let mut shown = String::with_capacity(text.len());
+    for c in text.chars() {
+        if is_hidden(c) && c != '\t' {
+            shown.extend(c.escape_default());
+        } else {
+            shown.push(c);
+        }
+    }
+    shown
 }
 
 fn item_type(item: &str, text: &str) -> Result<ItemType, Error> {
@@ -239,7 +256,7 @@ fn is_date(text: &str) -> bool {
 
 // why: Windows reads a backslash as a separator and a colon as a drive or stream, so both can leave the folder.
 fn is_inside(path: &str) -> bool {
-    !path.contains(|c: char| matches!(c, '\\' | ':') || c.is_control())
+    !path.contains(|c: char| matches!(c, '\\' | ':') || is_hidden(c))
         && path.split('/').all(|part| !matches!(part, "" | "." | ".."))
 }
 
@@ -418,7 +435,8 @@ fn unified(path: &str, local: Option<&str>, incoming: &str) -> String {
     let mut diff = Diff::compute(Algorithm::Histogram, &input);
     diff.postprocess_lines(&input);
     let printer = BasicLineDiffPrinter(&input.interner);
-    let hunks = diff.unified_diff(&printer, UnifiedDiffConfig::default(), &input);
+    let hunks = diff.unified_diff(&printer, UnifiedDiffConfig::default(), &input).to_string();
+    let hunks = hunks.split('\n').map(printable).collect::<Vec<_>>().join("\n");
     let before = if local.is_some() { path } else { "/dev/null" };
     format!("--- {before}\n+++ {path} (incoming)\n{hunks}")
 }
@@ -573,7 +591,12 @@ fn hint<'a>(typed: &str, known: impl Iterator<Item = &'a str> + Clone) -> String
 fn import_line(set: &[Item], name: &str, folder: &str) -> Option<ImportLine> {
     let item = set.iter().find(|item| item.name == name)?;
     let file = item.files.iter().find(|file| file.path.ends_with(".tsx") || file.path.ends_with(".ts"))?;
-    let names = tsx_scan::value_exports(&file.path, &file.content).filter(|names| !names.is_empty())?;
+    let mut names = tsx_scan::value_exports(&file.path, &file.content)?;
+    // why: ECMAScript lets an export be named by any string, control characters included.
+    names.retain(|name| !name.chars().any(is_hidden));
+    if names.is_empty() {
+        return None;
+    }
     let (stem, _) = file.path.rsplit_once('.')?;
     Some(ImportLine { from: format!("./{folder}{stem}"), names })
 }

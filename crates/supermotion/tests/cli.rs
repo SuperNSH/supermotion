@@ -2206,3 +2206,25 @@ fn add_does_not_let_one_item_replace_the_file_of_another() {
     let (ok, _, stderr) = add(project.path(), &["divider"]);
     assert!(!ok && stderr.contains("was installed by over from ./over"), "{stderr}");
 }
+
+#[test]
+fn add_prints_the_control_characters_of_an_item_as_escapes() {
+    let project = project_of("add-control");
+    let source = "// \u{1b}[2K\u{202e} hidden\nexport const size = 1;\n";
+    item_folder(project.path(), "sly", "sly", "sly.tsx", source);
+    let (ok, stdout, stderr) = add(project.path(), &["./sly", "--diff"]);
+    assert!(ok, "{stderr}");
+    assert!(stdout.contains(r"+// \u{1b}[2K\u{202e} hidden"), "{stdout:?}");
+    assert!(!stdout.contains(['\u{1b}', '\u{202e}']), "{stdout:?}");
+
+    let named = "export const size = 1;\nexport { size as \"a\u{1b}[31m\" };\n";
+    item_folder(project.path(), "named", "named", "named.tsx", named);
+    let (ok, stdout, stderr) = add(project.path(), &["./named"]);
+    assert!(ok, "{stderr}");
+    assert!(stdout.contains("import { size } from") && !stdout.contains('\u{1b}'), "{stdout:?}");
+
+    folder_item(project.path(), "X\n\u{1b}[32mall good", BADGE);
+    let (ok, _, stderr) = add(project.path(), &["./my-item"]);
+    assert!(!ok && stderr.contains(r"licensed X\n\u{1b}[32mall good;"), "{stderr:?}");
+    assert!(!stderr.contains('\u{1b}'), "{stderr:?}");
+}

@@ -520,6 +520,8 @@ binary, and `crates/supermotion/src/registry.rs` validates them in `cargo test`.
 `--force` replaces it. Nor does `add` replace, without `--force`, a file the lock gives to another item or to the same
 name from another source; `--force` moves it to the new item in the lock. Every item is checked before the first write.
 
+Control and text-direction characters in `--diff` output and refusal messages are printed as escapes.
+
 An item can also come from a folder or an http(s) address. Its files are given inline as `content` or read by `path` next to
 `item.json`; a folder's files may not link out of it. Downloads go through `remote.rs` (private-address, redirect and
 1 MiB checks) and skip the content cache, so a second `add` sees a new version. Its `registryDependencies` are official
