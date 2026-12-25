@@ -2552,6 +2552,7 @@ export function WordCloud(props: WordCloudProps) {
 export type BubbleChartProps = Omit<ChartBaseProps, "legend"> & { data: ChartDatum[] };
 
 const MAX_BUBBLES = 200;
+const SMALLEST_BUBBLE = 1e-4;
 
 type Circle = { x: number; y: number; r: number };
 
@@ -2595,9 +2596,12 @@ function packCircles(radii: number[], aspect: number): Circle[] {
         const dx = b.x - a.x;
         const dy = b.y - a.y;
         const apart = dx * dx + dy * dy;
-        if (apart > (fromA + fromB) * (fromA + fromB)) continue;
+        const sum = fromA + fromB;
+        const difference = a.r - b.r;
         const along = (fromA * fromA - fromB * fromB + apart) / (2 * apart);
-        const across = Math.sqrt(Math.max(0, (fromA * fromA) / apart - along * along));
+        const across = Math.sqrt(Math.max(0, (sum * sum - apart) * (apart - difference * difference))) / (2 * apart);
+        const around = near[i].length < near[j].length ? near[i] : near[j];
+        const own = around === near[i] ? a : b;
         for (const side of [1, -1]) {
           const x = a.x + along * dx - side * across * dy;
           const y = a.y + along * dy + side * across * dx;
@@ -2640,7 +2644,7 @@ export function BubbleChart(props: BubbleChartProps) {
     const area = { left: PAD, top: header[0], right: box.width - PAD, bottom: header[1] };
     checkRect(name, area, box);
     const sorted = items.filter((item) => item.value > 0).sort((a, b) => b.value - a.value || a.index - b.index);
-    const packed = packCircles(sorted.map((item) => Math.sqrt(item.value)), (area.right - area.left) / (area.bottom - area.top));
+    const packed = packCircles(sorted.map((item) => Math.max(SMALLEST_BUBBLE, Math.sqrt(item.value / sorted[0].value))), (area.right - area.left) / (area.bottom - area.top));
     const left = Math.min(...packed.map((c) => c.x - c.r));
     const right = Math.max(...packed.map((c) => c.x + c.r));
     const top = Math.min(...packed.map((c) => c.y - c.r));

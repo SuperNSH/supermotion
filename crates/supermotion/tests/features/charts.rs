@@ -411,6 +411,14 @@ fn a_word_cloud_takes_200_words_that_mostly_do_not_fit() {
 }
 
 #[test]
+fn a_bubble_chart_takes_values_of_very_different_sizes() {
+    for values in [json!([59799775506_u64, 116, 5]), json!([1e18, 1e18, 1, 1, 1]), json!([1e308, 1e308, 1e308])] {
+        let image = still("bubbles.tsx", Some(json!({ "values": values })), 0).expect("renders");
+        assert!(red_count(&image) > 500, "the largest bubble is drawn for {values}");
+    }
+}
+
+#[test]
 fn a_word_cloud_takes_200_words_at_most() {
     let message = error_of(still("cloud.tsx", Some(json!({ "count": 201 })), 0));
     assert!(message.contains("WordCloud") && message.contains("200"), "{message}");

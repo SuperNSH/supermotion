@@ -28,7 +28,7 @@ Common props (`ChartBaseProps`): `width`, `height` (read at mount; plot must be 
 | `Heatmap` | `rows, columns, values: number[][], mode?: "sequential" \| "diverging", domain?, center? = 0, cellLabels?` | `960x640`. `NaN` draws dashed empty cell; values written up to 60 cells. |
 | `Treemap` | `data: ChartDatum[]` | `960x540`. Squarified layout, largest first; zero values skipped. |
 | `WordCloud` | `words: CloudWord[] (max 200), seed? = 0` | `960x540`. `CloudWord` is `{ text, value, color? }`. Bigger values get bigger words, placed on a spiral from the middle with no overlap; colours cycle through the palette; zero values skipped. Words that do not fit are left out and named in a `WordCloud: left out` warning. |
-| `BubbleChart` | `data: ChartDatum[] (max 200)` | `960x640`. Circle areas follow the values; circles touch without overlapping, largest in the middle. Label and value are written in circles of radius 28 and up; zero values skipped. |
+| `BubbleChart` | `data: ChartDatum[] (max 200)` | `960x640`. Circle areas follow the values; circles touch without overlapping, largest in the middle. Label and value are written in circles of radius 28 and up; zero values skipped. A value under 1/100,000,000 of the largest is drawn as if it were that much. |
 | `Funnel` | `stages: ChartDatum[]` | `960x540`. Ordinal blue ramp with step-over-step conversion column. |
 | `AnimatedTable` | `columns: AnimatedTableColumn[], rows: (string \| number)[][], rowHeight?` | `960` wide (height from rows; row/column counts fixed at mount). Numbers count up and right-align. |
 | `Axes` | `x: [number, number], y: [number, number], grid?` | `960x640`. Origin-clamped axes with auto-spaced ticks. |
