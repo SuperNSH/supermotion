@@ -1,0 +1,32 @@
+{
+  "$schema": "https://ui.shadcn.com/schema/registry-item.json",
+  "name": "file-tree",
+  "type": "registry:component",
+  "title": "File tree",
+  "description": "Folders open one by one until a file is highlighted.",
+  "files": [
+    {
+      "path": "file-tree.tsx",
+      "type": "registry:component"
+    }
+  ],
+  "registryDependencies": [],
+  "meta": {
+    "version": "1.0.0",
+    "license": "MIT",
+    "maintainer": "supermotion",
+    "released": "2026-12-24",
+    "engine": "0.1.0",
+    "plain": [
+      "show where a file is",
+      "folders opening",
+      "list of project files",
+      "point at one file"
+    ],
+    "technical": [
+      "file explorer",
+      "directory tree"
+    ],
+    "example": "<FileTree paths={[\"src/app/main.ts\", \"src/readme.md\"]} highlight=\"src/app/main.ts\" />"
+  }
+}

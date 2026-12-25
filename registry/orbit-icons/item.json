@@ -1,0 +1,32 @@
+{
+  "$schema": "https://ui.shadcn.com/schema/registry-item.json",
+  "name": "orbit-icons",
+  "type": "registry:component",
+  "title": "Orbiting icons",
+  "description": "Small icons circle around a name in the middle.",
+  "files": [
+    {
+      "path": "orbit-icons.tsx",
+      "type": "registry:component"
+    }
+  ],
+  "registryDependencies": [],
+  "meta": {
+    "version": "1.0.0",
+    "license": "MIT",
+    "maintainer": "supermotion",
+    "released": "2026-12-24",
+    "engine": "0.1.0",
+    "plain": [
+      "icons spinning around",
+      "things around a centre",
+      "works with many tools",
+      "circling logos"
+    ],
+    "technical": [
+      "orbit animation",
+      "orbiting icons"
+    ],
+    "example": "<OrbitIcons center=\"Core\" />"
+  }
+}

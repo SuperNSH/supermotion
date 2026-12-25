@@ -87,6 +87,26 @@ Types: `CursorZoomOptions`, `CursorZoom`.
 | `keystroke` | `import { Keystroke } from "./components/keystroke"` | Keys pressed one after another: `keys` (1 to 5, at most 10 characters each), `label?, theme?, durationInFrames?`. |
 | `cta-lockup` | `import { CtaLockup } from "./components/cta-lockup"` | Full-frame ending with a button, the link and its QR code: `label, url, title?, theme?, durationInFrames?`. |
 | `progress-chapters` | `import { ProgressChapters } from "./components/progress-chapters"` | Progress bar split into chapters: `chapters` (1 to 8 of {label, from}, the first from 0), `theme?, durationInFrames?`. |
+| `ai-chat` | `import { AiChat } from "./components/ai-chat"` | A prompt typed and sent, then the answer streams in: `prompt` (at most 160 characters), `answer` (at most 420), `assistant? = "Assistant", theme?, durationInFrames?`. |
+| `agent-run` | `import { AgentRun } from "./components/agent-run"` | Steps going from waiting to done: `steps` (1 to 6 of {label, detail?}), `title?, theme?, durationInFrames?`. |
+| `file-tree` | `import { FileTree } from "./components/file-tree"` | Folders opening down to one file: `paths` (end a folder with `/`, at most 14 visible rows), `highlight, title?, theme?, durationInFrames?`. |
+| `bento-grid` | `import { BentoGrid } from "./components/bento-grid"` | Unequal tiles arriving in turn: `tiles` (2 to 6 of {title, stat?, body?}), `theme?, durationInFrames?`. |
+| `feature-list` | `import { FeatureList } from "./components/feature-list"` | Icon, title and line rows: `features` (1 to 5 of {title, line?, icon?}, icon is SVG path data in a 24-unit box), `heading?, theme?, durationInFrames?`. |
+| `pricing-cards` | `import { PricingCards } from "./components/pricing-cards"` | Plans with one raised: `plans` (2 or 3 of {name, price, period?, features, action?}, at most 4 features), `highlight? = 1, theme?, durationInFrames?`. |
+| `toast-stack` | `import { ToastStack } from "./components/toast-stack"` | Notifications piling up, newest on top: `toasts` (1 to 5 of {title, body?, icon?}), `theme?, durationInFrames?`. |
+| `search-type` | `import { SearchType } from "./components/search-type"` | A query typed into a search field with results appearing under it: `query` (at most 40 characters), `results` (1 to 5 of {title, detail?}), `placeholder? = "Search", theme?, durationInFrames?`. |
+| `toggle-settings` | `import { ToggleSettings } from "./components/toggle-settings"` | Settings rows whose switches flip one by one: `settings` (1 to 6 of {label, detail?, on? = true}), `title?, theme?, durationInFrames?`. |
+| `diff-view` | `import { DiffView } from "./components/diff-view"` | Removed lines turn red and added lines open in green: `lines` (1 to 14 strings starting with `+`, `-` or a space, at most 45 characters), `title? = "Changes", theme?, durationInFrames?`. |
+| `node-beam` | `import { NodeBeam } from "./components/node-beam"` | Boxes joined to a hub by lines with light travelling along them: `sources` (1 to 4 names), `hub, targets?` (0 to 4), `theme?, durationInFrames?`. |
+| `orbit-icons` | `import { OrbitIcons } from "./components/orbit-icons"` | Icons circling a name: `center` (at most 10 characters), `icons?` (2 to 10 SVG paths in a 24-unit box), `theme?, durationInFrames?`. |
+| `card-stack` | `import { CardStack } from "./components/card-stack"` | Cards brought to the front one by one: `cards` (2 to 5 of {title, body?}), `variant? = "stack" \| "fan" \| "swipe", theme?, durationInFrames?`. |
+| `carousel` | `import { Carousel } from "./components/carousel"` | Slides turning one step at a time: `slides` (3 to 8 of {title?, image?}; import a picture and pass it as `image`), `variant? = "flat" \| "ring" \| "arc", theme?, durationInFrames?`. |
+| `post-card` | `import { PostCard } from "./components/post-card"` | A post whose counts tick up: `author` (at most 30 characters), `text` (at most 240), `handle?, avatar?` (an imported picture), `likes?, replies?, reposts?` (whole numbers), `theme?, durationInFrames?`. |
+| `comment-thread` | `import { CommentThread } from "./components/comment-thread"` | A comment, then its replies: `comment` ({author, text}, text at most 120), `replies` (1 to 3 of {author, text}, text at most 90), `theme?, durationInFrames?`. |
+| `rating-stars` | `import { RatingStars } from "./components/rating-stars"` | Stars filling to a score: `score` (0 to 5), `count?, label?, theme?, durationInFrames?`. |
+| `logo-wall` | `import { LogoWall } from "./components/logo-wall"` | Names or logos in a grid or moving rows: `logos` (3 to 12 of {name, image?}, name at most 14 characters), `heading?, variant? = "grid" \| "rows", theme?, durationInFrames?`. |
+| `avatar-cluster` | `import { AvatarCluster } from "./components/avatar-cluster"` | Overlapping faces with `+N`: `people` (2 to 7 of {name, image?}; initials without a picture), `more?, caption?, theme?, durationInFrames?`. |
+| `big-stat` | `import { BigStat } from "./components/big-stat"` | One large number counting up: `value, label, prefix?, suffix?, decimals?` (0 to 2), `change?` (a percentage, its sign picks the arrow), `theme?, durationInFrames?`. |
 
 ### Sizes: `useUnit()`
 

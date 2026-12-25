@@ -1,0 +1,32 @@
+{
+  "$schema": "https://ui.shadcn.com/schema/registry-item.json",
+  "name": "toggle-settings",
+  "type": "registry:component",
+  "title": "Settings switches",
+  "description": "A settings list whose switches flip on one after another.",
+  "files": [
+    {
+      "path": "toggle-settings.tsx",
+      "type": "registry:component"
+    }
+  ],
+  "registryDependencies": [],
+  "meta": {
+    "version": "1.0.0",
+    "license": "MIT",
+    "maintainer": "supermotion",
+    "released": "2026-12-24",
+    "engine": "0.1.0",
+    "plain": [
+      "switches turning on",
+      "show the settings screen",
+      "turn features on",
+      "options being enabled"
+    ],
+    "technical": [
+      "toggle switch",
+      "settings panel"
+    ],
+    "example": "<ToggleSettings title=\"Settings\" settings={[{ label: \"Sync\" }, { label: \"Alerts\", detail: \"Only urgent ones\" }, { label: \"Beta\", on: false }]} />"
+  }
+}

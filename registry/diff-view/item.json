@@ -1,0 +1,32 @@
+{
+  "$schema": "https://ui.shadcn.com/schema/registry-item.json",
+  "name": "diff-view",
+  "type": "registry:component",
+  "title": "Code diff",
+  "description": "Lines of text are marked as removed and new lines open in.",
+  "files": [
+    {
+      "path": "diff-view.tsx",
+      "type": "registry:component"
+    }
+  ],
+  "registryDependencies": [],
+  "meta": {
+    "version": "1.0.0",
+    "license": "MIT",
+    "maintainer": "supermotion",
+    "released": "2026-12-24",
+    "engine": "0.1.0",
+    "plain": [
+      "show what changed",
+      "before and after text",
+      "lines removed and added",
+      "code change"
+    ],
+    "technical": [
+      "diff view",
+      "unified diff"
+    ],
+    "example": "<DiffView title=\"config.ts\" lines={[\" const app = {\", \"-  retries: 1,\", \"+  retries: 3,\", \" };\"]} />"
+  }
+}

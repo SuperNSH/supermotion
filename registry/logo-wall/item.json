@@ -1,0 +1,32 @@
+{
+  "$schema": "https://ui.shadcn.com/schema/registry-item.json",
+  "name": "logo-wall",
+  "type": "registry:component",
+  "title": "Logo wall",
+  "description": "Customer names or logos in a grid or moving rows.",
+  "files": [
+    {
+      "path": "logo-wall.tsx",
+      "type": "registry:component"
+    }
+  ],
+  "registryDependencies": [],
+  "meta": {
+    "version": "1.0.0",
+    "license": "MIT",
+    "maintainer": "supermotion",
+    "released": "2026-12-25",
+    "engine": "0.1.0",
+    "plain": [
+      "who uses us",
+      "customer logos",
+      "trusted by these companies",
+      "sponsor names scrolling"
+    ],
+    "technical": [
+      "logo wall",
+      "social proof marquee"
+    ],
+    "example": "<LogoWall heading=\"Trusted by\" logos={[{ name: \"Northwind\" }, { name: \"Lumen\" }, { name: \"Harbor\" }, { name: \"Quill\" }]} />"
+  }
+}

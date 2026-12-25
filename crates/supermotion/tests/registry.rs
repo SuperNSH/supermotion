@@ -174,6 +174,124 @@ const CALLOUT_ITEMS: &[Look] = &[
     ),
 ];
 
+const SOCIAL_ITEMS: &[Look] = &[
+    (
+        "post-card",
+        "PostCard",
+        r##"author="Ada Okafor" handle="@ada" text="Shipped the new build today." likes={1280} replies={42} theme={{ accent: "#ff00ff" }} durationInFrames={60}"##,
+        &[],
+    ),
+    (
+        "comment-thread",
+        "CommentThread",
+        r##"comment={{ author: "Ada", text: "Is this live yet?" }} replies={[{ author: "Ben", text: "Since this morning." }]} theme={{ accent: "#ff00ff" }} durationInFrames={60}"##,
+        &[],
+    ),
+    (
+        "rating-stars",
+        "RatingStars",
+        r##"score={4.5} count={1280} theme={{ accent: "#ff00ff" }} durationInFrames={60}"##,
+        &[],
+    ),
+    (
+        "logo-wall",
+        "LogoWall",
+        r##"logos={[{ name: "Northwind" }, { name: "Lumen" }, { name: "Harbor" }, { name: "Quill" }]} theme={{ accent: "#ff00ff" }} durationInFrames={60}"##,
+        &["grid", "rows"],
+    ),
+    (
+        "avatar-cluster",
+        "AvatarCluster",
+        r##"people={[{ name: "Ada Okafor" }, { name: "Ben Ito" }, { name: "Cleo Marsh" }]} more={24} theme={{ accent: "#ff00ff" }} durationInFrames={60}"##,
+        &[],
+    ),
+    (
+        "big-stat",
+        "BigStat",
+        r##"value={98} suffix="%" label="Builds passing" change={12} theme={{ accent: "#ff00ff" }} durationInFrames={60}"##,
+        &[],
+    ),
+];
+
+#[test]
+fn social_items_build_up_and_count_as_the_video_plays() {
+    let cases = [
+        (
+            "comment-thread",
+            "CommentThread",
+            r##"<CommentThread comment={{ author: "Ada", text: "Live yet?" }} replies={[{ author: "Ben", text: "Yes." }, { author: "Cleo", text: "Nice." }]} theme={{ accent: "#ff00ff" }} />"##,
+        ),
+        (
+            "logo-wall",
+            "LogoWall",
+            r##"<LogoWall logos={[{ name: "One" }, { name: "Two" }, { name: "Three" }, { name: "Four" }]} theme={{ foreground: "#ff00ff" }} />"##,
+        ),
+        (
+            "avatar-cluster",
+            "AvatarCluster",
+            r##"<AvatarCluster people={[{ name: "Ada" }, { name: "Ben" }, { name: "Cleo" }]} more={5} theme={{ accent: "#ff00ff" }} />"##,
+        ),
+    ];
+    for (name, component, element) in cases {
+        let dir = project_with(name, component, element);
+        let early = magenta_pixels(&still(dir.path(), "8"));
+        let late = magenta_pixels(&still(dir.path(), "55"));
+        assert!(late > early + early / 4 && late > 20, "{name}: {early} then {late}");
+    }
+    for (name, component, element) in [
+        ("post-card", "PostCard", r##"<PostCard author="Ada" text="Shipped." likes={98765} />"##),
+        ("big-stat", "BigStat", r##"<BigStat value={98765} label="Downloads" />"##),
+        (
+            "logo-wall",
+            "LogoWall",
+            r##"<LogoWall variant="rows" logos={[{ name: "One" }, { name: "Two" }, { name: "Three" }, { name: "Four" }]} />"##,
+        ),
+    ] {
+        let dir = project_with(name, component, element);
+        let first = std::fs::read(still(dir.path(), "30")).expect("the still");
+        let later = std::fs::read(still(dir.path(), "55")).expect("the still");
+        assert!(first != later, "{name}: frame 55 looks like frame 30");
+    }
+}
+
+#[test]
+fn rating_stars_fill_to_the_score() {
+    let lit = |score: &str| {
+        let element = format!(r##"<RatingStars score={{{score}}} theme={{{{ accent: "#ff00ff" }}}} />"##);
+        let dir = project_with("rating-stars", "RatingStars", &element);
+        magenta_pixels(&still(dir.path(), "55"))
+    };
+    let (two, five) = (lit("2"), lit("5"));
+    assert!(two > 100 && five > two * 2 && five < two * 3, "{two} {five}");
+}
+
+#[test]
+fn social_items_name_themselves_when_a_limit_is_broken() {
+    let cases = [
+        ("post-card", "PostCard", r##"<PostCard author="Ada" text="" />"##, "PostCard: text"),
+        (
+            "comment-thread",
+            "CommentThread",
+            r##"<CommentThread comment={{ author: "Ada", text: "Hi" }} replies={[]} />"##,
+            "CommentThread: replies",
+        ),
+        ("rating-stars", "RatingStars", r##"<RatingStars score={6} />"##, "RatingStars: score"),
+        ("logo-wall", "LogoWall", r##"<LogoWall logos={[{ name: "One" }]} />"##, "LogoWall: logos"),
+        ("avatar-cluster", "AvatarCluster", r##"<AvatarCluster people={[]} />"##, "AvatarCluster: people"),
+        ("big-stat", "BigStat", r##"<BigStat value={1} label="" />"##, "BigStat: label"),
+    ];
+    for (name, component, element, wanted) in cases {
+        let dir = project_with(name, component, element);
+        let output = Command::new(env!("CARGO_BIN_EXE_supermotion"))
+            .args(["still", "video.tsx", "-o", "bad.png", "--renderer", "cpu"])
+            .current_dir(dir.path())
+            .output()
+            .expect("the CLI starts");
+        let message = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success() && message.contains(wanted), "{name}: {message}");
+    }
+}
+
 fn magenta_pixels(path: &Path) -> usize {
     let file = std::io::BufReader::new(std::fs::File::open(path).expect("the still"));
     let mut reader = png::Decoder::new(file).read_info().expect("a PNG header");
@@ -196,7 +314,9 @@ fn element(component: &str, variant: &str, props: &str) -> String {
 
 #[test]
 fn items_show_their_accent_while_on_screen_and_every_variant_differs() {
-    for (name, component, props, variants) in WORD_AND_TITLE_ITEMS.iter().chain(CALLOUT_ITEMS) {
+    for (name, component, props, variants) in
+        WORD_AND_TITLE_ITEMS.iter().chain(CALLOUT_ITEMS).chain(PRODUCT_ITEMS).chain(SOCIAL_ITEMS)
+    {
         let dir = tempfile::Builder::new().prefix("supermotion-look-").tempdir().expect("a temp dir");
         let project = dir.path();
         supermotion(project, &["add", name]);
@@ -236,8 +356,144 @@ fn official_items_pass_check_in_landscape_portrait_and_square() {
             let entry = std::fs::read_to_string(project.join("video.tsx")).expect("the entry");
             let sized = entry.replace("width={640} height={360}", &format!("width={{{width}}} height={{{height}}}"));
             std::fs::write(project.join("sized.tsx"), sized).expect("the sized entry");
-            supermotion(project, &["check", "sized.tsx"]);
+            let report = supermotion(project, &["check", "sized.tsx"]);
+            let report = String::from_utf8_lossy(&report.stdout);
+            assert!(!report.contains("MOTION_W016"), "{}: {report}", item.name);
         }
+    }
+}
+
+fn filled(length: usize) -> String {
+    let mut text: String = "We map new demand among markets ".chars().cycle().take(length).collect();
+    if text.ends_with(' ') {
+        text.replace_range(length - 1.., "s");
+    }
+    text
+}
+
+#[test]
+fn items_filled_to_their_limits_fit_every_size() {
+    let plan = |price: &str, period: &str| {
+        let features = format!("\"{}\", ", filled(32)).repeat(4);
+        format!(
+            r##"{{ name: "{}", price: "{price}", period: "{period}", features: [{features}], action: "{}" }}"##,
+            filled(20),
+            filled(18)
+        )
+    };
+    let step = format!(r##"{{ label: "{}", detail: "{}" }}, "##, filled(48), filled(64));
+    let feature = format!(r##"{{ title: "{}", line: "{}" }}, "##, filled(40), filled(90));
+    let cases = [
+        (
+            "ai-chat",
+            "AiChat",
+            format!(r##"<AiChat prompt="{}" answer="{}" assistant="{}" />"##, filled(160), filled(420), filled(30)),
+        ),
+        ("agent-run", "AgentRun", format!(r##"<AgentRun title="{}" steps={{[{}]}} />"##, filled(40), step.repeat(6))),
+        (
+            "feature-list",
+            "FeatureList",
+            format!(r##"<FeatureList heading="{}" features={{[{}]}} />"##, filled(60), feature.repeat(5)),
+        ),
+        (
+            "pricing-cards",
+            "PricingCards",
+            format!(
+                "<PricingCards plans={{[{}]}} />",
+                [plan("$9999.99", &filled(12)), plan("$9999.99", "month"), plan("$9999.99", "month")].join(", ")
+            ),
+        ),
+        (
+            "pricing-cards",
+            "PricingCards",
+            format!(
+                "<PricingCards plans={{[{}]}} />",
+                [plan("$1299.99", "month"), plan("$2499.99", "month"), plan("$4999.99", "month")].join(", ")
+            ),
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (name, component, element) in cases {
+        let dir = project_with(name, component, &element);
+        let entry = std::fs::read_to_string(dir.path().join("video.tsx")).expect("the entry");
+        for (width, height) in [(1920, 1080), (1080, 1920), (1080, 1080)] {
+            let sized = entry
+                .replace("width={640} height={360}", &format!("width={{{width}}} height={{{height}}}"))
+                .replace("durationInFrames={60}", "durationInFrames={150}");
+            std::fs::write(dir.path().join("sized.tsx"), sized).expect("the sized entry");
+            let output = Command::new(env!("CARGO_BIN_EXE_supermotion"))
+                .args(["check", "sized.tsx"])
+                .current_dir(dir.path())
+                .output()
+                .expect("the CLI starts");
+            if !output.status.success() {
+                let report = String::from_utf8_lossy(&output.stdout).into_owned();
+                failures.push(format!("{name} {width}x{height}\n{report}"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+const SOLID: fn(&[u8; 4]) -> Option<usize> =
+    |p| (0..3).find(|&at| p[at] > 230 && (0..3).all(|other| other == at || p[other] < 25));
+
+fn rows_of_three_pictures() -> tempfile::TempDir {
+    let dir = tempfile::Builder::new().prefix("supermotion-marquee-").tempdir().expect("a temp dir");
+    supermotion(dir.path(), &["add", "logo-wall"]);
+    let mut imports = "import { LogoWall } from \"./components/logo-wall\";".to_owned();
+    for (at, name) in ["red", "green", "blue"].into_iter().enumerate() {
+        imports += &format!("\nimport {name} from \"./{name}.png\";");
+        let file = std::fs::File::create(dir.path().join(format!("{name}.png"))).expect("the picture");
+        let mut encoder = png::Encoder::new(file, 8, 8);
+        encoder.set_color(png::ColorType::Rgba);
+        let mut pixel = [0, 0, 0, 255];
+        pixel[at] = 255;
+        let mut writer = encoder.write_header().expect("a PNG header");
+        writer.write_image_data(&pixel.repeat(64)).expect("PNG pixels");
+        writer.finish().expect("a whole PNG");
+    }
+    write_entry(
+        dir.path(),
+        "video.tsx",
+        &imports,
+        r##"<LogoWall variant="rows" logos={[{ name: "Red", image: red }, { name: "Green", image: green }, { name: "Blue", image: blue }]} theme={{ background: "#ff00ff" }} />"##,
+    );
+    let entry = std::fs::read_to_string(dir.path().join("video.tsx")).expect("the entry");
+    let longer = entry.replace("durationInFrames={60}", "durationInFrames={300}");
+    std::fs::write(dir.path().join("video.tsx"), longer).expect("the longer entry");
+    dir
+}
+
+#[test]
+fn logo_rows_never_put_a_logo_next_to_itself() {
+    let dir = rows_of_three_pictures();
+    for frame in ["120", "150", "180", "210", "240"] {
+        let file = std::io::BufReader::new(std::fs::File::open(still(dir.path(), frame)).expect("the still"));
+        let mut reader = png::Decoder::new(file).read_info().expect("a PNG header");
+        let mut pixels = vec![0; reader.output_buffer_size().expect("a PNG size")];
+        let width = reader.next_frame(&mut pixels).expect("PNG pixels").width as usize;
+        for (y, row) in pixels.chunks_exact(width * 4).enumerate() {
+            let mut seen = Vec::new();
+            let mut inside = None;
+            for pixel in row.as_chunks::<4>().0 {
+                let colour = SOLID(pixel);
+                if colour != inside {
+                    seen.extend(colour);
+                    inside = colour;
+                }
+            }
+            assert!(seen.windows(2).all(|pair| pair[0] != pair[1]), "frame {frame}, line {y}: {seen:?}");
+        }
+    }
+}
+
+#[test]
+fn logo_rows_run_off_both_edges_of_the_frame() {
+    let dir = rows_of_three_pictures();
+    for frame in ["15", "30", "45"] {
+        let (left, _, right, _) = magenta_bounds(&still(dir.path(), frame));
+        assert!(left <= 2 && right >= 637, "frame {frame}: tiles from {left} to {right}");
     }
 }
 
@@ -345,6 +601,255 @@ fn chapter_bar_fills_as_the_video_plays() {
     let late = magenta_pixels(&still(dir.path(), "45"));
     assert!(late > early * 2, "{early} {late}");
 }
+const PRODUCT_ITEMS: &[Look] = &[
+    (
+        "ai-chat",
+        "AiChat",
+        r##"prompt="Plan my week" answer="Start with the report, then block two hours for review." theme={{ accent: "#ff00ff" }} durationInFrames={60}"##,
+        &[],
+    ),
+    (
+        "agent-run",
+        "AgentRun",
+        r##"title="Release" steps={[{ label: "Build" }, { label: "Test" }]} theme={{ accent: "#ff00ff" }} durationInFrames={60}"##,
+        &[],
+    ),
+    (
+        "file-tree",
+        "FileTree",
+        r##"paths={["src/app/main.ts", "src/readme.md"]} highlight="src/app/main.ts" theme={{ accent: "#ff00ff" }} durationInFrames={60}"##,
+        &[],
+    ),
+    (
+        "bento-grid",
+        "BentoGrid",
+        r##"tiles={[{ title: "Fast", stat: "4x" }, { title: "Small" }, { title: "Safe", body: "No surprises" }]} theme={{ accent: "#ff00ff" }} durationInFrames={60}"##,
+        &[],
+    ),
+    (
+        "feature-list",
+        "FeatureList",
+        r##"features={[{ title: "Offline", line: "Works anywhere" }, { title: "Quick" }]} theme={{ accent: "#ff00ff" }} durationInFrames={60}"##,
+        &[],
+    ),
+    (
+        "pricing-cards",
+        "PricingCards",
+        r##"plans={[{ name: "Free", price: "$0", features: ["One user"] }, { name: "Team", price: "$12", period: "month", features: ["Ten users"] }]} theme={{ accent: "#ff00ff" }} durationInFrames={60}"##,
+        &[],
+    ),
+    (
+        "toast-stack",
+        "ToastStack",
+        r##"toasts={[{ title: "Build passed" }, { title: "New comment", body: "Looks good" }]} theme={{ accent: "#ff00ff" }} durationInFrames={60}"##,
+        &[],
+    ),
+    (
+        "search-type",
+        "SearchType",
+        r##"query="quiet hours" results={[{ title: "Quiet hours", detail: "Settings" }, { title: "Schedules" }]} theme={{ accent: "#ff00ff" }} durationInFrames={60}"##,
+        &[],
+    ),
+    (
+        "toggle-settings",
+        "ToggleSettings",
+        r##"title="Settings" settings={[{ label: "Sync" }, { label: "Alerts" }, { label: "Beta", on: false }]} theme={{ accent: "#ff00ff" }} durationInFrames={60}"##,
+        &[],
+    ),
+    (
+        "diff-view",
+        "DiffView",
+        r##"title="config.ts" lines={[" const app = {", "-  retries: 1,", "+  retries: 3,", " };"]} theme={{ accent: "#ff00ff" }} durationInFrames={60}"##,
+        &[],
+    ),
+    (
+        "node-beam",
+        "NodeBeam",
+        r##"sources={["Web", "Phone"]} hub="API" targets={["Store", "Queue"]} theme={{ accent: "#ff00ff" }} durationInFrames={60}"##,
+        &[],
+    ),
+    ("orbit-icons", "OrbitIcons", r##"center="Core" theme={{ accent: "#ff00ff" }} durationInFrames={60}"##, &[]),
+    (
+        "card-stack",
+        "CardStack",
+        r##"cards={[{ title: "Plan" }, { title: "Build" }, { title: "Ship" }]} theme={{ accent: "#ff00ff" }} durationInFrames={60}"##,
+        &["stack", "fan", "swipe"],
+    ),
+    (
+        "carousel",
+        "Carousel",
+        r##"slides={[{ title: "One" }, { title: "Two" }, { title: "Three" }, { title: "Four" }]} theme={{ accent: "#ff00ff" }} durationInFrames={60}"##,
+        &["flat", "ring", "arc"],
+    ),
+];
+
+#[test]
+fn product_items_build_up_as_the_video_plays() {
+    let cases = [
+        (
+            "ai-chat",
+            "AiChat",
+            r##"<AiChat prompt="Plan my week" answer="Start with the report, then block two hours for review and send it before lunch." theme={{ foreground: "#ff00ff", accent: "#000000" }} />"##,
+        ),
+        (
+            "agent-run",
+            "AgentRun",
+            r##"<AgentRun title="Release" steps={[{ label: "Build" }, { label: "Test" }, { label: "Ship" }]} theme={{ accent: "#ff00ff" }} />"##,
+        ),
+        (
+            "file-tree",
+            "FileTree",
+            r##"<FileTree paths={["src/app/pages/main.ts", "src/app/pages/home.ts"]} highlight="src/app/pages/home.ts" theme={{ foreground: "#ff00ff", accent: "#000000" }} />"##,
+        ),
+        (
+            "bento-grid",
+            "BentoGrid",
+            r##"<BentoGrid tiles={[{ title: "Fast" }, { title: "Small" }, { title: "Safe" }]} theme={{ background: "#ff00ff", accent: "#000000" }} />"##,
+        ),
+        (
+            "feature-list",
+            "FeatureList",
+            r##"<FeatureList features={[{ title: "Offline" }, { title: "Quick" }, { title: "Small" }]} theme={{ accent: "#ff00ff" }} />"##,
+        ),
+        (
+            "toast-stack",
+            "ToastStack",
+            r##"<ToastStack toasts={[{ title: "Build passed" }, { title: "New comment" }, { title: "Deployed" }]} theme={{ accent: "#ff00ff" }} />"##,
+        ),
+        (
+            "search-type",
+            "SearchType",
+            r##"<SearchType query="quiet hours" results={[{ title: "Quiet hours", detail: "Settings" }, { title: "Schedules" }]} theme={{ foreground: "#ff00ff", accent: "#000000" }} />"##,
+        ),
+        (
+            "toggle-settings",
+            "ToggleSettings",
+            r##"<ToggleSettings title="Settings" settings={[{ label: "Sync" }, { label: "Alerts" }, { label: "Beta", on: false }]} theme={{ accent: "#ff00ff" }} />"##,
+        ),
+        (
+            "diff-view",
+            "DiffView",
+            r##"<DiffView lines={["+const one = 1;", "+const two = 2;", "+const three = 3;"]} theme={{ foreground: "#ff00ff", accent: "#000000" }} />"##,
+        ),
+        (
+            "node-beam",
+            "NodeBeam",
+            r##"<NodeBeam sources={["Web", "Phone"]} hub="API" targets={["Store", "Queue"]} theme={{ accent: "#ff00ff" }} />"##,
+        ),
+        (
+            "orbit-icons",
+            "OrbitIcons",
+            r##"<OrbitIcons center="Core" theme={{ background: "#ff00ff", accent: "#000000" }} />"##,
+        ),
+    ];
+    for (name, component, element) in cases {
+        let dir = project_with(name, component, element);
+        let early = magenta_pixels(&still(dir.path(), "12"));
+        let late = magenta_pixels(&still(dir.path(), "55"));
+        assert!(late > early + early / 4 && late > 20, "{name}: {early} then {late}");
+    }
+}
+
+#[test]
+fn pricing_cards_mark_the_highlighted_plan() {
+    for (highlight, side) in [(0, 0..320), (2, 320..640)] {
+        let element = format!(
+            r##"<PricingCards highlight={{{highlight}}} plans={{[{{ name: "One", price: "1", features: [] }}, {{ name: "Two", price: "2", features: [] }}, {{ name: "Three", price: "3", features: [] }}]}} theme={{{{ accent: "#ff00ff" }}}} />"##
+        );
+        let dir = project_with("pricing-cards", "PricingCards", &element);
+        let (left, _, right, _) = magenta_bounds(&still(dir.path(), "50"));
+        assert!(side.contains(&left) && side.contains(&right), "{highlight}: {left} {right}");
+    }
+}
+
+#[test]
+fn product_items_name_themselves_when_a_limit_is_broken() {
+    let cases = [
+        ("ai-chat", "AiChat", r##"<AiChat prompt="" answer="x" />"##, "AiChat: prompt"),
+        ("agent-run", "AgentRun", r##"<AgentRun steps={[]} />"##, "AgentRun: steps"),
+        ("file-tree", "FileTree", r##"<FileTree paths={["a.ts"]} highlight="b.ts" />"##, "FileTree: highlight"),
+        ("bento-grid", "BentoGrid", r##"<BentoGrid tiles={[{ title: "Only" }]} />"##, "BentoGrid: tiles"),
+        ("feature-list", "FeatureList", r##"<FeatureList features={[]} />"##, "FeatureList: features"),
+        (
+            "pricing-cards",
+            "PricingCards",
+            r##"<PricingCards plans={[{ name: "One", price: "1", features: [] }]} />"##,
+            "PricingCards: plans",
+        ),
+        ("toast-stack", "ToastStack", r##"<ToastStack toasts={[]} />"##, "ToastStack: toasts"),
+        ("search-type", "SearchType", r##"<SearchType query="a" results={[]} />"##, "SearchType: results"),
+        ("toggle-settings", "ToggleSettings", r##"<ToggleSettings settings={[]} />"##, "ToggleSettings: settings"),
+        ("diff-view", "DiffView", r##"<DiffView lines={["no marker"]} />"##, "DiffView: lines[0]"),
+        ("node-beam", "NodeBeam", r##"<NodeBeam sources={[]} hub="API" />"##, "NodeBeam: sources"),
+        ("orbit-icons", "OrbitIcons", r##"<OrbitIcons center="Core" icons={["M0 0h1"]} />"##, "OrbitIcons: icons"),
+        ("card-stack", "CardStack", r##"<CardStack cards={[{ title: "Only" }]} />"##, "CardStack: cards"),
+        (
+            "carousel",
+            "Carousel",
+            r##"<Carousel slides={[{ title: "One" }, {}, { title: "Three" }]} />"##,
+            "Carousel: slides[1]",
+        ),
+    ];
+    for (name, component, element, wanted) in cases {
+        let dir = project_with(name, component, element);
+        let output = Command::new(env!("CARGO_BIN_EXE_supermotion"))
+            .args(["still", "video.tsx", "-o", "bad.png", "--renderer", "cpu"])
+            .current_dir(dir.path())
+            .output()
+            .expect("the CLI starts");
+        let message = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success() && message.contains(wanted), "{name}: {message}");
+    }
+}
+
+#[test]
+fn moving_product_items_keep_moving_after_they_arrive() {
+    let cases = [
+        (
+            "node-beam",
+            "NodeBeam",
+            r##"<NodeBeam sources={["Web", "Phone"]} hub="API" targets={["Store", "Queue"]} theme={{ accent: "#ff00ff" }} />"##,
+        ),
+        ("orbit-icons", "OrbitIcons", r##"<OrbitIcons center="Core" theme={{ accent: "#ff00ff" }} />"##),
+        (
+            "card-stack",
+            "CardStack",
+            r##"<CardStack cards={[{ title: "Plan" }, { title: "Build" }, { title: "Ship" }]} />"##,
+        ),
+        (
+            "carousel",
+            "Carousel",
+            r##"<Carousel slides={[{ title: "One" }, { title: "Two" }, { title: "Three" }, { title: "Four" }]} />"##,
+        ),
+    ];
+    for (name, component, element) in cases {
+        let dir = project_with(name, component, element);
+        let first = std::fs::read(still(dir.path(), "35")).expect("the still");
+        let later = std::fs::read(still(dir.path(), "55")).expect("the still");
+        assert!(first != later, "{name}: frame 55 looks like frame 35");
+    }
+}
+
+#[test]
+fn carousel_shows_the_picture_of_a_slide() {
+    let dir = tempfile::Builder::new().prefix("supermotion-picture-").tempdir().expect("a temp dir");
+    supermotion(dir.path(), &["add", "carousel"]);
+    let imports = "import { Carousel } from \"./components/carousel\";\nimport mark from \"./mark.png\";";
+    write_entry(
+        dir.path(),
+        "video.tsx",
+        imports,
+        r##"<Carousel slides={[{ image: mark }, { title: "Two" }, { title: "Three" }]} />"##,
+    );
+    let file = std::fs::File::create(dir.path().join("mark.png")).expect("the picture");
+    let mut encoder = png::Encoder::new(file, 8, 8);
+    encoder.set_color(png::ColorType::Rgba);
+    let mut writer = encoder.write_header().expect("a PNG header");
+    writer.write_image_data(&[255, 0, 255, 255].repeat(64)).expect("PNG pixels");
+    writer.finish().expect("a whole PNG");
+    assert!(magenta_pixels(&still(dir.path(), "20")) > 2000);
+}
+
 const MARK: fn(&[u8; 4]) -> bool = |p| p[0] > 230 && p[1] < 25 && p[2] > 230;
 const INK: fn(&[u8; 4]) -> bool = |p| p[0] > 150 && p[1] > 150 && p[2] > 150;
 

@@ -1,0 +1,32 @@
+{
+  "$schema": "https://ui.shadcn.com/schema/registry-item.json",
+  "name": "bento-grid",
+  "type": "registry:component",
+  "title": "Bento grid",
+  "description": "Two to six unequal feature tiles that arrive in turn.",
+  "files": [
+    {
+      "path": "bento-grid.tsx",
+      "type": "registry:component"
+    }
+  ],
+  "registryDependencies": [],
+  "meta": {
+    "version": "1.0.0",
+    "license": "MIT",
+    "maintainer": "supermotion",
+    "released": "2026-12-24",
+    "engine": "0.1.0",
+    "plain": [
+      "boxes of different sizes",
+      "feature overview tiles",
+      "grid of highlights",
+      "show several things at once"
+    ],
+    "technical": [
+      "bento grid",
+      "feature grid"
+    ],
+    "example": "<BentoGrid tiles={[{ title: \"Fast\", stat: \"4x\" }, { title: \"Small\" }, { title: \"Safe\", body: \"No surprises\" }]} />"
+  }
+}
