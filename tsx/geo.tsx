@@ -1,6 +1,7 @@
 import { Canvas, computed, context, Path2D, View } from "nsh";
 import type { CanvasRenderingContext2D, JSX, ViewStyle } from "nsh";
 import { graphemes } from "./graphemes";
+import { readXml, type XmlNode } from "./svg-xml";
 import { FrameContext, isAudioPass } from "./host";
 import { mulberry32 } from "./math";
 import { ambientStyle, isStylePreset, toGeoTheme, type StylePreset } from "./styles";
@@ -1391,9 +1392,11 @@ export function Globe(props: GlobeProps) {
   );
 }
 
-export type MapRouteProps = {
-  from: [number, number];
-  to: [number, number];
+export type MapRouteEnds =
+  | { from: [number, number]; to: [number, number]; points?: never }
+  | { points: [number, number][]; from?: never; to?: never };
+
+export type MapRouteProps = MapRouteEnds & {
   progress?: GeoProgress;
   curve?: MapCurve;
   dash?: boolean;
@@ -1403,6 +1406,9 @@ export type MapRouteProps = {
 };
 
 const ROUTE_SAMPLES = 96;
+const MAX_ROUTE_POINTS = 20000;
+const TRACK_SAMPLE_ANGLE = 2 * DEG;
+const ARC_LEG_SAMPLES = 8;
 const PLANE_SHAPE: readonly [number, number][] = [
   [1, 0],
   [0.3, 0.13],
@@ -1436,19 +1442,15 @@ function flatChord(setup: Setup, from: [number, number], to: [number, number]): 
   return setup.pixels * Math.hypot(PLANE[0] - startX, PLANE[1] - startY);
 }
 
-function routePoints(setup: Setup, from: [number, number], to: [number, number], curve: MapCurve): readonly MapPoint[] {
-  const camKey = setup.projection === "orthographic" ? globeProjectionKey(setup) : flatProjectionKey(setup);
-  const key = `${camKey}|${numKey(from[0])}|${numKey(from[1])}|${numKey(to[0])}|${numKey(to[1])}|${curve}`;
-  const cached = lruGet(ROUTE_CACHE, key);
-  if (cached !== undefined) return cached;
+function legPoints(setup: Setup, from: [number, number], to: [number, number], curve: MapCurve, samples: number): MapPoint[] {
   const a = toUnit(from[0], from[1]);
   const b = toUnit(to[0], to[1]);
   const angle = angleBetween(a, b);
   const flat = setup.projection !== "orthographic";
   const chord = flat ? flatChord(setup, from, to) : 0;
   const points: MapPoint[] = [];
-  for (let k = 0; k <= ROUTE_SAMPLES; k++) {
-    const t = k / ROUTE_SAMPLES;
+  for (let k = 0; k <= samples; k++) {
+    const t = k / samples;
     const p = greatPoint(a, b, t);
     const lift = curve === "arc" ? Math.sin(Math.PI * t) : 0;
     if (flat) {
@@ -1466,7 +1468,64 @@ function routePoints(setup: Setup, from: [number, number], to: [number, number],
       points.push({ x: SCR[0], y: SCR[1], visible: sphereDepth(setup, x, y, z) >= 0 });
     }
   }
-  return lruSet(ROUTE_CACHE, key, points);
+  return points;
+}
+
+function cameraKey(setup: Setup): string {
+  return setup.projection === "orthographic" ? globeProjectionKey(setup) : flatProjectionKey(setup);
+}
+
+function routePoints(setup: Setup, from: [number, number], to: [number, number], curve: MapCurve): readonly MapPoint[] {
+  const key = `${cameraKey(setup)}|${numKey(from[0])}|${numKey(from[1])}|${numKey(to[0])}|${numKey(to[1])}|${curve}`;
+  const cached = lruGet(ROUTE_CACHE, key);
+  if (cached !== undefined) return cached;
+  return lruSet(ROUTE_CACHE, key, legPoints(setup, from, to, curve, ROUTE_SAMPLES));
+}
+
+type Track = { points: [number, number][]; samples: number[]; travelled: number[] };
+
+function trackOf(component: string, value: unknown, curve: MapCurve): Track {
+  if (!Array.isArray(value) || value.length < 2 || value.length > MAX_ROUTE_POINTS) {
+    const got = Array.isArray(value) ? value.length + " points" : JSON.stringify(value);
+    fail(component, "points must hold 2 to " + MAX_ROUTE_POINTS + " [lon, lat] points, got " + got);
+  }
+  const points = value.map((point, index) => coordinateOf(component, "points[" + index + "]", point));
+  const least = Math.max(Math.ceil(ROUTE_SAMPLES / (points.length - 1)), curve === "arc" ? ARC_LEG_SAMPLES : 1);
+  const samples: number[] = [];
+  const travelled = [0];
+  let distance = 0;
+  for (let leg = 1; leg < points.length; leg++) {
+    const angle = angleBetween(toUnit(...points[leg - 1]), toUnit(...points[leg]));
+    const count = Math.max(least, Math.ceil(angle / TRACK_SAMPLE_ANGLE));
+    samples.push(count);
+    for (let k = 1; k <= count; k++) travelled.push(distance + (angle * k) / count);
+    distance += angle;
+  }
+  return { points, samples, travelled };
+}
+
+function trackPoints(setup: Setup, track: Track, curve: MapCurve): readonly MapPoint[] {
+  const all: MapPoint[] = [];
+  track.samples.forEach((count, leg) => {
+    const part = legPoints(setup, track.points[leg], track.points[leg + 1], curve, count);
+    for (let k = leg === 0 ? 0 : 1; k < part.length; k++) all.push(part[k]);
+  });
+  return all;
+}
+
+function trackHead(travelled: readonly number[], progress: number): number {
+  const last = travelled.length - 1;
+  const target = progress * travelled[last];
+  if (progress >= 1) return last;
+  let low = 0;
+  let high = last;
+  while (high - low > 1) {
+    const middle = (low + high) >> 1;
+    if (travelled[middle] <= target) low = middle;
+    else high = middle;
+  }
+  const span = travelled[high] - travelled[low];
+  return span > 0 ? low + (target - travelled[low]) / span : low;
 }
 
 function strokePoints(cx: CanvasRenderingContext2D, points: readonly MapPoint[], seam: number, wrap: { left: number; right: number } | null): void {
@@ -1514,9 +1573,21 @@ export function MapRoute(props: MapRouteProps) {
   if (isAudioPass()) return null;
   const component = "MapRoute";
   const view = mapViewOf(component);
-  const from = coordinateOf(component, "from", props.from);
-  const to = coordinateOf(component, "to", props.to);
+  const listed = props.points;
+  if (listed !== undefined && (props.from !== undefined || props.to !== undefined)) {
+    fail(component, "takes points, or from and to, not both");
+  }
   const curve = curveOf(component, props.curve);
+  const track = listed === undefined ? null : trackOf(component, listed, curve);
+  const ends =
+    track === null ? ([coordinateOf(component, "from", props.from), coordinateOf(component, "to", props.to)] as const) : null;
+  let drawn: { camera: string; points: readonly MapPoint[] } | null = null;
+  const routeOn = (setup: Setup): readonly MapPoint[] => {
+    if (ends !== null) return routePoints(setup, ends[0], ends[1], curve);
+    const camera = cameraKey(setup);
+    if (drawn?.camera !== camera) drawn = { camera, points: trackPoints(setup, track!, curve) };
+    return drawn.points;
+  };
   const marker = props.marker;
   if (marker !== undefined && marker !== "plane" && marker !== "dot") {
     fail(component, 'marker must be "plane" or "dot", got ' + JSON.stringify(marker));
@@ -1531,11 +1602,12 @@ export function MapRoute(props: MapRouteProps) {
       style={overlayStyle(view)}
       draw={(cx) => {
         const setup = view.setup();
-        const all = routePoints(setup, from, to, curve);
-        const head = progress() * ROUTE_SAMPLES;
-        const index = Math.min(Math.floor(head), ROUTE_SAMPLES);
+        const all = routeOn(setup);
+        const end = all.length - 1;
+        const head = track === null ? progress() * ROUTE_SAMPLES : trackHead(track.travelled, progress());
+        const index = Math.min(Math.floor(head), end);
         const shown = all.slice(0, index + 1);
-        if (index < ROUTE_SAMPLES && head > index) {
+        if (index < end && head > index) {
           const a = all[index];
           const b = all[index + 1];
           shown.push({ x: a.x + (b.x - a.x) * (head - index), y: a.y + (b.y - a.y) * (head - index), visible: a.visible && b.visible });
@@ -1554,7 +1626,9 @@ export function MapRoute(props: MapRouteProps) {
         strokePoints(cx, shown, seam, wrap);
         cx.setLineDash([]);
         const tip = shown[shown.length - 1];
-        const before = shown[shown.length - 2];
+        let back = shown.length - 2;
+        while (back > 0 && shown[back].x === tip.x && shown[back].y === tip.y) back--;
+        const before = shown[back];
         if (marker === undefined || tip === undefined || before === undefined || !tip.visible) return;
         if (marker === "dot") {
           cx.fillStyle = color;
@@ -1583,6 +1657,33 @@ export function MapRoute(props: MapRouteProps) {
       }}
     />
   );
+}
+
+function gpxElements(node: XmlNode, name: string, found: XmlNode[]): XmlNode[] {
+  for (const child of node.children) {
+    if (child.name.slice(child.name.indexOf(":") + 1) === name) found.push(child);
+    else gpxElements(child, name, found);
+  }
+  return found;
+}
+
+function gpxDegrees(point: XmlNode, attribute: string, number: number, limit: number): number {
+  const text = point.attributes.get(attribute);
+  if (text === undefined) fail("parseGpx", "point " + number + " has no " + attribute);
+  const value = text.trim() === "" ? Number.NaN : Number(text);
+  if (!(Math.abs(value) <= limit)) {
+    fail("parseGpx", "point " + number + " " + attribute + " must be from -" + limit + " to " + limit + ", got " + JSON.stringify(text));
+  }
+  return value;
+}
+
+export function parseGpx(text: string): [number, number][] {
+  const root = readXml(text, "parseGpx", "GPX");
+  if (root.name.slice(root.name.indexOf(":") + 1) !== "gpx") fail("parseGpx", "the root element is <" + root.name + ">, not <gpx>");
+  let found = gpxElements(root, "trkpt", []);
+  if (found.length === 0) found = gpxElements(root, "rtept", []);
+  if (found.length === 0) fail("parseGpx", "no track or route points");
+  return found.map((point, index) => [gpxDegrees(point, "lon", index + 1, 180), gpxDegrees(point, "lat", index + 1, 90)]);
 }
 
 export type MapPinProps = {

@@ -818,6 +818,8 @@ struct CaptureArgs {
     width: u32,
     #[arg(long, default_value_t = capture::DEFAULT_HEIGHT, help = "The viewport and screenshot height in pixels, 240 to 8192.")]
     height: u32,
+    #[arg(long, help = "Save the whole page as page.png, not one window; a page over 8192 px is cut there.")]
+    full_page: bool,
     #[arg(long, help = "The browser binary: Chrome, Chromium, Edge or agent-browser. Defaults to CHROME, then PATH.")]
     browser: Option<PathBuf>,
     #[arg(long, value_name = "SECONDS", value_parser = parse_timeout, help = "How long each browser step may run before it is stopped: 30 unless set.")]
@@ -2697,14 +2699,18 @@ fn run_capture(args: CaptureArgs) -> Result<(), Error> {
     let mut job = capture::CaptureJob::new(args.url, args.output);
     job.width = args.width;
     job.height = args.height;
+    job.full_page = args.full_page;
     job.browser = args.browser;
     job.timeout = args.timeout.unwrap_or(job.timeout);
     let summary = capture::capture(&job)?;
     if summary.capped {
         say!("note: the viewport is clamped to {}x{}", summary.width, summary.height);
     }
+    if summary.full_height > summary.page_height {
+        say!("note: the page is {} px tall; page.png holds its top {} px", summary.full_height, summary.page_height);
+    }
     if args.json {
-        report::emit(&json!({
+        let mut result = json!({
             "type": "result",
             "command": "capture",
             "url": summary.url,
@@ -2714,10 +2720,15 @@ fn run_capture(args: CaptureArgs) -> Result<(), Error> {
             "page": summary.page.display().to_string(),
             "tokens": summary.tokens.display().to_string(),
             "text": summary.text.display().to_string(),
-        }));
+        });
+        if args.full_page {
+            result["pageHeight"] = json!(summary.page_height);
+            result["fullHeight"] = json!(summary.full_height);
+        }
+        report::emit(&result);
         return Ok(());
     }
-    out!("{} - {}x{} with {}", summary.url, summary.width, summary.height, summary.browser.display());
+    out!("{} - {}x{} with {}", summary.url, summary.width, summary.page_height, summary.browser.display());
     out!("  {}", summary.page.display());
     out!("  {}", summary.tokens.display());
     out!("  {}", summary.text.display());

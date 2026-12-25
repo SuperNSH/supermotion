@@ -224,6 +224,11 @@ function wordsOf(component: string, prop: string, value: unknown): string[] {
   return textOf(component, prop, value).trim().split(/\s+/);
 }
 
+function smoothstep(value: number): number {
+  const t = Math.min(1, Math.max(0, value));
+  return t * t * (3 - 2 * t);
+}
+
 function positionAt(path: CursorPoint[], frame: number): CursorPoint {
   const first = path[0];
   const last = path[path.length - 1];
@@ -234,7 +239,7 @@ function positionAt(path: CursorPoint[], frame: number): CursorPoint {
   const from = path[index - 1];
   const to = path[index];
   const t = (frame - from.frame) / (to.frame - from.frame);
-  const eased = t * t * (3 - 2 * t);
+  const eased = smoothstep(t);
   return { frame, x: from.x + (to.x - from.x) * eased, y: from.y + (to.y - from.y) * eased };
 }
 
@@ -1427,6 +1432,47 @@ export function Cursor(props: CursorProps) {
       }}
     />
   );
+}
+
+export type CursorZoomOptions = { scale?: number; ramp?: number; hold?: number };
+
+export type CursorZoom = { scale: number; x: number; y: number };
+
+export function cursorZoom(
+  path: CursorPoint[],
+  clicks: number[],
+  frame: number,
+  options: CursorZoomOptions = {},
+): CursorZoom {
+  validatePath("cursorZoom", path);
+  const at = clicks
+    .map((click, index) => numberOf("cursorZoom", `clicks[${index}]`, click, 0, Infinity))
+    .sort((a, b) => a - b);
+  const now = numberOf("cursorZoom", "frame", frame, -Infinity, Infinity);
+  const scale = numberOf("cursorZoom", "scale", options.scale ?? 1.6, 1, Infinity);
+  const ramp = numberOf("cursorZoom", "ramp", options.ramp ?? 12, 1, Infinity);
+  const hold = numberOf("cursorZoom", "hold", options.hold ?? 30, 0, Infinity);
+  if (at.length === 0) return { scale: 1, x: 0, y: 0 };
+  let start = at[0];
+  let amount = 0;
+  let focus = positionAt(path, at[0]);
+  at.forEach((click, index) => {
+    const next = at[index + 1];
+    if (index > 0) {
+      const previous = at[index - 1];
+      const from = Math.max(previous, click - ramp);
+      const travel = click > from ? smoothstep((now - from) / (click - from)) : Number(now >= click);
+      const to = positionAt(path, click);
+      focus = { frame, x: focus.x + (to.x - focus.x) * travel, y: focus.y + (to.y - focus.y) * travel };
+    }
+    if (next !== undefined && next - click < hold + 2 * ramp) return;
+    const rise = smoothstep((now - start + ramp) / ramp);
+    const fall = smoothstep((click + hold + ramp - now) / ramp);
+    amount = Math.max(amount, Math.min(rise, fall));
+    if (next !== undefined) start = next;
+  });
+  const zoom = 1 + (scale - 1) * amount;
+  return { scale: zoom, x: focus.x * (1 - zoom), y: focus.y * (1 - zoom) };
 }
 
 export type ConnectorProps = BlockBase & {

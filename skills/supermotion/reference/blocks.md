@@ -29,6 +29,7 @@ Common props (`BlockBase`): `durationInFrames` (fades out over its last 12 frame
 | `CallToAction` | `label, url?` | CTA pill with optional URL line. |
 | `ProgressBar` | `position?, height?, color?, markers?, theme?, style?` | Composition progress bar (`markers`: frame numbers). |
 | `Cursor` | `path: { frame, x, y }[], clicks?: number[], size?, color?` | Animated pointer in parent box with click ripples. |
+| `cursorZoom` | `(path, clicks, frame, { scale? = 1.6, ramp? = 12, hold? = 30 }) => { scale, x, y }` | Zooms into each click of a `Cursor` path. It eases in over the `ramp` frames before a click, holds `hold` frames and eases out over `ramp`. Clicks less than `hold + 2 * ramp` frames apart stay zoomed and pan from one to the next. |
 | `Connector` | `from, to, bend?, drawFrames?, delay?, color?, width?, arrow?` | Curved connector in parent box. |
 | `Watermark` | `text? \| src?, corner?, opacity?` | Subtle corner mark. |
 | `SafeArea` | `format: "reels" \| "landscape" \| "square", guides?, children?` | Platform-safe margin container (`guides` overlays boundary lines). |
@@ -50,6 +51,15 @@ Common props (`BlockBase`): `durationInFrames` (fades out over its last 12 frame
 | `qrMatrix` | `(value, ecc?) => boolean[][]` | Raw QR boolean matrix. |
 
 Limits: `Icon` takes `path` or `svg` (no icon library is bundled). `ListReveal` caps at 7 rows, `Milestones` at 5 vertical / 6 horizontal, `Countdown` at 99 s, `QrCode` at version 10. Place `Cursor` and `Connector` in the same parent as the targets they point at.
+
+Put `cursorZoom` on a wrapper around the content and its `Cursor`, in the same coordinates as the path:
+
+```tsx
+const zoom = () => cursorZoom(path, clicks, frame());
+<View style={{ width: 1920, height: 1080, transformOrigin: "0px 0px", transform: `translate(${zoom().x}px, ${zoom().y}px) scale(${zoom().scale})` }}>
+```
+
+Types: `CursorZoomOptions`, `CursorZoom`.
 
 ### Copy-in items (`supermotion add`)
 

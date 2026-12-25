@@ -243,9 +243,11 @@ Renders at reduced scale (default `0.25`) and flags clipped, tiny or overlapping
 
 Prints the size, frame rate and length, each `<Sequence>` scene (number, name, frame and second range) and each `<Audio>` and `<Video>` clip (path, range, gain, pan, rate).
 
-### `supermotion capture <url|file.html> -o <dir> [--width 1440] [--height 2600] [--browser PATH] [--timeout 30]`
+### `supermotion capture <url|file.html> -o <dir> [--width 1440] [--height 2600] [--full-page] [--browser PATH] [--timeout 30]`
 
 Loads the page in headless Chrome, Chromium or Edge (`CHROME`, then the search path, then the usual install places), or in `agent-browser` when no browser is found, stops any browser step that runs past `--timeout` seconds, and writes `page.png` (the viewport, clamped to 320–3840 by 240–8192), `tokens.json` (title, URL, colours, font families, h1–h3 headings, button and link labels) and `visible-text.txt`. Colours and fonts come from the page's `<style>` blocks, `style` attributes, `theme-color` and Google Fonts links, not from external stylesheets.
+
+With `--full-page`, `page.png` is the whole page at the viewport width, so a `100vh` block stays one viewport tall. A page over 8192 px is cut there and a note gives its full height; `--json` adds `pageHeight` and `fullHeight`. Chrome is driven over its DevTools port and waits for the load event and then 5 seconds; `agent-browser` uses `screenshot --full`. Either one first scrolls through the page a viewport at a time and returns to the top, so lazy images load and content that is revealed on scrolling shows. To scroll the picture in a video, see [the recipe](skills/supermotion/reference/media-fx.md#scroll-a-captured-web-page).
 
 ### `supermotion diff <a> <b> [--threshold F] [-o diff.png]`
 

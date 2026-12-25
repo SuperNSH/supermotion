@@ -352,3 +352,93 @@ fn every_export_of_the_geo_modules_is_in_the_reference_page() {
         }
     }
 }
+
+fn route(props: Value) -> Image {
+    still("route.tsx", Some(props), 0).expect("renders")
+}
+
+fn extent(image: &Image) -> (usize, usize, usize, usize) {
+    let lit: Vec<usize> = (0..image.pixels.len() / 4).filter(|&index| green(image.pixel(index))).collect();
+    let columns = lit.iter().map(|index| index % image.width);
+    let rows = lit.iter().map(|index| index / image.width);
+    (
+        columns.clone().min().expect("a route"),
+        columns.max().expect("a route"),
+        rows.clone().min().expect("a route"),
+        rows.max().expect("a route"),
+    )
+}
+
+#[test]
+fn a_three_point_route_reaches_the_middle_point_at_its_share_of_the_distance() {
+    let first_leg = route(json!({ "points": [[0, 0], [30, 0]] }));
+    let at_middle = route(json!({ "points": [[0, 0], [30, 0], [30, 60]], "progress": 1.0 / 3.0 }));
+    let (expected, actual) = (extent(&first_leg), extent(&at_middle));
+    let close = |a: usize, b: usize| a.abs_diff(b) <= 1;
+    assert!(
+        close(expected.0, actual.0)
+            && close(expected.1, actual.1)
+            && close(expected.2, actual.2)
+            && close(expected.3, actual.3),
+        "first leg {expected:?}, three points at a third {actual:?}"
+    );
+    let beyond = extent(&route(json!({ "points": [[0, 0], [30, 0], [30, 60]], "progress": 0.5 })));
+    assert!(beyond.2 + 20 < actual.2, "half way is up the second leg: {beyond:?} against {actual:?}");
+}
+
+#[test]
+fn an_arc_still_lifts_a_dense_track() {
+    let points: Vec<Value> = (0..100).map(|index| json!([f64::from(index) * 1.8 - 90.0, 0])).collect();
+    let middle_row = |image: Image| {
+        let rows: Vec<usize> = (0..image.pixels.len() / 4)
+            .filter(|&index| (300..660).contains(&(index % image.width)) && green(image.pixel(index)))
+            .map(|index| index / image.width)
+            .collect();
+        rows.iter().sum::<usize>() as f64 / rows.len() as f64
+    };
+    let flat = middle_row(route(json!({ "points": points })));
+    let arced = middle_row(route(json!({ "points": points, "curve": "arc" })));
+    assert!(arced < flat - 0.4, "no lift: arc at row {arced}, great circle at row {flat}");
+}
+
+#[test]
+fn two_points_draw_the_same_pixels_as_from_and_to() {
+    let points = json!([[-74, 40.7], [103.8, 1.35]]);
+    let listed = route(json!({ "points": points, "progress": 0.63, "marker": "plane" }));
+    let ends = route(json!({ "points": points, "ends": true, "progress": 0.63, "marker": "plane" }));
+    assert!(listed.pixels == ends.pixels);
+}
+
+#[test]
+fn a_gpx_track_draws_the_same_route_as_its_points() {
+    let gpx = concat!(
+        "<?xml version=\"1.0\"?><gpx version=\"1.1\"><trk><trkseg>",
+        "<trkpt lat=\"0\" lon=\"0\"><ele>3</ele></trkpt><trkpt lat=\"0\" lon=\"30\"/></trkseg>",
+        "<trkseg><trkpt lat=\"60\" lon=\"30\"/></trkseg></trk></gpx>",
+    );
+    let parsed = route(json!({ "gpx": gpx }));
+    let listed = route(json!({ "points": [[0, 0], [30, 0], [30, 60]] }));
+    assert!(parsed.pixels == listed.pixels);
+    let planned = "<gpx><rte><rtept lat=\"0\" lon=\"0\"/><rtept lat=\"0\" lon=\"30\"/></rte></gpx>";
+    assert!(route(json!({ "gpx": planned })).pixels == route(json!({ "points": [[0, 0], [30, 0]] })).pixels);
+}
+
+#[test]
+fn a_bad_route_names_the_problem() {
+    let cases = [
+        (json!({ "gpx": "<gpx><trk>" }), "parseGpx: malformed GPX at offset"),
+        (json!({ "gpx": "<kml></kml>" }), "parseGpx: the root element is <kml>, not <gpx>"),
+        (json!({ "gpx": "<gpx></gpx>" }), "parseGpx: no track or route points"),
+        (json!({ "gpx": "<gpx><trk><trkseg><trkpt lon=\"1\"/></trkseg></trk></gpx>" }), "parseGpx: point 1 has no lat"),
+        (
+            json!({ "gpx": "<gpx><rte><rtept lat=\"91\" lon=\"1\"/></rte></gpx>" }),
+            "parseGpx: point 1 lat must be from -90 to 90",
+        ),
+        (json!({ "points": [[0, 0]] }), "MapRoute: points must hold 2 to 20000"),
+        (json!({ "points": [[0, 0], [0, 95]] }), "points[1] latitude"),
+    ];
+    for (props, message) in cases {
+        let error = still("route.tsx", Some(props), 0).expect_err(message).to_string();
+        assert!(error.contains(message), "{message}: {error}");
+    }
+}

@@ -12,21 +12,21 @@ const ENTITY = /&(?:(amp|lt|gt|quot|apos)|#(\d+)|#x([0-9a-fA-F]+));/g;
 const ENTITIES: Readonly<Record<string, string>> = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'" };
 const CDATA = "<![CDATA[";
 
-function decodeEntities(text: string): string {
+function decodeEntities(text: string, caller: string): string {
   return text.replace(ENTITY, (_, name: string | undefined, decimal: string | undefined, hex: string | undefined) => {
     if (name !== undefined) return ENTITIES[name] ?? "";
     const code = decimal !== undefined ? Number.parseInt(decimal, 10) : Number.parseInt(hex ?? "", 16);
-    if (code > 0x10ffff) throw new Error(`svgPaths: character reference ${code} is above U+10FFFF`);
+    if (code > 0x10ffff) throw new Error(`${caller}: character reference ${code} is above U+10FFFF`);
     return String.fromCodePoint(code);
   });
 }
 
-export function readXml(source: string): XmlNode {
+export function readXml(source: string, caller = "svgPaths", format = "SVG"): XmlNode {
   const stack: XmlNode[] = [];
   let root: XmlNode | null = null;
   let at = 0;
   const malformed: () => never = () => {
-    throw new Error(`svgPaths: malformed SVG at offset ${at}`);
+    throw new Error(`${caller}: malformed ${format} at offset ${at}`);
   };
   const find = (terminator: string, from: number): number => {
     const end = source.indexOf(terminator, from);
@@ -39,7 +39,7 @@ export function readXml(source: string): XmlNode {
   while (at < source.length) {
     const open = source.indexOf("<", at);
     if (open < 0) break;
-    if (open > at) addText(decodeEntities(source.slice(at, open)));
+    if (open > at) addText(decodeEntities(source.slice(at, open), caller));
     at = open;
     if (source.startsWith("<!--", at)) {
       at = find("-->", at) + 3;
@@ -64,7 +64,7 @@ export function readXml(source: string): XmlNode {
       if (stack.length === 0 && root !== null) malformed();
       const attributes = new Map<string, string>();
       for (const attribute of (match[2] ?? "").matchAll(ATTRIBUTE)) {
-        attributes.set(attribute[1], decodeEntities(attribute[2] ?? attribute[3] ?? ""));
+        attributes.set(attribute[1], decodeEntities(attribute[2] ?? attribute[3] ?? "", caller));
       }
       const parent: XmlNode | null = stack.length > 0 ? stack[stack.length - 1] : null;
       const node: XmlNode = { name: match[1], attributes, children: [], parent, text: "" };
