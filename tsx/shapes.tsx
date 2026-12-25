@@ -20,6 +20,7 @@ import {
   type PathInput,
   type PathPoint,
 } from "./path";
+import { hatchPath, type HatchOptions } from "./hatch";
 import { scanSvg, type SvgViewBox } from "./svg";
 import { emitArrowHead, emitRibbon, headLength, ribbonOf } from "./stroke";
 import { emitPath, fillAlpha, mapShape, paintShape } from "./svg-paint";
@@ -65,6 +66,8 @@ export type MorphProps = ShapePaint & {
   to: PathInput;
   progress: number | (() => number);
 };
+
+export type HatchFillProps = Omit<PathProps, "fill"> & HatchOptions;
 
 export type SvgProps = {
   src: string | (() => string);
@@ -361,6 +364,18 @@ export function Morph(props: MorphProps) {
   if (isAudioPass()) return null;
   const morph = morphPath(props.from, props.to);
   return <Path {...props} d={() => morph(unitOf("Morph", "progress", props.progress))} />;
+}
+
+export function HatchFill(props: HatchFillProps) {
+  if (isAudioPass()) return null;
+  return (
+    <Path
+      {...props}
+      d={() => hatchPath(dataOf(props.d), { angle: props.angle, spacing: props.spacing, seed: props.seed })}
+      strokeWidth={props.strokeWidth ?? 2}
+      cap={props.cap ?? "butt"}
+    />
+  );
 }
 
 function fitOf(name: string, width: number | undefined, height: number | undefined, view: SvgViewBox): Fit {

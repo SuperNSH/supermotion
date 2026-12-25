@@ -106,6 +106,7 @@ export * from "./text";
 export * from "./text-animator";
 export * from "./motion-text";
 export * from "./path";
+export * from "./hatch";
 export * from "./svg";
 export * from "./shapes";
 export * from "./audio-data";

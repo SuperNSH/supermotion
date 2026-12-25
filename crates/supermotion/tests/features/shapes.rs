@@ -255,6 +255,15 @@ fn a_gradient_stroke_runs_from_the_first_point_to_the_last() {
 }
 
 #[test]
+fn hatching_stamps_and_roughening_stay_seeded_and_inside_the_shape() {
+    let frame = still("hatch.tsx", None, 0).expect("renders");
+    assert!(red(frame.at(15, 5)) && red(frame.at(85, 5)), "both arms are hatched");
+    assert!((0..55).all(|y| !red(frame.at(50, y))), "the notch stays empty");
+    assert!(red(frame.at(130, 5)), "a moving shape is hatched too");
+    assert!(red(frame.at(50, 75)), "the base is hatched across");
+}
+
+#[test]
 fn stroke_options_name_what_they_refuse() {
     for (kind, message) in [
         ("dash", "Path: dash cannot be used with taper or widthProfile"),
