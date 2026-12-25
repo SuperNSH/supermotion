@@ -17,8 +17,8 @@ pub(super) struct Reaction {
 
 impl Reaction {
     pub(super) fn new(map: &Map<String, Value>, scene: &Scene) -> Result<Self, Error> {
-        let feed = number("feed", map.get("feed"), 0.0545, [0.0, 0.1])? as f32;
-        let kill = number("kill", map.get("kill"), 0.062, [0.0, 0.1])? as f32;
+        let feed = number("feed", map.get("feed"), Some(0.0545), [0.0, 0.1])? as f32;
+        let kill = number("kill", map.get("kill"), Some(0.062), [0.0, 0.1])? as f32;
         let marks = scene.marks();
         let now = [
             marks.iter().map(|mark| 1.0 - SEEDED * mark).collect::<Vec<f32>>(),

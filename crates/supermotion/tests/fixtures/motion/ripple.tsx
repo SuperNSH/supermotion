@@ -24,6 +24,9 @@ function water(props: Props): BakeSpec {
     fast: { speed: 0.9 },
     eager: { stepsPerFrame: 65 },
     lost: { obstacles: [{ radius: 5, path: [] }] },
+    sizeless: { obstacles: [{ path: [{ frame: 0, position: [40, 40] }] }] },
+    rateless: { drops: { strength: 2 } },
+    weak: { drops: { rate: 5 } },
     colour: { colors: ["#000000", "wet"] },
   };
   return { ...gridSim(POOL), ...wrong[props.kind] };

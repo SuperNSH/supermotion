@@ -116,12 +116,15 @@ fn list<'a>(at: &str, value: Option<&'a Value>, most: usize) -> Result<&'a [Valu
     Ok(items)
 }
 
-fn number(at: &str, value: Option<&Value>, unset: f64, [min, max]: [f64; 2]) -> Result<f64, Error> {
-    let Some(value) = value else { return Ok(unset) };
-    value
-        .as_f64()
-        .filter(|number| (min..=max).contains(number))
-        .ok_or_else(|| refused(format!("{at} must be a number from {min} to {max}, got {value}")))
+fn number(at: &str, value: Option<&Value>, unset: Option<f64>, [min, max]: [f64; 2]) -> Result<f64, Error> {
+    let found = match value {
+        Some(value) => value.as_f64(),
+        None => unset,
+    };
+    found.filter(|number| (min..=max).contains(number)).ok_or_else(|| {
+        let got = value.map_or_else(|| "nothing".to_owned(), Value::to_string);
+        refused(format!("{at} must be a number from {min} to {max}, got {got}"))
+    })
 }
 
 fn whole(at: &str, value: Option<&Value>, unset: Option<u64>, [min, max]: [u64; 2]) -> Result<u64, Error> {
@@ -147,7 +150,7 @@ fn numbers<const N: usize>(value: &Value) -> Option<[f64; N]> {
 fn obstacle(index: usize, value: &Value, known: &[&str]) -> Result<Obstacle, Error> {
     let at = format!("obstacles[{index}]");
     let fields = object(&at, value, known)?;
-    let radius = number(&format!("{at}.radius"), fields.get("radius"), 0.0, [0.5, 1024.0])? as f32;
+    let radius = number(&format!("{at}.radius"), fields.get("radius"), None, [0.5, 1024.0])? as f32;
     let mut keys: Vec<(f64, [f64; 2])> = Vec::new();
     for (index, value) in list(&format!("{at}.path"), fields.get("path"), MAX_KEYS)?.iter().enumerate() {
         let at = format!("{at}.path[{index}]");
@@ -166,7 +169,7 @@ fn obstacle(index: usize, value: &Value, known: &[&str]) -> Result<Obstacle, Err
     if keys.is_empty() {
         return Err(refused(format!("{at}.path is empty")));
     }
-    let emit = number(&format!("{at}.emit"), fields.get("emit"), 0.0, [0.0, 1.0])? as f32;
+    let emit = number(&format!("{at}.emit"), fields.get("emit"), Some(0.0), [0.0, 1.0])? as f32;
     Ok(Obstacle { radius, emit, keys })
 }
 
@@ -212,7 +215,7 @@ fn scene(job: &Job) -> Result<(Scene, Box<dyn Rule>), Error> {
             let source = value.as_str().ok_or_else(|| refused(format!("start.image must be a path, got {value}")))?;
             image = Some(source);
         }
-        density = number("start.density", start.get("density"), 0.0, [0.0, 1.0])?;
+        density = number("start.density", start.get("density"), Some(0.0), [0.0, 1.0])?;
     }
     let obstacle_fields: &[&str] = if rule == "smoke" { &["radius", "path", "emit"] } else { &["radius", "path"] };
     let obstacles = list("obstacles", map.get("obstacles"), MAX_OBSTACLES)?

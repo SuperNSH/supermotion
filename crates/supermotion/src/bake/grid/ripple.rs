@@ -34,12 +34,12 @@ impl Ripple {
             Some(value) => {
                 let drops = object("drops", value, &["rate", "strength"])?;
                 Some(Drops {
-                    rate: number("drops.rate", drops.get("rate"), 0.0, [0.0, 1000.0])?,
-                    strength: number("drops.strength", drops.get("strength"), 0.0, [-10.0, 10.0])? as f32,
+                    rate: number("drops.rate", drops.get("rate"), None, [0.0, 1000.0])?,
+                    strength: number("drops.strength", drops.get("strength"), None, [-10.0, 10.0])? as f32,
                 })
             }
         };
-        let speed = number("speed", map.get("speed"), 0.5, [0.0, 0.7])? as f32;
+        let speed = number("speed", map.get("speed"), Some(0.5), [0.0, 0.7])? as f32;
         let mut now = vec![0.0; scene.width * scene.height];
         for &circle in &scene.circles {
             raise(scene, &mut now, circle, 1.0);
@@ -49,7 +49,7 @@ impl Ripple {
         }
         Ok(Self {
             pull: speed * speed,
-            keep: 1.0 - number("damping", map.get("damping"), 0.01, [0.0, 1.0])? as f32,
+            keep: 1.0 - number("damping", map.get("damping"), Some(0.01), [0.0, 1.0])? as f32,
             drops,
             last: now.clone(),
             now,

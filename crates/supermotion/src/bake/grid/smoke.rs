@@ -21,12 +21,12 @@ pub(super) struct Smoke {
 
 impl Smoke {
     pub(super) fn new(map: &Map<String, Value>, scene: &Scene) -> Result<Self, Error> {
-        let buoyancy = number("buoyancy", map.get("buoyancy"), 1.0, [-10.0, 10.0])? as f32;
+        let buoyancy = number("buoyancy", map.get("buoyancy"), Some(1.0), [-10.0, 10.0])? as f32;
         let density = scene.marks();
         let still = vec![0.0; density.len()];
         Ok(Self {
             lift: LIFT * buoyancy,
-            keep: number("dissipation", map.get("dissipation"), 0.99, [0.0, 1.0])? as f32,
+            keep: number("dissipation", map.get("dissipation"), Some(0.99), [0.0, 1.0])? as f32,
             iterations: match map.get("iterations") {
                 None => 20,
                 value => whole("iterations", value, None, [1, 80])? as u32,
