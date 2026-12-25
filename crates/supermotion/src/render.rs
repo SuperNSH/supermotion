@@ -3781,6 +3781,8 @@ fn bundle_needs_clock_for_audio(bundle: &Bundle) -> bool {
                 || line.contains("useBeats")
                 || line.contains("useSilences")
                 || line.contains("useWaveform")
+                || line.contains("useBake")
+                || line.contains("useTrack")
         })
 }
 
@@ -5013,6 +5015,63 @@ mount(() => <Composition id="late" width={64} height={64} fps={30} durationInFra
         };
         let (clips, _) = collect_audio(&late_bundle, pass, &Cancel::new()).expect("collects late audio");
         assert_eq!(clips.len(), 1);
+    }
+
+    #[test]
+    fn audio_placed_from_a_bake_event_is_mixed_in_sweep_and_lite_modes() {
+        let dir = tempfile::tempdir().unwrap();
+        let entry = dir.path().join("bake-audio.tsx");
+        std::fs::write(
+            &entry,
+            r##"
+import { mount } from "nsh";
+import { AbsoluteFill, Audio, Composition, Sequence, useBake } from "supermotion";
+
+function Scene() {
+  const pile = useBake("pile");
+  return (
+    <AbsoluteFill>
+      {pile.events({ kind: "end" }).map((event) => (
+        <Sequence from={event.frame}>
+          <Audio src="hit.wav" />
+        </Sequence>
+      ))}
+    </AbsoluteFill>
+  );
+}
+
+mount(() => (
+  <Composition id="bake-audio" width={64} height={64} fps={30} durationInFrames={12} component={Scene}
+    bakes={{ pile: { kind: "lines", tag: "audio", count: 1, step: [0, 0, 0] } }} />
+));
+"##,
+        )
+        .unwrap();
+        let bundle = crate::bundle::compile(&entry).unwrap();
+        assert!(bundle_needs_clock_for_audio(&bundle), "a bundle that reads a bake is never only swept");
+        let pass = || AudioPass {
+            answers: KitAnswers::default(),
+            props: None,
+            composition: None,
+            system_fonts: false,
+            scale: 1.0,
+            delay_timeout: DriverOptions::default().delay_timeout,
+        };
+        for mode in [AudioStepMode::Sweep, AudioStepMode::Lite { advance_clock: false, track_animations: false }] {
+            let audio = step_audio_pass_with_engine(
+                &bundle,
+                pass(),
+                SharedFonts::lazy(false),
+                nsh_core::ApproxTextEngine,
+                mode,
+                || false,
+            )
+            .expect("the pre-pass");
+            let clips = audio.mix_clips();
+            assert_eq!(clips.len(), 1);
+            assert_eq!(clips[0].clip.src, "hit.wav");
+            assert!((clips[0].clip.start_s - 11.0 / 30.0).abs() < 1e-9, "{}", clips[0].clip.start_s);
+        }
     }
 
     #[test]
