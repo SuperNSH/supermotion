@@ -40,7 +40,7 @@ use windows::{
 };
 
 use crate::{
-    Codec, Container, EncodeSummary, EncoderConfig, Fps, Frame, FrameSize, Hardware, MediaError,
+    Codec, Container, EncodeSummary, EncoderConfig, Fps, Frame, FrameSize, Hardware, MediaError, colour_tags,
     mix::{MIX_RATE, Mixer, to_i16},
     yuv,
 };
@@ -109,7 +109,7 @@ impl WindowsEncoder {
         let mixer = if config.audio.is_empty() {
             None
         } else {
-            Some(Mixer::open(&config.audio, config.duration_s(), config.loudness)?)
+            Some(Mixer::open(&config.audio, config.duration_s(), config.loudness.as_ref())?)
         };
         if !encoder_installed(config.codec, config.hardware)? {
             return Err(MediaError::invalid_config(format!(
@@ -181,6 +181,8 @@ impl WindowsEncoder {
             return Err(MediaError::Writer("the encoder received no frames".into()));
         };
         sink.finish()?;
+        colour_tags::tag_bt709(&self.config.output)
+            .map_err(|error| MediaError::io(format!("tagging {}", self.config.output.display()), error))?;
         let bytes = std::fs::metadata(&self.config.output)
             .map_err(|error| MediaError::io(format!("stat {}", self.config.output.display()), error))?
             .len();

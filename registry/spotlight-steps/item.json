@@ -1,0 +1,33 @@
+{
+  "$schema": "https://ui.shadcn.com/schema/registry-item.json",
+  "name": "spotlight-steps",
+  "type": "registry:component",
+  "title": "Spotlight steps",
+  "description": "Dims everything but one area, then moves the light to the next.",
+  "files": [
+    {
+      "path": "spotlight-steps.tsx",
+      "type": "registry:component"
+    }
+  ],
+  "registryDependencies": [],
+  "meta": {
+    "version": "1.0.0",
+    "license": "MIT",
+    "maintainer": "supermotion",
+    "released": "2026-12-25",
+    "engine": "0.1.0",
+    "plain": [
+      "highlight one part then another",
+      "dim the rest",
+      "guided tour of screenshot",
+      "move a spotlight around"
+    ],
+    "technical": [
+      "spotlight",
+      "coach marks",
+      "focus steps"
+    ],
+    "example": "<SpotlightSteps areas={[{ x: 0.1, y: 0.2, width: 0.3, height: 0.2, label: \"Start here\" }, { x: 0.55, y: 0.55, width: 0.3, height: 0.2 }]} everyFrames={30} />"
+  }
+}

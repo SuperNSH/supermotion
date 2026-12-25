@@ -10,6 +10,7 @@ use serde_json::{Map, Value};
 
 use crate::{Cancel, Error, Extensions, RenderJob, RenderSummary, render, studio_edits::ChosenDocument};
 
+pub(crate) const ID_COLUMN: &str = "id";
 const MAX_NAME_BYTES: usize = 120;
 
 pub(crate) struct BatchJob {
@@ -212,7 +213,7 @@ fn is_device_name(name: &str) -> bool {
         || (bytes.len() == 4 && (stem.starts_with("COM") || stem.starts_with("LPT")) && matches!(bytes[3], b'1'..=b'9'))
 }
 
-fn load_rows(path: &Path) -> Result<Vec<Row>, Error> {
+pub(crate) fn load_rows(path: &Path) -> Result<Vec<Row>, Error> {
     let text = std::fs::read_to_string(path)
         .map_err(|error| Error::io(format!("reading the data file {}", path.display()), error))?;
     let text = text.trim_start_matches('\u{feff}');
@@ -240,7 +241,7 @@ fn load_rows(path: &Path) -> Result<Vec<Row>, Error> {
 }
 
 fn row_id(props: &Value, index: usize) -> Result<String, Error> {
-    match props.get("id") {
+    match props.get(ID_COLUMN) {
         None | Some(Value::Null) => Ok(index.to_string()),
         Some(Value::String(id)) if !id.trim().is_empty() => Ok(id.clone()),
         Some(Value::Number(number)) => Ok(number.to_string()),
@@ -277,7 +278,7 @@ fn json_rows(text: &str, path: &Path) -> Result<Vec<Value>, Error> {
     items.into_iter().enumerate().map(|(offset, item)| object_row(item, &format!("row {}", offset + 1))).collect()
 }
 
-fn csv_rows(text: &str, path: &Path) -> Result<Vec<Value>, Error> {
+pub(crate) fn csv_rows(text: &str, path: &Path) -> Result<Vec<Value>, Error> {
     let records = csv_records(text).map_err(|message| Error::invalid(format!("{}: {message}", path.display())))?;
     let mut records = records.into_iter();
     let header: Vec<String> = match records.next() {

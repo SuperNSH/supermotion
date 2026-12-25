@@ -78,6 +78,7 @@ fn clip(layer: &Layer, root: &Path, fps: f64, start: u32, end: u32) -> Option<Mi
         pitch_semitones: 0.0,
         lowpass_hz: media.lowpass.map(f64::from),
         highpass_hz: media.highpass.map(f64::from),
+        effects: None,
     };
     Some(MixClip { clip, mix: ClipMix::default() })
 }

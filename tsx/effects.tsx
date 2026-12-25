@@ -1,9 +1,13 @@
-import { Canvas, Shader, ShaderEffect, Text, View, type AnimatedNode, type CanvasRenderingContext2D, type JSX, type ViewStyle } from "nsh";
+import { Canvas, Image, Shader, ShaderEffect, Text, View, type AnimatedNode, type CanvasRenderingContext2D, type ImageAsset, type JSX, type ViewStyle } from "nsh";
 
 import { ConfigContext, FrameContext, isAudioPass } from "./host";
-import { interpolate } from "./math";
+import { hashSeed, interpolate } from "./math";
+import { drift, type XY } from "./motion";
+import { curlNoise2D, type Seed } from "./noise";
 import { walkPath } from "./path-grammar";
+import { Banded, bandedProgram, stackedProgram, Stacked, type Band } from "./stack";
 import { ambientStyle } from "./styles";
+import { blankWgslComments, checkShaderValue, checkWgsl, leakWgsl, smearWgsl, type ShaderParam } from "./wgsl";
 
 type UniformInput = number | string | AnimatedNode | readonly (number | string | readonly number[])[];
 
@@ -16,11 +20,21 @@ type ShaderStep = {
   readonly functions: string;
   readonly fields: readonly Field[];
   readonly alone?: true;
+  readonly light?: string;
+};
+
+type ProgramStep = {
+  readonly kind: "program";
+  readonly source: string;
+  readonly uniforms: Readonly<Record<string, ShaderParam | AnimatedNode>>;
+  readonly map?: () => JSX.Element;
+  readonly band?: Band;
 };
 
 export type EffectStep =
-  | { readonly kind: "css"; readonly filter: string; readonly splitSteps?: readonly ShaderStep[] }
-  | ShaderStep;
+  | { readonly kind: "css"; readonly filter: string; readonly splitSteps?: readonly ShaderStep[]; readonly lightSteps?: readonly ShaderStep[] }
+  | ShaderStep
+  | ProgramStep;
 
 export type Effect = { readonly steps: readonly EffectStep[] };
 
@@ -56,8 +70,8 @@ function colorList(who: string, label: string, values: readonly string[]): strin
   return values.map((value) => colorOf(who, label, value));
 }
 
-function css(filter: string, splitSteps?: readonly ShaderStep[]): Effect {
-  return { steps: [{ kind: "css", filter, splitSteps }] };
+function css(filter: string, splitSteps?: readonly ShaderStep[], lightSteps?: readonly ShaderStep[]): Effect {
+  return { steps: [{ kind: "css", filter, splitSteps, lightSteps }] };
 }
 
 function wgsl(kind: "head" | "color", functions: string, fields: readonly Field[]): Effect {
@@ -66,6 +80,10 @@ function wgsl(kind: "head" | "color", functions: string, fields: readonly Field[
 
 function solo(functions: string, fields: readonly Field[]): Effect {
   return { steps: [{ kind: "head", functions, fields, alone: true }] };
+}
+
+function averaging(functions: string, fields: readonly Field[], light: string = functions): Effect {
+  return { steps: [{ kind: "head", functions, fields, light }] };
 }
 
 function field(name: string, type: FieldType, value: UniformInput): Field {
@@ -131,6 +149,45 @@ fn fx_sample(p: vec2f) -> vec4f {
 }
 `;
 
+const LIGHT_SAMPLE = String.raw`
+fn fx_decode(c: vec3f) -> vec3f {
+  return select(pow((c + vec3f(0.055)) / 1.055, vec3f(2.4)), c / 12.92, c <= vec3f(0.04045));
+}
+
+fn fx_encode(c: vec3f) -> vec3f {
+  return select(1.055 * pow(c, vec3f(1.0 / 2.4)) - vec3f(0.055), c * 12.92, c <= vec3f(0.0031308));
+}
+
+fn fx_light(p: vec2f) -> vec4f {
+  let c = fx_sample(p);
+  return vec4f(fx_decode(c.rgb), c.a);
+}
+`;
+
+const MAX_BLUR_TAPS = 128;
+
+function gaussWgsl(axis: string): string {
+  return `
+fn F.run(uv: vec2f) -> vec4f {
+  let r = U.radius;
+  if (r <= 0.001) {
+    return sample_content(uv);
+  }
+  let taps = i32(clamp(ceil(r * 3.0), 1.0, ${MAX_BLUR_TAPS}.0));
+  let reach = r * 3.0 / f32(taps);
+  var sum = vec4f(0.0);
+  var weight = 0.0;
+  for (var i = -taps; i <= taps; i++) {
+    let d = f32(i) * reach;
+    let w = exp(-d * d / (2.0 * r * r));
+    sum += fx_premul(sample_content(uv + ${axis} * d / nsh.size)) * w;
+    weight += w;
+  }
+  return fx_unpremul(sum / weight);
+}
+`;
+}
+
 type CubeTable = {
   readonly dimensions: 1 | 3;
   readonly size: number;
@@ -139,7 +196,8 @@ type CubeTable = {
   readonly rows: Float64Array;
 };
 
-const MAX_CUBE = 15;
+const INLINE_CUBE = 15;
+const TABLE_CUBE = 65;
 const MAX_CURVE = 1024;
 const MIN_DOMAIN = 0.00001;
 
@@ -238,15 +296,15 @@ function resampleCurve(table: CubeTable): Float64Array {
   return out;
 }
 
-function resampleCube(table: CubeTable): Float64Array {
+function resampleCube(table: CubeTable, side: number): Float64Array {
   const n = table.size;
-  if (n <= MAX_CUBE) return table.rows;
+  if (n <= side) return table.rows;
   const rows = table.rows;
-  const out = new Float64Array(MAX_CUBE ** 3 * 3);
-  const step = (n - 1) / (MAX_CUBE - 1);
-  const base = new Int32Array(MAX_CUBE);
-  const frac = new Float64Array(MAX_CUBE);
-  for (let index = 0; index < MAX_CUBE; index++) {
+  const out = new Float64Array(side ** 3 * 3);
+  const step = (n - 1) / (side - 1);
+  const base = new Int32Array(side);
+  const frac = new Float64Array(side);
+  for (let index = 0; index < side; index++) {
     const x = index * step;
     base[index] = Math.min(Math.floor(x), n - 2);
     frac[index] = x - base[index];
@@ -254,13 +312,13 @@ function resampleCube(table: CubeTable): Float64Array {
   const dy = n * 3;
   const dz = n * n * 3;
   let o = 0;
-  for (let b = 0; b < MAX_CUBE; b++) {
+  for (let b = 0; b < side; b++) {
     const fb = frac[b];
     const bz = base[b] * dz;
-    for (let g = 0; g < MAX_CUBE; g++) {
+    for (let g = 0; g < side; g++) {
       const fg = frac[g];
       const byz = bz + base[g] * dy;
-      for (let r = 0; r < MAX_CUBE; r++) {
+      for (let r = 0; r < side; r++) {
         const fr = frac[r];
         const at = byz + base[r] * 3;
         for (let channel = 0; channel < 3; channel++) {
@@ -299,19 +357,117 @@ function wgslVec3(values: readonly number[]): string {
 const UNPACK = `
   return vec3f(f32(v & 1023u), f32((v >> 10u) & 1023u), f32(v >> 20u)) / 1023.0;`;
 
-const LUT_SOURCES = new Map<string, string>();
+const LUTS = new Map<string, (intensity: number) => Effect>();
 
-function lutOf(cube: string): string {
-  const known = LUT_SOURCES.get(cube);
+function lutOf(cube: string): (intensity: number) => Effect {
+  const known = LUTS.get(cube);
   if (known !== undefined) return known;
-  const source = lutSource(parseCube(cube));
-  LUT_SOURCES.set(cube, source);
-  return source;
+  const table = parseCube(cube);
+  const build = table.dimensions === 3 && table.size > INLINE_CUBE ? bandedLut(table) : inlineLut(lutSource(table));
+  LUTS.set(cube, build);
+  return build;
+}
+
+function inlineLut(source: string): (intensity: number) => Effect {
+  return (intensity) => solo(source, [field("intensity", "f32", intensity)]);
+}
+
+function lutDomain(table: CubeTable): string {
+  const span = table.high.map((value, channel) => value - table.low[channel]);
+  return `clamp((c.rgb - ${wgslVec3(table.low)}) / ${wgslVec3(span)}, vec3f(0.0), vec3f(1.0))`;
+}
+
+const TRILINEAR = (at: string, n: number) => `
+  let x = DOMAIN * ${n - 1}.0;
+  let i = min(vec3u(floor(x)), vec3u(${n - 2}u));
+  let f = x - vec3f(i);
+  let c00 = mix(${at}(i), ${at}(i + vec3u(1u, 0u, 0u)), f.x);
+  let c10 = mix(${at}(i + vec3u(0u, 1u, 0u)), ${at}(i + vec3u(1u, 1u, 0u)), f.x);
+  let c01 = mix(${at}(i + vec3u(0u, 0u, 1u)), ${at}(i + vec3u(1u, 0u, 1u)), f.x);
+  let c11 = mix(${at}(i + vec3u(0u, 1u, 1u)), ${at}(i + vec3u(1u, 1u, 1u)), f.x);
+  let graded = mix(mix(c00, c10, f.y), mix(c01, c11, f.y), f.z);`;
+
+// why: BMP stores rows bottom-up as blue, green, red, and pads each to 4 bytes, so width must be a multiple of 4.
+function bmpUri(rows: Float64Array, width: number, height: number): string {
+  const size = width * height * 3;
+  const file = new Uint8Array(54 + size);
+  const view = new DataView(file.buffer);
+  file.set([66, 77]);
+  [[2, 54 + size], [10, 54], [14, 40], [18, width], [22, height], [34, size]].forEach(([at, value]) => view.setUint32(at, value, true));
+  view.setUint16(26, 1, true);
+  view.setUint16(28, 24, true);
+  let to = 54;
+  for (let y = height - 1; y >= 0; y--) {
+    for (let at = y * width * 3; at < (y + 1) * width * 3; at += 3) {
+      for (let channel = 2; channel >= 0; channel--) file[to++] = Math.round(Math.min(1, Math.max(0, rows[at + channel] ?? 0)) * 255);
+    }
+  }
+  return `data:image/bmp;base64,${(file as Uint8Array & { toBase64(): string }).toBase64()}`;
+}
+
+function cubeAt(name: string, table: CubeTable, side: number): { n: number; code: string } {
+  const n = Math.min(table.size, side);
+  const code = `
+const ${name}_table = array<u32, ${n * n * n}>(${tableEntries(resampleCube(table, side))});
+
+fn ${name}(i: vec3u) -> vec3f {
+  let v = ${name}_table[i.x + i.y * ${n}u + i.z * ${n * n}u];${UNPACK}
+}
+`;
+  return { n, code };
+}
+
+function bandedLut(table: CubeTable): (intensity: number) => Effect {
+  const n = Math.min(table.size, TABLE_CUBE);
+  const columns = n <= 33 ? n * 4 : n * 8;
+  const rows = Math.ceil(n ** 3 / columns);
+  const height = rows * 2;
+  const uri = bmpUri(resampleCube(table, TABLE_CUBE), columns, rows);
+  const small = cubeAt("lut_small", table, INLINE_CUBE);
+  const domain = lutDomain(table);
+  const source = `
+struct Uniforms { intensity: f32, band: f32 }
+${small.code}
+fn lut_band(pixels: vec2f) -> f32 {
+  return pixels.y * uniforms.band / nsh.size.y;
+}
+
+fn lut_at(i: vec3u) -> vec3f {
+  let index = i.x + i.y * ${n}u + i.z * ${n * n}u;
+  let texel = vec2f(f32(index % ${columns}u), f32(index / ${columns}u)) + vec2f(0.5);
+  let pixels = round(nsh.size * nsh.scale);
+  let band = lut_band(pixels);
+  let at = vec2f(0.0, pixels.y - band) + texel / vec2f(${columns}.0, ${rows}.0) * vec2f(pixels.x, band);
+  return sample_content((floor(at) + vec2f(0.5)) / pixels).rgb;
+}
+
+fn lut_full(c: vec4f) -> vec3f {${TRILINEAR("lut_at", n).replace("DOMAIN", domain)}
+  return graded;
+}
+
+fn lut_shrunk(c: vec4f) -> vec3f {${TRILINEAR("lut_small", small.n).replace("DOMAIN", domain)}
+  return graded;
+}
+
+fn shade(uv: vec2f) -> vec4f {
+  let c = sample_content(uv);
+  let pixels = round(nsh.size * nsh.scale);
+  var graded: vec3f;
+  if (pixels.x >= ${columns}.0 && lut_band(pixels) >= ${height}.0 - 0.5) {
+    graded = lut_full(c);
+  } else {
+    graded = lut_shrunk(c);
+  }
+  return vec4f(mix(c.rgb, graded, uniforms.intensity), c.a);
+}
+`;
+  const map = () => <Image src={uri} style={{ width: "100%", height: "100%", objectFit: "fill", imageRendering: "pixelated" }} />;
+  const band: Band = { height, key: source + uri };
+  return (intensity) => ({ steps: [{ kind: "program", source, uniforms: { intensity, band: 0 }, map, band }] });
 }
 
 function lutSource(table: CubeTable): string {
-  const span = table.high.map((value, channel) => value - table.low[channel]);
-  const domain = `clamp((c.rgb - ${wgslVec3(table.low)}) / ${wgslVec3(span)}, vec3f(0.0), vec3f(1.0))`;
+  const domain = lutDomain(table);
   const finish = `  return vec4f(mix(c.rgb, graded, U.intensity), c.a);
 }
 `;
@@ -336,29 +492,336 @@ fn F.run(uv: vec2f) -> vec4f {
   let graded = vec3f(r, g, b);
 ${finish}`;
   }
-  const rows = resampleCube(table);
-  const n = Math.round(Math.cbrt(rows.length / 3));
-  return `
-const F.table = array<u32, ${n * n * n}>(${tableEntries(rows)});
+  const { n, code } = cubeAt("F.at", table, INLINE_CUBE);
+  return `${code}
+fn F.run(uv: vec2f) -> vec4f {
+  let c = sample_content(uv);${TRILINEAR("F.at", n).replace("DOMAIN", domain)}
+${finish}`;
+}
 
-fn F.at(i: vec3u) -> vec3f {
-  let v = F.table[i.x + i.y * ${n}u + i.z * ${n * n}u];${UNPACK}
+function meshOffsets(columns: number, rows: number, offsets: MeshWarpOptions["offsets"]): Field[] {
+  const count = (columns + 1) * (rows + 1);
+  if (!Array.isArray(offsets) || offsets.length !== count) {
+    throw new Error(`Fx.meshWarp: offsets needs ${count} [x, y] pairs for ${columns} columns and ${rows} rows, got ${String(offsets?.length)}`);
+  }
+  const values = offsets.flatMap((pair, index) => {
+    if (!Array.isArray(pair) || pair.length !== 2) throw new Error(`Fx.meshWarp: offset ${index} must be [x, y], got ${String(pair)}`);
+    return pair.map((value) => number("Fx.meshWarp", `offset ${index}`, value, -100000, 100000));
+  });
+  return Array.from({ length: Math.ceil(count / 2) }, (_, index) =>
+    field(`p${index}`, "vec4f", [values[index * 4], values[index * 4 + 1], values[index * 4 + 2] ?? 0, values[index * 4 + 3] ?? 0]),
+  );
+}
+
+function meshWarpSource(columns: number, rows: number): string {
+  const count = (columns + 1) * (rows + 1);
+  const load = Array.from({ length: count }, (_, index) => `  F.points[${index}] = U.p${index >> 1}.${index % 2 === 0 ? "xy" : "zw"};`).join("\n");
+  return `
+var<private> F.points: array<vec2f, ${count}>;
+
+fn F.weights(t: f32) -> vec4f {
+  return vec4f(
+    t * (-0.5 + t * (1.0 - 0.5 * t)),
+    1.0 + t * t * (-2.5 + 1.5 * t),
+    t * (0.5 + t * (2.0 - 1.5 * t)),
+    t * t * (-0.5 + 0.5 * t),
+  );
+}
+
+fn F.shift(p: vec2f) -> vec2f {
+  let g = clamp(p, vec2f(0.0), vec2f(1.0)) * vec2f(${columns}.0, ${rows}.0);
+  let cell = min(floor(g), vec2f(${columns - 1}.0, ${rows - 1}.0));
+  let across = F.weights(g.x - cell.x);
+  let down = F.weights(g.y - cell.y);
+  var sum = vec2f(0.0);
+  for (var j = 0; j < 4; j++) {
+    let y = clamp(i32(cell.y) + j - 1, 0, ${rows});
+    for (var i = 0; i < 4; i++) {
+      let x = clamp(i32(cell.x) + i - 1, 0, ${columns});
+      sum += F.points[y * ${columns + 1} + x] * across[i] * down[j];
+    }
+  }
+  return sum;
+}
+
+fn F.run(uv: vec2f) -> vec4f {
+${load}
+  var source = uv;
+  for (var step = 0; step < 12; step++) {
+    source = uv - F.shift(source) / nsh.size;
+  }
+  return sample_content(source);
+}
+`;
+}
+
+type Triple = readonly [number, number, number];
+
+type CurvePoint = readonly [number, number];
+
+type Curve = readonly CurvePoint[];
+
+const MAX_CURVE_POINTS = 16;
+const CURVE_SAMPLES = 256;
+
+function triple(who: string, label: string, values: Triple, min: number, max: number): number[] {
+  if (!Array.isArray(values) || values.length !== 3) throw new Error(`${who}: ${label} takes three numbers, for red, green and blue, got ${String(values)}`);
+  return [...values.map((value) => number(who, label, value, min, max)), 0];
+}
+
+function curveOf(label: string, points: Curve | undefined): (x: number) => number {
+  if (points === undefined) return (x) => x;
+  if (!Array.isArray(points) || points.length < 2 || points.length > MAX_CURVE_POINTS) {
+    throw new Error(`Fx.curves: ${label} takes from 2 to ${MAX_CURVE_POINTS} [x, y] points, got ${String(points)}`);
+  }
+  const xs: number[] = [];
+  const ys: number[] = [];
+  for (const point of points) {
+    if (!Array.isArray(point) || point.length !== 2) throw new Error(`Fx.curves: ${label} points are [x, y] pairs, got ${String(point)}`);
+    const x = number("Fx.curves", `${label} x`, point[0], 0, 1);
+    if (xs.length > 0 && !(x > xs[xs.length - 1])) throw new Error(`Fx.curves: ${label} x must rise from point to point, got ${x} after ${xs[xs.length - 1]}`);
+    xs.push(x);
+    ys.push(number("Fx.curves", `${label} y`, point[1], 0, 1));
+  }
+  return monotoneCubic(xs, ys);
+}
+
+function monotoneCubic(xs: readonly number[], ys: readonly number[]): (x: number) => number {
+  const last = xs.length - 1;
+  const secants = xs.slice(0, last).map((x, k) => (ys[k + 1] - ys[k]) / (xs[k + 1] - x));
+  const slopes = xs.map((_x, k) => {
+    if (k === 0) return secants[0];
+    if (k === last) return secants[last - 1];
+    return secants[k - 1] * secants[k] > 0 ? (secants[k - 1] + secants[k]) / 2 : 0;
+  });
+  secants.forEach((secant, k) => {
+    if (secant === 0) {
+      slopes[k] = 0;
+      slopes[k + 1] = 0;
+      return;
+    }
+    const a = slopes[k] / secant;
+    const b = slopes[k + 1] / secant;
+    const length = Math.sqrt(a * a + b * b);
+    if (length > 3) {
+      slopes[k] = (3 / length) * a * secant;
+      slopes[k + 1] = (3 / length) * b * secant;
+    }
+  });
+  return (x) => {
+    if (x <= xs[0]) return ys[0];
+    if (x >= xs[last]) return ys[last];
+    let k = 0;
+    while (x > xs[k + 1]) k++;
+    const width = xs[k + 1] - xs[k];
+    const t = (x - xs[k]) / width;
+    const t2 = t * t;
+    const t3 = t2 * t;
+    return (
+      (2 * t3 - 3 * t2 + 1) * ys[k] +
+      (t3 - 2 * t2 + t) * width * slopes[k] +
+      (3 * t2 - 2 * t3) * ys[k + 1] +
+      (t3 - t2) * width * slopes[k + 1]
+    );
+  };
+}
+
+function curveTable(master: Curve | undefined, channels: readonly (readonly [string, Curve | undefined])[]): CubeTable {
+  const first = curveOf("master", master);
+  const then = channels.map(([label, points]) => curveOf(label, points));
+  const rows = new Float64Array(CURVE_SAMPLES * 3);
+  for (let index = 0; index < CURVE_SAMPLES; index++) {
+    const value = first(index / (CURVE_SAMPLES - 1));
+    then.forEach((curve, channel) => {
+      rows[index * 3 + channel] = curve(value);
+    });
+  }
+  return { dimensions: 1, size: CURVE_SAMPLES, low: [0, 0, 0], high: [1, 1, 1], rows };
+}
+
+function hueRange(hue: CurvePoint): number[] {
+  if (!Array.isArray(hue) || hue.length !== 2) throw new Error(`Fx.hsl: hue takes [from, to] in degrees, got ${String(hue)}`);
+  const [from, to] = hue.map((value) => number("Fx.hsl", "hue", value, 0, 360));
+  return [from, to < from ? to - from + 360 : to - from];
+}
+
+const CDL_WGSL = `
+fn F.run(c: vec4f, uv: vec2f) -> vec4f {
+  let v = clamp(c.rgb * U.slope.rgb + U.offset.rgb, vec3f(0.0), vec3f(1.0));
+  let curved = select(vec3f(0.0), pow(max(v, vec3f(1e-8)), U.power.rgb), v > vec3f(0.0));
+  return vec4f(clamp(mix(vec3f(fx_luma(curved)), curved, U.saturation), vec3f(0.0), vec3f(1.0)), c.a);
+}
+`;
+
+const HSL_WGSL = `
+fn F.run(c: vec4f, uv: vec2f) -> vec4f {
+  let top = max(c.r, max(c.g, c.b));
+  let bottom = min(c.r, min(c.g, c.b));
+  let chroma = top - bottom;
+  let light = (top + bottom) * 0.5;
+  var sextant = 0.0;
+  var saturation = 0.0;
+  if (chroma > 0.0) {
+    if (top == c.r) {
+      sextant = (c.g - c.b) / chroma;
+    } else if (top == c.g) {
+      sextant = (c.b - c.r) / chroma + 2.0;
+    } else {
+      sextant = (c.r - c.g) / chroma + 4.0;
+    }
+    saturation = chroma / max(1.0 - abs(2.0 * light - 1.0), 1e-6);
+  }
+  let hue = fract(sextant / 6.0) * 360.0;
+  var weight = 1.0;
+  if (U.range.y < 360.0) {
+    let half = U.range.y * 0.5;
+    let away = abs(fract((hue - U.range.x - half) / 360.0 + 0.5) - 0.5) * 360.0 - half;
+    weight = (1.0 - smoothstep(0.0, max(U.soft, 0.001), away)) * smoothstep(0.0, 0.1, chroma);
+  }
+  if (weight <= 0.0) {
+    return c;
+  }
+  let s = clamp(saturation * (1.0 + U.saturation * weight), 0.0, 1.0);
+  let lift = U.lightness * weight;
+  let l = select(light * (1.0 + lift), light + (1.0 - light) * lift, lift > 0.0);
+  let k = fract((vec3f(0.0, 8.0, 4.0) + vec3f((hue + U.shift * weight) / 30.0)) / 12.0) * 12.0;
+  let ramp = max(vec3f(-1.0), min(min(k - vec3f(3.0), vec3f(9.0) - k), vec3f(1.0)));
+  return vec4f(clamp(vec3f(l) - s * min(l, 1.0 - l) * ramp, vec3f(0.0), vec3f(1.0)), c.a);
+}
+`;
+
+const KEY_WGSL = `
+fn F.chroma(c: vec3f) -> vec3f {
+  let sum = c.r + c.g + c.b;
+  if (sum <= 0.004) {
+    return vec3f(1.0 / 3.0);
+  }
+  return c / sum;
+}
+
+fn F.run(c: vec4f, uv: vec2f) -> vec4f {
+  let k = smoothstep(U.tolerance, U.tolerance + U.softness, distance(F.chroma(c.rgb), F.chroma(U.color.rgb)));
+  let key = U.color.rgb;
+  var screen = vec3f(0.0);
+  if (key.g > max(key.r, key.b)) {
+    screen = vec3f(0.0, 1.0, 0.0);
+  } else if (key.b > max(key.r, key.g)) {
+    screen = vec3f(0.0, 0.0, 1.0);
+  } else if (key.r > max(key.g, key.b)) {
+    screen = vec3f(1.0, 0.0, 0.0);
+  }
+  let others = c.rgb * (vec3f(1.0) - screen);
+  let spill = max(dot(c.rgb, screen) - max(others.r, max(others.g, others.b)), 0.0);
+  return vec4f(c.rgb - screen * spill * U.despill, c.a * k);
+}
+`;
+
+const LUMA_KEY_WGSL = `
+fn F.run(c: vec4f, uv: vec2f) -> vec4f {
+  let k = smoothstep(U.low, U.high, fx_luma(c.rgb));
+  return vec4f(c.rgb, c.a * mix(k, 1.0 - k, U.invert));
+}
+`;
+
+const BLEED_WGSL = `
+fn F.solid(at: vec2f, reach: i32) -> bool {
+  for (var y = -reach; y <= reach; y += reach) {
+    for (var x = -reach; x <= reach; x += reach) {
+      if (sample_content(at + vec2f(f32(x), f32(y)) / nsh.size).a < 0.999) {
+        return false;
+      }
+    }
+  }
+  return true;
 }
 
 fn F.run(uv: vec2f) -> vec4f {
   let c = sample_content(uv);
-  let x = ${domain} * ${n - 1}.0;
-  let i = min(vec3u(floor(x)), vec3u(${n - 2}u));
-  let f = x - vec3f(i);
-  let c00 = mix(F.at(i), F.at(i + vec3u(1u, 0u, 0u)), f.x);
-  let c10 = mix(F.at(i + vec3u(0u, 1u, 0u)), F.at(i + vec3u(1u, 1u, 0u)), f.x);
-  let c01 = mix(F.at(i + vec3u(0u, 0u, 1u)), F.at(i + vec3u(1u, 0u, 1u)), f.x);
-  let c11 = mix(F.at(i + vec3u(0u, 1u, 1u)), F.at(i + vec3u(1u, 1u, 1u)), f.x);
-  let graded = mix(mix(c00, c10, f.y), mix(c01, c11, f.y), f.z);
-${finish}`;
+  if (U.shrink >= 0.0 || c.a <= 0.0 || F.solid(uv, 2)) {
+    return c;
+  }
+  var color = c.rgb;
+  var best = 200;
+  for (var y = -4; y <= 4; y++) {
+    for (var x = -4; x <= 4; x++) {
+      let at = uv + vec2f(f32(x), f32(y)) / nsh.size;
+      let away = x * x + y * y;
+      if (away < best && F.solid(at, 2)) {
+        color = sample_content(at).rgb;
+        best = away;
+      } else if (away + 100 < best && F.solid(at, 1)) {
+        color = sample_content(at).rgb;
+        best = away + 100;
+      }
+    }
+  }
+  return vec4f(color, c.a);
 }
+`;
+
+const CHOKE_WGSL = `
+fn F.run(uv: vec2f) -> vec4f {
+  let c = sample_content(uv);
+  let r = abs(U.shrink) * nsh.scale;
+  if (r <= 0.001) {
+    return c;
+  }
+  let step = U.axis / (nsh.size * nsh.scale);
+  let grow = U.shrink < 0.0;
+  let whole = i32(floor(r));
+  var inner = c.a;
+  var outer = c.a;
+  var donor = c;
+  for (var i = 1; i <= i32(ceil(r)); i++) {
+    let a = sample_content(uv - step * f32(i));
+    let b = sample_content(uv + step * f32(i));
+    if (grow) {
+      outer = max(outer, max(a.a, b.a));
+      if (a.a > donor.a) {
+        donor = a;
+      }
+      if (b.a > donor.a) {
+        donor = b;
+      }
+    } else {
+      outer = min(outer, min(a.a, b.a));
+    }
+    if (i <= whole) {
+      inner = outer;
+    }
+  }
+  return vec4f(mix(donor.rgb, c.rgb, c.a), mix(inner, outer, fract(r)));
+}
+`;
+
+const FEATHER_WGSL = `
+fn F.run(uv: vec2f) -> vec4f {
+  let c = sample_content(uv);
+  let r = U.feather * nsh.scale;
+  if (r <= 0.001) {
+    return c;
+  }
+  let step = U.axis / (nsh.size * nsh.scale);
+  let sigma = r * 0.5;
+  let n = i32(ceil(r));
+  var sum = vec4f(0.0);
+  var weight = 0.0;
+  for (var i = -n; i <= n; i++) {
+    let w = exp(-f32(i * i) / (2.0 * sigma * sigma));
+    sum += fx_premul(sample_content(uv + step * f32(i))) * w;
+    weight += w;
+  }
+  let alpha = sum.a / weight;
+  if (c.a <= 0.0) {
+    return vec4f(fx_unpremul(sum / weight).rgb, alpha);
+  }
+  return vec4f(c.rgb, alpha);
+}
+`;
 
 const HALFTONE_SHAPES = ["circle", "square", "line"] as const;
+
+type MeshWarpOptions = { columns: number; rows: number; offsets: readonly (readonly [number, number])[] };
 
 type HalftoneOptions = {
   size?: number;
@@ -467,19 +930,433 @@ fn F.run(c: vec4f, uv: vec2f) -> vec4f {
 }
 `;
 
+const DISPLACE_WGSL = `
+struct Uniforms { amount: vec2f }
+fn shade(uv: vec2f) -> vec4f {
+  let map = sample_map(uv);
+  let push = clamp((map.rg * 255.0 - 128.0) / 127.0, vec2f(-1.0), vec2f(1.0)) * map.a;
+  return sample_content(clamp(uv - push * uniforms.amount / nsh.size, vec2f(0.0), vec2f(1.0)));
+}
+`;
+
+const LENS_WGSL = `
+fn F.run(uv: vec2f) -> vec4f {
+  let d = (uv - vec2f(0.5)) * nsh.size;
+  let r2 = dot(d, d) / dot(nsh.size * 0.5, nsh.size * 0.5);
+  let k = U.distortion;
+  let factor = select(1.0 - k * r2, 1.0 / (1.0 + k * r2), k > 0.0);
+  let p = uv - (uv - vec2f(0.5)) * (1.0 - factor);
+  if (any(p < vec2f(0.0)) || any(p > vec2f(1.0))) {
+    return vec4f(0.0);
+  }
+  return sample_content(p);
+}
+`;
+
+const PINCH_WGSL = `
+fn F.run(uv: vec2f) -> vec4f {
+  let d = (uv - vec2f(0.5)) * nsh.size;
+  let t = max(1.0 - length(d) / (0.5 * min(nsh.size.x, nsh.size.y)), 0.0);
+  return sample_content(uv + (uv - vec2f(0.5)) * U.strength * t * t);
+}
+`;
+
+const SHOCKWAVE_WGSL = `
+fn F.run(uv: vec2f) -> vec4f {
+  let pos = uv * nsh.size;
+  let center = U.center * nsh.size;
+  let delta = pos - center;
+  let r = length(delta);
+  let far = length(max(abs(center), abs(nsh.size - center)));
+  let width = 0.15 * min(nsh.size.x, nsh.size.y);
+  let t = (r - U.progress * far) / width;
+  if (abs(t) >= 1.0) {
+    return sample_content(uv);
+  }
+  let push = width * U.progress * (1.0 - U.progress) * sin(3.14159265 * t);
+  return sample_content((pos - delta / max(r, 0.0001) * push) / nsh.size);
+}
+`;
+
+const MAX_STOPS = 8;
+
+function gradientMapSource(count: number): string {
+  const segments = Array.from(
+    { length: count - 1 },
+    (_, index) => `  color = mix(color, U.stop${index + 1}.rgb, clamp(at - ${index}.0, 0.0, 1.0));`,
+  );
+  return `
+fn F.run(c: vec4f, uv: vec2f) -> vec4f {
+  let at = fx_luma(c.rgb) * ${count - 1}.0;
+  var color = U.stop0.rgb;
+${segments.join("\n")}
+  return vec4f(color, c.a);
+}
+`;
+}
+
+const REPLACE_WGSL = `
+fn F.run(c: vec4f, uv: vec2f) -> vec4f {
+  let weight = 1.0 - smoothstep(U.tolerance, U.tolerance + 0.05, distance(c.rgb, U.source.rgb));
+  return vec4f(clamp(c.rgb + (U.goal.rgb - U.source.rgb) * weight, vec3f(0.0), vec3f(1.0)), c.a);
+}
+`;
+
+const CROSSHATCH_WGSL = `
+fn F.stroke(along: f32, shift: f32) -> f32 {
+  let away = abs(fract(along / U.spacing + shift + 0.5) - 0.5) * U.spacing;
+  return clamp((U.spacing * 0.09 - away) * nsh.scale + 0.5, 0.0, 1.0);
+}
+
+fn F.run(c: vec4f, uv: vec2f) -> vec4f {
+  let p = uv * nsh.size;
+  let rise = (p.x + p.y) * 0.70710678;
+  let fall = (p.x - p.y) * 0.70710678;
+  let tone = fx_luma(c.rgb);
+  var ink = 0.0;
+  if (tone < 0.8) {
+    ink = F.stroke(rise, 0.0);
+  }
+  if (tone < 0.6) {
+    ink = max(ink, F.stroke(fall, 0.0));
+  }
+  if (tone < 0.4) {
+    ink = max(ink, F.stroke(rise, 0.5));
+  }
+  if (tone < 0.2) {
+    ink = max(ink, F.stroke(fall, 0.5));
+  }
+  return vec4f(vec3f(1.0 - ink), c.a);
+}
+`;
+
+const KUWAHARA_WGSL = `
+fn F.run(uv: vec2f) -> vec4f {
+  let r = i32(U.radius);
+  let count = f32((r + 1) * (r + 1));
+  var best = vec4f(0.0);
+  var least = 1e9;
+  for (var q = 0; q < 4; q++) {
+    let corner = vec2i(select(-r, 0, q % 2 == 1), select(-r, 0, q >= 2));
+    var sum = vec4f(0.0);
+    var squares = vec4f(0.0);
+    for (var y = 0; y <= r; y++) {
+      for (var x = 0; x <= r; x++) {
+        let s = fx_premul(sample_content(uv + vec2f(corner + vec2i(x, y)) / nsh.size));
+        sum += s;
+        squares += s * s;
+      }
+    }
+    let mean = sum / count;
+    let spread = dot(max(squares / count - mean * mean, vec4f(0.0)), vec4f(1.0));
+    if (spread < least) {
+      least = spread;
+      best = mean;
+    }
+  }
+  return fx_unpremul(best);
+}
+`;
+
+const ASCII_GLYPHS = [
+  "..... ..... ..... ..... .....",
+  "..... ..... ..... ..... ..#..",
+  "..... ..#.. ..... ..#.. .....",
+  "..... ..... .###. ..... .....",
+  "..... ..#.. .###. ..#.. .....",
+  "..... .###. ..... .###. .....",
+  "#...# .#.#. ..#.. .#.#. #...#",
+  ".#.#. ##### .#.#. ##### .#.#.",
+  "##..# ##.#. ..#.. .#.## #..##",
+  ".###. #.#.# #.### #.... .####",
+].map((rows) => [...rows.replaceAll(" ", "")].reduce((bits, dot, index) => (dot === "#" ? bits | (1 << index) : bits), 0));
+
+const ASCII_WGSL = `
+fn F.run(uv: vec2f) -> vec4f {
+  var glyphs = array<u32, ${ASCII_GLYPHS.length}>(${ASCII_GLYPHS.map((bits) => `${bits}u`).join(", ")});
+  let at = uv * nsh.size / U.cell;
+  let corner = floor(at);
+  var sum = vec4f(0.0);
+  for (var y = 0; y < 4; y++) {
+    for (var x = 0; x < 4; x++) {
+      sum += fx_premul(sample_content((corner + (vec2f(f32(x), f32(y)) + vec2f(0.5)) * 0.25) * U.cell / nsh.size));
+    }
+  }
+  let mean = fx_unpremul(sum / 16.0);
+  let dot5 = vec2u((at - corner) * 6.0);
+  if (dot5.x > 4u || dot5.y > 4u) {
+    return vec4f(0.0);
+  }
+  let glyph = glyphs[min(u32(fx_luma(mean.rgb) * ${ASCII_GLYPHS.length}.0), ${ASCII_GLYPHS.length - 1}u)];
+  return vec4f(mean.rgb, mean.a * f32((glyph >> (dot5.y * 5u + dot5.x)) & 1u));
+}
+`;
+
 const INVERT_WGSL = `
 fn F.run(c: vec4f, uv: vec2f) -> vec4f {
   return vec4f(mix(c.rgb, vec3f(1.0) - c.rgb, U.amount), c.a);
 }
 `;
 
+const BOIL_WGSL = `
+fn F.slice(p: vec2f, k: f32) -> f32 {
+  return fx_vnoise(p + vec2f((k % 97.0) * 13.0, (k % 89.0) * 7.0));
+}
+
+fn F.noise(p: vec2f) -> f32 {
+  let t = U.frame / U.fps * U.speed;
+  let k = floor(t);
+  let f = t - k;
+  return mix(F.slice(p, k), F.slice(p, k + 1.0), f * f * (3.0 - 2.0 * f));
+}
+
+fn F.push(uv: vec2f) -> vec2f {
+  let p = uv * nsh.size / U.size + U.offset;
+  return (vec2f(F.noise(p), F.noise(p + vec2f(19.0, 47.0))) * 2.0 - vec2f(1.0)) * U.amount / nsh.size;
+}
+`;
+
+const TURBULENT_WGSL = `${BOIL_WGSL}
+fn F.run(uv: vec2f) -> vec4f {
+  return sample_content(uv + F.push(uv));
+}
+`;
+
+const ROUGHEN_WGSL = `${BOIL_WGSL}
+fn F.run(uv: vec2f) -> vec4f {
+  let here = sample_content(uv);
+  let pushed = sample_content(uv + F.push(uv));
+  if (pushed.a <= here.a) {
+    return vec4f(here.rgb, pushed.a);
+  }
+  return pushed;
+}
+`;
+
+function boil(who: string, functions: string, amount: number, size: number, seed: number, speed: number): Effect {
+  const hash = hashSeed(integer(who, "seed", seed, 0, 100000));
+  return wgsl("head", functions, [
+    field("amount", "f32", amount),
+    field("size", "f32", size),
+    field("offset", "vec2f", [hash % 509, (hash >>> 16) % 503]),
+    field("speed", "f32", speed),
+  ]);
+}
+
+function morphWgsl(axis: string, keep: "<" | ">", result: string): string {
+  return `
+fn F.run(uv: vec2f) -> vec4f {
+  let here = sample_content(uv);
+  var best = here;
+  for (var i = 1; i <= i32(ceil(U.radius)); i++) {
+    let offset = ${axis} * min(f32(i), U.radius) / nsh.size;
+    let after = sample_content(uv + offset);
+    if (after.a ${keep} best.a) {
+      best = after;
+    }
+    let before = sample_content(uv - offset);
+    if (before.a ${keep} best.a) {
+      best = before;
+    }
+  }
+  return ${result};
+}
+`;
+}
+
+const MAX_REACH = 64;
+
+function morph(who: string, radius: number, keep: "<" | ">", result: string): Effect {
+  const r = number(who, "radius", radius, 0, MAX_REACH);
+  const steps = ["vec2f(1.0, 0.0)", "vec2f(0.0, 1.0)"].map((axis) => ({
+    kind: "head" as const,
+    functions: morphWgsl(axis, keep, result),
+    fields: [field("radius", "f32", r)],
+  }));
+  return { steps };
+}
+
+const NEAR_WGSL = `
+fn F.near(uv: vec2f) -> f32 {
+  let reach = i32(ceil(U.width)) + 1;
+  var peak = 0.0;
+  for (var y = -reach; y <= reach; y++) {
+    for (var x = -reach; x <= reach; x++) {
+      let offset = vec2f(f32(x), f32(y));
+      let weight = F.weight(length(offset));
+      if (weight > peak) {
+        peak = max(peak, sample_content(uv + offset / nsh.size).a * weight);
+      }
+    }
+  }
+  return peak;
+}
+
+fn F.under(c: vec4f, cover: f32) -> vec4f {
+  let below = U.color.a * cover * (1.0 - c.a);
+  return fx_unpremul(vec4f(c.rgb * c.a + U.color.rgb * below, c.a + below));
+}
+`;
+
+const OUTLINE_WGSL = `${NEAR_WGSL}
+fn F.weight(distance: f32) -> f32 {
+  return clamp(U.width + 1.0 - distance, 0.0, 1.0);
+}
+
+fn F.run(uv: vec2f) -> vec4f {
+  let c = sample_content(uv);
+  if (c.a >= 1.0 || U.width <= 0.0) {
+    return c;
+  }
+  return F.under(c, F.near(uv));
+}
+`;
+
+const EDGE_GLOW_WGSL = `${NEAR_WGSL}
+fn F.weight(distance: f32) -> f32 {
+  let left = max(1.0 - distance / U.width, 0.0);
+  return left * left;
+}
+
+fn F.run(uv: vec2f) -> vec4f {
+  let c = sample_content(uv);
+  if (c.a >= 1.0 || U.width <= 0.0) {
+    return c;
+  }
+  return F.under(c, F.near(uv));
+}
+`;
+
+function around(who: string, functions: string, width: number, color: string): Effect {
+  return wgsl("head", functions, [
+    field("width", "f32", number(who, "width", width, 0, MAX_REACH)),
+    field("color", "vec4f", colorOf(who, "color", color)),
+  ]);
+}
+
+function withSplitFields(source: string): string {
+  const fields = "fx_split: f32, fx_split_side: f32,";
+  const code = blankWgslComments(source);
+  const edits: { from: number; to: number; text: string }[] = [];
+  const entry = /\bfn\s+shade\b/.exec(code);
+  if (entry) {
+    const end = entry.index + entry[0].length;
+    edits.push({ from: end - "shade".length, to: end, text: "fx_custom" });
+  }
+  const struct = /\bstruct\s+Uniforms\s*\{/.exec(code);
+  if (struct) {
+    const end = struct.index + struct[0].length;
+    edits.push({ from: end, to: end, text: ` ${fields}` });
+  }
+  const renamed = edits
+    .sort((a, b) => b.from - a.from)
+    .reduce((text, edit) => text.slice(0, edit.from) + edit.text + text.slice(edit.to), source);
+  return struct ? renamed : `${renamed}\nstruct Uniforms { ${fields} }`;
+}
+
+function mapOf(who: string, map: unknown): () => JSX.Element {
+  if (typeof map !== "function") {
+    throw new Error(`${who}: map must be a component function such as () => <Img src={picture} />, got ${String(map)}`);
+  }
+  return map as () => JSX.Element;
+}
+
+function stacked(step: ProgramStep): boolean {
+  return step.map !== undefined && step.band === undefined;
+}
+
+function keyOf(step: ShaderStep | ProgramStep): string {
+  return step.kind === "program" ? (step.band?.key ?? step.source) : step.functions;
+}
+
+function programPass(step: ProgramStep, index: number, hasSplit: boolean): ShaderPass {
+  let source = step.source;
+  if (hasSplit) {
+    source = withSplitFields(source);
+    source += `
+fn shade(uv: vec2f) -> vec4f {
+  let fx_active = select(uv.x >= uniforms.fx_split, uv.x < uniforms.fx_split, uniforms.fx_split_side < 0.5);
+  if (!fx_active) { return sample_content(uv); }
+  return fx_custom(uv);
+}`;
+  }
+  return {
+    kind: "shader",
+    source: stacked(step) ? stackedProgram(source) : step.band !== undefined ? bandedProgram(source) : source,
+    map: step.map,
+    band: step.band,
+    slots: [{ index, functions: keyOf(step) }],
+    usesTime: false,
+    usesRate: false,
+  };
+}
+
 export const Fx = {
+  custom({ source, uniforms = {}, map }: { source: string; uniforms?: ProgramStep["uniforms"]; map?: () => JSX.Element }): Effect {
+    if (typeof source !== "string" || source.trim() === "") {
+      throw new Error("Fx.custom: source must be a WGSL program with fn shade(uv: vec2f) -> vec4f");
+    }
+    for (const [name, value] of Object.entries(uniforms)) {
+      const animated = typeof value === "object" && value !== null && !Array.isArray(value);
+      if (!animated) checkShaderValue(`Fx.custom: uniform "${name}"`, value);
+    }
+    const code = blankWgslComments(source);
+    if (map === undefined && /\bsample_map\b/.test(code) && !/\bfn\s+sample_map\b/.test(code)) {
+      throw new Error("Fx.custom: sample_map needs a map");
+    }
+    return { steps: [{ kind: "program", source, uniforms, map: map === undefined ? undefined : mapOf("Fx.custom", map) }] };
+  },
+  displace({ map, x = 20, y = 20 }: { map: () => JSX.Element; x?: number; y?: number }): Effect {
+    const amount = [number("Fx.displace", "x", x, -4096, 4096), number("Fx.displace", "y", y, -4096, 4096)];
+    return { steps: [{ kind: "program", source: DISPLACE_WGSL, uniforms: { amount }, map: mapOf("Fx.displace", map) }] };
+  },
+  turbulentDisplace({ amount = 20, size = 120, seed = 1, speed = 1 }: { amount?: number; size?: number; seed?: number; speed?: number } = {}): Effect {
+    const who = "Fx.turbulentDisplace";
+    return boil(who, TURBULENT_WGSL, number(who, "amount", amount, 0, 4096), number(who, "size", size, 1, 4096), seed, number(who, "speed", speed, 0, 100));
+  },
+  roughenEdges({ amount = 8, seed = 1 }: { amount?: number; seed?: number } = {}): Effect {
+    const who = "Fx.roughenEdges";
+    const reach = number(who, "amount", amount, 0, 256);
+    return boil(who, ROUGHEN_WGSL, reach, Math.max(reach * 2, 4), seed, 1);
+  },
+  grow(radius: number = 4): Effect {
+    return morph("Fx.grow", radius, ">", "best");
+  },
+  shrink(radius: number = 4): Effect {
+    return morph("Fx.shrink", radius, "<", "vec4f(here.rgb, best.a)");
+  },
+  outline({ width = 8, color = "#ffffff" }: { width?: number; color?: string } = {}): Effect {
+    return around("Fx.outline", OUTLINE_WGSL, width, color);
+  },
+  edgeGlow({ width = 24, color = "#ffffff" }: { width?: number; color?: string } = {}): Effect {
+    return around("Fx.edgeGlow", EDGE_GLOW_WGSL, width, color);
+  },
   blur(radius: number = 4): Effect {
     const r = number("Fx.blur", "radius", radius, 0, 500);
-    return css(`blur(${r}px)`, [
-      { kind: "head", functions: BLUR_H_WGSL, fields: [field("radius", "f32", r)] },
-      { kind: "head", functions: BLUR_V_WGSL, fields: [field("radius", "f32", r)] },
-    ]);
+    const along = (functions: string, radius: number = r): ShaderStep => ({ kind: "head", functions, fields: [field("radius", "f32", radius)] });
+    const spacing = (r * 3) / MAX_BLUR_TAPS;
+    const soften = spacing > 1 ? spacing : 0;
+    const linear = ["vec2f(1.0, 0.0)", "vec2f(0.0, 1.0)"].flatMap((axis) => {
+      const functions = gaussWgsl(axis);
+      return [soften, r].map((radius): ShaderStep => ({ ...along(functions, radius), light: functions }));
+    });
+    return css(`blur(${r}px)`, [along(BLUR_H_WGSL), along(BLUR_V_WGSL)], linear);
+  },
+  directionalBlur(radius: number = 24, { angle = 0 }: { angle?: number } = {}): Effect {
+    const r = number("Fx.directionalBlur", "radius", radius, 0, 500);
+    const degrees = number("Fx.directionalBlur", "angle", angle, -36000, 36000);
+    return averaging(
+      `${smearWgsl("F.smear")}
+fn F.run(uv: vec2f) -> vec4f {
+  if (U.radius <= 0.001) {
+    return sample_content(uv);
+  }
+  let a = U.angle * 0.017453292519943295;
+  return F.smear(uv, vec2f(cos(a), sin(a)) * U.radius / nsh.size);
+}
+`,
+      [field("radius", "f32", r), field("angle", "f32", degrees)],
+    );
   },
   brightness(factor: number = 1.2): Effect {
     const v = number("Fx.brightness", "factor", factor, 0, 10);
@@ -537,6 +1414,29 @@ fn F.run(c: vec4f, uv: vec2f) -> vec4f {
       ],
     );
   },
+  gradientMap(colors: readonly string[]): Effect {
+    if (!Array.isArray(colors) || colors.length < 2 || colors.length > MAX_STOPS) {
+      throw new Error(`Fx.gradientMap: colors takes from 2 to ${MAX_STOPS} CSS colors, got ${String(colors)}`);
+    }
+    const stops = colors.map((color, index) => field(`stop${index}`, "vec4f", colorOf("Fx.gradientMap", "colors", color)));
+    return wgsl("color", gradientMapSource(colors.length), stops);
+  },
+  colorReplace({ from, to, tolerance = 0.15 }: { from: string; to: string; tolerance?: number }): Effect {
+    return wgsl("color", REPLACE_WGSL, [
+      field("source", "vec4f", colorOf("Fx.colorReplace", "from", from)),
+      field("goal", "vec4f", colorOf("Fx.colorReplace", "to", to)),
+      field("tolerance", "f32", number("Fx.colorReplace", "tolerance", tolerance, 0, 1)),
+    ]);
+  },
+  crosshatch(spacing: number = 8): Effect {
+    return wgsl("color", CROSSHATCH_WGSL, [field("spacing", "f32", number("Fx.crosshatch", "spacing", spacing, 3, 1000))]);
+  },
+  kuwahara(radius: number = 4): Effect {
+    return wgsl("head", KUWAHARA_WGSL, [field("radius", "f32", integer("Fx.kuwahara", "radius", radius, 0, 8))]);
+  },
+  ascii({ cell = 10 }: { cell?: number } = {}): Effect {
+    return wgsl("head", ASCII_WGSL, [field("cell", "f32", number("Fx.ascii", "cell", cell, 6, 200))]);
+  },
   temperature(amount: number = 0.3): Effect {
     return wgsl(
       "color",
@@ -583,6 +1483,32 @@ fn F.run(c: vec4f, uv: vec2f) -> vec4f {
         field("softness", "f32", number("Fx.chromaKey", "softness", softness, 0.001, 1)),
       ],
     );
+  },
+  key({ color = "#00ff00", tolerance = 0.15, softness = 0.1, despill = 1 }: { color?: string; tolerance?: number; softness?: number; despill?: number } = {}): Effect {
+    return wgsl("color", KEY_WGSL, [
+      field("color", "vec4f", colorOf("Fx.key", "color", color)),
+      field("tolerance", "f32", number("Fx.key", "tolerance", tolerance, 0, 1)),
+      field("softness", "f32", number("Fx.key", "softness", softness, 0.001, 1)),
+      field("despill", "f32", number("Fx.key", "despill", despill, 0, 1)),
+    ]);
+  },
+  lumaKey({ low = 0, high = 0.1, invert = false }: { low?: number; high?: number; invert?: boolean } = {}): Effect {
+    const from = number("Fx.lumaKey", "low", low, 0, 1);
+    const to = number("Fx.lumaKey", "high", high, 0, 1);
+    if (!(to > from)) throw new Error(`Fx.lumaKey: high must be above low, got ${to} and ${from}`);
+    return wgsl("color", LUMA_KEY_WGSL, [field("low", "f32", from), field("high", "f32", to), field("invert", "f32", invert ? 1 : 0)]);
+  },
+  matteChoke({ shrink = 0, feather = 0 }: { shrink?: number; feather?: number } = {}): Effect {
+    const choke = number("Fx.matteChoke", "shrink", shrink, -32, 32);
+    const soft = number("Fx.matteChoke", "feather", feather, 0, 32);
+    const axes = [[1, 0], [0, 1]];
+    return {
+      steps: [
+        { kind: "head", functions: BLEED_WGSL, fields: [field("shrink", "f32", choke)] },
+        ...axes.map((axis): ShaderStep => ({ kind: "head", functions: CHOKE_WGSL, fields: [field("shrink", "f32", choke), field("axis", "vec2f", axis)] })),
+        ...axes.map((axis): ShaderStep => ({ kind: "head", functions: FEATHER_WGSL, fields: [field("feather", "f32", soft), field("axis", "vec2f", axis)] })),
+      ],
+    };
   },
   posterize(levels: number = 6): Effect {
     return wgsl(
@@ -651,14 +1577,11 @@ fn F.run(c: vec4f, uv: vec2f) -> vec4f {
   lightLeak({ color = "#ff9a3c", intensity = 0.7, speed = 0.05, x = 0, y = 0.2, spread = 3 }: { color?: string; intensity?: number; speed?: number; x?: number; y?: number; spread?: number } = {}): Effect {
     return wgsl(
       "color",
-      `
+      `${leakWgsl("F.leak")}
 fn F.run(c: vec4f, uv: vec2f) -> vec4f {
-  let aspect = nsh.size.x / nsh.size.y;
   let phase = 6.2831853 * U.speed * U.frame / U.fps;
   let origin = U.origin + vec2f(0.18 * sin(phase), 0.1 * cos(phase * 0.7));
-  let p = (uv - origin) * vec2f(aspect, 1.0);
-  let leak = clamp(U.color.rgb * exp(-dot(p, p) * U.spread) * U.intensity, vec3f(0.0), vec3f(1.0));
-  return vec4f(vec3f(1.0) - (vec3f(1.0) - c.rgb) * (vec3f(1.0) - leak), c.a);
+  return vec4f(F.leak(c.rgb, uv, origin, U.color.rgb, U.intensity, U.spread), c.a);
 }
 `,
       [
@@ -743,6 +1666,21 @@ fn F.run(uv: vec2f) -> vec4f {
 `,
       [field("strength", "f32", number("Fx.fisheye", "strength", strength, 0, 1))],
     );
+  },
+  lens({ distortion = -0.2 }: { distortion?: number } = {}): Effect {
+    return wgsl("head", LENS_WGSL, [field("distortion", "f32", number("Fx.lens", "distortion", distortion, -1, 1))]);
+  },
+  pinch(strength: number = 0.4): Effect {
+    return wgsl("head", PINCH_WGSL, [field("strength", "f32", number("Fx.pinch", "strength", strength, -1, 1))]);
+  },
+  shockwave({ at = [0.5, 0.5], progress }: { at?: readonly [number, number]; progress: number }): Effect {
+    if (!Array.isArray(at) || at.length !== 2) {
+      throw new Error(`Fx.shockwave: at must be [x, y] as parts of the layer, got ${String(at)}`);
+    }
+    return wgsl("head", SHOCKWAVE_WGSL, [
+      field("center", "vec2f", [number("Fx.shockwave", "at x", at[0], -2, 3), number("Fx.shockwave", "at y", at[1], -2, 3)]),
+      field("progress", "f32", number("Fx.shockwave", "progress", progress, 0, 1)),
+    ]);
   },
   pixelate(size: number = 16): Effect {
     return wgsl(
@@ -884,6 +1822,11 @@ fn F.run(uv: vec2f) -> vec4f {
       ],
     );
   },
+  meshWarp({ columns, rows, offsets }: MeshWarpOptions): Effect {
+    const across = integer("Fx.meshWarp", "columns", columns, 1, 8);
+    const down = integer("Fx.meshWarp", "rows", rows, 1, 8);
+    return wgsl("head", meshWarpSource(across, down), meshOffsets(across, down, offsets));
+  },
   crt({ curvature = 0.12, scanlines = 0.2, vignette = 0.5 }: { curvature?: number; scanlines?: number; vignette?: number } = {}): Effect {
     const barrel = `
 fn F.run(uv: vec2f) -> vec4f {
@@ -976,9 +1919,7 @@ fn F.run(uv: vec2f) -> vec4f {
     );
   },
   bloom({ intensity = 0.8, threshold = 0.6, radius = 14 }: { intensity?: number; threshold?: number; radius?: number } = {}): Effect {
-    return wgsl(
-      "head",
-      `
+    const functions = `
 fn F.run(uv: vec2f) -> vec4f {
   let c = fx_premul(sample_content(uv));
   var glow = vec3f(0.0);
@@ -993,12 +1934,15 @@ fn F.run(uv: vec2f) -> vec4f {
   let a = clamp(c.a + max(g.r, max(g.g, g.b)) * (1.0 - c.a), 0.0, 1.0);
   return fx_unpremul(vec4f(min(c.rgb + g, vec3f(a)), a));
 }
-`,
+`;
+    return averaging(
+      functions,
       [
         field("intensity", "f32", number("Fx.bloom", "intensity", intensity, 0, 10)),
         field("threshold", "f32", number("Fx.bloom", "threshold", threshold, 0, 1)),
         field("radius", "f32", number("Fx.bloom", "radius", radius, 0, 1000)),
       ],
+      functions.replace("vec3f(U.threshold)", "fx_decode(vec3f(U.threshold))"),
     );
   },
   sharpen(amount: number = 0.6): Effect {
@@ -1019,8 +1963,7 @@ fn F.run(uv: vec2f) -> vec4f {
     );
   },
   zoomBlur({ strength = 0.2, x = 0.5, y = 0.5 }: { strength?: number; x?: number; y?: number } = {}): Effect {
-    return wgsl(
-      "head",
+    return averaging(
       `
 fn F.run(uv: vec2f) -> vec4f {
   var sum = vec4f(0.0);
@@ -1038,7 +1981,7 @@ fn F.run(uv: vec2f) -> vec4f {
     );
   },
   lut({ cube, intensity = 1 }: { cube: string; intensity?: number }): Effect {
-    return solo(lutOf(cube), [field("intensity", "f32", number("Fx.lut", "intensity", intensity, 0, 1))]);
+    return lutOf(cube)(number("Fx.lut", "intensity", intensity, 0, 1));
   },
   levels({ black = 0, white = 1, gamma = 1, outBlack = 0, outWhite = 1 }: { black?: number; white?: number; gamma?: number; outBlack?: number; outWhite?: number } = {}): Effect {
     const low = number("Fx.levels", "black", black, 0, 1);
@@ -1061,6 +2004,27 @@ fn F.run(c: vec4f, uv: vec2f) -> vec4f {
         field("outWhite", "f32", number("Fx.levels", "outWhite", outWhite, 0, 1)),
       ],
     );
+  },
+  cdl({ slope = [1, 1, 1], offset = [0, 0, 0], power = [1, 1, 1], saturation = 1 }: { slope?: Triple; offset?: Triple; power?: Triple; saturation?: number } = {}): Effect {
+    return wgsl("color", CDL_WGSL, [
+      field("slope", "vec4f", triple("Fx.cdl", "slope", slope, 0, 10)),
+      field("offset", "vec4f", triple("Fx.cdl", "offset", offset, -1, 1)),
+      field("power", "vec4f", triple("Fx.cdl", "power", power, 0.1, 10)),
+      field("saturation", "f32", number("Fx.cdl", "saturation", saturation, 0, 4)),
+    ]);
+  },
+  curves({ master, red, green, blue }: { master?: Curve; red?: Curve; green?: Curve; blue?: Curve } = {}): Effect {
+    const table = curveTable(master, [["red", red], ["green", green], ["blue", blue]]);
+    return solo(lutSource(table), [field("intensity", "f32", 1)]);
+  },
+  hsl({ hue = [0, 360], soft = 20, saturation = 0, lightness = 0, hueShift = 0 }: { hue?: CurvePoint; soft?: number; saturation?: number; lightness?: number; hueShift?: number } = {}): Effect {
+    return wgsl("color", HSL_WGSL, [
+      field("range", "vec2f", hueRange(hue)),
+      field("soft", "f32", number("Fx.hsl", "soft", soft, 0, 180)),
+      field("saturation", "f32", number("Fx.hsl", "saturation", saturation, -1, 1)),
+      field("lightness", "f32", number("Fx.hsl", "lightness", lightness, -1, 1)),
+      field("shift", "f32", number("Fx.hsl", "hueShift", hueShift, -180, 180)),
+    ]);
   },
   vibrance({ amount = 0.5 }: { amount?: number } = {}): Effect {
     return wgsl(
@@ -1199,6 +2163,8 @@ type ShaderPass = {
   readonly slots: readonly Slot[];
   readonly usesTime: boolean;
   readonly usesRate: boolean;
+  readonly map?: () => JSX.Element;
+  readonly band?: Band;
 };
 
 type CssPass = { readonly kind: "css"; readonly indices: readonly number[] };
@@ -1209,14 +2175,14 @@ function isEffect(value: unknown): value is Effect {
   return typeof value === "object" && value !== null && Array.isArray((value as { steps?: unknown }).steps);
 }
 
-function stepsOf(chain: readonly Effect[], forSplit = false): EffectStep[] {
+function stepsOf(chain: readonly Effect[], forSplit = false, linear = false): EffectStep[] {
   if (!Array.isArray(chain)) throw new Error(`<Effects>: chain must be an array of effects, got ${String(chain)}`);
   return chain.flatMap((effect, item) => {
     if (!isEffect(effect)) throw new Error(`<Effects>: chain item ${item} is not an effect; build it with Fx, such as Fx.blur(4)`);
-    if (!forSplit) return effect.steps;
-    return effect.steps.flatMap((step): readonly EffectStep[] =>
-      step.kind === "css" && step.splitSteps !== undefined ? step.splitSteps : [step],
-    );
+    return effect.steps.flatMap((step): readonly EffectStep[] => {
+      if (step.kind !== "css") return [step];
+      return (linear ? step.lightSteps : undefined) ?? (forSplit ? step.splitSteps : undefined) ?? [step];
+    });
   });
 }
 
@@ -1238,9 +2204,9 @@ function planPasses(steps: readonly EffectStep[], hasSplit = false): number[][] 
   const overhead: FieldType[] = hasSplit ? ["f32", "f32", "f32", "f32"] : ["f32", "f32"];
   steps.forEach((step, index) => {
     const css = step.kind === "css";
-    const stepTypes: FieldType[] = step.kind === "css" ? [] : step.fields.map((item) => item.wgsl);
+    const stepTypes: FieldType[] = step.kind === "css" || step.kind === "program" ? [] : step.fields.map((item) => item.wgsl);
     const fits = uniformBytes([...types, ...stepTypes, ...overhead]) <= UNIFORM_LIMIT;
-    if (group.length > 0 && (css !== groupIsCss || step.kind === "head" || !fits || groupAlone)) {
+    if (group.length > 0 && (css !== groupIsCss || step.kind === "head" || step.kind === "program" || !fits || groupAlone)) {
       plan.push(group);
       group = [];
       types = [];
@@ -1252,23 +2218,30 @@ function planPasses(steps: readonly EffectStep[], hasSplit = false): number[][] 
     group.push(index);
     types.push(...stepTypes);
     groupIsCss = css;
-    groupAlone = step.kind !== "css" && step.alone === true;
+    groupAlone = step.kind === "program" || (step.kind !== "css" && step.alone === true);
   });
   if (group.length > 0) plan.push(group);
   return plan;
 }
 
-function shaderPass(steps: readonly EffectStep[], indices: readonly number[], hasSplit = false): ShaderPass {
+function shaderPass(steps: readonly EffectStep[], indices: readonly number[], hasSplit = false, linear = false): ShaderPass {
+  const only = steps[indices[0]];
+  if (only.kind === "program") return programPass(only, indices[0], hasSplit);
   const declarations: string[] = [];
   const slots: Slot[] = [];
   let body = "";
+  let lit = false;
   for (const index of indices) {
     const step = steps[index];
-    if (step.kind === "css") throw new Error(`<Effects>: a css filter cannot share a shader pass`);
+    if (step.kind === "css" || step.kind === "program") {
+      throw new Error(`<Effects>: a css filter or a custom program cannot share a shader pass`);
+    }
     const names = new Set(step.fields.map((item) => item.name));
-    body += step.functions
+    const light = linear ? step.light : undefined;
+    lit ||= light !== undefined;
+    body += (light ?? step.functions)
       .replace(/\bF\.(\w+)/g, (_match, name: string) => `fx${index}_${name}`)
-      .replace(/\bsample_content\(/g, "fx_sample(")
+      .replace(/\bsample_content\(/g, light === undefined ? "fx_sample(" : "fx_light(")
       .replace(/\bU\.(\w+)/g, (_match, name: string) => {
         if (name === "frame" || name === "fps") return `uniforms.${name}`;
         if (!names.has(name)) throw new Error(`<Effects>: an effect reads the uniform ${name}, which it does not declare`);
@@ -1294,20 +2267,24 @@ function shaderPass(steps: readonly EffectStep[], indices: readonly number[], ha
       "  if (!fx_active) { return sample_content(uv); }",
     );
   }
-  lines.push(steps[first].kind === "head" ? `  var c = fx${first}_run(uv);` : "  var c = sample_content(uv);");
+  if (lit) {
+    lines.push(`  let averaged = fx${first}_run(uv);`, "  var c = vec4f(fx_encode(averaged.rgb), averaged.a);");
+  } else {
+    lines.push(steps[first].kind === "head" ? `  var c = fx${first}_run(uv);` : "  var c = sample_content(uv);");
+  }
   for (const index of indices) {
     if (steps[index].kind === "color") lines.push(`  c = fx${index}_run(c, uv);`);
   }
   const sampler = hasSplit ? SPLIT_SAMPLE : SAMPLE;
-  const source = `${PRELUDE}\n${struct}${sampler}\n${body}\nfn shade(uv: vec2f) -> vec4f {\n${lines.join("\n")}\n  return c;\n}\n`;
+  const source = `${PRELUDE}\n${struct}${sampler}${lit ? LIGHT_SAMPLE : ""}\n${body}\nfn shade(uv: vec2f) -> vec4f {\n${lines.join("\n")}\n  return c;\n}\n`;
   return { kind: "shader", source, slots, usesTime, usesRate };
 }
 
-function passesOf(chain: readonly Effect[], time: AnimatedNode | undefined, hasSplit = false): Pass[] {
-  const steps = stepsOf(chain, hasSplit);
+function passesOf(chain: readonly Effect[], time: AnimatedNode | undefined, hasSplit = false, linear = false): Pass[] {
+  const steps = stepsOf(chain, hasSplit, linear);
   return planPasses(steps, hasSplit).map((indices): Pass => {
     if (steps[indices[0]].kind === "css") return { kind: "css", indices };
-    const pass = shaderPass(steps, indices, hasSplit);
+    const pass = shaderPass(steps, indices, hasSplit, linear);
     if (pass.usesTime && time === undefined) {
       throw new Error("<Effects>: a time-based effect must render inside a <Composition>");
     }
@@ -1315,16 +2292,16 @@ function passesOf(chain: readonly Effect[], time: AnimatedNode | undefined, hasS
   });
 }
 
-function stepsAt(chain: readonly Effect[], count: number, hasSplit = false): EffectStep[] {
-  const steps = stepsOf(chain, hasSplit);
+function stepsAt(chain: readonly Effect[], count: number, hasSplit = false, linear = false): EffectStep[] {
+  const steps = stepsOf(chain, hasSplit, linear);
   if (steps.length !== count) {
     throw new Error(`<Effects>: the chain changed from ${count} to ${steps.length} steps; keep the same effects in the same order`);
   }
   return steps;
 }
 
-function filterOf(chain: readonly Effect[], pass: CssPass, count: number): string {
-  const steps = stepsAt(chain, count);
+function filterOf(chain: readonly Effect[], pass: CssPass, count: number, linear: boolean): string {
+  const steps = stepsAt(chain, count, false, linear);
   return pass.indices
     .map((index) => {
       const step = steps[index];
@@ -1363,15 +2340,17 @@ function uniformsOf(
   fps: number,
   count: number,
   splitSpec?: SplitSpec,
+  linear = false,
 ): Uniforms {
-  const steps = stepsAt(chain, count, splitSpec !== undefined);
+  const steps = stepsAt(chain, count, splitSpec !== undefined, linear);
   const uniforms: Uniforms = {};
   for (const slot of pass.slots) {
     const step = steps[slot.index];
-    if (step.kind === "css" || step.functions !== slot.functions) {
+    if (step.kind === "css" || keyOf(step) !== slot.functions) {
       throw new Error(`<Effects>: chain step ${slot.index} changed between frames; keep the same effects in the same order`);
     }
-    for (const item of step.fields) uniforms[`fx${slot.index}_${item.name}`] = item.value;
+    if (step.kind === "program") Object.assign(uniforms, step.uniforms);
+    else for (const item of step.fields) uniforms[`fx${slot.index}_${item.name}`] = item.value;
   }
   if (pass.usesTime && time !== undefined) uniforms.frame = time;
   if (pass.usesRate) uniforms.fps = fps;
@@ -1388,6 +2367,7 @@ export type EffectsProps = {
   chain: readonly Effect[];
   split?: number | (() => number | undefined);
   splitSide?: EffectsSplitSide;
+  linear?: boolean;
   style?: ViewStyle;
   children?: JSX.Element;
 };
@@ -1399,19 +2379,33 @@ export function Effects(props: EffectsProps) {
   const hasSplit = props.split !== undefined;
   if (props.splitSide !== undefined) splitSideValue(props.splitSide);
   if (hasSplit) splitSpecOf(props.split, props.splitSide);
-  const count = stepsOf(props.chain, hasSplit).length;
+  const linear = props.linear ?? false;
+  if (typeof linear !== "boolean") throw new Error(`<Effects>: linear must be true or false, got ${String(linear)}`);
+  const mounted = stepsOf(props.chain, hasSplit, linear);
+  for (const step of mounted) {
+    if (step.kind === "program") {
+      checkWgsl("Fx.custom", stacked(step) ? stackedProgram(step.source) : step.source, step.uniforms);
+    }
+  }
+  const count = mounted.length;
+  const passes = passesOf(props.chain, time, hasSplit, linear);
+  if (hasSplit) {
+    for (const pass of passes) {
+      if (pass.kind === "shader" && mounted[pass.slots[0].index].kind === "program") checkWgsl("Fx.custom", pass.source);
+    }
+  }
   let content = props.children;
-  for (const pass of passesOf(props.chain, time, hasSplit)) {
+  for (const pass of passes) {
     content =
       pass.kind === "css"
-        ? cssLayer(props, pass, count, content)
-        : shaderLayer(props, pass, count, time, fps, hasSplit, content);
+        ? cssLayer(props, pass, count, linear, content)
+        : shaderLayer(props, pass, count, time, fps, hasSplit, linear, content);
   }
   return <View style={{ ...FILL, ...props.style }}>{content}</View>;
 }
 
-function cssLayer(props: EffectsProps, pass: CssPass, count: number, content: JSX.Element): JSX.Element {
-  return <View style={{ ...FILL, filter: filterOf(props.chain, pass, count) }}>{content}</View>;
+function cssLayer(props: EffectsProps, pass: CssPass, count: number, linear: boolean, content: JSX.Element): JSX.Element {
+  return <View style={{ ...FILL, filter: filterOf(props.chain, pass, count, linear) }}>{content}</View>;
 }
 
 function shaderLayer(
@@ -1421,11 +2415,36 @@ function shaderLayer(
   time: AnimatedNode | undefined,
   fps: number,
   hasSplit: boolean,
+  linear: boolean,
   content: JSX.Element,
 ): JSX.Element {
   const splitSpec = (): SplitSpec | undefined => (hasSplit ? splitSpecOf(props.split, props.splitSide) : undefined);
+  const Picture = pass.map;
+  if (Picture !== undefined && pass.band !== undefined) {
+    return (
+      <Banded
+        source={pass.source}
+        uniforms={uniformsOf(props.chain, pass, time, fps, count, splitSpec(), linear)}
+        band={pass.band}
+        style={FILL}
+        content={content}
+        picture={<Picture />}
+      />
+    );
+  }
+  if (Picture !== undefined) {
+    return (
+      <Stacked
+        source={pass.source}
+        uniforms={uniformsOf(props.chain, pass, time, fps, count, splitSpec(), linear)}
+        style={FILL}
+        content={content}
+        picture={<Picture />}
+      />
+    );
+  }
   return (
-    <ShaderEffect source={pass.source} uniforms={uniformsOf(props.chain, pass, time, fps, count, splitSpec())} style={FILL}>
+    <ShaderEffect source={pass.source} uniforms={uniformsOf(props.chain, pass, time, fps, count, splitSpec(), linear)} style={FILL}>
       {content}
     </ShaderEffect>
   );
@@ -2150,6 +3169,59 @@ fn shade(uv: vec2f) -> vec4f {
 `,
 );
 
+const VOLUME_FIELDS = "  speed: f32,\n  scale: f32,\n  density: f32,\n  seed: f32,\n  palette: array<vec4f, 4>,";
+
+const VOLUME_HELPERS = String.raw`
+fn volume_point(uv: vec2f) -> vec2f {
+  let shift = vec2f(fx_hash(vec2f(uniforms.seed, 1.0)), fx_hash(vec2f(uniforms.seed, 2.0))) * 64.0;
+  return uv * vec2f(nsh.size.x / nsh.size.y, 1.0) * uniforms.scale + shift;
+}
+`;
+
+const FIRE = fillSource(
+  VOLUME_FIELDS,
+  `${VOLUME_HELPERS}${String.raw`
+fn shade(uv: vec2f) -> vec4f {
+  let t = uniforms.frame / uniforms.fps * uniforms.speed;
+  let p = volume_point(uv) * vec2f(1.6, 1.0);
+  let warp = vec2f(fx_fbm(p + vec2f(0.0, t * 1.3)), fx_fbm(p + vec2f(5.2, 1.3 + t * 1.7)));
+  let n = fx_fbm(p + warp + vec2f(0.0, t * 2.4));
+  let heat = clamp((n - 0.5) * 1.8 + 0.35 + uniforms.density - (1.0 - uv.y) * 1.5, 0.0, 1.0);
+  let alpha = smoothstep(0.02, 0.35, heat) * smoothstep(0.03, 0.25, uv.y);
+  return vec4f(fill_ramp(heat), alpha);
+}
+`}`,
+);
+
+const SMOKE = fillSource(
+  VOLUME_FIELDS,
+  `${VOLUME_HELPERS}${String.raw`
+fn shade(uv: vec2f) -> vec4f {
+  let t = uniforms.frame / uniforms.fps * uniforms.speed;
+  let p = volume_point(uv);
+  let warp = vec2f(fx_fbm(p + vec2f(t * 0.2, t * 0.5)), fx_fbm(p + vec2f(5.2 - t * 0.15, 1.3 + t * 0.4)));
+  let n = fx_fbm(p + 1.6 * warp + vec2f(0.0, t * 0.7));
+  let edge = 0.62 - 0.35 * uniforms.density;
+  let alpha = smoothstep(edge, edge + 0.3, n) * smoothstep(0.0, 0.4, uv.y);
+  return vec4f(fill_ramp(n * 1.6 - 0.4), alpha);
+}
+`}`,
+);
+
+const CLOUDS = fillSource(
+  VOLUME_FIELDS,
+  `${VOLUME_HELPERS}${String.raw`
+fn shade(uv: vec2f) -> vec4f {
+  let t = uniforms.frame / uniforms.fps * uniforms.speed;
+  let p = volume_point(uv) * vec2f(1.0, 1.8) + vec2f(t * 0.25, 0.0);
+  let warp = vec2f(fx_fbm(p + vec2f(t * 0.06, 0.0)), fx_fbm(p + vec2f(5.2, 1.3 - t * 0.05)));
+  let n = fx_fbm(p + 1.2 * warp);
+  let edge = 0.65 - 0.4 * uniforms.density;
+  return vec4f(fill_ramp(smoothstep(edge, edge + 0.4, n)), smoothstep(edge, edge + 0.3, n));
+}
+`}`,
+);
+
 export type FillOptions = { colors?: readonly string[]; speed?: number; style?: ViewStyle };
 
 const PALETTE_SIZE = 4;
@@ -2339,6 +3411,40 @@ export function Waves(props: WavesProps) {
   );
 }
 
+export type FireProps = FillOptions & { scale?: number; density?: number; seed?: number };
+export type SmokeProps = FireProps;
+export type CloudsProps = FireProps;
+
+function volumeFill(who: string, source: string, props: FireProps, scale: number, colors: readonly string[]) {
+  return (
+    <FillBox
+      source={source}
+      uniforms={{
+        frame: timeOf(who),
+        fps: ConfigContext().fps,
+        speed: number(who, "speed", props.speed ?? 1, -20, 20),
+        scale: number(who, "scale", props.scale ?? scale, 0.05, 100),
+        density: number(who, "density", props.density ?? 0.5, 0, 1),
+        seed: integer(who, "seed", props.seed ?? 1, 0, 100000),
+        palette: paletteOf(who, props.colors, colors),
+      }}
+      style={props.style}
+    />
+  );
+}
+
+export function Fire(props: FireProps) {
+  return volumeFill("<Fire>", FIRE, props, 3, ["#7f1d1d", "#ea580c", "#fbbf24", "#fef9c3"]);
+}
+
+export function Smoke(props: SmokeProps) {
+  return volumeFill("<Smoke>", SMOKE, props, 3, ["#374151", "#6b7280", "#9ca3af", "#d1d5db"]);
+}
+
+export function Clouds(props: CloudsProps) {
+  return volumeFill("<Clouds>", CLOUDS, props, 2.5, ["#94a3b8", "#cbd5e1", "#f1f5f9", "#ffffff"]);
+}
+
 export type NoiseFillProps = FillOptions & { scale?: number; seed?: number };
 
 export function NoiseFill(props: NoiseFillProps) {
@@ -2395,11 +3501,6 @@ function unit(seed: number, index: number, salt: number): number {
 
 function wrap(value: number): number {
   return value - Math.floor(value);
-}
-
-function drift(velocity: number, acceleration: number, damping: number, age: number): number {
-  const settle = (1 - Math.exp(-damping * age)) / damping;
-  return (acceleration / damping) * age + (velocity - acceleration / damping) * settle;
 }
 
 function cycleAge(time: number, period: number, seed: number, index: number): { cycle: number; age: number } {
@@ -2712,6 +3813,134 @@ function embersPainter(who: string, options: EmbersProps): Painter {
     cx.globalAlpha = 1;
     cx.globalCompositeOperation = "source-over";
   };
+}
+
+export type EmitterProps = {
+  rate?: number;
+  life?: number;
+  origin?: XY | ((frame: number) => XY);
+  speed?: number | readonly [number, number];
+  angle?: number;
+  spread?: number;
+  gravity?: number;
+  drag?: number;
+  turbulence?: { scale: number; strength: number };
+  toward?: XY & { strength: number };
+  size?: number | readonly [number, number];
+  colors?: readonly string[];
+  opacity?: number | readonly [number, number];
+  shape?: "circle" | "square" | "streak";
+  image?: string | ImageAsset;
+  seed?: Seed;
+  style?: ViewStyle;
+};
+
+const MAX_EMITTED = 5000;
+const STREAK_SECONDS = 0.05;
+const FAR = 1000000;
+
+function pairOf(label: string, value: number | readonly [number, number], min: number, max: number): [number, number] {
+  const [first, second] = typeof value === "number" ? [value, value] : value;
+  return [number("<Emitter>", label, first, min, max), number("<Emitter>", label, second, min, max)];
+}
+
+function pointOf(label: string, point: XY): XY {
+  return {
+    x: number("<Emitter>", `${label} x`, point.x, -FAR, FAR),
+    y: number("<Emitter>", `${label} y`, point.y, -FAR, FAR),
+  };
+}
+
+function emitterPainter(props: EmitterProps, fps: number): Painter {
+  const who = "<Emitter>";
+  const rate = number(who, "rate", props.rate ?? 60, 0.01, 100000);
+  const life = number(who, "life", props.life ?? 2, 0.01, 600);
+  if (rate * life > MAX_EMITTED) {
+    throw new Error(`${who}: rate x life must be at most ${MAX_EMITTED} particles, got ${rate * life}`);
+  }
+  const [slow, fast] = pairOf("speed", props.speed ?? [120, 320], 0, 100000);
+  const angle = number(who, "angle", props.angle ?? -90, -36000, 36000);
+  const spread = number(who, "spread", props.spread ?? 40, 0, 360);
+  const gravity = number(who, "gravity", props.gravity ?? 0, -100000, 100000);
+  const drag = number(who, "drag", props.drag ?? 0, 0, 100);
+  const [bornSize, endSize] = pairOf("size", props.size ?? [10, 0], 0, 10000);
+  const [bornAlpha, endAlpha] = pairOf("opacity", props.opacity ?? [1, 0], 0, 1);
+  const colors = particleColors(who, props.colors, ["#ffffff"]);
+  const shape = props.shape ?? "circle";
+  if (shape !== "circle" && shape !== "square" && shape !== "streak") {
+    throw new Error(`${who}: shape must be circle, square or streak, got ${String(shape)}`);
+  }
+  const turbulence = props.turbulence && {
+    scale: number(who, "turbulence scale", props.turbulence.scale, 0, 1000),
+    strength: number(who, "turbulence strength", props.turbulence.strength, -100000, 100000),
+  };
+  const toward = props.toward && {
+    ...pointOf("toward", props.toward),
+    strength: number(who, "toward strength", props.toward.strength, 0, 1),
+  };
+  const seed = props.seed ?? 1;
+  const pick = typeof seed === "string" ? hashSeed(seed) : integer(who, "seed", seed, 0, 2147483647);
+  const { origin, image } = props;
+  return (cx, width, height, time) => {
+    const last = Math.floor(time * rate) + 1;
+    for (let index = Math.max(0, Math.floor((time - life) * rate)); index <= last; index++) {
+      const born = index / rate;
+      const age = time - born;
+      if (age < 0 || age >= life) continue;
+      const start = pointOf(
+        "origin",
+        typeof origin === "function" ? origin(born * fps) : (origin ?? { x: width / 2, y: height / 2 }),
+      );
+      const heading = ((angle + (unit(pick, index, 1) - 0.5) * spread) * Math.PI) / 180;
+      const launch = slow + (fast - slow) * unit(pick, index, 2);
+      const at = (when: number): XY => {
+        let x = start.x + drift(Math.cos(heading) * launch, 0, drag, when);
+        let y = start.y + drift(Math.sin(heading) * launch, gravity, drag, when);
+        if (turbulence) {
+          const swirl = curlNoise2D(x * turbulence.scale, y * turbulence.scale, { z: when, seed });
+          const reach = turbulence.strength * (when / life);
+          x += swirl.x * reach;
+          y += swirl.y * reach;
+        }
+        if (toward) {
+          const u = when / life;
+          const pull = toward.strength * u * u * (3 - 2 * u);
+          x += (toward.x - x) * pull;
+          y += (toward.y - y) * pull;
+        }
+        return { x, y };
+      };
+      const u = age / life;
+      const size = bornSize + (endSize - bornSize) * u;
+      const alpha = bornAlpha + (endAlpha - bornAlpha) * u;
+      if (size <= 0 || alpha <= 0) continue;
+      const color = colors[Math.floor(unit(pick, index, 3) * colors.length)];
+      const head = at(age);
+      cx.globalAlpha = alpha;
+      if (image !== undefined) {
+        cx.drawImage(image, head.x - size / 2, head.y - size / 2, size, size);
+      } else if (shape === "square") {
+        cx.fillStyle = color;
+        cx.fillRect(head.x - size / 2, head.y - size / 2, size, size);
+      } else if (shape === "streak") {
+        const tail = at(Math.max(0, age - STREAK_SECONDS));
+        cx.strokeStyle = color;
+        cx.lineCap = "round";
+        cx.lineWidth = size;
+        cx.beginPath();
+        cx.moveTo(tail.x, tail.y);
+        cx.lineTo(head.x, head.y);
+        cx.stroke();
+      } else {
+        disc(cx, head.x, head.y, size / 2, color, alpha);
+      }
+    }
+    cx.globalAlpha = 1;
+  };
+}
+
+export function Emitter(props: EmitterProps) {
+  return <ParticleLayer paint={emitterPainter(props, ConfigContext().fps)} style={props.style} />;
 }
 
 export function Confetti(props: ConfettiProps) {

@@ -1,0 +1,32 @@
+{
+  "$schema": "https://ui.shadcn.com/schema/registry-item.json",
+  "name": "step-badge",
+  "type": "registry:component",
+  "title": "Step badges",
+  "description": "Numbered markers placed on a screenshot, popping in one after another.",
+  "files": [
+    {
+      "path": "step-badge.tsx",
+      "type": "registry:component"
+    }
+  ],
+  "registryDependencies": [],
+  "meta": {
+    "version": "1.0.0",
+    "license": "MIT",
+    "maintainer": "supermotion",
+    "released": "2026-12-24",
+    "engine": "0.1.0",
+    "plain": [
+      "number the steps on screen",
+      "one two three markers",
+      "show the order to click",
+      "numbered dots on a screenshot"
+    ],
+    "technical": [
+      "step marker",
+      "hotspot"
+    ],
+    "example": "<StepBadge steps={[{ x: 0.3, y: 0.4, label: \"Open\" }, { x: 0.6, y: 0.6, label: \"Save\" }]} />"
+  }
+}

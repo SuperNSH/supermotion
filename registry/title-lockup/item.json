@@ -1,0 +1,32 @@
+{
+  "$schema": "https://ui.shadcn.com/schema/registry-item.json",
+  "name": "title-lockup",
+  "type": "registry:component",
+  "title": "Title lockup",
+  "description": "A small label, a headline and a subline that build in order.",
+  "files": [
+    {
+      "path": "title-lockup.tsx",
+      "type": "registry:component"
+    }
+  ],
+  "registryDependencies": [],
+  "meta": {
+    "version": "1.0.0",
+    "license": "MIT",
+    "maintainer": "supermotion",
+    "released": "2026-12-24",
+    "engine": "0.1.0",
+    "plain": [
+      "title with a small label above",
+      "headline and subtitle",
+      "opening title card",
+      "heading that builds in steps"
+    ],
+    "technical": [
+      "title lockup",
+      "kicker headline"
+    ],
+    "example": "<TitleLockup label=\"New release\" headline=\"Faster renders\" subline=\"Same pixels every time\" />"
+  }
+}

@@ -3,6 +3,8 @@ import { Canvas, Image, Path2D, Text, View, type CanvasRenderingContext2D, type 
 import { graphemes } from "./graphemes";
 import { ConfigContext, FrameContext, rootFrame, type VideoConfig } from "./host";
 import { Easing, spring, type SpringConfig } from "./math";
+import { useIcon, type IconDrawing } from "./icons";
+import { parsePath, pathLength } from "./path";
 import { ambientStyle, toBlockTheme, useTheme } from "./styles";
 
 export type BlockTheme = {
@@ -169,6 +171,10 @@ function unitOf(config: VideoConfig): (points: number) => number {
   return (points) => Math.round(points * scale);
 }
 
+export function useUnit(): (points: number) => number {
+  return unitOf(ConfigContext());
+}
+
 const clamp01 = (value: number): number => Math.min(1, Math.max(0, value));
 
 function ramp(frame: number, start: number, length: number): number {
@@ -220,6 +226,11 @@ function wordsOf(component: string, prop: string, value: unknown): string[] {
   return textOf(component, prop, value).trim().split(/\s+/);
 }
 
+function smoothstep(value: number): number {
+  const t = Math.min(1, Math.max(0, value));
+  return t * t * (3 - 2 * t);
+}
+
 function positionAt(path: CursorPoint[], frame: number): CursorPoint {
   const first = path[0];
   const last = path[path.length - 1];
@@ -230,7 +241,7 @@ function positionAt(path: CursorPoint[], frame: number): CursorPoint {
   const from = path[index - 1];
   const to = path[index];
   const t = (frame - from.frame) / (to.frame - from.frame);
-  const eased = t * t * (3 - 2 * t);
+  const eased = smoothstep(t);
   return { frame, x: from.x + (to.x - from.x) * eased, y: from.y + (to.y - from.y) * eased };
 }
 
@@ -660,6 +671,7 @@ export function qrMatrix(value: string, ecc: QrEcc = "M"): boolean[][] {
 }
 
 export type IconProps = BlockBase & {
+  name?: string;
   path?: string;
   svg?: string;
   size?: number;
@@ -669,6 +681,10 @@ export type IconProps = BlockBase & {
   drawFrames?: number;
 };
 
+function pathOnly(path: string): () => IconDrawing {
+  return () => ({ path, dots: [] });
+}
+
 export function Icon(props: IconProps) {
   const parent = FrameContext();
   const config = ConfigContext();
@@ -676,8 +692,8 @@ export function Icon(props: IconProps) {
   const theme = resolveTheme("Icon", props.theme);
   const color = props.color ?? theme.foreground;
   rgbaOf("Icon", "color", color);
-  if ((props.path === undefined) === (props.svg === undefined)) {
-    fail("Icon", "give exactly one of path (SVG path data in a 24-unit box) or svg (markup)");
+  if ([props.name, props.path, props.svg].filter((source) => source !== undefined).length !== 1) {
+    fail("Icon", "give exactly one of name (a Lucide icon), path (SVG path data in a 24-unit box) or svg (markup)");
   }
   const size = px(numberOf("Icon", "size", props.size ?? 64, 1, Infinity));
   const duration = durationOf("Icon", props.durationInFrames);
@@ -692,14 +708,19 @@ export function Icon(props: IconProps) {
       />
     );
   }
-  const path = textOf("Icon", "path", props.path);
+  const named = props.name !== undefined;
+  const drawing = named ? useIcon(textOf("Icon", "name", props.name)) : pathOnly(textOf("Icon", "path", props.path));
   const progress = () => (drawFrames > 0 ? ramp(parent.frame(), 0, drawFrames) : 1);
+  const filled = props.filled === true;
   let iconShape: Path2D | null = null;
+  let longestLine: number | null = null;
   return (
     <Canvas
-      style={{ width: size, height: size, opacity: leave(parent.frame(), duration), ...props.style }}
+      style={{ width: size, height: size, opacity: leave(parent.frame(), duration) * (filled ? progress() : 1), ...props.style }}
       draw={(context, canvas) => {
-        const shape = (iconShape ??= new Path2D(path));
+        const drawn = drawing();
+        if (drawn === null) return;
+        const shape = (iconShape ??= new Path2D(drawn.path));
         context.save();
         context.scale(canvas.width / 24, canvas.height / 24);
         context.strokeStyle = color;
@@ -707,15 +728,21 @@ export function Icon(props: IconProps) {
         context.lineWidth = strokeWidth;
         context.lineCap = "round";
         context.lineJoin = "round";
-        if (props.filled === true) {
-          context.globalAlpha = progress();
+        if (filled) {
           context.fill(shape);
+          if (named) context.stroke(shape);
         } else {
           if (progress() < 1) {
-            context.setLineDash([4000, 4000]);
-            context.lineDashOffset = 4000 * (1 - progress());
+            const longest = (longestLine ??= Math.max(...parsePath(drawn.path).map((line) => pathLength([line]))));
+            context.setLineDash([longest, longest]);
+            context.lineDashOffset = longest * (1 - progress());
           }
           context.stroke(shape);
+        }
+        for (const [x, y, radius] of drawn.dots) {
+          context.beginPath();
+          context.arc(x, y, (radius + strokeWidth / 2) * (filled ? 1 : progress()), 0, 2 * Math.PI);
+          context.fill();
         }
         context.restore();
       }}
@@ -1252,21 +1279,40 @@ export function BrowserFrame(props: BrowserFrameProps) {
 
 export type PhoneFrameProps = Omit<BlockBase, "theme"> & {
   theme?: ChromeTheme | Partial<BlockTheme>;
+  variant?: "notch" | "island" | "punch-hole";
   children?: JSX.Element;
 };
 
-export function PhoneFrame(props: PhoneFrameProps) {
+export type TabletFrameProps = Omit<BlockBase, "theme"> & {
+  theme?: ChromeTheme | Partial<BlockTheme>;
+  children?: JSX.Element;
+};
+
+const PHONE_VARIANTS = ["notch", "island", "punch-hole"];
+const DEVICE_BORDER = 2;
+
+type DeviceBody = {
+  component: string;
+  width: number;
+  height: number;
+  bezel: number;
+  radius: number;
+  screenRadius: number;
+  mode: "dark" | "light";
+  durationInFrames?: number;
+  style?: ViewStyle;
+  screen?: JSX.Element;
+  screenFit?: ViewStyle;
+  cutout: ViewStyle;
+};
+
+function DeviceShell(props: DeviceBody) {
   const parent = FrameContext();
   const config = ConfigContext();
-  const { mode } = resolveChrome("PhoneFrame", props.theme);
-  const dark = mode === "dark";
+  const dark = props.mode === "dark";
   const ambient = ambientStyle();
-  const duration = durationOf("PhoneFrame", props.durationInFrames);
-  const height = Math.round(config.height * 0.82);
-  const width = Math.round(height * (9 / 19.5));
-  const bezel = Math.round(width * 0.035);
-  const notchWidth = Math.round(width * 0.3);
-  const notchHeight = Math.round(width * 0.085);
+  const duration = durationOf(props.component, props.durationInFrames);
+  const { width, height, bezel } = props;
   const bezelBg = dark ? "#0b0f19" : "#e2e8f0";
   const borderColor = dark ? "rgba(255, 255, 255, 0.12)" : "rgba(15, 23, 42, 0.16)";
   const screenBg = dark
@@ -1274,7 +1320,6 @@ export function PhoneFrame(props: PhoneFrameProps) {
     : ambient !== null && luminanceOf(ambient.palette.surface) > 0.5
       ? ambient.palette.surface
       : "#ffffff";
-  const notchBg = dark ? "#000000" : "#0f172a";
   const shadow = dark
     ? `0 ${Math.round(height * 0.04)}px ${Math.round(height * 0.09)}px rgba(0, 0, 0, 0.55)`
     : `0 ${Math.round(height * 0.03)}px ${Math.round(height * 0.07)}px rgba(15, 23, 42, 0.18)`;
@@ -1284,9 +1329,9 @@ export function PhoneFrame(props: PhoneFrameProps) {
         width,
         height,
         padding: bezel,
-        borderRadius: Math.round(width * 0.15),
+        borderRadius: props.radius,
         backgroundColor: bezelBg,
-        borderWidth: 2,
+        borderWidth: DEVICE_BORDER,
         borderColor,
         boxShadow: shadow,
         opacity: presence(parent.frame(), duration),
@@ -1297,25 +1342,117 @@ export function PhoneFrame(props: PhoneFrameProps) {
       <View
         style={{
           flexGrow: 1,
-          borderRadius: Math.round(width * 0.12),
+          borderRadius: props.screenRadius,
           overflow: "hidden",
           backgroundColor: screenBg,
+          ...props.screenFit,
         }}
       >
-        {props.children}
+        {props.screen}
       </View>
-      <View
-        style={{
-          position: "absolute",
-          top: bezel + Math.round(width * 0.04),
-          left: Math.round((width - notchWidth) / 2),
-          width: notchWidth,
-          height: notchHeight,
-          borderRadius: Math.round(notchHeight / 2),
-          backgroundColor: notchBg,
-        }}
-      />
+      <View style={{ position: "absolute", ...props.cutout }} />
     </View>
+  );
+}
+
+export function PhoneFrame(props: PhoneFrameProps) {
+  const config = ConfigContext();
+  const { mode } = resolveChrome("PhoneFrame", props.theme);
+  const variant = props.variant ?? "island";
+  if (!PHONE_VARIANTS.includes(variant)) {
+    fail("PhoneFrame", `variant must be "notch", "island" or "punch-hole"; got ${describe(variant)}`);
+  }
+  const height = Math.round(config.height * 0.82);
+  const width = Math.round(height * (9 / 19.5));
+  const bezel = Math.round(width * 0.035);
+  const color = mode === "dark" ? "#000000" : "#0f172a";
+  const centred = (size: number): number => Math.round((width - 2 * DEVICE_BORDER - size) / 2);
+  const cutout = (): ViewStyle => {
+    if (variant === "notch") {
+      const notchWidth = Math.round(width * 0.46);
+      const corner = Math.round(width * 0.045);
+      return {
+        top: bezel,
+        left: centred(notchWidth),
+        width: notchWidth,
+        height: Math.round(width * 0.07),
+        borderBottomLeftRadius: corner,
+        borderBottomRightRadius: corner,
+        backgroundColor: color,
+      };
+    }
+    if (variant === "punch-hole") {
+      const hole = Math.round(width * 0.055);
+      return {
+        top: bezel + Math.round(width * 0.035),
+        left: centred(hole),
+        width: hole,
+        height: hole,
+        borderRadius: hole / 2,
+        backgroundColor: color,
+      };
+    }
+    const islandWidth = Math.round(width * 0.3);
+    const islandHeight = Math.round(width * 0.085);
+    return {
+      top: bezel + Math.round(width * 0.04),
+      left: Math.round((width - islandWidth) / 2),
+      width: islandWidth,
+      height: islandHeight,
+      borderRadius: Math.round(islandHeight / 2),
+      backgroundColor: color,
+    };
+  };
+  return (
+    <DeviceShell
+      component="PhoneFrame"
+      width={width}
+      height={height}
+      bezel={bezel}
+      radius={Math.round(width * 0.15)}
+      screenRadius={Math.round(width * 0.12)}
+      mode={mode}
+      durationInFrames={props.durationInFrames}
+      style={props.style}
+      cutout={cutout()}
+      screen={props.children}
+    />
+  );
+}
+
+export function TabletFrame(props: TabletFrameProps) {
+  const config = ConfigContext();
+  const { mode } = resolveChrome("TabletFrame", props.theme);
+  const wide = config.width > config.height;
+  const long = Math.round(
+    wide ? Math.min(config.width * 0.86, (config.height * 0.82 * 4) / 3) : Math.min(config.height * 0.82, (config.width * 0.86 * 4) / 3),
+  );
+  const short = Math.round((long * 3) / 4);
+  const width = wide ? long : short;
+  const bezel = Math.round(short * 0.04);
+  const camera = Math.round(bezel * 0.36);
+  return (
+    <DeviceShell
+      component="TabletFrame"
+      width={width}
+      height={wide ? short : long}
+      bezel={bezel}
+      radius={Math.round(short * 0.065)}
+      screenRadius={Math.round(short * 0.028)}
+      mode={mode}
+      durationInFrames={props.durationInFrames}
+      style={props.style}
+      cutout={{
+        top: Math.round((bezel - camera) / 2),
+        left: Math.round((width - 2 * DEVICE_BORDER - camera) / 2),
+        width: camera,
+        height: camera,
+        borderRadius: camera / 2,
+        backgroundColor: mode === "dark" ? "#334155" : "#0f172a",
+      }}
+      screen={props.children}
+      screenFit={{ flexBasis: 0, minHeight: 0 }}
+    />
   );
 }
 
@@ -1423,6 +1560,47 @@ export function Cursor(props: CursorProps) {
       }}
     />
   );
+}
+
+export type CursorZoomOptions = { scale?: number; ramp?: number; hold?: number };
+
+export type CursorZoom = { scale: number; x: number; y: number };
+
+export function cursorZoom(
+  path: CursorPoint[],
+  clicks: number[],
+  frame: number,
+  options: CursorZoomOptions = {},
+): CursorZoom {
+  validatePath("cursorZoom", path);
+  const at = clicks
+    .map((click, index) => numberOf("cursorZoom", `clicks[${index}]`, click, 0, Infinity))
+    .sort((a, b) => a - b);
+  const now = numberOf("cursorZoom", "frame", frame, -Infinity, Infinity);
+  const scale = numberOf("cursorZoom", "scale", options.scale ?? 1.6, 1, Infinity);
+  const ramp = numberOf("cursorZoom", "ramp", options.ramp ?? 12, 1, Infinity);
+  const hold = numberOf("cursorZoom", "hold", options.hold ?? 30, 0, Infinity);
+  if (at.length === 0) return { scale: 1, x: 0, y: 0 };
+  let start = at[0];
+  let amount = 0;
+  let focus = positionAt(path, at[0]);
+  at.forEach((click, index) => {
+    const next = at[index + 1];
+    if (index > 0) {
+      const previous = at[index - 1];
+      const from = Math.max(previous, click - ramp);
+      const travel = click > from ? smoothstep((now - from) / (click - from)) : Number(now >= click);
+      const to = positionAt(path, click);
+      focus = { frame, x: focus.x + (to.x - focus.x) * travel, y: focus.y + (to.y - focus.y) * travel };
+    }
+    if (next !== undefined && next - click < hold + 2 * ramp) return;
+    const rise = smoothstep((now - start + ramp) / ramp);
+    const fall = smoothstep((click + hold + ramp - now) / ramp);
+    amount = Math.max(amount, Math.min(rise, fall));
+    if (next !== undefined) start = next;
+  });
+  const zoom = 1 + (scale - 1) * amount;
+  return { scale: zoom, x: focus.x * (1 - zoom), y: focus.y * (1 - zoom) };
 }
 
 export type ConnectorProps = BlockBase & {

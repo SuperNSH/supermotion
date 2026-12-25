@@ -12,6 +12,12 @@ A render compiles the TSX to QuickJS bytecode, steps the composition on an NSH e
 clock, paints its view tree with Skia (on the CPU, or with Ganesh on the GPU; see `--renderer`), and
 pipes straight RGBA frames to ffmpeg or the platform encoder. The worker count never changes a pixel.
 
+supermotion is free under the MIT licence ([LICENSE](LICENSE); the bundled fonts keep their own, [NOTICE.md](NOTICE.md)).
+A render needs no browser and no Chromium: Skia paints the frames ([crates/nsh-render](crates/nsh-render)). `capture` is
+the command that drives a headless browser, and the legacy `preview --exact` shows its page in yours. `ffmpeg` is needed
+unless the platform's own encoder writes the video (`--encoder native`), and some inputs and outputs need it either way:
+see [Install](#install).
+
 Status: **in development**, with no versioned release yet. Every push to `master` replaces the
 [latest build](https://github.com/SuperNSH/supermotion/releases/tag/latest). It is tested on macOS; the Linux and Windows builds are tested by CI only.
 
@@ -26,11 +32,12 @@ Each area has a page in [skills/supermotion/reference](skills/supermotion/refere
 | Captions and voice | seven caption modes, SRT, VTT, Whisper and ElevenLabs input, speech synthesis and transcription with local tools ([captions](skills/supermotion/reference/audio-captions.md), [voice](skills/supermotion/reference/audio-captions.md)) |
 | Shapes and morphs | SVG paths, animated SVG files, hand-drawn marks, shared-element and text morphs ([shapes](skills/supermotion/reference/media-fx.md), [morph](skills/supermotion/reference/api.md)) |
 | Charts, maps and diagrams | animated charts, a world map and globe, flow, org, Sankey and Gantt diagrams ([charts](skills/supermotion/reference/charts-geo.md), [geo](skills/supermotion/reference/charts-geo.md)) |
-| 3D, Lottie and maths | lit 3D scenes with glTF, OBJ, STL and PLY models (animation clips and skins included) and extruded text, Lottie and dotLottie files with expressions, TeX formulas ([three](skills/supermotion/reference/three.md), [lottie](skills/supermotion/reference/media-fx.md), [tex](skills/supermotion/reference/blocks.md)) |
+| 3D, Lottie and maths | lit 3D scenes with glTF, OBJ, STL and PLY models (animation clips and skins included), extruded text, water, decals, a physical sky and a path-traced mode, Lottie and dotLottie files with expressions, TeX formulas ([three](skills/supermotion/reference/three.md), [lottie](skills/supermotion/reference/media-fx.md), [tex](skills/supermotion/reference/blocks.md)) |
+| Physics | rigid bodies that fall, collide and swing on joints, cloth that can tear, ropes, jellies and balloons, wind, a sound on each impact between rigid bodies, simulated once and saved; hanging ropes without a simulation ([physics](skills/supermotion/reference/physics.md), [rope](skills/supermotion/reference/three.md)). Run on macOS (Apple silicon) only |
 | Effects and transitions | `<Layer>` compositing, filters, WGSL effects, masks, particles, transitions and a camera ([effects](skills/supermotion/reference/media-fx.md), [transitions](skills/supermotion/reference/api.md)) |
 | Media | video clips with speed, reverse and loop, HDR clips tone mapped to SDR, animated images, mixing, spectrum and beat analysis, remote files and Google Fonts ([video](skills/supermotion/reference/media-fx.md), [audio](skills/supermotion/reference/audio-captions.md), [fonts](skills/supermotion/reference/review.md)) |
 | Output | H.264, HEVC, ProRes, VP9, AV1, GIF, WebP, APNG, audio only, stills and sequences ([output](skills/supermotion/reference/review.md)) |
-| Workflow | 20 templates, a native video editor (`supermotion preview`) with a timeline, layers, captions, keyframes and an export queue, one video per data row, layout checks, visual diffs, a 12-tool MCP server ([studio](skills/supermotion/reference/review.md), [data](skills/supermotion/reference/api.md), [review](skills/supermotion/reference/review.md)) |
+| Workflow | 23 templates, 66 ready-made items (`supermotion add`), a search over what it can do (`supermotion find`), a native video editor (`supermotion preview`) with a timeline, layers, captions, keyframes and an export queue, one video per data row, layout checks, visual diffs, a 15-tool MCP server ([studio](skills/supermotion/reference/review.md), [data](skills/supermotion/reference/api.md), [review](skills/supermotion/reference/review.md)) |
 
 ## Speed
 
@@ -80,9 +87,8 @@ not change this build until the pin is moved on purpose.
 `ffmpeg` and `ffprobe` are runtime dependencies (not linked). They must be on `PATH`, or point `FFMPEG` and `FFPROBE` at the
 binaries. macOS: `brew install ffmpeg`. Windows: `choco install ffmpeg`. They are needed for:
 
-- `inspect` (ffprobe, or a composition frame's display list);
-- `timeline` (scenes and clips);
-- `capture` (a web page into `page.png`, `tokens.json` and `visible-text.txt`);
+- `inspect` of a video file (ffprobe);
+- GIF, WebP, APNG, AV1 and sound-only output (`.wav`, `.mp3`, `.m4a`), and WebP stills;
 - `<Video>` clips, whichever encoder writes the video, except H.264, HEVC and ProRes clips on macOS;
 - `--encoder ffmpeg`, and `--encoder auto` while ffmpeg is installed;
 - Opus audio clips on Windows and Linux;
@@ -98,10 +104,12 @@ CI builds, tests and renders on Linux, macOS and Windows.
 
 ## Commands
 
-### `supermotion init [dir] [--force] [--template NAME] [--format FRAME] [--style NAME] [--list]`
+### `supermotion init [dir] [--force] [--template NAME] [--format FRAME] [--style NAME] [--list] [--types]`
 
-Writes `video.tsx`, `nsh.json`, `README.md` and `.gitignore` into `dir` (default `.`). Existing files
-are refused unless `--force`. `--template` picks the starting composition: `blank` (default) or one of 19 more, which
+Writes `video.tsx`, `nsh.json`, `README.md`, `.gitignore`, `tsconfig.json` and `.supermotion/` into `dir` (default `.`). Existing files
+are refused unless `--force`. `.supermotion/` holds the types of `supermotion` (its own TSX sources), `nsh` and `nsh-webgpu`,
+so `tsc -p .` or an editor flags a wrong prop; renders do not read it. `--types` only rewrites `.supermotion/`, and adds
+`tsconfig.json` if there is none; run it after cloning or upgrading. `--template` picks the starting composition: `blank` (default) or one of 22 more, which
 [docs/templates.md](docs/templates.md) describes. `--list` prints each name with its length and a line on what it shows, and writes nothing. `--format` sets the frame: `16:9` (default, 1920 by 1080), `9:16` (1080 by 1920) or `1:1`
 (1080 by 1080). `--style` starts the template in one of the ten art styles (`editorial-folio`, `risograph-cobalt`,
 `atelier-bloom`, `neobrutal-zine`, `broadside-poster`, `signal-magazine`, `swiss-precision`, `drafting-vellum`,
@@ -131,6 +139,59 @@ The starting compositions, as `supermotion init --list` prints them:
 | `event` | 12 s | An invitation with the name, date, place and a QR code |
 | `pitch` | 18 s | A five-slide startup deck with push transitions |
 | `showreel` | 15.4 s | Fifteen cuts, each with its own transition and backdrop |
+| `promo` | 12 s | A sale ad: the discount, the product with old and new price, and a call to shop |
+| `listing` | 14 s | A property for sale: photos, price, rooms and who to call |
+| `slideshow` | 15 s | Photos with slow zooms, cross-fades, captions and a title |
+
+### `supermotion add <name|folder|url>... [--dir DIR] [--dry-run] [--force] [--diff] [--json]` and `supermotion add --list [--json]`
+
+Copies the source of a ready-made item into the project, where it is yours to edit. The official items are built into
+the program, so no network is used. Files go to `components/` (or `--dir`, inside the current directory) and
+`supermotion.lock.json` records each item's version, licence and file hashes. It prints the import line to add:
+
+```sh
+supermotion add --list
+supermotion add divider     # wrote components/divider.tsx
+```
+
+```tsx
+import { Divider } from "./components/divider";
+
+<Divider width={640} color="#38bdf8" />;
+```
+
+A file you have changed, or one the lock gives to another item or source, is not replaced without `--force`. `--dry-run` prints what would be written and writes
+nothing; `--diff` prints how your files differ from the incoming ones and writes nothing.
+
+An item of your own or someone else's is a folder with an `item.json`, or the http(s) address of one:
+
+```sh
+supermotion add ./my-item
+supermotion add https://example.com/items/badge.json --allow-network
+```
+
+An address is downloaded again on every `add`, and a private or loopback host also needs `--allow-private-network`.
+A licence outside the accepted list needs `--allow-license <id>`. Such an item is code that runs when you render, with
+the project's capabilities; `add` says so and lists the files.
+
+`supermotion add --list` shows the 66 official items:
+
+- captions: `caption-box`, `caption-bounce`, `caption-one-word`, `caption-speaker`, `caption-subtitle`;
+- titles and lower thirds: `lower-third-bar`, `lower-third-block`, `lower-third-pill`, `lower-third-reveal`,
+  `headline-slam`, `title-lockup`, `chapter-card`, `kinetic-stack`, `logo-sting`;
+- text looks: `text-shimmer`, `text-swap`, `text-echo`, `text-fold`, `text-wave`;
+- pointing at things: `callout-circle`, `step-badge`, `click-ripple`, `zoom-callout`, `keystroke`, `spotlight-steps`,
+  `progress-chapters`, `divider`;
+- app scenes: `ai-chat`, `agent-run`, `file-tree`, `diff-view`, `search-type`, `toggle-settings`, `toast-stack`,
+  `node-beam`, `orbit-icons`, `bento-grid`, `feature-list`, `pricing-cards`, `card-stack`, `carousel`;
+- social and endings: `post-card`, `comment-thread`, `rating-stars`, `logo-wall`, `avatar-cluster`, `big-stat`,
+  `follow-card`, `cta-lockup`, `outro-grid`, `contribution-grid`;
+- ads and photos: `price-tag`, `sale-burst`, `photo-card`, `photo-grid`, `spec-row`;
+- backgrounds: `bg-grid`, `bg-floor-grid`, `bg-streaks`, `bg-flow`, `bg-topo`, `bg-rings`, `bg-bokeh`;
+- 3D scenes: `stage-3d`, `float-3d`, `sparkles-3d`.
+
+A test adds each one to an empty project, runs `check` and `still`, and compares CPU
+frames at 1 and 4 painter threads and from a later start frame.
 
 ### `supermotion render <entry> -o <out>`
 
@@ -141,6 +202,7 @@ The starting compositions, as `supermotion init --list` prints them:
 | `--codec` | `h264` (`vp9` for `.webm`; `gif`/`webp`/`apng` from extension) | `h264`, `hevc`, `hevc-alpha` (macOS, keeps transparency: `.mov` with either encoder, `.mp4` with ffmpeg only), `prores-proxy`, `prores-lt`, `prores-422`, `prores`, `prores4444`, `vp9`, `av1`, `webp`, `apng`, `gif`. |
 | `--crf N` | codec default | Quality for x264, x265, VP9 and AV1. VideoToolbox ignores it (see Limits). |
 | `--bitrate 12M` | - | Bitrate; wins over `--crf`. `12M`, `8000k` or bps. |
+| `--renderer` | `auto` | `auto`, `cpu` or `gpu`: which Skia painter draws the frames (see Limits). |
 | `--hardware` | `auto` | `auto`, `software`, `videotoolbox` (ffmpeg on macOS). `auto` takes x264 for H.264 on 8 or more cores, where it is faster, and VideoToolbox for HEVC and on smaller Macs. The native Windows and Linux encoders take `auto` and `software`. `hevc-alpha` takes `auto` or `videotoolbox` only. |
 | `--encoder` | `auto` | `auto` uses ffmpeg when it is installed, else the native encoder if `FFMPEG` is unset, the codec has one on this platform and `--hardware` is `auto` (otherwise the render fails and asks for ffmpeg). `ffmpeg` and `native` (macOS: H.264, HEVC, ProRes 422 HQ and 4444, and HEVC with alpha to `.mov`; Windows: H.264, HEVC; Linux: H.264, HEVC, VP9); `null` (hidden) drains frames without invoking an encoder to benchmark render throughput. |
 | `--frames SPAN` | whole | Render only these frames, both ends included: `A-B` (frames), `1.5s..4s` (seconds), `10%..50%` (percent), `90..` (to the end) or `..end` (from the start). See `skills/supermotion/reference/api.md`. |
@@ -150,15 +212,16 @@ The starting compositions, as `supermotion init --list` prints them:
 | `--size SPEC` | - | Output size `720p`, `1080p`, `4k` or `WxH` keeping proportions; conflicts with `--scale`. |
 | `--draft` | off | Half size (rounded to even pixels for 4:2:0) and fastest software encoder settings. |
 | `--fps N` | composition's | Overrides the composition's fps. The number of frames stays, so the video gets shorter or longer, and `useVideoConfig().fps` is N. |
-| `--props JSON` | - | A JSON object merged over the composition's `defaultProps`, or `@file.json` to read it from a file. |
+| `--props JSON` | - | A JSON object merged over the composition's `defaultProps`, or `@file.json` to read it from a file. A key that looks like a misspelled field of the composition's `schema` gives a warning with the nearest name. |
 | `--frame-hashes PATH` | - | Write a blake3 hash of every frame's RGBA, for determinism checks. |
-| `--timings PATH` | - | Write JSON stage timings (`bundle_ms`, `audio_prepass_ms`, `step_ms`, `paint_ms`, `encode_ms`, `total_ms`) and frame/cache counts to `PATH`. |
+| `--timings PATH` | - | Write JSON stage timings (`bundle_ms`, `audio_prepass_ms`, `step_ms`, `paint_ms`, `encode_ms`, `total_ms`, `bake_ms`), `bake_cached` (bakes read back instead of run) and frame/cache counts to `PATH`. |
 | `--cache [DIR]` | off; `.supermotion/cache/segments` without `DIR` | Keep the encoded segments of `--segments` renders in `DIR` and reuse those whose code, props, files, fonts and renderer have not changed. An interrupted render keeps its finished segments. |
 | `--motion-blur N` | off | Average N sub-frames per frame, 1–64. Overrides the composition's `motionBlur`. |
 | `--shutter DEG` | `180` | Shutter angle for `--motion-blur`: above 0, at most 360. Needs `--motion-blur`. |
+| `--subtitles LANG=FILE` | - | A subtitle track viewers can switch on: a three-letter language code and an SRT or VTT file, such as `eng=en.srt`. Repeat it for more languages. `.mp4`, `.mov`, `.webm`, `.mkv`; needs ffmpeg; not with `--frames` or `hevc-alpha`. |
 | `--segments N\|auto` | off | Encode N segments concurrently via ffmpeg and join with stream copy (software H.264, HEVC, VP9, AV1). |
 | `--preset`, `--tune`, `--gop`, `--max-rate`, `--pixel-format`, `--audio-bitrate`, `--loop-count`, `--muted`, `--system-fonts` | codec defaults / off | Fine-grained encoder tuning, pixel formats, looping, muted video and installed fallback fonts. See `skills/supermotion/reference/review.md`. |
-| `--allow-network` | off | Downloads `http(s)` media (images, clips, sounds, animated images, font files and kit file reads) and Google Fonts into the content cache, once per URL. Also on `still`, `frames`, `strip`, `check`, `bench`, `preview`, `batch`, `timeline`, `inspect`, `compositions` and `audio analyze|at`. See `skills/supermotion/reference/review.md`. |
+| `--allow-network` | off | Downloads `http(s)` media (images, clips, sounds, animated images, font files and kit file reads) and Google Fonts into the content cache, once per URL. Also on `still`, `frames`, `strip`, `check`, `bench`, `preview`, `batch`, `timeline`, `inspect`, `compositions` and `audio analyze\|at`. See `skills/supermotion/reference/review.md`. |
 | `--allow-private-network` | off | Lets remote sources reach private, loopback and link-local addresses. Needs `--allow-network`. |
 | `--quiet`, `--json` | off | Suppress progress output, or print one NDJSON status/result object per line to stdout. |
 
@@ -173,16 +236,28 @@ Ctrl-C stops `render`, `still`, `frames` and `preview --video` between frames. I
 same way. The first Ctrl-C prints a hint; a second one exits at once. Ctrl-C in the terminal running `preview` (no
 `--video`) also closes the preview window.
 A Ctrl-C that arrives after the render has handed its last frame to ffmpeg does not stop it: the video
-finishes and is kept, unless ffmpeg stalls while finishing. A process killed with SIGKILL can leave an
-`out.partial-<pid>.mp4` behind; that file is safe to delete.
+finishes and is kept, unless ffmpeg stalls while finishing. A killed process (SIGKILL, `Stop-Process`) leaves its
+`out.partial-<pid>.mp4` behind. The next render to `out.mp4` removes it once that process is gone and the file has not
+changed for a minute.
 
-### `supermotion still <entry> -o out.png|out.jpg|out.webp [--frame TIMES] [--scale F] [--crop x,y,w,h] [--ids]`
+### `supermotion still <entry> -o out.png|out.jpg|out.webp [--frame TIMES] [--scale F] [--crop x,y,w,h] [--ids] [--scope NAME]`
 
 `--frame` takes a frame, a time, a percent, `end`, a `<Sequence>` scene or a scene offset (`120`, `3.2s`, `1:05.5`, `50%`, `Intro`, `#2`, `Intro@1.2s`); a comma-separated list writes `out-00012.png` and so on, one per frame. Without `--scale`, `--size` or `--draft`, `--crop` is in composition pixels and renders zoomed to about 960 pixels wide. `--ids` draws a numbered box over each text and image of a PNG and prints what each number is. The grammar is in [review](skills/supermotion/reference/review.md).
 
 Renders one composition frame: a lossless PNG (alpha kept), a JPEG for `.jpg`/`.jpeg`, or a WebP for `.webp` (other extensions are refused). `--quality 1–100`
 (default 90) sets JPEG and WebP quality and is ignored for PNG. `--crop x,y,w,h`, `--size`, `--draft`, `--motion-blur`, `--shutter`,
 `--composition`, `--props`, `--fps`, `--timeout`, `--system-fonts` and `--json` work as expected.
+
+`--scope waveform|parade|vectorscope|histogram` writes a graph of the frame in place of the frame, to judge a grade by numbers. It counts the pixels of the rendered frame after `--crop`, with transparent parts over black, and cannot be combined with `--ids`.
+
+| Scope | Image | Reads as |
+|---|---|---|
+| `waveform` | 512x256 | left to right as the frame, brightness (Rec. 709 luma) 0 at the bottom to 255 at the top |
+| `parade` | 768x256 | the same for red, green and blue side by side |
+| `vectorscope` | 256x256 | colour around the centre (Rec. 709 Cb across, Cr up); greys sit in the centre |
+| `histogram` | 256x256 | brightness 0 to 255 left to right, bar height the share of pixels, the tallest bar full |
+
+Faint lines mark levels 64, 128 and 192, or the centre of the vectorscope.
 
 ### `supermotion frames <entry> -o <dir> [--frames SPAN] [--scale F]`
 
@@ -193,17 +268,23 @@ writes JPEG (composited over black) or WebP instead; `--every N` samples every N
 
 Writes a PNG contact sheet labelled with each frame number and timestamp (up to 256 frames, 1–16 columns, default `--count 12 --cols 4 --scale 0.25`). `--onion` (`review::strip_with` and MCP `strip` `onion: true`) composites up to 3 prior sampled frames at decaying alpha onto each tile to show motion across frames. `--frames Intro` samples one scene; `--at 0s,Intro@50%,end` shows exact times; `--crop` keeps one part of each thumbnail.
 
+### `supermotion handout <entry> --at TIMES -o deck.pdf`
+
+Writes a PDF with one page per time, in the order given: each page is the still at that time, stored as JPEG, one page point per composition pixel. `--at 2s,5s,Outro` takes the same times as `still --frame`; a frame named twice gets one page. `--quality N` (default 90), `--scale F` (sharper pages of the same size), `--composition`, `--props`, `--system-fonts` and `--json` are supported. The file holds no date or random id, so the same input writes the same bytes. It was opened with PDFKit on macOS; no other reader was tried.
+
 ### `supermotion check <entry> [--scale F] [--json] [--frames RANGE] [--every DUR|N] [--fail-on warning] [--safe-area] [--caption-zone [PCT]] [--snapshots DIR]`
 
-Renders at reduced scale (default `0.25`) and flags clipped, tiny or overlapping text, low contrast (with a `suggestedColor` that passes), text shown too briefly to read, NaN or infinite values in the display list, blank or frozen spans, localized pops and one-frame glitches (with `--crop x,y,w,h`), missing glyphs, audio that is unreadable, silent or off the video's length, SVG animation that is drawn still (`MOTION_W017`), native views the render leaves unpainted, images that are not drawn (`MOTION_E007`), and style keys or values NSH ignores, such as `colr` or `width: "40px"`, with the file, line and nearest key (`MOTION_W016`). Codes are `MOTION_E*` / `MOTION_W*`. Most findings carry a `fix` line naming the change that clears them. `--safe-area` and `--caption-zone` add the title-safe and caption checks; `--snapshots DIR` writes a cropped PNG of each finding. `--renderer`, `--system-fonts` and `--timeout` work as in `render`. Exits 1 when any error is found, or any finding with `--fail-on warning`.
+Renders at reduced scale (default `0.25`) and flags clipped, tiny or overlapping text, low contrast (with a `suggestedColor` that passes), text shown too briefly to read, NaN or infinite values in the display list, blank or frozen spans, localized pops and one-frame glitches (with `--crop x,y,w,h`), missing glyphs, audio that is unreadable, silent or off the video's length, SVG animation that is drawn still (`MOTION_W017`), native views the render leaves unpainted, images that are not drawn (`MOTION_E007`), and style keys or values NSH ignores, such as `colr` or `width: "40px"`, with the file, line and nearest key (`MOTION_W016`), and props a supermotion component does not have, such as `<LowerThird titel="..">`, or a misspelled key in `material={{ roughnes: 0.2 }}`, with the file, line and nearest name (`MOTION_E008`; `render` does not stop on them). A misspelled required prop makes the component throw, so `check` prints no report: the `MOTION_E008` lines follow the runtime error instead. It also screens for flashing that can harm some viewers: more than 3 flashes, or saturated-red flashes, in any second over more than a quarter of a third-by-third window of the frame (`MOTION_W018`, after the thresholds of WCAG 2.3.1, and a red too dim to show, such as `#400000`, is not counted; a screening aid, not a certification). That needs every frame, so `--every` above 1 skips it and `check` says so. A `<Captions>` page that takes more than 20 characters a second to read is `MOTION_W019`; `--max-cps N` changes the limit. Codes are `MOTION_E*` / `MOTION_W*`. Most findings carry a `fix` line naming the change that clears them. `--safe-area` and `--caption-zone` add the title-safe and caption checks; `--snapshots DIR` writes a cropped PNG of each finding. `--renderer`, `--system-fonts` and `--timeout` work as in `render`. Exits 1 when any error is found, or any finding with `--fail-on warning`.
 
 ### `supermotion timeline <entry> [--composition ID] [--props JSON] [--json]`
 
-Prints the size, frame rate and length, each `<Sequence>` scene (number, name, frame and second range) and each `<Audio>` and `<Video>` clip (path, range, gain, pan, rate).
+Prints the size, frame rate and length, each `<Sequence>` scene (number, name, frame and second range) and each `<Audio>` and `<Video>` clip (path, range, gain, pan, rate). A fade or a volume curve shows its lowest and highest gain; in `--json`, `gain` is the highest and `envelope` lists `[seconds, gain]` points from the start of the clip.
 
-### `supermotion capture <url|file.html> -o <dir> [--width 1440] [--height 2600] [--browser PATH] [--timeout 30]`
+### `supermotion capture <url|file.html> -o <dir> [--width 1440] [--height 2600] [--full-page] [--browser PATH] [--timeout 30]`
 
 Loads the page in headless Chrome, Chromium or Edge (`CHROME`, then the search path, then the usual install places), or in `agent-browser` when no browser is found, stops any browser step that runs past `--timeout` seconds, and writes `page.png` (the viewport, clamped to 320–3840 by 240–8192), `tokens.json` (title, URL, colours, font families, h1–h3 headings, button and link labels) and `visible-text.txt`. Colours and fonts come from the page's `<style>` blocks, `style` attributes, `theme-color` and Google Fonts links, not from external stylesheets.
+
+With `--full-page`, `page.png` is the whole page at the viewport width, so a `100vh` block stays one viewport tall. A page over 8192 px is cut there and a note gives its full height; `--json` adds `pageHeight` and `fullHeight`. Chrome is driven over its DevTools port and waits for the load event and then 5 seconds; `agent-browser` uses `screenshot --full`. Either one first scrolls through the page a viewport at a time and returns to the top, so lazy images load and content that is revealed on scrolling shows. To scroll the picture in a video, see [the recipe](skills/supermotion/reference/media-fx.md#scroll-a-captured-web-page).
 
 ### `supermotion diff <a> <b> [--threshold F] [-o diff.png]`
 
@@ -227,40 +308,57 @@ leaves out a row whose video exists. Exit status is 0 when every row rendered or
 
 ### `supermotion doctor [--json]`
 
-Checks ffmpeg and ffprobe, the encoders the renders use, the platform's native encoder, the fonts, a GPU adapter, the
+Checks ffmpeg and ffprobe, the encoders the renders use, the filters `prep` uses, the platform's native encoder, the fonts, a GPU adapter, the
 painter count, the speech engines and the transcribers. A failed check exits 1; a warning does not.
 
 ### `supermotion voice SCRIPT -o voice.wav`
 
-Synthesises a `.txt`, `.md` or `.json` script into one 48 kHz mono 16-bit WAV and the timings JSON that `<Narration>` reads. Options: `--voice NAME`, `--rate WPM`, `--engine auto|say|espeak|piper|powershell|command`, `--command "tool {text} {out}"` (run without a shell) and `--timings voice.json`. Each scene uses the platform's tool (`say` on macOS, `espeak-ng`, PowerShell on Windows) and is cached in `.supermotion/voice-cache`. The word times are estimates. The skill page [`reference/audio-captions.md`](skills/supermotion/reference/audio-captions.md) (`supermotion skill voice`) has the details.
+Synthesises a `.txt`, `.md` or `.json` script into one 48 kHz mono 16-bit WAV and the timings JSON that `<Narration>` reads. Options: `--voice NAME`, `--rate WPM`, `--engine auto|say|espeak|piper|powershell|command`, `--command "tool {text} {out}"` (run without a shell) and `--timings voice.json`. A scene of a `.json` script can set `maxSeconds`, which speeds longer speech up by at most 1.25x without changing pitch. Each scene uses the platform's tool (`say` on macOS, `espeak-ng`, PowerShell on Windows) and is cached in `.supermotion/voice-cache`. The word times are estimates; `--align` (with `--model PATH`, or `--align-command "tool {audio} {out}"`) moves them to what a transcriber hears in the finished WAV. The skill page [`reference/audio-captions.md`](skills/supermotion/reference/audio-captions.md) (`supermotion skill voice`) has the details.
 
 ### `supermotion voices`
 
 Lists the voices of each speech engine found on this machine.
 
+### `supermotion lipsync AUDIO -o cues.json`
+
+Writes the mouth shapes heard in a voice file, for `mouthWeights`. It runs Rhubarb Lip Sync, which you install yourself (on `PATH`, or named in `RHUBARB`), after ffmpeg turns the file into a WAV. It suits English recordings only: Rhubarb's default recognizer understands English, and `lipsync` has no option for its `-r phonetic` recognizer. It was tested with a stand-in script, not with Rhubarb itself.
+
 ### `supermotion transcribe AUDIO -o captions.json|.srt|.vtt`
 
 Writes word-timed captions from an audio file with whisper.cpp (`whisper-cli`, with `--model PATH` to a ggml model), openai `whisper`, or `--command "tool {audio} {out}"`, which writes whisper-style JSON to `{out}`. `.json` keeps the words; `.srt` and `.vtt` write cues.
 
+### `supermotion prep slowmo|stabilize|denoise|deflicker|scenes|track CLIP -o OUT`
+
+Runs one of ffmpeg's slow filters, or the point tracker, over a clip once and saves the result, which the composition then uses like any other file.
+
+- `slowmo CLIP --factor 4 -o slow.mp4`: 2 to 8 times slower, at the average frame rate of the frames it takes, with no sound. `--mode motion` (default) follows moving things; `--mode blend` cross-fades.
+- `stabilize`, `denoise` (`--strength light|medium|strong`, medium by default) and `deflicker`: every frame keeps its time, and sound is re-encoded as AAC.
+- `scenes CLIP -o cuts.json`: `{"kind":"supermotion-scenes","version":1,"duration":12.5,"cuts":[{"t":2.4024,"score":14.2}]}`, where `t` is the first frame of a new shot in seconds on the clip's clock.
+- `track CLIP --point 640,360 -o pin.json` (repeat `--point` for more): follows each point through the clip and writes where it is in every frame, for `useTrackedPoint`.
+
+Video is written to `.mp4`, `.mov` or `.mkv` as 8-bit H.264 (MPEG-4 Part 2 when ffmpeg has no libx264), with odd sides cropped by one pixel and no alpha. `--from 2s` and `--to 8s` take a part; a part or clip longer than 10 minutes is refused. Results are kept in `.supermotion/prep-cache`, so the same command on the same file and ffmpeg version is a copy, and `OUT` gets a `.prep.json` beside it that records those facts. Another ffmpeg build or CPU may write slightly different bytes, so keep the result with your project's footage. A missing filter is named in the error and in `doctor`; `denoise` needs an ffmpeg built with GPL parts.
+
 ### `supermotion fonts list [dir] [--json]` and `supermotion fonts add <family> [--json]`
 
-`fonts list` prints each font file's family and path in `fonts/` (or `dir`). `fonts add <family> [--weights 400,700] [--italic] [--dir fonts]` downloads a Google Font's TrueType files into `fonts/` and prints the page that shows its licence; `--italic` also downloads the italic faces. Both accept `--json` (`dir`/`fonts` for `list`, `family`/`dir`/`files`/`licence` for `add`). See `skills/supermotion/reference/review.md`.
+`fonts list` prints each font file's family and path in `fonts/` (or `dir`). `fonts add <family> [--weights 400,700] [--italic] [--dir fonts]` downloads a Google Font's TrueType files into `fonts/` and prints their size and the page that shows the licence; `--italic` also downloads the italic faces. Both accept `--json` (`dir`/`fonts` for `list`, `family`/`dir`/`files`/`bytes`/`licence` for `add`). See `skills/supermotion/reference/review.md`.
 
 ### `supermotion cache info [--json]` and `supermotion cache clear [--json]`
 
-The content cache holds the downloaded remote files in `.supermotion/cache/media` and the segments of `render --cache` in `.supermotion/cache/segments` (or in the folder `SUPERMOTION_CACHE` names). `info` prints both folders with their file counts and sizes; `clear` empties both. Both accept `--json`. Segments kept elsewhere with `--cache DIR` are not covered: delete that folder yourself.
+The content cache holds the downloaded remote files in `.supermotion/cache/media`, the segments of `render --cache` in `.supermotion/cache/segments` and saved bakes in `.supermotion/cache/bakes` (or under the folder `SUPERMOTION_CACHE` names). `info` prints the three folders with their file counts and sizes; `clear` empties them. Both accept `--json`. Segments kept elsewhere with `--cache DIR` are not covered: delete that folder yourself.
 
 ### `supermotion mcp`
 
-Serves twelve tools as JSON-RPC 2.0 over stdin and stdout, for an AI agent:
+Serves fifteen tools as JSON-RPC 2.0 over stdin and stdout, for an AI agent:
 
 - `compositions`, `still`, `render`, `skill`
+- `find` (`needs`, `kind`, `limit`) and `show` (`names`), which answer with the same JSON as `supermotion find --json` and `show --json`
 - `strip` (contact sheet PNG, with optional `onion: true` for prior-frame onion-skin trails)
 - `check` (layout, overlap, contrast with `suggestedColor`, reading time, safe area, blank/frozen spans, pops, glyphs and audio diagnostics; `frames`, `every`, `failOn`, `safeArea`, `captionZone`, `snapshots`)
 - `timeline` (scenes with frame and second ranges, audio and video clips)
 - `diff` (compares two `.png` stills, PNG directories, or videos)
 - `inspect` (returns composition metadata, studio `tracks`, `texts`, `displayListHash`, `itemCount`, the nested display-list tree and, with `elements: true`, element boxes at a frame; `frame` takes a time or scene such as `Intro@end`)
 - `doctor` (checks ffmpeg, encoders, fonts, GPU, painters, speech and transcription)
+- `add` (`supermotion add`: `names`, `list`, `dir`, `dryRun`, `force`, `diff`, `allowLicense`; official names and item folders only, addresses are not downloaded)
 - `audio_analyze` (EBU R128 loudness, peaks, clipping, silences and per-sequence loudness of a mix or file, with an optional waveform PNG) and `audio_at` (the clips playing at given times)
 
 Paths must stay inside the working directory. Unknown arguments are refused (`additionalProperties: false`).
@@ -268,15 +366,23 @@ Paths must stay inside the working directory. Unknown arguments are refused (`ad
 `--json` on `render`, `still`, `frames`, `compositions`, `inspect`, `timeline`, `capture`, `batch`, `check`, `doctor`, `fonts list|add`, `cache info|clear` and `audio analyze|at|beats` prints one JSON object per line on
 stdout, each result with `"type": "result"` and its `command` (`check` adds `passed`), as the MCP tools return it; a failure prints an `error` line with its `code`. Other messages go to stderr.
 
-### `supermotion audio analyze|at|beats`
+### `supermotion audio analyze|at|beats|sfx`
 
-`audio analyze <entry-or-file>` reports integrated loudness, loudness range, momentary and short-term maxima, sample and true peak, clipped samples, silent ranges and each `<Sequence>`'s loudness; `--waveform out.png` draws the mix. `audio at <entry> Intro@50%,1:05.5,90,end` lists the clips playing at those times (the same time grammar as `still`) with their file time, gain, duck, rate and pan. `audio beats <file>` prints tempo, beats and onsets. All take `--json`. See `skills/supermotion/reference/audio-captions.md`.
+`audio analyze <entry-or-file>` reports integrated loudness, loudness range, momentary and short-term maxima, sample and true peak, clipped samples, silent ranges and each `<Sequence>`'s loudness; `--waveform out.png` draws the mix. `audio at <entry> Intro@50%,1:05.5,90,end` lists the clips playing at those times (the same time grammar as `still`) with their file time, gain, duck, rate and pan. `audio beats <file>` prints tempo, beats and onsets. These three take `--json`. `audio sfx whoosh -o out.wav` writes a generated sound effect, the same one `sfx("whoosh")` plays in a composition. See `skills/supermotion/reference/audio-captions.md`.
 
 ### `supermotion skill [AREA] [-o SKILL.md] [--force]`
 
 Prints the guide that teaches an AI coding agent to make videos. `-o` writes it to a file, such as
 `.claude/skills/supermotion/SKILL.md` in your project, and its pages to `reference/` beside that file. If any of those
 files exists, nothing is written unless `--force` is given.
+
+### `supermotion find <need> [--need NEED]... [--kind KIND] [--limit 3] [--json]` and `supermotion find --list`
+
+Say what you want in your own words, such as `supermotion find HDRI`, and get the components, settings, effects, commands or recipes for it, each with an example to paste. A technical word in the need is explained in one line. For some things supermotion does not do, such as a candlestick chart, the answer is `Not supported` with the nearest thing. The exit code is 1 when any need has no match, and 0 otherwise. `--list` prints every name with its one line.
+
+### `supermotion show <name>... [--json]`
+
+Prints what a name from `find` takes: its one line, import, props or keys with their types, a function's parameters, an example, related names and the guide page. An unknown name exits 1 and suggests the nearest one. Importing a name that `supermotion` does not export fails with the same suggestion.
 
 ### `supermotion inspect <video|entry.tsx>`
 
@@ -289,7 +395,7 @@ prints the same object as the MCP `inspect` tool.
 
 Opens the composition in a native window that plays it live, through `nsh run`. The `nsh` command is the one the
 `NSH` variable names, or the newest by `nsh --version` among `~/.local/bin`, `~/.nsh/bin` and `PATH`, in that order
-for a tie, so a Homebrew 0.4.0 no longer shadows a 0.9.0 in `~/.local/bin`. Without one, or with one older than
+for a tie, so a Homebrew 0.4.0 does not shadow a 0.9.0 in `~/.local/bin`. Without one, or with one older than
 0.11.0, the command stops and prints the install line.
 
 - Saving a source file rebuilds the composition; the playhead stays where it was, and on macOS the window offers *Reload*
@@ -575,9 +681,33 @@ case-insensitively. `monospace` draws JetBrains Mono and `serif` draws Newsreade
 unset families draw Inter. An unknown family also draws Inter, with one warning per family on stderr. A character the family lacks
 comes from the next registered family, then Inter, then the machine's own fonts. A weight with no face takes the nearest one.
 
-That last step is how emoji, Chinese or Arabic show without any setup. Those characters depend on the machine, so the
+That last step is how emoji, Chinese or Arabic show in text without any setup. Those characters depend on the machine, so the
 first one prints a warning; register a font that has them to get the same video everywhere. `--system-fonts` on `render`,
 `still` and `frames` also lets `fontFamily` name an installed font.
+
+### Emoji
+
+To get the same emoji on every machine, add Google's emoji font to the project once and import it:
+
+```sh
+supermotion fonts add "Noto Color Emoji"
+```
+
+```tsx
+import "./fonts/NotoColorEmoji-400.ttf";
+```
+
+Nothing else changes: keep your own `fontFamily`, and every emoji, flag, skin tone and joined emoji in `<Text>`,
+`MotionText`, `Typewriter`, captions and canvas text comes from that file. The file is about 25 MB, so it is not part of the
+program. It has one weight, 400, and is under the SIL Open Font License. Leave it out of `fontFamily`: its spaces and digits are wide.
+
+- A plain symbol such as `❤` or `☀` stays in the text font and the text colour. `❤️`, the same character followed by U+FE0F, is the emoji.
+- Text in an SVG, and so in `svgTexture` on a 3D object, draws single emoji. Flags, skin tones and joined emoji come apart there, with a warning.
+- `Text3D` and `useTextOutline` need outlines, which this font does not have, so they stop with an error.
+- A gradient fill (`backgroundClip: "text"`) paints the shape of an emoji in the gradient, and a text outline is not drawn around it.
+
+This was checked on macOS only, with both `--renderer cpu` and `gpu`. Without the font, emoji come from the machine and a
+warning prints the command above.
 
 ## Shaders
 
@@ -637,7 +767,8 @@ the audio pre-pass. Painters output BT.709 NV12 directly (NEON on aarch64, runti
 opaque 4:2:0 video, Apple native encoding uses NEON RGBA-to-BGRA conversion into `CVPixelBuffer`s, painters snapshot
 unchanged balanced item prefixes in `nsh-render` (`PrefixSnapshot`), reuse decoded images and tight layer bounds, and
 repeat held stretches via the writer; `--segments` with `--cache` reuses encoded segments on disk while the files they were made from are unchanged.
-[docs/architecture.md](docs/architecture.md) has the crate roles, threads and bounded channels.
+[docs/architecture.md](docs/architecture.md) has the crate roles, threads and bounded channels, and
+[docs/weak-spots.md](docs/weak-spots.md) lists what is slow, missing or half done today.
 
 ## Workspace
 
@@ -669,7 +800,8 @@ fixes it carries are released; see [docs/plans/upstream-switches.md](docs/plans/
   environment pictures included. 3D data maps (normal, roughness, metalness, ambient occlusion) keep their stored numbers.
   A PNG that only has `gAMA` or `cHRM` chunks is read as sRGB, and a picture embedded in an SVG keeps its stored numbers.
 - `audio.loudness` only turns the mix up or down; it never compresses it. When the peaks would pass -1.5 dBTP before the
-  target is reached, the render stops the gain there and warns with the loudness it got.
+  target is reached, the render stops the gain there and warns with the loudness it got. A `--frames` range gets the gain
+  of the whole composition, so it sounds as it does in the full video.
 - `--renderer cpu` paints with CPU Skia; `--renderer gpu` (and `auto`, frame by frame, for heavy frames) paints with Skia Ganesh on the shared wgpu
   device. On the GPU painter, shader frames and their input pictures, motion-blur sub-frames and Scene3D pictures stay on the
   GPU, and on macOS `--encoder native` receives the painted IOSurface pixel buffer. The CPU painter reads shader frames back
@@ -723,7 +855,7 @@ fixes it carries are released; see [docs/plans/upstream-switches.md](docs/plans/
   engine-only pre-pass over the whole duration to collect `<Audio>` and `<Video>` sound clips before ffmpeg or the native
   encoder starts; silent compositions skip that pre-pass.
 - Glass and native backdrop materials are approximated with blur, saturation and tint; `elevation` is not painted.
-- `backgroundClip: "text"` and `fontVariationSettings`, new in NSH 0.11, have no effect yet.
+- `useTextOutline` and `Text3D` do not take `fontVariationSettings`.
 - Native content is not painted: `<WebView>`, NSH's own `Video` from `nsh` (supermotion's `<Video>` is painted),
   registered native components, and a GPU view without a renderer. Shaders and GPU views with a renderer are painted
   (see [Shaders](#shaders) and [GPU views](#gpu-views)). `render` prints one note naming what it left out when a video has any.

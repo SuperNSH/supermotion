@@ -73,6 +73,7 @@ fn first_frame_colours_survive_the_round_trip() {
                 let output = dir.path().join(format!("{name}-{codec}.mp4"));
                 let config = native_config(&output, size, Fps::new(30, 1), 1, codec);
                 encode(config, [Frame::filled(size, rgba)]).unwrap();
+                assert_eq!(probe(&output).unwrap().color_space.as_deref(), Some("bt709"), "{codec} {name}");
                 let pixels = first_frame_rgba(&output, size);
                 let centre = (32 * 64 + 32) * 4;
                 for channel in 0..3 {
@@ -375,7 +376,8 @@ fn a_sound_that_starts_after_its_picture_keeps_its_delay() {
                 ])
                 .args(["-itsoffset", sound_late, "-i"])
                 .arg(&tone)
-                .args(["-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", codec])
+                // why: ffmpeg 6.1 otherwise fills the picture's late start with copies of its first frame.
+                .args(["-fps_mode", "passthrough", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", codec])
                 .arg(&clip)
                 .status()
                 .unwrap();
@@ -441,10 +443,10 @@ fn every_sound_feature_is_mixed_as_ffmpeg_mixes_it() {
         let size = FrameSize::new(320, 180);
         let output = dir.path().join("features.mp4");
         let mut config = av_config(&output, 120, audio.clone());
-        config.loudness = Some(-20.0);
+        config.loudness = Some((-20.0).into());
         encode(config, (0..120).map(|index| gradient(size, index))).unwrap();
         let reference = dir.path().join("reference.wav");
-        nsh_media::encode_audio(&reference, &audio, 4.0, None, Some(-20.0), || false).unwrap();
+        nsh_media::encode_audio(&reference, &audio, 4.0, None, Some(&(-20.0).into()), || false).unwrap();
         let ours = nsh_media::decode_mono(&output, 48_000).unwrap();
         let theirs = nsh_media::decode_mono(&reference, 48_000).unwrap();
         let level = |samples: &[f32]| {

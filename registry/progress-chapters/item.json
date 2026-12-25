@@ -1,0 +1,32 @@
+{
+  "$schema": "https://ui.shadcn.com/schema/registry-item.json",
+  "name": "progress-chapters",
+  "type": "registry:component",
+  "title": "Progress bar with chapters",
+  "description": "A progress bar split into named chapters.",
+  "files": [
+    {
+      "path": "progress-chapters.tsx",
+      "type": "registry:component"
+    }
+  ],
+  "registryDependencies": [],
+  "meta": {
+    "version": "1.0.0",
+    "license": "MIT",
+    "maintainer": "supermotion",
+    "released": "2026-12-24",
+    "engine": "0.1.0",
+    "plain": [
+      "progress bar with sections",
+      "show which part we are in",
+      "chapters at the bottom",
+      "how far through the video"
+    ],
+    "technical": [
+      "chapter markers",
+      "segmented progress bar"
+    ],
+    "example": "<ProgressChapters chapters={[{ label: \"Intro\", from: 0 }, { label: \"Setup\", from: 30 }]} />"
+  }
+}

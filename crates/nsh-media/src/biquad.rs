@@ -20,7 +20,7 @@ impl Coefficients {
         Self::normalised([(1.0 + cos) / 2.0, -(1.0 + cos), (1.0 + cos) / 2.0], [1.0 + alpha, -2.0 * cos, 1.0 - alpha])
     }
 
-    fn normalised(b: [f64; 3], a: [f64; 3]) -> Self {
+    pub(crate) fn normalised(b: [f64; 3], a: [f64; 3]) -> Self {
         Self { b: b.map(|value| value / a[0]), a: [a[1] / a[0], a[2] / a[0]] }
     }
 }

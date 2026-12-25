@@ -1,0 +1,32 @@
+{
+  "$schema": "https://ui.shadcn.com/schema/registry-item.json",
+  "name": "toast-stack",
+  "type": "registry:component",
+  "title": "Notification stack",
+  "description": "Notifications arrive and push the older ones down.",
+  "files": [
+    {
+      "path": "toast-stack.tsx",
+      "type": "registry:component"
+    }
+  ],
+  "registryDependencies": [],
+  "meta": {
+    "version": "1.0.0",
+    "license": "MIT",
+    "maintainer": "supermotion",
+    "released": "2026-12-24",
+    "engine": "0.1.0",
+    "plain": [
+      "pop up messages",
+      "notifications piling up",
+      "alerts coming in",
+      "phone buzzing with messages"
+    ],
+    "technical": [
+      "toast notifications",
+      "notification stack"
+    ],
+    "example": "<ToastStack toasts={[{ title: \"Build passed\" }, { title: \"New comment\", body: \"Looks good\" }]} />"
+  }
+}

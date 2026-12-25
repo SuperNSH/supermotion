@@ -46,6 +46,24 @@ export function rejectAccessor(name: string, argument: string, value: unknown): 
   if (typeof value === "function") fail(`${name}: ${argument} must be a number, got ${ACCESSOR}`);
 }
 
+export type SortedLevels = { readonly values: readonly number[]; readonly order: readonly number[] };
+
+export function sortedLevels(levels: readonly number[]): SortedLevels {
+  const order = levels.map((_, index) => index).sort((one, two) => levels[one] - levels[two]);
+  return { order, values: order.map((index) => levels[index]) };
+}
+
+export function firstLevelAbove({ values }: SortedLevels, low: number): number {
+  let from = 0;
+  let to = values.length;
+  while (from < to) {
+    const middle = (from + to) >> 1;
+    if (values[middle] <= low) from = middle + 1;
+    else to = middle;
+  }
+  return from;
+}
+
 function segment(
   input: number,
   inputRange: number[],

@@ -1,0 +1,32 @@
+{
+  "$schema": "https://ui.shadcn.com/schema/registry-item.json",
+  "name": "kinetic-stack",
+  "type": "registry:component",
+  "title": "Stacking words",
+  "description": "Words stack into a block, one per beat, each as wide as the column.",
+  "files": [
+    {
+      "path": "kinetic-stack.tsx",
+      "type": "registry:component"
+    }
+  ],
+  "registryDependencies": [],
+  "meta": {
+    "version": "1.0.0",
+    "license": "MIT",
+    "maintainer": "supermotion",
+    "released": "2026-12-25",
+    "engine": "0.1.0",
+    "plain": [
+      "words stacking up",
+      "one word per beat",
+      "big words build up",
+      "text block that grows"
+    ],
+    "technical": [
+      "kinetic typography",
+      "word stack"
+    ],
+    "example": "<KineticStack words={[\"Make\", \"videos\", \"from\", \"code\"]} />"
+  }
+}

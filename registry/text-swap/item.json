@@ -1,0 +1,32 @@
+{
+  "$schema": "https://ui.shadcn.com/schema/registry-item.json",
+  "name": "text-swap",
+  "type": "registry:component",
+  "title": "Swapping word",
+  "description": "One word in a sentence keeps changing.",
+  "files": [
+    {
+      "path": "text-swap.tsx",
+      "type": "registry:component"
+    }
+  ],
+  "registryDependencies": [],
+  "meta": {
+    "version": "1.0.0",
+    "license": "MIT",
+    "maintainer": "supermotion",
+    "released": "2026-12-25",
+    "engine": "0.1.0",
+    "plain": [
+      "one word keeps changing",
+      "rotating words in a sentence",
+      "swap the last word",
+      "cycle through words"
+    ],
+    "technical": [
+      "word rotator",
+      "text swap"
+    ],
+    "example": "<TextSwap before=\"Made for\" words={[\"teams\", \"you\"]} backdrop />"
+  }
+}

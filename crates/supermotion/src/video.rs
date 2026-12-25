@@ -21,8 +21,6 @@ use nsh_scene::display::{AxisPosition, Matrix, Radii, Rect, Rgba};
 
 pub(crate) const CARRIER: &str = "asset:/.supermotion-video/";
 
-const PLAIN: &str = ".plain";
-
 pub(crate) const MAX_DECODERS: usize = 6;
 
 struct Probed {
@@ -171,9 +169,9 @@ impl VideoFrames {
         }
         let picture = self.decoders.picture(&probed.source, index, view)?;
         let mtime = probed.mtime.and_then(|time| time.duration_since(SystemTime::UNIX_EPOCH).ok());
-        let plain = if tone == ToneMapping::None { "-plain" } else { "" };
+        let toned = tone_tag(tone).map_or_else(String::new, |tag| format!("-{tag}"));
         let key: Arc<str> = Arc::from(format!(
-            "supermotion-video:{}#{index}/{level}{plain}@{}-{}",
+            "supermotion-video:{}#{index}/{level}{toned}@{}-{}",
             path.display(),
             probed.len,
             mtime.map_or(0, |time| time.as_nanos())
@@ -224,9 +222,18 @@ fn probe<'a>(
     Ok(&sources[path])
 }
 
+fn tone_tag(tone: ToneMapping) -> Option<&'static str> {
+    match tone {
+        ToneMapping::Auto => None,
+        ToneMapping::None => Some("plain"),
+        ToneMapping::Aces => Some("aces"),
+        ToneMapping::Neutral => Some("neutral"),
+    }
+}
+
 pub(crate) fn carrier_key(micros: u64, tone: ToneMapping, src: &str) -> String {
-    let plain = if tone == ToneMapping::None { PLAIN } else { "" };
-    let mut key = format!("{CARRIER}{micros}{plain}/");
+    let toned = tone_tag(tone).map_or_else(String::new, |tag| format!(".{tag}"));
+    let mut key = format!("{CARRIER}{micros}{toned}/");
     for byte in src.bytes() {
         if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.') {
             key.push(char::from(byte));
@@ -246,10 +253,10 @@ struct Carrier {
 fn parse_carrier(rest: &str) -> Result<Carrier, Error> {
     let (time, escaped) =
         rest.split_once('/').ok_or_else(|| Error::invalid("a <Video> picture has no source after its time"))?;
-    let (micros, tone) = match time.strip_suffix(PLAIN) {
-        Some(micros) => (micros, ToneMapping::None),
-        None => (time, ToneMapping::Auto),
-    };
+    let (micros, tone) = [ToneMapping::None, ToneMapping::Aces, ToneMapping::Neutral]
+        .into_iter()
+        .find_map(|tone| Some((time.strip_suffix(tone_tag(tone)?)?.strip_suffix('.')?, tone)))
+        .unwrap_or((time, ToneMapping::Auto));
     let micros =
         micros.parse::<u64>().map_err(|_| Error::invalid("a <Video> picture has no time in whole microseconds"))?;
     let src = unescape(escaped)?;

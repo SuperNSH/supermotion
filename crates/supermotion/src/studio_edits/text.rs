@@ -419,6 +419,7 @@ impl Shaped {
                     opacity: piece.look.opacity,
                     center_y: false,
                     outline: pass,
+                    fill: None,
                 });
                 push_piece(list, piece.look, Point::new(rect.x, top), pr, item);
             }

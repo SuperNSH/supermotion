@@ -7,6 +7,7 @@ pub(crate) const GUIDE: &str = include_str!("../../../skills/supermotion/SKILL.m
 const REFERENCE: &[(&str, &str)] = &[
     ("design", include_str!("../../../skills/supermotion/reference/design.md")),
     ("three", include_str!("../../../skills/supermotion/reference/three.md")),
+    ("physics", include_str!("../../../skills/supermotion/reference/physics.md")),
     ("api", include_str!("../../../skills/supermotion/reference/api.md")),
     ("blocks", include_str!("../../../skills/supermotion/reference/blocks.md")),
     ("charts-geo", include_str!("../../../skills/supermotion/reference/charts-geo.md")),
@@ -56,6 +57,17 @@ pub(crate) fn reference(area: &str) -> Result<&'static str, Error> {
         let known: Vec<&str> = REFERENCE.iter().map(|(name, _)| *name).collect();
         Error::invalid(format!("no reference page {area:?} (pages: {})", known.join(", ")))
     })
+}
+
+pub(crate) fn naming(name: &str) -> Option<&'static str> {
+    let part = |c: char| c.is_alphanumeric() || c == '_';
+    let mentions = |page: &str| {
+        page.match_indices(name)
+            .filter(|(at, _)| !page[..*at].ends_with(part) && !page[at + name.len()..].starts_with(part))
+            .count()
+    };
+    let counted = REFERENCE.iter().map(|(area, page)| (mentions(page), *area));
+    counted.filter(|(count, _)| *count > 0).max_by_key(|(count, _)| *count).map(|(_, area)| area)
 }
 
 pub(crate) fn write(path: &Path, force: bool) -> Result<Vec<PathBuf>, Error> {

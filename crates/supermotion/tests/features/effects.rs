@@ -53,13 +53,17 @@ fn still(entry: &str, frame: u32) -> Result<Still, supermotion::Error> {
     let mut job = StillJob::new(fixture(entry), &output);
     job.frame = frame;
     render_still(&job)?;
-    let decoder = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(&output).expect("the still")));
+    Ok(decoded(&output))
+}
+
+fn decoded(output: &std::path::Path) -> Still {
+    let decoder = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(output).expect("the still")));
     let mut reader = decoder.read_info().expect("a PNG");
     let mut pixels = vec![0; reader.output_buffer_size().expect("a buffer size")];
     let info = reader.next_frame(&mut pixels).expect("PNG pixels");
     assert_eq!(info.color_type, png::ColorType::Rgba);
     pixels.truncate(info.buffer_size());
-    Ok(Still { width: info.width, pixels })
+    Still { width: info.width, pixels }
 }
 
 fn near(actual: [u8; 4], expected: [u8; 4], tolerance: i32) -> bool {
@@ -67,10 +71,15 @@ fn near(actual: [u8; 4], expected: [u8; 4], tolerance: i32) -> bool {
 }
 
 fn hashes(entry: &str, workers: usize) -> Vec<String> {
+    hashes_comp(entry, None, workers)
+}
+
+fn hashes_comp(entry: &str, composition: Option<&str>, workers: usize) -> Vec<String> {
     let dir = scratch("hashes");
     let output = dir.path().join("out.mp4");
     let hashes = dir.path().join("hashes.txt");
     let mut job = RenderJob::new(fixture(entry), &output);
+    job.composition = composition.map(str::to_owned);
     job.concurrency = Some(workers);
     job.frame_hashes = Some(hashes.clone());
     job.hardware = Hardware::Software;
@@ -179,6 +188,32 @@ fn a_fill_moves_with_the_frame_clock_and_is_the_same_for_any_worker_count() {
 }
 
 #[test]
+fn fire_smoke_and_clouds_move_repeat_exactly_and_layer_over_what_is_behind() {
+    if !have_gpu() {
+        return;
+    }
+    let ground = [16, 32, 64, 255];
+    let shot = |name: &str, frame| still_comp("volumes.tsx", name, frame).expect("renders");
+    for name in ["fire", "smoke", "clouds"] {
+        let (start, later) = (shot(name, 0), shot(name, 30));
+        assert_ne!(start.pixels, later.pixels, "{name} moves between frames");
+        assert_eq!(later.pixels, shot(name, 30).pixels, "{name} repeats");
+        let pixels = || (0..72).flat_map(|y| (0..128).map(move |x| (x, y)));
+        assert!(pixels().any(|(x, y)| !near(later.at(x, y), ground, 8)), "{name} paints something");
+        assert!(pixels().any(|(x, y)| near(later.at(x, y), ground, 8)), "{name} lets the ground show");
+    }
+    let fire = shot("fire", 30);
+    assert!((0..128).all(|x| near(fire.at(x, 0), ground, 1)), "the top of a fire box is transparent");
+    let refused = still_comp("volumes.tsx", "dense", 0).expect_err("a density over 1 is refused");
+    assert!(refused.to_string().contains("<Fire>: density"), "{refused}");
+    if have_ffmpeg() {
+        let one = hashes_comp("volumes.tsx", Some("fire"), 1);
+        assert_eq!(one.len(), 31);
+        assert_eq!(one, hashes_comp("volumes.tsx", Some("fire"), 4));
+    }
+}
+
+#[test]
 fn an_effect_parameter_read_from_the_frame_changes_between_frames() {
     let start = still("animated.tsx", 0).expect("renders");
     let end = still("animated.tsx", 30).expect("renders");
@@ -187,6 +222,55 @@ fn an_effect_parameter_read_from_the_frame_changes_between_frames() {
     assert!(near(start.at(80, 24), [0, 0, 0, 255], 2), "a circle of 0.1 leaves the spot dark: {:?}", start.at(80, 24));
     let grown = still("animated.tsx", 60).expect("renders");
     assert!(near(grown.at(80, 24), [0, 255, 0, 255], 2), "a circle of 0.4 covers it: {:?}", grown.at(80, 24));
+}
+
+#[test]
+fn a_mesh_warp_with_zero_offsets_draws_its_child_unchanged() {
+    if !have_gpu() {
+        return;
+    }
+    let plain = still_comp("mesh_warp.tsx", "plain", 0).expect("renders");
+    let zero = still_comp("mesh_warp.tsx", "zero", 0).expect("renders");
+    assert_eq!(plain.pixels, zero.pixels);
+}
+
+#[test]
+fn a_moved_mesh_point_carries_its_pixels_and_leaves_far_ones_alone() {
+    if !have_gpu() {
+        return;
+    }
+    let plain = still_comp("mesh_warp.tsx", "plain", 0).expect("renders");
+    let moved = still_comp("mesh_warp.tsx", "moved", 0).expect("renders");
+    assert!(
+        near(moved.at(220, 200), [255, 255, 255, 255], 2),
+        "the point landed 20 to the right: {:?}",
+        moved.at(220, 200)
+    );
+    assert!(near(moved.at(200, 200), [0, 0, 255, 255], 2), "and left its old place: {:?}", moved.at(200, 200));
+    for y in 0..400 {
+        for x in 0..400 {
+            if !(100..300).contains(&x) || !(100..300).contains(&y) {
+                assert_eq!(moved.at(x, y), plain.at(x, y), "({x}, {y}) is two cells or more from the moved point");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_mesh_warp_read_from_the_frame_is_the_same_for_any_worker_count() {
+    if !have_gpu() || !have_ffmpeg() {
+        return;
+    }
+    let one = hashes_comp("mesh_warp.tsx", Some("moving"), 1);
+    assert_eq!(one.len(), 6);
+    assert_ne!(one[0], one[5]);
+    assert_eq!(one, hashes_comp("mesh_warp.tsx", Some("moving"), 4));
+}
+
+#[test]
+fn a_mesh_warp_with_the_wrong_number_of_offsets_names_what_it_needs() {
+    let error = still_comp("mesh_warp.tsx", "short", 0).expect_err("one offset is not 81").to_string();
+    assert!(error.contains("Fx.meshWarp") && error.contains("81") && error.contains("got 1"), "{error}");
 }
 
 #[test]
@@ -331,6 +415,110 @@ fn a_cube_lut_maps_colours_through_its_3d_and_1d_tables() {
         }
     }
     assert!(worst <= 3, "a 33-point invert cube, resampled to fit the shader, inverts the gradient: off by {worst}");
+}
+
+#[test]
+fn a_sharp_cube_above_fifteen_points_keeps_every_point_at_any_render_scale() {
+    if !have_gpu() {
+        return;
+    }
+    let dir = scratch("lut-sharp");
+    for scale in [1.0_f32, 2.0, 0.5] {
+        let output = dir.path().join(format!("{scale}.png"));
+        let mut job = StillJob::new(fixture("lut_sharp.tsx"), &output);
+        job.scale = scale;
+        render_still(&job).expect("renders");
+        let frame = decoded(&output);
+        let at = |x: u32, y: u32| frame.at((x as f32 * scale) as u32, (y as f32 * scale) as u32);
+        let cases = [(100, [251, 251, 246]), (350, [247, 247, 242]), (1000, [238, 238, 229])];
+        for (x, [r, g, b]) in cases {
+            let expected = [r, g, b, 255];
+            let got = at(x, 50);
+            assert!(near(got, expected, 3), "scale {scale}, x {x}: {got:?} instead of {expected:?}");
+            assert!(near(at(x, 150), [0, 0, 0, 255], 0), "scale {scale}: the table shows below the layer at {x}");
+        }
+    }
+}
+
+fn fit(composition: &str, scale: f32, frame: u32) -> Result<Still, supermotion::Error> {
+    let dir = scratch("lut-fit");
+    let output = dir.path().join("frame.png");
+    let mut job = StillJob::new(fixture("lut_fit.tsx"), &output);
+    job.composition = Some(composition.to_owned());
+    job.scale = scale;
+    job.frame = frame;
+    render_still(&job)?;
+    Ok(decoded(&output))
+}
+
+#[test]
+fn a_large_cube_keeps_its_colours_at_any_render_scale_and_frame_size() {
+    if !have_gpu() {
+        return;
+    }
+    let cases = [("wide-65", "wide-plain", 1.0), ("wide-65", "wide-plain", 0.5), ("wide-65", "wide-plain", 0.25)];
+    let more = [("wide-33", "wide-plain", 0.25), ("wide-65", "wide-plain", 2.0), ("tall-65", "tall-plain", 1.0)];
+    let mut wrong = Vec::new();
+    for (graded, plain, scale) in cases.into_iter().chain(more) {
+        let got = fit(graded, scale, 0).expect("renders");
+        let want = fit(plain, scale, 0).expect("renders");
+        let inverted = want.pixels.iter().enumerate().map(|(i, v)| if i % 4 == 3 { *v } else { 255 - v });
+        let worst = got.pixels.iter().zip(inverted).map(|(g, w)| g.abs_diff(w)).max();
+        if worst > Some(4) {
+            wrong.push(format!("{graded} at {scale}: off by {worst:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
+}
+
+#[test]
+fn a_sharp_cube_keeps_every_point_at_odd_scales_and_layer_heights() {
+    if !have_gpu() {
+        return;
+    }
+    let layers = [(50, [247, 247, 242]), (169, [238, 238, 229]), (264, [247, 247, 242]), (395, [238, 238, 229])];
+    for scale in [0.25_f32, 0.3, 0.75, 1.25, 1.5] {
+        let frame = fit("sharp", scale, 0).expect("renders");
+        for (y, [r, g, b]) in layers {
+            let got = frame.at((900.0 * scale) as u32, (y as f32 * scale) as u32);
+            assert!(near(got, [r, g, b, 255], 3), "scale {scale}, y {y}: {got:?}");
+        }
+    }
+}
+
+#[test]
+fn a_large_cube_leaves_the_layout_and_split_of_a_narrow_layer_alone() {
+    if !have_gpu() {
+        return;
+    }
+    let frame = fit("narrow", 1.0, 0).expect("renders");
+    for (x, expected) in [(18, 0), (22, 255), (58, 255), (62, 0)] {
+        assert!(near(frame.at(x, 40), [expected, expected, expected, 255], 2), "x {x}: {:?}", frame.at(x, 40));
+    }
+    for (x, expected) in [(148, [255, 0, 0, 255]), (152, [0, 255, 255, 255])] {
+        assert!(near(frame.at(x, 40), expected, 2), "x {x}: {:?}", frame.at(x, 40));
+    }
+}
+
+#[test]
+fn a_cube_that_changes_only_its_domain_fails_the_render() {
+    if !have_gpu() {
+        return;
+    }
+    match fit("domain", 1.0, 6) {
+        Ok(frame) => panic!("the second cube must not draw with the first one's shader: {:?}", frame.at(50, 50)),
+        Err(error) => assert!(error.to_string().contains("chain step 0 changed between frames"), "{error}"),
+    }
+}
+
+#[test]
+fn a_large_cube_draws_the_same_frames_for_any_worker_count() {
+    if !have_gpu() || !have_ffmpeg() {
+        return;
+    }
+    let one = hashes("lut_sharp.tsx", 1);
+    assert_eq!(one.len(), 4);
+    assert_eq!(one, hashes("lut_sharp.tsx", 4));
 }
 
 #[test]
@@ -663,4 +851,911 @@ mount(() => [
     let base_bytes = std::fs::read(&base_out).expect("reads base wav");
     let loupe_bytes = std::fs::read(&loupe_out).expect("reads loupe wav");
     assert_eq!(base_bytes, loupe_bytes, "Loupe must not duplicate child Audio during isAudioPass()");
+}
+
+#[test]
+fn a_custom_program_inverts_its_content() {
+    if !have_gpu() {
+        return;
+    }
+    let frame = custom_still(custom_job("invert", 0));
+    assert!(near(frame.at(40, 90), [0, 255, 255, 255], 2), "red inverts: {:?}", frame.at(40, 90));
+    assert!(near(frame.at(280, 90), [255, 255, 0, 255], 2), "blue inverts: {:?}", frame.at(280, 90));
+}
+
+#[test]
+fn a_custom_program_chains_with_other_effects_and_reads_frame_driven_uniforms() {
+    if !have_gpu() {
+        return;
+    }
+    let chained = custom_still(custom_job("chained", 0));
+    let edge = chained.at(160, 90);
+    assert!((40..=90).contains(&edge[0]) && (40..=90).contains(&edge[2]), "blurred, inverted, then dimmed: {edge:?}");
+    assert!(near(chained.at(40, 90), [0, 128, 128, 255], 3), "away from the edge: {:?}", chained.at(40, 90));
+    let half = custom_still(custom_job("animated", 5));
+    assert!(near(half.at(40, 90), [128, 0, 0, 255], 3), "amount 0.5 at frame 5: {:?}", half.at(40, 90));
+    let split = custom_still(custom_job("split", 0));
+    assert!(near(split.at(40, 90), [255, 0, 0, 255], 3), "left of the split is untouched: {:?}", split.at(40, 90));
+    assert!(near(split.at(280, 90), [0, 128, 128, 255], 3), "right of it runs both programs: {:?}", split.at(280, 90));
+}
+
+#[test]
+fn a_custom_program_with_comments_still_runs_under_a_split() {
+    if !have_gpu() {
+        return;
+    }
+    let frame = custom_still(custom_job("split-commented", 0));
+    assert!(near(frame.at(40, 90), [255, 0, 0, 255], 3), "left of the split is untouched: {:?}", frame.at(40, 90));
+    assert!(near(frame.at(280, 90), [0, 255, 255, 255], 3), "right of it inverts: {:?}", frame.at(280, 90));
+}
+
+#[test]
+fn a_custom_program_that_only_breaks_under_a_split_fails_the_render() {
+    if !have_gpu() {
+        return;
+    }
+    let dir = scratch("custom-split");
+    let mut job = custom_job("split-clashing", 0);
+    job.output = dir.path().join("frame.png");
+    let error = render_still(&job).expect_err("the split program redefines fx_custom").to_string();
+    assert!(error.contains("Fx.custom: the shader does not compile"), "{error}");
+}
+
+#[test]
+fn a_uniform_that_would_be_left_out_fails_the_render() {
+    for (id, needle) in [
+        ("wrong-type", "uniform `amount` is a `f32`"),
+        ("misspelled", "uniform `amuont`"),
+        ("missing", "uniform `amount` has no value"),
+        ("null-uniform", "uniform \"amount\" must be"),
+    ] {
+        let dir = scratch("custom-uniform");
+        let mut job = custom_job(id, 0);
+        job.output = dir.path().join("frame.png");
+        let error = render_still(&job).expect_err(id).to_string();
+        assert!(error.contains("Fx.custom") && error.contains(needle), "{id}: {error}");
+    }
+}
+
+#[test]
+fn a_custom_program_that_cannot_render_fails_by_name() {
+    for (id, needle) in
+        [("broken", "does not compile"), ("timed", "nsh.time counts from when the frame was first drawn")]
+    {
+        let dir = scratch("custom-error");
+        let mut job = custom_job(id, 0);
+        job.output = dir.path().join("frame.png");
+        let error = render_still(&job).expect_err(id).to_string();
+        assert!(error.contains("Fx.custom") && error.contains(needle), "{id}: {error}");
+    }
+}
+
+fn custom_job(id: &str, frame: u32) -> StillJob {
+    let mut job = StillJob::new(fixture("custom.tsx"), "frame.png");
+    job.composition = Some(id.to_owned());
+    job.frame = frame;
+    job
+}
+
+fn custom_still(mut job: StillJob) -> Still {
+    let dir = scratch("custom");
+    job.output = dir.path().join("frame.png");
+    render_still(&job).expect("renders");
+    decoded(&job.output)
+}
+
+#[test]
+fn a_custom_program_is_the_same_on_one_and_four_workers() {
+    if !have_gpu() || !have_ffmpeg() {
+        return;
+    }
+    let one = hashes("custom.tsx", 1);
+    assert_eq!(one.len(), 20, "one hash a frame");
+    assert_eq!(one, hashes("custom.tsx", 4));
+}
+
+fn map_shot(id: &str) -> Still {
+    let mut job = StillJob::new(fixture("map.tsx"), "frame.png");
+    job.composition = Some(id.to_owned());
+    custom_still(job)
+}
+
+#[test]
+fn a_custom_program_reads_its_map_over_the_same_box() {
+    if !have_gpu() {
+        return;
+    }
+    let plain = map_shot("plain");
+    let halves = map_shot("halves");
+    for (x, y) in [(8, 8), (90, 60), (159, 170)] {
+        assert_eq!(halves.at(x, y), plain.at(x, y), "black map leaves ({x}, {y}) alone");
+    }
+    assert!(near(halves.at(280, 8), [0, 255, 255, 255], 2), "white map inverts red: {:?}", halves.at(280, 8));
+    assert!(near(halves.at(280, 172), [0, 255, 255, 255], 2), "down to the bottom: {:?}", halves.at(280, 172));
+    assert!(map_shot("pass").pixels == map_shot("pass-plain").pixels, "a map the program does not use changes nothing");
+    assert!(map_shot("size").pixels == map_shot("size-plain").pixels, "nsh.size is the layer's box with a map");
+    let split = map_shot("split");
+    assert_eq!(split.at(200, 8), plain.at(200, 8), "left of the split is untouched");
+    assert!(near(split.at(280, 8), [0, 255, 255, 255], 2), "right of it inverts: {:?}", split.at(280, 8));
+}
+
+#[test]
+fn a_custom_program_names_a_missing_or_wrong_map() {
+    for (id, needle) in [("no-map", "Fx.custom: sample_map needs a map"), ("map-element", "Fx.custom: map must be")] {
+        let dir = scratch("map-error");
+        let mut job = StillJob::new(fixture("map.tsx"), dir.path().join("frame.png"));
+        job.composition = Some(id.to_owned());
+        let error = render_still(&job).expect_err(id).to_string();
+        assert!(error.contains(needle), "{id}: {error}");
+    }
+}
+
+#[test]
+fn a_custom_program_with_a_map_is_the_same_on_one_and_four_workers() {
+    if !have_gpu() || !have_ffmpeg() {
+        return;
+    }
+    let one = hashes("map.tsx", 1);
+    assert_eq!(one.len(), 20, "one hash a frame");
+    assert_eq!(one, hashes("map.tsx", 4));
+}
+
+fn displaced(id: &str, frame: u32) -> Still {
+    let mut job = StillJob::new(fixture("displace.tsx"), "frame.png");
+    job.composition = Some(id.to_owned());
+    job.frame = frame;
+    custom_still(job)
+}
+
+#[test]
+fn displace_pushes_pixels_by_the_red_and_green_of_its_map() {
+    if !have_gpu() {
+        return;
+    }
+    let same = displaced("same", 0);
+    assert!(displaced("grey", 0).pixels == same.pixels, "a grey map is identity");
+    assert!(displaced("clear", 0).pixels == same.pixels, "a transparent map is identity");
+    for (id, x, y) in [("right", 160, 80), ("left", 80, 80), ("down", 120, 120)] {
+        let moved = displaced(id, 0);
+        assert!(
+            near(moved.at(x, y), [255, 255, 255, 255], 2),
+            "{id} moves the square to ({x}, {y}): {:?}",
+            moved.at(x, y)
+        );
+        assert!(near(moved.at(120, 80), [0, 0, 0, 255], 2), "{id} leaves black behind: {:?}", moved.at(120, 80));
+    }
+    let moving = displaced("moving", 10);
+    assert!(moving.pixels == displaced("right", 0).pixels, "x read from the frame animates");
+    let mut job = StillJob::new(fixture("displace.tsx"), "frame.png");
+    job.composition = Some("no-map".to_owned());
+    let error = render_still(&job).expect_err("displace needs a map").to_string();
+    assert!(error.contains("Fx.displace: map must be"), "{error}");
+}
+
+#[test]
+fn displace_is_the_same_on_one_and_four_workers() {
+    if !have_gpu() || !have_ffmpeg() {
+        return;
+    }
+    let one = hashes("displace.tsx", 1);
+    assert_eq!(one.len(), 20, "one hash a frame");
+    assert_eq!(one, hashes("displace.tsx", 4));
+}
+
+fn shot(entry: &str, id: &str, frame: u32) -> Still {
+    let mut job = StillJob::new(fixture(entry), "frame.png");
+    job.composition = Some(id.to_owned());
+    job.frame = frame;
+    custom_still(job)
+}
+
+fn refused(entry: &str, id: &str, needle: &str) {
+    let dir = scratch("refused");
+    let mut job = StillJob::new(fixture(entry), dir.path().join("frame.png"));
+    job.composition = Some(id.to_owned());
+    let error = render_still(&job).expect_err(id).to_string();
+    assert!(error.contains(needle), "{id}: {error}");
+}
+
+#[test]
+fn turbulent_displace_is_seeded_and_moves_with_the_frame() {
+    if !have_gpu() {
+        return;
+    }
+    let turbulent = |id: &str, frame: u32| shot("turbulence.tsx", id, frame).pixels;
+    let now = turbulent("turbulent", 10);
+    assert!(now != turbulent("plain", 10), "the square bends");
+    assert!(now == turbulent("turbulent", 10), "the same frame is equal");
+    assert!(now != turbulent("turbulent", 11), "the next frame differs");
+    assert!(now != turbulent("turbulent-seed", 10), "another seed differs");
+    assert!(turbulent("turbulent-none", 10) == turbulent("plain", 10), "amount 0 is identity");
+    assert!(turbulent("turbulent-still", 10) == turbulent("turbulent-still", 11), "speed 0 holds");
+    refused("turbulence.tsx", "bad-size", "Fx.turbulentDisplace: size");
+    refused("turbulence.tsx", "bad-seed", "Fx.turbulentDisplace: seed");
+}
+
+#[test]
+fn roughen_edges_breaks_up_the_outline_and_leaves_the_inside_alone() {
+    if !have_gpu() {
+        return;
+    }
+    let plain = shot("turbulence.tsx", "plain", 10);
+    let rough = shot("turbulence.tsx", "rough", 10);
+    for y in 0..180 {
+        for x in 0..320 {
+            let inside = (109..191).contains(&x) && (49..131).contains(&y);
+            let outside = !(91..209).contains(&x) || !(31..149).contains(&y);
+            if inside || outside {
+                assert_eq!(rough.at(x, y), plain.at(x, y), "({x}, {y}) is away from the edge");
+            }
+        }
+    }
+    let ragged = (108..192).filter(|x| (32..48).any(|y| rough.at(*x, y) != plain.at(*x, y))).count();
+    assert!(ragged > 42, "over half of the top edge breaks up: {ragged} of 84 columns");
+    assert!(rough.pixels == shot("turbulence.tsx", "rough", 10).pixels, "the same frame is equal");
+    assert!(rough.pixels != shot("turbulence.tsx", "rough", 11).pixels, "the next frame differs");
+    assert!(rough.pixels != shot("turbulence.tsx", "rough-seed", 10).pixels, "another seed differs");
+    refused("turbulence.tsx", "bad-amount", "Fx.roughenEdges: amount");
+}
+
+#[test]
+fn turbulence_is_the_same_on_one_and_four_workers() {
+    if !have_gpu() || !have_ffmpeg() {
+        return;
+    }
+    for id in ["turbulent", "rough"] {
+        let one = hashes_comp("turbulence.tsx", Some(id), 1);
+        assert_eq!(one.len(), 20, "one hash a frame");
+        assert_eq!(one, hashes_comp("turbulence.tsx", Some(id), 4), "{id}");
+    }
+}
+
+#[test]
+fn grow_and_shrink_move_the_edge_by_their_radius() {
+    if !have_gpu() {
+        return;
+    }
+    let lit = |id: &str| {
+        let still = shot("outline.tsx", id, 0);
+        let across: Vec<u32> = (80..140).filter(|x| still.at(*x, 85) == [255, 0, 0, 255]).collect();
+        let down: Vec<u32> = (60..120).filter(|y| still.at(105, *y) == [255, 0, 0, 255]).collect();
+        let partial = still.pixels.chunks(4).filter(|p| p[0] != 0 && p[0] != 255).count();
+        assert_eq!(partial, 0, "{id} has hard edges");
+        (across, down)
+    };
+    assert_eq!(lit("plain"), ((100..110).collect(), (80..90).collect()));
+    assert_eq!(lit("grow"), ((96..114).collect(), (76..94).collect()), "10 grown by 4 is 18");
+    assert_eq!(lit("shrink"), ((102..108).collect(), (82..88).collect()), "10 shrunk by 2 is 6");
+    refused("outline.tsx", "wide-grow", "Fx.grow: radius");
+}
+
+#[test]
+fn an_outline_is_round_and_leaves_the_fill_alone() {
+    if !have_gpu() {
+        return;
+    }
+    let plain = shot("outline.tsx", "plain", 0);
+    let outline = shot("outline.tsx", "outline", 0);
+    for y in 80..90 {
+        for x in 100..110 {
+            assert_eq!(outline.at(x, y), plain.at(x, y), "the fill at ({x}, {y})");
+        }
+    }
+    for (x, y) in [(92, 85), (117, 85), (105, 72), (105, 97), (96, 76)] {
+        assert_eq!(outline.at(x, y), [0, 255, 0, 255], "outline at ({x}, {y})");
+    }
+    for (x, y) in [(91, 85), (118, 85), (105, 71), (105, 98), (93, 73), (116, 96)] {
+        assert_eq!(outline.at(x, y), [0, 0, 0, 255], "nothing at ({x}, {y})");
+    }
+    refused("outline.tsx", "wide-outline", "Fx.outline: width");
+    refused("outline.tsx", "bad-color", "Fx.outline: color");
+}
+
+#[test]
+fn an_edge_glow_fades_out_from_the_shape() {
+    if !have_gpu() {
+        return;
+    }
+    let plain = shot("outline.tsx", "plain", 0);
+    let glow = shot("outline.tsx", "glow", 0);
+    assert_eq!(glow.at(105, 85), plain.at(105, 85), "the fill");
+    let fall: Vec<u8> = [111, 115, 120, 126].iter().map(|x| glow.at(*x, 85)[2]).collect();
+    assert!(fall.windows(2).all(|pair| pair[0] > pair[1]) && fall[0] > 40, "fades: {fall:?}");
+    assert_eq!(glow.at(136, 85), [0, 0, 0, 255], "gone past its width");
+    refused("outline.tsx", "wide-glow", "Fx.edgeGlow: width");
+}
+
+#[test]
+fn an_outline_of_thin_content_has_no_holes() {
+    if !have_gpu() {
+        return;
+    }
+    let outline = shot("outline.tsx", "thin-outline", 0);
+    for y in 25..110_u32 {
+        for x in 25..220_u32 {
+            let dot = f64::from(x.abs_diff(40)).hypot(f64::from(y.abs_diff(40)));
+            let line = f64::from(x.saturating_sub(199) + 100_u32.saturating_sub(x)).hypot(f64::from(y.abs_diff(90)));
+            let away = dot.min(line);
+            if away == 0.0 {
+                assert_eq!(outline.at(x, y), [255, 0, 0, 255], "the content at ({x}, {y})");
+            } else if away <= 8.0 {
+                assert_eq!(outline.at(x, y), [0, 255, 0, 255], "a hole at ({x}, {y})");
+            } else if away >= 9.0 {
+                assert_eq!(outline.at(x, y), [0, 0, 0, 255], "outline past its width at ({x}, {y})");
+            }
+        }
+    }
+}
+
+#[test]
+fn an_edge_glow_of_thin_content_fades_without_bands() {
+    if !have_gpu() {
+        return;
+    }
+    let glow = shot("outline.tsx", "thin-glow", 0);
+    for (x, y, dx, dy) in [(40, 40, 1, 0), (40, 40, 0, -1), (150, 90, 0, 1), (150, 90, 0, -1), (199, 90, 1, 0)] {
+        let out: Vec<u8> = (1..=24).map(|step| glow.at((x + dx * step) as u32, (y + dy * step) as u32)[2]).collect();
+        assert!(out.windows(2).all(|pair| pair[0] >= pair[1]), "from ({x}, {y}) by ({dx}, {dy}): {out:?}");
+        assert!(out[0] > 200 && out[23] == 0, "from ({x}, {y}) by ({dx}, {dy}): {out:?}");
+    }
+}
+
+#[test]
+fn outlines_and_growth_are_the_same_on_one_and_four_workers() {
+    if !have_gpu() || !have_ffmpeg() {
+        return;
+    }
+    for id in ["grow", "outline", "glow"] {
+        let one = hashes_comp("outline.tsx", Some(id), 1);
+        assert_eq!(one.len(), 20, "one hash a frame");
+        assert_eq!(one, hashes_comp("outline.tsx", Some(id), 4), "{id}");
+    }
+}
+
+#[test]
+fn a_directional_blur_smears_along_its_angle_only() {
+    if !have_gpu() {
+        return;
+    }
+    let shot = |id: &str| {
+        let mut job = StillJob::new(fixture("directional.tsx"), "frame.png");
+        job.composition = Some(id.to_owned());
+        custom_still(job)
+    };
+    let across = shot("angle-0");
+    assert!((40..=215).contains(&across.at(80, 90)[0]), "the vertical edge smears: {:?}", across.at(80, 90));
+    assert!(near(across.at(160, 43), [0, 0, 0, 255], 2), "above the top edge stays black: {:?}", across.at(160, 43));
+    assert!(near(across.at(160, 47), [255, 255, 255, 255], 2), "below it stays white: {:?}", across.at(160, 47));
+    let down = shot("angle-90");
+    assert!((40..=215).contains(&down.at(160, 45)[0]), "the horizontal edge smears: {:?}", down.at(160, 45));
+    assert!(near(down.at(78, 90), [0, 0, 0, 255], 2), "left of the left edge stays black: {:?}", down.at(78, 90));
+    assert!(near(down.at(82, 90), [255, 255, 255, 255], 2), "right of it stays white: {:?}", down.at(82, 90));
+    let long = shot("long");
+    let step = (40..120).map(|x| long.at(x + 1, 90)[0].abs_diff(long.at(x, 90)[0])).max();
+    assert!(step <= Some(4), "a long smear is a smooth ramp, not ghost copies: a step of {step:?}");
+}
+
+#[test]
+fn a_lens_moves_the_corners_by_the_sign_of_its_distortion() {
+    if !have_gpu() {
+        return;
+    }
+    let lens = |id: &str| shot("lens.tsx", id, 0);
+    assert!(lens("lens-none").pixels == lens("framed").pixels, "distortion 0 is identity");
+    let barrel = lens("barrel");
+    assert_eq!(barrel.at(2, 2), [0, 0, 0, 255], "barrel pulls the corner in");
+    assert_eq!(barrel.at(317, 177), [0, 0, 0, 255], "and the far one");
+    assert_eq!(barrel.at(160, 90), [255, 255, 255, 255], "the centre stays");
+    let (framed, pincushion) = (lens("framed"), lens("pincushion"));
+    assert_eq!(framed.at(16, 16), [0, 0, 0, 255]);
+    assert_eq!(pincushion.at(16, 16), [255, 255, 255, 255], "pincushion pushes the corner out");
+    assert_eq!(pincushion.at(160, 90), [255, 255, 255, 255], "the centre stays");
+    refused("lens.tsx", "bad-distortion", "Fx.lens: distortion");
+}
+
+#[test]
+fn a_pinch_draws_in_and_a_negative_one_bulges() {
+    if !have_gpu() {
+        return;
+    }
+    let pinch = |id: &str| shot("lens.tsx", id, 0);
+    let plain = pinch("square");
+    assert!(pinch("pinch-none").pixels == plain.pixels, "strength 0 is identity");
+    assert_eq!(plain.at(187, 90), [255, 255, 255, 255]);
+    assert_eq!(pinch("pinch").at(187, 90), [0, 0, 0, 255], "the edge is drawn towards the centre");
+    assert_eq!(plain.at(195, 90), [0, 0, 0, 255]);
+    let bulge = pinch("bulge");
+    assert_eq!(bulge.at(195, 90), [255, 255, 255, 255], "the edge swells outward");
+    assert_eq!(bulge.at(10, 10), plain.at(10, 10), "outside the circle");
+    refused("lens.tsx", "bad-strength", "Fx.pinch: strength");
+}
+
+#[test]
+fn a_shockwave_bends_only_the_ring_it_has_reached() {
+    if !have_gpu() {
+        return;
+    }
+    let wave = |id: &str| shot("lens.tsx", id, 0);
+    let plain = wave("stripes");
+    assert!(wave("wave-start").pixels == plain.pixels, "progress 0 is identity");
+    assert!(wave("wave-end").pixels == plain.pixels, "progress 1 is identity");
+    let middle = wave("wave");
+    let mut moved = 0;
+    for y in 0..180 {
+        for x in 0..320 {
+            let radius = (f64::from(x) + 0.5 - 160.0).hypot(f64::from(y) + 0.5 - 90.0);
+            if (radius - 91.8).abs() > 28.0 {
+                assert_eq!(middle.at(x, y), plain.at(x, y), "({x}, {y}) is off the ring");
+            } else if middle.at(x, y) != plain.at(x, y) {
+                moved += 1;
+            }
+        }
+    }
+    assert!(moved > 1000, "the ring bends the stripes: {moved} pixels");
+    assert!(wave("wave-corner").pixels != middle.pixels, "at moves the middle of the ring");
+    refused("lens.tsx", "bad-progress", "Fx.shockwave: progress");
+    refused("lens.tsx", "bad-at", "Fx.shockwave: at");
+}
+
+#[test]
+fn lens_warps_are_the_same_on_one_and_four_workers_and_from_any_start() {
+    if !have_gpu() || !have_ffmpeg() {
+        return;
+    }
+    let one = hashes_comp("lens.tsx", Some("moving"), 1);
+    assert_eq!(one.len(), 20, "one hash a frame");
+    assert_eq!(one, hashes_comp("lens.tsx", Some("moving"), 4));
+    let moving = |frame: u32| shot("lens.tsx", "moving", frame).pixels;
+    assert!(moving(7) != moving(8), "the warp follows the frame");
+    assert!(moving(7) == moving(7), "a frame alone repeats");
+}
+
+fn graded(composition: &str) -> Still {
+    still_comp("grading.tsx", composition, 0).expect("renders")
+}
+
+#[test]
+fn grading_left_at_its_defaults_changes_no_pixel() {
+    if !have_gpu() {
+        return;
+    }
+    let (identity, plain) = (graded("identity"), graded("passed"));
+    let differing: Vec<_> =
+        identity.pixels.iter().zip(&plain.pixels).filter(|(a, b)| a != b).map(|(a, b)| (*a, *b)).collect();
+    assert!(
+        identity.pixels.len() == plain.pixels.len() && differing.is_empty(),
+        "{} bytes differ, first {:?}",
+        differing.len(),
+        differing.first()
+    );
+}
+
+#[test]
+fn cdl_curves_and_hsl_move_the_colours_they_name_and_leave_the_others() {
+    if !have_gpu() {
+        return;
+    }
+    let frame = graded("grade");
+    let expected: [(&str, [u8; 3]); 14] = [
+        ("hsl greys a blue inside its range", [144, 144, 144]),
+        ("hsl leaves a red outside its range", [255, 0, 0]),
+        ("cdl slope multiplies one channel", [128, 64, 64]),
+        ("cdl offset lifts one channel", [64, 128, 64]),
+        ("cdl power bends the middle", [64, 64, 64]),
+        ("cdl saturation 0 leaves the luma", [54, 54, 54]),
+        ("the master curve passes through its point", [192, 192, 192]),
+        ("a red curve inverts red only", [0, 128, 0]),
+        ("a flat stretch of a curve does not overshoot", [128, 128, 128]),
+        ("hsl turns red to green", [0, 255, 0]),
+        ("hsl lightens a red in its range", [255, 64, 64]),
+        ("hsl range leaves grey, which has no hue", [128, 128, 128]),
+        ("hsl with no range reaches grey", [255, 255, 255]),
+        ("a curve is flat before its first point", [128, 128, 128]),
+    ];
+    for (index, (name, [r, g, b])) in expected.into_iter().enumerate() {
+        let index = index as u32;
+        let actual = frame.at(index % 5 * 100 + 50, index / 5 * 100 + 50);
+        assert!(near(actual, [r, g, b, 255], 2), "{name}: {actual:?}");
+    }
+    let both = frame.at(450, 250);
+    assert!(near(both, [255, 0, 0, 255], 2), "the master curve runs before the red curve: {both:?}");
+}
+
+#[test]
+fn a_bad_grading_argument_names_the_builder() {
+    for (composition, needle) in
+        [("order", "Fx.curves"), ("short", "Fx.curves"), ("slope", "Fx.cdl"), ("hue", "Fx.hsl")]
+    {
+        let error = still_comp("grading_bad.tsx", composition, 0).expect_err("a bad argument must fail").to_string();
+        assert!(error.contains(needle), "{composition}: {error}");
+    }
+}
+
+#[test]
+fn grading_that_moves_with_the_frame_is_the_same_on_one_and_four_workers() {
+    if !have_gpu() || !have_ffmpeg() {
+        return;
+    }
+    let one = hashes_comp("grading.tsx", Some("moving"), 1);
+    assert_eq!(one.len(), 8, "one hash a frame");
+    assert_ne!(one[0][6..], one[7][6..], "the grade moves");
+    assert_eq!(one, hashes_comp("grading.tsx", Some("moving"), 4));
+}
+
+#[test]
+fn key_and_luma_key_remove_what_they_name_and_despill_takes_the_green_fringe() {
+    if !have_gpu() {
+        return;
+    }
+    let frame = still_comp("keying.tsx", "key", 0).expect("renders");
+    let expected: [(&str, [u8; 3]); 10] = [
+        ("a darker screen green is removed", [255, 0, 255]),
+        ("a red subject stays", [255, 0, 0]),
+        ("a green fringe loses its green", [64, 64, 64]),
+        ("despill 0 keeps the fringe", [64, 192, 64]),
+        ("grey is left alone", [128, 128, 128]),
+        ("a blue screen despills blue", [64, 64, 64]),
+        ("luma key removes black", [255, 0, 255]),
+        ("luma key keeps grey", [128, 128, 128]),
+        ("an inverted luma key removes grey", [255, 0, 255]),
+        ("grey between low and high is half there", [190, 62, 190]),
+    ];
+    for (index, (name, [r, g, b])) in expected.into_iter().enumerate() {
+        let index = index as u32;
+        let actual = frame.at(index % 5 * 100 + 50, index / 5 * 100 + 50);
+        assert!(near(actual, [r, g, b, 255], 4), "{name}: {actual:?}");
+    }
+}
+
+#[test]
+fn matte_choke_shrinks_grows_and_feathers_the_edge() {
+    if !have_gpu() {
+        return;
+    }
+    let frame = still_comp("keying.tsx", "choke", 0).expect("renders");
+    let across = |tile: u32, x: u32| frame.at(tile * 100 + x, 50);
+    let white = [255, 255, 255, 255];
+    let black = [0, 0, 0, 255];
+    for (name, tile, first, last, color) in [
+        ("the default changes nothing", 0, 40, 59, white),
+        ("shrink 1 removes one pixel", 1, 41, 58, white),
+        ("shrink -1 adds one pixel of the edge colour", 2, 39, 60, [255, 0, 0, 255]),
+    ] {
+        for (x, expected) in [(first - 1, black), (first, color), (last, color), (last + 1, black)] {
+            assert!(near(across(tile, x), expected, 2), "{name} at {x}: {:?}", across(tile, x));
+        }
+        let column = frame.at(tile * 100 + 50, first);
+        assert!(near(column, color, 2), "{name} from the top: {column:?}");
+        let above = frame.at(tile * 100 + 50, first - 1);
+        assert!(near(above, black, 2), "{name} above the top: {above:?}");
+    }
+    let soft = [36, 39, 42, 50].map(|x| across(3, x)[0]);
+    assert!(soft[0] < soft[1] && soft[1] < soft[2] && soft[2] < soft[3], "a ramp: {soft:?}");
+    assert!(soft[1] > 20 && soft[2] < 235 && soft[3] > 250, "soft only near the edge: {soft:?}");
+    assert!(near(across(4, 41), [128, 128, 128, 255], 3), "shrink 1.5 is halfway: {:?}", across(4, 41));
+}
+
+#[test]
+fn matte_choke_grows_a_keyed_soft_edge_in_the_subject_colour() {
+    if !have_gpu() {
+        return;
+    }
+    let frame = still_comp("keying.tsx", "grow", 0).expect("renders");
+    let [subject, ground] = [[216.0, 160.0, 112.0], [255.0, 0.0, 255.0]];
+    let stray: Vec<_> = (0..200 * 200)
+        .map(|at| (at % 200, at / 200, frame.at(at % 200, at / 200)))
+        .filter(|(_, _, pixel)| {
+            let part = f64::from(pixel[1]) / subject[1];
+            [0, 2].into_iter().any(|channel: usize| {
+                let due = ground[channel] + (subject[channel] - ground[channel]) * part;
+                (f64::from(pixel[channel]) - due).abs() > 4.0
+            })
+        })
+        .collect();
+    assert!(
+        stray.is_empty(),
+        "{} pixels are neither the subject nor the ground, first {:?}",
+        stray.len(),
+        stray.first()
+    );
+    assert!(near(frame.at(26, 100), [216, 160, 112, 255], 3), "the edge moved out: {:?}", frame.at(26, 100));
+}
+
+#[test]
+fn matte_choke_grows_a_thin_keyed_part_in_its_own_colour() {
+    if !have_gpu() {
+        return;
+    }
+    let frame = still_comp("keying.tsx", "grow-thin", 0).expect("renders");
+    let dark: Vec<_> =
+        (20..80).map(|y| (y, frame.at(49, y))).filter(|(_, pixel)| pixel[1] < 140 && pixel[0] < 200).collect();
+    assert!(dark.is_empty(), "the grown band carries the fringe colour: {dark:?}");
+}
+
+#[test]
+fn matte_choke_counts_composition_pixels_at_any_scale() {
+    if !have_gpu() {
+        return;
+    }
+    let dir = scratch("choke-scale");
+    let output = dir.path().join("frame.png");
+    let mut job = StillJob::new(fixture("keying.tsx"), &output);
+    job.composition = Some("choke".to_owned());
+    job.scale = 2.0;
+    render_still(&job).expect("renders");
+    let frame = decoded(&output);
+    let row = [80, 81, 82, 117, 118, 119].map(|x| frame.at(200 + x, 100)[0]);
+    assert!(row[0] < 3 && row[1] < 3 && row[2] > 252 && row[3] > 252 && row[4] < 3 && row[5] < 3, "{row:?}");
+}
+
+#[test]
+fn a_bad_keying_argument_names_the_builder() {
+    for (composition, needle) in [
+        ("despill", "Fx.key"),
+        ("color", "Fx.key"),
+        ("luma", "Fx.lumaKey"),
+        ("choke", "Fx.matteChoke"),
+        ("feather", "Fx.matteChoke"),
+    ] {
+        let error = still_comp("keying_bad.tsx", composition, 0).expect_err("a bad argument must fail").to_string();
+        assert!(error.contains(needle), "{composition}: {error}");
+    }
+}
+
+#[test]
+fn keying_that_moves_with_the_frame_is_the_same_on_one_and_four_workers() {
+    if !have_gpu() || !have_ffmpeg() {
+        return;
+    }
+    let one = hashes_comp("keying.tsx", Some("moving"), 1);
+    assert_eq!(one.len(), 8, "one hash a frame");
+    assert_ne!(one[0][6..], one[7][6..], "the key moves");
+    assert_eq!(one, hashes_comp("keying.tsx", Some("moving"), 4));
+}
+
+#[test]
+fn a_gradient_map_recolours_by_brightness() {
+    if !have_gpu() {
+        return;
+    }
+    let mapped = shot("looks.tsx", "gradient-map", 0);
+    assert!(near(mapped.at(50, 90), [0, 0, 128, 255], 2), "black takes the first stop: {:?}", mapped.at(50, 90));
+    assert!(
+        near(mapped.at(150, 90), [255, 1, 103, 255], 3),
+        "mid grey takes the middle stop: {:?}",
+        mapped.at(150, 90)
+    );
+    assert!(near(mapped.at(260, 90), [255, 255, 255, 255], 2), "white takes the last stop: {:?}", mapped.at(260, 90));
+    refused("looks.tsx", "one-stop", "Fx.gradientMap: colors");
+    refused("looks.tsx", "nine-stops", "Fx.gradientMap: colors");
+    refused("looks.tsx", "bad-stop", "Fx.gradientMap: colors");
+}
+
+#[test]
+fn a_colour_replace_moves_near_colours_and_keeps_their_shade() {
+    if !have_gpu() {
+        return;
+    }
+    let replaced = shot("looks.tsx", "replace", 0);
+    assert!(near(replaced.at(50, 90), [64, 64, 192, 255], 2), "the colour itself: {:?}", replaced.at(50, 90));
+    assert!(
+        near(replaced.at(150, 90), [48, 48, 176, 255], 2),
+        "a darker copy stays darker: {:?}",
+        replaced.at(150, 90)
+    );
+    assert!(near(replaced.at(260, 90), [0, 255, 0, 255], 2), "another colour stays: {:?}", replaced.at(260, 90));
+    let exact = shot("looks.tsx", "replace-exact", 0);
+    assert!(near(exact.at(150, 90), [176, 48, 48, 255], 2), "past the tolerance: {:?}", exact.at(150, 90));
+    refused("looks.tsx", "wide-tolerance", "Fx.colorReplace: tolerance");
+    refused("looks.tsx", "no-target", "Fx.colorReplace: to");
+}
+
+#[test]
+fn a_crosshatch_draws_more_lines_where_it_is_darker() {
+    if !have_gpu() {
+        return;
+    }
+    let hatched = shot("looks.tsx", "hatch", 0);
+    let ink = |left: u32| {
+        (left..left + 80)
+            .flat_map(|x| (50..130).map(move |y| (x, y)))
+            .filter(|(x, y)| hatched.at(*x, *y)[0] < 128)
+            .count()
+    };
+    let (black, grey, white) = (ink(10), ink(110), ink(210));
+    assert_eq!(white, 0, "white stays paper");
+    assert!(grey > 1000 && black > grey * 3 / 2 && black < 6400, "black {black}, grey {grey}");
+    refused("looks.tsx", "tight-hatch", "Fx.crosshatch: spacing");
+}
+
+#[test]
+fn a_kuwahara_flattens_a_speck_and_keeps_a_hard_edge() {
+    if !have_gpu() {
+        return;
+    }
+    let oil = shot("looks.tsx", "oil", 0);
+    for x in [150, 158, 159] {
+        assert_eq!(oil.at(x, 40), [0, 0, 0, 255], "black up to the edge at {x}");
+    }
+    for x in [160, 161, 170] {
+        assert_eq!(oil.at(x, 40), [255, 255, 255, 255], "white from the edge at {x}");
+    }
+    for (x, y) in [(60, 90), (61, 91)] {
+        assert!(oil.at(x, y)[0] < 40, "the speck is gone at ({x}, {y}): {:?}", oil.at(x, y));
+    }
+    refused("looks.tsx", "wide-oil", "Fx.kuwahara: radius");
+}
+
+#[test]
+fn ascii_art_picks_denser_characters_for_brighter_cells() {
+    if !have_gpu() {
+        return;
+    }
+    let text = shot("looks.tsx", "text", 0);
+    let lit = |left: u32| {
+        (left..left + 80).flat_map(|x| (50..130).map(move |y| (x, y))).filter(|(x, y)| text.at(*x, *y)[0] > 100).count()
+    };
+    let (black, grey, white) = (lit(10), lit(110), lit(210));
+    assert_eq!(black, 0, "black is a space");
+    assert!(grey > 500 && white > grey * 2 && white < 6400, "white {white}, grey {grey}");
+    for y in 50..60 {
+        for x in 210..220 {
+            assert_eq!(text.at(x, y), text.at(x + 10, y + 10), "one character per 10 pixel cell, at ({x}, {y})");
+        }
+    }
+    let green = shot("looks.tsx", "text-green", 0);
+    let cell: Vec<[u8; 4]> =
+        (210..220).flat_map(|x| (50..60).map(move |y| (x, y))).map(|(x, y)| green.at(x, y)).collect();
+    assert!(
+        cell.contains(&[0, 255, 0, 255]) && cell.iter().all(|p| p[0] == 0 && p[2] == 0),
+        "drawn in the cell's own colour"
+    );
+    refused("looks.tsx", "tiny-text", "Fx.ascii: cell");
+}
+
+#[test]
+fn linear_averages_real_light_in_every_blur() {
+    if !have_gpu() {
+        return;
+    }
+    let pair = |id: &str| (shot("linear.tsx", id, 0), shot("linear.tsx", &format!("{id}-linear"), 0));
+    let decoded = |v: u8| ((f32::from(v) / 255.0 + 0.055) / 1.055).powf(2.4) * 255.0;
+    let (plain, lit) = pair("blur");
+    for x in [140, 160, 180] {
+        let (was, now) = (plain.at(x, 90), lit.at(x, 90));
+        assert!(now[0] > was[0] && now[1] > was[1], "brighter at {x}: {was:?} {now:?}");
+        for channel in 0..2 {
+            let share = decoded(now[channel]);
+            assert!((share - f32::from(was[channel])).abs() < 8.0, "the same width at {x}: {was:?} {now:?}");
+        }
+    }
+    for (id, x) in [("smear", 160), ("zoom", 180)] {
+        let (was, now) = pair(id);
+        let (was, now) = (was.at(x, 90), now.at(x, 90));
+        assert!(now[0] > was[0] + 20 && now[1] > was[1] + 20, "{id}: {was:?} {now:?}");
+    }
+    let (was, now) = pair("bloom");
+    assert!(now.at(195, 90)[0] > was.at(195, 90)[0] + 20, "bloom: {:?} {:?}", was.at(195, 90), now.at(195, 90));
+    let (_, dim) = pair("dim-bloom");
+    assert!(dim.at(194, 90)[0] > 20, "a colour above the threshold still glows: {:?}", dim.at(194, 90));
+    let (_, inverted) = pair("then-invert");
+    let middle = lit.at(160, 90);
+    assert!(near(inverted.at(160, 90), [255 - middle[0], 255 - middle[1], 255, 255], 2), "{:?}", inverted.at(160, 90));
+    let (_, half) = pair("half");
+    assert_eq!(half.at(40, 90), [255, 0, 0, 255], "the other side is untouched");
+    assert!(near(half.at(170, 90), lit.at(170, 90), 2), "{:?} {:?}", half.at(170, 90), lit.at(170, 90));
+    let (was, now) = pair("no-average");
+    assert_eq!(was.pixels, now.pixels, "nothing to average");
+    refused("linear.tsx", "bad-linear", "<Effects>: linear");
+}
+
+#[test]
+fn a_linear_blur_before_a_large_cube_averages_light_and_then_grades_it() {
+    if !have_gpu() {
+        return;
+    }
+    let edge = |id: &str| (99..=100).map(|x| i32::from(shot("lut_layer.tsx", id, 0).at(x, 50)[0])).sum::<i32>() / 2;
+    let (plain, lit) = (edge("blur-lut"), edge("blur-lut-linear"));
+    assert!((plain - 127).abs() <= 6, "the inverted middle of the stored values: {plain}");
+    assert!((lit - 67).abs() <= 10, "the inverted middle of the light: {lit}");
+}
+
+#[test]
+fn a_large_cube_leaves_nothing_below_a_turned_or_scaled_layer() {
+    if !have_gpu() {
+        return;
+    }
+    for (id, below) in [("rotated", 64), ("scaled", 50), ("split", 64)] {
+        let frame = shot("lut_layer.tsx", id, 0);
+        assert!(near(frame.at(100, 30), [128, 128, 128, 255], 2), "{id}: the box is drawn: {:?}", frame.at(100, 30));
+        let stray = (0..200).flat_map(|x| (below..100).map(move |y| (x, y))).find(|&(x, y)| frame.at(x, y) != [255; 4]);
+        assert_eq!(stray.map(|(x, y)| (x, y, frame.at(x, y))), None, "{id}: only the page is below the box");
+    }
+}
+
+#[test]
+fn a_wide_linear_blur_of_a_thin_line_fades_without_stripes() {
+    if !have_gpu() {
+        return;
+    }
+    for radius in [60, 100, 200, 400] {
+        for (name, centre, upright) in [("upright", 160, true), ("level", 90, false)] {
+            let still = shot("linear.tsx", &format!("{name}-{radius}-linear"), 0);
+            let profile: Vec<u8> =
+                (0..centre).map(|at| if upright { still.at(at, 90) } else { still.at(160, at) }[0]).collect();
+            assert!(profile[centre as usize - 1] > 5, "{name} {radius}: the line is drawn: {profile:?}");
+            assert!(
+                profile
+                    .iter()
+                    .scan(0, |peak, &v| Some(std::mem::replace(peak, v.max(*peak)).saturating_sub(v)))
+                    .all(|drop| drop <= 1),
+                "{name} {radius}: brighter towards the line all the way: {profile:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn looks_and_linear_blurs_are_the_same_on_one_and_four_workers_and_alone() {
+    if !have_gpu() || !have_ffmpeg() {
+        return;
+    }
+    let one = hashes_comp("linear.tsx", Some("moving"), 1);
+    assert_eq!(one.len(), 12);
+    assert_eq!(one, hashes_comp("linear.tsx", Some("moving"), 4));
+    let dir = scratch("alone");
+    let hash = dir.path().join("hash.txt");
+    let mut job = RenderJob::new(fixture("linear.tsx"), dir.path().join("out.mp4"));
+    job.composition = Some("moving".to_owned());
+    job.frames = Some(supermotion::FrameRange { start: 7, end: 7 }.into());
+    job.frame_hashes = Some(hash.clone());
+    job.hardware = Hardware::Software;
+    render(&job, |_| {}).expect("renders");
+    assert_eq!(std::fs::read_to_string(&hash).expect("the hash").trim(), one[7]);
+}
+
+#[test]
+fn a_beam_has_a_white_core_a_coloured_glow_and_tapered_ends() {
+    let frame = still_comp("beam.tsx", "steady", 0).expect("renders");
+    let core = frame.at(160, 100);
+    assert!(core[0] > 220 && core[1] > 220 && core[2] > 220, "the core is white: {core:?}");
+    let glow = frame.at(160, 116);
+    assert!(glow[2] > 30 && glow[2] > glow[0], "the glow is blue: {glow:?}");
+    let white = |x: u32| (0..200).filter(|y| frame.at(x, *y)[0] > 220).count();
+    assert!(white(44) < white(160), "the core thins at its end: {} against {}", white(44), white(160));
+}
+
+#[test]
+fn a_beam_flickers_by_frame_and_seed_and_repeats_exactly() {
+    let shot = |name: &str, frame| still_comp("beam.tsx", name, frame).expect("renders").pixels;
+    assert_eq!(shot("plain", 3), shot("plain", 3), "a frame is a pure function of its number");
+    assert_ne!(shot("plain", 3), shot("plain", 4), "the glow flickers");
+    assert_ne!(shot("plain", 3), shot("seeded", 3), "the seed picks the flicker");
+    assert_eq!(shot("steady", 3), shot("steady", 4), "flicker 0 holds still");
+}
+
+#[test]
+fn a_wide_beam_blooms_close_to_its_core_without_ghost_copies() {
+    if !have_gpu() {
+        return;
+    }
+    let shot = |name: &str| still_comp("beam.tsx", name, 0).expect("renders");
+    let (plain, bloomed) = (shot("wide"), shot("wide-bloom"));
+    assert!(plain.at(160, 100)[0] > 220, "the core is there: {:?}", plain.at(160, 100));
+    for y in [55, 60, 65] {
+        let (without, with) = (plain.at(160, y)[0], bloomed.at(160, y)[0]);
+        assert!(with.abs_diff(without) <= 3, "bloom repeats the core at y={y}: {without} to {with}");
+    }
+}
+
+#[test]
+fn a_bloomed_beam_is_the_same_for_any_worker_count() {
+    if !have_gpu() || !have_ffmpeg() {
+        return;
+    }
+    let shot = |name: &str| still_comp("beam.tsx", name, 3).expect("renders").pixels;
+    assert_ne!(shot("bloom"), shot("plain"), "bloom adds light");
+    let one = hashes_comp("beam.tsx", Some("bloom"), 1);
+    assert_eq!(one.len(), 8);
+    assert_eq!(one, hashes_comp("beam.tsx", Some("bloom"), 4));
 }

@@ -415,6 +415,45 @@ mount(() => <Composition id="path" width={200} height={200} fps={30} durationInF
 }
 
 #[test]
+fn a_matte_object_with_a_wrong_key_or_no_picture_names_it() {
+    let needs = |keys: &str| format!("matte needs element, src or gradient, got {keys}");
+    let unknown =
+        |key: &str| format!("unknown matte key \"{key}\"; supported: element, src, gradient, mode, invert, fit");
+    for (matte, problem) in [
+        (
+            r##"{ mask: <View style={{ width: 40, height: 40, backgroundColor: "#ffffff" }} />, mode: "alpha" }"##,
+            needs("mask, mode"),
+        ),
+        (r##"{ source: "mask.png" }"##, needs("source")),
+        ("{}", needs("no keys")),
+        (
+            r##"{ element: <View style={{ width: 40, height: 40, backgroundColor: "#ffffff" }} />, inverted: true }"##,
+            unknown("inverted"),
+        ),
+        (r##"{ gradient: "linear-gradient(90deg, #000, #fff)", modes: "luma" }"##, unknown("modes")),
+        (r##"{ src: "mask.png", object: "cover" }"##, unknown("object")),
+    ] {
+        let tsx = format!(
+            r##"import {{ mount, View }} from "nsh";
+import {{ AbsoluteFill, Composition, Layer }} from "supermotion";
+function Scene() {{
+  return (
+    <AbsoluteFill style={{{{ backgroundColor: "#000000" }}}}>
+      <Layer matte={{{matte}}} style={{{{ width: 40, height: 40 }}}}>
+        <View style={{{{ width: 40, height: 40, backgroundColor: "#ff0000" }}}} />
+      </Layer>
+    </AbsoluteFill>
+  );
+}}
+mount(() => <Composition id="matte" width={{40}} height={{40}} fps={{30}} durationInFrames={{1}} component={{Scene}} />);
+"##
+        );
+        let error = render_tsx("matte-key", &tsx).err().unwrap_or_else(|| panic!("{matte}: the matte is refused"));
+        assert!(error.to_string().contains(&format!("<Layer>: {problem}")), "{matte}: {error}");
+    }
+}
+
+#[test]
 fn node_alpha_luminance_and_inverted_mattes_render_with_gpu() {
     if !have_gpu() {
         return;

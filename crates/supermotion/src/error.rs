@@ -92,6 +92,19 @@ impl Error {
         Self::Composition(message.into())
     }
 
+    pub(crate) fn in_sub_frame(self) -> Self {
+        let named = |message: String| {
+            let (first, rest) = message.split_at(message.find('\n').unwrap_or(message.len()));
+            format!("{first} (in a motion blur sub-frame, between two frames){rest}")
+        };
+        match self {
+            Self::Engine(message) => Self::Engine(named(message)),
+            Self::Composition(message) => Self::Composition(named(message)),
+            Self::Invalid(message) => Self::Invalid(named(message)),
+            other => other,
+        }
+    }
+
     /// Wraps an I/O failure with the context of what was read or written.
     pub fn io(context: impl Into<String>, source: std::io::Error) -> Self {
         Self::Io { context: context.into(), source }

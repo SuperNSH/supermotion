@@ -42,7 +42,7 @@ fn png_frames(renderer: Renderer, dir: &Path) -> Vec<(u32, u32, Vec<u8>)> {
 }
 
 fn png_frames_of(entry: &str, renderer: Renderer, dir: &Path) -> Vec<(u32, u32, Vec<u8>)> {
-    let out = dir.join(format!("{entry}-{renderer:?}"));
+    let out = dir.join(format!("{}-{renderer:?}", entry.replace(['.', '/'], "-")));
     let mut job = FramesJob::new(fixture(entry), &out);
     job.renderer = renderer;
     render_frames(&job, |_| {}).expect("renders the frames");
@@ -128,6 +128,89 @@ fn the_gpu_renderer_matches_the_cpu_renderer_within_psnr_and_ssim() {
     let gpu = png_frames(Renderer::Gpu, dir.path());
     assert_eq!(cpu.len(), 8);
     assert_eq!(cpu.len(), gpu.len());
+    for (index, ((width, height, a), (_, _, b))) in cpu.iter().zip(&gpu).enumerate() {
+        let channels = a.len() / (*width as usize * *height as usize);
+        let (db, similar) = (psnr(a, b), ssim(a, b, *width as usize, *height as usize, channels));
+        assert!(db >= 40.0 && similar >= 0.995, "frame {index}: {db:.2} dB, SSIM {similar:.5}");
+    }
+}
+
+fn assert_renderers_agree(entry: &str) {
+    let dir = scratch("gpu-agree");
+    let cpu = png_frames_of(entry, Renderer::Cpu, dir.path());
+    let gpu = png_frames_of(entry, Renderer::Gpu, dir.path());
+    assert!(!cpu.is_empty());
+    assert_eq!(cpu.len(), gpu.len());
+    for ((width, height, a), (_, _, b)) in cpu.iter().zip(&gpu) {
+        let channels = a.len() / (*width as usize * *height as usize);
+        let (db, similar) = (psnr(a, b), ssim(a, b, *width as usize, *height as usize, channels));
+        assert!(db >= 40.0 && similar >= 0.995, "{db:.2} dB, SSIM {similar:.5}");
+    }
+}
+
+#[test]
+fn colour_grading_matches_between_the_renderers() {
+    if have_gpu() {
+        assert_renderers_agree("../effects/grading.tsx");
+    }
+}
+
+#[test]
+fn keying_matches_between_the_renderers() {
+    if have_gpu() {
+        assert_renderers_agree("../effects/keying.tsx");
+    }
+}
+
+#[test]
+fn background_items_match_between_the_renderers_and_for_any_painter_count() {
+    if !have_gpu() {
+        return;
+    }
+    let items = [
+        ("BgGrid", include_str!("../../../registry/bg-grid/bg-grid.tsx")),
+        ("BgFloorGrid", include_str!("../../../registry/bg-floor-grid/bg-floor-grid.tsx")),
+        ("BgStreaks", include_str!("../../../registry/bg-streaks/bg-streaks.tsx")),
+        ("BgFlow", include_str!("../../../registry/bg-flow/bg-flow.tsx")),
+        ("BgTopo", include_str!("../../../registry/bg-topo/bg-topo.tsx")),
+        ("BgRings", include_str!("../../../registry/bg-rings/bg-rings.tsx")),
+        ("BgBokeh", include_str!("../../../registry/bg-bokeh/bg-bokeh.tsx")),
+    ];
+    for (name, source) in items {
+        let dir = scratch("background");
+        let entry = dir.path().join("video.tsx");
+        std::fs::write(dir.path().join("item.tsx"), source).expect("the item");
+        let video = format!(
+            r#"import {{ mount }} from "nsh";
+import {{ Composition }} from "supermotion";
+import {{ {name} }} from "./item";
+mount(() => <Composition id="main" width={{320}} height={{180}} fps={{30}} durationInFrames={{8}} component={{() => <{name} />}} />);
+"#
+        );
+        std::fs::write(&entry, video).expect("the entry");
+        let entry = entry.to_str().expect("a UTF-8 path");
+        let cpu = png_frames_of(entry, Renderer::Cpu, dir.path());
+        let gpu = png_frames_of(entry, Renderer::Gpu, dir.path());
+        assert_eq!((cpu.len(), gpu.len()), (8, 8), "{name}");
+        for ((width, height, a), (_, _, b)) in cpu.iter().zip(&gpu) {
+            let channels = a.len() / (*width as usize * *height as usize);
+            let (db, similar) = (psnr(a, b), ssim(a, b, *width as usize, *height as usize, channels));
+            assert!(db >= 40.0 && similar >= 0.995, "{name}: {db:.2} dB, SSIM {similar:.5}");
+        }
+        let one = hashes_of(entry, Renderer::Gpu, 1, dir.path());
+        assert_eq!(one, hashes_of(entry, Renderer::Gpu, 4, dir.path()), "{name}");
+    }
+}
+
+#[test]
+fn a_terminal_replay_matches_between_the_renderers() {
+    if !have_gpu() {
+        return;
+    }
+    let dir = scratch("gpu-replay");
+    let cpu = png_frames_of("../code/replay.tsx", Renderer::Cpu, dir.path());
+    let gpu = png_frames_of("../code/replay.tsx", Renderer::Gpu, dir.path());
+    assert_eq!((cpu.len(), gpu.len()), (60, 60));
     for (index, ((width, height, a), (_, _, b))) in cpu.iter().zip(&gpu).enumerate() {
         let channels = a.len() / (*width as usize * *height as usize);
         let (db, similar) = (psnr(a, b), ssim(a, b, *width as usize, *height as usize, channels));
@@ -410,4 +493,50 @@ fn a_gpu_motion_blur_resolves_its_sub_frames_into_the_native_encoders_pixel_buff
     let (cpu_video, _, cpu_zero_copy, _) = render_native(dir.path(), Renderer::Cpu, 2, blur);
     assert_eq!(cpu_zero_copy, 0);
     assert_native_parity(&gpu_video, &cpu_video);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn both_encoders_read_the_same_gpu_frames() {
+    if !have_gpu() || !nsh_media::ffmpeg_installed() {
+        return;
+    }
+    let dir = scratch("encoder-frames");
+    let hashes = |backend: nsh_media::Backend, blur: Option<MotionBlur>| {
+        let tag = format!("{backend:?}-{}", blur.is_some());
+        let path = dir.path().join(format!("{tag}.txt"));
+        let mut job = RenderJob::new(fixture("tilted-glass.tsx"), dir.path().join(format!("{tag}.mp4")));
+        job.renderer = Renderer::Gpu;
+        job.backend = backend;
+        job.frame_hashes = Some(path.clone());
+        job.motion_blur = blur;
+        render(&job, |_| {}).expect("renders");
+        std::fs::read_to_string(path).expect("the hash file")
+    };
+    for blur in [None, Some(MotionBlur::new(4, 180.0).expect("a valid blur"))] {
+        let native = hashes(nsh_media::Backend::Native, blur);
+        assert_eq!(native, hashes(nsh_media::Backend::Ffmpeg, blur), "blur {blur:?}");
+    }
+}
+
+#[test]
+fn a_text_box_matches_between_the_renderers_and_for_any_painter_count() {
+    let dir = scratch("gpu-text-box");
+    let one = hashes_of("text-box.tsx", Renderer::Cpu, 1, dir.path());
+    assert_eq!(one, hashes_of("text-box.tsx", Renderer::Cpu, 4, dir.path()));
+    if !have_gpu() {
+        return;
+    }
+    let cpu = png_frames_of("text-box.tsx", Renderer::Cpu, dir.path());
+    let gpu = png_frames_of("text-box.tsx", Renderer::Gpu, dir.path());
+    assert_eq!((cpu.len(), gpu.len()), (4, 4));
+    for ((width, height, a), (_, _, b)) in cpu.iter().zip(&gpu) {
+        let channels = a.len() / (*width as usize * *height as usize);
+        let (db, similar) = (psnr(a, b), ssim(a, b, *width as usize, *height as usize, channels));
+        assert!(db >= 40.0 && similar >= 0.995, "{db:.2} dB, SSIM {similar:.5}");
+    }
+    assert_eq!(
+        hashes_of("text-box.tsx", Renderer::Gpu, 1, dir.path()),
+        hashes_of("text-box.tsx", Renderer::Gpu, 4, dir.path())
+    );
 }

@@ -68,6 +68,7 @@ function WorldScene() {
         >
           <MapRoute from={[-74, 40.7]} to={[-0.12, 51.5]} progress={() => Math.min(1, Math.max(0, (frame() - 10) / 40))} curve="arc" marker="plane" dash />
           <MapRoute from={[139.7, 35.7]} to={[151.2, -33.9]} progress={() => Math.min(1, Math.max(0, (frame() - 25) / 40))} marker="dot" />
+          <MapRoute points={[[-43.2, -22.9], [-17.4, 14.7], [31.2, 30], [55.3, 25.2], [77.2, 28.6]]} progress={() => Math.min(1, frame() / 60)} marker="dot" />
           <MapPin at={[-74, 40.7]} label="New York" />
           <MapPin at={[-0.12, 51.5]} label="London" delay={20} />
           <MapPin at={[139.7, 35.7]} label="Tokyo" delay={12} />

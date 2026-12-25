@@ -244,7 +244,7 @@ fn init_scaffolds_a_project_that_renders() {
     for name in ["video.tsx", "nsh.json", "README.md", ".gitignore"] {
         assert!(project.join(name).is_file(), "{name}");
     }
-    assert_eq!(scaffolded.files.len(), 4);
+    assert_eq!(scaffolded.files.len(), 5);
     // A second scaffold refuses to clobber the files without --force.
     assert!(scaffold(&project, false).is_err());
     assert!(scaffold(&project, true).is_ok());
@@ -782,6 +782,12 @@ fn a_canvas_image_that_is_missing_fails_the_render() {
     };
     assert!(matches!(error, supermotion::Error::Render(_)), "a render error: {error}");
     assert!(error.to_string().contains("missing.png"), "the error names the image: {error}");
+}
+
+#[test]
+fn a_spectrum_reads_the_sound_past_the_end_of_the_composition() {
+    let entry = "../audio_data/spectrum-trim.tsx";
+    assert!(still(entry, "trimmed", 5, None) == still(entry, "whole", 45, None), "trimBefore moves the sound");
 }
 
 /// One PNG still of composition `id` in `entry` at `frame`, decoded to (width, height, RGBA).

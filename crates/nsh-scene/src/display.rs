@@ -1,3 +1,4 @@
+use std::ops::Range;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use nsh_core::canvas as cv;
@@ -16,6 +17,7 @@ const PIXELATED: u8 = 0xf1;
 const PLACED_ATTACHMENTS: u8 = 0xf2;
 const SHIFTED_BASELINE: u8 = 0xf3;
 const FRACTIONAL_WRAP: u8 = 0xf4;
+const VARIED_AXES: u8 = 0xf5;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Rgba {
@@ -372,6 +374,14 @@ pub struct TextItem {
     pub opacity: f32,
     pub center_y: bool,
     pub outline: Option<TextOutline>,
+    pub fill: Option<Arc<TextFill>>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TextFill {
+    pub rect: Rect,
+    pub radii: Radii,
+    pub paints: Vec<Paint>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -390,6 +400,7 @@ impl std::fmt::Debug for TextItem {
             .field("color", &self.color)
             .field("opacity", &self.opacity)
             .field("outline", &self.outline)
+            .field("fill", &self.fill)
             .finish_non_exhaustive()
     }
 }
@@ -634,6 +645,13 @@ pub enum DisplayItem {
     RestoreLayer,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NamedNode {
+    pub id: u32,
+    pub name: Arc<str>,
+    pub items: Range<usize>,
+}
+
 #[derive(Clone, Debug)]
 pub struct DisplayList {
     size: Size,
@@ -641,6 +659,7 @@ pub struct DisplayList {
     background: Rgba,
     items: Arc<Vec<DisplayItem>>,
     fonts: u32,
+    named: Vec<NamedNode>,
 }
 
 impl DisplayList {
@@ -649,7 +668,14 @@ impl DisplayList {
     }
 
     pub fn with_capacity(size: Size, pixel_ratio: f32, background: Rgba, capacity: usize) -> Self {
-        Self { size, pixel_ratio, background, items: Arc::new(Vec::with_capacity(capacity)), fonts: 0 }
+        Self {
+            size,
+            pixel_ratio,
+            background,
+            items: Arc::new(Vec::with_capacity(capacity)),
+            fonts: 0,
+            named: Vec::new(),
+        }
     }
 
     #[cfg(test)]
@@ -687,6 +713,14 @@ impl DisplayList {
 
     pub fn items(&self) -> &[DisplayItem] {
         &self.items
+    }
+
+    pub fn named(&self) -> &[NamedNode] {
+        &self.named
+    }
+
+    pub(crate) fn name_items_from(&mut self, first: usize, id: u32, name: Arc<str>) {
+        self.named.push(NamedNode { id, name, items: first..self.items.len() });
     }
 
     pub fn items_mut(&mut self) -> &mut [DisplayItem] {
@@ -931,6 +965,15 @@ fn hash_item(h: &mut HashWriter, item: &DisplayItem) {
             if let Some(outline) = text.outline {
                 h.f32(outline.line_width);
                 h.rgba(outline.color);
+            }
+            if let Some(fill) = &text.fill {
+                h.u8(1);
+                h.rect(fill.rect);
+                h.radii(fill.radii);
+                h.u32(fill.paints.len() as u32);
+                for paint in &fill.paints {
+                    hash_paint(h, paint);
+                }
             }
             hash_attributed(h, &text.text);
             let layout = text.layout.downcast::<ParagraphLayout>();
@@ -1679,6 +1722,10 @@ fn hash_style(h: &mut HashWriter, style: &ResolvedTextStyle) {
         h.u8(SHIFTED_BASELINE);
         h.f32(style.baseline_shift.0);
     }
+    if !style.font_variation_settings.axes().is_empty() {
+        h.u8(VARIED_AXES);
+        h.str(style.font_variation_settings.css());
+    }
 }
 
 fn hash_decoration(h: &mut HashWriter, decoration: TextDecoration) {
@@ -1717,6 +1764,7 @@ mod tests {
             opacity: 1.0,
             center_y: false,
             outline: None,
+            fill: None,
         }));
         list
     }
@@ -1801,6 +1849,28 @@ mod tests {
     }
 
     #[test]
+    fn text_hashes_the_font_axes_it_sets() {
+        let list = |axes: &str| {
+            let style = ResolvedTextStyle {
+                font_variation_settings: nsh_core::FontVariationSettings::parse(axes).expect(axes),
+                ..Default::default()
+            };
+            let mut list = text_list("I");
+            let mut items = list.items().to_vec();
+            let DisplayItem::Text(text) = &mut items[0] else { unreachable!() };
+            text.text = Arc::new(AttributedText {
+                text: "I".to_owned(),
+                spans: vec![nsh_core::TextSpan { start: 0, end: 1, style }],
+                ..Default::default()
+            });
+            list.items = Arc::new(items);
+            list.hash()
+        };
+        assert_ne!(list("'wght' 200"), list("'wght' 800"));
+        assert_ne!(list("'wght' 200"), list("normal"));
+    }
+
+    #[test]
     fn text_hashes_its_locale() {
         let list = |locale: Option<nsh_core::platform::Locale>| {
             let mut list = DisplayList::new(Size::new(10.0, 10.0), 1.0, Rgba::BLACK);
@@ -1814,6 +1884,7 @@ mod tests {
                 opacity: 1.0,
                 center_y: false,
                 outline: None,
+                fill: None,
             }));
             list.hash()
         };

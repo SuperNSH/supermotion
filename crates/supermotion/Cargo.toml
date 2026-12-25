@@ -19,10 +19,13 @@ path = "src/main.rs"
 [features]
 # why: nsh-core keeps the source paths of an app's asset files in a release build only with this feature, and the runner needs them.
 declarations = ["nsh-core/declarations"]
+default = ["declarations"]
 
 [dependencies]
 base64 = { workspace = true }
 blake3 = { workspace = true }
+imara-diff = { workspace = true }
+hyphenation = { workspace = true }
 flate2 = { workspace = true }
 mimalloc = { workspace = true }
 clap = { version = "4", features = ["derive"] }
@@ -42,6 +45,7 @@ nsh-webgpu = { workspace = true }
 oxc = { workspace = true }
 rustc-hash = { workspace = true }
 png = { workspace = true }
+rapier3d = { workspace = true }
 ratex-font = { workspace = true }
 ratex-layout = { workspace = true }
 ratex-parser = { workspace = true }
@@ -53,6 +57,7 @@ syntect = { workspace = true }
 tempfile = { workspace = true }
 toml = { workspace = true }
 unicode-segmentation = { workspace = true }
+vte = { workspace = true }
 rustls = { workspace = true }
 ureq = { workspace = true }
 wgpu = { workspace = true }

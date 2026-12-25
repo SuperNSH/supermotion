@@ -4,14 +4,19 @@ use nsh_core::js::host::style_patch_prop;
 use oxc::{
     allocator::Allocator,
     ast::ast::{
-        ImportDeclarationSpecifier, JSXAttribute, JSXAttributeItem, JSXAttributeName, JSXElementName,
+        Declaration, ExportAllDeclaration, ExportFromDeclaration, Expression, IdentifierReference, ImportDeclaration,
+        ImportDeclarationSpecifier, ImportExpression, JSXAttribute, JSXAttributeItem, JSXAttributeName, JSXElementName,
         JSXMemberExpressionObject, JSXOpeningElement, ModuleExportName, ObjectProperty, Program, Statement,
+        TSExternalModuleReference,
     },
     ast_visit::{Visit, walk},
     parser::Parser,
     span::{GetSpan, SourceType, Span},
+    syntax::module_record::ExportExportName,
 };
 use rustc_hash::FxHashSet;
+
+use crate::{props, suggest};
 
 pub(crate) struct SourceFile {
     name: String,
@@ -27,13 +32,13 @@ impl SourceFile {
         Some(Self { name, text, kind })
     }
 
-    fn parse<T>(&self, visit: impl FnOnce(&Program<'_>) -> T) -> Option<T> {
+    pub(crate) fn parse<T>(&self, visit: impl FnOnce(&Program<'_>) -> T) -> Option<T> {
         let allocator = Allocator::default();
         let parsed = Parser::new(&allocator, &self.text, self.kind).parse();
         parsed.diagnostics.is_empty().then(|| visit(&parsed.program))
     }
 
-    fn location(&self, span: Span) -> String {
+    pub(crate) fn location(&self, span: Span) -> String {
         let (line, column, _) = self.line_at(span);
         format!("{}:{line}:{column}", self.name)
     }
@@ -132,14 +137,165 @@ impl<'a> Visit<'a> for ClassNames {
     }
 }
 
-fn attribute_name<'a>(attribute: &JSXAttribute<'a>) -> Option<&'a str> {
+pub(crate) fn attribute_name<'a>(attribute: &JSXAttribute<'a>) -> Option<&'a str> {
     match &attribute.name {
         JSXAttributeName::Identifier(name) => Some(name.name.as_str()),
         JSXAttributeName::NamespacedName(_) => None,
     }
 }
 
+#[derive(Debug)]
+pub(crate) struct Import {
+    pub(crate) specifier: Option<String>,
+    pub(crate) names: Option<Vec<String>>,
+}
+
+pub(crate) fn imports(path: &str, text: &str) -> Option<Vec<Import>> {
+    let kind = SourceType::from_path(path).ok()?;
+    let file = SourceFile { name: path.to_owned(), text: text.to_owned(), kind };
+    file.parse(|program| {
+        let mut scan = Imports { found: Vec::new() };
+        scan.visit_program(program);
+        scan.found
+    })
+}
+
+pub(crate) fn value_exports(path: &str, text: &str) -> Option<Vec<String>> {
+    let kind = SourceType::from_path(path).ok()?;
+    let allocator = Allocator::default();
+    let parsed = Parser::new(&allocator, text, kind).parse();
+    if !parsed.diagnostics.is_empty() {
+        return None;
+    }
+    let record = parsed.module_record;
+    let entries = record.local_export_entries.iter().chain(record.indirect_export_entries.iter());
+    let names = entries.filter(|entry| !entry.is_type).filter_map(|entry| match &entry.export_name {
+        ExportExportName::Name(name) => Some(name.name.to_string()),
+        _ => None,
+    });
+    Some(names.collect())
+}
+
+struct Imports {
+    found: Vec<Import>,
+}
+
+impl Imports {
+    fn push(&mut self, specifier: Option<&str>, names: Option<Vec<String>>) {
+        self.found.push(Import { specifier: specifier.map(str::to_owned), names });
+    }
+}
+
+impl<'a> Visit<'a> for Imports {
+    fn visit_import_declaration(&mut self, import: &ImportDeclaration<'a>) {
+        let names = if import.import_kind.is_type() {
+            Some(Vec::new())
+        } else {
+            import
+                .specifiers
+                .iter()
+                .flatten()
+                .filter_map(|specifier| match specifier {
+                    ImportDeclarationSpecifier::ImportSpecifier(named) => {
+                        (!named.import_kind.is_type()).then(|| Some(export_name(&named.imported).to_owned()))
+                    }
+                    _ => Some(None),
+                })
+                .collect()
+        };
+        self.push(Some(import.source.value.as_str()), names);
+    }
+
+    fn visit_export_from_declaration(&mut self, export: &ExportFromDeclaration<'a>) {
+        let names = export
+            .specifiers
+            .iter()
+            .filter(|specifier| !export.export_kind.is_type() && !specifier.export_kind.is_type())
+            .map(|specifier| export_name(&specifier.local).to_owned())
+            .collect();
+        self.push(Some(export.source.value.as_str()), Some(names));
+    }
+
+    fn visit_export_all_declaration(&mut self, export: &ExportAllDeclaration<'a>) {
+        let names = export.export_kind.is_type().then(Vec::new);
+        self.push(Some(export.source.value.as_str()), names);
+    }
+
+    fn visit_import_expression(&mut self, import: &ImportExpression<'a>) {
+        let specifier = match &import.source {
+            Expression::StringLiteral(literal) => Some(literal.value.as_str()),
+            _ => None,
+        };
+        self.push(specifier, None);
+        walk::walk_import_expression(self, import);
+    }
+
+    fn visit_identifier_reference(&mut self, identifier: &IdentifierReference<'a>) {
+        if identifier.name == "require" {
+            self.push(None, None);
+        }
+    }
+
+    fn visit_ts_external_module_reference(&mut self, reference: &TSExternalModuleReference<'a>) {
+        self.push(Some(reference.expression.value.as_str()), None);
+    }
+}
+
 const MISSING_EXPORT: &str = "[MISSING_EXPORT] ";
+
+// why: nsh-bundler 0.11.0 drops a value's binding with a type of the same name, then calls its tag unbound.
+pub(crate) fn explain_type_named_like_a_tag(message: String, root: &Path) -> String {
+    let Some(name) = message.split_once("> names nothing in scope").and_then(|(before, _)| before.rsplit_once('<'))
+    else {
+        return message;
+    };
+    let name = name.1.to_owned();
+    let shared = message.split(['\n', ' ']).map(|word| Path::new(word.trim_end_matches(':'))).any(|path| {
+        path.is_file()
+            && SourceFile::read(path, root)
+                .and_then(|file| file.parse(|program| declares_type_and_value(program, &name)))
+                .unwrap_or(false)
+    });
+    if !shared {
+        return message;
+    }
+    message.replacen(
+        &format!("<{name}> names nothing in scope"),
+        &format!(
+            "<{name}>: NSH's JSX compiler cannot use a name that is both a type and a value in one file; rename the type {name}, for example to {name}Props"
+        ),
+        1,
+    )
+}
+
+fn declares_type_and_value(program: &Program<'_>, name: &str) -> bool {
+    let (mut types, mut values) = (false, false);
+    for statement in &program.body {
+        let declaration = match statement {
+            Statement::ExportDeclaration(export) => &export.declaration,
+            other => match other.as_declaration() {
+                Some(declaration) => declaration,
+                None => continue,
+            },
+        };
+        match declaration {
+            Declaration::TSTypeAliasDeclaration(alias) => types |= alias.id.name == name,
+            Declaration::TSInterfaceDeclaration(interface) => types |= interface.id.name == name,
+            Declaration::FunctionDeclaration(function) => {
+                values |= function.id.as_ref().is_some_and(|id| id.name == name);
+            }
+            Declaration::ClassDeclaration(class) => values |= class.id.as_ref().is_some_and(|id| id.name == name),
+            Declaration::VariableDeclaration(variables) => {
+                values |= variables
+                    .declarations
+                    .iter()
+                    .any(|one| one.id.get_binding_identifier().is_some_and(|id| id.name == name));
+            }
+            _ => {}
+        }
+    }
+    types && values
+}
 
 pub(crate) fn locate_missing_exports(message: &str, root: &Path, resolve: impl Fn(&str) -> PathBuf) -> String {
     let mut blocks: Vec<String> = Vec::new();
@@ -171,7 +327,12 @@ fn located_missing_export(block: &str, root: &Path, resolve: &impl Fn(&str) -> P
     let candidates = file.parse(|program| import_sites(program, name))?;
     let (specifier, span) =
         candidates.iter().find(|(specifier, _)| names_module(specifier, module)).or_else(|| candidates.first())?;
-    Some(format!("{MISSING_EXPORT}\"{name}\" is not exported by \"{specifier}\"\n{}", file.framed(*span)))
+    let mut located = format!("{MISSING_EXPORT}\"{name}\" is not exported by \"{specifier}\"\n{}", file.framed(*span));
+    if specifier == "supermotion" {
+        let hint = suggest::search_hint(name, props::values().iter().map(String::as_str));
+        located = format!("{}\n  {hint}", located.trim_end());
+    }
+    Some(located)
 }
 
 fn names_module(specifier: &str, module: &str) -> bool {
@@ -217,7 +378,7 @@ fn import_sites(program: &Program<'_>, name: &str) -> Vec<(String, Span)> {
     sites
 }
 
-fn export_name<'a>(name: &'a ModuleExportName<'_>) -> &'a str {
+pub(crate) fn export_name<'a>(name: &'a ModuleExportName<'_>) -> &'a str {
     match name {
         ModuleExportName::IdentifierName(name) => name.name.as_str(),
         ModuleExportName::IdentifierReference(name) => name.name.as_str(),

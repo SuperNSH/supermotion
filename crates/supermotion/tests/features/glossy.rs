@@ -19,7 +19,7 @@ fn require_gpu() -> bool {
     std::env::var_os("NSH_REQUIRE_GPU").is_some_and(|value| !value.is_empty())
 }
 
-fn have_gpu() -> bool {
+pub(crate) fn have_gpu() -> bool {
     if !Gpu::lazy().available() {
         assert!(!require_gpu(), "NSH_REQUIRE_GPU is set, and this machine has no GPU adapter");
         eprintln!("skipping: no GPU adapter on this machine");

@@ -93,7 +93,7 @@ function Row(props: { index: number; text: string; width: number; stacked: boole
   return (
     <Animate in="fade-right" inFrames={18} delay={start - 10}>
       <View style={{ flexDirection: "row", alignItems: "center", gap: ROW_NUMBER_GAP }}>
-        <Text style={{ color: ACCENT, fontFamily: DISPLAY, fontSize: 56, fontWeight: S.typography.displayWeight, width: ROW_NUMBER_WIDTH }}>
+        <Text style={{ color: INK, fontFamily: DISPLAY, fontSize: 56, fontWeight: S.typography.displayWeight, width: ROW_NUMBER_WIDTH }}>
           {String(props.index + 1).padStart(2, "0")}
         </Text>
         <View style={{ gap: ROW_TEXT_GAP, width: props.width }}>
@@ -134,7 +134,7 @@ function Video(props: Props) {
     <AbsoluteFill style={{ backgroundColor: PAPER, padding: pad, flexDirection: stacked ? "column" : "row", gap: stacked ? STACK_GAP : pad, alignItems: stacked ? "flex-start" : "center", justifyContent: stacked ? "center" : "flex-start" }}>
       <View style={{ flexShrink: 0, width: headerWidth, gap: HEADER_GAP, justifyContent: "center" }}>
         <Animate in="fade-up" inFrames={18}>
-          <Text style={{ color: ACCENT, fontFamily: DISPLAY, fontSize: 32, fontWeight: S.typography.displayWeight, letterSpacing: 6 }}>{KICKER}</Text>
+          <Text style={{ color: INK, fontFamily: DISPLAY, fontSize: 32, fontWeight: S.typography.displayWeight, letterSpacing: 6 }}>{KICKER}</Text>
         </Animate>
         <Animate in="fade-up" inFrames={22} delay={8}>
           <Text style={{ color: INK, fontFamily: DISPLAY, fontSize: titleSize, fontWeight: S.typography.displayWeight, letterSpacing: -2 }}>{props.title}</Text>

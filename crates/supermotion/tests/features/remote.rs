@@ -394,3 +394,90 @@ fn every_export_of_the_font_module_is_in_the_reference_page() {
         );
     }
 }
+
+fn item_json(extra: &str) -> Vec<u8> {
+    format!(
+        r#"{{"name":"badge","type":"registry:component","description":"A badge.",
+"files":[{{"path":"badge.tsx","type":"registry:component"}}],{extra}
+"meta":{{"version":"1.0.0","license":"MIT","maintainer":"someone","released":"2026-12-24","engine":"0.1.0",
+"plain":["a badge"],"technical":["badge"]}}}}"#
+    )
+    .into_bytes()
+}
+
+fn badge(version: &str) -> String {
+    format!("export const Badge = () => \"{version}\";\n")
+}
+
+fn add(project: &std::path::Path, args: &[&str]) -> (bool, String, String) {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_supermotion"))
+        .arg("add")
+        .args(args)
+        .current_dir(project)
+        .env("SUPERMOTION_CACHE", project.join("cache"))
+        .output()
+        .expect("supermotion runs");
+    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+    (output.status.success(), text(&output.stdout), text(&output.stderr))
+}
+
+const LOCAL: [&str; 2] = ["--allow-network", "--allow-private-network"];
+
+#[test]
+fn add_from_an_address_needs_leave_and_fetches_it_again_every_time() {
+    let version = Arc::new(AtomicUsize::new(1));
+    let served = version.clone();
+    let server = serve(move |path, _| match path {
+        "/r/badge.json" => (200, Vec::new(), item_json("")),
+        "/moved" => (302, vec![("Location".into(), "/r/badge.json".into())], Vec::new()),
+        "/r/badge.tsx" => (200, Vec::new(), badge(&format!("v{}", served.load(Ordering::SeqCst))).into_bytes()),
+        _ => (404, Vec::new(), b"not here".to_vec()),
+    });
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let project = dir.path();
+    let url = format!("{}/moved", server.base);
+    let file = project.join("components/badge.tsx");
+
+    let (ok, _, stderr) = add(project, &[&url]);
+    assert!(!ok && stderr.contains(&format!("add: {url} needs --allow-network")), "{stderr}");
+    let (ok, _, stderr) = add(project, &[&url, "--allow-network"]);
+    assert!(!ok && stderr.contains("--allow-private-network"), "{stderr}");
+    assert_eq!(server.hits.load(Ordering::SeqCst), 0);
+    assert!(!project.join("components").exists());
+
+    let (ok, stdout, stderr) = add(project, &[&url, LOCAL[0], LOCAL[1]]);
+    assert!(ok, "{stderr}");
+    assert!(stdout.contains("wrote components/badge.tsx"), "{stdout}");
+    assert!(stderr.contains("not official") && stderr.contains("components/badge.tsx"), "{stderr}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), badge("v1"));
+    let lock: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(project.join("supermotion.lock.json")).unwrap()).unwrap();
+    assert_eq!(lock["items"]["badge"]["source"], url.as_str());
+
+    version.store(2, Ordering::SeqCst);
+    let (ok, _, stderr) = add(project, &[&url, LOCAL[0], LOCAL[1]]);
+    assert!(ok, "{stderr}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), badge("v2"));
+}
+
+#[test]
+fn add_refuses_an_oversized_file_and_a_local_path_named_by_a_remote_item() {
+    let server = serve(|path, _| match path {
+        "/big.json" => (200, Vec::new(), item_json("")),
+        "/badge.tsx" => (200, Vec::new(), vec![b' '; (1 << 20) + 1]),
+        _ => (404, Vec::new(), Vec::new()),
+    });
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let big = format!("{}/big.json", server.base);
+    let (ok, _, stderr) = add(dir.path(), &[&big, LOCAL[0], LOCAL[1]]);
+    assert!(!ok && stderr.contains("larger than 1 MB"), "{stderr}");
+    let server = serve(|path, _| match path {
+        "/local.json" => (200, Vec::new(), item_json(r#""registryDependencies":["/etc/item.json"],"#)),
+        "/badge.tsx" => (200, Vec::new(), badge("v1").into_bytes()),
+        _ => (404, Vec::new(), Vec::new()),
+    });
+    let local = format!("{}/local.json", server.base);
+    let (ok, _, stderr) = add(dir.path(), &[&local, LOCAL[0], LOCAL[1]]);
+    assert!(!ok && stderr.contains("may depend only on an official item or an address"), "{stderr}");
+    assert!(!dir.path().join("components").exists());
+}

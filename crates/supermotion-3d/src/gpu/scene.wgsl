@@ -27,6 +27,7 @@ struct Frame {
     fog: vec4f,
     fog_params: vec4f,
     reflect_clip: vec4f,
+    lens: vec4f,
     shadows: array<ShadowLayer, MAX_SHADOW_LAYERS>,
     lights: array<Light, MAX_LIGHTS>,
 }
@@ -54,6 +55,8 @@ struct Draw {
     aniso: vec4f,
     specular: vec4f,
     extra: vec4f,
+    triplanar: vec4f,
+    subsurface: vec4f,
 }
 
 struct SurfaceMap {
@@ -67,6 +70,8 @@ struct SurfaceMap {
 @group(0) @binding(2) var shadow_sampler: sampler_comparison;
 @group(0) @binding(3) var env_map: texture_2d<f32>;
 @group(0) @binding(4) var env_sampler: sampler;
+@group(0) @binding(5) var gobo_textures: texture_2d_array<f32>;
+@group(0) @binding(6) var<uniform> gobo_maps: array<SurfaceMap, 12>;
 @group(1) @binding(0) var<uniform> draw: Draw;
 @group(1) @binding(1) var albedo_map: texture_2d<f32>;
 @group(1) @binding(2) var albedo_sampler: sampler;
@@ -111,6 +116,8 @@ struct VertexOut {
     @location(3) @interpolate(perspective, centroid) color: vec4f,
     @location(4) bary: vec3f,
     @location(5) @interpolate(perspective, centroid) uv1: vec2f,
+    @location(6) @interpolate(perspective, centroid) local: vec3f,
+    @location(7) @interpolate(perspective, centroid) local_normal: vec3f,
 }
 
 struct VertexPlainIn {
@@ -157,6 +164,8 @@ fn vs_main(vertex: VertexIn) -> VertexOut {
     out.uv1 = vertex.uv1;
     out.color = vertex.color;
     out.bary = vertex.bary;
+    out.local = vertex.position;
+    out.local_normal = vertex.normal;
     return out;
 }
 
@@ -196,6 +205,8 @@ fn vs_instanced(vertex: VertexIn, inst: InstanceIn) -> VertexOut {
     out.uv1 = vertex.uv1;
     out.color = vertex.color * inst.color;
     out.bary = vertex.bary;
+    out.local = vertex.position;
+    out.local_normal = vertex.normal;
     return out;
 }
 
@@ -541,36 +552,71 @@ const PCSS_PCF_TAPS: array<vec2f, 24> = array<vec2f, 24>(
     vec2f(0.2171831, -0.9654005),
 );
 
+fn gobo_light(light: Light, position: vec3f) -> vec3f {
+    let axis = light.axis.xyz;
+    let from_light = position - light.vector.xyz;
+    let along = dot(from_light, axis);
+    if along <= 0.0 {
+        return vec3f(0.0);
+    }
+    let reference = select(vec3f(0.0, 1.0, 0.0), vec3f(0.0, 0.0, 1.0), abs(axis.y) > 0.99);
+    let right = normalize_or(cross(axis, reference), vec3f(1.0, 0.0, 0.0));
+    let up = cross(right, axis);
+    let cos_outer = light.cone.x;
+    let half_width = along * sqrt(max(1.0 - cos_outer * cos_outer, 0.0)) / cos_outer;
+    let across = vec2f(dot(from_light, right), -dot(from_light, up));
+    let uv = across / (2.0 * half_width) + vec2f(0.5);
+    return sample_placed(gobo_textures, gobo_maps[u32(light.cone.z) - 1u], uv).xyz;
+}
+
 fn shadow_factor(position: vec3f, normal: vec3f, light: Light) -> f32 {
-    let local = light.kind.x > 0.5;
-    let radius = light.kind.z;
-    var index = i32(light.shadow.x);
-    var texel = frame.shadows[index].params.x;
-    let softness = light.shadow.z;
-    if local {
+    let first = i32(light.shadow.x);
+    var texel = frame.shadows[first].params.x;
+    if light.kind.x > 0.5 {
         let to_light = light.vector.xyz - position;
         texel *= length(to_light);
-        if light.kind.y < 0.5 {
-            let d = -to_light;
-            let x = abs(d.x);
-            let y = abs(d.y);
-            let z = abs(d.z);
-            if x >= y && x >= z {
-                index += select(0i, 1i, d.x < 0.0);
-            } else if y >= z {
-                index += select(2i, 3i, d.y < 0.0);
-            } else {
-                index += select(4i, 5i, d.z < 0.0);
-            }
+    }
+    let offset = position + normal * texel * 1.5 * max(light.shadow.z, 1.0);
+    if light.kind.x > 2.5 {
+        let samples = i32(light.kind.y);
+        var lit = 0.0;
+        for (var sample = 0; sample < samples; sample++) {
+            lit += shadow_layer_factor(offset, texel, light, first + sample);
+        }
+        return lit / f32(samples);
+    }
+    var face = 0;
+    if light.kind.x > 0.5 && light.kind.y < 0.5 {
+        let d = offset - light.vector.xyz;
+        let x = abs(d.x);
+        let y = abs(d.y);
+        let z = abs(d.z);
+        if x >= y && x >= z {
+            face = select(0i, 1i, d.x < 0.0);
+        } else if y >= z {
+            face = select(2i, 3i, d.y < 0.0);
+        } else {
+            face = select(4i, 5i, d.z < 0.0);
         }
     }
+    return shadow_layer_factor(offset, texel, light, first + face);
+}
+
+fn shadow_layer_factor(offset: vec3f, texel: f32, light: Light, index: i32) -> f32 {
+    let local = light.kind.x > 0.5;
+    let radius = light.kind.z;
+    let softness = light.shadow.z;
     let layer = frame.shadows[index];
     let size = light.shadow.y;
-    let offset = position + normal * texel * 1.5 * max(softness, 1.0);
     let clip = layer.view_projection * vec4f(offset, 1.0);
     let ndc = select(clip.xyz, clip.xyz / clip.w, local);
-    let u = (ndc.x * 0.5 + 0.5) * size;
-    let v = (0.5 - ndc.y * 0.5) * size;
+    var u = (ndc.x * 0.5 + 0.5) * size;
+    var v = (0.5 - ndc.y * 0.5) * size;
+    if local && light.kind.y < 0.5 {
+        let last = size * 0.9999999;
+        u = clamp(u, 0.0, last);
+        v = clamp(v, 0.0, last);
+    }
     if u < layer.bounds.x
         || u >= layer.bounds.z
         || v < layer.bounds.y
@@ -1121,7 +1167,11 @@ fn shade(
     for (var index = 0u; index < frame.info.x; index++) {
         let light = frame.lights[index];
         if light.kind.x > 2.5 {
-            color += shade_rect_area(
+            var area_visibility = 1.0;
+            if light.shadow.x >= 0.0 && receive {
+                area_visibility = shadow_factor(position, normal, light);
+            }
+            color += area_visibility * shade_rect_area(
                 light,
                 position,
                 normal,
@@ -1189,6 +1239,9 @@ fn shade(
                 continue;
             }
             radiance = radiance * (falloff / distance2);
+            if light.kind.y > 0.5 && light.cone.z > 0.0 {
+                radiance *= gobo_light(light, position);
+            }
         }
         let nl = dot(normal, to_light);
         if nl <= 0.0 {
@@ -1327,6 +1380,64 @@ fn shade(
     return out;
 }
 
+fn subsurface_light(
+    position: vec3f,
+    normal: vec3f,
+    albedo: vec3f,
+    metalness: f32,
+    transmission: f32,
+    thickness: f32,
+) -> vec3f {
+    let strength = draw.subsurface.w;
+    if strength <= 0.0 {
+        return vec3f(0.0);
+    }
+    let view = normalize_or(frame.eye.xyz - position, vec3f(0.0, 0.0, 1.0));
+    let through = exp2(-4.0 * thickness);
+    var light_in = vec3f(0.0);
+    for (var index = 0u; index < frame.info.x; index++) {
+        let light = frame.lights[index];
+        var to_light = light.vector.xyz;
+        var radiance = light.radiance.xyz;
+        if light.kind.x > 2.5 {
+            let offset = light.vector.xyz - position;
+            let distance2 = max(dot(offset, offset), 1e-4);
+            to_light = offset * inverseSqrt(distance2);
+            let area = 4.0 * light.axis.w * light.cone.w;
+            let forward = cross(light.cone.xyz, light.axis.xyz);
+            radiance *= min(area * max(dot(-to_light, forward), 0.0) / distance2, 2.0 * PI);
+        } else if light.kind.x > 1.5 {
+            continue;
+        } else if light.kind.x > 0.5 {
+            let offset = light.vector.xyz - position;
+            let distance2 = max(dot(offset, offset), 1e-4);
+            to_light = offset * inverseSqrt(distance2);
+            var falloff = 1.0;
+            if light.kind.y > 0.5 {
+                falloff = smoothstep_clamped(light.cone.x, light.cone.y, dot(-to_light, light.axis.xyz));
+            }
+            let range = light.kind.w;
+            if range > 0.0 {
+                let d_over_r = sqrt(distance2) / range;
+                let ratio2 = d_over_r * d_over_r;
+                let win = clamp(1.0 - ratio2 * ratio2, 0.0, 1.0);
+                falloff *= win * win;
+            }
+            radiance = radiance * (falloff / distance2);
+            if light.kind.y > 0.5 && light.cone.z > 0.0 {
+                radiance *= gobo_light(light, position);
+            }
+        }
+        let nl = dot(normal, to_light);
+        let wrapped = max((nl + 0.5) / 1.5, 0.0) - max(nl, 0.0);
+        let facing = max(dot(view, -to_light), 0.0);
+        let behind = 0.5 * max(-nl, 0.0) + 0.5 * (facing * facing) * (facing * facing);
+        light_in += radiance * (wrapped + through * behind);
+    }
+    let scale = strength * (1.0 - metalness) * (1.0 - transmission) / PI;
+    return light_in * albedo * draw.subsurface.xyz * scale;
+}
+
 fn rotate_env(d: vec3f) -> vec3f {
     let c = frame.sh[0].w;
     let s = frame.sh[1].w;
@@ -1374,12 +1485,36 @@ fn transform_uv(safe_uv: vec2f, repeat: vec2f, xform: vec4f) -> vec2f {
     );
 }
 
+fn projected_texel(
+    image: texture_2d<f32>,
+    image_sampler: sampler,
+    input: VertexOut,
+    uv: vec2f,
+    repeat: vec2f,
+    xform: vec4f,
+) -> vec4f {
+    if (draw.flags.w & 0x2000000u) == 0u {
+        return textureSampleLevel(image, image_sampler, transform_uv(uv, repeat, xform), 0.0);
+    }
+    let point = input.local / draw.triplanar.x;
+    let normal = normalize_or(input.local_normal, vec3f(0.0, 1.0, 0.0));
+    let side = select(vec3f(1.0), vec3f(-1.0), normal < vec3f(0.0));
+    let half = vec2f(0.5);
+    let along_x = transform_uv(vec2f(-point.z * side.x, -point.y) + half, repeat, xform);
+    let along_y = transform_uv(vec2f(point.x, point.z * side.y) + half, repeat, xform);
+    let along_z = transform_uv(vec2f(point.x * side.z, -point.y) + half, repeat, xform);
+    let sharp = (normal * normal) * (normal * normal);
+    let weights = sharp / (sharp.x + sharp.y + sharp.z);
+    return textureSampleLevel(image, image_sampler, along_x, 0.0) * weights.x
+        + textureSampleLevel(image, image_sampler, along_y, 0.0) * weights.y
+        + textureSampleLevel(image, image_sampler, along_z, 0.0) * weights.z;
+}
+
 fn shade_opaque(input: VertexOut, normal: vec3f) -> vec4f {
     var albedo = draw.color.xyz * input.color.xyz;
     if (draw.flags.w & 1u) != 0u {
         let safe_uv = select(vec2f(0.0), input.uv, input.uv == input.uv & abs(input.uv) < vec2f(3.0e38));
-        let uv = transform_uv(safe_uv, draw.uv_repeat_0.xy, draw.uv_xform_albedo);
-        let texel = textureSampleLevel(albedo_map, albedo_sampler, uv, 0.0);
+        let texel = projected_texel(albedo_map, albedo_sampler, input, safe_uv, draw.uv_repeat_0.xy, draw.uv_xform_albedo);
         albedo *= texel.xyz;
     }
     let receive = (draw.flags.w & 4u) == 0u;
@@ -1407,6 +1542,7 @@ fn shade_opaque(input: VertexOut, normal: vec3f) -> vec4f {
         0.0,
         dielectric_layers(draw.specular.xyz, draw.specular.w, normal),
     );
+    shaded += subsurface_light(input.world, normal, albedo, draw.surface.x, 0.0, draw.transmission.z);
     if frame.fog.w > 0.0 {
         shaded = mix(shaded, frame.fog.xyz, fog_amount(input.world));
     }
@@ -1440,7 +1576,11 @@ fn shade_no_coat(
     for (var index = 0u; index < frame.info.x; index++) {
         let light = frame.lights[index];
         if light.kind.x > 2.5 {
-            color += shade_rect_area(
+            var area_visibility = 1.0;
+            if light.shadow.x >= 0.0 && receive {
+                area_visibility = shadow_factor(position, normal, light);
+            }
+            color += area_visibility * shade_rect_area(
                 light,
                 position,
                 normal,
@@ -1508,6 +1648,9 @@ fn shade_no_coat(
                 continue;
             }
             radiance = radiance * (falloff / distance2);
+            if light.kind.y > 0.5 && light.cone.z > 0.0 {
+                radiance *= gobo_light(light, position);
+            }
         }
         let nl = dot(normal, to_light);
         if nl <= 0.0 {
@@ -1614,6 +1757,7 @@ fn shade_plain(world: vec3f, normal: vec3f) -> vec4f {
         0.0,
         dielectric_layers(draw.specular.xyz, draw.specular.w, normal),
     );
+    shaded += subsurface_light(world, normal, draw.color.xyz, draw.surface.x, 0.0, draw.transmission.z);
     if frame.fog.w > 0.0 {
         shaded = mix(shaded, frame.fog.xyz, fog_amount(world));
     }
@@ -1669,8 +1813,7 @@ fn shade_transparent(input: VertexOut, normal: vec3f) -> vec4f {
     var alpha = draw.color.w * input.color.w;
     if (draw.flags.w & 1u) != 0u {
         let safe_uv = select(vec2f(0.0), input.uv, input.uv == input.uv & abs(input.uv) < vec2f(3.0e38));
-        let uv = transform_uv(safe_uv, draw.uv_repeat_0.xy, draw.uv_xform_albedo);
-        let texel = textureSampleLevel(albedo_map, albedo_sampler, uv, 0.0);
+        let texel = projected_texel(albedo_map, albedo_sampler, input, safe_uv, draw.uv_repeat_0.xy, draw.uv_xform_albedo);
         albedo *= texel.xyz;
         alpha *= texel.w;
     }
@@ -1702,6 +1845,7 @@ fn shade_transparent(input: VertexOut, normal: vec3f) -> vec4f {
         0.0,
         dielectric_layers(draw.specular.xyz, draw.specular.w, normal),
     );
+    shaded += subsurface_light(input.world, normal, albedo, draw.surface.x, 0.0, draw.transmission.z);
     if frame.fog.w > 0.0 {
         shaded = mix(shaded, frame.fog.xyz, fog_amount(input.world));
     }
@@ -1832,10 +1976,9 @@ fn srgb_to_linear(value: vec3f) -> vec3f {
     return select(pow((value + vec3f(0.055)) / 1.055, vec3f(2.4)), value / 12.92, value <= vec3f(0.04045));
 }
 
-fn surface_texel(slot: u32, x: i32, y: i32) -> vec4f {
-    let map = surface_maps[slot].place;
-    let texel = textureLoad(surface_textures, vec2i(x, y), i32(map.x), 0);
-    if (map.w & MAP_SRGB) != 0u {
+fn placed_texel(textures: texture_2d_array<f32>, place: vec4u, x: i32, y: i32) -> vec4f {
+    let texel = textureLoad(textures, vec2i(x, y), i32(place.x), 0);
+    if (place.w & MAP_SRGB) != 0u {
         return vec4f(srgb_to_linear(texel.xyz), texel.w);
     }
     return texel;
@@ -1843,10 +1986,14 @@ fn surface_texel(slot: u32, x: i32, y: i32) -> vec4f {
 
 fn sample_surface(slot: u32, uv0: vec2f, uv1: vec2f) -> vec4f {
     let map = surface_maps[slot];
+    return sample_placed(surface_textures, map, select(uv0, uv1, (map.place.w & MAP_SECOND_UV) != 0u));
+}
+
+fn sample_placed(textures: texture_2d_array<f32>, map: SurfaceMap, at: vec2f) -> vec4f {
     let size = vec2i(map.place.yz);
     let bits = map.place.w;
     let wraps = vec2u((bits >> 4u) & 3u, (bits >> 6u) & 3u);
-    let scaled = select(uv0, uv1, (bits & MAP_SECOND_UV) != 0u) * map.repeat_offset.xy;
+    let scaled = at * map.repeat_offset.xy;
     let uv = vec2f(
         scaled.x * map.turn.x - scaled.y * map.turn.y + map.repeat_offset.z,
         scaled.x * map.turn.y + scaled.y * map.turn.x + map.repeat_offset.w,
@@ -1854,8 +2001,8 @@ fn sample_surface(slot: u32, uv0: vec2f, uv1: vec2f) -> vec4f {
     let position = vec2f(wrapped_coord(uv.x, wraps.x), wrapped_coord(uv.y, wraps.y)) * vec2f(size);
     if (bits & MAP_NEAREST) != 0u {
         let texel = vec2i(floor(position));
-        return surface_texel(
-            slot,
+        return placed_texel(
+            textures, map.place,
             wrapped_index(min(texel.x, size.x * select(1, 2, wraps.x == 2u) - 1), size.x, wraps.x),
             wrapped_index(min(texel.y, size.y * select(1, 2, wraps.y == 2u) - 1), size.y, wraps.y),
         );
@@ -1867,10 +2014,34 @@ fn sample_surface(slot: u32, uv0: vec2f, uv1: vec2f) -> vec4f {
     let x1 = wrapped_index(low.x + 1, size.x, wraps.x);
     let y0 = wrapped_index(low.y, size.y, wraps.y);
     let y1 = wrapped_index(low.y + 1, size.y, wraps.y);
-    let top = mix(surface_texel(slot, x0, y0), surface_texel(slot, x1, y0), blend.x);
-    let bottom = mix(surface_texel(slot, x0, y1), surface_texel(slot, x1, y1), blend.x);
+    let top = mix(placed_texel(textures, map.place, x0, y0), placed_texel(textures, map.place, x1, y0), blend.x);
+    let bottom = mix(placed_texel(textures, map.place, x0, y1), placed_texel(textures, map.place, x1, y1), blend.x);
     return mix(top, bottom, blend.y);
 }
+
+fn matcap_uv(world: vec3f, normal: vec3f) -> vec2f {
+    let columns = frame.view_projection;
+    var view = normalize_or(frame.eye.xyz - world, vec3f(0.0, 0.0, 1.0));
+    if all(vec3f(columns[0].w, columns[1].w, columns[2].w) == vec3f(0.0)) {
+        view = normalize_or(-vec3f(columns[0].z, columns[1].z, columns[2].z), vec3f(0.0, 0.0, 1.0));
+    }
+    let row = vec3f(columns[0].y, columns[1].y, columns[2].y);
+    let right = normalize_or(cross(normalize_or(row, vec3f(0.0, 1.0, 0.0)), view), vec3f(1.0, 0.0, 0.0));
+    return vec2f(0.5) + vec2f(dot(right, normal), -dot(cross(view, right), normal)) * 0.495;
+}
+
+struct Surface {
+    albedo: vec3f,
+    alpha: f32,
+    roughness: f32,
+    metalness: f32,
+    emissive: vec3f,
+    normal: vec3f,
+}
+
+const SURFACE_HOOKED: bool = false;
+
+fn surface_hook(input: VertexOut, normal: vec3f, front: bool, s: Surface) -> Surface { return s; }
 
 struct ShadedMain {
     out: vec4f,
@@ -1922,8 +2093,7 @@ fn shade_main(input: VertexOut, front_facing: bool) -> ShadedMain {
         alpha *= t * t * (3.0 - 2.0 * t);
     }
     if (draw.flags.w & 1u) != 0u {
-        let uv = transform_uv(safe_uv, draw.uv_repeat_0.xy, draw.uv_xform_albedo);
-        let texel = textureSampleLevel(albedo_map, albedo_sampler, uv, 0.0);
+        let texel = projected_texel(albedo_map, albedo_sampler, input, safe_uv, draw.uv_repeat_0.xy, draw.uv_xform_albedo);
         albedo *= texel.xyz;
         alpha *= texel.w;
     }
@@ -1949,6 +2119,22 @@ fn shade_main(input: VertexOut, front_facing: bool) -> ShadedMain {
         }
         return ShadedMain(vec4f(0.0, 0.0, 0.0, darkness), input.world, normal, albedo, vec3f(0.0), alpha, 0.0, false, 0.0, 0.0);
     }
+    if (draw.flags.w & 0x1000000u) != 0u {
+        var facing = normal;
+        if !wireframe && (draw.flags.w & 64u) != 0u {
+            let uv = transform_uv(normal_uv, draw.uv_repeat_1.xy, draw.uv_xform_normal);
+            let n_sample = textureSampleLevel(normal_map, normal_sampler, uv, 0.0).xyz;
+            let second = (draw.flags.w & 0x40000u) != 0u;
+            let tangents = uv_tangents(dp1, dp2, select(duv1, second_duv1, second), select(duv2, second_duv2, second), normal);
+            facing = perturb_normal(tangents, normal, n_sample, draw.iridescence.w);
+        }
+        let ball = transform_uv(matcap_uv(input.world, facing), draw.uv_repeat_0.zw, draw.uv_xform_emissive);
+        var painted = albedo * textureSampleLevel(emissive_map, emissive_sampler, ball, 0.0).xyz;
+        if frame.fog.w > 0.0 {
+            painted = mix(painted, frame.fog.xyz, fog_amount(input.world));
+        }
+        return ShadedMain(vec4f(painted * alpha, alpha), input.world, facing, albedo, vec3f(0.0), alpha, 0.0, false, 0.0, 0.0);
+    }
     if (draw.flags.w & 16u) != 0u {
         return ShadedMain(vec4f(albedo * alpha, alpha), input.world, normal, albedo, vec3f(0.0), alpha, 0.0, false, 0.0, 0.0);
     }
@@ -1968,8 +2154,14 @@ fn shade_main(input: VertexOut, front_facing: bool) -> ShadedMain {
         var metalness = draw.surface.x;
         roughness = draw.surface.y;
         if (draw.flags.w & 128u) != 0u {
-            let uv = transform_uv(roughness_uv, draw.uv_repeat_1.zw, draw.uv_xform_roughness);
-            let r_sample = textureSampleLevel(roughness_map, roughness_sampler, uv, 0.0);
+            let r_sample = projected_texel(
+                roughness_map,
+                roughness_sampler,
+                input,
+                roughness_uv,
+                draw.uv_repeat_1.zw,
+                draw.uv_xform_roughness,
+            );
             roughness *= r_sample.y;
             if (draw.flags.w & 256u) != 0u {
                 metalness *= r_sample.z;
@@ -2060,6 +2252,26 @@ fn shade_main(input: VertexOut, front_facing: bool) -> ShadedMain {
                 specular = vec4f(specular.xyz * sample_surface(SPECULAR_COLOR_MAP, safe_uv, safe_uv1).xyz, specular.w);
             }
         }
+        if SURFACE_HOOKED {
+            let given = Surface(albedo, alpha, roughness, metalness, emissive, normal);
+            let s = surface_hook(input, smooth_normal, !back, given);
+            albedo = s.albedo;
+            alpha = s.alpha;
+            roughness = s.roughness;
+            metalness = s.metalness;
+            emissive = s.emissive;
+            if alpha <= 0.0 || (draw.flags.x == 2u && alpha < draw.surface.z) {
+                discard;
+            }
+            if draw.flags.x != 0u {
+                alpha = 1.0;
+            }
+            let hooked_normal = normalize_or(s.normal, normal);
+            if all(coat_normal == normal) {
+                coat_normal = hooked_normal;
+            }
+            normal = hooked_normal;
+        }
         var layers = dielectric_layers(specular.xyz, specular.w, coat_normal);
         if anisotropy > 0.0 && (tangent_uvs != 0u || (draw.flags.w & 0x800000u) != 0u) {
             let second = (tangent_uvs & MAP_SECOND_UV) != 0u;
@@ -2126,6 +2338,7 @@ fn shade_main(input: VertexOut, front_facing: bool) -> ShadedMain {
                 dielectric_layers(vec3f(0.0), 0.0, coat_normal),
             );
         }
+        shaded += subsurface_light(input.world, normal, albedo, metalness, transmission, thickness);
     }
     var fogged = shaded;
     if frame.fog.w > 0.0 {
@@ -2143,6 +2356,12 @@ fn shade_main(input: VertexOut, front_facing: bool) -> ShadedMain {
         transmission,
         thickness,
     );
+}
+
+fn focus_layer(alpha: f32, seen: vec4f, lens: vec4f) -> vec4f {
+    let distance = select(seen.w, lens.z + seen.z * lens.w, lens.w > 0.0);
+    let blur = clamp(abs(distance - lens.x) * lens.y / max(distance, 1e-4), 0.0, 1.0);
+    return vec4f(blur * alpha, alpha / distance, 1.0, alpha);
 }
 
 fn sample_behind(m: ShadedMain, view: vec3f, facing: vec3f, ior: f32) -> vec4f {
@@ -2181,6 +2400,13 @@ fn refractive_fragment(m: ShadedMain) -> vec4f {
 @fragment
 fn fs_main(input: VertexOut, @builtin(front_facing) front_facing: bool) -> @location(0) vec4f {
     return shade_main(input, front_facing).out;
+}
+
+@fragment
+fn fs_focus(input: VertexOut, @builtin(front_facing) front_facing: bool) -> @location(0) vec4f {
+    // why: DirectX hands the fragment position's w over as it is, where Metal and Vulkan give its reciprocal.
+    let seen = frame.view_projection * vec4f(input.world, 1.0);
+    return focus_layer(shade_main(input, front_facing).out.w, seen, frame.lens);
 }
 
 @fragment

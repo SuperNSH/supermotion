@@ -6,6 +6,8 @@ use rustc_hash::FxHashMap;
 use crate::error::Result;
 use crate::scene::Mesh;
 
+const MAX_BYTES: usize = 256 << 20;
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum MeshKey {
     Primitive { kind: String, args: Vec<u32> },
@@ -53,11 +55,23 @@ pub struct MeshCache {
     meshes: FxHashMap<MeshKey, (Arc<Mesh>, u64)>,
     clock: u64,
     limit: usize,
+    bytes: usize,
+}
+
+fn size_of_mesh(mesh: &Mesh) -> usize {
+    let Mesh { positions, normals, uvs, uvs1, colors, indices, laid_on } = mesh;
+    size_of_val(positions.as_slice())
+        + size_of_val(normals.as_slice())
+        + size_of_val(uvs.as_slice())
+        + size_of_val(uvs1.as_slice())
+        + size_of_val(colors.as_slice())
+        + size_of_val(indices.as_slice())
+        + size_of_val(laid_on.as_slice())
 }
 
 impl MeshCache {
     pub fn new(limit: usize) -> Self {
-        Self { meshes: FxHashMap::default(), clock: 0, limit: limit.max(1) }
+        Self { meshes: FxHashMap::default(), clock: 0, limit: limit.max(1), bytes: 0 }
     }
 
     pub fn len(&self) -> usize {
@@ -75,11 +89,19 @@ impl MeshCache {
             return Ok(mesh.clone());
         }
         let mesh = Arc::new(build()?);
-        if self.meshes.len() >= self.limit
-            && let Some(oldest) = self.meshes.iter().min_by_key(|(_, (_, used))| *used).map(|(key, _)| key.clone())
-        {
-            self.meshes.remove(&oldest);
+        let size = size_of_mesh(&mesh);
+        if size > MAX_BYTES {
+            return Ok(mesh);
         }
+        while self.meshes.len() >= self.limit || self.bytes + size > MAX_BYTES {
+            let Some(oldest) = self.meshes.iter().min_by_key(|(_, (_, used))| *used).map(|(key, _)| key.clone()) else {
+                break;
+            };
+            if let Some((gone, _)) = self.meshes.remove(&oldest) {
+                self.bytes -= size_of_mesh(&gone);
+            }
+        }
+        self.bytes += size;
         self.meshes.insert(key, (mesh.clone(), self.clock));
         Ok(mesh)
     }
@@ -93,6 +115,7 @@ mod tests {
 
     use super::{MeshCache, MeshKey, contours_key};
     use crate::geometry::primitive;
+    use crate::scene::Mesh;
 
     #[test]
     fn an_equal_key_returns_the_same_mesh_and_the_cache_is_bounded() {
@@ -112,6 +135,16 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(cache.len(), 2);
+    }
+
+    #[test]
+    fn large_meshes_are_dropped_before_their_count_is_reached() {
+        let mut cache = MeshCache::new(256);
+        for index in 0..8u8 {
+            let key = MeshKey::hashed("large", [index; 32]);
+            cache.get_or_build(key, &mut || Ok(Mesh { indices: vec![0; 16 << 20], ..Mesh::default() })).unwrap();
+        }
+        assert!(cache.len() <= 4, "{} meshes of 64 MiB are held", cache.len());
     }
 
     #[test]

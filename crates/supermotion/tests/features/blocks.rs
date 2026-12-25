@@ -291,7 +291,7 @@ fn invalid_props_fail_naming_the_block_and_the_value() {
     assert!(countdown.to_string().contains("Countdown: seconds must be a finite number"), "{countdown}");
     assert!(countdown.to_string().contains("got -1"), "{countdown}");
     let icon = still("bad-icon", 0).expect_err("an icon with path and svg is refused");
-    assert!(icon.to_string().contains("Icon: give exactly one of path"), "{icon}");
+    assert!(icon.to_string().contains("Icon: give exactly one of name"), "{icon}");
 }
 
 #[test]
@@ -458,5 +458,181 @@ fn an_avatar_initial_is_a_whole_emoji() {
         };
         let (alone, partial): (Vec<u8>, Vec<u8>) = (blue(coder), blue("\u{1F469}"));
         assert!(alone != partial, "{which}: the initial is the coder, not the woman its first code point draws");
+    }
+}
+
+#[test]
+fn use_unit_reads_points_at_a_1080_short_side() {
+    let green = |composition: &str| still(composition, 0).expect("renders").count(is_accent);
+    assert_eq!(green("unit-portrait"), 100 * 100);
+    assert_eq!(green("unit-4k"), 200 * 200);
+}
+
+fn mean_difference(a: &Image, b: &Image) -> f64 {
+    assert_eq!(a.pixels.len(), b.pixels.len());
+    let total: u64 = a.pixels.iter().zip(&b.pixels).map(|(x, y)| u64::from(x.abs_diff(*y))).sum();
+    total as f64 / a.pixels.len() as f64
+}
+
+#[test]
+fn a_seamless_loop_joins_its_last_frame_to_its_first_without_a_jump() {
+    let at = |frame: u32| still("seamless", frame).expect("renders");
+    assert_eq!(at(60).pixels, at(0).pixels);
+    assert_eq!(at(125).pixels, at(5).pixels);
+    assert_eq!(at(30).at(10, 10), [130, 130, 130], "outside the blend the child plays as it is");
+    let middle = at(49).at(10, 10)[0];
+    assert!((118..=120).contains(&middle), "half way through the blend: {middle}");
+    assert_eq!(at(59).at(10, 10), [99, 99, 99], "the last frame is the child one frame before zero");
+}
+
+#[test]
+fn a_seamless_loop_moves_less_at_the_join_than_a_shader_that_restarts() {
+    let at = |composition: &str, frame: u32| still(composition, frame).expect("renders");
+    let join = mean_difference(&at("seamless-aurora", 59), &at("seamless-aurora", 60));
+    let restart = mean_difference(&at("loop-aurora", 59), &at("loop-aurora", 60));
+    assert!(join < restart / 4.0, "join {join}, plain restart {restart}");
+}
+
+#[test]
+fn a_seamless_loop_refuses_a_blend_as_long_as_the_loop() {
+    let error = still("seamless-bad", 0).expect_err("refused");
+    assert!(error.to_string().contains("SeamlessLoop: blendFrames must be"), "{error}");
+}
+
+#[test]
+fn cursor_zoom_grows_around_the_click_and_never_jumps() {
+    let shot = |frame| {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let out = dir.path().join("zoom.png");
+        let mut job = StillJob::new(fixture("cursor-zoom.tsx"), &out);
+        job.frame = frame;
+        render_still(&job).expect("renders");
+        decode(&out)
+    };
+    let green = |pixel: [u8; 3]| pixel[1] > 200 && pixel[0] < 60 && pixel[2] < 60;
+    let before = shot(0);
+    assert_eq!(before.span_in(0..180, green), Some((90, 109)));
+    let on_click = shot(30);
+    assert_eq!(on_click.span_in(0..180, green), Some((80, 119)), "twice as wide around x = 100");
+
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let job = StillJob::new(fixture("cursor-zoom-bad.tsx"), dir.path().join("bad.png"));
+    let error = render_still(&job).expect_err("a scale below 1").to_string();
+    assert!(error.contains("cursorZoom: scale must be a finite number of at least 1"), "{error}");
+}
+
+#[test]
+fn phone_variants_differ_at_the_top_of_the_screen_and_the_default_is_the_island() {
+    let phone = |id: &str| still_fixture("devices.tsx", id, 60).expect("the phone renders");
+    let [default, notch, island, punch] = ["phone-default", "phone-notch", "phone-island", "phone-punch"].map(phone);
+    assert_eq!(default.pixels, island.pixels);
+    let dark = |image: &Image, x: u32, y: u32| is_dark(image.at(x, y)) && image.at(x, y)[1] < 80;
+    assert!(dark(&notch, 540, 205), "the notch does not reach the top edge of the screen");
+    assert!(!dark(&island, 540, 205) && !dark(&punch, 540, 205));
+    assert!(dark(&island, 470, 260), "the island is missing");
+    assert!(dark(&punch, 540, 260) && !dark(&punch, 470, 260), "the punch hole is not a small dot");
+    let bad = still_fixture("devices.tsx", "phone-bad", 0).expect_err("an unknown variant is refused");
+    assert!(bad.to_string().contains("PhoneFrame") && bad.to_string().contains("dimple"), "{bad}");
+}
+
+#[test]
+fn a_tablet_frame_turns_with_the_composition() {
+    let body = |pixel: [u8; 3]| pixel[1] > 150 && pixel[0] < 60;
+    for (id, wide) in [("tablet-wide", true), ("tablet-tall", false)] {
+        let image = still_fixture("devices.tsx", id, 60).expect("the tablet renders");
+        let (left, right) = (image.leftmost(body).expect("a screen"), image.rightmost(body).expect("a screen"));
+        let rows: Vec<u32> = (0..image.height).filter(|&y| body(image.at(image.width / 2, y))).collect();
+        let (width, height) = (right - left, rows[rows.len() - 1] - rows[0]);
+        assert_eq!(width > height, wide, "{id}: the screen is {width} by {height}");
+    }
+}
+
+#[test]
+fn a_tablet_frame_clips_content_taller_than_its_screen() {
+    let image = still_fixture("devices.tsx", "tablet-overflow", 60).expect("the tablet renders");
+    let below = image.at(image.width / 2, image.height - 20);
+    assert!(below[1] < 150 || below[0] > 60, "the content spills below the tablet: {below:?}");
+}
+
+const ICON_BOX_LEFT: u32 = 60;
+const ICON_UNIT: u32 = 40;
+
+fn green_pixels(image: &Image) -> usize {
+    (0..image.height)
+        .flat_map(|y| (0..image.width).map(move |x| (x, y)))
+        .filter(|&(x, y)| is_accent(image.at(x, y)))
+        .count()
+}
+
+#[test]
+fn an_icon_path_is_traced_over_all_its_draw_frames() {
+    let drawn = |frame| {
+        let image = still_fixture("icons.tsx", "drawn-path", frame).expect("renders");
+        image.span_in(0..image.height, is_accent).map_or(0, |(_, right)| right - ICON_BOX_LEFT)
+    };
+    assert_eq!(drawn(0), 0);
+    let (early, half, done) = (drawn(4), drawn(12), drawn(40));
+    assert!((6 * ICON_UNIT..12 * ICON_UNIT).contains(&early), "a tenth of the frames draws {early} px");
+    assert!(half > early + 4 * ICON_UNIT && half < done, "{early} {half} {done}");
+    assert!((23 * ICON_UNIT..=24 * ICON_UNIT).contains(&done), "the whole line is drawn at the end: {done}");
+}
+
+#[test]
+fn a_named_icon_is_drawn_and_traced() {
+    let whole = green_pixels(&still_fixture("icons.tsx", "rocket", 0).expect("renders"));
+    assert!(whole > 50_000, "the rocket covers {whole} pixels");
+    let drawing = |frame| green_pixels(&still_fixture("icons.tsx", "rocket-drawing", frame).expect("renders"));
+    assert_eq!(drawing(0), 0);
+    let part = drawing(6);
+    assert!(part > whole / 10 && part < whole * 9 / 10, "{part} of {whole}");
+    assert_eq!(drawing(40), whole);
+}
+
+#[test]
+fn an_older_icon_name_draws_the_renamed_icon() {
+    let image = |name| still_fixture("icons.tsx", name, 0).expect("renders");
+    let (house, home) = (image("house"), image("home"));
+    assert!(green_pixels(&house) > 50_000);
+    assert_eq!(house.pixels, home.pixels);
+}
+
+#[test]
+fn a_solid_dot_has_no_hole_at_any_stroke_width() {
+    for (composition, radius) in [("thin-dots", 0.625), ("dots", 1.5)] {
+        let image = still_fixture("icons.tsx", composition, 0).expect("renders");
+        let at = |units: f64| ICON_BOX_LEFT + (units * f64::from(ICON_UNIT)) as u32;
+        for from_centre in [0.0, 0.25, 0.5, radius - 0.1] {
+            assert!(is_accent(image.at(at(7.5 + from_centre), at(7.5))), "{composition}: a hole at {from_centre}");
+        }
+        assert!(!is_accent(image.at(at(7.5 + radius + 0.1), at(7.5))), "{composition}: the dot is too wide");
+    }
+}
+
+#[test]
+fn a_filled_icon_of_lines_only_still_shows() {
+    assert!(green_pixels(&still_fixture("icons.tsx", "filled-minus", 0).expect("renders")) > 20_000);
+}
+
+#[test]
+fn a_filled_icon_fades_in_as_one_shape() {
+    let image = still_fixture("icons.tsx", "filled-fading", 6).expect("renders");
+    let across = |units: f64| image.at(ICON_BOX_LEFT + (units * f64::from(ICON_UNIT)) as u32, image.height / 2);
+    let (outer_edge, inner_edge, inside) = (across(2.5), across(3.5), across(12.0));
+    assert!(inside[1] > 40 && inside[1] < 215, "{inside:?}");
+    assert_eq!([outer_edge, inner_edge], [inside, inside]);
+}
+
+#[test]
+fn an_icon_that_cannot_be_drawn_says_why() {
+    for (composition, message) in [
+        ("misspelled", r#"Icon: no icon "rocet"; did you mean "rocket""#),
+        ("one-word", r#"Icon: no icon "arrow"; did you mean "arrow-"#),
+        ("unlike", r#"Icon: no icon "qqqqqqqq"; the names are at https://lucide.dev/icons"#),
+        ("empty", "Icon: name must be a non-empty string"),
+        ("name-and-path", "Icon: give exactly one of name"),
+        ("nothing", "Icon: give exactly one of name"),
+    ] {
+        let error = still_fixture("icons.tsx", composition, 0).expect_err(composition).to_string();
+        assert!(error.contains(message), "{composition}: {error}");
     }
 }

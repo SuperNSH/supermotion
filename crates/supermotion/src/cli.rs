@@ -7,7 +7,7 @@ use std::{
         LazyLock,
         atomic::{AtomicUsize, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use crate::progress_lines::ProgressLines;
@@ -15,19 +15,25 @@ use crate::remote::{self, RemoteAccess};
 use crate::render::draft_scale;
 use crate::{
     Cancel, CompositionMeta, Crop, Driver, EditDocument, Encoding, Error, Extensions, FrameSpan, FramesJob,
-    ImageFormat, MotionBlur, Progress, RenderJob, Renderer, Segments, StillJob, audio_qa,
+    ImageFormat, MotionBlur, Progress, RenderJob, Renderer, Scope, Segments, StillJob, audio_qa,
     batch::{self, BatchJob},
     bundle::{CompileOptions, compile_with},
-    capture, compositions_with, doctor,
+    capture, catalogue, compositions_with, doctor,
     exact::{ExactOptions, Server},
+    find::{self, Finder},
     init::{Aspect, Style, Template, listing, scaffold_styled},
-    mcp, render, render_audio, render_frames, render_still, report, review, runner, scale_to, skill,
+    mcp, pdf,
+    prep::{self, Filter, SlowMode, Strength},
+    registry, render, render_audio, render_frames, render_still, report, review, runner, scale_to, show, skill,
     timespec::{self, TimeList, TimePoint, TimeRange},
+    types::{refresh_types, unused_tsconfig},
     voice,
     watch::{Entry, snapshot},
 };
-use clap::{Args, Parser, Subcommand, ValueEnum};
-use nsh_media::{Backend, Codec, Container, Hardware, PixelFormat, Preset, Tune, probe, resolve_hardware};
+use clap::{Args, Parser, Subcommand, ValueEnum, builder::PossibleValuesParser, value_parser};
+use nsh_media::{
+    Backend, Codec, Container, Hardware, PixelFormat, Preset, SubtitleTrack, Tune, probe, resolve_hardware,
+};
 use serde_json::{Value, json};
 
 pub(crate) const INTERRUPTED: u8 = 130;
@@ -63,9 +69,15 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Say what you want in your own words and get the component, effect, setting or command for it, with an
+    /// example to paste. Exits 1 when a need has no match.
+    Find(FindArgs),
+    /// Print what one name from `find` takes: its import, props with their types, an example and the guide page
+    /// that covers it. Exits 1 when a name is unknown.
+    Show(ShowArgs),
     /// Scaffold a project in DIR (default: the current directory).
     Init {
-        /// Where to write video.tsx, nsh.json, README.md and .gitignore.
+        /// Where to write video.tsx, nsh.json, README.md, .gitignore, tsconfig.json and the editor types.
         dir: Option<PathBuf>,
         /// Replace files that already exist.
         #[arg(long)]
@@ -82,11 +94,18 @@ enum Cmd {
         /// Print each template's name, length and description, and write nothing.
         #[arg(long)]
         list: bool,
+        /// Only rewrite the editor types in .supermotion/, adding tsconfig.json if there is none.
+        #[arg(long, conflicts_with_all = ["force", "template", "format", "style", "list"])]
+        types: bool,
     },
+    /// Copy a ready-made item's source into this project, where it is yours to edit.
+    Add(AddArgs),
     /// Render a composition to a video file.
     Render(RenderArgs),
     /// Render one frame to a PNG, JPEG or WebP.
     Still(StillArgs),
+    /// Save chosen moments as a PDF handout: one page per time, each page the still at that time stored as JPEG.
+    Handout(HandoutArgs),
     /// Render a frame range to image files, each named by its composition frame (`frame-00000.png`).
     Frames(FramesArgs),
     /// Write a contact sheet of a composition's frames, each labelled with its frame number and time.
@@ -129,12 +148,19 @@ enum Cmd {
     Voices,
     #[command(about = "Write word-timed captions for an audio file: JSON words, SRT or WebVTT.")]
     Transcribe(TranscribeArgs),
+    #[command(about = "Write mouth cues heard in a voice file, using the Rhubarb Lip Sync program.")]
+    Lipsync(LipsyncArgs),
+    #[command(about = "Run a slow filter over a clip once and save the result as a new file.")]
+    Prep {
+        #[command(subcommand)]
+        command: PrepCmd,
+    },
     #[command(about = "List the fonts in a folder, or add a Google Font to it.")]
     Fonts {
         #[command(subcommand)]
         command: FontsCmd,
     },
-    #[command(about = "Show or clear the content cache of downloaded media and fonts.")]
+    #[command(about = "Show or clear the content cache of downloaded media, fonts, segments and bakes.")]
     Cache {
         #[command(subcommand)]
         command: CacheCmd,
@@ -146,6 +172,37 @@ enum Cmd {
         #[command(subcommand)]
         command: AudioCmd,
     },
+}
+
+#[derive(Args)]
+struct AddArgs {
+    #[arg(
+        help = "Official item names, or an item's folder, item.json or http(s) address.",
+        required_unless_present = "list"
+    )]
+    names: Vec<String>,
+    #[arg(long, default_value = "components", help = "The folder to write to, inside the current directory.")]
+    dir: String,
+    #[arg(long, help = "Print what would be written, and write nothing.")]
+    dry_run: bool,
+    #[arg(long, help = "Replace files that have your changes.")]
+    force: bool,
+    #[arg(
+        long,
+        conflicts_with = "force",
+        help = "Print how your files differ from the incoming ones, and write nothing."
+    )]
+    diff: bool,
+    #[arg(long, conflicts_with_all = ["names", "diff"], help = "Print each official item and write nothing.")]
+    list: bool,
+    #[arg(long, value_name = "ID", help = "Also accept an item under this licence (SPDX id). May be repeated.")]
+    allow_license: Vec<String>,
+    #[arg(long, help = "Download items given as an http(s) address.")]
+    allow_network: bool,
+    #[arg(long, requires = "allow_network", help = "Let item addresses reach private, loopback and link-local hosts.")]
+    allow_private_network: bool,
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Subcommand)]
@@ -162,6 +219,17 @@ enum AudioCmd {
         file: PathBuf,
         #[arg(long)]
         json: bool,
+    },
+    #[command(about = "Make a sound effect as a 48 kHz WAV file.")]
+    Sfx {
+        #[arg(help = "whoosh, impact, tick, click, pop, ding, riser or braam.")]
+        name: String,
+        #[arg(short, long, help = "The WAV file to write.")]
+        output: PathBuf,
+        #[arg(long, default_value_t = 0, help = "Another number gives another take of the sound.")]
+        seed: u32,
+        #[arg(long, help = "Length from 0.02 to 10; each sound has its own default.")]
+        seconds: Option<f64>,
     },
 }
 
@@ -321,6 +389,10 @@ struct RenderArgs {
     /// Writes no sound, even when the composition has audio.
     #[arg(long)]
     muted: bool,
+    /// A subtitle track viewers can switch on, such as eng=en.srt: a three-letter language code and an SRT or VTT
+    /// file. Repeat it for more languages. .mp4, .mov, .webm and .mkv take them; needs ffmpeg.
+    #[arg(long, value_name = "LANG=FILE")]
+    subtitles: Vec<SubtitleTrack>,
     /// A Studio sidecar (<entry>.studio.json) whose layers for the rendered composition paint over every frame.
     #[arg(long, value_name = "FILE")]
     studio: Option<PathBuf>,
@@ -391,13 +463,13 @@ enum FontsCmd {
 #[derive(Subcommand)]
 enum CacheCmd {
     #[command(
-        about = "Print the content cache's folders of downloaded media and rendered segments, with file counts and sizes."
+        about = "Print the content cache's folders of downloaded media, rendered segments and bakes, with file counts and sizes."
     )]
     Info {
         #[arg(long)]
         json: bool,
     },
-    #[command(about = "Delete every downloaded file and rendered segment in the content cache.")]
+    #[command(about = "Delete every downloaded file, rendered segment and bake in the content cache.")]
     Clear {
         #[arg(long)]
         json: bool,
@@ -497,6 +569,9 @@ struct CheckArgs {
     /// Write a cropped PNG of each finding with a frame to DIR, named finding-NN-CODE.png.
     #[arg(long, value_name = "DIR")]
     snapshots: Option<PathBuf>,
+    /// Flag a caption page that needs more than N characters a second to read (20 unless given).
+    #[arg(long, value_name = "N")]
+    max_cps: Option<f64>,
     /// Painter: auto paints heavy frames (4K, motion blur, filters, shaders) on the GPU when there is one; cpu or gpu
     /// forces one, and gpu fails without a GPU.
     #[arg(long, value_enum, default_value = "auto")]
@@ -588,6 +663,13 @@ struct StillArgs {
     /// Draw a numbered box over each text and image on the PNG, and print what each number is.
     #[arg(long)]
     ids: bool,
+    #[arg(
+        long,
+        value_enum,
+        conflicts_with = "ids",
+        help = "Write a graph of the frame's brightness or colour instead of the frame."
+    )]
+    scope: Option<Scope>,
     /// The composition id; defaults to the first registered one.
     #[arg(long)]
     composition: Option<String>,
@@ -621,6 +703,38 @@ struct StillArgs {
     /// A Studio sidecar (<entry>.studio.json) whose layers for the still's composition paint over it.
     #[arg(long, value_name = "FILE")]
     studio: Option<PathBuf>,
+}
+
+#[derive(Args)]
+struct HandoutArgs {
+    /// The TSX entry: a file, or an app directory whose nsh.json names one.
+    entry: PathBuf,
+    #[command(flatten)]
+    remote: RemoteArgs,
+    /// The .pdf file to write.
+    #[arg(short = 'o', long = "out")]
+    output: PathBuf,
+    /// The moments, one page each, in this order: 120, 3.2s, 1:05.5, 50%, end, a <Sequence> scene (Intro, #2,
+    /// Intro[1]) or a scene offset (Intro@1.2s), separated by commas. A frame named twice gets one page.
+    #[arg(long)]
+    at: TimeList,
+    /// The composition id; defaults to the first registered one.
+    #[arg(long)]
+    composition: Option<String>,
+    /// Pixels per page point: 1 unless set. A higher value gives sharper pages of the same size.
+    #[arg(long)]
+    scale: Option<f32>,
+    /// A JSON object, or @file.json, merged over the composition's defaultProps.
+    #[arg(long)]
+    props: Option<String>,
+    /// JPEG quality of the pages, 1-100.
+    #[arg(long, default_value_t = 90, value_parser = clap::value_parser!(u8).range(1..=100))]
+    quality: u8,
+    /// Fall back to the system's installed fonts after the registered and bundled ones.
+    #[arg(long)]
+    system_fonts: bool,
+    #[arg(long, help = "Print one JSON object: the result or an error.")]
+    json: bool,
 }
 
 #[derive(Args)]
@@ -761,6 +875,8 @@ struct CaptureArgs {
     width: u32,
     #[arg(long, default_value_t = capture::DEFAULT_HEIGHT, help = "The viewport and screenshot height in pixels, 240 to 8192.")]
     height: u32,
+    #[arg(long, help = "Save the whole page as page.png, not one window; a page over 8192 px is cut there.")]
+    full_page: bool,
     #[arg(long, help = "The browser binary: Chrome, Chromium, Edge or agent-browser. Defaults to CHROME, then PATH.")]
     browser: Option<PathBuf>,
     #[arg(long, value_name = "SECONDS", value_parser = parse_timeout, help = "How long each browser step may run before it is stopped: 30 unless set.")]
@@ -805,6 +921,39 @@ struct BatchArgs {
 }
 
 #[derive(Args)]
+struct ShowArgs {
+    #[arg(required = true, help = "Names as `find` prints them, such as Loupe or material.roughness.")]
+    names: Vec<String>,
+    #[arg(long, help = "Print one JSON object.")]
+    json: bool,
+}
+
+#[derive(Args)]
+struct FindArgs {
+    #[arg(
+        required_unless_present_any = ["more", "list"],
+        conflicts_with = "list",
+        help = "What you want, such as \"shiny metal\" or \"HDRI\"."
+    )]
+    need: Option<String>,
+    #[arg(
+        long = "need",
+        value_name = "NEED",
+        conflicts_with = "list",
+        help = "Another need to answer in the same run."
+    )]
+    more: Vec<String>,
+    #[arg(long, value_parser = PossibleValuesParser::new(catalogue::KINDS.iter().copied()), help = "Answer with this kind only.")]
+    kind: Option<String>,
+    #[arg(long, default_value_t = 3, value_parser = value_parser!(u8).range(1..), help = "Matches for each need.")]
+    limit: u8,
+    #[arg(long, help = "Print every name with its one line.")]
+    list: bool,
+    #[arg(long, help = "Print one JSON object.")]
+    json: bool,
+}
+
+#[derive(Args)]
 struct DoctorArgs {
     #[arg(long, help = "Print one JSON object per check, then a result.")]
     json: bool,
@@ -813,7 +962,7 @@ struct DoctorArgs {
 #[derive(Args)]
 struct VoiceArgs {
     #[arg(
-        help = "The script: a .txt or .md file with paragraphs separated by blank lines, or a .json array of {id, text, voice?, pauseAfter?}."
+        help = "The script: a .txt or .md file with paragraphs separated by blank lines, or a .json array of {id, text, voice?, pauseAfter?, maxSeconds?}."
     )]
     script: PathBuf,
     #[arg(short = 'o', long, help = "The WAV to write: 48 kHz, mono, 16-bit PCM.")]
@@ -836,6 +985,16 @@ struct VoiceArgs {
     command: Option<String>,
     #[arg(long, help = "The timings JSON to write. Unset: the output's name with a .json extension.")]
     timings: Option<PathBuf>,
+    #[arg(long, help = "Move the word times to what a transcriber hears in the finished WAV. Needs ffmpeg.")]
+    align: bool,
+    #[arg(long, requires = "align", help = "The model for --align: as transcribe --model.")]
+    model: Option<String>,
+    #[arg(
+        long,
+        requires = "align",
+        help = "A transcriber for --align, run without a shell, with {audio} and {out} filled in."
+    )]
+    align_command: Option<String>,
 }
 
 #[derive(Args)]
@@ -853,6 +1012,76 @@ struct TranscribeArgs {
         help = "With --engine command: the command, run without a shell, with {audio} and {out} filled in; it writes whisper JSON to {out}."
     )]
     command: Option<String>,
+}
+
+#[derive(Args)]
+struct LipsyncArgs {
+    #[arg(help = "The audio file: any format ffmpeg reads.")]
+    audio: PathBuf,
+    #[arg(short = 'o', long, help = "The mouth cues to write, as JSON.")]
+    output: PathBuf,
+}
+
+#[derive(Subcommand)]
+enum PrepCmd {
+    #[command(about = "Slow a clip down, making the frames in between. The result has no sound.")]
+    Slowmo {
+        #[command(flatten)]
+        clip: PrepArgs,
+        #[arg(long, value_parser = clap::value_parser!(u32).range(2..=8), help = "How many times slower: 2 to 8.")]
+        factor: u32,
+        #[arg(
+            long,
+            value_enum,
+            default_value = "motion",
+            help = "motion follows moving things; blend cross-fades neighbouring frames."
+        )]
+        mode: SlowMode,
+    },
+    #[command(about = "Steady a shaky clip.")]
+    Stabilize(PrepArgs),
+    #[command(about = "Remove grain from a clip.")]
+    Denoise {
+        #[command(flatten)]
+        clip: PrepArgs,
+        #[arg(long, value_enum, default_value = "medium")]
+        strength: Strength,
+    },
+    #[command(about = "Even out light that flickers between frames.")]
+    Deflicker(PrepArgs),
+    #[command(about = "Find the cuts in a clip and write their times as JSON.")]
+    Scenes(PrepArgs),
+    #[command(about = "Follow points of a clip and write where they go as JSON.")]
+    Track {
+        #[command(flatten)]
+        clip: PrepArgs,
+        #[arg(
+            long = "point",
+            required = true,
+            value_parser = parse_point,
+            help = "A pixel to follow, x,y in the first frame taken; give it again for more points."
+        )]
+        points: Vec<[f64; 2]>,
+    },
+}
+
+fn parse_point(text: &str) -> Result<[f64; 2], String> {
+    let number = |part: &str| part.trim().parse::<f64>().ok().filter(|value| value.is_finite());
+    text.split_once(',')
+        .and_then(|(x, y)| Some([number(x)?, number(y)?]))
+        .ok_or_else(|| format!("a point is x,y in pixels, such as 640,360, not {text}"))
+}
+
+#[derive(Args)]
+struct PrepArgs {
+    #[arg(help = "The video file.")]
+    input: PathBuf,
+    #[arg(short = 'o', long, help = "The file to write: .mp4, .mov or .mkv, or the JSON of scenes and track.")]
+    output: PathBuf,
+    #[arg(long, value_parser = parse_clip_time, help = "Start here, on the clip's own clock: 2s or 500ms.")]
+    from: Option<f64>,
+    #[arg(long, value_parser = parse_clip_time, help = "Stop here; clips over 10 minutes need --from or --to.")]
+    to: Option<f64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -1037,6 +1266,9 @@ enum InitTemplate {
     Event,
     Pitch,
     Showreel,
+    Promo,
+    Listing,
+    Slideshow,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -1103,6 +1335,9 @@ impl From<InitTemplate> for Template {
             InitTemplate::Event => Self::Event,
             InitTemplate::Pitch => Self::Pitch,
             InitTemplate::Showreel => Self::Showreel,
+            InitTemplate::Promo => Self::Promo,
+            InitTemplate::Listing => Self::Listing,
+            InitTemplate::Slideshow => Self::Slideshow,
         }
     }
 }
@@ -1255,6 +1490,10 @@ impl From<HardwareArg> for Hardware {
     }
 }
 
+pub fn command() -> clap::Command {
+    <Cli as clap::CommandFactory>::command()
+}
+
 pub fn run(extensions: Extensions) -> ExitCode {
     let command = std::thread::Builder::new()
         .name("supermotion-command".into())
@@ -1272,9 +1511,11 @@ pub fn run(extensions: Extensions) -> ExitCode {
 fn run_command(extensions: Extensions) -> ExitCode {
     let cli = Cli::parse();
     let json = command_json(&cli.command);
-    let delegated = match entry_of(&cli.command) {
-        Some(entry) => runner::delegate(entry),
-        None => Ok(None),
+    let delegated = match &cli.command {
+        Cmd::Init { dir, types: true, list: false, .. } => {
+            runner::delegate_app(dir.as_deref().unwrap_or(Path::new(".")))
+        }
+        command => entry_of(command).map_or(Ok(None), runner::delegate),
     };
     match delegated {
         Ok(Some(code)) => return ExitCode::from(code),
@@ -1282,13 +1523,20 @@ fn run_command(extensions: Extensions) -> ExitCode {
         Err(error) => return failed(error, json),
     }
     crate::app_log::print_to_stderr();
+    crate::bake::progress::show(true);
     if !matches!(cli.command, Cmd::Preview(_) | Cmd::Preview3d(_) | Cmd::StudioHost(_) | Cmd::Mcp) {
         crate::app_log::hold_uncaught();
     }
     let cancel = Cancel::new();
     let interruptible = matches!(
         cli.command,
-        Cmd::Render(_) | Cmd::Still(_) | Cmd::Frames(_) | Cmd::Preview(_) | Cmd::Batch(_) | Cmd::StudioHost(_)
+        Cmd::Render(_)
+            | Cmd::Still(_)
+            | Cmd::Handout(_)
+            | Cmd::Frames(_)
+            | Cmd::Preview(_)
+            | Cmd::Batch(_)
+            | Cmd::StudioHost(_)
     );
     if interruptible && let Err(error) = install_interrupt(cancel.clone()) {
         say!("supermotion: {error}");
@@ -1311,13 +1559,17 @@ fn run_command(extensions: Extensions) -> ExitCode {
 
 fn command_json(command: &Cmd) -> bool {
     match command {
+        Cmd::Add(args) => args.json,
         Cmd::Render(args) => args.json,
         Cmd::Still(args) => args.json,
+        Cmd::Handout(args) => args.json,
         Cmd::Frames(args) => args.json,
         Cmd::Compositions(args) => args.json,
         Cmd::Inspect(args) => args.json,
         Cmd::Batch(args) => args.json,
         Cmd::Doctor(args) => args.json,
+        Cmd::Find(args) => args.json,
+        Cmd::Show(args) => args.json,
         Cmd::Check(args) => args.json,
         Cmd::Timeline(args) => args.json,
         Cmd::Capture(args) => args.json,
@@ -1331,6 +1583,7 @@ fn command_json(command: &Cmd) -> bool {
             AudioCmd::Analyze(args) => args.json,
             AudioCmd::At(args) => args.json,
             AudioCmd::Beats { json, .. } => *json,
+            AudioCmd::Sfx { .. } => false,
         },
         Cmd::Strip(_)
         | Cmd::Diff(_)
@@ -1344,6 +1597,8 @@ fn command_json(command: &Cmd) -> bool {
         | Cmd::Voice(_)
         | Cmd::Voices
         | Cmd::Transcribe(_)
+        | Cmd::Lipsync(_)
+        | Cmd::Prep { .. }
         | Cmd::Mcp => false,
     }
 }
@@ -1352,6 +1607,7 @@ fn entry_of(command: &Cmd) -> Option<&Path> {
     match command {
         Cmd::Render(args) => Some(&args.entry),
         Cmd::Still(args) => Some(&args.entry),
+        Cmd::Handout(args) => Some(&args.entry),
         Cmd::Frames(args) => Some(&args.entry),
         Cmd::Strip(args) => Some(&args.entry),
         Cmd::Check(args) => Some(&args.entry),
@@ -1368,14 +1624,19 @@ fn entry_of(command: &Cmd) -> Option<&Path> {
         Cmd::Inspect(args) if is_composition(&args.video) => Some(&args.video),
         Cmd::Audio { .. }
         | Cmd::Init { .. }
+        | Cmd::Add(_)
         | Cmd::Inspect(_)
         | Cmd::Capture(_)
         | Cmd::Diff(_)
         | Cmd::Skill(_)
         | Cmd::Doctor(_)
+        | Cmd::Find(_)
+        | Cmd::Show(_)
         | Cmd::Voice(_)
         | Cmd::Voices
         | Cmd::Transcribe(_)
+        | Cmd::Lipsync(_)
+        | Cmd::Prep { .. }
         | Cmd::Fonts { .. }
         | Cmd::Cache { .. }
         | Cmd::Mcp => None,
@@ -1423,19 +1684,33 @@ fn dispatch(command: Cmd, cancel: &Cancel, extensions: &Extensions) -> Result<Ex
         remote::install(access);
     }
     match command {
-        Cmd::Init { dir, force, template, format, style, list } => {
+        Cmd::Find(args) => run_find(args),
+        Cmd::Show(args) => run_show(args),
+        Cmd::Init { dir, force, template, format, style, list, types } => {
             if list {
                 out!("{}", listing());
                 return Ok(ExitCode::SUCCESS);
             }
             let dir = dir.unwrap_or_else(|| PathBuf::from("."));
+            if types {
+                out!("wrote {} in {}", names(&refresh_types(&dir, extensions)?), dir.display());
+                if let Some(own) = unused_tsconfig(&dir) {
+                    say!(
+                        "supermotion: {} does not extend ./.supermotion/tsconfig.json, so it does not use these types: add that path to \"extends\"",
+                        own.display()
+                    );
+                }
+                return Ok(ExitCode::SUCCESS);
+            }
             let scaffolded = scaffold_styled(&dir, force, template.into(), format.into(), style.map(Style::from))?;
             out!("scaffolded {} in {}", names(&scaffolded.files), dir.display());
             out!("next: supermotion render video.tsx -o out.mp4");
             Ok(ExitCode::SUCCESS)
         }
+        Cmd::Add(args) => run_add(args).map(|()| ExitCode::SUCCESS),
         Cmd::Render(args) => run_render(args, cancel, extensions).map(|()| ExitCode::SUCCESS),
         Cmd::Still(args) => run_still(args, cancel, extensions).map(|()| ExitCode::SUCCESS),
+        Cmd::Handout(args) => run_handout(args, cancel, extensions).map(|()| ExitCode::SUCCESS),
         Cmd::Frames(args) => run_frames(args, cancel, extensions).map(|()| ExitCode::SUCCESS),
         Cmd::Compositions(args) => run_compositions(args, extensions).map(|()| ExitCode::SUCCESS),
         Cmd::Inspect(args) => run_inspect(args, extensions).map(|()| ExitCode::SUCCESS),
@@ -1465,6 +1740,8 @@ fn dispatch(command: Cmd, cancel: &Cancel, extensions: &Extensions) -> Result<Ex
         Cmd::Voice(args) => run_voice(args).map(|()| ExitCode::SUCCESS),
         Cmd::Voices => run_voices().map(|()| ExitCode::SUCCESS),
         Cmd::Transcribe(args) => run_transcribe(args).map(|()| ExitCode::SUCCESS),
+        Cmd::Lipsync(args) => run_lipsync(&args).map(|()| ExitCode::SUCCESS),
+        Cmd::Prep { command } => run_prep(command).map(|()| ExitCode::SUCCESS),
         Cmd::Fonts { command } => run_fonts(command).map(|()| ExitCode::SUCCESS),
         Cmd::Cache { command } => run_cache(command).map(|()| ExitCode::SUCCESS),
         Cmd::Mcp => run_mcp(extensions).map(|()| ExitCode::SUCCESS),
@@ -1474,6 +1751,98 @@ fn dispatch(command: Cmd, cancel: &Cancel, extensions: &Extensions) -> Result<Ex
         Cmd::Bench(args) => run_bench(args, cancel, extensions).map(|()| ExitCode::SUCCESS),
         Cmd::Audio { command } => run_audio(command, cancel, extensions).map(|()| ExitCode::SUCCESS),
     }
+}
+
+fn run_add(args: AddArgs) -> Result<(), Error> {
+    if args.list {
+        let items = registry::official()?;
+        if args.json {
+            report::emit(&add_list_json(&items));
+            return Ok(());
+        }
+        for item in items {
+            let registry::Item { name, version, license, released, maintainer, description, .. } = item;
+            out!("{name}\t{version}\t{license}\t{released}\t{maintainer}\t{description}");
+        }
+        return Ok(());
+    }
+    let request = registry::Request {
+        names: &args.names,
+        dir: &args.dir,
+        allowed_licenses: &args.allow_license,
+        force: args.force,
+        dry_run: args.dry_run,
+        diff: args.diff,
+    };
+    let added = registry::add(Path::new("."), &request)?;
+    if !added.unofficial.is_empty() {
+        eprintln!(
+            "add: not official: this code runs when you render, with the project's permissions:\n  {}",
+            added.unofficial.join("\n  ")
+        );
+    }
+    let dry_run = args.dry_run || args.diff;
+    if args.json {
+        report::emit(&add_json(&added, dry_run));
+        return Ok(());
+    }
+    for file in added.files {
+        if let Some(diff) = file.diff {
+            out!("{}", diff.trim_end_matches('\n'));
+            continue;
+        }
+        let done = match (file.changed, dry_run) {
+            (false, _) => "unchanged",
+            (true, true) => "would write",
+            (true, false) => "wrote",
+        };
+        out!("{done} {}", file.path);
+    }
+    for line in added.imports.iter().filter(|_| !args.diff) {
+        out!("import {{ {} }} from \"{}\";", line.names.join(", "), line.from);
+    }
+    Ok(())
+}
+
+pub(crate) fn add_list_json(items: &[registry::Item]) -> Value {
+    let entries: Vec<Value> = items
+        .iter()
+        .map(|item| {
+            json!({
+                "name": item.name,
+                "version": item.version,
+                "license": item.license,
+                "released": item.released,
+                "maintainer": item.maintainer,
+                "description": item.description,
+            })
+        })
+        .collect();
+    json!({ "type": "result", "command": "add --list", "items": entries })
+}
+
+pub(crate) fn add_json(added: &registry::Added, dry_run: bool) -> Value {
+    let files: Vec<Value> = added
+        .files
+        .iter()
+        .map(|file| {
+            let mut entry = json!({ "path": file.path, "changed": file.changed });
+            if let Some(diff) = &file.diff {
+                entry["diff"] = diff.as_str().into();
+            }
+            entry
+        })
+        .collect();
+    let imports: Vec<Value> =
+        added.imports.iter().map(|line| json!({ "from": line.from, "names": line.names })).collect();
+    json!({
+        "type": "result",
+        "command": "add",
+        "dryRun": dry_run,
+        "items": added.items,
+        "files": files,
+        "imports": imports,
+    })
 }
 
 fn run_audio(command: AudioCmd, cancel: &Cancel, extensions: &Extensions) -> Result<(), Error> {
@@ -1519,6 +1888,13 @@ fn run_audio(command: AudioCmd, cancel: &Cancel, extensions: &Extensions) -> Res
             (audio_qa::at_job(&job)?, args.json)
         }
         AudioCmd::Beats { file, json } => (audio_qa::beats_job(&file)?, json),
+        AudioCmd::Sfx { name, output, seed, seconds } => {
+            let seconds = seconds.map(|seconds| seconds.to_string());
+            let wav =
+                crate::materialized::sfx_wav(&name, &seed.to_string(), seconds.as_deref()).map_err(Error::invalid)?;
+            return std::fs::write(&output, wav)
+                .map_err(|error| Error::io(format!("writing {}", output.display()), error));
+        }
     };
     if json {
         report::emit(&report);
@@ -1663,6 +2039,7 @@ fn run_render(args: RenderArgs, cancel: &Cancel, extensions: &Extensions) -> Res
     job.motion_blur = motion_blur(args.motion_blur, args.shutter)?;
     job.system_fonts = args.system_fonts;
     job.encoding = encoding;
+    job.subtitles = args.subtitles;
     job.segments = args.segments.unwrap_or_default();
     system_fonts_note(args.system_fonts);
     if audio_only {
@@ -1751,6 +2128,7 @@ fn run_still(args: StillArgs, cancel: &Cancel, extensions: &Extensions) -> Resul
         job.motion_blur = motion_blur;
         job.system_fonts = args.system_fonts;
         job.crop = crop;
+        job.scope = args.scope;
         job.renderer = args.renderer.into();
         job.studio = source.studio.clone();
         let summary = render_still(&job)?;
@@ -1784,6 +2162,48 @@ fn run_still(args: StillArgs, cancel: &Cancel, extensions: &Extensions) -> Resul
                 id.label
             );
         }
+    }
+    Ok(())
+}
+
+fn run_handout(args: HandoutArgs, cancel: &Cancel, extensions: &Extensions) -> Result<(), Error> {
+    let started = Instant::now();
+    if !args.output.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("pdf")) {
+        return Err(Error::invalid(format!("a handout is written as .pdf; got {}", args.output.display())));
+    }
+    let scale = args.scale.unwrap_or(1.0);
+    let source = review_source(args.entry, args.composition, args.props.as_deref(), scale, None, extensions)?;
+    let frames = still_frames(&args.at, &source, None)?;
+    system_fonts_note(args.system_fonts);
+    let dir = tempfile::tempdir().map_err(|error| Error::io("creating a folder for the pages", error))?;
+    let mut job = StillJob::new(&source.entry, dir.path().join("page.jpg"));
+    job.cancel = cancel.clone();
+    job.extensions = extensions.clone();
+    job.composition = source.composition.clone();
+    job.scale = scale;
+    job.props = source.props.clone();
+    job.format = ImageFormat::Jpeg { quality: args.quality };
+    job.system_fonts = args.system_fonts;
+    let mut pages = Vec::with_capacity(frames.len());
+    for &frame in &frames {
+        job.frame = frame;
+        let summary = render_still(&job)?;
+        let jpeg = std::fs::read(&job.output)
+            .map_err(|error| Error::io(format!("reading {}", job.output.display()), error))?;
+        let points = |pixels: u32| f64::from(pixels) / f64::from(scale);
+        pages.push(pdf::Page {
+            jpeg,
+            pixels: (summary.width, summary.height),
+            points: (points(summary.width), points(summary.height)),
+        });
+    }
+    std::fs::write(&args.output, pdf::document(&pages))
+        .map_err(|error| Error::io(format!("writing {}", args.output.display()), error))?;
+    let seconds = started.elapsed().as_secs_f64();
+    if args.json {
+        report::emit(&report::handout(&args.output, &frames, seconds));
+    } else {
+        out!("{} - {} pages, in {seconds:.2}s", args.output.display(), pages.len());
     }
     Ok(())
 }
@@ -1994,7 +2414,13 @@ fn run_check(args: CheckArgs, extensions: &Extensions) -> Result<ExitCode, Error
     source.system_fonts = args.system_fonts;
     source.delay_timeout = args.timeout.unwrap_or(source.delay_timeout);
     system_fonts_note(args.system_fonts);
-    let options = check_options(args.frames, args.every, args.safe_area, args.caption_zone, args.snapshots)?;
+    let mut options = check_options(args.frames, args.every, args.safe_area, args.caption_zone, args.snapshots)?;
+    if let Some(limit) = args.max_cps {
+        if !(limit.is_finite() && limit > 0.0) {
+            return Err(Error::invalid(format!("--max-cps takes a number above 0, got {limit}")));
+        }
+        options.max_cps = Some(limit);
+    }
     let report = review::check_with(&source, &options)?;
     let fail_on_warning = args.fail_on == FailOnArg::Warning;
     if args.json {
@@ -2021,7 +2447,7 @@ pub(crate) fn check_options(
             }
         })
         .transpose()?;
-    Ok(review::CheckOptions { frames, every, safe_area, caption_zone, snapshots })
+    Ok(review::CheckOptions { frames, every, safe_area, caption_zone, snapshots, max_cps: None })
 }
 
 fn print_check(report: &review::CheckReport) {
@@ -2052,6 +2478,9 @@ fn print_check(report: &review::CheckReport) {
         if let Some(path) = &finding.snapshot {
             out!("  {:<33} snapshot {}", "", path.display());
         }
+    }
+    for note in &report.notes {
+        out!("note: {note}");
     }
     out!("{} errors, {} warnings", report.errors(), report.warnings());
 }
@@ -2088,7 +2517,22 @@ pub(crate) fn check_json(report: &review::CheckReport, fail_on_warning: bool) ->
             entry
         })
         .collect();
-    json!({
+    let bakes: Vec<Value> = report
+        .bakes
+        .iter()
+        .map(|bake| {
+            json!({
+                "name": bake.name,
+                "kind": bake.kind,
+                "frames": bake.frames,
+                "tracks": bake.tracks,
+                "events": bake.events,
+                "cached": bake.cached,
+                "ms": bake.ms,
+            })
+        })
+        .collect();
+    let mut result = json!({
         "type": "result",
         "command": "check",
         "passed": check_passed(report, fail_on_warning),
@@ -2101,7 +2545,12 @@ pub(crate) fn check_json(report: &review::CheckReport, fail_on_warning: bool) ->
         "errors": report.errors(),
         "warnings": report.warnings(),
         "findings": findings,
-    })
+        "bakes": bakes,
+    });
+    if !report.notes.is_empty() {
+        result["notes"] = json!(report.notes);
+    }
+    result
 }
 
 fn run_diff(args: DiffArgs) -> Result<ExitCode, Error> {
@@ -2357,7 +2806,7 @@ fn run_timeline(args: TimelineArgs, extensions: &Extensions) -> Result<(), Error
             clip["src"].as_str().unwrap_or(""),
             clip["start"].as_f64().unwrap_or(0.0),
             clip["end"].as_f64().map_or_else(|| "end".to_owned(), |end| format!("{end:.2}s")),
-            clip["gain"],
+            gain_text(clip),
             clip["pan"],
             clip["rate"],
             if clip["loop"] == true { "  loop" } else { "" }
@@ -2374,6 +2823,14 @@ fn run_timeline(args: TimelineArgs, extensions: &Extensions) -> Result<(), Error
         );
     }
     Ok(())
+}
+
+fn gain_text(clip: &Value) -> String {
+    let points = clip["envelope"].as_array().into_iter().flatten();
+    match points.filter_map(|point| point[1].as_f64()).reduce(f64::min) {
+        Some(lowest) => format!("{lowest:.2}-{:.2}", clip["gain"].as_f64().unwrap_or(1.0)),
+        None => clip["gain"].to_string(),
+    }
 }
 
 pub(crate) fn timeline_json(loaded: &timespec::Loaded) -> Value {
@@ -2405,7 +2862,8 @@ pub(crate) fn timeline_json(loaded: &timespec::Loaded) -> Value {
                 "end": clip.end_s,
                 "trimStart": clip.trim_start_s,
                 "trimEnd": clip.trim_end_s,
-                "gain": clip.volume,
+                "gain": clip.envelope.iter().map(|&(_, gain)| gain * clip.volume).reduce(f64::max).unwrap_or(clip.volume),
+                "envelope": (!clip.envelope.is_empty()).then_some(&clip.envelope),
                 "pan": clip.pan,
                 "rate": clip.playback_rate,
                 "loop": clip.looped,
@@ -2442,14 +2900,18 @@ fn run_capture(args: CaptureArgs) -> Result<(), Error> {
     let mut job = capture::CaptureJob::new(args.url, args.output);
     job.width = args.width;
     job.height = args.height;
+    job.full_page = args.full_page;
     job.browser = args.browser;
     job.timeout = args.timeout.unwrap_or(job.timeout);
     let summary = capture::capture(&job)?;
     if summary.capped {
         say!("note: the viewport is clamped to {}x{}", summary.width, summary.height);
     }
+    if summary.full_height > summary.page_height {
+        say!("note: the page is {} px tall; page.png holds its top {} px", summary.full_height, summary.page_height);
+    }
     if args.json {
-        report::emit(&json!({
+        let mut result = json!({
             "type": "result",
             "command": "capture",
             "url": summary.url,
@@ -2459,10 +2921,15 @@ fn run_capture(args: CaptureArgs) -> Result<(), Error> {
             "page": summary.page.display().to_string(),
             "tokens": summary.tokens.display().to_string(),
             "text": summary.text.display().to_string(),
-        }));
+        });
+        if args.full_page {
+            result["pageHeight"] = json!(summary.page_height);
+            result["fullHeight"] = json!(summary.full_height);
+        }
+        report::emit(&result);
         return Ok(());
     }
-    out!("{} - {}x{} with {}", summary.url, summary.width, summary.height, summary.browser.display());
+    out!("{} - {}x{} with {}", summary.url, summary.width, summary.page_height, summary.browser.display());
     out!("  {}", summary.page.display());
     out!("  {}", summary.tokens.display());
     out!("  {}", summary.text.display());
@@ -2545,6 +3012,7 @@ fn run_voice(args: VoiceArgs) -> Result<(), Error> {
         rate: args.rate,
         engine: args.engine,
         command: args.command,
+        align: args.align.then_some(voice::Align { model: args.model, command: args.align_command }),
     })?;
     out!(
         "wrote {} ({:.2} s, {} scene(s), {} from the cache, engine {}) and {}",
@@ -2578,10 +3046,35 @@ fn run_transcribe(args: TranscribeArgs) -> Result<(), Error> {
     Ok(())
 }
 
+fn run_lipsync(args: &LipsyncArgs) -> Result<(), Error> {
+    let count = voice::lipsync(&args.audio, &args.output)?;
+    out!("wrote {count} mouth cue(s) to {}", args.output.display());
+    Ok(())
+}
+
+fn run_prep(command: PrepCmd) -> Result<(), Error> {
+    let (args, filter) = match command {
+        PrepCmd::Slowmo { clip, factor, mode } => (clip, Filter::Slowmo { factor, mode }),
+        PrepCmd::Stabilize(clip) => (clip, Filter::Stabilize),
+        PrepCmd::Denoise { clip, strength } => (clip, Filter::Denoise { strength }),
+        PrepCmd::Deflicker(clip) => (clip, Filter::Deflicker),
+        PrepCmd::Scenes(clip) => (clip, Filter::Scenes),
+        PrepCmd::Track { clip, points } => (clip, Filter::Track { points }),
+    };
+    let job = prep::Job { input: args.input, output: args.output, from: args.from, to: args.to, filter };
+    let done = prep::run(&job)?;
+    out!("wrote {}{}", job.output.display(), if done.cached { " (from the cache)" } else { "" });
+    for lost in done.lost {
+        out!("{lost}");
+    }
+    Ok(())
+}
+
 fn remote_access(command: &Cmd, cancel: &Cancel) -> Option<RemoteAccess> {
     let access = match command {
         Cmd::Render(args) => args.remote.access(),
         Cmd::Still(args) => args.remote.access(),
+        Cmd::Handout(args) => args.remote.access(),
         Cmd::Frames(args) => args.remote.access(),
         Cmd::Strip(args) => args.remote.access(),
         Cmd::Check(args) => args.remote.access(),
@@ -2594,6 +3087,7 @@ fn remote_access(command: &Cmd, cancel: &Cancel) -> Option<RemoteAccess> {
         Cmd::Audio { command: AudioCmd::Analyze(args) } => args.remote.access(),
         Cmd::Audio { command: AudioCmd::At(args) } => args.remote.access(),
         Cmd::Fonts { command: FontsCmd::Add { .. } } => RemoteAccess::new(true, false),
+        Cmd::Add(args) => RemoteAccess::new(args.allow_network, args.allow_private_network),
         _ => return None,
     };
     Some(access.with_cancel(cancel.clone()))
@@ -2616,22 +3110,24 @@ fn run_fonts(command: FontsCmd) -> Result<(), Error> {
             let files = remote::google_font_files(&family, &weights, italic)?;
             std::fs::create_dir_all(&dir).map_err(|error| Error::io(format!("creating {}", dir.display()), error))?;
             let mut written = Vec::with_capacity(files.len());
+            let mut bytes = 0;
             for file in &files {
                 let cached = remote::fetch(&file.url)?;
                 let style = if file.italic { "-Italic" } else { "" };
                 let target = dir.join(format!("{}-{}{style}.ttf", family.replace(' ', ""), file.weight));
-                std::fs::copy(&cached, &target)
+                bytes += std::fs::copy(&cached, &target)
                     .map_err(|error| Error::io(format!("writing {}", target.display()), error))?;
                 written.push(target);
             }
-            let licence = format!("https://fonts.google.com/specimen/{}", family.replace(' ', "+"));
+            let licence = remote::google_font_page(&family);
             if json {
-                report::emit(&fonts_add_json(&family, &dir, &written, &licence));
+                report::emit(&fonts_add_json(&family, &dir, &written, bytes, &licence));
                 return Ok(());
             }
             for target in written {
                 out!("{}", target.display());
             }
+            out!("size: {}", megabytes(bytes));
             out!("licence: {licence}");
             Ok(())
         }
@@ -2649,7 +3145,11 @@ fn fonts_list_json(dir: &Path, fonts: &[remote::LocalFont]) -> Value {
     })
 }
 
-fn fonts_add_json(family: &str, dir: &Path, files: &[PathBuf], licence: &str) -> Value {
+fn megabytes(bytes: u64) -> String {
+    format!("{:.1} MB", (bytes as f64 / 1e6).max(0.1))
+}
+
+fn fonts_add_json(family: &str, dir: &Path, files: &[PathBuf], bytes: u64, licence: &str) -> Value {
     let paths: Vec<String> = files.iter().map(|path| path.display().to_string()).collect();
     json!({
         "type": "result",
@@ -2657,6 +3157,7 @@ fn fonts_add_json(family: &str, dir: &Path, files: &[PathBuf], licence: &str) ->
         "family": family,
         "dir": dir.display().to_string(),
         "files": paths,
+        "bytes": bytes,
         "licence": licence,
     })
 }
@@ -2667,11 +3168,12 @@ fn run_cache(command: CacheCmd) -> Result<(), Error> {
         CacheCmd::Info { json } => {
             let media = remote::cache_info(&cache)?;
             let segments = remote::segment_cache_info(&cache)?;
+            let bakes = remote::bake_cache_info(&cache)?;
             if json {
-                report::emit(&cache_info_json(&media, &segments));
+                report::emit(&cache_info_json(&media, &segments, &bakes));
                 return Ok(());
             }
-            for info in [media, segments] {
+            for info in [media, segments, bakes] {
                 out!("{}", info.directory.display());
                 out!("{} files, {} bytes", info.files, info.bytes);
             }
@@ -2680,20 +3182,27 @@ fn run_cache(command: CacheCmd) -> Result<(), Error> {
         CacheCmd::Clear { json } => {
             let removed = remote::clear_cache(&cache)?;
             let removed_segments = remote::clear_segment_cache(&cache)?;
+            let removed_bakes = remote::clear_bake_cache(&cache)?;
             let media_dir = cache.join("media");
             let segment_dir = cache.join(remote::SEGMENTS);
+            let bake_dir = cache.join(crate::bake::BAKES);
             if json {
-                report::emit(&cache_clear_json((&media_dir, removed), (&segment_dir, removed_segments)));
+                report::emit(&cache_clear_json(
+                    (&media_dir, removed),
+                    (&segment_dir, removed_segments),
+                    (&bake_dir, removed_bakes),
+                ));
                 return Ok(());
             }
             out!("removed {removed} files from {}", media_dir.display());
             out!("removed {removed_segments} files from {}", segment_dir.display());
+            out!("removed {removed_bakes} files from {}", bake_dir.display());
             Ok(())
         }
     }
 }
 
-fn cache_info_json(info: &remote::CacheInfo, segments: &remote::CacheInfo) -> Value {
+fn cache_info_json(info: &remote::CacheInfo, segments: &remote::CacheInfo, bakes: &remote::CacheInfo) -> Value {
     json!({
         "type": "result",
         "command": "cache info",
@@ -2705,16 +3214,22 @@ fn cache_info_json(info: &remote::CacheInfo, segments: &remote::CacheInfo) -> Va
             "files": segments.files,
             "bytes": segments.bytes,
         },
+        "bakes": {
+            "directory": bakes.directory.display().to_string(),
+            "files": bakes.files,
+            "bytes": bakes.bytes,
+        },
     })
 }
 
-fn cache_clear_json((directory, removed): (&Path, u64), segments: (&Path, u64)) -> Value {
+fn cache_clear_json((directory, removed): (&Path, u64), segments: (&Path, u64), bakes: (&Path, u64)) -> Value {
     json!({
         "type": "result",
         "command": "cache clear",
         "directory": directory.display().to_string(),
         "removed": removed,
         "segments": { "directory": segments.0.display().to_string(), "removed": segments.1 },
+        "bakes": { "directory": bakes.0.display().to_string(), "removed": bakes.1 },
     })
 }
 
@@ -2899,6 +3414,83 @@ fn preview_output() -> PathBuf {
     std::env::temp_dir().join("supermotion").join(format!("preview-{}.mp4", std::process::id()))
 }
 
+fn run_find(args: FindArgs) -> Result<ExitCode, Error> {
+    let finder = Finder::load().map_err(Error::engine)?;
+    let kind = args.kind.as_deref();
+    if args.list {
+        let mut listed: Vec<_> = finder.entries().filter(|entry| kind.is_none_or(|kind| entry.kind == kind)).collect();
+        listed.sort_by(|a, b| a.name.cmp(&b.name));
+        if args.json {
+            let entries: Vec<_> = listed
+                .iter()
+                .map(|entry| json!({ "name": entry.name, "kind": entry.kind, "one_line": entry.one_line }))
+                .collect();
+            report::emit(&json!({ "type": "find", "entries": entries }));
+        } else {
+            for entry in listed {
+                out!("{} ({}): {}", entry.name, entry.kind, entry.one_line);
+            }
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+    let needs: Vec<String> = args.need.into_iter().chain(args.more).collect();
+    let answers: Vec<_> = needs.iter().map(|need| (need, finder.find(need, kind, usize::from(args.limit)))).collect();
+    let status =
+        if answers.iter().any(|(_, answer)| answer.matches.is_empty()) { ExitCode::FAILURE } else { ExitCode::SUCCESS };
+    if args.json {
+        report::emit(&find::report(&answers));
+        return Ok(status);
+    }
+    for (index, (need, answer)) in answers.iter().enumerate() {
+        if answers.len() > 1 {
+            out!("{}{need}:", if index == 0 { "" } else { "\n" });
+        }
+        for term in &answer.terms {
+            out!("{}: {}.", term.term, term.line);
+        }
+        for absent in &answer.unsupported {
+            out!("Not supported: {}. Nearest: {} ({}).", absent.absent, absent.nearest.join(", "), absent.note);
+        }
+        if answer.matches.is_empty() && answer.unsupported.is_empty() {
+            out!("No match for \"{need}\". Try other words, or run supermotion find --list.");
+        }
+        for (place, entry) in answer.matches.iter().enumerate() {
+            out!("{}. {} ({}): {}", place + 1, entry.name, entry.kind, entry.one_line);
+            out!("   {}", entry.example.replace('\n', "\n   "));
+            if !entry.related.is_empty() {
+                out!("   see also: {}", entry.related.join(", "));
+            }
+        }
+    }
+    Ok(status)
+}
+
+fn run_show(args: ShowArgs) -> Result<ExitCode, Error> {
+    let finder = Finder::load().map_err(Error::engine)?;
+    let items = show::items()?;
+    let mut results = Vec::new();
+    let mut status = ExitCode::SUCCESS;
+    for (index, asked) in args.names.iter().enumerate() {
+        let answer = show::look_up(&finder, &items, asked);
+        if answer.is_err() {
+            status = ExitCode::FAILURE;
+        }
+        if args.json {
+            results.push(show::result(asked, &answer));
+        } else {
+            let text = match &answer {
+                Ok(shown) => shown.text(),
+                Err(hint) => format!("No entry named \"{asked}\". {hint}."),
+            };
+            out!("{}{text}", if index == 0 { "" } else { "\n" });
+        }
+    }
+    if args.json {
+        report::emit(&show::report(results));
+    }
+    Ok(status)
+}
+
 fn run_skill(args: SkillArgs) -> Result<(), Error> {
     match args.output {
         Some(path) => {
@@ -2975,6 +3567,7 @@ fn with_progress<T>(
     render: impl FnOnce(Box<dyn FnMut(Progress) + Send>) -> Result<T, Error>,
 ) -> Result<T, Error> {
     if *quiet {
+        crate::bake::progress::show(false);
         return render(Box::new(|_| {}));
     }
     if json {
@@ -3020,6 +3613,13 @@ fn parse_timeout(text: &str) -> Result<Duration, String> {
 }
 
 fn parse_interval(text: &str) -> Result<f64, String> {
+    parse_clip_time(text)
+        .ok()
+        .filter(|seconds| *seconds > 0.0)
+        .ok_or_else(|| format!("expected a positive time such as 1s, 500ms or 2.5s, got {text:?}"))
+}
+
+fn parse_clip_time(text: &str) -> Result<f64, String> {
     let (number, seconds_per_unit) = match text.strip_suffix("ms") {
         Some(number) => (number, 0.001),
         None => (text.strip_suffix('s').unwrap_or(text), 1.0),
@@ -3027,9 +3627,9 @@ fn parse_interval(text: &str) -> Result<f64, String> {
     number
         .parse::<f64>()
         .ok()
-        .filter(|value| value.is_finite() && *value > 0.0)
+        .filter(|value| value.is_finite() && *value >= 0.0)
         .map(|value| value * seconds_per_unit)
-        .ok_or_else(|| format!("expected a positive time such as 1s, 500ms or 2.5s, got {text:?}"))
+        .ok_or_else(|| format!("expected a time such as 0s, 500ms or 2.5s, got {text:?}"))
 }
 
 fn parse_bitrate(text: &str) -> Result<u64, Error> {
@@ -3336,6 +3936,14 @@ mod tests {
         let cache = Cli::try_parse_from(["supermotion", "cache", "info", "--json"]).expect("cache --json");
         assert!(command_json(&cache.command));
     }
+
+    #[test]
+    fn an_added_font_says_how_large_it_is() {
+        assert_eq!(megabytes(25_346_196), "25.3 MB");
+        assert_eq!(megabytes(40_000), "0.1 MB");
+        let added = fonts_add_json("Poppins", Path::new("fonts"), &[PathBuf::from("fonts/a.ttf")], 1200, "page");
+        assert_eq!(added["bytes"], 1200);
+    }
 }
 
 #[cfg(test)]
@@ -3383,6 +3991,16 @@ mod review_cli_tests {
         assert!(args.frame.uses_scenes());
         assert_eq!(args.crop, Some(Crop::new(10, 10, 100, 50)));
         assert!(args.ids && args.scale.is_none());
+    }
+
+    #[test]
+    fn still_takes_a_scope_but_not_together_with_ids() {
+        let Cmd::Still(args) = parse(&["still", "app.tsx", "-o", "a.png", "--scope", "vectorscope"]) else {
+            panic!("expected still");
+        };
+        assert_eq!(args.scope, Some(Scope::Vectorscope));
+        let both = ["supermotion", "still", "app.tsx", "-o", "a.png", "--scope", "parade", "--ids"];
+        assert!(Cli::try_parse_from(both).is_err());
     }
 
     #[test]
@@ -3473,6 +4091,21 @@ mod review_cli_tests {
     fn several_frames_are_written_to_numbered_files() {
         assert_eq!(numbered(Path::new("out/shot.png"), 12), PathBuf::from("out/shot-00012.png"));
         assert_eq!(numbered(Path::new("shot"), 3), PathBuf::from("shot-00003"));
+    }
+}
+
+#[cfg(test)]
+mod quiet_tests {
+    use super::*;
+
+    #[test]
+    fn quiet_turns_bake_progress_off() {
+        crate::bake::progress::show(true);
+        with_progress(&true, false, |_| {
+            assert!(!crate::bake::progress::shown());
+            Ok(())
+        })
+        .expect("runs");
     }
 }
 

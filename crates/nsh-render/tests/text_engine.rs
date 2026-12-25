@@ -1,11 +1,15 @@
 use std::sync::Arc;
 
 use nsh_core::{
-    AttachmentAlignments, AttributedText, FontFamily, ResolvedTextStyle, TextAlign, TextEngine, TextSpan,
-    VerticalAlign,
+    AttachmentAlignments, AttributedText, Color, FontFamily, FontVariant, FontVariationSettings, ResolvedTextStyle,
+    TextAlign, TextEngine, TextSpan, VerticalAlign,
     geometry::{Points, Size, px},
 };
-use nsh_render::{FontRegistry, SkiaTextEngine, SkiaTextLayout};
+use nsh_render::{FontRegistry, Painter, SkiaTextEngine, SkiaTextLayout, TextShape, TextShaper};
+use nsh_scene::{
+    DisplayItem, DisplayList,
+    display::{Point, Rgba, Size as ListSize, TextItem},
+};
 
 fn utf16_len(text: &str) -> u32 {
     text.chars().map(|c| c.len_utf16() as u32).sum()
@@ -487,6 +491,7 @@ fn text_laid_out_at_its_measured_width_keeps_the_lines_it_was_measured_with() {
 const STEM_REGULAR: &[u8] = include_bytes!("../../supermotion/tests/fixtures/fonts/Stem-Regular.ttf");
 const STEM_BOLD: &[u8] = include_bytes!("../../supermotion/tests/fixtures/fonts/Stem-Bold.ttf");
 const STEM_VARIABLE: &[u8] = include_bytes!("../../supermotion/tests/fixtures/fonts/StemVariable.ttf");
+const STEM_WIDE: &[u8] = include_bytes!("../../supermotion/tests/fixtures/fonts/StemWide.ttf");
 
 fn stem_width(registry: &FontRegistry, family: &str, weight: u16) -> f32 {
     let outline = registry.text_outline("I", family, weight, 1000.0).expect(family);
@@ -521,6 +526,31 @@ fn an_outline_of_a_variable_font_follows_its_weight_axis_and_stops_at_its_ends()
 }
 
 #[test]
+fn a_variable_font_measures_wider_as_its_weight_axis_widens_it() {
+    let registry = registry_of(&[STEM_WIDE]);
+    let widths = |font_weight: u16, axes: &str| {
+        let shape = TextShape {
+            text: "III".to_owned(),
+            family: Some("Stem Variable".to_owned()),
+            font_size: 80.0,
+            font_weight,
+            italic: false,
+            variant: FontVariant::default(),
+            variations: FontVariationSettings::parse(axes).expect("axis settings"),
+            letter_spacing: 0.0,
+            line_height: 0.0,
+            align: TextAlign::Left,
+            max_width: None,
+            max_lines: 0,
+        };
+        TextShaper::new(&registry).shape(&shape, &[]).width.round()
+    };
+    let by_weight = [100, 200, 500, 900].map(|weight| widths(weight, "normal"));
+    let by_axis = [100, 200, 500, 900].map(|weight| widths(400, &format!("\"wght\" {weight}")));
+    assert_eq!((by_weight, by_axis), ([240.0, 252.0, 288.0, 336.0], [240.0, 252.0, 288.0, 336.0]));
+}
+
+#[test]
 fn a_registered_face_of_a_bundled_family_leaves_its_other_weights_to_the_bundled_faces() {
     let bundled = FontRegistry::new(false);
     let registry = registry_of(&[include_bytes!("../fonts/Inter-Regular.ttf")]);
@@ -531,6 +561,105 @@ fn a_registered_face_of_a_bundled_family_leaves_its_other_weights_to_the_bundled
             "weight {weight}"
         );
     }
+}
+
+fn painted(
+    registry: &Arc<FontRegistry>,
+    engine: &SkiaTextEngine,
+    content: &str,
+    style: ResolvedTextStyle,
+) -> Vec<[u8; 4]> {
+    let style = ResolvedTextStyle { font_size: px(80.0), color: Color::rgba(255, 255, 255, 255), ..style };
+    let text = AttributedText {
+        text: content.to_owned(),
+        spans: vec![TextSpan { start: 0, end: utf16_len(content), style }],
+        ..Default::default()
+    };
+    let size = Size::new(px(300.0), px(120.0));
+    let layout = engine.layout(&engine.prepare(&text), size);
+    let mut list = DisplayList::new(ListSize::new(300.0, 120.0), 1.0, Rgba::BLACK);
+    list.push(DisplayItem::Text(TextItem {
+        origin: Point::new(0.0, 0.0),
+        size: ListSize::new(300.0, 120.0),
+        scale: 1.0,
+        layout,
+        text: Arc::new(text),
+        color: None,
+        opacity: 1.0,
+        center_y: false,
+        outline: None,
+        fill: None,
+    }));
+    list.set_fonts(registry.version());
+    let mut frame = vec![0; 300 * 120 * 4];
+    let mut painter = Painter::new();
+    painter.set_font_registry(registry.clone());
+    painter.paint(&list, &mut frame).expect("paint");
+    frame.as_chunks::<4>().0.to_vec()
+}
+
+fn drawn_ink(registry: &Arc<FontRegistry>, engine: &SkiaTextEngine, weight: u16, axes: &str) -> usize {
+    let style = ResolvedTextStyle {
+        font_weight: weight,
+        font_family: Some(FontFamily::new("Stem Variable")),
+        font_variation_settings: FontVariationSettings::parse(axes).expect(axes),
+        ..Default::default()
+    };
+    painted(registry, engine, "III", style).iter().filter(|pixel| pixel[0] > 128).count()
+}
+
+#[test]
+fn a_variable_font_draws_the_axes_the_style_sets() {
+    let registry = Arc::new(registry_of(&[STEM_VARIABLE]));
+    let engine = SkiaTextEngine::with_fonts(registry.clone());
+    let ink = |weight, axes| drawn_ink(&registry, &engine, weight, axes);
+    let thin = ink(400, "'wght' 200");
+    let heavy = ink(400, "'wght' 800");
+    assert!(thin > 0 && heavy > thin * 2, "wght 200 inks {thin} pixels, wght 800 {heavy}");
+    assert_eq!(ink(800, "'wght' 200"), thin, "a wght axis wins over fontWeight");
+    assert_eq!(ink(800, "normal"), heavy, "no axes leaves fontWeight in charge");
+}
+
+fn x_range(contours: &[Vec<[f32; 2]>]) -> (f32, f32) {
+    let xs = || contours.iter().flatten().map(|point| point[0]);
+    (xs().fold(f32::MAX, f32::min), xs().fold(f32::MIN, f32::max))
+}
+
+#[test]
+fn an_outline_is_kerned_as_the_engine_measures_it() {
+    let engine = SkiaTextEngine::new();
+    let registry = FontRegistry::new(false);
+    for words in ["AVATAR", "To. Wa ", " AV"] {
+        let measured = width_of(&engine, &styled(words, Some("Inter"), 400));
+        let advance = registry.text_outline(words, "Inter", 400, 20.0).expect("Inter").advance;
+        assert!((advance - measured).abs() < 1.0, "{words:?}: outlined {advance}, measured {measured}");
+    }
+}
+
+#[test]
+fn an_outline_joins_a_ligature_into_one_glyph() {
+    let registry = FontRegistry::new(false);
+    let glyphs = |words: &str| registry.text_outline(words, "Newsreader", 400, 100.0).expect("Newsreader");
+    assert_eq!(glyphs("fi").glyph_ends.len(), 1);
+    assert_eq!(glyphs("fi").glyph_starts, [0]);
+    assert_eq!(glyphs("afix").glyph_starts, [0, 1, 3]);
+}
+
+#[test]
+fn an_outline_sets_a_combining_mark_over_its_letter() {
+    let registry = FontRegistry::new(false);
+    let outline = registry.text_outline("q\u{301}", "Inter", 400, 100.0).expect("Inter");
+    let letter = registry.text_outline("q", "Inter", 400, 100.0).expect("Inter");
+    assert_eq!(outline.glyph_starts, [0, 1]);
+    assert_eq!(outline.advance, letter.advance);
+    let placed = |glyph: usize| -> Vec<Vec<[f32; 2]>> {
+        let [x, y] = outline.glyph_origins[glyph];
+        outline.glyph(glyph).iter().map(|contour| contour.iter().map(|p| [p[0] + x, p[1] + y]).collect()).collect()
+    };
+    let (mark, under) = (placed(1), placed(0));
+    let ((left, right), (from, to)) = (x_range(&mark), x_range(&under));
+    assert!(left > from && right < to, "the mark spans {left}..{right}, the letter {from}..{to}");
+    assert!(mark.iter().flatten().all(|point| point[1] > 40.0), "the mark sits above the letter");
 }
 
 fn attachment_top(height: f32, align: VerticalAlign, own_baseline: Option<f32>) -> (f32, f32) {
@@ -567,4 +696,75 @@ fn a_view_with_a_baseline_of_its_own_puts_it_on_the_lines() {
     assert!((own - 28.0).abs() < 0.5, "its baseline is 28 below its top: {own}");
     assert!((bottom - 40.0).abs() < 0.5, "{bottom}");
     assert!(height <= taller, "the line makes no more room than it needs: {height} of {taller}");
+}
+
+const TINY_EMOJI: &[u8] = include_bytes!("../../supermotion/tests/fixtures/fonts/TinyEmoji.ttf");
+const TINY_EMOJI_ONE: &[u8] = include_bytes!("../../supermotion/tests/fixtures/fonts/TinyEmojiOne.ttf");
+
+const WHITE: [u8; 4] = [255, 255, 255, 255];
+
+fn assert_emoji_colours(fonts: &[&[u8]]) {
+    let registry = Arc::new(registry_of(fonts));
+    let engine = SkiaTextEngine::with_fonts(registry.clone());
+    for family in ["Inter", "Oswald", "JetBrains Mono"] {
+        for (content, colour) in [
+            ("\u{1F600}", [255, 0, 0, 255]),
+            ("\u{1F1EF}\u{1F1F5}", [255, 0, 255, 255]),
+            ("\u{1F44D}\u{1F3FD}", [0, 255, 255, 255]),
+            ("\u{1F469}\u{200D}\u{1F466}", [255, 128, 0, 255]),
+            ("1\u{FE0F}\u{20E3}", [255, 0, 255, 255]),
+            ("\u{2764}\u{FE0F}", [0, 0, 255, 255]),
+            ("\u{2764}", WHITE),
+            ("\u{2764}\u{FE0E}", WHITE),
+            ("\u{2600}", WHITE),
+            ("1\u{A9}", WHITE),
+        ] {
+            let style = ResolvedTextStyle { font_family: Some(FontFamily::new(family)), ..Default::default() };
+            let pixels = painted(&registry, &engine, content, style);
+            let solid = |wanted: [u8; 4]| pixels.iter().filter(|pixel| **pixel == wanted).count();
+            assert!(solid(colour) > 100, "{family} {content:?}: {} pixels of {colour:?}", solid(colour));
+            let coloured = pixels.iter().filter(|[r, g, b, _]| r != g || g != b).count();
+            assert_eq!(coloured > 0, colour != WHITE, "{family} {content:?}: {coloured} coloured pixels");
+        }
+    }
+}
+
+#[test]
+fn a_registered_colour_font_draws_the_emoji_and_leaves_the_plain_symbols_to_the_text_font() {
+    assert_emoji_colours(&[TINY_EMOJI]);
+}
+
+const BASE_GLYPH_LIST_OFFSET: usize = 14;
+
+fn without_its_newer_colour_glyphs(font: &[u8]) -> Vec<u8> {
+    let entry = (12..).step_by(16).find(|&at| &font[at..at + 4] == b"COLR").expect("a colour table");
+    let table = u32::from_be_bytes(font[entry + 8..entry + 12].try_into().expect("four bytes")) as usize;
+    let mut font = font.to_vec();
+    font[table + BASE_GLYPH_LIST_OFFSET..][..4].fill(0);
+    font
+}
+
+#[test]
+fn a_colour_font_this_system_draws_nothing_with_leaves_the_emoji_to_the_next_font() {
+    let blank = without_its_newer_colour_glyphs(TINY_EMOJI_ONE);
+    assert!(!registry_of(&[&blank]).draws('\u{1F600}'));
+    assert_emoji_colours(&[&blank, TINY_EMOJI]);
+}
+
+// why: macOS 26 draws nothing from COLR version 1, the format Google serves Noto Color Emoji in; macOS 27 draws it.
+#[test]
+fn a_colour_font_in_the_newer_format_draws_the_same_emoji_or_is_left_out() {
+    if registry_of(&[TINY_EMOJI_ONE]).draws('\u{1F600}') {
+        assert_emoji_colours(&[TINY_EMOJI_ONE]);
+    } else {
+        assert_emoji_colours(&[TINY_EMOJI_ONE, TINY_EMOJI]);
+    }
+}
+
+#[test]
+fn an_emoji_that_is_only_a_colour_picture_has_no_outline_and_says_so() {
+    let registry = registry_of(&[TINY_EMOJI_ONE]);
+    let error = registry.text_outline(" \u{1F600}", "Tiny Emoji One", 400, 100.0).expect_err("no outline");
+    assert!(error.contains('\u{1F600}') && error.contains("Tiny Emoji One holds colour pictures"), "{error}");
+    assert!(registry.text_outline(" ", "Tiny Emoji One", 400, 100.0).is_ok(), "a space needs no outline");
 }

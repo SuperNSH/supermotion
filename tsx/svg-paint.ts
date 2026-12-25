@@ -9,6 +9,7 @@ type Gradient = ReturnType<CanvasRenderingContext2D["createLinearGradient"]>;
 
 const FILL_FROM = 0.75;
 const MAX_REPEATS = 64;
+const REACHED = 1e-9;
 
 export function fadeIn(progress: number, from: number): number {
   return Math.min(1, Math.max(0, (progress - from) / (1 - from)));
@@ -37,6 +38,9 @@ export function mapShape(shape: SvgShape, matrix: AffineMatrix, scale: number): 
     dash: shape.dash.map((length) => length * scale),
     dashOffset: shape.dashOffset * scale,
     clips: shape.clips.map((clip) => ({ data: transformPath(clip.data, matrix), rule: clip.rule })),
+    ...(shape.markers === undefined
+      ? {}
+      : { markers: shape.markers.map(({ at, shapes }) => ({ at, shapes: shapes.map((own) => mapShape(own, matrix, scale)) })) }),
   };
 }
 
@@ -80,6 +84,9 @@ export function paintShape(cx: CanvasRenderingContext2D, shape: SvgShape, progre
     cx.stroke();
   }
   cx.restore();
+  for (const marker of shape.markers ?? []) {
+    if (progress >= marker.at - REACHED) for (const own of marker.shapes) paintShape(cx, own, 1);
+  }
 }
 
 function inkOf(cx: CanvasRenderingContext2D, gradient: SvgGradient, data: PathData): Gradient {

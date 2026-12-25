@@ -2,6 +2,95 @@
 
 ## [Unreleased]
 
+- `supermotion`: `physics()` and `gridSim()` take `frames`, how long to simulate; the bake holds its last state after that.
+- `supermotion`: a bake that takes over 2 seconds prints its progress on stderr, unless `--quiet` is given.
+- `supermotion`: `<Spectrum>` and `useAudioData` read the whole sound file, so a `trimBefore` past the composition's length no longer draws flat bars.
+- `supermotion`: a type and a component of the same name in one file fail with a message that says so, not only that the tag names nothing.
+- `supermotion`: the unknown transition direction error lists the directions.
+- `supermotion`: `check` no longer reports text as overlapping when a `<Reveal>` or another mask covers the lower text together with the upper one's background.
+- `supermotion`: a render removes the partial files that a killed render of the same output left, once they are a minute old.
+- `supermotion`: `<Video toneMapping="aces">` and `"neutral"` map HDR clips with the `Scene3D` curves. `"auto"` draws as before.
+- `supermotion`: `Fx.lut` uses every point of a 3D `.cube` up to 65 a side where the layer and frame have room for the table (see `media-fx.md`), instead of always shrinking it to 15, so **pixels change** for cubes above 15.
+- `supermotion`: `supermotion find` searches every component, setting, effect, command and recipe in your own words, and `supermotion show` prints what one name takes. The MCP server has both.
+- `supermotion`: `supermotion add` copies one of 66 ready-made items (captions, lower thirds, titles, text looks, app and social scenes, ads, backgrounds, 3D scenes) or an item of your own into the project, with `--diff` and `--dry-run`. The MCP server has `add` for official names and folders.
+- `supermotion`: Templates `promo`, `listing` and `slideshow`.
+- `supermotion`: `TabletFrame`, camera cutouts on `PhoneFrame`, `TextBox`, `useUnit`, `SeamlessLoop` and `cursorZoom`.
+- `supermotion`: `physics()` simulates rigid bodies with joints, kinematic bodies and flat scenes, cloth that can tear, soft ropes, jellies, balloons and wind, once, and saves the result: `<Composition bakes>`, `useBake`, `<Mesh baked>`, a sound on each impact. The preview window bakes too. `catenary` hangs a rope without a simulation. Physics was run on macOS (Apple silicon) only.
+- `supermotion`: `shatter` cuts a card or a pane into pieces that `physics()` can throw. Joints take `multibody` and a moving `goal` for ragdolls and arms, `vehicle` puts wheels on a body, and a model's own shape can be a collider.
+- `supermotion`: `<Mesh subdivide>` smooths a blocky shape or model, `chain` on a `reach` entry bends tails and spines, and `<Mesh fur>` and `subsurface` materials draw fur and skin.
+- `supermotion`: `proceduralTexture` draws wood, marble, brick or concrete without a picture file; `Scene3D lens` bends the frame like a real lens, `<LensFlare3D>` adds a flare drawn over the scene, `<Volume3D>` draws a cloud, smoke or fire, and `camera={{ projection: "equirect" }}` renders a 360 panorama.
+- `supermotion`: `<WordCloud>`, `<BubbleChart>`, `<AreaBetween>`, `<ImplicitPlot>`, `<AngleMarker>` and `<PlaneTransform>`.
+- `supermotion`: `<LayeredText>` stacks outlines and shadows on text, `oklabStops` keeps gradient middles bright, `<Beam>` is a glowing line, `breakLines` hyphenates American English, and markers show on an SVG that draws on.
+- `supermotion`: `gridSim({ rule: "smoke" })` bakes rising smoke with emitting discs and solid discs that deflect it.
+- `supermotion`: `gridSim({ rule: "reaction-diffusion" })` bakes Gray-Scott patterns, with `feed` and `kill`.
+- `supermotion`: `gridSim({ rule: "life" })` bakes the game of life, with `birth`, `survive`, `wrap`, a seeded `start.density` and discs that add live cells.
+- `supermotion`: `gridSim({ rule: "ripple" })` bakes water ripples with drops and moving discs that leave a wake; `useBake(name).image(track, at)` shows a grid track in `<Img>` or as a 3D `map`.
+- `supermotion`: `Scene3D quality={{ mode: "path" }}` path traces a scene on the CPU.
+- `supermotion`: path mode takes `denoise` and `caustics`, and draws `clearcoat`, `sheen` and frosted glass.
+- `supermotion`: 3D surfaces and light: `Water3D`, bump maps (MTL `map_Bump` included), `<Mesh decals>`, `godRays`, shaped bokeh, a physical sky and light panels as environments, soft shadows from `rectArea` lights (`shadowSamples`), triplanar mapping and spot light maps with caustics.
+- `supermotion`: `Scene3D output` draws depth, normals, object ids or a matte; `surfaceMaterial` changes a lit surface with WGSL; `material={{ matcap }}`; `toneMapping="agx"`; `focalLength` and `fStop` cameras, `dollyZoom` and `stereoCameras`.
+- `supermotion`: `useScatter` spreads copies over a surface; `Text3D path` and `pathInstances` place along a path; `geoContours` extrudes GeoJSON; `useImageGrid` turns a picture into terrain or blocks; `<Mesh reach lookAt floor>` poses a model's limbs; `<Limb>` and `twoBone` draw two-part limbs.
+- `supermotion`: Your own WGSL: `Fx.custom` (with a second picture as a map) and a shader as a transition `type`. A missing, misspelled or wrongly typed uniform fails the render.
+- `supermotion`: Transitions `whip`, `light-leak` and `matte`. Effects `Fx.directionalBlur`, `Fx.displace`, `Fx.turbulentDisplace`, `Fx.roughenEdges`, `Fx.grow`, `Fx.shrink`, `Fx.outline`, `Fx.edgeGlow`, `Fx.lens`, `Fx.pinch`, `Fx.shockwave` and `Fx.meshWarp`. `<Fire>`, `<Smoke>` and `<Clouds>`.
+- `supermotion`: `Fx.gradientMap` recolours a layer by brightness, `Fx.colorReplace` swaps one colour for another, `Fx.crosshatch` draws it as a pencil sketch, `Fx.kuwahara` as flat paint and `Fx.ascii` as characters.
+- `supermotion`: Lottie files with the Gradient Overlay, Satin or Bevel and Emboss layer styles are drawn instead of refused.
+- `supermotion`: `<EchoTunnel>` nests earlier frames of its content inside each other, each smaller and turned.
+- `supermotion`: `<Effects linear>` makes blur, bloom, directional and zoom blur average real light. Off by default.
+- `supermotion`: Motion: curl and cell noise, force fields, grid, ring, path, spiral and scatter layouts, stagger and falloff, `<Emitter>`, contour, blob, cell, curve and attractor generators, growth (L-systems, lightning, veins, coral), formation pairing, and custom, bounce and inertia easing.
+- `supermotion`: Text: `TextAnimator`, `useTextOutline`, `TextPath` on any path, more `Scramble` orders, variable font axes, `balance` in `breakLines` and `FitText`, and `backgroundClip: "text"`. Text outlines and 3D text are now kerned and shaped, so **pixels change** there.
+- `supermotion`: Paths and strokes: `usePathOffset`, `useRoundedPath` and `usePathBoolean`; taper, width profiles, gradients and arrowheads on strokes; `hatchPath`, `stampsAlong` and `roughenPath`.
+- `supermotion`: `useCsv`, `useTextFile` and `useKitLive`; `TerminalReplay` replays asciicast recordings.
+- `supermotion`: Sound: `eq`, `compress` and `reverb` on `<Audio>` and `<Video>`, and `visemes` and `mouthWeights` for mouth shapes from word times.
+- `supermotion`: `supermotion lipsync` writes mouth cues heard in a voice file, using a Rhubarb Lip Sync you install.
+- `supermotion`: `supermotion voice --align` takes word times from a transcriber, `maxSeconds` fits a long scene, and `render --subtitles LANG=FILE` adds switchable subtitle tracks.
+- `supermotion`: `capture --full-page` saves a whole web page, and `MapRoute points` with `parseGpx` draws a GPX route.
+- `supermotion`: `supermotion handout` saves chosen moments as a PDF, one still per page.
+- `supermotion`: One call into a composition's script may take 20 s instead of 2 s, so heavy frames also render on slow computers.
+- `nsh-render`: A render on an NVIDIA card under Windows no longer loses the graphics device when one worker finishes while others still draw.
+- `supermotion-3d`: A 3D frame on a graphics card that drops out fails with an error instead of a crash.
+- `nsh-media`: An HDR clip drawn at half its size or smaller has the same colours as at full size, so **pixels change** there.
+- `nsh-media`: `--encoder native` on Windows writes BT.709 colour tags into the H.264 and HEVC stream itself. NVIDIA's encoder wrote invalid ones and Microsoft's none, so some players showed slightly wrong colours.
+- `nsh-media`: An ffmpeg built without the encoder a video needs, such as VP9 for `.webm`, fails with the encoder's name instead of "Unrecognized option".
+- `nsh-render`: A colour emoji font that the system cannot draw is left out with a warning, and other fonts draw the emoji. macOS 26 drew nothing for Noto Color Emoji.
+- `supermotion`: `init` writes editor types, so a wrong prop is flagged; `init --types` writes them again.
+- `supermotion`: `check` reports unknown props and misspelled keys (`MOTION_E008`), harmful flashing (`MOTION_W018`) and captions too fast to read (`MOTION_W019`). A mistyped command, flag or export gets the nearest name.
+- `supermotion`: `Fx.key` removes a green or blue screen and the glow it leaves on the subject, `Fx.lumaKey` removes dark pixels, and `Fx.matteChoke` shrinks, grows or feathers a cut-out edge.
+- `supermotion`: `Fx.cdl`, `Fx.curves` and `Fx.hsl` grade colour: slope, offset, power and saturation; tone curves; and a change to one range of hues only.
+- `supermotion`: `sfx("whoosh")` as a sound's `src` makes a sound effect on the spot (whoosh, impact, tick, click, pop, ding, riser, braam), and `supermotion audio sfx` writes one to a WAV file.
+- `supermotion`: `useBeats` also gives `onsets`, `onsetAt` and `onsetPulse` for every hit in a file.
+- `supermotion`: `spriteFrame` shows one cell of a sprite sheet as a 3D texture or sprite.
+- `supermotion`: `<Mesh morphWeights={...}>` sets a model's morph targets (smile, blink) by name or index, and `useModelInfo` lists them in `morphs`.
+- `supermotion`: `<Tube3D>` takes `draw`, a list of radii and `caps`, and `<Line3D>` takes `draw`, so tubes and lines can draw themselves and taper.
+- `supermotion`: `<Text3D letter={...}>` moves, turns and scales each letter of a 3D text on its own.
+- `supermotion`: `prep slowmo|stabilize|denoise|deflicker|scenes` runs a slow ffmpeg filter over a clip once and saves a new clip, or the times of its cuts as JSON. `doctor` lists the filters it needs.
+- `supermotion`: `prep track` follows points through a clip and `useTrackedPoint` places a label or a blur patch on them.
+- `supermotion`: `still --scope waveform|parade|vectorscope|histogram` writes a graph of a frame's brightness or colour.
+- `supermotion`: a `<Sequence>`, `<Tex>` or `<If>` that is the only child of a `<Sequence>` is drawn when its time comes and goes when it ends; before, it was missing or stayed. A function child without a parameter is followed on every frame.
+- `supermotion`: compositions made by a `map` or a condition that is the only child of a fragment are registered once instead of failing as duplicates.
+- `supermotion`: a sound that would start before the `<Sequence>` around it shows, because of a negative `from` or an enclosing `trimBefore`, fails the render instead of being heard too early.
+- `supermotion`: shader transitions and shaders that read the backdrop are drawn in place inside a scaled or turned parent, and keep the outgoing scene inside a parent with opacity, a filter, a blend mode or a mask, so **pixels change** there. `dissolve`, `ripple`, `swirl` and `light-leak` no longer darken the page where the incoming scene is transparent.
+- `supermotion-3d`: skies and environment maps on the GPU have no coloured dots, point light shadows have no lit seams, and `dof` blurs see-through and glass surfaces by their own distance, so **pixels change** there. Sprites and points with `sizeAttenuation={false}` keep their share of the picture at any `--scale`.
+- `supermotion`: motion blur stays inside the clip: `Scene3D motionBlur` shortens its trail on the first and last frame, and `--motion-blur` draws the last frame sharp. Whole-number props that follow the frame, such as `grainSeed`, no longer fail under it.
+- `nsh-media`: a GIF in `<AnimatedImage>` shows each frame when it is due; at 30 fps every third one was a repeat.
+- `supermotion`: a `.wav`, `.mp3` or `.m4a` render is as long as the composition or the `--frames` range. `audio.loudness` measures the whole video with every encoder, and a range gets the gain of the full video.
+- `nsh-render`: `--encoder native` gets the same GPU frames as ffmpeg when a view blurs its backdrop; they could differ by one level.
+- `supermotion`: `check` no longer reports the letters of one text or the two scenes of a transition as overlapping.
+- `supermotion`: `init` names the entry in `nsh.json`, so `render <folder>` works on a new project. A folder without an entry gets an error that says how to add one.
+- `supermotion`: when `calculateMetadata` fails because of a prop the schema refuses, the error names the prop. A `<Layer matte>` object without `element`, `src` or `gradient` fails instead of drawing nothing.
+- `supermotion`: `<Icon name="rocket">` draws one of 2,207 Lucide icons built into the program; 325 older Lucide names work too, and an unknown name fails with the nearest ones. `drawFrames` on an `Icon` with a `path` now traces the stroke over all its frames.
+- `supermotion`: `glTransition(name, params?)` gives `transitionSeries` 41 ready-made shader transitions from the gl-transitions collection, such as `InvertedPageCurl`, `BookFlip` and `Shatter`. `supermotion show gl:<Name>` prints the author, the licence and the params.
+- `supermotion`: a registered colour emoji font, such as Noto Color Emoji, draws every emoji whatever `fontFamily` says. The warning about characters drawn with the machine's fonts names the command that adds one, and `fonts add` prints the size of what it downloaded. `Text3D` and `useTextOutline` refuse an emoji that is only a colour picture.
+- `supermotion`: `dof` on `Scene3D` without `aperture` uses 1 instead of 0.05, so `dof={{ focusDistance }}` visibly blurs and **pixels change** there. Scenes that set `aperture` or `fStop` keep their pixels.
+- `supermotion`: 3D materials and lights, `interpolateColors`, keyframes and `Schema.color` take the same colours: names, hex, `rgb()`, `hsl()`, `oklab()`, `oklch()` and `color-mix()`. Channels out of range are clamped.
+- `supermotion`: a sub-frame of motion blur that cannot be drawn, such as one where a fade over a `<Sequence>` leaves 0 to 1, shows the whole frame instead of failing the render.
+- `supermotion`: a sound in a `<Loop>` inside a `<Sequence trimBefore>` starts with the loop's own passes.
+- `supermotion`: `<Trail>`, `<EchoTunnel>` and `<MotionBlurTrail>` take an element between the tags as well as a function. One element kept in a variable fails by name.
+- `supermotion`: `calculateMetadata` gets props with the schema's defaults filled in, and a `--props` key or batch column that looks like a misspelled schema field gives a warning with the nearest name.
+- `supermotion`: a `<Mesh>` with a `geometry` fails when it is given a prop that needs a model file, such as `reach`, `lookAt`, `morphWeights` or `materialOverrides`, and `<Layer matte>` refuses an unknown key. Both were ignored before.
+- `supermotion`: `still --crop` on a path traced scene traces only the crop, with the same pixels.
+- `supermotion`: `check` sees the text of `OutlineText` and `GradientText`, does not report a text that an opaque box covers, and measures text clipped during the video by its ink. A `GradientText` with `shift` and four or more colours loops without a hard edge.
+- `supermotion`: `timeline` shows the lowest and highest gain of a sound with a fade or a volume curve; its JSON has them as `envelope`.
+- `supermotion`: readable colours in the `event`, `listicle`, `quiz` and `social` templates, and no flash in the square `stats`.
 - `nsh-render`: the GPU renderer draws text in perspective as the CPU renderer does, so **pixels change** in tilted text on the GPU. On Linux it could differ from one render to the next.
 - `supermotion`: every push to `master` publishes its builds for the six desktop targets as the `latest` prerelease. `install.sh` and `install.ps1` take it with `SUPERMOTION_VERSION=latest`, and on their own while no versioned release exists. These builds skip LTO, so a versioned release can render a little faster.
 - `supermotion`: moved to NSH 0.11.0. `preview` needs `nsh` 0.11.0 or newer, and says so when it finds an older one.

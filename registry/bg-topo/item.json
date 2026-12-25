@@ -1,0 +1,33 @@
+{
+  "$schema": "https://ui.shadcn.com/schema/registry-item.json",
+  "name": "bg-topo",
+  "type": "registry:component",
+  "title": "Contour line background",
+  "description": "Drifting contour lines like a map, looping with no jump.",
+  "files": [
+    {
+      "path": "bg-topo.tsx",
+      "type": "registry:component"
+    }
+  ],
+  "registryDependencies": [],
+  "meta": {
+    "version": "1.0.0",
+    "license": "MIT",
+    "maintainer": "supermotion",
+    "released": "2026-12-25",
+    "engine": "0.1.0",
+    "plain": [
+      "lines like a map",
+      "mountain map background",
+      "wavy contour lines",
+      "terrain lines moving"
+    ],
+    "technical": [
+      "topographic contours",
+      "isolines",
+      "seamless loop"
+    ],
+    "example": "<BgTopo />"
+  }
+}

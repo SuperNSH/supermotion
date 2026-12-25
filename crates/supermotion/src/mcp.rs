@@ -3,7 +3,7 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-use nsh_media::DecoderKill;
+use nsh_media::{DecoderKill, SubtitleTrack};
 use nsh_render::{Gpu, ImageStore};
 use nsh_scene::display::{DisplayItem, DisplayList, LayerBlend, LayerFilter, Paint, Rect, Rgba, ShaderItem, TextItem};
 use serde_json::{Map, Value, json};
@@ -11,15 +11,20 @@ use serde_json::{Map, Value, json};
 use crate::{
     Cancel, Crop, Error, Extensions, ImageFormat, RenderJob, StillJob, audio_qa,
     bundle::{CompileOptions, compile_with},
-    cli::{check_json, check_options, default_codec, still_format, studio_document, timeline_json},
-    compositions_with, doctor, render,
+    catalogue,
+    cli::{
+        add_json, add_list_json, check_json, check_options, default_codec, still_format, studio_document, timeline_json,
+    },
+    compositions_with, doctor,
+    find::{self, Finder},
+    registry, remote, render,
     render::{StepSetup, Stepper},
     render_still, report,
     review::{
         self, DiffJob, Edges, Every, Sampling, Source as ReviewSource, StripJob, StripOptions, Xf, element_boxes,
         is_png, split_text, text_color, text_font_size,
     },
-    skill,
+    show, skill,
     studio_edits::{self, ChosenDocument, Stage, StageSetup, props_over_studio, studio_tracks},
     timespec::{self, Loader, TimeList, TimePoint, TimeRange, Timeline},
 };
@@ -88,7 +93,7 @@ fn initialize() -> Value {
         "protocolVersion": PROTOCOL_VERSION,
         "capabilities": { "tools": {} },
         "serverInfo": { "name": "supermotion", "version": env!("CARGO_PKG_VERSION") },
-        "instructions": "Paths are relative to the working directory and must stay inside it.",
+        "instructions": "Paths are relative to the working directory and must stay inside it. Call find with what you want in plain words before writing a component or setting by hand, and show for a name's props; if find says something is not supported, say so instead of faking it.",
     })
 }
 
@@ -140,6 +145,11 @@ fn tools() -> Value {
                     "studio": { "type": "string", "description": "A Studio sidecar (<entry>.studio.json) whose layers for the composition paint over it and join its sound." },
                     "props": { "type": "object" },
                     "scale": { "type": "number", "exclusiveMinimum": 0 },
+                    "subtitles": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Subtitle tracks viewers can switch on, such as eng=en.srt (SRT or VTT). Not with frames.",
+                    },
                 },
                 "required": ["entry", "output"],
                 "additionalProperties": false,
@@ -333,6 +343,52 @@ fn tools() -> Value {
                 "additionalProperties": false,
             },
         },
+        {
+            "name": "find",
+            "description": "Search every component, setting, effect, command and recipe in plain words. Each need gets its matches with a paste-ready example, or says it is not supported and names the nearest thing.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "needs": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "minItems": 1,
+                        "description": "What is wanted, one need each, such as shiny metal or HDRI.",
+                    },
+                    "kind": { "type": "string", "enum": catalogue::KINDS, "description": "Answer with this kind only." },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 255, "description": "Matches for each need, 3 by default." },
+                },
+                "required": ["needs"],
+                "additionalProperties": false,
+            },
+        },
+        {
+            "name": "show",
+            "description": "Describe names as find prints them: import, props or keys with their types, an example and the guide page.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "names": { "type": "array", "items": { "type": "string" }, "minItems": 1 } },
+                "required": ["names"],
+                "additionalProperties": false,
+            },
+        },
+        {
+            "name": "add",
+            "description": "Copy the source of a ready-made item (a divider, caption look, lower third and so on) into the project, or list the official ones. Nothing is downloaded.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "names": { "type": "array", "items": { "type": "string" }, "description": "Official item names, or an item's folder or item.json." },
+                    "list": { "type": "boolean", "description": "List the official items and write nothing. Do not pass names with it." },
+                    "dir": { "type": "string", "description": "The folder to write to (default components)." },
+                    "dryRun": { "type": "boolean", "description": "Report what would be written, and write nothing." },
+                    "force": { "type": "boolean", "description": "Replace files that have the user's changes." },
+                    "diff": { "type": "boolean", "description": "Report how the files differ from the incoming ones, and write nothing." },
+                    "allowLicense": { "type": "array", "items": { "type": "string" }, "description": "Also accept items under these licences (SPDX ids)." },
+                },
+                "additionalProperties": false,
+            },
+        },
     ])
 }
 
@@ -359,11 +415,14 @@ fn call(params: &Value, cwd: &Path, extensions: &Extensions) -> Result<Value, (i
         "skill" => skill_tool(&arguments),
         "audio_analyze" => audio_analyze_tool(&arguments, cwd, extensions),
         "audio_at" => audio_at_tool(&arguments, cwd, extensions),
+        "find" => find_tool(&arguments),
+        "show" => show_tool(&arguments),
+        "add" => add_tool(&arguments, cwd),
         other => {
             return Err((
                 INVALID_PARAMS,
                 format!(
-                    "no tool named {other}; the tools are compositions, still, render, strip, check, timeline, diff, inspect, doctor, skill, audio_analyze, audio_at"
+                    "no tool named {other}; the tools are compositions, still, render, strip, check, timeline, diff, inspect, doctor, skill, audio_analyze, audio_at, find, show, add"
                 ),
             ));
         }
@@ -390,6 +449,62 @@ fn check_arguments(name: &str, arguments: &Value) -> Result<(), String> {
         Some(key) if allowed.is_empty() => Err(format!("{name} takes no arguments, got {key:?}")),
         Some(key) => Err(format!("{name} takes no argument named {key:?}; its arguments are {}", allowed.join(", "))),
         None => Ok(()),
+    }
+}
+
+fn add_tool(arguments: &Value, cwd: &Path) -> Result<String, String> {
+    let names = optional_texts(arguments, "names")?;
+    let dry_run = optional_bool(arguments, "dryRun")?.unwrap_or(false);
+    let force = optional_bool(arguments, "force")?.unwrap_or(false);
+    let diff = optional_bool(arguments, "diff")?.unwrap_or(false);
+    if optional_bool(arguments, "list")?.unwrap_or(false) {
+        if !names.is_empty() || diff {
+            return Err("pass list without names and diff".to_owned());
+        }
+        let items = registry::official().map_err(|error| error.to_string())?;
+        return Ok(add_list_json(&items).to_string());
+    }
+    if names.is_empty() {
+        return Err("pass names, or list".to_owned());
+    }
+    if diff && force {
+        return Err("pass diff or force, not both".to_owned());
+    }
+    for name in &names {
+        if remote::is_remote(name) {
+            return Err(format!("add: {name}: run `supermotion add` on the command line to download an item"));
+        }
+        if registry::is_path(name) {
+            item_inside(cwd, name)?;
+        }
+    }
+    let request = registry::Request {
+        names: &names,
+        dir: optional_text(arguments, "dir")?.unwrap_or("components"),
+        allowed_licenses: &optional_texts(arguments, "allowLicense")?,
+        force,
+        dry_run,
+        diff,
+    };
+    let added = registry::add(cwd, &request).map_err(|error| error.to_string())?;
+    let mut report = add_json(&added, dry_run || diff);
+    if !added.unofficial.is_empty() {
+        report["unofficial"] = json!(added.unofficial);
+        report["warning"] = "not official: this code runs when you render, with the project's permissions".into();
+    }
+    Ok(report.to_string())
+}
+
+fn item_inside(cwd: &Path, name: &str) -> Result<(), String> {
+    confined(cwd, name, false)?;
+    let root = cwd.canonicalize().map_err(|error| format!("the working directory: {error}"))?;
+    let given = cwd.join(name);
+    let manifest = if given.is_dir() { given.join("item.json") } else { given };
+    match manifest.canonicalize() {
+        Ok(real) if !real.starts_with(&root) => {
+            Err(format!("{name} is outside the working directory {}", root.display()))
+        }
+        _ => Ok(()),
     }
 }
 
@@ -521,9 +636,26 @@ fn render_tool(arguments: &Value, cwd: &Path, extensions: &Extensions) -> Result
         let range: TimeRange = text.parse()?;
         job.frames = Some(timespec::resolve_range(&source, None, &range).map_err(|error| error.to_string())?);
     }
+    job.subtitles = subtitles_argument(arguments, cwd)?;
     create_parent(&output)?;
     let summary = render(&job, |_| {}).map_err(|error| error.to_string())?;
     Ok(report::render(&summary).to_string())
+}
+
+fn subtitles_argument(arguments: &Value, cwd: &Path) -> Result<Vec<SubtitleTrack>, String> {
+    let listed = match arguments.get("subtitles") {
+        None | Some(Value::Null) => return Ok(Vec::new()),
+        Some(value) => value.as_array().ok_or("`subtitles` must be a list such as [\"eng=en.srt\"]")?,
+    };
+    listed
+        .iter()
+        .map(|item| {
+            let text = item.as_str().ok_or("`subtitles` holds strings such as \"eng=en.srt\"")?;
+            let mut track: SubtitleTrack = text.parse().map_err(|error: nsh_media::MediaError| error.to_string())?;
+            track.path = confined(cwd, &track.path.to_string_lossy(), true)?;
+            Ok(track)
+        })
+        .collect()
 }
 
 fn audio_analyze_tool(arguments: &Value, cwd: &Path, extensions: &Extensions) -> Result<String, String> {
@@ -566,6 +698,31 @@ fn audio_at_tool(arguments: &Value, cwd: &Path, extensions: &Extensions) -> Resu
         cancel: Cancel::new(),
     };
     audio_qa::at_job(&job).map(|report| report.to_string()).map_err(|error| error.to_string())
+}
+
+fn find_tool(arguments: &Value) -> Result<String, String> {
+    let needs = required_texts(arguments, "needs")?;
+    let kind = optional_text(arguments, "kind")?;
+    if let Some(kind) = kind
+        && !catalogue::KINDS.contains(&kind)
+    {
+        return Err(format!("kind must be one of {}, got {kind:?}", catalogue::KINDS.join(", ")));
+    }
+    let limit = optional_u32(arguments, "limit")?.unwrap_or(3);
+    if !(1..=255).contains(&limit) {
+        return Err(format!("limit must be from 1 to 255, got {limit}"));
+    }
+    let finder = Finder::load()?;
+    let answers: Vec<_> = needs.iter().map(|need| (need, finder.find(need, kind, limit as usize))).collect();
+    Ok(find::report(&answers).to_string())
+}
+
+fn show_tool(arguments: &Value) -> Result<String, String> {
+    let names = required_texts(arguments, "names")?;
+    let finder = Finder::load()?;
+    let items = show::items().map_err(|error| error.to_string())?;
+    let results = names.iter().map(|name| show::result(name, &show::look_up(&finder, &items, name))).collect();
+    Ok(show::report(results).to_string())
 }
 
 fn skill_tool(arguments: &Value) -> Result<String, String> {
@@ -1139,11 +1296,30 @@ fn required_text<'a>(arguments: &'a Value, key: &str) -> Result<&'a str, String>
     optional_text(arguments, key)?.ok_or_else(|| format!("the tool needs `{key}`"))
 }
 
+fn required_texts(arguments: &Value, key: &str) -> Result<Vec<String>, String> {
+    arguments
+        .get(key)
+        .and_then(Value::as_array)
+        .filter(|list| !list.is_empty())
+        .and_then(|list| list.iter().map(|item| item.as_str().map(str::to_owned)).collect())
+        .ok_or_else(|| format!("{key} must be a list of at least one string"))
+}
+
 fn optional_text<'a>(arguments: &'a Value, key: &str) -> Result<Option<&'a str>, String> {
     match arguments.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(text)) => Ok(Some(text.as_str())),
         Some(other) => Err(format!("`{key}` must be a string, got {other}")),
+    }
+}
+
+fn optional_texts(arguments: &Value, key: &str) -> Result<Vec<String>, String> {
+    match arguments.get(key) {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(value) => value
+            .as_array()
+            .and_then(|list| list.iter().map(|item| item.as_str().map(str::to_owned)).collect())
+            .ok_or_else(|| format!("`{key}` must be a list of strings, got {value}")),
     }
 }
 
@@ -1287,7 +1463,7 @@ mod tests {
     }
 
     #[test]
-    fn tools_list_offers_all_twelve_tools() {
+    fn tools_list_offers_all_fifteen_tools() {
         let response = reply(&request("tools/list", json!({})));
         let names: Vec<&str> = response["result"]["tools"]
             .as_array()
@@ -1310,8 +1486,165 @@ mod tests {
                 "skill",
                 "audio_analyze",
                 "audio_at",
+                "find",
+                "show",
+                "add",
             ]
         );
+    }
+
+    fn answer(name: &str, arguments: Value) -> Value {
+        let response = reply(&request("tools/call", json!({ "name": name, "arguments": arguments })));
+        assert_eq!(response["result"]["isError"], false, "{response}");
+        let text = response["result"]["content"][0]["text"].as_str().expect("a text answer");
+        serde_json::from_str(text).expect("JSON")
+    }
+
+    fn refusal(name: &str, arguments: Value) -> String {
+        let response = reply(&request("tools/call", json!({ "name": name, "arguments": arguments })));
+        assert_eq!(response["result"]["isError"], true, "{response}");
+        response["result"]["content"][0]["text"].as_str().expect("a message").to_owned()
+    }
+
+    #[test]
+    fn initialize_tells_an_agent_to_search_first() {
+        let response = reply(&request("initialize", json!({})));
+        let instructions = response["result"]["instructions"].as_str().expect("instructions");
+        assert!(instructions.contains("Call find"), "{instructions}");
+        assert!(instructions.contains("not supported"), "{instructions}");
+    }
+
+    #[test]
+    fn find_answers_each_need_in_order() {
+        let found = answer("find", json!({ "needs": ["HDRI", "candlestick chart"], "limit": 2 }));
+        assert_eq!(found["type"], "find");
+        assert_eq!(found["results"][0]["need"], "HDRI");
+        assert_eq!(found["results"][0]["terms"][0]["term"], "HDRI");
+        assert_eq!(found["results"][0]["matches"].as_array().map(Vec::len), Some(2));
+        assert_eq!(found["results"][1]["unsupported"][0]["absent"], "candlestick chart");
+        assert_eq!(found["results"][1]["matches"], json!([]));
+    }
+
+    #[test]
+    fn find_keeps_to_the_kind_asked_for() {
+        let found = answer("find", json!({ "needs": ["shiny metal"], "kind": "recipe" }));
+        let matches = found["results"][0]["matches"].as_array().expect("matches");
+        assert!(!matches.is_empty());
+        assert!(matches.iter().all(|entry| entry["kind"] == "recipe"), "{found}");
+    }
+
+    #[test]
+    fn show_describes_known_names_and_hints_at_unknown_ones() {
+        let shown = answer("show", json!({ "names": ["Loupe", "Loupee"] }));
+        assert_eq!(shown["type"], "show");
+        assert_eq!(shown["results"][0]["found"], true);
+        assert!(shown["results"][0]["props"].as_array().is_some_and(|props| !props.is_empty()));
+        assert_eq!(shown["results"][1]["found"], false);
+        assert!(shown["results"][1]["hint"].as_str().is_some_and(|hint| hint.contains("Loupe")), "{shown}");
+    }
+
+    #[test]
+    fn find_and_show_refuse_arguments_they_cannot_answer() {
+        assert!(refusal("find", json!({})).contains("needs"));
+        assert!(refusal("find", json!({ "needs": [] })).contains("needs"));
+        assert!(refusal("find", json!({ "needs": "shiny" })).contains("needs"));
+        assert!(refusal("find", json!({ "needs": ["shiny"], "kind": "nope" })).contains("kind"));
+        assert!(refusal("find", json!({ "needs": ["shiny"], "limit": 0 })).contains("limit"));
+        assert!(refusal("show", json!({ "names": [1] })).contains("names"));
+    }
+
+    #[test]
+    fn render_puts_the_listed_subtitle_tracks_into_the_video() {
+        if !nsh_media::ffmpeg_installed() {
+            return;
+        }
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let scene = include_str!("../tests/fixtures/output/sound.tsx").replace("<Audio src=\"tone.wav\" />", "");
+        std::fs::write(dir.path().join("silent.tsx"), scene).expect("the composition");
+        std::fs::write(dir.path().join("en.srt"), "1\n00:00:00,000 --> 00:00:00,500\nHello\n").expect("the SRT");
+        let arguments = json!({ "entry": "silent.tsx", "output": "a.mp4", "subtitles": ["eng=en.srt"] });
+        render_tool(&arguments, dir.path(), &Extensions::default()).expect("renders");
+        let listed = std::process::Command::new(nsh_media::ffprobe_binary())
+            .args(["-v", "error", "-select_streams", "s", "-show_entries", "stream=codec_name:stream_tags=language"])
+            .args(["-of", "csv=p=0"])
+            .arg(dir.path().join("a.mp4"))
+            .output()
+            .expect("ffprobe runs");
+        assert_eq!(String::from_utf8_lossy(&listed.stdout).trim(), "mov_text,eng");
+        let outside = json!({ "entry": "silent.tsx", "output": "b.mp4", "subtitles": ["eng=/etc/en.srt"] });
+        assert!(render_tool(&outside, dir.path(), &Extensions::default()).is_err());
+    }
+
+    #[test]
+    fn add_tool_copies_items_and_keeps_to_the_working_directory() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let root = dir.path().canonicalize().expect("canonical");
+        let (err, listed) = call_in(&root, "add", json!({ "list": true }));
+        assert!(!err, "{listed}");
+        assert!(listed["items"].as_array().is_some_and(|items| items.iter().any(|item| item["name"] == "divider")));
+
+        let (err, report) = call_in(&root, "add", json!({ "names": ["divider"], "dryRun": true }));
+        assert!(!err, "{report}");
+        assert!(!root.join("components").exists());
+
+        let (err, report) = call_in(&root, "add", json!({ "names": ["divider"] }));
+        assert!(!err, "{report}");
+        assert_eq!(report["files"][0]["path"], "components/divider.tsx");
+        assert!(root.join("supermotion.lock.json").is_file());
+        assert!(report.get("warning").is_none(), "{report}");
+
+        std::fs::write(root.join("components/divider.tsx"), "mine\n").expect("edit");
+        let (err, message) = call_in(&root, "add", json!({ "names": ["divider"] }));
+        assert!(err && message.to_string().contains("has your changes"), "{message}");
+        let (err, report) = call_in(&root, "add", json!({ "names": ["divider"], "diff": true }));
+        assert!(!err && report["files"][0]["diff"].as_str().is_some_and(|diff| diff.contains("-mine")), "{report}");
+
+        for (arguments, expected) in [
+            (json!({ "names": ["divider"], "dir": "../out" }), "not inside the project"),
+            (json!({ "names": ["../elsewhere"] }), "outside the working directory"),
+            (json!({ "names": ["https://example.com/a.json"] }), "command line"),
+            (json!({ "names": ["divider"], "diff": true, "force": true }), "not both"),
+            (json!({}), "names"),
+        ] {
+            let (err, message) = call_in(&root, "add", arguments.clone());
+            assert!(err && message.to_string().contains(expected), "{arguments}: {message}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn add_tool_does_not_follow_an_item_file_out_of_the_working_directory() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let outside = tempfile::tempdir().expect("a temp dir");
+        let root = dir.path().canonicalize().expect("canonical");
+        std::fs::create_dir(root.join("item")).expect("item");
+        std::fs::write(outside.path().join("item.json"), "{}").expect("manifest");
+        std::os::unix::fs::symlink(outside.path().join("item.json"), root.join("item/item.json")).expect("link");
+        std::fs::create_dir(outside.path().join("deep")).expect("deep");
+        std::os::unix::fs::symlink(outside.path().join("deep"), root.join("deep")).expect("link");
+        for name in ["./item", "item/item.json", "deep/../item.json"] {
+            let (err, message) = call_in(&root, "add", json!({ "names": [name] }));
+            assert!(err && message.to_string().contains("outside the working directory"), "{name}: {message}");
+        }
+    }
+
+    #[test]
+    fn add_tool_warns_that_an_item_from_a_folder_is_not_official() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let root = dir.path().canonicalize().expect("canonical");
+        std::fs::create_dir(root.join("item")).expect("item");
+        let manifest = json!({
+            "name": "card", "type": "registry:component", "description": "A card.",
+            "files": [{ "path": "card.tsx", "type": "registry:component",
+                "content": "import { View } from \"nsh\";\nexport const Card = () => <View />;\n" }],
+            "meta": { "version": "1.0.0", "license": "MIT", "maintainer": "someone", "released": "2026-12-24",
+                "engine": "0.1.0", "plain": ["a box"], "technical": ["card"] }
+        });
+        std::fs::write(root.join("item/item.json"), manifest.to_string()).expect("manifest");
+        let (err, report) = call_in(&root, "add", json!({ "names": ["./item"] }));
+        assert!(!err, "{report}");
+        assert_eq!(report["unofficial"], json!(["components/card.tsx"]));
+        assert!(report["warning"].as_str().is_some_and(|text| text.contains("runs when you render")), "{report}");
     }
 
     #[test]

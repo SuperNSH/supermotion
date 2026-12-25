@@ -4,18 +4,26 @@ use std::sync::{Arc, OnceLock};
 use glam::{Mat3, Mat4, Vec2, Vec3, Vec4};
 
 use crate::contact::{Contact, ContactMap};
+use crate::data::{self, data_scene};
 use crate::env_map::EnvMap;
+use crate::equirect;
 use crate::error::{Error, Result};
+use crate::lens::Bent;
 use crate::parallel;
-use crate::raster::{self, Drawing, Overlay, Pass, ReflectorTarget, Screen, TILE, Tile, TileSamples, View, WVertex};
+use crate::path::{self, Lens, Tracer};
+use crate::raster::{
+    self, Drawing, FocusLens, Overlay, Pass, ReflectorTarget, Screen, TILE, Tile, TileSamples, View, WVertex,
+};
+use crate::rays::Beam;
 use crate::refraction::{Mip, Refraction};
 use crate::scene::{
-    AlphaMode, Blending, Bloom, Camera, Dof, Fog, Light, Material, Mesh, Object, PostFx, Scene, Ssao, Texture,
-    ToneMapping, check_clip_plane, check_contact_shadows, check_lights, check_points, check_reflector, check_sprite,
-    check_transform, linear_to_srgb,
+    AlphaMode, Blending, Bloom, Camera, Dof, Fog, LensBend, Light, Material, Mesh, Object, Output, PostFx, Scene, Ssao,
+    Texture, ToneMapping, check_clip_plane, check_contact_shadows, check_lights, check_points, check_reflector,
+    check_sprite, check_transform, linear_to_srgb,
 };
 use crate::shade::Lighting;
 use crate::shadow::{self, CasterPart, Casters, LightShadow};
+use crate::volume;
 use crate::world::World;
 
 pub(crate) const MAX_SIDE: u32 = 8192;
@@ -28,6 +36,31 @@ pub struct Image {
     pub rgba: Vec<u8>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Window {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl Window {
+    pub(crate) fn grown(self, by: u32, (width, height): (u32, u32)) -> Self {
+        let (x, y) = (self.x.min(width - 1).saturating_sub(by), self.y.min(height - 1).saturating_sub(by));
+        let end = |at: u32, side: u32, limit: u32| at.saturating_add(side.max(1)).saturating_add(by).min(limit);
+        Self { x, y, width: end(self.x, self.width, width) - x, height: end(self.y, self.height, height) - y }
+    }
+}
+
+fn spread(scene: &Scene, (width, height): (u32, u32)) -> u32 {
+    let bloom = scene.bloom.map_or(0.0, |bloom| bloom.radius * height as f32 + 2.0);
+    let post = scene.post.as_ref().filter(|post| post.is_active()).map_or(0.0, |post| {
+        let halation = if post.halation > 0.0 { halation_steps((width, height)).0 as f32 } else { 0.0 };
+        halation + post.chromatic_aberration * 0.5 * width.max(height) as f32 + 2.0
+    });
+    (bloom + post).ceil() as u32
+}
+
 fn check_image_size(width: u32, height: u32) -> Result<()> {
     if width == 0 || height == 0 || width > MAX_SIDE || height > MAX_SIDE {
         return Err(Error::new(format!(
@@ -37,8 +70,36 @@ fn check_image_size(width: u32, height: u32) -> Result<()> {
     Ok(())
 }
 
+fn render_bent(scenes: &[&Scene], bend: LensBend, (width, height): (u32, u32), threads: usize) -> Result<Image> {
+    let center = scenes[scenes.len() / 2];
+    let bent = Bent::new(center, bend, (width, height))?;
+    let wide: Vec<Scene> = scenes.iter().map(|scene| bent.widen(scene, height)).collect();
+    let wide: Vec<&Scene> = wide.iter().collect();
+    let image = render_scenes(&wide, bent.wide.0, bent.wide.1, threads)?;
+    let image = bent.remap(&image, (width, height), threads);
+    Ok(match center.post.as_ref().filter(|post| post.is_active() && center.output == Output::Color) {
+        Some(post) => apply_post(&image, post, threads),
+        None => image,
+    })
+}
+
 pub fn render(scene: &Scene, width: u32, height: u32, threads: usize) -> Result<Image> {
-    let (radiance, look, active_post) = render_radiance(scene, width, height, threads)?;
+    render_one(scene, (width, height), None, threads)
+}
+
+fn render_one(scene: &Scene, (width, height): (u32, u32), window: Option<Window>, threads: usize) -> Result<Image> {
+    if scene.camera.equirect {
+        return equirect::render(scene, width, height, |face, side| render(face, side, side, threads));
+    }
+    if let Some(bend) = scene.lens {
+        return render_bent(&[scene], bend, (width, height), threads);
+    }
+    let data = data_scene(scene, height, false)?;
+    let scene = data.as_ref().unwrap_or(scene);
+    let (radiance, look, active_post) = render_radiance(scene, (width, height), window, threads)?;
+    if scene.output != Output::Color {
+        return Ok(data::encode(&radiance, (width, height), &scene.output));
+    }
     let image = finish(&radiance, (width, height), look, scene.bloom, threads);
     Ok(match active_post {
         Some(post) => apply_post(&image, &post, threads),
@@ -47,17 +108,37 @@ pub fn render(scene: &Scene, width: u32, height: u32, threads: usize) -> Result<
 }
 
 pub fn render_scenes(scenes: &[&Scene], width: u32, height: u32, threads: usize) -> Result<Image> {
+    render_window(scenes, (width, height), None, threads)
+}
+
+pub fn render_window(
+    scenes: &[&Scene],
+    (width, height): (u32, u32),
+    window: Option<Window>,
+    threads: usize,
+) -> Result<Image> {
     let Some((&first, rest)) = scenes.split_first() else {
         return Err(Error::new("Scene3D: motionBlur needs at least 1 scene"));
     };
     if rest.is_empty() {
-        return render(first, width, height, threads);
+        return render_one(first, (width, height), window, threads);
+    }
+    let center = scenes[scenes.len() / 2];
+    if center.camera.equirect {
+        return Err(equirect::refused("motionBlur"));
+    }
+    if center.output.is_middle_frame_only() {
+        return render_one(center, (width, height), window, threads);
+    }
+    if let Some(bend) = center.lens {
+        return render_bent(scenes, bend, (width, height), threads);
     }
     check_image_size(width, height)?;
     let weight = 1.0 / scenes.len() as f32;
     let mut accum = vec![[0.0f32; 4]; width as usize * height as usize];
     for &scene in scenes {
-        let (radiance, look, _) = render_radiance(scene, width, height, threads)?;
+        let data = data_scene(scene, height, false)?;
+        let (radiance, look, _) = render_radiance(data.as_ref().unwrap_or(scene), (width, height), window, threads)?;
         if look.sky.is_some() {
             let folded = snapshot(&radiance, &look, (width, height));
             for (dst, src) in accum.iter_mut().zip(&folded) {
@@ -75,7 +156,9 @@ pub fn render_scenes(scenes: &[&Scene], width: u32, height: u32, threads: usize)
             }
         }
     }
-    let center = scenes[scenes.len() / 2];
+    if center.output != Output::Color {
+        return Ok(data::encode(&accum, (width, height), &center.output));
+    }
     let final_look =
         Look { tone: center.tone_mapping, exposure: center.exposure, background: center.background, sky: None };
     let active_post = center.post.as_ref().filter(|post| post.is_active());
@@ -88,11 +171,15 @@ pub fn render_scenes(scenes: &[&Scene], width: u32, height: u32, threads: usize)
 
 fn render_radiance(
     scene: &Scene,
-    width: u32,
-    height: u32,
+    (width, height): (u32, u32),
+    window: Option<Window>,
     threads: usize,
 ) -> Result<(Vec<[f32; 4]>, Look, Option<PostFx>)> {
     check_image_size(width, height)?;
+    let traced = scene.traced_path();
+    if let Some(settings) = traced {
+        path::check(scene, settings)?;
+    }
     if !matches!(scene.antialias, 1 | 2 | 4) {
         return Err(Error::new(format!("Scene3D: antialias must be 1, 2 or 4, not {}", scene.antialias)));
     }
@@ -106,14 +193,16 @@ fn render_radiance(
     if !view_projection.is_finite() {
         return Err(Error::new("Scene3D: the camera has a non-finite projection"));
     }
+    let layout_height = scene.layout_height.unwrap_or(height as f32);
     let mut materials = Vec::new();
     let mut world = World::default();
     let mut reflector_specs = Vec::new();
     for object in &scene.objects {
         check_material(object)?;
-        if matches!(object, Object::Mesh { material, .. } | Object::InstancedMesh { material, .. } if material.shader.is_some())
+        if let Object::Mesh { material, .. } | Object::InstancedMesh { material, .. } = object
+            && let Some(shader) = &material.shader
         {
-            return Err(Error::new("Material: custom WGSL shader material requires the GPU renderer (--renderer gpu)"));
+            return Err(shader.cpu_error());
         }
         if let Object::Reflector { width, depth, matrix, color, reflectivity, fresnel, roughness } = *object {
             if reflectivity > 0.0 {
@@ -121,7 +210,7 @@ fn render_radiance(
             }
             continue;
         }
-        ingest(object, &camera, height as f32, &mut materials, &mut world)?;
+        ingest(object, &camera, layout_height, &mut materials, &mut world)?;
     }
     if !(scene.exposure.is_finite() && scene.exposure > 0.0) {
         return Err(Error::new(format!("Scene3D: exposure must be above 0, not {}", scene.exposure)));
@@ -146,16 +235,6 @@ fn render_radiance(
     let active_dof = scene.dof.filter(Dof::is_active);
     let active_post = scene.post.as_ref().filter(|post| post.is_active());
     check_lights(&scene.lights)?;
-    let shadows = if scene.shadows { shadows(&scene.lights, &world, &materials, threads)? } else { Vec::new() };
-    let lighting = Lighting::new(
-        &scene.lights,
-        scene.environment,
-        scene.env_map.clone(),
-        scene.env_intensity,
-        scene.env_rotation,
-        shadows,
-    )?;
-
     let look = Look {
         tone: scene.tone_mapping,
         exposure: scene.exposure,
@@ -176,6 +255,42 @@ fn render_radiance(
             })
             .flatten(),
     };
+    if let Some(settings) = traced {
+        let lighting = Lighting::new(
+            &scene.lights,
+            scene.environment,
+            scene.env_map.clone(),
+            scene.env_intensity,
+            scene.env_rotation,
+            Vec::new(),
+            scene.gobos.clone(),
+        )?;
+        let lens = Lens::new(&camera, (width, height), active_dof);
+        let backdrop = |direction: Vec3| match (&look.sky, look.background) {
+            (Some(sky), _) => Some((sky.toward(direction), 1.0)),
+            (None, Some(color)) => Some((color.truncate() * color.w, color.w)),
+            (None, None) => None,
+        };
+        let radiance = Tracer::new(&world, &materials, &lighting, &scene.lights, &backdrop).render(
+            &lens,
+            (width, height),
+            window.map(|window| window.grown(spread(scene, (width, height)), (width, height))),
+            settings,
+            threads,
+        );
+        return Ok((radiance, look, active_post.cloned()));
+    }
+    let shadows = if scene.shadows { shadows(&scene.lights, &world, &materials, threads)? } else { Vec::new() };
+    let lighting = Lighting::new(
+        &scene.lights,
+        scene.environment,
+        scene.env_map.clone(),
+        scene.env_intensity,
+        scene.env_rotation,
+        shadows,
+        scene.gobos.clone(),
+    )?;
+
     let mut reflectors: Vec<ReflectorTarget> = Vec::new();
     if !reflector_specs.is_empty() {
         let active_fog = scene.fog.filter(Fog::is_active);
@@ -205,6 +320,7 @@ fn render_radiance(
                 reflect_clip: Some(clip_plane),
                 reflectors: &[],
                 contacts: &[],
+                focus: None,
             };
             let painted = paint(&reflect_drawing, (width, height), threads, None, false, false);
             let reflect_look = Look {
@@ -260,8 +376,13 @@ fn render_radiance(
         reflect_clip: None,
         reflectors: &reflectors,
         contacts: &contacts,
+        focus: None,
     };
-    let capture_depth = active_ssao.is_some() || active_dof.is_some();
+    let volumes = volume::prepare(scene, aspect)?;
+    let capture_depth = active_ssao.is_some() || active_dof.is_some() || !volumes.1.is_empty();
+    let ortho = camera.ortho_height.is_some();
+    let lens = active_dof.map(|dof| FocusLens { dof, near: camera.near, far: camera.far, ortho });
+    let layered = lens.filter(|_| screen.is_layered());
     let painted = if screen.is_refractive() {
         drawing.pass = Pass::Opaque;
         let opaque = paint(&drawing, (width, height), threads, None, true, false);
@@ -276,8 +397,10 @@ fn render_radiance(
         );
         drawing.pass = Pass::Transparent;
         drawing.refraction = Some(&refraction);
+        drawing.focus = layered;
         paint(&drawing, (width, height), threads, Some(&opaque.samples), false, capture_depth)
     } else {
+        drawing.focus = layered;
         paint(&drawing, (width, height), threads, None, false, capture_depth)
     };
     let mut radiance = compose_tiles(&painted.pixels, (width, height));
@@ -285,8 +408,23 @@ fn render_radiance(
     if let (Some(ssao), Some(depth)) = (active_ssao, depth.as_deref()) {
         apply_ssao(&mut radiance, depth, (width, height), projection, ssao, camera.ortho_height.is_some(), threads);
     }
-    if let (Some(dof), Some(depth)) = (active_dof, depth.as_deref()) {
-        radiance = apply_dof(&radiance, depth, (width, height), &camera, dof, threads);
+    if let Some(depth) = depth.as_deref().filter(|_| !volumes.1.is_empty()) {
+        volume::draw(&mut radiance, depth, (width, height), &volumes, threads);
+    }
+    if let (Some(lens), Some(depth)) = (lens, depth.as_deref()) {
+        let layers = layered.map_or_else(Vec::new, |_| compose_tiles(&painted.focus, (width, height)));
+        let focus = focus_map(lens, depth, &layers, lens.dof.max_blur * height as f32);
+        radiance = apply_dof(&radiance, &focus, lens.dof, (width, height), threads);
+    }
+    if let Some(rays) = scene.god_rays {
+        let beam = Beam::new(rays, &camera, view_projection, aspect);
+        match (&look.sky, look.background) {
+            (Some(sky), _) => beam.add(&mut radiance, (width, height), threads, |uv| sky.at(uv), true),
+            (None, color) => {
+                let color = color.map_or(Vec3::ZERO, |color| color.truncate() * color.w);
+                beam.add(&mut radiance, (width, height), threads, |_| color, false);
+            }
+        }
     }
     Ok((radiance, look, active_post.cloned()))
 }
@@ -367,13 +505,21 @@ impl SkyBackdrop {
     }
 
     fn radiance(&self, x: u32, y: u32, size: (u32, u32)) -> Vec3 {
-        let ndc = Vec2::new((x as f32 + 0.5) / size.0 as f32 * 2.0 - 1.0, 1.0 - (y as f32 + 0.5) / size.1 as f32 * 2.0);
+        self.at(Vec2::new((x as f32 + 0.5) / size.0 as f32, (y as f32 + 0.5) / size.1 as f32))
+    }
+
+    fn at(&self, uv: Vec2) -> Vec3 {
+        let ndc = Vec2::new(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
         let direction = if self.ortho {
             self.forward
         } else {
             (self.forward + self.right * (ndc.x * self.spread.x) + self.up * (ndc.y * self.spread.y))
                 .normalize_or(self.forward)
         };
+        self.toward(direction)
+    }
+
+    fn toward(&self, direction: Vec3) -> Vec3 {
         let rotated = Vec3::new(
             direction.x * self.env_cos - direction.z * self.env_sin,
             direction.y,
@@ -415,6 +561,7 @@ pub(crate) fn check_material(object: &Object) -> Result<()> {
         Object::ContactShadows { width, depth, matrix, height, blur, opacity, color } => {
             check_contact_shadows(*width, *depth, *height, *blur, *opacity, *color, matrix)
         }
+        Object::Volume(volume) => volume.check(),
         Object::Points { .. } | Object::Sprite { .. } => Ok(()),
     }
 }
@@ -422,7 +569,7 @@ pub(crate) fn check_material(object: &Object) -> Result<()> {
 fn ingest(
     object: &Object,
     camera: &Camera,
-    viewport_height: f32,
+    layout_height: f32,
     materials: &mut Vec<Material>,
     world: &mut World,
 ) -> Result<()> {
@@ -475,7 +622,7 @@ fn ingest(
             materials.push(points_material(*color, *blending, texture));
             point_quads(
                 camera,
-                viewport_height,
+                layout_height,
                 positions,
                 colors,
                 sizes,
@@ -504,7 +651,7 @@ fn ingest(
             materials.push(sprite_material(*color, *blending, *depth_test, texture));
             sprite_quad(
                 camera,
-                viewport_height,
+                layout_height,
                 *position,
                 *size,
                 *center,
@@ -516,7 +663,7 @@ fn ingest(
                 },
             );
         }
-        Object::Reflector { .. } | Object::ContactShadows { .. } => {}
+        Object::Reflector { .. } | Object::ContactShadows { .. } | Object::Volume(_) => {}
     }
     Ok(())
 }
@@ -538,7 +685,7 @@ pub(crate) fn points_material(color: Vec4, blending: Blending, texture: &Option<
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn point_quads(
     camera: &Camera,
-    viewport_height: f32,
+    layout_height: f32,
     positions: &[Vec3],
     colors: &[Vec4],
     sizes: &[f32],
@@ -549,7 +696,7 @@ pub(crate) fn point_quads(
 ) {
     let (forward, right, up) = camera_basis(camera);
     let half_tan = (camera.fov_y_degrees.to_radians() * 0.5).tan();
-    let ortho_scale = camera.ortho_height.map(|h| h / viewport_height);
+    let ortho_scale = camera.ortho_height.map(|h| h / layout_height);
     let normal = -forward;
     for (index, &local_pos) in positions.iter().enumerate() {
         let point_size = sizes.get(index).copied().unwrap_or(size);
@@ -566,7 +713,7 @@ pub(crate) fn point_quads(
             if cam_depth <= 0.0 {
                 continue;
             }
-            point_size * cam_depth * half_tan / viewport_height
+            point_size * cam_depth * half_tan / layout_height
         };
         let rx = right * half;
         let uy = up * half;
@@ -610,7 +757,7 @@ pub(crate) fn sprite_material(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn sprite_quad(
     camera: &Camera,
-    viewport_height: f32,
+    layout_height: f32,
     position: Vec3,
     size: Vec2,
     center: Vec2,
@@ -628,12 +775,12 @@ pub(crate) fn sprite_quad(
     let world_size = if size_attenuation {
         effective_size
     } else if let Some(ortho_height) = camera.ortho_height {
-        effective_size * (ortho_height / viewport_height)
+        effective_size * (ortho_height / layout_height)
     } else {
         if cam_depth <= 0.0 {
             return;
         }
-        effective_size * (2.0 * cam_depth * half_tan / viewport_height)
+        effective_size * (2.0 * cam_depth * half_tan / layout_height)
     };
     let (sin_r, cos_r) = rotation.sin_cos();
     let axis_x = right * cos_r + up * sin_r;
@@ -801,11 +948,13 @@ struct Painted {
     pixels: Vec<Vec<[f32; 4]>>,
     samples: Vec<TileSamples>,
     depths: Vec<Vec<f32>>,
+    focus: Vec<Vec<[f32; 4]>>,
 }
 
 struct TileScratch {
     depth: Vec<f32>,
     color: Vec<[f32; 4]>,
+    focus: Vec<[f32; 4]>,
     list: Vec<(u64, u32, u32)>,
 }
 
@@ -819,17 +968,25 @@ fn paint(
 ) -> Painted {
     let samples = drawing.samples as usize;
     let cells = (TILE as usize * samples).pow(2);
-    let scratch = || TileScratch { depth: vec![0.0; cells], color: vec![[0.0; 4]; cells], list: Vec::new() };
+    let focused = if drawing.focus.is_some() { cells } else { 0 };
+    let scratch = || TileScratch {
+        depth: vec![0.0; cells],
+        color: vec![[0.0; 4]; cells],
+        focus: vec![[0.0; 4]; focused],
+        list: Vec::new(),
+    };
     let tiles = parallel::map_with(drawing.screen.tiles(), threads, scratch, |scratch, index| {
-        let TileScratch { depth, color, list } = scratch;
+        let TileScratch { depth, color, focus, list } = scratch;
         let tile = tile_rect(index, size.0.div_ceil(TILE), size);
         drawing.screen.gather(index, drawing.pass, list);
         if list.is_empty() && prior.is_none() && !retain {
             let pixels = tile.width as usize * tile.height as usize;
             let depths = if capture_depth { vec![1.0; pixels] } else { Vec::new() };
-            return (vec![[0.0; 4]; pixels], TileSamples::default(), depths);
+            let clear = vec![[0.0; 4]; pixels];
+            let unfocused = if drawing.focus.is_some() { clear.clone() } else { Vec::new() };
+            return (clear, TileSamples::default(), depths, unfocused);
         }
-        raster::draw_tile(drawing, tile, list, depth, color, prior.map(|prior| &prior[index]));
+        raster::draw_tile(drawing, tile, list, depth, color, focus, prior.map(|prior| &prior[index]));
         let count = (tile.width as usize * samples) * (tile.height as usize * samples);
         let kept = if retain {
             TileSamples { depth: depth[..count].to_vec(), color: color[..count].to_vec() }
@@ -837,13 +994,15 @@ fn paint(
             TileSamples::default()
         };
         let resolved_depth = if capture_depth { resolve_tile_depth(tile, depth, samples) } else { Vec::new() };
-        (resolve_tile(tile, color, samples), kept, resolved_depth)
+        let resolved_focus = if drawing.focus.is_some() { resolve_tile(tile, focus, samples) } else { Vec::new() };
+        (resolve_tile(tile, color, samples), kept, resolved_depth, resolved_focus)
     });
-    let mut painted = Painted { pixels: Vec::new(), samples: Vec::new(), depths: Vec::new() };
-    for (pixels, kept, depths) in tiles {
+    let mut painted = Painted { pixels: Vec::new(), samples: Vec::new(), depths: Vec::new(), focus: Vec::new() };
+    for (pixels, kept, depths, focus) in tiles {
         painted.pixels.push(pixels);
         painted.samples.push(kept);
         painted.depths.push(depths);
+        painted.focus.push(focus);
     }
     painted
 }
@@ -894,7 +1053,7 @@ fn resolve_tile_depth(tile: Tile, depth: &[f32], samples: usize) -> Vec<f32> {
     pixels
 }
 
-const DOF_TAPS: usize = 32;
+pub(crate) const DOF_TAPS: usize = 32;
 const DOF_GOLDEN_ANGLE: f32 = 2.399_963_2;
 
 fn dof_kernel() -> &'static [(f32, f32, f32); DOF_TAPS] {
@@ -908,16 +1067,54 @@ fn dof_kernel() -> &'static [(f32, f32, f32); DOF_TAPS] {
     })
 }
 
-fn linearize_depth(d: f32, near: f32, far: f32, ortho: bool) -> f32 {
+pub(crate) fn linearize_depth(d: f32, near: f32, far: f32, ortho: bool) -> f32 {
     let d = d.clamp(0.0, 1.0);
     if ortho { near + d * (far - near) } else { (near * far) / (far - d * (far - near)).max(1e-6) }
 }
 
-fn compute_coc(linear_depth: f32, dof: Dof, max_blur_px: f32) -> f32 {
+pub(crate) fn aperture_taps(dof: Dof) -> Option<[(f32, f32, f32); DOF_TAPS]> {
+    if dof.blades == 0 && dof.squeeze == 1.0 {
+        return None;
+    }
+    Some(dof_kernel().map(|(x, y, r)| {
+        let mut reach = 1.0;
+        if dof.blades > 0 {
+            let side = TAU / dof.blades as f32;
+            let along = ((-x).atan2(-y) - dof.blade_rotation).rem_euclid(side) - side * 0.5;
+            reach = (side * 0.5).cos() / along.cos();
+        }
+        let tap = Vec2::new(-x * reach / dof.squeeze, -y * reach);
+        (tap.x, tap.y, r * reach * Vec2::new(x / dof.squeeze, y).length() / Vec2::new(x, y).length())
+    }))
+}
+
+pub(crate) fn compute_coc(linear_depth: f32, dof: Dof, max_blur_px: f32) -> f32 {
     ((linear_depth - dof.focus_distance).abs() * dof.aperture / linear_depth.max(1e-4)).clamp(0.0, 1.0) * max_blur_px
 }
 
-fn sample_dof_tap(radiance: &[[f32; 4]], depth: &[f32], width: usize, height: usize, px: f32, py: f32) -> (Vec4, f32) {
+fn focus_map(lens: FocusLens, depth: &[f32], layers: &[[f32; 4]], most: f32) -> Vec<(f32, f32)> {
+    let focused = |(index, &depth): (usize, &f32)| {
+        let distance = lens.distance(depth);
+        let blur = lens.blur(distance, most);
+        let [blurs, nearness, count, alpha] = layers.get(index).copied().unwrap_or_default();
+        if alpha <= 0.0 || alpha > nearness * distance {
+            return (distance, blur);
+        }
+        let covered = count.min(1.0);
+        let behind = 1.0 - (alpha / covered).min(1.0);
+        (1.0 / (nearness / covered + behind / distance), blurs / covered * most + behind * blur)
+    };
+    depth.iter().enumerate().map(focused).collect()
+}
+
+fn sample_dof_tap(
+    radiance: &[[f32; 4]],
+    focus: &[(f32, f32)],
+    width: usize,
+    height: usize,
+    px: f32,
+    py: f32,
+) -> (Vec4, (f32, f32)) {
     let x = px - 0.5;
     let y = py - 0.5;
     let x0f = x.floor();
@@ -933,23 +1130,17 @@ fn sample_dof_tap(radiance: &[[f32; 4]], depth: &[f32], width: usize, height: us
     let load = |ix: usize, iy: usize| Vec4::from_array(radiance[iy * width + ix]);
     let top = load(x0, y0).lerp(load(x1, y0), fx);
     let bottom = load(x0, y1).lerp(load(x1, y1), fx);
-    let min_depth =
-        depth[y0 * width + x0].min(depth[y0 * width + x1]).min(depth[y1 * width + x0]).min(depth[y1 * width + x1]);
-    (top.lerp(bottom, fy), min_depth)
+    let nearest = [(x1, y0), (x0, y1), (x1, y1)]
+        .map(|(x, y)| focus[y * width + x])
+        .into_iter()
+        .fold(focus[y0 * width + x0], |nearest, at| if at.0 < nearest.0 { at } else { nearest });
+    (top.lerp(bottom, fy), nearest)
 }
 
-fn apply_dof(
-    radiance: &[[f32; 4]],
-    depth: &[f32],
-    size: (u32, u32),
-    camera: &Camera,
-    dof: Dof,
-    threads: usize,
-) -> Vec<[f32; 4]> {
+fn apply_dof(radiance: &[[f32; 4]], focus: &[(f32, f32)], dof: Dof, size: (u32, u32), threads: usize) -> Vec<[f32; 4]> {
     let (width, height) = (size.0 as usize, size.1 as usize);
-    let ortho = camera.ortho_height.is_some();
-    let max_blur_px = dof.max_blur * height as f32;
-    let kernel = dof_kernel();
+    let shaped = aperture_taps(dof);
+    let kernel = shaped.as_ref().unwrap_or_else(|| dof_kernel());
     let mut out = vec![[0.0f32; 4]; radiance.len()];
     let rows = height.div_ceil(threads.clamp(1, height));
     std::thread::scope(|scope| {
@@ -959,8 +1150,7 @@ fn apply_dof(
                     let index = band * rows * width + offset;
                     let (x, y) = (index % width, index / width);
                     let center_col = Vec4::from_array(radiance[index]);
-                    let center_z = linearize_depth(depth[index], camera.near, camera.far, ortho);
-                    let center_coc = compute_coc(center_z, dof, max_blur_px);
+                    let (center_z, center_coc) = focus[index];
                     if center_coc <= 1e-4 {
                         *cell = center_col.to_array();
                         continue;
@@ -972,10 +1162,9 @@ fn apply_dof(
                     for &(ox, oy, r) in kernel {
                         let sx = cx + ox * center_coc;
                         let sy = cy + oy * center_coc;
-                        let (sample_col, sample_d) = sample_dof_tap(radiance, depth, width, height, sx, sy);
+                        let (sample_col, (sample_z, sample_coc)) =
+                            sample_dof_tap(radiance, focus, width, height, sx, sy);
                         let sample_col = sample_col.max(Vec4::ZERO);
-                        let sample_z = linearize_depth(sample_d, camera.near, camera.far, ortho);
-                        let sample_coc = compute_coc(sample_z, dof, max_blur_px);
                         let w = if sample_z < center_z {
                             let depth_blend = smoothstep(0.0, 0.05 * center_z.max(1e-4), center_z - sample_z);
                             let dist = r * center_coc;
@@ -1490,12 +1679,54 @@ fn aces(color: Vec3) -> Vec3 {
     (output * (a / b)).clamp(Vec3::ZERO, Vec3::ONE)
 }
 
+#[inline]
+pub fn map_tone(tone: ToneMapping, color: [f32; 3]) -> [f32; 3] {
+    tone_map(tone, Vec3::from_array(color)).to_array()
+}
+
 fn tone_map(tone: ToneMapping, color: Vec3) -> Vec3 {
     match tone {
         ToneMapping::Aces => aces(color),
         ToneMapping::Linear => color.clamp(Vec3::ZERO, Vec3::ONE),
         ToneMapping::Neutral => neutral(color.max(Vec3::ZERO)),
+        ToneMapping::AgX => agx(color.max(Vec3::ZERO)),
     }
+}
+
+// AgX tone mapping adapted from three.js r188, Copyright © 2010-2026 three.js authors, MIT License (see NOTICE.md).
+fn agx(color: Vec3) -> Vec3 {
+    const MIN_EV: f32 = -12.47393;
+    const MAX_EV: f32 = 4.026069;
+    let to_rec2020 = Mat3::from_cols(
+        Vec3::new(0.6274, 0.0691, 0.0164),
+        Vec3::new(0.3293, 0.9195, 0.0880),
+        Vec3::new(0.0433, 0.0113, 0.8956),
+    );
+    let from_rec2020 = Mat3::from_cols(
+        Vec3::new(1.6605, -0.1246, -0.0182),
+        Vec3::new(-0.5876, 1.1329, -0.1006),
+        Vec3::new(-0.0728, -0.0083, 1.1187),
+    );
+    let inset = Mat3::from_cols(
+        Vec3::new(0.856_627_15, 0.137_318_97, 0.111_898_21),
+        Vec3::new(0.095_121_24, 0.761_242, 0.076_799_42),
+        Vec3::new(0.048_251_607, 0.101_439_04, 0.811_302_36),
+    );
+    let outset = Mat3::from_cols(
+        Vec3::new(1.127_100_6, -0.141_329_76, -0.141_329_76),
+        Vec3::new(-0.110_606_64, 1.157_823_7, -0.110_606_64),
+        Vec3::new(-0.016_493_94, -0.016_493_94, 1.251_936_4),
+    );
+    let linear = inset * (to_rec2020 * color);
+    let ev = Vec3::new(linear.x.max(1e-10).log2(), linear.y.max(1e-10).log2(), linear.z.max(1e-10).log2());
+    let x = ((ev - MIN_EV) / (MAX_EV - MIN_EV)).clamp(Vec3::ZERO, Vec3::ONE);
+    let x2 = x * x;
+    let x4 = x2 * x2;
+    let curved =
+        15.5 * x4 * x2 - 40.14 * x4 * x + 31.96 * x4 - 6.868 * x2 * x + 0.4298 * x2 + 0.1191 * x - Vec3::splat(0.00232);
+    let graded = (outset * curved).max(Vec3::ZERO);
+    let decoded = Vec3::new(graded.x.powf(2.2), graded.y.powf(2.2), graded.z.powf(2.2));
+    (from_rec2020 * decoded).clamp(Vec3::ZERO, Vec3::ONE)
 }
 
 // why: Khronos PBR Neutral keeps hue and saturation below 0.76 so brand colours survive; constants are its spec's.

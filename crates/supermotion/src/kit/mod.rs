@@ -11,11 +11,15 @@ use serde_json::{Value, json};
 use crate::assets::{AssetResolver, Reads};
 
 pub(crate) mod audio;
+mod bake;
+mod cast;
 mod code;
+mod files;
 mod fonts;
-mod gzip;
+pub(crate) mod icons;
 mod lottie;
 mod media;
+mod path;
 mod tex;
 pub(crate) mod text;
 pub(crate) mod three;
@@ -31,11 +35,18 @@ const SHARED_CALLS: &[&str] = &[
     "tex-layout",
     "media-info",
     "model-info",
+    "scatter",
+    "image-grid",
     "lottie-info",
     "read-gzip-text",
+    "read-text-file",
+    "read-csv",
+    "cast-frames",
+    "bake-track",
+    "icon",
 ];
 
-const FONT_SHARED_CALLS: &[&str] = &["measure-text", "text-units", "fit-text", "text-fit"];
+const FONT_SHARED_CALLS: &[&str] = &["measure-text", "text-units", "fit-text", "text-fit", "text-outline"];
 
 type Answer = Result<Value, String>;
 
@@ -151,6 +162,9 @@ impl Kit {
                 "three-text" => return Ok(json!({ "outline": "", "count": 0 })),
                 "tex-layout" => return Ok(json!({ "width": 0.0, "height": 0.0, "depth": 0.0, "paths": [] })),
                 "lottie-info" => return Ok(Value::Null),
+                "scatter" => return Ok(json!({ "matrices": [], "positions": [] })),
+                "text-outline" => return Ok(json!({ "contours": [], "glyphEnds": [], "advance": 0.0 })),
+                "path-tool" => return Ok(json!([])),
                 _ => {}
             }
         }
@@ -174,16 +188,30 @@ impl Kit {
     }
 
     fn run(&self, name: &str, args: &Value) -> Result<Value, String> {
-        [text::run, audio::run, code::run, media::run, fonts::run, gzip::run, lottie::run, tex::run, three::run]
-            .iter()
-            .find_map(|module| module(name, args, self))
-            .unwrap_or_else(|| Err(format!("supermotion has no `{name}`")))
+        [
+            bake::run,
+            text::run,
+            path::run,
+            audio::run,
+            code::run,
+            media::run,
+            fonts::run,
+            files::run,
+            icons::run,
+            cast::run,
+            lottie::run,
+            tex::run,
+            three::run,
+        ]
+        .iter()
+        .find_map(|module| module(name, args, self))
+        .unwrap_or_else(|| Err(format!("supermotion has no `{name}`")))
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
+    use serde_json::{Value, json};
 
     use super::*;
     use crate::{assets::AssetResolver, three::ThreeScenes};
@@ -220,6 +248,24 @@ mod tests {
         std::fs::remove_file(&clip).expect("the clip is removed");
         assert_eq!(second.answer("audio-beats", &args), Ok(analysed), "the second kit reuses the answer");
         assert!(alone.answer("audio-beats", &args).is_err(), "a kit with its own answers reads the file again");
+    }
+
+    #[test]
+    fn the_beats_answer_of_a_click_track_lists_each_click() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        std::fs::write(dir.path().join("nsh.json"), "{}").expect("an app file");
+        std::fs::copy(
+            concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/audio_data/clicks-120.wav"),
+            dir.path().join("clicks.wav"),
+        )
+        .expect("the clip is copied");
+        let answer = kit(dir.path()).answer("audio-beats", &json!({ "src": "clicks.wav" })).expect("analyses");
+        let onsets: Vec<f64> = serde_json::from_value(answer["onsets"].clone()).expect("onsets in seconds");
+        for click in 1..16 {
+            let at = f64::from(click) * 0.5;
+            assert!(onsets.iter().any(|onset| (onset - at).abs() < 0.02), "no onset near {at}: {onsets:?}");
+        }
+        assert!(onsets.len() <= 16, "{onsets:?}");
     }
 
     #[test]
@@ -346,5 +392,67 @@ mod tests {
 
         let utf8_err = first.answer("read-gzip-text", &json!({ "src": "binary.gz" })).expect_err("non-utf8");
         assert!(utf8_err.contains("UTF-8"), "{utf8_err}");
+    }
+
+    #[test]
+    fn a_csv_file_gives_the_same_rows_as_batch() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        std::fs::write(dir.path().join("nsh.json"), "{}").expect("an app file");
+        let file = dir.path().join("rows.csv");
+        std::fs::write(
+            &file,
+            "\u{feff}id,title,hue,visible,code,note\r\nred,\"Lamps, large\",120,true,\"007\",\"say \"\"hi\"\"\"\nlime,plain,3.5,false,,\n",
+        )
+        .expect("write csv");
+
+        let kit = kit(dir.path());
+        let rows = kit.answer("read-csv", &json!({ "src": "rows.csv" })).expect("the rows");
+        let batch: Vec<Value> =
+            crate::batch::load_rows(&file).expect("batch reads it").into_iter().map(|row| row.props).collect();
+        assert_eq!(rows, Value::Array(batch));
+        assert_eq!(
+            rows[0],
+            json!({ "id": "red", "title": "Lamps, large", "hue": 120, "visible": true, "code": "007", "note": "say \"hi\"" })
+        );
+        assert_eq!(
+            rows[0].as_object().expect("a row").keys().collect::<Vec<_>>(),
+            ["id", "title", "hue", "visible", "code", "note"]
+        );
+
+        std::fs::write(dir.path().join("ragged.csv"), "a,b\n1\n").expect("write ragged");
+        let error = kit.answer("read-csv", &json!({ "src": "ragged.csv" })).expect_err("ragged");
+        assert_eq!(error, "useCsv: ragged.csv: record 2 has 1 cells, the header has 2");
+        let outside = kit.answer("read-csv", &json!({ "src": "../rows.csv" })).expect_err("outside");
+        assert_eq!(outside, "useCsv \"../rows.csv\": outside the app directory");
+    }
+
+    #[test]
+    fn text_files_are_read_plain_or_gzipped_and_stay_inside_the_app() {
+        use std::io::Write;
+
+        let dir = tempfile::tempdir().expect("a temp dir");
+        std::fs::write(dir.path().join("nsh.json"), "{}").expect("an app file");
+        let outside = tempfile::tempdir().expect("an outside dir");
+        let secret = outside.path().join("secret.txt");
+        std::fs::write(&secret, "secret").expect("write outside");
+        std::fs::write(dir.path().join("notes.txt"), "héllo\nworld\n").expect("write plain");
+        std::fs::write(dir.path().join("one.txt"), "x").expect("write one byte");
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(b"packed").expect("write");
+        std::fs::write(dir.path().join("notes.gz"), encoder.finish().expect("finish")).expect("write gz");
+        std::fs::write(dir.path().join("huge.txt"), vec![b'a'; (32 << 20) + 1]).expect("write huge");
+        std::fs::write(dir.path().join("binary.txt"), [0xff, 0xfe, 0xfd]).expect("write binary");
+
+        let kit = kit(dir.path());
+        let read = |src: &str| kit.answer("read-text-file", &json!({ "src": src }));
+        assert_eq!(read("notes.txt"), Ok(json!("héllo\nworld\n")));
+        assert_eq!(read("one.txt"), Ok(json!("x")));
+        assert_eq!(read("notes.gz"), Ok(json!("packed")));
+        for src in ["../escape.txt".to_owned(), secret.to_string_lossy().into_owned()] {
+            let error = read(&src).expect_err("outside the app");
+            assert_eq!(error, format!("useTextFile {src:?}: outside the app directory"));
+        }
+        assert!(read("huge.txt").expect_err("too big").contains("limit"));
+        assert!(read("binary.txt").expect_err("not text").contains("UTF-8"));
     }
 }

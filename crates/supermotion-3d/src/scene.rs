@@ -1,14 +1,15 @@
 use std::io::Cursor;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use glam::{Mat4, Vec2, Vec3, Vec4};
-use image::{DynamicImage, ImageDecoder, ImageReader};
+use image::{DynamicImage, ImageDecoder, ImageReader, metadata::Orientation};
 
 use crate::env_map::EnvMap;
 use crate::error::{Error, Result};
 use crate::icc::to_srgb;
 use crate::lut::Lut3D;
 use crate::surface_maps::{SurfaceMap, SurfaceMaps};
+use crate::volume::Volume;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[non_exhaustive]
@@ -20,6 +21,7 @@ pub struct Camera {
     pub ortho_height: Option<f32>,
     pub near: f32,
     pub far: f32,
+    pub equirect: bool,
 }
 
 impl Default for Camera {
@@ -32,6 +34,7 @@ impl Default for Camera {
             ortho_height: None,
             near: 0.1,
             far: 100.0,
+            equirect: false,
         }
     }
 }
@@ -99,6 +102,7 @@ pub(crate) fn rect_area_basis(light: &Light) -> Result<(Vec3, Vec3, Vec3, f32, f
 }
 
 pub(crate) const MAX_LIGHTS: usize = 32;
+pub(crate) const MAX_GOBOS: usize = 4;
 
 pub(crate) fn check_lights(lights: &[Light]) -> Result<()> {
     let count = lights.iter().filter(|light| light.kind != LightKind::Ambient).count();
@@ -129,6 +133,9 @@ pub(crate) fn check_lights(lights: &[Light]) -> Result<()> {
         {
             return Err(Error::new(format!("Light: distance must be a finite number above 0, not {distance}")));
         }
+        if light.shadow_samples > 16 {
+            return Err(Error::new(format!("Light: shadowSamples must be 0 to 16, not {}", light.shadow_samples)));
+        }
         if matches!(light.kind, LightKind::RectArea { .. }) {
             rect_area_basis(light)?;
         }
@@ -150,9 +157,11 @@ pub struct Light {
     pub shadow_radius: f32,
     pub shadow_bias: Option<f32>,
     pub shadow_bounds: Option<f32>,
+    pub shadow_samples: u32,
     pub penumbra: Option<f32>,
     pub distance: Option<f32>,
     pub cast_shadow: bool,
+    pub gobo: Option<u32>,
 }
 
 impl Default for Light {
@@ -169,9 +178,11 @@ impl Default for Light {
             shadow_radius: 0.0,
             shadow_bias: None,
             shadow_bounds: None,
+            shadow_samples: 0,
             penumbra: None,
             distance: None,
             cast_shadow: true,
+            gobo: None,
         }
     }
 }
@@ -197,6 +208,7 @@ pub struct Mesh {
     pub uvs1: Vec<Vec2>,
     pub colors: Vec<Vec4>,
     pub indices: Vec<u32>,
+    pub(crate) laid_on: Vec<Vec3>,
 }
 
 impl Mesh {
@@ -283,6 +295,7 @@ pub struct ShaderMaterial {
     pub uniforms: [Vec4; MAX_SHADER_UNIFORMS],
     pub uniform_layout: Vec<(String, ShaderUniformKind)>,
     pub transparent: bool,
+    pub surface: bool,
 }
 
 impl PartialEq for ShaderMaterial {
@@ -291,6 +304,7 @@ impl PartialEq for ShaderMaterial {
             && self.vertex_wgsl.as_deref() == other.vertex_wgsl.as_deref()
             && self.time.to_bits() == other.time.to_bits()
             && self.transparent == other.transparent
+            && self.surface == other.surface
             && self.uniform_layout == other.uniform_layout
             && self
                 .uniforms
@@ -309,7 +323,17 @@ impl ShaderMaterial {
             uniforms: [Vec4::ZERO; MAX_SHADER_UNIFORMS],
             uniform_layout: Vec::new(),
             transparent: false,
+            surface: false,
         }
+    }
+
+    pub fn surface(wgsl: impl Into<Arc<str>>) -> Self {
+        Self { surface: true, ..Self::new(wgsl) }
+    }
+
+    pub(crate) fn cpu_error(&self) -> Error {
+        let what = if self.surface { "surfaceMaterial" } else { "custom WGSL shader material" };
+        Error::new(format!("Material: {what} requires the GPU renderer (--renderer gpu)"))
     }
 
     pub fn check(&self) -> Result<()> {
@@ -354,10 +378,18 @@ impl ShaderMaterial {
             }
         }
         let fragment = wgsl_module_names(&self.wgsl)?;
-        if !fragment.contains(&("shade_custom".to_owned(), true)) {
-            return Err(Error::new("material shader wgsl must define fn shade_custom(input: CustomInput) -> vec4f"));
+        let (entry, signature) = if self.surface {
+            ("surface", "fn surface(input: CustomInput, s: Surface) -> Surface")
+        } else {
+            ("shade_custom", "fn shade_custom(input: CustomInput) -> vec4f")
+        };
+        if !fragment.contains(&(entry.to_owned(), true)) {
+            return Err(Error::new(format!("material shader wgsl must define {signature}")));
         }
         let mut reserved = vec!["CustomInput", "normalize_or", "params", "sample_map"];
+        if self.surface {
+            reserved.push("Surface");
+        }
         if let Some(vertex_wgsl) = &self.vertex_wgsl {
             reserved.extend(["VertexInput", "VertexOutput"]);
             let vertex = wgsl_module_names(vertex_wgsl)?;
@@ -587,6 +619,7 @@ pub struct Texture {
     pub uv_set: u8,
     pub(crate) raw_rgba8: Option<Vec<u8>>,
     unconverted_rgba8: Option<Vec<u8>>,
+    pixel_digest: Arc<OnceLock<[u8; 32]>>,
 }
 
 pub(crate) fn srgb_u8_to_linear_lut() -> &'static [f32; 256] {
@@ -631,6 +664,7 @@ impl Texture {
             uv_set: 0,
             raw_rgba8: Some(rgba.to_vec()),
             unconverted_rgba8: None,
+            pixel_digest: Arc::default(),
         })
     }
 
@@ -669,11 +703,12 @@ impl Texture {
             uv_set: 0,
             raw_rgba8: Some(rgba.to_vec()),
             unconverted_rgba8: None,
+            pixel_digest: Arc::default(),
         })
     }
 
     pub fn from_encoded(bytes: &[u8]) -> Result<Self> {
-        let Decoded { width, height, rgba, icc } = decode_encoded(bytes, "a texture")?;
+        let Decoded { width, height, rgba, icc, .. } = decode_encoded(bytes, "a texture")?;
         let Some(srgb) = icc.and_then(|icc| to_srgb(&rgba, &icc)) else {
             return Self::from_srgb_rgba8(width, height, &rgba);
         };
@@ -721,6 +756,7 @@ impl Texture {
                 uv_set: self.uv_set,
                 raw_rgba8: None,
                 unconverted_rgba8: None,
+                pixel_digest: Arc::default(),
             }
         };
         out.wrap_u = self.wrap_u;
@@ -759,6 +795,29 @@ impl Texture {
         self
     }
 
+    pub(crate) fn pixel_digest(&self) -> [u8; 32] {
+        *self.pixel_digest.get_or_init(|| {
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(&[u8::from(self.linear)]);
+            if let Some(raw) = &self.raw_rgba8 {
+                hasher.update(raw);
+                if let Some(unconverted) = &self.unconverted_rgba8 {
+                    hasher.update(unconverted);
+                }
+            } else {
+                let mut block = [0; 4096];
+                for texels in self.texels.chunks(block.len() / 16) {
+                    let values = texels.iter().flat_map(|texel| texel.to_array());
+                    for (bytes, value) in block.as_chunks_mut::<4>().0.iter_mut().zip(values) {
+                        *bytes = value.to_bits().to_le_bytes();
+                    }
+                    hasher.update(&block[..texels.len() * 16]);
+                }
+            }
+            *hasher.finalize().as_bytes()
+        })
+    }
+
     pub(crate) fn check(&self, what: &str) -> Result<()> {
         if !self.repeat.is_finite() {
             return Err(Error::new(format!("{what} repeat must be finite, got {:?}", self.repeat)));
@@ -782,6 +841,7 @@ pub(crate) struct Decoded {
     pub(crate) height: u32,
     pub(crate) rgba: Vec<u8>,
     pub(crate) icc: Option<Vec<u8>>,
+    pub(crate) orientation: Orientation,
 }
 
 fn check_texture_size(width: u32, height: u32, what: &str) -> Result<()> {
@@ -809,8 +869,9 @@ pub(crate) fn decode_encoded(bytes: &[u8], what: &str) -> Result<Decoded> {
     let (width, height) = decoder.dimensions();
     check_texture_size(width, height, what)?;
     let icc = decoder.icc_profile().ok().flatten();
+    let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
     let rgba = DynamicImage::from_decoder(decoder).map_err(unreadable)?.into_rgba8();
-    Ok(Decoded { width: rgba.width(), height: rgba.height(), rgba: rgba.into_raw(), icc })
+    Ok(Decoded { width: rgba.width(), height: rgba.height(), rgba: rgba.into_raw(), icc, orientation })
 }
 
 fn decode_webp(bytes: &[u8], what: &str) -> Result<Decoded> {
@@ -831,7 +892,9 @@ fn decode_webp(bytes: &[u8], what: &str) -> Result<Decoded> {
         buffer.as_chunks::<3>().0.iter().flat_map(|pixel| [pixel[0], pixel[1], pixel[2], 255]).collect()
     };
     let icc = decoder.icc_profile().ok().flatten();
-    Ok(Decoded { width, height, rgba, icc })
+    let exif = decoder.exif_metadata().ok().flatten();
+    let orientation = exif.and_then(|exif| Orientation::from_exif_chunk(&exif)).unwrap_or(Orientation::NoTransforms);
+    Ok(Decoded { width, height, rgba, icc, orientation })
 }
 
 fn decode_ktx2(bytes: &[u8], what: &str) -> Result<Decoded> {
@@ -847,7 +910,7 @@ fn decode_ktx2(bytes: &[u8], what: &str) -> Result<Decoded> {
         return Err(Error::new(format!("{what} is a KTX2 of {width}x{height} pixels, past the {MAX_KTX2_SIDE} limit")));
     }
     let rgba = texture.transcode(0, TargetFormat::Rgba32, DecodeFlags::NONE).map_err(unreadable)?;
-    Ok(Decoded { width, height, rgba, icc: None })
+    Ok(Decoded { width, height, rgba, icc: None, orientation: Orientation::NoTransforms })
 }
 
 #[derive(Clone, Debug)]
@@ -884,6 +947,10 @@ pub struct Material {
     pub blending: Blending,
     pub alpha_mode: AlphaMode,
     pub texture: Option<Arc<Texture>>,
+    pub triplanar: Option<f32>,
+    pub matcap: Option<Arc<Texture>>,
+    pub subsurface: f32,
+    pub subsurface_color: Vec3,
     pub emissive_map: Option<Arc<Texture>>,
     pub normal_map: Option<Arc<Texture>>,
     pub normal_scale: f32,
@@ -903,6 +970,8 @@ pub struct Material {
     pub attenuation_color: Vec3,
     pub attenuation_distance: f32,
     pub shader: Option<ShaderMaterial>,
+    pub(crate) data: Option<crate::data::DataShade>,
+    pub(crate) fur: bool,
 }
 
 impl Default for Material {
@@ -939,6 +1008,10 @@ impl Default for Material {
             blending: Blending::Normal,
             alpha_mode: AlphaMode::Auto,
             texture: None,
+            triplanar: None,
+            matcap: None,
+            subsurface: 0.0,
+            subsurface_color: Vec3::ONE,
             emissive_map: None,
             normal_map: None,
             normal_scale: 1.0,
@@ -958,6 +1031,8 @@ impl Default for Material {
             attenuation_color: Vec3::ONE,
             attenuation_distance: f32::INFINITY,
             shader: None,
+            data: None,
+            fur: false,
         }
     }
 }
@@ -990,7 +1065,8 @@ impl Material {
     }
 
     pub fn has_extra_maps(&self) -> bool {
-        self.emissive_map.is_some()
+        self.matcap.is_some()
+            || self.emissive_map.is_some()
             || self.normal_map.is_some()
             || self.roughness_map.is_some()
             || self.ao_map.is_some()
@@ -1082,6 +1158,7 @@ impl Material {
         }
         for (slot, texture) in [
             ("material map", self.texture.as_deref()),
+            ("material matcap", self.matcap.as_deref()),
             ("material emissiveMap", self.emissive_map.as_deref()),
             ("material normalMap", self.normal_map.as_deref()),
             ("material roughnessMap", self.roughness_map.as_deref()),
@@ -1123,7 +1200,41 @@ impl Material {
                 return Err(Error::new("a material's attenuationColor must be finite"));
             }
         }
+        if !(0.0..=1.0).contains(&self.subsurface) {
+            return Err(Error::new(format!("material subsurface must be from 0 to 1, not {}", self.subsurface)));
+        }
+        if !self.subsurface_color.is_finite() || self.subsurface_color.min_element() < 0.0 {
+            return Err(Error::new("material subsurfaceColor must be finite and non-negative"));
+        }
+        if self.subsurface > 0.0 && !(self.thickness.is_finite() && self.thickness >= 0.0) {
+            return Err(Error::new(format!("a material's thickness must be 0 or more, not {}", self.thickness)));
+        }
+        if self.matcap.is_some() {
+            for (name, present) in [
+                ("subsurface", self.subsurface > 0.0),
+                ("shader", self.shader.is_some()),
+                ("transmission", self.transmission > 0.0),
+                ("shadowCatcher", self.shadow_catcher.is_some()),
+            ] {
+                if present {
+                    return Err(Error::new(format!("Material: matcap cannot be combined with {name}")));
+                }
+            }
+        }
         if let Some(shader) = &self.shader {
+            if shader.surface {
+                for (name, present) in [
+                    ("vertexWgsl", shader.vertex_wgsl.is_some()),
+                    ("unlit", self.unlit),
+                    ("wireframe", self.wireframe),
+                    ("transmission", self.transmission > 0.0),
+                    ("shadowCatcher", self.shadow_catcher.is_some()),
+                ] {
+                    if present {
+                        return Err(Error::new(format!("Material: surfaceMaterial cannot be combined with {name}")));
+                    }
+                }
+            }
             shader.check()?;
         }
         Ok(())
@@ -1377,6 +1488,40 @@ pub enum Object {
         opacity: f32,
         color: Vec3,
     },
+    Volume(Volume),
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum Output {
+    #[default]
+    Color,
+    Depth {
+        near: f32,
+        far: f32,
+    },
+    Normal,
+    ObjectId,
+    Matte {
+        ids: Vec<u8>,
+    },
+}
+
+impl Output {
+    pub(crate) fn is_middle_frame_only(&self) -> bool {
+        matches!(self, Self::Depth { .. } | Self::Normal | Self::ObjectId)
+    }
+
+    pub(crate) fn check(&self) -> Result<()> {
+        match self {
+            Self::Depth { near, far } if !(near.is_finite() && far.is_finite() && *near >= 0.0 && far > near) => {
+                Err(Error::new(format!("Scene3D: output depth needs 0 <= near < far, not near {near} and far {far}")))
+            }
+            Self::Matte { ids } if ids.is_empty() || ids.contains(&0) => {
+                Err(Error::new("Scene3D: output matte needs ids from 1 to 255"))
+            }
+            _ => Ok(()),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1384,6 +1529,7 @@ pub enum ToneMapping {
     #[default]
     Aces,
     Neutral,
+    AgX,
     Linear,
 }
 
@@ -1525,16 +1671,83 @@ impl Ssao {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
+pub enum LensBend {
+    Radial { k1: f32, k2: f32 },
+    Panini { amount: f32 },
+}
+
+impl LensBend {
+    pub(crate) fn check(&self) -> Result<()> {
+        match *self {
+            Self::Radial { k1, k2 } => {
+                if !(k1.is_finite() && k2.is_finite()) {
+                    return Err(Error::new("Scene3D: lens k1 and k2 must be finite"));
+                }
+                let slope = |r2: f32| 1.0 + r2 * (3.0 * k1 + r2 * 5.0 * k2);
+                let flattest = if k2 > 0.0 { (-3.0 * k1 / (10.0 * k2)).clamp(0.0, 1.0) } else { 0.0 };
+                if slope(flattest) <= 0.0 || slope(1.0) <= 0.0 {
+                    return Err(Error::new(format!(
+                        "Scene3D: lens k1 {k1} and k2 {k2} fold the picture over itself; bring them closer to 0"
+                    )));
+                }
+            }
+            Self::Panini { amount } => {
+                if !(0.0..=1.0).contains(&amount) {
+                    return Err(Error::new(format!("Scene3D: lens amount must be from 0 to 1, not {amount}")));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct Dof {
     pub focus_distance: f32,
     pub aperture: f32,
     pub max_blur: f32,
+    pub blades: u32,
+    pub blade_rotation: f32,
+    pub squeeze: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct GodRays {
+    pub position: Vec3,
+    pub intensity: f32,
+    pub decay: f32,
+    pub samples: u32,
+}
+
+impl Default for GodRays {
+    fn default() -> Self {
+        Self { position: Vec3::ZERO, intensity: 1.0, decay: 0.97, samples: 64 }
+    }
+}
+
+impl GodRays {
+    fn check(&self) -> Result<()> {
+        if !self.position.is_finite() {
+            return Err(Error::new("Scene3D: godRays position must be finite"));
+        }
+        if !(self.intensity.is_finite() && self.intensity >= 0.0) {
+            return Err(Error::new(format!("Scene3D: godRays intensity must be 0 or more, not {}", self.intensity)));
+        }
+        if !(0.0..=1.0).contains(&self.decay) {
+            return Err(Error::new(format!("Scene3D: godRays decay must be from 0 to 1, not {}", self.decay)));
+        }
+        if !(1..=256).contains(&self.samples) {
+            return Err(Error::new(format!("Scene3D: godRays samples must be from 1 to 256, not {}", self.samples)));
+        }
+        Ok(())
+    }
 }
 
 impl Default for Dof {
     fn default() -> Self {
-        Self { focus_distance: 5.0, aperture: 0.05, max_blur: 0.02 }
+        Self { focus_distance: 5.0, aperture: 1.0, max_blur: 0.02, blades: 0, blade_rotation: 0.0, squeeze: 1.0 }
     }
 }
 
@@ -1557,6 +1770,15 @@ impl Dof {
                 "Scene3D: dof maxBlur must be finite and from 0 to 0.1, not {}",
                 self.max_blur
             )));
+        }
+        if !(self.blades == 0 || (3..=16).contains(&self.blades)) {
+            return Err(Error::new(format!("Scene3D: dof blades must be 0 or from 3 to 16, not {}", self.blades)));
+        }
+        if !self.blade_rotation.is_finite() {
+            return Err(Error::new("Scene3D: dof bladeRotation must be a finite number"));
+        }
+        if !(1.0..=4.0).contains(&self.squeeze) {
+            return Err(Error::new(format!("Scene3D: dof squeeze must be from 1 to 4, not {}", self.squeeze)));
         }
         Ok(())
     }
@@ -1709,10 +1931,43 @@ impl MotionBlur {
     }
 }
 
+pub const MAX_PATH_SAMPLES: u32 = 4096;
+pub const MAX_PATH_BOUNCES: u32 = 16;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct PathTrace {
+    pub samples: u32,
+    pub bounces: u32,
+    pub seed: u32,
+    pub denoise: bool,
+    pub caustics: bool,
+}
+
+impl Default for PathTrace {
+    fn default() -> Self {
+        Self { samples: 64, bounces: 4, seed: 0, denoise: false, caustics: false }
+    }
+}
+
+impl PathTrace {
+    pub(crate) fn check(&self) -> Result<()> {
+        for (name, value, limit) in
+            [("samples", self.samples, MAX_PATH_SAMPLES), ("bounces", self.bounces, MAX_PATH_BOUNCES)]
+        {
+            if !(1..=limit).contains(&value) {
+                return Err(Error::new(format!("Scene3D: quality {name} must be from 1 to {limit}, not {value}")));
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct Scene {
     pub camera: Camera,
+    pub layout_height: Option<f32>,
     pub background: Option<Vec4>,
     pub environment: Environment,
     pub env_map: Option<Arc<EnvMap>>,
@@ -1722,6 +1977,7 @@ pub struct Scene {
     pub background_rotation: Option<f32>,
     pub background_blurriness: f32,
     pub lights: Vec<Light>,
+    pub gobos: Vec<Arc<Texture>>,
     pub shadows: bool,
     pub antialias: u32,
     pub objects: Vec<Object>,
@@ -1731,14 +1987,20 @@ pub struct Scene {
     pub bloom: Option<Bloom>,
     pub ssao: Option<Ssao>,
     pub dof: Option<Dof>,
+    pub god_rays: Option<GodRays>,
+    pub lens: Option<LensBend>,
     pub post: Option<PostFx>,
     pub motion_blur: Option<MotionBlur>,
+    pub output: Output,
+    pub object_ids: Vec<u8>,
+    pub path: Option<PathTrace>,
 }
 
 impl Default for Scene {
     fn default() -> Self {
         Self {
             camera: Camera::default(),
+            layout_height: None,
             background: None,
             environment: Environment::Studio,
             env_map: None,
@@ -1748,6 +2010,7 @@ impl Default for Scene {
             background_rotation: None,
             background_blurriness: 0.0,
             lights: Vec::new(),
+            gobos: Vec::new(),
             shadows: false,
             antialias: 2,
             objects: Vec::new(),
@@ -1757,13 +2020,26 @@ impl Default for Scene {
             bloom: None,
             ssao: None,
             dof: None,
+            god_rays: None,
+            lens: None,
             post: None,
             motion_blur: None,
+            output: Output::Color,
+            object_ids: Vec::new(),
+            path: None,
         }
     }
 }
 
 impl Scene {
+    pub(crate) fn layout_height_drawn_at(&self, drawn: u32, height: u32) -> Option<f32> {
+        self.layout_height.map(|layout| drawn as f32 / (height as f32 / layout))
+    }
+
+    pub fn traced_path(&self) -> Option<PathTrace> {
+        self.path.filter(|_| self.output == Output::Color)
+    }
+
     pub(crate) fn check_sky(&self) -> Result<()> {
         if let Some(angle) = self.background_rotation
             && !angle.is_finite()
@@ -1775,6 +2051,14 @@ impl Scene {
                 "Scene3D: backgroundBlurriness must be from 0 to 1, not {}",
                 self.background_blurriness
             )));
+        }
+        if let Some(rays) = self.god_rays {
+            rays.check()?;
+            if self.background.is_none() && !(self.background_environment && self.env_map.is_some()) {
+                return Err(Error::new(
+                    "Scene3D: godRays needs a background colour or background=\"environment\" to make beams",
+                ));
+            }
         }
         Ok(())
     }

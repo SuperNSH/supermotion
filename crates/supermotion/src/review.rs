@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     ffi::OsStr,
     fs::File,
     io::BufReader,
@@ -8,19 +8,21 @@ use std::{
     time::Duration,
 };
 
-use nsh_core::TextAlign;
+use nsh_core::{BlendMode, TextAlign};
 use nsh_media::{DecoderKill, Decoders, Frame, FrameSize, VideoSource, decode_mono, media_info, write_png};
-use nsh_render::{FontRegistry, Gpu, ImageStore, SkiaTextLayout, StillSvg};
-use nsh_scene::display::{Affine, DisplayItem, DisplayList, Rect, Rgba, Size, TextItem};
+use nsh_render::{FontRegistry, Gpu, ImageStore, SkiaTextLayout, StillSvg, emoji_font_advice};
+use nsh_scene::display::{Affine, DisplayItem, DisplayList, LayerBlend, Paint, Rect, Rgba, Size, TextItem};
 use serde_json::Value;
 
 use crate::{
     AudioClip, Cancel, Crop, DriverOptions, Error, Extensions, FrameRange,
     app_log::Warnings,
     assets::AssetResolver,
-    bundle::{CompileOptions, app_root, compile_with},
+    bundle::{Bundle, CompileOptions, app_root, compile_with},
     driver::CompositionMeta,
+    flash::FlashScreen,
     ignored,
+    reading_speed::{self, DEFAULT_MAX_CPS},
     render::{
         ANIMATED_SVG, ANIMATED_SVG_FIX, FramePainter, MAX_CONCURRENCY, RenderJob, RenderSummary, Renderer, StepSetup,
         Stepper, left_out, render as render_video, resolve_media,
@@ -28,6 +30,7 @@ use crate::{
     studio_edits::{self, EditDocument, Stage, StageSetup, props_over_studio},
     timespec::{Loader, TimeList, TimeRange, Timeline},
     tsx_scan::{self, SourceFile},
+    unknown_props,
 };
 
 pub const DEFAULT_SCALE: f32 = 0.25;
@@ -56,6 +59,8 @@ const SILENCE_RATE: u32 = 8000;
 const SILENT_PEAK: f32 = 1e-4;
 const SNAPSHOT_PAD: f32 = 24.0;
 const ID_COLORS: [[u8; 3]; 4] = [[255, 64, 129], [0, 230, 118], [41, 182, 246], [255, 214, 0]];
+const ONE_TEXT: &str = "supermotion:text";
+const SCENE_OF: &str = "supermotion:scene:";
 const SMALL_TEXT_SHARE: f32 = 0.02;
 const MIN_CONTRAST: f64 = 3.0;
 const VISIBLE_OPACITY: f32 = 0.05;
@@ -434,7 +439,10 @@ pub struct CheckOptions {
     pub safe_area: bool,
     pub caption_zone: Option<f32>,
     pub snapshots: Option<PathBuf>,
+    pub max_cps: Option<f64>,
 }
+
+pub use crate::bake::BakeReport;
 
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
@@ -447,6 +455,8 @@ pub struct CheckReport {
     pub checked: FrameRange,
     pub step: u32,
     pub findings: Vec<Finding>,
+    pub notes: Vec<String>,
+    pub bakes: Vec<BakeReport>,
 }
 
 impl CheckReport {
@@ -477,7 +487,32 @@ pub(crate) fn check_watched(
     keep_going: &mut dyn FnMut(u32, u32) -> bool,
 ) -> Result<CheckReport, Error> {
     let warnings = Warnings::collect();
-    let mut session = Session::open(source)?;
+    let (bundle, files) = Session::compile(source)?;
+    let unknown = unknown_props::findings(&files);
+    let report = Session::start(source, &bundle, files)
+        .and_then(|session| check_frames(source, options, keep_going, &warnings, session, &unknown));
+    report.map_err(|error| with_unknown_props(error, &unknown))
+}
+
+fn with_unknown_props(error: Error, unknown: &[Finding]) -> Error {
+    let Error::Engine(mut message) = error else {
+        return error;
+    };
+    for finding in unknown {
+        let location = finding.location.as_deref().unwrap_or_default();
+        message.push_str(&format!("\n{} {location}: {}", finding.code, finding.message));
+    }
+    Error::Engine(message)
+}
+
+fn check_frames(
+    source: &Source,
+    options: &CheckOptions,
+    keep_going: &mut dyn FnMut(u32, u32) -> bool,
+    warnings: &Warnings,
+    mut session: Session,
+    unknown: &[Finding],
+) -> Result<CheckReport, Error> {
     let total = session.total();
     if total == 0 {
         return Err(Error::invalid("the composition has no frames to check"));
@@ -493,6 +528,7 @@ pub(crate) fn check_watched(
     let mut ledger = Ledger::new(step, checked.end);
     let mut text = TextChecker::new(session.fonts.clone());
     let mut reading = Reading::default();
+    let mut flashes = (step == 1).then(FlashScreen::default);
     let mut blank = Vec::with_capacity(sampled.len());
     let mut hashes = Vec::with_capacity(sampled.len());
     let mut blocks = Vec::with_capacity(sampled.len());
@@ -514,6 +550,9 @@ pub(crate) fn check_watched(
             first_black = is_black(&image);
         }
         grid = grid_of(image.size());
+        if let Some(screen) = &mut flashes {
+            screen.see(index, &image);
+        }
         blank.push(is_blank(&image));
         hashes.push(*blake3::hash(image.data()).as_bytes());
         blocks.push(previous.as_ref().map_or([0.0; CELLS], |prior| block_changes(prior, &image)));
@@ -564,7 +603,16 @@ pub(crate) fn check_watched(
     audio_findings(&session.audio_clips(), &session.stepper.assets(), f64::from(total) / fps, fps, &mut findings);
     findings.extend(left_out_findings(|kind| session.stepper.views_left_out(kind)));
     findings.extend(ignored::findings(&warnings.take(), &session.files, &source.entry));
+    findings.extend_from_slice(unknown);
     findings.extend(session.stepper.still_svgs().into_iter().map(still_svg_finding));
+    findings
+        .extend(reading_speed::findings(&session.stepper.caption_pages(), options.max_cps.unwrap_or(DEFAULT_MAX_CPS)));
+    let mut notes = Vec::new();
+    match &flashes {
+        Some(screen) => findings.extend(screen.findings(fps, meta.width, meta.height)),
+        None => notes.push("the flash screen (MOTION_W018) needs every frame, so --every skipped it".to_owned()),
+    }
+    let bakes = session.stepper.bake_reports().to_vec();
     drop(session);
     for finding in &mut findings {
         if finding.fix.is_none() {
@@ -584,6 +632,8 @@ pub(crate) fn check_watched(
         checked,
         step,
         findings,
+        notes,
+        bakes,
     })
 }
 
@@ -1062,17 +1112,60 @@ struct Zones {
     caption_zone: Option<f32>,
 }
 
+#[derive(Clone)]
+struct Holder {
+    layer: usize,
+    node: u32,
+    name: Arc<str>,
+}
+
+impl Holder {
+    fn overlaps_by_design(&self, other: &Self) -> bool {
+        let same_node = self.node == other.node;
+        self.layer == other.layer
+            && self.name == other.name
+            && if same_node { &*self.name == ONE_TEXT } else { self.name.starts_with(SCENE_OF) }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Panel {
+    order: (usize, usize),
+    area: Edges,
+    mask: Option<Mask>,
+}
+
 struct Visible {
     text: String,
     node: Option<String>,
     opacity: f32,
     bounds: Option<Edges>,
+    holders: Vec<Holder>,
+    order: (usize, usize),
+    panels: Vec<Panel>,
+    masks: Vec<Mask>,
 }
 
 impl Visible {
+    fn overlaps_by_design(&self, other: &Self) -> bool {
+        self.holders.iter().any(|a| other.holders.iter().any(|b| a.overlaps_by_design(b)))
+    }
+
+    fn hidden_under(&self, other: &Self, shared: Edges) -> bool {
+        self.panels
+            .iter()
+            .any(|panel| panel.order < other.order && panel.area.contains(shared) && covers(panel, &other.masks))
+    }
+
     fn node(&self) -> String {
         self.node.clone().unwrap_or_else(|| node_name(&self.text))
     }
+}
+
+type Mask = (usize, usize);
+
+fn covers(panel: &Panel, masks: &[Mask]) -> bool {
+    panel.mask.is_none_or(|mask| masks.contains(&mask))
 }
 
 fn check_text(
@@ -1107,6 +1200,10 @@ fn check_text(
                 node: place.node.clone(),
                 opacity: place.opacity,
                 bounds: shown_ink.or(shown),
+                holders: place.holders.clone(),
+                order: place.order,
+                panels: place.panels.iter().map(|panel| Panel { area: panel.area.scaled(unit), ..*panel }).collect(),
+                masks: place.masks.clone(),
             });
         }
         if place.size < SMALL_TEXT_SHARE * canvas.height {
@@ -1128,12 +1225,14 @@ fn check_text(
                 .collect::<Vec<_>>()
                 .join(", ");
             let message = format!("no registered or bundled font draws {codes}");
-            ledger.note(frame, Note::warning(W_GLYPH, message).node(node.clone()).detail(codes).region(shown));
+            let mut note = Note::warning(W_GLYPH, message).node(node.clone()).detail(codes).region(shown);
+            note.fix = missing.iter().find_map(|&character| emoji_font_advice(character)).map(str::to_owned);
+            ledger.note(frame, note);
         }
         let (Some(bounds), Some(visible_area)) = (place.bounds, on_canvas) else {
             continue;
         };
-        let sides = clipped_sides(bounds, place.clip, canvas.width, canvas.height);
+        let sides = clipped_sides(place.ink_bounds.unwrap_or(bounds), place.clip, canvas.width, canvas.height);
         if !sides.is_empty() {
             let detail = sides.iter().map(|(side, _)| *side).collect::<Vec<_>>().join(",");
             let described =
@@ -1177,7 +1276,13 @@ fn check_text(
             );
             ledger.note(frame, Note::warning(W_CAPTION_ZONE, message).node(node.clone()).region(shown).fix(fix));
         }
+        let behind_a_panel = |panel: &Panel| {
+            covers(panel, &place.masks)
+                && f64::from(panel.area.intersect(visible_area).area())
+                    >= DOMINANT_SHARE * f64::from(visible_area.area())
+        };
         if place.opacity >= OPAQUE_TEXT
+            && !place.panels.iter().any(behind_a_panel)
             && let Some(color) = place.color
             && color.a == 255
             && let Some((ratio, background)) = contrast_over(image, visible_area, scale, color)
@@ -1232,7 +1337,13 @@ fn overlaps(visible: &[Visible]) -> Vec<(usize, usize, Edges)> {
             if a.text == b.text || a.opacity < OVERLAP_OPACITY || b.opacity < OVERLAP_OPACITY {
                 continue;
             }
+            if a.overlaps_by_design(b) {
+                continue;
+            }
             let shared = ab.intersect(bb);
+            if a.hidden_under(b, shared) || b.hidden_under(a, shared) {
+                continue;
+            }
             let smaller = ab.area().min(bb.area());
             if smaller > 0.0
                 && shared.right - shared.left > OVERLAP_MIN_PX
@@ -1510,7 +1621,7 @@ fn contrast(first: f64, second: f64) -> f64 {
     (lighter + 0.05) / (darker + 0.05)
 }
 
-fn node_name(text: &str) -> String {
+pub(crate) fn node_name(text: &str) -> String {
     let line = text.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or("");
     let mut name: String = line.chars().take(NODE_CHARS).collect();
     if line.chars().count() > NODE_CHARS {
@@ -1556,6 +1667,27 @@ impl Xf {
             e: self.a * inner.e + self.c * inner.f + self.e,
             f: self.b * inner.e + self.d * inner.f + self.f,
         }
+    }
+
+    pub(crate) fn inverse(self) -> Option<Xf> {
+        let determinant = self.a * self.d - self.b * self.c;
+        let linear = Xf {
+            a: self.d / determinant,
+            b: -self.b / determinant,
+            c: -self.c / determinant,
+            d: self.a / determinant,
+            e: 0.0,
+            f: 0.0,
+        };
+        let inverse = linear.compose(Xf::translate(-self.e, -self.f));
+        [inverse.a, inverse.b, inverse.c, inverse.d, inverse.e, inverse.f]
+            .iter()
+            .all(|value| value.is_finite())
+            .then_some(inverse)
+    }
+
+    fn is_upright(self) -> bool {
+        (self.b == 0.0 && self.c == 0.0) || (self.a == 0.0 && self.d == 0.0)
     }
 
     fn vertical_scale(self) -> f32 {
@@ -1617,6 +1749,10 @@ impl Edges {
         }
     }
 
+    fn contains(self, inner: Edges) -> bool {
+        self.left <= inner.left && self.top <= inner.top && self.right >= inner.right && self.bottom >= inner.bottom
+    }
+
     fn area(self) -> f32 {
         (self.right - self.left).max(0.0) * (self.bottom - self.top).max(0.0)
     }
@@ -1649,18 +1785,43 @@ fn crop_frame(image: &Frame, area: Edges, ratio: f32) -> Result<Frame, Error> {
 }
 
 #[derive(Clone, Copy)]
-struct Pose {
-    xf: Xf,
+pub(crate) struct Pose {
+    pub(crate) xf: Xf,
     clip: Option<Edges>,
-    exact: bool,
+    pub(crate) exact: bool,
+    plain: bool,
     alpha: f32,
 }
 
 impl Pose {
-    const ROOT: Pose = Pose { xf: Xf::IDENTITY, clip: None, exact: true, alpha: 1.0 };
+    const ROOT: Pose = Pose { xf: Xf::IDENTITY, clip: None, exact: true, plain: true, alpha: 1.0 };
 
     fn clip_to(&mut self, edges: Edges) {
         self.clip = Some(self.clip.map_or(edges, |clip| clip.intersect(edges)));
+    }
+
+    fn opaque_areas(&self, item: &DisplayItem) -> Vec<Edges> {
+        if !(self.exact && self.plain && self.xf.is_upright() && self.alpha >= 1.0) {
+            return Vec::new();
+        }
+        let rects = match item {
+            DisplayItem::FillRect { rect, paint } if is_opaque(paint) => vec![*rect],
+            DisplayItem::FillRRect { rect, radii, paint } if is_opaque(paint) => {
+                let corner = [radii.top_left, radii.top_right, radii.bottom_right, radii.bottom_left];
+                let corner = corner.into_iter().fold(0.0, f32::max);
+                vec![
+                    Rect::new(rect.x + corner, rect.y, rect.width - 2.0 * corner, rect.height),
+                    Rect::new(rect.x, rect.y + corner, rect.width, rect.height - 2.0 * corner),
+                ]
+            }
+            _ => return Vec::new(),
+        };
+        let inside = rects.into_iter().filter(|rect| rect.width > 0.0 && rect.height > 0.0);
+        inside
+            .map(|rect| self.xf.edges(rect))
+            .map(|edges| self.clip.map_or(edges, |clip| edges.intersect(clip)))
+            .filter(|edges| edges.area() > 0.0)
+            .collect()
     }
 }
 
@@ -1673,6 +1834,20 @@ struct TextPlace {
     bounds: Option<Edges>,
     ink_bounds: Option<Edges>,
     clip: Option<Edges>,
+    holders: Vec<Holder>,
+    order: (usize, usize),
+    panels: Vec<Panel>,
+    masks: Vec<Mask>,
+}
+
+fn is_opaque(paint: &Paint) -> bool {
+    let stops = match paint {
+        Paint::Solid(color) => return color.a == 255,
+        Paint::Linear(gradient) => &gradient.stops,
+        Paint::Radial(gradient) => &gradient.stops,
+        Paint::Conic(gradient) => &gradient.stops,
+    };
+    !stops.is_empty() && stops.iter().all(|stop| stop.color.a == 255)
 }
 
 impl TextPlace {
@@ -1680,7 +1855,7 @@ impl TextPlace {
         self.node.clone().unwrap_or_else(|| node_name(&self.text))
     }
 
-    fn new(item: &TextItem, pose: Pose, node: Option<String>) -> Self {
+    fn new(item: &TextItem, pose: Pose, node: Option<String>, holders: Vec<Holder>, order: (usize, usize)) -> Self {
         let color = text_color(item);
         let bounds = pose
             .exact
@@ -1696,8 +1871,58 @@ impl TextPlace {
             bounds,
             ink_bounds,
             clip: pose.clip,
+            holders,
+            order,
+            panels: Vec::new(),
+            masks: Vec::new(),
         }
     }
+}
+
+struct Masks {
+    inside: Vec<Vec<usize>>,
+    drawing: Vec<bool>,
+}
+
+fn masks_of(list: &DisplayList) -> Masks {
+    let items = list.items();
+    let mut open: Vec<(usize, bool)> = Vec::new();
+    let mut masked = BTreeSet::new();
+    let mut groups = Vec::with_capacity(items.len());
+    let mut drawing = Vec::with_capacity(items.len());
+    let mut unbounded = false;
+    for (index, item) in items.iter().enumerate() {
+        match item {
+            DisplayItem::SaveLayerBlend { blend: LayerBlend::DestinationIn, .. } => {
+                match open.last() {
+                    Some(&(layer, _)) => {
+                        masked.insert(layer);
+                    }
+                    None => unbounded = true,
+                }
+                open.push((index, true));
+            }
+            DisplayItem::Save
+            | DisplayItem::SaveLayerAlpha { .. }
+            | DisplayItem::SaveLayerBlend { .. }
+            | DisplayItem::SaveLayerFilter { .. }
+            | DisplayItem::SaveLayerShader { .. }
+            | DisplayItem::BackdropFilter { .. } => open.push((index, false)),
+            DisplayItem::Restore | DisplayItem::RestoreLayer => {
+                open.pop();
+            }
+            _ => {}
+        }
+        groups.push(open.iter().map(|&(layer, _)| layer).collect::<Vec<_>>());
+        drawing.push(open.iter().any(|&(_, mask)| mask));
+    }
+    if unbounded {
+        drawing.fill(true);
+    }
+    for open in &mut groups {
+        open.retain(|layer| masked.contains(layer));
+    }
+    Masks { inside: groups, drawing }
 }
 
 fn text_ink_rect(item: &TextItem) -> Rect {
@@ -1761,15 +1986,33 @@ pub(crate) fn split_text(item: &TextItem) -> Option<SplitText<'_>> {
     split.then_some((item.text.text.as_str(), item.origin.x, item.origin.y))
 }
 
-fn text_places(list: &DisplayList, node: Option<&str>) -> Vec<TextPlace> {
+fn holders_of(list: &DisplayList, item: usize, layer: usize) -> Vec<Holder> {
+    let holding = list.named().iter().filter(|named| named.items.contains(&item));
+    holding.map(|named| Holder { layer, node: named.id, name: Arc::clone(&named.name) }).collect()
+}
+
+fn text_places(list: &DisplayList, layer: usize, node: Option<&str>) -> Vec<TextPlace> {
     let mut places: Vec<TextPlace> = Vec::new();
     let mut last = None;
-    placed(list, |item, pose| {
+    let masks = masks_of(list);
+    placed(list, |index, item, pose| {
+        let order = (layer, index);
+        if !masks.drawing[index] {
+            for area in pose.opaque_areas(item) {
+                for place in places.iter_mut() {
+                    if place.bounds.is_some_and(|bounds| bounds.intersect(area).area() > 0.0) {
+                        let mask = masks.inside[index].last().map(|&mask| (layer, mask));
+                        place.panels.push(Panel { order, area, mask });
+                    }
+                }
+            }
+        }
         let DisplayItem::Text(text) = item else { return };
         if text.outline.is_some() {
             return;
         }
-        let place = TextPlace::new(text, pose, node.map(str::to_owned));
+        let mut place = TextPlace::new(text, pose, node.map(str::to_owned), holders_of(list, index, layer), order);
+        place.masks = masks.inside[index].iter().map(|&mask| (layer, mask)).collect();
         let split = split_text(text);
         match places.last_mut().filter(|_| split.is_some() && split == last) {
             Some(shown) if place.opacity > shown.opacity => *shown = place,
@@ -1781,29 +2024,43 @@ fn text_places(list: &DisplayList, node: Option<&str>) -> Vec<TextPlace> {
     places
 }
 
-fn placed<'a>(list: &'a DisplayList, mut visit: impl FnMut(&'a DisplayItem, Pose)) {
+pub(crate) fn placed<'a>(list: &'a DisplayList, mut visit: impl FnMut(usize, &'a DisplayItem, Pose)) {
     let mut saved: Vec<Pose> = Vec::new();
     let mut pose = Pose::ROOT;
-    for item in list.items() {
+    for (index, item) in list.items().iter().enumerate() {
         match item {
-            DisplayItem::SaveLayerAlpha { alpha } | DisplayItem::SaveLayerBlend { alpha, .. } => {
+            DisplayItem::SaveLayerAlpha { alpha } => {
                 saved.push(pose);
                 pose.alpha *= alpha.clamp(0.0, 1.0);
             }
-            DisplayItem::Save
-            | DisplayItem::SaveLayerFilter { .. }
+            DisplayItem::SaveLayerBlend { alpha, blend } => {
+                saved.push(pose);
+                pose.alpha *= alpha.clamp(0.0, 1.0);
+                pose.plain &= *blend == LayerBlend::Css(BlendMode::Normal);
+            }
+            DisplayItem::Save => saved.push(pose),
+            DisplayItem::SaveLayerFilter { .. }
             | DisplayItem::SaveLayerShader { .. }
-            | DisplayItem::BackdropFilter { .. } => saved.push(pose),
+            | DisplayItem::BackdropFilter { .. } => {
+                saved.push(pose);
+                pose.plain = false;
+            }
             DisplayItem::Restore | DisplayItem::RestoreLayer => pose = saved.pop().unwrap_or(pose),
             DisplayItem::Translate { x, y } => pose.xf = pose.xf.compose(Xf::translate(*x, *y)),
             DisplayItem::Concat(matrix) => match matrix.affine() {
                 Some(affine) => pose.xf = pose.xf.compose(Xf::from_affine(affine)),
                 None => pose.exact = false,
             },
-            DisplayItem::ClipRect(rect) => pose.clip_to(pose.xf.edges(*rect)),
-            DisplayItem::ClipRRect { rect, .. } => pose.clip_to(pose.xf.edges(*rect)),
+            DisplayItem::ClipRect(rect) => {
+                pose.plain &= pose.xf.is_upright();
+                pose.clip_to(pose.xf.edges(*rect));
+            }
+            DisplayItem::ClipRRect { rect, .. } => {
+                pose.plain = false;
+                pose.clip_to(pose.xf.edges(*rect));
+            }
             DisplayItem::ClipPath { .. } => pose.exact = false,
-            other => visit(other, pose),
+            other => visit(index, other, pose),
         }
     }
 }
@@ -1820,7 +2077,7 @@ pub struct ElementId {
 pub(crate) fn element_boxes(list: &DisplayList) -> Vec<(&'static str, String, Edges)> {
     let mut boxes = Vec::new();
     let mut boxed = None;
-    placed(list, |item, pose| {
+    placed(list, |_, item, pose| {
         let split = match item {
             DisplayItem::Text(text) => split_text(text),
             _ => None,
@@ -1980,6 +2237,11 @@ struct Session {
 
 impl Session {
     fn open(source: &Source) -> Result<Self, Error> {
+        let (bundle, files) = Self::compile(source)?;
+        Self::start(source, &bundle, files)
+    }
+
+    fn compile(source: &Source) -> Result<(Bundle, Vec<SourceFile>), Error> {
         if !(source.scale.is_finite() && source.scale > 0.0) {
             return Err(Error::invalid(format!("scale must be positive, got {}", source.scale)));
         }
@@ -1987,12 +2249,16 @@ impl Session {
             CompileOptions { extensions: source.extensions.clone(), fps: source.fps, ..CompileOptions::default() };
         let bundle = compile_with(&source.entry, &options)?;
         let files = tsx_scan::read_all(&bundle.user_files, &app_root(bundle.entry())?);
+        Ok((bundle, files))
+    }
+
+    fn start(source: &Source, bundle: &Bundle, files: Vec<SourceFile>) -> Result<Self, Error> {
         let gpu = Gpu::lazy();
         let images = ImageStore::default();
         let decoders = DecoderKill::default();
         let props = props_over_studio(source.studio.as_ref(), source.props.clone());
         let stepper = Stepper::start(
-            &bundle,
+            bundle,
             StepSetup {
                 scale: source.scale,
                 props: props.as_ref(),
@@ -2066,8 +2332,8 @@ impl Session {
     fn overlay(&mut self, frame: u32, canvas: Size, places: &mut Vec<TextPlace>) -> Result<DisplayList, Error> {
         let mut overlay = DisplayList::new(canvas, self.scale, Rgba::TRANSPARENT);
         let Some(studio) = &mut self.studio else { return Ok(overlay) };
-        for (name, part) in studio.each(frame)? {
-            places.extend(text_places(&part, Some(&name)));
+        for (index, (name, part)) in studio.each(frame)?.into_iter().enumerate() {
+            places.extend(text_places(&part, index + 1, Some(&name)));
             for item in part.items() {
                 overlay.push(item.clone());
             }
@@ -2088,7 +2354,7 @@ impl Session {
         let Some((list, _)) = stepped.parts.first() else {
             return Err(Error::engine(format!("frame {index} has no display list")));
         };
-        let mut places = text_places(list, None);
+        let mut places = text_places(list, 0, None);
         let overlay = self.overlay(index, list.size(), &mut places)?;
         let stepped = if overlay.is_empty() { stepped } else { studio_edits::stepped_with(&stepped, &overlay) };
         let image = self.painter.paint(&stepped)?;
@@ -2760,7 +3026,17 @@ mount(() => <Composition id="moving" width={120} height={60} fps={30} durationIn
     }
 
     fn shown(text: &str, opacity: f32, left: f32, top: f32, right: f32, bottom: f32) -> Visible {
-        Visible { text: text.to_owned(), node: None, opacity, bounds: Some(Edges { left, top, right, bottom }) }
+        let bounds = Some(Edges { left, top, right, bottom });
+        Visible {
+            text: text.to_owned(),
+            node: None,
+            opacity,
+            bounds,
+            holders: Vec::new(),
+            order: (0, 0),
+            panels: Vec::new(),
+            masks: Vec::new(),
+        }
     }
 
     #[test]
@@ -2937,6 +3213,7 @@ mount(() => <Composition id="moving" width={120} height={60} fps={30} durationIn
             pitch_semitones: 0.0,
             lowpass_hz: None,
             highpass_hz: None,
+            effects: None,
         }
     }
 
@@ -2992,6 +3269,7 @@ mount(() => <Composition id="moving" width={120} height={60} fps={30} durationIn
             pitch_semitones: 0.0,
             lowpass_hz: None,
             highpass_hz: None,
+            effects: None,
         };
         let mut findings = Vec::new();
         audio_findings(std::slice::from_ref(&clip), &assets, 1.0, 10.0, &mut findings);
@@ -3047,6 +3325,47 @@ mount(() => <Composition id="overlap" width={200} height={100} fps={10} duration
         )
         .expect("entry");
         entry
+    }
+
+    fn wipe_overlaps(upper: &str, above: &str) -> bool {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let entry = dir.path().join("wipe.tsx");
+        let code = r##"import { mount, Text } from "nsh";
+import { AbsoluteFill, Composition, Reveal } from "supermotion";
+
+const at = { position: "absolute", left: 20, top: 30, fontSize: 24, color: "#ffffff" } as const;
+
+mount(() => <Composition id="wipe" width={200} height={100} fps={10} durationInFrames={10} component={() =>
+  <AbsoluteFill style={{ backgroundColor: "#000000" }}>
+    <Text style={at}>Old look</Text>
+    <Reveal kind="right" durationInFrames={10} softness={0}>
+      UPPER
+    </Reveal>
+    ABOVE
+  </AbsoluteFill>} />);
+"##;
+        std::fs::write(&entry, code.replace("UPPER", upper).replace("ABOVE", above)).expect("entry");
+        let options = CheckOptions {
+            frames: Some("2..8".parse().expect("range")),
+            every: Some(Every::Frames(1)),
+            ..CheckOptions::default()
+        };
+        let report = check_with(&Source::new(&entry), &options).expect("check");
+        report.findings.iter().any(|finding| finding.code == E_OVERLAP)
+    }
+
+    #[test]
+    fn a_wipe_that_covers_the_lower_text_with_its_own_background_is_not_an_overlap() {
+        let covering =
+            r##"<AbsoluteFill style={{ backgroundColor: "#203040" }}><Text style={at}>New look</Text></AbsoluteFill>"##;
+        assert!(!wipe_overlaps(covering, ""));
+    }
+
+    #[test]
+    fn a_wipe_without_a_background_or_text_over_it_still_overlaps() {
+        assert!(wipe_overlaps("<Text style={at}>New look</Text>", ""));
+        let ground = r##"<AbsoluteFill style={{ backgroundColor: "#203040" }} />"##;
+        assert!(wipe_overlaps(ground, "<Text style={at}>New look</Text>"));
     }
 
     #[test]
@@ -3210,6 +3529,7 @@ mount(() => <Composition id="overlap" width={200} height={100} fps={10} duration
             pitch_semitones: 0.0,
             lowpass_hz: None,
             highpass_hz: None,
+            effects: None,
         };
         let mut findings = Vec::new();
         audio_findings(std::slice::from_ref(&clip), &assets, 1.0, 10.0, &mut findings);
@@ -3348,12 +3668,20 @@ mount(() => <Composition id="scene" width={{200}} height={{100}} fps={{10}} dura
                 node: None,
                 bounds: Some(Edges { left: 100.0, top: 40.0, right: 107.9, bottom: 50.0 }),
                 opacity: 1.0,
+                holders: Vec::new(),
+                order: (0, 0),
+                panels: Vec::new(),
+                masks: Vec::new(),
             },
             Visible {
                 text: "]".to_owned(),
                 node: None,
                 bounds: Some(Edges { left: 107.0, top: 40.0, right: 110.45, bottom: 50.0 }),
                 opacity: 1.0,
+                holders: Vec::new(),
+                order: (0, 0),
+                panels: Vec::new(),
+                masks: Vec::new(),
             },
         ];
         assert!(overlaps(&visible).is_empty(), "a 0.9px hinting sliver on a 1-char token is not a text collision");

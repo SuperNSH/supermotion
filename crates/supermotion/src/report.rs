@@ -55,6 +55,16 @@ pub(crate) fn still(summary: &StillSummary) -> Value {
     })
 }
 
+pub(crate) fn handout(output: &Path, frames: &[u32], seconds: f64) -> Value {
+    json!({
+        "type": "result",
+        "command": "handout",
+        "output": output.display().to_string(),
+        "frames": frames,
+        "seconds": seconds,
+    })
+}
+
 pub(crate) fn frames(summary: &FramesSummary) -> Value {
     json!({
         "type": "result",

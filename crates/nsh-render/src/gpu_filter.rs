@@ -1345,6 +1345,7 @@ mod tests {
             return;
         };
         let shared = lane.shared();
+        let _queue = shared.lock_queue();
         let (w, h) = (192u32, 160u32);
         let cm1 =
             [1.08, 0.0, 0.0, 0.0, 0.0, 0.0, 1.08, 0.0, 0.0, 0.0, 0.0, 0.0, 1.08, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0];
@@ -1411,6 +1412,7 @@ mod tests {
             return;
         };
         let shared = lane.shared();
+        let _queue = shared.lock_queue();
         let mut held = None;
         let atlas = prepare_atlas(shared, &mut held, (128, 64));
         let src = atlas.src_texture().clone();
@@ -1456,6 +1458,7 @@ mod tests {
             return;
         };
         let shared = lane.shared();
+        let _queue = shared.lock_queue();
         let filters = vec![
             LayerFilter::Blur { sigma: 10.0 },
             LayerFilter::DropShadow { offset_x: -12.5, offset_y: 18.0, sigma: 11.0, color: Rgba::new(0, 0, 0, 170) },

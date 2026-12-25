@@ -20,13 +20,25 @@ import {
   type PathInput,
   type PathPoint,
 } from "./path";
-import { scanSvg, type SvgViewBox } from "./svg";
+import { hatchPath, type HatchOptions } from "./hatch";
+import { scanSvg, type SvgShape, type SvgViewBox } from "./svg";
+import { emitArrowHead, emitRibbon, headLength, ribbonOf } from "./stroke";
 import { emitPath, fillAlpha, mapShape, paintShape } from "./svg-paint";
 
 export type ShapePoint = readonly [number, number];
 
+export type StrokeGradient = { readonly gradient: readonly string[] };
+
+export type StrokeTaper = { readonly start?: number; readonly end?: number };
+
+export type ArrowHead = "triangle";
+
 export type PathPaint = {
-  stroke?: string;
+  stroke?: string | StrokeGradient;
+  taper?: StrokeTaper;
+  widthProfile?: (at: number) => number;
+  arrowStart?: ArrowHead;
+  arrowEnd?: ArrowHead;
   fill?: string;
   strokeWidth?: number;
   draw?: number | (() => number);
@@ -54,6 +66,8 @@ export type MorphProps = ShapePaint & {
   to: PathInput;
   progress: number | (() => number);
 };
+
+export type HatchFillProps = Omit<PathProps, "fill"> & HatchOptions;
 
 export type SvgProps = {
   src: string | (() => string);
@@ -109,7 +123,10 @@ export type CheckmarkOptions = { x: number; y: number; width: number; height: nu
 type Box = { readonly left: number; readonly top: number; readonly width: number; readonly height: number };
 
 type ResolvedPaint = {
-  readonly stroke: string;
+  readonly stroke: string | StrokeGradient;
+  readonly halfAt: ((distance: number, length: number) => number) | null;
+  readonly arrowStart: boolean;
+  readonly arrowEnd: boolean;
   readonly fill: string;
   readonly strokeWidth: number;
   readonly cap: "butt" | "round" | "square";
@@ -125,6 +142,7 @@ const MAX_STAGGER = 0.08;
 const ROUGHNESS = 2;
 const CAPS: readonly string[] = ["butt", "round", "square"];
 const JOINS: readonly string[] = ["miter", "round", "bevel"];
+const ARROW_TRIM = 0.75;
 const NO_BOX: Box = { left: 0, top: 0, width: 0, height: 0 };
 
 function finiteOf(name: string, label: string, value: number): number {
@@ -173,14 +191,43 @@ function resolvePaint(name: string, paint: PathPaint): ResolvedPaint {
   if (!JOINS.includes(join)) throw new Error(`${name}: join must be miter, round or bevel, got ${join}`);
   const dash = paint.dash ?? [];
   for (const length of dash) atLeast(name, "dash", length, 0);
-  return { stroke, fill, strokeWidth, cap, join, dash: [...dash] };
+  if (typeof stroke !== "string" && !(stroke.gradient?.length >= 2)) {
+    throw new Error(`${name}: stroke.gradient needs 2 or more colours, got ${stroke.gradient?.length ?? 0}`);
+  }
+  const halfAt = widthsOf(name, paint, strokeWidth);
+  if (halfAt !== null && dash.length > 0) throw new Error(`${name}: dash cannot be used with taper or widthProfile`);
+  const arrowStart = arrowOf(name, "arrowStart", paint.arrowStart);
+  const arrowEnd = arrowOf(name, "arrowEnd", paint.arrowEnd);
+  return { stroke, fill, strokeWidth, cap, join, dash: [...dash], halfAt, arrowStart, arrowEnd };
+}
+
+function arrowOf(name: string, label: string, head: ArrowHead | undefined): boolean {
+  if (head === undefined) return false;
+  if (head !== "triangle") throw new Error(`${name}: ${label} must be triangle, got ${head}`);
+  return true;
+}
+
+function widthsOf(name: string, paint: PathPaint, strokeWidth: number): ResolvedPaint["halfAt"] {
+  const { taper, widthProfile } = paint;
+  if (taper === undefined && widthProfile === undefined) return null;
+  const start = atLeast(name, "taper.start", taper?.start ?? 0, 0);
+  const end = atLeast(name, "taper.end", taper?.end ?? 0, 0);
+  return (distance, length) => {
+    const factor = widthProfile === undefined ? 1 : widthProfile(distance / length);
+    if (!Number.isFinite(factor) || factor < 0) {
+      throw new Error(`${name}: widthProfile must return a finite number of at least 0, got ${factor}`);
+    }
+    const rise = start > 0 ? Math.min(1, distance / start) : 1;
+    const fall = end > 0 ? Math.min(1, Math.max(0, length - distance) / end) : 1;
+    return (strokeWidth / 2) * factor * rise * fall;
+  };
 }
 
 function paintPath(cx: CanvasRenderingContext2D, data: PathData, paint: ResolvedPaint, progress: number, box: Box): void {
   if (progress <= 0) return;
   cx.save();
   cx.translate(-box.left, -box.top);
-  const alpha = fillAlpha(progress, paint.stroke);
+  const alpha = fillAlpha(progress, typeof paint.stroke === "string" ? paint.stroke : "gradient");
   if (paint.fill !== "none" && alpha > 0) {
     cx.globalAlpha = alpha;
     cx.fillStyle = paint.fill;
@@ -188,24 +235,70 @@ function paintPath(cx: CanvasRenderingContext2D, data: PathData, paint: Resolved
     emitPath(cx, data);
     cx.fill();
   }
-  if (paint.stroke !== "none" && paint.strokeWidth > 0) {
-    const drawn = progress >= 1 ? data : subpath(data, 0, progress * pathLength(data));
-    cx.globalAlpha = 1;
-    cx.strokeStyle = paint.stroke;
+  if (stroked(paint)) paintStroke(cx, data, paint, progress);
+  cx.restore();
+}
+
+function stroked(paint: ResolvedPaint): boolean {
+  return paint.stroke !== "none" && paint.strokeWidth > 0;
+}
+
+function strokeInk(cx: CanvasRenderingContext2D, data: PathData, stroke: string | StrokeGradient) {
+  if (typeof stroke === "string") return stroke;
+  const first = pointAtLength(data, 0);
+  let last = pointAtLength(data, pathLength(data));
+  let from = first;
+  if (Math.hypot(last.x - first.x, last.y - first.y) < 1e-6) {
+    const bounds = pathBounds(data);
+    from = { x: bounds.x, y: first.y };
+    last = { x: bounds.x + bounds.width, y: first.y };
+  }
+  const ink = cx.createLinearGradient(from.x, from.y, last.x, last.y);
+  stroke.gradient.forEach((color, index) => ink.addColorStop(index / (stroke.gradient.length - 1), color));
+  return ink;
+}
+
+function paintStroke(cx: CanvasRenderingContext2D, data: PathData, paint: ResolvedPaint, progress: number): void {
+  const total = pathLength(data);
+  if (total === 0 && (typeof paint.stroke !== "string" || paint.arrowStart || paint.arrowEnd)) return;
+  const head = headLength(paint.strokeWidth);
+  const drawn = progress * total;
+  const from = paint.arrowStart ? head * ARROW_TRIM : 0;
+  const to = paint.arrowEnd ? drawn - head * ARROW_TRIM : drawn;
+  const ink = strokeInk(cx, data, paint.stroke);
+  cx.globalAlpha = 1;
+  cx.fillStyle = ink;
+  if (paint.halfAt !== null) {
+    cx.beginPath();
+    emitRibbon(cx, ribbonOf(data, paint.halfAt), from, to, paint.cap);
+    cx.fill();
+  } else if (from === 0 || to > from) {
+    const whole = from === 0 && to >= total;
+    cx.strokeStyle = ink;
     cx.lineWidth = paint.strokeWidth;
     cx.lineCap = paint.cap;
     cx.lineJoin = paint.join;
     cx.setLineDash(paint.dash);
     cx.beginPath();
-    emitPath(cx, drawn);
+    emitPath(cx, whole ? data : subpath(data, Math.min(from, total), Math.max(0, to)));
     cx.stroke();
   }
-  cx.restore();
+  if (!paint.arrowStart && !paint.arrowEnd) return;
+  cx.beginPath();
+  if (paint.arrowStart) emitArrowHead(cx, data, 0, -1, head);
+  if (paint.arrowEnd) emitArrowHead(cx, data, drawn, 1, head);
+  cx.fill();
 }
 
 function boxOf(data: PathData, paint: ResolvedPaint): Box {
   const bounds = pathBounds(data);
-  const pad = paint.stroke === "none" ? 0 : paint.strokeWidth;
+  let pad = paint.stroke === "none" ? 0 : paint.strokeWidth;
+  if (stroked(paint)) {
+    if (paint.halfAt !== null) {
+      for (const line of ribbonOf(data, paint.halfAt)) for (const sample of line.samples) pad = Math.max(pad, 2 * sample.half);
+    }
+    if (paint.arrowStart || paint.arrowEnd) pad = Math.max(pad, 1.25 * headLength(paint.strokeWidth));
+  }
   return { left: bounds.x - pad, top: bounds.y - pad, width: bounds.width + 2 * pad, height: bounds.height + 2 * pad };
 }
 
@@ -273,6 +366,18 @@ export function Morph(props: MorphProps) {
   return <Path {...props} d={() => morph(unitOf("Morph", "progress", props.progress))} />;
 }
 
+export function HatchFill(props: HatchFillProps) {
+  if (isAudioPass()) return null;
+  return (
+    <Path
+      {...props}
+      d={() => hatchPath(dataOf(props.d), { angle: props.angle, spacing: props.spacing, seed: props.seed })}
+      strokeWidth={props.strokeWidth ?? 2}
+      cap={props.cap ?? "butt"}
+    />
+  );
+}
+
 function fitOf(name: string, width: number | undefined, height: number | undefined, view: SvgViewBox): Fit {
   if (width !== undefined) positiveOf(name, "width", width);
   if (height !== undefined) positiveOf(name, "height", height);
@@ -291,6 +396,16 @@ function fitOf(name: string, width: number | undefined, height: number | undefin
     width: boxWidth,
     height: boxHeight,
   };
+}
+
+function markerOverflow(shape: SvgShape, view: SvgViewBox): number {
+  let most = 0;
+  for (const own of (shape.markers ?? []).flatMap((marker) => marker.shapes)) {
+    const box = pathBounds(own.data);
+    const out = Math.max(view.x - box.x, view.y - box.y, box.x + box.width - view.x - view.width, box.y + box.height - view.y - view.height);
+    most = Math.max(most, out + own.strokeWidth);
+  }
+  return most;
 }
 
 function strokeProgress(progress: number, index: number, count: number): number {
@@ -330,7 +445,8 @@ export function Svg(props: SvgProps) {
         if (scan.animated) send("supermotion:animated-svg", null);
         const view = scan.paths.viewBox;
         const reach = scan.paths.shapes.reduce(
-          (most, shape) => (shape.stroke === "none" ? most : Math.max(most, shape.strokeWidth * fit.scale)),
+          (most, shape) =>
+            Math.max(most, shape.stroke === "none" ? 0 : shape.strokeWidth * fit.scale, markerOverflow(shape, view) * fit.scale),
           0,
         );
         const pad = scan.plain ? reach : Math.ceil(reach);
@@ -349,6 +465,9 @@ export function Svg(props: SvgProps) {
             cap: shape.cap,
             join: shape.join,
             dash: [],
+            halfAt: null,
+            arrowStart: false,
+            arrowEnd: false,
           };
           return (cx: CanvasRenderingContext2D, progress: number) => paintPath(cx, data, paint, progress, NO_BOX);
         });

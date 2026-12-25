@@ -12,11 +12,11 @@ use rustc_hash::FxHashMap;
 
 use nsh_core::{
     AttachmentAlignments, AttributedText, DecorationStyle, EllipsizeMode, FontExtent, FontFeatureSettings, FontVariant,
-    Points, ResolvedTextStyle, Size, TextAlign, TextAttachment, TextEngine, TextLayout, TextLine, TextOptions,
-    geometry::px, platform::Locale,
+    FontVariationSettings, Points, ResolvedTextStyle, Size, TextAlign, TextAttachment, TextEngine, TextLayout,
+    TextLine, TextOptions, geometry::px, platform::Locale,
 };
 use skia_safe::{
-    Color, Font, FontArguments, FontStyle, Paint as SkPaint, PaintJoin, PaintStyle, Point, Rect,
+    Color, Font, FontArguments, FontStyle, FourByteTag, Paint as SkPaint, PaintJoin, PaintStyle, Point, Rect,
     font_arguments::{VariationPosition, variation_position},
     font_style::{Slant, Weight, Width},
     textlayout::{
@@ -28,12 +28,13 @@ use skia_safe::{
 
 use crate::{
     bounds::{GLYPH_REACH, SIGMA_REACH},
+    emoji,
     fonts::{FontRegistry, FontSet, WGHT},
     hash::Fnv,
 };
 
 // why: Skia needs a finite layout width.
-const NATURAL_WIDTH: f32 = 1.0e7;
+pub(crate) const NATURAL_WIDTH: f32 = 1.0e7;
 const MAX_SHAPED: usize = 1024;
 // why: a sharp corner reaches half the stroke width times Skia's default miter limit of 4.
 const MITER_REACH: f32 = 2.0;
@@ -333,6 +334,7 @@ pub(crate) struct RunStyle {
     pub(crate) decoration_style: DecorationStyle,
     pub(crate) decoration_thickness: Option<f32>,
     pub(crate) features: Vec<([u8; 4], u32)>,
+    pub(crate) axes: &'static [([u8; 4], f32)],
     pub(crate) background: Option<BackgroundSpec>,
     pub(crate) baseline_shift: f32,
     pub(crate) hidden: bool,
@@ -408,6 +410,16 @@ impl ParagraphSpec {
             strut: text.paragraph_strut.as_ref().map(RunStyle::from_resolved),
             stroke: None,
         }
+    }
+
+    pub(crate) fn glyph_mask(&self) -> Self {
+        let mut mask = self.clone();
+        mask.shadow = None;
+        for run in &mut mask.runs {
+            run.style.color = if run.style.hidden { 0 } else { u32::MAX };
+            run.style.decoration_color = None;
+        }
+        mask
     }
 
     pub(crate) fn with_ascents(mut self, ascents: &[f32]) -> Self {
@@ -495,6 +507,7 @@ impl RunStyle {
             decoration_style: style.decoration_style,
             decoration_thickness: style.decoration_thickness.map(|points| points.0),
             features,
+            axes: style.font_variation_settings.axes(),
             background: style.background.map(|background| BackgroundSpec {
                 color: background.color.0,
                 radius: background.radius.0,
@@ -541,6 +554,10 @@ impl RunStyle {
             hash.u32(*value);
         }
         hash.f32(self.baseline_shift);
+        for (tag, value) in self.axes {
+            hash.bytes(tag);
+            hash.f32(*value);
+        }
     }
 }
 
@@ -557,13 +574,16 @@ fn fallback_warning(
     if !enabled || once.swap(true, Ordering::Relaxed) {
         return None;
     }
+    let advice = emoji::emoji_font_advice(first);
     let line = if system_draws() {
+        let advice = advice.unwrap_or("Register a font to get the same result on every machine.");
         format!(
-            "warning: some text uses characters no registered font has (first: \"{first}\"); drawing them with this machine's fonts. Register a font to get the same result on every machine."
+            "warning: some text uses characters no registered font has (first: \"{first}\"); drawing them with this machine's fonts. {advice}"
         )
     } else {
+        let advice = advice.unwrap_or("Register a font that has it.");
         format!(
-            "warning: no font on this machine has the character \"{first}\" (U+{:04X}); it is drawn as a box. Register a font that has it.",
+            "warning: no font on this machine has the character \"{first}\" (U+{:04X}); it is drawn as a box. {advice}",
             u32::from(first)
         )
     };
@@ -598,26 +618,58 @@ fn build_paragraph(fonts: &FontSet, spec: &ParagraphSpec) -> Paragraph {
     for run in &spec.runs {
         let resolved = fonts.resolved(run.style.family.as_deref());
         let mut text_style = run_text_style(&run.style, spec, &resolved.families);
-        if let Some(face) = fonts.variable_face_weight(&resolved.families) {
-            // why: Skia emboldens a face matched 200 below a wanted weight of 600 or more, so the wght axis carries the weight.
-            let coordinates = [variation_position::Coordinate { axis: WGHT, value: f32::from(run.style.font_weight) }];
+        let variable = fonts.variable_face_weight(&resolved.families);
+        let coordinates = variation_coordinates(&run.style, variable.is_some());
+        if !coordinates.is_empty() {
             let arguments =
                 FontArguments::new().set_variation_design_position(VariationPosition { coordinates: &coordinates });
             text_style.set_font_arguments(&arguments);
+        }
+        if let Some(face) = variable {
             let slant = if run.style.italic { Slant::Italic } else { Slant::Upright };
             text_style.set_font_style(FontStyle::new(face, Width::NORMAL, slant));
         }
         builder.push_style(&text_style);
+        let emoji = resolved.emoji.as_ref().map(|families| run_text_style(&run.style, spec, families));
         // why: nsh marks an inline attachment with a U+FFFC character, which Skia must not draw.
         let mut at = run.start;
         while let Some(placeholder) = placeholders.next_if(|p| p.index < run.end) {
-            builder.add_text(utf16_slice(&spec.text, at, placeholder.index));
+            add_text(&mut builder, utf16_slice(&spec.text, at, placeholder.index), emoji.as_ref());
             builder.add_placeholder(&placeholder_style(placeholder));
             at = placeholder.index + 1;
         }
-        builder.add_text(utf16_slice(&spec.text, at, run.end));
+        add_text(&mut builder, utf16_slice(&spec.text, at, run.end), emoji.as_ref());
     }
     builder.build()
+}
+
+fn add_text(builder: &mut ParagraphBuilder, text: &str, emoji: Option<&TextStyle>) {
+    let Some(emoji) = emoji else {
+        builder.add_text(text);
+        return;
+    };
+    for (coloured, run) in emoji::runs(text) {
+        if coloured {
+            builder.push_style(emoji);
+            builder.add_text(run);
+            builder.pop();
+        } else {
+            builder.add_text(run);
+        }
+    }
+}
+
+fn variation_coordinates(run: &RunStyle, variable_weight: bool) -> Vec<variation_position::Coordinate> {
+    // why: Skia emboldens a face matched 200 below a wanted weight of 600 or more, so the wght axis carries the weight.
+    let weight =
+        variable_weight.then(|| variation_position::Coordinate { axis: WGHT, value: f32::from(run.font_weight) });
+    let mut coordinates: Vec<_> = weight.into_iter().collect();
+    for &(tag, value) in run.axes {
+        let axis = FourByteTag::new(u32::from_be_bytes(tag));
+        coordinates.retain(|coordinate| coordinate.axis != axis);
+        coordinates.push(variation_position::Coordinate { axis, value });
+    }
+    coordinates
 }
 
 fn placeholders_of(text: &AttributedText) -> Vec<Placeholder> {
@@ -900,6 +952,7 @@ pub struct TextShape {
     pub font_weight: u16,
     pub italic: bool,
     pub variant: FontVariant,
+    pub variations: FontVariationSettings,
     pub letter_spacing: f32,
     pub line_height: f32,
     pub align: TextAlign,
@@ -935,6 +988,7 @@ pub struct ShapedText {
     pub height: f32,
     pub ascent: f32,
     pub descent: f32,
+    pub min_width: f32,
     pub lines: Vec<ShapedLine>,
     pub boxes: Vec<ShapedBox>,
 }
@@ -1014,7 +1068,8 @@ impl TextShaper<'_> {
                 }
             }
         }
-        ShapedText { width, height, ascent, descent: height - ascent, lines, boxes }
+        let min_width = paragraph.min_intrinsic_width();
+        ShapedText { width, height, ascent, descent: height - ascent, min_width, lines, boxes }
     }
 }
 
@@ -1035,6 +1090,7 @@ impl TextShape {
             decoration_style: DecorationStyle::Solid,
             decoration_thickness: None,
             features: FontFeatureSettings::default().effective(self.variant).collect(),
+            axes: self.variations.axes(),
             background: None,
             baseline_shift: 0.0,
             hidden: false,
@@ -1161,6 +1217,7 @@ mod tests {
             font_weight: 400,
             italic: false,
             variant: FontVariant::default(),
+            variations: FontVariationSettings::default(),
             letter_spacing: 0.0,
             line_height: 0.0,
             align: TextAlign::Left,
@@ -1235,6 +1292,20 @@ mod tests {
         let line = fallback_warning(true, &once, '漢', || true).expect("the first line is printed");
         assert!(line.contains("drawing them with this machine's fonts"), "{line}");
         assert!(fallback_warning(true, &once, '\u{1F600}', || true).is_none(), "one line per process");
+    }
+
+    #[test]
+    fn the_fallback_warning_for_an_emoji_names_the_command_that_adds_an_emoji_font() {
+        const COMMAND: &str = "supermotion fonts add \"Noto Color Emoji\"";
+        for emoji in ['\u{1F600}', '\u{263A}', '\u{1F1EF}', '\u{20E3}'] {
+            for installed in [true, false] {
+                let line = fallback_warning(true, &AtomicBool::new(false), emoji, || installed).expect("a line");
+                assert!(line.contains(COMMAND), "{line}");
+                assert!(line.contains("import \"./fonts/NotoColorEmoji-400.ttf\""), "{line}");
+            }
+        }
+        let line = fallback_warning(true, &AtomicBool::new(false), '漢', || true).expect("a line");
+        assert!(!line.contains("Emoji"), "{line}");
     }
 
     #[test]

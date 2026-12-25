@@ -3,10 +3,10 @@ import type { PathCurve, PathPoint } from "./path";
 type Cursor = { readonly who: string; readonly text: string; at: number };
 
 export type PathPen = {
-  readonly move: (x: number, y: number) => void;
+  readonly move: (x: number, y: number, implied?: boolean) => void;
   readonly line: (x0: number, y0: number, x: number, y: number) => void;
   readonly quad: (x0: number, y0: number, cx: number, cy: number, x: number, y: number) => void;
-  readonly cubic: (x0: number, y0: number, curve: PathCurve) => void;
+  readonly cubic: (x0: number, y0: number, curve: PathCurve, inside?: boolean) => void;
   readonly close: (x0: number, y0: number, x: number, y: number) => void;
 };
 
@@ -135,7 +135,7 @@ export function walkPath(who: string, text: string, pen: PathPen): void {
 
   const drawTo = (ex: number, ey: number, draw: () => void): void => {
     if (!open) {
-      pen.move(x, y);
+      pen.move(x, y, true);
       open = true;
     }
     draw();
@@ -144,7 +144,7 @@ export function walkPath(who: string, text: string, pen: PathPen): void {
   };
   const lineTo = (ex: number, ey: number): void => drawTo(ex, ey, () => pen.line(x, y, ex, ey));
   const quadTo = (cx: number, cy: number, ex: number, ey: number): void => drawTo(ex, ey, () => pen.quad(x, y, cx, cy, ex, ey));
-  const cubicTo = (curve: PathCurve): void => drawTo(curve[4], curve[5], () => pen.cubic(x, y, curve));
+  const cubicTo = (curve: PathCurve, inside = false): void => drawTo(curve[4], curve[5], () => pen.cubic(x, y, curve, inside));
 
   skipSeparators(cursor);
   while (cursor.at < text.length) {
@@ -216,7 +216,9 @@ export function walkPath(who: string, text: string, pen: PathPen): void {
         break;
       }
       case "A":
-        arcCurves(x, y, args[0], args[1], args[2], args[3], args[4], ox + args[5], oy + args[6]).forEach(cubicTo);
+        arcCurves(x, y, args[0], args[1], args[2], args[3], args[4], ox + args[5], oy + args[6]).forEach(
+          (curve, index, curves) => cubicTo(curve, index < curves.length - 1),
+        );
         break;
       case "Z":
         if (open && start !== null) {

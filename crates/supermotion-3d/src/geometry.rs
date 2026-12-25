@@ -4,6 +4,7 @@ use glam::{Vec2, Vec3, Vec4};
 use rustc_hash::FxHashMap;
 
 use crate::error::{Error, Result};
+use crate::mesh_files::smooth_normals;
 use crate::scene::Mesh;
 
 const RING: u32 = 48;
@@ -316,6 +317,7 @@ pub fn polygon(points: &[Vec2]) -> Result<Mesh> {
         uvs1: Vec::new(),
         colors: Vec::new(),
         indices: Vec::with_capacity(n_pts.saturating_sub(2) * 3),
+        laid_on: Vec::new(),
     };
     for &p in &pts {
         mesh.positions.push(Vec3::new(p.x, p.y, 0.0));
@@ -395,9 +397,131 @@ fn point_in_tri(p: Vec2, a: Vec2, b: Vec2, c: Vec2) -> bool {
     c0 >= -1e-9 && c1 >= -1e-9 && c2 >= -1e-9
 }
 
+struct Ring {
+    center: Vec3,
+    tangent: Vec3,
+    normal: Vec3,
+    v: f32,
+    at: f32,
+}
+
+fn check_draw([from, to]: [f32; 2]) -> Result<()> {
+    if (0.0..=1.0).contains(&from) && (0.0..=1.0).contains(&to) {
+        Ok(())
+    } else {
+        Err(Error::new("draw must be within 0..1"))
+    }
+}
+
+fn lengths(points: &[Vec3]) -> Vec<f32> {
+    let mut total = 0.0f32;
+    let mut out = Vec::with_capacity(points.len());
+    out.push(0.0);
+    for pair in points.windows(2) {
+        total += pair[0].distance(pair[1]);
+        out.push(total);
+    }
+    out
+}
+
+fn position_at(cum: &[f32], distance: f32) -> (usize, f32) {
+    let segment = cum.partition_point(|&c| c <= distance).clamp(1, cum.len() - 1) - 1;
+    let part = (distance - cum[segment]) / (cum[segment + 1] - cum[segment]).max(1e-9);
+    match part {
+        p if p <= 1e-4 => (segment, 0.0),
+        p if p >= 1.0 - 1e-4 => (segment + 1, 0.0),
+        p => (segment, p),
+    }
+}
+
+pub fn cut_polyline(points: &[Vec3], draw: [f32; 2]) -> Result<Vec<Vec3>> {
+    check_draw(draw)?;
+    if draw == [0.0, 1.0] || points.len() < 2 {
+        return Ok(points.to_vec());
+    }
+    let cum = lengths(points);
+    let total = cum[cum.len() - 1];
+    if (draw[1] - draw[0]) * total <= total * 1e-6 {
+        return Ok(Vec::new());
+    }
+    let point = |(i, f): (usize, f32)| if f == 0.0 { points[i] } else { points[i].lerp(points[i + 1], f) };
+    let (from, to) = (position_at(&cum, draw[0] * total), position_at(&cum, draw[1] * total));
+    let mut out = vec![point(from)];
+    out.extend((from.0 + 1..points.len()).take_while(|&i| (i, 0.0) < to).map(|i| points[i]));
+    out.push(point(to));
+    Ok(out)
+}
+
+fn cut_rings(rings: Vec<Ring>, cum: &[f32], draw: [f32; 2]) -> Vec<Ring> {
+    let total = cum[cum.len() - 1];
+    if draw == [0.0, 1.0] {
+        return rings;
+    }
+    if (draw[1] - draw[0]) * total <= total * 1e-6 {
+        return Vec::new();
+    }
+    let sample = |(i, f): (usize, f32)| {
+        let a = &rings[i];
+        if f == 0.0 {
+            return Ring { ..*a };
+        }
+        let b = &rings[i + 1];
+        let tangent = a.tangent.lerp(b.tangent, f).normalize_or(a.tangent);
+        let normal = a.normal.lerp(b.normal, f);
+        Ring {
+            center: a.center.lerp(b.center, f),
+            tangent,
+            normal: (normal - tangent * normal.dot(tangent)).normalize_or(a.normal),
+            v: a.v + (b.v - a.v) * f,
+            at: a.at + (b.at - a.at) * f,
+        }
+    };
+    let (from, to) = (position_at(cum, draw[0] * total), position_at(cum, draw[1] * total));
+    let mut out = vec![sample(from)];
+    out.extend((from.0 + 1..rings.len()).take_while(|&i| (i, 0.0) < to).map(|i| Ring { ..rings[i] }));
+    out.push(sample(to));
+    out
+}
+
+fn radius_at(radii: &[f32], at: f32, total: f32) -> (f32, f32) {
+    let [first, ..] = radii else { return (0.0, 0.0) };
+    if radii.len() == 1 {
+        return (*first, 0.0);
+    }
+    let spans = (radii.len() - 1) as f32;
+    let x = at * spans;
+    let i = (x.floor() as usize).min(radii.len() - 2);
+    let step = radii[i + 1] - radii[i];
+    (radii[i] + step * (x - i as f32), step * spans / total.max(1e-9))
+}
+
+fn cap(mesh: &mut Mesh, ring: &Ring, radius: f32, outward: Vec3, radial_segments: u32) {
+    if radius <= 0.0 {
+        return;
+    }
+    let side = ring.tangent.cross(ring.normal).normalize_or(Vec3::Z);
+    let base = mesh.positions.len() as u32;
+    mesh.positions.push(ring.center);
+    mesh.normals.push(outward);
+    mesh.uvs.push(Vec2::splat(0.5));
+    for col in 0..=radial_segments {
+        let (sin, cos) = (col as f32 / radial_segments as f32 * TAU).sin_cos();
+        mesh.positions.push(ring.center + (ring.normal * cos + side * sin) * radius);
+        mesh.normals.push(outward);
+        mesh.uvs.push(Vec2::new(0.5 + 0.5 * cos, 0.5 + 0.5 * sin));
+    }
+    let forward = ring.normal.cross(side).dot(outward) >= 0.0;
+    for col in 1..=radial_segments {
+        let (a, b) = if forward { (col, col + 1) } else { (col + 1, col) };
+        mesh.indices.extend_from_slice(&[base, base + a, base + b]);
+    }
+}
+
 pub fn tube(
     path: &[Vec3],
-    radius: f32,
+    radii: &[f32],
+    draw: [f32; 2],
+    caps: bool,
     tubular_segments: Option<u32>,
     radial_segments: u32,
     closed: bool,
@@ -409,9 +533,16 @@ pub fn tube(
     if path.iter().any(|p| !p.is_finite()) {
         return Err(Error::new("tube path points must be finite"));
     }
-    if !(radius.is_finite() && radius > 0.0) {
-        return Err(Error::new(format!("tube radius must be above 0, not {radius}")));
+    match radii {
+        [radius] if !(radius.is_finite() && *radius > 0.0) => {
+            return Err(Error::new(format!("tube radius must be above 0, not {radius}")));
+        }
+        _ if !radii.iter().all(|r| r.is_finite() && *r >= 0.0) || !radii.iter().any(|&r| r > 0.0) => {
+            return Err(Error::new("radius values must be 0 or above, one above 0"));
+        }
+        _ => {}
     }
+    check_draw(draw)?;
     if !(3..=256).contains(&radial_segments) {
         return Err(Error::new(format!("tube radialSegments must be from 3 to 256, not {radial_segments}")));
     }
@@ -472,42 +603,54 @@ pub fn tube(
             }
             normal = (normal - t * normal.dot(t)).normalize_or(normal);
         }
-        frames.push((centers[i], t, normal));
+        frames.push(Ring { center: centers[i], tangent: t, normal, v: i as f32 / rings as f32, at: 0.0 });
     }
     if closed {
-        let (_, t0, n0) = frames[0];
-        let (_, _, n_end) = frames[rings];
+        let (t0, n0, n_end) = (frames[0].tangent, frames[0].normal, frames[rings].normal);
         let twist = n_end.cross(n0).dot(t0).atan2(n_end.dot(n0));
-        for (i, (_, t, n)) in frames.iter_mut().enumerate() {
+        for (i, ring) in frames.iter_mut().enumerate() {
             let angle = twist * (i as f32 / rings as f32);
             let (s, c) = angle.sin_cos();
-            *n = (*n * c + t.cross(*n) * s).normalize_or(*n);
+            ring.normal = (ring.normal * c + ring.tangent.cross(ring.normal) * s).normalize_or(ring.normal);
         }
     }
-    let columns = radial_segments + 1;
+    let cum = lengths(&centers);
+    let total = cum[rings];
+    for (ring, &distance) in frames.iter_mut().zip(&cum) {
+        ring.at = distance / total.max(1e-9);
+    }
+    let frames = cut_rings(frames, &cum, draw);
     let mut mesh = Mesh::default();
-    mesh.positions.reserve((rings + 1) * columns as usize);
-    mesh.normals.reserve((rings + 1) * columns as usize);
-    mesh.uvs.reserve((rings + 1) * columns as usize);
-    for (row, &(center, tangent, n)) in frames.iter().enumerate() {
+    let Some(spans) = frames.len().checked_sub(1) else { return Ok(mesh) };
+    let columns = radial_segments + 1;
+    mesh.positions.reserve(frames.len() * columns as usize);
+    mesh.normals.reserve(frames.len() * columns as usize);
+    mesh.uvs.reserve(frames.len() * columns as usize);
+    for ring in &frames {
+        let Ring { center, tangent, normal: n, v, at } = *ring;
         let b = tangent.cross(n).normalize_or(Vec3::Z);
-        let v = row as f32 / rings as f32;
+        let (radius, slope) = radius_at(radii, at, total);
         for col in 0..columns {
             let u = col as f32 / radial_segments as f32;
             let (sin, cos) = (u * TAU).sin_cos();
             let radial = (n * cos + b * sin).normalize_or(n);
             mesh.positions.push(center + radial * radius);
-            mesh.normals.push(radial);
+            mesh.normals.push(if slope == 0.0 { radial } else { (radial - tangent * slope).normalize_or(radial) });
             mesh.uvs.push(Vec2::new(u, v));
         }
     }
-    for row in 0..rings as u32 {
+    for row in 0..spans as u32 {
         for col in 0..radial_segments {
             let a = row * columns + col;
             push_quad(&mut mesh, a, a + columns, a + columns + 1, a + 1);
         }
     }
-    let mesh = finish(mesh);
+    let mut mesh = finish(mesh);
+    if caps && !(closed && draw == [0.0, 1.0]) {
+        let (first, last) = (&frames[0], &frames[spans]);
+        cap(&mut mesh, first, radius_at(radii, first.at, total).0, -first.tangent, radial_segments);
+        cap(&mut mesh, last, radius_at(radii, last.at, total).0, last.tangent, radial_segments);
+    }
     mesh.check()?;
     Ok(mesh)
 }
@@ -625,7 +768,289 @@ fn resample_polyline(points: &[Vec3], segments: usize) -> Vec<Vec3> {
     out
 }
 
-fn push_quad(mesh: &mut Mesh, a: u32, b: u32, c: u32, d: u32) {
+const WELD: f32 = 1e-5;
+
+pub(crate) struct Topology {
+    pub(crate) indices: Vec<u32>,
+    pub(crate) at: Vec<u32>,
+    pub(crate) first: Vec<u32>,
+    pub(crate) copies: Vec<u32>,
+}
+
+pub(crate) fn topology(shape: &Mesh, same: impl Fn(usize, usize) -> bool) -> Topology {
+    let (at, first) = weld(&shape.positions, same);
+    let mut held = Topology { indices: shape.indices.clone(), at, first, copies: Vec::new() };
+    unfold(&shape.positions, &mut held);
+    held
+}
+
+pub(crate) fn subdivide(mesh: &Mesh, shape: Option<&Topology>, levels: u32) -> Mesh {
+    let own;
+    let shape = match shape {
+        Some(shape) => shape,
+        None => {
+            own = topology(mesh, |_, _| true);
+            &own
+        }
+    };
+    let mut out = mesh.clone();
+    out.indices.clone_from(&shape.indices);
+    for &from in &shape.copies {
+        let from = from as usize;
+        out.positions.push(mesh.positions[from]);
+        for uvs in [&mut out.uvs, &mut out.uvs1] {
+            if !uvs.is_empty() {
+                uvs.push(uvs[from]);
+            }
+        }
+        if !out.colors.is_empty() {
+            out.colors.push(out.colors[from]);
+        }
+    }
+    let mut points: Vec<Vec3> = shape.first.iter().map(|&vertex| out.positions[vertex as usize]).collect();
+    let mut at = shape.at.clone();
+    for _ in 0..levels {
+        (points, at) = split(&mut out, &points, &at);
+    }
+    let corners: Vec<u32> = out.indices.iter().map(|&corner| at[corner as usize]).collect();
+    let normals = smooth_normals(&points, &corners);
+    out.positions = at.iter().map(|&point| points[point as usize]).collect();
+    out.normals = at.iter().map(|&point| normals[point as usize]).collect();
+    out
+}
+
+fn weld(positions: &[Vec3], same: impl Fn(usize, usize) -> bool) -> (Vec<u32>, Vec<u32>) {
+    let (low, high) =
+        positions.iter().fold((Vec3::INFINITY, Vec3::NEG_INFINITY), |(low, high), &at| (low.min(at), high.max(at)));
+    let near = ((high - low).max_element() * WELD).max(f32::MIN_POSITIVE);
+    let mut cells: FxHashMap<[i64; 3], Vec<u32>> = FxHashMap::default();
+    let mut first: Vec<u32> = Vec::new();
+    let at = positions
+        .iter()
+        .enumerate()
+        .map(|(vertex, &position)| {
+            let cell = ((position - low) / near).to_array().map(|value| value as i64);
+            let found = (0..27).find_map(|step: i64| {
+                let [x, y, z] = [step % 3 - 1, step / 3 % 3 - 1, step / 9 - 1];
+                let held = cells.get(&[cell[0] + x, cell[1] + y, cell[2] + z])?;
+                held.iter().copied().find(|&point| {
+                    let other = first[point as usize] as usize;
+                    positions[other].distance(position) <= near && same(other, vertex)
+                })
+            });
+            found.unwrap_or_else(|| {
+                let point = first.len() as u32;
+                first.push(vertex as u32);
+                cells.entry(cell).or_default().push(point);
+                point
+            })
+        })
+        .collect();
+    (at, first)
+}
+
+const FOLDED: f32 = 0.999;
+
+struct Side {
+    corners: [usize; 2],
+    out: Vec3,
+    forward: bool,
+}
+
+fn root(parents: &mut [usize], mut at: usize) -> usize {
+    while parents[at] != at {
+        parents[at] = parents[parents[at]];
+        at = parents[at];
+    }
+    at
+}
+
+/// Gives the two sides of a face drawn with both windings their own points, so each smooths as an open sheet.
+fn unfold(positions: &[Vec3], shape: &mut Topology) {
+    let point = |shape: &Topology, corner: usize| shape.at[shape.indices[corner] as usize];
+    let place = |shape: &Topology, point: u32| positions[shape.first[point as usize] as usize];
+    let flat: Vec<bool> = (0..shape.indices.len() / 3)
+        .map(|triangle| {
+            let [a, b, c] = [0, 1, 2].map(|side| point(shape, triangle * 3 + side));
+            a == b || b == c || c == a
+        })
+        .collect();
+    let mut known: FxHashMap<(u32, u32), usize> = FxHashMap::default();
+    let mut edges: Vec<([u32; 2], Vec<Side>)> = Vec::new();
+    for (triangle, _) in flat.iter().enumerate().filter(|(_, flat)| !**flat) {
+        for side in 0..3 {
+            let [i, j, k] = [side, (side + 1) % 3, (side + 2) % 3].map(|side| triangle * 3 + side);
+            let (p, q) = (point(shape, i), point(shape, j));
+            let (ends, corners) = if p < q { ([p, q], [i, j]) } else { ([q, p], [j, i]) };
+            let index = *known.entry((ends[0], ends[1])).or_insert_with(|| {
+                edges.push((ends, Vec::new()));
+                edges.len() - 1
+            });
+            let start = place(shape, ends[0]);
+            let along = (place(shape, ends[1]) - start).normalize_or_zero();
+            let third = place(shape, point(shape, k)) - start;
+            let out = (third - along * third.dot(along)).normalize_or_zero();
+            edges[index].1.push(Side { corners, out, forward: p < q });
+        }
+    }
+    let folded = |a: &Side, b: &Side| a.out.dot(b.out) > FOLDED;
+    let folds: Vec<bool> = edges
+        .iter()
+        .map(|(_, sides)| sides.iter().enumerate().any(|(at, a)| sides[at + 1..].iter().any(|b| folded(a, b))))
+        .collect();
+    if !folds.contains(&true) {
+        return;
+    }
+    let mut doubled = vec![false; shape.first.len()];
+    for ((ends, _), _) in edges.iter().zip(&folds).filter(|(_, folds)| **folds) {
+        ends.iter().for_each(|&end| doubled[end as usize] = true);
+    }
+    let mut parents: Vec<usize> = (0..shape.indices.len()).collect();
+    let mut join = |a: &Side, b: &Side| {
+        for (a, b) in a.corners.into_iter().zip(b.corners) {
+            let (a, b) = (root(&mut parents, a), root(&mut parents, b));
+            parents[a.max(b)] = a.min(b);
+        }
+    };
+    for ((_, sides), &folds) in edges.iter().zip(&folds) {
+        if !folds {
+            sides.iter().skip(1).for_each(|side| join(&sides[0], side));
+            continue;
+        }
+        let mate = |at: usize| {
+            let side = &sides[at];
+            let mut held: Vec<usize> =
+                (0..sides.len()).filter(|&other| other != at && !folded(side, &sides[other])).collect();
+            if held.len() > 1 {
+                held.retain(|&other| sides[other].forward != side.forward);
+            }
+            (held.len() == 1).then(|| held[0])
+        };
+        for at in 0..sides.len() {
+            if let Some(other) = mate(at).filter(|&other| other > at && mate(other) == Some(at)) {
+                join(&sides[at], &sides[other]);
+            }
+        }
+    }
+    let welded = shape.at.clone();
+    let mut sheets: FxHashMap<usize, u32> = FxHashMap::default();
+    let mut taken = vec![false; shape.first.len()];
+    let mut vertices: FxHashMap<(u32, u32), u32> = FxHashMap::default();
+    let mut placed = vec![false; welded.len()];
+    for corner in 0..shape.indices.len() {
+        let vertex = shape.indices[corner];
+        let held = welded[vertex as usize];
+        if flat[corner / 3] || !doubled[held as usize] {
+            continue;
+        }
+        let sheet = *sheets.entry(root(&mut parents, corner)).or_insert_with(|| {
+            if !std::mem::replace(&mut taken[held as usize], true) {
+                return held;
+            }
+            shape.first.push(shape.first[held as usize]);
+            (shape.first.len() - 1) as u32
+        });
+        shape.indices[corner] = *vertices.entry((vertex, sheet)).or_insert_with(|| {
+            if !std::mem::replace(&mut placed[vertex as usize], true) {
+                shape.at[vertex as usize] = sheet;
+                return vertex;
+            }
+            shape.copies.push(vertex);
+            shape.at.push(sheet);
+            (shape.at.len() - 1) as u32
+        });
+    }
+}
+
+struct Edge {
+    ends: [u32; 2],
+    across: Vec3,
+    faces: u32,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Around {
+    all: Vec3,
+    valence: u32,
+    rim: Vec3,
+    rims: u32,
+}
+
+fn split(mesh: &mut Mesh, points: &[Vec3], at: &[u32]) -> (Vec<Vec3>, Vec<u32>) {
+    let ordered = |a: u32, b: u32| (a.min(b), a.max(b));
+    let mut known: FxHashMap<(u32, u32), usize> = FxHashMap::default();
+    let mut edges: Vec<Edge> = Vec::new();
+    for triangle in mesh.indices.as_chunks::<3>().0 {
+        let held = triangle.map(|corner| at[corner as usize]);
+        let flat = held[0] == held[1] || held[1] == held[2] || held[2] == held[0];
+        for side in 0..3 {
+            let ends = [held[side], held[(side + 1) % 3]];
+            let index = *known.entry(ordered(ends[0], ends[1])).or_insert_with(|| {
+                edges.push(Edge { ends, across: Vec3::ZERO, faces: 0 });
+                edges.len() - 1
+            });
+            if !flat {
+                edges[index].across += points[held[(side + 2) % 3] as usize];
+                edges[index].faces += 1;
+            }
+        }
+    }
+    let mut around = vec![Around::default(); points.len()];
+    for &Edge { ends: [a, b], faces, .. } in edges.iter().filter(|edge| edge.faces > 0) {
+        for (from, to) in [(a, b), (b, a)] {
+            let held = &mut around[from as usize];
+            held.all += points[to as usize];
+            held.valence += 1;
+            if faces != 2 {
+                held.rim += points[to as usize];
+                held.rims += 1;
+            }
+        }
+    }
+    let mut moved: Vec<Vec3> = points
+        .iter()
+        .zip(&around)
+        .map(|(&point, held)| match (held.rims, held.valence) {
+            (2, _) => point * 0.75 + held.rim * 0.125,
+            (0, valence @ 1..) => {
+                let beta = if valence == 3 { 3.0 / 16.0 } else { 3.0 / (8.0 * valence as f32) };
+                point * (1.0 - valence as f32 * beta) + held.all * beta
+            }
+            _ => point,
+        })
+        .collect();
+    moved.extend(edges.iter().map(|edge| {
+        let ends = points[edge.ends[0] as usize] + points[edge.ends[1] as usize];
+        if edge.faces == 2 { ends * 0.375 + edge.across * 0.125 } else { ends * 0.5 }
+    }));
+    let mut held = at.to_vec();
+    let mut middles: FxHashMap<(u32, u32), u32> = FxHashMap::default();
+    let mut indices = Vec::with_capacity(mesh.indices.len() * 4);
+    for triangle in std::mem::take(&mut mesh.indices).as_chunks::<3>().0 {
+        let [a, b, c] = *triangle;
+        let [ab, bc, ca] = [(a, b), (b, c), (c, a)].map(|(from, to)| {
+            *middles.entry(ordered(from, to)).or_insert_with(|| {
+                let (i, j) = (from as usize, to as usize);
+                let (p, q) = (held[i], held[j]);
+                held.push(if p == q { p } else { (points.len() + known[&ordered(p, q)]) as u32 });
+                for uvs in [&mut mesh.uvs, &mut mesh.uvs1] {
+                    if !uvs.is_empty() {
+                        uvs.push((uvs[i] + uvs[j]) * 0.5);
+                    }
+                }
+                if !mesh.colors.is_empty() {
+                    mesh.colors.push((mesh.colors[i] + mesh.colors[j]) * 0.5);
+                }
+                (held.len() - 1) as u32
+            })
+        });
+        indices.extend_from_slice(&[a, ab, ca, ab, b, bc, ca, bc, c, ab, bc, ca]);
+    }
+    mesh.indices = indices;
+    (moved, held)
+}
+
+pub(crate) fn push_quad(mesh: &mut Mesh, a: u32, b: u32, c: u32, d: u32) {
     mesh.indices.extend_from_slice(&[a, b, c, a, c, d]);
 }
 
@@ -1004,6 +1429,7 @@ fn subdivided_polyhedron(triangles: Vec<[Vec3; 3]>, radius: f32, detail: u32) ->
         uvs1: Vec::new(),
         colors: Vec::new(),
         indices: Vec::with_capacity(out_len),
+        laid_on: Vec::new(),
     };
     for [ia, ib, ic] in faces {
         let (a, b, c) = (verts[ia as usize] * radius, verts[ib as usize] * radius, verts[ic as usize] * radius);
@@ -1216,6 +1642,44 @@ mod tests {
     }
 
     #[test]
+    fn a_drawn_tube_is_cut_by_length_without_turning_and_tapers() {
+        let path = [Vec3::ZERO, Vec3::new(1.0, 0.0, 0.0), Vec3::new(1.0, 3.0, 0.0)];
+        let build =
+            |radii: &[f32], draw, caps| super::tube(&path, radii, draw, caps, Some(16), 8, false).expect("tube");
+        let full = build(&[0.1], [0.0, 1.0], false);
+        let half = build(&[0.1], [0.0, 0.5], false);
+        assert_eq!(half.positions[..9], full.positions[..9], "ring 0 stays");
+        assert_eq!(half.positions[9..81], full.positions[9..81], "whole rings behind the tip do not turn");
+        let centre =
+            |mesh: &super::Mesh, ring: usize| mesh.positions[ring * 9..ring * 9 + 8].iter().sum::<Vec3>() / 8.0;
+        let rings = half.positions.len() / 9;
+        assert!((centre(&half, rings - 1) - Vec3::new(1.0, 1.0, 0.0)).length() < 1e-5, "ends at mid length");
+
+        let odd = build(&[0.1], [0.3, 0.55], false);
+        assert!((centre(&odd, 0) - Vec3::new(1.0, 0.2, 0.0)).length() < 1e-5);
+        assert!((centre(&odd, odd.positions.len() / 9 - 1) - Vec3::new(1.0, 1.2, 0.0)).length() < 1e-5);
+
+        let taper = build(&[0.2, 0.02], [0.0, 1.0], false);
+        assert!((taper.positions[0].distance(centre(&taper, 0)) - 0.2).abs() < 1e-5);
+        assert!((taper.positions[16 * 9].distance(centre(&taper, 16)) - 0.02).abs() < 1e-5);
+
+        let capped = build(&[0.1], [0.0, 0.5], true);
+        assert_eq!(capped.triangle_count(), half.triangle_count() + 16);
+        for tri in capped.indices[half.indices.len()..].as_chunks::<3>().0 {
+            let [a, b, c] = tri.map(|i| capped.positions[i as usize]);
+            assert!((b - a).cross(c - a).dot(capped.normals[tri[0] as usize]) > 0.0, "caps face out");
+        }
+        assert_eq!(build(&[0.2, 0.0], [0.0, 1.0], true).triangle_count(), 16 * 16 + 8, "a point needs no cap");
+
+        assert!(build(&[0.1], [0.4, 0.4], true).indices.is_empty());
+        let error = |radii: &[f32], draw| {
+            super::tube(&path, radii, draw, false, None, 8, false).expect_err("an error").message().to_owned()
+        };
+        assert_eq!(error(&[0.1], [0.0, 1.5]), "draw must be within 0..1");
+        assert_eq!(error(&[0.0, 0.0], [0.0, 1.0]), "radius values must be 0 or above, one above 0");
+    }
+
+    #[test]
     fn ring_lathe_polygon_and_tube_build_valid_outward_meshes() {
         use glam::{Vec2, Vec4};
         use std::f32::consts::TAU;
@@ -1262,7 +1726,7 @@ mod tests {
         assert!((area - 3.0).abs() < 1e-5, "concave L polygon area {area}");
 
         let path = [Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 0.5, 0.0), Vec3::new(2.0, 0.0, 1.0)];
-        let open_tube = super::tube(&path, 0.15, Some(12), 8, false).expect("open tube");
+        let open_tube = super::tube(&path, &[0.15], [0.0, 1.0], false, Some(12), 8, false).expect("open tube");
         assert_eq!(open_tube.triangle_count(), 12 * 8 * 2);
 
         let loop_path: Vec<Vec3> = (0..16)
@@ -1271,7 +1735,7 @@ mod tests {
                 Vec3::new(a.cos(), 0.2 * (2.0 * a).sin(), a.sin())
             })
             .collect();
-        let closed_tube = super::tube(&loop_path, 0.1, Some(32), 8, true).expect("closed tube");
+        let closed_tube = super::tube(&loop_path, &[0.1], [0.0, 1.0], false, Some(32), 8, true).expect("closed tube");
         let stride = 9usize;
         let closure = closed_tube.normals[0].dot(closed_tube.normals[32 * stride]);
         assert!(closure > 0.99, "closed tube frame closes smoothly: {closure}");

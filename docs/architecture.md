@@ -42,7 +42,7 @@ All handoffs are bounded channels, so a slow encoder back-pressures the painters
 instead of buffering a whole video in memory. With `--segments` the segments share the painter queue,
 the engine routes each frame to the encoder that owns it, and at most N encoders run at once. `--timings <PATH>`
 (`Profiler`) writes JSON stage durations (`bundle_ms`, `audio_prepass_ms`, `step_ms`, `paint_ms`, `encode_ms`,
-`total_ms`) plus frame, held-frame and `cache_hits` counts, and hidden `--encoder null` (`LaneTarget::Null` /
+`total_ms`, `bake_ms`) plus frame, held-frame, `cache_hits` and `bake_cached` counts, and hidden `--encoder null` (`LaneTarget::Null` /
 `pump_null`) drains ordered frames without an encoder to benchmark pipeline throughput.
 `--concurrency` only changes how many painters exist; it never changes the frame content.
 
@@ -70,12 +70,31 @@ kept. An app with its own native modules renders without the cache, with a warni
 The pump moves a segment into the cache with one rename as soon as its encoder has finished, so an interrupted render
 keeps the segments it completed. `--frame-hashes` renders every segment.
 
+### The bake cache
+
+A composition's `bakes` are asked for inside `Driver::select`, so the render, the audio pass, `check` and `inspect`
+all have them before frame 0 (`crates/supermotion/src/bake/mod.rs`). The key is a `blake3` hash of the supermotion
+version and executable, the kind and its version, the canonical spec, the frame count, fps and the files the kind reads.
+OS, fonts, renderer, scale, codec and the composition's code are left out. The result is
+`bakes/<key>.smbake` in the cache folder, written to a temporary name and renamed; a file that fails its hash is baked
+again. The engines of one process share a slot per key, so one bakes and the others wait. Loaded bakes stay in memory,
+least recently used out above 1 GiB. A 3D scene carries the key, track and frame instead of the matrices, and
+`supermotion-3d` reads the poses while it parses the scene. A grid
+track is read as a source string (`asset:/.supermotion-bake/<key>/<frame>/<track>`): `bake/picture.rs` fills the pixels of
+an image in the display list, and the 3D texture loader reads the same string. In `--timings`, `bake_ms` sums, per bake, the longest time
+any engine spent getting it, and `bake_cached` counts the bakes no engine had to run.
+
+The preview window runs no driver. `CompositionStage` evaluates the specs and sends them to `preview-3d` as
+`{"op":"bake","fps","frames","specs"}` (`specsFile` over 512 KiB). The reply holds what `supermotion:bakes` sends, under
+the same key as a render, and the stage then mounts the composition again with it. The helper runs in the app's directory,
+so the file is in that directory's `.supermotion/cache`.
+
 ## Why one engine and N painters
 
 The engine's work is a small part of a frame: G1 measured 0.008 ms/frame for native animation and
 0.2 ms/frame for a 20-card JS-driven scene, while G2 measured ~11 ms/frame for CPU Skia at 1080p.
 Splitting the engine across workers would require replaying frames from 0 (the only byte-identical
-plan for NSH 0.9.0), which does not improve the critical path. One engine produces display lists;
+plan for NSH), which does not improve the critical path. One engine produces display lists;
 painting, readback and encoding scale with threads.
 
 ## Determinism
@@ -179,7 +198,9 @@ volume, as ffmpeg's `amix` with `normalize=0` sums them, then run through a look
 the whole mix, written before the pipeline starts. On macOS `apple/audio.rs` appends the mix to AVAssetWriter's AAC input
 between video frames; a clip symphonia cannot decode there (Opus, HE-AAC) is read by an `AVAssetReader` (`apple/pcm.rs`).
 `highpass` and `lowpass` are the second-order filters of ffmpeg's `highpass` and `lowpass` (`biquad.rs`); a test holds the
-difference from ffmpeg under -60 dB. For `audio.loudness` the mixer first runs the whole mix through an EBU R128 meter with
+difference from ffmpeg under -60 dB.
+`eq`, `compress` and `reverb` are not part of either mix: `effects.rs` writes the processed source as a 48 kHz float WAV,
+named by a hash of the file, the settings and the code version, and both mixers read that file. For `audio.loudness` the mixer first runs the whole mix through an EBU R128 meter with
 4x oversampled true peak (`loudness.rs`), then applies one gain; it measures within 0.2 dB of ffmpeg's `loudnorm`. File paths
 resolve against the entry's app directory. A `data:` source is written once to the media cache (`materialized.rs`), and `http(s)` sources download into the content cache only with `--allow-network`.
 
@@ -363,8 +384,8 @@ WAV frames for `afplay` seeks or using `-ss`/`-volume`/`atempo` for `ffplay`).
   Escape sends `CANCEL_GESTURE`, which restores the document, the selection and the redo list.
 - **Media.** A paused video is sought to the layer's own time. While it plays, a video or a sound that is out of step with the
   playhead is sought again. Mute and the timeline's solo are followed. NSH's `AudioPlayer` has no pan, no gain above 1, and speeds from 0.5 to 2: a pan is not heard, a
-  louder volume plays at 1, and an audio layer outside those speeds is silent. It has no filters either, so `lowpass` and
-  `highpass` are not heard, and AVPlayer maps HDR its own way whatever `toneMapping` says. A reversed video stays paused and
+  louder volume plays at 1, and an audio layer outside those speeds is silent. It has no filters either, so `lowpass`,
+  `highpass`, `eq`, `compress` and `reverb` are not heard, and AVPlayer maps HDR its own way whatever `toneMapping` says. A reversed video stays paused and
   is sought at every frame. A render has none of these limits.
 
 Known differences between the live stage and the renderer, all absent from the exact picture: gradients and blend modes mix in
@@ -461,12 +482,21 @@ and gives up after five.
 ## Source errors and check warnings
 
 `tsx_scan.rs` reads the project's own source files with oxc, the parser the bundler uses. It finds `className` on NSH
-elements, places missing exports at the import in the source, and places ignored styles. Source-map names are written
+elements, places missing exports at the import in the source, places ignored styles and finds unknown
+component props (`unknown_props.rs`, against the table `props.rs` reads from the embedded TSX types). Source-map names are written
 relative to the project folder, so stacks read `lib/fade.ts:5:22`, and library frames read `supermotion/math.ts`.
 
 NSH reports an ignored style or image only as a log line. `check` collects those lines on its own thread
 (`app_log.rs`) and `ignored.rs` turns them into `MOTION_W016` and `MOTION_E007`. That needs the logger the CLI
 installs, so a program that calls `check_with` as a library does not get these two codes.
+
+`flash.rs` screens for `MOTION_W018` on the frames `check` already paints: each cell of a 32x18 grid holds its mean linear
+light (integer sRGB table), a transition is a change of 0.1 relative luminance with the darker side under 0.8, or into or
+out of saturated red with a u'v' distance over 0.2 (a red whose (R-G-B)x320 is 20 or less counts as black, the floor of
+WCAG 2.0's working definition), and eight transitions inside one second in enough cells of an 11x6 window
+warn. WCAG states its area for a 1024x768 screen, so the frame is taken to fill one. `<Captions>` posts its pages
+(`supermotion:captions`), each with its shown time divided by the enclosing sequence rate, when it mounts and `reading_speed.rs` turns those over the limit into `MOTION_W019`. A page
+carries no composition frame, so that finding has none, and one mounted outside `--frames` is still reported.
 
 ## Apps with Rust crates
 
@@ -490,15 +520,52 @@ after an interrupt, and 1 otherwise.
 is read from its source path, and any other path from the app's directory. The runner links nsh-core with its
 `declarations` feature, which keeps those source paths in a release build.
 
+## Component registry
+
+The official items live in `registry/<name>/`: an `item.json` and the source files it lists. `build.rs` embeds them in the
+binary, and `crates/supermotion/src/registry.rs` validates them in `cargo test`. `supermotion add <name>` copies them into a project; `add --list` prints them.
+
+- Required: `name`, `type` (`registry:component`, `block`, `hook` or `theme`), `description`, `files` and, under `meta`,
+  `version`, `license`, `maintainer`, `released` (YYYY-MM-DD), `engine` (x.y.z), `plain` and `technical`. `title`,
+  `registryDependencies` and `meta.example` are optional.
+- Licences: MIT, Apache-2.0, BSD-2-Clause, BSD-3-Clause, ISC, 0BSD, CC0-1.0 and Unlicense. Another one has to be allowed by
+  the caller; a missing one is always refused.
+- Limits: 1 MiB for `item.json`, 32 files, 1 MiB each, only `.tsx`, `.ts`, `.json` and `.svg`, no npm dependencies, no path
+  that leaves the item's folder.
+- A file may import `"supermotion"`, the UI, reactivity and animation names of `"nsh"`, and the files of the item and its
+  dependencies. The rest of `"nsh"` reaches storage, the clipboard, host calls and native modules. This check catches
+  mistakes and is not a sandbox: an item runs with the project's capabilities.
+
+`add` writes into `components/`, or the `--dir` folder inside the current directory, and records each file's blake3 hash in
+`supermotion.lock.json`. A file that matches neither its recorded hash nor the incoming source is the user's, and only
+`--force` replaces it. Nor does `add` replace, without `--force`, a file the lock gives to another item or to the same
+name from another source; `--force` moves it to the new item in the lock. Every item is checked before the first write.
+
+Control and text-direction characters in `--diff` output and refusal messages are printed as escapes.
+
+An item can also come from a folder or an http(s) address. Its files are given inline as `content` or read by `path` next to
+`item.json`; a folder's files may not link out of it. Downloads go through `remote.rs` (private-address, redirect and
+1 MiB checks) and skip the content cache, so a second `add` sees a new version. Its `registryDependencies` are official
+names or addresses, and the lock file records where each item came from.
+
+`crates/supermotion/tests/registry.rs` adds each official item to an empty folder, renders `meta.example` with `check`,
+`still` and `frames`, and compares all 60 frames at 1 and 4 painters and a render of frames 31 to 59. It also fails on an
+export name that `"supermotion"` already has.
+
+The format follows shadcn's [registry item schema](https://ui.shadcn.com/schema/registry-item.json). `registry/divider/item.json`
+was checked against it by hand on 2026-12-24: the schema requires `name` and `type`, and `path` and `type` for each file
+(`target` only for the page and file types, which are refused here), leaves `meta` open and does not forbid other keys.
+The shadcn command line was not run on an item.
+
 ## Crates
 
 | crate | role | depends on |
 |---|---|---|
 | `crates/nsh-scene` | Retained tree, display list, animation evaluation, stable frame hash | `nsh-core`, `blake3` |
 | `crates/nsh-render` | `SkiaTextEngine` (measurement/layout), `Painter` (CPU raster, tight layer bounds, static-prefix pixel snapshot cache, `ImageStore`) and `Gpu` (shader programs, wgpu per-submission waits) | `nsh-core`, `nsh-scene`, `nsh-gpu`, `skia-safe`, `wgpu`, `pollster`, `blake3` |
-| `crates/supermotion-3d` | CPU PBR rasterizer and, behind `gpu`, a wgpu renderer (MSAA, ACES), both with PCF shadow maps per light (2048² for a directional light, 1024² for a spot light and for each of a point light's six faces, or `shadowMapSize`) plus contact shadows and planar reflections, whose texture Ganesh draws directly; model loader (`load_model_asset_with`) for glTF/GLB with Draco, meshopt and KTX2 compression, OBJ with MTL, STL and PLY, whose `ModelAsset::pose` blends animation clips, skins and morph targets and picks a material variant, extruded `skrifa` multiline & custom-font `Text3D` | `glam`, `gltf`, `draco-core`, `meshopt-pure`, `basisu`, `image`, `image-webp`, `base64`, `blake3`, `rustc-hash`, `skrifa`, `serde_json`; `wgpu`, `pollster`, `bytemuck` (`gpu`) |
-| `crates/nsh-media` | PNG/JPEG/WebP stills, ffmpeg encoder subprocess, native encoders (AVFoundation with `aarch64` NEON BGRA fill in `apple.rs`, Media Foundation on Windows, `gst-launch-1.0` on Linux), audio mixer (`mix.rs`), sound files (`sound.rs`), filters (`biquad.rs`), loudness meter (`loudness.rs`) and master limiter (`master.rs`), clip decoding (`decode.rs`, `apple/video.rs`) with YUV conversion (`planes.rs`) and tone mapping (`tone.rs`), SIMD NEON/AVX2 NV12 conversion (`yuv.rs`), ordered writer, ffprobe | `png`, `jpeg-encoder`, `serde_json`, `symphonia`; on macOS the `objc2` family and `block2`; on Windows the `windows` crate |
-| `crates/supermotion` | TSX bundling (`<Layer>` and authoring modules), frame driver, render pipeline (`--timings`, `--cache`, `--encoder null`), segmented encode, 3D scene/font loader & kit (`PNG`/`JPEG`/`WebP` `material.map`, multiline/custom-font `Text3D`), `review` (`check`, `strip --onion`, `diff`, `bench`), native preview audio (`AudioPlayer` & `PreviewAudioPlayer`), `fonts`/`cache` CLI (`--json`), 12-tool stdio `mcp`, checkpointed `exact` studio, CLI | all of the above, `nsh-engine`, `clap` |
+| `crates/supermotion-3d` | CPU PBR rasterizer and, behind `gpu`, a wgpu renderer (MSAA, ACES), both with PCF shadow maps per light (2048² for a directional light, 1024² for a spot light and for each of a point light's six faces, or `shadowMapSize`) plus contact shadows and planar reflections, whose texture Ganesh draws directly; model loader (`load_model_asset_with`) for glTF/GLB with Draco, meshopt and KTX2 compression, OBJ with MTL, STL and PLY, whose `ModelAsset::pose` blends animation clips, skins and morph targets and picks a material variant, extruded `skrifa` multiline & custom-font `Text3D`. Path tracing runs on the CPU only ([plan for the graphics card](plans/gpu-path-tracing.md)). | `glam`, `gltf`, `draco-core`, `meshopt-pure`, `basisu`, `image`, `image-webp`, `base64`, `blake3`, `rustc-hash`, `skrifa`, `serde_json`; `wgpu`, `pollster`, `bytemuck` (`gpu`) |
+| `crates/nsh-media` | PNG/JPEG/WebP stills, ffmpeg encoder subprocess, native encoders (AVFoundation with `aarch64` NEON BGRA fill in `apple.rs`, Media Foundation on Windows, `gst-launch-1.0` on Linux), audio mixer (`mix.rs`), sound files (`sound.rs`), filters (`biquad.rs`), loudness meter (`loudness.rs`) and master limiter (`master.rs`), clip decoding (`decode.rs`, `apple/video.rs`) with YUV conversion (`planes.rs`) and tone mapping (`tone.rs`), SIMD NEON/AVX2 NV12 conversion (`yuv.rs`), ordered writer, ffprobe | `supermotion-3d` (the ACES and Neutral curves), `png`, `jpeg-encoder`, `serde_json`, `symphonia`; on macOS the `objc2` family and `block2`; on Windows the `windows` crate |
+| `crates/supermotion` | TSX bundling (`<Layer>` and authoring modules), frame driver, render pipeline (`--timings`, `--cache`, `--encoder null`), segmented encode, 3D scene/font loader & kit (`PNG`/`JPEG`/`WebP` `material.map`, multiline/custom-font `Text3D`), `review` (`check`, `strip --onion`, `diff`, `bench`), native preview audio (`AudioPlayer` & `PreviewAudioPlayer`), `fonts`/`cache` CLI (`--json`), 15-tool stdio `mcp`, checkpointed `exact` studio, CLI | all of the above, `nsh-engine`, `clap` |
 
 Release binaries build with thin LTO (`lto = "thin"`, `codegen-units = 1`, `strip = "symbols"` in `Cargo.toml`). The `latest`
 prerelease, which every push to `master` replaces, builds with the `latest` profile: no LTO, and 16 codegen units for the
@@ -509,16 +576,23 @@ builds the Linux binary in an `ubuntu:22.04` container and fails if it needs a g
 runner's own version does not decide which systems it runs on. Dev builds keep line tables for this workspace's crates and
 no debug info for dependencies.
 
-`just types` (`scripts/typecheck.sh`, and the `types` job in CI) runs `nsh check` over `tsx/`, the templates and the
-examples. It needs the `nsh` version pinned in `Cargo.toml`. nsh-webgpu's native classes have no declarations there, so
-calls into them are not checked.
+`just types` (`scripts/typecheck.sh`, and the `types` job in CI) runs `nsh check` over `tsx/`, the templates, the
+examples and `registry/`. It needs the `nsh` version pinned in `Cargo.toml`. nsh-webgpu's native classes have no declarations there, so
+calls into them are not checked. It also type checks a project from `supermotion init`, and fails unless a misspelled prop
+in it is reported.
+
+`supermotion init` writes that project's types from what the binary already holds, so they match what it renders and
+nothing generated is committed. In an app with Rust
+crates, `init --types` runs in the app's runner, so the crates' UI sets are declared too. NSH's declarations come from `nsh_js::type_definitions` and `nsh_bundler` (Apache-2.0),
+which is why `declarations` is a default feature. For `supermotion` and `nsh-webgpu` the types are the embedded TSX
+sources themselves: no `.d.ts` step, which would need `tsc` at build time.
 
 The authoring module lives in `tsx/` and is embedded into the binary (`include_str!`) and extracted
 into a scratch app for every build, so a bare `import … from "supermotion"` resolves without a
 package install. `tsx/geo.tsx` bounds map/globe projections, country fills, graticule lines, `Path2D` country/globe
 outlines, routes and diagram layouts in deterministic LRU caches (normalizing `-0` keys, plus per-mount layout caches
 in `Gantt` and `CycleDiagram`) so repeated frames skip re-projection and path reconstruction. Fonts are bundled in
-`crates/nsh-render/fonts` (Inter, SIL OFL); system fonts are off unless `--system-fonts`.
+`crates/nsh-render/fonts` (Inter, JetBrains Mono, Newsreader, Oswald and Space Grotesk, each under the SIL OFL); system fonts are off unless `--system-fonts`.
 
 ## Threading and safety invariants
 

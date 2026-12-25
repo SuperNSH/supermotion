@@ -188,6 +188,15 @@ fn a_character_no_font_draws_is_a_warning_with_its_code_point() {
 }
 
 #[test]
+fn an_emoji_no_font_draws_is_a_warning_that_names_the_command_to_run() {
+    let report = check(fixture("emoji.tsx"));
+    let finding = one(&report, "MOTION_W007", Severity::Warning);
+    let fix = finding.fix.as_deref().expect("a fix");
+    assert!(fix.contains("supermotion fonts add \"Noto Color Emoji\""), "{fix}");
+    assert!(fix.contains("import \"./fonts/NotoColorEmoji-400.ttf\""), "{fix}");
+}
+
+#[test]
 fn audio_trimmed_to_run_past_the_video_is_an_error() {
     let dir = scratch("audio-long");
     let report = check(audio_entry(dir.path(), 30, 3, "trimEnd={2.5}"));
@@ -452,6 +461,44 @@ fn adjacent_code_tokens_do_not_report_overlap() {
     assert!(overlaps.is_empty(), "{overlaps:?}");
 }
 
+fn check_with(entry: &str, which: &str) -> CheckReport {
+    let mut source = source(fixture(entry));
+    source.props = Some(serde_json::json!({ "which": which }));
+    review::check(&source).expect("the composition checks")
+}
+
+#[test]
+fn a_title_painted_on_a_canvas_past_the_frame_edge_is_an_error_as_a_plain_one_is() {
+    for which in ["layered", "outline", "gradient"] {
+        let report = check_with("layered-clipped.tsx", which);
+        let finding = one(&report, "MOTION_E001", Severity::Error);
+        assert_eq!(finding.node.as_deref(), Some("Clipped title"), "{which}");
+        assert!(finding.message.contains("right by"), "{which}: {finding:?}");
+        assert!(report.findings.iter().all(|finding| finding.code != "MOTION_W006"), "{which}: {:?}", report.findings);
+    }
+}
+
+fn overlaps_of(entry: &str, which: &str) -> Vec<Finding> {
+    let report = check_with(entry, which);
+    report.findings.into_iter().filter(|finding| ["MOTION_E003", "MOTION_W011"].contains(&finding.code)).collect()
+}
+
+#[test]
+fn the_parts_of_one_text_and_the_two_scenes_of_a_cut_do_not_overlap_each_other() {
+    for which in ["wiggle", "roll", "morph", "cut"] {
+        let found = overlaps_of("one-text.tsx", which);
+        assert!(found.is_empty(), "{which}: {found:?}");
+    }
+}
+
+#[test]
+fn two_animated_texts_and_a_title_over_a_cut_still_overlap() {
+    for which in ["twoWords", "titleOverCut"] {
+        let found = overlaps_of("one-text.tsx", which);
+        assert!(found.iter().any(|finding| finding.code == "MOTION_E003"), "{which}: {found:?}");
+    }
+}
+
 #[test]
 fn the_part_of_an_svg_animation_that_is_drawn_still_is_a_warning_naming_it() {
     let check_of = |which: &str| {
@@ -478,4 +525,22 @@ fn the_part_of_an_svg_animation_that_is_drawn_still_is_a_warning_naming_it() {
     for which in ["img", "canvas", "image", "still"] {
         assert!(check_of(which).findings.iter().all(|finding| finding.code != "MOTION_W017"), "{which}");
     }
+}
+
+#[test]
+fn an_opaque_box_between_two_texts_keeps_them_from_overlapping() {
+    for which in ["opaque", "gradient", "rounded"] {
+        let found = overlaps_of("covered.tsx", which);
+        assert!(found.is_empty(), "{which}: {found:?}");
+    }
+    for which in ["glass", "faded", "soft", "tilted", "behind"] {
+        let found = overlaps_of("covered.tsx", which);
+        assert!(found.iter().any(|finding| finding.code == "MOTION_E003"), "{which}: {found:?}");
+    }
+}
+
+#[test]
+fn a_box_that_slides_over_a_text_does_not_lower_its_contrast() {
+    let report = check_with("covered.tsx", "wipe");
+    assert!(report.findings.iter().all(|finding| finding.code != "MOTION_W006"), "{:?}", report.findings);
 }

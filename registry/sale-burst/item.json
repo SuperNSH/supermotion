@@ -1,0 +1,34 @@
+{
+  "$schema": "https://ui.shadcn.com/schema/registry-item.json",
+  "name": "sale-burst",
+  "type": "registry:component",
+  "title": "Sale badge",
+  "description": "A discount badge as a starburst, a ribbon or a corner sash.",
+  "files": [
+    {
+      "path": "sale-burst.tsx",
+      "type": "registry:component"
+    }
+  ],
+  "registryDependencies": [],
+  "meta": {
+    "version": "1.0.0",
+    "license": "MIT",
+    "maintainer": "supermotion",
+    "released": "2026-12-24",
+    "engine": "0.1.0",
+    "plain": [
+      "sale badge",
+      "fifty percent off sticker",
+      "discount flash",
+      "ribbon in the corner"
+    ],
+    "technical": [
+      "starburst",
+      "sale flash",
+      "corner ribbon",
+      "offer badge"
+    ],
+    "example": "<SaleBurst text=\"50%\" caption=\"off\" />"
+  }
+}

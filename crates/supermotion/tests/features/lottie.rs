@@ -319,9 +319,86 @@ fn a_layer_style_is_drawn_or_fails_the_render_by_name() {
     let frame = still("layer_style.tsx", 0, Some(serde_json::json!({ "style": shadow }))).expect("renders");
     assert!(red(frame.at(435, 180)), "the shadow falls 30 px to the right: {:?}", frame.at(435, 180));
     assert!(frame.at(320, 180).iter().all(|channel| *channel > 200), "the card covers its shadow");
-    let bevel = serde_json::json!({ "style": { "ty": 5, "nm": "Bevel and Emboss" } });
-    let message = still("layer_style.tsx", 0, Some(bevel)).expect_err("a bevel is not drawn").to_string();
+    let pillow = serde_json::json!({ "style": { "ty": 5, "nm": "Bevel and Emboss", "bs": 4 } });
+    let message = still("layer_style.tsx", 0, Some(pillow)).expect_err("a pillow emboss is not drawn").to_string();
     assert!(message.contains("Card") && message.contains("Bevel and Emboss"), "{message}");
+}
+
+fn styled_card(style: serde_json::Value, check: impl Fn(&Still)) {
+    let props = serde_json::json!({ "style": style });
+    let cpu = still_with("layer_style.tsx", 0, Some(props.clone()), Renderer::Cpu).expect("renders");
+    check(&cpu);
+    if let Ok(gpu) = still_with("layer_style.tsx", 0, Some(props), Renderer::Gpu) {
+        check(&gpu);
+        let psnr = psnr_db(&cpu.pixels, &gpu.pixels);
+        assert!(psnr > 35.0, "CPU vs GPU PSNR too low: {psnr:.2} dB");
+    }
+}
+
+#[test]
+fn a_gradient_overlay_fills_the_layer_along_its_angle() {
+    let gradient = |angle: i32| {
+        serde_json::json!({
+            "ty": 8, "nm": "Gradient Overlay", "o": { "k": 100 }, "a": { "k": angle }, "gt": { "k": 1 },
+            "gf": { "p": 2, "k": { "a": 0, "k": [0, 1, 0, 0, 1, 0, 0, 1] } }
+        })
+    };
+    styled_card(gradient(0), |frame| {
+        let (left, right) = (frame.at(225, 180), frame.at(415, 180));
+        assert!(left[0] > 230 && left[2] < 25, "the first stop is on the left: {left:?}");
+        assert!(right[2] > 230 && right[0] < 25, "the last stop is on the right: {right:?}");
+        assert!(frame.at(435, 180)[0] < 10, "nothing outside the card");
+    });
+    styled_card(gradient(90), |frame| {
+        let (top, bottom) = (frame.at(320, 123), frame.at(320, 237));
+        assert!(bottom[0] > 230 && top[2] > 230, "90 degrees runs from the bottom up: {bottom:?} {top:?}");
+    });
+}
+
+#[test]
+fn a_satin_shades_the_edges_and_inverted_shades_the_middle() {
+    let satin = |invert: u8| {
+        serde_json::json!({
+            "ty": 6, "nm": "Satin", "c": { "k": [1, 0, 0, 1] }, "o": { "k": 100 }, "a": { "k": 0 },
+            "d": { "k": 40 }, "s": { "k": 0 }, "in": { "k": invert }, "bm": { "k": 0 }
+        })
+    };
+    styled_card(satin(0), |frame| {
+        assert!(red(frame.at(230, 180)) && red(frame.at(410, 180)), "both sides are shaded");
+        assert!(frame.at(320, 180)[1] > 240, "the middle stays white");
+        assert!(frame.at(435, 180)[0] < 10, "nothing outside the card");
+    });
+    styled_card(satin(1), |frame| {
+        assert!(red(frame.at(320, 180)), "inverted, the middle is shaded");
+        assert!(frame.at(230, 180)[1] > 240, "and the sides stay white");
+    });
+}
+
+#[test]
+fn a_bevel_lights_one_edge_and_shades_the_other() {
+    let bevel = |kind: u8, direction: u8| {
+        serde_json::json!({
+            "ty": 5, "nm": "Bevel and Emboss", "bs": { "k": kind }, "bd": { "k": direction }, "s": { "k": 30 },
+            "a": { "k": 180 }, "ll": { "k": 30 }, "sr": { "k": 100 },
+            "hc": { "k": [1, 0, 0, 1] }, "ho": { "k": 100 }, "hm": { "k": 0 },
+            "sc": { "k": [0, 0, 1, 1] }, "so": { "k": 100 }, "sm": { "k": 0 }
+        })
+    };
+    let lit = |pixel: [u8; 3]| pixel[0] > 200 && pixel[1] < 100;
+    let shaded = |pixel: [u8; 3]| pixel[2] > 200 && pixel[0] < 100;
+    styled_card(bevel(2, 1), |frame| {
+        assert!(lit(frame.at(224, 180)), "the edge facing the light: {:?}", frame.at(224, 180));
+        assert!(shaded(frame.at(416, 180)), "the far edge: {:?}", frame.at(416, 180));
+        assert!(frame.at(320, 180).iter().all(|channel| *channel > 240), "the middle is flat");
+        assert!(frame.at(214, 180)[0] < 10, "an inner bevel stays inside");
+    });
+    styled_card(bevel(2, 2), |frame| {
+        assert!(shaded(frame.at(224, 180)) && lit(frame.at(416, 180)), "direction down swaps the edges");
+    });
+    styled_card(bevel(1, 1), |frame| {
+        assert!(frame.at(214, 180)[0] > 150, "an outer bevel lights outside: {:?}", frame.at(214, 180));
+        assert!(frame.at(224, 180).iter().all(|channel| *channel > 240), "and leaves the card alone");
+    });
 }
 
 #[test]

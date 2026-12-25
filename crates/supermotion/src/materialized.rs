@@ -6,10 +6,11 @@ use std::{
     time::SystemTime,
 };
 
+use nsh_media::{EFFECTS_VERSION, Effects, SFX, Sfx, effected_wav};
 use nsh_render::decode_data_uri;
 use nsh_scene::{DisplayItem, DisplayList};
 
-use crate::{Error, assets::AssetResolver, remote};
+use crate::{Error, assets::AssetResolver, remote, suggest::nearest};
 
 static FILES: Mutex<BTreeMap<(PathBuf, String), PathBuf>> = Mutex::new(BTreeMap::new());
 
@@ -25,6 +26,70 @@ pub(crate) fn data_uri_file(uri: &str) -> Result<PathBuf, String> {
         publish(&path, |file| file.write_all(&bytes).map_err(|error| error.to_string()))?;
         Ok(path)
     })
+}
+
+pub(crate) fn effected_file(source: &Path, stream: usize, effects: &Effects, tail: bool) -> Result<PathBuf, String> {
+    let failed = |error: std::io::Error| format!("reading {}: {error}", source.display());
+    let mut hasher = blake3::Hasher::new();
+    hasher.update_reader(std::fs::File::open(source).map_err(failed)?).map_err(failed)?;
+    hasher.update(format!("\n{stream} {tail} {EFFECTS_VERSION} {effects:?}").as_bytes());
+    made_once(hasher.finalize().to_hex().to_string(), |stem| {
+        let path = stem.with_extension("wav");
+        if !path.is_file() {
+            let wav = effected_wav(source, stream, effects, tail).map_err(|error| error.to_string())?;
+            publish(&path, |file| file.write_all(&wav).map_err(|error| error.to_string()))?;
+        }
+        Ok(path)
+    })
+}
+
+pub(crate) fn sfx_file(src: &str) -> Result<PathBuf, String> {
+    made_once(blake3::hash(src.as_bytes()).to_hex().to_string(), |stem| {
+        let request = src.strip_prefix("sfx:").unwrap_or(src);
+        let (name, query) = request.split_once('?').unwrap_or((request, ""));
+        let (mut seed, mut seconds) = ("0", None);
+        for part in query.split('&').filter(|part| !part.is_empty()) {
+            match part.split_once('=') {
+                Some(("seed", value)) => seed = value,
+                Some(("seconds", value)) => seconds = Some(value),
+                _ => return Err(format!("sfx: {src:?} takes only seed and seconds")),
+            }
+        }
+        let wav = sfx_wav(name, seed, seconds)?;
+        let path = stem.with_extension("wav");
+        // why: the segment cache stamps a file's modification time, so an unchanged sound is left alone.
+        if std::fs::read(&path).ok().as_ref() != Some(&wav) {
+            publish(&path, |file| file.write_all(&wav).map_err(|error| error.to_string()))?;
+        }
+        Ok(path)
+    })
+}
+
+pub(crate) fn sfx_wav(name: &str, seed: &str, seconds: Option<&str>) -> Result<Vec<u8>, String> {
+    let sound = sfx_named(name)?;
+    let seed = seed
+        .parse::<u32>()
+        .map_err(|_| format!("sfx: seed must be a whole number from 0 to {}, got {seed}", u32::MAX))?;
+    let seconds = match seconds {
+        None => sound.seconds,
+        Some(given) => given
+            .parse::<f64>()
+            .ok()
+            .filter(|seconds| (0.02..=10.0).contains(seconds))
+            .ok_or_else(|| format!("sfx: seconds must be from 0.02 to 10, got {given}"))?,
+    };
+    sound.wav(seed, seconds).map_err(|error| error.to_string())
+}
+
+fn sfx_named(name: &str) -> Result<&'static Sfx, String> {
+    if let Some(sound) = SFX.iter().find(|sound| sound.name == name) {
+        return Ok(sound);
+    }
+    let hint = match nearest(name, SFX.iter().map(|sound| sound.name)) {
+        Some(known) => format!("did you mean \"{known}\"?"),
+        None => format!("use one of {}", SFX.map(|sound| sound.name).join(", ")),
+    };
+    Err(format!("sfx: unknown sound \"{name}\"; {hint}"))
 }
 
 pub(crate) fn resolve_stills(list: &mut DisplayList, assets: &AssetResolver) -> Result<(), Error> {

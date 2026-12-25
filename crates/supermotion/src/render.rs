@@ -5,7 +5,7 @@ use std::{
     ffi::OsStr,
     path::{Path, PathBuf},
     sync::{
-        Arc, Condvar, Mutex, MutexGuard,
+        Arc, Condvar, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender},
     },
@@ -16,10 +16,10 @@ use std::{
 use nsh_core::{Points, Size};
 use nsh_media::{
     AudioInput, Backend, BufferPool, Codec, Container, DecoderKill, Encoder, EncoderCancel, EncoderConfig, Fps, Frame,
-    FrameLayout, FrameSender, FrameSize, Hardware, ImageSequence, OrderedWriter, PixelFormat, Preset, Tune,
-    USER_LOG_TARGET, WRITER_STOPPED, encode_segment_audio, encode_webp, ffmpeg_installed, flatten_over_black,
-    join_segments_with_audio, nv12_from_premultiplied, nv12_from_straight, write_jpeg, yuv420p_from_premultiplied,
-    yuv420p_from_straight,
+    FrameLayout, FrameSender, FrameSize, Hardware, ImageSequence, Loudness, OrderedWriter, PixelFormat, Preset,
+    SubtitleTrack, Tune, USER_LOG_TARGET, WRITER_STOPPED, WholeMix, add_subtitles, encode_segment_audio, encode_webp,
+    ffmpeg_installed, flatten_over_black, join_segments_with_audio, nv12_from_premultiplied, nv12_from_straight,
+    subtitle_codec, write_jpeg, yuv420p_from_premultiplied, yuv420p_from_straight,
 };
 use nsh_render::{
     FontRegistry, ImageStore, Painter, SkiaTextEngine, StillSvg,
@@ -36,6 +36,8 @@ use crate::{
     driver::CompositionMeta,
     gpu_views::GpuFrames,
     kit::{KitAnswers, SharedFonts},
+    review::BakeReport,
+    scope::Scope,
     segment_cache::SegmentStore,
     studio_edits::{self, ChosenDocument, EditDocument, Stage, StageSetup, props_over_studio, studio_sounds},
     video::VideoFrames,
@@ -290,6 +292,7 @@ pub struct RenderJob {
     pub null_encoder: bool,
     pub renderer: Renderer,
     pub studio: Option<(String, EditDocument)>,
+    pub subtitles: Vec<SubtitleTrack>,
 }
 
 impl RenderJob {
@@ -321,6 +324,7 @@ impl RenderJob {
             null_encoder: false,
             renderer: Renderer::Auto,
             studio: None,
+            subtitles: Vec::new(),
         }
     }
 }
@@ -379,6 +383,7 @@ pub struct StillJob {
     pub cancel: Cancel,
     pub delay_timeout: Duration,
     pub crop: Option<Crop>,
+    pub scope: Option<Scope>,
     pub extensions: Extensions,
     pub renderer: Renderer,
     pub studio: Option<(String, EditDocument)>,
@@ -393,6 +398,7 @@ impl StillJob {
             output: output.into(),
             frame: 0,
             crop: None,
+            scope: None,
             format: ImageFormat::Png,
             motion_blur: None,
             scale: 1.0,
@@ -507,6 +513,7 @@ pub fn render(job: &RenderJob, progress: impl FnMut(Progress) + Send + 'static) 
             encoding: job.encoding.clone(),
             null_encoder: job.null_encoder,
             cache: job.cache.clone(),
+            subtitles: job.subtitles.clone(),
         },
     };
     let (outcome, painted, deduped) = spawn(config, progress)?;
@@ -547,16 +554,11 @@ pub fn render_still(job: &StillJob) -> Result<StillSummary, Error> {
         profiler: Arc::new(Profiler::default()),
         renderer: job.renderer,
         studio: job.studio.clone(),
-        mode: Mode::Still { path: job.output.clone(), format: job.format, crop: job.crop },
+        mode: Mode::Still { path: job.output.clone(), format: job.format, crop: job.crop, scope: job.scope },
     };
     let (outcome, _, _) = spawn(config, |_| {})?;
-    Ok(StillSummary {
-        frame: job.frame,
-        path: job.output.clone(),
-        width: outcome.width,
-        height: outcome.height,
-        elapsed: started.elapsed(),
-    })
+    let (width, height) = job.scope.map_or((outcome.width, outcome.height), Scope::size);
+    Ok(StillSummary { frame: job.frame, path: job.output.clone(), width, height, elapsed: started.elapsed() })
 }
 
 pub fn render_frames(job: &FramesJob, progress: impl FnMut(Progress) + Send + 'static) -> Result<FramesSummary, Error> {
@@ -611,9 +613,25 @@ struct Profiler {
     encode_ns: AtomicU64,
     cache_hits: AtomicU64,
     zero_copy_frames: AtomicU64,
+    bakes: Mutex<BTreeMap<String, BakeTime>>,
+}
+
+#[derive(Debug)]
+struct BakeTime {
+    ms: f64,
+    cached: bool,
 }
 
 impl Profiler {
+    fn add_bakes(&self, reports: &[BakeReport]) {
+        let mut bakes = self.bakes.lock().unwrap_or_else(PoisonError::into_inner);
+        for report in reports {
+            let bake = bakes.entry(report.name.clone()).or_insert(BakeTime { ms: 0.0, cached: true });
+            bake.ms = bake.ms.max(report.ms);
+            bake.cached &= report.cached;
+        }
+    }
+
     fn add_bundle(&self, elapsed: Duration) {
         self.bundle_ns.fetch_add(elapsed.as_nanos() as u64, Ordering::Relaxed);
     }
@@ -644,7 +662,10 @@ impl Profiler {
     }
 
     fn report(&self, total: Duration, outcome: &RunOutcome, deduped: u32, fps: f64) -> Value {
+        let bakes = self.bakes.lock().unwrap_or_else(PoisonError::into_inner);
         json!({
+            "bake_ms": bakes.values().map(|bake| bake.ms).sum::<f64>(),
+            "bake_cached": bakes.values().filter(|bake| bake.cached).count(),
             "bundle_ms": ns_to_ms(self.bundle_ns.load(Ordering::Relaxed)),
             "audio_prepass_ms": ns_to_ms(self.audio_prepass_ns.load(Ordering::Relaxed)),
             "step_ms": ns_to_ms(self.step_ns.load(Ordering::Relaxed)),
@@ -711,6 +732,7 @@ enum Mode {
         encoding: Encoding,
         null_encoder: bool,
         cache: Option<PathBuf>,
+        subtitles: Vec<SubtitleTrack>,
     },
     Sequence {
         dir: PathBuf,
@@ -722,6 +744,7 @@ enum Mode {
         path: PathBuf,
         format: ImageFormat,
         crop: Option<Crop>,
+        scope: Option<Scope>,
     },
 }
 
@@ -859,7 +882,7 @@ enum FrameKind {
 enum Sink {
     Pump(SyncSender<FrameJob>),
     Sequence { sequence: ImageSequence, flatten: bool },
-    Still { path: PathBuf, format: ImageFormat, crop: Option<Crop> },
+    Still { path: PathBuf, format: ImageFormat, crop: Option<Crop>, scope: Option<Scope> },
 }
 
 impl Sink {
@@ -880,9 +903,13 @@ impl Sink {
                 let _ = events.send(Event::Wrote { duplicate: false });
                 Ok(())
             }
-            Self::Still { path, format, crop } => {
+            Self::Still { path, format, crop, scope } => {
                 let frame = match crop {
                     Some(crop) => nsh_media::crop(&frame, crop.x, crop.y, crop.width, crop.height)?,
+                    None => frame,
+                };
+                let frame = match scope {
+                    Some(scope) => scope.draw(&flatten_over_black(&frame)?)?,
                     None => frame,
                 };
                 match format {
@@ -912,7 +939,29 @@ impl Sink {
     }
 }
 
+fn check_subtitles(job: &RenderJob) -> Result<(), Error> {
+    if job.subtitles.is_empty() {
+        return Ok(());
+    }
+    subtitle_codec(Container::from_path(&job.output).map_err(Error::Media)?).map_err(Error::Media)?;
+    if job.frames.is_some() {
+        return Err(Error::invalid("--subtitles cannot be used with --frames"));
+    }
+    // why: ffmpeg's stream copy drops the parameter sets of an HEVC alpha layer, which loses the transparency.
+    if job.codec == Codec::HevcAlpha {
+        return Err(Error::invalid("--subtitles cannot be used with hevc-alpha; use --codec prores4444"));
+    }
+    if !ffmpeg_installed() {
+        return Err(Error::invalid("--subtitles needs ffmpeg (set FFMPEG)"));
+    }
+    match job.subtitles.iter().find(|track| !track.path.is_file()) {
+        Some(track) => Err(Error::invalid(format!("no subtitle file at {}", track.path.display()))),
+        None => Ok(()),
+    }
+}
+
 fn check_job(job: &RenderJob) -> Result<(), Error> {
+    check_subtitles(job)?;
     nsh_media::check_backend(job.backend, job.codec).map_err(Error::Media)?;
     // why: ffmpeg has no software encoder for HEVC with alpha, so this is refused before the engine starts.
     if job.codec == Codec::HevcAlpha && job.hardware == Hardware::Software {
@@ -1100,7 +1149,7 @@ fn run_pass(mut config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, 
     };
     let (mut audio, audio_meta) = if needs_audio_pass && pending_audio.is_none() {
         let audio_started = Instant::now();
-        let (clips, meta) = collect_audio_with_fonts(
+        let (clips, meta, bakes) = collect_audio_with_fonts(
             &bundle,
             AudioPass {
                 answers: answers.clone(),
@@ -1114,6 +1163,7 @@ fn run_pass(mut config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, 
             &config.cancel,
         )?;
         profiler.add_audio_prepass(audio_started.elapsed());
+        profiler.add_bakes(&bakes);
         (clips, Some(meta))
     } else {
         (Vec::new(), None)
@@ -1146,7 +1196,11 @@ fn run_pass(mut config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, 
         config.frames,
         move || cancel.is_cancelled(),
     )?;
+    if let Mode::Still { crop, .. } = &config.mode {
+        stepper.crop = *crop;
+    }
     profiler.add_step(step_start_started.elapsed());
+    profiler.add_bakes(stepper.bake_reports());
     if let Some(expected) = audio_meta.filter(|expected| expected != stepper.meta()) {
         return Err(Error::Metadata(format!(
             "composition `{}` resolved differently in the audio pre-pass and the frames",
@@ -1265,7 +1319,7 @@ fn run_pass(mut config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, 
             let (files, directory): (Vec<PathBuf>, Option<PathBuf>) = if segmented {
                 let parent = output.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or(Path::new("."));
                 let directory = tempfile::Builder::new()
-                    .prefix(".nsh-segments-")
+                    .prefix(&format!("{}{}-", crate::leftovers::SEGMENTS_PREFIX, std::process::id()))
                     .tempdir_in(parent)
                     .map_err(|error| Error::io("creating the segment directory", error))?
                     .keep();
@@ -1376,7 +1430,7 @@ fn run_pass(mut config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, 
             } else {
                 (vec![temp.clone()], None)
             };
-            let settings = VideoSettings {
+            let mut settings = VideoSettings {
                 codec: *codec,
                 crf: *crf,
                 bitrate: *bitrate,
@@ -1387,7 +1441,7 @@ fn run_pass(mut config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, 
                 fps,
                 alpha_background,
                 layout,
-                loudness: meta.loudness,
+                loudness: meta.loudness.map(Loudness::from),
                 segment_threads: seg_threads,
             };
             for ((file, &count), &cached) in files.iter().zip(&counts).zip(&cached_lanes) {
@@ -1411,7 +1465,9 @@ fn run_pass(mut config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, 
             let inputs = if silent || deferred_audio.is_some() {
                 Vec::new()
             } else {
-                audio_inputs(&audio, &assets.unrecorded(), stepper.videos(), range_start_s, range_duration_s)?
+                let (assets, videos) = (assets.unrecorded(), stepper.videos());
+                settings.loudness = span_loudness(&audio, &assets, videos, &meta, range_start_s, range_duration_s)?;
+                audio_inputs(&audio, &assets, videos, range_start_s, range_duration_s)?
             };
             if let Some(directory) = directory {
                 let mut joined = settings.encoder(&temp, range.count(), true);
@@ -1426,7 +1482,6 @@ fn run_pass(mut config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, 
                         audio_path,
                         container,
                         encoding.audio_bitrate,
-                        meta.loudness,
                         config.cancel.clone(),
                     )?);
                 } else if !inputs.is_empty() {
@@ -1436,12 +1491,12 @@ fn run_pass(mut config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, 
                         container,
                         range_duration_s,
                         encoding.audio_bitrate,
-                        meta.loudness,
+                        settings.loudness.clone(),
                         config.cancel.clone(),
                     )?);
                 }
                 joined.audio = inputs.clone();
-                joined.loudness = meta.loudness;
+                joined.loudness = settings.loudness.clone();
                 join = Some(JoinPlan { config: joined, files: files.clone(), list: directory.join("segments.txt") });
             }
             LaneTarget::Video { settings, files, inputs, segmented, deferred_audio }
@@ -1452,8 +1507,8 @@ fn run_pass(mut config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, 
                 flatten: matches!(format, ImageFormat::Jpeg { .. }),
             },
         },
-        Mode::Still { path, format, crop } => {
-            LaneTarget::Frames { sink: Sink::Still { path: path.clone(), format: *format, crop: *crop } }
+        Mode::Still { path, format, crop, scope } => {
+            LaneTarget::Frames { sink: Sink::Still { path: path.clone(), format: *format, crop: *crop, scope: *scope } }
         }
     };
 
@@ -1588,6 +1643,19 @@ fn run_pass(mut config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, 
             join_segments_with_audio(&plan.config, &plan.files, &plan.list, pre_encoded_audio.as_deref())
                 .map_err(Error::Media)?;
             profiler.add_encode(encode_started.elapsed());
+        }
+        if let Mode::Video { subtitles, .. } = &config.mode
+            && !subtitles.is_empty()
+        {
+            let temp = partial_path(&output)
+                .map_err(|error| Error::io(format!("reserving a partial video next to {}", output.display()), error))?;
+            let subtitled = PartialVideo { path: temp.clone(), cancel: config.cancel.clone(), keep: false };
+            config.cancel.open_partial(temp.clone());
+            let encode_started = Instant::now();
+            add_subtitles(&guard.path, &temp, subtitles, || config.cancel.is_cancelled())
+                .map_err(|error| if config.cancel.is_cancelled() { Error::Cancelled } else { Error::Media(error) })?;
+            profiler.add_encode(encode_started.elapsed());
+            guard = subtitled;
         }
         guard.keep = true;
         std::fs::rename(&guard.path, &output).map_err(|error| {
@@ -2010,7 +2078,7 @@ struct VideoSettings {
     fps: Fps,
     alpha_background: bool,
     layout: FrameLayout,
-    loudness: Option<f64>,
+    loudness: Option<Loudness>,
     segment_threads: Option<u32>,
 }
 
@@ -2035,7 +2103,7 @@ impl VideoSettings {
             config.pix_fmt = Some(format);
         }
         config.input = self.layout;
-        config.loudness = if segment { None } else { self.loudness };
+        config.loudness = if segment { None } else { self.loudness.clone() };
         config.faststart = !segment;
         config.threads = if segment { self.segment_threads } else { None };
         config
@@ -2259,6 +2327,14 @@ impl Lanes {
                                     deferred.range_start_s,
                                     deferred.range_duration_s,
                                 )?;
+                                encoder.loudness = span_loudness(
+                                    &clips,
+                                    &deferred.assets,
+                                    &mut videos,
+                                    &audio_meta,
+                                    deferred.range_start_s,
+                                    deferred.range_duration_s,
+                                )?;
                                 encoder.validate().map_err(Error::Media)?;
                                 let spawned = Encoder::spawn(encoder)?;
                                 #[cfg(target_os = "macos")]
@@ -2451,12 +2527,10 @@ fn blend(
     total: u32,
     output: &FrameOutput,
 ) -> Result<Frame, Error> {
+    let parts = &whole_for_undrawable(parts, painter.gpu_context())?;
     let Some((first, _)) = parts.first() else {
         return Err(Error::engine("a blended frame has no sub-frames"));
     };
-    for (list, _) in parts {
-        crate::three::prepare_list(list, painter.gpu_context())?;
-    }
     #[cfg(target_os = "macos")]
     if let Some(frame) = paint_into_pixel_buffer(painter, output, |painter, surface| {
         painter.paint_blended_into_io_surface(parts, total, surface)
@@ -2499,6 +2573,24 @@ fn blend(
     }
 }
 
+fn whole_for_undrawable(
+    parts: &[(DisplayList, u32)],
+    gpu: Option<&nsh_render::SharedGpuContext>,
+) -> Result<Vec<(DisplayList, u32)>, Error> {
+    let mut kept: Vec<(DisplayList, u32)> = Vec::with_capacity(parts.len());
+    for (list, weight) in parts {
+        if let Err(error) = crate::three::prepare_list(list, gpu) {
+            let Some((_, whole)) = kept.first_mut() else {
+                return Err(error);
+            };
+            *whole += weight;
+        } else {
+            kept.push((list.clone(), *weight));
+        }
+    }
+    Ok(kept)
+}
+
 struct SubFrames {
     parts: Vec<(DisplayList, [u8; 32], u32)>,
     hasher: blake3::Hasher,
@@ -2509,12 +2601,20 @@ impl SubFrames {
         Self { parts: Vec::new(), hasher: blake3::Hasher::new() }
     }
 
-    fn push(&mut self, list: DisplayList, hash: [u8; 32]) {
-        self.hasher.update(&hash);
-        match self.parts.last_mut() {
-            Some((_, previous, weight)) if *previous == hash => *weight += 1,
-            _ => self.parts.push((list, hash, 1)),
+    fn push(&mut self, list: DisplayList, hash: [u8; 32], times: u32) {
+        for _ in 0..times {
+            self.hasher.update(&hash);
         }
+        match self.parts.last_mut() {
+            Some((_, previous, weight)) if *previous == hash => *weight += times,
+            _ => self.parts.push((list, hash, times)),
+        }
+    }
+
+    fn repeat_whole(&mut self) {
+        let (_, hash, weight) = &mut self.parts[0];
+        self.hasher.update(hash);
+        *weight += 1;
     }
 
     fn finish(self, samples: u32) -> ([u8; 32], Vec<(DisplayList, u32)>) {
@@ -2579,11 +2679,11 @@ pub(crate) struct Stepper {
     images: ImageStore,
     warnings: bool,
     seen_images: FxHashSet<Arc<str>>,
-    ready: Arc<AtomicBool>,
     meta: CompositionMeta,
     offsets: Vec<f64>,
     samples: u32,
     start_frame: u32,
+    crop: Option<Crop>,
 }
 
 impl Stepper {
@@ -2633,10 +2733,6 @@ impl Stepper {
         let samples = blur.map_or(1, |blur| blur.samples);
         let shutter = blur.map_or(0.0, |blur| blur.shutter_angle / 360.0);
         let offsets = (0..samples).map(|index| f64::from(index) / f64::from(samples) * shutter).collect();
-        // why: nsh-engine hands images over as bytes in the mount batch and they decode synchronously, so nothing is awaited.
-        let ready = Arc::new(AtomicBool::new(true));
-        let ready_flag = ready.clone();
-        driver.set_ready_hook(move || ready_flag.load(Ordering::Relaxed));
         let mut scene = Scene::new(meta.size(), setup.scale);
         scene.set_background(meta.background);
         let mut preloader = Painter::new();
@@ -2664,11 +2760,11 @@ impl Stepper {
             images: setup.images,
             warnings: setup.warnings,
             seen_images: FxHashSet::default(),
-            ready,
             meta,
             offsets,
             samples,
             start_frame,
+            crop: None,
         };
         if start_frame > 0 {
             // why: nsh-core's Animator anchors timing animations on their first tick, so Composition's clock must anchor at t = 0 before jumping.
@@ -2714,6 +2810,10 @@ impl Stepper {
         self.assets.clone()
     }
 
+    pub(crate) fn bake_reports(&self) -> &[BakeReport] {
+        self.driver.bake_reports()
+    }
+
     pub(crate) fn videos(&mut self) -> &mut VideoFrames {
         &mut self.videos
     }
@@ -2739,14 +2839,26 @@ impl Stepper {
         }
     }
 
+    pub(crate) fn caption_pages(&self) -> Vec<crate::reading_speed::CaptionPage> {
+        self.driver.caption_pages()
+    }
+
     pub(crate) fn still_svgs(&self) -> Vec<StillSvg> {
         self.images.still_svgs()
     }
 
     pub(crate) fn step(&mut self, frame: u32, paint: bool) -> Result<Option<Stepped>, Error> {
+        let stepped = self.step_sub_frames(frame, paint);
+        stepped.map_err(|error| if self.driver.between_frames() { error.in_sub_frame() } else { error })
+    }
+
+    fn step_sub_frames(&mut self, frame: u32, paint: bool) -> Result<Option<Stepped>, Error> {
         let mut subframes = SubFrames::new();
-        let offsets = if paint { &self.offsets[..] } else { &self.offsets[..1] };
-        for &offset in offsets {
+        let held = self.meta.duration_in_frames > 1 && frame + 1 >= self.meta.duration_in_frames;
+        let steps = if paint && !held { self.offsets.len() } else { 1 };
+        let times = if held { self.samples } else { 1 };
+        for index in 0..steps {
+            let offset = self.offsets[index];
             let output = self.driver.step_at(frame, offset)?;
             for batch in &output.batches {
                 self.scene.apply(batch);
@@ -2761,47 +2873,17 @@ impl Stepper {
             if !paint {
                 continue;
             }
-            let mut list = self.scene.display_list();
-            if let Some(gpu) = self.gpu.as_deref()
-                && !self.gpu_checked
-                && list
-                    .items()
-                    .iter()
-                    .any(|item| matches!(item, DisplayItem::ShaderFill { .. } | DisplayItem::SaveLayerShader { .. }))
-            {
-                require_gpu(gpu, &mut self.gpu_checked)?;
-            }
-            list.set_fonts(self.fonts.version());
-            crate::remote::resolve_images(&mut list)?;
-            crate::materialized::resolve_stills(&mut list, &self.assets)?;
-            self.videos.resolve(&mut list)?;
-            self.sksl.resolve(&mut list, &mut self.videos, &self.fonts)?;
-            self.lottie.resolve(&mut list, output.time * self.meta.fps)?;
-            self.svgs.resolve(&mut list, output.time, |key| {
-                let path = self.preloader.image_path(key).ok()?;
-                self.assets.note(&path);
-                Some(path)
-            });
-            self.three.resolve(&mut list)?;
-            self.webgpu.resolve(&mut list)?;
-            if let Some(views) = self.gpu_views.as_mut() {
-                views.resolve(&mut list)?;
-            }
-            if has_new_image(&list, &mut self.seen_images) {
-                visit_image_files(&list, |key| {
-                    if !key.starts_with(nsh_render::MOVED_SVG)
-                        && let Ok(path) = self.preloader.image_path(key)
-                    {
-                        self.assets.note(&path);
-                    }
-                });
-                if let Some(error) = self.preloader.preload(&list).into_iter().next() {
-                    self.ready.store(false, Ordering::Relaxed);
-                    return Err(Error::Render(error));
+            match self.resolved_list(output.time) {
+                Ok(list) => {
+                    let hash = list.hash();
+                    subframes.push(list, hash, times);
                 }
+                Err(_) if index > 0 => {
+                    self.seen_images.clear();
+                    subframes.repeat_whole();
+                }
+                Err(error) => return Err(error),
             }
-            let hash = list.hash();
-            subframes.push(list, hash);
         }
         self.videos.end_pass();
         if !paint {
@@ -2810,6 +2892,49 @@ impl Stepper {
         self.warn_of_still_svgs();
         let (key, parts) = subframes.finish(self.samples);
         Ok(Some(Stepped { key, parts, total: self.samples }))
+    }
+
+    fn resolved_list(&mut self, time: f64) -> Result<DisplayList, Error> {
+        let mut list = self.scene.display_list();
+        if let Some(gpu) = self.gpu.as_deref()
+            && !self.gpu_checked
+            && list
+                .items()
+                .iter()
+                .any(|item| matches!(item, DisplayItem::ShaderFill { .. } | DisplayItem::SaveLayerShader { .. }))
+        {
+            require_gpu(gpu, &mut self.gpu_checked)?;
+        }
+        list.set_fonts(self.fonts.version());
+        crate::remote::resolve_images(&mut list)?;
+        crate::materialized::resolve_stills(&mut list, &self.assets)?;
+        crate::bake::picture::resolve(&mut list)?;
+        self.videos.resolve(&mut list)?;
+        self.sksl.resolve(&mut list, &mut self.videos, &self.fonts)?;
+        self.lottie.resolve(&mut list, time * self.meta.fps)?;
+        self.svgs.resolve(&mut list, time, |key| {
+            let path = self.preloader.image_path(key).ok()?;
+            self.assets.note(&path);
+            Some(path)
+        });
+        self.three.resolve(&mut list, self.crop)?;
+        self.webgpu.resolve(&mut list)?;
+        if let Some(views) = self.gpu_views.as_mut() {
+            views.resolve(&mut list)?;
+        }
+        if has_new_image(&list, &mut self.seen_images) {
+            visit_image_files(&list, |key| {
+                if !key.starts_with(nsh_render::MOVED_SVG)
+                    && let Ok(path) = self.preloader.image_path(key)
+                {
+                    self.assets.note(&path);
+                }
+            });
+            if let Some(error) = self.preloader.preload(&list).into_iter().next() {
+                return Err(Error::Render(error));
+            }
+        }
+        Ok(list)
     }
 }
 
@@ -3013,6 +3138,7 @@ impl Drop for PartialVideo {
 }
 
 pub fn partial_path(output: &Path) -> std::io::Result<PathBuf> {
+    crate::leftovers::sweep(output);
     let stem = output.file_stem().unwrap_or_default().to_os_string();
     let extension = output.extension().map(OsStr::to_os_string);
     let named = |suffix: &str| {
@@ -3595,7 +3721,6 @@ fn spawn_segment_audio_from_deferred(
     output: PathBuf,
     container: Container,
     bitrate: Option<u64>,
-    loudness: Option<f64>,
     cancel: Cancel,
 ) -> Result<PendingSegmentAudio, Error> {
     let abort = Arc::new(AtomicBool::new(false));
@@ -3626,7 +3751,9 @@ fn spawn_segment_audio_from_deferred(
                 if inputs.is_empty() {
                     return Ok(None);
                 }
-                encode_segment_audio(&output, container, &inputs, deferred.range_duration_s, bitrate, loudness, || {
+                let (start_s, duration_s) = (deferred.range_start_s, deferred.range_duration_s);
+                let loudness = span_loudness(&clips, &deferred.assets, &mut videos, &audio_meta, start_s, duration_s)?;
+                encode_segment_audio(&output, container, &inputs, duration_s, bitrate, loudness.as_ref(), || {
                     cancel.is_cancelled() || thread_abort.load(Ordering::Acquire)
                 })
                 .map_err(Error::Media)?;
@@ -3647,7 +3774,7 @@ fn spawn_segment_audio(
     container: Container,
     duration_s: f64,
     bitrate: Option<u64>,
-    loudness: Option<f64>,
+    loudness: Option<Loudness>,
     cancel: Cancel,
 ) -> Result<PendingSegmentAudio, Error> {
     let abort = Arc::new(AtomicBool::new(false));
@@ -3657,11 +3784,12 @@ fn spawn_segment_audio(
     let handle = thread::Builder::new()
         .name("supermotion-seg-audio".into())
         .spawn(move || {
-            let result = encode_segment_audio(&output, container, &inputs, duration_s, bitrate, loudness, || {
-                cancel.is_cancelled() || thread_abort.load(Ordering::Acquire)
-            })
-            .map_err(Error::Media)
-            .map(|()| Some(output));
+            let result =
+                encode_segment_audio(&output, container, &inputs, duration_s, bitrate, loudness.as_ref(), || {
+                    cancel.is_cancelled() || thread_abort.load(Ordering::Acquire)
+                })
+                .map_err(Error::Media)
+                .map(|()| Some(output));
             if result.is_err() {
                 thread_failed.store(true, Ordering::Release);
             }
@@ -3700,7 +3828,10 @@ fn spawn_audio_pass(
                 move || check_cancel.is_cancelled() || check_abort.load(Ordering::Acquire),
             );
             profiler.add_audio_prepass(started.elapsed());
-            outcome.map(|audio| (audio.mix_clips(), audio.meta))
+            outcome.map(|audio| {
+                profiler.add_bakes(&audio.bakes);
+                (audio.mix_clips(), audio.meta)
+            })
         })
         .map_err(|error| Error::io("spawning the audio pre-pass thread", error))?;
     Ok(PendingAudio { handle: Some(handle), abort })
@@ -3708,6 +3839,7 @@ fn spawn_audio_pass(
 
 struct AudioStepper {
     clips: Vec<crate::MixClip>,
+    bakes: Vec<BakeReport>,
     studio: crate::driver::StudioInfo,
     #[cfg(test)]
     three: Arc<crate::three::ThreeScenes>,
@@ -3715,6 +3847,8 @@ struct AudioStepper {
     sksl: Arc<crate::sksl::SkslShaders>,
     #[cfg(test)]
     lottie: Arc<crate::lottie::LottieSlots>,
+    #[cfg(test)]
+    captions: Vec<crate::reading_speed::CaptionPage>,
     meta: CompositionMeta,
 }
 
@@ -3734,7 +3868,8 @@ fn collect_audio(
     pass: AudioPass<'_>,
     cancel: &Cancel,
 ) -> Result<(Vec<crate::MixClip>, CompositionMeta), Error> {
-    collect_audio_with_fonts(bundle, pass, None, cancel)
+    let (clips, meta, _) = collect_audio_with_fonts(bundle, pass, None, cancel)?;
+    Ok((clips, meta))
 }
 
 fn collect_audio_with_fonts(
@@ -3742,10 +3877,10 @@ fn collect_audio_with_fonts(
     pass: AudioPass<'_>,
     fonts: Option<SharedFonts>,
     cancel: &Cancel,
-) -> Result<(Vec<crate::MixClip>, CompositionMeta), Error> {
+) -> Result<(Vec<crate::MixClip>, CompositionMeta, Vec<BakeReport>), Error> {
     let check = cancel.clone();
     let audio = step_audio_pass_inner(bundle, pass, fonts, move || check.is_cancelled())?;
-    Ok((audio.clips, audio.meta))
+    Ok((audio.clips, audio.meta, audio.bakes))
 }
 
 fn step_audio_pass(bundle: &Bundle, pass: AudioPass<'_>, cancel: &Cancel) -> Result<AudioStepper, Error> {
@@ -3776,11 +3911,15 @@ fn bundle_needs_clock_for_audio(bundle: &Bundle) -> bool {
                 || line.contains("kitCall")
                 || line.contains("readGzipText")
                 || line.contains("useGzipText")
+                || line.contains("useTextFile")
+                || line.contains("useCsv")
                 || line.contains("useMediaInfo")
                 || line.contains("useAudioData")
                 || line.contains("useBeats")
                 || line.contains("useSilences")
                 || line.contains("useWaveform")
+                || line.contains("useBake")
+                || line.contains("useTrack")
         })
 }
 
@@ -3926,7 +4065,10 @@ fn step_audio_pass_with_engine<M: nsh_core::TextEngine + 'static>(
         }
     }
     Ok(AudioStepper {
+        #[cfg(test)]
+        captions: driver.caption_pages(),
         clips: driver.mix_clips(),
+        bakes: driver.bake_reports().to_vec(),
         studio: driver.studio(),
         #[cfg(test)]
         three,
@@ -3960,6 +4102,7 @@ pub(crate) struct MixRequest<'a> {
 
 pub(crate) struct MixPlan {
     pub(crate) inputs: Vec<AudioInput>,
+    pub(crate) loudness: Option<Loudness>,
     pub(crate) meta: CompositionMeta,
     pub(crate) range: FrameRange,
     pub(crate) studio: crate::driver::StudioInfo,
@@ -3997,7 +4140,8 @@ pub(crate) fn mix_plan(request: MixRequest<'_>, cancel: &Cancel) -> Result<MixPl
     let assets = AssetResolver::new(bundle.asset_root(), bundle.extensions.ui_sets())?;
     let mut videos = VideoFrames::new(assets.clone(), DecoderKill::default());
     let inputs = audio_inputs(&clips, &assets, &mut videos, start_s, duration_s)?;
-    Ok(MixPlan { inputs, meta, range, studio })
+    let loudness = span_loudness(&clips, &assets, &mut videos, &meta, start_s, duration_s)?;
+    Ok(MixPlan { inputs, loudness, meta, range, studio })
 }
 
 pub(crate) fn audio_track(
@@ -4047,8 +4191,10 @@ fn write_audio(
     if inputs.is_empty() {
         return Ok(None);
     }
-    let encoded =
-        nsh_media::encode_audio(output, &inputs, duration_s, options.bitrate, meta.loudness, || cancel.is_cancelled());
+    let loudness = span_loudness(&clips, &assets, &mut videos, &meta, start_s, duration_s)?;
+    let encoded = nsh_media::encode_audio(output, &inputs, duration_s, options.bitrate, loudness.as_ref(), || {
+        cancel.is_cancelled()
+    });
     if cancel.is_cancelled() {
         return Err(Error::Cancelled);
     }
@@ -4065,6 +4211,7 @@ pub fn render_audio(job: &RenderJob) -> Result<AudioSummary, Error> {
     if job.encoding.muted {
         return Err(Error::invalid("--muted leaves an audio file with nothing in it; drop --muted or write a video"));
     }
+    check_subtitles(job)?;
     check_output(&job.output)?;
     let temp = partial_path(&job.output).map_err(|error| {
         Error::io(format!("reserving a partial audio file next to {}", job.output.display()), error)
@@ -4185,6 +4332,23 @@ fn check_crop(crop: Crop, size: FrameSize) -> Result<(), Error> {
     }
 }
 
+fn span_loudness(
+    clips: &[crate::MixClip],
+    assets: &AssetResolver,
+    videos: &mut VideoFrames,
+    meta: &CompositionMeta,
+    range_start_s: f64,
+    range_duration_s: f64,
+) -> Result<Option<Loudness>, Error> {
+    let Some(target) = meta.loudness else { return Ok(None) };
+    let duration_s = f64::from(meta.duration_in_frames) / meta.fps;
+    if range_start_s == 0.0 && range_duration_s == duration_s {
+        return Ok(Some(target.into()));
+    }
+    let audio = audio_inputs(clips, assets, videos, 0.0, duration_s)?;
+    Ok(Some(Loudness { target, cut_from: Some(WholeMix { audio, duration_s }) }))
+}
+
 fn audio_inputs(
     clips: &[crate::MixClip],
     assets: &AssetResolver,
@@ -4224,6 +4388,13 @@ fn audio_inputs(
         if clip.from_video && !videos.has_audio(&clip.src)? {
             continue;
         }
+        let (path, stream_index) = match &clip.effects {
+            None => (path, mix.stream_index),
+            Some(effects) => {
+                let made = crate::materialized::effected_file(&path, mix.stream_index, effects, !clip.looped);
+                (made.map_err(Error::invalid)?, 0)
+            }
+        };
         let mut input = AudioInput::new(path);
         input.start_s = start_s;
         input.trim_start_s = trim_start_s;
@@ -4238,7 +4409,7 @@ fn audio_inputs(
         input.envelope = if repeats { clip.envelope.clone() } else { envelope_from(&clip.envelope, cut) };
         input.preserve_pitch = mix.preserve_pitch;
         input.loop_curve = mix.loop_curve;
-        input.stream_index = mix.stream_index;
+        input.stream_index = stream_index;
         input.voice = mix.voice;
         input.duck = mix.duck;
         input.looped = clip.looped;
@@ -4292,6 +4463,11 @@ pub(crate) fn resolve_media(src: &str, assets: &AssetResolver, what: &str) -> Re
     if src.starts_with("data:") {
         let path = crate::materialized::data_uri_file(src)
             .map_err(|message| Error::invalid(format!("{what} data URI: {message}")))?;
+        assets.note(&path);
+        return Ok(path);
+    }
+    if src.starts_with("sfx:") {
+        let path = crate::materialized::sfx_file(src).map_err(Error::invalid)?;
         assets.note(&path);
         return Ok(path);
     }
@@ -4426,6 +4602,7 @@ mod tests {
             pitch_semitones: 0.0,
             lowpass_hz: None,
             highpass_hz: None,
+            effects: None,
         };
         let mix = crate::ClipMix {
             preserve_pitch: false,
@@ -4607,6 +4784,43 @@ mount(() => <Composition id="c" component={Comp} width={64} height={64} fps={30}
     }
 
     #[test]
+    fn audio_prepass_posts_no_caption_pages() {
+        let dir = tempfile::tempdir().unwrap();
+        let entry = dir.path().join("captions-audio.tsx");
+        std::fs::write(
+            &entry,
+            r#"
+import { mount, View } from "nsh";
+import { Audio, Captions, Composition } from "supermotion";
+
+function Comp() {
+  return (
+    <View style={{ width: 640, height: 360 }}>
+      <Captions words={[{ text: "hello", startMs: 0, endMs: 100 }]} />
+      <Audio src="root.wav" />
+    </View>
+  );
+}
+
+mount(() => <Composition id="c" component={Comp} width={640} height={360} fps={30} durationInFrames={3} />);
+"#,
+        )
+        .unwrap();
+        let bundle = crate::bundle::compile(&entry).unwrap();
+        let pass = AudioPass {
+            answers: KitAnswers::default(),
+            props: None,
+            composition: None,
+            system_fonts: false,
+            scale: 1.0,
+            delay_timeout: DriverOptions::default().delay_timeout,
+        };
+        let stepper = step_audio_pass(&bundle, pass, &Cancel::new()).expect("the pre-pass");
+        assert_eq!(stepper.mix_clips().len(), 1);
+        assert!(stepper.captions.is_empty(), "{:?}", stepper.captions);
+    }
+
+    #[test]
     fn audio_prepass_skips_lottie_parsing() {
         let dir = tempfile::tempdir().unwrap();
         let entry = dir.path().join("lottie-audio.tsx");
@@ -4689,6 +4903,7 @@ mount(() => <Composition id="c" component={Comp} width={64} height={64} fps={30}
             pitch_semitones: 0.0,
             lowpass_hz: None,
             highpass_hz: None,
+            effects: None,
         };
 
         let shifted = audio_inputs(
@@ -4770,6 +4985,7 @@ mount(() => <Composition id="c" component={Comp} width={64} height={64} fps={30}
             pitch_semitones: 0.0,
             lowpass_hz: None,
             highpass_hz: None,
+            effects: None,
         };
         let whole =
             audio_inputs(std::slice::from_ref(&clip), &assets_at(dir.path()), &mut videos(dir.path()), 0.0, 10.0)
@@ -4816,6 +5032,7 @@ mount(() => <Composition id="c" component={Comp} width={64} height={64} fps={30}
                 pitch_semitones: 0.0,
                 lowpass_hz: None,
                 highpass_hz: None,
+                effects: None,
             };
             let inputs = audio_inputs(
                 &[clip],
@@ -5013,6 +5230,63 @@ mount(() => <Composition id="late" width={64} height={64} fps={30} durationInFra
         };
         let (clips, _) = collect_audio(&late_bundle, pass, &Cancel::new()).expect("collects late audio");
         assert_eq!(clips.len(), 1);
+    }
+
+    #[test]
+    fn audio_placed_from_a_bake_event_is_mixed_in_sweep_and_lite_modes() {
+        let dir = tempfile::tempdir().unwrap();
+        let entry = dir.path().join("bake-audio.tsx");
+        std::fs::write(
+            &entry,
+            r##"
+import { mount } from "nsh";
+import { AbsoluteFill, Audio, Composition, Sequence, useBake } from "supermotion";
+
+function Scene() {
+  const pile = useBake("pile");
+  return (
+    <AbsoluteFill>
+      {pile.events({ kind: "end" }).map((event) => (
+        <Sequence from={event.frame}>
+          <Audio src="hit.wav" />
+        </Sequence>
+      ))}
+    </AbsoluteFill>
+  );
+}
+
+mount(() => (
+  <Composition id="bake-audio" width={64} height={64} fps={30} durationInFrames={12} component={Scene}
+    bakes={{ pile: { kind: "lines", tag: "audio", count: 1, step: [0, 0, 0] } }} />
+));
+"##,
+        )
+        .unwrap();
+        let bundle = crate::bundle::compile(&entry).unwrap();
+        assert!(bundle_needs_clock_for_audio(&bundle), "a bundle that reads a bake is never only swept");
+        let pass = || AudioPass {
+            answers: KitAnswers::default(),
+            props: None,
+            composition: None,
+            system_fonts: false,
+            scale: 1.0,
+            delay_timeout: DriverOptions::default().delay_timeout,
+        };
+        for mode in [AudioStepMode::Sweep, AudioStepMode::Lite { advance_clock: false, track_animations: false }] {
+            let audio = step_audio_pass_with_engine(
+                &bundle,
+                pass(),
+                SharedFonts::lazy(false),
+                nsh_core::ApproxTextEngine,
+                mode,
+                || false,
+            )
+            .expect("the pre-pass");
+            let clips = audio.mix_clips();
+            assert_eq!(clips.len(), 1);
+            assert_eq!(clips[0].clip.src, "hit.wav");
+            assert!((clips[0].clip.start_s - 11.0 / 30.0).abs() < 1e-9, "{}", clips[0].clip.start_s);
+        }
     }
 
     #[test]

@@ -5,8 +5,8 @@ use std::{
 
 use nsh_media::{Backend, Codec, Preset, ffmpeg_binary, media_info, probe};
 use supermotion::{
-    Crop, Extensions, FrameRange, FramesJob, ImageFormat, RenderJob, StillJob, render, render_audio, render_frames,
-    render_still, scale_to,
+    Crop, Extensions, FrameRange, FramesJob, ImageFormat, RenderJob, Scope, StillJob, render, render_audio,
+    render_frames, render_still, scale_to,
 };
 
 fn fixture(name: &str) -> PathBuf {
@@ -83,6 +83,149 @@ fn sound_job(dir: &Path, output: &str) -> RenderJob {
     std::fs::copy(fixture("sound.tsx"), dir.join("sound.tsx")).expect("the composition");
     write_tone(&dir.join("tone.wav"), 1);
     RenderJob::new(dir.join("sound.tsx"), dir.join(output))
+}
+
+fn subtitle_scene(dir: &Path) {
+    sound_job(dir, "unused.mp4");
+    std::fs::write(dir.join("en.srt"), "1\n00:00:00,000 --> 00:00:00,500\nHello\n").expect("the SRT");
+    std::fs::write(dir.join("fr.vtt"), "WEBVTT\n\n00:00.000 --> 00:00.500\nBonjour\n").expect("the VTT");
+}
+
+fn render_cli(dir: &Path, output: &str, more: &[&str]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_supermotion"))
+        .current_dir(dir)
+        .args(["render", "sound.tsx", "--quiet", "-o", output])
+        .args(more)
+        .output()
+        .expect("the CLI runs")
+}
+
+fn rendered(dir: &Path, output: &str, more: &[&str]) -> PathBuf {
+    let run = render_cli(dir, output, more);
+    assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+    dir.join(output)
+}
+
+fn refusal(dir: &Path, output: &str, more: &[&str]) -> String {
+    let run = render_cli(dir, output, more);
+    assert!(!run.status.success(), "{output} {more:?} was accepted");
+    assert!(!dir.join(output).exists(), "{output} was written");
+    String::from_utf8_lossy(&run.stderr).into_owned()
+}
+
+fn subtitle_streams(path: &Path) -> Vec<String> {
+    let listed = Command::new(nsh_media::ffprobe_binary())
+        .args(["-v", "error", "-select_streams", "s", "-show_entries", "stream=codec_name:stream_tags=language"])
+        .args(["-of", "csv=p=0"])
+        .arg(path)
+        .output()
+        .expect("ffprobe runs");
+    String::from_utf8_lossy(&listed.stdout).lines().map(str::to_owned).collect()
+}
+
+fn picture_and_sound_hashes(path: &Path) -> String {
+    let hashed = Command::new(ffmpeg_binary())
+        .args(["-v", "error", "-i"])
+        .arg(path)
+        .args(["-map", "0:v", "-map", "0:a", "-c", "copy", "-f", "streamhash", "-"])
+        .output()
+        .expect("ffmpeg runs");
+    assert!(hashed.status.success(), "{}", String::from_utf8_lossy(&hashed.stderr));
+    String::from_utf8_lossy(&hashed.stdout).into_owned()
+}
+
+// why: VideoToolbox, which auto takes on a Mac with few cores, does not write the same bytes twice.
+const SOFTWARE: [&str; 2] = ["--hardware", "software"];
+const TWO_TRACKS: [&str; 6] = ["--hardware", "software", "--subtitles", "eng=en.srt", "--subtitles", "fra=fr.vtt"];
+
+#[test]
+fn subtitle_files_become_tracks_with_languages_and_two_renders_are_the_same_bytes() {
+    if !ffmpeg_lists("libx264") || !ffmpeg_lists("mov_text") {
+        return;
+    }
+    let dir = scratch("subtitles");
+    subtitle_scene(dir.path());
+    let plain = rendered(dir.path(), "plain.mp4", &SOFTWARE);
+    let first = rendered(dir.path(), "first.mp4", &TWO_TRACKS);
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    let second = rendered(dir.path(), "second.mp4", &TWO_TRACKS);
+    assert_eq!(subtitle_streams(&first), ["mov_text,eng", "mov_text,fra"]);
+    assert_eq!(std::fs::read(&first).expect("first"), std::fs::read(&second).expect("second"));
+    assert_eq!(picture_and_sound_hashes(&first), picture_and_sound_hashes(&plain));
+    assert!(listing(dir.path()).iter().all(|name| !name.contains(".partial-")), "{:?}", listing(dir.path()));
+}
+
+#[test]
+fn each_container_takes_its_own_subtitle_format() {
+    let dir = scratch("subtitle-containers");
+    subtitle_scene(dir.path());
+    for (output, codec, encoder) in
+        [("out.mov", "mov_text", "libx264"), ("out.mkv", "subrip", "libx264"), ("out.webm", "webvtt", "libvpx-vp9")]
+    {
+        if !ffmpeg_lists(encoder) {
+            continue;
+        }
+        let first = rendered(dir.path(), output, &TWO_TRACKS);
+        assert_eq!(subtitle_streams(&first), [format!("{codec},eng"), format!("{codec},fra")], "{output}");
+        let again = rendered(dir.path(), &format!("again-{output}"), &TWO_TRACKS);
+        assert_eq!(std::fs::read(first).expect("first"), std::fs::read(again).expect("again"), "{output}");
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn the_native_encoder_output_also_takes_subtitles() {
+    if !ffmpeg_lists("mov_text") {
+        return;
+    }
+    let dir = scratch("subtitles-native");
+    subtitle_scene(dir.path());
+    let out = rendered(dir.path(), "native.mp4", &["--encoder", "native", "--subtitles", "eng=en.srt"]);
+    assert_eq!(subtitle_streams(&out), ["mov_text,eng"]);
+}
+
+#[test]
+fn subtitles_that_cannot_be_added_are_refused_before_anything_is_written() {
+    let dir = scratch("subtitle-refusals");
+    subtitle_scene(dir.path());
+    let one = ["--subtitles", "eng=en.srt"];
+    for output in ["out.gif", "out.wav"] {
+        let said = refusal(dir.path(), output, &one);
+        assert!(said.contains("subtitle tracks go into .mp4 or .mov, .webm and .mkv"), "{said}");
+    }
+    let said = refusal(dir.path(), "alpha.mov", &["--subtitles", "eng=en.srt", "--codec", "hevc-alpha"]);
+    assert!(said.contains("--subtitles cannot be used with hevc-alpha"), "{said}");
+    let said = refusal(dir.path(), "range.mp4", &["--subtitles", "eng=en.srt", "--frames", "0-3"]);
+    assert!(said.contains("--subtitles cannot be used with --frames"), "{said}");
+    for (value, expected) in [
+        ("en=en.srt", "three letters"),
+        ("en.srt", "eng=en.srt"),
+        ("eng=en.txt", ".srt or .vtt"),
+        ("eng=missing.srt", "missing.srt"),
+    ] {
+        let said = refusal(dir.path(), "bad.mp4", &["--subtitles", value]);
+        assert!(said.contains(expected), "{value}: {said}");
+    }
+    let run = Command::new(env!("CARGO_BIN_EXE_supermotion"))
+        .current_dir(dir.path())
+        .env("FFMPEG", dir.path().join("no-ffmpeg"))
+        .args(["render", "sound.tsx", "-o", "none.mp4", "--subtitles", "eng=en.srt"])
+        .output()
+        .expect("the CLI runs");
+    let said = String::from_utf8_lossy(&run.stderr);
+    assert!(said.contains("--subtitles needs ffmpeg (set FFMPEG)"), "{said}");
+}
+
+#[test]
+fn a_subtitle_file_ffmpeg_cannot_read_leaves_no_video_behind() {
+    if !ffmpeg_lists("libx264") {
+        return;
+    }
+    let dir = scratch("subtitle-broken");
+    subtitle_scene(dir.path());
+    std::fs::write(dir.path().join("broken.srt"), [0xff, 0x00, 0x13, 0x37]).expect("the file");
+    refusal(dir.path(), "out.mp4", &["--subtitles", "eng=broken.srt"]);
+    assert!(listing(dir.path()).iter().all(|name| !name.contains(".partial-")), "{:?}", listing(dir.path()));
 }
 
 #[test]
@@ -372,4 +515,50 @@ fn the_native_encoder_refuses_ffmpeg_only_options() {
     let error = render(&job, |_| {}).expect_err("the native encoder takes no preset");
     assert!(error.to_string().contains("--preset needs ffmpeg"), "{error}");
     assert!(!out.exists());
+}
+
+fn grey_scope(scope: Scope) -> (u32, u32, Vec<u8>) {
+    let dir = scratch("scope");
+    let entry = dir.path().join("grey.tsx");
+    std::fs::write(
+        &entry,
+        r##"import { mount } from "nsh";
+import { AbsoluteFill, Composition } from "supermotion";
+
+mount(() => (
+  <Composition id="main" width={320} height={180} fps={30} durationInFrames={1}
+    component={() => <AbsoluteFill style={{ backgroundColor: "#606060" }} />} />
+));
+"##,
+    )
+    .expect("the entry");
+    let out = dir.path().join("scope.png");
+    let mut job = StillJob::new(&entry, &out);
+    job.scope = Some(scope);
+    let summary = render_still(&job).expect("the scope");
+    let decoded = decode_png(&out);
+    assert_eq!((summary.width, summary.height), (decoded.0, decoded.1));
+    decoded
+}
+
+fn lit_pixels((width, _, rgba): &(u32, u32, Vec<u8>)) -> Vec<(u32, u32)> {
+    let lit = |(_, pixel): &(usize, &[u8; 4])| pixel[..3].iter().any(|&channel| channel >= 96);
+    let at = |(index, _): (usize, &[u8; 4])| (index as u32 % width, index as u32 / width);
+    rgba.as_chunks::<4>().0.iter().enumerate().filter(lit).map(at).collect()
+}
+
+#[test]
+fn a_flat_grey_frame_draws_one_waveform_line_at_its_level() {
+    let image = grey_scope(Scope::Waveform);
+    assert_eq!((image.0, image.1), (512, 256));
+    let lit = lit_pixels(&image);
+    assert_eq!(lit, (0..512).map(|x| (x, 255 - 0x60)).collect::<Vec<_>>());
+}
+
+#[test]
+fn a_flat_grey_frame_draws_one_histogram_bar() {
+    let image = grey_scope(Scope::Histogram);
+    assert_eq!((image.0, image.1), (256, 256));
+    let lit = lit_pixels(&image);
+    assert_eq!(lit, (0..256).map(|y| (0x60, y)).collect::<Vec<_>>());
 }

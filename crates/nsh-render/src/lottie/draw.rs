@@ -47,6 +47,7 @@ struct Drawn<'a> {
     letters: Vec<LetterDraw>,
     alpha: f64,
     extent: Option<Rect>,
+    bounds: Rect,
     steps: Vec<(Step, Option<Rect>)>,
 }
 
@@ -142,7 +143,8 @@ impl<'a> Painter<'a> {
             (Content::Text(_), _) => drawn.letters.iter().map(extent_of_letter).reduce(join),
             (content, _) => content.size().map(bounds_of),
         };
-        drawn.extent = Some(extent.unwrap_or_default().with_outset((room, room)));
+        drawn.bounds = extent.unwrap_or_default();
+        drawn.extent = Some(drawn.bounds.with_outset((room, room)));
         let bounds = drawn.layer.content.size().map(bounds_of);
         let mut extent = drawn.extent;
         for effect in &drawn.layer.effects {
@@ -271,6 +273,7 @@ impl<'a> Painter<'a> {
             letters: Vec::new(),
             alpha: 1.0,
             extent: None,
+            bounds: Rect::default(),
             steps: Vec::new(),
         };
         match &layer.content {
@@ -333,7 +336,7 @@ impl<'a> Painter<'a> {
         let drawn = &*drawn;
         let pass = |below: bool| {
             for style in layer.styles.iter().filter(|style| style.is_below() == below) {
-                if let Some(filter) = style.at(&self.cx, drawn.stage.time, self.pixel()) {
+                if let Some(filter) = style.at(&self.cx, drawn.stage.time, self.pixel(), drawn.bounds) {
                     let mut paint = layer_paint(1.0, style.blend());
                     paint.set_image_filter(filter);
                     self.within_extent(&paint, drawn.extent, || self.with_effects(drawn, drawn.steps.len()));

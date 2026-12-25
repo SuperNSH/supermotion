@@ -1,0 +1,1721 @@
+[
+  {
+    "name": "AnimatedTable",
+    "kind": "component",
+    "one_line": "Data table of text and number cells with per-column alignment and number formats, drawn with the chart progress.",
+    "plain": ["put my numbers in a table", "show rows and columns", "compare plans side by side", "spreadsheet that animates in", "price list with columns"],
+    "technical": ["data table", "data grid"],
+    "related": ["BarChart", "Heatmap", "Matrix"],
+    "example": "<AnimatedTable columns={[{label:\"Plan\"},{label:\"Users\",align:\"right\"}]} rows={[[\"Free\",1200],[\"Pro\",340]]} />"
+  },
+  {
+    "name": "AreaChart",
+    "kind": "component",
+    "one_line": "Line chart with the area under each series filled; stacked stacks the series on top of each other.",
+    "plain": ["line graph filled in underneath", "show growth with shading", "totals piling up over time", "mountain shaped graph"],
+    "technical": ["stacked area chart"],
+    "related": ["LineChart", "Sparkline", "BarChart"],
+    "example": "<AreaChart categories={[\"Jan\",\"Feb\",\"Mar\"]} series={[{name:\"MRR\",values:[10,14,19]}]} stacked />"
+  },
+  {
+    "name": "Axes",
+    "kind": "component",
+    "one_line": "Bare x and y coordinate axes with optional grid, the plane that other plots are drawn on.",
+    "plain": ["empty graph with x and y", "graph paper with numbers", "blank grid to plot on", "draw the two graph lines"],
+    "technical": ["coordinate axes", "cartesian plane"],
+    "related": ["FunctionPlot", "ParametricPlot", "VectorField"],
+    "example": "<Axes x={[-5, 5]} y={[-5, 5]} grid />"
+  },
+  {
+    "name": "Badge",
+    "kind": "component",
+    "one_line": "Small pill label with a tone: accent, neutral, success or warning.",
+    "plain": ["little label that says new", "coloured tag on a card", "small green success sticker", "rounded status marker"],
+    "technical": ["pill", "chip", "status badge"],
+    "related": ["Notification", "StatCard", "Testimonial"],
+    "example": "<Badge label=\"New\" tone=\"success\" />"
+  },
+  {
+    "name": "BarChart",
+    "kind": "component",
+    "one_line": "Bar chart with vertical or horizontal bars, grouped or stacked, optional value labels, animated by progress.",
+    "plain": ["bars that grow up", "compare amounts side by side", "graph with columns", "sales by month blocks", "sideways bars with numbers"],
+    "technical": ["column chart", "grouped bar chart", "stacked bar chart"],
+    "related": ["LineChart", "RaceChart", "Funnel"],
+    "example": "<BarChart categories={[\"Q1\",\"Q2\"]} series={[{name:\"Sales\",values:[40,62]}]} orientation=\"horizontal\" valueLabels />"
+  },
+  {
+    "name": "BrowserFrame",
+    "kind": "component",
+    "one_line": "Browser window chrome with a URL bar; children are shown in the page area.",
+    "plain": ["make it look like a website", "show my page in a window", "fake web address bar", "put a screenshot in chrome"],
+    "technical": ["browser chrome", "browser mockup"],
+    "related": ["LaptopFrame", "PhoneFrame", "CodeWindow"],
+    "example": "<BrowserFrame url=\"example.com\"><Badge label=\"Live\" /></BrowserFrame>"
+  },
+  {
+    "name": "CallToAction",
+    "kind": "component",
+    "one_line": "Call-to-action button with a label and optional url, for end cards and ads.",
+    "plain": ["subscribe button on screen", "tell viewers where to go", "sign up now button", "button with a web link"],
+    "technical": ["cta button"],
+    "related": ["EndScreen", "QrCode", "Testimonial"],
+    "example": "<CallToAction label=\"Get started\" url=\"example.com\" />"
+  },
+  {
+    "name": "Chat",
+    "kind": "component",
+    "one_line": "Chat conversation with me or them bubbles appearing in turn, with typing dots before their replies; interval and typing are in frames.",
+    "plain": ["fake text message conversation", "two people texting each other", "bubbles popping up one by one", "dots showing someone is typing"],
+    "technical": ["chat thread", "message bubbles", "typing indicator"],
+    "related": ["SocialPost", "Notification", "Comparison"],
+    "example": "<Chat messages={[{from:\"them\",text:\"hi\"},{from:\"me\",text:\"hello\"}]} interval={40} typing={22} />"
+  },
+  {
+    "name": "Comparison",
+    "kind": "component",
+    "one_line": "Before and after view with a dividing line; split runs from 0 to 1 and swings back and forth when not given.",
+    "plain": ["before and after with a divider", "sliding line revealing the new one", "old versus new picture", "wipe between two versions"],
+    "technical": ["before-after slider", "comparison wipe"],
+    "related": ["SplitScreen", "Spotlight", "Chat"],
+    "example": "<Comparison before={<Badge label=\"Old\" />} after={<Badge label=\"New\" />} labels={[\"Before\",\"After\"]} split={0.5} />"
+  },
+  {
+    "name": "Connector",
+    "kind": "component",
+    "one_line": "Animated line between two points that is drawn over time, with optional bend and arrow head.",
+    "plain": ["draw a line between two things", "curved arrow that draws itself", "point from here to there", "link two boxes together"],
+    "technical": ["connector line", "bezier arrow"],
+    "related": ["Cursor", "MapRoute", "FlowDiagram"],
+    "example": "<Connector from={{x:100,y:200}} to={{x:600,y:200}} bend={0.3} arrow />"
+  },
+  {
+    "name": "Countdown",
+    "kind": "component",
+    "one_line": "Circular countdown from 1 to 99 seconds that ends on a done label such as Go.",
+    "plain": ["count down three two one go", "circle timer running out", "seconds ticking to zero", "get ready before it starts"],
+    "technical": ["countdown timer", "radial timer"],
+    "related": ["ProgressRing", "TitleCard", "EndScreen"],
+    "example": "<Countdown seconds={3} label=\"Starting\" doneLabel=\"Go\" />"
+  },
+  {
+    "name": "Cursor",
+    "kind": "component",
+    "one_line": "Mouse pointer that follows a path of timed points, with click ripples at the frames you list.",
+    "plain": ["fake mouse pointer moving around", "show where to click", "arrow clicking a button", "demo someone using the app"],
+    "technical": ["mouse cursor", "click ripple", "pointer path"],
+    "related": ["Connector", "Spotlight", "BrowserFrame"],
+    "example": "<Cursor path={[{frame:0,x:0,y:0},{frame:30,x:300,y:200}]} clicks={[30]} />"
+  },
+  {
+    "name": "CycleDiagram",
+    "kind": "component",
+    "one_line": "Ring of steps around a center, with the active step highlighted, for a cycle or loop process.",
+    "plain": ["steps that go round in circles", "loop that repeats forever", "wheel of stages", "show a repeating process"],
+    "technical": ["process loop"],
+    "related": ["FlowDiagram", "FlowChart", "VennDiagram"],
+    "example": "<CycleDiagram steps={[\"Plan\",\"Build\",\"Test\"]} center=\"Ship\" active={1} />"
+  },
+  {
+    "name": "DEFAULT_BLOCK_THEME",
+    "kind": "function",
+    "one_line": "Default block colors and font: accent, foreground, background and font family.",
+    "plain": ["colours cards use by default", "starting accent and background", "what blue do blocks use", "built in card font"],
+    "technical": ["default theme", "design tokens"],
+    "related": ["toBlockTheme", "Badge", "ThemeProvider"],
+    "example": "const accent = DEFAULT_BLOCK_THEME.accent; // \"#38bdf8\""
+  },
+  {
+    "name": "DEFAULT_STYLE_ID",
+    "kind": "function",
+    "one_line": "The style id a composition gets when it names none: editorial-folio.",
+    "plain": ["look you get without choosing", "which style is used first", "fallback when nothing is picked", "starting art style name"],
+    "technical": ["default preset"],
+    "related": ["STYLE_IDS", "stylePresets", "resolveStyle"],
+    "example": "const id = DEFAULT_STYLE_ID; // \"editorial-folio\""
+  },
+  {
+    "name": "EndScreen",
+    "kind": "component",
+    "one_line": "End screen card with title, subtitle, action buttons and an optional logo.",
+    "plain": ["last screen of my video", "thanks for watching page", "closing slide with buttons", "outro with logo and links"],
+    "technical": ["end card", "outro"],
+    "related": ["CallToAction", "LogoReveal", "Countdown"],
+    "example": "<EndScreen title=\"Thanks\" subtitle=\"Watch next\" actions={[\"Subscribe\"]} />"
+  },
+  {
+    "name": "FlowChart",
+    "kind": "component",
+    "one_line": "Flowchart of nodes and edges laid out automatically, top to bottom (TB) or left to right (LR), layered or in a grid.",
+    "plain": ["boxes and arrows for decisions", "tree that lays itself out", "draw my workflow with branches", "if this then that picture"],
+    "technical": ["flow chart layout", "layered graph layout", "node-edge diagram"],
+    "related": ["FlowDiagram", "CycleDiagram", "NetworkGraph"],
+    "example": "<FlowChart nodes={[{id:\"a\",label:\"Start\"},{id:\"b\",label:\"End\"}]} edges={[{from:\"a\",to:\"b\"}]} direction=\"LR\" />"
+  },
+  {
+    "name": "FlowDiagram",
+    "kind": "component",
+    "one_line": "Chart-style boxes joined by arrows, running horizontally or vertically, with set box width and height.",
+    "plain": ["pipeline of boxes with arrows", "show how data moves along", "simple chain of stages", "boxes connected left to right"],
+    "technical": ["process flow diagram", "pipeline diagram"],
+    "related": ["FlowChart", "CycleDiagram", "NetworkGraph"],
+    "example": "<FlowDiagram nodes={[{id:\"a\",label:\"Build\"},{id:\"b\",label:\"Ship\"}]} edges={[{from:\"a\",to:\"b\"}]} direction=\"horizontal\" />"
+  },
+  {
+    "name": "FunctionPlot",
+    "kind": "component",
+    "one_line": "Plots y = fn(x) over an x range as a sampled curve on axes, with optional grid and sample count.",
+    "plain": ["graph a math equation", "draw a sine wave", "plot y equals x squared", "show a curve from formula"],
+    "technical": ["graphing calculator"],
+    "related": ["ParametricPlot", "Axes", "VectorField"],
+    "example": "<FunctionPlot fn={(x) => Math.sin(x)} x={[-6, 6]} y={[-1.5, 1.5]} />"
+  },
+  {
+    "name": "Funnel",
+    "kind": "component",
+    "one_line": "Funnel of stages from widest to narrowest, each stage a labelled value; values must be non-negative with a positive peak.",
+    "plain": ["how many people drop off", "visitors narrowing down to buyers", "wide at top narrow bottom", "signups turning into paying customers"],
+    "technical": ["funnel chart", "conversion funnel"],
+    "related": ["BarChart", "Pyramid", "Sankey"],
+    "example": "<Funnel stages={[{label:\"Visits\",value:1000},{label:\"Signups\",value:240},{label:\"Paid\",value:38}]} />"
+  },
+  {
+    "name": "Gantt",
+    "kind": "component",
+    "one_line": "Gantt chart of tasks with start, end and percent complete on a time domain, with an optional now line.",
+    "plain": ["project schedule as bars", "who does what and when", "plan with start and end dates", "how far along each task"],
+    "technical": ["gantt chart", "project timeline"],
+    "related": ["Milestones", "FlowChart", "MindMap"],
+    "example": "<Gantt tasks={[{label:\"Design\",start:0,end:4,complete:0.5}]} unit=\"wk\" />"
+  },
+  {
+    "name": "Gauge",
+    "kind": "component",
+    "one_line": "Half-circle dial that shows one value between min and max, with a color and label.",
+    "plain": ["speedometer for a score", "half circle dial with needle", "fuel tank style meter", "how healthy is it dial"],
+    "technical": ["gauge chart", "radial gauge"],
+    "related": ["ProgressRing", "Sparkline", "NumberLine"],
+    "example": "<Gauge value={72} min={0} max={100} label=\"Health\" />"
+  },
+  {
+    "name": "Globe",
+    "kind": "component",
+    "one_line": "Rotating globe with highlighted countries and values, grid lines and an atmosphere glow; spin turns it.",
+    "plain": ["spinning earth", "rotating planet with countries lit", "world as a ball", "show places around the world"],
+    "technical": ["3d globe", "orthographic globe"],
+    "related": ["WorldMap", "MapRoute", "MapZoom"],
+    "example": "<Globe spin={0.5} highlight={{US:\"#38bdf8\"}} atmosphere />"
+  },
+  {
+    "name": "Heatmap",
+    "kind": "component",
+    "one_line": "Grid of colored cells from a values matrix on a sequential or diverging palette, with optional cell labels.",
+    "plain": ["grid coloured by how big", "hot and cold squares", "which day and hour is busiest", "activity calendar of colours"],
+    "technical": ["correlation matrix"],
+    "related": ["Matrix", "AnimatedTable", "Treemap"],
+    "example": "<Heatmap rows={[\"Mon\",\"Tue\"]} columns={[\"AM\",\"PM\"]} values={[[3,9],[5,2]]} mode=\"sequential\" cellLabels />"
+  },
+  {
+    "name": "Icon",
+    "kind": "component",
+    "one_line": "Line icon by name from the built-in Lucide set of 2,207, or from your own SVG path data or markup, that can draw itself.",
+    "plain": ["draw a tick mark", "small symbol drawing itself", "checkmark that traces on", "use my own svg shape", "little pictures", "rocket symbol", "house or shopping cart picture", "ready made symbols by name"],
+    "technical": ["lucide icon set", "svg path", "line icon", "draw-on animation", "feather icons"],
+    "related": ["Watermark", "Badge", "Notification"],
+    "example": "<Icon name=\"rocket\" size={160} color=\"#38bdf8\" drawFrames={30} />"
+  },
+  {
+    "name": "Isometric",
+    "kind": "component",
+    "one_line": "Isometric 3D bar blocks placed at x and y with heights, drawn in flat isometric projection.",
+    "plain": ["city of blocks seen at angle", "tall blocks in fake 3d", "3d looking bar chart", "stacks of cubes on grid"],
+    "technical": ["isometric projection", "3d bar chart"],
+    "related": ["BarChart", "Treemap", "Pyramid"],
+    "example": "<Isometric bars={[{x:0,y:0,height:3,label:\"A\"},{x:1,y:0,height:5}]} />"
+  },
+  {
+    "name": "LaptopFrame",
+    "kind": "component",
+    "one_line": "Laptop mockup frame with children shown on its screen.",
+    "plain": ["show my app on a laptop", "macbook mockup", "put a screenshot in a computer", "product on a notebook screen", "scroll a page on a laptop", "show my website scrolling", "laptop screen moving down", "demo my website on screen"],
+    "technical": ["laptop mockup", "device frame", "scroll-through mockup", "scrolly inside laptopframe"],
+    "related": ["PhoneFrame", "BrowserFrame", "PictureInPicture", "Scrolly"],
+    "example": "<LaptopFrame><Badge label=\"Live\" /></LaptopFrame>"
+  },
+  {
+    "name": "LineChart",
+    "kind": "component",
+    "one_line": "Line chart of one or more series across categories, straight or smooth, with optional value and end labels.",
+    "plain": ["line going up over time", "compare several trends", "stock price drawing itself", "graph of users by month"],
+    "technical": ["time series"],
+    "related": ["AreaChart", "Sparkline", "ScatterChart"],
+    "example": "<LineChart categories={[\"Jan\",\"Feb\",\"Mar\"]} series={[{name:\"Users\",values:[1,4,9]}]} curve=\"smooth\" endLabels />"
+  },
+  {
+    "name": "ListReveal",
+    "kind": "component",
+    "one_line": "Up to seven list rows that appear one after another, numbered by default, with a set stagger in frames.",
+    "plain": ["bullet points appear one by one", "numbered steps popping in", "checklist that builds up", "show my key points"],
+    "technical": ["staggered list", "bullet list"],
+    "related": ["Milestones", "Marquee", "QuoteCard"],
+    "example": "<ListReveal items={[\"Plan\",\"Build\",\"Ship\"]} numbered stagger={14} />"
+  },
+  {
+    "name": "LogoReveal",
+    "kind": "component",
+    "one_line": "Logo reveal: a brand name, optional tagline and optional mark path appear on screen.",
+    "plain": ["animated intro with my logo", "show company name at start", "brand name appearing with slogan", "opening logo sting"],
+    "technical": ["brand ident", "logo sting"],
+    "related": ["EndScreen", "TitleCard", "Watermark"],
+    "example": "<LogoReveal name=\"Acme\" tagline=\"Build faster\" />"
+  },
+  {
+    "name": "LowerThird",
+    "kind": "component",
+    "one_line": "Lower-third banner with a name and title on the left or right, like a news caption.",
+    "plain": ["name tag on screen", "name under the person speaking", "caption bar with job title", "tv news name banner", "who is talking label"],
+    "technical": ["chyron", "name super"],
+    "related": ["TitleCard", "Badge", "Testimonial"],
+    "example": "<LowerThird name=\"Ada Lovelace\" title=\"Engineer\" side=\"left\" />"
+  },
+  {
+    "name": "MapLabel",
+    "kind": "component",
+    "one_line": "Text label at a longitude and latitude, appearing after a delay; goes inside WorldMap or Globe.",
+    "plain": ["write a city name on map", "text over a location", "label a spot by coordinates", "name the places i mention"],
+    "technical": ["map annotation", "geolocated label"],
+    "related": ["MapPin", "WorldMap", "MapZoom"],
+    "example": "<WorldMap><MapLabel at={[-0.12,51.5]} text=\"London\" delay={20} /></WorldMap>"
+  },
+  {
+    "name": "MapPin",
+    "kind": "component",
+    "one_line": "Pin at a longitude and latitude with an optional label; goes inside WorldMap or Globe.",
+    "plain": ["drop a marker on a city", "show where we are", "red pin on the map", "mark a location by coordinates"],
+    "technical": ["map marker", "geo pin"],
+    "related": ["MapLabel", "MapRoute", "WorldMap"],
+    "example": "<WorldMap><MapPin at={[-74,40.7]} label=\"NYC\" color=\"#f43f5e\" /></WorldMap>"
+  },
+  {
+    "name": "MapRoute",
+    "kind": "component",
+    "one_line": "Route drawn between two longitude and latitude points as a great circle or arc with a plane or dot; goes inside WorldMap or Globe.",
+    "plain": ["plane flying between two cities", "line showing my trip", "animated journey on a map", "from new york to london", "draw my trip on a map", "show my running route", "line through several cities", "animate a road trip"],
+    "technical": ["flight path", "great-circle route", "polyline", "gps track", "great-circle path"],
+    "related": ["MapPin", "Globe", "greatCircle", "parseGpx", "WorldMap"],
+    "example": "<WorldMap><MapRoute from={[-74,40.7]} to={[-0.12,51.5]} curve=\"great-circle\" marker=\"plane\" /></WorldMap>"
+  },
+  {
+    "name": "MapZoom",
+    "kind": "component",
+    "one_line": "Wraps a WorldMap and moves its view into a country code or a longitude and latitude box.",
+    "plain": ["zoom in on a country", "fly the map to a region", "start wide then go closer", "focus the map on one place"],
+    "technical": ["map camera", "animated map zoom"],
+    "related": ["WorldMap", "MapPin", "MapLabel"],
+    "example": "<MapZoom to=\"FR\" at={10} durationInFrames={90}><WorldMap /></MapZoom>"
+  },
+  {
+    "name": "Marquee",
+    "kind": "component",
+    "one_line": "Horizontal scrolling text ticker of items, looping at a speed.",
+    "plain": ["text scrolling across the screen", "ticker like on the news", "words looping endlessly sideways", "moving strip of names"],
+    "technical": ["scrolling ticker", "news ticker"],
+    "related": ["ListReveal", "Milestones", "TitleCard"],
+    "example": "<Marquee items={[\"Fast\",\"Simple\",\"Headless\"]} speed={4} size={64} />"
+  },
+  {
+    "name": "Matrix",
+    "kind": "component",
+    "one_line": "Grid of numbers or text cells from rows of equal length, each cell sized by cellWidth and cellHeight.",
+    "plain": ["grid of numbers in brackets", "show a math matrix", "rows and columns in maths", "linear algebra number block"],
+    "technical": ["matrix notation", "bmatrix"],
+    "related": ["Heatmap", "AnimatedTable", "VectorField"],
+    "example": "<Matrix rows={[[1,2],[3,4]]} cellFormat={{decimals:0}} />"
+  },
+  {
+    "name": "Milestones",
+    "kind": "component",
+    "one_line": "Timeline of up to five vertical or six horizontal milestones with label, detail and time, appearing in turn.",
+    "plain": ["our history year by year", "roadmap with dates", "what happened and when", "steps along a timeline"],
+    "technical": ["timeline", "roadmap"],
+    "related": ["ListReveal", "Gantt", "Marquee"],
+    "example": "<Milestones items={[{label:\"Launch\",time:\"2025\"}]} orientation=\"horizontal\" />"
+  },
+  {
+    "name": "MindMap",
+    "kind": "component",
+    "one_line": "Mind map: a root node with nested child nodes spreading out from it.",
+    "plain": ["brainstorm branching out from centre", "ideas and sub ideas", "topic in middle with branches", "organise my thoughts visually"],
+    "technical": ["radial tree"],
+    "related": ["OrgChart", "CycleDiagram", "NetworkGraph"],
+    "example": "<MindMap root={{label:\"Idea\",children:[{label:\"Sub 1\"},{label:\"Sub 2\"}]}} />"
+  },
+  {
+    "name": "NetworkGraph",
+    "kind": "component",
+    "one_line": "Network of nodes and weighted edges in a seeded force-style layout.",
+    "plain": ["dots joined by lines", "who is connected to whom", "web of relationships", "social connections picture"],
+    "technical": ["node-link diagram", "force-directed layout"],
+    "related": ["FlowChart", "MindMap", "Sankey"],
+    "example": "<NetworkGraph nodes={[{id:\"a\"},{id:\"b\"}]} edges={[{from:\"a\",to:\"b\",weight:2}]} seed={7} />"
+  },
+  {
+    "name": "Notification",
+    "kind": "component",
+    "one_line": "Phone-style notification banner with an app name, a title and a body.",
+    "plain": ["phone alert popping down", "new message banner", "fake app push", "buzz at top of phone"],
+    "technical": ["push notification", "toast", "banner"],
+    "related": ["Chat", "Badge", "SocialPost"],
+    "example": "<Notification app=\"Mail\" title=\"New message\" body=\"Your order shipped\" />"
+  },
+  {
+    "name": "NumberLine",
+    "kind": "component",
+    "one_line": "Horizontal number line from min to max with labelled points and an optional shaded interval.",
+    "plain": ["mark points on a ruler", "shade a range between numbers", "school style inequality line", "open and filled dots on axis"],
+    "technical": ["interval notation"],
+    "related": ["Gauge", "Axes", "ScatterChart"],
+    "example": "<NumberLine min={-3} max={3} points={[{value:-1,label:\"a\",open:true}]} interval={[-1,2]} />"
+  },
+  {
+    "name": "OrgChart",
+    "kind": "component",
+    "one_line": "Organization tree of people with a name, title and children.",
+    "plain": ["company tree of people", "who reports to whom", "boss at top with team", "show our team structure"],
+    "technical": ["organisation chart", "hierarchy tree"],
+    "related": ["MindMap", "FlowChart", "Pyramid"],
+    "example": "<OrgChart root={{name:\"CEO\",children:[{name:\"CTO\",title:\"Eng\"}]}} />"
+  },
+  {
+    "name": "ParametricPlot",
+    "kind": "component",
+    "one_line": "Plots a curve from fn(t) returning [x, y] over a t range, for circles, spirals and Lissajous figures.",
+    "plain": ["draw a spiral with maths", "loopy curve from a formula", "figure eight from equations", "trace a circle mathematically"],
+    "technical": ["parametric curve", "lissajous"],
+    "related": ["FunctionPlot", "Axes", "VectorField"],
+    "example": "<ParametricPlot fn={(t) => [Math.cos(t), Math.sin(2*t)]} />"
+  },
+  {
+    "name": "PhoneFrame",
+    "kind": "component",
+    "one_line": "Phone mockup frame with children shown inside the screen.",
+    "plain": ["show my app on a phone", "iphone mockup", "put a screenshot in a mobile", "vertical screen inside a handset", "phone with a notch", "phone with a camera hole", "android style phone", "pill shaped camera cutout"],
+    "technical": ["phone mockup", "device frame", "notch", "dynamic island", "punch-hole camera"],
+    "related": ["LaptopFrame", "BrowserFrame", "PictureInPicture", "TabletFrame"],
+    "example": "<PhoneFrame><Badge label=\"Live\" /></PhoneFrame>"
+  },
+  {
+    "name": "PictureInPicture",
+    "kind": "component",
+    "one_line": "Shrinks its children into a corner window, with size, inset and aspect ratio set.",
+    "plain": ["small video in the corner", "webcam bubble over screen", "little window on top", "shrink one clip into corner"],
+    "technical": ["pip", "inset"],
+    "related": ["PhoneFrame", "LaptopFrame", "SplitScreen"],
+    "example": "<PictureInPicture corner=\"bottom-right\" size={0.3}><Badge label=\"Cam\" /></PictureInPicture>"
+  },
+  {
+    "name": "PieChart",
+    "kind": "component",
+    "one_line": "Pie chart of labelled slices with optional donut hole; slices need zero or more value.",
+    "plain": ["round chart cut into slices", "what share does each get", "percentages as a circle", "ring chart with a hole"],
+    "technical": ["donut chart"],
+    "related": ["Treemap", "ProgressRing", "BarChart"],
+    "example": "<PieChart data={[{label:\"Email\",value:40},{label:\"Ads\",value:60}]} donut />"
+  },
+  {
+    "name": "ProgressBar",
+    "kind": "component",
+    "one_line": "Thin bar at the top or bottom that fills over the whole composition; markers are frame numbers.",
+    "plain": ["bar showing time left in video", "thin line filling along bottom", "how far through we are", "chapter marks on the bar"],
+    "technical": ["chapter markers"],
+    "related": ["ProgressRing", "Gauge", "Milestones"],
+    "example": "<ProgressBar position=\"bottom\" color=\"#38bdf8\" markers={[30, 90]} />"
+  },
+  {
+    "name": "ProgressRing",
+    "kind": "component",
+    "one_line": "Circular ring filling to a fraction from 0 to 1, with thickness, color, label and percent text.",
+    "plain": ["circle that fills to percent", "round loading indicator", "how close to the goal", "ring with percentage inside"],
+    "technical": ["radial progress"],
+    "related": ["Gauge", "PieChart", "ProgressBar"],
+    "example": "<ProgressRing value={0.64} size={240} label=\"Done\" />"
+  },
+  {
+    "name": "Pyramid",
+    "kind": "component",
+    "one_line": "Stacked levels from top to bottom, each with a label and description, like a hierarchy or pyramid.",
+    "plain": ["triangle split into levels", "most important at the top", "layers stacked by rank", "hierarchy of needs shape"],
+    "technical": ["pyramid diagram", "tiered hierarchy"],
+    "related": ["Funnel", "OrgChart", "Isometric"],
+    "example": "<Pyramid levels={[{label:\"Vision\"},{label:\"Strategy\"},{label:\"Tasks\"}]} />"
+  },
+  {
+    "name": "QrCode",
+    "kind": "component",
+    "one_line": "QR code for a value, with error correction level, size, colors and quiet zone.",
+    "plain": ["square code people can scan", "let viewers open my link", "barcode for phone camera", "scan to visit"],
+    "technical": ["error correction level"],
+    "related": ["qrMatrix", "CallToAction", "Watermark"],
+    "example": "<QrCode value=\"https://example.com\" ecc=\"M\" size={320} />"
+  },
+  {
+    "name": "QuoteCard",
+    "kind": "component",
+    "one_line": "Quote card showing a quote with an author and role.",
+    "plain": ["show what someone said", "big quote with their name", "inspirational saying on screen", "highlight one sentence from speaker"],
+    "technical": ["pull quote"],
+    "related": ["Testimonial", "LowerThird", "TitleCard"],
+    "example": "<QuoteCard quote=\"Ship small.\" author=\"Jo\" role=\"CEO\" />"
+  },
+  {
+    "name": "RaceChart",
+    "kind": "component",
+    "one_line": "Animated bar race: keyframes give each entity a value per period, bars re-rank over time and the top N show.",
+    "plain": ["bars overtaking each other over years", "animated ranking that reshuffles", "who was top each year", "leaderboard changing places"],
+    "technical": ["bar chart race", "ranked bar animation"],
+    "related": ["BarChart", "LineChart", "RadarChart"],
+    "example": "<RaceChart keyframes={[{Apple:10,Pear:8},{Apple:12,Pear:15}]} periods={[\"2020\",\"2021\"]} top={5} />"
+  },
+  {
+    "name": "RadarChart",
+    "kind": "component",
+    "one_line": "Spider or radar chart comparing series across at least three axes, with an optional max.",
+    "plain": ["spider web shaped graph", "rate skills on several things", "compare strengths and weaknesses", "shape showing many scores"],
+    "technical": ["spider chart"],
+    "related": ["PieChart", "BarChart", "RaceChart"],
+    "example": "<RadarChart axes={[\"Speed\",\"Power\",\"Range\"]} series={[{name:\"A\",values:[3,4,2]}]} max={5} />"
+  },
+  {
+    "name": "STYLE_IDS",
+    "kind": "function",
+    "one_line": "The list of the ten art style ids, in the order they are presented.",
+    "plain": ["names of all the looks", "which styles can i pick", "list every art style", "options for a theme menu"],
+    "technical": ["style id enum", "preset list"],
+    "related": ["DEFAULT_STYLE_ID", "stylePresets", "styleSchema"],
+    "example": "for (const id of STYLE_IDS) console.log(id);"
+  },
+  {
+    "name": "SafeArea",
+    "kind": "component",
+    "one_line": "Overlay of safe-area guides for reels, landscape or square formats, to keep text inside the visible zone.",
+    "plain": ["keep text from being cut off", "where apps cover my video", "guides for reels and tiktok", "stay inside the visible part"],
+    "technical": ["title safe", "safe zone", "safe margins", "safe area margins"],
+    "related": ["Watermark", "PhoneFrame", "SplitScreen"],
+    "example": "<SafeArea format=\"reels\" guides />"
+  },
+  {
+    "name": "Sankey",
+    "kind": "component",
+    "one_line": "Sankey flow diagram: nodes in columns joined by links whose width is their value.",
+    "plain": ["where the money goes", "thick and thin flowing bands", "how totals split into parts", "energy moving between stages"],
+    "technical": ["sankey diagram", "flow diagram"],
+    "related": ["FlowChart", "Treemap", "Funnel"],
+    "example": "<Sankey nodes={[{id:\"in\",label:\"Income\"},{id:\"rent\",label:\"Rent\"}]} links={[{from:\"in\",to:\"rent\",value:40}]} />"
+  },
+  {
+    "name": "ScatterChart",
+    "kind": "component",
+    "one_line": "Scatter plot of point series over x and y, with optional fixed x and y domains.",
+    "plain": ["dots plotted on a graph", "do two things move together", "cloud of data points", "height against weight dots"],
+    "technical": ["scatter plot", "correlation"],
+    "related": ["LineChart", "NumberLine", "FunctionPlot"],
+    "example": "<ScatterChart series={[{name:\"Cities\",points:[{x:1,y:2},{x:3,y:5}]}]} xDomain={[0,5]} />"
+  },
+  {
+    "name": "SocialPost",
+    "kind": "component",
+    "one_line": "Social media post card with name, handle, body, optional image, likes and time.",
+    "plain": ["fake tweet on screen", "show a post with likes", "mockup of social media update", "someone posted this card"],
+    "technical": ["social card", "post mockup"],
+    "related": ["Testimonial", "Chat", "Notification"],
+    "example": "<SocialPost name=\"Ada\" handle=\"@ada\" body=\"Shipped!\" likes={120} time=\"2m\" />"
+  },
+  {
+    "name": "Sparkline",
+    "kind": "component",
+    "one_line": "Tiny line chart of a few values with optional area fill, meant to sit inline or on a card.",
+    "plain": ["tiny graph next to a number", "mini trend with no axes", "little squiggle showing direction", "small chart inside a card"],
+    "technical": ["word-sized chart", "micro chart"],
+    "related": ["LineChart", "AreaChart", "StatCard"],
+    "example": "<Sparkline values={[3,5,4,8,7]} area />"
+  },
+  {
+    "name": "SplitScreen",
+    "kind": "component",
+    "one_line": "Two panels side by side with a ratio between them, each holding an element.",
+    "plain": ["show two things at once", "left half and right half", "two videos next to each other", "divide the frame in two"],
+    "technical": ["two-up layout"],
+    "related": ["Comparison", "PictureInPicture", "SafeArea"],
+    "example": "<SplitScreen left={<Badge label=\"A\" />} right={<Badge label=\"B\" />} ratio={0.4} />"
+  },
+  {
+    "name": "Spotlight",
+    "kind": "component",
+    "one_line": "Dims the frame except a circle at x and y with set radius and feathered edge, to draw focus.",
+    "plain": ["darken everything but one spot", "circle of light on button", "make people look here", "dim the rest of screen"],
+    "technical": ["spotlight mask", "focus highlight"],
+    "related": ["Comparison", "Cursor", "Connector"],
+    "example": "<Spotlight x={400} y={300} radius={160} dim={0.7}><Badge label=\"Here\" /></Spotlight>"
+  },
+  {
+    "name": "StatCard",
+    "kind": "component",
+    "one_line": "Card with a number that counts up to a value, with prefix, suffix, label and optional kicker.",
+    "plain": ["number counting up to total", "show one big figure", "we reached ten thousand users", "highlight a key number"],
+    "technical": ["kpi tile", "count-up animation"],
+    "related": ["Sparkline", "Badge", "Gauge"],
+    "example": "<StatCard value={1280} label=\"Users\" prefix=\"+\" decimals={0} />"
+  },
+  {
+    "name": "Testimonial",
+    "kind": "component",
+    "one_line": "Testimonial card with quote, name, role, avatar and a star rating.",
+    "plain": ["customer review with stars", "what our users say", "happy client quote with photo", "five star rating card"],
+    "technical": ["customer endorsement", "social proof", "star rating"],
+    "related": ["QuoteCard", "SocialPost", "LowerThird"],
+    "example": "<Testimonial quote=\"Saved us a week.\" name=\"Sam\" role=\"Ops\" rating={5} />"
+  },
+  {
+    "name": "ThemeProvider",
+    "kind": "component",
+    "one_line": "Gives its children a style or style preset so useTheme and the components inside read that look.",
+    "plain": ["change the look of one part", "give this section other colours", "apply a style to children", "mix two looks in video"],
+    "technical": ["theme context", "context provider"],
+    "related": ["useTheme", "resolveStyle", "DEFAULT_STYLE_ID"],
+    "example": "<ThemeProvider theme=\"signal-magazine\"><Badge label=\"New\" /></ThemeProvider>"
+  },
+  {
+    "name": "TitleCard",
+    "kind": "component",
+    "one_line": "Title card with a title, subtitle and eyebrow line, centered or left aligned.",
+    "plain": ["big heading at the start", "opening title slide", "chapter name between sections", "headline with smaller line under"],
+    "technical": ["eyebrow text"],
+    "related": ["LogoReveal", "LowerThird", "Countdown"],
+    "example": "<TitleCard title=\"Quarterly review\" subtitle=\"Q3\" eyebrow=\"2026\" align=\"left\" />"
+  },
+  {
+    "name": "Treemap",
+    "kind": "component",
+    "one_line": "Nested rectangles sized by value so each block shows its share of the total, colored per item.",
+    "plain": ["boxes sized by how big", "which things take most space", "nested rectangles of shares", "disk usage style picture"],
+    "technical": ["squarified layout"],
+    "related": ["PieChart", "Heatmap", "Sankey"],
+    "example": "<Treemap data={[{label:\"Docs\",value:30},{label:\"Media\",value:70}]} />"
+  },
+  {
+    "name": "VectorField",
+    "kind": "component",
+    "one_line": "Arrow grid for a 2D vector field fn(x, y) returning [dx, dy], drawn across columns by rows.",
+    "plain": ["grid of little arrows", "show wind direction everywhere", "which way forces push", "arrows following a formula"],
+    "technical": ["quiver plot"],
+    "related": ["FunctionPlot", "ParametricPlot", "Axes"],
+    "example": "<VectorField field={(x, y) => [-y, x]} columns={16} rows={10} />"
+  },
+  {
+    "name": "VennDiagram",
+    "kind": "component",
+    "one_line": "Overlapping circles for sets, each with a label and optional items.",
+    "plain": ["overlapping circles", "what two things share", "where three groups meet", "common ground between ideas"],
+    "technical": ["set intersection"],
+    "related": ["CycleDiagram", "Matrix", "Treemap"],
+    "example": "<VennDiagram sets={[{label:\"Cats\",items:[\"a\"]},{label:\"Pets\"}]} />"
+  },
+  {
+    "name": "Watermark",
+    "kind": "component",
+    "one_line": "Corner logo or text watermark at set opacity; give exactly one of text or src.",
+    "plain": ["put my logo in corner", "faint brand mark on video", "stop others stealing my clip", "copyright name over footage"],
+    "technical": ["brand overlay", "bug", "corner logo"],
+    "related": ["LogoReveal", "SafeArea", "QrCode"],
+    "example": "<Watermark text=\"ACME\" corner=\"top-left\" opacity={0.6} />"
+  },
+  {
+    "name": "WorldMap",
+    "kind": "component",
+    "one_line": "World map in equirectangular, mercator, robinson or orthographic projection, with highlighted countries and values.",
+    "plain": ["map of the world", "colour countries by number", "highlight the countries we serve", "flat map with data"],
+    "technical": ["choropleth", "map projection", "mercator"],
+    "related": ["Globe", "MapZoom", "MapPin"],
+    "example": "<WorldMap projection=\"robinson\" values={{US:40,BR:12}} domain={[0,50]} />"
+  },
+  {
+    "name": "contrastRatio",
+    "kind": "function",
+    "one_line": "Returns the WCAG contrast ratio between two hex colours, from 1 to 21.",
+    "plain": ["can people read this colour", "check text against background", "is it accessible enough", "how different two colours are"],
+    "technical": ["wcag contrast ratio", "accessibility"],
+    "related": ["readableInk", "toCaptionTheme"],
+    "example": "contrastRatio(\"#ffffff\", \"#1d1a16\") // 16.9"
+  },
+  {
+    "name": "countryCodes",
+    "kind": "function",
+    "one_line": "List of all supported country codes, used to check and pick codes for maps.",
+    "plain": ["which countries does it know", "two letter country list", "valid codes for highlighting maps", "all supported nation codes"],
+    "technical": ["iso 3166 alpha-2"],
+    "related": ["countryName", "WorldMap", "MapZoom"],
+    "example": "const ok = countryCodes.includes(\"FR\");"
+  },
+  {
+    "name": "countryName",
+    "kind": "function",
+    "one_line": "Returns the English name for a country code and throws on an unknown code.",
+    "plain": ["turn fr into france", "full name from short code", "label a country by code", "spell out country abbreviation"],
+    "technical": ["iso country name lookup"],
+    "related": ["countryCodes", "WorldMap", "MapLabel"],
+    "example": "countryName(\"FR\") // \"France\""
+  },
+  {
+    "name": "formatNumber",
+    "kind": "function",
+    "one_line": "Formats a number for display: fixed decimals, percent, or compact units such as 1.2K or 3.4M.",
+    "plain": ["turn 1500 into 1.5k", "add commas to big numbers", "show a fraction as percent", "put dollar sign on number"],
+    "technical": ["number formatting", "compact notation"],
+    "related": ["Gauge", "StatCard", "AnimatedTable"],
+    "example": "formatNumber(1234567, { compact: true }) // \"1.2M\""
+  },
+  {
+    "name": "greatCircle",
+    "kind": "function",
+    "one_line": "Samples points along the great-circle arc between two lon/lat points, given a segment count.",
+    "plain": ["curved path between two places", "shortest way around the earth", "points along a flight route", "bend a line like planes fly"],
+    "technical": ["great-circle arc", "geodesic"],
+    "related": ["MapRoute", "project", "Globe"],
+    "example": "greatCircle([-74,40.7], [-0.12,51.5], 64)"
+  },
+  {
+    "name": "project",
+    "kind": "function",
+    "one_line": "Projects a lon/lat point to map x and y for a chosen projection and box.",
+    "plain": ["turn coordinates into screen position", "where is this city in pixels", "place my own shape on map", "latitude longitude to x y"],
+    "technical": ["map projection function", "lonlat to pixels"],
+    "related": ["greatCircle", "WorldMap", "MapPin"],
+    "example": "project([-74, 40.7], { width: 960, height: 540, projection: \"mercator\" }) // { x, y, visible }"
+  },
+  {
+    "name": "qrMatrix",
+    "kind": "function",
+    "one_line": "Returns the QR module grid (boolean matrix) for a value; the helper QrCode draws from.",
+    "plain": ["draw my own scan code", "raw dots of a barcode", "custom looking scannable squares", "get code as true false grid"],
+    "technical": ["qr module matrix", "reed-solomon"],
+    "related": ["QrCode", "Matrix", "countryCodes"],
+    "example": "qrMatrix(\"https://example.com\", \"M\")"
+  },
+  {
+    "name": "readableInk",
+    "kind": "function",
+    "one_line": "Picks the text colour from a style's palette that reads best on a given background, falling back to black or white.",
+    "plain": ["pick black or white text", "text colour that stays visible", "automatic font colour on background", "my words disappear into background"],
+    "technical": ["auto contrast", "ink colour"],
+    "related": ["contrastRatio", "resolveStyle", "toCaptionTheme"],
+    "example": "const ink = readableInk(\"#ffe14a\", \"neobrutal-zine\");"
+  },
+  {
+    "name": "resolveStyle",
+    "kind": "function",
+    "one_line": "Turns a style id or preset into its full preset (palette, typography, surface, motion, captions); throws on an unknown id.",
+    "plain": ["get colours of a named look", "load fonts for a style", "look up style settings", "check my custom style works"],
+    "technical": ["style resolver", "preset lookup"],
+    "related": ["stylePresets", "useTheme", "STYLE_IDS"],
+    "example": "const preset = resolveStyle(\"drafting-vellum\");"
+  },
+  {
+    "name": "style:atelier-bloom",
+    "kind": "style",
+    "one_line": "Blush gradient ground, rounded corners, soft shadows, Newsreader headlines with Inter body text.",
+    "plain": ["soft blush pink look", "rounded gentle boutique feel", "elegant beauty brand style", "warm pastel with soft shadows"],
+    "technical": ["soft ui", "gradient background", "serif headline"],
+    "related": ["resolveStyle", "STYLE_IDS", "styleSchema"],
+    "example": "const STYLE: StyleId = \"atelier-bloom\";"
+  },
+  {
+    "name": "style:broadside-poster",
+    "kind": "style",
+    "one_line": "Paper ground with tall Oswald headlines at very large sizes, a red accent and grain: a street poster.",
+    "plain": ["huge tall headlines", "old protest street poster", "bold red on cream paper", "loud newspaper announcement look"],
+    "technical": ["condensed display type", "poster style", "paper grain"],
+    "related": ["resolveStyle", "STYLE_IDS", "styleSchema"],
+    "example": "const STYLE: StyleId = \"broadside-poster\";"
+  },
+  {
+    "name": "style:drafting-vellum",
+    "kind": "style",
+    "one_line": "Pale grey-green paper, navy ink, orange accent and a faint blueprint grid: a technical drawing.",
+    "plain": ["blueprint technical drawing look", "engineer or architect plans", "pale green paper with grid", "neat diagrams with navy ink"],
+    "technical": ["technical drawing", "blueprint grid"],
+    "related": ["resolveStyle", "STYLE_IDS", "styleSchema"],
+    "example": "const STYLE: StyleId = \"drafting-vellum\";"
+  },
+  {
+    "name": "style:editorial-folio",
+    "kind": "style",
+    "one_line": "Cream paper ground, dark red accent, Newsreader serif throughout: a printed magazine feel.",
+    "plain": ["look like a printed magazine", "cream paper with serif text", "classic literary feel", "calm dark red accents"],
+    "technical": ["editorial design", "serif typography"],
+    "related": ["resolveStyle", "STYLE_IDS", "styleSchema"],
+    "example": "const STYLE: StyleId = \"editorial-folio\";"
+  },
+  {
+    "name": "style:kinetic-broadcast",
+    "kind": "style",
+    "one_line": "Near black ground, white ink, lime accent, Oswald type and a scanline sweep: TV broadcast graphics.",
+    "plain": ["sports tv graphics", "black with neon lime", "high energy channel look", "bold scoreboard style"],
+    "technical": ["broadcast design", "scanline effect"],
+    "related": ["resolveStyle", "STYLE_IDS", "styleSchema"],
+    "example": "const STYLE: StyleId = \"kinetic-broadcast\";"
+  },
+  {
+    "name": "style:neobrutal-zine",
+    "kind": "style",
+    "one_line": "Yellow ground, black ink, thick borders and hard offset shadows, Space Grotesk type: loud and raw.",
+    "plain": ["bright yellow with black borders", "loud raw punk look", "hard offset drop shadows", "bold shouty design"],
+    "technical": ["neo-brutalism", "brutalist ui"],
+    "related": ["resolveStyle", "STYLE_IDS", "styleSchema"],
+    "example": "const STYLE: StyleId = \"neobrutal-zine\";"
+  },
+  {
+    "name": "style:risograph-cobalt",
+    "kind": "style",
+    "one_line": "Cobalt ink on off-white with a pink accent, halftone dots and misregistered print, Space Grotesk type.",
+    "plain": ["blue and pink screen print", "indie zine printed look", "slightly misaligned ink effect", "dotted two colour print"],
+    "technical": ["risograph", "halftone", "misregistration"],
+    "related": ["resolveStyle", "STYLE_IDS", "styleSchema"],
+    "example": "const STYLE: StyleId = \"risograph-cobalt\";"
+  },
+  {
+    "name": "style:signal-magazine",
+    "kind": "style",
+    "one_line": "Near black ground, warm orange accent, Newsreader and Inter, film grain and a soft glow: a dark magazine.",
+    "plain": ["dark moody magazine", "black with warm orange", "cinematic night time feel", "grainy glowing dark look"],
+    "technical": ["dark editorial", "film grain", "glow"],
+    "related": ["resolveStyle", "STYLE_IDS", "styleSchema"],
+    "example": "const STYLE: StyleId = \"signal-magazine\";"
+  },
+  {
+    "name": "style:swiss-precision",
+    "kind": "style",
+    "one_line": "White ground, Inter type, a red accent and a visible 12-column grid: the Swiss international style.",
+    "plain": ["clean white minimal design", "neat corporate grid layout", "sharp red and black poster", "no nonsense modern look"],
+    "technical": ["swiss style", "international typographic style", "12-column grid"],
+    "related": ["resolveStyle", "STYLE_IDS", "styleSchema"],
+    "example": "const STYLE: StyleId = \"swiss-precision\";"
+  },
+  {
+    "name": "style:tactile-candy",
+    "kind": "style",
+    "one_line": "Lilac ground, plum ink, pink accent, very rounded corners, soft blob gradient and a chunky 3D shadow.",
+    "plain": ["cute bubbly playful look", "kid friendly bright pastels", "chunky toy like buttons", "very round lilac and pink"],
+    "technical": ["claymorphism", "playful ui"],
+    "related": ["resolveStyle", "STYLE_IDS", "styleSchema"],
+    "example": "const STYLE: StyleId = \"tactile-candy\";"
+  },
+  {
+    "name": "stylePresets",
+    "kind": "function",
+    "one_line": "The full table of the ten art style presets, keyed by style id.",
+    "plain": ["every look with its colours", "table of all style settings", "copy one palette value", "compare fonts across styles"],
+    "technical": ["preset table", "palette tokens"],
+    "related": ["resolveStyle", "STYLE_IDS", "useTheme"],
+    "example": "const ink = stylePresets[\"signal-magazine\"].palette.ink;"
+  },
+  {
+    "name": "styleSchema",
+    "kind": "function",
+    "one_line": "A Schema.enum field that lets a user pick an art style, defaulting to editorial-folio, with an optional description.",
+    "plain": ["let people choose the look", "dropdown of styles in settings", "make style a video option", "theme picker for my template"],
+    "technical": ["schema enum", "input props"],
+    "related": ["Schema", "STYLE_IDS", "DEFAULT_STYLE_ID"],
+    "example": "schema={Schema.object({ look: styleSchema({ default: \"tactile-candy\" }) })}"
+  },
+  {
+    "name": "template:bar-race",
+    "kind": "template",
+    "one_line": "A race chart whose leaders re-rank as their values cross. Starts at 300 frames.",
+    "plain": ["start a racing rankings video", "leaders overtaking each other project", "ready made moving leaderboard", "ten second ranking video starter"],
+    "technical": ["bar chart race starter"],
+    "related": ["cli:init", "style:editorial-folio"],
+    "example": "supermotion init my-video --template bar-race"
+  },
+  {
+    "name": "template:blank",
+    "kind": "template",
+    "one_line": "A title, six cards, a progress bar and an overlay scene. Starts at 150 frames.",
+    "plain": ["empty starting project", "new video from scratch", "minimal first video", "basic example to edit"],
+    "technical": ["boilerplate", "scaffold"],
+    "related": ["cli:init", "style:editorial-folio"],
+    "example": "supermotion init my-video --template blank"
+  },
+  {
+    "name": "template:captions",
+    "kind": "template",
+    "one_line": "Timed captions read from an SRT script. Starts at 330 frames.",
+    "plain": ["video with words on screen", "start with timed subtitles", "text synced to speech starter", "burned in text project"],
+    "technical": ["srt captions", "subtitle starter"],
+    "related": ["cli:init", "style:editorial-folio"],
+    "example": "supermotion init my-video --template captions"
+  },
+  {
+    "name": "template:changelog",
+    "kind": "template",
+    "one_line": "Release notes: a version, dated changes and a call to action. Starts at 420 frames.",
+    "plain": ["announce what is new", "release notes as video", "app update announcement", "list recent product changes", "video of what is new", "turn releases into a video", "release notes video", "show my version history"],
+    "technical": ["changelog", "release notes", "git for-each-ref", "data-driven video"],
+    "related": ["cli:init", "style:editorial-folio"],
+    "example": "supermotion init my-video --template changelog"
+  },
+  {
+    "name": "template:chart",
+    "kind": "template",
+    "one_line": "Bars that grow in turn, with a stat and an end screen. Starts at 360 frames.",
+    "plain": ["start a data video", "growing bars with big stat", "present monthly figures", "statistics video starter"],
+    "technical": ["data visualisation", "bar chart starter"],
+    "related": ["cli:init", "style:editorial-folio"],
+    "example": "supermotion init my-video --template chart"
+  },
+  {
+    "name": "template:code",
+    "kind": "template",
+    "one_line": "A code walkthrough: a morphing listing, a terminal and an outro. Starts at 480 frames.",
+    "plain": ["programming tutorial video", "show code changing on screen", "terminal commands demo", "explain a code snippet"],
+    "technical": ["code walkthrough", "code morph"],
+    "related": ["cli:init", "style:editorial-folio"],
+    "example": "supermotion init my-video --template code"
+  },
+  {
+    "name": "template:countdown",
+    "kind": "template",
+    "one_line": "A launch countdown ring that turns into a live title. Starts at 240 frames.",
+    "plain": ["launch countdown video", "coming soon teaser", "event starting soon clip", "ring counting down then live"],
+    "technical": ["teaser", "countdown timer"],
+    "related": ["cli:init", "style:editorial-folio"],
+    "example": "supermotion init my-video --template countdown"
+  },
+  {
+    "name": "template:event",
+    "kind": "template",
+    "one_line": "An invitation with the name, date, place and a QR code. Starts at 360 frames.",
+    "plain": ["invite people to my event", "save the date video", "conference announcement with scan code", "party invitation clip"],
+    "technical": ["event invite", "qr code"],
+    "related": ["cli:init", "style:editorial-folio"],
+    "example": "supermotion init my-video --template event"
+  },
+  {
+    "name": "template:explainer",
+    "kind": "template",
+    "one_line": "A title, a three-step timeline, a browser with a click and an end screen. Starts at 420 frames.",
+    "plain": ["explain how my product works", "three step how to", "onboarding walkthrough video", "show a click on website"],
+    "technical": ["explainer video", "product walkthrough"],
+    "related": ["cli:init", "style:editorial-folio"],
+    "example": "supermotion init my-video --template explainer"
+  },
+  {
+    "name": "template:listicle",
+    "kind": "template",
+    "one_line": "A top-five list whose rows reveal and fill in turn. Starts at 540 frames.",
+    "plain": ["top five video", "ranked list countdown video", "numbered tips clip", "best of list"],
+    "technical": ["listicle", "list reveal"],
+    "related": ["cli:init", "style:editorial-folio"],
+    "example": "supermotion init my-video --template listicle"
+  },
+  {
+    "name": "template:lyrics",
+    "kind": "template",
+    "one_line": "Kinetic type: lines on hard colour cuts, each with its own motion. Starts at 360 frames.",
+    "plain": ["make a lyric video", "words flashing on coloured screens", "song lines one after another", "bold moving text video"],
+    "technical": ["kinetic typography", "lyric video"],
+    "related": ["cli:init", "style:editorial-folio"],
+    "example": "supermotion init my-video --template lyrics"
+  },
+  {
+    "name": "template:news",
+    "kind": "template",
+    "one_line": "A channel bug, lower thirds for three stories and a ticker. Starts at 480 frames.",
+    "plain": ["breaking news style video", "tv channel look with ticker", "present three headlines", "fake newscast project"],
+    "technical": ["news package", "lower third", "ticker"],
+    "related": ["cli:init", "style:editorial-folio"],
+    "example": "supermotion init my-video --template news"
+  },
+  {
+    "name": "template:pitch",
+    "kind": "template",
+    "one_line": "A five-slide startup deck with push transitions. Starts at 540 frames.",
+    "plain": ["investor presentation video", "startup slides that move", "five slide company deck", "ask for funding video"],
+    "technical": ["pitch deck", "slide transitions"],
+    "related": ["cli:init", "style:editorial-folio"],
+    "example": "supermotion init my-video --template pitch"
+  },
+  {
+    "name": "template:podcast",
+    "kind": "template",
+    "one_line": "An audiogram from src, or a procedural wave, with karaoke captions. Starts at 480 frames.",
+    "plain": ["turn audio into a video", "sound waves with words", "promote a podcast episode", "voice clip for social media"],
+    "technical": ["audiogram", "waveform", "karaoke captions"],
+    "related": ["cli:init", "style:editorial-folio"],
+    "example": "supermotion init my-video --template podcast"
+  },
+  {
+    "name": "template:product",
+    "kind": "template",
+    "one_line": "A logo, a device with a click, a quote and an end screen. Starts at 390 frames.",
+    "plain": ["advertise my app", "product launch promo", "show the device and quote", "short marketing ad"],
+    "technical": ["promo video", "product demo"],
+    "related": ["cli:init", "style:editorial-folio"],
+    "example": "supermotion init my-video --template product"
+  },
+  {
+    "name": "template:quiz",
+    "kind": "template",
+    "one_line": "A question with a draining timer, then the answer and why. Starts at 450 frames.",
+    "plain": ["trivia question with timer", "guess before time runs out", "test your knowledge video", "question then reveal answer"],
+    "technical": ["quiz video", "interactive-style reveal"],
+    "related": ["cli:init", "style:editorial-folio"],
+    "example": "supermotion init my-video --template quiz"
+  },
+  {
+    "name": "template:quote",
+    "kind": "template",
+    "one_line": "A pull quote that rises word by word, with its author. Starts at 210 frames.",
+    "plain": ["turn a saying into video", "words appearing one at a time", "motivational quote clip", "short quotation post"],
+    "technical": ["quote animation", "word-by-word reveal"],
+    "related": ["cli:init", "style:editorial-folio"],
+    "example": "supermotion init my-video --template quote"
+  },
+  {
+    "name": "template:showreel",
+    "kind": "template",
+    "one_line": "Fifteen cuts, each with its own transition and backdrop. Starts at 462 frames.",
+    "plain": ["montage of my best work", "demo reel with transitions", "sampler of scene changes", "fifteen quick cuts"],
+    "technical": ["showreel", "transition montage"],
+    "related": ["cli:init", "style:editorial-folio"],
+    "example": "supermotion init my-video --template showreel"
+  },
+  {
+    "name": "template:social",
+    "kind": "template",
+    "one_line": "A post, a chat, a notification and a testimonial in the safe margins. Starts at 420 frames.",
+    "plain": ["vertical clip for instagram", "tiktok style phone feed", "posts and messages video", "keep clear of app buttons"],
+    "technical": ["social video", "safe margins"],
+    "related": ["cli:init", "style:editorial-folio"],
+    "example": "supermotion init my-video --template social"
+  },
+  {
+    "name": "template:stats",
+    "kind": "template",
+    "one_line": "A year in review: three counting numbers and a closing line. Starts at 420 frames.",
+    "plain": ["year in review video", "wrapped style recap", "three big numbers counting up", "annual highlights clip"],
+    "technical": ["recap", "count-up stats"],
+    "related": ["cli:init", "style:editorial-folio"],
+    "example": "supermotion init my-video --template stats"
+  },
+  {
+    "name": "toBlockTheme",
+    "kind": "function",
+    "one_line": "Converts a style into the colours and font family used by block components (accent, foreground, background, font).",
+    "plain": ["make cards match a style", "recolour one block to look", "get accent from named style", "style colours for title cards"],
+    "technical": ["theme adapter", "design tokens"],
+    "related": ["toChartTheme", "toCaptionTheme", "toGeoTheme"],
+    "example": "<Badge label=\"x\" theme={toBlockTheme(\"kinetic-broadcast\")} />"
+  },
+  {
+    "name": "toCaptionTheme",
+    "kind": "function",
+    "one_line": "Converts a style into the caption settings, with the h2 font size, for on-screen captions.",
+    "plain": ["make subtitles match the look", "caption colours from a style", "styled subtitle font and size", "karaoke colours from a preset"],
+    "technical": ["caption theme", "subtitle styling"],
+    "related": ["toBlockTheme", "resolveStyle", "readableInk"],
+    "example": "const captions = toCaptionTheme(\"atelier-bloom\");"
+  },
+  {
+    "name": "toChartTheme",
+    "kind": "function",
+    "one_line": "Converts a style into a chart palette: light or dark mode, primary and secondary colours and grid colour.",
+    "plain": ["make graphs match the look", "chart colours from a style", "recolour my plot series", "dark graph on dark style"],
+    "technical": ["chart palette", "categorical colours"],
+    "related": ["toBlockTheme", "toGeoTheme", "resolveStyle"],
+    "example": "<BarChart theme={toChartTheme(\"swiss-precision\")} categories={[\"A\",\"B\"]} series={[{name:\"S\",values:[2,3]}]} />"
+  },
+  {
+    "name": "toGeoTheme",
+    "kind": "function",
+    "one_line": "Converts a style into the map colours (ink, muted, surface and line) for geographic drawings.",
+    "plain": ["make maps match the look", "ocean and land colours", "recolour the globe to style", "map palette from a style"],
+    "technical": ["map theme", "geo palette"],
+    "related": ["toChartTheme", "toBlockTheme", "WorldMap"],
+    "example": "<WorldMap theme={toGeoTheme(\"drafting-vellum\")} />"
+  },
+  {
+    "name": "useTheme",
+    "kind": "function",
+    "one_line": "Hook that returns the style preset in effect for the component, or the default preset.",
+    "plain": ["what colours are active now", "read the current look inside", "make my component follow style", "get surrounding theme values"],
+    "technical": ["react-style hook", "theme context"],
+    "related": ["ThemeProvider", "resolveStyle", "DEFAULT_STYLE_ID"],
+    "example": "const { palette } = useTheme();"
+  },
+  {
+    "name": "callout-circle",
+    "kind": "component",
+    "one_line": "A hand-drawn ring, box, underline or arrow that marks a spot, with an optional label.",
+    "plain": ["circle this", "point at the button", "draw an arrow to it", "underline something on screen"],
+    "technical": ["annotation", "hand-drawn highlight", "leader line"],
+    "related": ["step-badge", "click-ripple", "zoom-callout", "cli:add"],
+    "example": "supermotion add callout-circle; <CalloutCircle target={{ x: 0.35, y: 0.4, width: 0.3, height: 0.2 }} label=\"Look here\" />"
+  },
+  {
+    "name": "step-badge",
+    "kind": "component",
+    "one_line": "Numbered markers placed on a screenshot, popping in one after another.",
+    "plain": ["number the steps on screen", "one two three markers", "show the order to click", "numbered dots on a screenshot"],
+    "technical": ["step marker", "hotspot"],
+    "related": ["callout-circle", "click-ripple", "zoom-callout", "cli:add"],
+    "example": "supermotion add step-badge; <StepBadge steps={[{ x: 0.3, y: 0.4, label: \"Open\" }, { x: 0.6, y: 0.6, label: \"Save\" }]} />"
+  },
+  {
+    "name": "click-ripple",
+    "kind": "component",
+    "one_line": "A pointer or fingertip that moves to each spot and ripples when it clicks.",
+    "plain": ["show where i click", "mouse click effect", "finger tap on screen", "moving cursor with ripple"],
+    "technical": ["click indicator", "touch ripple"],
+    "related": ["callout-circle", "step-badge", "zoom-callout", "cli:add"],
+    "example": "supermotion add click-ripple; <ClickRipple clicks={[{ x: 0.5, y: 0.5, frame: 24 }]} />"
+  },
+  {
+    "name": "zoom-callout",
+    "kind": "component",
+    "one_line": "A magnified inset of one region of the picture, joined to it by a line.",
+    "plain": ["magnified inset with a pointer", "zoom into a detail", "make the small text bigger", "magnifying glass effect"],
+    "technical": ["magnified inset", "detail callout", "loupe"],
+    "related": ["callout-circle", "step-badge", "click-ripple", "cli:add"],
+    "example": "supermotion add zoom-callout; <ZoomCallout region={{ x: 0.1, y: 0.1, width: 0.25, height: 0.25 }} label=\"Detail\"><AbsoluteFill style={{ backgroundImage: \"linear-gradient(135deg, #0ea5e9, #101820 40%)\" }} /></ZoomCallout>"
+  },
+  {
+    "name": "keystroke",
+    "kind": "component",
+    "one_line": "Keyboard keys that appear and are pressed one after another.",
+    "plain": ["show keyboard shortcut", "keys being pressed", "press control k", "what keys to type"],
+    "technical": ["keystroke overlay", "keycap"],
+    "related": ["callout-circle", "step-badge", "click-ripple", "cli:add"],
+    "example": "supermotion add keystroke; <Keystroke keys={[\"Ctrl\", \"K\"]} label=\"Search\" />"
+  },
+  {
+    "name": "cta-lockup",
+    "kind": "component",
+    "one_line": "A closing screen with a button, the link as text and its QR code.",
+    "plain": ["end screen with a link", "scan this code", "ending with a button", "tell viewers to visit"],
+    "technical": ["call to action", "end card", "qr code"],
+    "related": ["callout-circle", "step-badge", "click-ripple", "cli:add"],
+    "example": "supermotion add cta-lockup; <CtaLockup title=\"Try it today\" label=\"Get started\" url=\"example.com\" />"
+  },
+  {
+    "name": "progress-chapters",
+    "kind": "component",
+    "one_line": "A progress bar split into named chapters.",
+    "plain": ["progress bar with sections", "show which part we are in", "chapters at the bottom", "how far through the video"],
+    "technical": ["chapter markers", "segmented progress bar"],
+    "related": ["callout-circle", "step-badge", "click-ripple", "cli:add"],
+    "example": "supermotion add progress-chapters; <ProgressChapters chapters={[{ label: \"Intro\", from: 0 }, { label: \"Setup\", from: 30 }]} />"
+  },
+  {
+    "name": "divider",
+    "kind": "component",
+    "one_line": "Registry item: a rounded line that draws itself from the middle.",
+    "plain": ["line between two things", "separator line", "rule that grows from centre", "line that draws itself"],
+    "technical": ["section separator", "horizontal rule", "registry item"],
+    "related": ["cli:add"],
+    "example": "<Divider width={640} color=\"#38bdf8\" />"
+  },
+  {
+    "name": "caption-box",
+    "kind": "component",
+    "one_line": "Captions where the spoken word gets a filled box, a marker stroke or an underline.",
+    "plain": ["words light up as i talk", "box around the spoken word", "highlight each word i say", "marker pen captions"],
+    "technical": ["karaoke captions", "word-level captions"],
+    "related": ["caption-bounce", "caption-one-word", "caption-speaker", "caption-subtitle", "Captions", "cli:add"],
+    "example": "supermotion add caption-box; <CaptionBox words={[{ text: \"Every\", startMs: 200, endMs: 700 }, { text: \"word\", startMs: 700, endMs: 1200 }, { text: \"lands\", startMs: 1200, endMs: 1800 }]} />"
+  },
+  {
+    "name": "caption-bounce",
+    "kind": "component",
+    "one_line": "Captions where each word pops, drops, rises or stamps in as it is spoken.",
+    "plain": ["subtitles that pop", "words jump in as i speak", "bouncy captions", "words drop in one by one"],
+    "technical": ["kinetic captions", "spring captions"],
+    "related": ["caption-box", "caption-one-word", "caption-speaker", "caption-subtitle", "Captions", "cli:add"],
+    "example": "supermotion add caption-bounce; <CaptionBounce words={[{ text: \"Each\", startMs: 200, endMs: 700 }, { text: \"word\", startMs: 700, endMs: 1200 }, { text: \"pops\", startMs: 1200, endMs: 1800 }]} />"
+  },
+  {
+    "name": "caption-one-word",
+    "kind": "component",
+    "one_line": "One huge word at a time, centred, as it is spoken.",
+    "plain": ["one big word at a time", "huge single word captions", "shorts style big words", "show only the current word"],
+    "technical": ["single word captions", "word by word subtitles"],
+    "related": ["caption-box", "caption-bounce", "caption-speaker", "caption-subtitle", "Captions", "cli:add"],
+    "example": "supermotion add caption-one-word; <CaptionOneWord words={[{ text: \"Just\", startMs: 200, endMs: 700 }, { text: \"one\", startMs: 700, endMs: 1200 }, { text: \"word\", startMs: 1200, endMs: 1800 }]} />"
+  },
+  {
+    "name": "caption-speaker",
+    "kind": "component",
+    "one_line": "Captions coloured and labelled by who is speaking.",
+    "plain": ["captions for two people talking", "show who is speaking", "different colour per person", "podcast subtitles with names"],
+    "technical": ["speaker diarization captions", "speaker labels"],
+    "related": ["caption-box", "caption-bounce", "caption-one-word", "caption-subtitle", "Captions", "cli:add"],
+    "example": "supermotion add caption-speaker; <CaptionSpeaker words={[{ text: \"Ready?\", startMs: 200, endMs: 800, speaker: \"Ana\" }, { text: \"Ready.\", startMs: 900, endMs: 1800, speaker: \"Ben\" }]} />"
+  },
+  {
+    "name": "caption-subtitle",
+    "kind": "component",
+    "one_line": "A calm two-line subtitle on a backing strip.",
+    "plain": ["calm subtitles at the bottom", "movie style subtitles", "two line subtitles with background", "plain readable captions"],
+    "technical": ["open captions", "subtitle backing strip"],
+    "related": ["caption-box", "caption-bounce", "caption-one-word", "caption-speaker", "Captions", "cli:add"],
+    "example": "supermotion add caption-subtitle; <CaptionSubtitle words={[{ text: \"Nothing\", startMs: 200, endMs: 600 }, { text: \"moves\", startMs: 600, endMs: 1000 }, { text: \"until\", startMs: 1000, endMs: 1400 }, { text: \"spring.\", startMs: 1400, endMs: 1800 }]} />"
+  },
+  {
+    "name": "lower-third-bar",
+    "kind": "component",
+    "one_line": "Name and role beside an accent bar, over an underline or after a side rule.",
+    "plain": ["show who is speaking", "name beside an accent bar", "name and job title on screen", "introduce the person talking"],
+    "technical": ["lower third", "chyron", "name super"],
+    "related": ["lower-third-block", "lower-third-pill", "lower-third-reveal", "LowerThird", "cli:add"],
+    "example": "supermotion add lower-third-bar; <LowerThirdBar name=\"Ada Okafor\" role=\"Product designer\" />"
+  },
+  {
+    "name": "lower-third-block",
+    "kind": "component",
+    "one_line": "Name and role in solid colour blocks: side by side, one word per block, or under a kicker.",
+    "plain": ["name in coloured boxes", "bold name tag", "news style name label", "stacked name strip"],
+    "technical": ["kicker", "name super"],
+    "related": ["lower-third-bar", "lower-third-pill", "lower-third-reveal", "LowerThird", "cli:add"],
+    "example": "supermotion add lower-third-block; <LowerThirdBlock name=\"Ada Okafor\" role=\"Product designer\" />"
+  },
+  {
+    "name": "lower-third-pill",
+    "kind": "component",
+    "one_line": "A rounded name pill, soft, glass or outlined, with an optional avatar.",
+    "plain": ["rounded name tag", "name bubble with photo", "soft name label", "name with profile picture"],
+    "technical": ["pill", "avatar chip"],
+    "related": ["lower-third-bar", "lower-third-block", "lower-third-reveal", "LowerThird", "cli:add"],
+    "example": "supermotion add lower-third-pill; <LowerThirdPill name=\"Ada Okafor\" role=\"Product designer\" />"
+  },
+  {
+    "name": "lower-third-reveal",
+    "kind": "component",
+    "one_line": "Name and role wiped out from behind a mask beside an accent line.",
+    "plain": ["name slides out from a line", "clean name reveal", "name appears from nowhere", "minimal name title"],
+    "technical": ["mask reveal", "lower third"],
+    "related": ["lower-third-bar", "lower-third-block", "lower-third-pill", "LowerThird", "cli:add"],
+    "example": "supermotion add lower-third-reveal; <LowerThirdReveal name=\"Ada Okafor\" role=\"Product designer\" />"
+  },
+  {
+    "name": "headline-slam",
+    "kind": "component",
+    "one_line": "A short headline that hits the screen hard, shakes and gets a bar beneath.",
+    "plain": ["big headline that slams in", "text that hits the screen", "loud opening title", "punchy announcement text"],
+    "technical": ["impact title", "kinetic headline"],
+    "related": ["TitleCard", "cli:add"],
+    "example": "supermotion add headline-slam; <HeadlineSlam headline=\"Ship it today\" />"
+  },
+  {
+    "name": "title-lockup",
+    "kind": "component",
+    "one_line": "A small label, a headline and a subline that build in order.",
+    "plain": ["title with a small label above", "headline and subtitle", "opening title card", "heading that builds in steps"],
+    "technical": ["grouped headline", "kicker headline"],
+    "related": ["TitleCard", "cli:add"],
+    "example": "supermotion add title-lockup; <TitleLockup label=\"New release\" headline=\"Faster renders\" subline=\"Same pixels every time\" />"
+  },
+  {
+    "name": "chapter-card",
+    "kind": "component",
+    "one_line": "A section number and title between the parts of a video.",
+    "plain": ["title between sections", "part two screen", "chapter heading with a number", "section break card"],
+    "technical": ["chapter slate", "section divider slate"],
+    "related": ["TitleCard", "cli:add"],
+    "example": "supermotion add chapter-card; <ChapterCard number={2} title=\"Setting up the project\" />"
+  },
+  {
+    "name": "price-tag",
+    "kind": "component",
+    "one_line": "Registry item: an old price struck through, then the new price pops.",
+    "plain": ["show a sale price", "cross out the old price", "was and now price", "how much it costs"],
+    "technical": ["strikethrough pricing", "anchor price"],
+    "related": ["sale-burst", "spec-row"],
+    "example": "<PriceTag label=\"Today only\" was=\"$120\" price=\"$79\" />"
+  },
+  {
+    "name": "sale-burst",
+    "kind": "component",
+    "one_line": "Registry item: a discount badge as a starburst, a ribbon or a corner sash.",
+    "plain": ["sale badge", "fifty percent off sticker", "discount flash", "ribbon in the corner"],
+    "technical": ["starburst", "sale flash", "corner ribbon", "offer badge"],
+    "related": ["price-tag"],
+    "example": "<SaleBurst text=\"50%\" caption=\"off\" />"
+  },
+  {
+    "name": "photo-card",
+    "kind": "component",
+    "one_line": "Registry item: a photo with a caption as a tilted polaroid or a framed card.",
+    "plain": ["show a photo with a caption", "polaroid picture", "tilted snapshot", "framed picture"],
+    "technical": ["polaroid", "ken burns zoom"],
+    "related": ["photo-grid"],
+    "example": "<PhotoCard src=\"data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='800' height='600'><rect width='800' height='600' fill='skyblue'/><circle cx='600' cy='170' r='80' fill='gold'/><path d='M0 600L260 300L520 600zM300 600L560 360L800 600z' fill='darkslategray'/></svg>\" caption=\"Summer\" />"
+  },
+  {
+    "name": "photo-grid",
+    "kind": "component",
+    "one_line": "Registry item: a collage of 2 to 6 photos that rearranges between layouts.",
+    "plain": ["photo collage", "show several pictures at once", "pictures that move around", "holiday photo wall"],
+    "technical": ["collage", "mosaic layout", "contact sheet"],
+    "related": ["photo-card"],
+    "example": "<PhotoGrid photos={[\"data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='800' height='600'><rect width='800' height='600' fill='skyblue'/><circle cx='600' cy='170' r='80' fill='gold'/><path d='M0 600L260 300L520 600zM300 600L560 360L800 600z' fill='darkslategray'/></svg>\", \"data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='800' height='600'><rect width='800' height='600' fill='salmon'/><circle cx='600' cy='170' r='80' fill='gold'/><path d='M0 600L260 300L520 600zM300 600L560 360L800 600z' fill='darkslategray'/></svg>\", \"data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='800' height='600'><rect width='800' height='600' fill='seagreen'/><circle cx='600' cy='170' r='80' fill='gold'/><path d='M0 600L260 300L520 600zM300 600L560 360L800 600z' fill='darkslategray'/></svg>\"]} caption=\"Summer\" />"
+  },
+  {
+    "name": "spec-row",
+    "kind": "component",
+    "one_line": "Registry item: icons with numbers, such as beds, baths and floor size.",
+    "plain": ["beds and baths", "house details with icons", "key facts in a row", "size and rooms"],
+    "technical": ["spec strip", "feature icons", "property specs"],
+    "related": ["price-tag"],
+    "example": "<SpecRow specs={[{ icon: \"bed\", value: 3, label: \"Beds\" }, { icon: \"bath\", value: 2, label: \"Baths\" }, { icon: \"area\", value: 120, label: \"m²\" }]} />"
+  },
+  {
+    "name": "TextBox",
+    "kind": "component",
+    "one_line": "One rounded background shape that follows the width of each line of text.",
+    "plain": ["highlight behind each line", "rounded box behind my words", "caption with a background", "social video text style", "colour block behind text"],
+    "technical": ["rounded text background", "per-line box", "text highlight box"],
+    "related": ["HighlightText", "Captions", "FitText"],
+    "example": "<TextBox text={\"Two lines\\nof text\"} radius={16} padding={12} />"
+  },
+  {
+    "name": "TabletFrame",
+    "kind": "component",
+    "one_line": "A tablet around your content, wide or tall to match the video.",
+    "plain": ["put my app on a tablet", "show it on an ipad", "tablet picture around my screen", "tablet preview of the app"],
+    "technical": ["device mockup", "device frame", "tablet mockup"],
+    "related": ["PhoneFrame", "LaptopFrame", "BrowserFrame"],
+    "example": "<TabletFrame><Badge label=\"Live\" /></TabletFrame>"
+  },
+  {
+    "name": "bg-grid",
+    "kind": "component",
+    "one_line": "Registry item: drifting line or dot pattern behind your content, looping with no jump.",
+    "plain": ["grid behind the text", "dotted background", "moving pattern backdrop", "checkered background that moves", "honeycomb background"],
+    "technical": ["procedural background", "seamless loop", "tiling pattern"],
+    "related": ["bg-floor-grid", "DotGrid"],
+    "example": "<BgGrid variant=\"dots\" />"
+  },
+  {
+    "name": "bg-floor-grid",
+    "kind": "component",
+    "one_line": "Registry item: grid floor running to a glowing horizon, looping with no jump.",
+    "plain": ["grid floor going into the distance", "retro neon floor", "moving floor background", "lines running to the horizon"],
+    "technical": ["perspective grid", "synthwave horizon"],
+    "related": ["bg-grid"],
+    "example": "<BgFloorGrid />"
+  },
+  {
+    "name": "bg-streaks",
+    "kind": "component",
+    "one_line": "Registry item: falling meteors, sweeping light beams or speed lines, looping with no jump.",
+    "plain": ["shooting stars in the background", "spotlight beams moving", "anime speed lines", "streaks of light flying past"],
+    "technical": ["meteor effect", "light beams", "speed lines"],
+    "related": ["bg-grid", "LightRays", "Starfield"],
+    "example": "<BgStreaks variant=\"beams\" />"
+  },
+  {
+    "name": "bg-flow",
+    "kind": "component",
+    "one_line": "Registry item: slow liquid colour: folded silk, liquid metal or swirling paint, looping with no jump.",
+    "plain": ["rippling silk cloth", "liquid metal backdrop", "slow swirling colours", "melting paint background", "moving colour backdrop"],
+    "technical": ["domain warping", "procedural shader", "seamless loop"],
+    "related": ["bg-grid", "MeshGradient", "NoiseFill"],
+    "example": "<BgFlow variant=\"silk\" />"
+  },
+  {
+    "name": "bg-topo",
+    "kind": "component",
+    "one_line": "Registry item: drifting contour lines like a map, looping with no jump.",
+    "plain": ["lines like a map", "mountain map background", "wavy contour lines", "terrain lines moving"],
+    "technical": ["topographic contours", "isolines"],
+    "related": ["bg-flow", "bg-grid"],
+    "example": "<BgTopo />"
+  },
+  {
+    "name": "bg-rings",
+    "kind": "component",
+    "one_line": "Registry item: rings rippling out from the middle, or a sweeping radar.",
+    "plain": ["circles spreading out", "radar screen background", "water ripple rings", "sonar sweep"],
+    "technical": ["concentric rings", "radar sweep"],
+    "related": ["bg-grid", "click-ripple"],
+    "example": "<BgRings variant=\"radar\" />"
+  },
+  {
+    "name": "bg-bokeh",
+    "kind": "component",
+    "one_line": "Registry item: soft out-of-focus lights drifting, looping with no jump.",
+    "plain": ["blurry lights background", "fuzzy drifting lights", "floating soft circles", "dreamy light dots"],
+    "technical": ["defocused highlights"],
+    "related": ["bg-flow", "bg-streaks"],
+    "example": "<BgBokeh />"
+  },
+  {
+    "name": "kinetic-stack",
+    "kind": "component",
+    "one_line": "Registry item: words stack into a block, one per beat, each as wide as the column.",
+    "plain": ["words stacking up", "one word per beat", "big words build up", "text block that grows"],
+    "technical": ["word stack"],
+    "related": ["headline-slam", "title-lockup"],
+    "example": "<KineticStack words={[\"Make\", \"videos\", \"from\", \"code\"]} />"
+  },
+  {
+    "name": "spotlight-steps",
+    "kind": "component",
+    "one_line": "Registry item: dims everything but one area, then moves the light to the next.",
+    "plain": ["highlight one part then another", "dim the rest", "guided tour of screenshot", "move a spotlight around"],
+    "technical": ["spotlight", "coach marks", "focus steps"],
+    "related": ["callout-circle", "zoom-callout", "Spotlight"],
+    "example": "<SpotlightSteps areas={[{ x: 0.1, y: 0.2, width: 0.3, height: 0.2, label: \"Start here\" }, { x: 0.55, y: 0.55, width: 0.3, height: 0.2 }]} everyFrames={30} />"
+  },
+  {
+    "name": "logo-sting",
+    "kind": "component",
+    "one_line": "Registry item: a short logo animation with a name: drawn, assembled, flashed or ringed.",
+    "plain": ["animate my logo", "short intro for brand", "logo reveal", "opening with our name"],
+    "technical": ["ident", "bumper"],
+    "related": ["LogoReveal", "cta-lockup"],
+    "example": "<LogoSting name=\"Northwind\" />"
+  },
+  {
+    "name": "follow-card",
+    "kind": "component",
+    "one_line": "Registry item: avatar, name and handle with a follow button that gets pressed.",
+    "plain": ["ask people to follow", "follow me ending", "press the follow button", "profile card with button"],
+    "technical": ["follow call to action", "profile card"],
+    "related": ["outro-grid", "cta-lockup"],
+    "example": "<FollowCard name=\"Ada Okafor\" handle=\"@ada\" />"
+  },
+  {
+    "name": "outro-grid",
+    "kind": "component",
+    "one_line": "Registry item: an end screen with slots for the next videos and a subscribe button.",
+    "plain": ["end of video screen", "show other videos", "subscribe at the end", "watch next screen"],
+    "technical": ["end screen"],
+    "related": ["follow-card", "cta-lockup", "EndScreen"],
+    "example": "<OutroGrid videos={[{ title: \"Part two\" }, { title: \"Start here\" }]} />"
+  },
+  {
+    "name": "ai-chat",
+    "kind": "component",
+    "one_line": "Registry item: a prompt is typed, sent, and the answer streams in word by word",
+    "plain": ["chat with a robot", "someone asks an ai", "typing a question and answer", "show a chatbot replying"],
+    "technical": ["chat interface", "streaming response"],
+    "related": ["agent-run"],
+    "example": "<AiChat prompt=\"Plan my week\" answer=\"Start with the report, then block two hours for review.\" />"
+  },
+  {
+    "name": "agent-run",
+    "kind": "component",
+    "one_line": "Registry item: steps of a task turn from waiting to running to done",
+    "plain": ["steps being ticked off", "show work getting done", "checklist that completes itself", "progress of a job"],
+    "technical": ["agent trace", "task runner"],
+    "related": ["ai-chat", "toast-stack"],
+    "example": "<AgentRun title=\"Release\" steps={[{ label: \"Build\" }, { label: \"Test\" }, { label: \"Publish\" }]} />"
+  },
+  {
+    "name": "file-tree",
+    "kind": "component",
+    "one_line": "Registry item: folders open one by one until a file is highlighted",
+    "plain": ["show where a file is", "folders opening", "list of project files", "point at one file"],
+    "technical": ["file explorer", "directory tree"],
+    "related": ["agent-run"],
+    "example": "<FileTree paths={[\"src/app/main.ts\", \"src/readme.md\"]} highlight=\"src/app/main.ts\" />"
+  },
+  {
+    "name": "bento-grid",
+    "kind": "component",
+    "one_line": "Registry item: two to six unequal feature tiles that arrive in turn",
+    "plain": ["boxes of different sizes", "feature overview tiles", "grid of highlights", "show several things at once"],
+    "technical": ["feature grid"],
+    "related": ["feature-list", "pricing-cards"],
+    "example": "<BentoGrid tiles={[{ title: \"Fast\", stat: \"4x\" }, { title: \"Small\" }, { title: \"Safe\", body: \"No surprises\" }]} />"
+  },
+  {
+    "name": "feature-list",
+    "kind": "component",
+    "one_line": "Registry item: rows of icon, title and line that slide in one after another",
+    "plain": ["list of what it does", "points with little icons", "benefits one by one", "bullet list with pictures"],
+    "technical": ["staggered list"],
+    "related": ["bento-grid"],
+    "example": "<FeatureList heading=\"Why it works\" features={[{ title: \"Offline\", line: \"Works anywhere\" }, { title: \"Quick\" }]} />"
+  },
+  {
+    "name": "pricing-cards",
+    "kind": "component",
+    "one_line": "Registry item: two or three plans side by side with one raised",
+    "plain": ["show the prices", "compare plans", "what it costs", "free and paid side by side"],
+    "technical": ["pricing table", "tier cards"],
+    "related": ["bento-grid", "cta-lockup"],
+    "example": "<PricingCards plans={[{ name: \"Free\", price: \"$0\", features: [\"One user\"] }, { name: \"Team\", price: \"$12\", period: \"month\", features: [\"Ten users\"] }]} />"
+  },
+  {
+    "name": "toast-stack",
+    "kind": "component",
+    "one_line": "Registry item: notifications arrive and push the older ones down",
+    "plain": ["pop up messages", "notifications piling up", "alerts coming in", "phone buzzing with messages"],
+    "technical": ["toast notifications", "notification stack"],
+    "related": ["agent-run"],
+    "example": "<ToastStack toasts={[{ title: \"Build passed\" }, { title: \"New comment\", body: \"Looks good\" }]} />"
+  },
+  {
+    "name": "search-type",
+    "kind": "component",
+    "one_line": "Registry item: a search field types a question and results appear under it",
+    "plain": ["typing in a search box", "show search results", "looking something up", "search bar with suggestions"],
+    "technical": ["search autocomplete", "typeahead"],
+    "related": ["ai-chat"],
+    "example": "<SearchType query=\"quiet hours\" results={[{ title: \"Quiet hours\", detail: \"Settings\" }, { title: \"Focus schedules\", detail: \"Help page\" }]} />"
+  },
+  {
+    "name": "toggle-settings",
+    "kind": "component",
+    "one_line": "Registry item: a settings list whose switches flip on one after another",
+    "plain": ["switches turning on", "show the settings screen", "turn features on", "options being enabled"],
+    "technical": ["toggle switch", "settings panel"],
+    "related": ["feature-list"],
+    "example": "<ToggleSettings title=\"Settings\" settings={[{ label: \"Sync\" }, { label: \"Alerts\", detail: \"Only urgent ones\" }, { label: \"Beta\", on: false }]} />"
+  },
+  {
+    "name": "diff-view",
+    "kind": "component",
+    "one_line": "Registry item: lines of text are marked as removed and new lines open in",
+    "plain": ["show what changed", "before and after text", "lines removed and added", "code change"],
+    "technical": ["unified diff"],
+    "related": ["file-tree"],
+    "example": "<DiffView title=\"config.ts\" lines={[\" const app = {\", \"-  retries: 1,\", \"+  retries: 3,\", \" };\"]} />"
+  },
+  {
+    "name": "node-beam",
+    "kind": "component",
+    "one_line": "Registry item: boxes joined by lines with light travelling along them",
+    "plain": ["boxes connected by lines", "show how things connect", "data flowing between services", "diagram with moving light"],
+    "technical": ["node graph", "animated beam"],
+    "related": ["orbit-icons"],
+    "example": "<NodeBeam sources={[\"Web\", \"Phone\"]} hub=\"API\" targets={[\"Store\", \"Queue\"]} />"
+  },
+  {
+    "name": "orbit-icons",
+    "kind": "component",
+    "one_line": "Registry item: small icons circle around a name in the middle",
+    "plain": ["icons spinning around", "things around a centre", "works with many tools", "circling logos"],
+    "technical": ["orbit animation", "orbiting icons"],
+    "related": ["node-beam"],
+    "example": "<OrbitIcons center=\"Core\" />"
+  },
+  {
+    "name": "card-stack",
+    "kind": "component",
+    "one_line": "Registry item: cards come to the front one after another",
+    "plain": ["deck of cards", "flip through cards", "one card at a time", "swipe cards away"],
+    "technical": ["card carousel"],
+    "related": ["carousel"],
+    "example": "<CardStack cards={[{ title: \"Plan\", body: \"Write it down\" }, { title: \"Build\" }, { title: \"Ship\" }]} />"
+  },
+  {
+    "name": "carousel",
+    "kind": "component",
+    "one_line": "Registry item: a row or ring of pictures that turns one step at a time",
+    "plain": ["sliding row of pictures", "spinning gallery", "show several photos", "rotating cards"],
+    "technical": ["coverflow"],
+    "related": ["card-stack"],
+    "example": "<Carousel slides={[{ title: \"One\" }, { title: \"Two\" }, { title: \"Three\" }]} />"
+  },
+  {
+    "name": "post-card",
+    "kind": "component",
+    "one_line": "Registry item: a post with its counts ticking up",
+    "plain": ["show a social post", "likes going up", "quote what someone wrote", "a post going viral"],
+    "technical": ["social post card", "engagement counter"],
+    "related": ["comment-thread"],
+    "example": "<PostCard author=\"Ada Okafor\" handle=\"@ada\" text=\"Shipped the new build today.\" likes={1280} replies={42} reposts={96} />"
+  },
+  {
+    "name": "comment-thread",
+    "kind": "component",
+    "one_line": "Registry item: a comment and its replies appearing one by one",
+    "plain": ["show the comments", "people replying", "a conversation under a post", "what people said"],
+    "technical": ["nested replies"],
+    "related": ["post-card"],
+    "example": "<CommentThread comment={{ author: \"Ada\", text: \"Is this live yet?\" }} replies={[{ author: \"Ben\", text: \"Since this morning.\" }]} />"
+  },
+  {
+    "name": "rating-stars",
+    "kind": "component",
+    "one_line": "Registry item: stars filling up to a score",
+    "plain": ["five star review", "stars filling up", "show the rating", "how good people say it is"],
+    "technical": ["star rating", "review score"],
+    "related": ["big-stat"],
+    "example": "<RatingStars score={4.8} count={1280} />"
+  },
+  {
+    "name": "logo-wall",
+    "kind": "component",
+    "one_line": "Registry item: customer names or logos in a grid or moving rows",
+    "plain": ["who uses us", "customer logos", "trusted by these companies", "sponsor names scrolling"],
+    "technical": ["social proof marquee"],
+    "related": ["avatar-cluster"],
+    "example": "<LogoWall heading=\"Trusted by\" logos={[{ name: \"Northwind\" }, { name: \"Lumen\" }, { name: \"Harbor\" }, { name: \"Quill\" }]} />"
+  },
+  {
+    "name": "avatar-cluster",
+    "kind": "component",
+    "one_line": "Registry item: overlapping faces with a count of the rest",
+    "plain": ["row of faces", "join many others", "people in the team", "how many signed up"],
+    "technical": ["avatar stack", "facepile"],
+    "related": ["logo-wall"],
+    "example": "<AvatarCluster people={[{ name: \"Ada Okafor\" }, { name: \"Ben Ito\" }, { name: \"Cleo Marsh\" }]} more={240} caption=\"builders joined\" />"
+  },
+  {
+    "name": "big-stat",
+    "kind": "component",
+    "one_line": "Registry item: one huge number with a label and a change arrow",
+    "plain": ["one huge number", "show a big figure", "growth percentage with arrow", "how much it went up"],
+    "technical": ["stat callout", "kpi counter"],
+    "related": ["rating-stars"],
+    "example": "<BigStat value={98} suffix=\"%\" label=\"of builds pass\" change={12} />"
+  },
+  {
+    "name": "stage-3d",
+    "kind": "component",
+    "one_line": "Registry item: a studio floor, soft shadow and lights for showing off a 3D object.",
+    "plain": ["product shot with a floor", "studio for my 3d object", "object standing with a shadow", "show off a model"],
+    "technical": ["studio lighting", "contact shadow"],
+    "related": ["float-3d", "sparkles-3d", "Scene3D", "ContactShadows3D"],
+    "example": "<Stage3D><Mesh geometry=\"box\" position={[0, 0.5, 0]} /></Stage3D>"
+  },
+  {
+    "name": "float-3d",
+    "kind": "component",
+    "one_line": "Registry item: make a 3D object hover and tilt gently, on a loop.",
+    "plain": ["make it float", "hovering object", "gentle bobbing motion", "idle movement"],
+    "technical": ["idle animation", "seamless loop"],
+    "related": ["stage-3d", "Group3D"],
+    "example": "<Float3D lift={0.2}><Mesh geometry=\"box\" /></Float3D>"
+  },
+  {
+    "name": "sparkles-3d",
+    "kind": "component",
+    "one_line": "Registry item: stars twinkling around a 3D object.",
+    "plain": ["sparkles around it", "twinkling stars", "make it shine", "glitter effect"],
+    "technical": ["particle twinkle", "point sprites"],
+    "related": ["stage-3d", "Points3D"],
+    "example": "<Sparkles3D radius={1.4} />"
+  },
+  {
+    "name": "WordCloud",
+    "kind": "component",
+    "one_line": "Words sized by their value and packed from the middle without overlapping",
+    "plain": ["bigger words matter more", "cloud made of words", "most used words picture", "show popular words big", "survey answers as words"],
+    "technical": ["tag cloud", "spiral layout"],
+    "related": ["BubbleChart", "Treemap", "BarChart"],
+    "example": "<WordCloud words={[{text:\"video\",value:40},{text:\"render\",value:25}]} seed={1} />"
+  },
+  {
+    "name": "BubbleChart",
+    "kind": "component",
+    "one_line": "Circles whose areas follow the values, packed so they touch without overlapping",
+    "plain": ["circles sized by amount", "bubbles showing how much", "bigger circle for bigger number", "compare sizes with round shapes"],
+    "technical": ["circle packing"],
+    "related": ["WordCloud", "Treemap", "PieChart"],
+    "example": "<BubbleChart data={[{label:\"Docs\",value:30},{label:\"Media\",value:70}]} />"
+  },
+  {
+    "name": "AreaBetween",
+    "kind": "component",
+    "one_line": "Shades the area under a curve or between two curves, or fills it with bars",
+    "plain": ["shade under the curve", "colour the gap between lines", "add up area with bars", "show what an integral is"],
+    "technical": ["area between curves", "riemann sum", "definite integral"],
+    "related": ["FunctionPlot", "AreaChart", "ImplicitPlot"],
+    "example": "<AreaBetween fn={(x) => Math.sin(x)} interval={[0, 3.14]} bars={12} />"
+  },
+  {
+    "name": "ImplicitPlot",
+    "kind": "component",
+    "one_line": "Draws the curve where a formula of x and y equals a value, with several levels as contours",
+    "plain": ["draw a circle from its equation", "graph an equation", "lines of equal height", "shape from a maths formula"],
+    "technical": ["isoline", "contour levels", "marching squares"],
+    "related": ["FunctionPlot", "ParametricPlot", "VectorField"],
+    "example": "<ImplicitPlot fn={(x, y) => x * x + y * y} levels={[1, 4, 9]} />"
+  },
+  {
+    "name": "AngleMarker",
+    "kind": "component",
+    "one_line": "Marks the angle between two lines with an arc and degrees, or a square for a right angle",
+    "plain": ["mark an angle", "show how many degrees", "right angle square mark", "geometry corner label"],
+    "technical": ["right-angle mark", "angle arc"],
+    "related": ["NumberLine", "PlaneTransform", "FunctionPlot"],
+    "example": "<AngleMarker vertex={[100, 500]} from={[600, 500]} to={[450, 150]} />"
+  },
+  {
+    "name": "PlaneTransform",
+    "kind": "component",
+    "one_line": "A grid and vectors that bend into the shape a 2x2 matrix gives them",
+    "plain": ["bend the grid", "show what a matrix does", "rotate and shear a grid", "arrows moving with the grid"],
+    "technical": ["linear transformation", "2x2 matrix", "basis vectors"],
+    "related": ["Matrix", "VectorField", "AngleMarker"],
+    "example": "<PlaneTransform matrix={[[1, 1], [0, 1]]} vectors={[{ x: 1, y: 2, label: \"v\" }]} />"
+  },
+  {
+    "name": "contribution-grid",
+    "kind": "component",
+    "one_line": "A calendar of activity squares, one column per week.",
+    "plain": ["calendar of activity squares", "days i was active", "green squares for a year", "show a daily habit streak"],
+    "technical": ["contribution graph", "calendar heatmap"],
+    "related": ["Heatmap", "big-stat", "rating-stars"],
+    "example": "<ContributionGrid start=\"2026-01-01\" title=\"This year\" values={Array.from({ length: 365 }, (_, day) => (day * 7) % 11)} />"
+  },
+  {
+    "name": "text-shimmer",
+    "kind": "component",
+    "one_line": "A light passes across the letters of a short line.",
+    "plain": ["light sweeping across words", "shiny text effect", "glint passing over letters", "make the title shine"],
+    "technical": ["shimmer text", "light sweep"],
+    "related": ["TextAnimator", "AnimatedText", "cli:add"],
+    "example": "supermotion add text-shimmer; <TextShimmer text=\"Now shipping\" backdrop />"
+  },
+  {
+    "name": "text-swap",
+    "kind": "component",
+    "one_line": "One word in a sentence keeps changing.",
+    "plain": ["one word keeps changing", "rotating words in a sentence", "swap the last word", "cycle through words"],
+    "technical": ["word rotator"],
+    "related": ["TextAnimator", "RollingText", "cli:add"],
+    "example": "supermotion add text-swap; <TextSwap before=\"Made for\" words={[\"teams\", \"you\"]} backdrop />"
+  },
+  {
+    "name": "text-echo",
+    "kind": "component",
+    "one_line": "Fading outline copies stack above and below a word.",
+    "plain": ["word repeated as outlines", "echo behind a title", "stacked outline copies", "poster style big word"],
+    "technical": ["outline repeat"],
+    "related": ["TextAnimator", "OutlineText", "cli:add"],
+    "example": "supermotion add text-echo; <TextEcho text=\"LOUD\" backdrop />"
+  },
+  {
+    "name": "text-fold",
+    "kind": "component",
+    "one_line": "Letters swing down into place one after another.",
+    "plain": ["letters unfold into place", "words flip open", "letters swing down", "title that folds in"],
+    "technical": ["per-letter rotatex", "fold reveal"],
+    "related": ["TextAnimator", "AnimatedText", "cli:add"],
+    "example": "supermotion add text-fold; <TextFold text=\"Unfolded\" backdrop />"
+  },
+  {
+    "name": "text-wave",
+    "kind": "component",
+    "one_line": "Letters ride a wave, or bunch up and spread as it passes.",
+    "plain": ["wavy text", "letters bouncing in a line", "text that ripples", "words that squeeze and stretch"],
+    "technical": ["wave text", "text warp"],
+    "related": ["TextAnimator", "AnimatedText", "cli:add"],
+    "example": "supermotion add text-wave; <TextWave text=\"Ride the wave\" backdrop />"
+  }
+]

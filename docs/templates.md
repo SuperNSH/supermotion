@@ -24,8 +24,13 @@
 | `event` | 12 s | An invitation with the name, date, place and a QR code |
 | `pitch` | 18 s | A five-slide startup deck with push transitions |
 | `showreel` | 15.4 s | Fifteen cuts, each with its own transition and backdrop |
+| `promo` | 12 s | A sale ad: the discount, the product with old and new price, and a call to shop |
+| `listing` | 14 s | A property for sale: photos, price, rooms and who to call |
+| `slideshow` | 15 s | Photos with slow zooms, cross-fades, captions and a title |
 
-Every template is meant to render its middle frame in 16:9, 9:16 and 1:1. `supermotion check` reports no errors on the 14 newer templates in any shape; the warnings it still gives come from transitions, hard colour cuts and held frames the templates use on purpose.
+Every template is meant to render its middle frame in 16:9, 9:16 and 1:1. On 2026-12-25 `supermotion check` reported no errors
+for any of the 23 templates in the three shapes. Warnings remain in the templates, from transitions, hard colour cuts and held
+frames among other things.
 
 ## Choosing one
 
@@ -36,3 +41,4 @@ Every template is meant to render its middle frame in 16:9, 9:16 and 1:1. `super
 - Social and reels: `social`, `news`, `quiz`, `showreel`.
 - Code: `code`.
 - Business: `pitch`.
+- Ads and photos, one video per data row: `promo`, `listing`, `slideshow`.

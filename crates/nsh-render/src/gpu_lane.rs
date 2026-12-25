@@ -3,14 +3,14 @@ use std::sync::Arc;
 use nsh_scene::display::Pixels;
 use skia_safe::{
     AlphaType, ColorType, Image, ImageInfo, PixelGeometry, Surface, SurfaceProps, SurfacePropsFlags,
-    gpu::{self, BackendTexture, Budgeted, DirectContext, FlushInfo, Mipmapped, SurfaceOrigin},
+    gpu::{self, BackendTexture, Budgeted, FlushInfo, Mipmapped, SurfaceOrigin},
 };
 
 use crate::{
     RenderError,
     gpu::SHARED_TEXTURE_USAGES,
     gpu_blend::{self, Batch, BlendBuffers},
-    gpu_context::SharedGpuContext,
+    gpu_context::{GaneshContext, SharedGpuContext},
     gpu_filter::{self, FilterAtlas, FilterTile},
     gpu_yuv::{self, YuvBuffers},
 };
@@ -20,7 +20,7 @@ const POOLED_TEXTURES: usize = 16;
 
 pub(crate) struct GpuLane {
     shared: &'static SharedGpuContext,
-    context: DirectContext,
+    context: GaneshContext<'static>,
     textures: Vec<Texture>,
     pub(crate) frame: u64,
     pub(crate) held: Vec<wgpu::Texture>,
@@ -96,7 +96,7 @@ impl GpuLane {
         color_space: Option<skia_safe::ColorSpace>,
     ) -> Option<(Surface, objc2::rc::Retained<objc2::runtime::ProtocolObject<dyn objc2_metal::MTLTexture>>)> {
         use objc2_metal::{MTLDevice, MTLPixelFormat, MTLTextureDescriptor, MTLTextureUsage};
-        use skia_safe::gpu::{backend_render_targets, mtl};
+        use skia_safe::gpu::{backend_textures, mtl};
         let device = self.shared.metal_device()?;
         // SAFETY: a plain descriptor for a 2D BGRA texture of a positive size, without mipmaps.
         let descriptor = unsafe {
@@ -111,12 +111,14 @@ impl GpuLane {
         let texture = device.newTextureWithDescriptor_iosurface_plane(&descriptor, io_surface, 0)?;
         // SAFETY: the texture is live for the surface's use; Skia retains its own reference.
         let info = unsafe { mtl::TextureInfo::new(objc2::rc::Retained::as_ptr(&texture).cast()) };
-        let target = backend_render_targets::make_mtl((width, height), &info);
+        // SAFETY: the info names a live 2D texture of this size without mipmaps.
+        let target = unsafe { backend_textures::make_mtl((width, height), Mipmapped::No, &info, "nsh video frame") };
         let props = surface_props();
-        let surface = gpu::surfaces::wrap_backend_render_target(
+        let surface = gpu::surfaces::wrap_backend_texture(
             &mut self.context,
             &target,
             SurfaceOrigin::TopLeft,
+            None,
             ColorType::BGRA8888,
             color_space,
             Some(&props),
@@ -411,7 +413,36 @@ fn handed_back_state(_shared: &SharedGpuContext) -> Option<gpu::MutableTextureSt
 
 #[cfg(test)]
 mod tests {
+    use std::{sync::mpsc, time::Duration};
+
     use super::GpuLane;
+    use crate::SharedGpuContext;
+
+    #[test]
+    fn a_lane_closes_only_when_no_other_thread_uses_the_vulkan_queue() {
+        let Ok(shared) = SharedGpuContext::get() else {
+            return;
+        };
+        if shared.backend() != wgpu::Backend::Vulkan || shared.ganesh_available().is_err() {
+            return;
+        }
+        let (step, steps) = mpsc::channel();
+        let (close, closing) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let lane = GpuLane::open().expect("a lane");
+            step.send("open").expect("the test waits");
+            closing.recv().expect("the test says when");
+            drop(lane);
+            step.send("closed").expect("the test waits");
+        });
+        assert_eq!(steps.recv(), Ok("open"));
+        let queue = shared.lock_queue();
+        close.send(()).expect("the lane waits");
+        assert!(steps.recv_timeout(Duration::from_millis(300)).is_err(), "the lane closed while the queue was in use");
+        drop(queue);
+        assert_eq!(steps.recv(), Ok("closed"));
+        worker.join().expect("the lane's thread");
+    }
 
     #[test]
     fn a_texture_borrowed_twice_in_a_frame_is_wrapped_once() {

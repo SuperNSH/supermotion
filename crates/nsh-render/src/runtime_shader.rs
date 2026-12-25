@@ -18,6 +18,7 @@ use skia_safe::{
 use crate::{
     canvas,
     decode::decode_srgb,
+    emoji::name_font_in_svg,
     fonts::{FontRegistry, FontSet},
     painter::{SkiaImageContext, pixel_image},
 };
@@ -627,7 +628,9 @@ pub fn rasterize_svg_pixels(
         Some(registry) => registry.svg_font_mgr(&raw),
         None => FontSet::new(false).svg_font_mgr_for(&raw),
     };
-    let mut dom = canvas::load_svg(&raw, font_mgr).ok_or("RuntimeShader: invalid SVG document")?;
+    let family = fonts.and_then(FontRegistry::emoji_family);
+    let named = name_font_in_svg(&raw, family.as_deref());
+    let mut dom = canvas::load_svg(&named, font_mgr).ok_or("RuntimeShader: invalid SVG document")?;
     let (src_w, src_h) = svg_intrinsic_size(&dom)?;
     let (width, height) = match target_size {
         Some((w, h)) if w > 0 && h > 0 => (w, h),

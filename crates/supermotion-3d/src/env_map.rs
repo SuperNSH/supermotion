@@ -6,8 +6,8 @@ use glam::Vec3;
 use crate::error::{Error, Result};
 use crate::icc::to_srgb;
 use crate::raster::wrap_linear;
-use crate::scene::{Decoded, TextureWrap, decode_encoded, srgb_u8_to_linear_lut};
-use crate::shade::basis;
+use crate::scene::{Decoded, Environment, TextureWrap, decode_encoded, srgb_u8_to_linear_lut};
+use crate::shade::{basis, sky as preset_sky};
 
 pub const MAX_SIDE: u32 = 8192;
 pub const MAX_TEXELS: usize = 33_554_432;
@@ -20,6 +20,40 @@ pub struct EnvMap {
     pub texels: Vec<Vec3>,
     pub sh: [Vec3; 9],
     pub(crate) mips: Vec<Mip>,
+}
+
+pub(crate) const MAX_PANELS: usize = 16;
+const PANEL_MAP_WIDTH: u32 = 512;
+const PANEL_MAP_HEIGHT: u32 = 256;
+const PANEL_SAMPLES: u32 = 4;
+
+pub(crate) struct Panel {
+    centre: Vec3,
+    right: Vec3,
+    up: Vec3,
+    half_width: f32,
+    half_height: f32,
+    radiance: Vec3,
+    reach_cos: f32,
+}
+
+impl Panel {
+    pub(crate) fn new(towards: Vec3, width_degrees: f32, height_degrees: f32, radiance: Vec3) -> Self {
+        let centre = towards.normalize();
+        let pole = if centre.y.abs() > 0.999 { Vec3::NEG_Z } else { Vec3::Y };
+        let right = centre.cross(pole).normalize();
+        let half_width = (width_degrees.to_radians() / 2.0).tan();
+        let half_height = (height_degrees.to_radians() / 2.0).tan();
+        let reach_cos = half_width.hypot(half_height).atan().cos();
+        Self { centre, right, up: right.cross(centre), half_width, half_height, radiance, reach_cos }
+    }
+
+    fn holds(&self, towards: Vec3) -> bool {
+        let depth = towards.dot(self.centre);
+        depth > 0.0
+            && towards.dot(self.right).abs() <= depth * self.half_width
+            && towards.dot(self.up).abs() <= depth * self.half_height
+    }
 }
 
 #[derive(Debug)]
@@ -52,7 +86,7 @@ impl EnvMap {
     }
 
     pub fn from_encoded(bytes: &[u8]) -> Result<Self> {
-        let Decoded { width, height, rgba, icc } = decode_encoded(bytes, "an environment map")?;
+        let Decoded { width, height, rgba, icc, .. } = decode_encoded(bytes, "an environment map")?;
         check_size(width, height)?;
         let rgba = icc.and_then(|icc| to_srgb(&rgba, &icc)).unwrap_or(rgba);
         let lut = srgb_u8_to_linear_lut();
@@ -62,6 +96,43 @@ impl EnvMap {
             .iter()
             .map(|texel| Vec3::new(lut[usize::from(texel[0])], lut[usize::from(texel[1])], lut[usize::from(texel[2])]))
             .collect();
+        Self::from_texels(width, height, texels)
+    }
+
+    pub(crate) fn lightformed(base: Option<&Self>, preset: Environment, panels: &[Panel]) -> Result<Self> {
+        let width = base.map_or(PANEL_MAP_WIDTH, |map| map.width.max(PANEL_MAP_WIDTH));
+        let height = base.map_or(PANEL_MAP_HEIGHT, |map| map.height.max(PANEL_MAP_HEIGHT));
+        check_size(width, height)?;
+        let texel_reach = PI / height as f32 * 2.0;
+        let mut texels = Vec::with_capacity(width as usize * height as usize);
+        for row in 0..height {
+            for column in 0..width {
+                let (u, v) = ((column as f32 + 0.5) / width as f32, (row as f32 + 0.5) / height as f32);
+                let towards = direction(u, v);
+                let mut radiance = match base {
+                    Some(map) => map.sample_uv(u, v, 0.0),
+                    None => preset_sky(preset, towards, 0.0),
+                };
+                for panel in panels {
+                    if towards.dot(panel.centre) < panel.reach_cos - texel_reach {
+                        continue;
+                    }
+                    let mut inside = 0;
+                    for y in 0..PANEL_SAMPLES {
+                        for x in 0..PANEL_SAMPLES {
+                            let at = |index: u32, sample: u32, size: u32| {
+                                (index as f32 + (sample as f32 + 0.5) / PANEL_SAMPLES as f32) / size as f32
+                            };
+                            let sample = direction(at(column, x, width), at(row, y, height));
+                            inside += u32::from(panel.holds(sample));
+                        }
+                    }
+                    let coverage = inside as f32 / (PANEL_SAMPLES * PANEL_SAMPLES) as f32;
+                    radiance = radiance.lerp(panel.radiance, coverage);
+                }
+                texels.push(radiance);
+            }
+        }
         Self::from_texels(width, height, texels)
     }
 
@@ -145,8 +216,7 @@ fn check_size(width: u32, height: u32) -> Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
-fn direction(u: f32, v: f32) -> Vec3 {
+pub(crate) fn direction(u: f32, v: f32) -> Vec3 {
     let theta = v * PI;
     let phi = (u - 0.5) * TAU;
     Vec3::new(theta.sin() * phi.cos(), theta.cos(), theta.sin() * phi.sin())

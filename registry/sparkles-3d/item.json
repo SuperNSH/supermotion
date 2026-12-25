@@ -1,0 +1,33 @@
+{
+  "$schema": "https://ui.shadcn.com/schema/registry-item.json",
+  "name": "sparkles-3d",
+  "type": "registry:component",
+  "title": "Sparkles around a 3D object",
+  "description": "Small four-point stars twinkling around a spot in a 3D scene, looping with no jump.",
+  "files": [
+    {
+      "path": "sparkles-3d.tsx",
+      "type": "registry:component"
+    }
+  ],
+  "registryDependencies": [],
+  "meta": {
+    "version": "1.0.0",
+    "license": "MIT",
+    "maintainer": "supermotion",
+    "released": "2026-12-25",
+    "engine": "0.1.0",
+    "plain": [
+      "sparkles around the product",
+      "twinkling stars",
+      "make it shine",
+      "magic glitter effect"
+    ],
+    "technical": [
+      "particle twinkle",
+      "point sprites",
+      "seamless loop"
+    ],
+    "example": "<Scene3D width={640} height={360} camera={{ position: [0, 0, 5], target: [0, 0, 0] }} environment=\"studio\"><Mesh geometry=\"sphere\" args={[0.8]} material={{ color: \"#f8fafc\" }} /><Sparkles3D /></Scene3D>"
+  }
+}

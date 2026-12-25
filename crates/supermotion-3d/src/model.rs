@@ -1,8 +1,11 @@
-use std::sync::Arc;
+use std::borrow::Cow;
+use std::sync::{Arc, OnceLock};
 
 use glam::{Mat3, Mat4, Quat, Vec3, Vec4};
 
 use crate::error::{Error, Result};
+use crate::geometry::{Topology, topology};
+use crate::ik::{LookAt, Reach, about, bend, check_chain, check_weight, turn, two_bone};
 use crate::json::{ModelPart, PartNames};
 use crate::scene::{Camera, Light, Material, Mesh};
 
@@ -43,7 +46,20 @@ impl<'a> ClipLayer<'a> {
 pub struct Posing<'a> {
     pub layers: &'a [ClipLayer<'a>],
     pub nodes: &'a [(String, Mat4)],
+    pub morphs: &'a [(String, f32)],
     pub variant: Option<Selector<'a>>,
+    pub reach: &'a [Reach],
+    pub look_at: &'a [LookAt],
+    pub floor: Option<f32>,
+    /// Model to world, for the world points of `reach`, `look_at` and `floor`.
+    pub placement: Mat4,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RigNode {
+    pub name: String,
+    pub parent: Option<String>,
+    pub position: Vec3,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -60,6 +76,8 @@ pub struct ModelInfo {
     pub lights: Vec<Option<String>>,
     pub materials: Vec<String>,
     pub nodes: Vec<String>,
+    pub morphs: Vec<String>,
+    pub rig: Vec<RigNode>,
     pub parts: usize,
     pub vertices: usize,
     pub triangles: usize,
@@ -115,12 +133,40 @@ impl Trs {
     }
 }
 
+pub struct Bind {
+    mesh: Arc<Mesh>,
+    skin: Option<Arc<SkinWeights>>,
+    morph: Option<Arc<MorphTargets>>,
+    topology: OnceLock<Topology>,
+}
+
+impl Bind {
+    /// Which points move as one, read from the undeformed mesh so that no pose changes it.
+    pub(crate) fn topology(&self) -> &Topology {
+        self.topology.get_or_init(|| {
+            let count = self.mesh.positions.len();
+            topology(&self.mesh, |a, b| {
+                let skinned = self
+                    .skin
+                    .as_ref()
+                    .is_none_or(|skin| skin.joints[a] == skin.joints[b] && skin.weights[a] == skin.weights[b]);
+                skinned
+                    && self
+                        .morph
+                        .as_ref()
+                        .is_none_or(|morph| morph.positions.chunks_exact(count).all(|target| target[a] == target[b]))
+            })
+        })
+    }
+}
+
 pub(crate) struct AssetPart {
     pub(crate) look: Look,
     pub(crate) variants: Vec<(Vec<usize>, Look)>,
     pub(crate) node: usize,
-    pub(crate) skin: Option<SkinWeights>,
-    pub(crate) morph: Option<MorphTargets>,
+    pub(crate) skin: Option<Arc<SkinWeights>>,
+    pub(crate) morph: Option<Arc<MorphTargets>>,
+    pub(crate) bind: OnceLock<Arc<Bind>>,
 }
 
 #[derive(Clone)]
@@ -142,6 +188,7 @@ pub(crate) struct Skeleton {
 }
 
 pub(crate) struct MorphTargets {
+    pub(crate) names: Vec<String>,
     pub(crate) positions: Vec<Vec3>,
     pub(crate) normals: Vec<Vec3>,
     pub(crate) flat: bool,
@@ -310,7 +357,14 @@ impl ModelAsset {
             decomposed: true,
         };
         let nodes: Vec<AssetNode> = looks.iter().map(node).collect();
-        let part = |(node, look)| AssetPart { look, variants: Vec::new(), node, skin: None, morph: None };
+        let part = |(node, look)| AssetPart {
+            look,
+            variants: Vec::new(),
+            node,
+            skin: None,
+            morph: None,
+            bind: OnceLock::new(),
+        };
         Self {
             order: (0..nodes.len()).collect(),
             nodes,
@@ -332,10 +386,18 @@ impl ModelAsset {
     pub fn pose(&self, posing: &Posing<'_>) -> Result<Vec<ModelPart>> {
         let variant = posing.variant.map(|variant| self.variant(variant)).transpose()?;
         let (world, node_weights) = self.world(posing)?;
+        let overrides = self.morph_overrides(posing.morphs)?;
         let mut parts = Vec::with_capacity(self.parts.len());
-        for part in &self.parts {
+        for (part, overrides) in self.parts.iter().zip(overrides) {
             let matrix = world[part.node];
             let weights = node_weights[part.node].as_deref().unwrap_or(&self.nodes[part.node].rest.weights);
+            let mut weights = Cow::Borrowed(weights);
+            for (target, weight) in overrides {
+                if let Some(held) = weights.to_mut().get_mut(target) {
+                    *held = weight;
+                }
+            }
+            let weights = weights.as_ref();
             let varied = variant.and_then(|variant| part.variants.iter().find(|(names, _)| names.contains(&variant)));
             let Look { mesh, material, names } = varied.map_or(&part.look, |(_, look)| look);
             let morphed = match &part.morph {
@@ -351,9 +413,65 @@ impl ModelAsset {
                 }
                 (Some(skin), None) => Arc::new(skin_mesh(mesh, skin, &self.skins[skin.skeleton], &world, matrix)),
             };
-            parts.push(ModelPart { mesh, material: material.clone(), matrix, names: names.clone() });
+            let bind = (part.skin.is_some() || part.morph.is_some()).then(|| {
+                let bind = || Bind {
+                    mesh: part.look.mesh.clone(),
+                    skin: part.skin.clone(),
+                    morph: part.morph.clone(),
+                    topology: OnceLock::new(),
+                };
+                part.bind.get_or_init(|| Arc::new(bind())).clone()
+            });
+            parts.push(ModelPart { mesh, material: material.clone(), matrix, names: names.clone(), bind });
         }
         Ok(parts)
+    }
+
+    fn morph_overrides(&self, given: &[(String, f32)]) -> Result<Vec<Vec<(usize, f32)>>> {
+        let mut out = vec![Vec::new(); self.parts.len()];
+        for (key, weight) in given {
+            if !weight.is_finite() {
+                return Err(Error::new(format!("a model morph weight must be finite, not {weight}")));
+            }
+            let named = self.morph_names().any(|(_, _, name)| name == Some(key));
+            let index = key.parse::<usize>().ok();
+            let mut found = false;
+            for (part, target, name) in self.morph_names() {
+                if if named { name == Some(key) } else { index == Some(target) } {
+                    out[part].push((target, *weight));
+                    found = true;
+                }
+            }
+            if !found {
+                let targets = self.morph_labels();
+                let listed = if targets.is_empty() {
+                    "it has none".to_owned()
+                } else {
+                    format!("its targets are {}", targets.join(", "))
+                };
+                return Err(Error::new(format!("the model has no morph target \"{key}\"; {listed}")));
+            }
+        }
+        Ok(out)
+    }
+
+    fn morph_names(&self) -> impl Iterator<Item = (usize, usize, Option<&String>)> {
+        self.parts.iter().enumerate().flat_map(|(part, held)| {
+            let morph = held.morph.as_ref();
+            let count = morph.map_or(0, |morph| morph.positions.len() / held.look.mesh.positions.len().max(1));
+            (0..count).map(move |target| (part, target, morph.and_then(|morph| morph.names.get(target))))
+        })
+    }
+
+    fn morph_labels(&self) -> Vec<String> {
+        let mut labels: Vec<String> = Vec::new();
+        for (_, target, name) in self.morph_names() {
+            let label = name.cloned().unwrap_or_else(|| target.to_string());
+            if !labels.contains(&label) {
+                labels.push(label);
+            }
+        }
+        labels
     }
 
     pub fn posed_lights(&self, posing: &Posing<'_>, matrix: Mat4) -> Result<Vec<Light>> {
@@ -415,6 +533,8 @@ impl ModelAsset {
             lights: self.lights.iter().map(|light| light.name.clone()).collect(),
             materials: unique(&mut parts.iter().map(|part| part.names.material.as_ref())),
             nodes: unique(&mut self.nodes.iter().map(|node| node.name.as_ref())),
+            morphs: self.morph_labels(),
+            rig: self.rig(&world),
             parts: parts.len(),
             vertices: parts.iter().map(|part| part.mesh.positions.len()).sum(),
             triangles: parts.iter().map(|part| part.mesh.indices.len() / 3).sum(),
@@ -445,15 +565,134 @@ impl ModelAsset {
             }
         }
         for (key, transform) in posing.nodes {
-            for node in self.named_nodes(key)? {
+            for node in self.named_nodes("nodeOverrides", key)? {
                 local[node] *= *transform;
             }
         }
+        let mut world = self.compose(&local);
+        self.look(posing, &mut local, &mut world)?;
+        self.reach(posing, &mut local, &mut world)?;
+        Ok((world, node_weights))
+    }
+
+    fn compose(&self, local: &[Mat4]) -> Vec<Mat4> {
         let mut world = vec![Mat4::ZERO; self.nodes.len()];
         for &node in &self.order {
-            world[node] = self.nodes[node].parent.map_or(Mat4::IDENTITY, |parent| world[parent]) * local[node];
+            world[node] = self.parent_world(&world, node) * local[node];
         }
-        Ok((world, node_weights))
+        world
+    }
+
+    fn parent_world(&self, world: &[Mat4], node: usize) -> Mat4 {
+        self.nodes[node].parent.map_or(Mat4::IDENTITY, |parent| world[parent])
+    }
+
+    fn turn_node(&self, node: usize, rotation: Quat, local: &mut [Mat4], world: &mut Vec<Mat4>) -> Result<()> {
+        let parent = self.parent_world(world, node);
+        if parent.determinant() == 0.0 {
+            return Err(Error::new("a model cannot reach or look under a node scaled to zero"));
+        }
+        let pivot = world[node].w_axis.truncate();
+        local[node] = parent.inverse() * about(pivot, rotation) * world[node];
+        *world = self.compose(local);
+        Ok(())
+    }
+
+    fn look(&self, posing: &Posing<'_>, local: &mut [Mat4], world: &mut Vec<Mat4>) -> Result<()> {
+        if posing.look_at.is_empty() {
+            return Ok(());
+        }
+        let inward = inward(posing.placement)?;
+        let rest = self.compose(&self.nodes.iter().map(|node| node.matrix).collect::<Vec<_>>());
+        for look in posing.look_at {
+            check_weight("a model lookAt", look.weight)?;
+            let target = inward.transform_point3(look.target);
+            for node in self.named_nodes("lookAt", &look.node)? {
+                if look.weight == 0.0 {
+                    continue;
+                }
+                let front = world[node].transform_vector3(rest[node].inverse().transform_vector3(Vec3::Z));
+                let full = turn(front, target - world[node].w_axis.truncate());
+                self.turn_node(node, Quat::IDENTITY.slerp(full, look.weight), local, world)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn reach(&self, posing: &Posing<'_>, local: &mut [Mat4], world: &mut Vec<Mat4>) -> Result<()> {
+        if posing.reach.is_empty() {
+            return Ok(());
+        }
+        let inward = inward(posing.placement)?;
+        for reach in posing.reach {
+            check_weight("a model reach", reach.weight)?;
+            check_chain(reach)?;
+            for end in self.named_nodes("reach", &reach.end)? {
+                let chain = self.chain(end, reach)?;
+                let at = |world: &[Mat4], node: usize| world[node].w_axis.truncate();
+                let posed: Vec<Vec3> = chain.iter().map(|&node| at(world, node)).collect();
+                let held = posing.placement.transform_point3(at(world, end));
+                let mut goal = held.lerp(reach.target, reach.weight);
+                let below = posing.floor.is_some_and(|floor| held.y.min(goal.y) < floor);
+                if reach.weight == 0.0 && !below {
+                    continue;
+                }
+                if let Some(floor) = posing.floor {
+                    goal.y = goal.y.max(floor);
+                }
+                if posed.windows(2).any(|bone| bone[0].distance(bone[1]) == 0.0) {
+                    return Err(Error::new(format!("a model reach end \"{}\" has a bone of zero length", reach.end)));
+                }
+                let pole = reach.pole.map(|pole| inward.transform_point3(pole));
+                let goal = inward.transform_point3(goal);
+                match posed[..] {
+                    [root, joint, end] => {
+                        let solved = two_bone([root, joint, end], goal, pole, reach.weight);
+                        for (bone, place) in chain.windows(2).zip(solved) {
+                            let from = at(world, bone[0]);
+                            self.turn_node(bone[0], turn(at(world, bone[1]) - from, place - from), local, world)?;
+                        }
+                    }
+                    _ => {
+                        let mut done = Quat::IDENTITY;
+                        for (&node, turned) in chain.iter().zip(bend(&posed, goal)) {
+                            self.turn_node(node, turned * done.inverse(), local, world)?;
+                            done = turned;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn chain(&self, end: usize, reach: &Reach) -> Result<Vec<usize>> {
+        let parents = std::iter::successors(Some(end), |&node| self.nodes[node].parent);
+        let mut chain: Vec<usize> = parents.take(reach.chain as usize + 1).collect();
+        if chain.len() <= reach.chain as usize {
+            let needed = if reach.chain == 2 { "two".to_owned() } else { reach.chain.to_string() };
+            return Err(Error::new(format!("a model reach end \"{}\" needs {needed} parent nodes", reach.end)));
+        }
+        chain.reverse();
+        Ok(chain)
+    }
+
+    fn rig(&self, world: &[Mat4]) -> Vec<RigNode> {
+        let named = |mut node: Option<usize>| loop {
+            let held = &self.nodes[node?];
+            match &held.name {
+                Some(name) => break Some(name.to_string()),
+                None => node = held.parent,
+            }
+        };
+        self.nodes
+            .iter()
+            .zip(world)
+            .filter_map(|(node, world)| {
+                let name = node.name.as_ref()?.to_string();
+                Some(RigNode { name, parent: named(node.parent), position: world.w_axis.truncate() })
+            })
+            .collect()
     }
 
     fn blended(&self, layers: &[ClipLayer<'_>]) -> Result<Vec<NodeBlend>> {
@@ -492,7 +731,7 @@ impl ModelAsset {
         select("variant", variant, self.variants.iter().map(|name| Some(name.as_str())))
     }
 
-    fn named_nodes(&self, key: &str) -> Result<Vec<usize>> {
+    fn named_nodes(&self, what: &str, key: &str) -> Result<Vec<usize>> {
         let names: [fn(&AssetNode) -> Option<&str>; 2] = [|node| node.name.as_deref(), |node| node.mesh.as_deref()];
         for name in names {
             let found: Vec<usize> =
@@ -507,7 +746,7 @@ impl ModelAsset {
         let nodes = self.nodes.iter().filter_map(|node| node.name.as_deref());
         let meshes = self.nodes.iter().filter_map(|node| node.mesh.as_deref());
         Err(unknown_name(
-            &format!("model nodeOverrides: the model has no node \"{key}\""),
+            &format!("model {what}: the model has no node \"{key}\""),
             &[("nodes", nodes.collect()), ("meshes", meshes.collect())],
             self.parts.len(),
         ))
@@ -525,6 +764,13 @@ impl AssetCamera {
         let axis = |local: Vec3| matrix.transform_vector3(local).normalize_or(local);
         Camera { position, target: position + axis(Vec3::NEG_Z), up: axis(Vec3::Y), ..self.lens }
     }
+}
+
+fn inward(placement: Mat4) -> Result<Mat4> {
+    if placement.determinant() == 0.0 {
+        return Err(Error::new("a model cannot reach or look with a scale of zero"));
+    }
+    Ok(placement.inverse())
 }
 
 fn select<'n>(
@@ -687,6 +933,7 @@ fn skin_mesh(source: &Mesh, skin: &SkinWeights, skeleton: &Skeleton, world: &[Ma
         uvs1: source.uvs1.clone(),
         colors: source.colors.clone(),
         indices: source.indices.clone(),
+        laid_on: Vec::new(),
     };
     for (vertex, (&position, &normal)) in source.positions.iter().zip(&source.normals).enumerate() {
         let matrix = skin_matrix(&joints, skin.joints[vertex], skin.weights[vertex]);
@@ -706,6 +953,7 @@ impl MorphTargets {
             uvs1: base.uvs1.clone(),
             colors: base.colors.clone(),
             indices: base.indices.clone(),
+            laid_on: Vec::new(),
         };
         for (target, &weight) in self.positions.chunks_exact(vertices).zip(weights) {
             if weight == 0.0 {
@@ -771,6 +1019,7 @@ pub(crate) fn flat_shaded(source: &Mesh) -> Mesh {
         uvs1: if source.uvs1.is_empty() { Vec::new() } else { Vec::with_capacity(count) },
         colors: if source.colors.is_empty() { Vec::new() } else { Vec::with_capacity(count) },
         indices: Vec::with_capacity(count),
+        laid_on: Vec::new(),
     };
     for tri in source.indices.as_chunks::<3>().0 {
         let corners = [tri[0] as usize, tri[1] as usize, tri[2] as usize];

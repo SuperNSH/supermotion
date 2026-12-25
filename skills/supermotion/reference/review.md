@@ -1,21 +1,22 @@
 # Review, Output Codecs, Fonts, Studio & Templates
 
-Headless verification (`check`, `still`, `strip`, `timeline`, `inspect`, `diff`, `bench`), the 7-question director audit, GPU rendering & output codecs, bundled OFL fonts & remote media cache, the native studio, and the 20 starter templates.
+Headless verification (`check`, `still`, `strip`, `timeline`, `inspect`, `diff`, `bench`), the 7-question director audit, GPU rendering & output codecs, bundled OFL fonts & remote media cache, the native studio, and the 23 starter templates.
 
 ## 1. Review Commands & Unified Time Grammar
 
 | Command | Output / Purpose | Exit |
 |---|---|---|
-| `supermotion check ENTRY [--json] [--scale 0.25] [--frames RANGE] [--every DUR\|N] [--fail-on error\|warning] [--safe-area] [--caption-zone [PCT]] [--snapshots DIR]` | Layout, contrast, pop/glitch, clipping, font, and audio audit. `--snapshots DIR` writes full-res `finding-NN-CODE.png` crops. | 1 on error (or any warning with `--fail-on warning`) |
-| `supermotion still ENTRY -o out.png --frame TIMES [--crop x,y,w,h] [--ids] [--renderer gpu]` | Single PNG/JPEG/WebP still(s). `--ids` overlays numbered bounding boxes on every visible text/image and prints the list. | 0 / 1 |
+| `supermotion check ENTRY [--json] [--scale 0.25] [--frames RANGE] [--every DUR\|N] [--fail-on error\|warning] [--safe-area] [--caption-zone [PCT]] [--snapshots DIR]` | Layout, contrast, pop/glitch, clipping, font, and audio audit. `--snapshots DIR` writes full-res `finding-NN-CODE.png` crops. `--json` lists `bakes: [{name, kind, frames, tracks, events, cached, ms}]`, with `tracks` and `events` as counts. | 1 on error (or any warning with `--fail-on warning`) |
+| `supermotion still ENTRY -o out.png --frame TIMES [--crop x,y,w,h] [--ids] [--renderer gpu]` | Single PNG/JPEG/WebP still(s). `--ids` overlays numbered bounding boxes on every visible text/image and prints the list. `--scope waveform\|parade\|vectorscope\|histogram` writes a graph of the frame's brightness or colour instead (not with `--ids`); faint lines mark levels 64, 128, 192 or the vectorscope centre. | 0 / 1 |
 | `supermotion strip ENTRY -o sheet.png [--every 1s \| --count 12 \| --at TIMES] [--frames RANGE] [--crop x,y,w,h] [--cols 4] [--scale 0.25] [--onion]` | Contact sheet (`<= 50 MP`). `--onion` composites up to 3 prior sampled frames at decaying alpha to reveal motion paths. | 0 / 1 |
+| `supermotion handout ENTRY --at TIMES -o deck.pdf [--quality 90] [--scale F]` | PDF handout: one page per time, each the still at that time as JPEG. Same input, same bytes. | 0 / 1 |
 | `supermotion timeline ENTRY [--json]` | Prints size, fps, duration, every `<Sequence name>`, and every `<Audio>`/`<Video>` track. | 0 / 1 |
 | `supermotion inspect ENTRY_OR_VIDEO [--frame TIME] [--elements] [--json]` | For TSX: frame tracks, texts, display-list tree, and `--elements` bounds. For rendered media: streams, duration, fps, size, audio. | 0 / 1 |
 | `supermotion diff A B [--threshold 0.98] [-o diff.png]` | Per-frame similarity across two videos, PNG dirs (matched by trailing frame index), or PNGs; writes worst `A \| B \| diff` sheet on mismatch. | 1 below threshold |
 | `supermotion bench ENTRY [--concurrency 1,2,4,8] [--scale 1] [--renderer gpu]` | Throughput table (fps, elapsed, painted/held frames) after one warm-up run. | 0 / 1 |
 | `supermotion audio analyze\|at\|beats ...` | ITU-R BS.1770 loudness, `--waveform out.png`, clip states at times, and BPM/beats/onsets (see `reference/audio-captions.md`). | 0 / 1 |
 
-**Unified time grammar** (`still --frame`, `strip --at`, `inspect --frame`, `audio at`, `--frames` ranges):
+**Unified time grammar** (`still --frame`, `strip --at`, `handout --at`, `inspect --frame`, `audio at`, `--frames` ranges):
 - Single points: `120`, `3.2s`, `500ms`, `1:05.5`, `50%`, `start`, `end`, `Intro`, `#2`, `Intro[1]`, `Intro@1.2s`, `Intro@50%`, `Intro@end`.
 - Lists: `0s,Intro@50%,end`.
 - Inclusive ranges: `30-59`, `1s..2s`, `90..`, `..end`, `Intro`, `Intro..Outro`.
@@ -26,18 +27,19 @@ Headless verification (`check`, `still`, `strip`, `timeline`, `inspect`, `diff`,
 |---|---|---|
 | `MOTION_E001` | error | Text still clipped by a frame edge on the last frame. |
 | `MOTION_E002` | error | Audio with explicit end (`trimEnd` or `<Sequence>`) runs past video end. |
-| `MOTION_E003` | error | Two texts (`>= 50%` opacity) overlap by `>= 20%` of smaller box for `>= 0.25 s`. |
+| `MOTION_E003` | error | Two texts (`>= 50%` opacity) overlap by `>= 20%` of smaller box for `>= 0.25 s`. The parts of one animated text or listing do not count, nor do the two scenes of a `transitionSeries` cut, nor a text that an opaque box covers where they meet. |
 | `MOTION_E004` | error | Non-finite (`NaN`/`Infinity`) transform, clip, box, shadow, image, or opacity. |
 | `MOTION_E005` | error | Missing/unreadable audio file or no audio stream. |
 | `MOTION_E006` | error | Unpaintable view (`<WebView>`, `nsh` `Video`, unregistered native view, GPU view without renderer). |
 | `MOTION_E007` | error | Image not drawn, such as `<Img src="./photo.png" />`. The fix names the `import` to write. |
+| `MOTION_E008` | error | Prop a supermotion component does not have (`<LowerThird titel="..">`). Also a key of an object written directly in a typed prop (`material={{ roughnes: 0.2 }}`). Names the file, line, the nearest name and the names it takes. Spread contents, variables and your own components are not checked; `render` ignores the prop as before. When the component throws (a misspelled required prop), there is no report and these lines follow the error. |
 | `MOTION_W001` | warn | Blank/background-only frame stretch `>= 1 s`. |
 | `MOTION_W002` | warn | Frozen identical frames `>= 2 s`. |
 | `MOTION_W003` | warn | Visual pop or single-frame glitch (`8x8` grid heuristic; includes `--crop`). |
 | `MOTION_W004` | warn | Black first frame (`< 1%` lit pixels). |
 | `MOTION_W005` | warn | Text under `2%` of frame height (`< 22 pt` at 1080p, `< 38 pt` at 1920h). |
-| `MOTION_W006` | warn | Opaque text under `3:1` contrast (prints `suggestedColor`). |
-| `MOTION_W007` | warn | Missing glyph in bundled/registered fonts (lists code points). |
+| `MOTION_W006` | warn | Opaque text under `3:1` contrast (prints `suggestedColor`). Skipped while an opaque box in front covers most of the text. |
+| `MOTION_W007` | warn | Missing glyph in bundled/registered fonts (lists code points; for an emoji the fix is the command that adds an emoji font). |
 | `MOTION_W008` | warn | Audio ends before video end. |
 | `MOTION_W009` | warn | Text clipped mid-composition (entrance/slide, not last frame). |
 | `MOTION_W010` | warn | Unbounded audio extends past video end (truncated on render). |
@@ -48,6 +50,8 @@ Headless verification (`check`, `still`, `strip`, `timeline`, `inspect`, `diff`,
 | `MOTION_W015` | warn | Silent audio clip (peaks `< -80 dBFS` or `volume={0}`). |
 | `MOTION_W016` | warn | Style key NSH does not have, or a value it does not take (`colr`, `width: "40px"`). Names the file, line, value and nearest key. |
 | `MOTION_W017` | warn | Part of an SVG's animation is drawn still, such as an animation that begins on a click, or an animated SVG given to `<Svg draw>`, a `<Canvas>`, a 3D texture or a `<RuntimeShader>`. The message names the part. |
+| `MOTION_W018` | warn | More than 3 flashes in any second (brightness, or saturated red) over more than a quarter of a window one third of the frame wide and high, after WCAG 2.3.1. A red too dim to show ((R-G-B)x320 of 20 or less in linear light) is not counted. A screening aid, not a certification. Skipped, with a note, under `--every` above 1. `--renderer cpu` is the reference. |
+| `MOTION_W019` | warn | A `<Captions>` page needs more than 20 characters a second (`--max-cps N` changes it). |
 
 ## 2. Seven-Question Director Audit
 
@@ -77,6 +81,7 @@ Always pass **`--renderer gpu`** when a GPU is available (Skia Ganesh Metal/Vulk
 | `--gop` / `--max-rate` | render | Keyframe interval; VBV max bitrate (`12M`, `8000k`) |
 | `--pixel-format` | render | `yuv420p`, `yuv420p10`, `yuv422p10`, `yuv444p`. `yuv420p10` works with `h264`, `hevc`, `vp9` and `av1` and needs ffmpeg. Frames are painted in 8 bits, so a 10-bit file holds 8-bit pictures with less encoder banding; it is tagged BT.709, and there is no HDR output. A transparent VP9 render picks `yuva420p` by itself; the flag does not take it |
 | `--audio-bitrate` / `--muted` | render | Audio bitrate (`192k` for AAC/Opus/MP3); `--muted` drops audio |
+| `--subtitles LANG=FILE` | render | A switchable subtitle track from an SRT or VTT file, repeatable; see `reference/audio-captions.md` |
 | `--loop-count` | render | `0..65535` plays for GIF/WebP/APNG (`0` = infinite loop) |
 | `--segments` | render | `N` (`2..128`) or `auto` for parallel software ffmpeg segment encoding; add `--cache [DIR]` to reuse segments whose inputs have not changed |
 | `--draft` / `--size` / `--scale` | render, still, frames | `--draft` = half-size + fastest preset; `--size 720p\|1080p\|4k\|WxH` (conflicts with `--scale`) |
@@ -106,7 +111,8 @@ Five OFL families ship inside `nsh-render` and render identically offline on eve
 | `loadFontFile` | `(src: string) => () => string` | Registers a local, `asset:/`, or remote `.ttf`/`.otf` file and returns family name accessor. |
 | `FontOptions` | `{ weights?: number[], italic?: boolean }` | Defaults: `weights: [400]`, `italic: false`. |
 
-- **CLI font & cache helpers:** `supermotion fonts list [dir]`, `supermotion fonts add <family> [--weights 400,700] [--italic] [--dir fonts]`, `supermotion cache info`, `supermotion cache clear` (downloaded media and the segments of `render --cache`).
+- **Emoji:** without a font of your own, emoji are the machine's and differ between computers. Run `supermotion fonts add "Noto Color Emoji"` once (about 25 MB, one weight, SIL OFL) and add `import "./fonts/NotoColorEmoji-400.ttf";`. Do not name it in `fontFamily`: it is used for every emoji, flag, skin tone and joined emoji in `<Text>`, animated text, captions and canvas text. `❤` and `☀` alone stay plain text; write `❤️` (with U+FE0F) for the emoji. SVG text and `svgTexture` draw single emoji only. `Text3D` and `useTextOutline` refuse it. On a system that cannot draw the font, macOS 26 among them, the machine's emoji are drawn instead and a warning says so.
+- **CLI font & cache helpers:** `supermotion fonts list [dir]`, `supermotion fonts add <family> [--weights 400,700] [--italic] [--dir fonts]`, `supermotion cache info`, `supermotion cache clear` (downloaded media, the segments of `render --cache` and saved bakes).
 - **`--allow-network`:** Required for `http(s)` `<Img>`, `<Video>`, `<Audio>`, `<AnimatedImage>`, `useAudioData`, and Google Fonts. Downloads once into `.supermotion/cache/media` (`SUPERMOTION_CACHE` overrides; 512 MB cap; blocks private IPs unless `--allow-private-network`).
 
 ## 5. Native Studio & Embedded Player
@@ -175,7 +181,7 @@ The shortcut list is searchable and rebinds keys; a key that is taken says by wh
 
 ## 6. Templates (`supermotion init`)
 
-`supermotion init [dir] --template NAME --format 16:9|9:16|1:1 --style STYLE` scaffolds one of 20 responsive compositions wrapped in `<ThemeProvider theme={STYLE}>` (`supermotion init --list` prints lengths and descriptions):
+`supermotion init [dir] --template NAME --format 16:9|9:16|1:1 --style STYLE` scaffolds one of 23 responsive compositions wrapped in `<ThemeProvider theme={STYLE}>` (`supermotion init --list` prints lengths and descriptions). It also writes `tsconfig.json` and `.supermotion/types/`, so `tsc -p .` or an editor flags wrong props; `supermotion init [dir] --types` rewrites only those types, and keeps a `tsconfig.json` you already have, telling you if it does not extend `./.supermotion/tsconfig.json`:
 
 | Template | Default Style | Schema Props |
 |---|---|---|
@@ -189,13 +195,40 @@ The shortcut list is searchable and rebinds keys; a key that is taken says by wh
 | `event` | `broadside-poster` | `name`, `date`, `place`, `link` |
 | `explainer` | `atelier-bloom` | — |
 | `listicle` | `risograph-cobalt` | `title`, `items` (`1..5`) |
+| `listing` | `editorial-folio` | `status`, `title`, `address`, `price`, `beds`, `baths`, `area`, `photos` (`<= 4`), `agent`, `contact` |
 | `lyrics` | `neobrutal-zine` | `credit` |
 | `news` | `kinetic-broadcast` | `channel`, `clock` |
 | `pitch` | `swiss-precision` | `company`, `tagline`, `raise` |
 | `podcast` | `atelier-bloom` | `show`, `episode`, `host`, `src` |
 | `product` | `signal-magazine` | — |
+| `promo` | `neobrutal-zine` | `store`, `headline`, `discount`, `product`, `was`, `price`, `photo`, `until`, `link` |
 | `quiz` | `tactile-candy` | `question`, `options` (`2..4`), `answer`, `explanation` |
 | `quote` | `editorial-folio` | `quote`, `author`, `role` |
 | `showreel` | `neobrutal-zine` | `signature` |
+| `slideshow` | `atelier-bloom` | `title`, `subtitle`, `photos` (`<= 6`), `captions` (`<= 6`), `ending` |
 | `social` | `tactile-candy` | — |
 | `stats` | `signal-magazine` | `year`, `frames`, `videos`, `templates` |
+
+### Ads and photos, one video per row
+
+`promo`, `listing` and `slideshow` draw sample pictures until a row names its own photos. `slideshow` writes its sample captions only over its sample pictures.
+
+```sh
+supermotion init ads --template promo
+printf '%s\n' '{"id":"bag","headline":"Bag week","price":"$40"}' '{"id":"lamp","headline":"Lamp week","price":"$25"}' > ads/rows.jsonl
+supermotion batch ads/video.tsx --data ads/rows.jsonl --out 'out/{id}.mp4'
+```
+
+### Changelog from git tags
+
+Run in the repository whose tags are the releases. The last five tags become the five rows, newest first; the newest one gives the version and date. It needs `git` and `jq`, and at least one tag.
+
+```sh
+git for-each-ref refs/tags --sort=-creatordate --count=5 \
+  --format='%(refname:short)%09%(creatordate:short)%09%(subject)' |
+  jq -Rn '[inputs | split("\t")]
+    | {version: (.[0][0] | ltrimstr("v")), date: .[0][1], changes: map("\(.[0]): \(.[2])"[0:60])}' > props.json
+supermotion render video/video.tsx --props @props.json -o changelog.mp4
+```
+
+`video` is a project from `supermotion init video --template changelog`. A change is cut to 60 characters and a version may have at most 16. Each row is badged with its tag.

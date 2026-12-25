@@ -1,14 +1,14 @@
 use std::sync::Arc;
 
 use nsh_core::{
-    Color,
+    BlendMode, Color,
     geometry::Percentage,
     shader::{Shader, ShaderLayer, ShaderRole, UniformValue},
 };
 use nsh_render::{Gpu, Painter, RenderError};
 use nsh_scene::{
     DisplayItem, DisplayList,
-    display::{Paint, Radii, Rect, Rgba, ShaderItem, Size},
+    display::{LayerBlend, LayerFilter, Matrix, Paint, Radii, Rect, Rgba, ShaderItem, Size},
 };
 
 const RED: &str = "fn shade(uv: vec2f) -> vec4f { return vec4f(1.0, 0.0, 0.0, 1.0); }";
@@ -246,6 +246,188 @@ fn a_fill_reads_what_is_behind_its_box() {
     list.push(DisplayItem::ShaderFill { item: Box::new(fill), radii: Radii::uniform(0.0) });
     let out = paint(&mut painter, &list).expect("paints");
     assert!(near(pixel(&out, 10, 5, 5), [0, 255, 255, 255], 2), "{:?}", pixel(&out, 10, 5, 5));
+}
+
+fn on_both(gpu: &Arc<Gpu>, list: &DisplayList) -> Vec<(&'static str, Vec<u8>)> {
+    let mut painters = vec![("cpu", painter(gpu))];
+    if let Ok(mut on_gpu) = Painter::with_gpu() {
+        on_gpu.set_gpu(Arc::clone(gpu));
+        painters.push(("gpu", on_gpu));
+    }
+    painters.into_iter().map(|(name, mut painter)| (name, paint(&mut painter, list).expect("paints"))).collect()
+}
+
+const BOX: (f32, f32) = (60.0, 40.0);
+
+fn placed(scale: (f32, f32), degrees: f32, at: (f32, f32)) -> Matrix {
+    let (sin, cos) = degrees.to_radians().sin_cos();
+    let mut matrix = Matrix::IDENTITY;
+    (matrix.0[0], matrix.0[1]) = (scale.0 * cos, scale.0 * sin);
+    (matrix.0[4], matrix.0[5]) = (-scale.1 * sin, scale.1 * cos);
+    (matrix.0[12], matrix.0[13]) = at;
+    matrix
+}
+
+fn in_box(matrix: &Matrix, x: f32, y: f32) -> (f32, f32) {
+    let m = &matrix.0;
+    let (x, y) = (x - m[12], y - m[13]);
+    let area = m[0] * m[5] - m[4] * m[1];
+    ((x * m[5] - y * m[4]) / area, (y * m[0] - x * m[1]) / area)
+}
+
+#[test]
+fn a_backdrop_behind_a_scaled_or_turned_box_is_in_its_place() {
+    let Some(gpu) = gpu() else { return };
+    let (width, height) = (120, 90);
+    let tile = |x: u32, y: u32| [40 + 30 * (x / 20) as u8, 50 + 40 * (y / 18) as u8, 90, 255];
+    let behind = || {
+        let mut list = list(width, height, Rgba::BLACK);
+        for (x, y) in (0..height).step_by(18).flat_map(|y| (0..width).step_by(20).map(move |x| (x, y))) {
+            let [r, g, b, a] = tile(x, y);
+            list.push(DisplayItem::FillRect {
+                rect: Rect::new(x as f32, y as f32, 20.0, 18.0),
+                paint: Paint::solid(Rgba::new(r, g, b, a)),
+            });
+        }
+        list
+    };
+    for (what, matrix) in [
+        ("scaled down", placed((0.5, 0.5), 0.0, (31.0, 22.0))),
+        ("scaled up", placed((1.5, 1.5), 0.0, (12.0, 9.0))),
+        ("stretched", placed((1.6, 0.7), 0.0, (10.0, 30.0))),
+        ("turned", placed((0.8, 0.8), 30.0, (45.0, 12.0))),
+        ("mirrored", placed((-1.0, 1.0), 0.0, (95.0, 20.0))),
+        ("past the edge", placed((1.5, 1.5), 0.0, (-31.0, 44.0))),
+    ] {
+        let fill = item(layer(INVERT_BACKDROP, ShaderRole::Fill), BOX.0, BOX.1);
+        let mut list = behind();
+        list.push(DisplayItem::Save);
+        list.push(DisplayItem::Concat(matrix));
+        list.push(DisplayItem::ShaderBackdrop { item: Box::new(fill.clone()) });
+        list.push(DisplayItem::ShaderFill { item: Box::new(fill), radii: Radii::uniform(0.0) });
+        list.push(DisplayItem::Restore);
+        for (renderer, out) in on_both(&gpu, &list) {
+            for (x, y) in (0..height).flat_map(|y| (0..width).map(move |x| (x, y))) {
+                let (u, v) = in_box(&matrix, x as f32 + 0.5, y as f32 + 0.5);
+                let from_edge = (BOX.0 / 2.0 - (u - BOX.0 / 2.0).abs()).min(BOX.1 / 2.0 - (v - BOX.1 / 2.0).abs());
+                let seam = [x % 20, 19 - x % 20, y % 18, 17 - y % 18].into_iter().min() < Some(3);
+                if seam || from_edge.abs() < 4.0 {
+                    continue;
+                }
+                let [r, g, b, a] = tile(x, y);
+                let expected = if from_edge > 0.0 { [255 - r, 255 - g, 255 - b, a] } else { [r, g, b, a] };
+                let actual = pixel(&out, width, x, y);
+                assert!(near(actual, expected, 2), "{what}, {renderer}: ({x}, {y}) is {actual:?}, not {expected:?}");
+            }
+        }
+    }
+}
+
+const CROSS_OUTGOING: &str = "fn sm_outgoing(uv: vec2f) -> vec4f { return sample_backdrop(uv); }
+fn shade(uv: vec2f) -> vec4f { return mix(sm_outgoing(uv), sample_content(uv), 0.5); }";
+
+fn crossing(list: &mut DisplayList) {
+    let effect = item(layer(CROSS_OUTGOING, ShaderRole::Effect), 40.0, 40.0);
+    let solid = |r, g, b| DisplayItem::FillRect {
+        rect: Rect::new(0.0, 0.0, 40.0, 40.0),
+        paint: Paint::solid(Rgba::new(r, g, b, 255)),
+    };
+    list.push(solid(200, 0, 0));
+    list.push(DisplayItem::ShaderBackdrop { item: Box::new(effect.clone()) });
+    list.push(DisplayItem::SaveLayerShader { item: Box::new(effect) });
+    list.push(solid(0, 0, 200));
+    list.push(DisplayItem::RestoreLayer);
+}
+
+#[test]
+fn a_transition_inside_a_group_reads_the_scene_it_leaves_and_not_the_page() {
+    let Some(gpu) = gpu() else { return };
+    let page = Rgba::new(255, 240, 0, 255);
+    let blend = |alpha, mode| DisplayItem::SaveLayerBlend { alpha, blend: LayerBlend::Css(mode) };
+    let half = || DisplayItem::SaveLayerAlpha { alpha: 0.5 };
+    let blur = || DisplayItem::SaveLayerFilter { filters: vec![LayerFilter::Blur { sigma: 1.0 }] };
+    let small = || DisplayItem::Concat(placed((0.5, 0.5), 0.0, (10.0, 10.0)));
+    let turned = || DisplayItem::Concat(placed((1.0, 1.0), 90.0, (40.0, 0.0)));
+    for (what, groups, expected) in [
+        ("opacity", vec![half()], [178, 120, 50, 255]),
+        ("blend", vec![blend(1.0, BlendMode::Multiply)], [100, 0, 0, 255]),
+        ("faded normal blend", vec![blend(0.5, BlendMode::Normal)], [178, 120, 50, 255]),
+        ("blur", vec![blur()], [100, 0, 100, 255]),
+        ("blur in opacity", vec![half(), blur()], [178, 120, 50, 255]),
+        ("scaled opacity", vec![small(), half()], [178, 120, 50, 255]),
+        ("turned blur", vec![turned(), blur()], [100, 0, 100, 255]),
+    ] {
+        let mut list = list(40, 40, page);
+        for group in &groups {
+            list.push(group.clone());
+        }
+        crossing(&mut list);
+        for _ in groups.iter().filter(|group| !matches!(group, DisplayItem::Concat(_))) {
+            list.push(DisplayItem::Restore);
+        }
+        for (renderer, out) in on_both(&gpu, &list) {
+            let actual = pixel(&out, 40, 20, 20);
+            assert!(near(actual, expected, 2), "{what}, {renderer}: {actual:?}, not {expected:?}");
+        }
+    }
+}
+
+#[test]
+fn a_group_with_a_transition_blurs_what_lies_past_the_frame() {
+    let Some(gpu) = gpu() else { return };
+    let mut list = list(40, 40, Rgba::BLACK);
+    list.push(DisplayItem::SaveLayerFilter { filters: vec![LayerFilter::Blur { sigma: 4.0 }] });
+    list.push(DisplayItem::FillRect {
+        rect: Rect::new(-40.0, -40.0, 120.0, 120.0),
+        paint: Paint::solid(Rgba::new(0, 200, 0, 255)),
+    });
+    list.push(DisplayItem::Concat(placed((0.1, 0.1), 0.0, (30.0, 30.0))));
+    crossing(&mut list);
+    list.push(DisplayItem::Restore);
+    for (renderer, out) in on_both(&gpu, &list) {
+        assert!(near(pixel(&out, 40, 0, 0), [0, 200, 0, 255], 2), "{renderer}: {:?}", pixel(&out, 40, 0, 0));
+    }
+}
+
+#[test]
+fn a_backdrop_beside_a_transition_in_a_group_still_reads_the_page() {
+    let Some(gpu) = gpu() else { return };
+    let glass = item(layer(INVERT_BACKDROP, ShaderRole::Fill), 20.0, 40.0);
+    let mut list = list(80, 40, Rgba::new(255, 240, 0, 255));
+    list.push(DisplayItem::Translate { x: 3.0, y: 0.0 });
+    list.push(DisplayItem::SaveLayerAlpha { alpha: 0.5 });
+    crossing(&mut list);
+    list.push(DisplayItem::SaveLayerAlpha { alpha: 0.5 });
+    list.push(DisplayItem::Translate { x: 50.0, y: 0.0 });
+    list.push(DisplayItem::ShaderBackdrop { item: Box::new(glass.clone()) });
+    list.push(DisplayItem::ShaderFill { item: Box::new(glass), radii: Radii::uniform(0.0) });
+    list.push(DisplayItem::Restore);
+    list.push(DisplayItem::Restore);
+    for (renderer, out) in on_both(&gpu, &list) {
+        let actual = pixel(&out, 80, 63, 20);
+        assert!(near(actual, [191, 184, 64, 255], 2), "{renderer}: {actual:?}");
+    }
+}
+
+#[test]
+fn a_scaled_effect_that_reads_the_backdrop_has_solid_edges() {
+    let Some(gpu) = gpu() else { return };
+    let corner = "fn shade(uv: vec2f) -> vec4f { return sample_content(vec2f(1.0, 1.0)) + 0.0 * sample_backdrop(uv); }";
+    let effect = item(layer(corner, ShaderRole::Effect), BOX.0, BOX.1);
+    for matrix in [placed((0.77, 0.77), 0.0, (20.3, 11.6)), placed((1.23, 1.23), 20.0, (30.0, 10.0))] {
+        let mut list = list(120, 90, Rgba::BLACK);
+        list.push(DisplayItem::Concat(matrix));
+        list.push(DisplayItem::ShaderBackdrop { item: Box::new(effect.clone()) });
+        list.push(DisplayItem::SaveLayerShader { item: Box::new(effect.clone()) });
+        list.push(DisplayItem::FillRect {
+            rect: Rect::new(0.0, 0.0, BOX.0, BOX.1),
+            paint: Paint::solid(Rgba::new(255, 255, 255, 255)),
+        });
+        list.push(DisplayItem::RestoreLayer);
+        for (renderer, out) in on_both(&gpu, &list) {
+            assert_eq!(pixel(&out, 120, 42, 40), [255; 4], "{matrix:?}, {renderer}: the last pixel of the content");
+        }
+    }
 }
 
 #[test]

@@ -1,0 +1,183 @@
+use std::sync::OnceLock;
+
+use glam::Mat4;
+use wgpu::util::DeviceExt;
+
+use super::{RADIANCE, extent, init_buffer};
+use crate::noise::{self, TABLE_SIDE};
+use crate::volume::{Marched, Rays, VolumeKind};
+
+pub(super) const VOLUME_BYTES: usize = 224;
+
+pub(super) fn uniform(rays: &Rays, volume: &Marched) -> [u8; VOLUME_BYTES] {
+    let flag = if rays.ortho { 1.0 } else { 0.0 };
+    let kind = match volume.kind {
+        VolumeKind::Cloud => 0u32,
+        VolumeKind::Smoke => 1,
+        VolumeKind::Fire => 2,
+    };
+    let vectors = [
+        rays.eye.extend(flag),
+        rays.forward.extend(rays.near),
+        rays.right.extend(rays.far),
+        rays.up.extend(0.0),
+        volume.stretch.extend(volume.density),
+        volume.offset.extend(volume.time),
+        volume.to_light.extend(0.0),
+        volume.light.extend(0.0),
+        volume.ambient.extend(0.0),
+    ];
+    let floats = Mat4::to_cols_array(&volume.inverse).into_iter().chain(vectors.iter().flat_map(|v| v.to_array()));
+    let words = floats.map(f32::to_bits).chain([kind, volume.steps, 0, 0]);
+    let mut out = [0u8; VOLUME_BYTES];
+    for (bytes, word) in out.as_chunks_mut::<4>().0.iter_mut().zip(words) {
+        *bytes = word.to_le_bytes();
+    }
+    out
+}
+
+pub(super) struct VolumePass {
+    layout: wgpu::BindGroupLayout,
+    pipeline: wgpu::RenderPipeline,
+    noise: OnceLock<wgpu::TextureView>,
+}
+
+impl VolumePass {
+    pub(super) fn new(device: &wgpu::Device) -> Self {
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("supermotion-3d volume"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("volume.wgsl").into()),
+        });
+        let entry = |binding, ty| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty,
+            count: None,
+        };
+        let texture = |sample_type, view_dimension| wgpu::BindingType::Texture {
+            sample_type,
+            view_dimension,
+            multisampled: false,
+        };
+        let buffer = wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Uniform,
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        };
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("supermotion-3d volume"),
+            entries: &[
+                entry(0, buffer),
+                entry(1, texture(wgpu::TextureSampleType::Depth, wgpu::TextureViewDimension::D2)),
+                entry(2, texture(wgpu::TextureSampleType::Float { filterable: false }, wgpu::TextureViewDimension::D3)),
+            ],
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("supermotion-3d volume"),
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
+        });
+        let over = wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING;
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("supermotion-3d volume"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: Some("vs_main"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some("fs_volume"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: RADIANCE,
+                    blend: Some(over),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        Self { layout, pipeline, noise: OnceLock::new() }
+    }
+
+    fn noise(&self, device: &wgpu::Device, queue: &wgpu::Queue) -> &wgpu::TextureView {
+        self.noise.get_or_init(|| {
+            let side = TABLE_SIDE as u32;
+            let size = wgpu::Extent3d { depth_or_array_layers: side, ..extent(side, side) };
+            device
+                .create_texture_with_data(
+                    queue,
+                    &wgpu::TextureDescriptor {
+                        label: Some("supermotion-3d noise"),
+                        size,
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D3,
+                        format: wgpu::TextureFormat::R32Float,
+                        usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                        view_formats: &[],
+                    },
+                    wgpu::util::TextureDataOrder::LayerMajor,
+                    bytemuck::cast_slice(noise::table()),
+                )
+                .create_view(&Default::default())
+        })
+    }
+
+    pub(super) fn encode(
+        &self,
+        (device, queue): (&wgpu::Device, &wgpu::Queue),
+        encoder: &mut wgpu::CommandEncoder,
+        volumes: &[[u8; VOLUME_BYTES]],
+        depth: &wgpu::TextureView,
+        radiance: &wgpu::TextureView,
+    ) {
+        let noise = self.noise(device, queue);
+        let groups: Vec<wgpu::BindGroup> = volumes
+            .iter()
+            .map(|contents| {
+                let buffer = init_buffer(
+                    device,
+                    &wgpu::util::BufferInitDescriptor {
+                        label: Some("supermotion-3d volume"),
+                        contents,
+                        usage: wgpu::BufferUsages::UNIFORM,
+                    },
+                );
+                device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("supermotion-3d volume"),
+                    layout: &self.layout,
+                    entries: &[
+                        wgpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(depth) },
+                        wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(noise) },
+                    ],
+                })
+            })
+            .collect();
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("supermotion-3d volume"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: radiance,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(&self.pipeline);
+        for group in &groups {
+            pass.set_bind_group(0, group, &[]);
+            pass.draw(0..3, 0..1);
+        }
+    }
+}

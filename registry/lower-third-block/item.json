@@ -1,0 +1,33 @@
+{
+  "$schema": "https://ui.shadcn.com/schema/registry-item.json",
+  "name": "lower-third-block",
+  "type": "registry:component",
+  "title": "Lower third, blocks",
+  "description": "Name and role in solid colour blocks: side by side, one word per block, or under a kicker.",
+  "files": [
+    {
+      "path": "lower-third-block.tsx",
+      "type": "registry:component"
+    }
+  ],
+  "registryDependencies": [],
+  "meta": {
+    "version": "1.0.0",
+    "license": "MIT",
+    "maintainer": "supermotion",
+    "released": "2026-12-24",
+    "engine": "0.1.0",
+    "plain": [
+      "name in coloured boxes",
+      "bold name tag",
+      "news style name label",
+      "stacked name strip"
+    ],
+    "technical": [
+      "lower third",
+      "kicker",
+      "name super"
+    ],
+    "example": "<LowerThirdBlock name=\"Ada Okafor\" role=\"Product designer\" />"
+  }
+}

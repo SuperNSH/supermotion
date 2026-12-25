@@ -26,6 +26,7 @@ const DURATION = 420;
 
 const STYLE: StyleId = "tactile-candy";
 const S = stylePresets[STYLE];
+const READABLE_ACCENT = { accent: S.palette.ink };
 
 function Video() {
   const { width, height } = useVideoConfig();
@@ -36,18 +37,19 @@ function Video() {
       <SafeArea format={format}>
         <Sequence from={0} durationInFrames={90}>
           <AbsoluteFill style={{ justifyContent: "center", alignItems: "center" }}>
-            <TitleCard title="New block drop" subtitle="Lower thirds, cards and frames" eyebrow="THIS WEEK" align="center" durationInFrames={90} />
+            <TitleCard title="New block drop" subtitle="Lower thirds, cards and frames" eyebrow="THIS WEEK" align="center" theme={READABLE_ACCENT} durationInFrames={90} />
           </AbsoluteFill>
         </Sequence>
         <Sequence from={90} durationInFrames={120}>
           <AbsoluteFill style={{ justifyContent: "center", alignItems: "center", gap: 36 * unit }}>
-            <Badge label="NEW" tone="accent" durationInFrames={120} />
+            <Badge label="NEW" tone="accent" theme={READABLE_ACCENT} durationInFrames={120} />
             <SocialPost
               name="Ada Lovelace"
               handle="@ada"
               body="The block library is out: lower thirds, cards and frames, all from TSX."
               likes={1284}
               time="2h"
+              theme={READABLE_ACCENT}
               durationInFrames={120}
             />
           </AbsoluteFill>
@@ -59,14 +61,15 @@ function Video() {
                 { from: "them", text: "Can we add a lower third?" },
                 { from: "me", text: "Already in the block library." },
               ]}
+              theme={READABLE_ACCENT}
               durationInFrames={90}
             />
-            <Notification title="Render finished" body="out.mp4 is ready" app="Motion" durationInFrames={90} />
+            <Notification title="Render finished" body="out.mp4 is ready" app="Motion" theme={READABLE_ACCENT} durationInFrames={90} />
           </AbsoluteFill>
         </Sequence>
         <Sequence from={300} durationInFrames={60}>
           <AbsoluteFill style={{ justifyContent: "center", alignItems: "center", gap: 36 * unit }}>
-            <Testimonial quote="We cut our review loop in half." name="Grace Hopper" role="Head of Video" rating={5} durationInFrames={60} />
+            <Testimonial quote="We cut our review loop in half." name="Grace Hopper" role="Head of Video" rating={5} theme={READABLE_ACCENT} durationInFrames={60} />
           </AbsoluteFill>
         </Sequence>
         <Sequence from={360} durationInFrames={60}>

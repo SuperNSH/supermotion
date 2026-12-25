@@ -1,5 +1,7 @@
 use std::sync::Arc;
 
+use supermotion_3d::{ToneMapping as Operator, map_tone};
+
 pub(crate) const SDR_WHITE_NITS: f32 = 203.0;
 pub(crate) const DEFAULT_PEAK_NITS: f32 = 1000.0;
 const HLG_PEAK_NITS: f32 = 1000.0;
@@ -13,6 +15,8 @@ pub enum ToneMapping {
     #[default]
     Auto,
     None,
+    Aces,
+    Neutral,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,12 +51,18 @@ struct Curves {
     linear: Table,
     hlg_system_gain: Option<Table>,
     peak: f32,
+    operator: Option<Operator>,
     gain: Table,
     encode: Table,
 }
 
 impl ToneCurve {
-    pub(crate) fn new(transfer: Transfer, peak_nits: f32) -> Self {
+    pub(crate) fn new(transfer: Transfer, peak_nits: f32, tone: ToneMapping) -> Self {
+        let operator = match tone {
+            ToneMapping::Aces => Some(Operator::Aces),
+            ToneMapping::Neutral => Some(Operator::Neutral),
+            ToneMapping::Auto | ToneMapping::None => None,
+        };
         let white = f64::from(SDR_WHITE_NITS);
         let peak_nits = match transfer {
             Transfer::Sdr => SDR_WHITE_NITS,
@@ -76,6 +86,7 @@ impl ToneCurve {
             linear,
             hlg_system_gain,
             peak: peak_nits / SDR_WHITE_NITS,
+            operator,
             gain,
             encode: Table::new(|root| linear_to_srgb(root * root) * 255.0),
         }))
@@ -91,13 +102,17 @@ impl ToneCurve {
             light = light.map(|value| value * gain);
         }
         let light = into_gamut(bt2020_to_bt709(light));
+        let encoded = |light: [f32; 3]| light.map(|value| curves.encode.at(value.max(0.0).sqrt()));
+        if let Some(operator) = curves.operator {
+            return encoded(map_tone(operator, light));
+        }
         let brightest = light[0].max(light[1]).max(light[2]);
         let gain = if brightest >= curves.peak {
             1.0 / brightest
         } else {
             curves.gain.at((brightest / curves.peak).sqrt().sqrt())
         };
-        light.map(|value| curves.encode.at((value * gain).max(0.0).sqrt()))
+        encoded(light.map(|value| value * gain))
     }
 }
 
@@ -201,7 +216,7 @@ mod tests {
     #[test]
     fn neutral_stays_neutral_and_the_peak_is_white() {
         for (transfer, white) in [(Transfer::Pq, nits_to_pq(1000.0) as f32), (Transfer::Hlg, 1.0)] {
-            let curve = ToneCurve::new(transfer, 1000.0);
+            let curve = ToneCurve::new(transfer, 1000.0, ToneMapping::Auto);
             for value in curve.map([white; 3]) {
                 assert!((value - 255.0).abs() < 0.5, "{transfer:?} peak is {value}");
             }
@@ -213,15 +228,24 @@ mod tests {
 
     #[test]
     fn hdr_reference_white_lands_near_the_same_level_from_pq_and_hlg() {
-        let pq = ToneCurve::new(Transfer::Pq, 1000.0).map([nits_to_pq(203.0) as f32; 3])[1];
-        let hlg = ToneCurve::new(Transfer::Hlg, 1000.0).map([0.75; 3])[1];
+        let pq = ToneCurve::new(Transfer::Pq, 1000.0, ToneMapping::Auto).map([nits_to_pq(203.0) as f32; 3])[1];
+        let hlg = ToneCurve::new(Transfer::Hlg, 1000.0, ToneMapping::Auto).map([0.75; 3])[1];
         assert!((pq - hlg).abs() < 1.5, "PQ {pq}, HLG {hlg}");
         assert!((205.0..245.0).contains(&pq), "reference white is {pq} of 255");
     }
 
     #[test]
+    fn aces_and_neutral_put_reference_white_where_scene3d_puts_1() {
+        for (tone, operator) in [(ToneMapping::Aces, Operator::Aces), (ToneMapping::Neutral, Operator::Neutral)] {
+            let shown = ToneCurve::new(Transfer::Pq, 1000.0, tone).map([nits_to_pq(203.0) as f32; 3]);
+            let want = map_tone(operator, [1.0; 3]).map(|light| (linear_to_srgb(f64::from(light)) * 255.0) as f32);
+            assert!(shown.iter().zip(want).all(|(got, want)| (got - want).abs() < 0.5), "{tone:?}: {shown:?} {want:?}");
+        }
+    }
+
+    #[test]
     fn a_saturated_bt2020_green_stays_green_inside_the_smaller_gamut() {
-        let curve = ToneCurve::new(Transfer::Pq, 1000.0);
+        let curve = ToneCurve::new(Transfer::Pq, 1000.0, ToneMapping::Auto);
         let [r, g, b] = curve.map([0.0, nits_to_pq(150.0) as f32, 0.0]);
         assert!(g > 150.0 && r < 60.0 && b < 0.7 * g, "{r} {g} {b}");
     }

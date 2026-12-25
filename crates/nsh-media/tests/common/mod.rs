@@ -195,9 +195,8 @@ pub fn hevc_alpha_decode_gap() -> Option<String> {
     }
 }
 
-/// The first frame of a HEVC with alpha file as straight RGBA: the alpha layer is decoded and the colour uses
-/// BT.709, as the file is tagged.
-pub fn first_frame_rgba_hevc_alpha(path: &Path, size: FrameSize) -> Vec<u8> {
+/// The first frame as straight RGBA, read as BT.709, as the file is tagged.
+pub fn first_frame_rgba_bt709(path: &Path, size: FrameSize) -> Vec<u8> {
     let output = Command::new(nsh_media::ffmpeg_binary())
         .args(["-hide_banner", "-loglevel", "error", "-i"])
         .arg(path)

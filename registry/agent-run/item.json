@@ -1,0 +1,32 @@
+{
+  "$schema": "https://ui.shadcn.com/schema/registry-item.json",
+  "name": "agent-run",
+  "type": "registry:component",
+  "title": "Task run",
+  "description": "Steps of a task turn from waiting to running to done.",
+  "files": [
+    {
+      "path": "agent-run.tsx",
+      "type": "registry:component"
+    }
+  ],
+  "registryDependencies": [],
+  "meta": {
+    "version": "1.0.0",
+    "license": "MIT",
+    "maintainer": "supermotion",
+    "released": "2026-12-24",
+    "engine": "0.1.0",
+    "plain": [
+      "steps being ticked off",
+      "show work getting done",
+      "checklist that completes itself",
+      "progress of a job"
+    ],
+    "technical": [
+      "agent trace",
+      "task runner"
+    ],
+    "example": "<AgentRun title=\"Release\" steps={[{ label: \"Build\" }, { label: \"Test\" }, { label: \"Publish\" }]} />"
+  }
+}

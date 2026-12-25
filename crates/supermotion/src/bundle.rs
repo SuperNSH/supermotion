@@ -14,6 +14,13 @@ pub(crate) const TSX_FILES: &[(&str, &str)] = &[
     ("index.tsx", include_str!("../../../tsx/index.tsx")),
     ("captions.tsx", include_str!("../../../tsx/captions.tsx")),
     ("kit.ts", include_str!("../../../tsx/kit.ts")),
+    ("path-tools.tsx", include_str!("../../../tsx/path-tools.tsx")),
+    ("text-outline.ts", include_str!("../../../tsx/text-outline.ts")),
+    ("bake.ts", include_str!("../../../tsx/bake.ts")),
+    ("physics.ts", include_str!("../../../tsx/physics.ts")),
+    ("sim.ts", include_str!("../../../tsx/sim.ts")),
+    ("rope.ts", include_str!("../../../tsx/rope.ts")),
+    ("shatter.ts", include_str!("../../../tsx/shatter.ts")),
     ("timing.ts", include_str!("../../../tsx/timing.ts")),
     ("easing.ts", include_str!("../../../tsx/easing.ts")),
     ("color.ts", include_str!("../../../tsx/color.ts")),
@@ -21,6 +28,7 @@ pub(crate) const TSX_FILES: &[(&str, &str)] = &[
     ("style.ts", include_str!("../../../tsx/style.ts")),
     ("noise.ts", include_str!("../../../tsx/noise.ts")),
     ("keyframes.ts", include_str!("../../../tsx/keyframes.ts")),
+    ("motion.ts", include_str!("../../../tsx/motion.ts")),
     ("animate.tsx", include_str!("../../../tsx/animate.tsx")),
     ("timeline.ts", include_str!("../../../tsx/timeline.ts")),
     ("camera.tsx", include_str!("../../../tsx/camera.tsx")),
@@ -28,6 +36,7 @@ pub(crate) const TSX_FILES: &[(&str, &str)] = &[
     ("graphemes.ts", include_str!("../../../tsx/graphemes.ts")),
     ("text-layout.ts", include_str!("../../../tsx/text-layout.ts")),
     ("text.tsx", include_str!("../../../tsx/text.tsx")),
+    ("text-animator.tsx", include_str!("../../../tsx/text-animator.tsx")),
     ("text-motion.ts", include_str!("../../../tsx/text-motion.ts")),
     ("motion-text.tsx", include_str!("../../../tsx/motion-text.tsx")),
     ("path.ts", include_str!("../../../tsx/path.ts")),
@@ -35,20 +44,32 @@ pub(crate) const TSX_FILES: &[(&str, &str)] = &[
     ("affine.ts", include_str!("../../../tsx/affine.ts")),
     ("svg-paint.ts", include_str!("../../../tsx/svg-paint.ts")),
     ("svg.ts", include_str!("../../../tsx/svg.ts")),
+    ("svg-vertices.ts", include_str!("../../../tsx/svg-vertices.ts")),
     ("svg-css.ts", include_str!("../../../tsx/svg-css.ts")),
     ("svg-xml.ts", include_str!("../../../tsx/svg-xml.ts")),
+    ("hatch.ts", include_str!("../../../tsx/hatch.ts")),
+    ("stroke.ts", include_str!("../../../tsx/stroke.ts")),
     ("shapes.tsx", include_str!("../../../tsx/shapes.tsx")),
+    ("beam.tsx", include_str!("../../../tsx/beam.tsx")),
+    ("rig.tsx", include_str!("../../../tsx/rig.tsx")),
     ("audio-data.tsx", include_str!("../../../tsx/audio-data.tsx")),
     ("audio-mix.ts", include_str!("../../../tsx/audio-mix.ts")),
+    ("sfx.ts", include_str!("../../../tsx/sfx.ts")),
+    ("lipsync.ts", include_str!("../../../tsx/lipsync.ts")),
     ("layer.tsx", include_str!("../../../tsx/layer.tsx")),
     ("effects.tsx", include_str!("../../../tsx/effects.tsx")),
     ("charts.tsx", include_str!("../../../tsx/charts.tsx")),
     ("code.tsx", include_str!("../../../tsx/code.tsx")),
     ("blocks.tsx", include_str!("../../../tsx/blocks.tsx")),
+    ("icons.ts", include_str!("../../../tsx/icons.ts")),
     ("schema.ts", include_str!("../../../tsx/schema.ts")),
     ("host.ts", include_str!("../../../tsx/host.ts")),
     ("math.ts", include_str!("../../../tsx/math.ts")),
+    ("wgsl.ts", include_str!("../../../tsx/wgsl.ts")),
+    ("stack.tsx", include_str!("../../../tsx/stack.tsx")),
     ("transitions.tsx", include_str!("../../../tsx/transitions.tsx")),
+    ("gl-transition.ts", include_str!("../../../tsx/gl-transition.ts")),
+    ("gl-transitions.ts", include_str!("../../../tsx/gl-transitions.ts")),
     ("video.tsx", include_str!("../../../tsx/video.tsx")),
     ("gain.ts", include_str!("../../../tsx/gain.ts")),
     ("lottie.tsx", include_str!("../../../tsx/lottie.tsx")),
@@ -242,6 +263,7 @@ fn link(root: PathBuf, scratch: tempfile::TempDir, entry: PathBuf, options: &Com
     })
     .map_err(|e| {
         let message = tsx_scan::locate_missing_exports(&e.to_string(), &app, |name| lexical_join(&scratch_dir, name));
+        let message = tsx_scan::explain_type_named_like_a_tag(message, &app);
         Error::bundle(&entry, with_url_import_hint(message))
     })?;
     let user_files = user_files(&bundled.watch_files, &scratch_dir);
@@ -358,9 +380,14 @@ fn checked_fps(fps: f64) -> Result<f64, Error> {
 
 pub(crate) fn resolve_entry(entry: &Path) -> Result<PathBuf, Error> {
     let entry = if entry.is_dir() {
-        nsh_bundler::app_dir::config_entry(entry)
-            .map_err(|e| Error::bundle(entry, e))?
-            .unwrap_or_else(|| entry.join(nsh_bundler::app_dir::ENTRY))
+        let named = nsh_bundler::app_dir::config_entry(entry).map_err(|e| Error::bundle(entry, e))?;
+        let default = entry.join(nsh_bundler::app_dir::ENTRY);
+        named.or_else(|| default.is_file().then_some(default)).ok_or_else(|| {
+            Error::invalid(format!(
+                r#"{} does not say which file to render: pass the .tsx file, or add "entry": "video.tsx" to its nsh.json"#,
+                entry.display()
+            ))
+        })?
     } else {
         entry.to_path_buf()
     };
@@ -432,6 +459,12 @@ type Modules = &'static [(&'static str, &'static str)];
 
 const MODULE_DIRS: [(&str, &[Modules]); 2] =
     [("supermotion", &[TSX_FILES, PLAYER_FILES, WEBGPU_SHIM, PACKAGE_META]), ("nsh-webgpu", &[WEBGPU_TSX])];
+
+pub(crate) fn module_sources() -> impl Iterator<Item = (String, &'static str)> {
+    MODULE_DIRS.into_iter().flat_map(|(dir, groups)| {
+        groups.iter().copied().flatten().map(move |(name, source)| (format!("{dir}/{name}"), *source))
+    })
+}
 
 pub(crate) fn is_internal_module_path(region: &str) -> bool {
     let norm = region.replace('\\', "/");
@@ -1344,6 +1377,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_type_named_like_a_component_is_named_as_the_cause() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("nsh.json"), "{}").unwrap();
+        let entry = dir.path().join("main.tsx");
+        let code = r##"import { mount } from "nsh";
+import { AbsoluteFill, Composition } from "supermotion";
+
+type Look = { color: string };
+
+function Scene() {
+  return <Look color="#ff5b3a" />;
+}
+
+export function Look(props: Look) {
+  return <AbsoluteFill style={{ backgroundColor: props.color }} />;
+}
+
+mount(() => <Composition id="main" width={32} height={18} fps={30} durationInFrames={1} component={Scene} />);
+"##;
+        std::fs::write(&entry, code).unwrap();
+        let refused = |entry: &Path| {
+            let Err(error) = compile(entry) else { panic!("the composition bundled") };
+            error.to_string()
+        };
+        let error = refused(&entry);
+        assert!(
+            error.contains("<Look>: NSH's JSX compiler cannot use a name that is both a type and a value"),
+            "{error}"
+        );
+        assert!(error.contains("for example to LookProps"), "{error}");
+        std::fs::write(&entry, code.replace("function Look(", "function Other(")).unwrap();
+        let error = refused(&entry);
+        assert!(error.contains("<Look> names nothing in scope"), "{error}");
+    }
+
+    #[test]
     fn relative_paths_walk_up_to_a_common_ancestor() {
         let root = std::env::temp_dir().join(format!("supermotion-relative-{}", std::process::id()));
         let base = root.join("a/b");
@@ -1471,6 +1540,16 @@ mount(() => <Composition id="c" width={320} height={180} fps={30} durationInFram
         assert!(!slim.contains("./geo"), "unused geo module is omitted");
         assert!(!slim.contains("./charts"), "unused charts module is omitted");
         assert!(!slim.contains("./three"), "unused three module is omitted");
+        assert!(!slim.contains("/gl-transition"), "the shader table is loaded only when a video asks for it");
+
+        let shader = dir.path().join("shader.tsx");
+        std::fs::write(
+            &shader,
+            r#"import { glTransition } from "supermotion"; export default glTransition("Shatter");"#,
+        )
+        .unwrap();
+        let slim_shader = super::tailored_index(&shader).expect("a shader entry gets a tailored index");
+        assert!(slim_shader.contains("../../supermotion/gl-transition"), "the used shader module is kept");
 
         let three = dir.path().join("three.tsx");
         std::fs::write(

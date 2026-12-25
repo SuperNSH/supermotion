@@ -1,0 +1,33 @@
+{
+  "$schema": "https://ui.shadcn.com/schema/registry-item.json",
+  "name": "callout-circle",
+  "type": "registry:component",
+  "title": "Callout circle",
+  "description": "A hand-drawn ring, box, underline or arrow that marks a spot, with an optional label.",
+  "files": [
+    {
+      "path": "callout-circle.tsx",
+      "type": "registry:component"
+    }
+  ],
+  "registryDependencies": [],
+  "meta": {
+    "version": "1.0.0",
+    "license": "MIT",
+    "maintainer": "supermotion",
+    "released": "2026-12-24",
+    "engine": "0.1.0",
+    "plain": [
+      "circle this",
+      "point at the button",
+      "draw an arrow to it",
+      "underline something on screen"
+    ],
+    "technical": [
+      "annotation",
+      "hand-drawn highlight",
+      "leader line"
+    ],
+    "example": "<CalloutCircle target={{ x: 0.35, y: 0.4, width: 0.3, height: 0.2 }} label=\"Look here\" />"
+  }
+}

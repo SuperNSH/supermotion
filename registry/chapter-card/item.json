@@ -1,0 +1,32 @@
+{
+  "$schema": "https://ui.shadcn.com/schema/registry-item.json",
+  "name": "chapter-card",
+  "type": "registry:component",
+  "title": "Chapter card",
+  "description": "A section number and title between the parts of a video.",
+  "files": [
+    {
+      "path": "chapter-card.tsx",
+      "type": "registry:component"
+    }
+  ],
+  "registryDependencies": [],
+  "meta": {
+    "version": "1.0.0",
+    "license": "MIT",
+    "maintainer": "supermotion",
+    "released": "2026-12-24",
+    "engine": "0.1.0",
+    "plain": [
+      "title between sections",
+      "part two screen",
+      "chapter heading with a number",
+      "section break card"
+    ],
+    "technical": [
+      "chapter card",
+      "section divider slate"
+    ],
+    "example": "<ChapterCard number={2} title=\"Setting up the project\" />"
+  }
+}

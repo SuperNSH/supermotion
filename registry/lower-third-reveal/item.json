@@ -1,0 +1,32 @@
+{
+  "$schema": "https://ui.shadcn.com/schema/registry-item.json",
+  "name": "lower-third-reveal",
+  "type": "registry:component",
+  "title": "Lower third, reveal",
+  "description": "Name and role wiped out from behind a mask beside an accent line.",
+  "files": [
+    {
+      "path": "lower-third-reveal.tsx",
+      "type": "registry:component"
+    }
+  ],
+  "registryDependencies": [],
+  "meta": {
+    "version": "1.0.0",
+    "license": "MIT",
+    "maintainer": "supermotion",
+    "released": "2026-12-24",
+    "engine": "0.1.0",
+    "plain": [
+      "name slides out from a line",
+      "clean name reveal",
+      "name appears from nowhere",
+      "minimal name title"
+    ],
+    "technical": [
+      "mask reveal",
+      "lower third"
+    ],
+    "example": "<LowerThirdReveal name=\"Ada Okafor\" role=\"Product designer\" />"
+  }
+}

@@ -1,5 +1,6 @@
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
+    path::PathBuf,
     sync::{
         Arc, Mutex, MutexGuard,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -11,13 +12,27 @@ use nsh_core::{
     Color, Edges, EventKind, EventPayload, JsonValue, MountBatch, MountItem, Point, Points, Size, TextEngine,
     animation::{Animator, Finished},
     platform::{ColorScheme, Locale, TimeZone},
+    shader::{Shader, ShaderLayer, UniformValue},
     time::Clock,
 };
 use nsh_engine::{EngineConfig, EngineControl, EnvironmentPins, HostChannel, LocalEngine, MountSink};
-use nsh_media::{Duck, LoopCurve, MAX_PLAYBACK_RATE, MIN_PLAYBACK_RATE};
+use nsh_media::{
+    Compress, Duck, Effects, EqBand, EqKind, LoopCurve, MAX_PLAYBACK_RATE, MIN_PLAYBACK_RATE, Reverb, USER_LOG_TARGET,
+};
 use serde_json::{Value, json};
 
-use crate::{assets::AssetResolver, bundle::Bundle, error::Error, kit::Kit};
+use crate::{
+    assets::AssetResolver,
+    batch,
+    bundle::Bundle,
+    error::Error,
+    kit::Kit,
+    reading_speed::{CaptionPage, parse_pages},
+    suggest,
+};
+
+// why: nsh stops an embedded app's call after 2 s of wall time, which valid work passes on a slow computer.
+const SCRIPT_CALL_LIMIT: Duration = Duration::from_secs(20);
 
 pub const FRAME_EVENT: &str = "supermotion:frame";
 pub const SELECT_EVENT: &str = "supermotion:select";
@@ -25,9 +40,12 @@ pub const PROPS_EVENT: &str = "supermotion:props";
 pub const RESOLVE_EVENT: &str = "supermotion:resolve";
 pub const AUDIO_PASS_EVENT: &str = "supermotion:audio-pass";
 pub const AUDIO_SWEEP_EVENT: &str = "supermotion:audio-sweep";
+const BAKE_SPEC: &str = "supermotion:bake-spec";
+const BAKES_EVENT: &str = "supermotion:bakes";
 pub const COMPOSITION_POST: &str = "supermotion:composition";
 pub const AUDIO_POST: &str = "supermotion:audio";
 pub(crate) const ANIMATED_SVG_POST: &str = "supermotion:animated-svg";
+const CAPTIONS_POST: &str = "supermotion:captions";
 pub const DELAY_POST: &str = "supermotion:delay-render";
 pub const CONTINUE_POST: &str = "supermotion:continue-render";
 pub const CANCEL_POST: &str = "supermotion:cancel-render";
@@ -36,6 +54,7 @@ pub const THREE_SCENE_POST: &str = "supermotion:three-scene";
 pub const THREE_SCENE_DROP: &str = "supermotion:three-scene-drop";
 pub const RUNTIME_SHADER_POST: &str = "supermotion:runtime-shader";
 pub const RUNTIME_SHADER_DROP: &str = "supermotion:runtime-shader-drop";
+const WGSL_CHECK_POST: &str = "supermotion:wgsl-check";
 pub const LOTTIE_POST: &str = "supermotion:lottie";
 pub const LOTTIE_DROP: &str = "supermotion:lottie-drop";
 
@@ -101,6 +120,7 @@ pub struct AudioClip {
     pub pitch_semitones: f64,
     pub lowpass_hz: Option<f64>,
     pub highpass_hz: Option<f64>,
+    pub effects: Option<Effects>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -168,6 +188,9 @@ struct Shared {
     metadata_failure: Option<String>,
     studio: StudioInfo,
     animated_inline_svg: bool,
+    captions: Vec<CaptionPage>,
+    declares_bakes: BTreeSet<String>,
+    bake_reply: Option<Value>,
 }
 
 enum Entry {
@@ -230,6 +253,45 @@ fn register(shared: &mut Shared, entry: Entry) {
     }
 }
 
+fn wgsl_problem(data: &Value) -> Option<String> {
+    let text = |key| data.get(key).and_then(Value::as_str).unwrap_or_default();
+    let who = text("who");
+    match Shader::compile(text("source")) {
+        Err(error) => Some(format!("{who}: the shader does not compile: {error}")),
+        Ok(shader) if shader.animated() => {
+            Some(format!("{who}: nsh.time counts from when the frame was first drawn; pass the time through uniforms"))
+        }
+        Ok(shader) => {
+            let problem = uniform_problem(shader, data.get("values")?.as_object()?)?;
+            Some(format!("{who}: {problem}"))
+        }
+    }
+}
+
+fn uniform_problem(shader: Shader, values: &serde_json::Map<String, Value>) -> Option<String> {
+    let mut packed = Vec::with_capacity(values.len());
+    for (name, value) in values {
+        let Some(value) = uniform_value(value) else {
+            return Some(format!("uniform `{name}` has a value no shader can take"));
+        };
+        packed.push((Arc::from(name.as_str()), value));
+    }
+    let mut warnings = Vec::new();
+    ShaderLayer::new(shader.clone(), &packed, &mut warnings);
+    let missing = shader.uniforms().iter().find(|field| !values.contains_key(&*field.name));
+    warnings.into_iter().next().or_else(|| missing.map(|field| format!("uniform `{}` has no value", field.name)))
+}
+
+fn uniform_value(value: &Value) -> Option<UniformValue> {
+    match value {
+        Value::Number(number) => number.as_f64().map(|number| UniformValue::Number(number as f32)),
+        Value::String(text) => Color::parse(text).map(UniformValue::Color),
+        Value::Array(items) => items.iter().map(uniform_value).collect::<Option<Vec<_>>>().map(UniformValue::List),
+        Value::Object(_) => Some(UniformValue::Animated(0)),
+        Value::Null | Value::Bool(_) => None,
+    }
+}
+
 #[derive(Clone, Default)]
 struct Sink {
     batches: Arc<Mutex<Vec<MountBatch>>>,
@@ -288,12 +350,15 @@ pub struct Driver<M: TextEngine + 'static> {
     epoch: Instant,
     host: HostChannel,
     kit: Arc<Kit>,
+    bake_cache: PathBuf,
+    bake_reports: Vec<crate::review::BakeReport>,
     sink: Sink,
     shared: Arc<Mutex<Shared>>,
     animator: Animator,
     pending: Vec<MountBatch>,
     options: DriverOptions,
     ready_hook: Option<Box<dyn Fn() -> bool + Send + 'static>>,
+    given_props: BTreeSet<String>,
     cancelled: Option<Box<dyn Fn() -> bool + Send + 'static>>,
     viewport: Size<Points>,
     selected: Option<CompositionMeta>,
@@ -370,7 +435,7 @@ impl<M: TextEngine + 'static> Driver<M> {
                     };
                     scenes.push(scene);
                 }
-                if let Err(error) = three.store_slot_scenes(id, &scenes) {
+                if let Err(error) = three.store_blurred_slot(id, &scenes) {
                     lock(&three_state).errors.push(error.to_string());
                 }
                 return;
@@ -415,6 +480,16 @@ impl<M: TextEngine + 'static> Driver<M> {
                 sksl_drop.drop_slot(id);
             }
         });
+        let wgsl_kit = kit.clone();
+        let wgsl_state = shared.clone();
+        host.handle(WGSL_CHECK_POST, move |call| {
+            if wgsl_kit.is_audio_pass() {
+                return;
+            }
+            if let Some(problem) = wgsl_problem(call.data()) {
+                lock(&wgsl_state).errors.push(problem);
+            }
+        });
         let lottie = kit.lottie.clone();
         let lottie_kit = kit.clone();
         let lottie_state = shared.clone();
@@ -439,6 +514,8 @@ impl<M: TextEngine + 'static> Driver<M> {
         config.host = host.clone();
         config.assets = Some(assets);
         config.content_culling = false;
+        config.limits.call_budget = SCRIPT_CALL_LIMIT;
+        config.limits.load_budget = SCRIPT_CALL_LIMIT;
         config.ui_sets = bundle.extensions.ui_sets().to_vec();
         config.environment.window = viewport;
         config.environment.pixel_ratio = pixel_ratio;
@@ -463,12 +540,15 @@ impl<M: TextEngine + 'static> Driver<M> {
             epoch,
             host,
             kit,
+            bake_cache: crate::remote::current().cache().to_path_buf(),
+            bake_reports: Vec::new(),
             sink,
             shared,
             animator: Animator::default(),
             pending: Vec::new(),
             options,
             ready_hook: None,
+            given_props: BTreeSet::new(),
             cancelled: None,
             viewport,
             selected: None,
@@ -512,6 +592,10 @@ impl<M: TextEngine + 'static> Driver<M> {
         lock(&self.shared).audio.clone()
     }
 
+    pub(crate) fn bake_reports(&self) -> &[crate::review::BakeReport] {
+        &self.bake_reports
+    }
+
     pub fn studio(&self) -> StudioInfo {
         lock(&self.shared).studio.clone()
     }
@@ -530,6 +614,11 @@ impl<M: TextEngine + 'static> Driver<M> {
 
     pub fn set_ready_hook(&mut self, hook: impl Fn() -> bool + Send + 'static) {
         self.ready_hook = Some(Box::new(hook));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_bake_cache(&mut self, cache: &std::path::Path) {
+        self.bake_cache = cache.to_path_buf();
     }
 
     pub(crate) fn share_kit_answers(&self, answers: crate::kit::KitAnswers) {
@@ -554,6 +643,10 @@ impl<M: TextEngine + 'static> Driver<M> {
 
     pub(crate) fn drew_animated_inline_svg(&self) -> bool {
         lock(&self.shared).animated_inline_svg
+    }
+
+    pub(crate) fn caption_pages(&self) -> Vec<CaptionPage> {
+        lock(&self.shared).captions.clone()
     }
 
     pub(crate) fn set_fonts(&self, fonts: Arc<nsh_render::FontRegistry>) {
@@ -581,6 +674,7 @@ impl<M: TextEngine + 'static> Driver<M> {
         if self.selected.is_some() {
             return Err(Error::composition("props must be set before the composition is selected"));
         }
+        self.given_props = props.as_object().into_iter().flat_map(|props| props.keys().cloned()).collect();
         self.host.send(PROPS_EVENT, props).map_err(Error::engine)?;
         self.settle()?;
         Ok(())
@@ -659,9 +753,13 @@ impl<M: TextEngine + 'static> Driver<M> {
 
     pub fn select(&mut self, id: Option<&str>) -> Result<CompositionMeta, Error> {
         let meta = self.peek_meta(id)?;
+        self.warn_of_misspelled_props(&meta);
         if meta.size() != self.viewport {
             self.control.resize(meta.size());
             self.viewport = meta.size();
+        }
+        if lock(&self.shared).declares_bakes.contains(&meta.id) {
+            self.bake(&meta)?;
         }
         self.host.send(SELECT_EVENT, Value::String(meta.id.clone())).map_err(Error::engine)?;
         self.selected = Some(meta.clone());
@@ -671,6 +769,47 @@ impl<M: TextEngine + 'static> Driver<M> {
         self.settle_ready()?;
         self.tick(0.0)?;
         Ok(meta)
+    }
+
+    fn warn_of_misspelled_props(&self, meta: &CompositionMeta) {
+        let Some(fields) = meta.schema.as_ref().and_then(|schema| schema["fields"].as_object()) else { return };
+        let shared = lock(&self.shared);
+        let defaults = shared.studio.defaults.get(&meta.id);
+        let is_known =
+            |name: &str| fields.contains_key(name) || defaults.is_some_and(|props| props.get(name).is_some());
+        for name in self.given_props.iter().filter(|name| *name != batch::ID_COLUMN && !is_known(name)) {
+            let not_given = fields.keys().filter(|field| !self.given_props.contains(*field));
+            if let Some(near) = suggest::nearest(name, not_given.map(String::as_str)) {
+                log::warn!(
+                    target: USER_LOG_TARGET,
+                    "the prop `{name}` is not in the schema of `{}`; nearest: {near}",
+                    meta.id
+                );
+            }
+        }
+    }
+
+    fn bake(&mut self, meta: &CompositionMeta) -> Result<(), Error> {
+        self.host.send(BAKE_SPEC, Value::String(meta.id.clone())).map_err(Error::engine)?;
+        self.settle()?;
+        self.drain()?;
+        let reply = lock(&self.shared).bake_reply.take();
+        let reply = reply.ok_or_else(|| Error::composition(format!("`{}` did not declare its bakes", meta.id)))?;
+        if let Some(error) = reply.get("error").and_then(Value::as_str) {
+            return Err(Error::invalid(error.to_owned()));
+        }
+        let cancelled = || self.cancelled.as_ref().is_some_and(|cancelled| cancelled());
+        let request =
+            crate::bake::Composition { specs: &reply["specs"], fps: meta.fps, frames: meta.duration_in_frames };
+        let (baked, reports) = crate::bake::declared(&request, &self.kit.assets, &self.bake_cache, &cancelled)?;
+        self.bake_reports = reports;
+        self.host.send(BAKES_EVENT, baked).map_err(Error::engine)?;
+        self.settle()?;
+        Ok(())
+    }
+
+    pub(crate) fn between_frames(&self) -> bool {
+        self.frame_now.fract() != 0.0
     }
 
     pub(crate) fn seek_to(&mut self, frame: u32) {
@@ -974,11 +1113,18 @@ fn register_handlers(host: &HostChannel, shared: &Arc<Mutex<Shared>>) {
     let state = shared.clone();
     host.handle(COMPOSITION_POST, move |call| {
         let mut shared = lock(&state);
+        if call.data().get("bakes").and_then(Value::as_bool) == Some(true)
+            && let Some(id) = call.data().get("id").and_then(Value::as_str)
+        {
+            shared.declares_bakes.insert(id.to_owned());
+        }
         match parse_post(call.data()) {
             Ok(post) => apply_post(&mut shared, post),
             Err(message) => shared.errors.push(message),
         }
     });
+    let state = shared.clone();
+    host.handle(BAKE_SPEC, move |call| lock(&state).bake_reply = Some(call.data().clone()));
     let state = shared.clone();
     host.handle(AUDIO_POST, move |call| {
         match parse_audio(call.data())
@@ -1009,6 +1155,15 @@ fn register_handlers(host: &HostChannel, shared: &Arc<Mutex<Shared>>) {
     });
     let state = shared.clone();
     host.handle(ANIMATED_SVG_POST, move |_| lock(&state).animated_inline_svg = true);
+    let state = shared.clone();
+    host.handle(CAPTIONS_POST, move |call| {
+        let mut state = lock(&state);
+        for page in parse_pages(call.data()) {
+            if !state.captions.contains(&page) {
+                state.captions.push(page);
+            }
+        }
+    });
     let state = shared.clone();
     host.handle(DELAY_POST, move |call| {
         let data = call.data();
@@ -1173,6 +1328,7 @@ fn parse_audio(data: &Value) -> Result<(AudioClip, String), String> {
         pitch_semitones: number("pitch").unwrap_or(0.0),
         lowpass_hz: number("lowpass"),
         highpass_hz: number("highpass"),
+        effects: parse_effects(data.get("effects"))?,
     };
     if !clip.start_s.is_finite() || clip.start_s < 0.0 {
         return Err(format!("an <Audio> starts at {} s: the start must be finite and not negative", clip.start_s));
@@ -1322,7 +1478,7 @@ fn parse_envelope(value: Option<&Value>) -> Result<Vec<(f64, f64)>, String> {
 
 fn audio_key(clip: &AudioClip) -> String {
     format!(
-        "{}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{}|{}|{:?}|{:?}|{:?}|{:?}|{:?}",
+        "{}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{}|{}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}",
         clip.src,
         clip.start_s,
         clip.end_s,
@@ -1336,8 +1492,62 @@ fn audio_key(clip: &AudioClip) -> String {
         clip.playback_rate,
         clip.pitch_semitones,
         clip.lowpass_hz,
-        clip.highpass_hz
+        clip.highpass_hz,
+        clip.effects
     )
+}
+
+const MAX_EQ_BANDS: usize = 8;
+
+fn parse_effects(value: Option<&Value>) -> Result<Option<Effects>, String> {
+    let Some(data) = value.filter(|value| !value.is_null()) else { return Ok(None) };
+    let number = |fields: &Value, name: &str, key: &str, from: f64, to: f64| {
+        fields
+            .get(key)
+            .and_then(Value::as_f64)
+            .filter(|number| (from..=to).contains(number))
+            .ok_or_else(|| format!("an <Audio> {name}.{key} must be from {from} to {to}"))
+    };
+    let section = |key: &str| data.get(key).filter(|value| !value.is_null());
+    let bands = data.get("eq").and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
+    if bands.len() > MAX_EQ_BANDS {
+        return Err(format!("an <Audio> eq has {} bands: at most {MAX_EQ_BANDS} are allowed", bands.len()));
+    }
+    let eq = bands.iter().map(|band| {
+        let kind = match band.get("type").and_then(Value::as_str) {
+            Some("bell") => EqKind::Bell,
+            Some("lowShelf") => EqKind::LowShelf,
+            Some("highShelf") => EqKind::HighShelf,
+            _ => return Err("an <Audio> eq type must be bell, lowShelf or highShelf".to_owned()),
+        };
+        Ok(EqBand {
+            kind,
+            hz: number(band, "eq", "hz", 20.0, 20_000.0)?,
+            gain_db: number(band, "eq", "gainDb", -24.0, 24.0)?,
+            q: number(band, "eq", "q", 0.1, 10.0)?,
+        })
+    });
+    let compress = section("compress").map(|fields| {
+        Ok::<_, String>(Compress {
+            threshold_db: number(fields, "compress", "thresholdDb", -60.0, 0.0)?,
+            ratio: number(fields, "compress", "ratio", 1.0, 20.0)?,
+            attack_ms: number(fields, "compress", "attackMs", 0.0, 1000.0)?,
+            release_ms: number(fields, "compress", "releaseMs", 1.0, 5000.0)?,
+            makeup_db: number(fields, "compress", "makeupDb", 0.0, 24.0)?,
+        })
+    });
+    let reverb = section("reverb").map(|fields| {
+        Ok::<_, String>(Reverb {
+            room: number(fields, "reverb", "room", 0.0, 1.0)?,
+            damp: number(fields, "reverb", "damp", 0.0, 1.0)?,
+            mix: number(fields, "reverb", "mix", 0.0, 1.0)?,
+        })
+    });
+    Ok(Some(Effects {
+        eq: eq.collect::<Result<_, _>>()?,
+        compress: compress.transpose()?,
+        reverb: reverb.transpose()?,
+    }))
 }
 
 const MAX_ENVELOPE_POINTS: usize = 64;

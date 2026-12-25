@@ -1,0 +1,19 @@
+{
+  "$schema": "https://ui.shadcn.com/schema/registry-item.json",
+  "name": "divider",
+  "type": "registry:component",
+  "title": "Divider",
+  "description": "A rounded line that draws itself from the middle.",
+  "files": [{ "path": "divider.tsx", "type": "registry:component" }],
+  "registryDependencies": [],
+  "meta": {
+    "version": "1.0.0",
+    "license": "MIT",
+    "maintainer": "supermotion",
+    "released": "2026-12-24",
+    "engine": "0.1.0",
+    "plain": ["line between two things", "separator line", "animated underline", "line that draws itself"],
+    "technical": ["divider", "horizontal rule"],
+    "example": "<Divider width={640} color=\"#38bdf8\" />"
+  }
+}

@@ -3,7 +3,8 @@
 import { AudioPlayer, cleanup, createAnimatedValue, effect, keymap, signal, Text, token, untracked, View, type JSX, type Signal, type ViewStyle } from "nsh";
 import { Button, Slider } from "nsh/base";
 
-import { absoluteFrame, type CompositionEntry, ConfigContext, enableLive, FrameContext, type FrameInfo } from "./host";
+import { checkedBakes, LiveBakeContext, liveBaker } from "./bake";
+import { absoluteFrame, type CompositionEntry, ConfigContext, enableLive, FrameContext, type FrameInfo, type BakedData, type VideoConfig } from "./host";
 import { clampFrame, clampMarks, fitStage, PLAYBACK_RATES, playbackFrame, playheadLabel, playRange } from "./playback";
 
 enableLive();
@@ -518,6 +519,38 @@ function checkedProps(entry: CompositionEntry): { props: Record<string, unknown>
   }
 }
 
+function LiveBaked(props: { entry: CompositionEntry; values: Record<string, unknown>; config: VideoConfig }) {
+  const { entry, values, config } = props;
+  const answer = signal<{ bakes: Record<string, BakedData> | null; error?: string }>({ bakes: null });
+  const declared = checkedBakes(entry.id, () => entry.bakes!(values, config))!;
+  if ("error" in declared) {
+    answer.set({ bakes: null, error: declared.error });
+  } else {
+    cleanup(
+      liveBaker()!(
+        { specs: JSON.stringify(declared.specs), fps: config.fps, frames: config.durationInFrames },
+        (bakes) => answer.set({ bakes }),
+        (error) => answer.set({ bakes: null, error }),
+      ),
+    );
+  }
+  const names = "specs" in declared ? Object.keys(declared.specs) : [];
+  const Component = entry.component;
+  return (
+    <>
+      {() => {
+        const { bakes, error } = answer();
+        if (error !== undefined) return <Text style={{ color: token("foreground"), fontSize: 14 }}>{error}</Text>;
+        return (
+          <LiveBakeContext.Provider value={{ names, bakes }}>
+            <Component {...values} />
+          </LiveBakeContext.Provider>
+        );
+      }}
+    </>
+  );
+}
+
 /** A composition rendered at `frame`: its clock follows the playhead, and its frame reads the playhead. */
 export function CompositionStage(props: { entry: CompositionEntry; frame: () => number }) {
   const entry = props.entry;
@@ -547,8 +580,10 @@ export function CompositionStage(props: { entry: CompositionEntry; frame: () => 
       <FrameContext.Provider value={info}>
         {"error" in values ? (
           <Text style={{ color: token("foreground"), fontSize: 14 }}>{values.error}</Text>
-        ) : (
+        ) : entry.bakes === undefined || liveBaker() === null ? (
           <Component {...values.props} />
+        ) : (
+          <LiveBaked entry={entry} values={values.props} config={config} />
         )}
       </FrameContext.Provider>
     </ConfigContext.Provider>

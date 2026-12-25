@@ -1,16 +1,24 @@
 use std::{
     cell::{OnceCell, RefCell},
     collections::{BTreeSet, HashMap},
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use nsh_core::{FamilyName, for_each_font_family};
 use skia_safe::{
-    Data, Font, FontArguments, FontMgr, FontStyle, FourByteTag, Path, PathVerb, Point, Typeface, Unichar,
+    Data, Font, FontArguments, FontMgr, FontStyle, FourByteTag, Paint, Path, PathVerb, Point, Typeface, Unichar,
     font_arguments::{VariationPosition, variation_position},
     font_style::{Slant, Weight},
-    textlayout::{FontCollection, TypefaceFontProvider},
+    surfaces::raster_n32_premul,
+    textlayout::{FontCollection, Paragraph, ParagraphBuilder, ParagraphStyle, TextStyle, TypefaceFontProvider},
 };
+
+use crate::text::NATURAL_WIDTH;
+
+static UNDRAWN_WARNED: AtomicBool = AtomicBool::new(false);
 
 pub const DEFAULT_FONT_FAMILY: &str = "Inter";
 pub const MONOSPACE_FONT_FAMILY: &str = "JetBrains Mono";
@@ -53,6 +61,7 @@ pub(crate) struct RegisteredFont {
     pub(crate) family: Arc<str>,
     pub(crate) data: Data,
     pub(crate) typeface: Typeface,
+    drawable: bool,
 }
 
 pub struct FontRegistry {
@@ -72,7 +81,7 @@ impl FontRegistry {
     pub fn draws(&self, c: char) -> bool {
         is_ignorable(c)
             || self.system_fonts
-            || self.lock().iter().any(|font| font.typeface.unichar_to_glyph(c as Unichar) != 0)
+            || self.lock().iter().any(|font| font.drawable && font.typeface.unichar_to_glyph(c as Unichar) != 0)
             || bundled_faces().iter().any(|(_, face)| face.unichar_to_glyph(c as Unichar) != 0)
     }
 
@@ -89,13 +98,23 @@ impl FontRegistry {
             return Err("not a TrueType or OpenType font".to_owned());
         };
         let family = nsh_core::font_family(data)?;
-        self.lock().push(RegisteredFont { family: family.into(), data: shared, typeface });
+        let drawable = draws_its_colours(&typeface);
+        if !drawable && !UNDRAWN_WARNED.swap(true, Ordering::Relaxed) {
+            eprintln!(
+                "warning: this system cannot draw the colour glyphs of {family}, so other fonts draw its characters. macOS 27 can draw them."
+            );
+        }
+        self.lock().push(RegisteredFont { family: family.into(), data: shared, typeface, drawable });
         Ok(())
     }
 
     pub fn svg_font_mgr_for(&self, svg_bytes: &[u8]) -> FontMgr {
-        let registered: Vec<(Arc<str>, Typeface)> =
-            self.lock().iter().map(|font| (font.family.clone(), font.typeface.clone())).collect();
+        let registered: Vec<(Arc<str>, Typeface)> = self
+            .lock()
+            .iter()
+            .filter(|font| font.drawable)
+            .map(|font| (font.family.clone(), font.typeface.clone()))
+            .collect();
         let bundled = bundled_faces();
         let mut prov = svg_provider_for(&registered, &bundled);
         if self.system_fonts
@@ -119,6 +138,13 @@ impl FontRegistry {
         FontMgr::from(prov)
     }
 
+    pub(crate) fn emoji_family(&self) -> Option<Arc<str>> {
+        self.lock()
+            .iter()
+            .find(|font| font.drawable && has_colour_glyphs(&font.typeface))
+            .map(|font| font.family.clone())
+    }
+
     pub(crate) fn range(&self, from: usize, to: usize) -> Vec<RegisteredFont> {
         self.lock()[from..to].to_vec()
     }
@@ -138,11 +164,22 @@ impl FontRegistry {
 #[non_exhaustive]
 pub struct TextOutline {
     pub contours: Vec<Vec<[f32; 2]>>,
+    pub glyph_ends: Vec<usize>,
+    pub glyph_starts: Vec<usize>,
+    pub glyph_origins: Vec<[f32; 2]>,
     pub advance: f32,
+}
+
+impl TextOutline {
+    pub fn glyph(&self, index: usize) -> &[Vec<[f32; 2]>] {
+        let from = index.checked_sub(1).map_or(0, |before| self.glyph_ends[before]);
+        &self.contours[from..self.glyph_ends[index]]
+    }
 }
 
 const CURVE_STEPS: u32 = 8;
 const OUTLINE_EM: f32 = 1000.0;
+const OUTLINE_FAMILY: &str = "outlined";
 
 impl FontRegistry {
     pub(crate) fn face_for(&self, version: u32, family: &str, style: FontStyle, character: char) -> Option<Typeface> {
@@ -172,21 +209,50 @@ impl FontRegistry {
     }
 
     pub fn text_outline(&self, text: &str, family: &str, weight: u16, size: f32) -> Result<TextOutline, String> {
-        let font = Font::from_typeface(self.outline_face(family, weight)?, OUTLINE_EM);
-        let scale = size / OUTLINE_EM;
-        let mut outline = TextOutline { contours: Vec::new(), advance: 0.0 };
-        for character in text.chars() {
-            let glyph = font.unichar_to_glyph(character as Unichar);
-            if glyph == 0 {
-                return Err(format!("no glyph for {character:?} in {family}: the font must have every character"));
-            }
-            let mut width = [0.0f32];
-            font.get_widths(&[glyph], &mut width);
-            if let Some(path) = font.get_path(glyph) {
-                flatten(&path, outline.advance, scale, &mut outline.contours);
-            }
-            outline.advance += width[0] * scale;
+        let face = self.outline_face(family, weight)?;
+        let missing = |c: &char| !is_invisible(*c) && face.unichar_to_glyph(*c as Unichar) == 0;
+        if let Some(character) = text.chars().find(missing) {
+            return Err(format!("no glyph for {character:?} in {family}: the font must have every character"));
         }
+        let mut paragraph = outline_paragraph(&face, text);
+        paragraph.layout(NATURAL_WIDTH);
+        let baseline = paragraph.alphabetic_baseline();
+        let font = Font::from_typeface(face, OUTLINE_EM);
+        let scale = size / OUTLINE_EM;
+        let mut outline = TextOutline {
+            contours: Vec::new(),
+            glyph_ends: Vec::new(),
+            glyph_starts: Vec::new(),
+            glyph_origins: Vec::new(),
+            advance: 0.0,
+        };
+        let drawn = |start: usize| text[start..].chars().next().filter(|c| !c.is_whitespace() && !is_invisible(*c));
+        let holds_pictures = has_colour_glyphs(&font.typeface());
+        let mut picture = None;
+        paragraph.visit(|_, run| {
+            let Some(run) = run else {
+                return;
+            };
+            let origin = run.origin();
+            for ((&glyph, &position), &start) in run.glyphs().iter().zip(run.positions()).zip(run.utf8_starts()) {
+                let path = font.get_path(glyph).filter(|path| !path.is_empty());
+                match &path {
+                    Some(path) => flatten(path, scale, &mut outline.contours),
+                    None if holds_pictures && picture.is_none() => picture = drawn(start as usize),
+                    None => {}
+                }
+                let pen = Point::new(origin.x + position.x, origin.y + position.y - baseline);
+                outline.glyph_origins.push(place(pen, scale));
+                outline.glyph_ends.push(outline.contours.len());
+                outline.glyph_starts.push(start as usize);
+            }
+        });
+        if let Some(character) = picture {
+            return Err(format!(
+                "{character:?} has no outline: {family} holds colour pictures. Draw it with <Text>, or put it on a <Sprite3D> with svgTexture"
+            ));
+        }
+        outline.advance = paragraph.max_intrinsic_width() * scale;
         Ok(outline)
     }
 
@@ -206,6 +272,24 @@ impl FontRegistry {
         bundled_upright_face(family, weight)
             .ok_or_else(|| format!("no font named {family}: register it, or use {DEFAULT_FONT_FAMILY}"))
     }
+}
+
+fn outline_paragraph(face: &Typeface, text: &str) -> Paragraph {
+    let mut provider = TypefaceFontProvider::new();
+    provider.register_typeface(face.clone(), Some(OUTLINE_FAMILY));
+    let mut fonts = FontCollection::new();
+    fonts.set_asset_font_manager(Some(provider.into()));
+    fonts.disable_font_fallback();
+    let mut style = ParagraphStyle::new();
+    style.set_fake_missing_font_styles(false);
+    let mut letters = TextStyle::new();
+    letters.set_font_size(OUTLINE_EM);
+    letters.set_font_families(&[OUTLINE_FAMILY]);
+    letters.set_font_style(face.font_style());
+    let mut builder = ParagraphBuilder::new(&style, fonts);
+    builder.push_style(&letters);
+    builder.add_text(text);
+    builder.build()
 }
 
 fn is_generic(family: &str) -> bool {
@@ -265,7 +349,7 @@ fn css_weight_distance(wanted: f32, weight: f32) -> (u8, f32) {
     }
 }
 
-fn flatten(path: &Path, pen: f32, scale: f32, contours: &mut Vec<Vec<[f32; 2]>>) {
+fn flatten(path: &Path, scale: f32, contours: &mut Vec<Vec<[f32; 2]>>) {
     let mut current: Vec<[f32; 2]> = Vec::new();
     let mut start = [0.0f32; 2];
     let mut last = [0.0f32; 2];
@@ -274,16 +358,16 @@ fn flatten(path: &Path, pen: f32, scale: f32, contours: &mut Vec<Vec<[f32; 2]>>)
         match record.verb() {
             PathVerb::Move => {
                 finish_contour(&mut current, contours);
-                start = place(points[0], pen, scale);
+                start = place(points[0], scale);
                 last = start;
                 current.push(start);
             }
             PathVerb::Line => {
-                last = place(points[1], pen, scale);
+                last = place(points[1], scale);
                 current.push(last);
             }
             PathVerb::Quad | PathVerb::Conic => {
-                let (control, end) = (place(points[1], pen, scale), place(points[2], pen, scale));
+                let (control, end) = (place(points[1], scale), place(points[2], scale));
                 for step in 1..=CURVE_STEPS {
                     let t = step as f32 / CURVE_STEPS as f32;
                     let u = 1.0 - t;
@@ -292,8 +376,7 @@ fn flatten(path: &Path, pen: f32, scale: f32, contours: &mut Vec<Vec<[f32; 2]>>)
                 last = end;
             }
             PathVerb::Cubic => {
-                let (first, second, end) =
-                    (place(points[1], pen, scale), place(points[2], pen, scale), place(points[3], pen, scale));
+                let (first, second, end) = (place(points[1], scale), place(points[2], scale), place(points[3], scale));
                 for step in 1..=CURVE_STEPS {
                     let t = step as f32 / CURVE_STEPS as f32;
                     let u = 1.0 - t;
@@ -323,8 +406,8 @@ fn finish_contour(current: &mut Vec<[f32; 2]>, contours: &mut Vec<Vec<[f32; 2]>>
     }
 }
 
-fn place(point: Point, pen: f32, scale: f32) -> [f32; 2] {
-    [point.x * scale + pen, -point.y * scale]
+fn place(point: Point, scale: f32) -> [f32; 2] {
+    [point.x * scale, -point.y * scale]
 }
 
 fn blend(terms: &[(f32, [f32; 2])]) -> [f32; 2] {
@@ -333,6 +416,7 @@ fn blend(terms: &[(f32, [f32; 2])]) -> [f32; 2] {
 
 pub(crate) struct Resolved {
     pub(crate) families: Vec<Arc<str>>,
+    pub(crate) emoji: Option<Vec<Arc<str>>>,
     pub(crate) unknown: Vec<Arc<str>>,
 }
 
@@ -348,6 +432,7 @@ pub(crate) struct FontSet {
     faces: Vec<(Arc<str>, Typeface)>,
     bundled: Vec<(Arc<str>, Typeface)>,
     weight_axis: Vec<(Arc<str>, Weight)>,
+    colour: Vec<Arc<str>>,
     installed: Option<FontMgr>,
     inter: Arc<str>,
     mono: Arc<str>,
@@ -375,6 +460,7 @@ impl FontSet {
             faces: Vec::new(),
             bundled,
             weight_axis: Vec::new(),
+            colour: Vec::new(),
             installed,
             inter: Arc::from(DEFAULT_FONT_FAMILY),
             mono: Arc::from(MONOSPACE_FONT_FAMILY),
@@ -412,6 +498,10 @@ impl FontSet {
             }
         }
         FontMgr::from(prov)
+    }
+
+    pub(crate) fn emoji_family(&self) -> Option<&str> {
+        self.colour.first().map(|family| &**family)
     }
 
     fn svg_provider(&self) -> TypefaceFontProvider {
@@ -454,7 +544,7 @@ impl FontSet {
         if version < self.version {
             *self = Self::with_installed(self.installed.clone());
         }
-        for font in registry.range(self.version as usize, version as usize) {
+        for font in registry.range(self.version as usize, version as usize).into_iter().filter(|font| font.drawable) {
             let typeface = font.typeface;
             let name = match self.registered.iter().find(|name| name.eq_ignore_ascii_case(&font.family)) {
                 Some(name) => name.clone(),
@@ -465,6 +555,9 @@ impl FontSet {
             };
             if weight_axis(&typeface).is_some() {
                 self.weight_axis.push((name.clone(), typeface.font_style().weight()));
+            }
+            if has_colour_glyphs(&typeface) {
+                push_unique(&mut self.colour, &name);
             }
             self.faces.push((name, typeface));
         }
@@ -522,10 +615,17 @@ impl FontSet {
         if families.is_empty() {
             push_unique(&mut families, &self.inter);
         }
-        for family in self.registered.iter().chain([&self.inter]).chain(self.bundled.iter().map(|(family, _)| family)) {
+        let is_colour = |family: &Arc<str>| self.colour.contains(family);
+        let plain = self.registered.iter().filter(|family| !is_colour(family));
+        let bundled = self.bundled.iter().map(|(family, _)| family);
+        for family in plain.chain([&self.inter]).chain(bundled).chain(&self.colour) {
             push_unique(&mut families, family);
         }
-        Resolved { families, unknown }
+        let emoji = (!self.colour.is_empty()).then(|| {
+            let (colour, plain): (Vec<_>, Vec<_>) = families.iter().cloned().partition(is_colour);
+            [colour, plain].concat()
+        });
+        Resolved { families, emoji, unknown }
     }
 
     fn resolve(&self, name: &str) -> Option<Arc<str>> {
@@ -546,6 +646,30 @@ impl FontSet {
 }
 
 pub(crate) const WGHT: FourByteTag = FourByteTag::new(u32::from_be_bytes(*b"wght"));
+
+fn has_colour_glyphs(face: &Typeface) -> bool {
+    let colour = [*b"COLR", *b"CBDT", *b"sbix", *b"SVG "].map(u32::from_be_bytes);
+    face.read_table_tags().is_some_and(|tags| tags.iter().any(|tag| colour.contains(tag)))
+}
+
+fn draws_its_colours(face: &Typeface) -> bool {
+    const COMMON_EMOJI: [char; 4] = ['\u{1F600}', '\u{2764}', '\u{1F44D}', '\u{2B50}'];
+    const SIDE: i32 = 32;
+    let glyph = COMMON_EMOJI.iter().map(|&c| face.unichar_to_glyph(c as Unichar)).find(|&glyph| glyph != 0);
+    let Some(glyph) = glyph.filter(|_| has_colour_glyphs(face)) else {
+        return true;
+    };
+    let Some(mut surface) = raster_n32_premul((2 * SIDE, 2 * SIDE)) else {
+        return true;
+    };
+    let origin = Point::new(SIDE as f32 / 2.0, 1.5 * SIDE as f32);
+    let font = Font::from_typeface(face.clone(), SIDE as f32);
+    surface.canvas().draw_glyphs_at(&[glyph], [Point::default()].as_slice(), origin, &font, &Paint::default());
+    surface
+        .peek_pixels()
+        .and_then(|pixels| pixels.bytes().map(|bytes| bytes.iter().any(|&byte| byte != 0)))
+        .unwrap_or(true)
+}
 
 fn is_ignorable(c: char) -> bool {
     c.is_control() || is_invisible(c) || c == OBJECT_REPLACEMENT

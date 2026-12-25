@@ -282,6 +282,7 @@ fn a_raised_run_of_text_is_painted_higher_and_hashed() {
             opacity: 1.0,
             center_y: false,
             outline: None,
+            fill: None,
         }));
         list
     };

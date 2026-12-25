@@ -37,6 +37,9 @@ codec. `preview --video` opens its MP4 with the system's default player.
 
 ## Edit
 
+`tsconfig.json` and `.supermotion/types/` let an editor or `tsc -p .` flag wrong props. Git ignores
+`.supermotion/`; after cloning or upgrading supermotion, run `supermotion init --types`.
+
 `video.tsx` mounts one `<Composition>`. Read `useCurrentFrame()` only
 inside JSX expressions: NSH calls components untracked, so a value read once at
 the top of a component never updates. `<Sequence>` mounts its children only

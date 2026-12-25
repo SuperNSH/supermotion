@@ -166,7 +166,36 @@ fn inspect_font(bytes: &[u8]) -> Result<(Vec<String>, u16)> {
     Ok((families, weight))
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct Glyph3D {
+    pub index: usize,
+    pub origin: Vec2,
+    pub contours: Vec<Vec<Vec2>>,
+}
+
+impl Glyph3D {
+    pub fn centred(&self) -> Option<(Vec2, Vec<Vec<Vec2>>)> {
+        let (low, high) = self.contours.iter().flatten().fold(None, |bounds: Option<(Vec2, Vec2)>, &point| {
+            Some(bounds.map_or((point, point), |(low, high)| (low.min(point), high.max(point))))
+        })?;
+        let middle = (low + high) * 0.5;
+        let contours =
+            self.contours.iter().map(|contour| contour.iter().map(|&point| point - middle).collect()).collect();
+        Some((self.origin + middle, contours))
+    }
+}
+
 pub fn text_contours(text: &str, options: &Text3DOptions, fonts: &FontBook) -> Result<Vec<Vec<Vec2>>> {
+    let mut contours = Vec::new();
+    for glyph in text_glyphs(text, options, fonts)? {
+        for contour in &glyph.contours {
+            contours.push(contour.iter().map(|&point| glyph.origin + point).collect());
+        }
+    }
+    Ok(contours)
+}
+
+pub fn text_glyphs(text: &str, options: &Text3DOptions, fonts: &FontBook) -> Result<Vec<Glyph3D>> {
     if !(options.size.is_finite() && options.size > 0.0) {
         return Err(Error::new(format!("Text3D: size must be above 0, got {}", options.size)));
     }
@@ -219,7 +248,8 @@ pub fn text_contours(text: &str, options: &Text3DOptions, fonts: &FontBook) -> R
     }
 
     let line_step = options.size * options.line_height;
-    let mut contours = Vec::new();
+    let mut placed = Vec::new();
+    let mut index = 0;
     let mut glyph_cache: FxHashMap<GlyphId, Vec<Vec<Vec2>>> = FxHashMap::default();
     for (line_index, (glyphs, line_width)) in shaped_lines.into_iter().enumerate() {
         let mut pen_x = match options.align {
@@ -253,19 +283,23 @@ pub fn text_contours(text: &str, options: &Text3DOptions, fonts: &FontBook) -> R
                             )?;
                             pen.finish();
                         }
+                        if glyph_contours.is_empty() && font.color_glyphs().get(glyph_id).is_some() {
+                            return Err(Error::new(format!(
+                                "Text3D: {} holds colour pictures with no outline: draw its emoji with <Text>, or put them on a <Sprite3D> with svgTexture",
+                                options.font_family
+                            )));
+                        }
                         entry.insert(glyph_contours)
                     }
                 };
-                let origin = Vec2::new(pen_x, baseline_y);
-                for contour in cached.iter() {
-                    contours.push(contour.iter().map(|&pt| origin + pt).collect());
-                }
+                placed.push(Glyph3D { index, origin: Vec2::new(pen_x, baseline_y), contours: cached.clone() });
             }
+            index += 1;
             pen_x += advance;
         }
     }
 
-    Ok(contours)
+    Ok(placed)
 }
 
 pub fn text_mesh(text: &str, options: &Text3DOptions, fonts: &FontBook) -> Result<Mesh> {
@@ -477,5 +511,15 @@ mod tests {
         let missing_glyph =
             text_contours("☃", &custom_opts, &custom_only).expect_err("snowman glyph not in subset font");
         assert!(missing_glyph.message().contains("'☃'"), "{missing_glyph}");
+    }
+
+    #[test]
+    fn an_emoji_that_is_only_a_colour_picture_is_an_error_not_an_empty_scene() {
+        let mut fonts = FontBook::new();
+        let bytes: &[u8] = include_bytes!("../../supermotion/tests/fixtures/fonts/TinyEmojiOne.ttf");
+        let font_family = fonts.register_bytes(bytes).expect("registers");
+        let options = Text3DOptions { font_family, ..Text3DOptions::default() };
+        let error = text_contours("\u{1F600}", &options, &fonts).expect_err("no outline");
+        assert!(error.message().contains("Tiny Emoji One holds colour pictures"), "{error}");
     }
 }

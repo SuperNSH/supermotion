@@ -8,6 +8,7 @@ import {
   crossfade,
   duck,
   interpolate,
+  sfx,
   useCurrentFrame,
 } from "supermotion";
 
@@ -235,10 +236,31 @@ function LoopScene(props: { frame: () => number }) {
   );
 }
 
+function SfxScene(props: { frame: () => number }) {
+  const sounds = [
+    { name: "whoosh", at: 4, hit: 13 },
+    { name: "impact", at: 13, hit: 13 },
+    { name: "tick", at: 28, hit: 28 },
+    { name: "pop", at: 36, hit: 36 },
+    { name: "ding", at: 44, hit: 44 },
+  ] as const;
+  return (
+    <AbsoluteFill>
+      <Caption kicker="SOUND EFFECTS" code={'sfx("whoosh", { seed: 2 })'} note="No sound files. A whoosh peaks late, so start it early." frame={props.frame} />
+      {sounds.map((sound, index) => (
+        <Chip x={120 + index * 340} y={620} width={300} text={sound.name} color={index % 2 === 0 ? ACCENT : WARM} lit={() => props.frame() >= sound.hit && props.frame() < sound.hit + 8} />
+      ))}
+      {sounds.map((sound) => (
+        <Audio src={sfx(sound.name, { seed: 2 })} from={sound.at} />
+      ))}
+    </AbsoluteFill>
+  );
+}
+
 function Progress(props: { frame: () => number }) {
   return (
     <View style={{ position: "absolute", left: 120, top: 1000, width: 1680, height: 6, backgroundColor: TRACK, borderRadius: 3 }}>
-      <View style={{ width: `${(props.frame() / 420) * 100}%`, height: 6, backgroundColor: ACCENT, borderRadius: 3 }} />
+      <View style={{ width: `${(props.frame() / 480) * 100}%`, height: 6, backgroundColor: ACCENT, borderRadius: 3 }} />
     </View>
   );
 }
@@ -267,6 +289,9 @@ function Scene() {
       <Sequence from={360} durationInFrames={SECTION}>
         {(frame) => <LoopScene frame={frame} />}
       </Sequence>
+      <Sequence from={420} durationInFrames={SECTION}>
+        {(frame) => <SfxScene frame={frame} />}
+      </Sequence>
       <Progress frame={useCurrentFrame()} />
     </AbsoluteFill>
   );
@@ -278,7 +303,7 @@ mount(() => (
     width={1920}
     height={1080}
     fps={30}
-    durationInFrames={420}
+    durationInFrames={480}
     audio={{ loudness: -14 }}
     component={Scene}
   />

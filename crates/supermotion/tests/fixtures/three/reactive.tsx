@@ -22,6 +22,8 @@ import {
   Surface3D,
   Text3D,
   Tube3D,
+  Volume3D,
+  Water3D,
   composeMatrix,
   useCurrentFrame,
   type AxesHelper3DProps,
@@ -51,6 +53,8 @@ import {
   type Tube3DProps,
   type Vec2,
   type Vec3,
+  type Volume3DProps,
+  type Water3DProps,
 } from "supermotion";
 
 const TILE_WIDTH = 48;
@@ -205,6 +209,27 @@ const SUBJECTS: Subject[] = [
     v: { at: (t) => [0, 1 + t] },
     steps: step(2, 24),
     colorBy: { ...step("none", "height"), base: { material: { color: "#ffffff" } } },
+  }),
+  subject<Water3DProps>("Water3D", "object", Water3D, { size: 1.6, segments: 24, height: 0.2, wavelength: 1, foam: 0.5, material: BLUE, rotation: [50, 0, 0] }, {
+    ...solid,
+    size: ramp(0.8, 1.8),
+    segments: step(8, 48),
+    waves: step(1, 8),
+    height: ramp(0.02, 0.3),
+    wavelength: ramp(0.5, 1.5),
+    direction: ramp(0, 90),
+    foam: ramp(0, 1),
+    seed: step(0, 5),
+    time: ramp(0, 1),
+  }),
+  subject<Volume3DProps>("Volume3D", "object", Volume3D, { kind: "fire", size: 1.8 }, {
+    ...place,
+    kind: step("fire", "cloud"),
+    size: ramp(1, 2),
+    density: ramp(0.3, 2),
+    seed: step(0, 5),
+    time: ramp(0, 1),
+    steps: step(2, 48),
   }),
   subject<Line3DProps>("Line3D", "object", Line3D, { points: PATH, width: 0.1 }, {
     ...place,

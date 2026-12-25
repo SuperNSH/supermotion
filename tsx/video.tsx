@@ -1,7 +1,7 @@
 import { effect, Image, untracked, Video as NshVideo } from "nsh";
 import type { ImageStyle, VideoRef } from "nsh";
 
-import { clipWindows, postClip, soundOf, type AudioClip, type ClipWindow, type SoundProps } from "./gain";
+import { clipWindows, postClip, postCutClip, soundOf, type AudioClip, type ClipWindow, type SoundProps } from "./gain";
 import { ConfigContext, DEFAULT_CONFIG, FrameContext, isAudioPass, isLive, postStudio, send, type FrameInfo } from "./host";
 import { useKit } from "./kit";
 
@@ -34,13 +34,13 @@ export type VideoProps = Omit<SoundProps, "playbackRate"> & {
   reverse?: boolean;
   freezeAt?: number;
   resizeMode?: "fill" | "contain" | "cover" | "none" | "scale-down";
-  toneMapping?: "auto" | "none";
+  toneMapping?: "auto" | "none" | "aces" | "neutral";
 };
 
 export type AnimatedImageProps = Pick<VideoProps, "src" | "style" | "trimStart" | "trimEnd" | "playbackRate" | "loop" | "reverse" | "freezeAt" | "resizeMode">;
 
 const VIDEO_URL = "asset:/.supermotion-video/";
-const PLAIN = ".plain";
+const TONE_TAGS = new Map<unknown, string>([["auto", ""], ["none", ".plain"], ["aces", ".aces"], ["neutral", ".neutral"]]);
 const HOLD_MICROS = 10;
 const REVERSE_INSET_SECONDS = 0.0005;
 const TOLERANCE = 1e-9;
@@ -121,6 +121,8 @@ function failRender(message: string): void {
   send("supermotion:cancel-render", { message });
 }
 
+type Pass = { window: Omit<ClipWindow, "cut">; trimStart: number; frame: number };
+
 function loopedWindows(
   window: ClipWindow,
   durationInFrames: number,
@@ -128,14 +130,14 @@ function loopedWindows(
   span: number,
   rate: number,
   fps: number,
-): { window: ClipWindow; trimStart: number; frame: number }[] {
+): Pass[] {
   const bound = Math.min(window.end ?? Infinity, durationInFrames);
-  const passes: { window: ClipWindow; trimStart: number; frame: number }[] = [];
+  const passes: Pass[] = [];
   let at = window.start;
   let skipped = firstOffset;
   while (at < bound - TOLERANCE) {
     const length = ((span - skipped) / rate) * fps;
-    passes.push({ window: { start: at, end: Math.min(at + length, bound) }, trimStart: skipped, frame: at - window.start });
+    passes.push({ window: { start: at, end: Math.min(at + length, bound) }, trimStart: skipped, frame: at - window.start + window.cut });
     if (passes.length > MAX_PASSES) break;
     at += length;
     skipped = 0;
@@ -155,8 +157,8 @@ export function Video(props: VideoProps) {
   const reverse = props.reverse ?? false;
   const freezeAt = props.freezeAt;
   const toneMapping = props.toneMapping ?? "auto";
-  if (toneMapping !== "auto" && toneMapping !== "none") {
-    throw new Error(`<Video>: toneMapping must be "auto" or "none", not ${JSON.stringify(toneMapping)}`);
+  if (!TONE_TAGS.has(toneMapping)) {
+    throw new Error(`<Video>: toneMapping must be "auto", "none", "aces" or "neutral", not ${JSON.stringify(toneMapping)}`);
   }
   if (typeof rate === "number" && (!Number.isFinite(rate) || rate <= 0)) {
     throw new Error("<Video>: playbackRate must be a positive number");
@@ -217,7 +219,8 @@ export function Video(props: VideoProps) {
         if (end === undefined) return;
         const span = end - trimStart;
         for (const window of windows) {
-          const offset = span > 0 ? shift - span * Math.floor(shift / span + TOLERANCE) : 0;
+          const skipped = shift + (window.cut / fps) * sound.playbackRate;
+          const offset = span > 0 ? skipped - span * Math.floor(skipped / span + TOLERANCE) : 0;
           const passes = loopedWindows(window, config.durationInFrames, Math.max(0, offset), span, sound.playbackRate, fps);
           if (passes.length > MAX_PASSES) {
             failRender(`<Video loop>: sound needs more than ${MAX_PASSES} passes: set muted`);
@@ -229,7 +232,7 @@ export function Video(props: VideoProps) {
         }
       });
     } else {
-      for (const window of windows) postClip(clip, window, fps, config.durationInFrames);
+      for (const window of windows) postCutClip(clip, window, fps, config.durationInFrames);
     }
   }
   if (audioPass) return null;
@@ -258,10 +261,82 @@ export function Video(props: VideoProps) {
   }
   const picture = (): string => {
     const end = clipEnd();
-    const tone = toneMapping === "none" ? PLAIN : "";
+    const tone = TONE_TAGS.get(toneMapping);
     return `${VIDEO_URL}${clipMicros(seconds(end), end)}${tone}/${escapeSource(src)}`;
   };
   return <Image src={picture()} style={box()} />;
+}
+
+export type TrackFile = {
+  kind: string;
+  version: number;
+  width: number;
+  height: number;
+  duration: number;
+  times: readonly number[];
+  points: readonly { start: readonly number[]; lostAt: number | null; xy: readonly (readonly number[])[] }[];
+};
+
+export type TrackedPointOptions = Pick<VideoProps, "trimStart" | "trimEnd" | "playbackRate" | "loop" | "reverse" | "freezeAt" | "resizeMode"> & {
+  point?: number;
+  width: number;
+  height: number;
+  smooth?: boolean;
+};
+
+export type TrackedPoint = { x: number; y: number; lost: boolean };
+
+function fitScale(mode: NonNullable<VideoProps["resizeMode"]>, across: number, down: number): [number, number] {
+  if (mode === "fill") return [across, down];
+  const scale = mode === "cover" ? Math.max(across, down) : mode === "none" ? 1 : Math.min(across, down, mode === "scale-down" ? 1 : Infinity);
+  return [scale, scale];
+}
+
+export function useTrackedPoint(track: TrackFile, options: TrackedPointOptions): () => TrackedPoint {
+  if (track?.kind !== "supermotion-track") {
+    throw new Error("useTrackedPoint: the file is not a supermotion-track file; make one with supermotion prep track");
+  }
+  if (track.version !== 1) {
+    throw new Error(`useTrackedPoint: unknown supermotion-track version ${track.version}`);
+  }
+  const index = options.point ?? 0;
+  const point = track.points[index];
+  if (point === undefined) {
+    throw new Error(`useTrackedPoint: point ${index} is out of range: the file has ${track.points.length}`);
+  }
+  const info = FrameContext();
+  const config = ConfigContext();
+  const fps = config.fps > 0 ? config.fps : DEFAULT_CONFIG.fps;
+  const rate = options.playbackRate ?? 1;
+  const trimStart = options.trimStart ?? 0;
+  const loop = options.loop ?? false;
+  const reverse = options.reverse ?? false;
+  const end = options.trimEnd ?? (loop || reverse ? track.duration : undefined);
+  const frames = sequenceFrames(info, config.durationInFrames);
+  const elapsed = elapsedSeconds(rate, Number.isFinite(frames) ? Math.ceil(info.trimBefore + frames * info.rate) : 0, fps, options.freezeAt);
+  const [across, down] = fitScale(options.resizeMode ?? "contain", options.width / track.width, options.height / track.height);
+  const left = (options.width - track.width * across) / 2;
+  const top = (options.height - track.height * down) / 2;
+  const { times } = track;
+  return () => {
+    const seconds = clipMicros(clipSeconds(elapsed(info.frame()), trimStart, end, loop, reverse), end) / 1e6;
+    let low = 0;
+    let high = times.length;
+    while (low < high) {
+      const middle = (low + high) >> 1;
+      if (times[middle] <= seconds + 1e-6) low = middle + 1;
+      else high = middle;
+    }
+    const at = Math.max(0, low - 1);
+    let [x, y] = point.xy[at];
+    const next = point.xy[at + 1];
+    if (options.smooth && next !== undefined) {
+      const part = Math.min(1, Math.max(0, (seconds - times[at]) / (times[at + 1] - times[at])));
+      x += (next[0] - x) * part;
+      y += (next[1] - y) * part;
+    }
+    return { x: left + x * across, y: top + y * down, lost: point.lostAt !== null && at >= point.lostAt };
+  };
 }
 
 export function AnimatedImage(props: AnimatedImageProps) {

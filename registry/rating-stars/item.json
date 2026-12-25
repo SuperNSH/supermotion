@@ -1,0 +1,32 @@
+{
+  "$schema": "https://ui.shadcn.com/schema/registry-item.json",
+  "name": "rating-stars",
+  "type": "registry:component",
+  "title": "Star rating",
+  "description": "Stars filling up to a score.",
+  "files": [
+    {
+      "path": "rating-stars.tsx",
+      "type": "registry:component"
+    }
+  ],
+  "registryDependencies": [],
+  "meta": {
+    "version": "1.0.0",
+    "license": "MIT",
+    "maintainer": "supermotion",
+    "released": "2026-12-25",
+    "engine": "0.1.0",
+    "plain": [
+      "five star review",
+      "stars filling up",
+      "show the rating",
+      "how good people say it is"
+    ],
+    "technical": [
+      "star rating",
+      "review score"
+    ],
+    "example": "<RatingStars score={4.8} count={1280} />"
+  }
+}

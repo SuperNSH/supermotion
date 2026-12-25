@@ -1,0 +1,362 @@
+[
+  [
+    "loop a gif clip in my video",
+    [
+      "AnimatedImage"
+    ]
+  ],
+  [
+    "draw x and y lines for a graph",
+    [
+      "Axes"
+    ]
+  ],
+  [
+    "fake web page window with an address bar",
+    [
+      "BrowserFrame"
+    ]
+  ],
+  [
+    "animate a messaging conversation with bubbles",
+    [
+      "Chat"
+    ]
+  ],
+  [
+    "programming text typed out in a dark editor panel",
+    [
+      "CodeWindow"
+    ]
+  ],
+  [
+    "three two one timer before the reveal",
+    [
+      "Countdown"
+    ]
+  ],
+  [
+    "repeating loop of steps arranged in a ring",
+    [
+      "CycleDiagram"
+    ]
+  ],
+  [
+    "outro card with subscribe button for closing",
+    [
+      "EndScreen"
+    ]
+  ],
+  [
+    "spotlight part of the screen and dim the rest",
+    [
+      "FocusBox"
+    ]
+  ],
+  [
+    "make the picture soft and out of focus",
+    [
+      "Fx.blur"
+    ]
+  ],
+  [
+    "two colour tint over a photo",
+    [
+      "Fx.duotone"
+    ]
+  ],
+  [
+    "make footage black and white",
+    [
+      "Fx.grayscale"
+    ]
+  ],
+  [
+    "warm flare sliding across the shot",
+    [
+      "Fx.lightLeak"
+    ]
+  ],
+  [
+    "old tv horizontal stripe lines over the picture",
+    [
+      "Fx.scanlines"
+    ]
+  ],
+  [
+    "retro tape wobble and colour smear look",
+    [
+      "Fx.vhs"
+    ]
+  ],
+  [
+    "frosted translucent panel behind text",
+    [
+      "Glass"
+    ]
+  ],
+  [
+    "floor lines on the ground plane in 3d",
+    [
+      "GridHelper3D"
+    ]
+  ],
+  [
+    "put a still picture on screen",
+    [
+      "Img"
+    ]
+  ],
+  [
+    "sun beams radiating out from a point",
+    [
+      "LightRays"
+    ]
+  ],
+  [
+    "intro where the company name and brand mark appear",
+    [
+      "LogoReveal"
+    ]
+  ],
+  [
+    "drop a marker at a latitude and longitude",
+    [
+      "MapPin"
+    ]
+  ],
+  [
+    "smooth flowing colour background",
+    [
+      "MeshGradient"
+    ]
+  ],
+  [
+    "play a voiceover file alongside the scene",
+    [
+      "Narration"
+    ]
+  ],
+  [
+    "company hierarchy with who reports to whom",
+    [
+      "OrgChart"
+    ]
+  ],
+  [
+    "wedge of a circle from one angle to another",
+    [
+      "Pie"
+    ]
+  ],
+  [
+    "circle that fills up to show percent complete",
+    [
+      "ProgressRing"
+    ]
+  ],
+  [
+    "plain box with rounded corners",
+    [
+      "Rect"
+    ]
+  ],
+  [
+    "hand sketched oval outline",
+    [
+      "RoughEllipse"
+    ]
+  ],
+  [
+    "render three dimensional objects with a camera and lighting",
+    [
+      "Scene3D"
+    ]
+  ],
+  [
+    "blur the background like a real camera lens",
+    [
+      "Scene3D.dof"
+    ]
+  ],
+  [
+    "streaks on fast 3d objects like a camera shutter",
+    [
+      "Scene3D.motionBlur"
+    ]
+  ],
+  [
+    "pan down a long page over time",
+    [
+      "Scrolly"
+    ]
+  ],
+  [
+    "music visualiser bars reacting to sound",
+    [
+      "Spectrum"
+    ]
+  ],
+  [
+    "night sky with twinkling stars background",
+    [
+      "Starfield"
+    ]
+  ],
+  [
+    "write a math equation in nice typesetting",
+    [
+      "Tex"
+    ]
+  ],
+  [
+    "words flip one after another in a sliding banner",
+    [
+      "Ticker"
+    ]
+  ],
+  [
+    "draw a line under a headline that animates",
+    [
+      "UnderlineText"
+    ]
+  ],
+  [
+    "audio sound wave graph that lights up with progress",
+    [
+      "Waveform"
+    ]
+  ],
+  [
+    "smooth move of the viewpoint through keyframes",
+    [
+      "cameraPath"
+    ]
+  ],
+  [
+    "smooth curve through 3d points",
+    [
+      "catmullRom3"
+    ]
+  ],
+  [
+    "make many videos from a spreadsheet of rows",
+    [
+      "cli:batch"
+    ]
+  ],
+  [
+    "list what scenes are available",
+    [
+      "cli:compositions"
+    ]
+  ],
+  [
+    "export a run of stills as picture files",
+    [
+      "cli:frames"
+    ]
+  ],
+  [
+    "make a contact sheet of thumbnails",
+    [
+      "cli:strip"
+    ]
+  ],
+  [
+    "finish waiting so the next frame can be drawn",
+    [
+      "continueRender"
+    ]
+  ],
+  [
+    "curve shaped by two handle points in space",
+    [
+      "cubicBezier3"
+    ]
+  ],
+  [
+    "show 1200 as 1.2K",
+    [
+      "formatNumber"
+    ]
+  ],
+  [
+    "blend colours smoothly over time",
+    [
+      "interpolateColors"
+    ]
+  ],
+  [
+    "bring in a custom typeface from disk",
+    [
+      "loadFontFile"
+    ]
+  ],
+  [
+    "red glossy painted toy surface",
+    [
+      "materials.plastic"
+    ]
+  ],
+  [
+    "random organic wobble over time",
+    [
+      "noise"
+    ]
+  ],
+  [
+    "read subtitle timings from a caption file",
+    [
+      "parseSrt"
+    ]
+  ],
+  [
+    "where a 3d point lands on the display",
+    [
+      "projectToScreen"
+    ]
+  ],
+  [
+    "place copies evenly in a circle",
+    [
+      "ringInstances"
+    ]
+  ],
+  [
+    "export captions to a web subtitle file",
+    [
+      "serializeVtt"
+    ]
+  ],
+  [
+    "bouncy easing settings for animation",
+    [
+      "springPresets"
+    ]
+  ],
+  [
+    "tv news graphics look dark with lime accent",
+    [
+      "style:kinetic-broadcast"
+    ]
+  ],
+  [
+    "let viewers choose a visual look from a list",
+    [
+      "styleSchema"
+    ]
+  ],
+  [
+    "subtitles timed from a script file",
+    [
+      "template:captions"
+    ]
+  ],
+  [
+    "top five list that fills in row by row",
+    [
+      "template:listicle"
+    ]
+  ]
+]

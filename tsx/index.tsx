@@ -9,6 +9,7 @@ import {
   DEFAULT_CONFIG,
   FrameContext,
   isPreview,
+  loopSpan,
   narrowLoop,
   nextMetadataToken,
   postStudio,
@@ -27,7 +28,8 @@ import {
   type VideoConfig,
   unregisterSequence,
 } from "./host";
-import { clipWindows, postClip, soundOf, type AudioClip, type SoundProps } from "./gain";
+import { declareBakes, type BakeSpecs } from "./bake";
+import { clipWindows, postCutClip, soundOf, type AudioClip, type SoundProps } from "./gain";
 import { seedMathRandom } from "./math";
 import { styleOf, type StyleProp } from "./style";
 import { kitCall } from "./kit";
@@ -63,10 +65,12 @@ export {
   type Transition,
   type TransitionDirection,
   type TransitionItem,
+  type TransitionShader,
   type TransitionStyle,
   type TransitionTiming,
   type TransitionType,
 } from "./transitions";
+export { glTransition, type GlTransitionName, type GlTransitionParams } from "./gl-transition";
 export {
   Captions,
   captionPages,
@@ -96,24 +100,36 @@ export * from "./timing";
 export * from "./easing";
 export * from "./color";
 export * from "./noise";
+export * from "./motion";
 export * from "./keyframes";
 export * from "./animate";
 export * from "./timeline";
 export * from "./camera";
 export * from "./text";
+export * from "./text-animator";
 export * from "./motion-text";
 export * from "./path";
+export * from "./hatch";
 export * from "./svg";
 export * from "./shapes";
+export * from "./beam";
+export * from "./rig";
 export * from "./audio-data";
 export * from "./audio-mix";
+export * from "./sfx";
+export * from "./lipsync";
 export * from "./layer";
 export * from "./effects";
 export * from "./charts";
 export * from "./code";
 export * from "./blocks";
 export * from "./schema";
+export { useBake, type BakeEvent, type BakeHandle, type BakeRows, type BakeSpec, type BakeSpecs } from "./bake";
 export * from "./lottie";
+export * from "./physics";
+export * from "./sim";
+export * from "./rope";
+export * from "./shatter";
 export * from "./three";
 export * from "./runtime-shader";
 export * from "./glossy";
@@ -154,9 +170,23 @@ export {
   type StyleTypography,
 } from "./styles";
 export { ThemeProvider, type ThemeProviderProps } from "./theme";
-export { AnimatedImage, useMediaInfo, Video, type AnimatedImageProps, type MediaInfo, type VideoProps, type VideoSource } from "./video";
-export { kitCall, readGzipText, useGzipText, useKit } from "./kit";
-export type { LoopVolumeCurveBehavior, SoundProps, VoiceDuck } from "./gain";
+export {
+  AnimatedImage,
+  useMediaInfo,
+  useTrackedPoint,
+  Video,
+  type AnimatedImageProps,
+  type MediaInfo,
+  type TrackedPoint,
+  type TrackedPointOptions,
+  type TrackFile,
+  type VideoProps,
+  type VideoSource,
+} from "./video";
+export { kitCall, readGzipText, useGzipText, useKit, useKitLive, useTextFile, useCsv } from "./kit";
+export { usePathBoolean, usePathOffset, useRoundedPath, type PathBooleanOperation, type PathOffsetOptions } from "./path-tools";
+export { useTextOutline, type TextOutlineData, type TextOutlineOptions } from "./text-outline";
+export type { CompressOptions, EqBand, LoopVolumeCurveBehavior, ReverbOptions, SoundProps, VoiceDuck } from "./gain";
 
 export type CompositionProps<P extends object = Record<string, unknown>> = {
   id: string;
@@ -172,6 +202,7 @@ export type CompositionProps<P extends object = Record<string, unknown>> = {
   audio?: { loudness?: number };
   calculateMetadata?: (input: MetadataInput<P>) => MetadataResult<P> | Promise<MetadataResult<P>>;
   schema?: SchemaType<unknown>;
+  bakes?: BakeSpecs | ((props: P, video: VideoConfig) => BakeSpecs);
 };
 
 export type MetadataInput<P extends object = Record<string, unknown>> = {
@@ -204,7 +235,23 @@ function registration<P extends object>(props: CompositionProps<P>, settings: Se
     motionBlur: props.motionBlur ?? null,
     audio: props.audio ?? null,
     schema: props.schema?.describe() ?? null,
+    bakes: props.bakes !== undefined,
   };
+}
+
+const mounts = new Map<string, { live: boolean; state: unknown }>();
+
+// why: NSH calls the only dynamic child of a fragment again when what it shows changes, after disposing what the last call made.
+function startOnce<T>(key: string, start: () => T): T {
+  if (isLive()) return start();
+  const last = mounts.get(key);
+  const mount = last === undefined || last.live ? { live: true, state: start() } : last;
+  mount.live = true;
+  mounts.set(key, mount);
+  cleanup(() => {
+    mount.live = false;
+  });
+  return mount.state as T;
 }
 
 function wholeValue(id: string, field: string, value: number | undefined, fallback: number): number {
@@ -272,11 +319,9 @@ function mountComposition<P extends object>(
   notice?: string,
 ): JSX.Element {
   const id = props.id;
-  if (props.schema !== undefined && (props.schema === null || typeof props.schema.parse !== "function")) {
-    throw new Error(`Composition "${id}" takes a schema from Schema.object({...}), got ${String(props.schema)}`);
-  }
   if (typeof props.seed === "number" && Number.isFinite(props.seed)) seedMathRandom(props.seed);
   if (isPreview()) {
+    const declared = props.bakes;
     const entry: CompositionEntry = {
       id,
       width: settings.width,
@@ -288,6 +333,11 @@ function mountComposition<P extends object>(
         notice === undefined ? (props.component as unknown as CompositionEntry["component"]) : () => noticeView(notice),
       defaultProps: (props.defaultProps ?? {}) as Record<string, unknown>,
       schema: props.schema,
+      bakes:
+        declared === undefined || notice !== undefined
+          ? undefined
+          : (values, video) =>
+              typeof declared === "function" ? declared({ ...values, ...resolvedProps() } as P, video) : declared,
     };
     registerComposition(entry);
     cleanup(() => unregisterComposition(entry));
@@ -321,6 +371,14 @@ function mountComposition<P extends object>(
       return null;
     }
   };
+  const bakes = props.bakes;
+  if (bakes !== undefined) {
+    declareBakes(id, () => {
+      if (typeof bakes !== "function") return bakes;
+      const values = checked();
+      return values === null ? null : bakes(values, config);
+    });
+  }
   return (
     <ConfigContext.Provider value={config}>
       <FrameContext.Provider value={{ ...rootFrame, animated: clock }}>
@@ -335,27 +393,40 @@ function mountComposition<P extends object>(
   );
 }
 
+function schemaProblem<P extends object>(props: CompositionProps<P>, given: P): string | null {
+  try {
+    props.schema?.parse(given, undefined, true);
+    return null;
+  } catch (reason) {
+    return messageOf(reason);
+  }
+}
+
 function calculatedComposition<P extends object>(
   props: CompositionProps<P>,
   calculate: (input: MetadataInput<P>) => MetadataResult<P> | Promise<MetadataResult<P>>,
 ): JSX.Element {
   const id = props.id;
-  const token = nextMetadataToken();
-  const resolution = signal<Resolution<P> | null>(null);
-  send("supermotion:composition", { id, token, state: "pending" });
+  const request = startOnce(id, () => {
+    const token = nextMetadataToken();
+    send("supermotion:composition", { id, token, state: "pending" });
+    return { token, asked: false, resolution: signal<Resolution<P> | null>(null) };
+  });
+  const { token, resolution } = request;
   const resolve = async (): Promise<void> => {
+    const given = { ...props.defaultProps, ...untracked(() => propsOverride()) } as P;
+    const filled = props.schema === undefined ? given : (props.schema.fill(given) as P);
     try {
-      const defaults = (props.defaultProps ?? {}) as P;
-      const input: MetadataInput<P> = {
-        props: { ...defaults, ...(untracked(() => propsOverride()) ?? {}) } as P,
-        media: mediaInfo,
-      };
-      const result = await untracked(() => calculate(input));
+      const result = await untracked(() => calculate({ props: filled, media: mediaInfo }));
       const next = resolveSettings(props, result);
       send("supermotion:composition", { ...registration(props, next.settings), token, state: "resolved" });
       resolution.set(next);
     } catch (reason) {
-      const message = `calculateMetadata of "${id}" failed: ${messageOf(reason)}`;
+      const problem = schemaProblem(props, given);
+      const message =
+        problem === null
+          ? `calculateMetadata of "${id}" failed: ${messageOf(reason)}`
+          : `Composition "${id}": ${problem}; calculateMetadata failed with these props: ${messageOf(reason)}`;
       if (isLive()) {
         resolution.set({ settings: staticSettings(props), props: {}, notice: message });
         return;
@@ -367,7 +438,9 @@ function calculatedComposition<P extends object>(
     void resolve();
   } else {
     effect(() => {
-      if (resolveRequest() === id) void resolve();
+      if (resolveRequest() !== id || request.asked) return;
+      request.asked = true;
+      void resolve();
     });
   }
   return (
@@ -381,9 +454,13 @@ function calculatedComposition<P extends object>(
 }
 
 export function Composition<P extends object>(props: CompositionProps<P>): JSX.Element {
+  if (props.schema !== undefined && (props.schema === null || typeof props.schema.parse !== "function")) {
+    throw new Error(`Composition "${props.id}" takes a schema from Schema.object({...}), got ${String(props.schema)}`);
+  }
   if (props.calculateMetadata === undefined) {
     const settings = staticSettings(props);
-    send("supermotion:composition", registration(props, settings));
+    const declared = registration(props, settings);
+    startOnce(JSON.stringify(declared), () => send("supermotion:composition", declared));
     return mountComposition(props, settings, () => ({}));
   }
   return calculatedComposition(props, props.calculateMetadata);
@@ -456,16 +533,19 @@ export function Sequence(props: SequenceProps) {
     toAbsolute: (localFrame: number) => start + (localFrame - trimBefore) / rate,
     animated: holdClock(localClock(parent.animated, offset, trimBefore, playbackRate), held, trimBefore, lastLocal),
     looped: parent.looped,
-    loop: narrowLoop(parent.loop, start, duration),
+    loop: narrowLoop(parent, start, duration),
     depth,
+    visibleFrom: Math.max(parent.visibleFrom ?? 0, start),
   };
   const active = () => parent.frame() >= offset && parent.toAbsolute(parent.frame()) < end;
   const mounted = () =>
     !empty && parent.frame() >= offset - premountFor && parent.toAbsolute(parent.frame() - postmountFor) < end;
   // why: NSH runs components untracked, so a function child must run inside the provider to read the sequence frame.
-  const body = () => {
+  const body = (): JSX.Element => {
     const children = props.children;
-    return typeof children === "function" ? untracked(() => children(info.frame)) : children;
+    // why: NSH gives a component whose root is an `<If>` as a function without parameters, which it must call itself to follow.
+    if (typeof children === "function" && children.length > 0) return untracked(() => children(info.frame));
+    return children as JSX.Element;
   };
   return (
     <FrameContext.Provider value={info}>
@@ -531,6 +611,7 @@ export function Loop(props: LoopProps) {
   if (layout !== "absolute-fill" && layout !== "none") {
     throw new Error(`Loop: layout must be "absolute-fill" or "none", got ${String(layout)}`);
   }
+  const loop = loopSpan(parent, length, times);
   const info: FrameInfo = {
     frame: () => parent.frame() % length,
     start: parent.start,
@@ -540,7 +621,8 @@ export function Loop(props: LoopProps) {
     toAbsolute: parent.toAbsolute,
     animated: parent.animated?.add(WRAP_EPSILON).mod(length).sub(WRAP_EPSILON),
     looped: true,
-    loop: parent.looped ? undefined : { length, times, start: parent.start, end: parent.end, to: length },
+    loop,
+    visibleFrom: loop?.start,
   };
   const shown = () => parent.frame() < times * length;
   return (
@@ -549,6 +631,50 @@ export function Loop(props: LoopProps) {
         {() => (layout === "none" ? props.children : <View style={FILL}>{props.children}</View>)}
       </If>
     </FrameContext.Provider>
+  );
+}
+
+export type SeamlessLoopProps = {
+  durationInFrames: number;
+  blendFrames: number;
+  children?: JSX.Element;
+};
+
+export function SeamlessLoop(props: SeamlessLoopProps) {
+  const parent = FrameContext();
+  const length = props.durationInFrames;
+  const blend = props.blendFrames;
+  if (!Number.isInteger(length) || length < 2) {
+    throw new Error("SeamlessLoop: durationInFrames must be an integer of 2 or more");
+  }
+  if (!Number.isInteger(blend) || blend < 1 || blend >= length) {
+    throw new Error(`SeamlessLoop: blendFrames must be an integer from 1 to ${length - 1}, got ${blend}`);
+  }
+  const wrapped = () => parent.frame() % length;
+  const incoming = () => Math.max(0, (wrapped() - (length - blend) + 1) / blend);
+  const clock = parent.animated?.add(WRAP_EPSILON).mod(length).sub(WRAP_EPSILON);
+  const loop = loopSpan(parent, length, Infinity);
+  const copy = (shift: number): FrameInfo => ({
+    frame: () => wrapped() - shift,
+    start: parent.start,
+    end: parent.end,
+    rate: parent.rate,
+    trimBefore: 0,
+    toAbsolute: parent.toAbsolute,
+    animated: shift === 0 ? clock : clock?.sub(shift),
+    looped: true,
+    loop,
+    visibleFrom: loop?.start,
+  });
+  return (
+    <View style={FILL}>
+      <FrameContext.Provider value={copy(0)}>
+        <View style={FILL}>{props.children}</View>
+      </FrameContext.Provider>
+      <FrameContext.Provider value={copy(length)}>
+        <If when={incoming() > 0}>{() => <View style={{ ...FILL, opacity: incoming() }}>{props.children}</View>}</If>
+      </FrameContext.Provider>
+    </View>
   );
 }
 
@@ -577,6 +703,7 @@ export function Freeze(props: FreezeProps) {
     animated,
     looped: parent.looped,
     loop: parent.loop,
+    visibleFrom: parent.visibleFrom,
   };
   return <FrameContext.Provider value={info}>{props.children}</FrameContext.Provider>;
 }
@@ -686,7 +813,7 @@ export function Audio(props: AudioProps) {
     video: false,
   };
   for (const window of clipWindows("<Audio>", info, from, config.durationInFrames)) {
-    postClip(clip, window, fps, config.durationInFrames);
+    postCutClip(clip, window, fps, config.durationInFrames);
   }
   return null;
 }

@@ -6,6 +6,7 @@ import {
   Schema,
   interpolate,
   spring,
+  useCsv,
   useCurrentFrame,
   useVideoConfig,
 } from "supermotion";
@@ -34,12 +35,6 @@ const FIELDS: Field[] = [
   { name: "accent", type: "color", rule: "a CSS color", show: (props) => props.accent },
   { name: "tags", type: "array", rule: "up to 4 strings", show: (props) => props.tags.join(", ") },
   { name: "note", type: "optional", rule: "may be left out", show: (props) => props.note ?? "left out" },
-];
-
-const ROWS = [
-  { id: "red", hue: 352, size: 180 },
-  { id: "lime", hue: 96, size: 240 },
-  { id: "violet", hue: 262, size: 300 },
 ];
 
 function reveal(frame: number, start: number, length: number): number {
@@ -248,6 +243,7 @@ function RowTile(props: { index: number; id: string; hue: number; size: number }
 
 function Video(props: Props) {
   const frame = useCurrentFrame();
+  const rows = useCsv("assets/rows.csv");
   return (
     <AbsoluteFill
       style={{
@@ -284,8 +280,8 @@ function Video(props: Props) {
           </View>
         </View>
         <View style={{ flexDirection: "row", gap: 30 }}>
-          {ROWS.map((row, index) => (
-            <RowTile index={index} id={row.id} hue={row.hue} size={row.size} />
+          {(rows() ?? []).map((row, index) => (
+            <RowTile index={index} id={String(row.id)} hue={Number(row.hue)} size={Number(row.size)} />
           ))}
         </View>
       </View>

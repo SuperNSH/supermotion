@@ -1,0 +1,32 @@
+{
+  "$schema": "https://ui.shadcn.com/schema/registry-item.json",
+  "name": "post-card",
+  "type": "registry:component",
+  "title": "Social post",
+  "description": "A post with its counts ticking up.",
+  "files": [
+    {
+      "path": "post-card.tsx",
+      "type": "registry:component"
+    }
+  ],
+  "registryDependencies": [],
+  "meta": {
+    "version": "1.0.0",
+    "license": "MIT",
+    "maintainer": "supermotion",
+    "released": "2026-12-25",
+    "engine": "0.1.0",
+    "plain": [
+      "show a social post",
+      "likes going up",
+      "quote what someone wrote",
+      "a post going viral"
+    ],
+    "technical": [
+      "social post card",
+      "engagement counter"
+    ],
+    "example": "<PostCard author=\"Ada Okafor\" handle=\"@ada\" text=\"Shipped the new build today.\" likes={1280} replies={42} reposts={96} />"
+  }
+}

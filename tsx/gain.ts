@@ -12,6 +12,18 @@ export type VoiceDuck = {
 
 export type LoopVolumeCurveBehavior = "repeat" | "extend";
 
+export type EqBand = { type: "bell" | "lowShelf" | "highShelf"; hz: number; gainDb: number; q?: number };
+
+export type CompressOptions = {
+  thresholdDb?: number;
+  ratio?: number;
+  attackMs?: number;
+  releaseMs?: number;
+  makeupDb?: number;
+};
+
+export type ReverbOptions = { room?: number; damp?: number; mix?: number };
+
 export type SoundProps = {
   volume?: number | ((frame: number) => number);
   fadeIn?: number;
@@ -22,6 +34,9 @@ export type SoundProps = {
   pitch?: number;
   lowpass?: number;
   highpass?: number;
+  eq?: EqBand[];
+  compress?: boolean | CompressOptions;
+  reverb?: boolean | ReverbOptions;
   loopVolumeCurveBehavior?: LoopVolumeCurveBehavior;
   audioStreamIndex?: number;
   voice?: boolean;
@@ -40,6 +55,11 @@ const MIN_RATE = 0.01;
 const MAX_RATE = 100;
 const MAX_STREAM_INDEX = 64;
 const MAX_DUCK_SECONDS = 60;
+const MAX_EQ_BANDS = 8;
+const EQ_TYPES = ["bell", "lowShelf", "highShelf"];
+const EQ_KEYS = ["type", "hz", "gainDb", "q"];
+const COMPRESS_DEFAULTS: Required<CompressOptions> = { thresholdDb: -18, ratio: 4, attackMs: 5, releaseMs: 120, makeupDb: 0 };
+const REVERB_DEFAULTS: Required<ReverbOptions> = { room: 0.5, damp: 0.5, mix: 0.2 };
 const DUCK_DEFAULTS: Required<VoiceDuck> = { depthDb: -12, attack: 0.2, hold: 0.3, release: 0.8, mergeGap: 0.8 };
 
 export type Sound = {
@@ -51,11 +71,18 @@ export type Sound = {
   pitch: number;
   lowpass: number | null;
   highpass: number | null;
+  effects: Effects | null;
   preservePitch: boolean;
   loopVolumeCurveBehavior: LoopVolumeCurveBehavior;
   audioStreamIndex: number;
   voice: boolean;
   duck: Required<VoiceDuck> | null;
+};
+
+type Effects = {
+  eq: Required<EqBand>[];
+  compress: Required<CompressOptions> | null;
+  reverb: Required<ReverbOptions> | null;
 };
 
 type Gain = { volume: number; envelope: [number, number][] | null };
@@ -72,6 +99,7 @@ export function soundOf(component: string, props: SoundProps, sequenceRate: numb
     pitch: checkRange(component, "pitch", props.pitch ?? 0, -12, 12),
     lowpass: props.lowpass === undefined ? null : checkRange(component, "lowpass", props.lowpass, 1, 23999),
     highpass: props.highpass === undefined ? null : checkRange(component, "highpass", props.highpass, 1, 23999),
+    effects: effectsOf(component, props),
     preservePitch: flag(component, "preservePitch", props.preservePitch, true),
     loopVolumeCurveBehavior: loopCurve(component, props.loopVolumeCurveBehavior),
     audioStreamIndex: streamIndex(component, props.audioStreamIndex),
@@ -84,6 +112,64 @@ function flag(component: string, prop: string, value: boolean | undefined, fallb
   if (value === undefined) return fallback;
   if (typeof value !== "boolean") throw new Error(`${component}: ${prop} must be true or false, got ${JSON.stringify(value)}`);
   return value;
+}
+
+function effectsOf(component: string, props: SoundProps): Effects | null {
+  const eq = eqOf(component, props.eq);
+  const compress = optionsOf(component, "compress", props.compress, COMPRESS_DEFAULTS);
+  const reverb = optionsOf(component, "reverb", props.reverb, REVERB_DEFAULTS);
+  if (compress !== null) {
+    checkRange(component, "compress.thresholdDb", compress.thresholdDb, -60, 0);
+    checkRange(component, "compress.ratio", compress.ratio, 1, 20);
+    checkRange(component, "compress.attackMs", compress.attackMs, 0, 1000);
+    checkRange(component, "compress.releaseMs", compress.releaseMs, 1, 5000);
+    checkRange(component, "compress.makeupDb", compress.makeupDb, 0, 24);
+  }
+  if (reverb !== null) {
+    checkRange(component, "reverb.room", reverb.room, 0, 1);
+    checkRange(component, "reverb.damp", reverb.damp, 0, 1);
+    checkRange(component, "reverb.mix", reverb.mix, 0, 1);
+  }
+  return eq.length === 0 && compress === null && reverb === null ? null : { eq, compress, reverb };
+}
+
+function eqOf(component: string, bands: EqBand[] | undefined): Required<EqBand>[] {
+  if (bands === undefined) return [];
+  if (!Array.isArray(bands) || bands.length > MAX_EQ_BANDS) {
+    throw new Error(`${component}: eq must be a list of at most ${MAX_EQ_BANDS} bands`);
+  }
+  return bands.map((band, index) => {
+    const at = `eq[${index}]`;
+    knownKeys(component, at, band, EQ_KEYS);
+    if (!EQ_TYPES.includes(band.type)) {
+      throw new Error(`${component}: ${at}.type must be one of ${EQ_TYPES.join(", ")}, got ${JSON.stringify(band.type)}`);
+    }
+    return {
+      type: band.type,
+      hz: checkRange(component, `${at}.hz`, band.hz, 20, 20000),
+      gainDb: checkRange(component, `${at}.gainDb`, band.gainDb, -24, 24),
+      q: checkRange(component, `${at}.q`, band.q ?? 0.707, 0.1, 10),
+    };
+  });
+}
+
+function optionsOf<T extends object>(component: string, prop: string, value: boolean | Partial<T> | undefined, defaults: T): T | null {
+  if (value === undefined || value === false) return null;
+  if (value === true) return { ...defaults };
+  knownKeys(component, prop, value, Object.keys(defaults));
+  return { ...defaults, ...value };
+}
+
+function knownKeys(component: string, prop: string, value: unknown, keys: string[]): void {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    throw new Error(`${component}: ${prop} must be an options object, got ${JSON.stringify(value)}`);
+  }
+  const unknown = Object.keys(value).filter((key) => !keys.includes(key));
+  if (unknown.length > 0) {
+    throw new Error(
+      `${component}: unknown ${prop} option ${unknown.map((k) => JSON.stringify(k)).join(", ")}; valid options are ${keys.join(", ")}`,
+    );
+  }
 }
 
 function loopCurve(component: string, value: LoopVolumeCurveBehavior | undefined): LoopVolumeCurveBehavior {
@@ -206,42 +292,49 @@ function constantLevel(level: number): (frame: number) => number {
   return () => level;
 }
 
-export type ClipWindow = { start: number; end: number | null };
+const FRAME_TOLERANCE = 1e-6;
+
+export type ClipWindow = { start: number; end: number | null; cut: number };
 
 export function clipWindows(component: string, info: FrameInfo, from: number, durationInFrames: number): ClipWindow[] {
-  const shifted = from / info.rate;
-  if (info.start + shifted < 0) {
-    throw new Error(
-      `${component} starts at frame ${info.start + shifted}, before the composition's first frame: a <Sequence> inside a trimBefore sequence whose from is below the trim starts in the frames the trim skips`,
-    );
-  }
-  if (!info.looped) {
-    return [{ start: info.start + shifted, end: Number.isFinite(info.end) ? info.end : null }];
-  }
   const loop = info.loop;
-  if (loop === undefined) {
+  if (info.looped && loop === undefined) {
     throw new Error(
       `${component}: a sound inside a <Loop> nested in another <Loop> is not supported: a clip there has no single place on the timeline`,
     );
   }
-  const first = info.start - loop.start + shifted;
+  const shifted = from / info.rate;
+  const start = (loop === undefined ? info.start : loop.start + loop.at) + shifted;
+  if (loop === undefined && start < 0) {
+    throw new Error(
+      `${component} starts at frame ${start}, before the composition's first frame: a <Sequence> inside a trimBefore sequence whose from is below the trim starts in the frames the trim skips`,
+    );
+  }
+  const visibleFrom = info.visibleFrom ?? 0;
+  if (start < visibleFrom - FRAME_TOLERANCE) {
+    throw new Error(
+      `${component} starts at frame ${start}, before the <Sequence> around it shows, at frame ${visibleFrom}: a <Sequence> whose from is below an enclosing trimBefore, or below 0, starts in frames that are skipped; start the sound later or leave it out`,
+    );
+  }
+  if (loop === undefined) return [{ start, end: Number.isFinite(info.end) ? info.end : null, cut: 0 }];
+  const first = loop.at + shifted;
   if (first >= loop.length) {
     throw new Error(`${component}: a sound inside a <Loop> starts at its frame ${first}, but a pass is ${loop.length} frames long`);
   }
   const bound = Math.min(loop.end, durationInFrames);
-  const fit = Math.max(0, Math.ceil((bound - loop.start) / loop.length));
-  const passes = Math.min(loop.times, fit);
-  if (passes > MAX_LOOP_CLIPS) {
+  const last = Math.min(loop.times, Math.ceil((bound - loop.start) / loop.length));
+  const skipped = Math.floor((loop.shownFrom - loop.start) / loop.length);
+  if (last - skipped > MAX_LOOP_CLIPS) {
     throw new Error(
-      `${component}: a sound inside a <Loop> needs ${passes} clips: at most ${MAX_LOOP_CLIPS} are allowed; give the loop fewer passes`,
+      `${component}: a sound inside a <Loop> needs ${last - skipped} clips: at most ${MAX_LOOP_CLIPS} are allowed; give the loop fewer passes`,
     );
   }
   const windows: ClipWindow[] = [];
-  for (let pass = 0; pass < passes; pass++) {
+  for (let pass = skipped; pass < last; pass++) {
     const passStart = loop.start + pass * loop.length;
-    const start = passStart + first;
+    const start = Math.max(passStart + first, loop.shownFrom);
     const end = Math.min(passStart + loop.to, bound);
-    if (start < end) windows.push({ start, end });
+    if (start < end - FRAME_TOLERANCE) windows.push({ start, end, cut: start - passStart - first });
   }
   return windows;
 }
@@ -255,12 +348,18 @@ export type AudioClip = {
   video: boolean;
 };
 
+export function postCutClip(clip: AudioClip, window: ClipWindow, fps: number, durationInFrames: number): void {
+  const trimStart = clip.trimStart + (window.cut / fps) * clip.sound.playbackRate;
+  if (clip.trimEnd !== undefined && trimStart >= clip.trimEnd && window.cut > 0) return;
+  postClip({ ...clip, trimStart }, window, fps, durationInFrames, window.cut);
+}
+
 export function postClip(
   clip: AudioClip,
-  window: ClipWindow,
+  window: Omit<ClipWindow, "cut">,
   fps: number,
   durationInFrames: number,
-  firstFrame = 0,
+  firstFrame: number,
 ): void {
   const { start, end } = window;
   const { sound } = clip;
@@ -284,6 +383,7 @@ export function postClip(
     sound.pitch,
     sound.lowpass,
     sound.highpass,
+    JSON.stringify(sound.effects),
     sound.preservePitch,
     sound.loopVolumeCurveBehavior,
     sound.audioStreamIndex,
@@ -307,6 +407,7 @@ export function postClip(
     pitch: sound.pitch,
     lowpass: sound.lowpass,
     highpass: sound.highpass,
+    effects: sound.effects,
     preservePitch: sound.preservePitch,
     loopVolumeCurveBehavior: sound.loopVolumeCurveBehavior,
     audioStreamIndex: sound.audioStreamIndex,

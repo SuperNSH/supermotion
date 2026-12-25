@@ -53,6 +53,10 @@ impl RemoteAccess {
         self
     }
 
+    pub(crate) fn cache(&self) -> &Path {
+        &self.cache
+    }
+
     pub fn network(&self) -> bool {
         self.network
     }
@@ -84,6 +88,22 @@ pub fn fetch(url: &str) -> Result<PathBuf, Error> {
     fetch_file(url).map_err(Error::invalid)
 }
 
+pub(crate) struct Fetched {
+    pub url: String,
+    pub bytes: Vec<u8>,
+}
+
+pub(crate) fn fetch_fresh(url: &str, limit: u64) -> Result<Fetched, String> {
+    let access = current();
+    if !access.network {
+        return Err(format!("{url} needs --allow-network"));
+    }
+    let dir = tempfile::tempdir().map_err(|error| format!("a temporary folder: {error}"))?;
+    let found = download(url, &access, dir.path(), limit)?;
+    let bytes = std::fs::read(found.file.path()).map_err(|error| format!("reading {url}: {error}"))?;
+    Ok(Fetched { url: found.url, bytes })
+}
+
 pub(crate) fn media_directory() -> Result<PathBuf, String> {
     let cache = current().cache;
     std::path::absolute(cache.join(MEDIA)).map_err(|error| format!("the cache folder {}: {error}", cache.display()))
@@ -107,7 +127,7 @@ fn fetch_file(url: &str) -> Result<PathBuf, String> {
         if let Some(path) = cached(&dir, &key) {
             return Ok(path);
         }
-        download(url, &access, &dir)?.store(&dir, &key, url)
+        download(url, &access, &dir, MAX_BYTES)?.store(&dir, &key, url)
     })?;
     lock(&RESOLVED).insert(memo, path.clone());
     Ok(path)
@@ -189,6 +209,7 @@ enum Attempt {
 }
 
 struct Download {
+    url: String,
     file: tempfile::NamedTempFile,
     head: Vec<u8>,
     content_type: Option<String>,
@@ -202,11 +223,11 @@ impl Download {
     }
 }
 
-fn download(url: &str, access: &RemoteAccess, dir: &Path) -> Result<Download, String> {
+fn download(url: &str, access: &RemoteAccess, dir: &Path, limit: u64) -> Result<Download, String> {
     std::fs::create_dir_all(dir).map_err(|error| format!("creating {}: {error}", dir.display()))?;
     let mut retries: u32 = 0;
     loop {
-        match get(url, access, dir) {
+        match get(url, access, dir, limit) {
             Ok(found) => return Ok(found),
             Err(Attempt::Retry(_)) if retries < RETRIES && !access.cancel.is_cancelled() => {
                 retries += 1;
@@ -228,7 +249,7 @@ fn tls_config() -> ureq::tls::TlsConfig {
         .build()
 }
 
-fn get(url: &str, access: &RemoteAccess, dir: &Path) -> Result<Download, Attempt> {
+fn get(url: &str, access: &RemoteAccess, dir: &Path, limit: u64) -> Result<Download, Attempt> {
     let agent = ureq::Agent::new_with_config(
         ureq::Agent::config_builder()
             .http_status_as_error(false)
@@ -268,13 +289,13 @@ fn get(url: &str, access: &RemoteAccess, dir: &Path) -> Result<Download, Attempt
             .get("content-length")
             .and_then(|value| value.to_str().ok())
             .and_then(|value| value.parse::<u64>().ok());
-        if declared.is_some_and(|length| length > MAX_BYTES) {
-            return Err(Attempt::Fail(too_large(url)));
+        if declared.is_some_and(|length| length > limit) {
+            return Err(Attempt::Fail(too_large(url, limit)));
         }
         let mut file = tempfile::NamedTempFile::new_in(dir)
             .map_err(|error| Attempt::Fail(format!("writing {}: {error}", dir.display())))?;
-        let head = read_body(response.into_body().into_reader(), &mut file, url, access)?;
-        return Ok(Download { file, head, content_type });
+        let head = read_body(response.into_body().into_reader(), &mut file, url, access, limit)?;
+        return Ok(Download { url: current, file, head, content_type });
     }
     Err(Attempt::Fail(format!("{url}: more than {MAX_REDIRECTS} redirects")))
 }
@@ -313,7 +334,7 @@ fn scheme_of(location: &str) -> Option<&str> {
     valid.then_some(scheme)
 }
 
-fn resolve_location(base: &str, location: &str) -> Option<String> {
+pub(crate) fn resolve_location(base: &str, location: &str) -> Option<String> {
     if is_remote(location) {
         return Some(location.to_owned());
     }
@@ -373,6 +394,7 @@ fn read_body(
     file: &mut tempfile::NamedTempFile,
     url: &str,
     access: &RemoteAccess,
+    limit: u64,
 ) -> Result<Vec<u8>, Attempt> {
     let mut head = Vec::with_capacity(HEAD_BYTES);
     let mut total: u64 = 0;
@@ -386,8 +408,8 @@ fn read_body(
             return Ok(head);
         }
         total += read as u64;
-        if total > MAX_BYTES {
-            return Err(Attempt::Fail(too_large(url)));
+        if total > limit {
+            return Err(Attempt::Fail(too_large(url, limit)));
         }
         let room = HEAD_BYTES - head.len();
         head.extend_from_slice(&chunk[..read.min(room)]);
@@ -405,8 +427,8 @@ fn io_failure(url: &str, error: io::Error) -> Attempt {
     if timed_out { Attempt::Retry(message) } else { Attempt::Fail(message) }
 }
 
-fn too_large(url: &str) -> String {
-    format!("{url}: larger than {} MB", MAX_BYTES >> 20)
+fn too_large(url: &str, limit: u64) -> String {
+    format!("{url}: larger than {} MB", limit >> 20)
 }
 
 fn check_address(host: &str, port: u16, access: &RemoteAccess) -> Result<(), String> {
@@ -598,6 +620,10 @@ pub fn segment_cache_info(cache: &Path) -> Result<CacheInfo, Error> {
     folder_info(cache.join(SEGMENTS))
 }
 
+pub fn bake_cache_info(cache: &Path) -> Result<CacheInfo, Error> {
+    folder_info(cache.join(crate::bake::BAKES))
+}
+
 fn folder_info(directory: PathBuf) -> Result<CacheInfo, Error> {
     let mut info = CacheInfo { directory: directory.clone(), files: 0, bytes: 0 };
     for path in files_in(&directory)? {
@@ -615,6 +641,10 @@ pub fn clear_cache(cache: &Path) -> Result<u64, Error> {
 /// Removes the segments `render --cache` keeps under the cache folder and returns how many files that was.
 pub fn clear_segment_cache(cache: &Path) -> Result<u64, Error> {
     clear_folder(&cache.join(SEGMENTS))
+}
+
+pub fn clear_bake_cache(cache: &Path) -> Result<u64, Error> {
+    clear_folder(&cache.join(crate::bake::BAKES))
 }
 
 fn clear_folder(directory: &Path) -> Result<u64, Error> {
@@ -759,7 +789,7 @@ pub fn google_font_files(family: &str, weights: &[u16], italic: bool) -> Result<
         .join(";");
     let axes = if italic { format!("ital,wght@{axes}") } else { format!("wght@{axes}") };
     let url = format!("{GOOGLE_CSS}?family={}:{axes}&display=swap", family.replace(' ', "+"));
-    let css = fetch(&url)?;
+    let css = fetch(&url).map_err(|error| refused(error, family, &weights))?;
     let css = std::fs::read_to_string(&css).map_err(|error| Error::io(format!("reading {}", css.display()), error))?;
     let faces = parse_faces(&css);
     slants
@@ -770,12 +800,35 @@ pub fn google_font_files(family: &str, weights: &[u16], italic: bool) -> Result<
                 .iter()
                 .find(|face| face.weight == weight && face.italic == slanted)
                 .map(|face| FontFile { weight, italic: slanted, url: face.url.clone() })
-                .ok_or_else(|| {
-                    let style = if slanted { "italic " } else { "" };
-                    Error::invalid(format!("Google Fonts has no {style}face of {family:?} at weight {weight}"))
-                })
+                .ok_or_else(|| missing_face(family, weight, slanted, &faces))
         })
         .collect()
+}
+
+fn refused(error: Error, family: &str, weights: &[u16]) -> Error {
+    if !error.to_string().ends_with("HTTP 400") {
+        return error;
+    }
+    Error::invalid(format!(
+        "Google Fonts has no {family:?} at weight {}: check the name and the weights at {}",
+        listed(weights.iter().copied()),
+        google_font_page(family)
+    ))
+}
+
+pub(crate) fn google_font_page(family: &str) -> String {
+    format!("https://fonts.google.com/specimen/{}", family.replace(' ', "+"))
+}
+
+fn missing_face(family: &str, weight: u16, italic: bool, faces: &[Face]) -> Error {
+    let style = if italic { "italic " } else { "" };
+    let has = listed(faces.iter().filter(|face| face.italic == italic).map(|face| face.weight));
+    let has = if has.is_empty() { String::new() } else { format!("; it has {has}") };
+    Error::invalid(format!("Google Fonts has no {style}face of {family:?} at weight {weight}{has}"))
+}
+
+fn listed(weights: impl IntoIterator<Item = u16>) -> String {
+    weights.into_iter().map(|weight| weight.to_string()).collect::<Vec<_>>().join(", ")
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -865,6 +918,19 @@ mod tests {
         assert_eq!(faces[0].url, "https://fonts.gstatic.com/s/poppins/v24/a.ttf");
         assert_eq!((faces[1].weight, faces[1].italic), (700, true));
         assert_eq!(faces[1].url, "https://fonts.gstatic.com/s/poppins/v24/b.ttf");
+    }
+
+    #[test]
+    fn a_weight_google_fonts_lacks_is_an_error_that_names_the_weights_it_has() {
+        let face = |weight| Face { weight, italic: false, url: String::new() };
+        let error = missing_face("Noto Color Emoji", 700, false, &[face(400)]).to_string();
+        assert!(error.ends_with("has no face of \"Noto Color Emoji\" at weight 700; it has 400"), "{error}");
+        let refusal = || Error::invalid("https://fonts.googleapis.com/css2?family=X: HTTP 400");
+        let error = refused(refusal(), "Noto Color Emoji", &[600, 700]).to_string();
+        assert!(error.contains("has no \"Noto Color Emoji\" at weight 600, 700"), "{error}");
+        assert!(error.contains("https://fonts.google.com/specimen/Noto+Color+Emoji"), "{error}");
+        let offline = refused(Error::invalid("no network"), "Poppins", &[400]).to_string();
+        assert!(offline.ends_with("no network"), "{offline}");
     }
 
     #[test]

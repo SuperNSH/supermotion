@@ -1,0 +1,33 @@
+{
+  "$schema": "https://ui.shadcn.com/schema/registry-item.json",
+  "name": "zoom-callout",
+  "type": "registry:component",
+  "title": "Zoom callout",
+  "description": "A magnified inset of one region of the picture, joined to it by a line.",
+  "files": [
+    {
+      "path": "zoom-callout.tsx",
+      "type": "registry:component"
+    }
+  ],
+  "registryDependencies": [],
+  "meta": {
+    "version": "1.0.0",
+    "license": "MIT",
+    "maintainer": "supermotion",
+    "released": "2026-12-24",
+    "engine": "0.1.0",
+    "plain": [
+      "magnify part of the screen",
+      "zoom into a detail",
+      "make the small text bigger",
+      "magnifying glass effect"
+    ],
+    "technical": [
+      "magnified inset",
+      "detail callout",
+      "loupe"
+    ],
+    "example": "<ZoomCallout region={{ x: 0.1, y: 0.1, width: 0.25, height: 0.25 }} label=\"Detail\"><AbsoluteFill style={{ backgroundImage: \"linear-gradient(135deg, #0ea5e9, #101820 40%)\" }} /></ZoomCallout>"
+  }
+}

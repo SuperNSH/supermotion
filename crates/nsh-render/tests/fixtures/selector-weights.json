@@ -1,0 +1,14 @@
+[
+  {"shape":"ramp-up","start":0,"end":100,"total":5,"weights":[0.1,0.3,0.5,0.7,0.9]},
+  {"shape":"ramp-down","start":0,"end":100,"total":5,"weights":[0.9,0.7,0.5,0.3,0.1]},
+  {"shape":"ramp-down","start":0,"end":50,"total":4,"weights":[0.75,0.25,0,0]},
+  {"shape":"triangle","start":0,"end":100,"total":5,"weights":[0.2,0.6,1,0.6,0.2]},
+  {"shape":"round","start":0,"end":100,"total":5,"weights":[0.6,0.916515138991168,1,0.916515138991168,0.6]},
+  {"shape":"smooth","start":0,"end":100,"total":5,"weights":[0.09549150281252627,0.6545084971874737,1,0.6545084971874737,0.09549150281252627]},
+  {"shape":"square","start":25,"end":70,"total":5,"weights":[0,0.75,1,0.5,0]},
+  {"shape":"square","start":70,"end":25,"total":5,"weights":[0,0.75,1,0.5,0]},
+  {"shape":"ramp-up","start":50,"end":50,"total":4,"weights":[0,0,1,1]},
+  {"shape":"triangle","start":50,"end":50,"total":4,"weights":[0,0,0,0]},
+  {"shape":"ramp-up","start":0,"end":100,"total":5,"smoothness":50,"weights":[0,0.1,0.5,0.9,1]},
+  {"shape":"ramp-up","start":0,"end":100,"total":8,"easeHigh":100,"easeLow":100,"weights":[null,null,null,0.15625,0.84375,null,null,null]}
+]

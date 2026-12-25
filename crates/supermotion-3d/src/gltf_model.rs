@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use base64::Engine as _;
 use glam::{Mat4, Quat, Vec2, Vec3, Vec4};
@@ -633,7 +633,9 @@ fn collect_parts(
                 Some(skin) => skin_weights(&primitive, skin.index(), buffers, default.mesh.positions.len())?,
                 None => None,
             };
-            parts.push(AssetPart { look: default, variants, node: node.index(), skin, morph });
+            let morph = morph.map(|targets| MorphTargets { names: target_names(&mesh), ..targets });
+            let (skin, morph) = (skin.map(Arc::new), morph.map(Arc::new));
+            parts.push(AssetPart { look: default, variants, node: node.index(), skin, morph, bind: OnceLock::new() });
         }
     }
     Ok(())
@@ -775,11 +777,11 @@ fn primitive_mesh(
     let mesh = match normals {
         Some(normals) => {
             let normals = normals.into_iter().map(Vec3::from_array).collect();
-            Mesh { normals, positions, uvs, uvs1, colors, indices }
+            Mesh { normals, positions, uvs, uvs1, colors, indices, ..Mesh::default() }
         }
         None => {
             let normals = vec![Vec3::Y; positions.len()];
-            let smooth = Mesh { positions, normals, uvs, uvs1, colors, indices };
+            let smooth = Mesh { positions, normals, uvs, uvs1, colors, indices, ..Mesh::default() };
             smooth.check()?;
             flat_shaded(&smooth)
         }
@@ -842,7 +844,7 @@ fn morph_targets(
             }
         }
     }
-    Ok(Some(MorphTargets { positions, normals: normal_deltas, flat: gather.is_some() }))
+    Ok(Some(MorphTargets { names: Vec::new(), positions, normals: normal_deltas, flat: gather.is_some() }))
 }
 
 fn displacements(
@@ -888,6 +890,14 @@ fn gathered<T: Copy>(values: &[T], indices: &[u32], what: &str) -> Result<Vec<T>
             })
         })
         .collect()
+}
+
+fn target_names(mesh: &gltf::Mesh) -> Vec<String> {
+    let extras = mesh.extras().as_ref().and_then(|raw| serde_json::from_str::<Value>(raw.get()).ok());
+    let names = extras.as_ref().and_then(|extras| extras.get("targetNames")?.as_array());
+    let names: Option<Vec<String>> =
+        names.and_then(|names| names.iter().map(|name| name.as_str().map(str::to_owned)).collect());
+    names.unwrap_or_default()
 }
 
 fn mesh_morph_targets(mesh: &gltf::Mesh) -> Result<usize> {
@@ -2381,6 +2391,36 @@ mod tests {
         let both = load(&morph_quad(Some(json!([0.5, 0.25])), None, None))?;
         assert_eq!(both[0].mesh.positions[0], Vec3::new(-0.625, 0.75, 0.0), "weights scale each target");
         assert_eq!(both[0].mesh.normals, [Vec3::new(0.3, 0.0, 1.0).normalize(); 4]);
+        Ok(())
+    }
+
+    #[test]
+    fn given_morph_weights_replace_the_clip_for_those_targets_only() -> Result<()> {
+        let mut bin = Bin::new();
+        let primitive = morph_primitive(&mut bin);
+        let animations = morph_clips(&mut bin);
+        let mesh = json!({"primitives": [primitive], "extras": {"targetNames": ["Tall", "Wide"]}});
+        let asset = load_asset(&glb_of(bin, json!([{"mesh": 0}]), mesh, Some(json!(animations))))?;
+        use crate::model::{ClipLayer, Posing};
+        assert_eq!(asset.info()?.morphs, ["Tall", "Wide"]);
+        let pose = |clip: bool, weights: &[(&str, f32)]| {
+            let morphs: Vec<(String, f32)> = weights.iter().map(|&(key, value)| (key.to_owned(), value)).collect();
+            let layer = clip.then(|| ClipLayer::new(Selector::Name("Fade"), 1.0, false));
+            asset.pose(&Posing { layers: layer.as_slice(), morphs: &morphs, ..Posing::default() })
+        };
+        let corner = |clip, weights: &[(&str, f32)]| pose(clip, weights).map(|parts| parts[0].mesh.positions[0]);
+        let rest = Vec3::new(-0.5, 0.5, 0.0);
+        let tall = Vec3::new(0.0, 0.5, 0.0);
+        let wide = Vec3::new(-0.5, 0.0, 0.0);
+        near(corner(false, &[("Tall", 2.0)])?, rest + 2.0 * tall, "weight times delta, not clamped");
+        near(corner(false, &[("1", -1.0)])?, rest - wide, "an index names a target");
+        near(corner(true, &[])?, rest + tall + 0.5 * wide, "the clip alone");
+        near(corner(true, &[("Wide", 0.0)])?, rest + tall, "the other target keeps animating");
+        let message = error_of(pose(false, &[("smil", 1.0)]));
+        assert_eq!(message, "the model has no morph target \"smil\"; its targets are Tall, Wide");
+        assert!(error_of(pose(false, &[("2", 1.0)])).contains("no morph target \"2\""));
+        let unnamed = load_asset(&morph_quad(None, None, None))?;
+        assert_eq!(unnamed.info()?.morphs, ["0", "1"]);
         Ok(())
     }
 

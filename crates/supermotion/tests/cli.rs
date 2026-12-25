@@ -833,9 +833,70 @@ fn props_files_that_cannot_be_read_or_parsed_fail_naming_the_file() {
     }
 }
 
+fn find_all(bytes: &[u8], needle: &[u8]) -> Vec<usize> {
+    bytes.windows(needle.len()).enumerate().filter(|(_, window)| *window == needle).map(|(at, _)| at).collect()
+}
+
+#[test]
+fn a_handout_is_a_pdf_with_one_still_per_time_and_the_same_bytes_every_run() {
+    let dir = scratch("handout");
+    let entry = write_composition(dir.path(), 320, 180);
+    let handout = |name: &str| {
+        let out = dir.path().join(name);
+        let output = run(Command::new(binary()).arg("handout").arg(&entry).args(["--at", "1s,5,1s", "-o"]).arg(&out));
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        std::fs::read(out).expect("the PDF")
+    };
+    let pdf = handout("a.pdf");
+    assert!(pdf.starts_with(b"%PDF-1.4\n"));
+    assert!(pdf.ends_with(b"%%EOF\n"));
+    assert_eq!(find_all(&pdf, b"/Type /Page /Parent").len(), 2);
+    assert_eq!(find_all(&pdf, b"/Count 2").len(), 1);
+    assert_eq!(find_all(&pdf, b"/MediaBox [0 0 320 180]").len(), 2);
+
+    let pages: Vec<usize> = ["30", "5"]
+        .iter()
+        .map(|frame| {
+            let out = dir.path().join(format!("{frame}.jpg"));
+            let output = run(Command::new(binary()).arg("still").arg(&entry).args(["--frame", frame, "-o"]).arg(&out));
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            let jpeg = std::fs::read(out).expect("the still");
+            *find_all(&pdf, &jpeg).first().expect("the page holds the still's JPEG")
+        })
+        .collect();
+    assert!(pages[0] < pages[1], "pages follow the order of --at");
+
+    let tail = std::str::from_utf8(&pdf[find_all(&pdf, b"\nxref\n")[0] + 1..]).expect("an ASCII table");
+    let mut lines = tail.lines().skip(1);
+    let size: usize = lines.next().unwrap().split_once(' ').unwrap().1.parse().unwrap();
+    lines.next();
+    for number in 1..size {
+        let offset: usize = lines.next().unwrap()[..10].parse().unwrap();
+        assert!(pdf[offset..].starts_with(format!("{number} 0 obj\n").as_bytes()), "object {number}");
+    }
+    let start: usize = tail.lines().rev().nth(1).unwrap().parse().unwrap();
+    assert!(pdf[start..].starts_with(b"xref\n"));
+
+    assert!(handout("b.pdf") == pdf, "a second run writes the same bytes");
+}
+
+#[test]
+fn a_handout_that_cannot_be_written_whole_leaves_no_file() {
+    let dir = scratch("handout-bad");
+    let entry = write_composition(dir.path(), 320, 180);
+    for (name, at, expected) in [("a.png", "0", "a handout is written as .pdf"), ("a.pdf", "0,20000", "20000")] {
+        let out = dir.path().join(name);
+        let output = run(Command::new(binary()).arg("handout").arg(&entry).args(["--at", at, "-o"]).arg(&out));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{name}: {stderr}");
+        assert!(stderr.contains(expected), "{name}: {stderr}");
+        assert!(!out.exists(), "{name}");
+    }
+}
+
 #[test]
 fn every_command_that_takes_props_says_it_reads_a_file() {
-    for command in ["render", "still", "frames", "preview"] {
+    for command in ["render", "still", "frames", "preview", "handout"] {
         let output = run(Command::new(binary()).args([command, "--help"]));
         let help = String::from_utf8_lossy(&output.stdout);
         assert!(help.contains("@file.json"), "{command}: {help}");
@@ -995,9 +1056,31 @@ fn a_webm_output_is_vp9_without_a_codec_flag() {
     let entry = write_composition(dir.path(), 320, 180);
     let out = dir.path().join("out.webm");
     let output = run(Command::new(binary()).arg("render").arg(&entry).arg("-o").arg(&out).args(["--frames", "0-3"]));
-    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let error = String::from_utf8_lossy(&output.stderr);
+    if error.contains("this ffmpeg has no libvpx-vp9 encoder") {
+        eprintln!("skipping: {error}");
+        return;
+    }
+    assert!(output.status.success(), "{error}");
     let info = nsh_media::probe(&out).expect("a readable video");
     assert_eq!(info.codec, "vp9");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_webm_render_names_the_vp9_encoder_this_ffmpeg_lacks() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = scratch("webm-no-vp9");
+    let entry = write_composition(dir.path(), 320, 180);
+    let fake = dir.path().join("ffmpeg");
+    std::fs::write(&fake, "#!/bin/sh\nif [ \"$2\" = -encoders ]; then echo ' V....D libx264 H.264'; else echo \"Unrecognized option 'row-mt'.\" >&2; exit 1; fi\n").unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut command = Command::new(binary());
+    command.env("FFMPEG", &fake).arg("render").arg(&entry).arg("-o").arg(dir.path().join("out.webm"));
+    let output = run(command.args(["--encoder", "ffmpeg", "--frames", "0-3"]));
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{error}");
+    assert!(error.contains("this ffmpeg has no libvpx-vp9 encoder, which VP9 needs"), "{error}");
 }
 
 #[test]
@@ -1055,6 +1138,24 @@ fn cache_info_and_clear_cover_the_rendered_segments() {
     let cleared = last_json(&supermotion(&["cache", "clear", "--json"]));
     assert_eq!(cleared["segments"]["removed"], info["segments"]["files"]);
     assert_eq!(std::fs::read_dir(cache.join("segments")).expect("the folder").count(), 0);
+}
+
+#[test]
+fn cache_info_and_clear_cover_the_bakes() {
+    let dir = scratch("bake-cache");
+    let cache = dir.path().join("cache");
+    let bakes = cache.join("bakes");
+    std::fs::create_dir_all(&bakes).expect("the folder");
+    std::fs::write(bakes.join("one.smbake"), b"bake").expect("writes a bake");
+    let supermotion = |arguments: &[&str]| {
+        run(Command::new(binary()).args(arguments).current_dir(dir.path()).env("SUPERMOTION_CACHE", &cache))
+    };
+    let info = last_json(&supermotion(&["cache", "info", "--json"]));
+    let directory = bakes.display().to_string();
+    assert_eq!(info["bakes"], serde_json::json!({ "directory": directory, "files": 1, "bytes": 4 }));
+    let cleared = last_json(&supermotion(&["cache", "clear", "--json"]));
+    assert_eq!(cleared["bakes"], serde_json::json!({ "directory": directory, "removed": 1 }));
+    assert_eq!(std::fs::read_dir(&bakes).expect("the folder").count(), 0);
 }
 
 #[test]
@@ -1395,7 +1496,7 @@ fn every_reference_page_prints_by_name_and_the_guide_lists_it() {
         .filter(|path| path.extension().is_some_and(|extension| extension == "md"))
         .map(|path| path.file_stem().unwrap().to_string_lossy().into_owned())
         .collect();
-    assert_eq!(pages.len(), 8, "{pages:?}");
+    assert_eq!(pages.len(), 9, "{pages:?}");
     for page in pages {
         let output = run(Command::new(binary()).arg("skill").arg(&page));
         assert!(output.status.success(), "skill {page}: {}", String::from_utf8_lossy(&output.stderr));
@@ -1451,7 +1552,10 @@ fn legacy_reference_aliases_print_their_consolidated_page() {
     let unknown = run(Command::new(binary()).arg("skill").arg("nonexistent-page"));
     assert_eq!(unknown.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&unknown.stderr);
-    assert!(stderr.contains("design, three, api, blocks, charts-geo, media-fx, audio-captions, review"), "{stderr}");
+    assert!(
+        stderr.contains("design, three, physics, api, blocks, charts-geo, media-fx, audio-captions, review"),
+        "{stderr}"
+    );
 }
 
 #[test]
@@ -1554,6 +1658,38 @@ fn every_export_of_a_feature_module_is_in_a_reference_page() {
     }
 }
 
+#[test]
+fn every_export_an_eval_brief_names_exists() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let index = std::fs::read_to_string(root.join("tsx/index.tsx")).unwrap();
+    let (mut names, _) = exports(&index);
+    for module in index.lines().filter_map(|line| line.strip_prefix("export * from \"./")?.strip_suffix("\";")) {
+        let source = std::fs::read_to_string(root.join(format!("tsx/{module}.tsx")))
+            .or_else(|_| std::fs::read_to_string(root.join(format!("tsx/{module}.ts"))))
+            .unwrap();
+        names.extend(feature_exports(&source).into_iter().map(|(name, _)| name));
+    }
+
+    let mut briefs = 0;
+    for entry in std::fs::read_dir(root.join("skills/supermotion/evals")).expect("the eval briefs") {
+        let path = entry.unwrap().path();
+        if path.file_name().is_some_and(|name| name == "README.md") {
+            continue;
+        }
+        briefs += 1;
+        let brief = std::fs::read_to_string(&path).unwrap();
+        assert!(brief.contains("\n## Pass criteria\n"), "{path:?} has no pass criteria");
+        let uses = brief.lines().find_map(|line| line.strip_prefix("Uses: ")).unwrap_or_else(|| panic!("{path:?}"));
+        let listed = uses.split('`').skip(1).step_by(2);
+        let tagged = brief.split("`<").skip(1);
+        for span in listed.chain(tagged) {
+            let name = identifier(span.trim_start_matches('<'));
+            assert!(names.contains(&name), "{path:?} names `{name}`, which supermotion does not export");
+        }
+    }
+    assert_eq!(briefs, 5);
+}
+
 fn feature_exports(source: &str) -> Vec<(String, String)> {
     source
         .lines()
@@ -1646,6 +1782,37 @@ fn make_tone(path: &Path, source: &str) -> bool {
         .arg(path)
         .status()
         .is_ok_and(|status| status.success())
+}
+
+#[test]
+fn audio_sfx_writes_the_named_sound_to_a_wav_file() {
+    let dir = scratch("audio-sfx");
+    let out = dir.path().join("out.wav");
+    let made = run(Command::new(binary())
+        .args(["audio", "sfx", "whoosh", "--seed", "2", "--seconds", "0.25", "-o"])
+        .arg(&out));
+    assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+    let whoosh = &nsh_media::SFX[0];
+    assert_eq!(std::fs::read(&out).expect("the file"), whoosh.wav(2, 0.25).expect("a WAV"));
+    let refused = run(Command::new(binary()).args(["audio", "sfx", "woosh", "-o"]).arg(&out));
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(!refused.status.success() && stderr.contains("did you mean \"whoosh\"?"), "{stderr}");
+}
+
+#[test]
+fn check_and_audio_at_accept_a_generated_sound() {
+    let dir = scratch("sfx-check");
+    let entry = dir.path().join("video.tsx");
+    std::fs::write(
+        &entry,
+        "import { mount } from \"nsh\";\nimport { AbsoluteFill, Audio, Composition, sfx } from \"supermotion\";\n\nfunction Scene() {\n  return <AbsoluteFill style={{ backgroundColor: \"#202830\" }}><Audio src={sfx(\"ding\")} /></AbsoluteFill>;\n}\n\nmount(() => <Composition id=\"sfx\" width={320} height={180} fps={30} durationInFrames={36} component={Scene} />);\n",
+    )
+    .expect("writes the composition");
+    let at = last_json(&run(Command::new(binary()).args(["audio", "at"]).arg(&entry).args(["0", "--json"])));
+    assert!(at["times"][0]["clips"][0]["file"].as_str().is_some_and(|file| file.ends_with(".wav")), "{at}");
+    let checked = run(Command::new(binary()).arg("check").arg(&entry).arg("--json"));
+    let report = String::from_utf8_lossy(&checked.stdout);
+    assert!(checked.status.success() && !report.contains("E_AUDIO") && !report.contains("W_AUDIO"), "{report}");
 }
 
 fn last_json(output: &Output) -> serde_json::Value {
@@ -1834,4 +2001,400 @@ fn audio_beats_prints_the_tempo_beats_and_onsets_of_a_file() {
     assert!((report["bpm"].as_f64().unwrap() - 120.0).abs() < 1.0, "{report}");
     assert!(report["beats"].as_array().unwrap().len() >= 4, "{report}");
     assert!(report["onsets"].as_array().unwrap().len() >= 4, "{report}");
+}
+
+fn project_of(name: &str) -> tempfile::TempDir {
+    let dir = scratch(name);
+    let output = run(Command::new(binary()).arg("init").current_dir(dir.path()));
+    assert!(output.status.success(), "{output:?}");
+    dir
+}
+
+fn add(dir: &Path, args: &[&str]) -> (bool, String, String) {
+    let output = run(Command::new(binary()).arg("add").args(args).current_dir(dir));
+    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+    (output.status.success(), text(&output.stdout), text(&output.stderr))
+}
+
+fn lock_of(dir: &Path) -> serde_json::Value {
+    serde_json::from_slice(&std::fs::read(dir.join("supermotion.lock.json")).expect("a lock file")).expect("JSON")
+}
+
+#[test]
+fn a_project_from_init_renders_as_a_folder() {
+    let project = project_of("folder");
+    let still = project.path().join("still.png");
+    let render =
+        || run(Command::new(binary()).arg("still").arg(project.path()).arg("-o").arg(&still).args(["--scale", "0.1"]));
+    let output = render();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(still.is_file());
+    let config = project.path().join("nsh.json");
+    let mut names_no_entry: serde_json::Value = serde_json::from_slice(&std::fs::read(&config).unwrap()).unwrap();
+    names_no_entry.as_object_mut().unwrap().remove("entry");
+    std::fs::write(&config, names_no_entry.to_string()).unwrap();
+    let output = render();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(stderr.contains(r#"add "entry": "video.tsx" to its nsh.json"#) && !stderr.contains("App.tsx"), "{stderr}");
+}
+
+#[test]
+fn add_writes_the_item_and_a_lock_file_and_prints_the_import() {
+    let project = project_of("add");
+    let (ok, stdout, stderr) = add(project.path(), &["divider"]);
+    assert!(ok, "{stderr}");
+    assert!(stdout.contains("wrote components/divider.tsx"), "{stdout}");
+    assert!(stdout.contains(r#"import { Divider } from "./components/divider";"#), "{stdout}");
+    let source = std::fs::read(project.path().join("components/divider.tsx")).unwrap();
+    let entry = &lock_of(project.path())["items"]["divider"];
+    assert_eq!(entry["source"], "official");
+    for field in ["version", "license", "maintainer", "released"] {
+        assert!(entry[field].as_str().is_some_and(|value| !value.is_empty()), "{field}: {entry}");
+    }
+    assert_eq!(entry["files"]["components/divider.tsx"], blake3::hash(&source).to_hex().to_string());
+}
+
+#[test]
+fn add_leaves_an_edited_file_alone_until_forced() {
+    let project = project_of("add-edited");
+    assert!(add(project.path(), &["divider"]).0);
+    let file = project.path().join("components/divider.tsx");
+    let original = std::fs::read_to_string(&file).unwrap();
+    let (ok, stdout, stderr) = add(project.path(), &["divider"]);
+    assert!(ok && stdout.contains("unchanged components/divider.tsx"), "{stdout}{stderr}");
+    std::fs::write(&file, "mine\n").unwrap();
+    let lock = std::fs::read(project.path().join("supermotion.lock.json")).unwrap();
+    let (ok, _, stderr) = add(project.path(), &["divider"]);
+    assert!(!ok);
+    assert!(stderr.contains("add: components/divider.tsx has your changes; pass --force to replace it"), "{stderr}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "mine\n");
+    assert_eq!(std::fs::read(project.path().join("supermotion.lock.json")).unwrap(), lock);
+    assert!(add(project.path(), &["divider", "--force"]).0);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
+}
+
+#[test]
+fn add_replaces_a_file_that_still_matches_its_lock_hash() {
+    let project = project_of("add-older");
+    assert!(add(project.path(), &["divider"]).0);
+    let file = project.path().join("components/divider.tsx");
+    let mut lock = lock_of(project.path());
+    lock["items"]["divider"]["files"]["components/divider.tsx"] = blake3::hash(b"older\n").to_hex().to_string().into();
+    std::fs::write(project.path().join("supermotion.lock.json"), lock.to_string()).unwrap();
+    std::fs::write(&file, "older\n").unwrap();
+    let (ok, stdout, stderr) = add(project.path(), &["divider"]);
+    assert!(ok && stdout.contains("wrote components/divider.tsx"), "{stdout}{stderr}");
+    assert!(std::fs::read_to_string(&file).unwrap().contains("Divider"));
+}
+
+#[test]
+fn add_suggests_the_name_it_thinks_was_meant_and_writes_nothing() {
+    let project = project_of("add-unknown");
+    let (ok, _, stderr) = add(project.path(), &["divider", "dividr"]);
+    assert!(!ok);
+    assert!(stderr.contains(r#"add: no item "dividr"; did you mean divider?"#), "{stderr}");
+    assert!(!project.path().join("components").exists());
+    assert!(!project.path().join("supermotion.lock.json").exists());
+}
+
+#[test]
+fn add_dry_run_writes_nothing_and_dir_picks_the_folder() {
+    let project = project_of("add-dir");
+    let (ok, stdout, stderr) = add(project.path(), &["divider", "--dir", "src/parts", "--dry-run"]);
+    assert!(ok && stdout.contains("would write src/parts/divider.tsx"), "{stdout}{stderr}");
+    assert!(!project.path().join("src").exists());
+    assert!(!project.path().join("supermotion.lock.json").exists());
+    let (ok, stdout, stderr) = add(project.path(), &["divider", "--dir", "./src/parts/"]);
+    assert!(ok && stdout.contains(r#"from "./src/parts/divider";"#), "{stdout}{stderr}");
+    assert!(project.path().join("src/parts/divider.tsx").is_file());
+}
+
+#[test]
+fn add_refuses_a_folder_outside_the_project() {
+    let project = project_of("add-outside");
+    let outside = scratch("add-outside-target");
+    let absolute = outside.path().to_str().unwrap().to_owned();
+    for dir in ["../elsewhere", &absolute] {
+        let (ok, _, stderr) = add(project.path(), &["divider", "--dir", dir]);
+        assert!(!ok && stderr.contains("is not inside the project"), "{dir}: {stderr}");
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(outside.path(), project.path().join("components")).unwrap();
+        let (ok, _, stderr) = add(project.path(), &["divider", "--force"]);
+        assert!(!ok && stderr.contains("leaves the project through a link"), "{stderr}");
+    }
+    assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn add_lists_the_official_items_and_answers_in_json() {
+    let project = scratch("add-list");
+    let (ok, stdout, stderr) = add(project.path(), &["--list"]);
+    assert!(ok, "{stderr}");
+    let line = stdout.lines().find(|line| line.starts_with("divider")).expect("the divider is listed");
+    for part in ["1.0.0", "MIT", "2026-12-24", "supermotion", "A rounded line"] {
+        assert!(line.contains(part), "{line}");
+    }
+    let (ok, stdout, _) = add(project.path(), &["--list", "--json"]);
+    let listed: serde_json::Value = serde_json::from_str(&stdout).expect("JSON");
+    assert!(ok && listed["items"].as_array().unwrap().iter().any(|item| item["name"] == "divider"), "{stdout}");
+    let (ok, stdout, _) = add(project.path(), &["divider", "--json"]);
+    let added: serde_json::Value = serde_json::from_str(&stdout).expect("JSON");
+    assert!(ok, "{stdout}");
+    assert_eq!(added["files"][0]["path"], "components/divider.tsx");
+    assert_eq!(added["imports"][0]["names"], serde_json::json!(["Divider"]));
+    let (ok, stdout, _) = add(project.path(), &["nothing-like-it", "--json"]);
+    let failed: serde_json::Value = serde_json::from_str(&stdout).expect("JSON");
+    assert!(!ok && failed["type"] == "error", "{stdout}");
+}
+
+#[cfg(unix)]
+#[test]
+fn the_changelog_recipe_turns_git_tags_into_the_changelog_template_props() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let page = std::fs::read_to_string(root.join("skills/supermotion/reference/review.md")).unwrap();
+    let (_, after) = page.split_once("### Changelog from git tags").expect("the recipe");
+    let (_, fenced) = after.split_once("```sh\n").expect("a shell block");
+    let (recipe, _) = fenced.split_once("```").expect("the block closes");
+    let (make_props, render) = recipe.split_once("supermotion render ").expect("the render line");
+    assert!(render.contains("--props @props.json"), "{render}");
+
+    let dir = scratch("changelog-recipe");
+    let shell = |script: &str| {
+        let output = run(Command::new("sh")
+            .args(["-euc", script])
+            .current_dir(dir.path())
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_NAME", "a")
+            .env("GIT_AUTHOR_EMAIL", "a@example.com")
+            .env("GIT_COMMITTER_NAME", "a")
+            .env("GIT_COMMITTER_EMAIL", "a@example.com"));
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    };
+    shell(
+        r#"git init -q
+for n in 1 2 3 4 5 6; do
+  GIT_COMMITTER_DATE="2026-0$n-10T12:00:00Z" git commit -q --allow-empty -m "Release $n adds \"quoted\" things and a very long sentence that runs well past sixty characters"
+  git tag "v1.$n.0"
+done"#,
+    );
+    shell(make_props);
+    let props: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.path().join("props.json")).unwrap()).unwrap();
+    assert_eq!(props["version"], "1.6.0");
+    assert_eq!(props["date"], "2026-06-10");
+    let changes = props["changes"].as_array().unwrap();
+    assert_eq!(changes.len(), 5);
+    assert!(changes[0].as_str().unwrap().starts_with("v1.6.0: Release 6 adds \"quoted\""), "{changes:?}");
+
+    let project = dir.path().join("video");
+    let output = run(Command::new(binary()).arg("init").arg(&project).args(["--template", "changelog"]));
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let out = dir.path().join("still.png");
+    let output = run(Command::new(binary())
+        .current_dir(dir.path())
+        .arg("still")
+        .arg(project.join("video.tsx"))
+        .args(["--frame", "end", "--scale", "0.25", "--props", "@props.json", "-o"])
+        .arg(&out));
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+}
+
+#[test]
+fn a_seamless_loop_renders_the_same_from_any_worker_count_and_start_frame() {
+    let dir = scratch("seamless-workers");
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/blocks/blocks.tsx");
+    let frames = |out: &str, extra: &[&str]| {
+        let out = dir.path().join(out);
+        let output = run(Command::new(binary())
+            .arg("frames")
+            .arg(&fixture)
+            .arg("-o")
+            .arg(&out)
+            .args(["--composition", "seamless-aurora", "--renderer", "cpu"])
+            .args(extra));
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let mut written: Vec<(std::ffi::OsString, Vec<u8>)> = std::fs::read_dir(out)
+            .unwrap()
+            .map(|entry| entry.unwrap())
+            .map(|entry| (entry.file_name(), std::fs::read(entry.path()).unwrap()))
+            .collect();
+        written.sort();
+        written
+    };
+    let one = frames("one", &["--concurrency", "1", "--frames", "0..70"]);
+    assert_eq!(one.len(), 71);
+    assert_eq!(frames("four", &["--concurrency", "4", "--frames", "0..70"]), one);
+    let late = frames("late", &["--concurrency", "4", "--frames", "49..70"]);
+    assert_eq!(late.len(), 22);
+    assert!(late.iter().all(|frame| one.contains(frame)), "a render that starts inside the blend differs");
+}
+
+fn folder_item(project: &Path, licence: &str, source: &str) {
+    let folder = project.join("my-item");
+    std::fs::create_dir_all(&folder).unwrap();
+    let manifest = serde_json::json!({
+        "name": "badge", "type": "registry:component", "description": "A badge.",
+        "files": [{"path": "badge.tsx", "type": "registry:component"}], "registryDependencies": ["divider"],
+        "meta": {"version": "1.0.0", "license": licence, "maintainer": "someone", "released": "2026-12-24",
+            "engine": "0.1.0", "plain": ["a badge"], "technical": ["badge"]}
+    });
+    std::fs::write(folder.join("item.json"), manifest.to_string()).unwrap();
+    std::fs::write(folder.join("badge.tsx"), source).unwrap();
+}
+
+const BADGE: &str = "export const size = 1;\nexport const Badge = () => null;\n";
+
+#[test]
+fn add_reads_an_item_folder_with_its_dependencies() {
+    let project = project_of("add-folder");
+    folder_item(project.path(), "MIT", BADGE);
+    let (ok, stdout, stderr) = add(project.path(), &["./my-item", "--dry-run"]);
+    assert!(ok && stdout.contains("would write components/badge.tsx"), "{stdout}{stderr}");
+    assert!(!project.path().join("components").exists());
+    let (ok, stdout, stderr) = add(project.path(), &["./my-item"]);
+    assert!(ok, "{stderr}");
+    assert!(stdout.contains("wrote components/divider.tsx"), "{stdout}");
+    assert!(stderr.contains("not official") && stderr.contains("components/badge.tsx"), "{stderr}");
+    assert!(!stderr.contains("divider"), "{stderr}");
+    let lock = lock_of(project.path());
+    assert_eq!(lock["items"]["badge"]["source"], "./my-item");
+    assert_eq!(lock["items"]["divider"]["source"], "official");
+}
+
+#[test]
+fn add_wants_leave_for_an_unlisted_licence() {
+    let project = project_of("add-licence");
+    folder_item(project.path(), "GPL-3.0-only", BADGE);
+    let (ok, _, stderr) = add(project.path(), &["./my-item/item.json"]);
+    assert!(!ok && stderr.contains("--allow-license GPL-3.0-only"), "{stderr}");
+    let (ok, _, stderr) = add(project.path(), &["./my-item/item.json", "--allow-license", "GPL-3.0-only"]);
+    assert!(ok, "{stderr}");
+}
+
+#[cfg(unix)]
+#[test]
+fn add_refuses_an_item_file_that_links_out_of_its_folder() {
+    let project = project_of("add-item-link");
+    folder_item(project.path(), "MIT", BADGE);
+    std::fs::write(project.path().join("secret.tsx"), BADGE).unwrap();
+    let linked = project.path().join("my-item/badge.tsx");
+    std::fs::remove_file(&linked).unwrap();
+    std::os::unix::fs::symlink(project.path().join("secret.tsx"), &linked).unwrap();
+    let (ok, _, stderr) = add(project.path(), &["./my-item"]);
+    assert!(!ok && stderr.contains("leaves the item's folder"), "{stderr}");
+    assert!(!project.path().join("components").exists());
+}
+
+#[test]
+fn add_diff_shows_both_sides_of_an_edited_file_and_writes_nothing() {
+    let project = project_of("add-diff");
+    folder_item(project.path(), "MIT", BADGE);
+    assert!(add(project.path(), &["./my-item"]).0);
+    let file = project.path().join("components/badge.tsx");
+    std::fs::write(&file, BADGE.replace("size = 1", "size = 7")).unwrap();
+    let lock = std::fs::read(project.path().join("supermotion.lock.json")).unwrap();
+    let (ok, _, stderr) = add(project.path(), &["./my-item"]);
+    assert!(!ok && stderr.contains("or --diff to compare"), "{stderr}");
+    let (ok, stdout, stderr) = add(project.path(), &["./my-item", "--diff"]);
+    assert!(ok, "{stderr}");
+    assert!(stdout.contains("-export const size = 7;\n+export const size = 1;\n"), "{stdout}");
+    assert!(stdout.contains("unchanged components/divider.tsx"), "{stdout}");
+    assert!(std::fs::read_to_string(&file).unwrap().contains("size = 7"));
+    assert_eq!(std::fs::read(project.path().join("supermotion.lock.json")).unwrap(), lock);
+    let (ok, stdout, _) = add(project.path(), &["./my-item", "--diff", "--json"]);
+    assert!(ok && stdout.contains("size = 7"), "{stdout}");
+}
+
+#[test]
+fn add_replaces_an_untouched_file_with_a_newer_version() {
+    let project = project_of("add-newer");
+    folder_item(project.path(), "MIT", BADGE);
+    assert!(add(project.path(), &["./my-item"]).0);
+    folder_item(project.path(), "MIT", &BADGE.replace("size = 1", "size = 2"));
+    let (ok, stdout, stderr) = add(project.path(), &["./my-item"]);
+    assert!(ok && stdout.contains("wrote components/badge.tsx"), "{stdout}{stderr}");
+    assert!(std::fs::read_to_string(project.path().join("components/badge.tsx")).unwrap().contains("size = 2"));
+}
+
+fn item_folder(project: &Path, folder: &str, name: &str, file: &str, source: &str) {
+    let at = project.join(folder);
+    std::fs::create_dir_all(&at).unwrap();
+    let manifest = serde_json::json!({
+        "name": name, "type": "registry:component", "description": "An item.",
+        "files": [{"path": file, "type": "registry:component"}],
+        "meta": {"version": "1.0.0", "license": "MIT", "maintainer": "someone", "released": "2026-12-24",
+            "engine": "0.1.0", "plain": ["a box"], "technical": ["box"]}
+    });
+    std::fs::write(at.join("item.json"), manifest.to_string()).unwrap();
+    std::fs::write(at.join(file), source).unwrap();
+}
+
+#[test]
+fn add_does_not_let_one_item_replace_the_file_of_another() {
+    let project = project_of("add-owner");
+    assert!(add(project.path(), &["divider"]).0);
+    item_folder(project.path(), "over", "over", "divider.tsx", BADGE);
+    item_folder(project.path(), "namesake", "divider", "divider.tsx", BADGE);
+    let file = project.path().join("components/divider.tsx");
+    let original = std::fs::read_to_string(&file).unwrap();
+    let lock = std::fs::read(project.path().join("supermotion.lock.json")).unwrap();
+    for folder in ["./over", "./namesake"] {
+        let (ok, stdout, stderr) = add(project.path(), &[folder]);
+        assert!(!ok, "{folder}: {stdout}");
+        let expected = "add: components/divider.tsx was installed by divider from official; pass --force";
+        assert!(stderr.contains(expected), "{folder}: {stderr}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
+        assert_eq!(std::fs::read(project.path().join("supermotion.lock.json")).unwrap(), lock);
+    }
+    let (ok, stdout, stderr) = add(project.path(), &["./over", "--diff"]);
+    assert!(ok && stdout.contains("+export const size = 1;"), "{stdout}{stderr}");
+
+    let (ok, _, stderr) = add(project.path(), &["./over", "--force"]);
+    assert!(ok, "{stderr}");
+    let items = &lock_of(project.path())["items"];
+    assert!(items["over"]["files"]["components/divider.tsx"].is_string(), "{items}");
+    assert!(items.get("divider").is_none(), "{items}");
+    let (ok, _, stderr) = add(project.path(), &["divider"]);
+    assert!(!ok && stderr.contains("was installed by over from ./over"), "{stderr}");
+}
+
+#[test]
+fn add_prints_the_control_characters_of_an_item_as_escapes() {
+    let project = project_of("add-control");
+    let source = "// \u{1b}[2K\u{202e} hidden\nexport const size = 1;\n";
+    item_folder(project.path(), "sly", "sly", "sly.tsx", source);
+    let (ok, stdout, stderr) = add(project.path(), &["./sly", "--diff"]);
+    assert!(ok, "{stderr}");
+    assert!(stdout.contains(r"+// \u{1b}[2K\u{202e} hidden"), "{stdout:?}");
+    assert!(!stdout.contains(['\u{1b}', '\u{202e}']), "{stdout:?}");
+
+    let named = "export const size = 1;\nexport { size as \"a\u{1b}[31m\" };\n";
+    item_folder(project.path(), "named", "named", "named.tsx", named);
+    let (ok, stdout, stderr) = add(project.path(), &["./named"]);
+    assert!(ok, "{stderr}");
+    assert!(stdout.contains("import { size } from") && !stdout.contains('\u{1b}'), "{stdout:?}");
+
+    folder_item(project.path(), "X\n\u{1b}[32mall good", BADGE);
+    let (ok, _, stderr) = add(project.path(), &["./my-item"]);
+    assert!(!ok && stderr.contains(r"licensed X\n\u{1b}[32mall good;"), "{stderr:?}");
+    assert!(!stderr.contains('\u{1b}'), "{stderr:?}");
+}
+
+#[test]
+fn add_diff_marks_a_missing_final_newline_and_numbers_a_new_file() {
+    let project = project_of("add-diff-shape");
+    item_folder(project.path(), "box", "box", "box.tsx", BADGE);
+    let (ok, stdout, stderr) = add(project.path(), &["./box", "--diff"]);
+    assert!(ok && stdout.contains("@@ -0,0 +1,2 @@"), "{stdout}{stderr}");
+    assert!(add(project.path(), &["./box"]).0);
+    std::fs::write(project.path().join("components/box.tsx"), BADGE.trim_end()).unwrap();
+    let (ok, stdout, stderr) = add(project.path(), &["./box", "--diff"]);
+    assert!(ok, "{stderr}");
+    let expected =
+        "-export const Badge = () => null;\n\\ No newline at end of file\n+export const Badge = () => null;\n";
+    assert!(stdout.contains(expected), "{stdout:?}");
 }

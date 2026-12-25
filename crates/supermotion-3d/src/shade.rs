@@ -5,18 +5,20 @@ use glam::{Vec2, Vec3};
 
 use crate::env_map::EnvMap;
 use crate::error::Result;
-use crate::scene::{Environment, Light, LightKind, rect_area_basis};
+use crate::raster::sample_texture;
+use crate::scene::{Environment, Light, LightKind, Texture, rect_area_basis};
 use crate::shadow::{self, LightShadow};
 
 #[derive(Clone, Copy, Debug)]
-struct RectArea {
-    position: Vec3,
-    radiance: Vec3,
-    right: Vec3,
-    up: Vec3,
-    forward: Vec3,
-    half_width: f32,
-    half_height: f32,
+pub(crate) struct RectArea {
+    pub(crate) position: Vec3,
+    pub(crate) radiance: Vec3,
+    pub(crate) right: Vec3,
+    pub(crate) up: Vec3,
+    pub(crate) forward: Vec3,
+    pub(crate) half_width: f32,
+    pub(crate) half_height: f32,
+    shadow: Option<usize>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -30,7 +32,7 @@ impl Direct {
     fn shadow(self) -> Option<usize> {
         match self {
             Self::Sun { shadow, .. } | Self::Local { shadow, .. } => shadow,
-            Self::RectArea(_) => None,
+            Self::RectArea(rect) => rect.shadow,
         }
     }
 }
@@ -40,6 +42,21 @@ struct Spot {
     axis: Vec3,
     cos_outer: f32,
     cos_inner: f32,
+    gobo: Option<u32>,
+}
+
+impl Spot {
+    fn image_uv(self, from_light: Vec3) -> Option<Vec2> {
+        let along = from_light.dot(self.axis);
+        if along <= 0.0 {
+            return None;
+        }
+        let right = self.axis.cross(shadow::stable_up(self.axis)).normalize_or(Vec3::X);
+        let up = right.cross(self.axis);
+        let half_width = along * (1.0 - self.cos_outer * self.cos_outer).max(0.0).sqrt() / self.cos_outer;
+        let across = Vec2::new(from_light.dot(right), -from_light.dot(up));
+        Some(across / (2.0 * half_width) + 0.5)
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -74,6 +91,9 @@ pub(crate) struct Surface {
     pub ao: f32,
     pub receive_shadow: bool,
     pub transmission: f32,
+    pub subsurface: f32,
+    pub subsurface_color: Vec3,
+    pub thickness: f32,
 }
 
 impl Surface {
@@ -105,6 +125,7 @@ pub(crate) struct Lighting {
     env_sin: f32,
     sh: [Vec3; 9],
     shadows: Vec<LightShadow>,
+    gobos: Vec<Arc<Texture>>,
 }
 
 impl Lighting {
@@ -115,6 +136,7 @@ impl Lighting {
         env_intensity: f32,
         env_rotation: f32,
         shadows: Vec<LightShadow>,
+        gobos: Vec<Arc<Texture>>,
     ) -> Result<Self> {
         let mut direct = Vec::new();
         let mut hemispheres = Vec::new();
@@ -145,8 +167,8 @@ impl Lighting {
                 }),
                 LightKind::Spot { cone_degrees } => {
                     let (cos_outer, cos_inner) = light.cone_cosines(cone_degrees);
-                    let spot =
-                        Spot { axis: (light.target - light.position).normalize_or(Vec3::NEG_Y), cos_outer, cos_inner };
+                    let axis = (light.target - light.position).normalize_or(Vec3::NEG_Y);
+                    let spot = Spot { axis, cos_outer, cos_inner, gobo: light.gobo };
                     direct.push(Direct::Local {
                         position: light.position,
                         radiance,
@@ -165,6 +187,7 @@ impl Lighting {
                         forward,
                         half_width,
                         half_height,
+                        shadow,
                     }));
                 }
             }
@@ -180,11 +203,73 @@ impl Lighting {
             env_sin: env_rotation.sin(),
             sh: env_map.map_or_else(|| project(environment), |map| map.sh),
             shadows,
+            gobos,
         })
     }
 
     fn rotate_env(&self, d: Vec3) -> Vec3 {
         Vec3::new(d.x * self.env_cos - d.z * self.env_sin, d.y, d.x * self.env_sin + d.z * self.env_cos)
+    }
+
+    pub(crate) fn delta_light(&self, index: usize, position: Vec3) -> Option<(Vec3, f32, Vec3)> {
+        let light = &self.direct[index];
+        let reach = match *light {
+            Direct::Local { position: source, .. } => source.distance(position),
+            _ => f32::INFINITY,
+        };
+        direct_terms(light, position)
+            .map(|(to_light, radiance)| (to_light, reach, radiance * self.pattern(light, position)))
+    }
+
+    pub(crate) fn lamp_position(&self, index: usize) -> Option<Vec3> {
+        match self.direct[index] {
+            Direct::Local { position, .. } => Some(position),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn rect_light(&self, index: usize) -> Option<RectArea> {
+        match self.direct[index] {
+            Direct::RectArea(rect) => Some(rect),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn matte_fill(&self, direction: Vec3) -> Vec3 {
+        self.hemispheres.iter().fold(self.ambient, |fill, hemisphere| {
+            fill + hemisphere.ground.lerp(hemisphere.sky, 0.5 * direction.dot(hemisphere.up) + 0.5)
+        })
+    }
+
+    pub(crate) fn sun(&self) -> Option<(Vec3, Vec3)> {
+        self.direct.iter().find_map(|light| match *light {
+            Direct::Sun { to_light, radiance, .. } => Some((to_light, radiance)),
+            _ => None,
+        })
+    }
+
+    pub(crate) fn fill(&self) -> Vec3 {
+        let matte = self.matte_fill(Vec3::Y);
+        if self.environment == Environment::None || self.env_intensity <= 0.0 {
+            return matte;
+        }
+        matte + irradiance(&self.sh, self.rotate_env(Vec3::Y)).max(Vec3::ZERO) / PI * self.env_intensity
+    }
+
+    pub(crate) fn sky_is_dark(&self) -> bool {
+        self.environment == Environment::None || self.env_intensity <= 0.0
+    }
+
+    pub(crate) fn sky_radiance(&self, direction: Vec3) -> Vec3 {
+        if self.sky_is_dark() {
+            return Vec3::ZERO;
+        }
+        let direction = self.rotate_env(direction);
+        let radiance = match &self.env_map {
+            Some(map) => map.sample(direction, 0.0),
+            None => sky(self.environment, direction, 0.0),
+        };
+        radiance * self.env_intensity
     }
 
     pub(crate) fn shadow_mask(&self, position: Vec3, normal: Vec3) -> f32 {
@@ -198,7 +283,57 @@ impl Lighting {
         mask
     }
 
+    fn pattern(&self, light: &Direct, position: Vec3) -> Vec3 {
+        match *light {
+            Direct::Local { position: source, spot: Some(spot), .. } => self.thrown(spot, position - source),
+            _ => Vec3::ONE,
+        }
+    }
+
+    fn thrown(&self, spot: Spot, from_light: Vec3) -> Vec3 {
+        let Some(image) = spot.gobo.and_then(|index| self.gobos.get(index as usize)) else {
+            return Vec3::ONE;
+        };
+        spot.image_uv(from_light).map_or(Vec3::ZERO, |uv| sample_texture(image, uv).truncate())
+    }
+
+    fn subsurface(&self, surface: &Surface, eye: Vec3) -> Vec3 {
+        if surface.subsurface <= 0.0 {
+            return Vec3::ZERO;
+        }
+        let view = (eye - surface.position).normalize_or(Vec3::Z);
+        let through = (-4.0 * surface.thickness).exp2();
+        let mut light_in = Vec3::ZERO;
+        for light in &self.direct {
+            let (to_light, radiance) = match *light {
+                Direct::RectArea(rect) => {
+                    let offset = rect.position - surface.position;
+                    let distance2 = offset.length_squared().max(1e-4);
+                    let to_light = offset / distance2.sqrt();
+                    let area = 4.0 * rect.half_width * rect.half_height;
+                    let solid_angle = (area * to_light.dot(-rect.forward).max(0.0) / distance2).min(2.0 * PI);
+                    (to_light, rect.radiance * solid_angle)
+                }
+                _ => match direct_terms(light, surface.position) {
+                    Some((to_light, radiance)) => (to_light, radiance * self.pattern(light, surface.position)),
+                    None => continue,
+                },
+            };
+            let nl = surface.normal.dot(to_light);
+            let wrapped = ((nl + 0.5) / 1.5).max(0.0) - nl.max(0.0);
+            let facing = view.dot(-to_light).max(0.0);
+            let behind = 0.5 * (-nl).max(0.0) + 0.5 * (facing * facing) * (facing * facing);
+            light_in += radiance * (wrapped + through * behind);
+        }
+        let scale = surface.subsurface * (1.0 - surface.metalness) * (1.0 - surface.transmission) / PI;
+        light_in * surface.albedo * surface.subsurface_color * scale
+    }
+
     pub(crate) fn shade(&self, surface: &Surface, eye: Vec3) -> Vec3 {
+        self.shade_coated(surface, eye) + self.subsurface(surface, eye)
+    }
+
+    fn shade_coated(&self, surface: &Surface, eye: Vec3) -> Vec3 {
         if surface.clearcoat <= 0.0 || surface.coat_normal == surface.normal {
             return self.shade_lobes(surface, eye, 1.0);
         }
@@ -293,7 +428,14 @@ impl Lighting {
                     irid_ior,
                     irid_thickness,
                 };
-                color += shade_rect_area(rect, &params);
+                let lit = shade_rect_area(rect, &params);
+                let visibility = match rect.shadow {
+                    Some(slot) if surface.receive_shadow && lit != Vec3::ZERO => {
+                        self.shadows[slot].factor(surface.position, normal)
+                    }
+                    _ => 1.0,
+                };
+                color += lit * visibility;
                 continue;
             }
             let Some((to_light, radiance)) = direct_terms(light, surface.position) else {
@@ -303,6 +445,7 @@ impl Lighting {
             if nl <= 0.0 {
                 continue;
             }
+            let radiance = radiance * self.pattern(light, surface.position);
             let visibility = match light.shadow() {
                 Some(slot) if surface.receive_shadow => self.shadows[slot].factor(surface.position, normal),
                 _ => 1.0,
@@ -684,14 +827,14 @@ fn shade_rect_area(rect: RectArea, s: &ShadePoint) -> Vec3 {
     (diffuse + specular_total) * rect.radiance
 }
 
-fn charlie_d(nh: f32, inv_alpha: f32) -> f32 {
+pub(crate) fn charlie_d(nh: f32, inv_alpha: f32) -> f32 {
     let cos2h = nh * nh;
     let sin2h = (1.0 - cos2h).max(0.0078125);
     let d = (2.0 + inv_alpha) * sin2h.powf(inv_alpha * 0.5) / (2.0 * PI);
     if d.is_finite() { d } else { 0.0 }
 }
 
-fn sheen_vis(nl: f32, nv: f32) -> f32 {
+pub(crate) fn sheen_vis(nl: f32, nv: f32) -> f32 {
     1.0 / (4.0 * (nl + nv - nl * nv).max(0.1))
 }
 
@@ -776,12 +919,12 @@ fn smoothstep(edge0: f32, edge1: f32, value: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
-fn ggx(nh: f32, alpha2: f32) -> f32 {
+pub(crate) fn ggx(nh: f32, alpha2: f32) -> f32 {
     let denominator = nh * nh * (alpha2 - 1.0) + 1.0;
     alpha2 / (PI * denominator * denominator).max(1e-7)
 }
 
-fn smith(nl: f32, nv: f32, alpha2: f32) -> f32 {
+pub(crate) fn smith(nl: f32, nv: f32, alpha2: f32) -> f32 {
     let lambda_v = nl * (nv * nv * (1.0 - alpha2) + alpha2).sqrt();
     let lambda_l = nv * (nl * nl * (1.0 - alpha2) + alpha2).sqrt();
     0.5 / (lambda_v + lambda_l).max(1e-7)
@@ -814,7 +957,7 @@ fn smith_aniso(at: f32, ab: f32, tv: f32, bv: f32, tl: f32, bl: f32, nv: f32, nl
     if vis.is_finite() { vis } else { 0.0 }
 }
 
-fn env_brdf(roughness: f32, nv: f32) -> glam::Vec2 {
+pub(crate) fn env_brdf(roughness: f32, nv: f32) -> glam::Vec2 {
     let r = glam::Vec4::new(-1.0, -0.0275, -0.572, 0.022) * roughness + glam::Vec4::new(1.0, 0.0425, 1.04, -0.04);
     let a004 = (r.x * r.x).min((-9.28 * nv).exp2()) * r.x + r.y;
     glam::Vec2::new(-1.04 * a004 + r.z, 1.04 * a004 + r.w)
@@ -868,7 +1011,7 @@ fn softbox(direction: Vec3, basis: &SoftboxBasis, blur: f32) -> f32 {
     su * sv * hemi * energy
 }
 
-fn sky(environment: Environment, direction: Vec3, roughness: f32) -> Vec3 {
+pub(crate) fn sky(environment: Environment, direction: Vec3, roughness: f32) -> Vec3 {
     let up = direction.y.clamp(-1.0, 1.0);
     let blur_exp = 1.0 / (1.0 + roughness * roughness * 14.0);
     let lobe = |axis: Vec3, power: f32| {

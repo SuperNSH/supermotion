@@ -19,6 +19,7 @@ Plan the film before writing a single line of TSX. Read `reference/design.md` fo
    - Technical / explainer / data: `swiss-precision`, `drafting-vellum`, `atelier-bloom`
    - High-energy / vertical / print: `kinetic-broadcast`, `risograph-cobalt`, `neobrutal-zine`, `tactile-candy`
 4. **Keep holds gently alive.** Primary headlines and cards settle cleanly at full fps with `spring({ ..., config: theme.motion.enterSpring })` or `Easing.out(Easing.cubic)` — never `posterize` on primary entrances. Once settled, keep subtle secondary life running (gliding `<Code activeLine>`, pulsing status dot, thin progress hairline, ticking counter, or slow ambient float).
+5. **Stop for approval.** Show the beat sheet and wait before writing TSX, unless you were told to run unattended.
 
 ### Never Ship This
 
@@ -98,17 +99,27 @@ const PLINTH_TOP = 0.25;
 
 ## 3. The Loop, Six Hard TSX Rules & Key Gotchas
 
+### Search Before You Build
+Before writing a component, effect or 3D setting by hand, search for it in plain words: `supermotion find "shiny metal"` (MCP `find`). Add `--need "..."` for each further thing. Then `supermotion show NAME` (MCP `show`) prints the import, the props or keys with their types or a function's parameters, an example and the guide page.
+
+- `Not supported: ...` means supermotion does not do it. Say so, offer the nearest thing the answer names, and never fake the feature or claim it works.
+- `No match` only means the words missed. Try other words, or read `supermotion find --list`.
+
 ### The Loop
-1. **Scaffold:** `supermotion init my-video [--template NAME] [--format 16:9|9:16|1:1] [--style STYLE]`. (`supermotion init --list` lists all 20 templates.)
-2. **Verify mount:** `supermotion compositions my-video/video.tsx` must print your composition id (it does not run component bodies).
-3. **Check & storyboard:** Run `supermotion check my-video/video.tsx` (fix all `MOTION_E*` errors) and `supermotion strip my-video/video.tsx -o out/board.png --every 1s --cols 6`.
-4. **Inspect key stills:** Run `mkdir -p out` first (renders never create parent folders), then:
-   `supermotion still my-video/video.tsx --frame 0,45,end -o out/still.png --renderer gpu`
-   Read every PNG. Check margins, contrast, overlap, and 3D floor contact before rendering video.
-5. **Final render:** Always pass `--renderer gpu` when a GPU is available:
+1. **Storyboard, then stop:** write the beat sheet (Section 1, Plan First), one line per beat with its seconds, the words on screen, the picture and the sound. Show it and wait for approval before writing TSX. Do not stop only if you were told to run unattended.
+2. **Scaffold:** `supermotion init my-video [--template NAME] [--format 16:9|9:16|1:1] [--style STYLE]`. (`supermotion init --list` lists all 23 templates.)
+   **Ready-made pieces:** `supermotion add --list`, then `supermotion add <name>` copies the source into `components/` to edit (`reference/blocks.md`).
+3. **Verify mount:** `supermotion compositions my-video/video.tsx` must print your composition id (it does not run component bodies).
+4. **Check:** `supermotion check my-video/video.tsx`. Fix every `MOTION_E*` error and fix or explain every warning.
+5. **One still per beat:** run `mkdir -p out` first (renders never create parent folders). Pick for each beat a time where it has settled, then pass those times in place of `0,2s,end`:
+   `supermotion strip my-video/video.tsx --at 0,2s,end -o out/beats.png`
+   `supermotion still my-video/video.tsx --frame 0,2s,end -o out/still.png --renderer gpu`
+   The stills are written as `out/still-00000.png` and so on, named by frame.
+6. **Reviewer pass:** give the beat sheet and the stills to a second agent; without one, do a separate second pass over the PNG files. For each still the reviewer answers the seven questions of `supermotion skill review` (Section 2 there) and marks each problem P0, P1 or P2. Also check margins, contrast, overlap and 3D floor contact. Fix, run `check` again and review the new stills. Repeat at most twice, then report what is still open.
+7. **Final render:** pass `--renderer gpu` when a GPU is available:
    `supermotion render my-video/video.tsx -o out/video.mp4 --renderer gpu`
    Alpha: `--codec prores4444 -o out/x.mov` or `--codec vp9 -o out/x.webm` (`background="transparent"`). GIF: `--scale 0.5 --fps 30` (50 fps max).
-6. **Verify output:** `supermotion inspect out/video.mp4` and `supermotion audio analyze my-video/video.tsx`. When matching a reference, `supermotion diff out/video.mp4 ref.mp4` names the worst frame; judge only on individual full-res `[nsh | ref]` pairs (Section 9.6), never a 16-tile strip.
+8. **Verify output:** `supermotion inspect out/video.mp4` and, when the video has sound, `supermotion audio analyze my-video/video.tsx`. When matching a reference, `supermotion diff out/video.mp4 ref.mp4` names the worst frame; judge only on individual full-res `[nsh | ref]` pairs (Section 9.6), never a 16-tile strip.
 
 ### Six Hard TSX Rules
 1. **`frame()` is an accessor, not a number.** Components execute once at mount. Call `frame()` inside JSX or inside functions JSX reads. `const f = frame()` at the top of a component freezes at frame 0 forever.
@@ -136,9 +147,10 @@ Run `supermotion skill <page>` or read `skills/supermotion/reference/<page>.md`.
 |---|---|
 | `design` | Story beats, spec constants, 10-style token matrix (`STYLE_IDS`), grid/margins, typography scale, motion physics, genre playbooks, anti-slop checklist, reverse-engineering a reference video (in-between frames per window, 5-question motion check, 1:1 frame pairs; grids are for boundaries only) |
 | `three` | 3D scenes (`Scene3D`, `Mesh`, `Text3D`, glTF), primitive axes (`torus` XZ!), resting-on-plinth `y` contact math, `EL 16°–22°` camera framing, physical lights, `projectToScreen` callouts; §7 external assets: Sculta CAD `.glb` + blueprint `.svg`, Baku headless Blender `.glb` + Cycles RGBA passes, Bob `.pipe` CAD/path-traced `.glb` + `.png`, glTF transmission → real refraction |
+| `physics` | Things that fall, pile up, swing and collide: `physics()` rigid bodies, joints, motors, sound on impact, cloth that can tear, soft ropes, jellies, balloons, wind |
 | `api` | Full index API & types, `Composition`, `Sequence`, `Loop`, `Freeze`, `series`, `transitionSeries`, `spring`, `interpolate`, `keyframes`, `useTimeline`, `Camera`, `MagicMove`/`TextMorph`, `Schema`, `batch`, `mcp`, Remotion migration |
 | `blocks` | `<BrowserFrame theme>`, `<PhoneFrame>`, hairline `<StatCard>`, `<CodeWindow>`/`<Code activeLine>`, `<Terminal>`, `<Tex>`/`<TexWrite>`, `<NumberWheel>`, `<FitText>`, `<AnimatedText>`, `<RollingText>`, all UI blocks |
 | `charts-geo` | Compact responsive `<BarChart>`, `<LineChart>`, `<AreaChart>`, `<PieChart>`, `<RaceChart>`, `<Gauge>`, `<WorldMap>` (incl. microstates `SG`/`HK`), `<Globe>`, `<MapRoute>`, `<FlowChart>`, `<Sankey>`, `<Gantt>`, diagrams |
 | `media-fx` | `<Video>`, `<Img>`, `<AnimatedImage>`, `<Effects split>`, `<Fx.*>` (incl. `.cube` LUT), `<Glass>`, `<Loupe>`, `<Layer>`, `<Reveal>`, `<ClipTo>`, `<GlossyJelly>`, `<GooeyMorph>`, `<GlassPill>`, `<BlurRevealText>`, `<Svg>` (reactive `src` + Skia `svg::Dom`), `<Path>`, `<Morph>`, `nsh-webgpu` `<Canvas>`, `<Lottie>` |
-| `audio-captions` | `<Audio duckUnderVoice>`, `<Narration>`, `supermotion voice`/`transcribe`, `useAudioData`/`useWaveform`/`useBeats`, `<Spectrum>`, `<Waveform>`, `<Captions preset="glass">`, SRT/VTT/Whisper/ElevenLabs |
-| `review` | `check` (`MOTION_E/W` codes), `still`, `strip --onion`, `timeline`, `inspect`, `diff`, `audio analyze\|at\|beats`, 7-question director audit, `--renderer gpu`, codecs/output, 5 bundled OFL fonts, native studio and its keys, 20 templates |
+| `audio-captions` | `<Audio duckUnderVoice>`, `<Narration>`, `supermotion voice`/`transcribe`/`lipsync`, `useAudioData`/`useWaveform`/`useBeats`, `<Spectrum>`, `<Waveform>`, `<Captions preset="glass">`, SRT/VTT/Whisper/ElevenLabs |
+| `review` | `check` (`MOTION_E/W` codes), `still`, `strip --onion`, `timeline`, `inspect`, `diff`, `audio analyze\|at\|beats`, 7-question director audit, `--renderer gpu`, codecs/output, 5 bundled OFL fonts, native studio and its keys, 23 templates |

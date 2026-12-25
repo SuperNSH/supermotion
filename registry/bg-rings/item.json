@@ -1,0 +1,33 @@
+{
+  "$schema": "https://ui.shadcn.com/schema/registry-item.json",
+  "name": "bg-rings",
+  "type": "registry:component",
+  "title": "Expanding rings background",
+  "description": "Rings rippling out from the middle, or a sweeping radar.",
+  "files": [
+    {
+      "path": "bg-rings.tsx",
+      "type": "registry:component"
+    }
+  ],
+  "registryDependencies": [],
+  "meta": {
+    "version": "1.0.0",
+    "license": "MIT",
+    "maintainer": "supermotion",
+    "released": "2026-12-25",
+    "engine": "0.1.0",
+    "plain": [
+      "circles spreading out",
+      "radar screen background",
+      "water ripple rings",
+      "sonar sweep"
+    ],
+    "technical": [
+      "concentric rings",
+      "radar sweep",
+      "seamless loop"
+    ],
+    "example": "<BgRings variant=\"radar\" />"
+  }
+}

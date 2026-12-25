@@ -1,4 +1,4 @@
-import { host, signal } from "nsh";
+import { effect, host, signal } from "nsh";
 import { isLive } from "./host";
 
 const entries = new Map<string, () => unknown>();
@@ -29,11 +29,48 @@ export function useKit<T>(name: string, args: Record<string, unknown>, fallback:
   };
 }
 
+export function useKitLive<T>(name: string, args: () => Record<string, unknown>, fallback: T): () => T {
+  if (isLive()) return () => fallback;
+  const value = signal<unknown>(undefined);
+  let asked: string | undefined;
+  effect(() => {
+    const payload = args();
+    const key = JSON.stringify(payload);
+    if (key === asked) return;
+    asked = key;
+    kitCall(name, payload).then(
+      (answer) => {
+        if (key === asked) value.set(answer);
+      },
+      (reason: unknown) =>
+        host.post("supermotion:cancel-render", { message: reason instanceof Error ? reason.message : String(reason) }),
+    );
+  });
+  return () => {
+    const answer = value();
+    return answer === undefined ? fallback : (answer as T);
+  };
+}
+
 export async function readGzipText(assetPath: string): Promise<string> {
   if (typeof assetPath !== "string" || assetPath.length === 0) {
     throw new Error(`readGzipText: assetPath must be a non-empty string, got ${JSON.stringify(assetPath)}`);
   }
   return kitCall<string>("read-gzip-text", { src: assetPath });
+}
+
+export function useTextFile(src: string): () => string | null {
+  if (typeof src !== "string" || src.length === 0) {
+    throw new Error(`useTextFile: src must be a non-empty string, got ${JSON.stringify(src)}`);
+  }
+  return useKit<string | null>("read-text-file", { src }, null);
+}
+
+export function useCsv(src: string): () => Record<string, string | number | boolean>[] | null {
+  if (typeof src !== "string" || src.length === 0) {
+    throw new Error(`useCsv: src must be a non-empty string, got ${JSON.stringify(src)}`);
+  }
+  return useKit<Record<string, string | number | boolean>[] | null>("read-csv", { src }, null);
 }
 
 export function useGzipText(assetPath: string): () => string | null {

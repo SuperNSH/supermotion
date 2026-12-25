@@ -4,6 +4,15 @@ export type FbmOptions = { octaves?: number; lacunarity?: number; gain?: number;
 
 export type WiggleOptions = { freq?: number; amp?: number; seed?: number };
 
+export type Seed = string | number;
+
+export type FieldSpec =
+  | { type: "wind"; x: number; y: number; z?: number }
+  | { type: "noise"; scale: number; strength: number; speed?: number; seed?: Seed }
+  | { type: "vortex" | "point"; x: number; y: number; z?: number; strength: number; radius: number };
+
+export type Field = (x: number, y: number, z: number, time: number) => { x: number; y: number; z: number };
+
 export type Random = {
   next(): number;
   int(min: number, max: number): number;
@@ -57,6 +66,8 @@ const OFF_LATTICE_PHASE = (Math.sqrt(5) - 1) / 2;
 const permutations = new Map<number, number[]>();
 
 const MAX_SEED = 0xffffffff;
+
+const CURL_STEP = 1e-4;
 
 function requireSeed(name: string, seed: number): number {
   if (!Number.isInteger(seed) || seed < 0 || seed > MAX_SEED) {
@@ -157,8 +168,12 @@ export function noise3D(x: number, y: number, z: number, seed: number = 0): numb
   return lerp(w, plane0, plane1);
 }
 
-function seedOf(name: string, seed: string | number): number {
+function seedOf(name: string, seed: Seed): number {
   return typeof seed === "string" ? hashSeed(seed) : requireSeed(name, seed);
+}
+
+function requireFinite(name: string, argument: string, value: unknown): void {
+  if (!Number.isFinite(value)) throw new Error(`${name}: ${argument} must be a finite number, got ${shownNumber(value)}`);
 }
 
 export function noise4D(seed: string | number, x: number, y: number, z: number, w: number): number {
@@ -249,5 +264,122 @@ export function createRandom(seed: string | number): Random {
       const v = next();
       return mean + deviation * Math.sqrt(-2 * Math.log(u)) * Math.cos(2 * Math.PI * v);
     },
+  };
+}
+
+export function curlNoise2D(x: number, y: number, options: { z?: number; seed?: Seed } = {}): { x: number; y: number } {
+  const z = options.z ?? 0;
+  requireFinite("curlNoise2D", "x", x);
+  requireFinite("curlNoise2D", "y", y);
+  requireFinite("curlNoise2D", "z", z);
+  const seed = seedOf("curlNoise2D", options.seed ?? 0);
+  const h = CURL_STEP;
+  return {
+    x: (noise3D(x, y + h, z, seed) - noise3D(x, y - h, z, seed)) / (2 * h),
+    y: -(noise3D(x + h, y, z, seed) - noise3D(x - h, y, z, seed)) / (2 * h),
+  };
+}
+
+export function curlNoise3D(x: number, y: number, z: number, seed: Seed = 0): { x: number; y: number; z: number } {
+  requireFinite("curlNoise3D", "x", x);
+  requireFinite("curlNoise3D", "y", y);
+  requireFinite("curlNoise3D", "z", z);
+  const a = seedOf("curlNoise3D", seed);
+  const b = hashSeed(`${seed}:1`);
+  const c = hashSeed(`${seed}:2`);
+  const h = CURL_STEP;
+  const dx = (s: number) => (noise3D(x + h, y, z, s) - noise3D(x - h, y, z, s)) / (2 * h);
+  const dy = (s: number) => (noise3D(x, y + h, z, s) - noise3D(x, y - h, z, s)) / (2 * h);
+  const dz = (s: number) => (noise3D(x, y, z + h, s) - noise3D(x, y, z - h, s)) / (2 * h);
+  return { x: dy(c) - dz(b), y: dz(a) - dx(c), z: dx(b) - dy(a) };
+}
+
+export function worley2D(x: number, y: number, seed: Seed = 0): { f1: number; f2: number; id: number } {
+  requireFinite("worley2D", "x", x);
+  requireFinite("worley2D", "y", y);
+  const base = hashSeed(seedOf("worley2D", seed));
+  const xi = Math.floor(x);
+  const yi = Math.floor(y);
+  let f1 = Infinity;
+  let f2 = Infinity;
+  let id = 0;
+  for (let cy = yi - 2; cy <= yi + 2; cy++) {
+    for (let cx = xi - 2; cx <= xi + 2; cx++) {
+      const cell = hashSeed((hashSeed((base ^ cx) >>> 0) ^ cy) >>> 0);
+      const next = mulberry32(cell);
+      const dx = cx + next() - x;
+      const dy = cy + next() - y;
+      const distance = Math.sqrt(dx * dx + dy * dy);
+      if (distance < f1) {
+        f2 = f1;
+        f1 = distance;
+        id = cell;
+      } else if (distance < f2) {
+        f2 = distance;
+      }
+    }
+  }
+  return { f1, f2, id };
+}
+
+function fieldPart(spec: FieldSpec, index: number): Field {
+  const need = (argument: string, value: unknown) => requireFinite("fieldOf", `specs[${index}].${argument}`, value);
+  switch (spec.type) {
+    case "wind": {
+      const { x, y, z = 0 } = spec;
+      need("x", x);
+      need("y", y);
+      need("z", z);
+      return () => ({ x, y, z });
+    }
+    case "noise": {
+      const { scale, strength, speed = 0 } = spec;
+      need("scale", scale);
+      need("strength", strength);
+      need("speed", speed);
+      const seed = seedOf("fieldOf", spec.seed ?? 0);
+      return (x, y, _z, time) => {
+        const curl = curlNoise2D(x * scale, y * scale, { z: time * speed, seed });
+        return { x: curl.x * strength, y: curl.y * strength, z: 0 };
+      };
+    }
+    case "vortex":
+    case "point": {
+      const { type, x: cx, y: cy, z: cz = 0, strength, radius } = spec;
+      need("x", cx);
+      need("y", cy);
+      need("z", cz);
+      need("strength", strength);
+      if (!Number.isFinite(radius) || radius <= 0) {
+        throw new Error(`fieldOf: specs[${index}].radius must be a positive number, got ${shownNumber(radius)}`);
+      }
+      return (x, y, z) => {
+        const dx = x - cx;
+        const dy = y - cy;
+        const dz = type === "point" ? z - cz : 0;
+        const d = Math.sqrt(dx * dx + dy * dy + dz * dz);
+        if (d === 0 || d >= radius) return { x: 0, y: 0, z: 0 };
+        const pull = (strength * (1 - d / radius)) / d;
+        return type === "point" ? { x: -dx * pull, y: -dy * pull, z: -dz * pull } : { x: -dy * pull, y: dx * pull, z: 0 };
+      };
+    }
+    default:
+      throw new Error(
+        `fieldOf: specs[${index}].type must be "wind", "noise", "vortex" or "point", got ${(spec as { type: unknown }).type}`,
+      );
+  }
+}
+
+export function fieldOf(specs: readonly FieldSpec[]): Field {
+  const parts = specs.map(fieldPart);
+  return (x, y, z, time) => {
+    const sum = { x: 0, y: 0, z: 0 };
+    for (const part of parts) {
+      const at = part(x, y, z, time);
+      sum.x += at.x;
+      sum.y += at.y;
+      sum.z += at.z;
+    }
+    return sum;
   };
 }

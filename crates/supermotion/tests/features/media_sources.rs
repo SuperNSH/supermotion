@@ -88,6 +88,13 @@ fn an_hdr_clip_is_tone_mapped_the_same_for_any_worker_count_and_can_be_left_alon
     assert!(one == six, "the worker count changes the picture");
     let white = centre(&one[5]);
     assert!(white[0] > 205 && white[0] < 245, "203 nits shows as {white:?}");
+    // Scene3D's operators at 1.0, sRGB encoded: ACES gives 0.6191 and Khronos Neutral 0.8691.
+    for (operator, level) in [("aces", 206), ("neutral", 240)] {
+        let scene = format!(r#"<Video muted toneMapping="{operator}" src={{clip}} style={{box}} />"#);
+        let entry = write_entry(dir.path(), imports, &scene);
+        let shown = centre(&frames(&entry, &dir.path().join(operator), 4)[5]);
+        assert!(shown.iter().all(|value| value.abs_diff(level) <= 2), "{operator} shows 203 nits as {shown:?}");
+    }
     let plain = write_entry(dir.path(), imports, r#"<Video muted toneMapping="none" src={clip} style={box} />"#);
     let stored = centre(&frames(&plain, &dir.path().join("plain"), 4)[5]);
     assert!(is_near(stored, [148; 3]), "the stored number shows as {stored:?}");

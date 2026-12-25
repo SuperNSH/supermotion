@@ -88,6 +88,9 @@ impl AssetResolver {
         if src.starts_with("data:") {
             return None;
         }
+        if src.starts_with("sfx:") {
+            return crate::materialized::sfx_file(src).ok();
+        }
         if remote::is_remote(src) {
             return remote::fetch(src).ok();
         }

@@ -10,16 +10,23 @@ use glam::Vec2;
 use nsh_render::{FontRegistry, SharedGpuContext, TextureSource, rasterize_svg};
 use nsh_scene::{
     DisplayItem, DisplayList,
-    display::{ImageItem, PixelBytes, Pixels, Size},
+    display::{ImageItem, PixelBytes, Pixels, Rect, Size},
 };
 use rustc_hash::FxHashMap;
 use serde_json::Value;
 use supermotion_3d::{
     Assets, EnvMap, Lut3D, Mesh, MeshCache, MeshKey, ModelAsset, ModelInfo, ModelPart, Scene, SvgEmbed, Texture,
-    gpu::GpuRenderer,
+    Window, bake::Bake, gpu::GpuRenderer,
 };
 
-use crate::{Error, assets::AssetResolver, kit::SharedFonts, render::Renderer, render::resolve_media};
+use crate::{
+    Crop, Error,
+    assets::AssetResolver,
+    kit::SharedFonts,
+    render::Renderer,
+    render::resolve_media,
+    review::{Edges, placed},
+};
 
 pub(crate) const CARRIER: &str = "asset:/.supermotion-3d/";
 pub(crate) const RESOLVED: &str = "supermotion-3d:";
@@ -55,7 +62,7 @@ struct GpuPictures {
 #[derive(Clone)]
 enum StoredScene {
     Single(Arc<str>),
-    Multi(Arc<[Arc<str>]>),
+    Blurred { whole: Arc<str>, subframes: Arc<[Arc<str>]> },
 }
 
 struct LazyScene {
@@ -73,6 +80,13 @@ impl LazyScene {
     fn get(&self, gpu: Option<&SharedGpuContext>) -> Result<Arc<[Arc<Scene>]>, String> {
         let cell = if gpu.is_some() { &self.parsed_gpu } else { &self.parsed_cpu };
         cell.get_or_init(|| parse_stored(&self.stored, &self.assets, gpu)).clone()
+    }
+
+    fn get_traced(&self) -> Result<Arc<[Arc<Scene>]>, String> {
+        self.get(None).or_else(|error| match self.parsed_gpu.get() {
+            Some(Ok(scenes)) if traced(scenes) => Ok(scenes.clone()),
+            _ => Err(error),
+        })
     }
 
     fn get_prepared_gpu(&self) -> Result<Arc<[Arc<Scene>]>, String> {
@@ -96,21 +110,21 @@ fn parse_stored(
                 .map_err(|error| error.message().to_owned())?;
             Ok(Arc::from([scene]))
         }
-        StoredScene::Multi(descriptions) => {
-            let mut parsed_cache: FxHashMap<&str, Arc<Scene>> = FxHashMap::default();
-            let mut scenes = Vec::with_capacity(descriptions.len());
-            for description in descriptions.iter() {
-                if let Some(existing) = parsed_cache.get(description.as_ref()) {
-                    scenes.push(existing.clone());
-                    continue;
+        StoredScene::Blurred { whole, subframes } => {
+            let mut parsed: FxHashMap<&str, Arc<Scene>> = FxHashMap::default();
+            let mut scene_of = |description| {
+                if let Some(existing) = parsed.get(description) {
+                    return Ok(existing.clone());
                 }
-                let scene = supermotion_3d::parse_scene(description, &mut loader)
-                    .map(Arc::new)
-                    .map_err(|error| error.message().to_owned())?;
-                parsed_cache.insert(description.as_ref(), scene.clone());
-                scenes.push(scene);
-            }
-            Ok(Arc::from(scenes))
+                let scene = Arc::new(supermotion_3d::parse_scene(description, &mut loader)?);
+                parsed.insert(description, scene.clone());
+                Ok(scene)
+            };
+            subframes
+                .iter()
+                .map(|description| scene_of(description).or_else(|_: supermotion_3d::Error| scene_of(whole)))
+                .collect::<supermotion_3d::Result<_>>()
+                .map_err(|error| error.message().to_owned())
         }
     }
 }
@@ -155,7 +169,7 @@ pub(crate) fn prepare_list(list: &DisplayList, gpu: Option<&SharedGpuContext>) -
             .filter(|(held, _)| held.upgrade().is_some_and(|held| Arc::ptr_eq(&held, pixels)))
             .map(|(_, picture)| picture.clone());
         if let Some(picture) = picture
-            && let Err(message) = picture.scene.get(gpu)
+            && let Err(message) = prepare_picture(&picture, pixels, gpu)
         {
             failure = Some(Error::invalid(message));
         }
@@ -164,6 +178,17 @@ pub(crate) fn prepare_list(list: &DisplayList, gpu: Option<&SharedGpuContext>) -
         Some(error) => Err(error),
         None => Ok(()),
     }
+}
+
+fn prepare_picture(picture: &GpuPicture, pixels: &Pixels, gpu: Option<&SharedGpuContext>) -> Result<(), String> {
+    if traced(&picture.scene.get(gpu)?) {
+        pixels.rgba.load()?;
+    }
+    Ok(())
+}
+
+fn traced(scenes: &[Arc<Scene>]) -> bool {
+    scenes.iter().any(|scene| scene.traced_path().is_some())
 }
 
 pub(crate) struct ThreeTextures;
@@ -177,6 +202,9 @@ impl TextureSource for ThreeTextures {
             .get(&(Arc::as_ptr(pixels) as usize))
             .filter(|(held, _)| held.upgrade().is_some_and(|held| Arc::ptr_eq(&held, pixels)))
             .map(|(_, picture)| picture.clone())?;
+        if picture.scene.get_prepared_gpu().is_ok_and(|scenes| traced(&scenes)) {
+            return None;
+        }
         Some(picture.texture.get_or_init(|| render_on_gpu(&picture, shared)).clone())
     }
 }
@@ -525,15 +553,12 @@ impl ThreeScenes {
         Ok(hash)
     }
 
-    pub(crate) fn store_slot_scenes(&self, id: &str, scenes: &[&str]) -> Result<String, Error> {
-        if scenes.is_empty() || scenes.len() > MAX_MOTION_BLUR_SAMPLES {
+    pub(crate) fn store_blurred_slot(&self, id: &str, scenes: &[&str]) -> Result<String, Error> {
+        let samples = scenes.len().saturating_sub(1);
+        if samples == 0 || samples > MAX_MOTION_BLUR_SAMPLES {
             return Err(Error::invalid(format!(
-                "Scene3D: motionBlur samples must be a whole number from 1 to {MAX_MOTION_BLUR_SAMPLES}, got {}",
-                scenes.len()
+                "Scene3D: motionBlur samples must be a whole number from 1 to {MAX_MOTION_BLUR_SAMPLES}, got {samples}"
             )));
-        }
-        if scenes.len() == 1 || scenes.iter().all(|scene| *scene == scenes[0]) {
-            return self.store_slot(id, scenes[0]);
         }
         let mut hasher = blake3::Hasher::new();
         hasher.update(b"supermotion-3d:mb\0");
@@ -565,7 +590,9 @@ impl ThreeScenes {
             };
             interned.push(shared);
         }
-        state.slots.insert(id.to_owned(), (hash.clone(), StoredScene::Multi(Arc::from(interned))));
+        let whole = interned.remove(0);
+        let stored = StoredScene::Blurred { whole, subframes: Arc::from(interned) };
+        state.slots.insert(id.to_owned(), (hash.clone(), stored));
         Ok(hash)
     }
 
@@ -582,6 +609,10 @@ impl ThreeScenes {
         self.scene_assets.store_outline(contours)
     }
 
+    pub(crate) fn model_parts(&self, src: &str) -> supermotion_3d::Result<Vec<ModelPart>> {
+        self.scene_assets.model_asset(src)?.evaluate(None, 0.0, false)
+    }
+
     pub(crate) fn model_info(&self, src: &str) -> supermotion_3d::Result<ModelInfo> {
         self.scene_assets.model_asset(src)?.info()
     }
@@ -591,16 +622,20 @@ impl ThreeScenes {
         self.lock().descriptions.len()
     }
 
-    pub(crate) fn resolve(&self, list: &mut DisplayList) -> Result<(), Error> {
+    pub(crate) fn resolve(&self, list: &mut DisplayList, crop: Option<Crop>) -> Result<(), Error> {
         let pixel_ratio = list.pixel_ratio();
+        let mut views = crop.map(|crop| cropped_views(list, crop)).unwrap_or_default().into_iter();
         let mut failure = None;
-        list.visit_mut(&mut |item| {
+        list.visit_top_and_nested_mut(&mut |item, nested| {
             if let DisplayItem::Image(image) = item
-                && failure.is_none()
                 && image.key.starts_with(CARRIER)
-                && let Err(error) = self.resolve_image(image, pixel_ratio)
             {
-                failure = Some(error);
+                let view = if nested { None } else { views.next().flatten() };
+                if failure.is_none()
+                    && let Err(error) = self.resolve_image(image, pixel_ratio, view)
+                {
+                    failure = Some(error);
+                }
             }
         });
         match failure {
@@ -613,7 +648,7 @@ impl ThreeScenes {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn resolve_image(&self, image: &mut ImageItem, pixel_ratio: f32) -> Result<(), Error> {
+    fn resolve_image(&self, image: &mut ImageItem, pixel_ratio: f32, view: Option<Edges>) -> Result<(), Error> {
         if image.rect.width <= 0.0 || image.rect.height <= 0.0 {
             if let Some(token) = picture_hash(&image.key) {
                 let slot_key = slot_token(token);
@@ -631,8 +666,9 @@ impl ThreeScenes {
             rest.split_once('/').ok_or_else(|| Error::invalid("a 3D picture has no scene hash and size"))?;
         let (width, height) = parse_size(size)?;
         let (width, height) = (device_pixels(width, pixel_ratio), device_pixels(height, pixel_ratio));
-        let (hash, pixels) = self.resolve_picture(token, width, height)?;
-        image.key = Arc::from(format!("{RESOLVED}{hash}@{width}x{height}"));
+        let window = view.and_then(|view| window_of(view, image.rect, (width, height)));
+        let (hash, pixels) = self.resolve_picture(token, width, height, window)?;
+        image.key = Arc::from(format!("{RESOLVED}{}", picture_key(&hash, width, height, window)));
         image.natural_size = Some(Size::new(width as f32, height as f32));
         image.pixels = Some(pixels);
         Ok(())
@@ -640,10 +676,16 @@ impl ThreeScenes {
 
     #[cfg(test)]
     fn picture(&self, token: &str, width: u32, height: u32) -> Result<Arc<Pixels>, Error> {
-        self.resolve_picture(token, width, height).map(|(_, pixels)| pixels)
+        self.resolve_picture(token, width, height, None).map(|(_, pixels)| pixels)
     }
 
-    fn resolve_picture(&self, token: &str, width: u32, height: u32) -> Result<(String, Arc<Pixels>), Error> {
+    fn resolve_picture(
+        &self,
+        token: &str,
+        width: u32,
+        height: u32,
+        window: Option<Window>,
+    ) -> Result<(String, Arc<Pixels>), Error> {
         let mut guard = self.lock();
         let state = &mut *guard;
         let slot_key = slot_token(token);
@@ -652,7 +694,7 @@ impl ThreeScenes {
             None => (token.to_owned(), None),
         };
         state.descriptions.touch(&hash);
-        let key = format!("{hash}@{width}x{height}");
+        let key = picture_key(&hash, width, height, window);
         if let Some(pixels) = state.rendered.get(&key) {
             return Ok((hash, pixels.clone()));
         }
@@ -663,17 +705,13 @@ impl ThreeScenes {
         let (rendering, cpu_renders) = (self.rendering.clone(), self.cpu_renders.clone());
         let on_cpu = scene.clone();
         let rgba = PixelBytes::lazy(move || {
-            let scenes = on_cpu.get(None)?;
+            let scenes = on_cpu.get_traced()?;
             cpu_renders.fetch_add(1, Ordering::Relaxed);
             let busy = rendering.fetch_add(1, Ordering::Relaxed) + 1;
             let cores = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
             let threads = (cores / busy).max(1);
-            let image = if scenes.len() == 1 {
-                supermotion_3d::render(&scenes[0], width, height, threads)
-            } else {
-                let refs: Vec<&Scene> = scenes.iter().map(Arc::as_ref).collect();
-                supermotion_3d::render_scenes(&refs, width, height, threads)
-            };
+            let refs: Vec<&Scene> = scenes.iter().map(Arc::as_ref).collect();
+            let image = supermotion_3d::render_window(&refs, (width, height), window, threads);
             rendering.fetch_sub(1, Ordering::Relaxed);
             image.map(|image| image.rgba).map_err(|error| error.message().to_owned())
         });
@@ -711,6 +749,55 @@ fn slot_token(token: &str) -> &str {
 
 fn picture_hash(key: &str) -> Option<&str> {
     key.strip_prefix(CARRIER)?.split_once('/').map(|(hash, _)| hash)
+}
+
+fn picture_key(hash: &str, width: u32, height: u32, window: Option<Window>) -> String {
+    let part = window.map_or_else(String::new, |part| format!("+{},{},{},{}", part.x, part.y, part.width, part.height));
+    format!("{hash}@{width}x{height}{part}")
+}
+
+const SAMPLING_MARGIN: f32 = 8.0;
+
+fn cropped_views(list: &DisplayList, crop: Crop) -> Vec<Option<Edges>> {
+    let pulls_from_elsewhere = list.items().iter().any(|item| {
+        matches!(
+            item,
+            DisplayItem::SaveLayerFilter { .. }
+                | DisplayItem::BackdropFilter { .. }
+                | DisplayItem::SaveLayerShader { .. }
+                | DisplayItem::ShaderBackdrop { .. }
+        )
+    });
+    let (from, to) = (|at: u32| at as f32 - SAMPLING_MARGIN, |at: u32| at as f32 + SAMPLING_MARGIN);
+    let area = Rect::new(
+        from(crop.x),
+        from(crop.y),
+        to(crop.x + crop.width) - from(crop.x),
+        to(crop.y + crop.height) - from(crop.y),
+    );
+    let mut views = Vec::new();
+    placed(list, |_, item, pose| {
+        if let DisplayItem::Image(image) = item
+            && image.key.starts_with(CARRIER)
+        {
+            let whole = pulls_from_elsewhere || !pose.exact || image.blur > 0.0;
+            views.push(if whole { None } else { pose.xf.inverse().map(|inverse| inverse.edges(area)) });
+        }
+    });
+    views
+}
+
+fn window_of(view: Edges, rect: Rect, (width, height): (u32, u32)) -> Option<Window> {
+    let (across, down) = (width as f32 / rect.width, height as f32 / rect.height);
+    let fills = (across - down).abs() * rect.width.max(rect.height) <= 2.0;
+    let span = |from: f32, to: f32, scale: f32, pixels: u32| {
+        let first = ((from * scale - SAMPLING_MARGIN).floor().max(0.0) as u32).min(pixels - 1);
+        let last = ((to * scale + SAMPLING_MARGIN).ceil().max(0.0) as u32).clamp(first + 1, pixels);
+        (first, last - first)
+    };
+    let (x, wide) = span(view.left - rect.x, view.right - rect.x, across, width);
+    let (y, tall) = span(view.top - rect.y, view.bottom - rect.y, down, height);
+    fills.then_some(Window { x, y, width: wide, height: tall })
 }
 
 fn device_pixels(side: u32, pixel_ratio: f32) -> u32 {
@@ -838,7 +925,7 @@ impl SharedLoader<'_> {
             SharedLoader { assets: self.assets, gpu: self.gpu, depth: self.depth + 1, max_subtree_depth: 0 };
         let child_scene = supermotion_3d::parse_scene(scene_json, &mut child_loader)?;
         let subtree_depth = 1u8.saturating_add(child_loader.max_subtree_depth);
-        let rgba = if let Some(shared) = self.gpu {
+        let rgba = if let Some(shared) = self.gpu.filter(|_| child_scene.traced_path().is_none()) {
             let renderer = RENDERER
                 .get_or_init(|| {
                     GpuRenderer::new(shared.device(), shared.queue())
@@ -854,13 +941,18 @@ impl SharedLoader<'_> {
             renderer.recycle(gpu_image.texture);
             image.rgba
         } else {
-            supermotion_3d::render(&child_scene, width, height, 1)?.rgba
+            let threads = usize::from(self.gpu.is_none());
+            supermotion_3d::render(&child_scene, width, height, threads)?.rgba
         };
         Ok((rgba, subtree_depth))
     }
 }
 
 impl Assets for SharedLoader<'_> {
+    fn bake(&mut self, key: &str) -> supermotion_3d::Result<Arc<Bake>> {
+        crate::bake::shared().by_key(key, crate::remote::current().cache()).map_err(supermotion_3d::Error::new)
+    }
+
     fn model(&mut self, src: &str) -> supermotion_3d::Result<Arc<Vec<ModelPart>>> {
         if let Some(parts) = self.assets.models.lock().unwrap_or_else(PoisonError::into_inner).get(src) {
             return Ok(parts.clone());
@@ -882,12 +974,33 @@ impl Assets for SharedLoader<'_> {
         if let Some(texture) = self.assets.textures.lock().unwrap_or_else(PoisonError::into_inner).get(src) {
             return Ok(texture.clone());
         }
-        let texture = Arc::new(Texture::from_encoded(&read(&self.assets.assets, src)?)?);
+        let texture = Arc::new(match src.strip_prefix(crate::bake::picture::CARRIER) {
+            Some(rest) => {
+                let picture = crate::bake::picture::read(rest).map_err(supermotion_3d::Error::new)?;
+                Texture::from_srgb_rgba8(picture.width, picture.height, &picture.rgba)?
+            }
+            None => Texture::from_encoded(&read(&self.assets.assets, src)?)?,
+        });
         self.assets.textures.lock().unwrap_or_else(PoisonError::into_inner).insert_bounded(
             src.to_owned(),
             texture.clone(),
             MAX_TEXTURES,
         );
+        Ok(texture)
+    }
+
+    fn derived_texture(
+        &mut self,
+        key: [u8; 32],
+        build: &mut dyn FnMut() -> supermotion_3d::Result<Texture>,
+    ) -> supermotion_3d::Result<Arc<Texture>> {
+        let key = format!("\0derived:{}", blake3::Hash::from_bytes(key).to_hex());
+        let mut textures = self.assets.textures.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(texture) = textures.get(&key) {
+            return Ok(texture.clone());
+        }
+        let texture = Arc::new(build()?);
+        textures.insert_bounded(key, texture.clone(), MAX_TEXTURES);
         Ok(texture)
     }
 
@@ -898,6 +1011,23 @@ impl Assets for SharedLoader<'_> {
         let map = Arc::new(EnvMap::load(&read(&self.assets.assets, src)?)?);
         self.assets.env_maps.lock().unwrap_or_else(PoisonError::into_inner).insert_bounded(
             src.to_owned(),
+            map.clone(),
+            MAX_ENV_MAPS,
+        );
+        Ok(map)
+    }
+
+    fn generated_env_map(
+        &mut self,
+        key: &str,
+        build: &mut dyn FnMut() -> supermotion_3d::Result<EnvMap>,
+    ) -> supermotion_3d::Result<Arc<EnvMap>> {
+        if let Some(map) = self.assets.env_maps.lock().unwrap_or_else(PoisonError::into_inner).get(key) {
+            return Ok(map.clone());
+        }
+        let map = Arc::new(build()?);
+        self.assets.env_maps.lock().unwrap_or_else(PoisonError::into_inner).insert_bounded(
+            key.to_owned(),
             map.clone(),
             MAX_ENV_MAPS,
         );
@@ -1070,15 +1200,37 @@ mod tests {
 
     use nsh_scene::{
         DisplayItem, DisplayList,
-        display::{AxisPosition, ImageFit, ImageItem, Radii, Rect, Rgba, Size},
+        display::{AxisPosition, ImageFit, ImageItem, PixelBytes, Pixels, Radii, Rect, Rgba, Size},
     };
 
-    use std::sync::atomic::Ordering;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     use super::{CARRIER, MAX_DESCRIPTION_BYTES, MAX_DESCRIPTIONS, MAX_SCENE_BYTES, ThreeScenes};
-    use crate::assets::AssetResolver;
+    use crate::{Crop, assets::AssetResolver};
 
     const EMPTY_SCENE: &str = r#"{"camera":{"position":[0,0,5],"target":[0,0,0],"up":[0,1,0],"fov":45,"near":0.1,"far":100},"environment":"none","objects":[]}"#;
+
+    #[test]
+    fn a_traced_picture_is_traced_before_the_painter_takes_it() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let assets = Arc::new(AssetResolver::new(dir.path(), &[]).expect("a resolver"));
+        let assets = Arc::new(super::SceneAssets::new(assets));
+        let traced = EMPTY_SCENE.replacen('{', r#"{"quality":{"mode":"path","samples":1,"bounces":1},"#, 1);
+        for (scene, early) in [(traced.as_str(), true), (EMPTY_SCENE, false)] {
+            let stored = super::StoredScene::Single(scene.into());
+            let scene = Arc::new(super::LazyScene::new(stored, assets.clone()));
+            let picture = super::GpuPicture { scene, width: 4, height: 4, texture: Default::default() };
+            let made = Arc::new(AtomicBool::new(false));
+            let flag = made.clone();
+            let rgba = PixelBytes::lazy(move || {
+                flag.store(true, Ordering::Relaxed);
+                Ok(vec![0; 64])
+            });
+            let pixels = Pixels { width: 4, height: 4, rgba, premultiplied: false };
+            super::prepare_picture(&picture, &pixels, None).expect("prepares");
+            assert_eq!(made.load(Ordering::Relaxed), early, "{early}");
+        }
+    }
 
     fn scenes() -> (tempfile::TempDir, ThreeScenes) {
         let dir = tempfile::tempdir().expect("a temp dir");
@@ -1138,6 +1290,30 @@ mod tests {
     }
 
     #[test]
+    fn workers_that_want_the_same_derived_texture_build_it_once() {
+        use supermotion_3d::{Assets, Texture};
+
+        let (_dir, scenes) = scenes();
+        let builds = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    let mut loader =
+                        super::SharedLoader { assets: &scenes.scene_assets, gpu: None, depth: 0, max_subtree_depth: 0 };
+                    loader
+                        .derived_texture([7; 32], &mut || {
+                            builds.fetch_add(1, Ordering::SeqCst);
+                            std::thread::sleep(std::time::Duration::from_millis(100));
+                            Texture::from_linear_rgba8(1, 1, &[0; 4])
+                        })
+                        .expect("a texture");
+                });
+            }
+        });
+        assert_eq!(builds.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
     fn a_held_scene_is_rendered_once() {
         let (_dir, scenes) = scenes();
         let hash = stored(&scenes, EMPTY_SCENE);
@@ -1145,6 +1321,33 @@ mod tests {
         let second = scenes.picture(&hash, 16, 12).expect("the scene renders again");
         assert!(Arc::ptr_eq(&first, &second), "the same picture is reused, not rendered again");
         assert_eq!((first.width, first.height), (16, 12));
+    }
+
+    #[test]
+    fn a_crop_traces_only_its_part_and_a_filter_or_blur_takes_the_whole_picture() {
+        let (_dir, scenes) = scenes();
+        let traced = r#"{"camera":{"position":[0,0,5],"target":[0,0,0],"up":[0,1,0],"fov":45,"near":0.1,"far":100},"environment":"none","quality":{"mode":"path","samples":1,"bounces":1},"objects":[{"kind":"mesh","component":"Mesh","geometry":"plane","args":[30,30],"matrix":[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1],"material":{"unlit":true}}]}"#;
+        let hash = stored(&scenes, traced);
+        let crop = Crop::new(8, 8, 8, 8);
+        let corner_alpha = |blur: f32, layer: Option<DisplayItem>| {
+            let mut list = DisplayList::new(Size::new(64.0, 48.0), 1.0, Rgba::BLACK);
+            list.push(layer.unwrap_or(DisplayItem::Save));
+            let mut item = carrier(&hash, 64, 48, true);
+            if let DisplayItem::Image(image) = &mut item {
+                image.blur = blur;
+            }
+            list.push(item);
+            list.push(DisplayItem::Restore);
+            scenes.resolve(&mut list, Some(crop)).expect("resolves");
+            let DisplayItem::Image(image) = &list.items()[1] else { panic!("no picture") };
+            let rgba = image.pixels.as_ref().expect("pixels").rgba.load().expect("the picture is traced").clone();
+            let alpha = |x: usize, y: usize| rgba[(y * 64 + x) * 4 + 3];
+            assert_eq!(alpha(12, 12), 255, "the crop is painted");
+            alpha(63, 47)
+        };
+        assert_eq!(corner_alpha(0.0, None), 0);
+        assert_eq!(corner_alpha(4.0, None), 255);
+        assert_eq!(corner_alpha(0.0, Some(DisplayItem::SaveLayerFilter { filters: Vec::new() })), 255);
     }
 
     #[test]
@@ -1167,7 +1370,7 @@ mod tests {
             stored(&scenes, &format!(r#"{{"n":{index}}}"#));
             let mut list = DisplayList::new(Size::new(64.0, 48.0), 1.0, Rgba::BLACK);
             list.push(carrier(&hash, 16, 12, false));
-            scenes.resolve(&mut list).expect("a hidden scene resolves");
+            scenes.resolve(&mut list, None).expect("a hidden scene resolves");
         }
         assert!(scenes.picture(&hash, 16, 12).is_ok(), "the hidden scene is still stored");
     }
@@ -1178,7 +1381,7 @@ mod tests {
         let hash = stored(&scenes, EMPTY_SCENE);
         let mut list = DisplayList::new(Size::new(64.0, 48.0), 2.0, Rgba::BLACK);
         list.push(carrier(&hash, 64, 48, true));
-        scenes.resolve(&mut list).expect("the scene resolves");
+        scenes.resolve(&mut list, None).expect("the scene resolves");
         let DisplayItem::Image(image) = &list.items()[0] else {
             panic!("an image");
         };
@@ -1206,7 +1409,7 @@ mod tests {
         let hash = stored(&scenes, PBR_SCENE);
         let mut list = DisplayList::new(Size::new(64.0, 48.0), 2.0, Rgba::BLACK);
         list.push(carrier(&hash, 64, 48, true));
-        scenes.resolve(&mut list).expect("the scene resolves");
+        scenes.resolve(&mut list, None).expect("the scene resolves");
         let (mut on_gpu, mut on_cpu) = (vec![0u8; 64 * 48 * 4], vec![0u8; 64 * 48 * 4]);
         super::prepare_list(&list, gpu.gpu_context()).expect("prepares GPU scene");
         gpu.paint(&list, &mut on_gpu).expect("a GPU paint");
@@ -1385,6 +1588,23 @@ mod tests {
     }
 
     #[test]
+    fn loader_builds_a_sky_once_for_the_same_sun_and_again_for_another() {
+        let (dir, _scenes) = scenes();
+        let assets = Arc::new(AssetResolver::new(dir.path(), &[]).expect("resolver"));
+        let scene_assets = super::SceneAssets::new(assets);
+        let mut loader = super::SharedLoader { assets: &scene_assets, gpu: None, depth: 0, max_subtree_depth: 0 };
+        let mut sky = |elevation: f32| {
+            let json = format!(
+                r#"{{"camera":{{"position":[0,0,4],"target":[0,0,0],"up":[0,1,0],"fov":40,"near":0.1,"far":100}},"environment":{{"sky":{{"sunElevation":{elevation},"sunAzimuth":0}}}},"objects":[]}}"#
+            );
+            supermotion_3d::parse_scene(&json, &mut loader).expect("parses").env_map.expect("a sky map")
+        };
+        let first = sky(10.0);
+        assert!(Arc::ptr_eq(&first, &sky(10.0)), "the same sun reuses its map");
+        assert!(!Arc::ptr_eq(&first, &sky(10.000001)), "another sun is another map");
+    }
+
+    #[test]
     fn store_slot_maps_slot_ids_to_content_hashes_and_deduplicates_equal_scenes() {
         let (_dir, scenes) = scenes();
         let hash1 = scenes.store_slot("s1", EMPTY_SCENE).expect("stores s1");
@@ -1393,11 +1613,11 @@ mod tests {
 
         let mut list1 = DisplayList::new(Size::new(64.0, 48.0), 1.0, Rgba::BLACK);
         list1.push(carrier("s1", 16, 12, true));
-        scenes.resolve(&mut list1).expect("resolves s1");
+        scenes.resolve(&mut list1, None).expect("resolves s1");
 
         let mut list2 = DisplayList::new(Size::new(64.0, 48.0), 1.0, Rgba::BLACK);
         list2.push(carrier("s2", 16, 12, true));
-        scenes.resolve(&mut list2).expect("resolves s2");
+        scenes.resolve(&mut list2, None).expect("resolves s2");
 
         let DisplayItem::Image(first) = &list1.items()[0] else { panic!("image") };
         let DisplayItem::Image(second) = &list2.items()[0] else { panic!("image") };
@@ -1504,11 +1724,11 @@ mod tests {
 
         let mut list_a = DisplayList::new(Size::new(96.0, 96.0), 1.0, Rgba::BLACK);
         list_a.push(carrier(&hash_a, 96, 96, true));
-        scenes.resolve(&mut list_a).expect("resolves A");
+        scenes.resolve(&mut list_a, None).expect("resolves A");
 
         let mut list_b = DisplayList::new(Size::new(96.0, 96.0), 1.0, Rgba::BLACK);
         list_b.push(carrier(&hash_b, 96, 96, true));
-        scenes.resolve(&mut list_b).expect("resolves B");
+        scenes.resolve(&mut list_b, None).expect("resolves B");
 
         let mut cpu_a = vec![0u8; 96 * 96 * 4];
         let mut cpu_b = vec![0u8; 96 * 96 * 4];
@@ -1630,7 +1850,7 @@ mod tests {
         let hash = stored(&scenes, PBR_SCENE);
         let mut list = DisplayList::new(Size::new(32.0, 24.0), 1.0, Rgba::BLACK);
         list.push(carrier(&hash, 32, 24, true));
-        scenes.resolve(&mut list).expect("resolves");
+        scenes.resolve(&mut list, None).expect("resolves");
         let mut out = vec![0u8; 32 * 24 * 4];
         let err =
             gpu.paint(&list, &mut out).expect_err("unprepared GPU paint must fail instead of locking inside queue");

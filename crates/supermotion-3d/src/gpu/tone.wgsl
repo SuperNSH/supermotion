@@ -62,6 +62,40 @@ fn neutral(input: vec3f) -> vec3f {
     return clamp(mix(scaled, vec3f(new_peak), fade), vec3f(0.0), vec3f(1.0));
 }
 
+// AgX tone mapping adapted from three.js r188, Copyright © 2010-2026 three.js authors, MIT License (see NOTICE.md).
+fn agx(color: vec3f) -> vec3f {
+    let min_ev = -12.47393;
+    let max_ev = 4.026069;
+    let to_rec2020 = mat3x3f(
+        vec3f(0.6274, 0.0691, 0.0164),
+        vec3f(0.3293, 0.9195, 0.0880),
+        vec3f(0.0433, 0.0113, 0.8956),
+    );
+    let from_rec2020 = mat3x3f(
+        vec3f(1.6605, -0.1246, -0.0182),
+        vec3f(-0.5876, 1.1329, -0.1006),
+        vec3f(-0.0728, -0.0083, 1.1187),
+    );
+    let inset = mat3x3f(
+        vec3f(0.85662715, 0.13731897, 0.11189821),
+        vec3f(0.09512124, 0.761242, 0.07679942),
+        vec3f(0.048251607, 0.10143904, 0.81130236),
+    );
+    let outset = mat3x3f(
+        vec3f(1.1271006, -0.14132976, -0.14132976),
+        vec3f(-0.11060664, 1.1578237, -0.11060664),
+        vec3f(-0.01649394, -0.01649394, 1.2519364),
+    );
+    let linear = inset * (to_rec2020 * clamp(color, vec3f(0.0), vec3f(65504.0)));
+    let x = clamp((log2(max(linear, vec3f(1e-10))) - vec3f(min_ev)) / (max_ev - min_ev), vec3f(0.0), vec3f(1.0));
+    let x2 = x * x;
+    let x4 = x2 * x2;
+    let curved = 15.5 * x4 * x2 - 40.14 * x4 * x + 31.96 * x4 - 6.868 * x2 * x + 0.4298 * x2 + 0.1191 * x
+        - vec3f(0.00232);
+    let decoded = pow(max(outset * curved, vec3f(0.0)), vec3f(2.2));
+    return clamp(from_rec2020 * decoded, vec3f(0.0), vec3f(1.0));
+}
+
 fn tone_map(color: vec3f) -> vec3f {
     switch tone.info.z {
         case 1u: {
@@ -69,6 +103,9 @@ fn tone_map(color: vec3f) -> vec3f {
         }
         case 2u: {
             return clamp(color, vec3f(0.0), vec3f(1.0));
+        }
+        case 3u: {
+            return agx(color);
         }
         default: {
             return aces(color);
@@ -144,12 +181,30 @@ fn fs_accum(@builtin(position) position: vec4f) -> @location(0) vec4f {
     return pixel * tone.grade.z;
 }
 
+fn data_bytes(average: vec4f) -> vec4f {
+    var out = vec4f(average.xyz, 1.0);
+    if tone.info.z == 4u {
+        out = vec4f(vec3f(average.x + (1.0 - average.w)), 1.0);
+    } else if tone.info.z == 5u {
+        out = vec4f(0.0);
+        if average.w > 0.0 {
+            out = vec4f(average.xyz / average.w, average.w);
+        }
+    } else if tone.info.z == 7u {
+        out = vec4f(1.0, 1.0, 1.0, average.x);
+    }
+    return round(clamp(out, vec4f(0.0), vec4f(1.0)) * 255.0) / 255.0;
+}
+
 @fragment
 fn fs_main(@builtin(position) position: vec4f) -> @location(0) vec4f {
     let factor = tone.info.y;
     let rad_size = vec2f(textureDimensions(radiance));
     let uv = position.xy * f32(factor) / rad_size;
     let average = resolved_pixel(position);
+    if tone.info.z >= 4u {
+        return data_bytes(average);
+    }
     var light = average.xyz * tone.grade.x;
     var alpha = average.w;
     if tone.info.w != 0u {

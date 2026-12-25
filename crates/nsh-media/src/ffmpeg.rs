@@ -449,6 +449,38 @@ pub struct AudioInput {
     pub duck: Option<Duck>,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct Loudness {
+    pub target: f64,
+    pub cut_from: Option<WholeMix>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct WholeMix {
+    pub audio: Vec<AudioInput>,
+    pub duration_s: f64,
+}
+
+impl From<f64> for Loudness {
+    fn from(target: f64) -> Self {
+        Self { target, cut_from: None }
+    }
+}
+
+impl Loudness {
+    pub(crate) fn measured_mix<'a>(&'a self, audio: &'a [AudioInput], duration_s: f64) -> (&'a [AudioInput], f64) {
+        self.cut_from.as_ref().map_or((audio, duration_s), |whole| (&whole.audio, whole.duration_s))
+    }
+
+    fn validate(&self) -> Result<(), MediaError> {
+        if !(-70.0..=-5.0).contains(&self.target) {
+            let message = format!("loudness must be from -70 to -5 LUFS, got {}", self.target);
+            return Err(MediaError::invalid_config(message));
+        }
+        self.cut_from.as_ref().map_or(Ok(()), |whole| validate_audio_inputs(&whole.audio))
+    }
+}
+
 const MAX_ENVELOPE_POINTS: usize = 64;
 
 impl AudioInput {
@@ -490,7 +522,7 @@ pub struct EncoderConfig {
     pub pix_fmt: Option<PixelFormat>,
     pub input: FrameLayout,
     pub audio: Vec<AudioInput>,
-    pub loudness: Option<f64>,
+    pub loudness: Option<Loudness>,
     pub backend: Backend,
     pub preset: Option<Preset>,
     pub tune: Option<Tune>,
@@ -725,19 +757,15 @@ impl EncoderConfig {
             )));
         }
         validate_audio_inputs(&self.audio)?;
-        if let Some(target) = self.loudness
-            && !(-70.0..=-5.0).contains(&target)
-        {
-            return Err(MediaError::invalid_config(format!("loudness must be from -70 to -5 LUFS, got {target}")));
-        }
+        self.loudness.as_ref().map_or(Ok(()), Loudness::validate)?;
         self.effective_hardware()?;
         Ok(())
     }
 
     fn normalize_filter(&self, measured: Option<LoudnessMeasure>) -> Result<Option<String>, MediaError> {
-        match (self.loudness, self.audio.is_empty()) {
-            (Some(target), false) => match measured {
-                Some(measured) => Ok(Some(loudness_apply_filter(target, measured))),
+        match (&self.loudness, self.audio.is_empty()) {
+            (Some(loudness), false) => match measured {
+                Some(measured) => Ok(Some(loudness_apply_filter(loudness.target, measured))),
                 None => {
                     Err(MediaError::invalid_config("loudness is applied after a measuring pass: spawn the encoder"))
                 }
@@ -895,6 +923,19 @@ impl EncoderConfig {
 
     fn resolved_hardware(&self) -> Result<Hardware, MediaError> {
         resolve_hardware(self.codec, self.hardware_request()?)
+    }
+
+    fn ensure_software_encoder(&self) -> Result<(), MediaError> {
+        if self.resolved_hardware()? != Hardware::Software {
+            return Ok(());
+        }
+        match self.codec {
+            Codec::H264 => ensure_encoder("libx264", "H.264"),
+            Codec::Hevc => ensure_encoder("libx265", "HEVC"),
+            Codec::Vp9 => ensure_encoder("libvpx-vp9", "VP9"),
+            Codec::ProRes422 | Codec::ProRes4444 => ensure_encoder("prores_ks", "ProRes"),
+            _ => Ok(()),
+        }
     }
 
     fn preset_or(&self, default: Preset) -> Preset {
@@ -1258,9 +1299,9 @@ pub struct EncodeSummary {
 impl FfmpegEncoder {
     pub fn spawn(config: EncoderConfig) -> Result<Self, MediaError> {
         config.validate()?;
-        let measured = match config.loudness {
-            Some(target) if !config.audio.is_empty() => {
-                Some(measure_loudness(&config.audio, config.duration_s(), target)?)
+        let measured = match &config.loudness {
+            Some(loudness) if !config.audio.is_empty() => {
+                Some(measure_loudness(&config.audio, config.duration_s(), loudness)?)
             }
             _ => None,
         };
@@ -1373,7 +1414,7 @@ impl FfmpegEncoder {
         let stderr = self.take_stderr();
         self.finished = true;
         if !status.success() {
-            return Err(MediaError::FfmpegFailed { status: status.to_string(), stderr_tail: stderr_tail(&stderr) });
+            return Err(self.failure(status, &stderr));
         }
         if self.frames_written != self.config.frames {
             return Err(MediaError::Writer(format!(
@@ -1398,11 +1439,17 @@ impl FfmpegEncoder {
         let status = self.process.wait(None);
         let stderr = self.take_stderr();
         match status {
-            Ok(status) if !status.success() => {
-                MediaError::FfmpegFailed { status: status.to_string(), stderr_tail: stderr_tail(&stderr) }
-            }
+            Ok(status) if !status.success() => self.failure(status, &stderr),
             _ => MediaError::io("write to ffmpeg's stdin", error),
         }
+    }
+
+    fn failure(&self, status: ExitStatus, stderr: &str) -> MediaError {
+        let refused_the_encoder = ["Unknown encoder", "Unrecognized option"].iter().any(|said| stderr.contains(said));
+        if refused_the_encoder && let Err(missing) = self.config.ensure_software_encoder() {
+            return missing;
+        }
+        MediaError::FfmpegFailed { status: status.to_string(), stderr_tail: stderr_tail(stderr) }
     }
 
     fn take_stderr(&mut self) -> String {
@@ -1487,9 +1534,9 @@ pub fn join_segments_with_audio(
     let args = if let Some(audio_path) = pre_encoded_audio {
         config.join_arguments_with_audio(list, audio_path)?
     } else {
-        let measured = match config.loudness {
-            Some(target) if !config.audio.is_empty() => {
-                Some(measure_loudness(&config.audio, config.duration_s(), target)?)
+        let measured = match &config.loudness {
+            Some(loudness) if !config.audio.is_empty() => {
+                Some(measure_loudness(&config.audio, config.duration_s(), loudness)?)
             }
             _ => None,
         };
@@ -1525,18 +1572,14 @@ pub fn encode_segment_audio(
     audio: &[AudioInput],
     duration_s: f64,
     bitrate: Option<u64>,
-    loudness: Option<f64>,
+    loudness: Option<&Loudness>,
     cancelled: impl Fn() -> bool,
 ) -> Result<(), MediaError> {
     validate_audio_inputs(audio)?;
-    if let Some(target) = loudness
-        && !(-70.0..=-5.0).contains(&target)
-    {
-        return Err(MediaError::invalid_config(format!("loudness must be from -70 to -5 LUFS, got {target}")));
-    }
+    loudness.map_or(Ok(()), Loudness::validate)?;
     let normalize = match loudness {
-        Some(target) if !audio.is_empty() => {
-            Some(loudness_apply_filter(target, measure_loudness(audio, duration_s, target)?))
+        Some(loudness) if !audio.is_empty() => {
+            Some(loudness_apply_filter(loudness.target, measure_loudness(audio, duration_s, loudness)?))
         }
         _ => None,
     };
@@ -1554,15 +1597,24 @@ pub fn encode_segment_audio(
     pair(&mut args, "-b:a", bitrate.map_or_else(|| container.audio_bitrate().to_owned(), |rate| rate.to_string()));
     pair(&mut args, "-t", seconds(duration_s));
     args.push(output.as_os_str().to_owned());
-    let mut command = Command::new(&binary);
-    command.args(&args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
+    run_cancellable(&binary, &args, "nsh-media-ffmpeg-seg-audio", cancelled)
+}
+
+fn run_cancellable(
+    binary: &str,
+    args: &[OsString],
+    reader_name: &str,
+    cancelled: impl Fn() -> bool,
+) -> Result<(), MediaError> {
+    let mut command = Command::new(binary);
+    command.args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
     #[cfg(unix)]
     command.process_group(0);
     #[cfg(windows)]
     command.creation_flags(CREATE_NEW_PROCESS_GROUP);
     let mut child = command.spawn().map_err(|error| {
         if error.kind() == std::io::ErrorKind::NotFound {
-            MediaError::ffmpeg_not_found(&binary)
+            MediaError::ffmpeg_not_found(binary)
         } else {
             MediaError::io(format!("spawn {binary}"), error)
         }
@@ -1572,7 +1624,7 @@ pub fn encode_segment_audio(
         .take()
         .ok_or_else(|| MediaError::io("ffmpeg stderr", std::io::Error::other("stderr was not piped")))?;
     let stderr = thread::Builder::new()
-        .name("nsh-media-ffmpeg-seg-audio".into())
+        .name(reader_name.into())
         .spawn(move || read_stderr(stderr_pipe))
         .map_err(|error| MediaError::io("spawn the ffmpeg stderr thread", error))?;
     let process = FfmpegProcess::new(child);
@@ -1594,6 +1646,88 @@ pub fn encode_segment_audio(
         return Ok(());
     }
     Err(MediaError::FfmpegFailed { status: status.to_string(), stderr_tail: stderr_tail(&stderr) })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SubtitleTrack {
+    pub language: String,
+    pub path: PathBuf,
+}
+
+impl std::str::FromStr for SubtitleTrack {
+    type Err = MediaError;
+
+    fn from_str(text: &str) -> Result<Self, MediaError> {
+        let shape = || {
+            MediaError::invalid_config(format!(
+                "a subtitle track is a language code of three letters, =, and a file, such as eng=en.srt; got {text}"
+            ))
+        };
+        let (language, path) = text.split_once('=').ok_or_else(shape)?;
+        if language.len() != 3 || !language.bytes().all(|byte| byte.is_ascii_lowercase()) || path.is_empty() {
+            return Err(shape());
+        }
+        let path = PathBuf::from(path);
+        let extension = path.extension().and_then(OsStr::to_str).map(str::to_ascii_lowercase);
+        if !matches!(extension.as_deref(), Some("srt" | "vtt")) {
+            return Err(MediaError::invalid_config(format!("a subtitle file is .srt or .vtt, not {}", path.display())));
+        }
+        Ok(Self { language: language.to_owned(), path })
+    }
+}
+
+pub fn subtitle_codec(container: Container) -> Result<&'static str, MediaError> {
+    match container {
+        Container::Mp4 | Container::Mov => Ok("mov_text"),
+        Container::WebM => Ok("webvtt"),
+        Container::Matroska => Ok("srt"),
+        other => Err(MediaError::invalid_config(format!(
+            "subtitle tracks go into .mp4 or .mov, .webm and .mkv, not .{}",
+            other.extension()
+        ))),
+    }
+}
+
+pub fn add_subtitles(
+    video: &Path,
+    output: &Path,
+    tracks: &[SubtitleTrack],
+    cancelled: impl Fn() -> bool,
+) -> Result<(), MediaError> {
+    let args = subtitle_arguments(video, output, tracks, Container::from_path(output)?)?;
+    run_cancellable(&ffmpeg_binary(), &args, "nsh-media-ffmpeg-subtitles", cancelled)
+}
+
+fn subtitle_arguments(
+    video: &Path,
+    output: &Path,
+    tracks: &[SubtitleTrack],
+    container: Container,
+) -> Result<Vec<OsString>, MediaError> {
+    let codec = subtitle_codec(container)?;
+    let mut args = Vec::new();
+    for name in ["-hide_banner", "-loglevel", "error", "-y"] {
+        flag(&mut args, name);
+    }
+    pair(&mut args, "-i", video);
+    for track in tracks {
+        pair(&mut args, "-i", &track.path);
+    }
+    pair(&mut args, "-map", "0:v");
+    pair(&mut args, "-map", "0:a?");
+    for (index, track) in tracks.iter().enumerate() {
+        pair(&mut args, "-map", format!("{}:s", index + 1));
+        pair(&mut args, &format!("-metadata:s:s:{index}"), format!("language={}", track.language));
+    }
+    pair(&mut args, "-c", "copy");
+    pair(&mut args, "-c:s", codec);
+    pair(&mut args, "-fflags", "+bitexact");
+    pair(&mut args, "-flags:s", "+bitexact");
+    if container.supports_faststart() {
+        pair(&mut args, "-movflags", "+faststart");
+    }
+    args.push(output.as_os_str().to_owned());
+    Ok(args)
 }
 
 fn video_filter(codec: Codec, pix_fmt: PixelFormat, input: FrameLayout) -> String {
@@ -1705,11 +1839,15 @@ fn audio_graph(
     match normalize {
         None => chains.push(format!("{mix},{MASTER_LIMITER}[aout]")),
         Some(filter) => {
-            chains.push(format!("{mix}[mix]"));
+            chains.push(format!("{mix}{}[mix]", silence_until(duration_s)));
             chains.push(format!("[mix]{filter},{MASTER_LIMITER}[aout]"));
         }
     }
     chains.join(";")
+}
+
+fn silence_until(end_s: f64) -> String {
+    if end_s.is_finite() { format!(",apad=whole_dur={}", seconds(end_s)) } else { String::new() }
 }
 
 fn envelope_filter(input: &AudioInput) -> String {
@@ -1968,6 +2106,9 @@ impl AudioFilter {
     }
 }
 
+// why: loudnorm counts the last 3 s of a mix twice, except in the linear mode that made-up measured values select.
+const COUNT_ALL_ONCE: &str = ":linear=true:measured_I=-24:measured_TP=-99:measured_LRA=1:measured_thresh=-34";
+
 fn loudness_measure_filter(target: f64, pad_s: f64) -> String {
     let pad = if pad_s > 0.0 { format!("apad=pad_dur={pad_s:.2},") } else { String::new() };
     format!("{pad}loudnorm=I={target:.2}:TP={LOUDNESS_TRUE_PEAK_DBTP:.2}:LRA={LOUDNESS_RANGE_LU:.2}:print_format=json")
@@ -1978,7 +2119,9 @@ fn loudness_apply_filter(target: f64, measured: LoudnessMeasure) -> String {
     format!("{MASTER_LIMITER},volume={:.2}dB:precision=double", measured.gain_db(target))
 }
 
-fn measure_loudness(audio: &[AudioInput], duration_s: f64, target: f64) -> Result<LoudnessMeasure, MediaError> {
+fn measure_loudness(audio: &[AudioInput], duration_s: f64, loudness: &Loudness) -> Result<LoudnessMeasure, MediaError> {
+    let target = loudness.target;
+    let (audio, duration_s) = loudness.measured_mix(audio, duration_s);
     let measured = match run_loudness_measure(audio, duration_s, &loudness_measure_filter(target, 0.0))? {
         Some(measured) => measured,
         None => run_loudness_measure(
@@ -2000,7 +2143,7 @@ fn run_loudness_measure(
     filter: &str,
 ) -> Result<Option<LoudnessMeasure>, MediaError> {
     let binary = ffmpeg_binary();
-    let filter = format!("{MASTER_LIMITER},{filter}");
+    let filter = format!("{MASTER_LIMITER},aresample=192000,{filter}{COUNT_ALL_ONCE}");
     let graph = AudioFilter::new(audio_graph(audio, &stream_shapes(audio), duration_s, 0, Some(&filter)))?;
     let mut args: Vec<OsString> = Vec::new();
     for name in ["-hide_banner", "-nostats", "-v", "info", "-y"] {
@@ -2096,7 +2239,7 @@ pub fn encode_audio(
     audio: &[AudioInput],
     duration_s: f64,
     bitrate: Option<u64>,
-    loudness: Option<f64>,
+    loudness: Option<&Loudness>,
     cancelled: impl Fn() -> bool,
 ) -> Result<(), MediaError> {
     let output = output.as_ref();
@@ -2114,60 +2257,18 @@ pub fn encode_audio(
     if container == Container::Mp3 {
         ensure_encoder("libmp3lame", "an .mp3 output")?;
     }
-    if let Some(target) = loudness
-        && !(-70.0..=-5.0).contains(&target)
-    {
-        return Err(MediaError::invalid_config(format!("loudness must be from -70 to -5 LUFS, got {target}")));
-    }
+    loudness.map_or(Ok(()), Loudness::validate)?;
     let normalize = match loudness {
-        Some(target) if !audio.is_empty() => {
-            Some(loudness_apply_filter(target, measure_loudness(audio, duration_s, target)?))
+        Some(loudness) if !audio.is_empty() => {
+            Some(loudness_apply_filter(loudness.target, measure_loudness(audio, duration_s, loudness)?))
         }
         _ => None,
     };
     let binary = ffmpeg_binary();
-    let filter = AudioFilter::new(audio_graph(audio, &stream_shapes(audio), duration_s, 0, normalize.as_deref()))?;
+    let mix = audio_graph(audio, &stream_shapes(audio), duration_s, 0, normalize.as_deref());
+    let filter = AudioFilter::new(mix.replace("[aout]", &format!("{}[aout]", silence_until(duration_s))))?;
     let args = audio_only_arguments(output, audio, duration_s, container, bitrate, &filter);
-    let mut command = Command::new(&binary);
-    command.args(&args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
-    #[cfg(unix)]
-    command.process_group(0);
-    #[cfg(windows)]
-    command.creation_flags(CREATE_NEW_PROCESS_GROUP);
-    let mut child = command.spawn().map_err(|error| {
-        if error.kind() == std::io::ErrorKind::NotFound {
-            MediaError::ffmpeg_not_found(&binary)
-        } else {
-            MediaError::io(format!("spawn {binary}"), error)
-        }
-    })?;
-    let stderr_pipe = child
-        .stderr
-        .take()
-        .ok_or_else(|| MediaError::io("ffmpeg stderr", std::io::Error::other("stderr was not piped")))?;
-    let stderr = thread::Builder::new()
-        .name("nsh-media-ffmpeg-audio".into())
-        .spawn(move || read_stderr(stderr_pipe))
-        .map_err(|error| MediaError::io("spawn the ffmpeg stderr thread", error))?;
-    let process = FfmpegProcess::new(child);
-    let status = loop {
-        if cancelled() {
-            process.kill();
-            let _ = process.wait(None);
-            let _ = stderr.join();
-            return Err(MediaError::FfmpegFailed { status: "cancelled".into(), stderr_tail: String::new() });
-        }
-        let polled = process.lock().try_wait().map_err(|error| MediaError::io("wait for ffmpeg", error))?;
-        if let Some(status) = polled {
-            break status;
-        }
-        thread::sleep(Duration::from_millis(20));
-    };
-    let stderr = stderr.join().unwrap_or_default();
-    if status.success() {
-        return Ok(());
-    }
-    Err(MediaError::FfmpegFailed { status: status.to_string(), stderr_tail: stderr_tail(&stderr) })
+    run_cancellable(&binary, &args, "nsh-media-ffmpeg-audio", cancelled)
 }
 
 fn audio_only_arguments(
@@ -2752,10 +2853,10 @@ mod tests {
         assert!(rejects(|audio| audio.lowpass_hz = Some(0.0)));
         assert!(rejects(|audio| audio.highpass_hz = Some(24_000.0)));
         let mut quiet = config(Codec::H264, "out.mp4");
-        quiet.loudness = Some(-80.0);
+        quiet.loudness = Some((-80.0).into());
         assert!(quiet.validate().is_err());
         let mut loud = config(Codec::H264, "out.mp4");
-        loud.loudness = Some(-14.0);
+        loud.loudness = Some((-14.0).into());
         loud.audio = vec![AudioInput::new("a.wav")];
         assert!(loud.arguments().is_err(), "a loudness target is applied only after its measuring pass");
     }

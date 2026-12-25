@@ -81,7 +81,10 @@ fn plan(entry: &Path) -> Result<Option<Plan>, Error> {
         return Ok(None);
     }
     let entry = resolve_entry(entry)?;
-    let app = nsh_bundler::app_dir::app_dir(entry.parent().unwrap_or(Path::new(".")));
+    app_plan(nsh_bundler::app_dir::app_dir(entry.parent().unwrap_or(Path::new("."))))
+}
+
+fn app_plan(app: PathBuf) -> Result<Option<Plan>, Error> {
     let config_path = app.join("nsh.json");
     let text = match nsh_bundler::app_dir::read(&config_path) {
         Ok(text) => text,
@@ -104,7 +107,18 @@ fn plan(entry: &Path) -> Result<Option<Plan>, Error> {
 /// Runs `entry`'s command in its app's runner, built first, and returns the runner's exit status. `None` when the
 /// command runs in this process: the entry is no Rust app's, or this process is a runner already.
 pub(crate) fn delegate(entry: &Path) -> Result<Option<u8>, Error> {
-    let Some(plan) = plan(entry)? else { return Ok(None) };
+    plan(entry)?.map(run_in_runner).transpose()
+}
+
+pub(crate) fn delegate_app(app: &Path) -> Result<Option<u8>, Error> {
+    if std::env::var_os(RUNNER_ENV).is_some() || !app.join("nsh.json").is_file() {
+        return Ok(None);
+    }
+    let app = canonical(app).map_err(|error| Error::io(format!("finding {}", app.display()), error))?;
+    app_plan(app)?.map(run_in_runner).transpose()
+}
+
+fn run_in_runner(plan: Plan) -> Result<u8, Error> {
     let runner = runner_dir(&plan.app);
     let motion = motion_source(std::env::var_os(SOURCE_ENV).as_deref(), Path::new(env!("CARGO_MANIFEST_DIR")))?;
     check_version(&motion)?;
@@ -128,7 +142,7 @@ pub(crate) fn delegate(entry: &Path) -> Result<Option<u8>, Error> {
         .spawn()
         .map_err(|error| Error::io(format!("starting {}", executable.display()), error))?;
     let status = wait_child(&mut child, &interrupted).map_err(|error| Error::io("waiting for the runner", error))?;
-    Ok(Some(exit_code(status, interrupted.load(Ordering::SeqCst))))
+    Ok(exit_code(status, interrupted.load(Ordering::SeqCst)))
 }
 
 /// Starts the runner's `Cargo.lock` from the checkout's, again whenever the checkout's changes, so the runner's

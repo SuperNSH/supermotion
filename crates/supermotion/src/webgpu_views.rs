@@ -287,6 +287,7 @@ mod tests {
         };
         gpu.set_texture_source(Arc::new(WebGpuTextures));
         let shared = SharedGpuContext::get().expect("a shared device");
+        let _queue = shared.lock_queue();
         present(shared, wgpu::Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 });
         let mut canvases = WebGpuCanvases::default();
         let mut list = canvas_list();

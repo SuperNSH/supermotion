@@ -4,9 +4,13 @@ use std::{
 };
 
 use nsh_core::{ApproxTextEngine, Points, Size};
-use nsh_media::{AudioInput, Duck, LoopCurve, ffmpeg_binary};
+use nsh_media::{AudioInput, Backend, Compress, Duck, EqBand, EqKind, Hardware, LoopCurve, Reverb, ffmpeg_binary};
 use serde_json::json;
-use supermotion::{AudioClip, ClipMix, Driver, FrameRange, MixClip, RenderJob, compile, render, render_audio};
+use supermotion::{
+    AssetResolver, AudioClip, ClipMix, Driver, FrameRange, MixClip, RenderJob, Segments, compile,
+    preview::{mix_wav_clips_to_file, parse_wav_pcm16},
+    render, render_audio,
+};
 
 fn fixture(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/audio").join(name)
@@ -69,6 +73,18 @@ fn a_loop_posts_one_clip_per_pass_from_the_frame_each_pass_starts() {
 }
 
 #[test]
+fn a_seamless_loop_posts_its_sound_once_a_pass_not_once_a_copy() {
+    let mut driver = driver("loop-seamless.tsx");
+    driver.select(None).expect("selects");
+    for frame in 0..30 {
+        driver.step(frame).expect("steps");
+    }
+    let clips = driver.audio_clips();
+    let starts: Vec<f64> = clips.iter().map(|clip| (clip.start_s * 30.0).round()).collect();
+    assert_eq!(starts, [0.0, 10.0, 20.0], "{clips:?}");
+}
+
+#[test]
 fn a_loop_without_a_pass_count_plays_until_the_composition_ends() {
     let clips = clips_of("loop-open.tsx", json!({}));
     assert_eq!(clips.len(), 3, "{clips:?}");
@@ -104,6 +120,55 @@ fn a_sequence_with_a_duration_in_a_loop_plays_its_span_in_every_pass() {
         assert!((clip.start_s - (pass * 30.0 + 10.0) / 30.0).abs() < 1e-9, "{clip:?}");
         assert!((clip.end_s.expect("an end") - (pass * 30.0 + 18.0) / 30.0).abs() < 1e-9, "{clip:?}");
     }
+}
+
+fn trimmed_loop(kind: &str) -> Result<Vec<AudioClip>, supermotion::Error> {
+    let mut driver = driver("loop-trimmed.tsx");
+    driver.set_props(json!({ "kind": kind })).expect("sets props");
+    driver.select(None)?;
+    for frame in 0..30 {
+        driver.step(frame)?;
+    }
+    let mut clips = driver.audio_clips();
+    clips.sort_by(|a, b| a.start_s.total_cmp(&b.start_s));
+    Ok(clips)
+}
+
+#[test]
+fn a_sound_in_a_loop_follows_the_passes_a_trimmed_sequence_shows() {
+    let frames = |seconds: f64| (seconds * 30.0 * 1000.0).round() / 1000.0;
+    for (kind, windows) in [
+        ("direct", &[(10.0, 11.0, 8.0), (11.0, 20.0, 0.0), (20.0, 29.0, 0.0), (29.0, 30.0, 0.0)][..]),
+        ("counted", &[(10.0, 11.0, 8.0), (11.0, 20.0, 0.0)]),
+        ("past-a-pass", &[(0.0, 7.0, 2.0), (7.0, 16.0, 0.0), (16.0, 25.0, 0.0), (25.0, 30.0, 0.0)]),
+        ("nested", &[(10.0, 11.0, 5.0), (14.0, 20.0, 0.0), (23.0, 29.0, 0.0)]),
+        ("short", &[(14.0, 16.0, 0.0), (23.0, 25.0, 0.0)]),
+        ("ended", &[(11.0, 20.0, 0.0), (20.0, 29.0, 0.0), (29.0, 30.0, 0.0)]),
+        ("frozen", &[(10.0, 11.0, 8.0), (11.0, 20.0, 0.0), (20.0, 29.0, 0.0), (29.0, 30.0, 0.0)]),
+        ("fast", &[(10.0, 11.0, 2.0), (14.0, 16.0, 0.0), (19.0, 21.0, 0.0), (24.0, 26.0, 0.0), (29.0, 30.0, 0.0)]),
+        ("video", &[(10.0, 11.0, 31.0), (11.0, 20.0, 15.0), (20.0, 29.0, 15.0), (29.0, 30.0, 15.0)]),
+    ] {
+        let clips = trimmed_loop(kind).unwrap_or_else(|error| panic!("{kind}: {error}"));
+        let posted: Vec<(f64, f64, f64)> = clips
+            .iter()
+            .map(|clip| (frames(clip.start_s), frames(clip.end_s.expect("an end")), frames(clip.trim_start_s)))
+            .collect();
+        assert_eq!(posted, windows, "{kind}: the start, end and trim of each clip, in frames");
+    }
+}
+
+#[test]
+fn a_volume_curve_goes_on_in_the_pass_a_trim_cuts() {
+    let clips = trimmed_loop("curve").expect("steps");
+    let gain_at = |clip: &AudioClip, frame: f64| envelope_gain(&clip.envelope, frame / 30.0);
+    assert!((gain_at(&clips[0], 0.0) - 4.0 / 9.0).abs() < 0.01, "{:?}", clips[0].envelope);
+    assert!((gain_at(&clips[1], 0.0)).abs() < 0.01, "{:?}", clips[1].envelope);
+}
+
+#[test]
+fn a_sound_that_starts_before_its_pass_of_a_loop_is_refused() {
+    let error = trimmed_loop("early").expect_err("the sound starts two frames before the pass");
+    assert!(error.to_string().contains("before the <Sequence> around it shows"), "{error}");
 }
 
 #[test]
@@ -407,6 +472,63 @@ fn an_audio_only_render_writes_only_its_frame_range() {
 }
 
 #[test]
+fn an_audio_only_render_is_silent_from_its_last_sound_to_the_end_of_the_composition() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let dir = scratch("audio-only-tail");
+    tone(dir.path(), "tone.wav", 440.0, 0.5);
+    write_composition(dir.path(), r#"<Audio src="tone.wav" />"#, 60, None);
+    for name in ["tail.wav", "tail.mp3", "tail.m4a"] {
+        let output = dir.path().join(name);
+        let summary = render_audio(&RenderJob::new(dir.path().join("video.tsx"), &output)).expect("renders the sound");
+        assert!((summary.duration_s - 2.0).abs() < 1e-9, "{}", summary.duration_s);
+        let seconds = mono_samples(&output).len() as f64 / 48_000.0;
+        assert!((seconds - 2.0).abs() < 0.06, "{name} lasts {seconds} s, not the 2 s it reports");
+    }
+}
+
+#[test]
+fn a_frame_range_keeps_the_level_it_has_in_the_whole_video() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let dir = scratch("range-loudness");
+    tone(dir.path(), "quiet.wav", 440.0, 1.5);
+    tone(dir.path(), "loud.wav", 440.0, 1.5);
+    let body = r#"<Audio src="quiet.wav" volume={0.1} /><Audio src="loud.wav" from={45} volume={0.8} />"#;
+    write_composition(dir.path(), body, 90, Some(-24.0));
+    let level = |name: &str, backend: Backend, segments: Segments, frames: Option<FrameRange>| {
+        let output = dir.path().join(name);
+        let mut job = RenderJob::new(dir.path().join("video.tsx"), &output);
+        (job.backend, job.segments, job.frames) = (backend, segments, frames.map(Into::into));
+        // why: segments need a software encoder, and auto takes VideoToolbox on a Mac with few cores.
+        if segments != Segments::Off {
+            job.hardware = Hardware::Software;
+        }
+        if name.ends_with(".wav") {
+            render_audio(&job).expect("renders the sound");
+        } else {
+            render(&job, |_| {}).expect("renders");
+        }
+        20.0 * rms(&mono_samples(&output)[4_800..62_400]).log10()
+    };
+    let opening = Some(FrameRange::new(0, 44).expect("a range"));
+    let mut outputs = vec![
+        ("sound.wav", Backend::Ffmpeg, Segments::Off),
+        ("ffmpeg.mp4", Backend::Ffmpeg, Segments::Off),
+        ("segments.mp4", Backend::Ffmpeg, Segments::Count(2)),
+    ];
+    if cfg!(target_os = "macos") {
+        outputs.push(("native.mp4", Backend::Native, Segments::Off));
+    }
+    for (name, backend, segments) in outputs {
+        let (whole, part) = (level(name, backend, segments, None), level(name, backend, segments, opening));
+        assert!((whole - part).abs() < 0.3, "{name}: {whole:.1} dB in the whole video, {part:.1} dB rendered alone");
+    }
+}
+
+#[test]
 fn a_loudness_target_on_a_mix_shorter_than_a_gating_block_still_renders_its_sound() {
     if !have_ffmpeg() {
         return;
@@ -445,7 +567,8 @@ fn a_playback_rate_shortens_the_sound_and_a_pitch_keeps_its_length() {
     let mut doubled = AudioInput::new(&source);
     doubled.playback_rate = 2.0;
     nsh_media::encode_audio(&fast, &[doubled], 2.0, None, None, || false).expect("encodes");
-    let length = mono_samples(&fast).len() as f64;
+    let heard = mono_samples(&fast).iter().rposition(|sample| sample.abs() > 0.01).expect("a sound");
+    let length = heard as f64;
     assert!((length - 48_000.0).abs() < 4_800.0, "two source seconds at 2x end after one second: {length}");
     assert!(max_volume(&fast, "atrim=end=0.8") > -30.0, "the sound plays through the first second");
 
@@ -580,4 +703,185 @@ mount(() => <Composition id="main" width={640} height={360} fps={30} durationInF
         "audio inside Effects/Glass/CodeWindow is preserved during audio pass: rms={level}, len={}",
         samples.len()
     );
+}
+
+fn write_sfx_composition(dir: &Path, src: &str) {
+    let source = format!(
+        "import {{ mount }} from \"nsh\";\nimport {{ Audio, Composition, Sequence, sfx }} from \"supermotion\";\n\nfunction Scene() {{\n  return <Sequence from={{30}}><Audio src={{{src}}} /></Sequence>;\n}}\n\nmount(() => <Composition id=\"mix\" width={{320}} height={{180}} fps={{30}} durationInFrames={{60}} component={{Scene}} />);\n"
+    );
+    std::fs::write(dir.join("video.tsx"), source).expect("writes the composition");
+}
+
+#[test]
+fn a_generated_sound_is_heard_from_its_frame_on_both_mixers() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let dir = scratch("sfx");
+    write_sfx_composition(dir.path(), r#"sfx("impact", { seed: 4 })"#);
+    let backends: &[Backend] =
+        if cfg!(target_os = "macos") { &[Backend::Ffmpeg, Backend::Native] } else { &[Backend::Ffmpeg] };
+    for &backend in backends {
+        let output = dir.path().join(format!("{backend:?}.mp4"));
+        let mut job = RenderJob::new(dir.path().join("video.tsx"), &output);
+        job.backend = backend;
+        render(&job, |_| {}).expect("renders");
+        let samples = mono_samples(&output);
+        let loudest = |from: usize, to: usize| samples[from..to].iter().fold(0.0f32, |peak, s| peak.max(s.abs()));
+        assert!(loudest(0, 45_000) < 0.01, "{backend:?}: sound before frame 30");
+        assert!(loudest(48_000, 52_800) > 0.2, "{backend:?}: no sound at frame 30");
+    }
+}
+
+#[test]
+fn the_preview_mixer_plays_a_generated_sound() {
+    let dir = scratch("sfx-preview");
+    write_sfx_composition(dir.path(), r#"sfx("tick")"#);
+    let bundle = compile(&dir.path().join("video.tsx")).expect("compiles");
+    let size = Size::new(Points(320.0), Points(180.0));
+    let mut driver = Driver::start(&bundle, size, 1.0, ApproxTextEngine).expect("starts");
+    driver.select(None).expect("selects");
+    for frame in 0..=30 {
+        driver.step(frame).expect("steps");
+    }
+    let assets = AssetResolver::new(dir.path(), &[]).expect("assets");
+    let out = dir.path().join("mix.wav");
+    assert!(mix_wav_clips_to_file(&driver.audio_clips(), &assets, 2.0, &out).expect("mixes"));
+    let bytes = std::fs::read(&out).expect("the mix");
+    let wav = parse_wav_pcm16(&bytes).expect("a WAV");
+    assert!(wav.samples[48_000 * 2..48_500 * 2].iter().any(|sample| sample.unsigned_abs() > 1_000));
+}
+
+#[test]
+fn a_wrong_generated_sound_is_refused_with_what_to_write_instead() {
+    if !have_ffmpeg() {
+        return;
+    }
+    for (src, needles) in [
+        (r#"sfx("woosh" as "whoosh")"#, ["sfx: unknown sound \"woosh\"", "did you mean \"whoosh\"?"]),
+        (r#"sfx("pop", { seconds: 11 })"#, ["seconds", "0.02 to 10"]),
+        (r#"sfx("pop", { seed: 1.5 })"#, ["seed", "whole number"]),
+    ] {
+        let dir = scratch("sfx-bad");
+        write_sfx_composition(dir.path(), src);
+        let job = RenderJob::new(dir.path().join("video.tsx"), dir.path().join("out.wav"));
+        let error = render_audio(&job).expect_err("refused").to_string();
+        assert!(needles.iter().all(|needle| error.contains(needle)), "{src}: {error}");
+    }
+}
+
+#[test]
+fn effect_props_reach_the_clip_with_their_defaults() {
+    let dry = clips_of("props.tsx", json!({}));
+    assert!(dry[0].effects.is_none(), "{:?}", dry[0].effects);
+    let clips = clips_of(
+        "props.tsx",
+        json!({ "eq": [{ "type": "highShelf", "hz": 6000, "gainDb": 3 }], "compress": true, "reverb": { "room": 0.4 } }),
+    );
+    let effects = clips[0].effects.as_ref().expect("effects");
+    assert_eq!(effects.eq, [EqBand { kind: EqKind::HighShelf, hz: 6000.0, gain_db: 3.0, q: 0.707 }]);
+    let compress = Compress { threshold_db: -18.0, ratio: 4.0, attack_ms: 5.0, release_ms: 120.0, makeup_db: 0.0 };
+    assert_eq!(effects.compress, Some(compress));
+    assert_eq!(effects.reverb, Some(Reverb { room: 0.4, damp: 0.5, mix: 0.2 }));
+}
+
+#[test]
+fn a_wrong_effect_is_refused_naming_the_option() {
+    for (patch, needles) in [
+        (json!({ "eq": [{ "type": "notch", "hz": 100, "gainDb": 1 }] }), ["eq[0].type", "highShelf"]),
+        (json!({ "eq": [{ "type": "bell", "hz": 5, "gainDb": 1 }] }), ["eq[0].hz", "20"]),
+        (json!({ "eq": vec![json!({ "type": "bell", "hz": 100, "gainDb": 1 }); 9] }), ["eq", "8"]),
+        (json!({ "compress": { "treshold": -10 } }), ["treshold", "thresholdDb"]),
+        (json!({ "reverb": { "mix": 2 } }), ["reverb.mix", "1"]),
+    ] {
+        let text = error_of("props.tsx", patch.clone());
+        assert!(needles.iter().all(|needle| text.contains(needle)), "{patch}: {text}");
+    }
+}
+
+fn render_sound(dir: &Path, element: &str, backend: Backend) -> Vec<f32> {
+    write_composition(dir, element, 45, None);
+    let output = dir.join(format!("{backend:?}.mp4"));
+    let mut job = RenderJob::new(dir.join("video.tsx"), &output);
+    job.backend = backend;
+    render(&job, |_| {}).expect("renders");
+    let mut samples = mono_samples(&output);
+    samples.resize(samples.len().max(48_000), 0.0);
+    samples
+}
+
+#[test]
+fn effects_change_the_sound_of_both_mixers_alike() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let dir = scratch("effects");
+    tone(dir.path(), "tone.wav", 440.0, 0.5);
+    let backends: &[Backend] =
+        if cfg!(target_os = "macos") { &[Backend::Ffmpeg, Backend::Native] } else { &[Backend::Ffmpeg] };
+    let mut wet_levels = Vec::new();
+    for &backend in backends {
+        let dry = render_sound(dir.path(), r#"<Audio src="tone.wav" />"#, backend);
+        let element = r#"<Audio src="tone.wav" eq={[{ type: "bell", hz: 440, gainDb: -12 }]} reverb={{ mix: 0.3 }} />"#;
+        let wet = render_sound(dir.path(), element, backend);
+        let (body, tail) = (rms(&wet[4_800..19_200]), rms(&wet[28_800..38_400]));
+        assert!(body < 0.7 * rms(&dry[4_800..19_200]), "{backend:?}: the cut is not heard");
+        assert!(tail > 0.001 && rms(&dry[28_800..38_400]) < 0.0001, "{backend:?}: no reverb tail, {tail}");
+        wet_levels.push((body, tail));
+    }
+    for &(body, tail) in &wet_levels {
+        let (first_body, first_tail) = wet_levels[0];
+        assert!((20.0 * (body / first_body).log10()).abs() < 0.5, "{wet_levels:?}");
+        assert!((20.0 * (tail / first_tail).log10()).abs() < 0.5, "{wet_levels:?}");
+    }
+}
+
+#[test]
+fn narration_and_video_sound_take_effects_too() {
+    let dir = scratch("effects-elements");
+    let source = r#"import { mount } from "nsh";
+import { Composition, Narration, Video } from "supermotion";
+
+function Scene() {
+  return <><Narration src="vo.wav" compress /><Video src="clip.mp4" reverb /></>;
+}
+
+mount(() => <Composition id="mix" width={320} height={180} fps={30} durationInFrames={30} component={Scene} />);
+"#;
+    std::fs::write(dir.path().join("video.tsx"), source).expect("writes the composition");
+    let bundle = compile(&dir.path().join("video.tsx")).expect("compiles");
+    let size = Size::new(Points(320.0), Points(180.0));
+    let mut driver = Driver::start(&bundle, size, 1.0, ApproxTextEngine).expect("starts");
+    driver.select(None).expect("selects");
+    driver.step(0).expect("steps");
+    let clips = driver.audio_clips();
+    let effects = |name: &str| clips.iter().find(|clip| clip.src == name).and_then(|clip| clip.effects.clone());
+    assert!(effects("vo.wav").is_some_and(|effects| effects.compress.is_some()), "{clips:?}");
+    assert!(effects("clip.mp4").is_some_and(|effects| effects.reverb.is_some()), "{clips:?}");
+}
+
+#[test]
+fn the_preview_mixer_plays_the_effects() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let dir = scratch("effects-preview");
+    tone(dir.path(), "tone.wav", 440.0, 0.5);
+    let assets = AssetResolver::new(dir.path(), &[]).expect("assets");
+    let level = |element: &str| {
+        write_composition(dir.path(), element, 45, None);
+        let bundle = compile(&dir.path().join("video.tsx")).expect("compiles");
+        let size = Size::new(Points(320.0), Points(180.0));
+        let mut driver = Driver::start(&bundle, size, 1.0, ApproxTextEngine).expect("starts");
+        driver.select(None).expect("selects");
+        driver.step(0).expect("steps");
+        let out = dir.path().join("mix.wav");
+        assert!(mix_wav_clips_to_file(&driver.audio_clips(), &assets, 1.5, &out).expect("mixes"));
+        let wav = parse_wav_pcm16(&std::fs::read(&out).expect("the mix")).expect("a WAV");
+        let body: Vec<f32> = wav.samples[9_600..38_400].iter().map(|&s| f32::from(s) / 32_768.0).collect();
+        rms(&body)
+    };
+    let dry = level(r#"<Audio src="tone.wav" />"#);
+    let wet = level(r#"<Audio src="tone.wav" eq={[{ type: "bell", hz: 440, gainDb: -12 }]} />"#);
+    assert!((20.0 * (wet / dry).log10() + 12.0).abs() < 0.3, "{dry} to {wet}");
 }

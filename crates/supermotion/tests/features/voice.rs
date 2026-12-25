@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use nsh_core::{ApproxTextEngine, Points, Size};
+use nsh_core::{ApproxTextEngine, MountItem, Points, Size};
 use nsh_media::LoopCurve;
 #[cfg(unix)]
 use serde_json::Value;
@@ -257,6 +257,152 @@ fn auto_without_a_speech_tool_names_the_way_out() {
 }
 
 #[cfg(unix)]
+fn long_tone(dir: &Path, seconds: u32) {
+    let samples = 48_000 * seconds;
+    let mut wav = Vec::new();
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36 + samples * 2).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&[16, 0, 0, 0, 1, 0, 1, 0]);
+    wav.extend_from_slice(&48_000u32.to_le_bytes());
+    wav.extend_from_slice(&96_000u32.to_le_bytes());
+    wav.extend_from_slice(&[2, 0, 16, 0]);
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&(samples * 2).to_le_bytes());
+    for index in 0..samples {
+        let value = (f64::from(index) * 440.0 * std::f64::consts::TAU / 48_000.0).sin() * 16_000.0;
+        wav.extend_from_slice(&(value as i16).to_le_bytes());
+    }
+    std::fs::write(dir.join("tone.wav"), wav).expect("the tone is written");
+}
+
+#[cfg(unix)]
+fn word_times(scene: &Value) -> Vec<(String, i64, i64)> {
+    scene["words"]
+        .as_array()
+        .expect("words")
+        .iter()
+        .map(|word| {
+            let time = |key: &str| word[key].as_i64().expect("a time");
+            (word["text"].as_str().expect("a text").to_owned(), time("startMs"), time("endMs"))
+        })
+        .collect()
+}
+
+#[cfg(unix)]
+fn aligned_voice(dir: &Path, script: &str, template: &str, heard: Vec<Value>) -> Output {
+    std::fs::write(dir.join("heard.json"), json!({ "transcription": heard }).to_string()).expect("heard");
+    std::fs::write(dir.join("fake-transcriber.sh"), "#!/bin/sh\ncp \"$(dirname \"$0\")/heard.json\" \"$2\"\n")
+        .expect("the fake transcriber is written");
+    let listen = format!("sh {}/fake-transcriber.sh {{audio}} {{out}}", dir.display());
+    cli(
+        dir,
+        &[
+            "voice",
+            script,
+            "-o",
+            "voice.wav",
+            "--engine",
+            "command",
+            "--command",
+            template,
+            "--align",
+            "--align-command",
+            &listen,
+        ],
+    )
+}
+
+#[cfg(unix)]
+#[test]
+fn every_aligned_word_lasts_even_when_it_is_unheard_or_heard_with_no_length() {
+    for (script, heard) in [
+        ("Um hello world", vec![(" hello", 0, 500), (" world", 500, 900)]),
+        ("hello world", vec![(" hello", 500, 500)]),
+        ("one two three", vec![(" one", 0, 700), (" two", 700, 700), (" three", 700, 1200)]),
+        ("hello um", vec![(" hello", 0, 2000)]),
+    ] {
+        let dir = scratch();
+        let template = fake_engine(dir.path());
+        long_tone(dir.path(), 2);
+        write_script(dir.path(), "talk.txt", script);
+        let heard =
+            heard.iter().map(|(text, from, to)| json!({"text": text, "offsets": {"from": from, "to": to}})).collect();
+        let output = aligned_voice(dir.path(), "talk.txt", &template, heard);
+        assert!(output.status.success(), "{}", words_of(&output));
+        let words = word_times(&timings_of(dir.path())["scenes"][0]);
+        let mut after = 0;
+        for (text, start, end) in &words {
+            assert!(*start >= after && end - start >= 40 && *end <= 2000, "{script}: {text} in {words:?}");
+            after = *end;
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn aligned_words_take_the_heard_times_and_a_missed_word_is_placed_between_them() {
+    let dir = scratch();
+    let template = fake_engine(dir.path());
+    long_tone(dir.path(), 4);
+    write_script(
+        dir.path(),
+        "talk.json",
+        r#"[{"id":"one","text":"One, two three four."},{"id":"two","text":"Five six"}]"#,
+    );
+    let heard: Vec<Value> = [
+        (" one", 100, 400),
+        (" Three", 2000, 2500),
+        (" four", 2500, 2900),
+        (" five", 4700, 5000),
+        (" sicks", 5000, 5400),
+    ]
+    .iter()
+    .map(|(text, from, to)| json!({"text": text, "offsets": {"from": from, "to": to}}))
+    .collect();
+    let output = aligned_voice(dir.path(), "talk.json", &template, heard);
+    assert!(output.status.success(), "{}", words_of(&output));
+    let timings = timings_of(dir.path());
+    assert_eq!(timings["wordTiming"], "aligned");
+    let first = word_times(&timings["scenes"][0]);
+    assert_eq!(first[0], ("One,".to_owned(), 100, 400));
+    assert_eq!(first[1], ("two".to_owned(), 400, 2000), "the missed word fills the gap");
+    assert_eq!(first[2], ("three".to_owned(), 2000, 2500));
+    assert_eq!(first[3], ("four.".to_owned(), 2500, 2900));
+    let second = word_times(&timings["scenes"][1]);
+    assert_eq!(second[0], ("Five".to_owned(), 4700, 5000));
+    assert_eq!(second[1], ("six".to_owned(), 5000, 8500), "a misheard last word runs to the scene's end");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_scene_longer_than_its_max_seconds_is_sped_up_to_fit() {
+    let dir = scratch();
+    let template = fake_engine(dir.path());
+    long_tone(dir.path(), 4);
+    let run = |script: &str, out: &str| {
+        write_script(dir.path(), "talk.json", script);
+        cli(dir.path(), &["voice", "talk.json", "-o", out, "--engine", "command", "--command", &template])
+    };
+    let plain = run(r#"[{"id":"intro","text":"one two three four"}]"#, "voice.wav");
+    assert!(plain.status.success(), "{}", words_of(&plain));
+    let before = word_times(&timings_of(dir.path())["scenes"][0]);
+    let fitted = run(r#"[{"id":"intro","text":"one two three four","maxSeconds":3.5}]"#, "voice.wav");
+    assert!(fitted.status.success(), "{}", words_of(&fitted));
+    let timings = timings_of(dir.path());
+    assert_eq!(timings["duration"], 3.5);
+    assert_eq!(std::fs::metadata(dir.path().join("voice.wav")).expect("the WAV").len(), 44 + 168_000 * 2);
+    for (long, short) in before.iter().zip(word_times(&timings["scenes"][0])) {
+        assert!((short.2 as f64 - long.2 as f64 * 0.875).abs() <= 1.0, "{before:?} {timings}");
+    }
+    let refused = run(r#"[{"id":"intro","text":"one two three four","maxSeconds":3}]"#, "short.wav");
+    assert!(!refused.status.success());
+    let text = words_of(&refused);
+    assert!(text.contains(r#"scene "intro" is 4.0 s; it cannot fit 3 s at 1.25x"#), "{text}");
+    assert!(!dir.path().join("short.wav").exists());
+}
+
+#[cfg(unix)]
 #[test]
 fn whisper_words_become_captions_in_each_format() {
     let dir = scratch();
@@ -357,6 +503,35 @@ fn each_narration_scene_mounts_only_in_its_own_frames() {
 }
 
 #[test]
+fn a_words_spelling_gives_mouth_shapes_that_weigh_into_each_frame() {
+    let bundle = compile(&fixture("lipsync.tsx")).expect("compiles");
+    let mut driver =
+        Driver::start(&bundle, Size::new(Points(320.0), Points(180.0)), 1.0, ApproxTextEngine).expect("starts");
+    driver.select(Some("lipsync")).expect("selects");
+    let shown: Vec<String> = driver
+        .step(0)
+        .expect("steps")
+        .batches
+        .iter()
+        .flat_map(|batch| batch.items.iter())
+        .filter_map(|item| match item {
+            MountItem::Text { text, .. } => Some(text.text.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        shown,
+        [
+            "closed 1000-1100, open 1100-1300, closed 1300-1400",
+            "rest 1.00 / open 1.00 / rest 1.00",
+            "open 0.50 closed 0.50 / open 1.00 / rest 0.50 closed 0.50",
+            "Make=closed open; the=teeth wide; moon,=closed round; five=teeth wide teeth; she=round wide; \
+             Été=wide; 2026=open; ...=",
+        ]
+    );
+}
+
+#[test]
 fn the_voice_example_runs_as_long_as_its_narration() {
     let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/features/voice.tsx");
     let found = compositions(&example).expect("the example's compositions");
@@ -407,4 +582,76 @@ fn narration_defaults_voice_to_true_and_allows_omitting_timings() {
     let non_voice_clips = non_voice.mix_clips();
     assert_eq!(non_voice_clips.len(), 1, "one clip");
     assert!(!non_voice_clips[0].mix.voice, "explicit voice={{false}} is respected");
+}
+
+#[cfg(unix)]
+fn lipsync_with(dir: &Path, rhubarb: &Path) -> Output {
+    let audio = fixture("tone.wav");
+    Command::new(env!("CARGO_BIN_EXE_supermotion"))
+        .current_dir(dir)
+        .env("RHUBARB", rhubarb)
+        .args(["lipsync", audio.to_str().expect("a UTF-8 path"), "-o", "cues.json"])
+        .output()
+        .expect("the CLI starts")
+}
+
+#[cfg(unix)]
+#[test]
+fn lipsync_writes_what_rhubarb_hears_in_our_mouth_shapes() {
+    let dir = scratch();
+    let output = lipsync_with(dir.path(), &fixture("fake-rhubarb.sh"));
+    assert!(output.status.success(), "{}", words_of(&output));
+    assert_eq!(calls(dir.path()), ["-f json -q -o", "RIFF"]);
+    let text = std::fs::read_to_string(dir.path().join("cues.json")).expect("the cues are written");
+    let cue = |from: u32, to: u32, shape: &str| json!({"fromMs": from, "toMs": to, "shape": shape});
+    assert_eq!(
+        serde_json::from_str::<Value>(&text).expect("the cues are JSON"),
+        json!({
+            "kind": "supermotion-mouth-cues",
+            "version": 1,
+            "cues": [
+                cue(50, 150, "closed"),
+                cue(150, 290, "teeth"),
+                cue(290, 400, "wide"),
+                cue(400, 550, "open"),
+                cue(550, 700, "round"),
+                cue(700, 800, "open"),
+            ],
+        })
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn lipsync_refuses_to_write_its_cues_over_the_recording() {
+    let dir = scratch();
+    let recording = std::fs::read(fixture("tone.wav")).expect("the fixture reads");
+    std::fs::write(dir.path().join("same.wav"), &recording).expect("a copy is written");
+    let output = Command::new(env!("CARGO_BIN_EXE_supermotion"))
+        .current_dir(dir.path())
+        .env("RHUBARB", fixture("fake-rhubarb.sh"))
+        .args(["lipsync", "same.wav", "-o", "./same.wav"])
+        .output()
+        .expect("the CLI starts");
+    assert!(!output.status.success(), "{}", words_of(&output));
+    assert!(words_of(&output).contains("is the recording"), "{}", words_of(&output));
+    assert_eq!(std::fs::read(dir.path().join("same.wav")).expect("the recording is still there"), recording);
+}
+
+#[cfg(unix)]
+#[test]
+fn lipsync_without_rhubarb_says_how_to_get_it_and_writes_nothing() {
+    let dir = scratch();
+    let audio = fixture("tone.wav");
+    let output = Command::new(env!("CARGO_BIN_EXE_supermotion"))
+        .current_dir(dir.path())
+        .env("PATH", "")
+        .env_remove("RHUBARB")
+        .args(["lipsync", audio.to_str().expect("a UTF-8 path"), "-o", "cues.json"])
+        .output()
+        .expect("the CLI starts");
+    assert!(!output.status.success());
+    let text = words_of(&output);
+    assert!(text.contains("Rhubarb Lip Sync") && text.contains("RHUBARB"), "{text}");
+    assert!(!dir.path().join("cues.json").exists());
 }

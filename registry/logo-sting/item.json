@@ -1,0 +1,33 @@
+{
+  "$schema": "https://ui.shadcn.com/schema/registry-item.json",
+  "name": "logo-sting",
+  "type": "registry:component",
+  "title": "Logo sting",
+  "description": "A short logo animation with a name: drawn, assembled, flashed or ringed.",
+  "files": [
+    {
+      "path": "logo-sting.tsx",
+      "type": "registry:component"
+    }
+  ],
+  "registryDependencies": [],
+  "meta": {
+    "version": "1.0.0",
+    "license": "MIT",
+    "maintainer": "supermotion",
+    "released": "2026-12-25",
+    "engine": "0.1.0",
+    "plain": [
+      "animate my logo",
+      "short intro for brand",
+      "logo reveal",
+      "opening with our name"
+    ],
+    "technical": [
+      "logo sting",
+      "ident",
+      "bumper"
+    ],
+    "example": "<LogoSting name=\"Northwind\" />"
+  }
+}

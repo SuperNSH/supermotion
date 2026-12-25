@@ -48,16 +48,26 @@ export type KenBurnsProps = {
   children?: JSX.Element;
 };
 
+type CopiedContent = JSX.Element | (() => JSX.Element);
+
 export type TrailProps = {
   layers?: number;
   lag?: number;
-  children?: () => JSX.Element;
+  children?: CopiedContent;
+};
+
+export type EchoTunnelProps = {
+  copies?: number;
+  lag?: number;
+  scale?: number;
+  rotate?: number;
+  children?: CopiedContent;
 };
 
 export type MotionBlurTrailProps = {
   samples?: number;
   shutterAngle?: number;
-  children?: () => JSX.Element;
+  children?: CopiedContent;
 };
 
 const IDENTITY: CameraState = { x: 0, y: 0, zoom: 1, rotation: 0 };
@@ -201,13 +211,28 @@ function shiftedFrame(parent: FrameInfo, shift: number): FrameInfo {
     toAbsolute: (localFrame: number) => parent.toAbsolute(localFrame + shift),
     animated: parent.animated?.sub(shift),
     looped: parent.looped,
+    visibleFrom: (parent.visibleFrom ?? 0) + Math.min(0, shift / parent.rate),
   };
 }
 
 const FULL: ViewStyle = { position: "absolute", left: 0, top: 0, width: "100%", height: "100%" };
 
-function Layer(props: { render: () => JSX.Element }) {
-  return props.render();
+function ownContent(component: string, children: () => CopiedContent | undefined): (copy: number) => CopiedContent {
+  const copyOf = new WeakMap<object, number>();
+  const checked = <T,>(copy: number, content: T): T => {
+    for (const element of [content].flat(Infinity)) {
+      if (typeof element !== "object" || element === null) continue;
+      if ((copyOf.get(element) ?? copy) !== copy) {
+        throw new Error(`${component}: one element cannot be drawn in every copy: write it between the tags, or pass a function that returns it`);
+      }
+      copyOf.set(element, copy);
+    }
+    return content;
+  };
+  return (copy) => {
+    const content = children();
+    return typeof content === "function" ? () => checked(copy, content()) : checked(copy, content);
+  };
 }
 
 export function Trail(props: TrailProps) {
@@ -218,8 +243,7 @@ export function Trail(props: TrailProps) {
     throw new Error(`Trail: layers must be a positive integer, not ${layers}`);
   }
   if (!Number.isFinite(lag) || lag < 0) throw new Error(`Trail: lag must be a finite number of 0 or more, not ${lag}`);
-  const body = props.children;
-  if (body === undefined) throw new Error("Trail: children must be a function that returns the content");
+  const content = ownContent("Trail", () => props.children);
   const copies = Array.from({ length: layers }, (_, index) => {
     const layer = layers - 1 - index;
     const shift = layer * lag;
@@ -227,15 +251,45 @@ export function Trail(props: TrailProps) {
       <If when={parent.frame() - shift >= 0}>
         {() => (
           <View style={{ ...FULL, opacity: 1 - layer / layers }}>
-            <FrameContext.Provider value={shiftedFrame(parent, shift)}>
-              <Layer render={body} />
-            </FrameContext.Provider>
+            <FrameContext.Provider value={shiftedFrame(parent, shift)}>{content(layer)}</FrameContext.Provider>
           </View>
         )}
       </If>
     );
   });
   return <View style={FULL}>{copies}</View>;
+}
+
+export function EchoTunnel(props: EchoTunnelProps) {
+  const parent = FrameContext();
+  const copies = props.copies ?? 8;
+  const lag = props.lag ?? 2;
+  if (!Number.isInteger(copies) || copies < 1 || copies > 32) {
+    throw new Error(`EchoTunnel: copies must be a whole number from 1 to 32, not ${copies}`);
+  }
+  if (!Number.isFinite(lag) || lag < 0) throw new Error(`EchoTunnel: lag must be a finite number of 0 or more, not ${lag}`);
+  const content = ownContent("EchoTunnel", () => props.children);
+  const style = (index: number): ViewStyle => {
+    const scale = props.scale ?? 0.92;
+    const rotate = props.rotate ?? 0;
+    if (!Number.isFinite(scale) || scale <= 0) throw new Error(`EchoTunnel: scale must be a finite number above 0, not ${scale}`);
+    if (!Number.isFinite(rotate)) throw new Error(`EchoTunnel: rotate must be a finite number, not ${rotate}`);
+    const zIndex = scale < 1 ? index : copies - 1 - index;
+    return { ...FULL, zIndex, transform: `scale(${scale ** index}) rotate(${rotate * index}deg)` };
+  };
+  const echoes = Array.from({ length: copies }, (_, index) => {
+    const shift = index * lag;
+    return (
+      <If when={parent.frame() - shift >= 0}>
+        {() => (
+          <View style={style(index)}>
+            <FrameContext.Provider value={shiftedFrame(parent, shift)}>{content(index)}</FrameContext.Provider>
+          </View>
+        )}
+      </If>
+    );
+  });
+  return <View style={FULL}>{echoes}</View>;
 }
 
 export function MotionBlurTrail(props: MotionBlurTrailProps) {
@@ -248,15 +302,12 @@ export function MotionBlurTrail(props: MotionBlurTrailProps) {
   if (!Number.isFinite(shutterAngle) || shutterAngle <= 0 || shutterAngle > 360) {
     throw new Error(`MotionBlurTrail: shutterAngle must be above 0 and at most 360, not ${shutterAngle}`);
   }
-  const body = props.children;
-  if (body === undefined) throw new Error("MotionBlurTrail: children must be a function that returns the content");
+  const content = ownContent("MotionBlurTrail", () => props.children);
   const offsets = Array.from({ length: samples }, (_, index) => (((index + 0.5) / samples - 0.5) * shutterAngle) / 360);
   const nearest = offsets.map((_, index) => index).sort((a, b) => Math.abs(offsets[a]) - Math.abs(offsets[b]) || a - b);
   const copies = nearest.map((index, rank) => (
     <View style={{ ...FULL, opacity: 1 / (rank + 1) }}>
-      <FrameContext.Provider value={shiftedFrame(parent, -offsets[index])}>
-        <Layer render={body} />
-      </FrameContext.Provider>
+      <FrameContext.Provider value={shiftedFrame(parent, -offsets[index])}>{content(index)}</FrameContext.Provider>
     </View>
   ));
   return <View style={FULL}>{copies}</View>;

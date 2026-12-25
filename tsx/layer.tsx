@@ -3,6 +3,7 @@ import { Image, ShaderEffect, signal, untracked, View, type AnimatedNode, type I
 import { Effects, type Effect, type EffectStep } from "./effects";
 import { ConfigContext } from "./host";
 import { parsePath, type PathCurve, type PathData, type PathInput } from "./path";
+import { isGradientString, Stacked } from "./stack";
 
 export type LayerPoint = readonly [number, number];
 
@@ -163,12 +164,6 @@ const FILL: ViewStyle = { position: "absolute", left: 0, top: 0, right: 0, botto
 
 const STRETCH: ViewStyle = { flexGrow: 1, flexShrink: 1, alignSelf: "stretch" };
 
-const MATTE_STACK_STYLE: ViewStyle = { position: "absolute", left: 0, top: 0, width: "100%", height: "200%" };
-
-const MATTE_CONTENT_SLOT: ViewStyle = { position: "absolute", left: 0, top: 0, width: "100%", height: "50%", overflow: "hidden" };
-
-const MATTE_MASK_SLOT: ViewStyle = { position: "absolute", left: 0, top: "50%", width: "100%", height: "50%", overflow: "hidden" };
-
 const MAX_PATH_SEGMENTS = 240;
 
 const BLEND_MODES = new Set<string>([
@@ -221,6 +216,8 @@ const FILTER_OBJECT_KEYS = new Set<string>([
   "hueRotate",
   "dropShadow",
 ]);
+
+const MATTE_OBJECT_KEYS = ["element", "src", "gradient", "mode", "invert", "fit"];
 
 const PLACEMENT_KEYS = new Set<keyof ViewStyle>([
   "position",
@@ -540,16 +537,6 @@ function splitInnerStyle(style: ViewStyle | undefined): ViewStyle {
   return out as ViewStyle;
 }
 
-function isGradientString(value: string): boolean {
-  const trimmed = value.trim().toLowerCase();
-  return (
-    trimmed === "none" ||
-    trimmed.startsWith("linear-gradient(") ||
-    trimmed.startsWith("radial-gradient(") ||
-    trimmed.startsWith("conic-gradient(")
-  );
-}
-
 function isPathData(clip: Exclude<LayerClip, string>): clip is PathData {
   return Array.isArray(clip);
 }
@@ -857,6 +844,13 @@ function isMatteConfigObject(value: unknown): value is LayerMatteObject {
   return "element" in value || "src" in value || "gradient" in value;
 }
 
+function checkMatteKeys(matte: LayerMatteObject): void {
+  const unknown = Object.keys(matte).find((key) => !MATTE_OBJECT_KEYS.includes(key));
+  if (unknown !== undefined) {
+    throw new Error(`<Layer>: unknown matte key "${unknown}"; supported: ${MATTE_OBJECT_KEYS.join(", ")}`);
+  }
+}
+
 function matteBranchOf(matte: LayerMatte | undefined): MatteBranch {
   if (matte === undefined || matte === null || matte === false) return { kind: "none" };
   if (typeof matte === "string") {
@@ -868,6 +862,7 @@ function matteBranchOf(matte: LayerMatte | undefined): MatteBranch {
     return { kind: "shader-image" };
   }
   if (isMatteConfigObject(matte)) {
+    checkMatteKeys(matte);
     matteModeCode(matte.mode);
     if ("element" in matte) {
       return {
@@ -888,6 +883,10 @@ function matteBranchOf(matte: LayerMatte | undefined): MatteBranch {
       validateImageFit(matte.fit);
       return { kind: "shader-image" };
     }
+  }
+  if (typeof matte === "object" && !Array.isArray(matte) && !("animateLayout" in matte)) {
+    const keys = Object.keys(matte).join(", ") || "no keys";
+    throw new Error(`<Layer>: matte needs element, src or gradient, got ${keys}`);
   }
   return { kind: "shader-element", element: matte as JSX.Element, mode: "alpha", invert: false };
 }
@@ -1239,12 +1238,13 @@ export function Layer(props: LayerProps): JSX.Element {
       );
     }
     content = (
-      <View style={{ ...STRETCH, overflow: "hidden" }}>
-        <ShaderEffect source={MATTE_SOURCE} uniforms={resolveMatteUniforms(props.matte, matteBranch)} style={MATTE_STACK_STYLE}>
-          <View style={MATTE_CONTENT_SLOT}>{content}</View>
-          <View style={MATTE_MASK_SLOT}>{maskNode}</View>
-        </ShaderEffect>
-      </View>
+      <Stacked
+        source={MATTE_SOURCE}
+        uniforms={resolveMatteUniforms(props.matte, matteBranch)}
+        style={STRETCH}
+        content={content}
+        picture={maskNode}
+      />
     );
   }
 

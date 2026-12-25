@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use crate::Error;
+use crate::{Error, Extensions, types};
 
 const NSH_JSON: &str = include_str!("../templates/nsh.json");
 const README: &str = include_str!("../templates/README.md");
@@ -35,6 +35,9 @@ pub enum Template {
     Event,
     Pitch,
     Showreel,
+    Promo,
+    Listing,
+    Slideshow,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,7 +49,7 @@ pub struct TemplateInfo {
 }
 
 impl Template {
-    pub const ALL: [Template; 20] = [
+    pub const ALL: [Template; 23] = [
         Self::Blank,
         Self::Captions,
         Self::Explainer,
@@ -67,6 +70,9 @@ impl Template {
         Self::Event,
         Self::Pitch,
         Self::Showreel,
+        Self::Promo,
+        Self::Listing,
+        Self::Slideshow,
     ];
 
     pub fn info(self) -> TemplateInfo {
@@ -93,6 +99,11 @@ impl Template {
             Self::Event => ("event", 360, "An invitation with the name, date, place and a QR code"),
             Self::Pitch => ("pitch", 540, "A five-slide startup deck with push transitions"),
             Self::Showreel => ("showreel", 462, "Fifteen cuts, each with its own transition and backdrop"),
+            Self::Promo => {
+                ("promo", 360, "A sale ad: the discount, the product with old and new price, and a call to shop")
+            }
+            Self::Listing => ("listing", 420, "A property for sale: photos, price, rooms and who to call"),
+            Self::Slideshow => ("slideshow", 450, "Photos with slow zooms, cross-fades, captions and a title"),
         };
         TemplateInfo { name, frames, description }
     }
@@ -120,6 +131,9 @@ impl Template {
             Self::Event => include_str!("../templates/event.tsx"),
             Self::Pitch => include_str!("../templates/pitch.tsx"),
             Self::Showreel => include_str!("../templates/showreel.tsx"),
+            Self::Promo => include_str!("../templates/promo.tsx"),
+            Self::Listing => include_str!("../templates/listing.tsx"),
+            Self::Slideshow => include_str!("../templates/slideshow.tsx"),
         }
     }
 }
@@ -230,8 +244,14 @@ pub fn scaffold_styled(
     style: Option<Style>,
 ) -> Result<Scaffold, Error> {
     let video = styled(&frame(template.source(aspect), aspect), style);
-    let files =
-        [("video.tsx", video.as_str()), ("nsh.json", NSH_JSON), ("README.md", README), (".gitignore", GITIGNORE)];
+    let config = NSH_JSON.replacen('{', "{\n  \"entry\": \"video.tsx\",", 1);
+    let files = [
+        ("video.tsx", video.as_str()),
+        ("nsh.json", config.as_str()),
+        ("README.md", README),
+        (".gitignore", GITIGNORE),
+        (types::TSCONFIG, types::own_tsconfig()),
+    ];
     std::fs::create_dir_all(dir).map_err(|error| Error::io(format!("creating {}", dir.display()), error))?;
     if !force {
         let existing: Vec<PathBuf> =
@@ -247,6 +267,7 @@ pub fn scaffold_styled(
         std::fs::write(&path, source).map_err(|error| Error::io(format!("writing {}", path.display()), error))?;
         written.push(path);
     }
+    types::write_generated(dir, &Extensions::default())?;
     Ok(Scaffold { dir: dir.to_path_buf(), files: written })
 }
 

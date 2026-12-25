@@ -1,14 +1,19 @@
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
-use nsh_core::{FontVariant, TextAlign};
-use nsh_render::{FontRegistry, ShapedBox, TextShape, TextShaper};
+use hyphenation::{Hyphenator, Language, Load, Standard};
+use nsh_core::{FontVariant, FontVariationSettings, TextAlign};
+use nsh_render::{DEFAULT_FONT_FAMILY, FontRegistry, ShapedBox, ShapedLine, TextShape, TextShaper};
 use serde_json::{Value, json};
 use unicode_segmentation::UnicodeSegmentation;
 
 use super::Kit;
 
 const FIT_STEPS: u32 = 20;
+const MAX_OUTLINE_CHARS: usize = 2000;
+
+static ENGLISH: LazyLock<Result<Standard, String>> =
+    LazyLock::new(|| Standard::from_embedded(Language::EnglishUS).map_err(|error| error.to_string()));
 
 pub(super) fn run(name: &str, args: &Value, kit: &Kit) -> Option<Result<Value, String>> {
     match name {
@@ -16,6 +21,7 @@ pub(super) fn run(name: &str, args: &Value, kit: &Kit) -> Option<Result<Value, S
         "text-units" => Some(units(args, kit)),
         "fit-text" => Some(fit(args, kit)),
         "text-fit" => Some(text_fit(args, kit)),
+        "text-outline" => Some(outline(args, kit)),
         _ => None,
     }
 }
@@ -62,6 +68,13 @@ fn shape_of(args: &Value, call: &str, font_size: f32) -> Result<TextShape, Strin
             .and_then(FontVariant::parse)
             .ok_or_else(|| format!("{call}: fontVariant must be font variant names, not {value}"))?,
     };
+    let variations = match &args["fontVariationSettings"] {
+        Value::Null => FontVariationSettings::default(),
+        value => value
+            .as_str()
+            .and_then(FontVariationSettings::parse)
+            .ok_or_else(|| format!("{call}: fontVariationSettings must be CSS axis settings, not {value}"))?,
+    };
     let line_height = number(args, call, "lineHeight")?.unwrap_or(0.0);
     if line_height < 0.0 {
         return Err(format!("{call}: lineHeight must not be below 0, not {line_height}"));
@@ -85,6 +98,7 @@ fn shape_of(args: &Value, call: &str, font_size: f32) -> Result<TextShape, Strin
         font_weight: weight as u16,
         italic,
         variant,
+        variations,
         letter_spacing: number(args, call, "letterSpacing")?.unwrap_or(0.0) as f32,
         line_height: line_height as f32,
         align,
@@ -104,8 +118,16 @@ fn lines_of(args: &Value, call: &str, key: &str) -> Result<u32, String> {
 fn measure(args: &Value, kit: &Kit) -> Result<Value, String> {
     const CALL: &str = "measure-text";
     let fonts = registry(kit, CALL)?;
-    let shape = shape_of(args, CALL, font_size(args, CALL)?)?;
-    let shaped = TextShaper::new(fonts).shape(&shape, &[]);
+    let mut shape = shape_of(args, CALL, font_size(args, CALL)?)?;
+    let mut shaper = TextShaper::new(fonts);
+    let balance = args["balance"] == true;
+    if args["hyphenate"] == "en-US" && shape.max_width.is_some() {
+        let dictionary = ENGLISH.as_ref().map_err(|error| format!("{CALL}: {error}"))?;
+        shape = hyphenated(&mut shaper, shape, dictionary, balance);
+    } else if balance {
+        shape.max_width = balanced_width(&mut shaper, &shape);
+    }
+    let shaped = shaper.shape(&shape, &[]);
     let lines: Vec<Value> = shaped.lines.iter().map(|line| json!({ "text": line.text, "width": line.width })).collect();
     Ok(json!({
         "width": shaped.width,
@@ -114,6 +136,34 @@ fn measure(args: &Value, kit: &Kit) -> Result<Value, String> {
         "descent": shaped.descent,
         "lines": lines,
     }))
+}
+
+fn outline(args: &Value, kit: &Kit) -> Result<Value, String> {
+    const CALL: &str = "useTextOutline";
+    let fonts = registry(kit, CALL)?;
+    let size = font_size(args, CALL)?;
+    let shape = shape_of(args, CALL, size)?;
+    if shape.text.contains(['\n', '\r']) {
+        return Err(format!("{CALL}: text must be one line"));
+    }
+    let length = shape.text.chars().count();
+    if length > MAX_OUTLINE_CHARS {
+        return Err(format!("{CALL}: text must be at most {MAX_OUTLINE_CHARS} characters, not {length}"));
+    }
+    let family = shape.family.as_deref().unwrap_or(DEFAULT_FONT_FAMILY);
+    let found =
+        fonts.text_outline(&shape.text, family, shape.font_weight, size).map_err(|error| format!("{CALL}: {error}"))?;
+    let contours: Vec<Vec<f32>> = found
+        .glyph_origins
+        .iter()
+        .enumerate()
+        .flat_map(|(glyph, &[left, up])| {
+            let flipped =
+                move |contour: &Vec<[f32; 2]>| contour.iter().flat_map(|&[x, y]| [x + left, -y - up]).collect();
+            found.glyph(glyph).iter().map(flipped)
+        })
+        .collect();
+    Ok(json!({ "contours": contours, "glyphEnds": found.glyph_ends, "advance": found.advance }))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -228,12 +278,28 @@ fn fit(args: &Value, kit: &Kit) -> Result<Value, String> {
     }
     let shape = shape_of(args, CALL, smallest)?;
     let mut shaper = TextShaper::new(fonts);
-    let mut fits = |size: f32| fits_at(&mut shaper, &shape, size, width, lines);
+    let size = largest_size(&mut shaper, &shape, width, lines, smallest, largest);
+    if args["balance"] != true || lines < 2 {
+        return Ok(json!({ "fontSize": size }));
+    }
+    let sized = TextShape { font_size: size, max_width: Some(width), ..shape };
+    Ok(json!({ "fontSize": size, "width": balanced_width(&mut shaper, &sized) }))
+}
+
+fn largest_size(
+    shaper: &mut TextShaper<'_>,
+    shape: &TextShape,
+    width: f32,
+    lines: u32,
+    smallest: f32,
+    largest: f32,
+) -> f32 {
+    let mut fits = |size: f32| fits_at(shaper, shape, size, width, lines);
     if !fits(smallest) {
-        return Ok(json!({ "fontSize": smallest }));
+        return smallest;
     }
     if fits(largest) {
-        return Ok(json!({ "fontSize": largest }));
+        return largest;
     }
     let (mut low, mut high) = (smallest, largest);
     for _ in 0..FIT_STEPS {
@@ -244,7 +310,152 @@ fn fit(args: &Value, kit: &Kit) -> Result<Value, String> {
             high = middle;
         }
     }
-    Ok(json!({ "fontSize": (low * 100.0).floor() / 100.0 }))
+    (low * 100.0).floor() / 100.0
+}
+
+fn balanced_width(shaper: &mut TextShaper<'_>, shape: &TextShape) -> Option<f32> {
+    let limit = shape.max_width?;
+    let mut trial = TextShape { max_lines: 0, ..shape.clone() };
+    let greedy = shaper.shape(&trial, &[]);
+    let count = greedy.lines.len();
+    let truncated = shape.max_lines > 0 && count > shape.max_lines as usize;
+    if count < 2 || truncated || greedy.min_width >= limit {
+        return shape.max_width;
+    }
+    let (mut low, mut high) = (greedy.min_width.ceil(), limit);
+    for _ in 0..FIT_STEPS {
+        let middle = (low + high) / 2.0;
+        trial.max_width = Some(middle);
+        if shaper.shape(&trial, &[]).lines.len() <= count {
+            high = middle;
+        } else {
+            low = middle;
+        }
+    }
+    Some(high.ceil().min(limit))
+}
+
+fn hyphenated(shaper: &mut TextShaper<'_>, shape: TextShape, dictionary: &Standard, balance: bool) -> TextShape {
+    let Some(limit) = shape.max_width else { return shape };
+    let (mut lines, _) = hyphen_lines(shaper, &shape, limit, dictionary);
+    let count = lines.len();
+    let kept = shape.max_lines as usize;
+    if balance && count > 1 && (kept == 0 || count <= kept) {
+        let (mut low, mut high) = (1.0, limit);
+        for _ in 0..FIT_STEPS {
+            let middle = (low + high) / 2.0;
+            let (trial, whole) = hyphen_lines(shaper, &shape, middle, dictionary);
+            if whole && trial.len() <= count {
+                (high, lines) = (middle, trial);
+            } else {
+                low = middle;
+            }
+        }
+    }
+    if kept > 0 {
+        lines.truncate(kept);
+    }
+    TextShape { text: lines.join("\n"), max_width: None, max_lines: 0, ..shape }
+}
+
+fn hyphen_lines(
+    shaper: &mut TextShaper<'_>,
+    shape: &TextShape,
+    width: f32,
+    dictionary: &Standard,
+) -> (Vec<String>, bool) {
+    let mut lines = Vec::new();
+    let mut whole = true;
+    let mut trial = TextShape { max_width: Some(width), max_lines: 0, ..shape.clone() };
+    for paragraph in shape.text.split('\n') {
+        let mut rest = paragraph;
+        loop {
+            trial.max_width = Some(width);
+            let wrapped = first_lines(shaper, &mut trial, rest);
+            let [first, second, ..] = wrapped.as_slice() else {
+                lines.push(rest.to_owned());
+                break;
+            };
+            let next = byte_at(rest, second.start);
+            let letter = |c: char| c.is_alphabetic() && !breaks_anywhere(c);
+            let inside = rest[..next].ends_with(letter) && rest[next..].starts_with(letter);
+            let start = if inside {
+                rest[..next].trim_end_matches(char::is_alphabetic).len()
+            } else {
+                next + rest[next..].find(|c: char| c.is_alphabetic() || c.is_whitespace()).unwrap_or(0)
+            };
+            let word = &rest[start..];
+            let word = &word[..word.find(|c: char| !c.is_alphabetic()).unwrap_or(word.len())];
+            trial.max_width = None;
+            let cut = dictionary.hyphenate(word).breaks.into_iter().rev().map(|at| start + at).find(|&at| {
+                trial.text = format!("{}-", &rest[..at]);
+                shaper.shape(&trial, &[]).width <= width
+            });
+            match cut {
+                Some(at) => {
+                    lines.push(format!("{}-", &rest[..at]));
+                    rest = &rest[at..];
+                }
+                None => {
+                    let word_start = rest[..start]
+                        .char_indices()
+                        .rfind(|&(_, c)| breaks_after(c))
+                        .map(|(at, c)| at + c.len_utf8())
+                        .filter(|&at| inside && !rest[..at].trim().is_empty());
+                    let (line, next) = match word_start {
+                        Some(at) => (&rest[..at], at),
+                        None => {
+                            whole &= !inside;
+                            (first.text.as_str(), next)
+                        }
+                    };
+                    lines.push(line.trim_end().to_owned());
+                    rest = &rest[next..];
+                }
+            }
+        }
+    }
+    (lines, whole)
+}
+
+fn first_lines(shaper: &mut TextShaper<'_>, trial: &mut TextShape, rest: &str) -> Vec<ShapedLine> {
+    let mut take = trial.max_width.map_or(0.0, |width| 6.0 * width / trial.font_size).max(32.0) as usize;
+    loop {
+        let from = (take.min(rest.len())..rest.len()).find(|&at| rest.is_char_boundary(at)).unwrap_or(rest.len());
+        let end = rest[from..]
+            .char_indices()
+            .find(|&(_, c)| breaks_after(c) || breaks_anywhere(c))
+            .map_or(rest.len(), |(at, c)| from + at + c.len_utf8());
+        trial.text = rest[..end].to_owned();
+        let lines = shaper.shape(trial, &[]).lines;
+        if lines.len() > 2 || end == rest.len() {
+            return lines;
+        }
+        take = take.saturating_mul(2);
+    }
+}
+
+fn breaks_after(character: char) -> bool {
+    matches!(character, '-' | '\u{2014}') || character.is_whitespace() && !matches!(character, '\u{A0}' | '\u{202F}')
+}
+
+fn breaks_anywhere(character: char) -> bool {
+    matches!(
+        character as u32,
+        0x0E00..=0x0EFF | 0x1000..=0x109F | 0x1780..=0x17FF | 0x2E80..=0xA4CF | 0xF900..=0xFAFF | 0xFF00..=0xFFEF
+        | 0x20000..=0x3FFFF
+    )
+}
+
+fn byte_at(text: &str, utf16: u32) -> usize {
+    let mut seen = 0;
+    for (byte, character) in text.char_indices() {
+        if seen >= utf16 {
+            return byte;
+        }
+        seen += character.len_utf16() as u32;
+    }
+    text.len()
 }
 
 fn fits_at(shaper: &mut TextShaper<'_>, shape: &TextShape, size: f32, width: f32, lines: u32) -> bool {
@@ -380,6 +591,93 @@ mod tests {
     }
 
     #[test]
+    fn balancing_keeps_the_line_count_and_whole_words() {
+        let registry = FontRegistry::new(false);
+        let mut shaper = TextShaper::new(&registry);
+        let args = json!({ "text": "An extraordinarily long word", "fontSize": 40, "maxWidth": 400 });
+        let shape = shape_of(&args, "measure-text", 40.0).expect("a shape");
+        let greedy = shaper.shape(&shape, &[]);
+        let width = balanced_width(&mut shaper, &shape);
+        let even = shaper.shape(&TextShape { max_width: width, ..shape.clone() }, &[]);
+        assert_eq!(even.lines.len(), greedy.lines.len());
+        assert!(even.lines.iter().any(|line| line.text.contains("extraordinarily")), "{:?}", even.lines);
+        let cut = TextShape { max_lines: 1, ..shape.clone() };
+        assert_eq!(balanced_width(&mut shaper, &cut), cut.max_width, "truncated text is left alone");
+    }
+
+    #[test]
+    fn hyphenated_lines_fit_and_lose_no_letter() {
+        let registry = FontRegistry::new(false);
+        let mut shaper = TextShaper::new(&registry);
+        let dictionary = ENGLISH.as_ref().expect("the embedded dictionary");
+        let text = "Representative internationalisation, unquestionably!\n\nxyzzyqwrtplkjhgfdsmnbvcz end";
+        let shape = TextShape { max_width: Some(150.0), ..plain(text) };
+        for balance in [false, true] {
+            let broken = hyphenated(&mut shaper, shape.clone(), dictionary, balance);
+            let letters = |text: &str| text.chars().filter(|c| !c.is_whitespace() && *c != '-').collect::<String>();
+            assert_eq!(letters(&broken.text), letters(text));
+            assert!(broken.text.contains("-\n"), "{}", broken.text);
+            for line in shaper.shape(&broken, &[]).lines {
+                assert!(line.width <= 150.0, "{:?} in {}", line, broken.text);
+            }
+        }
+        let cut = TextShape { max_lines: 2, ..shape };
+        assert_eq!(hyphenated(&mut shaper, cut, dictionary, true).text.lines().count(), 2);
+    }
+
+    fn cuts_inside_words(original: &str, broken: &str) -> Vec<String> {
+        let mut rest = original;
+        let mut cuts = Vec::new();
+        for line in broken.lines() {
+            let hyphen = line.ends_with('-') && !rest.trim_start().starts_with(line);
+            let shown = if hyphen { &line[..line.len() - 1] } else { line };
+            rest = rest.trim_start().strip_prefix(shown).expect("lines follow the text");
+            let before = shown.chars().next_back().is_some_and(char::is_alphabetic);
+            if !hyphen && before && rest.starts_with(char::is_alphabetic) {
+                cuts.push(line.to_owned());
+            }
+        }
+        cuts
+    }
+
+    #[test]
+    fn a_long_word_after_other_words_moves_down_before_it_is_split() {
+        let registry = FontRegistry::new(false);
+        let mut shaper = TextShaper::new(&registry);
+        let dictionary = ENGLISH.as_ref().expect("the embedded dictionary");
+        let texts = ["We expect a representative understanding", "\"internationalisation,\" (representative)"];
+        for text in texts {
+            for width in [170.0_f32, 180.0, 190.0, 200.0] {
+                for balance in [false, true] {
+                    let shape = TextShape { max_width: Some(width), font_size: 40.0, ..plain(text) };
+                    let broken = hyphenated(&mut shaper, shape, dictionary, balance).text;
+                    assert_eq!(cuts_inside_words(text, &broken), Vec::<String>::new(), "{width} {balance}: {broken:?}");
+                    assert!(!broken.lines().any(|line| line.ends_with('(')), "{width} {balance}: {broken:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn hyphenating_takes_time_in_proportion_to_the_text() {
+        let registry = FontRegistry::new(false);
+        let mut shaper = TextShaper::new(&registry);
+        let dictionary = ENGLISH.as_ref().expect("the embedded dictionary");
+        let mut seconds = |words: usize| {
+            let shape = TextShape { max_width: Some(200.0), ..plain(&"representative ".repeat(words)) };
+            (0..3)
+                .map(|_| {
+                    let start = std::time::Instant::now();
+                    hyphenated(&mut shaper, shape.clone(), dictionary, false);
+                    start.elapsed().as_secs_f64()
+                })
+                .fold(f64::MAX, f64::min)
+        };
+        let (short, long) = (seconds(100), seconds(800));
+        assert!(long < short * 20.0, "8 times the text took {:.0} times as long", long / short);
+    }
+
+    #[test]
     fn a_fit_answer_never_overflows_the_width_it_fits() {
         let registry = FontRegistry::new(false);
         let shape = TextShape {
@@ -389,6 +687,7 @@ mod tests {
             font_weight: 400,
             italic: false,
             variant: FontVariant::default(),
+            variations: FontVariationSettings::default(),
             letter_spacing: 0.0,
             line_height: 0.0,
             align: TextAlign::Left,
@@ -408,6 +707,7 @@ mod tests {
             font_weight: 400,
             italic: false,
             variant: FontVariant::default(),
+            variations: FontVariationSettings::default(),
             letter_spacing: 0.0,
             line_height: 0.0,
             align: TextAlign::Left,

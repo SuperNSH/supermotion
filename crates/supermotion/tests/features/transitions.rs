@@ -68,6 +68,50 @@ fn frames_at_concurrency(entry: &str, id: &str, first: u32, last: u32, concurren
         .collect()
 }
 
+const CUSTOM: &str = "custom.tsx";
+
+#[test]
+fn a_custom_step_wipe_shows_both_scenes_half_way() {
+    let mid = still_at(CUSTOM, "wipe", 20);
+    assert_colour(&mid, 80, 90, BLUE, "left of the edge is the incoming scene");
+    assert_colour(&mid, 240, 90, RED, "right of the edge is the outgoing scene");
+    assert_colour(&still_at(CUSTOM, "wipe", 10), 160, 90, RED, "the transition starts on the outgoing scene");
+    assert_colour(&still_at(CUSTOM, "wipe", 30), 160, 90, BLUE, "and settles on the incoming scene");
+}
+
+#[test]
+fn a_custom_transition_reads_its_params() {
+    let mid = still_at(CUSTOM, "params", 20);
+    assert_colour(&mid, 160, 10, GREEN, "the colour param");
+    assert_colour(&mid, 40, 90, BLUE, "left of the edge param");
+    assert_colour(&mid, 120, 90, RED, "right of the edge param");
+}
+
+#[test]
+fn a_custom_transition_is_the_same_on_one_and_four_workers_and_alone() {
+    let one = frames_at_concurrency(CUSTOM, "wipe", 8, 32, 1);
+    let four = frames_at_concurrency(CUSTOM, "wipe", 8, 32, 4);
+    assert!(one == four, "1 and 4 workers draw the same frames");
+    let alone = frames_at_concurrency(CUSTOM, "wipe", 20, 20, 1);
+    assert!(alone[0] == one[12], "frame 20 alone equals frame 20 in a run");
+}
+
+#[test]
+fn a_custom_transition_that_cannot_render_fails_by_name() {
+    for (id, needles) in [
+        ("timed", ["item 1's transition", "nsh.time counts from when the frame was first drawn"]),
+        ("broken", ["item 1's transition", "does not compile"]),
+        ("bad-param", ["item 1's transition", "\"turns\" must be"]),
+        ("with-direction", ["\"step-wipe\"", "takes no direction"]),
+        ("wrong-type", ["item 1's transition", "uniform `edge` is a `f32`"]),
+        ("misspelled", ["item 1's transition", "uniform `egde`"]),
+        ("missing", ["item 1's transition", "uniform `edge` has no value"]),
+    ] {
+        let error = still(CUSTOM, id, 20).expect_err(id).to_string();
+        assert!(needles.iter().all(|needle| error.contains(needle)), "{id}: {error}");
+    }
+}
+
 const TYPES: &str = "types.tsx";
 const CAMERA: &str = "camera.tsx";
 
@@ -98,6 +142,9 @@ fn every_transition_starts_on_the_outgoing_scene_and_settles_on_the_incoming_one
         "swirl",
         "burn",
         "pixelate",
+        "whip",
+        "light-leak",
+        "matte",
     ];
     for id in types {
         let start = still_at(TYPES, id, 10);
@@ -105,6 +152,101 @@ fn every_transition_starts_on_the_outgoing_scene_and_settles_on_the_incoming_one
         let settled = still_at(TYPES, id, 30);
         assert_colour(&settled, 160, 90, BLUE, &format!("{id} settles on the incoming scene"));
         assert_colour(&settled, 2, 2, BLUE, &format!("{id} covers the whole frame when settled"));
+    }
+}
+
+#[test]
+fn a_whip_and_a_light_leak_start_and_end_exactly_on_the_scenes() {
+    for id in ["whip", "light-leak"] {
+        for (edge, scene) in [(10, 0), (30, 35)] {
+            let pixels = still_at(TYPES, id, edge);
+            let plain = still_at(TYPES, id, scene);
+            let worst = pixels.iter().zip(&plain).map(|(a, b)| a.abs_diff(*b)).max();
+            assert!(worst <= Some(1), "{id} at frame {edge} is the plain scene, off by {worst:?}");
+        }
+    }
+}
+
+const WHIP: &str = "whip.tsx";
+
+fn stripe_contrast(pixels: &[u8], channel: usize, columns: std::ops::Range<u32>) -> u8 {
+    let values: Vec<u8> = columns.map(|x| colour_at(pixels, x, 90)[channel]).collect();
+    values.iter().max().expect("a column") - values.iter().min().expect("a column")
+}
+
+#[test]
+fn a_whip_smears_the_two_scenes_across_the_cut() {
+    let slide = still_at(WHIP, "slide", 20);
+    let whip = still_at(WHIP, "whip", 20);
+    for (channel, columns, scene) in [(2, 60..100, "incoming"), (0, 220..260, "outgoing")] {
+        let sharp = stripe_contrast(&slide, channel, columns.clone());
+        assert!(sharp > 250, "a slide keeps the {scene} stripes sharp: {sharp}");
+        let smeared = stripe_contrast(&whip, channel, columns);
+        assert!(smeared < 100, "a whip smears the {scene} stripes: {smeared}");
+    }
+    let edge = still_at(WHIP, "whip", 10);
+    assert!(stripe_contrast(&edge, 0, 60..100) > 250, "the stripes are sharp before the whip moves");
+}
+
+#[test]
+fn a_whip_and_a_light_leak_are_the_same_on_one_and_four_workers() {
+    for (entry, id) in [(WHIP, "whip"), (TYPES, "light-leak")] {
+        assert!(frames_at_concurrency(entry, id, 12, 28, 1) == frames_at_concurrency(entry, id, 12, 28, 4), "{id}");
+    }
+}
+
+#[test]
+fn a_light_leak_adds_its_colour_over_the_cut() {
+    let [_, green, _] = colour_at(&still_at(TYPES, "light-leak-green", 20), 160, 60);
+    assert!(green > 120, "the leak peaks half way: {green}");
+    let error = still(TYPES, "light-leak-direction", 20).expect_err("a light leak has no direction");
+    assert!(error.to_string().contains("takes no direction"), "{error}");
+}
+
+const MATTE: &str = "matte.tsx";
+
+#[test]
+fn a_matte_wipes_from_its_dark_parts_to_its_light_parts() {
+    for (id, red_at_both_ends) in [("gradient", true), ("hard", true), ("element", true), ("image", false)] {
+        assert_colour(&still_at(MATTE, id, 10), 8, 90, RED, &format!("{id} starts on the outgoing scene"));
+        assert_colour(&still_at(MATTE, id, 10), 312, 90, RED, &format!("{id} starts on the outgoing scene"));
+        assert_colour(&still_at(MATTE, id, 30), 312, 90, BLUE, &format!("{id} settles on the incoming scene"));
+        let mid = still_at(MATTE, id, 20);
+        let (first, last) = if red_at_both_ends { (40, 280) } else { (280, 40) };
+        assert_colour(&mid, first, 90, BLUE, &format!("{id} reveals the dark side first"));
+        assert_colour(&mid, last, 90, RED, &format!("{id} reveals the light side last"));
+    }
+    let hard = still_at(MATTE, "hard", 20);
+    assert_colour(&hard, 150, 90, BLUE, "a hard edge sits half way");
+    assert_colour(&hard, 170, 90, RED, "a hard edge sits half way");
+    let [red, _, blue] = colour_at(&still_at(MATTE, "gradient", 20), 160, 90);
+    assert!((60..=195).contains(&red) && (60..=195).contains(&blue), "softness blends the edge: {red} {blue}");
+}
+
+#[test]
+fn a_matte_is_the_same_on_one_and_four_workers() {
+    for id in ["gradient", "image"] {
+        assert!(frames_at_concurrency(MATTE, id, 12, 28, 1) == frames_at_concurrency(MATTE, id, 12, 28, 4), "{id}");
+        assert!(
+            frames_at_concurrency(MATTE, id, 20, 20, 1)[0] == frames_at_concurrency(MATTE, id, 12, 28, 4)[8],
+            "{id} alone"
+        );
+    }
+}
+
+#[test]
+fn a_matte_option_that_does_not_fit_is_named() {
+    for (id, needle) in [
+        ("missing", "\"matte\" needs a matte"),
+        ("number", "\"matte\" needs a matte"),
+        ("object", "\"matte\" needs a matte"),
+        ("soft", "softness must be a number from 0 to 1"),
+        ("direction", "takes no direction"),
+        ("elsewhere", "only \"matte\" takes a matte"),
+        ("soft-elsewhere", "only \"matte\" takes a softness"),
+    ] {
+        let error = still(MATTE, id, 20).expect_err(id).to_string();
+        assert!(error.contains(needle), "{id}: {error}");
     }
 }
 
@@ -367,6 +509,76 @@ fn a_trail_draws_fading_copies_behind_the_moving_content() {
 }
 
 #[test]
+fn an_echo_tunnel_nests_each_earlier_frame_inside_the_later_one() {
+    let pixels = still_at(CAMERA, "tunnel", 20);
+    assert_colour(&pixels, 10, 10, [200, 0, 0], "the current frame fills the outside");
+    assert_colour(&pixels, 90, 50, [160, 0, 0], "five frames ago at half size");
+    assert_colour(&pixels, 160, 90, [120, 0, 0], "ten frames ago at a quarter");
+}
+
+#[test]
+fn an_echo_tunnel_turns_each_copy_about_the_centre() {
+    let pixels = still_at(CAMERA, "tunnel-turn", 20);
+    assert_colour(&pixels, 160, 10, WHITE, "the current bar stays at the top");
+    assert_colour(&pixels, 200, 90, WHITE, "the echo is turned a quarter and half as big");
+    assert_colour(&pixels, 120, 90, BLACK, "nothing on the other side");
+}
+
+#[test]
+fn an_echo_tunnel_that_grows_keeps_the_current_frame_on_top() {
+    let pixels = still_at(CAMERA, "tunnel-out", 20);
+    assert_colour(&pixels, 160, 90, [200, 0, 0], "the current frame");
+    assert_colour(&pixels, 130, 90, [160, 0, 0], "the older, larger echo behind it");
+}
+
+#[test]
+fn an_echo_tunnel_frame_is_the_same_alone_and_on_four_workers() {
+    for id in ["tunnel", "tunnel-moving"] {
+        let one = frames_at_concurrency(CAMERA, id, 0, 23, 1);
+        assert!(one == frames_at_concurrency(CAMERA, id, 0, 23, 4), "{id}: 1 and 4 workers");
+        assert!(frames_at_concurrency(CAMERA, id, 20, 20, 1)[0] == one[20], "{id}: frame 20 alone");
+    }
+}
+
+#[test]
+fn an_echo_tunnel_that_cannot_be_drawn_fails_by_name() {
+    for (id, needle) in
+        [("tunnel-many", "copies must be a whole number from 1 to 32"), ("tunnel-flat", "scale must be")]
+    {
+        let error = still(CAMERA, id, 20).expect_err(id).to_string();
+        assert!(error.contains("EchoTunnel") && error.contains(needle), "{id}: {error}");
+    }
+}
+
+#[test]
+fn a_trail_draws_its_content_in_every_copy_however_it_is_written() {
+    for id in ["tunnel", "trail", "motion-blur"] {
+        let expected = frames_at_concurrency(CAMERA, &format!("{id}-function"), 0, 23, 1);
+        for form in ["element", "sequence"] {
+            let id = format!("{id}-{form}");
+            assert!(frames_at_concurrency(CAMERA, &id, 0, 23, 1) == expected, "{id}: differs from the function form");
+            assert!(frames_at_concurrency(CAMERA, &id, 0, 23, 4) == expected, "{id}: 4 workers");
+            assert!(frames_at_concurrency(CAMERA, &id, 20, 20, 1)[0] == expected[20], "{id}: frame 20 alone");
+        }
+    }
+    let pixels = still_at(CAMERA, "trail-sequence", 20);
+    assert_colour(&pixels, 125, 70, WHITE, "the current copy");
+    let near = colour_at(&pixels, 95, 70)[0];
+    assert!((140..=200).contains(&near), "the first copy is two thirds bright, got {near}");
+}
+
+#[test]
+fn a_trail_that_would_draw_one_element_in_every_copy_fails_by_name() {
+    for (id, name) in
+        [("tunnel-shared", "EchoTunnel"), ("trail-shared", "Trail"), ("motion-blur-shared", "MotionBlurTrail")]
+    {
+        let error = still(CAMERA, id, 20).expect_err(id).to_string();
+        let needle = format!("Error: {name}: one element cannot be drawn in every copy");
+        assert!(error.contains(&needle), "{id}: {error}");
+    }
+}
+
+#[test]
 fn a_motion_blur_trail_centres_its_copies_on_the_frame() {
     let pixels = still_at(CAMERA, "motion-blur", 0);
     assert_colour(&pixels, 10, 70, WHITE, "the current position is fully covered");
@@ -394,7 +606,10 @@ fn a_kenburns_in_a_series_item_zooms_over_its_own_length() {
 fn bad_transition_input_fails_the_composition_and_names_the_mistake() {
     let cases = [
         ("bad-type", "has the unknown type \"sideways\""),
-        ("bad-direction", "has the unknown direction \"up\""),
+        (
+            "bad-direction",
+            "has the unknown direction \"up\"; use left, right, top, bottom, top-left, top-right, bottom-left, bottom-right",
+        ),
         ("bad-axis", "\"flip\" takes left, right, top or bottom"),
         ("bad-timing", "takes either timing or durationInFrames and easing, not both"),
         ("bad-duration", "needs a positive integer durationInFrames"),
@@ -411,6 +626,95 @@ fn bad_transition_input_fails_the_composition_and_names_the_mistake() {
     for (id, message) in cases {
         let error = still("invalid.tsx", id, 0).expect_err(id);
         assert!(error.to_string().contains(message), "{id}: {error}");
+    }
+}
+
+const PARENTS: &str = "parents.tsx";
+
+fn beyond(pixels: &[u8], others: &[u8], tolerance: i32, counted: impl Fn(u32, u32) -> bool) -> Option<String> {
+    (0..180).flat_map(|y| (0..WIDTH).map(move |x| (x, y))).filter(|&(x, y)| counted(x, y)).find_map(|(x, y)| {
+        let (a, b) = (colour_at(pixels, x, y), colour_at(others, x, y));
+        let far = a.iter().zip(b).any(|(a, b)| (i32::from(*a) - i32::from(b)).abs() > tolerance);
+        far.then(|| format!("({x}, {y}) is {a:?}, not {b:?}"))
+    })
+}
+
+#[test]
+fn a_shader_transition_in_a_scaled_or_turned_parent_shows_only_its_two_scenes() {
+    let within = |x: u32, y: u32| (82..238).contains(&x) && (47..133).contains(&y);
+    let outside = |x: u32, y: u32| !(78..242).contains(&x) || !(43..137).contains(&y);
+    for name in ["dissolve", "ripple", "swirl", "burn", "glitch", "pixelate", "light-leak", "wipe"] {
+        for parent in ["scaled", "turned"] {
+            let frame = still_at(PARENTS, &format!("{name}-{parent}"), 18);
+            let page = GREEN.into_iter().chain([255]).cycle().take(frame.len()).collect::<Vec<_>>();
+            assert_eq!(beyond(&frame, &page, 0, outside), None, "{name}, {parent}: the page around the scenes");
+            if name == "light-leak" {
+                continue;
+            }
+            let seen = (0..180).flat_map(|y| (0..WIDTH).map(move |x| (x, y))).filter(|&(x, y)| within(x, y));
+            let most = seen.map(|(x, y)| colour_at(&frame, x, y)[1]).max();
+            let ember = if name == "burn" { 160 } else { 4 };
+            assert!(most <= Some(ember), "{name}, {parent}: the page shows through the scenes: {most:?}");
+        }
+    }
+    let leak = |parent: &str| still_at(PARENTS, &format!("light-leak-{parent}"), 18);
+    let (plain, scaled, turned) = (leak("plain"), leak("scaled"), leak("turned"));
+    for (x, y) in [(20, 20), (160, 90), (300, 160)] {
+        assert_colour(&scaled, 80 + x / 2, 45 + y / 2, colour_at(&plain, x, y), "the leak at half the size");
+        assert_colour(&turned, 239 - x / 2, 134 - y / 2, colour_at(&plain, x, y), "the leak upside down");
+    }
+}
+
+#[test]
+fn a_shader_transition_in_a_faded_filtered_or_clipped_parent_keeps_the_outgoing_scene() {
+    let faded = |c: [u8; 3]| [0, 1, 2].map(|i| (f32::from(c[i]) * 0.8 + f32::from(GREEN[i]) * 0.2).round() as u8);
+    let inside = |x: u32, y: u32| (x * 9).abs_diff(1440).pow(2) + (y * 9).abs_diff(810).pow(2) < 780_u32.pow(2);
+    for name in ["dissolve", "ripple", "swirl", "burn", "glitch", "pixelate", "light-leak", "wipe"] {
+        let shot = |parent: &str| still_at(PARENTS, &format!("{name}-{parent}"), 18);
+        let plain = shot("plain");
+        let under = |change: &dyn Fn([u8; 3]) -> [u8; 3]| -> Vec<u8> {
+            plain
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .flat_map(|p| [change([p[0], p[1], p[2]]).as_slice(), &[255]].concat())
+                .collect()
+        };
+        for (parent, expected) in [
+            ("opacity", under(&faded)),
+            ("brightness", under(&|c| c.map(|v| v / 2))),
+            ("multiply", plain.clone()),
+            ("clip", plain.clone()),
+        ] {
+            assert_eq!(beyond(&shot(parent), &expected, 3, inside), None, "{name}, {parent}");
+        }
+    }
+    let blurred = still_at(PARENTS, "wipe-blur", 18);
+    assert_colour(&blurred, 60, 90, BLUE, "the incoming scene under a blur");
+    assert_colour(&blurred, 200, 90, RED, "the outgoing scene under a blur");
+}
+
+#[test]
+fn a_shader_transition_in_a_parent_is_the_same_on_one_and_four_workers_and_alone() {
+    for id in ["dissolve-scaled", "wipe-turned-cards", "dissolve-scaled-opacity"] {
+        let one = frames_at_concurrency(PARENTS, id, 8, 22, 1);
+        assert!(one == frames_at_concurrency(PARENTS, id, 8, 22, 4), "{id}: 1 and 4 workers");
+        assert!(frames_at_concurrency(PARENTS, id, 18, 18, 1)[0] == one[10], "{id}: frame 18 alone");
+    }
+}
+
+#[test]
+fn a_dissolve_or_a_wipe_leaves_the_page_around_its_scenes_alone() {
+    let around = |left: u32, top: u32, right: u32, bottom: u32| {
+        move |x: u32, y: u32| !(left..right).contains(&x) || !(top..bottom).contains(&y)
+    };
+    for (id, around, tolerance) in [
+        ("dissolve-plain-cards", around(80, 40, 240, 140), 0),
+        ("wipe-plain-cards", around(80, 40, 240, 140), 0),
+        ("dissolve-scaled-cards", around(118, 63, 202, 117), 0),
+    ] {
+        let (before, mid) = (still_at(PARENTS, id, 5), still_at(PARENTS, id, 20));
+        assert_eq!(beyond(&mid, &before, tolerance, around), None, "{id}: the page during the transition");
     }
 }
 

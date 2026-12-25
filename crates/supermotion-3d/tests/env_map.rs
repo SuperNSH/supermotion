@@ -1,7 +1,10 @@
 use std::sync::Arc;
 
 use glam::{Mat4, Vec3, Vec4};
-use supermotion_3d::{EnvMap, Material, Object, Result, Scene, ToneMapping, primitive, render};
+use supermotion_3d::{
+    Assets, EnvMap, Error, Image, Material, ModelPart, Object, Result, Scene, Texture, ToneMapping, parse_scene,
+    primitive, render,
+};
 
 const SUN: Vec3 = Vec3::new(-0.499, 0.399, 0.769);
 
@@ -456,5 +459,147 @@ mod gpu {
         });
         assert!(hashes.iter().all(|hash| *hash == one), "an HDRI scene paints the same bytes from 1 and 4 threads");
         Ok(())
+    }
+}
+
+struct NoAssets;
+
+impl Assets for NoAssets {
+    fn model(&mut self, src: &str) -> Result<Arc<Vec<ModelPart>>> {
+        Err(Error::new(format!("no model {src}")))
+    }
+
+    fn texture(&mut self, src: &str) -> Result<Arc<Texture>> {
+        Err(Error::new(format!("no texture {src}")))
+    }
+}
+
+fn parsed(environment: &str) -> Result<Scene> {
+    let json = format!(
+        r#"{{"camera":{{"position":[0,0,4],"target":[0,0,0],"up":[0,1,0],"fov":40,"near":0.1,"far":100}},"environment":{environment},"objects":[]}}"#
+    );
+    parse_scene(&json, &mut NoAssets)
+}
+
+fn sky_map(elevation: f32, azimuth: f32) -> Result<Arc<EnvMap>> {
+    let scene = parsed(&format!(r#"{{"sky":{{"sunElevation":{elevation},"sunAzimuth":{azimuth}}}}}"#))?;
+    Ok(scene.env_map.expect("a sky map"))
+}
+
+fn direction_of(map: &EnvMap, index: usize) -> Vec3 {
+    let (column, row) = (index % map.width as usize, index / map.width as usize);
+    let theta = (row as f32 + 0.5) / map.height as f32 * std::f32::consts::PI;
+    let phi = ((column as f32 + 0.5) / map.width as f32 - 0.5) * std::f32::consts::TAU;
+    Vec3::new(theta.sin() * phi.cos(), theta.cos(), theta.sin() * phi.sin())
+}
+
+fn upper_sky(map: &EnvMap) -> Vec3 {
+    map.texels
+        .iter()
+        .enumerate()
+        .map(|(index, texel)| (direction_of(map, index), *texel))
+        .filter(|(direction, _)| direction.y > 0.0)
+        .map(|(direction, texel)| texel * (1.0 - direction.y * direction.y).sqrt())
+        .sum()
+}
+
+#[test]
+fn a_low_sun_gives_a_redder_sky_than_a_high_sun() -> Result<()> {
+    let (low, high) = (upper_sky(&*sky_map(3.0, 0.0)?), upper_sky(&*sky_map(60.0, 0.0)?));
+    assert!(low.x / low.z > high.x / high.z * 1.3, "low {low:?}, high {high:?}");
+    assert!(high.z > high.x, "a noon sky is blue: {high:?}");
+    Ok(())
+}
+
+#[test]
+fn the_sun_of_a_sky_sits_where_its_elevation_and_azimuth_say() -> Result<()> {
+    let map = sky_map(30.0, 90.0)?;
+    let (brightest, _) = map
+        .texels
+        .iter()
+        .enumerate()
+        .max_by(|(_, a), (_, b)| a.element_sum().total_cmp(&b.element_sum()))
+        .expect("texels");
+    let expected = Vec3::new(30f32.to_radians().cos(), 30f32.to_radians().sin(), 0.0);
+    let found = direction_of(&map, brightest);
+    assert!(found.dot(expected) > 3f32.to_radians().cos(), "the sun is at {found:?}");
+    assert_eq!(map.texels, sky_map(30.0, 90.0)?.texels);
+    Ok(())
+}
+
+#[test]
+fn a_sky_outside_its_ranges_is_refused_by_name() {
+    for (sky, expected) in [
+        (r#"{"sunAzimuth":0}"#, "sunElevation"),
+        (r#"{"sunElevation":10}"#, "sunAzimuth"),
+        (r#"{"sunElevation":91,"sunAzimuth":0}"#, "sunElevation"),
+        (r#"{"sunElevation":10,"sunAzimuth":0,"turbidity":1}"#, "turbidity"),
+    ] {
+        let error = parsed(&format!(r#"{{"sky":{sky}}}"#)).expect_err("refused").message().to_owned();
+        assert!(error.contains(expected), "{sky}: {error}");
+    }
+}
+
+#[test]
+fn a_map_file_and_a_sky_together_are_refused() {
+    let both = r#"{"src":"nope.png","sky":{"sunElevation":5,"sunAzimuth":0}}"#;
+    for environment in [both.to_owned(), format!(r#"{{"base":{both},"panels":[]}}"#)] {
+        let error = parsed(&environment).expect_err("refused").message().to_owned();
+        assert!(error.contains("environment takes { src } or { sky }, not both"), "{environment}: {error}");
+    }
+}
+
+fn chrome(environment: &str) -> Result<Image> {
+    let json = format!(
+        r#"{{"camera":{{"position":[0,0,4],"target":[0,0,0],"up":[0,1,0],"fov":40,"orthoHeight":2.5,"near":0.1,"far":100}},"environment":{environment},"toneMapping":"linear","antialias":1,"objects":[{{"kind":"mesh","component":"Mesh","geometry":"sphere","args":[1,96,64],"matrix":[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1],"material":{{"metalness":1,"roughness":0.04}}}}]}}"#
+    );
+    let scene = parse_scene(&json, &mut NoAssets)?;
+    let one = render(&scene, 101, 101, 1)?;
+    assert_eq!(one.rgba, render(&scene, 101, 101, 4)?.rgba, "the worker count changes nothing");
+    Ok(one)
+}
+
+#[test]
+fn a_panel_shows_in_a_chrome_sphere_where_the_mirror_puts_it() -> Result<()> {
+    let right = chrome(r#"{"base":"none","panels":[{"direction":[1,0,0],"width":30,"height":30,"color":[1,0,0]}]}"#)?;
+    assert!(at(&right, 79, 50)[0] > 200 && at(&right, 79, 50)[1] < 10, "{:?}", at(&right, 79, 50));
+    for (x, y) in [(21, 50), (50, 50), (50, 21)] {
+        assert!(at(&right, x, y)[0] <= 2, "only the right side mirrors it: {x},{y} {:?}", at(&right, x, y));
+    }
+    let top = chrome(r#"{"base":"none","panels":[{"direction":[0,3,0],"width":30,"height":30}]}"#)?;
+    assert!(at(&top, 50, 21)[0] > 200, "{:?}", at(&top, 50, 21));
+    assert_eq!(at(&top, 50, 79), [0, 0, 0, 255]);
+    Ok(())
+}
+
+#[test]
+fn panels_sit_on_top_of_the_base_environment() -> Result<()> {
+    let panel = r#"[{"direction":[1,0,0],"width":30,"height":30,"color":[0,1,0],"intensity":2}]"#;
+    for base in [r#""studio""#, r#""sunset""#, r#"{"sky":{"sunElevation":40,"sunAzimuth":0}}"#] {
+        let plain = chrome(&format!(r#"{{"base":{base},"panels":[]}}"#))?;
+        let lit = chrome(&format!(r#"{{"base":{base},"panels":{panel}}}"#))?;
+        assert!(at(&lit, 79, 50)[1] > 200, "{base}: {:?}", at(&lit, 79, 50));
+        assert_eq!(at(&lit, 21, 50), at(&plain, 21, 50), "{base}: the rest is the base");
+        assert!(at(&plain, 21, 50)[0] > 0, "{base} is not black");
+    }
+    let default_base = chrome(&format!(r#"{{"panels":{panel}}}"#))?;
+    assert_eq!(default_base.rgba, chrome(&format!(r#"{{"base":"studio","panels":{panel}}}"#))?.rgba);
+    Ok(())
+}
+
+#[test]
+fn bad_panels_are_refused_by_name() {
+    let panel = r#"{"direction":[1,0,0],"width":30,"height":30}"#;
+    let many = vec![panel; 17].join(",");
+    for (environment, expected) in [
+        (format!(r#"{{"panels":[{many}]}}"#), "at most 16"),
+        (r#"{"base":"studio"}"#.to_owned(), "panels"),
+        (r#"{"panels":[{"direction":[0,0,0],"width":30,"height":30}]}"#.to_owned(), "direction"),
+        (r#"{"panels":[{"direction":[1,0,0],"width":0,"height":30}]}"#.to_owned(), "width"),
+        (r#"{"panels":[{"direction":[1,0,0],"width":30,"height":180}]}"#.to_owned(), "height"),
+        (r#"{"sky":{"sunElevation":1,"sunAzimuth":0},"panels":[]}"#.to_owned(), "base"),
+    ] {
+        let error = parsed(&environment).expect_err("refused").message().to_owned();
+        assert!(error.contains(expected), "{environment}: {error}");
     }
 }

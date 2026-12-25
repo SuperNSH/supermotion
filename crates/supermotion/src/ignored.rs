@@ -3,6 +3,7 @@ use std::{collections::BTreeSet, path::Path};
 use crate::{
     app_log::IgnoredImage,
     review::{Finding, Severity},
+    suggest::nearest,
     tsx_scan::{SourceFile, style_sites},
 };
 
@@ -251,31 +252,10 @@ fn shortened(value: &str) -> String {
 }
 
 fn nearest_key(key: &str) -> Option<&'static str> {
-    let allowed = (key.chars().count() / 4).max(1);
-    let typo = STYLE_KEYS
-        .iter()
-        .map(|known| (edit_distance(key, known), *known))
-        .filter(|(distance, _)| *distance <= allowed)
-        .min_by_key(|(distance, _)| *distance);
-    typo.map(|(_, known)| known).or_else(|| {
+    nearest(key, STYLE_KEYS.iter().copied()).or_else(|| {
         let longer = STYLE_KEYS.iter().copied().filter(|known| known.starts_with(key));
         longer.min_by_key(|known| (!known.ends_with("Color"), known.len()))
     })
-}
-
-fn edit_distance(a: &str, b: &str) -> usize {
-    let b: Vec<char> = b.to_lowercase().chars().collect();
-    let mut row: Vec<usize> = (0..=b.len()).collect();
-    for (i, from) in a.to_lowercase().chars().enumerate() {
-        let mut diagonal = row[0];
-        row[0] = i + 1;
-        for (j, to) in b.iter().enumerate() {
-            let kept = diagonal + usize::from(from != *to);
-            diagonal = row[j + 1];
-            row[j + 1] = kept.min(row[j] + 1).min(diagonal + 1);
-        }
-    }
-    row[b.len()]
 }
 
 #[cfg(test)]

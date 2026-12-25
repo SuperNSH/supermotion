@@ -1,0 +1,32 @@
+{
+  "$schema": "https://ui.shadcn.com/schema/registry-item.json",
+  "name": "card-stack",
+  "type": "registry:component",
+  "title": "Card stack",
+  "description": "Cards come to the front one after another.",
+  "files": [
+    {
+      "path": "card-stack.tsx",
+      "type": "registry:component"
+    }
+  ],
+  "registryDependencies": [],
+  "meta": {
+    "version": "1.0.0",
+    "license": "MIT",
+    "maintainer": "supermotion",
+    "released": "2026-12-24",
+    "engine": "0.1.0",
+    "plain": [
+      "deck of cards",
+      "flip through cards",
+      "one card at a time",
+      "swipe cards away"
+    ],
+    "technical": [
+      "card stack",
+      "card carousel"
+    ],
+    "example": "<CardStack cards={[{ title: \"Plan\", body: \"Write it down\" }, { title: \"Build\" }, { title: \"Ship\" }]} />"
+  }
+}

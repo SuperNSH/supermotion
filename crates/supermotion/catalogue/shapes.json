@@ -1,0 +1,929 @@
+[
+  {
+    "name": "Arrow",
+    "kind": "component",
+    "one_line": "Draws a straight arrow from one point to another with a two-line head of set length and angle.",
+    "plain": ["draw an arrow", "point at something", "line with a pointed end", "show which way to go", "arrow from here to there"],
+    "technical": ["vector arrow", "leader line"],
+    "related": ["makeArrow", "Line", "Callout"],
+    "example": "<Arrow from={[100, 200]} to={[600, 200]} headLength={24} stroke=\"#ffffff\" strokeWidth={6} />"
+  },
+  {
+    "name": "Brace",
+    "kind": "component",
+    "one_line": "Draws a curly brace shape in a width by height box; side sets whether its point faces right or left.",
+    "plain": ["curly bracket beside a list", "group these items together", "mark a range of rows", "bracket around several things"],
+    "technical": ["curly brace", "grouping annotation"],
+    "related": ["makeBrace", "Callout"],
+    "example": "<Brace x={100} y={100} width={40} height={300} side=\"right\" stroke=\"#ffffff\" />"
+  },
+  {
+    "name": "Callout",
+    "kind": "component",
+    "one_line": "Draws a rounded box with a pointed tail reaching a point below it, for speech bubbles and labels.",
+    "plain": ["speech bubble", "box with a pointer", "label pointing at something", "comic talking bubble", "tooltip with a tail"],
+    "technical": ["speech balloon", "leader annotation"],
+    "related": ["makeCallout", "Arrow"],
+    "example": "<Callout x={100} y={100} width={300} height={120} radius={16} tail={[220, 320]} fill=\"#ffffff\" />"
+  },
+  {
+    "name": "Checkmark",
+    "kind": "component",
+    "one_line": "Draws a tick mark inside a box of the given width and height.",
+    "plain": ["tick mark", "done check icon", "show it is correct", "success tick being drawn"],
+    "technical": ["checkmark glyph", "vector icon"],
+    "related": ["Cross", "makeCheckmark"],
+    "example": "<Checkmark x={200} y={200} width={80} height={60} stroke=\"#33cc55\" strokeWidth={8} />"
+  },
+  {
+    "name": "Circle",
+    "kind": "component",
+    "one_line": "Draws a circle at a centre point with a radius, filled or stroked.",
+    "plain": ["draw a circle", "round dot", "coloured ball shape", "round badge behind text"],
+    "technical": ["vector circle", "disc primitive"],
+    "related": ["Ellipse", "Ring", "makeCircle"],
+    "example": "<Circle cx={960} cy={540} radius={120} fill=\"#ff55cc\" />"
+  },
+  {
+    "name": "CountFlip",
+    "kind": "component",
+    "one_line": "Counts from one number to another on split-flap digit cards, with a set number of decimals.",
+    "plain": ["numbers flipping like a departure board", "count up to a number", "flip clock digits", "animated stat counter"],
+    "technical": ["split-flap display", "number ticker"],
+    "related": ["TextMorph", "Ticker"],
+    "example": "<CountFlip from={0} to={1250} durationInFrames={90} decimals={0} />"
+  },
+  {
+    "name": "Cross",
+    "kind": "component",
+    "one_line": "Draws an X made of two crossing lines, centred on cx, cy with a set size.",
+    "plain": ["x mark", "close button icon", "show it is wrong", "cross something out"],
+    "technical": ["saltire", "vector icon"],
+    "related": ["Checkmark", "makeCross"],
+    "example": "<Cross cx={960} cy={540} size={120} stroke=\"#ff3355\" strokeWidth={10} />"
+  },
+  {
+    "name": "CrossMorph",
+    "kind": "component",
+    "one_line": "Crossfades two elements while scaling and blurring them, so one dissolves into the other.",
+    "plain": ["dissolve one thing into another", "blurry fade between two screens", "soft swap of two pictures", "melt from title to logo"],
+    "technical": ["crossfade", "blur dissolve"],
+    "related": ["Flip", "MagicMove"],
+    "example": "<CrossMorph from={<Circle cx={960} cy={540} radius={200} fill=\"#ff55cc\" />} to={<Rect x={760} y={340} width={400} height={400} fill=\"#00ccff\" />} at={30} durationInFrames={30} />"
+  },
+  {
+    "name": "DeviceShowcase",
+    "kind": "component",
+    "one_line": "Puts its children in a rounded device frame that rises in, tilts in 3D and catches a light glint.",
+    "plain": ["show my app on a phone", "tilted screenshot in a frame", "fake phone around my screen", "float a screen at an angle"],
+    "technical": ["device mockup", "3d perspective tilt"],
+    "related": ["Flip", "Parallax"],
+    "example": "<DeviceShowcase width={540} height={1100} tilt={{ x: 12, y: -20 }}><Rect x={0} y={0} width={540} height={1100} fill=\"#3366ff\" /></DeviceShowcase>"
+  },
+  {
+    "name": "Ellipse",
+    "kind": "component",
+    "one_line": "Draws an ellipse with horizontal and vertical radii around a centre point.",
+    "plain": ["draw an oval", "stretched circle", "egg like round shape", "wide flat circle"],
+    "technical": ["ellipse primitive", "radii"],
+    "related": ["Circle", "makeEllipse"],
+    "example": "<Ellipse cx={960} cy={540} radiusX={300} radiusY={150} fill=\"#0099ff\" />"
+  },
+  {
+    "name": "Flip",
+    "kind": "component",
+    "one_line": "Turns a front element over to a back element like a card, once at each frame listed in at.",
+    "plain": ["flip a card over", "show the back side", "turn over to reveal answer", "two sided card spin"],
+    "technical": ["card flip", "3d rotation"],
+    "related": ["DeviceShowcase", "CrossMorph"],
+    "example": "<Flip front={<Rect x={660} y={340} width={600} height={400} fill=\"#3366ff\" />} back={<Rect x={660} y={340} width={600} height={400} fill=\"#ffcc00\" />} at={[30]} axis=\"y\" />"
+  },
+  {
+    "name": "FocusBox",
+    "kind": "component",
+    "one_line": "Darkens the whole frame except one box that moves between the rects in steps (dim 0 to 1, default 0.72).",
+    "plain": ["darken everything except one area", "spotlight part of the screen", "look here highlight", "move a highlight between buttons"],
+    "technical": ["spotlight overlay", "dim mask"],
+    "related": ["Marker", "ZoomTo"],
+    "example": "<FocusBox steps={[{ at: 0, x: 100, y: 100, width: 300, height: 200 }, { at: 60, x: 600, y: 300, width: 400, height: 240 }]} />"
+  },
+  {
+    "name": "Grid",
+    "kind": "component",
+    "one_line": "Draws a rectangle split into columns and rows by lines, for graph paper or table lines.",
+    "plain": ["graph paper background", "lines across and down", "empty table lines", "checkered guide lines"],
+    "technical": ["gridlines", "vector grid"],
+    "related": ["Line", "Rect", "makeGrid"],
+    "example": "<Grid x={100} y={100} width={600} height={400} columns={4} rows={3} stroke=\"#333333\" />"
+  },
+  {
+    "name": "Heart",
+    "kind": "component",
+    "one_line": "Draws a heart inside a square whose top-left corner is x, y and whose side is size.",
+    "plain": ["draw a heart", "like button shape", "love symbol", "favourite icon"],
+    "technical": ["heart glyph", "vector icon"],
+    "related": ["Star", "Circle", "makeHeart"],
+    "example": "<Heart x={860} y={440} size={200} fill=\"#ff3355\" />"
+  },
+  {
+    "name": "Line",
+    "kind": "component",
+    "one_line": "Draws a straight line between two points.",
+    "plain": ["draw a straight line", "connect two dots", "divider between sections", "line from here to there"],
+    "technical": ["stroke segment", "connector"],
+    "related": ["Arrow", "Spline", "makeLine"],
+    "example": "<Line from={[100, 100]} to={[700, 400]} stroke=\"#ffffff\" strokeWidth={4} />"
+  },
+  {
+    "name": "LogoGrid",
+    "kind": "component",
+    "one_line": "Lays elements out in a centred grid of fixed cards and brings them in one after another.",
+    "plain": ["wall of customer logos", "cards appearing one by one", "rows of partner logos", "show many items in tiles"],
+    "technical": ["logo wall", "staggered reveal"],
+    "related": ["Ticker", "Parallax"],
+    "example": "<LogoGrid items={[<Text>One</Text>, <Text>Two</Text>, <Text>Three</Text>, <Text>Four</Text>]} columns={2} cellWidth={300} cellHeight={160} stagger={4} />"
+  },
+  {
+    "name": "MagicMove",
+    "kind": "component",
+    "one_line": "Animates items with the same id from their box in one step to their box in the next; render(id) draws each.",
+    "plain": ["things slide to new places", "same item moves between screens", "rearrange boxes smoothly", "card grows into next layout"],
+    "technical": ["shared element transition", "smart animate"],
+    "related": ["CrossMorph", "LogoGrid"],
+    "example": "<MagicMove steps={[{ at: 0, items: { a: { x: 100, y: 100, width: 200, height: 200 } } }, { at: 60, items: { a: { x: 800, y: 300, width: 300, height: 300 } } }]} render={() => <Rect x={0} y={0} width={300} height={300} fill=\"#ffffff\" />} />"
+  },
+  {
+    "name": "Marker",
+    "kind": "component",
+    "one_line": "Draws an animated hand drawn mark (circle, arrow, box, strike or highlight) around a target box, for annotating a UI.",
+    "plain": ["circle a word by hand", "scribble around a button", "cross a price out", "highlighter pen over text", "point out something on screen"],
+    "technical": ["hand-drawn annotation", "highlighter stroke"],
+    "related": ["FocusBox", "RoughUnderline", "ZoomTo"],
+    "example": "<Marker kind=\"circle\" box={{ x: 200, y: 300, width: 400, height: 80 }} at={20} color=\"#ffff00\" />"
+  },
+  {
+    "name": "Morph",
+    "kind": "component",
+    "one_line": "Morphs one outline into another. progress 0 shows the from path and 1 shows the to path.",
+    "plain": ["turn a square into a circle", "one shape becomes another", "icon smoothly changes form", "wobbly blob changing shape"],
+    "technical": ["shape morphing", "path tween"],
+    "related": ["morphPath", "interpolatePaths", "MagicMove"],
+    "example": "<Morph from=\"M 100 100 H 500 V 500 H 100 Z\" to=\"M 300 100 L 500 500 H 100 Z\" progress={0.5} fill=\"#00ccff\" />"
+  },
+  {
+    "name": "MotionPath",
+    "kind": "component",
+    "one_line": "Places its children on a path at progress 0 to 1, rotated to follow it when orient is set.",
+    "plain": ["move an object along a curve", "car driving along a road", "dot travels down a route", "follow a drawn line"],
+    "technical": ["orient to tangent"],
+    "related": ["pointAtLength", "tangentAtLength"],
+    "example": "<MotionPath d=\"M 100 800 C 500 200 1400 200 1800 800\" progress={0.5} size={40} orient><Circle cx={20} cy={20} radius={20} fill=\"#ffffff\" /></MotionPath>"
+  },
+  {
+    "name": "Parallax",
+    "kind": "component",
+    "one_line": "Stacks layers and pans them together; each moves pan times its depth, so higher depth moves further.",
+    "plain": ["background moves slower than front", "fake depth from flat layers", "layers sliding at different speeds", "3d feel when panning pictures"],
+    "technical": ["parallax scrolling", "depth layers"],
+    "related": ["CameraLayer", "Scrolly"],
+    "example": "<Parallax pan={{ x: 200, y: 0 }} layers={[{ depth: 0.3, children: <Rect x={200} y={200} width={900} height={600} fill=\"#223355\" /> }, { depth: 1, children: <Circle cx={1100} cy={600} radius={150} fill=\"#ffcc00\" /> }]} />"
+  },
+  {
+    "name": "Path",
+    "kind": "component",
+    "one_line": "Draws a shape from an SVG d string or path data; draw from 0 to 1 traces it on, and d can be a function.",
+    "plain": ["draw my own custom shape", "freehand outline from svg code", "line that draws itself on", "any squiggle or outline", "pen stroke", "signature writing on", "thinning line", "curved arrow", "gradient line"],
+    "technical": ["svg path", "vector path", "variable width stroke", "taper", "arrowhead marker"],
+    "related": ["parsePath", "evolvePath", "Svg", "Arrow", "MotionPath", "useTextOutline"],
+    "example": "<Path d=\"M0 0 L200 0 L100 170 Z\" fill=\"#66ff66\" />"
+  },
+  {
+    "name": "Pie",
+    "kind": "component",
+    "one_line": "Draws a wedge of a circle from startAngle to endAngle in degrees, clockwise from 3 o'clock.",
+    "plain": ["pizza slice shape", "part of a circle", "three quarter circle", "wedge showing a share"],
+    "technical": ["circular sector", "wedge"],
+    "related": ["Ring", "makePie"],
+    "example": "<Pie cx={960} cy={540} radius={200} startAngle={-90} endAngle={90} fill=\"#3366ff\" />"
+  },
+  {
+    "name": "Polygon",
+    "kind": "component",
+    "one_line": "Draws a regular polygon with a number of sides around a centre, with a radius and rotation.",
+    "plain": ["draw a hexagon", "five sided shape", "stop sign outline", "shape with equal sides"],
+    "technical": ["regular polygon", "n-gon"],
+    "related": ["Star", "Triangle", "makePolygon"],
+    "example": "<Polygon cx={960} cy={540} radius={160} sides={6} fill=\"#cc66ff\" />"
+  },
+  {
+    "name": "Rect",
+    "kind": "component",
+    "one_line": "Draws a rectangle with an optional corner radius. x and y are the top-left corner.",
+    "plain": ["draw a box", "card with rounded corners", "coloured panel behind text", "square block"],
+    "technical": ["rectangle", "corner radius"],
+    "related": ["RoughRect", "Grid", "makeRect"],
+    "example": "<Rect x={100} y={100} width={600} height={300} radius={24} fill=\"#222222\" />"
+  },
+  {
+    "name": "Ring",
+    "kind": "component",
+    "one_line": "Draws a ring (donut): an outer circle with an inner circle cut out.",
+    "plain": ["donut shape", "circle with a hole", "thick round border", "hollow disc"],
+    "technical": ["annulus", "inner radius"],
+    "related": ["Circle", "Pie", "makeRing"],
+    "example": "<Ring cx={960} cy={540} outerRadius={200} innerRadius={170} fill=\"#ffffff\" />"
+  },
+  {
+    "name": "RoughCircle",
+    "kind": "component",
+    "one_line": "Hand drawn style circle. Its outline is jittered from a seed and a roughness amount.",
+    "plain": ["sketchy circle", "circle drawn by hand", "wobbly doodle ring", "loose pencil style circle"],
+    "technical": ["hand-drawn style", "seeded jitter"],
+    "related": ["RoughEllipse", "RoughRect", "Circle"],
+    "example": "<RoughCircle cx={960} cy={540} radius={150} seed=\"a\" roughness={1.5} stroke=\"#ffffff\" />"
+  },
+  {
+    "name": "RoughEllipse",
+    "kind": "component",
+    "one_line": "Hand drawn style ellipse, jittered from a seed and roughness.",
+    "plain": ["sketchy oval", "scribbled oval around words", "oval drawn by hand", "loose pencil style oval"],
+    "technical": ["hand-drawn ellipse", "sketch style"],
+    "related": ["RoughCircle", "Ellipse"],
+    "example": "<RoughEllipse cx={960} cy={540} radiusX={300} radiusY={160} seed={3} stroke=\"#ffffff\" />"
+  },
+  {
+    "name": "RoughRect",
+    "kind": "component",
+    "one_line": "Hand drawn style rectangle, jittered from a seed and roughness. x and y are the top-left corner.",
+    "plain": ["sketchy box", "box drawn by hand", "doodle frame around something", "whiteboard style rectangle"],
+    "technical": ["hand-drawn style", "seeded jitter"],
+    "related": ["RoughCircle", "Rect"],
+    "example": "<RoughRect x={100} y={100} width={500} height={300} seed={2} stroke=\"#ffffff\" />"
+  },
+  {
+    "name": "RoughUnderline",
+    "kind": "component",
+    "one_line": "Draws a slightly wavy hand-drawn line of a given width starting at x, y, to underline text.",
+    "plain": ["underline a word by hand", "marker line under title", "emphasise text with a scribble", "wobbly underline"],
+    "technical": ["hand-drawn underline", "sketch underline"],
+    "related": ["RoughRect", "Line"],
+    "example": "<RoughUnderline x={100} y={300} width={500} seed={5} stroke=\"#ffff00\" />"
+  },
+  {
+    "name": "Scrolly",
+    "kind": "component",
+    "one_line": "Scrolls tall content inside a window of the given height, to the y offset set at each anchor frame.",
+    "plain": ["scroll down a web page", "long screenshot moving up", "pause at sections while scrolling", "fake someone browsing a site", "pan down a long screenshot"],
+    "technical": ["scroll animation", "scroll keyframes"],
+    "related": ["Parallax", "ZoomTo"],
+    "example": "<Scrolly height={1080} anchors={[{ at: 0, y: 0 }, { at: 120, y: 900 }]}><Rect x={100} y={100} width={600} height={1800} fill=\"#3366ff\" /></Scrolly>"
+  },
+  {
+    "name": "Spline",
+    "kind": "component",
+    "one_line": "Draws a smooth curve through a list of points, optionally closed into a loop.",
+    "plain": ["smooth curve through points", "curvy line between dots", "flowing wavy line", "soft blob outline"],
+    "technical": ["catmull-rom spline", "curve tension"],
+    "related": ["catmullRom", "makeSpline", "Line"],
+    "example": "<Spline points={[[100, 500], [400, 200], [800, 500]]} tension={0.5} stroke=\"#ffffff\" />"
+  },
+  {
+    "name": "Star",
+    "kind": "component",
+    "one_line": "Draws a star with a number of points and outer and inner radii around a centre.",
+    "plain": ["draw a star", "rating star", "sparkle or burst shape", "gold award star"],
+    "technical": ["star polygon", "inner radius"],
+    "related": ["Polygon", "Heart", "makeStar"],
+    "example": "<Star cx={960} cy={540} outerRadius={200} innerRadius={90} points={5} fill=\"#ffcc00\" />"
+  },
+  {
+    "name": "Svg",
+    "kind": "component",
+    "one_line": "Shows an SVG string as vector art; draw from 0 to 1 traces its shapes on when the SVG can be drawn.",
+    "plain": ["show my svg logo", "use a vector icon file", "logo that draws itself", "animated icon from design tool", "draw on arrows", "arrowhead appears with line", "animate diagram arrows", "dots appear along drawing"],
+    "technical": ["scalable vector graphics", "vector graphics", "svg marker-start marker-end", "stroke draw-on markers"],
+    "related": ["svgPaths", "scanSvg", "Path"],
+    "example": "<Svg src={'<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 100\"><path d=\"M10 80 L50 10 L90 80 Z\" fill=\"none\" stroke=\"#ffffff\" stroke-width=\"4\"/></svg>'} draw={0.5} width={400} />"
+  },
+  {
+    "name": "TextMorph",
+    "kind": "component",
+    "one_line": "Morphs one text into the next by character or word at the given frames, with fade and blur.",
+    "plain": ["one word changes into another", "letters rearrange into new word", "headline rewrites itself", "swap text smoothly"],
+    "technical": ["text morphing", "shared glyph animation"],
+    "related": ["Ticker", "CountFlip", "TexMorph"],
+    "example": "<TextMorph texts={[\"Fast\", \"Simple\", \"Headless\"]} at={[0, 40, 80]} match=\"char\" durationInFrames={24} />"
+  },
+  {
+    "name": "Ticker",
+    "kind": "component",
+    "one_line": "Shows one word at a time and slides to the next, holding each for hold frames, in a loop.",
+    "plain": ["rotating words in a headline", "words sliding up one by one", "changing word at sentence end", "cycle through a list"],
+    "technical": ["word carousel", "vertical ticker"],
+    "related": ["TextMorph", "LogoGrid"],
+    "example": "<Ticker words={[\"design\", \"code\", \"video\"]} hold={30} slide={12} />"
+  },
+  {
+    "name": "Triangle",
+    "kind": "component",
+    "one_line": "Draws a triangle fitted into a box: apex at the top centre, base along the bottom edge.",
+    "plain": ["draw a triangle", "play button shape", "pointed warning sign", "arrow tip shape"],
+    "technical": ["isosceles triangle", "apex"],
+    "related": ["Polygon", "makeTriangle"],
+    "example": "<Triangle x={100} y={100} width={200} height={180} fill=\"#ffcc00\" />"
+  },
+  {
+    "name": "ZoomTo",
+    "kind": "component",
+    "one_line": "Zooms the view in to a rectangle of its children, holds, then zooms back out.",
+    "plain": ["zoom in on a detail", "magnify part of the screen", "zoom in then back out", "show a small button bigger"],
+    "technical": ["punch-in", "zoom to region"],
+    "related": ["FocusBox", "Camera", "KenBurns"],
+    "example": "<ZoomTo rect={{ x: 300, y: 200, width: 400, height: 250 }} at={30} durationInFrames={120}><Rect x={300} y={200} width={400} height={250} fill=\"#3366ff\" /></ZoomTo>"
+  },
+  {
+    "name": "catmullRom",
+    "kind": "function",
+    "one_line": "Turns a list of points into one smooth curve that passes through every point. Returns path data.",
+    "plain": ["smooth line through my points", "curve that hits every dot", "turn dots into a curve", "round off a zigzag route"],
+    "technical": ["spline interpolation"],
+    "related": ["Spline", "makeSpline", "parsePath"],
+    "example": "const d = catmullRom([{ x: 0, y: 0 }, { x: 200, y: 150 }, { x: 400, y: 0 }], { tension: 0.5 });"
+  },
+  {
+    "name": "centerPath",
+    "kind": "function",
+    "one_line": "Moves a path so its bounding box is centred in a width by height box. Returns new path data.",
+    "plain": ["put a shape in the middle", "centre my logo outline", "shape is off to one side", "move drawing to screen centre"],
+    "technical": ["bounding box centring", "translation"],
+    "related": ["pathBounds", "transformPath"],
+    "example": "const d = centerPath(\"M 0 0 L 200 0 L 100 170 Z\", 1920, 1080);"
+  },
+  {
+    "name": "cutPath",
+    "kind": "function",
+    "one_line": "Keeps only the first length units of a path, so the stroke looks partly drawn.",
+    "plain": ["keep only the start of line", "half drawn line", "trim a line to length", "chop off end of curve"],
+    "technical": ["path trimming", "arc length"],
+    "related": ["evolvePath", "subpath"],
+    "example": "const d = cutPath(\"M 0 0 H 600\", 250);"
+  },
+  {
+    "name": "evolvePath",
+    "kind": "function",
+    "one_line": "Returns the first progress fraction (0 to 1) of a path. This is the usual way to draw a stroke on.",
+    "plain": ["make a line draw itself", "trace a shape on screen", "handwriting reveal of outline", "line growing over time"],
+    "technical": ["draw-on animation", "trim path"],
+    "related": ["cutPath", "pathLength"],
+    "example": "const d = evolvePath(0.5, \"M 0 0 C 100 200 300 200 400 0\");"
+  },
+  {
+    "name": "getSubpaths",
+    "kind": "function",
+    "one_line": "Splits a path into its separate subpaths, one path per subpath, so each piece can be animated on its own.",
+    "plain": ["split shape into its pieces", "separate the parts of drawing", "animate each piece on its own", "break icon into strokes"],
+    "technical": ["subpaths", "compound path"],
+    "related": ["parsePath", "scanSvg"],
+    "example": "const parts = getSubpaths(\"M 0 0 H 100 M 0 50 H 100\");"
+  },
+  {
+    "name": "interpolatePaths",
+    "kind": "function",
+    "one_line": "Blends several paths according to an input range, like interpolate but for path geometry. Returns path data.",
+    "plain": ["change through several shapes", "shape a then b then c", "blend between outlines over time", "keyframes for a shape"],
+    "technical": ["path keyframes", "shape interpolation"],
+    "related": ["morphPath", "Morph"],
+    "example": "const d = interpolatePaths(15, [0, 30, 60], [\"M 0 0 H 100 V 100 Z\", \"M 50 0 L 100 100 H 0 Z\", \"M 0 50 H 100 V 100 H 0 Z\"]);"
+  },
+  {
+    "name": "makeArrow",
+    "kind": "function",
+    "one_line": "Returns path data for an arrow from one point to another, with a head of headLength and headAngle.",
+    "plain": ["arrow outline to animate", "get the arrow's line data", "custom drawn arrow", "arrow i can morph"],
+    "technical": ["arrow path data", "arrow geometry"],
+    "related": ["Arrow"],
+    "example": "const a = makeArrow({ from: [0, 0], to: [300, 0] });"
+  },
+  {
+    "name": "makeBrace",
+    "kind": "function",
+    "one_line": "Returns path data for a curly brace, the same geometry as Brace.",
+    "plain": ["curly bracket outline data", "get the bracket's line data", "bracket i can morph", "custom drawn curly bracket"],
+    "technical": ["brace path data", "brace geometry"],
+    "related": ["Brace"],
+    "example": "const b = makeBrace({ x: 0, y: 0, width: 40, height: 300, side: \"left\" });"
+  },
+  {
+    "name": "makeCallout",
+    "kind": "function",
+    "one_line": "Returns path data for a callout bubble with a tail. Same geometry as Callout.",
+    "plain": ["speech bubble outline data", "get the bubble's line data", "bubble i can morph", "custom drawn speech bubble"],
+    "technical": ["callout path data", "bubble geometry"],
+    "related": ["Callout"],
+    "example": "const b = makeCallout({ x: 0, y: 0, width: 300, height: 120, tail: [150, 220] });"
+  },
+  {
+    "name": "makeCheckmark",
+    "kind": "function",
+    "one_line": "Returns path data for a tick mark inside a box.",
+    "plain": ["tick outline to animate", "get the tick's line data", "tick i can morph", "custom drawn check mark"],
+    "technical": ["checkmark path data", "checkmark geometry"],
+    "related": ["Checkmark"],
+    "example": "const tick = makeCheckmark({ x: 0, y: 0, width: 80, height: 60 });"
+  },
+  {
+    "name": "makeCircle",
+    "kind": "function",
+    "one_line": "Returns path data for a circle, for when you need geometry rather than a component.",
+    "plain": ["circle outline to animate", "get the circle's line data", "circle i can morph", "custom drawn circle"],
+    "technical": ["circle path data", "circle geometry"],
+    "related": ["Circle", "makeEllipse"],
+    "example": "const c = makeCircle({ cx: 0, cy: 0, radius: 100 });"
+  },
+  {
+    "name": "makeCross",
+    "kind": "function",
+    "one_line": "Returns path data for an X cross of a given size centred on cx, cy.",
+    "plain": ["x outline to animate", "get the cross line data", "x i can morph", "custom drawn x mark"],
+    "technical": ["cross path data", "cross geometry"],
+    "related": ["Cross"],
+    "example": "const x = makeCross({ cx: 0, cy: 0, size: 60 });"
+  },
+  {
+    "name": "makeEllipse",
+    "kind": "function",
+    "one_line": "Returns path data for an ellipse with horizontal and vertical radii.",
+    "plain": ["oval outline to animate", "get the oval's line data", "oval i can morph", "custom drawn oval"],
+    "technical": ["ellipse path data", "ellipse geometry"],
+    "related": ["Ellipse", "makeCircle"],
+    "example": "const e = makeEllipse({ cx: 0, cy: 0, radiusX: 120, radiusY: 60 });"
+  },
+  {
+    "name": "makeGrid",
+    "kind": "function",
+    "one_line": "Returns path data for a grid of column and row lines.",
+    "plain": ["grid lines to animate", "get the grid's line data", "draw graph paper on gradually", "custom drawn grid"],
+    "technical": ["grid path data", "gridline geometry"],
+    "related": ["Grid"],
+    "example": "const g = makeGrid({ x: 0, y: 0, width: 400, height: 300, columns: 4, rows: 3 });"
+  },
+  {
+    "name": "makeHeart",
+    "kind": "function",
+    "one_line": "Returns path data for a heart at x, y, scaled by size.",
+    "plain": ["heart outline to animate", "get the heart's line data", "heart i can morph", "custom drawn heart"],
+    "technical": ["heart path data", "heart geometry"],
+    "related": ["Heart"],
+    "example": "const h = makeHeart({ x: 0, y: 0, size: 120 });"
+  },
+  {
+    "name": "makeLine",
+    "kind": "function",
+    "one_line": "Returns path data for a straight segment between two points.",
+    "plain": ["straight line to animate", "get the line's points data", "line i can bend", "object travels between two points"],
+    "technical": ["line path data", "line segment"],
+    "related": ["Line"],
+    "example": "const l = makeLine({ from: [0, 0], to: [200, 100] });"
+  },
+  {
+    "name": "makePie",
+    "kind": "function",
+    "one_line": "Returns path data for a pie wedge between two angles in degrees.",
+    "plain": ["slice outline to animate", "get the wedge's line data", "slice i can morph", "custom drawn pie slice"],
+    "technical": ["pie path data", "sector geometry"],
+    "related": ["Pie"],
+    "example": "const w = makePie({ cx: 0, cy: 0, radius: 100, startAngle: 0, endAngle: 120 });"
+  },
+  {
+    "name": "makePolygon",
+    "kind": "function",
+    "one_line": "Returns path data for a regular polygon.",
+    "plain": ["hexagon outline to animate", "get the polygon's line data", "hexagon i can morph", "custom drawn many sided shape"],
+    "technical": ["polygon path data", "polygon geometry"],
+    "related": ["Polygon"],
+    "example": "const hex = makePolygon({ cx: 0, cy: 0, radius: 100, sides: 6 });"
+  },
+  {
+    "name": "makeRect",
+    "kind": "function",
+    "one_line": "Returns path data for a rectangle with an optional corner radius.",
+    "plain": ["box outline to animate", "get the box's line data", "box i can morph", "custom drawn rounded box"],
+    "technical": ["rect path data", "rectangle geometry"],
+    "related": ["Rect", "RoughRect"],
+    "example": "const r = makeRect({ x: 0, y: 0, width: 200, height: 100, radius: 12 });"
+  },
+  {
+    "name": "makeRing",
+    "kind": "function",
+    "one_line": "Returns path data for a ring: an outer circle with an inner circle cut out.",
+    "plain": ["donut outline to animate", "get the donut's line data", "donut i can morph", "custom drawn hollow circle"],
+    "technical": ["ring path data", "annulus geometry"],
+    "related": ["Ring"],
+    "example": "const r = makeRing({ cx: 0, cy: 0, outerRadius: 100, innerRadius: 70 });"
+  },
+  {
+    "name": "makeSpline",
+    "kind": "function",
+    "one_line": "Returns path data for a smooth Catmull-Rom curve through a list of points.",
+    "plain": ["smooth curve data from points", "route through points to follow", "curvy line i can morph", "custom drawn wavy line"],
+    "technical": ["spline path data", "spline geometry"],
+    "related": ["Spline", "catmullRom"],
+    "example": "const s = makeSpline({ points: [[0, 0], [100, 80], [200, 0]] });"
+  },
+  {
+    "name": "makeStar",
+    "kind": "function",
+    "one_line": "Returns path data for a star with outer and inner radii.",
+    "plain": ["star outline to animate", "get the star's line data", "star i can morph", "custom drawn star"],
+    "technical": ["star path data", "star geometry"],
+    "related": ["Star"],
+    "example": "const s = makeStar({ cx: 0, cy: 0, outerRadius: 100 });"
+  },
+  {
+    "name": "makeTriangle",
+    "kind": "function",
+    "one_line": "Returns path data for a triangle fitted into a box.",
+    "plain": ["triangle outline to animate", "get the triangle's line data", "triangle i can morph", "custom drawn triangle"],
+    "technical": ["triangle path data", "triangle geometry"],
+    "related": ["Triangle"],
+    "example": "const t = makeTriangle({ x: 0, y: 0, width: 120, height: 100 });"
+  },
+  {
+    "name": "morphPath",
+    "kind": "function",
+    "one_line": "Returns a function from progress 0 to 1 to a path that morphs one outline into another, pairing their contours.",
+    "plain": ["melt one outline into another", "in between frames of two shapes", "shape change from code", "blob becomes a letter"],
+    "technical": ["path morphing", "contour interpolation"],
+    "related": ["interpolatePaths", "Morph"],
+    "example": "const d = morphPath(\"M 0 0 H 100 V 100 Z\", \"M 50 0 L 100 100 H 0 Z\")(0.5);"
+  },
+  {
+    "name": "parsePath",
+    "kind": "function",
+    "one_line": "Reads an SVG path d string into path data; results are cached per string.",
+    "plain": ["read svg shape text", "use outline copied from figma", "turn d string into shape", "load a shape from svg"],
+    "technical": ["svg path data", "parser"],
+    "related": ["svgPaths", "Path", "pathLength"],
+    "example": "const shape = parsePath(\"M0 0 L100 0 L50 80 Z\");"
+  },
+  {
+    "name": "pathBounds",
+    "kind": "function",
+    "one_line": "Bounding box of a path as x, y, width and height, for sizing or aligning it.",
+    "plain": ["how big is this shape", "width and height of drawing", "box around an outline", "find where a shape sits"],
+    "technical": ["bounding box", "extents"],
+    "related": ["centerPath", "pathLength"],
+    "example": "const box = pathBounds(\"M 0 0 L 200 0 L 100 170 Z\");"
+  },
+  {
+    "name": "pathLength",
+    "kind": "function",
+    "one_line": "Total length of a path in user units. Use it to time a draw-on or to move along the path.",
+    "plain": ["how long is this line", "distance around a shape", "measure a curvy route", "time a line drawing on"],
+    "technical": ["arc length", "perimeter"],
+    "related": ["pointAtLength", "tangentAtLength", "evolvePath"],
+    "example": "const len = pathLength(\"M 0 0 C 100 200 300 200 400 0\");"
+  },
+  {
+    "name": "pointAtLength",
+    "kind": "function",
+    "one_line": "Returns the point on a path at a given distance from its start.",
+    "plain": ["where is this spot on line", "place a dot on curve", "position of moving object", "coordinates partway along route"],
+    "technical": ["arc-length parameterisation"],
+    "related": ["tangentAtLength", "MotionPath"],
+    "example": "const p = pointAtLength(\"M 0 0 C 100 200 300 200 400 0\", 240);"
+  },
+  {
+    "name": "reversePath",
+    "kind": "function",
+    "one_line": "Reverses the direction of every subpath, so the outline is drawn or moved the other way.",
+    "plain": ["draw the line the other way", "trace shape backwards", "start from the other end", "flip direction of travel"],
+    "technical": ["path direction", "winding order"],
+    "related": ["subpath", "transformPath"],
+    "example": "const back = reversePath(\"M 0 0 C 100 200 300 200 400 0\");"
+  },
+  {
+    "name": "scanSvg",
+    "kind": "function",
+    "one_line": "Reads an SVG string and returns its shapes with animated and plain flags, or why it cannot be drawn.",
+    "plain": ["check if svg is supported", "why won't my svg draw", "does this svg move", "test an icon before using"],
+    "technical": ["svg validation", "unsupported features"],
+    "related": ["svgPaths", "Svg"],
+    "example": "const scan = scanSvg('<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 10 10\"><rect width=\"10\" height=\"10\"/></svg>');"
+  },
+  {
+    "name": "subpath",
+    "kind": "function",
+    "one_line": "Extracts the part of a path between two distances from its start, as a new path.",
+    "plain": ["take the middle of a line", "just one stretch of curve", "short dash moving along route", "section between two distances"],
+    "technical": ["arc-length slicing", "path segment"],
+    "related": ["cutPath", "evolvePath"],
+    "example": "const middle = subpath(\"M 0 0 H 600\", 100, 300);"
+  },
+  {
+    "name": "svgPaths",
+    "kind": "function",
+    "one_line": "Reads an SVG string into its viewBox and each shape's path and paint; throws on unsupported features.",
+    "plain": ["get shapes out of an svg", "animate parts of my logo", "turn icon file into outlines", "read colours and shapes from svg"],
+    "technical": ["svg parsing", "viewbox"],
+    "related": ["parsePath", "scanSvg", "Svg"],
+    "example": "const { shapes } = svgPaths('<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 10 10\"><rect width=\"10\" height=\"10\"/></svg>');"
+  },
+  {
+    "name": "tangentAtLength",
+    "kind": "function",
+    "one_line": "Direction of a path at a given distance, as an angle in degrees. Use it to turn an object to face along the curve.",
+    "plain": ["which way is the line heading", "angle of curve at a spot", "turn arrow to face travel", "tilt object along a route"],
+    "technical": ["tangent", "heading angle"],
+    "related": ["pointAtLength", "MotionPath"],
+    "example": "const { angle } = tangentAtLength(\"M 0 0 C 100 200 300 200 400 0\", 240);"
+  },
+  {
+    "name": "transformPath",
+    "kind": "function",
+    "one_line": "Applies a 2D matrix [a, b, c, d, e, f] to every point of a path: scale, rotate, skew or move it.",
+    "plain": ["resize a shape", "rotate or skew an outline", "move a drawing somewhere else", "make my logo outline bigger"],
+    "technical": ["affine transform", "transformation matrix"],
+    "related": ["centerPath", "reversePath", "warpPath"],
+    "example": "const big = transformPath(\"M 0 0 L 100 0 L 50 80 Z\", [2, 0, 0, 2, 100, 50]);"
+  },
+  {
+    "name": "warpPath",
+    "kind": "function",
+    "one_line": "Bends a path by passing each point through a warp function. Long edges are subdivided so curves bend smoothly.",
+    "plain": ["bend a shape", "make a line wavy", "wobbly jelly effect on logo", "twist or squish an outline"],
+    "technical": ["path warping", "displacement function"],
+    "related": ["transformPath", "morphPath"],
+    "example": "const wavy = warpPath(\"M 0 0 H 600\", (p) => ({ x: p.x, y: p.y + 20 * Math.sin(p.x / 40) }), { step: 4 });"
+  },
+  {
+    "name": "usePathOffset",
+    "kind": "function",
+    "one_line": "Grow or shrink a shape outline",
+    "plain": ["ring around shape", "make border bigger", "shrink a shape", "outline around letters"],
+    "technical": ["path offset", "inset outset"],
+    "related": ["useRoundedPath", "usePathBoolean", "useTextOutline"],
+    "example": "const ring = usePathOffset(d, () => frame() * 0.5, { join: \"round\" });\n<Path d={ring()} stroke=\"#fff\" />"
+  },
+  {
+    "name": "useRoundedPath",
+    "kind": "function",
+    "one_line": "Rounds off every corner of a path",
+    "plain": ["fillet an outline", "soften sharp edges", "rounder shape", "smooth a sharp outline"],
+    "technical": ["fillet", "path fillet"],
+    "related": ["usePathOffset", "makeRect"],
+    "example": "const soft = useRoundedPath(d, 24);"
+  },
+  {
+    "name": "usePathBoolean",
+    "kind": "function",
+    "one_line": "Combine or cut two shapes",
+    "plain": ["cut a hole", "merge shapes", "overlap of two shapes", "subtract one shape"],
+    "technical": ["boolean union difference", "path boolean"],
+    "related": ["usePathOffset", "Path"],
+    "example": "const cut = usePathBoolean(a, b, \"difference\");"
+  },
+  {
+    "name": "cursorZoom",
+    "kind": "function",
+    "one_line": "zooms into each mouse click of a Cursor path",
+    "plain": ["zoom in where i click", "product demo zoom", "follow my mouse clicks", "punch in on a button"],
+    "technical": ["click zoom", "cursor tracking", "pan and zoom"],
+    "related": ["Cursor", "BrowserFrame", "Camera"],
+    "example": "const zoom = () => cursorZoom(path, clicks, frame())"
+  },
+  {
+    "name": "parseGpx",
+    "kind": "function",
+    "one_line": "reads the track or route points from a GPX file",
+    "plain": ["draw my run on a map", "load my gps file", "show my bike ride", "use my watch workout file"],
+    "technical": ["gpx", "gps track"],
+    "related": ["MapRoute", "useTextFile"],
+    "example": "<MapRoute points={parseGpx(gpx()!)} />"
+  },
+  {
+    "name": "formation",
+    "kind": "function",
+    "one_line": "Pairs dots so they fly to a new shape without crossing much",
+    "plain": ["dots form a word", "particles rearrange into shape", "who flies where", "logo made of dots"],
+    "technical": ["particle morph", "hilbert curve matching"],
+    "related": ["pathPlaces", "staggerDelays"],
+    "example": "const who = formation(scattered, pathPlaces(logo, scattered.length))"
+  },
+  {
+    "name": "easeFromPath",
+    "kind": "function",
+    "one_line": "Draw your own easing as an SVG path",
+    "plain": ["custom ease", "draw the motion curve", "my own bounce shape", "animation speed curve"],
+    "technical": ["custom ease", "easing curve"],
+    "related": ["bounceEase", "Easing"],
+    "example": "easeFromPath('M 0 100 C 20 -20 60 0 100 0')"
+  },
+  {
+    "name": "bounceEase",
+    "kind": "function",
+    "one_line": "Falls and bounces with a chosen number of hops",
+    "plain": ["custom bounce", "drop and bounce", "bouncing into place", "bounce fewer times"],
+    "technical": ["bounce easing"],
+    "related": ["easeFromPath", "Easing"],
+    "example": "bounceEase({ bounces: 2, decay: 0.3 })"
+  },
+  {
+    "name": "inertia",
+    "kind": "function",
+    "one_line": "A flick that glides and slows down",
+    "plain": ["flick and slow down", "throw and glide", "spin that slows", "coast to a stop"],
+    "technical": ["exponential decay", "momentum decay"],
+    "related": ["drift", "spring"],
+    "example": "inertia({ frame: frame(), fps, velocity: 900 })"
+  },
+  {
+    "name": "lSystem",
+    "kind": "function",
+    "one_line": "Plants and fractals drawn from rewrite rules",
+    "plain": ["growing plant", "draw a fern", "fractal snowflake", "tree from rules"],
+    "technical": ["turtle graphics", "koch curve", "rewrite rules"],
+    "related": ["spaceColonization", "evolvePath"],
+    "example": "lSystem({ axiom: 'F', rules: { F: 'F+F--F+F' }, iterations: 3, angle: 60, step: 8 })"
+  },
+  {
+    "name": "lightning",
+    "kind": "function",
+    "one_line": "A jagged lightning bolt between two points",
+    "plain": ["lightning strike", "electric bolt", "zap between two points", "thunder effect"],
+    "technical": ["midpoint displacement"],
+    "related": ["Path"],
+    "example": "lightning({ x: 960, y: 0 }, { x: 800, y: 900 }, { seed: 2 })"
+  },
+  {
+    "name": "spaceColonization",
+    "kind": "function",
+    "one_line": "Veins or a tree growing toward scattered points",
+    "plain": ["growing tree branches", "leaf veins", "roots spreading", "blood vessels"],
+    "technical": ["branching growth"],
+    "related": ["lSystem", "scatterPlaces"],
+    "example": "spaceColonization({ box: { width: 1920, height: 1080 }, attractors: 600, roots: [{ x: 960, y: 1080 }] })"
+  },
+  {
+    "name": "differentialGrowth",
+    "kind": "function",
+    "one_line": "A line that crumples like coral as it grows",
+    "plain": ["coral outline", "brain folds", "wrinkling shape", "organic growth"],
+    "technical": ["curve crumpling"],
+    "related": ["morphPath", "blobPaths"],
+    "example": "differentialGrowth({ start: 'M 0 0 L 600 0', iterations: 400, snapshots: 20 })"
+  },
+  {
+    "name": "contourLines",
+    "kind": "function",
+    "one_line": "Lines where a value crosses chosen levels",
+    "plain": ["map contour lines", "height lines on a map", "rings around a hill", "topographic background"],
+    "technical": ["isolines", "marching squares"],
+    "related": ["blobPaths"],
+    "example": "contourLines(height, { width: 1920, height: 1080 }, { levels: [0, 0.25] })"
+  },
+  {
+    "name": "blobPaths",
+    "kind": "function",
+    "one_line": "Outline of balls that merge like liquid",
+    "plain": ["liquid blobs", "drops that merge", "gooey shapes", "lava lamp"],
+    "technical": ["metaballs"],
+    "related": ["contourLines"],
+    "example": "blobPaths([{ x: 900, y: 540, radius: 120 }], { width: 1920, height: 1080 })"
+  },
+  {
+    "name": "voronoiCells",
+    "kind": "function",
+    "one_line": "A cell around each point",
+    "plain": ["cell pattern", "cracked glass tiles", "honeycomb like pieces", "split into regions"],
+    "technical": ["voronoi diagram"],
+    "related": ["delaunayEdges", "Voronoi"],
+    "example": "voronoiCells(points, { width: 1920, height: 1080 })"
+  },
+  {
+    "name": "delaunayEdges",
+    "kind": "function",
+    "one_line": "Lines joining neighbouring points",
+    "plain": ["triangle mesh of dots", "connect neighbouring points", "web of lines", "low poly net"],
+    "technical": ["delaunay triangulation"],
+    "related": ["voronoiCells", "nearPairs"],
+    "example": "delaunayEdges(points, { width: 1920, height: 1080 })"
+  },
+  {
+    "name": "lissajous",
+    "kind": "function",
+    "one_line": "Looping figure from two waves",
+    "plain": ["looping figure eight", "oscilloscope drawing", "knot shaped loop", "wavy loop drawing"],
+    "technical": ["lissajous curve"],
+    "related": ["ParametricPlot", "rose"],
+    "example": "lissajous({ a: 3, b: 2 })"
+  },
+  {
+    "name": "rose",
+    "kind": "function",
+    "one_line": "Flower curve with petals",
+    "plain": ["flower shaped line", "petal drawing", "draw a flower curve", "loops like petals"],
+    "technical": ["rose curve"],
+    "related": ["lissajous", "superformula"],
+    "example": "rose({ k: 4, radius: 300 })"
+  },
+  {
+    "name": "hypotrochoid",
+    "kind": "function",
+    "one_line": "Spirograph drawing curve",
+    "plain": ["spiral drawing", "spirograph", "toy wheel drawing", "looping star pattern"],
+    "technical": ["roulette curve"],
+    "related": ["ParametricPlot", "rose"],
+    "example": "hypotrochoid({ fixed: 5, rolling: 3, pen: 5 })"
+  },
+  {
+    "name": "superformula",
+    "kind": "function",
+    "one_line": "Stars, flowers and soft shapes",
+    "plain": ["star and flower shapes", "organic outline", "rounded star", "morphing shape curve"],
+    "technical": ["supershape"],
+    "related": ["rose"],
+    "example": "superformula({ m: 6, n1: 0.5 })"
+  },
+  {
+    "name": "attractorPoints",
+    "kind": "function",
+    "one_line": "Points of a chaotic system",
+    "plain": ["chaos art", "swirly dot cloud", "butterfly shaped cloud", "strange dot patterns"],
+    "technical": ["strange attractor", "lorenz, clifford, de jong"],
+    "related": ["Points3D"],
+    "example": "attractorPoints({ kind: \"clifford\", count: 20000 })"
+  },
+  {
+    "name": "ropePath",
+    "kind": "function",
+    "one_line": "Turns rope points into an SVG path string.",
+    "plain": ["draw the rope flat", "rope as a line", "cable on a slide", "2d hanging string"],
+    "technical": ["svg path data", "polyline"],
+    "related": ["catenary", "Path"],
+    "example": "<Path d={ropePath(catenary([40, 30], [600, 60], { length: 700, segments: 40 }))} stroke=\"#111\" />"
+  },
+  {
+    "name": "twoBone",
+    "kind": "function",
+    "one_line": "Finds the elbow and hand positions of a two-part arm or leg reaching for a point.",
+    "plain": ["where does the elbow go", "arm that reaches a point", "bend a leg", "point an arm at something"],
+    "technical": ["two-bone ik", "inverse kinematics"],
+    "related": ["Limb"],
+    "example": "const { joint, end } = twoBone([100, 100], [220, 160], 90, 80);"
+  },
+  {
+    "name": "Limb",
+    "kind": "component",
+    "one_line": "Draws one bendy arm or leg that reaches from a root point to a target.",
+    "plain": ["bendy arm", "cartoon legs", "rubber hose arm", "wave a hand"],
+    "technical": ["two-bone ik", "rubber hose animation"],
+    "related": ["twoBone", "Path"],
+    "example": "<Limb root={[100, 100]} target={[220, 160]} lengths={[90, 80]} taper={0.4} color=\"#ffffff\" />"
+  },
+  {
+    "name": "hatchPath",
+    "kind": "function",
+    "one_line": "Fills a shape with parallel pen lines",
+    "plain": ["sketch shading", "blueprint fill", "pencil stripes", "shade with lines"],
+    "technical": ["hachure", "hatching"],
+    "related": ["HatchFill", "roughenPath"],
+    "example": "hatchPath(makeCircle({ cx: 100, cy: 100, radius: 80 }), { angle: 45, spacing: 8, seed: 1 })"
+  },
+  {
+    "name": "HatchFill",
+    "kind": "component",
+    "one_line": "Draws hatching lines inside a shape",
+    "plain": ["sketch shading", "blueprint fill", "striped shape", "hand shaded fill"],
+    "technical": ["hachure fill"],
+    "related": ["hatchPath", "RoughRect", "Path"],
+    "example": "<HatchFill d=\"M 0 0 H 200 V 120 H 0 Z\" spacing={10} stroke=\"#38bdf8\" />"
+  },
+  {
+    "name": "stampsAlong",
+    "kind": "function",
+    "one_line": "Gives evenly spaced points and angles along a line",
+    "plain": ["dots along a line", "repeat shape along path", "footprints along a route", "beads on a string"],
+    "technical": ["path stamping"],
+    "related": ["MotionPath", "pointAtLength"],
+    "example": "stampsAlong(\"M 0 100 C 100 0 200 200 300 100\", { spacing: 24 })"
+  },
+  {
+    "name": "roughenPath",
+    "kind": "function",
+    "one_line": "Makes a clean outline wobbly like a hand drawing",
+    "plain": ["hand drawn jitter", "wobbly outline", "shaky line", "boiling line"],
+    "technical": ["boil", "path roughening"],
+    "related": ["RoughRect", "hatchPath"],
+    "example": "roughenPath(d, { amount: 3, seed: Math.floor(frame() / 4) })"
+  },
+  {
+    "name": "Beam",
+    "kind": "component",
+    "one_line": "A glowing, flickering energy line along a path",
+    "plain": ["lightsaber", "glowing line", "laser beam", "neon sword effect", "electric energy line"],
+    "technical": ["energy beam", "saber effect", "bloom stroke"],
+    "related": ["Path", "Fx.bloom", "Effects"],
+    "example": "<Beam d=\"M 200 540 L 1720 540\" color=\"#38bdf8\" width={14} />"
+  }
+]

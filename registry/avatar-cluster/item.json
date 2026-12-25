@@ -1,0 +1,32 @@
+{
+  "$schema": "https://ui.shadcn.com/schema/registry-item.json",
+  "name": "avatar-cluster",
+  "type": "registry:component",
+  "title": "Avatar cluster",
+  "description": "Overlapping faces with a count of the rest.",
+  "files": [
+    {
+      "path": "avatar-cluster.tsx",
+      "type": "registry:component"
+    }
+  ],
+  "registryDependencies": [],
+  "meta": {
+    "version": "1.0.0",
+    "license": "MIT",
+    "maintainer": "supermotion",
+    "released": "2026-12-25",
+    "engine": "0.1.0",
+    "plain": [
+      "row of faces",
+      "join many others",
+      "people in the team",
+      "how many signed up"
+    ],
+    "technical": [
+      "avatar stack",
+      "facepile"
+    ],
+    "example": "<AvatarCluster people={[{ name: \"Ada Okafor\" }, { name: \"Ben Ito\" }, { name: \"Cleo Marsh\" }]} more={240} caption=\"builders joined\" />"
+  }
+}

@@ -1,19 +1,31 @@
-import { Canvas, host, Text, View, type CanvasRenderingContext2D, type JSX, type TextStyle, type ViewStyle } from "nsh";
+import { Canvas, computed, host, Path2D, Text, View, type CanvasRenderingContext2D, type JSX, type TextStyle, type ViewStyle } from "nsh";
 
+import { interpolateColors } from "./color";
+import { parseColor, toOklab } from "./color-parse";
 import { graphemes } from "./graphemes";
 import { ConfigContext, FrameContext } from "./host";
 import { useKit } from "./kit";
 import { interpolate, random } from "./math";
+import { createRandom } from "./noise";
+import { parsePath, pathLength, pointAtLength, tangentAtLength, type PathData, type PathInput } from "./path";
+import { lineCurve } from "./path-grammar";
 import {
   atLeast,
+  containerStyle,
+  content,
   fail,
   finite,
+  inked,
   kitArgs,
+  ONE_TEXT,
+  placedStyle,
   positive,
   resolveFont,
   setCanvasFont,
+  textBy,
   textStyle,
   type Font,
+  type Placed,
   type TextBy,
   type TextFont,
   type TextLayout,
@@ -38,7 +50,12 @@ export type MeasureOptions = TextFont & {
   text: string;
   maxWidth?: number;
   maxLines?: number;
+  balance?: boolean;
+  hyphenate?: "en-US";
+  fontVariationSettings?: string;
 };
+
+export type BreakLinesOptions = { balance?: boolean; hyphenate?: "en-US" };
 
 export type FitTextProps = TextFont & {
   children: string;
@@ -46,6 +63,7 @@ export type FitTextProps = TextFont & {
   max?: number;
   min?: number;
   lines?: number;
+  balance?: boolean;
 };
 
 export type AnimatedTextProps = TextFont & {
@@ -96,12 +114,26 @@ export type ScrambleProps = TextFont & {
   delay?: number;
   durationInFrames?: number;
   charset?: string;
+  from?: "start" | "end" | "center" | "random";
+  seed?: number;
+  by?: "char" | "word";
 };
 
 export type OutlineTextProps = TextFont & {
   children: string;
   strokeColor?: string;
   strokeWidth?: number;
+};
+
+export type TextStrokeLayer = { width: number; color: string };
+
+export type TextShadowLayer = { color: string; x?: number; y?: number; blur?: number };
+
+export type LayeredTextProps = TextFont & {
+  children: string;
+  strokes?: readonly TextStrokeLayer[];
+  shadows?: readonly TextShadowLayer[];
+  style?: ViewStyle;
 };
 
 export type GradientTextProps = TextFont & {
@@ -117,6 +149,14 @@ export type HighlightTextProps = TextFont & {
   delay?: number;
   stagger?: number;
   duration?: number;
+};
+
+export type TextBoxProps = TextFont & {
+  text: string;
+  maxWidth?: number;
+  radius?: number;
+  padding?: number;
+  background?: string;
 };
 
 export type UnderlineTextProps = TextFont & {
@@ -139,12 +179,15 @@ export type RollingTextProps = TextFont & {
 
 export type TextPathProps = TextFont & {
   children: string;
-  points: [number, number][];
+  points?: [number, number][];
+  d?: PathInput;
   width: number;
   height: number;
   progress?: number | (() => number);
   offset?: number;
 };
+
+type ScrambleFrom = NonNullable<ScrambleProps["from"]>;
 
 type Pose = {
   opacity: number;
@@ -155,10 +198,9 @@ type Pose = {
   blur: number;
 };
 
-type Placed = { unit: TextUnit; index: number };
-
 const DEFAULT_STAGGER: Record<TextBy, number> = { char: 2, word: 5, line: 12 };
 const DEFAULT_CHARSET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789!@#$%&*+?";
+const SCRAMBLE_FROM = ["start", "end", "center", "random"];
 const FILL: ViewStyle = { position: "absolute", left: 0, top: 0, width: "100%", height: "100%" };
 const REST: Pose = { opacity: 1, x: 0, y: 0, scale: 1, rotateX: 0, blur: 0 };
 const HIDDEN: Pose = { opacity: 0, x: 0, y: 0, scale: 1, rotateX: 0, blur: 0 };
@@ -183,42 +225,9 @@ function unitInterval(component: string, name: string, value: number): number {
   return value;
 }
 
-function content(component: string, value: unknown, name = "children"): string {
-  if (typeof value !== "string") fail(component, `${name} must be a string, not ${String(value)}`);
-  return value;
-}
-
-function textBy(component: string, value: string): TextBy {
-  if (value === "char" || value === "word" || value === "line") return value;
-  return fail(component, `by must be char, word or line, not "${value}"`);
-}
-
 function textPreset(component: string, value: string): TextPreset {
   if ((textPresets as readonly string[]).includes(value)) return value as TextPreset;
   return fail(component, `preset must be one of ${textPresets.join(", ")}, not "${value}"`);
-}
-
-function placedStyle(unit: TextUnit, font: Font): TextStyle {
-  return {
-    ...textStyle(font),
-    position: "absolute",
-    left: unit.x,
-    top: unit.y,
-    width: unit.width + font.fontSize,
-    height: unit.height,
-    numberOfLines: 1,
-    textAlign: "left",
-  };
-}
-
-function containerStyle(value: TextLayout | null): ViewStyle {
-  if (value === null) return { position: "relative" };
-  return { position: "relative", width: value.width, height: value.height };
-}
-
-function inked(value: TextLayout | null): Placed[] {
-  if (value === null) return [];
-  return value.units.flatMap((unit, index) => (unit.text.trim() === "" ? [] : [{ unit, index }]));
 }
 
 function colored(font: Font, props: TextFont): () => Font {
@@ -262,8 +271,14 @@ function geometry(font: Font, text: string, by: TextBy, options: { maxWidth?: nu
   return useKit<TextLayout>("text-units", kitArgs(font, text, { by, ...options }), estimateLayout(font, text, by));
 }
 
-export function measureTextUnits(component: string, font: TextFont, text: string, by: TextBy): () => TextLayout {
-  return geometry(resolveFont(component, font), text, by, {});
+export function measureTextUnits(
+  component: string,
+  font: TextFont,
+  text: string,
+  by: TextBy,
+  fontVariationSettings?: string,
+): () => TextLayout {
+  return geometry({ ...resolveFont(component, font), fontVariationSettings }, text, by, {});
 }
 
 function clamp01(value: number): number {
@@ -341,13 +356,22 @@ function poseStyle(pose: Pose, size: number): ViewStyle {
 export function useMeasureText(options: MeasureOptions): () => TextMeasure {
   const component = "useMeasureText";
   const text = content(component, options.text);
-  const font = resolveFont(component, options);
+  const font = { ...resolveFont(component, options), fontVariationSettings: options.fontVariationSettings };
   const maxWidth = optionalPositive(component, "maxWidth", options.maxWidth);
+  const hyphenate = options.hyphenate;
+  if (hyphenate !== undefined && hyphenate !== "en-US") fail(component, `hyphenate must be "en-US", not "${hyphenate}"`);
   const fallback = estimateLayout(font, text, "line");
   const lines = text.split("\n").map((line) => ({ text: line, width: estimateWidth(font, line) }));
   return useKit<TextMeasure>(
     "measure-text",
-    kitArgs(font, text, { maxWidth, maxLines: optionalWhole(component, "maxLines", options.maxLines, 1) }),
+    {
+      ...kitArgs(font, text, {
+        maxWidth,
+        maxLines: optionalWhole(component, "maxLines", options.maxLines, 1),
+        balance: options.balance,
+      }),
+      ...(hyphenate === undefined ? {} : { hyphenate }),
+    },
     { width: fallback.width, height: fallback.height, ascent: fallback.ascent, descent: fallback.descent, lines },
   );
 }
@@ -383,12 +407,19 @@ export function textFit(text: string, maxWidth: number, style: TextFont = {}, ov
   return useTextFit({ ...style, text, maxWidth, overflow });
 }
 
-export function breakLines(text: string, maxWidth: number, style: TextFont = {}): () => string[] {
-  const measured = useMeasureText({ ...style, text, maxWidth });
+export function breakLines(
+  text: string,
+  maxWidth: number,
+  style: TextFont = {},
+  options: BreakLinesOptions = {},
+): () => string[] {
+  const measured = useMeasureText({ ...style, text, maxWidth, balance: options.balance, hyphenate: options.hyphenate });
   return () => measured().lines.map((line) => line.text);
 }
 
-type FitAnswer = { fontSize: number };
+type FitAnswer = { fontSize: number; width?: number };
+
+const ALIGN_SHARE = { left: 0, justify: 0, center: 0.5, right: 1 };
 
 export function FitText(props: FitTextProps): JSX.Element {
   const component = "FitText";
@@ -401,11 +432,16 @@ export function FitText(props: FitTextProps): JSX.Element {
   const lines = whole(component, "lines", props.lines ?? 1, 1);
   const fit = useKit<FitAnswer>(
     "fit-text",
-    { ...kitArgs(font, text, {}), width: within, lines, minSize: smallest, maxSize: largest },
+    { ...kitArgs(font, text, { balance: props.balance }), width: within, lines, minSize: smallest, maxSize: largest },
     { fontSize: smallest },
   );
   const painted = colored(font, props);
-  return <Text style={{ ...textStyle(painted()), width: within, fontSize: fit().fontSize }}>{text}</Text>;
+  const box = (): TextStyle => {
+    const width = fit().width ?? within;
+    const marginLeft = (within - width) * ALIGN_SHARE[font.align];
+    return { width, marginLeft, marginRight: within - width - marginLeft };
+  };
+  return <Text style={{ ...textStyle(painted()), ...box(), fontSize: fit().fontSize }}>{text}</Text>;
 }
 
 export function AnimatedText(props: AnimatedTextProps): JSX.Element {
@@ -429,7 +465,7 @@ export function AnimatedText(props: AnimatedTextProps): JSX.Element {
     null,
   );
   return (
-    <View style={containerStyle(layout())}>
+    <View nativeID={ONE_TEXT} style={containerStyle(layout())}>
       <If when={layout() === null}>{() => <Text style={textStyle(painted())}>{text}</Text>}</If>
       <If when={layout() !== null}>
         {() => (
@@ -499,7 +535,7 @@ export function Typewriter(props: TypewriterProps): JSX.Element {
     null,
   );
   return (
-    <View style={containerStyle(layout())}>
+    <View nativeID={ONE_TEXT} style={containerStyle(layout())}>
       <If when={layout() === null}>{() => <Text style={textStyle(painted())}>{text}</Text>}</If>
       <If when={layout() !== null}>
         {() => (
@@ -630,11 +666,35 @@ export function NumberWheel(props: NumberWheelProps): JSX.Element {
   return <View style={{ flexDirection: "row", alignItems: "center" }}>{cells}</View>;
 }
 
-function scrambled(characters: string[], resolveAt: number[], charset: string[], frame: number): string {
+function scrambleUnits(characters: string[], by: "char" | "word"): number[] {
+  if (by === "char") return characters.map((_, index) => index);
+  let word = -1;
+  return characters.map((character, index) => {
+    if (character.trim() !== "" && (index === 0 || characters[index - 1].trim() === "")) word++;
+    return Math.max(word, 0);
+  });
+}
+
+function settleRanks(total: number, from: ScrambleFrom, seed: number): number[] {
+  const order = Array.from({ length: total }, (_, index) => index);
+  if (from === "end") return order.reverse();
+  if (from === "center") return order.map((index) => Math.floor(Math.abs(index - (total - 1) / 2)));
+  if (from === "random") return createRandom(seed).shuffle(order);
+  return order;
+}
+
+function scrambled(
+  characters: string[],
+  resolveAt: number[],
+  charset: string[],
+  frame: number,
+  seed: number | undefined,
+): string {
+  const prefix = seed === undefined ? "" : `${seed}:`;
   let out = "";
   characters.forEach((character, index) => {
     if (character.trim() === "" || frame >= resolveAt[index]) out += character;
-    else out += charset[Math.floor(random(`${index}:${Math.floor(frame)}`) * charset.length)];
+    else out += charset[Math.floor(random(`${prefix}${index}:${Math.floor(frame)}`) * charset.length)];
   });
   return out;
 }
@@ -648,10 +708,19 @@ export function Scramble(props: ScrambleProps): JSX.Element {
   const charset = graphemes(props.charset ?? DEFAULT_CHARSET);
   if (charset.length === 0) fail(component, "charset must not be empty");
   const characters = graphemes(text);
-  const resolveAt = characters.map((_, index) => delay + ((index + 1) * duration) / characters.length);
+  const from = props.from ?? "start";
+  if (!SCRAMBLE_FROM.includes(from)) fail(component, `from must be one of ${SCRAMBLE_FROM.join(", ")}, not "${from}"`);
+  const by = props.by ?? "char";
+  if (by !== "char" && by !== "word") fail(component, `by must be char or word, not "${by}"`);
+  const seed = optionalWhole(component, "seed", props.seed, 0);
+  const units = scrambleUnits(characters, by);
+  const total = Math.max(...units, -1) + 1;
+  const ranks = settleRanks(total, from, seed ?? 0);
+  const steps = Math.max(...ranks, -1) + 1;
+  const resolveAt = units.map((unit) => delay + ((ranks[unit] + 1) * duration) / steps);
   const frame = FrameContext().frame;
   const painted = colored(font, props);
-  return <Text style={textStyle(painted())}>{scrambled(characters, resolveAt, charset, frame())}</Text>;
+  return <Text style={textStyle(painted())}>{scrambled(characters, resolveAt, charset, frame(), seed)}</Text>;
 }
 
 function canvasSize(layout: TextLayout, pad: number): ViewStyle {
@@ -660,6 +729,10 @@ function canvasSize(layout: TextLayout, pad: number): ViewStyle {
 
 function canvasPlacement(layout: TextLayout, pad: number): ViewStyle {
   return { position: "absolute", left: -pad, top: -pad, ...canvasSize(layout, pad) };
+}
+
+function readByCheck(font: Font, layout: TextLayout, text: string): JSX.Element {
+  return <Text style={{ ...textStyle(font), ...canvasPlacement(layout, 0), color: "transparent" }}>{text}</Text>;
 }
 
 export function OutlineText(props: OutlineTextProps): JSX.Element {
@@ -671,6 +744,7 @@ export function OutlineText(props: OutlineTextProps): JSX.Element {
   const layout = geometry(font, text, "char", {});
   return (
     <View style={containerStyle(layout())}>
+      {readByCheck(font, layout(), text)}
       <Canvas
         style={canvasPlacement(layout(), pad)}
         draw={(context: CanvasRenderingContext2D) => {
@@ -693,6 +767,87 @@ export function OutlineText(props: OutlineTextProps): JSX.Element {
   );
 }
 
+export function LayeredText(props: LayeredTextProps): JSX.Element {
+  const component = "LayeredText";
+  const text = content(component, props.children);
+  const font = resolveFont(component, props);
+  const strokesOf = () =>
+    (props.strokes ?? [])
+      .map((stroke, index) => ({ color: stroke.color, width: atLeast(component, `strokes[${index}].width`, stroke.width, 0) }))
+      .sort((a, b) => b.width - a.width);
+  const shadowsOf = () =>
+    (props.shadows ?? []).map((shadow, index) => ({
+      color: shadow.color,
+      x: finite(component, `shadows[${index}].x`, shadow.x ?? 0),
+      y: finite(component, `shadows[${index}].y`, shadow.y ?? 0),
+      blur: atLeast(component, `shadows[${index}].blur`, shadow.blur ?? 0, 0),
+    }));
+  const reach = shadowsOf().reduce((most, s) => Math.max(most, Math.max(Math.abs(s.x), Math.abs(s.y)) + 2 * s.blur), 0);
+  const pad = (strokesOf()[0]?.width ?? 0) + reach + font.fontSize * 0.1;
+  const layout = geometry(font, text, "char", {});
+  return (
+    <View style={{ position: "relative", ...props.style, ...canvasSize(layout(), 0) }}>
+      {readByCheck(font, layout(), text)}
+      <Canvas
+        style={canvasPlacement(layout(), pad)}
+        draw={(context: CanvasRenderingContext2D) => {
+          const value = layout();
+          const strokes = strokesOf();
+          const fill = props.color ?? "#ffffff";
+          setCanvasFont(context, font);
+          context.textBaseline = "alphabetic";
+          context.lineJoin = "round";
+          const outline = (width: number, color: string) => {
+            context.lineWidth = width * 2;
+            context.strokeStyle = color;
+            for (const unit of value.units) context.strokeText(unit.text, pad + unit.x, pad + unit.y + value.ascent);
+          };
+          const letters = (color: string) => {
+            context.fillStyle = color;
+            for (const unit of value.units) context.fillText(unit.text, pad + unit.x, pad + unit.y + value.ascent);
+          };
+          const aside = Math.ceil(value.width + pad * 2);
+          for (const shadow of shadowsOf().reverse()) {
+            context.save();
+            context.translate(-aside, 0);
+            context.shadowColor = shadow.color;
+            context.shadowOffsetX = shadow.x + aside;
+            context.shadowOffsetY = shadow.y;
+            context.shadowBlur = shadow.blur;
+            if (strokes.length > 0) outline(strokes[0].width, strokes[0].color);
+            letters(strokes[0]?.color ?? fill);
+            context.restore();
+          }
+          for (const stroke of strokes) if (stroke.width > 0) outline(stroke.width, stroke.color);
+          letters(fill);
+        }}
+      />
+    </View>
+  );
+}
+
+const LOOPED_AS_GIVEN = 3;
+
+function loopStops(colors: string[]): string[] {
+  if (colors.length <= LOOPED_AS_GIVEN) return colors;
+  let points: number[][];
+  try {
+    points = colors.map((color) => {
+      const parsed = parseColor(color, "GradientText");
+      return [...toOklab(parsed), parsed[3]];
+    });
+  } catch {
+    return colors;
+  }
+  const apart = (a: number[], b: number[]): number => Math.hypot(...a.map((value, index) => value - b[index]));
+  const widest = Math.max(...points.slice(1).map((point, index) => apart(points[index], point)));
+  const steps = widest === 0 ? 1 : Math.round(apart(points[points.length - 1], points[0]) / widest);
+  if (steps < LOOPED_AS_GIVEN) return colors;
+  const ends = [colors[colors.length - 1], colors[0]];
+  const back = Array.from({ length: steps - 1 }, (_, step) => interpolateColors((step + 1) / steps, [0, 1], ends, { space: "oklab" }));
+  return [...colors, ...back];
+}
+
 export function GradientText(props: GradientTextProps): JSX.Element {
   const component = "GradientText";
   const text = content(component, props.children);
@@ -710,17 +865,18 @@ export function GradientText(props: GradientTextProps): JSX.Element {
   const layout = geometry(font, text, "char", {});
   return (
     <View style={containerStyle(layout())}>
+      {readByCheck(font, layout(), text)}
       <Canvas
         style={canvasPlacement(layout(), pad)}
         draw={(context: CanvasRenderingContext2D) => {
           const value = layout();
-          const colors = colorsOf();
+          const repeats = shift !== 0;
+          const colors = repeats ? loopStops(colorsOf()) : colorsOf();
           const radians = (angle * Math.PI) / 180;
           const dx = Math.cos(radians);
           const dy = Math.sin(radians);
           const span = Math.abs(value.width * dx) + Math.abs(value.height * dy);
           if (span === 0) return;
-          const repeats = shift !== 0;
           const travel = repeats ? wrapBy(shift * frame(), span) : 0;
           const along = -span / 2 - travel;
           const length = repeats ? 2 * span : span;
@@ -760,7 +916,7 @@ export function HighlightText(props: HighlightTextProps): JSX.Element {
   const painted = colored(font, props);
   const layout = geometry(font, text, "word", {});
   return (
-    <View style={containerStyle(layout())}>
+    <View nativeID={ONE_TEXT} style={containerStyle(layout())}>
       <View style={FILL}>
         {inked(layout()).map(({ unit, index }) => (
           <View
@@ -783,6 +939,116 @@ export function HighlightText(props: HighlightTextProps): JSX.Element {
   );
 }
 
+type BoxRow = { left: number; right: number };
+
+function levelled(edges: number[], step: number, outer: (a: number, b: number) => number): number[] {
+  const level = [...edges];
+  for (let changed = true; changed; ) {
+    changed = false;
+    for (let row = 1; row < level.length; row++) {
+      const above = level[row - 1];
+      const below = level[row];
+      if (above === below || Math.abs(above - below) >= step) continue;
+      level[row - 1] = level[row] = outer(above, below);
+      changed = true;
+    }
+  }
+  return level;
+}
+
+function boxOutline(rows: BoxRow[], top: number, lineHeight: number, padding: number, radius: number): string {
+  const corner = Math.min(radius, lineHeight / 2, ...rows.map((row) => (row.right - row.left) / 2));
+  const lefts = levelled(rows.map((row) => row.left), 2 * corner, Math.min);
+  const rights = levelled(rows.map((row) => row.right), 2 * corner, Math.max);
+  const last = rows.length - 1;
+  const bottom = top + rows.length * lineHeight + 2 * padding;
+  const turn = (x: number, y: number, clockwise: boolean): string =>
+    `A ${corner} ${corner} 0 0 ${clockwise ? 1 : 0} ${x} ${y}`;
+  const boundary = (row: number): number => top + padding + row * lineHeight;
+  const path = [`M ${lefts[0] + corner} ${top}`, `H ${rights[0] - corner}`, turn(rights[0], top + corner, true)];
+  for (let row = 1; row <= last; row++) {
+    const step = Math.sign(rights[row] - rights[row - 1]);
+    if (step === 0) continue;
+    const y = boundary(row);
+    path.push(`V ${y - corner}`, turn(rights[row - 1] + step * corner, y, step < 0));
+    path.push(`H ${rights[row] - step * corner}`, turn(rights[row], y + corner, step > 0));
+  }
+  path.push(`V ${bottom - corner}`, turn(rights[last] - corner, bottom, true));
+  path.push(`H ${lefts[last] + corner}`, turn(lefts[last], bottom - corner, true));
+  for (let row = last; row > 0; row--) {
+    const step = Math.sign(lefts[row - 1] - lefts[row]);
+    if (step === 0) continue;
+    const y = boundary(row);
+    path.push(`V ${y + corner}`, turn(lefts[row] + step * corner, y, step > 0));
+    path.push(`H ${lefts[row - 1] - step * corner}`, turn(lefts[row - 1], y - corner, step < 0));
+  }
+  path.push(`V ${top + corner}`, turn(lefts[0] + corner, top, true), "Z");
+  return path.join(" ");
+}
+
+export function TextBox(props: TextBoxProps): JSX.Element {
+  const component = "TextBox";
+  const text = content(component, props.text, "text");
+  const font = resolveFont(component, props);
+  const radius = atLeast(component, "radius", props.radius ?? font.fontSize * 0.3, 0);
+  const padding = atLeast(component, "padding", props.padding ?? font.fontSize * 0.25, 0);
+  const background = props.background ?? "rgba(0, 0, 0, 0.8)";
+  const measured = useMeasureText({ ...props, text });
+  const painted = colored(font, { color: props.color ?? "#ffffff" });
+  const shape = computed(() => {
+    const { lines, height } = measured();
+    const lineHeight = height / Math.max(1, lines.length);
+    const widest = lines.reduce((width, line) => Math.max(width, line.width), 0);
+    const lean = font.align === "center" ? 0.5 : font.align === "right" ? 1 : 0;
+    const placed = lines.map((line, index) => ({
+      text: line.text,
+      width: line.width,
+      left: (widest - line.width) * lean,
+      top: padding + index * lineHeight,
+    }));
+    const outlines: string[] = [];
+    let run: BoxRow[] = [];
+    let start = 0;
+    [...placed, null].forEach((line, index) => {
+      if (line !== null && line.text.trim() !== "") {
+        if (run.length === 0) start = index;
+        run.push({ left: line.left, right: line.left + line.width + 2 * padding });
+      } else if (run.length > 0) {
+        outlines.push(boxOutline(run, start * lineHeight, lineHeight, padding, radius));
+        run = [];
+      }
+    });
+    return { lines: placed, outlines, lineHeight, width: widest + 2 * padding, height: height + 2 * padding };
+  });
+  return (
+    <View nativeID={ONE_TEXT} style={extentStyle(shape().width, shape().height)}>
+      <Canvas
+        style={{ position: "absolute", left: 0, top: 0, width: shape().width, height: shape().height }}
+        draw={(context) => {
+          context.fillStyle = background;
+          for (const outline of shape().outlines) context.fill(new Path2D(outline));
+        }}
+      />
+      {shape().lines.map((line) => (
+        <Text
+          style={{
+            ...textStyle(painted()),
+            position: "absolute",
+            left: line.left + padding,
+            top: line.top,
+            width: line.width + font.fontSize,
+            height: shape().lineHeight,
+            numberOfLines: 1,
+            textAlign: "left",
+          }}
+        >
+          {line.text}
+        </Text>
+      ))}
+    </View>
+  );
+}
+
 export function UnderlineText(props: UnderlineTextProps): JSX.Element {
   const component = "UnderlineText";
   const text = content(component, props.children);
@@ -796,7 +1062,7 @@ export function UnderlineText(props: UnderlineTextProps): JSX.Element {
   const painted = colored(font, props);
   const layout = geometry(font, text, "word", {});
   return (
-    <View style={containerStyle(layout())}>
+    <View nativeID={ONE_TEXT} style={containerStyle(layout())}>
       <View style={FILL}>
         {inked(layout()).map(({ unit }) => (
           <Text style={placedStyle(unit, painted())}>{unit.text}</Text>
@@ -859,6 +1125,7 @@ export function RollingText(props: RollingTextProps): JSX.Element {
   const progressAt = (index: number): number => clamp01((frame() - delay - index * stagger) / duration);
   return (
     <View
+      nativeID={ONE_TEXT}
       style={extentStyle(
         Math.max(toLayout().width, fromLayout().width),
         Math.max(toLayout().height, fromLayout().height),
@@ -878,40 +1145,35 @@ export function RollingText(props: RollingTextProps): JSX.Element {
   );
 }
 
-type PathSample = { x: number; y: number; angle: number };
-
-function pathSampler(points: [number, number][]): { length: number; at: (distance: number) => PathSample } {
-  const lengths = [0];
-  for (let index = 1; index < points.length; index++) {
-    const [ax, ay] = points[index - 1];
-    const [bx, by] = points[index];
-    const step = Math.hypot(bx - ax, by - ay);
-    if (step === 0) fail("TextPath", `points ${index - 1} and ${index} are the same point`);
-    lengths.push(lengths[index - 1] + step);
+function polyline(points: [number, number][]): PathData {
+  if (!Array.isArray(points) || points.length < 2) fail("TextPath", "points needs at least two points");
+  for (const [x, y] of points) {
+    finite("TextPath", "point x", x);
+    finite("TextPath", "point y", y);
   }
-  const length = lengths[lengths.length - 1];
-  const at = (distance: number): PathSample => {
-    const along = Math.min(length, Math.max(0, distance));
-    let segment = 1;
-    while (segment < points.length - 1 && lengths[segment] < along) segment++;
-    const [ax, ay] = points[segment - 1];
-    const [bx, by] = points[segment];
-    const span = lengths[segment] - lengths[segment - 1];
-    const t = (along - lengths[segment - 1]) / span;
-    return {
-      x: ax + (bx - ax) * t,
-      y: ay + (by - ay) * t,
-      angle: (Math.atan2(by - ay, bx - ax) * 180) / Math.PI,
-    };
-  };
-  return { length, at };
+  const curves = points.slice(1).map(([x, y], index) => {
+    const [px, py] = points[index];
+    if (x === px && y === py) fail("TextPath", `points ${index} and ${index + 1} are the same point`);
+    return lineCurve(px, py, x, y);
+  });
+  return [{ x: points[0][0], y: points[0][1], curves, closed: false }];
 }
 
-function checkOnPath(value: TextLayout, path: { length: number }, offset: number): void {
+function trackOf(props: TextPathProps): { data: PathData; length: number } {
+  const { points, d } = props;
+  if ((points === undefined) === (d === undefined)) fail("TextPath", "give either points or d, one of the two");
+  const data = d === undefined ? polyline(points as [number, number][]) : typeof d === "string" ? parsePath(d) : d;
+  const length = pathLength(data);
+  const awaitingAnswer = Array.isArray(d) && d.length === 0;
+  if (!(length > 0) && !awaitingAnswer) fail("TextPath", "d must trace a path with length");
+  return { data, length };
+}
+
+function checkOnPath(value: TextLayout, length: number, offset: number): void {
   const needed = offset + value.width;
-  if (needed > path.length) {
+  if (needed > length) {
     host.post("supermotion:cancel-render", {
-      message: `TextPath: the text needs ${needed.toFixed(1)} points of path, but the path is ${path.length.toFixed(1)} points long`,
+      message: `TextPath: the text needs ${needed.toFixed(1)} points of path, but the path is ${length.toFixed(1)} points long`,
     });
   }
 }
@@ -920,32 +1182,30 @@ export function TextPath(props: TextPathProps): JSX.Element {
   const component = "TextPath";
   const text = content(component, props.children);
   const font = resolveFont(component, props);
-  if (!Array.isArray(props.points) || props.points.length < 2) fail(component, "points needs at least two points");
-  for (const [x, y] of props.points) {
-    finite(component, "point x", x);
-    finite(component, "point y", y);
-  }
-  const path = pathSampler(props.points);
-  if (!(path.length > 0)) fail(component, "points must trace a path with length");
+  const track = computed(() => trackOf(props));
   const width = positive(component, "width", props.width);
   const height = positive(component, "height", props.height);
   const offset = finite(component, "offset", props.offset ?? 0);
   const revealed = (): number => {
     const progress = typeof props.progress === "function" ? props.progress() : (props.progress ?? 1);
-    return unitInterval(component, "progress", progress) * path.length;
+    return unitInterval(component, "progress", progress) * track().length;
   };
   const painted = colored(font, props);
   const estimate = estimateLayout(font, text, "char");
   const measured = useKit<TextLayout | null>("text-units", kitArgs(font, text, { by: "char" }), null);
   const placed = (): Placed[] => {
+    const { length } = track();
+    if (length === 0) return [];
     const answer = measured();
-    if (answer !== null) checkOnPath(answer, path, offset);
+    if (answer !== null) checkOnPath(answer, length, offset);
     return inked(answer ?? estimate);
   };
   return (
-    <View style={{ position: "relative", width, height }}>
+    <View nativeID={ONE_TEXT} style={{ position: "relative", width, height }}>
       {placed().map(({ unit }) => {
-        const sample = path.at(offset + unit.x + unit.width / 2);
+        const along = offset + unit.x + unit.width / 2;
+        const sample = pointAtLength(track().data, along);
+        const { angle } = tangentAtLength(track().data, along);
         const boxWidth = unit.width + font.fontSize;
         return (
           <Text
@@ -958,8 +1218,8 @@ export function TextPath(props: TextPathProps): JSX.Element {
               height: unit.height,
               numberOfLines: 1,
               textAlign: "center",
-              transform: `rotate(${sample.angle}deg)`,
-              opacity: offset + unit.x + unit.width / 2 <= revealed() ? 1 : 0,
+              transform: `rotate(${angle}deg)`,
+              opacity: along <= revealed() ? 1 : 0,
             }}
           >
             {unit.text}

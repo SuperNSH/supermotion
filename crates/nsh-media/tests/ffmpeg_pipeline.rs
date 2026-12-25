@@ -175,18 +175,20 @@ fn ten_bit_files_are_tagged_bt709_and_not_as_hdr() {
         let mut config = EncoderConfig::new(&output, size, Fps::new(30, 1), 4, codec);
         config.hardware = Hardware::Software;
         config.pix_fmt = Some(PixelFormat::Yuv420p10le);
-        let mut encoder = match FfmpegEncoder::spawn(config) {
-            Ok(encoder) => encoder,
-            Err(error) if error.to_string().contains("encoder") => {
+        let written = FfmpegEncoder::spawn(config).and_then(|mut encoder| {
+            for index in 0..4 {
+                encoder.write_frame(&synthetic_frame(size, index))?;
+            }
+            encoder.finish()
+        });
+        match written {
+            Ok(_) => {}
+            Err(error) if error.to_string().contains("this ffmpeg has no") => {
                 note_skip(name);
                 continue;
             }
             Err(error) => panic!("{name}: {error}"),
-        };
-        for index in 0..4 {
-            encoder.write_frame(&synthetic_frame(size, index)).unwrap();
         }
-        encoder.finish().unwrap();
         let info = probe(&output).unwrap();
         assert_eq!(info.pix_fmt, "yuv420p10le", "{name}");
         let tags = [&info.color_space, &info.color_primaries, &info.color_transfer].map(|tag| tag.as_deref());

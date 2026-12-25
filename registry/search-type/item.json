@@ -1,0 +1,32 @@
+{
+  "$schema": "https://ui.shadcn.com/schema/registry-item.json",
+  "name": "search-type",
+  "type": "registry:component",
+  "title": "Search typing",
+  "description": "A search field types a question and results appear under it.",
+  "files": [
+    {
+      "path": "search-type.tsx",
+      "type": "registry:component"
+    }
+  ],
+  "registryDependencies": [],
+  "meta": {
+    "version": "1.0.0",
+    "license": "MIT",
+    "maintainer": "supermotion",
+    "released": "2026-12-24",
+    "engine": "0.1.0",
+    "plain": [
+      "typing in a search box",
+      "show search results",
+      "looking something up",
+      "search bar with suggestions"
+    ],
+    "technical": [
+      "search autocomplete",
+      "typeahead"
+    ],
+    "example": "<SearchType query=\"quiet hours\" results={[{ title: \"Quiet hours\", detail: \"Settings\" }, { title: \"Focus schedules\", detail: \"Help page\" }]} />"
+  }
+}

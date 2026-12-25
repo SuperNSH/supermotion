@@ -69,6 +69,34 @@ fn the_same_scene_renders_the_same_bytes_twice() {
 }
 
 #[test]
+fn a_mesh_takes_every_color_the_schema_takes_and_paints_it_as_a_view_does() {
+    for color in [
+        "tomato",
+        "RebeccaPurple",
+        "#38bdf8",
+        "rgb(56 189 248)",
+        "rgb(20% 40.5% 60%)",
+        "rgb(300, -20, 128)",
+        "hsl(200 70% 45%)",
+        "hsla(-100grad, 60%, 40%, 1)",
+        "oklab(70% 0.1 -25%)",
+        "oklch(0.7 0.15 0.55turn)",
+        "color-mix(in srgb, tomato 25%, blue)",
+        "color-mix(in xyz, red, 30% lime)",
+        "color-mix(in oklab, tomato, #38bdf8)",
+        "color-mix(in oklch longer hue, tomato 40%, teal)",
+        "color-mix(in oklch, gray, teal)",
+        "color-mix(in hsl decreasing hue, rgb(200 40 40) 60%, color-mix(in srgb, navy, white))",
+    ] {
+        let (width, pixels) = still_of("css_colors.tsx", Some(json!({ "color": color })), 0)
+            .unwrap_or_else(|error| panic!("{color}: {error}"));
+        let (view, mesh) = (pixel_at(width, &pixels, 20, 20), pixel_at(width, &pixels, 60, 20));
+        let differs = view.iter().zip(mesh).any(|(view, mesh)| view.abs_diff(mesh) > 1);
+        assert!(!differs, "{color}: the view is {view:?} and the mesh {mesh:?}");
+    }
+}
+
+#[test]
 fn an_unknown_geometry_fails_the_render_naming_mesh() {
     let error = still(Some(json!({ "geometry": "blob" }))).expect_err("blob is not a geometry");
     let message = error.to_string();
@@ -2500,4 +2528,48 @@ fn text3d_draws_the_weight_it_is_given_of_a_registered_font() {
         let (regular, bold) = (stem(family, 400), stem(family, 700));
         assert!(regular > 0 && bold * 2 > regular * 3, "{family}: weight 400 is {regular} wide, 700 is {bold}");
     }
+}
+
+#[test]
+fn a_crop_of_a_traced_scene_is_cut_from_the_same_picture() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let entry = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/three/path_crop.tsx");
+    let shot = |name: &str, crop: Option<supermotion::Crop>| {
+        let out = dir.path().join(name);
+        let mut job = StillJob::new(&entry, &out);
+        job.scale = 1.5;
+        job.crop = crop;
+        render_still(&job).expect("the still renders");
+        decode_still(&out)
+    };
+    let (width, whole) = shot("whole.png", None);
+    let (cut_width, cut) = shot("cut.png", Some(supermotion::Crop::new(240, 170, 48, 36)));
+    for (row, line) in cut.chunks_exact(cut_width * 4).enumerate() {
+        let start = ((170 + row) * width + 240) * 4;
+        assert!(line == &whole[start..start + line.len()], "row {row} differs");
+    }
+}
+
+#[test]
+fn a_mesh_with_a_geometry_refuses_what_only_a_model_file_has() {
+    for (which, named) in [
+        ("reach", "reach"),
+        ("lookAt", "lookAt"),
+        ("morphWeights", "morphWeights"),
+        ("materialOverrides", "materialOverrides"),
+        ("clip", "animation, animationTime"),
+    ] {
+        let props = json!({ "which": which });
+        let error = still_of("geometry_only.tsx", Some(props.clone()), 0).expect_err(which).to_string();
+        assert!(
+            error.contains(&format!("Mesh: {named} need")) && error.contains("a model file (src)"),
+            "{which}: {error}"
+        );
+        let entry = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/three/geometry_only.tsx");
+        let mut source = supermotion::review::Source::new(entry);
+        source.props = Some(props);
+        let checked = supermotion::review::check(&source).expect_err(which).to_string();
+        assert!(checked.contains(named), "{which}: {checked}");
+    }
+    still_of("geometry_only.tsx", Some(json!({ "which": "off" })), 0).expect("a prop that is off is fine");
 }
