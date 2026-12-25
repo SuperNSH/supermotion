@@ -34,6 +34,7 @@ use crate::{
     RenderError, bounds,
     canvas::{self, SvgImage},
     decode::decode_srgb,
+    emoji::name_font_in_svg,
     fonts::{FontRegistry, FontSet},
     gpu::{Gpu, MAX_SIDE, NO_ADAPTER, Picture, RenderedFrame, picture_size},
     gpu_blend::{BATCH, Batch, Resolve},
@@ -1917,7 +1918,8 @@ impl Painter {
         {
             return Some(dom.clone());
         }
-        let mut dom = canvas::load_svg(bytes, self.fonts.svg_font_mgr_for(bytes))?;
+        let named = name_font_in_svg(bytes, self.fonts.emoji_family());
+        let mut dom = canvas::load_svg(&named, self.fonts.svg_font_mgr_for(bytes))?;
         dom.set_container_size((width, height));
         if self.svg_doms.len() >= SVG_DOM_CACHE_LIMIT {
             self.svg_doms.retain(|_, (held, _)| held.strong_count() > 0);

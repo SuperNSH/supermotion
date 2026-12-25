@@ -3100,22 +3100,24 @@ fn run_fonts(command: FontsCmd) -> Result<(), Error> {
             let files = remote::google_font_files(&family, &weights, italic)?;
             std::fs::create_dir_all(&dir).map_err(|error| Error::io(format!("creating {}", dir.display()), error))?;
             let mut written = Vec::with_capacity(files.len());
+            let mut bytes = 0;
             for file in &files {
                 let cached = remote::fetch(&file.url)?;
                 let style = if file.italic { "-Italic" } else { "" };
                 let target = dir.join(format!("{}-{}{style}.ttf", family.replace(' ', ""), file.weight));
-                std::fs::copy(&cached, &target)
+                bytes += std::fs::copy(&cached, &target)
                     .map_err(|error| Error::io(format!("writing {}", target.display()), error))?;
                 written.push(target);
             }
-            let licence = format!("https://fonts.google.com/specimen/{}", family.replace(' ', "+"));
+            let licence = remote::google_font_page(&family);
             if json {
-                report::emit(&fonts_add_json(&family, &dir, &written, &licence));
+                report::emit(&fonts_add_json(&family, &dir, &written, bytes, &licence));
                 return Ok(());
             }
             for target in written {
                 out!("{}", target.display());
             }
+            out!("size: {}", megabytes(bytes));
             out!("licence: {licence}");
             Ok(())
         }
@@ -3133,7 +3135,11 @@ fn fonts_list_json(dir: &Path, fonts: &[remote::LocalFont]) -> Value {
     })
 }
 
-fn fonts_add_json(family: &str, dir: &Path, files: &[PathBuf], licence: &str) -> Value {
+fn megabytes(bytes: u64) -> String {
+    format!("{:.1} MB", (bytes as f64 / 1e6).max(0.1))
+}
+
+fn fonts_add_json(family: &str, dir: &Path, files: &[PathBuf], bytes: u64, licence: &str) -> Value {
     let paths: Vec<String> = files.iter().map(|path| path.display().to_string()).collect();
     json!({
         "type": "result",
@@ -3141,6 +3147,7 @@ fn fonts_add_json(family: &str, dir: &Path, files: &[PathBuf], licence: &str) ->
         "family": family,
         "dir": dir.display().to_string(),
         "files": paths,
+        "bytes": bytes,
         "licence": licence,
     })
 }
@@ -3917,6 +3924,14 @@ mod tests {
 
         let cache = Cli::try_parse_from(["supermotion", "cache", "info", "--json"]).expect("cache --json");
         assert!(command_json(&cache.command));
+    }
+
+    #[test]
+    fn an_added_font_says_how_large_it_is() {
+        assert_eq!(megabytes(25_346_196), "25.3 MB");
+        assert_eq!(megabytes(40_000), "0.1 MB");
+        let added = fonts_add_json("Poppins", Path::new("fonts"), &[PathBuf::from("fonts/a.ttf")], 1200, "page");
+        assert_eq!(added["bytes"], 1200);
     }
 }
 

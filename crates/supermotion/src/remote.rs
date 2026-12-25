@@ -789,7 +789,7 @@ pub fn google_font_files(family: &str, weights: &[u16], italic: bool) -> Result<
         .join(";");
     let axes = if italic { format!("ital,wght@{axes}") } else { format!("wght@{axes}") };
     let url = format!("{GOOGLE_CSS}?family={}:{axes}&display=swap", family.replace(' ', "+"));
-    let css = fetch(&url)?;
+    let css = fetch(&url).map_err(|error| refused(error, family, &weights))?;
     let css = std::fs::read_to_string(&css).map_err(|error| Error::io(format!("reading {}", css.display()), error))?;
     let faces = parse_faces(&css);
     slants
@@ -800,12 +800,35 @@ pub fn google_font_files(family: &str, weights: &[u16], italic: bool) -> Result<
                 .iter()
                 .find(|face| face.weight == weight && face.italic == slanted)
                 .map(|face| FontFile { weight, italic: slanted, url: face.url.clone() })
-                .ok_or_else(|| {
-                    let style = if slanted { "italic " } else { "" };
-                    Error::invalid(format!("Google Fonts has no {style}face of {family:?} at weight {weight}"))
-                })
+                .ok_or_else(|| missing_face(family, weight, slanted, &faces))
         })
         .collect()
+}
+
+fn refused(error: Error, family: &str, weights: &[u16]) -> Error {
+    if !error.to_string().ends_with("HTTP 400") {
+        return error;
+    }
+    Error::invalid(format!(
+        "Google Fonts has no {family:?} at weight {}: check the name and the weights at {}",
+        listed(weights.iter().copied()),
+        google_font_page(family)
+    ))
+}
+
+pub(crate) fn google_font_page(family: &str) -> String {
+    format!("https://fonts.google.com/specimen/{}", family.replace(' ', "+"))
+}
+
+fn missing_face(family: &str, weight: u16, italic: bool, faces: &[Face]) -> Error {
+    let style = if italic { "italic " } else { "" };
+    let has = listed(faces.iter().filter(|face| face.italic == italic).map(|face| face.weight));
+    let has = if has.is_empty() { String::new() } else { format!("; it has {has}") };
+    Error::invalid(format!("Google Fonts has no {style}face of {family:?} at weight {weight}{has}"))
+}
+
+fn listed(weights: impl IntoIterator<Item = u16>) -> String {
+    weights.into_iter().map(|weight| weight.to_string()).collect::<Vec<_>>().join(", ")
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -895,6 +918,19 @@ mod tests {
         assert_eq!(faces[0].url, "https://fonts.gstatic.com/s/poppins/v24/a.ttf");
         assert_eq!((faces[1].weight, faces[1].italic), (700, true));
         assert_eq!(faces[1].url, "https://fonts.gstatic.com/s/poppins/v24/b.ttf");
+    }
+
+    #[test]
+    fn a_weight_google_fonts_lacks_is_an_error_that_names_the_weights_it_has() {
+        let face = |weight| Face { weight, italic: false, url: String::new() };
+        let error = missing_face("Noto Color Emoji", 700, false, &[face(400)]).to_string();
+        assert!(error.ends_with("has no face of \"Noto Color Emoji\" at weight 700; it has 400"), "{error}");
+        let refusal = || Error::invalid("https://fonts.googleapis.com/css2?family=X: HTTP 400");
+        let error = refused(refusal(), "Noto Color Emoji", &[600, 700]).to_string();
+        assert!(error.contains("has no \"Noto Color Emoji\" at weight 600, 700"), "{error}");
+        assert!(error.contains("https://fonts.google.com/specimen/Noto+Color+Emoji"), "{error}");
+        let offline = refused(Error::invalid("no network"), "Poppins", &[400]).to_string();
+        assert!(offline.ends_with("no network"), "{offline}");
     }
 
     #[test]

@@ -25,6 +25,7 @@ use skia_safe::{
 };
 
 use crate::{
+    emoji::name_font_in_svg,
     gpu_context::paint_text,
     images::Asset,
     painter::{Painter, conic_rotation, gradient_colors},
@@ -393,6 +394,7 @@ pub fn rasterize_svg(
     crate::svg_cost::check(svg)?;
     // why: Skia's SkSVGDOM parses xlink:href on <image> and ignores SVG 2 bare href.
     let normalized = normalize_svg_image_hrefs(svg);
+    let normalized = name_font_in_svg(&normalized, fonts.emoji_family().as_deref());
     let provider = SvgResourceProvider {
         font_mgr: fonts.svg_font_mgr_for(normalized.as_ref()),
         resolve_image: Box::new(resolve_image),
@@ -1635,6 +1637,22 @@ mod tests {
         assert!(left[1] > 180, "embed:box painted green: {left:?}");
         assert!(right[1] > 180, "box.png painted green: {right:?}");
         assert!(white_hits > 10, "custom font text painted white: {white_hits}");
+    }
+
+    #[test]
+    fn svg_text_draws_emoji_with_the_registered_colour_font() {
+        let fonts = FontRegistry::new(false);
+        fonts.register(include_bytes!("../../supermotion/tests/fixtures/fonts/TinyEmoji.ttf")).expect("a font");
+        let svg = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 200 50'><style>/* \u{1F600} */</style><text x='0' y='40' font-size='40' font-family='Inter' fill='#ffffff'>I<tspan>\u{1F600}</tspan>\u{2764}\u{FE0F}I</text></svg>";
+        let rgba = rasterize_svg(svg.as_bytes(), 200, 50, &fonts, |_| None).expect("rasterizes");
+        let pixels = rgba.as_chunks::<4>().0;
+        let column =
+            |wanted: [u8; 4]| pixels.iter().enumerate().filter(move |(_, p)| **p == wanted).map(|(at, _)| at % 200);
+        let red = column([255, 0, 0, 255]).max().expect("the face is drawn in colour");
+        let blue = column([0, 0, 255, 255]).max().expect("the heart is drawn in colour");
+        let white = column([255, 255, 255, 255]).max().expect("the letters stay white");
+        assert!(red < blue && blue < white, "red to {red}, blue to {blue}, white to {white}");
+        assert!(white - blue < 20, "nothing is drawn for U+FE0F: {blue} to {white}");
     }
 
     #[test]

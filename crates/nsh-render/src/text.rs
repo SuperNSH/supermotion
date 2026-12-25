@@ -28,6 +28,7 @@ use skia_safe::{
 
 use crate::{
     bounds::{GLYPH_REACH, SIGMA_REACH},
+    emoji,
     fonts::{FontRegistry, FontSet, WGHT},
     hash::Fnv,
 };
@@ -573,13 +574,16 @@ fn fallback_warning(
     if !enabled || once.swap(true, Ordering::Relaxed) {
         return None;
     }
+    let advice = emoji::emoji_font_advice(first);
     let line = if system_draws() {
+        let advice = advice.unwrap_or("Register a font to get the same result on every machine.");
         format!(
-            "warning: some text uses characters no registered font has (first: \"{first}\"); drawing them with this machine's fonts. Register a font to get the same result on every machine."
+            "warning: some text uses characters no registered font has (first: \"{first}\"); drawing them with this machine's fonts. {advice}"
         )
     } else {
+        let advice = advice.unwrap_or("Register a font that has it.");
         format!(
-            "warning: no font on this machine has the character \"{first}\" (U+{:04X}); it is drawn as a box. Register a font that has it.",
+            "warning: no font on this machine has the character \"{first}\" (U+{:04X}); it is drawn as a box. {advice}",
             u32::from(first)
         )
     };
@@ -626,16 +630,33 @@ fn build_paragraph(fonts: &FontSet, spec: &ParagraphSpec) -> Paragraph {
             text_style.set_font_style(FontStyle::new(face, Width::NORMAL, slant));
         }
         builder.push_style(&text_style);
+        let emoji = resolved.emoji.as_ref().map(|families| run_text_style(&run.style, spec, families));
         // why: nsh marks an inline attachment with a U+FFFC character, which Skia must not draw.
         let mut at = run.start;
         while let Some(placeholder) = placeholders.next_if(|p| p.index < run.end) {
-            builder.add_text(utf16_slice(&spec.text, at, placeholder.index));
+            add_text(&mut builder, utf16_slice(&spec.text, at, placeholder.index), emoji.as_ref());
             builder.add_placeholder(&placeholder_style(placeholder));
             at = placeholder.index + 1;
         }
-        builder.add_text(utf16_slice(&spec.text, at, run.end));
+        add_text(&mut builder, utf16_slice(&spec.text, at, run.end), emoji.as_ref());
     }
     builder.build()
+}
+
+fn add_text(builder: &mut ParagraphBuilder, text: &str, emoji: Option<&TextStyle>) {
+    let Some(emoji) = emoji else {
+        builder.add_text(text);
+        return;
+    };
+    for (coloured, run) in emoji::runs(text) {
+        if coloured {
+            builder.push_style(emoji);
+            builder.add_text(run);
+            builder.pop();
+        } else {
+            builder.add_text(run);
+        }
+    }
 }
 
 fn variation_coordinates(run: &RunStyle, variable_weight: bool) -> Vec<variation_position::Coordinate> {
@@ -1271,6 +1292,20 @@ mod tests {
         let line = fallback_warning(true, &once, '漢', || true).expect("the first line is printed");
         assert!(line.contains("drawing them with this machine's fonts"), "{line}");
         assert!(fallback_warning(true, &once, '\u{1F600}', || true).is_none(), "one line per process");
+    }
+
+    #[test]
+    fn the_fallback_warning_for_an_emoji_names_the_command_that_adds_an_emoji_font() {
+        const COMMAND: &str = "supermotion fonts add \"Noto Color Emoji\"";
+        for emoji in ['\u{1F600}', '\u{263A}', '\u{1F1EF}', '\u{20E3}'] {
+            for installed in [true, false] {
+                let line = fallback_warning(true, &AtomicBool::new(false), emoji, || installed).expect("a line");
+                assert!(line.contains(COMMAND), "{line}");
+                assert!(line.contains("import \"./fonts/NotoColorEmoji-400.ttf\""), "{line}");
+            }
+        }
+        let line = fallback_warning(true, &AtomicBool::new(false), '漢', || true).expect("a line");
+        assert!(!line.contains("Emoji"), "{line}");
     }
 
     #[test]

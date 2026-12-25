@@ -121,6 +121,10 @@ impl FontRegistry {
         FontMgr::from(prov)
     }
 
+    pub(crate) fn emoji_family(&self) -> Option<Arc<str>> {
+        self.lock().iter().find(|font| has_colour_glyphs(&font.typeface)).map(|font| font.family.clone())
+    }
+
     pub(crate) fn range(&self, from: usize, to: usize) -> Vec<RegisteredFont> {
         self.lock()[from..to].to_vec()
     }
@@ -202,14 +206,20 @@ impl FontRegistry {
             glyph_origins: Vec::new(),
             advance: 0.0,
         };
+        let drawn = |start: usize| text[start..].chars().next().filter(|c| !c.is_whitespace() && !is_invisible(*c));
+        let holds_pictures = has_colour_glyphs(&font.typeface());
+        let mut picture = None;
         paragraph.visit(|_, run| {
             let Some(run) = run else {
                 return;
             };
             let origin = run.origin();
             for ((&glyph, &position), &start) in run.glyphs().iter().zip(run.positions()).zip(run.utf8_starts()) {
-                if let Some(path) = font.get_path(glyph) {
-                    flatten(&path, scale, &mut outline.contours);
+                let path = font.get_path(glyph).filter(|path| !path.is_empty());
+                match &path {
+                    Some(path) => flatten(path, scale, &mut outline.contours),
+                    None if holds_pictures && picture.is_none() => picture = drawn(start as usize),
+                    None => {}
                 }
                 let pen = Point::new(origin.x + position.x, origin.y + position.y - baseline);
                 outline.glyph_origins.push(place(pen, scale));
@@ -217,6 +227,11 @@ impl FontRegistry {
                 outline.glyph_starts.push(start as usize);
             }
         });
+        if let Some(character) = picture {
+            return Err(format!(
+                "{character:?} has no outline: {family} holds colour pictures. Draw it with <Text>, or put it on a <Sprite3D> with svgTexture"
+            ));
+        }
         outline.advance = paragraph.max_intrinsic_width() * scale;
         Ok(outline)
     }
@@ -381,6 +396,7 @@ fn blend(terms: &[(f32, [f32; 2])]) -> [f32; 2] {
 
 pub(crate) struct Resolved {
     pub(crate) families: Vec<Arc<str>>,
+    pub(crate) emoji: Option<Vec<Arc<str>>>,
     pub(crate) unknown: Vec<Arc<str>>,
 }
 
@@ -396,6 +412,7 @@ pub(crate) struct FontSet {
     faces: Vec<(Arc<str>, Typeface)>,
     bundled: Vec<(Arc<str>, Typeface)>,
     weight_axis: Vec<(Arc<str>, Weight)>,
+    colour: Vec<Arc<str>>,
     installed: Option<FontMgr>,
     inter: Arc<str>,
     mono: Arc<str>,
@@ -423,6 +440,7 @@ impl FontSet {
             faces: Vec::new(),
             bundled,
             weight_axis: Vec::new(),
+            colour: Vec::new(),
             installed,
             inter: Arc::from(DEFAULT_FONT_FAMILY),
             mono: Arc::from(MONOSPACE_FONT_FAMILY),
@@ -460,6 +478,10 @@ impl FontSet {
             }
         }
         FontMgr::from(prov)
+    }
+
+    pub(crate) fn emoji_family(&self) -> Option<&str> {
+        self.colour.first().map(|family| &**family)
     }
 
     fn svg_provider(&self) -> TypefaceFontProvider {
@@ -513,6 +535,9 @@ impl FontSet {
             };
             if weight_axis(&typeface).is_some() {
                 self.weight_axis.push((name.clone(), typeface.font_style().weight()));
+            }
+            if has_colour_glyphs(&typeface) {
+                push_unique(&mut self.colour, &name);
             }
             self.faces.push((name, typeface));
         }
@@ -570,10 +595,17 @@ impl FontSet {
         if families.is_empty() {
             push_unique(&mut families, &self.inter);
         }
-        for family in self.registered.iter().chain([&self.inter]).chain(self.bundled.iter().map(|(family, _)| family)) {
+        let is_colour = |family: &Arc<str>| self.colour.contains(family);
+        let plain = self.registered.iter().filter(|family| !is_colour(family));
+        let bundled = self.bundled.iter().map(|(family, _)| family);
+        for family in plain.chain([&self.inter]).chain(bundled).chain(&self.colour) {
             push_unique(&mut families, family);
         }
-        Resolved { families, unknown }
+        let emoji = (!self.colour.is_empty()).then(|| {
+            let (colour, plain): (Vec<_>, Vec<_>) = families.iter().cloned().partition(is_colour);
+            [colour, plain].concat()
+        });
+        Resolved { families, emoji, unknown }
     }
 
     fn resolve(&self, name: &str) -> Option<Arc<str>> {
@@ -594,6 +626,11 @@ impl FontSet {
 }
 
 pub(crate) const WGHT: FourByteTag = FourByteTag::new(u32::from_be_bytes(*b"wght"));
+
+fn has_colour_glyphs(face: &Typeface) -> bool {
+    let colour = [*b"COLR", *b"CBDT", *b"sbix", *b"SVG "].map(u32::from_be_bytes);
+    face.read_table_tags().is_some_and(|tags| tags.iter().any(|tag| colour.contains(tag)))
+}
 
 fn is_ignorable(c: char) -> bool {
     c.is_control() || is_invisible(c) || c == OBJECT_REPLACEMENT

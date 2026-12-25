@@ -3132,6 +3132,8 @@ dependencies = [
  "roxmltree",
  "rustc-hash 2.1.4",
  "serde_json",
+ "unicode-properties",
+ "unicode-segmentation",
  "wgpu",
 ]
 

@@ -39,7 +39,7 @@ Headless verification (`check`, `still`, `strip`, `timeline`, `inspect`, `diff`,
 | `MOTION_W004` | warn | Black first frame (`< 1%` lit pixels). |
 | `MOTION_W005` | warn | Text under `2%` of frame height (`< 22 pt` at 1080p, `< 38 pt` at 1920h). |
 | `MOTION_W006` | warn | Opaque text under `3:1` contrast (prints `suggestedColor`). |
-| `MOTION_W007` | warn | Missing glyph in bundled/registered fonts (lists code points). |
+| `MOTION_W007` | warn | Missing glyph in bundled/registered fonts (lists code points; for an emoji the fix is the command that adds an emoji font). |
 | `MOTION_W008` | warn | Audio ends before video end. |
 | `MOTION_W009` | warn | Text clipped mid-composition (entrance/slide, not last frame). |
 | `MOTION_W010` | warn | Unbounded audio extends past video end (truncated on render). |
@@ -111,6 +111,7 @@ Five OFL families ship inside `nsh-render` and render identically offline on eve
 | `loadFontFile` | `(src: string) => () => string` | Registers a local, `asset:/`, or remote `.ttf`/`.otf` file and returns family name accessor. |
 | `FontOptions` | `{ weights?: number[], italic?: boolean }` | Defaults: `weights: [400]`, `italic: false`. |
 
+- **Emoji:** without a font of your own, emoji are the machine's and differ between computers. Run `supermotion fonts add "Noto Color Emoji"` once (about 25 MB, one weight, SIL OFL) and add `import "./fonts/NotoColorEmoji-400.ttf";`. Do not name it in `fontFamily`: it is used for every emoji, flag, skin tone and joined emoji in `<Text>`, animated text, captions and canvas text. `❤` and `☀` alone stay plain text; write `❤️` (with U+FE0F) for the emoji. SVG text and `svgTexture` draw single emoji only. `Text3D` and `useTextOutline` refuse it. Checked on macOS only.
 - **CLI font & cache helpers:** `supermotion fonts list [dir]`, `supermotion fonts add <family> [--weights 400,700] [--italic] [--dir fonts]`, `supermotion cache info`, `supermotion cache clear` (downloaded media, the segments of `render --cache` and saved bakes).
 - **`--allow-network`:** Required for `http(s)` `<Img>`, `<Video>`, `<Audio>`, `<AnimatedImage>`, `useAudioData`, and Google Fonts. Downloads once into `.supermotion/cache/media` (`SUPERMOTION_CACHE` overrides; 512 MB cap; blocks private IPs unless `--allow-private-network`).
 

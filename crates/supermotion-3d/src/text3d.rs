@@ -283,6 +283,12 @@ pub fn text_glyphs(text: &str, options: &Text3DOptions, fonts: &FontBook) -> Res
                             )?;
                             pen.finish();
                         }
+                        if glyph_contours.is_empty() && font.color_glyphs().get(glyph_id).is_some() {
+                            return Err(Error::new(format!(
+                                "Text3D: {} holds colour pictures with no outline: draw its emoji with <Text>, or put them on a <Sprite3D> with svgTexture",
+                                options.font_family
+                            )));
+                        }
                         entry.insert(glyph_contours)
                     }
                 };
@@ -505,5 +511,15 @@ mod tests {
         let missing_glyph =
             text_contours("☃", &custom_opts, &custom_only).expect_err("snowman glyph not in subset font");
         assert!(missing_glyph.message().contains("'☃'"), "{missing_glyph}");
+    }
+
+    #[test]
+    fn an_emoji_that_is_only_a_colour_picture_is_an_error_not_an_empty_scene() {
+        let mut fonts = FontBook::new();
+        let bytes: &[u8] = include_bytes!("../../supermotion/tests/fixtures/fonts/TinyEmojiOne.ttf");
+        let font_family = fonts.register_bytes(bytes).expect("registers");
+        let options = Text3DOptions { font_family, ..Text3DOptions::default() };
+        let error = text_contours("\u{1F600}", &options, &fonts).expect_err("no outline");
+        assert!(error.message().contains("Tiny Emoji One holds colour pictures"), "{error}");
     }
 }
