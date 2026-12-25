@@ -384,6 +384,11 @@ fn items_filled_to_their_limits_fit_every_size() {
     let step = format!(r##"{{ label: "{}", detail: "{}" }}, "##, filled(48), filled(64));
     let feature = format!(r##"{{ title: "{}", line: "{}" }}, "##, filled(40), filled(90));
     let cases = [
+        (
+            "ai-chat",
+            "AiChat",
+            format!(r##"<AiChat prompt="{}" answer="{}" assistant="{}" />"##, filled(160), filled(420), filled(30)),
+        ),
         ("agent-run", "AgentRun", format!(r##"<AgentRun title="{}" steps={{[{}]}} />"##, filled(40), step.repeat(6))),
         (
             "feature-list",

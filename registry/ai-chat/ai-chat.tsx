@@ -1,5 +1,5 @@
 import { Text, View } from "nsh";
-import { Easing, Icon, interpolate, toBlockTheme, useCurrentFrame, useTheme, useUnit, useVideoConfig, type BlockTheme } from "supermotion";
+import { Easing, Icon, interpolate, toBlockTheme, useCurrentFrame, useMeasureText, useTheme, useUnit, useVideoConfig, type BlockTheme } from "supermotion";
 
 export type AiChatProps = {
   prompt: string;
@@ -51,11 +51,21 @@ export function AiChat(props: AiChatProps) {
   const typed = (): string => letters.slice(0, Math.floor(ramp01(frame(), 6, typing) * letters.length)).join("");
   const streamed = (): string => words.slice(0, Math.ceil(ramp01(frame(), reply, streaming) * words.length)).join(" ");
   const text = { fontFamily: theme.fontFamily, fontSize: px(38), lineHeight: px(54), fontWeight: 500 } as const;
+  const width = Math.min(video.width - px(120), px(1180));
+  const inner = width - px(96);
+  const measure = { fontFamily: theme.fontFamily, fontSize: px(38), lineHeight: px(54), fontWeight: 500 };
+  const bubble = useMeasureText({ ...measure, text: prompt, maxWidth: inner * 0.82 - px(68) });
+  const response = useMeasureText({ ...measure, text: answer, maxWidth: inner });
+  const field = useMeasureText({ ...measure, text: `${prompt}|`, maxWidth: inner - px(144) });
+  const fit = (): number => {
+    const box = Math.max(px(68), field().height) + px(34);
+    return Math.min(1, (video.height - px(60)) / (px(96 + 54 + 102 + 44) + bubble().height + response().height + box));
+  };
   return (
     <View style={{ position: "absolute", left: 0, top: 0, width: video.width, height: video.height, alignItems: "center", justifyContent: "center" }}>
       <View
         style={{
-          width: Math.min(video.width - px(120), px(1180)),
+          width,
           gap: px(34),
           padding: px(48),
           borderRadius: px(40),
@@ -64,7 +74,7 @@ export function AiChat(props: AiChatProps) {
           backgroundColor: theme.background,
           boxShadow: `0 ${px(30)}px ${px(80)}px rgba(0, 0, 0, 0.35)`,
           opacity: ramp(frame(), 0, 10) * leave(frame(), props.durationInFrames),
-          transform: `translateY(${(1 - ramp(frame(), 0, 16)) * px(50)}px)`,
+          transform: `translateY(${(1 - ramp(frame(), 0, 16)) * px(50)}px) scale(${fit()})`,
         }}
       >
         <View style={{ flexDirection: "row", alignItems: "center", gap: px(18) }}>
