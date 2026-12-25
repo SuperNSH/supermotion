@@ -93,6 +93,20 @@ fn foam_whitens_only_the_crests_and_zero_foam_adds_no_white() -> Result<()> {
 }
 
 #[test]
+fn foam_fades_in_from_nothing() -> Result<()> {
+    let sea = r#""size":[20,20],"segments":96,"height":0.4,"time":2"#;
+    let whitest = |foam: f32| -> Result<f32> {
+        let (mesh, _) = water(&format!(r#"{sea},"foam":{foam}"#))?;
+        let colour = srgb_color(0.02, 0.2, 0.3);
+        Ok(mesh.colors.iter().map(|vertex| vertex.truncate().distance(colour)).fold(0.0, f32::max))
+    };
+    let faint = whitest(0.001)?;
+    assert!(faint < 0.01, "foam 0.001 already shows {faint}");
+    assert!(whitest(0.4)? > 1.0, "foam 0.4 has white crests");
+    Ok(())
+}
+
+#[test]
 fn the_seed_and_the_time_change_the_sea_and_the_worker_count_does_not() -> Result<()> {
     let sea = |seed: u32, time: f32| {
         format!(r#""size":[8,8],"segments":64,"height":0.4,"foam":0.6,"seed":{seed},"time":{time}"#)

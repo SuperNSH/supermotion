@@ -10,6 +10,7 @@ const GRAVITY: f64 = 9.81;
 const STEEPEST: f64 = 0.9;
 const SPREAD_RADIANS: f64 = TAU / 4.0;
 const FOAM_RAMP: f64 = 0.4;
+const FOAM_FADE: f64 = 0.25;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Water {
@@ -116,7 +117,7 @@ impl Water {
                 if foam > 0.0 && spread > 0.0 {
                     let start = 2.0 * (1.0 - foam);
                     let over = ((position[1] / spread - start) / FOAM_RAMP).clamp(0.0, 1.0);
-                    let white = (over * over * (3.0 - 2.0 * over)) as f32;
+                    let white = (over * over * (3.0 - 2.0 * over) * (foam / FOAM_FADE).min(1.0)) as f32;
                     mesh.colors.push(colour.lerp(Vec3::ONE, white).extend(1.0));
                 } else if foam > 0.0 {
                     mesh.colors.push(Vec4::from((colour, 1.0)));
