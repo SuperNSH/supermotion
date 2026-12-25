@@ -237,6 +237,21 @@ function registration<P extends object>(props: CompositionProps<P>, settings: Se
   };
 }
 
+const mounts = new Map<string, { live: boolean; state: unknown }>();
+
+// why: NSH calls the only dynamic child of a fragment again when what it shows changes, after disposing what the last call made.
+function startOnce<T>(key: string, start: () => T): T {
+  if (isLive()) return start();
+  const last = mounts.get(key);
+  const mount = last === undefined || last.live ? { live: true, state: start() } : last;
+  mount.live = true;
+  mounts.set(key, mount);
+  cleanup(() => {
+    mount.live = false;
+  });
+  return mount.state as T;
+}
+
 function wholeValue(id: string, field: string, value: number | undefined, fallback: number): number {
   if (value === undefined) return fallback;
   if (!Number.isFinite(value) || Math.round(value) < 1) {
@@ -384,9 +399,12 @@ function calculatedComposition<P extends object>(
   calculate: (input: MetadataInput<P>) => MetadataResult<P> | Promise<MetadataResult<P>>,
 ): JSX.Element {
   const id = props.id;
-  const token = nextMetadataToken();
-  const resolution = signal<Resolution<P> | null>(null);
-  send("supermotion:composition", { id, token, state: "pending" });
+  const request = startOnce(id, () => {
+    const token = nextMetadataToken();
+    send("supermotion:composition", { id, token, state: "pending" });
+    return { token, asked: false, resolution: signal<Resolution<P> | null>(null) };
+  });
+  const { token, resolution } = request;
   const resolve = async (): Promise<void> => {
     try {
       const defaults = (props.defaultProps ?? {}) as P;
@@ -411,7 +429,9 @@ function calculatedComposition<P extends object>(
     void resolve();
   } else {
     effect(() => {
-      if (resolveRequest() === id) void resolve();
+      if (resolveRequest() !== id || request.asked) return;
+      request.asked = true;
+      void resolve();
     });
   }
   return (
@@ -427,7 +447,8 @@ function calculatedComposition<P extends object>(
 export function Composition<P extends object>(props: CompositionProps<P>): JSX.Element {
   if (props.calculateMetadata === undefined) {
     const settings = staticSettings(props);
-    send("supermotion:composition", registration(props, settings));
+    const declared = registration(props, settings);
+    startOnce(JSON.stringify(declared), () => send("supermotion:composition", declared));
     return mountComposition(props, settings, () => ({}));
   }
   return calculatedComposition(props, props.calculateMetadata);
