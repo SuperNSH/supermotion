@@ -63,6 +63,9 @@
 - `supermotion`: `check` no longer reports the letters of one text or the two scenes of a transition as overlapping.
 - `supermotion`: `init` names the entry in `nsh.json`, so `render <folder>` works on a new project. A folder without an entry gets an error that says how to add one.
 - `supermotion`: when `calculateMetadata` fails because of a prop the schema refuses, the error names the prop. A `<Layer matte>` object without `element`, `src` or `gradient` fails instead of drawing nothing.
+- `supermotion`: `<Icon name="rocket">` draws one of 2,207 Lucide icons built into the program; 325 older Lucide names work too, and an unknown name fails with the nearest ones. `drawFrames` on an `Icon` with a `path` now traces the stroke over all its frames.
+- `supermotion`: `glTransition(name, params?)` gives `transitionSeries` 41 ready-made shader transitions from the gl-transitions collection, such as `InvertedPageCurl`, `BookFlip` and `Shatter`. `supermotion show gl:<Name>` prints the author, the licence and the params.
+- `supermotion`: a registered colour emoji font, such as Noto Color Emoji, draws every emoji whatever `fontFamily` says. The warning about characters drawn with the machine's fonts names the command that adds one, and `fonts add` prints the size of what it downloaded. `Text3D` and `useTextOutline` refuse an emoji that is only a colour picture.
 - `nsh-render`: the GPU renderer draws text in perspective as the CPU renderer does, so **pixels change** in tilted text on the GPU. On Linux it could differ from one render to the next.
 - `supermotion`: every push to `master` publishes its builds for the six desktop targets as the `latest` prerelease. `install.sh` and `install.ps1` take it with `SUPERMOTION_VERSION=latest`, and on their own while no versioned release exists.
 - `supermotion`: moved to NSH 0.11.0. `preview` needs `nsh` 0.11.0 or newer, and says so when it finds an older one.
