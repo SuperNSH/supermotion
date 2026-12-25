@@ -3237,6 +3237,7 @@ impl GpuRenderer {
         let dof_active = prepared.dof.is_some();
         let refracts = prepared.refraction_levels.is_some();
         let camera_frustum = frustum_planes(prepared.view_projection);
+        let depth_read = dof_active || prepared.ssao_bytes.is_some() || !prepared.volumes.is_empty();
         {
             let (view, resolve_target, store) = match &multisampled {
                 Some(view) if refracts => (view, Some(&radiance_view), wgpu::StoreOp::Store),
@@ -3255,15 +3256,7 @@ impl GpuRenderer {
                     view: &depth,
                     depth_ops: Some(wgpu::Operations {
                         load: wgpu::LoadOp::Clear(1.0),
-                        store: if refracts
-                            || dof_active
-                            || prepared.ssao_bytes.is_some()
-                            || !prepared.volumes.is_empty()
-                        {
-                            wgpu::StoreOp::Store
-                        } else {
-                            wgpu::StoreOp::Discard
-                        },
+                        store: if refracts || depth_read { wgpu::StoreOp::Store } else { wgpu::StoreOp::Discard },
                     }),
                     stencil_ops: None,
                 }),
@@ -3381,7 +3374,10 @@ impl GpuRenderer {
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: &depth,
-                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Discard }),
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: if depth_read { wgpu::StoreOp::Store } else { wgpu::StoreOp::Discard },
+                    }),
                     stencil_ops: None,
                 }),
                 timestamp_writes: None,
