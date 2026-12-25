@@ -42,6 +42,7 @@ nsh-webgpu = { workspace = true }
 oxc = { workspace = true }
 rustc-hash = { workspace = true }
 png = { workspace = true }
+rapier3d = { workspace = true }
 ratex-font = { workspace = true }
 ratex-layout = { workspace = true }
 ratex-parser = { workspace = true }

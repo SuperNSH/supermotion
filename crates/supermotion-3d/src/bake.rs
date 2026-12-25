@@ -103,6 +103,18 @@ pub struct Bake {
     event_names: Vec<String>,
 }
 
+pub fn blend(mut pose: [f32; 7], mut other: [f32; 7], t: f32) -> [f32; 7] {
+    if pose[3..].iter().zip(&other[3..]).map(|(a, b)| a * b).sum::<f32>() < 0.0 {
+        other[3..].iter_mut().for_each(|value| *value = -*value);
+    }
+    pose.iter_mut().zip(other).for_each(|(a, b)| *a += (b - *a) * t);
+    let length = pose[3..].iter().map(|value| value * value).sum::<f32>().sqrt();
+    if length > 0.0 {
+        pose[3..].iter_mut().for_each(|value| *value /= length);
+    }
+    pose
+}
+
 pub fn canonical(value: &Value) -> String {
     fn sorted(value: &Value) -> Value {
         match value {
@@ -578,18 +590,7 @@ impl Bake {
             pose.fill_with(|| values.next().unwrap_or_default());
             pose
         };
-        let mut pose = read(frame);
-        if t > 0.0 {
-            let mut other = read(next);
-            if pose[3..].iter().zip(&other[3..]).map(|(a, b)| a * b).sum::<f32>() < 0.0 {
-                other[3..].iter_mut().for_each(|value| *value = -*value);
-            }
-            pose.iter_mut().zip(other).for_each(|(a, b)| *a += (b - *a) * t);
-            let length = pose[3..].iter().map(|value| value * value).sum::<f32>().sqrt();
-            if length > 0.0 {
-                pose[3..].iter_mut().for_each(|value| *value /= length);
-            }
-        }
+        let pose = if t > 0.0 { blend(read(frame), read(next), t) } else { read(frame) };
         Some(Pose { position: [pose[0], pose[1], pose[2]], rotation: [pose[3], pose[4], pose[5], pose[6]] })
     }
 

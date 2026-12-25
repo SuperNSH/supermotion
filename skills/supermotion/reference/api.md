@@ -84,7 +84,7 @@ Types: `AbsoluteFillProps`, `AnimatedImageProps`, `AnimatedNode`, `AudioProps`, 
 
 ## Bakes
 
-A bake runs a motion once, from frame 0 over the whole composition, saves every frame of it, and frames then only read it. No bake kind ships yet, so a declared bake fails with `unknown kind`.
+A bake runs a motion once, from frame 0 over the whole composition, saves every frame of it, and frames then only read it. The one kind that ships is `physics` (below).
 
 `<Composition bakes>` is an object of specs, or a function of `(props, { width, height, fps, durationInFrames })` that returns one. A spec is plain data with a `kind`: functions and non-finite numbers are errors. A composition takes 16 bakes, and a spec up to 16 MiB of JSON.
 
@@ -99,6 +99,40 @@ A bake runs a motion once, from frame 0 over the whole composition, saves every 
 `at` is a frame on the clock you pass, so inside a `<Sequence>` the motion starts with the sequence. It may be fractional, and it holds the first and last frame outside the range. To play a sound on an event, put `<Audio>` in a `<Sequence from={event.frame}>`.
 
 Bakes are saved in `.supermotion/cache/bakes` under a hash of the spec, fps, length, input files and the supermotion program, so changing colours or text reads the saved bake. `check --json` lists them, `render --timings` reports `bake_ms` and `bake_cached`, and `cache clear` removes them.
+
+### `physics()`: rigid bodies
+
+```tsx
+bakes={() => ({
+  pile: physics({
+    ground: true,
+    bodies: {
+      blocks: { shape: "box", size: [0.4, 0.4, 0.4], positions: blocks, restitution: 0.1 },
+      ball: { shape: "sphere", radius: 0.6, positions: [-6, 1, 0], velocity: [14, 0, 0], start: 15 },
+    },
+  }),
+})}
+// in the component
+<Mesh geometry="box" instances={pile.instances("blocks", frame())} />
+<Mesh geometry="sphere" instances={pile.instances("ball", frame())} />
+```
+
+Units are metres and seconds, y is up. Each body group is one pose track with the group's name; its items are `name[i]`.
+
+| Field | Default | Notes |
+|---|---|---|
+| `gravity` | `[0, -9.81, 0]` | |
+| `stepsPerSecond` | 240 | 60 to 960. Independent of fps: 30 and 60 fps show the same motion. |
+| `ground` | false | A floor at y = 0. |
+| `bodies.*.shape` | | `box` (`size`), `sphere` (`radius`), `capsule`, `cylinder`, `cone` (`radius`, `height`), `hull` (`points`). |
+| `type` | `dynamic` | Or `fixed`. |
+| `positions` | required | One `[x, y, z]` or one per body. 10,000 bodies in all. |
+| `rotations`, `velocity`, `spin` | 0 | Degrees as in `Mesh`, m/s, degrees per second. One value or one per body. The solver caps speed at 400 m/s. |
+| `density`, `friction`, `restitution` | 1, 0.5, 0 | Where two surfaces touch, their values are averaged; the floor has 0.5 and 0. |
+| `start` | 0 | A frame, or one per body. Until then the body is neither in the world nor drawn. |
+| `ccd` | false | For fast or thin bodies that pass through other moving ones. |
+
+`box` and `sphere` tracks carry their size, so draw them with a `Mesh` of the default size. Give the mesh of any other shape the same size yourself: `args={[radius, height]}`, where a capsule's `height` is its straight part. A bake over 512 MiB (28 bytes per body per frame) is refused.
 
 ## Animation Helpers, Noise & Motion Components
 

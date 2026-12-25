@@ -35,3 +35,8 @@ Inter 4.1 faces above, under the same licence. The license text is `examples/fea
 The audio decoding of the native Windows and Linux encoders uses symphonia 0.5 by Philip Deljanov and contributors,
 licensed under the Mozilla Public License, Version 2.0 (MPL-2.0). The source is at
 https://github.com/pdeljanov/Symphonia. nsh-media uses it unmodified.
+
+## Rapier
+
+The `physics()` bake uses rapier3d 0.36.1 and parry3d by Dimforge, licensed under the Apache License, Version 2.0. The
+source is at https://github.com/dimforge/rapier. supermotion uses them unmodified.
