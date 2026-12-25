@@ -83,7 +83,8 @@ Shared map props: `projection` (`"equirectangular" | "mercator" | "robinson" | "
 |---|---|---|
 | `WorldMap` | `projection?, center?, rotate?, scale?, width? = 960, height? = 540, highlight?, values?, domain?, theme?, colors?, stroke?, graticule?, draw?, children?` | Flat world map; wraps `MapRoute`, `MapPin`, `MapLabel`. Unknown country code or non-`#rrggbb` color throws. |
 | `Globe` | `size? = 560, spin? = 0, tilt? = 15 (-90..90), rotate?, scale?, graticule? = 15, atmosphere? = true, highlight?, values?, domain?, theme?, colors?, stroke?, draw?, children?` | Orthographic sphere with back-face horizon culling and optional atmospheric glow. |
-| `MapRoute` | `from: [lon, lat], to: [lon, lat], progress?, curve?: "great-circle" \| "arc", dash?, marker?: "plane" \| "dot", color?, width?` | Child of `WorldMap`/`Globe`. Handles antimeridian crossings cleanly. |
+| `MapRoute` | `from: [lon, lat], to: [lon, lat]` or `points: [lon, lat][]` (2 to 20,000), `progress?, curve?: "great-circle" \| "arc", dash?, marker?: "plane" \| "dot", color?, width?` | Child of `WorldMap`/`Globe`. Handles antimeridian crossings. With `points`, `progress` is the share of the distance travelled and `curve` applies to each leg. |
+| `parseGpx` | `(text: string) => [lon, lat][]` | The track points of a GPX file, or its route points when it has no track. Waypoints are ignored. A bad file throws and names the problem. |
 | `MapPin` | `at: [lon, lat], label?, color?, size?, delay?, progress?` | Bouncing drop pin (24 f); flips label below tip near top edge; hides on far side of globe. |
 | `MapLabel` | `at: [lon, lat], text, color?, size?, delay?, progress?` | Fading dot + text label. |
 | `MapZoom` | `to: countryCode \| MapBox, at?, durationInFrames? = 60, children?` | Wraps `WorldMap`/`Globe` to smoothly center & zoom into a country's main polygon or `[minLon, minLat, maxLon, maxLat]`. |
@@ -105,6 +106,25 @@ Shared map props: `projection` (`"equirectangular" | "mercator" | "robinson" | "
 </WorldMap>
 ```
 
+### A run or trip from a GPX file
+
+Put the file in the app folder and read it with `useTextFile`:
+
+```tsx
+const gpx = useTextFile("run.gpx");
+return (
+  <View style={{ width: 960, height: 540 }}>
+    {gpx() === null ? null : (
+      <WorldMap draw={1} width={960} height={540} center={[-0.12, 51.506]} scale={3000}>
+        <MapRoute points={parseGpx(gpx()!)} marker="dot" />
+      </WorldMap>
+    )}
+  </View>
+);
+```
+
+The map draws coastlines and country borders only, no streets, so a short route shows on a plain background. A track with more than 20,000 points has to be thinned first, for example `parseGpx(text).filter((_, index) => index % 4 === 0)`.
+
 ## 3. Structured Diagrams
 
 All diagrams take `width`, `height`, `progress` (`number | () => number`), and `theme` (`GeoThemeInput`, inherits `<ThemeProvider>`). Colors must be `#rrggbb`.
@@ -122,4 +142,4 @@ All diagrams take `width`, `height`, `progress` (`number | () => number`), and `
 | `CycleDiagram` | `steps, center?, active?: number \| (() => number)` | `960x720`. Clockwise circular steps with reactive `active` highlight. |
 | `Isometric` | `bars: IsoBar[]` (`{ x, y, height, color?, label? }`) | `960x640`. Back-to-front isometric bar grid; hides occluded labels automatically. |
 
-Types: `GeoTheme`, `GeoThemeInput`, `GeoProgress`, `MapProjection`, `MapPoint`, `ProjectOptions`, `MapBox`, `MapCurve`, `MapView`, `GeoMicrostate`, `WorldMapProps`, `GlobeProps`, `MapRouteProps`, `MapPinProps`, `MapLabelProps`, `MapZoomProps`, `FlowChartNode`, `FlowChartEdge`, `FlowChartProps`, `OrgChartNode`, `OrgChartProps`, `MindMapNode`, `MindMapProps`, `SankeyNode`, `SankeyLink`, `SankeyProps`, `NetworkNode`, `NetworkEdge`, `NetworkGraphProps`, `GanttTask`, `GanttProps`, `VennSet`, `VennDiagramProps`, `PyramidLevel`, `PyramidProps`, `CycleDiagramProps`, `IsoBar`, `IsometricProps`.
+Types: `GeoTheme`, `GeoThemeInput`, `GeoProgress`, `MapProjection`, `MapPoint`, `ProjectOptions`, `MapBox`, `MapCurve`, `MapView`, `GeoMicrostate`, `WorldMapProps`, `GlobeProps`, `MapRouteEnds`, `MapRouteProps`, `MapPinProps`, `MapLabelProps`, `MapZoomProps`, `FlowChartNode`, `FlowChartEdge`, `FlowChartProps`, `OrgChartNode`, `OrgChartProps`, `MindMapNode`, `MindMapProps`, `SankeyNode`, `SankeyLink`, `SankeyProps`, `NetworkNode`, `NetworkEdge`, `NetworkGraphProps`, `GanttTask`, `GanttProps`, `VennSet`, `VennDiagramProps`, `PyramidLevel`, `PyramidProps`, `CycleDiagramProps`, `IsoBar`, `IsometricProps`.
