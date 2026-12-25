@@ -1,7 +1,9 @@
 use std::sync::Arc;
 
+use glam::Vec3;
+
 use crate::error::{Error, Result};
-use crate::scene::Texture;
+use crate::scene::{Texture, TextureWrap};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SurfaceMap {
@@ -56,6 +58,53 @@ impl SurfaceMap {
             Self::SpecularColor => "specularColorMap",
         }
     }
+}
+
+pub(crate) fn texture_digest(texture: &Texture, purpose: &str, amount: f32) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(purpose.as_bytes());
+    for value in [texture.width, texture.height, texture.wrap_u as u32, texture.wrap_v as u32, texture.filter as u32] {
+        hasher.update(&value.to_le_bytes());
+    }
+    let [repeat_u, repeat_v] = texture.repeat.to_array();
+    let [offset_u, offset_v] = texture.offset.to_array();
+    for value in [amount, repeat_u, repeat_v, offset_u, offset_v, texture.rotation, f32::from(texture.uv_set)] {
+        hasher.update(&value.to_bits().to_le_bytes());
+    }
+    for texel in &texture.texels {
+        hasher.update(&texel.to_array().map(f32::to_bits).map(u32::to_le_bytes).concat());
+    }
+    *hasher.finalize().as_bytes()
+}
+
+pub(crate) fn normal_from_height(heights: &Texture, scale: f32) -> Result<Texture> {
+    let (width, height) = (heights.width as usize, heights.height as usize);
+    let beside = |at: usize, step: isize, size: usize, wrap: TextureWrap| {
+        let next = at as isize + step;
+        match wrap {
+            TextureWrap::Repeat => next.rem_euclid(size as isize) as usize,
+            TextureWrap::ClampToEdge | TextureWrap::MirroredRepeat => next.clamp(0, size as isize - 1) as usize,
+        }
+    };
+    let level = |x: usize, y: usize| heights.texels[y * width + x].x;
+    let mut rgba = Vec::with_capacity(width * height * 4);
+    for y in 0..height {
+        let (above, below) = (beside(y, -1, height, heights.wrap_v), beside(y, 1, height, heights.wrap_v));
+        for x in 0..width {
+            let (left, right) = (beside(x, -1, width, heights.wrap_u), beside(x, 1, width, heights.wrap_u));
+            let slope = Vec3::new(level(left, y) - level(right, y), level(x, below) - level(x, above), 0.0);
+            let normal = (slope * (scale / 2.0) + Vec3::Z).normalize();
+            let [r, g, b] = (normal * 0.5 + 0.5).to_array().map(|axis| (axis * 255.0).round() as u8);
+            rgba.extend([r, g, b, 255]);
+        }
+    }
+    let mut map = Texture::from_linear_rgba8(heights.width, heights.height, &rgba)?
+        .with_repeat(heights.repeat)
+        .with_sampler(heights.wrap_u, heights.wrap_v, heights.filter)
+        .with_offset(heights.offset)
+        .with_rotation(heights.rotation);
+    map.uv_set = heights.uv_set;
+    Ok(map)
 }
 
 #[derive(Clone, Debug, Default)]

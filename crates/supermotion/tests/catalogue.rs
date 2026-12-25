@@ -311,6 +311,8 @@ const PENDING_3D_SETTINGS: &[&str] = &[
     "material.attenuationColor",
     "material.attenuationDistance",
     "material.blending",
+    "material.bumpMap",
+    "material.bumpScale",
     "material.clearcoat",
     "material.clearcoatMap",
     "material.clearcoatNormalMap",

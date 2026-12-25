@@ -3144,3 +3144,46 @@ fn the_gpu_renderer_matches_the_cpu_on_water() -> Result<()> {
     assert!(similar >= 0.98 && closeness >= 35.0, "SSIM {similar:.5}, {closeness:.1} dB");
     Ok(())
 }
+
+#[test]
+fn the_gpu_renderer_matches_the_cpu_on_a_bump_map() -> Result<()> {
+    let Some((device, queue)) = device() else {
+        return Ok(());
+    };
+    let dimples: Vec<u8> = (0..64u32 * 64)
+        .flat_map(|at| {
+            let wave = |step: u32| (step as f32 * std::f32::consts::TAU / 16.0).sin();
+            let height = (127.5 + 127.0 * wave(at % 64) * wave(at / 64)) as u8;
+            [height, height, height, 255]
+        })
+        .collect();
+    let heights = Texture::from_linear_rgba8(64, 64, &dimples)?;
+    let scene = supermotion_3d::parse_scene(
+        r#"{"camera":{"position":[0,0,3],"target":[0,0,0],"up":[0,1,0],"fov":45,"near":0.1,"far":100},
+        "environment":"studio","antialias":4,
+        "lights":[{"type":"directional","color":[1,1,1],"intensity":1.5,"position":[3,2,2],"target":[0,0,0]}],
+        "objects":[{"kind":"mesh","component":"Mesh","geometry":"sphere","args":[1],
+        "material":{"roughness":0.4,"bumpMap":"dimples.png","bumpScale":6}}]}"#,
+        &mut OneTexture(Arc::new(heights)),
+    )?;
+    let cpu = render(&scene, 200, 160, 1)?;
+    assert_eq!(cpu.rgba, render(&scene, 200, 160, 4)?.rgba);
+    let gpu = gpu_image(&device, &queue, &scene, 200, 160);
+    let similar = ssim(&cpu.rgba, &gpu.rgba, 200, 160);
+    let closeness = psnr(&cpu.rgba, &gpu.rgba);
+    eprintln!("bump: SSIM {similar:.5}, {closeness:.1} dB");
+    assert!(similar >= 0.98 && closeness >= 35.0, "SSIM {similar:.5}, {closeness:.1} dB");
+    Ok(())
+}
+
+struct OneTexture(Arc<Texture>);
+
+impl supermotion_3d::Assets for OneTexture {
+    fn model(&mut self, src: &str) -> Result<Arc<Vec<supermotion_3d::ModelPart>>> {
+        Err(supermotion_3d::Error::new(format!("no model {src}")))
+    }
+
+    fn texture(&mut self, _src: &str) -> Result<Arc<Texture>> {
+        Ok(self.0.clone())
+    }
+}

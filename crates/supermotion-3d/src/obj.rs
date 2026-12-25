@@ -9,6 +9,7 @@ use crate::json::PartNames;
 use crate::mesh_files::{srgb, text, triangulate, vertex_color};
 use crate::model::{Look, ModelAsset, face_normal};
 use crate::scene::{AlphaMode, Material, Mesh, Texture, TextureWrap};
+use crate::surface_maps::normal_from_height;
 
 const LEADING_LINES: usize = 4096;
 
@@ -383,8 +384,16 @@ impl Library {
                 if keyword == "norm" || map.as_deref().is_some_and(is_coloured) {
                     material.normal_scale = map_line(rest).strength;
                     material.normal_map = map;
-                } else if map.is_some() {
-                    self.warnings.push(format!("material {:?} ignores the heights of {keyword}", entry.name));
+                } else if let Some(heights) = map
+                    && material.normal_map.is_none()
+                {
+                    match normal_from_height(&heights, map_line(rest).strength) {
+                        Ok(baked) => {
+                            material.normal_scale = 1.0;
+                            material.normal_map = Some(Arc::new(baked));
+                        }
+                        Err(error) => self.warnings.push(error.message().to_owned()),
+                    }
                 }
             }
             _ => {}

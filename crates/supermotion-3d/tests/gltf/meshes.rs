@@ -71,6 +71,27 @@ fn an_obj_takes_its_objects_uvs_and_mtl_materials() -> Result<()> {
 }
 
 #[test]
+fn an_mtl_height_map_shades_the_surface_and_warns_nothing() -> Result<()> {
+    let lit = |mtl: &str| -> Result<(Vec<String>, Image)> {
+        let obj = "mtllib m.mtl\nv -0.5 0.5 0\nv -0.5 -0.5 0\nv 0.5 -0.5 0\nv 0.5 0.5 0\n\
+                   vt 0 1\nvt 0 0\nvt 1 0\nvt 1 1\nusemtl M\nf 1/1 2/2 3/3 4/4\n";
+        let ramp = [[0, 0, 0, 255], [80, 80, 80, 255], [160, 160, 160, 255], [240, 240, 240, 255]].concat();
+        let asset = load_model_asset_with(obj.as_bytes(), &mut |name| match name {
+            "m.mtl" => Ok(mtl.as_bytes().to_vec()),
+            _ => Ok(png(4, 1, &ramp)),
+        })?;
+        let sun = light(LightKind::Directional, Vec3::new(3.0, 0.0, 1.0), 2.0);
+        let image = render(&scene(still(&asset)?, vec![sun]), SIZE, SIZE, 1)?;
+        Ok((asset.warnings().to_vec(), image))
+    };
+    let (_, plain) = lit("newmtl M\nKd 1 1 1\n")?;
+    let (warnings, bumped) = lit("newmtl M\nKd 1 1 1\nmap_Bump -bm 4 -clamp on h.png\n")?;
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert!(at(&plain, 32, 32)[0] > at(&bumped, 32, 32)[0] + 20, "{:?} {:?}", at(&plain, 32, 32), at(&bumped, 32, 32));
+    Ok(())
+}
+
+#[test]
 fn an_obj_without_its_mtl_still_draws_and_says_so() -> Result<()> {
     let asset = load_model_asset_with(QUADS_OBJ.as_bytes(), &mut |name| {
         Err(supermotion_3d::Error::new(format!("no file {name}")))

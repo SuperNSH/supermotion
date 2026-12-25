@@ -23,7 +23,7 @@ use crate::sdf::{
     self, DEFAULT_SDF_RESOLUTION, MAX_SDF_RESOLUTION, MIN_SDF_RESOLUTION, SdfColor, SdfColorZone, SdfNode, SdfOptions,
     TwistAxis,
 };
-use crate::surface_maps::SurfaceMap;
+use crate::surface_maps::{SurfaceMap, normal_from_height, texture_digest};
 use crate::text3d::{self, FontBook, Text3DOptions, TextAlign};
 use crate::water::Water;
 
@@ -61,6 +61,9 @@ pub trait Assets {
         Ok(None)
     }
     fn texture(&mut self, src: &str) -> Result<Arc<Texture>>;
+    fn derived_texture(&mut self, _key: [u8; 32], build: &mut dyn FnMut() -> Result<Texture>) -> Result<Arc<Texture>> {
+        build().map(Arc::new)
+    }
     fn env_map(&mut self, src: &str) -> Result<Arc<EnvMap>> {
         let bytes =
             std::fs::read(src).map_err(|error| Error::new(format!("reading environment map {src}: {error}")))?;
@@ -1265,7 +1268,22 @@ fn material_over(base: Material, value: Option<&Value>, assets: &mut dyn Assets)
     if let Some(value) = fields.get("emissiveFromColor").filter(|value| !value.is_null()) {
         material.emissive_from_color = positive_or_zero(Some(value), "material emissiveFromColor")?;
     }
-    replace_map(&mut material.normal_map, texture_field(fields.get("normalMap"), "material normalMap", true, assets)?);
+    let normal_map = texture_field(fields.get("normalMap"), "material normalMap", true, assets)?;
+    let bump_map = texture_field(fields.get("bumpMap"), "material bumpMap", true, assets)?;
+    if normal_map.is_some() && bump_map.is_some() {
+        return Err(Error::new("material: give normalMap or bumpMap, not both"));
+    }
+    replace_map(&mut material.normal_map, normal_map);
+    if let Some(heights) = bump_map {
+        let scale = match fields.get("bumpScale").filter(|value| !value.is_null()) {
+            Some(value) => number(Some(value), "material bumpScale")?,
+            None => 1.0,
+        };
+        let key = texture_digest(&heights, "bump", scale);
+        let baked = assets.derived_texture(key, &mut || normal_from_height(&heights, scale))?;
+        replace_map(&mut material.normal_map, Some(baked));
+        material.normal_scale = 1.0;
+    }
     if let Some(mr) = texture_field(fields.get("metalRoughMap"), "material metalRoughMap", true, assets)? {
         replace_map(&mut material.roughness_map, Some(mr));
         material.metalness_from_roughness = true;

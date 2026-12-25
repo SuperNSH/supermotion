@@ -891,6 +891,24 @@ impl Assets for SharedLoader<'_> {
         Ok(texture)
     }
 
+    fn derived_texture(
+        &mut self,
+        key: [u8; 32],
+        build: &mut dyn FnMut() -> supermotion_3d::Result<Texture>,
+    ) -> supermotion_3d::Result<Arc<Texture>> {
+        let key = format!("\0derived:{}", blake3::Hash::from_bytes(key).to_hex());
+        if let Some(texture) = self.assets.textures.lock().unwrap_or_else(PoisonError::into_inner).get(&key) {
+            return Ok(texture.clone());
+        }
+        let texture = Arc::new(build()?);
+        self.assets.textures.lock().unwrap_or_else(PoisonError::into_inner).insert_bounded(
+            key,
+            texture.clone(),
+            MAX_TEXTURES,
+        );
+        Ok(texture)
+    }
+
     fn env_map(&mut self, src: &str) -> supermotion_3d::Result<Arc<EnvMap>> {
         if let Some(map) = self.assets.env_maps.lock().unwrap_or_else(PoisonError::into_inner).get(src) {
             return Ok(map.clone());

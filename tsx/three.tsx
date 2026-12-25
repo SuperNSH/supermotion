@@ -131,6 +131,8 @@ export type Material3D = {
   matcap?: TextureSource3D;
   emissiveMap?: TextureSource3D;
   normalMap?: TextureSource3D;
+  bumpMap?: TextureSource3D;
+  bumpScale?: number;
   roughnessMap?: TextureSource3D;
   metalRoughMap?: TextureSource3D;
   aoMap?: TextureSource3D;
@@ -1551,6 +1553,8 @@ function materialJson(component: string, material: Material3D | null | undefined
     matcap: textureSourceJson(component, "material matcap", material.matcap),
     emissiveMap: textureSourceJson(component, "material emissiveMap", material.emissiveMap),
     normalMap: textureSourceJson(component, "material normalMap", material.normalMap),
+    bumpMap: textureSourceJson(component, "material bumpMap", material.bumpMap),
+    bumpScale: optionalFinite(component, "material bumpScale", material.bumpScale),
     roughnessMap: textureSourceJson(component, "material roughnessMap", material.roughnessMap),
     metalRoughMap: textureSourceJson(component, "material metalRoughMap", material.metalRoughMap),
     aoMap: textureSourceJson(component, "material aoMap", material.aoMap),
