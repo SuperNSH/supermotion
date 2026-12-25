@@ -16,6 +16,8 @@ use crate::{
 };
 
 #[cfg(test)]
+mod collider_tests;
+#[cfg(test)]
 mod declare_tests;
 #[cfg(test)]
 mod draw_tests;
@@ -46,7 +48,6 @@ pub(crate) struct Job<'a> {
     pub(crate) spec: &'a Value,
     pub(crate) fps: f64,
     pub(crate) frames: u32,
-    #[cfg_attr(not(test), expect(dead_code))]
     pub(crate) files: &'a [PathBuf],
     pub(crate) cancelled: &'a dyn Fn() -> bool,
 }

@@ -1,6 +1,6 @@
 use serde_json::json;
 
-use super::{scene, sim::Sim};
+use super::{models::Models, scene, sim::Sim};
 
 #[test]
 fn a_flat_body_never_leaves_the_plane() {
@@ -10,7 +10,7 @@ fn a_flat_body_never_leaves_the_plane() {
         "disc": { "shape": "sphere", "radius": 30, "positions": [210, 40], "spin": 500 },
         "hull": { "shape": "hull", "points": [[0, -30], [30, 20], [-30, 20]], "positions": [190, 0] },
     }});
-    let scene = scene(&spec).expect("a scene");
+    let scene = scene(&spec, &Models::new(&spec, &[]).expect("no models")).expect("a scene");
     let mut sim = Sim::new(&scene, 30.0);
     for _ in 0..480 {
         sim.advance().expect("steps");

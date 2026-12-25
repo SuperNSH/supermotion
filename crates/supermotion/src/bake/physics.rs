@@ -13,16 +13,18 @@ mod events;
 #[cfg(test)]
 mod flat_tests;
 mod joints;
+mod models;
 mod path;
 mod sim;
 mod space;
 
 use joints::Joint;
+use models::Models;
 use path::Path;
 use sim::Sim;
 use space::Space;
 
-pub(super) const KIND: Kind = Kind { name: "physics", version: 1, inputs: |_| Vec::new(), run };
+pub(super) const KIND: Kind = Kind { name: "physics", version: 1, inputs: models::inputs, run };
 
 const MAX_BODIES: usize = 10_000;
 const SCENE_FIELDS: [&str; 9] =
@@ -89,7 +91,7 @@ fn refused(why: String) -> Error {
 }
 
 fn run(job: &Job) -> Result<BakeData, Error> {
-    let scene = scene(job.spec)?;
+    let scene = scene(job.spec, &Models::new(job.spec, job.files)?)?;
     let count: usize = scene.groups.iter().map(|group| group.bodies.len()).sum();
     let channels = scene.space.channels();
     if count as u64 * u64::from(job.frames) * u64::from(channels) * 4 > MAX_BYTES as u64 {
@@ -174,7 +176,7 @@ fn simulate(scene: &Scene, job: &Job) -> Result<(Vec<[f32; 7]>, events::Contacts
     Ok((records, sim.contacts))
 }
 
-fn scene(spec: &Value) -> Result<Scene, Error> {
+fn scene(spec: &Value, models: &Models) -> Result<Scene, Error> {
     let fields = spec.as_object().ok_or_else(|| refused("its spec must be an object".to_owned()))?;
     if let Some(field) = fields.keys().find(|field| !SCENE_FIELDS.contains(&field.as_str())) {
         return Err(refused(format!("{field} is not a field; it takes {}", SCENE_FIELDS[1..].join(", "))));
@@ -213,7 +215,7 @@ fn scene(spec: &Value) -> Result<Scene, Error> {
     let mut groups = Vec::new();
     let mut count = 0;
     for name in names {
-        let group = group(name, &listed[name], space)?;
+        let group = group(name, &listed[name], space, models)?;
         count += group.bodies.len();
         groups.push(group);
     }
@@ -225,18 +227,23 @@ fn scene(spec: &Value) -> Result<Scene, Error> {
     Ok(Scene { gravity, rate, ground, walls, space, joints, groups, events })
 }
 
-fn group(name: &str, value: &Value, space: Space) -> Result<Group, Error> {
+fn group(name: &str, value: &Value, space: Space, models: &Models) -> Result<Group, Error> {
     let at = format!("bodies.{name}");
     let fields = value.as_object().ok_or_else(|| refused(format!("{at} must be an object")))?;
     let shape_name = fields.get("shape").unwrap_or(&Value::Null);
     let (shape, scale, own) = match space.plane {
         Some(_) => flat_shape(&at, shape_name, fields, space)?,
-        None => shape(&at, shape_name, fields)?,
+        None => {
+            match shape_name.as_object().filter(|shape| shape.len() == 1).and_then(|shape| shape["hull"].as_str()) {
+                Some(source) => (models.hull(&at, source)?, None, &[][..]),
+                None => shape(&at, shape_name, fields)?,
+            }
+        }
     };
     if let Some(field) =
         fields.keys().find(|field| !BODY_FIELDS.contains(&field.as_str()) && !own.contains(&field.as_str()))
     {
-        let shape = shape_name.as_str().unwrap_or_default();
+        let shape = shape_name.as_str().unwrap_or("model");
         return Err(refused(format!("{at}.{field} is not a field of a {shape}")));
     }
     let kind = match fields.get("type") {
@@ -318,11 +325,7 @@ fn shape(at: &str, name: &Value, fields: &Map<String, Value>) -> Result<Shaped, 
             let value = fields.get("points").ok_or_else(|| refused(format!("{at}.points is missing")))?;
             let points: Option<Vec<Vector>> = value.as_array().and_then(|points| points.iter().map(vector).collect());
             let points = points.ok_or_else(|| refused(format!("{at}.points must be a list of [x, y, z]")))?;
-            let hull = (points.len() >= 4)
-                .then(|| SharedShape::convex_hull(&points))
-                .flatten()
-                .filter(|hull| hull.mass_properties(1.0).mass() > 0.0)
-                .ok_or_else(|| refused(format!("{at}.points do not enclose a volume")))?;
+            let hull = solid(&points).ok_or_else(|| refused(format!("{at}.points do not enclose a volume")))?;
             (hull, None, &["points"])
         }
         _ => {
@@ -331,6 +334,13 @@ fn shape(at: &str, name: &Value, fields: &Map<String, Value>) -> Result<Shaped, 
             )));
         }
     })
+}
+
+fn solid(points: &[Vector]) -> Option<SharedShape> {
+    (points.len() >= 4)
+        .then(|| SharedShape::convex_hull(points))
+        .flatten()
+        .filter(|hull| hull.mass_properties(1.0).mass() > 0.0)
 }
 
 fn flat_shape(at: &str, name: &Value, fields: &Map<String, Value>, space: Space) -> Result<Shaped, Error> {

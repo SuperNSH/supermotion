@@ -29,7 +29,7 @@ Units are metres and seconds, y is up. Each body group is one pose track with th
 | `stepsPerSecond` | 240 | 60 to 960. Independent of fps: 30 and 60 fps show the same motion. |
 | `ground` | false | A floor at y = 0. |
 | `walls` | false | `{ x: [min, max], z: [min, max] }`: a wall at each bound, endless in the other directions. |
-| `bodies.*.shape` | | `box` (`size`), `sphere` (`radius`), `capsule`, `cylinder`, `cone` (`radius`, `height`), `hull` (`points`). |
+| `bodies.*.shape` | | `box` (`size`), `sphere` (`radius`), `capsule`, `cylinder`, `cone` (`radius`, `height`), `hull` (`points`), or `{ hull: "rock.glb" }`: the convex hull of a model file (below). |
 | `type` | `dynamic` | Or `fixed`, or `kinematic`: one body that follows `path` and pushes others without being pushed. |
 | `path` | | Kinematic only, instead of `positions`, `rotations`, `velocity` and `spin`: `[{ frame, position, rotation? }]`, blended linearly and held at both ends. |
 | `joints` | `[]` | Ties between two bodies (below), 10,000 at most. |
@@ -41,6 +41,10 @@ Units are metres and seconds, y is up. Each body group is one pose track with th
 | `ccd` | false | For fast or thin bodies that pass through other moving ones. |
 
 `box` and `sphere` tracks carry their size, so draw them with a `Mesh` of the default size. Give the mesh of any other shape the same size yourself: `args={[radius, height]}`, where a capsule's `height` is its straight part. A bake over 512 MiB (28 bytes per body per frame) is refused.
+
+### Model files as hulls
+
+`shape: { hull: "rock.glb" }` wraps the convex hull around the model's vertices in its rest pose, in the model's own units and around its own origin, so `<Mesh src="rock.glb" instances={pile.instances("rocks", frame())} />` lines up with it. The file must be self-contained (no `data:` URI and no file beside it). Changing the file bakes again. Hollows are filled in: a cup collides as if it were closed. Flat scenes do not take a model.
 
 ## Joints
 
@@ -103,4 +107,5 @@ For a flat card, draw one copy of the card per piece with `clipPath: piece.clipP
 
 - `examples/features/physics.tsx` (dominoes, a Newton's cradle, falling letter blocks) rendered 150 frames on the CPU with equal frame hashes at 1 and 8 workers.
 - `examples/features/shatter.tsx` (a 3D pane hit by a ball, 75 frames, and a flat card, 45 frames) rendered on the CPU with equal frame hashes at 1 and 8 workers.
+- A scene that drops three copies of a small OBJ model onto the floor rendered 60 frames on the CPU with equal frame hashes at 1 and 8 workers.
 - This was on macOS (Apple silicon). Equal results on Linux and Windows have not been checked.

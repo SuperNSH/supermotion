@@ -8,7 +8,8 @@ export type PhysicsShape =
   | { shape: "box"; size: PhysicsPoint }
   | { shape: "sphere"; radius: number }
   | { shape: "capsule" | "cylinder" | "cone"; radius: number; height: number }
-  | { shape: "hull"; points: PhysicsPoint[] };
+  | { shape: "hull"; points: PhysicsPoint[] }
+  | { shape: { hull: string } };
 
 export type PhysicsPathKey = { frame: number; position: PhysicsPoint; rotation?: PhysicsAngle };
 
