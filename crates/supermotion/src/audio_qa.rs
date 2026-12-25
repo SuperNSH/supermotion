@@ -401,7 +401,7 @@ fn mix_entry(job: &AnalyzeJob) -> Result<Mixed, Error> {
         .tempfile()
         .map_err(|error| Error::io("creating a temporary mix", error))?;
     let (start_s, duration_s) = (plan.start_s(), plan.duration_s());
-    nsh_media::encode_audio(temp.path(), &plan.inputs, duration_s, None, plan.meta.loudness, || {
+    nsh_media::encode_audio(temp.path(), &plan.inputs, duration_s, None, plan.loudness.as_ref(), || {
         job.cancel.is_cancelled()
     })?;
     let stereo = decode_stereo(temp.path())?;

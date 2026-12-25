@@ -183,6 +183,13 @@ fn every_effect_paints_ink() {
 }
 
 #[test]
+fn a_layered_text_goes_where_its_own_style_places_it() {
+    let own = still("layered.tsx", json!({ "own": true }), 0);
+    let wrapped = still("layered.tsx", json!({ "own": false }), 0);
+    assert_matches(&wrapped, &own, "position: absolute");
+}
+
+#[test]
 fn a_measured_width_is_the_width_the_text_paints() {
     let bar = still("measure.tsx", json!({ "mode": "bar" }), 0);
     let text = still("measure.tsx", json!({ "mode": "text" }), 0);

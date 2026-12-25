@@ -441,10 +441,10 @@ fn every_sound_feature_is_mixed_as_ffmpeg_mixes_it() {
         let size = FrameSize::new(320, 180);
         let output = dir.path().join("features.mp4");
         let mut config = av_config(&output, 120, audio.clone());
-        config.loudness = Some(-20.0);
+        config.loudness = Some((-20.0).into());
         encode(config, (0..120).map(|index| gradient(size, index))).unwrap();
         let reference = dir.path().join("reference.wav");
-        nsh_media::encode_audio(&reference, &audio, 4.0, None, Some(-20.0), || false).unwrap();
+        nsh_media::encode_audio(&reference, &audio, 4.0, None, Some(&(-20.0).into()), || false).unwrap();
         let ours = nsh_media::decode_mono(&output, 48_000).unwrap();
         let theirs = nsh_media::decode_mono(&reference, 48_000).unwrap();
         let level = |samples: &[f32]| {

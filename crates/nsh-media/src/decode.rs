@@ -63,7 +63,7 @@ pub struct SourceInfo {
     pub stretched_width: Option<u32>,
     pub pix_fmt: String,
     pub(crate) planes: Option<Planes>,
-    pub(crate) in_milliseconds: bool,
+    pub(crate) rounding: Seconds,
     pub(crate) native: bool,
 }
 
@@ -90,7 +90,7 @@ impl SourceInfo {
             stretched_width: video.stretched_width,
             pix_fmt: video.pix_fmt,
             planes: video.planes,
-            in_milliseconds: video.in_milliseconds,
+            rounding: video.rounding,
             native,
         }
     }
@@ -113,17 +113,12 @@ impl SourceInfo {
     }
 
     pub fn frame_index(&self, seconds: f64) -> usize {
-        let at = seconds + self.rounding() + 1e-6;
+        let at = seconds + self.rounding + 1e-6;
         self.pts.partition_point(|pts| *pts <= at).saturating_sub(1)
     }
 
     pub fn shown_from(&self, k: usize) -> f64 {
-        self.pts[k] - self.rounding()
-    }
-
-    // why: Matroska and WebM round every time to a millisecond, so a frame can be stamped after it is due.
-    fn rounding(&self) -> f64 {
-        if self.in_milliseconds { 0.0005 } else { 0.0 }
+        self.pts[k] - self.rounding
     }
 
     // why: B-frames shown before a keyframe can reference the GOP before it, so decoding starts one keyframe earlier.
@@ -153,7 +148,7 @@ pub struct VideoShape {
     pub untagged_hd: bool,
     pub stretched_width: Option<u32>,
     pub(crate) planes: Option<Planes>,
-    pub(crate) in_milliseconds: bool,
+    pub(crate) rounding: Seconds,
 }
 
 impl VideoShape {
@@ -297,6 +292,7 @@ fn video_shape(path: &Path, video: &Value) -> Result<VideoShape, MediaError> {
             width: picture_width as usize,
             height: picture_height as usize,
         });
+    let rounding = stamp_rounding(&codec, video["time_base"].as_str());
     Ok(VideoShape {
         codec,
         width,
@@ -309,8 +305,17 @@ fn video_shape(path: &Path, video: &Value) -> Result<VideoShape, MediaError> {
         stretched_width,
         pix_fmt,
         planes,
-        in_milliseconds: video["time_base"].as_str() == Some("1/1000"),
+        rounding,
     })
+}
+
+// why: GIF rounds every frame time to 10 ms, and Matroska and WebM to 1 ms, so a frame can be stamped after it is due.
+fn stamp_rounding(codec: &str, time_base: Option<&str>) -> Seconds {
+    match (codec, time_base) {
+        ("gif", _) => 0.005,
+        (_, Some("1/1000")) => 0.0005,
+        _ => 0.0,
+    }
 }
 
 fn colour_of(video: &Value, pix_fmt: &str, untagged_hd: bool) -> Option<Colour> {
@@ -1477,7 +1482,7 @@ mod tests {
                 stretched_width: None,
                 pix_fmt: "rgb24".into(),
                 planes: None,
-                in_milliseconds: false,
+                rounding: 0.0,
                 native: false,
             }),
         }
@@ -1497,7 +1502,7 @@ mod tests {
     #[test]
     fn a_frame_stamped_a_rounding_late_is_shown_when_it_is_due() {
         let stamps = (0..90).map(|k| (f64::from(k) / 30.0 * 1000.0).round() / 1000.0).collect();
-        let info = SourceInfo { in_milliseconds: true, ..source(stamps, vec![0]).info().clone() };
+        let info = SourceInfo { rounding: 0.0005, ..source(stamps, vec![0]).info().clone() };
         for k in 0..90 {
             assert_eq!(info.frame_index(k as f64 / 30.0), k);
         }

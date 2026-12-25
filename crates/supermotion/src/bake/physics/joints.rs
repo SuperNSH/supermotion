@@ -42,6 +42,10 @@ pub(super) struct Motor {
 }
 
 impl Joint {
+    pub(super) fn is_line(&self) -> bool {
+        matches!(self.kind, Type::Rope | Type::Spring)
+    }
+
     pub(super) fn build(&self, poses: [&Pose; 2]) -> Result<GenericJoint, Error> {
         let apart = || {
             let [a, b] = [0, 1].map(|end| poses[end].transform_point(self.anchors[end]));
@@ -64,7 +68,7 @@ impl Joint {
         let basis = Rotation::from_rotation_arc(Vector::X, self.axis);
         let [one, two] = [0, 1].map(|end| Pose::from_parts(self.anchors[end], poses[end].rotation.inverse() * basis));
         joint.set_local_frame1(one).set_local_frame2(two);
-        joint.set_contacts_enabled(matches!(self.kind, Type::Rope | Type::Spring));
+        joint.set_contacts_enabled(self.is_line());
         let turning = if self.kind == Type::Hinge { JointAxis::AngX } else { JointAxis::LinX };
         if let Some(limits) = self.limits {
             joint.set_limits(turning, limits);
@@ -76,6 +80,17 @@ impl Joint {
             }
         }
         Ok(joint)
+    }
+}
+
+// why: for a link of a multibody rapier reads the length of a rope or spring along one axis only, not as a distance.
+pub(super) fn aim(line: &mut GenericJoint, poses: [&Pose; 2]) {
+    line.coupled_axes = JointAxesMask::empty();
+    line.limits[0].min = -line.limits[0].max;
+    let from = poses[0].transform_point(line.local_frame1.translation);
+    let to = poses[1].transform_point(line.local_frame2.translation);
+    if let Some(direction) = (to - from).try_normalize() {
+        line.local_frame1.rotation = poses[0].rotation.inverse() * Rotation::from_rotation_arc(Vector::X, direction);
     }
 }
 

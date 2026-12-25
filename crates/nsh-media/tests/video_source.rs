@@ -181,6 +181,22 @@ fn a_matroska_clip_shows_a_new_picture_in_every_frame() {
 }
 
 #[test]
+fn a_gif_shows_a_new_picture_in_every_frame() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    for (rate, fps) in [("12", 12.0), ("24", 24.0), ("30", 30.0), ("50", 50.0)] {
+        let input = format!("testsrc=s=64x48:r={rate}:d=2");
+        ffmpeg(dir.path(), &["-y", "-f", "lavfi", "-i", &input, "clip.gif"]);
+        let source = source(&dir.path().join("clip.gif"));
+        for k in 0..source.info().frames() {
+            assert_eq!(source.frame_index(k as f64 / fps), k, "at {rate} frames per second");
+        }
+    }
+}
+
+#[test]
 fn a_transport_stream_shows_its_first_frames_at_once_as_its_sound_plays() {
     if !have_ffmpeg() {
         return;

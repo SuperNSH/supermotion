@@ -8,6 +8,7 @@ import { spring, type SpringConfig } from "./math";
 import { Arrow, RoughEllipse, RoughRect, RoughUnderline } from "./shapes";
 import { fontVariantOf } from "./style";
 import { measureTextUnits, type TextFont, type TextUnit } from "./text";
+import { ONE_TEXT } from "./text-layout";
 
 export type MorphEasing = "spring" | ((progress: number) => number);
 
@@ -696,6 +697,7 @@ export function TextMorph(props: TextMorphProps): JSX.Element {
   const layouts = texts.map((text) => measureTextUnits(component, font, text, match));
   return (
     <View
+      nativeID={ONE_TEXT}
       style={{
         position: "relative",
         width: Math.max(...layouts.map((layout) => layout().width)),

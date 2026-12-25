@@ -64,9 +64,9 @@ A joint is `{ type, a, b, anchorA?, anchorB? }`. `a` and `b` are body names (`"b
 
 ## Ragdolls and robot arms
 
-`multibody: true` on a `hinge`, `slider`, `ball` or `fixed` joint makes `b` a link that hangs from `a`. Such a chain cannot stretch or come apart, however heavy or fast it is. Use it for a ragdoll or an arm, with `limits` on hinges to stop elbows bending backwards.
+`multibody: true` on a `hinge`, `slider`, `ball` or `fixed` joint makes `b` a link that hangs from `a`. Such a chain cannot stretch or come apart, however heavy or fast it is, and otherwise swings as it would without `multibody`. Use it for a ragdoll or an arm, with `limits` on hinges to stop elbows bending backwards.
 
-The chain must be a tree: a body hangs from one parent at most, and a joint that closes a loop stays without `multibody`. `b` is dynamic with no `velocity` or `spin`; give those to the first body and the whole chain is thrown. Neither end takes a `release`, and `a` cannot be kinematic (tie a moving body to the chain with an ordinary joint).
+The chain must be a tree: a body hangs from one parent at most, and a joint that closes a loop stays without `multibody`. `b` is dynamic with no `velocity` or `spin`; give those to the first body and the whole chain is thrown. Neither end takes a `release`, and `a` cannot be kinematic (tie a moving body to the chain with an ordinary joint). Any joint without `multibody`, `rope` and `spring` included, may tie another body to a link. A rope or spring between two links of one chain cannot fold it while the chain is dead straight, so start it slightly bent. Cloth, soft ropes, jellies and balloons land on the links as on any other body, and `attach` ties them to one.
 
 A body that hangs in a chain can take a `goal` (a `PhysicsGoal`): `{ path: [{ frame, position }], anchor? }`. The joints above it turn so the point `anchor` (from the body's centre, in its own frame) follows the path, and what the arm hits is pushed. A single key is a fixed target. The arm jumps to wherever the path is, so start the path where the anchor is. A target out of reach leaves the arm stretched towards it, and joint limits still hold. A goal overrides the motors of the joints it turns.
 
@@ -152,7 +152,7 @@ bakes={() => ({
 |---|---|---|
 | `density` | 1 | kg per square metre of cloth or balloon skin, per metre of rope, per cubic metre of jelly. |
 | `friction` | 0.5 | |
-| `stiffness` | 30, jelly 4 | Spring frequency in Hz; lower is stretchier and wobblier. |
+| `stiffness` | 30, jelly 4 | Spring frequency in Hz for the default grid along the longest side; lower is stretchier and wobblier. Finer or coarser `segments` keep the same stretch: the frequency of each spring follows its length. |
 | `damping` | 1, jelly 0.2 | 0 keeps wobbling; 1 stops at once. It does not slow a swing. |
 | `pressure` (balloon) | 1 | The volume it holds, as a multiple of the sphere of `radius`: 1.5 swells it, 0.5 leaves it soft and flat. |
 | `tearStrain` (cloth) | none | How far a thread may stretch before it snaps: 0.4 is 40% longer than at rest. |
@@ -166,7 +166,8 @@ A particle in `pins` or `attach` is named by a side or given as a number. Cloth 
 - A cloth does not collide with itself. Only cloth tears.
 - A balloon is a skin that holds its volume. It does not float: it falls like a beach ball.
 - Soft bodies make no `hit` events, including a rigid body striking one.
-- 10,000 particles in all. A 40 by 40 cloth took 3.7 s to simulate 3 s in an unoptimised build on an M3 Max.
+- `segments` sets how finely a thing folds and what it costs, not how firm it is. A grid with more than 20 segments along a side also takes more solver passes.
+- 10,000 particles in all. A 40 by 40 cloth took 1.2 s to simulate 3 s in a development build on an M3 Max.
 
 Draw a rope with `Tube3D`, reading its points as rows:
 

@@ -774,7 +774,8 @@ fixes it carries are released; see [docs/plans/upstream-switches.md](docs/plans/
   environment pictures included. 3D data maps (normal, roughness, metalness, ambient occlusion) keep their stored numbers.
   A PNG that only has `gAMA` or `cHRM` chunks is read as sRGB, and a picture embedded in an SVG keeps its stored numbers.
 - `audio.loudness` only turns the mix up or down; it never compresses it. When the peaks would pass -1.5 dBTP before the
-  target is reached, the render stops the gain there and warns with the loudness it got.
+  target is reached, the render stops the gain there and warns with the loudness it got. A `--frames` range gets the gain
+  of the whole composition, so it sounds as it does in the full video.
 - `--renderer cpu` paints with CPU Skia; `--renderer gpu` (and `auto`, frame by frame, for heavy frames) paints with Skia Ganesh on the shared wgpu
   device. On the GPU painter, shader frames and their input pictures, motion-blur sub-frames and Scene3D pictures stay on the
   GPU, and on macOS `--encoder native` receives the painted IOSurface pixel buffer. The CPU painter reads shader frames back

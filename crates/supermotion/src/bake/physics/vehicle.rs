@@ -1,12 +1,17 @@
 use rapier3d::{
     control::{DynamicRayCastVehicleController, WheelTuning},
-    dynamics::{RigidBodyHandle, RigidBodyType},
+    dynamics::{RigidBody, RigidBodyHandle, RigidBodyType},
     math::{Pose, Rotation, Vector},
     pipeline::{PhysicsWorld, QueryFilter},
 };
 use serde_json::Value;
 
-use super::{Group, above_zero, number, refused, space::Space, vector};
+use super::{
+    Group, above_zero, number, refused,
+    space::Space,
+    stand_in::{self, whole_mass},
+    vector,
+};
 use crate::Error;
 
 const MAX_WHEELS: usize = 16;
@@ -37,13 +42,14 @@ impl Vehicle {
         from.1 + (to.1 - from.1) * t
     }
 
-    pub(super) fn controller(&self, chassis: RigidBodyHandle) -> DynamicRayCastVehicleController {
+    pub(super) fn controller(&self, chassis: RigidBodyHandle, body: &RigidBody) -> DynamicRayCastVehicleController {
         let mut controller = DynamicRayCastVehicleController::new(chassis);
+        let load = whole_mass(body) / body.mass();
         for &(position, radius) in &self.wheels {
             let tuning = WheelTuning {
-                suspension_stiffness: 40.0,
-                suspension_compression: 4.0,
-                suspension_damping: 6.0,
+                suspension_stiffness: 40.0 * load,
+                suspension_compression: 4.0 * load,
+                suspension_damping: 6.0 * load,
                 max_suspension_travel: radius,
                 max_suspension_force: f32::MAX,
                 ..WheelTuning::default()
@@ -55,11 +61,11 @@ impl Vehicle {
 
     pub(super) fn drive(&self, controller: &mut DynamicRayCastVehicleController, world: &mut PhysicsWorld, frame: f64) {
         let chassis = controller.chassis;
-        let force = self.throttle(frame) * world.bodies[chassis].mass() / self.wheels.len() as f32;
+        let force = self.throttle(frame) * whole_mass(&world.bodies[chassis]) / self.wheels.len() as f32;
         for wheel in controller.wheels_mut() {
             wheel.engine_force = force;
         }
-        let filter = QueryFilter::new().exclude_rigid_body(chassis).exclude_sensors();
+        let filter = QueryFilter::new().exclude_rigid_body(chassis).exclude_sensors().groups(stand_in::RIGID);
         let linked = world.multibody_joints.rigid_body_link(chassis).is_some();
         let body = &mut world.bodies[chassis];
         let (linear, angular) = (body.linvel(), body.angvel());

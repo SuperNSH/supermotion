@@ -1,5 +1,7 @@
 use rapier3d::{
-    dynamics::{Multibody, MultibodyJointHandle, RigidBodyHandle, RigidBodySet, RigidBodyType},
+    dynamics::{
+        JointAxesMask, Multibody, MultibodyJointHandle, RigidBody, RigidBodyHandle, RigidBodySet, RigidBodyType,
+    },
     math::{DVector, Jacobian, Vector},
     na::SVector,
     pipeline::PhysicsWorld,
@@ -13,6 +15,7 @@ const ITERATIONS: usize = 32;
 const DAMPING: f32 = 0.05;
 const REACHED: f32 = 1e-5;
 const STRIDE: f32 = 0.2;
+const ARMATURE: f32 = 1e-4;
 
 pub(super) struct Goal {
     pub(super) path: Path,
@@ -94,9 +97,53 @@ pub(super) fn check(groups: &[Group], joints: &[Joint]) -> Result<(), Error> {
     Ok(())
 }
 
+struct Load {
+    mass: f32,
+    centre: Vector,
+    inertia: f32,
+}
+
+impl Load {
+    fn of(body: &RigidBody) -> Self {
+        let inertia = body.mass_properties().local_mprops.principal_inertia().max_element();
+        Self { mass: body.mass(), centre: body.center_of_mass(), inertia }
+    }
+
+    fn about(&self, point: Vector) -> f32 {
+        self.inertia + self.mass * (self.centre - point).length_squared()
+    }
+
+    fn with(&self, other: &Self) -> Self {
+        let mass = self.mass + other.mass;
+        let centre = (self.centre * self.mass + other.centre * other.mass) / mass;
+        Self { mass, centre, inertia: self.about(centre) + other.about(centre) }
+    }
+}
+
+fn loosen(multibody: &mut Multibody, bodies: &RigidBodySet) {
+    // why: rapier damps every turning multibody joint by 0.1 N m s, which all but locks a light limb.
+    multibody.damping_mut().fill(0.0);
+    let mut armature = DVector::zeros(multibody.ndofs());
+    let mut loads: Vec<Load> = multibody.links().map(|link| Load::of(&bodies[link.rigid_body_handle()])).collect();
+    for id in (1..loads.len()).rev() {
+        let Some((link, parent)) = multibody.link(id).and_then(|link| Some((link, link.parent_id()?))) else {
+            continue;
+        };
+        let joint = &link.joint().data;
+        let pivot = bodies[link.rigid_body_handle()].position().transform_point(joint.local_frame2.translation);
+        let turning = JointAxesMask::ANG_AXES.difference(joint.locked_axes).bits().count_ones() as usize;
+        let end = link.assembly_id() + link.joint().ndofs();
+        // why: undamped, a light link under a heavy load is past what f32 can solve; this trace of inertia holds it.
+        armature.rows_mut(end - turning, turning).fill(ARMATURE * loads[id].about(pivot));
+        loads[parent] = loads[parent].with(&loads[id]);
+    }
+    multibody.armature_mut().copy_from(&armature);
+}
+
 pub(super) fn launch(world: &mut PhysicsWorld, joint: MultibodyJointHandle) {
     let Some((multibody, _)) = world.multibody_joints.get_mut(joint) else { return };
     multibody.forward_kinematics(&world.bodies, true);
+    loosen(multibody, &world.bodies);
     let Some(root) = multibody.link(0).map(|link| &world.bodies[link.rigid_body_handle()]) else { return };
     if root.is_dynamic() {
         let (linear, angular) = (root.linvel(), root.angvel());
