@@ -196,7 +196,7 @@ fn element(component: &str, variant: &str, props: &str) -> String {
 
 #[test]
 fn items_show_their_accent_while_on_screen_and_every_variant_differs() {
-    for (name, component, props, variants) in WORD_AND_TITLE_ITEMS.iter().chain(CALLOUT_ITEMS) {
+    for (name, component, props, variants) in WORD_AND_TITLE_ITEMS.iter().chain(CALLOUT_ITEMS).chain(PRODUCT_ITEMS) {
         let dir = tempfile::Builder::new().prefix("supermotion-look-").tempdir().expect("a temp dir");
         let project = dir.path();
         supermotion(project, &["add", name]);
@@ -345,6 +345,133 @@ fn chapter_bar_fills_as_the_video_plays() {
     let late = magenta_pixels(&still(dir.path(), "45"));
     assert!(late > early * 2, "{early} {late}");
 }
+const PRODUCT_ITEMS: &[Look] = &[
+    (
+        "ai-chat",
+        "AiChat",
+        r##"prompt="Plan my week" answer="Start with the report, then block two hours for review." theme={{ accent: "#ff00ff" }} durationInFrames={60}"##,
+        &[],
+    ),
+    (
+        "agent-run",
+        "AgentRun",
+        r##"title="Release" steps={[{ label: "Build" }, { label: "Test" }]} theme={{ accent: "#ff00ff" }} durationInFrames={60}"##,
+        &[],
+    ),
+    (
+        "file-tree",
+        "FileTree",
+        r##"paths={["src/app/main.ts", "src/readme.md"]} highlight="src/app/main.ts" theme={{ accent: "#ff00ff" }} durationInFrames={60}"##,
+        &[],
+    ),
+    (
+        "bento-grid",
+        "BentoGrid",
+        r##"tiles={[{ title: "Fast", stat: "4x" }, { title: "Small" }, { title: "Safe", body: "No surprises" }]} theme={{ accent: "#ff00ff" }} durationInFrames={60}"##,
+        &[],
+    ),
+    (
+        "feature-list",
+        "FeatureList",
+        r##"features={[{ title: "Offline", line: "Works anywhere" }, { title: "Quick" }]} theme={{ accent: "#ff00ff" }} durationInFrames={60}"##,
+        &[],
+    ),
+    (
+        "pricing-cards",
+        "PricingCards",
+        r##"plans={[{ name: "Free", price: "$0", features: ["One user"] }, { name: "Team", price: "$12", period: "month", features: ["Ten users"] }]} theme={{ accent: "#ff00ff" }} durationInFrames={60}"##,
+        &[],
+    ),
+    (
+        "toast-stack",
+        "ToastStack",
+        r##"toasts={[{ title: "Build passed" }, { title: "New comment", body: "Looks good" }]} theme={{ accent: "#ff00ff" }} durationInFrames={60}"##,
+        &[],
+    ),
+];
+
+#[test]
+fn product_items_build_up_as_the_video_plays() {
+    let cases = [
+        (
+            "ai-chat",
+            "AiChat",
+            r##"<AiChat prompt="Plan my week" answer="Start with the report, then block two hours for review and send it before lunch." theme={{ foreground: "#ff00ff", accent: "#000000" }} />"##,
+        ),
+        (
+            "agent-run",
+            "AgentRun",
+            r##"<AgentRun title="Release" steps={[{ label: "Build" }, { label: "Test" }, { label: "Ship" }]} theme={{ accent: "#ff00ff" }} />"##,
+        ),
+        (
+            "file-tree",
+            "FileTree",
+            r##"<FileTree paths={["src/app/pages/main.ts", "src/app/pages/home.ts"]} highlight="src/app/pages/home.ts" theme={{ foreground: "#ff00ff", accent: "#000000" }} />"##,
+        ),
+        (
+            "bento-grid",
+            "BentoGrid",
+            r##"<BentoGrid tiles={[{ title: "Fast" }, { title: "Small" }, { title: "Safe" }]} theme={{ background: "#ff00ff", accent: "#000000" }} />"##,
+        ),
+        (
+            "feature-list",
+            "FeatureList",
+            r##"<FeatureList features={[{ title: "Offline" }, { title: "Quick" }, { title: "Small" }]} theme={{ accent: "#ff00ff" }} />"##,
+        ),
+        (
+            "toast-stack",
+            "ToastStack",
+            r##"<ToastStack toasts={[{ title: "Build passed" }, { title: "New comment" }, { title: "Deployed" }]} theme={{ accent: "#ff00ff" }} />"##,
+        ),
+    ];
+    for (name, component, element) in cases {
+        let dir = project_with(name, component, element);
+        let early = magenta_pixels(&still(dir.path(), "12"));
+        let late = magenta_pixels(&still(dir.path(), "55"));
+        assert!(late > early + early / 4 && late > 20, "{name}: {early} then {late}");
+    }
+}
+
+#[test]
+fn pricing_cards_mark_the_highlighted_plan() {
+    for (highlight, side) in [(0, 0..320), (2, 320..640)] {
+        let element = format!(
+            r##"<PricingCards highlight={{{highlight}}} plans={{[{{ name: "One", price: "1", features: [] }}, {{ name: "Two", price: "2", features: [] }}, {{ name: "Three", price: "3", features: [] }}]}} theme={{{{ accent: "#ff00ff" }}}} />"##
+        );
+        let dir = project_with("pricing-cards", "PricingCards", &element);
+        let (left, _, right, _) = magenta_bounds(&still(dir.path(), "50"));
+        assert!(side.contains(&left) && side.contains(&right), "{highlight}: {left} {right}");
+    }
+}
+
+#[test]
+fn product_items_name_themselves_when_a_limit_is_broken() {
+    let cases = [
+        ("ai-chat", "AiChat", r##"<AiChat prompt="" answer="x" />"##, "AiChat: prompt"),
+        ("agent-run", "AgentRun", r##"<AgentRun steps={[]} />"##, "AgentRun: steps"),
+        ("file-tree", "FileTree", r##"<FileTree paths={["a.ts"]} highlight="b.ts" />"##, "FileTree: highlight"),
+        ("bento-grid", "BentoGrid", r##"<BentoGrid tiles={[{ title: "Only" }]} />"##, "BentoGrid: tiles"),
+        ("feature-list", "FeatureList", r##"<FeatureList features={[]} />"##, "FeatureList: features"),
+        (
+            "pricing-cards",
+            "PricingCards",
+            r##"<PricingCards plans={[{ name: "One", price: "1", features: [] }]} />"##,
+            "PricingCards: plans",
+        ),
+        ("toast-stack", "ToastStack", r##"<ToastStack toasts={[]} />"##, "ToastStack: toasts"),
+    ];
+    for (name, component, element, wanted) in cases {
+        let dir = project_with(name, component, element);
+        let output = Command::new(env!("CARGO_BIN_EXE_supermotion"))
+            .args(["still", "video.tsx", "-o", "bad.png", "--renderer", "cpu"])
+            .current_dir(dir.path())
+            .output()
+            .expect("the CLI starts");
+        let message = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success() && message.contains(wanted), "{name}: {message}");
+    }
+}
+
 const MARK: fn(&[u8; 4]) -> bool = |p| p[0] > 230 && p[1] < 25 && p[2] > 230;
 const INK: fn(&[u8; 4]) -> bool = |p| p[0] > 150 && p[1] > 150 && p[2] > 150;
 

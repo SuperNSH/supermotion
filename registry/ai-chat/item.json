@@ -1,0 +1,32 @@
+{
+  "$schema": "https://ui.shadcn.com/schema/registry-item.json",
+  "name": "ai-chat",
+  "type": "registry:component",
+  "title": "Chat with an assistant",
+  "description": "A prompt is typed, sent, and the answer streams in word by word.",
+  "files": [
+    {
+      "path": "ai-chat.tsx",
+      "type": "registry:component"
+    }
+  ],
+  "registryDependencies": [],
+  "meta": {
+    "version": "1.0.0",
+    "license": "MIT",
+    "maintainer": "supermotion",
+    "released": "2026-12-24",
+    "engine": "0.1.0",
+    "plain": [
+      "chat with a robot",
+      "someone asks an ai",
+      "typing a question and answer",
+      "show a chatbot replying"
+    ],
+    "technical": [
+      "chat interface",
+      "streaming response"
+    ],
+    "example": "<AiChat prompt=\"Plan my week\" answer=\"Start with the report, then block two hours for review.\" />"
+  }
+}

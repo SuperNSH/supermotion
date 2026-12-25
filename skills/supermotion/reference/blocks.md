@@ -77,6 +77,13 @@ Limits: `Icon` takes `path` or `svg` (no icon library is bundled). `ListReveal` 
 | `keystroke` | `import { Keystroke } from "./components/keystroke"` | Keys pressed one after another: `keys` (1 to 5, at most 10 characters each), `label?, theme?, durationInFrames?`. |
 | `cta-lockup` | `import { CtaLockup } from "./components/cta-lockup"` | Full-frame ending with a button, the link and its QR code: `label, url, title?, theme?, durationInFrames?`. |
 | `progress-chapters` | `import { ProgressChapters } from "./components/progress-chapters"` | Progress bar split into chapters: `chapters` (1 to 8 of {label, from}, the first from 0), `theme?, durationInFrames?`. |
+| `ai-chat` | `import { AiChat } from "./components/ai-chat"` | A prompt typed and sent, then the answer streams in: `prompt` (at most 160 characters), `answer` (at most 420), `assistant? = "Assistant", theme?, durationInFrames?`. |
+| `agent-run` | `import { AgentRun } from "./components/agent-run"` | Steps going from waiting to done: `steps` (1 to 6 of {label, detail?}), `title?, theme?, durationInFrames?`. |
+| `file-tree` | `import { FileTree } from "./components/file-tree"` | Folders opening down to one file: `paths` (end a folder with `/`, at most 14 visible rows), `highlight, title?, theme?, durationInFrames?`. |
+| `bento-grid` | `import { BentoGrid } from "./components/bento-grid"` | Unequal tiles arriving in turn: `tiles` (2 to 6 of {title, stat?, body?}), `theme?, durationInFrames?`. |
+| `feature-list` | `import { FeatureList } from "./components/feature-list"` | Icon, title and line rows: `features` (1 to 5 of {title, line?, icon?}, icon is SVG path data in a 24-unit box), `heading?, theme?, durationInFrames?`. |
+| `pricing-cards` | `import { PricingCards } from "./components/pricing-cards"` | Plans with one raised: `plans` (2 or 3 of {name, price, period?, features, action?}, at most 4 features), `highlight? = 1, theme?, durationInFrames?`. |
+| `toast-stack` | `import { ToastStack } from "./components/toast-stack"` | Notifications piling up, newest on top: `toasts` (1 to 5 of {title, body?, icon?}), `theme?, durationInFrames?`. |
 
 ### Sizes: `useUnit()`
 

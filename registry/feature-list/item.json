@@ -1,0 +1,32 @@
+{
+  "$schema": "https://ui.shadcn.com/schema/registry-item.json",
+  "name": "feature-list",
+  "type": "registry:component",
+  "title": "Feature list",
+  "description": "Rows of icon, title and line that slide in one after another.",
+  "files": [
+    {
+      "path": "feature-list.tsx",
+      "type": "registry:component"
+    }
+  ],
+  "registryDependencies": [],
+  "meta": {
+    "version": "1.0.0",
+    "license": "MIT",
+    "maintainer": "supermotion",
+    "released": "2026-12-24",
+    "engine": "0.1.0",
+    "plain": [
+      "list of what it does",
+      "points with little icons",
+      "benefits one by one",
+      "bullet list with pictures"
+    ],
+    "technical": [
+      "feature list",
+      "staggered list"
+    ],
+    "example": "<FeatureList heading=\"Why it works\" features={[{ title: \"Offline\", line: \"Works anywhere\" }, { title: \"Quick\" }]} />"
+  }
+}
