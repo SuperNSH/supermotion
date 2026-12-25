@@ -12,7 +12,7 @@ use std::{
 };
 
 use common::{
-    audio_clip, audio_duration, can_run, encode, first_frame_rgba, first_frame_rgba_hevc_alpha, gradient,
+    audio_clip, audio_duration, can_run, encode, first_frame_rgba, first_frame_rgba_bt709, gradient,
     hevc_alpha_decode_gap, native_config, sine_wav, watchdog,
 };
 use nsh_media::{Codec, Encoder, Fps, Frame, FrameSize, MediaError, code, probe};
@@ -239,7 +239,7 @@ fn hevc_alpha_keeps_premultiplied_alpha() {
         // Straight red at alpha 128 is stored premultiplied, so the red reads back as about 128.
         encode(config, [Frame::filled(size, [255, 0, 0, 128])]).unwrap();
         assert_eq!(probe(&output).unwrap().codec, "hevc");
-        let pixels = first_frame_rgba_hevc_alpha(&output, size);
+        let pixels = first_frame_rgba_bt709(&output, size);
         let centre = (32 * 64 + 32) * 4;
         for (channel, expected) in [(0, 128u8), (1, 0), (2, 0), (3, 128)] {
             let got = pixels[centre + channel];
