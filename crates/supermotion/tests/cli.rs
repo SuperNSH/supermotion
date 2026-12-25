@@ -1073,7 +1073,7 @@ fn a_webm_render_names_the_vp9_encoder_this_ffmpeg_lacks() {
     let dir = scratch("webm-no-vp9");
     let entry = write_composition(dir.path(), 320, 180);
     let fake = dir.path().join("ffmpeg");
-    std::fs::write(&fake, "#!/bin/sh\necho ' V....D libx264 H.264'\n").unwrap();
+    std::fs::write(&fake, "#!/bin/sh\nif [ \"$2\" = -encoders ]; then echo ' V....D libx264 H.264'; else echo \"Unrecognized option 'row-mt'.\" >&2; exit 1; fi\n").unwrap();
     std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
     let mut command = Command::new(binary());
     command.env("FFMPEG", &fake).arg("render").arg(&entry).arg("-o").arg(dir.path().join("out.webm"));

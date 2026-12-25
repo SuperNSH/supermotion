@@ -1299,7 +1299,6 @@ pub struct EncodeSummary {
 impl FfmpegEncoder {
     pub fn spawn(config: EncoderConfig) -> Result<Self, MediaError> {
         config.validate()?;
-        config.ensure_software_encoder()?;
         let measured = match &config.loudness {
             Some(loudness) if !config.audio.is_empty() => {
                 Some(measure_loudness(&config.audio, config.duration_s(), loudness)?)
@@ -1415,7 +1414,7 @@ impl FfmpegEncoder {
         let stderr = self.take_stderr();
         self.finished = true;
         if !status.success() {
-            return Err(MediaError::FfmpegFailed { status: status.to_string(), stderr_tail: stderr_tail(&stderr) });
+            return Err(self.failure(status, &stderr));
         }
         if self.frames_written != self.config.frames {
             return Err(MediaError::Writer(format!(
@@ -1440,11 +1439,17 @@ impl FfmpegEncoder {
         let status = self.process.wait(None);
         let stderr = self.take_stderr();
         match status {
-            Ok(status) if !status.success() => {
-                MediaError::FfmpegFailed { status: status.to_string(), stderr_tail: stderr_tail(&stderr) }
-            }
+            Ok(status) if !status.success() => self.failure(status, &stderr),
             _ => MediaError::io("write to ffmpeg's stdin", error),
         }
+    }
+
+    fn failure(&self, status: ExitStatus, stderr: &str) -> MediaError {
+        let refused_the_encoder = ["Unknown encoder", "Unrecognized option"].iter().any(|said| stderr.contains(said));
+        if refused_the_encoder && let Err(missing) = self.config.ensure_software_encoder() {
+            return missing;
+        }
+        MediaError::FfmpegFailed { status: status.to_string(), stderr_tail: stderr_tail(stderr) }
     }
 
     fn take_stderr(&mut self) -> String {
