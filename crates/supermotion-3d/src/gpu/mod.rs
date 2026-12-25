@@ -12,6 +12,7 @@ use wgpu::util::DeviceExt;
 use crate::contact::{self, Contact, local_bounds};
 use crate::data::data_scene;
 use crate::env_map::EnvMap;
+use crate::equirect;
 use crate::error::{Error, Result};
 use crate::lens::Bent;
 use crate::lut::Lut3D;
@@ -35,6 +36,7 @@ use crate::surface_maps::SurfaceMap;
 
 mod lens;
 mod rays;
+mod volume;
 
 const LIGHT_BYTES: usize = 96;
 const SHADOW_LAYER_BYTES: u64 = 64;
@@ -182,6 +184,7 @@ pub struct GpuRenderer {
     dof_single_pipeline: wgpu::RenderPipeline,
     ray_passes: rays::RayPasses,
     lens_pass: lens::LensPass,
+    volume_pass: volume::VolumePass,
     post_pipeline: wgpu::RenderPipeline,
     shadow_pipeline: wgpu::RenderPipeline,
     shadow_instanced_pipeline: wgpu::RenderPipeline,
@@ -515,6 +518,7 @@ struct PreparedFrame {
     ssao_bytes: Option<[u8; SSAO_BYTES]>,
     dof: Option<[u8; DOF_BYTES]>,
     rays: Option<([u8; TONE_BYTES], [u8; rays::RAYS_BYTES])>,
+    volumes: Vec<[u8; volume::VOLUME_BYTES]>,
     bloom: Option<PreparedBloom>,
     refraction_levels: Option<u32>,
     reflectors: Vec<PreparedReflector>,
@@ -1314,6 +1318,7 @@ impl GpuRenderer {
             dof_single_pipeline,
             ray_passes,
             lens_pass: lens::LensPass::new(device),
+            volume_pass: volume::VolumePass::new(device),
             post_pipeline,
             shadow_pipeline,
             shadow_instanced_pipeline,
@@ -1439,6 +1444,12 @@ impl GpuRenderer {
     }
 
     pub fn encode_and_submit(&self, scene: &Scene, width: u32, height: u32) -> Result<GpuImage> {
+        if scene.camera.equirect {
+            let joined = equirect::render(scene, width, height, |face, side| {
+                self.encode_and_submit(face, side, side)?.read(&self.device, &self.queue)
+            })?;
+            return Ok(self.upload(&joined));
+        }
         if scene.traced_path().is_some() {
             return Ok(self.upload(&render(scene, width, height, 0)?));
         }
@@ -1470,6 +1481,9 @@ impl GpuRenderer {
             return self.encode_and_submit(first, width, height);
         }
         let center = scenes[scenes.len() / 2];
+        if center.camera.equirect {
+            return Err(equirect::refused("motionBlur"));
+        }
         if center.output.is_middle_frame_only() {
             return self.encode_and_submit(center, width, height);
         }
@@ -2070,7 +2084,7 @@ impl GpuRenderer {
                     Object::Sprite { position, size, center, rotation, color, texture, matrix, .. } => {
                         check_sprite(*position, *size, *center, *rotation, *color, texture.as_deref(), matrix)?;
                     }
-                    Object::Reflector { .. } | Object::ContactShadows { .. } => {}
+                    Object::Reflector { .. } | Object::ContactShadows { .. } | Object::Volume(_) => {}
                 }
             }
         }
@@ -2311,7 +2325,7 @@ impl GpuRenderer {
                     Object::Sprite { position, size, center, rotation, color, texture, matrix, .. } => {
                         check_sprite(*position, *size, *center, *rotation, *color, texture.as_deref(), matrix)?;
                     }
-                    Object::Reflector { .. } | Object::ContactShadows { .. } => {}
+                    Object::Reflector { .. } | Object::ContactShadows { .. } | Object::Volume(_) => {}
                 }
             }
         }
@@ -2701,6 +2715,8 @@ impl GpuRenderer {
             let tone = tone_uniform_with_basis(scene, factor, None, (width, height), camera_basis(&scene.camera));
             (tone, rays::uniform(beam))
         });
+        let (volume_rays, marched) = crate::volume::prepare(scene, width as f32 / height as f32)?;
+        let volumes = marched.iter().map(|marched| volume::uniform(&volume_rays, marched)).collect();
         let ssao_bytes = scene.ssao.filter(|ssao| ssao.intensity > 0.0).map(|ssao| {
             ssao_uniform(ssao, projection, camera.ortho_height.is_some(), (width * factor, height * factor))
         });
@@ -2735,6 +2751,7 @@ impl GpuRenderer {
             ssao_bytes,
             dof,
             rays,
+            volumes,
             bloom,
             refraction_levels,
             reflectors,
@@ -3265,6 +3282,7 @@ impl GpuRenderer {
         let dof_active = prepared.dof.is_some();
         let refracts = prepared.refraction_levels.is_some();
         let camera_frustum = frustum_planes(prepared.view_projection);
+        let depth_read = dof_active || prepared.ssao_bytes.is_some() || !prepared.volumes.is_empty();
         {
             let (view, resolve_target, store) = match &multisampled {
                 Some(view) if refracts => (view, Some(&radiance_view), wgpu::StoreOp::Store),
@@ -3283,11 +3301,7 @@ impl GpuRenderer {
                     view: &depth,
                     depth_ops: Some(wgpu::Operations {
                         load: wgpu::LoadOp::Clear(1.0),
-                        store: if refracts || dof_active || prepared.ssao_bytes.is_some() {
-                            wgpu::StoreOp::Store
-                        } else {
-                            wgpu::StoreOp::Discard
-                        },
+                        store: if refracts || depth_read { wgpu::StoreOp::Store } else { wgpu::StoreOp::Discard },
                     }),
                     stencil_ops: None,
                 }),
@@ -3405,7 +3419,10 @@ impl GpuRenderer {
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: &depth,
-                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Discard }),
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: if depth_read { wgpu::StoreOp::Store } else { wgpu::StoreOp::Discard },
+                    }),
                     stencil_ops: None,
                 }),
                 timestamp_writes: None,
@@ -3463,26 +3480,7 @@ impl GpuRenderer {
             let ssao_buffer = lane.ssao_buffer(&self.device).clone();
             self.queue.write_buffer(&ssao_buffer, 0, ssao_bytes);
             let depth_1x = if samples > 1 {
-                let resolved = lane.ssao_depth(&self.device, full_size);
-                let depth_group = lane.ssao_depth_group(self, target_key, &depth);
-                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("supermotion-3d ssao depth"),
-                    color_attachments: &[],
-                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                        view: &resolved,
-                        depth_ops: Some(wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(1.0),
-                            store: wgpu::StoreOp::Store,
-                        }),
-                        stencil_ops: None,
-                    }),
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                    multiview_mask: None,
-                });
-                pass.set_pipeline(&self.ssao_depth_pipeline);
-                pass.set_bind_group(0, &depth_group, &[]);
-                pass.draw(0..3, 0..1);
+                let resolved = self.resolve_depth(encoder, lane, target_key, &depth, full_size);
                 resolved_depth_1x = Some(resolved.clone());
                 resolved
             } else {
@@ -3531,33 +3529,20 @@ impl GpuRenderer {
                 pass.draw(0..3, 0..1);
             }
         }
+        if !prepared.volumes.is_empty() {
+            let depth_1x = if samples > 1 {
+                resolved_depth_1x
+                    .get_or_insert_with(|| self.resolve_depth(encoder, lane, target_key, &depth, full_size))
+                    .clone()
+            } else {
+                depth.clone()
+            };
+            let gpu = (&self.device, &self.queue);
+            self.volume_pass.encode(gpu, encoder, &prepared.volumes, &depth_1x, &radiance_view);
+        }
         let post_radiance = if let Some(dof_bytes) = &prepared.dof {
             let depth_1x = if samples > 1 {
-                if let Some(resolved) = resolved_depth_1x {
-                    resolved
-                } else {
-                    let resolved = lane.ssao_depth(&self.device, full_size);
-                    let depth_group = lane.ssao_depth_group(self, target_key, &depth);
-                    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                        label: Some("supermotion-3d dof depth"),
-                        color_attachments: &[],
-                        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                            view: &resolved,
-                            depth_ops: Some(wgpu::Operations {
-                                load: wgpu::LoadOp::Clear(1.0),
-                                store: wgpu::StoreOp::Store,
-                            }),
-                            stencil_ops: None,
-                        }),
-                        timestamp_writes: None,
-                        occlusion_query_set: None,
-                        multiview_mask: None,
-                    });
-                    pass.set_pipeline(&self.ssao_depth_pipeline);
-                    pass.set_bind_group(0, &depth_group, &[]);
-                    pass.draw(0..3, 0..1);
-                    resolved
-                }
+                resolved_depth_1x.unwrap_or_else(|| self.resolve_depth(encoder, lane, target_key, &depth, full_size))
             } else {
                 depth.clone()
             };
@@ -3595,6 +3580,35 @@ impl GpuRenderer {
             self.ray_passes.encode(&self.device, encoder, rays, env, &post_radiance, &beams);
         }
         (post_radiance, target_key, dof_active)
+    }
+
+    fn resolve_depth(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        lane: &mut Lane,
+        target_key: (u32, u32, u32),
+        depth: &wgpu::TextureView,
+        size: (u32, u32),
+    ) -> wgpu::TextureView {
+        let resolved = lane.ssao_depth(&self.device, size);
+        let depth_group = lane.ssao_depth_group(self, target_key, depth);
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("supermotion-3d depth resolve"),
+            color_attachments: &[],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &resolved,
+                depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Store }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(&self.ssao_depth_pipeline);
+        pass.set_bind_group(0, &depth_group, &[]);
+        pass.draw(0..3, 0..1);
+        drop(pass);
+        resolved
     }
 
     fn record_casters<'a>(
@@ -6207,7 +6221,7 @@ fn scene_has_normal_transparent(scene: &Scene) -> bool {
         Object::Line { color, .. } | Object::LineSegments { color, .. } => color.w < 1.0,
         Object::Points { positions, blending, .. } => !positions.is_empty() && *blending != Blending::Additive,
         Object::Sprite { blending, .. } => *blending != Blending::Additive,
-        Object::Reflector { .. } | Object::ContactShadows { .. } => false,
+        Object::Reflector { .. } | Object::ContactShadows { .. } | Object::Volume(_) => false,
     })
 }
 

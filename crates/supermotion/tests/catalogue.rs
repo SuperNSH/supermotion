@@ -45,6 +45,7 @@ const SETTING_TYPES: &[(&str, &str)] = &[
     ("CustomMesh3D", "CustomMesh3DProps"),
     ("Surface3D", "Surface3DProps"),
     ("Water3D", "Water3DProps"),
+    ("Volume3D", "Volume3DProps"),
     ("Line3D", "Line3DProps"),
     ("LineSegments3D", "LineSegments3DProps"),
     ("ContactShadows3D", "ContactShadows3DProps"),

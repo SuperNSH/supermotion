@@ -32,6 +32,7 @@ use crate::sdf::{
 use crate::sky::Sky;
 use crate::surface_maps::{SurfaceMap, normal_from_height, texture_digest};
 use crate::text3d::{self, FontBook, Text3DOptions, TextAlign};
+use crate::volume::{MAX_STEPS, Volume, VolumeKind};
 use crate::water::Water;
 
 #[derive(Clone, Default)]
@@ -342,6 +343,7 @@ fn drawables(value: &Value, index: usize, assets: &mut dyn Assets, out: &mut Vec
         Some("sprite") => "Sprite3D",
         Some("reflector") => "Reflector3D",
         Some("contactShadows") => "ContactShadows3D",
+        Some("volume") => "Volume3D",
         Some("edges") => "Edges3D",
         Some("line") => "Line3D",
         Some("lineSegments") => "LineSegments3D",
@@ -363,7 +365,8 @@ fn drawables(value: &Value, index: usize, assets: &mut dyn Assets, out: &mut Vec
             | Object::Points { .. }
             | Object::Sprite { .. }
             | Object::Reflector { .. }
-            | Object::ContactShadows { .. } => {}
+            | Object::ContactShadows { .. }
+            | Object::Volume(_) => {}
         }
     }
     Ok(())
@@ -1064,6 +1067,39 @@ fn shapes(
             out.push(Object::ContactShadows { width, depth, matrix, height, blur, opacity, color });
             Ok(())
         }
+        "volume" => {
+            let or = |key: &str, default: f32| match fields.get(key).filter(|v| !v.is_null()) {
+                Some(value) => number(Some(value), key).map_err(fail),
+                None => Ok(default),
+            };
+            let kind = match text(fields.get("type"), "type").map_err(fail)? {
+                "cloud" => VolumeKind::Cloud,
+                "smoke" => VolumeKind::Smoke,
+                "fire" => VolumeKind::Fire,
+                other => return Err(fail(Error::new(format!("type must be cloud, smoke or fire, not \"{other}\"")))),
+            };
+            let defaults = Volume::default();
+            let size = match fields.get("size").filter(|v| !v.is_null()) {
+                Some(value) => vec3(Some(value), "size").map_err(fail)?,
+                None => defaults.size,
+            };
+            let whole = |key: &str, default: u32, min: u32, max: u32| match fields.get(key).filter(|v| !v.is_null()) {
+                Some(value) => u32_range(Some(value), key, min, max).map_err(fail),
+                None => Ok(default),
+            };
+            let volume = Volume {
+                kind,
+                matrix,
+                size,
+                density: or("density", defaults.density)?,
+                seed: whole("seed", defaults.seed, 0, u32::MAX)?,
+                time: or("time", defaults.time)?,
+                steps: whole("steps", defaults.steps, 1, MAX_STEPS)?,
+            };
+            volume.check()?;
+            out.push(Object::Volume(volume));
+            Ok(())
+        }
         "edges" => {
             let geometry_name = match fields.get("geometry").filter(|v| !v.is_null()) {
                 Some(v) => Some(text(Some(v), "edges geometry").map_err(fail)?),
@@ -1327,7 +1363,15 @@ fn camera(value: &Value, assets: &mut dyn Assets) -> Result<Camera> {
         ortho_height,
         near: positive(fields.get("near"), "camera near")?,
         far: positive(fields.get("far"), "camera far")?,
+        equirect: match fields.get("projection").filter(|value| !value.is_null()) {
+            None => false,
+            Some(value) if value == "equirect" => true,
+            Some(value) => return Err(Error::new(format!("camera projection must be \"equirect\", not {value}"))),
+        },
     };
+    if camera.equirect && camera.ortho_height.is_some() {
+        return Err(Error::new("camera projection equirect does not take orthoHeight"));
+    }
     checked_camera(camera)
 }
 

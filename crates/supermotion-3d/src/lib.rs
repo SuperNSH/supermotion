@@ -5,6 +5,7 @@ mod contact;
 mod data;
 mod decal;
 mod env_map;
+mod equirect;
 mod error;
 mod extrude;
 mod fur;
@@ -41,6 +42,7 @@ mod sky;
 mod stl;
 mod surface_maps;
 mod text3d;
+mod volume;
 mod water;
 mod world;
 
@@ -74,3 +76,4 @@ pub use sdf::{
 };
 pub use surface_maps::{SurfaceMap, SurfaceMaps};
 pub use text3d::{FontBook, Glyph3D, Text3DOptions, TextAlign, text_contours, text_glyphs, text_mesh};
+pub use volume::{Volume, VolumeKind};

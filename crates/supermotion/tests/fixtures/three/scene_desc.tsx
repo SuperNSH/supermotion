@@ -17,6 +17,7 @@ const OBJECTS: { [K in ObjectDesc3D["kind"]]: ObjectDesc3D } = {
   extrude: { kind: "extrude", contours: [SQUARE], depth: 0.4, material: RED },
   surface: { kind: "surface", columns: 2, rows: 2, points: CORNERS, material: RED },
   water: { kind: "water", size: 1.8, rotation: [90, 0, 0], segments: 16, height: 0.05, wavelength: 0.8, seed: 2, time: 0.3, material: RED },
+  volume: { kind: "volume", type: "fire", size: 3, density: 0.6 },
   line: { kind: "line", points: [[-0.9, 0, 0], [0.9, 0, 0]], width: 0.5, color: "#ff0000" },
   lineSegments: { kind: "lineSegments", segments: [[[-0.9, 0, 0], [0.9, 0, 0]]], width: 0.5, color: "#ff0000" },
   points: { kind: "points", positions: [[0, 0, 0]], size: 1.5, color: "#ff0000" },

@@ -174,7 +174,7 @@ An address is downloaded again on every `add`, and a private or loopback host al
 A licence outside the accepted list needs `--allow-license <id>`. Such an item is code that runs when you render, with
 the project's capabilities; `add` says so and lists the files.
 
-`supermotion add --list` shows the 57 official items:
+`supermotion add --list` shows the 60 official items:
 
 - captions: `caption-box`, `caption-bounce`, `caption-one-word`, `caption-speaker`, `caption-subtitle`;
 - titles and lower thirds: `lower-third-bar`, `lower-third-block`, `lower-third-pill`, `lower-third-reveal`,
@@ -186,7 +186,8 @@ the project's capabilities; `add` says so and lists the files.
 - social and endings: `post-card`, `comment-thread`, `rating-stars`, `logo-wall`, `avatar-cluster`, `big-stat`,
   `follow-card`, `cta-lockup`, `outro-grid`;
 - ads and photos: `price-tag`, `sale-burst`, `photo-card`, `photo-grid`, `spec-row`;
-- backgrounds: `bg-grid`, `bg-floor-grid`, `bg-streaks`, `bg-flow`, `bg-topo`, `bg-rings`, `bg-bokeh`.
+- backgrounds: `bg-grid`, `bg-floor-grid`, `bg-streaks`, `bg-flow`, `bg-topo`, `bg-rings`, `bg-bokeh`;
+- 3D scenes: `stage-3d`, `float-3d`, `sparkles-3d`.
 
 A test adds each one to an empty project, runs `check` and `still`, and compares CPU
 frames at 1 and 4 painter threads and from a later start frame.

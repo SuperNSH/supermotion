@@ -6,6 +6,7 @@ use glam::{Mat3, Mat4, Vec2, Vec3, Vec4};
 use crate::contact::{Contact, ContactMap};
 use crate::data::{self, data_scene};
 use crate::env_map::EnvMap;
+use crate::equirect;
 use crate::error::{Error, Result};
 use crate::lens::Bent;
 use crate::parallel;
@@ -20,6 +21,7 @@ use crate::scene::{
 };
 use crate::shade::Lighting;
 use crate::shadow::{self, CasterPart, Casters, LightShadow};
+use crate::volume;
 use crate::world::World;
 
 pub(crate) const MAX_SIDE: u32 = 8192;
@@ -55,6 +57,9 @@ fn render_bent(scenes: &[&Scene], bend: LensBend, (width, height): (u32, u32), t
 }
 
 pub fn render(scene: &Scene, width: u32, height: u32, threads: usize) -> Result<Image> {
+    if scene.camera.equirect {
+        return equirect::render(scene, width, height, |face, side| render(face, side, side, threads));
+    }
     if let Some(bend) = scene.lens {
         return render_bent(&[scene], bend, (width, height), threads);
     }
@@ -79,6 +84,9 @@ pub fn render_scenes(scenes: &[&Scene], width: u32, height: u32, threads: usize)
         return render(first, width, height, threads);
     }
     let center = scenes[scenes.len() / 2];
+    if center.camera.equirect {
+        return Err(equirect::refused("motionBlur"));
+    }
     if center.output.is_middle_frame_only() {
         return render(center, width, height, threads);
     }
@@ -326,7 +334,8 @@ fn render_radiance(
         reflectors: &reflectors,
         contacts: &contacts,
     };
-    let capture_depth = active_ssao.is_some() || active_dof.is_some();
+    let volumes = volume::prepare(scene, aspect)?;
+    let capture_depth = active_ssao.is_some() || active_dof.is_some() || !volumes.1.is_empty();
     let painted = if screen.is_refractive() {
         drawing.pass = Pass::Opaque;
         let opaque = paint(&drawing, (width, height), threads, None, true, false);
@@ -349,6 +358,9 @@ fn render_radiance(
     let depth = capture_depth.then(|| compose_tiles(&painted.depths, (width, height)));
     if let (Some(ssao), Some(depth)) = (active_ssao, depth.as_deref()) {
         apply_ssao(&mut radiance, depth, (width, height), projection, ssao, camera.ortho_height.is_some(), threads);
+    }
+    if let Some(depth) = depth.as_deref().filter(|_| !volumes.1.is_empty()) {
+        volume::draw(&mut radiance, depth, (width, height), &volumes, threads);
     }
     if let (Some(dof), Some(depth)) = (active_dof, depth.as_deref()) {
         radiance = apply_dof(&radiance, depth, (width, height), &camera, dof, threads);
@@ -498,6 +510,7 @@ pub(crate) fn check_material(object: &Object) -> Result<()> {
         Object::ContactShadows { width, depth, matrix, height, blur, opacity, color } => {
             check_contact_shadows(*width, *depth, *height, *blur, *opacity, *color, matrix)
         }
+        Object::Volume(volume) => volume.check(),
         Object::Points { .. } | Object::Sprite { .. } => Ok(()),
     }
 }
@@ -599,7 +612,7 @@ fn ingest(
                 },
             );
         }
-        Object::Reflector { .. } | Object::ContactShadows { .. } => {}
+        Object::Reflector { .. } | Object::ContactShadows { .. } | Object::Volume(_) => {}
     }
     Ok(())
 }
