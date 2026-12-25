@@ -418,7 +418,7 @@ fn shade(uv: vec2f) -> vec4f {
 }
 `;
   const map = () => <Image src={uri} style={{ width: "100%", height: "100%", objectFit: "fill", imageRendering: "pixelated" }} />;
-  const band: Band = { height, key: uri };
+  const band: Band = { height, key: source + uri };
   return (intensity) => ({ steps: [{ kind: "program", source, uniforms: { intensity, band: 0 }, map, band }] });
 }
 

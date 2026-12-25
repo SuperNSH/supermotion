@@ -501,6 +501,17 @@ fn a_large_cube_leaves_the_layout_and_split_of_a_narrow_layer_alone() {
 }
 
 #[test]
+fn a_cube_that_changes_only_its_domain_fails_the_render() {
+    if !have_gpu() {
+        return;
+    }
+    match fit("domain", 1.0, 6) {
+        Ok(frame) => panic!("the second cube must not draw with the first one's shader: {:?}", frame.at(50, 50)),
+        Err(error) => assert!(error.to_string().contains("chain step 0 changed between frames"), "{error}"),
+    }
+}
+
+#[test]
 fn a_large_cube_draws_the_same_frames_for_any_worker_count() {
     if !have_gpu() || !have_ffmpeg() {
         return;
