@@ -301,6 +301,11 @@ fn bg_floor_grid_loops() {
 }
 
 #[test]
+fn bg_streaks_loops_in_every_style() {
+    loops_as_a_background("bg-streaks", "BgStreaks", &["meteors", "beams", "speed-lines"]);
+}
+
+#[test]
 fn caption_subtitle_keeps_a_wrapped_page_inside_its_strip() {
     let dir = tempfile::Builder::new().prefix("supermotion-strip-").tempdir().expect("a temp dir");
     let project = dir.path();

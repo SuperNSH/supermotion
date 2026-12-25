@@ -1,0 +1,34 @@
+{
+  "$schema": "https://ui.shadcn.com/schema/registry-item.json",
+  "name": "bg-streaks",
+  "type": "registry:component",
+  "title": "Moving streaks background",
+  "description": "Falling meteors, sweeping light beams or speed lines.",
+  "files": [
+    {
+      "path": "bg-streaks.tsx",
+      "type": "registry:component"
+    }
+  ],
+  "registryDependencies": [],
+  "meta": {
+    "version": "1.0.0",
+    "license": "MIT",
+    "maintainer": "supermotion",
+    "released": "2026-12-24",
+    "engine": "0.1.0",
+    "plain": [
+      "shooting stars in the background",
+      "spotlight beams moving",
+      "anime speed lines",
+      "streaks of light flying past"
+    ],
+    "technical": [
+      "meteor effect",
+      "light beams",
+      "speed lines",
+      "seamless loop"
+    ],
+    "example": "<BgStreaks variant=\"beams\" />"
+  }
+}

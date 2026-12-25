@@ -79,6 +79,7 @@ Limits: `Icon` takes `path` or `svg` (no icon library is bundled). `ListReveal` 
 | `progress-chapters` | `import { ProgressChapters } from "./components/progress-chapters"` | Progress bar split into chapters: `chapters` (1 to 8 of {label, from}, the first from 0), `theme?, durationInFrames?`. |
 | `bg-grid` | `import { BgGrid } from "./components/bg-grid"` | Full-frame drifting pattern with a soft glow: `variant? = grid\|dots\|hexagons\|stripes\|checks, loopFrames? = 180, theme?, durationInFrames?`. Frame `loopFrames` equals frame 0; `durationInFrames` adds a fade in and out. |
 | `bg-floor-grid` | `import { BgFloorGrid } from "./components/bg-floor-grid"` | Full-frame grid floor running to a glowing horizon: `loopFrames? = 180, theme?, durationInFrames?`. Frame `loopFrames` equals frame 0; `durationInFrames` adds a fade in and out. |
+| `bg-streaks` | `import { BgStreaks } from "./components/bg-streaks"` | Full-frame moving streaks: `variant? = meteors\|beams\|speed-lines, loopFrames? = 180, theme?, durationInFrames?`. Frame `loopFrames` equals frame 0; `durationInFrames` adds a fade in and out. |
 
 ### Sizes: `useUnit()`
 
