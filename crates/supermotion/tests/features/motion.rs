@@ -111,6 +111,11 @@ fn line_art_generators_give_the_shapes_they_name() {
 }
 
 #[test]
+fn growth_generators_give_the_shapes_they_name() {
+    still("growth.tsx", None).expect("renders");
+}
+
+#[test]
 fn a_streamline_follows_its_field() {
     let shown = picture("stagger.tsx", 0, json!({ "kind": "line" }));
     for (x, y) in [(80, 50), (71, 71), (50, 80), (29, 71)] {

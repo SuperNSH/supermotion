@@ -728,3 +728,329 @@ export function attractorPoints(options: {
     return at;
   });
 }
+
+const MAX_SEGMENTS = 100000;
+const MAX_SYMBOLS = 500000;
+const MAX_REWRITES = 100;
+
+function requireWhole(name: string, argument: string, value: number, low: number, high: number): void {
+  if (!Number.isInteger(value) || value < low || value > high) {
+    throw new Error(`${name}: ${argument} must be a whole number from ${low} to ${high}, got ${shownNumber(value)}`);
+  }
+}
+
+export function lSystem(options: {
+  axiom: string;
+  rules: Readonly<Record<string, string | readonly string[]>>;
+  iterations: number;
+  angle: number;
+  step: number;
+  seed?: Seed;
+}): PathData {
+  const { axiom, rules, iterations, angle, step, seed = 0 } = options;
+  requireWhole("lSystem", "iterations", iterations, 0, MAX_REWRITES);
+  requireFinite("lSystem", "angle", angle);
+  requirePositive("lSystem", "step", step);
+  const table = new Map(Object.entries(rules));
+  for (const [symbol, rule] of table) {
+    if (typeof rule !== "string" && rule.length === 0) {
+      throw new Error(`lSystem: rules.${symbol} must hold at least one replacement, got none`);
+    }
+  }
+  const random = createRandom(seed);
+  let word = axiom;
+  for (let round = 0; round < iterations; round++) {
+    let next = "";
+    for (const symbol of word) {
+      const rule = table.get(symbol) ?? symbol;
+      next += typeof rule === "string" ? rule : random.pick(rule);
+      if (next.length > MAX_SYMBOLS) throw new Error(`lSystem: symbols must be at most ${MAX_SYMBOLS}, got more`);
+    }
+    word = next;
+  }
+  const lines: XY[][] = [];
+  const saved: { x: number; y: number; heading: number }[] = [];
+  let turtle = { x: 0, y: 0, heading: 0 };
+  let line: XY[] | undefined;
+  let segments = 0;
+  for (const symbol of word) {
+    if (symbol === "F" || symbol === "G" || symbol === "f") {
+      const radians = (turtle.heading * Math.PI) / 180;
+      const from = { x: turtle.x, y: turtle.y };
+      turtle = { ...turtle, x: from.x + step * Math.cos(radians), y: from.y + step * Math.sin(radians) };
+      if (symbol === "f") {
+        line = undefined;
+        continue;
+      }
+      if (++segments > MAX_SEGMENTS) throw new Error(`lSystem: segments must be at most ${MAX_SEGMENTS}, got more`);
+      if (line === undefined) lines.push((line = [from]));
+      line.push({ x: turtle.x, y: turtle.y });
+    } else if (symbol === "+") turtle = { ...turtle, heading: turtle.heading + angle };
+    else if (symbol === "-") turtle = { ...turtle, heading: turtle.heading - angle };
+    else if (symbol === "|") turtle = { ...turtle, heading: turtle.heading + 180 };
+    else if (symbol === "[") saved.push(turtle);
+    else if (symbol === "]") {
+      const back = saved.pop();
+      if (back === undefined) throw new Error("lSystem: ] has no matching [");
+      turtle = back;
+      line = undefined;
+    }
+  }
+  return lines.map((points) => polygonPath(points, false));
+}
+
+const BOLT_ROUGHNESS = 0.3;
+
+function jagged(from: XY, to: XY, levels: number, random: Random): XY[] {
+  let points: XY[] = [from, to];
+  for (let level = 0; level < levels; level++) {
+    const next: XY[] = [from];
+    for (let i = 1; i < points.length; i++) {
+      const a = points[i - 1];
+      const b = points[i];
+      const push = (random.next() - 0.5) * BOLT_ROUGHNESS;
+      next.push({ x: (a.x + b.x) / 2 - (b.y - a.y) * push, y: (a.y + b.y) / 2 + (b.x - a.x) * push }, b);
+    }
+    points = next;
+  }
+  return points;
+}
+
+export function lightning(from: XY, to: XY, options: { seed?: Seed; detail?: number; branches?: number } = {}): PathData {
+  const { seed = 0, detail = 6, branches = 3 } = options;
+  requirePoint("lightning", "from", from);
+  requirePoint("lightning", "to", to);
+  requireWhole("lightning", "detail", detail, 1, 10);
+  requireWhole("lightning", "branches", branches, 0, 64);
+  const random = createRandom(seed);
+  const main = jagged({ x: from.x, y: from.y }, { x: to.x, y: to.y }, detail, random);
+  const forks = Array.from({ length: branches }, () => {
+    const at = random.int(1, main.length - 2);
+    const start = main[at];
+    const turn = ((random.next() < 0.5 ? -1 : 1) * (20 + 30 * random.next()) * Math.PI) / 180;
+    const reach = 0.3 + 0.4 * random.next();
+    const dx = (to.x - start.x) * reach;
+    const dy = (to.y - start.y) * reach;
+    const end = {
+      x: start.x + dx * Math.cos(turn) - dy * Math.sin(turn),
+      y: start.y + dx * Math.sin(turn) + dy * Math.cos(turn),
+    };
+    return jagged(start, end, Math.max(1, detail - 2), random);
+  });
+  return [main, ...forks].map((points) => polygonPath(points, false));
+}
+
+const MAX_TARGETS = 2000;
+const MAX_ROOTS = 100;
+const MAX_GROWTH_ROUNDS = 2000;
+const MAX_WOOD = 20000;
+
+export function spaceColonization(options: {
+  box: Box;
+  attractors: number | readonly XY[];
+  roots: readonly XY[];
+  seed?: Seed;
+}): PathData {
+  const { box, attractors, roots, seed = 0 } = options;
+  requireBox("spaceColonization", box);
+  if (roots.length < 1 || roots.length > MAX_ROOTS) {
+    throw new Error(`spaceColonization: roots must hold from 1 to ${MAX_ROOTS} points, got ${roots.length}`);
+  }
+  roots.forEach((root, index) => requirePoint("spaceColonization", `roots[${index}]`, root));
+  let targets: readonly XY[];
+  if (typeof attractors === "number") {
+    requireWhole("spaceColonization", "attractors", attractors, 1, MAX_TARGETS);
+    const random = createRandom(seed);
+    const { width, height, x = 0, y = 0 } = box;
+    targets = Array.from({ length: attractors }, () => ({ x: x + random.next() * width, y: y + random.next() * height }));
+  } else {
+    requireWhole("spaceColonization", "attractors.length", attractors.length, 1, MAX_TARGETS);
+    attractors.forEach((point, index) => requirePoint("spaceColonization", `attractors[${index}]`, point));
+    targets = attractors;
+  }
+  const step = Math.min(Math.sqrt((box.width * box.height) / targets.length) / 2, Math.min(box.width, box.height) / 40);
+  const reach = 2 * step;
+  const wood: XY[] = [];
+  const children: number[][] = [];
+  const branchOf: number[] = [];
+  const branches: XY[][] = [];
+  const targetX = Float64Array.from(targets, (target) => target.x);
+  const targetY = Float64Array.from(targets, (target) => target.y);
+  const nearest = new Int32Array(targets.length);
+  const squared = new Float64Array(targets.length).fill(Infinity);
+  const alive = Int32Array.from(targets, (_, index) => index);
+  let living = alive.length;
+  const reached = reach * reach;
+  const add = (point: XY) => {
+    const node = wood.push(point) - 1;
+    children.push([]);
+    let kept = 0;
+    for (let i = 0; i < living; i++) {
+      const target = alive[i];
+      const dx = targetX[target] - point.x;
+      const dy = targetY[target] - point.y;
+      const square = dx * dx + dy * dy;
+      if (square < squared[target]) {
+        squared[target] = square;
+        nearest[target] = node;
+      }
+      if (square > reached) alive[kept++] = target;
+    }
+    living = kept;
+  };
+  for (const root of roots) {
+    add({ x: root.x, y: root.y });
+    branchOf.push(-1);
+  }
+  const toward = (from: XY, x: number, y: number): XY | undefined => {
+    const size = Math.hypot(x, y);
+    return size > 1e-9 ? { x: from.x + (x / size) * step, y: from.y + (y / size) * step } : undefined;
+  };
+  for (let round = 0; round < MAX_GROWTH_ROUNDS && living > 0 && wood.length < MAX_WOOD; round++) {
+    const pulls = new Map<number, { x: number; y: number; first: number }>();
+    for (let i = 0; i < living; i++) {
+      const target = alive[i];
+      const node = nearest[target];
+      const distance = Math.sqrt(squared[target]);
+      const pull = pulls.get(node) ?? { x: 0, y: 0, first: target };
+      pull.x += (targets[target].x - wood[node].x) / distance;
+      pull.y += (targets[target].y - wood[node].y) / distance;
+      pulls.set(node, pull);
+    }
+    const grown = wood.length;
+    for (const node of [...pulls.keys()].sort((a, b) => a - b)) {
+      const { x, y, first } = pulls.get(node)!;
+      const from = wood[node];
+      const taken = (point: XY) =>
+        children[node].some((child) => Math.hypot(wood[child].x - point.x, wood[child].y - point.y) < step / 4);
+      let tip = toward(from, x, y);
+      if (tip === undefined || taken(tip)) tip = toward(from, targets[first].x - from.x, targets[first].y - from.y);
+      if (tip === undefined || taken(tip)) continue;
+      if (children[node].length === 0 && branchOf[node] >= 0) {
+        branches[branchOf[node]].push(tip);
+        branchOf.push(branchOf[node]);
+      } else {
+        branchOf.push(branches.push([from, tip]) - 1);
+      }
+      children[node].push(wood.length);
+      add(tip);
+    }
+    if (wood.length === grown) break;
+  }
+  return branches.map((points) => polygonPath(points, false));
+}
+
+const MAX_SNAPSHOTS = 100;
+const MAX_FRONT = 1000;
+const MAX_ITERATIONS = 600;
+const EDGE_SHARE = 60;
+
+function relax(points: readonly XY[], closed: boolean, edge: number): XY[] {
+  const radius = 2 * edge;
+  const count = points.length;
+  const xs = new Float64Array(count);
+  const ys = new Float64Array(count);
+  let left = Infinity;
+  let top = Infinity;
+  let right = -Infinity;
+  let bottom = -Infinity;
+  for (let i = 0; i < count; i++) {
+    const { x, y } = points[i];
+    xs[i] = x;
+    ys[i] = y;
+    if (x < left) left = x;
+    if (x > right) right = x;
+    if (y < top) top = y;
+    if (y > bottom) bottom = y;
+  }
+  const columns = Math.floor((right - left) / radius) + 3;
+  const rows = Math.floor((bottom - top) / radius) + 3;
+  const first = new Int32Array(columns * rows).fill(-1);
+  const after = new Int32Array(count);
+  const cellOf = new Int32Array(count);
+  for (let i = 0; i < count; i++) {
+    const cell = (Math.floor((ys[i] - top) / radius) + 1) * columns + Math.floor((xs[i] - left) / radius) + 1;
+    cellOf[i] = cell;
+    after[i] = first[cell];
+    first[cell] = i;
+  }
+  const around = [-columns - 1, -columns, -columns + 1, -1, 0, 1, columns - 1, columns, columns + 1];
+  const limit = radius * radius;
+  const fastest = edge / 4;
+  return points.map((point, index) => {
+    if (!closed && (index === 0 || index === count - 1)) return point;
+    const px = xs[index];
+    const py = ys[index];
+    const before = (index + count - 1) % count;
+    const next = (index + 1) % count;
+    let x = ((xs[before] + xs[next]) / 2 - px) * 0.4;
+    let y = ((ys[before] + ys[next]) / 2 - py) * 0.4;
+    for (let k = 0; k < 9; k++) {
+      for (let other = first[cellOf[index] + around[k]]; other >= 0; other = after[other]) {
+        const dx = px - xs[other];
+        const dy = py - ys[other];
+        const square = dx * dx + dy * dy;
+        if (square >= limit || square === 0) continue;
+        const distance = Math.sqrt(square);
+        const push = ((radius - distance) / distance) * 0.15;
+        x += dx * push;
+        y += dy * push;
+      }
+    }
+    const size = Math.sqrt(x * x + y * y);
+    const slow = size > fastest ? fastest / size : 1;
+    return { x: px + x * slow, y: py + y * slow };
+  });
+}
+
+export function differentialGrowth(options: {
+  start: PathInput;
+  iterations: number;
+  snapshots: number;
+  seed?: Seed;
+}): PathData[] {
+  const { start, iterations, snapshots, seed = 0 } = options;
+  requireWhole("differentialGrowth", "iterations", iterations, 0, MAX_ITERATIONS);
+  requireWhole("differentialGrowth", "snapshots", snapshots, 1, MAX_SNAPSHOTS);
+  const data = typeof start === "string" ? parsePath(start) : start;
+  if (data.length !== 1 || !(pathLength(data) > 0)) {
+    throw new Error("differentialGrowth: start must be one path with a length above 0");
+  }
+  const total = pathLength(data);
+  const { closed } = data[0];
+  const edge = total / EDGE_SHARE;
+  let points: XY[] = Array.from({ length: closed ? EDGE_SHARE : EDGE_SHARE + 1 }, (_, index) => {
+    const { x, y } = pointAtLength(data, (total * index) / EDGE_SHARE);
+    return { x, y };
+  });
+  const random = createRandom(seed);
+  const middle = (at: number): XY => {
+    const a = points[at];
+    const b = points[(at + 1) % points.length];
+    const off = () => (random.next() - 0.5) * edge * 0.1;
+    return { x: (a.x + b.x) / 2 + off(), y: (a.y + b.y) / 2 + off() };
+  };
+  const wanted = Array.from({ length: snapshots }, (_, index) =>
+    snapshots === 1 ? iterations : Math.round((iterations * index) / (snapshots - 1)),
+  );
+  const shots: PathData[] = [];
+  for (let round = 0; ; round++) {
+    while (wanted[shots.length] === round) shots.push([polygonPath(points, closed)]);
+    if (shots.length === snapshots) return shots;
+    points = relax(points, closed, edge);
+    const edges = closed ? points.length : points.length - 1;
+    const chosen = random.int(0, edges - 1);
+    const next: XY[] = [];
+    let room = MAX_FRONT - points.length;
+    points.forEach((point, at) => {
+      next.push(point);
+      if (at >= edges || room <= 0) return;
+      const other = points[(at + 1) % points.length];
+      if (at === chosen || Math.hypot(other.x - point.x, other.y - point.y) > 1.5 * edge) {
+        next.push(middle(at));
+        room--;
+      }
+    });
+    points = next;
+  }
+}
