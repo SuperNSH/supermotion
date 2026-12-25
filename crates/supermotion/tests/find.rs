@@ -238,6 +238,22 @@ fn an_object_setting_lists_its_keys_and_a_recipe_its_imports() {
 }
 
 #[test]
+fn a_named_type_is_shown_with_every_value_it_accepts() {
+    for (name, values) in [
+        ("Scene3D.output", &["\"color\"", "\"normal\"", "\"objectId\"", "\"depth\"", "\"matte\""][..]),
+        ("Scene3D.environment", &["\"studio\"", "\"sunset\"", "\"night\"", "\"none\"", "src: string"][..]),
+        ("Mesh.geometry", &["\"box\"", "\"torusKnot\"", "\"ring\""][..]),
+        ("Mesh", &["\n  geometry: \"box\" | "][..]),
+    ] {
+        let (status, text) = show(&[name]);
+        assert_eq!(status, Some(0), "{name}");
+        for value in values {
+            assert!(text.contains(value), "{name} without {value}: {text}");
+        }
+    }
+}
+
+#[test]
 fn a_template_is_shown_with_the_props_the_review_page_lists() {
     let (status, text) = show(&["template:quiz"]);
     assert_eq!(status, Some(0));

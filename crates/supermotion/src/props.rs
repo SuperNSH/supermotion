@@ -11,7 +11,7 @@ use oxc::{
         TSTypeOperatorOperator, TSTypeParameterDeclaration,
     },
     parser::Parser,
-    span::{GetSpan, SourceType},
+    span::{GetSpan, SourceType, Span},
 };
 
 use crate::tsx_scan::export_name;
@@ -353,8 +353,40 @@ impl<'p, 'a> Table<'p, 'a> {
         }
     }
 
+    fn written(&self, ty: &TSType<'a>, scope: &Scope<'_>) -> String {
+        match ty {
+            TSType::TSUnionType(union) => {
+                union.types.iter().map(|one| self.written(one, scope)).collect::<Vec<_>>().join(" | ")
+            }
+            TSType::TSTypeReference(reference) if reference.type_arguments.is_none() => {
+                self.spelled_out(&reference.type_name, scope).unwrap_or_else(|| self.source_of(ty.span(), scope.module))
+            }
+            _ => self.source_of(ty.span(), scope.module),
+        }
+    }
+
+    fn spelled_out(&self, name: &TSTypeName<'a>, scope: &Scope<'_>) -> Option<String> {
+        let TSTypeName::IdentifierReference(name) = name else { return None };
+        if scope.arguments.contains_key(name.name.as_str()) || scope.depth > DEEPEST {
+            return None;
+        }
+        let (module, local) = self.declaration(scope.module, name.name.as_str(), 0)?;
+        let Some(TypeDecl::Alias(alias)) = self.modules[module].types.get(local) else { return None };
+        let union = matches!(alias.type_annotation, TSType::TSUnionType(_));
+        if !union || alias.type_parameters.is_some() || scope.is_expanding(module, local) {
+            return None;
+        }
+        let expanding = &Expanding { module, name: local, outer: scope.expanding };
+        let inside = Scope { module, depth: scope.depth + 1, expanding: Some(expanding), ..*scope };
+        Some(self.written(&alias.type_annotation, &inside))
+    }
+
+    fn source_of(&self, span: Span, module: usize) -> String {
+        let written = &self.modules[module].source[span.start as usize..span.end as usize];
+        written.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
     fn members(&self, members: &[TSSignature<'a>], scope: &Scope<'_>) -> Shape {
-        let source = self.modules[scope.module].source;
         let mut keys = Keys::new();
         for member in members {
             let (key, annotation) = match member {
@@ -371,10 +403,7 @@ impl<'p, 'a> Table<'p, 'a> {
                 || Prop { type_text: String::new(), shape: Shape::Open },
                 |annotation| {
                     let ty = &annotation.type_annotation;
-                    let span = ty.span();
-                    let written = &source[span.start as usize..span.end as usize];
-                    let type_text = written.split_whitespace().collect::<Vec<_>>().join(" ");
-                    Prop { type_text, shape: self.shape(ty, scope) }
+                    Prop { type_text: self.written(ty, scope), shape: self.shape(ty, scope) }
                 },
             );
             keys.insert(key.into_owned(), prop);
