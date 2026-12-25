@@ -24,7 +24,8 @@ use crate::{
     init::{Aspect, Style, Template, listing, scaffold_styled},
     mcp,
     prep::{self, Filter, SlowMode, Strength},
-    registry, render, render_audio, render_frames, render_still, report, review, runner, scale_to, skill,
+    registry, render, render_audio, render_frames, render_still, report, review, runner, scale_to, show, skill,
+    suggest,
     timespec::{self, TimeList, TimePoint, TimeRange},
     voice,
     watch::{Entry, snapshot},
@@ -69,6 +70,9 @@ enum Cmd {
     /// Say what you want in your own words and get the component, effect, setting or command for it, with an
     /// example to paste. Exits 1 when a need has no match.
     Find(FindArgs),
+    /// Print what one name from `find` takes: its import, props with their types, an example and the guide page
+    /// that covers it. Exits 1 when a name is unknown.
+    Show(ShowArgs),
     /// Scaffold a project in DIR (default: the current directory).
     Init {
         /// Where to write video.tsx, nsh.json, README.md and .gitignore.
@@ -855,6 +859,14 @@ struct BatchArgs {
 }
 
 #[derive(Args)]
+struct ShowArgs {
+    #[arg(required = true, help = "Names as `find` prints them, such as Loupe or material.roughness.")]
+    names: Vec<String>,
+    #[arg(long, help = "Print one JSON object.")]
+    json: bool,
+}
+
+#[derive(Args)]
 struct FindArgs {
     #[arg(
         required_unless_present_any = ["more", "list"],
@@ -1442,6 +1454,7 @@ fn command_json(command: &Cmd) -> bool {
         Cmd::Batch(args) => args.json,
         Cmd::Doctor(args) => args.json,
         Cmd::Find(args) => args.json,
+        Cmd::Show(args) => args.json,
         Cmd::Check(args) => args.json,
         Cmd::Timeline(args) => args.json,
         Cmd::Capture(args) => args.json,
@@ -1501,6 +1514,7 @@ fn entry_of(command: &Cmd) -> Option<&Path> {
         | Cmd::Skill(_)
         | Cmd::Doctor(_)
         | Cmd::Find(_)
+        | Cmd::Show(_)
         | Cmd::Voice(_)
         | Cmd::Voices
         | Cmd::Transcribe(_)
@@ -1553,6 +1567,7 @@ fn dispatch(command: Cmd, cancel: &Cancel, extensions: &Extensions) -> Result<Ex
     }
     match command {
         Cmd::Find(args) => run_find(args),
+        Cmd::Show(args) => run_show(args),
         Cmd::Init { dir, force, template, format, style, list } => {
             if list {
                 out!("{}", listing());
@@ -3195,6 +3210,36 @@ fn run_find(args: FindArgs) -> Result<ExitCode, Error> {
                 out!("   see also: {}", entry.related.join(", "));
             }
         }
+    }
+    Ok(status)
+}
+
+fn run_show(args: ShowArgs) -> Result<ExitCode, Error> {
+    let finder = Finder::load().map_err(Error::engine)?;
+    let items = show::items()?;
+    let mut results = Vec::new();
+    let mut status = ExitCode::SUCCESS;
+    for (index, asked) in args.names.iter().enumerate() {
+        let entry = finder
+            .entries()
+            .find(|entry| entry.name == *asked)
+            .or_else(|| finder.entries().find(|entry| entry.name.eq_ignore_ascii_case(asked)));
+        let (text, result) = if let Some(entry) = entry {
+            let shown = show::shown(entry, &items);
+            (shown.text(), shown.json())
+        } else {
+            status = ExitCode::FAILURE;
+            let hint = suggest::search_hint(asked, finder.entries().map(|entry| entry.name.as_str()));
+            (format!("No entry named \"{asked}\". {hint}."), json!({ "name": asked, "found": false, "hint": hint }))
+        };
+        if args.json {
+            results.push(result);
+        } else {
+            out!("{}{text}", if index == 0 { "" } else { "\n" });
+        }
+    }
+    if args.json {
+        report::emit(&json!({ "type": "show", "results": results }));
     }
     Ok(status)
 }

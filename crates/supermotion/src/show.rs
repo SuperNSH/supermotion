@@ -1,0 +1,150 @@
+use std::collections::BTreeSet;
+
+use serde_json::{Map, Value, json};
+
+use crate::{
+    catalogue::Entry,
+    props::{self, Prop, Shape},
+    registry, skill,
+};
+
+pub(crate) struct Shown<'a> {
+    entry: &'a Entry,
+    import: Option<String>,
+    add: Option<String>,
+    type_text: Option<&'static str>,
+    props: Vec<(&'static str, &'static str)>,
+    template_props: Option<String>,
+    guide: Option<&'static str>,
+}
+
+pub(crate) fn shown<'a>(entry: &'a Entry, items: &BTreeSet<String>) -> Shown<'a> {
+    let name = entry.name.as_str();
+    let (head, keys) = name.split_once('.').map_or((name, None), |(head, keys)| (head, Some(keys)));
+    let (carrier, keys) = match (head, keys) {
+        ("material", Some(key)) => ("Mesh", vec!["material", key]),
+        ("fog" | "bloom" | "ssao" | "dof" | "post" | "motionBlur", Some(key)) => ("Scene3D", vec![head, key]),
+        ("Camera3D", Some(key)) => ("Scene3D", vec!["camera", key]),
+        (_, keys) => (head, keys.into_iter().collect()),
+    };
+    let added = items.contains(name);
+    let template_props = name.strip_prefix("template:").and_then(template_props);
+    let guide = match name.split_once(':') {
+        Some(("cli", command)) => skill::naming(&format!("supermotion {command}")),
+        Some(("template", _)) => Some("review"),
+        Some(_) => None,
+        None => skill::naming(name).or_else(|| skill::naming(carrier)),
+    };
+    let (type_text, props) = match prop(carrier, &keys) {
+        Some(found) => (Some(found.type_text.as_str()), listed(&found.shape)),
+        None if keys.is_empty() => (None, props::components().get(name).map(listed).unwrap_or_default()),
+        None => (None, Vec::new()),
+    };
+    Shown {
+        entry,
+        import: import(entry, carrier),
+        add: added.then(|| format!("supermotion add {name}")),
+        type_text: type_text.filter(|text| !text.is_empty()),
+        props,
+        template_props,
+        guide,
+    }
+}
+
+pub(crate) fn items() -> Result<BTreeSet<String>, crate::Error> {
+    Ok(registry::official()?.into_iter().map(|item| item.name).collect())
+}
+
+fn prop(carrier: &str, keys: &[&str]) -> Option<&'static Prop> {
+    let mut shape = props::components().get(carrier)?;
+    let mut found = None;
+    for key in keys {
+        let Shape::Object(all) = shape else { return None };
+        let prop = all.get(*key)?;
+        shape = &prop.shape;
+        found = Some(prop);
+    }
+    found
+}
+
+fn listed(shape: &'static Shape) -> Vec<(&'static str, &'static str)> {
+    match shape {
+        Shape::Object(keys) => keys.iter().map(|(key, prop)| (key.as_str(), prop.type_text.as_str())).collect(),
+        Shape::Scalar | Shape::Open => Vec::new(),
+    }
+}
+
+fn import(entry: &Entry, carrier: &str) -> Option<String> {
+    let values = props::values();
+    let names: BTreeSet<&str> = match entry.name.split_once(':') {
+        Some(("recipe" | "style" | "transition", _)) => {
+            entry.example.split(|c: char| !c.is_ascii_alphanumeric()).filter(|word| values.contains(*word)).collect()
+        }
+        Some(_) => BTreeSet::new(),
+        None => values.contains(carrier).then_some(carrier).into_iter().collect(),
+    };
+    let names: Vec<&str> = names.into_iter().collect();
+    (!names.is_empty()).then(|| format!("import {{ {} }} from \"supermotion\";", names.join(", ")))
+}
+
+fn template_props(template: &str) -> Option<String> {
+    let page = skill::reference("review").ok()?;
+    let start = format!("| `{template}` |");
+    let row = page.lines().find_map(|line| line.strip_prefix(&start))?;
+    let props = row.trim_end_matches('|').split_once('|')?.1.trim();
+    props.starts_with('`').then(|| props.replace("&lt;=", "<="))
+}
+
+impl Shown<'_> {
+    pub(crate) fn text(&self) -> String {
+        let entry = self.entry;
+        let mut lines = vec![format!("{} ({}): {}", entry.name, entry.kind, entry.one_line)];
+        lines.extend(self.import.clone());
+        lines.extend(self.add.as_ref().map(|add| format!("add: {add}")));
+        lines.extend(self.type_text.map(|text| format!("type: {text}")));
+        if !self.props.is_empty() {
+            let label = if self.type_text.is_some() { "keys:" } else { "props:" };
+            lines.push(label.to_owned());
+            lines.extend(self.props.iter().map(|(name, text)| match *text {
+                "" => format!("  {name}"),
+                text => format!("  {name}: {text}"),
+            }));
+        }
+        lines.extend(self.template_props.as_ref().map(|props| format!("template props: {props}")));
+        lines.push("example:".to_owned());
+        lines.extend(entry.example.lines().map(|line| format!("  {line}")));
+        if !entry.related.is_empty() {
+            lines.push(format!("see also: {}", entry.related.join(", ")));
+        }
+        lines.extend(self.guide.map(|area| format!("guide: supermotion skill {area}")));
+        lines.join("\n")
+    }
+
+    pub(crate) fn json(&self) -> Value {
+        let entry = self.entry;
+        let mut fields = Map::new();
+        fields.insert("name".into(), json!(entry.name));
+        fields.insert("found".into(), json!(true));
+        fields.insert("kind".into(), json!(entry.kind));
+        fields.insert("one_line".into(), json!(entry.one_line));
+        fields.insert("example".into(), json!(entry.example));
+        fields.insert("related".into(), json!(entry.related));
+        let optional = [
+            ("import", self.import.as_deref()),
+            ("add", self.add.as_deref()),
+            ("type", self.type_text),
+            ("template_props", self.template_props.as_deref()),
+            ("skill", self.guide),
+        ];
+        for (key, value) in optional {
+            if let Some(value) = value {
+                fields.insert(key.into(), json!(value));
+            }
+        }
+        if !self.props.is_empty() {
+            let props: Vec<_> = self.props.iter().map(|(name, text)| json!({ "name": name, "type": text })).collect();
+            fields.insert("props".into(), Value::Array(props));
+        }
+        Value::Object(fields)
+    }
+}

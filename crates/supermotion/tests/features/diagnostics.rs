@@ -98,6 +98,22 @@ import { helper } from "./lib";"#;
 }
 
 #[test]
+fn a_missing_supermotion_export_names_the_nearest_one_and_the_search() {
+    let imports = r#"
+import { TextReveal } from "supermotion";
+import { Confeti } from "supermotion";
+import { helper } from "./lib";"#;
+    let body = "  return <View><TextReveal /><Confeti />{helper()}</View>;";
+    let dir = project(&[("video.tsx", &video(imports, body)), ("lib.ts", "export const other = 1;\n")]);
+    let output = supermotion(dir.path(), &["compositions", "video.tsx"]);
+    let message = stderr(&output);
+    assert_eq!(output.status.code(), Some(1), "{message}");
+    assert!(message.contains("; run supermotion find \"TextReveal\""), "{message}");
+    assert!(message.contains("nearest: Confetti; run supermotion find \"Confeti\""), "{message}");
+    assert!(!message.contains("supermotion find \"helper\""), "{message}");
+}
+
+#[test]
 fn check_places_ignored_styles_and_names_the_nearest_key() {
     let body = r##"  const wide = true;
   return (

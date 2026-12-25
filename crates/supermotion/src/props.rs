@@ -36,7 +36,21 @@ pub fn components() -> &'static BTreeMap<String, Shape> {
     TABLE.get_or_init(|| read(crate::bundle::TSX_FILES))
 }
 
-fn read(files: &[(&str, &str)]) -> BTreeMap<String, Shape> {
+pub(crate) fn values() -> &'static BTreeSet<String> {
+    static VALUES: OnceLock<BTreeSet<String>> = OnceLock::new();
+    VALUES.get_or_init(|| {
+        with_index(crate::bundle::TSX_FILES, |table, index| {
+            let exported = table.exported(index, &mut BTreeSet::new());
+            let is_value = |name: &String| {
+                let origin = table.origin(index, name, 0);
+                origin.is_some_and(|(module, local)| table.modules[module].values.contains_key(local))
+            };
+            exported.into_iter().filter(is_value).collect()
+        })
+    })
+}
+
+fn with_index<T: Default>(files: &[(&str, &str)], ask: impl FnOnce(&Table<'_, '_>, usize) -> T) -> T {
     let allocator = Allocator::default();
     let programs: Vec<Program<'_>> = files
         .iter()
@@ -47,18 +61,21 @@ fn read(files: &[(&str, &str)]) -> BTreeMap<String, Shape> {
         .collect();
     let modules = files.iter().zip(&programs).map(|((_, source), program)| Module::new(files, source, program));
     let table = Table { modules: modules.collect() };
-    let Some(index) = module_of(files, "./index") else {
-        return BTreeMap::new();
-    };
-    let mut found = BTreeMap::new();
-    for name in table.exported(index, &mut BTreeSet::new()) {
-        let component = name.starts_with(|first: char| first.is_ascii_uppercase())
-            && name.contains(|any: char| any.is_ascii_lowercase());
-        if component && let Some(shape) = table.props(index, &name) {
-            found.insert(name, shape);
+    module_of(files, "./index").map_or_else(T::default, |index| ask(&table, index))
+}
+
+fn read(files: &[(&str, &str)]) -> BTreeMap<String, Shape> {
+    with_index(files, |table, index| {
+        let mut found = BTreeMap::new();
+        for name in table.exported(index, &mut BTreeSet::new()) {
+            let component = name.starts_with(|first: char| first.is_ascii_uppercase())
+                && name.contains(|any: char| any.is_ascii_lowercase());
+            if component && let Some(shape) = table.props(index, &name) {
+                found.insert(name, shape);
+            }
         }
-    }
-    found
+        found
+    })
 }
 
 fn module_of(files: &[(&str, &str)], specifier: &str) -> Option<usize> {

@@ -189,3 +189,93 @@ fn a_missing_feature_is_said_to_be_missing() {
     assert_eq!(report["results"][0]["unsupported"][0]["absent"], "word cloud");
     assert_eq!(report["results"][0]["unsupported"][0]["nearest"][0], "MotionText");
 }
+
+fn show(arguments: &[&str]) -> (Option<i32>, String) {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_supermotion"))
+        .arg("show")
+        .args(arguments)
+        .output()
+        .expect("supermotion runs");
+    (output.status.code(), String::from_utf8(output.stdout).expect("text"))
+}
+
+#[test]
+fn a_component_is_shown_with_its_import_props_and_page() {
+    let (status, text) = show(&["Loupe"]);
+    assert_eq!(status, Some(0), "{text}");
+    assert!(text.starts_with("Loupe (component): "), "{text}");
+    assert!(text.contains("\nimport { Loupe } from \"supermotion\";\n"), "{text}");
+    assert!(text.contains("\nprops:\n"), "{text}");
+    assert!(text.contains("\n  zoom: number\n"), "{text}");
+    assert!(text.contains("\n  focusX: number | (() => number)\n"), "{text}");
+    assert!(text.contains("\nexample:\n  <Loupe "), "{text}");
+    assert!(text.contains("\nsee also: "), "{text}");
+    assert!(text.contains("\nguide: supermotion skill media-fx\n"), "{text}");
+    assert!(!text.to_lowercase().contains("default"), "{text}");
+    assert_eq!(show(&["loupe"]).1, text);
+}
+
+#[test]
+fn a_setting_is_shown_with_its_type_and_the_component_that_takes_it() {
+    for (name, import, written) in [
+        ("material.roughness", "Mesh", "type: number"),
+        ("Scene3D.environment", "Scene3D", "type: "),
+        ("Camera3D.fov", "Scene3D", "type: number"),
+        ("fog.falloff", "Scene3D", "type: number"),
+    ] {
+        let (status, text) = show(&[name]);
+        assert_eq!(status, Some(0), "{name}");
+        assert!(text.contains(&format!("\nimport {{ {import} }} from \"supermotion\";\n")), "{text}");
+        assert!(text.lines().any(|line| line.starts_with(written)), "{name}: {text}");
+    }
+}
+
+#[test]
+fn an_object_setting_lists_its_keys_and_a_recipe_its_imports() {
+    assert!(show(&["Scene3D.environment"]).1.contains("\nkeys:\n  src: string\n"));
+    let (_, text) = show(&["recipe:gold"]);
+    assert!(text.contains("\nimport { Mesh, Scene3D, materials } from \"supermotion\";\n"), "{text}");
+}
+
+#[test]
+fn a_template_is_shown_with_the_props_the_review_page_lists() {
+    let (status, text) = show(&["template:quiz"]);
+    assert_eq!(status, Some(0));
+    assert!(text.contains("\ntemplate props: `question`, `options` (`2..4`), `answer`, `explanation`\n"), "{text}");
+    assert!(!text.contains("\nimport "), "{text}");
+    assert!(!show(&["template:blank"]).1.contains("template props"));
+}
+
+#[test]
+fn a_copy_in_piece_is_shown_with_its_add_command() {
+    let (status, text) = show(&["divider"]);
+    assert_eq!(status, Some(0));
+    assert!(text.contains("\nadd: supermotion add divider\n"), "{text}");
+    assert!(!text.contains("\nimport "), "{text}");
+}
+
+#[test]
+fn an_unknown_name_exits_one_and_names_the_nearest() {
+    let (status, text) = show(&["Loupee", "Snow"]);
+    assert_eq!(status, Some(1));
+    assert!(
+        text.starts_with("No entry named \"Loupee\". nearest: Loupe; run supermotion find \"Loupee\".\n"),
+        "{text}"
+    );
+    assert!(text.contains("\nSnow (component): "), "{text}");
+    assert_eq!(show(&[]).0, Some(2));
+}
+
+#[test]
+fn shown_entries_are_one_json_object() {
+    let (status, text) = show(&["Loupe", "qqqqzzzz", "--json"]);
+    assert_eq!(status, Some(1));
+    let report: serde_json::Value = serde_json::from_str(&text).expect("one JSON object");
+    assert_eq!(report["type"], "show");
+    let loupe = &report["results"][0];
+    assert_eq!(loupe["import"], "import { Loupe } from \"supermotion\";");
+    assert!(loupe["props"].as_array().unwrap().iter().any(|prop| prop["name"] == "zoom" && prop["type"] == "number"));
+    assert_eq!(loupe["skill"], "media-fx");
+    assert_eq!(report["results"][1]["name"], "qqqqzzzz");
+    assert_eq!(report["results"][1]["found"], false);
+}

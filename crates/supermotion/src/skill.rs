@@ -58,6 +58,17 @@ pub(crate) fn reference(area: &str) -> Result<&'static str, Error> {
     })
 }
 
+pub(crate) fn naming(name: &str) -> Option<&'static str> {
+    let part = |c: char| c.is_alphanumeric() || c == '_';
+    let mentions = |page: &str| {
+        page.match_indices(name)
+            .filter(|(at, _)| !page[..*at].ends_with(part) && !page[at + name.len()..].starts_with(part))
+            .count()
+    };
+    let counted = REFERENCE.iter().map(|(area, page)| (mentions(page), *area));
+    counted.filter(|(count, _)| *count > 0).max_by_key(|(count, _)| *count).map(|(_, area)| area)
+}
+
 pub(crate) fn write(path: &Path, force: bool) -> Result<Vec<PathBuf>, Error> {
     let pages = path.parent().unwrap_or(Path::new("")).join("reference");
     let mut files = vec![(path.to_path_buf(), GUIDE)];

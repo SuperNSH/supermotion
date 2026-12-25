@@ -40,6 +40,7 @@ pub mod review;
 mod runner;
 mod scope;
 mod segment_cache;
+mod show;
 mod skill;
 mod sksl;
 mod stage;

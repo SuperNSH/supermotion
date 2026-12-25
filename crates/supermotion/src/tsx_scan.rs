@@ -16,6 +16,8 @@ use oxc::{
 };
 use rustc_hash::FxHashSet;
 
+use crate::{props, suggest};
+
 pub(crate) struct SourceFile {
     name: String,
     text: String,
@@ -271,7 +273,12 @@ fn located_missing_export(block: &str, root: &Path, resolve: &impl Fn(&str) -> P
     let candidates = file.parse(|program| import_sites(program, name))?;
     let (specifier, span) =
         candidates.iter().find(|(specifier, _)| names_module(specifier, module)).or_else(|| candidates.first())?;
-    Some(format!("{MISSING_EXPORT}\"{name}\" is not exported by \"{specifier}\"\n{}", file.framed(*span)))
+    let mut located = format!("{MISSING_EXPORT}\"{name}\" is not exported by \"{specifier}\"\n{}", file.framed(*span));
+    if specifier == "supermotion" {
+        let hint = suggest::search_hint(name, props::values().iter().map(String::as_str));
+        located = format!("{}\n  {hint}", located.trim_end());
+    }
+    Some(located)
 }
 
 fn names_module(specifier: &str, module: &str) -> bool {
