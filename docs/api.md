@@ -552,6 +552,9 @@ families are Inter (400, 600, 700), JetBrains Mono (400, 700), Newsreader (400, 
   are used in list order (`monospace` stands for JetBrains Mono, `serif` for Newsreader, and the other generics for Inter), then the registered families,
   then Inter, then the other bundled families; a character none of them has is drawn with the machine's fonts, and one warning names the first. A name that resolves to nothing is
   warned about only when no other name in the list resolves.
+- A registered font with colour glyphs, such as Noto Color Emoji, draws every emoji whatever `fontFamily` says, and other
+  characters only after all other registered and bundled families. An emoji is a character that Unicode shows in colour by
+  default, or one followed by U+FE0F; U+FE0E keeps it plain.
 - A variable font takes the requested weight as its `wght` axis, so 500 and 700 draw different outlines. Its
   `opsz` and `slnt` axes keep their defaults.
 - A TrueType collection registers its first font only.

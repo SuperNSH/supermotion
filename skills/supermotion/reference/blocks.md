@@ -190,7 +190,7 @@ import demo from "./demo.cast?url";
 - Drawn: text, 16, 256 and true colours, reverse video, the cursor, cursor movement, clearing, scroll regions and the alternate screen. Bold, italic and underline are drawn as plain text, and other control codes are ignored.
 - The panel is as large as the recording: its columns times `charWidth * fontSize`, its rows times `lineHeight * fontSize`. Set `fontSize` to make it larger; `style` places the block and its width does not scale the panel.
 - Limits: a 32 MB file (gzip is read too), 300 columns, 100 rows. A bad line fails the render: `TerminalReplay: line 12 is not an asciicast event`.
-- Characters the registered fonts lack, such as Chinese, need a registered font to look the same on every machine.
+- Characters the registered fonts lack, such as Chinese and emoji, need a registered font to look the same on every machine (emoji: see `review`, section 4).
 
 ## 3. Measured & Kinetic Text
 

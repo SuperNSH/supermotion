@@ -339,7 +339,7 @@ Video is written to `.mp4`, `.mov` or `.mkv` as 8-bit H.264 (MPEG-4 Part 2 when 
 
 ### `supermotion fonts list [dir] [--json]` and `supermotion fonts add <family> [--json]`
 
-`fonts list` prints each font file's family and path in `fonts/` (or `dir`). `fonts add <family> [--weights 400,700] [--italic] [--dir fonts]` downloads a Google Font's TrueType files into `fonts/` and prints the page that shows its licence; `--italic` also downloads the italic faces. Both accept `--json` (`dir`/`fonts` for `list`, `family`/`dir`/`files`/`licence` for `add`). See `skills/supermotion/reference/review.md`.
+`fonts list` prints each font file's family and path in `fonts/` (or `dir`). `fonts add <family> [--weights 400,700] [--italic] [--dir fonts]` downloads a Google Font's TrueType files into `fonts/` and prints their size and the page that shows the licence; `--italic` also downloads the italic faces. Both accept `--json` (`dir`/`fonts` for `list`, `family`/`dir`/`files`/`bytes`/`licence` for `add`). See `skills/supermotion/reference/review.md`.
 
 ### `supermotion cache info [--json]` and `supermotion cache clear [--json]`
 
@@ -680,9 +680,33 @@ case-insensitively. `monospace` draws JetBrains Mono and `serif` draws Newsreade
 unset families draw Inter. An unknown family also draws Inter, with one warning per family on stderr. A character the family lacks
 comes from the next registered family, then Inter, then the machine's own fonts. A weight with no face takes the nearest one.
 
-That last step is how emoji, Chinese or Arabic show without any setup. Those characters depend on the machine, so the
+That last step is how emoji, Chinese or Arabic show in text without any setup. Those characters depend on the machine, so the
 first one prints a warning; register a font that has them to get the same video everywhere. `--system-fonts` on `render`,
 `still` and `frames` also lets `fontFamily` name an installed font.
+
+### Emoji
+
+To get the same emoji on every machine, add Google's emoji font to the project once and import it:
+
+```sh
+supermotion fonts add "Noto Color Emoji"
+```
+
+```tsx
+import "./fonts/NotoColorEmoji-400.ttf";
+```
+
+Nothing else changes: keep your own `fontFamily`, and every emoji, flag, skin tone and joined emoji in `<Text>`,
+`MotionText`, `Typewriter`, captions and canvas text comes from that file. The file is about 25 MB, so it is not part of the
+program. It has one weight, 400, and is under the SIL Open Font License. Leave it out of `fontFamily`: its spaces and digits are wide.
+
+- A plain symbol such as `❤` or `☀` stays in the text font and the text colour. `❤️`, the same character followed by U+FE0F, is the emoji.
+- Text in an SVG, and so in `svgTexture` on a 3D object, draws single emoji. Flags, skin tones and joined emoji come apart there, with a warning.
+- `Text3D` and `useTextOutline` need outlines, which this font does not have, so they stop with an error.
+- A gradient fill (`backgroundClip: "text"`) paints the shape of an emoji in the gradient, and a text outline is not drawn around it.
+
+This was checked on macOS only, with both `--renderer cpu` and `gpu`. Without the font, emoji come from the machine and a
+warning prints the command above.
 
 ## Shaders
 
