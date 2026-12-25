@@ -604,3 +604,33 @@ fn ad_items_name_what_they_refuse() {
         assert!(message.contains(wanted), "{name}: {message}");
     }
 }
+
+#[test]
+fn spec_row_keeps_every_value_and_label_in_its_own_cell() {
+    let specs = [("12,500", "Sqft"), ("12", "Bedrooms"), ("10", "Bathrooms"), ("4", "Garage"), ("1998", "Built")]
+        .map(|(value, label)| format!("{{ value: \"{value}\", label: \"{label}\" }}"))
+        .join(", ");
+    let dir = project_with(
+        "spec-row",
+        "SpecRow",
+        &format!(r##"<SpecRow specs={{[{specs}]}} theme={{{{ foreground: "#ff00ff", background: "#000000" }}}} />"##),
+    );
+    let entry = std::fs::read_to_string(dir.path().join("video.tsx")).expect("the entry");
+    std::fs::write(dir.path().join("video.tsx"), entry.replace("height={360}", "height={640}"))
+        .expect("a square entry");
+    let file = std::io::BufReader::new(std::fs::File::open(still(dir.path(), "59")).expect("the still"));
+    let mut reader = png::Decoder::new(file).read_info().expect("a PNG header");
+    let mut pixels = vec![0; reader.output_buffer_size().expect("a PNG size")];
+    let width = reader.next_frame(&mut pixels).expect("PNG pixels").width as usize;
+    let mut columns = vec![false; width];
+    for (at, p) in pixels.as_chunks::<4>().0.iter().enumerate() {
+        columns[at % width] |= p[0] > 80 && p[2] > 80 && p[1] < 40;
+    }
+    let mut words = 0;
+    let mut blank = usize::MAX;
+    for inked in columns {
+        words += usize::from(inked && blank > 7);
+        blank = if inked { 0 } else { blank.saturating_add(1) };
+    }
+    assert_eq!(words, 5, "neighbouring cells run into each other");
+}

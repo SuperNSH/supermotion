@@ -1,5 +1,5 @@
 import { Canvas, Path2D, Text, View } from "nsh";
-import { Easing, interpolate, toBlockTheme, useCurrentFrame, useTheme, useUnit, useVideoConfig, type BlockTheme } from "supermotion";
+import { Easing, interpolate, toBlockTheme, useCurrentFrame, useMeasureText, useTheme, useUnit, useVideoConfig, type BlockTheme } from "supermotion";
 
 const ICONS = {
   bed: "M3 19V5M3 15h18v4M21 15v-3a3 3 0 0 0-3-3h-7v6M5 10a2 2 0 1 0 4 0a2 2 0 1 0-4 0",
@@ -53,6 +53,12 @@ export function SpecRow(props: SpecRowProps) {
   const columns = video.height > video.width && specs.length > 3 ? (specs.length === 4 ? 2 : 3) : specs.length;
   const cell = Math.min(px(360), Math.floor((video.width - px(160)) / columns));
   const icon = px(112);
+  const fitted = (texts: string[], fontSize: number, fontWeight: number) => {
+    const widths = texts.map((text) => useMeasureText({ text, fontFamily: theme.fontFamily, fontSize, fontWeight }));
+    return (): number => Math.floor(fontSize * Math.min(1, (cell - px(24)) / Math.max(...widths.map((measured) => measured().width))));
+  };
+  const valueSize = fitted(specs.map((spec) => spec.value), px(88), 800);
+  const labelSize = fitted(specs.map((spec) => spec.label), px(40), 500);
   return (
     <View
       style={{
@@ -109,8 +115,8 @@ export function SpecRow(props: SpecRowProps) {
                   }}
                 />
               )}
-              <Text style={{ fontFamily: theme.fontFamily, fontSize: px(88), fontWeight: 800, color: theme.foreground }}>{spec.value}</Text>
-              <Text style={{ fontFamily: theme.fontFamily, fontSize: px(40), fontWeight: 500, color: theme.foreground, opacity: 0.72 }}>
+              <Text style={{ fontFamily: theme.fontFamily, fontSize: valueSize(), fontWeight: 800, color: theme.foreground }}>{spec.value}</Text>
+              <Text style={{ fontFamily: theme.fontFamily, fontSize: labelSize(), fontWeight: 500, color: theme.foreground, opacity: 0.72 }}>
                 {spec.label}
               </Text>
             </View>
