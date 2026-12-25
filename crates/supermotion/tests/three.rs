@@ -809,6 +809,14 @@ fn reach_and_look_at_pose_a_model_towards_a_point() {
         ],
     });
     std::fs::write(stage.entry("arm.gltf"), model.to_string()).expect("writes the model");
+    let mut tail = model.clone();
+    tail["nodes"] = serde_json::json!([
+        {"name": "Base", "children": [1]},
+        {"name": "Mid", "translation": [0.7, 0, 0], "children": [2]},
+        {"name": "Low", "translation": [0.7, 0, 0], "children": [3]},
+        {"name": "Tip", "translation": [0.6, 0, 0], "mesh": 0},
+    ]);
+    std::fs::write(stage.entry("tail.gltf"), tail.to_string()).expect("writes the model");
     let draw = |mode: &str, workers: usize, frames: Option<(u32, u32)>| {
         stage.render("reach.tsx", "arm", |job| {
             job.props = Some(serde_json::json!({ "mode": mode }));
@@ -832,6 +840,11 @@ fn reach_and_look_at_pose_a_model_towards_a_point() {
     let moving = draw("move", 1, None).expect("renders");
     assert!(draw("move", 4, None).expect("renders") == moving, "the worker count changes the pixels");
     assert!(draw("move", 1, Some((2, 3))).expect("renders") == moving[2..], "a later start changes the pixels");
+    let curled = draw("chain", 1, None).expect("renders");
+    assert!(lit("tail", rest.0, rest.1), "the tail rests to the right");
+    assert!(pixel(&curled[2], raised.0, raised.1)[0] > 60, "the tip of a three bone chain lands on the target");
+    assert!(draw("chain", 4, None).expect("renders") == curled, "the worker count changes the pixels");
+    assert!(draw("chain", 1, Some((2, 3))).expect("renders") == curled[2..], "a later start changes the pixels");
     let Err(error) = draw("bad", 1, None) else { panic!("an unknown node fails the render") };
     assert!(error.contains("Mesh: model reach: the model has no node \"Paw\""), "{error}");
     let Err(rig) = draw("rig", 1, None) else { panic!("the fixture reports the rig") };

@@ -769,7 +769,6 @@ fn resample_polyline(points: &[Vec3], segments: usize) -> Vec<Vec3> {
 
 const WELD: f32 = 1e-5;
 
-/// Loop subdivision: corners keep their own texture coordinates, and coincident ones move as one point.
 pub(crate) fn subdivide(mesh: &Mesh, levels: u32) -> Mesh {
     let (mut points, mut at) = weld(&mesh.positions);
     let mut out = mesh.clone();

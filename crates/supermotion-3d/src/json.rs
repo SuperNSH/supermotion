@@ -2638,9 +2638,18 @@ fn parse_reach(value: Option<&Value>) -> Result<Vec<Reach>> {
                 target: vec3(fields.get("target"), "model reach target")?,
                 pole: pole.map(|pole| vec3(Some(pole), "model reach pole")).transpose()?,
                 weight: ik_weight(fields, "model reach weight")?,
+                chain: chain_length(fields.get("chain"))?,
             })
         })
         .collect()
+}
+
+fn chain_length(value: Option<&Value>) -> Result<u32> {
+    let Some(value) = value.filter(|value| !value.is_null()) else { return Ok(2) };
+    value
+        .as_u64()
+        .and_then(|chain| u32::try_from(chain).ok())
+        .ok_or_else(|| Error::new(format!("model reach chain must be a whole number, not {value}")))
 }
 
 fn parse_look_at(value: Option<&Value>) -> Result<Vec<LookAt>> {

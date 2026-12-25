@@ -8,6 +8,7 @@ pub struct Reach {
     pub target: Vec3,
     pub pole: Option<Vec3>,
     pub weight: f32,
+    pub chain: u32,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -23,6 +24,19 @@ pub(crate) fn check_weight(what: &str, weight: f32) -> Result<()> {
     } else {
         Err(Error::new(format!("{what} weight must be within 0..1, not {weight}")))
     }
+}
+
+const MAX_CHAIN: u32 = 32;
+const CCD_PASSES: usize = 64;
+
+pub(crate) fn check_chain(&Reach { chain, pole, .. }: &Reach) -> Result<()> {
+    if !(2..=MAX_CHAIN).contains(&chain) {
+        return Err(Error::new(format!("a model reach chain must be from 2 to {MAX_CHAIN}, not {chain}")));
+    }
+    if chain > 2 && pole.is_some() {
+        return Err(Error::new(format!("a model reach pole needs a chain of 2, not {chain}")));
+    }
+    Ok(())
 }
 
 pub(crate) fn about(pivot: Vec3, rotation: Quat) -> Mat4 {
@@ -56,4 +70,34 @@ pub(crate) fn two_bone([root, joint, end]: [Vec3; 3], goal: Vec3, pole: Option<V
     let cos = ((upper * upper + distance * distance - lower * lower) / (2.0 * upper * distance)).clamp(-1.0, 1.0);
     let bent = root + (dir * cos + side * (1.0 - cos * cos).sqrt()) * upper;
     [bent, root + dir * distance]
+}
+
+// why: glam's from_rotation_arc returns identity below an angle of about 5e-4 radians.
+pub(crate) fn nudge(from: Vec3, to: Vec3) -> Quat {
+    let (a, b) = (from.normalize_or_zero(), to.normalize_or_zero());
+    let w = 1.0 + a.dot(b);
+    if w > 1e-6 { Quat::from_vec4(a.cross(b).extend(w)).normalize() } else { turn(from, to) }
+}
+
+pub(crate) fn ccd(mut points: Vec<Vec3>, goal: Vec3) -> Vec<Vec3> {
+    let (root, end) = (points[0], points.len() - 1);
+    let lengths: Vec<f32> = points.windows(2).map(|bone| bone[0].distance(bone[1])).collect();
+    if goal.distance(root) >= lengths.iter().sum::<f32>()
+        && let Some(straight) = (goal - root).try_normalize()
+    {
+        for (at, length) in lengths.into_iter().enumerate() {
+            points[at + 1] = points[at] + straight * length;
+        }
+        return points;
+    }
+    for _ in 0..CCD_PASSES {
+        for pivot in (0..end).rev() {
+            let at = points[pivot];
+            let swing = nudge(points[end] - at, goal - at);
+            for point in &mut points[pivot + 1..] {
+                *point = at + swing * (*point - at);
+            }
+        }
+    }
+    points
 }
