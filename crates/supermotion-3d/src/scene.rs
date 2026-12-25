@@ -1888,11 +1888,13 @@ pub struct PathTrace {
     pub samples: u32,
     pub bounces: u32,
     pub seed: u32,
+    pub denoise: bool,
+    pub caustics: bool,
 }
 
 impl Default for PathTrace {
     fn default() -> Self {
-        Self { samples: 64, bounces: 4, seed: 0 }
+        Self { samples: 64, bounces: 4, seed: 0, denoise: false, caustics: false }
     }
 }
 

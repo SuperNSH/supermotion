@@ -1,10 +1,14 @@
 mod bvh;
+mod denoise;
+mod photons;
 
 use std::f32::consts::{PI, TAU};
 
 use glam::{Vec2, Vec3};
 
 use bvh::{Bvh, Hit, Ray};
+use denoise::{Guide, Pixel};
+use photons::Photons;
 
 use crate::error::{Error, Result};
 use crate::parallel;
@@ -14,7 +18,7 @@ use crate::render::{camera_basis, face_normal};
 use crate::scene::{
     AlphaMode, Blending, Camera, Dof, Light, LightKind, MAX_PATH_BOUNCES, Material, Object, PathTrace, Scene,
 };
-use crate::shade::{Lighting, RectArea, env_brdf, ggx, smith};
+use crate::shade::{Lighting, RectArea, charlie_d, env_brdf, ggx, sheen_vis, smith};
 use crate::surface_maps::SurfaceMap;
 use crate::world::World;
 
@@ -77,6 +81,7 @@ pub(crate) struct Tracer<'a> {
     bvh: Bvh,
     casts: Vec<bool>,
     backdrop: Backdrop<'a>,
+    photons: Option<Photons>,
 }
 
 impl<'a> Tracer<'a> {
@@ -99,33 +104,53 @@ impl<'a> Tracer<'a> {
             .filter(|light| !matches!(light.kind, LightKind::Ambient | LightKind::Hemisphere { .. }))
             .map(|light| light.cast_shadow)
             .collect();
-        Self { world, materials, lighting, faces, bvh, casts, backdrop }
+        Self { world, materials, lighting, faces, bvh, casts, backdrop, photons: None }
     }
 
-    pub(crate) fn render(&self, lens: &Lens, size: (u32, u32), settings: PathTrace, threads: usize) -> Vec<[f32; 4]> {
+    pub(crate) fn render(
+        &mut self,
+        lens: &Lens,
+        size: (u32, u32),
+        settings: PathTrace,
+        threads: usize,
+    ) -> Vec<[f32; 4]> {
+        self.photons = if settings.caustics { Photons::trace(self, settings.seed, threads) } else { None };
         let weight = 1.0 / settings.samples as f32;
         let rows = parallel::map(size.1 as usize, threads, |y| {
             (0..size.0)
                 .map(|x| {
                     let pixel = y as u32 * size.0 + x;
                     let mut sum = [0.0f32; 4];
+                    let mut guide = Guide::default();
                     for sample in 0..settings.samples {
                         let mut random = Random::new(settings.seed, pixel, sample);
                         let at = Vec2::new(x as f32 + random.next(), y as f32 + random.next());
                         let ndc = Vec2::new(at.x / size.0 as f32 * 2.0 - 1.0, 1.0 - at.y / size.1 as f32 * 2.0);
                         let legs = lens.legs(ndc, &mut random).into_iter().flatten();
-                        if let Some((light, coverage)) = self.path(legs, settings.bounces, &mut random) {
+                        let traced = self.path(legs, settings.bounces, &mut guide, &mut random);
+                        guide.observe(traced.map_or(Vec3::ZERO, |(light, _)| light));
+                        if let Some((light, coverage)) = traced {
                             sum = [sum[0] + light.x, sum[1] + light.y, sum[2] + light.z, sum[3] + coverage];
                         }
                     }
-                    sum.map(|channel| channel * weight)
+                    Pixel { color: sum.map(|channel| channel * weight), guide }
                 })
                 .collect::<Vec<_>>()
         });
-        rows.concat()
+        let pixels = rows.concat();
+        if settings.denoise {
+            return denoise::filter(&pixels, size, settings.samples, threads);
+        }
+        pixels.into_iter().map(|pixel| pixel.color).collect()
     }
 
-    fn path(&self, mut legs: impl Iterator<Item = Leg>, bounces: u32, random: &mut Random) -> Option<(Vec3, f32)> {
+    fn path(
+        &self,
+        mut legs: impl Iterator<Item = Leg>,
+        bounces: u32,
+        guide: &mut Guide,
+        random: &mut Random,
+    ) -> Option<(Vec3, f32)> {
         let (mut ray, mut near, mut reach) = legs.next()?;
         let mut light = Vec3::ZERO;
         let mut throughput = Vec3::ONE;
@@ -134,9 +159,11 @@ impl<'a> Tracer<'a> {
         let (mut scattered, mut interfaces) = (0, 0);
         let mut primary = true;
         let (mut bent, mut transmitted) = (false, true);
+        let (mut focused, mut travelled) = (false, 0.0);
         loop {
             let hit = self.visible(&ray, near, reach, primary, random);
-            light += throughput * self.rect_lights(&ray, near, hit.as_ref().map_or(reach, |point| point.t), arrival);
+            let far = hit.as_ref().map_or(reach, |point| point.t);
+            light += throughput * self.rect_lights(&ray, near, far, arrival, focused && self.photons.is_some());
             let Some(point) = hit else {
                 if primary && let Some(next) = legs.next() {
                     (ray, near, reach) = next;
@@ -183,18 +210,27 @@ impl<'a> Tracer<'a> {
                             Arrival::Scatter(..) | Arrival::Bent if crossed => Arrival::Bent,
                             _ => Arrival::Mirror,
                         };
+                        travelled += point.t;
                         ray = next;
                         bent |= crossed;
+                        focused |= crossed && point.solid && scattered > 0;
                         transmitted &= crossed || (point.solid && point.back);
                     }
                 }
             } else {
+                if scattered == 0 {
+                    guide.surface(&point, travelled + point.t);
+                }
+                focused = false;
                 if scattered == bounces {
                     return Some((light, 1.0));
                 }
                 scattered += 1;
                 transmitted = false;
                 light += throughput * self.direct(&point, random);
+                if let Some(photons) = &self.photons {
+                    light += throughput * photons.gather(&point);
+                }
                 let Some(bounce) = point.bounce(random) else { return Some((light, 1.0)) };
                 fill = throughput * bounce.matte;
                 throughput *= bounce.weight;
@@ -205,11 +241,12 @@ impl<'a> Tracer<'a> {
         }
     }
 
-    fn rect_lights(&self, ray: &Ray, near: f32, far: f32, arrival: Arrival) -> Vec3 {
+    fn rect_lights(&self, ray: &Ray, near: f32, far: f32, arrival: Arrival, photographed: bool) -> Vec3 {
         if matches!(arrival, Arrival::Camera | Arrival::Bent) {
             return Vec3::ZERO;
         }
-        (0..self.casts.len()).filter_map(|index| self.lighting.rect_light(index)).fold(Vec3::ZERO, |sum, rect| {
+        let lamps = (0..self.casts.len()).filter(|&index| !(photographed && self.casts[index]));
+        lamps.filter_map(|index| self.lighting.rect_light(index)).fold(Vec3::ZERO, |sum, rect| {
             let facing = -ray.direction.dot(rect.forward);
             if facing <= 0.0 {
                 return sum;
@@ -277,7 +314,7 @@ impl<'a> Tracer<'a> {
         let mut near = 0.0;
         while through != Vec3::ZERO {
             let Some(point) = self.visible(ray, near, far, false, random) else { break };
-            through *= point.shadow_tint(ray);
+            through *= if point.solid && self.photons.is_some() { Vec3::ZERO } else { point.shadow_tint(ray) };
             near = point.t;
         }
         through
@@ -345,6 +382,14 @@ impl<'a> Tracer<'a> {
             solid: material.transmission > 0.0 && material.thickness > 0.0,
             transmission: 0.0,
             tint: albedo,
+            triangle: hit.triangle,
+            coat: 0.0,
+            coat_alpha: 0.0,
+            coat_normal: facing,
+            sheen: Vec3::ZERO,
+            sheen_color: 0.0,
+            sheen_inv_alpha: 0.0,
+            frost: 0.0,
         };
         if material.unlit {
             return Some(point);
@@ -362,6 +407,22 @@ impl<'a> Tracer<'a> {
         if normal.dot(view) > 0.0 {
             point.normal = normal;
         }
+        let coat_normal = match material.surface_map(SurfaceMap::ClearcoatNormal) {
+            Some(map) => {
+                let uvs = vertices.map(|vertex| if map.uv_set == 0 { vertex.uv } else { vertex.uv1 });
+                let shading = if back { -smooth } else { smooth };
+                perturb_normal(&vertices, uvs, shading, sample_map(map).truncate(), material.clearcoat_normal_scale)
+            }
+            None if material.smooth_clearcoat => {
+                if back {
+                    -smooth
+                } else {
+                    smooth
+                }
+            }
+            None => point.normal,
+        };
+        point.coat_normal = if coat_normal.dot(view) > 0.0 { coat_normal } else { point.normal };
         let mut metalness = material.metalness;
         let mut roughness = material.roughness;
         if let Some(map) = &material.roughness_map {
@@ -384,6 +445,21 @@ impl<'a> Tracer<'a> {
         point.f0 = ((specular_color * material.f0()).min(Vec3::ONE) * specular).lerp(albedo, metalness);
         point.f90 = 1.0 - (1.0 - specular) * (1.0 - metalness);
         point.roughness = roughness.clamp(0.04, 1.0);
+        point.frost = if roughness > SMOOTH_GLASS { point.roughness } else { 0.0 };
+        let scaled = |value: f32, map: SurfaceMap, channel: usize| texel(map).map_or(value, |t| value * t[channel]);
+        point.coat = scaled(material.clearcoat, SurfaceMap::Clearcoat, 0).clamp(0.0, 1.0);
+        let coat_roughness = scaled(material.clearcoat_roughness, SurfaceMap::ClearcoatRoughness, 1).clamp(0.04, 1.0);
+        point.coat_alpha = (coat_roughness * coat_roughness).max(1e-3);
+        let sheen = material.sheen.clamp(0.0, 1.0);
+        if sheen > 0.0 {
+            let color = texel(SurfaceMap::SheenColor)
+                .map_or(material.sheen_color, |texel| material.sheen_color * texel.truncate())
+                .max(Vec3::ZERO);
+            let width = scaled(material.sheen_roughness, SurfaceMap::SheenRoughness, 3).clamp(0.04, 1.0);
+            point.sheen = color * sheen;
+            point.sheen_color = sheen * color.max_element().min(1.0);
+            point.sheen_inv_alpha = 1.0 / (width * width).max(0.0016);
+        }
         let transmission =
             texel(SurfaceMap::Transmission).map_or(material.transmission, |texel| material.transmission * texel.x);
         point.transmission = (transmission * (1.0 - metalness)).clamp(0.0, 1.0);
@@ -433,6 +509,14 @@ struct Point<'a> {
     solid: bool,
     transmission: f32,
     tint: Vec3,
+    triangle: u32,
+    coat: f32,
+    coat_alpha: f32,
+    coat_normal: Vec3,
+    sheen: Vec3,
+    sheen_color: f32,
+    sheen_inv_alpha: f32,
+    frost: f32,
 }
 
 impl Point<'_> {
@@ -463,18 +547,32 @@ impl Point<'_> {
         if self.solid && self.back { attenuation(self.material, self.t) * tint } else { tint }
     }
 
+    fn facet(&self, random: &mut Random) -> Vec3 {
+        if self.frost <= 0.0 {
+            return self.normal;
+        }
+        let facet = around(self.normal, ggx_cosine(self.frost * self.frost, random.next()), random.next() * TAU);
+        if facet.dot(self.view) > 0.0 { facet } else { self.normal }
+    }
+
     fn refract(&self, ray: &Ray, random: &mut Random) -> Pass {
-        let cosine = self.normal.dot(self.view).clamp(0.0, 1.0);
+        let normal = self.facet(random);
+        let cosine = normal.dot(self.view).clamp(0.0, 1.0);
         let eta = if self.back { self.material.ior } else { 1.0 / self.material.ior };
-        let bent = ray.direction.refract(self.normal, eta);
-        let outer = if self.solid && self.back { bent.dot(self.normal).abs() } else { cosine };
+        let bent = ray.direction.refract(normal, eta);
+        let outer = if self.solid && self.back { bent.dot(normal).abs() } else { cosine };
         let reflectance = if self.solid && bent == Vec3::ZERO { 1.0 } else { self.glass_reflectance(outer) };
         if random.next() < reflectance {
-            let direction = ray.direction.reflect(self.normal).normalize_or(self.geometric);
+            let direction = ray.direction.reflect(normal).normalize_or(self.geometric);
             return Pass::Turned(Ray { origin: self.lifted(), direction }, Vec3::ONE, false);
         }
         if !self.solid {
-            return Pass::Straight(self.tint);
+            if self.frost <= 0.0 {
+                return Pass::Straight(self.tint);
+            }
+            let scattered = ray.direction.reflect(normal).reflect(self.normal).normalize_or(ray.direction);
+            let origin = self.position - self.offset();
+            return Pass::Turned(Ray { origin, direction: scattered }, self.tint, true);
         }
         let tint = if self.back { Vec3::ONE } else { self.tint };
         let origin = self.position - self.offset();
@@ -483,9 +581,25 @@ impl Point<'_> {
 
     fn lobes(&self) -> (f32, f32) {
         let nv = self.normal.dot(self.view).max(1e-4);
-        let luminance = Vec3::new(0.2126, 0.7152, 0.0722);
         let fresnel = self.fresnel(nv);
-        (fresnel.dot(luminance), ((Vec3::ONE - fresnel) * self.diffuse).dot(luminance))
+        let matte = luminance((Vec3::ONE - fresnel) * self.diffuse) + luminance(self.sheen);
+        (luminance(fresnel), matte)
+    }
+
+    fn coat_fresnel(&self, cosine: f32) -> f32 {
+        (0.04 + 0.96 * (1.0 - cosine).clamp(0.0, 1.0).powi(5)) * self.coat
+    }
+
+    fn coat_share(&self) -> f32 {
+        if self.coat <= 0.0 {
+            return 0.0;
+        }
+        let (glossy, matte) = self.lobes();
+        if glossy + matte <= 0.0 {
+            return 1.0;
+        }
+        let coat = self.coat_fresnel(self.coat_normal.dot(self.view).max(1e-4));
+        (coat / (coat + glossy + matte)).clamp(0.25 * self.coat, 0.75)
     }
 
     fn glossy_share(&self) -> f32 {
@@ -507,32 +621,52 @@ impl Point<'_> {
         let brdf = env_brdf(self.roughness, nv);
         let compensation = Vec3::ONE + self.f0 * (1.0 / (brdf.x + brdf.y).clamp(1e-4, 1.0) - 1.0);
         let share = self.glossy_share();
-        Reflected {
+        let mut reflected = Reflected {
             specular: fresnel * compensation * (ggx(nh, alpha2) * smith(nl, nv, alpha2)),
             diffuse: (Vec3::ONE - fresnel) * self.diffuse / PI,
             density: share * ggx(nh, alpha2) * nh / (4.0 * vh) + (1.0 - share) * nl / PI,
+        };
+        if self.sheen != Vec3::ZERO {
+            let rim = (1.0 - nv).powi(3);
+            let kept = 1.0 - 0.15 * self.sheen_color * rim;
+            let cloth = self.sheen * (charlie_d(nh, self.sheen_inv_alpha) * sheen_vis(nl, nv) + 0.25 * rim / PI);
+            reflected.specular *= kept;
+            reflected.diffuse = reflected.diffuse * kept + cloth;
         }
+        if self.coat > 0.0 {
+            let (coat_nl, coat_nv) = (self.coat_normal.dot(direction), self.coat_normal.dot(view).max(1e-4));
+            let coat_nh = self.coat_normal.dot(half).max(0.0);
+            let coat_alpha2 = self.coat_alpha * self.coat_alpha;
+            let coat = self.coat_fresnel(vh);
+            let gloss = coat * ggx(coat_nh, coat_alpha2) * smith(coat_nl, coat_nv, coat_alpha2);
+            let base = 1.0 - coat;
+            reflected.specular *= base;
+            reflected.diffuse *= base;
+            reflected.specular += Vec3::splat(gloss * coat_nl.max(0.0) / nl.max(1e-4));
+            let chosen = self.coat_share();
+            reflected.density =
+                (1.0 - chosen) * reflected.density + chosen * ggx(coat_nh, coat_alpha2) * coat_nh / (4.0 * vh);
+        }
+        reflected
     }
 
     fn bounce(&self, random: &mut Random) -> Option<Bounce> {
         let (normal, view) = (self.normal, self.view);
         let (glossy, matte) = self.lobes();
-        if glossy + matte <= 0.0 {
+        if glossy + matte <= 0.0 && self.coat <= 0.0 {
             return None;
         }
         let alpha = (self.roughness * self.roughness).max(1e-3);
         let pick = random.next();
         let (u, turn) = (random.next(), random.next() * TAU);
-        let tangent = normal.any_orthonormal_vector();
-        let around = |cosine: f32| {
-            let sine = (1.0 - cosine * cosine).max(0.0).sqrt();
-            (tangent * turn.cos() + normal.cross(tangent) * turn.sin()) * sine + normal * cosine
-        };
-        let direction = if pick < self.glossy_share() {
-            let half = around(((1.0 - u) / (1.0 + (alpha * alpha - 1.0) * u)).sqrt());
-            2.0 * view.dot(half) * half - view
+        let coated = self.coat_share();
+        let mirrored = |half: Vec3| 2.0 * view.dot(half) * half - view;
+        let direction = if pick < coated {
+            mirrored(around(self.coat_normal, ggx_cosine(self.coat_alpha, u), turn))
+        } else if (pick - coated) / (1.0 - coated) < self.glossy_share() {
+            mirrored(around(normal, ggx_cosine(alpha, u), turn))
         } else {
-            around((1.0 - u).sqrt())
+            around(normal, (1.0 - u).sqrt(), turn)
         }
         .try_normalize()?;
         let nl = normal.dot(direction);
@@ -548,6 +682,22 @@ impl Point<'_> {
             density: reflected.density,
         })
     }
+}
+
+const SMOOTH_GLASS: f32 = 0.05;
+
+fn luminance(color: Vec3) -> f32 {
+    color.dot(Vec3::new(0.2126, 0.7152, 0.0722))
+}
+
+fn around(axis: Vec3, cosine: f32, turn: f32) -> Vec3 {
+    let tangent = axis.any_orthonormal_vector();
+    let sine = (1.0 - cosine * cosine).max(0.0).sqrt();
+    (tangent * turn.cos() + axis.cross(tangent) * turn.sin()) * sine + axis * cosine
+}
+
+fn ggx_cosine(alpha: f32, u: f32) -> f32 {
+    ((1.0 - u) / (1.0 + (alpha * alpha - 1.0) * u)).sqrt()
 }
 
 fn solid_angle_density(rect: &RectArea, distance2: f32, facing: f32) -> f32 {

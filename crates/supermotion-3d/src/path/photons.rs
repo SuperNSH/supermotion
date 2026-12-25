@@ -1,0 +1,205 @@
+use std::collections::HashMap;
+use std::f32::consts::{PI, TAU};
+use std::ops::Range;
+
+use glam::Vec3;
+
+use super::bvh::Ray;
+use super::{Pass, Point, Random, Tracer, around};
+use crate::parallel;
+use crate::refraction::attenuation;
+use crate::scene::MAX_PATH_BOUNCES;
+
+const PER_LIGHT: usize = 200_000;
+const CHUNK: usize = 4096;
+const RADIUS_SHARE: f32 = 1.0 / 40.0;
+
+struct Caster {
+    faces: Range<u32>,
+    center: Vec3,
+    radius: f32,
+}
+
+#[derive(Clone, Copy)]
+struct Photon {
+    position: Vec3,
+    normal: Vec3,
+    from: Vec3,
+    power: Vec3,
+}
+
+pub(super) struct Photons {
+    radius: f32,
+    cells: HashMap<[i32; 3], Range<usize>>,
+    photons: Vec<Photon>,
+}
+
+fn casters(tracer: &Tracer) -> Vec<Caster> {
+    let mut first = 0;
+    let mut casters = Vec::new();
+    for part in &tracer.world.parts {
+        let faces = first..first + part.corners.len() as u32;
+        first = faces.end;
+        let material = &tracer.materials[part.material as usize];
+        let center = (part.bounds[0] + part.bounds[1]) * 0.5;
+        let radius = (part.bounds[1] - part.bounds[0]).length() * 0.5;
+        if !material.unlit && material.transmission > 0.0 && material.thickness > 0.0 && radius > 0.0 {
+            casters.push(Caster { faces, center, radius });
+        }
+    }
+    casters
+}
+
+fn cell(position: Vec3, size: f32) -> [i32; 3] {
+    (position / size).floor().to_array().map(|axis| axis as i32)
+}
+
+impl Photons {
+    pub(super) fn trace(tracer: &Tracer, seed: u32, threads: usize) -> Option<Self> {
+        let casters = casters(tracer);
+        let surface: f32 = casters.iter().map(|caster| caster.radius * caster.radius).sum();
+        let radius = casters.iter().map(|caster| caster.radius).reduce(f32::min)? * RADIUS_SHARE;
+        let [low, high] = tracer.world.parts.iter().fold([Vec3::INFINITY, Vec3::NEG_INFINITY], |[low, high], part| {
+            [low.min(part.bounds[0]), high.max(part.bounds[1])]
+        });
+        let span = (high - low).length();
+        let mut photons = Vec::new();
+        let mut stream = 0u32;
+        for (light, _) in tracer.casts.iter().enumerate().filter(|(_, casts)| **casts) {
+            for caster in &casters {
+                let count = (PER_LIGHT as f32 * (caster.radius * caster.radius / surface)).ceil() as usize;
+                let chunks = parallel::map(count.div_ceil(CHUNK), threads, |chunk| {
+                    (chunk * CHUNK..count.min((chunk + 1) * CHUNK))
+                        .filter_map(|index| {
+                            let mut random = Random::new(!seed, u32::MAX - stream, index as u32);
+                            let (ray, emission) = emit(tracer, light, caster, span, &mut random)?;
+                            follow(tracer, ray, (light, emission), caster, count, &mut random)
+                        })
+                        .collect::<Vec<_>>()
+                });
+                photons.extend(chunks.into_iter().flatten());
+                stream += 1;
+            }
+        }
+        photons.sort_by_key(|photon| cell(photon.position, radius));
+        let mut cells = HashMap::new();
+        let mut start = 0;
+        for run in photons.chunk_by(|a, b| cell(a.position, radius) == cell(b.position, radius)) {
+            cells.insert(cell(run[0].position, radius), start..start + run.len());
+            start += run.len();
+        }
+        Some(Self { radius, cells, photons })
+    }
+
+    pub(super) fn gather(&self, point: &Point) -> Vec3 {
+        let [x, y, z] = cell(point.position, self.radius);
+        let reach = self.radius * self.radius;
+        let mut sum = Vec3::ZERO;
+        for key in (-1..=1).flat_map(|i| (-1..=1).flat_map(move |j| (-1..=1).map(move |k| [x + i, y + j, z + k]))) {
+            let Some(run) = self.cells.get(&key) else { continue };
+            for photon in &self.photons[run.clone()] {
+                let offset = photon.position - point.position;
+                let distance = offset.length_squared();
+                if distance >= reach
+                    || photon.normal.dot(point.geometric) < 0.7
+                    || offset.dot(point.geometric).abs() > self.radius * 0.25
+                    || point.normal.dot(photon.from) <= 0.0
+                {
+                    continue;
+                }
+                let reflected = point.reflected(photon.from);
+                sum += (reflected.specular + reflected.diffuse) * photon.power * (1.0 - distance / reach);
+            }
+        }
+        sum * (2.0 / (PI * reach))
+    }
+}
+
+enum Emission {
+    Sun { area: f32 },
+    Lamp { solid_angle: f32 },
+    Panel(Vec3),
+}
+
+fn toward_sphere(from: Vec3, caster: &Caster, random: &mut Random) -> (Vec3, f32) {
+    let offset = caster.center - from;
+    let distance = offset.length();
+    let widest =
+        if distance > caster.radius { (1.0 - (caster.radius / distance).powi(2)).max(0.0).sqrt() } else { -1.0 };
+    let cosine = 1.0 - random.next() * (1.0 - widest);
+    let direction = around(offset.normalize_or(Vec3::Y), cosine, random.next() * TAU);
+    (direction, TAU * (1.0 - widest))
+}
+
+fn emit(tracer: &Tracer, light: usize, caster: &Caster, span: f32, random: &mut Random) -> Option<(Ray, Emission)> {
+    if let Some(rect) = tracer.lighting.rect_light(light) {
+        let across = rect.right * ((random.next() * 2.0 - 1.0) * rect.half_width);
+        let along = rect.up * ((random.next() * 2.0 - 1.0) * rect.half_height);
+        let origin = rect.position + across + along;
+        let (direction, solid_angle) = toward_sphere(origin, caster, random);
+        let facing = direction.dot(rect.forward);
+        let area = 4.0 * rect.half_width * rect.half_height;
+        let power = rect.radiance * (facing * area * solid_angle);
+        return (facing > 0.0).then_some((Ray { origin, direction }, Emission::Panel(power)));
+    }
+    if let Some(origin) = tracer.lighting.lamp_position(light) {
+        let (direction, solid_angle) = toward_sphere(origin, caster, random);
+        return Some((Ray { origin, direction }, Emission::Lamp { solid_angle }));
+    }
+    let (to_light, _, _) = tracer.lighting.delta_light(light, caster.center)?;
+    let (distance, turn) = (caster.radius * random.next().sqrt(), random.next() * TAU);
+    let (side, up) = to_light.any_orthonormal_pair();
+    let origin = caster.center + (side * turn.cos() + up * turn.sin()) * distance + to_light * span;
+    let area = PI * caster.radius * caster.radius;
+    Some((Ray { origin, direction: -to_light }, Emission::Sun { area }))
+}
+
+fn follow(
+    tracer: &Tracer,
+    mut ray: Ray,
+    (light, emission): (usize, Emission),
+    caster: &Caster,
+    count: usize,
+    random: &mut Random,
+) -> Option<Photon> {
+    let mut point = tracer.visible(&ray, 0.0, f32::INFINITY, false, random)?;
+    if !caster.faces.contains(&point.triangle) {
+        return None;
+    }
+    let lit = |position: Vec3| tracer.lighting.delta_light(light, position).map(|(_, _, radiance)| radiance);
+    let mut power = match emission {
+        Emission::Sun { area } => lit(point.position)? * area,
+        Emission::Lamp { solid_angle } => lit(point.position)? * (point.t * point.t * solid_angle),
+        Emission::Panel(power) => power,
+    } / count as f32;
+    let mut focused = false;
+    let mut interfaces = 0;
+    loop {
+        if point.back && point.solid {
+            power *= attenuation(point.material, point.t);
+        }
+        let mut near = 0.0;
+        if point.transmission > 0.0 && random.next() < point.transmission && interfaces < MAX_PATH_BOUNCES {
+            interfaces += 1;
+            match point.refract(&ray, random) {
+                Pass::Straight(tint) => {
+                    power *= tint;
+                    near = point.t;
+                }
+                Pass::Turned(next, tint, crossed) => {
+                    power *= tint;
+                    focused |= crossed && point.solid;
+                    ray = next;
+                }
+            }
+        } else {
+            return focused.then_some(Photon {
+                position: point.position,
+                normal: point.geometric,
+                from: -ray.direction,
+                power,
+            });
+        }
+        point = tracer.visible(&ray, near, f32::INFINITY, false, random)?;
+    }
+}

@@ -501,3 +501,191 @@ fn plane_at(z: f32, material: Material) -> Result<Object> {
     let depth = 5.0 - z;
     plane(depth, Mat4::from_translation(Vec3::new(-depth * 0.5, 0.0, z)), material)
 }
+
+fn noisy_room(samples: u32) -> Result<Scene> {
+    let floor = plane(8.0, Mat4::from_rotation_x(-std::f32::consts::FRAC_PI_2), lambert(0.8))?;
+    let mut red = lambert(0.8);
+    red.color = Vec4::new(0.8, 0.1, 0.1, 1.0);
+    let ball = object(primitive("sphere", &[0.7])?, Mat4::from_translation(Vec3::Y * 0.7), red);
+    let lamp = object(primitive("sphere", &[0.5])?, Mat4::from_translation(Vec3::new(2.0, 1.5, 1.0)), {
+        let mut glow = emitter(Vec3::splat(6.0));
+        glow.double_sided = true;
+        glow
+    });
+    let mut scene = traced(vec![floor, ball, lamp], samples, 3);
+    scene.camera.position = Vec3::new(0.0, 3.0, 5.0);
+    scene.camera.target = Vec3::new(0.0, 0.3, 0.0);
+    Ok(scene)
+}
+
+fn error_against(image: &Image, reference: &Image) -> f32 {
+    let total: f32 = image.rgba.iter().zip(&reference.rgba).map(|(&a, &b)| (f32::from(a) - f32::from(b)).powi(2)).sum();
+    (total / image.rgba.len() as f32).sqrt()
+}
+
+#[test]
+fn denoise_brings_a_grainy_frame_closer_to_the_converged_one() -> Result<()> {
+    let reference = render(&noisy_room(1024)?, 64, 48, 8)?;
+    let mut scene = noisy_room(16)?;
+    let grainy = render(&scene, 64, 48, 4)?;
+    if let Some(settings) = &mut scene.path {
+        settings.denoise = true;
+    }
+    let smooth = render(&scene, 64, 48, 4)?;
+    assert_eq!(smooth, render(&scene, 64, 48, 1)?);
+    let (before, after) = (error_against(&grainy, &reference), error_against(&smooth, &reference));
+    assert!(after < before * 0.7, "grain {before}, denoised {after}");
+    Ok(())
+}
+
+#[test]
+fn denoise_keeps_a_noise_free_picture_on_a_surface() -> Result<()> {
+    let checks: Vec<u8> = [255u8, 255, 255, 255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255, 255].to_vec();
+    let mut picture = Material::default();
+    picture.color = Vec4::new(0.0, 0.0, 0.0, 1.0);
+    picture.specular = 0.0;
+    picture.emissive = Vec3::ONE;
+    let mut nearest = Texture::from_srgb_rgba8(2, 2, &checks)?;
+    nearest.filter = supermotion_3d::TextureFilter::Nearest;
+    picture.emissive_map = Some(Arc::new(nearest));
+    let mut scene = traced(vec![plane(3.0, Mat4::IDENTITY, picture)?], 16, 1);
+    let plain = render(&scene, 48, 48, 4)?;
+    if let Some(settings) = &mut scene.path {
+        settings.denoise = true;
+    }
+    let denoised = render(&scene, 48, 48, 4)?;
+    for (x, y) in [(20, 20), (28, 20), (23, 24), (25, 24)] {
+        assert_eq!(pixel(&denoised, x, y), pixel(&plain, x, y), "at {x},{y}");
+    }
+    Ok(())
+}
+
+fn against_the_rasteriser(material: Material, lamp: Vec3) -> Result<(f32, f32)> {
+    let mut scene = traced(vec![plane(6.0, Mat4::IDENTITY, material)?], 512, 1);
+    scene.lights = vec![light(LightKind::Directional, lamp, 2.0)];
+    let path = linear(&render(&scene, 17, 17, 4)?, 8, 8);
+    scene.path = None;
+    scene.antialias = 1;
+    Ok((path, linear(&render(&scene, 17, 17, 1)?, 8, 8)))
+}
+
+#[test]
+fn clearcoat_and_sheen_match_the_rasteriser_under_a_lamp() -> Result<()> {
+    let base = lambert(0.05);
+    let mut coated = base.clone();
+    coated.clearcoat = 1.0;
+    coated.clearcoat_roughness = 0.3;
+    let mut velvet = base.clone();
+    velvet.sheen = 1.0;
+    velvet.sheen_roughness = 0.8;
+    let (mirrored, grazing) = (Vec3::new(0.3, 0.0, 2.0), Vec3::new(2.0, 0.0, 0.5));
+    for (name, material, lamp) in [("clearcoat", coated, mirrored), ("sheen", velvet, grazing)] {
+        let bare = against_the_rasteriser(base.clone(), lamp)?.0;
+        let (path, raster) = against_the_rasteriser(material, lamp)?;
+        assert!(path > bare + 0.01, "{name} adds light: {path} over {bare}");
+        assert!((path - raster).abs() < 0.015, "{name}: path {path}, raster {raster}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_clearcoat_mirrors_the_sky_over_a_black_base() -> Result<()> {
+    let mut coated = lambert(0.0);
+    coated.clearcoat = 1.0;
+    coated.clearcoat_roughness = 0.04;
+    let scene = under_sky(traced(vec![plane(4.0, Mat4::IDENTITY, coated)?], 512, 1), vec![Vec3::ONE; 8], 4, 2)?;
+    let got = linear(&render(&scene, 9, 9, 4)?, 4, 4);
+    assert!((got - 0.04).abs() < 0.008, "{got}");
+    Ok(())
+}
+
+#[test]
+fn rough_glass_blurs_what_is_behind_it() -> Result<()> {
+    let half = |x: f32, color: Vec3| plane(4.0, Mat4::from_translation(Vec3::new(x, 0.0, -2.0)), emitter(color));
+    let seen = |roughness: f32, thickness: f32| -> Result<Image> {
+        let mut pane = glass(thickness);
+        pane.roughness = roughness;
+        let body = if thickness > 0.0 {
+            object(primitive("box", &[3.0, 3.0, thickness])?, Mat4::IDENTITY, pane)
+        } else {
+            plane(3.0, Mat4::IDENTITY, pane)?
+        };
+        render(&traced(vec![half(-2.0, Vec3::X)?, half(2.0, Vec3::Y)?, body], 256, 1), 33, 33, 4)
+    };
+    for thickness in [0.0, 0.2] {
+        let (smooth, rough) = (seen(0.0, thickness)?, seen(0.5, thickness)?);
+        assert!(rgb(&smooth, 14, 16).y < 0.02, "{}", rgb(&smooth, 14, 16));
+        assert!(rgb(&rough, 14, 16).y > 0.1, "{}", rgb(&rough, 14, 16));
+        assert_eq!(smooth, seen(0.05, thickness)?);
+    }
+    Ok(())
+}
+
+fn over_floor(body: Object, caustics: bool) -> Result<Scene> {
+    let floor = plane(8.0, Mat4::from_rotation_x(-std::f32::consts::FRAC_PI_2), lambert(0.5))?;
+    let mut scene = traced(vec![floor, body], 64, 1);
+    scene.lights = vec![light(LightKind::Directional, Vec3::Y, 1.0)];
+    scene.camera.position = Vec3::new(0.0, 1.2, 6.0);
+    scene.camera.target = Vec3::ZERO;
+    if let Some(settings) = &mut scene.path {
+        settings.caustics = caustics;
+    }
+    Ok(scene)
+}
+
+#[test]
+fn a_glass_ball_focuses_the_light_under_it() -> Result<()> {
+    let ball = || -> Result<Object> {
+        Ok(object(primitive("sphere", &[1.0])?, Mat4::from_translation(Vec3::Y * 1.6), glass(2.0)))
+    };
+    let open = linear(&render(&over_floor(ball()?, false)?, 33, 33, 4)?, 2, 28);
+    let flat = linear(&render(&over_floor(ball()?, false)?, 33, 33, 4)?, 16, 16);
+    let scene = over_floor(ball()?, true)?;
+    let image = render(&scene, 33, 33, 4)?;
+    assert_eq!(image, render(&scene, 33, 33, 1)?);
+    let focused = linear(&image, 16, 16);
+    assert!(flat < open * 1.05 && focused > open * 2.0, "open {open}, straight {flat}, focused {focused}");
+    Ok(())
+}
+
+#[test]
+fn a_flat_slab_passes_the_same_light_with_and_without_caustics() -> Result<()> {
+    let slab = || -> Result<Object> {
+        let off_centre = Mat4::from_translation(Vec3::new(5.0, 3.0, 5.0));
+        Ok(object(primitive("box", &[14.0, 0.2, 14.0])?, off_centre, glass(0.2)))
+    };
+    for kind in [LightKind::Directional, LightKind::Point, LightKind::RectArea { width: 0.5, height: 0.5 }] {
+        let seen = |caustics: bool| -> Result<f32> {
+            let mut scene = over_floor(slab()?, caustics)?;
+            let intensity = match kind {
+                LightKind::Directional => 1.0,
+                LightKind::Point => 20.0,
+                _ => 60.0,
+            };
+            scene.lights = vec![light(kind, Vec3::new(0.0, 4.0, 0.0), intensity)];
+            if let LightKind::RectArea { .. } = kind {
+                scene.lights[0].target = Vec3::ZERO;
+            }
+            if let Some(settings) = &mut scene.path {
+                settings.samples = 256;
+            }
+            Ok(linear(&render(&scene, 17, 17, 4)?, 8, 8))
+        };
+        let (straight, traced) = (seen(false)?, seen(true)?);
+        assert!(straight > 0.1 && (traced - straight).abs() < straight * 0.1, "{kind:?}: {straight} {traced}");
+    }
+    Ok(())
+}
+
+#[test]
+fn caustics_change_nothing_without_solid_glass() -> Result<()> {
+    let mut scene = noisy_scene()?;
+    scene.lights = vec![light(LightKind::Point, Vec3::new(-2.0, 2.0, 1.0), 4.0)];
+    scene.objects.push(plane(1.0, Mat4::from_translation(Vec3::Z * 1.5), glass(0.0))?);
+    let plain = render(&scene, 40, 30, 2)?;
+    if let Some(settings) = &mut scene.path {
+        settings.caustics = true;
+    }
+    assert_eq!(plain, render(&scene, 40, 30, 2)?);
+    Ok(())
+}
