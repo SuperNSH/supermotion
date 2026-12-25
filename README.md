@@ -212,7 +212,7 @@ frames at 1 and 4 painter threads and from a later start frame.
 | `--size SPEC` | - | Output size `720p`, `1080p`, `4k` or `WxH` keeping proportions; conflicts with `--scale`. |
 | `--draft` | off | Half size (rounded to even pixels for 4:2:0) and fastest software encoder settings. |
 | `--fps N` | composition's | Overrides the composition's fps. The number of frames stays, so the video gets shorter or longer, and `useVideoConfig().fps` is N. |
-| `--props JSON` | - | A JSON object merged over the composition's `defaultProps`, or `@file.json` to read it from a file. |
+| `--props JSON` | - | A JSON object merged over the composition's `defaultProps`, or `@file.json` to read it from a file. A key that looks like a misspelled field of the composition's `schema` gives a warning with the nearest name. |
 | `--frame-hashes PATH` | - | Write a blake3 hash of every frame's RGBA, for determinism checks. |
 | `--timings PATH` | - | Write JSON stage timings (`bundle_ms`, `audio_prepass_ms`, `step_ms`, `paint_ms`, `encode_ms`, `total_ms`, `bake_ms`), `bake_cached` (bakes read back instead of run) and frame/cache counts to `PATH`. |
 | `--cache [DIR]` | off; `.supermotion/cache/segments` without `DIR` | Keep the encoded segments of `--segments` renders in `DIR` and reuse those whose code, props, files, fonts and renderer have not changed. An interrupted render keeps its finished segments. |
@@ -277,7 +277,7 @@ Renders at reduced scale (default `0.25`) and flags clipped, tiny or overlapping
 
 ### `supermotion timeline <entry> [--composition ID] [--props JSON] [--json]`
 
-Prints the size, frame rate and length, each `<Sequence>` scene (number, name, frame and second range) and each `<Audio>` and `<Video>` clip (path, range, gain, pan, rate).
+Prints the size, frame rate and length, each `<Sequence>` scene (number, name, frame and second range) and each `<Audio>` and `<Video>` clip (path, range, gain, pan, rate). A fade or a volume curve shows its lowest and highest gain; in `--json`, `gain` is the highest and `envelope` lists `[seconds, gain]` points from the start of the clip.
 
 ### `supermotion capture <url|file.html> -o <dir> [--width 1440] [--height 2600] [--full-page] [--browser PATH] [--timeout 30]`
 

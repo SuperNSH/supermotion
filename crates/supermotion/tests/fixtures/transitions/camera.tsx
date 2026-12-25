@@ -94,7 +94,7 @@ const CAMERA_CASES = {
   ),
   "trail-shared": () => {
     const shared = <Ball speed={8} top={60} />;
-    return <Plain><Trail layers={3} lag={4}>{shared}</Trail></Plain>;
+    return <Plain><Trail layers={3} lag={4}><Bar />{shared}</Trail></Plain>;
   },
   "motion-blur-function": () => <Plain><MotionBlurTrail samples={4} shutterAngle={360}>{() => <Late />}</MotionBlurTrail></Plain>,
   "motion-blur-element": () => <Plain><MotionBlurTrail samples={4} shutterAngle={360}><Late /></MotionBlurTrail></Plain>,

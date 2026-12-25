@@ -218,13 +218,15 @@ function shiftedFrame(parent: FrameInfo, shift: number): FrameInfo {
 const FULL: ViewStyle = { position: "absolute", left: 0, top: 0, width: "100%", height: "100%" };
 
 function ownContent(component: string, children: () => CopiedContent | undefined): (copy: number) => CopiedContent {
-  const drawn: unknown[] = [];
+  const copyOf = new WeakMap<object, number>();
   const checked = <T,>(copy: number, content: T): T => {
-    const isShared = drawn.some((other, index) => index !== copy && other === content);
-    if (isShared && typeof content === "object" && content !== null) {
-      throw new Error(`${component}: one element cannot be drawn in every copy: write it between the tags, or pass a function that returns it`);
+    for (const element of [content].flat(Infinity)) {
+      if (typeof element !== "object" || element === null) continue;
+      if ((copyOf.get(element) ?? copy) !== copy) {
+        throw new Error(`${component}: one element cannot be drawn in every copy: write it between the tags, or pass a function that returns it`);
+      }
+      copyOf.set(element, copy);
     }
-    drawn[copy] = content;
     return content;
   };
   return (copy) => {
