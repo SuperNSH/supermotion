@@ -1,0 +1,154 @@
+use std::f32::consts::{FRAC_PI_2, PI};
+
+use glam::Vec3;
+
+use crate::env_map::{EnvMap, direction};
+use crate::error::Result;
+
+const WIDTH: u32 = 512;
+const HEIGHT: u32 = 256;
+const RADIANCE_PER_KCD: f32 = 0.05;
+const DISC_RADIANCE: f32 = 50.0;
+const DISC_INNER_DEGREES: f32 = 1.5;
+const DISC_OUTER_DEGREES: f32 = 2.5;
+const RGB_WAVELENGTHS_UM: Vec3 = Vec3::new(0.68, 0.55, 0.44);
+
+pub(crate) struct Sky {
+    pub sun_elevation: f32,
+    pub sun_azimuth: f32,
+    pub turbidity: f32,
+}
+
+impl Sky {
+    pub(crate) fn key(&self) -> String {
+        format!(
+            "sky:{:08x}:{:08x}:{:08x}",
+            self.sun_elevation.to_bits(),
+            self.sun_azimuth.to_bits(),
+            self.turbidity.to_bits()
+        )
+    }
+
+    pub(crate) fn map(&self) -> Result<EnvMap> {
+        let dome = Preetham::new(self.turbidity, FRAC_PI_2 - self.sun_elevation.max(0.0).to_radians());
+        let elevation = self.sun_elevation.to_radians();
+        let azimuth = self.sun_azimuth.to_radians();
+        let sun = sun_direction(elevation, azimuth);
+        let model_sun = sun_direction(elevation.max(0.0), azimuth);
+        let twilight = 0.01 + 0.99 * smoothstep(-6.0, 0.0, self.sun_elevation);
+        let disc = transmittance(self.turbidity, self.sun_elevation) * DISC_RADIANCE;
+        let (inner, outer) = (DISC_INNER_DEGREES.to_radians().cos(), DISC_OUTER_DEGREES.to_radians().cos());
+        let mut texels = Vec::with_capacity((WIDTH * HEIGHT) as usize);
+        for row in 0..HEIGHT {
+            for column in 0..WIDTH {
+                let view = direction((column as f32 + 0.5) / WIDTH as f32, (row as f32 + 0.5) / HEIGHT as f32);
+                let above = Vec3::new(view.x, view.y.max(0.0), view.z).normalize_or(Vec3::X);
+                let ground = 1.0 - 0.8 * (-view.y * 8.0).clamp(0.0, 1.0);
+                let mut radiance = dome.radiance(above, model_sun) * (twilight * ground);
+                if view.y >= 0.0 {
+                    radiance += disc * smoothstep(outer, inner, view.dot(sun));
+                }
+                texels.push(radiance);
+            }
+        }
+        EnvMap::from_texels(WIDTH, HEIGHT, texels)
+    }
+}
+
+fn sun_direction(elevation: f32, azimuth: f32) -> Vec3 {
+    let (up, level) = elevation.sin_cos();
+    let (x, z) = azimuth.sin_cos();
+    Vec3::new(level * x, up, level * z)
+}
+
+fn smoothstep(from: f32, to: f32, value: f32) -> f32 {
+    let t = ((value - from) / (to - from)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+fn transmittance(turbidity: f32, sun_elevation_degrees: f32) -> Vec3 {
+    let zenith = 90.0 - sun_elevation_degrees.max(0.0);
+    let air_mass = 1.0 / (zenith.to_radians().cos() + 0.50572 * (96.07995 - zenith).powf(-1.6364));
+    let haze = 0.04608 * turbidity - 0.04586;
+    let depth = |wavelength: f32| 0.008735 * wavelength.powf(-4.08) + haze * wavelength.powf(-1.3);
+    let [r, g, b] = RGB_WAVELENGTHS_UM.to_array().map(|wavelength| (-depth(wavelength) * air_mass).exp());
+    Vec3::new(r, g, b) * smoothstep(-0.5, 0.5, sun_elevation_degrees)
+}
+
+struct Perez([f32; 5]);
+
+impl Perez {
+    fn at(&self, cos_view: f32, sun_angle: f32) -> f32 {
+        let [a, b, c, d, e] = self.0;
+        (1.0 + a * (b / cos_view).exp()) * (1.0 + c * (d * sun_angle).exp() + e * sun_angle.cos().powi(2))
+    }
+}
+
+struct Preetham {
+    distributions: [Perez; 3],
+    zenith_over_reference: [f32; 3],
+}
+
+impl Preetham {
+    fn new(t: f32, sun_zenith: f32) -> Self {
+        let distributions = [
+            Perez([
+                0.1787 * t - 1.4630,
+                -0.3554 * t + 0.4275,
+                -0.0227 * t + 5.3251,
+                0.1206 * t - 2.5771,
+                -0.0670 * t + 0.3703,
+            ]),
+            Perez([
+                -0.0193 * t - 0.2592,
+                -0.0665 * t + 0.0008,
+                -0.0004 * t + 0.2125,
+                -0.0641 * t - 0.8989,
+                -0.0033 * t + 0.0452,
+            ]),
+            Perez([
+                -0.0167 * t - 0.2608,
+                -0.0950 * t + 0.0092,
+                -0.0079 * t + 0.2102,
+                -0.0441 * t - 1.6537,
+                -0.0109 * t + 0.0529,
+            ]),
+        ];
+        let chi = (4.0 / 9.0 - t / 120.0) * (PI - 2.0 * sun_zenith);
+        let luminance = (4.0453 * t - 4.9710) * chi.tan() - 0.2155 * t + 2.4192;
+        let s = sun_zenith;
+        let powers = [s * s * s, s * s, s, 1.0];
+        let chromaticity = |rows: [[f32; 4]; 3]| {
+            let [squared, linear, constant] = rows.map(|row| row.iter().zip(powers).map(|(k, p)| k * p).sum::<f32>());
+            t * t * squared + t * linear + constant
+        };
+        let x = chromaticity([
+            [0.00166, -0.00375, 0.00209, 0.0],
+            [-0.02903, 0.06377, -0.03202, 0.00394],
+            [0.11693, -0.21196, 0.06052, 0.25886],
+        ]);
+        let y = chromaticity([
+            [0.00275, -0.00610, 0.00317, 0.0],
+            [-0.04214, 0.08970, -0.04153, 0.00516],
+            [0.15346, -0.26756, 0.06670, 0.26688],
+        ]);
+        let zenith = [luminance, x, y];
+        let zenith_over_reference = std::array::from_fn(|i| zenith[i] / distributions[i].at(1.0, sun_zenith));
+        Self { distributions, zenith_over_reference }
+    }
+
+    fn radiance(&self, view: Vec3, sun: Vec3) -> Vec3 {
+        let cos_view = view.y.max(0.01);
+        let sun_angle = view.dot(sun).clamp(-1.0, 1.0).acos();
+        let [luminance, x, y] =
+            std::array::from_fn(|i| self.zenith_over_reference[i] * self.distributions[i].at(cos_view, sun_angle));
+        let luminance = luminance.max(0.0) * RADIANCE_PER_KCD;
+        let (big_x, big_z) = (luminance * x / y, luminance * (1.0 - x - y) / y);
+        Vec3::new(
+            3.2406 * big_x - 1.5372 * luminance - 0.4986 * big_z,
+            -0.9689 * big_x + 1.8758 * luminance + 0.0415 * big_z,
+            0.0557 * big_x - 0.2040 * luminance + 1.0570 * big_z,
+        )
+        .max(Vec3::ZERO)
+    }
+}

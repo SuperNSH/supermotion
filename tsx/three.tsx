@@ -128,6 +128,8 @@ export type Material3D = {
   unlit?: boolean;
   blending?: Blending3D;
   map?: TextureSource3D;
+  projection?: "triplanar";
+  projectionScale?: number;
   matcap?: TextureSource3D;
   emissiveMap?: TextureSource3D;
   normalMap?: TextureSource3D;
@@ -206,11 +208,14 @@ export type LightDesc3D = {
   shadowSoftness?: number;
   shadowStrength?: number;
   shadowRadius?: number;
+  shadowSamples?: number;
   shadowBias?: number;
   shadowBounds?: number;
   penumbra?: number;
   distance?: number;
   castShadow?: boolean;
+  map?: TextureSource3D | "caustics";
+  mapTime?: number;
 };
 
 export type SdfColorStop3D = [number, ColorInput3D];
@@ -389,7 +394,13 @@ export type Camera3D = {
   far?: number;
 };
 
-export type Environment3D = "studio" | "sunset" | "night" | "none" | { src: string };
+export type Sky3D = { sunElevation: number; sunAzimuth: number; turbidity?: number };
+
+export type Panel3D = { direction: Vec3; width: number; height: number; color?: ColorInput3D; intensity?: number };
+
+type BaseEnvironment3D = "studio" | "sunset" | "night" | "none" | { src: string } | { sky: Sky3D };
+
+export type Environment3D = BaseEnvironment3D | { base?: BaseEnvironment3D; panels: Panel3D[] };
 
 export type ToneMapping3D = "aces" | "neutral" | "agx" | "linear";
 
@@ -520,11 +531,14 @@ export type LightProps = Reactive3D<{
   shadowSoftness?: number;
   shadowStrength?: number;
   shadowRadius?: number;
+  shadowSamples?: number;
   shadowBias?: number;
   shadowBounds?: number;
   penumbra?: number;
   distance?: number;
   castShadow?: boolean;
+  map?: TextureSource3D | "caustics";
+  mapTime?: number;
 }>;
 
 type SurfaceValues = ShadowFlags3D &
@@ -715,6 +729,13 @@ function finite(component: string, prop: string, value: number): number {
 
 function integer(component: string, prop: string, value: number): number {
   if (!Number.isInteger(value)) throw new Error(`${component}: ${prop} must be a whole number of pixels, got ${value}`);
+  return value;
+}
+
+function shadowSampleCount(component: string, value: number): number {
+  if (!(Number.isInteger(value) && value >= 0 && value <= 16)) {
+    throw new Error(`${component}: shadowSamples must be a whole number from 0 to 16, got ${value}`);
+  }
   return value;
 }
 
@@ -1106,16 +1127,42 @@ function textureSourceJson(component: string, prop: string, source: TextureSourc
   throw new Error(`${component}: ${prop} must be a string or { src | svg | scene } object`);
 }
 
+export function sunDirection(elevation: number, azimuth: number): Vec3 {
+  const up = (finite("sunDirection", "elevation", elevation) * Math.PI) / 180;
+  const around = (finite("sunDirection", "azimuth", azimuth) * Math.PI) / 180;
+  return [Math.cos(up) * Math.sin(around), Math.sin(up), Math.cos(up) * Math.cos(around)];
+}
+
+function panelsValue(component: string, environment: { base?: BaseEnvironment3D; panels: Panel3D[] }): Environment3D {
+  if ("src" in environment || "sky" in environment) {
+    throw new Error(`${component}: environment with panels takes { src } or { sky } inside base`);
+  }
+  if (!Array.isArray(environment.panels)) {
+    throw new Error(`${component}: environment panels must be a list, got ${JSON.stringify(environment.panels)}`);
+  }
+  const panels = environment.panels.map((panel) =>
+    panel.color === undefined ? panel : { ...panel, color: colorInputJson(component, panel.color) as Vec3 },
+  );
+  return { base: environmentValue(component, environment.base) as BaseEnvironment3D, panels };
+}
+
 function environmentValue(component: string, environment: Environment3D | undefined): Environment3D {
   if (environment === undefined) return "studio";
   if (typeof environment === "string") {
     if (!ENVIRONMENTS.includes(environment)) {
-      throw new Error(`${component}: environment must be one of ${ENVIRONMENTS.join(", ")} or { src }, got ${environment}`);
+      throw new Error(`${component}: environment must be one of ${ENVIRONMENTS.join(", ")} , { src } or { sky }, got ${environment}`);
     }
     return environment;
   }
+  if (typeof environment === "object" && environment !== null && "panels" in environment) {
+    return panelsValue(component, environment);
+  }
+  if (typeof environment === "object" && environment !== null && "sky" in environment) {
+    if ("src" in environment) throw new Error(`${component}: environment takes { src } or { sky }, not both`);
+    return { sky: environment.sky };
+  }
   if (typeof environment !== "object" || environment === null || typeof environment.src !== "string" || environment.src === "") {
-    throw new Error(`${component}: environment must be a preset or { src }, got ${JSON.stringify(environment)}`);
+    throw new Error(`${component}: environment must be a preset, { src } or { sky }, got ${JSON.stringify(environment)}`);
   }
   return { src: environment.src };
 }
@@ -1185,6 +1232,7 @@ function normalizeSceneDesc(desc: Scene3DDesc, size?: PictureSize): Record<strin
       if (radius < 0) throw new Error(`Light: shadowRadius must be 0 or above, got ${radius}`);
       out.shadowRadius = radius;
     }
+    if (l.shadowSamples !== undefined) out.shadowSamples = shadowSampleCount("Light", l.shadowSamples);
     if (l.shadowBias !== undefined) {
       const bias = finite("Light", "shadowBias", l.shadowBias);
       if (bias < 0) throw new Error(`Light: shadowBias must be 0 or above, got ${bias}`);
@@ -1192,6 +1240,8 @@ function normalizeSceneDesc(desc: Scene3DDesc, size?: PictureSize): Record<strin
     }
     if (l.shadowBounds !== undefined) out.shadowBounds = finite("Light", "shadowBounds", l.shadowBounds);
     if (l.penumbra !== undefined) out.penumbra = unit("Light", "penumbra", l.penumbra);
+    if (l.map !== undefined) out.map = textureSourceJson("Light", "map", l.map);
+    if (l.mapTime !== undefined) out.mapTime = finite("Light", "mapTime", l.mapTime);
     if (l.distance !== undefined) out.distance = positive("Light", "distance", l.distance);
     if (l.castShadow !== undefined) out.castShadow = boolean("Light", "castShadow", l.castShadow);
     return out;
@@ -1544,6 +1594,8 @@ function materialJson(component: string, material: Material3D | null | undefined
     unlit: material.unlit ?? null,
     blending: material.blending ?? null,
     map: textureSourceJson(component, "material map", material.map),
+    projection: material.projection ?? null,
+    projectionScale: optionalFinite(component, "material projectionScale", material.projectionScale),
     matcap: textureSourceJson(component, "material matcap", material.matcap),
     emissiveMap: textureSourceJson(component, "material emissiveMap", material.emissiveMap),
     normalMap: textureSourceJson(component, "material normalMap", material.normalMap),
@@ -2954,8 +3006,11 @@ export function Light(props: LightProps): null {
       if (bias < 0) throw new Error(`${component}: shadowBias must be 0 or above, got ${bias}`);
       body += `,"shadowBias":${bias}`;
     }
+    if (values.shadowSamples !== undefined) body += `,"shadowSamples":${shadowSampleCount(component, values.shadowSamples)}`;
     if (penumbra !== undefined) body += `,"penumbra":${unit(component, "penumbra", penumbra)}`;
     if (distance !== undefined) body += `,"distance":${positive(component, "distance", distance)}`;
+    if (values.map !== undefined) body += `,"map":${JSON.stringify(textureSourceJson(component, "map", values.map))}`;
+    if (values.mapTime !== undefined) body += `,"mapTime":${finite(component, "mapTime", values.mapTime)}`;
     return body;
   });
   const readAim = reactive(() => {

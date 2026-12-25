@@ -168,6 +168,7 @@ fn render_radiance(
         scene.env_intensity,
         scene.env_rotation,
         shadows,
+        scene.gobos.clone(),
     )?;
 
     let look = Look {

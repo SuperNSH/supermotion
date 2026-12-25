@@ -4,7 +4,7 @@ use glam::{Mat4, Vec3, Vec4};
 
 use crate::error::{Error, Result};
 use crate::parallel;
-use crate::scene::{Light, LightKind};
+use crate::scene::{Light, LightKind, rect_area_basis};
 use crate::world::{Unit, clip_code, clip_positions, outside, units};
 
 pub(crate) const DEFAULT_SIZE: usize = 2048;
@@ -17,6 +17,7 @@ const MIN_NEAR_FRACTION: f32 = 0.01;
 const FAR_MARGIN: f32 = 1.05;
 const MIN_FOV: f32 = 1.0_f32.to_radians();
 const MAX_FOV: f32 = 178.0_f32.to_radians();
+const MAX_AREA_FOV: f32 = 150.0_f32.to_radians();
 const CUBE_FACES: [Vec3; 6] = [Vec3::X, Vec3::NEG_X, Vec3::Y, Vec3::NEG_Y, Vec3::Z, Vec3::NEG_Z];
 const PCSS_MAX_RADIUS: f32 = 24.0;
 const PCSS_MIN_RADIUS: f32 = 2.0;
@@ -100,6 +101,7 @@ pub(crate) struct Plan {
     pub depth_bias: DepthBias,
     pub cube_center: Option<Vec3>,
     pub light_position: Option<Vec3>,
+    pub averaged: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -107,6 +109,7 @@ enum Shape {
     Directional,
     Spot { cone_degrees: f32 },
     Point,
+    Area { samples: u32 },
 }
 
 fn shape(light: &Light) -> Option<Shape> {
@@ -117,7 +120,10 @@ fn shape(light: &Light) -> Option<Shape> {
         LightKind::Directional => Some(Shape::Directional),
         LightKind::Spot { cone_degrees } => Some(Shape::Spot { cone_degrees }),
         LightKind::Point => Some(Shape::Point),
-        LightKind::Ambient | LightKind::Hemisphere { .. } | LightKind::RectArea { .. } => None,
+        LightKind::RectArea { .. } => {
+            (light.shadow_samples > 0).then_some(Shape::Area { samples: light.shadow_samples })
+        }
+        LightKind::Ambient | LightKind::Hemisphere { .. } => None,
     }
 }
 
@@ -136,11 +142,16 @@ pub(crate) fn plan(lights: &[Light], center: Vec3, radius: f32) -> Result<Vec<Pl
             Shape::Directional => "directional",
             Shape::Spot { .. } => "spot",
             Shape::Point => "point",
+            Shape::Area { .. } => "rectArea",
         };
-        layers += if shape == Shape::Point { CUBE_FACES.len() } else { 1 };
+        layers += match shape {
+            Shape::Point => CUBE_FACES.len(),
+            Shape::Area { samples } => samples as usize,
+            Shape::Directional | Shape::Spot { .. } => 1,
+        };
         if layers > MAX_LAYERS {
             return Err(Error::new(format!(
-                "Scene3D: the lights need more than {MAX_LAYERS} shadow maps and light {index} ({kind}) is one too many; a point light takes six (one per cube face), a directional or spot light one. Set castShadow to false on some lights"
+                "Scene3D: the lights need more than {MAX_LAYERS} shadow maps and light {index} ({kind}) is one too many; a point light takes six (one per cube face), a directional or spot light one, a rectArea light its shadowSamples. Lower shadowSamples or set castShadow to false on some lights"
             )));
         }
         let (center, radius) =
@@ -179,6 +190,27 @@ pub(crate) fn plan(lights: &[Light], center: Vec3, radius: f32) -> Result<Vec<Pl
                 });
                 (views.collect(), 2.0 / size as f32, DepthBias::perspective(near, far, radius), Some(light.position))
             }
+            Shape::Area { samples } => {
+                let (right, up, forward, half_width, half_height) = rect_area_basis(light)?;
+                let spread = half_width.hypot(half_height);
+                let nearest = light.position.distance(center) - spread;
+                let fits = nearest > radius;
+                let fov = if fits { 2.0 * (radius / nearest).asin() } else { MAX_AREA_FOV };
+                let fov = fov.clamp(MIN_FOV, MAX_AREA_FOV);
+                let (near, far) = depth_range(light.position, center, radius + spread);
+                let views = (0..samples).map(|index| {
+                    let [u, v] = area_sample(index, samples);
+                    let eye = light.position + right * (u * half_width) + up * (v * half_height);
+                    let axis = if fits { (center - eye).normalize_or(forward) } else { forward };
+                    Mat4::perspective_rh(fov, 1.0, near, far) * Mat4::look_at_rh(eye, eye + axis, stable_up(axis))
+                });
+                (
+                    views.collect(),
+                    2.0 * (0.5 * fov).tan() / size as f32,
+                    DepthBias::perspective(near, far, radius),
+                    None,
+                )
+            }
         };
         let light_position = (shape != Shape::Directional).then_some(light.position);
         plans.push(Plan {
@@ -192,9 +224,17 @@ pub(crate) fn plan(lights: &[Light], center: Vec3, radius: f32) -> Result<Vec<Pl
             depth_bias,
             cube_center,
             light_position,
+            averaged: matches!(shape, Shape::Area { .. }),
         });
     }
     Ok(plans)
+}
+
+fn area_sample(index: u32, samples: u32) -> [f32; 2] {
+    let half_cell = 0.5 / samples as f32;
+    let across = index as f32 / samples as f32 + half_cell;
+    let down = index.reverse_bits() as f32 / 4_294_967_296.0 + half_cell;
+    [across * 2.0 - 1.0, down * 2.0 - 1.0]
 }
 
 fn direction(delta: Vec3, name: &str) -> Result<Vec3> {
@@ -215,7 +255,7 @@ fn depth_range(position: Vec3, center: Vec3, radius: f32) -> (f32, f32) {
     ((distance - radius).max(far * MIN_NEAR_FRACTION), far)
 }
 
-fn stable_up(axis: Vec3) -> Vec3 {
+pub(crate) fn stable_up(axis: Vec3) -> Vec3 {
     if axis.y.abs() > 0.99 { Vec3::Z } else { Vec3::Y }
 }
 
@@ -406,23 +446,19 @@ impl LightShadow {
     }
 
     pub(crate) fn factor(&self, position: Vec3, normal: Vec3) -> f32 {
+        if self.plan.averaged {
+            let lit: f32 = self.layers.iter().map(|layer| self.layer_factor(layer, position, normal)).sum();
+            return lit / self.layers.len() as f32;
+        }
+        let face = self.plan.cube_center.map_or(0, |center| cube_face(position - center));
+        self.layer_factor(&self.layers[face], position, normal)
+    }
+
+    fn layer_factor(&self, layer: &ShadowLayer, position: Vec3, normal: Vec3) -> f32 {
         let pcss_radius = self.plan.shadow_radius;
-        let index = match self.plan.cube_center {
-            None => 0,
-            Some(center) => cube_face(position - center),
-        };
-        let texel = if pcss_radius > 0.0 {
-            match self.plan.light_position {
-                None => self.plan.texel,
-                Some(origin) => self.plan.texel * position.distance(origin),
-            }
-        } else {
-            match self.plan.cube_center {
-                None => self.plan.texel,
-                Some(center) => self.plan.texel * position.distance(center),
-            }
-        };
-        let layer = &self.layers[index];
+        let origin =
+            if pcss_radius > 0.0 || self.plan.averaged { self.plan.light_position } else { self.plan.cube_center };
+        let texel = origin.map_or(self.plan.texel, |origin| self.plan.texel * position.distance(origin));
         let offset = position + normal * texel * 1.5 * self.plan.softness.max(1.0);
         let clip: Vec4 = layer.view_projection * offset.extend(1.0);
         let size = layer.size as f32;

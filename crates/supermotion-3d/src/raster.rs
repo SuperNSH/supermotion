@@ -503,7 +503,7 @@ pub(crate) fn draw_tile(
                 }
                 let weights = tri.barycentric(centre / covered.count_ones() as f32);
                 let vertices = vertices.get_or_insert_with(|| screen.vertices(batch as usize, tri));
-                let Some(shaded) = shade_pixel(drawing, tri, vertices, part.overlay, material, weights) else {
+                let Some(shaded) = shade_pixel(drawing, tri, vertices, part, material, weights) else {
                     continue;
                 };
                 let [red, green, blue, alpha] = shaded;
@@ -583,10 +583,11 @@ fn shade_pixel(
     drawing: &Drawing,
     tri: &ScreenTri,
     vertices: &[WVertex; 3],
-    overlay: Option<Overlay>,
+    part: &Part,
     material: &Material,
     weights: [f32; 3],
 ) -> Option<[f32; 4]> {
+    let overlay = part.overlay;
     let perspective = [0, 1, 2].map(|k| weights[k] * tri.inv_w[k]);
     let total: f32 = perspective.iter().sum();
     if total <= 0.0 {
@@ -648,8 +649,16 @@ fn shade_pixel(
         let t = ((0.5 - d) / (0.5 - 0.32)).clamp(0.0, 1.0);
         alpha *= t * t * (3.0 - 2.0 * t);
     }
+    let projected = material.triplanar.map(|size| {
+        let space = &part.object_space;
+        Projected::new(space.point_from_world.transform_point3(world) / size, space.normal_from_world * normal)
+    });
+    let sample_projectable = |texture: &Texture, uv: Vec2| match &projected {
+        Some(projected) => projected.sample(texture),
+        None => sample_texture(texture, uv),
+    };
     if let Some(texture) = &material.texture {
-        let texel = sample_texture(texture, uv);
+        let texel = sample_projectable(texture, uv);
         albedo *= texel.truncate();
         alpha *= texel.w;
     }
@@ -752,7 +761,8 @@ fn shade_pixel(
         let mut metalness = material.metalness;
         let mut roughness = material.roughness;
         if let Some(roughness_map) = &material.roughness_map {
-            let sample = sample_map(roughness_map);
+            let uv = if roughness_map.uv_set == 0 { uv } else { uv1 };
+            let sample = sample_projectable(roughness_map, uv);
             roughness *= sample.y;
             if material.metalness_from_roughness {
                 metalness *= sample.z;
@@ -811,6 +821,32 @@ fn shade_pixel(
     }
     let premultiplied = shaded * alpha;
     Some([premultiplied.x, premultiplied.y, premultiplied.z, alpha])
+}
+
+struct Projected {
+    uvs: [Vec2; 3],
+    weights: Vec3,
+}
+
+impl Projected {
+    fn new(point: Vec3, normal: Vec3) -> Self {
+        let normal = normal.try_normalize().unwrap_or(Vec3::Y);
+        let side = Vec3::new(1.0_f32.copysign(normal.x), 1.0_f32.copysign(normal.y), 1.0_f32.copysign(normal.z));
+        let uvs = [
+            Vec2::new(-point.z * side.x, -point.y),
+            Vec2::new(point.x, point.z * side.y),
+            Vec2::new(point.x * side.z, -point.y),
+        ]
+        .map(|uv| uv + 0.5);
+        let sharp = (normal * normal) * (normal * normal);
+        Self { uvs, weights: sharp / sharp.element_sum() }
+    }
+
+    fn sample(&self, texture: &Texture) -> Vec4 {
+        sample_texture(texture, self.uvs[0]) * self.weights.x
+            + sample_texture(texture, self.uvs[1]) * self.weights.y
+            + sample_texture(texture, self.uvs[2]) * self.weights.z
+    }
 }
 
 fn matcap_uv(up: Vec3, view: Vec3, normal: Vec3) -> Vec2 {
@@ -895,7 +931,7 @@ fn transform_uv(texture: &Texture, uv: Vec2) -> (f32, f32) {
     (u * c - v * s + texture.offset.x, u * s + v * c + texture.offset.y)
 }
 
-fn sample_texture(texture: &Texture, uv: Vec2) -> Vec4 {
+pub(crate) fn sample_texture(texture: &Texture, uv: Vec2) -> Vec4 {
     let (u, v) = transform_uv(texture, uv);
     let width = texture.width as usize;
     match texture.filter {

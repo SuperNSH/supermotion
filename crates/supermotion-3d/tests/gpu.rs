@@ -1,13 +1,16 @@
 #![cfg(feature = "gpu")]
 
+#[path = "support/projection.rs"]
+mod projection;
+
 use std::sync::Arc;
 
 use glam::{Mat4, Vec2, Vec3, Vec4};
 use supermotion_3d::gpu::{GpuRenderer, render_gpu};
 use supermotion_3d::{
-    AlphaMode, Blending, Bloom, Dof, Environment, Fog, FontBook, Image, Instance, Light, LightKind, Material, Mesh,
-    Object, Output, PostFx, Result, Scene, Ssao, Text3DOptions, Texture, TextureFilter, TextureWrap, ToneMapping,
-    lathe_mesh, primitive, render, srgb_color, text_mesh,
+    AlphaMode, Blending, Bloom, Dof, EnvMap, Environment, Fog, FontBook, Image, Instance, Light, LightKind, Material,
+    Mesh, Object, Output, PostFx, Result, Scene, Ssao, Text3DOptions, Texture, TextureFilter, TextureWrap, ToneMapping,
+    lathe_mesh, parse_scene, primitive, render, srgb_color, text_mesh,
 };
 
 // why: Dx12's software adapter hangs, and Mesa's crashes, when test threads open and drop devices concurrently.
@@ -335,6 +338,46 @@ fn the_gpu_renderer_matches_the_cpu_on_agx_highlights() -> Result<()> {
     let (db, similar) = (psnr(&cpu.rgba, &gpu.rgba), ssim(&cpu.rgba, &gpu.rgba, 240, 180));
     eprintln!("agx: {db:.2} dB, SSIM {similar:.5}");
     assert!(db >= 37.0 && similar >= 0.99, "agx: {db:.2} dB, SSIM {similar:.5}");
+    Ok(())
+}
+
+#[test]
+fn the_gpu_renderer_matches_the_cpu_on_triplanar_maps() -> Result<()> {
+    let Some((device, queue)) = device() else {
+        return Ok(());
+    };
+    let turned = Mat4::from_rotation_y(0.6) * Mat4::from_rotation_x(0.4);
+    let mut scene = parse_scene(&projection::triplanar_box(0.0), &mut projection::Stock)?;
+    let lit = scene.objects.clone();
+    for object in lit {
+        let Object::Mesh { mesh, mut material, .. } = object else { continue };
+        material.unlit = false;
+        material.roughness_map = material.texture.clone();
+        material.triplanar = Some(1.3);
+        scene.objects = vec![Object::Mesh { mesh, matrix: turned, material }];
+    }
+    scene.lights = vec![light(LightKind::Directional, Vec3::new(2.0, 4.0, 5.0), 2.0, Vec3::ONE)];
+    let cpu = render(&scene, 240, 180, 4)?;
+    let gpu = gpu_image(&device, &queue, &scene, 240, 180);
+    let (db, similar) = (psnr(&cpu.rgba, &gpu.rgba), ssim(&cpu.rgba, &gpu.rgba, 240, 180));
+    eprintln!("triplanar: {db:.2} dB, SSIM {similar:.5}");
+    assert!(db >= 37.0 && similar >= 0.99, "triplanar: {db:.2} dB, SSIM {similar:.5}");
+    Ok(())
+}
+
+#[test]
+fn the_gpu_renderer_matches_the_cpu_on_light_maps() -> Result<()> {
+    let Some((device, queue)) = device() else {
+        return Ok(());
+    };
+    for (name, json) in [("stripes", projection::striped_floor()), ("caustics", projection::caustics(0.7))] {
+        let scene = parse_scene(&json, &mut projection::Stock)?;
+        let cpu = render(&scene, 240, 180, 4)?;
+        let gpu = gpu_image(&device, &queue, &scene, 240, 180);
+        let (db, similar) = (psnr(&cpu.rgba, &gpu.rgba), ssim(&cpu.rgba, &gpu.rgba, 240, 180));
+        eprintln!("{name}: {db:.2} dB, SSIM {similar:.5}");
+        assert!(db >= 37.0 && similar >= 0.99, "{name}: {db:.2} dB, SSIM {similar:.5}");
+    }
     Ok(())
 }
 
@@ -3108,6 +3151,99 @@ fn a_gpu_matcap_looks_the_same_anywhere_in_an_orthographic_frame() -> Result<()>
                 "at {x},{y} the centred ball is {here:?} and the moved one {there:?}"
             );
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn the_gpu_renderer_matches_the_cpu_under_a_physical_sky_with_panels() -> Result<()> {
+    let Some((device, queue)) = device() else {
+        return Ok(());
+    };
+    let width = 256u32;
+    let height = 128u32;
+    let texels: Vec<Vec3> = (0..width * height)
+        .map(|at| Vec3::splat(0.05) + Vec3::new(0.3, 0.5, 0.9) * (1.0 - (at / width) as f32 / height as f32))
+        .collect();
+    let mut scene = Scene::default();
+    scene.camera.position = Vec3::new(0.0, 1.0, 4.0);
+    scene.antialias = 1;
+    scene.background_environment = true;
+    scene.env_map = Some(Arc::new(EnvMap::from_texels(width, height, texels)?));
+    let plain = render(&scene, 160, 120, 0)?;
+    scene.env_map = parsed_environment(
+        r#"{"base":{"sky":{"sunElevation":8,"sunAzimuth":30}},"panels":[{"direction":[-1,0.6,0.8],"width":40,"height":15,"color":[1,0.8,0.6],"intensity":4}]}"#,
+    )?;
+    scene.objects = vec![
+        mesh("sphere", &[0.8, 48.0, 24.0], Mat4::IDENTITY, material(Vec4::ONE, 1.0, 0.15))?,
+        mesh(
+            "box",
+            &[5.0, 0.1, 5.0],
+            Mat4::from_translation(Vec3::new(0.0, -0.9, 0.0)),
+            material(Vec4::splat(0.8), 0.0, 0.8),
+        )?,
+    ];
+    let cpu = render(&scene, 160, 120, 0)?;
+    assert!(cpu.rgba != plain.rgba);
+    assert_eq!(cpu.rgba, render(&scene, 160, 120, 1)?.rgba);
+    let gpu = gpu_image(&device, &queue, &scene, 160, 120);
+    let similar = ssim(&cpu.rgba, &gpu.rgba, 160, 120);
+    let closeness = psnr(&cpu.rgba, &gpu.rgba);
+    eprintln!("sky and panels: SSIM {similar:.5}, {closeness:.1} dB");
+    assert!(similar >= 0.98 && closeness >= 40.0, "SSIM {similar:.5}, {closeness:.1} dB");
+    Ok(())
+}
+
+fn parsed_environment(environment: &str) -> Result<Option<Arc<EnvMap>>> {
+    struct NoAssets;
+    impl supermotion_3d::Assets for NoAssets {
+        fn model(&mut self, src: &str) -> Result<Arc<Vec<supermotion_3d::ModelPart>>> {
+            Err(supermotion_3d::Error::new(format!("no model {src}")))
+        }
+
+        fn texture(&mut self, src: &str) -> Result<Arc<Texture>> {
+            Err(supermotion_3d::Error::new(format!("no texture {src}")))
+        }
+    }
+    let json = format!(
+        r#"{{"camera":{{"position":[0,0,4],"target":[0,0,0],"up":[0,1,0],"fov":40,"near":0.1,"far":100}},"environment":{environment},"objects":[]}}"#
+    );
+    Ok(supermotion_3d::parse_scene(&json, &mut NoAssets)?.env_map)
+}
+
+#[test]
+fn the_gpu_renderer_matches_the_cpu_on_area_light_shadows() -> Result<()> {
+    let Some((device, queue)) = device() else {
+        return Ok(());
+    };
+    let mut panel = light(LightKind::RectArea { width: 2.5, height: 1.5 }, Vec3::new(1.0, 3.5, 1.0), 3.0, Vec3::ONE);
+    let mut scene = Scene::default();
+    scene.camera.position = Vec3::new(0.0, 3.0, 5.0);
+    scene.antialias = 1;
+    scene.shadows = true;
+    scene.objects = vec![
+        mesh("sphere", &[0.6, 48.0, 24.0], Mat4::IDENTITY, material(Vec4::new(0.9, 0.3, 0.2, 1.0), 0.0, 0.4))?,
+        mesh(
+            "box",
+            &[6.0, 0.1, 6.0],
+            Mat4::from_translation(Vec3::new(0.0, -0.9, 0.0)),
+            material(Vec4::splat(0.8), 0.0, 0.8),
+        )?,
+    ];
+    for shadow_radius in [0.0, 0.1] {
+        panel.shadow_radius = shadow_radius;
+        panel.shadow_samples = 0;
+        scene.lights = vec![panel];
+        let unshadowed = render(&scene, 160, 120, 0)?;
+        panel.shadow_samples = 8;
+        scene.lights = vec![panel];
+        let cpu = render(&scene, 160, 120, 0)?;
+        assert!(cpu.rgba != unshadowed.rgba);
+        let gpu = gpu_image(&device, &queue, &scene, 160, 120);
+        let similar = ssim(&cpu.rgba, &gpu.rgba, 160, 120);
+        let closeness = psnr(&cpu.rgba, &gpu.rgba);
+        eprintln!("area shadows, radius {shadow_radius}: SSIM {similar:.5}, {closeness:.1} dB");
+        assert!(similar >= 0.98 && closeness >= 40.0, "SSIM {similar:.5}, {closeness:.1} dB");
     }
     Ok(())
 }

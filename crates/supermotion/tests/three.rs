@@ -189,6 +189,74 @@ fn a_focal_length_camera_frames_like_its_field_of_view_and_f_stop_blurs() {
 }
 
 #[test]
+fn a_physical_sky_follows_the_sun_at_any_worker_count_and_start_frame() {
+    let stage = Stage::new();
+    let draw = |workers, span: Option<&str>| {
+        let frames = stage.render("sky.tsx", "sunset", |job| {
+            job.concurrency = Some(workers);
+            job.frames = span.map(|span| span.parse().expect("a span"));
+        });
+        frames.expect("renders")
+    };
+    let all = draw(1, None);
+    assert!(all[0] != all[1] && all[1] != all[2], "the sun moves");
+    assert!(all == draw(4, None), "the worker count changes nothing");
+    assert!(all[2] == draw(1, Some("2..2"))[0], "a frame alone is the frame in the range");
+}
+
+#[test]
+fn a_map_file_and_a_sky_together_are_refused_in_tsx() {
+    let stage = Stage::new();
+    let error = stage.render("sky.tsx", "both", |_| {}).expect_err("src would be dropped");
+    assert!(error.contains("environment takes { src } or { sky }, not both"), "{error}");
+}
+
+#[test]
+fn a_sweeping_panel_given_in_tsx_lights_a_chrome_ball() {
+    let stage = Stage::new();
+    let draw = |workers| stage.render("sky.tsx", "strips", |job| job.concurrency = Some(workers)).expect("renders");
+    let all = draw(1);
+    assert!(all[0] != all[1], "the panel moves");
+    assert!(all == draw(4), "the worker count changes nothing");
+    let centre = pixel(&all[1], 48, 32);
+    assert!(centre[1] > 200 && centre[0] < 10, "the ball mirrors the green panel behind the camera: {centre:?}");
+}
+
+#[test]
+fn a_triplanar_map_and_moving_caustics_given_in_tsx_render_on_both_renderers() {
+    let stage = Stage::new();
+    let renderers = if have_gpu() { vec![Renderer::Cpu, Renderer::Gpu] } else { vec![Renderer::Cpu] };
+    for renderer in renderers {
+        let draw = |id: &str, workers| {
+            let frames = stage.render("projection.tsx", id, |job| {
+                job.renderer = renderer;
+                job.concurrency = Some(workers);
+            });
+            frames.expect("renders")
+        };
+        let stripes = draw("stripes", 1);
+        let reds = red_pixels(&stripes[0], 0, 96);
+        let whites = stripes[0].1.as_chunks::<4>().0.iter().filter(|p| p[..3] == [255, 255, 255]).count();
+        assert!(reds > 200 && whites > 200, "{renderer:?}: {reds} red and {whites} white pixels on the SDF box");
+        let pool = draw("pool", 1);
+        assert!(pool[0] != pool[1] && pool[1] != pool[2], "{renderer:?}: the caustics move");
+        assert!(pool == draw("pool", 4), "{renderer:?}: the worker count changes nothing");
+    }
+}
+
+#[test]
+fn shadow_samples_given_in_tsx_turn_on_a_softbox_shadow() {
+    let stage = Stage::new();
+    let draw = |span: &str| {
+        stage.render("area_shadows.tsx", "softbox", |job| job.frames = Some(span.parse().expect("a span")))
+    };
+    let frames = draw("0..1").expect("renders");
+    assert!(frames[0] != frames[1], "9 samples add a shadow that 0 samples lack");
+    let error = draw("2..2").expect_err("18 samples are too many");
+    assert!(error.contains("shadowSamples must be a whole number from 0 to 16, got 18"), "{error}");
+}
+
+#[test]
 fn a_side_output_reaches_a_2d_effect_byte_for_byte_and_a_matte_puts_text_behind_an_object() {
     let stage = Stage::new();
     let draw = |id: &str, renderer, workers| {

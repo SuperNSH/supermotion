@@ -908,6 +908,23 @@ impl Assets for SharedLoader<'_> {
         Ok(map)
     }
 
+    fn generated_env_map(
+        &mut self,
+        key: &str,
+        build: &mut dyn FnMut() -> supermotion_3d::Result<EnvMap>,
+    ) -> supermotion_3d::Result<Arc<EnvMap>> {
+        if let Some(map) = self.assets.env_maps.lock().unwrap_or_else(PoisonError::into_inner).get(key) {
+            return Ok(map.clone());
+        }
+        let map = Arc::new(build()?);
+        self.assets.env_maps.lock().unwrap_or_else(PoisonError::into_inner).insert_bounded(
+            key.to_owned(),
+            map.clone(),
+            MAX_ENV_MAPS,
+        );
+        Ok(map)
+    }
+
     fn lut(&mut self, src: &str) -> supermotion_3d::Result<Arc<Lut3D>> {
         if let Some(lut) = self.assets.luts.lock().unwrap_or_else(PoisonError::into_inner).get(src) {
             return Ok(lut.clone());
@@ -1386,6 +1403,23 @@ mod tests {
             .unwrap();
         let error = loader.env_map("broken.hdr").err().map(|error| error.message().to_owned()).unwrap_or_default();
         assert!(error.contains("ends before"), "a truncated map names its cause: {error}");
+    }
+
+    #[test]
+    fn loader_builds_a_sky_once_for_the_same_sun_and_again_for_another() {
+        let (dir, _scenes) = scenes();
+        let assets = Arc::new(AssetResolver::new(dir.path(), &[]).expect("resolver"));
+        let scene_assets = super::SceneAssets::new(assets);
+        let mut loader = super::SharedLoader { assets: &scene_assets, gpu: None, depth: 0, max_subtree_depth: 0 };
+        let mut sky = |elevation: f32| {
+            let json = format!(
+                r#"{{"camera":{{"position":[0,0,4],"target":[0,0,0],"up":[0,1,0],"fov":40,"near":0.1,"far":100}},"environment":{{"sky":{{"sunElevation":{elevation},"sunAzimuth":0}}}},"objects":[]}}"#
+            );
+            supermotion_3d::parse_scene(&json, &mut loader).expect("parses").env_map.expect("a sky map")
+        };
+        let first = sky(10.0);
+        assert!(Arc::ptr_eq(&first, &sky(10.0)), "the same sun reuses its map");
+        assert!(!Arc::ptr_eq(&first, &sky(10.000001)), "another sun is another map");
     }
 
     #[test]
