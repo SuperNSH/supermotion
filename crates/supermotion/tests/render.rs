@@ -244,7 +244,7 @@ fn init_scaffolds_a_project_that_renders() {
     for name in ["video.tsx", "nsh.json", "README.md", ".gitignore"] {
         assert!(project.join(name).is_file(), "{name}");
     }
-    assert_eq!(scaffolded.files.len(), 4);
+    assert_eq!(scaffolded.files.len(), 5);
     // A second scaffold refuses to clobber the files without --force.
     assert!(scaffold(&project, false).is_err());
     assert!(scaffold(&project, true).is_ok());

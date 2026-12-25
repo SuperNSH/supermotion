@@ -545,7 +545,13 @@ no debug info for dependencies.
 
 `just types` (`scripts/typecheck.sh`, and the `types` job in CI) runs `nsh check` over `tsx/`, the templates, the
 examples and `registry/`. It needs the `nsh` version pinned in `Cargo.toml`. nsh-webgpu's native classes have no declarations there, so
-calls into them are not checked.
+calls into them are not checked. It also type checks a project from `supermotion init`, and fails unless a misspelled prop
+in it is reported.
+
+`supermotion init` writes that project's types from what the binary already holds, so they match what it renders and
+nothing generated is committed. NSH's declarations come from `nsh_js::type_definitions` and `nsh_bundler` (Apache-2.0),
+which is why `declarations` is a default feature. For `supermotion` and `nsh-webgpu` the types are the embedded TSX
+sources themselves: no `.d.ts` step, which would need `tsc` at build time.
 
 The authoring module lives in `tsx/` and is embedded into the binary (`include_str!`) and extracted
 into a scratch app for every build, so a bare `import … from "supermotion"` resolves without a

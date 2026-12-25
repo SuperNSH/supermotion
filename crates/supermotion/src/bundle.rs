@@ -439,6 +439,12 @@ type Modules = &'static [(&'static str, &'static str)];
 const MODULE_DIRS: [(&str, &[Modules]); 2] =
     [("supermotion", &[TSX_FILES, PLAYER_FILES, WEBGPU_SHIM, PACKAGE_META]), ("nsh-webgpu", &[WEBGPU_TSX])];
 
+pub(crate) fn module_sources() -> impl Iterator<Item = (String, &'static str)> {
+    MODULE_DIRS.into_iter().flat_map(|(dir, groups)| {
+        groups.iter().copied().flatten().map(move |(name, source)| (format!("{dir}/{name}"), *source))
+    })
+}
+
 pub(crate) fn is_internal_module_path(region: &str) -> bool {
     let norm = region.replace('\\', "/");
     let stripped = norm.strip_prefix("./").unwrap_or(&norm);

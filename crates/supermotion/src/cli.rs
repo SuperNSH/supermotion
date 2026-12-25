@@ -26,6 +26,7 @@ use crate::{
     prep::{self, Filter, SlowMode, Strength},
     registry, render, render_audio, render_frames, render_still, report, review, runner, scale_to, skill,
     timespec::{self, TimeList, TimePoint, TimeRange},
+    types::refresh_types,
     voice,
     watch::{Entry, snapshot},
 };
@@ -71,7 +72,7 @@ enum Cmd {
     Find(FindArgs),
     /// Scaffold a project in DIR (default: the current directory).
     Init {
-        /// Where to write video.tsx, nsh.json, README.md and .gitignore.
+        /// Where to write video.tsx, nsh.json, README.md, .gitignore, tsconfig.json and the editor types.
         dir: Option<PathBuf>,
         /// Replace files that already exist.
         #[arg(long)]
@@ -88,6 +89,9 @@ enum Cmd {
         /// Print each template's name, length and description, and write nothing.
         #[arg(long)]
         list: bool,
+        /// Only rewrite the editor types in .supermotion/, adding tsconfig.json if there is none.
+        #[arg(long, conflicts_with_all = ["force", "template", "format", "style", "list"])]
+        types: bool,
     },
     /// Copy a ready-made item's source into this project, where it is yours to edit.
     Add(AddArgs),
@@ -1553,12 +1557,16 @@ fn dispatch(command: Cmd, cancel: &Cancel, extensions: &Extensions) -> Result<Ex
     }
     match command {
         Cmd::Find(args) => run_find(args),
-        Cmd::Init { dir, force, template, format, style, list } => {
+        Cmd::Init { dir, force, template, format, style, list, types } => {
             if list {
                 out!("{}", listing());
                 return Ok(ExitCode::SUCCESS);
             }
             let dir = dir.unwrap_or_else(|| PathBuf::from("."));
+            if types {
+                out!("wrote {} in {}", names(&refresh_types(&dir)?), dir.display());
+                return Ok(ExitCode::SUCCESS);
+            }
             let scaffolded = scaffold_styled(&dir, force, template.into(), format.into(), style.map(Style::from))?;
             out!("scaffolded {} in {}", names(&scaffolded.files), dir.display());
             out!("next: supermotion render video.tsx -o out.mp4");

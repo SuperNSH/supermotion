@@ -38,7 +38,7 @@ jobs:
   types:
     name: types and studio tests
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -46,6 +46,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
         with:
           toolchain: 1.99.1
+      - name: Install Linux packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            clang llvm libclang-dev pkg-config \
+            libfontconfig1-dev libfreetype-dev \
+            libgl-dev libegl-dev libgles-dev \
+            libwayland-dev libx11-dev libvulkan-dev libzstd-dev
       - name: Install nsh
         shell: bash
         run: |
