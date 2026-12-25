@@ -627,6 +627,8 @@ type TextValues = ShadowFlags3D &
     fontData?: string;
     align?: TextAlign3D;
     material?: Material3D;
+    path?: Vec3[];
+    pathOffset?: number;
   };
 
 export type Text3DProps = Reactive3D<TextValues> & { letter?: (letter: Letter3D) => LetterPose3D };
@@ -3259,7 +3261,7 @@ export function Text3D(props: Text3DProps): null {
             );
       return `"kind":"text","component":"Text3D",${JSON.stringify({ ...args, letters }).slice(1, -1)}`;
     }
-    if (letter !== undefined) return `"component":"Text3D"`;
+    if (letter !== undefined || values.path !== undefined) return `"component":"Text3D"`;
     const outline = useKit<TextOutline | null>("three-text", args, null)();
     if (outline === null || outline.count === 0) return null;
     return `"kind":"extrude","component":"Text3D","outline":${JSON.stringify(outline.outline)}`;
@@ -3273,16 +3275,23 @@ export function Text3D(props: Text3DProps): null {
   };
   const glyphs = (): Piece[] | null | undefined => {
     const { letter } = props;
-    if (letter === undefined || isPreview()) return undefined;
+    const { path } = values;
+    if ((letter === undefined && path === undefined) || isPreview()) return undefined;
     const args = kitArgs();
-    const poses = letterPoses(component, letter, args.text as string);
+    const poses = letterPoses(component, letter ?? (() => ({})), args.text as string);
+    const curve =
+      path === undefined ? null : pathFrames(component, path, String(path[0]) === String(path[path.length - 1]));
+    const anchor = args.align === "left" ? 0 : args.align === "right" ? 1 : 0.5;
+    const offset = anchor + finite(component, "pathOffset", values.pathOffset ?? 0);
     const split = useKit<TextGlyphs | null>("three-text", { ...args, split: true }, null)();
     if (split === null) return null;
     return split.glyphs.flatMap(({ index, x, y, outline }) => {
       const pose = poses[index];
       if (!pose) return [];
-      const middle: Vec3 = [x + pose.position[0], y + pose.position[1], pose.position[2]];
-      return [{ fields: `"kind":"extrude","outline":${JSON.stringify(outline)}`, matrix: transform(middle, pose.rotation, pose.scale) }];
+      const middle: Vec3 = [(curve ? 0 : x) + pose.position[0], y + pose.position[1], pose.position[2]];
+      const placed = transform(middle, pose.rotation, pose.scale);
+      const matrix = curve ? multiply(pathMatrix(curve, offset + x / curve.length), placed) : placed;
+      return [{ fields: `"kind":"extrude","outline":${JSON.stringify(outline)}`, matrix }];
     });
   };
   return addObject(
@@ -3713,6 +3722,112 @@ export function lookAtAngles(from: Vec3, to: Vec3): Vec3 {
     return Object.is(value, -0) ? 0 : value;
   };
   return [deg(rxRad), deg(ryRad), 0];
+}
+
+type PathRun = { from: number; size: number; start: Vec3; along: Vec3; up: Vec3 };
+type PathFrames = { length: number; twist: number; runs: PathRun[] };
+
+function carry(up: Vec3, from: Vec3, to: Vec3): Vec3 {
+  const axis = cross(from, to);
+  const cos = dot(from, to);
+  let turned = up;
+  if (1 + cos > 1e-9) {
+    const swung = cross(axis, up);
+    const k = dot(axis, up) / (1 + cos);
+    turned = [up[0] * cos + swung[0] + axis[0] * k, up[1] * cos + swung[1] + axis[1] * k, up[2] * cos + swung[2] + axis[2] * k];
+  }
+  const lean = dot(turned, to);
+  return normalize([turned[0] - to[0] * lean, turned[1] - to[1] * lean, turned[2] - to[2] * lean], "path: cannot keep an up direction");
+}
+
+function pathFrames(component: string, path: Vec3[], closed: boolean): PathFrames {
+  const tooShort = `${component}: path must have at least 2 different points`;
+  if (!Array.isArray(path)) throw new Error(tooShort);
+  const points = path.map((p) => vec3(component, "path", p));
+  if (closed && points.length > 0) points.push(points[0]);
+  const runs: PathRun[] = [];
+  let length = 0;
+  for (let i = 1; i < points.length; i++) {
+    const start = points[i - 1];
+    const step: Vec3 = [points[i][0] - start[0], points[i][1] - start[1], points[i][2] - start[2]];
+    const size = Math.hypot(...step);
+    if (size === 0) continue;
+    const along: Vec3 = [step[0] / size, step[1] / size, step[2] / size];
+    const last = runs[runs.length - 1];
+    const upright = Math.hypot(along[0], along[2]) > 1e-6;
+    const up = last
+      ? carry(last.up, last.along, along)
+      : carry(upright ? [0, 1, 0] : [-Math.sign(along[1]), 0, 0], along, along);
+    runs.push({ from: length, size, start, along, up });
+    length += size;
+  }
+  if (runs.length === 0) throw new Error(tooShort);
+  let twist = 0;
+  if (closed) {
+    const first = runs[0];
+    const last = runs[runs.length - 1];
+    const back = carry(last.up, last.along, first.along);
+    twist = Math.atan2(dot(cross(first.up, back), first.along), dot(first.up, back));
+  }
+  return { length, twist, runs };
+}
+
+function pathMatrix(frames: PathFrames, fraction: number): Matrix {
+  const at = fraction < 0 || fraction > 1 ? fraction - Math.floor(fraction) : fraction;
+  const distance = at * frames.length;
+  let low = 0;
+  let high = frames.runs.length - 1;
+  while (low < high) {
+    const middle = (low + high + 1) >> 1;
+    if (frames.runs[middle].from <= distance) low = middle;
+    else high = middle - 1;
+  }
+  const { from, size, start, along, up } = frames.runs[low];
+  const travelled = Math.min(size, distance - from);
+  const roll = -frames.twist * at;
+  const side = cross(along, up);
+  const cos = Math.cos(roll);
+  const sin = Math.sin(roll);
+  const top: Vec3 = [up[0] * cos + side[0] * sin, up[1] * cos + side[1] * sin, up[2] * cos + side[2] * sin];
+  const front = cross(along, top);
+  return [
+    along[0], along[1], along[2], 0,
+    top[0], top[1], top[2], 0,
+    front[0], front[1], front[2], 0,
+    start[0] + along[0] * travelled, start[1] + along[1] * travelled, start[2] + along[2] * travelled, 1,
+  ];
+}
+
+function anglesOf(m: Matrix): Vec3 {
+  const degrees = 180 / Math.PI;
+  const rx = Math.asin(Math.max(-1, Math.min(1, -m[9])));
+  if (Math.hypot(m[8], m[10]) < 1e-9) return [rx * degrees, Math.atan2(-m[2], m[0]) * degrees, 0];
+  return [rx * degrees, Math.atan2(m[8], m[10]) * degrees, Math.atan2(m[1], m[5]) * degrees];
+}
+
+export function pointOnPath3(path: Vec3[], t: number): { position: Vec3; rotation: Vec3 } {
+  const component = "pointOnPath3";
+  const fraction = Math.max(0, Math.min(1, finite(component, "t", t)));
+  const m = pathMatrix(pathFrames(component, path, false), fraction);
+  return { position: [m[12], m[13], m[14]], rotation: anglesOf(m) };
+}
+
+export function pathInstances(
+  path: Vec3[],
+  options: { count: number; offset?: number; spacing?: number; scale?: number | Vec3; closed?: boolean },
+): Instances3D {
+  const component = "pathInstances";
+  const { count } = options;
+  if (!Number.isInteger(count) || count < 1 || count > 10000) {
+    throw new Error(`${component}: count must be a whole number from 1 to 10000, got ${count}`);
+  }
+  const offset = finite(component, "offset", options.offset ?? 0);
+  const closed = boolean(component, "closed", options.closed ?? false);
+  const frames = pathFrames(component, path, closed);
+  const gaps = closed ? count : Math.max(1, count - 1);
+  const step = options.spacing === undefined ? 1 / gaps : positive(component, "spacing", options.spacing) / frames.length;
+  const sized = transform([0, 0, 0], [0, 0, 0], scale3(component, options.scale));
+  return { matrices: Array.from({ length: count }, (_, index) => multiply(pathMatrix(frames, index * step + offset), sized)) };
 }
 
 function instanceColors(component: string, total: number, colors: ColorInput3D[] | undefined): ColorInput3D[] | undefined {

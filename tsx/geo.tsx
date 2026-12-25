@@ -1748,6 +1748,71 @@ export function MapZoom(props: MapZoomProps) {
   return <ZoomContext.Provider value={state}>{props.children as JSX.Element}</ZoomContext.Provider>;
 }
 
+export type GeoContour = { properties: Record<string, unknown>; contours: [number, number][][] };
+
+type GeoNode = {
+  type?: unknown;
+  features?: unknown;
+  geometry?: GeoNode | null;
+  properties?: Record<string, unknown> | null;
+  coordinates?: unknown;
+};
+
+const EARTH_METRES = 6371008.8;
+
+function polygonsOf(component: string, geometry: GeoNode | null | undefined): [number, number][][] {
+  if (geometry?.type !== "Polygon" && geometry?.type !== "MultiPolygon") return [];
+  const polygons = geometry.type === "Polygon" ? [geometry.coordinates] : geometry.coordinates;
+  if (!Array.isArray(polygons) || !polygons.every(Array.isArray)) fail(component, "coordinates must be lists of rings");
+  return (polygons as unknown[][]).flat().map((ring) => {
+    if (!Array.isArray(ring)) fail(component, "a ring must be a list of [lon, lat] points");
+    const points = ring.map((point) => coordinateOf(component, "a point", Array.isArray(point) ? point.slice(0, 2) : point));
+    if (points.length > 1 && String(points[0]) === String(points[points.length - 1])) points.pop();
+    if (points.length < 3) fail(component, "a ring needs at least 3 different points");
+    return points;
+  });
+}
+
+export function geoContours(geojson: unknown, options: { center?: [number, number]; scale?: number } = {}): GeoContour[] {
+  const component = "geoContours";
+  const root = geojson as GeoNode | null;
+  const features: GeoNode[] =
+    root?.type === "FeatureCollection" && Array.isArray(root.features)
+      ? (root.features as GeoNode[])
+      : root?.type === "Feature"
+        ? [root]
+        : [{ geometry: root }];
+  const shapes = features
+    .map((feature) => ({ properties: feature.properties ?? {}, rings: polygonsOf(component, feature.geometry) }))
+    .filter((shape) => shape.rings.length > 0);
+  if (shapes.length === 0) fail(component, "geojson has no Polygon or MultiPolygon");
+  const scale = positiveOf(component, "scale", options.scale, 1);
+  let center = options.center === undefined ? undefined : coordinateOf(component, "center", options.center);
+  if (center === undefined) {
+    const [lon, lat] = shapes[0].rings[0][0];
+    let [west, east, south, north] = [0, 0, lat, lat];
+    for (const shape of shapes) {
+      for (const ring of shape.rings) {
+        for (const point of ring) {
+          const across = wrapDeg(point[0] - lon);
+          west = Math.min(west, across);
+          east = Math.max(east, across);
+          south = Math.min(south, point[1]);
+          north = Math.max(north, point[1]);
+        }
+      }
+    }
+    center = [lon + (west + east) / 2, (south + north) / 2];
+  }
+  const [clon, clat] = center;
+  const north = EARTH_METRES * DEG * scale;
+  const east = north * Math.cos(clat * DEG);
+  return shapes.map(({ properties, rings }) => ({
+    properties,
+    contours: rings.map((ring) => ring.map(([lon, lat]) => [wrapDeg(lon - clon) * east, (lat - clat) * north])),
+  }));
+}
+
 export function project(lonlat: readonly [number, number], options: ProjectOptions): MapPoint {
   const [lon, lat] = coordinateOf("project", "lonlat", lonlat);
   return pointOf(makeSetup("project", options), lon, lat);

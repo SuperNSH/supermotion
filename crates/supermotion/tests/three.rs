@@ -341,6 +341,67 @@ fn morph_weights_move_named_and_indexed_targets() {
 }
 
 #[test]
+fn path_instances_space_evenly_and_never_flip() {
+    Stage::new().render("path_tools.tsx", "paths", |_| {}).expect("renders");
+}
+
+#[test]
+fn text3d_letters_sit_on_a_path() {
+    let stage = Stage::new();
+    let draw = |props: serde_json::Value, workers: usize, frames: Option<(u32, u32)>| {
+        stage
+            .render("path_text.tsx", "ring", |job| {
+                job.props = Some(props);
+                job.concurrency = Some(workers);
+                job.frames = frames.map(|(start, end)| supermotion::FrameRange { start, end }.into());
+            })
+            .expect("renders")
+    };
+    let centre = |props: serde_json::Value| {
+        let image = &draw(props, 1, None)[0];
+        let red: Vec<(f64, f64)> = (0..240 * 240)
+            .filter(|at| pixel(image, at % 240, at / 240)[0] > 128)
+            .map(|at| ((at % 240) as f64 - 119.5, 119.5 - (at / 240) as f64))
+            .collect();
+        let count = red.len() as f64;
+        assert!(count > 20.0, "the letter is drawn");
+        let (x, y) = red.iter().fold((0.0, 0.0), |(x, y), at| (x + at.0, y + at.1));
+        (x / count, y / count)
+    };
+    let mut radii = Vec::new();
+    let angles: Vec<f64> = (0..8)
+        .map(|index| {
+            let (x, y) = centre(serde_json::json!({ "only": index }));
+            radii.push(x.hypot(y));
+            y.atan2(x).to_degrees()
+        })
+        .collect();
+    assert!(
+        radii.iter().all(|r| (88.0..96.0).contains(r)),
+        "a baseline on the circle puts centres just outside: {radii:?}"
+    );
+    assert!(angles.windows(2).all(|pair| pair[0] - pair[1] > 4.0), "letters run clockwise: {angles:?}");
+    let (x, y) = centre(serde_json::json!({ "only": 0, "offset": 0.25 }));
+    let turned = y.atan2(x).to_degrees();
+    assert!((angles[0] - turned - 90.0).abs() < 2.0, "a quarter offset turns a quarter: {} {turned}", angles[0]);
+
+    let spin = serde_json::json!({ "spin": true });
+    let frames = draw(spin.clone(), 1, None);
+    assert!(frames[0] != frames[1], "the offset follows the frame");
+    assert!(draw(spin.clone(), 4, None) == frames, "the worker count changes the pixels");
+    assert!(draw(spin, 1, Some((2, 3))) == frames[2..], "a later start changes the pixels");
+}
+
+#[test]
+fn a_geojson_polygon_extrudes_with_its_hole_open() {
+    let stage = Stage::new();
+    let frames = stage.render("city.tsx", "city", |_| {}).expect("renders");
+    let red = |x, y| pixel(&frames[0], x, y)[0] > 128;
+    assert!(!red(100, 100), "the hole is filled");
+    assert!(red(100, 45) && red(100, 155), "the block is missing");
+}
+
+#[test]
 fn sprite_frame_shows_one_cell_of_a_sheet() {
     let stage = Stage::new();
     let cells = [[255, 0, 0], [0, 255, 0], [0, 0, 255], [255, 255, 255]];
