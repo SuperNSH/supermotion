@@ -636,6 +636,18 @@ fn logo_sting_plays_in_every_style() {
 }
 
 #[test]
+fn logo_sting_draws_a_long_outline_from_nothing() {
+    let dir = project_with(
+        "logo-sting",
+        "LogoSting",
+        r##"<LogoSting name="Northwind" path="M1 2 L23 3 L1 4 L23 5 L1 6 L23 7 L1 8 L23 9 L1 10 L23 11 L1 12 L23 13 L1 14 L23 15 L1 16 L23 17 L1 18 L23 19 L1 20 L23 21 L1 22" theme={{ accent: "#ff00ff" }} />"##,
+    );
+    let at_start = magenta_pixels(&still(dir.path(), "1"));
+    let drawn = magenta_pixels(&still(dir.path(), "20"));
+    assert!(at_start < 20 && drawn > 500, "{at_start} {drawn}");
+}
+
+#[test]
 fn follow_card_button_gets_pressed() {
     let dir = project_with(
         "follow-card",

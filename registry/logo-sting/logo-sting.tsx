@@ -1,5 +1,5 @@
 import { Canvas, Path2D, Text, View } from "nsh";
-import { Easing, interpolate, toBlockTheme, useCurrentFrame, useTheme, useUnit, useVideoConfig, type BlockTheme } from "supermotion";
+import { Easing, getSubpaths, interpolate, pathLength, toBlockTheme, useCurrentFrame, useTheme, useUnit, useVideoConfig, type BlockTheme } from "supermotion";
 
 const VARIANTS = ["draw-on", "assemble", "flash", "rings"] as const;
 const DEFAULT_MARK = "M12 1.5 L22.5 12 L12 22.5 L1.5 12 Z M12 7 L7 12 L12 17 L17 12 Z";
@@ -45,6 +45,7 @@ export function LogoSting(props: LogoStingProps) {
   const size = px(340);
   const full = { position: "absolute", left: 0, top: 0, width: video.width, height: video.height } as const;
   let mark: Path2D | null = null;
+  let longest = 0;
   return (
     <View style={{ ...full, alignItems: "center", justifyContent: "center", backgroundColor: theme.background }}>
       <View style={{ alignItems: "center", opacity: leave(frame(), props.durationInFrames) }}>
@@ -74,8 +75,9 @@ export function LogoSting(props: LogoStingProps) {
               context.strokeStyle = theme.accent;
               context.lineWidth = 0.5;
               context.lineJoin = "round";
-              context.setLineDash([200, 200]);
-              context.lineDashOffset = 200 * (1 - drawn);
+              longest ||= Math.max(...getSubpaths(path).map(pathLength));
+              context.setLineDash([longest, longest]);
+              context.lineDashOffset = longest * (1 - drawn);
               context.stroke(shape);
               context.restore();
               paint(1, ramp(now, 20, 12));
