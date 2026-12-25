@@ -30,7 +30,7 @@ fn decode(path: &Path) -> Vec<u8> {
 fn video(scene: &str) -> String {
     format!(
         r##"import {{ mount }} from "nsh";
-import {{ Composition, Mesh, proceduralTexture, Scene3D, useCurrentFrame }} from "supermotion";
+import {{ Composition, LensFlare3D, Mesh, proceduralTexture, Scene3D, useCurrentFrame }} from "supermotion";
 
 function Video() {{
   const frame = useCurrentFrame();
@@ -52,4 +52,42 @@ fn a_procedural_texture_reaches_the_picture_from_tsx() {
         frames(&source, 1, Renderer::Cpu).remove(0)
     };
     assert_ne!(picture(1), picture(2));
+}
+
+const WALL: &str = r##"<Mesh geometry="plane" args={[20, 20]} position={[0, 0, 1]} material={{ unlit: true, color: "#000000" }} />"##;
+
+fn flare(light: &str, wall: &str, workers: usize) -> Vec<Vec<u8>> {
+    let source = video(&format!(
+        r##"<Scene3D width={{96}} height={{96}} camera={{camera}} background="#000000" environment="none" toneMapping="linear">{wall}<LensFlare3D light={{{light}}} camera={{camera}} width={{96}} height={{96}} /></Scene3D>"##
+    ));
+    frames(&source, workers, Renderer::Cpu)
+}
+
+fn brightness(rgba: &[u8], x: usize, y: usize) -> u32 {
+    rgba[(y * 96 + x) * 4..][..3].iter().map(|&channel| u32::from(channel)).sum()
+}
+
+#[test]
+fn a_lens_flare_throws_ghosts_to_the_far_side_of_the_picture() {
+    let right = flare("[1, 0.6, 0]", "", 1).remove(0);
+    assert!(brightness(&right, 71, 34) > 300, "no glow at the light");
+    assert!(brightness(&right, 25, 62) > brightness(&right, 25, 34) + 15, "no ghost opposite the light");
+    let left = flare("[-1, 0.6, 0]", "", 1).remove(0);
+    assert!(brightness(&left, 70, 62) > brightness(&left, 70, 34) + 15, "the ghost did not move with the light");
+}
+
+#[test]
+fn a_lens_flare_shows_through_a_wall_and_not_from_behind_the_camera() {
+    let walled = flare("[1, 0.6, 0]", WALL, 1).remove(0);
+    assert!(brightness(&walled, 71, 34) > 300);
+    let behind = flare("[0, 0, 10]", "", 1).remove(0);
+    assert!(behind.as_chunks::<4>().0.iter().all(|pixel| pixel[..3] == [0, 0, 0]));
+}
+
+#[test]
+fn a_moving_lens_flare_is_the_same_at_any_worker_count() {
+    let light = "() => [1 - frame() * 0.5, 0.6, 0]";
+    let one = flare(light, "", 1);
+    assert_eq!(one, flare(light, "", 4));
+    assert_ne!(one[0], one[2]);
 }

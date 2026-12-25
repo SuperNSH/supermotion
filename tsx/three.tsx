@@ -3531,6 +3531,101 @@ function billboardJson(
   return `"color":${JSON.stringify(color)},"opacity":${opacity},"sizeAttenuation":${sizeAttenuation},"blending":${JSON.stringify(blending)},"map":${JSON.stringify(map)}`;
 }
 
+export type LensFlare3DProps = Reactive3D<{
+  light: Vec3;
+  camera: Camera3D;
+  width: number;
+  height: number;
+  color?: ColorInput3D;
+  intensity?: number;
+}>;
+
+function flareMap(stops: string): TextureSource3D {
+  return svgTexture(
+    `<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256"><defs><radialGradient id="g">${stops}</radialGradient></defs><circle cx="128" cy="128" r="128" fill="url(#g)"/></svg>`,
+    256,
+    256,
+  );
+}
+
+function flareStops(...stops: [number, number][]): TextureSource3D {
+  return flareMap(stops.map(([offset, opacity]) => `<stop offset="${offset}" stop-color="#fff" stop-opacity="${opacity}"/>`).join(""));
+}
+
+const FLARE_GLOW = flareStops([0, 1], [0.15, 0.6], [0.5, 0.12], [1, 0]);
+const FLARE_DISC = flareStops([0, 0.6], [0.8, 0.9], [1, 0]);
+const FLARE_RING = flareStops([0, 0], [0.7, 0.1], [0.88, 1], [1, 0]);
+
+// along: 1 is on the light, -1 is the same distance on the other side of the picture centre
+const FLARE_GHOSTS: readonly { along: number; size: number; opacity: number; tint: Vec3; map: TextureSource3D }[] = [
+  { along: 1, size: 0.6, opacity: 0.8, tint: [1, 1, 1], map: FLARE_GLOW },
+  { along: 1, size: 0.14, opacity: 1, tint: [1, 1, 1], map: FLARE_GLOW },
+  { along: 0.55, size: 0.06, opacity: 0.25, tint: [1, 0.7, 0.4], map: FLARE_DISC },
+  { along: -0.2, size: 0.045, opacity: 0.3, tint: [0.6, 0.8, 1], map: FLARE_DISC },
+  { along: -0.55, size: 0.13, opacity: 0.18, tint: [0.5, 1, 0.7], map: FLARE_DISC },
+  { along: -1, size: 0.09, opacity: 0.35, tint: [0.75, 0.65, 1], map: FLARE_DISC },
+  { along: -1.45, size: 0.3, opacity: 0.2, tint: [1, 0.85, 0.6], map: FLARE_RING },
+];
+
+export function LensFlare3D(props: LensFlare3DProps): JSX.Element {
+  const component = "LensFlare3D";
+  const values = current(props);
+  const view = (): Camera3D & PictureSize => ({
+    ...values.camera,
+    width: positive(component, "width", values.width),
+    height: positive(component, "height", values.height),
+  });
+  return FLARE_GHOSTS.map((ghost) => {
+    const place = (): { position: Vec3; opacity: number } => {
+      const { width, height, ...camera } = view();
+      const at = projectToScreen(vec3(component, "light", values.light), { camera, width, height });
+      const intensity = finite(component, "intensity", values.intensity ?? 1);
+      if (intensity < 0) throw new Error(`${component}: intensity must be 0 or more, got ${intensity}`);
+      const x = (at.x / width) * 2 - 1;
+      const y = 1 - (at.y / height) * 2;
+      const beyond = Math.max(Math.abs(x), Math.abs(y)) - 1;
+      const seen = Number.isFinite(beyond) ? Math.min(1, Math.max(0, 1 - beyond * 2)) : 0;
+      const position =
+        seen === 0 ? (camera.target as Vec3) : inPicture(component, camera, width / height, x * ghost.along, y * ghost.along);
+      return { position, opacity: Math.min(1, ghost.opacity * intensity * seen) };
+    };
+    const color = (): ColorInput3D => {
+      const [r, g, b] = colorInputJson(component, values.color ?? "#ffd9a6");
+      return [r * ghost.tint[0], g * ghost.tint[1], b * ghost.tint[2]];
+    };
+    return (
+      <Sprite3D
+        position={() => place().position}
+        opacity={() => place().opacity}
+        size={() => ghost.size * positive(component, "height", values.height)}
+        color={color}
+        map={ghost.map}
+        sizeAttenuation={false}
+        depthTest={false}
+        blending="additive"
+      />
+    );
+  });
+}
+
+function inPicture(component: string, camera: Camera3D, aspect: number, x: number, y: number): Vec3 {
+  const eye = vec3(component, "camera position", camera.position);
+  const toTarget = sub(vec3(component, "camera target", camera.target), eye);
+  const forward = normalize(toTarget, `${component}: the camera position and target must differ`);
+  const requested = camera.up === undefined ? ([0, 1, 0] as Vec3) : vec3(component, "camera up", camera.up);
+  const up = cameraUp(forward, normalize(requested, `${component}: the camera up must not be zero`));
+  const right = normalize(cross(forward, up), `${component}: the camera up must not be zero`);
+  const upward = cross(right, forward);
+  const depth = (camera.near ?? 0.1) * 2;
+  const halfHeight =
+    camera.orthoHeight !== undefined
+      ? camera.orthoHeight * 0.5
+      : depth * Math.tan((cameraFov(component, camera, { width: aspect, height: 1 }) * Math.PI) / 360);
+  const across = x * halfHeight * aspect;
+  const above = y * halfHeight;
+  return [0, 1, 2].map((axis) => eye[axis] + forward[axis] * depth + right[axis] * across + upward[axis] * above) as Vec3;
+}
+
 export function Sprite3D(props: Sprite3DProps): null {
   const component = "Sprite3D";
   const values = current(props);
