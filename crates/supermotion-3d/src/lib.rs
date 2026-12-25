@@ -1,3 +1,4 @@
+pub mod bake;
 mod cache;
 mod contact;
 mod data;

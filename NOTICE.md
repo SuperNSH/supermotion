@@ -64,3 +64,8 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 ```
+
+## Rapier
+
+The `physics()` bake uses rapier3d 0.36.1 and parry3d by Dimforge, licensed under the Apache License, Version 2.0. The
+source is at https://github.com/dimforge/rapier. supermotion uses them unmodified.

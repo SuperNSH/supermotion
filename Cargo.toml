@@ -75,6 +75,8 @@ unicode-segmentation = "1.14"
 roxmltree = "0.21"
 mimalloc = { version = "0.1.52", default-features = false }
 bytemuck = "1"
+# why: exact, because a new version of the solver moves bodies differently.
+rapier3d = { version = "=0.36.1", features = ["enhanced-determinism"] }
 
 
 [workspace.lints.clippy]
@@ -99,4 +101,11 @@ opt-level = 2
 
 # why: a call into JS has 2 s, which CI's Windows runner has overrun; NSH optimizes this crate in its own dev profile too.
 [profile.dev.package.quickjs-jit-sys]
+opt-level = 2
+
+# why: the solver runs thousands of steps per bake, which takes minutes unoptimized.
+[profile.dev.package.rapier3d]
+opt-level = 2
+
+[profile.dev.package.parry3d]
 opt-level = 2

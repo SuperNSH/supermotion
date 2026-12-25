@@ -1,0 +1,59 @@
+import type { Vec3 } from "./three";
+
+export type PhysicsPoint = Vec3 | [number, number];
+
+export type PhysicsAngle = Vec3 | number;
+
+export type PhysicsShape =
+  | { shape: "box"; size: PhysicsPoint }
+  | { shape: "sphere"; radius: number }
+  | { shape: "capsule" | "cylinder" | "cone"; radius: number; height: number }
+  | { shape: "hull"; points: PhysicsPoint[] };
+
+export type PhysicsPathKey = { frame: number; position: PhysicsPoint; rotation?: PhysicsAngle };
+
+export type PhysicsBodies = PhysicsShape & {
+  density?: number;
+  friction?: number;
+  restitution?: number;
+  start?: number | number[];
+  ccd?: boolean;
+} & (
+    | {
+        type?: "dynamic" | "fixed";
+        positions: PhysicsPoint | PhysicsPoint[];
+        rotations?: PhysicsAngle | PhysicsAngle[];
+        velocity?: PhysicsPoint | PhysicsPoint[];
+        spin?: PhysicsAngle | PhysicsAngle[];
+      }
+    | { type: "kinematic"; path: PhysicsPathKey[] }
+  );
+
+type Ends = { a: string; b: string; anchorA?: PhysicsPoint; anchorB?: PhysicsPoint };
+
+type Driven = { axis?: PhysicsPoint; limits?: [number, number]; motor?: { speed: number; maxForce?: number } };
+
+export type PhysicsJoint = Ends &
+  (
+    | ({ type: "hinge" | "slider" } & Driven)
+    | { type: "ball" | "fixed" }
+    | { type: "rope"; length?: number }
+    | { type: "spring"; length?: number; stiffness?: number; damping?: number }
+  );
+
+export type PhysicsEvents = { minStrength?: number; limit?: number; cooldownFrames?: number };
+
+export type PhysicsOptions = {
+  gravity?: Vec3;
+  stepsPerSecond?: number;
+  ground?: boolean;
+  walls?: false | { x?: [number, number]; y?: [number, number]; z?: [number, number] };
+  plane?: { pixelsPerMetre: number };
+  bodies: Record<string, PhysicsBodies>;
+  joints?: PhysicsJoint[];
+  events?: PhysicsEvents;
+};
+
+export function physics(options: PhysicsOptions): PhysicsOptions & { kind: "physics" } {
+  return { ...options, kind: "physics" };
+}

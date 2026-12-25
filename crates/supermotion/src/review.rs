@@ -440,6 +440,8 @@ pub struct CheckOptions {
     pub max_cps: Option<f64>,
 }
 
+pub use crate::bake::BakeReport;
+
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct CheckReport {
@@ -452,6 +454,7 @@ pub struct CheckReport {
     pub step: u32,
     pub findings: Vec<Finding>,
     pub notes: Vec<String>,
+    pub bakes: Vec<BakeReport>,
 }
 
 impl CheckReport {
@@ -607,6 +610,7 @@ fn check_frames(
         Some(screen) => findings.extend(screen.findings(fps, meta.width, meta.height)),
         None => notes.push("the flash screen (MOTION_W018) needs every frame, so --every skipped it".to_owned()),
     }
+    let bakes = session.stepper.bake_reports().to_vec();
     drop(session);
     for finding in &mut findings {
         if finding.fix.is_none() {
@@ -627,6 +631,7 @@ fn check_frames(
         step,
         findings,
         notes,
+        bakes,
     })
 }
 

@@ -17,6 +17,7 @@ Direct exports of `tsx/index.tsx` (re-exported from `supermotion`):
 | `series` | `(items: SeriesItem[]) => JSX.Element[]` | Inline sequential `<Sequence>` helper (`{ durationInFrames, offset?, layout?, component }`). |
 | `AbsoluteFill` | `<AbsoluteFill style? />` | Full-bleed `position: "absolute"` container (`left: 0, top: 0, right: 0, bottom: 0`). |
 | `useCurrentFrame` | `() => () => number` | Returns a frame accessor. Read `frame()` inside JSX or inside functions JSX reads. |
+| `useBake` | `(name) => BakeHandle` | Reads a bake the composition declares (see "Bakes"). |
 | `useAnimatedFrame` | `() => AnimatedNode` | Native animated frame node inside `<Composition>`. |
 | `useVideoConfig` | `() => VideoConfig` | `{ width, height, fps, durationInFrames }`. |
 | `delayRender` | `(label?: string) => number` | Holds the current frame until `continueRender(handle)` (default `--timeout 30` s). |
@@ -76,7 +77,7 @@ Direct exports of `tsx/index.tsx` (re-exported from `supermotion`):
 | `contrastRatio` | `(a: string, b: string) => number` | WCAG 2 contrast ratio (`1..21`); see `reference/design.md`. |
 | `readableInk` | `(background: string, style) => string` | Picks highest-contrast ink (`>= 4.5:1`); see `reference/design.md`. |
 
-Types: `AbsoluteFillProps`, `AnimatedImageProps`, `AnimatedNode`, `AudioProps`, `CaptionCue`, `CaptionMetadata`, `CaptionMode`, `CaptionPage`, `CaptionPlacement`, `CaptionPreset`, `CaptionTheme`, `CaptionWordState`, `CaptionWord`, `CaptionsProps`, `ChunkCaptionsOptions`, `CompositionProps`, `CubicBezier`, `CustomChartPalette`, `EasingFn`, `Extrapolate`, `FrameInfo`, `FreezeProps`, `ImgProps`, `InterpolateOptions`, `LinearTiming`, `LoopProps`, `LoopVolumeCurveBehavior`, `MeasureSpringOptions`, `MediaInfo`, `MetadataInput`, `MetadataResult`, `MotionTheme`, `PathBooleanOperation`, `PathOffsetOptions`, `SeamlessLoopProps`, `SequenceProps`, `SeriesItem`, `SoundProps`, `SpringConfig`, `SpringOptions`, `SpringTiming`, `StillProps`, `StyleBackgroundKind`, `StyleBackground`, `StyleCaption`, `StyleCut`, `StyleId`, `StyleMotion`, `StylePalette`, `StylePreset`, `StyleProp`, `StyleRegister`, `StyleScale`, `StyleStatus`, `StyleSurface`, `StyleTypography`, `TextOutlineData`, `TextOutlineOptions`, `ThemeProviderProps`, `TransitionDirection`, `TransitionItem`, `TransitionShader`, `TransitionStyle`, `TransitionTiming`, `TransitionType`, `Transition`, `VideoConfig`, `VideoProps`, `VideoSource`, `VoiceDuck`.
+Types: `AbsoluteFillProps`, `AnimatedImageProps`, `AnimatedNode`, `AudioProps`, `BakeEvent`, `BakeHandle`, `BakeSpec`, `BakeSpecs`, `CaptionCue`, `CaptionMetadata`, `CaptionMode`, `CaptionPage`, `CaptionPlacement`, `CaptionPreset`, `CaptionTheme`, `CaptionWordState`, `CaptionWord`, `CaptionsProps`, `ChunkCaptionsOptions`, `CompositionProps`, `CubicBezier`, `CustomChartPalette`, `EasingFn`, `Extrapolate`, `FrameInfo`, `FreezeProps`, `ImgProps`, `InterpolateOptions`, `LinearTiming`, `LoopProps`, `LoopVolumeCurveBehavior`, `MeasureSpringOptions`, `MediaInfo`, `MetadataInput`, `MetadataResult`, `MotionTheme`, `PathBooleanOperation`, `PathOffsetOptions`, `SeamlessLoopProps`, `SequenceProps`, `SeriesItem`, `SoundProps`, `SpringConfig`, `SpringOptions`, `SpringTiming`, `StillProps`, `StyleBackgroundKind`, `StyleBackground`, `StyleCaption`, `StyleCut`, `StyleId`, `StyleMotion`, `StylePalette`, `StylePreset`, `StyleProp`, `StyleRegister`, `StyleScale`, `StyleStatus`, `StyleSurface`, `StyleTypography`, `TextOutlineData`, `TextOutlineOptions`, `ThemeProviderProps`, `TransitionDirection`, `TransitionItem`, `TransitionShader`, `TransitionStyle`, `TransitionTiming`, `TransitionType`, `Transition`, `VideoConfig`, `VideoProps`, `VideoSource`, `VoiceDuck`.
 
 ## Timing & `calculateMetadata`
 
@@ -88,6 +89,24 @@ Types: `AbsoluteFillProps`, `AnimatedImageProps`, `AnimatedNode`, `AudioProps`, 
 - **`calculateMetadata`:** `async ({ props, media }) => ({ durationInFrames?, fps?, width?, height?, props? })`. `media(src)` probes a local or `asset:/` file returning `MediaInfo`. Merge order: `defaultProps` -> `--props` -> returned `props`. CLI `--fps` overrides returned `fps`. Must settle without timers within `--timeout` (30 s default), else `ERR_MOTION_METADATA`.
 - **`<Sequence>` trim/speed:** `from` and `durationInFrames` are in parent frames; nested `playbackRate` values multiply. Audio/unmuted `<Video>` retimes at the product of clip and sequence rates (`0.01..100`, pitch kept unless `preservePitch={false}`). `premountFor` / `postmountFor` mount children early/late at `opacity: 0` holding their first/last frame. A child `<Sequence>` starting below an enclosing `trimBefore` throws `ERR_MOTION_ENGINE` if it contains sound.
 - **`--frames` spans:** Inclusive on both ends: `30-59`, `1.5s..4s`, `10%..50%`, `90..`, `..end`, `Intro`, `Intro..Outro`.
+
+## Bakes
+
+A bake runs a motion once, from frame 0 over the whole composition, saves every frame of it, and frames then only read it. The one kind that ships is `physics` ([physics.md](physics.md)).
+
+`<Composition bakes>` is an object of specs, or a function of `(props, { width, height, fps, durationInFrames })` that returns one. A spec is plain data with a `kind`: functions and non-finite numbers are errors. A composition takes 16 bakes, and a spec up to 16 MiB of JSON.
+
+| `useBake(name)` field | Notes |
+|---|---|
+| `ready`, `frames` | `ready` is false in the live preview, where nothing baked is drawn. |
+| `count(track)`, `names(track)` | Items in a track. |
+| `events({ kind }?)` | `{ frame, sub, kind, a, b, strength, position }` in (frame, kind, a, b) order, known from frame 0; at most 20,000. |
+| `instances(track, at, { colors }?)` | For the `instances` prop of a 3D solid: one copy per item of a pose track. |
+| `transform(track, item, at)` | For the `baked` prop of `Mesh`. |
+
+`at` is a frame on the clock you pass, so inside a `<Sequence>` the motion starts with the sequence. It may be fractional, and it holds the first and last frame outside the range. To play a sound on an event, put `<Audio>` in a `<Sequence from={event.frame}>`.
+
+Bakes are saved in `.supermotion/cache/bakes` under a hash of the spec, fps, length, input files and the supermotion program, so changing colours or text reads the saved bake. `check --json` lists them, `render --timings` reports `bake_ms` and `bake_cached`, and `cache clear` removes them.
 
 ## Animation Helpers, Noise & Motion Components
 

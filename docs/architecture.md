@@ -42,7 +42,7 @@ All handoffs are bounded channels, so a slow encoder back-pressures the painters
 instead of buffering a whole video in memory. With `--segments` the segments share the painter queue,
 the engine routes each frame to the encoder that owns it, and at most N encoders run at once. `--timings <PATH>`
 (`Profiler`) writes JSON stage durations (`bundle_ms`, `audio_prepass_ms`, `step_ms`, `paint_ms`, `encode_ms`,
-`total_ms`) plus frame, held-frame and `cache_hits` counts, and hidden `--encoder null` (`LaneTarget::Null` /
+`total_ms`, `bake_ms`) plus frame, held-frame, `cache_hits` and `bake_cached` counts, and hidden `--encoder null` (`LaneTarget::Null` /
 `pump_null`) drains ordered frames without an encoder to benchmark pipeline throughput.
 `--concurrency` only changes how many painters exist; it never changes the frame content.
 
@@ -69,6 +69,18 @@ kept. An app with its own native modules renders without the cache, with a warni
 
 The pump moves a segment into the cache with one rename as soon as its encoder has finished, so an interrupted render
 keeps the segments it completed. `--frame-hashes` renders every segment.
+
+### The bake cache
+
+A composition's `bakes` are asked for inside `Driver::select`, so the render, the audio pass, `check` and `inspect`
+all have them before frame 0 (`crates/supermotion/src/bake/mod.rs`). The key is a `blake3` hash of the supermotion
+version and executable, the kind and its version, the canonical spec, the frame count, fps and the files the kind reads.
+OS, fonts, renderer, scale, codec and the composition's code are left out. The result is
+`bakes/<key>.smbake` in the cache folder, written to a temporary name and renamed; a file that fails its hash is baked
+again. The engines of one process share a slot per key, so one bakes and the others wait. Loaded bakes stay in memory,
+least recently used out above 1 GiB. A 3D scene carries the key, track and frame instead of the matrices, and
+`supermotion-3d` reads the poses while it parses the scene. In `--timings`, `bake_ms` sums, per bake, the longest time
+any engine spent getting it, and `bake_cached` counts the bakes no engine had to run.
 
 ## Why one engine and N painters
 

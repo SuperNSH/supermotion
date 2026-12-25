@@ -27,6 +27,7 @@ import {
   type VideoConfig,
   unregisterSequence,
 } from "./host";
+import { declareBakes, type BakeSpecs } from "./bake";
 import { clipWindows, postClip, soundOf, type AudioClip, type SoundProps } from "./gain";
 import { seedMathRandom } from "./math";
 import { styleOf, type StyleProp } from "./style";
@@ -117,7 +118,10 @@ export * from "./charts";
 export * from "./code";
 export * from "./blocks";
 export * from "./schema";
+export { useBake, type BakeEvent, type BakeHandle, type BakeSpec, type BakeSpecs } from "./bake";
 export * from "./lottie";
+export * from "./physics";
+export * from "./rope";
 export * from "./three";
 export * from "./runtime-shader";
 export * from "./glossy";
@@ -178,6 +182,7 @@ export type CompositionProps<P extends object = Record<string, unknown>> = {
   audio?: { loudness?: number };
   calculateMetadata?: (input: MetadataInput<P>) => MetadataResult<P> | Promise<MetadataResult<P>>;
   schema?: SchemaType<unknown>;
+  bakes?: BakeSpecs | ((props: P, video: VideoConfig) => BakeSpecs);
 };
 
 export type MetadataInput<P extends object = Record<string, unknown>> = {
@@ -210,6 +215,7 @@ function registration<P extends object>(props: CompositionProps<P>, settings: Se
     motionBlur: props.motionBlur ?? null,
     audio: props.audio ?? null,
     schema: props.schema?.describe() ?? null,
+    bakes: props.bakes !== undefined,
   };
 }
 
@@ -327,6 +333,14 @@ function mountComposition<P extends object>(
       return null;
     }
   };
+  const bakes = props.bakes;
+  if (bakes !== undefined) {
+    declareBakes(id, () => {
+      if (typeof bakes !== "function") return bakes;
+      const values = checked();
+      return values === null ? null : bakes(values, config);
+    });
+  }
   return (
     <ConfigContext.Provider value={config}>
       <FrameContext.Provider value={{ ...rootFrame, animated: clock }}>

@@ -7,6 +7,7 @@ pub(crate) const GUIDE: &str = include_str!("../../../skills/supermotion/SKILL.m
 const REFERENCE: &[(&str, &str)] = &[
     ("design", include_str!("../../../skills/supermotion/reference/design.md")),
     ("three", include_str!("../../../skills/supermotion/reference/three.md")),
+    ("physics", include_str!("../../../skills/supermotion/reference/physics.md")),
     ("api", include_str!("../../../skills/supermotion/reference/api.md")),
     ("blocks", include_str!("../../../skills/supermotion/reference/blocks.md")),
     ("charts-geo", include_str!("../../../skills/supermotion/reference/charts-geo.md")),

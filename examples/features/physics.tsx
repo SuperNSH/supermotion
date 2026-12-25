@@ -1,0 +1,86 @@
+import {
+  AbsoluteFill,
+  Audio,
+  Composition,
+  Light,
+  Mesh,
+  physics,
+  Scene3D,
+  Sequence,
+  svgTexture,
+  useBake,
+  useCurrentFrame,
+  type PhysicsOptions,
+  type Vec3,
+} from "supermotion";
+import { mount } from "nsh";
+import tick from "./assets/tick.wav";
+
+const DOMINOES = 14;
+const CRADLE = 5;
+const RADIUS = 0.25;
+const BAR = 2.6;
+const WORD = "PHYSICS".split("");
+
+const dominoes: Vec3[] = Array.from({ length: DOMINOES }, (_, item) => [-4.6 + item * 0.32, 0.4, 1.4]);
+const swing = (item: number): Vec3 => [2 + item * (RADIUS * 2 + 0.005), BAR - 1.4, 0];
+const pulled: Vec3 = [swing(0)[0] - 1.4 * Math.sin(1), BAR - 1.4 * Math.cos(1), 0];
+const cradle: Vec3[] = Array.from({ length: CRADLE }, (_, item) => (item === 0 ? pulled : swing(item)));
+const pins: Vec3[] = Array.from({ length: CRADLE }, (_, item) => [swing(item)[0], BAR, 0]);
+
+const scene: PhysicsOptions = {
+  ground: true,
+  events: { minStrength: 0.4, limit: 120, cooldownFrames: 4 },
+  bodies: {
+    domino: { shape: "box", size: [0.08, 0.8, 0.4], positions: dominoes, friction: 0.4 },
+    pusher: { shape: "sphere", radius: 0.2, positions: [-5.6, 0.6, 1.4], velocity: [4, 0, 0], density: 4 },
+    pin: { shape: "sphere", radius: 0.04, positions: pins, type: "fixed" },
+    bob: { shape: "sphere", radius: RADIUS, positions: cradle, restitution: 1, friction: 0, density: 1000 },
+    letter: {
+      shape: "box",
+      size: [0.7, 0.7, 0.7],
+      positions: WORD.map((_, item): Vec3 => [-3.6 + item * 0.72, 3 + (item % 3) * 0.6, -0.8]),
+      rotations: WORD.map((_, item): Vec3 => [0, 0, ((item * 5) % 7) * 6 - 18]),
+      start: WORD.map((_, item) => item * 6),
+      restitution: 0.2,
+    },
+  },
+  joints: pins.map((_, item) => ({ type: "rope", a: `pin[${item}]`, b: `bob[${item}]` })),
+};
+
+function face(letter: string) {
+  return svgTexture(
+    `<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128"><rect width="128" height="128" fill="#fbbf24"/><text x="64" y="96" font-size="92" font-weight="700" text-anchor="middle" fill="#0b1120" transform="matrix(1 0 0 -1 0 128)">${letter}</text></svg>`,
+    128,
+    128,
+  );
+}
+
+function Toys() {
+  const toys = useBake("toys");
+  const frame = useCurrentFrame();
+  return (
+    <AbsoluteFill style={{ backgroundColor: "#0b1120" }}>
+      <Scene3D width={1280} height={720} camera={{ position: [0, 3.6, 8.5], target: [0, 1, 0], fov: 45 }} environment="studio">
+        <Light type="directional" position={[3, 6, 4]} intensity={1.4} />
+        <Mesh geometry="plane" args={[60, 60]} rotation={[-90, 0, 0]} material={{ color: "#1e293b", roughness: 0.9 }} />
+        <Mesh geometry="box" instances={toys.instances("domino", frame())} material={{ color: "#f1f5f9" }} />
+        <Mesh geometry="sphere" instances={toys.instances("pusher", frame())} material={{ color: "#f87171" }} />
+        <Mesh geometry="sphere" instances={toys.instances("bob", frame())} material={{ color: "#cbd5e1", metalness: 1, roughness: 0.2 }} />
+        <Mesh geometry="box" position={[swing(2)[0], BAR, 0]} scale={[3, 0.06, 0.06]} material={{ color: "#64748b" }} />
+        {WORD.map((letter, item) => (
+          <Mesh geometry="box" baked={() => toys.transform("letter", item, frame())} material={{ map: face(letter) }} />
+        ))}
+      </Scene3D>
+      {toys.events({ kind: "hit" }).map((hit) => (
+        <Sequence from={hit.frame} durationInFrames={15}>
+          <Audio src={tick} volume={Math.min(1, hit.strength / 6)} />
+        </Sequence>
+      ))}
+    </AbsoluteFill>
+  );
+}
+
+mount(() => (
+  <Composition id="physics" width={1280} height={720} fps={30} durationInFrames={150} component={Toys} bakes={{ toys: physics(scene) }} />
+));

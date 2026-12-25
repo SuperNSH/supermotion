@@ -5,7 +5,7 @@ use std::{
     ffi::OsStr,
     path::{Path, PathBuf},
     sync::{
-        Arc, Condvar, Mutex, MutexGuard,
+        Arc, Condvar, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender},
     },
@@ -37,6 +37,7 @@ use crate::{
     gpu_views::GpuFrames,
     kit::{KitAnswers, SharedFonts},
     scope::Scope,
+    review::BakeReport,
     segment_cache::SegmentStore,
     studio_edits::{self, ChosenDocument, EditDocument, Stage, StageSetup, props_over_studio, studio_sounds},
     video::VideoFrames,
@@ -609,9 +610,25 @@ struct Profiler {
     encode_ns: AtomicU64,
     cache_hits: AtomicU64,
     zero_copy_frames: AtomicU64,
+    bakes: Mutex<BTreeMap<String, BakeTime>>,
+}
+
+#[derive(Debug)]
+struct BakeTime {
+    ms: f64,
+    cached: bool,
 }
 
 impl Profiler {
+    fn add_bakes(&self, reports: &[BakeReport]) {
+        let mut bakes = self.bakes.lock().unwrap_or_else(PoisonError::into_inner);
+        for report in reports {
+            let bake = bakes.entry(report.name.clone()).or_insert(BakeTime { ms: 0.0, cached: true });
+            bake.ms = bake.ms.max(report.ms);
+            bake.cached &= report.cached;
+        }
+    }
+
     fn add_bundle(&self, elapsed: Duration) {
         self.bundle_ns.fetch_add(elapsed.as_nanos() as u64, Ordering::Relaxed);
     }
@@ -642,7 +659,10 @@ impl Profiler {
     }
 
     fn report(&self, total: Duration, outcome: &RunOutcome, deduped: u32, fps: f64) -> Value {
+        let bakes = self.bakes.lock().unwrap_or_else(PoisonError::into_inner);
         json!({
+            "bake_ms": bakes.values().map(|bake| bake.ms).sum::<f64>(),
+            "bake_cached": bakes.values().filter(|bake| bake.cached).count(),
             "bundle_ms": ns_to_ms(self.bundle_ns.load(Ordering::Relaxed)),
             "audio_prepass_ms": ns_to_ms(self.audio_prepass_ns.load(Ordering::Relaxed)),
             "step_ms": ns_to_ms(self.step_ns.load(Ordering::Relaxed)),
@@ -1103,7 +1123,7 @@ fn run_pass(mut config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, 
     };
     let (mut audio, audio_meta) = if needs_audio_pass && pending_audio.is_none() {
         let audio_started = Instant::now();
-        let (clips, meta) = collect_audio_with_fonts(
+        let (clips, meta, bakes) = collect_audio_with_fonts(
             &bundle,
             AudioPass {
                 answers: answers.clone(),
@@ -1117,6 +1137,7 @@ fn run_pass(mut config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, 
             &config.cancel,
         )?;
         profiler.add_audio_prepass(audio_started.elapsed());
+        profiler.add_bakes(&bakes);
         (clips, Some(meta))
     } else {
         (Vec::new(), None)
@@ -1150,6 +1171,7 @@ fn run_pass(mut config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, 
         move || cancel.is_cancelled(),
     )?;
     profiler.add_step(step_start_started.elapsed());
+    profiler.add_bakes(stepper.bake_reports());
     if let Some(expected) = audio_meta.filter(|expected| expected != stepper.meta()) {
         return Err(Error::Metadata(format!(
             "composition `{}` resolved differently in the audio pre-pass and the frames",
@@ -2717,6 +2739,10 @@ impl Stepper {
         self.assets.clone()
     }
 
+    pub(crate) fn bake_reports(&self) -> &[BakeReport] {
+        self.driver.bake_reports()
+    }
+
     pub(crate) fn videos(&mut self) -> &mut VideoFrames {
         &mut self.videos
     }
@@ -3707,7 +3733,10 @@ fn spawn_audio_pass(
                 move || check_cancel.is_cancelled() || check_abort.load(Ordering::Acquire),
             );
             profiler.add_audio_prepass(started.elapsed());
-            outcome.map(|audio| (audio.mix_clips(), audio.meta))
+            outcome.map(|audio| {
+                profiler.add_bakes(&audio.bakes);
+                (audio.mix_clips(), audio.meta)
+            })
         })
         .map_err(|error| Error::io("spawning the audio pre-pass thread", error))?;
     Ok(PendingAudio { handle: Some(handle), abort })
@@ -3715,6 +3744,7 @@ fn spawn_audio_pass(
 
 struct AudioStepper {
     clips: Vec<crate::MixClip>,
+    bakes: Vec<BakeReport>,
     studio: crate::driver::StudioInfo,
     #[cfg(test)]
     three: Arc<crate::three::ThreeScenes>,
@@ -3743,7 +3773,8 @@ fn collect_audio(
     pass: AudioPass<'_>,
     cancel: &Cancel,
 ) -> Result<(Vec<crate::MixClip>, CompositionMeta), Error> {
-    collect_audio_with_fonts(bundle, pass, None, cancel)
+    let (clips, meta, _) = collect_audio_with_fonts(bundle, pass, None, cancel)?;
+    Ok((clips, meta))
 }
 
 fn collect_audio_with_fonts(
@@ -3751,10 +3782,10 @@ fn collect_audio_with_fonts(
     pass: AudioPass<'_>,
     fonts: Option<SharedFonts>,
     cancel: &Cancel,
-) -> Result<(Vec<crate::MixClip>, CompositionMeta), Error> {
+) -> Result<(Vec<crate::MixClip>, CompositionMeta, Vec<BakeReport>), Error> {
     let check = cancel.clone();
     let audio = step_audio_pass_inner(bundle, pass, fonts, move || check.is_cancelled())?;
-    Ok((audio.clips, audio.meta))
+    Ok((audio.clips, audio.meta, audio.bakes))
 }
 
 fn step_audio_pass(bundle: &Bundle, pass: AudioPass<'_>, cancel: &Cancel) -> Result<AudioStepper, Error> {
@@ -3792,6 +3823,8 @@ fn bundle_needs_clock_for_audio(bundle: &Bundle) -> bool {
                 || line.contains("useBeats")
                 || line.contains("useSilences")
                 || line.contains("useWaveform")
+                || line.contains("useBake")
+                || line.contains("useTrack")
         })
 }
 
@@ -3940,6 +3973,7 @@ fn step_audio_pass_with_engine<M: nsh_core::TextEngine + 'static>(
         #[cfg(test)]
         captions: driver.caption_pages(),
         clips: driver.mix_clips(),
+        bakes: driver.bake_reports().to_vec(),
         studio: driver.studio(),
         #[cfg(test)]
         three,
@@ -5068,6 +5102,63 @@ mount(() => <Composition id="late" width={64} height={64} fps={30} durationInFra
         };
         let (clips, _) = collect_audio(&late_bundle, pass, &Cancel::new()).expect("collects late audio");
         assert_eq!(clips.len(), 1);
+    }
+
+    #[test]
+    fn audio_placed_from_a_bake_event_is_mixed_in_sweep_and_lite_modes() {
+        let dir = tempfile::tempdir().unwrap();
+        let entry = dir.path().join("bake-audio.tsx");
+        std::fs::write(
+            &entry,
+            r##"
+import { mount } from "nsh";
+import { AbsoluteFill, Audio, Composition, Sequence, useBake } from "supermotion";
+
+function Scene() {
+  const pile = useBake("pile");
+  return (
+    <AbsoluteFill>
+      {pile.events({ kind: "end" }).map((event) => (
+        <Sequence from={event.frame}>
+          <Audio src="hit.wav" />
+        </Sequence>
+      ))}
+    </AbsoluteFill>
+  );
+}
+
+mount(() => (
+  <Composition id="bake-audio" width={64} height={64} fps={30} durationInFrames={12} component={Scene}
+    bakes={{ pile: { kind: "lines", tag: "audio", count: 1, step: [0, 0, 0] } }} />
+));
+"##,
+        )
+        .unwrap();
+        let bundle = crate::bundle::compile(&entry).unwrap();
+        assert!(bundle_needs_clock_for_audio(&bundle), "a bundle that reads a bake is never only swept");
+        let pass = || AudioPass {
+            answers: KitAnswers::default(),
+            props: None,
+            composition: None,
+            system_fonts: false,
+            scale: 1.0,
+            delay_timeout: DriverOptions::default().delay_timeout,
+        };
+        for mode in [AudioStepMode::Sweep, AudioStepMode::Lite { advance_clock: false, track_animations: false }] {
+            let audio = step_audio_pass_with_engine(
+                &bundle,
+                pass(),
+                SharedFonts::lazy(false),
+                nsh_core::ApproxTextEngine,
+                mode,
+                || false,
+            )
+            .expect("the pre-pass");
+            let clips = audio.mix_clips();
+            assert_eq!(clips.len(), 1);
+            assert_eq!(clips[0].clip.src, "hit.wav");
+            assert!((clips[0].clip.start_s - 11.0 / 30.0).abs() < 1e-9, "{}", clips[0].clip.start_s);
+        }
     }
 
     #[test]

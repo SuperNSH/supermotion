@@ -147,7 +147,7 @@ enum Cmd {
         #[command(subcommand)]
         command: FontsCmd,
     },
-    #[command(about = "Show or clear the content cache of downloaded media and fonts.")]
+    #[command(about = "Show or clear the content cache of downloaded media, fonts, segments and bakes.")]
     Cache {
         #[command(subcommand)]
         command: CacheCmd,
@@ -431,13 +431,13 @@ enum FontsCmd {
 #[derive(Subcommand)]
 enum CacheCmd {
     #[command(
-        about = "Print the content cache's folders of downloaded media and rendered segments, with file counts and sizes."
+        about = "Print the content cache's folders of downloaded media, rendered segments and bakes, with file counts and sizes."
     )]
     Info {
         #[arg(long)]
         json: bool,
     },
-    #[command(about = "Delete every downloaded file and rendered segment in the content cache.")]
+    #[command(about = "Delete every downloaded file, rendered segment and bake in the content cache.")]
     Clear {
         #[arg(long)]
         json: bool,
@@ -2293,6 +2293,21 @@ pub(crate) fn check_json(report: &review::CheckReport, fail_on_warning: bool) ->
             entry
         })
         .collect();
+    let bakes: Vec<Value> = report
+        .bakes
+        .iter()
+        .map(|bake| {
+            json!({
+                "name": bake.name,
+                "kind": bake.kind,
+                "frames": bake.frames,
+                "tracks": bake.tracks,
+                "events": bake.events,
+                "cached": bake.cached,
+                "ms": bake.ms,
+            })
+        })
+        .collect();
     let mut result = json!({
         "type": "result",
         "command": "check",
@@ -2306,6 +2321,7 @@ pub(crate) fn check_json(report: &review::CheckReport, fail_on_warning: bool) ->
         "errors": report.errors(),
         "warnings": report.warnings(),
         "findings": findings,
+        "bakes": bakes,
     });
     if !report.notes.is_empty() {
         result["notes"] = json!(report.notes);
@@ -2890,11 +2906,12 @@ fn run_cache(command: CacheCmd) -> Result<(), Error> {
         CacheCmd::Info { json } => {
             let media = remote::cache_info(&cache)?;
             let segments = remote::segment_cache_info(&cache)?;
+            let bakes = remote::bake_cache_info(&cache)?;
             if json {
-                report::emit(&cache_info_json(&media, &segments));
+                report::emit(&cache_info_json(&media, &segments, &bakes));
                 return Ok(());
             }
-            for info in [media, segments] {
+            for info in [media, segments, bakes] {
                 out!("{}", info.directory.display());
                 out!("{} files, {} bytes", info.files, info.bytes);
             }
@@ -2903,20 +2920,27 @@ fn run_cache(command: CacheCmd) -> Result<(), Error> {
         CacheCmd::Clear { json } => {
             let removed = remote::clear_cache(&cache)?;
             let removed_segments = remote::clear_segment_cache(&cache)?;
+            let removed_bakes = remote::clear_bake_cache(&cache)?;
             let media_dir = cache.join("media");
             let segment_dir = cache.join(remote::SEGMENTS);
+            let bake_dir = cache.join(crate::bake::BAKES);
             if json {
-                report::emit(&cache_clear_json((&media_dir, removed), (&segment_dir, removed_segments)));
+                report::emit(&cache_clear_json(
+                    (&media_dir, removed),
+                    (&segment_dir, removed_segments),
+                    (&bake_dir, removed_bakes),
+                ));
                 return Ok(());
             }
             out!("removed {removed} files from {}", media_dir.display());
             out!("removed {removed_segments} files from {}", segment_dir.display());
+            out!("removed {removed_bakes} files from {}", bake_dir.display());
             Ok(())
         }
     }
 }
 
-fn cache_info_json(info: &remote::CacheInfo, segments: &remote::CacheInfo) -> Value {
+fn cache_info_json(info: &remote::CacheInfo, segments: &remote::CacheInfo, bakes: &remote::CacheInfo) -> Value {
     json!({
         "type": "result",
         "command": "cache info",
@@ -2928,16 +2952,22 @@ fn cache_info_json(info: &remote::CacheInfo, segments: &remote::CacheInfo) -> Va
             "files": segments.files,
             "bytes": segments.bytes,
         },
+        "bakes": {
+            "directory": bakes.directory.display().to_string(),
+            "files": bakes.files,
+            "bytes": bakes.bytes,
+        },
     })
 }
 
-fn cache_clear_json((directory, removed): (&Path, u64), segments: (&Path, u64)) -> Value {
+fn cache_clear_json((directory, removed): (&Path, u64), segments: (&Path, u64), bakes: (&Path, u64)) -> Value {
     json!({
         "type": "result",
         "command": "cache clear",
         "directory": directory.display().to_string(),
         "removed": removed,
         "segments": { "directory": segments.0.display().to_string(), "removed": segments.1 },
+        "bakes": { "directory": bakes.0.display().to_string(), "removed": bakes.1 },
     })
 }
 

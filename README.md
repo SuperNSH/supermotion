@@ -33,6 +33,7 @@ Each area has a page in [skills/supermotion/reference](skills/supermotion/refere
 | Shapes and morphs | SVG paths, animated SVG files, hand-drawn marks, shared-element and text morphs ([shapes](skills/supermotion/reference/media-fx.md), [morph](skills/supermotion/reference/api.md)) |
 | Charts, maps and diagrams | animated charts, a world map and globe, flow, org, Sankey and Gantt diagrams ([charts](skills/supermotion/reference/charts-geo.md), [geo](skills/supermotion/reference/charts-geo.md)) |
 | 3D, Lottie and maths | lit 3D scenes with glTF, OBJ, STL and PLY models (animation clips and skins included) and extruded text, Lottie and dotLottie files with expressions, TeX formulas ([three](skills/supermotion/reference/three.md), [lottie](skills/supermotion/reference/media-fx.md), [tex](skills/supermotion/reference/blocks.md)) |
+| Physics | rigid bodies that fall, collide and swing on joints, a sound on each impact, simulated once and saved; hanging ropes without a simulation ([physics](skills/supermotion/reference/physics.md), [rope](skills/supermotion/reference/three.md)). Run on macOS (Apple silicon) only |
 | Effects and transitions | `<Layer>` compositing, filters, WGSL effects, masks, particles, transitions and a camera ([effects](skills/supermotion/reference/media-fx.md), [transitions](skills/supermotion/reference/api.md)) |
 | Media | video clips with speed, reverse and loop, HDR clips tone mapped to SDR, animated images, mixing, spectrum and beat analysis, remote files and Google Fonts ([video](skills/supermotion/reference/media-fx.md), [audio](skills/supermotion/reference/audio-captions.md), [fonts](skills/supermotion/reference/review.md)) |
 | Output | H.264, HEVC, ProRes, VP9, AV1, GIF, WebP, APNG, audio only, stills and sequences ([output](skills/supermotion/reference/review.md)) |
@@ -180,7 +181,7 @@ frames at 1 and 4 painter threads and from a later start frame.
 | `--fps N` | composition's | Overrides the composition's fps. The number of frames stays, so the video gets shorter or longer, and `useVideoConfig().fps` is N. |
 | `--props JSON` | - | A JSON object merged over the composition's `defaultProps`, or `@file.json` to read it from a file. |
 | `--frame-hashes PATH` | - | Write a blake3 hash of every frame's RGBA, for determinism checks. |
-| `--timings PATH` | - | Write JSON stage timings (`bundle_ms`, `audio_prepass_ms`, `step_ms`, `paint_ms`, `encode_ms`, `total_ms`) and frame/cache counts to `PATH`. |
+| `--timings PATH` | - | Write JSON stage timings (`bundle_ms`, `audio_prepass_ms`, `step_ms`, `paint_ms`, `encode_ms`, `total_ms`, `bake_ms`), `bake_cached` (bakes read back instead of run) and frame/cache counts to `PATH`. |
 | `--cache [DIR]` | off; `.supermotion/cache/segments` without `DIR` | Keep the encoded segments of `--segments` renders in `DIR` and reuse those whose code, props, files, fonts and renderer have not changed. An interrupted render keeps its finished segments. |
 | `--motion-blur N` | off | Average N sub-frames per frame, 1–64. Overrides the composition's `motionBlur`. |
 | `--shutter DEG` | `180` | Shutter angle for `--motion-blur`: above 0, at most 360. Needs `--motion-blur`. |
@@ -297,7 +298,7 @@ Video is written to `.mp4`, `.mov` or `.mkv` as 8-bit H.264 (MPEG-4 Part 2 when 
 
 ### `supermotion cache info [--json]` and `supermotion cache clear [--json]`
 
-The content cache holds the downloaded remote files in `.supermotion/cache/media` and the segments of `render --cache` in `.supermotion/cache/segments` (or in the folder `SUPERMOTION_CACHE` names). `info` prints both folders with their file counts and sizes; `clear` empties both. Both accept `--json`. Segments kept elsewhere with `--cache DIR` are not covered: delete that folder yourself.
+The content cache holds the downloaded remote files in `.supermotion/cache/media`, the segments of `render --cache` in `.supermotion/cache/segments` and saved bakes in `.supermotion/cache/bakes` (or under the folder `SUPERMOTION_CACHE` names). `info` prints the three folders with their file counts and sizes; `clear` empties them. Both accept `--json`. Segments kept elsewhere with `--cache DIR` are not covered: delete that folder yourself.
 
 ### `supermotion mcp`
 

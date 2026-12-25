@@ -1,6 +1,7 @@
 mod app_log;
 pub mod assets;
 mod audio_qa;
+mod bake;
 mod batch;
 pub mod bundle;
 pub mod capture;

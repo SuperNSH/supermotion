@@ -53,6 +53,10 @@ impl RemoteAccess {
         self
     }
 
+    pub(crate) fn cache(&self) -> &Path {
+        &self.cache
+    }
+
     pub fn network(&self) -> bool {
         self.network
     }
@@ -598,6 +602,10 @@ pub fn segment_cache_info(cache: &Path) -> Result<CacheInfo, Error> {
     folder_info(cache.join(SEGMENTS))
 }
 
+pub fn bake_cache_info(cache: &Path) -> Result<CacheInfo, Error> {
+    folder_info(cache.join(crate::bake::BAKES))
+}
+
 fn folder_info(directory: PathBuf) -> Result<CacheInfo, Error> {
     let mut info = CacheInfo { directory: directory.clone(), files: 0, bytes: 0 };
     for path in files_in(&directory)? {
@@ -615,6 +623,10 @@ pub fn clear_cache(cache: &Path) -> Result<u64, Error> {
 /// Removes the segments `render --cache` keeps under the cache folder and returns how many files that was.
 pub fn clear_segment_cache(cache: &Path) -> Result<u64, Error> {
     clear_folder(&cache.join(SEGMENTS))
+}
+
+pub fn clear_bake_cache(cache: &Path) -> Result<u64, Error> {
+    clear_folder(&cache.join(crate::bake::BAKES))
 }
 
 fn clear_folder(directory: &Path) -> Result<u64, Error> {
