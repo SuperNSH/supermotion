@@ -1,6 +1,6 @@
 # Physics: Falling, Colliding and Jointed Bodies
 
-`physics()` simulates rigid bodies (objects that move and collide but do not bend) and soft ones (cloth, ropes, jellies, balloons) once, as a bake, and every frame reads the saved result. Declaring it on the composition and reading it with `useBake` are described under "Bakes" in [api.md](api.md). Cloth can tear, a car can drive, and `shatter` cuts a card into pieces that fall.
+`physics()` simulates rigid bodies (objects that move and collide but do not bend) and soft ones (cloth, ropes, jellies, balloons) once, as a bake, and every frame reads the saved result. Declaring it on the composition and reading it with `useBake` are described under "Bakes" in [api.md](api.md). A bake is as long as the composition unless `physics({ frames: 240, ... })` says otherwise, and holds its last state after that. Cloth can tear, a car can drive, and `shatter` cuts a card into pieces that fall.
 
 For a rope or cable that only has to hang and sway, use `catenary` ([three.md](three.md)), which needs no simulation.
 

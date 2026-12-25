@@ -316,6 +316,7 @@ fn run(job: &Job) -> Result<BakeData, Error> {
             rule.step(&scene, [time(part), time(part + 1)]);
         }
         record(&scene, rule.as_ref(), &mut values);
+        (job.progress)(frame + 1);
     }
     let (width, height) = (scene.width as u32, scene.height as u32);
     Ok(BakeData {
@@ -355,7 +356,8 @@ mod tests {
                 "obstacles": [{ "radius": 3, "path": [{ "frame": 0, "position": [4, 12] }, { "frame": 5, "position": [28, 12] }] }],
             });
             let bake = || {
-                let job = Job { spec: &spec, fps: 30.0, frames: 6, files: &[], cancelled: &|| false };
+                let job =
+                    Job { spec: &spec, fps: 30.0, frames: 6, files: &[], cancelled: &|| false, progress: &|_| {} };
                 encode(&run(&job).expect("bakes")).expect("encodes")
             };
             assert!(bake() == bake(), "{rule}");

@@ -413,6 +413,32 @@ fn event_settings_that_make_no_sense_say_why() {
 }
 
 #[test]
+fn a_shorter_bake_is_the_start_of_the_long_one_and_holds_its_last_state() {
+    let ball = json!({ "shape": "sphere", "radius": 0.5, "positions": [0, 5, 0] });
+    let spec = json!({ "kind": "physics", "bodies": { "a": ball } });
+    let mut own = spec.clone();
+    own["frames"] = json!(12);
+    let (cut, bytes) = bake(&own, 30.0, 3600).expect("bakes");
+    assert_eq!(bytes, bake(&spec, 30.0, 12).expect("bakes").1);
+    assert_eq!(position(&cut, "a", 0, 500), position(&cut, "a", 0, 11));
+}
+
+#[test]
+fn a_bake_says_each_frame_it_has_done() {
+    let solid = json!({ "kind": "physics", "bodies": { "a": { "shape": "sphere", "radius": 0.5,
+        "positions": [0, 5, 0] } } });
+    let grid = json!({ "kind": "gridSim", "rule": "life", "width": 16, "height": 16 });
+    for (kind, spec) in [(&super::physics::KIND, solid), (&super::grid::KIND, grid)] {
+        let done = std::cell::RefCell::new(Vec::new());
+        let progress = |frame| done.borrow_mut().push(frame);
+        let job =
+            super::Job { spec: &spec, fps: 30.0, frames: 5, files: &[], cancelled: &|| false, progress: &progress };
+        (kind.run)(&job).expect("bakes");
+        assert_eq!(done.into_inner().last(), Some(&5), "{}", kind.name);
+    }
+}
+
+#[test]
 fn a_sound_placed_on_a_hit_starts_on_its_frame() {
     let dir = tempfile::tempdir().expect("a temp dir");
     let entry = dir.path().join("clack.tsx");

@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- `supermotion`: `physics()` and `gridSim()` take `frames`, how long to simulate; the bake holds its last state after that.
+- `supermotion`: a bake that takes over 2 seconds prints its progress on stderr, unless `--quiet` is given.
 - `supermotion`: `<Video toneMapping="aces">` and `"neutral"` map HDR clips with the `Scene3D` curves. `"auto"` draws as before.
 - `supermotion`: `Fx.lut` uses every point of a 3D `.cube` up to 65 a side where the layer and frame have room for the table (see `media-fx.md`), instead of always shrinking it to 15, so **pixels change** for cubes above 15.
 - `supermotion`: `supermotion find` searches every component, setting, effect, command and recipe in your own words, and `supermotion show` prints what one name takes. The MCP server has both.

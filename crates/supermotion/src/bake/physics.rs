@@ -287,6 +287,7 @@ fn simulate(scene: &Scene, job: &Job) -> Result<Motion, Error> {
             })),
             None => records.extend_from_slice(&now),
         }
+        (job.progress)(frame + 1);
         for (index, surface) in soft.iter_mut().enumerate() {
             surface.frames.push(match part {
                 Some(t) => surface

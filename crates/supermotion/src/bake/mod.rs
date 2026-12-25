@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     collections::BTreeMap,
     io::Write,
     path::{Path, PathBuf},
@@ -15,6 +16,8 @@ use crate::{
     segment_cache::{hash_file, put, put_stamp},
 };
 
+use self::progress::Progress;
+
 #[cfg(test)]
 mod arm_tests;
 #[cfg(test)]
@@ -30,6 +33,7 @@ mod physics;
 #[cfg(test)]
 mod physics_tests;
 pub(crate) mod picture;
+pub(crate) mod progress;
 #[cfg(test)]
 mod release_tests;
 #[cfg(test)]
@@ -56,6 +60,7 @@ pub(crate) struct Job<'a> {
     pub(crate) frames: u32,
     pub(crate) files: &'a [PathBuf],
     pub(crate) cancelled: &'a dyn Fn() -> bool,
+    pub(crate) progress: &'a dyn Fn(u32),
 }
 
 const KINDS: &[Kind] = &[
@@ -65,6 +70,7 @@ const KINDS: &[Kind] = &[
     lines::KIND,
 ];
 
+#[derive(Clone, Copy)]
 pub(crate) struct Request<'a> {
     pub(crate) name: &'a str,
     pub(crate) spec: &'a Value,
@@ -135,8 +141,16 @@ impl Bakes {
             let built: Vec<&str> = KINDS.iter().map(|kind| kind.name).collect();
             failed(format!("unknown kind \"{wanted}\"; this build has {}", built.join(", ")))
         })?;
-        if request.frames == 0 || request.frames > MAX_FRAMES {
-            return Err(failed(format!("{} frames: a bake holds 1 to {MAX_FRAMES}", request.frames)));
+        let frames = match request.spec.get("frames") {
+            None => request.frames,
+            Some(wanted) => wanted
+                .as_f64()
+                .filter(|count| count.fract() == 0.0 && (1.0..=f64::from(MAX_FRAMES)).contains(count))
+                .ok_or_else(|| failed(format!("frames must be a whole number from 1 to {MAX_FRAMES}, got {wanted}")))?
+                as u32,
+        };
+        if frames == 0 || frames > MAX_FRAMES {
+            return Err(failed(format!("{frames} frames: a bake holds 1 to {MAX_FRAMES}")));
         }
         let mut files = Vec::new();
         let mut contents = Vec::new();
@@ -147,7 +161,7 @@ impl Bakes {
             contents.push(hash_file(&file).map_err(|error| failed(format!("reading {source}: {error}")))?);
             files.push(file);
         }
-        let key = key(request, kind, &contents);
+        let key = key(&Request { frames, ..*request }, kind, &contents);
         let folder = cache.join(BAKES);
         let path = folder.join(format!("{key}.smbake"));
         let slot = self.slot(&path);
@@ -166,8 +180,15 @@ impl Bakes {
         let bake = match saved {
             Some(bake) => bake,
             None => {
-                let job =
-                    Job { spec: request.spec, fps: request.fps, frames: request.frames, files: &files, cancelled };
+                let mut spec = Cow::Borrowed(request.spec);
+                if spec.get("frames").is_some()
+                    && let Some(fields) = spec.to_mut().as_object_mut()
+                {
+                    fields.remove("frames");
+                }
+                let meter = Progress::new(name, frames);
+                let report = |done| meter.frame(done);
+                let job = Job { spec: &spec, fps: request.fps, frames, files: &files, cancelled, progress: &report };
                 let bytes = encode(&(kind.run)(&job)?).map_err(|error| failed(error.to_string()))?;
                 save(&folder, &path, &bytes)?;
                 Bake::decode(bytes).map_err(|error| failed(error.to_string()))?
@@ -417,6 +438,35 @@ mod tests {
             assert_ne!(other.key, first.key);
         }
         assert_eq!(lines::runs("changes"), 4);
+    }
+
+    #[test]
+    fn a_bake_with_frames_has_that_length_whatever_the_composition_is() {
+        let run = Run::new();
+        let mut short = spec("own length");
+        short["frames"] = json!(9);
+        let get = |composition: u32| {
+            let request = Request { name: "pile", spec: &short, fps: 30.0, frames: composition };
+            shared().get(&request, &run.assets, run.dir.path(), &|| false).expect("bakes")
+        };
+        let (first, longer) = (get(4), get(3600));
+        assert_eq!((first.bake.frames(), longer.bake.frames()), (9, 9));
+        assert_eq!(longer.key, first.key);
+        assert_eq!(lines::runs("own length"), 1);
+        assert_ne!(run.get(&process(), &spec("own length")).key, first.key);
+    }
+
+    #[test]
+    fn a_bake_refuses_a_length_it_cannot_hold() {
+        let run = Run::new();
+        for bad in [json!(0), json!(-1), json!(2.5), json!("3"), json!(null), json!(36_001)] {
+            let mut spec = spec("bad length");
+            spec["frames"] = bad.clone();
+            assert_eq!(
+                run.get_at(&process(), &spec, 30.0).expect_err("fails").to_string(),
+                format!("ERR_MOTION_INVALID: bake \"pile\": frames must be a whole number from 1 to 36000, got {bad}")
+            );
+        }
     }
 
     #[test]

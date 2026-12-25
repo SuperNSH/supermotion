@@ -1523,6 +1523,7 @@ fn run_command(extensions: Extensions) -> ExitCode {
         Err(error) => return failed(error, json),
     }
     crate::app_log::print_to_stderr();
+    crate::bake::progress::show(true);
     if !matches!(cli.command, Cmd::Preview(_) | Cmd::Preview3d(_) | Cmd::StudioHost(_) | Cmd::Mcp) {
         crate::app_log::hold_uncaught();
     }
@@ -3566,6 +3567,7 @@ fn with_progress<T>(
     render: impl FnOnce(Box<dyn FnMut(Progress) + Send>) -> Result<T, Error>,
 ) -> Result<T, Error> {
     if *quiet {
+        crate::bake::progress::show(false);
         return render(Box::new(|_| {}));
     }
     if json {
@@ -4089,6 +4091,21 @@ mod review_cli_tests {
     fn several_frames_are_written_to_numbered_files() {
         assert_eq!(numbered(Path::new("out/shot.png"), 12), PathBuf::from("out/shot-00012.png"));
         assert_eq!(numbered(Path::new("shot"), 3), PathBuf::from("shot-00003"));
+    }
+}
+
+#[cfg(test)]
+mod quiet_tests {
+    use super::*;
+
+    #[test]
+    fn quiet_turns_bake_progress_off() {
+        crate::bake::progress::show(true);
+        with_progress(&true, false, |_| {
+            assert!(!crate::bake::progress::shown());
+            Ok(())
+        })
+        .expect("runs");
     }
 }
 

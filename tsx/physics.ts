@@ -106,6 +106,7 @@ export type PhysicsVehicle = {
 };
 
 export type PhysicsOptions = {
+  frames?: number;
   gravity?: Vec3;
   stepsPerSecond?: number;
   ground?: boolean;

@@ -2,6 +2,7 @@ export type GridPathKey = { frame: number; position: [number, number] };
 
 export type GridSimOptions = {
   rule: "ripple" | "life" | "reaction-diffusion" | "smoke";
+  frames?: number;
   width: number;
   height: number;
   stepsPerFrame?: number;

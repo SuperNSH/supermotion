@@ -94,7 +94,7 @@ Types: `AbsoluteFillProps`, `AnimatedImageProps`, `AnimatedNode`, `AudioProps`, 
 
 ## Bakes
 
-A bake runs a motion once, from frame 0 over the whole composition, saves every frame of it, and frames then only read it. Two kinds ship: `physics` ([physics.md](physics.md)) and `gridSim` (grid simulations, below).
+A bake runs a motion once, from frame 0 over the whole composition (or over its own `frames`), saves every frame of it, and frames then only read it. Two kinds ship: `physics` ([physics.md](physics.md)) and `gridSim` (grid simulations, below).
 
 `<Composition bakes>` is an object of specs, or a function of `(props, { width, height, fps, durationInFrames })` that returns one. A spec is plain data with a `kind`: functions and non-finite numbers are errors. A composition takes 16 bakes, and a spec up to 16 MiB of JSON.
 
@@ -111,6 +111,8 @@ A bake runs a motion once, from frame 0 over the whole composition, saves every 
 | `useTrack(track)` | `(at) => rows`, one row of numbers per item, for 2D views. A row is `[x, y, angle]` in a flat `physics` scene, `[x, y, z]` for a points track and `[x, y, z, qx, qy, qz, qw]` for a pose track, and `null` for an item that has not started. Empty in the live preview. At most 1,000,000 numbers (items x frames x numbers per item). |
 
 `at` is a frame on the clock you pass, so inside a `<Sequence>` the motion starts with the sequence. It may be fractional, and it holds the first and last frame outside the range. To play a sound on an event, put `<Audio>` in a `<Sequence from={event.frame}>`.
+
+`frames` in a spec (`physics({ frames: 240, ... })`, `gridSim({ frames: 240, ... })`) is how many frames to simulate, a whole number from 1 to 36000; without it the bake is as long as the composition. After its last frame a bake holds that state, and it has no events past it. Set it when a short scene sits in a long video: a bake is declared on the composition and cannot tell which `<Sequence>` reads it. A bake that takes over 2 seconds prints `baking <name>: frame N of M` on stderr, unless `--quiet` is given.
 
 Bakes are saved in `.supermotion/cache/bakes` under a hash of the spec, fps, length, input files and the supermotion program, so changing colours or text reads the saved bake. `check --json` lists them, `render --timings` reports `bake_ms` and `bake_cached`, and `cache clear` removes them.
 
