@@ -100,7 +100,7 @@ const PLINTH_TOP = 0.25;
 ## 3. The Loop, Six Hard TSX Rules & Key Gotchas
 
 ### Search Before You Build
-Before writing a component, effect or 3D setting by hand, search for it in plain words: `supermotion find "shiny metal"` (MCP `find`). Add `--need "..."` for each further thing. Then `supermotion show NAME` (MCP `show`) prints the import, the props or keys with their types, an example and the guide page.
+Before writing a component, effect or 3D setting by hand, search for it in plain words: `supermotion find "shiny metal"` (MCP `find`). Add `--need "..."` for each further thing. Then `supermotion show NAME` (MCP `show`) prints the import, the props or keys with their types or a function's parameters, an example and the guide page.
 
 - `Not supported: ...` means supermotion does not do it. Say so, offer the nearest thing the answer names, and never fake the feature or claim it works.
 - `No match` only means the words missed. Try other words, or read `supermotion find --list`.

@@ -254,6 +254,27 @@ fn a_named_type_is_shown_with_every_value_it_accepts() {
 }
 
 #[test]
+fn a_function_is_shown_with_its_parameters() {
+    for (name, written) in [
+        ("Fx.bloom", &["signature: Fx.bloom({ intensity = 0.8,", "radius?: number", "): Effect"][..]),
+        ("sdf.sphere", &["signature: sdf.sphere(radius: number, color?: SdfColor3D): SdfNode3D"][..]),
+        ("useBeats", &["signature: useBeats(src: string): Beats"][..]),
+        ("transitionSeries", &["signature: transitionSeries(items: TransitionItem[]): JSX.Element[]"][..]),
+        ("Tl.wait", &["signature: Tl.wait("][..]),
+    ] {
+        let (status, text) = show(&[name]);
+        assert_eq!(status, Some(0), "{name}");
+        for part in written {
+            assert!(text.contains(part), "{name} without {part}: {text}");
+        }
+    }
+    let (_, text) = show(&["Fx.bloom", "--json"]);
+    let report: serde_json::Value = serde_json::from_str(&text).expect("one JSON object");
+    assert!(report["results"][0]["signatures"][0].as_str().unwrap().starts_with("Fx.bloom("));
+    assert!(!show(&["Loupe"]).1.contains("signature"));
+}
+
+#[test]
 fn a_template_is_shown_with_the_props_the_review_page_lists() {
     let (status, text) = show(&["template:quiz"]);
     assert_eq!(status, Some(0));

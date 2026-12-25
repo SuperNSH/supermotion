@@ -17,6 +17,7 @@ pub(crate) struct Shown<'a> {
     props: Vec<(&'static str, &'static str)>,
     template_props: Option<String>,
     guide: Option<&'static str>,
+    signatures: &'static [String],
 }
 
 fn shown<'a>(entry: &'a Entry, items: &BTreeSet<String>) -> Shown<'a> {
@@ -49,6 +50,10 @@ fn shown<'a>(entry: &'a Entry, items: &BTreeSet<String>) -> Shown<'a> {
         props,
         template_props,
         guide,
+        signatures: match props::components().contains_key(name) {
+            true => &[],
+            false => props::signatures().get(name).map_or(&[], Vec::as_slice),
+        },
     }
 }
 
@@ -122,6 +127,7 @@ impl Shown<'_> {
         let mut lines = vec![format!("{} ({}): {}", entry.name, entry.kind, entry.one_line)];
         lines.extend(self.import.clone());
         lines.extend(self.add.as_ref().map(|add| format!("add: {add}")));
+        lines.extend(self.signatures.iter().map(|signature| format!("signature: {signature}")));
         lines.extend(self.type_text.map(|text| format!("type: {text}")));
         if !self.props.is_empty() {
             let label = if self.type_text.is_some() { "keys:" } else { "props:" };
@@ -161,6 +167,9 @@ impl Shown<'_> {
             if let Some(value) = value {
                 fields.insert(key.into(), json!(value));
             }
+        }
+        if !self.signatures.is_empty() {
+            fields.insert("signatures".into(), json!(self.signatures));
         }
         if !self.props.is_empty() {
             let props: Vec<_> = self.props.iter().map(|(name, text)| json!({ "name": name, "type": text })).collect();

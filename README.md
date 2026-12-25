@@ -334,7 +334,7 @@ Say what you want in your own words, such as `supermotion find HDRI`, and get th
 
 ### `supermotion show <name>... [--json]`
 
-Prints what a name from `find` takes: its one line, import, props or keys with their types, an example, related names and the guide page. An unknown name exits 1 and suggests the nearest one. Importing a name that `supermotion` does not export fails with the same suggestion.
+Prints what a name from `find` takes: its one line, import, props or keys with their types, a function's parameters, an example, related names and the guide page. An unknown name exits 1 and suggests the nearest one. Importing a name that `supermotion` does not export fails with the same suggestion.
 
 ### `supermotion inspect <video|entry.tsx>`
 
