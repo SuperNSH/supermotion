@@ -2,12 +2,14 @@ import {
   AbsoluteFill,
   Audio,
   Composition,
+  CustomMesh3D,
   Light,
   Mesh,
   physics,
   Scene3D,
   Sequence,
   svgTexture,
+  Tube3D,
   useBake,
   useCurrentFrame,
   type PhysicsOptions,
@@ -116,9 +118,68 @@ function Pit() {
   );
 }
 
+const SHEET: [number, number] = [24, 16];
+
+const soft: PhysicsOptions = {
+  ground: true,
+  bodies: {
+    rod: {
+      shape: "box",
+      size: [2.5, 0.06, 0.06],
+      type: "kinematic",
+      path: [
+        { frame: 0, position: [-1.6, 2.6, -0.4] },
+        { frame: 45, position: [-1.6, 2.6, -0.4] },
+        { frame: 75, position: [-1, 2.6, -0.4] },
+      ],
+    },
+    throw: { shape: "sphere", radius: 0.3, positions: [-1.6, 1.6, 3], velocity: [0, 4, -5], density: 2, start: 30 },
+    weight: { shape: "sphere", radius: 0.22, positions: [3.62, 2.6, 0], density: 20 },
+  },
+  cloth: {
+    curtain: { size: [2.4, 1.8], position: [-1.6, 1.64, -0.4], segments: SHEET, attach: [{ point: "top", to: "rod" }] },
+  },
+  softRope: {
+    cord: { from: [2, 2.6, 0], to: [3.4, 2.6, 0], segments: 24, pins: ["start"], attach: [{ point: "end", to: "weight" }] },
+  },
+  jelly: { cube: { size: [0.9, 0.9, 0.9], position: [1, 2, 0.6], rotation: [12, 20, 8] } },
+};
+
+function Soft() {
+  const room = useBake("room");
+  const cord = room.useTrack("cord");
+  const frame = useCurrentFrame();
+  return (
+    <AbsoluteFill style={{ backgroundColor: "#0b1120" }}>
+      <Scene3D width={1280} height={720} camera={{ position: [0, 2.4, 7], target: [0, 1.3, 0], fov: 45 }} environment="studio">
+        <Light type="directional" position={[3, 6, 4]} intensity={1.4} />
+        <Mesh geometry="plane" args={[60, 60]} rotation={[-90, 0, 0]} material={{ color: "#1e293b", roughness: 0.9 }} />
+        <Mesh geometry="box" args={[2.5, 0.06, 0.06]} baked={() => room.transform("rod", 0, frame())} material={{ color: "#64748b" }} />
+        <CustomMesh3D
+          positions={() => room.points("curtain", frame())}
+          indices={room.indices("curtain.faces")}
+          material={{ color: "#f87171", roughness: 0.8, doubleSided: true }}
+        />
+        <Mesh geometry="sphere" instances={room.instances("throw", frame())} material={{ color: "#cbd5e1", metalness: 1, roughness: 0.2 }} />
+        <Mesh geometry="sphere" instances={room.instances("weight", frame())} material={{ color: "#38bdf8" }} />
+        {() => {
+          const path = cord(frame()).map((row) => row as Vec3);
+          return path.length > 1 ? <Tube3D path={path} radius={0.025} material={{ color: "#f1f5f9" }} /> : null;
+        }}
+        <CustomMesh3D
+          positions={() => room.points("cube", frame())}
+          indices={room.indices("cube.faces")}
+          material={{ color: "#4ade80", roughness: 0.25 }}
+        />
+      </Scene3D>
+    </AbsoluteFill>
+  );
+}
+
 mount(() => (
   <>
     <Composition id="physics" width={1280} height={720} fps={30} durationInFrames={150} component={Toys} bakes={{ toys: physics(scene) }} />
     <Composition id="physics-flat" width={1280} height={720} fps={30} durationInFrames={90} component={Pit} bakes={{ pit: physics(pit) }} />
+    <Composition id="physics-soft" width={1280} height={720} fps={30} durationInFrames={120} component={Soft} bakes={{ room: physics(soft) }} />
   </>
 ));

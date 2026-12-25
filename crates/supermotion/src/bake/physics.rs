@@ -15,18 +15,34 @@ mod flat_tests;
 mod joints;
 mod path;
 mod sim;
+mod soft;
+#[cfg(test)]
+mod soft_tests;
 mod space;
 
 use joints::Joint;
 use path::Path;
 use sim::Sim;
+use soft::Soft;
 use space::Space;
 
 pub(super) const KIND: Kind = Kind { name: "physics", version: 1, inputs: |_| Vec::new(), run };
 
 const MAX_BODIES: usize = 10_000;
-const SCENE_FIELDS: [&str; 9] =
-    ["kind", "gravity", "stepsPerSecond", "ground", "walls", "plane", "bodies", "joints", "events"];
+const SCENE_FIELDS: [&str; 12] = [
+    "kind",
+    "gravity",
+    "stepsPerSecond",
+    "ground",
+    "walls",
+    "plane",
+    "bodies",
+    "cloth",
+    "softRope",
+    "jelly",
+    "joints",
+    "events",
+];
 const BODY_FIELDS: [&str; 12] = [
     "shape",
     "type",
@@ -51,6 +67,7 @@ struct Scene {
     space: Space,
     joints: Vec<Joint>,
     groups: Vec<Group>,
+    soft: Vec<Soft>,
     events: events::Settings,
 }
 
@@ -90,14 +107,18 @@ fn run(job: &Job) -> Result<BakeData, Error> {
     let scene = scene(job.spec)?;
     let count: usize = scene.groups.iter().map(|group| group.bodies.len()).sum();
     let channels = scene.space.channels();
-    if count as u64 * u64::from(job.frames) * u64::from(channels) * 4 > MAX_BYTES as u64 {
+    let particles: usize = scene.soft.iter().map(Soft::particles).sum();
+    let numbers = count as u64 * u64::from(channels) + particles as u64 * 3;
+    if numbers * u64::from(job.frames) * 4 > MAX_BYTES as u64 {
+        let things = if particles == 0 { "bodies" } else { "bodies and particles" };
         return Err(refused(format!(
-            "{count} bodies over {} frames is over the {} MiB limit: lower the count or the duration",
+            "{} {things} over {} frames is over the {} MiB limit: lower the count or the duration",
+            count + particles,
             job.frames,
             MAX_BYTES >> 20
         )));
     }
-    let (poses, contacts) = simulate(&scene, job)?;
+    let Motion { poses, points, faces, contacts } = simulate(&scene, job)?;
     let mut events = contacts.events(&scene.events, scene.rate, job.fps, job.frames);
     for event in &mut events {
         event.position = scene.space.event_position(event.position);
@@ -126,6 +147,18 @@ fn run(job: &Job) -> Result<BakeData, Error> {
         });
         first += items;
     }
+    let mut first = 0;
+    for (soft, faces) in scene.soft.iter().zip(faces) {
+        let items = soft.particles();
+        let values = points.chunks(particles).flat_map(|frame| &frame[first..first + items]).flatten().copied();
+        let track =
+            |name, items, values| TrackData { name, items, values, names: Vec::new(), scale: None, start: None };
+        tracks.push(track(soft.name.clone(), items as u32, Values::Points(values.collect())));
+        if let Some(name) = soft.faces_name() {
+            tracks.push(track(name, faces.len() as u32, Values::Indices(faces.into_flattened())));
+        }
+        first += items;
+    }
     Ok(BakeData {
         kind: KIND.name.to_owned(),
         frames: job.frames,
@@ -137,14 +170,25 @@ fn run(job: &Job) -> Result<BakeData, Error> {
     })
 }
 
-fn simulate(scene: &Scene, job: &Job) -> Result<(Vec<[f32; 7]>, events::Contacts), Error> {
+struct Motion {
+    poses: Vec<[f32; 7]>,
+    points: Vec<[f32; 3]>,
+    faces: Vec<Vec<[u32; 3]>>,
+    contacts: events::Contacts,
+}
+
+fn simulate(scene: &Scene, job: &Job) -> Result<Motion, Error> {
     let mut sim = Sim::new(scene, job.fps);
     let space = scene.space;
     let mut now: Vec<[f32; 7]> =
         sim.bodies.iter().map(|(_, _, body)| space.first_record(&body.pose, body.degrees)).collect();
     let mut before = now.clone();
+    let faces = sim.faces();
+    let mut here: Vec<[f32; 3]> = sim.particles().collect::<Result<_, _>>()?;
+    let mut there = here.clone();
     let rate = f64::from(scene.rate);
     let mut records = Vec::with_capacity(now.len() * job.frames as usize);
+    let mut points = Vec::with_capacity(here.len() * job.frames as usize);
     for frame in 0..job.frames {
         let at = f64::from(frame) * rate / job.fps;
         while sim.step < at.ceil() as u64 {
@@ -152,7 +196,11 @@ fn simulate(scene: &Scene, job: &Job) -> Result<(Vec<[f32; 7]>, events::Contacts
                 return Err(Error::Cancelled);
             }
             before.copy_from_slice(&now);
+            there.copy_from_slice(&here);
             sim.advance()?;
+            for (held, found) in here.iter_mut().zip(sim.particles()) {
+                *held = found?;
+            }
             for found in sim.poses() {
                 let (index, pose) = found?;
                 now[index] = space.record(&pose, &now[index]);
@@ -165,11 +213,18 @@ fn simulate(scene: &Scene, job: &Job) -> Result<(Vec<[f32; 7]>, events::Contacts
                 Some(_) => std::array::from_fn(|channel| a[channel] + (b[channel] - a[channel]) * t),
                 None => blend(*a, *b, t),
             }));
+            points.extend(
+                there
+                    .iter()
+                    .zip(&here)
+                    .map(|(a, b)| std::array::from_fn::<f32, 3, _>(|axis| a[axis] + (b[axis] - a[axis]) * t)),
+            );
         } else {
             records.extend_from_slice(&now);
+            points.extend_from_slice(&here);
         }
     }
-    Ok((records, sim.contacts))
+    Ok(Motion { poses: records, points, faces, contacts: sim.contacts })
 }
 
 fn scene(spec: &Value) -> Result<Scene, Error> {
@@ -195,12 +250,15 @@ fn scene(spec: &Value) -> Result<Scene, Error> {
         return Err(refused("ground is at y = 0, the top of a flat scene; give walls a y instead".to_owned()));
     }
     let walls = space.walls(fields.get("walls"))?;
+    let none = Map::new();
+    let soft_only = soft::declares(fields);
     let listed = match fields.get("bodies") {
         Some(Value::Object(listed)) => listed,
         Some(_) => return Err(refused("bodies must be an object of body groups".to_owned())),
+        None if soft_only => &none,
         None => return Err(refused("bodies is missing".to_owned())),
     };
-    if listed.is_empty() {
+    if listed.is_empty() && !soft_only {
         return Err(refused("bodies is empty".to_owned()));
     }
     if listed.len() > MAX_TRACKS {
@@ -220,7 +278,8 @@ fn scene(spec: &Value) -> Result<Scene, Error> {
     }
     let events = events::settings(fields.get("events"))?;
     let joints = joints::joints(fields.get("joints"), &groups, space)?;
-    Ok(Scene { gravity, rate, ground, walls, space, joints, groups, events })
+    let soft = soft::soft_bodies(fields, &groups, space)?;
+    Ok(Scene { gravity, rate, ground, walls, space, joints, groups, soft, events })
 }
 
 fn group(name: &str, value: &Value, space: Space) -> Result<Group, Error> {

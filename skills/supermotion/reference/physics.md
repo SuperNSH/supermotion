@@ -1,6 +1,6 @@
 # Physics: Falling, Colliding and Jointed Bodies
 
-`physics()` simulates rigid bodies (objects that move and collide but do not bend) once, as a bake, and every frame reads the saved result. Declaring it on the composition and reading it with `useBake` are described under "Bakes" in [api.md](api.md). There are no soft bodies, cloth, tearing, wind or shattering.
+`physics()` simulates rigid bodies (objects that move and collide but do not bend) and soft ones (cloth, ropes, jellies) once, as a bake, and every frame reads the saved result. Declaring it on the composition and reading it with `useBake` are described under "Bakes" in [api.md](api.md). There is no tearing, wind or shattering.
 
 For a rope or cable that only has to hang and sway, use `catenary` ([three.md](three.md)), which needs no simulation.
 
@@ -69,7 +69,62 @@ A `hit` event is the moment two things, at least one of them a body, start to pu
 ))}
 ```
 
+## Soft bodies
+
+`cloth`, `softRope` and `jelly` sit beside `bodies` in `physics()`, each an object of named things. They are made of particles (points with mass), fall onto the ground, walls, rigid bodies and each other, and need a 3D scene. They are all there from frame 0.
+
+```tsx
+bakes={() => ({
+  room: physics({
+    ground: true,
+    bodies: { rod: { shape: "box", size: [2.5, 0.06, 0.06], type: "kinematic", path: rodPath } },
+    cloth: { curtain: { size: [2.4, 1.8], position: [0, 1.6, 0], segments: [24, 16], attach: [{ point: "top", to: "rod" }] } },
+    softRope: { cord: { from: [2, 2.6, 0], to: [3.4, 2.6, 0], segments: 24, pins: ["start"] } },
+    jelly: { cube: { size: [0.9, 0.9, 0.9], position: [1, 2, 0.6] } },
+  }),
+})}
+// in the component
+<CustomMesh3D positions={() => room.points("curtain", frame())} indices={room.indices("curtain.faces")} material={{ color: "#f87171", doubleSided: true }} />
+```
+
+| Kind | Placed by | Grid (`segments`, 200 a side at most) | Saved as |
+|---|---|---|---|
+| `cloth` | `size: [w, h]`, `position` (centre), `rotation`. Unturned it stands facing +Z, as a plane mesh does; `rotation: [-90, 0, 0]` lays it flat. | `[20, 20]` | points `name`, triangles `name.faces` |
+| `softRope` | `from`, `to` | `20` | points `name`, in order from `from` to `to` |
+| `jelly` | `size: [x, y, z]`, `position` (centre), `rotation` | `[3, 3, 3]` | points `name`, outer triangles `name.faces` |
+
+| Field | Default | Notes |
+|---|---|---|
+| `density` | 1 | kg per square metre of cloth, per metre of rope, per cubic metre of jelly. |
+| `friction` | 0.5 | |
+| `stiffness` | 30, jelly 4 | Spring frequency in Hz; lower is stretchier and wobblier. |
+| `damping` | 1, jelly 0.2 | 0 keeps wobbling; 1 stops at once. It does not slow a swing. |
+| `thickness` (cloth, jelly), `radius` (rope) | 0.02 | How far other things are kept from a particle, in metres. |
+| `pins` | `[]` | Particles that never move. |
+| `attach` | `[]` | `{ point, to }`: ties particles to a rigid body, from the moment it starts, keeping the offset they have then. Attach to a `kinematic` body to move an edge. |
+
+A particle in `pins` or `attach` is named by a side or given as a number. Cloth sides are `top`, `bottom`, `left`, `right`, `topLeft`, `topRight`, `bottomLeft` and `bottomRight` (before `rotation`); rope ends are `start` and `end`; jelly faces are `top`, `bottom`, `left`, `right`, `front` and `back`. Cloth particle numbers run down each column, then left to right: `column * (rows + 1) + row`, which is also the order to write `uvs` in.
+
+- An attached particle still collides with its body, so end a rope at the body's surface rather than its centre.
+- A cloth does not collide with itself, and nothing here tears.
+- Soft bodies make no `hit` events, including a rigid body striking one.
+- 10,000 particles in all. A 40 by 40 cloth took 3.7 s to simulate 3 s in an unoptimised build on an M3 Max.
+
+Draw a rope with `Tube3D`, reading its points as rows:
+
+```tsx
+const cord = room.useTrack("cord");
+{() => {
+  const path = cord(frame()) as Vec3[];
+  return path.length > 1 ? <Tube3D path={path} radius={0.025} /> : null;
+}}
+```
+
+The types are `PhysicsCloth`, `PhysicsClothPoint`, `PhysicsRope`, `PhysicsJelly` and `PhysicsAttachment`.
+
 ## What was run
+
+- `physics-soft` in `examples/features/physics.tsx` (a curtain on a moving rod, a rope with a weight, a jelly cube) rendered 120 frames on the CPU with equal frame hashes at 1 and 8 workers.
 
 - `physics-flat` in the same file (24 discs in a box) rendered 90 frames on the CPU with equal frame hashes at 1 and 8 workers.
 - `examples/features/physics.tsx` (dominoes, a Newton's cradle, falling letter blocks) rendered 150 frames on the CPU with equal frame hashes at 1 and 8 workers.

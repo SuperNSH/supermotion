@@ -43,13 +43,55 @@ export type PhysicsJoint = Ends &
 
 export type PhysicsEvents = { minStrength?: number; limit?: number; cooldownFrames?: number };
 
+export type PhysicsAttachment<Point extends string> = { point: Point | number; to: string };
+
+type Soft<Point extends string> = {
+  density?: number;
+  friction?: number;
+  stiffness?: number;
+  damping?: number;
+  pins?: (Point | number)[];
+  attach?: PhysicsAttachment<Point>[];
+};
+
+export type PhysicsClothPoint =
+  | "top"
+  | "bottom"
+  | "left"
+  | "right"
+  | "topLeft"
+  | "topRight"
+  | "bottomLeft"
+  | "bottomRight";
+
+export type PhysicsCloth = Soft<PhysicsClothPoint> & {
+  size: [number, number];
+  position: Vec3;
+  rotation?: Vec3;
+  segments?: [number, number];
+  thickness?: number;
+};
+
+export type PhysicsRope = Soft<"start" | "end"> & { from: Vec3; to: Vec3; segments?: number; radius?: number };
+
+export type PhysicsJelly = Soft<"top" | "bottom" | "left" | "right" | "front" | "back"> & {
+  size: Vec3;
+  position: Vec3;
+  rotation?: Vec3;
+  segments?: Vec3;
+  thickness?: number;
+};
+
 export type PhysicsOptions = {
   gravity?: Vec3;
   stepsPerSecond?: number;
   ground?: boolean;
   walls?: false | { x?: [number, number]; y?: [number, number]; z?: [number, number] };
   plane?: { pixelsPerMetre: number };
-  bodies: Record<string, PhysicsBodies>;
+  bodies?: Record<string, PhysicsBodies>;
+  cloth?: Record<string, PhysicsCloth>;
+  softRope?: Record<string, PhysicsRope>;
+  jelly?: Record<string, PhysicsJelly>;
   joints?: PhysicsJoint[];
   events?: PhysicsEvents;
 };

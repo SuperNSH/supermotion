@@ -1,0 +1,271 @@
+use std::sync::Arc;
+
+use serde_json::{Value, json};
+use supermotion_3d::bake::{Bake, TrackKind};
+
+use crate::{
+    Error,
+    assets::AssetResolver,
+    bake::{BAKES, Bakes, Request},
+};
+
+fn bake(mut spec: Value, frames: u32) -> Result<(Arc<Bake>, Vec<u8>), Error> {
+    spec["kind"] = json!("physics");
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let assets = AssetResolver::from_files(dir.path(), []).expect("a resolver");
+    let request = Request { name: "pile", spec: &spec, fps: 30.0, frames };
+    let baked = Bakes::new(1 << 30).get(&request, &assets, dir.path(), &|| false)?;
+    let file = std::fs::read(dir.path().join(BAKES).join(format!("{}.smbake", baked.key))).expect("the bake file");
+    Ok((baked.bake, file))
+}
+
+fn soft(spec: Value, frames: u32) -> Arc<Bake> {
+    bake(spec, frames).expect("bakes").0
+}
+
+fn points(bake: &Bake, name: &str, frame: u32) -> Vec<[f32; 3]> {
+    let track = bake.track(name).expect("a track");
+    assert_eq!(track.kind, TrackKind::Points);
+    (0..track.items)
+        .map(|item| {
+            let mut point = [0.0; 3];
+            bake.row(track, item, frame, &mut point);
+            point
+        })
+        .collect()
+}
+
+fn faces(bake: &Bake, name: &str) -> Vec<[u32; 3]> {
+    bake.indices(bake.track(name).expect("a track"), 0)
+}
+
+fn distance(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a.iter().zip(b).map(|(a, b)| (a - b) * (a - b)).sum::<f32>().sqrt()
+}
+
+fn lowest(points: &[[f32; 3]]) -> f32 {
+    points.iter().map(|point| point[1]).fold(f32::MAX, f32::min)
+}
+
+fn highest(points: &[[f32; 3]]) -> f32 {
+    points.iter().map(|point| point[1]).fold(f32::MIN, f32::max)
+}
+
+fn volume(points: &[[f32; 3]], faces: &[[u32; 3]]) -> f32 {
+    faces
+        .iter()
+        .map(|face| {
+            let [a, b, c] = face.map(|corner| points[corner as usize]);
+            let cross = [b[1] * c[2] - b[2] * c[1], b[2] * c[0] - b[0] * c[2], b[0] * c[1] - b[1] * c[0]];
+            (a[0] * cross[0] + a[1] * cross[1] + a[2] * cross[2]) / 6.0
+        })
+        .sum()
+}
+
+#[test]
+fn a_cloth_hangs_from_its_pinned_corners() {
+    let bake = soft(
+        json!({ "cloth": { "sheet": {
+            "size": [2, 1], "position": [0, 3, 0], "rotation": [-90, 0, 0], "segments": [8, 4],
+            "pins": ["topLeft", "topRight"] } } }),
+        60,
+    );
+    let (first, last) = (points(&bake, "sheet", 0), points(&bake, "sheet", 59));
+    assert_eq!(first.len(), 45);
+    let corners = [0, 40];
+    for corner in corners {
+        assert_eq!(first[corner], last[corner]);
+    }
+    assert!(distance(first[0], [-1.0, 3.0, -0.5]) < 0.001, "{:?}", first[0]);
+    assert!(distance(first[40], [1.0, 3.0, -0.5]) < 0.001, "{:?}", first[40]);
+    let deepest = (0..60).map(|frame| lowest(&points(&bake, "sheet", frame))).fold(f32::MAX, f32::min);
+    assert!(deepest < 2.3, "{deepest}");
+    assert_eq!(faces(&bake, "sheet.faces").len(), 64);
+}
+
+#[test]
+fn an_unturned_cloth_stands_facing_the_camera() {
+    let bake = soft(json!({ "cloth": { "flag": { "size": [2, 1], "position": [1, 2, 3], "segments": [2, 2] } } }), 1);
+    let at = points(&bake, "flag", 0);
+    assert!(distance(at[0], [0.0, 2.5, 3.0]) < 0.001, "{:?}", at[0]);
+    assert!(distance(at[8], [2.0, 1.5, 3.0]) < 0.001, "{:?}", at[8]);
+    for face in faces(&bake, "flag.faces") {
+        let [a, b, c] = face.map(|corner| at[corner as usize]);
+        assert!((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]) > 0.0, "{face:?} faces away");
+    }
+}
+
+#[test]
+fn a_cloth_catches_a_ball_and_soft_contacts_are_not_hits() {
+    let bake = soft(
+        json!({ "ground": true,
+            "cloth": { "net": {
+                "size": [2, 2], "position": [0, 1.5, 0], "rotation": [-90, 0, 0], "segments": [10, 10],
+                "pins": ["topLeft", "topRight", "bottomLeft", "bottomRight"] } },
+            "bodies": { "ball": { "shape": "sphere", "radius": 0.3, "positions": [0, 2.5, 0] } },
+        }),
+        90,
+    );
+    let track = bake.track("ball").expect("a track");
+    let ball = bake.pose(track, 0, 89.0).expect("a pose").position;
+    assert!(ball[1] > 0.6, "the ball fell through: {ball:?}");
+    assert!(bake.events().is_empty(), "{:?}", bake.events());
+}
+
+#[test]
+fn a_soft_rope_hangs_from_its_pinned_end_and_keeps_its_length() {
+    let bake = soft(
+        json!({ "softRope": { "cord": { "from": [0, 4, 0], "to": [2, 4, 0], "segments": 10, "pins": ["start"] } } }),
+        120,
+    );
+    let at = points(&bake, "cord", 119);
+    assert_eq!(at.len(), 11);
+    assert_eq!(at[0], [0.0, 4.0, 0.0]);
+    let deepest = (0..120).map(|frame| points(&bake, "cord", frame)[10][1]).fold(f32::MAX, f32::min);
+    assert!(deepest < 2.2, "{deepest}");
+    let length: f32 = at.windows(2).map(|pair| distance(pair[0], pair[1])).sum();
+    assert!((1.9..2.3).contains(&length), "{length}");
+    assert!(bake.track("cord.faces").is_none());
+}
+
+#[test]
+fn an_attached_point_follows_its_body_even_after_resting() {
+    let bake = soft(
+        json!({
+            "bodies": { "hand": { "shape": "sphere", "radius": 0.05, "type": "kinematic", "path": [
+                { "frame": 0, "position": [0, 3, 0] },
+                { "frame": 150, "position": [0, 3, 0] },
+                { "frame": 180, "position": [2, 3, 0] } ] } },
+            "softRope": { "cord": { "from": [0, 3, 0], "to": [0, 2, 0], "segments": 5,
+                "attach": [{ "point": "start", "to": "hand" }] } },
+        }),
+        210,
+    );
+    let at = points(&bake, "cord", 209);
+    assert!(distance(at[0], [2.0, 3.0, 0.0]) < 0.05, "{:?}", at[0]);
+    assert!(at[5][1] < 2.3 && at[5][0] > 1.0, "{:?}", at[5]);
+}
+
+#[test]
+fn an_attachment_waits_for_a_body_that_starts_later() {
+    let bake = soft(
+        json!({
+            "bodies": { "hook": { "shape": "sphere", "radius": 0.05, "type": "fixed", "positions": [0, 3, 0],
+                "start": 15 } },
+            "softRope": { "cord": { "from": [0, 3, 0], "to": [1, 3, 0], "segments": 4,
+                "attach": [{ "point": 0, "to": "hook" }] } },
+        }),
+        60,
+    );
+    assert!(points(&bake, "cord", 14)[0][1] < 2.5);
+    assert!(distance(points(&bake, "cord", 59)[0], [0.0, 3.0, 0.0]) > 0.5, "the anchor is where they met");
+    let drift = distance(points(&bake, "cord", 59)[0], points(&bake, "cord", 16)[0]);
+    assert!(drift < 0.05, "{drift}");
+}
+
+#[test]
+fn a_jelly_squashes_when_it_lands_and_springs_back() {
+    let bake = soft(json!({ "ground": true, "jelly": { "cube": { "size": [1, 1, 1], "position": [0, 1.5, 0] } } }), 90);
+    let heights: Vec<f32> = (0..90)
+        .map(|frame| {
+            let at = points(&bake, "cube", frame);
+            highest(&at) - lowest(&at)
+        })
+        .collect();
+    let squashed = heights.iter().copied().fold(f32::MAX, f32::min);
+    assert!(squashed < 0.85, "{squashed}");
+    assert!(heights[89] > 0.8, "{}", heights[89]);
+    assert!(lowest(&points(&bake, "cube", 89)).abs() < 0.05);
+    let start = volume(&points(&bake, "cube", 0), &faces(&bake, "cube.faces"));
+    assert!((start - 1.0).abs() < 0.01, "outward faces enclose the cube, got {start}");
+}
+
+#[test]
+fn a_pinned_jelly_button_stays_on_its_base() {
+    let bake = soft(
+        json!({ "jelly": { "button": { "size": [1, 0.4, 1], "position": [0, 0.2, 0], "pins": ["bottom"] } },
+            "bodies": { "finger": { "shape": "sphere", "radius": 0.2, "type": "kinematic", "path": [
+                { "frame": 0, "position": [0, 1, 0] },
+                { "frame": 15, "position": [0, 0.35, 0] },
+                { "frame": 30, "position": [0, 1, 0] } ] } },
+        }),
+        90,
+    );
+    let rest = points(&bake, "button", 0);
+    for (frame, moved) in [(15, true), (89, false)] {
+        let at = points(&bake, "button", frame);
+        let dent = rest.iter().zip(&at).map(|(a, b)| a[1] - b[1]).fold(0.0, f32::max);
+        assert_eq!(dent > 0.08, moved, "frame {frame}: {dent}");
+        assert!(rest.iter().zip(&at).filter(|(a, _)| a[1] < 0.001).all(|(a, b)| a == b));
+    }
+}
+
+#[test]
+fn a_soft_scene_bakes_the_committed_bytes_on_every_system() {
+    let spec = json!({ "ground": true,
+        "bodies": { "ball": { "shape": "sphere", "radius": 0.3, "positions": [0.1, 3, 0] } },
+        "cloth": { "sheet": { "size": [2, 2], "position": [0, 2, 0], "rotation": [-90, 10, 0], "segments": [8, 8],
+            "pins": ["topLeft", "topRight"] } },
+        "softRope": { "cord": { "from": [2, 3, 0], "to": [3, 3, 0], "segments": 8, "pins": ["start"] } },
+        "jelly": { "cube": { "size": [0.6, 0.6, 0.6], "position": [-2, 1, 0], "rotation": [10, 0, 20] } },
+    });
+    let (_, file) = bake(spec.clone(), 45).expect("bakes");
+    assert_eq!(bake(spec, 45).expect("bakes").1, file, "two runs on one machine");
+    assert_eq!(
+        blake3::hash(&file).to_hex().as_str(),
+        "866c89c579aa82fb17f5a67e01f1009948e23b4c7ca77171d55b617e3d94ba1b"
+    );
+}
+
+#[test]
+fn a_soft_body_that_cannot_be_simulated_says_why() {
+    let cloth = |field: &str, value: Value| {
+        let mut cloth = json!({ "size": [1, 1], "position": [0, 0, 0] });
+        cloth[field] = value;
+        json!({ "cloth": { "c": cloth } })
+    };
+    let cases = [
+        (cloth("size", json!([1, 0])), "cloth.c.size must be two numbers above 0, got [1,0]"),
+        (cloth("position", Value::Null), "cloth.c.position must be [x, y, z], got null"),
+        (cloth("segments", json!([0, 4])), "cloth.c.segments must be two whole numbers from 1 to 200, got [0,4]"),
+        (cloth("colour", json!(1)), "cloth.c.colour is not a field of a cloth"),
+        (cloth("stiffness", json!(0)), "cloth.c.stiffness must be above 0, got 0"),
+        (
+            cloth("pins", json!(["middle"])),
+            "cloth.c.pins[0] must be a particle from 0 to 440 or one of top, bottom, left, right, topLeft, topRight, bottomLeft, bottomRight, got \"middle\"",
+        ),
+        (
+            cloth("pins", json!([441])),
+            "cloth.c.pins[0] must be a particle from 0 to 440 or one of top, bottom, left, right, topLeft, topRight, bottomLeft, bottomRight, got 441",
+        ),
+        (
+            cloth("attach", json!([{ "point": "top", "to": "arm" }])),
+            "cloth.c.attach[0] names body \"arm\", which does not exist",
+        ),
+        (cloth("attach", json!([{ "to": "arm" }])), "cloth.c.attach[0].point is missing"),
+        (cloth("segments", json!([100, 100])), "10201 particles; the limit is 10000"),
+        (
+            json!({ "softRope": { "r": { "from": [0, 0, 0], "to": [0, 0, 0] } } }),
+            "softRope.r.from and to are the same point",
+        ),
+        (
+            json!({ "jelly": { "j": { "size": [1, 1], "position": [0, 0, 0] } } }),
+            "jelly.j.size must be three numbers above 0, got [1,1]",
+        ),
+        (json!({ "cloth": [] }), "cloth must be an object of named cloths"),
+        (
+            json!({ "bodies": { "a": { "shape": "sphere", "radius": 1, "positions": [0, 0, 0] } },
+                "jelly": { "a": { "size": [1, 1, 1], "position": [0, 0, 0] } } }),
+            "two things are named \"a\"",
+        ),
+        (
+            json!({ "plane": { "pixelsPerMetre": 100 }, "softRope": { "r": { "from": [0, 0], "to": [1, 0] } } }),
+            "softRope needs a 3D scene; a flat scene has no soft bodies",
+        ),
+        (json!({ "cloth": {} }), "bodies is missing"),
+    ];
+    for (spec, why) in cases {
+        let message = bake(spec, 1).expect_err("refused").to_string();
+        assert_eq!(message, format!("ERR_MOTION_INVALID: physics: {why}"));
+    }
+}

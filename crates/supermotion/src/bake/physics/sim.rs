@@ -1,11 +1,11 @@
 use rapier3d::{
-    dynamics::{LockedAxes, MassProperties, RigidBodyBuilder, RigidBodyHandle},
+    dynamics::{LockedAxes, MassProperties, RigidBodyBuilder, RigidBodyHandle, SoftBodyHandle},
     geometry::{ColliderBuilder, SharedShape},
     math::{Pose, Rotation, Vector},
     pipeline::PhysicsWorld,
 };
 
-use super::{Body, Group, Scene, events::Contacts, refused};
+use super::{Body, Group, Scene, events::Contacts, refused, soft::Kind};
 use crate::Error;
 
 pub(super) struct Sim<'a> {
@@ -16,6 +16,8 @@ pub(super) struct Sim<'a> {
     handles: Vec<Option<RigidBodyHandle>>,
     waiting: Vec<(u64, usize)>,
     joints: Vec<usize>,
+    soft: Vec<SoftBodyHandle>,
+    attachments: Vec<(usize, u32, usize)>,
     pub(super) contacts: Contacts,
     pub(super) step: u64,
 }
@@ -43,6 +45,13 @@ impl<'a> Sim<'a> {
             .map(|(index, (_, _, body))| ((f64::from(body.start) * rate / fps).floor() as u64, index))
             .collect();
         waiting.sort_unstable_by(|a, b| b.cmp(a));
+        let soft = scene.soft.iter().map(|soft| world.insert_soft_body(soft.builder.clone())).collect();
+        let attachments = scene
+            .soft
+            .iter()
+            .enumerate()
+            .flat_map(|(index, soft)| soft.attached.iter().map(move |&(particle, body)| (index, particle, body)))
+            .collect();
         Self {
             scene,
             fps,
@@ -51,6 +60,8 @@ impl<'a> Sim<'a> {
             bodies,
             waiting,
             joints: (0..scene.joints.len()).collect(),
+            soft,
+            attachments,
             contacts: Contacts::default(),
             step: 0,
         }
@@ -101,6 +112,14 @@ impl<'a> Sim<'a> {
             self.world.insert_impulse_joint(a, b, data);
         }
         self.joints = waiting;
+        let (handles, soft, world) = (&self.handles, &self.soft, &mut self.world);
+        self.attachments.retain(|&(index, particle, body)| {
+            let Some(body) = handles[body] else { return true };
+            if let Some(soft) = world.soft_bodies.get_mut(soft[index]) {
+                soft.attach_particle(particle as usize, body, &world.bodies);
+            }
+            false
+        });
         Ok(())
     }
 
@@ -120,6 +139,40 @@ impl<'a> Sim<'a> {
             self.flatten();
         }
         Ok(())
+    }
+
+    pub(super) fn faces(&self) -> Vec<Vec<[u32; 3]>> {
+        self.scene
+            .soft
+            .iter()
+            .zip(&self.soft)
+            .map(|(soft, handle)| {
+                let surface = self.world.soft_bodies.get(*handle).map(|body| body.boundary()).unwrap_or_default();
+                match soft.kind {
+                    Kind::Cloth => surface.iter().map(|&[a, b, c]| [a, c, b]).collect(),
+                    Kind::Jelly => surface.to_vec(),
+                    Kind::Rope => Vec::new(),
+                }
+            })
+            .collect()
+    }
+
+    pub(super) fn particles(&self) -> impl Iterator<Item = Result<[f32; 3], Error>> {
+        let lost = self.world.quarantine().soft_bodies();
+        self.scene.soft.iter().zip(&self.soft).flat_map(move |(soft, handle)| {
+            let body = self.world.soft_bodies.get(*handle);
+            (0..soft.particles()).map(move |particle| {
+                let at = body.map(|body| body.particle_position(particle));
+                at.filter(|at| at.is_finite() && !lost.contains(handle)).map(|at| at.to_array()).ok_or_else(|| {
+                    refused(format!(
+                        "{} {} left the finite range at {:.1} s; lower the speed or raise stepsPerSecond",
+                        soft.kind.field(),
+                        soft.name,
+                        self.step as f64 / f64::from(self.scene.rate)
+                    ))
+                })
+            })
+        })
     }
 
     fn flatten(&mut self) {

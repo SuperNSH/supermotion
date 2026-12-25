@@ -1,0 +1,290 @@
+use rapier3d::{
+    dynamics::{SoftBodyBuilder, SoftBodyMaterial, SpringCoefficients},
+    geometry::ColliderBuilder,
+    math::Vector,
+};
+use serde_json::{Map, Value};
+
+use super::{Group, above_zero, joints, refused, space, space::Space, vector};
+use crate::Error;
+
+const KINDS: [Kind; 3] = [Kind::Cloth, Kind::Rope, Kind::Jelly];
+const MAX_PARTICLES: u64 = 10_000;
+const MAX_SEGMENTS: u64 = 200;
+const SHARED_FIELDS: [&str; 6] = ["density", "friction", "stiffness", "damping", "pins", "attach"];
+const THICKNESS: f32 = 0.02;
+
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Kind {
+    Cloth,
+    Rope,
+    Jelly,
+}
+
+impl Kind {
+    pub(super) fn field(self) -> &'static str {
+        match self {
+            Self::Cloth => "cloth",
+            Self::Rope => "softRope",
+            Self::Jelly => "jelly",
+        }
+    }
+
+    fn own_fields(self) -> &'static [&'static str] {
+        match self {
+            Self::Cloth => &["size", "position", "rotation", "segments", "thickness"],
+            Self::Rope => &["from", "to", "segments", "radius"],
+            Self::Jelly => &["size", "position", "rotation", "segments", "thickness"],
+        }
+    }
+
+    fn sides(self) -> &'static [(&'static str, [Option<bool>; 3])] {
+        const LOW: Option<bool> = Some(false);
+        const HIGH: Option<bool> = Some(true);
+        match self {
+            Self::Cloth => &[
+                ("top", [None, LOW, None]),
+                ("bottom", [None, HIGH, None]),
+                ("left", [LOW, None, None]),
+                ("right", [HIGH, None, None]),
+                ("topLeft", [LOW, LOW, None]),
+                ("topRight", [HIGH, LOW, None]),
+                ("bottomLeft", [LOW, HIGH, None]),
+                ("bottomRight", [HIGH, HIGH, None]),
+            ],
+            Self::Rope => &[("start", [LOW, None, None]), ("end", [HIGH, None, None])],
+            Self::Jelly => &[
+                ("top", [None, HIGH, None]),
+                ("bottom", [None, LOW, None]),
+                ("left", [LOW, None, None]),
+                ("right", [HIGH, None, None]),
+                ("front", [None, None, HIGH]),
+                ("back", [None, None, LOW]),
+            ],
+        }
+    }
+}
+
+pub(super) struct Soft {
+    pub(super) kind: Kind,
+    pub(super) name: String,
+    pub(super) builder: SoftBodyBuilder,
+    pub(super) attached: Vec<(u32, usize)>,
+}
+
+impl Soft {
+    pub(super) fn particles(&self) -> usize {
+        self.builder.positions.len()
+    }
+
+    pub(super) fn faces_name(&self) -> Option<String> {
+        (self.kind != Kind::Rope).then(|| format!("{}.faces", self.name))
+    }
+}
+
+pub(super) fn declares(scene: &Map<String, Value>) -> bool {
+    KINDS.iter().any(|kind| {
+        scene.get(kind.field()).is_some_and(|value| value.as_object().is_none_or(|named| !named.is_empty()))
+    })
+}
+
+pub(super) fn soft_bodies(scene: &Map<String, Value>, groups: &[Group], space: Space) -> Result<Vec<Soft>, Error> {
+    let mut listed = Vec::new();
+    for kind in KINDS {
+        let field = kind.field();
+        let Some(value) = scene.get(field) else { continue };
+        if space.plane.is_some() {
+            return Err(refused(format!("{field} needs a 3D scene; a flat scene has no soft bodies")));
+        }
+        let named =
+            value.as_object().ok_or_else(|| refused(format!("{field} must be an object of named {}", plural(kind))))?;
+        listed.extend(named.iter().map(|(name, value)| (name, kind, value)));
+    }
+    listed.sort_by_key(|(name, kind, _)| (*name, kind.field()));
+    let mut taken: Vec<String> = groups.iter().map(|group| group.name.clone()).collect();
+    let mut particles = 0;
+    let mut soft = Vec::new();
+    for (name, kind, value) in listed {
+        let next = one(name, kind, value, groups, &mut particles)?;
+        for name in std::iter::once(next.name.clone()).chain(next.faces_name()) {
+            if taken.contains(&name) {
+                return Err(refused(format!("two things are named \"{name}\"")));
+            }
+            taken.push(name);
+        }
+        soft.push(next);
+    }
+    Ok(soft)
+}
+
+fn plural(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Cloth => "cloths",
+        Kind::Rope => "ropes",
+        Kind::Jelly => "jellies",
+    }
+}
+
+fn one(name: &str, kind: Kind, value: &Value, groups: &[Group], particles: &mut u64) -> Result<Soft, Error> {
+    let at = format!("{}.{name}", kind.field());
+    let fields = value.as_object().ok_or_else(|| refused(format!("{at} must be an object")))?;
+    if let Some(field) = fields
+        .keys()
+        .find(|field| !SHARED_FIELDS.contains(&field.as_str()) && !kind.own_fields().contains(&field.as_str()))
+    {
+        return Err(refused(format!("{at}.{field} is not a field of a {}", kind.field())));
+    }
+    let amount = |field: &str, default: f32| match fields.get(field) {
+        None => Ok(default),
+        Some(value) => above_zero(&format!("{at}.{field}"), Some(value)),
+    };
+    let from_zero = |field: &str, default: f32| match fields.get(field) {
+        None => Ok(default),
+        Some(value) => super::number(value)
+            .filter(|amount| *amount >= 0.0)
+            .ok_or_else(|| refused(format!("{at}.{field} must be 0 or more, got {value}"))),
+    };
+    let point = |field: &str| {
+        let value = fields.get(field).unwrap_or(&Value::Null);
+        vector(value).ok_or_else(|| refused(format!("{at}.{field} must be [x, y, z], got {value}")))
+    };
+    let turn = || match fields.get("rotation") {
+        None => Ok(space::turn(Vector::ZERO)),
+        Some(_) => point("rotation").map(space::turn),
+    };
+    let mut add = |dims: [u64; 3]| {
+        *particles += dims.iter().product::<u64>();
+        if *particles > MAX_PARTICLES {
+            return Err(refused(format!("{particles} particles; the limit is {MAX_PARTICLES}")));
+        }
+        Ok(dims.map(|side| side as usize))
+    };
+    let (builder, dims, measure) = match kind {
+        Kind::Cloth => {
+            let [width, height] = sides(&at, fields, "two")?;
+            let [columns, rows] = segments(&at, fields, "two", [20, 20])?;
+            let (turn, centre) = (turn()?, point("position")?);
+            let dims = add([columns + 1, rows + 1, 1])?;
+            let builder = SoftBodyBuilder::cloth(
+                centre + turn * Vector::new(-width / 2.0, height / 2.0, 0.0),
+                turn * Vector::new(width / columns as f32, 0.0, 0.0),
+                turn * Vector::new(0.0, -height / rows as f32, 0.0),
+                dims[0],
+                dims[1],
+            )
+            .particle_radius(amount("thickness", THICKNESS)?);
+            (builder, dims, width * height)
+        }
+        Kind::Rope => {
+            let (from, to) = (point("from")?, point("to")?);
+            let length = (to - from).length();
+            if length <= 0.0 {
+                return Err(refused(format!("{at}.from and to are the same point")));
+            }
+            let links = match fields.get("segments") {
+                None => 20,
+                Some(value) => count(value).ok_or_else(|| {
+                    refused(format!("{at}.segments must be a whole number from 1 to {MAX_SEGMENTS}, got {value}"))
+                })?,
+            };
+            let dims = add([links + 1, 1, 1])?;
+            let builder = SoftBodyBuilder::rope(from, to, dims[0]).particle_radius(amount("radius", THICKNESS)?);
+            (builder, dims, length)
+        }
+        Kind::Jelly => {
+            let size = Vector::from_array(sides(&at, fields, "three")?);
+            let [x, y, z] = segments(&at, fields, "three", [3, 3, 3])?;
+            let (turn, centre) = (turn()?, point("position")?);
+            let dims = add([x + 1, y + 1, z + 1])?;
+            let mut builder = SoftBodyBuilder::cuboid(Vector::ZERO, size / 2.0, dims[0], dims[1], dims[2])
+                .particle_radius(amount("thickness", THICKNESS)?);
+            builder.positions.iter_mut().for_each(|position| *position = centre + turn * *position);
+            (builder, dims, size.x * size.y * size.z)
+        }
+    };
+    let (stiffness, damping) = if kind == Kind::Jelly { (4.0, 0.2) } else { (30.0, 1.0) };
+    let (stiffness, damping) = (amount("stiffness", stiffness)?, from_zero("damping", damping)?);
+    let firm = SpringCoefficients::new(stiffness, damping);
+    let limp = SpringCoefficients::new(stiffness / 3.0, damping);
+    let mut builder = builder.mass(amount("density", 1.0)? * measure).material(SoftBodyMaterial {
+        bend_softness: limp,
+        shape_matching_softness: limp,
+        ..SoftBodyMaterial::uniform(firm)
+    });
+    builder.collider_template = Some(ColliderBuilder::ball(0.05).density(0.0).friction(from_zero("friction", 0.5)?));
+    let entries = |field: &str| match fields.get(field) {
+        None => Ok(&[] as &[Value]),
+        Some(value) => {
+            value.as_array().map(Vec::as_slice).ok_or_else(|| refused(format!("{at}.{field} must be a list")))
+        }
+    };
+    for (index, value) in entries("pins")?.iter().enumerate() {
+        builder.pinned.extend(picked(&format!("{at}.pins[{index}]"), kind, dims, value)?);
+    }
+    let mut attached = Vec::new();
+    for (index, value) in entries("attach")?.iter().enumerate() {
+        let at = format!("{at}.attach[{index}]");
+        let fields = value
+            .as_object()
+            .filter(|fields| fields.keys().all(|field| field == "point" || field == "to"))
+            .ok_or_else(|| refused(format!("{at} must be {{ point, to }}, got {value}")))?;
+        let value = fields.get("point").ok_or_else(|| refused(format!("{at}.point is missing")))?;
+        let particles = picked(&format!("{at}.point"), kind, dims, value)?;
+        let (body, _) = joints::body(&at, "to", fields, groups)?;
+        attached.extend(particles.into_iter().map(|particle| (particle, body)));
+    }
+    Ok(Soft { kind, name: name.to_owned(), builder, attached })
+}
+
+fn sides<const N: usize>(at: &str, fields: &Map<String, Value>, many: &str) -> Result<[f32; N], Error> {
+    let value = fields.get("size").unwrap_or(&Value::Null);
+    value
+        .as_array()
+        .and_then(|sides| sides.iter().map(super::number).collect::<Option<Vec<_>>>())
+        .and_then(|sides| <[f32; N]>::try_from(sides).ok())
+        .filter(|sides| sides.iter().all(|side| *side > 0.0))
+        .ok_or_else(|| refused(format!("{at}.size must be {many} numbers above 0, got {value}")))
+}
+
+fn count(value: &Value) -> Option<u64> {
+    value.as_u64().filter(|count| (1..=MAX_SEGMENTS).contains(count))
+}
+
+fn segments<const N: usize>(
+    at: &str,
+    fields: &Map<String, Value>,
+    many: &str,
+    default: [u64; N],
+) -> Result<[u64; N], Error> {
+    let Some(value) = fields.get("segments") else { return Ok(default) };
+    value
+        .as_array()
+        .and_then(|sides| sides.iter().map(count).collect::<Option<Vec<_>>>())
+        .and_then(|sides| <[u64; N]>::try_from(sides).ok())
+        .ok_or_else(|| {
+            refused(format!("{at}.segments must be {many} whole numbers from 1 to {MAX_SEGMENTS}, got {value}"))
+        })
+}
+
+fn picked(at: &str, kind: Kind, dims: [usize; 3], value: &Value) -> Result<Vec<u32>, Error> {
+    let total: usize = dims.iter().product();
+    if let Some(particle) = value.as_u64().filter(|particle| *particle < total as u64) {
+        return Ok(vec![particle as u32]);
+    }
+    let side = value.as_str().and_then(|wanted| kind.sides().iter().find(|(name, _)| *name == wanted));
+    let Some((_, side)) = side else {
+        let names: Vec<&str> = kind.sides().iter().map(|(name, _)| *name).collect();
+        return Err(refused(format!(
+            "{at} must be a particle from 0 to {} or one of {}, got {value}",
+            total - 1,
+            names.join(", ")
+        )));
+    };
+    Ok((0..total)
+        .filter(|particle| {
+            let place = [particle / dims[2] / dims[1], particle / dims[2] % dims[1], particle % dims[2]];
+            (0..3).all(|axis| side[axis].is_none_or(|high| place[axis] == if high { dims[axis] - 1 } else { 0 }))
+        })
+        .map(|particle| particle as u32)
+        .collect())
+}

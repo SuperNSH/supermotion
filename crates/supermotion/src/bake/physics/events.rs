@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use rapier3d::{
+    dynamics::RigidBodyType,
     geometry::{Collider, ColliderHandle, ContactPair},
     math::{Pose, Vector},
     pipeline::PhysicsWorld,
@@ -93,6 +94,13 @@ impl Contacts {
         for pair in world.narrow_phase.contact_pairs() {
             // why: rapier reports a contact as started 2 cm early, so only its impulse says the two pushed.
             if pair.total_impulse_magnitude() <= 0.0 {
+                continue;
+            }
+            let soft = |handle: ColliderHandle| {
+                let body = world.colliders[handle].parent();
+                body.is_some_and(|body| world.bodies[body].body_type() == RigidBodyType::SoftFrame)
+            };
+            if soft(pair.collider1) || soft(pair.collider2) {
                 continue;
             }
             let raw = |handle: ColliderHandle| handle.into_raw_parts().0;

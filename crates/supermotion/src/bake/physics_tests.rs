@@ -215,7 +215,7 @@ fn a_spec_that_cannot_be_simulated_says_why() {
         (json!({ "bodies": { "a": 1 } }), "bodies.a must be an object"),
         (
             json!({ "bodies": { "a": {} }, "gravty": 1 }),
-            "gravty is not a field; it takes gravity, stepsPerSecond, ground, walls, plane, bodies, joints, events",
+            "gravty is not a field; it takes gravity, stepsPerSecond, ground, walls, plane, bodies, cloth, softRope, jelly, joints, events",
         ),
         (json!({ "bodies": {}, "gravity": [0, 1] }), "gravity must be [x, y, z], got [0,1]"),
         (json!({ "bodies": {}, "stepsPerSecond": 30 }), "stepsPerSecond must be a whole number from 60 to 960, got 30"),

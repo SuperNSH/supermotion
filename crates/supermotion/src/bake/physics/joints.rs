@@ -190,7 +190,12 @@ fn motor(at: &str, value: &Value, measured: impl Fn(f32) -> f32) -> Result<Motor
     Ok(Motor { speed: measured(speed), max_force })
 }
 
-fn body(at: &str, end: &str, fields: &Map<String, Value>, groups: &[Group]) -> Result<(usize, String), Error> {
+pub(super) fn body(
+    at: &str,
+    end: &str,
+    fields: &Map<String, Value>,
+    groups: &[Group],
+) -> Result<(usize, String), Error> {
     let value = fields.get(end).ok_or_else(|| refused(format!("{at}.{end} is missing")))?;
     let wanted = value.as_str().ok_or_else(|| refused(format!("{at}.{end} must be a body name, got {value}")))?;
     let mut first = 0;
