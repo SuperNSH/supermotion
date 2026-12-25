@@ -55,11 +55,13 @@ pub(crate) fn check(scene: &Scene, settings: PathTrace) -> Result<()> {
             ("surfaceMaterial", shader == Some(true)),
             ("shaderMaterial", shader == Some(false)),
             ("matcap", material.matcap.is_some()),
+            ("subsurface", material.subsurface > 0.0),
             ("triplanar projection", material.triplanar.is_some()),
             ("toonSteps", material.toon_steps >= 2),
             ("wireframe", material.wireframe),
             ("shadowCatcher", material.shadow_catcher.is_some()),
             ("additive blending", material.blending == Blending::Additive),
+            ("fur", material.fur),
         ] {
             if present {
                 return refuse(name);

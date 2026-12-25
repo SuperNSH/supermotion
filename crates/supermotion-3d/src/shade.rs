@@ -91,6 +91,9 @@ pub(crate) struct Surface {
     pub ao: f32,
     pub receive_shadow: bool,
     pub transmission: f32,
+    pub subsurface: f32,
+    pub subsurface_color: Vec3,
+    pub thickness: f32,
 }
 
 impl Surface {
@@ -272,7 +275,43 @@ impl Lighting {
         spot.image_uv(from_light).map_or(Vec3::ZERO, |uv| sample_texture(image, uv).truncate())
     }
 
+    fn subsurface(&self, surface: &Surface, eye: Vec3) -> Vec3 {
+        if surface.subsurface <= 0.0 {
+            return Vec3::ZERO;
+        }
+        let view = (eye - surface.position).normalize_or(Vec3::Z);
+        let through = (-4.0 * surface.thickness).exp2();
+        let mut light_in = Vec3::ZERO;
+        for light in &self.direct {
+            let (to_light, radiance) = match *light {
+                Direct::RectArea(rect) => {
+                    let offset = rect.position - surface.position;
+                    let distance2 = offset.length_squared().max(1e-4);
+                    let to_light = offset / distance2.sqrt();
+                    let area = 4.0 * rect.half_width * rect.half_height;
+                    let solid_angle = (area * to_light.dot(-rect.forward).max(0.0) / distance2).min(2.0 * PI);
+                    (to_light, rect.radiance * solid_angle)
+                }
+                _ => match direct_terms(light, surface.position) {
+                    Some((to_light, radiance)) => (to_light, radiance * self.pattern(light, surface.position)),
+                    None => continue,
+                },
+            };
+            let nl = surface.normal.dot(to_light);
+            let wrapped = ((nl + 0.5) / 1.5).max(0.0) - nl.max(0.0);
+            let facing = view.dot(-to_light).max(0.0);
+            let behind = 0.5 * (-nl).max(0.0) + 0.5 * (facing * facing) * (facing * facing);
+            light_in += radiance * (wrapped + through * behind);
+        }
+        let scale = surface.subsurface * (1.0 - surface.metalness) * (1.0 - surface.transmission) / PI;
+        light_in * surface.albedo * surface.subsurface_color * scale
+    }
+
     pub(crate) fn shade(&self, surface: &Surface, eye: Vec3) -> Vec3 {
+        self.shade_coated(surface, eye) + self.subsurface(surface, eye)
+    }
+
+    fn shade_coated(&self, surface: &Surface, eye: Vec3) -> Vec3 {
         if surface.clearcoat <= 0.0 || surface.coat_normal == surface.normal {
             return self.shade_lobes(surface, eye, 1.0);
         }

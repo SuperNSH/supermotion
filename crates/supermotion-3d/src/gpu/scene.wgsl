@@ -55,6 +55,7 @@ struct Draw {
     specular: vec4f,
     extra: vec4f,
     triplanar: vec4f,
+    subsurface: vec4f,
 }
 
 struct SurfaceMap {
@@ -1373,6 +1374,64 @@ fn shade(
     return out;
 }
 
+fn subsurface_light(
+    position: vec3f,
+    normal: vec3f,
+    albedo: vec3f,
+    metalness: f32,
+    transmission: f32,
+    thickness: f32,
+) -> vec3f {
+    let strength = draw.subsurface.w;
+    if strength <= 0.0 {
+        return vec3f(0.0);
+    }
+    let view = normalize_or(frame.eye.xyz - position, vec3f(0.0, 0.0, 1.0));
+    let through = exp2(-4.0 * thickness);
+    var light_in = vec3f(0.0);
+    for (var index = 0u; index < frame.info.x; index++) {
+        let light = frame.lights[index];
+        var to_light = light.vector.xyz;
+        var radiance = light.radiance.xyz;
+        if light.kind.x > 2.5 {
+            let offset = light.vector.xyz - position;
+            let distance2 = max(dot(offset, offset), 1e-4);
+            to_light = offset * inverseSqrt(distance2);
+            let area = 4.0 * light.axis.w * light.cone.w;
+            let forward = cross(light.cone.xyz, light.axis.xyz);
+            radiance *= min(area * max(dot(-to_light, forward), 0.0) / distance2, 2.0 * PI);
+        } else if light.kind.x > 1.5 {
+            continue;
+        } else if light.kind.x > 0.5 {
+            let offset = light.vector.xyz - position;
+            let distance2 = max(dot(offset, offset), 1e-4);
+            to_light = offset * inverseSqrt(distance2);
+            var falloff = 1.0;
+            if light.kind.y > 0.5 {
+                falloff = smoothstep_clamped(light.cone.x, light.cone.y, dot(-to_light, light.axis.xyz));
+            }
+            let range = light.kind.w;
+            if range > 0.0 {
+                let d_over_r = sqrt(distance2) / range;
+                let ratio2 = d_over_r * d_over_r;
+                let win = clamp(1.0 - ratio2 * ratio2, 0.0, 1.0);
+                falloff *= win * win;
+            }
+            radiance = radiance * (falloff / distance2);
+            if light.kind.y > 0.5 && light.cone.z > 0.0 {
+                radiance *= gobo_light(light, position);
+            }
+        }
+        let nl = dot(normal, to_light);
+        let wrapped = max((nl + 0.5) / 1.5, 0.0) - max(nl, 0.0);
+        let facing = max(dot(view, -to_light), 0.0);
+        let behind = 0.5 * max(-nl, 0.0) + 0.5 * (facing * facing) * (facing * facing);
+        light_in += radiance * (wrapped + through * behind);
+    }
+    let scale = strength * (1.0 - metalness) * (1.0 - transmission) / PI;
+    return light_in * albedo * draw.subsurface.xyz * scale;
+}
+
 fn rotate_env(d: vec3f) -> vec3f {
     let c = frame.sh[0].w;
     let s = frame.sh[1].w;
@@ -1477,6 +1536,7 @@ fn shade_opaque(input: VertexOut, normal: vec3f) -> vec4f {
         0.0,
         dielectric_layers(draw.specular.xyz, draw.specular.w, normal),
     );
+    shaded += subsurface_light(input.world, normal, albedo, draw.surface.x, 0.0, draw.transmission.z);
     if frame.fog.w > 0.0 {
         shaded = mix(shaded, frame.fog.xyz, fog_amount(input.world));
     }
@@ -1691,6 +1751,7 @@ fn shade_plain(world: vec3f, normal: vec3f) -> vec4f {
         0.0,
         dielectric_layers(draw.specular.xyz, draw.specular.w, normal),
     );
+    shaded += subsurface_light(world, normal, draw.color.xyz, draw.surface.x, 0.0, draw.transmission.z);
     if frame.fog.w > 0.0 {
         shaded = mix(shaded, frame.fog.xyz, fog_amount(world));
     }
@@ -1778,6 +1839,7 @@ fn shade_transparent(input: VertexOut, normal: vec3f) -> vec4f {
         0.0,
         dielectric_layers(draw.specular.xyz, draw.specular.w, normal),
     );
+    shaded += subsurface_light(input.world, normal, albedo, draw.surface.x, 0.0, draw.transmission.z);
     if frame.fog.w > 0.0 {
         shaded = mix(shaded, frame.fog.xyz, fog_amount(input.world));
     }
@@ -2270,6 +2332,7 @@ fn shade_main(input: VertexOut, front_facing: bool) -> ShadedMain {
                 dielectric_layers(vec3f(0.0), 0.0, coat_normal),
             );
         }
+        shaded += subsurface_light(input.world, normal, albedo, metalness, transmission, thickness);
     }
     var fogged = shaded;
     if frame.fog.w > 0.0 {

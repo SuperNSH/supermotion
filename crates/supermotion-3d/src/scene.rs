@@ -945,6 +945,8 @@ pub struct Material {
     pub texture: Option<Arc<Texture>>,
     pub triplanar: Option<f32>,
     pub matcap: Option<Arc<Texture>>,
+    pub subsurface: f32,
+    pub subsurface_color: Vec3,
     pub emissive_map: Option<Arc<Texture>>,
     pub normal_map: Option<Arc<Texture>>,
     pub normal_scale: f32,
@@ -965,6 +967,7 @@ pub struct Material {
     pub attenuation_distance: f32,
     pub shader: Option<ShaderMaterial>,
     pub(crate) data: Option<crate::data::DataShade>,
+    pub(crate) fur: bool,
 }
 
 impl Default for Material {
@@ -1003,6 +1006,8 @@ impl Default for Material {
             texture: None,
             triplanar: None,
             matcap: None,
+            subsurface: 0.0,
+            subsurface_color: Vec3::ONE,
             emissive_map: None,
             normal_map: None,
             normal_scale: 1.0,
@@ -1023,6 +1028,7 @@ impl Default for Material {
             attenuation_distance: f32::INFINITY,
             shader: None,
             data: None,
+            fur: false,
         }
     }
 }
@@ -1190,8 +1196,18 @@ impl Material {
                 return Err(Error::new("a material's attenuationColor must be finite"));
             }
         }
+        if !(0.0..=1.0).contains(&self.subsurface) {
+            return Err(Error::new(format!("material subsurface must be from 0 to 1, not {}", self.subsurface)));
+        }
+        if !self.subsurface_color.is_finite() || self.subsurface_color.min_element() < 0.0 {
+            return Err(Error::new("material subsurfaceColor must be finite and non-negative"));
+        }
+        if self.subsurface > 0.0 && !(self.thickness.is_finite() && self.thickness >= 0.0) {
+            return Err(Error::new(format!("a material's thickness must be 0 or more, not {}", self.thickness)));
+        }
         if self.matcap.is_some() {
             for (name, present) in [
+                ("subsurface", self.subsurface > 0.0),
                 ("shader", self.shader.is_some()),
                 ("transmission", self.transmission > 0.0),
                 ("shadowCatcher", self.shadow_catcher.is_some()),
@@ -1650,6 +1666,37 @@ impl Ssao {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
+pub enum LensBend {
+    Radial { k1: f32, k2: f32 },
+    Panini { amount: f32 },
+}
+
+impl LensBend {
+    pub(crate) fn check(&self) -> Result<()> {
+        match *self {
+            Self::Radial { k1, k2 } => {
+                if !(k1.is_finite() && k2.is_finite()) {
+                    return Err(Error::new("Scene3D: lens k1 and k2 must be finite"));
+                }
+                let slope = |r2: f32| 1.0 + r2 * (3.0 * k1 + r2 * 5.0 * k2);
+                let flattest = if k2 > 0.0 { (-3.0 * k1 / (10.0 * k2)).clamp(0.0, 1.0) } else { 0.0 };
+                if slope(flattest) <= 0.0 || slope(1.0) <= 0.0 {
+                    return Err(Error::new(format!(
+                        "Scene3D: lens k1 {k1} and k2 {k2} fold the picture over itself; bring them closer to 0"
+                    )));
+                }
+            }
+            Self::Panini { amount } => {
+                if !(0.0..=1.0).contains(&amount) {
+                    return Err(Error::new(format!("Scene3D: lens amount must be from 0 to 1, not {amount}")));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct Dof {
     pub focus_distance: f32,
@@ -1933,6 +1980,7 @@ pub struct Scene {
     pub ssao: Option<Ssao>,
     pub dof: Option<Dof>,
     pub god_rays: Option<GodRays>,
+    pub lens: Option<LensBend>,
     pub post: Option<PostFx>,
     pub motion_blur: Option<MotionBlur>,
     pub output: Output,
@@ -1964,6 +2012,7 @@ impl Default for Scene {
             ssao: None,
             dof: None,
             god_rays: None,
+            lens: None,
             post: None,
             motion_blur: None,
             output: Output::Color,

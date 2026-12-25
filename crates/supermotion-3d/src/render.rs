@@ -7,15 +7,16 @@ use crate::contact::{Contact, ContactMap};
 use crate::data::{self, data_scene};
 use crate::env_map::EnvMap;
 use crate::error::{Error, Result};
+use crate::lens::Bent;
 use crate::parallel;
 use crate::path::{self, Lens, Tracer};
 use crate::raster::{self, Drawing, Overlay, Pass, ReflectorTarget, Screen, TILE, Tile, TileSamples, View, WVertex};
 use crate::rays::Beam;
 use crate::refraction::{Mip, Refraction};
 use crate::scene::{
-    AlphaMode, Blending, Bloom, Camera, Dof, Fog, Light, Material, Mesh, Object, Output, PostFx, Scene, Ssao, Texture,
-    ToneMapping, check_clip_plane, check_contact_shadows, check_lights, check_points, check_reflector, check_sprite,
-    check_transform, linear_to_srgb,
+    AlphaMode, Blending, Bloom, Camera, Dof, Fog, LensBend, Light, Material, Mesh, Object, Output, PostFx, Scene, Ssao,
+    Texture, ToneMapping, check_clip_plane, check_contact_shadows, check_lights, check_points, check_reflector,
+    check_sprite, check_transform, linear_to_srgb,
 };
 use crate::shade::Lighting;
 use crate::shadow::{self, CasterPart, Casters, LightShadow};
@@ -40,7 +41,23 @@ fn check_image_size(width: u32, height: u32) -> Result<()> {
     Ok(())
 }
 
+fn render_bent(scenes: &[&Scene], bend: LensBend, (width, height): (u32, u32), threads: usize) -> Result<Image> {
+    let center = scenes[scenes.len() / 2];
+    let bent = Bent::new(center, bend, (width, height))?;
+    let wide: Vec<Scene> = scenes.iter().map(|scene| bent.widen(scene, height)).collect();
+    let wide: Vec<&Scene> = wide.iter().collect();
+    let image = render_scenes(&wide, bent.wide.0, bent.wide.1, threads)?;
+    let image = bent.remap(&image, (width, height), threads);
+    Ok(match center.post.as_ref().filter(|post| post.is_active() && center.output == Output::Color) {
+        Some(post) => apply_post(&image, post, threads),
+        None => image,
+    })
+}
+
 pub fn render(scene: &Scene, width: u32, height: u32, threads: usize) -> Result<Image> {
+    if let Some(bend) = scene.lens {
+        return render_bent(&[scene], bend, (width, height), threads);
+    }
     let data = data_scene(scene, height, false)?;
     let scene = data.as_ref().unwrap_or(scene);
     let (radiance, look, active_post) = render_radiance(scene, width, height, threads)?;
@@ -64,6 +81,9 @@ pub fn render_scenes(scenes: &[&Scene], width: u32, height: u32, threads: usize)
     let center = scenes[scenes.len() / 2];
     if center.output.is_middle_frame_only() {
         return render(center, width, height, threads);
+    }
+    if let Some(bend) = center.lens {
+        return render_bent(scenes, bend, (width, height), threads);
     }
     check_image_size(width, height)?;
     let weight = 1.0 / scenes.len() as f32;

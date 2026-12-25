@@ -12,16 +12,18 @@ use crate::decal::Decal;
 use crate::env_map::{EnvMap, MAX_PANELS, Panel};
 use crate::error::{Error, Result};
 use crate::extrude;
+use crate::fur::{self, Fur};
 use crate::geometry;
 use crate::ik::{LookAt, Reach};
 use crate::lut::Lut3D;
 use crate::model::{Bind, ClipLayer, ModelAsset, Posing, Selector, unknown_name};
+use crate::procedural::{self, Kind, Procedural};
 use crate::scene::{
-    AlphaMode, Blending, Bloom, Camera, Dof, Environment, Fog, GodRays, Instance, Light, LightKind, MAX_GOBOS, MAX_IOR,
-    MAX_PATH_BOUNCES, MAX_PATH_SAMPLES, MAX_SHADER_UNIFORMS, MIN_IOR, Material, Mesh, MotionBlur, Object, Output,
-    PathTrace, PostFx, Scene, ShaderMaterial, ShaderUniformKind, Ssao, Texture, TextureFilter, TextureWrap,
-    ToneMapping, check_clip_plane, check_contact_shadows, check_points, check_reflector, check_sprite, check_transform,
-    rect_area_basis, srgb_color,
+    AlphaMode, Blending, Bloom, Camera, Dof, Environment, Fog, GodRays, Instance, LensBend, Light, LightKind,
+    MAX_GOBOS, MAX_IOR, MAX_PATH_BOUNCES, MAX_PATH_SAMPLES, MAX_SHADER_UNIFORMS, MIN_IOR, Material, Mesh, MotionBlur,
+    Object, Output, PathTrace, PostFx, Scene, ShaderMaterial, ShaderUniformKind, Ssao, Texture, TextureFilter,
+    TextureWrap, ToneMapping, check_clip_plane, check_contact_shadows, check_points, check_reflector, check_sprite,
+    check_transform, rect_area_basis, srgb_color,
 };
 use crate::sdf::{
     self, DEFAULT_SDF_RESOLUTION, MAX_SDF_RESOLUTION, MIN_SDF_RESOLUTION, SdfColor, SdfColorZone, SdfNode, SdfOptions,
@@ -152,6 +154,7 @@ pub fn parse_scene(json: &str, assets: &mut dyn Assets) -> Result<Scene> {
         ssao: ssao(root.get("ssao")).map_err(scene_error)?,
         dof: dof(root.get("dof")).map_err(scene_error)?,
         god_rays: god_rays(root.get("godRays")).map_err(scene_error)?,
+        lens: lens(root.get("lens")).map_err(scene_error)?,
         post: post(root.get("post"), assets).map_err(scene_error)?,
         motion_blur: motion_blur(root.get("motionBlur")).map_err(scene_error)?,
         output: output(root.get("output")).map_err(scene_error)?,
@@ -161,6 +164,9 @@ pub fn parse_scene(json: &str, assets: &mut dyn Assets) -> Result<Scene> {
     scene.check_sky()?;
     if let Some(dof) = &scene.dof {
         dof.check()?;
+    }
+    if let Some(lens) = &scene.lens {
+        lens.check()?;
     }
     if let Some(lights) = root.get("lights").and_then(Value::as_array) {
         for value in lights {
@@ -452,6 +458,82 @@ fn check_projection(mesh: &Mesh, material: &Material) -> Result<()> {
     Ok(())
 }
 
+fn parse_fur(value: &Value) -> Result<Fur> {
+    let fields = object(value, "fur")?;
+    let known = ["length", "density", "shells", "seed"];
+    if let Some(name) = fields.keys().find(|name| !known.contains(&name.as_str())) {
+        return Err(Error::new(format!("fur takes length, density, shells and seed, not \"{name}\"")));
+    }
+    let whole = |name: &str, fallback: u32, min: u32, max: u32| {
+        let value = fields.get(name).filter(|value| !value.is_null());
+        value.map_or(Ok(fallback), |value| u32_range(Some(value), &format!("fur {name}"), min, max))
+    };
+    Ok(Fur {
+        length: positive(fields.get("length"), "fur length")?,
+        density: whole("density", 64, 1, fur::MAX_DENSITY)?,
+        shells: whole("shells", 24, 1, fur::MAX_SHELLS)?,
+        seed: whole("seed", 0, 0, u32::MAX)?,
+    })
+}
+
+fn push_fur(first: usize, fields: &Map<String, Value>, assets: &mut dyn Assets, out: &mut Vec<Object>) -> Result<()> {
+    let Some(value) = fields.get("fur").filter(|value| !value.is_null()) else {
+        return Ok(());
+    };
+    let fur = parse_fur(value)?;
+    let bases = out[first..].to_vec();
+    let end = out.len();
+    for mut object in bases {
+        let (Object::Mesh { mesh, material, .. } | Object::InstancedMesh { mesh, material, .. }) = &mut object else {
+            continue;
+        };
+        if material.is_transparent() || matches!(material.alpha_mode, AlphaMode::Mask { .. }) {
+            return Err(Error::new("fur needs an opaque material"));
+        }
+        for (name, present) in [
+            ("shader", material.shader.is_some()),
+            ("matcap", material.matcap.is_some()),
+            ("triplanar projection", material.triplanar.is_some()),
+            ("wireframe", material.wireframe),
+            ("shadowCatcher", material.shadow_catcher.is_some()),
+        ] {
+            if present {
+                return Err(Error::new(format!("fur cannot be combined with {name}")));
+            }
+        }
+        let map = material.texture.clone();
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"fur");
+        hasher.update(&fur.density.to_le_bytes());
+        hasher.update(&fur.seed.to_le_bytes());
+        if let Some(map) = &map {
+            hasher.update(&texture_digest(map, "fur", 0.0));
+        }
+        let coat = assets.derived_texture(*hasher.finalize().as_bytes(), &mut || fur.coat(map.as_deref()))?;
+        material.texture = Some(coat);
+        material.cast_shadow = false;
+        material.fur = true;
+        let (base, color) = (mesh.clone(), material.color);
+        for level in 1..=fur.shells {
+            let height = level as f32 / fur.shells as f32;
+            let shell = Arc::new(fur.shell(&base, level)?);
+            let mut layer = object.clone();
+            if let Object::Mesh { mesh, material, .. } | Object::InstancedMesh { mesh, material, .. } = &mut layer {
+                *mesh = shell;
+                material.color = (color.truncate() * (0.5 + 0.5 * height)).extend(color.w);
+                material.alpha_mode = AlphaMode::Mask { cutoff: height - 0.5 / fur.shells as f32 };
+            }
+            out.push(layer);
+        }
+    }
+    for object in &mut out[first..end] {
+        if let Object::Mesh { material, .. } | Object::InstancedMesh { material, .. } = object {
+            material.color = (material.color.truncate() * 0.5).extend(material.color.w);
+        }
+    }
+    Ok(())
+}
+
 const MAX_DECALS: usize = 16;
 const DECAL_LIFT: f32 = 0.001;
 
@@ -553,6 +635,9 @@ fn shapes(
     if !matches!(kind, "mesh" | "model") && levels > 0 {
         return Err(fail(Error::new("subdivide works on a Mesh only")));
     }
+    if !matches!(kind, "mesh" | "model") && fields.get("fur").is_some_and(|value| !value.is_null()) {
+        return Err(fail(Error::new("fur works on a Mesh only")));
+    }
     match kind {
         "mesh" => {
             let geometry_name = text(fields.get("geometry"), "geometry").map_err(fail)?;
@@ -572,7 +657,9 @@ fn shapes(
                 mesh = subdivided(&mesh, None, levels, assets).map_err(fail)?;
             }
             let mat = material(fields.get("material"), assets).map_err(fail)?;
+            let first = out.len();
             push_mesh_object(mesh.clone(), matrix, mat.clone(), fields, assets, out).map_err(fail)?;
+            push_fur(first, fields, assets, out).map_err(fail)?;
             let still = Surface { rest: (&mesh, Mat4::IDENTITY), posed: (&mesh, Mat4::IDENTITY), material: &mat };
             push_decals(&[still], matrix, Mat4::IDENTITY, fields, assets, out).map_err(fail)
         }
@@ -727,6 +814,7 @@ fn shapes(
                 None => None,
             };
             out.reserve(posed.len());
+            let first = out.len();
             for (part, material) in posed.iter().zip(&materials) {
                 check_projection(&part.mesh, material).map_err(fail)?;
                 let material = material.clone();
@@ -739,6 +827,7 @@ fn shapes(
                     }
                 }
             }
+            push_fur(first, fields, assets, out).map_err(fail)?;
             if fields.get("decals").is_some_and(|value| !value.is_null()) {
                 let mut rest = assets.model(src).map_err(fail)?;
                 if levels > 0 {
@@ -1504,6 +1593,12 @@ fn material_over(base: Material, value: Option<&Value>, assets: &mut dyn Assets)
     if let Some(value) = fields.get("dispersion").filter(|value| !value.is_null()) {
         material.dispersion = positive_or_zero(Some(value), "material dispersion")?;
     }
+    if let Some(value) = fields.get("subsurface").filter(|value| !value.is_null()) {
+        material.subsurface = unit(Some(value), "material subsurface")?;
+    }
+    if let Some(value) = fields.get("subsurfaceColor").filter(|value| !value.is_null()) {
+        material.subsurface_color = color3(Some(value), "material subsurfaceColor")?;
+    }
     material.wireframe = flag(fields.get("wireframe"), "material wireframe", material.wireframe)?;
     material.flat_shading = flag(fields.get("flatShading"), "material flatShading", material.flat_shading)?;
     material.double_sided = flag(fields.get("doubleSided"), "material doubleSided", material.double_sided)?;
@@ -1705,6 +1800,46 @@ fn shader_uniform_value(value: &Value, what: &str) -> Result<(Vec4, ShaderUnifor
     }
 }
 
+fn procedural_texture(
+    kind: &Value,
+    fields: &Map<String, Value>,
+    what: &str,
+    linear: bool,
+    assets: &mut dyn Assets,
+) -> Result<Arc<Texture>> {
+    let kind = kind
+        .as_str()
+        .and_then(Kind::named)
+        .ok_or_else(|| Error::new(format!("{what} procedural must be wood, marble, brick or concrete, not {kind}")))?;
+    let seed = match fields.get("seed").filter(|v| !v.is_null()) {
+        Some(value) => u32_range(Some(value), &format!("{what} seed"), 0, u32::MAX)?,
+        None => 0,
+    };
+    let size = match fields.get("size").filter(|v| !v.is_null()) {
+        Some(value) => u32_range(Some(value), &format!("{what} size"), procedural::MIN_SIZE, procedural::MAX_SIZE)?,
+        None => procedural::DEFAULT_SIZE,
+    };
+    let colors = match fields.get("colors").filter(|v| !v.is_null()) {
+        None => kind.colors(),
+        Some(value) => {
+            let wrong = || Error::new(format!("{what} colors must be two colors"));
+            let [first, second] = value.as_array().map(Vec::as_slice).ok_or_else(wrong)? else {
+                return Err(wrong());
+            };
+            let color = |value: &Value| -> Result<[f32; 3]> {
+                let channels = numbers(Some(value), &format!("{what} colors"))?;
+                match channels[..] {
+                    [r, g, b] | [r, g, b, _] => Ok([r, g, b]),
+                    _ => Err(wrong()),
+                }
+            };
+            [color(first)?, color(second)?]
+        }
+    };
+    let procedural = Procedural { kind, seed, size, colors };
+    assets.derived_texture(procedural.key(linear), &mut || procedural.texture(linear))
+}
+
 fn texture_field(
     value: Option<&Value>,
     what: &str,
@@ -1752,7 +1887,9 @@ fn texture_field(
                     }
                 },
             };
-            let tex = if let Some(src) = fields.get("src").and_then(Value::as_str) {
+            let tex = if let Some(kind) = fields.get("procedural").filter(|v| !v.is_null()) {
+                procedural_texture(kind, fields, what, linear, assets)?
+            } else if let Some(src) = fields.get("src").and_then(Value::as_str) {
                 load_texture_src(src, linear, assets)?
             } else if let Some(svg) = fields.get("svg").and_then(Value::as_str) {
                 let width = u32_range(fields.get("width"), &format!("{what} width"), 1, 8192)?;
@@ -1770,7 +1907,7 @@ fn texture_field(
                 };
                 assets.scene_texture(&scene_json, width, height)?
             } else {
-                return Err(Error::new(format!("{what} object must have src, svg, or scene")));
+                return Err(Error::new(format!("{what} object must have src, svg, scene, or procedural")));
             };
             (tex, repeat, offset, rotation, wrap, filter)
         }
@@ -2379,6 +2516,25 @@ fn dof(value: Option<&Value>) -> Result<Option<Dof>> {
         dof.squeeze = positive(Some(value), "dof squeeze")?;
     }
     Ok(Some(dof))
+}
+
+fn lens(value: Option<&Value>) -> Result<Option<LensBend>> {
+    let Some(value) = value.filter(|value| !value.is_null()) else {
+        return Ok(None);
+    };
+    let fields = object(value, "lens")?;
+    let bend = match text(fields.get("type"), "lens type")? {
+        "radial" => {
+            let term = |name: &str| match fields.get(name).filter(|value| !value.is_null()) {
+                Some(value) => number(Some(value), &format!("lens {name}")),
+                None => Ok(0.0),
+            };
+            LensBend::Radial { k1: term("k1")?, k2: term("k2")? }
+        }
+        "panini" => LensBend::Panini { amount: number(fields.get("amount"), "lens amount")? },
+        other => return Err(Error::new(format!("lens type must be radial or panini, not \"{other}\""))),
+    };
+    Ok(Some(bend))
 }
 
 fn god_rays(value: Option<&Value>) -> Result<Option<GodRays>> {

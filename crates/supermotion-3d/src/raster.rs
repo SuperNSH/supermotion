@@ -806,6 +806,9 @@ fn shade_pixel(
             ao,
             receive_shadow: material.receive_shadow,
             transmission,
+            subsurface: material.subsurface,
+            subsurface_color: material.subsurface_color,
+            thickness,
         };
         drawing.lighting.shade(&surface, drawing.eye)
     };

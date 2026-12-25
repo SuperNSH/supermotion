@@ -7,6 +7,7 @@ mod decal;
 mod env_map;
 mod error;
 mod extrude;
+mod fur;
 mod geometry;
 mod gltf_buffers;
 mod gltf_material;
@@ -17,6 +18,7 @@ mod grid;
 mod icc;
 mod ik;
 mod json;
+mod lens;
 mod lut;
 mod mesh_files;
 mod model;
@@ -25,6 +27,7 @@ mod obj;
 mod parallel;
 mod path;
 mod ply;
+mod procedural;
 mod raster;
 mod rays;
 mod refraction;
@@ -60,10 +63,10 @@ pub use model::{Bind, ClipInfo, ClipLayer, ModelAsset, ModelInfo, Posing, RigNod
 pub use render::{Image, map_tone, render, render_scenes};
 pub use scatter::{Clumps, ScatterOptions, scatter, triangles};
 pub use scene::{
-    AlphaMode, Blending, Bloom, Camera, Dof, Environment, Fog, GodRays, Instance, Light, LightKind, MAX_PATH_BOUNCES,
-    MAX_PATH_SAMPLES, MAX_SHADER_BYTES, MAX_SHADER_UNIFORMS, Material, Mesh, MotionBlur, Object, Output, PathTrace,
-    PostFx, Scene, ShaderMaterial, ShaderUniformKind, Ssao, Texture, TextureFilter, TextureWrap, ToneMapping,
-    linear_to_srgb, srgb_color, srgb_to_linear,
+    AlphaMode, Blending, Bloom, Camera, Dof, Environment, Fog, GodRays, Instance, LensBend, Light, LightKind,
+    MAX_PATH_BOUNCES, MAX_PATH_SAMPLES, MAX_SHADER_BYTES, MAX_SHADER_UNIFORMS, Material, Mesh, MotionBlur, Object,
+    Output, PathTrace, PostFx, Scene, ShaderMaterial, ShaderUniformKind, Ssao, Texture, TextureFilter, TextureWrap,
+    ToneMapping, linear_to_srgb, srgb_color, srgb_to_linear,
 };
 pub use sdf::{
     DEFAULT_SDF_RESOLUTION, MAX_SDF_RESOLUTION, MIN_SDF_RESOLUTION, SdfColor, SdfColorZone, SdfNode, SdfOptions,
