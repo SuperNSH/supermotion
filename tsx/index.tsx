@@ -507,9 +507,11 @@ export function Sequence(props: SequenceProps) {
   const mounted = () =>
     !empty && parent.frame() >= offset - premountFor && parent.toAbsolute(parent.frame() - postmountFor) < end;
   // why: NSH runs components untracked, so a function child must run inside the provider to read the sequence frame.
-  const body = () => {
+  const body = (): JSX.Element => {
     const children = props.children;
-    return typeof children === "function" ? untracked(() => children(info.frame)) : children;
+    // why: NSH gives a component whose root is an `<If>` as a function without parameters, which it must call itself to follow.
+    if (typeof children === "function" && children.length > 0) return untracked(() => children(info.frame));
+    return children as JSX.Element;
   };
   return (
     <FrameContext.Provider value={info}>
