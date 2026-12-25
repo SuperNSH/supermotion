@@ -15,7 +15,7 @@ use crate::extrude;
 use crate::geometry;
 use crate::ik::{LookAt, Reach};
 use crate::lut::Lut3D;
-use crate::model::{ClipLayer, ModelAsset, Posing, Selector, unknown_name};
+use crate::model::{Bind, ClipLayer, ModelAsset, Posing, Selector, unknown_name};
 use crate::scene::{
     AlphaMode, Blending, Bloom, Camera, Dof, Environment, Fog, GodRays, Instance, Light, LightKind, MAX_GOBOS, MAX_IOR,
     MAX_PATH_BOUNCES, MAX_PATH_SAMPLES, MAX_SHADER_UNIFORMS, MIN_IOR, Material, Mesh, MotionBlur, Object, Output,
@@ -38,6 +38,7 @@ pub struct ModelPart {
     pub material: Material,
     pub matrix: Mat4,
     pub names: PartNames,
+    pub bind: Option<Arc<Bind>>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -382,7 +383,8 @@ fn check_subdivided(triangles: usize, levels: u32) -> Result<()> {
     Err(Error::new(format!("subdivide {levels} would make {total} triangles; the limit is {MAX_SUBDIVIDED_TRIANGLES}")))
 }
 
-fn subdivided(mesh: &Mesh, levels: u32, assets: &mut dyn Assets) -> Result<Arc<Mesh>> {
+fn subdivided(mesh: &Mesh, bind: Option<&Bind>, levels: u32, assets: &mut dyn Assets) -> Result<Arc<Mesh>> {
+    let shape = bind.map(Bind::topology);
     let mut hasher = blake3::Hasher::new();
     hasher.update(&levels.to_le_bytes());
     for count in [mesh.positions.len(), mesh.uvs.len(), mesh.uvs1.len(), mesh.colors.len()] {
@@ -397,13 +399,23 @@ fn subdivided(mesh: &Mesh, levels: u32, assets: &mut dyn Assets) -> Result<Arc<M
     for index in &mesh.indices {
         hasher.update(&index.to_le_bytes());
     }
+    if let Some(shape) = shape {
+        for held in [&shape.indices, &shape.at, &shape.first] {
+            hasher.update(&(held.len() as u64).to_le_bytes());
+            held.iter().for_each(|value| {
+                hasher.update(&value.to_le_bytes());
+            });
+        }
+    }
     let key = MeshKey::hashed("subdivide", *hasher.finalize().as_bytes());
-    assets.mesh(key, &mut || Ok(geometry::subdivide(mesh, levels)))
+    assets.mesh(key, &mut || Ok(geometry::subdivide(mesh, shape, levels)))
 }
 
 fn subdivided_parts(parts: &[ModelPart], levels: u32, assets: &mut dyn Assets) -> Result<Arc<Vec<ModelPart>>> {
     check_subdivided(parts.iter().map(|part| part.mesh.triangle_count()).sum(), levels)?;
-    let smooth = |part: &ModelPart| Ok(ModelPart { mesh: subdivided(&part.mesh, levels, assets)?, ..part.clone() });
+    let smooth = |part: &ModelPart| {
+        Ok(ModelPart { mesh: subdivided(&part.mesh, part.bind.as_deref(), levels, assets)?, ..part.clone() })
+    };
     parts.iter().map(smooth).collect::<Result<_>>().map(Arc::new)
 }
 
@@ -557,7 +569,7 @@ fn shapes(
             }
             if levels > 0 {
                 check_subdivided(mesh.triangle_count(), levels).map_err(fail)?;
-                mesh = subdivided(&mesh, levels, assets).map_err(fail)?;
+                mesh = subdivided(&mesh, None, levels, assets).map_err(fail)?;
             }
             let mat = material(fields.get("material"), assets).map_err(fail)?;
             push_mesh_object(mesh.clone(), matrix, mat.clone(), fields, assets, out).map_err(fail)?;

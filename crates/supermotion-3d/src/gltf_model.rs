@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use base64::Engine as _;
 use glam::{Mat4, Quat, Vec2, Vec3, Vec4};
@@ -634,7 +634,8 @@ fn collect_parts(
                 None => None,
             };
             let morph = morph.map(|targets| MorphTargets { names: target_names(&mesh), ..targets });
-            parts.push(AssetPart { look: default, variants, node: node.index(), skin, morph });
+            let (skin, morph) = (skin.map(Arc::new), morph.map(Arc::new));
+            parts.push(AssetPart { look: default, variants, node: node.index(), skin, morph, bind: OnceLock::new() });
         }
     }
     Ok(())

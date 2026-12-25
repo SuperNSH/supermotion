@@ -1,8 +1,12 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use base64::Engine as _;
 use glam::{Mat4, Vec3};
-use supermotion_3d::{Assets, Mesh, ModelPart, Object, Result, Scene, Texture, parse_scene};
+use serde_json::json;
+use supermotion_3d::{
+    Assets, Mesh, ModelAsset, ModelPart, Object, Posing, Result, Scene, Texture, load_gltf_asset, parse_scene,
+};
 
 const HEAD: &str = r#""camera":{"position":[0,0,6],"target":[0,0,0],"up":[0,1,0],"fov":45,"near":0.1,"far":100},"environment":"studio""#;
 
@@ -96,6 +100,127 @@ fn every_part_of_a_model_is_subdivided_and_decals_still_fit() -> Result<()> {
     assert_eq!(mesh_of(&held, 0).triangle_count(), 48);
     assert_eq!(mesh_of(&held, 1).triangle_count(), 48);
     assert!(held.objects.len() > 2, "the decal is cut from the smoothed surface");
+    Ok(())
+}
+
+struct Card(Mesh);
+
+impl Assets for Card {
+    fn model(&mut self, _src: &str) -> Result<Arc<Vec<ModelPart>>> {
+        Ok(Arc::new(vec![ModelPart { mesh: Arc::new(self.0.clone()), ..ModelPart::default() }]))
+    }
+
+    fn texture(&mut self, _src: &str) -> Result<Arc<Texture>> {
+        Files.texture("")
+    }
+}
+
+fn card(cells: u32, sides: usize, copies: bool) -> Mesh {
+    let points = cells + 1;
+    let mut mesh = Mesh::default();
+    for _ in 0..if copies { sides } else { 1 } {
+        for at in 0..points * points {
+            let [x, y] = [at % points, at / points].map(|step| step as f32 / cells as f32 - 0.5);
+            mesh.positions.push(Vec3::new(x, y, 0.0));
+            mesh.normals.push(Vec3::Z);
+        }
+    }
+    for side in 0..sides as u32 {
+        let base = if copies { side * points * points } else { 0 };
+        for cell in 0..cells * cells {
+            let a = base + cell % cells + cell / cells * points;
+            let mut ring = [a, a + 1, a + 1 + points, a + points];
+            if side == 1 {
+                ring.reverse();
+            }
+            let [a, b, c, d] = ring;
+            mesh.indices.extend([a, b, c, a, c, d]);
+        }
+    }
+    mesh
+}
+
+#[test]
+fn a_two_sided_card_keeps_its_size_and_both_faces() -> Result<()> {
+    let extent = |mesh: &Mesh| mesh.positions.iter().fold(0.0f32, |most, at| most.max(at.x.abs()));
+    for (cells, copies) in [(1, false), (1, true), (3, false), (3, true)] {
+        let object = format!(r#"{{{HEAD},"objects":[{{"kind":"model","src":"card.glb","subdivide":2}}]}}"#);
+        let one = parse_scene(&object, &mut Card(card(cells, 1, copies)))?;
+        let two = parse_scene(&object, &mut Card(card(cells, 2, copies)))?;
+        let (one, two) = (mesh_of(&one, 0), mesh_of(&two, 0));
+        two.check()?;
+        assert!((extent(two) - extent(one)).abs() < 1e-6, "{cells} {copies}: {} is not {}", extent(two), extent(one));
+        let facing = |sign: f32| {
+            two.indices
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .filter(|triangle| {
+                    let [a, b, c] = triangle.map(|corner| two.positions[corner as usize]);
+                    (b - a).cross(c - a).z * sign > 0.0
+                        && triangle.iter().all(|&corner| two.normals[corner as usize].z * sign > 0.99)
+                })
+                .count()
+        };
+        assert_eq!([facing(1.0), facing(-1.0)], [one.triangle_count(); 2], "{cells} {copies}");
+    }
+    Ok(())
+}
+
+fn lips(gap: f32, travel: f32) -> ModelAsset {
+    let low = [[0.0, -1.0], [1.0, -1.0], [1.0, -gap], [0.0, -gap]];
+    let high = [[0.0, gap], [1.0, gap], [1.0, 1.0], [0.0, 1.0]];
+    let moved = [0.0, 0.0, travel, travel, -travel, -travel, 0.0, 0.0];
+    let mut bytes: Vec<u8> = Vec::new();
+    let mut put = |values: [f32; 3]| bytes.extend(values.iter().flat_map(|value| value.to_le_bytes()));
+    low.iter().chain(&high).for_each(|&[x, y]| put([x, y, 0.0]));
+    moved.iter().for_each(|&y| put([0.0, y, 0.0]));
+    let indices = [0u8, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7];
+    bytes.extend(indices);
+    let buffer = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    let view = |offset: usize, length: usize| json!({"buffer": 0, "byteOffset": offset, "byteLength": length});
+    let document = json!({
+        "asset": {"version": "2.0"},
+        "scene": 0,
+        "scenes": [{"nodes": [0]}],
+        "nodes": [{"mesh": 0}],
+        "meshes": [{"primitives": [{"attributes": {"POSITION": 0}, "indices": 2, "targets": [{"POSITION": 1}]}]}],
+        "buffers": [{"uri": format!("data:application/octet-stream;base64,{buffer}"), "byteLength": bytes.len()}],
+        "bufferViews": [view(0, 96), view(96, 96), view(192, 12)],
+        "accessors": [
+            {"bufferView": 0, "componentType": 5126, "count": 8, "type": "VEC3", "min": [0, -1, 0], "max": [1, 1, 0]},
+            {"bufferView": 1, "componentType": 5126, "count": 8, "type": "VEC3", "min": [0, -1, 0], "max": [0, 1, 0]},
+            {"bufferView": 2, "componentType": 5121, "count": 12, "type": "SCALAR"},
+        ],
+    });
+    load_gltf_asset(document.to_string().as_bytes()).expect("loads the lips")
+}
+
+fn smoothed_lips(model: ModelAsset, weight: f32) -> Result<Vec<Vec3>> {
+    let parts = model.pose(&Posing { morphs: &[("0".to_owned(), weight)], ..Posing::default() })?;
+    let object = format!(r#"{{{HEAD},"objects":[{{"kind":"model","src":"lips.glb","subdivide":3}}]}}"#);
+    struct Posed(Vec<ModelPart>);
+    impl Assets for Posed {
+        fn model(&mut self, _src: &str) -> Result<Arc<Vec<ModelPart>>> {
+            Ok(Arc::new(self.0.clone()))
+        }
+
+        fn texture(&mut self, _src: &str) -> Result<Arc<Texture>> {
+            Files.texture("")
+        }
+    }
+    Ok(mesh_of(&parse_scene(&object, &mut Posed(parts))?, 0).positions.clone())
+}
+
+#[test]
+fn a_smoothed_surface_does_not_pop_when_a_morph_brings_points_together() -> Result<()> {
+    for (gap, travel, near, far) in [(0.3, 0.3, 0.999, 1.0), (0.0, -0.3, 0.001, 0.0)] {
+        let near = smoothed_lips(lips(gap, travel), near)?;
+        let far = smoothed_lips(lips(gap, travel), far)?;
+        assert_eq!(near.len(), far.len());
+        let moved = near.iter().zip(&far).fold(0.0f32, |most, (a, b)| most.max(a.distance(*b)));
+        assert!(moved < 0.01, "gap {gap}: the surface jumps {moved}");
+    }
     Ok(())
 }
 

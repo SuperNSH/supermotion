@@ -1,9 +1,10 @@
 use std::borrow::Cow;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use glam::{Mat3, Mat4, Quat, Vec3, Vec4};
 
 use crate::error::{Error, Result};
+use crate::geometry::{Topology, topology};
 use crate::ik::{LookAt, Reach, about, bend, check_chain, check_weight, turn, two_bone};
 use crate::json::{ModelPart, PartNames};
 use crate::scene::{Camera, Light, Material, Mesh};
@@ -132,12 +133,40 @@ impl Trs {
     }
 }
 
+pub struct Bind {
+    mesh: Arc<Mesh>,
+    skin: Option<Arc<SkinWeights>>,
+    morph: Option<Arc<MorphTargets>>,
+    topology: OnceLock<Topology>,
+}
+
+impl Bind {
+    /// Which points move as one, read from the undeformed mesh so that no pose changes it.
+    pub(crate) fn topology(&self) -> &Topology {
+        self.topology.get_or_init(|| {
+            let count = self.mesh.positions.len();
+            topology(&self.mesh, |a, b| {
+                let skinned = self
+                    .skin
+                    .as_ref()
+                    .is_none_or(|skin| skin.joints[a] == skin.joints[b] && skin.weights[a] == skin.weights[b]);
+                skinned
+                    && self
+                        .morph
+                        .as_ref()
+                        .is_none_or(|morph| morph.positions.chunks_exact(count).all(|target| target[a] == target[b]))
+            })
+        })
+    }
+}
+
 pub(crate) struct AssetPart {
     pub(crate) look: Look,
     pub(crate) variants: Vec<(Vec<usize>, Look)>,
     pub(crate) node: usize,
-    pub(crate) skin: Option<SkinWeights>,
-    pub(crate) morph: Option<MorphTargets>,
+    pub(crate) skin: Option<Arc<SkinWeights>>,
+    pub(crate) morph: Option<Arc<MorphTargets>>,
+    pub(crate) bind: OnceLock<Arc<Bind>>,
 }
 
 #[derive(Clone)]
@@ -328,7 +357,14 @@ impl ModelAsset {
             decomposed: true,
         };
         let nodes: Vec<AssetNode> = looks.iter().map(node).collect();
-        let part = |(node, look)| AssetPart { look, variants: Vec::new(), node, skin: None, morph: None };
+        let part = |(node, look)| AssetPart {
+            look,
+            variants: Vec::new(),
+            node,
+            skin: None,
+            morph: None,
+            bind: OnceLock::new(),
+        };
         Self {
             order: (0..nodes.len()).collect(),
             nodes,
@@ -377,7 +413,16 @@ impl ModelAsset {
                 }
                 (Some(skin), None) => Arc::new(skin_mesh(mesh, skin, &self.skins[skin.skeleton], &world, matrix)),
             };
-            parts.push(ModelPart { mesh, material: material.clone(), matrix, names: names.clone() });
+            let bind = (part.skin.is_some() || part.morph.is_some()).then(|| {
+                let bind = || Bind {
+                    mesh: part.look.mesh.clone(),
+                    skin: part.skin.clone(),
+                    morph: part.morph.clone(),
+                    topology: OnceLock::new(),
+                };
+                part.bind.get_or_init(|| Arc::new(bind())).clone()
+            });
+            parts.push(ModelPart { mesh, material: material.clone(), matrix, names: names.clone(), bind });
         }
         Ok(parts)
     }
