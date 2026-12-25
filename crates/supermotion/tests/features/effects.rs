@@ -1546,6 +1546,28 @@ fn linear_averages_real_light_in_every_blur() {
 }
 
 #[test]
+fn a_wide_linear_blur_of_a_thin_line_fades_without_stripes() {
+    if !have_gpu() {
+        return;
+    }
+    for radius in [60, 100, 200, 400] {
+        for (name, centre, upright) in [("upright", 160, true), ("level", 90, false)] {
+            let still = shot("linear.tsx", &format!("{name}-{radius}-linear"), 0);
+            let profile: Vec<u8> =
+                (0..centre).map(|at| if upright { still.at(at, 90) } else { still.at(160, at) }[0]).collect();
+            assert!(profile[centre as usize - 1] > 5, "{name} {radius}: the line is drawn: {profile:?}");
+            assert!(
+                profile
+                    .iter()
+                    .scan(0, |peak, &v| Some(std::mem::replace(peak, v.max(*peak)).saturating_sub(v)))
+                    .all(|drop| drop <= 1),
+                "{name} {radius}: brighter towards the line all the way: {profile:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn looks_and_linear_blurs_are_the_same_on_one_and_four_workers_and_alone() {
     if !have_gpu() || !have_ffmpeg() {
         return;

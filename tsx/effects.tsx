@@ -163,6 +163,8 @@ fn fx_light(p: vec2f) -> vec4f {
 }
 `;
 
+const MAX_BLUR_TAPS = 128;
+
 function gaussWgsl(axis: string): string {
   return `
 fn F.run(uv: vec2f) -> vec4f {
@@ -170,7 +172,7 @@ fn F.run(uv: vec2f) -> vec4f {
   if (r <= 0.001) {
     return sample_content(uv);
   }
-  let taps = i32(clamp(ceil(r * 3.0), 1.0, 128.0));
+  let taps = i32(clamp(ceil(r * 3.0), 1.0, ${MAX_BLUR_TAPS}.0));
   let reach = r * 3.0 / f32(taps);
   var sum = vec4f(0.0);
   var weight = 0.0;
@@ -1237,10 +1239,12 @@ export const Fx = {
   },
   blur(radius: number = 4): Effect {
     const r = number("Fx.blur", "radius", radius, 0, 500);
-    const along = (functions: string): ShaderStep => ({ kind: "head", functions, fields: [field("radius", "f32", r)] });
-    const linear = ["vec2f(1.0, 0.0)", "vec2f(0.0, 1.0)"].map((axis): ShaderStep => {
+    const along = (functions: string, radius: number = r): ShaderStep => ({ kind: "head", functions, fields: [field("radius", "f32", radius)] });
+    const spacing = (r * 3) / MAX_BLUR_TAPS;
+    const soften = spacing > 1 ? spacing : 0;
+    const linear = ["vec2f(1.0, 0.0)", "vec2f(0.0, 1.0)"].flatMap((axis) => {
       const functions = gaussWgsl(axis);
-      return { ...along(functions), light: functions };
+      return [soften, r].map((radius): ShaderStep => ({ ...along(functions, radius), light: functions }));
     });
     return css(`blur(${r}px)`, [along(BLUR_H_WGSL), along(BLUR_V_WGSL)], linear);
   },

@@ -18,6 +18,10 @@ const lamp = (color: string) => () => (
   <AbsoluteFill style={{ backgroundColor: "#000000" }}>{block(130, 60, 60, 60, color)}</AbsoluteFill>
 );
 
+const line = (left: number, top: number, width: number, height: number) => () => (
+  <AbsoluteFill style={{ backgroundColor: "#000000" }}>{block(left, top, width, height, "#ffffff")}</AbsoluteFill>
+);
+
 const SHOTS: Record<string, readonly [() => ReturnType<typeof Halves>, readonly Effect[], number?]> = {
   blur: [Halves, [Fx.blur(20)]],
   smear: [Halves, [Fx.directionalBlur(40)]],
@@ -27,6 +31,12 @@ const SHOTS: Record<string, readonly [() => ReturnType<typeof Halves>, readonly 
   "then-invert": [Halves, [Fx.blur(20), Fx.invert()]],
   "half": [Halves, [Fx.blur(20)], 0.25],
   "no-average": [Halves, [Fx.invert(0.3)]],
+  ...Object.fromEntries(
+    [60, 100, 200, 400].flatMap((radius) => [
+      [`upright-${radius}`, [line(158, 0, 4, 180), [Fx.blur(radius)]] as const],
+      [`level-${radius}`, [line(0, 88, 320, 4), [Fx.blur(radius)]] as const],
+    ]),
+  ),
 };
 
 function Moving() {
