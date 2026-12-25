@@ -495,6 +495,15 @@
     "example": "supermotion find HDRI"
   },
   {
+    "name": "cli:show",
+    "kind": "cli",
+    "one_line": "Prints what one name takes: import, props with types, example and guide page.",
+    "plain": ["what options does it have", "show me an example", "what can i change here", "how do i use this one"],
+    "technical": ["props", "signature"],
+    "related": ["cli:find", "cli:skill"],
+    "example": "supermotion show Loupe"
+  },
+  {
     "name": "cli:audio",
     "kind": "cli",
     "one_line": "Groups the audio commands: analyze loudness, at (clips playing at a time) and beats.",
@@ -587,9 +596,9 @@
   {
     "name": "cli:check",
     "kind": "cli",
-    "one_line": "Renders at reduced scale and reports clipped or tiny text, low contrast, blank or frozen spans, pops and missing glyphs; exits 1 on error.",
-    "plain": ["find mistakes in my video", "is the text too small", "text cut off the edge", "check before i publish"],
-    "technical": ["linting", "quality assurance", "contrast ratio"],
+    "one_line": "Renders at reduced scale and reports unknown props, clipped, overflowing or tiny text, low contrast, blank or frozen spans, pops, missing glyphs, risky flashing and captions too fast to read (--max-cps); exits 1 on error.",
+    "plain": ["find mistakes in my video", "is the text too small", "text cut off the edge", "check before i publish", "why is my setting ignored", "misspelled setting does nothing", "find typos in my video", "wrong prop name", "is this safe to publish", "does it flash too much", "captions too fast", "can people read the subtitles", "captions go by too fast", "change the reading speed limit", "subtitle speed warning", "allow faster captions"],
+    "technical": ["linting", "quality assurance", "contrast ratio", "lint", "unknown-prop error", "motion_e008", "photosensitivity", "pse", "wcag 2.3.1", "characters per second", "reading speed", "cps", "prop", "characters a second"],
     "related": ["cli:diff", "cli:audio analyze", "cli:inspect"],
     "example": "supermotion check video.tsx --json"
   },
@@ -722,9 +731,9 @@
   {
     "name": "cli:still",
     "kind": "cli",
-    "one_line": "Renders one frame of a composition to a PNG, JPEG or WebP at a given frame time.",
-    "plain": ["save one frame as picture", "screenshot of the video", "make a thumbnail image", "see how it looks quickly"],
-    "technical": ["still export", "poster frame"],
+    "one_line": "Renders one frame of a composition to a PNG, JPEG or WebP, or with --scope a graph of its brightness and colour.",
+    "plain": ["save one frame as picture", "screenshot of the video", "make a thumbnail image", "see how it looks quickly", "is it too bright", "is my picture too dark", "check the colours", "colour graph of a frame", "are the whites blown out"],
+    "technical": ["still export", "poster frame", "waveform", "rgb parade", "vectorscope", "histogram"],
     "related": ["cli:frames", "cli:strip", "Still"],
     "example": "supermotion still video.tsx -o frame.png --frame 30"
   },
@@ -1105,5 +1114,104 @@
     "technical": ["wiggle expression", "1d noise"],
     "related": ["shake", "noise3D"],
     "example": "<View style={{ left: 400 + wiggle(frame(), { amp: 12, freq: 0.08 }) }} />"
+  },
+  {
+    "name": "cli:audio sfx",
+    "kind": "cli",
+    "one_line": "Write one generated sound effect to a WAV file.",
+    "plain": ["save a sound effect", "make a whoosh file", "download a click sound", "export a sound effect"],
+    "technical": ["sfx", "synthesis", "wav export"],
+    "related": ["sfx", "cli:audio"],
+    "example": "supermotion audio sfx impact -o impact.wav --seed 3"
+  },
+  {
+    "name": "cli:add",
+    "kind": "cli",
+    "one_line": "Copy a registry item's source into your project; --list shows the items with version and licence.",
+    "plain": ["add a ready-made piece", "copy a component into my project", "get a template piece", "change how a built-in looks", "what pieces can i add", "show ready-made pieces", "list the components", "who made this piece"],
+    "technical": ["component registry", "copy-in source", "vendoring", "lock file", "registry index", "spdx licence"],
+    "related": ["divider", "cli:init"],
+    "example": "supermotion add divider"
+  },
+  {
+    "name": "useUnit",
+    "kind": "function",
+    "one_line": "Turn design points into pixels for any frame size.",
+    "plain": ["same size on every screen", "scale text with the video", "resize for vertical video", "make sizes fit 4k"],
+    "technical": ["resolution-independent units", "viewport scaling"],
+    "related": ["useVideoConfig"],
+    "example": "const px = useUnit(); px(48)"
+  },
+  {
+    "name": "useTextFile",
+    "kind": "function",
+    "one_line": "Read a plain or gzipped text file from the app folder",
+    "plain": ["read a text file", "load my data file", "use words from a file", "show a file in my video", "open a txt file"],
+    "technical": ["text asset", "file input", "utf-8"],
+    "related": ["useCsv", "useGzipText", "readGzipText"],
+    "example": "const text = useTextFile(\"assets/notes.txt\");"
+  },
+  {
+    "name": "useCsv",
+    "kind": "function",
+    "one_line": "Turn a CSV file into rows for charts and tables",
+    "plain": ["chart from my spreadsheet", "use excel data", "load a table of numbers", "graph my sales file", "import a spreadsheet"],
+    "technical": ["csv", "dataset", "data binding"],
+    "related": ["useTextFile", "BarChart", "AnimatedTable"],
+    "example": "const rows = useCsv(\"assets/sales.csv\");"
+  },
+  {
+    "name": "cli:prep",
+    "kind": "cli",
+    "one_line": "Prepares footage before a render: slow motion, stabilise, denoise, deflicker or find the cuts.",
+    "plain": ["fix my footage first", "clean up a clip", "prepare video before editing", "process source footage"],
+    "technical": ["preprocessing", "footage preparation"],
+    "related": ["cli:prep slowmo", "cli:prep stabilize", "cli:prep scenes"],
+    "example": "supermotion prep scenes clip.mp4 -o cuts.json"
+  },
+  {
+    "name": "cli:prep slowmo",
+    "kind": "cli",
+    "one_line": "Make a smooth slow-motion copy of a clip",
+    "plain": ["smooth slow motion", "slow down my video", "make it super slow", "fill in missing frames"],
+    "technical": ["frame interpolation", "retime", "optical flow", "frame blend"],
+    "related": ["cli:prep", "Video"],
+    "example": "supermotion prep slowmo clip.mp4 --factor 4 -o slow.mp4"
+  },
+  {
+    "name": "cli:prep stabilize",
+    "kind": "cli",
+    "one_line": "Steady a shaky clip",
+    "plain": ["fix shaky video", "my footage wobbles", "steady handheld shot", "stop camera shake"],
+    "technical": ["deshake", "stabiliser", "warp stabilizer"],
+    "related": ["cli:prep", "Video"],
+    "example": "supermotion prep stabilize clip.mp4 -o steady.mp4"
+  },
+  {
+    "name": "cli:prep denoise",
+    "kind": "cli",
+    "one_line": "Remove grain from a clip",
+    "plain": ["remove grain", "clean up noisy video", "low light looks grainy", "speckled picture"],
+    "technical": ["noise reduction", "hqdn3d"],
+    "related": ["cli:prep", "Video", "cli:prep deflicker"],
+    "example": "supermotion prep denoise clip.mp4 --strength medium -o clean.mp4"
+  },
+  {
+    "name": "cli:prep deflicker",
+    "kind": "cli",
+    "one_line": "Even out flickering light",
+    "plain": ["stop flashing light", "video keeps flickering", "uneven brightness between frames", "lamp flicker on camera"],
+    "technical": ["deflicker"],
+    "related": ["cli:prep", "Video", "cli:prep denoise"],
+    "example": "supermotion prep deflicker clip.mp4 -o even.mp4"
+  },
+  {
+    "name": "cli:prep scenes",
+    "kind": "cli",
+    "one_line": "Find the cuts in a clip",
+    "plain": ["find the cuts", "where does the shot change", "split video into scenes", "list every new shot"],
+    "technical": ["scene detection", "shot boundary"],
+    "related": ["cli:prep", "Video"],
+    "example": "supermotion prep scenes clip.mp4 -o cuts.json"
   }
 ]

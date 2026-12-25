@@ -6,12 +6,13 @@ use std::{
 use oxc::{
     allocator::Allocator,
     ast::ast::{
-        BindingPattern, Declaration, Expression, FormalParameters, ImportDeclarationSpecifier, Program, Statement,
-        TSInterfaceDeclaration, TSLiteral, TSSignature, TSType, TSTypeAliasDeclaration, TSTypeName,
-        TSTypeOperatorOperator, TSTypeParameterDeclaration,
+        ArrowFunctionExpression, BindingPattern, Declaration, Expression, FormalParameters, Function,
+        ImportDeclarationSpecifier, ObjectExpression, ObjectPropertyKind, Program, Statement, TSInterfaceDeclaration,
+        TSLiteral, TSSignature, TSType, TSTypeAliasDeclaration, TSTypeAnnotation, TSTypeName, TSTypeOperatorOperator,
+        TSTypeParameterDeclaration,
     },
     parser::Parser,
-    span::{GetSpan, SourceType},
+    span::{GetSpan, SourceType, Span},
 };
 
 use crate::tsx_scan::export_name;
@@ -36,7 +37,31 @@ pub fn components() -> &'static BTreeMap<String, Shape> {
     TABLE.get_or_init(|| read(crate::bundle::TSX_FILES))
 }
 
-fn read(files: &[(&str, &str)]) -> BTreeMap<String, Shape> {
+pub(crate) fn signatures() -> &'static BTreeMap<String, Vec<String>> {
+    static SIGNATURES: OnceLock<BTreeMap<String, Vec<String>>> = OnceLock::new();
+    SIGNATURES.get_or_init(|| {
+        with_index(crate::bundle::TSX_FILES, |table, index| {
+            let exported = table.exported(index, &mut BTreeSet::new());
+            exported.iter().flat_map(|name| table.signatures(index, name)).collect()
+        })
+    })
+}
+
+pub(crate) fn values() -> &'static BTreeSet<String> {
+    static VALUES: OnceLock<BTreeSet<String>> = OnceLock::new();
+    VALUES.get_or_init(|| {
+        with_index(crate::bundle::TSX_FILES, |table, index| {
+            let exported = table.exported(index, &mut BTreeSet::new());
+            let is_value = |name: &String| {
+                let origin = table.origin(index, name, 0);
+                origin.is_some_and(|(module, local)| table.modules[module].values.contains_key(local))
+            };
+            exported.into_iter().filter(is_value).collect()
+        })
+    })
+}
+
+fn with_index<T: Default>(files: &[(&str, &str)], ask: impl FnOnce(&Table<'_, '_>, usize) -> T) -> T {
     let allocator = Allocator::default();
     let programs: Vec<Program<'_>> = files
         .iter()
@@ -47,18 +72,21 @@ fn read(files: &[(&str, &str)]) -> BTreeMap<String, Shape> {
         .collect();
     let modules = files.iter().zip(&programs).map(|((_, source), program)| Module::new(files, source, program));
     let table = Table { modules: modules.collect() };
-    let Some(index) = module_of(files, "./index") else {
-        return BTreeMap::new();
-    };
-    let mut found = BTreeMap::new();
-    for name in table.exported(index, &mut BTreeSet::new()) {
-        let component = name.starts_with(|first: char| first.is_ascii_uppercase())
-            && name.contains(|any: char| any.is_ascii_lowercase());
-        if component && let Some(shape) = table.props(index, &name) {
-            found.insert(name, shape);
+    module_of(files, "./index").map_or_else(T::default, |index| ask(&table, index))
+}
+
+fn read(files: &[(&str, &str)]) -> BTreeMap<String, Shape> {
+    with_index(files, |table, index| {
+        let mut found = BTreeMap::new();
+        for name in table.exported(index, &mut BTreeSet::new()) {
+            let component = name.starts_with(|first: char| first.is_ascii_uppercase())
+                && name.contains(|any: char| any.is_ascii_lowercase());
+            if component && let Some(shape) = table.props(index, &name) {
+                found.insert(name, shape);
+            }
         }
-    }
-    found
+        found
+    })
 }
 
 fn module_of(files: &[(&str, &str)], specifier: &str) -> Option<usize> {
@@ -71,8 +99,35 @@ enum TypeDecl<'p, 'a> {
     Interface(&'p TSInterfaceDeclaration<'a>),
 }
 
+#[derive(Clone, Copy)]
+struct Signature<'p, 'a> {
+    params: &'p FormalParameters<'a>,
+    returns: Option<&'p TSTypeAnnotation<'a>>,
+    bodied: bool,
+}
+
+impl<'p, 'a> Signature<'p, 'a> {
+    fn of(function: &'p Function<'a>) -> Self {
+        Self { params: &function.params, returns: function.return_type.as_deref(), bodied: function.body.is_some() }
+    }
+
+    fn arrow(arrow: &'p ArrowFunctionExpression<'a>) -> Self {
+        Self { params: &arrow.params, returns: arrow.return_type.as_deref(), bodied: true }
+    }
+}
+
+fn unwrapped<'p, 'a>(expression: &'p Expression<'a>) -> &'p Expression<'a> {
+    match expression {
+        Expression::TSAsExpression(inner) => unwrapped(&inner.expression),
+        Expression::TSSatisfiesExpression(inner) => unwrapped(&inner.expression),
+        Expression::ParenthesizedExpression(inner) => unwrapped(&inner.expression),
+        other => other,
+    }
+}
+
 enum Value<'p, 'a> {
-    Functions(Vec<&'p FormalParameters<'a>>),
+    Functions(Vec<Signature<'p, 'a>>),
+    Object(&'p ObjectExpression<'a>),
     Unreadable,
     Plain,
 }
@@ -142,7 +197,7 @@ impl<'p, 'a> Module<'p, 'a> {
                 }
                 Statement::FunctionDeclaration(function) => {
                     if let Some(id) = &function.id {
-                        module.function(id.name.as_str(), &function.params);
+                        module.function(id.name.as_str(), Signature::of(function));
                     }
                 }
                 Statement::TSTypeAliasDeclaration(alias) => {
@@ -163,7 +218,7 @@ impl<'p, 'a> Module<'p, 'a> {
                 let Some(id) = &function.id else {
                     return Vec::new();
                 };
-                self.function(id.name.as_str(), &function.params);
+                self.function(id.name.as_str(), Signature::of(function));
                 vec![id.name.as_str()]
             }
             Declaration::VariableDeclaration(variables) => variables
@@ -189,18 +244,22 @@ impl<'p, 'a> Module<'p, 'a> {
         }
     }
 
-    fn function(&mut self, name: &'p str, params: &'p FormalParameters<'a>) {
+    fn function(&mut self, name: &'p str, signature: Signature<'p, 'a>) {
         if let Value::Functions(all) = self.values.entry(name).or_insert_with(|| Value::Functions(Vec::new())) {
-            all.push(params);
+            all.push(signature);
         }
     }
 
     fn value(&mut self, name: &'p str, init: Option<&'p Expression<'a>>) {
         let value = match init {
-            Some(Expression::ArrowFunctionExpression(arrow)) => Value::Functions(vec![&arrow.params]),
-            Some(Expression::FunctionExpression(function)) => Value::Functions(vec![&function.params]),
+            Some(Expression::ArrowFunctionExpression(arrow)) => Value::Functions(vec![Signature::arrow(arrow)]),
+            Some(Expression::FunctionExpression(function)) => Value::Functions(vec![Signature::of(function)]),
             Some(Expression::CallExpression(_) | Expression::Identifier(_)) => Value::Unreadable,
-            _ => Value::Plain,
+            Some(other) => match unwrapped(other) {
+                Expression::ObjectExpression(object) => Value::Object(object),
+                _ => Value::Plain,
+            },
+            None => Value::Plain,
         };
         self.values.insert(name, value);
     }
@@ -273,13 +332,13 @@ impl<'p, 'a> Table<'p, 'a> {
     fn props(&self, module: usize, name: &str) -> Option<Shape> {
         let (module, local) = self.origin(module, name, 0)?;
         match self.modules[module].values.get(local)? {
-            Value::Plain => None,
+            Value::Plain | Value::Object(_) => None,
             Value::Unreadable => Some(Shape::Open),
             Value::Functions(signatures) => {
                 let arguments = Arguments::new();
                 let scope = Scope { module, arguments: &arguments, depth: 0, expanding: None };
-                let shape = signatures.iter().fold(Shape::Scalar, |all, params| {
-                    let props = match params.items.first() {
+                let shape = signatures.iter().fold(Shape::Scalar, |all, signature| {
+                    let props = match signature.params.items.first() {
                         None => Shape::Object(Keys::new()),
                         Some(first) => first
                             .type_annotation
@@ -291,6 +350,52 @@ impl<'p, 'a> Table<'p, 'a> {
                 Some(if shape == Shape::Scalar { Shape::Open } else { shape })
             }
         }
+    }
+
+    fn signatures(&self, module: usize, name: &str) -> Vec<(String, Vec<String>)> {
+        let Some((module, local)) = self.origin(module, name, 0) else {
+            return Vec::new();
+        };
+        match self.modules[module].values.get(local) {
+            Some(Value::Functions(all)) => vec![(name.to_owned(), self.spelled(module, name, all))],
+            Some(Value::Object(object)) => object
+                .properties
+                .iter()
+                .filter_map(|property| {
+                    let ObjectPropertyKind::ObjectProperty(property) = property else { return None };
+                    let member = format!("{name}.{}", property.key.static_name()?);
+                    let written = match unwrapped(&property.value) {
+                        Expression::ArrowFunctionExpression(arrow) => {
+                            self.spelled(module, &member, &[Signature::arrow(arrow)])
+                        }
+                        Expression::FunctionExpression(function) => {
+                            self.spelled(module, &member, &[Signature::of(function)])
+                        }
+                        Expression::Identifier(value) => {
+                            let (module, local) = self.declaration(module, value.name.as_str(), 0)?;
+                            let Value::Functions(all) = self.modules[module].values.get(local)? else { return None };
+                            self.spelled(module, &member, all)
+                        }
+                        _ => return None,
+                    };
+                    Some((member, written))
+                })
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    fn spelled(&self, module: usize, name: &str, all: &[Signature<'p, 'a>]) -> Vec<String> {
+        // why: TypeScript callers see only the overloads, never the implementation that follows them.
+        let overloaded = all.iter().any(|one| !one.bodied);
+        all.iter()
+            .filter(|one| !(overloaded && one.bodied))
+            .map(|one| {
+                let params = self.source_of(one.params.span, module);
+                let returns = one.returns.map(|returns| self.source_of(returns.span, module)).unwrap_or_default();
+                format!("{name}{params}{returns}")
+            })
+            .collect()
     }
 
     fn shape(&self, ty: &TSType<'a>, scope: &Scope<'_>) -> Shape {
@@ -336,8 +441,40 @@ impl<'p, 'a> Table<'p, 'a> {
         }
     }
 
+    fn written(&self, ty: &TSType<'a>, scope: &Scope<'_>) -> String {
+        match ty {
+            TSType::TSUnionType(union) => {
+                union.types.iter().map(|one| self.written(one, scope)).collect::<Vec<_>>().join(" | ")
+            }
+            TSType::TSTypeReference(reference) if reference.type_arguments.is_none() => {
+                self.spelled_out(&reference.type_name, scope).unwrap_or_else(|| self.source_of(ty.span(), scope.module))
+            }
+            _ => self.source_of(ty.span(), scope.module),
+        }
+    }
+
+    fn spelled_out(&self, name: &TSTypeName<'a>, scope: &Scope<'_>) -> Option<String> {
+        let TSTypeName::IdentifierReference(name) = name else { return None };
+        if scope.arguments.contains_key(name.name.as_str()) || scope.depth > DEEPEST {
+            return None;
+        }
+        let (module, local) = self.declaration(scope.module, name.name.as_str(), 0)?;
+        let Some(TypeDecl::Alias(alias)) = self.modules[module].types.get(local) else { return None };
+        let union = matches!(alias.type_annotation, TSType::TSUnionType(_));
+        if !union || alias.type_parameters.is_some() || scope.is_expanding(module, local) {
+            return None;
+        }
+        let expanding = &Expanding { module, name: local, outer: scope.expanding };
+        let inside = Scope { module, depth: scope.depth + 1, expanding: Some(expanding), ..*scope };
+        Some(self.written(&alias.type_annotation, &inside))
+    }
+
+    fn source_of(&self, span: Span, module: usize) -> String {
+        let written = &self.modules[module].source[span.start as usize..span.end as usize];
+        written.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
     fn members(&self, members: &[TSSignature<'a>], scope: &Scope<'_>) -> Shape {
-        let source = self.modules[scope.module].source;
         let mut keys = Keys::new();
         for member in members {
             let (key, annotation) = match member {
@@ -354,10 +491,7 @@ impl<'p, 'a> Table<'p, 'a> {
                 || Prop { type_text: String::new(), shape: Shape::Open },
                 |annotation| {
                     let ty = &annotation.type_annotation;
-                    let span = ty.span();
-                    let written = &source[span.start as usize..span.end as usize];
-                    let type_text = written.split_whitespace().collect::<Vec<_>>().join(" ");
-                    Prop { type_text, shape: self.shape(ty, scope) }
+                    Prop { type_text: self.written(ty, scope), shape: self.shape(ty, scope) }
                 },
             );
             keys.insert(key.into_owned(), prop);

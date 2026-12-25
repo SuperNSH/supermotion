@@ -655,5 +655,32 @@
     "technical": ["path warping", "displacement function"],
     "related": ["transformPath", "morphPath"],
     "example": "const wavy = warpPath(\"M 0 0 H 600\", (p) => ({ x: p.x, y: p.y + 20 * Math.sin(p.x / 40) }), { step: 4 });"
+  },
+  {
+    "name": "usePathOffset",
+    "kind": "function",
+    "one_line": "Grow or shrink a shape outline",
+    "plain": ["ring around shape", "make border bigger", "shrink a shape", "outline around letters"],
+    "technical": ["path offset", "inset outset"],
+    "related": ["useRoundedPath", "usePathBoolean", "useTextOutline"],
+    "example": "const ring = usePathOffset(d, () => frame() * 0.5, { join: \"round\" });\n<Path d={ring()} stroke=\"#fff\" />"
+  },
+  {
+    "name": "useRoundedPath",
+    "kind": "function",
+    "one_line": "Rounds off every corner of a path",
+    "plain": ["fillet an outline", "soften sharp edges", "rounder shape", "smooth a sharp outline"],
+    "technical": ["fillet", "path fillet"],
+    "related": ["usePathOffset", "makeRect"],
+    "example": "const soft = useRoundedPath(d, 24);"
+  },
+  {
+    "name": "usePathBoolean",
+    "kind": "function",
+    "one_line": "Combine or cut two shapes",
+    "plain": ["cut a hole", "merge shapes", "overlap of two shapes", "subtract one shape"],
+    "technical": ["boolean union difference", "path boolean"],
+    "related": ["usePathOffset", "Path"],
+    "example": "const cut = usePathBoolean(a, b, \"difference\");"
   }
 ]

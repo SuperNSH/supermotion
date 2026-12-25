@@ -17,6 +17,11 @@ pub(crate) fn nearest<'a>(input: &str, known: impl IntoIterator<Item = &'a str>)
     typo.map(|(_, name)| name).or(part)
 }
 
+pub(crate) fn search_hint<'a>(asked: &str, known: impl IntoIterator<Item = &'a str>) -> String {
+    let near = nearest(asked, known).map_or_else(String::new, |name| format!("nearest: {name}; "));
+    format!("{near}run supermotion find \"{asked}\"")
+}
+
 const SHORTEST_PART: usize = 4;
 
 fn edit_distance(a: &str, b: &str) -> usize {

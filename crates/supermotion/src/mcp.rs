@@ -11,15 +11,18 @@ use serde_json::{Map, Value, json};
 use crate::{
     Cancel, Crop, Error, Extensions, ImageFormat, RenderJob, StillJob, audio_qa,
     bundle::{CompileOptions, compile_with},
+    catalogue,
     cli::{check_json, check_options, default_codec, still_format, studio_document, timeline_json},
-    compositions_with, doctor, render,
+    compositions_with, doctor,
+    find::{self, Finder},
+    render,
     render::{StepSetup, Stepper},
     render_still, report,
     review::{
         self, DiffJob, Edges, Every, Sampling, Source as ReviewSource, StripJob, StripOptions, Xf, element_boxes,
         is_png, split_text, text_color, text_font_size,
     },
-    skill,
+    show, skill,
     studio_edits::{self, ChosenDocument, Stage, StageSetup, props_over_studio, studio_tracks},
     timespec::{self, Loader, TimeList, TimePoint, TimeRange, Timeline},
 };
@@ -88,7 +91,7 @@ fn initialize() -> Value {
         "protocolVersion": PROTOCOL_VERSION,
         "capabilities": { "tools": {} },
         "serverInfo": { "name": "supermotion", "version": env!("CARGO_PKG_VERSION") },
-        "instructions": "Paths are relative to the working directory and must stay inside it.",
+        "instructions": "Paths are relative to the working directory and must stay inside it. Call find with what you want in plain words before writing a component or setting by hand, and show for a name's props; if find says something is not supported, say so instead of faking it.",
     })
 }
 
@@ -333,6 +336,35 @@ fn tools() -> Value {
                 "additionalProperties": false,
             },
         },
+        {
+            "name": "find",
+            "description": "Search every component, setting, effect, command and recipe in plain words. Each need gets its matches with a paste-ready example, or says it is not supported and names the nearest thing.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "needs": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "minItems": 1,
+                        "description": "What is wanted, one need each, such as shiny metal or HDRI.",
+                    },
+                    "kind": { "type": "string", "enum": catalogue::KINDS, "description": "Answer with this kind only." },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 255, "description": "Matches for each need, 3 by default." },
+                },
+                "required": ["needs"],
+                "additionalProperties": false,
+            },
+        },
+        {
+            "name": "show",
+            "description": "Describe names as find prints them: import, props or keys with their types, an example and the guide page.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "names": { "type": "array", "items": { "type": "string" }, "minItems": 1 } },
+                "required": ["names"],
+                "additionalProperties": false,
+            },
+        },
     ])
 }
 
@@ -359,11 +391,13 @@ fn call(params: &Value, cwd: &Path, extensions: &Extensions) -> Result<Value, (i
         "skill" => skill_tool(&arguments),
         "audio_analyze" => audio_analyze_tool(&arguments, cwd, extensions),
         "audio_at" => audio_at_tool(&arguments, cwd, extensions),
+        "find" => find_tool(&arguments),
+        "show" => show_tool(&arguments),
         other => {
             return Err((
                 INVALID_PARAMS,
                 format!(
-                    "no tool named {other}; the tools are compositions, still, render, strip, check, timeline, diff, inspect, doctor, skill, audio_analyze, audio_at"
+                    "no tool named {other}; the tools are compositions, still, render, strip, check, timeline, diff, inspect, doctor, skill, audio_analyze, audio_at, find, show"
                 ),
             ));
         }
@@ -566,6 +600,31 @@ fn audio_at_tool(arguments: &Value, cwd: &Path, extensions: &Extensions) -> Resu
         cancel: Cancel::new(),
     };
     audio_qa::at_job(&job).map(|report| report.to_string()).map_err(|error| error.to_string())
+}
+
+fn find_tool(arguments: &Value) -> Result<String, String> {
+    let needs = required_texts(arguments, "needs")?;
+    let kind = optional_text(arguments, "kind")?;
+    if let Some(kind) = kind
+        && !catalogue::KINDS.contains(&kind)
+    {
+        return Err(format!("kind must be one of {}, got {kind:?}", catalogue::KINDS.join(", ")));
+    }
+    let limit = optional_u32(arguments, "limit")?.unwrap_or(3);
+    if !(1..=255).contains(&limit) {
+        return Err(format!("limit must be from 1 to 255, got {limit}"));
+    }
+    let finder = Finder::load()?;
+    let answers: Vec<_> = needs.iter().map(|need| (need, finder.find(need, kind, limit as usize))).collect();
+    Ok(find::report(&answers).to_string())
+}
+
+fn show_tool(arguments: &Value) -> Result<String, String> {
+    let names = required_texts(arguments, "names")?;
+    let finder = Finder::load()?;
+    let items = show::items().map_err(|error| error.to_string())?;
+    let results = names.iter().map(|name| show::result(name, &show::look_up(&finder, &items, name))).collect();
+    Ok(show::report(results).to_string())
 }
 
 fn skill_tool(arguments: &Value) -> Result<String, String> {
@@ -1139,6 +1198,15 @@ fn required_text<'a>(arguments: &'a Value, key: &str) -> Result<&'a str, String>
     optional_text(arguments, key)?.ok_or_else(|| format!("the tool needs `{key}`"))
 }
 
+fn required_texts(arguments: &Value, key: &str) -> Result<Vec<String>, String> {
+    arguments
+        .get(key)
+        .and_then(Value::as_array)
+        .filter(|list| !list.is_empty())
+        .and_then(|list| list.iter().map(|item| item.as_str().map(str::to_owned)).collect())
+        .ok_or_else(|| format!("{key} must be a list of at least one string"))
+}
+
 fn optional_text<'a>(arguments: &'a Value, key: &str) -> Result<Option<&'a str>, String> {
     match arguments.get(key) {
         None | Some(Value::Null) => Ok(None),
@@ -1287,7 +1355,7 @@ mod tests {
     }
 
     #[test]
-    fn tools_list_offers_all_twelve_tools() {
+    fn tools_list_offers_all_fourteen_tools() {
         let response = reply(&request("tools/list", json!({})));
         let names: Vec<&str> = response["result"]["tools"]
             .as_array()
@@ -1310,8 +1378,70 @@ mod tests {
                 "skill",
                 "audio_analyze",
                 "audio_at",
+                "find",
+                "show",
             ]
         );
+    }
+
+    fn answer(name: &str, arguments: Value) -> Value {
+        let response = reply(&request("tools/call", json!({ "name": name, "arguments": arguments })));
+        assert_eq!(response["result"]["isError"], false, "{response}");
+        let text = response["result"]["content"][0]["text"].as_str().expect("a text answer");
+        serde_json::from_str(text).expect("JSON")
+    }
+
+    fn refusal(name: &str, arguments: Value) -> String {
+        let response = reply(&request("tools/call", json!({ "name": name, "arguments": arguments })));
+        assert_eq!(response["result"]["isError"], true, "{response}");
+        response["result"]["content"][0]["text"].as_str().expect("a message").to_owned()
+    }
+
+    #[test]
+    fn initialize_tells_an_agent_to_search_first() {
+        let response = reply(&request("initialize", json!({})));
+        let instructions = response["result"]["instructions"].as_str().expect("instructions");
+        assert!(instructions.contains("Call find"), "{instructions}");
+        assert!(instructions.contains("not supported"), "{instructions}");
+    }
+
+    #[test]
+    fn find_answers_each_need_in_order() {
+        let found = answer("find", json!({ "needs": ["HDRI", "word cloud"], "limit": 2 }));
+        assert_eq!(found["type"], "find");
+        assert_eq!(found["results"][0]["need"], "HDRI");
+        assert_eq!(found["results"][0]["terms"][0]["term"], "HDRI");
+        assert_eq!(found["results"][0]["matches"].as_array().map(Vec::len), Some(2));
+        assert_eq!(found["results"][1]["unsupported"][0]["absent"], "word cloud");
+        assert_eq!(found["results"][1]["matches"], json!([]));
+    }
+
+    #[test]
+    fn find_keeps_to_the_kind_asked_for() {
+        let found = answer("find", json!({ "needs": ["shiny metal"], "kind": "recipe" }));
+        let matches = found["results"][0]["matches"].as_array().expect("matches");
+        assert!(!matches.is_empty());
+        assert!(matches.iter().all(|entry| entry["kind"] == "recipe"), "{found}");
+    }
+
+    #[test]
+    fn show_describes_known_names_and_hints_at_unknown_ones() {
+        let shown = answer("show", json!({ "names": ["Loupe", "Loupee"] }));
+        assert_eq!(shown["type"], "show");
+        assert_eq!(shown["results"][0]["found"], true);
+        assert!(shown["results"][0]["props"].as_array().is_some_and(|props| !props.is_empty()));
+        assert_eq!(shown["results"][1]["found"], false);
+        assert!(shown["results"][1]["hint"].as_str().is_some_and(|hint| hint.contains("Loupe")), "{shown}");
+    }
+
+    #[test]
+    fn find_and_show_refuse_arguments_they_cannot_answer() {
+        assert!(refusal("find", json!({})).contains("needs"));
+        assert!(refusal("find", json!({ "needs": [] })).contains("needs"));
+        assert!(refusal("find", json!({ "needs": "shiny" })).contains("needs"));
+        assert!(refusal("find", json!({ "needs": ["shiny"], "kind": "nope" })).contains("kind"));
+        assert!(refusal("find", json!({ "needs": ["shiny"], "limit": 0 })).contains("limit"));
+        assert!(refusal("show", json!({ "names": [1] })).contains("names"));
     }
 
     #[test]

@@ -687,9 +687,9 @@
     "name": "Stagger",
     "kind": "component",
     "one_line": "Delays each Animate child by a fixed number of frames in mount order, so they enter one after another.",
-    "plain": ["items appear one after another", "list entries pop in turn", "cascade the cards", "delay each one a bit"],
-    "technical": ["staggered animation"],
-    "related": ["Animate", "stagger", "Idle"],
+    "plain": ["items appear one after another", "list entries pop in turn", "cascade the cards", "delay each one a bit", "one after another", "cascade the list", "delay each item", "wave of entrances"],
+    "technical": ["staggered animation", "staggered entrance"],
+    "related": ["Animate", "stagger", "Idle", "staggerDelays"],
     "example": "<Stagger each={6}><Animate in=\"fade-up\"><Text>One</Text></Animate><Animate in=\"fade-up\"><Text>Two</Text></Animate></Stagger>"
   },
   {
@@ -1020,8 +1020,8 @@
     "name": "transitionSeries",
     "kind": "function",
     "one_line": "Lays out scenes so consecutive ones overlap through their transitions and returns the positioned elements.",
-    "plain": ["join scenes with transitions", "put clips one after another", "chain slides into one video", "overlap scenes smoothly"],
-    "technical": ["scene sequencing", "timeline overlap"],
+    "plain": ["join scenes with transitions", "put clips one after another", "chain slides into one video", "overlap scenes smoothly", "make my own transition", "custom scene change", "my own wipe effect", "change scenes my way"],
+    "technical": ["scene sequencing", "timeline overlap", "wgsl shader transition", "shader"],
     "related": ["transitionSeriesDuration", "transition:fade", "useTransitionProgress"],
     "example": "{transitionSeries([{ durationInFrames: 90, component: Intro }, { durationInFrames: 90, component: Main, transition: { type: \"wipe\", direction: \"right\", durationInFrames: 20 } }])}"
   },
@@ -1069,5 +1069,221 @@
     "technical": ["transition progress hook"],
     "related": ["transitionSeries", "linearTiming"],
     "example": "const progress = useTransitionProgress(); const o = 1 - progress();"
+  },
+  {
+    "name": "SeamlessLoop",
+    "kind": "component",
+    "one_line": "Repeat a background with no visible jump.",
+    "plain": ["loop a background without jumping", "repeat with no seam", "endless moving backdrop", "make it loop smoothly"],
+    "technical": ["loopable background", "crossfade loop", "periodic"],
+    "related": ["Loop", "Aurora"],
+    "example": "<SeamlessLoop durationInFrames={120} blendFrames={24}><Aurora/></SeamlessLoop>"
+  },
+  {
+    "name": "Fx.custom",
+    "kind": "effect",
+    "one_line": "run your own small gpu program over a layer",
+    "plain": ["make my own effect", "custom video filter", "write my own look", "change every pixel myself"],
+    "technical": ["wgsl pass", "wgsl filter"],
+    "related": ["transitionSeries"],
+    "example": "<Effects chain={[Fx.custom({ source: \"fn shade(uv: vec2f) -> vec4f { let c = sample_content(uv); return vec4f(1.0 - c.rgb, c.a); }\" })]}><Scene /></Effects>"
+  },
+  {
+    "name": "transition:whip",
+    "kind": "transition",
+    "one_line": "fast swipe to the next scene with a smear",
+    "plain": ["fast swipe", "swoosh to next scene", "smeary scene change", "quick slide with blur", "fling the camera across"],
+    "technical": ["whip pan", "motion smear"],
+    "related": ["transition:slide", "Fx.directionalBlur", "transitionSeries"],
+    "example": "transition: { type: \"whip\", direction: \"left\", durationInFrames: 12 }"
+  },
+  {
+    "name": "transition:light-leak",
+    "kind": "transition",
+    "one_line": "warm light washes over the scene change",
+    "plain": ["film burn flash", "warm light between scenes", "sunny flare transition", "old film glow change"],
+    "technical": ["light leak", "screen blend wipe"],
+    "related": ["Fx.lightLeak", "transition:fade", "transitionSeries"],
+    "example": "transition: { type: \"light-leak\", color: \"#ffb060\", durationInFrames: 20 }"
+  },
+  {
+    "name": "Fx.directionalBlur",
+    "kind": "effect",
+    "one_line": "blur the picture along one direction only",
+    "plain": ["smear sideways", "speed blur", "blur in one direction", "make it look fast"],
+    "technical": ["directional blur", "linear motion blur"],
+    "related": ["Fx.blur", "Fx.zoomBlur", "transition:whip"],
+    "example": "<Effects chain={[Fx.directionalBlur(40, { angle: 0 })]}><Scene /></Effects>"
+  },
+  {
+    "name": "Emitter",
+    "kind": "component",
+    "one_line": "Make your own particles from a point or a moving source",
+    "plain": ["make my own particles", "trail behind a moving icon", "logo dust", "sparks flying off", "things flying off"],
+    "technical": ["particle emitter", "birth rate", "turbulence"],
+    "related": ["ballistic", "Sparks", "Confetti", "fieldOf"],
+    "example": "<Emitter rate={60} life={2} origin={(frame) => ({ x: 200 + frame * 8, y: 540 })} spread={40} gravity={400} />"
+  },
+  {
+    "name": "Fire",
+    "kind": "component",
+    "one_line": "Rising flames that layer over your content",
+    "plain": ["add flames", "campfire at the bottom", "something burning", "fire behind the title"],
+    "technical": ["procedural fire shader", "fbm noise"],
+    "related": ["Smoke", "Clouds", "Embers"],
+    "example": "<Fire density={0.6} />"
+  },
+  {
+    "name": "Smoke",
+    "kind": "component",
+    "one_line": "Drifting smoke or fog with see-through gaps",
+    "plain": ["add smoke", "fog over the scene", "steam rising", "misty background"],
+    "technical": ["procedural smoke shader", "domain-warped fbm"],
+    "related": ["Fire", "Clouds"],
+    "example": "<Smoke density={0.4} />"
+  },
+  {
+    "name": "Clouds",
+    "kind": "component",
+    "one_line": "Clouds that drift sideways across the frame",
+    "plain": ["clouds in the sky", "moving cloudy sky", "soft white clouds", "weather background"],
+    "technical": ["procedural cloud shader", "fbm noise"],
+    "related": ["Smoke", "NoiseFill"],
+    "example": "<Clouds speed={0.5} />"
+  },
+  {
+    "name": "ballistic",
+    "kind": "function",
+    "one_line": "Where a thrown point is after some seconds",
+    "plain": ["throw dots in 3d", "arc and fall", "fountain of points", "sparks that slow down"],
+    "technical": ["ballistic trajectory", "drag"],
+    "related": ["Emitter", "Points3D"],
+    "example": "ballistic(age, { velocity: [1, 4, 0], gravity: 9.8, drag: 0.5 })"
+  },
+  {
+    "name": "drift",
+    "kind": "function",
+    "one_line": "Distance moved under drag and steady acceleration",
+    "plain": ["slow down over time", "coast to a stop", "falling with air resistance", "fly and settle"],
+    "technical": ["linear drag", "closed form motion"],
+    "related": ["ballistic", "Emitter"],
+    "example": "drift(300, 0, 1.6, age)"
+  },
+  {
+    "name": "curlNoise2D",
+    "kind": "function",
+    "one_line": "Seeded swirling vectors in 2D that never bunch up",
+    "plain": ["swirling motion", "drifting like smoke", "flowing lines", "smooth random swirls"],
+    "technical": ["curl noise", "divergence-free field"],
+    "related": ["curlNoise3D", "fieldOf", "noise3D"],
+    "example": "curlNoise2D(x * 0.004, y * 0.004, { z: frame / 60, seed: \"a\" })"
+  },
+  {
+    "name": "curlNoise3D",
+    "kind": "function",
+    "one_line": "Seeded swirling vectors in 3D",
+    "plain": ["swirls in 3d", "drifting cloud of dots", "floating particles", "smooth 3d wandering"],
+    "technical": ["curl noise", "vector potential"],
+    "related": ["curlNoise2D", "fieldOf", "Points3D"],
+    "example": "curlNoise3D(x * 0.2, y * 0.2, z * 0.2, 7)"
+  },
+  {
+    "name": "worley2D",
+    "kind": "function",
+    "one_line": "Seeded cell noise with distances to the two nearest points",
+    "plain": ["cell pattern", "stone texture", "cracked ground look", "scales or bubbles"],
+    "technical": ["worley noise", "cellular noise", "voronoi"],
+    "related": ["noise2D", "fbm"],
+    "example": "const { f1, f2 } = worley2D(x / 80, y / 80, \"rocks\")"
+  },
+  {
+    "name": "fieldOf",
+    "kind": "function",
+    "one_line": "Build a wind, swirl or pull field from plain data",
+    "plain": ["wind", "pull toward a point", "spin around a point", "push things away"],
+    "technical": ["flow field", "vortex", "force field", "vector field"],
+    "related": ["curlNoise2D"],
+    "example": "const field = fieldOf([{ type: \"vortex\", x: 960, y: 540, strength: 300, radius: 600 }]); field(x, y, 0, frame / fps)"
+  },
+  {
+    "name": "gridPlaces",
+    "kind": "function",
+    "one_line": "Positions of a grid of copies",
+    "plain": ["arrange in a grid", "rows and columns", "many copies in a grid", "wall of dots"],
+    "technical": ["distribution", "cloner"],
+    "related": ["circlePlaces", "staggerDelays"],
+    "example": "gridPlaces(16, 9, { width: 1920, height: 1080 })"
+  },
+  {
+    "name": "circlePlaces",
+    "kind": "function",
+    "one_line": "Positions around a ring or arc",
+    "plain": ["ring of copies", "arrange in a circle", "around a centre", "arc of items"],
+    "technical": ["radial distribution", "radial array"],
+    "related": ["gridPlaces", "pathPlaces"],
+    "example": "circlePlaces(12, { radius: 300, x: 960, y: 540 })"
+  },
+  {
+    "name": "pathPlaces",
+    "kind": "function",
+    "one_line": "Places for copies spread over a route",
+    "plain": ["copies along a line", "follow a shape", "dots along a curve", "evenly spaced along a route"],
+    "technical": ["path distribution", "along path"],
+    "related": ["circlePlaces", "MotionPath"],
+    "example": "pathPlaces(\"M 100 500 C 500 100 900 900 1300 500\", 30)"
+  },
+  {
+    "name": "phyllotaxisPlaces",
+    "kind": "function",
+    "one_line": "Positions on a sunflower spiral",
+    "plain": ["sunflower pattern", "spiral of dots", "seed head layout", "swirly arrangement"],
+    "technical": ["phyllotaxis", "golden angle"],
+    "related": ["circlePlaces", "scatterPlaces"],
+    "example": "phyllotaxisPlaces(300, { spacing: 18, x: 960, y: 540 })"
+  },
+  {
+    "name": "scatterPlaces",
+    "kind": "function",
+    "one_line": "Even random positions that keep their distance",
+    "plain": ["scatter evenly", "random but not clumped", "sprinkle copies", "spread out randomly"],
+    "technical": ["poisson disk sampling", "blue noise"],
+    "related": ["gridPlaces", "nearPairs"],
+    "example": "scatterPlaces({ width: 1920, height: 1080 }, { distance: 90, seed: \"a\" })"
+  },
+  {
+    "name": "nearPairs",
+    "kind": "function",
+    "one_line": "Pairs of points close enough to join with a line",
+    "plain": ["connect the dots", "lines between near points", "network of dots", "web of lines"],
+    "technical": ["plexus", "proximity graph"],
+    "related": ["scatterPlaces"],
+    "example": "nearPairs(dots, 140)"
+  },
+  {
+    "name": "staggerDelays",
+    "kind": "function",
+    "one_line": "A start delay for every copy, spreading from where you choose",
+    "plain": ["one after another", "ripple from the middle", "wave from a corner", "random order appearing"],
+    "technical": ["stagger from center", "grid stagger"],
+    "related": ["Stagger", "falloff", "gridPlaces"],
+    "example": "staggerDelays(dots, { each: 2, from: \"center\" })"
+  },
+  {
+    "name": "falloff",
+    "kind": "function",
+    "one_line": "A 0 to 1 strength that fades with distance from a point",
+    "plain": ["stronger near a point", "fade with distance", "affect only nearby", "spotlight of influence"],
+    "technical": ["distance weighting", "radial falloff"],
+    "related": ["staggerDelays", "fieldOf"],
+    "example": "falloff(dot, { x: 960, y: 540, radius: 400, inner: 100 })"
+  },
+  {
+    "name": "streamline",
+    "kind": "function",
+    "one_line": "A line that follows a wind or swirl field",
+    "plain": ["flowing lines", "swirly strokes", "draw the wind", "lines that follow flow"],
+    "technical": ["field line tracing", "flow field lines"],
+    "related": ["fieldOf", "curlNoise2D", "Path"],
+    "example": "streamline(fieldOf([{ type: \"noise\", scale: 0.003, strength: 1 }]), { x: 100, y: 500 }, { steps: 200, step: 6 })"
   }
 ]

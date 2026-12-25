@@ -20,11 +20,11 @@ use crate::{
     bundle::{CompileOptions, compile_with},
     capture, catalogue, compositions_with, doctor,
     exact::{ExactOptions, Server},
-    find::Finder,
+    find::{self, Finder},
     init::{Aspect, Style, Template, listing, scaffold_styled},
     mcp,
     prep::{self, Filter, SlowMode, Strength},
-    registry, render, render_audio, render_frames, render_still, report, review, runner, scale_to, skill,
+    registry, render, render_audio, render_frames, render_still, report, review, runner, scale_to, show, skill,
     timespec::{self, TimeList, TimePoint, TimeRange},
     voice,
     watch::{Entry, snapshot},
@@ -69,6 +69,9 @@ enum Cmd {
     /// Say what you want in your own words and get the component, effect, setting or command for it, with an
     /// example to paste. Exits 1 when a need has no match.
     Find(FindArgs),
+    /// Print what one name from `find` takes: its import, props with their types, an example and the guide page
+    /// that covers it. Exits 1 when a name is unknown.
+    Show(ShowArgs),
     /// Scaffold a project in DIR (default: the current directory).
     Init {
         /// Where to write video.tsx, nsh.json, README.md and .gitignore.
@@ -855,6 +858,14 @@ struct BatchArgs {
 }
 
 #[derive(Args)]
+struct ShowArgs {
+    #[arg(required = true, help = "Names as `find` prints them, such as Loupe or material.roughness.")]
+    names: Vec<String>,
+    #[arg(long, help = "Print one JSON object.")]
+    json: bool,
+}
+
+#[derive(Args)]
 struct FindArgs {
     #[arg(
         required_unless_present_any = ["more", "list"],
@@ -1442,6 +1453,7 @@ fn command_json(command: &Cmd) -> bool {
         Cmd::Batch(args) => args.json,
         Cmd::Doctor(args) => args.json,
         Cmd::Find(args) => args.json,
+        Cmd::Show(args) => args.json,
         Cmd::Check(args) => args.json,
         Cmd::Timeline(args) => args.json,
         Cmd::Capture(args) => args.json,
@@ -1501,6 +1513,7 @@ fn entry_of(command: &Cmd) -> Option<&Path> {
         | Cmd::Skill(_)
         | Cmd::Doctor(_)
         | Cmd::Find(_)
+        | Cmd::Show(_)
         | Cmd::Voice(_)
         | Cmd::Voices
         | Cmd::Transcribe(_)
@@ -1553,6 +1566,7 @@ fn dispatch(command: Cmd, cancel: &Cancel, extensions: &Extensions) -> Result<Ex
     }
     match command {
         Cmd::Find(args) => run_find(args),
+        Cmd::Show(args) => run_show(args),
         Cmd::Init { dir, force, template, format, style, list } => {
             if list {
                 out!("{}", listing());
@@ -3176,33 +3190,7 @@ fn run_find(args: FindArgs) -> Result<ExitCode, Error> {
     let status =
         if answers.iter().any(|(_, answer)| answer.matches.is_empty()) { ExitCode::FAILURE } else { ExitCode::SUCCESS };
     if args.json {
-        let results: Vec<_> = answers
-            .iter()
-            .map(|(need, answer)| {
-                let matches: Vec<_> = answer
-                    .matches
-                    .iter()
-                    .map(|entry| {
-                        json!({
-                            "name": entry.name,
-                            "kind": entry.kind,
-                            "one_line": entry.one_line,
-                            "example": entry.example,
-                            "related": entry.related,
-                        })
-                    })
-                    .collect();
-                let terms: Vec<_> =
-                    answer.terms.iter().map(|term| json!({ "term": term.term, "line": term.line })).collect();
-                let unsupported: Vec<_> = answer
-                    .unsupported
-                    .iter()
-                    .map(|absent| json!({ "absent": absent.absent, "nearest": absent.nearest, "note": absent.note }))
-                    .collect();
-                json!({ "need": need, "terms": terms, "matches": matches, "unsupported": unsupported })
-            })
-            .collect();
-        report::emit(&json!({ "type": "find", "results": results }));
+        report::emit(&find::report(&answers));
         return Ok(status);
     }
     for (index, (need, answer)) in answers.iter().enumerate() {
@@ -3225,6 +3213,32 @@ fn run_find(args: FindArgs) -> Result<ExitCode, Error> {
                 out!("   see also: {}", entry.related.join(", "));
             }
         }
+    }
+    Ok(status)
+}
+
+fn run_show(args: ShowArgs) -> Result<ExitCode, Error> {
+    let finder = Finder::load().map_err(Error::engine)?;
+    let items = show::items()?;
+    let mut results = Vec::new();
+    let mut status = ExitCode::SUCCESS;
+    for (index, asked) in args.names.iter().enumerate() {
+        let answer = show::look_up(&finder, &items, asked);
+        if answer.is_err() {
+            status = ExitCode::FAILURE;
+        }
+        if args.json {
+            results.push(show::result(asked, &answer));
+        } else {
+            let text = match &answer {
+                Ok(shown) => shown.text(),
+                Err(hint) => format!("No entry named \"{asked}\". {hint}."),
+            };
+            out!("{}{text}", if index == 0 { "" } else { "\n" });
+        }
+    }
+    if args.json {
+        report::emit(&show::report(results));
     }
     Ok(status)
 }

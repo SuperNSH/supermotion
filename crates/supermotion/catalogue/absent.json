@@ -79,8 +79,8 @@
   "absent": "lip sync",
   "plain": ["lip sync", "make the mouth match speech", "talking avatar mouth"],
   "technical": ["lipsync", "viseme"],
-  "nearest": ["Mesh"],
-  "note": "plays a model's own animation clips; nothing matches a mouth to speech"
+  "nearest": ["Mesh.morphWeights"],
+  "note": "morphWeights sets mouth shapes by hand; nothing derives them from speech"
  },
  {
   "absent": "displacement maps",
