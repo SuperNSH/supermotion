@@ -135,5 +135,5 @@
   { "term": "taper", "aliases": [], "line": "A line that gets thinner towards its end", "points_to": ["Path"] },
   { "term": "mesh warp", "aliases": [], "line": "Bending a picture by dragging the points of a grid laid over it", "points_to": ["Fx.meshWarp"] },
   { "term": "despill", "aliases": [], "line": "Removing the green glow a green screen leaves on the subject", "points_to": ["Fx.key"] },
-  { "term": "point tracking", "aliases": [], "line": "Following one small patch of a picture from frame to frame", "points_to": ["cli:prep track", "useTrackedPoint"] }
+  { "term": "point tracking", "aliases": ["object tracking", "motion tracking"], "line": "Following one small patch of a picture from frame to frame", "points_to": ["cli:prep track", "useTrackedPoint"] }
 ]
