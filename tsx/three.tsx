@@ -382,7 +382,13 @@ export type Camera3D = {
   far?: number;
 };
 
-export type Environment3D = "studio" | "sunset" | "night" | "none" | { src: string };
+export type Sky3D = { sunElevation: number; sunAzimuth: number; turbidity?: number };
+
+export type Panel3D = { direction: Vec3; width: number; height: number; color?: ColorInput3D; intensity?: number };
+
+type BaseEnvironment3D = "studio" | "sunset" | "night" | "none" | { src: string } | { sky: Sky3D };
+
+export type Environment3D = BaseEnvironment3D | { base?: BaseEnvironment3D; panels: Panel3D[] };
 
 export type ToneMapping3D = "aces" | "neutral" | "agx" | "linear";
 
@@ -1086,16 +1092,41 @@ function textureSourceJson(component: string, prop: string, source: TextureSourc
   throw new Error(`${component}: ${prop} must be a string or { src | svg | scene } object`);
 }
 
+export function sunDirection(elevation: number, azimuth: number): Vec3 {
+  const up = (finite("sunDirection", "elevation", elevation) * Math.PI) / 180;
+  const around = (finite("sunDirection", "azimuth", azimuth) * Math.PI) / 180;
+  return [Math.cos(up) * Math.sin(around), Math.sin(up), Math.cos(up) * Math.cos(around)];
+}
+
+function panelsValue(component: string, environment: { base?: BaseEnvironment3D; panels: Panel3D[] }): Environment3D {
+  if ("src" in environment || "sky" in environment) {
+    throw new Error(`${component}: environment with panels takes { src } or { sky } inside base`);
+  }
+  if (!Array.isArray(environment.panels)) {
+    throw new Error(`${component}: environment panels must be a list, got ${JSON.stringify(environment.panels)}`);
+  }
+  const panels = environment.panels.map((panel) =>
+    panel.color === undefined ? panel : { ...panel, color: colorInputJson(component, panel.color) as Vec3 },
+  );
+  return { base: environmentValue(component, environment.base) as BaseEnvironment3D, panels };
+}
+
 function environmentValue(component: string, environment: Environment3D | undefined): Environment3D {
   if (environment === undefined) return "studio";
   if (typeof environment === "string") {
     if (!ENVIRONMENTS.includes(environment)) {
-      throw new Error(`${component}: environment must be one of ${ENVIRONMENTS.join(", ")} or { src }, got ${environment}`);
+      throw new Error(`${component}: environment must be one of ${ENVIRONMENTS.join(", ")} , { src } or { sky }, got ${environment}`);
     }
     return environment;
   }
+  if (typeof environment === "object" && environment !== null && "panels" in environment) {
+    return panelsValue(component, environment);
+  }
+  if (typeof environment === "object" && environment !== null && "sky" in environment) {
+    return { sky: environment.sky };
+  }
   if (typeof environment !== "object" || environment === null || typeof environment.src !== "string" || environment.src === "") {
-    throw new Error(`${component}: environment must be a preset or { src }, got ${JSON.stringify(environment)}`);
+    throw new Error(`${component}: environment must be a preset, { src } or { sky }, got ${JSON.stringify(environment)}`);
   }
   return { src: environment.src };
 }

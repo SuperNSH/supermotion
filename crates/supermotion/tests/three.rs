@@ -189,6 +189,33 @@ fn a_focal_length_camera_frames_like_its_field_of_view_and_f_stop_blurs() {
 }
 
 #[test]
+fn a_physical_sky_follows_the_sun_at_any_worker_count_and_start_frame() {
+    let stage = Stage::new();
+    let draw = |workers, span: Option<&str>| {
+        let frames = stage.render("sky.tsx", "sunset", |job| {
+            job.concurrency = Some(workers);
+            job.frames = span.map(|span| span.parse().expect("a span"));
+        });
+        frames.expect("renders")
+    };
+    let all = draw(1, None);
+    assert!(all[0] != all[1] && all[1] != all[2], "the sun moves");
+    assert!(all == draw(4, None), "the worker count changes nothing");
+    assert!(all[2] == draw(1, Some("2..2"))[0], "a frame alone is the frame in the range");
+}
+
+#[test]
+fn a_sweeping_panel_given_in_tsx_lights_a_chrome_ball() {
+    let stage = Stage::new();
+    let draw = |workers| stage.render("sky.tsx", "strips", |job| job.concurrency = Some(workers)).expect("renders");
+    let all = draw(1);
+    assert!(all[0] != all[1], "the panel moves");
+    assert!(all == draw(4), "the worker count changes nothing");
+    let centre = pixel(&all[1], 48, 32);
+    assert!(centre[1] > 200 && centre[0] < 10, "the ball mirrors the green panel behind the camera: {centre:?}");
+}
+
+#[test]
 fn a_side_output_reaches_a_2d_effect_byte_for_byte_and_a_matte_puts_text_behind_an_object() {
     let stage = Stage::new();
     let draw = |id: &str, renderer, workers| {

@@ -7,7 +7,7 @@ use glam::{EulerRot, Mat4, Quat, Vec2, Vec3, Vec4};
 use serde_json::{Map, Value};
 
 use crate::cache::MeshKey;
-use crate::env_map::EnvMap;
+use crate::env_map::{EnvMap, MAX_PANELS, Panel};
 use crate::error::{Error, Result};
 use crate::extrude;
 use crate::geometry;
@@ -23,6 +23,7 @@ use crate::sdf::{
     self, DEFAULT_SDF_RESOLUTION, MAX_SDF_RESOLUTION, MIN_SDF_RESOLUTION, SdfColor, SdfColorZone, SdfNode, SdfOptions,
     TwistAxis,
 };
+use crate::sky::Sky;
 use crate::surface_maps::SurfaceMap;
 use crate::text3d::{self, FontBook, Text3DOptions, TextAlign};
 
@@ -65,6 +66,9 @@ pub trait Assets {
             std::fs::read(src).map_err(|error| Error::new(format!("reading environment map {src}: {error}")))?;
         EnvMap::load(&bytes).map(Arc::new)
     }
+    fn generated_env_map(&mut self, _key: &str, build: &mut dyn FnMut() -> Result<EnvMap>) -> Result<Arc<EnvMap>> {
+        build().map(Arc::new)
+    }
     fn lut(&mut self, src: &str) -> Result<Arc<Lut3D>> {
         let bytes = std::fs::read(src).map_err(|error| Error::new(format!("post lut: reading {src}: {error}")))?;
         Lut3D::from_bytes(&bytes).map(Arc::new)
@@ -100,7 +104,9 @@ pub fn parse_scene(json: &str, assets: &mut dyn Assets) -> Result<Scene> {
     let background = background(root.get("background")).map_err(scene_error)?;
     let (environment, env_map) = environment(root.get("environment"), assets).map_err(scene_error)?;
     if background.environment && env_map.is_none() {
-        return Err(scene_error(Error::new("background \"environment\" needs environment: { src }")));
+        return Err(scene_error(Error::new(
+            "background \"environment\" needs environment: { src }, { sky } or { panels }",
+        )));
     }
     let mut scene = Scene {
         camera,
@@ -1717,6 +1723,21 @@ fn environment(value: Option<&Value>, assets: &mut dyn Assets) -> Result<(Enviro
                 "environment must be studio, sunset, night, none or {{ src }}, not \"{other}\""
             ))),
         },
+        Some(Value::Object(fields)) if fields.contains_key("panels") || fields.contains_key("base") => {
+            if fields.contains_key("src") || fields.contains_key("sky") {
+                return Err(Error::new("environment with panels takes { src } or { sky } inside base"));
+            }
+            let panels = panels(fields.get("panels"))?;
+            let (preset, base) = environment(fields.get("base"), assets)?;
+            let key = format!("panels:{}", Value::Object(fields.clone()));
+            let map = assets.generated_env_map(&key, &mut || EnvMap::lightformed(base.as_deref(), preset, &panels))?;
+            Ok((Environment::Studio, Some(map)))
+        }
+        Some(Value::Object(fields)) if fields.contains_key("sky") => {
+            let sky = sky(&fields["sky"])?;
+            let map = assets.generated_env_map(&sky.key(), &mut || sky.map())?;
+            Ok((Environment::Studio, Some(map)))
+        }
         Some(Value::Object(fields)) => {
             let src = text(fields.get("src"), "environment src")?;
             let map = if src.starts_with("data:") {
@@ -1728,6 +1749,48 @@ fn environment(value: Option<&Value>, assets: &mut dyn Assets) -> Result<(Enviro
         }
         Some(_) => Err(Error::new("environment must be a preset name or { src }")),
     }
+}
+
+fn sky(value: &Value) -> Result<Sky> {
+    let fields = object(value, "environment sky")?;
+    Ok(Sky {
+        sun_elevation: ranged(fields.get("sunElevation"), "environment sky sunElevation", -90.0, 90.0)?,
+        sun_azimuth: number(fields.get("sunAzimuth"), "environment sky sunAzimuth")?,
+        turbidity: match fields.get("turbidity") {
+            None | Some(Value::Null) => 3.0,
+            value => ranged(value, "environment sky turbidity", 2.0, 10.0)?,
+        },
+    })
+}
+
+fn panels(value: Option<&Value>) -> Result<Vec<Panel>> {
+    let list = value.and_then(Value::as_array).ok_or_else(|| Error::new("environment panels must be a list"))?;
+    if list.len() > MAX_PANELS {
+        return Err(Error::new(format!("environment panels takes at most {MAX_PANELS}, not {}", list.len())));
+    }
+    list.iter()
+        .map(|item| {
+            let fields = object(item, "environment panel")?;
+            let direction = vec3(fields.get("direction"), "environment panel direction")?;
+            if direction.try_normalize().is_none() {
+                return Err(Error::new("environment panel direction must not be zero"));
+            }
+            let color = match fields.get("color") {
+                None | Some(Value::Null) => Vec3::ONE,
+                value => srgb3(value, "environment panel color")?,
+            };
+            let intensity = match fields.get("intensity") {
+                None | Some(Value::Null) => 1.0,
+                value => positive_or_zero(value, "environment panel intensity")?,
+            };
+            Ok(Panel::new(
+                direction,
+                ranged(fields.get("width"), "environment panel width", 0.1, 170.0)?,
+                ranged(fields.get("height"), "environment panel height", 0.1, 170.0)?,
+                color * intensity,
+            ))
+        })
+        .collect()
 }
 
 fn object_id(value: &Value) -> Result<u8> {

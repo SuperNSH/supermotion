@@ -26,6 +26,7 @@ mod scene;
 mod sdf;
 mod shade;
 mod shadow;
+mod sky;
 mod stl;
 mod surface_maps;
 mod text3d;

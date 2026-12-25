@@ -868,7 +868,7 @@ fn softbox(direction: Vec3, basis: &SoftboxBasis, blur: f32) -> f32 {
     su * sv * hemi * energy
 }
 
-fn sky(environment: Environment, direction: Vec3, roughness: f32) -> Vec3 {
+pub(crate) fn sky(environment: Environment, direction: Vec3, roughness: f32) -> Vec3 {
     let up = direction.y.clamp(-1.0, 1.0);
     let blur_exp = 1.0 / (1.0 + roughness * roughness * 14.0);
     let lobe = |axis: Vec3, power: f32| {
