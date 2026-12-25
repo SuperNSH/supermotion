@@ -229,6 +229,13 @@ fn a_hanging_rope_has_its_ends_and_length() {
 }
 
 #[test]
+fn shattered_pieces_cover_the_card_once() {
+    let mut driver = start("shatter-check.tsx");
+    driver.select(None).expect("selects");
+    assert_eq!(step_texts(&mut driver, 0), ["ok"]);
+}
+
+#[test]
 fn math_helpers_reject_inputs_they_cannot_evaluate() {
     let mut driver = start("invalid.tsx");
     driver.select(None).expect("selects");

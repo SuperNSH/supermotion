@@ -126,6 +126,7 @@ export * from "./lottie";
 export * from "./physics";
 export * from "./sim";
 export * from "./rope";
+export * from "./shatter";
 export * from "./three";
 export * from "./runtime-shader";
 export * from "./glossy";

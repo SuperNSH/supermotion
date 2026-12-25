@@ -12,10 +12,12 @@ use supermotion_3d::{
 use super::{Job, Kind};
 use crate::Error;
 
+mod arm;
 mod events;
 #[cfg(test)]
 mod flat_tests;
 mod joints;
+mod models;
 mod path;
 mod sim;
 mod soft;
@@ -23,20 +25,23 @@ mod soft;
 mod soft_tests;
 mod space;
 mod tear;
+mod vehicle;
 mod wind;
 #[cfg(test)]
 mod wind_tests;
 
 use joints::Joint;
+use models::Models;
 use path::Path;
 use sim::Sim;
 use soft::Soft;
 use space::Space;
+use vehicle::Vehicle;
 
-pub(super) const KIND: Kind = Kind { name: "physics", version: 1, inputs: |_| Vec::new(), run };
+pub(super) const KIND: Kind = Kind { name: "physics", version: 1, inputs: models::inputs, run };
 
 const MAX_BODIES: usize = 10_000;
-const SCENE_FIELDS: [&str; 14] = [
+const SCENE_FIELDS: [&str; 15] = [
     "kind",
     "gravity",
     "stepsPerSecond",
@@ -51,8 +56,9 @@ const SCENE_FIELDS: [&str; 14] = [
     "balloon",
     "joints",
     "events",
+    "vehicle",
 ];
-const BODY_FIELDS: [&str; 13] = [
+const BODY_FIELDS: [&str; 15] = [
     "shape",
     "type",
     "positions",
@@ -66,6 +72,8 @@ const BODY_FIELDS: [&str; 13] = [
     "ccd",
     "path",
     "drag",
+    "release",
+    "goal",
 ];
 const PLACED_BY_PATH: [&str; 4] = ["positions", "rotations", "velocity", "spin"];
 
@@ -80,6 +88,7 @@ struct Scene {
     groups: Vec<Group>,
     soft: Vec<Soft>,
     events: events::Settings,
+    vehicle: Option<Vehicle>,
 }
 
 struct Group {
@@ -94,6 +103,7 @@ struct Group {
     drag: f32,
     disc: Option<f32>,
     path: Option<Path>,
+    goal: Option<arm::Goal>,
     bodies: Vec<Body>,
 }
 
@@ -109,6 +119,7 @@ struct Body {
     velocity: Vector,
     spin: Vector,
     start: u32,
+    release: u32,
 }
 
 fn refused(why: String) -> Error {
@@ -116,8 +127,9 @@ fn refused(why: String) -> Error {
 }
 
 fn run(job: &Job) -> Result<BakeData, Error> {
-    let scene = scene(job.spec)?;
-    let count: usize = scene.groups.iter().map(|group| group.bodies.len()).sum();
+    let scene = scene(job.spec, &Models::new(job.spec, job.files)?)?;
+    let wheels = scene.vehicle.as_ref().map_or(0, Vehicle::wheels);
+    let count: usize = scene.groups.iter().map(|group| group.bodies.len()).sum::<usize>() + wheels;
     let channels = scene.space.channels();
     let particles: usize = scene.soft.iter().map(Soft::particles).sum();
     let numbers = count as u64 * u64::from(channels) + particles as u64 * 3;
@@ -158,6 +170,18 @@ fn run(job: &Job) -> Result<BakeData, Error> {
             start: late.then(|| group.bodies.iter().map(|body| body.start).collect()),
         });
         first += items;
+    }
+    if let Some(vehicle) = &scene.vehicle {
+        let start =
+            scene.groups.iter().flat_map(|group| &group.bodies).nth(vehicle.chassis).map_or(0, |body| body.start);
+        tracks.push(TrackData {
+            name: vehicle.track.clone(),
+            items: wheels as u32,
+            values: Values::Pose(poses.chunks(count).flat_map(|frame| &frame[first..]).flatten().copied().collect()),
+            names: vehicle.names().collect(),
+            scale: None,
+            start: (start > 0).then(|| vec![start; wheels]),
+        });
     }
     for (soft, motion) in scene.soft.iter().zip(soft) {
         let track =
@@ -213,6 +237,10 @@ fn simulate(scene: &Scene, job: &Job) -> Result<Motion, Error> {
     let space = scene.space;
     let mut now: Vec<[f32; 7]> =
         sim.bodies.iter().map(|(_, _, body)| space.first_record(&body.pose, body.degrees)).collect();
+    if let Some(vehicle) = &scene.vehicle {
+        let wheels = vehicle.wheel_poses(&sim.bodies[vehicle.chassis].2.pose, None);
+        now.extend(wheels.map(|pose| space.record(&pose, &[0.0; 7])));
+    }
     let mut before = now.clone();
     let mut soft = Vec::with_capacity(scene.soft.len());
     for (index, thing) in scene.soft.iter().enumerate() {
@@ -243,6 +271,9 @@ fn simulate(scene: &Scene, job: &Job) -> Result<Motion, Error> {
             }
             for found in sim.poses() {
                 let (index, pose) = found?;
+                now[index] = space.record(&pose, &now[index]);
+            }
+            for (index, pose) in sim.wheels() {
                 now[index] = space.record(&pose, &now[index]);
             }
         }
@@ -282,7 +313,7 @@ fn simulate(scene: &Scene, job: &Job) -> Result<Motion, Error> {
     Ok(Motion { poses: records, soft, contacts: sim.contacts })
 }
 
-fn scene(spec: &Value) -> Result<Scene, Error> {
+fn scene(spec: &Value, models: &Models) -> Result<Scene, Error> {
     let fields = spec.as_object().ok_or_else(|| refused("its spec must be an object".to_owned()))?;
     if let Some(field) = fields.keys().find(|field| !SCENE_FIELDS.contains(&field.as_str())) {
         return Err(refused(format!("{field} is not a field; it takes {}", SCENE_FIELDS[1..].join(", "))));
@@ -325,7 +356,7 @@ fn scene(spec: &Value) -> Result<Scene, Error> {
     let mut groups = Vec::new();
     let mut count = 0;
     for name in names {
-        let group = group(name, &listed[name], space)?;
+        let group = group(name, &listed[name], space, models)?;
         count += group.bodies.len();
         groups.push(group);
     }
@@ -335,21 +366,31 @@ fn scene(spec: &Value) -> Result<Scene, Error> {
     let events = events::settings(fields.get("events"))?;
     let joints = joints::joints(fields.get("joints"), &groups, space)?;
     let soft = soft::soft_bodies(fields, &groups, space)?;
-    Ok(Scene { gravity, rate, ground, walls, wind, space, joints, groups, soft, events })
+    arm::check(&groups, &joints)?;
+    let vehicle = vehicle::vehicle(fields.get("vehicle"), &groups, space)?;
+    if vehicle.is_some() && groups.len() >= MAX_TRACKS {
+        return Err(refused(format!("{} body groups and a vehicle; the limit is {}", groups.len(), MAX_TRACKS - 1)));
+    }
+    Ok(Scene { gravity, rate, ground, walls, wind, space, joints, groups, soft, events, vehicle })
 }
 
-fn group(name: &str, value: &Value, space: Space) -> Result<Group, Error> {
+fn group(name: &str, value: &Value, space: Space, models: &Models) -> Result<Group, Error> {
     let at = format!("bodies.{name}");
     let fields = value.as_object().ok_or_else(|| refused(format!("{at} must be an object")))?;
     let shape_name = fields.get("shape").unwrap_or(&Value::Null);
     let (shape, scale, own) = match space.plane {
         Some(_) => flat_shape(&at, shape_name, fields, space)?,
-        None => shape(&at, shape_name, fields)?,
+        None => {
+            match shape_name.as_object().filter(|shape| shape.len() == 1).and_then(|shape| shape["hull"].as_str()) {
+                Some(source) => (models.hull(&at, source)?, None, &[][..]),
+                None => shape(&at, shape_name, fields)?,
+            }
+        }
     };
     if let Some(field) =
         fields.keys().find(|field| !BODY_FIELDS.contains(&field.as_str()) && !own.contains(&field.as_str()))
     {
-        let shape = shape_name.as_str().unwrap_or_default();
+        let shape = shape_name.as_str().unwrap_or("model");
         return Err(refused(format!("{at}.{field} is not a field of a {shape}")));
     }
     let kind = match fields.get("type") {
@@ -361,6 +402,9 @@ fn group(name: &str, value: &Value, space: Space) -> Result<Group, Error> {
             _ => return Err(refused(format!("{at}.type must be dynamic, fixed or kinematic, got {value}"))),
         },
     };
+    if kind != RigidBodyType::Dynamic && fields.contains_key("release") {
+        return Err(refused(format!("{at}.release is only for a dynamic body")));
+    }
     let path = if kind == RigidBodyType::KinematicPositionBased {
         if let Some(field) = PLACED_BY_PATH.iter().find(|field| fields.contains_key(**field)) {
             return Err(refused(format!("{at}.{field} is not a field of a kinematic body; its path places it")));
@@ -399,6 +443,7 @@ fn group(name: &str, value: &Value, space: Space) -> Result<Group, Error> {
             None => bodies(&at, fields, space)?,
         },
         path,
+        goal: arm::goal(&at, fields.get("goal"), space)?,
     })
 }
 
@@ -429,11 +474,7 @@ fn shape(at: &str, name: &Value, fields: &Map<String, Value>) -> Result<Shaped, 
             let value = fields.get("points").ok_or_else(|| refused(format!("{at}.points is missing")))?;
             let points: Option<Vec<Vector>> = value.as_array().and_then(|points| points.iter().map(vector).collect());
             let points = points.ok_or_else(|| refused(format!("{at}.points must be a list of [x, y, z]")))?;
-            let hull = (points.len() >= 4)
-                .then(|| SharedShape::convex_hull(&points))
-                .flatten()
-                .filter(|hull| hull.mass_properties(1.0).mass() > 0.0)
-                .ok_or_else(|| refused(format!("{at}.points do not enclose a volume")))?;
+            let hull = solid(&points).ok_or_else(|| refused(format!("{at}.points do not enclose a volume")))?;
             (hull, None, &["points"])
         }
         _ => {
@@ -442,6 +483,13 @@ fn shape(at: &str, name: &Value, fields: &Map<String, Value>) -> Result<Shaped, 
             )));
         }
     })
+}
+
+fn solid(points: &[Vector]) -> Option<SharedShape> {
+    (points.len() >= 4)
+        .then(|| SharedShape::convex_hull(points))
+        .flatten()
+        .filter(|hull| hull.mass_properties(1.0).mass() > 0.0)
 }
 
 fn flat_shape(at: &str, name: &Value, fields: &Map<String, Value>, space: Space) -> Result<Shaped, Error> {
@@ -492,7 +540,7 @@ fn driven(at: &str, path: &Path, fields: &Map<String, Value>) -> Result<Body, Er
         }
     };
     let (pose, degrees) = path.at(f64::from(start));
-    Ok(Body { pose, degrees, velocity: Vector::ZERO, spin: Vector::ZERO, start })
+    Ok(Body { pose, degrees, velocity: Vector::ZERO, spin: Vector::ZERO, start, release: 0 })
 }
 
 fn frame(value: &Value) -> Option<u32> {
@@ -521,6 +569,8 @@ fn bodies(at: &str, fields: &Map<String, Value>, space: Space) -> Result<Vec<Bod
     let velocities = points("velocity")?;
     let spins = angles("spin")?;
     let starts = per_body(at_field("start"), fields.get("start"), count, false, "be a whole frame from 0", frame)?;
+    let releases =
+        per_body(at_field("release"), fields.get("release"), count, false, "be a whole frame from 0", frame)?;
     Ok((0..count)
         .map(|item| Body {
             pose: Pose::from_parts(positions[item], space::turn(rotations[item])),
@@ -528,6 +578,7 @@ fn bodies(at: &str, fields: &Map<String, Value>, space: Space) -> Result<Vec<Bod
             velocity: velocities[item],
             spin: Vector::from_array(spins[item].to_array().map(f32::to_radians)),
             start: starts[item],
+            release: releases[item],
         })
         .collect())
 }

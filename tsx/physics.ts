@@ -9,9 +9,12 @@ export type PhysicsShape =
   | { shape: "box"; size: PhysicsPoint }
   | { shape: "sphere"; radius: number }
   | { shape: "capsule" | "cylinder" | "cone"; radius: number; height: number }
-  | { shape: "hull"; points: PhysicsPoint[] };
+  | { shape: "hull"; points: PhysicsPoint[] }
+  | { shape: { hull: string } };
 
 export type PhysicsPathKey = { frame: number; position: PhysicsPoint; rotation?: PhysicsAngle };
+
+export type PhysicsGoal = { anchor?: PhysicsPoint; path: { frame: number; position: PhysicsPoint }[] };
 
 export type PhysicsBodies = PhysicsShape & {
   density?: number;
@@ -20,9 +23,11 @@ export type PhysicsBodies = PhysicsShape & {
   start?: number | number[];
   ccd?: boolean;
   drag?: number;
+  goal?: PhysicsGoal;
 } & (
     | {
         type?: "dynamic" | "fixed";
+        release?: number | number[];
         positions: PhysicsPoint | PhysicsPoint[];
         rotations?: PhysicsAngle | PhysicsAngle[];
         velocity?: PhysicsPoint | PhysicsPoint[];
@@ -37,8 +42,8 @@ type Driven = { axis?: PhysicsPoint; limits?: [number, number]; motor?: { speed:
 
 export type PhysicsJoint = Ends &
   (
-    | ({ type: "hinge" | "slider" } & Driven)
-    | { type: "ball" | "fixed" }
+    | ({ type: "hinge" | "slider"; multibody?: boolean } & Driven)
+    | { type: "ball" | "fixed"; multibody?: boolean }
     | { type: "rope"; length?: number }
     | { type: "spring"; length?: number; stiffness?: number; damping?: number }
   );
@@ -94,6 +99,12 @@ export type PhysicsBalloon = Soft<"top" | "bottom"> & {
   pressure?: number;
 };
 
+export type PhysicsVehicle = {
+  chassis: string;
+  wheels: { position: Vec3; radius: number }[];
+  throttle: { frame: number; value: number }[];
+};
+
 export type PhysicsOptions = {
   gravity?: Vec3;
   stepsPerSecond?: number;
@@ -108,6 +119,7 @@ export type PhysicsOptions = {
   balloon?: Record<string, PhysicsBalloon>;
   joints?: PhysicsJoint[];
   events?: PhysicsEvents;
+  vehicle?: PhysicsVehicle;
 };
 
 export function physics(options: PhysicsOptions): PhysicsOptions & { kind: "physics" } {

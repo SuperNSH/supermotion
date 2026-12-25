@@ -16,6 +16,10 @@ use crate::{
 };
 
 #[cfg(test)]
+mod arm_tests;
+#[cfg(test)]
+mod collider_tests;
+#[cfg(test)]
 mod declare_tests;
 #[cfg(test)]
 mod draw_tests;
@@ -27,7 +31,11 @@ mod physics;
 mod physics_tests;
 pub(crate) mod picture;
 #[cfg(test)]
+mod release_tests;
+#[cfg(test)]
 mod report_tests;
+#[cfg(test)]
+mod vehicle_tests;
 
 pub(crate) const BAKES: &str = "bakes";
 const MEMORY_BYTES: usize = 1 << 30;
