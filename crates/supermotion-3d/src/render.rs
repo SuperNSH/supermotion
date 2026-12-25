@@ -187,7 +187,7 @@ fn render_radiance(
     };
     if let Some(settings) = traced {
         let lighting = Lighting::new(
-            &[],
+            &scene.lights,
             scene.environment,
             scene.env_map.clone(),
             scene.env_intensity,
@@ -195,7 +195,8 @@ fn render_radiance(
             Vec::new(),
         )?;
         let lens = Lens::new(&camera, (width, height), active_dof);
-        let radiance = Tracer::new(&world, &materials, &lighting).render(&lens, (width, height), settings, threads);
+        let radiance =
+            Tracer::new(&world, &materials, &lighting, &scene.lights).render(&lens, (width, height), settings, threads);
         return Ok((radiance, look, active_post.cloned()));
     }
     let shadows = if scene.shadows { shadows(&scene.lights, &world, &materials, threads)? } else { Vec::new() };

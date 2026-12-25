@@ -9,14 +9,14 @@ use crate::scene::{Environment, Light, LightKind, rect_area_basis};
 use crate::shadow::{self, LightShadow};
 
 #[derive(Clone, Copy, Debug)]
-struct RectArea {
-    position: Vec3,
-    radiance: Vec3,
-    right: Vec3,
-    up: Vec3,
-    forward: Vec3,
-    half_width: f32,
-    half_height: f32,
+pub(crate) struct RectArea {
+    pub(crate) position: Vec3,
+    pub(crate) radiance: Vec3,
+    pub(crate) right: Vec3,
+    pub(crate) up: Vec3,
+    pub(crate) forward: Vec3,
+    pub(crate) half_width: f32,
+    pub(crate) half_height: f32,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -187,8 +187,34 @@ impl Lighting {
         Vec3::new(d.x * self.env_cos - d.z * self.env_sin, d.y, d.x * self.env_sin + d.z * self.env_cos)
     }
 
+    pub(crate) fn delta_light(&self, index: usize, position: Vec3) -> Option<(Vec3, f32, Vec3)> {
+        let light = &self.direct[index];
+        let reach = match *light {
+            Direct::Local { position: source, .. } => source.distance(position),
+            _ => f32::INFINITY,
+        };
+        direct_terms(light, position).map(|(to_light, radiance)| (to_light, reach, radiance))
+    }
+
+    pub(crate) fn rect_light(&self, index: usize) -> Option<RectArea> {
+        match self.direct[index] {
+            Direct::RectArea(rect) => Some(rect),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn matte_fill(&self, direction: Vec3) -> Vec3 {
+        self.hemispheres.iter().fold(self.ambient, |fill, hemisphere| {
+            fill + hemisphere.ground.lerp(hemisphere.sky, 0.5 * direction.dot(hemisphere.up) + 0.5)
+        })
+    }
+
+    pub(crate) fn sky_is_dark(&self) -> bool {
+        self.environment == Environment::None || self.env_intensity <= 0.0
+    }
+
     pub(crate) fn sky_radiance(&self, direction: Vec3) -> Vec3 {
-        if self.environment == Environment::None || self.env_intensity <= 0.0 {
+        if self.sky_is_dark() {
             return Vec3::ZERO;
         }
         let direction = self.rotate_env(direction);
