@@ -1,0 +1,33 @@
+{
+  "$schema": "https://ui.shadcn.com/schema/registry-item.json",
+  "name": "float-3d",
+  "type": "registry:component",
+  "title": "Floating 3D object",
+  "description": "Gentle hovering and tilting for anything inside a 3D scene, looping with no jump.",
+  "files": [
+    {
+      "path": "float-3d.tsx",
+      "type": "registry:component"
+    }
+  ],
+  "registryDependencies": [],
+  "meta": {
+    "version": "1.0.0",
+    "license": "MIT",
+    "maintainer": "supermotion",
+    "released": "2026-12-25",
+    "engine": "0.1.0",
+    "plain": [
+      "make it float",
+      "object hovering in the air",
+      "gentle bobbing motion",
+      "idle movement for product"
+    ],
+    "technical": [
+      "idle animation",
+      "hover loop",
+      "seamless loop"
+    ],
+    "example": "<Scene3D width={640} height={360} camera={{ position: [0, 1, 5], target: [0, 0, 0] }} environment=\"studio\"><Float3D><Mesh geometry=\"box\" args={[1.4, 1.4, 1.4]} material={{ color: \"#38bdf8\" }} /></Float3D></Scene3D>"
+  }
+}

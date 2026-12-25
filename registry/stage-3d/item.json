@@ -1,0 +1,33 @@
+{
+  "$schema": "https://ui.shadcn.com/schema/registry-item.json",
+  "name": "stage-3d",
+  "type": "registry:component",
+  "title": "3D product stage",
+  "description": "A full-frame studio floor with a soft shadow and lights; put 3D objects on it for a product shot.",
+  "files": [
+    {
+      "path": "stage-3d.tsx",
+      "type": "registry:component"
+    }
+  ],
+  "registryDependencies": [],
+  "meta": {
+    "version": "1.0.0",
+    "license": "MIT",
+    "maintainer": "supermotion",
+    "released": "2026-12-25",
+    "engine": "0.1.0",
+    "plain": [
+      "product shot with a floor",
+      "studio floor for my object",
+      "show off a 3d model",
+      "object standing with a shadow"
+    ],
+    "technical": [
+      "studio lighting",
+      "contact shadow",
+      "turntable stage"
+    ],
+    "example": "<Stage3D><Mesh geometry=\"cylinder\" args={[0.5, 0.5, 1.4]} position={[0, 0.7, 0]} material={{ color: \"#38bdf8\", roughness: 0.35 }} /></Stage3D>"
+  }
+}

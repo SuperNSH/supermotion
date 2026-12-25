@@ -44,6 +44,11 @@ fn add_to(project: &Path, item: &Item) {
         imports += &format!("import {{ {} }} from {};\n", exported.join(", "), line["from"]);
         names.extend(exported);
     }
+    let scene: Vec<&str> =
+        ["Light", "Mesh", "Scene3D"].into_iter().filter(|name| example.contains(&format!("<{name} "))).collect();
+    if !scene.is_empty() {
+        imports += &format!("import {{ {} }} from \"supermotion\";\n", scene.join(", "));
+    }
     write_entry(project, "video.tsx", &imports, example);
     let collisions = format!(
         r##"import * as motion from "supermotion";
@@ -1374,4 +1379,79 @@ fn outro_grid_holds_a_slot_per_video_and_a_subscribe_button() {
     assert!(left < 200 && right > 440, "{left} {right}");
     assert_eq!(magenta_pixels(&still(dir.path(), "0")), 0, "no entrance");
     assert_eq!(magenta_pixels(&still(dir.path(), "59")), 0, "no exit");
+}
+
+const CUBE: &str = r##"<Mesh geometry="box" args={[0.8, 0.8, 0.8]} material={{ color: "#ff00ff", unlit: true }} />"##;
+
+// why: the 3D renderer tone maps even unlit magenta down to about 216.
+const PINK: fn(&[u8; 4]) -> bool = |p| p[0] > 190 && p[1] < 40 && p[2] > 190;
+
+fn scene_with(name: &str, component: &str, element: &str) -> tempfile::TempDir {
+    let dir = tempfile::Builder::new().prefix("supermotion-scene-").tempdir().expect("a temp dir");
+    supermotion(dir.path(), &["add", name]);
+    let imports = format!(
+        "import {{ Light, Mesh, Scene3D }} from \"supermotion\";\nimport {{ {component} }} from \"./components/{name}\";"
+    );
+    write_entry(dir.path(), "video.tsx", &imports, element);
+    dir
+}
+
+fn in_scene(children: &str) -> String {
+    format!(
+        "<Scene3D width={{640}} height={{360}} camera={{{{ position: [0, 0, 5], target: [0, 0, 0], fov: 40 }}}}>{children}</Scene3D>"
+    )
+}
+
+#[test]
+fn float_3d_hovers_its_children_and_repeats_exactly() {
+    let element = in_scene(&format!("<Float3D lift={{0.4}} loopFrames={{40}}>{CUBE}</Float3D>"));
+    let dir = scene_with("float-3d", "Float3D", &element);
+    let [start, quarter, looped] = ["0", "10", "40"].map(|frame| rgba_of(&still(dir.path(), frame)));
+    assert!(start == looped, "frame loopFrames is not frame 0");
+    let top = |frame: &str| bounds(&still(dir.path(), frame), PINK).1;
+    assert!(start != quarter && top("0") > top("10") + 15, "the cube does not rise");
+    let bad = scene_with("float-3d", "Float3D", &in_scene("<Float3D loopFrames={1} />"));
+    refuses(bad.path(), "Float3D: loopFrames");
+}
+
+#[test]
+fn sparkles_3d_twinkle_and_repeat_exactly() {
+    let element = in_scene(r##"<Sparkles3D size={0.3} loopFrames={40} theme={{ accent: "#ff00ff" }} />"##);
+    let dir = scene_with("sparkles-3d", "Sparkles3D", &element);
+    let [start, later, looped] = ["5", "25", "45"].map(|frame| rgba_of(&still(dir.path(), frame)));
+    assert!(rgba_of(&still(dir.path(), "5")).iter().filter(|p| PINK(p)).count() > 100, "no sparkles");
+    assert!(start != later, "nothing twinkles");
+    assert!(start == looped, "the loop does not close");
+    let other = in_scene(r##"<Sparkles3D seed={2} size={0.3} loopFrames={40} theme={{ accent: "#ff00ff" }} />"##);
+    let other = scene_with("sparkles-3d", "Sparkles3D", &other);
+    assert!(rgba_of(&still(other.path(), "5")) != start, "the seed changes nothing");
+    let bad = scene_with("sparkles-3d", "Sparkles3D", &in_scene("<Sparkles3D count={301} />"));
+    refuses(bad.path(), "Sparkles3D: count");
+}
+
+#[test]
+fn stage_3d_stands_its_children_on_a_shaded_floor() {
+    let stage = |child: &str| {
+        let element = format!("<Stage3D durationInFrames={{60}}>{child}</Stage3D>");
+        scene_with("stage-3d", "Stage3D", &element)
+    };
+    let cube = r##"<Mesh geometry="box" args={[1, 1, 1]} position={[0, 0.5, 0]} material={{ color: "#ff00ff", unlit: true }} />"##;
+    let (with, without) = (stage(cube), stage(""));
+    let shown = still(with.path(), "30");
+    let (left, top, right, bottom) = bounds(&shown, PINK);
+    assert!(left > 120 && right < 520 && top > 40 && bottom < 320, "{left} {top} {right} {bottom}");
+    let (shown, empty) = (rgba_of(&shown), rgba_of(&still(without.path(), "30")));
+    let under = (bottom + 6) * 640 + (left + right) / 2;
+    let light = |p: [u8; 4]| p[..3].iter().map(|&c| u32::from(c)).sum::<u32>();
+    assert!(light(shown[under]) + 6 < light(empty[under]), "no shadow: {:?} {:?}", shown[under], empty[under]);
+    assert!(empty[under] != empty[0], "no floor");
+    let start = rgba_of(&still(with.path(), "0"));
+    assert!(start.iter().all(|p| *p == start[0]), "no entrance");
+    let portrait_entry = std::fs::read_to_string(with.path().join("video.tsx")).expect("the entry");
+    let portrait_entry = portrait_entry.replace("width={640} height={360}", "width={360} height={640}");
+    std::fs::write(with.path().join("video.tsx"), portrait_entry).expect("the entry");
+    let (left, _, right, _) = bounds(&still(with.path(), "30"), PINK);
+    assert!(left > 20 && right < 340, "portrait: {left} {right}");
+    let bad = scene_with("stage-3d", "Stage3D", "<Stage3D size={0} />");
+    refuses(bad.path(), "Stage3D: size");
 }
