@@ -314,9 +314,9 @@ const wipe: TransitionShader = {
 { durationInFrames: 40, transition: { type: wipe, timing: linearTiming({ durationInFrames: 20 }) }, component: () => <Body /> }
 ```
 
-The program runs on the incoming scene, so the outgoing one is read from what is behind it. Inside a parent with
-opacity or a filter it cannot be seen, and the background behind the series is part of it. Where the program returns
-transparent pixels, the outgoing scene shows through. The render fails when the source does not compile or reads
+The program runs on the incoming scene, so the outgoing one is read from what is behind it, and the background behind the
+series is part of it. Inside a parent with opacity, a filter, a blend mode or a mask, only what that parent draws is part
+of it. Where the program returns transparent pixels, the outgoing scene shows through. The render fails when the source does not compile or reads
 `nsh.time`; a shader transition takes no `direction`.
 
 ## Captions

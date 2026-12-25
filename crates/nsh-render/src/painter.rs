@@ -56,6 +56,7 @@ const FROM_PICTURES: usize = 4;
 const SOFT_DEVICE_SIGMA: f32 = 4.0;
 const MAX_MASK_PIXELS: f32 = 8192.0 * 8192.0;
 const UPRIGHT: f32 = 1e-3;
+const OUTGOING_SCENE: &str = "fn sm_outgoing(";
 static CACHE_LIMITS: Once = Once::new();
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -162,6 +163,7 @@ pub struct Painter {
     skipped: usize,
     gpu: Option<Arc<Gpu>>,
     backdrops: Vec<RenderedFrame>,
+    page: Option<(Surface, (i32, i32))>,
     prefix_cache: Option<PrefixSnapshot>,
     prev_list: Option<PrevDisplayList>,
     prefix_hits: usize,
@@ -208,6 +210,7 @@ impl Painter {
             skipped: 0,
             gpu: None,
             backdrops: Vec::new(),
+            page: None,
             prefix_cache: None,
             prev_list: None,
             prefix_hits: 0,
@@ -828,6 +831,11 @@ impl Painter {
         let mut rest = items;
         while let Some((item, after)) = rest.split_first() {
             rest = after;
+            if let Some(end) = transition_group(item, after) {
+                self.draw_apart(canvas, item, &after[..end])?;
+                rest = &after[end + 1..];
+                continue;
+            }
             match item {
                 DisplayItem::SaveLayerShader { item } => {
                     let end = layer_end(after).ok_or_else(|| RenderError::shader("a shader layer is never closed"))?;
@@ -908,16 +916,7 @@ impl Painter {
                 DisplayItem::Text(text) => self.draw_text(canvas, text),
                 DisplayItem::Image(image) => self.draw_image(canvas, image),
                 DisplayItem::SaveLayerBlend { alpha, blend } => {
-                    let mut paint = SkPaint::default();
-                    paint.set_alpha_f(alpha.clamp(0.0, 1.0));
-                    match blend {
-                        LayerBlend::Css(nsh_core::BlendMode::PlusDarker) => {
-                            paint.set_blender(self.plus_darker.clone());
-                        }
-                        blend => {
-                            paint.set_blend_mode(sk_blend(*blend));
-                        }
-                    }
+                    let paint = self.blend_paint(*alpha, *blend);
                     // why: DstIn erases what is below wherever the layer is empty, so a matte must cover the whole clip.
                     let straight = canvas.local_to_device_as_3x3().is_scale_translate();
                     let bounds = (*blend == LayerBlend::Css(nsh_core::BlendMode::Normal)
@@ -934,6 +933,61 @@ impl Painter {
                 DisplayItem::Canvas(canvas_item) => canvas::draw_canvas(self, canvas, canvas_item),
             }
         }
+        Ok(())
+    }
+
+    fn blend_paint(&self, alpha: f32, blend: LayerBlend) -> SkPaint {
+        let mut paint = SkPaint::default();
+        paint.set_alpha_f(alpha.clamp(0.0, 1.0));
+        match blend {
+            LayerBlend::Css(nsh_core::BlendMode::PlusDarker) => {
+                paint.set_blender(self.plus_darker.clone());
+            }
+            blend => {
+                paint.set_blend_mode(sk_blend(blend));
+            }
+        }
+        paint
+    }
+
+    // why: Skia reads pixels back only from a surface's base layer, so a layer whose pixels are read needs its own.
+    fn draw_apart(&mut self, canvas: &Canvas, group: &DisplayItem, content: &[DisplayItem]) -> Result<(), RenderError> {
+        let mut paint = SkPaint::default();
+        match group {
+            DisplayItem::SaveLayerAlpha { alpha } => {
+                paint.set_alpha_f(alpha.clamp(0.0, 1.0));
+            }
+            DisplayItem::SaveLayerFilter { filters } => {
+                paint.set_image_filter(filter_chain(filters, None));
+            }
+            DisplayItem::SaveLayerBlend { alpha, blend } => paint = self.blend_paint(*alpha, *blend),
+            _ => {}
+        }
+        save_layer(canvas, &paint, None);
+        if let Some(seen) = canvas.device_clip_bounds() {
+            let size = (seen.width(), seen.height());
+            let made = match &mut self.lane {
+                Some(lane) => lane.surface(size),
+                None => raster_n32_premul(size),
+            };
+            let mut surface = made.ok_or(RenderError::Surface { width: size.0 as u32, height: size.1 as u32 })?;
+            let apart = surface.canvas();
+            apart.clear(Color::TRANSPARENT);
+            apart.translate((-seen.left, -seen.top));
+            apart.concat_44(&canvas.local_to_device());
+            let page = self.page.take();
+            self.page = match &page {
+                Some((page, at)) => Some((page.clone(), (at.0 + seen.left, at.1 + seen.top))),
+                // SAFETY: the canvas belongs to a surface that outlives this call; the handle adds its own reference.
+                None => unsafe { canvas.surface() }.map(|page| (page, (seen.left, seen.top))),
+            };
+            let drawn = self.draw_items(apart, content);
+            self.page = page;
+            drawn?;
+            canvas.reset_matrix();
+            canvas.draw_image(surface.image_snapshot(), (seen.left, seen.top), None);
+        }
+        canvas.restore();
         Ok(())
     }
 
@@ -1389,7 +1443,14 @@ impl Painter {
     }
 
     fn push_backdrop(&mut self, canvas: &Canvas, item: &scene::ShaderItem) -> Result<(), RenderError> {
-        let picture = self.snapshot(canvas, &at_device_scale(canvas, item))?;
+        let mut fitted = at_device_scale(canvas, item);
+        let picture = match self.page.clone().filter(|_| !reads_outgoing(item)) {
+            Some((mut page, at)) => {
+                fitted.matrix.post_translate(at);
+                self.snapshot(page.canvas(), &fitted)?
+            }
+            None => self.snapshot(canvas, &fitted)?,
+        };
         self.backdrops.push(picture);
         Ok(())
     }
@@ -1506,7 +1567,10 @@ impl Painter {
             Some(None) => return Err(RenderError::Surface { width, height }),
             None => (raster_n32_premul((w, h)).ok_or(RenderError::Surface { width, height })?, None),
         };
-        draw(self, surface.canvas())?;
+        let page = self.page.take();
+        let drawn = draw(self, surface.canvas());
+        self.page = page;
+        drawn?;
         if let Some(texture) = texture {
             if !self.lane_mut().hand_back(&mut surface) {
                 return Err(RenderError::Readback { width, height });
@@ -1611,12 +1675,7 @@ impl Painter {
         Ok(RenderedFrame::GpuTexture { texture, width, height, premultiplied: true })
     }
 
-    fn draw_frame(
-        &mut self,
-        canvas: &Canvas,
-        frame: RenderedFrame,
-        fitted: &Fitted,
-    ) -> Result<(), RenderError> {
+    fn draw_frame(&mut self, canvas: &Canvas, frame: RenderedFrame, fitted: &Fitted) -> Result<(), RenderError> {
         let image = match frame {
             RenderedFrame::Pixels(picture) => {
                 let info = ImageInfo::new(
@@ -2442,6 +2501,37 @@ fn tile_mode(repeat: Option<(f32, f32)>) -> TileMode {
 
 fn along(from: scene::Point, to: scene::Point, t: f32) -> scene::Point {
     scene::Point::new(from.x + (to.x - from.x) * t, from.y + (to.y - from.y) * t)
+}
+
+fn reads_outgoing(item: &scene::ShaderItem) -> bool {
+    item.shader.inputs().contains(ShaderInput::Backdrop) && item.shader.source().contains(OUTGOING_SCENE)
+}
+
+fn transition_group(group: &DisplayItem, after: &[DisplayItem]) -> Option<usize> {
+    match group {
+        DisplayItem::SaveLayerAlpha { alpha } if *alpha < 1.0 => {}
+        DisplayItem::SaveLayerFilter { .. } | DisplayItem::SaveLayerBlend { .. } => {}
+        _ => return None,
+    }
+    let mut depth = 0usize;
+    let mut found = false;
+    let mut index = 0;
+    while let Some(item) = after.get(index) {
+        match item {
+            DisplayItem::Save
+            | DisplayItem::SaveLayerAlpha { .. }
+            | DisplayItem::SaveLayerFilter { .. }
+            | DisplayItem::SaveLayerBlend { .. }
+            | DisplayItem::BackdropFilter { .. } => depth += 1,
+            DisplayItem::Restore if depth == 0 => return found.then_some(index),
+            DisplayItem::Restore => depth -= 1,
+            DisplayItem::SaveLayerShader { .. } => index += layer_end(&after[index + 1..])? + 1,
+            DisplayItem::ShaderBackdrop { item } => found |= reads_outgoing(item),
+            _ => {}
+        }
+        index += 1;
+    }
+    None
 }
 
 fn layer_end(items: &[DisplayItem]) -> Option<usize> {
