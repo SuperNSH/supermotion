@@ -533,3 +533,113 @@ fn a_chart_title_is_cut_between_emoji_never_inside_one() {
         (0..70).filter(|&y| (last_emoji + 2..image.width).any(|x| pixel(x, y)[0].abs_diff(background[0]) > 60)).count();
     assert!((1..=8).contains(&inked_rows), "only the dots of the ellipsis follow the last keycap: {inked_rows} rows");
 }
+
+fn maths(props: Value) -> Image {
+    still("maths.tsx", Some(props), 0).expect("renders")
+}
+
+fn reddish(pixel: &[u8]) -> bool {
+    pixel[0] > pixel[1].saturating_add(30) && pixel[0] > pixel[2].saturating_add(30)
+}
+
+fn reddish_at(image: &Image, x: usize, y: usize) -> bool {
+    reddish(&image.pixels[(y * image.width + x) * 4..][..4])
+}
+
+fn reddish_count(image: &Image) -> usize {
+    image.pixels.chunks(4).filter(|pixel| reddish(pixel)).count()
+}
+
+#[test]
+fn an_implicit_circle_is_traced_on_the_circle() {
+    let image = maths(json!({ "kind": "circle" }));
+    let ring = bounds_of(&image, [255, 0, 0]).expect("the curve is drawn");
+    let (rx, ry) = ((ring.right - ring.left) as f64 / 2.0, (ring.bottom - ring.top) as f64 / 2.0);
+    let (cx, cy) = (ring.left as f64 + rx, ring.top as f64 + ry);
+    assert!(rx > 100.0 && ry > 60.0, "the circle of radius 3 fills the middle of the plot: {rx} by {ry}");
+    let mut drawn = 0;
+    for (index, pixel) in image.pixels.chunks(4).enumerate() {
+        if pixel[..3] != [255, 0, 0] {
+            continue;
+        }
+        let (x, y) = ((index % image.width) as f64, (index / image.width) as f64);
+        let off = (((x - cx) / rx).hypot((y - cy) / ry) - 1.0).abs() * ry;
+        assert!(off <= 2.5, "pixel {x},{y} is {off} pixels off the circle");
+        drawn += 1;
+    }
+    assert!(drawn > 500, "the whole circle is traced, got {drawn} pixels");
+}
+
+#[test]
+fn a_sign_change_across_a_pole_is_not_drawn_as_a_curve() {
+    assert_eq!(red_count(&maths(json!({ "kind": "pole" }))), 0);
+}
+
+#[test]
+fn contour_levels_each_get_a_curve() {
+    let image = maths(json!({ "kind": "levels" }));
+    let width = |color| bounds_of(&image, color).map(|b| b.right - b.left).expect("a curve per level");
+    let (inner, middle, outer) = (width([255, 0, 0]), width([0, 255, 0]), width([0, 0, 255]));
+    assert!(inner < middle && middle < outer, "{inner} {middle} {outer}");
+}
+
+#[test]
+fn the_area_between_two_curves_is_shaded_only_over_the_interval() {
+    let image = maths(json!({ "kind": "between" }));
+    let lines = bounds_of(&image, [255, 0, 0]).expect("both curves are drawn");
+    let middle = (lines.top + lines.bottom) / 2;
+    let across = |tenths: usize| lines.left + (lines.right - lines.left) * tenths / 10;
+    assert!(reddish_at(&image, across(5), middle), "x = 0 is shaded");
+    assert!(!reddish_at(&image, across(1), middle), "x = -1.6 is outside the interval");
+    assert!(!reddish_at(&image, across(9), middle), "x = 1.6 is outside the interval");
+}
+
+#[test]
+fn riemann_bars_take_their_height_from_the_chosen_side() {
+    let left = reddish_count(&maths(json!({ "kind": "bars", "rule": "left" })));
+    let right = reddish_count(&maths(json!({ "kind": "bars", "rule": "right" })));
+    assert!(right > left + 10_000, "right-hand bars under a rising line are taller: {left} then {right}");
+}
+
+#[test]
+fn a_right_angle_is_marked_with_a_square_and_others_with_an_arc() {
+    let square = maths(json!({ "kind": "angle", "angle": 90, "rays": false }));
+    assert!(reddish_at(&square, 136, 264), "the corner of the square");
+    assert!(reddish_at(&square, 136, 282), "a side of the square");
+    assert!(!reddish_at(&square, 142, 258), "no arc");
+    let arc = maths(json!({ "kind": "angle", "angle": 60, "rays": false }));
+    assert!(reddish_at(&arc, 152, 270), "the arc at 30 degrees");
+    assert!(!reddish_at(&arc, 136, 264), "no square");
+}
+
+#[test]
+fn a_quarter_turn_matrix_moves_the_first_basis_vector_upwards() {
+    let size = |progress: u32| {
+        let image = maths(json!({ "kind": "plane", "progress": progress }));
+        let arrow = bounds_of(&image, [255, 0, 0]).expect("the first basis vector");
+        (arrow.right - arrow.left, arrow.bottom - arrow.top, arrow.bottom)
+    };
+    let (flat_wide, flat_tall, _) = size(0);
+    let (turned_wide, turned_tall, turned_bottom) = size(1);
+    assert!(flat_wide > flat_tall * 2, "before: along x, {flat_wide} by {flat_tall}");
+    assert!(turned_tall > turned_wide * 2, "after: along y, {turned_wide} by {turned_tall}");
+    assert!(turned_bottom <= 185, "it points up from the middle");
+}
+
+#[test]
+fn the_maths_plots_are_the_same_at_any_worker_count() {
+    same_frames_at_any_start("maths.tsx", json!({ "kind": "all", "progress": null }));
+}
+
+#[test]
+fn the_maths_plots_refuse_bad_input() {
+    for (kind, wanted) in [
+        ("bad-levels", "ImplicitPlot: levels"),
+        ("bad-interval", "AreaBetween: interval"),
+        ("bad-angle", "AngleMarker: from"),
+        ("bad-matrix", "PlaneTransform: matrix"),
+    ] {
+        let message = error_of(still("maths.tsx", Some(json!({ "kind": kind })), 0));
+        assert!(message.contains(wanted), "{kind}: {message}");
+    }
+}

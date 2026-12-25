@@ -3066,6 +3066,33 @@ export function ParametricPlot(props: ParametricPlotProps) {
   });
 }
 
+function drawArrow(
+  cx: CanvasRenderingContext2D,
+  tail: Point,
+  tip: Point,
+  heading: number,
+  head: number,
+  color: string,
+  width: number,
+): void {
+  cx.globalAlpha = 1;
+  cx.strokeStyle = color;
+  cx.fillStyle = color;
+  cx.lineWidth = width;
+  cx.lineCap = "round";
+  cx.beginPath();
+  cx.moveTo(tail.x, tail.y);
+  cx.lineTo(tip.x, tip.y);
+  cx.stroke();
+  if (head <= 0) return;
+  cx.beginPath();
+  cx.moveTo(tip.x, tip.y);
+  cx.lineTo(tip.x - head * Math.cos(heading - 0.45), tip.y - head * Math.sin(heading - 0.45));
+  cx.lineTo(tip.x - head * Math.cos(heading + 0.45), tip.y - head * Math.sin(heading + 0.45));
+  cx.closePath();
+  cx.fill();
+}
+
 export type VectorFieldProps = ChartBaseProps & {
   field: (x: number, y: number) => [number, number];
   x?: [number, number];
@@ -3132,24 +3159,8 @@ export function VectorField(props: VectorFieldProps) {
       const tailY = sample.cy - (uy * length) / 2;
       const head = Math.min(length * 0.3, 14);
       const color = rampColor((sample.magnitude / peak) * (RAMP.length - 1));
-      cx.globalAlpha = 1;
-      cx.strokeStyle = color;
-      cx.fillStyle = color;
-      cx.lineWidth = 2.5;
-      cx.lineCap = "round";
-      cx.beginPath();
-      cx.moveTo(tailX, tailY);
-      cx.lineTo(tipX, tipY);
-      cx.stroke();
-      if (local >= 1) {
-        cx.beginPath();
-        cx.moveTo(tipX, tipY);
-        const heading = Math.atan2(uy, ux);
-        cx.lineTo(tipX - head * Math.cos(heading - 0.45), tipY - head * Math.sin(heading - 0.45));
-        cx.lineTo(tipX - head * Math.cos(heading + 0.45), tipY - head * Math.sin(heading + 0.45));
-        cx.closePath();
-        cx.fill();
-      }
+      const tail = { x: tailX, y: tailY };
+      drawArrow(cx, tail, { x: tipX, y: tipY }, Math.atan2(uy, ux), local >= 1 ? head : 0, color, 2.5);
     });
   });
 }
@@ -3539,5 +3550,437 @@ export function FlowDiagram(props: FlowDiagramProps) {
         });
       }
     });
+  });
+}
+
+function rangeOf(name: string, prop: string, value: unknown, fallback: Range): Range {
+  if (value === undefined) return fallback;
+  if (!Array.isArray(value) || value.length !== 2 || !(Number.isFinite(value[0]) && Number.isFinite(value[1])) || !(value[0] < value[1])) {
+    fail(name, prop + " must be [from, to] with from below to, not " + JSON.stringify(value));
+  }
+  return value as Range;
+}
+
+function countOf(name: string, prop: string, value: number | undefined, fallback: number, low: number, high: number): number {
+  const count = value ?? fallback;
+  if (!Number.isInteger(count) || count < low || count > high) {
+    fail(name, prop + " must be a whole number from " + low + " to " + high + ", not " + String(value));
+  }
+  return count;
+}
+
+function valueAt(name: string, prop: string, fn: (x: number) => number, x: number): number {
+  const value = fn(x);
+  if (typeof value !== "number") fail(name, prop + " returned " + String(value) + " at x = " + x + "; it must return a number");
+  return value;
+}
+
+export type AreaBetweenProps = ChartBaseProps & {
+  fn: (x: number) => number;
+  baseline?: number | ((x: number) => number);
+  x?: [number, number];
+  y?: [number, number];
+  interval?: [number, number];
+  bars?: number;
+  rule?: "left" | "middle" | "right";
+  color?: string;
+  grid?: boolean;
+  samples?: number;
+};
+
+export function AreaBetween(props: AreaBetweenProps) {
+  const name = "AreaBetween";
+  const width = sizeOf(name, "width", props.width, 960);
+  const height = sizeOf(name, "height", props.height, 640);
+  const progress = progressOf(name, () => props.progress, () => DEFAULT_FRAMES);
+  const layout = layoutCache({ width, height }, (cx, box) => {
+    const ink = inkOf(name, props.theme);
+    if (typeof props.fn !== "function") fail(name, "fn must be a function of x, not " + String(props.fn));
+    const under = props.baseline ?? 0;
+    if (typeof under !== "function") finiteOf(name, "baseline", under);
+    const x = rangeOf(name, "x", props.x, [-5, 5]);
+    const interval = rangeOf(name, "interval", props.interval, x);
+    const samples = countOf(name, "samples", props.samples, 240, 8, 4096);
+    const bars = props.bars === undefined ? 0 : countOf(name, "bars", props.bars, 0, 1, 400);
+    const rule = props.rule ?? "middle";
+    if (rule !== "left" && rule !== "middle" && rule !== "right") {
+      fail(name, 'rule must be "left", "middle" or "right", not ' + JSON.stringify(rule));
+    }
+    const upper = (at: number) => valueAt(name, "fn", props.fn, at);
+    const lower = typeof under === "function" ? (at: number) => valueAt(name, "baseline", under, at) : () => under;
+    const yRange: Range = props.y ?? quantileRange(Array.from({ length: 512 }, (_, i) => x[0] + ((x[1] - x[0]) * i) / 511)
+      .flatMap((at) => [upper(at), lower(at)]));
+    const plane = planeOf(cx, name, props, box, x, yRange);
+    const rect = plane.rect;
+    const toY = (value: number) => clampTo(plane.toY(value), rect.top - box.height, rect.bottom + box.height);
+    const jump = 2 * (rect.right - rect.left + rect.bottom - rect.top);
+    const curveOf = (fn: (at: number) => number) =>
+      runsOf(sampleCurve(
+        (at) => {
+          const value = fn(at);
+          return Number.isFinite(value) ? { x: at, y: value } : null;
+        },
+        x[0],
+        x[1],
+        samples,
+        (point) => ({ x: plane.toX(point.x), y: plane.toY(point.y) }),
+        jump,
+      ));
+    const areas: Point[][] = [];
+    const columns: { left: number; right: number; from: number; to: number }[] = [];
+    const span = interval[1] - interval[0];
+    if (bars === 0) {
+      let tops: Point[] = [];
+      let floors: Point[] = [];
+      const close = () => {
+        if (tops.length > 1) areas.push([...tops, ...floors.reverse()]);
+        tops = [];
+        floors = [];
+      };
+      for (let i = 0; i <= samples; i++) {
+        const at = interval[0] + (span * i) / samples;
+        const top = upper(at);
+        const floor = lower(at);
+        if (!Number.isFinite(top) || !Number.isFinite(floor)) {
+          close();
+          continue;
+        }
+        tops.push({ x: plane.toX(at), y: toY(top) });
+        floors.push({ x: plane.toX(at), y: toY(floor) });
+      }
+      close();
+    } else {
+      const offset = rule === "left" ? 0 : rule === "right" ? 1 : 0.5;
+      for (let i = 0; i < bars; i++) {
+        const at = interval[0] + (span * (i + offset)) / bars;
+        const top = upper(at);
+        const floor = lower(at);
+        if (!Number.isFinite(top) || !Number.isFinite(floor)) continue;
+        columns.push({
+          left: plane.toX(interval[0] + (span * i) / bars),
+          right: plane.toX(interval[0] + (span * (i + 1)) / bars),
+          from: toY(floor),
+          to: toY(top),
+        });
+      }
+    }
+    const curves = curveOf(upper);
+    const floorCurves = typeof under === "function" ? curveOf(lower) : [];
+    const chrome = chromeOf(props, []);
+    const color = hexOf(name, "color", props.color ?? ink.categorical[0]);
+    const grid = props.grid ?? true;
+    const from = plane.toX(interval[0]);
+    const to = plane.toX(interval[1]);
+    return { ink, plane, rect, areas, columns, curves, floorCurves, chrome, color, grid, from, to };
+  });
+  return chartCanvas(width, height, (cx, box) => {
+    const { ink, plane, rect, areas, columns, curves, floorCurves, chrome, color, grid, from, to } = layout();
+    drawChrome(cx, box, ink, chrome);
+    const amount = progress();
+    paintPlane(cx, ink, plane, amount, grid);
+    cx.save();
+    clipTo(cx, rect);
+    cx.save();
+    clipTo(cx, { left: from, top: rect.top, right: from + (to - from) * amount, bottom: rect.bottom });
+    areas.forEach((area) => fillPath(cx, area, color, 0.35));
+    cx.restore();
+    columns.forEach((column, index) => {
+      const local = part(amount, index, columns.length);
+      if (local <= 0) return;
+      const end = lerp(column.from, column.to, local);
+      cx.beginPath();
+      cx.rect(column.left, Math.min(column.from, end), column.right - column.left, Math.abs(end - column.from));
+      cx.globalAlpha = 0.35;
+      cx.fillStyle = color;
+      cx.fill();
+      cx.globalAlpha = local;
+      cx.strokeStyle = color;
+      cx.lineWidth = 1.5;
+      cx.stroke();
+    });
+    paintCurve(cx, floorCurves, color, amount, xSpan);
+    paintCurve(cx, curves, color, amount, xSpan);
+    cx.restore();
+  });
+}
+
+const BISECTIONS = 8;
+
+function crossingOf(at: (x: number, y: number) => number, a: Point, b: Point, va: number, vb: number): Point | null {
+  const limit = Math.max(Math.abs(va), Math.abs(vb));
+  let low = a;
+  let high = b;
+  let below = va;
+  let above = vb;
+  for (let i = 0; i < BISECTIONS; i++) {
+    const middle = { x: (low.x + high.x) / 2, y: (low.y + high.y) / 2 };
+    const value = at(middle.x, middle.y);
+    if (!Number.isFinite(value)) return null;
+    if (value >= 0 === below >= 0) {
+      low = middle;
+      below = value;
+    } else {
+      high = middle;
+      above = value;
+    }
+  }
+  const t = below === above ? 0.5 : below / (below - above);
+  const point = { x: lerp(low.x, high.x, t), y: lerp(low.y, high.y, t) };
+  return Math.abs(at(point.x, point.y)) <= limit ? point : null;
+}
+
+function traceLevel(at: (x: number, y: number) => number, x: Range, y: Range, cells: number): [Point, Point][] {
+  const xAt = (i: number) => x[0] + ((x[1] - x[0]) * i) / cells;
+  const yAt = (j: number) => y[0] + ((y[1] - y[0]) * j) / cells;
+  const values: number[] = [];
+  for (let j = 0; j <= cells; j++) {
+    for (let i = 0; i <= cells; i++) values.push(at(xAt(i), yAt(j)));
+  }
+  const segments: [Point, Point][] = [];
+  for (let j = 0; j < cells; j++) {
+    for (let i = 0; i < cells; i++) {
+      const first = j * (cells + 1) + i;
+      const corner = [values[first], values[first + 1], values[first + cells + 2], values[first + cells + 1]];
+      if (!corner.every(Number.isFinite)) continue;
+      const inside = corner.map((value) => value >= 0);
+      if (inside[0] === inside[1] && inside[1] === inside[2] && inside[2] === inside[3]) continue;
+      const place = [
+        { x: xAt(i), y: yAt(j) },
+        { x: xAt(i + 1), y: yAt(j) },
+        { x: xAt(i + 1), y: yAt(j + 1) },
+        { x: xAt(i), y: yAt(j + 1) },
+      ];
+      const edge = (a: number, b: number) => crossingOf(at, place[a], place[b], corner[a], corner[b]);
+      const bottom = () => edge(0, 1);
+      const right = () => edge(1, 2);
+      const top = () => edge(3, 2);
+      const left = () => edge(0, 3);
+      const add = (a: Point | null, b: Point | null) => {
+        if (a !== null && b !== null) segments.push([a, b]);
+      };
+      const crossed = [bottom, right, top, left].filter((_, side) => inside[side] !== inside[(side + 1) % 4]);
+      if (crossed.length === 2) add(crossed[0](), crossed[1]());
+      else if ((corner[0] + corner[1] + corner[2] + corner[3] >= 0) === inside[0]) {
+        add(bottom(), right());
+        add(top(), left());
+      } else {
+        add(bottom(), left());
+        add(right(), top());
+      }
+    }
+  }
+  return segments;
+}
+
+export type ImplicitPlotProps = ChartBaseProps & {
+  fn: (x: number, y: number) => number;
+  x?: [number, number];
+  y?: [number, number];
+  levels?: number[];
+  cells?: number;
+  color?: string;
+  grid?: boolean;
+};
+
+export function ImplicitPlot(props: ImplicitPlotProps) {
+  const name = "ImplicitPlot";
+  const width = sizeOf(name, "width", props.width, 960);
+  const height = sizeOf(name, "height", props.height, 640);
+  const progress = progressOf(name, () => props.progress, () => DEFAULT_FRAMES);
+  const layout = layoutCache({ width, height }, (cx, box) => {
+    const ink = inkOf(name, props.theme);
+    if (typeof props.fn !== "function") fail(name, "fn must be a function of (x, y), not " + String(props.fn));
+    const x = rangeOf(name, "x", props.x, [-5, 5]);
+    const y = rangeOf(name, "y", props.y, [-5, 5]);
+    const cells = countOf(name, "cells", props.cells, 128, 8, 512);
+    const levels = props.levels ?? [0];
+    if (!Array.isArray(levels) || levels.length === 0 || levels.length > 32) fail(name, "levels must list 1 to 32 numbers");
+    const plane = planeOf(cx, name, props, box, x, y);
+    const curves = levels.map((entry, index) => {
+      const level = finiteOf(name, "levels[" + index + "]", entry);
+      const at = (px: number, py: number) => {
+        const value = props.fn(px, py);
+        if (typeof value !== "number") {
+          fail(name, "fn returned " + String(value) + " at (" + px + ", " + py + "); it must return a number");
+        }
+        return value - level;
+      };
+      return {
+        color: hexOf(name, "color", props.color ?? ink.categorical[index % ink.categorical.length]),
+        segments: traceLevel(at, x, y, cells).map((ends) => ends.map((end) => ({ x: plane.toX(end.x), y: plane.toY(end.y) }))),
+      };
+    });
+    const chrome = chromeOf(props, []);
+    const grid = props.grid ?? true;
+    return { ink, plane, curves, chrome, grid };
+  });
+  return chartCanvas(width, height, (cx, box) => {
+    const { ink, plane, curves, chrome, grid } = layout();
+    const rect = plane.rect;
+    drawChrome(cx, box, ink, chrome);
+    const amount = progress();
+    paintPlane(cx, ink, plane, amount, grid);
+    cx.save();
+    clipTo(cx, { left: rect.left, top: rect.top, right: lerp(rect.left, rect.right, amount), bottom: rect.bottom });
+    cx.globalAlpha = 1;
+    cx.lineWidth = LINE_WIDTH;
+    cx.lineCap = "round";
+    curves.forEach((curve) => {
+      cx.strokeStyle = curve.color;
+      cx.beginPath();
+      curve.segments.forEach(([from, to]) => {
+        cx.moveTo(from.x, from.y);
+        cx.lineTo(to.x, to.y);
+      });
+      cx.stroke();
+    });
+    cx.restore();
+  });
+}
+
+export type AngleMarkerProps = Pick<ChartBaseProps, "width" | "height" | "theme" | "progress"> & {
+  vertex: [number, number];
+  from: [number, number];
+  to: [number, number];
+  radius?: number;
+  label?: string;
+  rays?: boolean;
+  color?: string;
+};
+
+function placeOf(name: string, prop: string, value: unknown): Point {
+  if (!Array.isArray(value) || value.length !== 2) fail(name, prop + " must be [x, y], not " + JSON.stringify(value));
+  const [x, y] = value as unknown[];
+  return { x: finiteOf(name, prop + " x", x), y: finiteOf(name, prop + " y", y) };
+}
+
+export function AngleMarker(props: AngleMarkerProps) {
+  const name = "AngleMarker";
+  const width = sizeOf(name, "width", props.width, 960);
+  const height = sizeOf(name, "height", props.height, 640);
+  const progress = progressOf(name, () => props.progress, () => DEFAULT_FRAMES);
+  const layout = layoutCache({ width, height }, () => {
+    const ink = inkOf(name, props.theme);
+    const vertex = placeOf(name, "vertex", props.vertex);
+    const radius = sizeOf(name, "radius", props.radius, 48);
+    const arm = (prop: "from" | "to") => {
+      const end = placeOf(name, prop, props[prop]);
+      if (end.x === vertex.x && end.y === vertex.y) fail(name, prop + " must be away from the vertex");
+      return { end, heading: Math.atan2(end.y - vertex.y, end.x - vertex.x) };
+    };
+    const first = arm("from");
+    const second = arm("to");
+    const turn = second.heading - first.heading;
+    const sweep = turn > Math.PI ? turn - 2 * Math.PI : turn <= -Math.PI ? turn + 2 * Math.PI : turn;
+    const degrees = (Math.abs(sweep) * 180) / Math.PI;
+    const square = Math.abs(degrees - 90) < 0.5;
+    const along = (heading: number, length: number) => ({
+      x: vertex.x + Math.cos(heading) * length,
+      y: vertex.y + Math.sin(heading) * length,
+    });
+    const side = radius * 0.6;
+    const one = along(first.heading, side);
+    const other = along(second.heading, side);
+    const mark = square
+      ? [one, { x: one.x + other.x - vertex.x, y: one.y + other.y - vertex.y }, other]
+      : Array.from({ length: 65 }, (_, i) => along(first.heading + (sweep * i) / 64, radius));
+    const label = props.label ?? (square ? "" : Math.round(degrees) + "°");
+    const labelAt = along(first.heading + sweep / 2, radius + 30);
+    const color = hexOf(name, "color", props.color ?? ink.categorical[0]);
+    const rays = props.rays ?? true;
+    return { ink, vertex, ends: [first.end, second.end], mark, label, labelAt, color, rays };
+  });
+  return chartCanvas(width, height, (cx) => {
+    const { ink, vertex, ends, mark, label, labelAt, color, rays } = layout();
+    const amount = progress();
+    const phase = (start: number, end: number) => clamp01((amount - start) / (end - start));
+    if (rays) {
+      ends.forEach((end) => strokePath(cx, revealed([vertex, end], phase(0, 0.5), lengthSpan), ink.secondary, LINE_WIDTH, 1));
+    }
+    const drawn = rays ? phase(0.4, 0.85) : amount;
+    if (drawn > 0) strokePath(cx, revealed(mark, drawn, lengthSpan), color, LINE_WIDTH, 1);
+    if (label !== "") {
+      drawText(cx, label, labelAt.x, labelAt.y, {
+        size: LABEL_SIZE,
+        color: ink.primary,
+        align: "center",
+        baseline: "middle",
+        alpha: phase(0.75, 1),
+      });
+    }
+  });
+}
+
+export type PlaneVector = { x: number; y: number; label?: string; color?: string };
+
+export type PlaneTransformProps = Omit<ChartBaseProps, "legend" | "valueFormat"> & {
+  matrix: [[number, number], [number, number]];
+  vectors?: PlaneVector[];
+  extent?: number;
+};
+
+export function PlaneTransform(props: PlaneTransformProps) {
+  const name = "PlaneTransform";
+  const width = sizeOf(name, "width", props.width, 960);
+  const height = sizeOf(name, "height", props.height, 640);
+  const progress = progressOf(name, () => props.progress, () => DEFAULT_FRAMES);
+  const layout = layoutCache({ width, height }, (cx, box) => {
+    const ink = inkOf(name, props.theme);
+    const matrix = props.matrix;
+    if (!Array.isArray(matrix) || matrix.length !== 2 || !matrix.every((row) => Array.isArray(row) && row.length === 2)) {
+      fail(name, "matrix must be [[a, b], [c, d]], not " + JSON.stringify(matrix));
+    }
+    const [[a, b], [c, d]] = matrix.map((row) => row.map((value) => finiteOf(name, "matrix entry", value)));
+    const extent = sizeOf(name, "extent", props.extent, 4);
+    if (extent > 50) fail(name, "extent must be at most 50, not " + extent);
+    const list = props.vectors ?? [];
+    if (!Array.isArray(list) || list.length > 16) fail(name, "vectors must list at most 16 vectors");
+    const vectors = [{ x: 1, y: 0, label: "i" }, { x: 0, y: 1, label: "j" }, ...list].map((vector: PlaneVector, index) => ({
+      x: finiteOf(name, "vector x", vector.x),
+      y: finiteOf(name, "vector y", vector.y),
+      label: vector.label ?? "",
+      color: colorOf(name, ink, index, vector.color, "vector " + (index - 1)),
+    }));
+    return { ink, a, b, c, d, extent, vectors, chrome: chromeOf(props, []) };
+  });
+  return chartCanvas(width, height, (cx, box) => {
+    const { ink, a, b, c, d, extent, vectors, chrome } = layout();
+    const [top, bottom] = drawChrome(cx, box, ink, chrome);
+    const rect: Rect = { left: PAD, top, right: box.width - PAD, bottom };
+    checkRect(name, rect, box);
+    const amount = progress();
+    const unit = (rect.bottom - rect.top) / 2 / extent;
+    const middle = { x: (rect.left + rect.right) / 2, y: (rect.top + rect.bottom) / 2 };
+    const place = (x: number, y: number): Point => ({ x: middle.x + x * unit, y: middle.y - y * unit });
+    const bent = (x: number, y: number): Point =>
+      place(lerp(x, a * x + b * y, amount), lerp(y, c * x + d * y, amount));
+    const reach = Math.min(200, 4 * Math.ceil(Math.max(extent, (rect.right - rect.left) / 2 / unit)));
+    const lines = (at: (x: number, y: number) => Point, color: string, zero: string) => {
+      for (let k = -reach; k <= reach; k++) {
+        const stroke = k === 0 ? zero : color;
+        strokeLine(cx, at(k, -reach).x, at(k, -reach).y, at(k, reach).x, at(k, reach).y, stroke, 1.5);
+        strokeLine(cx, at(-reach, k).x, at(-reach, k).y, at(reach, k).x, at(reach, k).y, stroke, 1.5);
+      }
+    };
+    cx.save();
+    clipTo(cx, rect);
+    lines(place, ink.grid, ink.grid);
+    lines(bent, ink.axis, ink.secondary);
+    vectors.forEach((vector) => {
+      const tip = bent(vector.x, vector.y);
+      const length = Math.hypot(tip.x - middle.x, tip.y - middle.y);
+      if (length === 0) return;
+      const heading = Math.atan2(tip.y - middle.y, tip.x - middle.x);
+      drawArrow(cx, middle, tip, heading, Math.min(length * 0.3, 16), vector.color, 4);
+      if (vector.label !== "") {
+        drawText(cx, vector.label, tip.x + Math.cos(heading) * 20, tip.y + Math.sin(heading) * 20, {
+          size: LABEL_SIZE,
+          color: ink.primary,
+          align: "center",
+          baseline: "middle",
+        });
+      }
+    });
+    cx.restore();
   });
 }
