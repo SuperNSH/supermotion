@@ -9,13 +9,14 @@ Headless verification (`check`, `still`, `strip`, `timeline`, `inspect`, `diff`,
 | `supermotion check ENTRY [--json] [--scale 0.25] [--frames RANGE] [--every DUR\|N] [--fail-on error\|warning] [--safe-area] [--caption-zone [PCT]] [--snapshots DIR]` | Layout, contrast, pop/glitch, clipping, font, and audio audit. `--snapshots DIR` writes full-res `finding-NN-CODE.png` crops. `--json` lists `bakes: [{name, kind, frames, tracks, events, cached, ms}]`, with `tracks` and `events` as counts. | 1 on error (or any warning with `--fail-on warning`) |
 | `supermotion still ENTRY -o out.png --frame TIMES [--crop x,y,w,h] [--ids] [--renderer gpu]` | Single PNG/JPEG/WebP still(s). `--ids` overlays numbered bounding boxes on every visible text/image and prints the list. `--scope waveform\|parade\|vectorscope\|histogram` writes a graph of the frame's brightness or colour instead (not with `--ids`); faint lines mark levels 64, 128, 192 or the vectorscope centre. | 0 / 1 |
 | `supermotion strip ENTRY -o sheet.png [--every 1s \| --count 12 \| --at TIMES] [--frames RANGE] [--crop x,y,w,h] [--cols 4] [--scale 0.25] [--onion]` | Contact sheet (`<= 50 MP`). `--onion` composites up to 3 prior sampled frames at decaying alpha to reveal motion paths. | 0 / 1 |
+| `supermotion handout ENTRY --at TIMES -o deck.pdf [--quality 90] [--scale F]` | PDF handout: one page per time, each the still at that time as JPEG. Same input, same bytes. | 0 / 1 |
 | `supermotion timeline ENTRY [--json]` | Prints size, fps, duration, every `<Sequence name>`, and every `<Audio>`/`<Video>` track. | 0 / 1 |
 | `supermotion inspect ENTRY_OR_VIDEO [--frame TIME] [--elements] [--json]` | For TSX: frame tracks, texts, display-list tree, and `--elements` bounds. For rendered media: streams, duration, fps, size, audio. | 0 / 1 |
 | `supermotion diff A B [--threshold 0.98] [-o diff.png]` | Per-frame similarity across two videos, PNG dirs (matched by trailing frame index), or PNGs; writes worst `A \| B \| diff` sheet on mismatch. | 1 below threshold |
 | `supermotion bench ENTRY [--concurrency 1,2,4,8] [--scale 1] [--renderer gpu]` | Throughput table (fps, elapsed, painted/held frames) after one warm-up run. | 0 / 1 |
 | `supermotion audio analyze\|at\|beats ...` | ITU-R BS.1770 loudness, `--waveform out.png`, clip states at times, and BPM/beats/onsets (see `reference/audio-captions.md`). | 0 / 1 |
 
-**Unified time grammar** (`still --frame`, `strip --at`, `inspect --frame`, `audio at`, `--frames` ranges):
+**Unified time grammar** (`still --frame`, `strip --at`, `handout --at`, `inspect --frame`, `audio at`, `--frames` ranges):
 - Single points: `120`, `3.2s`, `500ms`, `1:05.5`, `50%`, `start`, `end`, `Intro`, `#2`, `Intro[1]`, `Intro@1.2s`, `Intro@50%`, `Intro@end`.
 - Lists: `0s,Intro@50%,end`.
 - Inclusive ranges: `30-59`, `1s..2s`, `90..`, `..end`, `Intro`, `Intro..Outro`.

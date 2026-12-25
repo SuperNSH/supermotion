@@ -25,6 +25,7 @@ mod kit;
 mod lottie;
 mod materialized;
 mod mcp;
+mod pdf;
 mod prep;
 pub mod preview;
 mod preview_3d;

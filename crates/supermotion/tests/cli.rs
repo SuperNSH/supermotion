@@ -833,9 +833,70 @@ fn props_files_that_cannot_be_read_or_parsed_fail_naming_the_file() {
     }
 }
 
+fn find_all(bytes: &[u8], needle: &[u8]) -> Vec<usize> {
+    bytes.windows(needle.len()).enumerate().filter(|(_, window)| *window == needle).map(|(at, _)| at).collect()
+}
+
+#[test]
+fn a_handout_is_a_pdf_with_one_still_per_time_and_the_same_bytes_every_run() {
+    let dir = scratch("handout");
+    let entry = write_composition(dir.path(), 320, 180);
+    let handout = |name: &str| {
+        let out = dir.path().join(name);
+        let output = run(Command::new(binary()).arg("handout").arg(&entry).args(["--at", "1s,5,1s", "-o"]).arg(&out));
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        std::fs::read(out).expect("the PDF")
+    };
+    let pdf = handout("a.pdf");
+    assert!(pdf.starts_with(b"%PDF-1.4\n"));
+    assert!(pdf.ends_with(b"%%EOF\n"));
+    assert_eq!(find_all(&pdf, b"/Type /Page /Parent").len(), 2);
+    assert_eq!(find_all(&pdf, b"/Count 2").len(), 1);
+    assert_eq!(find_all(&pdf, b"/MediaBox [0 0 320 180]").len(), 2);
+
+    let pages: Vec<usize> = ["30", "5"]
+        .iter()
+        .map(|frame| {
+            let out = dir.path().join(format!("{frame}.jpg"));
+            let output = run(Command::new(binary()).arg("still").arg(&entry).args(["--frame", frame, "-o"]).arg(&out));
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            let jpeg = std::fs::read(out).expect("the still");
+            *find_all(&pdf, &jpeg).first().expect("the page holds the still's JPEG")
+        })
+        .collect();
+    assert!(pages[0] < pages[1], "pages follow the order of --at");
+
+    let tail = std::str::from_utf8(&pdf[find_all(&pdf, b"\nxref\n")[0] + 1..]).expect("an ASCII table");
+    let mut lines = tail.lines().skip(1);
+    let size: usize = lines.next().unwrap().split_once(' ').unwrap().1.parse().unwrap();
+    lines.next();
+    for number in 1..size {
+        let offset: usize = lines.next().unwrap()[..10].parse().unwrap();
+        assert!(pdf[offset..].starts_with(format!("{number} 0 obj\n").as_bytes()), "object {number}");
+    }
+    let start: usize = tail.lines().rev().nth(1).unwrap().parse().unwrap();
+    assert!(pdf[start..].starts_with(b"xref\n"));
+
+    assert!(handout("b.pdf") == pdf, "a second run writes the same bytes");
+}
+
+#[test]
+fn a_handout_that_cannot_be_written_whole_leaves_no_file() {
+    let dir = scratch("handout-bad");
+    let entry = write_composition(dir.path(), 320, 180);
+    for (name, at, expected) in [("a.png", "0", "a handout is written as .pdf"), ("a.pdf", "0,20000", "20000")] {
+        let out = dir.path().join(name);
+        let output = run(Command::new(binary()).arg("handout").arg(&entry).args(["--at", at, "-o"]).arg(&out));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{name}: {stderr}");
+        assert!(stderr.contains(expected), "{name}: {stderr}");
+        assert!(!out.exists(), "{name}");
+    }
+}
+
 #[test]
 fn every_command_that_takes_props_says_it_reads_a_file() {
-    for command in ["render", "still", "frames", "preview"] {
+    for command in ["render", "still", "frames", "preview", "handout"] {
         let output = run(Command::new(binary()).args([command, "--help"]));
         let help = String::from_utf8_lossy(&output.stdout);
         assert!(help.contains("@file.json"), "{command}: {help}");
