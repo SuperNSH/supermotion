@@ -332,7 +332,7 @@ fn a_soft_scene_bakes_the_committed_bytes_on_every_system() {
     assert_eq!(bake(spec, 45).expect("bakes").1, file, "two runs on one machine");
     assert_eq!(
         blake3::hash(&file).to_hex().as_str(),
-        "866c89c579aa82fb17f5a67e01f1009948e23b4c7ca77171d55b617e3d94ba1b"
+        "04107b4eae73fe47ba17b247d92d654fe831ceb15adea61f58d949d0278568e2"
     );
 }
 
@@ -474,6 +474,69 @@ fn a_strip_without_tear_strain_only_stretches() {
     assert_eq!(bake.track("strip").expect("a track").items, 105);
     let message = self::bake(pulled_strip(json!({ "tearStrain": 0 })), 1).expect_err("refused").to_string();
     assert_eq!(message, "ERR_MOTION_INVALID: physics: cloth.strip.tearStrain must be above 0, got 0");
+}
+
+#[test]
+fn a_cloth_hangs_the_same_at_any_segments() {
+    let lows = [[12, 12], [20, 20], [12, 40], [40, 12], [12, 120]].map(|segments| {
+        let bake = soft(
+            json!({ "cloth": { "sheet": { "size": [1.2, 1.6], "position": [0, 2, 0], "segments": segments,
+                "tearStrain": 0.4, "pins": ["top"] } } }),
+            45,
+        );
+        assert!(bake.events().is_empty(), "{segments:?} tore under its own weight");
+        [10, 20, 30, 44].map(|frame| lowest(&points(&bake, "sheet", frame)))
+    });
+    for low in lows {
+        assert!(low.iter().zip(lows[1]).all(|(a, b)| (a - b).abs() < 0.1), "{lows:?}");
+    }
+}
+
+#[test]
+fn a_jelly_stands_as_tall_at_any_segments() {
+    let heights = [[3, 3, 3], [2, 2, 2], [3, 8, 3], [8, 8, 8]].map(|segments| {
+        let bake = soft(
+            json!({ "ground": true, "jelly": { "cube": { "size": [0.6, 0.6, 0.6], "position": [0, 0.34, 0],
+                "segments": segments } } }),
+            60,
+        );
+        [15, 59].map(|frame| {
+            let at = points(&bake, "cube", frame);
+            highest(&at) - lowest(&at)
+        })
+    });
+    assert!(heights.iter().flatten().all(|height| *height > 0.36), "{heights:?}");
+}
+
+#[test]
+fn a_soft_rope_and_a_balloon_keep_their_size_at_any_segments() {
+    let lengths = [20, 5, 160].map(|segments| {
+        let bake = soft(
+            json!({ "softRope": { "cord": { "from": [0, 4, 0], "to": [1.5, 4, 0], "segments": segments,
+                "pins": ["start"] } } }),
+            45,
+        );
+        [15, 30, 44].map(|frame| -> f32 {
+            points(&bake, "cord", frame).windows(2).map(|pair| distance(pair[0], pair[1])).sum()
+        })
+    });
+    for length in lengths {
+        assert!(length.iter().zip(lengths[0]).all(|(a, b)| (a - b).abs() < 0.05), "{lengths:?}");
+    }
+    let heights = [2, 1, 3].map(|segments| {
+        let bake = soft(
+            json!({ "ground": true, "balloon": { "ball": { "radius": 0.4, "position": [0, 0.8, 0],
+                "segments": segments } } }),
+            60,
+        );
+        [15, 59].map(|frame| {
+            let at = points(&bake, "ball", frame);
+            highest(&at) - lowest(&at)
+        })
+    });
+    for height in heights {
+        assert!(height.iter().zip(heights[0]).all(|(a, b)| (a - b).abs() < 0.05), "{heights:?}");
+    }
 }
 
 #[test]
