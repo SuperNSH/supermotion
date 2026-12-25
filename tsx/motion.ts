@@ -419,7 +419,6 @@ function polygonPath(points: readonly XY[], closed: boolean): PathData[number] {
   return { x: points[0].x, y: points[0].y, curves, closed };
 }
 
-// Segments run with the higher side on their right on screen, so holes wind against outlines.
 function marchingSquares({ columns, rows, x, y, samples }: ReturnType<typeof contourGrid>, level: number): PathData {
   const stride = columns + 1;
   const next = new Map<number, number>();
