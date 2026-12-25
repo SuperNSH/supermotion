@@ -3,6 +3,10 @@ use std::path::{Path, PathBuf};
 use supermotion::{FramesJob, Renderer, render_frames};
 
 fn frames(source: &str, workers: usize, renderer: Renderer) -> Vec<Vec<u8>> {
+    frames_at(source, workers, renderer, 1.0)
+}
+
+fn frames_at(source: &str, workers: usize, renderer: Renderer, scale: f32) -> Vec<Vec<u8>> {
     let dir = tempfile::tempdir().expect("a temp dir");
     let entry = dir.path().join("video.tsx");
     std::fs::write(&entry, source).expect("writes the composition");
@@ -11,6 +15,7 @@ fn frames(source: &str, workers: usize, renderer: Renderer) -> Vec<Vec<u8>> {
     job.composition = Some("Video".to_owned());
     job.renderer = renderer;
     job.concurrency = Some(workers);
+    job.scale = scale;
     render_frames(&job, |_| {}).expect("renders");
     let mut files: Vec<PathBuf> =
         std::fs::read_dir(out.path()).expect("the frames").map(|entry| entry.expect("a frame").path()).collect();
@@ -96,6 +101,27 @@ fn a_lens_flare_behind_an_orthographic_camera_is_not_drawn() {
     let black = |rgba: &[u8]| rgba.as_chunks::<4>().0.iter().all(|pixel| pixel[..3] == [0, 0, 0]);
     assert!(!black(&ortho("[1, 0.5, 0]")));
     assert!(black(&ortho("[1, 0.5, 50]")));
+}
+
+#[test]
+fn a_lens_flare_covers_the_same_share_of_the_picture_at_any_scale() {
+    let source = video(
+        r##"<Scene3D width={96} height={96} camera={camera} background="#000000" environment="none" toneMapping="linear"><LensFlare3D light={[1, 0.6, 0]} camera={camera} width={96} height={96} /></Scene3D>"##,
+    );
+    let gpu = nsh_render::SharedGpuContext::get().and_then(|shared| shared.ganesh_available()).is_ok();
+    let renderers = [Renderer::Cpu, Renderer::Gpu];
+    for renderer in renderers.into_iter().filter(|renderer| gpu || *renderer == Renderer::Cpu) {
+        let share = |scale: f32| {
+            let picture = frames_at(&source, 1, renderer, scale).remove(0);
+            let pixels = picture.as_chunks::<4>().0;
+            pixels.iter().filter(|pixel| pixel[0] > 40).count() as f32 / pixels.len() as f32
+        };
+        let full = share(1.0);
+        for scale in [0.5, 2.0] {
+            let got = share(scale);
+            assert!((got - full).abs() < 0.01, "{renderer:?} at scale {scale}: {got} of the picture, not {full}");
+        }
+    }
 }
 
 #[test]

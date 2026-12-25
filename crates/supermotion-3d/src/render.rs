@@ -153,6 +153,7 @@ fn render_radiance(
     if !view_projection.is_finite() {
         return Err(Error::new("Scene3D: the camera has a non-finite projection"));
     }
+    let layout_height = scene.layout_height.unwrap_or(height as f32);
     let mut materials = Vec::new();
     let mut world = World::default();
     let mut reflector_specs = Vec::new();
@@ -169,7 +170,7 @@ fn render_radiance(
             }
             continue;
         }
-        ingest(object, &camera, height as f32, &mut materials, &mut world)?;
+        ingest(object, &camera, layout_height, &mut materials, &mut world)?;
     }
     if !(scene.exposure.is_finite() && scene.exposure > 0.0) {
         return Err(Error::new(format!("Scene3D: exposure must be above 0, not {}", scene.exposure)));
@@ -518,7 +519,7 @@ pub(crate) fn check_material(object: &Object) -> Result<()> {
 fn ingest(
     object: &Object,
     camera: &Camera,
-    viewport_height: f32,
+    layout_height: f32,
     materials: &mut Vec<Material>,
     world: &mut World,
 ) -> Result<()> {
@@ -571,7 +572,7 @@ fn ingest(
             materials.push(points_material(*color, *blending, texture));
             point_quads(
                 camera,
-                viewport_height,
+                layout_height,
                 positions,
                 colors,
                 sizes,
@@ -600,7 +601,7 @@ fn ingest(
             materials.push(sprite_material(*color, *blending, *depth_test, texture));
             sprite_quad(
                 camera,
-                viewport_height,
+                layout_height,
                 *position,
                 *size,
                 *center,
@@ -634,7 +635,7 @@ pub(crate) fn points_material(color: Vec4, blending: Blending, texture: &Option<
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn point_quads(
     camera: &Camera,
-    viewport_height: f32,
+    layout_height: f32,
     positions: &[Vec3],
     colors: &[Vec4],
     sizes: &[f32],
@@ -645,7 +646,7 @@ pub(crate) fn point_quads(
 ) {
     let (forward, right, up) = camera_basis(camera);
     let half_tan = (camera.fov_y_degrees.to_radians() * 0.5).tan();
-    let ortho_scale = camera.ortho_height.map(|h| h / viewport_height);
+    let ortho_scale = camera.ortho_height.map(|h| h / layout_height);
     let normal = -forward;
     for (index, &local_pos) in positions.iter().enumerate() {
         let point_size = sizes.get(index).copied().unwrap_or(size);
@@ -662,7 +663,7 @@ pub(crate) fn point_quads(
             if cam_depth <= 0.0 {
                 continue;
             }
-            point_size * cam_depth * half_tan / viewport_height
+            point_size * cam_depth * half_tan / layout_height
         };
         let rx = right * half;
         let uy = up * half;
@@ -706,7 +707,7 @@ pub(crate) fn sprite_material(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn sprite_quad(
     camera: &Camera,
-    viewport_height: f32,
+    layout_height: f32,
     position: Vec3,
     size: Vec2,
     center: Vec2,
@@ -724,12 +725,12 @@ pub(crate) fn sprite_quad(
     let world_size = if size_attenuation {
         effective_size
     } else if let Some(ortho_height) = camera.ortho_height {
-        effective_size * (ortho_height / viewport_height)
+        effective_size * (ortho_height / layout_height)
     } else {
         if cam_depth <= 0.0 {
             return;
         }
-        effective_size * (2.0 * cam_depth * half_tan / viewport_height)
+        effective_size * (2.0 * cam_depth * half_tan / layout_height)
     };
     let (sin_r, cos_r) = rotation.sin_cos();
     let axis_x = right * cos_r + up * sin_r;

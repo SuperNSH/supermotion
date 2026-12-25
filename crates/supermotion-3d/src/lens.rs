@@ -96,6 +96,7 @@ impl Bent {
         let mut wide = scene.clone();
         wide.lens = None;
         wide.post = None;
+        wide.layout_height = scene.layout_height_drawn_at(self.wide.1, height);
         let camera = &mut wide.camera;
         if let Some(ortho) = camera.ortho_height.as_mut() {
             *ortho *= grown;

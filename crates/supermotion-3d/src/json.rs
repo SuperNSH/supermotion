@@ -125,6 +125,10 @@ pub fn parse_scene(json: &str, assets: &mut dyn Assets) -> Result<Scene> {
     }
     let mut scene = Scene {
         camera,
+        layout_height: match root.get("layoutHeight") {
+            None | Some(Value::Null) => None,
+            value => Some(positive(value, "layoutHeight").map_err(scene_error)?),
+        },
         background: background.color,
         environment,
         env_map,

@@ -3483,6 +3483,51 @@ fn the_gpu_renderer_matches_the_cpu_on_a_decal() -> Result<()> {
     Ok(())
 }
 
+fn pixel_sized(width: f32, camera: &str, fields: &str) -> Result<Scene> {
+    let place = r#""objectId":255,"matrix":[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1]"#;
+    let json = format!(
+        r#"{{"camera":{{"position":[0,0,4],"target":[0,0,0],"up":[0,1,0],"fov":45,"near":0.1,"far":100{camera}}},
+        "layoutHeight":180,"environment":"none","toneMapping":"linear","antialias":1,{fields}"lights":[],"objects":[
+        {{"kind":"sprite","component":"Sprite3D","size":[{width},40],"sizeAttenuation":false,{place}}},
+        {{"kind":"points","component":"Points3D","positions":[[0,1,0]],"size":36,"sizeAttenuation":false,{place}}}]}}"#
+    );
+    parse_scene(&json, &mut OneTexture(Arc::new(Texture::from_srgb_rgba8(1, 1, &[255; 4])?)))
+}
+
+#[test]
+fn pixel_sized_sprites_and_points_keep_their_share_of_the_picture_at_any_output_size() -> Result<()> {
+    let device = device();
+    let filled = |image: &Image| {
+        let drawn = image.rgba.as_chunks::<4>().0.iter().filter(|pixel| pixel[0] > 100 && pixel[3] > 100).count();
+        drawn as f32 / (image.width * image.height) as f32
+    };
+    for (what, camera, fields) in [
+        ("perspective", "", ""),
+        ("orthographic", r#","orthoHeight":4"#, ""),
+        ("equirect", r#","projection":"equirect""#, ""),
+        ("lens", "", r#""lens":{"type":"radial","k1":0.3},"#),
+        ("object id", "", r#""output":"objectId","#),
+    ] {
+        let scene = pixel_sized(90.0, camera, fields)?;
+        let share = filled(&render(&scene, 360, 180, 4)?);
+        assert!((0.04..0.085).contains(&share), "{what}: {share} at its layout size");
+        for height in [90, 180, 360] {
+            let mut images = vec![render(&scene, height * 2, height, 4)?];
+            if let Some((device, queue)) = &device {
+                images.push(gpu_image(device, queue, &scene, height * 2, height));
+            }
+            for image in &images {
+                let got = filled(image);
+                assert!((got - share).abs() < 0.004, "{what} at height {height}: {got} of the picture, not {share}");
+            }
+        }
+        let mut unmeasured = scene.clone();
+        unmeasured.layout_height = None;
+        assert_eq!(render(&scene, 360, 180, 2)?.rgba, render(&unmeasured, 360, 180, 2)?.rgba, "{what} at scale 1");
+    }
+    Ok(())
+}
+
 fn parity(scene: &Scene, what: &str) -> Result<()> {
     let Some((device, queue)) = device() else {
         return Ok(());

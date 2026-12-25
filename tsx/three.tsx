@@ -2486,7 +2486,8 @@ function createSceneDescriptor(values: SceneValues, emitters: Emit[], revision: 
       throw new Error(`${component}: antialias must be 1, 2 or 4, got ${antialias}`);
     }
     const environment = environmentValue(component, values.environment);
-    const settings = `"environment":${JSON.stringify(environment)},"shadows":${Boolean(values.shadows ?? false)},"antialias":${antialias},"toneMapping":${JSON.stringify(values.toneMapping ?? "aces")}`;
+    const layoutHeight = integer(component, "height", values.height);
+    const settings = `"layoutHeight":${layoutHeight},"environment":${JSON.stringify(environment)},"shadows":${Boolean(values.shadows ?? false)},"antialias":${antialias},"toneMapping":${JSON.stringify(values.toneMapping ?? "aces")}`;
     const background = backgroundValue(component, values.background);
     const envIntensity = finite(component, "envIntensity", values.envIntensity ?? 1);
     const exposure = finite(component, "exposure", values.exposure ?? 1);

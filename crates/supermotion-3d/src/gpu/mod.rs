@@ -1768,6 +1768,7 @@ impl GpuRenderer {
 
     fn prepare(&self, scene: &Scene, (width, height): (u32, u32), samples: u32, factor: u32) -> Result<PreparedFrame> {
         let camera = scene.camera;
+        let layout_height = scene.layout_height.unwrap_or(height as f32);
         let view = Mat4::look_at_rh(camera.position, camera.target, camera_up(&camera));
         let projection = camera.projection(width as f32 / height as f32);
         let view_projection = projection * view;
@@ -2376,7 +2377,7 @@ impl GpuRenderer {
                     let index = world.material(&material, Mat4::IDENTITY);
                     point_quads(
                         &camera,
-                        height as f32,
+                        layout_height,
                         positions,
                         colors,
                         sizes,
@@ -2402,7 +2403,7 @@ impl GpuRenderer {
                     let index = world.material(&material, Mat4::IDENTITY);
                     sprite_quad(
                         &camera,
-                        height as f32,
+                        layout_height,
                         *position,
                         *size,
                         *center,
