@@ -642,6 +642,16 @@ fn follow_card_button_gets_pressed() {
 }
 
 #[test]
+fn follow_card_keeps_an_emoji_initial_whole() {
+    let avatar = |name: &str| {
+        let dir = project_with("follow-card", "FollowCard", &format!(r##"<FollowCard name="{name}" handle="@r" />"##));
+        let pixels = rgba_of(&still(dir.path(), "30"));
+        (90..162).flat_map(|y| pixels[y * 640 + 284..y * 640 + 356].to_vec()).collect::<Vec<[u8; 4]>>()
+    };
+    assert!(avatar("🚀 Rocket") != avatar("🐱 Rocket"), "both emoji were cut to the same half");
+}
+
+#[test]
 fn outro_grid_holds_a_slot_per_video_and_a_subscribe_button() {
     let dir = project_with(
         "outro-grid",

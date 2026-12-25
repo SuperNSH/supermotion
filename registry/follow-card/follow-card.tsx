@@ -50,7 +50,7 @@ export function FollowCard(props: FollowCardProps) {
     .trim()
     .split(/\s+/)
     .slice(0, 2)
-    .map((word) => word[0].toUpperCase())
+    .map((word) => Array.from(word)[0].toUpperCase())
     .join("");
   const pressed = (): boolean => frame() >= pressAt;
   const squash = (): number => interpolate(frame(), [pressAt - 3, pressAt, pressAt + 6], [1, 0.92, 1], { extrapolateLeft: "clamp", extrapolateRight: "clamp" });
