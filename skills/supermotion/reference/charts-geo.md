@@ -91,7 +91,7 @@ Shared map props: `projection` (`"equirectangular" | "mercator" | "robinson" | "
 | `countryName` | `(code: string) => string` | Display name for code; throws if unknown. |
 | `project` | `(lonlat: [lon, lat], options: ProjectOptions) => MapPoint` | Same projection math (`{ x, y, visible }`) used by maps. |
 | `greatCircle` | `(from, to, count: number) => [lon, lat][]` | `count + 1` shortest-path waypoints. |
-| `geoContours` | `(geojson, { center?: [lon, lat], scale? }) => { properties, contours }[]` | The `Polygon` and `MultiPolygon` features of a GeoJSON object as flat rings for `<Extrude3D>`, holes included; other features are skipped. `x` is east and `y` north, in metres from `center` (default: the middle of the data) times `scale` (default `1`). The projection is local, so use it for a city or a region. Lay the blocks flat with `rotation={[-90, 0, 0]}`. |
+| `geoContours` | `(geojson, { center?: [lon, lat], scale? }) => GeoContour[]`, each `{ properties, contours }` | The `Polygon` and `MultiPolygon` features of a GeoJSON object as flat rings for `<Extrude3D>`, holes included; other features are skipped. `x` is east and `y` north, in metres from `center` (default: the middle of the data) times `scale` (default `1`). The projection is local, so use it for a city or a region. Lay the blocks flat with `rotation={[-90, 0, 0]}`. |
 
 ```tsx
 <WorldMap
