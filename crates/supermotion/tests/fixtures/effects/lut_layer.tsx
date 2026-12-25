@@ -24,11 +24,11 @@ function Step(props: { chain: readonly Effect[]; linear?: boolean }) {
   );
 }
 
-function Turned(props: { transform: string }) {
+function Turned(props: { transform: string; split?: number }) {
   return (
     <AbsoluteFill style={{ backgroundColor: "#ffffff" }}>
       <View style={{ position: "absolute", left: 40, top: 20, width: 120, height: 60, transform: props.transform }}>
-        <Effects chain={[Fx.lut({ cube: IDENTITY })]}>
+        <Effects split={props.split} chain={[Fx.lut({ cube: IDENTITY })]}>
           <View style={{ width: 120, height: 20, backgroundColor: "#808080" }} />
         </Effects>
       </View>
@@ -41,6 +41,7 @@ const CASES = {
   "blur-lut-linear": () => <Step linear chain={[Fx.blur(6), Fx.lut({ cube: INVERT })]} />,
   rotated: () => <Turned transform="rotate(10deg)" />,
   scaled: () => <Turned transform="scale(0.77)" />,
+  split: () => <Turned transform="rotate(10deg)" split={0.5} />,
 };
 
 mount(() =>
