@@ -8,9 +8,10 @@ use std::sync::Arc;
 use glam::{Mat4, Vec2, Vec3, Vec4};
 use supermotion_3d::gpu::{GpuRenderer, render_gpu};
 use supermotion_3d::{
-    AlphaMode, Blending, Bloom, Dof, EnvMap, Environment, Fog, FontBook, GodRays, Image, Instance, Light, LightKind,
-    Material, Mesh, Object, Output, PathTrace, PostFx, Result, Scene, Ssao, Text3DOptions, Texture, TextureFilter,
-    TextureWrap, ToneMapping, lathe_mesh, parse_scene, primitive, render, render_scenes, srgb_color, text_mesh,
+    AlphaMode, Blending, Bloom, Dof, EnvMap, Environment, Fog, FontBook, GodRays, Image, Instance, LensBend, Light,
+    LightKind, Material, Mesh, Object, Output, PathTrace, PostFx, Result, Scene, Ssao, Text3DOptions, Texture,
+    TextureFilter, TextureWrap, ToneMapping, lathe_mesh, parse_scene, primitive, render, render_scenes, srgb_color,
+    text_mesh,
 };
 
 // why: Dx12's software adapter hangs, and Mesa's crashes, when test threads open and drop devices concurrently.
@@ -3468,5 +3469,32 @@ fn an_output_refuses_a_shader_by_the_name_the_user_wrote() -> Result<()> {
     let renderer = GpuRenderer::new(&device, &queue)?;
     let error = renderer.encode_and_submit(&scene, 8, 8).map(|_| ()).expect_err("an output");
     assert!(error.message().contains("a shaderMaterial that has vertexWgsl"), "{}", error.message());
+    Ok(())
+}
+
+#[test]
+fn the_gpu_renderer_bends_the_picture_as_the_cpu_does() -> Result<()> {
+    let Some((device, queue)) = device() else {
+        return Ok(());
+    };
+    for (lens, post) in [
+        (LensBend::Radial { k1: 0.3, k2: 0.0 }, true),
+        (LensBend::Radial { k1: -0.12, k2: 0.0 }, false),
+        (LensBend::Panini { amount: 0.8 }, false),
+    ] {
+        let mut scene = pbr_scene(1)?;
+        scene.lens = Some(lens);
+        scene.post = post.then(|| {
+            let mut post = PostFx::default();
+            post.vignette = 0.5;
+            post
+        });
+        let cpu = render(&scene, 320, 240, 4)?;
+        let gpu = gpu_image(&device, &queue, &scene, 320, 240);
+        assert_eq!((gpu.width, gpu.height), (320, 240));
+        let similar = ssim(&cpu.rgba, &gpu.rgba, 320, 240);
+        assert!(similar >= 0.995, "{lens:?}: SSIM {similar:.5}");
+        assert_eq!(gpu.rgba, gpu_image(&device, &queue, &scene, 320, 240).rgba);
+    }
     Ok(())
 }

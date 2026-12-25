@@ -13,6 +13,7 @@ use crate::contact::{self, Contact, local_bounds};
 use crate::data::data_scene;
 use crate::env_map::EnvMap;
 use crate::error::{Error, Result};
+use crate::lens::Bent;
 use crate::lut::Lut3D;
 use crate::raster::{WVertex, ordered_bits};
 use crate::rays::Beam;
@@ -23,15 +24,16 @@ use crate::render::{
     reflector_plane, reflector_quad, render, render_scenes, sprite_material, sprite_quad,
 };
 use crate::scene::{
-    AlphaMode, Blending, Dof, Environment, Fog, Instance, LightKind, MAX_GOBOS, MAX_LIGHTS, MAX_SHADER_UNIFORMS,
-    Material, Mesh, Object, Output, PostFx, Scene, ShaderMaterial, ShaderUniformKind, Ssao, Texture, TextureFilter,
-    TextureWrap, ToneMapping, check_clip_plane, check_lights, check_points, check_sprite, check_transform,
-    linear_to_srgb, rect_area_basis,
+    AlphaMode, Blending, Dof, Environment, Fog, Instance, LensBend, LightKind, MAX_GOBOS, MAX_LIGHTS,
+    MAX_SHADER_UNIFORMS, Material, Mesh, Object, Output, PostFx, Scene, ShaderMaterial, ShaderUniformKind, Ssao,
+    Texture, TextureFilter, TextureWrap, ToneMapping, check_clip_plane, check_lights, check_points, check_sprite,
+    check_transform, linear_to_srgb, rect_area_basis,
 };
 use crate::shade::project;
 use crate::shadow::{self, DepthBias, MAX_LAYERS};
 use crate::surface_maps::SurfaceMap;
 
+mod lens;
 mod rays;
 
 const LIGHT_BYTES: usize = 96;
@@ -179,6 +181,7 @@ pub struct GpuRenderer {
     ssao_blur_pipeline: wgpu::RenderPipeline,
     dof_single_pipeline: wgpu::RenderPipeline,
     ray_passes: rays::RayPasses,
+    lens_pass: lens::LensPass,
     post_pipeline: wgpu::RenderPipeline,
     shadow_pipeline: wgpu::RenderPipeline,
     shadow_instanced_pipeline: wgpu::RenderPipeline,
@@ -1310,6 +1313,7 @@ impl GpuRenderer {
             ssao_blur_pipeline,
             dof_single_pipeline,
             ray_passes,
+            lens_pass: lens::LensPass::new(device),
             post_pipeline,
             shadow_pipeline,
             shadow_instanced_pipeline,
@@ -1438,6 +1442,9 @@ impl GpuRenderer {
         if scene.traced_path().is_some() {
             return Ok(self.upload(&render(scene, width, height, 0)?));
         }
+        if let Some(bend) = scene.lens {
+            return self.encode_and_submit_bent(&[scene], bend, (width, height));
+        }
         let data = data_scene(scene, height, true)?;
         let scene = data.as_ref().unwrap_or(scene);
         let (samples, factor) = self.scene_sample_config(scene, width, height)?;
@@ -1468,6 +1475,9 @@ impl GpuRenderer {
         }
         if scenes.iter().any(|scene| scene.traced_path().is_some()) {
             return Ok(self.upload(&render_scenes(scenes, width, height, 0)?));
+        }
+        if let Some(bend) = center.lens {
+            return self.encode_and_submit_bent(scenes, bend, (width, height));
         }
         let data = scenes.iter().map(|scene| data_scene(scene, height, true)).collect::<Result<Vec<_>>>()?;
         let scenes: Vec<&Scene> =
@@ -1578,13 +1588,8 @@ impl GpuRenderer {
             pass.draw(0..3, 0..1);
         }
         if let (Some(post_bytes), Some(post_source)) = (&final_post, post_source_view.as_ref()) {
-            let post_buffer = lane.post_buffer(&self.device).clone();
-            self.queue.write_buffer(&post_buffer, 0, post_bytes);
-            let post_group = lane.post_group(self, (width, height), post_source, final_post_lut);
-            let mut pass = fullscreen_pass(&mut finish_encoder, "supermotion-3d post", &output.1);
-            pass.set_pipeline(&self.post_pipeline);
-            pass.set_bind_group(0, &post_group, &[]);
-            pass.draw(0..3, 0..1);
+            let views = (post_source, &output.1);
+            self.encode_post(&mut finish_encoder, &mut lane, (width, height), views, post_bytes, final_post_lut);
         }
         self.queue.submit([finish_encoder.finish()]);
         let mut lanes = self.lanes.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1637,6 +1642,73 @@ impl GpuRenderer {
             });
             PreparedBloom { glow_size, bytes, down_bright_bytes }
         })
+    }
+
+    fn post_lut(&self, post: Option<&PostFx>) -> Option<([u8; 32], Weak<Lut3D>, wgpu::TextureView)> {
+        let lut = post.filter(|post| post.lut_intensity > 0.0)?.lut.as_ref()?;
+        let cached = self.cache_read().get_lut(lut);
+        let view = cached.unwrap_or_else(|| self.cache_write().lut(&self.device, &self.queue, lut));
+        Some((lut.hash, Arc::downgrade(lut), view))
+    }
+
+    fn encode_post(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        lane: &mut Lane,
+        size: (u32, u32),
+        (source, target): (&wgpu::TextureView, &wgpu::TextureView),
+        bytes: &[u8],
+        lut: Option<&([u8; 32], Weak<Lut3D>, wgpu::TextureView)>,
+    ) {
+        let buffer = lane.post_buffer(&self.device).clone();
+        self.queue.write_buffer(&buffer, 0, bytes);
+        let group = lane.post_group(self, size, source, lut);
+        let mut pass = fullscreen_pass(encoder, "supermotion-3d post", target);
+        pass.set_pipeline(&self.post_pipeline);
+        pass.set_bind_group(0, &group, &[]);
+        pass.draw(0..3, 0..1);
+    }
+
+    fn encode_and_submit_bent(
+        &self,
+        scenes: &[&Scene],
+        bend: LensBend,
+        (width, height): (u32, u32),
+    ) -> Result<GpuImage> {
+        let center = scenes[scenes.len() / 2];
+        let bent = Bent::new(center, bend, (width, height))?;
+        let wide: Vec<Scene> = scenes.iter().map(|scene| bent.widen(scene, height)).collect();
+        let wide: Vec<&Scene> = wide.iter().collect();
+        let drawn = self.encode_and_submit_scenes(&wide, bent.wide.0, bent.wide.1)?;
+        let active_post = center.post.as_ref().filter(|post| post.is_active() && center.output == Output::Color);
+        let post = active_post.map(|post| (post_uniform(post, (width, height)), self.post_lut(Some(post))));
+        let output = self.output(width, height);
+        // why: two encodes at once gave one scene a 1-LSB different pixel at startup (bench three3d at --concurrency 4).
+        let encoding = self.encoding.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut lane = self.lanes.lock().unwrap_or_else(PoisonError::into_inner).pop_front().unwrap_or_default();
+        let mut encoder =
+            self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("supermotion-3d") });
+        let source = post.is_some().then(|| lane.post_source(&self.device, (width, height)));
+        self.lens_pass.encode(
+            (&self.device, &self.queue),
+            &mut encoder,
+            &bent,
+            (width, height),
+            &drawn.texture,
+            source.as_ref().unwrap_or(&output.1),
+        );
+        if let (Some((bytes, lut)), Some(source)) = (&post, source.as_ref()) {
+            self.encode_post(&mut encoder, &mut lane, (width, height), (source, &output.1), bytes, lut.as_ref());
+        }
+        self.queue.submit([encoder.finish()]);
+        let mut lanes = self.lanes.lock().unwrap_or_else(PoisonError::into_inner);
+        if lanes.len() < MAX_LANES {
+            lanes.push_back(lane);
+        }
+        drop(lanes);
+        drop(encoding);
+        self.recycle(drawn.texture);
+        Ok(GpuImage { texture: output.0, width, height })
     }
 
     pub fn recycle(&self, texture: wgpu::Texture) {
@@ -2636,13 +2708,7 @@ impl GpuRenderer {
         let tone_bytes = tone_uniform(scene, tone_factor, scene.bloom.map(|bloom| bloom.intensity), (width, height));
         let active_post = scene.post.as_ref().filter(|post| post.is_active());
         let post = active_post.map(|post| post_uniform(post, (width, height)));
-        let post_lut = if let Some(lut) = active_post.filter(|p| p.lut_intensity > 0.0).and_then(|p| p.lut.as_ref()) {
-            let cached = self.cache_read().get_lut(lut);
-            let view = cached.unwrap_or_else(|| self.cache_write().lut(&self.device, &self.queue, lut));
-            Some((lut.hash, Arc::downgrade(lut), view))
-        } else {
-            None
-        };
+        let post_lut = self.post_lut(active_post);
         let refraction_levels = draws
             .iter()
             .any(|draw| draw.pipeline == PipelineKind::Refractive)
@@ -2827,29 +2893,8 @@ impl GpuRenderer {
             pass.draw(0..3, 0..1);
         }
         if let (Some(post_bytes), Some(post_source)) = (&prepared.post, post_source_view.as_ref()) {
-            let post_buffer = lane.post_buffer(&self.device).clone();
-            self.queue.write_buffer(&post_buffer, 0, post_bytes);
-            let post_group = lane.post_group(self, (width, height), post_source, prepared.post_lut.as_ref());
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("supermotion-3d post"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &output_view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        // SAFETY: fullscreen triangle writes every pixel with blend disabled.
-                        load: wgpu::LoadOp::DontCare(unsafe { wgpu::LoadOpDontCare::enabled() }),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            pass.set_pipeline(&self.post_pipeline);
-            pass.set_bind_group(0, &post_group, &[]);
-            pass.draw(0..3, 0..1);
+            let views = (post_source, &output_view);
+            self.encode_post(&mut encoder, lane, (width, height), views, post_bytes, prepared.post_lut.as_ref());
         }
         (GpuImage { texture: output, width, height }, encoder.finish())
     }

@@ -1650,6 +1650,37 @@ impl Ssao {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
+pub enum LensBend {
+    Radial { k1: f32, k2: f32 },
+    Panini { amount: f32 },
+}
+
+impl LensBend {
+    pub(crate) fn check(&self) -> Result<()> {
+        match *self {
+            Self::Radial { k1, k2 } => {
+                if !(k1.is_finite() && k2.is_finite()) {
+                    return Err(Error::new("Scene3D: lens k1 and k2 must be finite"));
+                }
+                let slope = |r2: f32| 1.0 + r2 * (3.0 * k1 + r2 * 5.0 * k2);
+                let flattest = if k2 > 0.0 { (-3.0 * k1 / (10.0 * k2)).clamp(0.0, 1.0) } else { 0.0 };
+                if slope(flattest) <= 0.0 || slope(1.0) <= 0.0 {
+                    return Err(Error::new(format!(
+                        "Scene3D: lens k1 {k1} and k2 {k2} fold the picture over itself; bring them closer to 0"
+                    )));
+                }
+            }
+            Self::Panini { amount } => {
+                if !(0.0..=1.0).contains(&amount) {
+                    return Err(Error::new(format!("Scene3D: lens amount must be from 0 to 1, not {amount}")));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct Dof {
     pub focus_distance: f32,
@@ -1933,6 +1964,7 @@ pub struct Scene {
     pub ssao: Option<Ssao>,
     pub dof: Option<Dof>,
     pub god_rays: Option<GodRays>,
+    pub lens: Option<LensBend>,
     pub post: Option<PostFx>,
     pub motion_blur: Option<MotionBlur>,
     pub output: Output,
@@ -1964,6 +1996,7 @@ impl Default for Scene {
             ssao: None,
             dof: None,
             god_rays: None,
+            lens: None,
             post: None,
             motion_blur: None,
             output: Output::Color,

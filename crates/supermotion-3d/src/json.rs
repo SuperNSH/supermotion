@@ -18,11 +18,11 @@ use crate::lut::Lut3D;
 use crate::model::{ClipLayer, ModelAsset, Posing, Selector, unknown_name};
 use crate::procedural::{self, Kind, Procedural};
 use crate::scene::{
-    AlphaMode, Blending, Bloom, Camera, Dof, Environment, Fog, GodRays, Instance, Light, LightKind, MAX_GOBOS, MAX_IOR,
-    MAX_PATH_BOUNCES, MAX_PATH_SAMPLES, MAX_SHADER_UNIFORMS, MIN_IOR, Material, Mesh, MotionBlur, Object, Output,
-    PathTrace, PostFx, Scene, ShaderMaterial, ShaderUniformKind, Ssao, Texture, TextureFilter, TextureWrap,
-    ToneMapping, check_clip_plane, check_contact_shadows, check_points, check_reflector, check_sprite, check_transform,
-    rect_area_basis, srgb_color,
+    AlphaMode, Blending, Bloom, Camera, Dof, Environment, Fog, GodRays, Instance, LensBend, Light, LightKind,
+    MAX_GOBOS, MAX_IOR, MAX_PATH_BOUNCES, MAX_PATH_SAMPLES, MAX_SHADER_UNIFORMS, MIN_IOR, Material, Mesh, MotionBlur,
+    Object, Output, PathTrace, PostFx, Scene, ShaderMaterial, ShaderUniformKind, Ssao, Texture, TextureFilter,
+    TextureWrap, ToneMapping, check_clip_plane, check_contact_shadows, check_points, check_reflector, check_sprite,
+    check_transform, rect_area_basis, srgb_color,
 };
 use crate::sdf::{
     self, DEFAULT_SDF_RESOLUTION, MAX_SDF_RESOLUTION, MIN_SDF_RESOLUTION, SdfColor, SdfColorZone, SdfNode, SdfOptions,
@@ -152,6 +152,7 @@ pub fn parse_scene(json: &str, assets: &mut dyn Assets) -> Result<Scene> {
         ssao: ssao(root.get("ssao")).map_err(scene_error)?,
         dof: dof(root.get("dof")).map_err(scene_error)?,
         god_rays: god_rays(root.get("godRays")).map_err(scene_error)?,
+        lens: lens(root.get("lens")).map_err(scene_error)?,
         post: post(root.get("post"), assets).map_err(scene_error)?,
         motion_blur: motion_blur(root.get("motionBlur")).map_err(scene_error)?,
         output: output(root.get("output")).map_err(scene_error)?,
@@ -161,6 +162,9 @@ pub fn parse_scene(json: &str, assets: &mut dyn Assets) -> Result<Scene> {
     scene.check_sky()?;
     if let Some(dof) = &scene.dof {
         dof.check()?;
+    }
+    if let Some(lens) = &scene.lens {
+        lens.check()?;
     }
     if let Some(lights) = root.get("lights").and_then(Value::as_array) {
         for value in lights {
@@ -2325,6 +2329,25 @@ fn dof(value: Option<&Value>) -> Result<Option<Dof>> {
         dof.squeeze = positive(Some(value), "dof squeeze")?;
     }
     Ok(Some(dof))
+}
+
+fn lens(value: Option<&Value>) -> Result<Option<LensBend>> {
+    let Some(value) = value.filter(|value| !value.is_null()) else {
+        return Ok(None);
+    };
+    let fields = object(value, "lens")?;
+    let bend = match text(fields.get("type"), "lens type")? {
+        "radial" => {
+            let term = |name: &str| match fields.get(name).filter(|value| !value.is_null()) {
+                Some(value) => number(Some(value), &format!("lens {name}")),
+                None => Ok(0.0),
+            };
+            LensBend::Radial { k1: term("k1")?, k2: term("k2")? }
+        }
+        "panini" => LensBend::Panini { amount: number(fields.get("amount"), "lens amount")? },
+        other => return Err(Error::new(format!("lens type must be radial or panini, not \"{other}\""))),
+    };
+    Ok(Some(bend))
 }
 
 fn god_rays(value: Option<&Value>) -> Result<Option<GodRays>> {

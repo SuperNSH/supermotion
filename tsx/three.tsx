@@ -402,6 +402,7 @@ export type Scene3DDesc = {
   ssao?: Ssao3D | boolean | null;
   dof?: Dof3D | null;
   godRays?: GodRays3D | null;
+  lens?: Lens3D | null;
   post?: PostFx3D | null;
   motionBlur?: MotionBlur3D | null;
   lights?: LightDesc3D[];
@@ -454,6 +455,7 @@ export type Dof3D = {
   bladeRotation?: number;
   squeeze?: number;
 };
+export type Lens3D = { type: "radial"; k1?: number; k2?: number } | { type: "panini"; amount: number };
 export type GodRays3D = { position: Vec3; intensity?: number; decay?: number; samples?: number };
 export type MotionBlur3D = { samples?: number; shutterAngle?: number };
 export type PostFx3D = {
@@ -497,6 +499,7 @@ type SceneValues = {
   ssao?: Ssao3D | boolean | null;
   dof?: Dof3D | null;
   godRays?: GodRays3D | null;
+  lens?: Lens3D | null;
   post?: PostFx3D | null;
   motionBlur?: MotionBlur3D | null;
 };
@@ -1472,6 +1475,7 @@ function normalizeSceneDesc(desc: Scene3DDesc, size?: PictureSize): Record<strin
     ssao: ssaoJson(component, desc.ssao),
     dof: dofJson(component, desc.dof, desc.camera, size),
     godRays: godRaysJson(component, desc.godRays),
+    lens: lensJson(component, desc.lens),
     post: desc.post === null ? null : postJson(component, desc.post),
     lights,
     objects,
@@ -1825,6 +1829,16 @@ function dofJson(
   const maxBlur = out.maxBlur ?? DEFAULT_MAX_BLUR;
   out.aperture = maxBlur > 0 ? focal ** 2 / (2 * fStop * (focus - focal) * sensorHeight * maxBlur) : 0;
   return out;
+}
+
+function lensJson(component: string, lens: Lens3D | null | undefined): Record<string, unknown> | null {
+  if (lens === undefined || lens === null) return null;
+  if (lens.type === "panini") return { type: lens.type, amount: finite(component, "lens amount", lens.amount) };
+  return {
+    type: lens.type,
+    k1: optionalFinite(component, "lens k1", lens.type === "radial" ? lens.k1 : undefined),
+    k2: optionalFinite(component, "lens k2", lens.type === "radial" ? lens.k2 : undefined),
+  };
 }
 
 function godRaysJson(component: string, rays: GodRays3D | null | undefined): Record<string, unknown> | null {
@@ -2366,6 +2380,7 @@ function createSceneDescriptor(values: SceneValues, emitters: Emit[], revision: 
     const dof = values.dof === undefined ? "" : `"dof":${JSON.stringify(lensDof)},`;
     const godRays =
       values.godRays === undefined ? "" : `"godRays":${JSON.stringify(godRaysJson(component, values.godRays))},`;
+    const lens = values.lens === undefined ? "" : `"lens":${JSON.stringify(lensJson(component, values.lens))},`;
     const post = values.post === undefined ? "" : `"post":${JSON.stringify(postJson(component, values.post))},`;
     const picture = outputJson(component, values.output);
     const output = picture === null ? "" : `"output":${JSON.stringify(picture)},`;
@@ -2374,7 +2389,7 @@ function createSceneDescriptor(values: SceneValues, emitters: Emit[], revision: 
     const lights: string[] = [];
     const objects: string[] = [];
     for (let i = 0; i < emitters.length; i++) emitters[i](IDENTITY, lights, objects, 0);
-    return `{"camera":${camera},${envRotation}${backgroundRotation}${backgroundBlurriness}${ssao}${dof}${godRays}${post}${output}${quality}${fields}${settings},"lights":[${lights.join(",")}],"objects":[${objects.join(",")}]}`;
+    return `{"camera":${camera},${envRotation}${backgroundRotation}${backgroundBlurriness}${ssao}${dof}${godRays}${lens}${post}${output}${quality}${fields}${settings},"lights":[${lights.join(",")}],"objects":[${objects.join(",")}]}`;
   };
   return (): string | string[] => {
     void revision();
@@ -3556,7 +3571,6 @@ const FLARE_GLOW = flareStops([0, 1], [0.15, 0.6], [0.5, 0.12], [1, 0]);
 const FLARE_DISC = flareStops([0, 0.6], [0.8, 0.9], [1, 0]);
 const FLARE_RING = flareStops([0, 0], [0.7, 0.1], [0.88, 1], [1, 0]);
 
-// along: 1 is on the light, -1 is the same distance on the other side of the picture centre
 const FLARE_GHOSTS: readonly { along: number; size: number; opacity: number; tint: Vec3; map: TextureSource3D }[] = [
   { along: 1, size: 0.6, opacity: 0.8, tint: [1, 1, 1], map: FLARE_GLOW },
   { along: 1, size: 0.14, opacity: 1, tint: [1, 1, 1], map: FLARE_GLOW },

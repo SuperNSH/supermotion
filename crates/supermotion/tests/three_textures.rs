@@ -54,7 +54,8 @@ fn a_procedural_texture_reaches_the_picture_from_tsx() {
     assert_ne!(picture(1), picture(2));
 }
 
-const WALL: &str = r##"<Mesh geometry="plane" args={[20, 20]} position={[0, 0, 1]} material={{ unlit: true, color: "#000000" }} />"##;
+const WALL: &str =
+    r##"<Mesh geometry="plane" args={[20, 20]} position={[0, 0, 1]} material={{ unlit: true, color: "#000000" }} />"##;
 
 fn flare(light: &str, wall: &str, workers: usize) -> Vec<Vec<u8>> {
     let source = video(&format!(
@@ -90,4 +91,35 @@ fn a_moving_lens_flare_is_the_same_at_any_worker_count() {
     let one = flare(light, "", 1);
     assert_eq!(one, flare(light, "", 4));
     assert_ne!(one[0], one[2]);
+}
+
+#[test]
+fn a_lens_on_scene3d_bends_the_picture_from_tsx() {
+    let picture = |lens: &str, workers: usize, renderer: Renderer| {
+        let source = video(&format!(
+            r##"<Scene3D width={{96}} height={{96}} camera={{camera}} {lens}><Mesh geometry="sphere" args={{[0.3]}} position={{[1.4, 1.4, 0]}} material={{{{ unlit: true }}}} /></Scene3D>"##
+        ));
+        frames(&source, workers, renderer).remove(0)
+    };
+    let plain = picture("", 1, Renderer::Cpu);
+    let bent = picture(r#"lens={{ type: "radial", k1: 0.3 }}"#, 1, Renderer::Cpu);
+    assert_ne!(plain, bent);
+    assert_eq!(bent, picture(r#"lens={{ type: "radial", k1: 0.3 }}"#, 4, Renderer::Cpu));
+}
+
+#[test]
+fn textures_flare_and_lens_look_the_same_on_the_gpu() {
+    let ready = nsh_render::SharedGpuContext::get().and_then(|shared| shared.ganesh_available());
+    // why: the GPU renderer needs Metal or Vulkan, and a Windows runner has only a Dx12 adapter.
+    assert!(ready.is_ok() || !cfg!(target_os = "macos"), "a Mac has a GPU renderer: {ready:?}");
+    if ready.is_err() {
+        return;
+    }
+    let source = video(
+        r##"<Scene3D width={96} height={96} camera={camera} background="#202830" lens={{ type: "panini", amount: 0.7 }}><Mesh geometry="plane" args={[2, 2]} material={{ unlit: true, map: proceduralTexture("marble", { size: 64 }) }} /><LensFlare3D light={[1, 0.6, 0]} camera={camera} width={96} height={96} /></Scene3D>"##,
+    );
+    let (cpu, gpu) = (frames(&source, 1, Renderer::Cpu), frames(&source, 1, Renderer::Gpu));
+    let difference: u64 = cpu[0].iter().zip(&gpu[0]).map(|(&a, &b)| u64::from(a.abs_diff(b))).sum();
+    let mean = difference as f64 / cpu[0].len() as f64;
+    assert!(mean < 2.0, "{mean}");
 }
