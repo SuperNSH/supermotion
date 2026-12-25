@@ -121,6 +121,7 @@ fn model_info(args: &Value, kit: &Kit) -> Result<Value, String> {
         "materials": info.materials,
         "nodes": info.nodes,
         "morphs": info.morphs,
+        "rig": info.rig.iter().map(|node| json!({ "name": node.name, "parent": node.parent, "position": node.position.to_array() })).collect::<Vec<_>>(),
         "parts": info.parts,
         "vertices": info.vertices,
         "triangles": info.triangles,

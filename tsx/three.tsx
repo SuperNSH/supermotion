@@ -458,8 +458,15 @@ export type MeshProps = Reactive3D<
     materialOverrides?: Record<string, Material3D>;
     colors?: ColorInput3D[];
     morphWeights?: Record<string, number>;
+    reach?: Reach3D[];
+    lookAt?: LookAt3D[];
+    floor?: number;
   }
 >;
+
+export type Reach3D = { end: string; target: Vec3; pole?: Vec3; weight?: number };
+
+export type LookAt3D = { node: string; target: Vec3; weight?: number };
 
 export type Lathe3DProps = Reactive3D<
   Solid3D & { points: Vec2[]; segments?: number; phiStart?: number; phiLength?: number; colors?: ColorInput3D[] }
@@ -917,6 +924,33 @@ function modelPose(component: string, pose: ModelPose3D): Record<string, unknown
 function morphWeightsJson(component: string, weights: Record<string, number>): Record<string, number> {
   for (const [target, weight] of Object.entries(weights)) finite(component, `morphWeights.${target}`, weight);
   return weights;
+}
+
+function solveWeight(component: string, name: string, weight: number | undefined): number {
+  const value = finite(component, `${name} weight`, weight ?? 1);
+  if (value < 0 || value > 1) throw new Error(`${component}: ${name} weight must be within 0..1, got ${value}`);
+  return value;
+}
+
+function solveJson(component: string, values: { reach?: Reach3D[]; lookAt?: LookAt3D[]; floor?: number }): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  if (values.reach !== undefined) {
+    out.reach = values.reach.map(({ end, target, pole, weight }) => ({
+      end: modelName(component, "reach end", "node", end),
+      target: vec3(component, "reach target", target),
+      pole: pole === undefined ? null : vec3(component, "reach pole", pole),
+      weight: solveWeight(component, "reach", weight),
+    }));
+  }
+  if (values.lookAt !== undefined) {
+    out.lookAt = values.lookAt.map(({ node, target, weight }) => ({
+      node: modelName(component, "lookAt node", "node", node),
+      target: vec3(component, "lookAt target", target),
+      weight: solveWeight(component, "lookAt", weight),
+    }));
+  }
+  if (values.floor !== undefined) out.floor = finite(component, "floor", values.floor);
+  return out;
 }
 
 function modelLights(component: string, lights: boolean | number | undefined): boolean | number {
@@ -2452,6 +2486,7 @@ export type ModelInfo3D = {
   readonly materials: readonly string[];
   readonly nodes: readonly string[];
   readonly morphs: readonly string[];
+  readonly rig: readonly { readonly name: string; readonly parent: string | null; readonly position: Vec3 }[];
   readonly parts: number;
   readonly vertices: number;
   readonly triangles: number;
@@ -2466,6 +2501,7 @@ const EMPTY_MODEL: ModelInfo3D = {
   materials: [],
   nodes: [],
   morphs: [],
+  rig: [],
   parts: 0,
   vertices: 0,
   triangles: 0,
@@ -2496,6 +2532,7 @@ export function Mesh(props: MeshProps): null {
     const pose = values.src === undefined ? {} : modelPose(component, values);
     const weights = values.src === undefined ? undefined : values.morphWeights;
     if (weights !== undefined) pose.morphWeights = morphWeightsJson(component, weights);
+    if (values.src !== undefined) Object.assign(pose, solveJson(component, values));
     return JSON.stringify({ nodeOverrides: null, ...pose }).slice(1, -1);
   };
   return addObject(component, values, () => localMatrix(component, values), [shape, pose, ...solidParts(component, values)]);

@@ -580,3 +580,59 @@ fn sdf3d_builders_morph_and_emissive_from_color_render_identically_across_worker
         assert!(psnr > 36.0, "Sdf3D frame {idx} CPU vs GPU PSNR too low: {psnr:.1} dB");
     }
 }
+
+#[test]
+fn reach_and_look_at_pose_a_model_towards_a_point() {
+    use base64::Engine as _;
+    let stage = Stage::new();
+    let corners: [[f32; 3]; 4] = [[-0.1, 0.1, 0.0], [0.1, 0.1, 0.0], [0.1, -0.1, 0.0], [-0.1, -0.1, 0.0]];
+    let mut bytes: Vec<u8> = corners.iter().flatten().flat_map(|value| value.to_le_bytes()).collect();
+    bytes.extend([0, 0, 2, 0, 1, 0, 0, 0, 3, 0, 2, 0].iter().map(|&byte| byte as u8));
+    let buffer = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    let model = serde_json::json!({
+        "asset": {"version": "2.0"},
+        "scene": 0,
+        "scenes": [{"nodes": [0]}],
+        "nodes": [
+            {"name": "Shoulder", "children": [1]},
+            {"name": "Elbow", "translation": [1, 0, 0], "children": [2]},
+            {"name": "Hand", "translation": [1, 0, 0], "mesh": 0},
+        ],
+        "materials": [{"pbrMetallicRoughness": {"metallicFactor": 0}, "doubleSided": true}],
+        "meshes": [{"primitives": [{"attributes": {"POSITION": 0}, "indices": 1, "material": 0}]}],
+        "buffers": [{"uri": format!("data:application/octet-stream;base64,{buffer}"), "byteLength": bytes.len()}],
+        "bufferViews": [{"buffer": 0, "byteLength": 48}, {"buffer": 0, "byteOffset": 48, "byteLength": 12}],
+        "accessors": [
+            {"bufferView": 0, "componentType": 5126, "count": 4, "type": "VEC3", "min": [-0.1, -0.1, 0], "max": [0.1, 0.1, 0]},
+            {"bufferView": 1, "componentType": 5123, "count": 6, "type": "SCALAR"},
+        ],
+    });
+    std::fs::write(stage.entry("arm.gltf"), model.to_string()).expect("writes the model");
+    let draw = |mode: &str, workers: usize, frames: Option<(u32, u32)>| {
+        stage.render("reach.tsx", "arm", |job| {
+            job.props = Some(serde_json::json!({ "mode": mode }));
+            job.concurrency = Some(workers);
+            job.frames = frames.map(|(start, end)| supermotion::FrameRange { start, end }.into());
+        })
+    };
+    let lit = |mode: &str, x: usize, y: usize| {
+        let images = draw(mode, 1, None).expect("renders");
+        pixel(&images[0], x, y)[0] > 60
+    };
+    let (rest, raised, middle) = ((240, 120), (160, 38), (160, 120));
+    assert!(lit("none", rest.0, rest.1), "the hand rests to the right");
+    assert!(lit("reach", raised.0, raised.1) && !lit("reach", rest.0, rest.1), "the hand lands on the target");
+    assert!(
+        draw("zero", 1, None).expect("renders") == draw("none", 1, None).expect("renders"),
+        "weight 0 changes nothing"
+    );
+    assert!(lit("floor", middle.0, middle.1), "the floor lifts the target");
+    assert!(lit("look", 194, 120) && !lit("look", rest.0, rest.1), "the elbow turns its front to the point");
+    let moving = draw("move", 1, None).expect("renders");
+    assert!(draw("move", 4, None).expect("renders") == moving, "the worker count changes the pixels");
+    assert!(draw("move", 1, Some((2, 3))).expect("renders") == moving[2..], "a later start changes the pixels");
+    let Err(error) = draw("bad", 1, None) else { panic!("an unknown node fails the render") };
+    assert!(error.contains("Mesh: model reach: the model has no node \"Paw\""), "{error}");
+    let Err(rig) = draw("rig", 1, None) else { panic!("the fixture reports the rig") };
+    assert!(rig.contains("Shoulder<null@0,0,0 Elbow<Shoulder@1,0,0 Hand<Elbow@2,0,0"), "{rig}");
+}
