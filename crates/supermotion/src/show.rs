@@ -3,6 +3,7 @@ use std::collections::BTreeSet;
 use serde_json::{Map, Value, json};
 
 use crate::{
+    bundle,
     catalogue::Entry,
     find::Finder,
     props::{self, Prop, Shape},
@@ -18,6 +19,24 @@ pub(crate) struct Shown<'a> {
     template_props: Option<String>,
     guide: Option<&'static str>,
     signatures: &'static [String],
+    credit: Option<Credit>,
+}
+
+struct Credit {
+    author: &'static str,
+    licence: &'static str,
+}
+
+fn shader(name: &str) -> Option<(Credit, Vec<(&'static str, &'static str)>)> {
+    let table = bundle::TSX_FILES.iter().find(|(file, _)| *file == "gl-transitions.ts")?.1;
+    let head = table.split_once(&format!("\n  {name}: {{\n"))?.1.split_once("\n    source: ")?.0;
+    let field = |key: &str| head.lines().find_map(|line| line.trim_start().strip_prefix(key)?.strip_suffix("\","));
+    let param = |line: &'static str| {
+        let (key, value) = line.strip_prefix("      ")?.split_once(": { ")?;
+        Some((key, value.strip_suffix(" },")?))
+    };
+    let credit = Credit { author: field("author: \"")?, licence: field("licence: \"")? };
+    Some((credit, head.lines().filter_map(param).collect()))
 }
 
 fn shown<'a>(entry: &'a Entry, items: &BTreeSet<String>) -> Shown<'a> {
@@ -34,6 +53,7 @@ fn shown<'a>(entry: &'a Entry, items: &BTreeSet<String>) -> Shown<'a> {
     let guide = match name.split_once(':') {
         Some(("cli", command)) => skill::naming(&format!("supermotion {command}")),
         Some(("template", _)) => Some("review"),
+        Some(("gl", _)) => skill::naming("glTransition"),
         Some(_) => None,
         None => skill::naming(name).or_else(|| skill::naming(carrier)),
     };
@@ -41,6 +61,10 @@ fn shown<'a>(entry: &'a Entry, items: &BTreeSet<String>) -> Shown<'a> {
         Some(found) => (Some(found.type_text.as_str()), listed(&found.shape)),
         None if keys.is_empty() => (None, props::components().get(name).map(listed).unwrap_or_default()),
         None => (None, Vec::new()),
+    };
+    let (credit, props) = match name.strip_prefix("gl:").and_then(shader) {
+        Some((credit, params)) => (Some(credit), params),
+        None => (None, props),
     };
     Shown {
         entry,
@@ -54,6 +78,7 @@ fn shown<'a>(entry: &'a Entry, items: &BTreeSet<String>) -> Shown<'a> {
             true => &[],
             false => props::signatures().get(name).map_or(&[], Vec::as_slice),
         },
+        credit,
     }
 }
 
@@ -103,7 +128,7 @@ fn listed(shape: &'static Shape) -> Vec<(&'static str, &'static str)> {
 fn import(entry: &Entry, carrier: &str) -> Option<String> {
     let values = props::values();
     let names: BTreeSet<&str> = match entry.name.split_once(':') {
-        Some(("recipe" | "style" | "transition", _)) => {
+        Some(("recipe" | "style" | "transition" | "gl", _)) => {
             entry.example.split(|c: char| !c.is_ascii_alphanumeric()).filter(|word| values.contains(*word)).collect()
         }
         Some(_) => BTreeSet::new(),
@@ -125,12 +150,17 @@ impl Shown<'_> {
     pub(crate) fn text(&self) -> String {
         let entry = self.entry;
         let mut lines = vec![format!("{} ({}): {}", entry.name, entry.kind, entry.one_line)];
+        lines.extend(self.credit.as_ref().map(|by| format!("author: {}, licence: {}", by.author, by.licence)));
         lines.extend(self.import.clone());
         lines.extend(self.add.as_ref().map(|add| format!("add: {add}")));
         lines.extend(self.signatures.iter().map(|signature| format!("signature: {signature}")));
         lines.extend(self.type_text.map(|text| format!("type: {text}")));
         if !self.props.is_empty() {
-            let label = if self.type_text.is_some() { "keys:" } else { "props:" };
+            let label = match (self.type_text, &self.credit) {
+                (Some(_), _) => "keys:",
+                (None, Some(_)) => "params:",
+                (None, None) => "props:",
+            };
             lines.push(label.to_owned());
             lines.extend(self.props.iter().map(|(name, text)| match *text {
                 "" => format!("  {name}"),
@@ -157,6 +187,8 @@ impl Shown<'_> {
         fields.insert("example".into(), json!(entry.example));
         fields.insert("related".into(), json!(entry.related));
         let optional = [
+            ("author", self.credit.as_ref().map(|credit| credit.author)),
+            ("licence", self.credit.as_ref().map(|credit| credit.licence)),
             ("import", self.import.as_deref()),
             ("add", self.add.as_deref()),
             ("type", self.type_text),

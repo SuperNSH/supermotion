@@ -44,7 +44,7 @@
   { "term": "instancing", "aliases": [], "line": "Many copies of one shape, cheaply", "points_to": ["Mesh", "gridInstances", "ringInstances"] },
   { "term": "wireframe", "aliases": [], "line": "Showing only the edges of the triangles", "points_to": ["Edges3D", "Mesh", "material.wireframe"] },
   { "term": "toon shading", "aliases": [], "line": "Flat cartoon bands of light", "points_to": ["recipe:toon", "materials", "Mesh", "material.toonSteps"] },
-  { "term": "shader", "aliases": [], "line": "A small program that colours every pixel", "points_to": ["RuntimeShader", "shaderMaterial", "Fx.custom", "transitionSeries", "material.shader"] },
+  { "term": "shader", "aliases": [], "line": "A small program that colours every pixel", "points_to": ["RuntimeShader", "shaderMaterial", "Fx.custom", "transitionSeries", "glTransition", "material.shader"] },
   { "term": "easing", "aliases": [], "line": "How movement speeds up and slows down", "points_to": ["Easing", "Ease"] },
   { "term": "spring", "aliases": [], "line": "Movement that overshoots and settles", "points_to": ["spring", "springPresets", "springTiming"] },
   { "term": "keyframe", "aliases": [], "line": "A value pinned at a moment; the rest is filled in", "points_to": ["keyframes", "interpolate", "cameraPath"] },

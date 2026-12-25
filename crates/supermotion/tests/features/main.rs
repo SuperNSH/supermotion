@@ -10,6 +10,7 @@ mod data;
 mod diagnostics;
 mod effects;
 mod geo;
+mod gl_transitions;
 mod glossy;
 mod kit;
 mod layer;

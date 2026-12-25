@@ -1107,6 +1107,384 @@
     "example": "transition: { type: \"light-leak\", color: \"#ffb060\", durationInFrames: 20 }"
   },
   {
+    "name": "glTransition",
+    "kind": "function",
+    "one_line": "ready-made shader transitions between two scenes, from the gl-transitions collection",
+    "plain": ["more scene change styles", "fancy transition library", "ready made shader transitions", "cool ways to change scenes"],
+    "technical": ["gl-transitions", "shader transition", "glsl transitions"],
+    "related": ["transitionSeries", "Fx.custom", "gl:InvertedPageCurl", "gl:Shatter"],
+    "example": "transition: { type: glTransition(\"Shatter\", { shards: 5 }), durationInFrames: 30 }"
+  },
+  {
+    "name": "gl:InvertedPageCurl",
+    "kind": "transition",
+    "one_line": "the scene curls away like a page and shows the next one",
+    "plain": ["page turn", "turn the page", "peel the page away", "page curls off the screen"],
+    "technical": ["page curl", "page peel"],
+    "related": ["gl:BookFlip", "gl:PaperFold", "glTransition"],
+    "example": "transition: { type: glTransition(\"InvertedPageCurl\"), durationInFrames: 30 }"
+  },
+  {
+    "name": "gl:BookFlip",
+    "kind": "transition",
+    "one_line": "the right half turns over like a page in an open book",
+    "plain": ["turn a book page", "open book flipping", "pages of a photo book", "like reading a storybook"],
+    "technical": ["book flip", "page flip 3d"],
+    "related": ["gl:InvertedPageCurl", "gl:PaperFold", "glTransition"],
+    "example": "transition: { type: glTransition(\"BookFlip\", { curl: 0.8 }), durationInFrames: 30 }"
+  },
+  {
+    "name": "gl:PaperFold",
+    "kind": "transition",
+    "one_line": "the scene folds up into a small paper packet and flies off",
+    "plain": ["fold the scene up like paper", "folded letter flies away", "fold in half twice", "paper sheet folding up"],
+    "technical": ["paper fold", "3d crease"],
+    "related": ["gl:PaperPlane", "gl:Crumple", "glTransition"],
+    "example": "transition: { type: glTransition(\"PaperFold\"), durationInFrames: 30 }"
+  },
+  {
+    "name": "gl:PaperPlane",
+    "kind": "transition",
+    "one_line": "the scene folds into a paper plane and glides away",
+    "plain": ["paper airplane flies off", "fold it into a plane", "origami scene change", "plane made of my picture"],
+    "technical": ["origami fold", "paper plane"],
+    "related": ["gl:PaperFold", "gl:Crumple", "glTransition"],
+    "example": "transition: { type: glTransition(\"PaperPlane\"), durationInFrames: 30 }"
+  },
+  {
+    "name": "gl:PaperTear",
+    "kind": "transition",
+    "one_line": "the scene tears in two and the halves pull apart",
+    "plain": ["rip the picture in half", "torn paper between scenes", "tear it open", "ripped edge scene change"],
+    "technical": ["paper tear", "torn edge"],
+    "related": ["gl:Crumple", "gl:Curtains", "glTransition"],
+    "example": "transition: { type: glTransition(\"PaperTear\", { roughness: 0.2 }), durationInFrames: 30 }"
+  },
+  {
+    "name": "gl:Crumple",
+    "kind": "transition",
+    "one_line": "the scene is crumpled into a paper ball and thrown away",
+    "plain": ["crumple and throw away", "scrunch up the picture", "toss it in the bin", "paper ball scene change"],
+    "technical": ["crumple", "paper crease"],
+    "related": ["gl:PaperTear", "gl:PaperPlane", "glTransition"],
+    "example": "transition: { type: glTransition(\"Crumple\", { paper: \"#f4e9d0\" }), durationInFrames: 30 }"
+  },
+  {
+    "name": "gl:Accordion",
+    "kind": "transition",
+    "one_line": "both scenes fold and unfold like a pleated paper fan",
+    "plain": ["fold like an accordion", "pleated paper scene change", "folding leaflet", "concertina between scenes"],
+    "technical": ["accordion fold", "pleats"],
+    "related": ["gl:PaperFold", "gl:Curtains", "glTransition"],
+    "example": "transition: { type: glTransition(\"Accordion\", { pleats: 6 }), durationInFrames: 30 }"
+  },
+  {
+    "name": "gl:Curtains",
+    "kind": "transition",
+    "one_line": "the scene parts in the middle like stage curtains",
+    "plain": ["stage curtains open", "theatre curtain reveal", "pull the drapes apart", "curtain opens on the next scene"],
+    "technical": ["curtain transition", "drape folds"],
+    "related": ["gl:CurtainRise", "gl:Doorway", "glTransition"],
+    "example": "transition: { type: glTransition(\"Curtains\", { folds: 9 }), durationInFrames: 30 }"
+  },
+  {
+    "name": "gl:CurtainRise",
+    "kind": "transition",
+    "one_line": "the scene is drawn up like a theatre curtain",
+    "plain": ["raise the curtain", "curtain goes up", "lift the stage curtain", "swags of cloth pulled up"],
+    "technical": ["festoon curtain", "austrian curtain"],
+    "related": ["gl:Curtains", "glTransition"],
+    "example": "transition: { type: glTransition(\"CurtainRise\", { swags: 4 }), durationInFrames: 30 }"
+  },
+  {
+    "name": "gl:Doorway",
+    "kind": "transition",
+    "one_line": "the scene opens like double doors onto the next one",
+    "plain": ["doors swing open", "walk through a door", "open the gates", "double doors to next scene"],
+    "technical": ["doorway", "3d doors"],
+    "related": ["gl:Curtains", "transition:barn-door", "glTransition"],
+    "example": "transition: { type: glTransition(\"Doorway\"), durationInFrames: 30 }"
+  },
+  {
+    "name": "gl:Globe",
+    "kind": "transition",
+    "one_line": "the scene wraps onto a spinning globe that unrolls into the next",
+    "plain": ["wrap my picture on a globe", "spin the globe to next scene", "world ball scene change", "scene becomes a planet"],
+    "technical": ["sphere wrap", "globe spin"],
+    "related": ["gl:CylinderRoll", "transition:cube", "glTransition"],
+    "example": "transition: { type: glTransition(\"Globe\"), durationInFrames: 30 }"
+  },
+  {
+    "name": "gl:InsideCube",
+    "kind": "transition",
+    "one_line": "the camera turns inside a room from one wall to the next",
+    "plain": ["look round a room", "walls with my scenes on", "turn inside a box", "camera turns to the next wall"],
+    "technical": ["inside cube", "inner cube rotation"],
+    "related": ["transition:cube", "gl:CylinderRoll", "glTransition"],
+    "example": "transition: { type: glTransition(\"InsideCube\", { direction: [0, 1] }), durationInFrames: 30 }"
+  },
+  {
+    "name": "gl:CylinderRoll",
+    "kind": "transition",
+    "one_line": "the scene rolls away over a drum",
+    "plain": ["roll the picture like a drum", "rolling barrel between scenes", "scroll wheel to next scene", "fruit machine roll"],
+    "technical": ["cylinder roll", "drum roll"],
+    "related": ["gl:InsideCube", "transition:push", "glTransition"],
+    "example": "transition: { type: glTransition(\"CylinderRoll\", { downward: true }), durationInFrames: 30 }"
+  },
+  {
+    "name": "gl:Umbrella",
+    "kind": "transition",
+    "one_line": "an umbrella made of the next scene pops open",
+    "plain": ["umbrella opens up", "rainy day scene change", "parasol opening", "pop open like an umbrella"],
+    "technical": ["umbrella transition", "canopy open"],
+    "related": ["gl:CircleBurst", "gl:ApertureWipe", "glTransition"],
+    "example": "transition: { type: glTransition(\"Umbrella\", { ribs: 10 }), durationInFrames: 30 }"
+  },
+  {
+    "name": "gl:SplitFlap",
+    "kind": "transition",
+    "one_line": "cells flip over like an old departure board",
+    "plain": ["airport board flipping scenes", "train station board change", "flip tiles to next scene", "flapping board panels"],
+    "technical": ["split-flap", "solari board"],
+    "related": ["transition:flip", "gl:Puzzle", "glTransition"],
+    "example": "transition: { type: glTransition(\"SplitFlap\", { size: [12, 7] }), durationInFrames: 30 }"
+  },
+  {
+    "name": "gl:Shatter",
+    "kind": "transition",
+    "one_line": "the scene breaks like glass and the pieces fall",
+    "plain": ["break the screen like glass", "smash to next scene", "glass breaks between scenes", "shards fall down"],
+    "technical": ["glass shatter", "shard simulation"],
+    "related": ["gl:Puzzle", "gl:Disintegrate", "glTransition"],
+    "example": "transition: { type: glTransition(\"Shatter\", { center: [0.3, 0.6] }), durationInFrames: 30 }"
+  },
+  {
+    "name": "gl:Puzzle",
+    "kind": "transition",
+    "one_line": "jigsaw pieces drop away to show the next scene",
+    "plain": ["jigsaw pieces fall off", "puzzle scene change", "picture cut into puzzle", "pieces of a jigsaw"],
+    "technical": ["jigsaw", "puzzle pieces"],
+    "related": ["gl:Shatter", "gl:Honeycomb", "glTransition"],
+    "example": "transition: { type: glTransition(\"Puzzle\", { pieces: 7 }), durationInFrames: 30 }"
+  },
+  {
+    "name": "gl:Honeycomb",
+    "kind": "transition",
+    "one_line": "hexagons spin and shrink away from the centre",
+    "plain": ["honeycomb scene change", "hexagon tiles vanish", "bee cells between scenes", "six sided tiles reveal"],
+    "technical": ["hexagon tiles", "hex grid"],
+    "related": ["gl:Puzzle", "gl:ApertureWipe", "glTransition"],
+    "example": "transition: { type: glTransition(\"Honeycomb\", { size: 9 }), durationInFrames: 30 }"
+  },
+  {
+    "name": "gl:WarpSpeed",
+    "kind": "transition",
+    "one_line": "star streaks rush past like a jump to light speed",
+    "plain": ["jump to light speed", "hyperspace between scenes", "stars rushing past", "zoom through space"],
+    "technical": ["warp speed", "star streaks", "radial streaks"],
+    "related": ["transition:zoom", "gl:WhipSpin", "glTransition"],
+    "example": "transition: { type: glTransition(\"WarpSpeed\", { flash: 0.2 }), durationInFrames: 30 }"
+  },
+  {
+    "name": "gl:WhipSpin",
+    "kind": "transition",
+    "one_line": "the camera spins fast and lands on the next scene",
+    "plain": ["spin the camera to next scene", "fast twist between clips", "spinning blur change", "roll the camera round"],
+    "technical": ["spin blur", "whip spin", "camera roll"],
+    "related": ["transition:whip", "transition:swirl", "glTransition"],
+    "example": "transition: { type: glTransition(\"WhipSpin\", { turns: -1 }), durationInFrames: 30 }"
+  },
+  {
+    "name": "gl:BokehDissolve",
+    "kind": "transition",
+    "one_line": "the scene goes out of focus into big soft lights",
+    "plain": ["blurry lights between scenes", "lens loses focus between scenes", "scene melts into soft lights", "camera defocus scene change"],
+    "technical": ["bokeh dissolve", "rack focus"],
+    "related": ["transition:blur", "transition:fade", "glTransition"],
+    "example": "transition: { type: glTransition(\"BokehDissolve\", { blades: 6 }), durationInFrames: 30 }"
+  },
+  {
+    "name": "gl:WaterDrop",
+    "kind": "transition",
+    "one_line": "a drop falls in and its ripples bring the next scene",
+    "plain": ["drop in a pond", "water ripples open next scene", "stone in the water", "rings of water spread"],
+    "technical": ["water drop", "ripple refraction"],
+    "related": ["transition:ripple", "gl:LiquidFill", "glTransition"],
+    "example": "transition: { type: glTransition(\"WaterDrop\", { center: [0.5, 0.4] }), durationInFrames: 30 }"
+  },
+  {
+    "name": "gl:LiquidFill",
+    "kind": "transition",
+    "one_line": "the next scene rises like water filling a glass",
+    "plain": ["fill the screen with water", "water level rises", "pour the next scene in", "sloshing liquid scene change"],
+    "technical": ["liquid fill", "meniscus"],
+    "related": ["gl:WaterDrop", "gl:WaveWipe", "glTransition"],
+    "example": "transition: { type: glTransition(\"LiquidFill\", { bubbles: 1 }), durationInFrames: 30 }"
+  },
+  {
+    "name": "gl:WaveWipe",
+    "kind": "transition",
+    "one_line": "a breaking sea wave crashes across the frame",
+    "plain": ["ocean wave crashes across", "surf wave between scenes", "sea washes it away", "beach video scene change"],
+    "technical": ["wave wipe", "breaking wave"],
+    "related": ["gl:LiquidFill", "gl:WaterDrop", "glTransition"],
+    "example": "transition: { type: glTransition(\"WaveWipe\", { direction: [-1, 0] }), durationInFrames: 30 }"
+  },
+  {
+    "name": "gl:GooeyWipe",
+    "kind": "transition",
+    "one_line": "glossy blobs grow and melt together into the next scene",
+    "plain": ["gooey blobs grow", "slime scene change", "sticky bubbles merge", "jelly blobs cover the screen"],
+    "technical": ["metaball wipe", "blob wipe"],
+    "related": ["gl:InkBleed", "gl:LiquidFill", "glTransition"],
+    "example": "transition: { type: glTransition(\"GooeyWipe\", { blobs: 7 }), durationInFrames: 30 }"
+  },
+  {
+    "name": "gl:InkBleed",
+    "kind": "transition",
+    "one_line": "the next scene spreads like ink in water",
+    "plain": ["ink spreads on the screen", "ink drops bloom", "ink in water reveal", "inky scene change"],
+    "technical": ["ink bleed", "fluid tendrils"],
+    "related": ["gl:GooeyWipe", "gl:PaintDissolve", "glTransition"],
+    "example": "transition: { type: glTransition(\"InkBleed\", { drops: 6, seed: 2 }), durationInFrames: 30 }"
+  },
+  {
+    "name": "gl:PaintDissolve",
+    "kind": "transition",
+    "one_line": "the next scene is painted in, broad strokes first",
+    "plain": ["paint the next scene", "brush strokes build the picture", "oil painting between scenes", "artist paints over it"],
+    "technical": ["painterly dissolve", "impasto"],
+    "related": ["gl:BrushWipe", "gl:SketchDissolve", "glTransition"],
+    "example": "transition: { type: glTransition(\"PaintDissolve\", { angle: -30 }), durationInFrames: 30 }"
+  },
+  {
+    "name": "gl:BrushWipe",
+    "kind": "transition",
+    "one_line": "a few wide brush strokes paint the next scene over",
+    "plain": ["paint over with a big brush", "brush sweeps across", "wide paint stroke reveal", "house painter scene change"],
+    "technical": ["brush wipe", "dry brush"],
+    "related": ["gl:PaintDissolve", "transition:wipe", "glTransition"],
+    "example": "transition: { type: glTransition(\"BrushWipe\", { strokes: 3 }), durationInFrames: 30 }"
+  },
+  {
+    "name": "gl:SketchDissolve",
+    "kind": "transition",
+    "one_line": "the next scene is drawn in pencil and then coloured",
+    "plain": ["draw the scene in pencil", "sketch turns into picture", "hand drawn scene change", "pencil outline then colour"],
+    "technical": ["pencil sketch", "edge drawing", "hatching"],
+    "related": ["gl:PaintDissolve", "glTransition"],
+    "example": "transition: { type: glTransition(\"SketchDissolve\", { ink: \"#1a2a5a\" }), durationInFrames: 30 }"
+  },
+  {
+    "name": "gl:FlowDissolve",
+    "kind": "transition",
+    "one_line": "both scenes flow and curl along one current",
+    "plain": ["scenes flow into each other", "swirly liquid scene change", "morph between two scenes", "a current carries the scene away"],
+    "technical": ["flow field", "curl noise warp"],
+    "related": ["gl:InkBleed", "gl:DirectionalWarp", "glTransition"],
+    "example": "transition: { type: glTransition(\"FlowDissolve\", { seed: 4 }), durationInFrames: 30 }"
+  },
+  {
+    "name": "gl:DirectionalWarp",
+    "kind": "transition",
+    "one_line": "a diagonal wipe whose edge smears and bends",
+    "plain": ["smeared diagonal wipe", "stretchy edge between scenes", "liquid diagonal change", "bendy sweep across"],
+    "technical": ["directional warp", "warped wipe"],
+    "related": ["transition:diagonal-wipe", "gl:FlowDissolve", "glTransition"],
+    "example": "transition: { type: glTransition(\"DirectionalWarp\", { direction: [1, 0] }), durationInFrames: 30 }"
+  },
+  {
+    "name": "gl:Disintegrate",
+    "kind": "transition",
+    "one_line": "the scene crumbles to dust in the wind",
+    "plain": ["turn to dust", "crumble and blow away", "snap and fade to ash", "particles blown off by wind"],
+    "technical": ["disintegrate", "particle dissolve"],
+    "related": ["transition:dissolve", "gl:Shatter", "glTransition"],
+    "example": "transition: { type: glTransition(\"Disintegrate\", { direction: [-1, 0.2] }), durationInFrames: 30 }"
+  },
+  {
+    "name": "gl:PetalGust",
+    "kind": "transition",
+    "one_line": "a gust of cherry blossom petals carries the change",
+    "plain": ["cherry blossom between scenes", "petals blow across", "spring flowers in the wind", "sakura scene change"],
+    "technical": ["petal particles", "sakura"],
+    "related": ["gl:Disintegrate", "Confetti", "glTransition"],
+    "example": "transition: { type: glTransition(\"PetalGust\", { petalColor: \"#ffffff\" }), durationInFrames: 30 }"
+  },
+  {
+    "name": "gl:FlameWipe",
+    "kind": "transition",
+    "one_line": "a wall of flames sweeps up the frame",
+    "plain": ["wall of fire between scenes", "flames sweep across", "burn up to the next scene", "fire scene change"],
+    "technical": ["flame wipe", "fire wipe"],
+    "related": ["transition:burn", "Fire", "glTransition"],
+    "example": "transition: { type: glTransition(\"FlameWipe\", { height: 0.6 }), durationInFrames: 30 }"
+  },
+  {
+    "name": "gl:LightWipe",
+    "kind": "transition",
+    "one_line": "a bright glint sweeps across and leaves the next scene",
+    "plain": ["glint of light sweeps past", "shiny sweep between scenes", "light bar passes over", "gleam reveals next scene"],
+    "technical": ["light sweep", "glint wipe"],
+    "related": ["transition:light-leak", "transition:wipe", "glTransition"],
+    "example": "transition: { type: glTransition(\"LightWipe\", { color: \"#9fd0ff\" }), durationInFrames: 30 }"
+  },
+  {
+    "name": "gl:ApertureWipe",
+    "kind": "transition",
+    "one_line": "camera shutter blades open on the next scene",
+    "plain": ["camera shutter opens", "lens blades reveal", "like taking a photo", "photo lens opening"],
+    "technical": ["aperture blades", "diaphragm"],
+    "related": ["transition:iris", "gl:StarWipe", "glTransition"],
+    "example": "transition: { type: glTransition(\"ApertureWipe\", { blades: 8 }), durationInFrames: 30 }"
+  },
+  {
+    "name": "gl:HeartWipe",
+    "kind": "transition",
+    "one_line": "a heart grows until the next scene fills the frame",
+    "plain": ["heart shaped reveal", "love heart opens up", "valentine scene change", "wedding video heart"],
+    "technical": ["heart wipe", "shape wipe"],
+    "related": ["gl:StarWipe", "transition:iris", "glTransition"],
+    "example": "transition: { type: glTransition(\"HeartWipe\", { glowColor: \"#ff6688\" }), durationInFrames: 30 }"
+  },
+  {
+    "name": "gl:StarWipe",
+    "kind": "transition",
+    "one_line": "a growing star shows the next scene",
+    "plain": ["star shaped reveal", "cheesy star change", "star grows to next scene", "cartoon star opening"],
+    "technical": ["star wipe"],
+    "related": ["gl:HeartWipe", "gl:ApertureWipe", "glTransition"],
+    "example": "transition: { type: glTransition(\"StarWipe\", { border_color: \"#ffd400\" }), durationInFrames: 30 }"
+  },
+  {
+    "name": "gl:CircleBurst",
+    "kind": "transition",
+    "one_line": "flat coloured discs burst out before the next scene",
+    "plain": ["coloured circles burst out", "brand colour rings pop", "rings of colour open", "playful circle change"],
+    "technical": ["circle burst", "shape layer transition"],
+    "related": ["gl:ColorPanelWipe", "transition:circle-reveal", "glTransition"],
+    "example": "transition: { type: glTransition(\"CircleBurst\", { color1: \"#00c2a8\", color2: \"#ff5a5f\", color3: \"#1b1f3b\" }), durationInFrames: 30 }"
+  },
+  {
+    "name": "gl:ColorPanelWipe",
+    "kind": "transition",
+    "one_line": "slanted panels in your colours sweep across",
+    "plain": ["brand colours sweep across", "slanted colour panels", "coloured blocks slide over", "corporate colour bars change"],
+    "technical": ["panel wipe", "colour stinger"],
+    "related": ["gl:CircleBurst", "transition:push", "glTransition"],
+    "example": "transition: { type: glTransition(\"ColorPanelWipe\", { color1: \"#00c2a8\", panels: 2 }), durationInFrames: 30 }"
+  },
+  {
+    "name": "gl:TvTurnOff",
+    "kind": "transition",
+    "one_line": "the scene shuts to a glowing dot like a switched-off set and opens as the next",
+    "plain": ["television switching off", "telly turns off and on", "screen shuts to a white dot", "switch the set off between scenes"],
+    "technical": ["crt off", "tube power off"],
+    "related": ["transition:glitch", "transition:dip-to-color", "glTransition"],
+    "example": "transition: { type: glTransition(\"TvTurnOff\", { glow: 0.5 }), durationInFrames: 30 }"
+  },
+  {
     "name": "Fx.directionalBlur",
     "kind": "effect",
     "one_line": "blur the picture along one direction only",

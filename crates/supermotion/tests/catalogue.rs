@@ -285,6 +285,8 @@ fn inventory() -> BTreeSet<String> {
     for (file, object) in MEMBER_OBJECTS {
         items.extend(members(file, object).into_iter().map(|key| format!("{object}.{key}")));
     }
+    let shaders = members("gl-transitions.ts", "GL_TRANSITIONS");
+    items.extend(shaders.into_iter().map(|name| format!("gl:{name}")));
     items.extend(transition_types().into_iter().map(|name| format!("transition:{name}")));
     items.extend(style_ids().into_iter().map(|name| format!("style:{name}")));
     items.extend(Template::ALL.iter().map(|template| format!("template:{}", template.info().name)));
