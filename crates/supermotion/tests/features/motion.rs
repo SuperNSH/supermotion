@@ -111,6 +111,18 @@ fn line_art_generators_give_the_shapes_they_name() {
 }
 
 #[test]
+fn the_largest_inputs_finish_inside_one_call() {
+    let run = |kind: &str, call: &str| {
+        still("limits.tsx", Some(json!({ "kind": kind, "call": call })))
+            .unwrap_or_else(|error| panic!("{kind} {call}: {error}"));
+    };
+    for kind in ["scattered", "row", "column", "ring"] {
+        run(kind, "cells");
+        run(kind, "edges");
+    }
+}
+
+#[test]
 fn growth_generators_give_the_shapes_they_name() {
     still("growth.tsx", None).expect("renders");
 }

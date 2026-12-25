@@ -512,6 +512,56 @@ export function blobPaths(balls: readonly Ball[], box: Box, options: { cell?: nu
 
 type Corner = XY & { readonly neighbour: number };
 
+const SITES_PER_BLOCK = 32;
+
+type SiteBlock = {
+  readonly from: number;
+  readonly to: number;
+  readonly left: number;
+  readonly right: number;
+  readonly top: number;
+  readonly bottom: number;
+  readonly middle: XY;
+  readonly clear: number;
+};
+
+function siteBlocks(sorted: readonly XY[]): SiteBlock[] {
+  const span = (values: readonly number[]) =>
+    values.reduce(([low, high], v) => [Math.min(low, v), Math.max(high, v)], [Infinity, -Infinity]);
+  const xs = span(sorted.map((p) => p.x));
+  const ys = span(sorted.map((p) => p.y));
+  const middle = { x: (xs[0] + xs[1]) / 2, y: (ys[0] + ys[1]) / 2 };
+  return Array.from({ length: Math.ceil(sorted.length / SITES_PER_BLOCK) }, (_, index) => {
+    const from = index * SITES_PER_BLOCK;
+    const held = sorted.slice(from, from + SITES_PER_BLOCK);
+    const [top, bottom] = span(held.map((p) => p.y));
+    const clear = held.reduce((low, p) => Math.min(low, Math.hypot(p.x - middle.x, p.y - middle.y)), Infinity);
+    return { from, to: from + held.length, left: held[0].x, right: held[held.length - 1].x, top, bottom, middle, clear };
+  });
+}
+
+function mayCut(block: SiteBlock, cell: readonly Corner[], site: XY): boolean {
+  const { left, right, top, bottom, middle, clear } = block;
+  for (let i = 0; i < cell.length; i++) {
+    const { x, y } = cell[i];
+    const near = ((x - site.x) ** 2 + (y - site.y) ** 2) * (1 - 1e-9);
+    const dx = Math.max(left - x, 0, x - right);
+    const dy = Math.max(top - y, 0, y - bottom);
+    if (dx * dx + dy * dy >= near) continue;
+    const gap = clear - Math.hypot(x - middle.x, y - middle.y);
+    if (gap <= 0 || gap * gap < near) return true;
+  }
+  return false;
+}
+
+function cuts(cell: readonly Corner[], site: XY, other: XY): boolean {
+  const dx = other.x - site.x;
+  const dy = other.y - site.y;
+  const middle = (dx * (site.x + other.x) + dy * (site.y + other.y)) / 2;
+  for (let i = 0; i < cell.length; i++) if (cell[i].x * dx + cell[i].y * dy > middle) return true;
+  return false;
+}
+
 function clipCell(cell: readonly Corner[], site: XY, other: XY, neighbour: number): Corner[] {
   const dx = other.x - site.x;
   const dy = other.y - site.y;
@@ -551,23 +601,38 @@ function cellsOf(name: string, points: readonly XY[], box: Box): Corner[][] {
     { x: x + width, y: y + height, neighbour: -1 },
     { x, y: y + height, neighbour: -1 },
   ];
+  const sorted = order.map((index) => points[index]);
+  const blocks = siteBlocks(sorted);
   const cells = new Array<Corner[]>(points.length);
-  order.forEach((index, at) => {
-    const site = points[index];
+  sorted.forEach((site, at) => {
     let cell = whole;
-    const farthest = () => cell.reduce((far, c) => Math.max(far, (c.x - site.x) ** 2 + (c.y - site.y) ** 2), 0);
-    let reach = farthest();
-    for (const step of [-1, 1]) {
-      for (let next = at + step; next >= 0 && next < order.length && cell.length > 0; next += step) {
-        const other = points[order[next]];
-        const across = (other.x - site.x) ** 2;
-        if (across >= 4 * reach) break;
-        if (across + (other.y - site.y) ** 2 >= 4 * reach) continue;
+    let reach = 0;
+    const measure = () => {
+      let far = 0;
+      for (let i = 0; i < cell.length; i++) far = Math.max(far, (cell[i].x - site.x) ** 2 + (cell[i].y - site.y) ** 2);
+      reach = 4 * far;
+    };
+    const meet = ({ from, to }: SiteBlock) => {
+      for (let next = from; next < to; next++) {
+        const other = sorted[next];
+        const square = (other.x - site.x) ** 2 + (other.y - site.y) ** 2;
+        if (next === at || square >= reach || !cuts(cell, site, other)) continue;
         cell = clipCell(cell, site, other, order[next]);
-        reach = farthest();
+        measure();
       }
+    };
+    measure();
+    const home = Math.floor(at / SITES_PER_BLOCK);
+    meet(blocks[home]);
+    for (let gap = 1, left = true, right = true; left || right; gap++) {
+      const before = blocks[home - gap];
+      const after = blocks[home + gap];
+      left = left && before !== undefined && (site.x - before.right) ** 2 < reach;
+      if (left && mayCut(before, cell, site)) meet(before);
+      right = right && after !== undefined && (after.left - site.x) ** 2 < reach;
+      if (right && mayCut(after, cell, site)) meet(after);
     }
-    cells[index] = cell;
+    cells[order[at]] = cell;
   });
   return cells;
 }
