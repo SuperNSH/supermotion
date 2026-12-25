@@ -1650,6 +1650,17 @@ fn linear_averages_real_light_in_every_blur() {
 }
 
 #[test]
+fn a_linear_blur_before_a_large_cube_averages_light_and_then_grades_it() {
+    if !have_gpu() {
+        return;
+    }
+    let edge = |id: &str| (99..=100).map(|x| i32::from(shot("lut_layer.tsx", id, 0).at(x, 50)[0])).sum::<i32>() / 2;
+    let (plain, lit) = (edge("blur-lut"), edge("blur-lut-linear"));
+    assert!((plain - 127).abs() <= 6, "the inverted middle of the stored values: {plain}");
+    assert!((lit - 67).abs() <= 10, "the inverted middle of the light: {lit}");
+}
+
+#[test]
 fn a_wide_linear_blur_of_a_thin_line_fades_without_stripes() {
     if !have_gpu() {
         return;

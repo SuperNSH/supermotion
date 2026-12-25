@@ -2424,7 +2424,7 @@ function shaderLayer(
     return (
       <Banded
         source={pass.source}
-        uniforms={uniformsOf(props.chain, pass, time, fps, count, splitSpec())}
+        uniforms={uniformsOf(props.chain, pass, time, fps, count, splitSpec(), linear)}
         band={pass.band}
         style={FILL}
         content={content}
