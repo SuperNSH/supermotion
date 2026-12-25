@@ -60,13 +60,31 @@ impl Vehicle {
             wheel.engine_force = force;
         }
         let filter = QueryFilter::new().exclude_rigid_body(chassis).exclude_sensors();
+        let linked = world.multibody_joints.rigid_body_link(chassis).is_some();
+        let body = &mut world.bodies[chassis];
+        let (linear, angular) = (body.linvel(), body.angvel());
+        if linked {
+            body.reset_forces(false);
+            body.reset_torques(false);
+        }
         let queries = world.broad_phase.as_query_pipeline_mut(
             world.narrow_phase.query_dispatcher(),
             &mut world.bodies,
             &mut world.colliders,
             filter,
         );
-        controller.update_vehicle(world.integration_parameters.dt, queries);
+        let dt = world.integration_parameters.dt;
+        controller.update_vehicle(dt, queries);
+        if linked {
+            // why: a multibody overwrites its links' velocities each step, and keeps only forces.
+            let body = &mut world.bodies[chassis];
+            let push = (body.linvel() - linear) * body.mass() / dt;
+            let twist = body.mass_properties().effective_angular_inertia() * (body.angvel() - angular) / dt;
+            body.set_linvel(linear, false);
+            body.set_angvel(angular, false);
+            body.add_force(push, true);
+            body.add_torque(twist, true);
+        }
     }
 
     pub(super) fn wheel_poses(

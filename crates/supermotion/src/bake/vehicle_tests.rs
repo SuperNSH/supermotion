@@ -46,6 +46,24 @@ fn a_car_on_flat_ground_drives_forward_and_stays_upright() {
 }
 
 #[test]
+fn a_car_with_something_hung_in_a_multibody_joint_still_drives() {
+    for [a, b] in [["car", "flag"], ["flag", "car"]] {
+        for joint in ["fixed", "ball"] {
+            let mut spec = car(3.0);
+            spec["bodies"]["flag"] = json!({ "shape": "box", "size": [0.2, 0.2, 0.2], "positions": [0, 1.3, 0] });
+            let (on_a, on_b) = if a == "car" { (0.3, -0.2) } else { (-0.2, 0.3) };
+            spec["joints"] = json!([{ "type": joint, "a": a, "b": b, "anchorA": [0, on_a, 0],
+                                      "anchorB": [0, on_b, 0], "multibody": true }]);
+            let bake = physics(spec, 90);
+            let [rest, end] = [29, 89].map(|frame| position(&bake, "car", 0, frame));
+            assert!(rest[1] > 0.45 && rest[1] < 0.8, "{joint} {a} to {b}: the springs hold it up, {rest:?}");
+            assert!(end[0] > 4.0, "{joint} {a} to {b}: {end:?}");
+            close(end[2], 0.0, 0.1);
+        }
+    }
+}
+
+#[test]
 fn a_car_without_throttle_stays_and_a_negative_one_reverses() {
     close(position(&physics(car(0.0), 90), "car", 0, 89)[0], 0.0, 0.05);
     assert!(position(&physics(car(-3.0), 90), "car", 0, 89)[0] < -4.0);

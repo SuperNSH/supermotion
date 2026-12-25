@@ -116,7 +116,7 @@ vehicle: {
 | `wheels` | 1 to 16 of `{ position, radius }`. `position` is where the spring is fixed, from the chassis' centre in its own frame; unloaded, the wheel's middle hangs `radius` below it. |
 | `throttle` | `[{ frame, value }]`, blended linearly and held at both ends. `value` is the push in m/s², shared by all wheels; below 0 it drives backwards, and at 0 the car coasts. |
 
-The wheels are a pose track named after the chassis, `car.wheels`, that turns as they roll and suits a `cylinder` mesh. A wheel is a ray to whatever is under it, not a solid, so only the chassis bumps into things. There is no steering or brake, and flat scenes take no vehicle.
+The wheels are a pose track named after the chassis, `car.wheels`, that turns as they roll and suits a `cylinder` mesh. A wheel is a ray to whatever is under it, not a solid, so only the chassis bumps into things. There is no steering or brake, and flat scenes take no vehicle. The chassis can be either end of a joint, `multibody` ones too, to hang something on the car.
 
 ## Shattering
 
