@@ -161,7 +161,7 @@ function checkValue(label: string, initial: TimelineValue, value: unknown): Time
   }
   if (typeof value !== "string" || !isColor(value)) {
     throw new Error(
-      label + " takes a CSS color (#rgb, #rrggbb, rgb(), rgba() or transparent); got " + describe(value),
+      label + " takes a CSS color such as #38bdf8, rgb(56 189 248) or tomato; got " + describe(value),
     );
   }
   return value;

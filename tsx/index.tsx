@@ -318,9 +318,6 @@ function mountComposition<P extends object>(
   notice?: string,
 ): JSX.Element {
   const id = props.id;
-  if (props.schema !== undefined && (props.schema === null || typeof props.schema.parse !== "function")) {
-    throw new Error(`Composition "${id}" takes a schema from Schema.object({...}), got ${String(props.schema)}`);
-  }
   if (typeof props.seed === "number" && Number.isFinite(props.seed)) seedMathRandom(props.seed);
   if (isPreview()) {
     const declared = props.bakes;
@@ -417,8 +414,9 @@ function calculatedComposition<P extends object>(
   const { token, resolution } = request;
   const resolve = async (): Promise<void> => {
     const given = { ...props.defaultProps, ...untracked(() => propsOverride()) } as P;
+    const filled = props.schema === undefined ? given : (props.schema.fill(given) as P);
     try {
-      const result = await untracked(() => calculate({ props: given, media: mediaInfo }));
+      const result = await untracked(() => calculate({ props: filled, media: mediaInfo }));
       const next = resolveSettings(props, result);
       send("supermotion:composition", { ...registration(props, next.settings), token, state: "resolved" });
       resolution.set(next);
@@ -455,6 +453,9 @@ function calculatedComposition<P extends object>(
 }
 
 export function Composition<P extends object>(props: CompositionProps<P>): JSX.Element {
+  if (props.schema !== undefined && (props.schema === null || typeof props.schema.parse !== "function")) {
+    throw new Error(`Composition "${props.id}" takes a schema from Schema.object({...}), got ${String(props.schema)}`);
+  }
   if (props.calculateMetadata === undefined) {
     const settings = staticSettings(props);
     const declared = registration(props, settings);

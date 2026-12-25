@@ -202,6 +202,62 @@ fn still_json_is_one_result_line_and_a_refused_prop_is_one_error_line() {
 }
 
 #[test]
+fn a_misspelled_prop_is_named_with_the_nearest_field_of_the_schema() {
+    let dir = scratch("misspelled");
+    let png = dir.path().join("frame.png").display().to_string();
+    let warnings = |props: &str| {
+        let output = run(&["still", &fixture_arg(), "-o", &png, "--props", props]);
+        assert!(output.status.success(), "{props}: {}", String::from_utf8_lossy(&output.stderr));
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        stderr.lines().filter(|line| line.starts_with("warning: ")).map(str::to_owned).collect::<Vec<_>>()
+    };
+    assert_eq!(
+        warnings(r##"{ "acent": "#ff0000", "size": 60 }"##),
+        ["warning: the prop `acent` is not in the schema of `data`; nearest: accent"]
+    );
+    assert_eq!(warnings(r#"{ "accent": "red", "size": 60 }"#), [""; 0]);
+    assert_eq!(warnings(r#"{ "id": "one", "title": "A", "title2": "B", "customer": "C" }"#), [""; 0]);
+
+    let entry = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/timing/metadata-defaults.tsx");
+    let output = run(&["still", &entry.display().to_string(), "-o", &png, "--props", r#"{ "holds": 9, "lok": 1 }"#]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("the prop `holds` is not in the schema of `metadata-defaults`; nearest: hold"), "{stderr}");
+}
+
+#[test]
+fn a_batch_column_that_is_no_prop_is_allowed() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let dir = scratch("batch-columns");
+    let rows = write_rows(dir.path(), "{\"id\":\"red\",\"size\":60,\"customer\":\"Ada\"}\n");
+    let output = batch(dir.path(), &rows, &[]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(!stderr.contains("warning: "), "{stderr}");
+}
+
+#[test]
+fn the_timeline_shows_the_gains_a_fade_or_a_curve_reaches() {
+    let entry = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/data/gains.tsx").display().to_string();
+    let output = run(&["timeline", &entry, "--json"]);
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let report = json_lines(&output).remove(0);
+    let gains: Vec<&Value> = report["audio"].as_array().expect("clips").iter().map(|clip| &clip["gain"]).collect();
+    assert_eq!(gains, [&json!(0.25), &json!(0.5), &json!(0.8)]);
+    assert_eq!(report["audio"][0]["envelope"], Value::Null);
+    let fade = report["audio"][1]["envelope"].as_array().expect("the points of the fade");
+    assert_eq!(fade[0], json!([0.0, 0.0]), "{fade:?}");
+    assert_eq!(fade.last().expect("a point")[1], json!(0.5), "{fade:?}");
+
+    let output = run(&["timeline", &entry]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    for gain in ["gain 0.25 ", "gain 0.00-0.50 ", "gain 0.20-0.80 "] {
+        assert!(stdout.contains(gain), "{gain:?} is not in {stdout}");
+    }
+}
+
+#[test]
 fn render_json_ends_with_a_result_line() {
     if !have_ffmpeg() {
         return;

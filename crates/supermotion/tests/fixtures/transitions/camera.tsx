@@ -1,5 +1,5 @@
 import { mount, View } from "nsh";
-import { AbsoluteFill, Camera, CameraLayer, Composition, EchoTunnel, KenBurns, MotionBlurTrail, Trail, cameraPath, shake, transitionSeries, useCurrentFrame } from "supermotion";
+import { AbsoluteFill, Camera, CameraLayer, Composition, EchoTunnel, KenBurns, MotionBlurTrail, Sequence, Trail, cameraPath, shake, transitionSeries, useCurrentFrame } from "supermotion";
 
 function Box(props: { left: number; top: number; size: number }) {
   return <View style={{ position: "absolute", left: props.left, top: props.top, width: props.size, height: props.size, backgroundColor: "#ffffff" }} />;
@@ -21,6 +21,10 @@ function Level() {
 
 function Bar() {
   return <View style={{ position: "absolute", left: 100, top: 0, width: 120, height: 20, backgroundColor: "#ffffff" }} />;
+}
+
+function Late() {
+  return <Sequence from={6}><Ball speed={8} top={60} /></Sequence>;
 }
 
 function Dot() {
@@ -70,27 +74,39 @@ const CAMERA_CASES = {
       <EchoTunnel scale={0}>{() => <Bar />}</EchoTunnel>
     </Plain>
   ),
-  "tunnel-element": () => (
+  "tunnel-function": () => <Plain><EchoTunnel copies={3} lag={4} scale={0.8}>{() => <Late />}</EchoTunnel></Plain>,
+  "tunnel-element": () => <Plain><EchoTunnel copies={3} lag={4} scale={0.8}><Late /></EchoTunnel></Plain>,
+  "tunnel-sequence": () => (
     <Plain>
-      <EchoTunnel>
-        <Bar />
-      </EchoTunnel>
+      <EchoTunnel copies={3} lag={4} scale={0.8}><Sequence from={6}><Ball speed={8} top={60} /></Sequence></EchoTunnel>
     </Plain>
   ),
-  "trail-element": () => (
+  "tunnel-shared": () => {
+    const shared = <Sequence from={6}><Ball speed={8} top={60} /></Sequence>;
+    return <Plain><EchoTunnel copies={3} lag={4}>{shared}</EchoTunnel></Plain>;
+  },
+  "trail-function": () => <Plain><Trail layers={3} lag={4}>{() => <Late />}</Trail></Plain>,
+  "trail-element": () => <Plain><Trail layers={3} lag={4}><Late /></Trail></Plain>,
+  "trail-sequence": () => (
     <Plain>
-      <Trail>
-        <Bar />
-      </Trail>
+      <Trail layers={3} lag={4}><Sequence from={6}><Ball speed={8} top={60} /></Sequence></Trail>
     </Plain>
   ),
-  "motion-blur-element": () => (
+  "trail-shared": () => {
+    const shared = <Ball speed={8} top={60} />;
+    return <Plain><Trail layers={3} lag={4}>{shared}</Trail></Plain>;
+  },
+  "motion-blur-function": () => <Plain><MotionBlurTrail samples={4} shutterAngle={360}>{() => <Late />}</MotionBlurTrail></Plain>,
+  "motion-blur-element": () => <Plain><MotionBlurTrail samples={4} shutterAngle={360}><Late /></MotionBlurTrail></Plain>,
+  "motion-blur-sequence": () => (
     <Plain>
-      <MotionBlurTrail>
-        <Bar />
-      </MotionBlurTrail>
+      <MotionBlurTrail samples={4} shutterAngle={360}><Sequence from={6}><Ball speed={8} top={60} /></Sequence></MotionBlurTrail>
     </Plain>
   ),
+  "motion-blur-shared": () => {
+    const shared = <Sequence from={6}><Ball speed={8} top={60} /></Sequence>;
+    return <Plain><MotionBlurTrail samples={4}>{shared}</MotionBlurTrail></Plain>;
+  },
   "kenburns-series": () => (
     <Plain>
       {transitionSeries([

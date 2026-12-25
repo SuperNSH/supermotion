@@ -1,3 +1,5 @@
+import { isColor } from "./color-parse";
+
 type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
 
 type JsonObject = { [key: string]: Json };
@@ -23,6 +25,7 @@ export interface SchemaType<T, Optional extends boolean = false> {
   readonly optional: Optional;
   readonly fallback: { readonly value: T } | undefined;
   parse(value: unknown, path?: string, partial?: boolean): T;
+  fill(value: unknown): unknown;
   describe(): JsonObject;
 }
 
@@ -46,27 +49,6 @@ export type SchemaValue<F extends ObjectFields> = {
 };
 
 const DEFAULT_PATH = "props";
-const HEX_COLOR = /^#(?:[0-9a-f]{3,4}|[0-9a-f]{6}|[0-9a-f]{8})$/i;
-const NAMED_COLORS = new Set(
-  `
-  transparent aliceblue antiquewhite aqua aquamarine azure beige bisque black blanchedalmond blue
-  blueviolet brown burlywood cadetblue chartreuse chocolate coral cornflowerblue cornsilk crimson
-  cyan darkblue darkcyan darkgoldenrod darkgray darkgreen darkgrey darkkhaki darkmagenta
-  darkolivegreen darkorange darkorchid darkred darksalmon darkseagreen darkslateblue darkslategray
-  darkslategrey darkturquoise darkviolet deeppink deepskyblue dimgray dimgrey dodgerblue firebrick
-  floralwhite forestgreen fuchsia gainsboro ghostwhite gold goldenrod gray green greenyellow grey
-  honeydew hotpink indianred indigo ivory khaki lavender lavenderblush lawngreen lemonchiffon
-  lightblue lightcoral lightcyan lightgoldenrodyellow lightgray lightgreen lightgrey lightpink
-  lightsalmon lightseagreen lightskyblue lightslategray lightslategrey lightsteelblue lightyellow
-  lime limegreen linen magenta maroon mediumaquamarine mediumblue mediumorchid mediumpurple
-  mediumseagreen mediumslateblue mediumspringgreen mediumturquoise mediumvioletred midnightblue
-  mintcream mistyrose moccasin navajowhite navy oldlace olive olivedrab orange orangered orchid
-  palegoldenrod palegreen paleturquoise palevioletred papayawhip peachpuff peru pink plum
-  powderblue purple rebeccapurple red rosybrown royalblue saddlebrown salmon sandybrown seagreen
-  seashell sienna silver skyblue slateblue slategray slategrey snow springgreen steelblue tan teal
-  thistle tomato turquoise violet wheat white whitesmoke yellow yellowgreen
-  `.trim().split(/\s+/),
-);
 
 function show(value: unknown): string {
   if (value === null) return "null";
@@ -126,13 +108,20 @@ function present(entries: { [key: string]: Json | undefined }): JsonObject {
   return kind;
 }
 
-function build<T>(label: string, kind: JsonObject, read: Read<T>, common: Common<T>): SchemaType<T, false> {
+function build<T>(
+  label: string,
+  kind: JsonObject,
+  read: Read<T>,
+  common: Common<T>,
+  fill: (value: unknown) => unknown = (value) => value,
+): SchemaType<T, false> {
   const fallback = common.default === undefined ? undefined : { value: checkDefault(label, read, common.default) };
   const description = common.description;
   return {
     optional: false,
     fallback,
     parse: (value: unknown, path: string = DEFAULT_PATH, partial = false): T => read(value, path, partial),
+    fill,
     describe: (): JsonObject => ({
       ...kind,
       ...(description === undefined ? {} : { description }),
@@ -228,141 +217,10 @@ function enumSchema<V extends string>(values: readonly V[], options: Common<V> =
   return build(label, { type: "enum", values: [...values] }, read, options);
 }
 
-const CSS_COLOR_FUNCTIONS = new Set(["rgb", "rgba", "hsl", "hsla", "oklab", "oklch", "color-mix"]);
-const MIX_SPACES = new Set(["srgb", "srgb-linear", "xyz", "xyz-d65", "xyz-d50", "oklab", "oklch", "hsl"]);
-const HUE_SPACES = new Set(["oklch", "hsl"]);
-const HUE_METHODS = new Set(["shorter", "longer", "increasing", "decreasing"]);
-const NUMBER = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i;
-const HUE_UNIT = /(?:deg|grad|rad|turn)$/;
-
-function splitTopLevel(text: string): string[] | null {
-  const parts: string[] = [];
-  let depth = 0;
-  let start = 0;
-  for (let index = 0; index < text.length; index++) {
-    const character = text[index];
-    if (character === "(") depth++;
-    else if (character === ")" && --depth < 0) return null;
-    else if (character === "," && depth === 0) {
-      parts.push(text.slice(start, index).trim());
-      start = index + 1;
-    }
-  }
-  if (depth !== 0) return null;
-  parts.push(text.slice(start).trim());
-  return parts;
-}
-
-function parseNumber(text: string): number | undefined {
-  if (!NUMBER.test(text)) return undefined;
-  const value = Math.fround(Number(text));
-  return Number.isFinite(value) ? value : undefined;
-}
-
-function isNumberOrPercent(text: string): boolean {
-  return (text.endsWith("%") ? parseNumber(text.slice(0, -1)) : parseNumber(text)) !== undefined;
-}
-
-function isHue(text: string): boolean {
-  const unit = HUE_UNIT.exec(text)?.[0] ?? "";
-  return parseNumber(text.slice(0, text.length - unit.length)) !== undefined;
-}
-
-function parsePercent(text: string): number | undefined {
-  if (!text.endsWith("%")) return undefined;
-  const percent = parseNumber(text.slice(0, -1));
-  return percent !== undefined && percent >= 0 && percent <= 100 ? percent / 100 : undefined;
-}
-
-function colorChannels(args: string): [string, string, string] | undefined {
-  const slash = args.indexOf("/");
-  const main = slash === -1 ? args : args.slice(0, slash);
-  const alpha = slash === -1 ? undefined : args.slice(slash + 1).trim();
-  const parts = main.includes(",")
-    ? main.split(",").map((part) => part.trim())
-    : main.split(/\s+/).filter((part) => part !== "");
-  if (parts.length === 3 && (alpha === undefined || isNumberOrPercent(alpha))) {
-    return [parts[0], parts[1], parts[2]];
-  }
-  if (parts.length === 4 && alpha === undefined && isNumberOrPercent(parts[3])) {
-    return [parts[0], parts[1], parts[2]];
-  }
-  return undefined;
-}
-
-function hasValidChannels(name: string, channels: [string, string, string]): boolean {
-  const [first, second, third] = channels;
-  if (name === "hsl" || name === "hsla") return isHue(first) && isNumberOrPercent(second) && isNumberOrPercent(third);
-  if (name === "oklch") return isNumberOrPercent(first) && isNumberOrPercent(second) && isHue(third);
-  return isNumberOrPercent(first) && isNumberOrPercent(second) && isNumberOrPercent(third);
-}
-
-function splitWords(text: string): string[] {
-  const words: string[] = [];
-  let depth = 0;
-  let start = -1;
-  for (let index = 0; index < text.length; index++) {
-    const character = text[index];
-    if (character === "(") {
-      depth++;
-      if (start === -1) start = index;
-    } else if (character === ")") {
-      depth--;
-    } else if (depth === 0 && /\s/.test(character)) {
-      if (start !== -1) words.push(text.slice(start, index));
-      start = -1;
-    } else if (start === -1) {
-      start = index;
-    }
-  }
-  if (start !== -1) words.push(text.slice(start));
-  return words;
-}
-
-function isMixMethod(text: string): boolean {
-  const words = text.trim().toLowerCase().split(/\s+/).filter((word) => word !== "");
-  if (words.length < 2 || words[0] !== "in" || !MIX_SPACES.has(words[1])) return false;
-  const rest = words.slice(2);
-  if (rest.length === 0) return true;
-  return rest.length === 2 && HUE_SPACES.has(words[1]) && HUE_METHODS.has(rest[0]) && rest[1] === "hue";
-}
-
-function parseMixPart(text: string): { readonly percent: number | undefined } | undefined {
-  const words = splitWords(text);
-  if (words.length === 1) return isCssColor(words[0]) ? { percent: undefined } : undefined;
-  if (words.length !== 2) return undefined;
-  const [first, second] = words;
-  const [percentWord, colorWord] = first.endsWith("%") ? [first, second] : [second, first];
-  const percent = parsePercent(percentWord);
-  return percent !== undefined && isCssColor(colorWord) ? { percent } : undefined;
-}
-
-function isColorMix(args: string): boolean {
-  const parts = splitTopLevel(args);
-  if (parts === null || parts.length !== 3 || !isMixMethod(parts[0])) return false;
-  const first = parseMixPart(parts[1]);
-  const second = parseMixPart(parts[2]);
-  if (first === undefined || second === undefined) return false;
-  return first.percent === undefined || second.percent === undefined || first.percent + second.percent > 0;
-}
-
-function isCssColor(value: string): boolean {
-  const text = value.trim();
-  if (HEX_COLOR.test(text) || NAMED_COLORS.has(text.toLowerCase())) return true;
-  const open = text.indexOf("(");
-  if (open === -1 || !text.endsWith(")")) return false;
-  const name = text.slice(0, open).trim().toLowerCase();
-  if (!CSS_COLOR_FUNCTIONS.has(name)) return false;
-  const args = text.slice(open + 1, -1);
-  if (name === "color-mix") return isColorMix(args);
-  const channels = colorChannels(args);
-  return channels !== undefined && hasValidChannels(name, channels);
-}
-
 function colorSchema(options: Common<string> = {}): SchemaType<string> {
   checkOptions("Schema.color", options);
   const read: Read<string> = (value, path) => {
-    if (typeof value !== "string" || !isCssColor(value)) {
+    if (typeof value !== "string" || !isColor(value)) {
       throw new Error(`${path} must be a CSS color such as #38bdf8, rgb(56 189 248) or tomato, got ${show(value)}`);
     }
     return value;
@@ -393,6 +251,7 @@ function arraySchema<T>(item: SchemaType<T, false>, options: ArrayOptions<T> = {
     present({ type: "array", items: item.describe(), minItems, maxItems }),
     read,
     options,
+    (value) => (Array.isArray(value) ? value.map((element) => item.fill(element)) : value),
   );
 }
 
@@ -408,26 +267,28 @@ function objectSchema<F extends ObjectFields>(fields: F, options: Common<SchemaV
     schemas[name] = field;
     properties[name] = { ...field.describe(), required: !field.optional && field.fallback === undefined };
   }
+  const withDefaults = (value: Record<string, unknown>): Record<string, unknown> => {
+    const out = { ...value };
+    for (const [name, field] of Object.entries(schemas)) {
+      if (value[name] !== undefined && value[name] !== null) out[name] = field.fill(value[name]);
+      else if (field.fallback !== undefined) out[name] = field.fallback.value;
+      else if (field.optional) delete out[name];
+    }
+    return out;
+  };
   const read: Read<SchemaValue<F>> = (value, path, partial) => {
     if (!isRecord(value)) throw new Error(`${path} must be an object, got ${show(value)}`);
-    const out: Record<string, unknown> = { ...value };
-    for (const name of Object.keys(schemas)) {
-      const field = schemas[name];
+    const out = withDefaults(value);
+    for (const [name, field] of Object.entries(schemas)) {
       const fieldPath = `${path}.${name}`;
-      const given = value[name];
-      if (given !== undefined && given !== null) {
-        out[name] = field.parse(given, fieldPath);
-      } else if (field.fallback !== undefined) {
-        out[name] = field.fallback.value;
-      } else if (field.optional) {
-        delete out[name];
-      } else if (!partial) {
-        throw new Error(`${fieldPath} is required`);
-      }
+      if (out[name] !== undefined && out[name] !== null) out[name] = field.parse(out[name], fieldPath);
+      else if (!field.optional && !partial) throw new Error(`${fieldPath} is required`);
     }
     return out as SchemaValue<F>;
   };
-  return build(label, { type: "object", fields: properties }, read, options);
+  return build(label, { type: "object", fields: properties }, read, options, (value) =>
+    isRecord(value) ? withDefaults(value) : value,
+  );
 }
 
 function optionalSchema<T>(inner: SchemaType<T, false>): SchemaType<T | undefined, true> {
@@ -441,6 +302,7 @@ function optionalSchema<T>(inner: SchemaType<T, false>): SchemaType<T | undefine
     fallback: undefined,
     parse: (value: unknown, path: string = DEFAULT_PATH): T | undefined =>
       value === undefined ? undefined : inner.parse(value, path),
+    fill: (value: unknown): unknown => inner.fill(value),
     describe: (): JsonObject => inner.describe(),
   };
 }
