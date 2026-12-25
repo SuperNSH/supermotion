@@ -348,7 +348,7 @@ fn an_effect_or_style_that_cannot_be_drawn_is_named() {
     let effect = json!([solid("#ffffff", json!({"ef": [{"ty": 33, "nm": "Twirl"}]}))]);
     let error = expect_error(parse(&animation(effect, json!({}))));
     assert!(error.contains("\"Solid\"") && error.contains("Twirl"), "{error}");
-    let style = json!([solid("#ffffff", json!({"sy": [{"ty": 5, "nm": "Bevel"}]}))]);
+    let style = json!([solid("#ffffff", json!({"sy": [{"ty": 5, "nm": "Bevel", "bs": 4}]}))]);
     let error = expect_error(parse(&animation(style, json!({}))));
     assert!(error.contains("\"Solid\"") && error.contains("Bevel"), "{error}");
 }

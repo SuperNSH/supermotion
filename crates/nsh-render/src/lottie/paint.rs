@@ -115,8 +115,7 @@ pub(super) enum ColorDef {
 #[derive(Clone)]
 pub(super) struct GradientDef {
     radial: bool,
-    count: usize,
-    stops: VecProp,
+    ramp: Ramp,
     start: VecProp,
     end: VecProp,
     highlight: VecProp,
@@ -129,7 +128,49 @@ impl ColorDef {
     }
 
     pub(super) fn gradient(raw: &Object, where_: &str) -> Result<Self, String> {
-        let ramp = rec_of(raw.get("g").unwrap_or(&Value::Null), &format!("{where_} gradient"))?;
+        let ramp = Ramp::parse(raw.get("g"), where_)?;
+        let radial = match integer_of(raw.get("t"), &format!("{where_} gradient type"), 1)? {
+            1 => false,
+            2 => true,
+            other => return Err(format!("Lottie: {where_} gradient type {other} is not supported")),
+        };
+        Ok(Self::Gradient(Box::new(GradientDef {
+            radial,
+            ramp,
+            start: prop_or(raw, "s", where_, &[0.0, 0.0])?,
+            end: prop_or(raw, "e", where_, &[0.0, 0.0])?,
+            highlight: prop_or(raw, "h", where_, &[0.0])?,
+            highlight_angle: prop_or(raw, "a", where_, &[0.0])?,
+        })))
+    }
+
+    pub(super) fn at(&self, cx: &Cx<'_>, time: f64) -> FillStyle {
+        let gradient = match self {
+            Self::Solid(rgb) => return FillStyle::Solid(override_color(&cx.vec(rgb, time), cx.colors)),
+            Self::Gradient(gradient) => gradient,
+        };
+        let from = cx.pair(&gradient.start, time);
+        let to = cx.pair(&gradient.end, time);
+        let stops = gradient.ramp.at(cx, time);
+        let highlight = gradient.radial.then(|| {
+            let length = (to[0] - from[0]).hypot(to[1] - from[1]);
+            let share = (cx.num(&gradient.highlight, time) / 100.0).clamp(-MAX_HIGHLIGHT, MAX_HIGHLIGHT);
+            let angle = (to[1] - from[1]).atan2(to[0] - from[0]) + cx.num(&gradient.highlight_angle, time).to_radians();
+            [from[0] + angle.cos() * share * length, from[1] + angle.sin() * share * length]
+        });
+        FillStyle::Gradient { from, to, highlight, stops }
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct Ramp {
+    count: usize,
+    stops: VecProp,
+}
+
+impl Ramp {
+    pub(super) fn parse(raw: Option<&Value>, where_: &str) -> Result<Self, String> {
+        let ramp = rec_of(raw.unwrap_or(&Value::Null), &format!("{where_} gradient"))?;
         let k = ramp.get("k").ok_or_else(|| format!("Lottie: {where_} gradient has no stops"))?;
         let themed = k.get(super::overrides::STOP_COUNT).or_else(|| ramp.get("p"));
         let count = number_of(themed, &format!("{where_} gradient stops"), 0.0)?;
@@ -145,42 +186,17 @@ impl ColorDef {
                 return Err(format!("Lottie: {where_} gradient has {count} stops but only {} values", values.len()));
             }
         }
-        let radial = match integer_of(raw.get("t"), &format!("{where_} gradient type"), 1)? {
-            1 => false,
-            2 => true,
-            other => return Err(format!("Lottie: {where_} gradient type {other} is not supported")),
-        };
-        Ok(Self::Gradient(Box::new(GradientDef {
-            radial,
-            count,
-            stops,
-            start: prop_or(raw, "s", where_, &[0.0, 0.0])?,
-            end: prop_or(raw, "e", where_, &[0.0, 0.0])?,
-            highlight: prop_or(raw, "h", where_, &[0.0])?,
-            highlight_angle: prop_or(raw, "a", where_, &[0.0])?,
-        })))
+        Ok(Self { count, stops })
     }
 
-    pub(super) fn at(&self, cx: &Cx<'_>, time: f64) -> FillStyle {
-        let gradient = match self {
-            Self::Solid(rgb) => return FillStyle::Solid(override_color(&cx.vec(rgb, time), cx.colors)),
-            Self::Gradient(gradient) => gradient,
-        };
-        let from = cx.pair(&gradient.start, time);
-        let to = cx.pair(&gradient.end, time);
-        let mut stops = gradient_stops(&cx.vec(&gradient.stops, time), gradient.count);
+    pub(super) fn at(&self, cx: &Cx<'_>, time: f64) -> Vec<(f32, [f32; 4])> {
+        let mut stops = gradient_stops(&cx.vec(&self.stops, time), self.count);
         for (_, color) in &mut stops {
             if let Some(replaced) = cx.colors.get(&hex_of(&color.map(f64::from))) {
                 *color = [replaced[0], replaced[1], replaced[2], replaced[3] * color[3]];
             }
         }
-        let highlight = gradient.radial.then(|| {
-            let length = (to[0] - from[0]).hypot(to[1] - from[1]);
-            let share = (cx.num(&gradient.highlight, time) / 100.0).clamp(-MAX_HIGHLIGHT, MAX_HIGHLIGHT);
-            let angle = (to[1] - from[1]).atan2(to[0] - from[0]) + cx.num(&gradient.highlight_angle, time).to_radians();
-            [from[0] + angle.cos() * share * length, from[1] + angle.sin() * share * length]
-        });
-        FillStyle::Gradient { from, to, highlight, stops }
+        stops
     }
 }
 
