@@ -1083,9 +1083,9 @@
     "name": "Fx.custom",
     "kind": "effect",
     "one_line": "run your own small gpu program over a layer",
-    "plain": ["make my own effect", "custom video filter", "write my own look", "change every pixel myself"],
-    "technical": ["wgsl pass", "wgsl filter"],
-    "related": ["transitionSeries"],
+    "plain": ["make my own effect", "custom video filter", "write my own look", "change every pixel myself", "effect using my own picture", "second image drives the effect", "paint where the effect goes", "mask my own effect"],
+    "technical": ["wgsl pass", "wgsl filter", "second texture input", "sample_map"],
+    "related": ["transitionSeries", "Fx.displace", "Layer"],
     "example": "<Effects chain={[Fx.custom({ source: \"fn shade(uv: vec2f) -> vec4f { let c = sample_content(uv); return vec4f(1.0 - c.rgb, c.a); }\" })]}><Scene /></Effects>"
   },
   {
@@ -1285,5 +1285,167 @@
     "technical": ["field line tracing", "flow field lines"],
     "related": ["fieldOf", "curlNoise2D", "Path"],
     "example": "streamline(fieldOf([{ type: \"noise\", scale: 0.003, strength: 1 }]), { x: 100, y: 500 }, { steps: 200, step: 6 })"
+  },
+  {
+    "name": "Fx.lens",
+    "kind": "effect",
+    "one_line": "Bend a layer like a curved lens, barrel or pincushion.",
+    "plain": ["fisheye lens", "curved camera look", "bend the corners", "wide angle distortion", "bulging screen"],
+    "technical": ["barrel distortion", "pincushion distortion", "lens distortion"],
+    "related": ["Fx.fisheye", "Fx.pinch", "Fx.crt"],
+    "example": "<Effects chain={[Fx.lens({ distortion: -0.2 })]}><Scene /></Effects>"
+  },
+  {
+    "name": "Fx.pinch",
+    "kind": "effect",
+    "one_line": "Squeeze the middle of a layer in, or swell it out.",
+    "plain": ["squeeze the middle", "bulge effect", "swollen centre", "suck into the middle", "magnify the middle"],
+    "technical": ["pinch", "punch", "bulge distortion"],
+    "related": ["Fx.lens", "Fx.swirl"],
+    "example": "<Effects chain={[Fx.pinch(0.4)]}><Scene /></Effects>"
+  },
+  {
+    "name": "Fx.shockwave",
+    "kind": "effect",
+    "one_line": "Send one ripple ring outward across a layer.",
+    "plain": ["ripple ring", "explosion ripple", "impact wave", "ring that bends the screen", "blast effect"],
+    "technical": ["shockwave", "radial displacement"],
+    "related": ["Fx.ripple", "Fx.displace"],
+    "example": "<Effects chain={[Fx.shockwave({ at: [0.5, 0.5], progress })]}><Scene /></Effects>"
+  },
+  {
+    "name": "Fx.displace",
+    "kind": "effect",
+    "one_line": "Push pixels around using the colours of a second picture",
+    "plain": ["bend the picture with another", "liquid text", "heat haze", "wobbly glass look"],
+    "technical": ["displacement map"],
+    "related": ["Fx.custom", "Fx.wave", "Fx.ripple"],
+    "example": "Fx.displace({ map: () => <Img src={noise} />, x: 30, y: 0 })"
+  },
+  {
+    "name": "transition:matte",
+    "kind": "transition",
+    "one_line": "Change scenes in the shape of your own picture or gradient",
+    "plain": ["wipe with my logo shape", "change scenes using a picture", "reveal through a gradient", "dark parts appear first"],
+    "technical": ["luma matte wipe", "gradient wipe"],
+    "related": ["transition:wipe", "transitionSeries", "Layer"],
+    "example": "transition: { type: \"matte\", matte: logo, softness: 0.1, durationInFrames: 20 }"
+  },
+  {
+    "name": "Fx.turbulentDisplace",
+    "kind": "effect",
+    "one_line": "Bend a layer with moving seeded noise",
+    "plain": ["wobbly edges", "shaky hand drawn look", "underwater wobble", "make text ripple and boil"],
+    "technical": ["turbulent displace", "noise displacement"],
+    "related": ["Fx.displace", "Fx.roughenEdges", "Fx.wave"],
+    "example": "Fx.turbulentDisplace({ amount: 20, size: 120, seed: 3 })"
+  },
+  {
+    "name": "Fx.roughenEdges",
+    "kind": "effect",
+    "one_line": "Break up the edges of a shape and leave the inside alone",
+    "plain": ["rough torn edges", "shaky hand drawn border", "jagged outline", "worn stamp look"],
+    "technical": ["roughen edges"],
+    "related": ["Fx.turbulentDisplace", "Fx.outline"],
+    "example": "Fx.roughenEdges({ amount: 8, seed: 3 })"
+  },
+  {
+    "name": "Fx.grow",
+    "kind": "effect",
+    "one_line": "Make a shape or text thicker",
+    "plain": ["make the shape fatter", "thicker letters", "expand the edges", "make it bigger around"],
+    "technical": ["dilate", "morphology"],
+    "related": ["Fx.shrink", "Fx.outline"],
+    "example": "Fx.grow(4)"
+  },
+  {
+    "name": "Fx.shrink",
+    "kind": "effect",
+    "one_line": "Make a shape or text thinner",
+    "plain": ["make the shape thinner", "thinner letters", "pull the edges in", "trim the fringe"],
+    "technical": ["erode", "matte choker"],
+    "related": ["Fx.grow", "Fx.chromaKey"],
+    "example": "Fx.shrink(4)"
+  },
+  {
+    "name": "Fx.outline",
+    "kind": "effect",
+    "one_line": "Draw a round border around whatever the layer shows",
+    "plain": ["sticker border", "white border around cutout", "outline around my picture", "stroke around text"],
+    "technical": ["alpha outline", "dilate"],
+    "related": ["Fx.edgeGlow", "Fx.grow", "Layer"],
+    "example": "Fx.outline({ width: 8, color: \"#ffffff\" })"
+  },
+  {
+    "name": "Fx.edgeGlow",
+    "kind": "effect",
+    "one_line": "Add a soft glow around whatever the layer shows",
+    "plain": ["glowing edge", "halo around the shape", "neon glow around cutout", "light around my logo"],
+    "technical": ["outer glow"],
+    "related": ["Fx.outline", "Fx.bloom"],
+    "example": "Fx.edgeGlow({ width: 24, color: \"#38bdf8\" })"
+  },
+  {
+    "name": "Fx.meshWarp",
+    "kind": "effect",
+    "one_line": "Bends a picture or layer by moving the points of a grid over it",
+    "plain": ["bend an image", "wobble a logo", "warp a picture", "make a flag wave", "stretch part of a photo"],
+    "technical": ["mesh warp", "grid deformation"],
+    "related": ["Fx.custom", "Fx.wave", "Fx.ripple", "Fx.swirl"],
+    "example": "<Effects chain={[Fx.meshWarp({ columns: 2, rows: 1, offsets: [[0, 0], [0, -20], [0, 0], [0, 0], [0, 20], [0, 0]] })]}><Img src=\"logo.png\" /></Effects>"
+  },
+  {
+    "name": "Fx.cdl",
+    "kind": "effect",
+    "one_line": "Grade shadows, middle and highlights per colour channel",
+    "plain": ["warmer shadows", "brighten only the shadows", "fix the colour", "make it less washed out", "change overall color balance", "warm up the shadows"],
+    "technical": ["lift gamma gain", "asc cdl", "slope offset power", "primary grade"],
+    "related": ["Fx.levels", "Fx.curves", "Fx.hsl", "Fx.temperature"],
+    "example": "<Effects chain={[Fx.cdl({ slope: [1.1, 1, 0.9], saturation: 1.1 })]}>...</Effects>"
+  },
+  {
+    "name": "Fx.curves",
+    "kind": "effect",
+    "one_line": "Reshape brightness or one colour channel with a tone curve",
+    "plain": ["add more punch", "lift dark areas", "film look contrast", "adjust brightness by hand"],
+    "technical": ["tone curve", "rgb curves", "s-curve"],
+    "related": ["Fx.levels", "Fx.lut", "Fx.cdl"],
+    "example": "<Effects chain={[Fx.curves({ master: [[0, 0], [0.25, 0.18], [0.75, 0.82], [1, 1]] })]}>...</Effects>"
+  },
+  {
+    "name": "Fx.hsl",
+    "kind": "effect",
+    "one_line": "Change only one range of colours, such as a blue sky",
+    "plain": ["change only the sky", "make the sky less blue", "remove one color", "recolor one thing", "keep only red"],
+    "technical": ["hsl secondary", "hue qualifier", "selective colour"],
+    "related": ["Fx.cdl", "Fx.hue", "Fx.saturate", "Fx.chromaKey"],
+    "example": "<Effects chain={[Fx.hsl({ hue: [190, 250], saturation: -0.6 })]}>...</Effects>"
+  },
+  {
+    "name": "Fx.key",
+    "kind": "effect",
+    "one_line": "Remove a green or blue screen and its glow",
+    "plain": ["remove the green screen", "fix green edges", "cut out the background colour", "green glow on my hair"],
+    "technical": ["chroma key", "despill", "keying"],
+    "related": ["Fx.chromaKey", "Fx.lumaKey", "Fx.matteChoke"],
+    "example": "<Effects chain={[Fx.key({ color: \"#00ff00\" })]}>...</Effects>"
+  },
+  {
+    "name": "Fx.lumaKey",
+    "kind": "effect",
+    "one_line": "Remove pixels by how dark or bright they are",
+    "plain": ["remove the black background", "make black see through", "drop the dark parts", "hide the white background"],
+    "technical": ["luma key", "luminance key"],
+    "related": ["Fx.key", "Fx.matteChoke"],
+    "example": "<Effects chain={[Fx.lumaKey({ high: 0.2 })]}>...</Effects>"
+  },
+  {
+    "name": "Fx.matteChoke",
+    "kind": "effect",
+    "one_line": "Shrink, grow or soften the edge of a cut-out",
+    "plain": ["clean up the edges", "remove the thin outline", "soften the cut out edge", "make the cut out smaller"],
+    "technical": ["matte choke", "feather", "erode and dilate"],
+    "related": ["Fx.key", "Fx.lumaKey"],
+    "example": "<Effects chain={[Fx.key(), Fx.matteChoke({ shrink: 1, feather: 1 })]}>...</Effects>"
   }
 ]

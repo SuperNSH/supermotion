@@ -237,9 +237,9 @@
     "name": "LaptopFrame",
     "kind": "component",
     "one_line": "Laptop mockup frame with children shown on its screen.",
-    "plain": ["show my app on a laptop", "macbook mockup", "put a screenshot in a computer", "product on a notebook screen"],
-    "technical": ["laptop mockup", "device frame"],
-    "related": ["PhoneFrame", "BrowserFrame", "PictureInPicture"],
+    "plain": ["show my app on a laptop", "macbook mockup", "put a screenshot in a computer", "product on a notebook screen", "scroll a page on a laptop", "show my website scrolling", "laptop screen moving down", "demo my website on screen"],
+    "technical": ["laptop mockup", "device frame", "scroll-through mockup", "scrolly inside laptopframe"],
+    "related": ["PhoneFrame", "BrowserFrame", "PictureInPicture", "Scrolly"],
     "example": "<LaptopFrame><Badge label=\"Live\" /></LaptopFrame>"
   },
   {
@@ -300,9 +300,9 @@
     "name": "MapRoute",
     "kind": "component",
     "one_line": "Route drawn between two longitude and latitude points as a great circle or arc with a plane or dot; goes inside WorldMap or Globe.",
-    "plain": ["plane flying between two cities", "line showing my trip", "animated journey on a map", "from new york to london"],
-    "technical": ["flight path", "great-circle route"],
-    "related": ["MapPin", "Globe", "greatCircle"],
+    "plain": ["plane flying between two cities", "line showing my trip", "animated journey on a map", "from new york to london", "draw my trip on a map", "show my running route", "line through several cities", "animate a road trip"],
+    "technical": ["flight path", "great-circle route", "polyline", "gps track", "great-circle path"],
+    "related": ["MapPin", "Globe", "greatCircle", "parseGpx", "WorldMap"],
     "example": "<WorldMap><MapRoute from={[-74,40.7]} to={[-0.12,51.5]} curve=\"great-circle\" marker=\"plane\" /></WorldMap>"
   },
   {
@@ -399,9 +399,9 @@
     "name": "PhoneFrame",
     "kind": "component",
     "one_line": "Phone mockup frame with children shown inside the screen.",
-    "plain": ["show my app on a phone", "iphone mockup", "put a screenshot in a mobile", "vertical screen inside a handset"],
-    "technical": ["phone mockup", "device frame"],
-    "related": ["LaptopFrame", "BrowserFrame", "PictureInPicture"],
+    "plain": ["show my app on a phone", "iphone mockup", "put a screenshot in a mobile", "vertical screen inside a handset", "phone with a notch", "phone with a camera hole", "android style phone", "pill shaped camera cutout"],
+    "technical": ["phone mockup", "device frame", "notch", "dynamic island", "punch-hole camera"],
+    "related": ["LaptopFrame", "BrowserFrame", "PictureInPicture", "TabletFrame"],
     "example": "<PhoneFrame><Badge label=\"Live\" /></PhoneFrame>"
   },
   {
@@ -1231,5 +1231,356 @@
     "technical": ["chapter slate", "section divider slate"],
     "related": ["TitleCard", "cli:add"],
     "example": "supermotion add chapter-card; <ChapterCard number={2} title=\"Setting up the project\" />"
+  },
+  {
+    "name": "price-tag",
+    "kind": "component",
+    "one_line": "Registry item: an old price struck through, then the new price pops.",
+    "plain": ["show a sale price", "cross out the old price", "was and now price", "how much it costs"],
+    "technical": ["strikethrough pricing", "anchor price"],
+    "related": ["sale-burst", "spec-row"],
+    "example": "<PriceTag label=\"Today only\" was=\"$120\" price=\"$79\" />"
+  },
+  {
+    "name": "sale-burst",
+    "kind": "component",
+    "one_line": "Registry item: a discount badge as a starburst, a ribbon or a corner sash.",
+    "plain": ["sale badge", "fifty percent off sticker", "discount flash", "ribbon in the corner"],
+    "technical": ["starburst", "sale flash", "corner ribbon", "offer badge"],
+    "related": ["price-tag"],
+    "example": "<SaleBurst text=\"50%\" caption=\"off\" />"
+  },
+  {
+    "name": "photo-card",
+    "kind": "component",
+    "one_line": "Registry item: a photo with a caption as a tilted polaroid or a framed card.",
+    "plain": ["show a photo with a caption", "polaroid picture", "tilted snapshot", "framed picture"],
+    "technical": ["polaroid", "ken burns zoom"],
+    "related": ["photo-grid"],
+    "example": "<PhotoCard src=\"data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='800' height='600'><rect width='800' height='600' fill='skyblue'/><circle cx='600' cy='170' r='80' fill='gold'/><path d='M0 600L260 300L520 600zM300 600L560 360L800 600z' fill='darkslategray'/></svg>\" caption=\"Summer\" />"
+  },
+  {
+    "name": "photo-grid",
+    "kind": "component",
+    "one_line": "Registry item: a collage of 2 to 6 photos that rearranges between layouts.",
+    "plain": ["photo collage", "show several pictures at once", "pictures that move around", "holiday photo wall"],
+    "technical": ["collage", "mosaic layout", "contact sheet"],
+    "related": ["photo-card"],
+    "example": "<PhotoGrid photos={[\"data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='800' height='600'><rect width='800' height='600' fill='skyblue'/><circle cx='600' cy='170' r='80' fill='gold'/><path d='M0 600L260 300L520 600zM300 600L560 360L800 600z' fill='darkslategray'/></svg>\", \"data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='800' height='600'><rect width='800' height='600' fill='salmon'/><circle cx='600' cy='170' r='80' fill='gold'/><path d='M0 600L260 300L520 600zM300 600L560 360L800 600z' fill='darkslategray'/></svg>\", \"data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='800' height='600'><rect width='800' height='600' fill='seagreen'/><circle cx='600' cy='170' r='80' fill='gold'/><path d='M0 600L260 300L520 600zM300 600L560 360L800 600z' fill='darkslategray'/></svg>\"]} caption=\"Summer\" />"
+  },
+  {
+    "name": "spec-row",
+    "kind": "component",
+    "one_line": "Registry item: icons with numbers, such as beds, baths and floor size.",
+    "plain": ["beds and baths", "house details with icons", "key facts in a row", "size and rooms"],
+    "technical": ["spec strip", "feature icons", "property specs"],
+    "related": ["price-tag"],
+    "example": "<SpecRow specs={[{ icon: \"bed\", value: 3, label: \"Beds\" }, { icon: \"bath\", value: 2, label: \"Baths\" }, { icon: \"area\", value: 120, label: \"m²\" }]} />"
+  },
+  {
+    "name": "TextBox",
+    "kind": "component",
+    "one_line": "One rounded background shape that follows the width of each line of text.",
+    "plain": ["highlight behind each line", "rounded box behind my words", "caption with a background", "social video text style", "colour block behind text"],
+    "technical": ["rounded text background", "per-line box", "text highlight box"],
+    "related": ["HighlightText", "Captions", "FitText"],
+    "example": "<TextBox text=\"Two lines\\nof text\" radius={16} padding={12} />"
+  },
+  {
+    "name": "TabletFrame",
+    "kind": "component",
+    "one_line": "A tablet around your content, wide or tall to match the video.",
+    "plain": ["put my app on a tablet", "show it on an ipad", "tablet picture around my screen", "tablet preview of the app"],
+    "technical": ["device mockup", "device frame", "tablet mockup"],
+    "related": ["PhoneFrame", "LaptopFrame", "BrowserFrame"],
+    "example": "<TabletFrame><Badge label=\"Live\" /></TabletFrame>"
+  },
+  {
+    "name": "bg-grid",
+    "kind": "component",
+    "one_line": "Registry item: drifting line or dot pattern behind your content, looping with no jump.",
+    "plain": ["grid behind the text", "dotted background", "moving pattern backdrop", "checkered background that moves", "honeycomb background"],
+    "technical": ["procedural background", "seamless loop", "tiling pattern"],
+    "related": ["bg-floor-grid", "DotGrid"],
+    "example": "<BgGrid variant=\"dots\" />"
+  },
+  {
+    "name": "bg-floor-grid",
+    "kind": "component",
+    "one_line": "Registry item: grid floor running to a glowing horizon, looping with no jump.",
+    "plain": ["grid floor going into the distance", "retro neon floor", "moving floor background", "lines running to the horizon"],
+    "technical": ["perspective grid", "synthwave horizon"],
+    "related": ["bg-grid"],
+    "example": "<BgFloorGrid />"
+  },
+  {
+    "name": "bg-streaks",
+    "kind": "component",
+    "one_line": "Registry item: falling meteors, sweeping light beams or speed lines, looping with no jump.",
+    "plain": ["shooting stars in the background", "spotlight beams moving", "anime speed lines", "streaks of light flying past"],
+    "technical": ["meteor effect", "light beams", "speed lines"],
+    "related": ["bg-grid", "LightRays", "Starfield"],
+    "example": "<BgStreaks variant=\"beams\" />"
+  },
+  {
+    "name": "bg-flow",
+    "kind": "component",
+    "one_line": "Registry item: slow liquid colour: folded silk, liquid metal or swirling paint, looping with no jump.",
+    "plain": ["rippling silk cloth", "liquid metal backdrop", "slow swirling colours", "melting paint background", "moving colour backdrop"],
+    "technical": ["domain warping", "procedural shader", "seamless loop"],
+    "related": ["bg-grid", "MeshGradient", "NoiseFill"],
+    "example": "<BgFlow variant=\"silk\" />"
+  },
+  {
+    "name": "bg-topo",
+    "kind": "component",
+    "one_line": "Registry item: drifting contour lines like a map, looping with no jump.",
+    "plain": ["lines like a map", "mountain map background", "wavy contour lines", "terrain lines moving"],
+    "technical": ["topographic contours", "isolines"],
+    "related": ["bg-flow", "bg-grid"],
+    "example": "<BgTopo />"
+  },
+  {
+    "name": "bg-rings",
+    "kind": "component",
+    "one_line": "Registry item: rings rippling out from the middle, or a sweeping radar.",
+    "plain": ["circles spreading out", "radar screen background", "water ripple rings", "sonar sweep"],
+    "technical": ["concentric rings", "radar sweep"],
+    "related": ["bg-grid", "click-ripple"],
+    "example": "<BgRings variant=\"radar\" />"
+  },
+  {
+    "name": "bg-bokeh",
+    "kind": "component",
+    "one_line": "Registry item: soft out-of-focus lights drifting, looping with no jump.",
+    "plain": ["blurry lights background", "fuzzy drifting lights", "floating soft circles", "dreamy light dots"],
+    "technical": ["defocused highlights"],
+    "related": ["bg-flow", "bg-streaks"],
+    "example": "<BgBokeh />"
+  },
+  {
+    "name": "kinetic-stack",
+    "kind": "component",
+    "one_line": "Registry item: words stack into a block, one per beat, each as wide as the column.",
+    "plain": ["words stacking up", "one word per beat", "big words build up", "text block that grows"],
+    "technical": ["word stack"],
+    "related": ["headline-slam", "title-lockup"],
+    "example": "<KineticStack words={[\"Make\", \"videos\", \"from\", \"code\"]} />"
+  },
+  {
+    "name": "spotlight-steps",
+    "kind": "component",
+    "one_line": "Registry item: dims everything but one area, then moves the light to the next.",
+    "plain": ["highlight one part then another", "dim the rest", "guided tour of screenshot", "move a spotlight around"],
+    "technical": ["spotlight", "coach marks", "focus steps"],
+    "related": ["callout-circle", "zoom-callout", "Spotlight"],
+    "example": "<SpotlightSteps areas={[{ x: 0.1, y: 0.2, width: 0.3, height: 0.2, label: \"Start here\" }, { x: 0.55, y: 0.55, width: 0.3, height: 0.2 }]} everyFrames={30} />"
+  },
+  {
+    "name": "logo-sting",
+    "kind": "component",
+    "one_line": "Registry item: a short logo animation with a name: drawn, assembled, flashed or ringed.",
+    "plain": ["animate my logo", "short intro for brand", "logo reveal", "opening with our name"],
+    "technical": ["ident", "bumper"],
+    "related": ["LogoReveal", "cta-lockup"],
+    "example": "<LogoSting name=\"Northwind\" />"
+  },
+  {
+    "name": "follow-card",
+    "kind": "component",
+    "one_line": "Registry item: avatar, name and handle with a follow button that gets pressed.",
+    "plain": ["ask people to follow", "follow me ending", "press the follow button", "profile card with button"],
+    "technical": ["follow call to action", "profile card"],
+    "related": ["outro-grid", "cta-lockup"],
+    "example": "<FollowCard name=\"Ada Okafor\" handle=\"@ada\" />"
+  },
+  {
+    "name": "outro-grid",
+    "kind": "component",
+    "one_line": "Registry item: an end screen with slots for the next videos and a subscribe button.",
+    "plain": ["end of video screen", "show other videos", "subscribe at the end", "watch next screen"],
+    "technical": ["end screen"],
+    "related": ["follow-card", "cta-lockup", "EndScreen"],
+    "example": "<OutroGrid videos={[{ title: \"Part two\" }, { title: \"Start here\" }]} />"
+  },
+  {
+    "name": "ai-chat",
+    "kind": "component",
+    "one_line": "Registry item: a prompt is typed, sent, and the answer streams in word by word",
+    "plain": ["chat with a robot", "someone asks an ai", "typing a question and answer", "show a chatbot replying"],
+    "technical": ["chat interface", "streaming response"],
+    "related": ["agent-run"],
+    "example": "<AiChat prompt=\"Plan my week\" answer=\"Start with the report, then block two hours for review.\" />"
+  },
+  {
+    "name": "agent-run",
+    "kind": "component",
+    "one_line": "Registry item: steps of a task turn from waiting to running to done",
+    "plain": ["steps being ticked off", "show work getting done", "checklist that completes itself", "progress of a job"],
+    "technical": ["agent trace", "task runner"],
+    "related": ["ai-chat", "toast-stack"],
+    "example": "<AgentRun title=\"Release\" steps={[{ label: \"Build\" }, { label: \"Test\" }, { label: \"Publish\" }]} />"
+  },
+  {
+    "name": "file-tree",
+    "kind": "component",
+    "one_line": "Registry item: folders open one by one until a file is highlighted",
+    "plain": ["show where a file is", "folders opening", "list of project files", "point at one file"],
+    "technical": ["file explorer", "directory tree"],
+    "related": ["agent-run"],
+    "example": "<FileTree paths={[\"src/app/main.ts\", \"src/readme.md\"]} highlight=\"src/app/main.ts\" />"
+  },
+  {
+    "name": "bento-grid",
+    "kind": "component",
+    "one_line": "Registry item: two to six unequal feature tiles that arrive in turn",
+    "plain": ["boxes of different sizes", "feature overview tiles", "grid of highlights", "show several things at once"],
+    "technical": ["feature grid"],
+    "related": ["feature-list", "pricing-cards"],
+    "example": "<BentoGrid tiles={[{ title: \"Fast\", stat: \"4x\" }, { title: \"Small\" }, { title: \"Safe\", body: \"No surprises\" }]} />"
+  },
+  {
+    "name": "feature-list",
+    "kind": "component",
+    "one_line": "Registry item: rows of icon, title and line that slide in one after another",
+    "plain": ["list of what it does", "points with little icons", "benefits one by one", "bullet list with pictures"],
+    "technical": ["staggered list"],
+    "related": ["bento-grid"],
+    "example": "<FeatureList heading=\"Why it works\" features={[{ title: \"Offline\", line: \"Works anywhere\" }, { title: \"Quick\" }]} />"
+  },
+  {
+    "name": "pricing-cards",
+    "kind": "component",
+    "one_line": "Registry item: two or three plans side by side with one raised",
+    "plain": ["show the prices", "compare plans", "what it costs", "free and paid side by side"],
+    "technical": ["pricing table", "tier cards"],
+    "related": ["bento-grid", "cta-lockup"],
+    "example": "<PricingCards plans={[{ name: \"Free\", price: \"$0\", features: [\"One user\"] }, { name: \"Team\", price: \"$12\", period: \"month\", features: [\"Ten users\"] }]} />"
+  },
+  {
+    "name": "toast-stack",
+    "kind": "component",
+    "one_line": "Registry item: notifications arrive and push the older ones down",
+    "plain": ["pop up messages", "notifications piling up", "alerts coming in", "phone buzzing with messages"],
+    "technical": ["toast notifications", "notification stack"],
+    "related": ["agent-run"],
+    "example": "<ToastStack toasts={[{ title: \"Build passed\" }, { title: \"New comment\", body: \"Looks good\" }]} />"
+  },
+  {
+    "name": "search-type",
+    "kind": "component",
+    "one_line": "Registry item: a search field types a question and results appear under it",
+    "plain": ["typing in a search box", "show search results", "looking something up", "search bar with suggestions"],
+    "technical": ["search autocomplete", "typeahead"],
+    "related": ["ai-chat"],
+    "example": "<SearchType query=\"quiet hours\" results={[{ title: \"Quiet hours\", detail: \"Settings\" }, { title: \"Focus schedules\", detail: \"Help page\" }]} />"
+  },
+  {
+    "name": "toggle-settings",
+    "kind": "component",
+    "one_line": "Registry item: a settings list whose switches flip on one after another",
+    "plain": ["switches turning on", "show the settings screen", "turn features on", "options being enabled"],
+    "technical": ["toggle switch", "settings panel"],
+    "related": ["feature-list"],
+    "example": "<ToggleSettings title=\"Settings\" settings={[{ label: \"Sync\" }, { label: \"Alerts\", detail: \"Only urgent ones\" }, { label: \"Beta\", on: false }]} />"
+  },
+  {
+    "name": "diff-view",
+    "kind": "component",
+    "one_line": "Registry item: lines of text are marked as removed and new lines open in",
+    "plain": ["show what changed", "before and after text", "lines removed and added", "code change"],
+    "technical": ["unified diff"],
+    "related": ["file-tree"],
+    "example": "<DiffView title=\"config.ts\" lines={[\" const app = {\", \"-  retries: 1,\", \"+  retries: 3,\", \" };\"]} />"
+  },
+  {
+    "name": "node-beam",
+    "kind": "component",
+    "one_line": "Registry item: boxes joined by lines with light travelling along them",
+    "plain": ["boxes connected by lines", "show how things connect", "data flowing between services", "diagram with moving light"],
+    "technical": ["node graph", "animated beam"],
+    "related": ["orbit-icons"],
+    "example": "<NodeBeam sources={[\"Web\", \"Phone\"]} hub=\"API\" targets={[\"Store\", \"Queue\"]} />"
+  },
+  {
+    "name": "orbit-icons",
+    "kind": "component",
+    "one_line": "Registry item: small icons circle around a name in the middle",
+    "plain": ["icons spinning around", "things around a centre", "works with many tools", "circling logos"],
+    "technical": ["orbit animation", "orbiting icons"],
+    "related": ["node-beam"],
+    "example": "<OrbitIcons center=\"Core\" />"
+  },
+  {
+    "name": "card-stack",
+    "kind": "component",
+    "one_line": "Registry item: cards come to the front one after another",
+    "plain": ["deck of cards", "flip through cards", "one card at a time", "swipe cards away"],
+    "technical": ["card carousel"],
+    "related": ["carousel"],
+    "example": "<CardStack cards={[{ title: \"Plan\", body: \"Write it down\" }, { title: \"Build\" }, { title: \"Ship\" }]} />"
+  },
+  {
+    "name": "carousel",
+    "kind": "component",
+    "one_line": "Registry item: a row or ring of pictures that turns one step at a time",
+    "plain": ["sliding row of pictures", "spinning gallery", "show several photos", "rotating cards"],
+    "technical": ["coverflow"],
+    "related": ["card-stack"],
+    "example": "<Carousel slides={[{ title: \"One\" }, { title: \"Two\" }, { title: \"Three\" }]} />"
+  },
+  {
+    "name": "post-card",
+    "kind": "component",
+    "one_line": "Registry item: a post with its counts ticking up",
+    "plain": ["show a social post", "likes going up", "quote what someone wrote", "a post going viral"],
+    "technical": ["social post card", "engagement counter"],
+    "related": ["comment-thread"],
+    "example": "<PostCard author=\"Ada Okafor\" handle=\"@ada\" text=\"Shipped the new build today.\" likes={1280} replies={42} reposts={96} />"
+  },
+  {
+    "name": "comment-thread",
+    "kind": "component",
+    "one_line": "Registry item: a comment and its replies appearing one by one",
+    "plain": ["show the comments", "people replying", "a conversation under a post", "what people said"],
+    "technical": ["nested replies"],
+    "related": ["post-card"],
+    "example": "<CommentThread comment={{ author: \"Ada\", text: \"Is this live yet?\" }} replies={[{ author: \"Ben\", text: \"Since this morning.\" }]} />"
+  },
+  {
+    "name": "rating-stars",
+    "kind": "component",
+    "one_line": "Registry item: stars filling up to a score",
+    "plain": ["five star review", "stars filling up", "show the rating", "how good people say it is"],
+    "technical": ["star rating", "review score"],
+    "related": ["big-stat"],
+    "example": "<RatingStars score={4.8} count={1280} />"
+  },
+  {
+    "name": "logo-wall",
+    "kind": "component",
+    "one_line": "Registry item: customer names or logos in a grid or moving rows",
+    "plain": ["who uses us", "customer logos", "trusted by these companies", "sponsor names scrolling"],
+    "technical": ["social proof marquee"],
+    "related": ["avatar-cluster"],
+    "example": "<LogoWall heading=\"Trusted by\" logos={[{ name: \"Northwind\" }, { name: \"Lumen\" }, { name: \"Harbor\" }, { name: \"Quill\" }]} />"
+  },
+  {
+    "name": "avatar-cluster",
+    "kind": "component",
+    "one_line": "Registry item: overlapping faces with a count of the rest",
+    "plain": ["row of faces", "join many others", "people in the team", "how many signed up"],
+    "technical": ["avatar stack", "facepile"],
+    "related": ["logo-wall"],
+    "example": "<AvatarCluster people={[{ name: \"Ada Okafor\" }, { name: \"Ben Ito\" }, { name: \"Cleo Marsh\" }]} more={240} caption=\"builders joined\" />"
+  },
+  {
+    "name": "big-stat",
+    "kind": "component",
+    "one_line": "Registry item: one huge number with a label and a change arrow",
+    "plain": ["one huge number", "show a big figure", "growth percentage with arrow", "how much it went up"],
+    "technical": ["stat callout", "kpi counter"],
+    "related": ["rating-stars"],
+    "example": "<BigStat value={98} suffix=\"%\" label=\"of builds pass\" change={12} />"
   }
 ]

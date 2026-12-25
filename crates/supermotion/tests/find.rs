@@ -45,6 +45,12 @@ fn blind_requests_keep_their_floor() {
     assert!(first >= 41 && three >= 52, "top1 {first}, top3 {three}, missed:\n{}", missed.join("\n"));
 }
 
+#[test]
+fn every_newer_feature_is_found_by_plain_words() {
+    let (_, three, missed) = score("queries-features.json");
+    assert_eq!((three, missed), (30, Vec::new()));
+}
+
 fn run(arguments: &[&str]) -> (Option<i32>, String) {
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_supermotion"))
         .arg("find")

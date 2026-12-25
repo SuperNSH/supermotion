@@ -3832,5 +3832,473 @@
     "technical": ["tube object id"],
     "related": ["Scene3D.output", "Tube3D"],
     "example": "<Tube3D path={[[-1, 0, 0], [0, 1, 0], [1, 0, 0]]} radius={0.1} objectId={1} />"
+  },
+  {
+    "name": "Light.shadowSamples",
+    "kind": "setting",
+    "one_line": "Soft shadows from a rectArea light panel",
+    "plain": ["soft shadows", "product photo shadows", "studio softbox shadow", "blurry shadow edges", "shadow from a window"],
+    "technical": ["area light shadows", "penumbra", "rect area shadows"],
+    "related": ["Light", "Scene3D.shadows"],
+    "example": "<Light type=\"rectArea\" width={3} height={2} position={[2, 4, 2]} shadowSamples={8} />"
+  },
+  {
+    "name": "sunDirection",
+    "kind": "function",
+    "one_line": "Point a light at where the sky's sun is.",
+    "plain": ["aim the sun", "sun shadow direction", "match light to sky", "where the sun is"],
+    "technical": ["solar elevation and azimuth"],
+    "related": ["recipe:physical-sky", "Light"],
+    "example": "<Light type=\"directional\" position={sunDirection(12, 200)} target={[0, 0, 0]} />"
+  },
+  {
+    "name": "material.projection",
+    "kind": "setting",
+    "one_line": "Wrap a texture on a 3D shape that has no UVs, with projection triplanar and projectionScale.",
+    "plain": ["stone texture without stretching", "texture on a custom shape", "pattern sticks to the object", "wrap picture around 3d shape"],
+    "technical": ["triplanar projection", "box mapping", "projection scale"],
+    "related": ["Sdf3D", "CustomMesh3D", "Mesh"],
+    "example": "<Sdf3D node={sdf.box([2,2,2])} material={{ map: \"stone.png\", projection: \"triplanar\", projectionScale: 2 }} />"
+  },
+  {
+    "name": "Light.map",
+    "kind": "setting",
+    "one_line": "A spot light throws an image on the scene, such as window blinds or leaf shadows.",
+    "plain": ["window blinds shadow", "leaf shadow on wall", "project picture with light", "water light on floor"],
+    "technical": ["gobo", "light cookie", "caustics", "projector"],
+    "related": ["Light", "svgTexture"],
+    "example": "<Light type=\"spot\" position={[0,4,0]} map=\"caustics\" mapTime={frame() / 30} />"
+  },
+  {
+    "name": "material.projectionScale",
+    "kind": "setting",
+    "one_line": "The size of one copy of a triplanar texture, in the mesh's own units.",
+    "plain": ["make the texture bigger", "make the pattern smaller", "repeat stone texture more", "size of wrapped picture"],
+    "technical": ["texture scale", "triplanar projection"],
+    "related": ["material.projection"],
+    "example": "material={{ map: \"stone.png\", projection: \"triplanar\", projectionScale: 2 }}"
+  },
+  {
+    "name": "Light.mapTime",
+    "kind": "setting",
+    "one_line": "Moves the built-in caustics pattern; give it seconds.",
+    "plain": ["make water light move", "animate pool light", "moving light on floor", "ripple light speed"],
+    "technical": ["caustics time"],
+    "related": ["Light.map"],
+    "example": "<Light type=\"spot\" map=\"caustics\" mapTime={frame() / 30} />"
+  },
+  {
+    "name": "Scene3D.quality",
+    "kind": "setting",
+    "one_line": "Render a 3D scene in slower realistic mode with bounced light and real glass.",
+    "plain": ["realistic render", "ray traced", "bounced light", "real glass", "photo like 3d"],
+    "technical": ["path tracing", "global illumination", "monte carlo"],
+    "related": ["Scene3D", "Light"],
+    "example": "<Scene3D width={1920} height={1080} camera={{ position: [0, 1, 5], target: [0, 0, 0], fov: 35 }} quality={{ mode: \"path\", samples: 64 }}><Mesh geometry=\"box\" /></Scene3D>"
+  },
+  {
+    "name": "Mesh.baked",
+    "kind": "component",
+    "one_line": "Moves one mesh or model by one item of a baked pose track.",
+    "plain": ["make one object fall", "follow a saved motion", "move a model by physics", "play back one body"],
+    "technical": ["rigid body pose", "baked transform"],
+    "related": ["useBake"],
+    "example": "const pile = useBake(\"pile\");\n<Mesh geometry=\"sphere\" baked={pile.transform(\"balls\", 0, frame())} />"
+  },
+  {
+    "name": "useBake",
+    "kind": "function",
+    "one_line": "Reads a simulation the composition declares in bakes and runs before frame 0: poses, instances and events.",
+    "plain": ["save a simulation", "things that pile up", "same motion every time", "sound when something hits", "slow effect, render once", "many falling boxes", "play back a simulation", "copies that follow physics", "play a sound on impact", "know when things collide", "sync audio to the motion", "run the motion once"],
+    "technical": ["bake", "baked track", "simulation cache", "event list", "deterministic replay", "baked pose track", "collision events"],
+    "related": ["Composition", "Mesh", "Audio", "Sequence"],
+    "example": "const pile = useBake(\"pile\"); const hits = pile.events({ kind: \"hit\" });"
+  },
+  {
+    "name": "physics",
+    "kind": "function",
+    "one_line": "Rigid bodies that fall, collide and pile up, baked once and replayed.",
+    "plain": ["things fall and pile up", "make objects drop and bounce", "dominoes falling over", "boxes collide and tumble", "real looking gravity", "sound when things hit", "clack on every bounce", "play sound on impact", "time effects to collisions", "swinging pendulum", "door that swings open", "chain or rope tie", "spinning wheel with motor", "push things with a paddle", "object that moves on rails", "sweep the pile away", "animated object hits others", "sounds for flat collisions", "clicks timed to flat impacts", "collision times in screen pixels", "two dimensional hit timing"],
+    "technical": ["rigid body", "collision", "gravity", "restitution", "friction", "continuous collision detection", "rapier", "contact event", "collision event", "closing speed", "joint", "hinge", "constraint", "motor", "kinematic body", "keyframed collider", "2d rigid body", "planar constraint"],
+    "related": ["useBake", "Mesh.baked", "Audio"],
+    "example": "bakes={() => ({ pile: physics({ ground: true, bodies: { ball: { shape: \"sphere\", radius: 0.5, positions: [0, 3, 0] } } }) })}"
+  },
+  {
+    "name": "catenary",
+    "kind": "function",
+    "one_line": "Points of a rope hanging between two ends, with no simulation.",
+    "plain": ["hanging rope or cable", "sagging wire between poles", "draw a drooping line", "swaying string of lights"],
+    "technical": ["hanging chain", "damped sway"],
+    "related": ["ropePath", "Tube3D", "Path", "physics"],
+    "example": "<Tube3D path={catenary([-2, 2, 0], [2, 2, 0], { length: 6, segments: 40 })} radius={0.08} />"
+  },
+  {
+    "name": "material.bumpMap",
+    "kind": "setting",
+    "one_line": "Fakes raised detail from a grey height picture.",
+    "plain": ["fake relief", "raised pattern on surface", "stone feels bumpy", "emboss a logo"],
+    "technical": ["bump map", "height map"],
+    "related": ["material.bumpScale", "material.normalMap"],
+    "example": "material={{ bumpMap: 'bricks.png', bumpScale: 4 }}"
+  },
+  {
+    "name": "material.bumpScale",
+    "kind": "setting",
+    "one_line": "Sets how tall the bumps of a bump map look.",
+    "plain": ["deeper bumps", "stronger relief", "flatten the bumps", "sink the pattern in"],
+    "technical": ["bump strength"],
+    "related": ["material.bumpMap"],
+    "example": "material={{ bumpMap: 'bricks.png', bumpScale: 4 }}"
+  },
+  {
+    "name": "Mesh.decals",
+    "kind": "setting",
+    "one_line": "Sticks pictures onto the surface of a mesh.",
+    "plain": ["sticker on product", "logo wrap on object", "put a label on it", "print on a 3d surface"],
+    "technical": ["projected decal"],
+    "related": ["Mesh", "material.map"],
+    "example": "const logo = \"assets/logo.png\";\n<Mesh geometry=\"sphere\" decals={[{ map: logo, position: [0, 0, 1], size: [0.8, 0.6, 1] }]} />"
+  },
+  {
+    "name": "Scene3D.godRays",
+    "kind": "setting",
+    "one_line": "Adds light beams that objects cut into.",
+    "plain": ["sun beams", "light shining through", "rays behind the logo", "shafts of light"],
+    "technical": ["crepuscular rays", "volumetric light scattering"],
+    "related": ["Scene3D", "Light", "Scene3D.bloom"],
+    "example": "<Scene3D width={1920} height={1080} camera={{ position: [0, 1, 5], target: [0, 0, 0], fov: 35 }} background=\"#0f172a\" godRays={{ position: [0, 3, -40], intensity: 4 }}><Mesh geometry=\"box\" /></Scene3D>"
+  },
+  {
+    "name": "godRays.position",
+    "kind": "setting",
+    "one_line": "Says where the light behind the beams is.",
+    "plain": ["where the sun is", "move the light beams", "beam starting point", "source of the rays"],
+    "technical": ["light position"],
+    "related": ["Scene3D.godRays"],
+    "example": "<Scene3D width={1920} height={1080} camera={{ position: [0, 1, 5], target: [0, 0, 0], fov: 35 }} background=\"#0f172a\" godRays={{ position: [0, 3, -40] }}><Mesh geometry=\"box\" /></Scene3D>"
+  },
+  {
+    "name": "godRays.intensity",
+    "kind": "setting",
+    "one_line": "Sets how bright the light beams are.",
+    "plain": ["brighter sun beams", "stronger light rays", "fainter beams", "beam brightness"],
+    "technical": ["scattering intensity"],
+    "related": ["Scene3D.godRays"],
+    "example": "<Scene3D width={1920} height={1080} camera={{ position: [0, 1, 5], target: [0, 0, 0], fov: 35 }} background=\"#0f172a\" godRays={{ position: [0, 3, -40], intensity: 4 }}><Mesh geometry=\"box\" /></Scene3D>"
+  },
+  {
+    "name": "godRays.decay",
+    "kind": "setting",
+    "one_line": "Sets how quickly the beams fade out.",
+    "plain": ["longer light beams", "shorter sun rays", "beam length", "rays fade sooner"],
+    "technical": ["radial blur decay"],
+    "related": ["Scene3D.godRays"],
+    "example": "<Scene3D width={1920} height={1080} camera={{ position: [0, 1, 5], target: [0, 0, 0], fov: 35 }} background=\"#0f172a\" godRays={{ position: [0, 3, -40], decay: 0.9 }}><Mesh geometry=\"box\" /></Scene3D>"
+  },
+  {
+    "name": "godRays.samples",
+    "kind": "setting",
+    "one_line": "Sets how smooth the light beams are.",
+    "plain": ["smoother light beams", "beams look striped", "better quality rays", "faster sun beams"],
+    "technical": ["ray march steps"],
+    "related": ["Scene3D.godRays"],
+    "example": "<Scene3D width={1920} height={1080} camera={{ position: [0, 1, 5], target: [0, 0, 0], fov: 35 }} background=\"#0f172a\" godRays={{ position: [0, 3, -40], samples: 64 }}><Mesh geometry=\"box\" /></Scene3D>"
+  },
+  {
+    "name": "dof.blades",
+    "kind": "setting",
+    "one_line": "Turns blurred points of light into polygons.",
+    "plain": ["hexagon blur lights", "shaped background lights", "pentagon light dots", "many sided light dots"],
+    "technical": ["aperture blades", "bokeh shape"],
+    "related": ["Scene3D.dof", "dof.bladeRotation"],
+    "example": "<Scene3D width={1920} height={1080} camera={{ position: [0, 1, 5], target: [0, 0, 0], fov: 35 }} dof={{ focusDistance: 5, aperture: 0.8, blades: 6 }}><Mesh geometry=\"box\" /></Scene3D>"
+  },
+  {
+    "name": "dof.bladeRotation",
+    "kind": "setting",
+    "one_line": "Turns the shape of blurred lights.",
+    "plain": ["rotate the hexagons", "turn blur shapes", "tilt light dots", "spin the bokeh"],
+    "technical": ["aperture rotation"],
+    "related": ["dof.blades"],
+    "example": "<Scene3D width={1920} height={1080} camera={{ position: [0, 1, 5], target: [0, 0, 0], fov: 35 }} dof={{ focusDistance: 5, aperture: 0.8, blades: 6, bladeRotation: 30 }}><Mesh geometry=\"box\" /></Scene3D>"
+  },
+  {
+    "name": "dof.squeeze",
+    "kind": "setting",
+    "one_line": "Makes blurred lights tall ovals.",
+    "plain": ["oval blur lights", "movie lens look", "stretched light dots", "cinema style blur"],
+    "technical": ["anamorphic bokeh"],
+    "related": ["dof.blades", "Scene3D.dof"],
+    "example": "<Scene3D width={1920} height={1080} camera={{ position: [0, 1, 5], target: [0, 0, 0], fov: 35 }} dof={{ focusDistance: 5, aperture: 0.8, squeeze: 2 }}><Mesh geometry=\"box\" /></Scene3D>"
+  },
+  {
+    "name": "Water3D",
+    "kind": "component",
+    "one_line": "Makes a moving 3D sea that mirrors the sky.",
+    "plain": ["ocean waves", "moving lake surface", "sea under a sunset", "rolling water"],
+    "technical": ["gerstner waves", "ocean surface"],
+    "related": ["Scene3D", "Surface3D"],
+    "example": "<Water3D size={[40, 40]} height={0.3} foam={0.4} time={() => frame() / fps} />"
+  },
+  {
+    "name": "Water3D.size",
+    "kind": "setting",
+    "one_line": "Sets how wide and deep the water is.",
+    "plain": ["how big the sea is", "wider lake", "pool width and depth", "larger water area"],
+    "technical": ["plane extent"],
+    "related": ["Water3D"],
+    "example": "<Water3D size={[40, 40]} />"
+  },
+  {
+    "name": "Water3D.segments",
+    "kind": "setting",
+    "one_line": "Sets how finely the water is cut into triangles.",
+    "plain": ["smoother water", "sharper wave shapes", "more water detail", "faster water drawing"],
+    "technical": ["mesh resolution", "tessellation"],
+    "related": ["Water3D"],
+    "example": "<Water3D segments={200} />"
+  },
+  {
+    "name": "Water3D.waves",
+    "kind": "setting",
+    "one_line": "Sets how many waves are added together.",
+    "plain": ["busier water", "calmer simple swell", "number of waves", "less repeating waves"],
+    "technical": ["wave count", "wave sum"],
+    "related": ["Water3D"],
+    "example": "<Water3D waves={16} />"
+  },
+  {
+    "name": "Water3D.height",
+    "kind": "setting",
+    "one_line": "Sets how high the waves can rise.",
+    "plain": ["bigger waves", "stormy sea", "calm flat water", "wave size"],
+    "technical": ["amplitude"],
+    "related": ["Water3D"],
+    "example": "<Water3D height={0.6} />"
+  },
+  {
+    "name": "Water3D.wavelength",
+    "kind": "setting",
+    "one_line": "Sets the distance between the longest wave crests.",
+    "plain": ["long slow swell", "short choppy water", "wave spacing", "distance between waves"],
+    "technical": ["wavelength"],
+    "related": ["Water3D"],
+    "example": "<Water3D wavelength={8} />"
+  },
+  {
+    "name": "Water3D.direction",
+    "kind": "setting",
+    "one_line": "Sets which way the main wave travels.",
+    "plain": ["waves come towards me", "change wave direction", "water flowing sideways", "turn the swell"],
+    "technical": ["wave heading"],
+    "related": ["Water3D"],
+    "example": "<Water3D direction={90} />"
+  },
+  {
+    "name": "Water3D.foam",
+    "kind": "setting",
+    "one_line": "Whitens the tops of the waves.",
+    "plain": ["white wave tops", "sea spray look", "rough sea white", "no white water"],
+    "technical": ["whitecaps", "crest foam"],
+    "related": ["Water3D"],
+    "example": "<Water3D foam={0.4} />"
+  },
+  {
+    "name": "Water3D.seed",
+    "kind": "setting",
+    "one_line": "Picks a different set of waves.",
+    "plain": ["different wave pattern", "another random sea", "same sea every time", "shuffle the waves"],
+    "technical": ["random seed"],
+    "related": ["Water3D"],
+    "example": "<Water3D seed={3} />"
+  },
+  {
+    "name": "Water3D.time",
+    "kind": "setting",
+    "one_line": "Moves the water; give it seconds that follow the frame.",
+    "plain": ["make water move", "animate the waves", "water is standing still", "slow motion sea"],
+    "technical": ["animation time"],
+    "related": ["Water3D"],
+    "example": "<Water3D time={() => frame() / fps} />"
+  },
+  {
+    "name": "useImageGrid",
+    "kind": "function",
+    "one_line": "Reads a picture as a grid of average colours and brightness values.",
+    "plain": ["mountain from a picture", "pixel blocks from image", "read colours from a picture", "turn a photo into blocks"],
+    "technical": ["heightmap", "box filter downsample"],
+    "related": ["gridSample", "voxelInstances"],
+    "example": "const grid = useImageGrid(\"map.png\", { columns: 64, rows: 64 });"
+  },
+  {
+    "name": "gridSample",
+    "kind": "function",
+    "one_line": "Reads a smooth value between the cells of an image grid.",
+    "plain": ["hills from a picture", "smooth terrain from image", "height at a point", "mountain shape from photo"],
+    "technical": ["bilinear interpolation", "heightmap terrain"],
+    "related": ["useImageGrid", "Surface3D"],
+    "example": "<Surface3D fn={(u, v) => [u * 4 - 2, gridSample(grid(), u, v), v * 4 - 2]} />"
+  },
+  {
+    "name": "voxelInstances",
+    "kind": "function",
+    "one_line": "Makes one coloured 3D block for each cell of an image grid.",
+    "plain": ["pixel art in 3d", "picture made of blocks", "block version of logo", "minecraft style picture"],
+    "technical": ["voxels", "instanced boxes"],
+    "related": ["useImageGrid", "Mesh"],
+    "example": "const grid = useImageGrid(\"assets/logo.png\", { columns: 32, rows: 32 });\n<Mesh geometry=\"box\" args={[1, 1, 1]} instances={voxelInstances(grid(), { height: 4 })} />"
+  },
+  {
+    "name": "pointOnPath3",
+    "kind": "function",
+    "one_line": "Gives the place and turn at any point along a 3D line.",
+    "plain": ["move something along a 3d line", "follow a route in 3d", "where is halfway along the curve", "ride along a path"],
+    "technical": ["path following", "parallel transport"],
+    "related": ["pathInstances", "catmullRom3", "lookAtAngles"],
+    "example": "const { position, rotation } = pointOnPath3(path, frame() / 90);"
+  },
+  {
+    "name": "pathInstances",
+    "kind": "function",
+    "one_line": "Places copies of one object along a 3D line, turned to follow it.",
+    "plain": ["objects along a curve", "make a chain", "fence posts along a road", "string of beads"],
+    "technical": ["path instancing", "parallel transport"],
+    "related": ["pointOnPath3", "ringInstances", "gridInstances", "Mesh"],
+    "example": "const places = pathInstances([[-2, 0, 0], [0, 1, 0], [2, 0, 0]], { count: 24 });\n<Mesh geometry=\"box\" instances={places} />"
+  },
+  {
+    "name": "Text3D.path",
+    "kind": "setting",
+    "one_line": "Sets 3D letters along a line or around a ring.",
+    "plain": ["words around a ring", "text on a curve", "3d title that follows a line", "letters going round a circle"],
+    "technical": ["text on path"],
+    "related": ["Text3D", "pointOnPath3"],
+    "example": "<Text3D path={ring} pathOffset={frame() / 120}>AROUND</Text3D>"
+  },
+  {
+    "name": "geoContours",
+    "kind": "function",
+    "one_line": "Turns map file shapes into outlines to raise as 3D blocks.",
+    "plain": ["3d city map", "buildings from a map file", "raise map blocks", "city blocks in 3d"],
+    "technical": ["geojson extrusion", "local projection"],
+    "related": ["Extrude3D", "WorldMap"],
+    "example": "geoContours(map, { scale: 0.01 }).map((b) => <Extrude3D contours={b.contours} depth={1} />)"
+  },
+  {
+    "name": "Mesh.reach",
+    "kind": "setting",
+    "one_line": "Bends a character's arm or leg so a hand or foot lands on a point.",
+    "plain": ["hand grabs an object", "character points at something", "feet stay above the floor", "arm reaches for a button"],
+    "technical": ["inverse kinematics", "two-bone ik", "pole target"],
+    "related": ["Mesh.lookAt", "twoBone", "useModelInfo"],
+    "example": "<Mesh src=\"hero.glb\" reach={[{ end: \"LeftHand\", target: [0.4, 1.2, 0.6] }]} />"
+  },
+  {
+    "name": "Mesh.lookAt",
+    "kind": "setting",
+    "one_line": "Turns a character's head or eyes to face a point.",
+    "plain": ["head follows the cursor", "character looks at the camera", "eyes follow an object", "turn head towards something"],
+    "technical": ["aim constraint", "look-at constraint"],
+    "related": ["Mesh.reach", "lookAtAngles", "useModelInfo"],
+    "example": "<Mesh src=\"hero.glb\" lookAt={[{ node: \"Head\", target: [0, 1.6, 3], weight: 0.8 }]} />"
+  },
+  {
+    "name": "Mesh.floor",
+    "kind": "setting",
+    "one_line": "Stops a reaching hand or foot from going below the ground height.",
+    "plain": ["keep feet above the ground", "stop the hand going underground", "feet do not sink", "hand stays on the table"],
+    "technical": ["ik floor constraint", "ground clamp"],
+    "related": ["Mesh.reach"],
+    "example": "<Mesh src=\"hero.glb\" floor={0} reach={[{ end: \"LeftFoot\", target: [0.2, -1, 0] }]} />"
+  },
+  {
+    "name": "useScatter",
+    "kind": "function",
+    "one_line": "Spread copies of an object over a model, shape or landscape.",
+    "plain": ["grow a forest on a hill", "sprinkle rocks over the ground", "cover a shape in dots", "logo turns into dots", "confetti all over a model"],
+    "technical": ["surface sampling", "scatter", "blue noise", "point cloud"],
+    "related": ["pathInstances", "Points3D", "Mesh", "Surface3D", "scatterPlaces"],
+    "example": "const s = useScatter({ geometry: \"sphere\", args: [2] }, { count: 500, seed: 3 });\n<Mesh geometry=\"cone\" args={[0.05, 0.2]} instances={s().instances} />"
+  },
+  {
+    "name": "Water3D.castShadow",
+    "kind": "setting",
+    "one_line": "Whether the water throws a shadow; false opts it out.",
+    "plain": ["water throws a shadow", "stop the water casting shadow", "remove the water shadow", "shadow under the water"],
+    "technical": ["water shadow casting"],
+    "related": ["Scene3D.shadows", "Water3D"],
+    "example": "<Water3D size={[40, 40]} castShadow={false} />"
+  },
+  {
+    "name": "Water3D.receiveShadow",
+    "kind": "setting",
+    "one_line": "Whether shadows from other objects land on the water; false keeps it clean.",
+    "plain": ["shadows cast onto the water", "stop shadows on the water", "keep the water unshaded", "no dark patches on water"],
+    "technical": ["water shadow receiving"],
+    "related": ["Scene3D.shadows", "Water3D"],
+    "example": "<Water3D size={[40, 40]} receiveShadow={false} />"
+  },
+  {
+    "name": "Water3D.material",
+    "kind": "setting",
+    "one_line": "The surface of the water: colour, shine and see-through, a Material3D.",
+    "plain": ["colour of the water", "make the water shiny", "murky green water", "paint the water"],
+    "technical": ["water material"],
+    "related": ["materials", "Water3D"],
+    "example": "<Water3D size={[40, 40]} material={{ color: \"#0e7490\", roughness: 0.1 }} />"
+  },
+  {
+    "name": "Water3D.objectId",
+    "kind": "setting",
+    "one_line": "Numbers the water from 1 to 255 so Scene3D.output can pick it out.",
+    "plain": ["number the water", "pick out the water", "select the water alone", "matte just the water"],
+    "technical": ["water object id"],
+    "related": ["Scene3D.output", "Water3D"],
+    "example": "<Water3D size={[40, 40]} objectId={1} />"
+  },
+  {
+    "name": "Water3D.position",
+    "kind": "setting",
+    "one_line": "Where the water sits, as [x, y, z] in world units.",
+    "plain": ["move the water", "raise the sea level", "lower the water", "place the lake"],
+    "technical": ["water position"],
+    "related": ["Water3D"],
+    "example": "<Water3D size={[40, 40]} position={[0, -1, 0]} />"
+  },
+  {
+    "name": "Water3D.rotation",
+    "kind": "setting",
+    "one_line": "Turns the whole water plane, as [x, y, z] angles in degrees.",
+    "plain": ["turn the water plane", "tilt the water", "rotate the lake", "slanted water surface"],
+    "technical": ["water rotation"],
+    "related": ["Water3D"],
+    "example": "<Water3D size={[40, 40]} rotation={[0, 45, 0]} />"
+  },
+  {
+    "name": "Water3D.scale",
+    "kind": "setting",
+    "one_line": "Sizes the water plane: one number, or [x, y, z] to stretch it.",
+    "plain": ["scale the water", "stretch the lake", "shrink the pool", "resize the water plane"],
+    "technical": ["water scale"],
+    "related": ["Water3D", "Water3D.size"],
+    "example": "<Water3D size={[40, 40]} scale={1.5} />"
+  },
+  {
+    "name": "Water3D.instances",
+    "kind": "setting",
+    "one_line": "Draws copies of the water plane from a list of 4x4 matrices.",
+    "plain": ["copies of the water", "several pools of water", "repeat the water tile", "many small ponds"],
+    "technical": ["water instancing"],
+    "related": ["Water3D", "gridInstances"],
+    "example": "<Water3D size={[40, 40]} instances={gridInstances(2, 2, 40)} />"
+  },
+  {
+    "name": "Text3D.pathOffset",
+    "kind": "setting",
+    "one_line": "Slides 3D letters along their path, as a fraction of its length.",
+    "plain": ["slide words along the line", "move text around the ring", "spin the circle of letters", "scroll 3d text on curve"],
+    "technical": ["path offset"],
+    "related": ["Text3D.path", "Text3D"],
+    "example": "<Text3D path={ring} pathOffset={frame() / 120}>AROUND</Text3D>"
   }
 ]
