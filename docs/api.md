@@ -337,11 +337,12 @@ source does not compile or reads `nsh.time`; a shader transition takes no `direc
 ```
 
 The first frame of a transition is the outgoing scene and progress 1 is the incoming one. Parts that a shader leaves empty,
-such as the space behind `Doorway`, are black. An unknown name, an unknown param or a value out of range fails the render
-and names the nearest one. The names and their params are in
+such as the space behind `Doorway`, are black. An unknown name or param fails the render and
+names the nearest one; so does a value out of range, with the range. The names and their params are in
 [the effects reference](../skills/supermotion/reference/media-fx.md); the authors and licences are in `NOTICE.md` and in
 `supermotion show gl:Shatter`. The shaders are bundled only into a video that imports `glTransition`.
-`scripts/gl_transitions.py <crate folder>` writes them from the crate's sources and holds the reason for each one left out.
+`scripts/gl_transitions.py <crate folder>` writes them from the crate's sources and
+lists the ones that were tried and left out, with the reason.
 
 ## Captions
 

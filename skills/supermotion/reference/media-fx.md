@@ -125,7 +125,7 @@ transitionSeries([
 
 - 30 frames suits most of them. `easing` works as for the other types, and there is no `direction` beside `type`: turn one with its own `direction` param where it has one.
 - A param left out keeps the value in brackets. In `[x, y]` params y points up: `[0, 1]` is up, and `center: [0.5, 0.9]` is near the top. Colors are CSS strings or numbers from 0 to 1.
-- An unknown name or param, or a value out of range, fails the render and names the nearest one.
+- An unknown name or param fails the render and names the nearest one. A value out of range fails it with the range.
 - The outgoing scene shows through transparent parts of the incoming one until the last frame, so give full scenes an opaque background. Parts a shader leaves empty are black.
 - `WhipSpin`, `InsideCube` and `Accordion` move high-contrast scenes fast enough to raise the flash warning (`MOTION_W018`), as `slide` and `cube` do. Run them longer.
 

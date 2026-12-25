@@ -50,6 +50,7 @@ Direct exports of `tsx/index.tsx` (re-exported from `supermotion`):
 | `random` | `(seed: string \| number) => number` | Deterministic number in `[0, 1)` from `seed`. |
 | `noise` | `(x: number, seed: number = 0) => number` | Smooth 1-D value noise in `-1..1`; different seeds are different curves. |
 | `transitionSeries` | `(items: TransitionItem[]) => JSX.Element[]` | Lays out scenes joined by overlapping transitions; call inline in JSX. |
+| `glTransition` | `(name, params?) => TransitionShader` | A ready-made shader transition for `transition.type`; names below, params in `reference/media-fx.md`. |
 | `transitionSeriesDuration` | `(items: TransitionItem[], fps?: number) => number` | Total frame count of a `transitionSeries` (pass `fps` when using `springTiming`). |
 | `linearTiming` | `({ durationInFrames, easing? }) => LinearTiming` | Fixed-length transition timing. |
 | `springTiming` | `({ config? }) => SpringTiming` | Spring-settled transition timing (threshold 0.001 at composition `fps`). |
