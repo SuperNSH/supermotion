@@ -20,6 +20,7 @@ type ShaderStep = {
   readonly functions: string;
   readonly fields: readonly Field[];
   readonly alone?: true;
+  readonly light?: string;
 };
 
 type ProgramStep = {
@@ -30,7 +31,7 @@ type ProgramStep = {
 };
 
 export type EffectStep =
-  | { readonly kind: "css"; readonly filter: string; readonly splitSteps?: readonly ShaderStep[] }
+  | { readonly kind: "css"; readonly filter: string; readonly splitSteps?: readonly ShaderStep[]; readonly lightSteps?: readonly ShaderStep[] }
   | ShaderStep
   | ProgramStep;
 
@@ -68,8 +69,8 @@ function colorList(who: string, label: string, values: readonly string[]): strin
   return values.map((value) => colorOf(who, label, value));
 }
 
-function css(filter: string, splitSteps?: readonly ShaderStep[]): Effect {
-  return { steps: [{ kind: "css", filter, splitSteps }] };
+function css(filter: string, splitSteps?: readonly ShaderStep[], lightSteps?: readonly ShaderStep[]): Effect {
+  return { steps: [{ kind: "css", filter, splitSteps, lightSteps }] };
 }
 
 function wgsl(kind: "head" | "color", functions: string, fields: readonly Field[]): Effect {
@@ -78,6 +79,10 @@ function wgsl(kind: "head" | "color", functions: string, fields: readonly Field[
 
 function solo(functions: string, fields: readonly Field[]): Effect {
   return { steps: [{ kind: "head", functions, fields, alone: true }] };
+}
+
+function averaging(functions: string, fields: readonly Field[], light: string = functions): Effect {
+  return { steps: [{ kind: "head", functions, fields, light }] };
 }
 
 function field(name: string, type: FieldType, value: UniformInput): Field {
@@ -142,6 +147,43 @@ fn fx_sample(p: vec2f) -> vec4f {
   return sample_content(vec2f(clamp(p.x, min_x, max_x), clamp(p.y, 0.0, 1.0)));
 }
 `;
+
+const LIGHT_SAMPLE = String.raw`
+fn fx_decode(c: vec3f) -> vec3f {
+  return select(pow((c + vec3f(0.055)) / 1.055, vec3f(2.4)), c / 12.92, c <= vec3f(0.04045));
+}
+
+fn fx_encode(c: vec3f) -> vec3f {
+  return select(1.055 * pow(c, vec3f(1.0 / 2.4)) - vec3f(0.055), c * 12.92, c <= vec3f(0.0031308));
+}
+
+fn fx_light(p: vec2f) -> vec4f {
+  let c = fx_sample(p);
+  return vec4f(fx_decode(c.rgb), c.a);
+}
+`;
+
+function gaussWgsl(axis: string): string {
+  return `
+fn F.run(uv: vec2f) -> vec4f {
+  let r = U.radius;
+  if (r <= 0.001) {
+    return sample_content(uv);
+  }
+  let taps = i32(clamp(ceil(r * 3.0), 1.0, 128.0));
+  let reach = r * 3.0 / f32(taps);
+  var sum = vec4f(0.0);
+  var weight = 0.0;
+  for (var i = -taps; i <= taps; i++) {
+    let d = f32(i) * reach;
+    let w = exp(-d * d / (2.0 * r * r));
+    sum += fx_premul(sample_content(uv + ${axis} * d / nsh.size)) * w;
+    weight += w;
+  }
+  return fx_unpremul(sum / weight);
+}
+`;
+}
 
 type CubeTable = {
   readonly dimensions: 1 | 3;
@@ -1195,16 +1237,17 @@ export const Fx = {
   },
   blur(radius: number = 4): Effect {
     const r = number("Fx.blur", "radius", radius, 0, 500);
-    return css(`blur(${r}px)`, [
-      { kind: "head", functions: BLUR_H_WGSL, fields: [field("radius", "f32", r)] },
-      { kind: "head", functions: BLUR_V_WGSL, fields: [field("radius", "f32", r)] },
-    ]);
+    const along = (functions: string): ShaderStep => ({ kind: "head", functions, fields: [field("radius", "f32", r)] });
+    const linear = ["vec2f(1.0, 0.0)", "vec2f(0.0, 1.0)"].map((axis): ShaderStep => {
+      const functions = gaussWgsl(axis);
+      return { ...along(functions), light: functions };
+    });
+    return css(`blur(${r}px)`, [along(BLUR_H_WGSL), along(BLUR_V_WGSL)], linear);
   },
   directionalBlur(radius: number = 24, { angle = 0 }: { angle?: number } = {}): Effect {
     const r = number("Fx.directionalBlur", "radius", radius, 0, 500);
     const degrees = number("Fx.directionalBlur", "angle", angle, -36000, 36000);
-    return wgsl(
-      "head",
+    return averaging(
       `${smearWgsl("F.smear")}
 fn F.run(uv: vec2f) -> vec4f {
   if (U.radius <= 0.001) {
@@ -1778,9 +1821,7 @@ fn F.run(uv: vec2f) -> vec4f {
     );
   },
   bloom({ intensity = 0.8, threshold = 0.6, radius = 14 }: { intensity?: number; threshold?: number; radius?: number } = {}): Effect {
-    return wgsl(
-      "head",
-      `
+    const functions = `
 fn F.run(uv: vec2f) -> vec4f {
   let c = fx_premul(sample_content(uv));
   var glow = vec3f(0.0);
@@ -1795,12 +1836,15 @@ fn F.run(uv: vec2f) -> vec4f {
   let a = clamp(c.a + max(g.r, max(g.g, g.b)) * (1.0 - c.a), 0.0, 1.0);
   return fx_unpremul(vec4f(min(c.rgb + g, vec3f(a)), a));
 }
-`,
+`;
+    return averaging(
+      functions,
       [
         field("intensity", "f32", number("Fx.bloom", "intensity", intensity, 0, 10)),
         field("threshold", "f32", number("Fx.bloom", "threshold", threshold, 0, 1)),
         field("radius", "f32", number("Fx.bloom", "radius", radius, 0, 1000)),
       ],
+      functions.replace("vec3f(U.threshold)", "fx_decode(vec3f(U.threshold))"),
     );
   },
   sharpen(amount: number = 0.6): Effect {
@@ -1821,8 +1865,7 @@ fn F.run(uv: vec2f) -> vec4f {
     );
   },
   zoomBlur({ strength = 0.2, x = 0.5, y = 0.5 }: { strength?: number; x?: number; y?: number } = {}): Effect {
-    return wgsl(
-      "head",
+    return averaging(
       `
 fn F.run(uv: vec2f) -> vec4f {
   var sum = vec4f(0.0);
@@ -2033,14 +2076,14 @@ function isEffect(value: unknown): value is Effect {
   return typeof value === "object" && value !== null && Array.isArray((value as { steps?: unknown }).steps);
 }
 
-function stepsOf(chain: readonly Effect[], forSplit = false): EffectStep[] {
+function stepsOf(chain: readonly Effect[], forSplit = false, linear = false): EffectStep[] {
   if (!Array.isArray(chain)) throw new Error(`<Effects>: chain must be an array of effects, got ${String(chain)}`);
   return chain.flatMap((effect, item) => {
     if (!isEffect(effect)) throw new Error(`<Effects>: chain item ${item} is not an effect; build it with Fx, such as Fx.blur(4)`);
-    if (!forSplit) return effect.steps;
-    return effect.steps.flatMap((step): readonly EffectStep[] =>
-      step.kind === "css" && step.splitSteps !== undefined ? step.splitSteps : [step],
-    );
+    return effect.steps.flatMap((step): readonly EffectStep[] => {
+      if (step.kind !== "css") return [step];
+      return (linear ? step.lightSteps : undefined) ?? (forSplit ? step.splitSteps : undefined) ?? [step];
+    });
   });
 }
 
@@ -2082,21 +2125,24 @@ function planPasses(steps: readonly EffectStep[], hasSplit = false): number[][] 
   return plan;
 }
 
-function shaderPass(steps: readonly EffectStep[], indices: readonly number[], hasSplit = false): ShaderPass {
+function shaderPass(steps: readonly EffectStep[], indices: readonly number[], hasSplit = false, linear = false): ShaderPass {
   const only = steps[indices[0]];
   if (only.kind === "program") return programPass(only, indices[0], hasSplit);
   const declarations: string[] = [];
   const slots: Slot[] = [];
   let body = "";
+  let lit = false;
   for (const index of indices) {
     const step = steps[index];
     if (step.kind === "css" || step.kind === "program") {
       throw new Error(`<Effects>: a css filter or a custom program cannot share a shader pass`);
     }
     const names = new Set(step.fields.map((item) => item.name));
-    body += step.functions
+    const light = linear ? step.light : undefined;
+    lit ||= light !== undefined;
+    body += (light ?? step.functions)
       .replace(/\bF\.(\w+)/g, (_match, name: string) => `fx${index}_${name}`)
-      .replace(/\bsample_content\(/g, "fx_sample(")
+      .replace(/\bsample_content\(/g, light === undefined ? "fx_sample(" : "fx_light(")
       .replace(/\bU\.(\w+)/g, (_match, name: string) => {
         if (name === "frame" || name === "fps") return `uniforms.${name}`;
         if (!names.has(name)) throw new Error(`<Effects>: an effect reads the uniform ${name}, which it does not declare`);
@@ -2122,20 +2168,24 @@ function shaderPass(steps: readonly EffectStep[], indices: readonly number[], ha
       "  if (!fx_active) { return sample_content(uv); }",
     );
   }
-  lines.push(steps[first].kind === "head" ? `  var c = fx${first}_run(uv);` : "  var c = sample_content(uv);");
+  if (lit) {
+    lines.push(`  let averaged = fx${first}_run(uv);`, "  var c = vec4f(fx_encode(averaged.rgb), averaged.a);");
+  } else {
+    lines.push(steps[first].kind === "head" ? `  var c = fx${first}_run(uv);` : "  var c = sample_content(uv);");
+  }
   for (const index of indices) {
     if (steps[index].kind === "color") lines.push(`  c = fx${index}_run(c, uv);`);
   }
   const sampler = hasSplit ? SPLIT_SAMPLE : SAMPLE;
-  const source = `${PRELUDE}\n${struct}${sampler}\n${body}\nfn shade(uv: vec2f) -> vec4f {\n${lines.join("\n")}\n  return c;\n}\n`;
+  const source = `${PRELUDE}\n${struct}${sampler}${lit ? LIGHT_SAMPLE : ""}\n${body}\nfn shade(uv: vec2f) -> vec4f {\n${lines.join("\n")}\n  return c;\n}\n`;
   return { kind: "shader", source, slots, usesTime, usesRate };
 }
 
-function passesOf(chain: readonly Effect[], time: AnimatedNode | undefined, hasSplit = false): Pass[] {
-  const steps = stepsOf(chain, hasSplit);
+function passesOf(chain: readonly Effect[], time: AnimatedNode | undefined, hasSplit = false, linear = false): Pass[] {
+  const steps = stepsOf(chain, hasSplit, linear);
   return planPasses(steps, hasSplit).map((indices): Pass => {
     if (steps[indices[0]].kind === "css") return { kind: "css", indices };
-    const pass = shaderPass(steps, indices, hasSplit);
+    const pass = shaderPass(steps, indices, hasSplit, linear);
     if (pass.usesTime && time === undefined) {
       throw new Error("<Effects>: a time-based effect must render inside a <Composition>");
     }
@@ -2143,16 +2193,16 @@ function passesOf(chain: readonly Effect[], time: AnimatedNode | undefined, hasS
   });
 }
 
-function stepsAt(chain: readonly Effect[], count: number, hasSplit = false): EffectStep[] {
-  const steps = stepsOf(chain, hasSplit);
+function stepsAt(chain: readonly Effect[], count: number, hasSplit = false, linear = false): EffectStep[] {
+  const steps = stepsOf(chain, hasSplit, linear);
   if (steps.length !== count) {
     throw new Error(`<Effects>: the chain changed from ${count} to ${steps.length} steps; keep the same effects in the same order`);
   }
   return steps;
 }
 
-function filterOf(chain: readonly Effect[], pass: CssPass, count: number): string {
-  const steps = stepsAt(chain, count);
+function filterOf(chain: readonly Effect[], pass: CssPass, count: number, linear: boolean): string {
+  const steps = stepsAt(chain, count, false, linear);
   return pass.indices
     .map((index) => {
       const step = steps[index];
@@ -2191,8 +2241,9 @@ function uniformsOf(
   fps: number,
   count: number,
   splitSpec?: SplitSpec,
+  linear = false,
 ): Uniforms {
-  const steps = stepsAt(chain, count, splitSpec !== undefined);
+  const steps = stepsAt(chain, count, splitSpec !== undefined, linear);
   const uniforms: Uniforms = {};
   for (const slot of pass.slots) {
     const step = steps[slot.index];
@@ -2217,6 +2268,7 @@ export type EffectsProps = {
   chain: readonly Effect[];
   split?: number | (() => number | undefined);
   splitSide?: EffectsSplitSide;
+  linear?: boolean;
   style?: ViewStyle;
   children?: JSX.Element;
 };
@@ -2228,14 +2280,16 @@ export function Effects(props: EffectsProps) {
   const hasSplit = props.split !== undefined;
   if (props.splitSide !== undefined) splitSideValue(props.splitSide);
   if (hasSplit) splitSpecOf(props.split, props.splitSide);
-  const mounted = stepsOf(props.chain, hasSplit);
+  const linear = props.linear ?? false;
+  if (typeof linear !== "boolean") throw new Error(`<Effects>: linear must be true or false, got ${String(linear)}`);
+  const mounted = stepsOf(props.chain, hasSplit, linear);
   for (const step of mounted) {
     if (step.kind === "program") {
       checkWgsl("Fx.custom", step.map === undefined ? step.source : stackedProgram(step.source), step.uniforms);
     }
   }
   const count = mounted.length;
-  const passes = passesOf(props.chain, time, hasSplit);
+  const passes = passesOf(props.chain, time, hasSplit, linear);
   if (hasSplit) {
     for (const pass of passes) {
       if (pass.kind === "shader" && mounted[pass.slots[0].index].kind === "program") checkWgsl("Fx.custom", pass.source);
@@ -2245,14 +2299,14 @@ export function Effects(props: EffectsProps) {
   for (const pass of passes) {
     content =
       pass.kind === "css"
-        ? cssLayer(props, pass, count, content)
-        : shaderLayer(props, pass, count, time, fps, hasSplit, content);
+        ? cssLayer(props, pass, count, linear, content)
+        : shaderLayer(props, pass, count, time, fps, hasSplit, linear, content);
   }
   return <View style={{ ...FILL, ...props.style }}>{content}</View>;
 }
 
-function cssLayer(props: EffectsProps, pass: CssPass, count: number, content: JSX.Element): JSX.Element {
-  return <View style={{ ...FILL, filter: filterOf(props.chain, pass, count) }}>{content}</View>;
+function cssLayer(props: EffectsProps, pass: CssPass, count: number, linear: boolean, content: JSX.Element): JSX.Element {
+  return <View style={{ ...FILL, filter: filterOf(props.chain, pass, count, linear) }}>{content}</View>;
 }
 
 function shaderLayer(
@@ -2262,6 +2316,7 @@ function shaderLayer(
   time: AnimatedNode | undefined,
   fps: number,
   hasSplit: boolean,
+  linear: boolean,
   content: JSX.Element,
 ): JSX.Element {
   const splitSpec = (): SplitSpec | undefined => (hasSplit ? splitSpecOf(props.split, props.splitSide) : undefined);
@@ -2270,7 +2325,7 @@ function shaderLayer(
     return (
       <Stacked
         source={pass.source}
-        uniforms={uniformsOf(props.chain, pass, time, fps, count, splitSpec())}
+        uniforms={uniformsOf(props.chain, pass, time, fps, count, splitSpec(), linear)}
         style={FILL}
         content={content}
         picture={<Picture />}
@@ -2278,7 +2333,7 @@ function shaderLayer(
     );
   }
   return (
-    <ShaderEffect source={pass.source} uniforms={uniformsOf(props.chain, pass, time, fps, count, splitSpec())} style={FILL}>
+    <ShaderEffect source={pass.source} uniforms={uniformsOf(props.chain, pass, time, fps, count, splitSpec(), linear)} style={FILL}>
       {content}
     </ShaderEffect>
   );

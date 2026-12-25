@@ -508,7 +508,8 @@ pure function of the composition frame (`useCurrentFrame()`, read inside JSX).
   `Fx.displace({ map, x, y })` pushes pixels by the map's red (sideways) and green (up and down), by up to `x` and `y`
   pixels: full red or green pushes right or down, none pushes left or up, and 128 or a transparent map leaves them. `Fx.turbulentDisplace` bends a layer and `Fx.roughenEdges` breaks up its edges with seeded noise that changes
   with the frame. `Fx.grow`, `Fx.shrink`, `Fx.outline` and `Fx.edgeGlow` follow the layer's transparency. `Fx.lens`, `Fx.pinch` and `Fx.shockwave` warp it. `Fx.gradientMap` recolours by brightness `Fx.colorReplace` swaps one colour `Fx.crosshatch` draws the layer in pencil strokes and `Fx.kuwahara` paints it in flat patches. `Fx.ascii` redraws it as characters. `Fx` has 66 builders: CSS filters where one exists, WGSL passes otherwise, neighbouring colour
-  steps fused into one pass. Option values read from the frame animate; the chain's shape is fixed at mount.
+  steps fused into one pass. Option values read from the frame animate; the chain's shape is fixed at mount. `<Effects linear>`
+  makes `Fx.blur`, `Fx.bloom`, `Fx.directionalBlur` and `Fx.zoomBlur` average real light; it is off by default and needs a GPU adapter.
 - `<Glass blur? saturate? radius? tint? edge?>`, `<Reveal kind start? durationInFrames? softness? easing?>` (12 kinds,
   `RevealKind`), `<ClipTo circle | rounded | path box? feather?>` (`path` takes the whole SVG path grammar and several outlines).
 - Fills: `Plasma`, `Starfield`, `Aurora`, `Voronoi`, `LightRays`, `DotGrid`, `MeshGradient`, `AnimatedGradient`,

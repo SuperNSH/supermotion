@@ -1416,7 +1416,11 @@ fn a_gradient_map_recolours_by_brightness() {
     }
     let mapped = shot("looks.tsx", "gradient-map", 0);
     assert!(near(mapped.at(50, 90), [0, 0, 128, 255], 2), "black takes the first stop: {:?}", mapped.at(50, 90));
-    assert!(near(mapped.at(150, 90), [255, 1, 103, 255], 3), "mid grey takes the middle stop: {:?}", mapped.at(150, 90));
+    assert!(
+        near(mapped.at(150, 90), [255, 1, 103, 255], 3),
+        "mid grey takes the middle stop: {:?}",
+        mapped.at(150, 90)
+    );
     assert!(near(mapped.at(260, 90), [255, 255, 255, 255], 2), "white takes the last stop: {:?}", mapped.at(260, 90));
     refused("looks.tsx", "one-stop", "Fx.gradientMap: colors");
     refused("looks.tsx", "nine-stops", "Fx.gradientMap: colors");
@@ -1430,7 +1434,11 @@ fn a_colour_replace_moves_near_colours_and_keeps_their_shade() {
     }
     let replaced = shot("looks.tsx", "replace", 0);
     assert!(near(replaced.at(50, 90), [64, 64, 192, 255], 2), "the colour itself: {:?}", replaced.at(50, 90));
-    assert!(near(replaced.at(150, 90), [48, 48, 176, 255], 2), "a darker copy stays darker: {:?}", replaced.at(150, 90));
+    assert!(
+        near(replaced.at(150, 90), [48, 48, 176, 255], 2),
+        "a darker copy stays darker: {:?}",
+        replaced.at(150, 90)
+    );
     assert!(near(replaced.at(260, 90), [0, 255, 0, 255], 2), "another colour stays: {:?}", replaced.at(260, 90));
     let exact = shot("looks.tsx", "replace-exact", 0);
     assert!(near(exact.at(150, 90), [176, 48, 48, 255], 2), "past the tolerance: {:?}", exact.at(150, 90));
@@ -1444,7 +1452,12 @@ fn a_crosshatch_draws_more_lines_where_it_is_darker() {
         return;
     }
     let hatched = shot("looks.tsx", "hatch", 0);
-    let ink = |left: u32| (left..left + 80).flat_map(|x| (50..130).map(move |y| (x, y))).filter(|(x, y)| hatched.at(*x, *y)[0] < 128).count();
+    let ink = |left: u32| {
+        (left..left + 80)
+            .flat_map(|x| (50..130).map(move |y| (x, y)))
+            .filter(|(x, y)| hatched.at(*x, *y)[0] < 128)
+            .count()
+    };
     let (black, grey, white) = (ink(10), ink(110), ink(210));
     assert_eq!(white, 0, "white stays paper");
     assert!(grey > 1000 && black > grey * 3 / 2 && black < 6400, "black {black}, grey {grey}");
@@ -1475,7 +1488,9 @@ fn ascii_art_picks_denser_characters_for_brighter_cells() {
         return;
     }
     let text = shot("looks.tsx", "text", 0);
-    let lit = |left: u32| (left..left + 80).flat_map(|x| (50..130).map(move |y| (x, y))).filter(|(x, y)| text.at(*x, *y)[0] > 100).count();
+    let lit = |left: u32| {
+        (left..left + 80).flat_map(|x| (50..130).map(move |y| (x, y))).filter(|(x, y)| text.at(*x, *y)[0] > 100).count()
+    };
     let (black, grey, white) = (lit(10), lit(110), lit(210));
     assert_eq!(black, 0, "black is a space");
     assert!(grey > 500 && white > grey * 2 && white < 6400, "white {white}, grey {grey}");
@@ -1485,7 +1500,66 @@ fn ascii_art_picks_denser_characters_for_brighter_cells() {
         }
     }
     let green = shot("looks.tsx", "text-green", 0);
-    let cell: Vec<[u8; 4]> = (210..220).flat_map(|x| (50..60).map(move |y| (x, y))).map(|(x, y)| green.at(x, y)).collect();
-    assert!(cell.contains(&[0, 255, 0, 255]) && cell.iter().all(|p| p[0] == 0 && p[2] == 0), "drawn in the cell's own colour");
+    let cell: Vec<[u8; 4]> =
+        (210..220).flat_map(|x| (50..60).map(move |y| (x, y))).map(|(x, y)| green.at(x, y)).collect();
+    assert!(
+        cell.contains(&[0, 255, 0, 255]) && cell.iter().all(|p| p[0] == 0 && p[2] == 0),
+        "drawn in the cell's own colour"
+    );
     refused("looks.tsx", "tiny-text", "Fx.ascii: cell");
+}
+
+#[test]
+fn linear_averages_real_light_in_every_blur() {
+    if !have_gpu() {
+        return;
+    }
+    let pair = |id: &str| (shot("linear.tsx", id, 0), shot("linear.tsx", &format!("{id}-linear"), 0));
+    let decoded = |v: u8| ((f32::from(v) / 255.0 + 0.055) / 1.055).powf(2.4) * 255.0;
+    let (plain, lit) = pair("blur");
+    for x in [140, 160, 180] {
+        let (was, now) = (plain.at(x, 90), lit.at(x, 90));
+        assert!(now[0] > was[0] && now[1] > was[1], "brighter at {x}: {was:?} {now:?}");
+        for channel in 0..2 {
+            let share = decoded(now[channel]);
+            assert!((share - f32::from(was[channel])).abs() < 8.0, "the same width at {x}: {was:?} {now:?}");
+        }
+    }
+    for (id, x) in [("smear", 160), ("zoom", 180)] {
+        let (was, now) = pair(id);
+        let (was, now) = (was.at(x, 90), now.at(x, 90));
+        assert!(now[0] > was[0] + 20 && now[1] > was[1] + 20, "{id}: {was:?} {now:?}");
+    }
+    let (was, now) = pair("bloom");
+    assert!(now.at(195, 90)[0] > was.at(195, 90)[0] + 20, "bloom: {:?} {:?}", was.at(195, 90), now.at(195, 90));
+    let (_, dim) = pair("dim-bloom");
+    assert!(dim.at(194, 90)[0] > 20, "a colour above the threshold still glows: {:?}", dim.at(194, 90));
+    let (_, inverted) = pair("then-invert");
+    let middle = lit.at(160, 90);
+    assert!(near(inverted.at(160, 90), [255 - middle[0], 255 - middle[1], 255, 255], 2), "{:?}", inverted.at(160, 90));
+    let (_, half) = pair("half");
+    assert_eq!(half.at(40, 90), [255, 0, 0, 255], "the other side is untouched");
+    assert!(near(half.at(170, 90), lit.at(170, 90), 2), "{:?} {:?}", half.at(170, 90), lit.at(170, 90));
+    let (was, now) = pair("no-average");
+    assert_eq!(was.pixels, now.pixels, "nothing to average");
+    refused("linear.tsx", "bad-linear", "<Effects>: linear");
+}
+
+#[test]
+fn looks_and_linear_blurs_are_the_same_on_one_and_four_workers_and_alone() {
+    if !have_gpu() || !have_ffmpeg() {
+        return;
+    }
+    let one = hashes_comp("linear.tsx", Some("moving"), 1);
+    assert_eq!(one.len(), 12);
+    assert_eq!(one, hashes_comp("linear.tsx", Some("moving"), 4));
+    let dir = scratch("alone");
+    let hash = dir.path().join("hash.txt");
+    let mut job = RenderJob::new(fixture("linear.tsx"), dir.path().join("out.mp4"));
+    job.composition = Some("moving".to_owned());
+    job.frames = Some(supermotion::FrameRange { start: 7, end: 7 }.into());
+    job.frame_hashes = Some(hash.clone());
+    job.hardware = Hardware::Software;
+    render(&job, |_| {}).expect("renders");
+    assert_eq!(std::fs::read_to_string(&hash).expect("the hash").trim(), one[7]);
 }
