@@ -66,6 +66,17 @@
 - `supermotion`: `<Icon name="rocket">` draws one of 2,207 Lucide icons built into the program; 325 older Lucide names work too, and an unknown name fails with the nearest ones. `drawFrames` on an `Icon` with a `path` now traces the stroke over all its frames.
 - `supermotion`: `glTransition(name, params?)` gives `transitionSeries` 41 ready-made shader transitions from the gl-transitions collection, such as `InvertedPageCurl`, `BookFlip` and `Shatter`. `supermotion show gl:<Name>` prints the author, the licence and the params.
 - `supermotion`: a registered colour emoji font, such as Noto Color Emoji, draws every emoji whatever `fontFamily` says. The warning about characters drawn with the machine's fonts names the command that adds one, and `fonts add` prints the size of what it downloaded. `Text3D` and `useTextOutline` refuse an emoji that is only a colour picture.
+- `supermotion`: `dof` on `Scene3D` without `aperture` uses 1 instead of 0.05, so `dof={{ focusDistance }}` visibly blurs and **pixels change** there. Scenes that set `aperture` or `fStop` keep their pixels.
+- `supermotion`: 3D materials and lights, `interpolateColors`, keyframes and `Schema.color` take the same colours: names, hex, `rgb()`, `hsl()`, `oklab()`, `oklch()` and `color-mix()`. Channels out of range are clamped.
+- `supermotion`: a sub-frame of motion blur that cannot be drawn, such as one where a fade over a `<Sequence>` leaves 0 to 1, shows the whole frame instead of failing the render.
+- `supermotion`: a sound in a `<Loop>` inside a `<Sequence trimBefore>` starts with the loop's own passes.
+- `supermotion`: `<Trail>`, `<EchoTunnel>` and `<MotionBlurTrail>` take an element between the tags as well as a function. One element kept in a variable fails by name.
+- `supermotion`: `calculateMetadata` gets props with the schema's defaults filled in, and a `--props` key or batch column that looks like a misspelled schema field gives a warning with the nearest name.
+- `supermotion`: a `<Mesh>` with a `geometry` fails when it is given a prop that needs a model file, such as `reach`, `lookAt`, `morphWeights` or `materialOverrides`, and `<Layer matte>` refuses an unknown key. Both were ignored before.
+- `supermotion`: `still --crop` on a path traced scene traces only the crop, with the same pixels.
+- `supermotion`: `check` sees the text of `OutlineText` and `GradientText`, does not report a text that an opaque box covers, and measures text clipped during the video by its ink. A `GradientText` with `shift` and four or more colours loops without a hard edge.
+- `supermotion`: `timeline` shows the lowest and highest gain of a sound with a fade or a volume curve; its JSON has them as `envelope`.
+- `supermotion`: readable colours in the `event`, `listicle`, `quiz` and `social` templates, and no flash in the square `stats`.
 - `nsh-render`: the GPU renderer draws text in perspective as the CPU renderer does, so **pixels change** in tilted text on the GPU. On Linux it could differ from one render to the next.
 - `supermotion`: every push to `master` publishes its builds for the six desktop targets as the `latest` prerelease. `install.sh` and `install.ps1` take it with `SUPERMOTION_VERSION=latest`, and on their own while no versioned release exists.
 - `supermotion`: moved to NSH 0.11.0. `preview` needs `nsh` 0.11.0 or newer, and says so when it finds an older one.
