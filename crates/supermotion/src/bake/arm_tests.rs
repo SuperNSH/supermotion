@@ -41,6 +41,22 @@ fn an_arm_tip_follows_its_goal_within_a_millimetre() {
 }
 
 #[test]
+fn an_arm_reaching_past_its_length_settles_stretched_towards_the_goal() {
+    let base = Vector::new(0.0, 2.0, 0.0);
+    for joint in ["hinge", "ball"] {
+        for goal in [[20.0, 9.0, 0.0], [0.0, 9.0, 0.0], [20.0, 2.0, 0.0], [2.2, 2.0, 0.0]] {
+            let path = json!({ "anchor": [0.5, 0, 0], "path": [{ "frame": 0, "position": goal }] });
+            let bake = physics(arm(joint, path), 120);
+            let stretched = base + (Vector::from_array(goal) - base).normalize() * 2.0;
+            for frame in 60..120 {
+                let off = (tip(&bake, "fore", [0.5, 0.0, 0.0], frame) - stretched).length();
+                assert!(off < 0.02, "{joint} {goal:?} frame {frame}: {off} m from stretched");
+            }
+        }
+    }
+}
+
+#[test]
 fn a_ball_jointed_arm_reaches_out_of_its_plane() {
     let goal = json!({ "anchor": [0.5, 0, 0], "path": [
         { "frame": 0, "position": [2, 2, 0] }, { "frame": 30, "position": [1, 1.4, 0.8] } ] });
