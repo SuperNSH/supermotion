@@ -50,7 +50,8 @@ export function LogoWall(props: LogoWallProps) {
   const height = px(180);
   const step = width + gap;
   const lines = portrait ? 4 : 3;
-  const loop = Math.max(logos.length, Math.ceil(video.width / step) + 1);
+  const loop = Math.ceil((Math.ceil(video.width / step) + 1) / logos.length) * logos.length;
+  const inset = 1;
   const tile = (logo: (typeof logos)[number], index: number) => (
     <View
       style={{
@@ -76,7 +77,6 @@ export function LogoWall(props: LogoWallProps) {
     const span = loop * step;
     return (((travel % span) + span) % span) - step;
   };
-  const edge = (left: number): number => Math.min(1, Math.max(0, (Math.min(left, video.width - left - width) + px(40)) / px(60)));
   return (
     <View style={{ position: "absolute", left: 0, top: 0, width: video.width, height: video.height, alignItems: "center", justifyContent: "center", gap: px(56), overflow: "hidden", opacity: leave(frame(), props.durationInFrames) }}>
       {heading === undefined ? null : (
@@ -89,10 +89,10 @@ export function LogoWall(props: LogoWallProps) {
           ))}
         </View>
       ) : (
-        <View style={{ width: video.width, height: lines * height + (lines - 1) * gap, opacity: ramp(frame(), 0, 12) }}>
+        <View style={{ width: video.width - inset * 2, height: lines * height + (lines - 1) * gap, overflow: "hidden", opacity: ramp(frame(), 0, 12) }}>
           {Array.from({ length: lines }, (_, line) =>
             Array.from({ length: loop }, (_, slot) => (
-              <View style={{ position: "absolute", left: offset(line, slot), top: line * (height + gap), opacity: edge(offset(line, slot)) }}>
+              <View style={{ position: "absolute", left: offset(line, slot) - inset, top: line * (height + gap) }}>
                 {tile(logos[(slot + line * 2) % logos.length], slot)}
               </View>
             )),

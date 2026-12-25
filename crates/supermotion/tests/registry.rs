@@ -363,6 +363,68 @@ fn official_items_pass_check_in_landscape_portrait_and_square() {
     }
 }
 
+const SOLID: fn(&[u8; 4]) -> Option<usize> =
+    |p| (0..3).find(|&at| p[at] > 230 && (0..3).all(|other| other == at || p[other] < 25));
+
+fn rows_of_three_pictures() -> tempfile::TempDir {
+    let dir = tempfile::Builder::new().prefix("supermotion-marquee-").tempdir().expect("a temp dir");
+    supermotion(dir.path(), &["add", "logo-wall"]);
+    let mut imports = "import { LogoWall } from \"./components/logo-wall\";".to_owned();
+    for (at, name) in ["red", "green", "blue"].into_iter().enumerate() {
+        imports += &format!("\nimport {name} from \"./{name}.png\";");
+        let file = std::fs::File::create(dir.path().join(format!("{name}.png"))).expect("the picture");
+        let mut encoder = png::Encoder::new(file, 8, 8);
+        encoder.set_color(png::ColorType::Rgba);
+        let mut pixel = [0, 0, 0, 255];
+        pixel[at] = 255;
+        let mut writer = encoder.write_header().expect("a PNG header");
+        writer.write_image_data(&pixel.repeat(64)).expect("PNG pixels");
+        writer.finish().expect("a whole PNG");
+    }
+    write_entry(
+        dir.path(),
+        "video.tsx",
+        &imports,
+        r##"<LogoWall variant="rows" logos={[{ name: "Red", image: red }, { name: "Green", image: green }, { name: "Blue", image: blue }]} theme={{ background: "#ff00ff" }} />"##,
+    );
+    let entry = std::fs::read_to_string(dir.path().join("video.tsx")).expect("the entry");
+    let longer = entry.replace("durationInFrames={60}", "durationInFrames={300}");
+    std::fs::write(dir.path().join("video.tsx"), longer).expect("the longer entry");
+    dir
+}
+
+#[test]
+fn logo_rows_never_put_a_logo_next_to_itself() {
+    let dir = rows_of_three_pictures();
+    for frame in ["120", "150", "180", "210", "240"] {
+        let file = std::io::BufReader::new(std::fs::File::open(still(dir.path(), frame)).expect("the still"));
+        let mut reader = png::Decoder::new(file).read_info().expect("a PNG header");
+        let mut pixels = vec![0; reader.output_buffer_size().expect("a PNG size")];
+        let width = reader.next_frame(&mut pixels).expect("PNG pixels").width as usize;
+        for (y, row) in pixels.chunks_exact(width * 4).enumerate() {
+            let mut seen = Vec::new();
+            let mut inside = None;
+            for pixel in row.as_chunks::<4>().0 {
+                let colour = SOLID(pixel);
+                if colour != inside {
+                    seen.extend(colour);
+                    inside = colour;
+                }
+            }
+            assert!(seen.windows(2).all(|pair| pair[0] != pair[1]), "frame {frame}, line {y}: {seen:?}");
+        }
+    }
+}
+
+#[test]
+fn logo_rows_run_off_both_edges_of_the_frame() {
+    let dir = rows_of_three_pictures();
+    for frame in ["15", "30", "45"] {
+        let (left, _, right, _) = magenta_bounds(&still(dir.path(), frame));
+        assert!(left <= 2 && right >= 637, "frame {frame}: tiles from {left} to {right}");
+    }
+}
+
 #[test]
 fn caption_subtitle_keeps_a_wrapped_page_inside_its_strip() {
     let dir = tempfile::Builder::new().prefix("supermotion-strip-").tempdir().expect("a temp dir");
