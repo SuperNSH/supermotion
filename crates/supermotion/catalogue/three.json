@@ -825,7 +825,7 @@
     "plain": ["dissolve effect", "scan lines on object", "glowing edges that get light", "make a shape melt away"],
     "technical": ["node material", "tsl", "surface shader", "wgsl"],
     "related": ["shaderMaterial", "Mesh"],
-    "example": "<Mesh material={surfaceMaterial(WGSL, { time })} />"
+    "example": "<Mesh geometry=\"sphere\" material={surfaceMaterial(WGSL, { time })} />"
   },
   {
     "name": "spriteFrame",
@@ -1482,7 +1482,7 @@
     "plain": ["colour corners of a primitive", "gradient over the model", "paint vertices", "rainbow across the solid"],
     "technical": ["per vertex colour"],
     "related": ["material.emissiveFromColor"],
-    "example": "<Mesh geometry=\"box\" colors={[\"#f00\", \"#0f0\", \"#00f\"]} />"
+    "example": "<Mesh geometry=\"box\" colors={Array.from({ length: 24 }, (_, i) => [\"#f00\", \"#0f0\", \"#00f\", \"#ff0\"][i % 4])} />"
   },
   {
     "name": "Mesh.animation",

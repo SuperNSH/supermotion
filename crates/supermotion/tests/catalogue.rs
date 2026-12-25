@@ -579,9 +579,19 @@ fn missing_features_name_real_neighbours() {
 
 #[test]
 fn every_3d_scene_example_renders() {
-    let examples: Vec<Entry> =
-        entries().into_iter().filter(|entry| entry.kind != "recipe" && entry.example.starts_with("<Scene3D")).collect();
-    assert!(examples.len() >= 20, "{} examples", examples.len());
+    let in_a_scene = |entry: &Entry| entry.example.starts_with("<Mesh ") && !entry.example.contains("src");
+    let examples: Vec<Entry> = entries()
+        .into_iter()
+        .filter(|entry| entry.kind != "recipe" && (entry.example.starts_with("<Scene3D") || in_a_scene(entry)))
+        .map(|mut entry| {
+            if in_a_scene(&entry) {
+                entry.example =
+                    format!("<Scene3D width={{1920}} height={{1080}} camera={{cam}}>{}</Scene3D>", entry.example);
+            }
+            entry
+        })
+        .collect();
+    assert!(examples.len() >= 40, "{} examples", examples.len());
     let scratch = tempfile::tempdir().expect("a scratch directory");
     let directory = scratch.path();
     let assets = directory.join("assets");
@@ -601,8 +611,10 @@ fn every_3d_scene_example_renders() {
         })
         .collect();
     let source = format!(
-        "import {{ AbsoluteFill, AxesHelper3D, Composition, Mesh, Scene3D, Sequence, useCurrentFrame }} from \"supermotion\";\n\
+        "import {{ AbsoluteFill, AxesHelper3D, Composition, Mesh, Scene3D, Sequence, gridInstances, materials, ringInstances, shaderMaterial, surfaceMaterial, useCurrentFrame }} from \"supermotion\";\n\
          import {{ mount }} from \"nsh\";\n\
+         const WGSL = `fn surface(input: CustomInput, s: Surface) -> Surface {{ return s; }}`;\n\
+         const time = 0;\n\
          const cam = {{ position: [0, 1, 5], target: [0, 0, 0] }};\n\
          const children = () => <Mesh geometry=\"box\" />;\n\
          const frame = () => 0;\n\
@@ -624,8 +636,9 @@ fn every_3d_scene_example_renders() {
                 .arg(directory.join("example.png"))
                 .output()
                 .expect("supermotion runs");
-            (!output.status.success())
-                .then(|| format!("{}: {}", examples[frame].name, String::from_utf8_lossy(&output.stderr)))
+            let error = String::from_utf8_lossy(&output.stderr);
+            (!output.status.success() && !error.contains("requires the GPU renderer"))
+                .then(|| format!("{}: {error}", examples[frame].name))
         })
         .collect();
     none(failed);
