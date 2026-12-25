@@ -59,10 +59,6 @@ impl Guide {
         }
     }
 
-    fn seen(&self) -> Seen {
-        if self.veil.count > self.solid.count { self.veil } else { self.solid }
-    }
-
     fn light_variance(&self) -> f32 {
         if self.covered <= 0.0 {
             return 0.0;
@@ -106,7 +102,21 @@ pub(super) fn filter(pixels: &[Pixel], size: (u32, u32), samples: u32, threads: 
     let inside = |x: isize, y: isize| {
         (x >= 0 && y >= 0 && (x as usize) < width && (y as usize) < height).then(|| y as usize * width + x as usize)
     };
-    let seen: Vec<Seen> = pixels.iter().map(|pixel| pixel.guide.seen()).collect();
+    let veiled = |index: usize| {
+        let (x, y) = ((index % width) as isize, (index / width) as isize);
+        let near = (-1..=1).flat_map(|dy| (-1..=1).filter_map(move |dx| inside(x + dx, y + dy)));
+        near.map(|near| i64::from(pixels[near].guide.veil.count) - i64::from(pixels[near].guide.solid.count))
+            .sum::<i64>()
+            > 0
+    };
+    let seen: Vec<Seen> = (pixels.iter().enumerate())
+        .map(|(index, Pixel { guide, .. })| match (guide.veil.count, guide.solid.count) {
+            (0, _) => guide.solid,
+            (_, 0) => guide.veil,
+            _ if veiled(index) => guide.veil,
+            _ => guide.solid,
+        })
+        .collect();
     let albedo: Vec<Vec3> =
         seen.iter().map(|seen| (seen.albedo / seen.count.max(1) as f32).max(Vec3::splat(0.02))).collect();
     let mut surfaces: Vec<Option<Surface>> = seen

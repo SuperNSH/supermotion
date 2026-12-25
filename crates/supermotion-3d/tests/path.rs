@@ -581,7 +581,10 @@ fn denoise_smooths_what_the_view_passes_through() -> Result<()> {
     };
     let mut frosted = glass(0.0);
     frosted.roughness = 0.5;
-    let cases = [("half", faded(0.5)), ("faint", faded(0.05)), ("clear", glass(0.0)), ("frosted", frosted)];
+    let mut milky = glass(0.0);
+    milky.transmission = 0.7;
+    let cases =
+        [("half", faded(0.5)), ("faint", faded(0.05)), ("clear", glass(0.0)), ("frosted", frosted), ("milky", milky)];
     for (name, material) in cases {
         for background in [None, Some(Vec4::new(0.05, 0.1, 0.4, 1.0))] {
             let square = plane(8.0, Mat4::IDENTITY, material.clone())?;
