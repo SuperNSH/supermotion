@@ -5,7 +5,7 @@ use rapier3d::{
     pipeline::PhysicsWorld,
 };
 
-use super::{Body, Group, Scene, events::Contacts, refused, soft::Kind};
+use super::{Body, Group, Scene, events::Contacts, refused, soft::Kind, wind::Air};
 use crate::Error;
 
 pub(super) struct Sim<'a> {
@@ -131,6 +131,7 @@ impl<'a> Sim<'a> {
                 self.world.bodies[*handle].set_next_kinematic_position(path.at(next).0);
             }
         }
+        self.blow();
         self.contacts.before_step(&self.world);
         self.world.step();
         self.contacts.after_step(&self.world, self.step);
@@ -139,6 +140,30 @@ impl<'a> Sim<'a> {
             self.flatten();
         }
         Ok(())
+    }
+
+    fn blow(&mut self) {
+        let Some(fields) = &self.scene.wind else { return };
+        let rate = f64::from(self.scene.rate);
+        let air = Air {
+            fields,
+            plane: self.scene.space.plane,
+            time: self.step as f64 / rate,
+            step: self.world.integration_parameters.dt,
+        };
+        for (&(group, ..), handle) in self.bodies.iter().zip(&self.handles) {
+            let Some(handle) = handle else { continue };
+            if group.kind.is_dynamic() && group.drag > 0.0 {
+                air.push(&mut self.world.bodies[*handle], group.drag);
+            }
+        }
+        for (soft, handle) in self.scene.soft.iter().zip(&self.soft) {
+            if soft.drag > 0.0
+                && let Some(body) = self.world.soft_bodies.get_mut(*handle)
+            {
+                air.push_soft(body, soft.kind, soft.drag);
+            }
+        }
     }
 
     pub(super) fn faces(&self) -> Vec<Vec<[u32; 3]>> {

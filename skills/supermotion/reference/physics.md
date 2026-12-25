@@ -1,6 +1,6 @@
 # Physics: Falling, Colliding and Jointed Bodies
 
-`physics()` simulates rigid bodies (objects that move and collide but do not bend) and soft ones (cloth, ropes, jellies) once, as a bake, and every frame reads the saved result. Declaring it on the composition and reading it with `useBake` are described under "Bakes" in [api.md](api.md). There is no tearing, wind or shattering.
+`physics()` simulates rigid bodies (objects that move and collide but do not bend) and soft ones (cloth, ropes, jellies) once, as a bake, and every frame reads the saved result. Declaring it on the composition and reading it with `useBake` are described under "Bakes" in [api.md](api.md). There is no tearing or shattering.
 
 For a rope or cable that only has to hang and sway, use `catenary` ([three.md](three.md)), which needs no simulation.
 
@@ -38,6 +38,7 @@ Units are metres and seconds, y is up. Each body group is one pose track with th
 | `density`, `friction`, `restitution` | 1, 0.5, 0 | Where two surfaces touch, their values are averaged; the floor has 0.5 and 0. |
 | `start` | 0 | A frame, or one per body. Until then the body is neither in the world nor drawn. |
 | `ccd` | false | For fast or thin bodies that pass through other moving ones. |
+| `drag` | 1 | How hard the air of `wind` (below) pulls a dynamic body; 0 leaves it alone. |
 
 `box` and `sphere` tracks carry their size, so draw them with a `Mesh` of the default size. Give the mesh of any other shape the same size yourself: `args={[radius, height]}`, where a capsule's `height` is its straight part. A bake over 512 MiB (28 bytes per body per frame) is refused.
 
@@ -58,6 +59,33 @@ A joint is `{ type, a, b, anchorA?, anchorB? }`. `a` and `b` are body names (`"b
 ## Flat scenes
 
 With `plane: { pixelsPerMetre }` the scene is flat and written in composition pixels, y down: `positions`, `velocity`, anchors and `walls: { x, y }` are `[x, y]`, `rotations` and `spin` are one clockwise angle in degrees, shapes are `box` (`size: [w, h]`), `sphere` (a disc), `capsule` and `hull`, and `gravity` stays in m/s² with y up. `ground` is refused: use a `walls.y` bound. Each body group is saved as one `[x, y, angle]` row per body, in pixels and clockwise degrees: `useBake(name).useTrack(group)` gives `(frame) => rows` to place views with (the `physics-flat` composition in `examples/features/physics.tsx`).
+
+## Wind
+
+`wind` on `physics()` is a list of the fields `fieldOf` takes (`wind`, `noise`, `vortex`, `point`; [api.md](api.md)), summed and read as the velocity of the air in m/s, at the simulated time in seconds. Without `wind` there is no air at all; `wind: []` is still air, which slows what moves.
+
+```tsx
+physics({
+  wind: [
+    { type: "wind", x: 7, y: 0, z: 2 },
+    { type: "noise", scale: 0.7, strength: 3, speed: 0.8, seed: "gust" },
+  ],
+  cloth: { flag: { size: [2.1, 1.3], position: [0, 2.3, 0], segments: [21, 13], density: 0.2, pins: ["left"] } },
+})
+```
+
+Each body group, cloth, rope and jelly has its own `drag` (default 1, 0 = untouched):
+
+| What | Force | Notes |
+|---|---|---|
+| `cloth`, `jelly` | `drag` x area x the part of (air - surface velocity) across each triangle | Air along a surface does nothing. |
+| dynamic body | `drag` x (air - velocity), at its centre | In newtons per m/s whatever the size, so light bodies follow the air and heavy ones hardly move. |
+| `softRope` | the same, for the whole rope, shared by its particles | |
+
+- A flag at the default `density` of 1 is heavy and sags; 0.2 flies.
+- `noise` blows in x and y only. A cloth facing +Z is pushed by air with a `z` part, so give a `wind` field one.
+- A drag too strong for the mass cannot carry anything past the air's own speed.
+- In a flat scene the fields are written in pixels, y down: positions and radii in pixels, the air in pixels per second. `scale` of a `noise` field is per pixel.
 
 ## Sound on impact
 
@@ -124,6 +152,7 @@ The types are `PhysicsCloth`, `PhysicsClothPoint`, `PhysicsRope`, `PhysicsJelly`
 
 ## What was run
 
+- `physics-wind` in `examples/features/physics.tsx` (a flag, a rope and two light balls in a gusty wind) rendered 120 frames on the CPU with equal frame hashes at 1 and 8 workers.
 - `physics-soft` in `examples/features/physics.tsx` (a curtain on a moving rod, a rope with a weight, a jelly cube) rendered 120 frames on the CPU with equal frame hashes at 1 and 8 workers.
 
 - `physics-flat` in the same file (24 discs in a box) rendered 90 frames on the CPU with equal frame hashes at 1 and 8 workers.

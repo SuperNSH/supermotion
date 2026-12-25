@@ -4,7 +4,10 @@ use rapier3d::{
     math::{Pose, Vector},
 };
 use serde_json::{Map, Value};
-use supermotion_3d::bake::{BakeData, MAX_BYTES, MAX_TRACKS, TrackData, Values, blend};
+use supermotion_3d::{
+    bake::{BakeData, MAX_BYTES, MAX_TRACKS, TrackData, Values, blend},
+    noise::FieldSpec,
+};
 
 use super::{Job, Kind};
 use crate::Error;
@@ -19,6 +22,9 @@ mod soft;
 #[cfg(test)]
 mod soft_tests;
 mod space;
+mod wind;
+#[cfg(test)]
+mod wind_tests;
 
 use joints::Joint;
 use path::Path;
@@ -29,12 +35,13 @@ use space::Space;
 pub(super) const KIND: Kind = Kind { name: "physics", version: 1, inputs: |_| Vec::new(), run };
 
 const MAX_BODIES: usize = 10_000;
-const SCENE_FIELDS: [&str; 12] = [
+const SCENE_FIELDS: [&str; 13] = [
     "kind",
     "gravity",
     "stepsPerSecond",
     "ground",
     "walls",
+    "wind",
     "plane",
     "bodies",
     "cloth",
@@ -43,7 +50,7 @@ const SCENE_FIELDS: [&str; 12] = [
     "joints",
     "events",
 ];
-const BODY_FIELDS: [&str; 12] = [
+const BODY_FIELDS: [&str; 13] = [
     "shape",
     "type",
     "positions",
@@ -56,6 +63,7 @@ const BODY_FIELDS: [&str; 12] = [
     "start",
     "ccd",
     "path",
+    "drag",
 ];
 const PLACED_BY_PATH: [&str; 4] = ["positions", "rotations", "velocity", "spin"];
 
@@ -64,6 +72,7 @@ struct Scene {
     rate: u32,
     ground: bool,
     walls: Vec<ColliderBuilder>,
+    wind: Option<Vec<FieldSpec>>,
     space: Space,
     joints: Vec<Joint>,
     groups: Vec<Group>,
@@ -80,6 +89,7 @@ struct Group {
     friction: f32,
     restitution: f32,
     ccd: bool,
+    drag: f32,
     disc: Option<f32>,
     path: Option<Path>,
     bodies: Vec<Body>,
@@ -250,6 +260,7 @@ fn scene(spec: &Value) -> Result<Scene, Error> {
         return Err(refused("ground is at y = 0, the top of a flat scene; give walls a y instead".to_owned()));
     }
     let walls = space.walls(fields.get("walls"))?;
+    let wind = wind::fields(fields.get("wind"))?;
     let none = Map::new();
     let soft_only = soft::declares(fields);
     let listed = match fields.get("bodies") {
@@ -279,7 +290,7 @@ fn scene(spec: &Value) -> Result<Scene, Error> {
     let events = events::settings(fields.get("events"))?;
     let joints = joints::joints(fields.get("joints"), &groups, space)?;
     let soft = soft::soft_bodies(fields, &groups, space)?;
-    Ok(Scene { gravity, rate, ground, walls, space, joints, groups, soft, events })
+    Ok(Scene { gravity, rate, ground, walls, wind, space, joints, groups, soft, events })
 }
 
 fn group(name: &str, value: &Value, space: Space) -> Result<Group, Error> {
@@ -333,6 +344,7 @@ fn group(name: &str, value: &Value, space: Space) -> Result<Group, Error> {
         friction: amount("friction", 0.5)?,
         restitution: amount("restitution", 0.0)?,
         ccd: flag(fields, "ccd", &format!("{at}.ccd"))?,
+        drag: amount("drag", 1.0)?,
         disc: match (space.plane, shape_name.as_str()) {
             (Some(_), Some("sphere")) => Some(space.length(above_zero(&format!("{at}.radius"), fields.get("radius"))?)),
             _ => None,

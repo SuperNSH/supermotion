@@ -1,3 +1,4 @@
+import type { FieldSpec } from "./noise";
 import type { Vec3 } from "./three";
 
 export type PhysicsPoint = Vec3 | [number, number];
@@ -18,6 +19,7 @@ export type PhysicsBodies = PhysicsShape & {
   restitution?: number;
   start?: number | number[];
   ccd?: boolean;
+  drag?: number;
 } & (
     | {
         type?: "dynamic" | "fixed";
@@ -50,6 +52,7 @@ type Soft<Point extends string> = {
   friction?: number;
   stiffness?: number;
   damping?: number;
+  drag?: number;
   pins?: (Point | number)[];
   attach?: PhysicsAttachment<Point>[];
 };
@@ -87,6 +90,7 @@ export type PhysicsOptions = {
   stepsPerSecond?: number;
   ground?: boolean;
   walls?: false | { x?: [number, number]; y?: [number, number]; z?: [number, number] };
+  wind?: FieldSpec[];
   plane?: { pixelsPerMetre: number };
   bodies?: Record<string, PhysicsBodies>;
   cloth?: Record<string, PhysicsCloth>;

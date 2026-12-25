@@ -145,6 +145,48 @@ const soft: PhysicsOptions = {
   jelly: { cube: { size: [0.9, 0.9, 0.9], position: [1, 2, 0.6], rotation: [12, 20, 8] } },
 };
 
+const breeze: PhysicsOptions = {
+  ground: true,
+  wind: [
+    { type: "wind", x: 7, y: 0, z: 2 },
+    { type: "noise", scale: 0.7, strength: 3, speed: 0.8, seed: "gust" },
+  ],
+  bodies: {
+    pole: { shape: "cylinder", radius: 0.04, height: 3, type: "fixed", positions: [-1.8, 1.5, 0] },
+    balloon: { shape: "sphere", radius: 0.22, density: 0.3, drag: 0.02, positions: [[-3, 1.2, 0.5], [-2.6, 2.2, -0.6]], start: [0, 20] },
+  },
+  cloth: {
+    flag: { size: [2.1, 1.3], position: [-0.71, 2.3, 0], segments: [21, 13], density: 0.2, pins: ["left"] },
+  },
+  softRope: { streamer: { from: [1.6, 2.6, 0], to: [1.6, 1.2, 0], segments: 20, density: 0.1, drag: 0.3, pins: ["start"] } },
+};
+
+function Breeze() {
+  const air = useBake("air");
+  const streamer = air.useTrack("streamer");
+  const frame = useCurrentFrame();
+  return (
+    <AbsoluteFill style={{ backgroundColor: "#0b1120" }}>
+      <Scene3D width={1280} height={720} camera={{ position: [0, 2.2, 6.5], target: [0, 1.6, 0], fov: 45 }} environment="studio">
+        <Light type="directional" position={[3, 6, 4]} intensity={1.4} />
+        <Mesh geometry="plane" args={[60, 60]} rotation={[-90, 0, 0]} material={{ color: "#1e293b", roughness: 0.9 }} />
+        <Mesh geometry="cylinder" args={[0.04, 3]} baked={() => air.transform("pole", 0, frame())} material={{ color: "#94a3b8" }} />
+        <CustomMesh3D
+          positions={() => air.points("flag", frame())}
+          indices={air.indices("flag.faces")}
+          material={{ color: "#f87171", roughness: 0.8, doubleSided: true }}
+        />
+        <Mesh geometry="sphere" instances={air.instances("balloon", frame())} material={{ color: "#38bdf8" }} />
+        <Mesh geometry="box" args={[0.06, 0.06, 0.06]} position={[1.6, 2.6, 0]} material={{ color: "#94a3b8" }} />
+        {() => {
+          const path = streamer(frame()).map((row) => row as Vec3);
+          return path.length > 1 ? <Tube3D path={path} radius={0.025} material={{ color: "#fbbf24" }} /> : null;
+        }}
+      </Scene3D>
+    </AbsoluteFill>
+  );
+}
+
 function Soft() {
   const room = useBake("room");
   const cord = room.useTrack("cord");
@@ -181,5 +223,6 @@ mount(() => (
     <Composition id="physics" width={1280} height={720} fps={30} durationInFrames={150} component={Toys} bakes={{ toys: physics(scene) }} />
     <Composition id="physics-flat" width={1280} height={720} fps={30} durationInFrames={90} component={Pit} bakes={{ pit: physics(pit) }} />
     <Composition id="physics-soft" width={1280} height={720} fps={30} durationInFrames={120} component={Soft} bakes={{ room: physics(soft) }} />
+    <Composition id="physics-wind" width={1280} height={720} fps={30} durationInFrames={120} component={Breeze} bakes={{ air: physics(breeze) }} />
   </>
 ));

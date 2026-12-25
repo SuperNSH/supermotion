@@ -9,7 +9,7 @@ use crate::{
     bake::{BAKES, Bakes, Request},
 };
 
-fn bake(mut spec: Value, frames: u32) -> Result<(Arc<Bake>, Vec<u8>), Error> {
+pub(super) fn bake(mut spec: Value, frames: u32) -> Result<(Arc<Bake>, Vec<u8>), Error> {
     spec["kind"] = json!("physics");
     let dir = tempfile::tempdir().expect("a temp dir");
     let assets = AssetResolver::from_files(dir.path(), []).expect("a resolver");
@@ -19,11 +19,11 @@ fn bake(mut spec: Value, frames: u32) -> Result<(Arc<Bake>, Vec<u8>), Error> {
     Ok((baked.bake, file))
 }
 
-fn soft(spec: Value, frames: u32) -> Arc<Bake> {
+pub(super) fn soft(spec: Value, frames: u32) -> Arc<Bake> {
     bake(spec, frames).expect("bakes").0
 }
 
-fn points(bake: &Bake, name: &str, frame: u32) -> Vec<[f32; 3]> {
+pub(super) fn points(bake: &Bake, name: &str, frame: u32) -> Vec<[f32; 3]> {
     let track = bake.track(name).expect("a track");
     assert_eq!(track.kind, TrackKind::Points);
     (0..track.items)
@@ -39,7 +39,7 @@ fn faces(bake: &Bake, name: &str) -> Vec<[u32; 3]> {
     bake.indices(bake.track(name).expect("a track"), 0)
 }
 
-fn distance(a: [f32; 3], b: [f32; 3]) -> f32 {
+pub(super) fn distance(a: [f32; 3], b: [f32; 3]) -> f32 {
     a.iter().zip(b).map(|(a, b)| (a - b) * (a - b)).sum::<f32>().sqrt()
 }
 

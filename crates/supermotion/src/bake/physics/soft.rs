@@ -11,7 +11,7 @@ use crate::Error;
 const KINDS: [Kind; 3] = [Kind::Cloth, Kind::Rope, Kind::Jelly];
 const MAX_PARTICLES: u64 = 10_000;
 const MAX_SEGMENTS: u64 = 200;
-const SHARED_FIELDS: [&str; 6] = ["density", "friction", "stiffness", "damping", "pins", "attach"];
+const SHARED_FIELDS: [&str; 7] = ["density", "friction", "stiffness", "damping", "drag", "pins", "attach"];
 const THICKNESS: f32 = 0.02;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -70,6 +70,7 @@ pub(super) struct Soft {
     pub(super) name: String,
     pub(super) builder: SoftBodyBuilder,
     pub(super) attached: Vec<(u32, usize)>,
+    pub(super) drag: f32,
 }
 
 impl Soft {
@@ -233,7 +234,7 @@ fn one(name: &str, kind: Kind, value: &Value, groups: &[Group], particles: &mut 
         let (body, _) = joints::body(&at, "to", fields, groups)?;
         attached.extend(particles.into_iter().map(|particle| (particle, body)));
     }
-    Ok(Soft { kind, name: name.to_owned(), builder, attached })
+    Ok(Soft { kind, name: name.to_owned(), builder, attached, drag: from_zero("drag", 1.0)? })
 }
 
 fn sides<const N: usize>(at: &str, fields: &Map<String, Value>, many: &str) -> Result<[f32; N], Error> {
