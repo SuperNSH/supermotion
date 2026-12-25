@@ -141,6 +141,21 @@ fn a_decal_fades_with_the_opacity_of_its_mesh() -> Result<()> {
 }
 
 #[test]
+fn a_decal_on_fur_lies_on_the_tips_of_the_hairs() -> Result<()> {
+    let sticker = format!("[{}]", decal([0.0; 3], [0.8, 0.8, 0.2]));
+    let copies = r#","instances":{"matrices":[[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1]]}"#;
+    for more in ["", copies] {
+        let furry = scene(&format!(r#"{PLANE},"fur":{{"length":0.2,"density":16}}{more}"#), &sticker)?;
+        let painted = render(&furry, 64, 64, 2)?;
+        for (x, y) in (26..38).flat_map(|y| (26..38).map(move |x| (x, y))) {
+            let [red, green, blue, _] = red_at(&painted, x, y);
+            assert!(red > 200 && green < 10 && blue < 10, "hair shows at {x},{y}: {red},{green},{blue}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn a_box_that_misses_adds_nothing_and_seventeen_decals_are_refused() -> Result<()> {
     let far = scene(PLANE, &format!("[{}]", decal([9.0, 0.0, 0.0], [0.5, 0.5, 0.5])))?;
     assert_eq!(far.objects.len(), 1);

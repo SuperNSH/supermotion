@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::f32::consts::TAU;
 use std::sync::Arc;
@@ -550,6 +551,14 @@ struct Surface<'a> {
     material: &'a Material,
 }
 
+fn furred(mesh: &Mesh, length: f32) -> Cow<'_, Mesh> {
+    if length == 0.0 {
+        return Cow::Borrowed(mesh);
+    }
+    let positions = mesh.positions.iter().zip(&mesh.normals).map(|(&at, &normal)| at + normal * length).collect();
+    Cow::Owned(Mesh { positions, ..mesh.clone() })
+}
+
 fn push_decals(
     surfaces: &[Surface<'_>],
     matrix: Mat4,
@@ -565,6 +574,11 @@ fn push_decals(
     if list.len() > MAX_DECALS {
         return Err(Error::new(format!("decals takes at most {MAX_DECALS}, not {}", list.len())));
     }
+    let hair = match fields.get("fur").filter(|value| !value.is_null()) {
+        Some(value) => parse_fur(value)?.length,
+        None => 0.0,
+    };
+    let tips: Vec<_> = surfaces.iter().map(|surface| furred(surface.posed.0, hair)).collect();
     for (index, value) in list.iter().enumerate() {
         let entry = object(value, "decals entry")?;
         let size = vec3(entry.get("size"), "decal size")?;
@@ -577,9 +591,9 @@ fn push_decals(
         let lift = DECAL_LIFT * size.x.max(size.y) * (1.0 + index as f32 / 4.0);
         let mut mesh = Mesh::default();
         let mut under = None;
-        for surface in surfaces {
+        for (surface, tips) in surfaces.iter().zip(&tips) {
             let before = mesh.indices.len();
-            decal.lay(surface.rest, surface.posed, lift, &mut mesh)?;
+            decal.lay(surface.rest, (tips, surface.posed.1), lift, &mut mesh)?;
             if mesh.indices.len() > before {
                 under.get_or_insert(surface.material);
             }
