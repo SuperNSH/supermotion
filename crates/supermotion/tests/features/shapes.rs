@@ -225,6 +225,17 @@ fn a_width_profile_scales_the_stroke_without_clipping_it() {
 }
 
 #[test]
+fn a_closed_ribbon_has_a_round_join_where_it_starts_and_ends() {
+    for kind in ["loop butt", "loop square"] {
+        let frame = stroked(kind);
+        assert!(red(frame.at(15, 15)), "{kind}: the corner at the seam is filled");
+        assert_eq!(frame.at(11, 11)[3], 0, "{kind}: and it is round");
+        assert_eq!(frame.at(100, 50)[3], 0, "{kind}: the inside stays empty");
+    }
+    assert_eq!(stroked("loop drawn").at(15, 15)[3], 0, "a half drawn loop keeps its butt caps");
+}
+
+#[test]
 fn arrow_tips_sit_on_the_ends_of_a_curve() {
     let frame = stroked("arrows");
     assert!(red(frame.at(197, 20)), "the head reaches the end point");

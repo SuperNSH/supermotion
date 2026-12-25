@@ -295,7 +295,7 @@ function boxOf(data: PathData, paint: ResolvedPaint): Box {
   let pad = paint.stroke === "none" ? 0 : paint.strokeWidth;
   if (stroked(paint)) {
     if (paint.halfAt !== null) {
-      for (const line of ribbonOf(data, paint.halfAt)) for (const sample of line) pad = Math.max(pad, 2 * sample.half);
+      for (const line of ribbonOf(data, paint.halfAt)) for (const sample of line.samples) pad = Math.max(pad, 2 * sample.half);
     }
     if (paint.arrowStart || paint.arrowEnd) pad = Math.max(pad, 1.25 * headLength(paint.strokeWidth));
   }

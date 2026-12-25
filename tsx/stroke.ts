@@ -5,9 +5,12 @@ import { pathLength, pointAtLength, tangentAtLength, type PathData, type PathPoi
 export type StrokeSample = PathPoint & { readonly at: number; readonly half: number };
 
 const SAMPLE_STEP = 2;
+const SEAM = 1e-6;
 
-export function ribbonOf(data: PathData, halfAt: (distance: number, length: number) => number): StrokeSample[][] {
-  const lines: StrokeSample[][] = [];
+export type StrokeLine = { readonly closed: boolean; readonly samples: readonly StrokeSample[] };
+
+export function ribbonOf(data: PathData, halfAt: (distance: number, length: number) => number): StrokeLine[] {
+  const lines: StrokeLine[] = [];
   let before = 0;
   for (const sub of data) {
     const length = pathLength([sub]);
@@ -26,7 +29,7 @@ export function ribbonOf(data: PathData, halfAt: (distance: number, length: numb
       walked += size;
       start = { x: curve[4], y: curve[5] };
     }
-    lines.push(line);
+    lines.push({ closed: sub.closed, samples: line });
     before += length;
   }
   return lines;
@@ -101,19 +104,22 @@ function visible(line: readonly StrokeSample[], from: number, to: number): Strok
 
 export function emitRibbon(
   cx: CanvasRenderingContext2D,
-  lines: readonly StrokeSample[][],
+  lines: readonly StrokeLine[],
   from: number,
   to: number,
   cap: Cap,
 ): void {
-  for (const line of lines) {
-    const points = visible(line, from, to);
+  for (const { closed, samples } of lines) {
+    const points = visible(samples, from, to);
     if (points.length < 2) continue;
+    const loop = closed && from <= samples[0].at + SEAM && to >= samples[samples.length - 1].at - SEAM;
+    if (loop) points.push(points[1]);
+    const ends = loop ? "butt" : cap;
     const headings = points.slice(1).map((point, i) => Math.atan2(point.y - points[i].y, point.x - points[i].x));
     const outline = sideOf(points, headings, 1);
-    capOf(outline, points[points.length - 1], headings[headings.length - 1], cap);
+    capOf(outline, points[points.length - 1], headings[headings.length - 1], ends);
     outline.push(...sideOf(points, headings, -1).reverse());
-    capOf(outline, points[0], headings[0] + Math.PI, cap);
+    capOf(outline, points[0], headings[0] + Math.PI, ends);
     outline.forEach(([x, y], i) => (i === 0 ? cx.moveTo(x, y) : cx.lineTo(x, y)));
     cx.closePath();
   }
