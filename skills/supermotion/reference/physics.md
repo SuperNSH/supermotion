@@ -61,7 +61,7 @@ With `plane: { pixelsPerMetre }` the scene is flat and written in composition pi
 
 ## Sound on impact
 
-A `hit` event is the first touch of two things, at least one of them a body. `strength` is their closing speed just before contact in m/s, `a` and `b` are item names (`b` is null for the floor), and `frame` plus `sub` is when they touch. Tune them with `events: { minStrength, limit, cooldownFrames }`: 0.5 m/s, the 500 strongest (20,000 at most) and 6 frames between two hits of the same pair.
+A `hit` event is the moment two things, at least one of them a body, start to push on each other; passing close is not one, and two that part and meet again make another. `strength` is their closing speed just before contact in m/s (estimated from the push when a row is struck all within one step), `a` and `b` are item names (`b` is null for the floor or a wall), and `frame` plus `sub` is when they touch. Tune them with `events: { minStrength, limit, cooldownFrames }`: 0.5 m/s, the 500 strongest (20,000 at most) and 6 frames between two hits of the same pair.
 
 ```tsx
 {pile.events({ kind: "hit" }).map((hit) => (

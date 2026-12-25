@@ -2,7 +2,7 @@ use rapier3d::{
     dynamics::{LockedAxes, MassProperties, RigidBodyBuilder, RigidBodyHandle},
     geometry::{ColliderBuilder, SharedShape},
     math::{Pose, Rotation, Vector},
-    pipeline::{ActiveEvents, PhysicsWorld},
+    pipeline::PhysicsWorld,
 };
 
 use super::{Body, Group, Scene, events::Contacts, refused};
@@ -80,8 +80,7 @@ impl<'a> Sim<'a> {
                 .density(group.density)
                 .friction(group.friction)
                 .restitution(group.restitution)
-                .user_data(index as u128 + 1)
-                .active_events(ActiveEvents::COLLISION_EVENTS);
+                .user_data(index as u128 + 1);
             if let Some(radius) = group.disc {
                 // why: rapier only has a ball for a round flat body, whose 3D mass is not a disc's.
                 let mass = group.density * std::f32::consts::PI * radius * radius;
@@ -113,8 +112,9 @@ impl<'a> Sim<'a> {
                 self.world.bodies[*handle].set_next_kinematic_position(path.at(next).0);
             }
         }
-        self.contacts.at_step(self.step);
-        self.world.step_with_events(&(), &self.contacts);
+        self.contacts.before_step(&self.world);
+        self.world.step();
+        self.contacts.after_step(&self.world, self.step);
         self.step += 1;
         if self.scene.space.plane.is_some() {
             self.flatten();

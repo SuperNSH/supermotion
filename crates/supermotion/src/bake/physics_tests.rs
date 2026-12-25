@@ -190,7 +190,7 @@ fn a_fixed_scene_bakes_the_committed_bytes_on_every_system() {
     let (_, file) = bake(&spec, 30.0, 60).expect("bakes");
     assert_eq!(
         blake3::hash(&file).to_hex().as_str(),
-        "5a338105fc63e3fbb399320b6c36395a4c64f2ad0b3345fc3d81b420f3b245ec"
+        "812c002ae16caa4cc04a1ebf99ecbff8a783dad62df8aa191f2e44a8cba078e9"
     );
 }
 
@@ -309,6 +309,44 @@ fn two_balls_make_one_hit_at_the_frame_they_touch() {
     for axis in event.position {
         close(axis, 0.0, 0.01);
     }
+}
+
+fn pairs(bake: &Bake) -> Vec<(&str, &str)> {
+    hits(bake).iter().map(|(_, a, b, _)| (a.expect("a body"), b.unwrap_or("ground"))).collect()
+}
+
+#[test]
+fn things_that_start_millimetres_apart_still_hit_each_other() {
+    for gap in [0.001, 0.005] {
+        let row = physics(
+            json!({ "gravity": [0, 0, 0], "bodies": {
+                "a": { "shape": "sphere", "radius": 0.5, "positions": [-1.1, 0, 0], "velocity": [3, 0, 0] },
+                "b": { "shape": "sphere", "radius": 0.5,
+                       "positions": [[0, 0, 0], [1.0 + gap, 0, 0], [2.0 + 2.0 * gap, 0, 0]] },
+            }}),
+            45,
+        );
+        assert_eq!(pairs(&row), [("a[0]", "b[0]"), ("b[0]", "b[1]"), ("b[1]", "b[2]")], "gap {gap}");
+    }
+    let drop = physics(
+        json!({ "ground": true, "bodies": { "a": { "shape": "sphere", "radius": 0.5, "positions": [0, 0.519, 0] } } }),
+        45,
+    );
+    assert_eq!(pairs(&drop), [("a[0]", "ground")]);
+    close(hits(&drop)[0].3, (2.0_f32 * 9.81 * 0.019).sqrt(), 0.05);
+}
+
+#[test]
+fn a_near_miss_is_not_a_hit() {
+    let bake = physics(
+        json!({ "gravity": [0, 0, 0], "events": { "minStrength": 0 }, "bodies": {
+            "a": { "shape": "sphere", "radius": 0.5, "positions": [-2, 0, 0], "velocity": [8, 0, 0] },
+            "post": { "shape": "sphere", "radius": 0.5, "positions": [0, 1.01, 0], "type": "fixed" },
+        }}),
+        30,
+    );
+    assert_eq!(position(&bake, "a", 0, 29)[1], 0.0);
+    assert_eq!(hits(&bake), []);
 }
 
 fn rattle(cooldown: u32) -> Arc<Bake> {
