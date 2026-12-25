@@ -208,6 +208,25 @@ fn moving_water_is_the_same_at_any_worker_count_and_from_any_start_frame() {
 }
 
 #[test]
+fn a_decal_on_a_bumped_mesh_reaches_the_frame_and_turns_with_it() {
+    let stage = Stage::new();
+    let draw = |workers: usize, range: Option<(u32, u32)>| {
+        stage
+            .render("decals.tsx", "badge", |job| {
+                job.concurrency = Some(workers);
+                job.frames = range.map(|(start, end)| FrameRange::new(start, end).expect("a range").into());
+            })
+            .expect("renders")
+    };
+    let all = draw(1, None);
+    let [red, green, blue] = pixel(&all[0], 48, 32);
+    assert!(red > 120 && green < 90 && blue < 120, "the badge covers the middle: {red} {green} {blue}");
+    assert!(all.windows(2).all(|pair| pair[0] != pair[1]), "the badge turns every frame");
+    assert!(all == draw(4, None), "the worker count changes nothing");
+    assert!(draw(1, Some((3, 3))) == all[3..4], "a frame alone is the frame inside the range");
+}
+
+#[test]
 fn a_side_output_reaches_a_2d_effect_byte_for_byte_and_a_matte_puts_text_behind_an_object() {
     let stage = Stage::new();
     let draw = |id: &str, renderer, workers| {

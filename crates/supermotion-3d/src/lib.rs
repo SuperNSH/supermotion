@@ -1,6 +1,7 @@
 mod cache;
 mod contact;
 mod data;
+mod decal;
 mod env_map;
 mod error;
 mod extrude;

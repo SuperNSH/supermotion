@@ -705,6 +705,26 @@ fn a_node_override_moves_the_node_its_children_and_a_skin() -> Result<()> {
 }
 
 #[test]
+fn a_decal_stays_on_the_same_patch_of_a_posed_skin() -> Result<()> {
+    let mut skinned = Models::new(&skinned_model(false))?;
+    let decals = json!([{"map": data_uri(&png(1, 1, &[0, 255, 0, 255])),
+        "matrix": [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1], "size": [0.4, 0.2, 0.4]}]);
+    let mut patch = |fields: Value| -> Result<Vec<Vec3>> {
+        let scene = skinned.scene("model", fields)?;
+        let Some(Object::Mesh { mesh, matrix, .. }) = scene.objects.last() else { panic!("a decal") };
+        Ok(mesh.positions.iter().map(|&position| matrix.transform_point3(position)).collect())
+    };
+    let still = patch(json!({"decals": decals}))?;
+    let raised = patch(json!({"decals": decals, "nodeOverrides": {"Arm": {"position": [0, 0.5, 0]}}}))?;
+    assert_eq!(still.len(), raised.len());
+    for (before, after) in still.iter().zip(&raised) {
+        assert!((*after - *before - Vec3::new(0.0, 0.5, 0.0)).length() < 1e-5, "{before} to {after}");
+    }
+    assert!(still.iter().all(|point| point.x.abs() <= 0.20001 && point.y.abs() <= 0.10001), "{still:?}");
+    Ok(())
+}
+
+#[test]
 fn an_unknown_override_name_fails_listing_the_names_in_the_model() -> Result<()> {
     let mut models = Models::new(&laptop())?;
     let message = error_of(models.scene("model", json!({"materialOverrides": {"Scren": {"color": [0, 1, 0]}}})));

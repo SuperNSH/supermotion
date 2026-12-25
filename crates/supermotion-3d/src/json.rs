@@ -7,6 +7,7 @@ use glam::{EulerRot, Mat4, Quat, Vec2, Vec3, Vec4};
 use serde_json::{Map, Value};
 
 use crate::cache::MeshKey;
+use crate::decal::Decal;
 use crate::env_map::EnvMap;
 use crate::error::{Error, Result};
 use crate::extrude;
@@ -330,6 +331,78 @@ fn push_mesh_object(
     Ok(())
 }
 
+const MAX_DECALS: usize = 16;
+const DECAL_LIFT: f32 = 0.001;
+
+struct Surface<'a> {
+    rest: (&'a Mesh, Mat4),
+    posed: (&'a Mesh, Mat4),
+    material: &'a Material,
+}
+
+fn push_decals(
+    surfaces: &[Surface<'_>],
+    matrix: Mat4,
+    fields: &Map<String, Value>,
+    assets: &mut dyn Assets,
+    out: &mut Vec<Object>,
+) -> Result<()> {
+    let Some(value) = fields.get("decals").filter(|value| !value.is_null()) else {
+        return Ok(());
+    };
+    let list = value.as_array().ok_or_else(|| Error::new("decals must be a list"))?;
+    if list.len() > MAX_DECALS {
+        return Err(Error::new(format!("decals takes at most {MAX_DECALS}, not {}", list.len())));
+    }
+    for (index, value) in list.iter().enumerate() {
+        let entry = object(value, "decals entry")?;
+        let size = vec3(entry.get("size"), "decal size")?;
+        if size.min_element() <= 0.0 {
+            return Err(Error::new(format!("decal size must be above 0, not {size}")));
+        }
+        let decal = Decal { matrix: placement(entry)?, size };
+        check_transform(&decal.matrix)?;
+        let map = decal_map(entry.get("map"), assets)?;
+        let lift = DECAL_LIFT * size.x.max(size.y) * (1.0 + index as f32 / 4.0);
+        let mut mesh = Mesh::default();
+        let mut under = None;
+        for surface in surfaces {
+            let before = mesh.indices.len();
+            decal.lay(surface.rest, surface.posed, lift, &mut mesh)?;
+            if mesh.indices.len() > before {
+                under.get_or_insert(surface.material);
+            }
+        }
+        if let Some(under) = under {
+            let material = Material {
+                color: Vec4::ONE,
+                texture: Some(map),
+                roughness: under.roughness,
+                metalness: under.metalness,
+                unlit: under.unlit,
+                clip_plane: under.clip_plane,
+                receive_shadow: under.receive_shadow,
+                cast_shadow: false,
+                ..Material::default()
+            };
+            push_mesh_object(Arc::new(mesh), matrix, material, fields, out)?;
+        }
+    }
+    Ok(())
+}
+
+fn decal_map(value: Option<&Value>, assets: &mut dyn Assets) -> Result<Arc<Texture>> {
+    let map = texture_field(value, "decal map", false, assets)?.ok_or_else(|| Error::new("decal map is required"))?;
+    if value.and_then(|value| value.get("wrap")).is_some_and(|wrap| !wrap.is_null()) {
+        return Ok(map);
+    }
+    let key = texture_digest(&map, "decal", 0.0);
+    assets.derived_texture(key, &mut || {
+        let clamp = TextureWrap::ClampToEdge;
+        Ok((*map).clone().with_sampler(clamp, clamp, map.filter))
+    })
+}
+
 fn shapes(
     fields: &Map<String, Value>,
     component: &str,
@@ -355,7 +428,9 @@ fn shapes(
                 mesh = Arc::new(cloned);
             }
             let mat = material(fields.get("material"), assets).map_err(fail)?;
-            push_mesh_object(mesh, matrix, mat, fields, out).map_err(fail)
+            push_mesh_object(mesh.clone(), matrix, mat.clone(), fields, out).map_err(fail)?;
+            let still = Surface { rest: (&mesh, Mat4::IDENTITY), posed: (&mesh, Mat4::IDENTITY), material: &mat };
+            push_decals(&[still], matrix, fields, assets, out).map_err(fail)
         }
         "custom" => {
             let mesh = parse_custom_mesh(fields).map_err(fail)?;
@@ -504,7 +579,8 @@ fn shapes(
                 None => None,
             };
             out.reserve(posed.len());
-            for (part, material) in posed.iter().zip(materials) {
+            for (part, material) in posed.iter().zip(&materials) {
+                let material = material.clone();
                 let (mesh, matrix) = (part.mesh.clone(), matrix * part.matrix);
                 match &instances {
                     None => out.push(Object::Mesh { mesh, matrix, material }),
@@ -513,6 +589,20 @@ fn shapes(
                         out.push(Object::InstancedMesh { mesh, matrix, material, instances: list.clone() });
                     }
                 }
+            }
+            if fields.get("decals").is_some_and(|value| !value.is_null()) {
+                let rest = assets.model(src).map_err(fail)?;
+                let surfaces: Vec<Surface<'_>> = rest
+                    .iter()
+                    .zip(posed.iter())
+                    .zip(&materials)
+                    .map(|((rest, posed), material)| Surface {
+                        rest: (&rest.mesh, rest.matrix),
+                        posed: (&posed.mesh, posed.matrix),
+                        material,
+                    })
+                    .collect();
+                push_decals(&surfaces, matrix, fields, assets, out).map_err(fail)?;
             }
             Ok(())
         }

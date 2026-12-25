@@ -169,6 +169,7 @@ const PENDING_3D_SETTINGS: &[&str] = &[
     "Mesh.args",
     "Mesh.castShadow",
     "Mesh.colors",
+    "Mesh.decals",
     "Mesh.geometry",
     "Mesh.instances",
     "Mesh.lights",

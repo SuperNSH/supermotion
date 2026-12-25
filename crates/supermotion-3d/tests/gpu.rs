@@ -3187,3 +3187,30 @@ impl supermotion_3d::Assets for OneTexture {
         Ok(self.0.clone())
     }
 }
+
+#[test]
+fn the_gpu_renderer_matches_the_cpu_on_a_decal() -> Result<()> {
+    let Some((device, queue)) = device() else {
+        return Ok(());
+    };
+    let checks: Vec<u8> = (0..64u32 * 64)
+        .flat_map(|at| if (at % 64 / 16 + at / 64 / 16).is_multiple_of(2) { [230, 30, 60, 255] } else { [240; 4] })
+        .collect();
+    let map = Texture::from_srgb_rgba8(64, 64, &checks)?;
+    let scene = supermotion_3d::parse_scene(
+        r#"{"camera":{"position":[0,0,3],"target":[0,0,0],"up":[0,1,0],"fov":45,"near":0.1,"far":100},
+        "environment":"studio","antialias":4,"shadows":true,
+        "lights":[{"type":"directional","color":[1,1,1],"intensity":1.5,"position":[3,2,2],"target":[0,0,0]}],
+        "objects":[{"kind":"mesh","component":"Mesh","geometry":"sphere","args":[1],"material":{"roughness":0.4},
+        "decals":[{"map":"checks.png","matrix":[1,0,0,0,0,1,0,0,0,0,1,0,0,0,1,1],"size":[1.2,1,1]}]}]}"#,
+        &mut OneTexture(Arc::new(map)),
+    )?;
+    let cpu = render(&scene, 200, 160, 1)?;
+    assert_eq!(cpu.rgba, render(&scene, 200, 160, 4)?.rgba);
+    let gpu = gpu_image(&device, &queue, &scene, 200, 160);
+    let similar = ssim(&cpu.rgba, &gpu.rgba, 200, 160);
+    let closeness = psnr(&cpu.rgba, &gpu.rgba);
+    eprintln!("decal: SSIM {similar:.5}, {closeness:.1} dB");
+    assert!(similar >= 0.98 && closeness >= 35.0, "SSIM {similar:.5}, {closeness:.1} dB");
+    Ok(())
+}

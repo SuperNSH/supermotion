@@ -298,6 +298,7 @@ export type ObjectDesc3D = ShadowFlags3D & ModelPose3D & {
   lights?: boolean | number;
   materialOverrides?: Record<string, Material3D>;
   morphWeights?: Record<string, number>;
+  decals?: Decal3D[];
   points?: Vec2[] | Vec3[];
   path?: Vec3[];
   contours?: Vec2[][];
@@ -458,8 +459,11 @@ type SceneValues = {
 
 export type Scene3DProps = Reactive3D<SceneValues> & { children?: JSX.Element };
 
+export type Decal3D = { map: TextureSource3D; position?: Vec3; rotation?: Vec3; size: Vec3 };
+
 export type MeshProps = Reactive3D<
   Solid3D & ModelPose3D & {
+    decals?: Decal3D[];
     geometry?: Geometry;
     args?: number[];
     src?: string;
@@ -1226,6 +1230,7 @@ function normalizeSceneDesc(desc: Scene3DDesc, size?: PictureSize): Record<strin
     if (obj.lights !== undefined) out.lights = modelLights(label, obj.lights);
     Object.assign(out, modelPose(label, obj));
     if (obj.morphWeights !== undefined) out.morphWeights = morphWeightsJson(label, obj.morphWeights);
+    if (obj.decals !== undefined) out.decals = decalsJson(label, obj.decals);
     if (obj.materialOverrides !== undefined) {
       const overrides = materialOverridesJson(label, obj.materialOverrides);
       if (overrides !== null) out.materialOverrides = overrides;
@@ -1491,6 +1496,19 @@ function surfaceMapsJson(component: string, material: Material3D): Record<string
     if (source !== undefined && source !== null) out[prop] = textureSourceJson(component, `material ${prop}`, source);
   }
   return out;
+}
+
+function decalsJson(component: string, decals: Decal3D[]): Record<string, unknown>[] {
+  if (!Array.isArray(decals)) throw new Error(`${component}: decals must be a list`);
+  return decals.map((decal) => ({
+    map: textureSourceJson(component, "decal map", decal.map),
+    matrix: transform(
+      decal.position === undefined ? [0, 0, 0] : vec3(component, "decal position", decal.position),
+      decal.rotation === undefined ? [0, 0, 0] : vec3(component, "decal rotation", decal.rotation),
+      [1, 1, 1],
+    ),
+    size: vec3(component, "decal size", decal.size),
+  }));
 }
 
 function materialJson(component: string, material: Material3D | null | undefined): Record<string, unknown> | null {
@@ -2522,6 +2540,7 @@ export function Mesh(props: MeshProps): null {
     const pose = values.src === undefined ? {} : modelPose(component, values);
     const weights = values.src === undefined ? undefined : values.morphWeights;
     if (weights !== undefined) pose.morphWeights = morphWeightsJson(component, weights);
+    if (values.decals !== undefined) pose.decals = decalsJson(component, values.decals);
     return JSON.stringify({ nodeOverrides: null, ...pose }).slice(1, -1);
   };
   return addObject(component, values, () => localMatrix(component, values), [shape, pose, ...solidParts(component, values)]);
