@@ -2502,17 +2502,39 @@ type Circle = { x: number; y: number; r: number };
 
 function packCircles(radii: number[], aspect: number): Circle[] {
   const placed: Circle[] = [];
+  let near: number[][] = [];
+  const reaches = (a: Circle, b: Circle, r: number) => {
+    const limit = a.r + b.r + 2 * r;
+    return (a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y) <= limit * limit;
+  };
+  const add = (circle: Circle) => {
+    const own: number[] = [];
+    placed.forEach((other, at) => {
+      if (!reaches(other, circle, circle.r)) return;
+      own.push(at);
+      near[at].push(placed.length);
+    });
+    near.push(own);
+    placed.push(circle);
+  };
   for (const r of radii) {
     if (placed.length < 2) {
-      placed.push({ x: placed.length === 0 ? 0 : placed[0].r + r, y: 0, r });
+      add({ x: placed.length === 0 ? 0 : placed[0].r + r, y: 0, r });
       continue;
     }
+    near = near.map((list, at) => list.filter((other) => reaches(placed[at], placed[other], r)));
     let best: Circle | null = null;
     let score = Infinity;
+    let blocker = placed[0];
+    const covers = (c: Circle, x: number, y: number) => {
+      const limit = (c.r + r) * (1 - 1e-9);
+      return (c.x - x) * (c.x - x) + (c.y - y) * (c.y - y) < limit * limit;
+    };
     for (let i = 0; i < placed.length; i++) {
       const a = placed[i];
       const fromA = a.r + r;
-      for (let j = i + 1; j < placed.length; j++) {
+      for (const j of near[i]) {
+        if (j <= i) continue;
         const b = placed[j];
         const fromB = b.r + r;
         const dx = b.x - a.x;
@@ -2525,14 +2547,18 @@ function packCircles(radii: number[], aspect: number): Circle[] {
           const x = a.x + along * dx - side * across * dy;
           const y = a.y + along * dy + side * across * dx;
           const cost = (x / aspect) * (x / aspect) + y * y;
-          if (cost >= score) continue;
-          if (placed.some((c) => Math.hypot(c.x - x, c.y - y) < (c.r + r) * (1 - 1e-9))) continue;
+          if (cost >= score || covers(blocker, x, y) || covers(own, x, y)) continue;
+          const hit = around.find((at) => covers(placed[at], x, y));
+          if (hit !== undefined) {
+            blocker = placed[hit];
+            continue;
+          }
           best = { x, y, r };
           score = cost;
         }
       }
     }
-    placed.push(best as Circle);
+    add(best as Circle);
   }
   return placed;
 }

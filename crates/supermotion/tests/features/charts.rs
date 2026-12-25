@@ -394,6 +394,12 @@ fn words_that_do_not_fit_a_word_cloud_are_reported() {
 }
 
 #[test]
+fn a_bubble_chart_takes_200_equal_values() {
+    let image = still("bubbles.tsx", Some(json!({ "values": vec![5; 200] })), 0).expect("renders");
+    assert!(red_count(&image) > 500, "the bubbles are drawn");
+}
+
+#[test]
 fn a_word_cloud_takes_200_words_at_most() {
     let message = error_of(still("cloud.tsx", Some(json!({ "count": 201 })), 0));
     assert!(message.contains("WordCloud") && message.contains("200"), "{message}");
