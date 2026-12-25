@@ -117,6 +117,7 @@ export * from "./schema";
 export { useBake, type BakeEvent, type BakeHandle, type BakeSpec, type BakeSpecs } from "./bake";
 export * from "./lottie";
 export * from "./physics";
+export * from "./rope";
 export * from "./three";
 export * from "./runtime-shader";
 export * from "./glossy";

@@ -107,6 +107,21 @@ Format callouts as crisp 2-line spec badges (`TITLE` uppercase mono + `MATERIAL 
 
 Types: `Vec2`, `Vec3`, `ColorInput3D`, `Blending3D`, `Camera3D` (`position`, `target`, `up?`, `fov?`, `near?`, `far?`), `ModelCamera3D` (`src`, `camera?` and the props under "glTF cameras"), `AnimationLayer3D` (`clip`, `time`, `loop?`, `weight?`, `additive?`), `ModelInfo3D`, `Material3D` (`color`, `metalness`, `roughness`, `clearcoat`, `clearcoatRoughness`, `sheen`, `sheenColor`, `sheenRoughness`, `toonSteps`, `anisotropy`, `anisotropyRotation`, `iridescence`, `iridescenceIor`, `iridescenceThickness`, `iridescenceThicknessMin`, `specular`, `specularColor`, `transmission`, `ior`, `dispersion`, `thickness`, `attenuationColor`, `attenuationDistance`, `emissive`, `emissiveIntensity`, `emissiveFromColor`, `opacity`, `wireframe`, `flatShading`, `doubleSided`, `unlit`, `blending`, `alphaMode`, `alphaCutoff`, `map`, `emissiveMap`, `normalMap`, `roughnessMap`, `metalRoughMap`, `aoMap`, `clearcoatMap`, `clearcoatRoughnessMap`, `clearcoatNormalMap`, `sheenColorMap`, `sheenRoughnessMap`, `iridescenceMap`, `iridescenceThicknessMap`, `anisotropyMap`, `transmissionMap`, `thicknessMap`, `specularMap`, `specularColorMap`, `shadowCatcher`, `clipPlane`, `shader`), `ShaderMaterial3D`, `ShaderMaterialOptions3D`, `ShaderUniformValue3D`, `TextureSource3D`, `TextureWrap3D` (`"repeat" | "clamp" | "mirror"`), `TextureFilter3D` (`"linear" | "nearest"`), `AlphaMode3D` (`"auto" | "opaque" | "mask" | "blend"`), `SvgEmbed3D`, `Instances3D`, `Sdf3DProps`, `SdfNode3D`, `SdfColor3D`, `SdfColorStop3D`, `SdfColorZone3D`, `GridHelper3DProps`, `AxesHelper3DProps`, `Points3DProps`, `Sprite3DProps`, `Reflector3DProps`, `Edges3DProps`, `LineSegments3DProps`, `ContactShadows3DProps`, `Scene3DDesc`, `LightDesc3D`, `ObjectDesc3D`, `Geometry`, `Environment3D` (`"studio" | "sunset" | "night" | "none" | { src: string }`), `ToneMapping3D` (`"aces" | "neutral" | "linear"`), `Fog3D`, `Bloom3D`, `Ssao3D`, `Dof3D`, `MotionBlur3D`, `PostFx3D`, `ShadowFlags3D`, `ScreenPoint`.
 
+### Hanging ropes and cables
+
+`catenary(a, b, { length, segments, swing? })` returns `segments + 1` points of a chain hanging between `a` and `b`, spaced evenly along it, with no simulation. Call it inside a function to move the ends.
+
+- `a` and `b` are both `[x, y]` (screen coordinates, the rope sags down the screen) or both `[x, y, z]` (3D, it sags toward `-y`). `segments` is 1 to 10000.
+- A `length` no longer than the distance between the ends gives a straight line.
+- `swing: { amplitude, frequency, time, decay? }` adds a damped sway that is zero at both ends: `time` in seconds, `frequency` in swings per second, `amplitude` in the units of the points. 2D points sway along `x`, 3D points across the line between the ends. The sway changes the arc length.
+
+```tsx
+<Tube3D path={catenary([-2, 2, 0], [2, 2, 0], { length: 6, segments: 40 })} radius={0.08} />
+<Path d={() => ropePath(catenary([40, 30], [600, 60], { length: 700, segments: 40 }))} stroke="#111111" strokeWidth={4} />
+```
+
+`ropePath(points)` turns 2D points into an SVG path string. A rope that has to swing under gravity or collide is a chain of `physics()` bodies.
+
 ## 4. PBR Look, Materials, Nested Textures, Fog, Bloom, Depth of Field, Post-Processing & glTF
 
 - **Environment IBL:** `"studio"` provides a dark studio with angled rectangular softboxes, roughness-convolved IBL, and multi-scattering GGX so metals hold deep troughs and razor highlights. Also `"sunset"`, `"night"`, `"none"`. Scale IBL with `envIntensity` (default `1`, `0` turns off IBL).
