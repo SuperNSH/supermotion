@@ -51,6 +51,7 @@ mod suggest;
 mod svg_motion;
 mod three;
 pub mod timespec;
+mod track;
 mod tsx_scan;
 mod types;
 mod unknown_props;

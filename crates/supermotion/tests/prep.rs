@@ -296,3 +296,90 @@ fn a_missing_filter_is_named_and_a_missing_x264_falls_back() {
         assert!((written - source).abs() < 0.0001, "{written} for {source}");
     }
 }
+
+const SIDE: u32 = 16;
+
+fn moving_square(dir: &Path, name: &str, rate: u32, frames: u32) {
+    let (width, height) = (80u32, 48u32);
+    let mut raw = Vec::new();
+    for frame in 0..frames {
+        let left = 10 + 3 * frame;
+        for y in 0..height {
+            for x in 0..width {
+                let inside = x >= left && x < left + SIDE && (16..16 + SIDE).contains(&y);
+                let grey = match inside {
+                    true if (x - left < SIDE / 2) == (y < 16 + SIDE / 2) => 230,
+                    true => 20,
+                    false => 110,
+                };
+                raw.extend_from_slice(&[grey, grey, grey, 255]);
+            }
+        }
+    }
+    std::fs::write(dir.join("square.rgba"), raw).unwrap();
+    let rate = rate.to_string();
+    let input = ["-f", "rawvideo", "-pix_fmt", "rgba", "-s", "80x48", "-r", &rate, "-i", "square.rgba"];
+    make(dir, &[&input[..], &["-c:v", "qtrle", name]].concat());
+}
+
+fn read_json(path: &Path) -> Value {
+    serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+}
+
+#[test]
+fn track_follows_a_square_and_says_when_it_leaves_the_picture() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    moving_square(dir.path(), "square.mov", 30, 30);
+    let log = succeeds(dir.path(), &["track", "square.mov", "--point", "18,24", "-o", "pin.json"]);
+    let pin = read_json(&dir.path().join("pin.json"));
+    assert_eq!(pin["kind"], "supermotion-track");
+    assert_eq!(pin["version"], 1);
+    assert_eq!((pin["width"].as_u64(), pin["height"].as_u64()), (Some(80), Some(48)));
+    assert!((pin["duration"].as_f64().unwrap() - 1.0).abs() < 1e-3);
+    let times = pin["times"].as_array().unwrap();
+    let xy = pin["points"][0]["xy"].as_array().unwrap();
+    assert_eq!((times.len(), xy.len()), (30, 30));
+    let lost = pin["points"][0]["lostAt"].as_u64().expect("the square leaves") as usize;
+    assert!((19..=21).contains(&lost), "lost at {lost}");
+    for (frame, point) in xy.iter().enumerate().take(lost) {
+        let (x, y) = (point[0].as_f64().unwrap(), point[1].as_f64().unwrap());
+        let due = 18.0 + 3.0 * frame as f64;
+        assert!((x - due).abs() <= 0.5 && (y - 24.0).abs() <= 0.5, "frame {frame}: {x},{y}");
+    }
+    assert!(xy[lost..].iter().all(|point| *point == xy[lost - 1]), "a lost point holds: {xy:?}");
+    assert!(log.contains("point 1 was lost at 0."), "{log}");
+}
+
+#[test]
+fn track_times_a_part_on_the_clips_clock_and_follows_two_points() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    moving_square(dir.path(), "square.mov", 24, 12);
+    let args = ["track", "square.mov", "--point", "30,24", "--point", "5,5", "--from", "0.166666", "--to", "0.3333"];
+    succeeds(dir.path(), &[&args[..], &["-o", "pin.json"]].concat());
+    let pin = read_json(&dir.path().join("pin.json"));
+    let times: Vec<f64> = pin["times"].as_array().unwrap().iter().map(|t| t.as_f64().unwrap()).collect();
+    assert_eq!(times.len(), 4, "{times:?}");
+    assert!((times[0] - 4.0 / 24.0).abs() < 1e-5, "{times:?}");
+    let last = &pin["points"][0]["xy"][3];
+    assert!((last[0].as_f64().unwrap() - 39.0).abs() <= 0.5, "{last}");
+    assert_eq!(pin["points"][0]["lostAt"], Value::Null);
+    assert_eq!(pin["points"][1]["lostAt"], 1, "a point on a flat area has nothing to follow");
+}
+
+#[test]
+fn track_names_a_point_outside_the_picture() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    clip(dir.path(), "a.mp4");
+    let error = fails(dir.path(), &["track", "a.mp4", "--point", "64,10", "-o", "pin.json"]);
+    assert!(error.contains("point 64,10 is outside the 64x48 picture"), "{error}");
+    assert!(!dir.path().join("pin.json").exists());
+}

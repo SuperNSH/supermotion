@@ -992,13 +992,32 @@ enum PrepCmd {
     Deflicker(PrepArgs),
     #[command(about = "Find the cuts in a clip and write their times as JSON.")]
     Scenes(PrepArgs),
+    #[command(about = "Follow points of a clip and write where they go as JSON.")]
+    Track {
+        #[command(flatten)]
+        clip: PrepArgs,
+        #[arg(
+            long = "point",
+            required = true,
+            value_parser = parse_point,
+            help = "A pixel to follow, x,y in the first frame taken; give it again for more points."
+        )]
+        points: Vec<[f64; 2]>,
+    },
+}
+
+fn parse_point(text: &str) -> Result<[f64; 2], String> {
+    let number = |part: &str| part.trim().parse::<f64>().ok().filter(|value| value.is_finite());
+    text.split_once(',')
+        .and_then(|(x, y)| Some([number(x)?, number(y)?]))
+        .ok_or_else(|| format!("a point is x,y in pixels, such as 640,360, not {text}"))
 }
 
 #[derive(Args)]
 struct PrepArgs {
     #[arg(help = "The video file.")]
     input: PathBuf,
-    #[arg(short = 'o', long, help = "The file to write: .mp4, .mov or .mkv, or the cuts JSON of scenes.")]
+    #[arg(short = 'o', long, help = "The file to write: .mp4, .mov or .mkv, or the JSON of scenes and track.")]
     output: PathBuf,
     #[arg(long, value_parser = parse_clip_time, help = "Start here, on the clip's own clock: 2s or 500ms.")]
     from: Option<f64>,
@@ -2869,10 +2888,14 @@ fn run_prep(command: PrepCmd) -> Result<(), Error> {
         PrepCmd::Denoise { clip, strength } => (clip, Filter::Denoise { strength }),
         PrepCmd::Deflicker(clip) => (clip, Filter::Deflicker),
         PrepCmd::Scenes(clip) => (clip, Filter::Scenes),
+        PrepCmd::Track { clip, points } => (clip, Filter::Track { points }),
     };
     let job = prep::Job { input: args.input, output: args.output, from: args.from, to: args.to, filter };
-    let cached = prep::run(&job)?;
-    out!("wrote {}{}", job.output.display(), if cached { " (from the cache)" } else { "" });
+    let done = prep::run(&job)?;
+    out!("wrote {}{}", job.output.display(), if done.cached { " (from the cache)" } else { "" });
+    for lost in done.lost {
+        out!("{lost}");
+    }
     Ok(())
 }
 

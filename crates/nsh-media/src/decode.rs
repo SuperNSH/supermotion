@@ -113,9 +113,17 @@ impl SourceInfo {
     }
 
     pub fn frame_index(&self, seconds: f64) -> usize {
-        // why: Matroska and WebM round every time to a millisecond, so a frame can be stamped after it is due.
-        let at = seconds + if self.in_milliseconds { 0.0005 } else { 0.0 } + 1e-6;
+        let at = seconds + self.rounding() + 1e-6;
         self.pts.partition_point(|pts| *pts <= at).saturating_sub(1)
+    }
+
+    pub fn shown_from(&self, k: usize) -> f64 {
+        self.pts[k] - self.rounding()
+    }
+
+    // why: Matroska and WebM round every time to a millisecond, so a frame can be stamped after it is due.
+    fn rounding(&self) -> f64 {
+        if self.in_milliseconds { 0.0005 } else { 0.0 }
     }
 
     // why: B-frames shown before a keyframe can reference the GOP before it, so decoding starts one keyframe earlier.

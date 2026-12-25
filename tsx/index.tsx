@@ -165,7 +165,19 @@ export {
   type StyleTypography,
 } from "./styles";
 export { ThemeProvider, type ThemeProviderProps } from "./theme";
-export { AnimatedImage, useMediaInfo, Video, type AnimatedImageProps, type MediaInfo, type VideoProps, type VideoSource } from "./video";
+export {
+  AnimatedImage,
+  useMediaInfo,
+  useTrackedPoint,
+  Video,
+  type AnimatedImageProps,
+  type MediaInfo,
+  type TrackedPoint,
+  type TrackedPointOptions,
+  type TrackFile,
+  type VideoProps,
+  type VideoSource,
+} from "./video";
 export { kitCall, readGzipText, useGzipText, useKit, useKitLive, useTextFile, useCsv } from "./kit";
 export { usePathBoolean, usePathOffset, useRoundedPath, type PathBooleanOperation, type PathOffsetOptions } from "./path-tools";
 export { useTextOutline, type TextOutlineData, type TextOutlineOptions } from "./text-outline";

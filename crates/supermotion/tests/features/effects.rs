@@ -1205,3 +1205,206 @@ fn lens_warps_are_the_same_on_one_and_four_workers_and_from_any_start() {
     assert!(moving(7) != moving(8), "the warp follows the frame");
     assert!(moving(7) == moving(7), "a frame alone repeats");
 }
+
+fn graded(composition: &str) -> Still {
+    still_comp("grading.tsx", composition, 0).expect("renders")
+}
+
+#[test]
+fn grading_left_at_its_defaults_changes_no_pixel() {
+    if !have_gpu() {
+        return;
+    }
+    let (identity, plain) = (graded("identity"), graded("passed"));
+    let differing: Vec<_> =
+        identity.pixels.iter().zip(&plain.pixels).filter(|(a, b)| a != b).map(|(a, b)| (*a, *b)).collect();
+    assert!(
+        identity.pixels.len() == plain.pixels.len() && differing.is_empty(),
+        "{} bytes differ, first {:?}",
+        differing.len(),
+        differing.first()
+    );
+}
+
+#[test]
+fn cdl_curves_and_hsl_move_the_colours_they_name_and_leave_the_others() {
+    if !have_gpu() {
+        return;
+    }
+    let frame = graded("grade");
+    let expected: [(&str, [u8; 3]); 14] = [
+        ("hsl greys a blue inside its range", [144, 144, 144]),
+        ("hsl leaves a red outside its range", [255, 0, 0]),
+        ("cdl slope multiplies one channel", [128, 64, 64]),
+        ("cdl offset lifts one channel", [64, 128, 64]),
+        ("cdl power bends the middle", [64, 64, 64]),
+        ("cdl saturation 0 leaves the luma", [54, 54, 54]),
+        ("the master curve passes through its point", [192, 192, 192]),
+        ("a red curve inverts red only", [0, 128, 0]),
+        ("a flat stretch of a curve does not overshoot", [128, 128, 128]),
+        ("hsl turns red to green", [0, 255, 0]),
+        ("hsl lightens a red in its range", [255, 64, 64]),
+        ("hsl range leaves grey, which has no hue", [128, 128, 128]),
+        ("hsl with no range reaches grey", [255, 255, 255]),
+        ("a curve is flat before its first point", [128, 128, 128]),
+    ];
+    for (index, (name, [r, g, b])) in expected.into_iter().enumerate() {
+        let index = index as u32;
+        let actual = frame.at(index % 5 * 100 + 50, index / 5 * 100 + 50);
+        assert!(near(actual, [r, g, b, 255], 2), "{name}: {actual:?}");
+    }
+    let both = frame.at(450, 250);
+    assert!(near(both, [255, 0, 0, 255], 2), "the master curve runs before the red curve: {both:?}");
+}
+
+#[test]
+fn a_bad_grading_argument_names_the_builder() {
+    for (composition, needle) in
+        [("order", "Fx.curves"), ("short", "Fx.curves"), ("slope", "Fx.cdl"), ("hue", "Fx.hsl")]
+    {
+        let error = still_comp("grading_bad.tsx", composition, 0).expect_err("a bad argument must fail").to_string();
+        assert!(error.contains(needle), "{composition}: {error}");
+    }
+}
+
+#[test]
+fn grading_that_moves_with_the_frame_is_the_same_on_one_and_four_workers() {
+    if !have_gpu() || !have_ffmpeg() {
+        return;
+    }
+    let one = hashes_comp("grading.tsx", Some("moving"), 1);
+    assert_eq!(one.len(), 8, "one hash a frame");
+    assert_ne!(one[0][6..], one[7][6..], "the grade moves");
+    assert_eq!(one, hashes_comp("grading.tsx", Some("moving"), 4));
+}
+
+#[test]
+fn key_and_luma_key_remove_what_they_name_and_despill_takes_the_green_fringe() {
+    if !have_gpu() {
+        return;
+    }
+    let frame = still_comp("keying.tsx", "key", 0).expect("renders");
+    let expected: [(&str, [u8; 3]); 10] = [
+        ("a darker screen green is removed", [255, 0, 255]),
+        ("a red subject stays", [255, 0, 0]),
+        ("a green fringe loses its green", [64, 64, 64]),
+        ("despill 0 keeps the fringe", [64, 192, 64]),
+        ("grey is left alone", [128, 128, 128]),
+        ("a blue screen despills blue", [64, 64, 64]),
+        ("luma key removes black", [255, 0, 255]),
+        ("luma key keeps grey", [128, 128, 128]),
+        ("an inverted luma key removes grey", [255, 0, 255]),
+        ("grey between low and high is half there", [190, 62, 190]),
+    ];
+    for (index, (name, [r, g, b])) in expected.into_iter().enumerate() {
+        let index = index as u32;
+        let actual = frame.at(index % 5 * 100 + 50, index / 5 * 100 + 50);
+        assert!(near(actual, [r, g, b, 255], 4), "{name}: {actual:?}");
+    }
+}
+
+#[test]
+fn matte_choke_shrinks_grows_and_feathers_the_edge() {
+    if !have_gpu() {
+        return;
+    }
+    let frame = still_comp("keying.tsx", "choke", 0).expect("renders");
+    let across = |tile: u32, x: u32| frame.at(tile * 100 + x, 50);
+    let white = [255, 255, 255, 255];
+    let black = [0, 0, 0, 255];
+    for (name, tile, first, last, color) in [
+        ("the default changes nothing", 0, 40, 59, white),
+        ("shrink 1 removes one pixel", 1, 41, 58, white),
+        ("shrink -1 adds one pixel of the edge colour", 2, 39, 60, [255, 0, 0, 255]),
+    ] {
+        for (x, expected) in [(first - 1, black), (first, color), (last, color), (last + 1, black)] {
+            assert!(near(across(tile, x), expected, 2), "{name} at {x}: {:?}", across(tile, x));
+        }
+        let column = frame.at(tile * 100 + 50, first);
+        assert!(near(column, color, 2), "{name} from the top: {column:?}");
+        let above = frame.at(tile * 100 + 50, first - 1);
+        assert!(near(above, black, 2), "{name} above the top: {above:?}");
+    }
+    let soft = [36, 39, 42, 50].map(|x| across(3, x)[0]);
+    assert!(soft[0] < soft[1] && soft[1] < soft[2] && soft[2] < soft[3], "a ramp: {soft:?}");
+    assert!(soft[1] > 20 && soft[2] < 235 && soft[3] > 250, "soft only near the edge: {soft:?}");
+    assert!(near(across(4, 41), [128, 128, 128, 255], 3), "shrink 1.5 is halfway: {:?}", across(4, 41));
+}
+
+#[test]
+fn matte_choke_grows_a_keyed_soft_edge_in_the_subject_colour() {
+    if !have_gpu() {
+        return;
+    }
+    let frame = still_comp("keying.tsx", "grow", 0).expect("renders");
+    let [subject, ground] = [[216.0, 160.0, 112.0], [255.0, 0.0, 255.0]];
+    let stray: Vec<_> = (0..200 * 200)
+        .map(|at| (at % 200, at / 200, frame.at(at % 200, at / 200)))
+        .filter(|(_, _, pixel)| {
+            let part = f64::from(pixel[1]) / subject[1];
+            [0, 2].into_iter().any(|channel: usize| {
+                let due = ground[channel] + (subject[channel] - ground[channel]) * part;
+                (f64::from(pixel[channel]) - due).abs() > 4.0
+            })
+        })
+        .collect();
+    assert!(
+        stray.is_empty(),
+        "{} pixels are neither the subject nor the ground, first {:?}",
+        stray.len(),
+        stray.first()
+    );
+    assert!(near(frame.at(26, 100), [216, 160, 112, 255], 3), "the edge moved out: {:?}", frame.at(26, 100));
+}
+
+#[test]
+fn matte_choke_grows_a_thin_keyed_part_in_its_own_colour() {
+    if !have_gpu() {
+        return;
+    }
+    let frame = still_comp("keying.tsx", "grow-thin", 0).expect("renders");
+    let dark: Vec<_> =
+        (20..80).map(|y| (y, frame.at(49, y))).filter(|(_, pixel)| pixel[1] < 140 && pixel[0] < 200).collect();
+    assert!(dark.is_empty(), "the grown band carries the fringe colour: {dark:?}");
+}
+
+#[test]
+fn matte_choke_counts_composition_pixels_at_any_scale() {
+    if !have_gpu() {
+        return;
+    }
+    let dir = scratch("choke-scale");
+    let output = dir.path().join("frame.png");
+    let mut job = StillJob::new(fixture("keying.tsx"), &output);
+    job.composition = Some("choke".to_owned());
+    job.scale = 2.0;
+    render_still(&job).expect("renders");
+    let frame = decoded(&output);
+    let row = [80, 81, 82, 117, 118, 119].map(|x| frame.at(200 + x, 100)[0]);
+    assert!(row[0] < 3 && row[1] < 3 && row[2] > 252 && row[3] > 252 && row[4] < 3 && row[5] < 3, "{row:?}");
+}
+
+#[test]
+fn a_bad_keying_argument_names_the_builder() {
+    for (composition, needle) in [
+        ("despill", "Fx.key"),
+        ("color", "Fx.key"),
+        ("luma", "Fx.lumaKey"),
+        ("choke", "Fx.matteChoke"),
+        ("feather", "Fx.matteChoke"),
+    ] {
+        let error = still_comp("keying_bad.tsx", composition, 0).expect_err("a bad argument must fail").to_string();
+        assert!(error.contains(needle), "{composition}: {error}");
+    }
+}
+
+#[test]
+fn keying_that_moves_with_the_frame_is_the_same_on_one_and_four_workers() {
+    if !have_gpu() || !have_ffmpeg() {
+        return;
+    }
+    let one = hashes_comp("keying.tsx", Some("moving"), 1);
+    assert_eq!(one.len(), 8, "one hash a frame");
+    assert_ne!(one[0][6..], one[7][6..], "the key moves");
+    assert_eq!(one, hashes_comp("keying.tsx", Some("moving"), 4));
+}

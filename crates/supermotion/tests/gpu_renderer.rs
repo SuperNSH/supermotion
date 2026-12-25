@@ -135,6 +135,33 @@ fn the_gpu_renderer_matches_the_cpu_renderer_within_psnr_and_ssim() {
     }
 }
 
+fn assert_renderers_agree(entry: &str) {
+    let dir = scratch("gpu-agree");
+    let cpu = png_frames_of(entry, Renderer::Cpu, dir.path());
+    let gpu = png_frames_of(entry, Renderer::Gpu, dir.path());
+    assert!(!cpu.is_empty());
+    assert_eq!(cpu.len(), gpu.len());
+    for ((width, height, a), (_, _, b)) in cpu.iter().zip(&gpu) {
+        let channels = a.len() / (*width as usize * *height as usize);
+        let (db, similar) = (psnr(a, b), ssim(a, b, *width as usize, *height as usize, channels));
+        assert!(db >= 40.0 && similar >= 0.995, "{db:.2} dB, SSIM {similar:.5}");
+    }
+}
+
+#[test]
+fn colour_grading_matches_between_the_renderers() {
+    if have_gpu() {
+        assert_renderers_agree("../effects/grading.tsx");
+    }
+}
+
+#[test]
+fn keying_matches_between_the_renderers() {
+    if have_gpu() {
+        assert_renderers_agree("../effects/keying.tsx");
+    }
+}
+
 #[test]
 fn a_terminal_replay_matches_between_the_renderers() {
     if !have_gpu() {
