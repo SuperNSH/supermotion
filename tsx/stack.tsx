@@ -8,6 +8,16 @@ const CONTENT_SLOT: ViewStyle = { position: "absolute", left: 0, top: 0, width: 
 
 const PICTURE_SLOT: ViewStyle = { position: "absolute", left: 0, top: "50%", width: "100%", height: "50%", overflow: "hidden" };
 
+export function isGradientString(value: string): boolean {
+  const trimmed = value.trim().toLowerCase();
+  return (
+    trimmed === "none" ||
+    trimmed.startsWith("linear-gradient(") ||
+    trimmed.startsWith("radial-gradient(") ||
+    trimmed.startsWith("conic-gradient(")
+  );
+}
+
 export function Stacked(props: {
   source: string;
   uniforms: Record<string, ShaderUniform>;

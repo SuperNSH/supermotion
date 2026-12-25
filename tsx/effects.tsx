@@ -479,6 +479,15 @@ fn F.run(c: vec4f, uv: vec2f) -> vec4f {
 }
 `;
 
+const DISPLACE_WGSL = `
+struct Uniforms { amount: vec2f }
+fn shade(uv: vec2f) -> vec4f {
+  let map = sample_map(uv);
+  let push = clamp((map.rg * 255.0 - 128.0) / 127.0, vec2f(-1.0), vec2f(1.0)) * map.a;
+  return sample_content(clamp(uv - push * uniforms.amount / nsh.size, vec2f(0.0), vec2f(1.0)));
+}
+`;
+
 const INVERT_WGSL = `
 fn F.run(c: vec4f, uv: vec2f) -> vec4f {
   return vec4f(mix(c.rgb, vec3f(1.0) - c.rgb, U.amount), c.a);
@@ -547,6 +556,10 @@ export const Fx = {
       throw new Error("Fx.custom: sample_map needs a map");
     }
     return { steps: [{ kind: "program", source, uniforms, map: map === undefined ? undefined : mapOf("Fx.custom", map) }] };
+  },
+  displace({ map, x = 20, y = 20 }: { map: () => JSX.Element; x?: number; y?: number }): Effect {
+    const amount = [number("Fx.displace", "x", x, -4096, 4096), number("Fx.displace", "y", y, -4096, 4096)];
+    return { steps: [{ kind: "program", source: DISPLACE_WGSL, uniforms: { amount }, map: mapOf("Fx.displace", map) }] };
   },
   blur(radius: number = 4): Effect {
     const r = number("Fx.blur", "radius", radius, 0, 500);

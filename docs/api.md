@@ -274,6 +274,7 @@ Its `transition` overlaps the two items by the transition's length: `durationInF
 | `"slide"` | moves in from `direction` | moves out the other way |
 | `"whip"` | moves in from `direction`, smeared along it | moves out the other way, smeared |
 | `"light-leak"` | cross-fades in under a warm flare (`color`) that peaks half way; no `direction` | stays beneath |
+| `"matte"` | revealed where the `matte` picture is dark first and light last (`softness` `0..1`, default `0.1`); no `direction` | stays beneath |
 | `"wipe"` | revealed from `direction` by a clip box that grows, or a soft edge with `feather` | stays in place |
 | `"zoom"` | scales from 0.5 up to 1 while fading in | scales from 1 up to 1.5 while fading out |
 | `"push"`, `"slide-fade"`, `"blur"`, `"blur-slide"`, `"iris"`, `"circle-reveal"`, `"clock-wipe"`, `"blinds"`, `"barn-door"`, `"diagonal-wipe"`, `"flip"`, `"cube"`, `"none"`, `"dip-to-color"`, `"glitch"`, `"dissolve"`, `"ripple"`, `"swirl"`, `"burn"`, `"pixelate"` | see the reference | see the reference |
@@ -283,6 +284,10 @@ Its `transition` overlaps the two items by the transition's length: `durationInF
 `direction` is `"left"` (the default), `"right"`, `"top"`, `"bottom"` or a corner such as `"top-right"`. `easing` maps progress from 0 to 1. A
 transition may not be longer than either neighbour, and the two transitions on one item may not overlap. The first
 item has no transition. Progress depends only on the frame, so a sub-frame of motion blur gives its own position.
+
+`{ type: "matte", matte }` takes an image path or asset, a CSS gradient string, or a component such as
+`() => <Logo />`. Its brightness orders the reveal, and its transparent parts count as black. The pass is twice the frame's
+height, so a frame taller than 2048 pixels is rendered at a lower scale while it runs.
 
 ```tsx
 const items = [
@@ -486,7 +491,9 @@ pure function of the composition frame (`useCurrentFrame()`, read inside JSX).
   `struct Uniforms` it declares, one value of the right type for each member. A source that does not compile or reads
   `nsh.time`, and a missing, misspelled or wrongly typed uniform, fail the render. `map: () => <Img src={noise} />` draws
   a second picture in a box the size of the layer, read with `sample_map(uv)`. The pass is then twice the layer's
-  height, so a layer taller than 2048 pixels passes the 4096 limit and is rendered at a lower scale. `Fx` has 44 builders: CSS filters where one exists, WGSL passes otherwise, neighbouring colour
+  height, so a layer taller than 2048 pixels passes the 4096 limit and is rendered at a lower scale.
+  `Fx.displace({ map, x, y })` pushes pixels by the map's red (sideways) and green (up and down), by up to `x` and `y`
+  pixels: full red or green pushes right or down, none pushes left or up, and 128 or a transparent map leaves them. `Fx` has 45 builders: CSS filters where one exists, WGSL passes otherwise, neighbouring colour
   steps fused into one pass. Option values read from the frame animate; the chain's shape is fixed at mount.
 - `<Glass blur? saturate? radius? tint? edge?>`, `<Reveal kind start? durationInFrames? softness? easing?>` (12 kinds,
   `RevealKind`), `<ClipTo circle | rounded | path box? feather?>` (`path` takes the whole SVG path grammar and several outlines).

@@ -847,6 +847,48 @@ fn a_custom_program_with_a_map_is_the_same_on_one_and_four_workers() {
     assert_eq!(one, hashes("map.tsx", 4));
 }
 
+fn displaced(id: &str, frame: u32) -> Still {
+    let mut job = StillJob::new(fixture("displace.tsx"), "frame.png");
+    job.composition = Some(id.to_owned());
+    job.frame = frame;
+    custom_still(job)
+}
+
+#[test]
+fn displace_pushes_pixels_by_the_red_and_green_of_its_map() {
+    if !have_gpu() {
+        return;
+    }
+    let same = displaced("same", 0);
+    assert!(displaced("grey", 0).pixels == same.pixels, "a grey map is identity");
+    assert!(displaced("clear", 0).pixels == same.pixels, "a transparent map is identity");
+    for (id, x, y) in [("right", 160, 80), ("left", 80, 80), ("down", 120, 120)] {
+        let moved = displaced(id, 0);
+        assert!(
+            near(moved.at(x, y), [255, 255, 255, 255], 2),
+            "{id} moves the square to ({x}, {y}): {:?}",
+            moved.at(x, y)
+        );
+        assert!(near(moved.at(120, 80), [0, 0, 0, 255], 2), "{id} leaves black behind: {:?}", moved.at(120, 80));
+    }
+    let moving = displaced("moving", 10);
+    assert!(moving.pixels == displaced("right", 0).pixels, "x read from the frame animates");
+    let mut job = StillJob::new(fixture("displace.tsx"), "frame.png");
+    job.composition = Some("no-map".to_owned());
+    let error = render_still(&job).expect_err("displace needs a map").to_string();
+    assert!(error.contains("Fx.displace: map must be"), "{error}");
+}
+
+#[test]
+fn displace_is_the_same_on_one_and_four_workers() {
+    if !have_gpu() || !have_ffmpeg() {
+        return;
+    }
+    let one = hashes("displace.tsx", 1);
+    assert_eq!(one.len(), 20, "one hash a frame");
+    assert_eq!(one, hashes("displace.tsx", 4));
+}
+
 #[test]
 fn a_directional_blur_smears_along_its_angle_only() {
     if !have_gpu() {

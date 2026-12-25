@@ -144,6 +144,7 @@ fn every_transition_starts_on_the_outgoing_scene_and_settles_on_the_incoming_one
         "pixelate",
         "whip",
         "light-leak",
+        "matte",
     ];
     for id in types {
         let start = still_at(TYPES, id, 10);
@@ -200,6 +201,51 @@ fn a_light_leak_adds_its_colour_over_the_cut() {
     assert!(green > 120, "the leak peaks half way: {green}");
     let error = still(TYPES, "light-leak-direction", 20).expect_err("a light leak has no direction");
     assert!(error.to_string().contains("takes no direction"), "{error}");
+}
+
+const MATTE: &str = "matte.tsx";
+
+#[test]
+fn a_matte_wipes_from_its_dark_parts_to_its_light_parts() {
+    for (id, red_at_both_ends) in [("gradient", true), ("hard", true), ("element", true), ("image", false)] {
+        assert_colour(&still_at(MATTE, id, 10), 8, 90, RED, &format!("{id} starts on the outgoing scene"));
+        assert_colour(&still_at(MATTE, id, 10), 312, 90, RED, &format!("{id} starts on the outgoing scene"));
+        assert_colour(&still_at(MATTE, id, 30), 312, 90, BLUE, &format!("{id} settles on the incoming scene"));
+        let mid = still_at(MATTE, id, 20);
+        let (first, last) = if red_at_both_ends { (40, 280) } else { (280, 40) };
+        assert_colour(&mid, first, 90, BLUE, &format!("{id} reveals the dark side first"));
+        assert_colour(&mid, last, 90, RED, &format!("{id} reveals the light side last"));
+    }
+    let hard = still_at(MATTE, "hard", 20);
+    assert_colour(&hard, 150, 90, BLUE, "a hard edge sits half way");
+    assert_colour(&hard, 170, 90, RED, "a hard edge sits half way");
+    let [red, _, blue] = colour_at(&still_at(MATTE, "gradient", 20), 160, 90);
+    assert!((60..=195).contains(&red) && (60..=195).contains(&blue), "softness blends the edge: {red} {blue}");
+}
+
+#[test]
+fn a_matte_is_the_same_on_one_and_four_workers() {
+    for id in ["gradient", "image"] {
+        assert!(frames_at_concurrency(MATTE, id, 12, 28, 1) == frames_at_concurrency(MATTE, id, 12, 28, 4), "{id}");
+        assert!(
+            frames_at_concurrency(MATTE, id, 20, 20, 1)[0] == frames_at_concurrency(MATTE, id, 12, 28, 4)[8],
+            "{id} alone"
+        );
+    }
+}
+
+#[test]
+fn a_matte_option_that_does_not_fit_is_named() {
+    for (id, needle) in [
+        ("missing", "\"matte\" needs a matte"),
+        ("soft", "softness must be a number from 0 to 1"),
+        ("direction", "takes no direction"),
+        ("elsewhere", "only \"matte\" takes a matte"),
+        ("soft-elsewhere", "only \"matte\" takes a softness"),
+    ] {
+        let error = still(MATTE, id, 20).expect_err(id).to_string();
+        assert!(error.contains(needle), "{id}: {error}");
+    }
 }
 
 #[test]

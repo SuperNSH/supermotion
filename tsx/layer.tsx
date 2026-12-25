@@ -3,7 +3,7 @@ import { Image, ShaderEffect, signal, untracked, View, type AnimatedNode, type I
 import { Effects, type Effect, type EffectStep } from "./effects";
 import { ConfigContext } from "./host";
 import { parsePath, type PathCurve, type PathData, type PathInput } from "./path";
-import { Stacked } from "./stack";
+import { isGradientString, Stacked } from "./stack";
 
 export type LayerPoint = readonly [number, number];
 
@@ -533,16 +533,6 @@ function splitInnerStyle(style: ViewStyle | undefined): ViewStyle {
     if (value !== undefined) out[key] = value;
   }
   return out as ViewStyle;
-}
-
-export function isGradientString(value: string): boolean {
-  const trimmed = value.trim().toLowerCase();
-  return (
-    trimmed === "none" ||
-    trimmed.startsWith("linear-gradient(") ||
-    trimmed.startsWith("radial-gradient(") ||
-    trimmed.startsWith("conic-gradient(")
-  );
 }
 
 function isPathData(clip: Exclude<LayerClip, string>): clip is PathData {
