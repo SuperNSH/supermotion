@@ -597,15 +597,29 @@ fn an_older_icon_name_draws_the_renamed_icon() {
 }
 
 #[test]
-fn a_solid_dot_has_no_hole_under_a_thin_stroke() {
-    let image = still_fixture("icons.tsx", "thin-dots", 0).expect("renders");
-    let at = |units: f64| ICON_BOX_LEFT + (units * f64::from(ICON_UNIT)) as u32;
-    assert!(is_accent(image.at(at(7.5), at(7.5))));
+fn a_solid_dot_has_no_hole_at_any_stroke_width() {
+    for (composition, radius) in [("thin-dots", 0.625), ("dots", 1.5)] {
+        let image = still_fixture("icons.tsx", composition, 0).expect("renders");
+        let at = |units: f64| ICON_BOX_LEFT + (units * f64::from(ICON_UNIT)) as u32;
+        for from_centre in [0.0, 0.25, 0.5, radius - 0.1] {
+            assert!(is_accent(image.at(at(7.5 + from_centre), at(7.5))), "{composition}: a hole at {from_centre}");
+        }
+        assert!(!is_accent(image.at(at(7.5 + radius + 0.1), at(7.5))), "{composition}: the dot is too wide");
+    }
 }
 
 #[test]
 fn a_filled_icon_of_lines_only_still_shows() {
     assert!(green_pixels(&still_fixture("icons.tsx", "filled-minus", 0).expect("renders")) > 20_000);
+}
+
+#[test]
+fn a_filled_icon_fades_in_as_one_shape() {
+    let image = still_fixture("icons.tsx", "filled-fading", 6).expect("renders");
+    let across = |units: f64| image.at(ICON_BOX_LEFT + (units * f64::from(ICON_UNIT)) as u32, image.height / 2);
+    let (outer_edge, inner_edge, inside) = (across(2.5), across(3.5), across(12.0));
+    assert!(inside[1] > 40 && inside[1] < 215, "{inside:?}");
+    assert_eq!([outer_edge, inner_edge], [inside, inside]);
 }
 
 #[test]

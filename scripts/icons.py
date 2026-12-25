@@ -58,7 +58,6 @@ def absolute_start(data):
 
 def element_path(tag, attributes):
     given = dict(attributes)
-    given.pop("fill", None)
 
     def take(name, default=None):
         value = given.pop(name, default)
@@ -87,6 +86,12 @@ def element_path(tag, attributes):
     return data
 
 
+def dot(tag, attributes):
+    if tag != "circle" or attributes["fill"] != "currentColor" or set(attributes) != {"cx", "cy", "r", "fill"}:
+        raise ValueError("a filled element is not a plain dot: <%s> %r" % (tag, attributes))
+    return ",".join(number(attributes[name]) for name in ("cx", "cy", "r"))
+
+
 def geometry(elements):
     return json.dumps(elements, sort_keys=True)
 
@@ -108,14 +113,11 @@ def aliases_by_name(package, nodes):
 
 
 def line_of(names, elements):
-    filled = {attributes["fill"] for _, attributes in elements if "fill" in attributes}
-    if not filled <= {"currentColor"}:
-        raise ValueError("%s: unknown fill %r" % (names[0], filled))
     if not all(NAME.fullmatch(name) for name in names):
         raise ValueError("unexpected name in %r" % names)
-    paths = [element_path(tag, attributes) for tag, attributes in elements]
-    dots = [path for path, (_, attributes) in zip(paths, elements) if "fill" in attributes]
-    return "\t".join([",".join(names), "".join(paths), "".join(dots)])
+    paths = [element_path(tag, attributes) for tag, attributes in elements if "fill" not in attributes]
+    dots = [dot(tag, attributes) for tag, attributes in elements if "fill" in attributes]
+    return "\t".join([",".join(names), "".join(paths), " ".join(dots)])
 
 
 def main():

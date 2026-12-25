@@ -681,10 +681,8 @@ export type IconProps = BlockBase & {
   drawFrames?: number;
 };
 
-const WIDEST_DOT = 2;
-
 function pathOnly(path: string): () => IconDrawing {
-  return () => ({ path, dots: "" });
+  return () => ({ path, dots: [] });
 }
 
 export function Icon(props: IconProps) {
@@ -713,11 +711,12 @@ export function Icon(props: IconProps) {
   const named = props.name !== undefined;
   const drawing = named ? useIcon(textOf("Icon", "name", props.name)) : pathOnly(textOf("Icon", "path", props.path));
   const progress = () => (drawFrames > 0 ? ramp(parent.frame(), 0, drawFrames) : 1);
+  const filled = props.filled === true;
   let iconShape: Path2D | null = null;
   let longestLine: number | null = null;
   return (
     <Canvas
-      style={{ width: size, height: size, opacity: leave(parent.frame(), duration), ...props.style }}
+      style={{ width: size, height: size, opacity: leave(parent.frame(), duration) * (filled ? progress() : 1), ...props.style }}
       draw={(context, canvas) => {
         const drawn = drawing();
         if (drawn === null) return;
@@ -729,22 +728,21 @@ export function Icon(props: IconProps) {
         context.lineWidth = strokeWidth;
         context.lineCap = "round";
         context.lineJoin = "round";
-        if (props.filled === true) {
-          context.globalAlpha = progress();
+        if (filled) {
           context.fill(shape);
           if (named) context.stroke(shape);
         } else {
-          if (drawn.dots !== "" && strokeWidth < WIDEST_DOT) {
-            context.globalAlpha = progress();
-            context.fill(new Path2D(drawn.dots));
-            context.globalAlpha = 1;
-          }
           if (progress() < 1) {
             const longest = (longestLine ??= Math.max(...parsePath(drawn.path).map((line) => pathLength([line]))));
             context.setLineDash([longest, longest]);
             context.lineDashOffset = longest * (1 - progress());
           }
           context.stroke(shape);
+        }
+        for (const [x, y, radius] of drawn.dots) {
+          context.beginPath();
+          context.arc(x, y, (radius + strokeWidth / 2) * (filled ? 1 : progress()), 0, 2 * Math.PI);
+          context.fill();
         }
         context.restore();
       }}
