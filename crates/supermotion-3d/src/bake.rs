@@ -39,7 +39,6 @@ pub struct TrackData {
     pub start: Option<Vec<u32>>,
 }
 
-/// Frame, item, channel order. Indices may hold one frame for a fixed topology.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Values {
     Pose(Vec<f32>),
@@ -73,7 +72,6 @@ pub struct Track {
     offset: usize,
 }
 
-/// `a` and `b` index the bake's event names.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Event {
     pub frame: u32,
@@ -104,7 +102,6 @@ pub struct Bake {
     event_names: Vec<String>,
 }
 
-/// Object keys sorted, so that equal data has equal text.
 pub fn canonical(value: &Value) -> String {
     fn sorted(value: &Value) -> Value {
         match value {
@@ -565,7 +562,6 @@ impl Bake {
         (frame as u32, (frame as u32 + 1).min(last), (at - frame) as f32)
     }
 
-    /// The pose at a possibly fractional frame; `None` before the item starts.
     pub fn pose(&self, track: &Track, item: u32, at: f64) -> Option<Pose> {
         if track.kind != TrackKind::Pose || item >= track.items {
             return None;
@@ -596,7 +592,6 @@ impl Bake {
         Some(Pose { position: [pose[0], pose[1], pose[2]], rotation: [pose[3], pose[4], pose[5], pose[6]] })
     }
 
-    /// Fills `out` from a points or scalar track, blending linearly between frames.
     pub fn values(&self, track: &Track, item: u32, at: f64, out: &mut [f32]) -> bool {
         let numeric = matches!(track.kind, TrackKind::Points | TrackKind::Scalar);
         if !numeric || item >= track.items || out.len() != track.channels as usize {

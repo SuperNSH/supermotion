@@ -23,12 +23,10 @@ const MEMORY_BYTES: usize = 1 << 30;
 pub(crate) struct Kind {
     pub(crate) name: &'static str,
     pub(crate) version: u32,
-    /// The sources a spec reads; their content is part of the key.
     pub(crate) inputs: fn(&Value) -> Vec<String>,
     pub(crate) run: fn(&Job) -> Result<BakeData, Error>,
 }
 
-/// `files` holds the inputs as local paths, in the order `inputs` gave them.
 pub(crate) struct Job<'a> {
     pub(crate) spec: &'a Value,
     pub(crate) fps: f64,
@@ -86,7 +84,6 @@ impl Bakes {
         Self { memory: Mutex::default(), limit }
     }
 
-    /// Reads the bake from memory or the cache folder, and runs it only when neither has it.
     pub(crate) fn get(
         &self,
         request: &Request,
