@@ -367,6 +367,26 @@ fn text_swap_changes_one_word_and_keeps_the_sentence() {
 }
 
 #[test]
+fn text_swap_does_not_clip_the_wider_word_as_it_leaves() {
+    let dir = project_with(
+        "text-swap",
+        "TextSwap",
+        r##"<TextSwap words={["|wwwwww|", "i"]} theme={{ accent: "#ff00ff", background: "#000000" }} />"##,
+    );
+    let pixels = rgba_of(&still(dir.path(), "33"));
+    let mut columns = [0usize; 640];
+    for (at, p) in pixels.iter().enumerate() {
+        if p[0] > 150 && p[1] < 40 && p[2] > 150 {
+            columns[at % 640] += 1;
+        }
+    }
+    let lit: Vec<usize> = columns.iter().copied().filter(|&count| count > 0).collect();
+    let tallest = lit.iter().copied().max().expect("the word is shown");
+    let (first, last) = (lit[0], lit[lit.len() - 1]);
+    assert!(first * 3 > tallest * 2 && last * 3 > tallest * 2, "an end bar is cut off: {first} {last} of {tallest}");
+}
+
+#[test]
 fn text_echo_puts_outline_copies_above_and_below_the_word() {
     let height = |copies: u32| {
         let element = format!(

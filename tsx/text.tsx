@@ -797,10 +797,12 @@ export function LayeredText(props: LayeredTextProps): JSX.Element {
             context.fillStyle = color;
             for (const unit of value.units) context.fillText(unit.text, pad + unit.x, pad + unit.y + value.ascent);
           };
+          const aside = Math.ceil(value.width + pad * 2);
           for (const shadow of shadowsOf().reverse()) {
             context.save();
+            context.translate(-aside, 0);
             context.shadowColor = shadow.color;
-            context.shadowOffsetX = shadow.x;
+            context.shadowOffsetX = shadow.x + aside;
             context.shadowOffsetY = shadow.y;
             context.shadowBlur = shadow.blur;
             if (strokes.length > 0) outline(strokes[0].width, strokes[0].color);

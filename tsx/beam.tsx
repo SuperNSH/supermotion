@@ -46,7 +46,7 @@ export function Beam(props: BeamProps) {
   );
   return (
     <View style={{ ...FILL, ...props.style }}>
-      {bloom > 0 ? <Effects chain={[Fx.bloom({ intensity: bloom, threshold: 0.4, radius: width })]}>{layers()}</Effects> : layers()}
+      {bloom > 0 ? <Effects chain={[Fx.bloom({ intensity: bloom, threshold: 0.4, radius: Math.min(width, 8) })]}>{layers()}</Effects> : layers()}
     </View>
   );
 }

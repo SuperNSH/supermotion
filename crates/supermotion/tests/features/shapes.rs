@@ -215,6 +215,29 @@ fn layered_text_shows_every_stroke_and_shadow_around_the_fill() {
 }
 
 #[test]
+fn layered_text_shadows_do_not_thicken_a_translucent_colour() {
+    for stroked in [false, true] {
+        let shot = |shadowed| {
+            let props = serde_json::json!({ "shadowed": shadowed, "stroked": stroked });
+            still("translucent.tsx", Some(props), 0).expect("renders")
+        };
+        let (plain, shadowed) = (shot(false), shot(true));
+        let mut inked = 0;
+        for y in 0..180 {
+            for x in 0..130 {
+                let was = plain.at(x, y);
+                if was[..3] != [0, 0, 0] {
+                    inked += 1;
+                    assert_eq!(shadowed.at(x, y), was, "stroked {stroked} at {x},{y}");
+                }
+            }
+        }
+        assert!(inked > 500, "the letter is there: {inked} pixels");
+        assert!(shadowed.pixels.chunks(4).any(|p| p[0] > 200 && p[1] > 200 && p[2] < 40), "the shadow is there");
+    }
+}
+
+#[test]
 fn oklab_stops_keep_a_gradient_midpoint_bright() {
     let frame = still("layered.tsx", None, 0).expect("renders");
     let light = |y: usize| {

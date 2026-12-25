@@ -75,8 +75,9 @@ export function TextSwap(props: TextSwapProps) {
     numberOfLines: 1,
     color,
   });
-  const rolling = (offset: number) => ({
+  const rolling = (offset: number, index: number) => ({
     ...type(theme.accent),
+    transform: `scale(${Math.min(1, slot() / ((widthOf(index) * size()) / PROBE))})`,
     position: "absolute" as const,
     left: (slot() - (widest() * size()) / PROBE) / 2 - size() / 2,
     top: offset * line(),
@@ -103,8 +104,8 @@ export function TextSwap(props: TextSwapProps) {
       >
         {before === "" ? null : <Text style={type(theme.foreground)}>{before}</Text>}
         <View style={{ width: slot(), height: line(), overflow: "hidden" }}>
-          <Text style={{ ...rolling(-turned()), opacity: 1 - turned() }}>{words[previous()]}</Text>
-          <Text style={{ ...rolling(1 - turned()), opacity: turned() }}>{words[current()]}</Text>
+          <Text style={{ ...rolling(-turned(), previous()), opacity: 1 - turned() }}>{words[previous()]}</Text>
+          <Text style={{ ...rolling(1 - turned(), current()), opacity: turned() }}>{words[current()]}</Text>
         </View>
         {after === "" ? null : <Text style={type(theme.foreground)}>{after}</Text>}
       </View>

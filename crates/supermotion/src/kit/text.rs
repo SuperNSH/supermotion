@@ -3,7 +3,7 @@ use std::sync::{Arc, LazyLock};
 
 use hyphenation::{Hyphenator, Language, Load, Standard};
 use nsh_core::{FontVariant, FontVariationSettings, TextAlign};
-use nsh_render::{DEFAULT_FONT_FAMILY, FontRegistry, ShapedBox, TextShape, TextShaper};
+use nsh_render::{DEFAULT_FONT_FAMILY, FontRegistry, ShapedBox, ShapedLine, TextShape, TextShaper};
 use serde_json::{Value, json};
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -370,15 +370,15 @@ fn hyphen_lines(
     for paragraph in shape.text.split('\n') {
         let mut rest = paragraph;
         loop {
-            trial.text = rest.to_owned();
             trial.max_width = Some(width);
-            let wrapped = shaper.shape(&trial, &[]).lines;
+            let wrapped = first_lines(shaper, &mut trial, rest);
             let [first, second, ..] = wrapped.as_slice() else {
                 lines.push(rest.to_owned());
                 break;
             };
             let next = byte_at(rest, second.start);
-            let inside = rest[..next].ends_with(char::is_alphabetic) && rest[next..].starts_with(char::is_alphabetic);
+            let letter = |c: char| c.is_alphabetic() && !breaks_anywhere(c);
+            let inside = rest[..next].ends_with(letter) && rest[next..].starts_with(letter);
             let start = if inside {
                 rest[..next].trim_end_matches(char::is_alphabetic).len()
             } else {
@@ -397,14 +397,54 @@ fn hyphen_lines(
                     rest = &rest[at..];
                 }
                 None => {
-                    whole &= !inside;
-                    lines.push(first.text.trim_end().to_owned());
+                    let word_start = rest[..start]
+                        .char_indices()
+                        .rfind(|&(_, c)| breaks_after(c))
+                        .map(|(at, c)| at + c.len_utf8())
+                        .filter(|&at| inside && !rest[..at].trim().is_empty());
+                    let (line, next) = match word_start {
+                        Some(at) => (&rest[..at], at),
+                        None => {
+                            whole &= !inside;
+                            (first.text.as_str(), next)
+                        }
+                    };
+                    lines.push(line.trim_end().to_owned());
                     rest = &rest[next..];
                 }
             }
         }
     }
     (lines, whole)
+}
+
+fn first_lines(shaper: &mut TextShaper<'_>, trial: &mut TextShape, rest: &str) -> Vec<ShapedLine> {
+    let mut take = trial.max_width.map_or(0.0, |width| 6.0 * width / trial.font_size).max(32.0) as usize;
+    loop {
+        let from = (take.min(rest.len())..rest.len()).find(|&at| rest.is_char_boundary(at)).unwrap_or(rest.len());
+        let end = rest[from..]
+            .char_indices()
+            .find(|&(_, c)| breaks_after(c) || breaks_anywhere(c))
+            .map_or(rest.len(), |(at, c)| from + at + c.len_utf8());
+        trial.text = rest[..end].to_owned();
+        let lines = shaper.shape(trial, &[]).lines;
+        if lines.len() > 2 || end == rest.len() {
+            return lines;
+        }
+        take = take.saturating_mul(2);
+    }
+}
+
+fn breaks_after(character: char) -> bool {
+    matches!(character, '-' | '\u{2014}') || character.is_whitespace() && !matches!(character, '\u{A0}' | '\u{202F}')
+}
+
+fn breaks_anywhere(character: char) -> bool {
+    matches!(
+        character as u32,
+        0x0E00..=0x0EFF | 0x1000..=0x109F | 0x1780..=0x17FF | 0x2E80..=0xA4CF | 0xF900..=0xFAFF | 0xFF00..=0xFFEF
+        | 0x20000..=0x3FFFF
+    )
 }
 
 fn byte_at(text: &str, utf16: u32) -> usize {
@@ -583,6 +623,58 @@ mod tests {
         }
         let cut = TextShape { max_lines: 2, ..shape };
         assert_eq!(hyphenated(&mut shaper, cut, dictionary, true).text.lines().count(), 2);
+    }
+
+    fn cuts_inside_words(original: &str, broken: &str) -> Vec<String> {
+        let mut rest = original;
+        let mut cuts = Vec::new();
+        for line in broken.lines() {
+            let hyphen = line.ends_with('-') && !rest.trim_start().starts_with(line);
+            let shown = if hyphen { &line[..line.len() - 1] } else { line };
+            rest = rest.trim_start().strip_prefix(shown).expect("lines follow the text");
+            let before = shown.chars().next_back().is_some_and(char::is_alphabetic);
+            if !hyphen && before && rest.starts_with(char::is_alphabetic) {
+                cuts.push(line.to_owned());
+            }
+        }
+        cuts
+    }
+
+    #[test]
+    fn a_long_word_after_other_words_moves_down_before_it_is_split() {
+        let registry = FontRegistry::new(false);
+        let mut shaper = TextShaper::new(&registry);
+        let dictionary = ENGLISH.as_ref().expect("the embedded dictionary");
+        let texts = ["We expect a representative understanding", "\"internationalisation,\" (representative)"];
+        for text in texts {
+            for width in [170.0_f32, 180.0, 190.0, 200.0] {
+                for balance in [false, true] {
+                    let shape = TextShape { max_width: Some(width), font_size: 40.0, ..plain(text) };
+                    let broken = hyphenated(&mut shaper, shape, dictionary, balance).text;
+                    assert_eq!(cuts_inside_words(text, &broken), Vec::<String>::new(), "{width} {balance}: {broken:?}");
+                    assert!(!broken.lines().any(|line| line.ends_with('(')), "{width} {balance}: {broken:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn hyphenating_takes_time_in_proportion_to_the_text() {
+        let registry = FontRegistry::new(false);
+        let mut shaper = TextShaper::new(&registry);
+        let dictionary = ENGLISH.as_ref().expect("the embedded dictionary");
+        let mut seconds = |words: usize| {
+            let shape = TextShape { max_width: Some(200.0), ..plain(&"representative ".repeat(words)) };
+            (0..3)
+                .map(|_| {
+                    let start = std::time::Instant::now();
+                    hyphenated(&mut shaper, shape.clone(), dictionary, false);
+                    start.elapsed().as_secs_f64()
+                })
+                .fold(f64::MAX, f64::min)
+        };
+        let (short, long) = (seconds(100), seconds(800));
+        assert!(long < short * 20.0, "8 times the text took {:.0} times as long", long / short);
     }
 
     #[test]

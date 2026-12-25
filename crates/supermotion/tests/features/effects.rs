@@ -1430,6 +1430,20 @@ fn a_beam_flickers_by_frame_and_seed_and_repeats_exactly() {
 }
 
 #[test]
+fn a_wide_beam_blooms_close_to_its_core_without_ghost_copies() {
+    if !have_gpu() {
+        return;
+    }
+    let shot = |name: &str| still_comp("beam.tsx", name, 0).expect("renders");
+    let (plain, bloomed) = (shot("wide"), shot("wide-bloom"));
+    assert!(plain.at(160, 100)[0] > 220, "the core is there: {:?}", plain.at(160, 100));
+    for y in [55, 60, 65] {
+        let (without, with) = (plain.at(160, y)[0], bloomed.at(160, y)[0]);
+        assert!(with.abs_diff(without) <= 3, "bloom repeats the core at y={y}: {without} to {with}");
+    }
+}
+
+#[test]
 fn a_bloomed_beam_is_the_same_for_any_worker_count() {
     if !have_gpu() || !have_ffmpeg() {
         return;
