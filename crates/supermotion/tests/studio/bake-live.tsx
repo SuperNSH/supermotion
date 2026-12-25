@@ -59,15 +59,17 @@ setPreviewView(() => (
     <Button label="refuse" onPress={() => answer(false)}>
       <Text>refuse</Text>
     </Button>
-    {["calculated", "function", "misnamed"].map((id) => (
+    {["calculated", "broken", "broken-static", "function", "misnamed"].map((id) => (
       <Button label={id} onPress={() => state.selected.set(id)}>
         <Text>{id}</Text>
       </Button>
     ))}
-    {() => {
-      const entry = shown();
-      return entry === undefined ? null : <CompositionStage entry={entry} frame={state.frame} />;
-    }}
+    <View style={{ width: 320, height: 180 }}>
+      {() => {
+        const entry = shown();
+        return entry === undefined ? null : <CompositionStage entry={entry} frame={state.frame} />;
+      }}
+    </View>
   </View>
 ));
 
@@ -81,6 +83,24 @@ mount(() => (
       defaultProps={{ count: 4 }}
       calculateMetadata={() => ({ durationInFrames: 20, props: { count: 9 } })}
       bakes={({ count }) => spec(count)}
+    />
+    <Composition
+      id="broken"
+      {...size}
+      component={Pile}
+      calculateMetadata={(): { props: { items: string[] } } => {
+        throw new Error("the data file is missing");
+      }}
+      bakes={({ items }: { items?: string[] }) => spec(items!.length)}
+    />
+    <Composition
+      id="broken-static"
+      {...size}
+      component={Pile}
+      calculateMetadata={() => {
+        throw new Error("the data file is missing");
+      }}
+      bakes={spec(7)}
     />
     <Composition id="function" {...size} component={Pile} bakes={spec(() => 1)} />
     <Composition id="misnamed" {...size} component={Misnamed} bakes={spec(1)} />

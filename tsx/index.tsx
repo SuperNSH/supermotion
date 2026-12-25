@@ -317,7 +317,7 @@ function mountComposition<P extends object>(
       defaultProps: (props.defaultProps ?? {}) as Record<string, unknown>,
       schema: props.schema,
       bakes:
-        declared === undefined
+        declared === undefined || notice !== undefined
           ? undefined
           : (values, video) =>
               typeof declared === "function" ? declared({ ...values, ...resolvedProps() } as P, video) : declared,

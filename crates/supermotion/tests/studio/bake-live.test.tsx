@@ -29,3 +29,15 @@ test("a live composition shows why its bake failed", async () => {
   await app.press("text:misnamed");
   expect(shows(app, 'useBake: no bake named "pil"; this composition declares "pile"')).toBe(true);
 });
+
+test("a failed calculateMetadata shows its notice and bakes nothing", async () => {
+  const app = await open("./bake-live.tsx", { width: 800, height: 600, platform: "macos" });
+  await app.waitUntil(() => shows(app, "ready false"), { timeout: 3000 });
+  for (const id of ["broken", "broken-static"]) {
+    await app.press(`text:${id}`);
+    const notice = `calculateMetadata of "${id}" failed: the data file is missing`;
+    await app.waitUntil(() => shows(app, notice) || shows(app, `bakes of "${id}" failed`), { timeout: 3000 });
+    expect(shows(app, notice), id).toBe(true);
+  }
+  expect(shows(app, spec(7))).toBe(false);
+});
