@@ -1334,7 +1334,7 @@
     "plain": ["blend mouth shapes", "smooth talking mouth", "mouth open and closed", "animate a face speaking"],
     "technical": ["mouth cues", "morph targets", "blend shapes"],
     "related": ["visemes"],
-    "example": "const w = mouthWeights(cues, frame, { fps, blend: 2 });"
+    "example": "const w = mouthWeights(cues, frame(), { fps, blend: 2 });"
   },
   {
     "name": "useTrackedPoint",

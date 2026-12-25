@@ -8,6 +8,7 @@ import {
   interpolatePaths,
   interpolateStyle,
   keyframes,
+  mouthWeights,
   orbit,
   shake,
   smoothedBands,
@@ -45,6 +46,7 @@ function Scene() {
     onsetPulse: () => beats.onsetPulse(frame),
     orbit: () => orbit(frame, { radius: 4, height: 1, speed: 0.1 }),
     turntable: () => turntable(frame, 60),
+    mouthWeights: () => mouthWeights([], frame, { fps: 30 }),
   };
   const answers = Object.entries(helpers).map(([name, run]) => {
     try {

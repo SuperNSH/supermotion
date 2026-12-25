@@ -48,7 +48,21 @@ fn blind_requests_keep_their_floor() {
 #[test]
 fn every_newer_feature_is_found_by_plain_words() {
     let (_, three, missed) = score("queries-features.json");
-    assert_eq!((three, missed), (30, Vec::new()));
+    assert_eq!((three, missed), (35, Vec::new()));
+}
+
+#[test]
+fn following_a_moving_thing_is_not_read_as_letter_spacing() {
+    let finder = Finder::load().unwrap();
+    for need in ["object tracking", "motion tracking"] {
+        let answer = finder.find(need, None, 1);
+        let terms: Vec<&str> = answer.terms.iter().map(|term| term.term.as_str()).collect();
+        assert_eq!(
+            (terms, top(&finder, need, 1)),
+            (vec!["point tracking"], vec!["cli:prep track".to_owned()]),
+            "{need}"
+        );
+    }
 }
 
 fn run(arguments: &[&str]) -> (Option<i32>, String) {

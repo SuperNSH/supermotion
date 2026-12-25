@@ -1284,7 +1284,7 @@
     "plain": ["highlight behind each line", "rounded box behind my words", "caption with a background", "social video text style", "colour block behind text"],
     "technical": ["rounded text background", "per-line box", "text highlight box"],
     "related": ["HighlightText", "Captions", "FitText"],
-    "example": "<TextBox text=\"Two lines\\nof text\" radius={16} padding={12} />"
+    "example": "<TextBox text={\"Two lines\\nof text\"} radius={16} padding={12} />"
   },
   {
     "name": "TabletFrame",
