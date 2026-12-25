@@ -109,7 +109,18 @@ mod tests {
 
     fn age(path: &Path) {
         let old = SystemTime::now() - UNTOUCHED * 2;
-        File::open(path).and_then(|file| file.set_modified(old)).expect("sets the time");
+        let mut options = File::options();
+        #[cfg(unix)]
+        options.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+
+            const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
+            const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+            options.access_mode(FILE_WRITE_ATTRIBUTES).custom_flags(FILE_FLAG_BACKUP_SEMANTICS);
+        }
+        options.open(path).and_then(|file| file.set_modified(old)).expect("sets the time");
     }
 
     #[test]
