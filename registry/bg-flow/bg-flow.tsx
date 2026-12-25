@@ -12,10 +12,6 @@ struct Uniforms {
 
 const TAU: f32 = 6.2831853;
 
-fn unit() -> f32 {
-  return min(nsh.size.x, nsh.size.y) / 1080.0;
-}
-
 fn cycle() -> f32 {
   return uniforms.frame / uniforms.loop_frames;
 }
