@@ -10,6 +10,7 @@ mod gltf_material;
 mod gltf_model;
 #[cfg(feature = "gpu")]
 pub mod gpu;
+mod grid;
 mod icc;
 mod json;
 mod lut;
@@ -42,6 +43,7 @@ pub use gltf_model::{
     load_asset_with as load_gltf_asset_with, load_from_path as load_gltf_from_path,
     resolve_beside as resolve_gltf_file,
 };
+pub use grid::{ImageGrid, image_grid};
 pub use json::{Assets, ModelPart, PartNames, SvgEmbed, parse_scene};
 pub use lut::Lut3D;
 pub use mesh_files::load_model_asset_with;

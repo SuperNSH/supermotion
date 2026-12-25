@@ -34,6 +34,7 @@ const SHARED_CALLS: &[&str] = &[
     "media-info",
     "model-info",
     "scatter",
+    "image-grid",
     "lottie-info",
     "read-gzip-text",
     "read-text-file",

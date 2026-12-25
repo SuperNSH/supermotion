@@ -3047,6 +3047,61 @@ export function useScatter(source: ScatterSource3D, options: ScatterOptions3D): 
   };
 }
 
+export type ImageGrid = {
+  readonly columns: number;
+  readonly rows: number;
+  readonly values: readonly number[];
+  readonly colors: readonly string[];
+};
+
+export function useImageGrid(src: string, options: { columns: number; rows: number }): () => ImageGrid {
+  const component = "useImageGrid";
+  if (typeof src !== "string" || src.length === 0) {
+    throw new Error(`${component}: src must be a non-empty string, got ${JSON.stringify(src)}`);
+  }
+  const { columns, rows } = options;
+  for (const [name, side] of Object.entries({ columns, rows })) {
+    if (!Number.isInteger(side) || side < 1 || side > 256) {
+      throw new Error(`${component}: ${name} must be a whole number from 1 to 256, got ${side}`);
+    }
+  }
+  const answer = useKit<Pick<ImageGrid, "values" | "colors">>("image-grid", { src, columns, rows }, { values: [], colors: [] });
+  return () => ({ columns, rows, ...answer() });
+}
+
+export function gridSample(grid: ImageGrid, u: number, v: number): number {
+  const place = (t: number, cells: number) => {
+    const at = Math.min(1, Math.max(0, finite("gridSample", "u and v", t))) * (cells - 1);
+    const low = Math.floor(at);
+    return { low, high: Math.min(cells - 1, low + 1), mix: at - low };
+  };
+  const x = place(u, grid.columns);
+  const y = place(v, grid.rows);
+  const value = (column: number, row: number) => grid.values[row * grid.columns + column] ?? 0;
+  const along = (row: number) => value(x.low, row) * (1 - x.mix) + value(x.high, row) * x.mix;
+  return along(y.low) * (1 - y.mix) + along(y.high) * y.mix;
+}
+
+export function voxelInstances(grid: ImageGrid, options: { height?: number } = {}): Instances3D {
+  const component = "voxelInstances";
+  const height = finite(component, "height", options.height ?? 1);
+  if (height < 1) throw new Error(`${component}: height must be 1 or above, got ${height}`);
+  const matrices: number[][] = [];
+  const colors: string[] = [];
+  grid.colors.forEach((color, index) => {
+    if (color.length === 9 && color.endsWith("00")) return;
+    const tall = 1 + grid.values[index]! * (height - 1);
+    const x = (index % grid.columns) - (grid.columns - 1) / 2;
+    const z = Math.floor(index / grid.columns) - (grid.rows - 1) / 2;
+    matrices.push([1, 0, 0, 0, 0, tall, 0, 0, 0, 0, 1, 0, x, tall / 2, z, 1]);
+    colors.push(color);
+  });
+  if (matrices.length > 10000) {
+    throw new Error(`${component}: a scene holds 10000 blocks, got ${matrices.length}; use fewer columns or rows`);
+  }
+  return { matrices, colors };
+}
+
 export function Surface3D(props: Surface3DProps): null {
   const component = "Surface3D";
   const values = current<SurfaceValues>(props);

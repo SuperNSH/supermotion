@@ -1,7 +1,7 @@
 use serde_json::{Value, json};
 use supermotion_3d::{
-    Clumps, FontBook, Glyph3D, ScatterOptions, Text3DOptions, TextAlign, primitive, scatter, surface, text_contours,
-    text_glyphs, triangles,
+    Clumps, FontBook, Glyph3D, ScatterOptions, Text3DOptions, TextAlign, image_grid, primitive, scatter, surface,
+    text_contours, text_glyphs, triangles,
 };
 
 use super::Kit;
@@ -14,6 +14,7 @@ pub(super) fn run(name: &str, args: &Value, kit: &Kit) -> Option<Result<Value, S
         "three-scene" => Some(store(args, kit)),
         "three-text" => Some(outline_handle(args, kit)),
         "model-info" => Some(model_info(args, kit)),
+        "image-grid" => Some(grid(args, kit).map_err(|error| format!("useImageGrid: {error}"))),
         "scatter" => Some(scattered(args, kit).map_err(|error| format!("useScatter: {error}"))),
         _ => None,
     }
@@ -23,6 +24,25 @@ fn store(args: &Value, kit: &Kit) -> Result<Value, String> {
     let scene =
         args["scene"].as_str().ok_or_else(|| "Scene3D: the scene must be the JSON text of a scene".to_owned())?;
     kit.three.store(scene).map(Value::from).map_err(|error| error.to_string())
+}
+
+fn grid(args: &Value, kit: &Kit) -> Result<Value, String> {
+    let src = args["src"].as_str().ok_or("src must be a string")?;
+    let side = |name: &str| {
+        args[name].as_u64().and_then(|side| u32::try_from(side).ok()).ok_or(format!("{name} must be a whole number"))
+    };
+    let path = resolve_media(src, &kit.assets, "image").map_err(|error| error.to_string())?;
+    let bytes = std::fs::read(&path).map_err(|error| format!("reading {}: {error}", path.display()))?;
+    let grid = image_grid(&bytes, side("columns")?, side("rows")?).map_err(|error| error.message().to_owned())?;
+    let colors: Vec<String> = grid
+        .colors
+        .iter()
+        .map(|&[r, g, b, a]| match a {
+            255 => format!("#{r:02x}{g:02x}{b:02x}"),
+            _ => format!("#{r:02x}{g:02x}{b:02x}{a:02x}"),
+        })
+        .collect();
+    Ok(json!({ "values": grid.values, "colors": colors }))
 }
 
 fn scattered(args: &Value, kit: &Kit) -> Result<Value, String> {

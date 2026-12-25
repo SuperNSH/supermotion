@@ -437,6 +437,52 @@ fn a_limb_bends_between_its_root_and_target() {
 }
 
 #[test]
+fn an_image_becomes_a_grid_of_blocks_and_heights() {
+    let stage = Stage::new();
+    let save = |name: &str, width: u32, rows: &[[[u8; 4]; 4]]| {
+        let file = std::fs::File::create(stage.entry(name)).expect("an image file");
+        let mut encoder = png::Encoder::new(file, width, rows.len() as u32);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder.write_header().expect("a header").write_image_data(rows.as_flattened().as_flattened()).expect("pixels");
+    };
+    let [red, black, green, blue, white] =
+        [[255, 0, 0, 255], [0, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255], [255, 255, 255, 255]];
+    let top = [red, black, green, green];
+    let low = [blue, blue, white, white];
+    save("quarters.png", 4, &[top, top, low, low]);
+    save("clear.png", 4, &[[white, white, [255, 0, 0, 0], [0, 255, 0, 0]]]);
+    let draw = |id: &str, workers, frames| {
+        stage
+            .render("image_grid.tsx", id, |job| {
+                job.concurrency = Some(workers);
+                job.frames = frames;
+            })
+            .expect("renders")
+    };
+    let blocks = draw("blocks", 1, None);
+    let lead = |x, y| pixel(&blocks[0], x, y).map(|channel| channel > 60);
+    assert_eq!(lead(24, 24), [true, false, false]);
+    assert_eq!(lead(72, 24), [false, true, false]);
+    assert_eq!(lead(24, 72), [false, false, true]);
+    assert_eq!(lead(72, 72), [true, true, true]);
+    assert!(draw("blocks", 4, None) == blocks, "the worker count changes the pixels");
+    assert!(
+        draw("blocks", 1, Some(supermotion::FrameRange { start: 2, end: 2 }.into())) == blocks[2..],
+        "a later start"
+    );
+
+    let terrain = draw("terrain", 1, None);
+    let lit = |x| (0..96).filter(|&y| pixel(&terrain[0], x, y)[0] > 128).count();
+    assert!(
+        lit(16).abs_diff(13) <= 1 && lit(80).abs_diff(37) <= 1,
+        "the land follows the picture: {} {}",
+        lit(16),
+        lit(80)
+    );
+}
+
+#[test]
 fn a_geojson_polygon_extrudes_with_its_hole_open() {
     let stage = Stage::new();
     let frames = stage.render("city.tsx", "city", |_| {}).expect("renders");
