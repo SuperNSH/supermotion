@@ -292,6 +292,18 @@ fn social_items_name_themselves_when_a_limit_is_broken() {
             r##"<ContributionGrid values={[1]} start="2026-02-30" />"##,
             "ContributionGrid: start",
         ),
+        (
+            "contribution-grid",
+            "ContributionGrid",
+            r##"<ContributionGrid values={[1]} start="2026-13-01" />"##,
+            "ContributionGrid: start",
+        ),
+        (
+            "contribution-grid",
+            "ContributionGrid",
+            r##"<ContributionGrid values={[1]} start="2026-00-10" />"##,
+            "ContributionGrid: start",
+        ),
     ];
     for (name, component, element, wanted) in cases {
         let dir = project_with(name, component, element);

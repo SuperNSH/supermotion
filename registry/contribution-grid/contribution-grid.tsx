@@ -16,7 +16,7 @@ export type ContributionGridProps = {
 function timeOf(start: string): number {
   const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(start));
   const time = match ? Date.UTC(Number(match[1]), Number(match[2]) - 1, Number(match[3])) : NaN;
-  if (!match || new Date(time).getUTCDate() !== Number(match[3])) {
+  if (!match || new Date(time).getUTCMonth() !== Number(match[2]) - 1 || new Date(time).getUTCDate() !== Number(match[3])) {
     throw new Error(`ContributionGrid: start must be a date like "2026-01-31", not ${JSON.stringify(start)}`);
   }
   return time;
