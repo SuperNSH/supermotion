@@ -88,7 +88,7 @@ Types: `AbsoluteFillProps`, `AnimatedImageProps`, `AnimatedNode`, `AudioProps`, 
 | `ms` | `(value: number, fps?: number) => number` | Whole frames in `value` milliseconds. |
 
 - **`calculateMetadata`:** `async ({ props, media }) => ({ durationInFrames?, fps?, width?, height?, props? })`. `media(src)` probes a local or `asset:/` file returning `MediaInfo`. Merge order: `defaultProps` -> `--props` -> returned `props`. CLI `--fps` overrides returned `fps`. Must settle without timers within `--timeout` (30 s default), else `ERR_MOTION_METADATA`.
-- **`<Sequence>` trim/speed:** `from` and `durationInFrames` are in parent frames; nested `playbackRate` values multiply. Audio/unmuted `<Video>` retimes at the product of clip and sequence rates (`0.01..100`, pitch kept unless `preservePitch={false}`). `premountFor` / `postmountFor` mount children early/late at `opacity: 0` holding their first/last frame. A child `<Sequence>` starting below an enclosing `trimBefore` throws `ERR_MOTION_ENGINE` if it contains sound.
+- **`<Sequence>` trim/speed:** `from` and `durationInFrames` are in parent frames; nested `playbackRate` values multiply. Audio/unmuted `<Video>` retimes at the product of clip and sequence rates (`0.01..100`, pitch kept unless `preservePitch={false}`). `premountFor` / `postmountFor` mount children early/late at `opacity: 0` holding their first/last frame. A child `<Sequence>` still playing when its parent shows, whose `from` is below an enclosing `trimBefore` or below 0, throws `ERR_MOTION_ENGINE` if it contains sound.
 - **`--frames` spans:** Inclusive on both ends: `30-59`, `1.5s..4s`, `10%..50%`, `90..`, `..end`, `Intro`, `Intro..Outro`.
 
 ## Bakes

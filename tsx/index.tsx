@@ -523,6 +523,7 @@ export function Sequence(props: SequenceProps) {
     looped: parent.looped,
     loop: narrowLoop(parent.loop, start, duration),
     depth,
+    visibleFrom: Math.max(parent.visibleFrom ?? 0, start),
   };
   const active = () => parent.frame() >= offset && parent.toAbsolute(parent.frame()) < end;
   const mounted = () =>
@@ -608,6 +609,7 @@ export function Loop(props: LoopProps) {
     animated: parent.animated?.add(WRAP_EPSILON).mod(length).sub(WRAP_EPSILON),
     looped: true,
     loop: parent.looped ? undefined : { length, times, start: parent.start, end: parent.end, to: length },
+    visibleFrom: parent.visibleFrom,
   };
   const shown = () => parent.frame() < times * length;
   return (
@@ -648,6 +650,7 @@ export function SeamlessLoop(props: SeamlessLoopProps) {
     animated: shift === 0 ? clock : clock?.sub(shift),
     looped: true,
     loop: parent.looped ? undefined : { length, times: Infinity, start: parent.start, end: parent.end, to: length },
+    visibleFrom: parent.visibleFrom,
   });
   return (
     <View style={FILL}>
@@ -686,6 +689,7 @@ export function Freeze(props: FreezeProps) {
     animated,
     looped: parent.looped,
     loop: parent.loop,
+    visibleFrom: parent.visibleFrom,
   };
   return <FrameContext.Provider value={info}>{props.children}</FrameContext.Provider>;
 }

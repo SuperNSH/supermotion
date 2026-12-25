@@ -595,6 +595,7 @@ function Window(props: WindowProps) {
     animated: parent.animated?.sub(start),
     looped: parent.looped,
     loop: narrowLoop(parent.loop, parent.toAbsolute(start), props.length),
+    visibleFrom: Math.max(parent.visibleFrom ?? 0, parent.toAbsolute(start)),
   };
   const shown = () => parent.frame() >= start && parent.toAbsolute(parent.frame()) < info.end;
   const progress = { progress: () => phaseAt(props, local())?.progress ?? 1 };

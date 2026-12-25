@@ -209,6 +209,7 @@ function shiftedFrame(parent: FrameInfo, shift: number): FrameInfo {
     toAbsolute: (localFrame: number) => parent.toAbsolute(localFrame + shift),
     animated: parent.animated?.sub(shift),
     looped: parent.looped,
+    visibleFrom: (parent.visibleFrom ?? 0) + shift / parent.rate,
   };
 }
 

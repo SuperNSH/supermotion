@@ -353,3 +353,26 @@ fn a_formula_alone_in_a_sequence_is_drawn_from_its_first_frame() {
         assert!(nested(kind, 6, 11) == whole[6..], "{kind}: frames 6-11 differ from the whole render");
     }
 }
+
+#[test]
+fn a_sound_that_starts_before_the_sequence_around_it_shows_is_refused() {
+    let clips = |kind: &str| {
+        let mut driver = started("audio-before-trim.tsx");
+        driver.set_props(serde_json::json!({ "kind": kind })).expect("sets props");
+        driver.select(None)?;
+        for frame in 0..=20 {
+            driver.step(frame)?;
+        }
+        Ok::<Vec<f64>, supermotion::Error>(driver.audio_clips().iter().map(|clip| clip.start_s * 30.0).collect())
+    };
+    for kind in ["below-trim", "below-zero", "deeper", "frozen", "trail", "transitions", "video"] {
+        let error = clips(kind).expect_err(kind);
+        assert_eq!(error.code(), "ERR_MOTION_ENGINE", "{kind}");
+        assert!(error.to_string().contains("before the <Sequence> around it shows, at frame 10"), "{kind}: {error}");
+    }
+    for (kind, starts) in
+        [("at-trim", vec![10.0]), ("after-trim", vec![13.0]), ("muted-video", vec![]), ("fast-trim", vec![10.0])]
+    {
+        assert_eq!(clips(kind).expect(kind), starts, "{kind}: the frames the sounds start at");
+    }
+}
