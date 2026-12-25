@@ -4,7 +4,7 @@ use glam::{Vec2, Vec3};
 
 use crate::error::{Error, Result};
 use crate::render::{Image, camera_basis};
-use crate::scene::{Output, Scene};
+use crate::scene::{Object, Output, Scene};
 
 const FACES: [[Vec3; 3]; 6] = [
     [Vec3::X, Vec3::Y, Vec3::Z],
@@ -37,6 +37,12 @@ fn check(scene: &Scene, width: u32, height: u32) -> Result<()> {
         if present {
             return Err(refused(name));
         }
+    }
+    let matcap = scene.objects.iter().any(|object| {
+        matches!(object, Object::Mesh { material, .. } | Object::InstancedMesh { material, .. } if material.matcap.is_some())
+    });
+    if matcap {
+        return Err(refused("material matcap"));
     }
     Ok(())
 }

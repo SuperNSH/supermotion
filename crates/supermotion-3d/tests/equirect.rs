@@ -104,6 +104,36 @@ fn a_two_to_one_size_rounded_to_whole_pixels_still_renders() -> Result<()> {
     Ok(())
 }
 
+struct Ball;
+
+impl Assets for Ball {
+    fn model(&mut self, src: &str) -> Result<Arc<Vec<ModelPart>>> {
+        Err(Error::new(format!("no model {src}")))
+    }
+
+    fn texture(&mut self, _: &str) -> Result<Arc<Texture>> {
+        Texture::from_srgb_rgba8(2, 1, &[255, 0, 0, 255, 0, 255, 0, 255]).map(Arc::new)
+    }
+}
+
+#[test]
+fn a_matcap_material_is_refused_because_each_face_looks_it_up_its_own_way() -> Result<()> {
+    for kind in [
+        r#""kind":"mesh","component":"Mesh""#,
+        r#""kind":"mesh","component":"InstancedMesh","instances":{"matrices":[[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1]]}"#,
+    ] {
+        let json = format!(
+            r#"{{"camera":{{"position":[0,0,0],"target":[0,0,-1],"up":[0,1,0],"fov":45,"near":0.1,"far":100,"projection":"equirect"}},"objects":[{{{kind},"geometry":"box","args":[4,4,4],"matrix":[{PLACE},0,0,0,1],"material":{{"matcap":"ball","side":"double"}}}}]}}"#
+        );
+        let message = render(&parse_scene(&json, &mut Ball)?, 64, 32, 1).err().map(|error| error.message().to_owned());
+        assert!(
+            message.as_deref().is_some_and(|m| m.contains("equirect does not take material matcap")),
+            "{message:?}"
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn what_would_seam_is_refused() {
     let refused = |camera: &str, fields: &str, size: (u32, u32)| {
