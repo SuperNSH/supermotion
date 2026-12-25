@@ -105,7 +105,7 @@ A bake runs a motion once, from frame 0 over the whole composition, saves every 
 | `instances(track, at, { colors }?)` | For the `instances` prop of a 3D solid: one copy per item of a pose track. |
 | `transform(track, item, at)` | For the `baked` prop of `Mesh`. |
 | `image(track, at)` | A picture of a grid track, as a string for `<Img src>` or a 3D `map`. `<Img>` needs a width and height in its style. |
-| `points(track, at)` | For the `positions` prop of `Points3D` and `CustomMesh3D`, from a points track. `null`, as in the live preview, draws nothing. |
+| `points(track, at)` | For the `positions` prop of `Points3D` and `CustomMesh3D`, from a points track. `null`, as in the live preview until the bake is ready, draws nothing. |
 | `indices(track)` | For the `indices` prop of `CustomMesh3D`, from an indices track. A track that changes per frame is read at the frame of the baked `positions`, or at frame 0 with hand-written ones. |
 | `useTrack(track)` | `(at) => rows`, one row of numbers per item, for 2D views. A row is `[x, y, angle]` in a flat `physics` scene, `[x, y, z]` for a points track and `[x, y, z, qx, qy, qz, qw]` for a pose track, and `null` for an item that has not started. Empty in the live preview. At most 1,000,000 numbers (items x frames x numbers per item). |
 

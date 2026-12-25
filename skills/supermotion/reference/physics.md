@@ -250,7 +250,7 @@ const shards = Object.fromEntries(
 <Extrude3D contours={[piece.outline]} depth={0.06} instances={world.instances(`shard${item}`, frame())} />
 ```
 
-For a flat card, draw one copy of the card per piece with `clipPath: piece.clipPath` and move each with a `transform` around `center`. A flat `physics` scene cannot move them yet, because no TSX call reads its rows. Adjacent clipped copies leave hairline seams, so show the whole card until it breaks.
+For a flat card, draw one copy of the card per piece with `clipPath: piece.clipPath` and move each with a `transform` around `center`. To let physics move them, make each piece a `hull` group in a flat scene, with `points: piece.points.map(([x, y]) => [x - piece.center[0], y - piece.center[1]])` and `positions` at the card's top left plus `piece.center`. Then `const [x, y, angle] = useBake(name).useTrack(group)(frame())[0]` gives the piece's `translate(x - center[0], y - center[1]) rotate(angle)`; the row is missing until the preview has baked. Adjacent clipped copies leave hairline seams, so show the whole card until it breaks.
 
 ## What was run
 
