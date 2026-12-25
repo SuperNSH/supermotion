@@ -540,6 +540,15 @@ fn a_sky_outside_its_ranges_is_refused_by_name() {
     }
 }
 
+#[test]
+fn a_map_file_and_a_sky_together_are_refused() {
+    let both = r#"{"src":"nope.png","sky":{"sunElevation":5,"sunAzimuth":0}}"#;
+    for environment in [both.to_owned(), format!(r#"{{"base":{both},"panels":[]}}"#)] {
+        let error = parsed(&environment).expect_err("refused").message().to_owned();
+        assert!(error.contains("environment takes { src } or { sky }, not both"), "{environment}: {error}");
+    }
+}
+
 fn chrome(environment: &str) -> Result<Image> {
     let json = format!(
         r#"{{"camera":{{"position":[0,0,4],"target":[0,0,0],"up":[0,1,0],"fov":40,"orthoHeight":2.5,"near":0.1,"far":100}},"environment":{environment},"toneMapping":"linear","antialias":1,"objects":[{{"kind":"mesh","component":"Mesh","geometry":"sphere","args":[1,96,64],"matrix":[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1],"material":{{"metalness":1,"roughness":0.04}}}}]}}"#

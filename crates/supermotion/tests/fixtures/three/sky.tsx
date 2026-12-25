@@ -44,9 +44,23 @@ function Strips() {
   );
 }
 
+function Both() {
+  return (
+    <Scene3D
+      width={96}
+      height={64}
+      camera={{ position: [0, 0, 4], target: [0, 0, 0], fov: 40 }}
+      environment={{ src: "nope.png", sky: { sunElevation: 5, sunAzimuth: 0 } }}
+    >
+      <Mesh geometry="sphere" />
+    </Scene3D>
+  );
+}
+
 mount(() => (
   <>
     <Composition id="sunset" width={96} height={64} fps={30} durationInFrames={3} component={Sunset} />
     <Composition id="strips" width={96} height={64} fps={30} durationInFrames={3} component={Strips} />
+    <Composition id="both" width={96} height={64} fps={30} durationInFrames={1} component={Both} />
   </>
 ));

@@ -1792,6 +1792,9 @@ fn environment(value: Option<&Value>, assets: &mut dyn Assets) -> Result<(Enviro
             Ok((Environment::Studio, Some(map)))
         }
         Some(Value::Object(fields)) if fields.contains_key("sky") => {
+            if fields.contains_key("src") {
+                return Err(Error::new("environment takes { src } or { sky }, not both"));
+            }
             let sky = sky(&fields["sky"])?;
             let map = assets.generated_env_map(&sky.key(), &mut || sky.map())?;
             Ok((Environment::Studio, Some(map)))

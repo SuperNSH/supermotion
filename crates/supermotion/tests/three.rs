@@ -205,6 +205,13 @@ fn a_physical_sky_follows_the_sun_at_any_worker_count_and_start_frame() {
 }
 
 #[test]
+fn a_map_file_and_a_sky_together_are_refused_in_tsx() {
+    let stage = Stage::new();
+    let error = stage.render("sky.tsx", "both", |_| {}).expect_err("src would be dropped");
+    assert!(error.contains("environment takes { src } or { sky }, not both"), "{error}");
+}
+
+#[test]
 fn a_sweeping_panel_given_in_tsx_lights_a_chrome_ball() {
     let stage = Stage::new();
     let draw = |workers| stage.render("sky.tsx", "strips", |job| job.concurrency = Some(workers)).expect("renders");

@@ -1138,6 +1138,7 @@ function environmentValue(component: string, environment: Environment3D | undefi
     return panelsValue(component, environment);
   }
   if (typeof environment === "object" && environment !== null && "sky" in environment) {
+    if ("src" in environment) throw new Error(`${component}: environment takes { src } or { sky }, not both`);
     return { sky: environment.sky };
   }
   if (typeof environment !== "object" || environment === null || typeof environment.src !== "string" || environment.src === "") {
