@@ -4,7 +4,7 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-use imara_diff::{Algorithm, BasicLineDiffPrinter, Diff, InternedInput, UnifiedDiffConfig};
+use imara_diff::{Algorithm, Diff, InternedInput, Interner, Token, UnifiedDiffConfig, UnifiedDiffPrinter};
 use serde_json::{Map, Value, json};
 
 use crate::{
@@ -434,11 +434,47 @@ fn unified(path: &str, local: Option<&str>, incoming: &str) -> String {
     let input = InternedInput::new(local.unwrap_or_default(), incoming);
     let mut diff = Diff::compute(Algorithm::Histogram, &input);
     diff.postprocess_lines(&input);
-    let printer = BasicLineDiffPrinter(&input.interner);
-    let hunks = diff.unified_diff(&printer, UnifiedDiffConfig::default(), &input).to_string();
-    let hunks = hunks.split('\n').map(printable).collect::<Vec<_>>().join("\n");
+    let printer = Lines(&input.interner);
+    let hunks = diff.unified_diff(&printer, UnifiedDiffConfig::default(), &input);
     let before = if local.is_some() { path } else { "/dev/null" };
     format!("--- {before}\n+++ {path} (incoming)\n{hunks}")
+}
+
+struct Lines<'a, 'text>(&'a Interner<&'text str>);
+
+impl Lines<'_, '_> {
+    fn line(&self, mut out: impl std::fmt::Write, mark: char, token: Token) -> std::fmt::Result {
+        let line = self.0[token];
+        match line.strip_suffix('\n') {
+            Some(line) => writeln!(out, "{mark}{}", printable(line)),
+            None => writeln!(out, "{mark}{}\n\\ No newline at end of file", printable(line)),
+        }
+    }
+}
+
+impl UnifiedDiffPrinter for Lines<'_, '_> {
+    // why: unified diff numbers an empty side by the line before it, so a new file starts at 0.
+    fn display_header(
+        &self,
+        mut out: impl std::fmt::Write,
+        start_before: u32,
+        start_after: u32,
+        len_before: u32,
+        len_after: u32,
+    ) -> std::fmt::Result {
+        let from = start_before + u32::from(len_before > 0);
+        let to = start_after + u32::from(len_after > 0);
+        writeln!(out, "@@ -{from},{len_before} +{to},{len_after} @@")
+    }
+
+    fn display_context_token(&self, out: impl std::fmt::Write, token: Token) -> std::fmt::Result {
+        self.line(out, ' ', token)
+    }
+
+    fn display_hunk(&self, mut out: impl std::fmt::Write, before: &[Token], after: &[Token]) -> std::fmt::Result {
+        before.iter().try_for_each(|&token| self.line(&mut out, '-', token))?;
+        after.iter().try_for_each(|&token| self.line(&mut out, '+', token))
+    }
 }
 
 pub struct Request<'a> {

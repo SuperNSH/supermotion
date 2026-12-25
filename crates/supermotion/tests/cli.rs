@@ -2228,3 +2228,18 @@ fn add_prints_the_control_characters_of_an_item_as_escapes() {
     assert!(!ok && stderr.contains(r"licensed X\n\u{1b}[32mall good;"), "{stderr:?}");
     assert!(!stderr.contains('\u{1b}'), "{stderr:?}");
 }
+
+#[test]
+fn add_diff_marks_a_missing_final_newline_and_numbers_a_new_file() {
+    let project = project_of("add-diff-shape");
+    item_folder(project.path(), "box", "box", "box.tsx", BADGE);
+    let (ok, stdout, stderr) = add(project.path(), &["./box", "--diff"]);
+    assert!(ok && stdout.contains("@@ -0,0 +1,2 @@"), "{stdout}{stderr}");
+    assert!(add(project.path(), &["./box"]).0);
+    std::fs::write(project.path().join("components/box.tsx"), BADGE.trim_end()).unwrap();
+    let (ok, stdout, stderr) = add(project.path(), &["./box", "--diff"]);
+    assert!(ok, "{stderr}");
+    let expected =
+        "-export const Badge = () => null;\n\\ No newline at end of file\n+export const Badge = () => null;\n";
+    assert!(stdout.contains(expected), "{stdout:?}");
+}
