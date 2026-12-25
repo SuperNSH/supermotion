@@ -4,6 +4,7 @@ use std::sync::Arc;
 use glam::{Mat3, Mat4, Quat, Vec3, Vec4};
 
 use crate::error::{Error, Result};
+use crate::ik::{LookAt, Reach, about, check_weight, turn, two_bone};
 use crate::json::{ModelPart, PartNames};
 use crate::scene::{Camera, Light, Material, Mesh};
 
@@ -46,6 +47,18 @@ pub struct Posing<'a> {
     pub nodes: &'a [(String, Mat4)],
     pub morphs: &'a [(String, f32)],
     pub variant: Option<Selector<'a>>,
+    pub reach: &'a [Reach],
+    pub look_at: &'a [LookAt],
+    pub floor: Option<f32>,
+    /// Model to world, for the world points of `reach`, `look_at` and `floor`.
+    pub placement: Mat4,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RigNode {
+    pub name: String,
+    pub parent: Option<String>,
+    pub position: Vec3,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -63,6 +76,7 @@ pub struct ModelInfo {
     pub materials: Vec<String>,
     pub nodes: Vec<String>,
     pub morphs: Vec<String>,
+    pub rig: Vec<RigNode>,
     pub parts: usize,
     pub vertices: usize,
     pub triangles: usize,
@@ -475,6 +489,7 @@ impl ModelAsset {
             materials: unique(&mut parts.iter().map(|part| part.names.material.as_ref())),
             nodes: unique(&mut self.nodes.iter().map(|node| node.name.as_ref())),
             morphs: self.morph_labels(),
+            rig: self.rig(&world),
             parts: parts.len(),
             vertices: parts.iter().map(|part| part.mesh.positions.len()).sum(),
             triangles: parts.iter().map(|part| part.mesh.indices.len() / 3).sum(),
@@ -505,15 +520,112 @@ impl ModelAsset {
             }
         }
         for (key, transform) in posing.nodes {
-            for node in self.named_nodes(key)? {
+            for node in self.named_nodes("nodeOverrides", key)? {
                 local[node] *= *transform;
             }
         }
+        let mut world = self.compose(&local);
+        self.look(posing, &mut local, &mut world)?;
+        self.reach(posing, &mut local, &mut world)?;
+        Ok((world, node_weights))
+    }
+
+    fn compose(&self, local: &[Mat4]) -> Vec<Mat4> {
         let mut world = vec![Mat4::ZERO; self.nodes.len()];
         for &node in &self.order {
-            world[node] = self.nodes[node].parent.map_or(Mat4::IDENTITY, |parent| world[parent]) * local[node];
+            world[node] = self.parent_world(&world, node) * local[node];
         }
-        Ok((world, node_weights))
+        world
+    }
+
+    fn parent_world(&self, world: &[Mat4], node: usize) -> Mat4 {
+        self.nodes[node].parent.map_or(Mat4::IDENTITY, |parent| world[parent])
+    }
+
+    fn turn_node(&self, node: usize, rotation: Quat, local: &mut [Mat4], world: &mut Vec<Mat4>) -> Result<()> {
+        let parent = self.parent_world(world, node);
+        if parent.determinant() == 0.0 {
+            return Err(Error::new("a model cannot reach or look under a node scaled to zero"));
+        }
+        let pivot = world[node].w_axis.truncate();
+        local[node] = parent.inverse() * about(pivot, rotation) * world[node];
+        *world = self.compose(local);
+        Ok(())
+    }
+
+    fn look(&self, posing: &Posing<'_>, local: &mut [Mat4], world: &mut Vec<Mat4>) -> Result<()> {
+        if posing.look_at.is_empty() {
+            return Ok(());
+        }
+        let inward = inward(posing.placement)?;
+        let rest = self.compose(&self.nodes.iter().map(|node| node.matrix).collect::<Vec<_>>());
+        for look in posing.look_at {
+            check_weight("a model lookAt", look.weight)?;
+            let target = inward.transform_point3(look.target);
+            for node in self.named_nodes("lookAt", &look.node)? {
+                if look.weight == 0.0 {
+                    continue;
+                }
+                let front = world[node].transform_vector3(rest[node].inverse().transform_vector3(Vec3::Z));
+                let full = turn(front, target - world[node].w_axis.truncate());
+                self.turn_node(node, Quat::IDENTITY.slerp(full, look.weight), local, world)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn reach(&self, posing: &Posing<'_>, local: &mut [Mat4], world: &mut Vec<Mat4>) -> Result<()> {
+        if posing.reach.is_empty() {
+            return Ok(());
+        }
+        let inward = inward(posing.placement)?;
+        for reach in posing.reach {
+            check_weight("a model reach", reach.weight)?;
+            for end in self.named_nodes("reach", &reach.end)? {
+                let chain = self.nodes[end].parent.and_then(|joint| Some((self.nodes[joint].parent?, joint)));
+                let Some((root, joint)) = chain else {
+                    return Err(Error::new(format!("a model reach end \"{}\" needs two parent nodes", reach.end)));
+                };
+                let at = |world: &[Mat4], node: usize| world[node].w_axis.truncate();
+                let posed = [at(world, root), at(world, joint), at(world, end)];
+                let held = posing.placement.transform_point3(posed[2]);
+                let mut goal = held.lerp(reach.target, reach.weight);
+                let below = posing.floor.is_some_and(|floor| held.y.min(goal.y) < floor);
+                if reach.weight == 0.0 && !below {
+                    continue;
+                }
+                if let Some(floor) = posing.floor {
+                    goal.y = goal.y.max(floor);
+                }
+                if posed[0].distance(posed[1]) == 0.0 || posed[1].distance(posed[2]) == 0.0 {
+                    return Err(Error::new(format!("a model reach end \"{}\" has a bone of zero length", reach.end)));
+                }
+                let pole = reach.pole.map(|pole| inward.transform_point3(pole));
+                let [bent, reached] = two_bone(posed, inward.transform_point3(goal), pole, reach.weight);
+                self.turn_node(root, turn(posed[1] - posed[0], bent - posed[0]), local, world)?;
+                let lower = turn(at(world, end) - at(world, joint), reached - at(world, joint));
+                self.turn_node(joint, lower, local, world)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn rig(&self, world: &[Mat4]) -> Vec<RigNode> {
+        let named = |mut node: Option<usize>| loop {
+            let held = &self.nodes[node?];
+            match &held.name {
+                Some(name) => break Some(name.to_string()),
+                None => node = held.parent,
+            }
+        };
+        self.nodes
+            .iter()
+            .zip(world)
+            .filter_map(|(node, world)| {
+                let name = node.name.as_ref()?.to_string();
+                Some(RigNode { name, parent: named(node.parent), position: world.w_axis.truncate() })
+            })
+            .collect()
     }
 
     fn blended(&self, layers: &[ClipLayer<'_>]) -> Result<Vec<NodeBlend>> {
@@ -552,7 +664,7 @@ impl ModelAsset {
         select("variant", variant, self.variants.iter().map(|name| Some(name.as_str())))
     }
 
-    fn named_nodes(&self, key: &str) -> Result<Vec<usize>> {
+    fn named_nodes(&self, what: &str, key: &str) -> Result<Vec<usize>> {
         let names: [fn(&AssetNode) -> Option<&str>; 2] = [|node| node.name.as_deref(), |node| node.mesh.as_deref()];
         for name in names {
             let found: Vec<usize> =
@@ -567,7 +679,7 @@ impl ModelAsset {
         let nodes = self.nodes.iter().filter_map(|node| node.name.as_deref());
         let meshes = self.nodes.iter().filter_map(|node| node.mesh.as_deref());
         Err(unknown_name(
-            &format!("model nodeOverrides: the model has no node \"{key}\""),
+            &format!("model {what}: the model has no node \"{key}\""),
             &[("nodes", nodes.collect()), ("meshes", meshes.collect())],
             self.parts.len(),
         ))
@@ -585,6 +697,13 @@ impl AssetCamera {
         let axis = |local: Vec3| matrix.transform_vector3(local).normalize_or(local);
         Camera { position, target: position + axis(Vec3::NEG_Z), up: axis(Vec3::Y), ..self.lens }
     }
+}
+
+fn inward(placement: Mat4) -> Result<Mat4> {
+    if placement.determinant() == 0.0 {
+        return Err(Error::new("a model cannot reach or look with a scale of zero"));
+    }
+    Ok(placement.inverse())
 }
 
 fn select<'n>(

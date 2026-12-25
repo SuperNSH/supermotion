@@ -13,6 +13,7 @@ use crate::env_map::{EnvMap, MAX_PANELS, Panel};
 use crate::error::{Error, Result};
 use crate::extrude;
 use crate::geometry;
+use crate::ik::{LookAt, Reach};
 use crate::lut::Lut3D;
 use crate::model::{ClipLayer, ModelAsset, Posing, Selector, unknown_name};
 use crate::scene::{
@@ -207,6 +208,10 @@ struct ModelRequest<'a> {
     nodes: Vec<(String, Mat4)>,
     morphs: Vec<(String, f32)>,
     variant: Option<Selector<'a>>,
+    reach: Vec<Reach>,
+    look_at: Vec<LookAt>,
+    floor: Option<f32>,
+    placement: Mat4,
 }
 
 impl<'a> ModelRequest<'a> {
@@ -227,26 +232,53 @@ impl<'a> ModelRequest<'a> {
             let time = time.ok_or_else(|| Error::new("model animation needs animationTime"))?;
             layers.push(ClipLayer::new(clip, time, looping));
         }
+        let reach = parse_reach(fields.get("reach"))?;
+        let look_at = parse_look_at(fields.get("lookAt"))?;
+        let floor = fields.get("floor").filter(|value| !value.is_null());
+        let floor = floor.map(|floor| number(Some(floor), "model floor")).transpose()?;
+        if floor.is_some() && reach.is_empty() {
+            return Err(Error::new("model floor needs reach"));
+        }
+        let solved = !reach.is_empty() || !look_at.is_empty();
+        if solved && fields.get("instances").is_some_and(|value| !value.is_null()) {
+            return Err(Error::new("model reach and lookAt cannot be used with instances"));
+        }
+        let placement = if solved { placement(fields)? } else { Mat4::IDENTITY };
         Ok(Self {
             layers,
             nodes: parse_node_overrides(fields.get("nodeOverrides"))?,
             morphs: parse_morph_weights(fields.get("morphWeights"))?,
             variant: selector(fields.get("variant"), "model variant", "variant")?,
+            reach,
+            look_at,
+            floor,
+            placement,
         })
     }
 
     fn posing(&self) -> Posing<'_> {
-        Posing { layers: &self.layers, nodes: &self.nodes, morphs: &self.morphs, variant: self.variant }
+        Posing {
+            layers: &self.layers,
+            nodes: &self.nodes,
+            morphs: &self.morphs,
+            variant: self.variant,
+            reach: &self.reach,
+            look_at: &self.look_at,
+            floor: self.floor,
+            placement: self.placement,
+        }
     }
 
     fn parts(&self, src: &str, assets: &mut dyn Assets) -> Result<Arc<Vec<ModelPart>>> {
-        if self.layers.is_empty() && self.nodes.is_empty() && self.morphs.is_empty() && self.variant.is_none() {
+        let solved = !self.reach.is_empty() || !self.look_at.is_empty();
+        let held = self.layers.is_empty() && self.morphs.is_empty() && self.variant.is_none() && !solved;
+        if held && self.nodes.is_empty() {
             return assets.model(src);
         }
         if let Some(asset) = assets.model_asset(src)? {
             return asset.pose(&self.posing()).map(Arc::new);
         }
-        if !self.layers.is_empty() || !self.morphs.is_empty() || self.variant.is_some() {
+        if !held {
             return Err(without_hierarchy(src));
         }
         let mut parts = (*assets.model(src)?).clone();
@@ -2490,6 +2522,49 @@ fn parse_morph_weights(value: Option<&Value>) -> Result<Vec<(String, f32)>> {
     object(value, "model morphWeights")?
         .iter()
         .map(|(key, weight)| Ok((key.clone(), number(Some(weight), &format!("model morphWeights.{key}"))?)))
+        .collect()
+}
+
+fn entries<'a>(value: Option<&'a Value>, what: &str) -> Result<Vec<&'a Map<String, Value>>> {
+    match value.filter(|value| !value.is_null()) {
+        None => Ok(Vec::new()),
+        Some(Value::Array(list)) => list.iter().map(|entry| object(entry, what)).collect(),
+        Some(value) => Err(Error::new(format!("{what} must be a list, not {value}"))),
+    }
+}
+
+fn ik_weight(fields: &Map<String, Value>, what: &str) -> Result<f32> {
+    match fields.get("weight").filter(|value| !value.is_null()) {
+        Some(value) => number(Some(value), what),
+        None => Ok(1.0),
+    }
+}
+
+fn parse_reach(value: Option<&Value>) -> Result<Vec<Reach>> {
+    entries(value, "model reach")?
+        .into_iter()
+        .map(|fields| {
+            let pole = fields.get("pole").filter(|value| !value.is_null());
+            Ok(Reach {
+                end: text(fields.get("end"), "model reach end")?.to_owned(),
+                target: vec3(fields.get("target"), "model reach target")?,
+                pole: pole.map(|pole| vec3(Some(pole), "model reach pole")).transpose()?,
+                weight: ik_weight(fields, "model reach weight")?,
+            })
+        })
+        .collect()
+}
+
+fn parse_look_at(value: Option<&Value>) -> Result<Vec<LookAt>> {
+    entries(value, "model lookAt")?
+        .into_iter()
+        .map(|fields| {
+            Ok(LookAt {
+                node: text(fields.get("node"), "model lookAt node")?.to_owned(),
+                target: vec3(fields.get("target"), "model lookAt target")?,
+                weight: ik_weight(fields, "model lookAt weight")?,
+            })
+        })
         .collect()
 }
 

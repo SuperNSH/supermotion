@@ -33,6 +33,8 @@ const SHARED_CALLS: &[&str] = &[
     "tex-layout",
     "media-info",
     "model-info",
+    "scatter",
+    "image-grid",
     "lottie-info",
     "read-gzip-text",
     "read-text-file",
@@ -156,6 +158,7 @@ impl Kit {
                 "three-text" => return Ok(json!({ "outline": "", "count": 0 })),
                 "tex-layout" => return Ok(json!({ "width": 0.0, "height": 0.0, "depth": 0.0, "paths": [] })),
                 "lottie-info" => return Ok(Value::Null),
+                "scatter" => return Ok(json!({ "matrices": [], "positions": [] })),
                 "text-outline" => return Ok(json!({ "contours": [], "glyphEnds": [], "advance": 0.0 })),
                 "path-tool" => return Ok(json!([])),
                 _ => {}

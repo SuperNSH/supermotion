@@ -86,7 +86,7 @@ impl EnvMap {
     }
 
     pub fn from_encoded(bytes: &[u8]) -> Result<Self> {
-        let Decoded { width, height, rgba, icc } = decode_encoded(bytes, "an environment map")?;
+        let Decoded { width, height, rgba, icc, .. } = decode_encoded(bytes, "an environment map")?;
         check_size(width, height)?;
         let rgba = icc.and_then(|icc| to_srgb(&rgba, &icc)).unwrap_or(rgba);
         let lut = srgb_u8_to_linear_lut();

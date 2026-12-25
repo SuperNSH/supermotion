@@ -489,6 +489,210 @@ fn morph_weights_move_named_and_indexed_targets() {
 }
 
 #[test]
+fn path_instances_space_evenly_and_never_flip() {
+    Stage::new().render("path_tools.tsx", "paths", |_| {}).expect("renders");
+}
+
+#[test]
+fn text3d_letters_sit_on_a_path() {
+    let stage = Stage::new();
+    let draw = |props: serde_json::Value, workers: usize, frames: Option<(u32, u32)>| {
+        stage
+            .render("path_text.tsx", "ring", |job| {
+                job.props = Some(props);
+                job.concurrency = Some(workers);
+                job.frames = frames.map(|(start, end)| supermotion::FrameRange { start, end }.into());
+            })
+            .expect("renders")
+    };
+    let centre = |props: serde_json::Value| {
+        let image = &draw(props, 1, None)[0];
+        let red: Vec<(f64, f64)> = (0..240 * 240)
+            .filter(|at| pixel(image, at % 240, at / 240)[0] > 128)
+            .map(|at| ((at % 240) as f64 - 119.5, 119.5 - (at / 240) as f64))
+            .collect();
+        let count = red.len() as f64;
+        assert!(count > 20.0, "the letter is drawn");
+        let (x, y) = red.iter().fold((0.0, 0.0), |(x, y), at| (x + at.0, y + at.1));
+        (x / count, y / count)
+    };
+    let mut radii = Vec::new();
+    let angles: Vec<f64> = (0..8)
+        .map(|index| {
+            let (x, y) = centre(serde_json::json!({ "only": index }));
+            radii.push(x.hypot(y));
+            y.atan2(x).to_degrees()
+        })
+        .collect();
+    assert!(
+        radii.iter().all(|r| (88.0..96.0).contains(r)),
+        "a baseline on the circle puts centres just outside: {radii:?}"
+    );
+    assert!(angles.windows(2).all(|pair| pair[0] - pair[1] > 4.0), "letters run clockwise: {angles:?}");
+    let (x, y) = centre(serde_json::json!({ "only": 0, "offset": 0.25 }));
+    let turned = y.atan2(x).to_degrees();
+    assert!((angles[0] - turned - 90.0).abs() < 2.0, "a quarter offset turns a quarter: {} {turned}", angles[0]);
+
+    let spin = serde_json::json!({ "spin": true });
+    let frames = draw(spin.clone(), 1, None);
+    assert!(frames[0] != frames[1], "the offset follows the frame");
+    assert!(draw(spin.clone(), 4, None) == frames, "the worker count changes the pixels");
+    assert!(draw(spin, 1, Some((2, 3))) == frames[2..], "a later start changes the pixels");
+}
+
+#[test]
+fn use_scatter_places_copies_alike_for_any_worker_count_and_start_frame() {
+    let stage = Stage::new();
+    let draw = |workers, start| {
+        stage
+            .render("scatter.tsx", "scatter", |job| {
+                job.concurrency = Some(workers);
+                job.frames = start;
+            })
+            .expect("renders")
+    };
+    let frames = draw(1, None);
+    let lit = |channel: usize| frames[0].1.chunks(4).filter(|pixel| pixel[channel] > 128).count();
+    assert!(lit(0) > 300, "only {} floor pixels", lit(0));
+    assert!(lit(1) > 40, "only {} sphere pixels", lit(1));
+    assert!(lit(2) > 20, "only {} model pixels", lit(2));
+    assert!(frames[0] != frames[1], "the floor turns");
+    assert!(draw(4, None) == frames, "the worker count changes the pixels");
+    let later = draw(1, Some(supermotion::FrameRange { start: 2, end: 2 }.into()));
+    assert!(later == frames[2..], "a later start changes the pixels");
+}
+
+#[test]
+fn a_limb_bends_between_its_root_and_target() {
+    let stage = Stage::new();
+    let draw = |workers, frames| {
+        stage
+            .render("limb.tsx", "limb", |job| {
+                job.concurrency = Some(workers);
+                job.frames = frames;
+            })
+            .expect("renders")
+    };
+    let frames = draw(1, None);
+    let red = |x, y| pixel(&frames[0], x, y)[0] > 128;
+    let lit = |x| (0..200).filter(|&y| red(x, y)).count();
+    assert!(red(100, 153), "the elbow hangs below the line to the target");
+    assert!(!red(100, 100), "a bent limb does not run straight");
+    assert!(lit(45) > lit(155) && lit(155) > 0, "the hose narrows: {} {}", lit(45), lit(155));
+    assert!(frames[0] != frames[1], "the hand follows the target");
+    assert!(draw(4, None) == frames, "the worker count changes the pixels");
+    assert!(draw(1, Some(supermotion::FrameRange { start: 2, end: 2 }.into())) == frames[2..], "a later start");
+}
+
+#[test]
+fn an_image_becomes_a_grid_of_blocks_and_heights() {
+    let stage = Stage::new();
+    let save = |name: &str, width: u32, rows: &[[[u8; 4]; 4]]| {
+        let file = std::fs::File::create(stage.entry(name)).expect("an image file");
+        let mut encoder = png::Encoder::new(file, width, rows.len() as u32);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder.write_header().expect("a header").write_image_data(rows.as_flattened().as_flattened()).expect("pixels");
+    };
+    let [red, black, green, blue, white] =
+        [[255, 0, 0, 255], [0, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255], [255, 255, 255, 255]];
+    let top = [red, black, green, green];
+    let low = [blue, blue, white, white];
+    save("quarters.png", 4, &[top, top, low, low]);
+    save("clear.png", 4, &[[white, white, [255, 0, 0, 0], [0, 255, 0, 0]]]);
+    let draw = |id: &str, workers, frames| {
+        stage
+            .render("image_grid.tsx", id, |job| {
+                job.concurrency = Some(workers);
+                job.frames = frames;
+            })
+            .expect("renders")
+    };
+    let blocks = draw("blocks", 1, None);
+    let lead = |x, y| pixel(&blocks[0], x, y).map(|channel| channel > 60);
+    assert_eq!(lead(24, 24), [true, false, false]);
+    assert_eq!(lead(72, 24), [false, true, false]);
+    assert_eq!(lead(24, 72), [false, false, true]);
+    assert_eq!(lead(72, 72), [true, true, true]);
+    assert!(draw("blocks", 4, None) == blocks, "the worker count changes the pixels");
+    assert!(
+        draw("blocks", 1, Some(supermotion::FrameRange { start: 2, end: 2 }.into())) == blocks[2..],
+        "a later start"
+    );
+
+    let terrain = draw("terrain", 1, None);
+    let lit = |x| (0..96).filter(|&y| pixel(&terrain[0], x, y)[0] > 128).count();
+    assert!(
+        lit(16).abs_diff(13) <= 1 && lit(80).abs_diff(37) <= 1,
+        "the land follows the picture: {} {}",
+        lit(16),
+        lit(80)
+    );
+}
+
+#[test]
+fn an_image_grid_is_turned_as_img_shows_the_file() {
+    use skia_safe::{AlphaType, ColorType, Data, EncodedImageFormat, ImageInfo, images};
+
+    let stage = Stage::new();
+    let colours = [[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255], [255, 255, 255, 255]];
+    let rgba: Vec<u8> =
+        (0..64 * 32).flat_map(|at| colours[usize::from(at % 64 >= 32) + 2 * usize::from(at / 64 >= 16)]).collect();
+    let info = ImageInfo::new((64, 32), ColorType::RGBA8888, AlphaType::Unpremul, None);
+    let source = images::raster_from_data(&info, Data::new_copy(&rgba), 64 * 4).expect("an image");
+    let encoded = |format| source.encode(None, format, 100).expect("encodes").as_bytes().to_vec();
+    let exif =
+        |turn: u8| [b"II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0".as_slice(), &[turn, 0, 0, 0, 0, 0, 0, 0]].concat();
+    let save = |name: &str, bytes: Vec<u8>| std::fs::write(stage.entry(name), bytes).expect("an image file");
+
+    let jpeg = encoded(EncodedImageFormat::JPEG);
+    for turn in 1..=8 {
+        let body = [b"Exif\0\0".as_slice(), &exif(turn)].concat();
+        let length = (body.len() as u16 + 2).to_be_bytes();
+        save(&format!("turn{turn}.jpg"), [&jpeg[..2], &[0xff, 0xe1], &length, &body, &jpeg[2..]].concat());
+    }
+
+    let mut png_bytes = Vec::new();
+    let mut encoder = png::Encoder::new(&mut png_bytes, 64, 32);
+    encoder.set_color(png::ColorType::Rgba);
+    let mut writer = encoder.write_header().expect("a header");
+    writer.write_chunk(png::chunk::ChunkType(*b"eXIf"), &exif(6)).expect("the orientation");
+    writer.write_image_data(&rgba).expect("pixels");
+    writer.finish().expect("a PNG");
+    save("turn6.png", png_bytes);
+
+    let webp = encoded(EncodedImageFormat::WEBP);
+    let chunk = |kind: &[u8], body: &[u8]| [kind, &(body.len() as u32).to_le_bytes(), body].concat();
+    let body = [
+        b"WEBP".as_slice(),
+        &chunk(b"VP8X", &[8, 0, 0, 0, 63, 0, 0, 31, 0, 0]),
+        &webp[12..],
+        &chunk(b"EXIF", &exif(6)),
+    ]
+    .concat();
+    save("turn6.webp", chunk(b"RIFF", &body));
+
+    let frames = stage.render("image_turn.tsx", "turned", |_| {}).expect("renders");
+    let files = ["1.jpg", "2.jpg", "3.jpg", "4.jpg", "5.jpg", "6.jpg", "7.jpg", "8.jpg", "6.png", "6.webp"];
+    for (row, file) in files.iter().enumerate() {
+        let cells = |left: usize| {
+            [(16, 16), (48, 16), (16, 48), (48, 48)]
+                .map(|(x, y)| pixel(&frames[0], left + x, row * 64 + y).map(|channel| channel > 128))
+        };
+        assert_eq!(cells(64), cells(0), "turn{file}: the grid and <Img> disagree");
+    }
+}
+
+#[test]
+fn a_geojson_polygon_extrudes_with_its_hole_open() {
+    let stage = Stage::new();
+    let frames = stage.render("city.tsx", "city", |_| {}).expect("renders");
+    let red = |x, y| pixel(&frames[0], x, y)[0] > 128;
+    assert!(!red(100, 100), "the hole is filled");
+    assert!(red(100, 45) && red(100, 155), "the block is missing");
+}
+
+#[test]
 fn sprite_frame_shows_one_cell_of_a_sheet() {
     let stage = Stage::new();
     let cells = [[255, 0, 0], [0, 255, 0], [0, 0, 255], [255, 255, 255]];
@@ -576,4 +780,60 @@ fn sdf3d_builders_morph_and_emissive_from_color_render_identically_across_worker
         let psnr = 10.0 * (255.0_f64.powi(2) * c.1.len() as f64 / squares.max(1.0)).log10();
         assert!(psnr > 36.0, "Sdf3D frame {idx} CPU vs GPU PSNR too low: {psnr:.1} dB");
     }
+}
+
+#[test]
+fn reach_and_look_at_pose_a_model_towards_a_point() {
+    use base64::Engine as _;
+    let stage = Stage::new();
+    let corners: [[f32; 3]; 4] = [[-0.1, 0.1, 0.0], [0.1, 0.1, 0.0], [0.1, -0.1, 0.0], [-0.1, -0.1, 0.0]];
+    let mut bytes: Vec<u8> = corners.iter().flatten().flat_map(|value| value.to_le_bytes()).collect();
+    bytes.extend([0, 0, 2, 0, 1, 0, 0, 0, 3, 0, 2, 0].iter().map(|&byte| byte as u8));
+    let buffer = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    let model = serde_json::json!({
+        "asset": {"version": "2.0"},
+        "scene": 0,
+        "scenes": [{"nodes": [0]}],
+        "nodes": [
+            {"name": "Shoulder", "children": [1]},
+            {"name": "Elbow", "translation": [1, 0, 0], "children": [2]},
+            {"name": "Hand", "translation": [1, 0, 0], "mesh": 0},
+        ],
+        "materials": [{"pbrMetallicRoughness": {"metallicFactor": 0}, "doubleSided": true}],
+        "meshes": [{"primitives": [{"attributes": {"POSITION": 0}, "indices": 1, "material": 0}]}],
+        "buffers": [{"uri": format!("data:application/octet-stream;base64,{buffer}"), "byteLength": bytes.len()}],
+        "bufferViews": [{"buffer": 0, "byteLength": 48}, {"buffer": 0, "byteOffset": 48, "byteLength": 12}],
+        "accessors": [
+            {"bufferView": 0, "componentType": 5126, "count": 4, "type": "VEC3", "min": [-0.1, -0.1, 0], "max": [0.1, 0.1, 0]},
+            {"bufferView": 1, "componentType": 5123, "count": 6, "type": "SCALAR"},
+        ],
+    });
+    std::fs::write(stage.entry("arm.gltf"), model.to_string()).expect("writes the model");
+    let draw = |mode: &str, workers: usize, frames: Option<(u32, u32)>| {
+        stage.render("reach.tsx", "arm", |job| {
+            job.props = Some(serde_json::json!({ "mode": mode }));
+            job.concurrency = Some(workers);
+            job.frames = frames.map(|(start, end)| supermotion::FrameRange { start, end }.into());
+        })
+    };
+    let lit = |mode: &str, x: usize, y: usize| {
+        let images = draw(mode, 1, None).expect("renders");
+        pixel(&images[0], x, y)[0] > 60
+    };
+    let (rest, raised, middle) = ((240, 120), (160, 38), (160, 120));
+    assert!(lit("none", rest.0, rest.1), "the hand rests to the right");
+    assert!(lit("reach", raised.0, raised.1) && !lit("reach", rest.0, rest.1), "the hand lands on the target");
+    assert!(
+        draw("zero", 1, None).expect("renders") == draw("none", 1, None).expect("renders"),
+        "weight 0 changes nothing"
+    );
+    assert!(lit("floor", middle.0, middle.1), "the floor lifts the target");
+    assert!(lit("look", 194, 120) && !lit("look", rest.0, rest.1), "the elbow turns its front to the point");
+    let moving = draw("move", 1, None).expect("renders");
+    assert!(draw("move", 4, None).expect("renders") == moving, "the worker count changes the pixels");
+    assert!(draw("move", 1, Some((2, 3))).expect("renders") == moving[2..], "a later start changes the pixels");
+    let Err(error) = draw("bad", 1, None) else { panic!("an unknown node fails the render") };
+    assert!(error.contains("Mesh: model reach: the model has no node \"Paw\""), "{error}");
+    let Err(rig) = draw("rig", 1, None) else { panic!("the fixture reports the rig") };
+    assert!(rig.contains("Shoulder<null@0,0,0 Elbow<Shoulder@1,0,0 Hand<Elbow@2,0,0"), "{rig}");
 }

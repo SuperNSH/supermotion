@@ -3,7 +3,7 @@ import { cleanup, computed, context, effect, Image, signal, Text, untracked, Vie
 import { parseColor, type Rgba } from "./color-parse";
 import { isAudioPass, isLive, isPreview, rootFrame, send, withSubframe } from "./host";
 import { useKit } from "./kit";
-import { shownNumber } from "./math";
+import { hashSeed, shownNumber } from "./math";
 
 export type Vec2 = [number, number];
 export type Vec3 = [number, number, number];
@@ -505,8 +505,15 @@ export type MeshProps = Reactive3D<
     colors?: ColorInput3D[];
     morphWeights?: Record<string, number>;
     baked?: Baked3D | null;
+    reach?: Reach3D[];
+    lookAt?: LookAt3D[];
+    floor?: number;
   }
 >;
+
+export type Reach3D = { end: string; target: Vec3; pole?: Vec3; weight?: number };
+
+export type LookAt3D = { node: string; target: Vec3; weight?: number };
 
 export type Lathe3DProps = Reactive3D<
   Solid3D & { points: Vec2[]; segments?: number; phiStart?: number; phiLength?: number; colors?: ColorInput3D[] }
@@ -691,6 +698,8 @@ type TextValues = ShadowFlags3D &
     fontData?: string;
     align?: TextAlign3D;
     material?: Material3D;
+    path?: Vec3[];
+    pathOffset?: number;
   };
 
 export type Text3DProps = Reactive3D<TextValues> & { letter?: (letter: Letter3D) => LetterPose3D };
@@ -986,6 +995,33 @@ function modelPose(component: string, pose: ModelPose3D): Record<string, unknown
 function morphWeightsJson(component: string, weights: Record<string, number>): Record<string, number> {
   for (const [target, weight] of Object.entries(weights)) finite(component, `morphWeights.${target}`, weight);
   return weights;
+}
+
+function solveWeight(component: string, name: string, weight: number | undefined): number {
+  const value = finite(component, `${name} weight`, weight ?? 1);
+  if (value < 0 || value > 1) throw new Error(`${component}: ${name} weight must be within 0..1, got ${value}`);
+  return value;
+}
+
+function solveJson(component: string, values: { reach?: Reach3D[]; lookAt?: LookAt3D[]; floor?: number }): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  if (values.reach !== undefined) {
+    out.reach = values.reach.map(({ end, target, pole, weight }) => ({
+      end: modelName(component, "reach end", "node", end),
+      target: vec3(component, "reach target", target),
+      pole: pole === undefined ? null : vec3(component, "reach pole", pole),
+      weight: solveWeight(component, "reach", weight),
+    }));
+  }
+  if (values.lookAt !== undefined) {
+    out.lookAt = values.lookAt.map(({ node, target, weight }) => ({
+      node: modelName(component, "lookAt node", "node", node),
+      target: vec3(component, "lookAt target", target),
+      weight: solveWeight(component, "lookAt", weight),
+    }));
+  }
+  if (values.floor !== undefined) out.floor = finite(component, "floor", values.floor);
+  return out;
 }
 
 function modelLights(component: string, lights: boolean | number | undefined): boolean | number {
@@ -2625,6 +2661,7 @@ export type ModelInfo3D = {
   readonly materials: readonly string[];
   readonly nodes: readonly string[];
   readonly morphs: readonly string[];
+  readonly rig: readonly { readonly name: string; readonly parent: string | null; readonly position: Vec3 }[];
   readonly parts: number;
   readonly vertices: number;
   readonly triangles: number;
@@ -2639,6 +2676,7 @@ const EMPTY_MODEL: ModelInfo3D = {
   materials: [],
   nodes: [],
   morphs: [],
+  rig: [],
   parts: 0,
   vertices: 0,
   triangles: 0,
@@ -2672,6 +2710,7 @@ export function Mesh(props: MeshProps): null {
     const weights = values.src === undefined ? undefined : values.morphWeights;
     if (weights !== undefined) pose.morphWeights = morphWeightsJson(component, weights);
     if (values.decals !== undefined) pose.decals = decalsJson(component, values.decals);
+    if (values.src !== undefined) Object.assign(pose, solveJson(component, values));
     const json = JSON.stringify({ nodeOverrides: null, ...pose }).slice(1, -1);
     if (baked === undefined) return json;
     const { key, track, item } = baked;
@@ -3150,26 +3189,148 @@ export function Light(props: LightProps): null {
   return null;
 }
 
+function surfaceSteps(component: string, steps = 32): number {
+  if (!Number.isInteger(steps) || steps < 1 || steps > 256) {
+    throw new Error(`${component}: steps must be a whole number from 1 to 256, got ${steps}`);
+  }
+  return steps;
+}
+
+function surfacePoints(
+  component: string,
+  fn: (u: number, v: number) => Vec3,
+  uRange: [number, number] = [0, 1],
+  vRange: [number, number] = [0, 1],
+  steps: number,
+): number[] {
+  const [u0, u1] = vec2(component, "u", uRange);
+  const [v0, v1] = vec2(component, "v", vRange);
+  const points: number[] = [];
+  for (let row = 0; row <= steps; row++) {
+    for (let column = 0; column <= steps; column++) {
+      const u = u0 + ((u1 - u0) * column) / steps;
+      const v = v0 + ((v1 - v0) * row) / steps;
+      const p = vec3(component, "fn result", fn(u, v));
+      points.push(p[0], p[1], p[2]);
+    }
+  }
+  return points;
+}
+
+export type ScatterSource3D =
+  | { src: string }
+  | { geometry: Geometry; args?: number[] }
+  | { fn: (u: number, v: number) => Vec3; u?: [number, number]; v?: [number, number]; steps?: number };
+
+export type ScatterOptions3D = {
+  count: number;
+  seed?: string | number;
+  distance?: number;
+  density?: { scale: number; seed?: string | number };
+  upright?: boolean;
+  scale?: [number, number];
+};
+
+export type Scatter3D = { readonly instances: Instances3D; readonly positions: readonly Vec3[] };
+
+export function useScatter(source: ScatterSource3D, options: ScatterOptions3D): () => Scatter3D {
+  const component = "useScatter";
+  const { count, seed = 0, distance, density, upright = false, scale = [1, 1] } = options;
+  if (!Number.isInteger(count) || count < 0 || count > 10000) {
+    throw new Error(`${component}: count must be a whole number from 0 to 10000, got ${count}`);
+  }
+  const [small, large] = vec2(component, "scale", scale);
+  if (!(small > 0 && large >= small)) {
+    throw new Error(`${component}: scale must be [smallest, largest] above 0, got ${JSON.stringify(scale)}`);
+  }
+  let shape: Record<string, unknown>;
+  if ("fn" in source) {
+    const steps = surfaceSteps(component, source.steps);
+    shape = { columns: steps + 1, points: surfacePoints(component, source.fn, source.u, source.v, steps) };
+  } else {
+    shape = JSON.parse(`{${primitiveJson(component, source)}}`) as Record<string, unknown>;
+  }
+  const args = {
+    ...shape,
+    count,
+    seed: hashSeed(seed),
+    distance: distance === undefined ? null : positive(component, "distance", distance),
+    density:
+      density === undefined
+        ? null
+        : { scale: positive(component, "density.scale", density.scale), seed: hashSeed(density.seed ?? 0) },
+    upright,
+    scale: [small, large],
+  };
+  const answer = useKit<{ matrices: number[][]; positions: Vec3[] }>("scatter", args, { matrices: [], positions: [] });
+  return () => {
+    const { matrices, positions } = answer();
+    return { instances: { matrices }, positions };
+  };
+}
+
+export type ImageGrid = {
+  readonly columns: number;
+  readonly rows: number;
+  readonly values: readonly number[];
+  readonly colors: readonly string[];
+};
+
+export function useImageGrid(src: string, options: { columns: number; rows: number }): () => ImageGrid {
+  const component = "useImageGrid";
+  if (typeof src !== "string" || src.length === 0) {
+    throw new Error(`${component}: src must be a non-empty string, got ${JSON.stringify(src)}`);
+  }
+  const { columns, rows } = options;
+  for (const [name, side] of Object.entries({ columns, rows })) {
+    if (!Number.isInteger(side) || side < 1 || side > 256) {
+      throw new Error(`${component}: ${name} must be a whole number from 1 to 256, got ${side}`);
+    }
+  }
+  const answer = useKit<Pick<ImageGrid, "values" | "colors">>("image-grid", { src, columns, rows }, { values: [], colors: [] });
+  return () => ({ columns, rows, ...answer() });
+}
+
+export function gridSample(grid: ImageGrid, u: number, v: number): number {
+  const place = (t: number, cells: number) => {
+    const at = Math.min(1, Math.max(0, finite("gridSample", "u and v", t))) * (cells - 1);
+    const low = Math.floor(at);
+    return { low, high: Math.min(cells - 1, low + 1), mix: at - low };
+  };
+  const x = place(u, grid.columns);
+  const y = place(v, grid.rows);
+  const value = (column: number, row: number) => grid.values[row * grid.columns + column] ?? 0;
+  const along = (row: number) => value(x.low, row) * (1 - x.mix) + value(x.high, row) * x.mix;
+  return along(y.low) * (1 - y.mix) + along(y.high) * y.mix;
+}
+
+export function voxelInstances(grid: ImageGrid, options: { height?: number } = {}): Instances3D {
+  const component = "voxelInstances";
+  const height = finite(component, "height", options.height ?? 1);
+  if (height < 1) throw new Error(`${component}: height must be 1 or above, got ${height}`);
+  const matrices: number[][] = [];
+  const colors: string[] = [];
+  grid.colors.forEach((color, index) => {
+    if (color.length === 9 && color.endsWith("00")) return;
+    const tall = 1 + grid.values[index]! * (height - 1);
+    const x = (index % grid.columns) - (grid.columns - 1) / 2;
+    const z = Math.floor(index / grid.columns) - (grid.rows - 1) / 2;
+    matrices.push([1, 0, 0, 0, 0, tall, 0, 0, 0, 0, 1, 0, x, tall / 2, z, 1]);
+    colors.push(color);
+  });
+  if (matrices.length > 10000) {
+    throw new Error(`${component}: a scene holds 10000 blocks, got ${matrices.length}; use fewer columns or rows`);
+  }
+  return { matrices, colors };
+}
+
 export function Surface3D(props: Surface3DProps): null {
   const component = "Surface3D";
   const values = current<SurfaceValues>(props);
   const shape: Part = () => {
     const fn = props.fn;
-    const steps = values.steps ?? 32;
-    if (!Number.isInteger(steps) || steps < 1 || steps > 256) {
-      throw new Error(`${component}: steps must be a whole number from 1 to 256, got ${steps}`);
-    }
-    const [u0, u1] = vec2(component, "u", values.u ?? [0, 1]);
-    const [v0, v1] = vec2(component, "v", values.v ?? [0, 1]);
-    const points: number[] = [];
-    for (let row = 0; row <= steps; row++) {
-      for (let column = 0; column <= steps; column++) {
-        const u = u0 + ((u1 - u0) * column) / steps;
-        const v = v0 + ((v1 - v0) * row) / steps;
-        const p = vec3(component, "fn result", fn(u, v));
-        points.push(p[0], p[1], p[2]);
-      }
-    }
+    const steps = surfaceSteps(component, values.steps);
+    const points = surfacePoints(component, fn, values.u, values.v, steps);
     return `"kind":"surface","component":"Surface3D","columns":${steps + 1},"rows":${steps + 1},"points":${JSON.stringify(points)}`;
   };
   return addObject(component, values, () => localMatrix(component, values), [
@@ -3461,7 +3622,7 @@ export function Text3D(props: Text3DProps): null {
             );
       return `"kind":"text","component":"Text3D",${JSON.stringify({ ...args, letters }).slice(1, -1)}`;
     }
-    if (letter !== undefined) return `"component":"Text3D"`;
+    if (letter !== undefined || values.path !== undefined) return `"component":"Text3D"`;
     const outline = useKit<TextOutline | null>("three-text", args, null)();
     if (outline === null || outline.count === 0) return null;
     return `"kind":"extrude","component":"Text3D","outline":${JSON.stringify(outline.outline)}`;
@@ -3475,16 +3636,23 @@ export function Text3D(props: Text3DProps): null {
   };
   const glyphs = (): Piece[] | null | undefined => {
     const { letter } = props;
-    if (letter === undefined || isPreview()) return undefined;
+    const { path } = values;
+    if ((letter === undefined && path === undefined) || isPreview()) return undefined;
     const args = kitArgs();
-    const poses = letterPoses(component, letter, args.text as string);
+    const poses = letterPoses(component, letter ?? (() => ({})), args.text as string);
+    const curve =
+      path === undefined ? null : pathFrames(component, path, String(path[0]) === String(path[path.length - 1]));
+    const anchor = args.align === "left" ? 0 : args.align === "right" ? 1 : 0.5;
+    const offset = anchor + finite(component, "pathOffset", values.pathOffset ?? 0);
     const split = useKit<TextGlyphs | null>("three-text", { ...args, split: true }, null)();
     if (split === null) return null;
     return split.glyphs.flatMap(({ index, x, y, outline }) => {
       const pose = poses[index];
       if (!pose) return [];
-      const middle: Vec3 = [x + pose.position[0], y + pose.position[1], pose.position[2]];
-      return [{ fields: `"kind":"extrude","outline":${JSON.stringify(outline)}`, matrix: transform(middle, pose.rotation, pose.scale) }];
+      const middle: Vec3 = [(curve ? 0 : x) + pose.position[0], y + pose.position[1], pose.position[2]];
+      const placed = transform(middle, pose.rotation, pose.scale);
+      const matrix = curve ? multiply(pathMatrix(curve, offset + x / curve.length), placed) : placed;
+      return [{ fields: `"kind":"extrude","outline":${JSON.stringify(outline)}`, matrix }];
     });
   };
   return addObject(
@@ -3915,6 +4083,112 @@ export function lookAtAngles(from: Vec3, to: Vec3): Vec3 {
     return Object.is(value, -0) ? 0 : value;
   };
   return [deg(rxRad), deg(ryRad), 0];
+}
+
+type PathRun = { from: number; size: number; start: Vec3; along: Vec3; up: Vec3 };
+type PathFrames = { length: number; twist: number; runs: PathRun[] };
+
+function carry(up: Vec3, from: Vec3, to: Vec3): Vec3 {
+  const axis = cross(from, to);
+  const cos = dot(from, to);
+  let turned = up;
+  if (1 + cos > 1e-9) {
+    const swung = cross(axis, up);
+    const k = dot(axis, up) / (1 + cos);
+    turned = [up[0] * cos + swung[0] + axis[0] * k, up[1] * cos + swung[1] + axis[1] * k, up[2] * cos + swung[2] + axis[2] * k];
+  }
+  const lean = dot(turned, to);
+  return normalize([turned[0] - to[0] * lean, turned[1] - to[1] * lean, turned[2] - to[2] * lean], "path: cannot keep an up direction");
+}
+
+function pathFrames(component: string, path: Vec3[], closed: boolean): PathFrames {
+  const tooShort = `${component}: path must have at least 2 different points`;
+  if (!Array.isArray(path)) throw new Error(tooShort);
+  const points = path.map((p) => vec3(component, "path", p));
+  if (closed && points.length > 0) points.push(points[0]);
+  const runs: PathRun[] = [];
+  let length = 0;
+  for (let i = 1; i < points.length; i++) {
+    const start = points[i - 1];
+    const step: Vec3 = [points[i][0] - start[0], points[i][1] - start[1], points[i][2] - start[2]];
+    const size = Math.hypot(...step);
+    if (size === 0) continue;
+    const along: Vec3 = [step[0] / size, step[1] / size, step[2] / size];
+    const last = runs[runs.length - 1];
+    const upright = Math.hypot(along[0], along[2]) > 1e-6;
+    const up = last
+      ? carry(last.up, last.along, along)
+      : carry(upright ? [0, 1, 0] : [-Math.sign(along[1]), 0, 0], along, along);
+    runs.push({ from: length, size, start, along, up });
+    length += size;
+  }
+  if (runs.length === 0) throw new Error(tooShort);
+  let twist = 0;
+  if (closed) {
+    const first = runs[0];
+    const last = runs[runs.length - 1];
+    const back = carry(last.up, last.along, first.along);
+    twist = Math.atan2(dot(cross(first.up, back), first.along), dot(first.up, back));
+  }
+  return { length, twist, runs };
+}
+
+function pathMatrix(frames: PathFrames, fraction: number): Matrix {
+  const at = fraction < 0 || fraction > 1 ? fraction - Math.floor(fraction) : fraction;
+  const distance = at * frames.length;
+  let low = 0;
+  let high = frames.runs.length - 1;
+  while (low < high) {
+    const middle = (low + high + 1) >> 1;
+    if (frames.runs[middle].from <= distance) low = middle;
+    else high = middle - 1;
+  }
+  const { from, size, start, along, up } = frames.runs[low];
+  const travelled = Math.min(size, distance - from);
+  const roll = -frames.twist * at;
+  const side = cross(along, up);
+  const cos = Math.cos(roll);
+  const sin = Math.sin(roll);
+  const top: Vec3 = [up[0] * cos + side[0] * sin, up[1] * cos + side[1] * sin, up[2] * cos + side[2] * sin];
+  const front = cross(along, top);
+  return [
+    along[0], along[1], along[2], 0,
+    top[0], top[1], top[2], 0,
+    front[0], front[1], front[2], 0,
+    start[0] + along[0] * travelled, start[1] + along[1] * travelled, start[2] + along[2] * travelled, 1,
+  ];
+}
+
+function anglesOf(m: Matrix): Vec3 {
+  const degrees = 180 / Math.PI;
+  const rx = Math.asin(Math.max(-1, Math.min(1, -m[9])));
+  if (Math.hypot(m[8], m[10]) < 1e-9) return [rx * degrees, Math.atan2(-m[2], m[0]) * degrees, 0];
+  return [rx * degrees, Math.atan2(m[8], m[10]) * degrees, Math.atan2(m[1], m[5]) * degrees];
+}
+
+export function pointOnPath3(path: Vec3[], t: number): { position: Vec3; rotation: Vec3 } {
+  const component = "pointOnPath3";
+  const fraction = Math.max(0, Math.min(1, finite(component, "t", t)));
+  const m = pathMatrix(pathFrames(component, path, false), fraction);
+  return { position: [m[12], m[13], m[14]], rotation: anglesOf(m) };
+}
+
+export function pathInstances(
+  path: Vec3[],
+  options: { count: number; offset?: number; spacing?: number; scale?: number | Vec3; closed?: boolean },
+): Instances3D {
+  const component = "pathInstances";
+  const { count } = options;
+  if (!Number.isInteger(count) || count < 1 || count > 10000) {
+    throw new Error(`${component}: count must be a whole number from 1 to 10000, got ${count}`);
+  }
+  const offset = finite(component, "offset", options.offset ?? 0);
+  const closed = boolean(component, "closed", options.closed ?? false);
+  const frames = pathFrames(component, path, closed);
+  const gaps = closed ? count : Math.max(1, count - 1);
+  const step = options.spacing === undefined ? 1 / gaps : positive(component, "spacing", options.spacing) / frames.length;
+  const sized = transform([0, 0, 0], [0, 0, 0], scale3(component, options.scale));
+  return { matrices: Array.from({ length: count }, (_, index) => multiply(pathMatrix(frames, index * step + offset), sized)) };
 }
 
 function instanceColors(component: string, total: number, colors: ColorInput3D[] | undefined): ColorInput3D[] | undefined {

@@ -13,7 +13,9 @@ mod gltf_material;
 mod gltf_model;
 #[cfg(feature = "gpu")]
 pub mod gpu;
+mod grid;
 mod icc;
+mod ik;
 mod json;
 mod lut;
 mod mesh_files;
@@ -27,6 +29,7 @@ mod raster;
 mod rays;
 mod refraction;
 mod render;
+mod scatter;
 mod scene;
 mod sdf;
 mod shade;
@@ -48,11 +51,14 @@ pub use gltf_model::{
     load_asset_with as load_gltf_asset_with, load_from_path as load_gltf_from_path,
     resolve_beside as resolve_gltf_file,
 };
+pub use grid::{ImageGrid, image_grid};
+pub use ik::{LookAt, Reach};
 pub use json::{Assets, ModelPart, PartNames, SvgEmbed, parse_scene};
 pub use lut::Lut3D;
 pub use mesh_files::load_model_asset_with;
-pub use model::{ClipInfo, ClipLayer, ModelAsset, ModelInfo, Posing, Selector};
+pub use model::{ClipInfo, ClipLayer, ModelAsset, ModelInfo, Posing, RigNode, Selector};
 pub use render::{Image, render, render_scenes};
+pub use scatter::{Clumps, ScatterOptions, scatter, triangles};
 pub use scene::{
     AlphaMode, Blending, Bloom, Camera, Dof, Environment, Fog, GodRays, Instance, Light, LightKind, MAX_PATH_BOUNCES,
     MAX_PATH_SAMPLES, MAX_SHADER_BYTES, MAX_SHADER_UNIFORMS, Material, Mesh, MotionBlur, Object, Output, PathTrace,

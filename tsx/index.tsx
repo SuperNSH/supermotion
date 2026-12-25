@@ -110,6 +110,7 @@ export * from "./path";
 export * from "./hatch";
 export * from "./svg";
 export * from "./shapes";
+export * from "./rig";
 export * from "./audio-data";
 export * from "./audio-mix";
 export * from "./sfx";
