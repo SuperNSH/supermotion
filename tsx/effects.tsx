@@ -866,6 +866,13 @@ ${segments.join("\n")}
 `;
 }
 
+const REPLACE_WGSL = `
+fn F.run(c: vec4f, uv: vec2f) -> vec4f {
+  let weight = 1.0 - smoothstep(U.tolerance, U.tolerance + 0.05, distance(c.rgb, U.source.rgb));
+  return vec4f(clamp(c.rgb + (U.goal.rgb - U.source.rgb) * weight, vec3f(0.0), vec3f(1.0)), c.a);
+}
+`;
+
 const INVERT_WGSL = `
 fn F.run(c: vec4f, uv: vec2f) -> vec4f {
   return vec4f(mix(c.rgb, vec3f(1.0) - c.rgb, U.amount), c.a);
@@ -1182,6 +1189,13 @@ fn F.run(c: vec4f, uv: vec2f) -> vec4f {
     }
     const stops = colors.map((color, index) => field(`stop${index}`, "vec4f", colorOf("Fx.gradientMap", "colors", color)));
     return wgsl("color", gradientMapSource(colors.length), stops);
+  },
+  colorReplace({ from, to, tolerance = 0.15 }: { from: string; to: string; tolerance?: number }): Effect {
+    return wgsl("color", REPLACE_WGSL, [
+      field("source", "vec4f", colorOf("Fx.colorReplace", "from", from)),
+      field("goal", "vec4f", colorOf("Fx.colorReplace", "to", to)),
+      field("tolerance", "f32", number("Fx.colorReplace", "tolerance", tolerance, 0, 1)),
+    ]);
   },
   temperature(amount: number = 0.3): Effect {
     return wgsl(

@@ -15,14 +15,28 @@ function Tones() {
   );
 }
 
+function Swatches() {
+  return (
+    <AbsoluteFill>
+      {block(0, 0, 100, 180, "#c04040")}
+      {block(100, 0, 100, 180, "#b03030")}
+      {block(200, 0, 120, 180, "#00ff00")}
+    </AbsoluteFill>
+  );
+}
+
 const SHOTS: Record<string, readonly [() => ReturnType<typeof Tones>, () => readonly Effect[]]> = {
   "gradient-map": [Tones, () => [Fx.gradientMap(["#000080", "#ff0066", "#ffffff"])]],
+  replace: [Swatches, () => [Fx.colorReplace({ from: "#c04040", to: "#4040c0" })]],
+  "replace-exact": [Swatches, () => [Fx.colorReplace({ from: "#c04040", to: "#4040c0", tolerance: 0 })]],
 };
 
 const REFUSED: Record<string, () => Effect> = {
   "one-stop": () => Fx.gradientMap(["#000000"]),
   "nine-stops": () => Fx.gradientMap(Array.from({ length: 9 }, () => "#000000")),
   "bad-stop": () => Fx.gradientMap(["#000000", "nope"]),
+  "wide-tolerance": () => Fx.colorReplace({ from: "#c04040", to: "#4040c0", tolerance: 2 }),
+  "no-target": () => Fx.colorReplace({ from: "#c04040" } as { from: string; to: string }),
 };
 
 const shot = (id: string, content: () => ReturnType<typeof Tones>, chain: () => readonly Effect[]) => (

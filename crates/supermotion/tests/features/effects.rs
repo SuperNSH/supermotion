@@ -1422,3 +1422,18 @@ fn a_gradient_map_recolours_by_brightness() {
     refused("looks.tsx", "nine-stops", "Fx.gradientMap: colors");
     refused("looks.tsx", "bad-stop", "Fx.gradientMap: colors");
 }
+
+#[test]
+fn a_colour_replace_moves_near_colours_and_keeps_their_shade() {
+    if !have_gpu() {
+        return;
+    }
+    let replaced = shot("looks.tsx", "replace", 0);
+    assert!(near(replaced.at(50, 90), [64, 64, 192, 255], 2), "the colour itself: {:?}", replaced.at(50, 90));
+    assert!(near(replaced.at(150, 90), [48, 48, 176, 255], 2), "a darker copy stays darker: {:?}", replaced.at(150, 90));
+    assert!(near(replaced.at(260, 90), [0, 255, 0, 255], 2), "another colour stays: {:?}", replaced.at(260, 90));
+    let exact = shot("looks.tsx", "replace-exact", 0);
+    assert!(near(exact.at(150, 90), [176, 48, 48, 255], 2), "past the tolerance: {:?}", exact.at(150, 90));
+    refused("looks.tsx", "wide-tolerance", "Fx.colorReplace: tolerance");
+    refused("looks.tsx", "no-target", "Fx.colorReplace: to");
+}
