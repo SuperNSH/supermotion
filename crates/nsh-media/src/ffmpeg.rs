@@ -2224,7 +2224,8 @@ pub fn encode_audio(
         _ => None,
     };
     let binary = ffmpeg_binary();
-    let filter = AudioFilter::new(audio_graph(audio, &stream_shapes(audio), duration_s, 0, normalize.as_deref()))?;
+    let mix = audio_graph(audio, &stream_shapes(audio), duration_s, 0, normalize.as_deref());
+    let filter = AudioFilter::new(mix.replace("[aout]", &format!("{}[aout]", silence_until(duration_s))))?;
     let args = audio_only_arguments(output, audio, duration_s, container, bitrate, &filter);
     run_cancellable(&binary, &args, "nsh-media-ffmpeg-audio", cancelled)
 }

@@ -423,6 +423,23 @@ fn an_audio_only_render_writes_only_its_frame_range() {
 }
 
 #[test]
+fn an_audio_only_render_is_silent_from_its_last_sound_to_the_end_of_the_composition() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let dir = scratch("audio-only-tail");
+    tone(dir.path(), "tone.wav", 440.0, 0.5);
+    write_composition(dir.path(), r#"<Audio src="tone.wav" />"#, 60, None);
+    for name in ["tail.wav", "tail.mp3", "tail.m4a"] {
+        let output = dir.path().join(name);
+        let summary = render_audio(&RenderJob::new(dir.path().join("video.tsx"), &output)).expect("renders the sound");
+        assert!((summary.duration_s - 2.0).abs() < 1e-9, "{}", summary.duration_s);
+        let seconds = mono_samples(&output).len() as f64 / 48_000.0;
+        assert!((seconds - 2.0).abs() < 0.06, "{name} lasts {seconds} s, not the 2 s it reports");
+    }
+}
+
+#[test]
 fn a_loudness_target_on_a_mix_shorter_than_a_gating_block_still_renders_its_sound() {
     if !have_ffmpeg() {
         return;
@@ -461,7 +478,8 @@ fn a_playback_rate_shortens_the_sound_and_a_pitch_keeps_its_length() {
     let mut doubled = AudioInput::new(&source);
     doubled.playback_rate = 2.0;
     nsh_media::encode_audio(&fast, &[doubled], 2.0, None, None, || false).expect("encodes");
-    let length = mono_samples(&fast).len() as f64;
+    let heard = mono_samples(&fast).iter().rposition(|sample| sample.abs() > 0.01).expect("a sound");
+    let length = heard as f64;
     assert!((length - 48_000.0).abs() < 4_800.0, "two source seconds at 2x end after one second: {length}");
     assert!(max_volume(&fast, "atrim=end=0.8") > -30.0, "the sound plays through the first second");
 
