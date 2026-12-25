@@ -1,11 +1,14 @@
 #![cfg(feature = "gpu")]
 
+#[path = "support/graphics_card.rs"]
+mod graphics_card;
 #[path = "support/projection.rs"]
 mod projection;
 
 use std::sync::Arc;
 
 use glam::{Mat4, Vec2, Vec3, Vec4};
+use graphics_card::device;
 use supermotion_3d::gpu::{GpuRenderer, render_gpu};
 use supermotion_3d::{
     AlphaMode, Blending, Bloom, Dof, EnvMap, Environment, Fog, FontBook, GodRays, Image, Instance, LensBend, Light,
@@ -13,30 +16,6 @@ use supermotion_3d::{
     Text3DOptions, Texture, TextureFilter, TextureWrap, ToneMapping, lathe_mesh, parse_scene, primitive, render,
     render_scenes, srgb_color, text_mesh,
 };
-
-// why: Dx12's software adapter hangs, and Mesa's crashes, when test threads open and drop devices concurrently.
-fn device() -> Option<(wgpu::Device, wgpu::Queue)> {
-    static SHARED: std::sync::OnceLock<Option<(wgpu::Device, wgpu::Queue)>> = std::sync::OnceLock::new();
-    SHARED.get_or_init(open_device).clone()
-}
-
-fn open_device() -> Option<(wgpu::Device, wgpu::Queue)> {
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-        backends: wgpu::Backends::PRIMARY | wgpu::Backends::GL,
-        ..wgpu::InstanceDescriptor::new_without_display_handle()
-    });
-    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).ok();
-    let Some(adapter) = adapter else {
-        if cfg!(target_os = "macos") {
-            panic!("a Mac has a Metal adapter");
-        }
-        eprintln!("skipped: no GPU adapter on this machine");
-        return None;
-    };
-    let limits = wgpu::Limits::downlevel_webgl2_defaults().using_resolution(adapter.limits());
-    let descriptor = wgpu::DeviceDescriptor { required_limits: limits, ..Default::default() };
-    Some(pollster::block_on(adapter.request_device(&descriptor)).expect("the adapter opens a device"))
-}
 
 fn mesh(geometry: &str, args: &[f32], matrix: Mat4, material: Material) -> Result<Object> {
     Ok(Object::Mesh { mesh: Arc::new(primitive(geometry, args)?), matrix, material })

@@ -3,6 +3,8 @@ use std::sync::{Arc, OnceLock};
 use supermotion_3d::gpu::GpuRenderer;
 use supermotion_3d::{Image, Result, Scene, render};
 
+use crate::graphics_card::device;
+
 pub struct Gpu {
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
@@ -12,21 +14,7 @@ pub struct Gpu {
 pub fn gpu() -> Option<&'static Gpu> {
     static GPU: OnceLock<Option<Gpu>> = OnceLock::new();
     GPU.get_or_init(|| {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::PRIMARY | wgpu::Backends::GL,
-            ..wgpu::InstanceDescriptor::new_without_display_handle()
-        });
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).ok();
-        let Some(adapter) = adapter else {
-            if cfg!(target_os = "macos") {
-                panic!("a Mac has a Metal adapter");
-            }
-            eprintln!("skipped: no GPU adapter on this machine");
-            return None;
-        };
-        let limits = wgpu::Limits::downlevel_webgl2_defaults().using_resolution(adapter.limits());
-        let descriptor = wgpu::DeviceDescriptor { required_limits: limits, ..Default::default() };
-        let (device, queue) = pollster::block_on(adapter.request_device(&descriptor)).expect("a device");
+        let (device, queue) = device()?;
         let renderer = Arc::new(GpuRenderer::new(&device, &queue).expect("a renderer"));
         Some(Gpu { device, queue, renderer })
     })
