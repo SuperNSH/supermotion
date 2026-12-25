@@ -386,7 +386,13 @@ fn push_decals(
                 cast_shadow: false,
                 ..Material::default()
             };
+            let first = out.len();
             push_mesh_object(Arc::new(mesh), matrix, material, fields, out)?;
+            if let Some(Object::InstancedMesh { instances, .. }) = out.get_mut(first) {
+                for instance in instances {
+                    instance.color = Vec3::ONE.extend(instance.color.w);
+                }
+            }
         }
     }
     Ok(())

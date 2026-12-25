@@ -86,6 +86,26 @@ fn a_turned_decal_box_reaches_a_side_face() -> Result<()> {
 }
 
 #[test]
+fn instance_colours_tint_the_mesh_but_not_its_decal() -> Result<()> {
+    let geometry = r#""geometry":"box","args":[1,1,1],"instances":{"matrices":[[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1],[1,0,0,0,0,1,0,0,0,0,1,0,2,0,0,1]],"colors":[[1,1,1,1],[0,1,0,0.5]]}"#;
+    let stuck = scene(geometry, &format!("[{}]", decal([0.0, 0.0, 0.5], [0.5, 0.5, 0.5])))?;
+    let colours: Vec<Vec<[f32; 4]>> = stuck
+        .objects
+        .iter()
+        .filter_map(|object| match object {
+            Object::InstancedMesh { instances, .. } => {
+                Some(instances.iter().map(|instance| instance.color.to_array()).collect())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(colours.len(), 2);
+    assert_eq!(colours[0][1][..3], [0.0, 1.0, 0.0], "the mesh keeps its tint");
+    assert_eq!(colours[1], [[1.0, 1.0, 1.0, 1.0], [1.0, 1.0, 1.0, 0.5]], "the decal keeps only the fade");
+    Ok(())
+}
+
+#[test]
 fn a_box_that_misses_adds_nothing_and_seventeen_decals_are_refused() -> Result<()> {
     let far = scene(PLANE, &format!("[{}]", decal([9.0, 0.0, 0.0], [0.5, 0.5, 0.5])))?;
     assert_eq!(far.objects.len(), 1);
