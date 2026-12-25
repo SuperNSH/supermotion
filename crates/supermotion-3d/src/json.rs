@@ -15,7 +15,7 @@ use crate::geometry;
 use crate::lut::Lut3D;
 use crate::model::{ClipLayer, ModelAsset, Posing, Selector, unknown_name};
 use crate::scene::{
-    AlphaMode, Blending, Bloom, Camera, Dof, Environment, Fog, Instance, Light, LightKind, MAX_IOR,
+    AlphaMode, Blending, Bloom, Camera, Dof, Environment, Fog, GodRays, Instance, Light, LightKind, MAX_IOR,
     MAX_SHADER_UNIFORMS, MIN_IOR, Material, Mesh, MotionBlur, Object, Output, PostFx, Scene, ShaderMaterial,
     ShaderUniformKind, Ssao, Texture, TextureFilter, TextureWrap, ToneMapping, check_clip_plane, check_contact_shadows,
     check_points, check_reflector, check_sprite, check_transform, rect_area_basis, srgb_color,
@@ -138,6 +138,7 @@ pub fn parse_scene(json: &str, assets: &mut dyn Assets) -> Result<Scene> {
         bloom: bloom(root.get("bloom")).map_err(scene_error)?,
         ssao: ssao(root.get("ssao")).map_err(scene_error)?,
         dof: dof(root.get("dof")).map_err(scene_error)?,
+        god_rays: god_rays(root.get("godRays")).map_err(scene_error)?,
         post: post(root.get("post"), assets).map_err(scene_error)?,
         motion_blur: motion_blur(root.get("motionBlur")).map_err(scene_error)?,
         output: output(root.get("output")).map_err(scene_error)?,
@@ -2018,7 +2019,41 @@ fn dof(value: Option<&Value>) -> Result<Option<Dof>> {
     if let Some(value) = fields.get("maxBlur").filter(|value| !value.is_null()) {
         dof.max_blur = ranged(Some(value), "dof maxBlur", 0.0, 0.1)?;
     }
+    if let Some(value) = fields.get("blades").filter(|value| !value.is_null()) {
+        dof.blades = whole(value, "dof blades")?;
+    }
+    if let Some(value) = fields.get("bladeRotation").filter(|value| !value.is_null()) {
+        dof.blade_rotation = number(Some(value), "dof bladeRotation")?;
+    }
+    if let Some(value) = fields.get("squeeze").filter(|value| !value.is_null()) {
+        dof.squeeze = positive(Some(value), "dof squeeze")?;
+    }
     Ok(Some(dof))
+}
+
+fn god_rays(value: Option<&Value>) -> Result<Option<GodRays>> {
+    let Some(value) = value.filter(|value| !value.is_null()) else {
+        return Ok(None);
+    };
+    let fields = object(value, "godRays")?;
+    let mut rays = GodRays { position: vec3(fields.get("position"), "godRays position")?, ..GodRays::default() };
+    if let Some(value) = fields.get("intensity").filter(|value| !value.is_null()) {
+        rays.intensity = positive_or_zero(Some(value), "godRays intensity")?;
+    }
+    if let Some(value) = fields.get("decay").filter(|value| !value.is_null()) {
+        rays.decay = ranged(Some(value), "godRays decay", 0.0, 1.0)?;
+    }
+    if let Some(value) = fields.get("samples").filter(|value| !value.is_null()) {
+        rays.samples = whole(value, "godRays samples")?;
+    }
+    Ok(Some(rays))
+}
+
+fn whole(value: &Value, what: &str) -> Result<u32> {
+    value
+        .as_u64()
+        .and_then(|value| u32::try_from(value).ok())
+        .ok_or_else(|| Error::new(format!("{what} must be a whole number")))
 }
 
 fn post(value: Option<&Value>, assets: &mut dyn Assets) -> Result<Option<PostFx>> {

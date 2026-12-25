@@ -208,6 +208,24 @@ fn moving_water_is_the_same_at_any_worker_count_and_from_any_start_frame() {
 }
 
 #[test]
+fn moving_god_rays_are_the_same_at_any_worker_count_and_from_any_start_frame() {
+    let stage = Stage::new();
+    let draw = |workers: usize, range: Option<(u32, u32)>| {
+        stage
+            .render("rays.tsx", "beams", |job| {
+                job.concurrency = Some(workers);
+                job.frames = range.map(|(start, end)| FrameRange::new(start, end).expect("a range").into());
+            })
+            .expect("renders")
+    };
+    let all = draw(1, None);
+    assert_eq!(all.len(), 6);
+    assert!(all.windows(2).all(|pair| pair[0] != pair[1]), "the light moves every frame");
+    assert!(all == draw(4, None), "the worker count changes nothing");
+    assert!(draw(1, Some((4, 4))) == all[4..5], "a frame alone is the frame inside the range");
+}
+
+#[test]
 fn a_decal_on_a_bumped_mesh_reaches_the_frame_and_turns_with_it() {
     let stage = Stage::new();
     let draw = |workers: usize, range: Option<(u32, u32)>| {

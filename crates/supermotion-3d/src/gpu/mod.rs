@@ -15,11 +15,12 @@ use crate::env_map::EnvMap;
 use crate::error::{Error, Result};
 use crate::lut::Lut3D;
 use crate::raster::{WVertex, ordered_bits};
+use crate::rays::Beam;
 use crate::refraction::{Refraction, attenuation_ratio};
 use crate::render::{
-    BLOOM_TAPS, Image, MAX_SIDE, bloom_weights, camera_basis, camera_up, check_material, face_normal, halation_steps,
-    line_material, line_quads, point_quads, points_material, reflection_matrix, reflector_plane, reflector_quad,
-    sprite_material, sprite_quad,
+    BLOOM_TAPS, DOF_TAPS, Image, MAX_SIDE, aperture_taps, bloom_weights, camera_basis, camera_up, check_material,
+    face_normal, halation_steps, line_material, line_quads, point_quads, points_material, reflection_matrix,
+    reflector_plane, reflector_quad, sprite_material, sprite_quad,
 };
 use crate::scene::{
     AlphaMode, Blending, Dof, Environment, Fog, Instance, LightKind, MAX_LIGHTS, MAX_SHADER_UNIFORMS, Material, Mesh,
@@ -30,6 +31,8 @@ use crate::scene::{
 use crate::shade::project;
 use crate::shadow::{self, DepthBias, MAX_LAYERS};
 use crate::surface_maps::SurfaceMap;
+
+mod rays;
 
 const LIGHT_BYTES: usize = 96;
 const SHADOW_LAYER_BYTES: u64 = 64;
@@ -50,7 +53,7 @@ const MAX_CUSTOM_PIPELINES: usize = 64;
 const BLOOM_BYTES: usize = 16 * 3 + 16 * 8;
 const DOWN_BRIGHT_BYTES: usize = 32;
 const SSAO_BYTES: usize = 64;
-const DOF_BYTES: usize = 32;
+const DOF_BYTES: usize = 32 + DOF_TAPS * 16;
 const POST_BYTES: usize = 80;
 const TONE_BYTES: usize = 48 + 16 * 4;
 const MAX_TARGETS: usize = 8;
@@ -175,6 +178,7 @@ pub struct GpuRenderer {
     ssao_occ_pipeline: wgpu::RenderPipeline,
     ssao_blur_pipeline: wgpu::RenderPipeline,
     dof_single_pipeline: wgpu::RenderPipeline,
+    ray_passes: rays::RayPasses,
     post_pipeline: wgpu::RenderPipeline,
     shadow_pipeline: wgpu::RenderPipeline,
     shadow_instanced_pipeline: wgpu::RenderPipeline,
@@ -326,6 +330,7 @@ struct Lane {
     accums: FxHashMap<(u32, u32), wgpu::TextureView>,
     glows: FxHashMap<(u32, u32), [wgpu::TextureView; 2]>,
     dof_radiances: FxHashMap<(u32, u32), wgpu::TextureView>,
+    ray_radiances: FxHashMap<(u32, u32), wgpu::TextureView>,
     down_rads: FxHashMap<(u32, u32), wgpu::TextureView>,
     bright_storages: FxHashMap<(u32, u32), wgpu::TextureView>,
     frame_buffer: Option<wgpu::Buffer>,
@@ -505,6 +510,7 @@ struct PreparedFrame {
     env: Option<GpuEnv>,
     ssao_bytes: Option<[u8; SSAO_BYTES]>,
     dof: Option<[u8; DOF_BYTES]>,
+    rays: Option<([u8; TONE_BYTES], [u8; rays::RAYS_BYTES])>,
     bloom: Option<PreparedBloom>,
     refraction_levels: Option<u32>,
     reflectors: Vec<PreparedReflector>,
@@ -1255,6 +1261,7 @@ impl GpuRenderer {
                 view_formats: &[],
             })
             .create_view(&Default::default());
+        let ray_passes = rays::RayPasses::new(device, &tone_env_layout);
         let env_dummy_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("supermotion-3d tone environment"),
             layout: &tone_env_layout,
@@ -1291,6 +1298,7 @@ impl GpuRenderer {
             ssao_occ_pipeline,
             ssao_blur_pipeline,
             dof_single_pipeline,
+            ray_passes,
             post_pipeline,
             shadow_pipeline,
             shadow_instanced_pipeline,
@@ -2590,6 +2598,11 @@ impl GpuRenderer {
             .collect();
         let dof = scene.dof.filter(Dof::is_active).map(|dof| dof_uniform(dof, &camera, (height * factor) as f32));
         let bloom = self.prepare_bloom(scene, (width, height), factor);
+        let rays = scene.god_rays.map(|rays| {
+            let beam = Beam::new(rays, &camera, view_projection, width as f32 / height as f32);
+            let tone = tone_uniform_with_basis(scene, factor, None, (width, height), camera_basis(&scene.camera));
+            (tone, rays::uniform(beam))
+        });
         let ssao_bytes = scene.ssao.filter(|ssao| ssao.intensity > 0.0).map(|ssao| {
             ssao_uniform(ssao, projection, camera.ortho_height.is_some(), (width * factor, height * factor))
         });
@@ -2622,6 +2635,7 @@ impl GpuRenderer {
             env,
             ssao_bytes,
             dof,
+            rays,
             bloom,
             refraction_levels,
             reflectors,
@@ -3485,6 +3499,11 @@ impl GpuRenderer {
         } else {
             radiance_view.clone()
         };
+        if let Some(rays) = &prepared.rays {
+            let beams = lane.ray_radiance(&self.device, full_size);
+            let env = prepared.env.as_ref().map_or(&self.env_dummy_group, |env| &env.tone_group);
+            self.ray_passes.encode(&self.device, encoder, rays, env, &post_radiance, &beams);
+        }
         (post_radiance, target_key, dof_active)
     }
 
@@ -4595,6 +4614,29 @@ impl Lane {
                 mapped_at_creation: false,
             })
         })
+    }
+
+    fn ray_radiance(&mut self, device: &wgpu::Device, (width, height): (u32, u32)) -> wgpu::TextureView {
+        if self.ray_radiances.len() >= MAX_TARGETS && !self.ray_radiances.contains_key(&(width, height)) {
+            self.ray_radiances.clear();
+        }
+        self.ray_radiances
+            .entry((width, height))
+            .or_insert_with(|| {
+                device
+                    .create_texture(&wgpu::TextureDescriptor {
+                        label: Some("supermotion-3d god rays"),
+                        size: extent(width, height),
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format: RADIANCE,
+                        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                        view_formats: &[],
+                    })
+                    .create_view(&Default::default())
+            })
+            .clone()
     }
 
     fn dof_radiance(&mut self, device: &wgpu::Device, (width, height): (u32, u32)) -> wgpu::TextureView {
@@ -7090,7 +7132,11 @@ fn dof_uniform(dof: Dof, camera: &crate::scene::Camera, viewport_height: f32) ->
     let mut w = SliceBytes::new(&mut out);
     let ortho = if camera.ortho_height.is_some() { 1.0 } else { 0.0 };
     w.f32s(&[dof.focus_distance, dof.aperture, dof.max_blur * viewport_height, camera.near]);
-    w.f32s(&[camera.far, ortho, 0.0, 0.0]);
+    let taps = aperture_taps(dof);
+    w.f32s(&[camera.far, ortho, f32::from(u8::from(taps.is_some())), 0.0]);
+    for (x, y, r) in taps.iter().flatten() {
+        w.f32s(&[*x, *y, *r, 0.0]);
+    }
     out
 }
 

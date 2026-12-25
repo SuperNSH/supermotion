@@ -9,6 +9,7 @@ use crate::env_map::EnvMap;
 use crate::error::{Error, Result};
 use crate::parallel;
 use crate::raster::{self, Drawing, Overlay, Pass, ReflectorTarget, Screen, TILE, Tile, TileSamples, View, WVertex};
+use crate::rays::Beam;
 use crate::refraction::{Mip, Refraction};
 use crate::scene::{
     AlphaMode, Blending, Bloom, Camera, Dof, Fog, Light, Material, Mesh, Object, Output, PostFx, Scene, Ssao, Texture,
@@ -302,6 +303,16 @@ fn render_radiance(
     if let (Some(dof), Some(depth)) = (active_dof, depth.as_deref()) {
         radiance = apply_dof(&radiance, depth, (width, height), &camera, dof, threads);
     }
+    if let Some(rays) = scene.god_rays {
+        let beam = Beam::new(rays, &camera, view_projection, aspect);
+        match (&look.sky, look.background) {
+            (Some(sky), _) => beam.add(&mut radiance, (width, height), threads, |uv| sky.toward(uv), true),
+            (None, color) => {
+                let color = color.map_or(Vec3::ZERO, |color| color.truncate() * color.w);
+                beam.add(&mut radiance, (width, height), threads, |_| color, false);
+            }
+        }
+    }
     Ok((radiance, look, active_post.cloned()))
 }
 
@@ -381,7 +392,11 @@ impl SkyBackdrop {
     }
 
     fn radiance(&self, x: u32, y: u32, size: (u32, u32)) -> Vec3 {
-        let ndc = Vec2::new((x as f32 + 0.5) / size.0 as f32 * 2.0 - 1.0, 1.0 - (y as f32 + 0.5) / size.1 as f32 * 2.0);
+        self.toward(Vec2::new((x as f32 + 0.5) / size.0 as f32, (y as f32 + 0.5) / size.1 as f32))
+    }
+
+    fn toward(&self, uv: Vec2) -> Vec3 {
+        let ndc = Vec2::new(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
         let direction = if self.ortho {
             self.forward
         } else {
@@ -908,7 +923,7 @@ fn resolve_tile_depth(tile: Tile, depth: &[f32], samples: usize) -> Vec<f32> {
     pixels
 }
 
-const DOF_TAPS: usize = 32;
+pub(crate) const DOF_TAPS: usize = 32;
 const DOF_GOLDEN_ANGLE: f32 = 2.399_963_2;
 
 fn dof_kernel() -> &'static [(f32, f32, f32); DOF_TAPS] {
@@ -925,6 +940,22 @@ fn dof_kernel() -> &'static [(f32, f32, f32); DOF_TAPS] {
 fn linearize_depth(d: f32, near: f32, far: f32, ortho: bool) -> f32 {
     let d = d.clamp(0.0, 1.0);
     if ortho { near + d * (far - near) } else { (near * far) / (far - d * (far - near)).max(1e-6) }
+}
+
+pub(crate) fn aperture_taps(dof: Dof) -> Option<[(f32, f32, f32); DOF_TAPS]> {
+    if dof.blades == 0 && dof.squeeze == 1.0 {
+        return None;
+    }
+    Some(dof_kernel().map(|(x, y, r)| {
+        let mut reach = 1.0;
+        if dof.blades > 0 {
+            let side = TAU / dof.blades as f32;
+            let along = ((-x).atan2(-y) - dof.blade_rotation).rem_euclid(side) - side * 0.5;
+            reach = (side * 0.5).cos() / along.cos();
+        }
+        let tap = Vec2::new(-x * reach / dof.squeeze, -y * reach);
+        (tap.x, tap.y, r * reach * Vec2::new(x / dof.squeeze, y).length() / Vec2::new(x, y).length())
+    }))
 }
 
 fn compute_coc(linear_depth: f32, dof: Dof, max_blur_px: f32) -> f32 {
@@ -963,7 +994,8 @@ fn apply_dof(
     let (width, height) = (size.0 as usize, size.1 as usize);
     let ortho = camera.ortho_height.is_some();
     let max_blur_px = dof.max_blur * height as f32;
-    let kernel = dof_kernel();
+    let shaped = aperture_taps(dof);
+    let kernel = shaped.as_ref().unwrap_or_else(|| dof_kernel());
     let mut out = vec![[0.0f32; 4]; radiance.len()];
     let rows = height.div_ceil(threads.clamp(1, height));
     std::thread::scope(|scope| {

@@ -5,8 +5,8 @@ use std::sync::Arc;
 use glam::{Mat4, Vec2, Vec3, Vec4};
 use supermotion_3d::gpu::{GpuRenderer, render_gpu};
 use supermotion_3d::{
-    AlphaMode, Blending, Bloom, Dof, Environment, Fog, FontBook, Image, Instance, Light, LightKind, Material, Mesh,
-    Object, Output, PostFx, Result, Scene, Ssao, Text3DOptions, Texture, TextureFilter, TextureWrap, ToneMapping,
+    AlphaMode, Blending, Bloom, Dof, Environment, Fog, FontBook, GodRays, Image, Instance, Light, LightKind, Material,
+    Mesh, Object, Output, PostFx, Result, Scene, Ssao, Text3DOptions, Texture, TextureFilter, TextureWrap, ToneMapping,
     lathe_mesh, primitive, render, srgb_color, text_mesh,
 };
 
@@ -3213,4 +3213,78 @@ fn the_gpu_renderer_matches_the_cpu_on_a_decal() -> Result<()> {
     eprintln!("decal: SSIM {similar:.5}, {closeness:.1} dB");
     assert!(similar >= 0.98 && closeness >= 35.0, "SSIM {similar:.5}, {closeness:.1} dB");
     Ok(())
+}
+
+fn parity(scene: &Scene, what: &str) -> Result<()> {
+    let Some((device, queue)) = device() else {
+        return Ok(());
+    };
+    let renderer = Arc::new(GpuRenderer::new(&device, &queue)?);
+    let cpu = render(scene, 240, 180, 4)?;
+    let gpu = renderer.encode_and_submit(scene, 240, 180)?.read(&device, &queue)?;
+    let (db, similar) = (psnr(&cpu.rgba, &gpu.rgba), ssim(&cpu.rgba, &gpu.rgba, 240, 180));
+    eprintln!("{what}: {db:.2} dB, SSIM {similar:.5}");
+    assert!(db >= 35.0 && similar >= 0.98, "{what} parity: {db:.2} dB, SSIM {similar:.5}");
+    Ok(())
+}
+
+fn beams_scene(antialias: u32) -> Result<Scene> {
+    let mut scene = Scene::default();
+    scene.environment = Environment::None;
+    scene.antialias = antialias;
+    scene.camera.position = Vec3::new(0.0, 0.0, 5.0);
+    scene.background = Some(Vec4::new(0.2, 0.25, 0.3, 1.0));
+    let mut black = material(Vec4::new(0.0, 0.0, 0.0, 1.0), 0.0, 1.0);
+    black.unlit = true;
+    scene.objects = vec![mesh("box", &[0.6, 1.4, 0.1], Mat4::from_translation(Vec3::new(0.6, 0.0, 0.0)), black)?];
+    let mut rays = GodRays::default();
+    rays.position = Vec3::new(-1.0, 1.0, -20.0);
+    rays.intensity = 8.0;
+    scene.god_rays = Some(rays);
+    Ok(scene)
+}
+
+#[test]
+fn god_rays_match_the_cpu_over_a_colour_and_over_a_sky() -> Result<()> {
+    for antialias in [1, 2] {
+        parity(&beams_scene(antialias)?, "god rays over a colour")?;
+    }
+    let mut sky = beams_scene(2)?;
+    sky.background = None;
+    let texels = [[Vec3::new(1.5, 1.2, 0.9); 4], [Vec3::new(0.1, 0.1, 0.2); 4]].concat();
+    let map = supermotion_3d::EnvMap::from_texels(4, 2, texels)?;
+    sky.env_map = Some(Arc::new(map));
+    sky.background_environment = true;
+    parity(&sky, "god rays over a sky")
+}
+
+#[test]
+fn shaped_bokeh_matches_the_cpu() -> Result<()> {
+    let mut scene = Scene::default();
+    scene.environment = Environment::None;
+    scene.camera.position = Vec3::new(0.0, 0.0, 5.0);
+    scene.background = Some(Vec4::new(0.02, 0.02, 0.03, 1.0));
+    let mut white = material(Vec4::new(1.0, 0.9, 0.6, 1.0), 0.0, 1.0);
+    white.unlit = true;
+    scene.objects = vec![mesh("sphere", &[0.4], Mat4::IDENTITY, white)?];
+    let mut dof = Dof::default();
+    dof.focus_distance = 1.0;
+    dof.aperture = 4.0;
+    dof.max_blur = 0.08;
+    dof.blades = 5;
+    dof.blade_rotation = 0.4;
+    dof.squeeze = 1.6;
+    scene.dof = Some(dof);
+    let mut round = scene.clone();
+    if let Some(dof) = &mut round.dof {
+        dof.blades = 0;
+        dof.squeeze = 1.0;
+    }
+    if let Some((device, queue)) = device() {
+        let renderer = Arc::new(GpuRenderer::new(&device, &queue)?);
+        let shaped = renderer.encode_and_submit(&scene, 240, 180)?.read(&device, &queue)?;
+        let plain = renderer.encode_and_submit(&round, 240, 180)?.read(&device, &queue)?;
+        assert_ne!(shaped.rgba, plain.rgba, "the blades reach the shader");
+    }
+    parity(&scene, "shaped bokeh")
 }

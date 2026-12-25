@@ -21,6 +21,7 @@ mod obj;
 mod parallel;
 mod ply;
 mod raster;
+mod rays;
 mod refraction;
 mod render;
 mod scene;
@@ -49,7 +50,7 @@ pub use mesh_files::load_model_asset_with;
 pub use model::{ClipInfo, ClipLayer, ModelAsset, ModelInfo, Posing, Selector};
 pub use render::{Image, render, render_scenes};
 pub use scene::{
-    AlphaMode, Blending, Bloom, Camera, Dof, Environment, Fog, Instance, Light, LightKind, MAX_SHADER_BYTES,
+    AlphaMode, Blending, Bloom, Camera, Dof, Environment, Fog, GodRays, Instance, Light, LightKind, MAX_SHADER_BYTES,
     MAX_SHADER_UNIFORMS, Material, Mesh, MotionBlur, Object, Output, PostFx, Scene, ShaderMaterial, ShaderUniformKind,
     Ssao, Texture, TextureFilter, TextureWrap, ToneMapping, linear_to_srgb, srgb_color, srgb_to_linear,
 };

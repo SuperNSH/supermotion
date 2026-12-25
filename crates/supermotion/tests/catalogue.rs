@@ -28,6 +28,7 @@ const SETTING_TYPES: &[(&str, &str)] = &[
     ("bloom", "Bloom3D"),
     ("ssao", "Ssao3D"),
     ("dof", "Dof3D"),
+    ("godRays", "GodRays3D"),
     ("post", "PostFx3D"),
     ("motionBlur", "MotionBlur3D"),
     ("Camera3D", "Camera3D"),

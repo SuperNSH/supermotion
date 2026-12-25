@@ -1614,11 +1614,47 @@ pub struct Dof {
     pub focus_distance: f32,
     pub aperture: f32,
     pub max_blur: f32,
+    pub blades: u32,
+    pub blade_rotation: f32,
+    pub squeeze: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct GodRays {
+    pub position: Vec3,
+    pub intensity: f32,
+    pub decay: f32,
+    pub samples: u32,
+}
+
+impl Default for GodRays {
+    fn default() -> Self {
+        Self { position: Vec3::ZERO, intensity: 1.0, decay: 0.97, samples: 64 }
+    }
+}
+
+impl GodRays {
+    fn check(&self) -> Result<()> {
+        if !self.position.is_finite() {
+            return Err(Error::new("Scene3D: godRays position must be finite"));
+        }
+        if !(self.intensity.is_finite() && self.intensity >= 0.0) {
+            return Err(Error::new(format!("Scene3D: godRays intensity must be 0 or more, not {}", self.intensity)));
+        }
+        if !(0.0..=1.0).contains(&self.decay) {
+            return Err(Error::new(format!("Scene3D: godRays decay must be from 0 to 1, not {}", self.decay)));
+        }
+        if !(1..=256).contains(&self.samples) {
+            return Err(Error::new(format!("Scene3D: godRays samples must be from 1 to 256, not {}", self.samples)));
+        }
+        Ok(())
+    }
 }
 
 impl Default for Dof {
     fn default() -> Self {
-        Self { focus_distance: 5.0, aperture: 0.05, max_blur: 0.02 }
+        Self { focus_distance: 5.0, aperture: 0.05, max_blur: 0.02, blades: 0, blade_rotation: 0.0, squeeze: 1.0 }
     }
 }
 
@@ -1641,6 +1677,15 @@ impl Dof {
                 "Scene3D: dof maxBlur must be finite and from 0 to 0.1, not {}",
                 self.max_blur
             )));
+        }
+        if !(self.blades == 0 || (3..=16).contains(&self.blades)) {
+            return Err(Error::new(format!("Scene3D: dof blades must be 0 or from 3 to 16, not {}", self.blades)));
+        }
+        if !self.blade_rotation.is_finite() {
+            return Err(Error::new("Scene3D: dof bladeRotation must be a finite number"));
+        }
+        if !(1.0..=4.0).contains(&self.squeeze) {
+            return Err(Error::new(format!("Scene3D: dof squeeze must be from 1 to 4, not {}", self.squeeze)));
         }
         Ok(())
     }
@@ -1815,6 +1860,7 @@ pub struct Scene {
     pub bloom: Option<Bloom>,
     pub ssao: Option<Ssao>,
     pub dof: Option<Dof>,
+    pub god_rays: Option<GodRays>,
     pub post: Option<PostFx>,
     pub motion_blur: Option<MotionBlur>,
     pub output: Output,
@@ -1843,6 +1889,7 @@ impl Default for Scene {
             bloom: None,
             ssao: None,
             dof: None,
+            god_rays: None,
             post: None,
             motion_blur: None,
             output: Output::Color,
@@ -1863,6 +1910,14 @@ impl Scene {
                 "Scene3D: backgroundBlurriness must be from 0 to 1, not {}",
                 self.background_blurriness
             )));
+        }
+        if let Some(rays) = self.god_rays {
+            rays.check()?;
+            if self.background.is_none() && !(self.background_environment && self.env_map.is_some()) {
+                return Err(Error::new(
+                    "Scene3D: godRays needs a background colour or background=\"environment\" to make beams",
+                ));
+            }
         }
         Ok(())
     }

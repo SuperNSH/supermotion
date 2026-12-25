@@ -1,0 +1,170 @@
+use wgpu::util::DeviceExt;
+
+use super::{RADIANCE, TONE_BYTES};
+use crate::rays::{Beam, GLOW_RADIUS};
+
+pub(super) const RAYS_BYTES: usize = 32;
+
+pub(super) fn uniform(beam: Beam) -> [u8; RAYS_BYTES] {
+    let words = [
+        beam.light.x.to_bits(),
+        beam.light.y.to_bits(),
+        beam.strength.to_bits(),
+        beam.decay.to_bits(),
+        beam.samples,
+        GLOW_RADIUS.to_bits(),
+        0,
+        0,
+    ];
+    let mut out = [0u8; RAYS_BYTES];
+    for (bytes, word) in out.as_chunks_mut::<4>().0.iter_mut().zip(words) {
+        *bytes = word.to_le_bytes();
+    }
+    out
+}
+
+pub(super) struct RayPasses {
+    layout: wgpu::BindGroupLayout,
+    add_layout: wgpu::BindGroupLayout,
+    march: wgpu::RenderPipeline,
+    add: wgpu::RenderPipeline,
+}
+
+impl RayPasses {
+    pub(super) fn new(device: &wgpu::Device, env_layout: &wgpu::BindGroupLayout) -> Self {
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("supermotion-3d god rays"),
+            source: wgpu::ShaderSource::Wgsl(concat!(include_str!("tone.wgsl"), include_str!("rays.wgsl")).into()),
+        });
+        let entry = |binding, ty| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty,
+            count: None,
+        };
+        let buffer = wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Uniform,
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        };
+        let texture = wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+            view_dimension: wgpu::TextureViewDimension::D2,
+            multisampled: false,
+        };
+        let group_layout = |entries: &[wgpu::BindGroupLayoutEntry]| {
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("supermotion-3d god rays"),
+                entries,
+            })
+        };
+        let layout = group_layout(&[entry(0, buffer), entry(1, texture), entry(4, buffer)]);
+        let add_layout = group_layout(&[entry(5, texture)]);
+        let pipeline = |groups: &[Option<&wgpu::BindGroupLayout>], entry_point, blend| {
+            let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("supermotion-3d god rays"),
+                bind_group_layouts: groups,
+                immediate_size: 0,
+            });
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("supermotion-3d god rays"),
+                layout: Some(&pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &module,
+                    entry_point: Some("vs_main"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &module,
+                    entry_point: Some(entry_point),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: RADIANCE,
+                        blend,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let over = wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            },
+            alpha: wgpu::BlendComponent::OVER,
+        };
+        let march = pipeline(&[Some(&layout), Some(env_layout)], "fs_rays", None);
+        let add = pipeline(&[Some(&add_layout)], "fs_rays_add", Some(over));
+        Self { layout, add_layout, march, add }
+    }
+
+    pub(super) fn encode(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        (tone, rays): &([u8; TONE_BYTES], [u8; RAYS_BYTES]),
+        env: &wgpu::BindGroup,
+        radiance: &wgpu::TextureView,
+        beams: &wgpu::TextureView,
+    ) {
+        let buffer = |contents: &[u8]| {
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("supermotion-3d god rays"),
+                contents,
+                usage: wgpu::BufferUsages::UNIFORM,
+            })
+        };
+        let (tone, rays) = (buffer(tone), buffer(rays));
+        let group = |layout, entries: &[wgpu::BindGroupEntry<'_>]| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("supermotion-3d god rays"),
+                layout,
+                entries,
+            })
+        };
+        let march = group(
+            &self.layout,
+            &[
+                wgpu::BindGroupEntry { binding: 0, resource: tone.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(radiance) },
+                wgpu::BindGroupEntry { binding: 4, resource: rays.as_entire_binding() },
+            ],
+        );
+        let add = group(
+            &self.add_layout,
+            &[wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(beams) }],
+        );
+        let passes = [
+            (beams, &self.march, &march, Some(env), wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)),
+            (radiance, &self.add, &add, None, wgpu::LoadOp::Load),
+        ];
+        for (view, pipeline, group, env, load) in passes {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("supermotion-3d god rays"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load, store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, group, &[]);
+            if let Some(env) = env {
+                pass.set_bind_group(1, env, &[]);
+            }
+            pass.draw(0..3, 0..1);
+        }
+    }
+}

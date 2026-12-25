@@ -374,6 +374,7 @@ export type Scene3DDesc = {
   bloom?: Bloom3D | null;
   ssao?: Ssao3D | boolean | null;
   dof?: Dof3D | null;
+  godRays?: GodRays3D | null;
   post?: PostFx3D | null;
   motionBlur?: MotionBlur3D | null;
   lights?: LightDesc3D[];
@@ -412,7 +413,15 @@ export type Fog3D =
 export type Bloom3D = { threshold?: number; intensity?: number; radius?: number };
 
 export type Ssao3D = { radius?: number; intensity?: number; bias?: number };
-export type Dof3D = { focusDistance?: number; aperture?: number; maxBlur?: number };
+export type Dof3D = {
+  focusDistance?: number;
+  aperture?: number;
+  maxBlur?: number;
+  blades?: number;
+  bladeRotation?: number;
+  squeeze?: number;
+};
+export type GodRays3D = { position: Vec3; intensity?: number; decay?: number; samples?: number };
 export type MotionBlur3D = { samples?: number; shutterAngle?: number };
 export type PostFx3D = {
   vignette?: number;
@@ -453,6 +462,7 @@ type SceneValues = {
   bloom?: Bloom3D | null;
   ssao?: Ssao3D | boolean | null;
   dof?: Dof3D | null;
+  godRays?: GodRays3D | null;
   post?: PostFx3D | null;
   motionBlur?: MotionBlur3D | null;
 };
@@ -1328,6 +1338,7 @@ function normalizeSceneDesc(desc: Scene3DDesc, size?: PictureSize): Record<strin
     bloom: desc.bloom === null ? null : bloomJson(component, desc.bloom),
     ssao: ssaoJson(component, desc.ssao),
     dof: dofJson(component, desc.dof, desc.camera, size),
+    godRays: godRaysJson(component, desc.godRays),
     post: desc.post === null ? null : postJson(component, desc.post),
     lights,
     objects,
@@ -1663,6 +1674,9 @@ function dofJson(
     focusDistance: optionalFinite(component, "dof focusDistance", dof.focusDistance),
     aperture: optionalFinite(component, "dof aperture", dof.aperture),
     maxBlur: optionalFinite(component, "dof maxBlur", dof.maxBlur),
+    blades: optionalFinite(component, "dof blades", dof.blades),
+    bladeRotation: optionalFinite(component, "dof bladeRotation", dof.bladeRotation),
+    squeeze: optionalFinite(component, "dof squeeze", dof.squeeze),
   };
   if (lens === undefined || size === undefined) return out;
   if (out.aperture !== null) throw new Error("dof: give aperture or camera.fStop, not both");
@@ -1674,6 +1688,16 @@ function dofJson(
   const maxBlur = out.maxBlur ?? DEFAULT_MAX_BLUR;
   out.aperture = maxBlur > 0 ? focal ** 2 / (2 * fStop * (focus - focal) * sensorHeight * maxBlur) : 0;
   return out;
+}
+
+function godRaysJson(component: string, rays: GodRays3D | null | undefined): Record<string, unknown> | null {
+  if (rays === undefined || rays === null) return null;
+  return {
+    position: vec3(component, "godRays position", rays.position),
+    intensity: optionalFinite(component, "godRays intensity", rays.intensity),
+    decay: optionalFinite(component, "godRays decay", rays.decay),
+    samples: optionalFinite(component, "godRays samples", rays.samples),
+  };
 }
 
 function postJson(component: string, post: PostFx3D | null | undefined): Record<string, unknown> | null {
@@ -2180,13 +2204,15 @@ function createSceneDescriptor(values: SceneValues, emitters: Emit[], revision: 
     const ssao = `"ssao":${JSON.stringify(ssaoJson(component, values.ssao))},`;
     const lensDof = dofJson(component, values.dof, values.camera, values);
     const dof = values.dof === undefined ? "" : `"dof":${JSON.stringify(lensDof)},`;
+    const godRays =
+      values.godRays === undefined ? "" : `"godRays":${JSON.stringify(godRaysJson(component, values.godRays))},`;
     const post = values.post === undefined ? "" : `"post":${JSON.stringify(postJson(component, values.post))},`;
     const picture = outputJson(component, values.output);
     const output = picture === null ? "" : `"output":${JSON.stringify(picture)},`;
     const lights: string[] = [];
     const objects: string[] = [];
     for (let i = 0; i < emitters.length; i++) emitters[i](IDENTITY, lights, objects, 0);
-    return `{"camera":${camera},${envRotation}${backgroundRotation}${backgroundBlurriness}${ssao}${dof}${post}${output}${fields}${settings},"lights":[${lights.join(",")}],"objects":[${objects.join(",")}]}`;
+    return `{"camera":${camera},${envRotation}${backgroundRotation}${backgroundBlurriness}${ssao}${dof}${godRays}${post}${output}${fields}${settings},"lights":[${lights.join(",")}],"objects":[${objects.join(",")}]}`;
   };
   return (): string | string[] => {
     void revision();
