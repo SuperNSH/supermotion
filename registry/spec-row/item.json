@@ -1,0 +1,33 @@
+{
+  "$schema": "https://ui.shadcn.com/schema/registry-item.json",
+  "name": "spec-row",
+  "type": "registry:component",
+  "title": "Spec row",
+  "description": "Icons with numbers, such as beds, baths and floor size.",
+  "files": [
+    {
+      "path": "spec-row.tsx",
+      "type": "registry:component"
+    }
+  ],
+  "registryDependencies": [],
+  "meta": {
+    "version": "1.0.0",
+    "license": "MIT",
+    "maintainer": "supermotion",
+    "released": "2026-12-24",
+    "engine": "0.1.0",
+    "plain": [
+      "beds and baths",
+      "house details with icons",
+      "key facts in a row",
+      "size and rooms"
+    ],
+    "technical": [
+      "spec strip",
+      "feature icons",
+      "property specs"
+    ],
+    "example": "<SpecRow specs={[{ icon: \"bed\", value: 3, label: \"Beds\" }, { icon: \"bath\", value: 2, label: \"Baths\" }, { icon: \"area\", value: 120, label: \"m²\" }]} />"
+  }
+}

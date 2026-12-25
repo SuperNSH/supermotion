@@ -1,0 +1,33 @@
+{
+  "$schema": "https://ui.shadcn.com/schema/registry-item.json",
+  "name": "photo-grid",
+  "type": "registry:component",
+  "title": "Photo grid",
+  "description": "A collage of 2 to 6 photos that rearranges between layouts.",
+  "files": [
+    {
+      "path": "photo-grid.tsx",
+      "type": "registry:component"
+    }
+  ],
+  "registryDependencies": [],
+  "meta": {
+    "version": "1.0.0",
+    "license": "MIT",
+    "maintainer": "supermotion",
+    "released": "2026-12-24",
+    "engine": "0.1.0",
+    "plain": [
+      "photo collage",
+      "show several pictures at once",
+      "pictures that move around",
+      "holiday photo wall"
+    ],
+    "technical": [
+      "collage",
+      "mosaic layout",
+      "contact sheet"
+    ],
+    "example": "<PhotoGrid photos={[\"data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='800' height='600'><rect width='800' height='600' fill='skyblue'/><circle cx='600' cy='170' r='80' fill='gold'/><path d='M0 600L260 300L520 600zM300 600L560 360L800 600z' fill='darkslategray'/></svg>\", \"data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='800' height='600'><rect width='800' height='600' fill='salmon'/><circle cx='600' cy='170' r='80' fill='gold'/><path d='M0 600L260 300L520 600zM300 600L560 360L800 600z' fill='darkslategray'/></svg>\", \"data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='800' height='600'><rect width='800' height='600' fill='seagreen'/><circle cx='600' cy='170' r='80' fill='gold'/><path d='M0 600L260 300L520 600zM300 600L560 360L800 600z' fill='darkslategray'/></svg>\"]} caption=\"Summer\" />"
+  }
+}

@@ -77,6 +77,11 @@ Limits: `Icon` takes `path` or `svg` (no icon library is bundled). `ListReveal` 
 | `keystroke` | `import { Keystroke } from "./components/keystroke"` | Keys pressed one after another: `keys` (1 to 5, at most 10 characters each), `label?, theme?, durationInFrames?`. |
 | `cta-lockup` | `import { CtaLockup } from "./components/cta-lockup"` | Full-frame ending with a button, the link and its QR code: `label, url, title?, theme?, durationInFrames?`. |
 | `progress-chapters` | `import { ProgressChapters } from "./components/progress-chapters"` | Progress bar split into chapters: `chapters` (1 to 8 of {label, from}, the first from 0), `theme?, durationInFrames?`. |
+| `price-tag` | `import { PriceTag } from "./components/price-tag"` | The old price is struck through, then the new one pops: `price` (at most 14 characters), `was?, label?, theme?, durationInFrames?`. |
+| `sale-burst` | `import { SaleBurst } from "./components/sale-burst"` | Discount badge at the top: `text` (at most 10 characters), `caption?` (at most 18 characters, not on `corner`)`, variant? = starburst\|ribbon\|corner, theme?, durationInFrames?`. |
+| `photo-card` | `import { PhotoCard } from "./components/photo-card"` | Photo with a caption and a slow zoom: `src, caption?, variant? = polaroid\|frame, tilt?` (-15 to 15)`, theme?, durationInFrames?`. |
+| `photo-grid` | `import { PhotoGrid } from "./components/photo-grid"` | Collage that moves between three layouts (two photos: side by side and stacked): `photos` (2 to 6), `caption?, everyFrames? = 45, theme?, durationInFrames?`. |
+| `spec-row` | `import { SpecRow } from "./components/spec-row"` | Icons with numbers: `specs` (1 to 5 of {value, label, icon? = bed\|bath\|area\|car\|calendar\|pin, path?}), `theme?, durationInFrames?`. |
 
 ### Sizes: `useUnit()`
 
