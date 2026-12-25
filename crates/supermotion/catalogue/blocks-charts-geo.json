@@ -1582,5 +1582,95 @@
     "technical": ["stat callout", "kpi counter"],
     "related": ["rating-stars"],
     "example": "<BigStat value={98} suffix=\"%\" label=\"of builds pass\" change={12} />"
+  },
+  {
+    "name": "stage-3d",
+    "kind": "component",
+    "one_line": "Registry item: a studio floor, soft shadow and lights for showing off a 3D object.",
+    "plain": ["product shot with a floor", "studio for my 3d object", "object standing with a shadow", "show off a model"],
+    "technical": ["studio lighting", "contact shadow"],
+    "related": ["float-3d", "sparkles-3d", "Scene3D", "ContactShadows3D"],
+    "example": "<Stage3D><Mesh geometry=\"box\" position={[0, 0.5, 0]} /></Stage3D>"
+  },
+  {
+    "name": "float-3d",
+    "kind": "component",
+    "one_line": "Registry item: make a 3D object hover and tilt gently, on a loop.",
+    "plain": ["make it float", "hovering object", "gentle bobbing motion", "idle movement"],
+    "technical": ["idle animation", "seamless loop"],
+    "related": ["stage-3d", "Group3D"],
+    "example": "<Float3D lift={0.2}><Mesh geometry=\"box\" /></Float3D>"
+  },
+  {
+    "name": "sparkles-3d",
+    "kind": "component",
+    "one_line": "Registry item: stars twinkling around a 3D object.",
+    "plain": ["sparkles around it", "twinkling stars", "make it shine", "glitter effect"],
+    "technical": ["particle twinkle", "point sprites"],
+    "related": ["stage-3d", "Points3D"],
+    "example": "<Sparkles3D radius={1.4} />"
+  },
+  {
+    "name": "WordCloud",
+    "kind": "component",
+    "one_line": "Words sized by their value and packed from the middle without overlapping",
+    "plain": ["bigger words matter more", "cloud made of words", "most used words picture", "show popular words big", "survey answers as words"],
+    "technical": ["tag cloud", "spiral layout"],
+    "related": ["BubbleChart", "Treemap", "BarChart"],
+    "example": "<WordCloud words={[{text:\"video\",value:40},{text:\"render\",value:25}]} seed={1} />"
+  },
+  {
+    "name": "BubbleChart",
+    "kind": "component",
+    "one_line": "Circles whose areas follow the values, packed so they touch without overlapping",
+    "plain": ["circles sized by amount", "bubbles showing how much", "bigger circle for bigger number", "compare sizes with round shapes"],
+    "technical": ["circle packing"],
+    "related": ["WordCloud", "Treemap", "PieChart"],
+    "example": "<BubbleChart data={[{label:\"Docs\",value:30},{label:\"Media\",value:70}]} />"
+  },
+  {
+    "name": "AreaBetween",
+    "kind": "component",
+    "one_line": "Shades the area under a curve or between two curves, or fills it with bars",
+    "plain": ["shade under the curve", "colour the gap between lines", "add up area with bars", "show what an integral is"],
+    "technical": ["area between curves", "riemann sum", "definite integral"],
+    "related": ["FunctionPlot", "AreaChart", "ImplicitPlot"],
+    "example": "<AreaBetween fn={(x) => Math.sin(x)} interval={[0, 3.14]} bars={12} />"
+  },
+  {
+    "name": "ImplicitPlot",
+    "kind": "component",
+    "one_line": "Draws the curve where a formula of x and y equals a value, with several levels as contours",
+    "plain": ["draw a circle from its equation", "graph an equation", "lines of equal height", "draw a graph"],
+    "technical": ["isoline", "contour levels", "marching squares"],
+    "related": ["FunctionPlot", "ParametricPlot", "VectorField"],
+    "example": "<ImplicitPlot fn={(x, y) => x * x + y * y} levels={[1, 4, 9]} />"
+  },
+  {
+    "name": "AngleMarker",
+    "kind": "component",
+    "one_line": "Marks the angle between two lines with an arc and degrees, or a square for a right angle",
+    "plain": ["mark an angle", "show how many degrees", "right angle square mark", "geometry corner label"],
+    "technical": ["right-angle mark", "angle arc"],
+    "related": ["NumberLine", "PlaneTransform", "FunctionPlot"],
+    "example": "<AngleMarker vertex={[100, 500]} from={[600, 500]} to={[450, 150]} />"
+  },
+  {
+    "name": "PlaneTransform",
+    "kind": "component",
+    "one_line": "A grid and vectors that bend into the shape a 2x2 matrix gives them",
+    "plain": ["bend the grid", "show what a matrix does", "rotate and shear a grid", "arrows moving with the grid"],
+    "technical": ["linear transformation", "2x2 matrix", "basis vectors"],
+    "related": ["Matrix", "VectorField", "AngleMarker"],
+    "example": "<PlaneTransform matrix={[[1, 1], [0, 1]]} vectors={[{ x: 1, y: 2, label: \"v\" }]} />"
+  },
+  {
+    "name": "contribution-grid",
+    "kind": "component",
+    "one_line": "A calendar of activity squares, one column per week.",
+    "plain": ["calendar of activity squares", "days i was active", "green squares for a year", "show a daily habit streak"],
+    "technical": ["contribution graph", "calendar heatmap"],
+    "related": ["Heatmap", "big-stat", "rating-stars"],
+    "example": "<ContributionGrid start=\"2026-01-01\" title=\"This year\" values={Array.from({ length: 365 }, (_, day) => (day * 7) % 11)} />"
   }
 ]

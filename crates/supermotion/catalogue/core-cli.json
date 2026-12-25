@@ -1249,5 +1249,32 @@
     "technical": ["point tracking", "motion tracking", "lucas-kanade"],
     "related": ["useTrackedPoint", "Video"],
     "example": "supermotion prep track clip.mp4 --point 640,360 -o pin.json"
+  },
+  {
+    "name": "previewBaker",
+    "kind": "function",
+    "one_line": "Lets the preview window bake through its 3D helper.",
+    "plain": ["bake in the preview", "see falling blocks while editing", "preview a saved simulation", "simulation in the live window"],
+    "technical": ["preview-3d bake op", "live preview baking"],
+    "related": ["useBake", "createPreview3dClient"],
+    "example": "const bake = previewBaker();"
+  },
+  {
+    "name": "cli:lipsync",
+    "kind": "cli",
+    "one_line": "Writes the mouth shapes heard in an English voice file, using Rhubarb Lip Sync.",
+    "plain": ["lip sync from a recording", "match mouth to my voice", "mouth shapes from audio", "make the mouth follow the sound"],
+    "technical": ["forced lip sync", "viseme", "rhubarb lip sync"],
+    "related": ["mouthWeights", "visemes", "cli:transcribe"],
+    "example": "supermotion lipsync vo.wav -o cues.json"
+  },
+  {
+    "name": "cli:handout",
+    "kind": "cli",
+    "one_line": "Save chosen moments of a video as a PDF, one page each",
+    "plain": ["save slides as a pdf", "make a pdf from my video", "print moments of the video", "pdf handout for a meeting", "send the key frames as pages"],
+    "technical": ["pdf export", "keyframe stills"],
+    "related": ["cli:still", "cli:strip"],
+    "example": "supermotion handout main.tsx --at 2s,5s,9s -o deck.pdf"
   }
 ]

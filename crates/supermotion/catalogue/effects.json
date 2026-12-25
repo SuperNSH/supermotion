@@ -102,8 +102,8 @@
     "name": "Effects",
     "kind": "component",
     "one_line": "Applies a chain of Fx effects to its children, optionally split at a position (number or function) so only one side is processed.",
-    "plain": ["put a filter on a video", "stack several filters together", "before and after split screen", "change how the footage looks"],
-    "technical": ["effect chain", "post processing", "split view comparison"],
+    "plain": ["put a filter on a video", "stack several filters together", "before and after split screen", "change how the footage looks", "glow that looks like real light", "brighter natural blur", "no muddy blur colours", "realistic glowing light"],
+    "technical": ["effect chain", "post processing", "split view comparison", "linear-light blending", "gamma correct blur"],
     "related": ["Fx", "Loupe", "Layer"],
     "example": "<Effects chain={[Fx.vignette(), Fx.grain()]} split={0.5} splitSide=\"left\"><Video src=\"clip.mp4\" /></Effects>"
   },
@@ -353,9 +353,9 @@
   {
     "name": "Fx.lut",
     "kind": "effect",
-    "one_line": "Applies a .cube colour lookup table (1D or 3D) with intensity 0 to 1.",
-    "plain": ["movie colour look from file", "apply my cube file", "hollywood colour preset", "match the client colour look"],
-    "technical": ["lut", "color grading"],
+    "one_line": "Applies a .cube colour lookup table (1D, or 3D up to 65 a side at full size).",
+    "plain": ["movie colour look from file", "apply my cube file", "hollywood colour preset", "match the client colour look", "sharp film look lut", "33 point colour preset"],
+    "technical": ["lut", "color grading", "3d lut", "cube file"],
     "related": ["Fx.levels", "Fx.vibrance", "Fx.duotone"],
     "example": "<Effects chain={[Fx.lut({ cube: cubeText, intensity: 0.8 })]}>{children}</Effects>"
   },
@@ -588,8 +588,8 @@
     "name": "Lottie",
     "kind": "component",
     "one_line": "Plays a Lottie animation (JSON or .lottie) from a src URL or a data object, locked to the video clock. Supports slots, text, colours and segments.",
-    "plain": ["play an after effects export", "add an animated icon file", "use a lottiefiles animation", "animated illustration from designer"],
-    "technical": ["lottie player", "bodymovin", "dotlottie"],
+    "plain": ["play an after effects export", "add an animated icon file", "use a lottiefiles animation", "animated illustration from designer", "after effects bevel in animation", "gradient on imported animation", "glossy layer from after effects", "raised edge on lottie"],
+    "technical": ["lottie player", "bodymovin", "dotlottie", "layer styles", "bevel and emboss", "gradient overlay"],
     "related": ["getLottieInfo", "useLottieInfo"],
     "example": "<Lottie src=\"loader.json\" loop style={{ width: 300, height: 300 }} />"
   },
@@ -714,8 +714,8 @@
     "name": "Video",
     "kind": "component",
     "one_line": "Plays a video file frame-locked to the composition clock, with trim, speed, reverse, freeze, loop, resize and tone mapping.",
-    "plain": ["put a video clip in", "cut the start of clip", "play footage in slow motion", "play clip backwards"],
-    "technical": ["video playback", "trim", "playback rate"],
+    "plain": ["put a video clip in", "cut the start of clip", "play footage in slow motion", "play clip backwards", "hdr clip looks washed out", "phone video looks too bright", "film look for hdr footage", "keep product colours in hdr", "show stored hdr numbers"],
+    "technical": ["video playback", "trim", "playback rate", "tone mapping", "aces", "khronos neutral", "pq", "hlg"],
     "related": ["AnimatedImage", "useMediaInfo", "Effects"],
     "example": "<Video src=\"assets/clip.mp4\" trimStart={1} trimEnd={4} playbackRate={0.5} />"
   },
@@ -1447,5 +1447,59 @@
     "technical": ["matte choke", "feather", "erode and dilate"],
     "related": ["Fx.key", "Fx.lumaKey"],
     "example": "<Effects chain={[Fx.key(), Fx.matteChoke({ shrink: 1, feather: 1 })]}>...</Effects>"
+  },
+  {
+    "name": "Fx.gradientMap",
+    "kind": "effect",
+    "one_line": "Recolour a layer by brightness with a row of colours.",
+    "plain": ["two tone photo", "three colour poster look", "recolour by light and dark", "dark to bright colours"],
+    "technical": ["gradient map", "tritone"],
+    "related": ["Fx.duotone", "Fx.tint"],
+    "example": "<Effects chain={[Fx.gradientMap([\"#000000\", \"#ff0066\", \"#ffffff\"])]}><Scene /></Effects>"
+  },
+  {
+    "name": "Fx.colorReplace",
+    "kind": "effect",
+    "one_line": "Swap one colour in a layer for another.",
+    "plain": ["change one colour", "recolour the red shirt", "replace a colour", "turn blue into green"],
+    "technical": ["colour replace", "hue substitution"],
+    "related": ["Fx.hsl", "Fx.key"],
+    "example": "<Effects chain={[Fx.colorReplace({ from: \"#c04040\", to: \"#4040c0\" })]}><Scene /></Effects>"
+  },
+  {
+    "name": "Fx.crosshatch",
+    "kind": "effect",
+    "one_line": "Draw a layer as a black and white pencil sketch.",
+    "plain": ["pencil sketch look", "hand drawn shading", "make it look sketched", "pen drawing filter"],
+    "technical": ["cross-hatch", "hatching shader"],
+    "related": ["Fx.edge", "Fx.halftone"],
+    "example": "<Effects chain={[Fx.crosshatch()]}><Scene /></Effects>"
+  },
+  {
+    "name": "Fx.kuwahara",
+    "kind": "effect",
+    "one_line": "Paint a layer in flat patches, like oil paint.",
+    "plain": ["oil painting", "make it look painted", "painterly photo filter", "smooth paint look"],
+    "technical": ["kuwahara filter", "edge preserving smoothing"],
+    "related": ["Fx.posterize"],
+    "example": "<Effects chain={[Fx.kuwahara(4)]}><Scene /></Effects>"
+  },
+  {
+    "name": "Fx.ascii",
+    "kind": "effect",
+    "one_line": "Redraw a layer as text characters.",
+    "plain": ["text art", "picture made of letters", "matrix terminal look", "typed characters picture"],
+    "technical": ["ascii art"],
+    "related": ["Fx.halftone", "Fx.pixelate"],
+    "example": "<Effects chain={[Fx.ascii({ cell: 10 })]}><Scene /></Effects>"
+  },
+  {
+    "name": "EchoTunnel",
+    "kind": "component",
+    "one_line": "Nest earlier frames of a layer inside each other, like an endless tunnel.",
+    "plain": ["endless mirror tunnel", "picture inside a picture tunnel", "spiral of copies", "repeat shrinking into the middle"],
+    "technical": ["video feedback", "echo"],
+    "related": ["Trail", "MotionBlurTrail"],
+    "example": "<EchoTunnel copies={8} lag={2} scale={0.92} rotate={3}>{() => <Scene />}</EchoTunnel>"
   }
 ]

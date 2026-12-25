@@ -3891,8 +3891,8 @@
     "name": "Scene3D.quality",
     "kind": "setting",
     "one_line": "Render a 3D scene in slower realistic mode with bounced light and real glass.",
-    "plain": ["realistic render", "ray traced", "bounced light", "real glass", "photo like 3d"],
-    "technical": ["path tracing", "global illumination", "monte carlo"],
+    "plain": ["realistic render", "ray traced", "bounced light", "real glass", "photo like 3d", "remove grain from 3d render", "clean up noisy render", "smooth speckles", "less noise in realistic mode", "fix grainy 3d", "light focused through glass", "bright spot under glass ball", "glass light patterns", "realistic glass shadow", "lens focusing light"],
+    "technical": ["path tracing", "global illumination", "monte carlo", "denoise", "edge-aware a-trous filter", "denoising", "caustics", "photon mapping"],
     "related": ["Scene3D", "Light"],
     "example": "<Scene3D width={1920} height={1080} camera={{ position: [0, 1, 5], target: [0, 0, 0], fov: 35 }} quality={{ mode: \"path\", samples: 64 }}><Mesh geometry=\"box\" /></Scene3D>"
   },
@@ -3908,18 +3908,18 @@
   {
     "name": "useBake",
     "kind": "function",
-    "one_line": "Reads a simulation the composition declares in bakes and runs before frame 0: poses, instances and events.",
-    "plain": ["save a simulation", "things that pile up", "same motion every time", "sound when something hits", "slow effect, render once", "many falling boxes", "play back a simulation", "copies that follow physics", "play a sound on impact", "know when things collide", "sync audio to the motion", "run the motion once"],
-    "technical": ["bake", "baked track", "simulation cache", "event list", "deterministic replay", "baked pose track", "collision events"],
+    "one_line": "Reads a simulation the composition baked before frame 0: poses, 2D rows, points, triangles, pictures and events.",
+    "plain": ["save a simulation", "things that pile up", "same motion every time", "sound when something hits", "slow effect, render once", "many falling boxes", "play back a simulation", "copies that follow physics", "play a sound on impact", "know when things collide", "sync audio to the motion", "run the motion once", "move views with a simulation", "flat things that pile up", "2d falling balls", "positions from a saved motion"],
+    "technical": ["bake", "baked track", "simulation cache", "event list", "deterministic replay", "baked pose track", "collision events", "keyframe table", "baked vertex positions", "baked mesh topology"],
     "related": ["Composition", "Mesh", "Audio", "Sequence"],
     "example": "const pile = useBake(\"pile\"); const hits = pile.events({ kind: \"hit\" });"
   },
   {
     "name": "physics",
     "kind": "function",
-    "one_line": "Rigid bodies that fall, collide and pile up, baked once and replayed.",
-    "plain": ["things fall and pile up", "make objects drop and bounce", "dominoes falling over", "boxes collide and tumble", "real looking gravity", "sound when things hit", "clack on every bounce", "play sound on impact", "time effects to collisions", "swinging pendulum", "door that swings open", "chain or rope tie", "spinning wheel with motor", "push things with a paddle", "object that moves on rails", "sweep the pile away", "animated object hits others", "sounds for flat collisions", "clicks timed to flat impacts", "collision times in screen pixels", "two dimensional hit timing", "bounce off each other"],
-    "technical": ["rigid body", "collision", "gravity", "restitution", "friction", "continuous collision detection", "rapier", "contact event", "collision event", "closing speed", "joint", "hinge", "constraint", "motor", "kinematic body", "keyframed collider", "2d rigid body", "planar constraint"],
+    "one_line": "Things that fall, collide, hang, tear and drive, worked out once and replayed: rigid bodies, cloth, ropes, jellies, balloons, wind and vehicles.",
+    "plain": ["things fall and pile up", "make objects drop and bounce", "dominoes falling over", "boxes collide and tumble", "real looking gravity", "sound when things hit", "clack on every bounce", "play sound on impact", "time effects to collisions", "swinging pendulum", "door that swings open", "chain or rope tie", "spinning wheel with motor", "push things with a paddle", "object that moves on rails", "sweep the pile away", "animated object hits others", "sounds for flat collisions", "clicks timed to flat impacts", "collision times in screen pixels", "two dimensional hit timing", "bounce off each other", "cloth that drapes", "hanging curtain or tablecloth", "wobbly jelly button", "rope with a weight", "squishy cube that bounces", "ripping cloth", "banner tears apart", "fabric rips in two", "bouncy beach ball", "inflated balloon that squashes", "flag flapping in the wind", "waving flag or curtain", "blow things around", "gusty breeze on cloth", "leaves carried by the wind", "ragdoll", "floppy body falls down stairs", "robot arm", "limbs that stay attached", "body tumbling", "arm reaches for a point", "robot arm moves to target", "hand follows a path", "make the arm point there", "reaching robot", "car driving over bumps", "drive a car", "truck on a road", "car that bounces on springs", "wheels that turn", "hold still then fall", "drop it later", "stay until it is hit", "fall apart on cue", "make my model fall", "drop a 3d model", "models bump into each other", "use a model's shape"],
+    "technical": ["rigid body", "collision", "gravity", "restitution", "friction", "continuous collision detection", "rapier", "contact event", "collision event", "closing speed", "joint", "hinge", "constraint", "motor", "kinematic body", "keyframed collider", "2d rigid body", "planar constraint", "soft body", "cloth simulation", "mass spring system", "pinned particles", "cloth tearing", "tear strain", "volume preservation", "pressure soft body", "wind field", "aerodynamic drag", "articulated joint", "multibody", "ragdoll", "inverse kinematics", "end effector", "ik", "ray cast vehicle", "suspension", "vehicle controller", "delayed activation", "fixed to dynamic", "convex hull collider", "mesh collider"],
     "related": ["useBake", "Mesh.baked", "Audio"],
     "example": "bakes={() => ({ pile: physics({ ground: true, bodies: { ball: { shape: \"sphere\", radius: 0.5, positions: [0, 3, 0] } } }) })}"
   },
@@ -4187,9 +4187,9 @@
   {
     "name": "Mesh.reach",
     "kind": "setting",
-    "one_line": "Bends a character's arm or leg so a hand or foot lands on a point.",
-    "plain": ["hand grabs an object", "character points at something", "feet stay above the floor", "arm reaches for a button"],
-    "technical": ["inverse kinematics", "two-bone ik", "pole target"],
+    "one_line": "Bends an arm or leg, or with chain a longer run of bones, so its end lands on a point.",
+    "plain": ["hand grabs an object", "character points at something", "feet stay above the floor", "arm reaches for a button", "bend a whole tail to point", "tentacle grabs something", "curl the arm and body", "reach with many joints", "snake neck follows target"],
+    "technical": ["inverse kinematics", "two-bone ik", "pole target", "ik chain", "cyclic coordinate descent", "ccd", "multi bone ik"],
     "related": ["Mesh.lookAt", "twoBone", "useModelInfo"],
     "example": "<Mesh src=\"hero.glb\" reach={[{ end: \"LeftHand\", target: [0.4, 1.2, 0.6] }]} />"
   },
@@ -4300,5 +4300,239 @@
     "technical": ["path offset"],
     "related": ["Text3D.path", "Text3D"],
     "example": "<Text3D path={ring} pathOffset={frame() / 120}>AROUND</Text3D>"
+  },
+  {
+    "name": "shatter",
+    "kind": "function",
+    "one_line": "Cuts a card or pane into pieces that can fly apart.",
+    "plain": ["break glass", "shatter into pieces", "smash the screen", "break a card apart", "crack like a window"],
+    "technical": ["fracture", "voronoi cells", "convex pieces"],
+    "related": ["physics", "Extrude3D", "physics"],
+    "example": "const pieces = shatter({ width: 640, height: 360, pieces: 40, seed: 1, impact: [200, 120] });"
+  },
+  {
+    "name": "material.subsurface",
+    "kind": "setting",
+    "one_line": "Light that glows through wax, leaves, skin or jade",
+    "plain": ["waxy look", "leaf glow", "light through skin", "candle wax glow", "see light through thin parts"],
+    "technical": ["subsurface scattering", "sss", "wrap lighting", "translucency"],
+    "related": ["material.subsurfaceColor", "Light"],
+    "example": "<Mesh material={{ subsurface: 0.8, subsurfaceColor: \"#ff5533\" }} />"
+  },
+  {
+    "name": "material.subsurfaceColor",
+    "kind": "setting",
+    "one_line": "Colour of the light that passes through a waxy or thin surface",
+    "plain": ["colour of the glow", "red glow in skin", "green glow in leaves", "tint light through material"],
+    "technical": ["subsurface colour", "transmission tint"],
+    "related": ["material.subsurface"],
+    "example": "material={{ subsurface: 1, subsurfaceColor: \"#ff5533\" }}"
+  },
+  {
+    "name": "Mesh.fur",
+    "kind": "setting",
+    "one_line": "Hair, grass or felt on a 3D shape",
+    "plain": ["make it hairy", "fluffy ball", "furry toy", "grass on the ground", "fuzzy surface"],
+    "technical": ["shell texturing", "fur shells"],
+    "related": ["Mesh", "Water3D"],
+    "example": "<Mesh geometry=\"sphere\" fur={{ length: 0.15, density: 64 }} />"
+  },
+  {
+    "name": "proceduralTexture",
+    "kind": "function",
+    "one_line": "Wood, marble, brick or concrete texture without an image file",
+    "plain": ["wood texture", "marble surface", "brick wall", "concrete floor", "texture without a picture file"],
+    "technical": ["seamless tiling texture"],
+    "related": ["Mesh", "svgTexture"],
+    "example": "<Mesh geometry=\"box\" material={{ map: proceduralTexture(\"wood\", { seed: 3 }) }} />"
+  },
+  {
+    "name": "LensFlare3D",
+    "kind": "component",
+    "one_line": "Lens flare that follows a light in a 3D scene",
+    "plain": ["lens flare", "sun glare in camera", "glowing dots across the picture", "light hits the camera", "movie sun flare"],
+    "technical": ["lens flare ghosts", "light-anchored flare"],
+    "related": ["Sprite3D", "Scene3D.godRays", "projectToScreen"],
+    "example": "<LensFlare3D light={[3, 2, -4]} camera={camera} width={1920} height={1080} />"
+  },
+  {
+    "name": "LensFlare3D.light",
+    "kind": "setting",
+    "one_line": "Where the flare light is in the 3D world",
+    "plain": ["where the flare comes from", "flare light position", "place the sun glare", "move the flare"],
+    "technical": ["light anchor point"],
+    "related": ["LensFlare3D"],
+    "example": "<LensFlare3D light={[3, 2, -4]} camera={camera} width={1920} height={1080} />"
+  },
+  {
+    "name": "LensFlare3D.camera",
+    "kind": "setting",
+    "one_line": "The camera of the scene the flare is in",
+    "plain": ["flare follows the camera", "camera used for flare", "keep flare lined up", "flare moves with view"],
+    "technical": ["screen-space projection"],
+    "related": ["LensFlare3D"],
+    "example": "<LensFlare3D light={[3, 2, -4]} camera={camera} width={1920} height={1080} />"
+  },
+  {
+    "name": "LensFlare3D.width",
+    "kind": "setting",
+    "one_line": "Width of the scene picture the flare is drawn in",
+    "plain": ["flare picture width", "how wide the scene is", "match flare to frame width", "flare frame size across"],
+    "technical": ["viewport width"],
+    "related": ["LensFlare3D"],
+    "example": "<LensFlare3D light={[3, 2, -4]} camera={camera} width={1920} height={1080} />"
+  },
+  {
+    "name": "LensFlare3D.height",
+    "kind": "setting",
+    "one_line": "Height of the scene picture, which sizes the flare",
+    "plain": ["flare picture height", "how tall the scene is", "match flare to frame height", "flare frame size down"],
+    "technical": ["viewport height"],
+    "related": ["LensFlare3D"],
+    "example": "<LensFlare3D light={[3, 2, -4]} camera={camera} width={1920} height={1080} />"
+  },
+  {
+    "name": "LensFlare3D.color",
+    "kind": "setting",
+    "one_line": "Tint of the lens flare",
+    "plain": ["flare colour", "warm or cold flare", "tint the glare", "blue lens flare"],
+    "technical": ["flare tint"],
+    "related": ["LensFlare3D"],
+    "example": "<LensFlare3D color=\"#9cc4ff\" light={[3, 2, -4]} camera={camera} width={1920} height={1080} />"
+  },
+  {
+    "name": "LensFlare3D.intensity",
+    "kind": "setting",
+    "one_line": "How strong the lens flare is",
+    "plain": ["flare strength", "fainter lens flare", "fade the glare", "turn flare down"],
+    "technical": ["flare opacity"],
+    "related": ["LensFlare3D"],
+    "example": "<LensFlare3D intensity={0.5} light={[3, 2, -4]} camera={camera} width={1920} height={1080} />"
+  },
+  {
+    "name": "Scene3D.lens",
+    "kind": "setting",
+    "one_line": "Fisheye, pincushion or Panini lens bend on a 3D scene",
+    "plain": ["fisheye camera", "bend the picture like a lens", "gopro look", "wide angle without stretched sides", "curved edges"],
+    "technical": ["barrel distortion", "pincushion distortion", "panini projection", "brown-conrady"],
+    "related": ["Scene3D", "Scene3D.camera"],
+    "example": "<Scene3D lens={{ type: \"radial\", k1: 0.2 }} width={1920} height={1080} camera={camera} />"
+  },
+  {
+    "name": "gridSim",
+    "kind": "function",
+    "one_line": "Water ripples, game of life, coral patterns or smoke, computed once",
+    "plain": ["water ripples", "rain drops on water", "rising smoke", "coral spot pattern", "game of life", "smoke around an object", "growing cell pattern", "ripples on a pond", "a wake behind a moving thing", "water surface effect"],
+    "technical": ["grid simulation", "wave equation", "cellular automaton", "reaction-diffusion", "gray-scott", "stable fluids", "ripple simulation"],
+    "related": ["useBake", "Img", "Smoke"],
+    "example": "bakes={{ ink: gridSim({ rule: \"smoke\", width: 320, height: 180, obstacles: [{ radius: 8, emit: 1, path: [{ frame: 0, position: [160, 165] }] }] }) }}"
+  },
+  {
+    "name": "Volume3D",
+    "kind": "component",
+    "one_line": "Cloud, smoke or fire in a lit box inside a 3D scene.",
+    "plain": ["clouds", "smoke", "fire", "flames", "fog puff", "steam rising", "campfire"],
+    "technical": ["volumetrics", "raymarching", "participating media"],
+    "related": ["Scene3D", "Water3D", "Light"],
+    "example": "<Volume3D kind=\"cloud\" size={[4, 2, 3]} density={1.2} seed={3} time={() => frame() / fps} />"
+  },
+  {
+    "name": "Camera3D.projection",
+    "kind": "setting",
+    "one_line": "\"equirect\" turns the camera into a 360 degree one; the picture is a 2:1 panorama.",
+    "plain": ["make a 360 video", "look all around", "panorama of the scene", "vr headset video", "360 video", "360 photo", "panorama", "vr video", "spherical video"],
+    "technical": ["equirectangular", "cubemap stitch"],
+    "related": ["Scene3D.camera"],
+    "example": "camera={{ position: [0, 1.6, 0], target: [0, 1.6, -1], projection: \"equirect\" }}"
+  },
+  {
+    "name": "Volume3D.kind",
+    "kind": "setting",
+    "one_line": "What fills the box: cloud, smoke or fire.",
+    "plain": ["cloud or fire", "make it smoke", "change to flames", "type of mist"],
+    "technical": ["medium type"],
+    "related": ["Volume3D"],
+    "example": "<Volume3D kind=\"fire\" />"
+  },
+  {
+    "name": "Volume3D.size",
+    "kind": "setting",
+    "one_line": "The box in world units, a number or [width, height, depth].",
+    "plain": ["bigger cloud", "taller flames", "wider smoke", "size of the fire"],
+    "technical": ["bounds"],
+    "related": ["Volume3D.scale"],
+    "example": "<Volume3D kind=\"cloud\" size={[4, 2, 3]} />"
+  },
+  {
+    "name": "Volume3D.density",
+    "kind": "setting",
+    "one_line": "How thick the cloud, smoke or fire is; 0 is empty.",
+    "plain": ["thicker smoke", "more see through", "wispy cloud", "heavier fog"],
+    "technical": ["extinction"],
+    "related": ["Volume3D.size"],
+    "example": "<Volume3D kind=\"cloud\" density={1.5} />"
+  },
+  {
+    "name": "Volume3D.seed",
+    "kind": "setting",
+    "one_line": "A whole number that picks another shape.",
+    "plain": ["different cloud shape", "another random one", "shuffle the smoke", "new variation"],
+    "technical": ["noise seed"],
+    "related": ["Volume3D.time"],
+    "example": "<Volume3D kind=\"cloud\" seed={3} />"
+  },
+  {
+    "name": "Volume3D.time",
+    "kind": "setting",
+    "one_line": "Seconds of movement; it stands still unless this changes.",
+    "plain": ["make the smoke move", "animate the flames", "drifting cloud", "fire is frozen"],
+    "technical": ["noise advection"],
+    "related": ["Volume3D.seed"],
+    "example": "<Volume3D kind=\"cloud\" time={() => frame() / fps} />"
+  },
+  {
+    "name": "Volume3D.steps",
+    "kind": "setting",
+    "one_line": "How many samples along each view ray, 1 to 256.",
+    "plain": ["smoke looks banded", "rings in the cloud", "render is too slow", "smoother mist"],
+    "technical": ["ray march steps"],
+    "related": ["Volume3D"],
+    "example": "<Volume3D kind=\"cloud\" steps={96} />"
+  },
+  {
+    "name": "Volume3D.position",
+    "kind": "setting",
+    "one_line": "Where the middle of the box is.",
+    "plain": ["move the cloud", "put fire here", "raise the smoke", "cloud in the corner"],
+    "technical": ["translation"],
+    "related": ["Volume3D.rotation"],
+    "example": "<Volume3D kind=\"cloud\" position={[0, 2, 0]} />"
+  },
+  {
+    "name": "Volume3D.rotation",
+    "kind": "setting",
+    "one_line": "Turns the box, in degrees.",
+    "plain": ["tilt the flames", "lean the smoke", "turn the cloud", "sideways fire"],
+    "technical": ["euler angles"],
+    "related": ["Volume3D.position"],
+    "example": "<Volume3D kind=\"cloud\" rotation={[0, 0, -20]} />"
+  },
+  {
+    "name": "Volume3D.scale",
+    "kind": "setting",
+    "one_line": "Stretches the box.",
+    "plain": ["stretch the cloud", "shrink the fire", "squash the smoke", "grow it over time"],
+    "technical": ["non uniform scale"],
+    "related": ["Volume3D.size"],
+    "example": "<Volume3D kind=\"cloud\" scale={[2, 1, 1]} />"
+  },
+  {
+    "name": "Mesh.subdivide",
+    "kind": "setting",
+    "one_line": "Rounds off a blocky shape or model by splitting and smoothing its triangles.",
+    "plain": ["smooth a blocky shape", "make my model smoother", "round off a low poly model", "turn a box into a blob", "less jagged 3d shape"],
+    "technical": ["loop subdivision", "subdivision surface", "subdivide", "mesh smoothing"],
+    "related": ["Mesh"],
+    "example": "<Mesh src=\"assets/hero.glb\" subdivide={2} />"
   }
 ]

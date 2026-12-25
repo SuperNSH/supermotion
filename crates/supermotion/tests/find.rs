@@ -48,7 +48,7 @@ fn blind_requests_keep_their_floor() {
 #[test]
 fn every_newer_feature_is_found_by_plain_words() {
     let (_, three, missed) = score("queries-features.json");
-    assert_eq!((three, missed), (35, Vec::new()));
+    assert_eq!((three, missed), (55, Vec::new()));
 }
 
 #[test]
