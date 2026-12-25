@@ -1,4 +1,5 @@
 import type { CaptionWord } from "./caption-io";
+import { shownNumber } from "./math";
 
 export type MouthShape = "rest" | "open" | "wide" | "round" | "closed" | "teeth";
 
@@ -87,6 +88,7 @@ export function visemes(words: readonly CaptionWord[]): VisemeCue[] {
 
 export function mouthWeights(cues: readonly VisemeCue[], frame: number, options: MouthWeightsOptions): MouthWeights {
   const { fps, blend = 2 } = options;
+  if (!Number.isFinite(frame)) throw new Error(`mouthWeights: frame must be a finite number, got ${shownNumber(frame)}`);
   if (!Number.isFinite(fps) || fps <= 0) throw new Error(`mouthWeights: fps must be a positive number, got ${fps}`);
   if (!Number.isFinite(blend) || blend < 0) throw new Error(`mouthWeights: blend must be 0 or more frames, got ${blend}`);
   const weights: MouthWeights = { rest: 0, open: 0, wide: 0, round: 0, closed: 0, teeth: 0 };

@@ -735,7 +735,7 @@
     "plain": ["flick and slow down", "throw and glide", "spin that slows", "coast to a stop"],
     "technical": ["exponential decay", "momentum decay"],
     "related": ["drift", "spring"],
-    "example": "inertia({ frame, fps, velocity: 900 })"
+    "example": "inertia({ frame: frame(), fps, velocity: 900 })"
   },
   {
     "name": "lSystem",

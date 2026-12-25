@@ -444,6 +444,16 @@ fn no_example_puts_an_escape_in_a_quoted_attribute() {
 }
 
 #[test]
+fn no_example_passes_the_frame_accessor_as_a_number() {
+    let problems = entries()
+        .into_iter()
+        .filter(|entry| ["{ frame,", ", frame,"].iter().any(|passed| entry.example.contains(passed)))
+        .map(|entry| format!("{}: {}", entry.name, entry.example))
+        .collect();
+    none(problems);
+}
+
+#[test]
 fn examples_are_valid_syntax_or_real_commands() {
     let command = supermotion::cli::command();
     let mut problems = Vec::new();
