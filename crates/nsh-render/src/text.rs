@@ -26,6 +26,9 @@ use skia_safe::{
     },
 };
 
+use unicode_properties::{EmojiStatus, UnicodeEmoji};
+use unicode_segmentation::UnicodeSegmentation;
+
 use crate::{
     bounds::{GLYPH_REACH, SIGMA_REACH},
     fonts::{FontRegistry, FontSet, WGHT},
@@ -626,16 +629,54 @@ fn build_paragraph(fonts: &FontSet, spec: &ParagraphSpec) -> Paragraph {
             text_style.set_font_style(FontStyle::new(face, Width::NORMAL, slant));
         }
         builder.push_style(&text_style);
+        let emoji = resolved.emoji.as_ref().map(|families| run_text_style(&run.style, spec, families));
         // why: nsh marks an inline attachment with a U+FFFC character, which Skia must not draw.
         let mut at = run.start;
         while let Some(placeholder) = placeholders.next_if(|p| p.index < run.end) {
-            builder.add_text(utf16_slice(&spec.text, at, placeholder.index));
+            add_text(&mut builder, utf16_slice(&spec.text, at, placeholder.index), emoji.as_ref());
             builder.add_placeholder(&placeholder_style(placeholder));
             at = placeholder.index + 1;
         }
-        builder.add_text(utf16_slice(&spec.text, at, run.end));
+        add_text(&mut builder, utf16_slice(&spec.text, at, run.end), emoji.as_ref());
     }
     builder.build()
+}
+
+// why: Unicode draws a character in colour when U+FE0F follows it or its Emoji_Presentation is Yes.
+fn is_emoji(cluster: &str) -> bool {
+    use EmojiStatus::*;
+    !cluster.contains('\u{FE0E}')
+        && cluster.chars().any(|c| {
+            c == '\u{FE0F}'
+                || matches!(
+                    c.emoji_status(),
+                    EmojiPresentation
+                        | EmojiPresentationAndModifierBase
+                        | EmojiPresentationAndEmojiComponent
+                        | EmojiPresentationAndModifierAndEmojiComponent
+                )
+        })
+}
+
+fn add_text(builder: &mut ParagraphBuilder, text: &str, emoji: Option<&TextStyle>) {
+    let Some(emoji) = emoji.filter(|_| !text.is_ascii()) else {
+        builder.add_text(text);
+        return;
+    };
+    let mut rest = text;
+    while let Some(first) = rest.graphemes(true).next() {
+        let coloured = is_emoji(first);
+        let same = rest.graphemes(true).take_while(|cluster| is_emoji(cluster) == coloured);
+        let (run, after) = rest.split_at(same.map(str::len).sum());
+        if coloured {
+            builder.push_style(emoji);
+            builder.add_text(run);
+            builder.pop();
+        } else {
+            builder.add_text(run);
+        }
+        rest = after;
+    }
 }
 
 fn variation_coordinates(run: &RunStyle, variable_weight: bool) -> Vec<variation_position::Coordinate> {

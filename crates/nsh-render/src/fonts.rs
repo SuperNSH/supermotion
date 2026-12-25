@@ -381,6 +381,7 @@ fn blend(terms: &[(f32, [f32; 2])]) -> [f32; 2] {
 
 pub(crate) struct Resolved {
     pub(crate) families: Vec<Arc<str>>,
+    pub(crate) emoji: Option<Vec<Arc<str>>>,
     pub(crate) unknown: Vec<Arc<str>>,
 }
 
@@ -396,6 +397,7 @@ pub(crate) struct FontSet {
     faces: Vec<(Arc<str>, Typeface)>,
     bundled: Vec<(Arc<str>, Typeface)>,
     weight_axis: Vec<(Arc<str>, Weight)>,
+    colour: Vec<Arc<str>>,
     installed: Option<FontMgr>,
     inter: Arc<str>,
     mono: Arc<str>,
@@ -423,6 +425,7 @@ impl FontSet {
             faces: Vec::new(),
             bundled,
             weight_axis: Vec::new(),
+            colour: Vec::new(),
             installed,
             inter: Arc::from(DEFAULT_FONT_FAMILY),
             mono: Arc::from(MONOSPACE_FONT_FAMILY),
@@ -514,6 +517,9 @@ impl FontSet {
             if weight_axis(&typeface).is_some() {
                 self.weight_axis.push((name.clone(), typeface.font_style().weight()));
             }
+            if has_colour_glyphs(&typeface) {
+                push_unique(&mut self.colour, &name);
+            }
             self.faces.push((name, typeface));
         }
         self.version = version;
@@ -570,10 +576,17 @@ impl FontSet {
         if families.is_empty() {
             push_unique(&mut families, &self.inter);
         }
-        for family in self.registered.iter().chain([&self.inter]).chain(self.bundled.iter().map(|(family, _)| family)) {
+        let is_colour = |family: &Arc<str>| self.colour.contains(family);
+        let plain = self.registered.iter().filter(|family| !is_colour(family));
+        let bundled = self.bundled.iter().map(|(family, _)| family);
+        for family in plain.chain([&self.inter]).chain(bundled).chain(&self.colour) {
             push_unique(&mut families, family);
         }
-        Resolved { families, unknown }
+        let emoji = (!self.colour.is_empty()).then(|| {
+            let (colour, plain): (Vec<_>, Vec<_>) = families.iter().cloned().partition(is_colour);
+            [colour, plain].concat()
+        });
+        Resolved { families, emoji, unknown }
     }
 
     fn resolve(&self, name: &str) -> Option<Arc<str>> {
@@ -594,6 +607,11 @@ impl FontSet {
 }
 
 pub(crate) const WGHT: FourByteTag = FourByteTag::new(u32::from_be_bytes(*b"wght"));
+
+fn has_colour_glyphs(face: &Typeface) -> bool {
+    let colour = [*b"COLR", *b"CBDT", *b"sbix", *b"SVG "].map(u32::from_be_bytes);
+    face.read_table_tags().is_some_and(|tags| tags.iter().any(|tag| colour.contains(tag)))
+}
 
 fn is_ignorable(c: char) -> bool {
     c.is_control() || is_invisible(c) || c == OBJECT_REPLACEMENT
