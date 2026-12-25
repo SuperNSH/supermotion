@@ -177,6 +177,11 @@ impl TextureSource for ThreeTextures {
             .get(&(Arc::as_ptr(pixels) as usize))
             .filter(|(held, _)| held.upgrade().is_some_and(|held| Arc::ptr_eq(&held, pixels)))
             .map(|(_, picture)| picture.clone())?;
+        // why: tracing inside Painter's queue lock would stall every other GPU worker for the whole trace.
+        if picture.scene.get_prepared_gpu().is_ok_and(|scenes| scenes.iter().any(|scene| scene.traced_path().is_some()))
+        {
+            return None;
+        }
         Some(picture.texture.get_or_init(|| render_on_gpu(&picture, shared)).clone())
     }
 }

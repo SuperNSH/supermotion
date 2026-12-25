@@ -1884,6 +1884,10 @@ impl Default for Scene {
 }
 
 impl Scene {
+    pub fn traced_path(&self) -> Option<PathTrace> {
+        self.path.filter(|_| self.output == Output::Color)
+    }
+
     pub(crate) fn check_sky(&self) -> Result<()> {
         if let Some(angle) = self.background_rotation
             && !angle.is_finite()

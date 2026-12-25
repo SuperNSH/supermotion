@@ -107,7 +107,7 @@ fn render_radiance(
     threads: usize,
 ) -> Result<(Vec<[f32; 4]>, Look, Option<PostFx>)> {
     check_image_size(width, height)?;
-    let traced = scene.path.filter(|_| scene.output == Output::Color);
+    let traced = scene.traced_path();
     if let Some(settings) = traced {
         path::check(scene, settings)?;
     }
