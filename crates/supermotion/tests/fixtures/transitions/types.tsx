@@ -53,6 +53,7 @@ const CASES: Record<string, Transition> = {
   "light-leak": { type: "light-leak", durationInFrames: 20 },
   "light-leak-green": { type: "light-leak", durationInFrames: 20, color: "#00ff00" },
   "light-leak-direction": { type: "light-leak", durationInFrames: 20, direction: "left" },
+  matte: { type: "matte", durationInFrames: 20, matte: "linear-gradient(90deg, #000000, #ffffff)" },
   dip: { type: "dip-to-color", durationInFrames: 20, color: "#00ff00" },
   "dip-rgb": { type: "dip-to-color", durationInFrames: 20, color: "rgb(0, 255, 0)" },
   "slide-corner": { type: "slide", durationInFrames: 20, direction: "top-right" },

@@ -5,6 +5,7 @@ import { hashSeed, interpolate } from "./math";
 import { drift, type XY } from "./motion";
 import { curlNoise2D, type Seed } from "./noise";
 import { walkPath } from "./path-grammar";
+import { stackedProgram, Stacked } from "./stack";
 import { ambientStyle } from "./styles";
 import { blankWgslComments, checkShaderValue, checkWgsl, leakWgsl, smearWgsl, type ShaderParam } from "./wgsl";
 
@@ -25,6 +26,7 @@ type ProgramStep = {
   readonly kind: "program";
   readonly source: string;
   readonly uniforms: Readonly<Record<string, ShaderParam | AnimatedNode>>;
+  readonly map?: () => JSX.Element;
 };
 
 export type EffectStep =
@@ -535,11 +537,195 @@ fn F.run(c: vec4f, uv: vec2f) -> vec4f {
 }
 `;
 
+const DISPLACE_WGSL = `
+struct Uniforms { amount: vec2f }
+fn shade(uv: vec2f) -> vec4f {
+  let map = sample_map(uv);
+  let push = clamp((map.rg * 255.0 - 128.0) / 127.0, vec2f(-1.0), vec2f(1.0)) * map.a;
+  return sample_content(clamp(uv - push * uniforms.amount / nsh.size, vec2f(0.0), vec2f(1.0)));
+}
+`;
+
+const LENS_WGSL = `
+fn F.run(uv: vec2f) -> vec4f {
+  let d = (uv - vec2f(0.5)) * nsh.size;
+  let r2 = dot(d, d) / dot(nsh.size * 0.5, nsh.size * 0.5);
+  let k = U.distortion;
+  let factor = select(1.0 - k * r2, 1.0 / (1.0 + k * r2), k > 0.0);
+  let p = uv - (uv - vec2f(0.5)) * (1.0 - factor);
+  if (any(p < vec2f(0.0)) || any(p > vec2f(1.0))) {
+    return vec4f(0.0);
+  }
+  return sample_content(p);
+}
+`;
+
+const PINCH_WGSL = `
+fn F.run(uv: vec2f) -> vec4f {
+  let d = (uv - vec2f(0.5)) * nsh.size;
+  let t = max(1.0 - length(d) / (0.5 * min(nsh.size.x, nsh.size.y)), 0.0);
+  return sample_content(uv + (uv - vec2f(0.5)) * U.strength * t * t);
+}
+`;
+
+const SHOCKWAVE_WGSL = `
+fn F.run(uv: vec2f) -> vec4f {
+  let pos = uv * nsh.size;
+  let center = U.center * nsh.size;
+  let delta = pos - center;
+  let r = length(delta);
+  let far = length(max(abs(center), abs(nsh.size - center)));
+  let width = 0.15 * min(nsh.size.x, nsh.size.y);
+  let t = (r - U.progress * far) / width;
+  if (abs(t) >= 1.0) {
+    return sample_content(uv);
+  }
+  let push = width * U.progress * (1.0 - U.progress) * sin(3.14159265 * t);
+  return sample_content((pos - delta / max(r, 0.0001) * push) / nsh.size);
+}
+`;
+
 const INVERT_WGSL = `
 fn F.run(c: vec4f, uv: vec2f) -> vec4f {
   return vec4f(mix(c.rgb, vec3f(1.0) - c.rgb, U.amount), c.a);
 }
 `;
+
+const BOIL_WGSL = `
+fn F.slice(p: vec2f, k: f32) -> f32 {
+  return fx_vnoise(p + vec2f((k % 97.0) * 13.0, (k % 89.0) * 7.0));
+}
+
+fn F.noise(p: vec2f) -> f32 {
+  let t = U.frame / U.fps * U.speed;
+  let k = floor(t);
+  let f = t - k;
+  return mix(F.slice(p, k), F.slice(p, k + 1.0), f * f * (3.0 - 2.0 * f));
+}
+
+fn F.push(uv: vec2f) -> vec2f {
+  let p = uv * nsh.size / U.size + U.offset;
+  return (vec2f(F.noise(p), F.noise(p + vec2f(19.0, 47.0))) * 2.0 - vec2f(1.0)) * U.amount / nsh.size;
+}
+`;
+
+const TURBULENT_WGSL = `${BOIL_WGSL}
+fn F.run(uv: vec2f) -> vec4f {
+  return sample_content(uv + F.push(uv));
+}
+`;
+
+const ROUGHEN_WGSL = `${BOIL_WGSL}
+fn F.run(uv: vec2f) -> vec4f {
+  let here = sample_content(uv);
+  let pushed = sample_content(uv + F.push(uv));
+  if (pushed.a <= here.a) {
+    return vec4f(here.rgb, pushed.a);
+  }
+  return pushed;
+}
+`;
+
+function boil(who: string, functions: string, amount: number, size: number, seed: number, speed: number): Effect {
+  const hash = hashSeed(integer(who, "seed", seed, 0, 100000));
+  return wgsl("head", functions, [
+    field("amount", "f32", amount),
+    field("size", "f32", size),
+    field("offset", "vec2f", [hash % 509, (hash >>> 16) % 503]),
+    field("speed", "f32", speed),
+  ]);
+}
+
+function morphWgsl(axis: string, keep: "<" | ">", result: string): string {
+  return `
+fn F.run(uv: vec2f) -> vec4f {
+  let here = sample_content(uv);
+  var best = here;
+  for (var i = 1; i <= i32(ceil(U.radius)); i++) {
+    let offset = ${axis} * min(f32(i), U.radius) / nsh.size;
+    let after = sample_content(uv + offset);
+    if (after.a ${keep} best.a) {
+      best = after;
+    }
+    let before = sample_content(uv - offset);
+    if (before.a ${keep} best.a) {
+      best = before;
+    }
+  }
+  return ${result};
+}
+`;
+}
+
+const MAX_REACH = 64;
+
+function morph(who: string, radius: number, keep: "<" | ">", result: string): Effect {
+  const r = number(who, "radius", radius, 0, MAX_REACH);
+  const steps = ["vec2f(1.0, 0.0)", "vec2f(0.0, 1.0)"].map((axis) => ({
+    kind: "head" as const,
+    functions: morphWgsl(axis, keep, result),
+    fields: [field("radius", "f32", r)],
+  }));
+  return { steps };
+}
+
+const NEAR_WGSL = `
+fn F.near(uv: vec2f) -> f32 {
+  let reach = i32(ceil(U.width)) + 1;
+  var peak = 0.0;
+  for (var y = -reach; y <= reach; y++) {
+    for (var x = -reach; x <= reach; x++) {
+      let offset = vec2f(f32(x), f32(y));
+      let weight = F.weight(length(offset));
+      if (weight > peak) {
+        peak = max(peak, sample_content(uv + offset / nsh.size).a * weight);
+      }
+    }
+  }
+  return peak;
+}
+
+fn F.under(c: vec4f, cover: f32) -> vec4f {
+  let below = U.color.a * cover * (1.0 - c.a);
+  return fx_unpremul(vec4f(c.rgb * c.a + U.color.rgb * below, c.a + below));
+}
+`;
+
+const OUTLINE_WGSL = `${NEAR_WGSL}
+fn F.weight(distance: f32) -> f32 {
+  return clamp(U.width + 1.0 - distance, 0.0, 1.0);
+}
+
+fn F.run(uv: vec2f) -> vec4f {
+  let c = sample_content(uv);
+  if (c.a >= 1.0 || U.width <= 0.0) {
+    return c;
+  }
+  return F.under(c, F.near(uv));
+}
+`;
+
+const EDGE_GLOW_WGSL = `${NEAR_WGSL}
+fn F.weight(distance: f32) -> f32 {
+  let left = max(1.0 - distance / U.width, 0.0);
+  return left * left;
+}
+
+fn F.run(uv: vec2f) -> vec4f {
+  let c = sample_content(uv);
+  if (c.a >= 1.0 || U.width <= 0.0) {
+    return c;
+  }
+  return F.under(c, F.near(uv));
+}
+`;
+
+function around(who: string, functions: string, width: number, color: string): Effect {
+  return wgsl("head", functions, [
+    field("width", "f32", number(who, "width", width, 0, MAX_REACH)),
+    field("color", "vec4f", colorOf(who, "color", color)),
+  ]);
+}
 
 function withSplitFields(source: string): string {
   const fields = "fx_split: f32, fx_split_side: f32,";
@@ -561,6 +747,13 @@ function withSplitFields(source: string): string {
   return struct ? renamed : `${renamed}\nstruct Uniforms { ${fields} }`;
 }
 
+function mapOf(who: string, map: unknown): () => JSX.Element {
+  if (typeof map !== "function") {
+    throw new Error(`${who}: map must be a component function such as () => <Img src={picture} />, got ${String(map)}`);
+  }
+  return map as () => JSX.Element;
+}
+
 function programPass(step: ProgramStep, index: number, hasSplit: boolean): ShaderPass {
   let source = step.source;
   if (hasSplit) {
@@ -572,11 +765,18 @@ fn shade(uv: vec2f) -> vec4f {
   return fx_custom(uv);
 }`;
   }
-  return { kind: "shader", source, slots: [{ index, functions: step.source }], usesTime: false, usesRate: false };
+  return {
+    kind: "shader",
+    source: step.map === undefined ? source : stackedProgram(source),
+    map: step.map,
+    slots: [{ index, functions: step.source }],
+    usesTime: false,
+    usesRate: false,
+  };
 }
 
 export const Fx = {
-  custom({ source, uniforms = {} }: { source: string; uniforms?: ProgramStep["uniforms"] }): Effect {
+  custom({ source, uniforms = {}, map }: { source: string; uniforms?: ProgramStep["uniforms"]; map?: () => JSX.Element }): Effect {
     if (typeof source !== "string" || source.trim() === "") {
       throw new Error("Fx.custom: source must be a WGSL program with fn shade(uv: vec2f) -> vec4f");
     }
@@ -584,7 +784,36 @@ export const Fx = {
       const animated = typeof value === "object" && value !== null && !Array.isArray(value);
       if (!animated) checkShaderValue(`Fx.custom: uniform "${name}"`, value);
     }
-    return { steps: [{ kind: "program", source, uniforms }] };
+    const code = blankWgslComments(source);
+    if (map === undefined && /\bsample_map\b/.test(code) && !/\bfn\s+sample_map\b/.test(code)) {
+      throw new Error("Fx.custom: sample_map needs a map");
+    }
+    return { steps: [{ kind: "program", source, uniforms, map: map === undefined ? undefined : mapOf("Fx.custom", map) }] };
+  },
+  displace({ map, x = 20, y = 20 }: { map: () => JSX.Element; x?: number; y?: number }): Effect {
+    const amount = [number("Fx.displace", "x", x, -4096, 4096), number("Fx.displace", "y", y, -4096, 4096)];
+    return { steps: [{ kind: "program", source: DISPLACE_WGSL, uniforms: { amount }, map: mapOf("Fx.displace", map) }] };
+  },
+  turbulentDisplace({ amount = 20, size = 120, seed = 1, speed = 1 }: { amount?: number; size?: number; seed?: number; speed?: number } = {}): Effect {
+    const who = "Fx.turbulentDisplace";
+    return boil(who, TURBULENT_WGSL, number(who, "amount", amount, 0, 4096), number(who, "size", size, 1, 4096), seed, number(who, "speed", speed, 0, 100));
+  },
+  roughenEdges({ amount = 8, seed = 1 }: { amount?: number; seed?: number } = {}): Effect {
+    const who = "Fx.roughenEdges";
+    const reach = number(who, "amount", amount, 0, 256);
+    return boil(who, ROUGHEN_WGSL, reach, Math.max(reach * 2, 4), seed, 1);
+  },
+  grow(radius: number = 4): Effect {
+    return morph("Fx.grow", radius, ">", "best");
+  },
+  shrink(radius: number = 4): Effect {
+    return morph("Fx.shrink", radius, "<", "vec4f(here.rgb, best.a)");
+  },
+  outline({ width = 8, color = "#ffffff" }: { width?: number; color?: string } = {}): Effect {
+    return around("Fx.outline", OUTLINE_WGSL, width, color);
+  },
+  edgeGlow({ width = 24, color = "#ffffff" }: { width?: number; color?: string } = {}): Effect {
+    return around("Fx.edgeGlow", EDGE_GLOW_WGSL, width, color);
   },
   blur(radius: number = 4): Effect {
     const r = number("Fx.blur", "radius", radius, 0, 500);
@@ -869,6 +1098,21 @@ fn F.run(uv: vec2f) -> vec4f {
 `,
       [field("strength", "f32", number("Fx.fisheye", "strength", strength, 0, 1))],
     );
+  },
+  lens({ distortion = -0.2 }: { distortion?: number } = {}): Effect {
+    return wgsl("head", LENS_WGSL, [field("distortion", "f32", number("Fx.lens", "distortion", distortion, -1, 1))]);
+  },
+  pinch(strength: number = 0.4): Effect {
+    return wgsl("head", PINCH_WGSL, [field("strength", "f32", number("Fx.pinch", "strength", strength, -1, 1))]);
+  },
+  shockwave({ at = [0.5, 0.5], progress }: { at?: readonly [number, number]; progress: number }): Effect {
+    if (!Array.isArray(at) || at.length !== 2) {
+      throw new Error(`Fx.shockwave: at must be [x, y] as parts of the layer, got ${String(at)}`);
+    }
+    return wgsl("head", SHOCKWAVE_WGSL, [
+      field("center", "vec2f", [number("Fx.shockwave", "at x", at[0], -2, 3), number("Fx.shockwave", "at y", at[1], -2, 3)]),
+      field("progress", "f32", number("Fx.shockwave", "progress", progress, 0, 1)),
+    ]);
   },
   pixelate(size: number = 16): Effect {
     return wgsl(
@@ -1330,6 +1574,7 @@ type ShaderPass = {
   readonly slots: readonly Slot[];
   readonly usesTime: boolean;
   readonly usesRate: boolean;
+  readonly map?: () => JSX.Element;
 };
 
 type CssPass = { readonly kind: "css"; readonly indices: readonly number[] };
@@ -1536,7 +1781,11 @@ export function Effects(props: EffectsProps) {
   if (props.splitSide !== undefined) splitSideValue(props.splitSide);
   if (hasSplit) splitSpecOf(props.split, props.splitSide);
   const mounted = stepsOf(props.chain, hasSplit);
-  for (const step of mounted) if (step.kind === "program") checkWgsl("Fx.custom", step.source, step.uniforms);
+  for (const step of mounted) {
+    if (step.kind === "program") {
+      checkWgsl("Fx.custom", step.map === undefined ? step.source : stackedProgram(step.source), step.uniforms);
+    }
+  }
   const count = mounted.length;
   const passes = passesOf(props.chain, time, hasSplit);
   if (hasSplit) {
@@ -1568,6 +1817,18 @@ function shaderLayer(
   content: JSX.Element,
 ): JSX.Element {
   const splitSpec = (): SplitSpec | undefined => (hasSplit ? splitSpecOf(props.split, props.splitSide) : undefined);
+  const Picture = pass.map;
+  if (Picture !== undefined) {
+    return (
+      <Stacked
+        source={pass.source}
+        uniforms={uniformsOf(props.chain, pass, time, fps, count, splitSpec())}
+        style={FILL}
+        content={content}
+        picture={<Picture />}
+      />
+    );
+  }
   return (
     <ShaderEffect source={pass.source} uniforms={uniformsOf(props.chain, pass, time, fps, count, splitSpec())} style={FILL}>
       {content}

@@ -1,7 +1,8 @@
-import { context, ShaderEffect, View, type JSX, type ViewStyle } from "nsh";
+import { context, Image, ShaderEffect, View, type ImageAsset, type JSX, type ViewStyle } from "nsh";
 
 import { ConfigContext, FrameContext, type FrameInfo, narrowLoop } from "./host";
 import { measureSpring, spring, type SpringConfig } from "./math";
+import { isGradientString, stackedProgram, Stacked } from "./stack";
 import { checkShaderValue, checkWgsl, leakWgsl, smearWgsl, type ShaderParam } from "./wgsl";
 
 export type TransitionDirection =
@@ -40,7 +41,8 @@ export type TransitionType =
   | "burn"
   | "pixelate"
   | "whip"
-  | "light-leak";
+  | "light-leak"
+  | "matte";
 
 export type TransitionStyle = (progress: number, entering: boolean) => ViewStyle;
 
@@ -74,6 +76,8 @@ export type Transition = {
   color?: string;
   seed?: number;
   feather?: number;
+  matte?: string | ImageAsset | (() => JSX.Element);
+  softness?: number;
   overlay?: () => JSX.Element;
 };
 
@@ -123,6 +127,7 @@ const TYPES: readonly string[] = [
   "pixelate",
   "whip",
   "light-leak",
+  "matte",
 ];
 
 const FEATHERED: readonly string[] = ["wipe", "clock-wipe", "blinds", "barn-door"];
@@ -141,6 +146,7 @@ const DIRECTIONLESS: readonly string[] = [
   "burn",
   "pixelate",
   "light-leak",
+  "matte",
 ];
 
 const COLOR =
@@ -282,11 +288,24 @@ fn shade(uv: vec2f) -> vec4f {
 }`,
 } as const;
 
+const MATTE_WIPE = stackedProgram(`struct Uniforms {
+  softness: f32,
+}
+fn shade(uv: vec2f) -> vec4f {
+  let scene = sample_content(uv);
+  let map = sample_map(uv);
+  let luma = dot(map.rgb, vec3f(0.2126, 0.7152, 0.0722)) * map.a;
+  let soft = max(uniforms.softness, 0.001);
+  let shown = clamp((nsh.progress * (1.0 + soft) - luma) / soft, 0.0, 1.0);
+  return vec4f(scene.rgb, scene.a * shown);
+}`);
+
 type ShaderType = keyof typeof SHADER_SOURCES;
 
 type Program = {
   source: string;
   uniforms: (phase: Phase | undefined, leaving: boolean) => Readonly<Record<string, ShaderParam>>;
+  picture?: () => JSX.Element;
 };
 
 const ProgressContext = context<{ progress: () => number }>({ progress: () => 1 });
@@ -358,10 +377,43 @@ function programOf(transition: Transition | undefined, leaving: boolean): Progra
     const color = transition?.color ?? "#ff9a3c";
     return { source: SHADER_SOURCES[type], uniforms: (_phase, isLeaving) => ({ leaving: isLeaving ? 1 : 0, color }) };
   }
+  if (type === "matte") {
+    if (leaving) return undefined;
+    const { matte, softness = 0.1 } = transition as Transition;
+    return { source: MATTE_WIPE, uniforms: () => ({ softness }), picture: () => <MattePicture matte={matte!} /> };
+  }
   if (isShaderType(type)) return { source: SHADER_SOURCES[type], uniforms: shaderUniforms };
   if (leaving || !isCustom(type)) return undefined;
   const source = type.source.replace(/\bsample_from\b/g, "sample_backdrop").replace(/\bsample_to\b/g, "sample_content");
   return { source, uniforms: () => type.params ?? {} };
+}
+
+function MattePicture(props: { matte: NonNullable<Transition["matte"]> }) {
+  const matte = props.matte;
+  if (typeof matte === "function") {
+    const Matte = matte;
+    return <Matte />;
+  }
+  if (typeof matte === "string" && isGradientString(matte)) {
+    return <View style={{ position: "absolute", left: 0, top: 0, right: 0, bottom: 0, backgroundImage: matte }} />;
+  }
+  return <Image src={typeof matte === "string" ? matte : matte.url} style={{ width: "100%", height: "100%", objectFit: "fill" }} />;
+}
+
+function checkMatte(label: string, transition: Transition): void {
+  const { type, matte, softness } = transition;
+  if (type !== "matte") {
+    if (matte !== undefined) throw new Error(`${label}: only "matte" takes a matte`);
+    if (softness !== undefined) throw new Error(`${label}: only "matte" takes a softness`);
+    return;
+  }
+  const picture = typeof matte === "object" && matte !== null ? matte.url : matte;
+  if (typeof matte !== "function" && (typeof picture !== "string" || picture === "")) {
+    throw new Error(`${label}: "matte" needs a matte: an image, a CSS gradient or a component function`);
+  }
+  if (softness !== undefined && !(typeof softness === "number" && softness >= 0 && softness <= 1)) {
+    throw new Error(`${label}: softness must be a number from 0 to 1, not ${softness}`);
+  }
 }
 
 function unitOf(transition: Transition): Vector {
@@ -427,6 +479,7 @@ function resolve(transition: Transition, index: number, rate: () => number): Res
       if (fx !== 0 && fy !== 0) throw new Error(`${label}: a feathered "wipe" takes left, right, top or bottom`);
     }
   }
+  checkMatte(label, transition);
   if (transition.overlay !== undefined && typeof transition.overlay !== "function") {
     throw new Error(`${label}: overlay must be a component function`);
   }
@@ -561,16 +614,31 @@ function Window(props: WindowProps) {
   const overlay = props.enter?.transition.overlay;
   const width = config.width;
   const height = config.height;
-  const shaded = (program: Program, leaving: boolean) => (
-    <ShaderEffect
-      source={program.source}
-      progress={clamp01(phaseAt(props, local())?.progress ?? 1)}
-      uniforms={program.uniforms(phaseAt(props, local()), leaving)}
-      style={boxOf(width, height)}
-    >
-      <Copy item={Item} />
-    </ShaderEffect>
-  );
+  const shaded = (program: Program, leaving: boolean) => {
+    const Picture = program.picture;
+    if (Picture !== undefined) {
+      return (
+        <Stacked
+          source={program.source}
+          progress={clamp01(phaseAt(props, local())?.progress ?? 1)}
+          uniforms={program.uniforms(phaseAt(props, local()), leaving)}
+          style={boxOf(width, height)}
+          content={<Copy item={Item} />}
+          picture={<Picture />}
+        />
+      );
+    }
+    return (
+      <ShaderEffect
+        source={program.source}
+        progress={clamp01(phaseAt(props, local())?.progress ?? 1)}
+        uniforms={program.uniforms(phaseAt(props, local()), leaving)}
+        style={boxOf(width, height)}
+      >
+        <Copy item={Item} />
+      </ShaderEffect>
+    );
+  };
   return (
     <FrameContext.Provider value={info}>
       <ProgressContext.Provider value={progress}>
