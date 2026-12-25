@@ -90,7 +90,7 @@ function Toys() {
       <Scene3D width={1280} height={720} camera={{ position: [0, 3, 8], target: [0, 1.6, 0], fov: 45 }} environment="studio">
         <Light type="directional" position={[3, 6, 4]} intensity={1.4} />
         <Mesh geometry="plane" args={[60, 60]} rotation={[-90, 0, 0]} material={{ color: "#1e293b", roughness: 0.9 }} />
-        {Object.keys(scene.bodies).map((name) => (
+        {Object.keys(scene.bodies ?? {}).map((name) => (
           <Mesh
             geometry={name === "head" || name === "base" ? "sphere" : "box"}
             instances={toys.instances(name, frame())}
