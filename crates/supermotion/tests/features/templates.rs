@@ -277,6 +277,10 @@ fn texts_of(template: &str, shape: &str, props: &str) -> Vec<serde_json::Value> 
     report["texts"].as_array().expect("the texts").clone()
 }
 
+fn words(texts: &[serde_json::Value]) -> Vec<&str> {
+    texts.iter().map(|text| text["text"].as_str().expect("a string")).collect()
+}
+
 fn lines_of(texts: &[serde_json::Value], wanted: &str) -> u32 {
     let text = texts.iter().find(|text| text["text"] == wanted).unwrap_or_else(|| panic!("no {wanted}"));
     let number = |value: &serde_json::Value| value.as_f64().expect("a number");
@@ -299,4 +303,12 @@ fn a_listing_with_its_longest_values_stays_in_the_frame() {
             assert!(top >= Some(0.0) && bottom <= Some(height), "{shape}: {text}");
         }
     }
+}
+
+#[test]
+fn a_listing_counts_one_bed_and_one_bath() {
+    let one = texts_of("listing", "16:9", r#"{"beds":1,"baths":1}"#);
+    assert!(words(&one).contains(&"bed") && words(&one).contains(&"bath"), "{:?}", words(&one));
+    let none = texts_of("listing", "16:9", r#"{"beds":0,"baths":2}"#);
+    assert!(words(&none).contains(&"beds") && words(&none).contains(&"baths"), "{:?}", words(&none));
 }

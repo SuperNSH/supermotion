@@ -152,8 +152,8 @@ function Home(props: Props) {
         </Animate>
         <Animate in="fade-up" inFrames={18} delay={46}>
           <View style={{ flexDirection: "row", gap: px(32), width: inner }}>
-            <Spec value={`${props.beds}`} label="beds" width={column} />
-            <Spec value={`${props.baths}`} label="baths" width={column} />
+            <Spec value={`${props.beds}`} label={props.beds === 1 ? "bed" : "beds"} width={column} />
+            <Spec value={`${props.baths}`} label={props.baths === 1 ? "bath" : "baths"} width={column} />
             <Spec value={props.area} label="floor area" width={column} />
           </View>
         </Animate>
