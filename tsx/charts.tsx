@@ -3714,6 +3714,18 @@ export function AreaBetween(props: AreaBetweenProps) {
     const areas: Point[][] = [];
     const columns: { left: number; right: number; from: number; to: number }[] = [];
     const span = interval[1] - interval[0];
+    const breaks = (fn: (at: number) => number, from: number, to: number) =>
+      sampleCurve(
+        (at) => {
+          const value = fn(at);
+          return Number.isFinite(value) ? { x: at, y: value } : null;
+        },
+        from,
+        to,
+        1,
+        (point) => ({ x: plane.toX(point.x), y: plane.toY(point.y) }),
+        jump,
+      ).includes(null);
     if (bars === 0) {
       let tops: Point[] = [];
       let floors: Point[] = [];
@@ -3730,6 +3742,8 @@ export function AreaBetween(props: AreaBetweenProps) {
           close();
           continue;
         }
+        const before = interval[0] + (span * (i - 1)) / samples;
+        if (i > 0 && (breaks(upper, before, at) || (typeof under === "function" && breaks(lower, before, at)))) close();
         tops.push({ x: plane.toX(at), y: toY(top) });
         floors.push({ x: plane.toX(at), y: toY(floor) });
       }

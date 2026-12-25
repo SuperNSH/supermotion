@@ -67,6 +67,10 @@ function Scene(props: Props) {
           progress={progress()}
         />
       );
+    case "asymptote":
+      return <AreaBetween {...box} fn={(x: number) => 1 / (x - 0.013)} x={[-4, 5]} y={[-3, 3]} samples={21} color="#ff0000" grid={false} progress={progress()} />;
+    case "asymptote-below":
+      return <AreaBetween {...box} fn={() => 0} baseline={(x: number) => 1 / (x - 0.013)} x={[-4, 5]} y={[-3, 3]} samples={21} color="#ff0000" grid={false} progress={progress()} />;
     case "bad-levels":
       return <ImplicitPlot fn={() => 0} levels={[]} />;
     case "bad-interval":

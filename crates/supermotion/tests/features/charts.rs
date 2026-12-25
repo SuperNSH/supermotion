@@ -606,6 +606,26 @@ fn an_implicit_plot_takes_its_most_cells_and_levels_together() {
 }
 
 #[test]
+fn an_area_is_not_shaded_across_a_pole() {
+    for kind in ["asymptote", "asymptote-below"] {
+        let image = maths(json!({ "kind": kind }));
+        let red: Vec<(usize, usize)> = (0..image.pixels.len() / 4 / image.width)
+            .flat_map(|y| (0..image.width).map(move |x| (x, y)))
+            .filter(|&(x, y)| reddish_at(&image, x, y))
+            .collect();
+        let left = red.iter().map(|&(x, _)| x).min().expect("shading");
+        let right = red.iter().map(|&(x, _)| x).max().expect("shading");
+        let pole = left as f64 + (right - left) as f64 * 4.013 / 9.0;
+        let top = red.iter().map(|&(_, y)| y).min().expect("shading");
+        let bottom = red.iter().map(|&(_, y)| y).max().expect("shading");
+        let zero = (top + bottom) / 2;
+        let above_left = red.iter().filter(|&&(x, y)| (x as f64) < pole - 3.0 && y + 6 < zero).count();
+        let below_right = red.iter().filter(|&&(x, y)| (x as f64) > pole + 3.0 && y > zero + 6).count();
+        assert_eq!((above_left, below_right), (0, 0), "{kind}");
+    }
+}
+
+#[test]
 fn contour_levels_each_get_a_curve() {
     let image = maths(json!({ "kind": "levels" }));
     let width = |color| bounds_of(&image, color).map(|b| b.right - b.left).expect("a curve per level");
