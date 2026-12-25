@@ -90,6 +90,7 @@ Audio mixing, automatic voice ducking, local speech synthesis and transcription,
 Offline speech synthesis and transcription using local tools (`supermotion doctor` lists available engines):
 
 - **`supermotion voice SCRIPT -o voice.wav`**: Generates 48 kHz mono 16-bit WAV + timings JSON (`--timings voice.json`, `--voice NAME`, `--rate 50..600`, `--engine auto|say|espeak|piper|powershell|command`, `--command "tool {text} {out}"`). Scripts: `.txt`/`.md` paragraphs (`scene-1`, ...) or `.json` (`[{"id", "text", "voice"?, "pauseAfter"?}]`). Scenes cache by blake3 hash in `.supermotion/voice-cache`.
+- **`--align`** (on `voice`): runs a transcriber on the finished WAV and moves each script word to the time it was heard; the timings then say `"wordTiming": "aligned"` instead of `"estimated"`. Takes `--model` as `transcribe` does, or `--align-command "tool {audio} {out}"`. Needs ffmpeg. Words are matched by their letters and digits, ignoring case; an unmatched word (`3` heard as `three`, or a misheard name) is placed between its matched neighbours. A scene with no match keeps its estimates; if nothing matches at all the command fails and writes nothing.
 - **`supermotion voices`**: Lists installed voices per engine.
 - **`supermotion transcribe AUDIO -o captions.json|.srt|.vtt`**: Runs `whisper-cli` (`whisper-cpp`, requires `--model`) or `whisper` (`openai`) to produce word-timed captions (drops `[BLANK_AUDIO]`/`(music)` annotations).
 

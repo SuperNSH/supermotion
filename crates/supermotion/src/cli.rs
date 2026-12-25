@@ -917,6 +917,16 @@ struct VoiceArgs {
     command: Option<String>,
     #[arg(long, help = "The timings JSON to write. Unset: the output's name with a .json extension.")]
     timings: Option<PathBuf>,
+    #[arg(long, help = "Move the word times to what a transcriber hears in the finished WAV. Needs ffmpeg.")]
+    align: bool,
+    #[arg(long, requires = "align", help = "The model for --align: as transcribe --model.")]
+    model: Option<String>,
+    #[arg(
+        long,
+        requires = "align",
+        help = "A transcriber for --align, run without a shell, with {audio} and {out} filled in."
+    )]
+    align_command: Option<String>,
 }
 
 #[derive(Args)]
@@ -2761,6 +2771,7 @@ fn run_voice(args: VoiceArgs) -> Result<(), Error> {
         rate: args.rate,
         engine: args.engine,
         command: args.command,
+        align: args.align.then_some(voice::Align { model: args.model, command: args.align_command }),
     })?;
     out!(
         "wrote {} ({:.2} s, {} scene(s), {} from the cache, engine {}) and {}",

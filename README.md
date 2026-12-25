@@ -272,7 +272,7 @@ painter count, the speech engines and the transcribers. A failed check exits 1; 
 
 ### `supermotion voice SCRIPT -o voice.wav`
 
-Synthesises a `.txt`, `.md` or `.json` script into one 48 kHz mono 16-bit WAV and the timings JSON that `<Narration>` reads. Options: `--voice NAME`, `--rate WPM`, `--engine auto|say|espeak|piper|powershell|command`, `--command "tool {text} {out}"` (run without a shell) and `--timings voice.json`. Each scene uses the platform's tool (`say` on macOS, `espeak-ng`, PowerShell on Windows) and is cached in `.supermotion/voice-cache`. The word times are estimates. The skill page [`reference/audio-captions.md`](skills/supermotion/reference/audio-captions.md) (`supermotion skill voice`) has the details.
+Synthesises a `.txt`, `.md` or `.json` script into one 48 kHz mono 16-bit WAV and the timings JSON that `<Narration>` reads. Options: `--voice NAME`, `--rate WPM`, `--engine auto|say|espeak|piper|powershell|command`, `--command "tool {text} {out}"` (run without a shell) and `--timings voice.json`. Each scene uses the platform's tool (`say` on macOS, `espeak-ng`, PowerShell on Windows) and is cached in `.supermotion/voice-cache`. The word times are estimates; `--align` (with `--model PATH`, or `--align-command "tool {audio} {out}"`) moves them to what a transcriber hears in the finished WAV. The skill page [`reference/audio-captions.md`](skills/supermotion/reference/audio-captions.md) (`supermotion skill voice`) has the details.
 
 ### `supermotion voices`
 

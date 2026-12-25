@@ -26,6 +26,8 @@ const NORMAL_RATE: f64 = 175.0;
 const CACHE_FORMAT: &str = "supermotion voice 1";
 const CACHE_DIR: &str = ".supermotion/voice-cache";
 const WORD_TIMING: &str = "estimated";
+const ALIGNED_WORD_TIMING: &str = "aligned";
+const MIN_WORD_MS: f64 = 40.0;
 const CUE_CHARS: i64 = 42;
 const CUE_MS: i64 = 4000;
 const CUE_GAP_MS: i64 = 800;
@@ -527,6 +529,13 @@ pub(crate) struct Synthesis {
     pub rate: Option<u32>,
     pub engine: VoiceEngine,
     pub command: Option<String>,
+    pub align: Option<Align>,
+}
+
+#[derive(Debug)]
+pub(crate) struct Align {
+    pub model: Option<String>,
+    pub command: Option<String>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -561,6 +570,7 @@ pub(crate) fn synthesize(request: &Synthesis) -> Result<Synthesized, Error> {
         .map_err(|error| Error::io(format!("reading {}", request.script.display()), error))?;
     let scenes = parse_script(&request.script, &text)?;
     let synth = resolve(request.engine, request.command.as_deref())?;
+    let aligner = request.align.as_ref().map(aligner).transpose()?;
     if synth == Synth::Say {
         check_say_voices(&scenes, request.voice.as_deref())?;
     }
@@ -582,29 +592,17 @@ pub(crate) fn synthesize(request: &Synthesis) -> Result<Synthesized, Error> {
         clips.push(clip_of(&scene.text, decoded.samples.clone()));
     }
     let mut samples: Vec<f32> = Vec::new();
-    let mut scene_json = Vec::with_capacity(scenes.len());
+    let mut spoken = Vec::with_capacity(scenes.len());
     let last = scenes.len() - 1;
     for (index, (scene, clip)) in scenes.iter().zip(clips).enumerate() {
         let start_ms = samples.len() as f64 * 1000.0 / f64::from(SAMPLE_RATE);
         let end_ms = start_ms + clip.samples.len() as f64 * 1000.0 / f64::from(SAMPLE_RATE);
-        let words: Vec<Value> = clip
+        let words: Vec<WordSpan> = clip
             .words
-            .iter()
-            .map(|word| {
-                json!({
-                    "text": word.text,
-                    "startMs": (start_ms + word.start_ms).round() as i64,
-                    "endMs": (start_ms + word.end_ms).round() as i64,
-                })
-            })
+            .into_iter()
+            .map(|word| WordSpan { start_ms: start_ms + word.start_ms, end_ms: start_ms + word.end_ms, ..word })
             .collect();
-        scene_json.push(json!({
-            "id": scene.id,
-            "text": scene.text,
-            "start": ms_to_seconds(start_ms),
-            "end": ms_to_seconds(end_ms),
-            "words": words,
-        }));
+        spoken.push(Spoken { start_ms, end_ms, words });
         ensure_fits_wav(samples.len() + clip.samples.len())?;
         samples.extend_from_slice(&clip.samples);
         let pause = scene.pause_after.unwrap_or(if index == last { 0.0 } else { DEFAULT_PAUSE_SECONDS });
@@ -613,10 +611,154 @@ pub(crate) fn synthesize(request: &Synthesis) -> Result<Synthesized, Error> {
         samples.resize(samples.len() + pause_samples, 0.0);
     }
     let duration = ms_to_seconds(samples.len() as f64 * 1000.0 / f64::from(SAMPLE_RATE));
-    write_file(&request.output, &wav_bytes(&samples))?;
-    let timings = json!({"duration": duration, "wordTiming": WORD_TIMING, "scenes": scene_json});
+    let wav = wav_bytes(&samples);
+    let word_timing = match &aligner {
+        Some(transcriber) => {
+            align_words(&mut spoken, &heard_in(transcriber, &wav)?)?;
+            ALIGNED_WORD_TIMING
+        }
+        None => WORD_TIMING,
+    };
+    write_file(&request.output, &wav)?;
+    let scene_json: Vec<Value> = scenes.iter().zip(&spoken).map(|(scene, spoken)| scene_value(scene, spoken)).collect();
+    let timings = json!({"duration": duration, "wordTiming": word_timing, "scenes": scene_json});
     write_file(&request.timings, pretty(&timings)?.as_bytes())?;
     Ok(Synthesized { duration, scenes: scenes.len(), cached, engine: synth.id() })
+}
+
+struct Spoken {
+    start_ms: f64,
+    end_ms: f64,
+    words: Vec<WordSpan>,
+}
+
+fn scene_value(scene: &Scene, spoken: &Spoken) -> Value {
+    let words: Vec<Value> = spoken
+        .words
+        .iter()
+        .map(|word| {
+            json!({
+                "text": word.text,
+                "startMs": word.start_ms.round() as i64,
+                "endMs": word.end_ms.round() as i64,
+            })
+        })
+        .collect();
+    json!({
+        "id": scene.id,
+        "text": scene.text,
+        "start": ms_to_seconds(spoken.start_ms),
+        "end": ms_to_seconds(spoken.end_ms),
+        "words": words,
+    })
+}
+
+fn aligner(align: &Align) -> Result<Transcriber, Error> {
+    let engine = if align.command.is_some() { TranscribeEngine::Command } else { TranscribeEngine::Auto };
+    resolve_transcriber(engine, align.model.as_deref(), align.command.as_deref())
+}
+
+fn heard_in(transcriber: &Transcriber, wav: &[u8]) -> Result<Vec<CaptionWord>, Error> {
+    let work = tempfile::tempdir().map_err(|error| Error::io("creating a temp dir", error))?;
+    let audio = work.path().join("narration.wav");
+    write_file(&audio, wav)?;
+    heard_words(transcriber, &audio)
+}
+
+fn align_words(scenes: &mut [Spoken], heard: &[CaptionWord]) -> Result<(), Error> {
+    let mut matched = 0;
+    for scene in scenes {
+        let inside: Vec<&CaptionWord> = heard
+            .iter()
+            .filter(|word| {
+                let middle = (word.start_ms + word.end_ms) as f64 / 2.0;
+                middle >= scene.start_ms && middle < scene.end_ms
+            })
+            .collect();
+        let pairs = matching(&scene.words, &inside);
+        if pairs.is_empty() {
+            continue;
+        }
+        matched += pairs.len();
+        let mut anchors = vec![None; scene.words.len()];
+        for (word, at) in pairs {
+            let start = (inside[at].start_ms as f64).clamp(scene.start_ms, scene.end_ms);
+            let end = (inside[at].end_ms as f64).clamp(start, scene.end_ms);
+            anchors[word] = Some((start, end));
+        }
+        place(scene, &anchors);
+    }
+    if matched == 0 {
+        return Err(Error::invalid("--align: the transcriber heard none of the script's words"));
+    }
+    Ok(())
+}
+
+fn spelled(text: &str) -> String {
+    text.chars().filter(|character| character.is_alphanumeric()).flat_map(char::to_lowercase).collect()
+}
+
+fn matching(words: &[WordSpan], heard: &[&CaptionWord]) -> Vec<(usize, usize)> {
+    let script: Vec<String> = words.iter().map(|word| spelled(&word.text)).collect();
+    let said: Vec<String> = heard.iter().map(|word| spelled(&word.text)).collect();
+    let same = |i: usize, j: usize| !script[i].is_empty() && script[i] == said[j];
+    let width = said.len() + 1;
+    let mut longest = vec![0usize; (script.len() + 1) * width];
+    for i in (0..script.len()).rev() {
+        for j in (0..said.len()).rev() {
+            longest[i * width + j] = if same(i, j) {
+                longest[(i + 1) * width + j + 1] + 1
+            } else {
+                longest[(i + 1) * width + j].max(longest[i * width + j + 1])
+            };
+        }
+    }
+    let (mut i, mut j) = (0, 0);
+    let mut pairs = Vec::new();
+    while i < script.len() && j < said.len() {
+        if same(i, j) {
+            pairs.push((i, j));
+            i += 1;
+            j += 1;
+        } else if longest[(i + 1) * width + j] >= longest[i * width + j + 1] {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    pairs
+}
+
+fn place(scene: &mut Spoken, anchors: &[Option<(f64, f64)>]) {
+    let mut index = 0;
+    while index < anchors.len() {
+        if let Some((start, end)) = anchors[index] {
+            scene.words[index].start_ms = start;
+            scene.words[index].end_ms = end;
+            index += 1;
+            continue;
+        }
+        let mut first = index;
+        let past = anchors[index..].iter().position(Option::is_some).map_or(anchors.len(), |found| index + found);
+        let mut from = if first == 0 { scene.start_ms } else { scene.words[first - 1].end_ms };
+        let to = anchors.get(past).copied().flatten().map_or(scene.end_ms, |(start, _)| start);
+        while first > 0 && to - from < MIN_WORD_MS * (past - first) as f64 {
+            first -= 1;
+            from = scene.words[first].start_ms;
+        }
+        share(&mut scene.words[first..past], from, to.max(from));
+        index = past;
+    }
+}
+
+fn share(words: &mut [WordSpan], from: f64, to: f64) {
+    let total: f64 = words.iter().map(|word| weight(&word.text)).sum();
+    let mut used = 0.0;
+    for word in words {
+        word.start_ms = from + (to - from) * used / total;
+        used += weight(&word.text);
+        word.end_ms = from + (to - from) * used / total;
+    }
 }
 
 fn refuse_shared_paths(request: &Synthesis) -> Result<(), Error> {
@@ -971,6 +1113,13 @@ pub(crate) fn transcribe(request: &Transcription) -> Result<Transcribed, Error> 
         return Err(Error::invalid(format!("no audio file at {}", request.audio.display())));
     }
     let transcriber = resolve_transcriber(request.engine, request.model.as_deref(), request.command.as_deref())?;
+    let words = heard_words(&transcriber, &request.audio)?;
+    let rendered = render_captions(format, &words)?;
+    write_file(&request.output, rendered.as_bytes())?;
+    Ok(Transcribed { words: words.len(), engine: transcriber.name() })
+}
+
+fn heard_words(transcriber: &Transcriber, audio: &Path) -> Result<Vec<CaptionWord>, Error> {
     let work = tempfile::tempdir().map_err(|error| Error::io("creating a temp dir", error))?;
     let wav = work.path().join("audio.wav");
     run(&Invocation {
@@ -981,7 +1130,7 @@ pub(crate) fn transcribe(request: &Transcription) -> Result<Transcribed, Error> 
             "error".to_owned(),
             "-y".to_owned(),
             "-i".to_owned(),
-            text_of(&request.audio),
+            text_of(audio),
             "-vn".to_owned(),
             "-ac".to_owned(),
             "1".to_owned(),
@@ -995,7 +1144,7 @@ pub(crate) fn transcribe(request: &Transcription) -> Result<Transcribed, Error> 
         env: Vec::new(),
     })?;
     let transcript = work.path().join("transcript.json");
-    match &transcriber {
+    match transcriber {
         Transcriber::WhisperCpp { model } => run(&Invocation {
             program: "whisper-cli".to_owned(),
             args: vec![
@@ -1048,7 +1197,7 @@ pub(crate) fn transcribe(request: &Transcription) -> Result<Transcribed, Error> 
             })?;
         }
     }
-    let json_path = match &transcriber {
+    let json_path = match transcriber {
         Transcriber::Whisper { .. } => work.path().join("audio.json"),
         Transcriber::WhisperCpp { .. } | Transcriber::Command(_) => transcript,
     };
@@ -1056,10 +1205,7 @@ pub(crate) fn transcribe(request: &Transcription) -> Result<Transcribed, Error> 
         .map_err(|error| Error::io(format!("reading the transcript {}", json_path.display()), error))?;
     let value: Value =
         serde_json::from_str(&text).map_err(|error| Error::invalid(format!("the transcript is not JSON: {error}")))?;
-    let words = transcript_words(&value)?;
-    let rendered = render_captions(format, &words)?;
-    write_file(&request.output, rendered.as_bytes())?;
-    Ok(Transcribed { words: words.len(), engine: transcriber.name() })
+    transcript_words(&value)
 }
 
 fn text_of(path: &Path) -> String {
@@ -1589,6 +1735,20 @@ mod tests {
         assert_eq!(srt, "1\n00:00:00,000 --> 00:00:00,900\none two\n\n2\n00:00:02,000 --> 00:00:02,500\nthree\n");
         let vtt = render_captions(CaptionFormat::Vtt, &words).expect("vtt");
         assert!(vtt.starts_with("WEBVTT\n\n00:00:00.000 --> 00:00:00.900\none two\n"), "{vtt}");
+    }
+
+    fn caption(text: &str, start_ms: i64, end_ms: i64) -> CaptionWord {
+        CaptionWord { text: text.into(), start_ms, end_ms }
+    }
+
+    #[test]
+    fn a_missed_word_with_no_gap_shares_time_with_its_neighbour_and_nothing_heard_is_refused() {
+        let mut scenes = [Spoken { start_ms: 0.0, end_ms: 1000.0, words: estimate_words("go to town", 1000.0, &[]) }];
+        align_words(&mut scenes, &[caption("go", 100, 500), caption("town", 500, 900)]).expect("aligns");
+        let times: Vec<(f64, f64)> = scenes[0].words.iter().map(|word| (word.start_ms, word.end_ms)).collect();
+        assert_eq!(times, [(100.0, 300.0), (300.0, 500.0), (500.0, 900.0)]);
+        let error = align_words(&mut scenes, &[caption("elsewhere", 0, 100)]).expect_err("no match");
+        assert!(error.to_string().contains("heard none"), "{error}");
     }
 
     #[test]

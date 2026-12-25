@@ -257,6 +257,93 @@ fn auto_without_a_speech_tool_names_the_way_out() {
 }
 
 #[cfg(unix)]
+fn long_tone(dir: &Path, seconds: u32) {
+    let samples = 48_000 * seconds;
+    let mut wav = Vec::new();
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36 + samples * 2).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&[16, 0, 0, 0, 1, 0, 1, 0]);
+    wav.extend_from_slice(&48_000u32.to_le_bytes());
+    wav.extend_from_slice(&96_000u32.to_le_bytes());
+    wav.extend_from_slice(&[2, 0, 16, 0]);
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&(samples * 2).to_le_bytes());
+    for index in 0..samples {
+        let value = (f64::from(index) * 440.0 * std::f64::consts::TAU / 48_000.0).sin() * 16_000.0;
+        wav.extend_from_slice(&(value as i16).to_le_bytes());
+    }
+    std::fs::write(dir.join("tone.wav"), wav).expect("the tone is written");
+}
+
+#[cfg(unix)]
+fn word_times(scene: &Value) -> Vec<(String, i64, i64)> {
+    scene["words"]
+        .as_array()
+        .expect("words")
+        .iter()
+        .map(|word| {
+            let time = |key: &str| word[key].as_i64().expect("a time");
+            (word["text"].as_str().expect("a text").to_owned(), time("startMs"), time("endMs"))
+        })
+        .collect()
+}
+
+#[cfg(unix)]
+#[test]
+fn aligned_words_take_the_heard_times_and_a_missed_word_is_placed_between_them() {
+    let dir = scratch();
+    let template = fake_engine(dir.path());
+    long_tone(dir.path(), 4);
+    write_script(
+        dir.path(),
+        "talk.json",
+        r#"[{"id":"one","text":"One, two three four."},{"id":"two","text":"Five six"}]"#,
+    );
+    let heard: Vec<Value> = [
+        (" one", 100, 400),
+        (" Three", 2000, 2500),
+        (" four", 2500, 2900),
+        (" five", 4700, 5000),
+        (" sicks", 5000, 5400),
+    ]
+    .iter()
+    .map(|(text, from, to)| json!({"text": text, "offsets": {"from": from, "to": to}}))
+    .collect();
+    std::fs::write(dir.path().join("heard.json"), json!({ "transcription": heard }).to_string()).expect("heard");
+    std::fs::write(dir.path().join("fake-transcriber.sh"), "#!/bin/sh\ncp \"$(dirname \"$0\")/heard.json\" \"$2\"\n")
+        .expect("the fake transcriber is written");
+    let listen = format!("sh {}/fake-transcriber.sh {{audio}} {{out}}", dir.path().display());
+    let output = cli(
+        dir.path(),
+        &[
+            "voice",
+            "talk.json",
+            "-o",
+            "voice.wav",
+            "--engine",
+            "command",
+            "--command",
+            &template,
+            "--align",
+            "--align-command",
+            &listen,
+        ],
+    );
+    assert!(output.status.success(), "{}", words_of(&output));
+    let timings = timings_of(dir.path());
+    assert_eq!(timings["wordTiming"], "aligned");
+    let first = word_times(&timings["scenes"][0]);
+    assert_eq!(first[0], ("One,".to_owned(), 100, 400));
+    assert_eq!(first[1], ("two".to_owned(), 400, 2000), "the missed word fills the gap");
+    assert_eq!(first[2], ("three".to_owned(), 2000, 2500));
+    assert_eq!(first[3], ("four.".to_owned(), 2500, 2900));
+    let second = word_times(&timings["scenes"][1]);
+    assert_eq!(second[0], ("Five".to_owned(), 4700, 5000));
+    assert_eq!(second[1], ("six".to_owned(), 5000, 8500), "a misheard last word runs to the scene's end");
+}
+
+#[cfg(unix)]
 #[test]
 fn whisper_words_become_captions_in_each_format() {
     let dir = scratch();
