@@ -958,6 +958,73 @@ fn turbulence_is_the_same_on_one_and_four_workers() {
 }
 
 #[test]
+fn grow_and_shrink_move_the_edge_by_their_radius() {
+    if !have_gpu() {
+        return;
+    }
+    let lit = |id: &str| {
+        let still = shot("outline.tsx", id, 0);
+        let across: Vec<u32> = (80..140).filter(|x| still.at(*x, 85) == [255, 0, 0, 255]).collect();
+        let down: Vec<u32> = (60..120).filter(|y| still.at(105, *y) == [255, 0, 0, 255]).collect();
+        let partial = still.pixels.chunks(4).filter(|p| p[0] != 0 && p[0] != 255).count();
+        assert_eq!(partial, 0, "{id} has hard edges");
+        (across, down)
+    };
+    assert_eq!(lit("plain"), ((100..110).collect(), (80..90).collect()));
+    assert_eq!(lit("grow"), ((96..114).collect(), (76..94).collect()), "10 grown by 4 is 18");
+    assert_eq!(lit("shrink"), ((102..108).collect(), (82..88).collect()), "10 shrunk by 2 is 6");
+    refused("outline.tsx", "wide-grow", "Fx.grow: radius");
+}
+
+#[test]
+fn an_outline_is_round_and_leaves_the_fill_alone() {
+    if !have_gpu() {
+        return;
+    }
+    let plain = shot("outline.tsx", "plain", 0);
+    let outline = shot("outline.tsx", "outline", 0);
+    for y in 80..90 {
+        for x in 100..110 {
+            assert_eq!(outline.at(x, y), plain.at(x, y), "the fill at ({x}, {y})");
+        }
+    }
+    for (x, y) in [(92, 85), (117, 85), (105, 72), (105, 97), (96, 76)] {
+        assert_eq!(outline.at(x, y), [0, 255, 0, 255], "outline at ({x}, {y})");
+    }
+    for (x, y) in [(91, 85), (118, 85), (105, 71), (105, 98), (93, 73), (116, 96)] {
+        assert_eq!(outline.at(x, y), [0, 0, 0, 255], "nothing at ({x}, {y})");
+    }
+    refused("outline.tsx", "wide-outline", "Fx.outline: width");
+    refused("outline.tsx", "bad-color", "Fx.outline: color");
+}
+
+#[test]
+fn an_edge_glow_fades_out_from_the_shape() {
+    if !have_gpu() {
+        return;
+    }
+    let plain = shot("outline.tsx", "plain", 0);
+    let glow = shot("outline.tsx", "glow", 0);
+    assert_eq!(glow.at(105, 85), plain.at(105, 85), "the fill");
+    let fall: Vec<u8> = [111, 115, 120, 126].iter().map(|x| glow.at(*x, 85)[2]).collect();
+    assert!(fall.windows(2).all(|pair| pair[0] > pair[1]) && fall[0] > 40, "fades: {fall:?}");
+    assert_eq!(glow.at(136, 85), [0, 0, 0, 255], "gone past its width");
+    refused("outline.tsx", "wide-glow", "Fx.edgeGlow: width");
+}
+
+#[test]
+fn outlines_and_growth_are_the_same_on_one_and_four_workers() {
+    if !have_gpu() || !have_ffmpeg() {
+        return;
+    }
+    for id in ["grow", "outline", "glow"] {
+        let one = hashes_comp("outline.tsx", Some(id), 1);
+        assert_eq!(one.len(), 20, "one hash a frame");
+        assert_eq!(one, hashes_comp("outline.tsx", Some(id), 4), "{id}");
+    }
+}
+
+#[test]
 fn a_directional_blur_smears_along_its_angle_only() {
     if !have_gpu() {
         return;
