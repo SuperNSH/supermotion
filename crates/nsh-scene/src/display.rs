@@ -1,3 +1,4 @@
+use std::ops::Range;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use nsh_core::canvas as cv;
@@ -644,6 +645,13 @@ pub enum DisplayItem {
     RestoreLayer,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NamedNode {
+    pub id: u32,
+    pub name: Arc<str>,
+    pub items: Range<usize>,
+}
+
 #[derive(Clone, Debug)]
 pub struct DisplayList {
     size: Size,
@@ -651,6 +659,7 @@ pub struct DisplayList {
     background: Rgba,
     items: Arc<Vec<DisplayItem>>,
     fonts: u32,
+    named: Vec<NamedNode>,
 }
 
 impl DisplayList {
@@ -659,7 +668,14 @@ impl DisplayList {
     }
 
     pub fn with_capacity(size: Size, pixel_ratio: f32, background: Rgba, capacity: usize) -> Self {
-        Self { size, pixel_ratio, background, items: Arc::new(Vec::with_capacity(capacity)), fonts: 0 }
+        Self {
+            size,
+            pixel_ratio,
+            background,
+            items: Arc::new(Vec::with_capacity(capacity)),
+            fonts: 0,
+            named: Vec::new(),
+        }
     }
 
     #[cfg(test)]
@@ -697,6 +713,14 @@ impl DisplayList {
 
     pub fn items(&self) -> &[DisplayItem] {
         &self.items
+    }
+
+    pub fn named(&self) -> &[NamedNode] {
+        &self.named
+    }
+
+    pub(crate) fn name_items_from(&mut self, first: usize, id: u32, name: Arc<str>) {
+        self.named.push(NamedNode { id, name, items: first..self.items.len() });
     }
 
     pub fn items_mut(&mut self) -> &mut [DisplayItem] {

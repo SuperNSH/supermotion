@@ -39,7 +39,7 @@ pub(super) fn prepare(writer: &AVAssetWriter, config: &EncoderConfig) -> Result<
     if config.audio.is_empty() {
         return Ok(None);
     }
-    let mixer = Box::new(Mixer::open(&config.audio, config.duration_s(), config.loudness)?);
+    let mixer = Box::new(Mixer::open(&config.audio, config.duration_s(), config.loudness.as_ref())?);
     let media_type = constant!(AVMediaTypeAudio);
     let aac = aac_settings()?;
     // SAFETY: the settings are checked by canApply before the input is created, so the writer does not raise.

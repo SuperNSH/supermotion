@@ -49,6 +49,8 @@ export type Font = {
 
 export const DEFAULT_FONT_SIZE = 48;
 
+export const ONE_TEXT = "supermotion:text";
+
 export function fail(component: string, message: string): never {
   throw new Error(`${component}: ${message}`);
 }

@@ -1999,6 +1999,25 @@ fn lock_of(dir: &Path) -> serde_json::Value {
 }
 
 #[test]
+fn a_project_from_init_renders_as_a_folder() {
+    let project = project_of("folder");
+    let still = project.path().join("still.png");
+    let render =
+        || run(Command::new(binary()).arg("still").arg(project.path()).arg("-o").arg(&still).args(["--scale", "0.1"]));
+    let output = render();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(still.is_file());
+    let config = project.path().join("nsh.json");
+    let mut names_no_entry: serde_json::Value = serde_json::from_slice(&std::fs::read(&config).unwrap()).unwrap();
+    names_no_entry.as_object_mut().unwrap().remove("entry");
+    std::fs::write(&config, names_no_entry.to_string()).unwrap();
+    let output = render();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(stderr.contains(r#"add "entry": "video.tsx" to its nsh.json"#) && !stderr.contains("App.tsx"), "{stderr}");
+}
+
+#[test]
 fn add_writes_the_item_and_a_lock_file_and_prints_the_import() {
     let project = project_of("add");
     let (ok, stdout, stderr) = add(project.path(), &["divider"]);

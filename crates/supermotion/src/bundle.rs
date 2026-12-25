@@ -376,9 +376,14 @@ fn checked_fps(fps: f64) -> Result<f64, Error> {
 
 pub(crate) fn resolve_entry(entry: &Path) -> Result<PathBuf, Error> {
     let entry = if entry.is_dir() {
-        nsh_bundler::app_dir::config_entry(entry)
-            .map_err(|e| Error::bundle(entry, e))?
-            .unwrap_or_else(|| entry.join(nsh_bundler::app_dir::ENTRY))
+        let named = nsh_bundler::app_dir::config_entry(entry).map_err(|e| Error::bundle(entry, e))?;
+        let default = entry.join(nsh_bundler::app_dir::ENTRY);
+        named.or_else(|| default.is_file().then_some(default)).ok_or_else(|| {
+            Error::invalid(format!(
+                r#"{} does not say which file to render: pass the .tsx file, or add "entry": "video.tsx" to its nsh.json"#,
+                entry.display()
+            ))
+        })?
     } else {
         entry.to_path_buf()
     };

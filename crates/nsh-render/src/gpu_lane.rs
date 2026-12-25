@@ -96,7 +96,7 @@ impl GpuLane {
         color_space: Option<skia_safe::ColorSpace>,
     ) -> Option<(Surface, objc2::rc::Retained<objc2::runtime::ProtocolObject<dyn objc2_metal::MTLTexture>>)> {
         use objc2_metal::{MTLDevice, MTLPixelFormat, MTLTextureDescriptor, MTLTextureUsage};
-        use skia_safe::gpu::{backend_render_targets, mtl};
+        use skia_safe::gpu::{backend_textures, mtl};
         let device = self.shared.metal_device()?;
         // SAFETY: a plain descriptor for a 2D BGRA texture of a positive size, without mipmaps.
         let descriptor = unsafe {
@@ -111,12 +111,14 @@ impl GpuLane {
         let texture = device.newTextureWithDescriptor_iosurface_plane(&descriptor, io_surface, 0)?;
         // SAFETY: the texture is live for the surface's use; Skia retains its own reference.
         let info = unsafe { mtl::TextureInfo::new(objc2::rc::Retained::as_ptr(&texture).cast()) };
-        let target = backend_render_targets::make_mtl((width, height), &info);
+        // SAFETY: the info names a live 2D texture of this size without mipmaps.
+        let target = unsafe { backend_textures::make_mtl((width, height), Mipmapped::No, &info, "nsh video frame") };
         let props = surface_props();
-        let surface = gpu::surfaces::wrap_backend_render_target(
+        let surface = gpu::surfaces::wrap_backend_texture(
             &mut self.context,
             &target,
             SurfaceOrigin::TopLeft,
+            None,
             ColorType::BGRA8888,
             color_space,
             Some(&props),

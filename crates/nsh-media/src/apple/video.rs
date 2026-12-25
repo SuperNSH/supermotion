@@ -740,7 +740,7 @@ fn video_shape(track: &AVAssetTrack, format: &Format, path: &Path) -> Result<Vid
             width: width as usize,
             height: height as usize,
         }),
-        in_milliseconds: false,
+        rounding: 0.0,
     })
 }
 

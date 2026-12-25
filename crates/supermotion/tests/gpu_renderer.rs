@@ -495,6 +495,30 @@ fn a_gpu_motion_blur_resolves_its_sub_frames_into_the_native_encoders_pixel_buff
     assert_native_parity(&gpu_video, &cpu_video);
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn both_encoders_read_the_same_gpu_frames() {
+    if !have_gpu() || !nsh_media::ffmpeg_installed() {
+        return;
+    }
+    let dir = scratch("encoder-frames");
+    let hashes = |backend: nsh_media::Backend, blur: Option<MotionBlur>| {
+        let tag = format!("{backend:?}-{}", blur.is_some());
+        let path = dir.path().join(format!("{tag}.txt"));
+        let mut job = RenderJob::new(fixture("tilted-glass.tsx"), dir.path().join(format!("{tag}.mp4")));
+        job.renderer = Renderer::Gpu;
+        job.backend = backend;
+        job.frame_hashes = Some(path.clone());
+        job.motion_blur = blur;
+        render(&job, |_| {}).expect("renders");
+        std::fs::read_to_string(path).expect("the hash file")
+    };
+    for blur in [None, Some(MotionBlur::new(4, 180.0).expect("a valid blur"))] {
+        let native = hashes(nsh_media::Backend::Native, blur);
+        assert_eq!(native, hashes(nsh_media::Backend::Ffmpeg, blur), "blur {blur:?}");
+    }
+}
+
 #[test]
 fn a_text_box_matches_between_the_renderers_and_for_any_painter_count() {
     let dir = scratch("gpu-text-box");
