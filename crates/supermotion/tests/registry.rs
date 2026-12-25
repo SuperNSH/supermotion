@@ -356,7 +356,9 @@ fn official_items_pass_check_in_landscape_portrait_and_square() {
             let entry = std::fs::read_to_string(project.join("video.tsx")).expect("the entry");
             let sized = entry.replace("width={640} height={360}", &format!("width={{{width}}} height={{{height}}}"));
             std::fs::write(project.join("sized.tsx"), sized).expect("the sized entry");
-            supermotion(project, &["check", "sized.tsx"]);
+            let report = supermotion(project, &["check", "sized.tsx"]);
+            let report = String::from_utf8_lossy(&report.stdout);
+            assert!(!report.contains("MOTION_W016"), "{}: {report}", item.name);
         }
     }
 }

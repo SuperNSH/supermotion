@@ -55,7 +55,7 @@ export function DiffView(props: DiffViewProps) {
   const removes = lines.length - lines.filter((line) => line.kind !== "remove").length;
   const each = Math.min(6, (total * 0.35) / Math.max(1, adds));
   const row = px(58);
-  const code = { fontFamily: mono, fontSize: px(32), color: theme.foreground, whiteSpace: "pre" } as const;
+  const code = { fontFamily: mono, fontSize: px(32), color: theme.foreground } as const;
   const count = { fontFamily: mono, fontSize: px(30), fontWeight: 700 } as const;
   return (
     <View style={{ position: "absolute", left: 0, top: 0, width: video.width, height: video.height, alignItems: "center", justifyContent: "center", opacity: leave(frame(), props.durationInFrames) }}>
