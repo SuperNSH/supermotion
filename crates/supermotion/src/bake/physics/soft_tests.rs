@@ -217,6 +217,33 @@ fn a_soft_scene_bakes_the_committed_bytes_on_every_system() {
     );
 }
 
+fn drive_under_a_curtain() -> Value {
+    let wheels: Vec<Value> = [-0.75, 0.75]
+        .iter()
+        .flat_map(|x| [-0.65, 0.65].map(|z| json!({ "position": [x, -0.1, z], "radius": 0.3 })))
+        .collect();
+    json!({ "ground": true,
+        "cloth": { "curtain": { "size": [1, 1], "position": [0, 4, 0], "segments": [4, 4], "pins": ["top"] } },
+        "bodies": { "car": { "shape": "box", "size": [2, 0.4, 1.1], "positions": [-4, 0.8, 0], "density": 100 } },
+        "vehicle": { "chassis": "car", "wheels": wheels, "throttle": [{ "frame": 0, "value": 2.5 }] } })
+}
+
+#[test]
+fn a_cloth_and_a_vehicle_share_a_scene() {
+    let bake = soft(drive_under_a_curtain(), 60);
+    let place = |name: &str, item, frame| {
+        bake.pose(bake.track(name).expect("a track"), item, f64::from(frame)).expect("a pose").position
+    };
+    assert_eq!(bake.track("car.wheels").expect("a track").items, 4);
+    assert!(place("car", 0, 59)[0] - place("car", 0, 0)[0] > 1.0);
+    for wheel in 0..4 {
+        assert!(distance(place("car.wheels", wheel, 59), place("car", 0, 59)) < 1.2);
+    }
+    let curtain = points(&bake, "curtain", 59);
+    assert_eq!(curtain.len(), 25);
+    assert!((highest(&curtain) - 4.5).abs() < 1e-3 && lowest(&curtain) > 3.0);
+}
+
 #[test]
 fn a_soft_body_that_cannot_be_simulated_says_why() {
     let cloth = |field: &str, value: Value| {
