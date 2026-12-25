@@ -1,0 +1,33 @@
+{
+  "$schema": "https://ui.shadcn.com/schema/registry-item.json",
+  "name": "outro-grid",
+  "type": "registry:component",
+  "title": "Outro grid",
+  "description": "An end screen with slots for the next videos and a subscribe button.",
+  "files": [
+    {
+      "path": "outro-grid.tsx",
+      "type": "registry:component"
+    }
+  ],
+  "registryDependencies": [],
+  "meta": {
+    "version": "1.0.0",
+    "license": "MIT",
+    "maintainer": "supermotion",
+    "released": "2026-12-25",
+    "engine": "0.1.0",
+    "plain": [
+      "end of video screen",
+      "show other videos",
+      "subscribe at the end",
+      "watch next screen"
+    ],
+    "technical": [
+      "end screen",
+      "end card",
+      "outro"
+    ],
+    "example": "<OutroGrid videos={[{ title: \"Part two\" }, { title: \"Start here\" }]} />"
+  }
+}

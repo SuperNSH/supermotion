@@ -128,6 +128,18 @@ Types: `CursorZoomOptions`, `CursorZoom`.
 | `photo-card` | `import { PhotoCard } from "./components/photo-card"` | Photo with a caption and a slow zoom: `src, caption?, variant? = polaroid\|frame, tilt?` (-15 to 15)`, theme?, durationInFrames?`. |
 | `photo-grid` | `import { PhotoGrid } from "./components/photo-grid"` | Collage that moves between three layouts (two photos: side by side and stacked): `photos` (2 to 6), `caption?, everyFrames? = 45, theme?, durationInFrames?`. |
 | `spec-row` | `import { SpecRow } from "./components/spec-row"` | Icons with numbers: `specs` (1 to 5 of {value, label, icon? = bed\|bath\|area\|car\|calendar\|pin, path?}), `theme?, durationInFrames?`. |
+| `bg-grid` | `import { BgGrid } from "./components/bg-grid"` | Full-frame drifting pattern with a soft glow: `variant? = grid\|dots\|hexagons\|stripes\|checks, loopFrames? = 180, theme?, durationInFrames?`. Frame `loopFrames` equals frame 0; `durationInFrames` adds a fade in and out. |
+| `bg-floor-grid` | `import { BgFloorGrid } from "./components/bg-floor-grid"` | Full-frame grid floor running to a glowing horizon: `loopFrames? = 180, theme?, durationInFrames?`. Frame `loopFrames` equals frame 0; `durationInFrames` adds a fade in and out. |
+| `bg-streaks` | `import { BgStreaks } from "./components/bg-streaks"` | Full-frame moving streaks: `variant? = meteors\|beams\|speed-lines, loopFrames? = 180, theme?, durationInFrames?`. Frame `loopFrames` equals frame 0; `durationInFrames` adds a fade in and out. |
+| `bg-flow` | `import { BgFlow } from "./components/bg-flow"` | Full-frame slow liquid colour: `variant? = silk\|liquid-metal\|domain-warp, loopFrames? = 240, theme?, durationInFrames?`. Frame `loopFrames` equals frame 0; `durationInFrames` adds a fade in and out. |
+| `bg-topo` | `import { BgTopo } from "./components/bg-topo"` | Full-frame drifting contour lines like a map: `loopFrames? = 240, theme?, durationInFrames?`. Frame `loopFrames` equals frame 0; `durationInFrames` adds a fade in and out. |
+| `bg-rings` | `import { BgRings } from "./components/bg-rings"` | Full-frame expanding rings or a radar sweep: `variant? = ripple\|radar, loopFrames? = 180, theme?, durationInFrames?`. Frame `loopFrames` equals frame 0; `durationInFrames` adds a fade in and out. |
+| `bg-bokeh` | `import { BgBokeh } from "./components/bg-bokeh"` | Full-frame soft out-of-focus lights drifting: `loopFrames? = 240, theme?, durationInFrames?`. Frame `loopFrames` equals frame 0; `durationInFrames` adds a fade in and out. |
+| `kinetic-stack` | `import { KineticStack } from "./components/kinetic-stack"` | Words stack into a block, one per beat: `words` (1 to 8, at most 16 characters each), `everyFrames? = 12, theme?, durationInFrames?`. |
+| `spotlight-steps` | `import { SpotlightSteps } from "./components/spotlight-steps"` | Dims all but one area, then moves on: `areas` (1 to 8 of {x, y, width, height, label?}, fractions), `everyFrames? = 45` (above 12), `dim? = 0.72, theme?, durationInFrames?, children?`. |
+| `logo-sting` | `import { LogoSting } from "./components/logo-sting"` | Full-frame logo animation with a name: `name` (at most 24 characters), `path?` (SVG path in a 24-unit box, filled), `variant? = draw-on\|assemble\|flash\|rings, theme?, durationInFrames?`. |
+| `follow-card` | `import { FollowCard } from "./components/follow-card"` | Full-frame profile card whose button gets pressed: `name, handle, avatar?, buttonLabel? = Follow, pressedLabel? = Following, pressAt? = 45, theme?, durationInFrames?`. |
+| `outro-grid` | `import { OutroGrid } from "./components/outro-grid"` | Full-frame end screen: `videos` (1 to 3 of {title, image?}), `heading? = Watch next, buttonLabel? = Subscribe, theme?, durationInFrames?`. |
 
 ### Sizes: `useUnit()`
 

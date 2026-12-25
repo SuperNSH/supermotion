@@ -516,6 +516,84 @@ fn logo_rows_never_put_a_logo_next_to_itself() {
     }
 }
 
+const BACKDROP: &str =
+    r##"loopFrames={40} theme={{ accent: "#ff00ff", background: "#000000", foreground: "#ffffff" }}"##;
+
+fn rgba_of(path: &Path) -> Vec<[u8; 4]> {
+    let file = std::io::BufReader::new(std::fs::File::open(path).expect("the still"));
+    let mut reader = png::Decoder::new(file).read_info().expect("a PNG header");
+    let mut pixels = vec![0; reader.output_buffer_size().expect("a PNG size")];
+    reader.next_frame(&mut pixels).expect("PNG pixels");
+    pixels.as_chunks::<4>().0.to_vec()
+}
+
+fn refuses(project: &Path, message: &str) {
+    let output = Command::new(env!("CARGO_BIN_EXE_supermotion"))
+        .args(["still", "video.tsx", "-o", "bad.png", "--renderer", "cpu"])
+        .current_dir(project)
+        .output()
+        .expect("the CLI starts");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains(message), "{message}: {stderr}");
+}
+
+fn loops_as_a_background(name: &str, component: &str, variants: &[&str]) {
+    let dir = tempfile::Builder::new().prefix("supermotion-backdrop-").tempdir().expect("a temp dir");
+    let project = dir.path();
+    supermotion(project, &["add", name]);
+    let imports = format!("import {{ {component} }} from \"./components/{name}\";");
+    let show = |props: &str| write_entry(project, "video.tsx", &imports, &format!("<{component} {props} />"));
+    let mut seen: Vec<Vec<[u8; 4]>> = Vec::new();
+    let named: Vec<String> = variants.iter().map(|variant| format!("variant=\"{variant}\"")).collect();
+    for variant in if named.is_empty() { vec![String::new()] } else { named } {
+        show(&format!("{variant} {BACKDROP}"));
+        let early = rgba_of(&still(project, "5"));
+        assert!(early == rgba_of(&still(project, "45")), "{name} {variant}: the loop does not close");
+        assert!(early != rgba_of(&still(project, "15")), "{name} {variant}: nothing moves");
+        show(&format!("{variant} loopFrames={{40}}"));
+        let entry = project.join("video.tsx");
+        let source = std::fs::read_to_string(&entry).unwrap();
+        std::fs::write(&entry, source.replace("durationInFrames={60} component", "durationInFrames={41} component"))
+            .unwrap();
+        assert!(
+            rgba_of(&still(project, "0")) == rgba_of(&still(project, "40")),
+            "{name} {variant}: frame loopFrames is not frame 0"
+        );
+        let tinted = early.iter().filter(|p| p[0] > 24 && p[2] > 24 && p[1] < p[0] / 2).count();
+        assert!(tinted > 200, "{name} {variant}: {tinted} accent pixels");
+        assert!(!seen.contains(&early), "{name}: {variant} looks like an earlier variant");
+        seen.push(early);
+    }
+    show(&format!("{BACKDROP} durationInFrames={{60}}"));
+    assert!(rgba_of(&still(project, "0")).iter().all(|p| *p == [0, 0, 0, 255]), "{name}: no entrance");
+    show("loopFrames={1}");
+    refuses(project, &format!("{component}: loopFrames"));
+    if !variants.is_empty() {
+        show("variant=\"nope\"");
+        refuses(project, &format!("{component}: variant \"nope\""));
+    }
+}
+
+#[test]
+fn bg_grid_loops_in_every_pattern() {
+    loops_as_a_background("bg-grid", "BgGrid", &["grid", "dots", "hexagons", "stripes", "checks"]);
+}
+
+#[test]
+fn bg_floor_grid_loops() {
+    loops_as_a_background("bg-floor-grid", "BgFloorGrid", &[]);
+}
+
+#[test]
+fn bg_streaks_loops_in_every_style() {
+    loops_as_a_background("bg-streaks", "BgStreaks", &["meteors", "beams", "speed-lines"]);
+}
+
+#[test]
+fn bg_flow_loops_in_every_liquid() {
+    loops_as_a_background("bg-flow", "BgFlow", &["silk", "liquid-metal", "domain-warp"]);
+}
+
 #[test]
 fn logo_rows_run_off_both_edges_of_the_frame() {
     let dir = rows_of_three_pictures();
@@ -1156,4 +1234,144 @@ fn a_long_sale_caption_stays_on_one_line_inside_the_ring() {
     assert!(height < size * 1.6, "the caption wraps: {height} at {size}");
     let across = number(&caption["bounds"]["right"]) - number(&caption["bounds"]["left"]);
     assert!(across <= 92.0, "the caption is {across} wide, the ring holds 90");
+}
+
+#[test]
+fn bg_topo_loops() {
+    loops_as_a_background("bg-topo", "BgTopo", &[]);
+}
+
+#[test]
+fn bg_rings_loops_in_every_style() {
+    loops_as_a_background("bg-rings", "BgRings", &["ripple", "radar"]);
+}
+
+#[test]
+fn bg_bokeh_loops() {
+    loops_as_a_background("bg-bokeh", "BgBokeh", &[]);
+}
+
+#[test]
+fn kinetic_stack_adds_one_word_per_beat() {
+    let dir = project_with(
+        "kinetic-stack",
+        "KineticStack",
+        r##"<KineticStack words={["Make", "videos", "from", "code"]} everyFrames={12} theme={{ accent: "#ff00ff", background: "#000000", foreground: "#ffffff" }} />"##,
+    );
+    let rows = |frame: &str| {
+        let pixels = rgba_of(&still(dir.path(), frame));
+        let lit: Vec<usize> = pixels
+            .as_chunks::<640>()
+            .0
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| row.iter().any(|p| p[0] > 200))
+            .map(|(y, _)| y)
+            .collect();
+        (lit.first().copied().unwrap_or(0), lit.last().copied().unwrap_or(0))
+    };
+    let (first, all) = (rows("10"), rows("58"));
+    assert!(first.1 > first.0 && all.1 - all.0 > 2 * (first.1 - first.0), "{first:?} {all:?}");
+}
+
+#[test]
+fn kinetic_stack_refuses_a_word_with_a_line_break() {
+    let dir = project_with("kinetic-stack", "KineticStack", r##"<KineticStack words={["a\nbbbbbbbbbb", "c"]} />"##);
+    refuses(dir.path(), "KineticStack: words[0] must be a single line");
+}
+
+#[test]
+fn spotlight_steps_lights_one_area_and_then_the_next() {
+    let dir = project_with(
+        "spotlight-steps",
+        "SpotlightSteps",
+        r##"<SpotlightSteps areas={[{ x: 0.1, y: 0.2, width: 0.2, height: 0.2 }, { x: 0.6, y: 0.6, width: 0.2, height: 0.2 }]} everyFrames={30}><View style={{ width: "100%", height: "100%", backgroundColor: "#ffffff" }} /></SpotlightSteps>"##,
+    );
+    let red = |frame: &str, x: usize, y: usize| rgba_of(&still(dir.path(), frame))[y * 640 + x][0];
+    let (first, second) = ((128, 108), (448, 252));
+    assert!(
+        red("25", first.0, first.1) > 240 && red("25", second.0, second.1) < 120,
+        "the first area is not the lit one"
+    );
+    assert!(red("55", first.0, first.1) < 120 && red("55", second.0, second.1) > 240, "the light did not move");
+}
+
+#[test]
+fn logo_sting_plays_in_every_style() {
+    let dir = project_with(
+        "logo-sting",
+        "LogoSting",
+        r##"<LogoSting name="Northwind" theme={{ accent: "#ff00ff" }} durationInFrames={60} />"##,
+    );
+    let mut seen: Vec<Vec<[u8; 4]>> = Vec::new();
+    for variant in ["draw-on", "assemble", "flash", "rings"] {
+        write_entry(
+            dir.path(),
+            "video.tsx",
+            "import { LogoSting } from \"./components/logo-sting\";",
+            &format!(
+                r##"<LogoSting variant="{variant}" name="Northwind" theme={{{{ accent: "#ff00ff" }}}} durationInFrames={{60}} />"##
+            ),
+        );
+        assert!(magenta_pixels(&still(dir.path(), "40")) > 200, "{variant}: no mark");
+        assert_eq!(magenta_pixels(&still(dir.path(), "0")), 0, "{variant}: no entrance");
+        assert_eq!(magenta_pixels(&still(dir.path(), "59")), 0, "{variant}: no exit");
+        let early = rgba_of(&still(dir.path(), "8"));
+        assert!(!seen.contains(&early), "{variant} looks like an earlier variant");
+        seen.push(early);
+    }
+    write_entry(
+        dir.path(),
+        "video.tsx",
+        "import { LogoSting } from \"./components/logo-sting\";",
+        r##"<LogoSting variant="nope" name="N" />"##,
+    );
+    refuses(dir.path(), "LogoSting: variant \"nope\"");
+}
+
+#[test]
+fn logo_sting_draws_a_long_outline_from_nothing() {
+    let dir = project_with(
+        "logo-sting",
+        "LogoSting",
+        r##"<LogoSting name="Northwind" path="M1 2 L23 3 L1 4 L23 5 L1 6 L23 7 L1 8 L23 9 L1 10 L23 11 L1 12 L23 13 L1 14 L23 15 L1 16 L23 17 L1 18 L23 19 L1 20 L23 21 L1 22" theme={{ accent: "#ff00ff" }} />"##,
+    );
+    let at_start = magenta_pixels(&still(dir.path(), "1"));
+    let drawn = magenta_pixels(&still(dir.path(), "20"));
+    assert!(at_start < 20 && drawn > 500, "{at_start} {drawn}");
+}
+
+#[test]
+fn follow_card_button_gets_pressed() {
+    let dir = project_with(
+        "follow-card",
+        "FollowCard",
+        r##"<FollowCard name="Ada Okafor" handle="@ada" pressAt={30} theme={{ accent: "#ff00ff" }} durationInFrames={60} />"##,
+    );
+    let (before, after) = (magenta_pixels(&still(dir.path(), "24")), magenta_pixels(&still(dir.path(), "45")));
+    assert!(before > after + 500 && after > 20, "{before} {after}");
+    assert_eq!(magenta_pixels(&still(dir.path(), "59")), 0, "no exit");
+}
+
+#[test]
+fn follow_card_keeps_an_emoji_initial_whole() {
+    let avatar = |name: &str| {
+        let dir = project_with("follow-card", "FollowCard", &format!(r##"<FollowCard name="{name}" handle="@r" />"##));
+        let pixels = rgba_of(&still(dir.path(), "30"));
+        (90..162).flat_map(|y| pixels[y * 640 + 284..y * 640 + 356].to_vec()).collect::<Vec<[u8; 4]>>()
+    };
+    assert!(avatar("🚀 Rocket") != avatar("🐱 Rocket"), "both emoji were cut to the same half");
+}
+
+#[test]
+fn outro_grid_holds_a_slot_per_video_and_a_subscribe_button() {
+    let dir = project_with(
+        "outro-grid",
+        "OutroGrid",
+        r##"<OutroGrid videos={[{ title: "Part two" }, { title: "Start here" }]} theme={{ accent: "#ff00ff" }} durationInFrames={60} />"##,
+    );
+    let (left, _, right, _) = magenta_bounds(&still(dir.path(), "45"));
+    assert!(left < 200 && right > 440, "{left} {right}");
+    assert_eq!(magenta_pixels(&still(dir.path(), "0")), 0, "no entrance");
+    assert_eq!(magenta_pixels(&still(dir.path(), "59")), 0, "no exit");
 }

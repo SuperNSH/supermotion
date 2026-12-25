@@ -176,7 +176,8 @@ the project's capabilities; `add` says so and lists the files.
 
  `supermotion add --list` shows the official items: `divider`, five caption looks, four lower thirds, `headline-slam`,
 `title-lockup`, `chapter-card`, `callout-circle`, `step-badge`, `click-ripple`, `zoom-callout`, `keystroke`,
-`cta-lockup` and `progress-chapters`. A test adds each one to an empty project, runs `check` and `still`, and compares CPU
+`cta-lockup`, `progress-chapters`, `kinetic-stack`, `spotlight-steps`, `logo-sting`, `follow-card`, `outro-grid` and
+the backgrounds `bg-grid`, `bg-floor-grid`, `bg-streaks`, `bg-flow`, `bg-topo`, `bg-rings` and `bg-bokeh`. A test adds each one to an empty project, runs `check` and `still`, and compares CPU
 frames at 1 and 4 painter threads and from a later start frame.
 
 ### `supermotion render <entry> -o <out>`

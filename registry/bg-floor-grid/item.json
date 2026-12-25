@@ -1,0 +1,33 @@
+{
+  "$schema": "https://ui.shadcn.com/schema/registry-item.json",
+  "name": "bg-floor-grid",
+  "type": "registry:component",
+  "title": "Perspective floor grid",
+  "description": "A grid floor running to a glowing horizon.",
+  "files": [
+    {
+      "path": "bg-floor-grid.tsx",
+      "type": "registry:component"
+    }
+  ],
+  "registryDependencies": [],
+  "meta": {
+    "version": "1.0.0",
+    "license": "MIT",
+    "maintainer": "supermotion",
+    "released": "2026-12-24",
+    "engine": "0.1.0",
+    "plain": [
+      "grid floor going into the distance",
+      "retro neon floor",
+      "moving floor background",
+      "lines running to the horizon"
+    ],
+    "technical": [
+      "perspective grid",
+      "synthwave horizon",
+      "seamless loop"
+    ],
+    "example": "<BgFloorGrid />"
+  }
+}

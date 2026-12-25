@@ -1,0 +1,32 @@
+{
+  "$schema": "https://ui.shadcn.com/schema/registry-item.json",
+  "name": "follow-card",
+  "type": "registry:component",
+  "title": "Follow card",
+  "description": "Avatar, name and handle with a follow button that gets pressed.",
+  "files": [
+    {
+      "path": "follow-card.tsx",
+      "type": "registry:component"
+    }
+  ],
+  "registryDependencies": [],
+  "meta": {
+    "version": "1.0.0",
+    "license": "MIT",
+    "maintainer": "supermotion",
+    "released": "2026-12-25",
+    "engine": "0.1.0",
+    "plain": [
+      "ask people to follow",
+      "follow me ending",
+      "press the follow button",
+      "profile card with button"
+    ],
+    "technical": [
+      "follow call to action",
+      "profile card"
+    ],
+    "example": "<FollowCard name=\"Ada Okafor\" handle=\"@ada\" />"
+  }
+}

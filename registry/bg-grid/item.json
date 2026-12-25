@@ -1,0 +1,33 @@
+{
+  "$schema": "https://ui.shadcn.com/schema/registry-item.json",
+  "name": "bg-grid",
+  "type": "registry:component",
+  "title": "Pattern background",
+  "description": "A drifting line or dot pattern behind your content, with a soft glow that circles the frame.",
+  "files": [
+    {
+      "path": "bg-grid.tsx",
+      "type": "registry:component"
+    }
+  ],
+  "registryDependencies": [],
+  "meta": {
+    "version": "1.0.0",
+    "license": "MIT",
+    "maintainer": "supermotion",
+    "released": "2026-12-24",
+    "engine": "0.1.0",
+    "plain": [
+      "grid behind the text",
+      "dotted background",
+      "moving pattern backdrop",
+      "checkered background that moves"
+    ],
+    "technical": [
+      "procedural background",
+      "seamless loop",
+      "tiling pattern"
+    ],
+    "example": "<BgGrid variant=\"dots\" />"
+  }
+}

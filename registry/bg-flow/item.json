@@ -1,0 +1,33 @@
+{
+  "$schema": "https://ui.shadcn.com/schema/registry-item.json",
+  "name": "bg-flow",
+  "type": "registry:component",
+  "title": "Liquid colour background",
+  "description": "Slow liquid colour: folded silk, liquid metal or swirling paint.",
+  "files": [
+    {
+      "path": "bg-flow.tsx",
+      "type": "registry:component"
+    }
+  ],
+  "registryDependencies": [],
+  "meta": {
+    "version": "1.0.0",
+    "license": "MIT",
+    "maintainer": "supermotion",
+    "released": "2026-12-24",
+    "engine": "0.1.0",
+    "plain": [
+      "flowing silk background",
+      "liquid metal backdrop",
+      "slow swirling colours",
+      "melting paint background"
+    ],
+    "technical": [
+      "domain warping",
+      "procedural shader",
+      "seamless loop"
+    ],
+    "example": "<BgFlow variant=\"silk\" />"
+  }
+}
