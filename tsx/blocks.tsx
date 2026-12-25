@@ -3,6 +3,7 @@ import { Canvas, Image, Path2D, Text, View, type CanvasRenderingContext2D, type 
 import { graphemes } from "./graphemes";
 import { ConfigContext, FrameContext, rootFrame, type VideoConfig } from "./host";
 import { Easing, spring, type SpringConfig } from "./math";
+import { useIcon, type IconDrawing } from "./icons";
 import { parsePath, pathLength } from "./path";
 import { ambientStyle, toBlockTheme, useTheme } from "./styles";
 
@@ -670,6 +671,7 @@ export function qrMatrix(value: string, ecc: QrEcc = "M"): boolean[][] {
 }
 
 export type IconProps = BlockBase & {
+  name?: string;
   path?: string;
   svg?: string;
   size?: number;
@@ -679,6 +681,12 @@ export type IconProps = BlockBase & {
   drawFrames?: number;
 };
 
+const WIDEST_DOT = 2;
+
+function pathOnly(path: string): () => IconDrawing {
+  return () => ({ path, dots: "" });
+}
+
 export function Icon(props: IconProps) {
   const parent = FrameContext();
   const config = ConfigContext();
@@ -686,8 +694,8 @@ export function Icon(props: IconProps) {
   const theme = resolveTheme("Icon", props.theme);
   const color = props.color ?? theme.foreground;
   rgbaOf("Icon", "color", color);
-  if ((props.path === undefined) === (props.svg === undefined)) {
-    fail("Icon", "give exactly one of path (SVG path data in a 24-unit box) or svg (markup)");
+  if ([props.name, props.path, props.svg].filter((source) => source !== undefined).length !== 1) {
+    fail("Icon", "give exactly one of name (a Lucide icon), path (SVG path data in a 24-unit box) or svg (markup)");
   }
   const size = px(numberOf("Icon", "size", props.size ?? 64, 1, Infinity));
   const duration = durationOf("Icon", props.durationInFrames);
@@ -702,7 +710,8 @@ export function Icon(props: IconProps) {
       />
     );
   }
-  const path = textOf("Icon", "path", props.path);
+  const named = props.name !== undefined;
+  const drawing = named ? useIcon(textOf("Icon", "name", props.name)) : pathOnly(textOf("Icon", "path", props.path));
   const progress = () => (drawFrames > 0 ? ramp(parent.frame(), 0, drawFrames) : 1);
   let iconShape: Path2D | null = null;
   let longestLine: number | null = null;
@@ -710,7 +719,9 @@ export function Icon(props: IconProps) {
     <Canvas
       style={{ width: size, height: size, opacity: leave(parent.frame(), duration), ...props.style }}
       draw={(context, canvas) => {
-        const shape = (iconShape ??= new Path2D(path));
+        const drawn = drawing();
+        if (drawn === null) return;
+        const shape = (iconShape ??= new Path2D(drawn.path));
         context.save();
         context.scale(canvas.width / 24, canvas.height / 24);
         context.strokeStyle = color;
@@ -721,9 +732,15 @@ export function Icon(props: IconProps) {
         if (props.filled === true) {
           context.globalAlpha = progress();
           context.fill(shape);
+          if (named) context.stroke(shape);
         } else {
+          if (drawn.dots !== "" && strokeWidth < WIDEST_DOT) {
+            context.globalAlpha = progress();
+            context.fill(new Path2D(drawn.dots));
+            context.globalAlpha = 1;
+          }
           if (progress() < 1) {
-            const longest = (longestLine ??= Math.max(...parsePath(path).map((line) => pathLength([line]))));
+            const longest = (longestLine ??= Math.max(...parsePath(drawn.path).map((line) => pathLength([line]))));
             context.setLineDash([longest, longest]);
             context.lineDashOffset = longest * (1 - progress());
           }

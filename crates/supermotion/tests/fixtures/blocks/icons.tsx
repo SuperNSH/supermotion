@@ -2,7 +2,19 @@ import { mount } from "nsh";
 import { AbsoluteFill, Composition, Icon, type IconProps } from "supermotion";
 
 const SHOWN: Record<string, IconProps> = {
+  rocket: { name: "rocket" },
+  "rocket-drawing": { name: "rocket", drawFrames: 40 },
+  house: { name: "house" },
+  home: { name: "home" },
+  "thin-dots": { name: "chart-scatter", strokeWidth: 0.25 },
+  "filled-minus": { name: "minus", filled: true },
   "drawn-path": { path: "M2 12h20", strokeWidth: 4, drawFrames: 40 },
+  misspelled: { name: "rocet" },
+  "one-word": { name: "arrow" },
+  unlike: { name: "qqqqqqqq" },
+  empty: { name: "" },
+  "name-and-path": { name: "rocket", path: "M2 12h20" },
+  nothing: {},
 };
 
 mount(() => (
