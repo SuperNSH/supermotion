@@ -2,7 +2,7 @@ use std::io::Cursor;
 use std::sync::Arc;
 
 use glam::{Mat4, Vec2, Vec3, Vec4};
-use image::{DynamicImage, ImageDecoder, ImageReader};
+use image::{DynamicImage, ImageDecoder, ImageReader, metadata::Orientation};
 
 use crate::env_map::EnvMap;
 use crate::error::{Error, Result};
@@ -693,7 +693,7 @@ impl Texture {
     }
 
     pub fn from_encoded(bytes: &[u8]) -> Result<Self> {
-        let Decoded { width, height, rgba, icc } = decode_encoded(bytes, "a texture")?;
+        let Decoded { width, height, rgba, icc, .. } = decode_encoded(bytes, "a texture")?;
         let Some(srgb) = icc.and_then(|icc| to_srgb(&rgba, &icc)) else {
             return Self::from_srgb_rgba8(width, height, &rgba);
         };
@@ -802,6 +802,7 @@ pub(crate) struct Decoded {
     pub(crate) height: u32,
     pub(crate) rgba: Vec<u8>,
     pub(crate) icc: Option<Vec<u8>>,
+    pub(crate) orientation: Orientation,
 }
 
 fn check_texture_size(width: u32, height: u32, what: &str) -> Result<()> {
@@ -829,8 +830,9 @@ pub(crate) fn decode_encoded(bytes: &[u8], what: &str) -> Result<Decoded> {
     let (width, height) = decoder.dimensions();
     check_texture_size(width, height, what)?;
     let icc = decoder.icc_profile().ok().flatten();
+    let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
     let rgba = DynamicImage::from_decoder(decoder).map_err(unreadable)?.into_rgba8();
-    Ok(Decoded { width: rgba.width(), height: rgba.height(), rgba: rgba.into_raw(), icc })
+    Ok(Decoded { width: rgba.width(), height: rgba.height(), rgba: rgba.into_raw(), icc, orientation })
 }
 
 fn decode_webp(bytes: &[u8], what: &str) -> Result<Decoded> {
@@ -851,7 +853,9 @@ fn decode_webp(bytes: &[u8], what: &str) -> Result<Decoded> {
         buffer.as_chunks::<3>().0.iter().flat_map(|pixel| [pixel[0], pixel[1], pixel[2], 255]).collect()
     };
     let icc = decoder.icc_profile().ok().flatten();
-    Ok(Decoded { width, height, rgba, icc })
+    let exif = decoder.exif_metadata().ok().flatten();
+    let orientation = exif.and_then(|exif| Orientation::from_exif_chunk(&exif)).unwrap_or(Orientation::NoTransforms);
+    Ok(Decoded { width, height, rgba, icc, orientation })
 }
 
 fn decode_ktx2(bytes: &[u8], what: &str) -> Result<Decoded> {
@@ -867,7 +871,7 @@ fn decode_ktx2(bytes: &[u8], what: &str) -> Result<Decoded> {
         return Err(Error::new(format!("{what} is a KTX2 of {width}x{height} pixels, past the {MAX_KTX2_SIDE} limit")));
     }
     let rgba = texture.transcode(0, TargetFormat::Rgba32, DecodeFlags::NONE).map_err(unreadable)?;
-    Ok(Decoded { width, height, rgba, icc: None })
+    Ok(Decoded { width, height, rgba, icc: None, orientation: Orientation::NoTransforms })
 }
 
 #[derive(Clone, Debug)]

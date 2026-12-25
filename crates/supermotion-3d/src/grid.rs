@@ -1,5 +1,7 @@
+use image::{DynamicImage, RgbaImage};
+
 use crate::{
-    Result,
+    Error, Result,
     icc::to_srgb,
     scene::{Decoded, decode_encoded},
 };
@@ -10,8 +12,15 @@ pub struct ImageGrid {
 }
 
 pub fn image_grid(bytes: &[u8], columns: u32, rows: u32) -> Result<ImageGrid> {
-    let Decoded { width, height, rgba, icc } = decode_encoded(bytes, "an image")?;
+    let Decoded { width, height, rgba, icc, orientation } = decode_encoded(bytes, "an image")?;
     let rgba = icc.and_then(|icc| to_srgb(&rgba, &icc)).unwrap_or(rgba);
+    let stored = RgbaImage::from_raw(width, height, rgba).ok_or_else(|| Error::new("an image has too few pixels"))?;
+    let mut upright = DynamicImage::ImageRgba8(stored);
+    // why: Skia, which paints <Img>, ignores the eXIf chunk of a PNG.
+    if !bytes.starts_with(b"\x89PNG") {
+        upright.apply_orientation(orientation);
+    }
+    let (width, height, rgba) = (upright.width(), upright.height(), upright.into_rgba8().into_raw());
     let span = |index: u32, cells: u32, pixels: u32| {
         let start = u64::from(index) * u64::from(pixels) / u64::from(cells);
         let end = u64::from(index + 1) * u64::from(pixels) / u64::from(cells);

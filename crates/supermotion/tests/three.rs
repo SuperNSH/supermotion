@@ -483,6 +483,59 @@ fn an_image_becomes_a_grid_of_blocks_and_heights() {
 }
 
 #[test]
+fn an_image_grid_is_turned_as_img_shows_the_file() {
+    use skia_safe::{AlphaType, ColorType, Data, EncodedImageFormat, ImageInfo, images};
+
+    let stage = Stage::new();
+    let colours = [[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255], [255, 255, 255, 255]];
+    let rgba: Vec<u8> = (0..64 * 32)
+        .flat_map(|at| colours[usize::from(at % 64 >= 32) + 2 * usize::from(at / 64 >= 16)])
+        .collect();
+    let info = ImageInfo::new((64, 32), ColorType::RGBA8888, AlphaType::Unpremul, None);
+    let source = images::raster_from_data(&info, Data::new_copy(&rgba), 64 * 4).expect("an image");
+    let encoded = |format| source.encode(None, format, 100).expect("encodes").as_bytes().to_vec();
+    let exif = |turn: u8| [b"II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0".as_slice(), &[turn, 0, 0, 0, 0, 0, 0, 0]].concat();
+    let save = |name: &str, bytes: Vec<u8>| std::fs::write(stage.entry(name), bytes).expect("an image file");
+
+    let jpeg = encoded(EncodedImageFormat::JPEG);
+    for turn in 1..=8 {
+        let body = [b"Exif\0\0".as_slice(), &exif(turn)].concat();
+        let length = (body.len() as u16 + 2).to_be_bytes();
+        save(&format!("turn{turn}.jpg"), [&jpeg[..2], &[0xff, 0xe1], &length, &body, &jpeg[2..]].concat());
+    }
+
+    let mut png_bytes = Vec::new();
+    let mut encoder = png::Encoder::new(&mut png_bytes, 64, 32);
+    encoder.set_color(png::ColorType::Rgba);
+    let mut writer = encoder.write_header().expect("a header");
+    writer.write_chunk(png::chunk::ChunkType(*b"eXIf"), &exif(6)).expect("the orientation");
+    writer.write_image_data(&rgba).expect("pixels");
+    writer.finish().expect("a PNG");
+    save("turn6.png", png_bytes);
+
+    let webp = encoded(EncodedImageFormat::WEBP);
+    let chunk = |kind: &[u8], body: &[u8]| [kind, &(body.len() as u32).to_le_bytes(), body].concat();
+    let body = [
+        b"WEBP".as_slice(),
+        &chunk(b"VP8X", &[8, 0, 0, 0, 63, 0, 0, 31, 0, 0]),
+        &webp[12..],
+        &chunk(b"EXIF", &exif(6)),
+    ]
+    .concat();
+    save("turn6.webp", chunk(b"RIFF", &body));
+
+    let frames = stage.render("image_turn.tsx", "turned", |_| {}).expect("renders");
+    let files = ["1.jpg", "2.jpg", "3.jpg", "4.jpg", "5.jpg", "6.jpg", "7.jpg", "8.jpg", "6.png", "6.webp"];
+    for (row, file) in files.iter().enumerate() {
+        let cells = |left: usize| {
+            [(16, 16), (48, 16), (16, 48), (48, 48)]
+                .map(|(x, y)| pixel(&frames[0], left + x, row * 64 + y).map(|channel| channel > 128))
+        };
+        assert_eq!(cells(64), cells(0), "turn{file}: the grid and <Img> disagree");
+    }
+}
+
+#[test]
 fn a_geojson_polygon_extrudes_with_its_hole_open() {
     let stage = Stage::new();
     let frames = stage.render("city.tsx", "city", |_| {}).expect("renders");
