@@ -252,15 +252,15 @@ function resampleCurve(table: CubeTable): Float64Array {
   return out;
 }
 
-function resampleCube(table: CubeTable): Float64Array {
+function resampleCube(table: CubeTable, side: number): Float64Array {
   const n = table.size;
-  if (n <= TABLE_CUBE) return table.rows;
+  if (n <= side) return table.rows;
   const rows = table.rows;
-  const out = new Float64Array(TABLE_CUBE ** 3 * 3);
-  const step = (n - 1) / (TABLE_CUBE - 1);
-  const base = new Int32Array(TABLE_CUBE);
-  const frac = new Float64Array(TABLE_CUBE);
-  for (let index = 0; index < TABLE_CUBE; index++) {
+  const out = new Float64Array(side ** 3 * 3);
+  const step = (n - 1) / (side - 1);
+  const base = new Int32Array(side);
+  const frac = new Float64Array(side);
+  for (let index = 0; index < side; index++) {
     const x = index * step;
     base[index] = Math.min(Math.floor(x), n - 2);
     frac[index] = x - base[index];
@@ -268,13 +268,13 @@ function resampleCube(table: CubeTable): Float64Array {
   const dy = n * 3;
   const dz = n * n * 3;
   let o = 0;
-  for (let b = 0; b < TABLE_CUBE; b++) {
+  for (let b = 0; b < side; b++) {
     const fb = frac[b];
     const bz = base[b] * dz;
-    for (let g = 0; g < TABLE_CUBE; g++) {
+    for (let g = 0; g < side; g++) {
       const fg = frac[g];
       const byz = bz + base[g] * dy;
-      for (let r = 0; r < TABLE_CUBE; r++) {
+      for (let r = 0; r < side; r++) {
         const fr = frac[r];
         const at = byz + base[r] * 3;
         for (let channel = 0; channel < 3; channel++) {
@@ -361,32 +361,65 @@ function bmpUri(rows: Float64Array, width: number, height: number): string {
   return `data:image/bmp;base64,${(file as Uint8Array & { toBase64(): string }).toBase64()}`;
 }
 
+function cubeAt(name: string, table: CubeTable, side: number): { n: number; code: string } {
+  const n = Math.min(table.size, side);
+  const code = `
+const ${name}_table = array<u32, ${n * n * n}>(${tableEntries(resampleCube(table, side))});
+
+fn ${name}(i: vec3u) -> vec3f {
+  let v = ${name}_table[i.x + i.y * ${n}u + i.z * ${n * n}u];${UNPACK}
+}
+`;
+  return { n, code };
+}
+
 function bandedLut(table: CubeTable): (intensity: number) => Effect {
   const n = Math.min(table.size, TABLE_CUBE);
-  const columns = n * 4;
-  const rows = Math.ceil((n * n) / 4);
-  const height = n <= 33 ? rows * 2 : rows;
-  const uri = bmpUri(resampleCube(table), columns, rows);
+  const columns = n <= 33 ? n * 4 : n * 8;
+  const rows = Math.ceil(n ** 3 / columns);
+  const height = rows * 2;
+  const uri = bmpUri(resampleCube(table, TABLE_CUBE), columns, rows);
+  const small = cubeAt("lut_small", table, INLINE_CUBE);
+  const domain = lutDomain(table);
   const source = `
-struct Uniforms { intensity: f32 }
+struct Uniforms { intensity: f32, band: f32 }
+${small.code}
+fn lut_band(pixels: vec2f) -> f32 {
+  return pixels.y * uniforms.band / nsh.size.y;
+}
 
 fn lut_at(i: vec3u) -> vec3f {
   let index = i.x + i.y * ${n}u + i.z * ${n * n}u;
   let texel = vec2f(f32(index % ${columns}u), f32(index / ${columns}u)) + vec2f(0.5);
   let pixels = round(nsh.size * nsh.scale);
-  let band = ${height}.0 * nsh.scale;
+  let band = lut_band(pixels);
   let at = vec2f(0.0, pixels.y - band) + texel / vec2f(${columns}.0, ${rows}.0) * vec2f(pixels.x, band);
   return sample_content((floor(at) + vec2f(0.5)) / pixels).rgb;
 }
 
+fn lut_full(c: vec4f) -> vec3f {${TRILINEAR("lut_at", n).replace("DOMAIN", domain)}
+  return graded;
+}
+
+fn lut_shrunk(c: vec4f) -> vec3f {${TRILINEAR("lut_small", small.n).replace("DOMAIN", domain)}
+  return graded;
+}
+
 fn shade(uv: vec2f) -> vec4f {
-  let c = sample_content(uv);${TRILINEAR("lut_at", n).replace("DOMAIN", lutDomain(table))}
+  let c = sample_content(uv);
+  let pixels = round(nsh.size * nsh.scale);
+  var graded: vec3f;
+  if (pixels.x >= ${columns}.0 && lut_band(pixels) >= ${height}.0 - 0.5) {
+    graded = lut_full(c);
+  } else {
+    graded = lut_shrunk(c);
+  }
   return vec4f(mix(c.rgb, graded, uniforms.intensity), c.a);
 }
 `;
   const map = () => <Image src={uri} style={{ width: "100%", height: "100%", objectFit: "fill", imageRendering: "pixelated" }} />;
-  const band: Band = { width: columns, height, key: uri };
-  return (intensity) => ({ steps: [{ kind: "program", source, uniforms: { intensity }, map, band }] });
+  const band: Band = { height, key: uri };
+  return (intensity) => ({ steps: [{ kind: "program", source, uniforms: { intensity, band: 0 }, map, band }] });
 }
 
 function lutSource(table: CubeTable): string {
@@ -415,14 +448,8 @@ fn F.run(uv: vec2f) -> vec4f {
   let graded = vec3f(r, g, b);
 ${finish}`;
   }
-  const n = table.size;
-  return `
-const F.table = array<u32, ${n * n * n}>(${tableEntries(table.rows)});
-
-fn F.at(i: vec3u) -> vec3f {
-  let v = F.table[i.x + i.y * ${n}u + i.z * ${n * n}u];${UNPACK}
-}
-
+  const { n, code } = cubeAt("F.at", table, INLINE_CUBE);
+  return `${code}
 fn F.run(uv: vec2f) -> vec4f {
   let c = sample_content(uv);${TRILINEAR("F.at", n).replace("DOMAIN", domain)}
 ${finish}`;

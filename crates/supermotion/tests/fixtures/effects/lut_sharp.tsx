@@ -28,10 +28,9 @@ function Scene() {
     <AbsoluteFill style={{ backgroundColor: "#000000" }}>
       <Graded cube={SMALL} left={0} width={200} color="rgb(64, 191, 111)" />
       <Graded cube={MEDIUM} left={200} width={300} color="rgb(64, 191, 104)" />
-      <Graded cube={LARGE} left={500} width={600} color="rgb(68, 187, 104)" />
-      <Graded cube={MEDIUM} left={1100} width={100} color="rgb(64, 191, 104)" />
+      <Graded cube={LARGE} left={500} width={1100} color="rgb(68, 187, 104)" />
     </AbsoluteFill>
   );
 }
 
-mount(() => <Composition id="lut-sharp" width={1200} height={200} fps={30} durationInFrames={4} component={Scene} />);
+mount(() => <Composition id="lut-sharp" width={1600} height={200} fps={30} durationInFrames={4} component={Scene} />);

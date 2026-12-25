@@ -430,15 +430,73 @@ fn a_sharp_cube_above_fifteen_points_keeps_every_point_at_any_render_scale() {
         render_still(&job).expect("renders");
         let frame = decoded(&output);
         let at = |x: u32, y: u32| frame.at((x as f32 * scale) as u32, (y as f32 * scale) as u32);
-        // A half-size render keeps every point only up to 33 points and in a layer 8 pixels wide per point.
-        let full = if scale < 1.0 { 2 } else { 4 };
-        let cases = [(100, [251, 251, 246]), (350, [247, 247, 242]), (800, [238, 238, 229]), (1150, [247, 247, 242])];
-        for (x, [r, g, b]) in cases.into_iter().take(full) {
+        let cases = [(100, [251, 251, 246]), (350, [247, 247, 242]), (1000, [238, 238, 229])];
+        for (x, [r, g, b]) in cases {
             let expected = [r, g, b, 255];
             let got = at(x, 50);
             assert!(near(got, expected, 3), "scale {scale}, x {x}: {got:?} instead of {expected:?}");
             assert!(near(at(x, 150), [0, 0, 0, 255], 0), "scale {scale}: the table shows below the layer at {x}");
         }
+    }
+}
+
+fn fit(composition: &str, scale: f32, frame: u32) -> Result<Still, supermotion::Error> {
+    let dir = scratch("lut-fit");
+    let output = dir.path().join("frame.png");
+    let mut job = StillJob::new(fixture("lut_fit.tsx"), &output);
+    job.composition = Some(composition.to_owned());
+    job.scale = scale;
+    job.frame = frame;
+    render_still(&job)?;
+    Ok(decoded(&output))
+}
+
+#[test]
+fn a_large_cube_keeps_its_colours_at_any_render_scale_and_frame_size() {
+    if !have_gpu() {
+        return;
+    }
+    let cases = [("wide-65", "wide-plain", 1.0), ("wide-65", "wide-plain", 0.5), ("wide-65", "wide-plain", 0.25)];
+    let more = [("wide-33", "wide-plain", 0.25), ("wide-65", "wide-plain", 2.0), ("tall-65", "tall-plain", 1.0)];
+    let mut wrong = Vec::new();
+    for (graded, plain, scale) in cases.into_iter().chain(more) {
+        let got = fit(graded, scale, 0).expect("renders");
+        let want = fit(plain, scale, 0).expect("renders");
+        let inverted = want.pixels.iter().enumerate().map(|(i, v)| if i % 4 == 3 { *v } else { 255 - v });
+        let worst = got.pixels.iter().zip(inverted).map(|(g, w)| g.abs_diff(w)).max();
+        if worst > Some(4) {
+            wrong.push(format!("{graded} at {scale}: off by {worst:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
+}
+
+#[test]
+fn a_sharp_cube_keeps_every_point_at_odd_scales_and_layer_heights() {
+    if !have_gpu() {
+        return;
+    }
+    let layers = [(50, [247, 247, 242]), (169, [238, 238, 229]), (264, [247, 247, 242]), (395, [238, 238, 229])];
+    for scale in [0.25_f32, 0.3, 0.75, 1.25, 1.5] {
+        let frame = fit("sharp", scale, 0).expect("renders");
+        for (y, [r, g, b]) in layers {
+            let got = frame.at((900.0 * scale) as u32, (y as f32 * scale) as u32);
+            assert!(near(got, [r, g, b, 255], 3), "scale {scale}, y {y}: {got:?}");
+        }
+    }
+}
+
+#[test]
+fn a_large_cube_leaves_the_layout_and_split_of_a_narrow_layer_alone() {
+    if !have_gpu() {
+        return;
+    }
+    let frame = fit("narrow", 1.0, 0).expect("renders");
+    for (x, expected) in [(18, 0), (22, 255), (58, 255), (62, 0)] {
+        assert!(near(frame.at(x, 40), [expected, expected, expected, 255], 2), "x {x}: {:?}", frame.at(x, 40));
+    }
+    for (x, expected) in [(148, [255, 0, 0, 255]), (152, [0, 255, 255, 255])] {
+        assert!(near(frame.at(x, 40), expected, 2), "x {x}: {:?}", frame.at(x, 40));
     }
 }
 

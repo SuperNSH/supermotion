@@ -1,5 +1,6 @@
-import { ShaderEffect, View, type JSX, type ShaderUniform, type ViewStyle } from "nsh";
+import { pixelRatio, ShaderEffect, View, type JSX, type ShaderUniform, type ViewStyle } from "nsh";
 
+import { ConfigContext } from "./host";
 import { blankWgslComments } from "./wgsl";
 
 const STACK: ViewStyle = { position: "absolute", left: 0, top: 0, width: "100%", height: "200%" };
@@ -36,7 +37,7 @@ export function Stacked(props: {
   );
 }
 
-export type Band = { readonly width: number; readonly height: number; readonly key: string };
+export type Band = { readonly height: number; readonly key: string };
 
 export function Banded(props: {
   source: string;
@@ -46,12 +47,16 @@ export function Banded(props: {
   content: JSX.Element;
   picture: JSX.Element;
 }) {
-  const { width, height } = props.band;
+  const ratio = pixelRatio();
+  // why: NSH renders a layer above 4096 device pixels a side at a lower scale, which would soften the content.
+  const extra = Math.ceil(props.band.height / ratio);
+  const fits = (ConfigContext().height + extra) * ratio <= 4096;
+  const height = fits ? extra : 0;
   return (
     <View style={{ ...props.style, overflow: "hidden" }}>
-      <ShaderEffect source={props.source} uniforms={props.uniforms} style={{ position: "absolute", left: 0, top: 0, right: 0, bottom: -height, minWidth: width }}>
+      <ShaderEffect source={props.source} uniforms={{ ...props.uniforms, band: height }} style={{ position: "absolute", left: 0, top: 0, right: 0, bottom: -height }}>
         <View style={{ position: "absolute", left: 0, top: 0, right: 0, bottom: height }}>{props.content}</View>
-        <View style={{ position: "absolute", left: 0, bottom: 0, width: "100%", height }}>{props.picture}</View>
+        {fits ? <View style={{ position: "absolute", left: 0, bottom: 0, width: "100%", height }}>{props.picture}</View> : null}
       </ShaderEffect>
     </View>
   );
