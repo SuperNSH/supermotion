@@ -152,7 +152,7 @@ The starting compositions, as `supermotion init --list` prints them:
 | `--fps N` | composition's | Overrides the composition's fps. The number of frames stays, so the video gets shorter or longer, and `useVideoConfig().fps` is N. |
 | `--props JSON` | - | A JSON object merged over the composition's `defaultProps`, or `@file.json` to read it from a file. |
 | `--frame-hashes PATH` | - | Write a blake3 hash of every frame's RGBA, for determinism checks. |
-| `--timings PATH` | - | Write JSON stage timings (`bundle_ms`, `audio_prepass_ms`, `step_ms`, `paint_ms`, `encode_ms`, `total_ms`) and frame/cache counts to `PATH`. |
+| `--timings PATH` | - | Write JSON stage timings (`bundle_ms`, `audio_prepass_ms`, `step_ms`, `paint_ms`, `encode_ms`, `total_ms`, `bake_ms`), `bake_cached` (bakes read back instead of run) and frame/cache counts to `PATH`. |
 | `--cache [DIR]` | off; `.supermotion/cache/segments` without `DIR` | Keep the encoded segments of `--segments` renders in `DIR` and reuse those whose code, props, files, fonts and renderer have not changed. An interrupted render keeps its finished segments. |
 | `--motion-blur N` | off | Average N sub-frames per frame, 1–64. Overrides the composition's `motionBlur`. |
 | `--shutter DEG` | `180` | Shutter angle for `--motion-blur`: above 0, at most 360. Needs `--motion-blur`. |
@@ -248,7 +248,7 @@ Writes word-timed captions from an audio file with whisper.cpp (`whisper-cli`, w
 
 ### `supermotion cache info [--json]` and `supermotion cache clear [--json]`
 
-The content cache holds the downloaded remote files in `.supermotion/cache/media` and the segments of `render --cache` in `.supermotion/cache/segments` (or in the folder `SUPERMOTION_CACHE` names). `info` prints both folders with their file counts and sizes; `clear` empties both. Both accept `--json`. Segments kept elsewhere with `--cache DIR` are not covered: delete that folder yourself.
+The content cache holds the downloaded remote files in `.supermotion/cache/media`, the segments of `render --cache` in `.supermotion/cache/segments` and saved bakes in `.supermotion/cache/bakes` (or under the folder `SUPERMOTION_CACHE` names). `info` prints the three folders with their file counts and sizes; `clear` empties them. Both accept `--json`. Segments kept elsewhere with `--cache DIR` are not covered: delete that folder yourself.
 
 ### `supermotion mcp`
 

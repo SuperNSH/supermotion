@@ -1058,6 +1058,24 @@ fn cache_info_and_clear_cover_the_rendered_segments() {
 }
 
 #[test]
+fn cache_info_and_clear_cover_the_bakes() {
+    let dir = scratch("bake-cache");
+    let cache = dir.path().join("cache");
+    let bakes = cache.join("bakes");
+    std::fs::create_dir_all(&bakes).expect("the folder");
+    std::fs::write(bakes.join("one.smbake"), b"bake").expect("writes a bake");
+    let supermotion = |arguments: &[&str]| {
+        run(Command::new(binary()).args(arguments).current_dir(dir.path()).env("SUPERMOTION_CACHE", &cache))
+    };
+    let info = last_json(&supermotion(&["cache", "info", "--json"]));
+    let directory = bakes.display().to_string();
+    assert_eq!(info["bakes"], serde_json::json!({ "directory": directory, "files": 1, "bytes": 4 }));
+    let cleared = last_json(&supermotion(&["cache", "clear", "--json"]));
+    assert_eq!(cleared["bakes"], serde_json::json!({ "directory": directory, "removed": 1 }));
+    assert_eq!(std::fs::read_dir(&bakes).expect("the folder").count(), 0);
+}
+
+#[test]
 fn a_gif_output_needs_no_codec_flag() {
     let dir = scratch("gif-codec");
     let entry = write_composition(dir.path(), 320, 180);

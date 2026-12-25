@@ -3,6 +3,7 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     sync::{Arc, LazyLock, Mutex, PoisonError},
+    time::Instant,
 };
 
 use serde_json::{Map, Value, json};
@@ -20,6 +21,8 @@ mod declare_tests;
 mod draw_tests;
 #[cfg(test)]
 mod lines;
+#[cfg(test)]
+mod report_tests;
 
 pub(crate) const BAKES: &str = "bakes";
 const MEMORY_BYTES: usize = 1 << 30;
@@ -63,6 +66,18 @@ pub(crate) struct Baked {
 }
 
 type Slot = Arc<Mutex<Option<Arc<Bake>>>>;
+
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct BakeReport {
+    pub name: String,
+    pub kind: String,
+    pub frames: u32,
+    pub tracks: usize,
+    pub events: usize,
+    pub cached: bool,
+    pub ms: f64,
+}
 
 #[derive(Default)]
 struct Entry {
@@ -207,12 +222,13 @@ pub(crate) fn declared(
     assets: &AssetResolver,
     cache: &Path,
     cancelled: &dyn Fn() -> bool,
-) -> Result<Value, Error> {
+) -> Result<(Value, Vec<BakeReport>), Error> {
     let specs = composition.specs.as_object().ok_or_else(|| Error::invalid("bakes must be an object of specs"))?;
     if specs.len() > MAX_BAKES {
         return Err(Error::invalid(format!("{} bakes: a composition takes {MAX_BAKES}", specs.len())));
     }
     let mut baked = Map::new();
+    let mut reports = Vec::new();
     for (name, spec) in specs {
         let bytes = canonical(spec).len();
         if bytes > MAX_SPEC_BYTES {
@@ -223,11 +239,21 @@ pub(crate) fn declared(
             )));
         }
         let request = Request { name, spec, fps: composition.fps, frames: composition.frames };
+        let started = Instant::now();
         let found = shared().get(&request, assets, cache, cancelled)?;
+        reports.push(BakeReport {
+            name: name.clone(),
+            kind: found.bake.kind().to_owned(),
+            frames: found.bake.frames(),
+            tracks: found.bake.tracks().len(),
+            events: found.bake.events().len(),
+            cached: found.cached,
+            ms: started.elapsed().as_secs_f64() * 1000.0,
+        });
         log::debug!("bake \"{name}\": {} {}", found.key, if found.cached { "was cached" } else { "was baked" });
         baked.insert(name.clone(), handle(name, &found));
     }
-    Ok(Value::Object(baked))
+    Ok((Value::Object(baked), reports))
 }
 
 fn handle(name: &str, baked: &Baked) -> Value {

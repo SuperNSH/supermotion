@@ -294,6 +294,7 @@ pub struct Driver<M: TextEngine + 'static> {
     host: HostChannel,
     kit: Arc<Kit>,
     bake_cache: PathBuf,
+    bake_reports: Vec<crate::review::BakeReport>,
     sink: Sink,
     shared: Arc<Mutex<Shared>>,
     animator: Animator,
@@ -470,6 +471,7 @@ impl<M: TextEngine + 'static> Driver<M> {
             host,
             kit,
             bake_cache: crate::remote::current().cache().to_path_buf(),
+            bake_reports: Vec::new(),
             sink,
             shared,
             animator: Animator::default(),
@@ -517,6 +519,10 @@ impl<M: TextEngine + 'static> Driver<M> {
 
     pub fn mix_clips(&self) -> Vec<MixClip> {
         lock(&self.shared).audio.clone()
+    }
+
+    pub(crate) fn bake_reports(&self) -> &[crate::review::BakeReport] {
+        &self.bake_reports
     }
 
     pub fn studio(&self) -> StudioInfo {
@@ -700,7 +706,8 @@ impl<M: TextEngine + 'static> Driver<M> {
         let cancelled = || self.cancelled.as_ref().is_some_and(|cancelled| cancelled());
         let request =
             crate::bake::Composition { specs: &reply["specs"], fps: meta.fps, frames: meta.duration_in_frames };
-        let baked = crate::bake::declared(&request, &self.kit.assets, &self.bake_cache, &cancelled)?;
+        let (baked, reports) = crate::bake::declared(&request, &self.kit.assets, &self.bake_cache, &cancelled)?;
+        self.bake_reports = reports;
         self.host.send(BAKES_EVENT, baked).map_err(Error::engine)?;
         self.settle()?;
         Ok(())

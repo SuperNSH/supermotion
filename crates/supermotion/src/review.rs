@@ -436,6 +436,8 @@ pub struct CheckOptions {
     pub snapshots: Option<PathBuf>,
 }
 
+pub use crate::bake::BakeReport;
+
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct CheckReport {
@@ -447,6 +449,7 @@ pub struct CheckReport {
     pub checked: FrameRange,
     pub step: u32,
     pub findings: Vec<Finding>,
+    pub bakes: Vec<BakeReport>,
 }
 
 impl CheckReport {
@@ -565,6 +568,7 @@ pub(crate) fn check_watched(
     findings.extend(left_out_findings(|kind| session.stepper.views_left_out(kind)));
     findings.extend(ignored::findings(&warnings.take(), &session.files, &source.entry));
     findings.extend(session.stepper.still_svgs().into_iter().map(still_svg_finding));
+    let bakes = session.stepper.bake_reports().to_vec();
     drop(session);
     for finding in &mut findings {
         if finding.fix.is_none() {
@@ -584,6 +588,7 @@ pub(crate) fn check_watched(
         checked,
         step,
         findings,
+        bakes,
     })
 }
 
