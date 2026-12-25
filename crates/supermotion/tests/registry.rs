@@ -382,8 +382,14 @@ fn items_filled_to_their_limits_fit_every_size() {
         )
     };
     let step = format!(r##"{{ label: "{}", detail: "{}" }}, "##, filled(48), filled(64));
+    let feature = format!(r##"{{ title: "{}", line: "{}" }}, "##, filled(40), filled(90));
     let cases = [
         ("agent-run", "AgentRun", format!(r##"<AgentRun title="{}" steps={{[{}]}} />"##, filled(40), step.repeat(6))),
+        (
+            "feature-list",
+            "FeatureList",
+            format!(r##"<FeatureList heading="{}" features={{[{}]}} />"##, filled(60), feature.repeat(5)),
+        ),
         (
             "pricing-cards",
             "PricingCards",
