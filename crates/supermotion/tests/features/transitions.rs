@@ -642,7 +642,12 @@ fn a_shader_transition_in_a_faded_filtered_or_clipped_parent_keeps_the_outgoing_
         let shot = |parent: &str| still_at(PARENTS, &format!("{name}-{parent}"), 18);
         let plain = shot("plain");
         let under = |change: &dyn Fn([u8; 3]) -> [u8; 3]| -> Vec<u8> {
-            plain.chunks_exact(4).flat_map(|p| [change([p[0], p[1], p[2]]).as_slice(), &[255]].concat()).collect()
+            plain
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .flat_map(|p| [change([p[0], p[1], p[2]]).as_slice(), &[255]].concat())
+                .collect()
         };
         for (parent, expected) in [
             ("opacity", under(&faded)),
