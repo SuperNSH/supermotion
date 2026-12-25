@@ -1514,3 +1514,14 @@ fn a_matcap_takes_its_colour_from_the_view_normal_and_ignores_lights() -> Result
     assert_eq!(render(&scene, 64, 64, 4)?.rgba, dark.rgba);
     Ok(())
 }
+
+#[test]
+fn dof_with_only_a_focus_distance_visibly_blurs_what_is_far_from_it() -> Result<()> {
+    let sharp = render(&dof_test_scene(None, None)?, 320, 180, 2)?;
+    let mut dof = Dof::default();
+    dof.focus_distance = 3.0;
+    let blurred = render(&dof_test_scene(None, Some(dof))?, 320, 180, 2)?;
+    let (before, after) = (edge_energy(&sharp, 170, 310, 5, 170), edge_energy(&blurred, 170, 310, 5, 170));
+    assert!(after < before * 0.7, "the far box goes from {before:.1} to {after:.1}");
+    Ok(())
+}

@@ -209,11 +209,11 @@
   {
     "name": "Scene3D.dof",
     "kind": "setting",
-    "one_line": "Blurs what is nearer or farther than focusDistance; aperture sets how fast, maxBlur (0 to 0.1) how much at most.",
+    "one_line": "Blurs what is nearer or farther than focusDistance; aperture (default 1) sets how fast, maxBlur (0 to 0.1, default 0.02) how much at most.",
     "plain": ["blur the background", "sharp object soft surroundings", "portrait mode look", "focus on one thing"],
     "technical": ["depth of field", "bokeh", "aperture"],
     "related": ["Scene3D.backgroundBlurriness", "Scene3D.camera"],
-    "example": "<Scene3D width={1920} height={1080} camera={{ position: [0, 1, 5], target: [0, 0, 0], fov: 35 }} dof={{ focusDistance: 5, aperture: 0.05, maxBlur: 0.02 }}>{children}</Scene3D>"
+    "example": "<Scene3D width={1920} height={1080} camera={{ position: [0, 1, 5], target: [0, 0, 0], fov: 35 }} dof={{ focusDistance: 5, aperture: 1, maxBlur: 0.02 }}>{children}</Scene3D>"
   },
   {
     "name": "Scene3D.envIntensity",
@@ -2018,20 +2018,20 @@
   {
     "name": "dof.aperture",
     "kind": "setting",
-    "one_line": "How quickly things blur away from the focus distance.",
+    "one_line": "How quickly things blur away from the focus distance: 0.3 is slight, 1 (the default) is clear, 2 is strong.",
     "plain": ["more background blur", "less background blur", "shallower focus", "stronger lens blur"],
     "technical": ["lens aperture"],
     "related": ["dof.maxBlur", "Camera3D.fStop"],
-    "example": "dof={{ focusDistance: 5, aperture: 0.05 }}"
+    "example": "dof={{ focusDistance: 5, aperture: 2 }}"
   },
   {
     "name": "dof.maxBlur",
     "kind": "setting",
-    "one_line": "Upper limit on the blur, 0 to 0.1.",
+    "one_line": "Largest blur radius as a share of the picture height, 0 to 0.1; 0.02 (the default) is 22 px at 1080p.",
     "plain": ["blur is too extreme", "cap the blur amount", "bigger soft circles", "limit how soft it gets"],
     "technical": ["maximum blur radius", "bokeh size"],
     "related": ["dof.aperture"],
-    "example": "dof={{ focusDistance: 5, maxBlur: 0.02 }}"
+    "example": "dof={{ focusDistance: 5, maxBlur: 0.04 }}"
   },
   {
     "name": "fog.type",
