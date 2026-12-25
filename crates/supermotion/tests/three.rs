@@ -415,6 +415,28 @@ fn use_scatter_places_copies_alike_for_any_worker_count_and_start_frame() {
 }
 
 #[test]
+fn a_limb_bends_between_its_root_and_target() {
+    let stage = Stage::new();
+    let draw = |workers, frames| {
+        stage
+            .render("limb.tsx", "limb", |job| {
+                job.concurrency = Some(workers);
+                job.frames = frames;
+            })
+            .expect("renders")
+    };
+    let frames = draw(1, None);
+    let red = |x, y| pixel(&frames[0], x, y)[0] > 128;
+    let lit = |x| (0..200).filter(|&y| red(x, y)).count();
+    assert!(red(100, 153), "the elbow hangs below the line to the target");
+    assert!(!red(100, 100), "a bent limb does not run straight");
+    assert!(lit(45) > lit(155) && lit(155) > 0, "the hose narrows: {} {}", lit(45), lit(155));
+    assert!(frames[0] != frames[1], "the hand follows the target");
+    assert!(draw(4, None) == frames, "the worker count changes the pixels");
+    assert!(draw(1, Some(supermotion::FrameRange { start: 2, end: 2 }.into())) == frames[2..], "a later start");
+}
+
+#[test]
 fn a_geojson_polygon_extrudes_with_its_hole_open() {
     let stage = Stage::new();
     let frames = stage.render("city.tsx", "city", |_| {}).expect("renders");
