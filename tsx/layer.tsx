@@ -874,6 +874,10 @@ function matteBranchOf(matte: LayerMatte | undefined): MatteBranch {
       return { kind: "shader-image" };
     }
   }
+  if (typeof matte === "object" && !Array.isArray(matte) && !("animateLayout" in matte)) {
+    const keys = Object.keys(matte).join(", ") || "no keys";
+    throw new Error(`<Layer>: matte needs element, src or gradient, got ${keys}`);
+  }
   return { kind: "shader-element", element: matte as JSX.Element, mode: "alpha", invert: false };
 }
 
