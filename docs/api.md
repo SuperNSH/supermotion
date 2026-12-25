@@ -218,7 +218,7 @@ Types are exported for every prop and option: `CompositionProps`, `StillProps`, 
 `SeamlessLoopProps`, `FreezeProps`, `AudioProps`, `VideoProps`, `ImgProps`, `AbsoluteFillProps`, `SeriesItem`, `VideoConfig`, `FrameInfo`,
 `InterpolateOptions`, `Extrapolate`, `SpringConfig`, `SpringOptions`, `MeasureSpringOptions`, and
 `AnimatedNode` (the type of `useAnimatedFrame()`), `Transition`, `TransitionItem`, `TransitionDirection`,
-`TransitionShader` and `TransitionStyle` (the transition types). `PlayerProps`, `PlayerController` and `AudioStatus` are exported from `supermotion/player`.
+`TransitionShader`, `TransitionStyle`, `GlTransitionName` and `GlTransitionParams` (the transition types). `PlayerProps`, `PlayerController` and `AudioStatus` are exported from `supermotion/player`.
 
 ## Backgrounds and alpha
 
@@ -288,7 +288,7 @@ Its `transition` overlaps the two items by the transition's length: `durationInF
 | `"zoom"` | scales from 0.5 up to 1 while fading in | scales from 1 up to 1.5 while fading out |
 | `"push"`, `"slide-fade"`, `"blur"`, `"blur-slide"`, `"iris"`, `"circle-reveal"`, `"clock-wipe"`, `"blinds"`, `"barn-door"`, `"diagonal-wipe"`, `"flip"`, `"cube"`, `"none"`, `"dip-to-color"`, `"glitch"`, `"dissolve"`, `"ripple"`, `"swirl"`, `"burn"`, `"pixelate"` | see the reference | see the reference |
 | a function `(progress, entering) => ViewStyle` | its style | its style |
-| a `TransitionShader` | drawn by its WGSL, over both scenes | drawn plain beneath it |
+| a `TransitionShader`, yours or from `glTransition(name, params?)` | drawn by its WGSL, over both scenes | drawn plain beneath it |
 
 `direction` is `"left"` (the default), `"right"`, `"top"`, `"bottom"` or a corner such as `"top-right"`. `easing` maps progress from 0 to 1. A
 transition may not be longer than either neighbour, and the two transitions on one item may not overlap. The first
@@ -326,6 +326,22 @@ The program runs on the incoming scene, so the outgoing one is read from what is
 the series is part of it. Inside a parent with opacity, a filter, a blend mode or a mask, only what that parent draws is
 part of it. Where the program returns transparent pixels, the outgoing scene shows through. The render fails when the
 source does not compile or reads `nsh.time`; a shader transition takes no `direction`.
+
+### Ready-made shader transitions
+
+`glTransition(name, params?)` returns one of 41 shaders from the
+[gl-transitions](https://github.com/gl-transitions/gl-transitions) collection as a `TransitionShader`:
+
+```tsx
+{ durationInFrames: 60, transition: { type: glTransition("Shatter", { shards: 5 }), durationInFrames: 30 }, component: () => <Body /> }
+```
+
+The first frame of a transition is the outgoing scene and progress 1 is the incoming one. Parts that a shader leaves empty,
+such as the space behind `Doorway`, are black. An unknown name, an unknown param or a value out of range fails the render
+and names the nearest one. The names and their params are in
+[the effects reference](../skills/supermotion/reference/media-fx.md); the authors and licences are in `NOTICE.md` and in
+`supermotion show gl:Shatter`. The shaders are bundled only into a video that imports `glTransition`.
+`scripts/gl_transitions.py <crate folder>` writes them from the crate's sources and holds the reason for each one left out.
 
 ## Captions
 

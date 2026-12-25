@@ -283,6 +283,28 @@ fn a_named_type_is_shown_with_every_value_it_accepts() {
 }
 
 #[test]
+fn a_page_turn_is_found_and_shown_with_its_author_and_licence() {
+    let finder = Finder::load().unwrap();
+    for (need, wanted) in
+        [("page turn", "gl:InvertedPageCurl"), ("turn a book page", "gl:BookFlip"), ("gl-transitions", "glTransition")]
+    {
+        assert_eq!(top(&finder, need, 1), [wanted], "{need}");
+    }
+    assert!(top(&finder, "shader transition", 3).contains(&"glTransition".to_owned()));
+    let (status, text) = show(&["gl:InvertedPageCurl", "gl:Shatter"]);
+    assert_eq!(status, Some(0));
+    for line in [
+        "author: Hewlett-Packard, licence: BSD-3-Clause",
+        "author: lbl, licence: MIT",
+        "import { glTransition } from \"supermotion\";",
+        "  shards: kind: \"number\", value: 6, min: 3, max: 8",
+        "guide: supermotion skill media-fx",
+    ] {
+        assert!(text.lines().any(|shown| shown == line), "{line}\n{text}");
+    }
+}
+
+#[test]
 fn a_function_is_shown_with_its_parameters() {
     for (name, written) in [
         ("Fx.bloom", &["signature: Fx.bloom({ intensity = 0.8,", "radius?: number", "): Effect"][..]),

@@ -67,6 +67,8 @@ pub(crate) const TSX_FILES: &[(&str, &str)] = &[
     ("wgsl.ts", include_str!("../../../tsx/wgsl.ts")),
     ("stack.tsx", include_str!("../../../tsx/stack.tsx")),
     ("transitions.tsx", include_str!("../../../tsx/transitions.tsx")),
+    ("gl-transition.ts", include_str!("../../../tsx/gl-transition.ts")),
+    ("gl-transitions.ts", include_str!("../../../tsx/gl-transitions.ts")),
     ("video.tsx", include_str!("../../../tsx/video.tsx")),
     ("gain.ts", include_str!("../../../tsx/gain.ts")),
     ("lottie.tsx", include_str!("../../../tsx/lottie.tsx")),
@@ -1500,6 +1502,16 @@ mount(() => <Composition id="c" width={320} height={180} fps={30} durationInFram
         assert!(!slim.contains("./geo"), "unused geo module is omitted");
         assert!(!slim.contains("./charts"), "unused charts module is omitted");
         assert!(!slim.contains("./three"), "unused three module is omitted");
+        assert!(!slim.contains("/gl-transition"), "the shader table is loaded only when a video asks for it");
+
+        let shader = dir.path().join("shader.tsx");
+        std::fs::write(
+            &shader,
+            r#"import { glTransition } from "supermotion"; export default glTransition("Shatter");"#,
+        )
+        .unwrap();
+        let slim_shader = super::tailored_index(&shader).expect("a shader entry gets a tailored index");
+        assert!(slim_shader.contains("../../supermotion/gl-transition"), "the used shader module is kept");
 
         let three = dir.path().join("three.tsx");
         std::fs::write(

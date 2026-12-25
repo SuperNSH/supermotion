@@ -110,6 +110,69 @@ A program is `fn shade(uv: vec2f) -> vec4f`, with `nsh.size`, `nsh.scale`, `nsh.
 
 A program that does not compile only logs a warning and draws the children unchanged. Inside a video prefer `Effects` with `Fx`, or a `TransitionShader` (`reference/api.md`), which are driven by the frame.
 
+### Ready-made shader transitions: `glTransition`
+
+`glTransition(name, params?)` returns a `TransitionShader` for `transition.type` in `transitionSeries` (`reference/api.md`). The 41 shaders come from the gl-transitions collection; `supermotion show gl:Shatter` prints one's author, licence and params.
+
+```tsx
+import { glTransition, transitionSeries } from "supermotion";
+
+transitionSeries([
+  { durationInFrames: 60, component: Opening },
+  { durationInFrames: 90, transition: { type: glTransition("BookFlip", { curl: 0.8 }), durationInFrames: 30 }, component: Story },
+]);
+```
+
+- 30 frames suits most of them. `easing` works as for the other types, and there is no `direction` beside `type`: turn one with its own `direction` param where it has one.
+- A param left out keeps the value in brackets. In `[x, y]` params y points up: `[0, 1]` is up, and `center: [0.5, 0.9]` is near the top. Colors are CSS strings or numbers from 0 to 1.
+- An unknown name or param, or a value out of range, fails the render and names the nearest one.
+- The outgoing scene shows through transparent parts of the incoming one until the last frame, so give full scenes an opaque background. Parts a shader leaves empty are black.
+- `WhipSpin`, `InsideCube` and `Accordion` move high-contrast scenes fast enough to raise the flash warning (`MOTION_W018`), as `slide` and `cube` do. Run them longer.
+
+| Name | What happens | Params |
+|---|---|---|
+| `Accordion` | both scenes fold and unfold like a pleated paper fan | `pleats` 1..12 (4), `direction` (`[-1, 0]`), `shading` 0..1 (0.7), `perspective` 0..3 (1.5), `backColor` color |
+| `ApertureWipe` | camera shutter blades open on the next scene | `blades` 3..12 (6), `rotation` -180..180 (60), `shadow` 0..1 (0.5) |
+| `BokehDissolve` | the scene goes out of focus into big soft lights | `radius` 0.01..0.15 (0.05), `blades` 0..9 (0), `threshold` 0..1 (0.7), `intensity` 0..3 (1) |
+| `BookFlip` | the right half turns over like a page in an open book | `perspective` 0..1 (0.5), `shading` 0..1 (0.6), `curl` 0..1 (0.5) |
+| `BrushWipe` | a few wide brush strokes paint the next scene over | `strokes` 1..8 (4), `angle` -45..45 (-7), `roughness` 0..1 (0.6), `waviness` 0..1 (0.5) |
+| `CircleBurst` | flat coloured discs burst out before the next scene | `center` (`[0.5, 0.5]`), `color1` color, `color2` color, `color3` color, `stagger` 0..1 (0.3) |
+| `ColorPanelWipe` | slanted panels in your colours sweep across | `direction` (`[1, 0]`), `panels` 1..3 (3), `color1` color, `color2` color, `color3` color, `stagger` 0..1 (0.35), `skew` -1..1 (0.25) |
+| `Crumple` | the scene is crumpled into a paper ball and thrown away | `creases` 1..32 (16), `size` 0.05..0.4 (0.2), `direction` (`[1, 0.4]`), `paper` color, `shadow` color |
+| `CurtainRise` | the scene is drawn up like a theatre curtain | `swags` 1..8 (3), `sag` 0..0.3 (0.14), `ruffles` 4..30 (14), `shading` 0..1 (0.7) |
+| `Curtains` | the scene parts in the middle like stage curtains | `folds` 1..16 (7), `shading` 0..1 (0.7), `bunch` 0..0.4 (0.12), `sway` 0..1 (0.4) |
+| `CylinderRoll` | the scene rolls away over a drum | `curvature` 0..1 (0.8), `blur` 0..1 (0.5), `shading` 0..1 (0.6), `chroma` 0..1 (0.5), `downward` (`false`) |
+| `DirectionalWarp` | a diagonal wipe whose edge smears and bends | `smoothness` (0.1), `direction` (`[-1, 1]`) |
+| `Disintegrate` | the scene crumbles to dust in the wind | `particleSize` 0.0075..0.03 (0.008), `direction` (`[1, -0.15]`), `spread` 0..1 (0.75) |
+| `Doorway` | the scene opens like double doors onto the next one | `reflection` 0..1 (0.4), `perspective` 0..1 (0.4), `depth` 1..10 (3) |
+| `FlameWipe` | a wall of flames sweeps up the frame | `direction` (`[0, 1]`), `height` 0..1 (0.4), `scorch` 0..1 (0.7), `glow` 0..1 (0.6), `color` color |
+| `FlowDissolve` | both scenes flow and curl along one current | `direction` (`[1, 0]`), `travel` 0..1 (0.4), `swirl` 0..2 (1), `seed` (0) |
+| `Globe` | the scene wraps onto a spinning globe that unrolls into the next | `size` 0.25..0.5 (0.42), `shading` 0..1 (0.7) |
+| `GooeyWipe` | glossy blobs grow and melt together into the next scene | `blobs` 2..12 (5), `smoothness` 0..1 (0.5), `highlight` color, `shadow` color |
+| `HeartWipe` | a heart grows until the next scene fills the frame | `center` (`[0.5, 0.5]`), `smoothness` 0..0.1 (0.006), `pulse` 0..1 (0.5), `glowColor` color, `glow` 0..1 (0.3) |
+| `Honeycomb` | hexagons spin and shrink away from the centre | `size` 2..30 (6), `center` (`[0.5, 0.5]`) |
+| `InkBleed` | the next scene spreads like ink in water | `drops` 1..8 (4), `tendrils` 0..1 (0.7), `rim` 0..1 (0.5), `seed` (3) |
+| `InsideCube` | the camera turns inside a room from one wall to the next | `direction` (`[1, 0]`), `fov` 60..120 (90), `shading` 0..1 (0.6), `background` color |
+| `InvertedPageCurl` | the scene curls away like a page and shows the next one | none |
+| `LightWipe` | a bright glint sweeps across and leaves the next scene | `direction` (`[1, -0.35]`), `width` 0.005..0.2 (0.04), `intensity` 0..3 (1.2), `color` color |
+| `LiquidFill` | the next scene rises like water filling a glass | `direction` (`[0, 1]`), `amplitude` 0..0.3 (0.06), `waves` 0.5..6 (1.5), `highlight` color, `refraction` 0..0.1 (0.03), `bubbles` 0..1 (0.5) |
+| `PaintDissolve` | the next scene is painted in, broad strokes first | `brushSize` 0.12..0.5 (0.3), `angle` -90..90 (25), `crossing` 0..1 (0.5), `impasto` 0..1 (0.6) |
+| `PaperFold` | the scene folds up into a small paper packet and flies off | `direction` (`[1, 0.5]`), `tilt` 0..1 (0.6), `shading` 0..1 (0.6), `paper` color |
+| `PaperPlane` | the scene folds into a paper plane and glides away | `shading` 0..1 (0.5), `paper` color |
+| `PaperTear` | the scene tears in two and the halves pull apart | `roughness` 0..0.3 (0.12), `tilt` 0..0.5 (0.1), `rim` 0..0.05 (0.012), `paper` color, `shadow` color |
+| `PetalGust` | a gust of cherry blossom petals carries the change | `density` 0..1 (0.7), `flutter` 0..1 (0.6), `petalColor` color |
+| `Puzzle` | jigsaw pieces drop away to show the next scene | `pieces` 2..12 (5), `shadow` 0..1 (0.6) |
+| `Shatter` | the scene breaks like glass and the pieces fall | `center` (`[0.5, 0.5]`), `shards` 3..8 (6), `gravity` 0.5..3 (1), `seed` (0) |
+| `SketchDissolve` | the next scene is drawn in pencil and then coloured | `lineWidth` 0.5..4 (1.5), `edges` 0..2 (1), `hatching` 0..1 (0.6), `paper` color, `ink` color |
+| `SplitFlap` | cells flip over like an old departure board | `size` (`[8, 6]`), `stagger` 0..0.9 (0.6), `randomness` 0..1 (0.3), `flaps` 1..4 (1), `gap` 0..0.05 (0.004), `perspective` 0..1 (0.35), `shading` 0..1 (0.4), `background` color |
+| `StarWipe` | a growing star shows the next scene | `border_thickness` (0.01), `star_rotation` (0.75), `border_color` color, `star_center` (`[0.5, 0.5]`) |
+| `TvTurnOff` | the scene shuts to a glowing dot like a switched-off set and opens as the next | `color` color, `glow` 0..2 (1) |
+| `Umbrella` | an umbrella made of the next scene pops open | `ribs` 5..12 (8), `shading` 0..1 (0.7), `spin` 0..3 (1.6), `metal` color |
+| `WarpSpeed` | star streaks rush past like a jump to light speed | `center` (`[0.5, 0.5]`), `streaks` 20..400 (160), `streakColor` color, `strength` 0..1 (0.6), `flash` 0..1 (0.5) |
+| `WaterDrop` | a drop falls in and its ripples bring the next scene | `amplitude` 10..80 (30), `speed` 0..80 (30), `center` (`[0.5, 0.5]`), `refraction` 0..0.08 (0.015), `highlight` 0..1 (0.5) |
+| `WaveWipe` | a breaking sea wave crashes across the frame | `direction` (`[1, 0]`), `curl` 0.1..0.45 (0.3), `foam` 0..1 (0.6), `refraction` 0..0.1 (0.04), `water` color, `foamColor` color |
+| `WhipSpin` | the camera spins fast and lands on the next scene | `turns` -3..3 (1), `blur` 0..1 (0.5), `chroma` 0..1 (0.6), `zoom` 0..1 (0.25), `center` (`[0.5, 0.5]`) |
+
 ### Procedural Fills & Particle Layers
 - **Fills (up to 4 colors, full parent by default):** `Plasma`, `Starfield`, `Aurora`, `Voronoi`, `LightRays`, `DotGrid`, `MeshGradient`, `AnimatedGradient`, `Waves`, `NoiseFill`.
 - **Fire, smoke, clouds:** `Fire`, `Smoke` and `Clouds`, written `<Fire>`, `<Smoke>`, `<Clouds>`, each with `colors? speed? = 1 scale? density? = 0.5 seed? = 1 style?`. They are transparent where there is no flame or puff, so they layer over what is behind them. `colors` runs from the thinnest or coolest part to the densest or hottest, `density` is `0..1`, and `scale` (default 3, 3, 2.5) is higher for smaller shapes. They need a GPU adapter, like the other fills.

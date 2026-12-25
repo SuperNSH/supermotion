@@ -69,6 +69,7 @@ export {
   type TransitionTiming,
   type TransitionType,
 } from "./transitions";
+export { glTransition, type GlTransitionName, type GlTransitionParams } from "./gl-transition";
 export {
   Captions,
   captionPages,
