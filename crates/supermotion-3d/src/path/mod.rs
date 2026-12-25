@@ -203,6 +203,18 @@ impl<'a> Tracer<'a> {
                         near = point.t;
                         continue;
                     }
+                    Pass::Scattered(next, tint) => {
+                        throughput *= tint;
+                        fill *= tint;
+                        if matches!(arrival, Arrival::Scatter(..)) {
+                            arrival = Arrival::Bent;
+                        }
+                        travelled += point.t;
+                        legs.by_ref().for_each(drop);
+                        ray = next;
+                        (near, reach) = (0.0, f32::INFINITY);
+                        continue;
+                    }
                     Pass::Turned(next, tint, crossed) => {
                         throughput *= tint;
                         fill *= tint;
@@ -477,6 +489,7 @@ enum Arrival {
 
 enum Pass {
     Straight(Vec3),
+    Scattered(Ray, Vec3),
     Turned(Ray, Vec3, bool),
 }
 
@@ -572,7 +585,7 @@ impl Point<'_> {
             }
             let scattered = ray.direction.reflect(normal).reflect(self.normal).normalize_or(ray.direction);
             let origin = self.position - self.offset();
-            return Pass::Turned(Ray { origin, direction: scattered }, self.tint, true);
+            return Pass::Scattered(Ray { origin, direction: scattered }, self.tint);
         }
         let tint = if self.back { Vec3::ONE } else { self.tint };
         let origin = self.position - self.offset();

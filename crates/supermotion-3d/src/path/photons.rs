@@ -199,6 +199,10 @@ fn follow(
                     power *= tint;
                     near = point.t;
                 }
+                Pass::Scattered(next, tint) => {
+                    power *= tint;
+                    ray = next;
+                }
                 Pass::Turned(next, tint, crossed) => {
                     power *= tint;
                     focused |= crossed && point.solid;

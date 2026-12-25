@@ -394,6 +394,18 @@ fn thin_glass_over_nothing_stays_see_through() -> Result<()> {
 }
 
 #[test]
+fn frosted_thin_glass_over_nothing_stays_see_through_under_a_sky() -> Result<()> {
+    for roughness in [0.0, 0.5] {
+        let mut pane = glass(0.0);
+        pane.roughness = roughness;
+        let scene = under_sky(traced(vec![plane(3.0, Mat4::IDENTITY, pane)?], 256, 2), vec![Vec3::ONE; 8], 4, 2)?;
+        let alpha = pixel(&render(&scene, 9, 9, 1)?, 4, 4)[3];
+        assert!((10..40).contains(&alpha), "roughness {roughness}: only the reflection covers: {alpha}");
+    }
+    Ok(())
+}
+
+#[test]
 fn a_solid_glass_ball_turns_the_view_behind_it_around() -> Result<()> {
     let half = |x: f32, color: Vec3| plane(4.0, Mat4::from_translation(Vec3::new(x, 0.0, -3.0)), emitter(color));
     let ball = object(primitive("sphere", &[1.0])?, Mat4::IDENTITY, glass(2.0));
