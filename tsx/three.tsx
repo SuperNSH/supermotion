@@ -3570,26 +3570,32 @@ function strokeJson(component: string, values: { width?: number; color?: ColorIn
   return `"width":${width},"color":${JSON.stringify(colorInputJson(component, values.color ?? "#ffffff"))}`;
 }
 
-export function Line3D(props: Line3DProps): null {
-  const component = "Line3D";
+function lineObject(component: string, props: Line3DProps): null {
   const values = current(props);
   return addObject(component, values, () => localMatrix(component, values), [
     () => {
       const points = values.points;
       if (!Array.isArray(points) || points.length < 2) throw new Error(`${component}: points needs at least two points`);
-      return `"kind":"line","component":"Line3D","points":${JSON.stringify(points.flatMap((point) => vec3(component, "point", point)))}${drawPart(component, values.draw)}`;
+      return `"kind":"line","component":"${component}","points":${JSON.stringify(points.flatMap((point) => vec3(component, "point", point)))}${drawPart(component, values.draw)}`;
     },
     () => strokeJson(component, values),
   ]);
 }
 
-export function LineSegments3D(props: LineSegments3DProps): null {
-  const component = "LineSegments3D";
+export function Line3D(props: Line3DProps): null {
+  return lineObject("Line3D", props);
+}
+
+function lineSegmentsObject(component: string, props: LineSegments3DProps): null {
   const values = current(props);
   return addObject(component, values, () => localMatrix(component, values), [
-    () => `"kind":"lineSegments","component":"LineSegments3D","segments":${JSON.stringify(flattenSegments(component, values.segments))}`,
+    () => `"kind":"lineSegments","component":"${component}","segments":${JSON.stringify(flattenSegments(component, values.segments))}`,
     () => strokeJson(component, values),
   ]);
+}
+
+export function LineSegments3D(props: LineSegments3DProps): null {
+  return lineSegmentsObject("LineSegments3D", props);
 }
 
 export function ContactShadows3D(props: ContactShadows3DProps): null {
@@ -3628,6 +3634,7 @@ function gridLines(size: number, divisions: number, axes: boolean): [Vec3, Vec3]
 export function GridHelper3D(props: GridHelper3DProps): JSX.Element {
   const component = "GridHelper3D";
   const values = current(props);
+  const Lines = (lines: LineSegments3DProps): null => lineSegmentsObject(component, lines);
   const lines = (axes: boolean): [Vec3, Vec3][] => {
     const divisions = values.divisions ?? 10;
     if (!Number.isInteger(divisions) || divisions < 1 || divisions > 200) {
@@ -3639,8 +3646,8 @@ export function GridHelper3D(props: GridHelper3DProps): JSX.Element {
   const color = (value: ColorInput3D): ColorInput3D => colorInputJson(component, value) as ColorInput3D;
   return (
     <Group3D position={values.position} rotation={values.rotation} scale={values.scale} objectId={values.objectId}>
-      <LineSegments3D segments={lines(true)} width={width()} color={color(values.colorCenter ?? "#64748b")} />
-      <LineSegments3D segments={lines(false)} width={width()} color={color(values.colorGrid ?? "#334155")} />
+      <Lines segments={lines(true)} width={width()} color={color(values.colorCenter ?? "#64748b")} />
+      <Lines segments={lines(false)} width={width()} color={color(values.colorGrid ?? "#334155")} />
     </Group3D>
   );
 }
@@ -3648,13 +3655,14 @@ export function GridHelper3D(props: GridHelper3DProps): JSX.Element {
 export function AxesHelper3D(props: AxesHelper3DProps): JSX.Element {
   const component = "AxesHelper3D";
   const values = current(props);
+  const Axis = (line: Line3DProps): null => lineObject(component, line);
   const size = (): number => positive(component, "size", values.size ?? 1);
   const width = (): number => positive(component, "lineWidth", values.lineWidth ?? 0.03);
   return (
     <Group3D position={values.position} rotation={values.rotation} scale={values.scale} objectId={values.objectId}>
-      <Line3D points={[[0, 0, 0], [size(), 0, 0]]} width={width()} color="#ef4444" />
-      <Line3D points={[[0, 0, 0], [0, size(), 0]]} width={width()} color="#22c55e" />
-      <Line3D points={[[0, 0, 0], [0, 0, size()]]} width={width()} color="#3b82f6" />
+      <Axis points={[[0, 0, 0], [size(), 0, 0]]} width={width()} color="#ef4444" />
+      <Axis points={[[0, 0, 0], [0, size(), 0]]} width={width()} color="#22c55e" />
+      <Axis points={[[0, 0, 0], [0, 0, size()]]} width={width()} color="#3b82f6" />
     </Group3D>
   );
 }
@@ -3758,6 +3766,7 @@ const FLARE_GHOSTS: readonly { along: number; size: number; opacity: number; tin
 export function LensFlare3D(props: LensFlare3DProps): JSX.Element {
   const component = "LensFlare3D";
   const values = current(props);
+  const Disc = (disc: Sprite3DProps): null => spriteObject(component, disc);
   const view = (): Camera3D & PictureSize => ({
     ...values.camera,
     width: positive(component, "width", values.width),
@@ -3785,7 +3794,7 @@ export function LensFlare3D(props: LensFlare3DProps): JSX.Element {
       return [r * ghost.tint[0], g * ghost.tint[1], b * ghost.tint[2]];
     };
     return (
-      <Sprite3D
+      <Disc
         position={() => place().position}
         opacity={() => place().opacity}
         size={() => ghost.size * positive(component, "height", values.height)}
@@ -3818,14 +3827,17 @@ function inPicture(component: string, camera: Camera3D, aspect: number, x: numbe
 }
 
 export function Sprite3D(props: Sprite3DProps): null {
-  const component = "Sprite3D";
+  return spriteObject("Sprite3D", props);
+}
+
+function spriteObject(component: string, props: Sprite3DProps): null {
   const values = current(props);
   const card: Part = () => {
     const size = spriteSize(component, values.size ?? 1);
     const center = vec2(component, "center", values.center ?? [0.5, 0.5]);
     const rotation = (finite(component, "rotation", values.rotation ?? 0) * Math.PI) / 180;
     const depthTest = boolean(component, "depthTest", values.depthTest ?? true);
-    return `"kind":"sprite","component":"Sprite3D","size":${JSON.stringify(size)},"center":${JSON.stringify(center)},"rotation":${rotation},"depthTest":${depthTest},${billboardJson(component, values)}`;
+    return `"kind":"sprite","component":"${component}","size":${JSON.stringify(size)},"center":${JSON.stringify(center)},"rotation":${rotation},"depthTest":${depthTest},${billboardJson(component, values)}`;
   };
   return addObject(component, values, () => localMatrix(component, { position: values.position, scale: values.scale }), [card]);
 }

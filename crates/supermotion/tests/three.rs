@@ -445,6 +445,17 @@ fn a_path_traced_scene_takes_a_nested_shader_scene_from_the_gpu() {
 }
 
 #[test]
+fn path_mode_names_the_component_it_cannot_draw() {
+    let stage = Stage::new();
+    for name in ["Edges3D", "GridHelper3D", "AxesHelper3D", "LensFlare3D", "Line3D", "LineSegments3D", "Sprite3D"] {
+        let error = stage
+            .render("path.tsx", "undrawn", |job| job.props = Some(serde_json::json!({ "name": name })))
+            .expect_err(name);
+        assert!(error.contains(&format!("path mode does not draw {name}")), "{name}: {error}");
+    }
+}
+
+#[test]
 fn a_matcap_paints_the_ball_image_on_both_renderers() {
     let stage = Stage::new();
     let renderers = if have_gpu() { vec![Renderer::Cpu, Renderer::Gpu] } else { vec![Renderer::Cpu] };

@@ -26,9 +26,12 @@ pub(crate) type Backdrop<'a> = &'a (dyn Fn(Vec3) -> Option<(Vec3, f32)> + Sync);
 
 type Leg = (Ray, f32, f32);
 
+fn refuse(what: &str) -> Result<()> {
+    Err(Error::new(format!("Scene3D: path mode does not draw {what}")))
+}
+
 pub(crate) fn check(scene: &Scene, settings: PathTrace) -> Result<()> {
     settings.check()?;
-    let refuse = |what: &str| Err(Error::new(format!("Scene3D: path mode does not draw {what}")));
     if scene.fog.is_some_and(|fog| fog.is_active()) {
         return refuse("fog");
     }
@@ -44,13 +47,17 @@ pub(crate) fn check(scene: &Scene, settings: PathTrace) -> Result<()> {
     if scene.ssao.is_some_and(|ssao| ssao.intensity > 0.0) {
         return refuse("ssao; it traces its own contact shading");
     }
-    for object in &scene.objects {
+    check_objects(&scene.objects, None)
+}
+
+pub(crate) fn check_objects(objects: &[Object], component: Option<&str>) -> Result<()> {
+    for object in objects {
         let material = match object {
             Object::Mesh { material, .. } | Object::InstancedMesh { material, .. } => material,
-            Object::Line { .. } => return refuse("Line3D"),
-            Object::LineSegments { .. } => return refuse("LineSegments3D"),
-            Object::Points { .. } => return refuse("Points3D"),
-            Object::Sprite { .. } => return refuse("Sprite3D"),
+            Object::Line { .. } => return refuse(component.unwrap_or("Line3D")),
+            Object::LineSegments { .. } => return refuse(component.unwrap_or("LineSegments3D")),
+            Object::Points { .. } => return refuse(component.unwrap_or("Points3D")),
+            Object::Sprite { .. } => return refuse(component.unwrap_or("Sprite3D")),
             Object::Reflector { .. } => return refuse("Reflector3D; use a metal plane"),
             Object::ContactShadows { .. } => return refuse("ContactShadows3D"),
             Object::Volume(_) => return refuse("Volume3D"),
