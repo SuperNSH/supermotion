@@ -263,6 +263,7 @@ fn link(root: PathBuf, scratch: tempfile::TempDir, entry: PathBuf, options: &Com
     })
     .map_err(|e| {
         let message = tsx_scan::locate_missing_exports(&e.to_string(), &app, |name| lexical_join(&scratch_dir, name));
+        let message = tsx_scan::explain_type_named_like_a_tag(message, &app);
         Error::bundle(&entry, with_url_import_hint(message))
     })?;
     let user_files = user_files(&bundled.watch_files, &scratch_dir);
@@ -1374,6 +1375,42 @@ fn prelude(seed: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_type_named_like_a_component_is_named_as_the_cause() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("nsh.json"), "{}").unwrap();
+        let entry = dir.path().join("main.tsx");
+        let code = r##"import { mount } from "nsh";
+import { AbsoluteFill, Composition } from "supermotion";
+
+type Look = { color: string };
+
+function Scene() {
+  return <Look color="#ff5b3a" />;
+}
+
+export function Look(props: Look) {
+  return <AbsoluteFill style={{ backgroundColor: props.color }} />;
+}
+
+mount(() => <Composition id="main" width={32} height={18} fps={30} durationInFrames={1} component={Scene} />);
+"##;
+        std::fs::write(&entry, code).unwrap();
+        let refused = |entry: &Path| {
+            let Err(error) = compile(entry) else { panic!("the composition bundled") };
+            error.to_string()
+        };
+        let error = refused(&entry);
+        assert!(
+            error.contains("<Look>: NSH's JSX compiler cannot use a name that is both a type and a value"),
+            "{error}"
+        );
+        assert!(error.contains("for example to LookProps"), "{error}");
+        std::fs::write(&entry, code.replace("function Look(", "function Other(")).unwrap();
+        let error = refused(&entry);
+        assert!(error.contains("<Look> names nothing in scope"), "{error}");
+    }
 
     #[test]
     fn relative_paths_walk_up_to_a_common_ancestor() {

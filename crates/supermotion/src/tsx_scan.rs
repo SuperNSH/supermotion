@@ -4,7 +4,7 @@ use nsh_core::js::host::style_patch_prop;
 use oxc::{
     allocator::Allocator,
     ast::ast::{
-        ExportAllDeclaration, ExportFromDeclaration, Expression, IdentifierReference, ImportDeclaration,
+        Declaration, ExportAllDeclaration, ExportFromDeclaration, Expression, IdentifierReference, ImportDeclaration,
         ImportDeclarationSpecifier, ImportExpression, JSXAttribute, JSXAttributeItem, JSXAttributeName, JSXElementName,
         JSXMemberExpressionObject, JSXOpeningElement, ModuleExportName, ObjectProperty, Program, Statement,
         TSExternalModuleReference,
@@ -242,6 +242,60 @@ impl<'a> Visit<'a> for Imports {
 }
 
 const MISSING_EXPORT: &str = "[MISSING_EXPORT] ";
+
+// why: nsh-bundler 0.11.0 drops a value's binding with a type of the same name, then calls its tag unbound.
+pub(crate) fn explain_type_named_like_a_tag(message: String, root: &Path) -> String {
+    let Some(name) = message.split_once("> names nothing in scope").and_then(|(before, _)| before.rsplit_once('<'))
+    else {
+        return message;
+    };
+    let name = name.1.to_owned();
+    let shared = message.split(['\n', ' ']).map(|word| Path::new(word.trim_end_matches(':'))).any(|path| {
+        path.is_file()
+            && SourceFile::read(path, root)
+                .and_then(|file| file.parse(|program| declares_type_and_value(program, &name)))
+                .unwrap_or(false)
+    });
+    if !shared {
+        return message;
+    }
+    message.replacen(
+        &format!("<{name}> names nothing in scope"),
+        &format!(
+            "<{name}>: NSH's JSX compiler cannot use a name that is both a type and a value in one file; rename the type {name}, for example to {name}Props"
+        ),
+        1,
+    )
+}
+
+fn declares_type_and_value(program: &Program<'_>, name: &str) -> bool {
+    let (mut types, mut values) = (false, false);
+    for statement in &program.body {
+        let declaration = match statement {
+            Statement::ExportDeclaration(export) => &export.declaration,
+            other => match other.as_declaration() {
+                Some(declaration) => declaration,
+                None => continue,
+            },
+        };
+        match declaration {
+            Declaration::TSTypeAliasDeclaration(alias) => types |= alias.id.name == name,
+            Declaration::TSInterfaceDeclaration(interface) => types |= interface.id.name == name,
+            Declaration::FunctionDeclaration(function) => {
+                values |= function.id.as_ref().is_some_and(|id| id.name == name);
+            }
+            Declaration::ClassDeclaration(class) => values |= class.id.as_ref().is_some_and(|id| id.name == name),
+            Declaration::VariableDeclaration(variables) => {
+                values |= variables
+                    .declarations
+                    .iter()
+                    .any(|one| one.id.get_binding_identifier().is_some_and(|id| id.name == name));
+            }
+            _ => {}
+        }
+    }
+    types && values
+}
 
 pub(crate) fn locate_missing_exports(message: &str, root: &Path, resolve: impl Fn(&str) -> PathBuf) -> String {
     let mut blocks: Vec<String> = Vec::new();
