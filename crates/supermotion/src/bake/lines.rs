@@ -51,7 +51,7 @@ fn run(job: &Job) -> Result<BakeData, Error> {
     }];
     let hit = Event { frame: 0, sub: 0.0, kind: 1, a: None, b: None, strength: 1.0, position: [0.0; 3] };
     events.extend((0..job.spec["hits"].as_u64().unwrap_or(0)).map(|_| hit));
-    Ok(BakeData {
+    let mut data = BakeData {
         kind: "lines".to_owned(),
         frames: job.frames,
         fps: job.fps,
@@ -66,5 +66,26 @@ fn run(job: &Job) -> Result<BakeData, Error> {
         events,
         event_kinds: vec!["end".to_owned(), "hit".to_owned()],
         event_names: job.spec["who"].as_str().map(str::to_owned).into_iter().collect(),
-    })
+    };
+    if job.spec["sheet"].as_bool() == Some(true) {
+        data.tracks.extend(sheet(job.frames, step[1]));
+    }
+    Ok(data)
+}
+
+fn sheet(frames: u32, rise: f32) -> [TrackData; 2] {
+    let corners = |frame: u32| [-1.0, -1.0, 0.0, 1.0, -1.0, 0.0, 1.0, 1.0 + rise * frame as f32, 0.0, -1.0, 1.0, 0.0];
+    let faces = |frame: u32| if frame < 20 { [0, 1, 2, 0, 2, 3] } else { [0, 1, 2, 0, 0, 0] };
+    let track = |name: &str, items, values| TrackData {
+        name: name.to_owned(),
+        items,
+        values,
+        names: Vec::new(),
+        scale: None,
+        start: None,
+    };
+    [
+        track("sheet", 4, Values::Points((0..frames).flat_map(corners).collect())),
+        track("mesh", 2, Values::Indices((0..frames).flat_map(faces).collect())),
+    ]
 }

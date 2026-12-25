@@ -88,6 +88,12 @@ fn a_track_too_large_to_hand_to_js_says_so() {
 }
 
 #[test]
+fn use_track_refuses_a_track_of_triangles() {
+    let error = rows("triangles-as-rows").expect_err("refused");
+    assert!(error.contains(r#"track "mesh" holds indices data; useTrack reads poses, points and numbers"#), "{error}");
+}
+
+#[test]
 fn the_specs_see_the_resolved_props() {
     assert_eq!(shown("function", Some(json!({ "count": 5 })))["count"], 5);
     assert_eq!(shown("object", None)["count"], 2);

@@ -1,4 +1,4 @@
-import { Composition, useBake } from "supermotion";
+import { Composition, CustomMesh3D, Points3D, Scene3D, useBake } from "supermotion";
 import { mount, Text } from "nsh";
 
 function Shown() {
@@ -29,6 +29,29 @@ function Rows() {
     return all[0].length === 0 ? "" : JSON.stringify(all);
   };
   return <Text>{shown}</Text>;
+}
+
+function Cloud() {
+  const pile = useBake("pile");
+  return (
+    <Scene3D width={64} height={64} camera={{ position: [0, 0, 5], target: [0, 0, 0] }}>
+      <Points3D positions={pile.points("lines", 0)} />
+    </Scene3D>
+  );
+}
+
+function Stitched() {
+  const pile = useBake("pile");
+  return (
+    <Scene3D width={64} height={64} camera={{ position: [0, 0, 5], target: [0, 0, 0] }}>
+      <CustomMesh3D positions={pile.points("sheet", 0)} indices={pile.indices("sheet")} />
+    </Scene3D>
+  );
+}
+
+function Triangles() {
+  const rows = useBake("pile").useTrack("mesh");
+  return <Text>{() => JSON.stringify(rows(0))}</Text>;
 }
 
 function Misnamed() {
@@ -83,6 +106,9 @@ mount(() => (
       }}
     />
     <Composition id="too-long" {...size} durationInFrames={200} component={Rows} bakes={lines("long", { count: 1000 })} />
+    <Composition id="poses-as-points" {...size} component={Cloud} bakes={lines("poses as points")} />
+    <Composition id="points-as-triangles" {...size} component={Stitched} bakes={lines("stitched", { sheet: true })} />
+    <Composition id="triangles-as-rows" {...size} component={Triangles} bakes={lines("triangles", { sheet: true })} />
     <Composition id="unknown-name" {...size} component={Misnamed} bakes={lines("unknown name")} />
     <Composition id="no-bakes" {...size} component={Misnamed} />
     <Composition id="not-finite" {...size} component={Count} bakes={lines("nan", { gravity: [0, 0 / 0] })} />

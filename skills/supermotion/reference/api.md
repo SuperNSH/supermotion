@@ -104,6 +104,8 @@ A bake runs a motion once, from frame 0 over the whole composition, saves every 
 | `events({ kind }?)` | `{ frame, sub, kind, a, b, strength, position }` in (frame, kind, a, b) order, known from frame 0; at most 20,000. |
 | `instances(track, at, { colors }?)` | For the `instances` prop of a 3D solid: one copy per item of a pose track. |
 | `transform(track, item, at)` | For the `baked` prop of `Mesh`. |
+| `points(track, at)` | For the `positions` prop of `Points3D` and `CustomMesh3D`, from a points track. `null`, as in the live preview, draws nothing. No built-in kind saves points tracks yet. |
+| `indices(track)` | For the `indices` prop of `CustomMesh3D`, from an indices track. A track that changes per frame is read at the frame of the baked `positions`, or at frame 0 with hand-written ones. |
 | `useTrack(track)` | `(at) => rows`, one row of numbers per item, for 2D views. A row is `[x, y, angle]` in a flat `physics` scene, `[x, y, z]` for a points track and `[x, y, z, qx, qy, qz, qw]` for a pose track, and `null` for an item that has not started. Empty in the live preview. At most 1,000,000 numbers (items x frames x numbers per item). |
 
 `at` is a frame on the clock you pass, so inside a `<Sequence>` the motion starts with the sequence. It may be fractional, and it holds the first and last frame outside the range. To play a sound on an event, put `<Audio>` in a `<Sequence from={event.frame}>`.

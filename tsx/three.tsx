@@ -169,6 +169,10 @@ export type BakedInstances3D = {
 
 export type Baked3D = { key: string; track: string; item: number; at: number };
 
+export type BakedPoints3D = { baked: { key: string; track: string; at: number } };
+
+export type BakedIndices3D = { baked: { key: string; track: string } };
+
 export type AnimationLayer3D = {
   clip: string | number;
   time: number;
@@ -546,7 +550,13 @@ export type Sdf3DProps = Reactive3D<
 >;
 
 export type CustomMesh3DProps = Reactive3D<
-  Solid3D & { positions: Vec3[]; indices?: number[]; normals?: Vec3[]; uvs?: Vec2[]; colors?: ColorInput3D[] }
+  Solid3D & {
+    positions: Vec3[] | BakedPoints3D | null;
+    indices?: number[] | BakedIndices3D | null;
+    normals?: Vec3[];
+    uvs?: Vec2[];
+    colors?: ColorInput3D[];
+  }
 >;
 
 export type GroupProps = Reactive3D<Transform3D> & { children?: JSX.Element };
@@ -626,7 +636,7 @@ export type AxesHelper3DProps = Reactive3D<Transform3D & { size?: number; lineWi
 
 export type Points3DProps = Reactive3D<
   Transform3D & {
-    positions: Vec3[];
+    positions: Vec3[] | BakedPoints3D | null;
     colors?: ColorInput3D[];
     sizes?: number[];
     size?: number;
@@ -1086,6 +1096,11 @@ function bakedInstancesJson(component: string, instances: BakedInstances3D): Rec
   const baked = { key, track, at: finite(component, "instances.baked.at", at) };
   const colors = colorListJson(component, "instances.colors", instances.colors);
   return colors === null ? { baked } : { baked, colors };
+}
+
+function bakedPointsJson(component: string, points: BakedPoints3D): string {
+  const { key, track, at } = points.baked;
+  return JSON.stringify({ baked: { key, track, at: finite(component, "positions.baked.at", at) } });
 }
 
 function instancesJsonString(component: string, instances: Instances3D | BakedInstances3D | null | undefined): string {
@@ -3087,8 +3102,20 @@ export function CustomMesh3D(props: CustomMesh3DProps): null {
   const list = <T,>(name: string, items: T[] | undefined, check: (item: T) => unknown): string =>
     `"${name}":${items === undefined ? "null" : JSON.stringify(items.map(check))}`;
   return addObject(component, values, () => localMatrix(component, values), [
-    () => `"kind":"custom","component":"CustomMesh3D",${list("positions", values.positions, (p) => vec3(component, "positions", p))}`,
-    () => list("indices", values.indices, (i) => integer(component, "indices", i)),
+    () => {
+      const positions = values.positions;
+      if (positions === null) return null;
+      const json =
+        positions !== undefined && "baked" in positions
+          ? `"positions":${bakedPointsJson(component, positions)}`
+          : list("positions", positions, (p) => vec3(component, "positions", p));
+      return `"kind":"custom","component":"CustomMesh3D",${json}`;
+    },
+    () => {
+      const indices = values.indices;
+      if (indices && "baked" in indices) return `"indices":${JSON.stringify(indices)}`;
+      return list("indices", indices ?? undefined, (i) => integer(component, "indices", i));
+    },
     () => list("normals", values.normals, (n) => vec3(component, "normals", n)),
     () => list("uvs", values.uvs, (uv) => vec2(component, "uvs", uv)),
     () => `"colors":${JSON.stringify(colorListJson(component, "colors", values.colors))}`,
@@ -3457,17 +3484,22 @@ export function Points3D(props: Points3DProps): null {
   const values = current(props);
   const cloud: Part = () => {
     const raw = values.positions;
-    if (!Array.isArray(raw)) throw new Error(`${component}: positions must be an array`);
-    const positions = raw.flatMap((point) => vec3(component, "positions", point));
+    if (raw === null) return null;
+    const baked = typeof raw === "object" && "baked" in raw;
+    if (!baked && !Array.isArray(raw)) throw new Error(`${component}: positions must be an array`);
+    const positions = Array.isArray(raw)
+      ? JSON.stringify(raw.flatMap((point) => vec3(component, "positions", point)))
+      : bakedPointsJson(component, raw);
+    const count = Array.isArray(raw) ? raw.length : null;
     const colors = colorListJson(component, "colors", values.colors);
-    if (colors !== null && colors.length > 0 && colors.length !== raw.length) {
-      throw new Error(`${component}: colors length ${colors.length} must match positions length ${raw.length}`);
+    if (count !== null && colors !== null && colors.length > 0 && colors.length !== count) {
+      throw new Error(`${component}: colors length ${colors.length} must match positions length ${count}`);
     }
     const sizes = values.sizes === undefined || values.sizes === null ? null : sizeListJson(component, values.sizes);
-    if (sizes !== null && sizes.length > 0 && sizes.length !== raw.length) {
-      throw new Error(`${component}: sizes length ${sizes.length} must match positions length ${raw.length}`);
+    if (count !== null && sizes !== null && sizes.length > 0 && sizes.length !== count) {
+      throw new Error(`${component}: sizes length ${sizes.length} must match positions length ${count}`);
     }
-    return `"kind":"points","component":"Points3D","positions":${JSON.stringify(positions)},"colors":${JSON.stringify(colors)},"sizes":${JSON.stringify(sizes)}`;
+    return `"kind":"points","component":"Points3D","positions":${positions},"colors":${JSON.stringify(colors)},"sizes":${JSON.stringify(sizes)}`;
   };
   return addObject(component, values, () => localMatrix(component, values), [
     cloud,

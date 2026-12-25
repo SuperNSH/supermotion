@@ -512,7 +512,7 @@ fn shapes(
             push_decals(&[still], matrix, Mat4::IDENTITY, fields, assets, out).map_err(fail)
         }
         "custom" => {
-            let mesh = parse_custom_mesh(fields).map_err(fail)?;
+            let mesh = parse_custom_mesh(fields, assets).map_err(fail)?;
             let mat = material(fields.get("material"), assets).map_err(fail)?;
             push_mesh_object(Arc::new(mesh), matrix, mat, fields, assets, out).map_err(fail)
         }
@@ -797,7 +797,7 @@ fn shapes(
             Ok(())
         }
         "points" => {
-            let positions = points3_any(fields.get("positions"), "positions").map_err(fail)?;
+            let positions = positions(fields.get("positions"), "positions", assets).map_err(fail)?;
             let colors = match fields.get("colors").filter(|v| !v.is_null()) {
                 Some(v) => rgba_list(v, "colors").map_err(fail)?,
                 None => Vec::new(),
@@ -1778,7 +1778,7 @@ fn parse_svg_embeds(value: Option<&Value>, what: &str) -> Result<Vec<(String, Sv
 
 fn baked_instances(value: &Value, colors: Option<Vec<Vec4>>, assets: &mut dyn Assets) -> Result<Vec<Instance>> {
     let poses = BakedPoses::read(object(value, "instances.baked")?, assets)?;
-    let track = poses.track()?;
+    let track = poses.track(TrackKind::Pose)?;
     if let Some(colors) = &colors
         && colors.len() != track.items as usize
     {
@@ -1831,12 +1831,38 @@ fn parse_instances(value: &Value, assets: &mut dyn Assets) -> Result<Vec<Instanc
     Ok(out)
 }
 
-fn parse_custom_mesh(fields: &Map<String, Value>) -> Result<Mesh> {
-    let positions = points3_any(fields.get("positions"), "custom positions")?;
+fn baked_of(value: Option<&Value>) -> Option<&Value> {
+    value.and_then(|value| value.get("baked")).filter(|value| !value.is_null())
+}
+
+fn positions(value: Option<&Value>, what: &str, assets: &mut dyn Assets) -> Result<Vec<Vec3>> {
+    let Some(baked) = baked_of(value) else { return points3_any(value, what) };
+    let points = BakedPoses::read(object(baked, "positions.baked")?, assets)?;
+    let track = points.track(TrackKind::Points)?;
+    let mut out = Vec::with_capacity(track.items as usize);
+    let mut point = [0.0; 3];
+    for item in 0..track.items {
+        points.bake.values(track, item, points.at, &mut point);
+        out.push(Vec3::from_array(point));
+    }
+    Ok(out)
+}
+
+fn baked_triangles(value: &Value, frame: f64, assets: &mut dyn Assets) -> Result<Vec<u32>> {
+    let fields = object(value, "indices.baked")?;
+    let bake = assets.bake(text(fields.get("key"), "baked key")?)?;
+    let track = track_of(&bake, text(fields.get("track"), "baked track")?, TrackKind::Indices)?;
+    Ok(bake.indices(track, frame.max(0.0) as u32).into_flattened())
+}
+
+fn parse_custom_mesh(fields: &Map<String, Value>, assets: &mut dyn Assets) -> Result<Mesh> {
+    let frame = baked_of(fields.get("positions")).and_then(|baked| baked.get("at")).and_then(Value::as_f64);
+    let positions = positions(fields.get("positions"), "custom positions", assets)?;
     if positions.is_empty() {
         return Err(Error::new("custom mesh needs at least 3 positions"));
     }
     let indices: Vec<u32> = match fields.get("indices").filter(|v| !v.is_null()) {
+        Some(v) if baked_of(Some(v)).is_some() => baked_triangles(&v["baked"], frame.unwrap_or(0.0), assets)?,
         Some(v) => {
             let arr = v.as_array().ok_or_else(|| Error::new("custom indices must be an array of integers"))?;
             arr.iter()
@@ -2405,18 +2431,24 @@ impl<'a> BakedPoses<'a> {
         Ok(Self { bake, name, at })
     }
 
-    fn track(&self) -> Result<&Track> {
-        let name = self.name;
-        let track = self.bake.track(name).ok_or_else(|| Error::new(format!("the bake has no track \"{name}\"")))?;
-        let held = match track.kind {
-            TrackKind::Pose => return Ok(track),
-            TrackKind::Points => "points",
-            TrackKind::Scalar => "numbers",
-            TrackKind::Indices => "indices",
-            TrackKind::Grid => "grids",
-        };
-        Err(Error::new(format!("track \"{name}\" holds {held}, not poses")))
+    fn track(&self, wanted: TrackKind) -> Result<&Track> {
+        track_of(&self.bake, self.name, wanted)
     }
+}
+
+fn track_of<'a>(bake: &'a Bake, name: &str, wanted: TrackKind) -> Result<&'a Track> {
+    let track = bake.track(name).ok_or_else(|| Error::new(format!("the bake has no track \"{name}\"")))?;
+    if track.kind == wanted {
+        return Ok(track);
+    }
+    let held = |kind| match kind {
+        TrackKind::Pose => "poses",
+        TrackKind::Points => "points",
+        TrackKind::Scalar => "numbers",
+        TrackKind::Indices => "indices",
+        TrackKind::Grid => "grids",
+    };
+    Err(Error::new(format!("track \"{name}\" holds {}, not {}", held(track.kind), held(wanted))))
 }
 
 fn baked_placement(fields: &Map<String, Value>, assets: &mut dyn Assets) -> Result<Option<Mat4>> {
@@ -2424,7 +2456,7 @@ fn baked_placement(fields: &Map<String, Value>, assets: &mut dyn Assets) -> Resu
     let Some(value) = fields.get("baked").filter(|value| !value.is_null()) else { return Ok(Some(own)) };
     let baked = object(value, "baked")?;
     let poses = BakedPoses::read(baked, assets)?;
-    let track = poses.track()?;
+    let track = poses.track(TrackKind::Pose)?;
     let item = u32_range(baked.get("item"), "baked item", 0, u32::MAX)?;
     if item >= track.items {
         let (name, items) = (poses.name, track.items);

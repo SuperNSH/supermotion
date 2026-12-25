@@ -1,7 +1,7 @@
 import { effect, untracked } from "nsh";
 import { bakeRequest, bakedByName, isLive, send, type BakeEvent } from "./host";
 import { useKit } from "./kit";
-import type { Baked3D, BakedInstances3D, ColorInput3D, Instances3D } from "./three";
+import type { Baked3D, BakedIndices3D, BakedInstances3D, BakedPoints3D, ColorInput3D, Instances3D } from "./three";
 
 export type { BakeEvent };
 
@@ -29,6 +29,8 @@ export type BakeHandle = {
   instances: (track: string, at: number, options?: { colors?: ColorInput3D[] }) => Instances3D | BakedInstances3D;
   transform: (track: string, item: number, at: number) => Baked3D | null;
   useTrack: (track: string) => BakeRows;
+  points: (track: string, at: number) => BakedPoints3D | null;
+  indices: (track: string) => BakedIndices3D | null;
 };
 
 const NOT_READY: BakeHandle = {
@@ -40,6 +42,8 @@ const NOT_READY: BakeHandle = {
   instances: () => ({ matrices: [] }),
   transform: () => null,
   useTrack: () => () => [],
+  points: () => null,
+  indices: () => null,
 };
 
 function rowsAt(data: TrackNumbers, at: number): (number[] | null)[] {
@@ -105,6 +109,8 @@ export function useBake(name: string): BakeHandle {
         return data === null ? [] : rowsAt(data, at);
       };
     },
+    points: (wanted, at) => ({ baked: { key: bake.key, track: track(wanted).name, at } }),
+    indices: (wanted) => ({ baked: { key: bake.key, track: track(wanted).name } }),
   };
 }
 
