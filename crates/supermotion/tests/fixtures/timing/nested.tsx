@@ -68,6 +68,14 @@ const scenes: Record<string, () => JSX.Element> = {
   "function-child": () => <Sequence from={4}>{(frame) => (frame === undefined ? null : <Late />)}</Sequence>,
   "function-child-no-frame": () => <Sequence from={4}>{() => <Late />}</Sequence>,
   "function-child-no-frame-bare": () => <Sequence from={4} layout="none">{() => <Late />}</Sequence>,
+  "function-child-reads-frame": () => (
+    <Sequence from={4}>
+      {() => {
+        const width = 10 + useCurrentFrame()() * 10;
+        return <View style={{ position: "absolute", left: 0, top: 0, width, height: 100, backgroundColor: "#ff0000" }} />;
+      }}
+    </Sequence>
+  ),
   tex: () => <Sequence from={4}><Tex size={80} color="#ff0000">{"x^2"}</Tex></Sequence>,
   "tex-write": () => <Sequence from={4}><TexWrite size={80} color="#ff0000" duration={2}>{"x^2"}</TexWrite></Sequence>,
   "tex-morph": () => <Sequence from={4}><TexMorph size={80} color="#ff0000" steps={["x^2", "x^3"]} at={[0, 4]} durationInFrames={4} /></Sequence>,

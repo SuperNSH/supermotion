@@ -308,11 +308,12 @@ fn a_sound_that_starts_before_the_composition_is_refused() {
 
 #[test]
 fn a_lone_child_of_a_sequence_that_shows_later_is_drawn_and_goes_on_time() {
-    let expected: Vec<usize> =
-        (0..24).map(|frame| if (7..12).contains(&frame) { 10 + (frame - 7) * 10 } else { 0 }).collect();
-    let conditions =
-        expected.iter().enumerate().map(|(frame, &width)| if width > 0 { 10 + (frame - 4) * 10 } else { 0 });
-    let conditions: Vec<usize> = conditions.collect();
+    let bar = |shown: std::ops::Range<usize>, from: usize| -> Vec<usize> {
+        (0..24).map(|frame| if shown.contains(&frame) { (10 + (frame - from) * 10).min(160) } else { 0 }).collect()
+    };
+    let expected = bar(7..12, 7);
+    let conditions = bar(7..12, 4);
+    let growing = bar(4..24, 4);
     for (kind, expected) in [
         ("sequence", &expected),
         ("component", &expected),
@@ -329,6 +330,7 @@ fn a_lone_child_of_a_sequence_that_shows_later_is_drawn_and_goes_on_time() {
         ("function-child", &expected),
         ("function-child-no-frame", &expected),
         ("function-child-no-frame-bare", &expected),
+        ("function-child-reads-frame", &growing),
     ] {
         let whole = nested(kind, 0, 23);
         let widths: Vec<usize> = whole.iter().map(|png| red_bar(png)).collect();
