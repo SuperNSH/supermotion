@@ -416,8 +416,8 @@ import { BeatPulse } from "supermotion";
 <BeatPulse src="assets/groove.m4a" size={160} style={{ position: "absolute", left: 96, top: 80 }} />;
 ```
 
-- `useAudioData(src, { bands? })` returns an accessor of `AudioData`; `at(frame)` gives the frame's `volume` (RMS),
-  `peak` and `bands`, each 0 to 1. `bands` is 1 to 64 (default 32).
+- `useAudioData(src, { bands? })` returns an accessor of `AudioData`; `at(frame)` gives the `volume` (RMS),
+  `peak` and `bands` of any frame of the file, each 0 to 1. `bands` is 1 to 64 (default 32).
 - `useBeats(src)` gives `bpm`, `beats` (seconds), `beatAt(frame)` and `pulse(frame, decay?)` for the steady beat, and
   `onsets` (seconds), `onsetAt(frame)` and `onsetPulse(frame, decay?)` for every hit in the file. `beatAt` and
   `onsetAt` give the index of the last one at or before the frame, -1 before the first. The pulses are 1 on a hit and

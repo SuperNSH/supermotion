@@ -144,7 +144,7 @@ Analysis hooks decode the first audio stream via `ffmpeg` (mono 22.05 kHz, max 2
 
 | Export | Signature | Gives |
 |---|---|---|
-| `useAudioData` | `(src, { bands? = 32 }?) => () => AudioData` | `at(frame)` returns `{ volume, peak, bands }` (`0..1`, log-spaced 40 Hz..11 kHz, 1..64 bands). |
+| `useAudioData` | `(src, { bands? = 32 }?) => () => AudioData` | `at(frame)` returns `{ volume, peak, bands }` for any frame of the file, even past the composition's end (`0..1`, log-spaced 40 Hz..11 kHz, 1..64 bands). |
 | `useWaveform` | `(src, { points? = 1024 }?) => () => WaveformData` | Min/max peak pairs (`points <= 4096`) + `seconds`. |
 | `getWaveformPortion` | `(data, { startTimeInSeconds, durationInSeconds, numberOfSamples }) => WaveformBar[]` | `{ index, low, high, amplitude }` slice for zoomed waveforms. |
 | `smoothedBands` | `(data, frame, { fps, release? = 0.12 }) => number[]` | Band levels with exponential peak release (seconds). |

@@ -39,17 +39,16 @@ fn audio_data(args: &Value, kit: &Kit) -> Result<Value, String> {
     }
     let bands = count(args, "bands", NAME, 1, BANDS_MAX)?;
     let total = (pcm.seconds() * fps).ceil() as u64;
-    let from = frame_arg(args, "from", NAME)?.unwrap_or(0);
-    let to = frame_arg(args, "to", NAME)?.unwrap_or(total);
-    if to < from {
-        return Err(format!("{NAME}: `to` ({to}) is before `from` ({from})"));
+    let covers = args["covers"]
+        .as_u64()
+        .ok_or_else(|| format!("{NAME}: `covers` must be a whole number of frames, got {}", args["covers"]))?;
+    if covers > FRAMES_MAX {
+        return Err(format!("{NAME}: {covers} frames is more than one call reads ({FRAMES_MAX})"));
     }
-    if to - from > FRAMES_MAX {
-        return Err(format!("{NAME}: {} frames is more than one call reads ({FRAMES_MAX})", to - from));
-    }
-    let frames = analyse(&pcm, fps, from, to, bands);
+    let to = covers.max(total);
+    let frames = analyse(&pcm, fps, 0, to, bands);
     Ok(json!({
-        "frames": to - from,
+        "frames": to,
         "bands": bands,
         "volume": frames.volume,
         "peak": frames.peak,
@@ -143,15 +142,6 @@ fn count(args: &Value, key: &str, name: &str, min: usize, max: usize) -> Result<
         .filter(|value| (min as u64..=max as u64).contains(value))
         .map(|value| value as usize)
         .ok_or_else(|| format!("{name}: `{key}` must be a whole number from {min} to {max}, got {}", args[key]))
-}
-
-fn frame_arg(args: &Value, key: &str, name: &str) -> Result<Option<u64>, String> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(value) => {
-            value.as_u64().map(Some).ok_or_else(|| format!("{name}: `{key}` must be a whole frame number, got {value}"))
-        }
-    }
 }
 
 fn round(value: f64, scale: f64) -> f64 {

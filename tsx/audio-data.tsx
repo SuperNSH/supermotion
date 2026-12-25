@@ -45,7 +45,7 @@ export function useAudioData(src: string, options: AudioDataOptions = {}): () =>
   const config = ConfigContext();
   const answer = useKit<Analysis>(
     "audio-data",
-    { src, fps: config.fps, bands, to: config.durationInFrames },
+    { src, fps: config.fps, bands, covers: config.durationInFrames },
     SILENT_ANALYSIS,
   );
   let view: { analysis: Analysis; data: AudioData } | undefined;

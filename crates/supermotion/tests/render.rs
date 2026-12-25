@@ -784,6 +784,12 @@ fn a_canvas_image_that_is_missing_fails_the_render() {
     assert!(error.to_string().contains("missing.png"), "the error names the image: {error}");
 }
 
+#[test]
+fn a_spectrum_reads_the_sound_past_the_end_of_the_composition() {
+    let entry = "../audio_data/spectrum-trim.tsx";
+    assert!(still(entry, "trimmed", 5, None) == still(entry, "whole", 45, None), "trimBefore moves the sound");
+}
+
 /// One PNG still of composition `id` in `entry` at `frame`, decoded to (width, height, RGBA).
 fn still(entry: &str, id: &str, frame: u32, blur: Option<MotionBlur>) -> (u32, u32, Vec<u8>) {
     let dir = scratch("still-helper");
