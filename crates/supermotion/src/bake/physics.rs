@@ -2,7 +2,7 @@ use rapier3d::{
     dynamics::{RigidBodyBuilder, RigidBodyHandle, RigidBodyType},
     geometry::{ColliderBuilder, SharedShape},
     math::{Pose, Rotation, Vector},
-    pipeline::PhysicsWorld,
+    pipeline::{ActiveEvents, PhysicsWorld},
 };
 use serde_json::{Map, Value};
 use supermotion_3d::bake::{BakeData, MAX_BYTES, TrackData, Values, blend};
@@ -10,10 +10,12 @@ use supermotion_3d::bake::{BakeData, MAX_BYTES, TrackData, Values, blend};
 use super::{Job, Kind};
 use crate::Error;
 
+mod events;
+
 pub(super) const KIND: Kind = Kind { name: "physics", version: 1, inputs: |_| Vec::new(), run };
 
 const MAX_BODIES: usize = 10_000;
-const SCENE_FIELDS: [&str; 5] = ["kind", "gravity", "stepsPerSecond", "ground", "bodies"];
+const SCENE_FIELDS: [&str; 6] = ["kind", "gravity", "stepsPerSecond", "ground", "bodies", "events"];
 const BODY_FIELDS: [&str; 11] = [
     "shape",
     "type",
@@ -33,6 +35,7 @@ struct Scene {
     rate: u32,
     ground: bool,
     groups: Vec<Group>,
+    events: events::Settings,
 }
 
 struct Group {
@@ -45,6 +48,12 @@ struct Group {
     restitution: f32,
     ccd: bool,
     bodies: Vec<Body>,
+}
+
+impl Group {
+    fn names(&self) -> impl Iterator<Item = String> {
+        (0..self.bodies.len()).map(|item| format!("{}[{item}]", self.name))
+    }
 }
 
 struct Body {
@@ -68,7 +77,8 @@ fn run(job: &Job) -> Result<BakeData, Error> {
             MAX_BYTES >> 20
         )));
     }
-    let poses = simulate(&scene, job)?;
+    let (poses, contacts) = simulate(&scene, job)?;
+    let events = contacts.events(&scene.events, scene.rate, job.fps, job.frames);
     let mut tracks = Vec::new();
     let mut first = 0;
     for group in &scene.groups {
@@ -79,7 +89,7 @@ fn run(job: &Job) -> Result<BakeData, Error> {
             name: group.name.clone(),
             items: items as u32,
             values: Values::Pose(values),
-            names: (0..items).map(|item| format!("{}[{item}]", group.name)).collect(),
+            names: group.names().collect(),
             scale: group.scale.map(|scale| vec![scale; items]),
             start: late.then(|| group.bodies.iter().map(|body| body.start).collect()),
         });
@@ -90,9 +100,9 @@ fn run(job: &Job) -> Result<BakeData, Error> {
         frames: job.frames,
         fps: job.fps,
         tracks,
-        events: Vec::new(),
-        event_kinds: Vec::new(),
-        event_names: Vec::new(),
+        event_kinds: if events.is_empty() { Vec::new() } else { vec!["hit".to_owned()] },
+        event_names: if events.is_empty() { Vec::new() } else { scene.groups.iter().flat_map(Group::names).collect() },
+        events,
     })
 }
 
@@ -101,7 +111,8 @@ fn values_of(pose: &Pose) -> [f32; 7] {
     [at.x, at.y, at.z, turn.x, turn.y, turn.z, turn.w]
 }
 
-fn simulate(scene: &Scene, job: &Job) -> Result<Vec<[f32; 7]>, Error> {
+fn simulate(scene: &Scene, job: &Job) -> Result<(Vec<[f32; 7]>, events::Contacts), Error> {
+    let mut contacts = events::Contacts::default();
     let mut world = PhysicsWorld::new();
     world.gravity = scene.gravity;
     world.integration_parameters.dt = 1.0 / scene.rate as f32;
@@ -142,11 +153,14 @@ fn simulate(scene: &Scene, job: &Job) -> Result<Vec<[f32; 7]>, Error> {
                 let collider = ColliderBuilder::new(group.shape.clone())
                     .density(group.density)
                     .friction(group.friction)
-                    .restitution(group.restitution);
+                    .restitution(group.restitution)
+                    .user_data(index as u128 + 1)
+                    .active_events(ActiveEvents::COLLISION_EVENTS);
                 live.push((index, world.insert(builder, collider).0));
             }
             before.copy_from_slice(&now);
-            world.step();
+            contacts.at_step(step);
+            world.step_with_events(&(), &contacts);
             step += 1;
             let lost = world.quarantine().bodies();
             for &(index, handle) in &live {
@@ -170,7 +184,7 @@ fn simulate(scene: &Scene, job: &Job) -> Result<Vec<[f32; 7]>, Error> {
             poses.extend_from_slice(&now);
         }
     }
-    Ok(poses)
+    Ok((poses, contacts))
 }
 
 fn scene(spec: &Value) -> Result<Scene, Error> {
@@ -211,7 +225,8 @@ fn scene(spec: &Value) -> Result<Scene, Error> {
     if count > MAX_BODIES {
         return Err(refused(format!("{count} bodies; the limit is {MAX_BODIES}")));
     }
-    Ok(Scene { gravity, rate, ground, groups })
+    let events = events::settings(fields.get("events"))?;
+    Ok(Scene { gravity, rate, ground, groups, events })
 }
 
 fn group(name: &str, value: &Value) -> Result<Group, Error> {

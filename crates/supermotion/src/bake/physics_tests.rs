@@ -190,7 +190,7 @@ fn a_fixed_scene_bakes_the_committed_bytes_on_every_system() {
     let (_, file) = bake(&spec, 30.0, 60).expect("bakes");
     assert_eq!(
         blake3::hash(&file).to_hex().as_str(),
-        "5b0fe41fbf3a79c24556bbb399c6a5c5e79b15655e88406af945a011529df325"
+        "5a338105fc63e3fbb399320b6c36395a4c64f2ad0b3345fc3d81b420f3b245ec"
     );
 }
 
@@ -209,7 +209,7 @@ fn a_spec_that_cannot_be_simulated_says_why() {
         (json!({ "bodies": { "a": 1 } }), "bodies.a must be an object"),
         (
             json!({ "bodies": { "a": {} }, "gravty": 1 }),
-            "gravty is not a field; it takes gravity, stepsPerSecond, ground, bodies",
+            "gravty is not a field; it takes gravity, stepsPerSecond, ground, bodies, events",
         ),
         (json!({ "bodies": {}, "gravity": [0, 1] }), "gravity must be [x, y, z], got [0,1]"),
         (json!({ "bodies": {}, "stepsPerSecond": 30 }), "stepsPerSecond must be a whole number from 60 to 960, got 30"),
@@ -281,4 +281,136 @@ fn a_pile_of_500_boxes_renders_the_same_at_1_and_8_workers() {
     assert_eq!(one.len(), 45);
     assert_ne!(one[0], one[44], "the boxes fall");
     assert_eq!(hashes(8), one);
+}
+
+fn hits(bake: &Bake) -> Vec<(u32, Option<&str>, Option<&str>, f32)> {
+    let name = |item: Option<u32>| item.map(|item| bake.event_names()[item as usize].as_str());
+    assert!(bake.events().is_empty() || bake.event_kinds() == ["hit"]);
+    bake.events().iter().map(|event| (event.frame, name(event.a), name(event.b), event.strength)).collect()
+}
+
+fn head_on(events: Value) -> Value {
+    json!({ "gravity": [0, 0, 0], "events": events, "bodies": {
+        "left": { "shape": "sphere", "radius": 0.5, "positions": [-2, 0, 0], "velocity": [2, 0, 0] },
+        "right": { "shape": "sphere", "radius": 0.5, "positions": [2, 0, 0], "velocity": [-2, 0, 0] },
+    }})
+}
+
+#[test]
+fn two_balls_make_one_hit_at_the_frame_they_touch() {
+    let bake = physics(head_on(json!({})), 45);
+    let found = hits(&bake);
+    assert_eq!(found.len(), 1, "{found:?}");
+    let (frame, a, b, strength) = found[0];
+    assert_eq!((frame, a, b), (22, Some("left[0]"), Some("right[0]")));
+    close(strength, 4.0, 0.001);
+    let event = bake.events()[0];
+    close(event.sub, 0.5, 0.01);
+    for axis in event.position {
+        close(axis, 0.0, 0.01);
+    }
+}
+
+fn rattle(cooldown: u32) -> Arc<Bake> {
+    physics(
+        json!({ "ground": true, "events": { "cooldownFrames": cooldown }, "bodies": { "ball": {
+            "shape": "sphere", "radius": 0.2, "positions": [0, 2, 0], "restitution": 1 } } }),
+        90,
+    )
+}
+
+#[test]
+fn the_cooldown_merges_a_rattle_and_the_ground_has_no_name() {
+    let every = rattle(0);
+    let found = hits(&every);
+    assert!(found.len() > 2, "{found:?}");
+    assert!(found.iter().all(|(_, a, b, _)| (*a, *b) == (Some("ball[0]"), None)), "{found:?}");
+    assert_eq!(hits(&rattle(1000)), found[..1]);
+    let gap = found[1].0 - found[0].0;
+    assert!(hits(&rattle(gap + 1)).len() < found.len());
+}
+
+fn three_drops(events: Value) -> Arc<Bake> {
+    physics(
+        json!({ "ground": true, "events": events, "bodies": { "ball": {
+            "shape": "sphere", "radius": 0.2, "positions": [[0, 1, 0], [3, 3, 0], [6, 2, 0]] } } }),
+        45,
+    )
+}
+
+#[test]
+fn weak_hits_are_left_out_and_the_strongest_are_kept_in_frame_order() {
+    let found = |events| {
+        let bake = three_drops(events);
+        hits(&bake).iter().map(|(_, a, _, _)| a.expect("a ball").to_owned()).collect::<Vec<_>>()
+    };
+    assert_eq!(found(json!({})), ["ball[0]", "ball[2]", "ball[1]"]);
+    assert_eq!(found(json!({ "limit": 2 })), ["ball[2]", "ball[1]"]);
+    assert_eq!(found(json!({ "minStrength": 5 })), ["ball[2]", "ball[1]"]);
+    assert_eq!(found(json!({ "minStrength": 7 })), ["ball[1]"]);
+    assert!(found(json!({ "limit": 0 })).is_empty());
+}
+
+#[test]
+fn event_settings_that_make_no_sense_say_why() {
+    for (events, message) in [
+        (json!(1), "events must be an object"),
+        (json!({ "minStrenght": 1 }), "events.minStrenght is not a field; it takes minStrength, limit, cooldownFrames"),
+        (json!({ "minStrength": -1 }), "events.minStrength must be 0 or more, got -1"),
+        (json!({ "limit": 20001 }), "events.limit must be a whole number from 0 to 20000, got 20001"),
+        (json!({ "cooldownFrames": 1.5 }), "events.cooldownFrames must be a whole number of frames, got 1.5"),
+    ] {
+        let mut spec = head_on(events);
+        spec["kind"] = json!("physics");
+        let error = bake(&spec, 30.0, 4).expect_err(message).to_string();
+        assert_eq!(error, format!("ERR_MOTION_INVALID: physics: {message}"));
+    }
+}
+
+#[test]
+fn a_sound_placed_on_a_hit_starts_on_its_frame() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let entry = dir.path().join("clack.tsx");
+    std::fs::write(
+        &entry,
+        r##"
+import { mount } from "nsh";
+import { AbsoluteFill, Audio, Composition, physics, Sequence, useBake } from "supermotion";
+
+function Scene() {
+  const pile = useBake("pile");
+  return (
+    <AbsoluteFill>
+      {pile.events({ kind: "hit" }).map((event) => (
+        <Sequence from={event.frame}>
+          <Audio src="clack.wav" />
+        </Sequence>
+      ))}
+    </AbsoluteFill>
+  );
+}
+
+mount(() => (
+  <Composition id="clack" width={64} height={64} fps={30} durationInFrames={45} component={Scene}
+    bakes={{ pile: physics({ gravity: [0, 0, 0], bodies: {
+      left: { shape: "sphere", radius: 0.5, positions: [-2, 0, 0], velocity: [2, 0, 0] },
+      right: { shape: "sphere", radius: 0.5, positions: [2, 0, 0], velocity: [-2, 0, 0] },
+    } }) }} />
+));
+"##,
+    )
+    .expect("writes the composition");
+    std::fs::write(dir.path().join("clack.wav"), []).expect("writes the sound");
+    let request = render::MixRequest {
+        studio: None,
+        entry: &entry,
+        extensions: &crate::Extensions::default(),
+        props: None,
+        composition: None,
+        frames: None,
+    };
+    let plan = render::mix_plan(request, &crate::Cancel::new()).expect("a mix");
+    let starts: Vec<f64> = plan.inputs.iter().map(|input| input.start_s).collect();
+    assert_eq!(starts.len(), 1);
+    close(starts[0] as f32, 22.0 / 30.0, 1e-6);
 }

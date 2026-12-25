@@ -19,10 +19,13 @@ export type PhysicsBodies = PhysicsShape & {
   ccd?: boolean;
 };
 
+export type PhysicsEvents = { minStrength?: number; limit?: number; cooldownFrames?: number };
+
 export type PhysicsOptions = {
   gravity?: Vec3;
   stepsPerSecond?: number;
   ground?: boolean;
+  events?: PhysicsEvents;
   bodies: Record<string, PhysicsBodies>;
 };
 

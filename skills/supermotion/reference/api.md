@@ -132,6 +132,14 @@ Units are metres and seconds, y is up. Each body group is one pose track with th
 | `start` | 0 | A frame, or one per body. Until then the body is neither in the world nor drawn. |
 | `ccd` | false | For fast or thin bodies that pass through other moving ones. |
 
+A `hit` event is the first touch of two things, at least one of them a body. `strength` is their closing speed just before contact in m/s, `a` and `b` are item names (`b` is null for the floor), and `frame` plus `sub` is when they touch. Tune them with `events: { minStrength, limit, cooldownFrames }`: 0.5 m/s, the 500 strongest (20,000 at most) and 6 frames between two hits of the same pair.
+
+```tsx
+{pile.events({ kind: "hit" }).map((hit) => (
+  <Sequence from={hit.frame}><Audio src="clack.wav" volume={Math.min(1, hit.strength / 6)} /></Sequence>
+))}
+```
+
 `box` and `sphere` tracks carry their size, so draw them with a `Mesh` of the default size. Give the mesh of any other shape the same size yourself: `args={[radius, height]}`, where a capsule's `height` is its straight part. A bake over 512 MiB (28 bytes per body per frame) is refused.
 
 ## Animation Helpers, Noise & Motion Components
