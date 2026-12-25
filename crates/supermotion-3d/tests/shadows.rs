@@ -288,3 +288,61 @@ fn lights_of_different_map_sizes_all_cast_shadows() -> Result<()> {
     assert!(toward_minus_x > 40, "the 2048px sun casts its shadow toward -x: {toward_minus_x} pixels");
     Ok(())
 }
+
+fn panel(samples: u32) -> Light {
+    let mut panel = light(LightKind::RectArea { width: 3.0, height: 3.0 }, Vec3::new(0.0, 4.0, 0.0), 2.0);
+    panel.shadow_samples = samples;
+    panel
+}
+
+fn slab() -> Result<Object> {
+    mesh("box", &[1.0, 0.1, 1.0], Mat4::from_translation(Vec3::new(0.0, 1.0, 0.0)), RED)
+}
+
+fn partly_shadowed(light: Light) -> Result<usize> {
+    let shadowed = stage(vec![light], vec![floor()?, slab()?]);
+    let mut lit = shadowed.clone();
+    lit.shadows = false;
+    let (shadowed, lit) = (paint(&shadowed)?, paint(&lit)?);
+    let mut count = 0;
+    for y in 0..SIDE {
+        for x in 0..SIDE {
+            let (lit, dark) = (pixel(&lit, x, y), pixel(&shadowed, x, y));
+            let ratio = f32::from(dark[0]) / f32::from(lit[0].max(1));
+            count += usize::from(lit[0] > 40 && lit[0].abs_diff(lit[1]) < 30 && (0.25..0.9).contains(&ratio));
+        }
+    }
+    Ok(count)
+}
+
+#[test]
+fn a_rect_area_light_casts_a_penumbra_wider_than_a_directional_lights() -> Result<()> {
+    let hard = partly_shadowed(sun(Vec3::new(2.0, 4.0, 0.0)))?;
+    let soft = partly_shadowed(panel(16))?;
+    assert!(soft > 500 && soft > hard * 3, "partly shadowed pixels: panel {soft}, sun {hard}");
+    Ok(())
+}
+
+#[test]
+fn a_rect_area_light_without_shadow_samples_casts_nothing() -> Result<()> {
+    let scene = stage(vec![panel(0)], vec![floor()?, slab()?]);
+    let mut unshadowed = scene.clone();
+    unshadowed.shadows = false;
+    assert_eq!(paint(&scene)?.rgba, paint(&unshadowed)?.rgba);
+    Ok(())
+}
+
+#[test]
+fn area_shadows_are_the_same_for_one_and_four_workers() -> Result<()> {
+    let scene = stage(vec![panel(5)], vec![floor()?, slab()?]);
+    assert_eq!(render(&scene, SIDE, SIDE, 1)?.rgba, render(&scene, SIDE, SIDE, 4)?.rgba);
+    Ok(())
+}
+
+#[test]
+fn too_many_area_shadow_maps_fail_naming_the_light() -> Result<()> {
+    let scene = stage(vec![panel(16), panel(9)], vec![floor()?, slab()?]);
+    let error = paint(&scene).err().map(|error| error.message().to_owned()).unwrap_or_default();
+    assert!(error.contains("light 1 (rectArea)") && error.contains("shadowSamples"), "{error}");
+    Ok(())
+}

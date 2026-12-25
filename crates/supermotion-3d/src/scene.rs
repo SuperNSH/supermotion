@@ -129,6 +129,9 @@ pub(crate) fn check_lights(lights: &[Light]) -> Result<()> {
         {
             return Err(Error::new(format!("Light: distance must be a finite number above 0, not {distance}")));
         }
+        if light.shadow_samples > 16 {
+            return Err(Error::new(format!("Light: shadowSamples must be 0 to 16, not {}", light.shadow_samples)));
+        }
         if matches!(light.kind, LightKind::RectArea { .. }) {
             rect_area_basis(light)?;
         }
@@ -150,6 +153,7 @@ pub struct Light {
     pub shadow_radius: f32,
     pub shadow_bias: Option<f32>,
     pub shadow_bounds: Option<f32>,
+    pub shadow_samples: u32,
     pub penumbra: Option<f32>,
     pub distance: Option<f32>,
     pub cast_shadow: bool,
@@ -169,6 +173,7 @@ impl Default for Light {
             shadow_radius: 0.0,
             shadow_bias: None,
             shadow_bounds: None,
+            shadow_samples: 0,
             penumbra: None,
             distance: None,
             cast_shadow: true,

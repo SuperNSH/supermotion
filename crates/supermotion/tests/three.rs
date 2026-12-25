@@ -216,6 +216,18 @@ fn a_sweeping_panel_given_in_tsx_lights_a_chrome_ball() {
 }
 
 #[test]
+fn shadow_samples_given_in_tsx_turn_on_a_softbox_shadow() {
+    let stage = Stage::new();
+    let draw = |span: &str| {
+        stage.render("area_shadows.tsx", "softbox", |job| job.frames = Some(span.parse().expect("a span")))
+    };
+    let frames = draw("0..1").expect("renders");
+    assert!(frames[0] != frames[1], "9 samples add a shadow that 0 samples lack");
+    let error = draw("2..2").expect_err("18 samples are too many");
+    assert!(error.contains("shadowSamples must be a whole number from 0 to 16, got 18"), "{error}");
+}
+
+#[test]
 fn a_side_output_reaches_a_2d_effect_byte_for_byte_and_a_matte_puts_text_behind_an_object() {
     let stage = Stage::new();
     let draw = |id: &str, renderer, workers| {

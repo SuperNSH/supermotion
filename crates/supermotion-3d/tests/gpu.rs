@@ -3167,3 +3167,40 @@ fn parsed_environment(environment: &str) -> Result<Option<Arc<EnvMap>>> {
     );
     Ok(supermotion_3d::parse_scene(&json, &mut NoAssets)?.env_map)
 }
+
+#[test]
+fn the_gpu_renderer_matches_the_cpu_on_area_light_shadows() -> Result<()> {
+    let Some((device, queue)) = device() else {
+        return Ok(());
+    };
+    let mut panel = light(LightKind::RectArea { width: 2.5, height: 1.5 }, Vec3::new(1.0, 3.5, 1.0), 3.0, Vec3::ONE);
+    let mut scene = Scene::default();
+    scene.camera.position = Vec3::new(0.0, 3.0, 5.0);
+    scene.antialias = 1;
+    scene.shadows = true;
+    scene.objects = vec![
+        mesh("sphere", &[0.6, 48.0, 24.0], Mat4::IDENTITY, material(Vec4::new(0.9, 0.3, 0.2, 1.0), 0.0, 0.4))?,
+        mesh(
+            "box",
+            &[6.0, 0.1, 6.0],
+            Mat4::from_translation(Vec3::new(0.0, -0.9, 0.0)),
+            material(Vec4::splat(0.8), 0.0, 0.8),
+        )?,
+    ];
+    for shadow_radius in [0.0, 0.1] {
+        panel.shadow_radius = shadow_radius;
+        panel.shadow_samples = 0;
+        scene.lights = vec![panel];
+        let unshadowed = render(&scene, 160, 120, 0)?;
+        panel.shadow_samples = 8;
+        scene.lights = vec![panel];
+        let cpu = render(&scene, 160, 120, 0)?;
+        assert!(cpu.rgba != unshadowed.rgba);
+        let gpu = gpu_image(&device, &queue, &scene, 160, 120);
+        let similar = ssim(&cpu.rgba, &gpu.rgba, 160, 120);
+        let closeness = psnr(&cpu.rgba, &gpu.rgba);
+        eprintln!("area shadows, radius {shadow_radius}: SSIM {similar:.5}, {closeness:.1} dB");
+        assert!(similar >= 0.98 && closeness >= 40.0, "SSIM {similar:.5}, {closeness:.1} dB");
+    }
+    Ok(())
+}

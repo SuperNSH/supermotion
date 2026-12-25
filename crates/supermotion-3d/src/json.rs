@@ -1045,6 +1045,10 @@ fn light(value: &Value) -> Result<Light> {
         Some(v) => Some(positive(Some(v), "light shadowBounds")?),
         None => None,
     };
+    let shadow_samples = match fields.get("shadowSamples").filter(|v| !v.is_null()) {
+        Some(v) => u32_range(Some(v), "light shadowSamples", 0, 16)?,
+        None => 0,
+    };
     let penumbra = match fields.get("penumbra").filter(|v| !v.is_null()) {
         Some(v) => Some(unit(Some(v), "light penumbra")?),
         None => None,
@@ -1066,6 +1070,7 @@ fn light(value: &Value) -> Result<Light> {
         shadow_radius,
         shadow_bias,
         shadow_bounds,
+        shadow_samples,
         penumbra,
         distance,
         cast_shadow,

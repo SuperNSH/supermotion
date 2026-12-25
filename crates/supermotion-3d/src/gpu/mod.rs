@@ -6990,9 +6990,10 @@ fn frame_uniform_with(
             }
             LightKind::RectArea { .. } => {
                 let (right, up, _, half_width, half_height) = rect_area_basis(light)?;
-                lights.f32s(&[3.0, 0.0, 0.0, 0.0]);
+                let samples = if shadow.is_some() { light.shadow_samples as f32 } else { 0.0 };
+                lights.f32s(&[3.0, samples, radius, 0.0]);
                 lights.vec4(light.position.extend(1.0));
-                lights.vec4(radiance.extend(0.0));
+                lights.vec4(radiance.extend(bias));
                 lights.vec4(right.extend(half_width));
                 lights.vec4(up.extend(half_height));
                 lights.f32s(&slot);

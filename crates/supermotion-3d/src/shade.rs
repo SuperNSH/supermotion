@@ -17,6 +17,7 @@ struct RectArea {
     forward: Vec3,
     half_width: f32,
     half_height: f32,
+    shadow: Option<usize>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -30,7 +31,7 @@ impl Direct {
     fn shadow(self) -> Option<usize> {
         match self {
             Self::Sun { shadow, .. } | Self::Local { shadow, .. } => shadow,
-            Self::RectArea(_) => None,
+            Self::RectArea(rect) => rect.shadow,
         }
     }
 }
@@ -165,6 +166,7 @@ impl Lighting {
                         forward,
                         half_width,
                         half_height,
+                        shadow,
                     }));
                 }
             }
@@ -293,7 +295,14 @@ impl Lighting {
                     irid_ior,
                     irid_thickness,
                 };
-                color += shade_rect_area(rect, &params);
+                let lit = shade_rect_area(rect, &params);
+                let visibility = match rect.shadow {
+                    Some(slot) if surface.receive_shadow && lit != Vec3::ZERO => {
+                        self.shadows[slot].factor(surface.position, normal)
+                    }
+                    _ => 1.0,
+                };
+                color += lit * visibility;
                 continue;
             }
             let Some((to_light, radiance)) = direct_terms(light, surface.position) else {

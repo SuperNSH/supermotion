@@ -199,6 +199,7 @@ export type LightDesc3D = {
   shadowSoftness?: number;
   shadowStrength?: number;
   shadowRadius?: number;
+  shadowSamples?: number;
   shadowBias?: number;
   shadowBounds?: number;
   penumbra?: number;
@@ -518,6 +519,7 @@ export type LightProps = Reactive3D<{
   shadowSoftness?: number;
   shadowStrength?: number;
   shadowRadius?: number;
+  shadowSamples?: number;
   shadowBias?: number;
   shadowBounds?: number;
   penumbra?: number;
@@ -713,6 +715,13 @@ function finite(component: string, prop: string, value: number): number {
 
 function integer(component: string, prop: string, value: number): number {
   if (!Number.isInteger(value)) throw new Error(`${component}: ${prop} must be a whole number of pixels, got ${value}`);
+  return value;
+}
+
+function shadowSampleCount(component: string, value: number): number {
+  if (!(Number.isInteger(value) && value >= 0 && value <= 16)) {
+    throw new Error(`${component}: shadowSamples must be a whole number from 0 to 16, got ${value}`);
+  }
   return value;
 }
 
@@ -1196,6 +1205,7 @@ function normalizeSceneDesc(desc: Scene3DDesc, size?: PictureSize): Record<strin
       if (radius < 0) throw new Error(`Light: shadowRadius must be 0 or above, got ${radius}`);
       out.shadowRadius = radius;
     }
+    if (l.shadowSamples !== undefined) out.shadowSamples = shadowSampleCount("Light", l.shadowSamples);
     if (l.shadowBias !== undefined) {
       const bias = finite("Light", "shadowBias", l.shadowBias);
       if (bias < 0) throw new Error(`Light: shadowBias must be 0 or above, got ${bias}`);
@@ -2959,6 +2969,7 @@ export function Light(props: LightProps): null {
       if (bias < 0) throw new Error(`${component}: shadowBias must be 0 or above, got ${bias}`);
       body += `,"shadowBias":${bias}`;
     }
+    if (values.shadowSamples !== undefined) body += `,"shadowSamples":${shadowSampleCount(component, values.shadowSamples)}`;
     if (penumbra !== undefined) body += `,"penumbra":${unit(component, "penumbra", penumbra)}`;
     if (distance !== undefined) body += `,"distance":${positive(component, "distance", distance)}`;
     return body;

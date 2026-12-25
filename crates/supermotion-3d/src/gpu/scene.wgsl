@@ -542,27 +542,40 @@ const PCSS_PCF_TAPS: array<vec2f, 24> = array<vec2f, 24>(
 );
 
 fn shadow_factor(position: vec3f, normal: vec3f, light: Light) -> f32 {
+    let first = i32(light.shadow.x);
+    if light.kind.x > 2.5 {
+        let samples = i32(light.kind.y);
+        var lit = 0.0;
+        for (var sample = 0; sample < samples; sample++) {
+            lit += shadow_layer_factor(position, normal, light, first + sample);
+        }
+        return lit / f32(samples);
+    }
+    var face = 0;
+    if light.kind.x > 0.5 && light.kind.y < 0.5 {
+        let d = position - light.vector.xyz;
+        let x = abs(d.x);
+        let y = abs(d.y);
+        let z = abs(d.z);
+        if x >= y && x >= z {
+            face = select(0i, 1i, d.x < 0.0);
+        } else if y >= z {
+            face = select(2i, 3i, d.y < 0.0);
+        } else {
+            face = select(4i, 5i, d.z < 0.0);
+        }
+    }
+    return shadow_layer_factor(position, normal, light, first + face);
+}
+
+fn shadow_layer_factor(position: vec3f, normal: vec3f, light: Light, index: i32) -> f32 {
     let local = light.kind.x > 0.5;
     let radius = light.kind.z;
-    var index = i32(light.shadow.x);
     var texel = frame.shadows[index].params.x;
     let softness = light.shadow.z;
     if local {
         let to_light = light.vector.xyz - position;
         texel *= length(to_light);
-        if light.kind.y < 0.5 {
-            let d = -to_light;
-            let x = abs(d.x);
-            let y = abs(d.y);
-            let z = abs(d.z);
-            if x >= y && x >= z {
-                index += select(0i, 1i, d.x < 0.0);
-            } else if y >= z {
-                index += select(2i, 3i, d.y < 0.0);
-            } else {
-                index += select(4i, 5i, d.z < 0.0);
-            }
-        }
     }
     let layer = frame.shadows[index];
     let size = light.shadow.y;
@@ -1121,7 +1134,11 @@ fn shade(
     for (var index = 0u; index < frame.info.x; index++) {
         let light = frame.lights[index];
         if light.kind.x > 2.5 {
-            color += shade_rect_area(
+            var area_visibility = 1.0;
+            if light.shadow.x >= 0.0 && receive {
+                area_visibility = shadow_factor(position, normal, light);
+            }
+            color += area_visibility * shade_rect_area(
                 light,
                 position,
                 normal,
@@ -1440,7 +1457,11 @@ fn shade_no_coat(
     for (var index = 0u; index < frame.info.x; index++) {
         let light = frame.lights[index];
         if light.kind.x > 2.5 {
-            color += shade_rect_area(
+            var area_visibility = 1.0;
+            if light.shadow.x >= 0.0 && receive {
+                area_visibility = shadow_factor(position, normal, light);
+            }
+            color += area_visibility * shade_rect_area(
                 light,
                 position,
                 normal,
