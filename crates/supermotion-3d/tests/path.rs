@@ -649,6 +649,27 @@ fn a_glass_ball_focuses_the_light_under_it() -> Result<()> {
 }
 
 #[test]
+fn a_glass_ball_still_focuses_light_that_crosses_a_thin_pane_first() -> Result<()> {
+    let ball = object(primitive("sphere", &[1.0])?, Mat4::from_translation(Vec3::Y * 1.6), glass(2.0));
+    let dim = || -> Result<Scene> {
+        let mut scene = over_floor(ball.clone(), true)?;
+        scene.lights[0].intensity = 0.2;
+        Ok(scene)
+    };
+    let bare = linear(&render(&dim()?, 33, 33, 4)?, 16, 16);
+    let flat = Mat4::from_translation(Vec3::Y * 3.2) * Mat4::from_rotation_x(-std::f32::consts::FRAC_PI_2);
+    for roughness in [0.0, 0.5] {
+        let mut pane = glass(0.0);
+        pane.roughness = roughness;
+        let mut scene = dim()?;
+        scene.objects.push(plane(3.0, flat, pane)?);
+        let paned = linear(&render(&scene, 33, 33, 4)?, 16, 16);
+        assert!((paned - bare * 0.92).abs() < bare * 0.15, "roughness {roughness}: bare {bare}, under a pane {paned}");
+    }
+    Ok(())
+}
+
+#[test]
 fn a_flat_slab_passes_the_same_light_with_and_without_caustics() -> Result<()> {
     let slab = || -> Result<Object> {
         let off_centre = Mat4::from_translation(Vec3::new(5.0, 3.0, 5.0));

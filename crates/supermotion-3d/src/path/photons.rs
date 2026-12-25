@@ -162,16 +162,29 @@ fn follow(
     count: usize,
     random: &mut Random,
 ) -> Option<Photon> {
-    let mut point = tracer.visible(&ray, 0.0, f32::INFINITY, false, random)?;
+    let mut through = Vec3::ONE;
+    let mut near = 0.0;
+    let mut point = loop {
+        let point = tracer.visible(&ray, near, f32::INFINITY, false, random)?;
+        if point.solid {
+            break point;
+        }
+        through *= point.shadow_tint(&ray);
+        if through == Vec3::ZERO {
+            return None;
+        }
+        near = point.t;
+    };
     if !caster.faces.contains(&point.triangle) {
         return None;
     }
     let lit = |position: Vec3| tracer.lighting.delta_light(light, position).map(|(_, _, radiance)| radiance);
-    let mut power = match emission {
+    let emitted = match emission {
         Emission::Sun { area } => lit(point.position)? * area,
         Emission::Lamp { solid_angle } => lit(point.position)? * (point.t * point.t * solid_angle),
         Emission::Panel(power) => power,
-    } / count as f32;
+    };
+    let mut power = emitted * through / count as f32;
     let mut focused = false;
     let mut interfaces = 0;
     loop {
