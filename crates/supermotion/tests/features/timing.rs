@@ -372,9 +372,14 @@ fn a_sound_that_starts_before_the_sequence_around_it_shows_is_refused() {
         assert_eq!(error.code(), "ERR_MOTION_ENGINE", "{kind}");
         assert!(error.to_string().contains("before the <Sequence> around it shows, at frame 10"), "{kind}: {error}");
     }
-    for (kind, starts) in
-        [("at-trim", vec![10.0]), ("after-trim", vec![13.0]), ("muted-video", vec![]), ("fast-trim", vec![10.0])]
-    {
+    for (kind, starts) in [
+        ("at-trim", vec![10.0]),
+        ("after-trim", vec![13.0]),
+        ("lagging-trail", vec![10.0]),
+        ("motion-blur", vec![9.75, 10.25]),
+        ("muted-video", vec![]),
+        ("fast-trim", vec![10.0]),
+    ] {
         assert_eq!(clips(kind).expect(kind), starts, "{kind}: the frames the sounds start at");
     }
 }
