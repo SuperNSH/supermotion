@@ -1,0 +1,67 @@
+use std::{
+    collections::BTreeMap,
+    sync::{Mutex, PoisonError},
+    time::Duration,
+};
+
+use supermotion_3d::bake::{BakeData, Event, TrackData, Values};
+
+use super::{Job, Kind};
+use crate::Error;
+
+pub(super) const KIND: Kind = Kind {
+    name: "lines",
+    version: 1,
+    inputs: |spec| spec["file"].as_str().map(str::to_owned).into_iter().collect(),
+    run,
+};
+
+static RUNS: Mutex<BTreeMap<String, u32>> = Mutex::new(BTreeMap::new());
+
+pub(super) fn runs(tag: &str) -> u32 {
+    RUNS.lock().unwrap_or_else(PoisonError::into_inner).get(tag).copied().unwrap_or(0)
+}
+
+fn run(job: &Job) -> Result<BakeData, Error> {
+    if job.cancel.is_cancelled() {
+        return Err(Error::Cancelled);
+    }
+    let tag = job.spec["tag"].as_str().unwrap_or_default().to_owned();
+    *RUNS.lock().unwrap_or_else(PoisonError::into_inner).entry(tag).or_default() += 1;
+    std::thread::sleep(Duration::from_millis(50));
+    let count = job.spec["count"].as_u64().unwrap_or(0) as u32;
+    let step: Vec<f32> = (0..3).map(|axis| job.spec["step"][axis].as_f64().unwrap_or(0.0) as f32).collect();
+    assert!(job.files.iter().all(|file| file.is_file()), "the inputs are local files");
+    let mut values = Vec::new();
+    for frame in 0..job.frames {
+        for item in 0..count.min(1000) {
+            let at = frame as f32;
+            let x = step[0] * at;
+            values.extend([x, step[1] * at + item as f32, step[2] * at, 0.0, 0.0, 0.0, 1.0]);
+        }
+    }
+    Ok(BakeData {
+        kind: "lines".to_owned(),
+        frames: job.frames,
+        fps: job.fps,
+        tracks: vec![TrackData {
+            name: "lines".to_owned(),
+            items: count,
+            values: Values::Pose(values),
+            names: Vec::new(),
+            scale: None,
+            start: None,
+        }],
+        events: vec![Event {
+            frame: job.frames - 1,
+            sub: 0.0,
+            kind: 0,
+            a: None,
+            b: None,
+            strength: 1.0,
+            position: [0.0; 3],
+        }],
+        event_kinds: vec!["end".to_owned()],
+        event_names: Vec::new(),
+    })
+}

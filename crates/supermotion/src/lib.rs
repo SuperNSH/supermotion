@@ -1,6 +1,8 @@
 mod app_log;
 pub mod assets;
 mod audio_qa;
+#[cfg_attr(not(test), expect(dead_code))]
+mod bake;
 mod batch;
 pub mod bundle;
 pub mod capture;

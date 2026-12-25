@@ -148,9 +148,7 @@ impl SegmentStore {
         {
             return Ok(Some(*content));
         }
-        let mut hasher = blake3::Hasher::new();
-        hasher.update_reader(File::open(path)?)?;
-        let content = *hasher.finalize().as_bytes();
+        let content = hash_file(path)?;
         contents.insert(path.to_owned(), (stamp, content));
         Ok(Some(content))
     }
@@ -160,12 +158,18 @@ fn is_segment(path: &Path) -> bool {
     std::fs::metadata(path).is_ok_and(|metadata| metadata.is_file() && metadata.len() > 0)
 }
 
-fn put(hasher: &mut blake3::Hasher, bytes: &[u8]) {
+pub(crate) fn hash_file(path: &Path) -> std::io::Result<[u8; 32]> {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update_reader(File::open(path)?)?;
+    Ok(*hasher.finalize().as_bytes())
+}
+
+pub(crate) fn put(hasher: &mut blake3::Hasher, bytes: &[u8]) {
     hasher.update(&(bytes.len() as u64).to_le_bytes());
     hasher.update(bytes);
 }
 
-fn put_stamp(hasher: &mut blake3::Hasher, path: &Path) {
+pub(crate) fn put_stamp(hasher: &mut blake3::Hasher, path: &Path) {
     put(hasher, path.as_os_str().as_encoded_bytes());
     put(hasher, format!("{:?}", Stamp::of(path)).as_bytes());
 }
