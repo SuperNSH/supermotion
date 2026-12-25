@@ -28,5 +28,7 @@
  ["soft shadows from a studio light",["Light.shadowSamples"]],
  ["dominoes falling over",["physics"]],
  ["moving grid background",["bg-grid","bg-floor-grid"]],
- ["sticker border around a cutout",["Fx.outline"]]
+ ["sticker border around a cutout",["Fx.outline"]],
+  ["things bounce off each other",["physics"]],
+  ["bounce off each other",["physics"]]
 ]
