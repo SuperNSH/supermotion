@@ -57,6 +57,16 @@ function Scene(props: Props) {
           </View>
         </AbsoluteFill>
       );
+    case "dense":
+      return (
+        <ImplicitPlot
+          {...box}
+          fn={(x: number, y: number) => x * x + y * y - 9}
+          levels={Array.from({ length: 32 }, (_, index) => index - 8)}
+          cells={512}
+          progress={progress()}
+        />
+      );
     case "bad-levels":
       return <ImplicitPlot fn={() => 0} levels={[]} />;
     case "bad-interval":

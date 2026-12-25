@@ -3810,47 +3810,63 @@ function crossingOf(at: (x: number, y: number) => number, a: Point, b: Point, va
   return Math.abs(at(point.x, point.y)) <= limit ? point : null;
 }
 
-function traceLevel(at: (x: number, y: number) => number, x: Range, y: Range, cells: number): [Point, Point][] {
+function traceLevels(
+  at: (x: number, y: number) => number,
+  levels: number[],
+  x: Range,
+  y: Range,
+  cells: number,
+): [Point, Point][][] {
   const xAt = (i: number) => x[0] + ((x[1] - x[0]) * i) / cells;
   const yAt = (j: number) => y[0] + ((y[1] - y[0]) * j) / cells;
   const values: number[] = [];
   for (let j = 0; j <= cells; j++) {
     for (let i = 0; i <= cells; i++) values.push(at(xAt(i), yAt(j)));
   }
-  const segments: [Point, Point][] = [];
+  const curves: [Point, Point][][] = levels.map(() => []);
   for (let j = 0; j < cells; j++) {
     for (let i = 0; i < cells; i++) {
       const first = j * (cells + 1) + i;
-      const corner = [values[first], values[first + 1], values[first + cells + 2], values[first + cells + 1]];
-      if (!corner.every(Number.isFinite)) continue;
-      const inside = corner.map((value) => value >= 0);
-      if (inside[0] === inside[1] && inside[1] === inside[2] && inside[2] === inside[3]) continue;
-      const place = [
-        { x: xAt(i), y: yAt(j) },
-        { x: xAt(i + 1), y: yAt(j) },
-        { x: xAt(i + 1), y: yAt(j + 1) },
-        { x: xAt(i), y: yAt(j + 1) },
-      ];
-      const edge = (a: number, b: number) => crossingOf(at, place[a], place[b], corner[a], corner[b]);
-      const bottom = () => edge(0, 1);
-      const right = () => edge(1, 2);
-      const top = () => edge(3, 2);
-      const left = () => edge(0, 3);
-      const add = (a: Point | null, b: Point | null) => {
-        if (a !== null && b !== null) segments.push([a, b]);
-      };
-      const crossed = [bottom, right, top, left].filter((_, side) => inside[side] !== inside[(side + 1) % 4]);
-      if (crossed.length === 2) add(crossed[0](), crossed[1]());
-      else if ((corner[0] + corner[1] + corner[2] + corner[3] >= 0) === inside[0]) {
-        add(bottom(), right());
-        add(top(), left());
-      } else {
-        add(bottom(), left());
-        add(right(), top());
+      const a = values[first];
+      const b = values[first + 1];
+      const c = values[first + cells + 2];
+      const d = values[first + cells + 1];
+      const low = Math.min(a, b, c, d);
+      const high = Math.max(a, b, c, d);
+      for (let index = 0; index < levels.length; index++) {
+        const level = levels[index];
+        if (!(low < level && high >= level)) continue;
+        const corner = [a - level, b - level, c - level, d - level];
+        if (!corner.every(Number.isFinite)) continue;
+        const inside = corner.map((value) => value >= 0);
+        const place = [
+          { x: xAt(i), y: yAt(j) },
+          { x: xAt(i + 1), y: yAt(j) },
+          { x: xAt(i + 1), y: yAt(j + 1) },
+          { x: xAt(i), y: yAt(j + 1) },
+        ];
+        const shifted = (px: number, py: number) => at(px, py) - level;
+        const edge = (from: number, to: number) => crossingOf(shifted, place[from], place[to], corner[from], corner[to]);
+        const bottom = () => edge(0, 1);
+        const right = () => edge(1, 2);
+        const top = () => edge(3, 2);
+        const left = () => edge(0, 3);
+        const add = (from: Point | null, to: Point | null) => {
+          if (from !== null && to !== null) curves[index].push([from, to]);
+        };
+        const crossed = [bottom, right, top, left].filter((_, side) => inside[side] !== inside[(side + 1) % 4]);
+        if (crossed.length === 2) add(crossed[0](), crossed[1]());
+        else if ((corner[0] + corner[1] + corner[2] + corner[3] >= 0) === inside[0]) {
+          add(bottom(), right());
+          add(top(), left());
+        } else {
+          add(bottom(), left());
+          add(right(), top());
+        }
       }
     }
   }
-  return segments;
+  return curves;
 }
 
 export type ImplicitPlotProps = ChartBaseProps & {
@@ -3877,20 +3893,18 @@ export function ImplicitPlot(props: ImplicitPlotProps) {
     const levels = props.levels ?? [0];
     if (!Array.isArray(levels) || levels.length === 0 || levels.length > 32) fail(name, "levels must list 1 to 32 numbers");
     const plane = planeOf(cx, name, props, box, x, y);
-    const curves = levels.map((entry, index) => {
-      const level = finiteOf(name, "levels[" + index + "]", entry);
-      const at = (px: number, py: number) => {
-        const value = props.fn(px, py);
-        if (typeof value !== "number") {
-          fail(name, "fn returned " + String(value) + " at (" + px + ", " + py + "); it must return a number");
-        }
-        return value - level;
-      };
-      return {
-        color: hexOf(name, "color", props.color ?? ink.categorical[index % ink.categorical.length]),
-        segments: traceLevel(at, x, y, cells).map((ends) => ends.map((end) => ({ x: plane.toX(end.x), y: plane.toY(end.y) }))),
-      };
-    });
+    const heights = levels.map((entry, index) => finiteOf(name, "levels[" + index + "]", entry));
+    const at = (px: number, py: number) => {
+      const value = props.fn(px, py);
+      if (typeof value !== "number") {
+        fail(name, "fn returned " + String(value) + " at (" + px + ", " + py + "); it must return a number");
+      }
+      return value;
+    };
+    const curves = traceLevels(at, heights, x, y, cells).map((segments, index) => ({
+      color: hexOf(name, "color", props.color ?? ink.categorical[index % ink.categorical.length]),
+      segments: segments.map((ends) => ends.map((end) => ({ x: plane.toX(end.x), y: plane.toY(end.y) }))),
+    }));
     const chrome = chromeOf(props, []);
     const grid = props.grid ?? true;
     return { ink, plane, curves, chrome, grid };

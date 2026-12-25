@@ -593,6 +593,11 @@ fn a_sign_change_across_a_pole_is_not_drawn_as_a_curve() {
 }
 
 #[test]
+fn an_implicit_plot_takes_its_most_cells_and_levels_together() {
+    assert!(ink_pixels(&maths(json!({ "kind": "dense" }))) > 0);
+}
+
+#[test]
 fn contour_levels_each_get_a_curve() {
     let image = maths(json!({ "kind": "levels" }));
     let width = |color| bounds_of(&image, color).map(|b| b.right - b.left).expect("a curve per level");
