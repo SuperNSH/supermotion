@@ -54,7 +54,7 @@ pub(crate) struct Developer {
     planes: Planes,
     stretched_width: Option<u32>,
     mapped: Converter,
-    plain: Option<Converter>,
+    others: Option<[Converter; 3]>,
 }
 
 impl Developer {
@@ -63,7 +63,9 @@ impl Developer {
             planes,
             stretched_width,
             mapped: Converter::new(planes, ToneMapping::Auto),
-            plain: planes.is_tone_mapped().then(|| Converter::new(planes, ToneMapping::None)),
+            others: planes.is_tone_mapped().then(|| {
+                [ToneMapping::None, ToneMapping::Aces, ToneMapping::Neutral].map(|tone| Converter::new(planes, tone))
+            }),
         }
     }
 
@@ -72,7 +74,7 @@ impl Developer {
     }
 
     pub(crate) fn nearest(&self, view: View) -> View {
-        let tone = if self.plain.is_some() { view.tone } else { ToneMapping::Auto };
+        let tone = if self.others.is_some() { view.tone } else { ToneMapping::Auto };
         View { level: view.level.min(self.max_level()), tone }
     }
 
@@ -81,8 +83,10 @@ impl Developer {
     }
 
     pub(crate) fn develop(&self, raw: &[u8], view: View, pool: &BufferPool) -> Picture {
-        let converter = match (view.tone, &self.plain) {
-            (ToneMapping::None, Some(plain)) => plain,
+        let converter = match (view.tone, &self.others) {
+            (ToneMapping::None, Some([plain, _, _])) => plain,
+            (ToneMapping::Aces, Some([_, aces, _])) => aces,
+            (ToneMapping::Neutral, Some([_, _, neutral])) => neutral,
             _ => &self.mapped,
         };
         let (width, height) = (self.planes.width as u32 >> view.level, self.planes.height as u32 >> view.level);

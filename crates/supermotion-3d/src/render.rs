@@ -1570,6 +1570,11 @@ fn aces(color: Vec3) -> Vec3 {
     (output * (a / b)).clamp(Vec3::ZERO, Vec3::ONE)
 }
 
+#[inline]
+pub fn map_tone(tone: ToneMapping, color: [f32; 3]) -> [f32; 3] {
+    tone_map(tone, Vec3::from_array(color)).to_array()
+}
+
 fn tone_map(tone: ToneMapping, color: Vec3) -> Vec3 {
     match tone {
         ToneMapping::Aces => aces(color),
