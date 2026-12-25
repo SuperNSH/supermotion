@@ -446,29 +446,35 @@ impl LightShadow {
     }
 
     pub(crate) fn factor(&self, position: Vec3, normal: Vec3) -> f32 {
-        if self.plan.averaged {
-            let lit: f32 = self.layers.iter().map(|layer| self.layer_factor(layer, position, normal)).sum();
-            return lit / self.layers.len() as f32;
-        }
-        let face = self.plan.cube_center.map_or(0, |center| cube_face(position - center));
-        self.layer_factor(&self.layers[face], position, normal)
-    }
-
-    fn layer_factor(&self, layer: &ShadowLayer, position: Vec3, normal: Vec3) -> f32 {
-        let pcss_radius = self.plan.shadow_radius;
-        let origin =
-            if pcss_radius > 0.0 || self.plan.averaged { self.plan.light_position } else { self.plan.cube_center };
+        let origin = if self.plan.shadow_radius > 0.0 || self.plan.averaged {
+            self.plan.light_position
+        } else {
+            self.plan.cube_center
+        };
         let texel = origin.map_or(self.plan.texel, |origin| self.plan.texel * position.distance(origin));
         let offset = position + normal * texel * 1.5 * self.plan.softness.max(1.0);
+        if self.plan.averaged {
+            let lit: f32 = self.layers.iter().map(|layer| self.layer_factor(layer, offset, texel)).sum();
+            return lit / self.layers.len() as f32;
+        }
+        let face = self.plan.cube_center.map_or(0, |center| cube_face(offset - center));
+        self.layer_factor(&self.layers[face], offset, texel)
+    }
+
+    fn layer_factor(&self, layer: &ShadowLayer, offset: Vec3, texel: f32) -> f32 {
+        let pcss_radius = self.plan.shadow_radius;
         let clip: Vec4 = layer.view_projection * offset.extend(1.0);
         let size = layer.size as f32;
-        let (u, v, z) = match self.plan.depth_bias {
+        let (mut u, mut v, z) = match self.plan.depth_bias {
             DepthBias::Orthographic => ((clip.x * 0.5 + 0.5) * size, (0.5 - clip.y * 0.5) * size, clip.z),
             DepthBias::Perspective { .. } => {
                 let ndc = clip.truncate() / clip.w;
                 ((ndc.x * 0.5 + 0.5) * size, (0.5 - ndc.y * 0.5) * size, ndc.z)
             }
         };
+        if self.plan.cube_center.is_some() {
+            (u, v) = (u.clamp(0.0, size.next_down()), v.clamp(0.0, size.next_down()));
+        }
         if !(0.0..size).contains(&u) || !(0.0..size).contains(&v) || !(0.0..=1.0).contains(&z) {
             return 1.0;
         }

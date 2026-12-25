@@ -866,6 +866,50 @@ fn every_light_kind_casts_shadows_on_the_gpu_like_the_cpu_and_stays_deterministi
 }
 
 #[test]
+fn a_point_lights_shadow_is_solid_where_two_cube_faces_meet() -> Result<()> {
+    const SIDE: u32 = 192;
+    let mut scene = Scene::default();
+    scene.environment = Environment::None;
+    scene.shadows = true;
+    scene.antialias = 1;
+    scene.tone_mapping = ToneMapping::Linear;
+    scene.background = Some(Vec4::new(0.0, 0.0, 0.0, 1.0));
+    scene.camera.position = Vec3::new(0.0, 7.0, 0.01);
+    scene.camera.target = Vec3::ZERO;
+    let mut lamp = light(LightKind::Point, Vec3::new(0.0, 2.0, -2.0), 40.0, Vec3::ONE);
+    lamp.shadow_map_size = Some(256);
+    let white = material(Vec4::ONE, 0.0, 1.0);
+    let slab = Mat4::from_translation(Vec3::new(0.0, 1.5, -1.5));
+    scene.objects = vec![
+        mesh("box", &[12.0, 0.1, 12.0], Mat4::from_translation(Vec3::new(0.0, -0.05, 0.0)), white.clone())?,
+        mesh("box", &[1.0, 0.1, 1.0], slab, white)?,
+    ];
+    let view = Mat4::look_at_rh(scene.camera.position, scene.camera.target, Vec3::Y);
+    let camera = Mat4::perspective_rh(scene.camera.fov_y_degrees.to_radians(), 1.0, 0.1, 100.0) * view;
+    let brightest_across_the_seam = |image: &Image| {
+        let steps = (0..120).flat_map(|z| (0..120).map(move |x| (x as f32 / 50.0 - 1.2, z as f32 / 100.0 - 0.6)));
+        steps
+            .map(|(x, z)| {
+                let at = camera.project_point3(Vec3::new(x, 0.0, z)) * Vec3::new(0.5, -0.5, 1.0) + 0.5;
+                pixel_at(image, (at.x * SIDE as f32) as usize, (at.y * SIDE as f32) as usize)[0]
+            })
+            .max()
+    };
+    for softness in [1.0, 3.0] {
+        lamp.shadow_softness = softness;
+        scene.lights = vec![lamp];
+        let cpu = render(&scene, SIDE, SIDE, 2)?;
+        assert_eq!(brightest_across_the_seam(&cpu), Some(0), "CPU, softness {softness}");
+        let Some((device, queue)) = device() else {
+            return Ok(());
+        };
+        let gpu = gpu_image(&device, &queue, &scene, SIDE, SIDE);
+        assert_eq!(brightest_across_the_seam(&gpu), Some(0), "GPU, softness {softness}");
+    }
+    Ok(())
+}
+
+#[test]
 fn instanced_shadow_catcher_expands_shadow_bounds_on_gpu() -> Result<()> {
     let Some((device, queue)) = device() else {
         return Ok(());
