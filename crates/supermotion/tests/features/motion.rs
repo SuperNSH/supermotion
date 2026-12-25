@@ -106,6 +106,34 @@ fn stagger_takes_one_delay_for_each_child_in_mount_order() {
 }
 
 #[test]
+fn line_art_generators_give_the_shapes_they_name() {
+    still("lines.tsx", None).expect("renders");
+}
+
+#[test]
+fn the_largest_inputs_finish_inside_one_call() {
+    let run = |kind: &str, call: &str| {
+        still("limits.tsx", Some(json!({ "kind": kind, "call": call })))
+            .unwrap_or_else(|error| panic!("{kind} {call}: {error}"));
+    };
+    for kind in ["scattered", "row", "column", "ring"] {
+        run(kind, "cells");
+        run(kind, "edges");
+    }
+    run("levels", "cells");
+}
+
+#[test]
+fn growth_generators_give_the_shapes_they_name() {
+    still("growth.tsx", None).expect("renders");
+}
+
+#[test]
+fn formations_and_eases_land_where_they_should() {
+    still("formations.tsx", None).expect("renders");
+}
+
+#[test]
 fn a_streamline_follows_its_field() {
     let shown = picture("stagger.tsx", 0, json!({ "kind": "line" }));
     for (x, y) in [(80, 50), (71, 71), (50, 80), (29, 71)] {

@@ -134,6 +134,23 @@ Bakes are saved in `.supermotion/cache/bakes` under a hash of the spec, fps, len
 | `streamline` | `(field, start, { steps, step, time? = 0 }) => PathData` | The line that follows a field's direction in x and y, `step` pixels at a time; stops where the field is still. At most 5000 steps. |
 | `ballistic` | `(age, { velocity, from?, gravity? = 0, drag? = 0 }) => Vec3` | Where a thrown point is after `age` seconds, for `Points3D`: `gravity` pulls toward -y, `drag` slows it. |
 | `drift` | `(velocity, acceleration, damping, age) => number` | The same motion along one axis. |
+| `contourLines` | `(value: (x, y) => number, box, { levels, cell? = 8 }) => PathData[]` | One path per level: where `value` crosses it, sampled every `cell` pixels. A line that leaves the box stays open; holes wind against outlines. At most 250000 cells, and 5000000 cells x levels. |
+| `blobPaths` | `(balls: { x, y, radius }[], box, { cell? = 8 }?) => PathData` | Merged liquid drops: close balls share one outline. A lone ball is a circle of its radius; an outline is closed at the box edge. |
+| `voronoiCells` | `(points, box) => PathData[]` | For each point the part of the box nearer to it than to any other, empty if none. Points must differ; at most 2000. |
+| `delaunayEdges` | `(points, box) => { a, b, distance }[]` | Index pairs whose cells share a side inside the box, so a pair that only meets outside the box is left out. |
+| `lSystem` | `({ axiom, rules, iterations, angle, step, seed? }) => PathData` | Rewrites `axiom` `iterations` times, then draws it from `(0, 0)` heading right: `F` and `G` draw `step` pixels, `f` moves, `+` and `-` turn `angle` degrees clockwise and back, `\|` turns around, `[` and `]` save and return. A rule may be a list, picked by `seed`. At most 100000 segments, 500000 symbols, 100 iterations. |
+| `lightning` | `(from, to, { seed?, detail? = 6, branches? = 3 }?) => PathData` | A jagged bolt of `2 ** detail` segments as the first subpath, then its branches. `detail` 1..10, `branches` 0..64. |
+| `spaceColonization` | `({ box, attractors, roots, seed? }) => PathData` | Veins or a tree that grows from `roots` toward `attractors`: points, or a count scattered in `box` by `seed`. Subpaths are branches in the order they started. At most 2000 attractors and 100 roots. |
+| `differentialGrowth` | `({ start, iterations, snapshots, seed? }) => PathData[]` | A line that crumples like coral as it grows: `snapshots` paths spread evenly from `start` to the last iteration (one snapshot is the last). At most 600 iterations, 100 snapshots and 1000 points. |
+| `formation` | `(from, to) => number[]` | Who flies where when dots change shape: `from[i]` goes to `to[result[i]]`. Both sets are ordered along a Hilbert curve over their own bounds and paired in that order. Lengths must match; at most 5000. |
+| `easeFromPath` | `(d) => EasingFn` | An easing drawn as an SVG path: its start is `(0, 0)` and its end `(1, 1)`, so screen or maths coordinates both work. One unbroken line that never goes back in x; input is held to 0..1. |
+| `bounceEase` | `({ bounces? = 3, decay? = 0.25 }?) => EasingFn` | Falls to 1 and bounces; each hop rises `decay` times as high as the one before. |
+| `inertia` | `({ frame, fps, from? = 0, velocity, friction? = 4 }) => number` | A flick that slows down: `velocity` per second, stops `velocity / friction` past `from`; `friction` 0 never slows. |
+| `lissajous` | `({ a, b, phase? = 90, width? = 1, height? = 1 }) => (t) => [x, y]` | Curve for `ParametricPlot`; `phase` in degrees, `t` in radians. |
+| `rose` | `({ k, radius? = 1 }) => (t) => [x, y]` | Petal curve `radius * cos(k t)`. |
+| `hypotrochoid` | `({ fixed, rolling, pen }) => (t) => [x, y]` | Spirograph: a wheel of radius `rolling` inside a ring of radius `fixed`, the pen `pen` from the wheel's centre. |
+| `superformula` | `({ m, n1? = 1, n2? = 1, n3? = 1, a? = 1, b? = 1, radius? = 1 }) => (t) => [x, y]` | Stars, flowers and rounded shapes from one formula. |
+| `attractorPoints` | `({ kind: "clifford" \| "dejong" \| "lorenz", count, params? }) => { x, y, z }[]` | Successive points of a chaotic system from `(0.1, 0.1, 0)`. `params`: `a, b, c, d`, or for lorenz `sigma, rho, beta, dt`. At most 200000. |
 | `wiggle` | `(frame, { freq?, amp?, seed? }?) => number` | Smooth 1D seeded noise in `[-amp, amp]` (defaults: `freq 0.05`, `amp 1`). |
 | `createRandom` | `(seed: string \| number) => Random` | `{ next(), int(min, max), pick(items), shuffle(items), gaussian(mean?, sd?) }`. |
 | `animatePresets` | `readonly AnimatePreset[]` | 21 names: `fade`, `fade-up/down/left/right`, `slide-up/down/left/right`, `zoom`, `zoom-out`, `pop`, `blur`, `flip-x/y`, `rotate`, `swing`, `drop`, `expand`, `skew`, `roll`. |
