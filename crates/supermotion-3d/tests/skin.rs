@@ -144,6 +144,8 @@ fn fur_needs_uvs_an_opaque_material_and_sane_numbers() {
     assert!(refusal(custom).contains("fur works on a Mesh only"), "{}", refusal(custom));
     let glass = refusal(&ball(r#","fur":{"length":0.1}"#, r#"{"opacity":0.5}"#));
     assert!(glass.contains("fur needs an opaque material"), "{glass}");
+    let cut_out = refusal(&ball(r#","fur":{"length":0.1}"#, r#"{"map":"red.png","alphaMode":"mask"}"#));
+    assert!(cut_out.contains("fur needs an opaque material"), "{cut_out}");
     for (fur, expected) in [
         (r#"{"length":0}"#, "fur length"),
         (r#"{"length":0.1,"shells":65}"#, "fur shells"),

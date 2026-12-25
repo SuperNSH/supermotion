@@ -430,7 +430,7 @@ fn push_fur(first: usize, fields: &Map<String, Value>, assets: &mut dyn Assets, 
         let (Object::Mesh { mesh, material, .. } | Object::InstancedMesh { mesh, material, .. }) = &mut object else {
             continue;
         };
-        if material.is_transparent() {
+        if material.is_transparent() || matches!(material.alpha_mode, AlphaMode::Mask { .. }) {
             return Err(Error::new("fur needs an opaque material"));
         }
         for (name, present) in [
