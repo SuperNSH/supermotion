@@ -6,7 +6,7 @@
 - `supermotion`: `supermotion add` copies one of 57 ready-made items (captions, lower thirds, titles, app and social scenes, ads, backgrounds) or an item of your own into the project, with `--diff` and `--dry-run`. The MCP server has `add` for official names and folders.
 - `supermotion`: Templates `promo`, `listing` and `slideshow`.
 - `supermotion`: `TabletFrame`, camera cutouts on `PhoneFrame`, `TextBox`, `useUnit`, `SeamlessLoop` and `cursorZoom`.
-- `supermotion`: `physics()` simulates rigid bodies with joints, kinematic bodies and flat scenes, once, and saves the result: `<Composition bakes>`, `useBake`, `<Mesh baked>`, a sound on each impact. `catenary` hangs a rope without a simulation. Physics was run on macOS (Apple silicon) only.
+- `supermotion`: `physics()` simulates rigid bodies with joints, kinematic bodies and flat scenes, once, and saves the result: `<Composition bakes>`, `useBake`, `<Mesh baked>`, a sound on each impact. The preview window bakes too. `catenary` hangs a rope without a simulation. Physics was run on macOS (Apple silicon) only.
 - `supermotion`: `Scene3D quality={{ mode: "path" }}` path traces a scene on the CPU.
 - `supermotion`: 3D surfaces and light: `Water3D`, bump maps (MTL `map_Bump` included), `<Mesh decals>`, `godRays`, shaped bokeh, a physical sky and light panels as environments, soft shadows from `rectArea` lights (`shadowSamples`), triplanar mapping and spot light maps with caustics.
 - `supermotion`: `Scene3D output` draws depth, normals, object ids or a matte; `surfaceMaterial` changes a lit surface with WGSL; `material={{ matcap }}`; `toneMapping="agx"`; `focalLength` and `fStop` cameras, `dollyZoom` and `stereoCameras`.

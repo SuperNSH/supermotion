@@ -1,5 +1,5 @@
 import { expect, open, test } from "nsh/test";
-import { createPreview3dClient, previewPathsFrom, type Preview3dPaths } from "../../../../tsx/three.tsx";
+import { createPreview3dClient, previewBaker, previewPathsFrom, type Preview3dPaths } from "../../../../tsx/three.tsx";
 
 type MockChild = {
   pid: number;
@@ -164,4 +164,43 @@ test("preview3d client reports stderr when the helper exits unexpectedly", async
   active!.emitStderr("boom: missing adapter");
   active!.emitExit({ code: 1 });
   expect(error).toContain("boom: missing adapter");
+});
+
+test("the preview bakes through the same helper as its 3D frames", async () => {
+  (globalThis as { __superMotionStudioPaths?: unknown }).__superMotionStudioPaths = { entry: "/app/video.tsx" };
+  const child = makeMockChild();
+  const files: { path: string; content: string }[] = [];
+  const client = createPreview3dClient({
+    spawn: async () => child,
+    writeSceneFile: async (path, content) => {
+      files.push({ path, content });
+    },
+  });
+  const bake = previewBaker(() => client);
+  const events: string[] = [];
+  const done = (bakes: Record<string, { key: string }>) => events.push(bakes.pile.key);
+  const failed = (message: string) => events.push(message);
+
+  bake({ specs: '{"pile":1}', fps: 30, frames: 10 }, done, failed);
+  await flush();
+  const first = JSON.parse(child.written[0]);
+  expect(first).toEqual({ op: "bake", id: first.id, fps: 30, frames: 10, specs: '{"pile":1}' });
+  child.emitStdout(JSON.stringify({ id: first.id, ok: true, bakes: { pile: { key: "k1" } } }));
+  expect(events).toEqual(["k1"]);
+
+  bake({ specs: `{"pad":"${"x".repeat(600 * 1024)}"}`, fps: 30, frames: 10 }, done, failed);
+  await flush();
+  const big = JSON.parse(child.written[1]);
+  expect(big.specsFile).toBe(files[0].path);
+  expect(big.specs).toBeUndefined();
+  child.emitStdout(JSON.stringify({ id: big.id, ok: false, error: "bake: too much" }));
+  expect(events).toEqual(["k1", "bake: too much"]);
+
+  const cancel = bake({ specs: '{"pile":2}', fps: 30, frames: 10 }, done, failed);
+  await flush();
+  cancel();
+  const late = JSON.parse(child.written[2]);
+  child.emitStdout(JSON.stringify({ id: late.id, ok: true, bakes: { pile: { key: "late" } } }));
+  expect(events.length, "a cancelled bake answers nobody").toBe(2);
+  client.dispose();
 });

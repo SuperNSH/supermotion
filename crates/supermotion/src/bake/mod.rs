@@ -30,7 +30,7 @@ mod report_tests;
 pub(crate) const BAKES: &str = "bakes";
 const MEMORY_BYTES: usize = 1 << 30;
 const MAX_BAKES: usize = 16;
-const MAX_SPEC_BYTES: usize = 16 << 20;
+pub(crate) const MAX_SPEC_BYTES: usize = 16 << 20;
 const MAX_JS_EVENTS: usize = 20_000;
 
 pub(crate) struct Kind {

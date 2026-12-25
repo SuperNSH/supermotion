@@ -19,7 +19,7 @@ use supermotion_3d::TextAlign;
 use crate::{
     Error,
     assets::AssetResolver,
-    bundle,
+    bake, bundle,
     kit::{SharedFonts, three::outline_registered_with_fonts},
     render::Renderer,
     three::{MAX_SCENE_BYTES, SceneAssets, render_preview_rgba},
@@ -33,6 +33,30 @@ const DEFAULT_TEXT_DEPTH: f32 = 0.2;
 const DEFAULT_FONT_WEIGHT: u16 = 700;
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Copy)]
+struct Payload {
+    what: &'static str,
+    field: &'static str,
+    file_field: &'static str,
+    limit: usize,
+    over: &'static str,
+}
+
+const SCENE: Payload = Payload {
+    what: "a scene",
+    field: "scene",
+    file_field: "sceneFile",
+    limit: MAX_SCENE_BYTES,
+    over: "lower the Surface3D steps",
+};
+const SPECS: Payload = Payload {
+    what: "a bake spec",
+    field: "specs",
+    file_field: "specsFile",
+    limit: bake::MAX_SPEC_BYTES,
+    over: "lower the counts",
+};
 
 #[derive(Debug, Clone)]
 pub(crate) struct Preview3dConfig {
@@ -58,6 +82,8 @@ struct Session {
     canonical_out_dir: Option<PathBuf>,
     max_side: u32,
     renderer: Renderer,
+    resolver: Arc<AssetResolver>,
+    bake_cache: PathBuf,
     cache: HashMap<String, CachedFrame>,
     order: BTreeMap<u64, String>,
     clock: u64,
@@ -108,7 +134,7 @@ pub(crate) fn run(config: Preview3dConfig) -> Result<(), Error> {
 
 impl Session {
     fn new(resolver: Arc<AssetResolver>, out_dir: PathBuf, max_side: u32, renderer: Renderer) -> Self {
-        let assets = SceneAssets::new(resolver);
+        let assets = SceneAssets::new(resolver.clone());
         assets.set_fonts(SharedFonts::from_registry(Arc::new(FontRegistry::new(false))));
         Self {
             assets,
@@ -116,6 +142,8 @@ impl Session {
             canonical_out_dir: None,
             max_side,
             renderer,
+            resolver,
+            bake_cache: crate::remote::current().cache().to_path_buf(),
             cache: HashMap::new(),
             order: BTreeMap::new(),
             clock: 0,
@@ -164,8 +192,9 @@ impl Session {
         match op {
             "ping" => (json!({ "id": id, "ok": true }), false),
             "shutdown" => (json!({ "id": id, "ok": true }), true),
-            "render" => {
-                let reply = match self.handle_render(&parsed) {
+            "render" | "bake" => {
+                let handled = if op == "bake" { self.handle_bake(&parsed) } else { self.handle_render(&parsed) };
+                let reply = match handled {
                     Ok(mut body) => {
                         body.insert("id".to_owned(), id);
                         body.insert("ok".to_owned(), Value::Bool(true));
@@ -187,13 +216,7 @@ impl Session {
         let height = parse_dimension(req.get("height"), "height")?;
         let (render_w, render_h) = scale_preview_size(width, height, self.max_side)?;
 
-        let scene_text = self.read_scene_text(req)?;
-        if scene_text.len() > MAX_SCENE_BYTES {
-            return Err(format!(
-                "Scene3D: a scene of {} bytes is over the {MAX_SCENE_BYTES} limit: lower the Surface3D steps",
-                scene_text.len()
-            ));
-        }
+        let scene_text = self.read_payload(req, &SCENE)?;
 
         let key = cache_key(&scene_text, render_w, render_h, self.renderer);
         if let Some(hit) = self.touch_cache(&key) {
@@ -235,31 +258,47 @@ impl Session {
         Ok(body)
     }
 
-    fn read_scene_text(&mut self, req: &Value) -> Result<String, String> {
-        if let Some(scene) = req.get("scene").and_then(Value::as_str) {
-            return Ok(scene.to_owned());
+    fn handle_bake(&mut self, req: &Value) -> Result<Map<String, Value>, String> {
+        let fps = req
+            .get("fps")
+            .and_then(Value::as_f64)
+            .filter(|fps| *fps > 0.0)
+            .ok_or("Scene3D preview: fps must be a positive number")?;
+        let frames = parse_dimension(req.get("frames"), "frames")?;
+        let text = self.read_payload(req, &SPECS)?;
+        let specs: Value =
+            serde_json::from_str(&text).map_err(|error| format!("Scene3D preview: invalid specs JSON: {error}"))?;
+        let composition = bake::Composition { specs: &specs, fps, frames };
+        let (bakes, _) = bake::declared(&composition, &self.resolver, &self.bake_cache, &|| false)
+            .map_err(|error| error.to_string())?;
+        Ok(Map::from_iter([("bakes".to_owned(), bakes)]))
+    }
+
+    fn read_payload(&mut self, req: &Value, payload: &Payload) -> Result<String, String> {
+        let Payload { what, field, file_field, limit, over } = *payload;
+        let too_big = |bytes: u64| format!("Scene3D: {what} of {bytes} bytes is over the {limit} limit: {over}");
+        if let Some(text) = req.get(field).and_then(Value::as_str) {
+            if text.len() > limit {
+                return Err(too_big(text.len() as u64));
+            }
+            return Ok(text.to_owned());
         }
-        let Some(scene_file) = req.get("sceneFile").and_then(Value::as_str) else {
-            return Err("Scene3D preview: request needs scene or sceneFile".to_owned());
+        let Some(file) = req.get(file_field).and_then(Value::as_str) else {
+            return Err(format!("Scene3D preview: request needs {field} or {file_field}"));
         };
         let out_dir = self.ensure_out_dir()?;
-        let candidate = Path::new(scene_file);
-        let canonical = fs::canonicalize(candidate)
-            .map_err(|error| format!("Scene3D preview: resolving sceneFile {scene_file}: {error}"))?;
+        let canonical = fs::canonicalize(Path::new(file))
+            .map_err(|error| format!("Scene3D preview: resolving {file_field} {file}: {error}"))?;
         if !canonical.starts_with(&out_dir) || !canonical.is_file() {
-            return Err("Scene3D preview: sceneFile must stay inside the preview-3d directory".to_owned());
+            return Err(format!("Scene3D preview: {file_field} must stay inside the preview-3d directory"));
         }
         let _cleanup = DeleteOnDrop(canonical.clone());
         let metadata = fs::metadata(&canonical)
-            .map_err(|error| format!("Scene3D preview: reading metadata for {scene_file}: {error}"))?;
-        if metadata.len() > MAX_SCENE_BYTES as u64 {
-            return Err(format!(
-                "Scene3D: a scene of {} bytes is over the {MAX_SCENE_BYTES} limit: lower the Surface3D steps",
-                metadata.len()
-            ));
+            .map_err(|error| format!("Scene3D preview: reading metadata for {file}: {error}"))?;
+        if metadata.len() > limit as u64 {
+            return Err(too_big(metadata.len()));
         }
-        fs::read_to_string(&canonical)
-            .map_err(|error| format!("Scene3D preview: reading sceneFile {scene_file}: {error}"))
+        fs::read_to_string(&canonical).map_err(|error| format!("Scene3D preview: reading {file_field} {file}: {error}"))
     }
 
     fn touch_cache(&mut self, key: &str) -> Option<CachedFrame> {
@@ -760,6 +799,73 @@ mod tests {
         assert!(!stale_tmp.exists());
         assert!(!Path::new(&newest).exists());
         assert!(pending_req.exists(), "in-flight req file must not be removed on startup");
+    }
+
+    fn render_key(cache: &Path) -> String {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/bake/preview.tsx");
+        let bundle = crate::compile(&fixture).expect("compiles");
+        let viewport = nsh_core::Size::new(nsh_core::Points(640.0), nsh_core::Points(360.0));
+        let mut driver = crate::Driver::start(&bundle, viewport, 1.0, nsh_core::ApproxTextEngine).expect("starts");
+        driver.set_bake_cache(cache);
+        driver.select(Some("key")).expect("selects");
+        let output = driver.step(0).expect("draws");
+        output
+            .batches
+            .iter()
+            .flat_map(|batch| &batch.items)
+            .filter_map(|item| match item {
+                nsh_core::MountItem::Text { text, .. } => Some(text.text.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    // why: these are the bytes JSON.stringify writes for the fixture's bakes.
+    const PREVIEW_SPECS: &str =
+        r#"{"pile":{"kind":"lines","tag":"preview","count":2,"step":[0.5,0,9.81],"big":1e+21}}"#;
+
+    #[test]
+    fn a_bake_reply_carries_the_key_of_a_render() {
+        let cache = tempfile::tempdir().expect("temp dir");
+        let rendered = render_key(cache.path());
+        assert_eq!(rendered.len(), 64, "{rendered}");
+
+        let (_dir, mut session) = test_session(Renderer::Cpu, 64);
+        session.bake_cache = cache.path().to_path_buf();
+        let request = json!({ "op": "bake", "id": 7, "fps": 29.97, "frames": 4, "specs": PREVIEW_SPECS });
+        let (reply, exit) = session.handle_line(&request.to_string());
+        assert!(!exit);
+        assert_eq!((&reply["id"], &reply["ok"]), (&json!(7), &json!(true)), "{reply}");
+        assert_eq!(reply["bakes"]["pile"]["key"], json!(rendered), "{reply}");
+        assert_eq!(reply["bakes"]["pile"]["frames"], 4);
+        assert_eq!(reply["bakes"]["pile"]["tracks"][0]["items"], 2);
+    }
+
+    #[test]
+    fn a_bake_request_reads_specs_from_a_file_and_says_why_it_cannot_bake() {
+        let cache = tempfile::tempdir().expect("temp dir");
+        let (_dir, mut session) = test_session(Renderer::Cpu, 64);
+        session.bake_cache = cache.path().to_path_buf();
+        let out_dir = session.ensure_out_dir().expect("out dir");
+        let file = out_dir.join("req-1.json");
+        fs::write(&file, PREVIEW_SPECS).expect("writes the specs");
+        let request = json!({ "op": "bake", "id": 1, "fps": 30, "frames": 4, "specsFile": file });
+        let (reply, _) = session.handle_line(&request.to_string());
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert!(!file.exists(), "the request file is removed");
+
+        for (request, message) in [
+            (json!({ "frames": 4, "specs": "{}" }), "fps must be a positive number"),
+            (json!({ "fps": 30, "specs": "{}" }), "frames must be a positive integer"),
+            (json!({ "fps": 30, "frames": 4 }), "request needs specs or specsFile"),
+            (json!({ "fps": 30, "frames": 4, "specs": r#"{"pile":{"kind":"fluid"}}"# }), "unknown kind \"fluid\""),
+        ] {
+            let mut request = request;
+            request["op"] = json!("bake");
+            let (reply, _) = session.handle_line(&request.to_string());
+            assert_eq!(reply["ok"], false, "{reply}");
+            assert!(reply["error"].as_str().unwrap_or_default().contains(message), "{reply}");
+        }
     }
 
     #[test]

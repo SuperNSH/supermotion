@@ -99,7 +99,7 @@ A bake runs a motion once, from frame 0 over the whole composition, saves every 
 
 | `useBake(name)` field | Notes |
 |---|---|
-| `ready`, `frames` | `ready` is false in the live preview, where nothing baked is drawn. |
+| `ready`, `frames` | Always ready in a render. In `supermotion preview`, `ready` is false and nothing baked is drawn until the `preview-3d` helper has baked or read the file; the composition is then mounted again. An embedded `<Player>` has no helper and stays not ready. |
 | `count(track)`, `names(track)` | Items in a track. |
 | `events({ kind }?)` | `{ frame, sub, kind, a, b, strength, position }` in (frame, kind, a, b) order, known from frame 0; at most 20,000. |
 | `instances(track, at, { colors }?)` | For the `instances` prop of a 3D solid: one copy per item of a pose track. |

@@ -1,7 +1,8 @@
 import { cleanup, computed, context, effect, Image, signal, Text, untracked, View, type JSX, type ViewStyle } from "nsh";
 
 import { parseColor, type Rgba } from "./color-parse";
-import { isAudioPass, isLive, isPreview, rootFrame, send, withSubframe } from "./host";
+import type { LiveBaker } from "./bake";
+import { type BakedData, isAudioPass, isLive, isPreview, rootFrame, send, withSubframe } from "./host";
 import { useKit } from "./kit";
 import { hashSeed, shownNumber } from "./math";
 
@@ -1978,13 +1979,13 @@ export type Preview3dTransport = {
 type PreviewRequest = {
   id: number;
   slotId: string;
-  key: string;
+  op: "render" | "bake";
+  fields: { width: number; height: number } | { fps: number; frames: number };
+  field: "scene" | "specs";
   json: string;
-  width: number;
-  height: number;
   paths: Preview3dPaths;
   cancelled: boolean;
-  onDone: (url: string) => void;
+  accept: (reply: Record<string, unknown>) => (() => void) | null;
   onError: (message: string) => void;
 };
 
@@ -1996,6 +1997,13 @@ export type Preview3dClient = {
     height: number,
     paths: Preview3dPaths,
     onDone: (url: string) => void,
+    onError: (message: string) => void,
+  ) => void;
+  bake: (
+    slotId: string,
+    request: Parameters<LiveBaker>[0],
+    paths: Preview3dPaths,
+    onDone: Parameters<LiveBaker>[1],
     onError: (message: string) => void,
   ) => void;
   cancel: (slotId: string) => void;
@@ -2159,9 +2167,9 @@ export function createPreview3dClient(transport: Preview3dTransport = defaultPre
     if (reply.id !== inFlight.id) return;
     const req = inFlight;
     inFlight = null;
-    if (reply.ok === true && typeof reply.url === "string") {
-      cacheSet(req.key, reply.url);
-      if (!req.cancelled) req.onDone(reply.url);
+    const deliver = reply.ok === true ? req.accept(reply) : null;
+    if (deliver !== null) {
+      if (!req.cancelled) deliver();
     } else if (!req.cancelled) {
       const message = typeof reply.error === "string" ? reply.error : "Scene3D preview failed";
       req.onError(message);
@@ -2209,7 +2217,8 @@ export function createPreview3dClient(transport: Preview3dTransport = defaultPre
   };
 
   const dispatchRequest = (req: PreviewRequest, proc: PreviewChild): void => {
-    const inline = JSON.stringify({ op: "render", id: req.id, width: req.width, height: req.height, scene: req.json });
+    const head = { op: req.op, id: req.id, ...req.fields };
+    const inline = JSON.stringify({ ...head, [req.field]: req.json });
     if (utf8ByteLength(inline) <= PREVIEW_INLINE_LIMIT) {
       try {
         proc.write(`${inline}\n`);
@@ -2221,12 +2230,12 @@ export function createPreview3dClient(transport: Preview3dTransport = defaultPre
       }
       return;
     }
-    const sceneFile = `${req.paths.outDir}/req-${req.id}.json`;
-    void transport.writeSceneFile(sceneFile, req.json).then(
+    const file = `${req.paths.outDir}/req-${req.id}.json`;
+    void transport.writeSceneFile(file, req.json).then(
       () => {
         if (inFlight !== req || child !== proc) return;
         try {
-          proc.write(`${JSON.stringify({ op: "render", id: req.id, width: req.width, height: req.height, sceneFile })}\n`);
+          proc.write(`${JSON.stringify({ ...head, [`${req.field}File`]: file })}\n`);
         } catch (error) {
           inFlight = null;
           if (!req.cancelled) req.onError(`Scene3D preview unavailable: ${previewErrorMessage(error)}`);
@@ -2264,6 +2273,16 @@ export function createPreview3dClient(transport: Preview3dTransport = defaultPre
     dispatchRequest(req, child);
   };
 
+  const enqueue = (request: Omit<PreviewRequest, "id" | "cancelled">): void => {
+    if (permanentError !== null) {
+      request.onError(permanentError);
+      return;
+    }
+    pending.delete(request.slotId);
+    pending.set(request.slotId, { ...request, id: nextId++, cancelled: false });
+    pump();
+  };
+
   return {
     request: (slotId, json, width, height, paths, onDone, onError) => {
       const key = previewCacheKey(width, height, json);
@@ -2273,25 +2292,33 @@ export function createPreview3dClient(transport: Preview3dTransport = defaultPre
         onDone(hit);
         return;
       }
-      if (permanentError !== null) {
-        onError(permanentError);
-        return;
-      }
-      const req: PreviewRequest = {
-        id: nextId++,
+      enqueue({
         slotId,
-        key,
+        op: "render",
+        fields: { width, height },
+        field: "scene",
         json,
-        width,
-        height,
         paths,
-        cancelled: false,
-        onDone,
+        accept: ({ url }) => {
+          if (typeof url !== "string") return null;
+          cacheSet(key, url);
+          return () => onDone(url);
+        },
         onError,
-      };
-      pending.delete(slotId);
-      pending.set(slotId, req);
-      pump();
+      });
+    },
+    bake: (slotId, { specs, fps, frames }, paths, onDone, onError) => {
+      enqueue({
+        slotId,
+        op: "bake",
+        fields: { fps, frames },
+        field: "specs",
+        json: specs,
+        paths,
+        accept: ({ bakes }) =>
+          typeof bakes === "object" && bakes !== null ? () => onDone(bakes as Record<string, BakedData>) : null,
+        onError,
+      });
     },
     cancel: (slotId) => {
       pending.delete(slotId);
@@ -2310,6 +2337,30 @@ let sharedPreviewClient: Preview3dClient | null = null;
 function getPreviewClient(): Preview3dClient {
   if (sharedPreviewClient === null) sharedPreviewClient = createPreview3dClient();
   return sharedPreviewClient;
+}
+
+function publishedPaths(): Preview3dPaths | null {
+  return previewPathsFrom((globalThis as { __superMotionStudioPaths?: unknown }).__superMotionStudioPaths);
+}
+
+export function previewBaker(client: () => Preview3dClient = getPreviewClient): LiveBaker {
+  return (request, done, failed) => {
+    const slotId = `b${++nextSceneSlot}`;
+    let cancelled = false;
+    const start = (late: boolean): void => {
+      if (cancelled) return;
+      const paths = publishedPaths();
+      if (paths !== null) client().bake(slotId, request, paths, done, failed);
+      // why: the dev host renders the window before the entry wrapper publishes __superMotionStudioPaths.
+      else if (!late) queueMicrotask(() => start(true));
+      else failed("useBake preview needs supermotion preview (no entry path)");
+    };
+    start(false);
+    return () => {
+      cancelled = true;
+      client().cancel(slotId);
+    };
+  };
 }
 
 function createSceneDescriptor(values: SceneValues, emitters: Emit[], revision: () => number): () => string | string[] {
@@ -2411,7 +2462,7 @@ function previewScene3D(props: Scene3DProps, size: () => { width: number; height
       imageUrl.set("");
       return;
     }
-    const paths = previewPathsFrom((globalThis as { __superMotionStudioPaths?: unknown }).__superMotionStudioPaths);
+    const paths = publishedPaths();
     if (paths === null) {
       if (!checkedLatePaths) {
         checkedLatePaths = true;
