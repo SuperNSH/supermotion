@@ -52,8 +52,8 @@ jobs:
           version: v2.5.1
           cache-dir: ${{ runner.temp }}/kache
           manifest-key: nsh-main
-          cache-key-prefix: kache-nsh-main
-          save-cache: true
+          cache-key-prefix: kache-test-ubuntu-latest
+          save-cache: false
           pr-comment: false
       - name: Patch NSH crates to the checkout (this run only)
         working-directory: motion

@@ -85,7 +85,7 @@
 - `supermotion`: `timeline` shows the lowest and highest gain of a sound with a fade or a volume curve; its JSON has them as `envelope`.
 - `supermotion`: readable colours in the `event`, `listicle`, `quiz` and `social` templates, and no flash in the square `stats`.
 - `nsh-render`: the GPU renderer draws text in perspective as the CPU renderer does, so **pixels change** in tilted text on the GPU. On Linux it could differ from one render to the next.
-- `supermotion`: every push to `master` publishes its builds for the six desktop targets as the `latest` prerelease. `install.sh` and `install.ps1` take it with `SUPERMOTION_VERSION=latest`, and on their own while no versioned release exists.
+- `supermotion`: every push to `master` publishes its builds for the six desktop targets as the `latest` prerelease. `install.sh` and `install.ps1` take it with `SUPERMOTION_VERSION=latest`, and on their own while no versioned release exists. These builds skip LTO, so a versioned release can render a little faster.
 - `supermotion`: moved to NSH 0.11.0. `preview` needs `nsh` 0.11.0 or newer, and says so when it finds an older one.
 - `supermotion`: NSH 0.11 rounds a `borderWidth` down to whole pixels, one at least, as browsers do, so **pixels change** where a border is fractional or its width animates. Studio layers round the same way.
 - `nsh-scene`: `clipPath` takes polygons.

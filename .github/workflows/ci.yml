@@ -18,6 +18,8 @@ env:
   CARGO_INCREMENTAL: 0
   # why: debug info fills the macOS runner's disk and bloats shared build caches.
   CARGO_PROFILE_DEV_DEBUG: "0"
+  # why: kache stores test programs unless this is 0, about 8 GB a run, and its action ignores `cache-executables: false`.
+  KACHE_CACHE_EXECUTABLES: "0"
   NSH_VERSION: v0.11.0
   NSH_LINUX_SHA256: 518c8536ce9c4bbcf47b5827af70404027a2bb7d287c05f1537d0dbbdd4dc287
 
@@ -122,7 +124,8 @@ jobs:
           version: v2.5.1
           cache-dir: ${{ runner.temp }}/kache
           manifest-key: rust-${{ matrix.os }}
-          cache-key-prefix: kache-rust-${{ matrix.os }}
+          cache-key-prefix: kache-test-${{ matrix.os }}
+          max-size: 6GiB
           save-cache: ${{ github.ref == 'refs/heads/master' }}
           pr-comment: false
       - run: cargo clippy --workspace --all-targets --keep-going -- -D warnings
