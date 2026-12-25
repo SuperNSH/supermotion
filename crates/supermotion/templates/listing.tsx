@@ -3,6 +3,7 @@ import {
   AbsoluteFill,
   Animate,
   Composition,
+  FitText,
   Schema,
   interpolate,
   linearTiming,
@@ -96,11 +97,15 @@ function Photos(props: { photos: string[]; width: number; height: number }) {
   );
 }
 
-function Spec(props: { value: string; label: string }) {
+function Spec(props: { value: string; label: string; width: number }) {
   const px = useUnit();
   return (
     <View style={{ gap: px(4), borderTopWidth: px(3), borderColor: RULE, paddingTop: px(14), flex: 1 }}>
-      <Text style={{ color: INK, fontFamily: DISPLAY, fontSize: px(56), fontWeight: S.typography.displayWeight }}>{props.value}</Text>
+      {props.value === "" ? null : (
+        <FitText within={props.width} max={px(56)} color={INK} fontFamily={DISPLAY} fontWeight={S.typography.displayWeight}>
+          {props.value}
+        </FitText>
+      )}
       <Text style={{ color: MUTED, fontFamily: BODY, fontSize: px(40), fontWeight: 500 }}>{props.label}</Text>
     </View>
   );
@@ -115,27 +120,41 @@ function Home(props: Props) {
   const photoHeight = wide ? height : Math.round(height * (tall ? 0.52 : 0.47));
   const panelWidth = wide ? width - photoWidth : width;
   const pad = px(tall ? 80 : wide ? 64 : 48);
+  const inner = panelWidth - pad * 2;
+  const column = Math.floor((inner - px(32) * 2) / 3);
   return (
     <AbsoluteFill style={{ backgroundColor: PAPER, flexDirection: wide ? "row" : "column" }}>
       <Photos photos={props.photos} width={photoWidth} height={photoHeight} />
       <View style={{ width: panelWidth, height: wide ? height : height - photoHeight, padding: pad, justifyContent: "center", gap: px(tall ? 48 : wide ? 36 : 14) }}>
         <Animate in="fade-up" inFrames={16} delay={6}>
-          <Text style={{ color: ACCENT, fontFamily: BODY, fontSize: px(40), fontWeight: 700, letterSpacing: px(6), textTransform: "uppercase" }}>{props.status}</Text>
+          {props.status === "" ? null : (
+            <FitText within={inner} max={px(40)} color={ACCENT} fontFamily={BODY} fontWeight={700} letterSpacing={px(6)}>
+              {props.status.toUpperCase()}
+            </FitText>
+          )}
         </Animate>
         <Animate in="fade-up" inFrames={18} delay={14}>
           <View style={{ gap: px(12) }}>
-            <Text style={{ color: INK, fontFamily: DISPLAY, fontSize: px(tall ? 84 : wide ? 76 : 50), fontWeight: S.typography.displayWeight }}>{props.title}</Text>
-            <Text style={{ color: MUTED, fontFamily: BODY, fontSize: px(wide || tall ? 46 : 40), fontWeight: 500 }}>{props.address}</Text>
+            <FitText within={inner} lines={2} max={px(tall ? 84 : wide ? 76 : 50)} color={INK} fontFamily={DISPLAY} fontWeight={S.typography.displayWeight}>
+              {props.title}
+            </FitText>
+            {props.address === "" ? null : (
+              <FitText within={inner} max={px(wide || tall ? 46 : 40)} color={MUTED} fontFamily={BODY} fontWeight={500}>
+                {props.address}
+              </FitText>
+            )}
           </View>
         </Animate>
         <Animate in="fade-up" inFrames={18} delay={30}>
-          <Text style={{ color: ACCENT, fontFamily: DISPLAY, fontSize: px(tall ? 140 : wide ? 124 : 88), fontWeight: S.typography.displayWeight }}>{props.price}</Text>
+          <FitText within={inner} max={px(tall ? 140 : wide ? 124 : 88)} color={ACCENT} fontFamily={DISPLAY} fontWeight={S.typography.displayWeight}>
+            {props.price}
+          </FitText>
         </Animate>
         <Animate in="fade-up" inFrames={18} delay={46}>
-          <View style={{ flexDirection: "row", gap: px(32), width: panelWidth - pad * 2 }}>
-            <Spec value={`${props.beds}`} label="beds" />
-            <Spec value={`${props.baths}`} label="baths" />
-            <Spec value={props.area} label="floor area" />
+          <View style={{ flexDirection: "row", gap: px(32), width: inner }}>
+            <Spec value={`${props.beds}`} label="beds" width={column} />
+            <Spec value={`${props.baths}`} label="baths" width={column} />
+            <Spec value={props.area} label="floor area" width={column} />
           </View>
         </Animate>
       </View>

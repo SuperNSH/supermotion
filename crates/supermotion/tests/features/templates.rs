@@ -259,3 +259,44 @@ fn the_ad_templates_render_one_video_per_data_row() {
         assert!(videos[0] != videos[1], "{name}: the rows changed nothing");
     }
 }
+
+fn texts_of(template: &str, shape: &str, props: &str) -> Vec<serde_json::Value> {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let run = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_supermotion"))
+            .current_dir(dir.path())
+            .args(args)
+            .output()
+            .expect("the CLI starts");
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        output.stdout
+    };
+    run(&["init", ".", "--template", template, "--format", shape]);
+    let report = run(&["inspect", "video.tsx", "--frame", "180", "--props", props, "--json"]);
+    let report: serde_json::Value = serde_json::from_slice(&report).expect("JSON");
+    report["texts"].as_array().expect("the texts").clone()
+}
+
+fn lines_of(texts: &[serde_json::Value], wanted: &str) -> u32 {
+    let text = texts.iter().find(|text| text["text"] == wanted).unwrap_or_else(|| panic!("no {wanted}"));
+    let number = |value: &serde_json::Value| value.as_f64().expect("a number");
+    (number(&text["rect"]["height"]) / (number(&text["fontSize"]) * 1.25)).round().max(1.0) as u32
+}
+
+#[test]
+fn a_listing_never_breaks_a_price_or_an_area() {
+    let texts = texts_of("listing", "16:9", r#"{"price":"$12,500,000","area":"12,500 m²"}"#);
+    assert_eq!(lines_of(&texts, "$12,500,000"), 1);
+    assert_eq!(lines_of(&texts, "12,500 m²"), 1);
+}
+
+#[test]
+fn a_listing_with_its_longest_values_stays_in_the_frame() {
+    let props = r#"{"status":"WWWWWWWW MMMMMMMM WWWWWW","title":"MMMMMMMM WWWWWWWW MMMMMMMM WWWWWWWW MMMMMMMMMMMM","address":"WWWWWWWW MMMMMMMM WWWWWWWW MMMMMMMM WWWWWWWWWWWW","price":"$999,999,999,999","beds":99,"baths":99,"area":"100,000 m²"}"#;
+    for (shape, height) in [("16:9", 1080.0), ("9:16", 1920.0), ("1:1", 1080.0)] {
+        for text in texts_of("listing", shape, props) {
+            let (top, bottom) = (text["bounds"]["top"].as_f64(), text["bounds"]["bottom"].as_f64());
+            assert!(top >= Some(0.0) && bottom <= Some(height), "{shape}: {text}");
+        }
+    }
+}
