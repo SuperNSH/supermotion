@@ -189,7 +189,7 @@ fn decals_on_a_shape_that_cannot_hold_them_are_refused() {
     let shaded = r##""material":{"shader":{"wgsl":"fn shade_custom(i: CustomInput) -> vec4f { return vec4f(1.0); }","vertexWgsl":"fn displace_vertex(input: VertexInput) -> VertexOutput { return VertexOutput(input.position, input.normal); }"}}"##;
     for (object, expected) in [
         (format!(r#""kind":"water","component":"Water3D",{decals}"#), "Water3D: decals work on a Mesh only"),
-        (format!(r#""kind":"mesh","geometry":"box",{shaded},{decals}"#), "a vertexShader"),
+        (format!(r#""kind":"mesh","geometry":"box",{shaded},{decals}"#), "a shaderMaterial that has vertexWgsl"),
     ] {
         let error = scene(&object).map(|_| ()).expect_err(&object);
         assert!(error.message().contains(expected), "{}", error.message());

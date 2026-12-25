@@ -440,7 +440,7 @@ fn push_decals(
         }
         if let Some(under) = under {
             if under.shader.as_ref().is_some_and(|shader| shader.vertex_wgsl.is_some()) {
-                return Err(Error::new("decals cannot follow a shaderMaterial that has a vertexShader"));
+                return Err(Error::new("decals cannot follow a shaderMaterial that has vertexWgsl"));
             }
             let material = Material {
                 color: Vec4::ONE,

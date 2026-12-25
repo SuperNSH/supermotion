@@ -3448,3 +3448,25 @@ fn shaped_bokeh_matches_the_cpu() -> Result<()> {
     }
     parity(&scene, "shaped bokeh")
 }
+
+#[test]
+fn an_output_refuses_a_shader_by_the_name_the_user_wrote() -> Result<()> {
+    let Some((device, queue)) = device() else {
+        return Ok(());
+    };
+    let mut shader =
+        supermotion_3d::ShaderMaterial::new("fn shade_custom(i: CustomInput) -> vec4f { return vec4f(1.0); }");
+    shader.vertex_wgsl = Some(
+        "fn displace_vertex(input: VertexInput) -> VertexOutput { return VertexOutput(input.position, input.normal); }"
+            .into(),
+    );
+    let mut shaded = Material::default();
+    shaded.shader = Some(shader);
+    let mut scene = Scene::default();
+    scene.objects = vec![mesh("box", &[1.0, 1.0, 1.0], Mat4::IDENTITY, shaded)?];
+    scene.output = Output::Normal;
+    let renderer = GpuRenderer::new(&device, &queue)?;
+    let error = renderer.encode_and_submit(&scene, 8, 8).map(|_| ()).expect_err("an output");
+    assert!(error.message().contains("a shaderMaterial that has vertexWgsl"), "{}", error.message());
+    Ok(())
+}
