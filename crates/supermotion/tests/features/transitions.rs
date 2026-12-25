@@ -598,6 +598,66 @@ fn bad_transition_input_fails_the_composition_and_names_the_mistake() {
     }
 }
 
+const PARENTS: &str = "parents.tsx";
+
+fn beyond(pixels: &[u8], others: &[u8], tolerance: i32, counted: impl Fn(u32, u32) -> bool) -> Option<String> {
+    (0..180).flat_map(|y| (0..WIDTH).map(move |x| (x, y))).filter(|&(x, y)| counted(x, y)).find_map(|(x, y)| {
+        let (a, b) = (colour_at(pixels, x, y), colour_at(others, x, y));
+        let far = a.iter().zip(b).any(|(a, b)| (i32::from(*a) - i32::from(b)).abs() > tolerance);
+        far.then(|| format!("({x}, {y}) is {a:?}, not {b:?}"))
+    })
+}
+
+#[test]
+fn a_shader_transition_in_a_scaled_or_turned_parent_shows_only_its_two_scenes() {
+    let within = |x: u32, y: u32| (82..238).contains(&x) && (47..133).contains(&y);
+    let outside = |x: u32, y: u32| !(78..242).contains(&x) || !(43..137).contains(&y);
+    for name in ["dissolve", "ripple", "swirl", "burn", "glitch", "pixelate", "light-leak", "wipe"] {
+        for parent in ["scaled", "turned"] {
+            let frame = still_at(PARENTS, &format!("{name}-{parent}"), 18);
+            let page = GREEN.into_iter().chain([255]).cycle().take(frame.len()).collect::<Vec<_>>();
+            assert_eq!(beyond(&frame, &page, 0, outside), None, "{name}, {parent}: the page around the scenes");
+            if name == "light-leak" {
+                continue;
+            }
+            let seen = (0..180).flat_map(|y| (0..WIDTH).map(move |x| (x, y))).filter(|&(x, y)| within(x, y));
+            let most = seen.map(|(x, y)| colour_at(&frame, x, y)[1]).max();
+            let ember = if name == "burn" { 160 } else { 4 };
+            assert!(most <= Some(ember), "{name}, {parent}: the page shows through the scenes: {most:?}");
+        }
+    }
+    let leak = |parent: &str| still_at(PARENTS, &format!("light-leak-{parent}"), 18);
+    let (plain, scaled, turned) = (leak("plain"), leak("scaled"), leak("turned"));
+    for (x, y) in [(20, 20), (160, 90), (300, 160)] {
+        assert_colour(&scaled, 80 + x / 2, 45 + y / 2, colour_at(&plain, x, y), "the leak at half the size");
+        assert_colour(&turned, 239 - x / 2, 134 - y / 2, colour_at(&plain, x, y), "the leak upside down");
+    }
+}
+
+#[test]
+fn a_shader_transition_in_a_parent_is_the_same_on_one_and_four_workers_and_alone() {
+    for id in ["dissolve-scaled", "wipe-turned-cards"] {
+        let one = frames_at_concurrency(PARENTS, id, 8, 22, 1);
+        assert!(one == frames_at_concurrency(PARENTS, id, 8, 22, 4), "{id}: 1 and 4 workers");
+        assert!(frames_at_concurrency(PARENTS, id, 18, 18, 1)[0] == one[10], "{id}: frame 18 alone");
+    }
+}
+
+#[test]
+fn a_dissolve_or_a_wipe_leaves_the_page_around_its_scenes_alone() {
+    let around = |left: u32, top: u32, right: u32, bottom: u32| {
+        move |x: u32, y: u32| !(left..right).contains(&x) || !(top..bottom).contains(&y)
+    };
+    for (id, around, tolerance) in [
+        ("dissolve-plain-cards", around(80, 40, 240, 140), 0),
+        ("wipe-plain-cards", around(80, 40, 240, 140), 0),
+        ("dissolve-scaled-cards", around(118, 63, 202, 117), 0),
+    ] {
+        let (before, mid) = (still_at(PARENTS, id, 5), still_at(PARENTS, id, 20));
+        assert_eq!(beyond(&mid, &before, tolerance, around), None, "{id}: the page during the transition");
+    }
+}
+
 const SHADERS: &str = "shaders.tsx";
 
 fn shader_layers(entry: &str, id: &str, frame: u32) -> usize {

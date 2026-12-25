@@ -480,9 +480,8 @@ Behaviour:
   is rendered at a lower scale and stretched over the box.
 - `ShaderEffect` and `ScreenEffect` read their children (or the whole frame) as premultiplied pixels. Their output replaces
   the children; the box's own background stays underneath.
-- `sample_backdrop` reads the pixels of the surface behind the box before the box draws. It does not see content
-  inside an enclosing opacity or filter layer, and under a rotated or scaled box it reads the axis-aligned rectangle
-  the box's corner maps to.
+- `sample_backdrop` reads the pixels of the surface behind the box before the box draws, in their place when the box or a
+  parent is scaled or rotated. It does not see content inside an enclosing opacity or filter layer.
 - `onReady` fires once per source, before the next frame is built; a change it makes shows from that frame on. A program
   the GPU refuses fails the render.
 - A program that does not compile is reported as a warning and its view shows its children; a program the GPU refuses,
