@@ -500,8 +500,12 @@ is read from its source path, and any other path from the app's directory. The r
 | `crates/nsh-media` | PNG/JPEG/WebP stills, ffmpeg encoder subprocess, native encoders (AVFoundation with `aarch64` NEON BGRA fill in `apple.rs`, Media Foundation on Windows, `gst-launch-1.0` on Linux), audio mixer (`mix.rs`), sound files (`sound.rs`), filters (`biquad.rs`), loudness meter (`loudness.rs`) and master limiter (`master.rs`), clip decoding (`decode.rs`, `apple/video.rs`) with YUV conversion (`planes.rs`) and tone mapping (`tone.rs`), SIMD NEON/AVX2 NV12 conversion (`yuv.rs`), ordered writer, ffprobe | `png`, `jpeg-encoder`, `serde_json`, `symphonia`; on macOS the `objc2` family and `block2`; on Windows the `windows` crate |
 | `crates/supermotion` | TSX bundling (`<Layer>` and authoring modules), frame driver, render pipeline (`--timings`, `--cache`, `--encoder null`), segmented encode, 3D scene/font loader & kit (`PNG`/`JPEG`/`WebP` `material.map`, multiline/custom-font `Text3D`), `review` (`check`, `strip --onion`, `diff`, `bench`), native preview audio (`AudioPlayer` & `PreviewAudioPlayer`), `fonts`/`cache` CLI (`--json`), 12-tool stdio `mcp`, checkpointed `exact` studio, CLI | all of the above, `nsh-engine`, `clap` |
 
-Release binaries build with thin LTO (`lto = "thin"`, `codegen-units = 1`, `strip = "symbols"` in `Cargo.toml`).
-`release.yml` builds the Linux binary in an `ubuntu:22.04` container and fails if it needs a glibc newer than 2.35, so the
+Release binaries build with thin LTO (`lto = "thin"`, `codegen-units = 1`, `strip = "symbols"` in `Cargo.toml`). The `latest`
+prerelease, which every push to `master` replaces, builds with the `latest` profile: no LTO, and 16 codegen units for the
+`supermotion` crate. After a code change that compiles in 251 s on GitHub's Intel Mac, against 1,070 s. On one Linux machine
+both builds rendered within 4% of each other; on the Intel Mac the `latest` one was up to 11% slower in a 3D scene.
+`release.yml` publishes the Linux and Windows archives first and adds the macOS ones when GitHub's Macs have built them. It
+builds the Linux binary in an `ubuntu:22.04` container and fails if it needs a glibc newer than 2.35, so the
 runner's own version does not decide which systems it runs on. Dev builds keep line tables for this workspace's crates and
 no debug info for dependencies.
 

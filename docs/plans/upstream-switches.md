@@ -28,11 +28,15 @@ For text in perspective, Skia's Ganesh backend draws distance field glyphs, and 
 sampled distance (`GrDistanceFieldA8TextGeoProc`). At a glyph's edge those samples reach past the glyph into atlas texels
 that Skia never cleared (`GrDrawOpAtlas::activateNewPage`). With Mesa's lavapipe the pixels then change from run to run:
 with image memory filled with one value, 6 renders of `gpu-tilted-text.tsx` were identical, and another value gave other
-pixels. Skia's main branch had the same code on 2026-12-24.
+pixels.
+
+Skia's main branch keeps those samples inside the glyph since 2026-12-22
+([8831a82](https://github.com/google/skia/commit/8831a82139b0eaffb1c013ef8a477c70ec6545d3)). The branches up to
+`chrome/m161` do not have it, and we have not run our text with it.
 
 `paint_text` in `crates/nsh-render/src/gpu_context.rs` draws such text on the CPU and gives the canvas the picture.
 
-When a Skia release clears the atlas, let `paint_text` draw on the GPU again only if
+When `nsh-skia-safe` or `skia-safe` contains that commit, let `paint_text` draw on the GPU again only if
 `text_tilted_in_perspective_hashes_the_same_frames_for_any_painter_count` passes on Linux. The glyph's place in the atlas
 also changed the rounding, which needed `free_gpu_resources` before each text.
 
