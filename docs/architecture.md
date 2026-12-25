@@ -79,7 +79,9 @@ OS, fonts, renderer, scale, codec and the composition's code are left out. The r
 `bakes/<key>.smbake` in the cache folder, written to a temporary name and renamed; a file that fails its hash is baked
 again. The engines of one process share a slot per key, so one bakes and the others wait. Loaded bakes stay in memory,
 least recently used out above 1 GiB. A 3D scene carries the key, track and frame instead of the matrices, and
-`supermotion-3d` reads the poses while it parses the scene. In `--timings`, `bake_ms` sums, per bake, the longest time
+`supermotion-3d` reads the poses while it parses the scene. A grid
+track is read as a source string (`asset:/.supermotion-bake/<key>/<frame>/<track>`): `bake/picture.rs` fills the pixels of
+an image in the display list, and the 3D texture loader reads the same string. In `--timings`, `bake_ms` sums, per bake, the longest time
 any engine spent getting it, and `bake_cached` counts the bakes no engine had to run.
 
 The preview window runs no driver. `CompositionStage` evaluates the specs and sends them to `preview-3d` as

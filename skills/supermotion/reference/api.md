@@ -93,7 +93,7 @@ Types: `AbsoluteFillProps`, `AnimatedImageProps`, `AnimatedNode`, `AudioProps`, 
 
 ## Bakes
 
-A bake runs a motion once, from frame 0 over the whole composition, saves every frame of it, and frames then only read it. The one kind that ships is `physics` ([physics.md](physics.md)).
+A bake runs a motion once, from frame 0 over the whole composition, saves every frame of it, and frames then only read it. Two kinds ship: `physics` ([physics.md](physics.md)) and `gridSim` (grid simulations, below).
 
 `<Composition bakes>` is an object of specs, or a function of `(props, { width, height, fps, durationInFrames })` that returns one. A spec is plain data with a `kind`: functions and non-finite numbers are errors. A composition takes 16 bakes, and a spec up to 16 MiB of JSON.
 
@@ -104,10 +104,67 @@ A bake runs a motion once, from frame 0 over the whole composition, saves every 
 | `events({ kind }?)` | `{ frame, sub, kind, a, b, strength, position }` in (frame, kind, a, b) order, known from frame 0; at most 20,000. |
 | `instances(track, at, { colors }?)` | For the `instances` prop of a 3D solid: one copy per item of a pose track. |
 | `transform(track, item, at)` | For the `baked` prop of `Mesh`. |
+| `image(track, at)` | A picture of a grid track, as a string for `<Img src>` or a 3D `map`. `<Img>` needs a width and height in its style. |
 
 `at` is a frame on the clock you pass, so inside a `<Sequence>` the motion starts with the sequence. It may be fractional, and it holds the first and last frame outside the range. To play a sound on an event, put `<Audio>` in a `<Sequence from={event.frame}>`.
 
 Bakes are saved in `.supermotion/cache/bakes` under a hash of the spec, fps, length, input files and the supermotion program, so changing colours or text reads the saved bake. `check --json` lists them, `render --timings` reports `bake_ms` and `bake_cached`, and `cache clear` removes them.
+
+### Grid simulations (`gridSim`)
+
+`gridSim({ rule, width, height, ... })` (`GridSimOptions`; an obstacle key is a `GridPathKey`) runs a rule on a grid of cells and writes one grid track, `grid`. `rule` is `"ripple"` (water), `"life"`, `"reaction-diffusion"` or `"smoke"`. Positions and radii are in cells, and `[0, 0]` is the top left.
+
+```tsx
+<Composition bakes={{ pool: gridSim({ rule: "ripple", width: 320, height: 180, colors: ["#0b2a4a", "#9bd8ff"],
+  drops: { rate: 4, strength: 1.5 }, obstacles: [{ radius: 6, path: [{ frame: 0, position: [40, 90] }, { frame: 89, position: [280, 90] }] }] }) }} ... />
+
+const pool = useBake("pool");
+<Img src={pool.image("grid", frame())} style={{ width: 640, height: 360 }} />
+```
+
+| Option | Default | Notes |
+|---|---|---|
+| `width`, `height` | required | Cells, 16 to 1024 each, at most 262,144 in all. |
+| `stepsPerFrame` | ripple 2, life 1, reaction-diffusion 16, smoke 1 | 1 to 64. |
+| `start` | empty | `{ circles: [[x, y, radius]] }` and `{ image }`, a picture stretched to the grid and read by brightness. The other rules also take `{ density }`, the chance from 0 to 1 that a cell starts filled. |
+| `obstacles` | none | Up to 64 moving discs `{ radius, path: [{ frame, position }] }`, straight between keys. |
+| `colors` | grey | `[low, high]`. |
+| `seed` | 0 | Places the drops and the `density` cells. |
+
+An option of another rule is an error.
+
+`ripple`: circles raise humps and the image sets the height. A moving disc leaves a wake; a still one does nothing. The waves bounce off the edges, and still water is half way between the colours.
+
+| Option | Default | Notes |
+|---|---|---|
+| `speed` | 0.5 | Cells per step, 0 to 0.7. |
+| `damping` | 0.01 | Part of the height lost each step, 0 to 1. |
+| `drops` | none | `{ rate, strength }`: `rate` drops a second at seeded places; `strength` from -10 to 10. |
+
+`life`: the game of life. A circle fills the cells whose centre is inside it, a picture fills the cells brighter than half, and a disc fills the cells under it after every step. Live cells take the second colour.
+
+| Option | Default | Notes |
+|---|---|---|
+| `birth` | `[3]` | Neighbour counts that make a dead cell live. |
+| `survive` | `[2, 3]` | Neighbour counts that keep a live cell. |
+| `wrap` | `true` | Join opposite edges. |
+
+`reaction-diffusion`: two chemicals that feed on each other (Gray-Scott), for coral and spot patterns. Circles, pictures, `density` cells and discs add the second chemical; with none of them nothing happens. The second colour marks where there is much of it. The edges are closed.
+
+| Option | Default | Notes |
+|---|---|---|
+| `feed` | 0.0545 | 0 to 0.1. |
+| `kill` | 0.062 | 0 to 0.1. |
+
+`smoke`: smoke in a closed box. Circles, pictures and `density` cells place it at the start. A disc with `emit` (0 to 1, above 0) gives off smoke of that thickness; a disc without it is solid, clears the smoke under it and pushes the rest. The second colour is thick smoke.
+
+| Option | Default | Notes |
+|---|---|---|
+| `buoyancy` | 1 | How fast smoke rises, -10 to 10; below 0 it sinks. |
+| `dissipation` | 0.99 | Part of the smoke kept each step, 0 to 1. |
+| `iterations` | 20 | 1 to 80. More keeps the flow from squashing together, and bakes slower. |
+
+A grid takes one byte per cell per frame, or four with `colors`, up to 512 MiB.
 
 ## Animation Helpers, Noise & Motion Components
 

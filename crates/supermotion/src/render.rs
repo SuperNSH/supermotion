@@ -2846,6 +2846,7 @@ impl Stepper {
             list.set_fonts(self.fonts.version());
             crate::remote::resolve_images(&mut list)?;
             crate::materialized::resolve_stills(&mut list, &self.assets)?;
+            crate::bake::picture::resolve(&mut list)?;
             self.videos.resolve(&mut list)?;
             self.sksl.resolve(&mut list, &mut self.videos, &self.fonts)?;
             self.lottie.resolve(&mut list, output.time * self.meta.fps)?;

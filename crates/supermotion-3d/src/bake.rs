@@ -626,6 +626,23 @@ impl Bake {
             .collect()
     }
 
+    pub fn picture(&self, track: &Track, at: f64) -> Option<Vec<u8>> {
+        if track.kind != TrackKind::Grid || track.items != 1 || !matches!(track.channels, 1 | 4) {
+            return None;
+        }
+        let (frame, next, t) = self.span(at);
+        let mut bytes = self.grid(track, 0, frame).to_vec();
+        if t > 0.0 {
+            bytes.iter_mut().zip(self.grid(track, 0, next)).for_each(|(byte, &other)| {
+                *byte = (f32::from(*byte) + (f32::from(other) - f32::from(*byte)) * t).round() as u8;
+            });
+        }
+        Some(match track.channels {
+            1 => bytes.into_iter().flat_map(|grey| [grey, grey, grey, u8::MAX]).collect(),
+            _ => bytes,
+        })
+    }
+
     pub fn grid(&self, track: &Track, item: u32, frame: u32) -> &[u8] {
         if track.kind != TrackKind::Grid || item >= track.items {
             return &[];
@@ -704,6 +721,25 @@ mod tests {
         assert_eq!(bake.event_kinds(), ["hit"]);
         assert_eq!(bake.event_names(), data.event_names);
         assert!(bake.track("nothing").is_none());
+    }
+
+    #[test]
+    fn a_grid_becomes_a_picture_blended_between_frames_and_held_outside_them() {
+        let data = BakeData {
+            tracks: vec![
+                track("grey", 1, Values::Grid { width: 2, height: 1, channels: 1, values: vec![0, 10, 100, 20] }),
+                track("colour", 1, Values::Grid { width: 1, height: 1, channels: 4, values: (1..9).collect() }),
+                track("cloth", 1, Values::Points(vec![0.0; 6])),
+            ],
+            ..sample()
+        };
+        let bake = Bake::decode(encode(&data).expect("encodes")).expect("decodes");
+        let picture = |name, at| bake.picture(bake.track(name).expect("a track"), at);
+        assert_eq!(picture("grey", 0.5), Some(vec![50, 50, 50, 255, 15, 15, 15, 255]));
+        assert_eq!(picture("grey", -3.0), picture("grey", 0.0));
+        assert_eq!(picture("grey", 7.0), Some(vec![100, 100, 100, 255, 20, 20, 20, 255]));
+        assert_eq!(picture("colour", 1.0), Some(vec![5, 6, 7, 8]));
+        assert_eq!(picture("cloth", 0.0), None);
     }
 
     #[test]
