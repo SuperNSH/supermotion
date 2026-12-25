@@ -488,13 +488,13 @@ fn an_image_grid_is_turned_as_img_shows_the_file() {
 
     let stage = Stage::new();
     let colours = [[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255], [255, 255, 255, 255]];
-    let rgba: Vec<u8> = (0..64 * 32)
-        .flat_map(|at| colours[usize::from(at % 64 >= 32) + 2 * usize::from(at / 64 >= 16)])
-        .collect();
+    let rgba: Vec<u8> =
+        (0..64 * 32).flat_map(|at| colours[usize::from(at % 64 >= 32) + 2 * usize::from(at / 64 >= 16)]).collect();
     let info = ImageInfo::new((64, 32), ColorType::RGBA8888, AlphaType::Unpremul, None);
     let source = images::raster_from_data(&info, Data::new_copy(&rgba), 64 * 4).expect("an image");
     let encoded = |format| source.encode(None, format, 100).expect("encodes").as_bytes().to_vec();
-    let exif = |turn: u8| [b"II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0".as_slice(), &[turn, 0, 0, 0, 0, 0, 0, 0]].concat();
+    let exif =
+        |turn: u8| [b"II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0".as_slice(), &[turn, 0, 0, 0, 0, 0, 0, 0]].concat();
     let save = |name: &str, bytes: Vec<u8>| std::fs::write(stage.entry(name), bytes).expect("an image file");
 
     let jpeg = encoded(EncodedImageFormat::JPEG);
