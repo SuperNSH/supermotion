@@ -102,7 +102,7 @@ debug = false
 [profile.dev.package.nsh-media]
 opt-level = 2
 
-# why: a call into JS has 2 s, which CI's Windows runner has overrun; NSH optimizes this crate in its own dev profile too.
+# why: a call into JS has a time limit, which CI's Windows runner has overrun; NSH optimizes this crate in its own dev profile too.
 [profile.dev.package.quickjs-jit-sys]
 opt-level = 2
 

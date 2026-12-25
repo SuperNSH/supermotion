@@ -31,6 +31,9 @@ use crate::{
     suggest,
 };
 
+// why: nsh stops an embedded app's call after 2 s of wall time, which valid work passes on a slow computer.
+const SCRIPT_CALL_LIMIT: Duration = Duration::from_secs(20);
+
 pub const FRAME_EVENT: &str = "supermotion:frame";
 pub const SELECT_EVENT: &str = "supermotion:select";
 pub const PROPS_EVENT: &str = "supermotion:props";
@@ -511,6 +514,8 @@ impl<M: TextEngine + 'static> Driver<M> {
         config.host = host.clone();
         config.assets = Some(assets);
         config.content_culling = false;
+        config.limits.call_budget = SCRIPT_CALL_LIMIT;
+        config.limits.load_budget = SCRIPT_CALL_LIMIT;
         config.ui_sets = bundle.extensions.ui_sets().to_vec();
         config.environment.window = viewport;
         config.environment.pixel_ratio = pixel_ratio;

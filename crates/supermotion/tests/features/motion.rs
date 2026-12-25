@@ -111,6 +111,11 @@ fn line_art_generators_give_the_shapes_they_name() {
 }
 
 #[test]
+fn a_script_call_may_take_longer_than_an_embedded_app_gets() {
+    still("slow-call.tsx", Some(json!({ "steps": 50_000_000 }))).expect("renders");
+}
+
+#[test]
 fn the_largest_inputs_finish_inside_one_call() {
     let run = |kind: &str, call: &str| {
         still("limits.tsx", Some(json!({ "kind": kind, "call": call })))
