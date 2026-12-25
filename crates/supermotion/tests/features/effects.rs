@@ -1408,3 +1408,35 @@ fn keying_that_moves_with_the_frame_is_the_same_on_one_and_four_workers() {
     assert_ne!(one[0][6..], one[7][6..], "the key moves");
     assert_eq!(one, hashes_comp("keying.tsx", Some("moving"), 4));
 }
+
+#[test]
+fn a_beam_has_a_white_core_a_coloured_glow_and_tapered_ends() {
+    let frame = still_comp("beam.tsx", "steady", 0).expect("renders");
+    let core = frame.at(160, 100);
+    assert!(core[0] > 220 && core[1] > 220 && core[2] > 220, "the core is white: {core:?}");
+    let glow = frame.at(160, 116);
+    assert!(glow[2] > 30 && glow[2] > glow[0], "the glow is blue: {glow:?}");
+    let white = |x: u32| (0..200).filter(|y| frame.at(x, *y)[0] > 220).count();
+    assert!(white(44) < white(160), "the core thins at its end: {} against {}", white(44), white(160));
+}
+
+#[test]
+fn a_beam_flickers_by_frame_and_seed_and_repeats_exactly() {
+    let shot = |name: &str, frame| still_comp("beam.tsx", name, frame).expect("renders").pixels;
+    assert_eq!(shot("plain", 3), shot("plain", 3), "a frame is a pure function of its number");
+    assert_ne!(shot("plain", 3), shot("plain", 4), "the glow flickers");
+    assert_ne!(shot("plain", 3), shot("seeded", 3), "the seed picks the flicker");
+    assert_eq!(shot("steady", 3), shot("steady", 4), "flicker 0 holds still");
+}
+
+#[test]
+fn a_bloomed_beam_is_the_same_for_any_worker_count() {
+    if !have_gpu() || !have_ffmpeg() {
+        return;
+    }
+    let shot = |name: &str| still_comp("beam.tsx", name, 3).expect("renders").pixels;
+    assert_ne!(shot("bloom"), shot("plain"), "bloom adds light");
+    let one = hashes_comp("beam.tsx", Some("bloom"), 1);
+    assert_eq!(one.len(), 8);
+    assert_eq!(one, hashes_comp("beam.tsx", Some("bloom"), 4));
+}
