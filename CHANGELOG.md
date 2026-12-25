@@ -2,6 +2,7 @@
 
 ## [Unreleased]
 
+- `supermotion`: `Fx.cdl`, `Fx.curves` and `Fx.hsl` grade colour: slope, offset, power and saturation; tone curves; and a change to one range of hues only.
 - `supermotion`: `sfx("whoosh")` as a sound's `src` makes a sound effect on the spot (whoosh, impact, tick, click, pop, ding, riser, braam), and `supermotion audio sfx` writes one to a WAV file.
 - `supermotion`: `useBeats` also gives `onsets`, `onsetAt` and `onsetPulse` for every hit in a file.
 - `supermotion`: `spriteFrame` shows one cell of a sprite sheet as a 3D texture or sprite.

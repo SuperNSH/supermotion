@@ -823,3 +823,75 @@ fn a_directional_blur_smears_along_its_angle_only() {
     let step = (40..120).map(|x| long.at(x + 1, 90)[0].abs_diff(long.at(x, 90)[0])).max();
     assert!(step <= Some(4), "a long smear is a smooth ramp, not ghost copies: a step of {step:?}");
 }
+
+fn graded(composition: &str) -> Still {
+    still_comp("grading.tsx", composition, 0).expect("renders")
+}
+
+#[test]
+fn grading_left_at_its_defaults_changes_no_pixel() {
+    if !have_gpu() {
+        return;
+    }
+    let (identity, plain) = (graded("identity"), graded("passed"));
+    let differing: Vec<_> =
+        identity.pixels.iter().zip(&plain.pixels).filter(|(a, b)| a != b).map(|(a, b)| (*a, *b)).collect();
+    assert!(
+        identity.pixels.len() == plain.pixels.len() && differing.is_empty(),
+        "{} bytes differ, first {:?}",
+        differing.len(),
+        differing.first()
+    );
+}
+
+#[test]
+fn cdl_curves_and_hsl_move_the_colours_they_name_and_leave_the_others() {
+    if !have_gpu() {
+        return;
+    }
+    let frame = graded("grade");
+    let expected: [(&str, [u8; 3]); 14] = [
+        ("hsl greys a blue inside its range", [144, 144, 144]),
+        ("hsl leaves a red outside its range", [255, 0, 0]),
+        ("cdl slope multiplies one channel", [128, 64, 64]),
+        ("cdl offset lifts one channel", [64, 128, 64]),
+        ("cdl power bends the middle", [64, 64, 64]),
+        ("cdl saturation 0 leaves the luma", [54, 54, 54]),
+        ("the master curve passes through its point", [192, 192, 192]),
+        ("a red curve inverts red only", [0, 128, 0]),
+        ("a flat stretch of a curve does not overshoot", [128, 128, 128]),
+        ("hsl turns red to green", [0, 255, 0]),
+        ("hsl lightens a red in its range", [255, 64, 64]),
+        ("hsl range leaves grey, which has no hue", [128, 128, 128]),
+        ("hsl with no range reaches grey", [255, 255, 255]),
+        ("a curve is flat before its first point", [128, 128, 128]),
+    ];
+    for (index, (name, [r, g, b])) in expected.into_iter().enumerate() {
+        let index = index as u32;
+        let actual = frame.at(index % 5 * 100 + 50, index / 5 * 100 + 50);
+        assert!(near(actual, [r, g, b, 255], 2), "{name}: {actual:?}");
+    }
+    let both = frame.at(450, 250);
+    assert!(near(both, [255, 0, 0, 255], 2), "the master curve runs before the red curve: {both:?}");
+}
+
+#[test]
+fn a_bad_grading_argument_names_the_builder() {
+    for (composition, needle) in
+        [("order", "Fx.curves"), ("short", "Fx.curves"), ("slope", "Fx.cdl"), ("hue", "Fx.hsl")]
+    {
+        let error = still_comp("grading_bad.tsx", composition, 0).expect_err("a bad argument must fail").to_string();
+        assert!(error.contains(needle), "{composition}: {error}");
+    }
+}
+
+#[test]
+fn grading_that_moves_with_the_frame_is_the_same_on_one_and_four_workers() {
+    if !have_gpu() || !have_ffmpeg() {
+        return;
+    }
+    let one = hashes_comp("grading.tsx", Some("moving"), 1);
+    assert_eq!(one.len(), 8, "one hash a frame");
+    assert_ne!(one[0][6..], one[7][6..], "the grade moves");
+    assert_eq!(one, hashes_comp("grading.tsx", Some("moving"), 4));
+}

@@ -368,6 +368,141 @@ fn F.run(uv: vec2f) -> vec4f {
 ${finish}`;
 }
 
+type Triple = readonly [number, number, number];
+
+type CurvePoint = readonly [number, number];
+
+type Curve = readonly CurvePoint[];
+
+const MAX_CURVE_POINTS = 16;
+const CURVE_SAMPLES = 256;
+
+function triple(who: string, label: string, values: Triple, min: number, max: number): number[] {
+  if (!Array.isArray(values) || values.length !== 3) throw new Error(`${who}: ${label} takes three numbers, for red, green and blue, got ${String(values)}`);
+  return [...values.map((value) => number(who, label, value, min, max)), 0];
+}
+
+function curveOf(label: string, points: Curve | undefined): (x: number) => number {
+  if (points === undefined) return (x) => x;
+  if (!Array.isArray(points) || points.length < 2 || points.length > MAX_CURVE_POINTS) {
+    throw new Error(`Fx.curves: ${label} takes from 2 to ${MAX_CURVE_POINTS} [x, y] points, got ${String(points)}`);
+  }
+  const xs: number[] = [];
+  const ys: number[] = [];
+  for (const point of points) {
+    if (!Array.isArray(point) || point.length !== 2) throw new Error(`Fx.curves: ${label} points are [x, y] pairs, got ${String(point)}`);
+    const x = number("Fx.curves", `${label} x`, point[0], 0, 1);
+    if (xs.length > 0 && !(x > xs[xs.length - 1])) throw new Error(`Fx.curves: ${label} x must rise from point to point, got ${x} after ${xs[xs.length - 1]}`);
+    xs.push(x);
+    ys.push(number("Fx.curves", `${label} y`, point[1], 0, 1));
+  }
+  return monotoneCubic(xs, ys);
+}
+
+function monotoneCubic(xs: readonly number[], ys: readonly number[]): (x: number) => number {
+  const last = xs.length - 1;
+  const secants = xs.slice(0, last).map((x, k) => (ys[k + 1] - ys[k]) / (xs[k + 1] - x));
+  const slopes = xs.map((_x, k) => {
+    if (k === 0) return secants[0];
+    if (k === last) return secants[last - 1];
+    return secants[k - 1] * secants[k] > 0 ? (secants[k - 1] + secants[k]) / 2 : 0;
+  });
+  secants.forEach((secant, k) => {
+    if (secant === 0) {
+      slopes[k] = 0;
+      slopes[k + 1] = 0;
+      return;
+    }
+    const a = slopes[k] / secant;
+    const b = slopes[k + 1] / secant;
+    const length = Math.sqrt(a * a + b * b);
+    if (length > 3) {
+      slopes[k] = (3 / length) * a * secant;
+      slopes[k + 1] = (3 / length) * b * secant;
+    }
+  });
+  return (x) => {
+    if (x <= xs[0]) return ys[0];
+    if (x >= xs[last]) return ys[last];
+    let k = 0;
+    while (x > xs[k + 1]) k++;
+    const width = xs[k + 1] - xs[k];
+    const t = (x - xs[k]) / width;
+    const t2 = t * t;
+    const t3 = t2 * t;
+    return (
+      (2 * t3 - 3 * t2 + 1) * ys[k] +
+      (t3 - 2 * t2 + t) * width * slopes[k] +
+      (3 * t2 - 2 * t3) * ys[k + 1] +
+      (t3 - t2) * width * slopes[k + 1]
+    );
+  };
+}
+
+function curveTable(master: Curve | undefined, channels: readonly (readonly [string, Curve | undefined])[]): CubeTable {
+  const first = curveOf("master", master);
+  const then = channels.map(([label, points]) => curveOf(label, points));
+  const rows = new Float64Array(CURVE_SAMPLES * 3);
+  for (let index = 0; index < CURVE_SAMPLES; index++) {
+    const value = first(index / (CURVE_SAMPLES - 1));
+    then.forEach((curve, channel) => {
+      rows[index * 3 + channel] = curve(value);
+    });
+  }
+  return { dimensions: 1, size: CURVE_SAMPLES, low: [0, 0, 0], high: [1, 1, 1], rows };
+}
+
+function hueRange(hue: CurvePoint): number[] {
+  if (!Array.isArray(hue) || hue.length !== 2) throw new Error(`Fx.hsl: hue takes [from, to] in degrees, got ${String(hue)}`);
+  const [from, to] = hue.map((value) => number("Fx.hsl", "hue", value, 0, 360));
+  return [from, to < from ? to - from + 360 : to - from];
+}
+
+const CDL_WGSL = `
+fn F.run(c: vec4f, uv: vec2f) -> vec4f {
+  let v = clamp(c.rgb * U.slope.rgb + U.offset.rgb, vec3f(0.0), vec3f(1.0));
+  let curved = select(vec3f(0.0), pow(max(v, vec3f(1e-8)), U.power.rgb), v > vec3f(0.0));
+  return vec4f(clamp(mix(vec3f(fx_luma(curved)), curved, U.saturation), vec3f(0.0), vec3f(1.0)), c.a);
+}
+`;
+
+const HSL_WGSL = `
+fn F.run(c: vec4f, uv: vec2f) -> vec4f {
+  let top = max(c.r, max(c.g, c.b));
+  let bottom = min(c.r, min(c.g, c.b));
+  let chroma = top - bottom;
+  let light = (top + bottom) * 0.5;
+  var sextant = 0.0;
+  var saturation = 0.0;
+  if (chroma > 0.0) {
+    if (top == c.r) {
+      sextant = (c.g - c.b) / chroma;
+    } else if (top == c.g) {
+      sextant = (c.b - c.r) / chroma + 2.0;
+    } else {
+      sextant = (c.r - c.g) / chroma + 4.0;
+    }
+    saturation = chroma / max(1.0 - abs(2.0 * light - 1.0), 1e-6);
+  }
+  let hue = fract(sextant / 6.0) * 360.0;
+  var weight = 1.0;
+  if (U.range.y < 360.0) {
+    let half = U.range.y * 0.5;
+    let away = abs(fract((hue - U.range.x - half) / 360.0 + 0.5) - 0.5) * 360.0 - half;
+    weight = (1.0 - smoothstep(0.0, max(U.soft, 0.001), away)) * smoothstep(0.0, 0.1, chroma);
+  }
+  if (weight <= 0.0) {
+    return c;
+  }
+  let s = clamp(saturation * (1.0 + U.saturation * weight), 0.0, 1.0);
+  let lift = U.lightness * weight;
+  let l = select(light * (1.0 + lift), light + (1.0 - light) * lift, lift > 0.0);
+  let k = fract((vec3f(0.0, 8.0, 4.0) + vec3f((hue + U.shift * weight) / 30.0)) / 12.0) * 12.0;
+  let ramp = max(vec3f(-1.0), min(min(k - vec3f(3.0), vec3f(9.0) - k), vec3f(1.0)));
+  return vec4f(clamp(vec3f(l) - s * min(l, 1.0 - l) * ramp, vec3f(0.0), vec3f(1.0)), c.a);
+}
+`;
+
 const HALFTONE_SHAPES = ["circle", "square", "line"] as const;
 
 type HalftoneOptions = {
@@ -1129,6 +1264,27 @@ fn F.run(c: vec4f, uv: vec2f) -> vec4f {
         field("outWhite", "f32", number("Fx.levels", "outWhite", outWhite, 0, 1)),
       ],
     );
+  },
+  cdl({ slope = [1, 1, 1], offset = [0, 0, 0], power = [1, 1, 1], saturation = 1 }: { slope?: Triple; offset?: Triple; power?: Triple; saturation?: number } = {}): Effect {
+    return wgsl("color", CDL_WGSL, [
+      field("slope", "vec4f", triple("Fx.cdl", "slope", slope, 0, 10)),
+      field("offset", "vec4f", triple("Fx.cdl", "offset", offset, -1, 1)),
+      field("power", "vec4f", triple("Fx.cdl", "power", power, 0.1, 10)),
+      field("saturation", "f32", number("Fx.cdl", "saturation", saturation, 0, 4)),
+    ]);
+  },
+  curves({ master, red, green, blue }: { master?: Curve; red?: Curve; green?: Curve; blue?: Curve } = {}): Effect {
+    const table = curveTable(master, [["red", red], ["green", green], ["blue", blue]]);
+    return solo(lutSource(table), [field("intensity", "f32", 1)]);
+  },
+  hsl({ hue = [0, 360], soft = 20, saturation = 0, lightness = 0, hueShift = 0 }: { hue?: CurvePoint; soft?: number; saturation?: number; lightness?: number; hueShift?: number } = {}): Effect {
+    return wgsl("color", HSL_WGSL, [
+      field("range", "vec2f", hueRange(hue)),
+      field("soft", "f32", number("Fx.hsl", "soft", soft, 0, 180)),
+      field("saturation", "f32", number("Fx.hsl", "saturation", saturation, -1, 1)),
+      field("lightness", "f32", number("Fx.hsl", "lightness", lightness, -1, 1)),
+      field("shift", "f32", number("Fx.hsl", "hueShift", hueShift, -180, 180)),
+    ]);
   },
   vibrance({ amount = 0.5 }: { amount?: number } = {}): Effect {
     return wgsl(
