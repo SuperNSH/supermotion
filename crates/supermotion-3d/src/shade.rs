@@ -231,6 +231,21 @@ impl Lighting {
         })
     }
 
+    pub(crate) fn sun(&self) -> Option<(Vec3, Vec3)> {
+        self.direct.iter().find_map(|light| match *light {
+            Direct::Sun { to_light, radiance, .. } => Some((to_light, radiance)),
+            _ => None,
+        })
+    }
+
+    pub(crate) fn fill(&self) -> Vec3 {
+        let matte = self.matte_fill(Vec3::Y);
+        if self.environment == Environment::None || self.env_intensity <= 0.0 {
+            return matte;
+        }
+        matte + irradiance(&self.sh, self.rotate_env(Vec3::Y)).max(Vec3::ZERO) / PI * self.env_intensity
+    }
+
     pub(crate) fn sky_is_dark(&self) -> bool {
         self.environment == Environment::None || self.env_intensity <= 0.0
     }

@@ -292,6 +292,7 @@ export type ObjectDesc3D = ShadowFlags3D & ModelPose3D & {
     | "sdf"
     | "surface"
     | "water"
+    | "volume"
     | "line"
     | "lineSegments"
     | "points"
@@ -346,7 +347,10 @@ export type ObjectDesc3D = ShadowFlags3D & ModelPose3D & {
   center?: Vec2;
   map?: TextureSource3D;
   text?: string;
-  size?: number | Vec2;
+  size?: number | Vec2 | Vec3;
+  type?: VolumeKind3D;
+  density?: number;
+  steps?: number;
   waves?: number;
   height?: number;
   wavelength?: number;
@@ -407,6 +411,7 @@ export type Camera3D = {
   orthoHeight?: number;
   near?: number;
   far?: number;
+  projection?: "equirect";
 };
 
 export type Sky3D = { sunElevation: number; sunAzimuth: number; turbidity?: number };
@@ -600,6 +605,18 @@ type WaterValues = {
 };
 
 export type Water3DProps = Reactive3D<Solid3D & WaterValues>;
+
+export type VolumeKind3D = "cloud" | "smoke" | "fire";
+
+type VolumeValues = {
+  size?: number | Vec3;
+  density?: number;
+  seed?: number;
+  time?: number;
+  steps?: number;
+};
+
+export type Volume3DProps = Reactive3D<VolumeValues & { kind: VolumeKind3D; position?: Vec3; rotation?: Vec3; scale?: number | Vec3 }>;
 
 export type Line3DProps = Reactive3D<
   Transform3D & { points: Vec3[]; width?: number; color?: ColorInput3D; draw?: Draw3D }
@@ -1041,6 +1058,16 @@ function sensorHeightMm(component: string, camera: Camera3D, size: PictureSize):
   return (sensorWidth * size.height) / size.width;
 }
 
+function checkProjection(camera: Camera3D): void {
+  if (camera.projection === undefined) return;
+  if (camera.projection !== "equirect") {
+    throw new Error(`camera: projection must be "equirect", got ${JSON.stringify(camera.projection)}`);
+  }
+  if (camera.fov !== undefined || camera.focalLength !== undefined || camera.orthoHeight !== undefined) {
+    throw new Error("camera: projection equirect takes no fov, focalLength or orthoHeight");
+  }
+}
+
 function cameraFov(component: string, camera: Camera3D, size: PictureSize | undefined): number {
   if (camera.focalLength === undefined) {
     if (camera.sensorWidth !== undefined) throw new Error("camera: sensorWidth needs focalLength");
@@ -1063,6 +1090,7 @@ function cameraJson(component: string, camera: Camera3D | ModelCamera3D, size: P
     out.matrix = localMatrix(component, camera);
     return out;
   }
+  checkProjection(camera);
   const out: Record<string, unknown> = {
     position: vec3(component, "camera position", camera.position),
     target: vec3(component, "camera target", camera.target),
@@ -1074,6 +1102,7 @@ function cameraJson(component: string, camera: Camera3D | ModelCamera3D, size: P
   }
   out.near = finite(component, "camera near", camera.near ?? 0.1);
   out.far = finite(component, "camera far", camera.far ?? 100);
+  if (camera.projection !== undefined) out.projection = camera.projection;
   return out;
 }
 
@@ -1265,6 +1294,7 @@ const KIND_COMPONENTS: Record<ObjectDesc3D["kind"], string> = {
   sdf: "Sdf3D",
   surface: "Surface3D",
   water: "Water3D",
+  volume: "Volume3D",
   line: "Line3D",
   lineSegments: "LineSegments3D",
   points: "Points3D",
@@ -1418,10 +1448,11 @@ function normalizeSceneDesc(desc: Scene3DDesc, size?: PictureSize): Record<strin
     if (obj.map !== undefined) out.map = textureSourceJson(label, "map", obj.map);
     if (obj.text !== undefined) out.text = obj.text;
     if (obj.kind === "water") Object.assign(out, waterFields(label, obj as WaterValues));
+    else if (obj.kind === "volume") Object.assign(out, volumeFields(label, obj.type, obj as VolumeValues));
     else if (obj.size !== undefined) {
       out.size =
         obj.kind === "sprite" && typeof obj.size !== "number"
-          ? spriteSize(label, obj.size)
+          ? spriteSize(label, obj.size as number | Vec2)
           : positive(label, "size", obj.size as number);
     }
     if (obj.threshold !== undefined) out.threshold = finite(label, "threshold", obj.threshold);
@@ -3358,6 +3389,32 @@ export function Water3D(props: Water3DProps): null {
   return addObject(component, values, () => localMatrix(component, values), [shape, ...solidParts(component, values)]);
 }
 
+function volumeFields(component: string, kind: unknown, values: VolumeValues): Record<string, unknown> {
+  if (kind !== "cloud" && kind !== "smoke" && kind !== "fire") {
+    throw new Error(`${component}: kind must be cloud, smoke or fire, got ${JSON.stringify(kind)}`);
+  }
+  const out: Record<string, unknown> = { type: kind };
+  if (values.size !== undefined) {
+    out.size =
+      typeof values.size === "number"
+        ? [values.size, values.size, values.size].map((side) => positive(component, "size", side))
+        : vec3(component, "size", values.size);
+  }
+  for (const prop of ["density", "seed", "time", "steps"] as const) {
+    const value = values[prop];
+    if (value !== undefined) out[prop] = finite(component, prop, value);
+  }
+  return out;
+}
+
+export function Volume3D(props: Volume3DProps): null {
+  const component = "Volume3D";
+  const values = current<VolumeValues & { kind: VolumeKind3D; position?: Vec3; rotation?: Vec3; scale?: number | Vec3 }>(props);
+  const shape: Part = () =>
+    JSON.stringify({ kind: "volume", component, ...volumeFields(component, values.kind, values) }).slice(1, -1);
+  return addObject(component, {}, () => localMatrix(component, values), [shape]);
+}
+
 function strokeJson(component: string, values: { width?: number; color?: ColorInput3D }): string {
   const width = positive(component, "width", values.width ?? 0.05);
   return `"width":${width},"color":${JSON.stringify(colorInputJson(component, values.color ?? "#ffffff"))}`;
@@ -3670,6 +3727,9 @@ export function projectToScreen(
 ): ScreenPoint {
   const component = "projectToScreen";
   const camera = options.camera;
+  if (camera.projection !== undefined) {
+    throw new Error("projectToScreen: does not take camera projection equirect");
+  }
   const eye = vec3(component, "camera position", camera.position);
   const target = vec3(component, "camera target", camera.target);
   const forward = normalize(sub(target, eye), "projectToScreen: the camera position and target must differ");

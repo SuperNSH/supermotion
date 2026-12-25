@@ -164,7 +164,7 @@ pub(crate) fn data_scene(scene: &Scene, height: u32, gpu: bool) -> Result<Option
                     out.objects.extend(flat_mesh(corners, surface(&Material::default())?));
                 }
             }
-            Object::ContactShadows { .. } => {}
+            Object::ContactShadows { .. } | Object::Volume(_) => {}
         }
     }
     Ok(Some(out))

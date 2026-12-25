@@ -22,6 +22,7 @@ import {
   Surface3D,
   Text3D,
   Tube3D,
+  Volume3D,
   Water3D,
   composeMatrix,
   useCurrentFrame,
@@ -52,6 +53,7 @@ import {
   type Tube3DProps,
   type Vec2,
   type Vec3,
+  type Volume3DProps,
   type Water3DProps,
 } from "supermotion";
 
@@ -219,6 +221,15 @@ const SUBJECTS: Subject[] = [
     foam: ramp(0, 1),
     seed: step(0, 5),
     time: ramp(0, 1),
+  }),
+  subject<Volume3DProps>("Volume3D", "object", Volume3D, { kind: "fire", size: 1.8 }, {
+    ...place,
+    kind: step("fire", "cloud"),
+    size: ramp(1, 2),
+    density: ramp(0.3, 2),
+    seed: step(0, 5),
+    time: ramp(0, 1),
+    steps: step(2, 48),
   }),
   subject<Line3DProps>("Line3D", "object", Line3D, { points: PATH, width: 0.1 }, {
     ...place,

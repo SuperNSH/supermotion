@@ -91,7 +91,7 @@ fn red_pixels((width, rgba): &Image, left: usize, size: usize) -> usize {
 fn every_3d_prop_animates_the_same_inline_spread_conditional_and_as_a_function() {
     let stage = Stage::new();
     let pages = compositions(&stage.entry("reactive.tsx")).expect("lists the pages");
-    assert_eq!(pages.len(), 24);
+    assert_eq!(pages.len(), 25);
     let mut wrong = Vec::new();
     for page in &pages {
         let frames = match stage.render("reactive.tsx", &page.id, |job| job.every = 10) {
@@ -141,6 +141,7 @@ fn every_scene_description_kind_renders_raw_and_already_normalized() {
         "extrude",
         "surface",
         "water",
+        "volume",
         "line",
         "lineSegments",
         "points",
@@ -273,6 +274,34 @@ fn moving_water_is_the_same_at_any_worker_count_and_from_any_start_frame() {
     assert!(all.windows(2).all(|pair| pair[0] != pair[1]), "the sea moves every frame");
     assert!(all == draw(4, None), "the worker count changes nothing");
     assert!(draw(1, Some((4, 4))) == all[4..5], "a frame alone is the frame inside the range");
+}
+
+#[test]
+fn moving_volumes_are_the_same_at_any_worker_count_and_from_any_start_frame() {
+    let stage = Stage::new();
+    let draw = |workers: usize, range: Option<(u32, u32)>| {
+        stage
+            .render("volumes.tsx", "fire", |job| {
+                job.concurrency = Some(workers);
+                job.frames = range.map(|(start, end)| FrameRange::new(start, end).expect("a range").into());
+            })
+            .expect("renders")
+    };
+    let all = draw(1, None);
+    assert_eq!(all.len(), 6);
+    assert!(all.windows(2).all(|pair| pair[0] != pair[1]), "the flames move every frame");
+    assert!(all == draw(4, None), "the worker count changes nothing");
+    assert!(draw(1, Some((4, 4))) == all[4..5], "a frame alone is the frame inside the range");
+}
+
+#[test]
+fn an_equirect_camera_puts_the_right_hand_side_three_quarters_across() {
+    let stage = Stage::new();
+    let frames = stage.render("volumes.tsx", "around", |_| {}).expect("renders");
+    let (width, rgba) = &frames[0];
+    let at = |x: usize, y: usize| &rgba[(y * width + x) * 4..(y * width + x) * 4 + 3];
+    assert!(at(96, 32)[0] > 200 && at(96, 32)[1] < 60, "{:?}", at(96, 32));
+    assert!(at(32, 32)[0] < 60, "{:?}", at(32, 32));
 }
 
 #[test]

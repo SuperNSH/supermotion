@@ -1,4 +1,4 @@
-use std::{cell::RefCell, fmt, rc::Rc};
+use std::{cell::RefCell, fmt, rc::Rc, sync::OnceLock};
 
 use rustc_hash::FxHashMap;
 
@@ -194,6 +194,35 @@ pub fn fbm(x: f64, y: f64, options: &FbmOptions) -> f64 {
         frequency *= options.lacunarity;
     }
     sum / total
+}
+
+pub(crate) const TABLE_SIDE: usize = 64;
+pub(crate) const TABLE_PERIOD: f64 = 8.0;
+
+pub(crate) fn table() -> &'static [f32] {
+    static TABLE: OnceLock<Vec<f32>> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        let step = TABLE_PERIOD / TABLE_SIDE as f64;
+        (0..TABLE_SIDE.pow(3))
+            .map(|index| {
+                let at = [index % TABLE_SIDE, index / TABLE_SIDE % TABLE_SIDE, index / (TABLE_SIDE * TABLE_SIDE)]
+                    .map(|texel| texel as f64 * step);
+                let (mut sum, mut squares) = (0.0, 0.0);
+                for corner in 0..8 {
+                    let mut weight = 1.0;
+                    let [x, y, z] = std::array::from_fn(|axis| {
+                        let back = corner >> axis & 1 == 1;
+                        let part = at[axis] / TABLE_PERIOD;
+                        weight *= if back { part } else { 1.0 - part };
+                        at[axis] - if back { TABLE_PERIOD } else { 0.0 }
+                    });
+                    sum += weight * noise3d(x, y, z, 0);
+                    squares += weight * weight;
+                }
+                (sum / squares.sqrt()) as f32
+            })
+            .collect()
+    })
 }
 
 fn seed_of(seed: &Seed) -> u32 {

@@ -9,6 +9,7 @@ use crate::error::{Error, Result};
 use crate::icc::to_srgb;
 use crate::lut::Lut3D;
 use crate::surface_maps::{SurfaceMap, SurfaceMaps};
+use crate::volume::Volume;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[non_exhaustive]
@@ -20,6 +21,7 @@ pub struct Camera {
     pub ortho_height: Option<f32>,
     pub near: f32,
     pub far: f32,
+    pub equirect: bool,
 }
 
 impl Default for Camera {
@@ -32,6 +34,7 @@ impl Default for Camera {
             ortho_height: None,
             near: 0.1,
             far: 100.0,
+            equirect: false,
         }
     }
 }
@@ -1468,6 +1471,7 @@ pub enum Object {
         opacity: f32,
         color: Vec3,
     },
+    Volume(Volume),
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]

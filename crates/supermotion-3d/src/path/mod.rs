@@ -49,6 +49,7 @@ pub(crate) fn check(scene: &Scene, settings: PathTrace) -> Result<()> {
             Object::Sprite { .. } => return refuse("Sprite3D"),
             Object::Reflector { .. } => return refuse("Reflector3D; use a metal plane"),
             Object::ContactShadows { .. } => return refuse("ContactShadows3D"),
+            Object::Volume(_) => return refuse("Volume3D"),
         };
         let shader = material.shader.as_ref().map(|shader| shader.surface);
         for (name, present) in [
