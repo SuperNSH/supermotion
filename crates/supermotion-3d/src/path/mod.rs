@@ -161,7 +161,7 @@ impl<'a> Tracer<'a> {
         let mut arrival = Arrival::Camera;
         let (mut scattered, mut interfaces) = (0, 0);
         let mut primary = true;
-        let (mut bent, mut transmitted) = (false, true);
+        let mut transmitted = true;
         let (mut focused, mut travelled) = (false, 0.0);
         loop {
             let hit = self.visible(&ray, near, reach, primary, random);
@@ -178,11 +178,8 @@ impl<'a> Tracer<'a> {
                 {
                     return Some((light + throughput * color, coverage));
                 }
-                if primary {
+                if transmitted {
                     return (light != Vec3::ZERO).then_some((light, 1.0));
-                }
-                if bent && self.lighting.sky_is_dark() && scattered == 0 && light == Vec3::ZERO {
-                    return None;
                 }
                 light += throughput * self.lighting.sky_radiance(ray.direction);
                 light += fill * self.lighting.matte_fill(ray.direction);
@@ -227,7 +224,6 @@ impl<'a> Tracer<'a> {
                         };
                         travelled += point.t;
                         ray = next;
-                        bent |= crossed;
                         focused |= crossed && point.solid && scattered > 0;
                         transmitted &= crossed || (point.solid && point.back);
                     }
