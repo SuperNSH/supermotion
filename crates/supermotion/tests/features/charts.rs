@@ -394,12 +394,6 @@ fn words_that_do_not_fit_a_word_cloud_are_reported() {
 }
 
 #[test]
-fn a_bubble_chart_takes_200_equal_values() {
-    let image = still("bubbles.tsx", Some(json!({ "values": vec![5; 200] })), 0).expect("renders");
-    assert!(red_count(&image) > 500, "the bubbles are drawn");
-}
-
-#[test]
 fn a_word_cloud_takes_200_words_that_mostly_do_not_fit() {
     for props in [
         json!({ "count": 200, "text": "extraordinarily long phrase ", "size": [960, 540] }),
@@ -408,6 +402,12 @@ fn a_word_cloud_takes_200_words_that_mostly_do_not_fit() {
     ] {
         still("cloud.tsx", Some(props), 0).expect("renders");
     }
+}
+
+#[test]
+fn a_bubble_chart_takes_200_equal_values() {
+    let image = still("bubbles.tsx", Some(json!({ "values": vec![5; 200] })), 0).expect("renders");
+    assert!(red_count(&image) > 500, "the bubbles are drawn");
 }
 
 #[test]

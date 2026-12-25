@@ -1516,12 +1516,12 @@ mod tests {
 
     #[test]
     fn find_answers_each_need_in_order() {
-        let found = answer("find", json!({ "needs": ["HDRI", "word cloud"], "limit": 2 }));
+        let found = answer("find", json!({ "needs": ["HDRI", "candlestick chart"], "limit": 2 }));
         assert_eq!(found["type"], "find");
         assert_eq!(found["results"][0]["need"], "HDRI");
         assert_eq!(found["results"][0]["terms"][0]["term"], "HDRI");
         assert_eq!(found["results"][0]["matches"].as_array().map(Vec::len), Some(2));
-        assert_eq!(found["results"][1]["unsupported"][0]["absent"], "word cloud");
+        assert_eq!(found["results"][1]["unsupported"][0]["absent"], "candlestick chart");
         assert_eq!(found["results"][1]["matches"], json!([]));
     }
 

@@ -367,7 +367,7 @@ files exists, nothing is written unless `--force` is given.
 
 ### `supermotion find <need> [--need NEED]... [--kind KIND] [--limit 3] [--json]` and `supermotion find --list`
 
-Say what you want in your own words, such as `supermotion find HDRI`, and get the components, settings, effects, commands or recipes for it, each with an example to paste. A technical word in the need is explained in one line. For some things supermotion does not do, such as a word cloud, the answer is `Not supported` with the nearest thing. The exit code is 1 when any need has no match, and 0 otherwise. `--list` prints every name with its one line.
+Say what you want in your own words, such as `supermotion find HDRI`, and get the components, settings, effects, commands or recipes for it, each with an example to paste. A technical word in the need is explained in one line. For some things supermotion does not do, such as a candlestick chart, the answer is `Not supported` with the nearest thing. The exit code is 1 when any need has no match, and 0 otherwise. `--list` prints every name with its one line.
 
 ### `supermotion show <name>... [--json]`
 
