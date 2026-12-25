@@ -125,6 +125,10 @@ function refusals(): void {
     () => contourLines(flat, BOX, { levels: [0], cell: 0.25 }),
     "contourLines: cells must be at most 250000, got 640000",
   );
+  refuses(
+    () => contourLines(flat, BOX, { levels: Array.from({ length: 21 }, () => 1), cell: 0.4 }),
+    "contourLines: cells x levels must be at most 5000000, got 5250000",
+  );
   refuses(() => contourLines(() => NaN, BOX, { levels: [0] }), "contourLines: value(0, 0) must be a finite number, got NaN");
   refuses(() => blobPaths([{ x: 0, y: 0, radius: 0 }], BOX), "blobPaths: balls[0].radius must be a positive number, got 0");
   refuses(() => voronoiCells([{ x: 1, y: 1 }, { x: 1, y: 1 }], BOX), "voronoiCells: points[1] repeats points[0]");

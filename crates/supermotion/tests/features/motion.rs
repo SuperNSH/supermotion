@@ -120,6 +120,7 @@ fn the_largest_inputs_finish_inside_one_call() {
         run(kind, "cells");
         run(kind, "edges");
     }
+    run("levels", "cells");
 }
 
 #[test]

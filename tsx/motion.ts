@@ -380,6 +380,7 @@ export function ballistic(age: number, options: { from?: Vec3; velocity: Vec3; g
 }
 
 const MAX_CONTOUR_CELLS = 250000;
+const MAX_CONTOUR_WORK = 5000000;
 const MAX_SITES = 2000;
 const MAX_ATTRACTOR_POINTS = 200000;
 
@@ -426,6 +427,14 @@ function marchingSquares({ columns, rows, x, y, samples }: ReturnType<typeof con
   for (let row = 0; row < rows; row++) {
     for (let column = 0; column < columns; column++) {
       const at = row * stride + column;
+      const above = samples[at] >= level;
+      if (
+        above === samples[at + 1] >= level &&
+        above === samples[at + stride] >= level &&
+        above === samples[at + stride + 1] >= level
+      ) {
+        continue;
+      }
       const corners = [samples[at], samples[at + 1], samples[at + stride + 1], samples[at + stride]];
       const edges = [2 * at, 2 * (at + 1) + 1, 2 * (at + stride), 2 * at + 1];
       const exits: number[] = [];
@@ -434,7 +443,6 @@ function marchingSquares({ columns, rows, x, y, samples }: ReturnType<typeof con
         const here = corners[side] >= level;
         if (here !== corners[(side + 1) % 4] >= level) (here ? exits : entries).push(side);
       }
-      if (exits.length === 0) continue;
       const joined = (corners[0] + corners[1] + corners[2] + corners[3]) / 4 >= level;
       for (const side of exits) {
         const to = exits.length === 1 ? entries[0] : (side + (joined ? 1 : 3)) % 4;
@@ -487,6 +495,10 @@ export function contourLines(
   if (levels.length === 0) throw new Error("contourLines: levels must hold at least one number, got none");
   levels.forEach((level, index) => requireFinite("contourLines", `levels[${index}]`, level));
   const grid = contourGrid("contourLines", value, box, cell);
+  const work = grid.columns * grid.rows * levels.length;
+  if (work > MAX_CONTOUR_WORK) {
+    throw new Error(`contourLines: cells x levels must be at most ${MAX_CONTOUR_WORK}, got ${work}`);
+  }
   return levels.map((level) => marchingSquares(grid, level));
 }
 

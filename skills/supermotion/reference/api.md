@@ -115,7 +115,7 @@ Types: `AbsoluteFillProps`, `AnimatedImageProps`, `AnimatedNode`, `AudioProps`, 
 | `streamline` | `(field, start, { steps, step, time? = 0 }) => PathData` | The line that follows a field's direction in x and y, `step` pixels at a time; stops where the field is still. At most 5000 steps. |
 | `ballistic` | `(age, { velocity, from?, gravity? = 0, drag? = 0 }) => Vec3` | Where a thrown point is after `age` seconds, for `Points3D`: `gravity` pulls toward -y, `drag` slows it. |
 | `drift` | `(velocity, acceleration, damping, age) => number` | The same motion along one axis. |
-| `contourLines` | `(value: (x, y) => number, box, { levels, cell? = 8 }) => PathData[]` | One path per level: where `value` crosses it, sampled every `cell` pixels. A line that leaves the box stays open; holes wind against outlines. At most 250000 cells. |
+| `contourLines` | `(value: (x, y) => number, box, { levels, cell? = 8 }) => PathData[]` | One path per level: where `value` crosses it, sampled every `cell` pixels. A line that leaves the box stays open; holes wind against outlines. At most 250000 cells, and 5000000 cells x levels. |
 | `blobPaths` | `(balls: { x, y, radius }[], box, { cell? = 8 }?) => PathData` | Merged liquid drops: close balls share one outline. A lone ball is a circle of its radius; an outline is closed at the box edge. |
 | `voronoiCells` | `(points, box) => PathData[]` | For each point the part of the box nearer to it than to any other, empty if none. Points must differ; at most 2000. |
 | `delaunayEdges` | `(points, box) => { a, b, distance }[]` | Index pairs whose cells share a side inside the box, so a pair that only meets outside the box is left out. |

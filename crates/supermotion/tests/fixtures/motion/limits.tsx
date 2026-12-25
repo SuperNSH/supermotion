@@ -1,5 +1,5 @@
 import { mount } from "nsh";
-import { AbsoluteFill, Composition, delaunayEdges, voronoiCells, type PathData } from "supermotion";
+import { AbsoluteFill, Composition, contourLines, delaunayEdges, voronoiCells, type PathData } from "supermotion";
 
 const BOX = { width: 1920, height: 1080 };
 
@@ -21,15 +21,21 @@ function area(path: PathData): number {
 }
 
 function Scene({ kind = "scattered", call = "cells" }: { kind?: string; call?: string }) {
-  const points = Array.from({ length: 2000 }, (_, i) => LAYOUTS[kind](i));
-  if (call === "cells") {
-    const cells = voronoiCells(points, BOX);
-    const filled = cells.reduce((sum, cell) => sum + area(cell), 0);
-    if (cells.length !== 2000 || Math.abs(filled - BOX.width * BOX.height) > 1) {
-      throw new Error(`motion limits: the cells fill the box once, got ${filled}`);
+  if (kind === "levels") {
+    const levels = Array.from({ length: 20 }, (_, i) => (i - 10) / 6);
+    const found = contourLines((x, y) => Math.sin(x / 40) + Math.cos(y / 40), { width: 500, height: 500 }, { levels, cell: 1 });
+    if (found.length !== 20) throw new Error("motion limits: one path per level");
+  } else {
+    const points = Array.from({ length: 2000 }, (_, i) => LAYOUTS[kind](i));
+    if (call === "cells") {
+      const cells = voronoiCells(points, BOX);
+      const filled = cells.reduce((sum, cell) => sum + area(cell), 0);
+      if (cells.length !== 2000 || Math.abs(filled - BOX.width * BOX.height) > 1) {
+        throw new Error(`motion limits: the cells fill the box once, got ${filled}`);
+      }
+    } else if (delaunayEdges(points, BOX).length < 1999) {
+      throw new Error("motion limits: the points are joined");
     }
-  } else if (delaunayEdges(points, BOX).length < 1999) {
-    throw new Error("motion limits: the points are joined");
   }
   return <AbsoluteFill />;
 }
