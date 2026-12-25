@@ -7,7 +7,7 @@ use std::{
         LazyLock,
         atomic::{AtomicUsize, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use crate::progress_lines::ProgressLines;
@@ -22,7 +22,7 @@ use crate::{
     exact::{ExactOptions, Server},
     find::{self, Finder},
     init::{Aspect, Style, Template, listing, scaffold_styled},
-    mcp,
+    mcp, pdf,
     prep::{self, Filter, SlowMode, Strength},
     registry, render, render_audio, render_frames, render_still, report, review, runner, scale_to, show, skill,
     timespec::{self, TimeList, TimePoint, TimeRange},
@@ -104,6 +104,8 @@ enum Cmd {
     Render(RenderArgs),
     /// Render one frame to a PNG, JPEG or WebP.
     Still(StillArgs),
+    /// Save chosen moments as a PDF handout: one page per time, each page the still at that time stored as JPEG.
+    Handout(HandoutArgs),
     /// Render a frame range to image files, each named by its composition frame (`frame-00000.png`).
     Frames(FramesArgs),
     /// Write a contact sheet of a composition's frames, each labelled with its frame number and time.
@@ -699,6 +701,38 @@ struct StillArgs {
     /// A Studio sidecar (<entry>.studio.json) whose layers for the still's composition paint over it.
     #[arg(long, value_name = "FILE")]
     studio: Option<PathBuf>,
+}
+
+#[derive(Args)]
+struct HandoutArgs {
+    /// The TSX entry: a file, or an app directory whose nsh.json names one.
+    entry: PathBuf,
+    #[command(flatten)]
+    remote: RemoteArgs,
+    /// The .pdf file to write.
+    #[arg(short = 'o', long = "out")]
+    output: PathBuf,
+    /// The moments, one page each, in this order: 120, 3.2s, 1:05.5, 50%, end, a <Sequence> scene (Intro, #2,
+    /// Intro[1]) or a scene offset (Intro@1.2s), separated by commas. A frame named twice gets one page.
+    #[arg(long)]
+    at: TimeList,
+    /// The composition id; defaults to the first registered one.
+    #[arg(long)]
+    composition: Option<String>,
+    /// Pixels per page point: 1 unless set. A higher value gives sharper pages of the same size.
+    #[arg(long)]
+    scale: Option<f32>,
+    /// A JSON object, or @file.json, merged over the composition's defaultProps.
+    #[arg(long)]
+    props: Option<String>,
+    /// JPEG quality of the pages, 1-100.
+    #[arg(long, default_value_t = 90, value_parser = clap::value_parser!(u8).range(1..=100))]
+    quality: u8,
+    /// Fall back to the system's installed fonts after the registered and bundled ones.
+    #[arg(long)]
+    system_fonts: bool,
+    #[arg(long, help = "Print one JSON object: the result or an error.")]
+    json: bool,
 }
 
 #[derive(Args)]
@@ -1485,7 +1519,13 @@ fn run_command(extensions: Extensions) -> ExitCode {
     let cancel = Cancel::new();
     let interruptible = matches!(
         cli.command,
-        Cmd::Render(_) | Cmd::Still(_) | Cmd::Frames(_) | Cmd::Preview(_) | Cmd::Batch(_) | Cmd::StudioHost(_)
+        Cmd::Render(_)
+            | Cmd::Still(_)
+            | Cmd::Handout(_)
+            | Cmd::Frames(_)
+            | Cmd::Preview(_)
+            | Cmd::Batch(_)
+            | Cmd::StudioHost(_)
     );
     if interruptible && let Err(error) = install_interrupt(cancel.clone()) {
         say!("supermotion: {error}");
@@ -1511,6 +1551,7 @@ fn command_json(command: &Cmd) -> bool {
         Cmd::Add(args) => args.json,
         Cmd::Render(args) => args.json,
         Cmd::Still(args) => args.json,
+        Cmd::Handout(args) => args.json,
         Cmd::Frames(args) => args.json,
         Cmd::Compositions(args) => args.json,
         Cmd::Inspect(args) => args.json,
@@ -1554,6 +1595,7 @@ fn entry_of(command: &Cmd) -> Option<&Path> {
     match command {
         Cmd::Render(args) => Some(&args.entry),
         Cmd::Still(args) => Some(&args.entry),
+        Cmd::Handout(args) => Some(&args.entry),
         Cmd::Frames(args) => Some(&args.entry),
         Cmd::Strip(args) => Some(&args.entry),
         Cmd::Check(args) => Some(&args.entry),
@@ -1655,6 +1697,7 @@ fn dispatch(command: Cmd, cancel: &Cancel, extensions: &Extensions) -> Result<Ex
         Cmd::Add(args) => run_add(args).map(|()| ExitCode::SUCCESS),
         Cmd::Render(args) => run_render(args, cancel, extensions).map(|()| ExitCode::SUCCESS),
         Cmd::Still(args) => run_still(args, cancel, extensions).map(|()| ExitCode::SUCCESS),
+        Cmd::Handout(args) => run_handout(args, cancel, extensions).map(|()| ExitCode::SUCCESS),
         Cmd::Frames(args) => run_frames(args, cancel, extensions).map(|()| ExitCode::SUCCESS),
         Cmd::Compositions(args) => run_compositions(args, extensions).map(|()| ExitCode::SUCCESS),
         Cmd::Inspect(args) => run_inspect(args, extensions).map(|()| ExitCode::SUCCESS),
@@ -2105,6 +2148,48 @@ fn run_still(args: StillArgs, cancel: &Cancel, extensions: &Extensions) -> Resul
                 id.label
             );
         }
+    }
+    Ok(())
+}
+
+fn run_handout(args: HandoutArgs, cancel: &Cancel, extensions: &Extensions) -> Result<(), Error> {
+    let started = Instant::now();
+    if !args.output.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("pdf")) {
+        return Err(Error::invalid(format!("a handout is written as .pdf; got {}", args.output.display())));
+    }
+    let scale = args.scale.unwrap_or(1.0);
+    let source = review_source(args.entry, args.composition, args.props.as_deref(), scale, None, extensions)?;
+    let frames = still_frames(&args.at, &source, None)?;
+    system_fonts_note(args.system_fonts);
+    let dir = tempfile::tempdir().map_err(|error| Error::io("creating a folder for the pages", error))?;
+    let mut job = StillJob::new(&source.entry, dir.path().join("page.jpg"));
+    job.cancel = cancel.clone();
+    job.extensions = extensions.clone();
+    job.composition = source.composition.clone();
+    job.scale = scale;
+    job.props = source.props.clone();
+    job.format = ImageFormat::Jpeg { quality: args.quality };
+    job.system_fonts = args.system_fonts;
+    let mut pages = Vec::with_capacity(frames.len());
+    for &frame in &frames {
+        job.frame = frame;
+        let summary = render_still(&job)?;
+        let jpeg = std::fs::read(&job.output)
+            .map_err(|error| Error::io(format!("reading {}", job.output.display()), error))?;
+        let points = |pixels: u32| f64::from(pixels) / f64::from(scale);
+        pages.push(pdf::Page {
+            jpeg,
+            pixels: (summary.width, summary.height),
+            points: (points(summary.width), points(summary.height)),
+        });
+    }
+    std::fs::write(&args.output, pdf::document(&pages))
+        .map_err(|error| Error::io(format!("writing {}", args.output.display()), error))?;
+    let seconds = started.elapsed().as_secs_f64();
+    if args.json {
+        report::emit(&report::handout(&args.output, &frames, seconds));
+    } else {
+        out!("{} - {} pages, in {seconds:.2}s", args.output.display(), pages.len());
     }
     Ok(())
 }
@@ -2960,6 +3045,7 @@ fn remote_access(command: &Cmd, cancel: &Cancel) -> Option<RemoteAccess> {
     let access = match command {
         Cmd::Render(args) => args.remote.access(),
         Cmd::Still(args) => args.remote.access(),
+        Cmd::Handout(args) => args.remote.access(),
         Cmd::Frames(args) => args.remote.access(),
         Cmd::Strip(args) => args.remote.access(),
         Cmd::Check(args) => args.remote.access(),
