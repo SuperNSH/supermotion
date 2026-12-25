@@ -810,6 +810,37 @@ fn a_flat_slab_passes_the_same_light_with_and_without_caustics() -> Result<()> {
 }
 
 #[test]
+fn glass_cut_into_touching_pieces_passes_the_same_caustic_light_as_one_piece() -> Result<()> {
+    let slab = |x: [f32; 2], z: [f32; 2]| -> Result<Object> {
+        let at = Vec3::new((x[0] + x[1]) * 0.5, 2.0, (z[0] + z[1]) * 0.5);
+        let size = [x[1] - x[0], 0.1, z[1] - z[0]];
+        Ok(object(primitive("box", &size)?, Mat4::from_translation(at), glass(0.1)))
+    };
+    let cuts: Vec<f32> =
+        (0..8).flat_map(|cut| [cut as f32 * 0.5 - 2.0, cut as f32 * 0.5 - 1.92]).chain([2.0]).collect();
+    let mut pieces = Vec::new();
+    for x in cuts.windows(2) {
+        for z in cuts.windows(2) {
+            pieces.push(slab([x[0], x[1]], [z[0], z[1]])?);
+        }
+    }
+    let lit = |body: Vec<Object>| -> Result<(f32, f32)> {
+        let mut scene = over_floor(slab([-2.0, 2.0], [-2.0, 2.0])?, true)?;
+        scene.objects.pop();
+        scene.objects.extend(body);
+        scene.camera.position = Vec3::new(0.0, 1.5, 0.01);
+        scene.camera.fov_y_degrees = 60.0;
+        let image = render(&scene, 64, 64, 4)?;
+        assert_eq!(image, render(&scene, 64, 64, 1)?);
+        Ok(mean_and_spread(&image, 0))
+    };
+    let ((whole, even), (cut, blotched)) = (lit(vec![slab([-2.0, 2.0], [-2.0, 2.0])?])?, lit(pieces)?);
+    let what = format!("whole {whole} spread {even}, cut {cut} spread {blotched}");
+    assert!((whole - cut).abs() < whole * 0.1 && blotched < even * 2.0, "{what}");
+    Ok(())
+}
+
+#[test]
 fn caustics_change_nothing_without_solid_glass() -> Result<()> {
     let mut scene = noisy_scene()?;
     scene.lights = vec![light(LightKind::Point, Vec3::new(-2.0, 2.0, 1.0), 4.0)];
