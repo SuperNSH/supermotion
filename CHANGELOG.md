@@ -51,6 +51,18 @@
 - `supermotion`: `prep slowmo|stabilize|denoise|deflicker|scenes` runs a slow ffmpeg filter over a clip once and saves a new clip, or the times of its cuts as JSON. `doctor` lists the filters it needs.
 - `supermotion`: `prep track` follows points through a clip and `useTrackedPoint` places a label or a blur patch on them.
 - `supermotion`: `still --scope waveform|parade|vectorscope|histogram` writes a graph of a frame's brightness or colour.
+- `supermotion`: a `<Sequence>`, `<Tex>` or `<If>` that is the only child of a `<Sequence>` is drawn when its time comes and goes when it ends; before, it was missing or stayed. A function child without a parameter is followed on every frame.
+- `supermotion`: compositions made by a `map` or a condition that is the only child of a fragment are registered once instead of failing as duplicates.
+- `supermotion`: a sound that would start before the `<Sequence>` around it shows, because of a negative `from` or an enclosing `trimBefore`, fails the render instead of being heard too early.
+- `supermotion`: shader transitions and shaders that read the backdrop are drawn in place inside a scaled or turned parent, and keep the outgoing scene inside a parent with opacity, a filter, a blend mode or a mask, so **pixels change** there. `dissolve`, `ripple`, `swirl` and `light-leak` no longer darken the page where the incoming scene is transparent.
+- `supermotion-3d`: skies and environment maps on the GPU have no coloured dots, point light shadows have no lit seams, and `dof` blurs see-through and glass surfaces by their own distance, so **pixels change** there. Sprites and points with `sizeAttenuation={false}` keep their share of the picture at any `--scale`.
+- `supermotion`: motion blur stays inside the clip: `Scene3D motionBlur` shortens its trail on the first and last frame, and `--motion-blur` draws the last frame sharp. Whole-number props that follow the frame, such as `grainSeed`, no longer fail under it.
+- `nsh-media`: a GIF in `<AnimatedImage>` shows each frame when it is due; at 30 fps every third one was a repeat.
+- `supermotion`: a `.wav`, `.mp3` or `.m4a` render is as long as the composition or the `--frames` range. `audio.loudness` measures the whole video with every encoder, and a range gets the gain of the full video.
+- `nsh-render`: `--encoder native` gets the same GPU frames as ffmpeg when a view blurs its backdrop; they could differ by one level.
+- `supermotion`: `check` no longer reports the letters of one text or the two scenes of a transition as overlapping.
+- `supermotion`: `init` names the entry in `nsh.json`, so `render <folder>` works on a new project. A folder without an entry gets an error that says how to add one.
+- `supermotion`: when `calculateMetadata` fails because of a prop the schema refuses, the error names the prop. A `<Layer matte>` object without `element`, `src` or `gradient` fails instead of drawing nothing.
 - `nsh-render`: the GPU renderer draws text in perspective as the CPU renderer does, so **pixels change** in tilted text on the GPU. On Linux it could differ from one render to the next.
 - `supermotion`: every push to `master` publishes its builds for the six desktop targets as the `latest` prerelease. `install.sh` and `install.ps1` take it with `SUPERMOTION_VERSION=latest`, and on their own while no versioned release exists.
 - `supermotion`: moved to NSH 0.11.0. `preview` needs `nsh` 0.11.0 or newer, and says so when it finds an older one.
