@@ -64,7 +64,7 @@ A joint is `{ type, a, b, anchorA?, anchorB? }`. `a` and `b` are body names (`"b
 
 ## Ragdolls and robot arms
 
-`multibody: true` on a `hinge`, `slider`, `ball` or `fixed` joint makes `b` a link that hangs from `a`. Such a chain cannot stretch or come apart, however heavy or fast it is. Use it for a ragdoll or an arm, with `limits` on hinges to stop elbows bending backwards.
+`multibody: true` on a `hinge`, `slider`, `ball` or `fixed` joint makes `b` a link that hangs from `a`. Such a chain cannot stretch or come apart, however heavy or fast it is, and otherwise swings as it would without `multibody`. Use it for a ragdoll or an arm, with `limits` on hinges to stop elbows bending backwards.
 
 The chain must be a tree: a body hangs from one parent at most, and a joint that closes a loop stays without `multibody`. `b` is dynamic with no `velocity` or `spin`; give those to the first body and the whole chain is thrown. Neither end takes a `release`, and `a` cannot be kinematic (tie a moving body to the chain with an ordinary joint).
 
