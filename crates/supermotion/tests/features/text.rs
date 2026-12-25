@@ -722,8 +722,7 @@ fn a_registered_emoji_font_colours_the_emoji_everywhere_text_is_drawn() {
     const FLAG: [bool; 3] = [true, false, true];
     const THUMB: [bool; 3] = [false, true, true];
     let everywhere = [FACE, HEART, FLAG, THUMB];
-    let renderers =
-        if crate::glossy::have_gpu() { vec![Renderer::Cpu, Renderer::Gpu] } else { vec![Renderer::Cpu] };
+    let renderers = if crate::glossy::have_gpu() { vec![Renderer::Cpu, Renderer::Gpu] } else { vec![Renderer::Cpu] };
     for renderer in renderers {
         for (place, emoji) in [
             ("Text", &everywhere[..]),

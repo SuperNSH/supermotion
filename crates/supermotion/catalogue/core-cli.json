@@ -651,7 +651,7 @@
     "name": "cli:fonts add",
     "kind": "cli",
     "one_line": "Downloads a Google Font's TrueType files into a folder with chosen weights and italics, and prints its licence location.",
-    "plain": ["download a google font", "add poppins to my video", "get a bold version of font", "install a new typeface", "make emoji look the same on every computer"],
+    "plain": ["download a google font", "add poppins to my video", "get a bold version of font", "install a new typeface", "same emoji on every computer"],
     "technical": ["google fonts", "font weights", "colour emoji font"],
     "related": ["cli:fonts", "cli:fonts list"],
     "example": "supermotion fonts add Inter --weights 400,700 --italic"
