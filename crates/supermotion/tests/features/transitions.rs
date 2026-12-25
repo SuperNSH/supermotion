@@ -551,6 +551,17 @@ fn an_echo_tunnel_that_cannot_be_drawn_fails_by_name() {
 }
 
 #[test]
+fn a_trail_with_an_element_as_its_child_fails_by_name() {
+    for (id, name) in
+        [("tunnel-element", "EchoTunnel"), ("trail-element", "Trail"), ("motion-blur-element", "MotionBlurTrail")]
+    {
+        let error = still(CAMERA, id, 0).expect_err(id).to_string();
+        let needle = format!("Error: {name}: children must be a function that returns the content");
+        assert!(error.contains(&needle), "{id}: {error}");
+    }
+}
+
+#[test]
 fn a_motion_blur_trail_centres_its_copies_on_the_frame() {
     let pixels = still_at(CAMERA, "motion-blur", 0);
     assert_colour(&pixels, 10, 70, WHITE, "the current position is fully covered");

@@ -228,7 +228,7 @@ export function Trail(props: TrailProps) {
   }
   if (!Number.isFinite(lag) || lag < 0) throw new Error(`Trail: lag must be a finite number of 0 or more, not ${lag}`);
   const body = props.children;
-  if (body === undefined) throw new Error("Trail: children must be a function that returns the content");
+  if (typeof body !== "function") throw new Error("Trail: children must be a function that returns the content");
   const copies = Array.from({ length: layers }, (_, index) => {
     const layer = layers - 1 - index;
     const shift = layer * lag;
@@ -256,7 +256,7 @@ export function EchoTunnel(props: EchoTunnelProps) {
   }
   if (!Number.isFinite(lag) || lag < 0) throw new Error(`EchoTunnel: lag must be a finite number of 0 or more, not ${lag}`);
   const body = props.children;
-  if (body === undefined) throw new Error("EchoTunnel: children must be a function that returns the content");
+  if (typeof body !== "function") throw new Error("EchoTunnel: children must be a function that returns the content");
   const style = (index: number): ViewStyle => {
     const scale = props.scale ?? 0.92;
     const rotate = props.rotate ?? 0;
@@ -293,7 +293,7 @@ export function MotionBlurTrail(props: MotionBlurTrailProps) {
     throw new Error(`MotionBlurTrail: shutterAngle must be above 0 and at most 360, not ${shutterAngle}`);
   }
   const body = props.children;
-  if (body === undefined) throw new Error("MotionBlurTrail: children must be a function that returns the content");
+  if (typeof body !== "function") throw new Error("MotionBlurTrail: children must be a function that returns the content");
   const offsets = Array.from({ length: samples }, (_, index) => (((index + 0.5) / samples - 0.5) * shutterAngle) / 360);
   const nearest = offsets.map((_, index) => index).sort((a, b) => Math.abs(offsets[a]) - Math.abs(offsets[b]) || a - b);
   const copies = nearest.map((index, rank) => (
