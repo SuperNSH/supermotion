@@ -136,6 +136,43 @@ fn the_gpu_renderer_matches_the_cpu_renderer_within_psnr_and_ssim() {
 }
 
 #[test]
+fn background_items_match_between_the_renderers_and_for_any_painter_count() {
+    if !have_gpu() {
+        return;
+    }
+    let items = [
+        ("BgGrid", include_str!("../../../registry/bg-grid/bg-grid.tsx")),
+        ("BgFloorGrid", include_str!("../../../registry/bg-floor-grid/bg-floor-grid.tsx")),
+        ("BgStreaks", include_str!("../../../registry/bg-streaks/bg-streaks.tsx")),
+        ("BgFlow", include_str!("../../../registry/bg-flow/bg-flow.tsx")),
+    ];
+    for (name, source) in items {
+        let dir = scratch("background");
+        let entry = dir.path().join("video.tsx");
+        std::fs::write(dir.path().join("item.tsx"), source).expect("the item");
+        let video = format!(
+            r#"import {{ mount }} from "nsh";
+import {{ Composition }} from "supermotion";
+import {{ {name} }} from "./item";
+mount(() => <Composition id="main" width={{320}} height={{180}} fps={{30}} durationInFrames={{8}} component={{() => <{name} />}} />);
+"#
+        );
+        std::fs::write(&entry, video).expect("the entry");
+        let entry = entry.to_str().expect("a UTF-8 path");
+        let cpu = png_frames_of(entry, Renderer::Cpu, dir.path());
+        let gpu = png_frames_of(entry, Renderer::Gpu, dir.path());
+        assert_eq!((cpu.len(), gpu.len()), (8, 8), "{name}");
+        for ((width, height, a), (_, _, b)) in cpu.iter().zip(&gpu) {
+            let channels = a.len() / (*width as usize * *height as usize);
+            let (db, similar) = (psnr(a, b), ssim(a, b, *width as usize, *height as usize, channels));
+            assert!(db >= 40.0 && similar >= 0.995, "{name}: {db:.2} dB, SSIM {similar:.5}");
+        }
+        let one = hashes_of(entry, Renderer::Gpu, 1, dir.path());
+        assert_eq!(one, hashes_of(entry, Renderer::Gpu, 4, dir.path()), "{name}");
+    }
+}
+
+#[test]
 fn a_terminal_replay_matches_between_the_renderers() {
     if !have_gpu() {
         return;
