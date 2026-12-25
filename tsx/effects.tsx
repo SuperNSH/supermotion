@@ -901,6 +901,34 @@ fn F.run(c: vec4f, uv: vec2f) -> vec4f {
 }
 `;
 
+const KUWAHARA_WGSL = `
+fn F.run(uv: vec2f) -> vec4f {
+  let r = i32(U.radius);
+  let count = f32((r + 1) * (r + 1));
+  var best = vec4f(0.0);
+  var least = 1e9;
+  for (var q = 0; q < 4; q++) {
+    let corner = vec2i(select(-r, 0, q % 2 == 1), select(-r, 0, q >= 2));
+    var sum = vec4f(0.0);
+    var squares = vec4f(0.0);
+    for (var y = 0; y <= r; y++) {
+      for (var x = 0; x <= r; x++) {
+        let s = fx_premul(sample_content(uv + vec2f(corner + vec2i(x, y)) / nsh.size));
+        sum += s;
+        squares += s * s;
+      }
+    }
+    let mean = sum / count;
+    let spread = dot(max(squares / count - mean * mean, vec4f(0.0)), vec4f(1.0));
+    if (spread < least) {
+      least = spread;
+      best = mean;
+    }
+  }
+  return fx_unpremul(best);
+}
+`;
+
 const INVERT_WGSL = `
 fn F.run(c: vec4f, uv: vec2f) -> vec4f {
   return vec4f(mix(c.rgb, vec3f(1.0) - c.rgb, U.amount), c.a);
@@ -1227,6 +1255,9 @@ fn F.run(c: vec4f, uv: vec2f) -> vec4f {
   },
   crosshatch(spacing: number = 8): Effect {
     return wgsl("color", CROSSHATCH_WGSL, [field("spacing", "f32", number("Fx.crosshatch", "spacing", spacing, 3, 1000))]);
+  },
+  kuwahara(radius: number = 4): Effect {
+    return wgsl("head", KUWAHARA_WGSL, [field("radius", "f32", integer("Fx.kuwahara", "radius", radius, 0, 8))]);
   },
   temperature(amount: number = 0.3): Effect {
     return wgsl(

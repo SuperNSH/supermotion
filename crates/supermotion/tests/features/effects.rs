@@ -1450,3 +1450,21 @@ fn a_crosshatch_draws_more_lines_where_it_is_darker() {
     assert!(grey > 1000 && black > grey * 3 / 2 && black < 6400, "black {black}, grey {grey}");
     refused("looks.tsx", "tight-hatch", "Fx.crosshatch: spacing");
 }
+
+#[test]
+fn a_kuwahara_flattens_a_speck_and_keeps_a_hard_edge() {
+    if !have_gpu() {
+        return;
+    }
+    let oil = shot("looks.tsx", "oil", 0);
+    for x in [150, 158, 159] {
+        assert_eq!(oil.at(x, 40), [0, 0, 0, 255], "black up to the edge at {x}");
+    }
+    for x in [160, 161, 170] {
+        assert_eq!(oil.at(x, 40), [255, 255, 255, 255], "white from the edge at {x}");
+    }
+    for (x, y) in [(60, 90), (61, 91)] {
+        assert!(oil.at(x, y)[0] < 40, "the speck is gone at ({x}, {y}): {:?}", oil.at(x, y));
+    }
+    refused("looks.tsx", "wide-oil", "Fx.kuwahara: radius");
+}

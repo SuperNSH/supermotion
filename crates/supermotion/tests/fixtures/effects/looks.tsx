@@ -26,11 +26,21 @@ function Swatches() {
 }
 
 
+function Speck() {
+  return (
+    <AbsoluteFill>
+      {block(160, 0, 160, 180, "#ffffff")}
+      {block(60, 90, 2, 2, "#ffffff")}
+    </AbsoluteFill>
+  );
+}
+
 const SHOTS: Record<string, readonly [() => ReturnType<typeof Tones>, () => readonly Effect[]]> = {
   "gradient-map": [Tones, () => [Fx.gradientMap(["#000080", "#ff0066", "#ffffff"])]],
   replace: [Swatches, () => [Fx.colorReplace({ from: "#c04040", to: "#4040c0" })]],
   "replace-exact": [Swatches, () => [Fx.colorReplace({ from: "#c04040", to: "#4040c0", tolerance: 0 })]],
   hatch: [Tones, () => [Fx.crosshatch()]],
+  oil: [Speck, () => [Fx.kuwahara(4)]],
 };
 
 const REFUSED: Record<string, () => Effect> = {
@@ -40,6 +50,7 @@ const REFUSED: Record<string, () => Effect> = {
   "wide-tolerance": () => Fx.colorReplace({ from: "#c04040", to: "#4040c0", tolerance: 2 }),
   "no-target": () => Fx.colorReplace({ from: "#c04040" } as { from: string; to: string }),
   "tight-hatch": () => Fx.crosshatch(1),
+  "wide-oil": () => Fx.kuwahara(9),
 };
 
 const shot = (id: string, content: () => ReturnType<typeof Tones>, chain: () => readonly Effect[]) => (
