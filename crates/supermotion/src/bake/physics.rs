@@ -24,6 +24,7 @@ mod soft;
 #[cfg(test)]
 mod soft_tests;
 mod space;
+mod stand_in;
 mod tear;
 mod vehicle;
 mod wind;

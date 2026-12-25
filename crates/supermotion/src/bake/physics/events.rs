@@ -9,7 +9,7 @@ use rapier3d::{
 use serde_json::Value;
 use supermotion_3d::bake::Event;
 
-use super::{number, refused};
+use super::{number, refused, stand_in::whole_mass};
 use crate::Error;
 
 const MAX_LIMIT: u64 = 20_000;
@@ -142,7 +142,7 @@ impl Contacts {
         };
         let inverse_mass = |collider: &Collider| {
             let body = &world.bodies[collider.parent()?];
-            body.is_dynamic().then(|| body.mass().recip())
+            body.is_dynamic().then(|| whole_mass(body).recip())
         };
         let pushed = pair.total_impulse_magnitude()
             * (inverse_mass(one).unwrap_or_default() + inverse_mass(two).unwrap_or_default());

@@ -142,8 +142,6 @@ fn loosen(multibody: &mut Multibody, bodies: &RigidBodySet) {
 
 pub(super) fn launch(world: &mut PhysicsWorld, joint: MultibodyJointHandle) {
     let Some((multibody, _)) = world.multibody_joints.get_mut(joint) else { return };
-    // why: rapier gives every turning multibody joint a damping of 0.1 N m s, which all but locks a light limb.
-    multibody.damping_mut().fill(0.0);
     multibody.forward_kinematics(&world.bodies, true);
     loosen(multibody, &world.bodies);
     let Some(root) = multibody.link(0).map(|link| &world.bodies[link.rigid_body_handle()]) else { return };

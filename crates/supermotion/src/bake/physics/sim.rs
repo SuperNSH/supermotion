@@ -17,6 +17,7 @@ use super::{
     events::Contacts,
     joints, refused,
     soft::Kind,
+    stand_in,
     tear::Pieces,
     wind::Air,
 };
@@ -33,6 +34,7 @@ pub(super) struct Sim<'a> {
     joints: Vec<usize>,
     chained: Vec<bool>,
     lines: Vec<ImpulseJointHandle>,
+    stand_ins: Vec<Option<RigidBodyHandle>>,
     soft: Vec<Pieces>,
     attachments: Vec<(usize, u32, usize)>,
     hanging: Vec<Option<MultibodyJointHandle>>,
@@ -47,10 +49,11 @@ impl<'a> Sim<'a> {
         world.gravity = scene.gravity;
         world.integration_parameters.dt = 1.0 / scene.rate as f32;
         if scene.ground {
-            world.insert_collider(ColliderBuilder::new(SharedShape::halfspace(Vector::Y)), None);
+            let ground = ColliderBuilder::new(SharedShape::halfspace(Vector::Y));
+            world.insert_collider(ground.collision_groups(stand_in::RIGID), None);
         }
         for wall in &scene.walls {
-            world.insert_collider(wall.clone(), None);
+            world.insert_collider(wall.clone().collision_groups(stand_in::RIGID), None);
         }
         let bodies: Vec<_> = scene
             .groups
@@ -89,6 +92,7 @@ impl<'a> Sim<'a> {
             fps,
             world,
             handles: vec![None; bodies.len()],
+            stand_ins: vec![None; bodies.len()],
             hanging: vec![None; bodies.len()],
             car: None,
             bodies,
@@ -138,6 +142,7 @@ impl<'a> Sim<'a> {
                 .density(group.density)
                 .friction(group.friction)
                 .restitution(group.restitution)
+                .collision_groups(stand_in::RIGID)
                 .user_data(index as u128 + 1);
             if let Some(radius) = group.disc {
                 // why: rapier only has a ball for a round flat body, whose 3D mass is not a disc's.
@@ -145,7 +150,13 @@ impl<'a> Sim<'a> {
                 let inertia = Vector::splat(0.5 * mass * radius * radius);
                 collider = collider.mass_properties(MassProperties::new(Vector::ZERO, mass, inertia));
             }
-            self.handles[index] = Some(self.world.insert(builder, collider).0);
+            if self.chained[index] && group.kind.is_dynamic() && !self.scene.soft.is_empty() {
+                let [link, stand_in] = stand_in::insert(&mut self.world, builder, collider, group.density);
+                self.handles[index] = Some(link);
+                self.stand_ins[index] = Some(stand_in);
+            } else {
+                self.handles[index] = Some(self.world.insert(builder, collider).0);
+            }
         }
         let mut waiting = Vec::new();
         let mut hung = Vec::new();
@@ -310,7 +321,7 @@ impl<'a> Sim<'a> {
         let Some(vehicle) = &self.scene.vehicle else { return };
         let Some(chassis) = self.handles[vehicle.chassis] else { return };
         let frame = self.frame_of(self.step);
-        let car = self.car.get_or_insert_with(|| vehicle.controller(chassis));
+        let car = self.car.get_or_insert_with(|| vehicle.controller(chassis, &self.world.bodies[chassis]));
         vehicle.drive(car, &mut self.world, frame);
     }
 
@@ -371,7 +382,8 @@ impl<'a> Sim<'a> {
             move |(index, handle)| {
                 let pose = *self.world.bodies[handle].position();
                 let finite = pose.translation.is_finite() && pose.rotation.is_finite();
-                if lost.contains(&handle) || !finite {
+                let half_lost = self.stand_ins[index].is_some_and(|stand_in| lost.contains(&stand_in));
+                if lost.contains(&handle) || half_lost || !finite {
                     let (group, item, _) = self.bodies[index];
                     return Err(refused(format!(
                         "body {}[{item}] left the finite range at {:.1} s; lower the speed or raise stepsPerSecond",

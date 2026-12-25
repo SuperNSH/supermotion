@@ -5,7 +5,7 @@ use rapier3d::{
 use serde_json::{Map, Value};
 use supermotion_3d::noise::{FieldSpec, Seed, field};
 
-use super::{refused, soft::Kind};
+use super::{refused, soft::Kind, stand_in::whole_mass};
 use crate::Error;
 
 pub(super) struct Air<'a> {
@@ -33,7 +33,7 @@ impl Air<'_> {
 
     pub(super) fn push(&self, body: &mut RigidBody, drag: f32) {
         let pull = (self.at(body.center_of_mass()) - body.linvel()) * drag;
-        let force = self.settled(pull, drag, body.mass());
+        let force = self.settled(pull, drag, whole_mass(body));
         body.reset_forces(false);
         body.add_force(force, true);
     }

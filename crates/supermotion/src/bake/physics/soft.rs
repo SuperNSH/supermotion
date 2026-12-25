@@ -5,7 +5,7 @@ use rapier3d::{
 };
 use serde_json::{Map, Value};
 
-use super::{Group, above_zero, joints, refused, space, space::Space, vector};
+use super::{Group, above_zero, joints, refused, space, space::Space, stand_in, vector};
 use crate::Error;
 
 const KINDS: [Kind; 4] = [Kind::Cloth, Kind::Rope, Kind::Jelly, Kind::Balloon];
@@ -236,7 +236,9 @@ fn one(name: &str, kind: Kind, value: &Value, groups: &[Group], particles: &mut 
         tear_strain: tear,
         ..SoftBodyMaterial::uniform(firm)
     });
-    builder.collider_template = Some(ColliderBuilder::ball(0.05).density(0.0).friction(from_zero("friction", 0.5)?));
+    builder.collider_template = Some(
+        ColliderBuilder::ball(0.05).density(0.0).friction(from_zero("friction", 0.5)?).collision_groups(stand_in::SOFT),
+    );
     let entries = |field: &str| match fields.get(field) {
         None => Ok(&[] as &[Value]),
         Some(value) => {

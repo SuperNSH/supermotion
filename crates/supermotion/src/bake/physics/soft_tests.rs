@@ -163,6 +163,78 @@ fn an_attachment_waits_for_a_body_that_starts_later() {
     assert!(drift < 0.05, "{drift}");
 }
 
+fn arm_scene(joint: &str, multibody: bool) -> Value {
+    json!({ "ground": true, "bodies": {
+        "base": { "shape": "box", "size": [0.3, 0.3, 0.3], "type": "fixed", "positions": [-1, 2, 0] },
+        "arm": { "shape": "box", "size": [1.6, 0.12, 0.5], "positions": [0, 2, 0] },
+    }, "joints": [{ "type": joint, "a": "base", "b": "arm", "anchorA": [0.15, 0, 0], "anchorB": [-0.85, 0, 0],
+                    "multibody": multibody }] })
+}
+
+#[test]
+fn soft_bodies_land_on_a_link_of_a_chain() {
+    let mut spec = arm_scene("fixed", true);
+    spec["jelly"] = json!({ "cube": { "size": [0.4, 0.4, 0.4], "position": [0.45, 2.5, 0] } });
+    spec["balloon"] = json!({ "ball": { "radius": 0.2, "position": [-0.45, 2.5, 0] } });
+    spec["cloth"] = json!({ "sheet": { "size": [0.3, 0.3], "position": [0, 2.3, 0], "rotation": [-90, 0, 0],
+        "segments": [6, 6] } });
+    let bake = soft(spec, 60);
+    for name in ["cube", "ball", "sheet"] {
+        let bottom = lowest(&points(&bake, name, 59));
+        assert!(bottom > 2.0, "{name} fell through the arm to {bottom}");
+    }
+}
+
+#[test]
+fn a_falling_limb_is_caught_by_a_cloth() {
+    let limb = |y: f64| json!({ "shape": "box", "size": [0.2, 0.4, 0.2], "positions": [0, y, 0] });
+    let bake = soft(
+        json!({ "ground": true,
+            "cloth": { "net": { "size": [2, 2], "position": [0, 1, 0], "rotation": [-90, 0, 0], "segments": [16, 16],
+                "pins": ["left", "right", "top", "bottom"] } },
+            "bodies": { "body": limb(1.9), "leg": limb(1.45) },
+            "joints": [{ "type": "hinge", "a": "body", "b": "leg", "anchorA": [0, -0.225, 0], "anchorB": [0, 0.225, 0],
+                         "multibody": true }],
+        }),
+        90,
+    );
+    for name in ["body", "leg"] {
+        let at = bake.pose(bake.track(name).expect("a track"), 0, 89.0).expect("a pose").position;
+        assert!(at[1] > 0.6, "{name} fell through the net to {at:?}");
+    }
+}
+
+#[test]
+fn a_cloth_far_away_leaves_a_chain_and_a_car_alone() {
+    let wheels: Vec<Value> = [-0.75, 0.75]
+        .iter()
+        .flat_map(|x| [-0.65, 0.65].map(|z| json!({ "position": [x, -0.1, z], "radius": 0.3 })))
+        .collect();
+    let mut spec = json!({ "ground": true, "wind": [{ "type": "wind", "x": 1, "y": 0 }], "bodies": {
+        "base": { "shape": "sphere", "radius": 0.1, "type": "fixed", "positions": [0, 3, 0] },
+        "one": { "shape": "box", "size": [0.5, 0.1, 0.3], "positions": [0.3, 3, 0], "drag": 0.01 },
+        "two": { "shape": "box", "size": [0.5, 0.1, 0.3], "positions": [0.85, 3, 0], "drag": 0.01 },
+        "car": { "shape": "box", "size": [2, 0.4, 1.1], "positions": [-4, 0.8, 5], "density": 100 },
+        "mast": { "shape": "box", "size": [0.1, 1, 0.1], "positions": [-4, 1.55, 5], "density": 100 },
+    }, "joints": [
+        { "type": "ball", "a": "base", "b": "one", "anchorB": [-0.3, 0, 0], "multibody": true },
+        { "type": "ball", "a": "one", "b": "two", "anchorA": [0.275, 0, 0], "anchorB": [-0.275, 0, 0], "multibody": true },
+        { "type": "fixed", "a": "car", "b": "mast", "anchorA": [0, 0.25, 0], "anchorB": [0, -0.5, 0], "multibody": true },
+    ], "vehicle": { "chassis": "car", "wheels": wheels, "throttle": [{ "frame": 0, "value": 2.5 }] } });
+    let alone = soft(spec.clone(), 60);
+    spec["cloth"] =
+        json!({ "far": { "size": [0.4, 0.4], "position": [20, 1.5, 0], "segments": [2, 2], "pins": ["top"] } });
+    let beside = soft(spec, 60);
+    for name in ["one", "two", "car", "mast"] {
+        for frame in 0..60 {
+            let [a, b] = [&beside, &alone].map(|bake| {
+                bake.pose(bake.track(name).expect("a track"), 0, f64::from(frame)).expect("a pose").position
+            });
+            assert!(distance(a, b) < 0.03, "{name} at {frame}: {a:?} against {b:?}");
+        }
+    }
+}
+
 #[test]
 fn a_jelly_squashes_when_it_lands_and_springs_back() {
     let bake = soft(json!({ "ground": true, "jelly": { "cube": { "size": [1, 1, 1], "position": [0, 1.5, 0] } } }), 90);
