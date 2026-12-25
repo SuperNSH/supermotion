@@ -1,8 +1,16 @@
 use std::path::{Path, PathBuf};
 
-use supermotion::{FramesJob, Renderer, render_frames};
+use supermotion::{Error, FramesJob, Renderer, render_frames};
 
 fn frames(source: &str, workers: usize, renderer: Renderer) -> Vec<Vec<u8>> {
+    frames_at(source, workers, renderer, 1.0)
+}
+
+fn frames_at(source: &str, workers: usize, renderer: Renderer, scale: f32) -> Vec<Vec<u8>> {
+    try_frames_at(source, workers, renderer, scale).expect("renders")
+}
+
+fn try_frames_at(source: &str, workers: usize, renderer: Renderer, scale: f32) -> Result<Vec<Vec<u8>>, Error> {
     let dir = tempfile::tempdir().expect("a temp dir");
     let entry = dir.path().join("video.tsx");
     std::fs::write(&entry, source).expect("writes the composition");
@@ -11,11 +19,12 @@ fn frames(source: &str, workers: usize, renderer: Renderer) -> Vec<Vec<u8>> {
     job.composition = Some("Video".to_owned());
     job.renderer = renderer;
     job.concurrency = Some(workers);
-    render_frames(&job, |_| {}).expect("renders");
+    job.scale = scale;
+    render_frames(&job, |_| {})?;
     let mut files: Vec<PathBuf> =
         std::fs::read_dir(out.path()).expect("the frames").map(|entry| entry.expect("a frame").path()).collect();
     files.sort();
-    files.iter().map(|path| decode(path)).collect()
+    Ok(files.iter().map(|path| decode(path)).collect())
 }
 
 fn decode(path: &Path) -> Vec<u8> {
@@ -99,6 +108,27 @@ fn a_lens_flare_behind_an_orthographic_camera_is_not_drawn() {
 }
 
 #[test]
+fn a_lens_flare_covers_the_same_share_of_the_picture_at_any_scale() {
+    let source = video(
+        r##"<Scene3D width={96} height={96} camera={camera} background="#000000" environment="none" toneMapping="linear"><LensFlare3D light={[1, 0.6, 0]} camera={camera} width={96} height={96} /></Scene3D>"##,
+    );
+    let gpu = nsh_render::SharedGpuContext::get().and_then(|shared| shared.ganesh_available()).is_ok();
+    let renderers = [Renderer::Cpu, Renderer::Gpu];
+    for renderer in renderers.into_iter().filter(|renderer| gpu || *renderer == Renderer::Cpu) {
+        let share = |scale: f32| {
+            let picture = frames_at(&source, 1, renderer, scale).remove(0);
+            let pixels = picture.as_chunks::<4>().0;
+            pixels.iter().filter(|pixel| pixel[0] > 40).count() as f32 / pixels.len() as f32
+        };
+        let full = share(1.0);
+        for scale in [0.5, 2.0] {
+            let got = share(scale);
+            assert!((got - full).abs() < 0.01, "{renderer:?} at scale {scale}: {got} of the picture, not {full}");
+        }
+    }
+}
+
+#[test]
 fn a_moving_lens_flare_is_the_same_at_any_worker_count() {
     let light = "() => [1 - frame() * 0.5, 0.6, 0]";
     let one = flare(light, "", 1);
@@ -135,4 +165,23 @@ fn textures_flare_and_lens_look_the_same_on_the_gpu() {
     let difference: u64 = cpu[0].iter().zip(&gpu[0]).map(|(&a, &b)| u64::from(a.abs_diff(b))).sum();
     let mean = difference as f64 / cpu[0].len() as f64;
     assert!(mean < 2.0, "{mean}");
+}
+
+#[test]
+fn a_360_scene_refuses_motion_blur_on_a_frame_where_nothing_moves() {
+    let still = |blur: &str, renderer: Renderer| {
+        let source = video(&format!(
+            r##"<Scene3D width={{96}} height={{48}} camera={{{{ ...camera, projection: "equirect" }}}} motionBlur={{{blur}}}><Mesh geometry="box" /></Scene3D>"##
+        ));
+        try_frames_at(&source, 1, renderer, 1.0).map(|frames| frames.len())
+    };
+    let gpu = nsh_render::SharedGpuContext::get().and_then(|shared| shared.ganesh_available()).is_ok();
+    let renderers = [Renderer::Cpu, Renderer::Gpu];
+    for renderer in renderers.into_iter().filter(|renderer| gpu || *renderer == Renderer::Cpu) {
+        let error = still("{ samples: 4 }", renderer).expect_err("a still 360 frame took motionBlur").to_string();
+        assert!(error.contains("camera projection equirect does not take motionBlur"), "{renderer:?}: {error}");
+        for off in ["null", "{ samples: 1 }", "{ shutterAngle: 0 }"] {
+            assert!(still(off, renderer).is_ok(), "{renderer:?}: motionBlur {off} blurs nothing");
+        }
+    }
 }

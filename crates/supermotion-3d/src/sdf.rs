@@ -1902,7 +1902,7 @@ pub fn sdf_to_mesh(node: &SdfNode, options: SdfOptions) -> Result<Mesh> {
     refine_color_seams(&compiled, grad_eps, cell, &mut positions, &mut normals, &mut colors, &mut indices);
 
     let uvs = vec![Vec2::ZERO; positions.len()];
-    let mesh = Mesh { positions, normals, uvs, uvs1: Vec::new(), colors, indices };
+    let mesh = Mesh { positions, normals, uvs, colors, indices, ..Mesh::default() };
     mesh.check()?;
     Ok(mesh)
 }

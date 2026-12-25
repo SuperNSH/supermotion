@@ -33,6 +33,7 @@ use crate::scene::{
 use crate::shade::project;
 use crate::shadow::{self, DepthBias, MAX_LAYERS};
 use crate::surface_maps::SurfaceMap;
+use crate::world::distance_in_front;
 
 mod lens;
 mod rays;
@@ -40,7 +41,7 @@ mod volume;
 
 const LIGHT_BYTES: usize = 96;
 const SHADOW_LAYER_BYTES: u64 = 64;
-const FRAME_HEAD_BYTES: usize = 64 + 16 + 16 + 16 * 9 + 16 + 16 + 16 + 16;
+const FRAME_HEAD_BYTES: usize = 64 + 16 + 16 + 16 * 9 + 16 + 16 + 16 + 16 + 16;
 const SHADOWS_OFFSET: usize = FRAME_HEAD_BYTES;
 const LIGHTS_OFFSET: usize = SHADOWS_OFFSET + 96 * MAX_LAYERS;
 const FRAME_BYTES: usize = LIGHTS_OFFSET + LIGHT_BYTES * MAX_LIGHTS;
@@ -244,6 +245,8 @@ enum PipelineKind {
     AdditiveInstanced,
     AdditiveNoDepth,
     ShadowCatcher,
+    Focus,
+    FocusNoDepth,
     CustomOpaque,
     CustomTransparent,
     CustomAdditive,
@@ -267,6 +270,16 @@ impl PipelineKind {
         )
     }
 
+    fn is_layer(self) -> bool {
+        let additive =
+            matches!(self, Self::Additive | Self::AdditiveInstanced | Self::AdditiveNoDepth | Self::CustomAdditive);
+        self.is_transparent() && !additive
+    }
+
+    fn focus(self) -> Self {
+        if self == Self::TransparentNoDepth { Self::FocusNoDepth } else { Self::Focus }
+    }
+
     fn sort_key(self) -> u8 {
         self as u8
     }
@@ -287,6 +300,7 @@ struct CustomPipelineKey {
 enum CustomPass {
     Scene,
     Reflection,
+    Focus,
     Shadow { clipped: bool },
 }
 
@@ -360,7 +374,8 @@ struct Lane {
     bloom_groups: FxHashMap<BloomGroupKey, [wgpu::BindGroup; 3]>,
     accum_bloom_groups: FxHashMap<AccumBloomGroupKey, [wgpu::BindGroup; 3]>,
     down_bright_groups: FxHashMap<(u32, u32, u32, bool), wgpu::BindGroup>,
-    dof_groups: FxHashMap<(u32, u32, u32), wgpu::BindGroup>,
+    dof_groups: FxHashMap<((u32, u32, u32), bool), wgpu::BindGroup>,
+    focus_layers: Option<((u32, u32, u32), FocusLayers)>,
     transmission: Option<TransmissionCache>,
     reflect_slots: Vec<ReflectSlot>,
     contact_slots: Vec<ContactSlot>,
@@ -384,6 +399,12 @@ struct Targets {
     radiance: wgpu::TextureView,
     multisampled: Option<wgpu::TextureView>,
     depth: wgpu::TextureView,
+}
+
+#[derive(Clone)]
+struct FocusLayers {
+    resolved: wgpu::TextureView,
+    multisampled: Option<wgpu::TextureView>,
 }
 
 #[derive(Clone)]
@@ -530,7 +551,9 @@ struct PreparedFrame {
     reflect_pipelines: FxHashMap<PipelineKind, wgpu::RenderPipeline>,
     custom_pipelines: Vec<wgpu::RenderPipeline>,
     custom_reflect_pipelines: Vec<Option<wgpu::RenderPipeline>>,
+    custom_focus_pipelines: Vec<Option<wgpu::RenderPipeline>>,
     custom_shadow_pipelines: FxHashMap<(usize, bool), wgpu::RenderPipeline>,
+    layered: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -724,6 +747,7 @@ impl GpuRenderer {
                 entry(1, fragment, filtered),
                 entry(2, fragment, filtering_sampler),
                 entry(3, fragment, depth_1x),
+                entry(4, fragment, filtered),
             ],
         });
         let contact_layouts = [(1, depth_1x), (2, filtered)].map(|(binding, source)| {
@@ -1768,6 +1792,7 @@ impl GpuRenderer {
 
     fn prepare(&self, scene: &Scene, (width, height): (u32, u32), samples: u32, factor: u32) -> Result<PreparedFrame> {
         let camera = scene.camera;
+        let layout_height = scene.layout_height.unwrap_or(height as f32);
         let view = Mat4::look_at_rh(camera.position, camera.target, camera_up(&camera));
         let projection = camera.projection(width as f32 / height as f32);
         let view_projection = projection * view;
@@ -2376,7 +2401,7 @@ impl GpuRenderer {
                     let index = world.material(&material, Mat4::IDENTITY);
                     point_quads(
                         &camera,
-                        height as f32,
+                        layout_height,
                         positions,
                         colors,
                         sizes,
@@ -2402,7 +2427,7 @@ impl GpuRenderer {
                     let index = world.material(&material, Mat4::IDENTITY);
                     sprite_quad(
                         &camera,
-                        height as f32,
+                        layout_height,
                         *position,
                         *size,
                         *center,
@@ -2708,7 +2733,27 @@ impl GpuRenderer {
                 }
             })
             .collect();
-        let dof = scene.dof.filter(Dof::is_active).map(|dof| dof_uniform(dof, &camera, (height * factor) as f32));
+        let mut custom_focus_pipelines: Vec<Option<wgpu::RenderPipeline>> = vec![None; custom_pipelines.len()];
+        let active_dof = scene.dof.filter(Dof::is_active);
+        let layers: Vec<&PreparedDraw> =
+            draws.iter().filter(|draw| active_dof.is_some() && draw.pipeline.is_layer()).collect();
+        if !layers.is_empty() {
+            let mut cache = self.cache_write();
+            for draw in &layers {
+                if let Some((idx, _)) = draw.custom {
+                    if custom_focus_pipelines[idx].is_none() {
+                        let (key, shader) = custom_shaders[idx];
+                        let key = CustomPipelineKey { pass: CustomPass::Focus, ..key };
+                        custom_focus_pipelines[idx] = Some(cache.custom_pipeline(self, key, shader)?);
+                    }
+                    continue;
+                }
+                let kind = draw.pipeline.focus();
+                pipelines.entry(kind).or_insert_with(|| cache.pipeline(self, samples, kind));
+            }
+        }
+        let layered = !layers.is_empty();
+        let dof = active_dof.map(|dof| dof_uniform(dof, &camera, (height * factor) as f32, layered));
         let bloom = self.prepare_bloom(scene, (width, height), factor);
         let rays = scene.god_rays.map(|rays| {
             let beam = Beam::new(rays, &camera, view_projection, width as f32 / height as f32);
@@ -2763,7 +2808,9 @@ impl GpuRenderer {
             reflect_pipelines,
             custom_pipelines,
             custom_reflect_pipelines,
+            custom_focus_pipelines,
             custom_shadow_pipelines,
+            layered,
         })
     }
 
@@ -3473,6 +3520,56 @@ impl GpuRenderer {
                 }
             }
         }
+        let layers = prepared.layered.then(|| lane.focus_layers(&self.device, target_key));
+        if let (Some(layers), Some(default_group)) = (&layers, &default_group) {
+            let (view, resolve_target, store) = match &layers.multisampled {
+                Some(view) => (view, Some(&layers.resolved), wgpu::StoreOp::Discard),
+                None => (&layers.resolved, None, wgpu::StoreOp::Store),
+            };
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("supermotion-3d focus"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view,
+                    depth_slice: None,
+                    resolve_target,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &depth,
+                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_bind_group(0, &frame_group, &[]);
+            let mut bound_mesh: Option<usize> = None;
+            for (draw, group) in prepared.draws.iter().zip(&draw_groups).filter(|(draw, _)| draw.pipeline.is_layer()) {
+                let unseen = |[min, max]: [Vec3; 2]| !aabb_in_frustum(&camera_frustum, min, max);
+                if draw.world_bounds.is_some_and(unseen) {
+                    continue;
+                }
+                let custom = draw
+                    .custom
+                    .and_then(|(idx, offset)| Some((prepared.custom_focus_pipelines[idx].as_ref()?, offset)));
+                if let (Some((pipeline, offset)), Some(shader_group)) = (custom, shader_group.as_ref()) {
+                    pass.set_pipeline(pipeline);
+                    pass.set_bind_group(2, shader_group, &[offset]);
+                } else {
+                    pass.set_pipeline(&prepared.pipelines[&draw.pipeline.focus()]);
+                }
+                record(
+                    &mut pass,
+                    draw,
+                    group.as_ref().unwrap_or(default_group),
+                    world_buffer.as_ref(),
+                    instance_buffer.as_ref(),
+                    draw.draw_offset,
+                    &mut bound_mesh,
+                );
+            }
+        }
         lane.frame_draw_groups = draw_groups;
         let full_size = (width * factor, height * factor);
         let mut resolved_depth_1x: Option<wgpu::TextureView> = None;
@@ -3549,7 +3646,8 @@ impl GpuRenderer {
             let dof_buf = lane.dof_buffer(&self.device).clone();
             self.queue.write_buffer(&dof_buf, 0, dof_bytes);
             let dof_view = lane.dof_radiance(&self.device, full_size);
-            let dof_group = lane.dof_group(self, target_key, &radiance_view, &depth_1x);
+            let layers = layers.as_ref().map_or(&self.no_glow, |layers| &layers.resolved);
+            let dof_group = lane.dof_group(self, (target_key, prepared.layered), &radiance_view, &depth_1x, layers);
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("supermotion-3d dof"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -3762,11 +3860,23 @@ impl GpuRenderer {
                 false,
                 Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
             ),
+            PipelineKind::Focus | PipelineKind::FocusNoDepth => (
+                "vs_main",
+                vertex_layout(),
+                false,
+                "fs_focus",
+                None,
+                false,
+                Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+            ),
             PipelineKind::CustomOpaque | PipelineKind::CustomTransparent | PipelineKind::CustomAdditive => {
                 unreachable!("custom shader materials compile their own pipeline")
             }
         };
-        let depth_test = !matches!(kind, PipelineKind::TransparentNoDepth | PipelineKind::AdditiveNoDepth);
+        let depth_test = !matches!(
+            kind,
+            PipelineKind::TransparentNoDepth | PipelineKind::AdditiveNoDepth | PipelineKind::FocusNoDepth
+        );
         let buffers_single = [Some(v_layout.clone())];
         let buffers_instanced = [Some(v_layout), Some(instance_vertex_layout())];
         let buffers: &[Option<wgpu::VertexBufferLayout<'_>>] =
@@ -3832,13 +3942,13 @@ impl GpuRenderer {
         let radiance = [Some(wgpu::ColorTargetState { format: RADIANCE, blend, write_mask: wgpu::ColorWrites::ALL })];
         let shaded = wgpu::FragmentState {
             module: &module,
-            entry_point: Some("nsh_fs_custom"),
+            entry_point: Some(if key.pass == CustomPass::Focus { "nsh_fs_focus" } else { "nsh_fs_custom" }),
             compilation_options: Default::default(),
             targets: &radiance,
         };
         let depth_write = !key.transparent && key.blending != Blending::Additive;
         let (layout, vs_entries, fragment, depth_write) = match key.pass {
-            CustomPass::Scene | CustomPass::Reflection => {
+            CustomPass::Scene | CustomPass::Reflection | CustomPass::Focus => {
                 (&self.custom_pipeline_layout, ["nsh_vs_main", "nsh_vs_instanced"], Some(shaded), depth_write)
             }
             CustomPass::Shadow { clipped } => {
@@ -4119,6 +4229,11 @@ fn surface_hook(input: VertexOut, normal: vec3f, front: bool, s: Surface) -> Sur
 fn nsh_fs_custom(input: VertexOut, @builtin(front_facing) front_facing: bool) -> @location(0) vec4f {
     return shade_main(input, front_facing).out;
 }
+
+@fragment
+fn nsh_fs_focus(input: VertexOut, @builtin(front_facing) front_facing: bool) -> @location(0) vec4f {
+    return focus_layer(shade_main(input, front_facing).out.w, input.clip, frame.lens);
+}
 "#,
     );
     out
@@ -4139,6 +4254,7 @@ fn compose_custom_wgsl(shader: &ShaderMaterial) -> String {
     fog: vec4f,
     fog_params: vec4f,
     reflect_clip: vec4f,
+    lens: vec4f,
 }
 
 struct nsh_Draw {
@@ -4403,8 +4519,7 @@ fn nsh_vs_instanced(vertex: nsh_VertexIn, inst: nsh_InstanceIn) -> nsh_VertexOut
     out.push_str(
         r#"
 
-@fragment
-fn nsh_fs_custom(input: nsh_VertexOut, @builtin(front_facing) front_facing: bool) -> @location(0) vec4f {
+fn nsh_shade(input: nsh_VertexOut, front_facing: bool) -> vec4f {
     let wireframe = nsh_draw.flags.y != 0u;
     if wireframe {
         let edges = vec3f(
@@ -4454,6 +4569,22 @@ fn nsh_fs_custom(input: nsh_VertexOut, @builtin(front_facing) front_facing: bool
         return vec4f(0.0);
     }
     return vec4f(rgb * alpha, alpha);
+}
+
+@fragment
+fn nsh_fs_custom(input: nsh_VertexOut, @builtin(front_facing) front_facing: bool) -> @location(0) vec4f {
+    return nsh_shade(input, front_facing);
+}
+
+"#,
+    );
+    let scene = include_str!("scene.wgsl");
+    let layer = scene.find("fn focus_layer(").zip(scene.find("fn sample_behind("));
+    out.push_str(&layer.map_or("", |(start, end)| &scene[start..end]).replace("focus_layer(", "nsh_focus_layer("));
+    out.push_str(
+        r#"@fragment
+fn nsh_fs_focus(input: nsh_VertexOut, @builtin(front_facing) front_facing: bool) -> @location(0) vec4f {
+    return nsh_focus_layer(nsh_shade(input, front_facing).w, input.clip, nsh_frame.lens);
 }
 "#,
     );
@@ -4781,14 +4912,45 @@ impl Lane {
         })
     }
 
+    fn focus_layers(&mut self, device: &wgpu::Device, key: (u32, u32, u32)) -> FocusLayers {
+        if let Some((held, layers)) = &self.focus_layers
+            && *held == key
+        {
+            return layers.clone();
+        }
+        let (width, height, samples) = key;
+        let target = |sample_count: u32, usage: wgpu::TextureUsages| {
+            device
+                .create_texture(&wgpu::TextureDescriptor {
+                    label: Some("supermotion-3d focus"),
+                    size: extent(width, height),
+                    mip_level_count: 1,
+                    sample_count,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: RADIANCE,
+                    usage: usage | wgpu::TextureUsages::RENDER_ATTACHMENT,
+                    view_formats: &[],
+                })
+                .create_view(&Default::default())
+        };
+        let layers = FocusLayers {
+            resolved: target(1, wgpu::TextureUsages::TEXTURE_BINDING),
+            multisampled: (samples > 1).then(|| target(samples, wgpu::TextureUsages::empty())),
+        };
+        self.dof_groups.retain(|(_, layered), _| !layered);
+        self.focus_layers = Some((key, layers.clone()));
+        layers
+    }
+
     fn dof_group(
         &mut self,
         renderer: &GpuRenderer,
-        target_key: (u32, u32, u32),
+        key: ((u32, u32, u32), bool),
         radiance: &wgpu::TextureView,
         depth: &wgpu::TextureView,
+        layers: &wgpu::TextureView,
     ) -> wgpu::BindGroup {
-        if let Some(group) = self.dof_groups.get(&target_key) {
+        if let Some(group) = self.dof_groups.get(&key) {
             return group.clone();
         }
         let buffer = self.dof_buffer(&renderer.device).clone();
@@ -4800,9 +4962,10 @@ impl Lane {
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(radiance) },
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&renderer.linear_sampler) },
                 wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(depth) },
+                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(layers) },
             ],
         });
-        self.dof_groups.insert(target_key, group.clone());
+        self.dof_groups.insert(key, group.clone());
         group
     }
 
@@ -5969,7 +6132,7 @@ fn to_f16(value: f32) -> u16 {
         return sign | (kept + u32::from(up)) as u16;
     }
     let kept = (mantissa + 0x0fff + ((mantissa >> 13) & 1)) >> 13;
-    sign | ((exponent as u32) << 10 | kept) as u16
+    sign | (((exponent as u32) << 10) + kept) as u16
 }
 
 fn sampler_key(texture: Option<&Texture>) -> SamplerKey {
@@ -6694,7 +6857,7 @@ impl WorldScene {
             (0..mesh.positions.len()).for_each(|index| self.floats.extend(place(index, None, Vec3::ZERO)));
         }
         let translucent = tint.w < 1.0 || mesh.colors.iter().any(|color| color.w < 1.0);
-        for face in mesh.indices.as_chunks::<3>().0 {
+        for (triangle, face) in mesh.indices.as_chunks::<3>().0.iter().enumerate() {
             let order = if mirrored { [face[0], face[2], face[1]] } else { *face };
             let world = order.map(|index| matrix.transform_point3(mesh.positions[index as usize]));
             let cross = (world[1] - world[0]).cross(world[2] - world[0]);
@@ -6718,10 +6881,13 @@ impl WorldScene {
             } else {
                 order.map(|index| first + index)
             };
-            let centroid = (world[0] + world[1] + world[2]) * (1.0 / 3.0);
+            let key = match mesh.laid_on.get(triangle) {
+                Some(&under) => distance_in_front(matrix.transform_point3(under), self.eye),
+                None => ((world[0] + world[1] + world[2]) * (1.0 / 3.0)).distance_squared(self.eye),
+            };
             let transparent = sorted || (translucent && order.iter().any(|&index| color(index as usize).w < 1.0));
             let out = if transparent { &mut self.transparent } else { &mut self.opaque };
-            out.push(WorldTriangle { corners, key: centroid.distance_squared(self.eye), material: index });
+            out.push(WorldTriangle { corners, key, material: index });
         }
     }
 
@@ -7213,6 +7379,12 @@ fn frame_uniform_with(
     frame.vec4(fog_color.extend(mode));
     frame.f32s(&params);
     frame.vec4(reflect_clip);
+    let camera = &scene.camera;
+    let lens = scene.dof.filter(Dof::is_active).map_or([0.0; 4], |dof| {
+        let span = camera.ortho_height.map_or(0.0, |_| camera.far - camera.near);
+        [dof.focus_distance, dof.aperture, camera.near, span]
+    });
+    frame.f32s(&lens);
     if let Some(set) = shadows {
         let mut layers = SliceBytes::new(&mut out[SHADOWS_OFFSET..]);
         let inv_layer_size = 1.0 / set.size as f32;
@@ -7244,13 +7416,13 @@ fn ssao_uniform(ssao: Ssao, projection: Mat4, ortho: bool, size: (u32, u32)) -> 
     out
 }
 
-fn dof_uniform(dof: Dof, camera: &crate::scene::Camera, viewport_height: f32) -> [u8; DOF_BYTES] {
+fn dof_uniform(dof: Dof, camera: &crate::scene::Camera, viewport_height: f32, layered: bool) -> [u8; DOF_BYTES] {
     let mut out = [0u8; DOF_BYTES];
     let mut w = SliceBytes::new(&mut out);
     let ortho = if camera.ortho_height.is_some() { 1.0 } else { 0.0 };
     w.f32s(&[dof.focus_distance, dof.aperture, dof.max_blur * viewport_height, camera.near]);
     let taps = aperture_taps(dof);
-    w.f32s(&[camera.far, ortho, f32::from(u8::from(taps.is_some())), 0.0]);
+    w.f32s(&[camera.far, ortho, f32::from(u8::from(taps.is_some())), f32::from(u8::from(layered))]);
     for (x, y, r) in taps.iter().flatten() {
         w.f32s(&[*x, *y, *r, 0.0]);
     }
@@ -7766,6 +7938,28 @@ mod tests {
         assert_eq!(half(65519.0), 0x7bff, "below 65520 it stays the largest finite");
         assert_eq!(half(65521.0), 0x7c00, "above 65520 it is infinity");
         assert_eq!(half(2.0f32.powi(-14) - 2.0f32.powi(-26)), 0x0400, "a subnormal carry becomes the smallest normal");
+    }
+
+    #[test]
+    fn half_float_conversion_is_right_on_both_sides_of_every_rounding_boundary() {
+        let value = |bits: u16| {
+            let (exponent, mantissa) = (i32::from(bits >> 10), f32::from(bits & 0x3ff));
+            if exponent == 0 { mantissa * 2.0f32.powi(-24) } else { (1024.0 + mantissa) * 2.0f32.powi(exponent - 25) }
+        };
+        for low in 0..0x7c00u16 {
+            let middle = f32::midpoint(value(low), value(low + 1));
+            let even = low + (low & 1);
+            for (given, expected) in [
+                (value(low), low),
+                (middle.next_down(), low),
+                (middle, even),
+                (middle.next_up(), low + 1),
+                (value(low + 1).next_down(), low + 1),
+            ] {
+                assert_eq!(super::to_f16(given), expected, "{given:e} after {low:#06x}");
+                assert_eq!(super::to_f16(-given), expected | 0x8000, "-{given:e}");
+            }
+        }
     }
 
     #[test]

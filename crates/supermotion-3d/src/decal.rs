@@ -74,7 +74,7 @@ impl Decal {
     pub(crate) fn lay(&self, rest: (&Mesh, Mat4), posed: (&Mesh, Mat4), lift: f32, onto: &mut Mesh) -> Result<()> {
         let (mesh, part) = posed;
         let turn = Mat3::from_mat4(part).inverse().transpose();
-        for Stitch { corners, weights, uv } in self.cut(rest.0, rest.1) {
+        for (index, Stitch { corners, weights, uv }) in self.cut(rest.0, rest.1).into_iter().enumerate() {
             if corners.iter().any(|&index| index >= mesh.positions.len()) {
                 return Err(Error::new("decals: the posed model does not have the shape of the model at rest"));
             }
@@ -84,6 +84,10 @@ impl Decal {
             onto.positions.push(position + normal * lift);
             onto.normals.push(normal);
             onto.uvs.push(uv);
+            if index % 3 == 0 {
+                let [a, b, c] = corners.map(|index| part.transform_point3(mesh.positions[index]));
+                onto.laid_on.push((a + b + c) / 3.0);
+            }
         }
         Ok(())
     }

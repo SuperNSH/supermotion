@@ -3,8 +3,8 @@ use glam::{Mat4, Vec2, Vec3, Vec4};
 use crate::contact::ContactMap;
 use crate::parallel;
 use crate::refraction::{Refraction, refractive_output};
-use crate::render::reflector_strength;
-use crate::scene::{AlphaMode, Blending, Fog, Material, Texture, TextureFilter, TextureWrap};
+use crate::render::{compute_coc, linearize_depth, reflector_strength};
+use crate::scene::{AlphaMode, Blending, Dof, Fog, Material, Texture, TextureFilter, TextureWrap};
 use crate::shade::{Lighting, Surface};
 use crate::surface_maps::SurfaceMap;
 use crate::world::{Attributes, Part, Unit, World, clip_code, clip_positions, outside, units};
@@ -221,6 +221,10 @@ impl<'a> Screen<'a> {
         self.tiles
     }
 
+    pub(crate) fn is_layered(&self) -> bool {
+        self.batches.iter().any(|batch| batch.transparent)
+    }
+
     pub(crate) fn is_refractive(&self) -> bool {
         self.batches.iter().any(|batch| batch.refractive)
     }
@@ -259,18 +263,14 @@ impl Batch {
         for (index, corners) in unit {
             let part = &world.parts[*index];
             let material = &materials[part.material as usize];
-            for face in &world.corners[corners.clone()] {
+            for triangle in corners.clone() {
+                let face = &world.corners[triangle];
                 let clip = face.map(|index| clips[index as usize]);
                 let codes = clip.map(clip_code);
                 if codes[0] & codes[1] & codes[2] != 0 {
                     continue;
                 }
-                let distance = || {
-                    part.sort_key.unwrap_or_else(|| {
-                        let centroid = face.iter().map(|&index| world.positions[index as usize]).sum::<Vec3>() / 3.0;
-                        centroid.distance_squared(view.eye)
-                    })
-                };
+                let distance = || part.sort_key.unwrap_or_else(|| world.distance_squared(part, triangle, view.eye));
                 if (codes[0] | codes[1] | codes[2]) & 0b11_0000 == 0 {
                     out.add(world, part, *index, material, view, *face, clip, distance);
                     continue;
@@ -395,6 +395,30 @@ pub(crate) struct TileSamples {
     pub(crate) color: Vec<[f32; 4]>,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct FocusLens {
+    pub(crate) dof: Dof,
+    pub(crate) near: f32,
+    pub(crate) far: f32,
+    pub(crate) ortho: bool,
+}
+
+impl FocusLens {
+    pub(crate) fn distance(&self, depth: f32) -> f32 {
+        linearize_depth(depth, self.near, self.far, self.ortho)
+    }
+
+    pub(crate) fn blur(&self, distance: f32, most: f32) -> f32 {
+        compute_coc(distance, self.dof, most)
+    }
+
+    fn cover(&self, below: [f32; 4], depth: f32, alpha: f32) -> [f32; 4] {
+        let distance = self.distance(depth);
+        let top = Vec4::new(self.blur(distance, 1.0) * alpha, alpha / distance, 1.0, alpha);
+        (top + Vec4::from_array(below) * (1.0 - alpha)).to_array()
+    }
+}
+
 pub(crate) struct Drawing<'a> {
     pub screen: &'a Screen<'a>,
     pub pass: Pass,
@@ -407,6 +431,7 @@ pub(crate) struct Drawing<'a> {
     pub reflect_clip: Option<Vec4>,
     pub reflectors: &'a [ReflectorTarget],
     pub contacts: &'a [ContactMap],
+    pub focus: Option<FocusLens>,
 }
 
 pub(crate) fn draw_tile(
@@ -415,6 +440,7 @@ pub(crate) fn draw_tile(
     list: &[(u64, u32, u32)],
     depth: &mut [f32],
     color: &mut [[f32; 4]],
+    focus: &mut [[f32; 4]],
     resume: Option<&TileSamples>,
 ) {
     let samples = drawing.samples;
@@ -431,6 +457,9 @@ pub(crate) fn draw_tile(
             depth[..count].fill(f32::INFINITY);
             color[..count].fill([0.0; 4]);
         }
+    }
+    if drawing.focus.is_some() {
+        focus[..count].fill([0.0; 4]);
     }
     let first_x = tile.x * samples;
     let first_y = tile.y * samples;
@@ -449,6 +478,7 @@ pub(crate) fn draw_tile(
         let heights = material.wireframe.then(|| tri.heights());
         let writes_depth = !tri.is_transparent() && !matches!(part.overlay, Some(Overlay::Contact(_)));
         let additive = material.blending == Blending::Additive;
+        let lens = drawing.focus.filter(|_| tri.is_transparent() && !additive);
         let mut vertices = None;
         let [p0, p1, p2] = tri.pixels;
         let (side0, side1) = (p2 - p1, p0 - p2);
@@ -506,7 +536,7 @@ pub(crate) fn draw_tile(
                 let Some(shaded) = shade_pixel(drawing, tri, vertices, part, material, weights) else {
                     continue;
                 };
-                let [red, green, blue, alpha] = shaded;
+                let Shaded { color: [red, green, blue, alpha], cover } = shaded;
                 let behind = 1.0 - alpha;
                 for lane in 0..4 {
                     if covered & (1 << lane) == 0 {
@@ -524,6 +554,9 @@ pub(crate) fn draw_tile(
                             alpha + below[3] * behind,
                         ]
                     };
+                    if let Some(lens) = lens {
+                        focus[slot] = lens.cover(focus[slot], z[lane], cover);
+                    }
                     if writes_depth {
                         depth[slot] = z[lane];
                         written += 1;
@@ -579,6 +612,17 @@ impl Occlusion {
     }
 }
 
+struct Shaded {
+    color: [f32; 4],
+    cover: f32,
+}
+
+impl From<[f32; 4]> for Shaded {
+    fn from(color: [f32; 4]) -> Self {
+        Self { color, cover: color[3] }
+    }
+}
+
 fn shade_pixel(
     drawing: &Drawing,
     tri: &ScreenTri,
@@ -586,7 +630,7 @@ fn shade_pixel(
     part: &Part,
     material: &Material,
     weights: [f32; 3],
-) -> Option<[f32; 4]> {
+) -> Option<Shaded> {
     let overlay = part.overlay;
     let perspective = [0, 1, 2].map(|k| weights[k] * tri.inv_w[k]);
     let total: f32 = perspective.iter().sum();
@@ -623,7 +667,7 @@ fn shade_pixel(
         if let Some(fog) = drawing.fog {
             rgb = rgb.lerp(fog.color(), fog.amount_at(drawing.eye, world));
         }
-        return (alpha > 0.0).then_some((rgb * alpha).extend(alpha).to_array());
+        return (alpha > 0.0).then_some((rgb * alpha).extend(alpha).to_array().into());
     }
     if let Some(Overlay::Reflector(index)) = overlay {
         let target = &drawing.reflectors[index];
@@ -640,7 +684,7 @@ fn shade_pixel(
             return None;
         }
         let rgb = sample.truncate() * target.color * strength;
-        return Some([rgb.x, rgb.y, rgb.z, alpha]);
+        return Some([rgb.x, rgb.y, rgb.z, alpha].into());
     }
     let mut albedo = material.color.truncate() * vertex_color.truncate();
     let mut alpha = material.color.w * vertex_color.w;
@@ -678,7 +722,7 @@ fn shade_pixel(
     if let Some(data) = &material.data {
         let facing = normal.try_normalize().unwrap_or(Vec3::Y);
         let facing = if tri.back && material.double_sided { -facing } else { facing };
-        return Some(data.color(world, facing).extend(1.0).to_array());
+        return Some(data.color(world, facing).extend(1.0).to_array().into());
     }
     if let Some(matcap) = &material.matcap {
         let mut normal = normal.try_normalize().unwrap_or(Vec3::Y);
@@ -696,11 +740,11 @@ fn shade_pixel(
         if let Some(fog) = drawing.fog {
             shaded = shaded.lerp(fog.color(), fog.amount_at(drawing.eye, world));
         }
-        return Some((shaded * alpha).extend(alpha).to_array());
+        return Some((shaded * alpha).extend(alpha).to_array().into());
     }
     if material.unlit && material.shadow_catcher.is_none() {
         let premultiplied = albedo * alpha;
-        return Some([premultiplied.x, premultiplied.y, premultiplied.z, alpha]);
+        return Some([premultiplied.x, premultiplied.y, premultiplied.z, alpha].into());
     }
     let mut normal = normal.try_normalize().unwrap_or(Vec3::Y);
     if tri.back && material.double_sided {
@@ -708,7 +752,7 @@ fn shade_pixel(
     }
     if let Some(opacity) = material.shadow_catcher {
         let darkness = opacity * (1.0 - drawing.lighting.shadow_mask(world, normal));
-        return (darkness > 0.0).then_some([0.0, 0.0, 0.0, darkness]);
+        return (darkness > 0.0).then_some([0.0, 0.0, 0.0, darkness].into());
     }
     let mut transmitted = None;
     let mut transmission = material.transmission;
@@ -817,13 +861,13 @@ fn shade_pixel(
         if let Some(fog) = drawing.fog {
             straight = straight.lerp(fog.color(), fog.amount_at(drawing.eye, world));
         }
-        return Some(refractive_output(straight, transmission, behind.w, alpha));
+        return Some(Shaded { color: refractive_output(straight, transmission, behind.w, alpha), cover: alpha });
     }
     if let Some(fog) = drawing.fog {
         shaded = shaded.lerp(fog.color(), fog.amount_at(drawing.eye, world));
     }
     let premultiplied = shaded * alpha;
-    Some([premultiplied.x, premultiplied.y, premultiplied.z, alpha])
+    Some([premultiplied.x, premultiplied.y, premultiplied.z, alpha].into())
 }
 
 struct Projected {

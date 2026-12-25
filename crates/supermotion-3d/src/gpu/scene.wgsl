@@ -27,6 +27,7 @@ struct Frame {
     fog: vec4f,
     fog_params: vec4f,
     reflect_clip: vec4f,
+    lens: vec4f,
     shadows: array<ShadowLayer, MAX_SHADOW_LAYERS>,
     lights: array<Light, MAX_LIGHTS>,
 }
@@ -570,17 +571,23 @@ fn gobo_light(light: Light, position: vec3f) -> vec3f {
 
 fn shadow_factor(position: vec3f, normal: vec3f, light: Light) -> f32 {
     let first = i32(light.shadow.x);
+    var texel = frame.shadows[first].params.x;
+    if light.kind.x > 0.5 {
+        let to_light = light.vector.xyz - position;
+        texel *= length(to_light);
+    }
+    let offset = position + normal * texel * 1.5 * max(light.shadow.z, 1.0);
     if light.kind.x > 2.5 {
         let samples = i32(light.kind.y);
         var lit = 0.0;
         for (var sample = 0; sample < samples; sample++) {
-            lit += shadow_layer_factor(position, normal, light, first + sample);
+            lit += shadow_layer_factor(offset, texel, light, first + sample);
         }
         return lit / f32(samples);
     }
     var face = 0;
     if light.kind.x > 0.5 && light.kind.y < 0.5 {
-        let d = position - light.vector.xyz;
+        let d = offset - light.vector.xyz;
         let x = abs(d.x);
         let y = abs(d.y);
         let z = abs(d.z);
@@ -592,25 +599,24 @@ fn shadow_factor(position: vec3f, normal: vec3f, light: Light) -> f32 {
             face = select(4i, 5i, d.z < 0.0);
         }
     }
-    return shadow_layer_factor(position, normal, light, first + face);
+    return shadow_layer_factor(offset, texel, light, first + face);
 }
 
-fn shadow_layer_factor(position: vec3f, normal: vec3f, light: Light, index: i32) -> f32 {
+fn shadow_layer_factor(offset: vec3f, texel: f32, light: Light, index: i32) -> f32 {
     let local = light.kind.x > 0.5;
     let radius = light.kind.z;
-    var texel = frame.shadows[index].params.x;
     let softness = light.shadow.z;
-    if local {
-        let to_light = light.vector.xyz - position;
-        texel *= length(to_light);
-    }
     let layer = frame.shadows[index];
     let size = light.shadow.y;
-    let offset = position + normal * texel * 1.5 * max(softness, 1.0);
     let clip = layer.view_projection * vec4f(offset, 1.0);
     let ndc = select(clip.xyz, clip.xyz / clip.w, local);
-    let u = (ndc.x * 0.5 + 0.5) * size;
-    let v = (0.5 - ndc.y * 0.5) * size;
+    var u = (ndc.x * 0.5 + 0.5) * size;
+    var v = (0.5 - ndc.y * 0.5) * size;
+    if local && light.kind.y < 0.5 {
+        let last = size * 0.9999999;
+        u = clamp(u, 0.0, last);
+        v = clamp(v, 0.0, last);
+    }
     if u < layer.bounds.x
         || u >= layer.bounds.z
         || v < layer.bounds.y
@@ -2352,6 +2358,12 @@ fn shade_main(input: VertexOut, front_facing: bool) -> ShadedMain {
     );
 }
 
+fn focus_layer(alpha: f32, position: vec4f, lens: vec4f) -> vec4f {
+    let distance = select(1.0 / position.w, lens.z + position.z * lens.w, lens.w > 0.0);
+    let blur = clamp(abs(distance - lens.x) * lens.y / max(distance, 1e-4), 0.0, 1.0);
+    return vec4f(blur * alpha, alpha / distance, 1.0, alpha);
+}
+
 fn sample_behind(m: ShadedMain, view: vec3f, facing: vec3f, ior: f32) -> vec4f {
     let exit = m.world + refract(-view, facing, 1.0 / ior) * m.thickness;
     var clip = frame.view_projection * vec4f(exit, 1.0);
@@ -2388,6 +2400,11 @@ fn refractive_fragment(m: ShadedMain) -> vec4f {
 @fragment
 fn fs_main(input: VertexOut, @builtin(front_facing) front_facing: bool) -> @location(0) vec4f {
     return shade_main(input, front_facing).out;
+}
+
+@fragment
+fn fs_focus(input: VertexOut, @builtin(front_facing) front_facing: bool) -> @location(0) vec4f {
+    return focus_layer(shade_main(input, front_facing).out.w, input.clip, frame.lens);
 }
 
 @fragment

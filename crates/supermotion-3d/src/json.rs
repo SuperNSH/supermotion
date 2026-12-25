@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::f32::consts::TAU;
 use std::sync::Arc;
@@ -125,6 +126,10 @@ pub fn parse_scene(json: &str, assets: &mut dyn Assets) -> Result<Scene> {
     }
     let mut scene = Scene {
         camera,
+        layout_height: match root.get("layoutHeight") {
+            None | Some(Value::Null) => None,
+            value => Some(positive(value, "layoutHeight").map_err(scene_error)?),
+        },
         background: background.color,
         environment,
         env_map,
@@ -546,6 +551,14 @@ struct Surface<'a> {
     material: &'a Material,
 }
 
+fn furred(mesh: &Mesh, length: f32) -> Cow<'_, Mesh> {
+    if length == 0.0 {
+        return Cow::Borrowed(mesh);
+    }
+    let positions = mesh.positions.iter().zip(&mesh.normals).map(|(&at, &normal)| at + normal * length).collect();
+    Cow::Owned(Mesh { positions, ..mesh.clone() })
+}
+
 fn push_decals(
     surfaces: &[Surface<'_>],
     matrix: Mat4,
@@ -561,6 +574,11 @@ fn push_decals(
     if list.len() > MAX_DECALS {
         return Err(Error::new(format!("decals takes at most {MAX_DECALS}, not {}", list.len())));
     }
+    let hair = match fields.get("fur").filter(|value| !value.is_null()) {
+        Some(value) => parse_fur(value)?.length,
+        None => 0.0,
+    };
+    let tips: Vec<_> = surfaces.iter().map(|surface| furred(surface.posed.0, hair)).collect();
     for (index, value) in list.iter().enumerate() {
         let entry = object(value, "decals entry")?;
         let size = vec3(entry.get("size"), "decal size")?;
@@ -573,9 +591,9 @@ fn push_decals(
         let lift = DECAL_LIFT * size.x.max(size.y) * (1.0 + index as f32 / 4.0);
         let mut mesh = Mesh::default();
         let mut under = None;
-        for surface in surfaces {
+        for (surface, tips) in surfaces.iter().zip(&tips) {
             let before = mesh.indices.len();
-            decal.lay(surface.rest, surface.posed, lift, &mut mesh)?;
+            decal.lay(surface.rest, (tips, surface.posed.1), lift, &mut mesh)?;
             if mesh.indices.len() > before {
                 under.get_or_insert(surface.material);
             }
@@ -584,8 +602,9 @@ fn push_decals(
             if under.shader.as_ref().is_some_and(|shader| shader.vertex_wgsl.is_some()) {
                 return Err(Error::new("decals cannot follow a shaderMaterial that has vertexWgsl"));
             }
+            let fades = matches!(under.alpha_mode, AlphaMode::Auto | AlphaMode::Blend);
             let material = Material {
-                color: Vec4::ONE,
+                color: Vec3::ONE.extend(if fades { under.color.w } else { 1.0 }),
                 texture: Some(map),
                 roughness: under.roughness,
                 metalness: under.metalness,
@@ -597,11 +616,18 @@ fn push_decals(
             };
             let first = out.len();
             push_mesh_object(Arc::new(mesh), matrix, material, fields, assets, out)?;
+            let mut see_through = under.is_transparent();
             if let Some(Object::InstancedMesh { instances, .. }) = out.get_mut(first) {
                 for instance in instances {
                     instance.color = Vec3::ONE.extend(instance.color.w);
                     instance.matrix = part * instance.matrix * part.inverse();
+                    see_through |= instance.color.w < 1.0;
                 }
+            }
+            if let Some(Object::Mesh { mesh, .. } | Object::InstancedMesh { mesh, .. }) = out.get_mut(first)
+                && !see_through
+            {
+                Arc::make_mut(mesh).laid_on.clear();
             }
         }
     }

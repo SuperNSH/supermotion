@@ -208,6 +208,7 @@ pub struct Mesh {
     pub uvs1: Vec<Vec2>,
     pub colors: Vec<Vec4>,
     pub indices: Vec<u32>,
+    pub(crate) laid_on: Vec<Vec3>,
 }
 
 impl Mesh {
@@ -1966,6 +1967,7 @@ impl PathTrace {
 #[non_exhaustive]
 pub struct Scene {
     pub camera: Camera,
+    pub layout_height: Option<f32>,
     pub background: Option<Vec4>,
     pub environment: Environment,
     pub env_map: Option<Arc<EnvMap>>,
@@ -1998,6 +2000,7 @@ impl Default for Scene {
     fn default() -> Self {
         Self {
             camera: Camera::default(),
+            layout_height: None,
             background: None,
             environment: Environment::Studio,
             env_map: None,
@@ -2029,6 +2032,10 @@ impl Default for Scene {
 }
 
 impl Scene {
+    pub(crate) fn layout_height_drawn_at(&self, drawn: u32, height: u32) -> Option<f32> {
+        self.layout_height.map(|layout| drawn as f32 / (height as f32 / layout))
+    }
+
     pub fn traced_path(&self) -> Option<PathTrace> {
         self.path.filter(|_| self.output == Output::Color)
     }

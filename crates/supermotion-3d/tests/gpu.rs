@@ -9,9 +9,9 @@ use glam::{Mat4, Vec2, Vec3, Vec4};
 use supermotion_3d::gpu::{GpuRenderer, render_gpu};
 use supermotion_3d::{
     AlphaMode, Blending, Bloom, Dof, EnvMap, Environment, Fog, FontBook, GodRays, Image, Instance, LensBend, Light,
-    LightKind, Material, Mesh, Object, Output, PathTrace, PostFx, Result, Scene, Ssao, SurfaceMap, Text3DOptions,
-    Texture, TextureFilter, TextureWrap, ToneMapping, lathe_mesh, parse_scene, primitive, render, render_scenes,
-    srgb_color, text_mesh,
+    LightKind, Material, Mesh, Object, Output, PathTrace, PostFx, Result, Scene, ShaderMaterial, Ssao, SurfaceMap,
+    Text3DOptions, Texture, TextureFilter, TextureWrap, ToneMapping, lathe_mesh, parse_scene, primitive, render,
+    render_scenes, srgb_color, text_mesh,
 };
 
 // why: Dx12's software adapter hangs, and Mesa's crashes, when test threads open and drop devices concurrently.
@@ -866,6 +866,50 @@ fn every_light_kind_casts_shadows_on_the_gpu_like_the_cpu_and_stays_deterministi
 }
 
 #[test]
+fn a_point_lights_shadow_is_solid_where_two_cube_faces_meet() -> Result<()> {
+    const SIDE: u32 = 192;
+    let mut scene = Scene::default();
+    scene.environment = Environment::None;
+    scene.shadows = true;
+    scene.antialias = 1;
+    scene.tone_mapping = ToneMapping::Linear;
+    scene.background = Some(Vec4::new(0.0, 0.0, 0.0, 1.0));
+    scene.camera.position = Vec3::new(0.0, 7.0, 0.01);
+    scene.camera.target = Vec3::ZERO;
+    let mut lamp = light(LightKind::Point, Vec3::new(0.0, 2.0, -2.0), 40.0, Vec3::ONE);
+    lamp.shadow_map_size = Some(256);
+    let white = material(Vec4::ONE, 0.0, 1.0);
+    let slab = Mat4::from_translation(Vec3::new(0.0, 1.5, -1.5));
+    scene.objects = vec![
+        mesh("box", &[12.0, 0.1, 12.0], Mat4::from_translation(Vec3::new(0.0, -0.05, 0.0)), white.clone())?,
+        mesh("box", &[1.0, 0.1, 1.0], slab, white)?,
+    ];
+    let view = Mat4::look_at_rh(scene.camera.position, scene.camera.target, Vec3::Y);
+    let camera = Mat4::perspective_rh(scene.camera.fov_y_degrees.to_radians(), 1.0, 0.1, 100.0) * view;
+    let brightest_across_the_seam = |image: &Image| {
+        let steps = (0..120).flat_map(|z| (0..120).map(move |x| (x as f32 / 50.0 - 1.2, z as f32 / 100.0 - 0.6)));
+        steps
+            .map(|(x, z)| {
+                let at = camera.project_point3(Vec3::new(x, 0.0, z)) * Vec3::new(0.5, -0.5, 1.0) + 0.5;
+                pixel_at(image, (at.x * SIDE as f32) as usize, (at.y * SIDE as f32) as usize)[0]
+            })
+            .max()
+    };
+    for softness in [1.0, 3.0] {
+        lamp.shadow_softness = softness;
+        scene.lights = vec![lamp];
+        let cpu = render(&scene, SIDE, SIDE, 2)?;
+        assert_eq!(brightest_across_the_seam(&cpu), Some(0), "CPU, softness {softness}");
+        let Some((device, queue)) = device() else {
+            return Ok(());
+        };
+        let gpu = gpu_image(&device, &queue, &scene, SIDE, SIDE);
+        assert_eq!(brightest_across_the_seam(&gpu), Some(0), "GPU, softness {softness}");
+    }
+    Ok(())
+}
+
+#[test]
 fn instanced_shadow_catcher_expands_shadow_bounds_on_gpu() -> Result<()> {
     let Some((device, queue)) = device() else {
         return Ok(());
@@ -1650,6 +1694,157 @@ fn dof_matches_cpu_across_antialias_ortho_bloom_and_reuses_lane_cleanly() -> Res
     let invalid = make_dof_scene(1, None, Some(make_dof_const(-1.0, 0.05, 0.02)), None)?;
     let err = renderer.encode_and_submit(&invalid, 32, 32).expect_err("GPU rejects invalid dof");
     assert!(err.message().contains("dof") && err.message().contains("Scene3D"), "{}", err.message());
+    Ok(())
+}
+
+fn card_before_a_wall(focus_distance: f32, look: impl Fn(&mut Material)) -> Result<Scene> {
+    let mut scene = Scene::default();
+    scene.environment = Environment::None;
+    scene.tone_mapping = ToneMapping::Linear;
+    scene.antialias = 2;
+    scene.camera.position = Vec3::new(0.0, 0.0, 5.0);
+    scene.background = Some(Vec4::new(0.1, 0.3, 0.6, 1.0));
+    scene.lights = vec![light(LightKind::Ambient, Vec3::ZERO, 1.0, Vec3::ONE)];
+    let mut dof = Dof::default();
+    dof.focus_distance = focus_distance;
+    dof.aperture = 2.0;
+    dof.max_blur = 0.04;
+    scene.dof = Some(dof);
+    let mut wall = material(Vec4::new(1.0, 0.6, 0.2, 1.0), 0.0, 1.0);
+    wall.texture = Some(Arc::new(stripes()?));
+    let mut card = material(Vec4::ONE, 0.0, 1.0);
+    card.texture = wall.texture.clone();
+    look(&mut card);
+    scene.objects = vec![
+        mesh("plane", &[8.0, 4.0], Mat4::from_translation(Vec3::new(0.0, 0.0, -4.0)), wall)?,
+        mesh("plane", &[1.8, 1.8], Mat4::IDENTITY, card)?,
+    ];
+    Ok(scene)
+}
+
+fn furthest_apart(a: &Image, b: &Image) -> u8 {
+    a.rgba.iter().zip(&b.rgba).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0)
+}
+
+fn custom_look(card: &mut Material, surface: bool, transparent: bool) {
+    let alpha = if transparent { "0.999" } else { "1.0" };
+    let mut shader = if surface {
+        ShaderMaterial::surface(format!(
+            "fn surface(input: CustomInput, s: Surface) -> Surface {{ var out = s; out.alpha = {alpha}; return out; }}"
+        ))
+    } else {
+        ShaderMaterial::new(format!(
+            "fn shade_custom(input: CustomInput) -> vec4f {{ return vec4f(sample_map(input.uv).xyz, {alpha}); }}"
+        ))
+    };
+    shader.transparent = transparent;
+    card.shader = Some(shader);
+}
+
+#[test]
+fn a_see_through_surface_is_focused_by_its_own_distance_and_not_by_what_is_behind_it() -> Result<()> {
+    let device = device();
+    let renderer = device.as_ref().map(|(device, queue)| GpuRenderer::new(device, queue)).transpose()?;
+    let frames = |scene: &Scene, on_cpu: bool| -> Result<Vec<(&str, Image)>> {
+        let mut frames = Vec::new();
+        if on_cpu {
+            let image = render(scene, 240, 180, 1)?;
+            assert_eq!(image.rgba, render(scene, 240, 180, 4)?.rgba);
+            frames.push(("CPU", image));
+        }
+        if let (Some((device, queue)), Some(renderer)) = (&device, &renderer) {
+            frames.push(("GPU", renderer.encode_and_submit(scene, 240, 180)?.read(device, queue)?));
+        }
+        Ok(frames)
+    };
+    let compare = |what: &str, seen: &Scene, expected: &Scene, on_cpu: bool| -> Result<()> {
+        for ((renderer, seen), (_, expected)) in frames(seen, on_cpu)?.iter().zip(&frames(expected, on_cpu)?) {
+            let apart = furthest_apart(seen, expected);
+            assert!(apart <= 16, "{renderer}, {what}: {apart} levels apart");
+        }
+        Ok(())
+    };
+    for focus in [5.0, 9.0] {
+        for ortho_height in [None, Some(4.0)] {
+            let scene = |look: &dyn Fn(&mut Material)| -> Result<Scene> {
+                let mut scene = card_before_a_wall(focus, look)?;
+                scene.camera.ortho_height = ortho_height;
+                Ok(scene)
+            };
+            let what = |name: &str| format!("{name}, focused at {focus}, ortho {ortho_height:?}");
+            let solid = scene(&|_| {})?;
+            compare(&what("opacity"), &scene(&|card| card.color.w = 0.999)?, &solid, true)?;
+            compare(&what("glass"), &scene(&|card| card.transmission = 0.002)?, &solid, true)?;
+            let mut gone = solid.clone();
+            gone.objects.pop();
+            compare(&what("nearly gone"), &scene(&|card| card.color.w = 0.001)?, &gone, true)?;
+            for (name, surface) in [("shaderMaterial", false), ("surfaceMaterial", true)] {
+                let shaded = scene(&|card| custom_look(card, surface, true))?;
+                let opaque = scene(&|card| custom_look(card, surface, false))?;
+                compare(&what(name), &shaded, &opaque, false)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn layers_of_glass_sprites_dots_and_caught_shadows_blur_alike_on_both_renderers() -> Result<()> {
+    let Some((device, queue)) = device() else {
+        return Ok(());
+    };
+    let renderer = GpuRenderer::new(&device, &queue)?;
+    let mut first = None;
+    for antialias in [2, 1, 4] {
+        for focus in [5.0, 3.0, 9.0] {
+            let mut scene = card_before_a_wall(focus, |card| card.color.w = 0.6)?;
+            scene.antialias = antialias;
+            scene.shadows = true;
+            scene.lights.push(light(LightKind::Directional, Vec3::new(1.0, 4.0, 3.0), 1.5, Vec3::ONE));
+            let mut glass = material(Vec4::new(0.7, 1.0, 0.8, 1.0), 0.0, 0.1);
+            glass.transmission = 0.8;
+            glass.thickness = 0.3;
+            let mut catcher = Material::default();
+            catcher.shadow_catcher = Some(0.7);
+            let place = |x: f32, y: f32, z: f32| Mat4::from_translation(Vec3::new(x, y, z));
+            scene.objects.push(mesh("sphere", &[0.5], place(-0.9, 0.0, 1.5), glass)?);
+            scene.objects.push(mesh("box", &[6.0, 0.1, 6.0], place(0.0, -1.1, 0.0), catcher)?);
+            for (z, blending, depth_test) in [(2.0, Blending::Normal, false), (0.5, Blending::Additive, true)] {
+                scene.objects.push(Object::Sprite {
+                    position: Vec3::new(0.8, 0.6 - z * 0.2, z),
+                    size: Vec2::splat(0.5),
+                    center: Vec2::splat(0.5),
+                    rotation: 0.4,
+                    color: Vec4::new(1.0, 0.2, 0.3, 0.8),
+                    size_attenuation: true,
+                    blending,
+                    depth_test,
+                    texture: None,
+                    matrix: Mat4::IDENTITY,
+                });
+            }
+            scene.objects.push(Object::Points {
+                positions: vec![Vec3::new(1.0, -0.6, 1.0), Vec3::new(1.4, -0.4, -1.0)],
+                colors: Vec::new(),
+                sizes: Vec::new(),
+                size: 0.4,
+                color: Vec4::new(0.9, 0.9, 0.1, 1.0),
+                size_attenuation: true,
+                blending: Blending::Normal,
+                texture: None,
+                matrix: Mat4::IDENTITY,
+            });
+            let cpu = render(&scene, 240, 180, 4)?;
+            let gpu = renderer.encode_and_submit(&scene, 240, 180)?.read(&device, &queue)?;
+            let (db, similar) = (psnr(&cpu.rgba, &gpu.rgba), ssim(&cpu.rgba, &gpu.rgba, 240, 180));
+            eprintln!("layers aa={antialias} focus={focus}: {db:.2} dB, SSIM {similar:.5}");
+            assert!(db >= 35.0 && similar >= 0.98, "aa={antialias} focus={focus}: {db:.2} dB, SSIM {similar:.5}");
+            first.get_or_insert((scene, gpu));
+        }
+    }
+    let (scene, gpu) = first.expect("a first frame");
+    let again = renderer.encode_and_submit(&scene, 240, 180)?.read(&device, &queue)?;
+    assert_eq!(again.rgba, gpu.rgba, "the first frame again, after frames of other sizes");
     Ok(())
 }
 
@@ -3436,6 +3631,72 @@ fn the_gpu_renderer_matches_the_cpu_on_a_decal() -> Result<()> {
     let closeness = psnr(&cpu.rgba, &gpu.rgba);
     eprintln!("decal: SSIM {similar:.5}, {closeness:.1} dB");
     assert!(similar >= 0.98 && closeness >= 35.0, "SSIM {similar:.5}, {closeness:.1} dB");
+    Ok(())
+}
+
+#[test]
+fn a_decal_stays_on_top_of_a_mesh_that_fades_on_both_renderers() -> Result<()> {
+    let scene = parse_scene(
+        r#"{"camera":{"position":[0,0,4],"target":[0,0,0],"up":[0,1,0],"fov":45,"near":0.1,"far":100},
+        "environment":"none","toneMapping":"linear","antialias":4,"lights":[{"type":"ambient","intensity":1}],
+        "objects":[{"kind":"mesh","component":"Mesh","geometry":"box","args":[2,2,2],
+        "material":{"color":[0.2,0.2,0.2,1],"opacity":0.5},
+        "decals":[{"map":"red.png","matrix":[1,0,0,0,0,1,0,0,0,0,1,0,0.68,0.2,1,1],"size":[0.4,0.4,1]}]}]}"#,
+        &mut OneTexture(Arc::new(Texture::from_srgb_rgba8(1, 1, &[255, 0, 0, 255])?)),
+    )?;
+    let mut images = vec![render(&scene, 240, 180, 4)?];
+    if let Some((device, queue)) = device() {
+        images.push(gpu_image(&device, &queue, &scene, 240, 180));
+    }
+    for (renderer, image) in ["CPU", "GPU"].iter().zip(&images) {
+        let [red, green, _, alpha] = pixel_at(image, 169, 75);
+        assert!(alpha.abs_diff(191) <= 2 && red > 170 && green < 35, "{renderer}: {red},{green}, alpha {alpha}");
+    }
+    parity(&scene, "a decal that fades")
+}
+
+fn pixel_sized(width: f32, camera: &str, fields: &str) -> Result<Scene> {
+    let place = r#""objectId":255,"matrix":[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1]"#;
+    let json = format!(
+        r#"{{"camera":{{"position":[0,0,4],"target":[0,0,0],"up":[0,1,0],"fov":45,"near":0.1,"far":100{camera}}},
+        "layoutHeight":180,"environment":"none","toneMapping":"linear","antialias":1,{fields}"lights":[],"objects":[
+        {{"kind":"sprite","component":"Sprite3D","size":[{width},40],"sizeAttenuation":false,{place}}},
+        {{"kind":"points","component":"Points3D","positions":[[0,1,0]],"size":36,"sizeAttenuation":false,{place}}}]}}"#
+    );
+    parse_scene(&json, &mut OneTexture(Arc::new(Texture::from_srgb_rgba8(1, 1, &[255; 4])?)))
+}
+
+#[test]
+fn pixel_sized_sprites_and_points_keep_their_share_of_the_picture_at_any_output_size() -> Result<()> {
+    let device = device();
+    let filled = |image: &Image| {
+        let drawn = image.rgba.as_chunks::<4>().0.iter().filter(|pixel| pixel[0] > 100 && pixel[3] > 100).count();
+        drawn as f32 / (image.width * image.height) as f32
+    };
+    for (what, camera, fields) in [
+        ("perspective", "", ""),
+        ("orthographic", r#","orthoHeight":4"#, ""),
+        ("equirect", r#","projection":"equirect""#, ""),
+        ("lens", "", r#""lens":{"type":"radial","k1":0.3},"#),
+        ("object id", "", r#""output":"objectId","#),
+    ] {
+        let scene = pixel_sized(90.0, camera, fields)?;
+        let share = filled(&render(&scene, 360, 180, 4)?);
+        assert!((0.04..0.085).contains(&share), "{what}: {share} at its layout size");
+        for height in [90, 180, 360] {
+            let mut images = vec![render(&scene, height * 2, height, 4)?];
+            if let Some((device, queue)) = &device {
+                images.push(gpu_image(device, queue, &scene, height * 2, height));
+            }
+            for image in &images {
+                let got = filled(image);
+                assert!((got - share).abs() < 0.004, "{what} at height {height}: {got} of the picture, not {share}");
+            }
+        }
+        let mut unmeasured = scene.clone();
+        unmeasured.layout_height = None;
+        assert_eq!(render(&scene, 360, 180, 2)?.rgba, render(&unmeasured, 360, 180, 2)?.rgba, "{what} at scale 1");
+    }
     Ok(())
 }
 

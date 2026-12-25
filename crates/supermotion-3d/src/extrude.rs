@@ -72,6 +72,7 @@ pub fn extrusion_beveled(contours: &[Vec<Vec2>], depth: f32, bevel_size: f32, be
         uvs1: Vec::new(),
         colors: Vec::new(),
         indices: Vec::with_capacity(total_indices),
+        laid_on: Vec::new(),
     };
     if !beveled {
         for polygon in &loops {

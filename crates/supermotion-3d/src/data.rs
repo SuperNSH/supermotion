@@ -95,6 +95,7 @@ pub(crate) fn data_scene(scene: &Scene, height: u32, gpu: bool) -> Result<Option
     out.objects = Vec::with_capacity(scene.objects.len());
     out.object_ids = Vec::new();
     let camera = scene.camera;
+    let layout_height = scene.layout_height.unwrap_or(height as f32);
     for (index, object) in scene.objects.iter().enumerate() {
         check_material(object)?;
         let data = DataShade::new(scene, scene.object_ids.get(index).copied().unwrap_or(0));
@@ -119,7 +120,7 @@ pub(crate) fn data_scene(scene: &Scene, height: u32, gpu: bool) -> Result<Option
                 let mut corners = Vec::new();
                 point_quads(
                     &camera,
-                    height as f32,
+                    layout_height,
                     positions,
                     colors,
                     sizes,
@@ -145,7 +146,7 @@ pub(crate) fn data_scene(scene: &Scene, height: u32, gpu: bool) -> Result<Option
                 let mut corners = Vec::new();
                 sprite_quad(
                     &camera,
-                    height as f32,
+                    layout_height,
                     *position,
                     *size,
                     *center,

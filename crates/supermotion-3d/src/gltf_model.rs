@@ -777,11 +777,11 @@ fn primitive_mesh(
     let mesh = match normals {
         Some(normals) => {
             let normals = normals.into_iter().map(Vec3::from_array).collect();
-            Mesh { normals, positions, uvs, uvs1, colors, indices }
+            Mesh { normals, positions, uvs, uvs1, colors, indices, ..Mesh::default() }
         }
         None => {
             let normals = vec![Vec3::Y; positions.len()];
-            let smooth = Mesh { positions, normals, uvs, uvs1, colors, indices };
+            let smooth = Mesh { positions, normals, uvs, uvs1, colors, indices, ..Mesh::default() };
             smooth.check()?;
             flat_shaded(&smooth)
         }

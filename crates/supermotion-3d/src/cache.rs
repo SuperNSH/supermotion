@@ -59,13 +59,14 @@ pub struct MeshCache {
 }
 
 fn size_of_mesh(mesh: &Mesh) -> usize {
-    let Mesh { positions, normals, uvs, uvs1, colors, indices } = mesh;
+    let Mesh { positions, normals, uvs, uvs1, colors, indices, laid_on } = mesh;
     size_of_val(positions.as_slice())
         + size_of_val(normals.as_slice())
         + size_of_val(uvs.as_slice())
         + size_of_val(uvs1.as_slice())
         + size_of_val(colors.as_slice())
         + size_of_val(indices.as_slice())
+        + size_of_val(laid_on.as_slice())
 }
 
 impl MeshCache {
