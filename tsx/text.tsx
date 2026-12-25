@@ -48,10 +48,11 @@ export type MeasureOptions = TextFont & {
   maxWidth?: number;
   maxLines?: number;
   balance?: boolean;
+  hyphenate?: "en-US";
   fontVariationSettings?: string;
 };
 
-export type BreakLinesOptions = { balance?: boolean };
+export type BreakLinesOptions = { balance?: boolean; hyphenate?: "en-US" };
 
 export type FitTextProps = TextFont & {
   children: string;
@@ -354,15 +355,20 @@ export function useMeasureText(options: MeasureOptions): () => TextMeasure {
   const text = content(component, options.text);
   const font = { ...resolveFont(component, options), fontVariationSettings: options.fontVariationSettings };
   const maxWidth = optionalPositive(component, "maxWidth", options.maxWidth);
+  const hyphenate = options.hyphenate;
+  if (hyphenate !== undefined && hyphenate !== "en-US") fail(component, `hyphenate must be "en-US", not "${hyphenate}"`);
   const fallback = estimateLayout(font, text, "line");
   const lines = text.split("\n").map((line) => ({ text: line, width: estimateWidth(font, line) }));
   return useKit<TextMeasure>(
     "measure-text",
-    kitArgs(font, text, {
-      maxWidth,
-      maxLines: optionalWhole(component, "maxLines", options.maxLines, 1),
-      balance: options.balance,
-    }),
+    {
+      ...kitArgs(font, text, {
+        maxWidth,
+        maxLines: optionalWhole(component, "maxLines", options.maxLines, 1),
+        balance: options.balance,
+      }),
+      ...(hyphenate === undefined ? {} : { hyphenate }),
+    },
     { width: fallback.width, height: fallback.height, ascent: fallback.ascent, descent: fallback.descent, lines },
   );
 }
@@ -404,7 +410,7 @@ export function breakLines(
   style: TextFont = {},
   options: BreakLinesOptions = {},
 ): () => string[] {
-  const measured = useMeasureText({ ...style, text, maxWidth, balance: options.balance });
+  const measured = useMeasureText({ ...style, text, maxWidth, balance: options.balance, hyphenate: options.hyphenate });
   return () => measured().lines.map((line) => line.text);
 }
 

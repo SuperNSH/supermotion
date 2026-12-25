@@ -193,7 +193,7 @@ Layout and splitting run through the renderer's own font shaping so animated gly
 | `measureTextUnits` | `(component, font, text, by: "line" \| "word" \| "char") => () => TextLayout` | Renderer glyph/word/line boxes. |
 | `textFit` | `(text, maxWidth, style?, overflow?: "clip" \| "ellipsis" \| string) => () => TextFitResult` | Truncates to fit one line of `maxWidth`. |
 | `useTextFit` | `({ text, maxWidth, overflow?, ...font }) => () => TextFitResult` | Object-options form of `textFit`. |
-| `breakLines` | `(text, maxWidth, style?, { balance? }?) => () => string[]` | Wrapped line strings at `maxWidth`. `balance` wraps at the narrowest width that keeps the line count, so the lines come out even. `useMeasureText` takes it too. Types: `BreakLinesOptions`. |
+| `breakLines` | `(text, maxWidth, style?, { balance?, hyphenate? }?) => () => string[]` | Wrapped line strings at `maxWidth`. `balance` wraps at the narrowest width that keeps the line count, so the lines come out even. `hyphenate: "en-US"` (American English only) splits a word at a dictionary point when the whole word does not fit, and ends the line with `-`. `useMeasureText` takes both too. Types: `BreakLinesOptions`. |
 | `FitText` | `<FitText within max min lines? = 1 balance?>text</FitText>` | Largest font size in `[min, max]` fitting `within` on `<= lines` lines. `balance` evens out two or more lines. |
 | `AnimatedText` | `<AnimatedText by? = "word" preset? = "rise" stagger? duration? = 18 delay? maxWidth? maxLines?>text</AnimatedText>` | Splits by `char`, `word`, or `line` (`textPresets`: `rise`, `fade`, `drop`, `scale`, `blur`, `wave`, `flip`, `slide`, `typewriter`, `bounce`). |
 | `textPresets` | `readonly TextPreset[]` | The 10 `AnimatedText` presets. |

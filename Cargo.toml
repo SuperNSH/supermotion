@@ -28,6 +28,7 @@ oxc = { version = "=0.153.0", default-features = false, features = ["ast_visit"]
 base64 = "0.22"
 blake3 = "1"
 imara-diff = "0.2"
+hyphenation = { version = "=0.8.4", features = ["embed_en-us"] }
 flate2 = "1"
 rquickjs = { package = "quickjs-jit", version = "=0.15.3", default-features = false, features = ["std"] }
 ctrlc = { version = "3", features = ["termination"] }

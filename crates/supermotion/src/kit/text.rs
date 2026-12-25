@@ -1,6 +1,7 @@
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
+use hyphenation::{Hyphenator, Language, Load, Standard};
 use nsh_core::{FontVariant, FontVariationSettings, TextAlign};
 use nsh_render::{DEFAULT_FONT_FAMILY, FontRegistry, ShapedBox, TextShape, TextShaper};
 use serde_json::{Value, json};
@@ -10,6 +11,9 @@ use super::Kit;
 
 const FIT_STEPS: u32 = 20;
 const MAX_OUTLINE_CHARS: usize = 2000;
+
+static ENGLISH: LazyLock<Result<Standard, String>> =
+    LazyLock::new(|| Standard::from_embedded(Language::EnglishUS).map_err(|error| error.to_string()));
 
 pub(super) fn run(name: &str, args: &Value, kit: &Kit) -> Option<Result<Value, String>> {
     match name {
@@ -116,7 +120,11 @@ fn measure(args: &Value, kit: &Kit) -> Result<Value, String> {
     let fonts = registry(kit, CALL)?;
     let mut shape = shape_of(args, CALL, font_size(args, CALL)?)?;
     let mut shaper = TextShaper::new(fonts);
-    if args["balance"] == true {
+    let balance = args["balance"] == true;
+    if args["hyphenate"] == "en-US" && shape.max_width.is_some() {
+        let dictionary = ENGLISH.as_ref().map_err(|error| format!("{CALL}: {error}"))?;
+        shape = hyphenated(&mut shaper, shape, dictionary, balance);
+    } else if balance {
         shape.max_width = balanced_width(&mut shaper, &shape);
     }
     let shaped = shaper.shape(&shape, &[]);
@@ -327,6 +335,89 @@ fn balanced_width(shaper: &mut TextShaper<'_>, shape: &TextShape) -> Option<f32>
     Some(high.ceil().min(limit))
 }
 
+fn hyphenated(shaper: &mut TextShaper<'_>, shape: TextShape, dictionary: &Standard, balance: bool) -> TextShape {
+    let Some(limit) = shape.max_width else { return shape };
+    let (mut lines, _) = hyphen_lines(shaper, &shape, limit, dictionary);
+    let count = lines.len();
+    let kept = shape.max_lines as usize;
+    if balance && count > 1 && (kept == 0 || count <= kept) {
+        let (mut low, mut high) = (1.0, limit);
+        for _ in 0..FIT_STEPS {
+            let middle = (low + high) / 2.0;
+            let (trial, whole) = hyphen_lines(shaper, &shape, middle, dictionary);
+            if whole && trial.len() <= count {
+                (high, lines) = (middle, trial);
+            } else {
+                low = middle;
+            }
+        }
+    }
+    if kept > 0 {
+        lines.truncate(kept);
+    }
+    TextShape { text: lines.join("\n"), max_width: None, max_lines: 0, ..shape }
+}
+
+fn hyphen_lines(
+    shaper: &mut TextShaper<'_>,
+    shape: &TextShape,
+    width: f32,
+    dictionary: &Standard,
+) -> (Vec<String>, bool) {
+    let mut lines = Vec::new();
+    let mut whole = true;
+    let mut trial = TextShape { max_width: Some(width), max_lines: 0, ..shape.clone() };
+    for paragraph in shape.text.split('\n') {
+        let mut rest = paragraph;
+        loop {
+            trial.text = rest.to_owned();
+            trial.max_width = Some(width);
+            let wrapped = shaper.shape(&trial, &[]).lines;
+            let [first, second, ..] = wrapped.as_slice() else {
+                lines.push(rest.to_owned());
+                break;
+            };
+            let next = byte_at(rest, second.start);
+            let inside = rest[..next].ends_with(char::is_alphabetic) && rest[next..].starts_with(char::is_alphabetic);
+            let start = if inside {
+                rest[..next].trim_end_matches(char::is_alphabetic).len()
+            } else {
+                next + rest[next..].find(|c: char| c.is_alphabetic() || c.is_whitespace()).unwrap_or(0)
+            };
+            let word = &rest[start..];
+            let word = &word[..word.find(|c: char| !c.is_alphabetic()).unwrap_or(word.len())];
+            trial.max_width = None;
+            let cut = dictionary.hyphenate(word).breaks.into_iter().rev().map(|at| start + at).find(|&at| {
+                trial.text = format!("{}-", &rest[..at]);
+                shaper.shape(&trial, &[]).width <= width
+            });
+            match cut {
+                Some(at) => {
+                    lines.push(format!("{}-", &rest[..at]));
+                    rest = &rest[at..];
+                }
+                None => {
+                    whole &= !inside;
+                    lines.push(first.text.trim_end().to_owned());
+                    rest = &rest[next..];
+                }
+            }
+        }
+    }
+    (lines, whole)
+}
+
+fn byte_at(text: &str, utf16: u32) -> usize {
+    let mut seen = 0;
+    for (byte, character) in text.char_indices() {
+        if seen >= utf16 {
+            return byte;
+        }
+        seen += character.len_utf16() as u32;
+    }
+    text.len()
+}
+
 fn fits_at(shaper: &mut TextShaper<'_>, shape: &TextShape, size: f32, width: f32, lines: u32) -> bool {
     let trial = TextShape { font_size: size, max_width: (lines > 1).then_some(width), max_lines: 0, ..shape.clone() };
     let shaped = shaper.shape(&trial, &[]);
@@ -472,6 +563,26 @@ mod tests {
         assert!(even.lines.iter().any(|line| line.text.contains("extraordinarily")), "{:?}", even.lines);
         let cut = TextShape { max_lines: 1, ..shape.clone() };
         assert_eq!(balanced_width(&mut shaper, &cut), cut.max_width, "truncated text is left alone");
+    }
+
+    #[test]
+    fn hyphenated_lines_fit_and_lose_no_letter() {
+        let registry = FontRegistry::new(false);
+        let mut shaper = TextShaper::new(&registry);
+        let dictionary = ENGLISH.as_ref().expect("the embedded dictionary");
+        let text = "Representative internationalisation, unquestionably!\n\nxyzzyqwrtplkjhgfdsmnbvcz end";
+        let shape = TextShape { max_width: Some(150.0), ..plain(text) };
+        for balance in [false, true] {
+            let broken = hyphenated(&mut shaper, shape.clone(), dictionary, balance);
+            let letters = |text: &str| text.chars().filter(|c| !c.is_whitespace() && *c != '-').collect::<String>();
+            assert_eq!(letters(&broken.text), letters(text));
+            assert!(broken.text.contains("-\n"), "{}", broken.text);
+            for line in shaper.shape(&broken, &[]).lines {
+                assert!(line.width <= 150.0, "{:?} in {}", line, broken.text);
+            }
+        }
+        let cut = TextShape { max_lines: 2, ..shape };
+        assert_eq!(hyphenated(&mut shaper, cut, dictionary, true).text.lines().count(), 2);
     }
 
     #[test]
