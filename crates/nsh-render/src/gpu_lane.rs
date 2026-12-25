@@ -3,14 +3,14 @@ use std::sync::Arc;
 use nsh_scene::display::Pixels;
 use skia_safe::{
     AlphaType, ColorType, Image, ImageInfo, PixelGeometry, Surface, SurfaceProps, SurfacePropsFlags,
-    gpu::{self, BackendTexture, Budgeted, DirectContext, FlushInfo, Mipmapped, SurfaceOrigin},
+    gpu::{self, BackendTexture, Budgeted, FlushInfo, Mipmapped, SurfaceOrigin},
 };
 
 use crate::{
     RenderError,
     gpu::SHARED_TEXTURE_USAGES,
     gpu_blend::{self, Batch, BlendBuffers},
-    gpu_context::SharedGpuContext,
+    gpu_context::{GaneshContext, SharedGpuContext},
     gpu_filter::{self, FilterAtlas, FilterTile},
     gpu_yuv::{self, YuvBuffers},
 };
@@ -20,7 +20,7 @@ const POOLED_TEXTURES: usize = 16;
 
 pub(crate) struct GpuLane {
     shared: &'static SharedGpuContext,
-    context: DirectContext,
+    context: GaneshContext<'static>,
     textures: Vec<Texture>,
     pub(crate) frame: u64,
     pub(crate) held: Vec<wgpu::Texture>,
@@ -413,7 +413,36 @@ fn handed_back_state(_shared: &SharedGpuContext) -> Option<gpu::MutableTextureSt
 
 #[cfg(test)]
 mod tests {
+    use std::{sync::mpsc, time::Duration};
+
     use super::GpuLane;
+    use crate::SharedGpuContext;
+
+    #[test]
+    fn a_lane_closes_only_when_no_other_thread_uses_the_vulkan_queue() {
+        let Ok(shared) = SharedGpuContext::get() else {
+            return;
+        };
+        if shared.backend() != wgpu::Backend::Vulkan || shared.ganesh_available().is_err() {
+            return;
+        }
+        let (step, steps) = mpsc::channel();
+        let (close, closing) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let lane = GpuLane::open().expect("a lane");
+            step.send("open").expect("the test waits");
+            closing.recv().expect("the test says when");
+            drop(lane);
+            step.send("closed").expect("the test waits");
+        });
+        assert_eq!(steps.recv(), Ok("open"));
+        let queue = shared.lock_queue();
+        close.send(()).expect("the lane waits");
+        assert!(steps.recv_timeout(Duration::from_millis(300)).is_err(), "the lane closed while the queue was in use");
+        drop(queue);
+        assert_eq!(steps.recv(), Ok("closed"));
+        worker.join().expect("the lane's thread");
+    }
 
     #[test]
     fn a_texture_borrowed_twice_in_a_frame_is_wrapped_once() {

@@ -1,5 +1,6 @@
 use std::{
     cell::Cell,
+    ops::{Deref, DerefMut},
     sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError},
 };
 
@@ -31,6 +32,33 @@ impl Drop for QueueGuard<'_> {
         if self.lock.is_some() {
             HOLDS_QUEUE.set(false);
         }
+    }
+}
+
+pub struct GaneshContext<'a> {
+    shared: &'a SharedGpuContext,
+    context: DirectContext,
+}
+
+impl Deref for GaneshContext<'_> {
+    type Target = DirectContext;
+
+    fn deref(&self) -> &DirectContext {
+        &self.context
+    }
+}
+
+impl DerefMut for GaneshContext<'_> {
+    fn deref_mut(&mut self) -> &mut DirectContext {
+        &mut self.context
+    }
+}
+
+impl Drop for GaneshContext<'_> {
+    fn drop(&mut self) {
+        // why: Skia submits to the VkQueue and waits on it when a context closes, and NVIDIA loses the device if another thread submits meanwhile.
+        let _queue = self.shared.lock_queue();
+        self.context.release_resources_and_abandon();
     }
 }
 
@@ -77,9 +105,9 @@ impl SharedGpuContext {
         PROBE.get_or_init(|| self.direct_context().map(drop)).clone()
     }
 
-    pub fn direct_context(&self) -> Result<DirectContext, String> {
+    pub fn direct_context(&self) -> Result<GaneshContext<'_>, String> {
         let native = self.native.as_ref().ok_or_else(|| format!("{NO_GANESH}, not {:?}", self.backend))?;
-        native.direct_context()
+        Ok(GaneshContext { shared: self, context: native.direct_context()? })
     }
 
     // why: vkQueueSubmit needs external synchronization, and Skia and wgpu submit to the same VkQueue.
