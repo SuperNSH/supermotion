@@ -4,7 +4,7 @@ use rapier3d::{
 };
 use serde_json::{Map, Value};
 
-use super::{Group, above_zero, number, refused, space, space::Space};
+use super::{Group, above_zero, flag, number, refused, space, space::Space};
 use crate::Error;
 
 const MAX_JOINTS: usize = 10_000;
@@ -25,6 +25,7 @@ pub(super) struct Joint {
     kind: Type,
     pub(super) a: usize,
     pub(super) b: usize,
+    pub(super) multibody: bool,
     anchors: [Vector; 2],
     axis: Vector,
     limits: Option<[f32; 2]>,
@@ -93,11 +94,11 @@ fn joint(index: usize, value: &Value, groups: &[Group], space: Space) -> Result<
     let kind_name = fields.get("type").unwrap_or(&Value::Null);
     let flat = space.plane.is_some();
     let (kind, own): (Type, &[&str]) = match kind_name.as_str() {
-        Some("hinge") if flat => (Type::Hinge, &["limits", "motor"]),
-        Some("hinge") => (Type::Hinge, &["axis", "limits", "motor"]),
-        Some("ball") => (Type::Ball, &[]),
-        Some("fixed") => (Type::Fixed, &[]),
-        Some("slider") => (Type::Slider, &["axis", "limits", "motor"]),
+        Some("hinge") if flat => (Type::Hinge, &["limits", "motor", "multibody"]),
+        Some("hinge") => (Type::Hinge, &["axis", "limits", "motor", "multibody"]),
+        Some("ball") => (Type::Ball, &["multibody"]),
+        Some("fixed") => (Type::Fixed, &["multibody"]),
+        Some("slider") => (Type::Slider, &["axis", "limits", "motor", "multibody"]),
         Some("rope") => (Type::Rope, &["length"]),
         Some("spring") => (Type::Spring, &["length", "stiffness", "damping"]),
         _ => {
@@ -166,6 +167,7 @@ fn joint(index: usize, value: &Value, groups: &[Group], space: Space) -> Result<
         kind,
         a,
         b,
+        multibody: flag(fields, "multibody", &format!("{at}.multibody"))?,
         anchors: [anchor("anchorA")?, anchor("anchorB")?],
         axis,
         limits,

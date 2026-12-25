@@ -16,6 +16,8 @@ use crate::{
 };
 
 #[cfg(test)]
+mod arm_tests;
+#[cfg(test)]
 mod collider_tests;
 #[cfg(test)]
 mod declare_tests;

@@ -1,11 +1,16 @@
 use rapier3d::{
-    dynamics::{LockedAxes, MassProperties, RigidBodyBuilder, RigidBodyHandle, RigidBodyType},
+    dynamics::{LockedAxes, MassProperties, MultibodyJointHandle, RigidBodyBuilder, RigidBodyHandle, RigidBodyType},
     geometry::{ColliderBuilder, SharedShape},
     math::{Pose, Rotation, Vector},
     pipeline::PhysicsWorld,
 };
 
-use super::{Body, Group, Scene, events::Contacts, refused};
+use super::{
+    Body, Group, Scene,
+    arm::{self, Reach},
+    events::Contacts,
+    refused,
+};
 use crate::Error;
 
 pub(super) struct Sim<'a> {
@@ -17,6 +22,7 @@ pub(super) struct Sim<'a> {
     waiting: Vec<(u64, usize)>,
     held: Vec<(u64, usize)>,
     joints: Vec<usize>,
+    hanging: Vec<Option<MultibodyJointHandle>>,
     pub(super) contacts: Contacts,
     pub(super) step: u64,
 }
@@ -54,6 +60,7 @@ impl<'a> Sim<'a> {
             fps,
             world,
             handles: vec![None; bodies.len()],
+            hanging: vec![None; bodies.len()],
             bodies,
             waiting,
             held,
@@ -103,6 +110,7 @@ impl<'a> Sim<'a> {
             self.handles[index] = Some(self.world.insert(builder, collider).0);
         }
         let mut waiting = Vec::new();
+        let mut hung = Vec::new();
         for &index in &self.joints {
             let joint = &self.scene.joints[index];
             let (Some(a), Some(b)) = (self.handles[joint.a], self.handles[joint.b]) else {
@@ -111,9 +119,18 @@ impl<'a> Sim<'a> {
             };
             let poses = [a, b].map(|handle| *self.world.bodies[handle].position());
             let data = joint.build([&poses[0], &poses[1]])?;
-            self.world.insert_impulse_joint(a, b, data);
+            if joint.multibody {
+                let handle = self.world.multibody_joints.insert(a, b, data, true).expect("a tree, checked");
+                self.hanging[joint.b] = Some(handle);
+                hung.push(handle);
+            } else {
+                self.world.insert_impulse_joint(a, b, data);
+            }
         }
         self.joints = waiting;
+        for handle in hung {
+            arm::launch(&mut self.world, handle);
+        }
         Ok(())
     }
 
@@ -137,6 +154,7 @@ impl<'a> Sim<'a> {
                 self.world.bodies[*handle].set_next_kinematic_position(path.at(next).0);
             }
         }
+        self.reach(next);
         self.contacts.before_step(&self.world);
         self.world.step();
         self.contacts.after_step(&self.world, self.step);
@@ -145,6 +163,22 @@ impl<'a> Sim<'a> {
             self.flatten();
         }
         Ok(())
+    }
+
+    fn reach(&mut self, frame: f64) {
+        let reaches: Vec<_> = self
+            .bodies
+            .iter()
+            .enumerate()
+            .filter_map(|(index, (group, _, _))| {
+                let goal = group.goal.as_ref()?;
+                let (joint, body) = (self.hanging[index]?, self.handles[index]?);
+                let target = goal.path.at(frame).0.translation;
+                Some((Reach { joint, body, target }, goal))
+            })
+            .collect();
+        let step = self.world.integration_parameters.dt;
+        arm::reach(&mut self.world, &reaches, step);
     }
 
     fn flatten(&mut self) {

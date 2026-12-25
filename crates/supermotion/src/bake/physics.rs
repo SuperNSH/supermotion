@@ -9,6 +9,7 @@ use supermotion_3d::bake::{BakeData, MAX_BYTES, MAX_TRACKS, TrackData, Values, b
 use super::{Job, Kind};
 use crate::Error;
 
+mod arm;
 mod events;
 #[cfg(test)]
 mod flat_tests;
@@ -29,7 +30,7 @@ pub(super) const KIND: Kind = Kind { name: "physics", version: 1, inputs: models
 const MAX_BODIES: usize = 10_000;
 const SCENE_FIELDS: [&str; 9] =
     ["kind", "gravity", "stepsPerSecond", "ground", "walls", "plane", "bodies", "joints", "events"];
-const BODY_FIELDS: [&str; 13] = [
+const BODY_FIELDS: [&str; 14] = [
     "shape",
     "type",
     "positions",
@@ -43,6 +44,7 @@ const BODY_FIELDS: [&str; 13] = [
     "ccd",
     "path",
     "release",
+    "goal",
 ];
 const PLACED_BY_PATH: [&str; 4] = ["positions", "rotations", "velocity", "spin"];
 
@@ -68,6 +70,7 @@ struct Group {
     ccd: bool,
     disc: Option<f32>,
     path: Option<Path>,
+    goal: Option<arm::Goal>,
     bodies: Vec<Body>,
 }
 
@@ -224,6 +227,7 @@ fn scene(spec: &Value, models: &Models) -> Result<Scene, Error> {
     }
     let events = events::settings(fields.get("events"))?;
     let joints = joints::joints(fields.get("joints"), &groups, space)?;
+    arm::check(&groups, &joints)?;
     Ok(Scene { gravity, rate, ground, walls, space, joints, groups, events })
 }
 
@@ -295,6 +299,7 @@ fn group(name: &str, value: &Value, space: Space, models: &Models) -> Result<Gro
             None => bodies(&at, fields, space)?,
         },
         path,
+        goal: arm::goal(&at, fields.get("goal"), space)?,
     })
 }
 

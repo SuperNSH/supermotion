@@ -13,12 +13,15 @@ export type PhysicsShape =
 
 export type PhysicsPathKey = { frame: number; position: PhysicsPoint; rotation?: PhysicsAngle };
 
+export type PhysicsGoal = { anchor?: PhysicsPoint; path: { frame: number; position: PhysicsPoint }[] };
+
 export type PhysicsBodies = PhysicsShape & {
   density?: number;
   friction?: number;
   restitution?: number;
   start?: number | number[];
   ccd?: boolean;
+  goal?: PhysicsGoal;
 } & (
     | {
         type?: "dynamic" | "fixed";
@@ -37,8 +40,8 @@ type Driven = { axis?: PhysicsPoint; limits?: [number, number]; motor?: { speed:
 
 export type PhysicsJoint = Ends &
   (
-    | ({ type: "hinge" | "slider" } & Driven)
-    | { type: "ball" | "fixed" }
+    | ({ type: "hinge" | "slider"; multibody?: boolean } & Driven)
+    | { type: "ball" | "fixed"; multibody?: boolean }
     | { type: "rope"; length?: number }
     | { type: "spring"; length?: number; stiffness?: number; damping?: number }
   );

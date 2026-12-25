@@ -60,6 +60,26 @@ A joint is `{ type, a, b, anchorA?, anchorB? }`. `a` and `b` are body names (`"b
 
 `motor` is `{ speed, maxForce? }`. Bodies joined by `rope` or `spring` still collide with each other; the others do not.
 
+## Ragdolls and robot arms
+
+`multibody: true` on a `hinge`, `slider`, `ball` or `fixed` joint makes `b` a link that hangs from `a`. Such a chain cannot stretch or come apart, however heavy or fast it is. Use it for a ragdoll or an arm, with `limits` on hinges to stop elbows bending backwards.
+
+The chain must be a tree: a body hangs from one parent at most, and a joint that closes a loop stays without `multibody`. `b` is dynamic with no `velocity` or `spin`; give those to the first body and the whole chain is thrown. Neither end takes a `release`, and `a` cannot be kinematic (tie a moving body to the chain with an ordinary joint).
+
+A body that hangs in a chain can take a `goal` (a `PhysicsGoal`): `{ path: [{ frame, position }], anchor? }`. The joints above it turn so the point `anchor` (from the body's centre, in its own frame) follows the path, and what the arm hits is pushed. A single key is a fixed target. The arm jumps to wherever the path is, so start the path where the anchor is. A target out of reach leaves the arm stretched towards it, and joint limits still hold. A goal overrides the motors of the joints it turns.
+
+```tsx
+joints: [
+  { type: "ball", a: "base", b: "upper", anchorB: [-0.6, 0, 0], multibody: true },
+  { type: "ball", a: "upper", b: "fore", anchorA: [0.6, 0, 0], anchorB: [-0.6, 0, 0], multibody: true },
+],
+// in bodies
+fore: {
+  shape: "box", size: [1.1, 0.16, 0.16], positions: [-1.2, 1.6, 0],
+  goal: { anchor: [0.55, 0, 0], path: [{ frame: 0, position: [-0.65, 1.6, 0] }, { frame: 45, position: [-2.4, 3, 0] }] },
+},
+```
+
 ## Flat scenes
 
 With `plane: { pixelsPerMetre }` the scene is flat and written in composition pixels, y down: `positions`, `velocity`, anchors and `walls: { x, y }` are `[x, y]`, `rotations` and `spin` are one clockwise angle in degrees, shapes are `box` (`size: [w, h]`), `sphere` (a disc), `capsule` and `hull`, and `gravity` stays in m/s² with y up. `ground` is refused: use a `walls.y` bound. Each body group is saved as one `[x, y, angle]` row per body; no TSX call reads those rows yet, only the events do.
@@ -108,4 +128,5 @@ For a flat card, draw one copy of the card per piece with `clipPath: piece.clipP
 - `examples/features/physics.tsx` (dominoes, a Newton's cradle, falling letter blocks) rendered 150 frames on the CPU with equal frame hashes at 1 and 8 workers.
 - `examples/features/shatter.tsx` (a 3D pane hit by a ball, 75 frames, and a flat card, 45 frames) rendered on the CPU with equal frame hashes at 1 and 8 workers.
 - A scene that drops three copies of a small OBJ model onto the floor rendered 60 frames on the CPU with equal frame hashes at 1 and 8 workers.
+- `examples/features/ragdoll.tsx` (a ragdoll thrown down steps and an arm that follows a goal through crates) rendered 150 frames on the CPU with equal frame hashes at 1 and 8 workers.
 - This was on macOS (Apple silicon). Equal results on Linux and Windows have not been checked.
