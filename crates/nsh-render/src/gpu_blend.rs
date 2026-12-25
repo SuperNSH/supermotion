@@ -411,6 +411,7 @@ mod tests {
         let Ok(shared) = SharedGpuContext::get() else {
             return;
         };
+        let _queue = shared.lock_queue();
         assert_eq!(BATCH, 16);
         let (width, height) = (16u32, 8u32);
         let mut raw_frames = Vec::new();
@@ -455,6 +456,7 @@ mod tests {
         let Ok(shared) = SharedGpuContext::get() else {
             return;
         };
+        let _queue = shared.lock_queue();
         let (width, height) = (16u32, 8u32);
         let count = 20usize;
         let weights: Vec<u32> = (0..count).map(|i| (i as u32 % 3) + 1).collect();

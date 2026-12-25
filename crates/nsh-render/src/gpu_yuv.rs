@@ -212,6 +212,7 @@ mod tests {
         let Ok(shared) = SharedGpuContext::get() else {
             return;
         };
+        let _queue = shared.lock_queue();
         let (width, height) = (16u32, 8u32);
         let mut rgba = Vec::with_capacity((width * height * 4) as usize);
         for y in 0..height {
