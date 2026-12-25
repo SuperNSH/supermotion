@@ -586,3 +586,36 @@ fn spotlight_steps_lights_one_area_and_then_the_next() {
     );
     assert!(red("55", first.0, first.1) < 120 && red("55", second.0, second.1) > 240, "the light did not move");
 }
+
+#[test]
+fn logo_sting_plays_in_every_style() {
+    let dir = project_with(
+        "logo-sting",
+        "LogoSting",
+        r##"<LogoSting name="Northwind" theme={{ accent: "#ff00ff" }} durationInFrames={60} />"##,
+    );
+    let mut seen: Vec<Vec<[u8; 4]>> = Vec::new();
+    for variant in ["draw-on", "assemble", "flash", "rings"] {
+        write_entry(
+            dir.path(),
+            "video.tsx",
+            "import { LogoSting } from \"./components/logo-sting\";",
+            &format!(
+                r##"<LogoSting variant="{variant}" name="Northwind" theme={{{{ accent: "#ff00ff" }}}} durationInFrames={{60}} />"##
+            ),
+        );
+        assert!(magenta_pixels(&still(dir.path(), "40")) > 200, "{variant}: no mark");
+        assert_eq!(magenta_pixels(&still(dir.path(), "0")), 0, "{variant}: no entrance");
+        assert_eq!(magenta_pixels(&still(dir.path(), "59")), 0, "{variant}: no exit");
+        let early = rgba_of(&still(dir.path(), "8"));
+        assert!(!seen.contains(&early), "{variant} looks like an earlier variant");
+        seen.push(early);
+    }
+    write_entry(
+        dir.path(),
+        "video.tsx",
+        "import { LogoSting } from \"./components/logo-sting\";",
+        r##"<LogoSting variant="nope" name="N" />"##,
+    );
+    refuses(dir.path(), "LogoSting: variant \"nope\"");
+}
