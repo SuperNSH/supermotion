@@ -33,6 +33,7 @@ use crate::scene::{
 use crate::shade::project;
 use crate::shadow::{self, DepthBias, MAX_LAYERS};
 use crate::surface_maps::SurfaceMap;
+use crate::world::distance_in_front;
 
 mod lens;
 mod rays;
@@ -6695,7 +6696,7 @@ impl WorldScene {
             (0..mesh.positions.len()).for_each(|index| self.floats.extend(place(index, None, Vec3::ZERO)));
         }
         let translucent = tint.w < 1.0 || mesh.colors.iter().any(|color| color.w < 1.0);
-        for face in mesh.indices.as_chunks::<3>().0 {
+        for (triangle, face) in mesh.indices.as_chunks::<3>().0.iter().enumerate() {
             let order = if mirrored { [face[0], face[2], face[1]] } else { *face };
             let world = order.map(|index| matrix.transform_point3(mesh.positions[index as usize]));
             let cross = (world[1] - world[0]).cross(world[2] - world[0]);
@@ -6719,10 +6720,13 @@ impl WorldScene {
             } else {
                 order.map(|index| first + index)
             };
-            let centroid = (world[0] + world[1] + world[2]) * (1.0 / 3.0);
+            let key = match mesh.laid_on.get(triangle) {
+                Some(&under) => distance_in_front(matrix.transform_point3(under), self.eye),
+                None => ((world[0] + world[1] + world[2]) * (1.0 / 3.0)).distance_squared(self.eye),
+            };
             let transparent = sorted || (translucent && order.iter().any(|&index| color(index as usize).w < 1.0));
             let out = if transparent { &mut self.transparent } else { &mut self.opaque };
-            out.push(WorldTriangle { corners, key: centroid.distance_squared(self.eye), material: index });
+            out.push(WorldTriangle { corners, key, material: index });
         }
     }
 

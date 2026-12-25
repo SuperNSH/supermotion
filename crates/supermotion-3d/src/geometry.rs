@@ -317,6 +317,7 @@ pub fn polygon(points: &[Vec2]) -> Result<Mesh> {
         uvs1: Vec::new(),
         colors: Vec::new(),
         indices: Vec::with_capacity(n_pts.saturating_sub(2) * 3),
+        laid_on: Vec::new(),
     };
     for &p in &pts {
         mesh.positions.push(Vec3::new(p.x, p.y, 0.0));
@@ -1428,6 +1429,7 @@ fn subdivided_polyhedron(triangles: Vec<[Vec3; 3]>, radius: f32, detail: u32) ->
         uvs1: Vec::new(),
         colors: Vec::new(),
         indices: Vec::with_capacity(out_len),
+        laid_on: Vec::new(),
     };
     for [ia, ib, ic] in faces {
         let (a, b, c) = (verts[ia as usize] * radius, verts[ib as usize] * radius, verts[ic as usize] * radius);

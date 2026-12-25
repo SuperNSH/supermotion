@@ -3483,6 +3483,27 @@ fn the_gpu_renderer_matches_the_cpu_on_a_decal() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn a_decal_stays_on_top_of_a_mesh_that_fades_on_both_renderers() -> Result<()> {
+    let scene = parse_scene(
+        r#"{"camera":{"position":[0,0,4],"target":[0,0,0],"up":[0,1,0],"fov":45,"near":0.1,"far":100},
+        "environment":"none","toneMapping":"linear","antialias":4,"lights":[{"type":"ambient","intensity":1}],
+        "objects":[{"kind":"mesh","component":"Mesh","geometry":"box","args":[2,2,2],
+        "material":{"color":[0.2,0.2,0.2,1],"opacity":0.5},
+        "decals":[{"map":"red.png","matrix":[1,0,0,0,0,1,0,0,0,0,1,0,0.68,0.2,1,1],"size":[0.4,0.4,1]}]}]}"#,
+        &mut OneTexture(Arc::new(Texture::from_srgb_rgba8(1, 1, &[255, 0, 0, 255])?)),
+    )?;
+    let mut images = vec![render(&scene, 240, 180, 4)?];
+    if let Some((device, queue)) = device() {
+        images.push(gpu_image(&device, &queue, &scene, 240, 180));
+    }
+    for (renderer, image) in ["CPU", "GPU"].iter().zip(&images) {
+        let [red, green, _, alpha] = pixel_at(image, 169, 75);
+        assert!(alpha.abs_diff(191) <= 2 && red > 170 && green < 35, "{renderer}: {red},{green}, alpha {alpha}");
+    }
+    parity(&scene, "a decal that fades")
+}
+
 fn pixel_sized(width: f32, camera: &str, fields: &str) -> Result<Scene> {
     let place = r#""objectId":255,"matrix":[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1]"#;
     let json = format!(

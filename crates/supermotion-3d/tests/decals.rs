@@ -16,8 +16,12 @@ impl Assets for Red {
 }
 
 fn scene(geometry: &str, decals: &str) -> Result<Scene> {
+    with_opacity(geometry, decals, 1.0)
+}
+
+fn with_opacity(geometry: &str, decals: &str, opacity: f32) -> Result<Scene> {
     let json = format!(
-        r#"{{"camera":{{"position":[0,0,4],"target":[0,0,0],"up":[0,1,0],"fov":45,"near":0.1,"far":100}},"environment":"none","toneMapping":"linear","antialias":1,"lights":[{{"type":"ambient","intensity":1}}],"objects":[{{"kind":"mesh","component":"Mesh",{geometry},"material":{{"color":[0.2,0.2,0.2,1]}},"decals":{decals}}}]}}"#
+        r#"{{"camera":{{"position":[0,0,4],"target":[0,0,0],"up":[0,1,0],"fov":45,"near":0.1,"far":100}},"environment":"none","toneMapping":"linear","antialias":1,"lights":[{{"type":"ambient","intensity":1}}],"objects":[{{"kind":"mesh","component":"Mesh",{geometry},"material":{{"color":[0.2,0.2,0.2,1],"opacity":{opacity}}},"decals":{decals}}}]}}"#
     );
     parse_scene(&json, &mut Red)
 }
@@ -102,6 +106,37 @@ fn instance_colours_tint_the_mesh_but_not_its_decal() -> Result<()> {
     assert_eq!(colours.len(), 2);
     assert_eq!(colours[0][1][..3], [0.0, 1.0, 0.0], "the mesh keeps its tint");
     assert_eq!(colours[1], [[1.0, 1.0, 1.0, 1.0], [1.0, 1.0, 1.0, 0.5]], "the decal keeps only the fade");
+    Ok(())
+}
+
+fn red_at(image: &supermotion_3d::Image, x: usize, y: usize) -> [u8; 4] {
+    let at = (y * 64 + x) * 4;
+    [image.rgba[at], image.rgba[at + 1], image.rgba[at + 2], image.rgba[at + 3]]
+}
+
+#[test]
+fn a_decal_fades_with_the_opacity_of_its_mesh() -> Result<()> {
+    let cube = r#""geometry":"box","args":[1,1,1]"#;
+    let middle = decal([0.0, 0.0, 0.5], [0.8, 0.8, 0.5]);
+    let side = decal([0.34, 0.1, 0.5], [0.2, 0.2, 0.5]);
+    let ghost =
+        format!(r#"{cube},"instances":{{"matrices":[[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1]],"colors":[[1,1,1,0.5]]}}"#);
+    for (sticker, [x, y], reach) in [(middle, [32, 32], 6), (side, [39, 30], 2)] {
+        for (geometry, opacity, covered) in
+            [(cube, 1.0, 255), (cube, 0.5, 191), (cube, 0.1, 48), (cube, 0.0, 0), (&ghost, 1.0, 191)]
+        {
+            let stuck = with_opacity(geometry, &format!("[{sticker}]"), opacity)?;
+            let painted = render(&stuck, 64, 64, 1)?;
+            assert_eq!(painted.rgba, render(&stuck, 64, 64, 4)?.rgba);
+            let seen = red_at(&painted, x, y);
+            assert!(seen[3].abs_diff(covered) <= 2, "opacity {opacity} covers {}, not {covered}", seen[3]);
+            let on_top = covered == 0 || u32::from(seen[0]) > 5 * u32::from(seen[1]);
+            assert!(on_top, "opacity {opacity} at {x},{y}: the sticker is under its mesh, {seen:?}");
+            for (x, y) in (y - reach..y + reach).flat_map(|y| (x - reach..x + reach).map(move |x| (x, y))) {
+                assert_eq!(red_at(&painted, x, y), seen, "opacity {opacity} at {x},{y}");
+            }
+        }
+    }
     Ok(())
 }
 

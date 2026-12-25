@@ -10,6 +10,7 @@ use crate::scene::{Mesh, check_transform};
 
 const UNIT_TRIANGLES: usize = 4096;
 const UNIT_VERTICES: usize = 16384;
+const IN_FRONT: f32 = 0.9999;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Attributes {
@@ -27,6 +28,7 @@ pub(crate) struct Part {
     pub(crate) casts_shadow: bool,
     pub(crate) translucent: bool,
     pub(crate) sort_key: Option<f32>,
+    pub(crate) laid_on: Range<usize>,
     pub(crate) overlay: Option<Overlay>,
     pub(crate) object_space: ObjectSpace,
 }
@@ -50,6 +52,7 @@ pub(crate) struct World {
     pub(crate) positions: Vec<Vec3>,
     pub(crate) attributes: Vec<Attributes>,
     pub(crate) corners: Vec<[u32; 3]>,
+    pub(crate) laid_on: Vec<Vec3>,
     pub(crate) parts: Vec<Part>,
 }
 
@@ -88,6 +91,8 @@ impl World {
         if flat {
             self.split_corners(first, start);
         }
+        let anchors = self.laid_on.len();
+        self.laid_on.extend(mesh.laid_on.iter().map(|&point| matrix.transform_point3(point)));
         self.parts.push(Part {
             corners: start..self.corners.len(),
             bounds,
@@ -95,6 +100,7 @@ impl World {
             casts_shadow,
             translucent: tint.w < 1.0 || mesh.colors.iter().any(|color| color.w < 1.0),
             sort_key: None,
+            laid_on: anchors..self.laid_on.len(),
             overlay: None,
             object_space: ObjectSpace::of(matrix),
         });
@@ -144,6 +150,7 @@ impl World {
             casts_shadow: false,
             translucent,
             sort_key,
+            laid_on: 0..0,
             overlay,
             object_space: ObjectSpace::WORLD,
         });
@@ -168,10 +175,22 @@ impl World {
         (center, reach.into_iter().fold(1e-3f32, f32::max))
     }
 
+    pub(crate) fn distance_squared(&self, part: &Part, triangle: usize, eye: Vec3) -> f32 {
+        if let Some(&under) = self.laid_on[part.laid_on.clone()].get(triangle - part.corners.start) {
+            return distance_in_front(under, eye);
+        }
+        let centroid = self.corners[triangle].iter().map(|&index| self.positions[index as usize]).sum::<Vec3>() / 3.0;
+        centroid.distance_squared(eye)
+    }
+
     pub(crate) fn vertex(&self, index: u32) -> WVertex {
         let Attributes { normal, uv, uv1, color } = self.attributes[index as usize];
         WVertex { world: self.positions[index as usize], normal, uv, uv1, color }
     }
+}
+
+pub(crate) fn distance_in_front(under: Vec3, eye: Vec3) -> f32 {
+    under.distance_squared(eye) * IN_FRONT
 }
 
 pub(crate) fn bounds_of(points: &[Vec3]) -> [Vec3; 2] {

@@ -588,8 +588,9 @@ fn push_decals(
             if under.shader.as_ref().is_some_and(|shader| shader.vertex_wgsl.is_some()) {
                 return Err(Error::new("decals cannot follow a shaderMaterial that has vertexWgsl"));
             }
+            let fades = matches!(under.alpha_mode, AlphaMode::Auto | AlphaMode::Blend);
             let material = Material {
-                color: Vec4::ONE,
+                color: Vec3::ONE.extend(if fades { under.color.w } else { 1.0 }),
                 texture: Some(map),
                 roughness: under.roughness,
                 metalness: under.metalness,
@@ -601,11 +602,18 @@ fn push_decals(
             };
             let first = out.len();
             push_mesh_object(Arc::new(mesh), matrix, material, fields, assets, out)?;
+            let mut see_through = under.is_transparent();
             if let Some(Object::InstancedMesh { instances, .. }) = out.get_mut(first) {
                 for instance in instances {
                     instance.color = Vec3::ONE.extend(instance.color.w);
                     instance.matrix = part * instance.matrix * part.inverse();
+                    see_through |= instance.color.w < 1.0;
                 }
+            }
+            if let Some(Object::Mesh { mesh, .. } | Object::InstancedMesh { mesh, .. }) = out.get_mut(first)
+                && !see_through
+            {
+                Arc::make_mut(mesh).laid_on.clear();
             }
         }
     }

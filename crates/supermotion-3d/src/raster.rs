@@ -259,18 +259,14 @@ impl Batch {
         for (index, corners) in unit {
             let part = &world.parts[*index];
             let material = &materials[part.material as usize];
-            for face in &world.corners[corners.clone()] {
+            for triangle in corners.clone() {
+                let face = &world.corners[triangle];
                 let clip = face.map(|index| clips[index as usize]);
                 let codes = clip.map(clip_code);
                 if codes[0] & codes[1] & codes[2] != 0 {
                     continue;
                 }
-                let distance = || {
-                    part.sort_key.unwrap_or_else(|| {
-                        let centroid = face.iter().map(|&index| world.positions[index as usize]).sum::<Vec3>() / 3.0;
-                        centroid.distance_squared(view.eye)
-                    })
-                };
+                let distance = || part.sort_key.unwrap_or_else(|| world.distance_squared(part, triangle, view.eye));
                 if (codes[0] | codes[1] | codes[2]) & 0b11_0000 == 0 {
                     out.add(world, part, *index, material, view, *face, clip, distance);
                     continue;

@@ -208,6 +208,7 @@ pub struct Mesh {
     pub uvs1: Vec<Vec2>,
     pub colors: Vec<Vec4>,
     pub indices: Vec<u32>,
+    pub(crate) laid_on: Vec<Vec3>,
 }
 
 impl Mesh {

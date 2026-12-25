@@ -933,6 +933,7 @@ fn skin_mesh(source: &Mesh, skin: &SkinWeights, skeleton: &Skeleton, world: &[Ma
         uvs1: source.uvs1.clone(),
         colors: source.colors.clone(),
         indices: source.indices.clone(),
+        laid_on: Vec::new(),
     };
     for (vertex, (&position, &normal)) in source.positions.iter().zip(&source.normals).enumerate() {
         let matrix = skin_matrix(&joints, skin.joints[vertex], skin.weights[vertex]);
@@ -952,6 +953,7 @@ impl MorphTargets {
             uvs1: base.uvs1.clone(),
             colors: base.colors.clone(),
             indices: base.indices.clone(),
+            laid_on: Vec::new(),
         };
         for (target, &weight) in self.positions.chunks_exact(vertices).zip(weights) {
             if weight == 0.0 {
@@ -1017,6 +1019,7 @@ pub(crate) fn flat_shaded(source: &Mesh) -> Mesh {
         uvs1: if source.uvs1.is_empty() { Vec::new() } else { Vec::with_capacity(count) },
         colors: if source.colors.is_empty() { Vec::new() } else { Vec::with_capacity(count) },
         indices: Vec::with_capacity(count),
+        laid_on: Vec::new(),
     };
     for tri in source.indices.as_chunks::<3>().0 {
         let corners = [tri[0] as usize, tri[1] as usize, tri[2] as usize];
