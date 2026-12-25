@@ -387,6 +387,21 @@ fn a_three_point_route_reaches_the_middle_point_at_its_share_of_the_distance() {
 }
 
 #[test]
+fn an_arc_still_lifts_a_dense_track() {
+    let points: Vec<Value> = (0..100).map(|index| json!([f64::from(index) * 1.8 - 90.0, 0])).collect();
+    let middle_row = |image: Image| {
+        let rows: Vec<usize> = (0..image.pixels.len() / 4)
+            .filter(|&index| (300..660).contains(&(index % image.width)) && green(image.pixel(index)))
+            .map(|index| index / image.width)
+            .collect();
+        rows.iter().sum::<usize>() as f64 / rows.len() as f64
+    };
+    let flat = middle_row(route(json!({ "points": points })));
+    let arced = middle_row(route(json!({ "points": points, "curve": "arc" })));
+    assert!(arced < flat - 0.4, "no lift: arc at row {arced}, great circle at row {flat}");
+}
+
+#[test]
 fn two_points_draw_the_same_pixels_as_from_and_to() {
     let points = json!([[-74, 40.7], [103.8, 1.35]]);
     let listed = route(json!({ "points": points, "progress": 0.63, "marker": "plane" }));

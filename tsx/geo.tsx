@@ -1408,6 +1408,7 @@ export type MapRouteProps = MapRouteEnds & {
 const ROUTE_SAMPLES = 96;
 const MAX_ROUTE_POINTS = 20000;
 const TRACK_SAMPLE_ANGLE = 2 * DEG;
+const ARC_LEG_SAMPLES = 8;
 const PLANE_SHAPE: readonly [number, number][] = [
   [1, 0],
   [0.3, 0.13],
@@ -1483,13 +1484,13 @@ function routePoints(setup: Setup, from: [number, number], to: [number, number],
 
 type Track = { points: [number, number][]; samples: number[]; travelled: number[] };
 
-function trackOf(component: string, value: unknown): Track {
+function trackOf(component: string, value: unknown, curve: MapCurve): Track {
   if (!Array.isArray(value) || value.length < 2 || value.length > MAX_ROUTE_POINTS) {
     const got = Array.isArray(value) ? value.length + " points" : JSON.stringify(value);
     fail(component, "points must hold 2 to " + MAX_ROUTE_POINTS + " [lon, lat] points, got " + got);
   }
   const points = value.map((point, index) => coordinateOf(component, "points[" + index + "]", point));
-  const least = Math.ceil(ROUTE_SAMPLES / (points.length - 1));
+  const least = Math.max(Math.ceil(ROUTE_SAMPLES / (points.length - 1)), curve === "arc" ? ARC_LEG_SAMPLES : 1);
   const samples: number[] = [];
   const travelled = [0];
   let distance = 0;
@@ -1576,10 +1577,10 @@ export function MapRoute(props: MapRouteProps) {
   if (listed !== undefined && (props.from !== undefined || props.to !== undefined)) {
     fail(component, "takes points, or from and to, not both");
   }
-  const track = listed === undefined ? null : trackOf(component, listed);
+  const curve = curveOf(component, props.curve);
+  const track = listed === undefined ? null : trackOf(component, listed, curve);
   const ends =
     track === null ? ([coordinateOf(component, "from", props.from), coordinateOf(component, "to", props.to)] as const) : null;
-  const curve = curveOf(component, props.curve);
   let drawn: { camera: string; points: readonly MapPoint[] } | null = null;
   const routeOn = (setup: Setup): readonly MapPoint[] => {
     if (ends !== null) return routePoints(setup, ends[0], ends[1], curve);
