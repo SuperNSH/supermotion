@@ -394,6 +394,15 @@ function mountComposition<P extends object>(
   );
 }
 
+function schemaProblem<P extends object>(props: CompositionProps<P>, given: P): string | null {
+  try {
+    props.schema?.parse(given, undefined, true);
+    return null;
+  } catch (reason) {
+    return messageOf(reason);
+  }
+}
+
 function calculatedComposition<P extends object>(
   props: CompositionProps<P>,
   calculate: (input: MetadataInput<P>) => MetadataResult<P> | Promise<MetadataResult<P>>,
@@ -406,18 +415,18 @@ function calculatedComposition<P extends object>(
   });
   const { token, resolution } = request;
   const resolve = async (): Promise<void> => {
+    const given = { ...props.defaultProps, ...untracked(() => propsOverride()) } as P;
     try {
-      const defaults = (props.defaultProps ?? {}) as P;
-      const input: MetadataInput<P> = {
-        props: { ...defaults, ...(untracked(() => propsOverride()) ?? {}) } as P,
-        media: mediaInfo,
-      };
-      const result = await untracked(() => calculate(input));
+      const result = await untracked(() => calculate({ props: given, media: mediaInfo }));
       const next = resolveSettings(props, result);
       send("supermotion:composition", { ...registration(props, next.settings), token, state: "resolved" });
       resolution.set(next);
     } catch (reason) {
-      const message = `calculateMetadata of "${id}" failed: ${messageOf(reason)}`;
+      const problem = schemaProblem(props, given);
+      const message =
+        problem === null
+          ? `calculateMetadata of "${id}" failed: ${messageOf(reason)}`
+          : `Composition "${id}": ${problem}; calculateMetadata failed with these props: ${messageOf(reason)}`;
       if (isLive()) {
         resolution.set({ settings: staticSettings(props), props: {}, notice: message });
         return;

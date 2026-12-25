@@ -378,3 +378,24 @@ fn a_sound_that_starts_before_the_sequence_around_it_shows_is_refused() {
         assert_eq!(clips(kind).expect(kind), starts, "{kind}: the frames the sounds start at");
     }
 }
+
+#[test]
+fn a_prop_that_breaks_the_metadata_is_named_by_the_schema() {
+    let error = |props: serde_json::Value| {
+        let error = still("metadata-schema.tsx", 0, Some(props)).expect_err("a prop is wrong");
+        assert_eq!(error.code(), "ERR_MOTION_METADATA");
+        error.to_string()
+    };
+    let text = error(serde_json::json!({ "hold": "x" }));
+    assert!(text.contains("props.hold must be a finite number, got \"x\""), "{text}");
+    assert!(text.contains("durationInFrames NaN"), "{text}");
+    let text = error(serde_json::json!({ "mode": "throw" }));
+    assert!(text.contains("the rows did not load"), "{text}");
+    assert!(!text.contains("props.rows"), "a prop only the metadata gives is not blamed: {text}");
+}
+
+#[test]
+fn a_required_prop_may_come_from_the_metadata() {
+    let picture = still("metadata-schema.tsx", 0, None).expect("renders");
+    near(picture.row_count(20, red), 30);
+}
