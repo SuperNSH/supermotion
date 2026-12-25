@@ -5969,7 +5969,7 @@ fn to_f16(value: f32) -> u16 {
         return sign | (kept + u32::from(up)) as u16;
     }
     let kept = (mantissa + 0x0fff + ((mantissa >> 13) & 1)) >> 13;
-    sign | ((exponent as u32) << 10 | kept) as u16
+    sign | (((exponent as u32) << 10) + kept) as u16
 }
 
 fn sampler_key(texture: Option<&Texture>) -> SamplerKey {
@@ -7766,6 +7766,28 @@ mod tests {
         assert_eq!(half(65519.0), 0x7bff, "below 65520 it stays the largest finite");
         assert_eq!(half(65521.0), 0x7c00, "above 65520 it is infinity");
         assert_eq!(half(2.0f32.powi(-14) - 2.0f32.powi(-26)), 0x0400, "a subnormal carry becomes the smallest normal");
+    }
+
+    #[test]
+    fn half_float_conversion_is_right_on_both_sides_of_every_rounding_boundary() {
+        let value = |bits: u16| {
+            let (exponent, mantissa) = (i32::from(bits >> 10), f32::from(bits & 0x3ff));
+            if exponent == 0 { mantissa * 2.0f32.powi(-24) } else { (1024.0 + mantissa) * 2.0f32.powi(exponent - 25) }
+        };
+        for low in 0..0x7c00u16 {
+            let middle = f32::midpoint(value(low), value(low + 1));
+            let even = low + (low & 1);
+            for (given, expected) in [
+                (value(low), low),
+                (middle.next_down(), low),
+                (middle, even),
+                (middle.next_up(), low + 1),
+                (value(low + 1).next_down(), low + 1),
+            ] {
+                assert_eq!(super::to_f16(given), expected, "{given:e} after {low:#06x}");
+                assert_eq!(super::to_f16(-given), expected | 0x8000, "-{given:e}");
+            }
+        }
     }
 
     #[test]
