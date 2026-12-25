@@ -787,7 +787,7 @@ fixes it carries are released; see [docs/plans/upstream-switches.md](docs/plans/
   engine-only pre-pass over the whole duration to collect `<Audio>` and `<Video>` sound clips before ffmpeg or the native
   encoder starts; silent compositions skip that pre-pass.
 - Glass and native backdrop materials are approximated with blur, saturation and tint; `elevation` is not painted.
-- `backgroundClip: "text"` and `fontVariationSettings`, new in NSH 0.11, have no effect yet.
+- `useTextOutline` and `Text3D` do not take `fontVariationSettings`.
 - Native content is not painted: `<WebView>`, NSH's own `Video` from `nsh` (supermotion's `<Video>` is painted),
   registered native components, and a GPU view without a renderer. Shaders and GPU views with a renderer are painted
   (see [Shaders](#shaders) and [GPU views](#gpu-views)). `render` prints one note naming what it left out when a video has any.

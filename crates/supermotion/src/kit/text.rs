@@ -1,7 +1,7 @@
 use std::ops::Range;
 use std::sync::Arc;
 
-use nsh_core::{FontVariant, TextAlign};
+use nsh_core::{FontVariant, FontVariationSettings, TextAlign};
 use nsh_render::{DEFAULT_FONT_FAMILY, FontRegistry, ShapedBox, TextShape, TextShaper};
 use serde_json::{Value, json};
 use unicode_segmentation::UnicodeSegmentation;
@@ -64,6 +64,13 @@ fn shape_of(args: &Value, call: &str, font_size: f32) -> Result<TextShape, Strin
             .and_then(FontVariant::parse)
             .ok_or_else(|| format!("{call}: fontVariant must be font variant names, not {value}"))?,
     };
+    let variations = match &args["fontVariationSettings"] {
+        Value::Null => FontVariationSettings::default(),
+        value => value
+            .as_str()
+            .and_then(FontVariationSettings::parse)
+            .ok_or_else(|| format!("{call}: fontVariationSettings must be CSS axis settings, not {value}"))?,
+    };
     let line_height = number(args, call, "lineHeight")?.unwrap_or(0.0);
     if line_height < 0.0 {
         return Err(format!("{call}: lineHeight must not be below 0, not {line_height}"));
@@ -87,6 +94,7 @@ fn shape_of(args: &Value, call: &str, font_size: f32) -> Result<TextShape, Strin
         font_weight: weight as u16,
         italic,
         variant,
+        variations,
         letter_spacing: number(args, call, "letterSpacing")?.unwrap_or(0.0) as f32,
         line_height: line_height as f32,
         align,
@@ -106,8 +114,12 @@ fn lines_of(args: &Value, call: &str, key: &str) -> Result<u32, String> {
 fn measure(args: &Value, kit: &Kit) -> Result<Value, String> {
     const CALL: &str = "measure-text";
     let fonts = registry(kit, CALL)?;
-    let shape = shape_of(args, CALL, font_size(args, CALL)?)?;
-    let shaped = TextShaper::new(fonts).shape(&shape, &[]);
+    let mut shape = shape_of(args, CALL, font_size(args, CALL)?)?;
+    let mut shaper = TextShaper::new(fonts);
+    if args["balance"] == true {
+        shape.max_width = balanced_width(&mut shaper, &shape);
+    }
+    let shaped = shaper.shape(&shape, &[]);
     let lines: Vec<Value> = shaped.lines.iter().map(|line| json!({ "text": line.text, "width": line.width })).collect();
     Ok(json!({
         "width": shaped.width,
@@ -133,8 +145,16 @@ fn outline(args: &Value, kit: &Kit) -> Result<Value, String> {
     let family = shape.family.as_deref().unwrap_or(DEFAULT_FONT_FAMILY);
     let found =
         fonts.text_outline(&shape.text, family, shape.font_weight, size).map_err(|error| format!("{CALL}: {error}"))?;
-    let contours: Vec<Vec<f32>> =
-        found.contours.iter().map(|contour| contour.iter().flat_map(|&[x, y]| [x, -y]).collect()).collect();
+    let contours: Vec<Vec<f32>> = found
+        .glyph_origins
+        .iter()
+        .enumerate()
+        .flat_map(|(glyph, &[left, up])| {
+            let flipped =
+                move |contour: &Vec<[f32; 2]>| contour.iter().flat_map(|&[x, y]| [x + left, -y - up]).collect();
+            found.glyph(glyph).iter().map(flipped)
+        })
+        .collect();
     Ok(json!({ "contours": contours, "glyphEnds": found.glyph_ends, "advance": found.advance }))
 }
 
@@ -250,12 +270,28 @@ fn fit(args: &Value, kit: &Kit) -> Result<Value, String> {
     }
     let shape = shape_of(args, CALL, smallest)?;
     let mut shaper = TextShaper::new(fonts);
-    let mut fits = |size: f32| fits_at(&mut shaper, &shape, size, width, lines);
+    let size = largest_size(&mut shaper, &shape, width, lines, smallest, largest);
+    if args["balance"] != true || lines < 2 {
+        return Ok(json!({ "fontSize": size }));
+    }
+    let sized = TextShape { font_size: size, max_width: Some(width), ..shape };
+    Ok(json!({ "fontSize": size, "width": balanced_width(&mut shaper, &sized) }))
+}
+
+fn largest_size(
+    shaper: &mut TextShaper<'_>,
+    shape: &TextShape,
+    width: f32,
+    lines: u32,
+    smallest: f32,
+    largest: f32,
+) -> f32 {
+    let mut fits = |size: f32| fits_at(shaper, shape, size, width, lines);
     if !fits(smallest) {
-        return Ok(json!({ "fontSize": smallest }));
+        return smallest;
     }
     if fits(largest) {
-        return Ok(json!({ "fontSize": largest }));
+        return largest;
     }
     let (mut low, mut high) = (smallest, largest);
     for _ in 0..FIT_STEPS {
@@ -266,7 +302,29 @@ fn fit(args: &Value, kit: &Kit) -> Result<Value, String> {
             high = middle;
         }
     }
-    Ok(json!({ "fontSize": (low * 100.0).floor() / 100.0 }))
+    (low * 100.0).floor() / 100.0
+}
+
+fn balanced_width(shaper: &mut TextShaper<'_>, shape: &TextShape) -> Option<f32> {
+    let limit = shape.max_width?;
+    let mut trial = TextShape { max_lines: 0, ..shape.clone() };
+    let greedy = shaper.shape(&trial, &[]);
+    let count = greedy.lines.len();
+    let truncated = shape.max_lines > 0 && count > shape.max_lines as usize;
+    if count < 2 || truncated || greedy.min_width >= limit {
+        return shape.max_width;
+    }
+    let (mut low, mut high) = (greedy.min_width.ceil(), limit);
+    for _ in 0..FIT_STEPS {
+        let middle = (low + high) / 2.0;
+        trial.max_width = Some(middle);
+        if shaper.shape(&trial, &[]).lines.len() <= count {
+            high = middle;
+        } else {
+            low = middle;
+        }
+    }
+    Some(high.ceil().min(limit))
 }
 
 fn fits_at(shaper: &mut TextShaper<'_>, shape: &TextShape, size: f32, width: f32, lines: u32) -> bool {
@@ -402,6 +460,21 @@ mod tests {
     }
 
     #[test]
+    fn balancing_keeps_the_line_count_and_whole_words() {
+        let registry = FontRegistry::new(false);
+        let mut shaper = TextShaper::new(&registry);
+        let args = json!({ "text": "An extraordinarily long word", "fontSize": 40, "maxWidth": 400 });
+        let shape = shape_of(&args, "measure-text", 40.0).expect("a shape");
+        let greedy = shaper.shape(&shape, &[]);
+        let width = balanced_width(&mut shaper, &shape);
+        let even = shaper.shape(&TextShape { max_width: width, ..shape.clone() }, &[]);
+        assert_eq!(even.lines.len(), greedy.lines.len());
+        assert!(even.lines.iter().any(|line| line.text.contains("extraordinarily")), "{:?}", even.lines);
+        let cut = TextShape { max_lines: 1, ..shape.clone() };
+        assert_eq!(balanced_width(&mut shaper, &cut), cut.max_width, "truncated text is left alone");
+    }
+
+    #[test]
     fn a_fit_answer_never_overflows_the_width_it_fits() {
         let registry = FontRegistry::new(false);
         let shape = TextShape {
@@ -411,6 +484,7 @@ mod tests {
             font_weight: 400,
             italic: false,
             variant: FontVariant::default(),
+            variations: FontVariationSettings::default(),
             letter_spacing: 0.0,
             line_height: 0.0,
             align: TextAlign::Left,
@@ -430,6 +504,7 @@ mod tests {
             font_weight: 400,
             italic: false,
             variant: FontVariant::default(),
+            variations: FontVariationSettings::default(),
             letter_spacing: 0.0,
             line_height: 0.0,
             align: TextAlign::Left,

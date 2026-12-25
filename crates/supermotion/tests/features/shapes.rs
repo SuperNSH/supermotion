@@ -200,3 +200,90 @@ fn path_tools_name_the_argument_they_refuse() {
         assert!(error.to_string().contains(message), "{error}");
     }
 }
+
+fn stroked(kind: &str) -> Still {
+    still("strokes.tsx", Some(serde_json::json!({ "kind": kind })), 0).expect("renders")
+}
+
+#[test]
+fn a_tapered_line_is_thinner_at_its_ends_than_in_its_middle() {
+    let frame = stroked("taper");
+    let height = |x: usize| (0..100).filter(|y| frame.at(x, *y)[3] > 128).count();
+    assert!(height(160).abs_diff(30) <= 1, "the middle keeps the stroke width, got {}", height(160));
+    assert!(height(290).abs_diff(3) <= 2, "the end thins out, got {}", height(290));
+    assert!(height(30).abs_diff(3) <= 2, "the start thins out, got {}", height(30));
+}
+
+#[test]
+fn a_width_profile_scales_the_stroke_without_clipping_it() {
+    let frame = stroked("profile");
+    assert!(red(frame.at(160, 32)) && red(frame.at(160, 68)), "twice the width is painted");
+    assert_eq!(frame.at(160, 27)[3], 0);
+    assert_eq!(frame.at(55, 50)[3], 0, "a butt cap stops at the end");
+    let corner = stroked("corner");
+    assert!(red(corner.at(160, 12)), "the outside of a corner is filled round");
+}
+
+#[test]
+fn a_closed_ribbon_has_a_round_join_where_it_starts_and_ends() {
+    for kind in ["loop butt", "loop square"] {
+        let frame = stroked(kind);
+        assert!(red(frame.at(15, 15)), "{kind}: the corner at the seam is filled");
+        assert_eq!(frame.at(11, 11)[3], 0, "{kind}: and it is round");
+        assert_eq!(frame.at(100, 50)[3], 0, "{kind}: the inside stays empty");
+    }
+    assert_eq!(stroked("loop drawn").at(15, 15)[3], 0, "a half drawn loop keeps its butt caps");
+}
+
+#[test]
+fn arrow_tips_sit_on_the_ends_of_a_curve() {
+    let frame = stroked("arrows");
+    assert!(red(frame.at(197, 20)), "the head reaches the end point");
+    assert_eq!(frame.at(202, 20)[3], 0, "nothing passes the end point");
+    assert!(red(frame.at(178, 29)) && red(frame.at(178, 11)), "the end head follows the tangent");
+    assert!(red(frame.at(40, 87)), "the head reaches the start point");
+    assert_eq!(frame.at(40, 92)[3], 0, "nothing passes the start point");
+    assert!(red(frame.at(48, 69)), "the start head points back along the curve");
+}
+
+#[test]
+fn an_arrow_end_rides_the_drawn_part() {
+    let frame = stroked("drawn");
+    assert!(red(frame.at(157, 50)), "the tip is at half way");
+    assert!(red(frame.at(138, 59)), "the head is behind the tip");
+    assert_eq!(frame.at(162, 50)[3], 0);
+}
+
+#[test]
+fn a_gradient_stroke_runs_from_the_first_point_to_the_last() {
+    for kind in ["gradient", "ribbon gradient", "loop gradient"] {
+        let frame = stroked(kind);
+        let y = if kind == "loop gradient" { 20 } else { 50 };
+        let (left, right) = (frame.at(30, y), frame.at(270, y));
+        assert!(left[0] > 200 && left[2] < 60, "{kind}: the start is red, got {left:?}");
+        assert!(right[2] > 200 && right[0] < 60, "{kind}: the end is blue, got {right:?}");
+    }
+}
+
+#[test]
+fn hatching_stamps_and_roughening_stay_seeded_and_inside_the_shape() {
+    let frame = still("hatch.tsx", None, 0).expect("renders");
+    assert!(red(frame.at(15, 5)) && red(frame.at(85, 5)), "both arms are hatched");
+    assert!((0..55).all(|y| !red(frame.at(50, y))), "the notch stays empty");
+    assert!(red(frame.at(130, 5)), "a moving shape is hatched too");
+    assert!(red(frame.at(50, 75)), "the base is hatched across");
+}
+
+#[test]
+fn stroke_options_name_what_they_refuse() {
+    for (kind, message) in [
+        ("dash", "Path: dash cannot be used with taper or widthProfile"),
+        ("colours", "Path: stroke.gradient needs 2 or more colours, got 1"),
+        ("profile value", "Path: widthProfile must return a finite number of at least 0, got -1"),
+        ("length", "Path: taper.end must be at least 0, got -5"),
+        ("head", "Path: arrowEnd must be triangle, got dot"),
+    ] {
+        let error = still("strokes.tsx", Some(serde_json::json!({ "kind": kind })), 0).expect_err("is refused");
+        assert!(error.to_string().contains(message), "{kind}: {error}");
+    }
+}

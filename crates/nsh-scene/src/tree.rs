@@ -20,7 +20,7 @@ use crate::display::{
     AxisOffset, AxisPosition, BorderStroke, BorderStyle as DisplayBorderStyle, CanvasItem, CanvasValue, ClipShape,
     ConicGradient, DisplayItem, DisplayList, GradientStop, ImageFit, ImageItem, LayerBlend, LayerFilter,
     LinearGradient, Matrix, Paint, Point as DPoint, RadialGradient, Radii, Rect, Rgba, ShaderItem, Shadow,
-    Size as DSize, TextItem,
+    Size as DSize, TextFill, TextItem,
 };
 use crate::material::Material;
 use crate::shader::{MAX_FROM_LEVELS, ShaderNode};
@@ -1292,7 +1292,8 @@ impl Scene {
         }) {
             list.push(DisplayItem::ShaderBackdrop { item: Box::new(without_from(item)) });
         }
-        self.paint_box(node, anim, material.as_ref(), rect, radii, pr, list);
+        let clip_to_text = node.text.is_some() && effects.is_some_and(|e| e.background_clip_text);
+        self.paint_box(node, anim, material.as_ref(), rect, radii, pr, clip_to_text, list);
         let mut layer = None;
         match shader {
             Some(item) if item.role == ShaderRole::Fill => {
@@ -1343,6 +1344,14 @@ impl Scene {
                 opacity: 1.0,
                 center_y: false,
                 outline: None,
+                fill: clip_to_text.then(|| {
+                    let at = text.content.origin;
+                    Arc::new(TextFill {
+                        rect: rect.translated(-at.x.0 * pr, -at.y.0 * pr),
+                        radii,
+                        paints: background_paints(node, anim, rect, pr),
+                    })
+                }),
             }));
         }
         if let Some(input) = node.input.as_deref()
@@ -1494,6 +1503,7 @@ impl Scene {
         rect: Rect,
         radii: Radii,
         pr: f32,
+        clip_to_text: bool,
         list: &mut DisplayList,
     ) {
         let effects = node.style.effects.as_deref();
@@ -1514,16 +1524,12 @@ impl Scene {
             }
         }
 
-        let background = anim.and_then(|a| a.background).unwrap_or(node.style.background_color);
-        if !background.is_transparent() {
-            push_fill(list, rect, radii, Paint::solid(Rgba::from_color(background)));
+        if !clip_to_text {
+            for paint in background_paints(node, anim, rect, pr) {
+                push_fill(list, rect, radii, paint);
+            }
         }
         if let Some(effects) = effects {
-            for gradient in effects.background_images.iter().rev() {
-                if let Some(paint) = gradient_paint(gradient, rect, pr) {
-                    push_fill(list, rect, radii, paint);
-                }
-            }
             for shadow in effects.box_shadows.iter().rev().filter(|s| s.inset) {
                 if shadow.is_visible() {
                     list.push(DisplayItem::BoxShadow(shadow_item(shadow, rect, radii, pr)));
@@ -1588,6 +1594,13 @@ fn push_clip(list: &mut DisplayList, rect: Rect, radii: Radii) {
     } else {
         list.push(DisplayItem::ClipRRect { rect, radii });
     }
+}
+
+fn background_paints(node: &Node, anim: Option<&AnimValues>, rect: Rect, pr: f32) -> Vec<Paint> {
+    let color = anim.and_then(|a| a.background).unwrap_or(node.style.background_color);
+    let solid = (!color.is_transparent()).then(|| Paint::solid(Rgba::from_color(color)));
+    let gradients = node.style.effects.as_deref().map_or(&[][..], |effects| &effects.background_images);
+    solid.into_iter().chain(gradients.iter().rev().filter_map(|gradient| gradient_paint(gradient, rect, pr))).collect()
 }
 
 fn push_mask(list: &mut DisplayList, rect: Rect, masks: Vec<Paint>) {
@@ -2036,6 +2049,7 @@ fn input_text(
         opacity: 1.0,
         center_y: !config.multiline,
         outline: None,
+        fill: None,
     };
     Some((rect, item))
 }

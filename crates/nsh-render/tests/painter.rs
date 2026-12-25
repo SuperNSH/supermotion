@@ -11,7 +11,7 @@ use nsh_scene::{
     display::{
         AxisPosition, BorderStroke, ClipSegment, ClipShape, ConicGradient, GradientStop, ImageFit, ImageItem,
         LayerBlend, LayerFilter, LinearGradient, Paint, Pixels, Point, RadialGradient, Radii, Rect, Rgba, Shadow,
-        Size as ListSize, TextItem, TextOutline,
+        Size as ListSize, TextFill, TextItem, TextOutline,
     },
 };
 use skia_safe::{Color as SkColor, EncodedImageFormat};
@@ -51,6 +51,7 @@ fn text_item(origin: Point) -> TextItem {
         opacity: 1.0,
         center_y: false,
         outline: None,
+        fill: None,
     }
 }
 
@@ -100,6 +101,7 @@ fn text_item_in(content: &str, font_size: f32, layout: Layout, width: f32, heigh
         opacity: 1.0,
         center_y: false,
         outline: None,
+        fill: None,
     }
 }
 
@@ -641,6 +643,7 @@ fn nested_text_background_is_painted_behind_the_glyphs() {
         opacity: 1.0,
         center_y: false,
         outline: None,
+        fill: None,
     };
     let mut list = DisplayList::new(ListSize::new(220.0, 90.0), 1.0, Rgba::BLACK);
     list.push(DisplayItem::Text(item));
@@ -1339,6 +1342,7 @@ fn styled_list(
     list.push(DisplayItem::Text(TextItem {
         center_y: false,
         outline: None,
+        fill: None,
         origin: Point::new(10.0, 10.0),
         size: ListSize::new(300.0, 80.0),
         scale: 1.0,
@@ -1802,6 +1806,7 @@ fn a_run_after_an_attachment_keeps_its_own_color() {
         opacity: 1.0,
         center_y: false,
         outline: None,
+        fill: None,
     }));
     let frame = paint_any(&list);
     let columns = |is_color: fn([u8; 4]) -> bool| -> Vec<u32> {
@@ -1830,6 +1835,7 @@ fn paragraph_frame(registry: &Arc<FontRegistry>, text: AttributedText) -> Vec<u8
         opacity: 1.0,
         center_y: false,
         outline: None,
+        fill: None,
     }));
     paint_with(registry, &list)
 }
@@ -2053,4 +2059,31 @@ fn a_shadow_of_a_huge_box_has_the_edge_of_a_small_one() {
         let (small, huge) = (pixel(&small, x, y)[0], pixel(&huge, x, y)[0]);
         assert!(small.abs_diff(huge) <= 4, "at {x},{y} the small shadow is {small} and the huge one {huge}");
     }
+}
+
+#[test]
+fn a_painter_repaints_a_text_whose_clipped_fill_changed() {
+    let frame = |color: Rgba, at: f32| {
+        let size = ListSize::new(WIDTH as f32, HEIGHT as f32);
+        let mut list = DisplayList::new(size, 1.0, Rgba::new(0, 0, 0, 255));
+        for row in 0..3 {
+            let rect = Rect::new(0.0, 200.0 + row as f32 * 4.0, 8.0, 2.0);
+            list.push(DisplayItem::FillRect { rect, paint: Paint::solid(Rgba::new(0, 255, 0, 255)) });
+        }
+        let item = text_item(Point::new(20.0, 20.0));
+        let rect = Rect::new(0.0, 0.0, 200.0, 60.0);
+        let fill = TextFill { rect, radii: Radii::default(), paints: vec![Paint::solid(color)] };
+        list.push(DisplayItem::Text(TextItem { fill: Some(Arc::new(fill)), ..item }));
+        let rect = Rect::new(at, 150.0, 8.0, 8.0);
+        list.push(DisplayItem::FillRect { rect, paint: Paint::solid(Rgba::new(0, 0, 255, 255)) });
+        list
+    };
+    let (red, blue) = (Rgba::new(255, 0, 0, 255), Rgba::new(0, 0, 255, 255));
+    let mut painter = Painter::new();
+    let mut out = vec![0; WIDTH as usize * HEIGHT as usize * 4];
+    for at in [0.0, 10.0, 20.0] {
+        painter.paint(&frame(red, at), &mut out).expect("paint");
+    }
+    painter.paint(&frame(blue, 30.0), &mut out).expect("paint");
+    assert_eq!(out, paint(&frame(blue, 30.0)));
 }

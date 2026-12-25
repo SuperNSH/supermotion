@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use nsh_media::Hardware;
 use serde_json::{Value, json};
-use supermotion::{FrameSpan, RenderJob, StillJob, render, render_still};
+use supermotion::{FrameSpan, RenderJob, Renderer, StillJob, render, render_still};
 
 const PRESETS: [&str; 10] = ["rise", "fade", "drop", "scale", "blur", "wave", "flip", "slide", "typewriter", "bounce"];
 
@@ -85,6 +85,44 @@ fn fit_text_never_overflows_the_width_it_is_given() {
     let right = rightmost_ink(&picture).expect("the headline paints");
     assert!(right <= 302, "the headline reaches column {right}, past its 300 point width");
     assert!(right > 150, "the headline is far smaller than its width: column {right}");
+}
+
+fn line_spans(picture: &Picture) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    let mut open: Option<(usize, usize)> = None;
+    for row in picture.pixels.chunks(picture.width * 4) {
+        let columns: Vec<usize> = row.chunks(4).enumerate().filter(|(_, pixel)| lit(pixel)).map(|(x, _)| x).collect();
+        match (columns.first(), columns.last()) {
+            (Some(&left), Some(&right)) => {
+                let (from, to) = open.unwrap_or((left, right));
+                open = Some((from.min(left), to.max(right)));
+            }
+            _ => spans.extend(open.take()),
+        }
+    }
+    spans.extend(open);
+    spans
+}
+
+#[test]
+fn balanced_lines_are_more_even_than_greedy_ones() {
+    let greedy = still("balance.tsx", json!({ "mode": "greedy" }), 0);
+    let balanced = still("balance.tsx", json!({ "mode": "balance" }), 0);
+    let uneven = |picture: &Picture| {
+        let spans = line_spans(picture);
+        assert_eq!(spans.len(), 2, "two lines of ink, got {spans:?}");
+        assert!(spans.iter().all(|&(left, right)| (left + right).abs_diff(640) < 24), "not centred: {spans:?}");
+        (spans[0].1 - spans[0].0).abs_diff(spans[1].1 - spans[1].0)
+    };
+    let (before, after) = (uneven(&greedy), uneven(&balanced));
+    assert!(after + 60 < before, "the lines differ by {after} balanced and {before} greedy");
+    let broken = still("balance.tsx", json!({ "mode": "lines" }), 0);
+    let (fitted, broken) = (line_spans(&balanced), line_spans(&broken));
+    let close = |a: &(usize, usize), b: &(usize, usize)| a.0.abs_diff(b.0) <= 2 && a.1.abs_diff(b.1) <= 2;
+    assert!(
+        fitted.len() == broken.len() && fitted.iter().zip(&broken).all(|(a, b)| close(a, b)),
+        "breakLines and FitText balance the same way: {fitted:?} and {broken:?}"
+    );
 }
 
 #[test]
@@ -343,6 +381,12 @@ fn an_outlined_letter_is_two_contours_above_the_baseline_and_can_be_stroked() {
 }
 
 #[test]
+fn an_outline_is_as_wide_as_the_measured_text() {
+    let picture = still("shaped.tsx", json!({}), 0);
+    assert_eq!(picture.pixels[(10 * picture.width + 10) * 4..][..3], [0, 255, 0]);
+}
+
+#[test]
 fn outlining_with_an_unknown_font_fails_the_render() {
     let dir = tempfile::tempdir().expect("a temp dir");
     let entry = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/text/outline.tsx");
@@ -397,6 +441,43 @@ fn a_half_way_ramp_moves_the_first_letter_and_leaves_the_last_at_rest() {
     let [left, _, right, _] = bounds(&still);
     assert!(differing_columns(&still, &moved, left..left + 40) > 200, "the first letter moves");
     assert_eq!(differing_columns(&still, &moved, right - 40..right + 1), 0, "the last letter stays");
+}
+
+fn axes(props: Value) -> Picture {
+    still("axes.tsx", props, 0)
+}
+
+#[test]
+fn a_text_animator_adds_axis_values_to_the_rest_weight() {
+    let plain = |weight: u16| axes(json!({ "weight": weight }));
+    let animated = |change: Value| axes(json!({ "mode": "animator", "change": change }));
+    assert!(ink(&plain(800)) > ink(&plain(400)), "the fixture font is variable");
+    assert_eq!(ink(&animated(json!({}))), ink(&plain(400)));
+    assert_eq!(ink(&animated(json!({ "axes": { "wght": 400 } }))), ink(&plain(800)));
+    assert_eq!(ink(&animated(json!({ "axes": { "wght": -200 } }))), ink(&plain(200)));
+    let rested = axes(json!({ "mode": "animator", "axes": { "wght": 200 } }));
+    assert_matches(&plain(200), &rested, "the axes prop sets the rest pose and its layout");
+}
+
+#[test]
+fn measuring_takes_font_variation_settings() {
+    assert_eq!(ink(&axes(json!({ "mode": "measure" }))), 0, "the wght axis measures as that fontWeight does");
+}
+
+#[test]
+fn a_text_animator_names_an_axis_it_cannot_start_from() {
+    for (change, rest, wanted) in [
+        (json!({ "axes": { "wdth": 10 } }), json!({}), "change.axes.wdth needs the axes prop"),
+        (json!({ "axes": { "wt": 10 } }), json!({}), "a four-character axis tag"),
+        (json!({ "axes": { "wght": "x" } }), json!({}), "change.axes.wght must be a finite number"),
+    ] {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let entry = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/text/axes.tsx");
+        let mut job = StillJob::new(entry, dir.path().join("bad.png"));
+        job.props = Some(json!({ "mode": "animator", "change": change, "axes": rest }));
+        let message = render_still(&job).expect_err("the value is refused").to_string();
+        assert!(message.contains("TextAnimator") && message.contains(wanted), "{message}");
+    }
 }
 
 #[test]
@@ -477,4 +558,103 @@ fn a_text_animator_draws_the_same_frames_for_any_start_and_any_worker_count() {
     assert_eq!(one.len(), 60);
     assert_eq!(one, hashes(4, None, "four"));
     assert_eq!(hashes(1, Some("40-40".parse().expect("a span")), "alone"), [one[40].clone()]);
+}
+
+fn clip(mode: &str) -> Picture {
+    still("clip.tsx", json!({ "mode": mode }), 0)
+}
+
+fn clip_on(mode: &str, renderer: Renderer) -> Picture {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let out = dir.path().join("clip.png");
+    let entry = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/text/clip.tsx");
+    let mut job = StillJob::new(entry, &out);
+    job.props = Some(json!({ "mode": mode }));
+    job.renderer = renderer;
+    render_still(&job).expect("the still renders");
+    let decoder = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(&out).expect("the still")));
+    let mut reader = decoder.read_info().expect("a PNG");
+    let width = reader.info().width as usize;
+    let mut pixels = vec![0; reader.output_buffer_size().expect("a size")];
+    reader.next_frame(&mut pixels).expect("pixels");
+    Picture { width, pixels }
+}
+
+fn gpu_or_skip() -> bool {
+    let required = std::env::var_os("NSH_REQUIRE_GPU").is_some_and(|value| !value.is_empty());
+    required || nsh_render::Gpu::lazy().available()
+}
+
+fn assert_gradient_only_inside_letters(renderer: Renderer) {
+    let plain = clip_on("plain", renderer);
+    let filled = clip_on("gradient", renderer);
+    let mut reds = Vec::new();
+    let mut blues = Vec::new();
+    for (index, (letter, pixel)) in plain.pixels.chunks(4).zip(filled.pixels.chunks(4)).enumerate() {
+        let strongest = pixel[0].max(pixel[1]).max(pixel[2]);
+        assert!(strongest <= letter[0].saturating_add(8), "pixel {index} is painted outside the letters: {pixel:?}");
+        if letter[0] > 250 {
+            assert!(pixel[0].max(pixel[2]) > 96, "pixel {index} inside a letter is empty: {pixel:?}");
+            if pixel[0] > pixel[2].saturating_add(64) {
+                reds.push(index % plain.width);
+            }
+            if pixel[2] > pixel[0].saturating_add(64) {
+                blues.push(index % plain.width);
+            }
+        }
+    }
+    let rightmost_red = reds.iter().max().copied().expect("red on the left");
+    let leftmost_blue = blues.iter().min().copied().expect("blue on the right");
+    assert!(rightmost_red < leftmost_blue, "the gradient runs left to right: {rightmost_red} {leftmost_blue}");
+}
+
+#[test]
+fn a_background_clipped_to_text_shows_only_inside_the_letters() {
+    assert_gradient_only_inside_letters(Renderer::Cpu);
+}
+
+#[test]
+fn a_background_clipped_to_text_shows_only_inside_the_letters_on_the_gpu() {
+    if gpu_or_skip() {
+        assert_gradient_only_inside_letters(Renderer::Gpu);
+    }
+}
+
+#[test]
+fn an_opaque_text_colour_covers_its_clipped_background() {
+    let plain = clip("plain");
+    let covered = clip("covered");
+    let inside = plain.pixels.chunks(4).zip(covered.pixels.chunks(4)).filter(|(letter, _)| letter[0] > 250);
+    assert!(inside.into_iter().all(|(_, pixel)| pixel[0] > 250 && pixel[1] > 250 && pixel[2] > 250));
+    assert!(differing(&plain, &covered) * 100 < ink(&plain) * 5, "nothing is painted around the letters");
+}
+
+#[test]
+fn a_clipped_background_skips_hidden_runs_and_boxes_without_text_keep_theirs() {
+    let shown = rightmost_ink(&clip("plain")).expect("ink");
+    let hidden = rightmost_ink(&clip("hidden")).expect("ink");
+    assert!(hidden * 10 < shown * 7, "the hidden half stays empty: {hidden} of {shown}");
+    assert_eq!(ink(&clip("view")), 200 * 100);
+}
+
+#[test]
+fn a_changing_clipped_background_is_the_same_for_any_start_and_any_worker_count() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let entry = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/text/clip.tsx");
+    let hashes = |workers: usize, frames: Option<FrameSpan>, name: &str| -> Vec<String> {
+        let hash_path = dir.path().join(format!("{name}.txt"));
+        let mut job = RenderJob::new(&entry, dir.path().join(format!("{name}.mp4")));
+        job.concurrency = Some(workers);
+        job.frames = frames;
+        job.props = Some(json!({ "mode": "moving" }));
+        job.frame_hashes = Some(hash_path.clone());
+        job.hardware = Hardware::Software;
+        render(&job, |_| {}).expect("renders");
+        let lines = std::fs::read_to_string(hash_path).expect("reads hashes");
+        lines.lines().filter_map(|line| line.split_whitespace().last().map(str::to_owned)).collect()
+    };
+    let one = hashes(1, None, "one");
+    assert_ne!(one[2], one[3], "the fill colour changes at frame 3");
+    assert_eq!(one, hashes(4, None, "four"));
+    assert_eq!(hashes(1, Some("4-4".parse().expect("a span")), "alone"), [one[4].clone()]);
 }

@@ -12,7 +12,7 @@ use nsh_scene::{
     DisplayItem, DisplayList,
     display::{
         self as scene, BorderStroke, ImageFit, ImageItem, LayerBlend, LayerFilter, Paint as Fill, ParagraphLayout,
-        Pixels, Rect as SceneRect, TextItem,
+        Pixels, Rect as SceneRect, TextFill, TextItem,
     },
 };
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
@@ -1615,30 +1615,47 @@ impl Painter {
                 run.style.color = color;
             }
         }
+        if let Some(fill) = &item.fill {
+            self.draw_text_fill(canvas, item, fill, &spec, scale, wrap);
+        }
         let paragraph = self.paragraph(&spec, wrap, override_color);
         canvas.save();
         if opacity < 1.0 {
             canvas.save_layer_alpha_f(None, opacity);
         }
-        canvas.translate((item.origin.x, item.origin.y));
-        canvas.scale((scale, scale));
-        if item.center_y {
-            let free = (item.size.height / scale - paragraph.height()).max(0.0);
-            canvas.translate((0.0, free / 2.0));
-        }
-        if spec.no_wrap {
-            let factor = align_fraction(spec.align, spec.rtl);
-            if factor > 0.0 {
-                let text_width =
-                    layout.map(|layout| layout.text_width).unwrap_or_else(|| paragraph.max_intrinsic_width());
-                canvas.translate(((item.size.width / scale - text_width).max(0.0) * factor, 0.0));
-            }
-        }
+        place_text(canvas, item, &spec, scale, paragraph);
         draw_text_backgrounds(canvas, paragraph, &spec);
         paint_text(canvas, spec.ink(paragraph), |canvas| paragraph.paint(canvas, (0.0, 0.0)));
         if opacity < 1.0 {
             canvas.restore();
         }
+        canvas.restore();
+    }
+
+    fn draw_text_fill(
+        &mut self,
+        canvas: &Canvas,
+        item: &TextItem,
+        fill: &TextFill,
+        spec: &ParagraphSpec,
+        scale: f32,
+        wrap: f32,
+    ) {
+        let bounds = sk_rect(fill.rect.translated(item.origin.x, item.origin.y));
+        canvas.save();
+        canvas.save_layer(&SaveLayerRec::default().bounds(&bounds));
+        for paint in &fill.paints {
+            self.draw_fill(canvas, fill.rect.translated(item.origin.x, item.origin.y), Some(fill.radii), paint);
+        }
+        let mut mask = SkPaint::default();
+        mask.set_blend_mode(BlendMode::DstIn);
+        canvas.save_layer(&SaveLayerRec::default().paint(&mask));
+        let spec = spec.glyph_mask();
+        let paragraph = self.paragraph(&spec, wrap, None);
+        place_text(canvas, item, &spec, scale, paragraph);
+        paint_text(canvas, spec.ink(paragraph), |canvas| paragraph.paint(canvas, (0.0, 0.0)));
+        canvas.restore();
+        canvas.restore();
         canvas.restore();
     }
 
@@ -2974,6 +2991,23 @@ fn mask_pad(sigma: f32) -> f32 {
     (sigma * 3.0).ceil() + 1.0
 }
 
+fn place_text(canvas: &Canvas, item: &TextItem, spec: &ParagraphSpec, scale: f32, paragraph: &Paragraph) {
+    canvas.translate((item.origin.x, item.origin.y));
+    canvas.scale((scale, scale));
+    if item.center_y {
+        let free = (item.size.height / scale - paragraph.height()).max(0.0);
+        canvas.translate((0.0, free / 2.0));
+    }
+    if spec.no_wrap {
+        let factor = align_fraction(spec.align, spec.rtl);
+        if factor > 0.0 {
+            let layout = item.layout.downcast::<ParagraphLayout>();
+            let text_width = layout.map(|layout| layout.text_width).unwrap_or_else(|| paragraph.max_intrinsic_width());
+            canvas.translate(((item.size.width / scale - text_width).max(0.0) * factor, 0.0));
+        }
+    }
+}
+
 // why: SkParagraph has no span backgrounds, so the painter fills each run's line boxes itself.
 fn draw_text_backgrounds(canvas: &Canvas, paragraph: &Paragraph, spec: &ParagraphSpec) {
     for run in &spec.runs {
@@ -3151,6 +3185,7 @@ fn text_item_eq(a: &TextItem, b: &TextItem) -> bool {
         && a.opacity == b.opacity
         && a.center_y == b.center_y
         && a.outline == b.outline
+        && a.fill == b.fill
         && text_layout_eq(&a.layout, &b.layout)
         && (Arc::ptr_eq(&a.text, &b.text) || *a.text == *b.text)
 }
@@ -3311,6 +3346,7 @@ mod tests {
             opacity: 1.0,
             center_y: false,
             outline: None,
+            fill: None,
         })
     }
 
@@ -4388,6 +4424,7 @@ mod tests {
                 opacity: 1.0,
                 center_y: false,
                 outline,
+                fill: None,
             })
         };
         let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="300" height="60"><text x="4" y="40" font-size="26" fill="#ffffff">Weekly signups</text></svg>"##;
@@ -4464,6 +4501,7 @@ mod tests {
                 opacity: 1.0,
                 center_y: false,
                 outline: None,
+                fill: None,
             })
         };
 

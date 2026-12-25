@@ -1,11 +1,15 @@
 use std::sync::Arc;
 
 use nsh_core::{
-    AttachmentAlignments, AttributedText, FontFamily, ResolvedTextStyle, TextAlign, TextEngine, TextSpan,
-    VerticalAlign,
+    AttachmentAlignments, AttributedText, Color, FontFamily, FontVariationSettings, ResolvedTextStyle, TextAlign,
+    TextEngine, TextSpan, VerticalAlign,
     geometry::{Points, Size, px},
 };
-use nsh_render::{FontRegistry, SkiaTextEngine, SkiaTextLayout};
+use nsh_render::{FontRegistry, Painter, SkiaTextEngine, SkiaTextLayout};
+use nsh_scene::{
+    DisplayItem, DisplayList,
+    display::{Point, Rgba, Size as ListSize, TextItem},
+};
 
 fn utf16_len(text: &str) -> u32 {
     text.chars().map(|c| c.len_utf16() as u32).sum()
@@ -531,6 +535,97 @@ fn a_registered_face_of_a_bundled_family_leaves_its_other_weights_to_the_bundled
             "weight {weight}"
         );
     }
+}
+
+fn drawn_ink(registry: &Arc<FontRegistry>, engine: &SkiaTextEngine, weight: u16, axes: &str) -> usize {
+    let style = ResolvedTextStyle {
+        font_size: px(80.0),
+        font_weight: weight,
+        font_family: Some(FontFamily::new("Stem Variable")),
+        color: Color::rgba(255, 255, 255, 255),
+        font_variation_settings: FontVariationSettings::parse(axes).expect(axes),
+        ..Default::default()
+    };
+    let text = AttributedText {
+        text: "III".to_owned(),
+        spans: vec![TextSpan { start: 0, end: 3, style }],
+        ..Default::default()
+    };
+    let size = Size::new(px(300.0), px(120.0));
+    let layout = engine.layout(&engine.prepare(&text), size);
+    let mut list = DisplayList::new(ListSize::new(300.0, 120.0), 1.0, Rgba::BLACK);
+    list.push(DisplayItem::Text(TextItem {
+        origin: Point::new(0.0, 0.0),
+        size: ListSize::new(300.0, 120.0),
+        scale: 1.0,
+        layout,
+        text: Arc::new(text),
+        color: None,
+        opacity: 1.0,
+        center_y: false,
+        outline: None,
+        fill: None,
+    }));
+    list.set_fonts(registry.version());
+    let mut frame = vec![0; 300 * 120 * 4];
+    let mut painter = Painter::new();
+    painter.set_font_registry(registry.clone());
+    painter.paint(&list, &mut frame).expect("paint");
+    frame.chunks(4).filter(|pixel| pixel[0] > 128).count()
+}
+
+#[test]
+fn a_variable_font_draws_the_axes_the_style_sets() {
+    let registry = Arc::new(registry_of(&[STEM_VARIABLE]));
+    let engine = SkiaTextEngine::with_fonts(registry.clone());
+    let ink = |weight, axes| drawn_ink(&registry, &engine, weight, axes);
+    let thin = ink(400, "'wght' 200");
+    let heavy = ink(400, "'wght' 800");
+    assert!(thin > 0 && heavy > thin * 2, "wght 200 inks {thin} pixels, wght 800 {heavy}");
+    assert_eq!(ink(800, "'wght' 200"), thin, "a wght axis wins over fontWeight");
+    assert_eq!(ink(800, "normal"), heavy, "no axes leaves fontWeight in charge");
+}
+
+fn x_range(contours: &[Vec<[f32; 2]>]) -> (f32, f32) {
+    let xs = || contours.iter().flatten().map(|point| point[0]);
+    (xs().fold(f32::MAX, f32::min), xs().fold(f32::MIN, f32::max))
+}
+
+#[test]
+fn an_outline_is_kerned_as_the_engine_measures_it() {
+    let engine = SkiaTextEngine::new();
+    let registry = FontRegistry::new(false);
+    for words in ["AVATAR", "To. Wa ", " AV"] {
+        let measured = width_of(&engine, &styled(words, Some("Inter"), 400));
+        let advance = registry.text_outline(words, "Inter", 400, 20.0).expect("Inter").advance;
+        assert!((advance - measured).abs() < 1.0, "{words:?}: outlined {advance}, measured {measured}");
+    }
+}
+
+#[test]
+fn an_outline_joins_a_ligature_into_one_glyph() {
+    let registry = FontRegistry::new(false);
+    let glyphs = |words: &str| registry.text_outline(words, "Newsreader", 400, 100.0).expect("Newsreader");
+    assert_eq!(glyphs("fi").glyph_ends.len(), 1);
+    assert_eq!(glyphs("fi").glyph_starts, [0]);
+    assert_eq!(glyphs("afix").glyph_starts, [0, 1, 3]);
+}
+
+#[test]
+fn an_outline_sets_a_combining_mark_over_its_letter() {
+    let registry = FontRegistry::new(false);
+    let outline = registry.text_outline("q\u{301}", "Inter", 400, 100.0).expect("Inter");
+    let letter = registry.text_outline("q", "Inter", 400, 100.0).expect("Inter");
+    assert_eq!(outline.glyph_starts, [0, 1]);
+    assert_eq!(outline.advance, letter.advance);
+    let placed = |glyph: usize| -> Vec<Vec<[f32; 2]>> {
+        let [x, y] = outline.glyph_origins[glyph];
+        outline.glyph(glyph).iter().map(|contour| contour.iter().map(|p| [p[0] + x, p[1] + y]).collect()).collect()
+    };
+    let (mark, under) = (placed(1), placed(0));
+    let ((left, right), (from, to)) = (x_range(&mark), x_range(&under));
+    assert!(left > from && right < to, "the mark spans {left}..{right}, the letter {from}..{to}");
+    assert!(mark.iter().flatten().all(|point| point[1] > 40.0), "the mark sits above the letter");
 }
 
 fn attachment_top(height: f32, align: VerticalAlign, own_baseline: Option<f32>) -> (f32, f32) {

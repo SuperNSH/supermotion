@@ -9,8 +9,10 @@ use skia_safe::{
     Data, Font, FontArguments, FontMgr, FontStyle, FourByteTag, Path, PathVerb, Point, Typeface, Unichar,
     font_arguments::{VariationPosition, variation_position},
     font_style::{Slant, Weight},
-    textlayout::{FontCollection, TypefaceFontProvider},
+    textlayout::{FontCollection, Paragraph, ParagraphBuilder, ParagraphStyle, TextStyle, TypefaceFontProvider},
 };
+
+use crate::text::NATURAL_WIDTH;
 
 pub const DEFAULT_FONT_FAMILY: &str = "Inter";
 pub const MONOSPACE_FONT_FAMILY: &str = "JetBrains Mono";
@@ -139,11 +141,21 @@ impl FontRegistry {
 pub struct TextOutline {
     pub contours: Vec<Vec<[f32; 2]>>,
     pub glyph_ends: Vec<usize>,
+    pub glyph_starts: Vec<usize>,
+    pub glyph_origins: Vec<[f32; 2]>,
     pub advance: f32,
+}
+
+impl TextOutline {
+    pub fn glyph(&self, index: usize) -> &[Vec<[f32; 2]>] {
+        let from = index.checked_sub(1).map_or(0, |before| self.glyph_ends[before]);
+        &self.contours[from..self.glyph_ends[index]]
+    }
 }
 
 const CURVE_STEPS: u32 = 8;
 const OUTLINE_EM: f32 = 1000.0;
+const OUTLINE_FAMILY: &str = "outlined";
 
 impl FontRegistry {
     pub(crate) fn face_for(&self, version: u32, family: &str, style: FontStyle, character: char) -> Option<Typeface> {
@@ -173,22 +185,39 @@ impl FontRegistry {
     }
 
     pub fn text_outline(&self, text: &str, family: &str, weight: u16, size: f32) -> Result<TextOutline, String> {
-        let font = Font::from_typeface(self.outline_face(family, weight)?, OUTLINE_EM);
-        let scale = size / OUTLINE_EM;
-        let mut outline = TextOutline { contours: Vec::new(), glyph_ends: Vec::new(), advance: 0.0 };
-        for character in text.chars() {
-            let glyph = font.unichar_to_glyph(character as Unichar);
-            if glyph == 0 {
-                return Err(format!("no glyph for {character:?} in {family}: the font must have every character"));
-            }
-            let mut width = [0.0f32];
-            font.get_widths(&[glyph], &mut width);
-            if let Some(path) = font.get_path(glyph) {
-                flatten(&path, outline.advance, scale, &mut outline.contours);
-            }
-            outline.glyph_ends.push(outline.contours.len());
-            outline.advance += width[0] * scale;
+        let face = self.outline_face(family, weight)?;
+        let missing = |c: &char| !is_invisible(*c) && face.unichar_to_glyph(*c as Unichar) == 0;
+        if let Some(character) = text.chars().find(missing) {
+            return Err(format!("no glyph for {character:?} in {family}: the font must have every character"));
         }
+        let mut paragraph = outline_paragraph(&face, text);
+        paragraph.layout(NATURAL_WIDTH);
+        let baseline = paragraph.alphabetic_baseline();
+        let font = Font::from_typeface(face, OUTLINE_EM);
+        let scale = size / OUTLINE_EM;
+        let mut outline = TextOutline {
+            contours: Vec::new(),
+            glyph_ends: Vec::new(),
+            glyph_starts: Vec::new(),
+            glyph_origins: Vec::new(),
+            advance: 0.0,
+        };
+        paragraph.visit(|_, run| {
+            let Some(run) = run else {
+                return;
+            };
+            let origin = run.origin();
+            for ((&glyph, &position), &start) in run.glyphs().iter().zip(run.positions()).zip(run.utf8_starts()) {
+                if let Some(path) = font.get_path(glyph) {
+                    flatten(&path, scale, &mut outline.contours);
+                }
+                let pen = Point::new(origin.x + position.x, origin.y + position.y - baseline);
+                outline.glyph_origins.push(place(pen, scale));
+                outline.glyph_ends.push(outline.contours.len());
+                outline.glyph_starts.push(start as usize);
+            }
+        });
+        outline.advance = paragraph.max_intrinsic_width() * scale;
         Ok(outline)
     }
 
@@ -208,6 +237,24 @@ impl FontRegistry {
         bundled_upright_face(family, weight)
             .ok_or_else(|| format!("no font named {family}: register it, or use {DEFAULT_FONT_FAMILY}"))
     }
+}
+
+fn outline_paragraph(face: &Typeface, text: &str) -> Paragraph {
+    let mut provider = TypefaceFontProvider::new();
+    provider.register_typeface(face.clone(), Some(OUTLINE_FAMILY));
+    let mut fonts = FontCollection::new();
+    fonts.set_asset_font_manager(Some(provider.into()));
+    fonts.disable_font_fallback();
+    let mut style = ParagraphStyle::new();
+    style.set_fake_missing_font_styles(false);
+    let mut letters = TextStyle::new();
+    letters.set_font_size(OUTLINE_EM);
+    letters.set_font_families(&[OUTLINE_FAMILY]);
+    letters.set_font_style(face.font_style());
+    let mut builder = ParagraphBuilder::new(&style, fonts);
+    builder.push_style(&letters);
+    builder.add_text(text);
+    builder.build()
 }
 
 fn is_generic(family: &str) -> bool {
@@ -267,7 +314,7 @@ fn css_weight_distance(wanted: f32, weight: f32) -> (u8, f32) {
     }
 }
 
-fn flatten(path: &Path, pen: f32, scale: f32, contours: &mut Vec<Vec<[f32; 2]>>) {
+fn flatten(path: &Path, scale: f32, contours: &mut Vec<Vec<[f32; 2]>>) {
     let mut current: Vec<[f32; 2]> = Vec::new();
     let mut start = [0.0f32; 2];
     let mut last = [0.0f32; 2];
@@ -276,16 +323,16 @@ fn flatten(path: &Path, pen: f32, scale: f32, contours: &mut Vec<Vec<[f32; 2]>>)
         match record.verb() {
             PathVerb::Move => {
                 finish_contour(&mut current, contours);
-                start = place(points[0], pen, scale);
+                start = place(points[0], scale);
                 last = start;
                 current.push(start);
             }
             PathVerb::Line => {
-                last = place(points[1], pen, scale);
+                last = place(points[1], scale);
                 current.push(last);
             }
             PathVerb::Quad | PathVerb::Conic => {
-                let (control, end) = (place(points[1], pen, scale), place(points[2], pen, scale));
+                let (control, end) = (place(points[1], scale), place(points[2], scale));
                 for step in 1..=CURVE_STEPS {
                     let t = step as f32 / CURVE_STEPS as f32;
                     let u = 1.0 - t;
@@ -294,8 +341,7 @@ fn flatten(path: &Path, pen: f32, scale: f32, contours: &mut Vec<Vec<[f32; 2]>>)
                 last = end;
             }
             PathVerb::Cubic => {
-                let (first, second, end) =
-                    (place(points[1], pen, scale), place(points[2], pen, scale), place(points[3], pen, scale));
+                let (first, second, end) = (place(points[1], scale), place(points[2], scale), place(points[3], scale));
                 for step in 1..=CURVE_STEPS {
                     let t = step as f32 / CURVE_STEPS as f32;
                     let u = 1.0 - t;
@@ -325,8 +371,8 @@ fn finish_contour(current: &mut Vec<[f32; 2]>, contours: &mut Vec<Vec<[f32; 2]>>
     }
 }
 
-fn place(point: Point, pen: f32, scale: f32) -> [f32; 2] {
-    [point.x * scale + pen, -point.y * scale]
+fn place(point: Point, scale: f32) -> [f32; 2] {
+    [point.x * scale, -point.y * scale]
 }
 
 fn blend(terms: &[(f32, [f32; 2])]) -> [f32; 2] {

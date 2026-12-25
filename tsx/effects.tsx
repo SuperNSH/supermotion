@@ -368,7 +368,65 @@ fn F.run(uv: vec2f) -> vec4f {
 ${finish}`;
 }
 
+function meshOffsets(columns: number, rows: number, offsets: MeshWarpOptions["offsets"]): Field[] {
+  const count = (columns + 1) * (rows + 1);
+  if (!Array.isArray(offsets) || offsets.length !== count) {
+    throw new Error(`Fx.meshWarp: offsets needs ${count} [x, y] pairs for ${columns} columns and ${rows} rows, got ${String(offsets?.length)}`);
+  }
+  const values = offsets.flatMap((pair, index) => {
+    if (!Array.isArray(pair) || pair.length !== 2) throw new Error(`Fx.meshWarp: offset ${index} must be [x, y], got ${String(pair)}`);
+    return pair.map((value) => number("Fx.meshWarp", `offset ${index}`, value, -100000, 100000));
+  });
+  return Array.from({ length: Math.ceil(count / 2) }, (_, index) =>
+    field(`p${index}`, "vec4f", [values[index * 4], values[index * 4 + 1], values[index * 4 + 2] ?? 0, values[index * 4 + 3] ?? 0]),
+  );
+}
+
+function meshWarpSource(columns: number, rows: number): string {
+  const count = (columns + 1) * (rows + 1);
+  const load = Array.from({ length: count }, (_, index) => `  F.points[${index}] = U.p${index >> 1}.${index % 2 === 0 ? "xy" : "zw"};`).join("\n");
+  return `
+var<private> F.points: array<vec2f, ${count}>;
+
+fn F.weights(t: f32) -> vec4f {
+  return vec4f(
+    t * (-0.5 + t * (1.0 - 0.5 * t)),
+    1.0 + t * t * (-2.5 + 1.5 * t),
+    t * (0.5 + t * (2.0 - 1.5 * t)),
+    t * t * (-0.5 + 0.5 * t),
+  );
+}
+
+fn F.shift(p: vec2f) -> vec2f {
+  let g = clamp(p, vec2f(0.0), vec2f(1.0)) * vec2f(${columns}.0, ${rows}.0);
+  let cell = min(floor(g), vec2f(${columns - 1}.0, ${rows - 1}.0));
+  let across = F.weights(g.x - cell.x);
+  let down = F.weights(g.y - cell.y);
+  var sum = vec2f(0.0);
+  for (var j = 0; j < 4; j++) {
+    let y = clamp(i32(cell.y) + j - 1, 0, ${rows});
+    for (var i = 0; i < 4; i++) {
+      let x = clamp(i32(cell.x) + i - 1, 0, ${columns});
+      sum += F.points[y * ${columns + 1} + x] * across[i] * down[j];
+    }
+  }
+  return sum;
+}
+
+fn F.run(uv: vec2f) -> vec4f {
+${load}
+  var source = uv;
+  for (var step = 0; step < 12; step++) {
+    source = uv - F.shift(source) / nsh.size;
+  }
+  return sample_content(source);
+}
+`;
+}
+
 const HALFTONE_SHAPES = ["circle", "square", "line"] as const;
+
+type MeshWarpOptions = { columns: number; rows: number; offsets: readonly (readonly [number, number])[] };
 
 type HalftoneOptions = {
   size?: number;
@@ -951,6 +1009,11 @@ fn F.run(uv: vec2f) -> vec4f {
         field("solid", "f32", colorMode === "solid" ? 1 : 0),
       ],
     );
+  },
+  meshWarp({ columns, rows, offsets }: MeshWarpOptions): Effect {
+    const across = integer("Fx.meshWarp", "columns", columns, 1, 8);
+    const down = integer("Fx.meshWarp", "rows", rows, 1, 8);
+    return wgsl("head", meshWarpSource(across, down), meshOffsets(across, down, offsets));
   },
   crt({ curvature = 0.12, scanlines = 0.2, vignette = 0.5 }: { curvature?: number; scanlines?: number; vignette?: number } = {}): Effect {
     const barrel = `

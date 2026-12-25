@@ -47,7 +47,11 @@ export type MeasureOptions = TextFont & {
   text: string;
   maxWidth?: number;
   maxLines?: number;
+  balance?: boolean;
+  fontVariationSettings?: string;
 };
+
+export type BreakLinesOptions = { balance?: boolean };
 
 export type FitTextProps = TextFont & {
   children: string;
@@ -55,6 +59,7 @@ export type FitTextProps = TextFont & {
   max?: number;
   min?: number;
   lines?: number;
+  balance?: boolean;
 };
 
 export type AnimatedTextProps = TextFont & {
@@ -243,8 +248,14 @@ function geometry(font: Font, text: string, by: TextBy, options: { maxWidth?: nu
   return useKit<TextLayout>("text-units", kitArgs(font, text, { by, ...options }), estimateLayout(font, text, by));
 }
 
-export function measureTextUnits(component: string, font: TextFont, text: string, by: TextBy): () => TextLayout {
-  return geometry(resolveFont(component, font), text, by, {});
+export function measureTextUnits(
+  component: string,
+  font: TextFont,
+  text: string,
+  by: TextBy,
+  fontVariationSettings?: string,
+): () => TextLayout {
+  return geometry({ ...resolveFont(component, font), fontVariationSettings }, text, by, {});
 }
 
 function clamp01(value: number): number {
@@ -322,13 +333,17 @@ function poseStyle(pose: Pose, size: number): ViewStyle {
 export function useMeasureText(options: MeasureOptions): () => TextMeasure {
   const component = "useMeasureText";
   const text = content(component, options.text);
-  const font = resolveFont(component, options);
+  const font = { ...resolveFont(component, options), fontVariationSettings: options.fontVariationSettings };
   const maxWidth = optionalPositive(component, "maxWidth", options.maxWidth);
   const fallback = estimateLayout(font, text, "line");
   const lines = text.split("\n").map((line) => ({ text: line, width: estimateWidth(font, line) }));
   return useKit<TextMeasure>(
     "measure-text",
-    kitArgs(font, text, { maxWidth, maxLines: optionalWhole(component, "maxLines", options.maxLines, 1) }),
+    kitArgs(font, text, {
+      maxWidth,
+      maxLines: optionalWhole(component, "maxLines", options.maxLines, 1),
+      balance: options.balance,
+    }),
     { width: fallback.width, height: fallback.height, ascent: fallback.ascent, descent: fallback.descent, lines },
   );
 }
@@ -364,12 +379,19 @@ export function textFit(text: string, maxWidth: number, style: TextFont = {}, ov
   return useTextFit({ ...style, text, maxWidth, overflow });
 }
 
-export function breakLines(text: string, maxWidth: number, style: TextFont = {}): () => string[] {
-  const measured = useMeasureText({ ...style, text, maxWidth });
+export function breakLines(
+  text: string,
+  maxWidth: number,
+  style: TextFont = {},
+  options: BreakLinesOptions = {},
+): () => string[] {
+  const measured = useMeasureText({ ...style, text, maxWidth, balance: options.balance });
   return () => measured().lines.map((line) => line.text);
 }
 
-type FitAnswer = { fontSize: number };
+type FitAnswer = { fontSize: number; width?: number };
+
+const ALIGN_SHARE = { left: 0, justify: 0, center: 0.5, right: 1 };
 
 export function FitText(props: FitTextProps): JSX.Element {
   const component = "FitText";
@@ -382,11 +404,16 @@ export function FitText(props: FitTextProps): JSX.Element {
   const lines = whole(component, "lines", props.lines ?? 1, 1);
   const fit = useKit<FitAnswer>(
     "fit-text",
-    { ...kitArgs(font, text, {}), width: within, lines, minSize: smallest, maxSize: largest },
+    { ...kitArgs(font, text, { balance: props.balance }), width: within, lines, minSize: smallest, maxSize: largest },
     { fontSize: smallest },
   );
   const painted = colored(font, props);
-  return <Text style={{ ...textStyle(painted()), width: within, fontSize: fit().fontSize }}>{text}</Text>;
+  const box = (): TextStyle => {
+    const width = fit().width ?? within;
+    const marginLeft = (within - width) * ALIGN_SHARE[font.align];
+    return { width, marginLeft, marginRight: within - width - marginLeft };
+  };
+  return <Text style={{ ...textStyle(painted()), ...box(), fontSize: fit().fontSize }}>{text}</Text>;
 }
 
 export function AnimatedText(props: AnimatedTextProps): JSX.Element {

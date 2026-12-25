@@ -136,15 +136,15 @@ Layout and splitting run through the renderer's own font shaping so animated gly
 
 | Export | Signature / Props | Notes |
 |---|---|---|
-| `useMeasureText` | `(options: MeasureOptions) => () => TextMeasure` | Returns `{ width, height, ascent, descent, lines }`. |
+| `useMeasureText` | `(options: MeasureOptions) => () => TextMeasure` | Returns `{ width, height, ascent, descent, lines }`. `fontVariationSettings` (`'"wdth" 75'`) measures at those axes of a variable font, as a `<Text>` with that style paints it. |
 | `measureTextUnits` | `(component, font, text, by: "line" \| "word" \| "char") => () => TextLayout` | Renderer glyph/word/line boxes. |
 | `textFit` | `(text, maxWidth, style?, overflow?: "clip" \| "ellipsis" \| string) => () => TextFitResult` | Truncates to fit one line of `maxWidth`. |
 | `useTextFit` | `({ text, maxWidth, overflow?, ...font }) => () => TextFitResult` | Object-options form of `textFit`. |
-| `breakLines` | `(text, maxWidth, style?) => () => string[]` | Wrapped line strings at `maxWidth`. |
-| `FitText` | `<FitText within max min lines? = 1>text</FitText>` | Largest font size in `[min, max]` fitting `within` on `<= lines` lines. |
+| `breakLines` | `(text, maxWidth, style?, { balance? }?) => () => string[]` | Wrapped line strings at `maxWidth`. `balance` wraps at the narrowest width that keeps the line count, so the lines come out even. `useMeasureText` takes it too. Types: `BreakLinesOptions`. |
+| `FitText` | `<FitText within max min lines? = 1 balance?>text</FitText>` | Largest font size in `[min, max]` fitting `within` on `<= lines` lines. `balance` evens out two or more lines. |
 | `AnimatedText` | `<AnimatedText by? = "word" preset? = "rise" stagger? duration? = 18 delay? maxWidth? maxLines?>text</AnimatedText>` | Splits by `char`, `word`, or `line` (`textPresets`: `rise`, `fade`, `drop`, `scale`, `blur`, `wave`, `flip`, `slide`, `typewriter`, `bounce`). |
 | `textPresets` | `readonly TextPreset[]` | The 10 `AnimatedText` presets. |
-| `TextAnimator` | `<TextAnimator by? = "char" selectors change ...font>text</TextAnimator>` | Changes each letter (or `word`, `line`) by its weight from 0 to 1. `change` adds to the rest pose: `x`, `y`, `rotate` (degrees), `scale` (0.5 is 1.5x), `opacity` (-1 hides), `color` (needs the `color` prop), `tracking`, `wordSpacing`. Several `selectors` multiply; `(index, total, frame) => weight` is a selector too. Layout is measured at mount, so letters that move do not rewrap the line. |
+| `TextAnimator` | `<TextAnimator by? = "char" selectors change axes? ...font>text</TextAnimator>` | Changes each letter (or `word`, `line`) by its weight from 0 to 1. `change` adds to the rest pose: `x`, `y`, `rotate` (degrees), `scale` (0.5 is 1.5x), `opacity` (-1 hides), `color` (needs the `color` prop), `tracking`, `wordSpacing`, `axes` (`{ wght: 400 }` adds to each axis of a variable font; `wght` starts from `fontWeight`, any other axis needs its starting value in the `axes` prop). Several `selectors` multiply; `(index, total, frame) => weight` is a selector too. Layout is measured at mount, so letters that move do not rewrap the line. |
 | `rangeSelector` | `rangeSelector({ start? = 0, end? = 100, shape? = "square", smoothness? = 100, easeHigh?, easeLow?, random? })` | `start`, `end` in percent of the letters, spaces not counted; `start`, `end`, `smoothness` may be functions. `shape`: `square`, `ramp-up`, `ramp-down`, `triangle`, `round`, `smooth`. `random` is a seed that shuffles the order. |
 | `wigglySelector` | `wigglySelector({ frequency? = 0.05, seed? = 0 })` | Seeded noise per letter; `frequency` is per frame, as in `wiggle`. |
 | `Typewriter` | `<Typewriter speed cursor delay maxWidth>text</Typewriter>` | Fixed-position character reveal (no layout jitter). |

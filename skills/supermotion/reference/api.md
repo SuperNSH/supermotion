@@ -27,7 +27,7 @@ Direct exports of `tsx/index.tsx` (re-exported from `supermotion`):
 | `useKit` | `<T>(name: string, payload?: object) => () => T \| null` | Reactive host kit query; resolves before the frame paints. |
 | `readGzipText` | `(assetPath: string) => Promise<string>` | Decompresses a gzipped UTF-8 asset (e.g. `.paths.gz`, confined to asset root, capped at 32 MB inflated, cached in `KitAnswers`). |
 | `useKitLive` | `<T>(name: string, args: () => object, fallback: T) => () => T` | Like `useKit`, but asks again when `args()` changes; the answer is there before that frame paints. |
-| `useTextOutline` | `({ text, fontFamily?, fontWeight?, fontSize }) => () => { d, advance, glyphs }` | Glyph outlines of one line as `PathData` (y down, baseline at 0); draw `d` with `Path`. No kerning or shaping. Bundled or registered fonts only, up to 2,000 characters. |
+| `useTextOutline` | `({ text, fontFamily?, fontWeight?, fontSize }) => () => { d, advance, glyphs }` | Glyph outlines of one line as `PathData` (y down, baseline at 0); draw `d` with `Path`. Kerned and shaped like `Text`; `glyphs` holds the shaped glyphs from left to right, so a ligature is one. Bundled or registered fonts only, up to 2,000 characters. |
 | `usePathOffset` | `(d, amount, { join? }) => () => PathData` | Grows a closed shape by `amount` px (negative shrinks); holes move the other way, open lines become outlines. `d` and `amount` may be functions. `join` is `miter` (default), `round` or `bevel`. |
 | `useRoundedPath` | `(d, radius) => () => PathData` | Rounds the corners between straight segments. |
 | `usePathBoolean` | `(a, b, "union" \| "difference" \| "intersect" \| "exclude") => () => PathData` | Combines two shapes; draw the result with `Path`. Path tools take at most 20,000 curves a call. |
@@ -146,6 +146,7 @@ Bakes are saved in `.supermotion/cache/bakes` under a hash of the spec, fps, len
 
 - supermotion components take `style={() => ({ ... })}` (`StyleProp`). Raw `nsh` `View` ignores both a function style and accessor values inside a style object (`left: () => n` renders at `0`), so fade, move or grow a plain `View` by wrapping it in an `AbsoluteFill` with a function style. `<Text>` accepts a function child (`{() => String(frame())}`) even though its type says `string`.
 - `backgroundImage` parses `linear-gradient(...)` and `radial-gradient(...)` without an explicit size (`ellipse at 50% 50%`, `circle at 20% 80%`, `farthest-corner at ...`). `ellipse 1200px 700px at ...` and `circle 300px at ...` silently draw nothing; size the box and use a plain `circle` gradient.
+- `backgroundClip: "text"` on a `<Text>` paints its `backgroundColor` and `backgroundImage` only inside its letters; add `color: "transparent"` to see them. The gradient spans the `<Text>` box, so `alignSelf: "flex-start"` fits it to the words. A `textShadow` paints over the fill. On a `<View>` it has no effect.
 
 ## Generator Timeline (`makeTimeline`, `useTimeline`, `Tl`)
 
