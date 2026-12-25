@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use serde_json::{Value, json};
 use supermotion_3d::{FontBook, Glyph3D, Text3DOptions, TextAlign, text_contours, text_glyphs};
 
@@ -181,12 +183,11 @@ fn custom_font(
 }
 
 fn registered_glyphs(text: &str, spec: &TextSpec<'_>, kit: &Kit) -> Result<Vec<Glyph3D>, String> {
-    let pieces = registered_layout(registered_fonts(kit)?, text, spec, true)?;
+    let pieces = registered_layout(registered_fonts(kit)?, text, spec)?;
     Ok(pieces
         .into_iter()
-        .enumerate()
-        .map(|(index, piece)| Glyph3D {
-            index,
+        .map(|piece| Glyph3D {
+            index: piece.index,
             origin: piece.origin,
             contours: piece
                 .contours
@@ -218,10 +219,10 @@ pub(crate) fn outline_registered_with_fonts(
     align: TextAlign,
 ) -> Result<Vec<Vec<f32>>, String> {
     let spec = TextSpec { size, line_height, align, weight, family: Some(family) };
-    let pieces = registered_layout(fonts, text, &spec, false)?;
+    let pieces = registered_layout(fonts, text, &spec)?;
     Ok(pieces
         .into_iter()
-        .flat_map(|Piece { origin, contours }| {
+        .flat_map(|Piece { origin, contours, .. }| {
             contours
                 .into_iter()
                 .map(move |contour| contour.iter().flat_map(|&[x, y]| [x + origin.x, y + origin.y]).collect())
@@ -230,43 +231,39 @@ pub(crate) fn outline_registered_with_fonts(
 }
 
 struct Piece {
+    index: usize,
     origin: glam::Vec2,
     contours: Vec<Vec<[f32; 2]>>,
 }
 
-fn registered_layout(
-    fonts: &nsh_render::FontRegistry,
-    text: &str,
-    spec: &TextSpec<'_>,
-    per_letter: bool,
-) -> Result<Vec<Piece>, String> {
+fn registered_layout(fonts: &nsh_render::FontRegistry, text: &str, spec: &TextSpec<'_>) -> Result<Vec<Piece>, String> {
     let family = spec.family.unwrap_or("Inter");
     let line_step = spec.size * spec.line_height;
     let mut placed: Vec<Piece> = Vec::new();
+    let mut before = 0;
     for (line_index, raw_line) in text.split('\n').enumerate() {
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-        let parts: Vec<&str> = if per_letter {
-            line.char_indices().map(|(at, character)| &line[at..at + character.len_utf8()]).collect()
-        } else {
-            vec![line]
-        };
-        let first = placed.len();
-        let mut pen = 0.0;
-        for part in parts {
-            let outline =
-                fonts.text_outline(part, family, spec.weight, spec.size).map_err(|error| format!("Text3D: {error}"))?;
-            let origin = glam::Vec2::new(pen, -(line_index as f32) * line_step);
-            placed.push(Piece { origin, contours: outline.contours });
-            pen += outline.advance;
-        }
+        let outline =
+            fonts.text_outline(line, family, spec.weight, spec.size).map_err(|error| format!("Text3D: {error}"))?;
         let shift = match spec.align {
             TextAlign::Left => 0.0,
-            TextAlign::Center => -pen / 2.0,
-            TextAlign::Right => -pen,
+            TextAlign::Center => -outline.advance / 2.0,
+            TextAlign::Right => -outline.advance,
         };
-        for piece in &mut placed[first..] {
-            piece.origin.x += shift;
+        let mut clusters: BTreeMap<usize, Piece> = BTreeMap::new();
+        for (glyph, (&start, &[x, y])) in outline.glyph_starts.iter().zip(&outline.glyph_origins).enumerate() {
+            let origin = glam::Vec2::new(x + shift, y - line_index as f32 * line_step);
+            let piece = clusters.entry(start).or_insert_with(|| Piece {
+                index: before + line[..start].chars().count(),
+                origin,
+                contours: Vec::new(),
+            });
+            let apart = origin - piece.origin;
+            let moved = |contour: &Vec<[f32; 2]>| contour.iter().map(|&[x, y]| [x + apart.x, y + apart.y]).collect();
+            piece.contours.extend(outline.glyph(glyph).iter().map(moved));
         }
+        placed.extend(clusters.into_values());
+        before += line.chars().count();
     }
     Ok(placed)
 }
@@ -464,6 +461,20 @@ mod tests {
                 assert!(whole.iter().zip(split).all(|(a, b)| (a - b).abs() < 1e-4), "{align}: {whole:?} {split:?}");
             }
         }
+    }
+
+    #[test]
+    fn registered_text_is_kerned_and_split_by_cluster() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let kit = test_kit(dir.path(), true);
+        let args = |text: &str, family: &str| json!({ "text": text, "fontFamily": family, "fontWeight": 400, "size": 100.0, "align": "left" });
+        let width = |text: &str| bounds(&outline(&args(text, "Inter"), &kit).expect("outlines")).1;
+        let advance =
+            |text: &str| FontRegistry::new(false).text_outline(text, "Inter", 400, 100.0).expect("Inter").advance;
+        assert!(width("AV") < advance("A") + width("V") - 2.0, "the pair is drawn closer than its letters");
+        let indices: Vec<usize> =
+            glyphs(&args("a\nfix", "Newsreader"), &kit).expect("glyphs").iter().map(|glyph| glyph.index).collect();
+        assert_eq!(indices, [0, 1, 3], "a glyph keeps the place of its first character in the text");
     }
 
     #[test]

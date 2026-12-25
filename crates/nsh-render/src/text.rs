@@ -33,7 +33,7 @@ use crate::{
 };
 
 // why: Skia needs a finite layout width.
-const NATURAL_WIDTH: f32 = 1.0e7;
+pub(crate) const NATURAL_WIDTH: f32 = 1.0e7;
 const MAX_SHAPED: usize = 1024;
 // why: a sharp corner reaches half the stroke width times Skia's default miter limit of 4.
 const MITER_REACH: f32 = 2.0;

@@ -343,6 +343,12 @@ fn an_outlined_letter_is_two_contours_above_the_baseline_and_can_be_stroked() {
 }
 
 #[test]
+fn an_outline_is_as_wide_as_the_measured_text() {
+    let picture = still("shaped.tsx", json!({}), 0);
+    assert_eq!(picture.pixels[(10 * picture.width + 10) * 4..][..3], [0, 255, 0]);
+}
+
+#[test]
 fn outlining_with_an_unknown_font_fails_the_render() {
     let dir = tempfile::tempdir().expect("a temp dir");
     let entry = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/text/outline.tsx");

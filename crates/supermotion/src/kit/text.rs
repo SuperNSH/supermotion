@@ -133,8 +133,16 @@ fn outline(args: &Value, kit: &Kit) -> Result<Value, String> {
     let family = shape.family.as_deref().unwrap_or(DEFAULT_FONT_FAMILY);
     let found =
         fonts.text_outline(&shape.text, family, shape.font_weight, size).map_err(|error| format!("{CALL}: {error}"))?;
-    let contours: Vec<Vec<f32>> =
-        found.contours.iter().map(|contour| contour.iter().flat_map(|&[x, y]| [x, -y]).collect()).collect();
+    let contours: Vec<Vec<f32>> = found
+        .glyph_origins
+        .iter()
+        .enumerate()
+        .flat_map(|(glyph, &[left, up])| {
+            let flipped =
+                move |contour: &Vec<[f32; 2]>| contour.iter().flat_map(|&[x, y]| [x + left, -y - up]).collect();
+            found.glyph(glyph).iter().map(flipped)
+        })
+        .collect();
     Ok(json!({ "contours": contours, "glyphEnds": found.glyph_ends, "advance": found.advance }))
 }
 

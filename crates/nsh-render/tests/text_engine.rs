@@ -533,6 +533,48 @@ fn a_registered_face_of_a_bundled_family_leaves_its_other_weights_to_the_bundled
     }
 }
 
+fn x_range(contours: &[Vec<[f32; 2]>]) -> (f32, f32) {
+    let xs = || contours.iter().flatten().map(|point| point[0]);
+    (xs().fold(f32::MAX, f32::min), xs().fold(f32::MIN, f32::max))
+}
+
+#[test]
+fn an_outline_is_kerned_as_the_engine_measures_it() {
+    let engine = SkiaTextEngine::new();
+    let registry = FontRegistry::new(false);
+    for words in ["AVATAR", "To. Wa ", " AV"] {
+        let measured = width_of(&engine, &styled(words, Some("Inter"), 400));
+        let advance = registry.text_outline(words, "Inter", 400, 20.0).expect("Inter").advance;
+        assert!((advance - measured).abs() < 1.0, "{words:?}: outlined {advance}, measured {measured}");
+    }
+}
+
+#[test]
+fn an_outline_joins_a_ligature_into_one_glyph() {
+    let registry = FontRegistry::new(false);
+    let glyphs = |words: &str| registry.text_outline(words, "Newsreader", 400, 100.0).expect("Newsreader");
+    assert_eq!(glyphs("fi").glyph_ends.len(), 1);
+    assert_eq!(glyphs("fi").glyph_starts, [0]);
+    assert_eq!(glyphs("afix").glyph_starts, [0, 1, 3]);
+}
+
+#[test]
+fn an_outline_sets_a_combining_mark_over_its_letter() {
+    let registry = FontRegistry::new(false);
+    let outline = registry.text_outline("q\u{301}", "Inter", 400, 100.0).expect("Inter");
+    let letter = registry.text_outline("q", "Inter", 400, 100.0).expect("Inter");
+    assert_eq!(outline.glyph_starts, [0, 1]);
+    assert_eq!(outline.advance, letter.advance);
+    let placed = |glyph: usize| -> Vec<Vec<[f32; 2]>> {
+        let [x, y] = outline.glyph_origins[glyph];
+        outline.glyph(glyph).iter().map(|contour| contour.iter().map(|p| [p[0] + x, p[1] + y]).collect()).collect()
+    };
+    let (mark, under) = (placed(1), placed(0));
+    let ((left, right), (from, to)) = (x_range(&mark), x_range(&under));
+    assert!(left > from && right < to, "the mark spans {left}..{right}, the letter {from}..{to}");
+    assert!(mark.iter().flatten().all(|point| point[1] > 40.0), "the mark sits above the letter");
+}
+
 fn attachment_top(height: f32, align: VerticalAlign, own_baseline: Option<f32>) -> (f32, f32) {
     let style = ResolvedTextStyle { font_size: px(20.0), ..Default::default() };
     let mut text = text("before ", 20.0);
