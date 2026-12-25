@@ -517,3 +517,21 @@ fn the_part_of_an_svg_animation_that_is_drawn_still_is_a_warning_naming_it() {
         assert!(check_of(which).findings.iter().all(|finding| finding.code != "MOTION_W017"), "{which}");
     }
 }
+
+#[test]
+fn an_opaque_box_between_two_texts_keeps_them_from_overlapping() {
+    for which in ["opaque", "gradient", "rounded"] {
+        let found = overlaps_of("covered.tsx", which);
+        assert!(found.is_empty(), "{which}: {found:?}");
+    }
+    for which in ["glass", "faded", "soft", "tilted", "behind"] {
+        let found = overlaps_of("covered.tsx", which);
+        assert!(found.iter().any(|finding| finding.code == "MOTION_E003"), "{which}: {found:?}");
+    }
+}
+
+#[test]
+fn a_box_that_slides_over_a_text_does_not_lower_its_contrast() {
+    let report = check_with("covered.tsx", "wipe");
+    assert!(report.findings.iter().all(|finding| finding.code != "MOTION_W006"), "{:?}", report.findings);
+}
