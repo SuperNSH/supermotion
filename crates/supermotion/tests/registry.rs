@@ -241,6 +241,60 @@ fn official_items_pass_check_in_landscape_portrait_and_square() {
     }
 }
 
+const BACKDROP: &str =
+    r##"loopFrames={40} theme={{ accent: "#ff00ff", background: "#000000", foreground: "#ffffff" }}"##;
+
+fn rgba_of(path: &Path) -> Vec<[u8; 4]> {
+    let file = std::io::BufReader::new(std::fs::File::open(path).expect("the still"));
+    let mut reader = png::Decoder::new(file).read_info().expect("a PNG header");
+    let mut pixels = vec![0; reader.output_buffer_size().expect("a PNG size")];
+    reader.next_frame(&mut pixels).expect("PNG pixels");
+    pixels.as_chunks::<4>().0.to_vec()
+}
+
+fn refuses(project: &Path, message: &str) {
+    let output = Command::new(env!("CARGO_BIN_EXE_supermotion"))
+        .args(["still", "video.tsx", "-o", "bad.png", "--renderer", "cpu"])
+        .current_dir(project)
+        .output()
+        .expect("the CLI starts");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains(message), "{message}: {stderr}");
+}
+
+fn loops_as_a_background(name: &str, component: &str, variants: &[&str]) {
+    let dir = tempfile::Builder::new().prefix("supermotion-backdrop-").tempdir().expect("a temp dir");
+    let project = dir.path();
+    supermotion(project, &["add", name]);
+    let imports = format!("import {{ {component} }} from \"./components/{name}\";");
+    let show = |props: &str| write_entry(project, "video.tsx", &imports, &format!("<{component} {props} />"));
+    let mut seen: Vec<Vec<[u8; 4]>> = Vec::new();
+    let named: Vec<String> = variants.iter().map(|variant| format!("variant=\"{variant}\"")).collect();
+    for variant in if named.is_empty() { vec![String::new()] } else { named } {
+        show(&format!("{variant} {BACKDROP}"));
+        let early = rgba_of(&still(project, "5"));
+        assert!(early == rgba_of(&still(project, "45")), "{name} {variant}: the loop does not close");
+        assert!(early != rgba_of(&still(project, "25")), "{name} {variant}: nothing moves");
+        let tinted = early.iter().filter(|p| p[0] > 24 && p[2] > 24 && p[1] < p[0] / 2).count();
+        assert!(tinted > 200, "{name} {variant}: {tinted} accent pixels");
+        assert!(!seen.contains(&early), "{name}: {variant} looks like an earlier variant");
+        seen.push(early);
+    }
+    show(&format!("{BACKDROP} durationInFrames={{60}}"));
+    assert!(rgba_of(&still(project, "0")).iter().all(|p| *p == [0, 0, 0, 255]), "{name}: no entrance");
+    show("loopFrames={1}");
+    refuses(project, &format!("{component}: loopFrames"));
+    if !variants.is_empty() {
+        show("variant=\"nope\"");
+        refuses(project, &format!("{component}: variant \"nope\""));
+    }
+}
+
+#[test]
+fn bg_grid_loops_in_every_pattern() {
+    loops_as_a_background("bg-grid", "BgGrid", &["grid", "dots", "hexagons", "stripes", "checks"]);
+}
+
 #[test]
 fn caption_subtitle_keeps_a_wrapped_page_inside_its_strip() {
     let dir = tempfile::Builder::new().prefix("supermotion-strip-").tempdir().expect("a temp dir");
