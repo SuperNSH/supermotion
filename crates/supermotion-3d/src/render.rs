@@ -11,7 +11,9 @@ use crate::error::{Error, Result};
 use crate::lens::Bent;
 use crate::parallel;
 use crate::path::{self, Lens, Tracer};
-use crate::raster::{self, Drawing, Overlay, Pass, ReflectorTarget, Screen, TILE, Tile, TileSamples, View, WVertex};
+use crate::raster::{
+    self, Drawing, FocusLens, Overlay, Pass, ReflectorTarget, Screen, TILE, Tile, TileSamples, View, WVertex,
+};
 use crate::rays::Beam;
 use crate::refraction::{Mip, Refraction};
 use crate::scene::{
@@ -279,6 +281,7 @@ fn render_radiance(
                 reflect_clip: Some(clip_plane),
                 reflectors: &[],
                 contacts: &[],
+                focus: None,
             };
             let painted = paint(&reflect_drawing, (width, height), threads, None, false, false);
             let reflect_look = Look {
@@ -334,9 +337,13 @@ fn render_radiance(
         reflect_clip: None,
         reflectors: &reflectors,
         contacts: &contacts,
+        focus: None,
     };
     let volumes = volume::prepare(scene, aspect)?;
     let capture_depth = active_ssao.is_some() || active_dof.is_some() || !volumes.1.is_empty();
+    let ortho = camera.ortho_height.is_some();
+    let lens = active_dof.map(|dof| FocusLens { dof, near: camera.near, far: camera.far, ortho });
+    let layered = lens.filter(|_| screen.is_layered());
     let painted = if screen.is_refractive() {
         drawing.pass = Pass::Opaque;
         let opaque = paint(&drawing, (width, height), threads, None, true, false);
@@ -351,8 +358,10 @@ fn render_radiance(
         );
         drawing.pass = Pass::Transparent;
         drawing.refraction = Some(&refraction);
+        drawing.focus = layered;
         paint(&drawing, (width, height), threads, Some(&opaque.samples), false, capture_depth)
     } else {
+        drawing.focus = layered;
         paint(&drawing, (width, height), threads, None, false, capture_depth)
     };
     let mut radiance = compose_tiles(&painted.pixels, (width, height));
@@ -363,8 +372,10 @@ fn render_radiance(
     if let Some(depth) = depth.as_deref().filter(|_| !volumes.1.is_empty()) {
         volume::draw(&mut radiance, depth, (width, height), &volumes, threads);
     }
-    if let (Some(dof), Some(depth)) = (active_dof, depth.as_deref()) {
-        radiance = apply_dof(&radiance, depth, (width, height), &camera, dof, threads);
+    if let (Some(lens), Some(depth)) = (lens, depth.as_deref()) {
+        let layers = layered.map_or_else(Vec::new, |_| compose_tiles(&painted.focus, (width, height)));
+        let focus = focus_map(lens, depth, &layers, lens.dof.max_blur * height as f32);
+        radiance = apply_dof(&radiance, &focus, lens.dof, (width, height), threads);
     }
     if let Some(rays) = scene.god_rays {
         let beam = Beam::new(rays, &camera, view_projection, aspect);
@@ -898,11 +909,13 @@ struct Painted {
     pixels: Vec<Vec<[f32; 4]>>,
     samples: Vec<TileSamples>,
     depths: Vec<Vec<f32>>,
+    focus: Vec<Vec<[f32; 4]>>,
 }
 
 struct TileScratch {
     depth: Vec<f32>,
     color: Vec<[f32; 4]>,
+    focus: Vec<[f32; 4]>,
     list: Vec<(u64, u32, u32)>,
 }
 
@@ -916,17 +929,25 @@ fn paint(
 ) -> Painted {
     let samples = drawing.samples as usize;
     let cells = (TILE as usize * samples).pow(2);
-    let scratch = || TileScratch { depth: vec![0.0; cells], color: vec![[0.0; 4]; cells], list: Vec::new() };
+    let focused = if drawing.focus.is_some() { cells } else { 0 };
+    let scratch = || TileScratch {
+        depth: vec![0.0; cells],
+        color: vec![[0.0; 4]; cells],
+        focus: vec![[0.0; 4]; focused],
+        list: Vec::new(),
+    };
     let tiles = parallel::map_with(drawing.screen.tiles(), threads, scratch, |scratch, index| {
-        let TileScratch { depth, color, list } = scratch;
+        let TileScratch { depth, color, focus, list } = scratch;
         let tile = tile_rect(index, size.0.div_ceil(TILE), size);
         drawing.screen.gather(index, drawing.pass, list);
         if list.is_empty() && prior.is_none() && !retain {
             let pixels = tile.width as usize * tile.height as usize;
             let depths = if capture_depth { vec![1.0; pixels] } else { Vec::new() };
-            return (vec![[0.0; 4]; pixels], TileSamples::default(), depths);
+            let clear = vec![[0.0; 4]; pixels];
+            let unfocused = if drawing.focus.is_some() { clear.clone() } else { Vec::new() };
+            return (clear, TileSamples::default(), depths, unfocused);
         }
-        raster::draw_tile(drawing, tile, list, depth, color, prior.map(|prior| &prior[index]));
+        raster::draw_tile(drawing, tile, list, depth, color, focus, prior.map(|prior| &prior[index]));
         let count = (tile.width as usize * samples) * (tile.height as usize * samples);
         let kept = if retain {
             TileSamples { depth: depth[..count].to_vec(), color: color[..count].to_vec() }
@@ -934,13 +955,15 @@ fn paint(
             TileSamples::default()
         };
         let resolved_depth = if capture_depth { resolve_tile_depth(tile, depth, samples) } else { Vec::new() };
-        (resolve_tile(tile, color, samples), kept, resolved_depth)
+        let resolved_focus = if drawing.focus.is_some() { resolve_tile(tile, focus, samples) } else { Vec::new() };
+        (resolve_tile(tile, color, samples), kept, resolved_depth, resolved_focus)
     });
-    let mut painted = Painted { pixels: Vec::new(), samples: Vec::new(), depths: Vec::new() };
-    for (pixels, kept, depths) in tiles {
+    let mut painted = Painted { pixels: Vec::new(), samples: Vec::new(), depths: Vec::new(), focus: Vec::new() };
+    for (pixels, kept, depths, focus) in tiles {
         painted.pixels.push(pixels);
         painted.samples.push(kept);
         painted.depths.push(depths);
+        painted.focus.push(focus);
     }
     painted
 }
@@ -1005,7 +1028,7 @@ fn dof_kernel() -> &'static [(f32, f32, f32); DOF_TAPS] {
     })
 }
 
-fn linearize_depth(d: f32, near: f32, far: f32, ortho: bool) -> f32 {
+pub(crate) fn linearize_depth(d: f32, near: f32, far: f32, ortho: bool) -> f32 {
     let d = d.clamp(0.0, 1.0);
     if ortho { near + d * (far - near) } else { (near * far) / (far - d * (far - near)).max(1e-6) }
 }
@@ -1026,11 +1049,33 @@ pub(crate) fn aperture_taps(dof: Dof) -> Option<[(f32, f32, f32); DOF_TAPS]> {
     }))
 }
 
-fn compute_coc(linear_depth: f32, dof: Dof, max_blur_px: f32) -> f32 {
+pub(crate) fn compute_coc(linear_depth: f32, dof: Dof, max_blur_px: f32) -> f32 {
     ((linear_depth - dof.focus_distance).abs() * dof.aperture / linear_depth.max(1e-4)).clamp(0.0, 1.0) * max_blur_px
 }
 
-fn sample_dof_tap(radiance: &[[f32; 4]], depth: &[f32], width: usize, height: usize, px: f32, py: f32) -> (Vec4, f32) {
+fn focus_map(lens: FocusLens, depth: &[f32], layers: &[[f32; 4]], most: f32) -> Vec<(f32, f32)> {
+    let focused = |(index, &depth): (usize, &f32)| {
+        let distance = lens.distance(depth);
+        let blur = lens.blur(distance, most);
+        let [blurs, nearness, count, alpha] = layers.get(index).copied().unwrap_or_default();
+        if alpha <= 0.0 || alpha > nearness * distance {
+            return (distance, blur);
+        }
+        let covered = count.min(1.0);
+        let behind = 1.0 - (alpha / covered).min(1.0);
+        (1.0 / (nearness / covered + behind / distance), blurs / covered * most + behind * blur)
+    };
+    depth.iter().enumerate().map(focused).collect()
+}
+
+fn sample_dof_tap(
+    radiance: &[[f32; 4]],
+    focus: &[(f32, f32)],
+    width: usize,
+    height: usize,
+    px: f32,
+    py: f32,
+) -> (Vec4, (f32, f32)) {
     let x = px - 0.5;
     let y = py - 0.5;
     let x0f = x.floor();
@@ -1046,22 +1091,15 @@ fn sample_dof_tap(radiance: &[[f32; 4]], depth: &[f32], width: usize, height: us
     let load = |ix: usize, iy: usize| Vec4::from_array(radiance[iy * width + ix]);
     let top = load(x0, y0).lerp(load(x1, y0), fx);
     let bottom = load(x0, y1).lerp(load(x1, y1), fx);
-    let min_depth =
-        depth[y0 * width + x0].min(depth[y0 * width + x1]).min(depth[y1 * width + x0]).min(depth[y1 * width + x1]);
-    (top.lerp(bottom, fy), min_depth)
+    let nearest = [(x1, y0), (x0, y1), (x1, y1)]
+        .map(|(x, y)| focus[y * width + x])
+        .into_iter()
+        .fold(focus[y0 * width + x0], |nearest, at| if at.0 < nearest.0 { at } else { nearest });
+    (top.lerp(bottom, fy), nearest)
 }
 
-fn apply_dof(
-    radiance: &[[f32; 4]],
-    depth: &[f32],
-    size: (u32, u32),
-    camera: &Camera,
-    dof: Dof,
-    threads: usize,
-) -> Vec<[f32; 4]> {
+fn apply_dof(radiance: &[[f32; 4]], focus: &[(f32, f32)], dof: Dof, size: (u32, u32), threads: usize) -> Vec<[f32; 4]> {
     let (width, height) = (size.0 as usize, size.1 as usize);
-    let ortho = camera.ortho_height.is_some();
-    let max_blur_px = dof.max_blur * height as f32;
     let shaped = aperture_taps(dof);
     let kernel = shaped.as_ref().unwrap_or_else(|| dof_kernel());
     let mut out = vec![[0.0f32; 4]; radiance.len()];
@@ -1073,8 +1111,7 @@ fn apply_dof(
                     let index = band * rows * width + offset;
                     let (x, y) = (index % width, index / width);
                     let center_col = Vec4::from_array(radiance[index]);
-                    let center_z = linearize_depth(depth[index], camera.near, camera.far, ortho);
-                    let center_coc = compute_coc(center_z, dof, max_blur_px);
+                    let (center_z, center_coc) = focus[index];
                     if center_coc <= 1e-4 {
                         *cell = center_col.to_array();
                         continue;
@@ -1086,10 +1123,9 @@ fn apply_dof(
                     for &(ox, oy, r) in kernel {
                         let sx = cx + ox * center_coc;
                         let sy = cy + oy * center_coc;
-                        let (sample_col, sample_d) = sample_dof_tap(radiance, depth, width, height, sx, sy);
+                        let (sample_col, (sample_z, sample_coc)) =
+                            sample_dof_tap(radiance, focus, width, height, sx, sy);
                         let sample_col = sample_col.max(Vec4::ZERO);
-                        let sample_z = linearize_depth(sample_d, camera.near, camera.far, ortho);
-                        let sample_coc = compute_coc(sample_z, dof, max_blur_px);
                         let w = if sample_z < center_z {
                             let depth_blend = smoothstep(0.0, 0.05 * center_z.max(1e-4), center_z - sample_z);
                             let dist = r * center_coc;

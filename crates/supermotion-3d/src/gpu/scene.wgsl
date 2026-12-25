@@ -27,6 +27,7 @@ struct Frame {
     fog: vec4f,
     fog_params: vec4f,
     reflect_clip: vec4f,
+    lens: vec4f,
     shadows: array<ShadowLayer, MAX_SHADOW_LAYERS>,
     lights: array<Light, MAX_LIGHTS>,
 }
@@ -2357,6 +2358,12 @@ fn shade_main(input: VertexOut, front_facing: bool) -> ShadedMain {
     );
 }
 
+fn focus_layer(alpha: f32, position: vec4f, lens: vec4f) -> vec4f {
+    let distance = select(1.0 / position.w, lens.z + position.z * lens.w, lens.w > 0.0);
+    let blur = clamp(abs(distance - lens.x) * lens.y / max(distance, 1e-4), 0.0, 1.0);
+    return vec4f(blur * alpha, alpha / distance, 1.0, alpha);
+}
+
 fn sample_behind(m: ShadedMain, view: vec3f, facing: vec3f, ior: f32) -> vec4f {
     let exit = m.world + refract(-view, facing, 1.0 / ior) * m.thickness;
     var clip = frame.view_projection * vec4f(exit, 1.0);
@@ -2393,6 +2400,11 @@ fn refractive_fragment(m: ShadedMain) -> vec4f {
 @fragment
 fn fs_main(input: VertexOut, @builtin(front_facing) front_facing: bool) -> @location(0) vec4f {
     return shade_main(input, front_facing).out;
+}
+
+@fragment
+fn fs_focus(input: VertexOut, @builtin(front_facing) front_facing: bool) -> @location(0) vec4f {
+    return focus_layer(shade_main(input, front_facing).out.w, input.clip, frame.lens);
 }
 
 @fragment

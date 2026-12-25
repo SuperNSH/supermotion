@@ -9,9 +9,9 @@ use glam::{Mat4, Vec2, Vec3, Vec4};
 use supermotion_3d::gpu::{GpuRenderer, render_gpu};
 use supermotion_3d::{
     AlphaMode, Blending, Bloom, Dof, EnvMap, Environment, Fog, FontBook, GodRays, Image, Instance, LensBend, Light,
-    LightKind, Material, Mesh, Object, Output, PathTrace, PostFx, Result, Scene, Ssao, SurfaceMap, Text3DOptions,
-    Texture, TextureFilter, TextureWrap, ToneMapping, lathe_mesh, parse_scene, primitive, render, render_scenes,
-    srgb_color, text_mesh,
+    LightKind, Material, Mesh, Object, Output, PathTrace, PostFx, Result, Scene, ShaderMaterial, Ssao, SurfaceMap,
+    Text3DOptions, Texture, TextureFilter, TextureWrap, ToneMapping, lathe_mesh, parse_scene, primitive, render,
+    render_scenes, srgb_color, text_mesh,
 };
 
 // why: Dx12's software adapter hangs, and Mesa's crashes, when test threads open and drop devices concurrently.
@@ -1694,6 +1694,157 @@ fn dof_matches_cpu_across_antialias_ortho_bloom_and_reuses_lane_cleanly() -> Res
     let invalid = make_dof_scene(1, None, Some(make_dof_const(-1.0, 0.05, 0.02)), None)?;
     let err = renderer.encode_and_submit(&invalid, 32, 32).expect_err("GPU rejects invalid dof");
     assert!(err.message().contains("dof") && err.message().contains("Scene3D"), "{}", err.message());
+    Ok(())
+}
+
+fn card_before_a_wall(focus_distance: f32, look: impl Fn(&mut Material)) -> Result<Scene> {
+    let mut scene = Scene::default();
+    scene.environment = Environment::None;
+    scene.tone_mapping = ToneMapping::Linear;
+    scene.antialias = 2;
+    scene.camera.position = Vec3::new(0.0, 0.0, 5.0);
+    scene.background = Some(Vec4::new(0.1, 0.3, 0.6, 1.0));
+    scene.lights = vec![light(LightKind::Ambient, Vec3::ZERO, 1.0, Vec3::ONE)];
+    let mut dof = Dof::default();
+    dof.focus_distance = focus_distance;
+    dof.aperture = 2.0;
+    dof.max_blur = 0.04;
+    scene.dof = Some(dof);
+    let mut wall = material(Vec4::new(1.0, 0.6, 0.2, 1.0), 0.0, 1.0);
+    wall.texture = Some(Arc::new(stripes()?));
+    let mut card = material(Vec4::ONE, 0.0, 1.0);
+    card.texture = wall.texture.clone();
+    look(&mut card);
+    scene.objects = vec![
+        mesh("plane", &[8.0, 4.0], Mat4::from_translation(Vec3::new(0.0, 0.0, -4.0)), wall)?,
+        mesh("plane", &[1.8, 1.8], Mat4::IDENTITY, card)?,
+    ];
+    Ok(scene)
+}
+
+fn furthest_apart(a: &Image, b: &Image) -> u8 {
+    a.rgba.iter().zip(&b.rgba).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0)
+}
+
+fn custom_look(card: &mut Material, surface: bool, transparent: bool) {
+    let alpha = if transparent { "0.999" } else { "1.0" };
+    let mut shader = if surface {
+        ShaderMaterial::surface(format!(
+            "fn surface(input: CustomInput, s: Surface) -> Surface {{ var out = s; out.alpha = {alpha}; return out; }}"
+        ))
+    } else {
+        ShaderMaterial::new(format!(
+            "fn shade_custom(input: CustomInput) -> vec4f {{ return vec4f(sample_map(input.uv).xyz, {alpha}); }}"
+        ))
+    };
+    shader.transparent = transparent;
+    card.shader = Some(shader);
+}
+
+#[test]
+fn a_see_through_surface_is_focused_by_its_own_distance_and_not_by_what_is_behind_it() -> Result<()> {
+    let device = device();
+    let renderer = device.as_ref().map(|(device, queue)| GpuRenderer::new(device, queue)).transpose()?;
+    let frames = |scene: &Scene, on_cpu: bool| -> Result<Vec<(&str, Image)>> {
+        let mut frames = Vec::new();
+        if on_cpu {
+            let image = render(scene, 240, 180, 1)?;
+            assert_eq!(image.rgba, render(scene, 240, 180, 4)?.rgba);
+            frames.push(("CPU", image));
+        }
+        if let (Some((device, queue)), Some(renderer)) = (&device, &renderer) {
+            frames.push(("GPU", renderer.encode_and_submit(scene, 240, 180)?.read(device, queue)?));
+        }
+        Ok(frames)
+    };
+    let compare = |what: &str, seen: &Scene, expected: &Scene, on_cpu: bool| -> Result<()> {
+        for ((renderer, seen), (_, expected)) in frames(seen, on_cpu)?.iter().zip(&frames(expected, on_cpu)?) {
+            let apart = furthest_apart(seen, expected);
+            assert!(apart <= 16, "{renderer}, {what}: {apart} levels apart");
+        }
+        Ok(())
+    };
+    for focus in [5.0, 9.0] {
+        for ortho_height in [None, Some(4.0)] {
+            let scene = |look: &dyn Fn(&mut Material)| -> Result<Scene> {
+                let mut scene = card_before_a_wall(focus, look)?;
+                scene.camera.ortho_height = ortho_height;
+                Ok(scene)
+            };
+            let what = |name: &str| format!("{name}, focused at {focus}, ortho {ortho_height:?}");
+            let solid = scene(&|_| {})?;
+            compare(&what("opacity"), &scene(&|card| card.color.w = 0.999)?, &solid, true)?;
+            compare(&what("glass"), &scene(&|card| card.transmission = 0.002)?, &solid, true)?;
+            let mut gone = solid.clone();
+            gone.objects.pop();
+            compare(&what("nearly gone"), &scene(&|card| card.color.w = 0.001)?, &gone, true)?;
+            for (name, surface) in [("shaderMaterial", false), ("surfaceMaterial", true)] {
+                let shaded = scene(&|card| custom_look(card, surface, true))?;
+                let opaque = scene(&|card| custom_look(card, surface, false))?;
+                compare(&what(name), &shaded, &opaque, false)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn layers_of_glass_sprites_dots_and_caught_shadows_blur_alike_on_both_renderers() -> Result<()> {
+    let Some((device, queue)) = device() else {
+        return Ok(());
+    };
+    let renderer = GpuRenderer::new(&device, &queue)?;
+    let mut first = None;
+    for antialias in [2, 1, 4] {
+        for focus in [5.0, 3.0, 9.0] {
+            let mut scene = card_before_a_wall(focus, |card| card.color.w = 0.6)?;
+            scene.antialias = antialias;
+            scene.shadows = true;
+            scene.lights.push(light(LightKind::Directional, Vec3::new(1.0, 4.0, 3.0), 1.5, Vec3::ONE));
+            let mut glass = material(Vec4::new(0.7, 1.0, 0.8, 1.0), 0.0, 0.1);
+            glass.transmission = 0.8;
+            glass.thickness = 0.3;
+            let mut catcher = Material::default();
+            catcher.shadow_catcher = Some(0.7);
+            let place = |x: f32, y: f32, z: f32| Mat4::from_translation(Vec3::new(x, y, z));
+            scene.objects.push(mesh("sphere", &[0.5], place(-0.9, 0.0, 1.5), glass)?);
+            scene.objects.push(mesh("box", &[6.0, 0.1, 6.0], place(0.0, -1.1, 0.0), catcher)?);
+            for (z, blending, depth_test) in [(2.0, Blending::Normal, false), (0.5, Blending::Additive, true)] {
+                scene.objects.push(Object::Sprite {
+                    position: Vec3::new(0.8, 0.6 - z * 0.2, z),
+                    size: Vec2::splat(0.5),
+                    center: Vec2::splat(0.5),
+                    rotation: 0.4,
+                    color: Vec4::new(1.0, 0.2, 0.3, 0.8),
+                    size_attenuation: true,
+                    blending,
+                    depth_test,
+                    texture: None,
+                    matrix: Mat4::IDENTITY,
+                });
+            }
+            scene.objects.push(Object::Points {
+                positions: vec![Vec3::new(1.0, -0.6, 1.0), Vec3::new(1.4, -0.4, -1.0)],
+                colors: Vec::new(),
+                sizes: Vec::new(),
+                size: 0.4,
+                color: Vec4::new(0.9, 0.9, 0.1, 1.0),
+                size_attenuation: true,
+                blending: Blending::Normal,
+                texture: None,
+                matrix: Mat4::IDENTITY,
+            });
+            let cpu = render(&scene, 240, 180, 4)?;
+            let gpu = renderer.encode_and_submit(&scene, 240, 180)?.read(&device, &queue)?;
+            let (db, similar) = (psnr(&cpu.rgba, &gpu.rgba), ssim(&cpu.rgba, &gpu.rgba, 240, 180));
+            eprintln!("layers aa={antialias} focus={focus}: {db:.2} dB, SSIM {similar:.5}");
+            assert!(db >= 35.0 && similar >= 0.98, "aa={antialias} focus={focus}: {db:.2} dB, SSIM {similar:.5}");
+            first.get_or_insert((scene, gpu));
+        }
+    }
+    let (scene, gpu) = first.expect("a first frame");
+    let again = renderer.encode_and_submit(&scene, 240, 180)?.read(&device, &queue)?;
+    assert_eq!(again.rgba, gpu.rgba, "the first frame again, after frames of other sizes");
     Ok(())
 }
 
