@@ -314,10 +314,10 @@ const wipe: TransitionShader = {
 { durationInFrames: 40, transition: { type: wipe, timing: linearTiming({ durationInFrames: 20 }) }, component: () => <Body /> }
 ```
 
-The program runs on the incoming scene, so the outgoing one is read from what is behind it. Inside a parent with
-opacity or a filter it cannot be seen, and the background behind the series is part of it. Where the program returns
-transparent pixels, the outgoing scene shows through. The render fails when the source does not compile or reads
-`nsh.time`; a shader transition takes no `direction`.
+The program runs on the incoming scene, so the outgoing one is read from what is behind it, and the background behind
+the series is part of it. Inside a parent with opacity, a filter, a blend mode or a mask, only what that parent draws is
+part of it. Where the program returns transparent pixels, the outgoing scene shows through. The render fails when the
+source does not compile or reads `nsh.time`; a shader transition takes no `direction`.
 
 ## Captions
 
@@ -480,9 +480,8 @@ Behaviour:
   is rendered at a lower scale and stretched over the box.
 - `ShaderEffect` and `ScreenEffect` read their children (or the whole frame) as premultiplied pixels. Their output replaces
   the children; the box's own background stays underneath.
-- `sample_backdrop` reads the pixels of the surface behind the box before the box draws. It does not see content
-  inside an enclosing opacity or filter layer, and under a rotated or scaled box it reads the axis-aligned rectangle
-  the box's corner maps to.
+- `sample_backdrop` reads the pixels of the surface behind the box before the box draws, in their place when the box or a
+  parent is scaled or rotated. It does not see content inside an enclosing opacity or filter layer.
 - `onReady` fires once per source, before the next frame is built; a change it makes shows from that frame on. A program
   the GPU refuses fails the render.
 - A program that does not compile is reported as a warning and its view shows its children; a program the GPU refuses,

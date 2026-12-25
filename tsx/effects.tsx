@@ -5,7 +5,7 @@ import { hashSeed, interpolate } from "./math";
 import { drift, type XY } from "./motion";
 import { curlNoise2D, type Seed } from "./noise";
 import { walkPath } from "./path-grammar";
-import { Banded, stackedProgram, Stacked, type Band } from "./stack";
+import { Banded, bandedProgram, stackedProgram, Stacked, type Band } from "./stack";
 import { ambientStyle } from "./styles";
 import { blankWgslComments, checkShaderValue, checkWgsl, leakWgsl, smearWgsl, type ShaderParam } from "./wgsl";
 
@@ -1282,7 +1282,7 @@ fn shade(uv: vec2f) -> vec4f {
   }
   return {
     kind: "shader",
-    source: stacked(step) ? stackedProgram(source) : source,
+    source: stacked(step) ? stackedProgram(source) : step.band !== undefined ? bandedProgram(source) : source,
     map: step.map,
     band: step.band,
     slots: [{ index, functions: keyOf(step) }],
@@ -2424,7 +2424,7 @@ function shaderLayer(
     return (
       <Banded
         source={pass.source}
-        uniforms={uniformsOf(props.chain, pass, time, fps, count, splitSpec())}
+        uniforms={uniformsOf(props.chain, pass, time, fps, count, splitSpec(), linear)}
         band={pass.band}
         style={FILL}
         content={content}

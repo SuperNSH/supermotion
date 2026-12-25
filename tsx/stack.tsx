@@ -62,12 +62,26 @@ export function Banded(props: {
   );
 }
 
-export function stackedProgram(source: string): string {
+function withEntryNamed(source: string, name: string): string {
   const entry = /\bfn\s+shade\b/.exec(blankWgslComments(source));
-  const named = entry
-    ? `${source.slice(0, entry.index)}${entry[0].replace("shade", "fx_stack_shade")}${source.slice(entry.index + entry[0].length)}`
+  return entry
+    ? `${source.slice(0, entry.index)}${entry[0].replace("shade", name)}${source.slice(entry.index + entry[0].length)}`
     : source;
-  const body = named
+}
+
+export function bandedProgram(source: string): string {
+  return `${withEntryNamed(source, "fx_band_shade")}
+fn shade(uv: vec2f) -> vec4f {
+  let rows = round(nsh.size.y * nsh.scale);
+  let content = rows * (1.0 - uniforms.band / nsh.size.y);
+  let last = (content - 0.5) / rows;
+  return fx_band_shade(vec2f(uv.x, select(uv.y, last, uv.y * rows > content)));
+}
+`;
+}
+
+export function stackedProgram(source: string): string {
+  const body = withEntryNamed(source, "fx_stack_shade")
     .replace(/\bsample_content\b/g, "fx_stack_content")
     .replace(/\bsample_map\b/g, "fx_stack_map")
     .replace(/\bnsh\.size\b/g, "fx_stack_size()");
