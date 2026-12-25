@@ -41,6 +41,7 @@
 - `supermotion`: One call into a composition's script may take 20 s instead of 2 s, so heavy frames also render on slow computers.
 - `nsh-render`: A render on an NVIDIA card under Windows no longer loses the graphics device when one worker finishes while others still draw.
 - `supermotion-3d`: A 3D frame on a graphics card that drops out fails with an error instead of a crash.
+- `nsh-media`: An HDR clip drawn at half its size or smaller has the same colours as at full size, so **pixels change** there.
 - `nsh-media`: `--encoder native` on Windows writes BT.709 colour tags into the H.264 and HEVC stream itself. NVIDIA's encoder wrote invalid ones and Microsoft's none, so some players showed slightly wrong colours.
 - `nsh-media`: An ffmpeg built without the encoder a video needs, such as VP9 for `.webm`, fails with the encoder's name instead of "Unrecognized option".
 - `nsh-render`: A colour emoji font that the system cannot draw is left out with a warning, and other fonts draw the emoji. macOS 26 drew nothing for Noto Color Emoji.

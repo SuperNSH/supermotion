@@ -376,7 +376,8 @@ fn a_sound_that_starts_after_its_picture_keeps_its_delay() {
                 ])
                 .args(["-itsoffset", sound_late, "-i"])
                 .arg(&tone)
-                .args(["-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", codec])
+                // why: ffmpeg 6.1 otherwise fills the picture's late start with copies of its first frame.
+                .args(["-fps_mode", "passthrough", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", codec])
                 .arg(&clip)
                 .status()
                 .unwrap();

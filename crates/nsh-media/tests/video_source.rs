@@ -603,6 +603,9 @@ fn a_reduced_picture_is_close_to_the_average_of_the_full_one() {
     let dir = tempfile::tempdir().unwrap();
     let sdr: &[&str] = &["-pix_fmt", "yuv420p", "-color_range", "tv", "-colorspace", "bt709"];
     let pq: &[&str] = &[
+        // why: newer ffmpeg drops the colour options below and keeps the tags of the frames.
+        "-vf",
+        "setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc",
         "-pix_fmt",
         "yuv420p10le",
         "-color_primaries",

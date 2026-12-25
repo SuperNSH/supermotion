@@ -256,10 +256,30 @@ impl Converter {
     }
 
     fn convert_rows(&self, raw: &[u8], level: u32, rows: Range<usize>, rgba: &mut [u8]) {
-        if self.planes.format.depth == 8 {
+        // why: the HDR curve bends, so averaged PQ or HLG samples map to another colour than the mapped pixels' average.
+        if level > 0 && self.curve.is_some() {
+            self.average_rows(raw, level, rows, rgba);
+        } else if self.planes.format.depth == 8 {
             self.convert_samples(raw, level, rows, rgba);
         } else {
             self.convert_samples(raw.as_chunks::<2>().0, level, rows, rgba);
+        }
+    }
+
+    fn average_rows(&self, raw: &[u8], level: u32, rows: Range<usize>, rgba: &mut [u8]) {
+        let side = 1usize << level;
+        let width = self.planes.width >> level;
+        let mut full = vec![0; self.planes.width * side * 4];
+        for (y, out) in rows.zip(rgba.chunks_exact_mut(width * 4)) {
+            self.convert_rows(raw, 0, y * side..(y + 1) * side, &mut full);
+            for (at, value) in out.iter_mut().enumerate() {
+                let (x, channel) = (at / 4, at % 4);
+                let block = full
+                    .chunks_exact(self.planes.width * 4)
+                    .flat_map(|row| row[x * side * 4..(x + 1) * side * 4].iter().skip(channel).step_by(4));
+                let sum: u32 = block.map(|&sample| u32::from(sample)).sum();
+                *value = ((sum + (1 << (2 * level - 1))) >> (2 * level)) as u8;
+            }
         }
     }
 
@@ -614,6 +634,29 @@ mod tests {
         assert!(mapped[0] > 205 && mapped[0] == mapped[1] && mapped[1] == mapped[2], "{:?}", &mapped[..4]);
         let plain = converted(shape, ToneMapping::None, &raw, 0);
         assert!((147..=149).contains(&plain[0]), "the stored number, 58 %, is {}", plain[0]);
+    }
+
+    #[test]
+    fn a_smaller_level_of_an_hdr_picture_is_the_average_of_the_tone_mapped_one() {
+        let colour =
+            Colour { matrix: YuvMatrix::Bt2020, transfer: Transfer::Pq, wide_gamut: true, ..Colour::default() };
+        let shape = planes(Chroma::Yuv420, 10, 32, 16, colour);
+        let frame = raw(&shape, |x, y| if (x + y) % 2 == 0 { 64 } else { 723 }, 512, 512);
+        let full = converted(shape, ToneMapping::Auto, &frame, 0);
+        for level in 1..=4u32 {
+            let small = converted(shape, ToneMapping::Auto, &frame, level);
+            let (side, width) = (1usize << level, 32usize >> level);
+            for (index, pixel) in small.as_chunks::<4>().0.iter().enumerate() {
+                let (left, top) = (index % width * side, index / width * side);
+                for channel in 0..3 {
+                    let block =
+                        (0..side * side).map(|at| full[((top + at / side) * 32 + left + at % side) * 4 + channel]);
+                    let mean = block.map(f64::from).sum::<f64>() / (side * side) as f64;
+                    let got = f64::from(pixel[channel]);
+                    assert!((got - mean).abs() <= 1.0, "level {level}: {got} against {mean}");
+                }
+            }
+        }
     }
 
     #[test]
