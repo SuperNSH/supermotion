@@ -24,15 +24,40 @@ export type FrameInfo = {
   visibleFrom?: number;
 };
 
-export type LoopSpan = { length: number; times: number; start: number; end: number; to: number };
+export type LoopSpan = {
+  length: number;
+  times: number;
+  start: number;
+  shownFrom: number;
+  end: number;
+  at: number;
+  to: number;
+};
+
+export function loopSpan(parent: FrameInfo, durationInFrames: number, times: number): LoopSpan | undefined {
+  if (parent.looped) return undefined;
+  const length = durationInFrames / parent.rate;
+  return {
+    length,
+    times,
+    start: parent.start - parent.trimBefore / parent.rate,
+    shownFrom: Math.max(parent.start, parent.visibleFrom ?? 0),
+    end: parent.end,
+    at: 0,
+    to: length,
+  };
+}
 
 export function narrowLoop(
-  loop: LoopSpan | undefined,
+  parent: FrameInfo,
   start: number,
   durationInFrames: number | undefined,
 ): LoopSpan | undefined {
-  if (loop === undefined || durationInFrames === undefined) return loop;
-  return { ...loop, to: Math.min(loop.to, start - loop.start + durationInFrames) };
+  const loop = parent.loop;
+  if (loop === undefined) return undefined;
+  const at = start - loop.start;
+  const to = durationInFrames === undefined ? loop.to : Math.min(loop.to, at + durationInFrames / parent.rate);
+  return { ...loop, at, to };
 }
 
 export function checkRange(component: string, prop: string, value: number, min: number, max: number): number {
