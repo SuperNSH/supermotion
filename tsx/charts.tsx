@@ -2,6 +2,7 @@ import { Canvas, computed, OffscreenCanvas } from "nsh";
 import type { CanvasRenderingContext2D } from "nsh";
 import { graphemes } from "./graphemes";
 import { FrameContext, isAudioPass } from "./host";
+import { random } from "./math";
 import { ambientStyle, isStylePreset, toChartTheme, type CustomChartPalette, type StylePreset } from "./styles";
 
 export type ChartTheme = "light" | "dark" | StylePreset | CustomChartPalette;
@@ -2381,6 +2382,114 @@ export function Treemap(props: TreemapProps) {
           tabular: true,
         });
       }
+    });
+  });
+}
+
+export type CloudWord = { text: string; value: number; color?: string };
+export type WordCloudProps = Omit<ChartBaseProps, "legend" | "valueFormat"> & { words: CloudWord[]; seed?: number };
+
+const MAX_WORDS = 200;
+const WORD_WEIGHT = 700;
+const WORD_LINE = 1.2;
+const WORD_FILL = 0.45;
+const SPIRAL_GROWTH = 1.5;
+const SPIRAL_STEP = 6;
+
+type CloudPlace = { text: string; color: string; size: number; x: number; y: number };
+
+function spiralSpot(width: number, height: number, area: Rect, placed: Rect[], seed: string): Point | null {
+  const centerX = (area.left + area.right) / 2;
+  const centerY = (area.top + area.bottom) / 2;
+  const aspect = (area.right - area.left) / (area.bottom - area.top);
+  const start = random(seed) * 2 * Math.PI;
+  const turn = random(seed + ":turn") < 0.5 ? -1 : 1;
+  const reach = Math.hypot(area.right - area.left, area.bottom - area.top) / 2;
+  let blocker: Rect | undefined;
+  for (let angle = 0, radius = 0; radius <= reach; ) {
+    const x = centerX + radius * Math.cos(start + turn * angle) * aspect - width / 2;
+    const y = centerY + radius * Math.sin(start + turn * angle) - height / 2;
+    const box = { left: x, top: y, right: x + width, bottom: y + height };
+    if (box.left >= area.left && box.right <= area.right && box.top >= area.top && box.bottom <= area.bottom) {
+      if (blocker === undefined || !overlaps(blocker, box)) {
+        blocker = placed.find((other) => overlaps(other, box));
+        if (blocker === undefined) {
+          placed.push(box);
+          return { x: x + width / 2, y: y + height / 2 };
+        }
+      }
+    }
+    angle += SPIRAL_STEP / (SPIRAL_STEP + radius * aspect);
+    radius = (SPIRAL_GROWTH * angle) / (2 * Math.PI) * SPIRAL_STEP;
+  }
+  return null;
+}
+
+export function WordCloud(props: WordCloudProps) {
+  const name = "WordCloud";
+  const width = sizeOf(name, "width", props.width, 960);
+  const height = sizeOf(name, "height", props.height, 540);
+  const progress = progressOf(name, () => props.progress, () => DEFAULT_FRAMES);
+  const layout = layoutCache({ width, height }, (cx, box) => {
+    const ink = inkOf(name, props.theme);
+    const seed = props.seed ?? 0;
+    finiteOf(name, "seed", seed);
+    if (!Array.isArray(props.words) || props.words.length === 0) fail(name, "needs at least one word");
+    if (props.words.length > MAX_WORDS) fail(name, "takes at most " + MAX_WORDS + " words, not " + props.words.length);
+    const words = props.words.map((word, index) => {
+      if (typeof word.text !== "string" || word.text.trim() === "") fail(name, "word " + (index + 1) + " needs a text");
+      const value = finiteOf(name, 'word "' + word.text + '" value', word.value);
+      if (value < 0) fail(name, 'word "' + word.text + '" value ' + value + " is negative");
+      const color = word.color === undefined
+        ? ink.categorical[index % ink.categorical.length]
+        : hexOf(name, 'word "' + word.text + '" color', word.color);
+      return { text: word.text, value, color, index };
+    });
+    const chrome = chromeOf(props, []);
+    const header = drawChrome(cx, box, ink, chrome);
+    const area = { left: PAD, top: header[0], right: box.width - PAD, bottom: header[1] };
+    checkRect(name, area, box);
+    const sorted = words.filter((word) => word.value > 0).sort((a, b) => b.value - a.value || a.index - b.index);
+    const cap = Math.min((area.bottom - area.top) / 4, (area.right - area.left) / 7);
+    const covered = sorted.reduce((sum, word) => {
+      const size = cap * Math.sqrt(word.value / sorted[0].value);
+      return sum + measure(cx, word.text, size, WORD_WEIGHT) * size * WORD_LINE;
+    }, 0);
+    const room = (area.right - area.left) * (area.bottom - area.top) * WORD_FILL;
+    const largest = cap * Math.min(1, Math.sqrt(room / covered));
+    const smallest = Math.max(12, largest * 0.2);
+    const boxes: Rect[] = [];
+    const places: CloudPlace[] = [];
+    const left: string[] = [];
+    for (const word of sorted) {
+      let size = Math.max(smallest, largest * Math.sqrt(word.value / sorted[0].value));
+      size = Math.floor(Math.min(size, (size * (area.right - area.left)) / measure(cx, word.text, size, WORD_WEIGHT)));
+      const spot = size < smallest - 1
+        ? null
+        : spiralSpot(measure(cx, word.text, size, WORD_WEIGHT), size * WORD_LINE, area, boxes, seed + ":" + word.index);
+      if (spot === null) left.push(word.text);
+      else places.push({ text: word.text, color: word.color, size, x: spot.x, y: spot.y });
+    }
+    if (left.length > 0) {
+      console.warn(name + ": left out " + left.length + " words that do not fit: " + left.join(", "));
+    }
+    return { ink, chrome, places };
+  });
+  return chartCanvas(width, height, (cx, box) => {
+    const { ink, chrome, places } = layout();
+    drawChrome(cx, box, ink, chrome);
+    const amount = progress();
+    places.forEach((place, order) => {
+      const local = part(amount, order, places.length);
+      if (local <= 0) return;
+      drawText(cx, place.text, place.x, place.y, {
+        size: place.size * (0.6 + 0.4 * local),
+        color: place.color,
+        weight: WORD_WEIGHT,
+        align: "center",
+        baseline: "middle",
+        alpha: local,
+      });
     });
   });
 }

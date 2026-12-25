@@ -27,6 +27,7 @@ Common props (`ChartBaseProps`): `width`, `height` (read at mount; plot must be 
 | `RadarChart` | `axes (>= 3), series, max?` | `960x640`. Nice scale rings; min 120 pt diameter. |
 | `Heatmap` | `rows, columns, values: number[][], mode?: "sequential" \| "diverging", domain?, center? = 0, cellLabels?` | `960x640`. `NaN` draws dashed empty cell; values written up to 60 cells. |
 | `Treemap` | `data: ChartDatum[]` | `960x540`. Squarified layout, largest first; zero values skipped. |
+| `WordCloud` | `words: CloudWord[] (max 200), seed? = 0` | `960x540`. `CloudWord` is `{ text, value, color? }`. Bigger values get bigger words, placed on a spiral from the middle with no overlap; colours cycle through the palette; zero values skipped. Words that do not fit are left out and named in a `WordCloud: left out` warning. |
 | `Funnel` | `stages: ChartDatum[]` | `960x540`. Ordinal blue ramp with step-over-step conversion column. |
 | `AnimatedTable` | `columns: AnimatedTableColumn[], rows: (string \| number)[][], rowHeight?` | `960` wide (height from rows; row/column counts fixed at mount). Numbers count up and right-align. |
 | `Axes` | `x: [number, number], y: [number, number], grid?` | `960x640`. Origin-clamped axes with auto-spaced ticks. |
@@ -37,7 +38,7 @@ Common props (`ChartBaseProps`): `width`, `height` (read at mount; plot must be 
 | `Matrix` | `rows: (number \| string)[][], cellWidth? = 120, cellHeight? = 96, cellFormat?` | Auto-sized from cell grid (counts fixed at mount). |
 | `FlowDiagram` | `nodes: FlowNode[], edges: FlowEdge[], direction?: "horizontal" \| "vertical", nodeWidth?, nodeHeight?` | `1280x640`. Longest-path layered graph; back-edges loop outside; self-loops throw. |
 
-Types: `ChartTheme`, `ChartProgress`, `NumberFormat`, `ChartSeries`, `ChartDatum`, `ChartPoint`, `ChartScatterSeries`, `ChartBaseProps`, and `*Props` per chart.
+Types: `ChartTheme`, `ChartProgress`, `NumberFormat`, `ChartSeries`, `ChartDatum`, `CloudWord`, `ChartPoint`, `ChartScatterSeries`, `ChartBaseProps`, and `*Props` per chart.
 
 ```tsx
 <BarChart

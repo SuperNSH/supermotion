@@ -286,6 +286,119 @@ fn the_frames_are_the_same_at_any_painter_count() {
     assert!(sequences[0] == sequences[1], "one painter and eight painters write the same frames");
 }
 
+struct Bounds {
+    left: usize,
+    top: usize,
+    right: usize,
+    bottom: usize,
+}
+
+fn bounds_of(image: &Image, color: [u8; 3]) -> Option<Bounds> {
+    let mut found: Option<Bounds> = None;
+    for (index, pixel) in image.pixels.chunks(4).enumerate() {
+        if pixel[..3] != color {
+            continue;
+        }
+        let (x, y) = (index % image.width, index / image.width);
+        let bounds = found.get_or_insert(Bounds { left: x, top: y, right: x, bottom: y });
+        bounds.left = bounds.left.min(x);
+        bounds.right = bounds.right.max(x);
+        bounds.bottom = bounds.bottom.max(y);
+    }
+    found
+}
+
+fn full_colors() -> Vec<[u8; 3]> {
+    let levels = [0, 128, 255];
+    let mut colors = Vec::new();
+    for r in levels {
+        for g in levels {
+            for b in levels {
+                if r.max(g).max(b) == 255 {
+                    colors.push([r, g, b]);
+                }
+            }
+        }
+    }
+    colors
+}
+
+#[test]
+fn no_two_words_of_a_word_cloud_overlap() {
+    for seed in [1, 2, 3] {
+        let image = still("cloud.tsx", Some(json!({ "seed": seed })), 0).expect("renders");
+        let words: Vec<Bounds> = full_colors().into_iter().filter_map(|color| bounds_of(&image, color)).collect();
+        assert_eq!(words.len(), 19, "every word is drawn with seed {seed}");
+        for (at, a) in words.iter().enumerate() {
+            for (other, b) in words.iter().enumerate().skip(at + 1) {
+                let apart = a.right < b.left || b.right < a.left || a.bottom < b.top || b.bottom < a.top;
+                assert!(apart, "words {at} and {other} overlap with seed {seed}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_word_cloud_seed_fixes_its_layout() {
+    let first = still("cloud.tsx", Some(json!({ "seed": 1 })), 0).expect("renders");
+    let again = still("cloud.tsx", Some(json!({ "seed": 1 })), 0).expect("renders");
+    let other = still("cloud.tsx", Some(json!({ "seed": 2 })), 0).expect("renders");
+    assert!(first.pixels == again.pixels, "one seed gives one layout");
+    assert!(first.pixels != other.pixels, "another seed gives another layout");
+}
+
+fn frame_files(name: &str, props: Value, workers: usize, from: u32, to: u32) -> Vec<Vec<u8>> {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let mut job = FramesJob::new(fixture(name), dir.path().join("frames"));
+    job.props = Some(props);
+    job.frames = Some(FrameRange::new(from, to).expect("a range").into());
+    job.concurrency = Some(workers);
+    render_frames(&job, |_| {}).expect("renders");
+    let mut paths: Vec<PathBuf> = std::fs::read_dir(dir.path().join("frames"))
+        .expect("the frames")
+        .map(|entry| entry.expect("an entry").path())
+        .collect();
+    paths.sort();
+    paths.iter().map(|path| std::fs::read(path).expect("a frame")).collect()
+}
+
+fn same_frames_at_any_start(name: &str, props: Value) {
+    let one = frame_files(name, props.clone(), 1, 0, 11);
+    let four = frame_files(name, props.clone(), 4, 0, 11);
+    let late = frame_files(name, props, 4, 6, 11);
+    assert_eq!(one.len(), 12, "frames 0 to 11 are written");
+    assert!(one[0] != one[11], "the entrance moves");
+    assert!(one == four, "one and four workers write the same frames");
+    assert!(one[6..] == late[..], "a render that starts in the middle matches");
+}
+
+#[test]
+fn a_word_cloud_is_the_same_at_any_worker_count() {
+    same_frames_at_any_start("cloud.tsx", json!({ "progress": null }));
+}
+
+#[test]
+fn words_that_do_not_fit_a_word_cloud_are_reported() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_supermotion"))
+        .arg("still")
+        .arg(fixture("cloud.tsx"))
+        .arg("-o")
+        .arg(dir.path().join("cloud.png"))
+        .args(["--props", r#"{"count":200}"#])
+        .output()
+        .expect("the supermotion binary runs");
+    let log = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{log}");
+    assert!(log.contains("WordCloud: left out ") && log.contains("MOTION199"), "{log}");
+}
+
+#[test]
+fn a_word_cloud_takes_200_words_at_most() {
+    let message = error_of(still("cloud.tsx", Some(json!({ "count": 201 })), 0));
+    assert!(message.contains("WordCloud") && message.contains("200"), "{message}");
+}
+
 #[test]
 fn a_pie_under_its_minimum_diameter_is_refused() {
     let message = error_of(still("variants.tsx", Some(json!({ "kind": "small-pie" })), 0));
