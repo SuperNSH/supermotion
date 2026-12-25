@@ -5,6 +5,7 @@ import { hashSeed, interpolate } from "./math";
 import { drift, type XY } from "./motion";
 import { curlNoise2D, type Seed } from "./noise";
 import { walkPath } from "./path-grammar";
+import { stackedProgram, Stacked } from "./stack";
 import { ambientStyle } from "./styles";
 import { blankWgslComments, checkShaderValue, checkWgsl, leakWgsl, smearWgsl, type ShaderParam } from "./wgsl";
 
@@ -25,6 +26,7 @@ type ProgramStep = {
   readonly kind: "program";
   readonly source: string;
   readonly uniforms: Readonly<Record<string, ShaderParam | AnimatedNode>>;
+  readonly map?: () => JSX.Element;
 };
 
 export type EffectStep =
@@ -503,6 +505,13 @@ function withSplitFields(source: string): string {
   return struct ? renamed : `${renamed}\nstruct Uniforms { ${fields} }`;
 }
 
+function mapOf(who: string, map: unknown): () => JSX.Element {
+  if (typeof map !== "function") {
+    throw new Error(`${who}: map must be a component function such as () => <Img src={picture} />, got ${String(map)}`);
+  }
+  return map as () => JSX.Element;
+}
+
 function programPass(step: ProgramStep, index: number, hasSplit: boolean): ShaderPass {
   let source = step.source;
   if (hasSplit) {
@@ -514,11 +523,18 @@ fn shade(uv: vec2f) -> vec4f {
   return fx_custom(uv);
 }`;
   }
-  return { kind: "shader", source, slots: [{ index, functions: step.source }], usesTime: false, usesRate: false };
+  return {
+    kind: "shader",
+    source: step.map === undefined ? source : stackedProgram(source),
+    map: step.map,
+    slots: [{ index, functions: step.source }],
+    usesTime: false,
+    usesRate: false,
+  };
 }
 
 export const Fx = {
-  custom({ source, uniforms = {} }: { source: string; uniforms?: ProgramStep["uniforms"] }): Effect {
+  custom({ source, uniforms = {}, map }: { source: string; uniforms?: ProgramStep["uniforms"]; map?: () => JSX.Element }): Effect {
     if (typeof source !== "string" || source.trim() === "") {
       throw new Error("Fx.custom: source must be a WGSL program with fn shade(uv: vec2f) -> vec4f");
     }
@@ -526,7 +542,11 @@ export const Fx = {
       const animated = typeof value === "object" && value !== null && !Array.isArray(value);
       if (!animated) checkShaderValue(`Fx.custom: uniform "${name}"`, value);
     }
-    return { steps: [{ kind: "program", source, uniforms }] };
+    const code = blankWgslComments(source);
+    if (map === undefined && /\bsample_map\b/.test(code) && !/\bfn\s+sample_map\b/.test(code)) {
+      throw new Error("Fx.custom: sample_map needs a map");
+    }
+    return { steps: [{ kind: "program", source, uniforms, map: map === undefined ? undefined : mapOf("Fx.custom", map) }] };
   },
   blur(radius: number = 4): Effect {
     const r = number("Fx.blur", "radius", radius, 0, 500);
@@ -1267,6 +1287,7 @@ type ShaderPass = {
   readonly slots: readonly Slot[];
   readonly usesTime: boolean;
   readonly usesRate: boolean;
+  readonly map?: () => JSX.Element;
 };
 
 type CssPass = { readonly kind: "css"; readonly indices: readonly number[] };
@@ -1473,7 +1494,11 @@ export function Effects(props: EffectsProps) {
   if (props.splitSide !== undefined) splitSideValue(props.splitSide);
   if (hasSplit) splitSpecOf(props.split, props.splitSide);
   const mounted = stepsOf(props.chain, hasSplit);
-  for (const step of mounted) if (step.kind === "program") checkWgsl("Fx.custom", step.source, step.uniforms);
+  for (const step of mounted) {
+    if (step.kind === "program") {
+      checkWgsl("Fx.custom", step.map === undefined ? step.source : stackedProgram(step.source), step.uniforms);
+    }
+  }
   const count = mounted.length;
   const passes = passesOf(props.chain, time, hasSplit);
   if (hasSplit) {
@@ -1505,6 +1530,18 @@ function shaderLayer(
   content: JSX.Element,
 ): JSX.Element {
   const splitSpec = (): SplitSpec | undefined => (hasSplit ? splitSpecOf(props.split, props.splitSide) : undefined);
+  const Picture = pass.map;
+  if (Picture !== undefined) {
+    return (
+      <Stacked
+        source={pass.source}
+        uniforms={uniformsOf(props.chain, pass, time, fps, count, splitSpec())}
+        style={FILL}
+        content={content}
+        picture={<Picture />}
+      />
+    );
+  }
   return (
     <ShaderEffect source={pass.source} uniforms={uniformsOf(props.chain, pass, time, fps, count, splitSpec())} style={FILL}>
       {content}

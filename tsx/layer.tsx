@@ -3,6 +3,7 @@ import { Image, ShaderEffect, signal, untracked, View, type AnimatedNode, type I
 import { Effects, type Effect, type EffectStep } from "./effects";
 import { ConfigContext } from "./host";
 import { parsePath, type PathCurve, type PathData, type PathInput } from "./path";
+import { Stacked } from "./stack";
 
 export type LayerPoint = readonly [number, number];
 
@@ -162,12 +163,6 @@ type FilterBranch = "none" | "css" | "effects";
 const FILL: ViewStyle = { position: "absolute", left: 0, top: 0, right: 0, bottom: 0 };
 
 const STRETCH: ViewStyle = { flexGrow: 1, flexShrink: 1, alignSelf: "stretch" };
-
-const MATTE_STACK_STYLE: ViewStyle = { position: "absolute", left: 0, top: 0, width: "100%", height: "200%" };
-
-const MATTE_CONTENT_SLOT: ViewStyle = { position: "absolute", left: 0, top: 0, width: "100%", height: "50%", overflow: "hidden" };
-
-const MATTE_MASK_SLOT: ViewStyle = { position: "absolute", left: 0, top: "50%", width: "100%", height: "50%", overflow: "hidden" };
 
 const MAX_PATH_SEGMENTS = 240;
 
@@ -540,7 +535,7 @@ function splitInnerStyle(style: ViewStyle | undefined): ViewStyle {
   return out as ViewStyle;
 }
 
-function isGradientString(value: string): boolean {
+export function isGradientString(value: string): boolean {
   const trimmed = value.trim().toLowerCase();
   return (
     trimmed === "none" ||
@@ -1239,12 +1234,13 @@ export function Layer(props: LayerProps): JSX.Element {
       );
     }
     content = (
-      <View style={{ ...STRETCH, overflow: "hidden" }}>
-        <ShaderEffect source={MATTE_SOURCE} uniforms={resolveMatteUniforms(props.matte, matteBranch)} style={MATTE_STACK_STYLE}>
-          <View style={MATTE_CONTENT_SLOT}>{content}</View>
-          <View style={MATTE_MASK_SLOT}>{maskNode}</View>
-        </ShaderEffect>
-      </View>
+      <Stacked
+        source={MATTE_SOURCE}
+        uniforms={resolveMatteUniforms(props.matte, matteBranch)}
+        style={STRETCH}
+        content={content}
+        picture={maskNode}
+      />
     );
   }
 

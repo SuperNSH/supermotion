@@ -801,6 +801,52 @@ fn a_custom_program_is_the_same_on_one_and_four_workers() {
     assert_eq!(one, hashes("custom.tsx", 4));
 }
 
+fn map_shot(id: &str) -> Still {
+    let mut job = StillJob::new(fixture("map.tsx"), "frame.png");
+    job.composition = Some(id.to_owned());
+    custom_still(job)
+}
+
+#[test]
+fn a_custom_program_reads_its_map_over_the_same_box() {
+    if !have_gpu() {
+        return;
+    }
+    let plain = map_shot("plain");
+    let halves = map_shot("halves");
+    for (x, y) in [(8, 8), (90, 60), (159, 170)] {
+        assert_eq!(halves.at(x, y), plain.at(x, y), "black map leaves ({x}, {y}) alone");
+    }
+    assert!(near(halves.at(280, 8), [0, 255, 255, 255], 2), "white map inverts red: {:?}", halves.at(280, 8));
+    assert!(near(halves.at(280, 172), [0, 255, 255, 255], 2), "down to the bottom: {:?}", halves.at(280, 172));
+    assert!(map_shot("pass").pixels == map_shot("pass-plain").pixels, "a map the program does not use changes nothing");
+    assert!(map_shot("size").pixels == map_shot("size-plain").pixels, "nsh.size is the layer's box with a map");
+    let split = map_shot("split");
+    assert_eq!(split.at(200, 8), plain.at(200, 8), "left of the split is untouched");
+    assert!(near(split.at(280, 8), [0, 255, 255, 255], 2), "right of it inverts: {:?}", split.at(280, 8));
+}
+
+#[test]
+fn a_custom_program_names_a_missing_or_wrong_map() {
+    for (id, needle) in [("no-map", "Fx.custom: sample_map needs a map"), ("map-element", "Fx.custom: map must be")] {
+        let dir = scratch("map-error");
+        let mut job = StillJob::new(fixture("map.tsx"), dir.path().join("frame.png"));
+        job.composition = Some(id.to_owned());
+        let error = render_still(&job).expect_err(id).to_string();
+        assert!(error.contains(needle), "{id}: {error}");
+    }
+}
+
+#[test]
+fn a_custom_program_with_a_map_is_the_same_on_one_and_four_workers() {
+    if !have_gpu() || !have_ffmpeg() {
+        return;
+    }
+    let one = hashes("map.tsx", 1);
+    assert_eq!(one.len(), 20, "one hash a frame");
+    assert_eq!(one, hashes("map.tsx", 4));
+}
+
 #[test]
 fn a_directional_blur_smears_along_its_angle_only() {
     if !have_gpu() {

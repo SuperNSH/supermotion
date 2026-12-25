@@ -484,7 +484,9 @@ pure function of the composition frame (`useCurrentFrame()`, read inside JSX).
   draws them unchanged. `Fx.custom({ source, uniforms? })` runs your own WGSL program as one pass: `fn shade(uv)` reads the
   layer with `sample_content(uv)`, and `uniforms` (numbers, colors or lists, read from the frame to animate) fill the
   `struct Uniforms` it declares, one value of the right type for each member. A source that does not compile or reads
-  `nsh.time`, and a missing, misspelled or wrongly typed uniform, fail the render. `Fx` has 44 builders: CSS filters where one exists, WGSL passes otherwise, neighbouring colour
+  `nsh.time`, and a missing, misspelled or wrongly typed uniform, fail the render. `map: () => <Img src={noise} />` draws
+  a second picture in a box the size of the layer, read with `sample_map(uv)`. The pass is then twice the layer's
+  height, so a layer taller than 2048 pixels passes the 4096 limit and is rendered at a lower scale. `Fx` has 44 builders: CSS filters where one exists, WGSL passes otherwise, neighbouring colour
   steps fused into one pass. Option values read from the frame animate; the chain's shape is fixed at mount.
 - `<Glass blur? saturate? radius? tint? edge?>`, `<Reveal kind start? durationInFrames? softness? easing?>` (12 kinds,
   `RevealKind`), `<ClipTo circle | rounded | path box? feather?>` (`path` takes the whole SVG path grammar and several outlines).

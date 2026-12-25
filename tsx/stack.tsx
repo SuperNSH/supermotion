@@ -1,0 +1,62 @@
+import { ShaderEffect, View, type JSX, type ShaderUniform, type ViewStyle } from "nsh";
+
+import { blankWgslComments } from "./wgsl";
+
+const STACK: ViewStyle = { position: "absolute", left: 0, top: 0, width: "100%", height: "200%" };
+
+const CONTENT_SLOT: ViewStyle = { position: "absolute", left: 0, top: 0, width: "100%", height: "50%", overflow: "hidden" };
+
+const PICTURE_SLOT: ViewStyle = { position: "absolute", left: 0, top: "50%", width: "100%", height: "50%", overflow: "hidden" };
+
+export function Stacked(props: {
+  source: string;
+  uniforms: Record<string, ShaderUniform>;
+  progress?: number;
+  style: ViewStyle;
+  content: JSX.Element;
+  picture: JSX.Element;
+}) {
+  return (
+    <View style={{ ...props.style, overflow: "hidden" }}>
+      <ShaderEffect source={props.source} uniforms={props.uniforms} progress={props.progress} style={STACK}>
+        <View style={CONTENT_SLOT}>{props.content}</View>
+        <View style={PICTURE_SLOT}>{props.picture}</View>
+      </ShaderEffect>
+    </View>
+  );
+}
+
+export function stackedProgram(source: string): string {
+  const entry = /\bfn\s+shade\b/.exec(blankWgslComments(source));
+  const named = entry
+    ? `${source.slice(0, entry.index)}${entry[0].replace("shade", "fx_stack_shade")}${source.slice(entry.index + entry[0].length)}`
+    : source;
+  const body = named
+    .replace(/\bsample_content\b/g, "fx_stack_content")
+    .replace(/\bsample_map\b/g, "fx_stack_map")
+    .replace(/\bnsh\.size\b/g, "fx_stack_size()");
+  return `${body}
+fn fx_stack_size() -> vec2f {
+  return nsh.size * vec2f(1.0, 0.5);
+}
+fn fx_stack_half(p: vec2f, top: f32) -> vec4f {
+  if (any(p < vec2f(0.0)) || any(p > vec2f(1.0))) {
+    return vec4f(0.0);
+  }
+  let edge = 0.5 / max(nsh.size.y * nsh.scale, 2.0);
+  return sample_content(vec2f(p.x, clamp(p.y * 0.5, edge, 0.5 - edge) + top));
+}
+fn fx_stack_content(p: vec2f) -> vec4f {
+  return fx_stack_half(p, 0.0);
+}
+fn fx_stack_map(p: vec2f) -> vec4f {
+  return fx_stack_half(p, 0.5);
+}
+fn shade(uv: vec2f) -> vec4f {
+  if (uv.y >= 0.5) {
+    return vec4f(0.0);
+  }
+  return fx_stack_shade(vec2f(uv.x, uv.y * 2.0));
+}
+`;
+}
