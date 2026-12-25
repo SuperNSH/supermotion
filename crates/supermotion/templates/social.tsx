@@ -49,6 +49,7 @@ function Video() {
               body="The block library is out: lower thirds, cards and frames, all from TSX."
               likes={1284}
               time="2h"
+              theme={READABLE_ACCENT}
               durationInFrames={120}
             />
           </AbsoluteFill>
@@ -63,12 +64,12 @@ function Video() {
               theme={READABLE_ACCENT}
               durationInFrames={90}
             />
-            <Notification title="Render finished" body="out.mp4 is ready" app="Motion" durationInFrames={90} />
+            <Notification title="Render finished" body="out.mp4 is ready" app="Motion" theme={READABLE_ACCENT} durationInFrames={90} />
           </AbsoluteFill>
         </Sequence>
         <Sequence from={300} durationInFrames={60}>
           <AbsoluteFill style={{ justifyContent: "center", alignItems: "center", gap: 36 * unit }}>
-            <Testimonial quote="We cut our review loop in half." name="Grace Hopper" role="Head of Video" rating={5} durationInFrames={60} />
+            <Testimonial quote="We cut our review loop in half." name="Grace Hopper" role="Head of Video" rating={5} theme={READABLE_ACCENT} durationInFrames={60} />
           </AbsoluteFill>
         </Sequence>
         <Sequence from={360} durationInFrames={60}>
