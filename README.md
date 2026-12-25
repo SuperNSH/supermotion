@@ -36,7 +36,7 @@ Each area has a page in [skills/supermotion/reference](skills/supermotion/refere
 | Effects and transitions | `<Layer>` compositing, filters, WGSL effects, masks, particles, transitions and a camera ([effects](skills/supermotion/reference/media-fx.md), [transitions](skills/supermotion/reference/api.md)) |
 | Media | video clips with speed, reverse and loop, HDR clips tone mapped to SDR, animated images, mixing, spectrum and beat analysis, remote files and Google Fonts ([video](skills/supermotion/reference/media-fx.md), [audio](skills/supermotion/reference/audio-captions.md), [fonts](skills/supermotion/reference/review.md)) |
 | Output | H.264, HEVC, ProRes, VP9, AV1, GIF, WebP, APNG, audio only, stills and sequences ([output](skills/supermotion/reference/review.md)) |
-| Workflow | 20 templates, a native video editor (`supermotion preview`) with a timeline, layers, captions, keyframes and an export queue, one video per data row, layout checks, visual diffs, a 12-tool MCP server ([studio](skills/supermotion/reference/review.md), [data](skills/supermotion/reference/api.md), [review](skills/supermotion/reference/review.md)) |
+| Workflow | 20 templates, a native video editor (`supermotion preview`) with a timeline, layers, captions, keyframes and an export queue, one video per data row, layout checks, visual diffs, a 13-tool MCP server ([studio](skills/supermotion/reference/review.md), [data](skills/supermotion/reference/api.md), [review](skills/supermotion/reference/review.md)) |
 
 ## Speed
 
@@ -314,7 +314,7 @@ The content cache holds the downloaded remote files in `.supermotion/cache/media
 
 ### `supermotion mcp`
 
-Serves twelve tools as JSON-RPC 2.0 over stdin and stdout, for an AI agent:
+Serves thirteen tools as JSON-RPC 2.0 over stdin and stdout, for an AI agent:
 
 - `compositions`, `still`, `render`, `skill`
 - `strip` (contact sheet PNG, with optional `onion: true` for prior-frame onion-skin trails)
@@ -323,6 +323,7 @@ Serves twelve tools as JSON-RPC 2.0 over stdin and stdout, for an AI agent:
 - `diff` (compares two `.png` stills, PNG directories, or videos)
 - `inspect` (returns composition metadata, studio `tracks`, `texts`, `displayListHash`, `itemCount`, the nested display-list tree and, with `elements: true`, element boxes at a frame; `frame` takes a time or scene such as `Intro@end`)
 - `doctor` (checks ffmpeg, encoders, fonts, GPU, painters, speech and transcription)
+- `add` (`supermotion add`: `names`, `list`, `dir`, `dryRun`, `force`, `diff`, `allowLicense`; official names and item folders only, addresses are not downloaded)
 - `audio_analyze` (EBU R128 loudness, peaks, clipping, silences and per-sequence loudness of a mix or file, with an optional waveform PNG) and `audio_at` (the clips playing at given times)
 
 Paths must stay inside the working directory. Unknown arguments are refused (`additionalProperties: false`).

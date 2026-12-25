@@ -369,7 +369,7 @@ fn is_own_file(from: &str, specifier: &str, own: &BTreeSet<&str>) -> bool {
         .any(|suffix| own.contains(format!("{target}{suffix}").as_str()))
 }
 
-fn is_path(spec: &str) -> bool {
+pub(crate) fn is_path(spec: &str) -> bool {
     !remote::is_remote(spec)
         && (spec.starts_with('.') || spec.ends_with(".json") || spec.contains(std::path::is_separator))
 }

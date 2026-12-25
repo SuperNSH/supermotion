@@ -1627,20 +1627,7 @@ fn run_add(args: AddArgs) -> Result<(), Error> {
     if args.list {
         let items = registry::official()?;
         if args.json {
-            let entries: Vec<Value> = items
-                .iter()
-                .map(|item| {
-                    json!({
-                        "name": item.name,
-                        "version": item.version,
-                        "license": item.license,
-                        "released": item.released,
-                        "maintainer": item.maintainer,
-                        "description": item.description,
-                    })
-                })
-                .collect();
-            report::emit(&json!({ "type": "result", "command": "add --list", "items": entries }));
+            report::emit(&add_list_json(&items));
             return Ok(());
         }
         for item in items {
@@ -1666,27 +1653,7 @@ fn run_add(args: AddArgs) -> Result<(), Error> {
     }
     let dry_run = args.dry_run || args.diff;
     if args.json {
-        let files: Vec<Value> = added
-            .files
-            .iter()
-            .map(|file| {
-                let mut entry = json!({ "path": file.path, "changed": file.changed });
-                if let Some(diff) = &file.diff {
-                    entry["diff"] = diff.as_str().into();
-                }
-                entry
-            })
-            .collect();
-        let imports: Vec<Value> =
-            added.imports.iter().map(|line| json!({ "from": line.from, "names": line.names })).collect();
-        report::emit(&json!({
-            "type": "result",
-            "command": "add",
-            "dryRun": dry_run,
-            "items": added.items,
-            "files": files,
-            "imports": imports,
-        }));
+        report::emit(&add_json(&added, dry_run));
         return Ok(());
     }
     for file in added.files {
@@ -1705,6 +1672,47 @@ fn run_add(args: AddArgs) -> Result<(), Error> {
         out!("import {{ {} }} from \"{}\";", line.names.join(", "), line.from);
     }
     Ok(())
+}
+
+pub(crate) fn add_list_json(items: &[registry::Item]) -> Value {
+    let entries: Vec<Value> = items
+        .iter()
+        .map(|item| {
+            json!({
+                "name": item.name,
+                "version": item.version,
+                "license": item.license,
+                "released": item.released,
+                "maintainer": item.maintainer,
+                "description": item.description,
+            })
+        })
+        .collect();
+    json!({ "type": "result", "command": "add --list", "items": entries })
+}
+
+pub(crate) fn add_json(added: &registry::Added, dry_run: bool) -> Value {
+    let files: Vec<Value> = added
+        .files
+        .iter()
+        .map(|file| {
+            let mut entry = json!({ "path": file.path, "changed": file.changed });
+            if let Some(diff) = &file.diff {
+                entry["diff"] = diff.as_str().into();
+            }
+            entry
+        })
+        .collect();
+    let imports: Vec<Value> =
+        added.imports.iter().map(|line| json!({ "from": line.from, "names": line.names })).collect();
+    json!({
+        "type": "result",
+        "command": "add",
+        "dryRun": dry_run,
+        "items": added.items,
+        "files": files,
+        "imports": imports,
+    })
 }
 
 fn run_audio(command: AudioCmd, cancel: &Cancel, extensions: &Extensions) -> Result<(), Error> {

@@ -186,7 +186,7 @@ Pure-frame motion between explicit states (`easing` defaults to `"spring"`, stif
 - **Progress lines (`render`, `frames`, `preview --video`):** `{"type":"progress","stage","frame","done","total","painted","held","fps","eta"}`. `stage` is `prepare` (only `done: 0` with it), `render`, then `finish` once every frame is written. `frame` is the 0-based index of the last written frame, `eta` is in seconds, and `fps` and `eta` are `null` until there is a speed to measure. A line comes at least every 0.5 s, also while no frame is written.
 - **Stopping a render:** SIGINT or SIGTERM ends it, removes the unfinished file and leaves an earlier output as it was. `render --stop-with-stdin` does the same when stdin closes: start it with a stdin pipe and keep the pipe open, and the render also ends if your program dies.
 - **`supermotion doctor [--json]`:** Checks `ffmpeg`, `ffprobe`, encoders, native encoder, fonts, GPU adapter, painter count, speech, and transcription tools.
-- **`supermotion mcp`:** JSON-RPC 2.0 stdio server exposing `compositions`, `still`, `render`, `strip`, `check`, `diff`, `inspect`, `audio_analyze`, `audio_at`, `doctor`, and `skill` (paths constrained to cwd).
+- **`supermotion mcp`:** JSON-RPC 2.0 stdio server exposing `compositions`, `still`, `render`, `strip`, `check`, `diff`, `inspect`, `audio_analyze`, `audio_at`, `doctor`, `skill` and `add` (paths constrained to cwd; `add` does not download).
 
 ## Glossy, Glass & Reveal Primitives
 
