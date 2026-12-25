@@ -106,6 +106,11 @@ fn stagger_takes_one_delay_for_each_child_in_mount_order() {
 }
 
 #[test]
+fn line_art_generators_give_the_shapes_they_name() {
+    still("lines.tsx", None).expect("renders");
+}
+
+#[test]
 fn a_streamline_follows_its_field() {
     let shown = picture("stagger.tsx", 0, json!({ "kind": "line" }));
     for (x, y) in [(80, 50), (71, 71), (50, 80), (29, 71)] {

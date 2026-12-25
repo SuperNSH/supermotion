@@ -378,3 +378,353 @@ export function ballistic(age: number, options: { from?: Vec3; velocity: Vec3; g
     from[2] + drift(velocity[2], 0, drag, age),
   ];
 }
+
+const MAX_CONTOUR_CELLS = 250000;
+const MAX_SITES = 2000;
+const MAX_ATTRACTOR_POINTS = 200000;
+
+type Ball = XY & { readonly radius: number };
+
+function contourGrid(name: string, value: (x: number, y: number) => number, box: Box, cell: number) {
+  requireBox(name, box);
+  requirePositive(name, "cell", cell);
+  const columns = Math.ceil(box.width / cell);
+  const rows = Math.ceil(box.height / cell);
+  if (columns * rows > MAX_CONTOUR_CELLS) {
+    throw new Error(`${name}: cells must be at most ${MAX_CONTOUR_CELLS}, got ${columns * rows}`);
+  }
+  const { width, height, x: left = 0, y: top = 0 } = box;
+  const x = (column: number) => left + (width * column) / columns;
+  const y = (row: number) => top + (height * row) / rows;
+  const samples = new Float64Array((columns + 1) * (rows + 1));
+  for (let row = 0; row <= rows; row++) {
+    for (let column = 0; column <= columns; column++) {
+      const found = value(x(column), y(row));
+      if (!Number.isFinite(found)) {
+        throw new Error(
+          `${name}: value(${x(column)}, ${y(row)}) must be a finite number, got ${shownNumber(found)}`,
+        );
+      }
+      samples[row * (columns + 1) + column] = found;
+    }
+  }
+  return { columns, rows, x, y, samples };
+}
+
+function polygonPath(points: readonly XY[], closed: boolean): PathData[number] {
+  const curves = points.slice(1).map((point, i) => lineCurve(points[i].x, points[i].y, point.x, point.y));
+  const last = points[points.length - 1];
+  if (closed) curves.push(lineCurve(last.x, last.y, points[0].x, points[0].y));
+  return { x: points[0].x, y: points[0].y, curves, closed };
+}
+
+// Segments run with the higher side on their right on screen, so holes wind against outlines.
+function marchingSquares({ columns, rows, x, y, samples }: ReturnType<typeof contourGrid>, level: number): PathData {
+  const stride = columns + 1;
+  const next = new Map<number, number>();
+  const entered = new Set<number>();
+  for (let row = 0; row < rows; row++) {
+    for (let column = 0; column < columns; column++) {
+      const at = row * stride + column;
+      const corners = [samples[at], samples[at + 1], samples[at + stride + 1], samples[at + stride]];
+      const edges = [2 * at, 2 * (at + 1) + 1, 2 * (at + stride), 2 * at + 1];
+      const exits: number[] = [];
+      const entries: number[] = [];
+      for (let side = 0; side < 4; side++) {
+        const here = corners[side] >= level;
+        if (here !== corners[(side + 1) % 4] >= level) (here ? exits : entries).push(side);
+      }
+      if (exits.length === 0) continue;
+      const joined = (corners[0] + corners[1] + corners[2] + corners[3]) / 4 >= level;
+      for (const side of exits) {
+        const to = exits.length === 1 ? entries[0] : (side + (joined ? 1 : 3)) % 4;
+        next.set(edges[side], edges[to]);
+        entered.add(edges[to]);
+      }
+    }
+  }
+  const crossing = (edge: number): XY => {
+    const at = edge >> 1;
+    const down = edge & 1;
+    const column = at % stride;
+    const row = Math.floor(at / stride);
+    const from = samples[at];
+    const along = (level - from) / (samples[at + (down ? stride : 1)] - from);
+    return down
+      ? { x: x(column), y: y(row) + (y(row + 1) - y(row)) * along }
+      : { x: x(column) + (x(column + 1) - x(column)) * along, y: y(row) };
+  };
+  const paths: PathData[number][] = [];
+  const follow = (start: number) => {
+    const points = [crossing(start)];
+    let edge = start;
+    while (next.has(edge)) {
+      const to = next.get(edge) as number;
+      next.delete(edge);
+      edge = to;
+      const point = crossing(edge);
+      const last = points[points.length - 1];
+      if (point.x !== last.x || point.y !== last.y) points.push(point);
+    }
+    const closed = edge === start;
+    if (closed && points.length > 1) {
+      const last = points[points.length - 1];
+      if (last.x === points[0].x && last.y === points[0].y) points.pop();
+    }
+    if (points.length > (closed ? 2 : 1)) paths.push(polygonPath(points, closed));
+  };
+  for (const start of [...next.keys()]) if (!entered.has(start)) follow(start);
+  for (const start of [...next.keys()]) if (next.has(start)) follow(start);
+  return paths;
+}
+
+export function contourLines(
+  value: (x: number, y: number) => number,
+  box: Box,
+  options: { levels: readonly number[]; cell?: number },
+): PathData[] {
+  const { levels, cell = 8 } = options;
+  if (levels.length === 0) throw new Error("contourLines: levels must hold at least one number, got none");
+  levels.forEach((level, index) => requireFinite("contourLines", `levels[${index}]`, level));
+  const grid = contourGrid("contourLines", value, box, cell);
+  return levels.map((level) => marchingSquares(grid, level));
+}
+
+export function blobPaths(balls: readonly Ball[], box: Box, options: { cell?: number } = {}): PathData {
+  balls.forEach((ball, index) => {
+    requirePoint("blobPaths", `balls[${index}]`, ball);
+    requirePositive("blobPaths", `balls[${index}].radius`, ball.radius);
+  });
+  const value = (x: number, y: number) =>
+    balls.reduce((sum, ball) => {
+      const square = (x - ball.x) * (x - ball.x) + (y - ball.y) * (y - ball.y);
+      return sum + (ball.radius * ball.radius) / Math.max(square, 1e-9);
+    }, 0);
+  const grid = contourGrid("blobPaths", value, box, options.cell ?? 8);
+  const { columns, rows, samples } = grid;
+  for (let row = 0; row <= rows; row++) {
+    for (let column = 0; column <= columns; column++) {
+      if (row === 0 || column === 0 || row === rows || column === columns) samples[row * (columns + 1) + column] = 0;
+    }
+  }
+  return marchingSquares(grid, 1);
+}
+
+type Corner = XY & { readonly neighbour: number };
+
+function clipCell(cell: readonly Corner[], site: XY, other: XY, neighbour: number): Corner[] {
+  const dx = other.x - site.x;
+  const dy = other.y - site.y;
+  const middle = (dx * (site.x + other.x) + dy * (site.y + other.y)) / 2;
+  const kept: Corner[] = [];
+  cell.forEach((from, i) => {
+    const to = cell[(i + 1) % cell.length];
+    const a = from.x * dx + from.y * dy - middle;
+    const b = to.x * dx + to.y * dy - middle;
+    if (a <= 0) kept.push(from);
+    if (a <= 0 !== b <= 0) {
+      const along = a / (a - b);
+      kept.push({
+        x: from.x + (to.x - from.x) * along,
+        y: from.y + (to.y - from.y) * along,
+        neighbour: a <= 0 ? neighbour : from.neighbour,
+      });
+    }
+  });
+  return kept;
+}
+
+function cellsOf(name: string, points: readonly XY[], box: Box): Corner[][] {
+  requireBox(name, box);
+  if (points.length > MAX_SITES) throw new Error(`${name}: points must be at most ${MAX_SITES}, got ${points.length}`);
+  points.forEach((point, index) => requirePoint(name, `points[${index}]`, point));
+  const order = points.map((_, index) => index).sort((a, b) => points[a].x - points[b].x || points[a].y - points[b].y || a - b);
+  for (let at = 1; at < order.length; at++) {
+    const a = points[order[at - 1]];
+    const b = points[order[at]];
+    if (a.x === b.x && a.y === b.y) throw new Error(`${name}: points[${order[at]}] repeats points[${order[at - 1]}]`);
+  }
+  const { width, height, x = 0, y = 0 } = box;
+  const whole: Corner[] = [
+    { x, y, neighbour: -1 },
+    { x: x + width, y, neighbour: -1 },
+    { x: x + width, y: y + height, neighbour: -1 },
+    { x, y: y + height, neighbour: -1 },
+  ];
+  const cells = new Array<Corner[]>(points.length);
+  order.forEach((index, at) => {
+    const site = points[index];
+    let cell = whole;
+    const farthest = () => cell.reduce((far, c) => Math.max(far, (c.x - site.x) ** 2 + (c.y - site.y) ** 2), 0);
+    let reach = farthest();
+    for (const step of [-1, 1]) {
+      for (let next = at + step; next >= 0 && next < order.length && cell.length > 0; next += step) {
+        const other = points[order[next]];
+        const across = (other.x - site.x) ** 2;
+        if (across >= 4 * reach) break;
+        if (across + (other.y - site.y) ** 2 >= 4 * reach) continue;
+        cell = clipCell(cell, site, other, order[next]);
+        reach = farthest();
+      }
+    }
+    cells[index] = cell;
+  });
+  return cells;
+}
+
+export function voronoiCells(points: readonly XY[], box: Box): PathData[] {
+  return cellsOf("voronoiCells", points, box).map((cell) => (cell.length < 3 ? [] : [polygonPath(cell, true)]));
+}
+
+export function delaunayEdges(points: readonly XY[], box: Box): { a: number; b: number; distance: number }[] {
+  const cells = cellsOf("delaunayEdges", points, box);
+  const shortest = 1e-7 * Math.max(box.width, box.height);
+  const seen = new Set<number>();
+  const edges: { a: number; b: number; distance: number }[] = [];
+  cells.forEach((cell, index) => {
+    cell.forEach((from, i) => {
+      const to = cell[(i + 1) % cell.length];
+      const other = from.neighbour;
+      if (other < 0 || Math.hypot(to.x - from.x, to.y - from.y) <= shortest) return;
+      const a = Math.min(index, other);
+      const b = Math.max(index, other);
+      if (seen.has(a * points.length + b)) return;
+      seen.add(a * points.length + b);
+      edges.push({ a, b, distance: Math.hypot(points[a].x - points[b].x, points[a].y - points[b].y) });
+    });
+  });
+  return edges.sort((p, q) => p.a - q.a || p.b - q.b);
+}
+
+export function lissajous(options: {
+  a: number;
+  b: number;
+  phase?: number;
+  width?: number;
+  height?: number;
+}): (t: number) => [number, number] {
+  const { a, b, phase = 90, width = 1, height = 1 } = options;
+  for (const [argument, value] of Object.entries({ a, b, phase, width, height })) {
+    requireFinite("lissajous", argument, value);
+  }
+  const shift = (phase * Math.PI) / 180;
+  return (t) => [width * Math.sin(a * t + shift), height * Math.sin(b * t)];
+}
+
+export function rose(options: { k: number; radius?: number }): (t: number) => [number, number] {
+  const { k, radius = 1 } = options;
+  requireFinite("rose", "k", k);
+  requirePositive("rose", "radius", radius);
+  return (t) => {
+    const reach = radius * Math.cos(k * t);
+    return [reach * Math.cos(t), reach * Math.sin(t)];
+  };
+}
+
+export function hypotrochoid(options: { fixed: number; rolling: number; pen: number }): (t: number) => [number, number] {
+  const { fixed, rolling, pen } = options;
+  requirePositive("hypotrochoid", "fixed", fixed);
+  requirePositive("hypotrochoid", "rolling", rolling);
+  requireFinite("hypotrochoid", "pen", pen);
+  const arm = fixed - rolling;
+  const spin = arm / rolling;
+  return (t) => [arm * Math.cos(t) + pen * Math.cos(spin * t), arm * Math.sin(t) - pen * Math.sin(spin * t)];
+}
+
+export function superformula(options: {
+  m: number;
+  n1?: number;
+  n2?: number;
+  n3?: number;
+  a?: number;
+  b?: number;
+  radius?: number;
+}): (t: number) => [number, number] {
+  const { m, n1 = 1, n2 = 1, n3 = 1, a = 1, b = 1, radius = 1 } = options;
+  requireFinite("superformula", "m", m);
+  requireFinite("superformula", "n2", n2);
+  requireFinite("superformula", "n3", n3);
+  for (const [argument, value] of Object.entries({ n1, a, b, radius })) {
+    requirePositive("superformula", argument, value);
+  }
+  return (t) => {
+    const quarter = (m * t) / 4;
+    const sum = Math.abs(Math.cos(quarter) / a) ** n2 + Math.abs(Math.sin(quarter) / b) ** n3;
+    const reach = radius * sum ** (-1 / n1);
+    return [reach * Math.cos(t), reach * Math.sin(t)];
+  };
+}
+
+const ATTRACTORS = {
+  clifford: { a: -1.4, b: 1.6, c: 1, d: 0.7 },
+  dejong: { a: 1.4, b: -2.3, c: 2.4, d: -2.1 },
+  lorenz: { sigma: 10, rho: 28, beta: 8 / 3, dt: 0.005 },
+} as const;
+
+type Point3 = { x: number; y: number; z: number };
+
+function attractorStep(kind: keyof typeof ATTRACTORS, p: Record<string, number>): (at: Point3) => Point3 {
+  if (kind === "clifford") {
+    return ({ x, y }) => ({
+      x: Math.sin(p.a * y) + p.c * Math.cos(p.a * x),
+      y: Math.sin(p.b * x) + p.d * Math.cos(p.b * y),
+      z: 0,
+    });
+  }
+  if (kind === "dejong") {
+    return ({ x, y }) => ({
+      x: Math.sin(p.a * y) - Math.cos(p.b * x),
+      y: Math.sin(p.c * x) - Math.cos(p.d * y),
+      z: 0,
+    });
+  }
+  const slope = ({ x, y, z }: Point3): Point3 => ({ x: p.sigma * (y - x), y: x * (p.rho - z) - y, z: x * y - p.beta * z });
+  const moved = (from: Point3, by: Point3, time: number): Point3 => ({
+    x: from.x + by.x * time,
+    y: from.y + by.y * time,
+    z: from.z + by.z * time,
+  });
+  return (at) => {
+    const k1 = slope(at);
+    const k2 = slope(moved(at, k1, p.dt / 2));
+    const k3 = slope(moved(at, k2, p.dt / 2));
+    const k4 = slope(moved(at, k3, p.dt));
+    return {
+      x: at.x + (p.dt / 6) * (k1.x + 2 * k2.x + 2 * k3.x + k4.x),
+      y: at.y + (p.dt / 6) * (k1.y + 2 * k2.y + 2 * k3.y + k4.y),
+      z: at.z + (p.dt / 6) * (k1.z + 2 * k2.z + 2 * k3.z + k4.z),
+    };
+  };
+}
+
+export function attractorPoints(options: {
+  kind: "clifford" | "dejong" | "lorenz";
+  count: number;
+  params?: Readonly<Record<string, number>>;
+}): { x: number; y: number; z: number }[] {
+  const { kind, count, params = {} } = options;
+  if (!Object.prototype.hasOwnProperty.call(ATTRACTORS, kind)) {
+    throw new Error(`attractorPoints: kind must be "clifford", "dejong" or "lorenz", got ${kind}`);
+  }
+  if (!Number.isInteger(count) || count < 1 || count > MAX_ATTRACTOR_POINTS) {
+    throw new Error(
+      `attractorPoints: count must be a whole number from 1 to ${MAX_ATTRACTOR_POINTS}, got ${shownNumber(count)}`,
+    );
+  }
+  const known = Object.keys(ATTRACTORS[kind]);
+  for (const [argument, value] of Object.entries(params)) {
+    if (!known.includes(argument)) {
+      throw new Error(`attractorPoints: ${kind} takes ${known.join(", ")}, got ${argument}`);
+    }
+    requireFinite("attractorPoints", `params.${argument}`, value);
+  }
+  const step = attractorStep(kind, { ...ATTRACTORS[kind], ...params });
+  let at: Point3 = { x: 0.1, y: 0.1, z: 0 };
+  return Array.from({ length: count }, (_, index) => {
+    at = step(at);
+    if (!Number.isFinite(at.x + at.y + at.z)) {
+      throw new Error(`attractorPoints: ${kind} with these params left the finite numbers at point ${index}`);
+    }
+    return at;
+  });
+}

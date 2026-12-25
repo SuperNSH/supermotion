@@ -115,6 +115,15 @@ Types: `AbsoluteFillProps`, `AnimatedImageProps`, `AnimatedNode`, `AudioProps`, 
 | `streamline` | `(field, start, { steps, step, time? = 0 }) => PathData` | The line that follows a field's direction in x and y, `step` pixels at a time; stops where the field is still. At most 5000 steps. |
 | `ballistic` | `(age, { velocity, from?, gravity? = 0, drag? = 0 }) => Vec3` | Where a thrown point is after `age` seconds, for `Points3D`: `gravity` pulls toward -y, `drag` slows it. |
 | `drift` | `(velocity, acceleration, damping, age) => number` | The same motion along one axis. |
+| `contourLines` | `(value: (x, y) => number, box, { levels, cell? = 8 }) => PathData[]` | One path per level: where `value` crosses it, sampled every `cell` pixels. A line that leaves the box stays open; holes wind against outlines. At most 250000 cells. |
+| `blobPaths` | `(balls: { x, y, radius }[], box, { cell? = 8 }?) => PathData` | Merged liquid drops: close balls share one outline. A lone ball is a circle of its radius; an outline is closed at the box edge. |
+| `voronoiCells` | `(points, box) => PathData[]` | For each point the part of the box nearer to it than to any other, empty if none. Points must differ; at most 2000. |
+| `delaunayEdges` | `(points, box) => { a, b, distance }[]` | Index pairs whose cells share a side inside the box, so a pair that only meets outside the box is left out. |
+| `lissajous` | `({ a, b, phase? = 90, width? = 1, height? = 1 }) => (t) => [x, y]` | Curve for `ParametricPlot`; `phase` in degrees, `t` in radians. |
+| `rose` | `({ k, radius? = 1 }) => (t) => [x, y]` | Petal curve `radius * cos(k t)`. |
+| `hypotrochoid` | `({ fixed, rolling, pen }) => (t) => [x, y]` | Spirograph: a wheel of radius `rolling` inside a ring of radius `fixed`, the pen `pen` from the wheel's centre. |
+| `superformula` | `({ m, n1? = 1, n2? = 1, n3? = 1, a? = 1, b? = 1, radius? = 1 }) => (t) => [x, y]` | Stars, flowers and rounded shapes from one formula. |
+| `attractorPoints` | `({ kind: "clifford" \| "dejong" \| "lorenz", count, params? }) => { x, y, z }[]` | Successive points of a chaotic system from `(0.1, 0.1, 0)`. `params`: `a, b, c, d`, or for lorenz `sigma, rho, beta, dt`. At most 200000. |
 | `wiggle` | `(frame, { freq?, amp?, seed? }?) => number` | Smooth 1D seeded noise in `[-amp, amp]` (defaults: `freq 0.05`, `amp 1`). |
 | `createRandom` | `(seed: string \| number) => Random` | `{ next(), int(min, max), pick(items), shuffle(items), gaussian(mean?, sd?) }`. |
 | `animatePresets` | `readonly AnimatePreset[]` | 21 names: `fade`, `fade-up/down/left/right`, `slide-up/down/left/right`, `zoom`, `zoom-out`, `pop`, `blur`, `flip-x/y`, `rotate`, `swing`, `drop`, `expand`, `skew`, `roll`. |
