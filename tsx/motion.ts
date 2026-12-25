@@ -1054,3 +1054,122 @@ export function differentialGrowth(options: {
     points = next;
   }
 }
+
+function hilbertKey(x: number, y: number): number {
+  let key = 0;
+  for (let size = 32768; size >= 1; size /= 2) {
+    const right = (x & size) === 0 ? 0 : 1;
+    const up = (y & size) === 0 ? 0 : 1;
+    key += size * size * ((3 * right) ^ up);
+    if (up === 0) {
+      if (right === 1) {
+        x = 65535 - x;
+        y = 65535 - y;
+      }
+      [x, y] = [y, x];
+    }
+  }
+  return key;
+}
+
+function hilbertOrder(argument: string, points: readonly XY[]): number[] {
+  points.forEach((point, index) => requirePoint("formation", `${argument}[${index}]`, point));
+  const bounds = points.reduce(
+    (b, { x, y }) => ({ left: Math.min(b.left, x), top: Math.min(b.top, y), right: Math.max(b.right, x), bottom: Math.max(b.bottom, y) }),
+    { left: Infinity, top: Infinity, right: -Infinity, bottom: -Infinity },
+  );
+  const scale = 65535 / (Math.max(bounds.right - bounds.left, bounds.bottom - bounds.top) || 1);
+  const keys = points.map(({ x, y }) => hilbertKey(Math.round((x - bounds.left) * scale), Math.round((y - bounds.top) * scale)));
+  return points.map((_, index) => index).sort((a, b) => keys[a] - keys[b] || a - b);
+}
+
+export function formation(from: readonly XY[], to: readonly XY[]): number[] {
+  if (from.length !== to.length) {
+    throw new Error(`formation: from and to must have the same length, got ${from.length} and ${to.length}`);
+  }
+  if (from.length > MAX_PLACES) throw new Error(`formation: points must be at most ${MAX_PLACES}, got ${from.length}`);
+  const targets = hilbertOrder("to", to);
+  const result = new Array<number>(from.length);
+  hilbertOrder("from", from).forEach((index, rank) => {
+    result[index] = targets[rank];
+  });
+  return result;
+}
+
+const EASE_SAMPLES = 1024;
+const EASE_CURVE_STEPS = 256;
+
+export function easeFromPath(d: string): EasingFunction {
+  const path = parsePath(d);
+  if (path.length !== 1) throw new Error(`easeFromPath: d must be one unbroken line, got ${path.length}`);
+  const points: XY[] = [{ x: path[0].x, y: path[0].y }];
+  for (const [x1, y1, x2, y2, x, y] of path[0].curves) {
+    const start = points[points.length - 1];
+    for (let step = 1; step <= EASE_CURVE_STEPS; step++) {
+      const t = step / EASE_CURVE_STEPS;
+      const u = 1 - t;
+      const [a, b, c, e] = [u * u * u, 3 * u * u * t, 3 * u * t * t, t * t * t];
+      points.push({ x: a * start.x + b * x1 + c * x2 + e * x, y: a * start.y + b * y1 + c * y2 + e * y });
+    }
+  }
+  const first = points[0];
+  const last = points[points.length - 1];
+  const width = last.x - first.x;
+  const height = last.y - first.y;
+  if (!(width > 0) || height === 0) {
+    throw new Error("easeFromPath: d must end right of its start and at another height");
+  }
+  if (points.some((point, index) => index > 0 && point.x < points[index - 1].x - width * 1e-9)) {
+    throw new Error("easeFromPath: d must not go back in x");
+  }
+  let after = 1;
+  const table = Array.from({ length: EASE_SAMPLES }, (_, index) => {
+    const x = first.x + (width * index) / (EASE_SAMPLES - 1);
+    while (after < points.length - 1 && points[after].x < x) after++;
+    const low = points[after - 1];
+    const high = points[after];
+    const share = high.x > low.x ? Math.min(1, Math.max(0, (x - low.x) / (high.x - low.x))) : 1;
+    return (low.y + (high.y - low.y) * share - first.y) / height;
+  });
+  table[0] = 0;
+  table[EASE_SAMPLES - 1] = 1;
+  return (progress) => {
+    const at = Math.min(1, Math.max(0, progress)) * (EASE_SAMPLES - 1);
+    const index = Math.min(EASE_SAMPLES - 2, Math.floor(at));
+    return table[index] + (table[index + 1] - table[index]) * (at - index);
+  };
+}
+
+export function bounceEase(options: { bounces?: number; decay?: number } = {}): EasingFunction {
+  const { bounces = 3, decay = 0.25 } = options;
+  requireWhole("bounceEase", "bounces", bounces, 0, 20);
+  if (!(decay > 0 && decay < 1)) {
+    throw new Error(`bounceEase: decay must be above 0 and below 1, got ${shownNumber(decay)}`);
+  }
+  const hops = Array.from({ length: bounces }, (_, index) => {
+    const height = decay ** (index + 1);
+    return { height, length: 2 * Math.sqrt(height) };
+  });
+  const whole = hops.reduce((sum, hop) => sum + hop.length, 1);
+  return (progress) => {
+    if (progress >= 1) return 1;
+    let at = Math.max(0, progress) * whole;
+    if (at <= 1) return at * at;
+    at -= 1;
+    for (const { height, length } of hops) {
+      if (at <= length) return 1 - height * (1 - ((2 * at) / length - 1) ** 2);
+      at -= length;
+    }
+    return 1;
+  };
+}
+
+export function inertia(options: { frame: number; fps: number; from?: number; velocity: number; friction?: number }): number {
+  const { frame, fps, from = 0, velocity, friction = 4 } = options;
+  requireFinite("inertia", "frame", frame);
+  requirePositive("inertia", "fps", fps);
+  requireFinite("inertia", "from", from);
+  requireFinite("inertia", "velocity", velocity);
+  requireNotNegative("inertia", "friction", friction);
+  return from + drift(velocity, 0, friction, Math.max(0, frame) / fps);
+}

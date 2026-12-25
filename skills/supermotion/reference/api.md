@@ -123,6 +123,10 @@ Types: `AbsoluteFillProps`, `AnimatedImageProps`, `AnimatedNode`, `AudioProps`, 
 | `lightning` | `(from, to, { seed?, detail? = 6, branches? = 3 }?) => PathData` | A jagged bolt of `2 ** detail` segments as the first subpath, then its branches. `detail` 1..10, `branches` 0..64. |
 | `spaceColonization` | `({ box, attractors, roots, seed? }) => PathData` | Veins or a tree that grows from `roots` toward `attractors`: points, or a count scattered in `box` by `seed`. Subpaths are branches in the order they started. At most 2000 attractors and 100 roots. |
 | `differentialGrowth` | `({ start, iterations, snapshots, seed? }) => PathData[]` | A line that crumples like coral as it grows: `snapshots` paths spread evenly from `start` to the last iteration (one snapshot is the last). At most 600 iterations, 100 snapshots and 1000 points. |
+| `formation` | `(from, to) => number[]` | Who flies where when dots change shape: `from[i]` goes to `to[result[i]]`. Both sets are ordered along a Hilbert curve over their own bounds and paired in that order. Lengths must match; at most 5000. |
+| `easeFromPath` | `(d) => EasingFn` | An easing drawn as an SVG path: its start is `(0, 0)` and its end `(1, 1)`, so screen or maths coordinates both work. One unbroken line that never goes back in x; input is held to 0..1. |
+| `bounceEase` | `({ bounces? = 3, decay? = 0.25 }?) => EasingFn` | Falls to 1 and bounces; each hop rises `decay` times as high as the one before. |
+| `inertia` | `({ frame, fps, from? = 0, velocity, friction? = 4 }) => number` | A flick that slows down: `velocity` per second, stops `velocity / friction` past `from`; `friction` 0 never slows. |
 | `lissajous` | `({ a, b, phase? = 90, width? = 1, height? = 1 }) => (t) => [x, y]` | Curve for `ParametricPlot`; `phase` in degrees, `t` in radians. |
 | `rose` | `({ k, radius? = 1 }) => (t) => [x, y]` | Petal curve `radius * cos(k t)`. |
 | `hypotrochoid` | `({ fixed, rolling, pen }) => (t) => [x, y]` | Spirograph: a wheel of radius `rolling` inside a ring of radius `fixed`, the pen `pen` from the wheel's centre. |
