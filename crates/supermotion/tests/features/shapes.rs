@@ -201,6 +201,29 @@ fn path_tools_name_the_argument_they_refuse() {
     }
 }
 
+#[test]
+fn layered_text_shows_every_stroke_and_shadow_around_the_fill() {
+    let frame = still("layered.tsx", None, 0).expect("renders");
+    let count = |is: fn([u8; 4]) -> bool| {
+        frame.pixels.chunks(4).take(320 * 165).filter(|p| is([p[0], p[1], p[2], p[3]])).count()
+    };
+    let yellow = |p: [u8; 4]| p[3] > 200 && p[0] > 200 && p[1] > 200 && p[2] < 40;
+    for (name, lit) in [("fill", count(blue)), ("inner stroke", count(green)), ("outer stroke", count(red))] {
+        assert!(lit > 200, "the {name} is visible: {lit} pixels");
+    }
+    assert!(count(yellow) > 200, "the shadow is visible: {} pixels", count(yellow));
+}
+
+#[test]
+fn oklab_stops_keep_a_gradient_midpoint_bright() {
+    let frame = still("layered.tsx", None, 0).expect("renders");
+    let light = |y: usize| {
+        let [r, g, b, _] = frame.at(160, y);
+        u32::from(r) + u32::from(g) + u32::from(b)
+    };
+    assert!(light(180) > light(220) + 40, "oklab {} against sRGB {}", light(180), light(220));
+}
+
 fn stroked(kind: &str) -> Still {
     still("strokes.tsx", Some(serde_json::json!({ "kind": kind })), 0).expect("renders")
 }

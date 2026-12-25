@@ -299,6 +299,16 @@ export function interpolateColors(
   return interpolateInSpace(input, inputRange, parsed, points, space, options);
 }
 
+const OKLAB_STEPS = 8;
+
+export function oklabStops(colors: readonly string[]): string[] {
+  if (colors.length < 2) fail(`oklabStops: colors needs 2 or more colours, got ${colors.length}`);
+  const inputs = colors.map((_, index) => index);
+  return Array.from({ length: (colors.length - 1) * OKLAB_STEPS + 1 }, (_, step) =>
+    interpolateColors(step / OKLAB_STEPS, inputs, [...colors], { space: "oklab" }),
+  );
+}
+
 export function blendColors(from: string, to: string, t: number, space: ColorSpace = "rgb"): string {
   if (!Number.isFinite(t)) fail(`blendColors: t must be a finite number, got ${t}`);
   return interpolateColors(t, [0, 1], [from, to], { space, extrapolateLeft: "clamp", extrapolateRight: "clamp" });

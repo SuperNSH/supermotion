@@ -121,6 +121,17 @@ export type OutlineTextProps = TextFont & {
   strokeWidth?: number;
 };
 
+export type TextStrokeLayer = { width: number; color: string };
+
+export type TextShadowLayer = { color: string; x?: number; y?: number; blur?: number };
+
+export type LayeredTextProps = TextFont & {
+  children: string;
+  strokes?: readonly TextStrokeLayer[];
+  shadows?: readonly TextShadowLayer[];
+  style?: ViewStyle;
+};
+
 export type GradientTextProps = TextFont & {
   children: string;
   colors?: string[];
@@ -736,6 +747,62 @@ export function OutlineText(props: OutlineTextProps): JSX.Element {
           for (const unit of value.units) {
             context.fillText(unit.text, pad + unit.x, pad + unit.y + value.ascent);
           }
+        }}
+      />
+    </View>
+  );
+}
+
+export function LayeredText(props: LayeredTextProps): JSX.Element {
+  const component = "LayeredText";
+  const text = content(component, props.children);
+  const font = resolveFont(component, props);
+  const strokesOf = () =>
+    (props.strokes ?? [])
+      .map((stroke, index) => ({ color: stroke.color, width: atLeast(component, `strokes[${index}].width`, stroke.width, 0) }))
+      .sort((a, b) => b.width - a.width);
+  const shadowsOf = () =>
+    (props.shadows ?? []).map((shadow, index) => ({
+      color: shadow.color,
+      x: finite(component, `shadows[${index}].x`, shadow.x ?? 0),
+      y: finite(component, `shadows[${index}].y`, shadow.y ?? 0),
+      blur: atLeast(component, `shadows[${index}].blur`, shadow.blur ?? 0, 0),
+    }));
+  const reach = shadowsOf().reduce((most, s) => Math.max(most, Math.max(Math.abs(s.x), Math.abs(s.y)) + 2 * s.blur), 0);
+  const pad = (strokesOf()[0]?.width ?? 0) + reach + font.fontSize * 0.1;
+  const layout = geometry(font, text, "char", {});
+  return (
+    <View style={{ ...props.style, ...containerStyle(layout()) }}>
+      <Canvas
+        style={canvasPlacement(layout(), pad)}
+        draw={(context: CanvasRenderingContext2D) => {
+          const value = layout();
+          const strokes = strokesOf();
+          const fill = props.color ?? "#ffffff";
+          setCanvasFont(context, font);
+          context.textBaseline = "alphabetic";
+          context.lineJoin = "round";
+          const outline = (width: number, color: string) => {
+            context.lineWidth = width * 2;
+            context.strokeStyle = color;
+            for (const unit of value.units) context.strokeText(unit.text, pad + unit.x, pad + unit.y + value.ascent);
+          };
+          const letters = (color: string) => {
+            context.fillStyle = color;
+            for (const unit of value.units) context.fillText(unit.text, pad + unit.x, pad + unit.y + value.ascent);
+          };
+          for (const shadow of shadowsOf().reverse()) {
+            context.save();
+            context.shadowColor = shadow.color;
+            context.shadowOffsetX = shadow.x;
+            context.shadowOffsetY = shadow.y;
+            context.shadowBlur = shadow.blur;
+            if (strokes.length > 0) outline(strokes[0].width, strokes[0].color);
+            letters(strokes[0]?.color ?? fill);
+            context.restore();
+          }
+          for (const stroke of strokes) if (stroke.width > 0) outline(stroke.width, stroke.color);
+          letters(fill);
         }}
       />
     </View>
