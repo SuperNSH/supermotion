@@ -631,3 +631,16 @@ fn follow_card_button_gets_pressed() {
     assert!(before > after + 500 && after > 20, "{before} {after}");
     assert_eq!(magenta_pixels(&still(dir.path(), "59")), 0, "no exit");
 }
+
+#[test]
+fn outro_grid_holds_a_slot_per_video_and_a_subscribe_button() {
+    let dir = project_with(
+        "outro-grid",
+        "OutroGrid",
+        r##"<OutroGrid videos={[{ title: "Part two" }, { title: "Start here" }]} theme={{ accent: "#ff00ff" }} durationInFrames={60} />"##,
+    );
+    let (left, _, right, _) = magenta_bounds(&still(dir.path(), "45"));
+    assert!(left < 200 && right > 440, "{left} {right}");
+    assert_eq!(magenta_pixels(&still(dir.path(), "0")), 0, "no entrance");
+    assert_eq!(magenta_pixels(&still(dir.path(), "59")), 0, "no exit");
+}
