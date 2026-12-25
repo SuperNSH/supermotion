@@ -1654,6 +1654,23 @@ impl Xf {
         }
     }
 
+    pub(crate) fn inverse(self) -> Option<Xf> {
+        let determinant = self.a * self.d - self.b * self.c;
+        let linear = Xf {
+            a: self.d / determinant,
+            b: -self.b / determinant,
+            c: -self.c / determinant,
+            d: self.a / determinant,
+            e: 0.0,
+            f: 0.0,
+        };
+        let inverse = linear.compose(Xf::translate(-self.e, -self.f));
+        [inverse.a, inverse.b, inverse.c, inverse.d, inverse.e, inverse.f]
+            .iter()
+            .all(|value| value.is_finite())
+            .then_some(inverse)
+    }
+
     fn is_upright(self) -> bool {
         (self.b == 0.0 && self.c == 0.0) || (self.a == 0.0 && self.d == 0.0)
     }
@@ -1753,10 +1770,10 @@ fn crop_frame(image: &Frame, area: Edges, ratio: f32) -> Result<Frame, Error> {
 }
 
 #[derive(Clone, Copy)]
-struct Pose {
-    xf: Xf,
+pub(crate) struct Pose {
+    pub(crate) xf: Xf,
     clip: Option<Edges>,
-    exact: bool,
+    pub(crate) exact: bool,
     plain: bool,
     alpha: f32,
 }
@@ -1945,7 +1962,7 @@ fn text_places(list: &DisplayList, layer: usize, node: Option<&str>) -> Vec<Text
     places
 }
 
-fn placed<'a>(list: &'a DisplayList, mut visit: impl FnMut(usize, &'a DisplayItem, Pose)) {
+pub(crate) fn placed<'a>(list: &'a DisplayList, mut visit: impl FnMut(usize, &'a DisplayItem, Pose)) {
     let mut saved: Vec<Pose> = Vec::new();
     let mut pose = Pose::ROOT;
     for (index, item) in list.items().iter().enumerate() {

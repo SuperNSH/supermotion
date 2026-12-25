@@ -36,6 +36,31 @@ pub struct Image {
     pub rgba: Vec<u8>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Window {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl Window {
+    pub(crate) fn grown(self, by: u32, (width, height): (u32, u32)) -> Self {
+        let (x, y) = (self.x.min(width - 1).saturating_sub(by), self.y.min(height - 1).saturating_sub(by));
+        let end = |at: u32, side: u32, limit: u32| at.saturating_add(side.max(1)).saturating_add(by).min(limit);
+        Self { x, y, width: end(self.x, self.width, width) - x, height: end(self.y, self.height, height) - y }
+    }
+}
+
+fn spread(scene: &Scene, (width, height): (u32, u32)) -> u32 {
+    let bloom = scene.bloom.map_or(0.0, |bloom| bloom.radius * height as f32 + 2.0);
+    let post = scene.post.as_ref().filter(|post| post.is_active()).map_or(0.0, |post| {
+        let halation = if post.halation > 0.0 { halation_steps((width, height)).0 as f32 } else { 0.0 };
+        halation + post.chromatic_aberration * 0.5 * width.max(height) as f32 + 2.0
+    });
+    (bloom + post).ceil() as u32
+}
+
 fn check_image_size(width: u32, height: u32) -> Result<()> {
     if width == 0 || height == 0 || width > MAX_SIDE || height > MAX_SIDE {
         return Err(Error::new(format!(
@@ -59,6 +84,10 @@ fn render_bent(scenes: &[&Scene], bend: LensBend, (width, height): (u32, u32), t
 }
 
 pub fn render(scene: &Scene, width: u32, height: u32, threads: usize) -> Result<Image> {
+    render_one(scene, (width, height), None, threads)
+}
+
+fn render_one(scene: &Scene, (width, height): (u32, u32), window: Option<Window>, threads: usize) -> Result<Image> {
     if scene.camera.equirect {
         return equirect::render(scene, width, height, |face, side| render(face, side, side, threads));
     }
@@ -67,7 +96,7 @@ pub fn render(scene: &Scene, width: u32, height: u32, threads: usize) -> Result<
     }
     let data = data_scene(scene, height, false)?;
     let scene = data.as_ref().unwrap_or(scene);
-    let (radiance, look, active_post) = render_radiance(scene, width, height, threads)?;
+    let (radiance, look, active_post) = render_radiance(scene, (width, height), window, threads)?;
     if scene.output != Output::Color {
         return Ok(data::encode(&radiance, (width, height), &scene.output));
     }
@@ -79,18 +108,27 @@ pub fn render(scene: &Scene, width: u32, height: u32, threads: usize) -> Result<
 }
 
 pub fn render_scenes(scenes: &[&Scene], width: u32, height: u32, threads: usize) -> Result<Image> {
+    render_window(scenes, (width, height), None, threads)
+}
+
+pub fn render_window(
+    scenes: &[&Scene],
+    (width, height): (u32, u32),
+    window: Option<Window>,
+    threads: usize,
+) -> Result<Image> {
     let Some((&first, rest)) = scenes.split_first() else {
         return Err(Error::new("Scene3D: motionBlur needs at least 1 scene"));
     };
     if rest.is_empty() {
-        return render(first, width, height, threads);
+        return render_one(first, (width, height), window, threads);
     }
     let center = scenes[scenes.len() / 2];
     if center.camera.equirect {
         return Err(equirect::refused("motionBlur"));
     }
     if center.output.is_middle_frame_only() {
-        return render(center, width, height, threads);
+        return render_one(center, (width, height), window, threads);
     }
     if let Some(bend) = center.lens {
         return render_bent(scenes, bend, (width, height), threads);
@@ -100,7 +138,7 @@ pub fn render_scenes(scenes: &[&Scene], width: u32, height: u32, threads: usize)
     let mut accum = vec![[0.0f32; 4]; width as usize * height as usize];
     for &scene in scenes {
         let data = data_scene(scene, height, false)?;
-        let (radiance, look, _) = render_radiance(data.as_ref().unwrap_or(scene), width, height, threads)?;
+        let (radiance, look, _) = render_radiance(data.as_ref().unwrap_or(scene), (width, height), window, threads)?;
         if look.sky.is_some() {
             let folded = snapshot(&radiance, &look, (width, height));
             for (dst, src) in accum.iter_mut().zip(&folded) {
@@ -133,8 +171,8 @@ pub fn render_scenes(scenes: &[&Scene], width: u32, height: u32, threads: usize)
 
 fn render_radiance(
     scene: &Scene,
-    width: u32,
-    height: u32,
+    (width, height): (u32, u32),
+    window: Option<Window>,
     threads: usize,
 ) -> Result<(Vec<[f32; 4]>, Look, Option<PostFx>)> {
     check_image_size(width, height)?;
@@ -236,6 +274,7 @@ fn render_radiance(
         let radiance = Tracer::new(&world, &materials, &lighting, &scene.lights, &backdrop).render(
             &lens,
             (width, height),
+            window.map(|window| window.grown(spread(scene, (width, height)), (width, height))),
             settings,
             threads,
         );

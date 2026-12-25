@@ -14,7 +14,7 @@ use crate::error::{Error, Result};
 use crate::parallel;
 use crate::raster::{WVertex, perturb_normal, sample_texture};
 use crate::refraction::attenuation;
-use crate::render::{camera_basis, face_normal};
+use crate::render::{Window, camera_basis, face_normal};
 use crate::scene::{
     AlphaMode, Blending, Camera, Dof, Light, LightKind, MAX_PATH_BOUNCES, Material, Object, PathTrace, Scene,
 };
@@ -121,13 +121,18 @@ impl<'a> Tracer<'a> {
         &mut self,
         lens: &Lens,
         size: (u32, u32),
+        window: Option<Window>,
         settings: PathTrace,
         threads: usize,
     ) -> Vec<[f32; 4]> {
         self.photons = if settings.caustics { Photons::trace(self, settings.seed, threads) } else { None };
         let weight = 1.0 / settings.samples as f32;
-        let rows = parallel::map(size.1 as usize, threads, |y| {
-            (0..size.0)
+        let whole = Window { x: 0, y: 0, width: size.0, height: size.1 };
+        let reach = if settings.denoise { denoise::REACH } else { 0 };
+        let area = window.map_or(whole, |window| window.grown(reach, size));
+        let rows = parallel::map(area.height as usize, threads, |row| {
+            let y = area.y as usize + row;
+            (area.x..area.x + area.width)
                 .map(|x| {
                     let pixel = y as u32 * size.0 + x;
                     let mut sum = [0.0f32; 4];
@@ -148,10 +153,20 @@ impl<'a> Tracer<'a> {
                 .collect::<Vec<_>>()
         });
         let pixels = rows.concat();
-        if settings.denoise {
-            return denoise::filter(&pixels, size, settings.samples, threads);
+        let colors: Vec<[f32; 4]> = if settings.denoise {
+            denoise::filter(&pixels, (area.width, area.height), settings.samples, threads)
+        } else {
+            pixels.into_iter().map(|pixel| pixel.color).collect()
+        };
+        if area == whole {
+            return colors;
         }
-        pixels.into_iter().map(|pixel| pixel.color).collect()
+        let mut picture = vec![[0.0; 4]; size.0 as usize * size.1 as usize];
+        for (row, line) in colors.chunks_exact(area.width as usize).enumerate() {
+            let at = (area.y as usize + row) * size.0 as usize + area.x as usize;
+            picture[at..at + line.len()].copy_from_slice(line);
+        }
+        picture
     }
 
     fn path(
