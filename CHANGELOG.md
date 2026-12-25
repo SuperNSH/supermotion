@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- `supermotion`: `<Video toneMapping="aces">` and `"neutral"` map HDR clips with the `Scene3D` curves. `"auto"` draws as before.
+- `supermotion`: `Fx.lut` uses every point of a 3D `.cube` up to 65 a side where the layer and frame have room for the table (see `media-fx.md`), instead of always shrinking it to 15, so **pixels change** for cubes above 15.
 - `supermotion`: `supermotion find` searches every component, setting, effect, command and recipe in your own words, and `supermotion show` prints what one name takes. The MCP server has both.
 - `supermotion`: `supermotion add` copies one of 57 ready-made items (captions, lower thirds, titles, app and social scenes, ads, backgrounds) or an item of your own into the project, with `--diff` and `--dry-run`. The MCP server has `add` for official names and folders.
 - `supermotion`: Templates `promo`, `listing` and `slideshow`.

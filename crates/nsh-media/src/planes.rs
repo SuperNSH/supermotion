@@ -192,8 +192,8 @@ struct RealMatrix {
 impl Converter {
     pub(crate) fn new(planes: Planes, tone: ToneMapping) -> Self {
         let colour = planes.colour;
-        let curve = (tone == ToneMapping::Auto && planes.is_tone_mapped())
-            .then(|| ToneCurve::new(colour.transfer, colour.peak_nits));
+        let curve = (tone != ToneMapping::None && planes.is_tone_mapped())
+            .then(|| ToneCurve::new(colour.transfer, colour.peak_nits, tone));
         let depth = planes.format.depth;
         let step = f64::from(1u32 << (depth - 8));
         let full = f64::from((1u32 << depth) - 1);
