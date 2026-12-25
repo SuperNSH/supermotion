@@ -3712,6 +3712,7 @@ mod tests {
             pitch_semitones: 0.0,
             lowpass_hz: None,
             highpass_hz: None,
+            effects: None,
         };
         let timeline = Timeline {
             fps: 30.0,

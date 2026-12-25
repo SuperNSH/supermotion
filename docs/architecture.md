@@ -191,7 +191,9 @@ volume, as ffmpeg's `amix` with `normalize=0` sums them, then run through a look
 the whole mix, written before the pipeline starts. On macOS `apple/audio.rs` appends the mix to AVAssetWriter's AAC input
 between video frames; a clip symphonia cannot decode there (Opus, HE-AAC) is read by an `AVAssetReader` (`apple/pcm.rs`).
 `highpass` and `lowpass` are the second-order filters of ffmpeg's `highpass` and `lowpass` (`biquad.rs`); a test holds the
-difference from ffmpeg under -60 dB. For `audio.loudness` the mixer first runs the whole mix through an EBU R128 meter with
+difference from ffmpeg under -60 dB.
+`eq`, `compress` and `reverb` are not part of either mix: `effects.rs` writes the processed source as a 48 kHz float WAV,
+named by a hash of the file, the settings and the code version, and both mixers read that file. For `audio.loudness` the mixer first runs the whole mix through an EBU R128 meter with
 4x oversampled true peak (`loudness.rs`), then applies one gain; it measures within 0.2 dB of ffmpeg's `loudnorm`. File paths
 resolve against the entry's app directory. A `data:` source is written once to the media cache (`materialized.rs`), and `http(s)` sources download into the content cache only with `--allow-network`.
 
@@ -375,8 +377,8 @@ WAV frames for `afplay` seeks or using `-ss`/`-volume`/`atempo` for `ffplay`).
   Escape sends `CANCEL_GESTURE`, which restores the document, the selection and the redo list.
 - **Media.** A paused video is sought to the layer's own time. While it plays, a video or a sound that is out of step with the
   playhead is sought again. Mute and the timeline's solo are followed. NSH's `AudioPlayer` has no pan, no gain above 1, and speeds from 0.5 to 2: a pan is not heard, a
-  louder volume plays at 1, and an audio layer outside those speeds is silent. It has no filters either, so `lowpass` and
-  `highpass` are not heard, and AVPlayer maps HDR its own way whatever `toneMapping` says. A reversed video stays paused and
+  louder volume plays at 1, and an audio layer outside those speeds is silent. It has no filters either, so `lowpass`,
+  `highpass`, `eq`, `compress` and `reverb` are not heard, and AVPlayer maps HDR its own way whatever `toneMapping` says. A reversed video stays paused and
   is sought at every frame. A render has none of these limits.
 
 Known differences between the live stage and the renderer, all absent from the exact picture: gradients and blend modes mix in

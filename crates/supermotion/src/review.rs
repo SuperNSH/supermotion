@@ -2994,6 +2994,7 @@ mount(() => <Composition id="moving" width={120} height={60} fps={30} durationIn
             pitch_semitones: 0.0,
             lowpass_hz: None,
             highpass_hz: None,
+            effects: None,
         }
     }
 
@@ -3049,6 +3050,7 @@ mount(() => <Composition id="moving" width={120} height={60} fps={30} durationIn
             pitch_semitones: 0.0,
             lowpass_hz: None,
             highpass_hz: None,
+            effects: None,
         };
         let mut findings = Vec::new();
         audio_findings(std::slice::from_ref(&clip), &assets, 1.0, 10.0, &mut findings);
@@ -3267,6 +3269,7 @@ mount(() => <Composition id="overlap" width={200} height={100} fps={10} duration
             pitch_semitones: 0.0,
             lowpass_hz: None,
             highpass_hz: None,
+            effects: None,
         };
         let mut findings = Vec::new();
         audio_findings(std::slice::from_ref(&clip), &assets, 1.0, 10.0, &mut findings);

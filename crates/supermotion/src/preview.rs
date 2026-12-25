@@ -1036,8 +1036,11 @@ pub fn parse_wav_pcm16(bytes: &[u8]) -> Result<WavPcm, Error> {
             }
             let tag = u16::from_le_bytes([chunk[0], chunk[1]]);
             let is_pcm = tag == 1 || (tag == 0xFFFE && chunk.len() >= 40 && chunk[24..28] == [0x01, 0x00, 0x00, 0x00]);
-            if !is_pcm {
-                return Err(Error::invalid(format!("unsupported WAV format tag {tag}; expected 16-bit PCM")));
+            let is_float = tag == 3;
+            if !is_pcm && !is_float {
+                return Err(Error::invalid(format!(
+                    "unsupported WAV format tag {tag}; expected 16-bit PCM or 32-bit float"
+                )));
             }
             let channels = u16::from_le_bytes([chunk[2], chunk[3]]);
             if !matches!(channels, 1 | 2) {
@@ -1045,7 +1048,7 @@ pub fn parse_wav_pcm16(bytes: &[u8]) -> Result<WavPcm, Error> {
             }
             let sample_rate = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
             let bits = u16::from_le_bytes([chunk[14], chunk[15]]);
-            if sample_rate == 0 || bits != 16 {
+            if sample_rate == 0 || bits != if is_float { 32 } else { 16 } {
                 return Err(Error::invalid(format!("unsupported WAV stream ({sample_rate} Hz, {bits}-bit)")));
             }
             format = Some((channels, sample_rate, bits));
@@ -1054,13 +1057,18 @@ pub fn parse_wav_pcm16(bytes: &[u8]) -> Result<WavPcm, Error> {
         }
         at = payload_end + (size & 1);
     }
-    let Some((channels, sample_rate, _)) = format else {
+    let Some((channels, sample_rate, bits)) = format else {
         return Err(Error::invalid("WAV stream is missing a fmt chunk"));
     };
     let Some(data) = data else {
         return Err(Error::invalid("WAV stream is missing a data chunk"));
     };
-    let samples: Vec<i16> = data.as_chunks::<2>().0.iter().map(|pair| i16::from_le_bytes(*pair)).collect();
+    let samples: Vec<i16> = if bits == 32 {
+        let wide = data.as_chunks::<4>().0.iter().map(|bytes| f32::from_le_bytes(*bytes));
+        wide.map(|sample| (sample.clamp(-1.0, 1.0) * 32767.0).round() as i16).collect()
+    } else {
+        data.as_chunks::<2>().0.iter().map(|pair| i16::from_le_bytes(*pair)).collect()
+    };
     Ok(WavPcm { sample_rate, channels, samples })
 }
 
@@ -1173,7 +1181,10 @@ pub fn mix_wav_clips_to_file(
             continue;
         }
         let what = if clip.from_video { "video" } else { "audio" };
-        let path = render::resolve_media(&clip.src, assets, what)?;
+        let mut path = render::resolve_media(&clip.src, assets, what)?;
+        if let Some(effects) = &clip.effects {
+            path = crate::materialized::effected_file(&path, 0, effects, !clip.looped).map_err(Error::invalid)?;
+        }
         let pcm = if let Some(cached) = decoded_cache.get(&path) {
             cached
         } else {
@@ -2437,6 +2448,7 @@ mod tests {
             pitch_semitones: 0.0,
             lowpass_hz: None,
             highpass_hz: None,
+            effects: None,
         }
     }
 

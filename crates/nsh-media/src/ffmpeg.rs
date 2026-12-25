@@ -1554,15 +1554,24 @@ pub fn encode_segment_audio(
     pair(&mut args, "-b:a", bitrate.map_or_else(|| container.audio_bitrate().to_owned(), |rate| rate.to_string()));
     pair(&mut args, "-t", seconds(duration_s));
     args.push(output.as_os_str().to_owned());
-    let mut command = Command::new(&binary);
-    command.args(&args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
+    run_cancellable(&binary, &args, "nsh-media-ffmpeg-seg-audio", cancelled)
+}
+
+fn run_cancellable(
+    binary: &str,
+    args: &[OsString],
+    reader_name: &str,
+    cancelled: impl Fn() -> bool,
+) -> Result<(), MediaError> {
+    let mut command = Command::new(binary);
+    command.args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
     #[cfg(unix)]
     command.process_group(0);
     #[cfg(windows)]
     command.creation_flags(CREATE_NEW_PROCESS_GROUP);
     let mut child = command.spawn().map_err(|error| {
         if error.kind() == std::io::ErrorKind::NotFound {
-            MediaError::ffmpeg_not_found(&binary)
+            MediaError::ffmpeg_not_found(binary)
         } else {
             MediaError::io(format!("spawn {binary}"), error)
         }
@@ -1572,7 +1581,7 @@ pub fn encode_segment_audio(
         .take()
         .ok_or_else(|| MediaError::io("ffmpeg stderr", std::io::Error::other("stderr was not piped")))?;
     let stderr = thread::Builder::new()
-        .name("nsh-media-ffmpeg-seg-audio".into())
+        .name(reader_name.into())
         .spawn(move || read_stderr(stderr_pipe))
         .map_err(|error| MediaError::io("spawn the ffmpeg stderr thread", error))?;
     let process = FfmpegProcess::new(child);
@@ -1594,6 +1603,88 @@ pub fn encode_segment_audio(
         return Ok(());
     }
     Err(MediaError::FfmpegFailed { status: status.to_string(), stderr_tail: stderr_tail(&stderr) })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SubtitleTrack {
+    pub language: String,
+    pub path: PathBuf,
+}
+
+impl std::str::FromStr for SubtitleTrack {
+    type Err = MediaError;
+
+    fn from_str(text: &str) -> Result<Self, MediaError> {
+        let shape = || {
+            MediaError::invalid_config(format!(
+                "a subtitle track is a language code of three letters, =, and a file, such as eng=en.srt; got {text}"
+            ))
+        };
+        let (language, path) = text.split_once('=').ok_or_else(shape)?;
+        if language.len() != 3 || !language.bytes().all(|byte| byte.is_ascii_lowercase()) || path.is_empty() {
+            return Err(shape());
+        }
+        let path = PathBuf::from(path);
+        let extension = path.extension().and_then(OsStr::to_str).map(str::to_ascii_lowercase);
+        if !matches!(extension.as_deref(), Some("srt" | "vtt")) {
+            return Err(MediaError::invalid_config(format!("a subtitle file is .srt or .vtt, not {}", path.display())));
+        }
+        Ok(Self { language: language.to_owned(), path })
+    }
+}
+
+pub fn subtitle_codec(container: Container) -> Result<&'static str, MediaError> {
+    match container {
+        Container::Mp4 | Container::Mov => Ok("mov_text"),
+        Container::WebM => Ok("webvtt"),
+        Container::Matroska => Ok("srt"),
+        other => Err(MediaError::invalid_config(format!(
+            "subtitle tracks go into .mp4 or .mov, .webm and .mkv, not .{}",
+            other.extension()
+        ))),
+    }
+}
+
+pub fn add_subtitles(
+    video: &Path,
+    output: &Path,
+    tracks: &[SubtitleTrack],
+    cancelled: impl Fn() -> bool,
+) -> Result<(), MediaError> {
+    let args = subtitle_arguments(video, output, tracks, Container::from_path(output)?)?;
+    run_cancellable(&ffmpeg_binary(), &args, "nsh-media-ffmpeg-subtitles", cancelled)
+}
+
+fn subtitle_arguments(
+    video: &Path,
+    output: &Path,
+    tracks: &[SubtitleTrack],
+    container: Container,
+) -> Result<Vec<OsString>, MediaError> {
+    let codec = subtitle_codec(container)?;
+    let mut args = Vec::new();
+    for name in ["-hide_banner", "-loglevel", "error", "-y"] {
+        flag(&mut args, name);
+    }
+    pair(&mut args, "-i", video);
+    for track in tracks {
+        pair(&mut args, "-i", &track.path);
+    }
+    pair(&mut args, "-map", "0:v");
+    pair(&mut args, "-map", "0:a?");
+    for (index, track) in tracks.iter().enumerate() {
+        pair(&mut args, "-map", format!("{}:s", index + 1));
+        pair(&mut args, &format!("-metadata:s:s:{index}"), format!("language={}", track.language));
+    }
+    pair(&mut args, "-c", "copy");
+    pair(&mut args, "-c:s", codec);
+    pair(&mut args, "-fflags", "+bitexact");
+    pair(&mut args, "-flags:s", "+bitexact");
+    if container.supports_faststart() {
+        pair(&mut args, "-movflags", "+faststart");
+    }
+    args.push(output.as_os_str().to_owned());
+    Ok(args)
 }
 
 fn video_filter(codec: Codec, pix_fmt: PixelFormat, input: FrameLayout) -> String {
@@ -2128,46 +2219,7 @@ pub fn encode_audio(
     let binary = ffmpeg_binary();
     let filter = AudioFilter::new(audio_graph(audio, &stream_shapes(audio), duration_s, 0, normalize.as_deref()))?;
     let args = audio_only_arguments(output, audio, duration_s, container, bitrate, &filter);
-    let mut command = Command::new(&binary);
-    command.args(&args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
-    #[cfg(unix)]
-    command.process_group(0);
-    #[cfg(windows)]
-    command.creation_flags(CREATE_NEW_PROCESS_GROUP);
-    let mut child = command.spawn().map_err(|error| {
-        if error.kind() == std::io::ErrorKind::NotFound {
-            MediaError::ffmpeg_not_found(&binary)
-        } else {
-            MediaError::io(format!("spawn {binary}"), error)
-        }
-    })?;
-    let stderr_pipe = child
-        .stderr
-        .take()
-        .ok_or_else(|| MediaError::io("ffmpeg stderr", std::io::Error::other("stderr was not piped")))?;
-    let stderr = thread::Builder::new()
-        .name("nsh-media-ffmpeg-audio".into())
-        .spawn(move || read_stderr(stderr_pipe))
-        .map_err(|error| MediaError::io("spawn the ffmpeg stderr thread", error))?;
-    let process = FfmpegProcess::new(child);
-    let status = loop {
-        if cancelled() {
-            process.kill();
-            let _ = process.wait(None);
-            let _ = stderr.join();
-            return Err(MediaError::FfmpegFailed { status: "cancelled".into(), stderr_tail: String::new() });
-        }
-        let polled = process.lock().try_wait().map_err(|error| MediaError::io("wait for ffmpeg", error))?;
-        if let Some(status) = polled {
-            break status;
-        }
-        thread::sleep(Duration::from_millis(20));
-    };
-    let stderr = stderr.join().unwrap_or_default();
-    if status.success() {
-        return Ok(());
-    }
-    Err(MediaError::FfmpegFailed { status: status.to_string(), stderr_tail: stderr_tail(&stderr) })
+    run_cancellable(&binary, &args, "nsh-media-ffmpeg-audio", cancelled)
 }
 
 fn audio_only_arguments(

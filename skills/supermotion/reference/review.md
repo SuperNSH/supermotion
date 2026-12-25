@@ -80,6 +80,7 @@ Always pass **`--renderer gpu`** when a GPU is available (Skia Ganesh Metal/Vulk
 | `--gop` / `--max-rate` | render | Keyframe interval; VBV max bitrate (`12M`, `8000k`) |
 | `--pixel-format` | render | `yuv420p`, `yuv420p10`, `yuv422p10`, `yuv444p`. `yuv420p10` works with `h264`, `hevc`, `vp9` and `av1` and needs ffmpeg. Frames are painted in 8 bits, so a 10-bit file holds 8-bit pictures with less encoder banding; it is tagged BT.709, and there is no HDR output. A transparent VP9 render picks `yuva420p` by itself; the flag does not take it |
 | `--audio-bitrate` / `--muted` | render | Audio bitrate (`192k` for AAC/Opus/MP3); `--muted` drops audio |
+| `--subtitles LANG=FILE` | render | A switchable subtitle track from an SRT or VTT file, repeatable; see `reference/audio-captions.md` |
 | `--loop-count` | render | `0..65535` plays for GIF/WebP/APNG (`0` = infinite loop) |
 | `--segments` | render | `N` (`2..128`) or `auto` for parallel software ffmpeg segment encoding; add `--cache [DIR]` to reuse segments whose inputs have not changed |
 | `--draft` / `--size` / `--scale` | render, still, frames | `--draft` = half-size + fastest preset; `--size 720p\|1080p\|4k\|WxH` (conflicts with `--scale`) |

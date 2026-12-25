@@ -15,6 +15,9 @@ Audio mixing, automatic voice ducking, local speech synthesis and transcription,
 | `preservePitch` | `boolean` (default `true`) | `false` shifts pitch like tape. |
 | `pitch` | `-12..12` semitones | Pitch shift keeping duration. |
 | `lowpass`, `highpass` | `1..23999` Hz | Filter cutoffs (12 dB per octave). |
+| `eq` | up to 8 `EqBand` | Tone. See Sound shaping below. |
+| `compress` | `true` or `CompressOptions` | Evens out loud and quiet parts. |
+| `reverb` | `true` or `ReverbOptions` | The sound of a room. |
 | `loopVolumeCurveBehavior` | `"extend"` (default) \| `"repeat"` | How a looped `volume` function reads across passes. |
 | `audioStreamIndex` | `0..64` | Selects audio stream index in multi-track files. |
 | `voice` | `boolean` | Marks clip as speech (`<Narration>` sets `voice={true}` by default). Never ducked. |
@@ -32,6 +35,27 @@ Audio mixing, automatic voice ducking, local speech synthesis and transcription,
 <Audio src="assets/music.wav" loop volume={0.35} duckUnderVoice={{ depthDb: -12, attack: 0.2, hold: 0.3, release: 0.8, mergeGap: 0.8 }} />
 <Narration src="assets/voice.wav" timings={timings} />
 ```
+
+### Sound shaping
+
+`eq`, `compress` and `reverb` work on `<Audio>`, `<Video>` sound and `<Narration>`.
+
+```tsx
+<Audio src="assets/vo.wav" eq={[{ type: "highShelf", hz: 6000, gainDb: 3 }]} compress reverb={{ room: 0.4, mix: 0.15 }} />
+```
+
+| Prop | Keys, range (default) |
+|---|---|
+| `eq` | Up to 8 bands of `{ type, hz, gainDb, q? }`: `type` is `"bell"`, `"lowShelf"` or `"highShelf"`, `hz` 20..20000, `gainDb` -24..24, `q` 0.1..10 (0.707). |
+| `compress` | `thresholdDb` -60..0 (-18), `ratio` 1..20 (4), `attackMs` 0..1000 (5), `releaseMs` 1..5000 (120), `makeupDb` 0..24 (0). |
+| `reverb` | `room`, `damp`, `mix`, each 0..1 (0.5, 0.5, 0.2). |
+
+- The order is eq, compress, reverb, applied to the whole source file before trim, speed and volume. A `trimEnd` therefore cuts the reverb's ring.
+- A reverb rings on for up to 2 s after the file ends; a clip with `loop` keeps the file's length. The ring of a `voice` clip also holds down the clips that duck under it.
+- Because the whole file is processed, a source longer than 20 minutes (1200 s) fails the render, however short the trim. Cut the part you need into its own file first.
+- The processed sound keeps one or two channels (surround is mixed down to stereo) and is kept in the media cache, so it is made once.
+- `useAudioData` and the other analysis hooks read the file without these effects.
+- To lower music under speech use `duckUnderVoice`; there is no sidechain compressor.
 
 ### Generated sound effects
 
@@ -66,7 +90,8 @@ Audio mixing, automatic voice ducking, local speech synthesis and transcription,
 
 Offline speech synthesis and transcription using local tools (`supermotion doctor` lists available engines):
 
-- **`supermotion voice SCRIPT -o voice.wav`**: Generates 48 kHz mono 16-bit WAV + timings JSON (`--timings voice.json`, `--voice NAME`, `--rate 50..600`, `--engine auto|say|espeak|piper|powershell|command`, `--command "tool {text} {out}"`). Scripts: `.txt`/`.md` paragraphs (`scene-1`, ...) or `.json` (`[{"id", "text", "voice"?, "pauseAfter"?}]`). Scenes cache by blake3 hash in `.supermotion/voice-cache`.
+- **`supermotion voice SCRIPT -o voice.wav`**: Generates 48 kHz mono 16-bit WAV + timings JSON (`--timings voice.json`, `--voice NAME`, `--rate 50..600`, `--engine auto|say|espeak|piper|powershell|command`, `--command "tool {text} {out}"`). Scripts: `.txt`/`.md` paragraphs (`scene-1`, ...) or `.json` (`[{"id", "text", "voice"?, "pauseAfter"?, "maxSeconds"?}]`). A scene that speaks for longer than `maxSeconds` is sped up without changing pitch, at most 1.25x; past that the command fails with `scene "intro" is 9.1 s; it cannot fit 6 s at 1.25x`. Scenes cache by blake3 hash in `.supermotion/voice-cache`.
+- **`--align`** (on `voice`): runs a transcriber on the finished WAV and moves each script word to the time it was heard; the timings then say `"wordTiming": "aligned"` instead of `"estimated"`. Takes `--model` as `transcribe` does, or `--align-command "tool {audio} {out}"`. Needs ffmpeg. Words are matched by their letters and digits, ignoring case; an unmatched word (`3` heard as `three`, or a misheard name) is placed between its matched neighbours. A scene with no match keeps its estimates; if nothing matches at all the command fails and writes nothing.
 - **`supermotion voices`**: Lists installed voices per engine.
 - **`supermotion transcribe AUDIO -o captions.json|.srt|.vtt`**: Runs `whisper-cli` (`whisper-cpp`, requires `--model`) or `whisper` (`openai`) to produce word-timed captions (drops `[BLANK_AUDIO]`/`(music)` annotations).
 
@@ -80,6 +105,26 @@ Offline speech synthesis and transcription using local tools (`supermotion docto
 | `narrationWords` | `(timings: VoiceTimings) => CaptionWord[]` | Extracts `CaptionWord[]` for `<Captions words={...} />`. |
 
 Types: `VoiceTimings`, `VoiceSceneTiming`, `SceneWindow`, `SceneSlot`, `NarrationProps`, `NarrationSceneProps`.
+
+### Mouth cues
+
+A viseme is the mouth shape for a group of sounds. These give a drawn or 3D character a mouth that follows the words.
+
+```tsx
+const cues = visemes(narrationWords(timings));
+const weights = mouthWeights(cues, frame(), { fps, blend: 2 });
+```
+
+| Export | Signature | Gives |
+|---|---|---|
+| `visemes` | `(words: CaptionWord[]) => VisemeCue[]` | `{ fromMs, toMs, shape }` in time order. `shape`: `rest`, `open`, `wide`, `round`, `closed`, `teeth`. |
+| `mouthWeights` | `(cues, frame, { fps, blend? = 2 }) => MouthWeights` | How much of each shape is in the frame: six numbers, `0..1`, adding to 1. `blend` is the number of frames a change is spread over; `0` gives one shape. |
+
+- Shapes come from the spelling, with English rules: `map` is `closed`, `open`, `closed`. Other languages are rough, and a word in another script or in digits only opens the mouth.
+- Each word's time is shared among its shapes, vowels twice as long as consonants. No sound file is read.
+- `frame` counts from the start of the timings. Draw a mouth per shape, or mix sizes by the weights (`examples/features/voice.tsx`).
+
+Types: `MouthShape`, `VisemeCue`, `MouthWeights`, `MouthWeightsOptions`.
 
 ## 3. Audio-Reactive Visuals & Mix Analysis
 
@@ -108,6 +153,21 @@ Analysis hooks decode the first audio stream via `ffmpeg` (mono 22.05 kHz, max 2
 ## 4. Word-Timed Captions
 
 `<Captions>` renders word-timed pages without reflowing lines as active words change. Counts time from its enclosing `<Sequence>`.
+
+### Subtitle tracks
+
+`<Captions>` paints words into the picture. For subtitles the viewer switches on and off, pass files to `render`:
+
+```sh
+supermotion render main.tsx -o out.mp4 --subtitles eng=en.srt --subtitles fra=fr.vtt
+```
+
+- The code is three lower-case letters. The file is `.srt` or `.vtt`, and `serializeSrt` writes one.
+- `.mp4` and `.mov` get `mov_text` tracks, `.webm` gets `webvtt`, `.mkv` gets `srt`. Other outputs are refused.
+- ffmpeg adds the tracks after encoding and copies picture and sound, also after `--encoder native`.
+- Not with `--frames`, and not with `hevc-alpha`: the copy would drop its transparency.
+- A cue that ends after the video makes a `.webm` or `.mkv` report that longer length.
+- The MCP `render` tool takes the same list as `subtitles: ["eng=en.srt"]`.
 
 ### Taste Rule for Captions
 - **Never ship loud yellow `<Captions preset="bold">` on warm parchment or dark cinematic acts.**

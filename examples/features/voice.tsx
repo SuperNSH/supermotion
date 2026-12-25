@@ -6,12 +6,15 @@ import {
   Narration,
   NarrationScene,
   interpolate,
+  mouthWeights,
   narrationDuration,
   narrationWords,
   sceneSequence,
   spring,
   useCurrentFrame,
   useScene,
+  visemes,
+  type MouthShape,
   type SceneSlot,
 } from "supermotion";
 
@@ -35,6 +38,15 @@ const LEGEND = [
   { name: "narrationWords()", note: "CaptionWord[] for <Captions>" },
   { name: "narrationDuration()", note: "length for calculateMetadata" },
 ];
+
+const MOUTHS: Record<MouthShape, { width: number; height: number }> = {
+  rest: { width: 64, height: 8 },
+  open: { width: 64, height: 54 },
+  wide: { width: 90, height: 28 },
+  round: { width: 40, height: 44 },
+  closed: { width: 72, height: 6 },
+  teeth: { width: 74, height: 22 },
+};
 
 function reveal(frame: number, from: number, length: number): number {
   return interpolate(frame, [from, from + length], [0, 1], { extrapolateLeft: "clamp", extrapolateRight: "clamp" });
@@ -128,6 +140,35 @@ function Legend(props: { frame: () => number }) {
   );
 }
 
+function Face(props: { frame: () => number }) {
+  const cues = visemes(narrationWords(timings));
+  const weights = () => mouthWeights(cues, props.frame(), { fps: FPS });
+  const mouth = (side: "width" | "height") => {
+    const now = weights();
+    return (Object.keys(MOUTHS) as MouthShape[]).reduce((sum, shape) => sum + now[shape] * MOUTHS[shape][side], 0);
+  };
+  return (
+    <View style={{ position: "absolute", left: 1000, top: 70, width: 200, height: 200, borderRadius: 100, backgroundColor: WARM }}>
+      <View style={{ position: "absolute", left: 52, top: 56, width: 22, height: 22, borderRadius: 11, backgroundColor: CANVAS }} />
+      <View style={{ position: "absolute", left: 126, top: 56, width: 22, height: 22, borderRadius: 11, backgroundColor: CANVAS }} />
+      <View
+        style={{
+          position: "absolute",
+          left: 100 - mouth("width") / 2,
+          top: 135 - mouth("height") / 2,
+          width: mouth("width"),
+          height: mouth("height"),
+          borderRadius: Math.min(mouth("width"), mouth("height")) / 2,
+          backgroundColor: CANVAS,
+          overflow: "hidden",
+        }}
+      >
+        <View style={{ width: "100%", height: 9, backgroundColor: INK, opacity: weights().teeth }} />
+      </View>
+    </View>
+  );
+}
+
 function Reel() {
   const frame = useCurrentFrame();
   return (
@@ -147,6 +188,7 @@ function Reel() {
       <View style={{ position: "absolute", right: 120, top: 120 }}>
         <Text style={{ color: MUTED, fontSize: 28 }}>{`${(frame() / FPS).toFixed(1)} s`}</Text>
       </View>
+      <Face frame={frame} />
       <Strip frame={frame} />
       <Legend frame={frame} />
     </AbsoluteFill>

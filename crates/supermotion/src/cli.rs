@@ -31,7 +31,9 @@ use crate::{
     watch::{Entry, snapshot},
 };
 use clap::{Args, Parser, Subcommand, ValueEnum, builder::PossibleValuesParser, value_parser};
-use nsh_media::{Backend, Codec, Container, Hardware, PixelFormat, Preset, Tune, probe, resolve_hardware};
+use nsh_media::{
+    Backend, Codec, Container, Hardware, PixelFormat, Preset, SubtitleTrack, Tune, probe, resolve_hardware,
+};
 use serde_json::{Value, json};
 
 pub(crate) const INTERRUPTED: u8 = 130;
@@ -368,6 +370,10 @@ struct RenderArgs {
     /// Writes no sound, even when the composition has audio.
     #[arg(long)]
     muted: bool,
+    /// A subtitle track viewers can switch on, such as eng=en.srt: a three-letter language code and an SRT or VTT
+    /// file. Repeat it for more languages. .mp4, .mov, .webm and .mkv take them; needs ffmpeg.
+    #[arg(long, value_name = "LANG=FILE")]
+    subtitles: Vec<SubtitleTrack>,
     /// A Studio sidecar (<entry>.studio.json) whose layers for the rendered composition paint over every frame.
     #[arg(long, value_name = "FILE")]
     studio: Option<PathBuf>,
@@ -905,7 +911,7 @@ struct DoctorArgs {
 #[derive(Args)]
 struct VoiceArgs {
     #[arg(
-        help = "The script: a .txt or .md file with paragraphs separated by blank lines, or a .json array of {id, text, voice?, pauseAfter?}."
+        help = "The script: a .txt or .md file with paragraphs separated by blank lines, or a .json array of {id, text, voice?, pauseAfter?, maxSeconds?}."
     )]
     script: PathBuf,
     #[arg(short = 'o', long, help = "The WAV to write: 48 kHz, mono, 16-bit PCM.")]
@@ -928,6 +934,16 @@ struct VoiceArgs {
     command: Option<String>,
     #[arg(long, help = "The timings JSON to write. Unset: the output's name with a .json extension.")]
     timings: Option<PathBuf>,
+    #[arg(long, help = "Move the word times to what a transcriber hears in the finished WAV. Needs ffmpeg.")]
+    align: bool,
+    #[arg(long, requires = "align", help = "The model for --align: as transcribe --model.")]
+    model: Option<String>,
+    #[arg(
+        long,
+        requires = "align",
+        help = "A transcriber for --align, run without a shell, with {audio} and {out} filled in."
+    )]
+    align_command: Option<String>,
 }
 
 #[derive(Args)]
@@ -1890,6 +1906,7 @@ fn run_render(args: RenderArgs, cancel: &Cancel, extensions: &Extensions) -> Res
     job.motion_blur = motion_blur(args.motion_blur, args.shutter)?;
     job.system_fonts = args.system_fonts;
     job.encoding = encoding;
+    job.subtitles = args.subtitles;
     job.segments = args.segments.unwrap_or_default();
     system_fonts_note(args.system_fonts);
     if audio_only {
@@ -2811,6 +2828,7 @@ fn run_voice(args: VoiceArgs) -> Result<(), Error> {
         rate: args.rate,
         engine: args.engine,
         command: args.command,
+        align: args.align.then_some(voice::Align { model: args.model, command: args.align_command }),
     })?;
     out!(
         "wrote {} ({:.2} s, {} scene(s), {} from the cache, engine {}) and {}",

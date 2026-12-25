@@ -49,6 +49,9 @@ export function Narration(props: NarrationProps) {
           pitch={props.pitch}
           lowpass={props.lowpass}
           highpass={props.highpass}
+          eq={props.eq}
+          compress={props.compress}
+          reverb={props.reverb}
           preservePitch={props.preservePitch}
           loopVolumeCurveBehavior={props.loopVolumeCurveBehavior}
           audioStreamIndex={props.audioStreamIndex}

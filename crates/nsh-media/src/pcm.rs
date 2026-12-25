@@ -133,7 +133,15 @@ fn read_capped(pipe: &mut impl Read, limit: usize) -> std::io::Result<Option<Vec
 
 /// The 44-byte header of a 16-bit 48 kHz WAV file with `frames` frames of `channels` samples.
 pub(crate) fn wav_header(frames: u64, channels: u16) -> Result<[u8; 44], MediaError> {
-    let block = 2 * channels;
+    header_of(frames, channels, 1, 2)
+}
+
+pub(crate) fn float_wav_header(frames: u64, channels: u16) -> Result<[u8; 44], MediaError> {
+    header_of(frames, channels, 3, 4)
+}
+
+fn header_of(frames: u64, channels: u16, format: u16, width: u16) -> Result<[u8; 44], MediaError> {
+    let block = width * channels;
     let data_len = u32::try_from(frames * u64::from(block)).map_err(|_| {
         MediaError::invalid_config("the audio is longer than a WAV file can hold; trim it or use --encoder ffmpeg")
     })?;
@@ -142,12 +150,12 @@ pub(crate) fn wav_header(frames: u64, channels: u16) -> Result<[u8; 44], MediaEr
     header[4..8].copy_from_slice(&(36 + data_len).to_le_bytes());
     header[8..16].copy_from_slice(b"WAVEfmt ");
     header[16..20].copy_from_slice(&16u32.to_le_bytes());
-    header[20..22].copy_from_slice(&1u16.to_le_bytes());
+    header[20..22].copy_from_slice(&format.to_le_bytes());
     header[22..24].copy_from_slice(&channels.to_le_bytes());
     header[24..28].copy_from_slice(&MIX_RATE.to_le_bytes());
     header[28..32].copy_from_slice(&(MIX_RATE * u32::from(block)).to_le_bytes());
     header[32..34].copy_from_slice(&block.to_le_bytes());
-    header[34..36].copy_from_slice(&16u16.to_le_bytes());
+    header[34..36].copy_from_slice(&(8 * width).to_le_bytes());
     header[36..40].copy_from_slice(b"data");
     header[40..44].copy_from_slice(&data_len.to_le_bytes());
     Ok(header)

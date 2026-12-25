@@ -85,6 +85,147 @@ fn sound_job(dir: &Path, output: &str) -> RenderJob {
     RenderJob::new(dir.join("sound.tsx"), dir.join(output))
 }
 
+fn subtitle_scene(dir: &Path) {
+    sound_job(dir, "unused.mp4");
+    std::fs::write(dir.join("en.srt"), "1\n00:00:00,000 --> 00:00:00,500\nHello\n").expect("the SRT");
+    std::fs::write(dir.join("fr.vtt"), "WEBVTT\n\n00:00.000 --> 00:00.500\nBonjour\n").expect("the VTT");
+}
+
+fn render_cli(dir: &Path, output: &str, more: &[&str]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_supermotion"))
+        .current_dir(dir)
+        .args(["render", "sound.tsx", "--quiet", "-o", output])
+        .args(more)
+        .output()
+        .expect("the CLI runs")
+}
+
+fn rendered(dir: &Path, output: &str, more: &[&str]) -> PathBuf {
+    let run = render_cli(dir, output, more);
+    assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+    dir.join(output)
+}
+
+fn refusal(dir: &Path, output: &str, more: &[&str]) -> String {
+    let run = render_cli(dir, output, more);
+    assert!(!run.status.success(), "{output} {more:?} was accepted");
+    assert!(!dir.join(output).exists(), "{output} was written");
+    String::from_utf8_lossy(&run.stderr).into_owned()
+}
+
+fn subtitle_streams(path: &Path) -> Vec<String> {
+    let listed = Command::new(nsh_media::ffprobe_binary())
+        .args(["-v", "error", "-select_streams", "s", "-show_entries", "stream=codec_name:stream_tags=language"])
+        .args(["-of", "csv=p=0"])
+        .arg(path)
+        .output()
+        .expect("ffprobe runs");
+    String::from_utf8_lossy(&listed.stdout).lines().map(str::to_owned).collect()
+}
+
+fn picture_and_sound_hashes(path: &Path) -> String {
+    let hashed = Command::new(ffmpeg_binary())
+        .args(["-v", "error", "-i"])
+        .arg(path)
+        .args(["-map", "0:v", "-map", "0:a", "-c", "copy", "-f", "streamhash", "-"])
+        .output()
+        .expect("ffmpeg runs");
+    assert!(hashed.status.success(), "{}", String::from_utf8_lossy(&hashed.stderr));
+    String::from_utf8_lossy(&hashed.stdout).into_owned()
+}
+
+const TWO_TRACKS: [&str; 4] = ["--subtitles", "eng=en.srt", "--subtitles", "fra=fr.vtt"];
+
+#[test]
+fn subtitle_files_become_tracks_with_languages_and_two_renders_are_the_same_bytes() {
+    if !ffmpeg_lists("libx264") || !ffmpeg_lists("mov_text") {
+        return;
+    }
+    let dir = scratch("subtitles");
+    subtitle_scene(dir.path());
+    let plain = rendered(dir.path(), "plain.mp4", &[]);
+    let first = rendered(dir.path(), "first.mp4", &TWO_TRACKS);
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    let second = rendered(dir.path(), "second.mp4", &TWO_TRACKS);
+    assert_eq!(subtitle_streams(&first), ["mov_text,eng", "mov_text,fra"]);
+    assert_eq!(std::fs::read(&first).expect("first"), std::fs::read(&second).expect("second"));
+    assert_eq!(picture_and_sound_hashes(&first), picture_and_sound_hashes(&plain));
+    assert!(listing(dir.path()).iter().all(|name| !name.contains(".partial-")), "{:?}", listing(dir.path()));
+}
+
+#[test]
+fn each_container_takes_its_own_subtitle_format() {
+    let dir = scratch("subtitle-containers");
+    subtitle_scene(dir.path());
+    for (output, codec, encoder) in
+        [("out.mov", "mov_text", "libx264"), ("out.mkv", "subrip", "libx264"), ("out.webm", "webvtt", "libvpx-vp9")]
+    {
+        if !ffmpeg_lists(encoder) {
+            continue;
+        }
+        let first = rendered(dir.path(), output, &TWO_TRACKS);
+        assert_eq!(subtitle_streams(&first), [format!("{codec},eng"), format!("{codec},fra")], "{output}");
+        let again = rendered(dir.path(), &format!("again-{output}"), &TWO_TRACKS);
+        assert_eq!(std::fs::read(first).expect("first"), std::fs::read(again).expect("again"), "{output}");
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn the_native_encoder_output_also_takes_subtitles() {
+    if !ffmpeg_lists("mov_text") {
+        return;
+    }
+    let dir = scratch("subtitles-native");
+    subtitle_scene(dir.path());
+    let out = rendered(dir.path(), "native.mp4", &["--encoder", "native", "--subtitles", "eng=en.srt"]);
+    assert_eq!(subtitle_streams(&out), ["mov_text,eng"]);
+}
+
+#[test]
+fn subtitles_that_cannot_be_added_are_refused_before_anything_is_written() {
+    let dir = scratch("subtitle-refusals");
+    subtitle_scene(dir.path());
+    let one = ["--subtitles", "eng=en.srt"];
+    for output in ["out.gif", "out.wav"] {
+        let said = refusal(dir.path(), output, &one);
+        assert!(said.contains("subtitle tracks go into .mp4 or .mov, .webm and .mkv"), "{said}");
+    }
+    let said = refusal(dir.path(), "alpha.mov", &["--subtitles", "eng=en.srt", "--codec", "hevc-alpha"]);
+    assert!(said.contains("--subtitles cannot be used with hevc-alpha"), "{said}");
+    let said = refusal(dir.path(), "range.mp4", &["--subtitles", "eng=en.srt", "--frames", "0-3"]);
+    assert!(said.contains("--subtitles cannot be used with --frames"), "{said}");
+    for (value, expected) in [
+        ("en=en.srt", "three letters"),
+        ("en.srt", "eng=en.srt"),
+        ("eng=en.txt", ".srt or .vtt"),
+        ("eng=missing.srt", "missing.srt"),
+    ] {
+        let said = refusal(dir.path(), "bad.mp4", &["--subtitles", value]);
+        assert!(said.contains(expected), "{value}: {said}");
+    }
+    let run = Command::new(env!("CARGO_BIN_EXE_supermotion"))
+        .current_dir(dir.path())
+        .env("FFMPEG", dir.path().join("no-ffmpeg"))
+        .args(["render", "sound.tsx", "-o", "none.mp4", "--subtitles", "eng=en.srt"])
+        .output()
+        .expect("the CLI runs");
+    let said = String::from_utf8_lossy(&run.stderr);
+    assert!(said.contains("--subtitles needs ffmpeg (set FFMPEG)"), "{said}");
+}
+
+#[test]
+fn a_subtitle_file_ffmpeg_cannot_read_leaves_no_video_behind() {
+    if !ffmpeg_lists("libx264") {
+        return;
+    }
+    let dir = scratch("subtitle-broken");
+    subtitle_scene(dir.path());
+    std::fs::write(dir.path().join("broken.srt"), [0xff, 0x00, 0x13, 0x37]).expect("the file");
+    refusal(dir.path(), "out.mp4", &["--subtitles", "eng=broken.srt"]);
+    assert!(listing(dir.path()).iter().all(|name| !name.contains(".partial-")), "{:?}", listing(dir.path()));
+}
+
 #[test]
 fn every_nth_frame_is_written_and_named_by_its_composition_frame() {
     let dir = scratch("every");

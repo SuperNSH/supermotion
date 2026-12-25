@@ -6,7 +6,7 @@ use std::{
     time::SystemTime,
 };
 
-use nsh_media::{SFX, Sfx};
+use nsh_media::{EFFECTS_VERSION, Effects, SFX, Sfx, effected_wav};
 use nsh_render::decode_data_uri;
 use nsh_scene::{DisplayItem, DisplayList};
 
@@ -24,6 +24,21 @@ pub(crate) fn data_uri_file(uri: &str) -> Result<PathBuf, String> {
         let head = &bytes[..bytes.len().min(HEAD_BYTES)];
         let path = stem.with_extension(remote::extension(head, "", content_type));
         publish(&path, |file| file.write_all(&bytes).map_err(|error| error.to_string()))?;
+        Ok(path)
+    })
+}
+
+pub(crate) fn effected_file(source: &Path, stream: usize, effects: &Effects, tail: bool) -> Result<PathBuf, String> {
+    let failed = |error: std::io::Error| format!("reading {}: {error}", source.display());
+    let mut hasher = blake3::Hasher::new();
+    hasher.update_reader(std::fs::File::open(source).map_err(failed)?).map_err(failed)?;
+    hasher.update(format!("\n{stream} {tail} {EFFECTS_VERSION} {effects:?}").as_bytes());
+    made_once(hasher.finalize().to_hex().to_string(), |stem| {
+        let path = stem.with_extension("wav");
+        if !path.is_file() {
+            let wav = effected_wav(source, stream, effects, tail).map_err(|error| error.to_string())?;
+            publish(&path, |file| file.write_all(&wav).map_err(|error| error.to_string()))?;
+        }
         Ok(path)
     })
 }

@@ -1,5 +1,6 @@
 use std::{
     f64::consts::{FRAC_1_SQRT_2, PI},
+    ffi::OsString,
     path::{Path, PathBuf},
 };
 
@@ -8,11 +9,13 @@ use symphonia::core::audio::Channels;
 #[cfg(test)]
 use crate::Duck;
 use crate::{
-    AudioInput, LoopCurve, MediaError, USER_LOG_TARGET,
+    AudioInput, DecoderKill, LoopCurve, MAX_DECODE_SECONDS, MediaError, USER_LOG_TARGET,
     biquad::{Coefficients, StereoBiquad},
     duck::{Ducker, ducker_for, voice_spans},
+    ffmpeg_installed,
     loudness::{LoudnessMeasure, Meter, silent_mix},
     master::{Limiter, MASTER_RATE, declick},
+    read_ffmpeg,
     sound::{Packet, PacketDecoder, audio_failure},
     stretch::Stretch,
 };
@@ -438,6 +441,49 @@ impl Source {
             Self::Apple(source) => source.seconds,
         }
     }
+}
+
+pub(crate) fn decode_whole(path: &Path, stream: usize) -> Result<(Vec<[f64; 2]>, bool), MediaError> {
+    decode_capped(path, stream, u64::from(MAX_DECODE_SECONDS) * u64::from(MIX_RATE))
+}
+
+pub(crate) fn decode_capped(path: &Path, stream: usize, cap: u64) -> Result<(Vec<[f64; 2]>, bool), MediaError> {
+    let decoded = match decode_source(path, stream, cap) {
+        Err(error) if !matches!(error, MediaError::Io { .. }) && ffmpeg_installed() => {
+            decode_through_ffmpeg(path, stream, cap).map_err(|_| error)?
+        }
+        read => read?,
+    };
+    decoded.ok_or_else(|| {
+        audio_failure(path, &format!("is longer than {MAX_DECODE_SECONDS} seconds, too long for sound effects"))
+    })
+}
+
+type Decoded = Option<(Vec<[f64; 2]>, bool)>;
+
+fn decode_through_ffmpeg(path: &Path, stream: usize, cap: u64) -> Result<Decoded, MediaError> {
+    let dir = tempfile::tempdir().map_err(|error| MediaError::io("make a temporary folder", error))?;
+    let wav = dir.path().join("decoded.wav");
+    let map = format!("0:a:{stream}");
+    let mut args: Vec<OsString> = vec!["-i".into(), path.into(), "-map".into(), map.into()];
+    args.extend(["-c:a", "pcm_f32le", "-ar", "48000"].map(OsString::from));
+    args.push(wav.clone().into_os_string());
+    read_ffmpeg(args, &DecoderKill::default(), |_| true)?;
+    decode_source(&wav, 0, cap)
+}
+
+fn decode_source(path: &Path, stream: usize, cap: u64) -> Result<Decoded, MediaError> {
+    let mut source = Source::open(path, stream)?;
+    let mono = source.is_mono();
+    let gain = if mono { std::f64::consts::SQRT_2 } else { 1.0 };
+    let mut frames = Vec::new();
+    while let Some(frame) = source.frame(frames.len() as u64)? {
+        if frames.len() as u64 == cap {
+            return Ok(None);
+        }
+        frames.push(frame.map(|sample| f64::from(sample) * gain));
+    }
+    Ok(Some((frames, mono)))
 }
 
 struct FileSource {
@@ -1395,6 +1441,29 @@ pub(crate) mod tests {
             let difference = difference_db(&ours, &theirs);
             assert!(difference < -60.0, "{lowpass:?} {highpass:?}: {difference:.1} dB");
         }
+    }
+
+    #[test]
+    fn clips_with_effects_match_ffmpeg_to_60_decibels() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("noise.wav");
+        noise_wav(&path, 1.0, 0.4);
+        let effects = crate::Effects {
+            eq: vec![crate::EqBand { kind: crate::EqKind::HighShelf, hz: 3_000.0, gain_db: -6.0, q: 0.707 }],
+            compress: None,
+            reverb: Some(crate::Reverb { room: 0.4, damp: 0.5, mix: 0.2 }),
+        };
+        let wet = dir.path().join("wet.wav");
+        std::fs::write(&wet, crate::effected_wav(&path, 0, &effects, true).unwrap()).unwrap();
+        let input = clip(&wet);
+        let ours = mix_all(std::slice::from_ref(&input), 1.2);
+        let Some(theirs) = mix_with_ffmpeg(dir.path(), &[input], 1.2, None) else {
+            eprintln!("skipping: ffmpeg is not available");
+            return;
+        };
+        let shared = ours.len().min(theirs.len());
+        let difference = difference_db(&ours[..shared], &theirs[..shared]);
+        assert!(shared >= 2 * 48_000 && difference < -60.0, "{shared} samples, {difference:.1} dB");
     }
 
     #[test]
