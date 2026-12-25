@@ -553,3 +553,19 @@ fn a_tablet_frame_clips_content_taller_than_its_screen() {
     let below = image.at(image.width / 2, image.height - 20);
     assert!(below[1] < 150 || below[0] > 60, "the content spills below the tablet: {below:?}");
 }
+
+const ICON_BOX_LEFT: u32 = 60;
+const ICON_UNIT: u32 = 40;
+
+#[test]
+fn an_icon_path_is_traced_over_all_its_draw_frames() {
+    let drawn = |frame| {
+        let image = still_fixture("icons.tsx", "drawn-path", frame).expect("renders");
+        image.span_in(0..image.height, is_accent).map_or(0, |(_, right)| right - ICON_BOX_LEFT)
+    };
+    assert_eq!(drawn(0), 0);
+    let (early, half, done) = (drawn(4), drawn(12), drawn(40));
+    assert!((6 * ICON_UNIT..12 * ICON_UNIT).contains(&early), "a tenth of the frames draws {early} px");
+    assert!(half > early + 4 * ICON_UNIT && half < done, "{early} {half} {done}");
+    assert!((23 * ICON_UNIT..=24 * ICON_UNIT).contains(&done), "the whole line is drawn at the end: {done}");
+}

@@ -3,6 +3,7 @@ import { Canvas, Image, Path2D, Text, View, type CanvasRenderingContext2D, type 
 import { graphemes } from "./graphemes";
 import { ConfigContext, FrameContext, rootFrame, type VideoConfig } from "./host";
 import { Easing, spring, type SpringConfig } from "./math";
+import { parsePath, pathLength } from "./path";
 import { ambientStyle, toBlockTheme, useTheme } from "./styles";
 
 export type BlockTheme = {
@@ -704,6 +705,7 @@ export function Icon(props: IconProps) {
   const path = textOf("Icon", "path", props.path);
   const progress = () => (drawFrames > 0 ? ramp(parent.frame(), 0, drawFrames) : 1);
   let iconShape: Path2D | null = null;
+  let longestLine: number | null = null;
   return (
     <Canvas
       style={{ width: size, height: size, opacity: leave(parent.frame(), duration), ...props.style }}
@@ -721,8 +723,9 @@ export function Icon(props: IconProps) {
           context.fill(shape);
         } else {
           if (progress() < 1) {
-            context.setLineDash([4000, 4000]);
-            context.lineDashOffset = 4000 * (1 - progress());
+            const longest = (longestLine ??= Math.max(...parsePath(path).map((line) => pathLength([line]))));
+            context.setLineDash([longest, longest]);
+            context.lineDashOffset = longest * (1 - progress());
           }
           context.stroke(shape);
         }
