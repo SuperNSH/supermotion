@@ -539,6 +539,98 @@ function boil(who: string, functions: string, amount: number, size: number, seed
   ]);
 }
 
+function morphWgsl(axis: string, keep: "<" | ">", result: string): string {
+  return `
+fn F.run(uv: vec2f) -> vec4f {
+  let here = sample_content(uv);
+  var best = here;
+  for (var i = 1; i <= i32(ceil(U.radius)); i++) {
+    let offset = ${axis} * min(f32(i), U.radius) / nsh.size;
+    let after = sample_content(uv + offset);
+    if (after.a ${keep} best.a) {
+      best = after;
+    }
+    let before = sample_content(uv - offset);
+    if (before.a ${keep} best.a) {
+      best = before;
+    }
+  }
+  return ${result};
+}
+`;
+}
+
+const MAX_REACH = 64;
+
+function morph(who: string, radius: number, keep: "<" | ">", result: string): Effect {
+  const r = number(who, "radius", radius, 0, MAX_REACH);
+  const steps = ["vec2f(1.0, 0.0)", "vec2f(0.0, 1.0)"].map((axis) => ({
+    kind: "head" as const,
+    functions: morphWgsl(axis, keep, result),
+    fields: [field("radius", "f32", r)],
+  }));
+  return { steps };
+}
+
+const RING_WGSL = `
+fn F.ring(uv: vec2f, radius: f32) -> f32 {
+  let count = 4 * i32(ceil(max(16.0, 3.14159265 * radius) / 4.0));
+  var peak = 0.0;
+  for (var i = 0; i < count; i++) {
+    let a = 6.2831853 * f32(i) / f32(count);
+    peak = max(peak, sample_content(uv + vec2f(cos(a), sin(a)) * radius / nsh.size).a);
+  }
+  return peak;
+}
+
+fn F.under(c: vec4f, cover: f32) -> vec4f {
+  let below = U.color.a * cover * (1.0 - c.a);
+  return fx_unpremul(vec4f(c.rgb * c.a + U.color.rgb * below, c.a + below));
+}
+`;
+
+const OUTLINE_WGSL = `${RING_WGSL}
+fn F.run(uv: vec2f) -> vec4f {
+  let c = sample_content(uv);
+  if (c.a >= 1.0) {
+    return c;
+  }
+  var cover = 0.0;
+  if (U.width > 0.0) {
+    cover = c.a;
+  }
+  for (var r = U.width; r > 0.0 && cover < 1.0; r -= 2.0) {
+    cover = max(cover, F.ring(uv, r));
+  }
+  return F.under(c, cover);
+}
+`;
+
+const EDGE_GLOW_WGSL = `${RING_WGSL}
+fn F.run(uv: vec2f) -> vec4f {
+  let c = sample_content(uv);
+  if (c.a >= 1.0) {
+    return c;
+  }
+  var sum = 0.0;
+  var total = 0.0;
+  for (var i = 1; i <= i32(ceil(U.width)); i++) {
+    let r = min(f32(i), U.width);
+    let weight = U.width - r + 1.0;
+    sum += F.ring(uv, r) * weight;
+    total += weight;
+  }
+  return F.under(c, sum / max(total, 1.0));
+}
+`;
+
+function around(who: string, functions: string, width: number, color: string): Effect {
+  return wgsl("head", functions, [
+    field("width", "f32", number(who, "width", width, 0, MAX_REACH)),
+    field("color", "vec4f", colorOf(who, "color", color)),
+  ]);
+}
+
 function withSplitFields(source: string): string {
   const fields = "fx_split: f32, fx_split_side: f32,";
   const code = blankWgslComments(source);
@@ -614,6 +706,18 @@ export const Fx = {
     const who = "Fx.roughenEdges";
     const reach = number(who, "amount", amount, 0, 256);
     return boil(who, ROUGHEN_WGSL, reach, Math.max(reach * 2, 4), seed, 1);
+  },
+  grow(radius: number = 4): Effect {
+    return morph("Fx.grow", radius, ">", "best");
+  },
+  shrink(radius: number = 4): Effect {
+    return morph("Fx.shrink", radius, "<", "vec4f(here.rgb, best.a)");
+  },
+  outline({ width = 8, color = "#ffffff" }: { width?: number; color?: string } = {}): Effect {
+    return around("Fx.outline", OUTLINE_WGSL, width, color);
+  },
+  edgeGlow({ width = 24, color = "#ffffff" }: { width?: number; color?: string } = {}): Effect {
+    return around("Fx.edgeGlow", EDGE_GLOW_WGSL, width, color);
   },
   blur(radius: number = 4): Effect {
     const r = number("Fx.blur", "radius", radius, 0, 500);
