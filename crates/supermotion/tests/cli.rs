@@ -1554,6 +1554,38 @@ fn every_export_of_a_feature_module_is_in_a_reference_page() {
     }
 }
 
+#[test]
+fn every_export_an_eval_brief_names_exists() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let index = std::fs::read_to_string(root.join("tsx/index.tsx")).unwrap();
+    let (mut names, _) = exports(&index);
+    for module in index.lines().filter_map(|line| line.strip_prefix("export * from \"./")?.strip_suffix("\";")) {
+        let source = std::fs::read_to_string(root.join(format!("tsx/{module}.tsx")))
+            .or_else(|_| std::fs::read_to_string(root.join(format!("tsx/{module}.ts"))))
+            .unwrap();
+        names.extend(feature_exports(&source).into_iter().map(|(name, _)| name));
+    }
+
+    let mut briefs = 0;
+    for entry in std::fs::read_dir(root.join("skills/supermotion/evals")).expect("the eval briefs") {
+        let path = entry.unwrap().path();
+        if path.file_name().is_some_and(|name| name == "README.md") {
+            continue;
+        }
+        briefs += 1;
+        let brief = std::fs::read_to_string(&path).unwrap();
+        assert!(brief.contains("\n## Pass criteria\n"), "{path:?} has no pass criteria");
+        let uses = brief.lines().find_map(|line| line.strip_prefix("Uses: ")).unwrap_or_else(|| panic!("{path:?}"));
+        let listed = uses.split('`').skip(1).step_by(2);
+        let tagged = brief.split("`<").skip(1);
+        for span in listed.chain(tagged) {
+            let name = identifier(span.trim_start_matches('<'));
+            assert!(names.contains(&name), "{path:?} names `{name}`, which supermotion does not export");
+        }
+    }
+    assert_eq!(briefs, 5);
+}
+
 fn feature_exports(source: &str) -> Vec<(String, String)> {
     source
         .lines()
