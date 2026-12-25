@@ -3,9 +3,13 @@ use std::path::{Path, PathBuf};
 use supermotion::{FramesJob, Renderer, render_frames};
 
 fn frames(mesh: &str, workers: usize) -> Vec<Vec<u8>> {
+    drawn(mesh, workers).expect("renders")
+}
+
+fn drawn(mesh: &str, workers: usize) -> Result<Vec<Vec<u8>>, String> {
     let source = format!(
         r##"import {{ mount }} from "nsh";
-import {{ Composition, Light, Mesh, Scene3D, useCurrentFrame }} from "supermotion";
+import {{ Composition, Light, Mesh, Scene3D, sceneDesc, sceneTexture, useCurrentFrame }} from "supermotion";
 
 function Video() {{
   const frame = useCurrentFrame();
@@ -29,11 +33,11 @@ mount(() => <Composition id="Video" component={{Video}} width={{96}} height={{96
     job.composition = Some("Video".to_owned());
     job.renderer = Renderer::Cpu;
     job.concurrency = Some(workers);
-    render_frames(&job, |_| {}).expect("renders");
+    render_frames(&job, |_| {}).map_err(|error| format!("{error:?}"))?;
     let mut files: Vec<PathBuf> =
         std::fs::read_dir(out.path()).expect("the frames").map(|entry| entry.expect("a frame").path()).collect();
     files.sort();
-    files.iter().map(|path| decode(path)).collect()
+    Ok(files.iter().map(|path| decode(path)).collect())
 }
 
 fn decode(path: &Path) -> Vec<u8> {
@@ -63,4 +67,23 @@ fn fur_reaches_the_picture_from_tsx_at_any_worker_count() {
     assert_ne!(plain[0], furry[0]);
     assert_ne!(furry[0], furry[2]);
     assert_eq!(furry, frames(&ball("fur={{ length: 0.2, density: 32 }}"), 4));
+}
+
+#[test]
+fn a_fur_number_that_is_not_finite_is_an_error() {
+    for (fur, wanted) in [
+        ("length: NaN", "fur length"),
+        ("length: 0.2, density: NaN", "fur density"),
+        ("length: 0.2, shells: Infinity", "fur shells"),
+        ("length: 0.2, seed: NaN", "fur seed"),
+    ] {
+        let mesh = ball(&format!("fur={{{{ {fur} }}}}"));
+        let described = format!(
+            r##"<Mesh geometry="plane" material={{{{ map: sceneTexture(sceneDesc({{ camera: {{ position: [0, 0, 3], target: [0, 0, 0] }}, objects: [{{ kind: "mesh", geometry: "sphere", fur: {{ {fur} }} }}] }}), 64, 64) }}}} />"##
+        );
+        for scene in [mesh, described] {
+            let error = drawn(&scene, 1).err().unwrap_or_default();
+            assert!(error.contains(&format!("{wanted} must be a finite number")), "{fur}: {error}");
+        }
+    }
 }

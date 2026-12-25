@@ -804,6 +804,13 @@ function integer(component: string, prop: string, value: number): number {
   return value;
 }
 
+function furJson(component: string, fur: Fur3D): Fur3D {
+  for (const [name, value] of Object.entries(fur ?? {})) {
+    if (typeof value === "number") finite(component, `fur ${name}`, value);
+  }
+  return fur;
+}
+
 function shadowSampleCount(component: string, value: number): number {
   if (!(Number.isInteger(value) && value >= 0 && value <= 16)) {
     throw new Error(`${component}: shadowSamples must be a whole number from 0 to 16, got ${value}`);
@@ -1383,7 +1390,7 @@ function normalizeSceneDesc(desc: Scene3DDesc, size?: PictureSize): Record<strin
     Object.assign(out, modelPose(label, obj));
     if (obj.morphWeights !== undefined) out.morphWeights = morphWeightsJson(label, obj.morphWeights);
     if (obj.decals !== undefined) out.decals = decalsJson(label, obj.decals);
-    if (obj.fur !== undefined) out.fur = obj.fur;
+    if (obj.fur !== undefined) out.fur = furJson(label, obj.fur);
     if (obj.materialOverrides !== undefined) {
       const overrides = materialOverridesJson(label, obj.materialOverrides);
       if (overrides !== null) out.materialOverrides = overrides;
@@ -2757,7 +2764,7 @@ export function Mesh(props: MeshProps): null {
     const weights = values.src === undefined ? undefined : values.morphWeights;
     if (weights !== undefined) pose.morphWeights = morphWeightsJson(component, weights);
     if (values.decals !== undefined) pose.decals = decalsJson(component, values.decals);
-    if (values.fur !== undefined) pose.fur = values.fur;
+    if (values.fur !== undefined) pose.fur = furJson(component, values.fur);
     if (values.src !== undefined) Object.assign(pose, solveJson(component, values));
     const json = JSON.stringify({ nodeOverrides: null, ...pose }).slice(1, -1);
     if (baked === undefined) return json;
