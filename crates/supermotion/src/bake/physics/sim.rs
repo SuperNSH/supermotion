@@ -1,4 +1,5 @@
 use rapier3d::{
+    control::DynamicRayCastVehicleController,
     dynamics::{LockedAxes, MassProperties, MultibodyJointHandle, RigidBodyBuilder, RigidBodyHandle, RigidBodyType},
     geometry::{ColliderBuilder, SharedShape},
     math::{Pose, Rotation, Vector},
@@ -23,6 +24,7 @@ pub(super) struct Sim<'a> {
     held: Vec<(u64, usize)>,
     joints: Vec<usize>,
     hanging: Vec<Option<MultibodyJointHandle>>,
+    car: Option<DynamicRayCastVehicleController>,
     pub(super) contacts: Contacts,
     pub(super) step: u64,
 }
@@ -61,6 +63,7 @@ impl<'a> Sim<'a> {
             world,
             handles: vec![None; bodies.len()],
             hanging: vec![None; bodies.len()],
+            car: None,
             bodies,
             waiting,
             held,
@@ -78,8 +81,12 @@ impl<'a> Sim<'a> {
         while let Some((_, index)) = self.waiting.pop_if(|(due, _)| *due <= self.step) {
             let (group, _, body) = self.bodies[index];
             let pose = group.path.as_ref().map_or(body.pose, |path| path.at(self.frame_of(self.step)).0);
-            let driven =
-                self.scene.joints.iter().any(|joint| joint.motor.is_some() && (joint.a == index || joint.b == index));
+            let driven = self.scene.vehicle.as_ref().is_some_and(|vehicle| vehicle.chassis == index)
+                || self
+                    .scene
+                    .joints
+                    .iter()
+                    .any(|joint| joint.motor.is_some() && (joint.a == index || joint.b == index));
             let held = body.release > body.start;
             let (kind, velocity, spin) = if held {
                 (RigidBodyType::Fixed, Vector::ZERO, Vector::ZERO)
@@ -155,6 +162,7 @@ impl<'a> Sim<'a> {
             }
         }
         self.reach(next);
+        self.drive();
         self.contacts.before_step(&self.world);
         self.world.step();
         self.contacts.after_step(&self.world, self.step);
@@ -163,6 +171,22 @@ impl<'a> Sim<'a> {
             self.flatten();
         }
         Ok(())
+    }
+
+    fn drive(&mut self) {
+        let Some(vehicle) = &self.scene.vehicle else { return };
+        let Some(chassis) = self.handles[vehicle.chassis] else { return };
+        let frame = self.frame_of(self.step);
+        let car = self.car.get_or_insert_with(|| vehicle.controller(chassis));
+        vehicle.drive(car, &mut self.world, frame);
+    }
+
+    pub(super) fn wheels(&self) -> impl Iterator<Item = (usize, Pose)> {
+        let driven = self.scene.vehicle.as_ref().and_then(|vehicle| {
+            let chassis = self.world.bodies[self.handles[vehicle.chassis]?].position();
+            Some(vehicle.wheel_poses(chassis, self.car.as_ref()))
+        });
+        driven.into_iter().flatten().enumerate().map(|(wheel, pose)| (self.bodies.len() + wheel, pose))
     }
 
     fn reach(&mut self, frame: f64) {

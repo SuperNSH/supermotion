@@ -18,18 +18,20 @@ mod models;
 mod path;
 mod sim;
 mod space;
+mod vehicle;
 
 use joints::Joint;
 use models::Models;
 use path::Path;
 use sim::Sim;
 use space::Space;
+use vehicle::Vehicle;
 
 pub(super) const KIND: Kind = Kind { name: "physics", version: 1, inputs: models::inputs, run };
 
 const MAX_BODIES: usize = 10_000;
-const SCENE_FIELDS: [&str; 9] =
-    ["kind", "gravity", "stepsPerSecond", "ground", "walls", "plane", "bodies", "joints", "events"];
+const SCENE_FIELDS: [&str; 10] =
+    ["kind", "gravity", "stepsPerSecond", "ground", "walls", "plane", "bodies", "joints", "events", "vehicle"];
 const BODY_FIELDS: [&str; 14] = [
     "shape",
     "type",
@@ -57,6 +59,7 @@ struct Scene {
     joints: Vec<Joint>,
     groups: Vec<Group>,
     events: events::Settings,
+    vehicle: Option<Vehicle>,
 }
 
 struct Group {
@@ -95,7 +98,8 @@ fn refused(why: String) -> Error {
 
 fn run(job: &Job) -> Result<BakeData, Error> {
     let scene = scene(job.spec, &Models::new(job.spec, job.files)?)?;
-    let count: usize = scene.groups.iter().map(|group| group.bodies.len()).sum();
+    let wheels = scene.vehicle.as_ref().map_or(0, Vehicle::wheels);
+    let count: usize = scene.groups.iter().map(|group| group.bodies.len()).sum::<usize>() + wheels;
     let channels = scene.space.channels();
     if count as u64 * u64::from(job.frames) * u64::from(channels) * 4 > MAX_BYTES as u64 {
         return Err(refused(format!(
@@ -133,6 +137,18 @@ fn run(job: &Job) -> Result<BakeData, Error> {
         });
         first += items;
     }
+    if let Some(vehicle) = &scene.vehicle {
+        let start =
+            scene.groups.iter().flat_map(|group| &group.bodies).nth(vehicle.chassis).map_or(0, |body| body.start);
+        tracks.push(TrackData {
+            name: vehicle.track.clone(),
+            items: wheels as u32,
+            values: Values::Pose(poses.chunks(count).flat_map(|frame| &frame[first..]).flatten().copied().collect()),
+            names: vehicle.names().collect(),
+            scale: None,
+            start: (start > 0).then(|| vec![start; wheels]),
+        });
+    }
     Ok(BakeData {
         kind: KIND.name.to_owned(),
         frames: job.frames,
@@ -149,6 +165,10 @@ fn simulate(scene: &Scene, job: &Job) -> Result<(Vec<[f32; 7]>, events::Contacts
     let space = scene.space;
     let mut now: Vec<[f32; 7]> =
         sim.bodies.iter().map(|(_, _, body)| space.first_record(&body.pose, body.degrees)).collect();
+    if let Some(vehicle) = &scene.vehicle {
+        let wheels = vehicle.wheel_poses(&sim.bodies[vehicle.chassis].2.pose, None);
+        now.extend(wheels.map(|pose| space.record(&pose, &[0.0; 7])));
+    }
     let mut before = now.clone();
     let rate = f64::from(scene.rate);
     let mut records = Vec::with_capacity(now.len() * job.frames as usize);
@@ -162,6 +182,9 @@ fn simulate(scene: &Scene, job: &Job) -> Result<(Vec<[f32; 7]>, events::Contacts
             sim.advance()?;
             for found in sim.poses() {
                 let (index, pose) = found?;
+                now[index] = space.record(&pose, &now[index]);
+            }
+            for (index, pose) in sim.wheels() {
                 now[index] = space.record(&pose, &now[index]);
             }
         }
@@ -228,7 +251,11 @@ fn scene(spec: &Value, models: &Models) -> Result<Scene, Error> {
     let events = events::settings(fields.get("events"))?;
     let joints = joints::joints(fields.get("joints"), &groups, space)?;
     arm::check(&groups, &joints)?;
-    Ok(Scene { gravity, rate, ground, walls, space, joints, groups, events })
+    let vehicle = vehicle::vehicle(fields.get("vehicle"), &groups, space)?;
+    if vehicle.is_some() && groups.len() >= MAX_TRACKS {
+        return Err(refused(format!("{} body groups and a vehicle; the limit is {}", groups.len(), MAX_TRACKS - 1)));
+    }
+    Ok(Scene { gravity, rate, ground, walls, space, joints, groups, events, vehicle })
 }
 
 fn group(name: &str, value: &Value, space: Space, models: &Models) -> Result<Group, Error> {

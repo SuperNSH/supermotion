@@ -32,6 +32,8 @@ mod physics_tests;
 mod release_tests;
 #[cfg(test)]
 mod report_tests;
+#[cfg(test)]
+mod vehicle_tests;
 
 pub(crate) const BAKES: &str = "bakes";
 const MEMORY_BYTES: usize = 1 << 30;

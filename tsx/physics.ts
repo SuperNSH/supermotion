@@ -48,6 +48,12 @@ export type PhysicsJoint = Ends &
 
 export type PhysicsEvents = { minStrength?: number; limit?: number; cooldownFrames?: number };
 
+export type PhysicsVehicle = {
+  chassis: string;
+  wheels: { position: Vec3; radius: number }[];
+  throttle: { frame: number; value: number }[];
+};
+
 export type PhysicsOptions = {
   gravity?: Vec3;
   stepsPerSecond?: number;
@@ -57,6 +63,7 @@ export type PhysicsOptions = {
   bodies: Record<string, PhysicsBodies>;
   joints?: PhysicsJoint[];
   events?: PhysicsEvents;
+  vehicle?: PhysicsVehicle;
 };
 
 export function physics(options: PhysicsOptions): PhysicsOptions & { kind: "physics" } {

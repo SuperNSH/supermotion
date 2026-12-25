@@ -33,6 +33,7 @@ Units are metres and seconds, y is up. Each body group is one pose track with th
 | `type` | `dynamic` | Or `fixed`, or `kinematic`: one body that follows `path` and pushes others without being pushed. |
 | `path` | | Kinematic only, instead of `positions`, `rotations`, `velocity` and `spin`: `[{ frame, position, rotation? }]`, blended linearly and held at both ends. |
 | `joints` | `[]` | Ties between two bodies (below), 10,000 at most. |
+| `vehicle` | | Wheels and a throttle for one body (below). |
 | `positions` | required | One `[x, y, z]` or one per body. 10,000 bodies in all, in 64 body groups at most. |
 | `rotations`, `velocity`, `spin` | 0 | Degrees as in `Mesh`, m/s, degrees per second. One value or one per body. The solver caps speed at 400 m/s. |
 | `density`, `friction`, `restitution` | 1, 0.5, 0 | Where two surfaces touch, their values are averaged; the floor has 0.5 and 0. |
@@ -94,6 +95,29 @@ A `hit` event is the moment two things, at least one of them a body, start to pu
 ))}
 ```
 
+## Vehicles
+
+`vehicle` (a `PhysicsVehicle`) puts wheels on one box or other dynamic body and drives it: a car over bumps.
+
+```tsx
+bodies: { car: { shape: "box", size: [2, 0.4, 1.1], positions: [-4, 0.8, 0], density: 100 } },
+vehicle: {
+  chassis: "car",
+  wheels: [-0.75, 0.75].flatMap((x) => [-0.65, 0.65].map((z) => ({ position: [x, -0.1, z], radius: 0.3 }))),
+  throttle: [{ frame: 0, value: 0 }, { frame: 30, value: 2.5 }],
+},
+// in the component
+<Mesh geometry="cylinder" args={[0.3, 0.2]} instances={drive.instances("car.wheels", frame())} />
+```
+
+| Field | Notes |
+|---|---|
+| `chassis` | The name of a body group with one dynamic body. The car faces its +x. |
+| `wheels` | 1 to 16 of `{ position, radius }`. `position` is where the spring is fixed, from the chassis' centre in its own frame; unloaded, the wheel's middle hangs `radius` below it. |
+| `throttle` | `[{ frame, value }]`, blended linearly and held at both ends. `value` is the push in m/s², shared by all wheels; below 0 it drives backwards, and at 0 the car coasts. |
+
+The wheels are a pose track named after the chassis, `car.wheels`, that turns as they roll and suits a `cylinder` mesh. A wheel is a ray to whatever is under it, not a solid, so only the chassis bumps into things. There is no steering or brake, and flat scenes take no vehicle.
+
 ## Shattering
 
 `shatter` (`shatter({ width, height, pieces, seed, impact? })`, a `ShatterOptions`) returns a `ShatterPiece[]`: it cuts a card or pane into convex pieces that cover it exactly once. `pieces` is 1 to 1,000. The same arguments give the same pieces. `impact` is a point `[x, y]` on the card that the pieces crowd around.
@@ -129,4 +153,5 @@ For a flat card, draw one copy of the card per piece with `clipPath: piece.clipP
 - `examples/features/shatter.tsx` (a 3D pane hit by a ball, 75 frames, and a flat card, 45 frames) rendered on the CPU with equal frame hashes at 1 and 8 workers.
 - A scene that drops three copies of a small OBJ model onto the floor rendered 60 frames on the CPU with equal frame hashes at 1 and 8 workers.
 - `examples/features/ragdoll.tsx` (a ragdoll thrown down steps and an arm that follows a goal through crates) rendered 150 frames on the CPU with equal frame hashes at 1 and 8 workers.
+- `examples/features/vehicle.tsx` (a car driving over bumps into crates) rendered 120 frames on the CPU with equal frame hashes at 1 and 8 workers.
 - This was on macOS (Apple silicon). Equal results on Linux and Windows have not been checked.
