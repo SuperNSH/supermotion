@@ -427,3 +427,25 @@ fn a_gpu_motion_blur_resolves_its_sub_frames_into_the_native_encoders_pixel_buff
     assert_eq!(cpu_zero_copy, 0);
     assert_native_parity(&gpu_video, &cpu_video);
 }
+
+#[test]
+fn a_text_box_matches_between_the_renderers_and_for_any_painter_count() {
+    let dir = scratch("gpu-text-box");
+    let one = hashes_of("text-box.tsx", Renderer::Cpu, 1, dir.path());
+    assert_eq!(one, hashes_of("text-box.tsx", Renderer::Cpu, 4, dir.path()));
+    if !have_gpu() {
+        return;
+    }
+    let cpu = png_frames_of("text-box.tsx", Renderer::Cpu, dir.path());
+    let gpu = png_frames_of("text-box.tsx", Renderer::Gpu, dir.path());
+    assert_eq!((cpu.len(), gpu.len()), (4, 4));
+    for ((width, height, a), (_, _, b)) in cpu.iter().zip(&gpu) {
+        let channels = a.len() / (*width as usize * *height as usize);
+        let (db, similar) = (psnr(a, b), ssim(a, b, *width as usize, *height as usize, channels));
+        assert!(db >= 40.0 && similar >= 0.995, "{db:.2} dB, SSIM {similar:.5}");
+    }
+    assert_eq!(
+        hashes_of("text-box.tsx", Renderer::Gpu, 1, dir.path()),
+        hashes_of("text-box.tsx", Renderer::Gpu, 4, dir.path())
+    );
+}

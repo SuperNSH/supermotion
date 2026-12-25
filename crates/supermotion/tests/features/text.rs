@@ -478,3 +478,30 @@ fn a_text_animator_draws_the_same_frames_for_any_start_and_any_worker_count() {
     assert_eq!(one, hashes(4, None, "four"));
     assert_eq!(hashes(1, Some("40-40".parse().expect("a span")), "alone"), [one[40].clone()]);
 }
+
+fn red(picture: &Picture, x: usize, y: usize) -> bool {
+    let at = (y * picture.width + x) * 4;
+    picture.pixels[at] > 200 && picture.pixels[at + 1] < 60 && picture.pixels[at + 2] < 60
+}
+
+#[test]
+fn a_text_box_is_one_shape_that_hugs_each_line() {
+    let picture = still("textbox.tsx", json!({ "align": "left" }), 0);
+    let gap = (58..222).find(|&y| !red(&picture, 44, y));
+    assert_eq!(gap, None, "the box breaks between lines");
+    assert!(red(&picture, 300, 45) && red(&picture, 300, 234), "the long lines are not boxed");
+    assert!(!red(&picture, 300, 140), "the short line's box is as wide as its neighbours'");
+    assert!(!red(&picture, 44, 41), "the outer corner is not rounded");
+}
+
+#[test]
+fn a_centred_text_box_is_notched_on_both_sides_of_a_short_line() {
+    let picture = still("textbox.tsx", json!({ "align": "center" }), 0);
+    let span = |y: usize| {
+        let columns: Vec<usize> = (0..picture.width).filter(|&x| red(&picture, x, y)).collect();
+        (columns[0], columns[columns.len() - 1])
+    };
+    let (long, short) = (span(45), span(160));
+    assert!(short.0 > long.0 + 60 && short.1 + 60 < long.1, "rows span {long:?} and {short:?}");
+    assert!((short.0 - long.0).abs_diff(long.1 - short.1) <= 2, "the notches differ: {long:?} {short:?}");
+}

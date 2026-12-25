@@ -150,6 +150,7 @@ Layout and splitting run through the renderer's own font shaping so animated gly
 | `OutlineText` | `<OutlineText strokeColor strokeWidth color>text</OutlineText>` | Round-join stroked text behind fill. |
 | `GradientText` | `<GradientText colors angle? shift?>text</GradientText>` | Linear gradient fill (`shift` loops in pt/frame). |
 | `HighlightText` | `<HighlightText highlight delay? stagger? duration?>text</HighlightText>` | Sweeping highlight behind each word. |
+| `TextBox` | `<TextBox text maxWidth? radius? padding? background? ...font />` | One rounded shape that follows the width of each line, such as a caption highlight. `maxWidth` wraps the text and does not count `padding`. An empty line splits the shape. Default: white text on `rgba(0, 0, 0, 0.8)`. |
 | `UnderlineText` | `<UnderlineText lineColor thickness? offset? delay? stagger? duration?>text</UnderlineText>` | Left-to-right word underlines. |
 | `RollingText` | `<RollingText from to delay? stagger? duration? />` | Character-by-character vertical roll from `from` to `to`. |
 | `TextPath` | `<TextPath points\|d width height progress offset?>text</TextPath>` | Characters centred on a polyline (`points`) or any path (`d`: an SVG path string or `PathData`, such as `word().d` after `const word = useTextOutline({ text, fontSize })`). Give one of the two. `progress` accessor to animate; fails if text exceeds path length. |
