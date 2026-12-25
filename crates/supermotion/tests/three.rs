@@ -305,6 +305,15 @@ fn an_equirect_camera_puts_the_right_hand_side_three_quarters_across() {
 }
 
 #[test]
+fn an_equirect_size_must_be_two_to_one_in_points_and_may_round_in_pixels() {
+    let stage = Stage::new();
+    let frames = stage.render("volumes.tsx", "around", |job| job.scale = 0.333).expect("renders");
+    assert_eq!((frames[0].0, frames[0].1.len()), (43, 43 * 21 * 4));
+    let error = stage.render("volumes.tsx", "lopsided", |_| {}).expect_err("129x64 is not 2:1");
+    assert!(error.contains("width = 2 x height, not 129x64"), "{error}");
+}
+
+#[test]
 fn moving_god_rays_are_the_same_at_any_worker_count_and_from_any_start_frame() {
     let stage = Stage::new();
     let draw = |workers: usize, range: Option<(u32, u32)>| {

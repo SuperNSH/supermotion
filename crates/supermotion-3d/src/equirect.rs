@@ -16,7 +16,7 @@ const FACES: [[Vec3; 3]; 6] = [
 ];
 
 fn check(scene: &Scene, width: u32, height: u32) -> Result<()> {
-    if u64::from(width) != u64::from(height) * 2 {
+    if u64::from(width).abs_diff(u64::from(height) * 2) > 1 {
         return Err(Error::new(format!(
             "Scene3D: camera projection equirect needs width = 2 x height, not {width}x{height}"
         )));

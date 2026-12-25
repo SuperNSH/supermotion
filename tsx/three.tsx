@@ -1058,13 +1058,16 @@ function sensorHeightMm(component: string, camera: Camera3D, size: PictureSize):
   return (sensorWidth * size.height) / size.width;
 }
 
-function checkProjection(camera: Camera3D): void {
+function checkProjection(camera: Camera3D, size: PictureSize | undefined): void {
   if (camera.projection === undefined) return;
   if (camera.projection !== "equirect") {
     throw new Error(`camera: projection must be "equirect", got ${JSON.stringify(camera.projection)}`);
   }
   if (camera.fov !== undefined || camera.focalLength !== undefined || camera.orthoHeight !== undefined) {
     throw new Error("camera: projection equirect takes no fov, focalLength or orthoHeight");
+  }
+  if (size !== undefined && size.width !== 2 * size.height) {
+    throw new Error(`camera: projection equirect needs width = 2 x height, not ${size.width}x${size.height}`);
   }
 }
 
@@ -1090,7 +1093,7 @@ function cameraJson(component: string, camera: Camera3D | ModelCamera3D, size: P
     out.matrix = localMatrix(component, camera);
     return out;
   }
-  checkProjection(camera);
+  checkProjection(camera, size);
   const out: Record<string, unknown> = {
     position: vec3(component, "camera position", camera.position),
     target: vec3(component, "camera target", camera.target),

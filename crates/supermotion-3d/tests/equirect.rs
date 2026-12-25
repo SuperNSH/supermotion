@@ -95,6 +95,16 @@ fn a_matte_and_object_ids_keep_exact_values() -> Result<()> {
 }
 
 #[test]
+fn a_two_to_one_size_rounded_to_whole_pixels_still_renders() -> Result<()> {
+    let scene = scene("", FLAT, &markers())?;
+    for (width, height) in [(375, 188), (133, 67), (43, 21)] {
+        let image = render(&scene, width, height, 0)?;
+        assert_eq!(pixel(&image, width / 2, height / 2), [255, 0, 0, 255], "{width}x{height}");
+    }
+    Ok(())
+}
+
+#[test]
 fn what_would_seam_is_refused() {
     let refused = |camera: &str, fields: &str, size: (u32, u32)| {
         scene(camera, fields, &[])
@@ -103,8 +113,10 @@ fn what_would_seam_is_refused() {
             .map(|error| error.message().to_owned())
             .unwrap_or_default()
     };
-    let message = refused("", "", (100, 100));
-    assert!(message.contains("width = 2 x height"), "{message}");
+    for size in [(100, 100), (130, 64), (126, 64)] {
+        let message = refused("", "", size);
+        assert!(message.contains("width = 2 x height"), "{size:?}: {message}");
+    }
     let message = refused(r#","orthoHeight":2"#, "", (64, 32));
     assert!(message.contains("orthoHeight"), "{message}");
     for (fields, name) in [

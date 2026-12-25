@@ -117,7 +117,7 @@ The result is an ordinary image, so a `Layer` matte or a shader effect can read 
 <Scene3D width={3840} height={1920} camera={{ position: [0, 1.6, 0], target: [0, 1.6, -1], projection: "equirect" }}>
 ```
 
-- The picture is an equirectangular panorama: `target` is its centre, the left and right edges are the direction behind. `width` must be twice `height`.
+- The picture is an equirectangular panorama: `target` is its centre, the left and right edges are the direction behind. `width` must be twice `height`; a `--scale` that rounds the output one pixel off 2:1 still renders.
 - The scene is drawn six times, once per cube face, and the faces are joined on the CPU, also with the GPU renderer.
 - The render fails on `bloom`, `dof`, `ssao`, `godRays`, `motionBlur`, `post` `vignette`, `chromaticAberration` and `halation`, and the `normal` and `depth` outputs, which would show the face edges. `fov`, `focalLength`, `orthoHeight` and `projectToScreen` do not apply.
 - Sprites, lines, points, glass and mirrors are drawn per face and can show a seam.
