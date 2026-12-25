@@ -22,6 +22,7 @@ mod soft;
 #[cfg(test)]
 mod soft_tests;
 mod space;
+mod tear;
 mod wind;
 #[cfg(test)]
 mod wind_tests;
@@ -35,7 +36,7 @@ use space::Space;
 pub(super) const KIND: Kind = Kind { name: "physics", version: 1, inputs: |_| Vec::new(), run };
 
 const MAX_BODIES: usize = 10_000;
-const SCENE_FIELDS: [&str; 13] = [
+const SCENE_FIELDS: [&str; 14] = [
     "kind",
     "gravity",
     "stepsPerSecond",
@@ -47,6 +48,7 @@ const SCENE_FIELDS: [&str; 13] = [
     "cloth",
     "softRope",
     "jelly",
+    "balloon",
     "joints",
     "events",
 ];
@@ -128,7 +130,7 @@ fn run(job: &Job) -> Result<BakeData, Error> {
             MAX_BYTES >> 20
         )));
     }
-    let Motion { poses, points, faces, contacts } = simulate(&scene, job)?;
+    let Motion { poses, soft, contacts } = simulate(&scene, job)?;
     let mut events = contacts.events(&scene.events, scene.rate, job.fps, job.frames);
     for event in &mut events {
         event.position = scene.space.event_position(event.position);
@@ -157,34 +159,53 @@ fn run(job: &Job) -> Result<BakeData, Error> {
         });
         first += items;
     }
-    let mut first = 0;
-    for (soft, faces) in scene.soft.iter().zip(faces) {
-        let items = soft.particles();
-        let values = points.chunks(particles).flat_map(|frame| &frame[first..first + items]).flatten().copied();
+    for (soft, motion) in scene.soft.iter().zip(soft) {
         let track =
             |name, items, values| TrackData { name, items, values, names: Vec::new(), scale: None, start: None };
-        tracks.push(track(soft.name.clone(), items as u32, Values::Points(values.collect())));
+        let Surface { points, faces, .. } = motion;
+        let items = points.len() / job.frames as usize;
+        tracks.push(track(soft.name.clone(), items as u32, Values::Points(points.into_flattened())));
         if let Some(name) = soft.faces_name() {
-            tracks.push(track(name, faces.len() as u32, Values::Indices(faces.into_flattened())));
+            let held = if soft.tears { job.frames as usize } else { 1 };
+            let items = faces.len() / held;
+            tracks.push(track(name, items as u32, Values::Indices(faces.into_flattened())));
         }
-        first += items;
+    }
+    let tore = events.iter().any(|event| event.kind == events::TEAR);
+    let mut event_kinds = Vec::new();
+    let mut event_names = Vec::new();
+    if !events.is_empty() {
+        event_kinds.push("hit".to_owned());
+        event_names.extend(scene.groups.iter().flat_map(Group::names));
+    }
+    if tore {
+        event_kinds.push("tear".to_owned());
+        event_names.extend(scene.soft.iter().map(|soft| soft.name.clone()));
     }
     Ok(BakeData {
         kind: KIND.name.to_owned(),
         frames: job.frames,
         fps: job.fps,
         tracks,
-        event_kinds: if events.is_empty() { Vec::new() } else { vec!["hit".to_owned()] },
-        event_names: if events.is_empty() { Vec::new() } else { scene.groups.iter().flat_map(Group::names).collect() },
+        event_kinds,
+        event_names,
         events,
     })
 }
 
 struct Motion {
     poses: Vec<[f32; 7]>,
-    points: Vec<[f32; 3]>,
-    faces: Vec<Vec<[u32; 3]>>,
+    soft: Vec<Surface>,
     contacts: events::Contacts,
+}
+
+#[derive(Default)]
+struct Surface {
+    before: Vec<[f32; 3]>,
+    now: Vec<[f32; 3]>,
+    frames: Vec<Vec<[f32; 3]>>,
+    points: Vec<[f32; 3]>,
+    faces: Vec<[u32; 3]>,
 }
 
 fn simulate(scene: &Scene, job: &Job) -> Result<Motion, Error> {
@@ -193,12 +214,18 @@ fn simulate(scene: &Scene, job: &Job) -> Result<Motion, Error> {
     let mut now: Vec<[f32; 7]> =
         sim.bodies.iter().map(|(_, _, body)| space.first_record(&body.pose, body.degrees)).collect();
     let mut before = now.clone();
-    let faces = sim.faces();
-    let mut here: Vec<[f32; 3]> = sim.particles().collect::<Result<_, _>>()?;
-    let mut there = here.clone();
+    let mut soft = Vec::with_capacity(scene.soft.len());
+    for (index, thing) in scene.soft.iter().enumerate() {
+        let mut surface = Surface::default();
+        sim.particles(index, &mut surface.now)?;
+        surface.before.clone_from(&surface.now);
+        if !thing.tears {
+            surface.faces = sim.faces(index);
+        }
+        soft.push(surface);
+    }
     let rate = f64::from(scene.rate);
     let mut records = Vec::with_capacity(now.len() * job.frames as usize);
-    let mut points = Vec::with_capacity(here.len() * job.frames as usize);
     for frame in 0..job.frames {
         let at = f64::from(frame) * rate / job.fps;
         while sim.step < at.ceil() as u64 {
@@ -206,10 +233,13 @@ fn simulate(scene: &Scene, job: &Job) -> Result<Motion, Error> {
                 return Err(Error::Cancelled);
             }
             before.copy_from_slice(&now);
-            there.copy_from_slice(&here);
+            soft.iter_mut().for_each(|surface| surface.before.clone_from(&surface.now));
             sim.advance()?;
-            for (held, found) in here.iter_mut().zip(sim.particles()) {
-                *held = found?;
+            for (index, surface) in soft.iter_mut().enumerate() {
+                sim.particles(index, &mut surface.now)?;
+                for particle in surface.before.len()..surface.now.len() {
+                    surface.before.push(surface.before[sim.source(index, particle)]);
+                }
             }
             for found in sim.poses() {
                 let (index, pose) = found?;
@@ -217,24 +247,39 @@ fn simulate(scene: &Scene, job: &Job) -> Result<Motion, Error> {
             }
         }
         let past = sim.step as f64 - at;
-        if past > 0.0 && sim.step > 0 {
-            let t = (1.0 - past) as f32;
-            records.extend(before.iter().zip(&now).map(|(a, b)| match space.plane {
+        let part = (past > 0.0 && sim.step > 0).then_some((1.0 - past) as f32);
+        match part {
+            Some(t) => records.extend(before.iter().zip(&now).map(|(a, b)| match space.plane {
                 Some(_) => std::array::from_fn(|channel| a[channel] + (b[channel] - a[channel]) * t),
                 None => blend(*a, *b, t),
-            }));
-            points.extend(
-                there
+            })),
+            None => records.extend_from_slice(&now),
+        }
+        for (index, surface) in soft.iter_mut().enumerate() {
+            surface.frames.push(match part {
+                Some(t) => surface
+                    .before
                     .iter()
-                    .zip(&here)
-                    .map(|(a, b)| std::array::from_fn::<f32, 3, _>(|axis| a[axis] + (b[axis] - a[axis]) * t)),
-            );
-        } else {
-            records.extend_from_slice(&now);
-            points.extend_from_slice(&here);
+                    .zip(&surface.now)
+                    .map(|(a, b)| std::array::from_fn(|axis| a[axis] + (b[axis] - a[axis]) * t))
+                    .collect(),
+                None => surface.now.clone(),
+            });
+            if scene.soft[index].tears {
+                surface.faces.extend(sim.faces(index));
+            }
         }
     }
-    Ok(Motion { poses: records, points, faces, contacts: sim.contacts })
+    for (index, surface) in soft.iter_mut().enumerate() {
+        let total = surface.now.len();
+        for mut row in std::mem::take(&mut surface.frames) {
+            for particle in row.len()..total {
+                row.push(row[sim.source(index, particle)]);
+            }
+            surface.points.append(&mut row);
+        }
+    }
+    Ok(Motion { poses: records, soft, contacts: sim.contacts })
 }
 
 fn scene(spec: &Value) -> Result<Scene, Error> {

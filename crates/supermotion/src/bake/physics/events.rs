@@ -13,6 +13,8 @@ use super::{number, refused};
 use crate::Error;
 
 const MAX_LIMIT: u64 = 20_000;
+const HIT: u32 = 0;
+pub(super) const TEAR: u32 = 1;
 const FIELDS: [&str; 3] = ["minStrength", "limit", "cooldownFrames"];
 
 pub(super) struct Settings {
@@ -49,6 +51,7 @@ pub(super) fn settings(value: Option<&Value>) -> Result<Settings, Error> {
 
 struct Touch {
     step: u64,
+    kind: u32,
     delay: f64,
     pair: [u32; 2],
     a: Option<u32>,
@@ -156,6 +159,7 @@ impl Contacts {
         }
         Some(Touch {
             step,
+            kind: HIT,
             delay: (f64::from(contact.dist.max(0.0)) / f64::from(strength)).min(longest),
             pair: ids,
             a,
@@ -165,15 +169,31 @@ impl Contacts {
         })
     }
 
+    pub(super) fn tear(&mut self, step: u64, dt: f32, item: u32, strength: f32, position: Vector) {
+        let delay = f64::from(dt);
+        self.touches.push(Touch {
+            step,
+            kind: TEAR,
+            delay,
+            pair: [u32::MAX, item],
+            a: Some(item),
+            b: None,
+            strength,
+            position,
+        });
+    }
+
     pub(super) fn events(self, settings: &Settings, rate: u32, fps: f64, frames: u32) -> Vec<Event> {
         let mut touches = self.touches;
-        touches.sort_by_key(|touch| (touch.step, touch.a.is_none(), touch.a, touch.b.is_none(), touch.b, touch.pair));
+        touches.sort_by_key(|touch| {
+            (touch.step, touch.kind, touch.a.is_none(), touch.a, touch.b.is_none(), touch.b, touch.pair)
+        });
         let mut last = BTreeMap::new();
         let mut events = Vec::new();
         for touch in touches {
             let at = (touch.step as f64 / f64::from(rate) + touch.delay) * fps;
             let frame = at.floor() as u64;
-            if touch.strength < settings.min_strength || frame >= u64::from(frames) {
+            if touch.kind == HIT && touch.strength < settings.min_strength || frame >= u64::from(frames) {
                 continue;
             }
             if last.get(&touch.pair).is_some_and(|last| frame < last + settings.cooldown) {
@@ -183,7 +203,7 @@ impl Contacts {
             events.push(Event {
                 frame: frame as u32,
                 sub: (at - at.floor()) as f32,
-                kind: 0,
+                kind: touch.kind,
                 a: touch.a,
                 b: touch.b,
                 strength: touch.strength,

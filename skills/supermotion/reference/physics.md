@@ -1,6 +1,6 @@
 # Physics: Falling, Colliding and Jointed Bodies
 
-`physics()` simulates rigid bodies (objects that move and collide but do not bend) and soft ones (cloth, ropes, jellies) once, as a bake, and every frame reads the saved result. Declaring it on the composition and reading it with `useBake` are described under "Bakes" in [api.md](api.md). There is no tearing or shattering.
+`physics()` simulates rigid bodies (objects that move and collide but do not bend) and soft ones (cloth, ropes, jellies, balloons) once, as a bake, and every frame reads the saved result. Declaring it on the composition and reading it with `useBake` are described under "Bakes" in [api.md](api.md). Cloth can tear; there is no shattering.
 
 For a rope or cable that only has to hang and sway, use `catenary` ([three.md](three.md)), which needs no simulation.
 
@@ -99,7 +99,7 @@ A `hit` event is the moment two things, at least one of them a body, start to pu
 
 ## Soft bodies
 
-`cloth`, `softRope` and `jelly` sit beside `bodies` in `physics()`, each an object of named things. They are made of particles (points with mass), fall onto the ground, walls, rigid bodies and each other, and need a 3D scene. They are all there from frame 0.
+`cloth`, `softRope`, `jelly` and `balloon` sit beside `bodies` in `physics()`, each an object of named things. They are made of particles (points with mass), fall onto the ground, walls, rigid bodies and each other, and need a 3D scene. They are all there from frame 0.
 
 ```tsx
 bakes={() => ({
@@ -120,21 +120,25 @@ bakes={() => ({
 | `cloth` | `size: [w, h]`, `position` (centre), `rotation`. Unturned it stands facing +Z, as a plane mesh does; `rotation: [-90, 0, 0]` lays it flat. | `[20, 20]` | points `name`, triangles `name.faces` |
 | `softRope` | `from`, `to` | `20` | points `name`, in order from `from` to `to` |
 | `jelly` | `size: [x, y, z]`, `position` (centre), `rotation` | `[3, 3, 3]` | points `name`, outer triangles `name.faces` |
+| `balloon` | `radius`, `position` (centre) | One number from 1 to 4, default 2: 42, 162, 642 or 2562 particles | points `name`, triangles `name.faces` |
 
 | Field | Default | Notes |
 |---|---|---|
-| `density` | 1 | kg per square metre of cloth, per metre of rope, per cubic metre of jelly. |
+| `density` | 1 | kg per square metre of cloth or balloon skin, per metre of rope, per cubic metre of jelly. |
 | `friction` | 0.5 | |
 | `stiffness` | 30, jelly 4 | Spring frequency in Hz; lower is stretchier and wobblier. |
 | `damping` | 1, jelly 0.2 | 0 keeps wobbling; 1 stops at once. It does not slow a swing. |
-| `thickness` (cloth, jelly), `radius` (rope) | 0.02 | How far other things are kept from a particle, in metres. |
+| `pressure` (balloon) | 1 | The volume it holds, as a multiple of the sphere of `radius`: 1.5 swells it, 0.5 leaves it soft and flat. |
+| `tearStrain` (cloth) | none | How far a thread may stretch before it snaps: 0.4 is 40% longer than at rest. |
+| `thickness` (cloth, jelly, balloon), `radius` (rope) | 0.02 | How far other things are kept from a particle, in metres. |
 | `pins` | `[]` | Particles that never move. |
 | `attach` | `[]` | `{ point, to }`: ties particles to a rigid body, from the moment it starts, keeping the offset they have then. Attach to a `kinematic` body to move an edge. |
 
-A particle in `pins` or `attach` is named by a side or given as a number. Cloth sides are `top`, `bottom`, `left`, `right`, `topLeft`, `topRight`, `bottomLeft` and `bottomRight` (before `rotation`); rope ends are `start` and `end`; jelly faces are `top`, `bottom`, `left`, `right`, `front` and `back`. Cloth particle numbers run down each column, then left to right: `column * (rows + 1) + row`, which is also the order to write `uvs` in.
+A particle in `pins` or `attach` is named by a side or given as a number. Cloth sides are `top`, `bottom`, `left`, `right`, `topLeft`, `topRight`, `bottomLeft` and `bottomRight` (before `rotation`); rope ends are `start` and `end`; jelly faces are `top`, `bottom`, `left`, `right`, `front` and `back`; a balloon has `top` and `bottom`, its highest and lowest particle. Cloth particle numbers run down each column, then left to right: `column * (rows + 1) + row`, which is also the order to write `uvs` in.
 
 - An attached particle still collides with its body, so end a rope at the body's surface rather than its centre.
-- A cloth does not collide with itself, and nothing here tears.
+- A cloth does not collide with itself. Only cloth tears.
+- A balloon is a skin that holds its volume. It does not float: it falls like a beach ball.
 - Soft bodies make no `hit` events, including a rigid body striking one.
 - 10,000 particles in all. A 40 by 40 cloth took 3.7 s to simulate 3 s in an unoptimised build on an M3 Max.
 
@@ -148,10 +152,31 @@ const cord = room.useTrack("cord");
 }}
 ```
 
-The types are `PhysicsCloth`, `PhysicsClothPoint`, `PhysicsRope`, `PhysicsJelly` and `PhysicsAttachment`.
+The types are `PhysicsCloth`, `PhysicsClothPoint`, `PhysicsRope`, `PhysicsJelly`, `PhysicsBalloon` and `PhysicsAttachment`.
+
+## Tearing
+
+With `tearStrain` a cloth splits where it is pulled too far, for instance by a `kinematic` body it is attached to.
+
+```tsx
+cloth: { banner: { size: [1.6, 2], position: [0, 1.5, 0], segments: [16, 20], tearStrain: 0.35, pins: ["top"],
+  attach: [{ point: "bottom", to: "puller" }] } }
+// in the component
+{room.events({ kind: "tear" }).map((tear) => (
+  <Sequence from={tear.frame}><Audio src="rip.wav" /></Sequence>
+))}
+```
+
+- Draw it as any cloth. `name.faces` then changes from frame to frame, with the same number of triangles throughout.
+- The points track holds the grid's particles first, then one for every split. Before its split a spare one sits on the particle it came from.
+- The number of points depends on what tore, so leave `uvs` and `colors` off a torn cloth.
+- A `tear` event has the cloth's name as `a`, no `b`, the speed in m/s of the fastest split particle as `strength`, and the middle of the split as `position`. `cooldownFrames` merges a running crack into one event and `limit` counts tears with hits; `minStrength` does not apply to them.
+- Pinned particles never split.
+- A body overlapping the cloth at the start can push hard enough to tear it at once: leave a gap between them.
 
 ## What was run
 
+- `physics-tear` in `examples/features/physics.tsx` (a banner pulled apart and a balloon) rendered 90 frames on the CPU with equal frame hashes at 1 and 8 workers.
 - `physics-wind` in `examples/features/physics.tsx` (a flag, a rope and two light balls in a gusty wind) rendered 120 frames on the CPU with equal frame hashes at 1 and 8 workers.
 - `physics-soft` in `examples/features/physics.tsx` (a curtain on a moving rod, a rope with a weight, a jelly cube) rendered 120 frames on the CPU with equal frame hashes at 1 and 8 workers.
 

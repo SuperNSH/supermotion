@@ -73,6 +73,7 @@ export type PhysicsCloth = Soft<PhysicsClothPoint> & {
   rotation?: Vec3;
   segments?: [number, number];
   thickness?: number;
+  tearStrain?: number;
 };
 
 export type PhysicsRope = Soft<"start" | "end"> & { from: Vec3; to: Vec3; segments?: number; radius?: number };
@@ -83,6 +84,14 @@ export type PhysicsJelly = Soft<"top" | "bottom" | "left" | "right" | "front" | 
   rotation?: Vec3;
   segments?: Vec3;
   thickness?: number;
+};
+
+export type PhysicsBalloon = Soft<"top" | "bottom"> & {
+  radius: number;
+  position: Vec3;
+  segments?: number;
+  thickness?: number;
+  pressure?: number;
 };
 
 export type PhysicsOptions = {
@@ -96,6 +105,7 @@ export type PhysicsOptions = {
   cloth?: Record<string, PhysicsCloth>;
   softRope?: Record<string, PhysicsRope>;
   jelly?: Record<string, PhysicsJelly>;
+  balloon?: Record<string, PhysicsBalloon>;
   joints?: PhysicsJoint[];
   events?: PhysicsEvents;
 };

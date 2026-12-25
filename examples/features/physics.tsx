@@ -187,6 +187,53 @@ function Breeze() {
   );
 }
 
+const rip: PhysicsOptions = {
+  ground: true,
+  bodies: {
+    puller: {
+      shape: "box",
+      size: [1.7, 0.1, 0.1],
+      type: "kinematic",
+      path: [{ frame: 0, position: [-1, 0.4, 0] }, { frame: 20, position: [-1, 0.4, 0] }, { frame: 80, position: [-1, 0.05, 1.6] }],
+    },
+  },
+  cloth: {
+    banner: {
+      size: [1.6, 2],
+      position: [-1, 1.5, 0],
+      segments: [16, 20],
+      tearStrain: 0.35,
+      pins: ["top"],
+      attach: [{ point: "bottom", to: "puller" }],
+    },
+  },
+  balloon: { ball: { radius: 0.5, position: [1.3, 2.2, 0], pressure: 1.2 } },
+};
+
+function Rip() {
+  const hall = useBake("hall");
+  const frame = useCurrentFrame();
+  return (
+    <AbsoluteFill style={{ backgroundColor: "#0b1120" }}>
+      <Scene3D width={1280} height={720} camera={{ position: [2.2, 2.2, 5], target: [0, 1.2, 0], fov: 45 }} environment="studio">
+        <Light type="directional" position={[3, 6, 4]} intensity={1.4} />
+        <Mesh geometry="plane" args={[60, 60]} rotation={[-90, 0, 0]} material={{ color: "#1e293b", roughness: 0.9 }} />
+        <Mesh geometry="box" args={[1.7, 0.1, 0.1]} baked={() => hall.transform("puller", 0, frame())} material={{ color: "#64748b" }} />
+        <CustomMesh3D
+          positions={() => hall.points("banner", frame())}
+          indices={hall.indices("banner.faces")}
+          material={{ color: "#f87171", roughness: 0.8, doubleSided: true }}
+        />
+        <CustomMesh3D
+          positions={() => hall.points("ball", frame())}
+          indices={hall.indices("ball.faces")}
+          material={{ color: "#38bdf8", roughness: 0.3 }}
+        />
+      </Scene3D>
+    </AbsoluteFill>
+  );
+}
+
 function Soft() {
   const room = useBake("room");
   const cord = room.useTrack("cord");
@@ -223,6 +270,7 @@ mount(() => (
     <Composition id="physics" width={1280} height={720} fps={30} durationInFrames={150} component={Toys} bakes={{ toys: physics(scene) }} />
     <Composition id="physics-flat" width={1280} height={720} fps={30} durationInFrames={90} component={Pit} bakes={{ pit: physics(pit) }} />
     <Composition id="physics-soft" width={1280} height={720} fps={30} durationInFrames={120} component={Soft} bakes={{ room: physics(soft) }} />
+    <Composition id="physics-tear" width={1280} height={720} fps={30} durationInFrames={90} component={Rip} bakes={{ hall: physics(rip) }} />
     <Composition id="physics-wind" width={1280} height={720} fps={30} durationInFrames={120} component={Breeze} bakes={{ air: physics(breeze) }} />
   </>
 ));

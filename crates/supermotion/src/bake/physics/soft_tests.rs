@@ -269,3 +269,99 @@ fn a_soft_body_that_cannot_be_simulated_says_why() {
         assert_eq!(message, format!("ERR_MOTION_INVALID: physics: {why}"));
     }
 }
+
+fn pulled_strip(extra: Value) -> Value {
+    let mut spec = json!({
+        "bodies": { "puller": { "shape": "box", "size": [0.6, 0.05, 0.05], "type": "kinematic", "path": [
+            { "frame": 0, "position": [0, 0.8, 0] },
+            { "frame": 45, "position": [0, -0.7, 0] } ] } },
+        "cloth": { "strip": { "size": [0.4, 2], "position": [0, 2, 0], "segments": [4, 20], "pins": ["top"],
+            "attach": [{ "point": "bottom", "to": "puller" }] } },
+    });
+    spec["cloth"]["strip"].as_object_mut().expect("a strip").extend(extra.as_object().expect("fields").clone());
+    spec
+}
+
+#[test]
+fn a_pulled_strip_tears_once_at_the_same_frame_on_every_system() {
+    let spec = pulled_strip(json!({ "tearStrain": 0.4 }));
+    let (bake, file) = bake(spec.clone(), 60).expect("bakes");
+    assert_eq!(self::bake(spec, 60).expect("bakes").1, file, "two runs on one machine");
+    let tears: Vec<_> =
+        bake.events().iter().filter(|event| bake.event_kinds()[event.kind as usize] == "tear").collect();
+    assert_eq!(tears.len(), 1, "{tears:?}");
+    assert_eq!(tears[0].frame, 21, "the tear frame");
+    assert_eq!(bake.event_names()[tears[0].a.expect("the strip") as usize], "strip");
+    assert_eq!(tears[0].b, None);
+    assert!(tears[0].strength > 0.0);
+
+    let strip = bake.track("strip").expect("a track");
+    assert!(strip.items > 105, "no particle was split: {}", strip.items);
+    let faces = bake.track("strip.faces").expect("a track");
+    assert_eq!(faces.items, 160);
+    let (first, last) = (bake.indices(faces, 0), bake.indices(faces, 59));
+    assert!(first.iter().flatten().all(|corner| *corner < 105));
+    assert!(last.iter().flatten().any(|corner| *corner >= 105));
+
+    let at = points(&bake, "strip", 59);
+    let before = tears[0].frame.saturating_sub(1);
+    for (spare, point) in points(&bake, "strip", before).iter().enumerate().skip(105) {
+        assert!(points(&bake, "strip", before)[..105].contains(point), "spare {spare} sits on its source");
+    }
+    let longest = last
+        .iter()
+        .flat_map(|[a, b, c]| [(a, b), (b, c), (c, a)])
+        .map(|(a, b)| distance(at[*a as usize], at[*b as usize]))
+        .fold(0.0, f32::max);
+    assert!(longest < 0.3, "a torn strip has no stretched triangle left: {longest}");
+    assert!(distance(at[20], [-0.2, -0.5, 0.0]) < 0.05, "the torn end still follows the puller: {:?}", at[20]);
+    assert_eq!(
+        blake3::hash(&file).to_hex().as_str(),
+        "9c36d076e226d6be49c82455b3f47f9b4ea46c5cffe817c70ef88bf484a505b3"
+    );
+}
+
+#[test]
+fn a_strip_without_tear_strain_only_stretches() {
+    let bake = soft(pulled_strip(json!({})), 60);
+    assert!(bake.events().is_empty());
+    assert_eq!(bake.track("strip").expect("a track").items, 105);
+    let message = self::bake(pulled_strip(json!({ "tearStrain": 0 })), 1).expect_err("refused").to_string();
+    assert_eq!(message, "ERR_MOTION_INVALID: physics: cloth.strip.tearStrain must be above 0, got 0");
+}
+
+#[test]
+fn a_balloon_keeps_its_shape_and_pressure_swells_it() {
+    let ball = |pressure: f32| {
+        soft(
+            json!({ "ground": true, "balloon": { "b": {
+                "radius": 0.5, "position": [0, 1.2, 0], "pressure": pressure } } }),
+            90,
+        )
+    };
+    let (normal, pumped) = (ball(1.0), ball(1.5));
+    let size = |bake: &Bake, frame| volume(&points(bake, "b", frame), &faces(bake, "b.faces"));
+    let start = size(&normal, 0);
+    assert!((0.45..0.53).contains(&start), "outward faces enclose the sphere, got {start}");
+    assert_eq!(points(&normal, "b", 0).len(), 162);
+    assert!((size(&normal, 89) / start - 1.0).abs() < 0.15, "{}", size(&normal, 89));
+    assert!(size(&pumped, 89) / start > 1.3, "{}", size(&pumped, 89));
+    let at = points(&normal, "b", 89);
+    assert!(lowest(&at).abs() < 0.05, "it lands on the ground: {}", lowest(&at));
+    assert!(highest(&at) > 0.8, "it does not collapse: {}", highest(&at));
+}
+
+#[test]
+fn a_balloon_hangs_by_its_bottom() {
+    let bake = soft(
+        json!({
+            "bodies": { "hand": { "shape": "sphere", "radius": 0.02, "type": "fixed", "positions": [0, 1.7, 0] } },
+            "balloon": { "b": { "radius": 0.3, "position": [0, 2, 0], "attach": [{ "point": "bottom", "to": "hand" }] } },
+        }),
+        60,
+    );
+    let start = points(&bake, "b", 0);
+    let bottom = (0..start.len()).min_by(|&a, &b| start[a][1].total_cmp(&start[b][1])).expect("a particle");
+    let at = points(&bake, "b", 59);
+    assert!(distance(at[bottom], start[bottom]) < 0.05, "{:?}", at[bottom]);
+}

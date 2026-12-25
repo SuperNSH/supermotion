@@ -8,7 +8,7 @@ use serde_json::{Map, Value};
 use super::{Group, above_zero, joints, refused, space, space::Space, vector};
 use crate::Error;
 
-const KINDS: [Kind; 3] = [Kind::Cloth, Kind::Rope, Kind::Jelly];
+const KINDS: [Kind; 4] = [Kind::Cloth, Kind::Rope, Kind::Jelly, Kind::Balloon];
 const MAX_PARTICLES: u64 = 10_000;
 const MAX_SEGMENTS: u64 = 200;
 const SHARED_FIELDS: [&str; 7] = ["density", "friction", "stiffness", "damping", "drag", "pins", "attach"];
@@ -19,6 +19,7 @@ pub(super) enum Kind {
     Cloth,
     Rope,
     Jelly,
+    Balloon,
 }
 
 impl Kind {
@@ -27,14 +28,16 @@ impl Kind {
             Self::Cloth => "cloth",
             Self::Rope => "softRope",
             Self::Jelly => "jelly",
+            Self::Balloon => "balloon",
         }
     }
 
     fn own_fields(self) -> &'static [&'static str] {
         match self {
-            Self::Cloth => &["size", "position", "rotation", "segments", "thickness"],
+            Self::Cloth => &["size", "position", "rotation", "segments", "thickness", "tearStrain"],
             Self::Rope => &["from", "to", "segments", "radius"],
             Self::Jelly => &["size", "position", "rotation", "segments", "thickness"],
+            Self::Balloon => &["radius", "position", "segments", "thickness", "pressure"],
         }
     }
 
@@ -61,6 +64,7 @@ impl Kind {
                 ("front", [None, None, HIGH]),
                 ("back", [None, None, LOW]),
             ],
+            Self::Balloon => &[("top", [None, HIGH, None]), ("bottom", [None, LOW, None])],
         }
     }
 }
@@ -71,6 +75,7 @@ pub(super) struct Soft {
     pub(super) builder: SoftBodyBuilder,
     pub(super) attached: Vec<(u32, usize)>,
     pub(super) drag: f32,
+    pub(super) tears: bool,
 }
 
 impl Soft {
@@ -123,6 +128,7 @@ fn plural(kind: Kind) -> &'static str {
         Kind::Cloth => "cloths",
         Kind::Rope => "ropes",
         Kind::Jelly => "jellies",
+        Kind::Balloon => "balloons",
     }
 }
 
@@ -202,14 +208,32 @@ fn one(name: &str, kind: Kind, value: &Value, groups: &[Group], particles: &mut 
             builder.positions.iter_mut().for_each(|position| *position = centre + turn * *position);
             (builder, dims, size.x * size.y * size.z)
         }
+        Kind::Balloon => {
+            let radius = above_zero(&format!("{at}.radius"), fields.get("radius"))?;
+            let halvings = match fields.get("segments") {
+                None => 2,
+                Some(value) => value
+                    .as_u64()
+                    .filter(|halvings| (1..=4).contains(halvings))
+                    .ok_or_else(|| refused(format!("{at}.segments must be a whole number from 1 to 4, got {value}")))?,
+            };
+            let dims = add([10 * 4u64.pow(halvings as u32) + 2, 1, 1])?;
+            let builder = SoftBodyBuilder::sphere(point("position")?, radius, halvings as usize)
+                .volume_factor(amount("pressure", 1.0)?)
+                .particle_radius(amount("thickness", THICKNESS)?);
+            (builder, dims, 4.0 * std::f32::consts::PI * radius * radius)
+        }
     };
     let (stiffness, damping) = if kind == Kind::Jelly { (4.0, 0.2) } else { (30.0, 1.0) };
     let (stiffness, damping) = (amount("stiffness", stiffness)?, from_zero("damping", damping)?);
     let firm = SpringCoefficients::new(stiffness, damping);
+    let tear =
+        fields.get("tearStrain").map(|value| above_zero(&format!("{at}.tearStrain"), Some(value))).transpose()?;
     let limp = SpringCoefficients::new(stiffness / 3.0, damping);
     let mut builder = builder.mass(amount("density", 1.0)? * measure).material(SoftBodyMaterial {
         bend_softness: limp,
         shape_matching_softness: limp,
+        tear_strain: tear,
         ..SoftBodyMaterial::uniform(firm)
     });
     builder.collider_template = Some(ColliderBuilder::ball(0.05).density(0.0).friction(from_zero("friction", 0.5)?));
@@ -220,7 +244,8 @@ fn one(name: &str, kind: Kind, value: &Value, groups: &[Group], particles: &mut 
         }
     };
     for (index, value) in entries("pins")?.iter().enumerate() {
-        builder.pinned.extend(picked(&format!("{at}.pins[{index}]"), kind, dims, value)?);
+        let pinned = picked(&format!("{at}.pins[{index}]"), kind, dims, &builder.positions, value)?;
+        builder.pinned.extend(pinned);
     }
     let mut attached = Vec::new();
     for (index, value) in entries("attach")?.iter().enumerate() {
@@ -230,11 +255,11 @@ fn one(name: &str, kind: Kind, value: &Value, groups: &[Group], particles: &mut 
             .filter(|fields| fields.keys().all(|field| field == "point" || field == "to"))
             .ok_or_else(|| refused(format!("{at} must be {{ point, to }}, got {value}")))?;
         let value = fields.get("point").ok_or_else(|| refused(format!("{at}.point is missing")))?;
-        let particles = picked(&format!("{at}.point"), kind, dims, value)?;
+        let particles = picked(&format!("{at}.point"), kind, dims, &builder.positions, value)?;
         let (body, _) = joints::body(&at, "to", fields, groups)?;
         attached.extend(particles.into_iter().map(|particle| (particle, body)));
     }
-    Ok(Soft { kind, name: name.to_owned(), builder, attached, drag: from_zero("drag", 1.0)? })
+    Ok(Soft { kind, name: name.to_owned(), builder, attached, drag: from_zero("drag", 1.0)?, tears: tear.is_some() })
 }
 
 fn sides<const N: usize>(at: &str, fields: &Map<String, Value>, many: &str) -> Result<[f32; N], Error> {
@@ -267,7 +292,7 @@ fn segments<const N: usize>(
         })
 }
 
-fn picked(at: &str, kind: Kind, dims: [usize; 3], value: &Value) -> Result<Vec<u32>, Error> {
+fn picked(at: &str, kind: Kind, dims: [usize; 3], rest: &[Vector], value: &Value) -> Result<Vec<u32>, Error> {
     let total: usize = dims.iter().product();
     if let Some(particle) = value.as_u64().filter(|particle| *particle < total as u64) {
         return Ok(vec![particle as u32]);
@@ -281,6 +306,12 @@ fn picked(at: &str, kind: Kind, dims: [usize; 3], value: &Value) -> Result<Vec<u
             names.join(", ")
         )));
     };
+    if kind == Kind::Balloon {
+        let heights = rest.iter().map(|position| position.y);
+        let end =
+            if side[1] == Some(true) { heights.fold(f32::MIN, f32::max) } else { heights.fold(f32::MAX, f32::min) };
+        return Ok((0..).zip(rest).filter(|(_, position)| position.y == end).map(|(particle, _)| particle).collect());
+    }
     Ok((0..total)
         .filter(|particle| {
             let place = [particle / dims[2] / dims[1], particle / dims[2] % dims[1], particle % dims[2]];
