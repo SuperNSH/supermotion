@@ -415,14 +415,23 @@ mount(() => <Composition id="path" width={200} height={200} fps={30} durationInF
 }
 
 #[test]
-fn a_matte_object_without_a_picture_names_its_keys() {
-    for (matte, keys) in [
+fn a_matte_object_with_a_wrong_key_or_no_picture_names_it() {
+    let needs = |keys: &str| format!("matte needs element, src or gradient, got {keys}");
+    let unknown =
+        |key: &str| format!("unknown matte key \"{key}\"; supported: element, src, gradient, mode, invert, fit");
+    for (matte, problem) in [
         (
             r##"{ mask: <View style={{ width: 40, height: 40, backgroundColor: "#ffffff" }} />, mode: "alpha" }"##,
-            "mask, mode",
+            needs("mask, mode"),
         ),
-        (r##"{ source: "mask.png" }"##, "source"),
-        ("{}", "no keys"),
+        (r##"{ source: "mask.png" }"##, needs("source")),
+        ("{}", needs("no keys")),
+        (
+            r##"{ element: <View style={{ width: 40, height: 40, backgroundColor: "#ffffff" }} />, inverted: true }"##,
+            unknown("inverted"),
+        ),
+        (r##"{ gradient: "linear-gradient(90deg, #000, #fff)", modes: "luma" }"##, unknown("modes")),
+        (r##"{ src: "mask.png", object: "cover" }"##, unknown("object")),
     ] {
         let tsx = format!(
             r##"import {{ mount, View }} from "nsh";
@@ -440,8 +449,7 @@ mount(() => <Composition id="matte" width={{40}} height={{40}} fps={{30}} durati
 "##
         );
         let error = render_tsx("matte-key", &tsx).err().unwrap_or_else(|| panic!("{matte}: the matte is refused"));
-        let needle = format!("<Layer>: matte needs element, src or gradient, got {keys}");
-        assert!(error.to_string().contains(&needle), "{matte}: {error}");
+        assert!(error.to_string().contains(&format!("<Layer>: {problem}")), "{matte}: {error}");
     }
 }
 

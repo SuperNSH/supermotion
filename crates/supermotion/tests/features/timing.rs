@@ -400,6 +400,15 @@ fn a_prop_that_breaks_the_metadata_is_named_by_the_schema() {
 }
 
 #[test]
+fn the_metadata_sees_the_defaults_of_the_schema() {
+    let listed = compositions_with(&fixture("metadata-defaults.tsx"), &Extensions::default()).expect("lists");
+    assert_eq!((listed[0].duration_in_frames, listed[0].width, listed[0].height), (14, 400, 80));
+    let props = serde_json::json!({ "hold": null, "rows": "rows.csv" });
+    let picture = still("metadata-defaults.tsx", 13, Some(props)).expect("the metadata replaces the wrong value");
+    near(picture.row_count(20, red), 30);
+}
+
+#[test]
 fn a_required_prop_may_come_from_the_metadata() {
     let picture = still("metadata-schema.tsx", 0, None).expect("renders");
     near(picture.row_count(20, red), 30);

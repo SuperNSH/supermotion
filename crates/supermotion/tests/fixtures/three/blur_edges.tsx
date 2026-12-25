@@ -1,7 +1,8 @@
-import { mount } from "nsh";
+import { mount, View } from "nsh";
 import {
   Composition,
   GridHelper3D,
+  Img,
   Light,
   Mesh,
   Ring3D,
@@ -17,7 +18,7 @@ import {
 } from "supermotion";
 
 const FRAMES = 6;
-type Props = { blur?: boolean; seed?: number; floor?: boolean; path?: boolean };
+type Props = { blur?: boolean; seed?: number; floor?: boolean; path?: boolean; strength?: number };
 
 function Shot(props: Props & { x?: (frame: number) => number; material?: (frame: number) => Material3D }) {
   const frame = useCurrentFrame();
@@ -45,10 +46,10 @@ function Shot(props: Props & { x?: (frame: number) => number; material?: (frame:
   );
 }
 
-const fade = (last: number) => (frame: number): Material3D => ({
+const fade = (last: number, strength = 1) => (frame: number): Material3D => ({
   color: "#d04030",
   unlit: true,
-  opacity: interpolate(frame, [0, last], [0, 1]),
+  opacity: interpolate(frame, [0, last], [0, strength]),
 });
 
 function Counts(props: Props) {
@@ -68,6 +69,20 @@ function Counts(props: Props) {
       <Ring3D segments={3 + frame()} position={[-1, 0, 0]} />
       <Text3D size={0.6} fontWeight={400 + frame() * 20}>A</Text3D>
     </Scene3D>
+  );
+}
+
+const PLACES = [-0.5, -0.3, -0.1, 0.1, 0.3, 0.5].map((x) => ({ x }));
+const DOT =
+  "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+
+function Pictures() {
+  const frame = useCurrentFrame();
+  const missing = () => `data:image/png;base64,${btoa(String(frame()))}`;
+  return (
+    <View style={{ width: 64, height: 48, backgroundColor: "#101820" }}>
+      <Img src={Number.isInteger(frame()) ? DOT : missing()} style={{ width: 8 + frame() * 8, height: 16 }} />
+    </View>
   );
 }
 
@@ -96,9 +111,26 @@ mount(() => (
       durationInFrames={FRAMES}
       component={(props: Props) => (
         <Sequence from={2} durationInFrames={2}>
-          <Shot {...props} seed={1} material={fade(1)} />
+          <Shot {...props} seed={1} material={fade(1, props.strength)} />
         </Sequence>
       )}
     />
+    <Composition
+      id="clip-seeds"
+      {...stage}
+      durationInFrames={FRAMES}
+      component={(props: Props) => (
+        <Sequence from={2} durationInFrames={2}>
+          <Shot {...props} floor />
+        </Sequence>
+      )}
+    />
+    <Composition
+      id="lookup"
+      {...stage}
+      durationInFrames={FRAMES}
+      component={(props: Props) => <Shot {...props} seed={1} x={(frame) => PLACES[frame].x} />}
+    />
+    <Composition id="pictures" {...stage} durationInFrames={FRAMES} component={Pictures} />
   </>
 ));

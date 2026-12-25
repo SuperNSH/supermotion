@@ -294,48 +294,47 @@ function constantLevel(level: number): (frame: number) => number {
 
 const FRAME_TOLERANCE = 1e-6;
 
-export type ClipWindow = { start: number; end: number | null };
+export type ClipWindow = { start: number; end: number | null; cut: number };
 
 export function clipWindows(component: string, info: FrameInfo, from: number, durationInFrames: number): ClipWindow[] {
-  const shifted = from / info.rate;
-  if (info.start + shifted < 0) {
-    throw new Error(
-      `${component} starts at frame ${info.start + shifted}, before the composition's first frame: a <Sequence> inside a trimBefore sequence whose from is below the trim starts in the frames the trim skips`,
-    );
-  }
-  const visibleFrom = info.visibleFrom ?? 0;
-  if (info.start + shifted < visibleFrom - FRAME_TOLERANCE) {
-    throw new Error(
-      `${component} starts at frame ${info.start + shifted}, before the <Sequence> around it shows, at frame ${visibleFrom}: a <Sequence> whose from is below an enclosing trimBefore, or below 0, starts in frames that are skipped; start the sound later or leave it out`,
-    );
-  }
-  if (!info.looped) {
-    return [{ start: info.start + shifted, end: Number.isFinite(info.end) ? info.end : null }];
-  }
   const loop = info.loop;
-  if (loop === undefined) {
+  if (info.looped && loop === undefined) {
     throw new Error(
       `${component}: a sound inside a <Loop> nested in another <Loop> is not supported: a clip there has no single place on the timeline`,
     );
   }
-  const first = info.start - loop.start + shifted;
+  const shifted = from / info.rate;
+  const start = (loop === undefined ? info.start : loop.start + loop.at) + shifted;
+  if (loop === undefined && start < 0) {
+    throw new Error(
+      `${component} starts at frame ${start}, before the composition's first frame: a <Sequence> inside a trimBefore sequence whose from is below the trim starts in the frames the trim skips`,
+    );
+  }
+  const visibleFrom = info.visibleFrom ?? 0;
+  if (start < visibleFrom - FRAME_TOLERANCE) {
+    throw new Error(
+      `${component} starts at frame ${start}, before the <Sequence> around it shows, at frame ${visibleFrom}: a <Sequence> whose from is below an enclosing trimBefore, or below 0, starts in frames that are skipped; start the sound later or leave it out`,
+    );
+  }
+  if (loop === undefined) return [{ start, end: Number.isFinite(info.end) ? info.end : null, cut: 0 }];
+  const first = loop.at + shifted;
   if (first >= loop.length) {
     throw new Error(`${component}: a sound inside a <Loop> starts at its frame ${first}, but a pass is ${loop.length} frames long`);
   }
   const bound = Math.min(loop.end, durationInFrames);
-  const fit = Math.max(0, Math.ceil((bound - loop.start) / loop.length));
-  const passes = Math.min(loop.times, fit);
-  if (passes > MAX_LOOP_CLIPS) {
+  const last = Math.min(loop.times, Math.ceil((bound - loop.start) / loop.length));
+  const skipped = Math.floor((loop.shownFrom - loop.start) / loop.length);
+  if (last - skipped > MAX_LOOP_CLIPS) {
     throw new Error(
-      `${component}: a sound inside a <Loop> needs ${passes} clips: at most ${MAX_LOOP_CLIPS} are allowed; give the loop fewer passes`,
+      `${component}: a sound inside a <Loop> needs ${last - skipped} clips: at most ${MAX_LOOP_CLIPS} are allowed; give the loop fewer passes`,
     );
   }
   const windows: ClipWindow[] = [];
-  for (let pass = 0; pass < passes; pass++) {
+  for (let pass = skipped; pass < last; pass++) {
     const passStart = loop.start + pass * loop.length;
-    const start = passStart + first;
+    const start = Math.max(passStart + first, loop.shownFrom);
     const end = Math.min(passStart + loop.to, bound);
-    if (start < end) windows.push({ start, end });
+    if (start < end - FRAME_TOLERANCE) windows.push({ start, end, cut: start - passStart - first });
   }
   return windows;
 }
@@ -349,12 +348,18 @@ export type AudioClip = {
   video: boolean;
 };
 
+export function postCutClip(clip: AudioClip, window: ClipWindow, fps: number, durationInFrames: number): void {
+  const trimStart = clip.trimStart + (window.cut / fps) * clip.sound.playbackRate;
+  if (clip.trimEnd !== undefined && trimStart >= clip.trimEnd && window.cut > 0) return;
+  postClip({ ...clip, trimStart }, window, fps, durationInFrames, window.cut);
+}
+
 export function postClip(
   clip: AudioClip,
-  window: ClipWindow,
+  window: Omit<ClipWindow, "cut">,
   fps: number,
   durationInFrames: number,
-  firstFrame = 0,
+  firstFrame: number,
 ): void {
   const { start, end } = window;
   const { sound } = clip;

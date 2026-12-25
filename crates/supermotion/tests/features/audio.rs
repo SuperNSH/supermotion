@@ -122,6 +122,55 @@ fn a_sequence_with_a_duration_in_a_loop_plays_its_span_in_every_pass() {
     }
 }
 
+fn trimmed_loop(kind: &str) -> Result<Vec<AudioClip>, supermotion::Error> {
+    let mut driver = driver("loop-trimmed.tsx");
+    driver.set_props(json!({ "kind": kind })).expect("sets props");
+    driver.select(None)?;
+    for frame in 0..30 {
+        driver.step(frame)?;
+    }
+    let mut clips = driver.audio_clips();
+    clips.sort_by(|a, b| a.start_s.total_cmp(&b.start_s));
+    Ok(clips)
+}
+
+#[test]
+fn a_sound_in_a_loop_follows_the_passes_a_trimmed_sequence_shows() {
+    let frames = |seconds: f64| (seconds * 30.0 * 1000.0).round() / 1000.0;
+    for (kind, windows) in [
+        ("direct", &[(10.0, 11.0, 8.0), (11.0, 20.0, 0.0), (20.0, 29.0, 0.0), (29.0, 30.0, 0.0)][..]),
+        ("counted", &[(10.0, 11.0, 8.0), (11.0, 20.0, 0.0)]),
+        ("past-a-pass", &[(0.0, 7.0, 2.0), (7.0, 16.0, 0.0), (16.0, 25.0, 0.0), (25.0, 30.0, 0.0)]),
+        ("nested", &[(10.0, 11.0, 5.0), (14.0, 20.0, 0.0), (23.0, 29.0, 0.0)]),
+        ("short", &[(14.0, 16.0, 0.0), (23.0, 25.0, 0.0)]),
+        ("ended", &[(11.0, 20.0, 0.0), (20.0, 29.0, 0.0), (29.0, 30.0, 0.0)]),
+        ("frozen", &[(10.0, 11.0, 8.0), (11.0, 20.0, 0.0), (20.0, 29.0, 0.0), (29.0, 30.0, 0.0)]),
+        ("fast", &[(10.0, 11.0, 2.0), (14.0, 16.0, 0.0), (19.0, 21.0, 0.0), (24.0, 26.0, 0.0), (29.0, 30.0, 0.0)]),
+        ("video", &[(10.0, 11.0, 31.0), (11.0, 20.0, 15.0), (20.0, 29.0, 15.0), (29.0, 30.0, 15.0)]),
+    ] {
+        let clips = trimmed_loop(kind).unwrap_or_else(|error| panic!("{kind}: {error}"));
+        let posted: Vec<(f64, f64, f64)> = clips
+            .iter()
+            .map(|clip| (frames(clip.start_s), frames(clip.end_s.expect("an end")), frames(clip.trim_start_s)))
+            .collect();
+        assert_eq!(posted, windows, "{kind}: the start, end and trim of each clip, in frames");
+    }
+}
+
+#[test]
+fn a_volume_curve_goes_on_in_the_pass_a_trim_cuts() {
+    let clips = trimmed_loop("curve").expect("steps");
+    let gain_at = |clip: &AudioClip, frame: f64| envelope_gain(&clip.envelope, frame / 30.0);
+    assert!((gain_at(&clips[0], 0.0) - 4.0 / 9.0).abs() < 0.01, "{:?}", clips[0].envelope);
+    assert!((gain_at(&clips[1], 0.0)).abs() < 0.01, "{:?}", clips[1].envelope);
+}
+
+#[test]
+fn a_sound_that_starts_before_its_pass_of_a_loop_is_refused() {
+    let error = trimmed_loop("early").expect_err("the sound starts two frames before the pass");
+    assert!(error.to_string().contains("before the <Sequence> around it shows"), "{error}");
+}
+
 #[test]
 fn a_loop_posts_only_the_passes_the_composition_fits_whatever_its_times() {
     let clips = clips_of("loop-many-passes.tsx", json!({}));

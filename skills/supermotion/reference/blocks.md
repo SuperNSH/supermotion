@@ -253,7 +253,7 @@ Uses RaTeX (`ratex-*`) and bundled KaTeX fonts (SIL OFL 1.1) laid out once per d
 
 Types: `TexStyle`, `TexProps`, `TexWriteProps`, `TexMorphProps`, `TexLayoutOptions`, `TexPath`, `TexLayout`, `TexColors`, `TexAlign`.
 
-Limits: `color` and `texColors` must be opaque `#rgb`/`#rrggbb`/`rgb()`/`rgba()` (fade with `style.opacity`). Empty TeX, Chinese, Japanese or Korean text, commands outside KaTeX (`\multicolumn`, `\ref`, `\eqref`, `\includegraphics`, the `tabular`, `multline` and `eqnarray` environments), an `@{}` column, or `width` narrower than the formula fail the render naming the command/position.
+Limits: `color` and `texColors` must be opaque CSS colors (fade with `style.opacity`). Empty TeX, Chinese, Japanese or Korean text, commands outside KaTeX (`\multicolumn`, `\ref`, `\eqref`, `\includegraphics`, the `tabular`, `multline` and `eqnarray` environments), an `@{}` column, or `width` narrower than the formula fail the render naming the command/position.
 
 ```tsx
 <TexWrite size={140} in={10} stagger={4} texColors={{ a: "#38bdf8", b: "#fbbf24", c: "#a3e635" }}>

@@ -2805,7 +2805,7 @@ fn run_timeline(args: TimelineArgs, extensions: &Extensions) -> Result<(), Error
             clip["src"].as_str().unwrap_or(""),
             clip["start"].as_f64().unwrap_or(0.0),
             clip["end"].as_f64().map_or_else(|| "end".to_owned(), |end| format!("{end:.2}s")),
-            clip["gain"],
+            gain_text(clip),
             clip["pan"],
             clip["rate"],
             if clip["loop"] == true { "  loop" } else { "" }
@@ -2822,6 +2822,14 @@ fn run_timeline(args: TimelineArgs, extensions: &Extensions) -> Result<(), Error
         );
     }
     Ok(())
+}
+
+fn gain_text(clip: &Value) -> String {
+    let points = clip["envelope"].as_array().into_iter().flatten();
+    match points.filter_map(|point| point[1].as_f64()).reduce(f64::min) {
+        Some(lowest) => format!("{lowest:.2}-{:.2}", clip["gain"].as_f64().unwrap_or(1.0)),
+        None => clip["gain"].to_string(),
+    }
 }
 
 pub(crate) fn timeline_json(loaded: &timespec::Loaded) -> Value {
@@ -2853,7 +2861,8 @@ pub(crate) fn timeline_json(loaded: &timespec::Loaded) -> Value {
                 "end": clip.end_s,
                 "trimStart": clip.trim_start_s,
                 "trimEnd": clip.trim_end_s,
-                "gain": clip.volume,
+                "gain": clip.envelope.iter().map(|&(_, gain)| gain * clip.volume).reduce(f64::max).unwrap_or(clip.volume),
+                "envelope": (!clip.envelope.is_empty()).then_some(&clip.envelope),
                 "pan": clip.pan,
                 "rate": clip.playback_rate,
                 "loop": clip.looped,

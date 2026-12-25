@@ -217,6 +217,8 @@ const FILTER_OBJECT_KEYS = new Set<string>([
   "dropShadow",
 ]);
 
+const MATTE_OBJECT_KEYS = ["element", "src", "gradient", "mode", "invert", "fit"];
+
 const PLACEMENT_KEYS = new Set<keyof ViewStyle>([
   "position",
   "left",
@@ -842,6 +844,13 @@ function isMatteConfigObject(value: unknown): value is LayerMatteObject {
   return "element" in value || "src" in value || "gradient" in value;
 }
 
+function checkMatteKeys(matte: LayerMatteObject): void {
+  const unknown = Object.keys(matte).find((key) => !MATTE_OBJECT_KEYS.includes(key));
+  if (unknown !== undefined) {
+    throw new Error(`<Layer>: unknown matte key "${unknown}"; supported: ${MATTE_OBJECT_KEYS.join(", ")}`);
+  }
+}
+
 function matteBranchOf(matte: LayerMatte | undefined): MatteBranch {
   if (matte === undefined || matte === null || matte === false) return { kind: "none" };
   if (typeof matte === "string") {
@@ -853,6 +862,7 @@ function matteBranchOf(matte: LayerMatte | undefined): MatteBranch {
     return { kind: "shader-image" };
   }
   if (isMatteConfigObject(matte)) {
+    checkMatteKeys(matte);
     matteModeCode(matte.mode);
     if ("element" in matte) {
       return {

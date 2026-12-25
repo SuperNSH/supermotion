@@ -620,7 +620,7 @@ function Window(props: WindowProps) {
     toAbsolute: (localFrame: number) => parent.toAbsolute(localFrame + start),
     animated: parent.animated?.sub(start),
     looped: parent.looped,
-    loop: narrowLoop(parent.loop, parent.toAbsolute(start), props.length),
+    loop: narrowLoop(parent, parent.toAbsolute(start), props.length),
     visibleFrom: Math.max(parent.visibleFrom ?? 0, parent.toAbsolute(start)),
   };
   const shown = () => parent.frame() >= start && parent.toAbsolute(parent.frame()) < info.end;

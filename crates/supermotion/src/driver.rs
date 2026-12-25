@@ -16,15 +16,19 @@ use nsh_core::{
     time::Clock,
 };
 use nsh_engine::{EngineConfig, EngineControl, EnvironmentPins, HostChannel, LocalEngine, MountSink};
-use nsh_media::{Compress, Duck, Effects, EqBand, EqKind, LoopCurve, MAX_PLAYBACK_RATE, MIN_PLAYBACK_RATE, Reverb};
+use nsh_media::{
+    Compress, Duck, Effects, EqBand, EqKind, LoopCurve, MAX_PLAYBACK_RATE, MIN_PLAYBACK_RATE, Reverb, USER_LOG_TARGET,
+};
 use serde_json::{Value, json};
 
 use crate::{
     assets::AssetResolver,
+    batch,
     bundle::Bundle,
     error::Error,
     kit::Kit,
     reading_speed::{CaptionPage, parse_pages},
+    suggest,
 };
 
 pub const FRAME_EVENT: &str = "supermotion:frame";
@@ -351,6 +355,7 @@ pub struct Driver<M: TextEngine + 'static> {
     pending: Vec<MountBatch>,
     options: DriverOptions,
     ready_hook: Option<Box<dyn Fn() -> bool + Send + 'static>>,
+    given_props: BTreeSet<String>,
     cancelled: Option<Box<dyn Fn() -> bool + Send + 'static>>,
     viewport: Size<Points>,
     selected: Option<CompositionMeta>,
@@ -427,7 +432,7 @@ impl<M: TextEngine + 'static> Driver<M> {
                     };
                     scenes.push(scene);
                 }
-                if let Err(error) = three.store_slot_scenes(id, &scenes) {
+                if let Err(error) = three.store_blurred_slot(id, &scenes) {
                     lock(&three_state).errors.push(error.to_string());
                 }
                 return;
@@ -538,6 +543,7 @@ impl<M: TextEngine + 'static> Driver<M> {
             pending: Vec::new(),
             options,
             ready_hook: None,
+            given_props: BTreeSet::new(),
             cancelled: None,
             viewport,
             selected: None,
@@ -663,6 +669,7 @@ impl<M: TextEngine + 'static> Driver<M> {
         if self.selected.is_some() {
             return Err(Error::composition("props must be set before the composition is selected"));
         }
+        self.given_props = props.as_object().into_iter().flat_map(|props| props.keys().cloned()).collect();
         self.host.send(PROPS_EVENT, props).map_err(Error::engine)?;
         self.settle()?;
         Ok(())
@@ -741,6 +748,7 @@ impl<M: TextEngine + 'static> Driver<M> {
 
     pub fn select(&mut self, id: Option<&str>) -> Result<CompositionMeta, Error> {
         let meta = self.peek_meta(id)?;
+        self.warn_of_misspelled_props(&meta);
         if meta.size() != self.viewport {
             self.control.resize(meta.size());
             self.viewport = meta.size();
@@ -756,6 +764,24 @@ impl<M: TextEngine + 'static> Driver<M> {
         self.settle_ready()?;
         self.tick(0.0)?;
         Ok(meta)
+    }
+
+    fn warn_of_misspelled_props(&self, meta: &CompositionMeta) {
+        let Some(fields) = meta.schema.as_ref().and_then(|schema| schema["fields"].as_object()) else { return };
+        let shared = lock(&self.shared);
+        let defaults = shared.studio.defaults.get(&meta.id);
+        let is_known =
+            |name: &str| fields.contains_key(name) || defaults.is_some_and(|props| props.get(name).is_some());
+        for name in self.given_props.iter().filter(|name| *name != batch::ID_COLUMN && !is_known(name)) {
+            let not_given = fields.keys().filter(|field| !self.given_props.contains(*field));
+            if let Some(near) = suggest::nearest(name, not_given.map(String::as_str)) {
+                log::warn!(
+                    target: USER_LOG_TARGET,
+                    "the prop `{name}` is not in the schema of `{}`; nearest: {near}",
+                    meta.id
+                );
+            }
+        }
     }
 
     fn bake(&mut self, meta: &CompositionMeta) -> Result<(), Error> {

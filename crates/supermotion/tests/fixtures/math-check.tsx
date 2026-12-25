@@ -69,8 +69,9 @@ ok("colors midpoint", interpolateColors(0.5, [0, 1], ["#000", "#fff"]) === "rgba
 ok("colors rgba input", interpolateColors(1, [0, 1], ["rgba(0, 0, 255, 0.2)", "rgb(0, 0, 255)"]) === "rgba(0, 0, 255, 1)");
 ok("colors eight digit", interpolateColors(0, [0, 1], ["#ff000080", "#ff0000"]) === "rgba(255, 0, 0, 0.502)");
 ok("colors clamp", interpolateColors(5, [0, 1], ["#000", "#fff"], { extrapolateRight: "clamp" }) === "rgba(255, 255, 255, 1)");
-rejects("colors named", () => interpolateColors(0, [0, 1], ["red", "#000"]));
-rejects("colors percent", () => interpolateColors(0, [0, 1], ["rgb(100%, 0%, 0%)", "#000"]));
+ok("colors named", interpolateColors(0, [0, 1], ["tomato", "#000"]) === "rgba(255, 99, 71, 1)");
+ok("colors percent", interpolateColors(0, [0, 1], ["rgb(100%, 0%, 0%)", "#000"]) === "rgba(255, 0, 0, 1)");
+rejects("colors unknown name", () => interpolateColors(0, [0, 1], ["tomatoe", "#000"]));
 
 const settled = measureSpring({ fps: 30 });
 ok("measureSpring whole frames", Number.isInteger(settled) && settled > 0);

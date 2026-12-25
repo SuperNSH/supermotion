@@ -9,6 +9,7 @@ import {
   DEFAULT_CONFIG,
   FrameContext,
   isPreview,
+  loopSpan,
   narrowLoop,
   nextMetadataToken,
   postStudio,
@@ -28,7 +29,7 @@ import {
   unregisterSequence,
 } from "./host";
 import { declareBakes, type BakeSpecs } from "./bake";
-import { clipWindows, postClip, soundOf, type AudioClip, type SoundProps } from "./gain";
+import { clipWindows, postCutClip, soundOf, type AudioClip, type SoundProps } from "./gain";
 import { seedMathRandom } from "./math";
 import { styleOf, type StyleProp } from "./style";
 import { kitCall } from "./kit";
@@ -318,9 +319,6 @@ function mountComposition<P extends object>(
   notice?: string,
 ): JSX.Element {
   const id = props.id;
-  if (props.schema !== undefined && (props.schema === null || typeof props.schema.parse !== "function")) {
-    throw new Error(`Composition "${id}" takes a schema from Schema.object({...}), got ${String(props.schema)}`);
-  }
   if (typeof props.seed === "number" && Number.isFinite(props.seed)) seedMathRandom(props.seed);
   if (isPreview()) {
     const declared = props.bakes;
@@ -417,8 +415,9 @@ function calculatedComposition<P extends object>(
   const { token, resolution } = request;
   const resolve = async (): Promise<void> => {
     const given = { ...props.defaultProps, ...untracked(() => propsOverride()) } as P;
+    const filled = props.schema === undefined ? given : (props.schema.fill(given) as P);
     try {
-      const result = await untracked(() => calculate({ props: given, media: mediaInfo }));
+      const result = await untracked(() => calculate({ props: filled, media: mediaInfo }));
       const next = resolveSettings(props, result);
       send("supermotion:composition", { ...registration(props, next.settings), token, state: "resolved" });
       resolution.set(next);
@@ -455,6 +454,9 @@ function calculatedComposition<P extends object>(
 }
 
 export function Composition<P extends object>(props: CompositionProps<P>): JSX.Element {
+  if (props.schema !== undefined && (props.schema === null || typeof props.schema.parse !== "function")) {
+    throw new Error(`Composition "${props.id}" takes a schema from Schema.object({...}), got ${String(props.schema)}`);
+  }
   if (props.calculateMetadata === undefined) {
     const settings = staticSettings(props);
     const declared = registration(props, settings);
@@ -531,7 +533,7 @@ export function Sequence(props: SequenceProps) {
     toAbsolute: (localFrame: number) => start + (localFrame - trimBefore) / rate,
     animated: holdClock(localClock(parent.animated, offset, trimBefore, playbackRate), held, trimBefore, lastLocal),
     looped: parent.looped,
-    loop: narrowLoop(parent.loop, start, duration),
+    loop: narrowLoop(parent, start, duration),
     depth,
     visibleFrom: Math.max(parent.visibleFrom ?? 0, start),
   };
@@ -609,6 +611,7 @@ export function Loop(props: LoopProps) {
   if (layout !== "absolute-fill" && layout !== "none") {
     throw new Error(`Loop: layout must be "absolute-fill" or "none", got ${String(layout)}`);
   }
+  const loop = loopSpan(parent, length, times);
   const info: FrameInfo = {
     frame: () => parent.frame() % length,
     start: parent.start,
@@ -618,8 +621,8 @@ export function Loop(props: LoopProps) {
     toAbsolute: parent.toAbsolute,
     animated: parent.animated?.add(WRAP_EPSILON).mod(length).sub(WRAP_EPSILON),
     looped: true,
-    loop: parent.looped ? undefined : { length, times, start: parent.start, end: parent.end, to: length },
-    visibleFrom: parent.visibleFrom,
+    loop,
+    visibleFrom: loop?.start,
   };
   const shown = () => parent.frame() < times * length;
   return (
@@ -650,6 +653,7 @@ export function SeamlessLoop(props: SeamlessLoopProps) {
   const wrapped = () => parent.frame() % length;
   const incoming = () => Math.max(0, (wrapped() - (length - blend) + 1) / blend);
   const clock = parent.animated?.add(WRAP_EPSILON).mod(length).sub(WRAP_EPSILON);
+  const loop = loopSpan(parent, length, Infinity);
   const copy = (shift: number): FrameInfo => ({
     frame: () => wrapped() - shift,
     start: parent.start,
@@ -659,8 +663,8 @@ export function SeamlessLoop(props: SeamlessLoopProps) {
     toAbsolute: parent.toAbsolute,
     animated: shift === 0 ? clock : clock?.sub(shift),
     looped: true,
-    loop: parent.looped ? undefined : { length, times: Infinity, start: parent.start, end: parent.end, to: length },
-    visibleFrom: parent.visibleFrom,
+    loop,
+    visibleFrom: loop?.start,
   });
   return (
     <View style={FILL}>
@@ -809,7 +813,7 @@ export function Audio(props: AudioProps) {
     video: false,
   };
   for (const window of clipWindows("<Audio>", info, from, config.durationInFrames)) {
-    postClip(clip, window, fps, config.durationInFrames);
+    postCutClip(clip, window, fps, config.durationInFrames);
   }
   return null;
 }

@@ -551,12 +551,29 @@ fn an_echo_tunnel_that_cannot_be_drawn_fails_by_name() {
 }
 
 #[test]
-fn a_trail_with_an_element_as_its_child_fails_by_name() {
+fn a_trail_draws_its_content_in_every_copy_however_it_is_written() {
+    for id in ["tunnel", "trail", "motion-blur"] {
+        let expected = frames_at_concurrency(CAMERA, &format!("{id}-function"), 0, 23, 1);
+        for form in ["element", "sequence"] {
+            let id = format!("{id}-{form}");
+            assert!(frames_at_concurrency(CAMERA, &id, 0, 23, 1) == expected, "{id}: differs from the function form");
+            assert!(frames_at_concurrency(CAMERA, &id, 0, 23, 4) == expected, "{id}: 4 workers");
+            assert!(frames_at_concurrency(CAMERA, &id, 20, 20, 1)[0] == expected[20], "{id}: frame 20 alone");
+        }
+    }
+    let pixels = still_at(CAMERA, "trail-sequence", 20);
+    assert_colour(&pixels, 125, 70, WHITE, "the current copy");
+    let near = colour_at(&pixels, 95, 70)[0];
+    assert!((140..=200).contains(&near), "the first copy is two thirds bright, got {near}");
+}
+
+#[test]
+fn a_trail_that_would_draw_one_element_in_every_copy_fails_by_name() {
     for (id, name) in
-        [("tunnel-element", "EchoTunnel"), ("trail-element", "Trail"), ("motion-blur-element", "MotionBlurTrail")]
+        [("tunnel-shared", "EchoTunnel"), ("trail-shared", "Trail"), ("motion-blur-shared", "MotionBlurTrail")]
     {
-        let error = still(CAMERA, id, 0).expect_err(id).to_string();
-        let needle = format!("Error: {name}: children must be a function that returns the content");
+        let error = still(CAMERA, id, 20).expect_err(id).to_string();
+        let needle = format!("Error: {name}: one element cannot be drawn in every copy");
         assert!(error.contains(&needle), "{id}: {error}");
     }
 }

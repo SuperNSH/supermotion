@@ -2484,14 +2484,6 @@ export function previewBaker(client: () => Preview3dClient = getPreviewClient): 
   };
 }
 
-function subframeScene(frame: number, offset: number, build: () => string): string {
-  try {
-    return withSubframe(offset, build);
-  } catch (error) {
-    throw new Error(`${previewErrorMessage(error)} (in a motion blur sub-frame, at frame ${frame + offset})`);
-  }
-}
-
 function createSceneDescriptor(values: SceneValues, emitters: Emit[], revision: () => number): () => string | string[] {
   const component = "Scene3D";
   const last = ConfigContext().durationInFrames - 1;
@@ -2545,22 +2537,26 @@ function createSceneDescriptor(values: SceneValues, emitters: Emit[], revision: 
     const blurred = (): string => buildScene(`"motionBlur":${JSON.stringify(mb)},`);
     const frame = rootFrame.frame();
     // why: an nsh memo first read inside a sub-frame would keep no dependency on the frame and never run again.
-    blurred();
+    const whole = blurred();
+    const wholeOnError = (): string => {
+      try {
+        return blurred();
+      } catch {
+        return whole;
+      }
+    };
     const shutter = mb.shutterAngle / 360;
     const subframes: string[] = [];
-    let allEqual = true;
     sampledFrame = frame;
     try {
       for (let i = 0; i < mb.samples; i++) {
         const offset = ((i + 0.5) / mb.samples - 0.5) * shutter;
-        const json = subframeScene(frame, last > 0 ? Math.min(Math.max(offset, -frame), last - frame) : offset, blurred);
-        if (i > 0 && json !== subframes[0]) allEqual = false;
-        subframes.push(json);
+        subframes.push(withSubframe(last > 0 ? Math.min(Math.max(offset, -frame), last - frame) : offset, wholeOnError));
       }
     } finally {
       sampledFrame = null;
     }
-    return allEqual ? subframes[0] : subframes;
+    return subframes.every((json) => json === whole) ? whole : [whole, ...subframes];
   };
 }
 
@@ -2589,7 +2585,7 @@ function previewScene3D(props: Scene3DProps, size: () => { width: number; height
     let json: string;
     try {
       const raw = description();
-      json = typeof raw === "string" ? raw : raw[Math.floor(raw.length / 2)];
+      json = typeof raw === "string" ? raw : raw[0];
     } catch (caught) {
       error.set(previewErrorMessage(caught));
       imageUrl.set("");

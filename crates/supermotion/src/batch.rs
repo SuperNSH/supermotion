@@ -10,6 +10,7 @@ use serde_json::{Map, Value};
 
 use crate::{Cancel, Error, Extensions, RenderJob, RenderSummary, render, studio_edits::ChosenDocument};
 
+pub(crate) const ID_COLUMN: &str = "id";
 const MAX_NAME_BYTES: usize = 120;
 
 pub(crate) struct BatchJob {
@@ -240,7 +241,7 @@ pub(crate) fn load_rows(path: &Path) -> Result<Vec<Row>, Error> {
 }
 
 fn row_id(props: &Value, index: usize) -> Result<String, Error> {
-    match props.get("id") {
+    match props.get(ID_COLUMN) {
         None | Some(Value::Null) => Ok(index.to_string()),
         Some(Value::String(id)) if !id.trim().is_empty() => Ok(id.clone()),
         Some(Value::Number(number)) => Ok(number.to_string()),

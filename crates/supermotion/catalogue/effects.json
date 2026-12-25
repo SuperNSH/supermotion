@@ -614,7 +614,7 @@
   {
     "name": "MotionBlurTrail",
     "kind": "component",
-    "one_line": "Renders its children (a function) at several sub-frame times across a shutter window and stacks them, giving motion blur.",
+    "one_line": "Renders its children at several sub-frame times across a shutter window and stacks them, giving motion blur.",
     "plain": ["blur a fast moving object", "smear when things move quickly", "movement looks too choppy", "make motion feel filmed"],
     "technical": ["motion blur", "shutter angle"],
     "related": ["Trail", "KenBurns"],

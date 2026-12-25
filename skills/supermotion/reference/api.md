@@ -88,7 +88,7 @@ Types: `AbsoluteFillProps`, `AnimatedImageProps`, `AnimatedNode`, `AudioProps`, 
 | `seconds` | `(value: number, fps?: number) => number` | Whole frames in `value` seconds (reads composition `fps` when omitted; pass explicit `fps` outside a component body). |
 | `ms` | `(value: number, fps?: number) => number` | Whole frames in `value` milliseconds. |
 
-- **`calculateMetadata`:** `async ({ props, media }) => ({ durationInFrames?, fps?, width?, height?, props? })`. `media(src)` probes a local or `asset:/` file returning `MediaInfo`. Merge order: `defaultProps` -> `--props` -> returned `props`. CLI `--fps` overrides returned `fps`. Must settle without timers within `--timeout` (30 s default), else `ERR_MOTION_METADATA`.
+- **`calculateMetadata`:** `async ({ props, media }) => ({ durationInFrames?, fps?, width?, height?, props? })`. `media(src)` probes a local or `asset:/` file returning `MediaInfo`. Merge order: `defaultProps` -> `--props` -> returned `props`. `props` has the `Schema` defaults filled in; required props and wrong values are checked after the merge, so the function may return them. CLI `--fps` overrides returned `fps`. Must settle without timers within `--timeout` (30 s default), else `ERR_MOTION_METADATA`.
 - **`<Sequence>` trim/speed:** `from` and `durationInFrames` are in parent frames; nested `playbackRate` values multiply. Audio/unmuted `<Video>` retimes at the product of clip and sequence rates (`0.01..100`, pitch kept unless `preservePitch={false}`). `premountFor` / `postmountFor` mount children early/late at `opacity: 0` holding their first/last frame. A child `<Sequence>` still playing when its parent shows, whose `from` is below an enclosing `trimBefore` or below 0, throws `ERR_MOTION_ENGINE` if it contains sound.
 - **`--frames` spans:** Inclusive on both ends: `30-59`, `1.5s..4s`, `10%..50%`, `90..`, `..end`, `Intro`, `Intro..Outro`.
 
@@ -256,9 +256,9 @@ Describe complex overlapping or racing tween choreography once in a generator; r
 | `cameraPath` | `(keys: CameraKey[]) => (frame) => CameraState` | Keyframed camera interpolation with per-segment `easing`. |
 | `shake` | `({ seed, amp, freq }) => (frame) => { x, y }` | Seeded camera shake in points. |
 | `<KenBurns>` | `{ from?, to?, durationInFrames?, easing?, children }` | Eased pan/zoom (default `to.zoom = 1.12`; pass `durationInFrames` inside `<Loop>`). |
-| `<Trail>` | `{ layers?, lag?, children: () => JSX }` | Draws `layers` lagging faded copies; children must read `useCurrentFrame()` inside their own component. |
-| `<EchoTunnel>` | `{ copies? = 8, lag? = 2, scale? = 0.92, rotate? = 0, children: () => JSX }` | An endless-tunnel echo: up to `copies` (1 to 32, the current frame included) drawn `lag` frames apart, each `scale` times the size of the one before and turned `rotate` more degrees about the centre. The smaller copies are on top; with `scale` 1 or more the current frame is. `scale` and `rotate` can change per frame. Children read `useCurrentFrame()` as in `<Trail>`. |
-| `<MotionBlurTrail>` | `{ samples?, shutterAngle?, children: () => JSX }` | Draws `samples` shutter-spread copies centered on the frame. |
+| `<Trail>` | `{ layers?, lag?, children: JSX \| () => JSX }` | Draws `layers` lagging faded copies; children must read `useCurrentFrame()` inside their own component. Write the content between the tags: an element kept in a variable is one element, and fails. |
+| `<EchoTunnel>` | `{ copies? = 8, lag? = 2, scale? = 0.92, rotate? = 0, children: JSX \| () => JSX }` | An endless-tunnel echo: up to `copies` (1 to 32, the current frame included) drawn `lag` frames apart, each `scale` times the size of the one before and turned `rotate` more degrees about the centre. The smaller copies are on top; with `scale` 1 or more the current frame is. `scale` and `rotate` can change per frame. Children read `useCurrentFrame()` as in `<Trail>`. |
+| `<MotionBlurTrail>` | `{ samples?, shutterAngle?, children: JSX \| () => JSX }` | Draws `samples` shutter-spread copies centered on the frame. |
 
 ## Morph & State Transitions
 
@@ -282,7 +282,7 @@ Pure-frame motion between explicit states (`easing` defaults to `"spring"`, stif
 
 ## Schema, Batch, JSON, Doctor & MCP
 
-- **`Schema` (`Schema.object`, `string`, `textarea`, `number`, `boolean`, `enum`, `color`, `array`, `optional`):** Validates merged props before frame 0 (`null` triggers default or optional). Supports hex, CSS named colors, `rgb()`, `hsl()`, `oklab()`, `oklch()`, and `color-mix()`. Fails with field path (`props.hue must be between 0 and 360`).
+- **`Schema` (`Schema.object`, `string`, `textarea`, `number`, `boolean`, `enum`, `color`, `array`, `optional`):** Validates merged props before frame 0 (`null` triggers default or optional). Supports hex, CSS named colors, `rgb()`, `hsl()`, `oklab()`, `oklch()`, and `color-mix()`; 3D materials and lights and `interpolateColors` take the same colors. Fails with field path (`props.hue must be between 0 and 360`). A `--props` key or batch column that looks like a misspelled field gives a warning with the nearest name; other extra keys, such as a batch `id`, are allowed.
 - **Batch rendering:** `supermotion batch ENTRY --data rows.jsonl|.json|.csv -o "out/{id}.mp4" [--skip-existing] [--keep-going] [--composition ID] [--scale N] [--json]`. Each row runs in its own engine; `{index}` is 1-based; duplicate output paths fail up front.
 - **`--json`:** Prints NDJSON progress lines + final `{"type":"result",...}` (or `{"type":"error","code":...}`) to stdout.
 - **Progress lines (`render`, `frames`, `preview --video`):** `{"type":"progress","stage","frame","done","total","painted","held","fps","eta"}`. `stage` is `prepare` (only `done: 0` with it), `render`, then `finish` once every frame is written. `frame` is the 0-based index of the last written frame, `eta` is in seconds, and `fps` and `eta` are `null` until there is a speed to measure. A line comes at least every 0.5 s, also while no frame is written.

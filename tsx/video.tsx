@@ -1,7 +1,7 @@
 import { effect, Image, untracked, Video as NshVideo } from "nsh";
 import type { ImageStyle, VideoRef } from "nsh";
 
-import { clipWindows, postClip, soundOf, type AudioClip, type ClipWindow, type SoundProps } from "./gain";
+import { clipWindows, postClip, postCutClip, soundOf, type AudioClip, type ClipWindow, type SoundProps } from "./gain";
 import { ConfigContext, DEFAULT_CONFIG, FrameContext, isAudioPass, isLive, postStudio, send, type FrameInfo } from "./host";
 import { useKit } from "./kit";
 
@@ -121,6 +121,8 @@ function failRender(message: string): void {
   send("supermotion:cancel-render", { message });
 }
 
+type Pass = { window: Omit<ClipWindow, "cut">; trimStart: number; frame: number };
+
 function loopedWindows(
   window: ClipWindow,
   durationInFrames: number,
@@ -128,14 +130,14 @@ function loopedWindows(
   span: number,
   rate: number,
   fps: number,
-): { window: ClipWindow; trimStart: number; frame: number }[] {
+): Pass[] {
   const bound = Math.min(window.end ?? Infinity, durationInFrames);
-  const passes: { window: ClipWindow; trimStart: number; frame: number }[] = [];
+  const passes: Pass[] = [];
   let at = window.start;
   let skipped = firstOffset;
   while (at < bound - TOLERANCE) {
     const length = ((span - skipped) / rate) * fps;
-    passes.push({ window: { start: at, end: Math.min(at + length, bound) }, trimStart: skipped, frame: at - window.start });
+    passes.push({ window: { start: at, end: Math.min(at + length, bound) }, trimStart: skipped, frame: at - window.start + window.cut });
     if (passes.length > MAX_PASSES) break;
     at += length;
     skipped = 0;
@@ -217,7 +219,8 @@ export function Video(props: VideoProps) {
         if (end === undefined) return;
         const span = end - trimStart;
         for (const window of windows) {
-          const offset = span > 0 ? shift - span * Math.floor(shift / span + TOLERANCE) : 0;
+          const skipped = shift + (window.cut / fps) * sound.playbackRate;
+          const offset = span > 0 ? skipped - span * Math.floor(skipped / span + TOLERANCE) : 0;
           const passes = loopedWindows(window, config.durationInFrames, Math.max(0, offset), span, sound.playbackRate, fps);
           if (passes.length > MAX_PASSES) {
             failRender(`<Video loop>: sound needs more than ${MAX_PASSES} passes: set muted`);
@@ -229,7 +232,7 @@ export function Video(props: VideoProps) {
         }
       });
     } else {
-      for (const window of windows) postClip(clip, window, fps, config.durationInFrames);
+      for (const window of windows) postCutClip(clip, window, fps, config.durationInFrames);
     }
   }
   if (audioPass) return null;
