@@ -635,7 +635,7 @@ fn every_3d_scene_example_renders() {
         })
         .collect();
     let source = format!(
-        "import {{ AbsoluteFill, AxesHelper3D, Composition, Mesh, Scene3D, Sequence, gridInstances, materials, ringInstances, shaderMaterial, surfaceMaterial, useCurrentFrame }} from \"supermotion\";\n\
+        "import {{ AbsoluteFill, AxesHelper3D, Composition, Mesh, Scene3D, Sequence, gridInstances, materials, proceduralTexture, ringInstances, shaderMaterial, surfaceMaterial, useCurrentFrame }} from \"supermotion\";\n\
          import {{ mount }} from \"nsh\";\n\
          const WGSL = `fn surface(input: CustomInput, s: Surface) -> Surface {{ return s; }}`;\n\
          const time = 0;\n\

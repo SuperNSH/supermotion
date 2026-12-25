@@ -2542,7 +2542,7 @@
     "kind": "setting",
     "one_line": "A picture wrapped onto the surface.",
     "plain": ["put a picture on it", "logo on the product", "screen shows my app", "wrap a label around"],
-    "technical": ["texture map", "albedo map"],
+    "technical": ["procedural texture", "texture map", "albedo map"],
     "related": ["material.color", "svgTexture", "sceneTexture"],
     "example": "material={{ map: \"assets/label.png\" }}"
   },
@@ -3918,7 +3918,7 @@
     "name": "physics",
     "kind": "function",
     "one_line": "Things that fall, collide, hang, tear and drive, worked out once and replayed: rigid bodies, cloth, ropes, jellies, balloons, wind and vehicles.",
-    "plain": ["things fall and pile up", "make objects drop and bounce", "dominoes falling over", "boxes collide and tumble", "real looking gravity", "sound when things hit", "clack on every bounce", "play sound on impact", "time effects to collisions", "swinging pendulum", "door that swings open", "chain or rope tie", "spinning wheel with motor", "push things with a paddle", "object that moves on rails", "sweep the pile away", "animated object hits others", "sounds for flat collisions", "clicks timed to flat impacts", "collision times in screen pixels", "two dimensional hit timing", "bounce off each other", "cloth that drapes", "hanging curtain or tablecloth", "wobbly jelly button", "rope with a weight", "squishy cube that bounces", "ripping cloth", "banner tears apart", "fabric rips in two", "bouncy beach ball", "inflated balloon that squashes", "flag flapping in the wind", "waving flag or curtain", "blow things around", "gusty breeze on cloth", "leaves carried by the wind", "ragdoll", "floppy body falls down stairs", "robot arm", "limbs that stay attached", "body tumbling", "arm reaches for a point", "robot arm moves to target", "hand follows a path", "make the arm point there", "reaching robot", "car driving over bumps", "drive a car", "truck on a road", "car that bounces on springs", "wheels that turn", "hold still then fall", "drop it later", "stay until it is hit", "fall apart on cue", "make my model fall", "drop a 3d model", "models bump into each other", "use a model's shape"],
+    "plain": ["things fall and pile up", "make objects drop and bounce", "dominoes falling over", "boxes collide and tumble", "real looking gravity", "sound when things hit", "clack on every bounce", "play sound on impact", "time effects to collisions", "swinging pendulum", "door that swings open", "chain or rope tie", "spinning wheel with motor", "push things with a paddle", "object that moves on rails", "sweep the pile away", "animated object hits others", "sounds for flat collisions", "clicks timed to flat impacts", "collision times in screen pixels", "two dimensional hit timing", "bounce off each other", "cloth that drapes", "hanging curtain or tablecloth", "wobbly jelly button", "rope with a weight", "squishy cube that bounces", "ripping cloth", "banner tears apart", "fabric rips in two", "bouncy beach ball", "inflated balloon that squashes", "flag flapping in the wind", "a flag that waves", "blow things around", "gusty breeze on cloth", "leaves carried by the wind", "ragdoll", "floppy body falls down stairs", "robot arm", "limbs that stay attached", "body tumbling", "arm reaches for a point", "robot arm moves to target", "hand follows a path", "make the arm point there", "reaching robot", "car driving over bumps", "drive a car", "truck on a road", "car that bounces on springs", "wheels that turn", "hold still then fall", "drop it later", "stay until it is hit", "fall apart on cue", "make my model fall", "drop a 3d model", "models bump into each other", "use a model's shape"],
     "technical": ["rigid body", "collision", "gravity", "restitution", "friction", "continuous collision detection", "rapier", "contact event", "collision event", "closing speed", "joint", "hinge", "constraint", "motor", "kinematic body", "keyframed collider", "2d rigid body", "planar constraint", "soft body", "cloth simulation", "mass spring system", "pinned particles", "cloth tearing", "tear strain", "volume preservation", "pressure soft body", "wind field", "aerodynamic drag", "articulated joint", "multibody", "ragdoll", "inverse kinematics", "end effector", "ik", "ray cast vehicle", "suspension", "vehicle controller", "delayed activation", "fixed to dynamic", "convex hull collider", "mesh collider"],
     "related": ["useBake", "Mesh.baked", "Audio"],
     "example": "bakes={() => ({ pile: physics({ ground: true, bodies: { ball: { shape: \"sphere\", radius: 0.5, positions: [0, 3, 0] } } }) })}"
@@ -4317,7 +4317,7 @@
     "plain": ["waxy look", "leaf glow", "light through skin", "candle wax glow", "see light through thin parts"],
     "technical": ["subsurface scattering", "sss", "wrap lighting", "translucency"],
     "related": ["material.subsurfaceColor", "Light"],
-    "example": "<Mesh material={{ subsurface: 0.8, subsurfaceColor: \"#ff5533\" }} />"
+    "example": "<Mesh geometry=\"sphere\" material={{ subsurface: 0.8, subsurfaceColor: \"#ff5533\" }} />"
   },
   {
     "name": "material.subsurfaceColor",
@@ -4341,7 +4341,7 @@
     "name": "proceduralTexture",
     "kind": "function",
     "one_line": "Wood, marble, brick or concrete texture without an image file",
-    "plain": ["wood texture", "marble surface", "brick wall", "concrete floor", "texture without a picture file"],
+    "plain": ["wood texture without a picture", "marble surface", "brick wall", "concrete floor"],
     "technical": ["seamless tiling texture"],
     "related": ["Mesh", "svgTexture"],
     "example": "<Mesh geometry=\"box\" material={{ map: proceduralTexture(\"wood\", { seed: 3 }) }} />"
@@ -4395,7 +4395,7 @@
     "name": "LensFlare3D.color",
     "kind": "setting",
     "one_line": "Tint of the lens flare",
-    "plain": ["flare colour", "warm or cold flare", "tint the glare", "blue lens flare"],
+    "plain": ["flare colour", "change the flare's tint", "tint the glare", "blue lens flare"],
     "technical": ["flare tint"],
     "related": ["LensFlare3D"],
     "example": "<LensFlare3D color=\"#9cc4ff\" light={[3, 2, -4]} camera={camera} width={1920} height={1080} />"
@@ -4416,7 +4416,7 @@
     "plain": ["fisheye camera", "bend the picture like a lens", "gopro look", "wide angle without stretched sides", "curved edges"],
     "technical": ["barrel distortion", "pincushion distortion", "panini projection", "brown-conrady"],
     "related": ["Scene3D", "Scene3D.camera"],
-    "example": "<Scene3D lens={{ type: \"radial\", k1: 0.2 }} width={1920} height={1080} camera={camera} />"
+    "example": "<Scene3D lens={{ type: \"radial\", k1: 0.2 }} width={1920} height={1080} camera={cam}><Mesh geometry=\"box\" /></Scene3D>"
   },
   {
     "name": "gridSim",
@@ -4431,7 +4431,7 @@
     "name": "Volume3D",
     "kind": "component",
     "one_line": "Cloud, smoke or fire in a lit box inside a 3D scene.",
-    "plain": ["clouds", "smoke", "fire", "flames", "fog puff", "steam rising", "campfire"],
+    "plain": ["clouds to fly through", "smoke", "fire", "flames", "fog puff", "steam rising", "campfire"],
     "technical": ["volumetrics", "raymarching", "participating media"],
     "related": ["Scene3D", "Water3D", "Light"],
     "example": "<Volume3D kind=\"cloud\" size={[4, 2, 3]} density={1.2} seed={3} time={() => frame() / fps} />"
