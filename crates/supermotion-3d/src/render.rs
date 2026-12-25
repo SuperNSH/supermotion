@@ -8,6 +8,7 @@ use crate::data::{self, data_scene};
 use crate::env_map::EnvMap;
 use crate::error::{Error, Result};
 use crate::parallel;
+use crate::path::{self, Lens, Tracer};
 use crate::raster::{self, Drawing, Overlay, Pass, ReflectorTarget, Screen, TILE, Tile, TileSamples, View, WVertex};
 use crate::rays::Beam;
 use crate::refraction::{Mip, Refraction};
@@ -107,6 +108,10 @@ fn render_radiance(
     threads: usize,
 ) -> Result<(Vec<[f32; 4]>, Look, Option<PostFx>)> {
     check_image_size(width, height)?;
+    let traced = scene.traced_path();
+    if let Some(settings) = traced {
+        path::check(scene, settings)?;
+    }
     if !matches!(scene.antialias, 1 | 2 | 4) {
         return Err(Error::new(format!("Scene3D: antialias must be 1, 2 or 4, not {}", scene.antialias)));
     }
@@ -161,17 +166,6 @@ fn render_radiance(
     let active_dof = scene.dof.filter(Dof::is_active);
     let active_post = scene.post.as_ref().filter(|post| post.is_active());
     check_lights(&scene.lights)?;
-    let shadows = if scene.shadows { shadows(&scene.lights, &world, &materials, threads)? } else { Vec::new() };
-    let lighting = Lighting::new(
-        &scene.lights,
-        scene.environment,
-        scene.env_map.clone(),
-        scene.env_intensity,
-        scene.env_rotation,
-        shadows,
-        scene.gobos.clone(),
-    )?;
-
     let look = Look {
         tone: scene.tone_mapping,
         exposure: scene.exposure,
@@ -192,6 +186,41 @@ fn render_radiance(
             })
             .flatten(),
     };
+    if let Some(settings) = traced {
+        let lighting = Lighting::new(
+            &scene.lights,
+            scene.environment,
+            scene.env_map.clone(),
+            scene.env_intensity,
+            scene.env_rotation,
+            Vec::new(),
+            scene.gobos.clone(),
+        )?;
+        let lens = Lens::new(&camera, (width, height), active_dof);
+        let backdrop = |direction: Vec3| match (&look.sky, look.background) {
+            (Some(sky), _) => Some((sky.toward(direction), 1.0)),
+            (None, Some(color)) => Some((color.truncate() * color.w, color.w)),
+            (None, None) => None,
+        };
+        let radiance = Tracer::new(&world, &materials, &lighting, &scene.lights, &backdrop).render(
+            &lens,
+            (width, height),
+            settings,
+            threads,
+        );
+        return Ok((radiance, look, active_post.cloned()));
+    }
+    let shadows = if scene.shadows { shadows(&scene.lights, &world, &materials, threads)? } else { Vec::new() };
+    let lighting = Lighting::new(
+        &scene.lights,
+        scene.environment,
+        scene.env_map.clone(),
+        scene.env_intensity,
+        scene.env_rotation,
+        shadows,
+        scene.gobos.clone(),
+    )?;
+
     let mut reflectors: Vec<ReflectorTarget> = Vec::new();
     if !reflector_specs.is_empty() {
         let active_fog = scene.fog.filter(Fog::is_active);
@@ -307,7 +336,7 @@ fn render_radiance(
     if let Some(rays) = scene.god_rays {
         let beam = Beam::new(rays, &camera, view_projection, aspect);
         match (&look.sky, look.background) {
-            (Some(sky), _) => beam.add(&mut radiance, (width, height), threads, |uv| sky.toward(uv), true),
+            (Some(sky), _) => beam.add(&mut radiance, (width, height), threads, |uv| sky.at(uv), true),
             (None, color) => {
                 let color = color.map_or(Vec3::ZERO, |color| color.truncate() * color.w);
                 beam.add(&mut radiance, (width, height), threads, |_| color, false);
@@ -393,10 +422,10 @@ impl SkyBackdrop {
     }
 
     fn radiance(&self, x: u32, y: u32, size: (u32, u32)) -> Vec3 {
-        self.toward(Vec2::new((x as f32 + 0.5) / size.0 as f32, (y as f32 + 0.5) / size.1 as f32))
+        self.at(Vec2::new((x as f32 + 0.5) / size.0 as f32, (y as f32 + 0.5) / size.1 as f32))
     }
 
-    fn toward(&self, uv: Vec2) -> Vec3 {
+    fn at(&self, uv: Vec2) -> Vec3 {
         let ndc = Vec2::new(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
         let direction = if self.ortho {
             self.forward
@@ -404,6 +433,10 @@ impl SkyBackdrop {
             (self.forward + self.right * (ndc.x * self.spread.x) + self.up * (ndc.y * self.spread.y))
                 .normalize_or(self.forward)
         };
+        self.toward(direction)
+    }
+
+    fn toward(&self, direction: Vec3) -> Vec3 {
         let rotated = Vec3::new(
             direction.x * self.env_cos - direction.z * self.env_sin,
             direction.y,

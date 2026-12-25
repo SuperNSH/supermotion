@@ -358,6 +358,30 @@ fn a_surface_material_animates_the_same_at_any_worker_count_and_start_frame_and_
 }
 
 #[test]
+fn path_quality_traces_the_same_frames_under_every_renderer_worker_count_and_start_frame() {
+    let stage = Stage::new();
+    let draw = |id: &str, renderer, workers, span: Option<&str>| {
+        let frames = stage.render("path.tsx", id, |job| {
+            job.renderer = renderer;
+            job.concurrency = Some(workers);
+            job.frames = span.map(|span| span.parse().expect("a span"));
+        });
+        frames.expect("renders")
+    };
+    let traced = draw("path", Renderer::Cpu, 1, None);
+    assert!(traced != draw("raster", Renderer::Cpu, 1, None), "path mode draws its own picture");
+    assert!(traced != draw("seeded", Renderer::Cpu, 1, None), "the seed changes the grain");
+    let renderers = if have_gpu() { vec![Renderer::Cpu, Renderer::Gpu, Renderer::Auto] } else { vec![Renderer::Cpu] };
+    for id in ["path", "blurred"] {
+        let first = draw(id, Renderer::Cpu, 1, None);
+        for &renderer in &renderers {
+            assert!(first == draw(id, renderer, 4, None), "{id} under {renderer:?}");
+            assert!(first[2] == draw(id, renderer, 1, Some("2..2"))[0], "{id}: a frame alone under {renderer:?}");
+        }
+    }
+}
+
+#[test]
 fn a_matcap_paints_the_ball_image_on_both_renderers() {
     let stage = Stage::new();
     let renderers = if have_gpu() { vec![Renderer::Cpu, Renderer::Gpu] } else { vec![Renderer::Cpu] };

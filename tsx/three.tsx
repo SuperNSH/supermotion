@@ -369,6 +369,8 @@ export type ObjectDesc3D = ShadowFlags3D & ModelPose3D & {
   material?: Material3D;
 };
 
+export type Quality3D = { mode: "path"; samples?: number; bounces?: number; seed?: number };
+
 export type Scene3DDesc = {
   camera: Camera3D | ModelCamera3D;
   background?: ColorInput3D | "environment" | null;
@@ -381,6 +383,7 @@ export type Scene3DDesc = {
   antialias?: 1 | 2 | 4;
   toneMapping?: ToneMapping3D;
   output?: Output3D;
+  quality?: Quality3D | null;
   exposure?: number;
   fog?: Fog3D | null;
   bloom?: Bloom3D | null;
@@ -475,6 +478,7 @@ type SceneValues = {
   antialias?: 1 | 2 | 4;
   toneMapping?: ToneMapping3D;
   output?: Output3D;
+  quality?: Quality3D | null;
   exposure?: number;
   fog?: Fog3D | null;
   bloom?: Bloom3D | null;
@@ -1415,6 +1419,8 @@ function normalizeSceneDesc(desc: Scene3DDesc, size?: PictureSize): Record<strin
   };
   const picture = outputJson(component, desc.output);
   if (picture !== null) out.output = picture;
+  const quality = qualityJson(component, desc.quality);
+  if (quality !== null) out.quality = quality;
   if (desc.envRotation !== undefined) {
     out.envRotation = finite(component, "envRotation", desc.envRotation);
   }
@@ -1843,6 +1849,29 @@ function outputJson(component: string, output: Output3D | undefined): Output3D |
     return { kind: "matte", ids: output.ids.map((id) => objectIdOf(component, id)) };
   }
   throw new Error(`${component}: output must be color, normal, objectId, depth or matte`);
+}
+
+function qualityJson(component: string, quality: Quality3D | null | undefined): Quality3D | null {
+  if (quality === undefined || quality === null) return null;
+  if (quality.mode !== "path") throw new Error(`${component}: quality mode must be "path", not "${quality.mode}"`);
+  for (const key of Object.keys(quality)) {
+    if (!["mode", "samples", "bounces", "seed"].includes(key)) {
+      throw new Error(`${component}: quality takes mode, samples, bounces and seed, not "${key}"`);
+    }
+  }
+  const whole = (name: "samples" | "bounces" | "seed", min: number, max: number): number | undefined => {
+    const value = quality[name];
+    if (value !== undefined && !(Number.isInteger(value) && value >= min && value <= max)) {
+      throw new Error(`${component}: quality ${name} must be from ${min} to ${max}, not ${value}`);
+    }
+    return value;
+  };
+  return {
+    mode: "path",
+    samples: whole("samples", 1, 4096),
+    bounces: whole("bounces", 1, 16),
+    seed: whole("seed", 0, 4294967295),
+  };
 }
 
 function motionBlurConfig(
@@ -2281,10 +2310,12 @@ function createSceneDescriptor(values: SceneValues, emitters: Emit[], revision: 
     const post = values.post === undefined ? "" : `"post":${JSON.stringify(postJson(component, values.post))},`;
     const picture = outputJson(component, values.output);
     const output = picture === null ? "" : `"output":${JSON.stringify(picture)},`;
+    const traced = qualityJson(component, values.quality);
+    const quality = traced === null ? "" : `"quality":${JSON.stringify(traced)},`;
     const lights: string[] = [];
     const objects: string[] = [];
     for (let i = 0; i < emitters.length; i++) emitters[i](IDENTITY, lights, objects, 0);
-    return `{"camera":${camera},${envRotation}${backgroundRotation}${backgroundBlurriness}${ssao}${dof}${godRays}${post}${output}${fields}${settings},"lights":[${lights.join(",")}],"objects":[${objects.join(",")}]}`;
+    return `{"camera":${camera},${envRotation}${backgroundRotation}${backgroundBlurriness}${ssao}${dof}${godRays}${post}${output}${quality}${fields}${settings},"lights":[${lights.join(",")}],"objects":[${objects.join(",")}]}`;
   };
   return (): string | string[] => {
     void revision();

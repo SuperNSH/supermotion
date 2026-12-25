@@ -20,7 +20,7 @@ use crate::refraction::{Refraction, attenuation_ratio};
 use crate::render::{
     BLOOM_TAPS, DOF_TAPS, Image, MAX_SIDE, aperture_taps, bloom_weights, camera_basis, camera_up, check_material,
     face_normal, halation_steps, line_material, line_quads, point_quads, points_material, reflection_matrix,
-    reflector_plane, reflector_quad, sprite_material, sprite_quad,
+    reflector_plane, reflector_quad, render, render_scenes, sprite_material, sprite_quad,
 };
 use crate::scene::{
     AlphaMode, Blending, Dof, Environment, Fog, Instance, LightKind, MAX_GOBOS, MAX_LIGHTS, MAX_SHADER_UNIFORMS,
@@ -1425,7 +1425,19 @@ impl GpuRenderer {
         (cache.custom_pipelines.len(), cache.custom_pipeline_compiles)
     }
 
+    fn upload(&self, image: &Image) -> GpuImage {
+        let (texture, _) = self.output(image.width, image.height);
+        let layout =
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(image.width * 4), rows_per_image: None };
+        self.queue.write_texture(texture.as_image_copy(), &image.rgba, layout, extent(image.width, image.height));
+        self.queue.submit([]);
+        GpuImage { texture, width: image.width, height: image.height }
+    }
+
     pub fn encode_and_submit(&self, scene: &Scene, width: u32, height: u32) -> Result<GpuImage> {
+        if scene.traced_path().is_some() {
+            return Ok(self.upload(&render(scene, width, height, 0)?));
+        }
         let data = data_scene(scene, height, true)?;
         let scene = data.as_ref().unwrap_or(scene);
         let (samples, factor) = self.scene_sample_config(scene, width, height)?;
@@ -1453,6 +1465,9 @@ impl GpuRenderer {
         let center = scenes[scenes.len() / 2];
         if center.output.is_middle_frame_only() {
             return self.encode_and_submit(center, width, height);
+        }
+        if scenes.iter().any(|scene| scene.traced_path().is_some()) {
+            return Ok(self.upload(&render_scenes(scenes, width, height, 0)?));
         }
         let data = scenes.iter().map(|scene| data_scene(scene, height, true)).collect::<Result<Vec<_>>>()?;
         let scenes: Vec<&Scene> =

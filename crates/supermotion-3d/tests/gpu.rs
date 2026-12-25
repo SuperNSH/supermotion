@@ -8,9 +8,9 @@ use std::sync::Arc;
 use glam::{Mat4, Vec2, Vec3, Vec4};
 use supermotion_3d::gpu::{GpuRenderer, render_gpu};
 use supermotion_3d::{
-    AlphaMode, Blending, Bloom, Dof, EnvMap, Environment, Fog, FontBook, GodRays, Image, Instance, Light, LightKind, Material,
-    Mesh, Object, Output, PostFx, Result, Scene, Ssao, Text3DOptions, Texture, TextureFilter, TextureWrap, ToneMapping,
-    lathe_mesh, parse_scene, primitive, render, srgb_color, text_mesh,
+    AlphaMode, Blending, Bloom, Dof, EnvMap, Environment, Fog, FontBook, GodRays, Image, Instance, Light, LightKind,
+    Material, Mesh, Object, Output, PathTrace, PostFx, Result, Scene, Ssao, Text3DOptions, Texture, TextureFilter,
+    TextureWrap, ToneMapping, lathe_mesh, parse_scene, primitive, render, render_scenes, srgb_color, text_mesh,
 };
 
 // why: Dx12's software adapter hangs, and Mesa's crashes, when test threads open and drop devices concurrently.
@@ -322,6 +322,30 @@ fn the_gpu_renderer_matches_the_cpu_on_every_side_output() -> Result<()> {
         let blurred = renderer.encode_and_submit_scenes(&[&scene, &scene, &scene], 160, 120)?.read(&device, &queue)?;
         assert!(psnr(&blurred.rgba, &gpu.rgba) >= 48.0, "{output:?}: motion blur of a still scene changes it");
     }
+    Ok(())
+}
+
+#[test]
+fn the_gpu_renderer_hands_back_the_cpu_traced_picture_of_a_path_scene() -> Result<()> {
+    let Some((device, queue)) = device() else {
+        return Ok(());
+    };
+    let renderer = GpuRenderer::new(&device, &queue)?;
+    let traced = |mut scene: Scene| {
+        scene.lights.retain(|light| !matches!(light.kind, LightKind::Ambient));
+        scene.objects.retain(|object| matches!(object, Object::Mesh { material, .. } if !material.wireframe));
+        let mut settings = PathTrace::default();
+        (settings.samples, settings.bounces) = (2, 2);
+        scene.path = Some(settings);
+        scene
+    };
+    let (one, two) = (traced(pbr_scene(1)?), traced(pbr_scene(1)?));
+    let read = |image| renderer.read_image(&image).map(|image| image.rgba);
+    assert!(read(renderer.encode_and_submit(&one, 96, 72)?)? == render(&one, 96, 72, 4)?.rgba);
+    let mut moved = two;
+    moved.camera.position.x += 0.5;
+    let blurred = read(renderer.encode_and_submit_scenes(&[&one, &moved], 96, 72)?)?;
+    assert!(blurred == render_scenes(&[&one, &moved], 96, 72, 4)?.rgba);
     Ok(())
 }
 

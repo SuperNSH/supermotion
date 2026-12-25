@@ -155,7 +155,7 @@ pub(crate) fn prepare_list(list: &DisplayList, gpu: Option<&SharedGpuContext>) -
             .filter(|(held, _)| held.upgrade().is_some_and(|held| Arc::ptr_eq(&held, pixels)))
             .map(|(_, picture)| picture.clone());
         if let Some(picture) = picture
-            && let Err(message) = picture.scene.get(gpu)
+            && let Err(message) = prepare_picture(&picture, pixels, gpu)
         {
             failure = Some(Error::invalid(message));
         }
@@ -164,6 +164,17 @@ pub(crate) fn prepare_list(list: &DisplayList, gpu: Option<&SharedGpuContext>) -
         Some(error) => Err(error),
         None => Ok(()),
     }
+}
+
+fn prepare_picture(picture: &GpuPicture, pixels: &Pixels, gpu: Option<&SharedGpuContext>) -> Result<(), String> {
+    if traced(&picture.scene.get(gpu)?) {
+        pixels.rgba.load()?;
+    }
+    Ok(())
+}
+
+fn traced(scenes: &[Arc<Scene>]) -> bool {
+    scenes.iter().any(|scene| scene.traced_path().is_some())
 }
 
 pub(crate) struct ThreeTextures;
@@ -177,6 +188,9 @@ impl TextureSource for ThreeTextures {
             .get(&(Arc::as_ptr(pixels) as usize))
             .filter(|(held, _)| held.upgrade().is_some_and(|held| Arc::ptr_eq(&held, pixels)))
             .map(|(_, picture)| picture.clone())?;
+        if picture.scene.get_prepared_gpu().is_ok_and(|scenes| traced(&scenes)) {
+            return None;
+        }
         Some(picture.texture.get_or_init(|| render_on_gpu(&picture, shared)).clone())
     }
 }
@@ -838,7 +852,7 @@ impl SharedLoader<'_> {
             SharedLoader { assets: self.assets, gpu: self.gpu, depth: self.depth + 1, max_subtree_depth: 0 };
         let child_scene = supermotion_3d::parse_scene(scene_json, &mut child_loader)?;
         let subtree_depth = 1u8.saturating_add(child_loader.max_subtree_depth);
-        let rgba = if let Some(shared) = self.gpu {
+        let rgba = if let Some(shared) = self.gpu.filter(|_| child_scene.traced_path().is_none()) {
             let renderer = RENDERER
                 .get_or_init(|| {
                     GpuRenderer::new(shared.device(), shared.queue())
@@ -854,7 +868,8 @@ impl SharedLoader<'_> {
             renderer.recycle(gpu_image.texture);
             image.rgba
         } else {
-            supermotion_3d::render(&child_scene, width, height, 1)?.rgba
+            let threads = usize::from(self.gpu.is_none());
+            supermotion_3d::render(&child_scene, width, height, threads)?.rgba
         };
         Ok((rgba, subtree_depth))
     }
@@ -1106,15 +1121,37 @@ mod tests {
 
     use nsh_scene::{
         DisplayItem, DisplayList,
-        display::{AxisPosition, ImageFit, ImageItem, Radii, Rect, Rgba, Size},
+        display::{AxisPosition, ImageFit, ImageItem, PixelBytes, Pixels, Radii, Rect, Rgba, Size},
     };
 
-    use std::sync::atomic::Ordering;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     use super::{CARRIER, MAX_DESCRIPTION_BYTES, MAX_DESCRIPTIONS, MAX_SCENE_BYTES, ThreeScenes};
     use crate::assets::AssetResolver;
 
     const EMPTY_SCENE: &str = r#"{"camera":{"position":[0,0,5],"target":[0,0,0],"up":[0,1,0],"fov":45,"near":0.1,"far":100},"environment":"none","objects":[]}"#;
+
+    #[test]
+    fn a_traced_picture_is_traced_before_the_painter_takes_it() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let assets = Arc::new(AssetResolver::new(dir.path(), &[]).expect("a resolver"));
+        let assets = Arc::new(super::SceneAssets::new(assets));
+        let traced = EMPTY_SCENE.replacen('{', r#"{"quality":{"mode":"path","samples":1,"bounces":1},"#, 1);
+        for (scene, early) in [(traced.as_str(), true), (EMPTY_SCENE, false)] {
+            let stored = super::StoredScene::Single(scene.into());
+            let scene = Arc::new(super::LazyScene::new(stored, assets.clone()));
+            let picture = super::GpuPicture { scene, width: 4, height: 4, texture: Default::default() };
+            let made = Arc::new(AtomicBool::new(false));
+            let flag = made.clone();
+            let rgba = PixelBytes::lazy(move || {
+                flag.store(true, Ordering::Relaxed);
+                Ok(vec![0; 64])
+            });
+            let pixels = Pixels { width: 4, height: 4, rgba, premultiplied: false };
+            super::prepare_picture(&picture, &pixels, None).expect("prepares");
+            assert_eq!(made.load(Ordering::Relaxed), early, "{early}");
+        }
+    }
 
     fn scenes() -> (tempfile::TempDir, ThreeScenes) {
         let dir = tempfile::tempdir().expect("a temp dir");

@@ -17,9 +17,10 @@ use crate::lut::Lut3D;
 use crate::model::{ClipLayer, ModelAsset, Posing, Selector, unknown_name};
 use crate::scene::{
     AlphaMode, Blending, Bloom, Camera, Dof, Environment, Fog, GodRays, Instance, Light, LightKind, MAX_GOBOS, MAX_IOR,
-    MAX_SHADER_UNIFORMS, MIN_IOR, Material, Mesh, MotionBlur, Object, Output, PostFx, Scene, ShaderMaterial,
-    ShaderUniformKind, Ssao, Texture, TextureFilter, TextureWrap, ToneMapping, check_clip_plane, check_contact_shadows,
-    check_points, check_reflector, check_sprite, check_transform, rect_area_basis, srgb_color,
+    MAX_PATH_BOUNCES, MAX_PATH_SAMPLES, MAX_SHADER_UNIFORMS, MIN_IOR, Material, Mesh, MotionBlur, Object, Output,
+    PathTrace, PostFx, Scene, ShaderMaterial, ShaderUniformKind, Ssao, Texture, TextureFilter, TextureWrap,
+    ToneMapping, check_clip_plane, check_contact_shadows, check_points, check_reflector, check_sprite, check_transform,
+    rect_area_basis, srgb_color,
 };
 use crate::sdf::{
     self, DEFAULT_SDF_RESOLUTION, MAX_SDF_RESOLUTION, MIN_SDF_RESOLUTION, SdfColor, SdfColorZone, SdfNode, SdfOptions,
@@ -152,6 +153,7 @@ pub fn parse_scene(json: &str, assets: &mut dyn Assets) -> Result<Scene> {
         post: post(root.get("post"), assets).map_err(scene_error)?,
         motion_blur: motion_blur(root.get("motionBlur")).map_err(scene_error)?,
         output: output(root.get("output")).map_err(scene_error)?,
+        path: quality(root.get("quality")).map_err(scene_error)?,
         ..Scene::default()
     };
     scene.check_sky()?;
@@ -2086,6 +2088,30 @@ fn output(value: Option<&Value>) -> Result<Output> {
     Ok(output)
 }
 
+fn quality(value: Option<&Value>) -> Result<Option<PathTrace>> {
+    let Some(value) = value.filter(|value| !value.is_null()) else {
+        return Ok(None);
+    };
+    let fields = object(value, "quality")?;
+    let mut path = PathTrace::default();
+    for (name, value) in fields.iter().filter(|(_, value)| !value.is_null()) {
+        let read = |min, max| u32_range(Some(value), &format!("quality {name}"), min, max);
+        match name.as_str() {
+            "mode" => {}
+            "samples" => path.samples = read(1, MAX_PATH_SAMPLES)?,
+            "bounces" => path.bounces = read(1, MAX_PATH_BOUNCES)?,
+            "seed" => path.seed = read(0, u32::MAX)?,
+            other => {
+                return Err(Error::new(format!("quality takes mode, samples, bounces and seed, not \"{other}\"")));
+            }
+        }
+    }
+    match fields.get("mode").and_then(Value::as_str) {
+        Some("path") => Ok(Some(path)),
+        _ => Err(Error::new("quality mode must be \"path\"")),
+    }
+}
+
 fn tone_mapping(value: Option<&Value>) -> Result<ToneMapping> {
     match value.and_then(Value::as_str).unwrap_or("aces") {
         "aces" => Ok(ToneMapping::Aces),
@@ -3142,6 +3168,27 @@ mod tests {
         assert_eq!(tone_mapping(Some(&serde_json::json!("agx")))?, ToneMapping::AgX);
         let message = tone_mapping(Some(&serde_json::json!("filmic"))).err().map(|error| error.message().to_owned());
         assert_eq!(message.as_deref(), Some("toneMapping must be aces, neutral, agx or linear, not \"filmic\""));
+        Ok(())
+    }
+
+    #[test]
+    fn quality_path_is_read_and_checked() -> Result<()> {
+        let parse = |quality: &str| parse_scene(&format!(r#"{{{SCENE_HEAD}{quality}}}"#), &mut StubAssets);
+        assert_eq!(parse("")?.path, None);
+        assert_eq!(parse(r#","quality":null"#)?.path, None);
+        assert_eq!(parse(r#","quality":{"mode":"path"}"#)?.path, Some(PathTrace::default()));
+        let settings = parse(r#","quality":{"mode":"path","samples":9,"bounces":2,"seed":4294967295}"#)?.path;
+        assert_eq!(settings.map(|path| (path.samples, path.bounces, path.seed)), Some((9, 2, u32::MAX)));
+        for (quality, wanted) in [
+            (r#"{"mode":"raster"}"#, "Scene3D: quality mode must be \"path\""),
+            (r#"{"mode":"path","samples":4097}"#, "quality samples must be a whole number from 1 to 4096"),
+            (r#"{"mode":"path","bounces":0}"#, "quality bounces must be a whole number from 1 to 16"),
+            (r#"{"mode":"path","seed":1.5}"#, "quality seed must be a whole number from 0 to 4294967295"),
+            (r#"{"mode":"path","depth":1}"#, "quality takes mode, samples, bounces and seed, not \"depth\""),
+        ] {
+            let message = parse(&format!(r#","quality":{quality}"#)).err().map(|error| error.message().to_owned());
+            assert!(message.as_ref().is_some_and(|message| message.contains(wanted)), "{message:?}");
+        }
         Ok(())
     }
 

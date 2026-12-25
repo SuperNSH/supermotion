@@ -1,0 +1,503 @@
+use std::sync::Arc;
+
+use glam::{Mat4, Vec3, Vec4};
+use supermotion_3d::{
+    Dof, EnvMap, Environment, Image, Light, LightKind, Material, Mesh, Object, Output, PathTrace, Result, Scene,
+    Texture, ToneMapping, primitive, render, srgb_to_linear,
+};
+
+fn pixel(image: &Image, x: u32, y: u32) -> [u8; 4] {
+    let offset = ((y * image.width + x) * 4) as usize;
+    [image.rgba[offset], image.rgba[offset + 1], image.rgba[offset + 2], image.rgba[offset + 3]]
+}
+
+fn linear(image: &Image, x: u32, y: u32) -> f32 {
+    srgb_to_linear(f32::from(pixel(image, x, y)[0]) / 255.0)
+}
+
+fn lambert(albedo: f32) -> Material {
+    let mut material = Material::default();
+    material.color = Vec4::new(albedo, albedo, albedo, 1.0);
+    material.roughness = 1.0;
+    material.specular = 0.0;
+    material
+}
+
+fn object(mesh: Mesh, matrix: Mat4, material: Material) -> Object {
+    Object::Mesh { mesh: Arc::new(mesh), matrix, material }
+}
+
+fn traced(objects: Vec<Object>, samples: u32, bounces: u32) -> Scene {
+    let mut settings = PathTrace::default();
+    settings.samples = samples;
+    settings.bounces = bounces;
+    let mut scene = Scene::default();
+    scene.environment = Environment::None;
+    scene.tone_mapping = ToneMapping::Linear;
+    scene.objects = objects;
+    scene.path = Some(settings);
+    scene
+}
+
+fn under_sky(mut scene: Scene, texels: Vec<Vec3>, width: u32, height: u32) -> Result<Scene> {
+    scene.environment = Environment::Studio;
+    scene.env_map = Some(Arc::new(EnvMap::from_texels(width, height, texels)?));
+    Ok(scene)
+}
+
+fn closed_box(bounces: u32) -> Result<Scene> {
+    let mut walls = lambert(0.5);
+    walls.double_sided = true;
+    walls.emissive = Vec3::splat(0.2);
+    let mut scene = traced(vec![object(primitive("box", &[4.0, 4.0, 4.0])?, Mat4::IDENTITY, walls)], 8, bounces);
+    scene.camera.position = Vec3::new(0.3, 0.2, 1.0);
+    Ok(scene)
+}
+
+#[test]
+fn a_closed_white_box_converges_to_the_grey_of_its_bounce_series() -> Result<()> {
+    for (bounces, series) in [(1, 1.5), (2, 1.75), (16, 2.0)] {
+        let image = render(&closed_box(bounces)?, 32, 32, 2)?;
+        for (x, y) in [(16, 16), (0, 0), (31, 31), (5, 27)] {
+            let got = linear(&image, x, y);
+            assert!((got - 0.2 * series).abs() < 0.006, "{bounces} bounces at {x},{y}: {got}");
+            assert_eq!(pixel(&image, x, y)[3], 255);
+        }
+    }
+    Ok(())
+}
+
+fn noisy_scene() -> Result<Scene> {
+    let mut metal = Material::default();
+    metal.color = Vec4::new(0.9, 0.6, 0.2, 1.0);
+    metal.metalness = 1.0;
+    metal.roughness = 0.3;
+    let objects = vec![
+        object(primitive("sphere", &[0.8])?, Mat4::IDENTITY, metal),
+        object(
+            primitive("plane", &[6.0, 6.0])?,
+            Mat4::from_translation(Vec3::NEG_Y) * Mat4::from_rotation_x(-std::f32::consts::FRAC_PI_2),
+            Material::default(),
+        ),
+    ];
+    let mut scene = traced(objects, 4, 3);
+    scene.environment = Environment::Sunset;
+    Ok(scene)
+}
+
+#[test]
+fn the_grain_is_the_same_for_any_worker_count_and_changes_with_the_seed() -> Result<()> {
+    let mut scene = noisy_scene()?;
+    let one = render(&scene, 70, 50, 1)?;
+    assert_eq!(one, render(&scene, 70, 50, 4)?);
+    assert_eq!(one, render(&scene, 70, 50, 1)?);
+    if let Some(settings) = &mut scene.path {
+        settings.seed = 1;
+    }
+    assert_ne!(one, render(&scene, 70, 50, 4)?);
+    Ok(())
+}
+
+#[test]
+fn a_white_surface_under_a_white_sky_is_as_bright_as_the_sky() -> Result<()> {
+    let sphere = object(primitive("sphere", &[1.0])?, Mat4::IDENTITY, lambert(1.0));
+    let scene = under_sky(traced(vec![sphere], 64, 2), vec![Vec3::splat(0.5); 8], 4, 2)?;
+    let image = render(&scene, 33, 33, 4)?;
+    let got = linear(&image, 16, 16);
+    assert!((got - 0.5).abs() < 0.01, "{got}");
+    assert_eq!(pixel(&image, 0, 0)[3], 0, "a ray that leaves the camera and hits nothing stays transparent");
+    Ok(())
+}
+
+#[test]
+fn a_mirror_metal_shows_the_part_of_the_sky_it_faces() -> Result<()> {
+    let mut mirror = Material::default();
+    mirror.metalness = 1.0;
+    mirror.roughness = 0.0;
+    let plane = object(primitive("plane", &[4.0, 4.0])?, Mat4::from_rotation_x(-0.6), mirror);
+    let mut texels = vec![Vec3::splat(0.8); 32 * 8];
+    texels.extend(vec![Vec3::ZERO; 32 * 8]);
+    let scene = under_sky(traced(vec![plane], 32, 1), texels.clone(), 32, 16)?;
+    let up = linear(&render(&scene, 17, 17, 1)?, 8, 8);
+    let mut down = scene;
+    down.objects = vec![match down.objects.remove(0) {
+        Object::Mesh { mesh, material, .. } => Object::Mesh { mesh, matrix: Mat4::from_rotation_x(0.6), material },
+        other => other,
+    }];
+    let down = linear(&render(&down, 17, 17, 1)?, 8, 8);
+    assert!(
+        up > 0.7 && down < 0.05,
+        "a mirror tipped up shows the bright sky, tipped down the dark ground: {up} {down}"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_mask_and_a_single_sided_back_face_let_the_view_through() -> Result<()> {
+    let glow = |emissive: Vec3| {
+        let mut material = lambert(0.0);
+        material.emissive = emissive;
+        material
+    };
+    let wall = object(primitive("plane", &[6.0, 6.0])?, Mat4::IDENTITY, glow(Vec3::X));
+    let near = Mat4::from_translation(Vec3::Z);
+    let mut cut = glow(Vec3::Y);
+    cut.color.w = 0.25;
+    cut.alpha_mode = supermotion_3d::AlphaMode::Mask { cutoff: 0.5 };
+    let turned = near * Mat4::from_rotation_y(std::f32::consts::PI);
+    for front in [
+        object(primitive("plane", &[6.0, 6.0])?, near, cut),
+        object(primitive("plane", &[6.0, 6.0])?, turned, glow(Vec3::Y)),
+    ] {
+        let image = render(&traced(vec![wall.clone(), front], 4, 1), 9, 9, 1)?;
+        assert_eq!(pixel(&image, 4, 4), [255, 0, 0, 255]);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_lens_blurs_what_is_out_of_focus_and_keeps_the_focus_plane_sharp() -> Result<()> {
+    let mut glow = lambert(0.0);
+    glow.emissive = Vec3::ONE;
+    let half = object(primitive("plane", &[2.0, 4.0])?, Mat4::from_translation(Vec3::NEG_X), glow);
+    let edge = |focus: f32| -> Result<usize> {
+        let mut scene = traced(vec![half.clone()], 64, 1);
+        let mut dof = Dof::default();
+        dof.focus_distance = focus;
+        dof.aperture = 1.0;
+        dof.max_blur = 0.1;
+        scene.dof = Some(dof);
+        let image = render(&scene, 64, 64, 4)?;
+        Ok((0..64).filter(|&x| (8..248).contains(&pixel(&image, x, 32)[3])).count())
+    };
+    let (sharp, soft) = (edge(5.0)?, edge(2.5)?);
+    assert!(sharp <= 2 && soft >= 6, "sharp {sharp}, soft {soft}");
+    Ok(())
+}
+
+#[test]
+fn path_mode_names_what_it_cannot_draw() -> Result<()> {
+    type Change = fn(&mut Scene, &mut Material);
+    let cases: [(&str, Change); 10] = [
+        ("matcap", |_, material| {
+            material.matcap = supermotion_3d::Texture::from_srgb_rgba8(1, 1, &[255; 4]).ok().map(Arc::new);
+        }),
+        ("toonSteps", |_, material| material.toon_steps = 3),
+        ("wireframe", |_, material| material.wireframe = true),
+        ("shadowCatcher", |_, material| material.shadow_catcher = Some(0.5)),
+        ("fog", |scene, _| scene.fog = Some(supermotion_3d::Fog::Exp2 { density: 0.1, color: Vec3::ONE })),
+        ("ssao", |scene, _| scene.ssao = Some(Default::default())),
+        ("godRays", |scene, _| {
+            scene.background = Some(Vec4::ONE);
+            scene.god_rays = Some(Default::default());
+        }),
+        ("triplanar", |_, material| material.triplanar = Some(1.0)),
+        ("blades", |scene, _| {
+            let mut dof = Dof::default();
+            dof.blades = 6;
+            scene.dof = Some(dof);
+        }),
+        ("squeeze", |scene, _| {
+            let mut dof = Dof::default();
+            dof.squeeze = 2.0;
+            scene.dof = Some(dof);
+        }),
+    ];
+    for (name, change) in cases {
+        let mut scene = traced(Vec::new(), 1, 1);
+        let mut material = Material::default();
+        change(&mut scene, &mut material);
+        scene.objects = vec![object(primitive("box", &[1.0, 1.0, 1.0])?, Mat4::IDENTITY, material)];
+        let error = render(&scene, 8, 8, 1).expect_err(name).to_string();
+        assert!(error.contains("path mode") && error.contains(name), "{name}: {error}");
+    }
+    let line = Object::Line { points: vec![Vec3::ZERO, Vec3::X], width: 0.1, color: Vec4::ONE, matrix: Mat4::IDENTITY };
+    let error = render(&traced(vec![line], 1, 1), 8, 8, 1).expect_err("line").to_string();
+    assert!(error.contains("Line3D"), "{error}");
+    for (samples, bounces, name) in [(0, 1, "samples"), (4097, 1, "samples"), (1, 0, "bounces"), (1, 17, "bounces")] {
+        let error = render(&traced(Vec::new(), samples, bounces), 8, 8, 1).expect_err(name).to_string();
+        assert!(error.contains(name), "{error}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_data_output_is_the_same_with_and_without_path_mode() -> Result<()> {
+    let mut scene = noisy_scene()?;
+    scene.output = Output::Normal;
+    let traced = render(&scene, 32, 32, 2)?;
+    scene.path = None;
+    assert_eq!(traced, render(&scene, 32, 32, 2)?);
+    Ok(())
+}
+
+fn emitter(color: Vec3) -> Material {
+    let mut material = lambert(0.0);
+    material.emissive = color;
+    material
+}
+
+fn glass(thickness: f32) -> Material {
+    let mut material = Material::default();
+    material.roughness = 0.0;
+    material.transmission = 1.0;
+    material.thickness = thickness;
+    material
+}
+
+fn plane(size: f32, matrix: Mat4, material: Material) -> Result<Object> {
+    Ok(object(primitive("plane", &[size, size])?, matrix, material))
+}
+
+fn light(kind: LightKind, position: Vec3, intensity: f32) -> Light {
+    let mut light = Light::default();
+    light.kind = kind;
+    light.position = position;
+    light.intensity = intensity;
+    light
+}
+
+fn rgb(image: &Image, x: u32, y: u32) -> Vec3 {
+    let [r, g, b, _] = pixel(image, x, y).map(|channel| srgb_to_linear(f32::from(channel) / 255.0));
+    Vec3::new(r, g, b)
+}
+
+#[test]
+fn a_red_wall_tints_the_white_floor_beside_it() -> Result<()> {
+    let mut red = lambert(0.8);
+    red.color = Vec4::new(0.8, 0.0, 0.0, 1.0);
+    let floor = plane(8.0, Mat4::from_rotation_x(-std::f32::consts::FRAC_PI_2), lambert(0.8))?;
+    let wall = plane(
+        4.0,
+        Mat4::from_translation(Vec3::new(-1.0, 2.0, 0.0)) * Mat4::from_rotation_y(std::f32::consts::FRAC_PI_2),
+        red,
+    )?;
+    let tint = |bounces: u32| -> Result<Vec3> {
+        let mut scene = traced(vec![floor.clone(), wall.clone()], 256, bounces);
+        scene.lights = vec![light(LightKind::Directional, Vec3::new(2.0, 3.0, 0.0), 2.0)];
+        scene.camera.position = Vec3::new(1.0, 5.0, 3.0);
+        scene.camera.target = Vec3::new(-0.6, 0.0, 0.0);
+        Ok(rgb(&render(&scene, 33, 33, 4)?, 16, 16))
+    };
+    let (direct, bounced) = (tint(1)?, tint(3)?);
+    assert!(direct.x > 0.2 && (direct.x - direct.y).abs() < 0.01, "one bounce sees only the light: {direct}");
+    assert!(bounced.x > bounced.y + 0.05, "the wall colours the floor: {bounced}");
+    Ok(())
+}
+
+#[test]
+fn a_matte_surface_under_each_light_matches_the_rasteriser() -> Result<()> {
+    let cone = LightKind::Spot { cone_degrees: 40.0 };
+    let rect = LightKind::RectArea { width: 2.0, height: 1.0 };
+    for (kind, intensity) in [(LightKind::Directional, 1.5), (LightKind::Point, 6.0), (cone, 6.0), (rect, 2.0)] {
+        let mut scene = traced(vec![plane(6.0, Mat4::IDENTITY, lambert(0.8))?], 512, 1);
+        scene.lights = vec![light(kind, Vec3::new(0.5, 0.5, 2.0), intensity)];
+        let path = linear(&render(&scene, 17, 17, 4)?, 8, 8);
+        scene.path = None;
+        scene.antialias = 1;
+        let raster = linear(&render(&scene, 17, 17, 1)?, 8, 8);
+        assert!(raster > 0.05 && (path - raster).abs() < 0.012, "{kind:?}: path {path}, raster {raster}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_spot_throws_its_picture_as_it_does_for_the_rasteriser() -> Result<()> {
+    let halves = [255, 0, 0, 255, 0, 0, 255, 255];
+    let mut scene = traced(vec![plane(6.0, Mat4::IDENTITY, lambert(0.8))?], 256, 1);
+    let mut spot = light(LightKind::Spot { cone_degrees: 60.0 }, Vec3::new(0.0, 0.0, 2.0), 6.0);
+    spot.gobo = Some(0);
+    scene.lights = vec![spot];
+    scene.gobos = vec![Arc::new(Texture::from_srgb_rgba8(2, 1, &halves)?)];
+    let path = render(&scene, 33, 33, 4)?;
+    scene.path = None;
+    let raster = render(&scene, 33, 33, 1)?;
+    for x in [13, 19] {
+        let (path, raster) = (rgb(&path, x, 16), rgb(&raster, x, 16));
+        assert!(raster.max_element() > 0.05 && (path - raster).abs().max_element() < 0.02, "{x}: {path} {raster}");
+    }
+    assert!(rgb(&path, 13, 16).distance(rgb(&path, 19, 16)) > 0.05);
+    Ok(())
+}
+
+#[test]
+fn anything_shadows_a_light_unless_it_casts_none() -> Result<()> {
+    let floor = plane(6.0, Mat4::IDENTITY, lambert(0.8))?;
+    let blocker = plane(1.0, Mat4::from_translation(Vec3::new(1.0, 0.0, 1.0)), lambert(0.8))?;
+    for kind in [LightKind::Directional, LightKind::Point, LightKind::RectArea { width: 0.2, height: 0.2 }] {
+        let mut scene = traced(vec![floor.clone(), blocker.clone()], 16, 1);
+        let intensity = match kind {
+            LightKind::Directional => 2.0,
+            LightKind::Point => 40.0,
+            _ => 640.0,
+        };
+        scene.lights = vec![light(kind, Vec3::new(2.0, 0.0, 2.0), intensity)];
+        let shadowed = linear(&render(&scene, 17, 17, 1)?, 8, 8);
+        scene.lights[0].cast_shadow = false;
+        let lit = linear(&render(&scene, 17, 17, 1)?, 8, 8);
+        assert!(shadowed < 0.01 && lit > 0.1, "{kind:?}: {shadowed} {lit}");
+    }
+    Ok(())
+}
+
+#[test]
+fn ambient_and_hemisphere_light_fills_only_what_sees_the_open_sky() -> Result<()> {
+    let open = |kind: LightKind| -> Result<f32> {
+        let mut scene = traced(vec![plane(6.0, Mat4::IDENTITY, lambert(0.5))?], 64, 2);
+        scene.lights = vec![light(kind, Vec3::Z, 0.4)];
+        Ok(linear(&render(&scene, 9, 9, 1)?, 4, 4))
+    };
+    assert!((open(LightKind::Ambient)? - 0.2).abs() < 0.006);
+    let hemisphere = open(LightKind::Hemisphere { ground_color: Vec3::ZERO })?;
+    assert!((hemisphere - 0.2 * 5.0 / 6.0).abs() < 0.01, "cosine weighted over the sky half: {hemisphere}");
+    let mut boxed = closed_box(1)?;
+    let plain = render(&boxed, 16, 16, 1)?;
+    boxed.lights = vec![light(LightKind::Ambient, Vec3::Z, 1.0)];
+    assert_eq!(plain, render(&boxed, 16, 16, 1)?);
+    Ok(())
+}
+
+#[test]
+fn a_mirror_shows_the_rect_light_that_the_camera_does_not() -> Result<()> {
+    let mut mirror = Material::default();
+    mirror.color = Vec4::ONE;
+    mirror.metalness = 1.0;
+    mirror.roughness = 0.0;
+    let mut scene = traced(vec![plane(4.0, Mat4::IDENTITY, mirror)?], 64, 1);
+    scene.lights = vec![light(LightKind::RectArea { width: 8.0, height: 8.0 }, Vec3::new(0.0, 0.0, 9.0), 0.5)];
+    let seen = linear(&render(&scene, 17, 17, 1)?, 8, 8);
+    assert!((seen - 0.5).abs() < 0.03, "a mirror shows the light's own brightness: {seen}");
+    scene.objects.clear();
+    assert_eq!(pixel(&render(&scene, 17, 17, 1)?, 8, 8), [0; 4]);
+    Ok(())
+}
+
+#[test]
+fn glass_behind_glass_still_shows_the_wall() -> Result<()> {
+    let wall = plane(8.0, Mat4::IDENTITY, emitter(Vec3::X))?;
+    let mut green = glass(0.0);
+    green.color = Vec4::new(0.5, 1.0, 1.0, 1.0);
+    let at = |z: f32| Mat4::from_translation(Vec3::Z * z);
+    let scene = traced(vec![wall, plane(3.0, at(1.0), glass(0.0))?, plane(3.0, at(2.0), green)?], 512, 1);
+    let seen = rgb(&render(&scene, 9, 9, 4)?, 4, 4);
+    let through = (1.0 - 0.0769_f32).powi(2) * 0.5;
+    assert!((seen.x - through).abs() < 0.03 && seen.y < 0.01, "two panes and one tint: {seen}");
+    Ok(())
+}
+
+#[test]
+fn thin_glass_over_nothing_stays_see_through() -> Result<()> {
+    let image = render(&traced(vec![plane(3.0, Mat4::IDENTITY, glass(0.0))?], 256, 2), 9, 9, 1)?;
+    let alpha = pixel(&image, 4, 4)[3];
+    assert!((10..40).contains(&alpha), "only the reflection covers: {alpha}");
+    Ok(())
+}
+
+#[test]
+fn a_solid_glass_ball_turns_the_view_behind_it_around() -> Result<()> {
+    let half = |x: f32, color: Vec3| plane(4.0, Mat4::from_translation(Vec3::new(x, 0.0, -3.0)), emitter(color));
+    let ball = object(primitive("sphere", &[1.0])?, Mat4::IDENTITY, glass(2.0));
+    let scene = traced(vec![half(-2.0, Vec3::X)?, half(2.0, Vec3::Y)?, ball], 64, 1);
+    let image = render(&scene, 65, 65, 4)?;
+    let (left, right) = (rgb(&image, 27, 32), rgb(&image, 37, 32));
+    assert!(left.y > left.x + 0.3 && right.x > right.y + 0.3, "left {left}, right {right}");
+    Ok(())
+}
+
+#[test]
+fn thick_glass_takes_its_colour_from_the_distance_inside_it() -> Result<()> {
+    let mut tinted = glass(2.0);
+    tinted.attenuation_color = Vec3::new(1.0, 0.25, 0.25);
+    tinted.attenuation_distance = 2.0;
+    let slab = object(primitive("box", &[3.0, 3.0, 2.0])?, Mat4::IDENTITY, tinted);
+    let wall = plane(8.0, Mat4::from_translation(Vec3::NEG_Z * 2.0), emitter(Vec3::ONE))?;
+    let seen = rgb(&render(&traced(vec![wall, slab], 1024, 1), 9, 9, 4)?, 4, 4);
+    assert!((seen.x - 0.92).abs() < 0.04 && (seen.y - 0.23).abs() < 0.03, "{seen}");
+    Ok(())
+}
+
+#[test]
+fn a_tinted_pane_colours_the_light_that_passes_through_it() -> Result<()> {
+    let floor = plane(6.0, Mat4::IDENTITY, lambert(0.8))?;
+    let mut red = glass(0.0);
+    red.color = Vec4::new(1.0, 0.1, 0.1, 1.0);
+    let pane = plane(1.0, Mat4::from_translation(Vec3::new(1.0, 0.0, 1.0)), red)?;
+    let mut scene = traced(vec![floor, pane], 16, 1);
+    scene.lights = vec![light(LightKind::Directional, Vec3::new(2.0, 0.0, 2.0), 2.0)];
+    let seen = rgb(&render(&scene, 17, 17, 1)?, 8, 8);
+    assert!(seen.x > 0.2 && seen.y < seen.x * 0.2, "{seen}");
+    Ok(())
+}
+
+#[test]
+fn lights_and_glass_give_the_same_bytes_for_any_worker_count() -> Result<()> {
+    let mut scene = noisy_scene()?;
+    scene.lights = vec![
+        light(LightKind::RectArea { width: 2.0, height: 2.0 }, Vec3::new(1.0, 3.0, 2.0), 2.0),
+        light(LightKind::Point, Vec3::new(-2.0, 2.0, 1.0), 4.0),
+    ];
+    scene.objects.push(object(primitive("sphere", &[0.4])?, Mat4::from_translation(Vec3::Z * 1.5), glass(0.8)));
+    assert_eq!(render(&scene, 70, 50, 1)?, render(&scene, 70, 50, 4)?);
+    Ok(())
+}
+
+#[test]
+fn glass_over_a_solid_background_shows_the_background() -> Result<()> {
+    let behind = Vec3::new(0.8, 0.6, 0.1);
+    let over = |thing: Object| -> Result<Image> {
+        let mut scene = traced(vec![thing], 512, 2);
+        scene.background = Some(behind.extend(1.0));
+        render(&scene, 17, 17, 4)
+    };
+    let mut tinted = glass(0.0);
+    tinted.color = Vec4::new(0.5, 1.0, 1.0, 1.0);
+    let pane = over(plane(1.0, Mat4::IDENTITY, tinted)?)?;
+    let through = behind * Vec3::new(0.5, 1.0, 1.0) * (1.0 - 0.0769);
+    assert!(rgb(&pane, 8, 8).distance(through) < 0.03, "a tinted pane: {}", rgb(&pane, 8, 8));
+    assert!(rgb(&pane, 0, 0).distance(behind) < 0.01);
+    let ball = over(object(primitive("sphere", &[1.0])?, Mat4::IDENTITY, glass(2.0)))?;
+    assert!(rgb(&ball, 8, 8).distance(behind * 0.96) < 0.03, "a solid ball: {}", rgb(&ball, 8, 8));
+    assert_eq!((pixel(&pane, 8, 8)[3], pixel(&ball, 8, 8)[3]), (255, 255));
+    Ok(())
+}
+
+#[test]
+fn glass_over_an_environment_backdrop_turns_with_the_backdrop() -> Result<()> {
+    let row: Vec<Vec3> = (0..32).map(|x| if x < 16 { Vec3::X } else { Vec3::Y }).collect();
+    let mut scene = under_sky(traced(Vec::new(), 256, 2), row.repeat(16), 32, 16)?;
+    scene.background_environment = true;
+    for turn in [0.0, std::f32::consts::PI] {
+        scene.background_rotation = Some(turn);
+        scene.objects.clear();
+        let bare = rgb(&render(&scene, 17, 17, 4)?, 4, 8);
+        scene.objects = vec![object(primitive("box", &[3.0, 3.0, 0.2])?, Mat4::IDENTITY, glass(0.2))];
+        let paned = rgb(&render(&scene, 17, 17, 4)?, 4, 8);
+        assert!(paned.distance(bare * 0.92) < 0.12, "turned {turn}: {paned} through glass, {bare} beside");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_lens_never_blurs_further_than_max_blur() -> Result<()> {
+    let mut glow = lambert(0.0);
+    glow.emissive = Vec3::ONE;
+    let partly = |focus: f32, depth: f32| -> Result<usize> {
+        let half = plane_at(5.0 - depth, glow.clone())?;
+        let mut scene = traced(vec![half], 256, 1);
+        let mut dof = Dof::default();
+        (dof.focus_distance, dof.aperture, dof.max_blur) = (focus, 10.0, 0.05);
+        scene.dof = Some(dof);
+        let image = render(&scene, 64, 64, 4)?;
+        Ok((0..64).filter(|&x| (8..248).contains(&pixel(&image, x, 32)[3])).count())
+    };
+    for (focus, depth) in [(6.0, 3.0), (6.0, 5.0), (2.0, 5.0)] {
+        let soft = partly(focus, depth)?;
+        assert!((3..=8).contains(&soft), "focus {focus}, edge at depth {depth}: {soft} soft pixels for a 3.2 px cap");
+    }
+    Ok(())
+}
+
+fn plane_at(z: f32, material: Material) -> Result<Object> {
+    let depth = 5.0 - z;
+    plane(depth, Mat4::from_translation(Vec3::new(-depth * 0.5, 0.0, z)), material)
+}
