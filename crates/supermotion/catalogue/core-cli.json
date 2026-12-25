@@ -495,6 +495,15 @@
     "example": "supermotion find HDRI"
   },
   {
+    "name": "cli:show",
+    "kind": "cli",
+    "one_line": "Prints what one name takes: import, props with types, example and guide page.",
+    "plain": ["what options does it have", "show me an example", "what can i change here", "how do i use this one"],
+    "technical": ["props", "signature"],
+    "related": ["cli:find", "cli:skill"],
+    "example": "supermotion show Loupe"
+  },
+  {
     "name": "cli:audio",
     "kind": "cli",
     "one_line": "Groups the audio commands: analyze loudness, at (clips playing at a time) and beats.",
