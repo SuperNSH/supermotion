@@ -1056,9 +1056,31 @@ fn a_webm_output_is_vp9_without_a_codec_flag() {
     let entry = write_composition(dir.path(), 320, 180);
     let out = dir.path().join("out.webm");
     let output = run(Command::new(binary()).arg("render").arg(&entry).arg("-o").arg(&out).args(["--frames", "0-3"]));
-    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let error = String::from_utf8_lossy(&output.stderr);
+    if error.contains("this ffmpeg has no libvpx-vp9 encoder") {
+        eprintln!("skipping: {error}");
+        return;
+    }
+    assert!(output.status.success(), "{error}");
     let info = nsh_media::probe(&out).expect("a readable video");
     assert_eq!(info.codec, "vp9");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_webm_render_names_the_vp9_encoder_this_ffmpeg_lacks() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = scratch("webm-no-vp9");
+    let entry = write_composition(dir.path(), 320, 180);
+    let fake = dir.path().join("ffmpeg");
+    std::fs::write(&fake, "#!/bin/sh\necho ' V....D libx264 H.264'\n").unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut command = Command::new(binary());
+    command.env("FFMPEG", &fake).arg("render").arg(&entry).arg("-o").arg(dir.path().join("out.webm"));
+    let output = run(command.args(["--encoder", "ffmpeg", "--frames", "0-3"]));
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{error}");
+    assert!(error.contains("this ffmpeg has no libvpx-vp9 encoder, which VP9 needs"), "{error}");
 }
 
 #[test]

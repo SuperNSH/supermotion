@@ -925,6 +925,19 @@ impl EncoderConfig {
         resolve_hardware(self.codec, self.hardware_request()?)
     }
 
+    fn ensure_software_encoder(&self) -> Result<(), MediaError> {
+        if self.resolved_hardware()? != Hardware::Software {
+            return Ok(());
+        }
+        match self.codec {
+            Codec::H264 => ensure_encoder("libx264", "H.264"),
+            Codec::Hevc => ensure_encoder("libx265", "HEVC"),
+            Codec::Vp9 => ensure_encoder("libvpx-vp9", "VP9"),
+            Codec::ProRes422 | Codec::ProRes4444 => ensure_encoder("prores_ks", "ProRes"),
+            _ => Ok(()),
+        }
+    }
+
     fn preset_or(&self, default: Preset) -> Preset {
         self.preset.or(self.draft.then_some(Preset::UltraFast)).unwrap_or(default)
     }
@@ -1286,6 +1299,7 @@ pub struct EncodeSummary {
 impl FfmpegEncoder {
     pub fn spawn(config: EncoderConfig) -> Result<Self, MediaError> {
         config.validate()?;
+        config.ensure_software_encoder()?;
         let measured = match &config.loudness {
             Some(loudness) if !config.audio.is_empty() => {
                 Some(measure_loudness(&config.audio, config.duration_s(), loudness)?)
