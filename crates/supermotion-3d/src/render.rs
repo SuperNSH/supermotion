@@ -195,8 +195,17 @@ fn render_radiance(
             Vec::new(),
         )?;
         let lens = Lens::new(&camera, (width, height), active_dof);
-        let radiance =
-            Tracer::new(&world, &materials, &lighting, &scene.lights).render(&lens, (width, height), settings, threads);
+        let backdrop = |direction: Vec3| match (&look.sky, look.background) {
+            (Some(sky), _) => Some((sky.toward(direction), 1.0)),
+            (None, Some(color)) => Some((color.truncate() * color.w, color.w)),
+            (None, None) => None,
+        };
+        let radiance = Tracer::new(&world, &materials, &lighting, &scene.lights, &backdrop).render(
+            &lens,
+            (width, height),
+            settings,
+            threads,
+        );
         return Ok((radiance, look, active_post.cloned()));
     }
     let shadows = if scene.shadows { shadows(&scene.lights, &world, &materials, threads)? } else { Vec::new() };
@@ -407,6 +416,10 @@ impl SkyBackdrop {
             (self.forward + self.right * (ndc.x * self.spread.x) + self.up * (ndc.y * self.spread.y))
                 .normalize_or(self.forward)
         };
+        self.toward(direction)
+    }
+
+    fn toward(&self, direction: Vec3) -> Vec3 {
         let rotated = Vec3::new(
             direction.x * self.env_cos - direction.z * self.env_sin,
             direction.y,

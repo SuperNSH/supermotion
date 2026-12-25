@@ -406,3 +406,39 @@ fn lights_and_glass_give_the_same_bytes_for_any_worker_count() -> Result<()> {
     assert_eq!(render(&scene, 70, 50, 1)?, render(&scene, 70, 50, 4)?);
     Ok(())
 }
+
+#[test]
+fn glass_over_a_solid_background_shows_the_background() -> Result<()> {
+    let behind = Vec3::new(0.8, 0.6, 0.1);
+    let over = |thing: Object| -> Result<Image> {
+        let mut scene = traced(vec![thing], 512, 2);
+        scene.background = Some(behind.extend(1.0));
+        render(&scene, 17, 17, 4)
+    };
+    let mut tinted = glass(0.0);
+    tinted.color = Vec4::new(0.5, 1.0, 1.0, 1.0);
+    let pane = over(plane(1.0, Mat4::IDENTITY, tinted)?)?;
+    let through = behind * Vec3::new(0.5, 1.0, 1.0) * (1.0 - 0.0769);
+    assert!(rgb(&pane, 8, 8).distance(through) < 0.03, "a tinted pane: {}", rgb(&pane, 8, 8));
+    assert!(rgb(&pane, 0, 0).distance(behind) < 0.01);
+    let ball = over(object(primitive("sphere", &[1.0])?, Mat4::IDENTITY, glass(2.0)))?;
+    assert!(rgb(&ball, 8, 8).distance(behind * 0.96) < 0.03, "a solid ball: {}", rgb(&ball, 8, 8));
+    assert_eq!((pixel(&pane, 8, 8)[3], pixel(&ball, 8, 8)[3]), (255, 255));
+    Ok(())
+}
+
+#[test]
+fn glass_over_an_environment_backdrop_turns_with_the_backdrop() -> Result<()> {
+    let row: Vec<Vec3> = (0..32).map(|x| if x < 16 { Vec3::X } else { Vec3::Y }).collect();
+    let mut scene = under_sky(traced(Vec::new(), 256, 2), row.repeat(16), 32, 16)?;
+    scene.background_environment = true;
+    for turn in [0.0, std::f32::consts::PI] {
+        scene.background_rotation = Some(turn);
+        scene.objects.clear();
+        let bare = rgb(&render(&scene, 17, 17, 4)?, 4, 8);
+        scene.objects = vec![object(primitive("box", &[3.0, 3.0, 0.2])?, Mat4::IDENTITY, glass(0.2))];
+        let paned = rgb(&render(&scene, 17, 17, 4)?, 4, 8);
+        assert!(paned.distance(bare * 0.92) < 0.12, "turned {turn}: {paned} through glass, {bare} beside");
+    }
+    Ok(())
+}

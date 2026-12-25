@@ -18,6 +18,10 @@ use crate::shade::{Lighting, RectArea, env_brdf, ggx, smith};
 use crate::surface_maps::SurfaceMap;
 use crate::world::World;
 
+pub(crate) type Backdrop<'a> = &'a (dyn Fn(Vec3) -> Option<(Vec3, f32)> + Sync);
+
+type Leg = (Ray, f32, f32);
+
 pub(crate) fn check(scene: &Scene, settings: PathTrace) -> Result<()> {
     settings.check()?;
     let refuse = |what: &str| Err(Error::new(format!("Scene3D: path mode does not draw {what}")));
@@ -62,10 +66,17 @@ pub(crate) struct Tracer<'a> {
     faces: Vec<([u32; 3], u32)>,
     bvh: Bvh,
     casts: Vec<bool>,
+    backdrop: Backdrop<'a>,
 }
 
 impl<'a> Tracer<'a> {
-    pub(crate) fn new(world: &'a World, materials: &'a [Material], lighting: &'a Lighting, lights: &[Light]) -> Self {
+    pub(crate) fn new(
+        world: &'a World,
+        materials: &'a [Material],
+        lighting: &'a Lighting,
+        lights: &[Light],
+        backdrop: Backdrop<'a>,
+    ) -> Self {
         let faces: Vec<([u32; 3], u32)> = world
             .parts
             .iter()
@@ -78,7 +89,7 @@ impl<'a> Tracer<'a> {
             .filter(|light| !matches!(light.kind, LightKind::Ambient | LightKind::Hemisphere { .. }))
             .map(|light| light.cast_shadow)
             .collect();
-        Self { world, materials, lighting, faces, bvh, casts }
+        Self { world, materials, lighting, faces, bvh, casts, backdrop }
     }
 
     pub(crate) fn render(&self, lens: &Lens, size: (u32, u32), settings: PathTrace, threads: usize) -> Vec<[f32; 4]> {
@@ -92,9 +103,9 @@ impl<'a> Tracer<'a> {
                         let mut random = Random::new(settings.seed, pixel, sample);
                         let at = Vec2::new(x as f32 + random.next(), y as f32 + random.next());
                         let ndc = Vec2::new(at.x / size.0 as f32 * 2.0 - 1.0, 1.0 - at.y / size.1 as f32 * 2.0);
-                        let (ray, near, far) = lens.ray(ndc, &mut random);
-                        if let Some(light) = self.path(ray, near, far, settings.bounces, &mut random) {
-                            sum = [sum[0] + light.x, sum[1] + light.y, sum[2] + light.z, sum[3] + 1.0];
+                        let legs = std::iter::once(lens.ray(ndc, &mut random));
+                        if let Some((light, coverage)) = self.path(legs, settings.bounces, &mut random) {
+                            sum = [sum[0] + light.x, sum[1] + light.y, sum[2] + light.z, sum[3] + coverage];
                         }
                     }
                     sum.map(|channel| channel * weight)
@@ -104,27 +115,38 @@ impl<'a> Tracer<'a> {
         rows.concat()
     }
 
-    fn path(&self, mut ray: Ray, mut near: f32, far: f32, bounces: u32, random: &mut Random) -> Option<Vec3> {
+    fn path(&self, mut legs: impl Iterator<Item = Leg>, bounces: u32, random: &mut Random) -> Option<(Vec3, f32)> {
+        let (mut ray, mut near, mut reach) = legs.next()?;
         let mut light = Vec3::ZERO;
         let mut throughput = Vec3::ONE;
         let mut fill = Vec3::ZERO;
         let mut arrival = Arrival::Camera;
         let (mut scattered, mut interfaces) = (0, 0);
-        let (mut primary, mut reach) = (true, far);
-        let mut bent = false;
+        let mut primary = true;
+        let (mut bent, mut transmitted) = (false, true);
         loop {
             let hit = self.visible(&ray, near, reach, primary, random);
             light += throughput * self.rect_lights(&ray, near, hit.as_ref().map_or(reach, |point| point.t), arrival);
             let Some(point) = hit else {
+                if primary && let Some(next) = legs.next() {
+                    (ray, near, reach) = next;
+                    continue;
+                }
+                if transmitted
+                    && interfaces > 0
+                    && let Some((color, coverage)) = (self.backdrop)(ray.direction)
+                {
+                    return Some((light + throughput * color, coverage));
+                }
                 if primary {
-                    return (light != Vec3::ZERO).then_some(light);
+                    return (light != Vec3::ZERO).then_some((light, 1.0));
                 }
                 if bent && self.lighting.sky_is_dark() && scattered == 0 && light == Vec3::ZERO {
                     return None;
                 }
                 light += throughput * self.lighting.sky_radiance(ray.direction);
                 light += fill * self.lighting.matte_fill(ray.direction);
-                return Some(light);
+                return Some((light, 1.0));
             };
             if point.back && point.solid {
                 let absorbed = attenuation(point.material, point.t);
@@ -134,7 +156,7 @@ impl<'a> Tracer<'a> {
             light += throughput * point.emissive;
             if point.transmission > 0.0 && random.next() < point.transmission {
                 if interfaces == MAX_PATH_BOUNCES {
-                    return Some(light);
+                    return Some((light, 1.0));
                 }
                 interfaces += 1;
                 match point.refract(&ray, random) {
@@ -153,15 +175,17 @@ impl<'a> Tracer<'a> {
                         };
                         ray = next;
                         bent |= crossed;
+                        transmitted &= crossed || (point.solid && point.back);
                     }
                 }
             } else {
                 if scattered == bounces {
-                    return Some(light);
+                    return Some((light, 1.0));
                 }
                 scattered += 1;
+                transmitted = false;
                 light += throughput * self.direct(&point, random);
-                let Some(bounce) = point.bounce(random) else { return Some(light) };
+                let Some(bounce) = point.bounce(random) else { return Some((light, 1.0)) };
                 fill = throughput * bounce.matte;
                 throughput *= bounce.weight;
                 arrival = Arrival::Scatter(point.position, bounce.density);
