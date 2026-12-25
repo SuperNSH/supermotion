@@ -21,6 +21,22 @@ const MAX_WIDTH: u32 = 3840;
 // why: 8192 is the smallest maximum texture side among the GPUs nsh-render targets, and <Img> uploads one texture.
 const MAX_HEIGHT: u32 = 8192;
 const SETTLE_MS: u32 = 5000;
+// why: browsers fetch loading="lazy" images, and pages reveal content, only once it has been scrolled into view.
+const SCROLL_THROUGH: &str = r#"(async () => {
+  const wait = (ms) => new Promise((done) => setTimeout(done, ms));
+  const root = document.scrollingElement || document.documentElement;
+  for (let top = 0; top < Math.min(root.scrollHeight, MAX_HEIGHT); top += innerHeight) {
+    scrollTo({ top, behavior: "instant" });
+    await wait(100);
+  }
+  scrollTo({ top: 0, behavior: "instant" });
+  const loading = Array.from(document.images, (image) => image.complete || new Promise((done) => {
+    image.addEventListener("load", done);
+    image.addEventListener("error", done);
+  }));
+  await Promise.race([Promise.all(loading), wait(5000)]);
+  await wait(1000);
+})()"#;
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 const POLL: Duration = Duration::from_millis(25);
 const MAX_COLORS: usize = 12;
@@ -402,12 +418,19 @@ fn agent_capture(
     let session = AgentSession { agent, timeout };
     session.step(&["set", "viewport", &width.to_string(), &height.to_string()])?;
     session.step(&["open", url])?;
+    if full_page {
+        session.step(&["eval", &scroll_through()])?;
+    }
     let shot = page.to_string_lossy();
     let full = full_page.then_some("--full");
     session.step(&std::iter::once("screenshot").chain(full).chain([&*shot]).collect::<Vec<_>>())?;
     let output = session.step(&["eval", "document.documentElement.outerHTML"])?;
     let raw = String::from_utf8_lossy(&output.stdout).trim().to_owned();
     Ok(serde_json::from_str::<String>(&raw).unwrap_or(raw))
+}
+
+fn scroll_through() -> String {
+    SCROLL_THROUGH.replace("MAX_HEIGHT", &MAX_HEIGHT.to_string())
 }
 
 fn cut_to_texture(page: &Path) -> Result<u32, Error> {

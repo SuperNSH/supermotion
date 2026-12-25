@@ -72,7 +72,8 @@ fn full_page_asks_agent_browser_for_the_whole_page_and_cuts_it_at_8192() {
     let agent = fake_agent(dir.path(), 9000);
     let text = succeeded(&capture(dir.path(), &agent, &["--full-page"]));
     let calls = std::fs::read_to_string(dir.path().join("calls.log")).expect("calls");
-    assert!(calls.lines().any(|line| line.starts_with("screenshot --full ")), "{calls}");
+    let shot_at = calls.find("\nscreenshot --full ").expect("a full screenshot");
+    assert!(calls[..shot_at].contains("scrollTo"), "the page is scrolled first: {calls}");
     assert!(text.contains("9000 px tall") && text.contains("top 8192"), "{text}");
     assert_eq!(png_size(&dir.path().join("out/page.png")), (320, 8192));
 }
@@ -85,6 +86,41 @@ fn without_full_page_agent_browser_shoots_the_viewport_and_nothing_is_cut() {
     let calls = std::fs::read_to_string(dir.path().join("calls.log")).expect("calls");
     assert!(!calls.contains("--full"), "{calls}");
     assert!(!text.contains("px tall"), "{text}");
+}
+
+#[test]
+fn full_page_loads_what_only_appears_on_scrolling() {
+    let chrome = std::env::var_os("CHROME").map(PathBuf::from).into_iter().chain(
+        ["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "/usr/bin/google-chrome"].map(PathBuf::from),
+    );
+    let Some(chrome) = chrome.into_iter().find(|path| path.is_file()) else {
+        eprintln!("note: skipping full_page_loads_what_only_appears_on_scrolling: Chrome is not installed");
+        return;
+    };
+    let dir = tempfile::tempdir().expect("temp dir");
+    std::fs::write(dir.path().join("lazy.png"), png_bytes(320, 200)).expect("image");
+    let page = r#"<body style="margin:0;background:#fff"><div style="height:6000px;background:#00f"></div>
+<img loading="lazy" src="lazy.png" style="display:block;width:320px;height:200px">
+<div id="reveal" style="height:200px;background:#f00;opacity:0;transition:opacity .3s"></div>
+<script>const box = document.getElementById("reveal");
+new IntersectionObserver((seen) => { if (seen[0].isIntersecting) box.style.opacity = 1; }).observe(box);</script>"#;
+    std::fs::write(dir.path().join("page.html"), page).expect("page");
+    let output = Command::new(env!("CARGO_BIN_EXE_supermotion"))
+        .current_dir(dir.path())
+        .args(["capture", "page.html", "-o", "out", "--width", "320", "--height", "240", "--full-page", "--browser"])
+        .arg(chrome)
+        .output()
+        .expect("supermotion runs");
+    succeeded(&output);
+    let file = std::io::BufReader::new(std::fs::File::open(dir.path().join("out/page.png")).expect("page.png"));
+    let mut decoder = png::Decoder::new(file);
+    decoder.set_transformations(png::Transformations::ALPHA);
+    let mut reader = decoder.read_info().expect("png");
+    let mut pixels = vec![0; reader.output_buffer_size().expect("size")];
+    reader.next_frame(&mut pixels).expect("pixels");
+    let at = |row: usize| pixels[(row * 320 + 10) * 4..][..3].to_vec();
+    assert_eq!(at(6100), [194, 194, 194], "the lazy image, whose row 100 is 100/255 opaque over white");
+    assert_eq!(at(6300), [255, 0, 0], "the block revealed on scroll");
 }
 
 fn read_message(stream: &mut BufReader<TcpStream>) -> Option<Value> {

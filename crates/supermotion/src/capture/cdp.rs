@@ -10,7 +10,7 @@ use std::{
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 
-use super::{MAX_HEIGHT, POLL, SETTLE_MS};
+use super::{MAX_HEIGHT, POLL, SETTLE_MS, scroll_through};
 use crate::Error;
 
 const WHAT: &str = "the headless browser full-page capture";
@@ -234,6 +234,10 @@ pub(super) fn full_page(
     socket.wait_for("Page.loadEventFired")?;
     // why: a virtual time budget pauses Chrome's clock when it ends, and captureScreenshot then never returns.
     std::thread::sleep(Duration::from_millis(u64::from(SETTLE_MS)));
+    let scrolled = socket.call("Runtime.evaluate", json!({ "expression": scroll_through(), "awaitPromise": true }))?;
+    if let Some(error) = scrolled["exceptionDetails"]["text"].as_str() {
+        return Err(failed(format!("scrolling {url}: {error}")));
+    }
     let metrics = socket.call("Page.getLayoutMetrics", json!({}))?;
     let content = metrics["cssContentSize"]["height"].as_f64().ok_or_else(|| failed("no page height"))?;
     let full_height = (content.ceil() as u32).max(height);

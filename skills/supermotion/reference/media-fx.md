@@ -22,7 +22,7 @@ Limits: `loop`, `reverse`, and function `playbackRate` require a finite `<Sequen
 
 ### Scroll a captured web page
 
-`supermotion capture https://example.com -o site --width 800 --height 600 --full-page` writes `site/page.png`, the whole page (cut at 8192 px). Import it and move it up inside a box that hides the overflow. Set `PAGE_HEIGHT` to the height that `capture` printed.
+`supermotion capture https://example.com -o site --width 800 --height 600 --full-page` writes `site/page.png`, the whole page (cut at 8192 px). It scrolls through the page before the screenshot, so lazy images and reveal-on-scroll content are in it. Import it and move it up inside a box that hides the overflow. Set `PAGE_HEIGHT` to the height that `capture` printed.
 
 ```tsx
 import { mount } from "nsh";
