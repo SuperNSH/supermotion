@@ -136,7 +136,6 @@ pub(crate) fn wav_header(frames: u64, channels: u16) -> Result<[u8; 44], MediaEr
     header_of(frames, channels, 1, 2)
 }
 
-/// The same header for 32-bit float samples.
 pub(crate) fn float_wav_header(frames: u64, channels: u16) -> Result<[u8; 44], MediaError> {
     header_of(frames, channels, 3, 4)
 }

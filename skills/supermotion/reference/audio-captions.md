@@ -15,6 +15,9 @@ Audio mixing, automatic voice ducking, local speech synthesis and transcription,
 | `preservePitch` | `boolean` (default `true`) | `false` shifts pitch like tape. |
 | `pitch` | `-12..12` semitones | Pitch shift keeping duration. |
 | `lowpass`, `highpass` | `1..23999` Hz | Filter cutoffs (12 dB per octave). |
+| `eq` | up to 8 `EqBand` | Tone. See Sound shaping below. |
+| `compress` | `true` or `CompressOptions` | Evens out loud and quiet parts. |
+| `reverb` | `true` or `ReverbOptions` | The sound of a room. |
 | `loopVolumeCurveBehavior` | `"extend"` (default) \| `"repeat"` | How a looped `volume` function reads across passes. |
 | `audioStreamIndex` | `0..64` | Selects audio stream index in multi-track files. |
 | `voice` | `boolean` | Marks clip as speech (`<Narration>` sets `voice={true}` by default). Never ducked. |
@@ -32,6 +35,26 @@ Audio mixing, automatic voice ducking, local speech synthesis and transcription,
 <Audio src="assets/music.wav" loop volume={0.35} duckUnderVoice={{ depthDb: -12, attack: 0.2, hold: 0.3, release: 0.8, mergeGap: 0.8 }} />
 <Narration src="assets/voice.wav" timings={timings} />
 ```
+
+### Sound shaping
+
+`eq`, `compress` and `reverb` work on `<Audio>`, `<Video>` sound and `<Narration>`.
+
+```tsx
+<Audio src="assets/vo.wav" eq={[{ type: "highShelf", hz: 6000, gainDb: 3 }]} compress reverb={{ room: 0.4, mix: 0.15 }} />
+```
+
+| Prop | Keys, range (default) |
+|---|---|
+| `eq` | Up to 8 bands of `{ type, hz, gainDb, q? }`: `type` is `"bell"`, `"lowShelf"` or `"highShelf"`, `hz` 20..20000, `gainDb` -24..24, `q` 0.1..10 (0.707). |
+| `compress` | `thresholdDb` -60..0 (-18), `ratio` 1..20 (4), `attackMs` 0..1000 (5), `releaseMs` 1..5000 (120), `makeupDb` 0..24 (0). |
+| `reverb` | `room`, `damp`, `mix`, each 0..1 (0.5, 0.5, 0.2). |
+
+- The order is eq, compress, reverb, applied to the whole source file before trim, speed and volume. A `trimEnd` therefore cuts the reverb's ring.
+- A reverb rings on for up to 2 s after the file ends; a clip with `loop` keeps the file's length. The ring of a `voice` clip also holds down the clips that duck under it.
+- The processed sound keeps one or two channels (surround is mixed down to stereo) and is kept in the media cache, so it is made once.
+- `useAudioData` and the other analysis hooks read the file without these effects.
+- To lower music under speech use `duckUnderVoice`; there is no sidechain compressor.
 
 ### Generated sound effects
 

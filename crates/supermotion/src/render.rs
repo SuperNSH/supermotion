@@ -4237,6 +4237,13 @@ fn audio_inputs(
         if clip.from_video && !videos.has_audio(&clip.src)? {
             continue;
         }
+        let (path, stream_index) = match &clip.effects {
+            None => (path, mix.stream_index),
+            Some(effects) => {
+                let made = crate::materialized::effected_file(&path, mix.stream_index, effects, !clip.looped);
+                (made.map_err(Error::invalid)?, 0)
+            }
+        };
         let mut input = AudioInput::new(path);
         input.start_s = start_s;
         input.trim_start_s = trim_start_s;
@@ -4251,7 +4258,7 @@ fn audio_inputs(
         input.envelope = if repeats { clip.envelope.clone() } else { envelope_from(&clip.envelope, cut) };
         input.preserve_pitch = mix.preserve_pitch;
         input.loop_curve = mix.loop_curve;
-        input.stream_index = mix.stream_index;
+        input.stream_index = stream_index;
         input.voice = mix.voice;
         input.duck = mix.duck;
         input.looped = clip.looped;
@@ -4444,6 +4451,7 @@ mod tests {
             pitch_semitones: 0.0,
             lowpass_hz: None,
             highpass_hz: None,
+            effects: None,
         };
         let mix = crate::ClipMix {
             preserve_pitch: false,
@@ -4744,6 +4752,7 @@ mount(() => <Composition id="c" component={Comp} width={64} height={64} fps={30}
             pitch_semitones: 0.0,
             lowpass_hz: None,
             highpass_hz: None,
+            effects: None,
         };
 
         let shifted = audio_inputs(
@@ -4825,6 +4834,7 @@ mount(() => <Composition id="c" component={Comp} width={64} height={64} fps={30}
             pitch_semitones: 0.0,
             lowpass_hz: None,
             highpass_hz: None,
+            effects: None,
         };
         let whole =
             audio_inputs(std::slice::from_ref(&clip), &assets_at(dir.path()), &mut videos(dir.path()), 0.0, 10.0)
@@ -4871,6 +4881,7 @@ mount(() => <Composition id="c" component={Comp} width={64} height={64} fps={30}
                 pitch_semitones: 0.0,
                 lowpass_hz: None,
                 highpass_hz: None,
+                effects: None,
             };
             let inputs = audio_inputs(
                 &[clip],

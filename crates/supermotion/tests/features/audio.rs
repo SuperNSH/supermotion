@@ -4,7 +4,7 @@ use std::{
 };
 
 use nsh_core::{ApproxTextEngine, Points, Size};
-use nsh_media::{AudioInput, Backend, Duck, LoopCurve, ffmpeg_binary};
+use nsh_media::{AudioInput, Backend, Compress, Duck, EqBand, EqKind, LoopCurve, Reverb, ffmpeg_binary};
 use serde_json::json;
 use supermotion::{
     AssetResolver, AudioClip, ClipMix, Driver, FrameRange, MixClip, RenderJob, compile,
@@ -661,4 +661,120 @@ fn a_wrong_generated_sound_is_refused_with_what_to_write_instead() {
         let error = render_audio(&job).expect_err("refused").to_string();
         assert!(needles.iter().all(|needle| error.contains(needle)), "{src}: {error}");
     }
+}
+
+#[test]
+fn effect_props_reach_the_clip_with_their_defaults() {
+    let dry = clips_of("props.tsx", json!({}));
+    assert!(dry[0].effects.is_none(), "{:?}", dry[0].effects);
+    let clips = clips_of(
+        "props.tsx",
+        json!({ "eq": [{ "type": "highShelf", "hz": 6000, "gainDb": 3 }], "compress": true, "reverb": { "room": 0.4 } }),
+    );
+    let effects = clips[0].effects.as_ref().expect("effects");
+    assert_eq!(effects.eq, [EqBand { kind: EqKind::HighShelf, hz: 6000.0, gain_db: 3.0, q: 0.707 }]);
+    let compress = Compress { threshold_db: -18.0, ratio: 4.0, attack_ms: 5.0, release_ms: 120.0, makeup_db: 0.0 };
+    assert_eq!(effects.compress, Some(compress));
+    assert_eq!(effects.reverb, Some(Reverb { room: 0.4, damp: 0.5, mix: 0.2 }));
+}
+
+#[test]
+fn a_wrong_effect_is_refused_naming_the_option() {
+    for (patch, needles) in [
+        (json!({ "eq": [{ "type": "notch", "hz": 100, "gainDb": 1 }] }), ["eq[0].type", "highShelf"]),
+        (json!({ "eq": [{ "type": "bell", "hz": 5, "gainDb": 1 }] }), ["eq[0].hz", "20"]),
+        (json!({ "eq": vec![json!({ "type": "bell", "hz": 100, "gainDb": 1 }); 9] }), ["eq", "8"]),
+        (json!({ "compress": { "treshold": -10 } }), ["treshold", "thresholdDb"]),
+        (json!({ "reverb": { "mix": 2 } }), ["reverb.mix", "1"]),
+    ] {
+        let text = error_of("props.tsx", patch.clone());
+        assert!(needles.iter().all(|needle| text.contains(needle)), "{patch}: {text}");
+    }
+}
+
+fn render_sound(dir: &Path, element: &str, backend: Backend) -> Vec<f32> {
+    write_composition(dir, element, 45, None);
+    let output = dir.join(format!("{backend:?}.mp4"));
+    let mut job = RenderJob::new(dir.join("video.tsx"), &output);
+    job.backend = backend;
+    render(&job, |_| {}).expect("renders");
+    let mut samples = mono_samples(&output);
+    samples.resize(samples.len().max(48_000), 0.0);
+    samples
+}
+
+#[test]
+fn effects_change_the_sound_of_both_mixers_alike() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let dir = scratch("effects");
+    tone(dir.path(), "tone.wav", 440.0, 0.5);
+    let backends: &[Backend] =
+        if cfg!(target_os = "macos") { &[Backend::Ffmpeg, Backend::Native] } else { &[Backend::Ffmpeg] };
+    let mut wet_levels = Vec::new();
+    for &backend in backends {
+        let dry = render_sound(dir.path(), r#"<Audio src="tone.wav" />"#, backend);
+        let element = r#"<Audio src="tone.wav" eq={[{ type: "bell", hz: 440, gainDb: -12 }]} reverb={{ mix: 0.3 }} />"#;
+        let wet = render_sound(dir.path(), element, backend);
+        let (body, tail) = (rms(&wet[4_800..19_200]), rms(&wet[28_800..38_400]));
+        assert!(body < 0.7 * rms(&dry[4_800..19_200]), "{backend:?}: the cut is not heard");
+        assert!(tail > 0.001 && rms(&dry[28_800..38_400]) < 0.0001, "{backend:?}: no reverb tail, {tail}");
+        wet_levels.push((body, tail));
+    }
+    for &(body, tail) in &wet_levels {
+        let (first_body, first_tail) = wet_levels[0];
+        assert!((20.0 * (body / first_body).log10()).abs() < 0.5, "{wet_levels:?}");
+        assert!((20.0 * (tail / first_tail).log10()).abs() < 0.5, "{wet_levels:?}");
+    }
+}
+
+#[test]
+fn narration_and_video_sound_take_effects_too() {
+    let dir = scratch("effects-elements");
+    let source = r#"import { mount } from "nsh";
+import { Composition, Narration, Video } from "supermotion";
+
+function Scene() {
+  return <><Narration src="vo.wav" compress /><Video src="clip.mp4" reverb /></>;
+}
+
+mount(() => <Composition id="mix" width={320} height={180} fps={30} durationInFrames={30} component={Scene} />);
+"#;
+    std::fs::write(dir.path().join("video.tsx"), source).expect("writes the composition");
+    let bundle = compile(&dir.path().join("video.tsx")).expect("compiles");
+    let size = Size::new(Points(320.0), Points(180.0));
+    let mut driver = Driver::start(&bundle, size, 1.0, ApproxTextEngine).expect("starts");
+    driver.select(None).expect("selects");
+    driver.step(0).expect("steps");
+    let clips = driver.audio_clips();
+    let effects = |name: &str| clips.iter().find(|clip| clip.src == name).and_then(|clip| clip.effects.clone());
+    assert!(effects("vo.wav").is_some_and(|effects| effects.compress.is_some()), "{clips:?}");
+    assert!(effects("clip.mp4").is_some_and(|effects| effects.reverb.is_some()), "{clips:?}");
+}
+
+#[test]
+fn the_preview_mixer_plays_the_effects() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let dir = scratch("effects-preview");
+    tone(dir.path(), "tone.wav", 440.0, 0.5);
+    let assets = AssetResolver::new(dir.path(), &[]).expect("assets");
+    let level = |element: &str| {
+        write_composition(dir.path(), element, 45, None);
+        let bundle = compile(&dir.path().join("video.tsx")).expect("compiles");
+        let size = Size::new(Points(320.0), Points(180.0));
+        let mut driver = Driver::start(&bundle, size, 1.0, ApproxTextEngine).expect("starts");
+        driver.select(None).expect("selects");
+        driver.step(0).expect("steps");
+        let out = dir.path().join("mix.wav");
+        assert!(mix_wav_clips_to_file(&driver.audio_clips(), &assets, 1.5, &out).expect("mixes"));
+        let wav = parse_wav_pcm16(&std::fs::read(&out).expect("the mix")).expect("a WAV");
+        let body: Vec<f32> = wav.samples[9_600..38_400].iter().map(|&s| f32::from(s) / 32_768.0).collect();
+        rms(&body)
+    };
+    let dry = level(r#"<Audio src="tone.wav" />"#);
+    let wet = level(r#"<Audio src="tone.wav" eq={[{ type: "bell", hz: 440, gainDb: -12 }]} />"#);
+    assert!((20.0 * (wet / dry).log10() + 12.0).abs() < 0.3, "{dry} to {wet}");
 }

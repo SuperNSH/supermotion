@@ -162,7 +162,7 @@ export { AnimatedImage, useMediaInfo, Video, type AnimatedImageProps, type Media
 export { kitCall, readGzipText, useGzipText, useKit, useKitLive, useTextFile, useCsv } from "./kit";
 export { usePathBoolean, usePathOffset, useRoundedPath, type PathBooleanOperation, type PathOffsetOptions } from "./path-tools";
 export { useTextOutline, type TextOutlineData, type TextOutlineOptions } from "./text-outline";
-export type { LoopVolumeCurveBehavior, SoundProps, VoiceDuck } from "./gain";
+export type { CompressOptions, EqBand, LoopVolumeCurveBehavior, ReverbOptions, SoundProps, VoiceDuck } from "./gain";
 
 export type CompositionProps<P extends object = Record<string, unknown>> = {
   id: string;

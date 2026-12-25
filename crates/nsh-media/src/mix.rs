@@ -443,7 +443,6 @@ impl Source {
     }
 }
 
-/// A whole stream at the mix rate with its own levels, and whether it is mono.
 pub(crate) fn decode_whole(path: &Path, stream: usize) -> Result<(Vec<[f64; 2]>, bool), MediaError> {
     decode_source(path, stream).or_else(|error| {
         if matches!(error, MediaError::Io { .. }) || !ffmpeg_installed() {
@@ -463,7 +462,6 @@ pub(crate) fn decode_whole(path: &Path, stream: usize) -> Result<(Vec<[f64; 2]>,
 fn decode_source(path: &Path, stream: usize) -> Result<(Vec<[f64; 2]>, bool), MediaError> {
     let mut source = Source::open(path, stream)?;
     let mono = source.is_mono();
-    // why: a mono stream is read 3 dB down on each side, as the mix plays it.
     let gain = if mono { std::f64::consts::SQRT_2 } else { 1.0 };
     let cap = u64::from(MAX_DECODE_SECONDS) * u64::from(MIX_RATE);
     let mut frames = Vec::new();
@@ -1434,6 +1432,29 @@ pub(crate) mod tests {
             let difference = difference_db(&ours, &theirs);
             assert!(difference < -60.0, "{lowpass:?} {highpass:?}: {difference:.1} dB");
         }
+    }
+
+    #[test]
+    fn clips_with_effects_match_ffmpeg_to_60_decibels() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("noise.wav");
+        noise_wav(&path, 1.0, 0.4);
+        let effects = crate::Effects {
+            eq: vec![crate::EqBand { kind: crate::EqKind::HighShelf, hz: 3_000.0, gain_db: -6.0, q: 0.707 }],
+            compress: None,
+            reverb: Some(crate::Reverb { room: 0.4, damp: 0.5, mix: 0.2 }),
+        };
+        let wet = dir.path().join("wet.wav");
+        std::fs::write(&wet, crate::effected_wav(&path, 0, &effects, true).unwrap()).unwrap();
+        let input = clip(&wet);
+        let ours = mix_all(std::slice::from_ref(&input), 1.2);
+        let Some(theirs) = mix_with_ffmpeg(dir.path(), &[input], 1.2, None) else {
+            eprintln!("skipping: ffmpeg is not available");
+            return;
+        };
+        let shared = ours.len().min(theirs.len());
+        let difference = difference_db(&ours[..shared], &theirs[..shared]);
+        assert!(shared >= 2 * 48_000 && difference < -60.0, "{shared} samples, {difference:.1} dB");
     }
 
     #[test]

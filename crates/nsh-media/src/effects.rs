@@ -48,7 +48,6 @@ pub struct Effects {
 }
 
 impl Effects {
-    /// Runs eq, compress and reverb over 48 kHz frames; with `tail`, the reverb may lengthen them by up to two seconds.
     pub fn apply(&self, frames: &mut Vec<[f64; 2]>, tail: bool) {
         for band in &self.eq {
             let mut filter = StereoBiquad::new(band.coefficients());
@@ -64,7 +63,6 @@ impl Effects {
 }
 
 impl EqBand {
-    // why: these are the peaking and shelving formulas of Robert Bristow-Johnson's Audio EQ Cookbook.
     fn coefficients(&self) -> Coefficients {
         let w0 = TAU * self.hz / f64::from(MIX_RATE);
         let (sin, cos) = (libm::sin(w0), libm::cos(w0));
@@ -187,7 +185,6 @@ impl Reverb {
     }
 }
 
-/// The audio stream of a file with its effects applied, as a 48 kHz 32-bit float WAV of the same one or two channels.
 pub fn effected_wav(path: &Path, stream: usize, effects: &Effects, tail: bool) -> Result<Vec<u8>, MediaError> {
     let (mut frames, mono) = decode_whole(path, stream)?;
     effects.apply(&mut frames, tail);

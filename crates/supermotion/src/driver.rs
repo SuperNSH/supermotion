@@ -15,7 +15,7 @@ use nsh_core::{
     time::Clock,
 };
 use nsh_engine::{EngineConfig, EngineControl, EnvironmentPins, HostChannel, LocalEngine, MountSink};
-use nsh_media::{Duck, LoopCurve, MAX_PLAYBACK_RATE, MIN_PLAYBACK_RATE};
+use nsh_media::{Compress, Duck, Effects, EqBand, EqKind, LoopCurve, MAX_PLAYBACK_RATE, MIN_PLAYBACK_RATE, Reverb};
 use serde_json::{Value, json};
 
 use crate::{
@@ -110,6 +110,7 @@ pub struct AudioClip {
     pub pitch_semitones: f64,
     pub lowpass_hz: Option<f64>,
     pub highpass_hz: Option<f64>,
+    pub effects: Option<Effects>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1245,6 +1246,7 @@ fn parse_audio(data: &Value) -> Result<(AudioClip, String), String> {
         pitch_semitones: number("pitch").unwrap_or(0.0),
         lowpass_hz: number("lowpass"),
         highpass_hz: number("highpass"),
+        effects: parse_effects(data.get("effects"))?,
     };
     if !clip.start_s.is_finite() || clip.start_s < 0.0 {
         return Err(format!("an <Audio> starts at {} s: the start must be finite and not negative", clip.start_s));
@@ -1394,7 +1396,7 @@ fn parse_envelope(value: Option<&Value>) -> Result<Vec<(f64, f64)>, String> {
 
 fn audio_key(clip: &AudioClip) -> String {
     format!(
-        "{}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{}|{}|{:?}|{:?}|{:?}|{:?}|{:?}",
+        "{}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{}|{}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}",
         clip.src,
         clip.start_s,
         clip.end_s,
@@ -1408,8 +1410,62 @@ fn audio_key(clip: &AudioClip) -> String {
         clip.playback_rate,
         clip.pitch_semitones,
         clip.lowpass_hz,
-        clip.highpass_hz
+        clip.highpass_hz,
+        clip.effects
     )
+}
+
+const MAX_EQ_BANDS: usize = 8;
+
+fn parse_effects(value: Option<&Value>) -> Result<Option<Effects>, String> {
+    let Some(data) = value.filter(|value| !value.is_null()) else { return Ok(None) };
+    let number = |fields: &Value, name: &str, key: &str, from: f64, to: f64| {
+        fields
+            .get(key)
+            .and_then(Value::as_f64)
+            .filter(|number| (from..=to).contains(number))
+            .ok_or_else(|| format!("an <Audio> {name}.{key} must be from {from} to {to}"))
+    };
+    let section = |key: &str| data.get(key).filter(|value| !value.is_null());
+    let bands = data.get("eq").and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
+    if bands.len() > MAX_EQ_BANDS {
+        return Err(format!("an <Audio> eq has {} bands: at most {MAX_EQ_BANDS} are allowed", bands.len()));
+    }
+    let eq = bands.iter().map(|band| {
+        let kind = match band.get("type").and_then(Value::as_str) {
+            Some("bell") => EqKind::Bell,
+            Some("lowShelf") => EqKind::LowShelf,
+            Some("highShelf") => EqKind::HighShelf,
+            _ => return Err("an <Audio> eq type must be bell, lowShelf or highShelf".to_owned()),
+        };
+        Ok(EqBand {
+            kind,
+            hz: number(band, "eq", "hz", 20.0, 20_000.0)?,
+            gain_db: number(band, "eq", "gainDb", -24.0, 24.0)?,
+            q: number(band, "eq", "q", 0.1, 10.0)?,
+        })
+    });
+    let compress = section("compress").map(|fields| {
+        Ok::<_, String>(Compress {
+            threshold_db: number(fields, "compress", "thresholdDb", -60.0, 0.0)?,
+            ratio: number(fields, "compress", "ratio", 1.0, 20.0)?,
+            attack_ms: number(fields, "compress", "attackMs", 0.0, 1000.0)?,
+            release_ms: number(fields, "compress", "releaseMs", 1.0, 5000.0)?,
+            makeup_db: number(fields, "compress", "makeupDb", 0.0, 24.0)?,
+        })
+    });
+    let reverb = section("reverb").map(|fields| {
+        Ok::<_, String>(Reverb {
+            room: number(fields, "reverb", "room", 0.0, 1.0)?,
+            damp: number(fields, "reverb", "damp", 0.0, 1.0)?,
+            mix: number(fields, "reverb", "mix", 0.0, 1.0)?,
+        })
+    });
+    Ok(Some(Effects {
+        eq: eq.collect::<Result<_, _>>()?,
+        compress: compress.transpose()?,
+        reverb: reverb.transpose()?,
+    }))
 }
 
 const MAX_ENVELOPE_POINTS: usize = 64;
