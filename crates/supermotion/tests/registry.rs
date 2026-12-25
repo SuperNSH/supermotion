@@ -542,3 +542,8 @@ fn bg_topo_loops() {
 fn bg_rings_loops_in_every_style() {
     loops_as_a_background("bg-rings", "BgRings", &["ripple", "radar"]);
 }
+
+#[test]
+fn bg_bokeh_loops() {
+    loops_as_a_background("bg-bokeh", "BgBokeh", &[]);
+}

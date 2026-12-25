@@ -147,6 +147,7 @@ fn background_items_match_between_the_renderers_and_for_any_painter_count() {
         ("BgFlow", include_str!("../../../registry/bg-flow/bg-flow.tsx")),
         ("BgTopo", include_str!("../../../registry/bg-topo/bg-topo.tsx")),
         ("BgRings", include_str!("../../../registry/bg-rings/bg-rings.tsx")),
+        ("BgBokeh", include_str!("../../../registry/bg-bokeh/bg-bokeh.tsx")),
     ];
     for (name, source) in items {
         let dir = scratch("background");

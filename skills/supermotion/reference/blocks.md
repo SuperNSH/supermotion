@@ -83,6 +83,7 @@ Limits: `Icon` takes `path` or `svg` (no icon library is bundled). `ListReveal` 
 | `bg-flow` | `import { BgFlow } from "./components/bg-flow"` | Full-frame slow liquid colour: `variant? = silk\|liquid-metal\|domain-warp, loopFrames? = 240, theme?, durationInFrames?`. Frame `loopFrames` equals frame 0; `durationInFrames` adds a fade in and out. |
 | `bg-topo` | `import { BgTopo } from "./components/bg-topo"` | Full-frame drifting contour lines like a map: `loopFrames? = 240, theme?, durationInFrames?`. Frame `loopFrames` equals frame 0; `durationInFrames` adds a fade in and out. |
 | `bg-rings` | `import { BgRings } from "./components/bg-rings"` | Full-frame expanding rings or a radar sweep: `variant? = ripple\|radar, loopFrames? = 180, theme?, durationInFrames?`. Frame `loopFrames` equals frame 0; `durationInFrames` adds a fade in and out. |
+| `bg-bokeh` | `import { BgBokeh } from "./components/bg-bokeh"` | Full-frame soft out-of-focus lights drifting: `loopFrames? = 240, theme?, durationInFrames?`. Frame `loopFrames` equals frame 0; `durationInFrames` adds a fade in and out. |
 
 ### Sizes: `useUnit()`
 
