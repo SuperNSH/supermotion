@@ -149,6 +149,13 @@ export function withSubframe<T>(offset: number, fn: () => T): T {
   }
 }
 
+export function wholeNumber(value: number): number {
+  if (Number.isInteger(value)) return value;
+  const at = untracked(currentFrame);
+  const offset = at - Math.floor(at) + (subframeOffset ?? 0);
+  return offset === 0 ? value : Math.round(value - offset);
+}
+
 export const rootFrame: FrameInfo = {
   frame: () => (subframeOffset !== null ? untracked(currentFrame) + subframeOffset : currentFrame()),
   start: 0,

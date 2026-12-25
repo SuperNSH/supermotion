@@ -439,6 +439,41 @@ fn blurred(
 }
 
 #[test]
+fn a_seed_that_follows_the_frame_is_the_whole_frames_number_under_motion_blur() {
+    let stage = Stage::new();
+    for option in [false, true] {
+        for path in [false, true] {
+            for frame in [0, 3, 5] {
+                let draw = |props| blurred(&stage, "seeds", option, &props, Some((frame, frame)), 1);
+                let given = draw(serde_json::json!({ "path": path, "seed": frame })).expect("a whole seed renders");
+                let followed = draw(serde_json::json!({ "path": path }));
+                assert!(
+                    followed.as_ref() == Ok(&given),
+                    "option {option}, path {path}, frame {frame}: {:?}",
+                    followed.err()
+                );
+            }
+            let floored =
+                blurred(&stage, "seeds", option, &serde_json::json!({ "path": path, "floor": true }), None, 1);
+            assert!(floored.is_ok(), "option {option}, path {path}: {:?}", floored.err());
+        }
+    }
+}
+
+#[test]
+fn whole_number_props_that_follow_the_frame_render_under_motion_blur() {
+    let stage = Stage::new();
+    let none = serde_json::json!({});
+    for option in [false, true] {
+        let all = blurred(&stage, "counts", option, &none, None, 1);
+        assert!(all.is_ok(), "option {option}: {:?}", all.err());
+        assert!(blurred(&stage, "counts", option, &none, None, 4) == all, "option {option}: 4 workers");
+        let alone = blurred(&stage, "counts", option, &none, Some((3, 3)), 1).expect("renders");
+        assert!(alone[0] == all.expect("renders")[3], "option {option}: a frame alone");
+    }
+}
+
+#[test]
 fn motion_blur_holds_the_first_and_last_frame_of_a_clip() {
     let stage = Stage::new();
     let none = serde_json::json!({});

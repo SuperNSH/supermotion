@@ -2,7 +2,7 @@ import { cleanup, computed, context, effect, Image, signal, Text, untracked, Vie
 
 import { parseColor, type Rgba } from "./color-parse";
 import type { LiveBaker } from "./bake";
-import { type BakedData, ConfigContext, isAudioPass, isLive, isPreview, rootFrame, send, withSubframe } from "./host";
+import { type BakedData, ConfigContext, isAudioPass, isLive, isPreview, rootFrame, send, wholeNumber, withSubframe } from "./host";
 import { useKit } from "./kit";
 import { hashSeed, shownNumber } from "./math";
 
@@ -830,8 +830,9 @@ function finite(component: string, prop: string, value: number): number {
 }
 
 function integer(component: string, prop: string, value: number): number {
-  if (!Number.isInteger(value)) throw new Error(`${component}: ${prop} must be a whole number of pixels, got ${value}`);
-  return value;
+  const whole = wholeNumber(value);
+  if (!Number.isInteger(whole)) throw new Error(`${component}: ${prop} must be a whole number of pixels, got ${value}`);
+  return whole;
 }
 
 function furJson(component: string, fur: Fur3D): Fur3D {
@@ -841,7 +842,8 @@ function furJson(component: string, fur: Fur3D): Fur3D {
   return fur;
 }
 
-function shadowSampleCount(component: string, value: number): number {
+function shadowSampleCount(component: string, samples: number): number {
+  const value = wholeNumber(samples);
   if (!(Number.isInteger(value) && value >= 0 && value <= 16)) {
     throw new Error(`${component}: shadowSamples must be a whole number from 0 to 16, got ${value}`);
   }
@@ -1930,7 +1932,7 @@ function postJson(component: string, post: PostFx3D | null | undefined): Record<
     post.grainSeed === undefined || post.grainSeed === null
       ? null
       : (() => {
-          const seed = finite(component, "post grainSeed", post.grainSeed);
+          const seed = wholeNumber(finite(component, "post grainSeed", post.grainSeed));
           if (!Number.isInteger(seed) || seed < 0 || seed > 4294967295) {
             throw new Error(`${component}: post grainSeed must be a whole number from 0 to 4294967295, got ${seed}`);
           }
@@ -2003,7 +2005,8 @@ function qualityJson(component: string, quality: Quality3D | null | undefined): 
     }
   }
   const whole = (name: "samples" | "bounces" | "seed", min: number, max: number): number | undefined => {
-    const value = quality[name];
+    const given = quality[name];
+    const value = given === undefined ? undefined : wholeNumber(given);
     if (value !== undefined && !(Number.isInteger(value) && value >= min && value <= max)) {
       throw new Error(`${component}: quality ${name} must be from ${min} to ${max}, not ${value}`);
     }
@@ -3379,7 +3382,8 @@ export function Light(props: LightProps): null {
   return null;
 }
 
-function surfaceSteps(component: string, steps = 32): number {
+function surfaceSteps(component: string, given = 32): number {
+  const steps = wholeNumber(given);
   if (!Number.isInteger(steps) || steps < 1 || steps > 256) {
     throw new Error(`${component}: steps must be a whole number from 1 to 256, got ${steps}`);
   }
@@ -3638,7 +3642,7 @@ export function GridHelper3D(props: GridHelper3DProps): JSX.Element {
   const component = "GridHelper3D";
   const values = current(props);
   const lines = (axes: boolean): [Vec3, Vec3][] => {
-    const divisions = values.divisions ?? 10;
+    const divisions = wholeNumber(values.divisions ?? 10);
     if (!Number.isInteger(divisions) || divisions < 1 || divisions > 200) {
       throw new Error(`${component}: divisions must be a whole number from 1 to 200, got ${divisions}`);
     }
@@ -3906,7 +3910,7 @@ export function Text3D(props: Text3DProps): null {
       const parts = Array.isArray(received) ? received.map(unwrapChild) : received;
       throw new Error(`${component}: children must be one string, got ${JSON.stringify(parts)}; pass mixed text as one string, such as {"Score " + score}`);
     }
-    const fontWeight = values.fontWeight ?? 700;
+    const fontWeight = wholeNumber(values.fontWeight ?? 700);
     if (!Number.isInteger(fontWeight) || fontWeight < 1 || fontWeight > 1000) {
       throw new Error(`${component}: fontWeight must be a whole number from 1 to 1000, got ${fontWeight}`);
     }

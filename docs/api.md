@@ -260,6 +260,9 @@ or it shows values such as `12.333`. `<Sequence>` ranges apply to the sub-frame 
 sequence when its time is inside the sequence's range. The last frame of a sequence is blurred, so a value that runs
 over its frames goes a little past the end there: add `{ extrapolateRight: "clamp" }` where a prop has a range.
 
+Whole-number props of the 3D components are rounded in a sub-frame, so `grainSeed: frame()` has the whole frame's
+number in every sub-frame.
+
 `requestAnimationFrame` callbacks run once per sub-frame, so an animation driven by them advances at the sub-frame
 rate. A render that starts late (`--frames 100..`) still steps frames 0 to 99 with every sub-frame before it paints,
 so its frames equal those of a full render.
