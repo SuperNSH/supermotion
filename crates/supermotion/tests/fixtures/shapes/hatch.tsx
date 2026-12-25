@@ -63,6 +63,9 @@ function checks(): void {
   check(Math.abs(stamps[4].angle - 90) < 1e-6, `a stamp takes the tangent, got ${stamps[4].angle}`);
   check(stampsAlong(makeRect({ x: 0, y: 0, width: 20, height: 20 }), { spacing: 20 }).length === 4, "a closed path is not stamped twice at its start");
 
+  const zigzag = "M 0 0" + Array.from({ length: 200 }, (_, i) => ` L ${(i + 1) * 60} ${((i + 1) % 2) * 80}`).join("");
+  check(stampsAlong(zigzag, { spacing: 5 }).length === 4001, "a long contour is stamped all the way");
+
   const square = makeRect({ x: 0, y: 0, width: 100, height: 100 });
   const rough = roughenPath(square, { amount: 3, seed: 2 });
   check(same(rough, roughenPath(square, { amount: 3, seed: 2 })), "the same seed gives the same outline");

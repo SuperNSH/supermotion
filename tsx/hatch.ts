@@ -117,7 +117,8 @@ export function stampsAlong(path: PathInput, options: StampOptions = {}): PathSt
   const spacing = positive("stampsAlong", "spacing", options.spacing ?? DEFAULT_STAMP_SPACING);
   const stamps: PathStamp[] = [];
   for (const sub of dataOf(path)) {
-    const length = pathLength([sub]);
+    const contour = [sub];
+    const length = pathLength(contour);
     if (length === 0) continue;
     const steps = length / spacing;
     if (stamps.length + steps > MAX_LINES) {
@@ -126,7 +127,7 @@ export function stampsAlong(path: PathInput, options: StampOptions = {}): PathSt
     const count = sub.closed ? Math.ceil(steps - 1e-6) : Math.floor(steps + 1e-6) + 1;
     for (let index = 0; index < count; index++) {
       const distance = Math.min(length, index * spacing);
-      stamps.push({ ...pointAtLength([sub], distance), angle: tangentAtLength([sub], distance).angle });
+      stamps.push({ ...pointAtLength(contour, distance), angle: tangentAtLength(contour, distance).angle });
     }
   }
   return stamps;
