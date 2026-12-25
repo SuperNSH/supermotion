@@ -4035,7 +4035,7 @@
     "name": "Water3D",
     "kind": "component",
     "one_line": "Makes a moving 3D sea that mirrors the sky.",
-    "plain": ["ocean waves", "moving lake surface", "sea under a sunset", "rolling water"],
+    "plain": ["ocean waves", "moving lake surface", "sea under a sunset", "rolling water", "water", "pool of water"],
     "technical": ["gerstner waves", "ocean surface"],
     "related": ["Scene3D", "Surface3D"],
     "example": "<Water3D size={[40, 40]} height={0.3} foam={0.4} time={() => frame() / fps} />"
