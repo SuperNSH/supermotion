@@ -488,6 +488,45 @@ fn shade(uv: vec2f) -> vec4f {
 }
 `;
 
+const LENS_WGSL = `
+fn F.run(uv: vec2f) -> vec4f {
+  let d = (uv - vec2f(0.5)) * nsh.size;
+  let r2 = dot(d, d) / dot(nsh.size * 0.5, nsh.size * 0.5);
+  let k = U.distortion;
+  let factor = select(1.0 - k * r2, 1.0 / (1.0 + k * r2), k > 0.0);
+  let p = uv - (uv - vec2f(0.5)) * (1.0 - factor);
+  if (any(p < vec2f(0.0)) || any(p > vec2f(1.0))) {
+    return vec4f(0.0);
+  }
+  return sample_content(p);
+}
+`;
+
+const PINCH_WGSL = `
+fn F.run(uv: vec2f) -> vec4f {
+  let d = (uv - vec2f(0.5)) * nsh.size;
+  let t = max(1.0 - length(d) / (0.5 * min(nsh.size.x, nsh.size.y)), 0.0);
+  return sample_content(uv + (uv - vec2f(0.5)) * U.strength * t * t);
+}
+`;
+
+const SHOCKWAVE_WGSL = `
+fn F.run(uv: vec2f) -> vec4f {
+  let pos = uv * nsh.size;
+  let center = U.center * nsh.size;
+  let delta = pos - center;
+  let r = length(delta);
+  let far = length(max(abs(center), abs(nsh.size - center)));
+  let width = 0.15 * min(nsh.size.x, nsh.size.y);
+  let t = (r - U.progress * far) / width;
+  if (abs(t) >= 1.0) {
+    return sample_content(uv);
+  }
+  let push = width * U.progress * (1.0 - U.progress) * sin(3.14159265 * t);
+  return sample_content((pos - delta / max(r, 0.0001) * push) / nsh.size);
+}
+`;
+
 const INVERT_WGSL = `
 fn F.run(c: vec4f, uv: vec2f) -> vec4f {
   return vec4f(mix(c.rgb, vec3f(1.0) - c.rgb, U.amount), c.a);
@@ -1002,6 +1041,21 @@ fn F.run(uv: vec2f) -> vec4f {
 `,
       [field("strength", "f32", number("Fx.fisheye", "strength", strength, 0, 1))],
     );
+  },
+  lens({ distortion = -0.2 }: { distortion?: number } = {}): Effect {
+    return wgsl("head", LENS_WGSL, [field("distortion", "f32", number("Fx.lens", "distortion", distortion, -1, 1))]);
+  },
+  pinch(strength: number = 0.4): Effect {
+    return wgsl("head", PINCH_WGSL, [field("strength", "f32", number("Fx.pinch", "strength", strength, -1, 1))]);
+  },
+  shockwave({ at = [0.5, 0.5], progress }: { at?: readonly [number, number]; progress: number }): Effect {
+    if (!Array.isArray(at) || at.length !== 2) {
+      throw new Error(`Fx.shockwave: at must be [x, y] as parts of the layer, got ${String(at)}`);
+    }
+    return wgsl("head", SHOCKWAVE_WGSL, [
+      field("center", "vec2f", [number("Fx.shockwave", "at x", at[0], -2, 3), number("Fx.shockwave", "at y", at[1], -2, 3)]),
+      field("progress", "f32", number("Fx.shockwave", "progress", progress, 0, 1)),
+    ]);
   },
   pixelate(size: number = 16): Effect {
     return wgsl(

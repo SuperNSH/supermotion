@@ -1046,3 +1046,78 @@ fn a_directional_blur_smears_along_its_angle_only() {
     let step = (40..120).map(|x| long.at(x + 1, 90)[0].abs_diff(long.at(x, 90)[0])).max();
     assert!(step <= Some(4), "a long smear is a smooth ramp, not ghost copies: a step of {step:?}");
 }
+
+#[test]
+fn a_lens_moves_the_corners_by_the_sign_of_its_distortion() {
+    if !have_gpu() {
+        return;
+    }
+    let lens = |id: &str| shot("lens.tsx", id, 0);
+    assert!(lens("lens-none").pixels == lens("framed").pixels, "distortion 0 is identity");
+    let barrel = lens("barrel");
+    assert_eq!(barrel.at(2, 2), [0, 0, 0, 255], "barrel pulls the corner in");
+    assert_eq!(barrel.at(317, 177), [0, 0, 0, 255], "and the far one");
+    assert_eq!(barrel.at(160, 90), [255, 255, 255, 255], "the centre stays");
+    let (framed, pincushion) = (lens("framed"), lens("pincushion"));
+    assert_eq!(framed.at(16, 16), [0, 0, 0, 255]);
+    assert_eq!(pincushion.at(16, 16), [255, 255, 255, 255], "pincushion pushes the corner out");
+    assert_eq!(pincushion.at(160, 90), [255, 255, 255, 255], "the centre stays");
+    refused("lens.tsx", "bad-distortion", "Fx.lens: distortion");
+}
+
+#[test]
+fn a_pinch_draws_in_and_a_negative_one_bulges() {
+    if !have_gpu() {
+        return;
+    }
+    let pinch = |id: &str| shot("lens.tsx", id, 0);
+    let plain = pinch("square");
+    assert!(pinch("pinch-none").pixels == plain.pixels, "strength 0 is identity");
+    assert_eq!(plain.at(187, 90), [255, 255, 255, 255]);
+    assert_eq!(pinch("pinch").at(187, 90), [0, 0, 0, 255], "the edge is drawn towards the centre");
+    assert_eq!(plain.at(195, 90), [0, 0, 0, 255]);
+    let bulge = pinch("bulge");
+    assert_eq!(bulge.at(195, 90), [255, 255, 255, 255], "the edge swells outward");
+    assert_eq!(bulge.at(10, 10), plain.at(10, 10), "outside the circle");
+    refused("lens.tsx", "bad-strength", "Fx.pinch: strength");
+}
+
+#[test]
+fn a_shockwave_bends_only_the_ring_it_has_reached() {
+    if !have_gpu() {
+        return;
+    }
+    let wave = |id: &str| shot("lens.tsx", id, 0);
+    let plain = wave("stripes");
+    assert!(wave("wave-start").pixels == plain.pixels, "progress 0 is identity");
+    assert!(wave("wave-end").pixels == plain.pixels, "progress 1 is identity");
+    let middle = wave("wave");
+    let mut moved = 0;
+    for y in 0..180 {
+        for x in 0..320 {
+            let radius = (f64::from(x) + 0.5 - 160.0).hypot(f64::from(y) + 0.5 - 90.0);
+            if (radius - 91.8).abs() > 28.0 {
+                assert_eq!(middle.at(x, y), plain.at(x, y), "({x}, {y}) is off the ring");
+            } else if middle.at(x, y) != plain.at(x, y) {
+                moved += 1;
+            }
+        }
+    }
+    assert!(moved > 1000, "the ring bends the stripes: {moved} pixels");
+    assert!(wave("wave-corner").pixels != middle.pixels, "at moves the middle of the ring");
+    refused("lens.tsx", "bad-progress", "Fx.shockwave: progress");
+    refused("lens.tsx", "bad-at", "Fx.shockwave: at");
+}
+
+#[test]
+fn lens_warps_are_the_same_on_one_and_four_workers_and_from_any_start() {
+    if !have_gpu() || !have_ffmpeg() {
+        return;
+    }
+    let one = hashes_comp("lens.tsx", Some("moving"), 1);
+    assert_eq!(one.len(), 20, "one hash a frame");
+    assert_eq!(one, hashes_comp("lens.tsx", Some("moving"), 4));
+    let moving = |frame: u32| shot("lens.tsx", "moving", frame).pixels;
+    assert!(moving(7) != moving(8), "the warp follows the frame");
+    assert!(moving(7) == moving(7), "a frame alone repeats");
+}
