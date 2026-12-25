@@ -1680,7 +1680,7 @@
     "plain": ["light sweeping across words", "shiny text effect", "glint passing over letters", "make the title shine"],
     "technical": ["shimmer text", "light sweep"],
     "related": ["TextAnimator", "AnimatedText", "cli:add"],
-    "example": "supermotion add text-shimmer; <TextShimmer text=\"Now shipping\" />"
+    "example": "supermotion add text-shimmer; <TextShimmer text=\"Now shipping\" backdrop />"
   },
   {
     "name": "text-swap",
@@ -1689,7 +1689,7 @@
     "plain": ["one word keeps changing", "rotating words in a sentence", "swap the last word", "cycle through words"],
     "technical": ["word rotator"],
     "related": ["TextAnimator", "RollingText", "cli:add"],
-    "example": "supermotion add text-swap; <TextSwap before=\"Made for\" words={[\"teams\", \"you\"]} />"
+    "example": "supermotion add text-swap; <TextSwap before=\"Made for\" words={[\"teams\", \"you\"]} backdrop />"
   },
   {
     "name": "text-echo",
@@ -1698,7 +1698,7 @@
     "plain": ["word repeated as outlines", "echo behind a title", "stacked outline copies", "poster style big word"],
     "technical": ["outline repeat"],
     "related": ["TextAnimator", "OutlineText", "cli:add"],
-    "example": "supermotion add text-echo; <TextEcho text=\"LOUD\" />"
+    "example": "supermotion add text-echo; <TextEcho text=\"LOUD\" backdrop />"
   },
   {
     "name": "text-fold",
@@ -1707,7 +1707,7 @@
     "plain": ["letters unfold into place", "words flip open", "letters swing down", "title that folds in"],
     "technical": ["per-letter rotatex", "fold reveal"],
     "related": ["TextAnimator", "AnimatedText", "cli:add"],
-    "example": "supermotion add text-fold; <TextFold text=\"Unfolded\" />"
+    "example": "supermotion add text-fold; <TextFold text=\"Unfolded\" backdrop />"
   },
   {
     "name": "text-wave",
@@ -1716,6 +1716,6 @@
     "plain": ["wavy text", "letters bouncing in a line", "text that ripples", "words that squeeze and stretch"],
     "technical": ["wave text", "text warp"],
     "related": ["TextAnimator", "AnimatedText", "cli:add"],
-    "example": "supermotion add text-wave; <TextWave text=\"Ride the wave\" />"
+    "example": "supermotion add text-wave; <TextWave text=\"Ride the wave\" backdrop />"
   }
 ]

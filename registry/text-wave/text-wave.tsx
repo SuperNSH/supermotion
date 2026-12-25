@@ -8,6 +8,7 @@ export type TextWaveProps = {
   text: string;
   variant?: (typeof VARIANTS)[number];
   periodFrames?: number;
+  backdrop?: boolean;
   theme?: Partial<BlockTheme>;
   durationInFrames?: number;
 };
@@ -52,7 +53,7 @@ export function TextWave(props: TextWaveProps) {
         height: "100%",
         alignItems: "center",
         justifyContent: "center",
-        backgroundColor: theme.background,
+        backgroundColor: props.backdrop ? theme.background : "transparent",
       }}
     >
       <View

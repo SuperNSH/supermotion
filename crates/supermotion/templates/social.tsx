@@ -26,6 +26,7 @@ const DURATION = 420;
 
 const STYLE: StyleId = "tactile-candy";
 const S = stylePresets[STYLE];
+const READABLE_ACCENT = { accent: S.palette.ink };
 
 function Video() {
   const { width, height } = useVideoConfig();
@@ -36,7 +37,7 @@ function Video() {
       <SafeArea format={format}>
         <Sequence from={0} durationInFrames={90}>
           <AbsoluteFill style={{ justifyContent: "center", alignItems: "center" }}>
-            <TitleCard title="New block drop" subtitle="Lower thirds, cards and frames" eyebrow="THIS WEEK" align="center" durationInFrames={90} />
+            <TitleCard title="New block drop" subtitle="Lower thirds, cards and frames" eyebrow="THIS WEEK" align="center" theme={READABLE_ACCENT} durationInFrames={90} />
           </AbsoluteFill>
         </Sequence>
         <Sequence from={90} durationInFrames={120}>
@@ -59,6 +60,7 @@ function Video() {
                 { from: "them", text: "Can we add a lower third?" },
                 { from: "me", text: "Already in the block library." },
               ]}
+              theme={READABLE_ACCENT}
               durationInFrames={90}
             />
             <Notification title="Render finished" body="out.mp4 is ready" app="Motion" durationInFrames={90} />

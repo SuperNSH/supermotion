@@ -27,7 +27,7 @@ Headless verification (`check`, `still`, `strip`, `timeline`, `inspect`, `diff`,
 |---|---|---|
 | `MOTION_E001` | error | Text still clipped by a frame edge on the last frame. |
 | `MOTION_E002` | error | Audio with explicit end (`trimEnd` or `<Sequence>`) runs past video end. |
-| `MOTION_E003` | error | Two texts (`>= 50%` opacity) overlap by `>= 20%` of smaller box for `>= 0.25 s`. The parts of one animated text or listing do not count, nor do the two scenes of a `transitionSeries` cut. |
+| `MOTION_E003` | error | Two texts (`>= 50%` opacity) overlap by `>= 20%` of smaller box for `>= 0.25 s`. The parts of one animated text or listing do not count, nor do the two scenes of a `transitionSeries` cut, nor a text that an opaque box covers where they meet. |
 | `MOTION_E004` | error | Non-finite (`NaN`/`Infinity`) transform, clip, box, shadow, image, or opacity. |
 | `MOTION_E005` | error | Missing/unreadable audio file or no audio stream. |
 | `MOTION_E006` | error | Unpaintable view (`<WebView>`, `nsh` `Video`, unregistered native view, GPU view without renderer). |
@@ -38,7 +38,7 @@ Headless verification (`check`, `still`, `strip`, `timeline`, `inspect`, `diff`,
 | `MOTION_W003` | warn | Visual pop or single-frame glitch (`8x8` grid heuristic; includes `--crop`). |
 | `MOTION_W004` | warn | Black first frame (`< 1%` lit pixels). |
 | `MOTION_W005` | warn | Text under `2%` of frame height (`< 22 pt` at 1080p, `< 38 pt` at 1920h). |
-| `MOTION_W006` | warn | Opaque text under `3:1` contrast (prints `suggestedColor`). |
+| `MOTION_W006` | warn | Opaque text under `3:1` contrast (prints `suggestedColor`). Skipped while an opaque box in front covers most of the text. |
 | `MOTION_W007` | warn | Missing glyph in bundled/registered fonts (lists code points; for an emoji the fix is the command that adds an emoji font). |
 | `MOTION_W008` | warn | Audio ends before video end. |
 | `MOTION_W009` | warn | Text clipped mid-composition (entrance/slide, not last frame). |

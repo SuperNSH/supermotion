@@ -62,7 +62,7 @@ pub use json::{Assets, ModelPart, PartNames, SvgEmbed, parse_scene};
 pub use lut::Lut3D;
 pub use mesh_files::load_model_asset_with;
 pub use model::{Bind, ClipInfo, ClipLayer, ModelAsset, ModelInfo, Posing, RigNode, Selector};
-pub use render::{Image, map_tone, render, render_scenes};
+pub use render::{Image, Window, map_tone, render, render_scenes, render_window};
 pub use scatter::{Clumps, ScatterOptions, scatter, triangles};
 pub use scene::{
     AlphaMode, Blending, Bloom, Camera, Dof, Environment, Fog, GodRays, Instance, LensBend, Light, LightKind,

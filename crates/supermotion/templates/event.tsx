@@ -32,7 +32,7 @@ function Detail(props: { label: string; value: string; delay: number; size: numb
   return (
     <Animate in="fade-up" inFrames={18} delay={props.delay}>
       <View style={{ gap: 8 }}>
-        <Text style={{ color: CORAL, fontFamily: DISPLAY, fontSize: 26, fontWeight: 700, letterSpacing: 5 }}>{props.label}</Text>
+        <Text style={{ color: CREAM, fontFamily: DISPLAY, fontSize: 26, fontWeight: 700, letterSpacing: 5 }}>{props.label}</Text>
         <Text style={{ color: CREAM, fontFamily: S.typography.bodyFamily, fontSize: props.size, fontWeight: 600 }}>{props.value}</Text>
       </View>
     </Animate>

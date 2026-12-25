@@ -76,7 +76,7 @@ function encode(linear: number): number {
   return clamp01(value);
 }
 
-function toOklab(color: Rgba): Triple {
+export function toOklab(color: Rgba): Triple {
   const r = linearize(color[0]);
   const g = linearize(color[1]);
   const b = linearize(color[2]);

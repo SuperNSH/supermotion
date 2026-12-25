@@ -27,6 +27,6 @@
       "wave text",
       "text warp"
     ],
-    "example": "<TextWave text=\"Ride the wave\" />"
+    "example": "<TextWave text=\"Ride the wave\" backdrop />"
   }
 }

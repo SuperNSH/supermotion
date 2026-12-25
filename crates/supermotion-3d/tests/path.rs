@@ -2,8 +2,8 @@ use std::sync::Arc;
 
 use glam::{Mat4, Vec3, Vec4};
 use supermotion_3d::{
-    Dof, EnvMap, Environment, Image, Light, LightKind, Material, Mesh, Object, Output, PathTrace, Result, Scene,
-    Texture, ToneMapping, primitive, render, srgb_to_linear,
+    Bloom, Dof, EnvMap, Environment, Image, Light, LightKind, Material, Mesh, Object, Output, PathTrace, PostFx,
+    Result, Scene, Texture, ToneMapping, Window, primitive, render, render_window, srgb_to_linear,
 };
 
 fn pixel(image: &Image, x: u32, y: u32) -> [u8; 4] {
@@ -850,5 +850,38 @@ fn caustics_change_nothing_without_solid_glass() -> Result<()> {
         settings.caustics = true;
     }
     assert_eq!(plain, render(&scene, 40, 30, 2)?);
+    Ok(())
+}
+
+#[test]
+fn a_window_gives_the_pixels_of_the_whole_picture_and_leaves_the_rest_empty() -> Result<()> {
+    let (width, height) = (400, 300);
+    let window = Window { x: 180, y: 130, width: 40, height: 30 };
+    type Look = fn(&mut Scene);
+    let looks: [(&str, Look); 4] = [
+        ("plain", |_| {}),
+        ("denoise", |scene| scene.path.as_mut().expect("a path").denoise = true),
+        ("denoise and glow", |scene| {
+            scene.path.as_mut().expect("a path").denoise = true;
+            scene.bloom = Some(Bloom::default());
+            let mut post = PostFx::default();
+            (post.halation, post.chromatic_aberration, post.grain) = (0.8, 0.02, 0.05);
+            scene.post = Some(post);
+        }),
+        ("dof", |scene| scene.dof = Some(Dof::default())),
+    ];
+    for (name, look) in looks {
+        let mut scene = noisy_room(2)?;
+        look(&mut scene);
+        let whole = render(&scene, width, height, 4)?;
+        let part = render_window(&[&scene], (width, height), Some(window), 3)?;
+        for y in window.y..window.y + window.height {
+            for x in window.x..window.x + window.width {
+                assert_eq!(pixel(&part, x, y), pixel(&whole, x, y), "{name} at {x}, {y}");
+            }
+        }
+        assert_eq!(pixel(&whole, 200, 290)[3], 255, "{name}: the floor reaches the bottom edge");
+        assert_eq!(pixel(&part, 200, 290), [0; 4], "{name}: nothing is traced there");
+    }
     Ok(())
 }

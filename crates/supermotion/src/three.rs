@@ -10,16 +10,23 @@ use glam::Vec2;
 use nsh_render::{FontRegistry, SharedGpuContext, TextureSource, rasterize_svg};
 use nsh_scene::{
     DisplayItem, DisplayList,
-    display::{ImageItem, PixelBytes, Pixels, Size},
+    display::{ImageItem, PixelBytes, Pixels, Rect, Size},
 };
 use rustc_hash::FxHashMap;
 use serde_json::Value;
 use supermotion_3d::{
     Assets, EnvMap, Lut3D, Mesh, MeshCache, MeshKey, ModelAsset, ModelInfo, ModelPart, Scene, SvgEmbed, Texture,
-    bake::Bake, gpu::GpuRenderer,
+    Window, bake::Bake, gpu::GpuRenderer,
 };
 
-use crate::{Error, assets::AssetResolver, kit::SharedFonts, render::Renderer, render::resolve_media};
+use crate::{
+    Crop, Error,
+    assets::AssetResolver,
+    kit::SharedFonts,
+    render::Renderer,
+    render::resolve_media,
+    review::{Edges, placed},
+};
 
 pub(crate) const CARRIER: &str = "asset:/.supermotion-3d/";
 pub(crate) const RESOLVED: &str = "supermotion-3d:";
@@ -615,16 +622,20 @@ impl ThreeScenes {
         self.lock().descriptions.len()
     }
 
-    pub(crate) fn resolve(&self, list: &mut DisplayList) -> Result<(), Error> {
+    pub(crate) fn resolve(&self, list: &mut DisplayList, crop: Option<Crop>) -> Result<(), Error> {
         let pixel_ratio = list.pixel_ratio();
+        let mut views = crop.map(|crop| cropped_views(list, crop)).unwrap_or_default().into_iter();
         let mut failure = None;
-        list.visit_mut(&mut |item| {
+        list.visit_top_and_nested_mut(&mut |item, nested| {
             if let DisplayItem::Image(image) = item
-                && failure.is_none()
                 && image.key.starts_with(CARRIER)
-                && let Err(error) = self.resolve_image(image, pixel_ratio)
             {
-                failure = Some(error);
+                let view = if nested { None } else { views.next().flatten() };
+                if failure.is_none()
+                    && let Err(error) = self.resolve_image(image, pixel_ratio, view)
+                {
+                    failure = Some(error);
+                }
             }
         });
         match failure {
@@ -637,7 +648,7 @@ impl ThreeScenes {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn resolve_image(&self, image: &mut ImageItem, pixel_ratio: f32) -> Result<(), Error> {
+    fn resolve_image(&self, image: &mut ImageItem, pixel_ratio: f32, view: Option<Edges>) -> Result<(), Error> {
         if image.rect.width <= 0.0 || image.rect.height <= 0.0 {
             if let Some(token) = picture_hash(&image.key) {
                 let slot_key = slot_token(token);
@@ -655,8 +666,9 @@ impl ThreeScenes {
             rest.split_once('/').ok_or_else(|| Error::invalid("a 3D picture has no scene hash and size"))?;
         let (width, height) = parse_size(size)?;
         let (width, height) = (device_pixels(width, pixel_ratio), device_pixels(height, pixel_ratio));
-        let (hash, pixels) = self.resolve_picture(token, width, height)?;
-        image.key = Arc::from(format!("{RESOLVED}{hash}@{width}x{height}"));
+        let window = view.and_then(|view| window_of(view, image.rect, (width, height)));
+        let (hash, pixels) = self.resolve_picture(token, width, height, window)?;
+        image.key = Arc::from(format!("{RESOLVED}{}", picture_key(&hash, width, height, window)));
         image.natural_size = Some(Size::new(width as f32, height as f32));
         image.pixels = Some(pixels);
         Ok(())
@@ -664,10 +676,16 @@ impl ThreeScenes {
 
     #[cfg(test)]
     fn picture(&self, token: &str, width: u32, height: u32) -> Result<Arc<Pixels>, Error> {
-        self.resolve_picture(token, width, height).map(|(_, pixels)| pixels)
+        self.resolve_picture(token, width, height, None).map(|(_, pixels)| pixels)
     }
 
-    fn resolve_picture(&self, token: &str, width: u32, height: u32) -> Result<(String, Arc<Pixels>), Error> {
+    fn resolve_picture(
+        &self,
+        token: &str,
+        width: u32,
+        height: u32,
+        window: Option<Window>,
+    ) -> Result<(String, Arc<Pixels>), Error> {
         let mut guard = self.lock();
         let state = &mut *guard;
         let slot_key = slot_token(token);
@@ -676,7 +694,7 @@ impl ThreeScenes {
             None => (token.to_owned(), None),
         };
         state.descriptions.touch(&hash);
-        let key = format!("{hash}@{width}x{height}");
+        let key = picture_key(&hash, width, height, window);
         if let Some(pixels) = state.rendered.get(&key) {
             return Ok((hash, pixels.clone()));
         }
@@ -692,12 +710,8 @@ impl ThreeScenes {
             let busy = rendering.fetch_add(1, Ordering::Relaxed) + 1;
             let cores = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
             let threads = (cores / busy).max(1);
-            let image = if scenes.len() == 1 {
-                supermotion_3d::render(&scenes[0], width, height, threads)
-            } else {
-                let refs: Vec<&Scene> = scenes.iter().map(Arc::as_ref).collect();
-                supermotion_3d::render_scenes(&refs, width, height, threads)
-            };
+            let refs: Vec<&Scene> = scenes.iter().map(Arc::as_ref).collect();
+            let image = supermotion_3d::render_window(&refs, (width, height), window, threads);
             rendering.fetch_sub(1, Ordering::Relaxed);
             image.map(|image| image.rgba).map_err(|error| error.message().to_owned())
         });
@@ -735,6 +749,55 @@ fn slot_token(token: &str) -> &str {
 
 fn picture_hash(key: &str) -> Option<&str> {
     key.strip_prefix(CARRIER)?.split_once('/').map(|(hash, _)| hash)
+}
+
+fn picture_key(hash: &str, width: u32, height: u32, window: Option<Window>) -> String {
+    let part = window.map_or_else(String::new, |part| format!("+{},{},{},{}", part.x, part.y, part.width, part.height));
+    format!("{hash}@{width}x{height}{part}")
+}
+
+const SAMPLING_MARGIN: f32 = 8.0;
+
+fn cropped_views(list: &DisplayList, crop: Crop) -> Vec<Option<Edges>> {
+    let pulls_from_elsewhere = list.items().iter().any(|item| {
+        matches!(
+            item,
+            DisplayItem::SaveLayerFilter { .. }
+                | DisplayItem::BackdropFilter { .. }
+                | DisplayItem::SaveLayerShader { .. }
+                | DisplayItem::ShaderBackdrop { .. }
+        )
+    });
+    let (from, to) = (|at: u32| at as f32 - SAMPLING_MARGIN, |at: u32| at as f32 + SAMPLING_MARGIN);
+    let area = Rect::new(
+        from(crop.x),
+        from(crop.y),
+        to(crop.x + crop.width) - from(crop.x),
+        to(crop.y + crop.height) - from(crop.y),
+    );
+    let mut views = Vec::new();
+    placed(list, |_, item, pose| {
+        if let DisplayItem::Image(image) = item
+            && image.key.starts_with(CARRIER)
+        {
+            let whole = pulls_from_elsewhere || !pose.exact || image.blur > 0.0;
+            views.push(if whole { None } else { pose.xf.inverse().map(|inverse| inverse.edges(area)) });
+        }
+    });
+    views
+}
+
+fn window_of(view: Edges, rect: Rect, (width, height): (u32, u32)) -> Option<Window> {
+    let (across, down) = (width as f32 / rect.width, height as f32 / rect.height);
+    let fills = (across - down).abs() * rect.width.max(rect.height) <= 2.0;
+    let span = |from: f32, to: f32, scale: f32, pixels: u32| {
+        let first = ((from * scale - SAMPLING_MARGIN).floor().max(0.0) as u32).min(pixels - 1);
+        let last = ((to * scale + SAMPLING_MARGIN).ceil().max(0.0) as u32).clamp(first + 1, pixels);
+        (first, last - first)
+    };
+    let (x, wide) = span(view.left - rect.x, view.right - rect.x, across, width);
+    let (y, tall) = span(view.top - rect.y, view.bottom - rect.y, down, height);
+    fills.then_some(Window { x, y, width: wide, height: tall })
 }
 
 fn device_pixels(side: u32, pixel_ratio: f32) -> u32 {
@@ -1143,7 +1206,7 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use super::{CARRIER, MAX_DESCRIPTION_BYTES, MAX_DESCRIPTIONS, MAX_SCENE_BYTES, ThreeScenes};
-    use crate::assets::AssetResolver;
+    use crate::{Crop, assets::AssetResolver};
 
     const EMPTY_SCENE: &str = r#"{"camera":{"position":[0,0,5],"target":[0,0,0],"up":[0,1,0],"fov":45,"near":0.1,"far":100},"environment":"none","objects":[]}"#;
 
@@ -1261,6 +1324,33 @@ mod tests {
     }
 
     #[test]
+    fn a_crop_traces_only_its_part_and_a_filter_or_blur_takes_the_whole_picture() {
+        let (_dir, scenes) = scenes();
+        let traced = r#"{"camera":{"position":[0,0,5],"target":[0,0,0],"up":[0,1,0],"fov":45,"near":0.1,"far":100},"environment":"none","quality":{"mode":"path","samples":1,"bounces":1},"objects":[{"kind":"mesh","component":"Mesh","geometry":"plane","args":[30,30],"matrix":[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1],"material":{"unlit":true}}]}"#;
+        let hash = stored(&scenes, traced);
+        let crop = Crop::new(8, 8, 8, 8);
+        let corner_alpha = |blur: f32, layer: Option<DisplayItem>| {
+            let mut list = DisplayList::new(Size::new(64.0, 48.0), 1.0, Rgba::BLACK);
+            list.push(layer.unwrap_or(DisplayItem::Save));
+            let mut item = carrier(&hash, 64, 48, true);
+            if let DisplayItem::Image(image) = &mut item {
+                image.blur = blur;
+            }
+            list.push(item);
+            list.push(DisplayItem::Restore);
+            scenes.resolve(&mut list, Some(crop)).expect("resolves");
+            let DisplayItem::Image(image) = &list.items()[1] else { panic!("no picture") };
+            let rgba = image.pixels.as_ref().expect("pixels").rgba.load().expect("the picture is traced").clone();
+            let alpha = |x: usize, y: usize| rgba[(y * 64 + x) * 4 + 3];
+            assert_eq!(alpha(12, 12), 255, "the crop is painted");
+            alpha(63, 47)
+        };
+        assert_eq!(corner_alpha(0.0, None), 0);
+        assert_eq!(corner_alpha(4.0, None), 255);
+        assert_eq!(corner_alpha(0.0, Some(DisplayItem::SaveLayerFilter { filters: Vec::new() })), 255);
+    }
+
+    #[test]
     fn a_held_scene_outlives_more_scenes_than_the_store_keeps() {
         let (_dir, scenes) = scenes();
         let hash = stored(&scenes, EMPTY_SCENE);
@@ -1280,7 +1370,7 @@ mod tests {
             stored(&scenes, &format!(r#"{{"n":{index}}}"#));
             let mut list = DisplayList::new(Size::new(64.0, 48.0), 1.0, Rgba::BLACK);
             list.push(carrier(&hash, 16, 12, false));
-            scenes.resolve(&mut list).expect("a hidden scene resolves");
+            scenes.resolve(&mut list, None).expect("a hidden scene resolves");
         }
         assert!(scenes.picture(&hash, 16, 12).is_ok(), "the hidden scene is still stored");
     }
@@ -1291,7 +1381,7 @@ mod tests {
         let hash = stored(&scenes, EMPTY_SCENE);
         let mut list = DisplayList::new(Size::new(64.0, 48.0), 2.0, Rgba::BLACK);
         list.push(carrier(&hash, 64, 48, true));
-        scenes.resolve(&mut list).expect("the scene resolves");
+        scenes.resolve(&mut list, None).expect("the scene resolves");
         let DisplayItem::Image(image) = &list.items()[0] else {
             panic!("an image");
         };
@@ -1319,7 +1409,7 @@ mod tests {
         let hash = stored(&scenes, PBR_SCENE);
         let mut list = DisplayList::new(Size::new(64.0, 48.0), 2.0, Rgba::BLACK);
         list.push(carrier(&hash, 64, 48, true));
-        scenes.resolve(&mut list).expect("the scene resolves");
+        scenes.resolve(&mut list, None).expect("the scene resolves");
         let (mut on_gpu, mut on_cpu) = (vec![0u8; 64 * 48 * 4], vec![0u8; 64 * 48 * 4]);
         super::prepare_list(&list, gpu.gpu_context()).expect("prepares GPU scene");
         gpu.paint(&list, &mut on_gpu).expect("a GPU paint");
@@ -1523,11 +1613,11 @@ mod tests {
 
         let mut list1 = DisplayList::new(Size::new(64.0, 48.0), 1.0, Rgba::BLACK);
         list1.push(carrier("s1", 16, 12, true));
-        scenes.resolve(&mut list1).expect("resolves s1");
+        scenes.resolve(&mut list1, None).expect("resolves s1");
 
         let mut list2 = DisplayList::new(Size::new(64.0, 48.0), 1.0, Rgba::BLACK);
         list2.push(carrier("s2", 16, 12, true));
-        scenes.resolve(&mut list2).expect("resolves s2");
+        scenes.resolve(&mut list2, None).expect("resolves s2");
 
         let DisplayItem::Image(first) = &list1.items()[0] else { panic!("image") };
         let DisplayItem::Image(second) = &list2.items()[0] else { panic!("image") };
@@ -1634,11 +1724,11 @@ mod tests {
 
         let mut list_a = DisplayList::new(Size::new(96.0, 96.0), 1.0, Rgba::BLACK);
         list_a.push(carrier(&hash_a, 96, 96, true));
-        scenes.resolve(&mut list_a).expect("resolves A");
+        scenes.resolve(&mut list_a, None).expect("resolves A");
 
         let mut list_b = DisplayList::new(Size::new(96.0, 96.0), 1.0, Rgba::BLACK);
         list_b.push(carrier(&hash_b, 96, 96, true));
-        scenes.resolve(&mut list_b).expect("resolves B");
+        scenes.resolve(&mut list_b, None).expect("resolves B");
 
         let mut cpu_a = vec![0u8; 96 * 96 * 4];
         let mut cpu_b = vec![0u8; 96 * 96 * 4];
@@ -1760,7 +1850,7 @@ mod tests {
         let hash = stored(&scenes, PBR_SCENE);
         let mut list = DisplayList::new(Size::new(32.0, 24.0), 1.0, Rgba::BLACK);
         list.push(carrier(&hash, 32, 24, true));
-        scenes.resolve(&mut list).expect("resolves");
+        scenes.resolve(&mut list, None).expect("resolves");
         let mut out = vec![0u8; 32 * 24 * 4];
         let err =
             gpu.paint(&list, &mut out).expect_err("unprepared GPU paint must fail instead of locking inside queue");

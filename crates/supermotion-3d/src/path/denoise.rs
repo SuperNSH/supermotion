@@ -4,6 +4,7 @@ use super::{Point, luminance};
 use crate::parallel;
 
 const PASSES: usize = 5;
+pub(super) const REACH: u32 = 2 * ((1 << PASSES) - 1) + 2;
 const KERNEL: [f32; 3] = [3.0 / 8.0, 1.0 / 4.0, 1.0 / 16.0];
 
 #[derive(Clone, Copy, Default)]

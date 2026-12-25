@@ -1747,7 +1747,7 @@ impl GodRays {
 
 impl Default for Dof {
     fn default() -> Self {
-        Self { focus_distance: 5.0, aperture: 0.05, max_blur: 0.02, blades: 0, blade_rotation: 0.0, squeeze: 1.0 }
+        Self { focus_distance: 5.0, aperture: 1.0, max_blur: 0.02, blades: 0, blade_rotation: 0.0, squeeze: 1.0 }
     }
 }
 

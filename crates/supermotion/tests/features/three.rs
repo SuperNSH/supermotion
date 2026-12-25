@@ -2529,3 +2529,47 @@ fn text3d_draws_the_weight_it_is_given_of_a_registered_font() {
         assert!(regular > 0 && bold * 2 > regular * 3, "{family}: weight 400 is {regular} wide, 700 is {bold}");
     }
 }
+
+#[test]
+fn a_crop_of_a_traced_scene_is_cut_from_the_same_picture() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let entry = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/three/path_crop.tsx");
+    let shot = |name: &str, crop: Option<supermotion::Crop>| {
+        let out = dir.path().join(name);
+        let mut job = StillJob::new(&entry, &out);
+        job.scale = 1.5;
+        job.crop = crop;
+        render_still(&job).expect("the still renders");
+        decode_still(&out)
+    };
+    let (width, whole) = shot("whole.png", None);
+    let (cut_width, cut) = shot("cut.png", Some(supermotion::Crop::new(240, 170, 48, 36)));
+    for (row, line) in cut.chunks_exact(cut_width * 4).enumerate() {
+        let start = ((170 + row) * width + 240) * 4;
+        assert!(line == &whole[start..start + line.len()], "row {row} differs");
+    }
+}
+
+#[test]
+fn a_mesh_with_a_geometry_refuses_what_only_a_model_file_has() {
+    for (which, named) in [
+        ("reach", "reach"),
+        ("lookAt", "lookAt"),
+        ("morphWeights", "morphWeights"),
+        ("materialOverrides", "materialOverrides"),
+        ("clip", "animation, animationTime"),
+    ] {
+        let props = json!({ "which": which });
+        let error = still_of("geometry_only.tsx", Some(props.clone()), 0).expect_err(which).to_string();
+        assert!(
+            error.contains(&format!("Mesh: {named} need")) && error.contains("a model file (src)"),
+            "{which}: {error}"
+        );
+        let entry = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/three/geometry_only.tsx");
+        let mut source = supermotion::review::Source::new(entry);
+        source.props = Some(props);
+        let checked = supermotion::review::check(&source).expect_err(which).to_string();
+        assert!(checked.contains(named), "{which}: {checked}");
+    }
+    still_of("geometry_only.tsx", Some(json!({ "which": "off" })), 0).expect("a prop that is off is fine");
+}

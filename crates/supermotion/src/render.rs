@@ -1196,6 +1196,9 @@ fn run_pass(mut config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, 
         config.frames,
         move || cancel.is_cancelled(),
     )?;
+    if let Mode::Still { crop, .. } = &config.mode {
+        stepper.crop = *crop;
+    }
     profiler.add_step(step_start_started.elapsed());
     profiler.add_bakes(stepper.bake_reports());
     if let Some(expected) = audio_meta.filter(|expected| expected != stepper.meta()) {
@@ -2680,6 +2683,7 @@ pub(crate) struct Stepper {
     offsets: Vec<f64>,
     samples: u32,
     start_frame: u32,
+    crop: Option<Crop>,
 }
 
 impl Stepper {
@@ -2760,6 +2764,7 @@ impl Stepper {
             offsets,
             samples,
             start_frame,
+            crop: None,
         };
         if start_frame > 0 {
             // why: nsh-core's Animator anchors timing animations on their first tick, so Composition's clock must anchor at t = 0 before jumping.
@@ -2912,7 +2917,7 @@ impl Stepper {
             self.assets.note(&path);
             Some(path)
         });
-        self.three.resolve(&mut list)?;
+        self.three.resolve(&mut list, self.crop)?;
         self.webgpu.resolve(&mut list)?;
         if let Some(views) = self.gpu_views.as_mut() {
             views.resolve(&mut list)?;

@@ -8,10 +8,10 @@ use std::{
     time::Duration,
 };
 
-use nsh_core::TextAlign;
+use nsh_core::{BlendMode, TextAlign};
 use nsh_media::{DecoderKill, Decoders, Frame, FrameSize, VideoSource, decode_mono, media_info, write_png};
 use nsh_render::{FontRegistry, Gpu, ImageStore, SkiaTextLayout, StillSvg, emoji_font_advice};
-use nsh_scene::display::{Affine, DisplayItem, DisplayList, Rect, Rgba, Size, TextItem};
+use nsh_scene::display::{Affine, DisplayItem, DisplayList, LayerBlend, Paint, Rect, Rgba, Size, TextItem};
 use serde_json::Value;
 
 use crate::{
@@ -1128,17 +1128,29 @@ impl Holder {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Panel {
+    order: (usize, usize),
+    area: Edges,
+}
+
 struct Visible {
     text: String,
     node: Option<String>,
     opacity: f32,
     bounds: Option<Edges>,
     holders: Vec<Holder>,
+    order: (usize, usize),
+    panels: Vec<Panel>,
 }
 
 impl Visible {
     fn overlaps_by_design(&self, other: &Self) -> bool {
         self.holders.iter().any(|a| other.holders.iter().any(|b| a.overlaps_by_design(b)))
+    }
+
+    fn hidden_under(&self, other: &Self, shared: Edges) -> bool {
+        self.panels.iter().any(|panel| panel.order < other.order && panel.area.contains(shared))
     }
 
     fn node(&self) -> String {
@@ -1179,6 +1191,8 @@ fn check_text(
                 opacity: place.opacity,
                 bounds: shown_ink.or(shown),
                 holders: place.holders.clone(),
+                order: place.order,
+                panels: place.panels.iter().map(|panel| Panel { area: panel.area.scaled(unit), ..*panel }).collect(),
             });
         }
         if place.size < SMALL_TEXT_SHARE * canvas.height {
@@ -1207,7 +1221,7 @@ fn check_text(
         let (Some(bounds), Some(visible_area)) = (place.bounds, on_canvas) else {
             continue;
         };
-        let sides = clipped_sides(bounds, place.clip, canvas.width, canvas.height);
+        let sides = clipped_sides(place.ink_bounds.unwrap_or(bounds), place.clip, canvas.width, canvas.height);
         if !sides.is_empty() {
             let detail = sides.iter().map(|(side, _)| *side).collect::<Vec<_>>().join(",");
             let described =
@@ -1251,7 +1265,11 @@ fn check_text(
             );
             ledger.note(frame, Note::warning(W_CAPTION_ZONE, message).node(node.clone()).region(shown).fix(fix));
         }
+        let behind_a_panel = |panel: &Panel| {
+            f64::from(panel.area.intersect(visible_area).area()) >= DOMINANT_SHARE * f64::from(visible_area.area())
+        };
         if place.opacity >= OPAQUE_TEXT
+            && !place.panels.iter().any(behind_a_panel)
             && let Some(color) = place.color
             && color.a == 255
             && let Some((ratio, background)) = contrast_over(image, visible_area, scale, color)
@@ -1310,6 +1328,9 @@ fn overlaps(visible: &[Visible]) -> Vec<(usize, usize, Edges)> {
                 continue;
             }
             let shared = ab.intersect(bb);
+            if a.hidden_under(b, shared) || b.hidden_under(a, shared) {
+                continue;
+            }
             let smaller = ab.area().min(bb.area());
             if smaller > 0.0
                 && shared.right - shared.left > OVERLAP_MIN_PX
@@ -1635,6 +1656,27 @@ impl Xf {
         }
     }
 
+    pub(crate) fn inverse(self) -> Option<Xf> {
+        let determinant = self.a * self.d - self.b * self.c;
+        let linear = Xf {
+            a: self.d / determinant,
+            b: -self.b / determinant,
+            c: -self.c / determinant,
+            d: self.a / determinant,
+            e: 0.0,
+            f: 0.0,
+        };
+        let inverse = linear.compose(Xf::translate(-self.e, -self.f));
+        [inverse.a, inverse.b, inverse.c, inverse.d, inverse.e, inverse.f]
+            .iter()
+            .all(|value| value.is_finite())
+            .then_some(inverse)
+    }
+
+    fn is_upright(self) -> bool {
+        (self.b == 0.0 && self.c == 0.0) || (self.a == 0.0 && self.d == 0.0)
+    }
+
     fn vertical_scale(self) -> f32 {
         (self.b * self.b + self.d * self.d).sqrt()
     }
@@ -1694,6 +1736,10 @@ impl Edges {
         }
     }
 
+    fn contains(self, inner: Edges) -> bool {
+        self.left <= inner.left && self.top <= inner.top && self.right >= inner.right && self.bottom >= inner.bottom
+    }
+
     fn area(self) -> f32 {
         (self.right - self.left).max(0.0) * (self.bottom - self.top).max(0.0)
     }
@@ -1726,18 +1772,43 @@ fn crop_frame(image: &Frame, area: Edges, ratio: f32) -> Result<Frame, Error> {
 }
 
 #[derive(Clone, Copy)]
-struct Pose {
-    xf: Xf,
+pub(crate) struct Pose {
+    pub(crate) xf: Xf,
     clip: Option<Edges>,
-    exact: bool,
+    pub(crate) exact: bool,
+    plain: bool,
     alpha: f32,
 }
 
 impl Pose {
-    const ROOT: Pose = Pose { xf: Xf::IDENTITY, clip: None, exact: true, alpha: 1.0 };
+    const ROOT: Pose = Pose { xf: Xf::IDENTITY, clip: None, exact: true, plain: true, alpha: 1.0 };
 
     fn clip_to(&mut self, edges: Edges) {
         self.clip = Some(self.clip.map_or(edges, |clip| clip.intersect(edges)));
+    }
+
+    fn opaque_areas(&self, item: &DisplayItem) -> Vec<Edges> {
+        if !(self.exact && self.plain && self.xf.is_upright() && self.alpha >= 1.0) {
+            return Vec::new();
+        }
+        let rects = match item {
+            DisplayItem::FillRect { rect, paint } if is_opaque(paint) => vec![*rect],
+            DisplayItem::FillRRect { rect, radii, paint } if is_opaque(paint) => {
+                let corner = [radii.top_left, radii.top_right, radii.bottom_right, radii.bottom_left];
+                let corner = corner.into_iter().fold(0.0, f32::max);
+                vec![
+                    Rect::new(rect.x + corner, rect.y, rect.width - 2.0 * corner, rect.height),
+                    Rect::new(rect.x, rect.y + corner, rect.width, rect.height - 2.0 * corner),
+                ]
+            }
+            _ => return Vec::new(),
+        };
+        let inside = rects.into_iter().filter(|rect| rect.width > 0.0 && rect.height > 0.0);
+        inside
+            .map(|rect| self.xf.edges(rect))
+            .map(|edges| self.clip.map_or(edges, |clip| edges.intersect(clip)))
+            .filter(|edges| edges.area() > 0.0)
+            .collect()
     }
 }
 
@@ -1751,6 +1822,18 @@ struct TextPlace {
     ink_bounds: Option<Edges>,
     clip: Option<Edges>,
     holders: Vec<Holder>,
+    order: (usize, usize),
+    panels: Vec<Panel>,
+}
+
+fn is_opaque(paint: &Paint) -> bool {
+    let stops = match paint {
+        Paint::Solid(color) => return color.a == 255,
+        Paint::Linear(gradient) => &gradient.stops,
+        Paint::Radial(gradient) => &gradient.stops,
+        Paint::Conic(gradient) => &gradient.stops,
+    };
+    !stops.is_empty() && stops.iter().all(|stop| stop.color.a == 255)
 }
 
 impl TextPlace {
@@ -1758,7 +1841,7 @@ impl TextPlace {
         self.node.clone().unwrap_or_else(|| node_name(&self.text))
     }
 
-    fn new(item: &TextItem, pose: Pose, node: Option<String>, holders: Vec<Holder>) -> Self {
+    fn new(item: &TextItem, pose: Pose, node: Option<String>, holders: Vec<Holder>, order: (usize, usize)) -> Self {
         let color = text_color(item);
         let bounds = pose
             .exact
@@ -1775,6 +1858,8 @@ impl TextPlace {
             ink_bounds,
             clip: pose.clip,
             holders,
+            order,
+            panels: Vec::new(),
         }
     }
 }
@@ -1848,12 +1933,26 @@ fn holders_of(list: &DisplayList, item: usize, layer: usize) -> Vec<Holder> {
 fn text_places(list: &DisplayList, layer: usize, node: Option<&str>) -> Vec<TextPlace> {
     let mut places: Vec<TextPlace> = Vec::new();
     let mut last = None;
+    let masked = list
+        .items()
+        .iter()
+        .any(|item| matches!(item, DisplayItem::SaveLayerBlend { blend: LayerBlend::DestinationIn, .. }));
     placed(list, |index, item, pose| {
+        let order = (layer, index);
+        if !masked {
+            for area in pose.opaque_areas(item) {
+                for place in places.iter_mut() {
+                    if place.bounds.is_some_and(|bounds| bounds.intersect(area).area() > 0.0) {
+                        place.panels.push(Panel { order, area });
+                    }
+                }
+            }
+        }
         let DisplayItem::Text(text) = item else { return };
         if text.outline.is_some() {
             return;
         }
-        let place = TextPlace::new(text, pose, node.map(str::to_owned), holders_of(list, index, layer));
+        let place = TextPlace::new(text, pose, node.map(str::to_owned), holders_of(list, index, layer), order);
         let split = split_text(text);
         match places.last_mut().filter(|_| split.is_some() && split == last) {
             Some(shown) if place.opacity > shown.opacity => *shown = place,
@@ -1865,27 +1964,41 @@ fn text_places(list: &DisplayList, layer: usize, node: Option<&str>) -> Vec<Text
     places
 }
 
-fn placed<'a>(list: &'a DisplayList, mut visit: impl FnMut(usize, &'a DisplayItem, Pose)) {
+pub(crate) fn placed<'a>(list: &'a DisplayList, mut visit: impl FnMut(usize, &'a DisplayItem, Pose)) {
     let mut saved: Vec<Pose> = Vec::new();
     let mut pose = Pose::ROOT;
     for (index, item) in list.items().iter().enumerate() {
         match item {
-            DisplayItem::SaveLayerAlpha { alpha } | DisplayItem::SaveLayerBlend { alpha, .. } => {
+            DisplayItem::SaveLayerAlpha { alpha } => {
                 saved.push(pose);
                 pose.alpha *= alpha.clamp(0.0, 1.0);
             }
-            DisplayItem::Save
-            | DisplayItem::SaveLayerFilter { .. }
+            DisplayItem::SaveLayerBlend { alpha, blend } => {
+                saved.push(pose);
+                pose.alpha *= alpha.clamp(0.0, 1.0);
+                pose.plain &= *blend == LayerBlend::Css(BlendMode::Normal);
+            }
+            DisplayItem::Save => saved.push(pose),
+            DisplayItem::SaveLayerFilter { .. }
             | DisplayItem::SaveLayerShader { .. }
-            | DisplayItem::BackdropFilter { .. } => saved.push(pose),
+            | DisplayItem::BackdropFilter { .. } => {
+                saved.push(pose);
+                pose.plain = false;
+            }
             DisplayItem::Restore | DisplayItem::RestoreLayer => pose = saved.pop().unwrap_or(pose),
             DisplayItem::Translate { x, y } => pose.xf = pose.xf.compose(Xf::translate(*x, *y)),
             DisplayItem::Concat(matrix) => match matrix.affine() {
                 Some(affine) => pose.xf = pose.xf.compose(Xf::from_affine(affine)),
                 None => pose.exact = false,
             },
-            DisplayItem::ClipRect(rect) => pose.clip_to(pose.xf.edges(*rect)),
-            DisplayItem::ClipRRect { rect, .. } => pose.clip_to(pose.xf.edges(*rect)),
+            DisplayItem::ClipRect(rect) => {
+                pose.plain &= pose.xf.is_upright();
+                pose.clip_to(pose.xf.edges(*rect));
+            }
+            DisplayItem::ClipRRect { rect, .. } => {
+                pose.plain = false;
+                pose.clip_to(pose.xf.edges(*rect));
+            }
             DisplayItem::ClipPath { .. } => pose.exact = false,
             other => visit(index, other, pose),
         }
@@ -2854,7 +2967,15 @@ mount(() => <Composition id="moving" width={120} height={60} fps={30} durationIn
 
     fn shown(text: &str, opacity: f32, left: f32, top: f32, right: f32, bottom: f32) -> Visible {
         let bounds = Some(Edges { left, top, right, bottom });
-        Visible { text: text.to_owned(), node: None, opacity, bounds, holders: Vec::new() }
+        Visible {
+            text: text.to_owned(),
+            node: None,
+            opacity,
+            bounds,
+            holders: Vec::new(),
+            order: (0, 0),
+            panels: Vec::new(),
+        }
     }
 
     #[test]
@@ -3446,6 +3567,8 @@ mount(() => <Composition id="scene" width={{200}} height={{100}} fps={{10}} dura
                 bounds: Some(Edges { left: 100.0, top: 40.0, right: 107.9, bottom: 50.0 }),
                 opacity: 1.0,
                 holders: Vec::new(),
+                order: (0, 0),
+                panels: Vec::new(),
             },
             Visible {
                 text: "]".to_owned(),
@@ -3453,6 +3576,8 @@ mount(() => <Composition id="scene" width={{200}} height={{100}} fps={{10}} dura
                 bounds: Some(Edges { left: 107.0, top: 40.0, right: 110.45, bottom: 50.0 }),
                 opacity: 1.0,
                 holders: Vec::new(),
+                order: (0, 0),
+                panels: Vec::new(),
             },
         ];
         assert!(overlaps(&visible).is_empty(), "a 0.9px hinting sliver on a 1-char token is not a text collision");

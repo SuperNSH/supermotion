@@ -34,6 +34,7 @@ const CLOSING = "Thanks for a year of frames.";
 const STAT_FRAMES = 100;
 const COUNT_FRAMES = 60;
 const MAX_NUMBER_SIZE = 280;
+const MAX_SQUARE_NUMBER_SIZE = 216;
 const DIGIT_EM = 0.64;
 const CLOSING_PUSH_TO = 1.03;
 
@@ -50,15 +51,16 @@ function framePad(width: number, height: number): number {
   return Math.round(Math.min(width, height) * 0.08);
 }
 
-function numberSize(value: number, available: number): number {
+function numberSize(value: number, width: number, height: number): number {
+  const available = width - framePad(width, height) * 2;
   const digits = String(Math.floor(Math.abs(value))).length;
   const characters = digits + Math.floor((digits - 1) / 3);
-  return Math.min(MAX_NUMBER_SIZE, available / (characters * DIGIT_EM));
+  return Math.min(width === height ? MAX_SQUARE_NUMBER_SIZE : MAX_NUMBER_SIZE, available / (characters * DIGIT_EM));
 }
 
 function Stat(props: { value: number; label: string; unit: string }) {
   const { width, height } = useVideoConfig();
-  const size = numberSize(props.value, width - framePad(width, height) * 2);
+  const size = numberSize(props.value, width, height);
   return (
     <AbsoluteFill style={{ justifyContent: "center", alignItems: "center" }}>
       <Animate out="fade" outFrames={12}>

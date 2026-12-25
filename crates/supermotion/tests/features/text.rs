@@ -742,3 +742,27 @@ fn a_registered_emoji_font_colours_the_emoji_everywhere_text_is_drawn() {
         }
     }
 }
+
+#[test]
+fn a_shifting_gradient_has_no_hard_edge_where_it_repeats() {
+    let shot = |colors: &str, frame| still("gradient_loop.tsx", json!({ "colors": colors, "shift": 6 }), frame);
+    let solid = shot("white", 0);
+    let inside: Vec<(usize, usize)> = (0..solid.width)
+        .filter_map(|x| {
+            let column = (0..solid.pixels.len() / 4 / solid.width).map(|y| (y * solid.width + x) * 4);
+            column.filter(|&at| solid.pixels[at] == 255).nth(20).map(|at| (x, at))
+        })
+        .collect();
+    assert!(inside.len() > 200, "{} columns run through a letter", inside.len());
+    for colors in ["many", "two", "closed"] {
+        for frame in [0, 10, 25] {
+            let picture = shot(colors, frame);
+            for &(x, from) in &inside {
+                let Some(&(_, to)) = inside.iter().find(|(other, _)| *other == x + 20) else { continue };
+                let [before, after] = [from, to].map(|at| &picture.pixels[at..at + 3]);
+                let step = after.iter().zip(before).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
+                assert!(step < 25, "{colors}, frame {frame}: {step} in the 20 columns from {x}");
+            }
+        }
+    }
+}

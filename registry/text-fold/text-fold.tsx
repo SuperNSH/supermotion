@@ -6,6 +6,7 @@ const MAX_CHARS = 24;
 export type TextFoldProps = {
   text: string;
   stagger?: number;
+  backdrop?: boolean;
   theme?: Partial<BlockTheme>;
   durationInFrames?: number;
 };
@@ -50,7 +51,7 @@ export function TextFold(props: TextFoldProps) {
         height: "100%",
         alignItems: "center",
         justifyContent: "center",
-        backgroundColor: theme.background,
+        backgroundColor: props.backdrop ? theme.background : "transparent",
       }}
     >
       <View

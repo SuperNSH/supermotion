@@ -6,6 +6,7 @@ import {
   Schema,
   interpolate,
   interpolateColors,
+  readableInk,
   useCurrentFrame,
   useVideoConfig,
   stylePresets,
@@ -21,16 +22,11 @@ const DURATION = 450;
 const STYLE: StyleId = "tactile-candy";
 const S = stylePresets[STYLE];
 
-function lightness(hex: string): number {
-  const value = parseInt(hex.slice(1), 16);
-  return (0.2126 * ((value >> 16) & 255) + 0.7152 * ((value >> 8) & 255) + 0.0722 * (value & 255)) / 255;
-}
-
 const PAPER = S.palette.ground;
 const INK = S.palette.ink;
 const MUTED = S.palette.inkMuted;
 const TILE_COLORS = S.palette.series.slice(0, 4);
-const TILE_INK = TILE_COLORS.map((color) => (lightness(color) > 0.6 ? INK : "#ffffff"));
+const TILE_INK = TILE_COLORS.map((color) => readableInk(color, STYLE));
 const LETTERS = ["A", "B", "C", "D"];
 const KICKER = "QUICK QUIZ";
 const TIMER_FRAMES = 150;
@@ -123,7 +119,7 @@ function Video(props: Props) {
   return (
     <AbsoluteFill style={{ backgroundColor: PAPER, padding: pad, flexDirection: "column", justifyContent: "center", gap }}>
       <Animate in="fade-up" inFrames={16}>
-        <Text style={{ color: S.palette.accent, fontSize: 30, fontWeight: 800, letterSpacing: 6 }}>{KICKER}</Text>
+        <Text style={{ color: INK, fontSize: 30, fontWeight: 800, letterSpacing: 6 }}>{KICKER}</Text>
       </Animate>
       <Animate in="fade-up" inFrames={18} delay={6}>
         <Text style={{ color: INK, fontSize: stacked ? (square ? 56 : 64) : 80, fontWeight: 800, letterSpacing: -1.5 }}>{props.question}</Text>
