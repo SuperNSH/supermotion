@@ -453,6 +453,15 @@ fn adjacent_code_tokens_do_not_report_overlap() {
 }
 
 #[test]
+fn a_layered_title_past_the_frame_edge_is_an_error_as_a_plain_one_is() {
+    let report = check(fixture("layered-clipped.tsx"));
+    let finding = one(&report, "MOTION_E001", Severity::Error);
+    assert_eq!(finding.node.as_deref(), Some("Clipped title"));
+    assert!(finding.message.contains("right by"), "{finding:?}");
+    assert!(report.findings.iter().all(|finding| finding.code != "MOTION_W006"), "{:?}", report.findings);
+}
+
+#[test]
 fn the_part_of_an_svg_animation_that_is_drawn_still_is_a_warning_naming_it() {
     let check_of = |which: &str| {
         let mut source = source(fixture("animated-svg.tsx"));

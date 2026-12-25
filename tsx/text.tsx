@@ -779,6 +779,7 @@ export function LayeredText(props: LayeredTextProps): JSX.Element {
   const layout = geometry(font, text, "char", {});
   return (
     <View style={{ position: "relative", ...props.style, ...canvasSize(layout(), 0) }}>
+      <Text style={{ ...textStyle(font), ...canvasPlacement(layout(), 0), color: "transparent" }}>{text}</Text>
       <Canvas
         style={canvasPlacement(layout(), pad)}
         draw={(context: CanvasRenderingContext2D) => {
