@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use crate::{Error, types};
+use crate::{Error, Extensions, types};
 
 const NSH_JSON: &str = include_str!("../templates/nsh.json");
 const README: &str = include_str!("../templates/README.md");
@@ -252,7 +252,7 @@ pub fn scaffold_styled(
         std::fs::write(&path, source).map_err(|error| Error::io(format!("writing {}", path.display()), error))?;
         written.push(path);
     }
-    types::write_generated(dir)?;
+    types::write_generated(dir, &Extensions::default())?;
     Ok(Scaffold { dir: dir.to_path_buf(), files: written })
 }
 

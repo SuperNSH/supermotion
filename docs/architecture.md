@@ -549,7 +549,8 @@ calls into them are not checked. It also type checks a project from `supermotion
 in it is reported.
 
 `supermotion init` writes that project's types from what the binary already holds, so they match what it renders and
-nothing generated is committed. NSH's declarations come from `nsh_js::type_definitions` and `nsh_bundler` (Apache-2.0),
+nothing generated is committed. In an app with Rust
+crates, `init --types` runs in the app's runner, so the crates' UI sets are declared too. NSH's declarations come from `nsh_js::type_definitions` and `nsh_bundler` (Apache-2.0),
 which is why `declarations` is a default feature. For `supermotion` and `nsh-webgpu` the types are the embedded TSX
 sources themselves: no `.d.ts` step, which would need `tsc` at build time.
 

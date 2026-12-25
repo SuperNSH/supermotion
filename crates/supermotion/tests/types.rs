@@ -3,7 +3,24 @@ use std::{
     process::{Command, Output},
 };
 
+use nsh_core::prelude::*;
 use serde_json::Value;
+use supermotion::{Extensions, refresh_types};
+
+#[derive(Debug, Clone, PartialEq, Props)]
+pub struct ProbeProps {
+    pub label: Prop<SharedString>,
+}
+
+#[component]
+pub fn Probe(props: ProbeProps) -> impl IntoElement {
+    view().child(text(move || props.label.get()))
+}
+
+#[native_module("probe/native")]
+fn native(registry: &mut Registry) {
+    registry.register::<Probe>();
+}
 
 fn supermotion(args: &[&str], dir: &Path) -> Output {
     Command::new(env!("CARGO_BIN_EXE_supermotion")).args(args).current_dir(dir).output().expect("runs supermotion")
@@ -83,4 +100,14 @@ fn init_keeps_a_tsconfig_that_is_already_there() {
     assert!(!output.status.success());
     assert_eq!(read(&dir.path().join("tsconfig.json")), "mine");
     assert!(!dir.path().join("video.tsx").exists());
+}
+
+#[test]
+fn the_types_declare_the_ui_sets_the_binary_links() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let extensions = Extensions::default().with_ui_set(__nsh_native_module());
+
+    refresh_types(dir.path(), &extensions).expect("writes the types");
+
+    assert!(read(&dir.path().join(".supermotion/types/probe/native.d.ts")).contains("Probe"));
 }

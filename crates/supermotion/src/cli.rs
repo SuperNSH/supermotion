@@ -1398,9 +1398,11 @@ pub fn run(extensions: Extensions) -> ExitCode {
 fn run_command(extensions: Extensions) -> ExitCode {
     let cli = Cli::parse();
     let json = command_json(&cli.command);
-    let delegated = match entry_of(&cli.command) {
-        Some(entry) => runner::delegate(entry),
-        None => Ok(None),
+    let delegated = match &cli.command {
+        Cmd::Init { dir, types: true, list: false, .. } => {
+            runner::delegate_app(dir.as_deref().unwrap_or(Path::new(".")))
+        }
+        command => entry_of(command).map_or(Ok(None), runner::delegate),
     };
     match delegated {
         Ok(Some(code)) => return ExitCode::from(code),
@@ -1564,7 +1566,7 @@ fn dispatch(command: Cmd, cancel: &Cancel, extensions: &Extensions) -> Result<Ex
             }
             let dir = dir.unwrap_or_else(|| PathBuf::from("."));
             if types {
-                out!("wrote {} in {}", names(&refresh_types(&dir)?), dir.display());
+                out!("wrote {} in {}", names(&refresh_types(&dir, extensions)?), dir.display());
                 return Ok(ExitCode::SUCCESS);
             }
             let scaffolded = scaffold_styled(&dir, force, template.into(), format.into(), style.map(Style::from))?;

@@ -18,20 +18,20 @@ pub(crate) fn own_tsconfig() -> &'static str {
     OWN_TSCONFIG
 }
 
-pub(crate) fn write_generated(dir: &Path) -> Result<(), Error> {
+pub(crate) fn write_generated(dir: &Path, extensions: &Extensions) -> Result<(), Error> {
     let root = dir.join(GENERATED);
     let types = root.join("types");
     if types.symlink_metadata().is_ok() {
         std::fs::remove_dir_all(&types).map_err(|error| Error::io(format!("removing {}", types.display()), error))?;
     }
-    for (name, contents) in declarations() {
+    for (name, contents) in declarations(extensions) {
         write(&types.join(name), &contents)?;
     }
     write(&root.join(TSCONFIG), &base_tsconfig()?)
 }
 
-pub fn refresh_types(dir: &Path) -> Result<Vec<PathBuf>, Error> {
-    write_generated(dir)?;
+pub fn refresh_types(dir: &Path, extensions: &Extensions) -> Result<Vec<PathBuf>, Error> {
+    write_generated(dir, extensions)?;
     let mut written = vec![dir.join(GENERATED)];
     let own = dir.join(TSCONFIG);
     if !own.exists() {
@@ -41,8 +41,7 @@ pub fn refresh_types(dir: &Path) -> Result<Vec<PathBuf>, Error> {
     Ok(written)
 }
 
-fn declarations() -> Vec<(String, String)> {
-    let extensions = Extensions::default();
+fn declarations(extensions: &Extensions) -> Vec<(String, String)> {
     let sets: Vec<SetDescription> =
         extensions.ui_sets().iter().flat_map(Registry::sets).map(SetDescription::from).collect();
     let mut files = nsh_js::type_definitions(&sets);
