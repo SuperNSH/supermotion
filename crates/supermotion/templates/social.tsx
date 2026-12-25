@@ -42,7 +42,7 @@ function Video() {
         </Sequence>
         <Sequence from={90} durationInFrames={120}>
           <AbsoluteFill style={{ justifyContent: "center", alignItems: "center", gap: 36 * unit }}>
-            <Badge label="NEW" tone="accent" durationInFrames={120} />
+            <Badge label="NEW" tone="accent" theme={READABLE_ACCENT} durationInFrames={120} />
             <SocialPost
               name="Ada Lovelace"
               handle="@ada"
