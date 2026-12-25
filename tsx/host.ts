@@ -1,6 +1,7 @@
 // Shared state between the authoring API and the driver: the current frame,
 // the selected composition, and the messages posted to the host.
 import { context, host, signal, untracked, type AnimatedNode, type JSX } from "nsh";
+import type { BakeSpecs } from "./bake";
 import type { SchemaType } from "./schema";
 
 /** Where a subtree sits on the composition's timeline, in frames. */
@@ -173,6 +174,7 @@ export type CompositionEntry = {
   component: (props: Record<string, unknown>) => JSX.Element;
   defaultProps: Record<string, unknown>;
   schema?: SchemaType<unknown>;
+  bakes?: (props: Record<string, unknown>, video: VideoConfig) => BakeSpecs;
 };
 
 let previewing = false;

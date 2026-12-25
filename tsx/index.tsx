@@ -304,6 +304,7 @@ function mountComposition<P extends object>(
   }
   if (typeof props.seed === "number" && Number.isFinite(props.seed)) seedMathRandom(props.seed);
   if (isPreview()) {
+    const declared = props.bakes;
     const entry: CompositionEntry = {
       id,
       width: settings.width,
@@ -315,6 +316,11 @@ function mountComposition<P extends object>(
         notice === undefined ? (props.component as unknown as CompositionEntry["component"]) : () => noticeView(notice),
       defaultProps: (props.defaultProps ?? {}) as Record<string, unknown>,
       schema: props.schema,
+      bakes:
+        declared === undefined || notice !== undefined
+          ? undefined
+          : (values, video) =>
+              typeof declared === "function" ? declared({ ...values, ...resolvedProps() } as P, video) : declared,
     };
     registerComposition(entry);
     cleanup(() => unregisterComposition(entry));

@@ -82,6 +82,11 @@ least recently used out above 1 GiB. A 3D scene carries the key, track and frame
 `supermotion-3d` reads the poses while it parses the scene. In `--timings`, `bake_ms` sums, per bake, the longest time
 any engine spent getting it, and `bake_cached` counts the bakes no engine had to run.
 
+The preview window runs no driver. `CompositionStage` evaluates the specs and sends them to `preview-3d` as
+`{"op":"bake","fps","frames","specs"}` (`specsFile` over 512 KiB). The reply holds what `supermotion:bakes` sends, under
+the same key as a render, and the stage then mounts the composition again with it. The helper runs in the app's directory,
+so the file is in that directory's `.supermotion/cache`.
+
 ## Why one engine and N painters
 
 The engine's work is a small part of a frame: G1 measured 0.008 ms/frame for native animation and
