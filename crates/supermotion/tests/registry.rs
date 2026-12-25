@@ -537,3 +537,8 @@ fn add_says_what_a_partial_name_could_be() {
 fn bg_topo_loops() {
     loops_as_a_background("bg-topo", "BgTopo", &[]);
 }
+
+#[test]
+fn bg_rings_loops_in_every_style() {
+    loops_as_a_background("bg-rings", "BgRings", &["ripple", "radar"]);
+}
