@@ -2480,7 +2480,7 @@ export function previewBaker(client: () => Preview3dClient = getPreviewClient): 
 
 function createSceneDescriptor(values: SceneValues, emitters: Emit[], revision: () => number): () => string | string[] {
   const component = "Scene3D";
-  const buildScene = (): string => {
+  const buildScene = (motionBlur: string): string => {
     const antialias = values.antialias ?? 2;
     if (antialias !== 1 && antialias !== 2 && antialias !== 4) {
       throw new Error(`${component}: antialias must be 1, 2 or 4, got ${antialias}`);
@@ -2519,17 +2519,18 @@ function createSceneDescriptor(values: SceneValues, emitters: Emit[], revision: 
     const lights: string[] = [];
     const objects: string[] = [];
     for (let i = 0; i < emitters.length; i++) emitters[i](IDENTITY, lights, objects, 0);
-    return `{"camera":${camera},${envRotation}${backgroundRotation}${backgroundBlurriness}${ssao}${dof}${godRays}${lens}${post}${output}${quality}${fields}${settings},"lights":[${lights.join(",")}],"objects":[${objects.join(",")}]}`;
+    return `{"camera":${camera},${envRotation}${backgroundRotation}${backgroundBlurriness}${ssao}${dof}${godRays}${lens}${post}${output}${quality}${motionBlur}${fields}${settings},"lights":[${lights.join(",")}],"objects":[${objects.join(",")}]}`;
   };
   return (): string | string[] => {
     void revision();
     const mb = motionBlurConfig(component, values.motionBlur);
     if (mb === null || mb.samples === 1 || mb.shutterAngle === 0) {
-      return buildScene();
+      return buildScene("");
     }
+    const blurred = (): string => buildScene(`"motionBlur":${JSON.stringify(mb)},`);
     const frame = rootFrame.frame();
     // why: an nsh memo first read inside a sub-frame would keep no dependency on the frame and never run again.
-    buildScene();
+    blurred();
     const shutter = mb.shutterAngle / 360;
     const subframes: string[] = [];
     let allEqual = true;
@@ -2537,7 +2538,7 @@ function createSceneDescriptor(values: SceneValues, emitters: Emit[], revision: 
     try {
       for (let i = 0; i < mb.samples; i++) {
         const offset = ((i + 0.5) / mb.samples - 0.5) * shutter;
-        const json = withSubframe(offset, buildScene);
+        const json = withSubframe(offset, blurred);
         if (i > 0 && json !== subframes[0]) allEqual = false;
         subframes.push(json);
       }
