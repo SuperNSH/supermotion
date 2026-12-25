@@ -72,7 +72,7 @@ pub(crate) fn two_bone([root, joint, end]: [Vec3; 3], goal: Vec3, pole: Option<V
     [bent, root + dir * distance]
 }
 
-// why: glam's from_rotation_arc returns identity below an angle of about 5e-4 radians.
+// why: glam's from_rotation_arc returns identity below an angle of about 7e-4 radians.
 pub(crate) fn nudge(from: Vec3, to: Vec3) -> Quat {
     let (a, b) = (from.normalize_or_zero(), to.normalize_or_zero());
     let w = 1.0 + a.dot(b);
