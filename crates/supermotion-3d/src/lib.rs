@@ -7,6 +7,7 @@ mod decal;
 mod env_map;
 mod error;
 mod extrude;
+mod fur;
 mod geometry;
 mod gltf_buffers;
 mod gltf_material;

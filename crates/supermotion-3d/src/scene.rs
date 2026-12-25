@@ -945,6 +945,8 @@ pub struct Material {
     pub texture: Option<Arc<Texture>>,
     pub triplanar: Option<f32>,
     pub matcap: Option<Arc<Texture>>,
+    pub subsurface: f32,
+    pub subsurface_color: Vec3,
     pub emissive_map: Option<Arc<Texture>>,
     pub normal_map: Option<Arc<Texture>>,
     pub normal_scale: f32,
@@ -1003,6 +1005,8 @@ impl Default for Material {
             texture: None,
             triplanar: None,
             matcap: None,
+            subsurface: 0.0,
+            subsurface_color: Vec3::ONE,
             emissive_map: None,
             normal_map: None,
             normal_scale: 1.0,
@@ -1190,8 +1194,18 @@ impl Material {
                 return Err(Error::new("a material's attenuationColor must be finite"));
             }
         }
+        if !(0.0..=1.0).contains(&self.subsurface) {
+            return Err(Error::new(format!("material subsurface must be from 0 to 1, not {}", self.subsurface)));
+        }
+        if !self.subsurface_color.is_finite() || self.subsurface_color.min_element() < 0.0 {
+            return Err(Error::new("material subsurfaceColor must be finite and non-negative"));
+        }
+        if self.subsurface > 0.0 && !(self.thickness.is_finite() && self.thickness >= 0.0) {
+            return Err(Error::new(format!("a material's thickness must be 0 or more, not {}", self.thickness)));
+        }
         if self.matcap.is_some() {
             for (name, present) in [
+                ("subsurface", self.subsurface > 0.0),
                 ("shader", self.shader.is_some()),
                 ("transmission", self.transmission > 0.0),
                 ("shadowCatcher", self.shadow_catcher.is_some()),

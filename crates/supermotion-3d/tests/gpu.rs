@@ -9,9 +9,9 @@ use glam::{Mat4, Vec2, Vec3, Vec4};
 use supermotion_3d::gpu::{GpuRenderer, render_gpu};
 use supermotion_3d::{
     AlphaMode, Blending, Bloom, Dof, EnvMap, Environment, Fog, FontBook, GodRays, Image, Instance, LensBend, Light,
-    LightKind, Material, Mesh, Object, Output, PathTrace, PostFx, Result, Scene, Ssao, Text3DOptions, Texture,
-    TextureFilter, TextureWrap, ToneMapping, lathe_mesh, parse_scene, primitive, render, render_scenes, srgb_color,
-    text_mesh,
+    LightKind, Material, Mesh, Object, Output, PathTrace, PostFx, Result, Scene, Ssao, SurfaceMap, Text3DOptions,
+    Texture, TextureFilter, TextureWrap, ToneMapping, lathe_mesh, parse_scene, primitive, render, render_scenes,
+    srgb_color, text_mesh,
 };
 
 // why: Dx12's software adapter hangs, and Mesa's crashes, when test threads open and drop devices concurrently.
@@ -3118,6 +3118,69 @@ fn post_cube_lut_matches_cpu_with_intensity_and_determinism() -> Result<()> {
     });
     assert!(gpu_hashes.iter().all(|h| *h == expected), "LUT GPU 1T == 4T");
     Ok(())
+}
+
+fn skin_parity(device: &wgpu::Device, queue: &wgpu::Queue, what: &str, scene: &Scene) -> Result<()> {
+    let cpu = render(scene, 160, 120, 0)?;
+    assert_eq!(cpu.rgba, render(scene, 160, 120, 1)?.rgba);
+    let gpu = gpu_image(device, queue, scene, 160, 120);
+    let similar = ssim(&cpu.rgba, &gpu.rgba, 160, 120);
+    let closeness = psnr(&cpu.rgba, &gpu.rgba);
+    eprintln!("{what}: SSIM {similar:.5}, {closeness:.1} dB");
+    assert!(similar >= 0.98, "{what}: SSIM {similar:.5}, {closeness:.1} dB");
+    Ok(())
+}
+
+#[test]
+fn the_gpu_renderer_matches_the_cpu_on_subsurface() -> Result<()> {
+    let Some((device, queue)) = device() else {
+        return Ok(());
+    };
+    let mut wax = material(Vec4::new(0.9, 0.8, 0.7, 1.0), 0.0, 0.6);
+    wax.subsurface = 1.0;
+    wax.subsurface_color = Vec3::new(1.0, 0.4, 0.2);
+    wax.thickness = 0.1;
+    let mut coated = wax.clone();
+    coated.clearcoat = 1.0;
+    let thickness: Vec<u8> = (0..16u32 * 16).flat_map(|at| [0, (at % 16) as u8 * 16, 0, 255]).collect();
+    let mut mapped = wax.clone();
+    mapped.thickness = 1.0;
+    mapped.set_surface_map(SurfaceMap::Thickness, Some(Arc::new(Texture::from_linear_rgba8(16, 16, &thickness)?)));
+    let mut scene = Scene::default();
+    scene.camera.position = Vec3::new(0.0, 0.5, 5.0);
+    scene.environment = Environment::None;
+    scene.antialias = 1;
+    let mut sun = Light::default();
+    sun.kind = LightKind::Directional;
+    sun.position = Vec3::new(3.0, 1.0, -2.0);
+    sun.intensity = 2.0;
+    let mut lamp = Light::default();
+    lamp.kind = LightKind::Point;
+    lamp.position = Vec3::new(-1.5, 0.5, -1.5);
+    lamp.intensity = 4.0;
+    let mut panel = Light::default();
+    panel.kind = LightKind::RectArea { width: 2.0, height: 1.0 };
+    panel.position = Vec3::new(0.0, 2.0, -2.0);
+    panel.intensity = 3.0;
+    scene.lights = vec![sun, lamp, panel];
+    let at = |x: f32| Mat4::from_translation(Vec3::new(x, 0.0, 0.0));
+    scene.objects = vec![
+        mesh("sphere", &[0.6, 48.0, 24.0], at(-1.4), wax)?,
+        mesh("sphere", &[0.6, 48.0, 24.0], at(0.0), coated)?,
+        mesh("plane", &[1.2, 1.2], at(1.4), mapped)?,
+    ];
+    skin_parity(&device, &queue, "subsurface", &scene)
+}
+
+#[test]
+fn the_gpu_renderer_matches_the_cpu_on_fur() -> Result<()> {
+    let Some((device, queue)) = device() else {
+        return Ok(());
+    };
+    let json = r#"{"camera":{"position":[0,0,3],"target":[0,0,0],"up":[0,1,0],"fov":45,"near":0.1,"far":100},"environment":"studio","lights":[{"type":"directional","color":[1,1,1],"intensity":2,"position":[2,3,2],"target":[0,0,0]}],"objects":[{"kind":"mesh","component":"Mesh","geometry":"sphere","args":[0.7,48,24],"material":{"color":[0.8,0.45,0.2,1],"roughness":0.8},"fur":{"length":0.2,"density":32,"seed":3}}]}"#;
+    let mut scene = parse_scene(json, &mut projection::Stock)?;
+    scene.antialias = 1;
+    skin_parity(&device, &queue, "fur", &scene)
 }
 
 #[test]

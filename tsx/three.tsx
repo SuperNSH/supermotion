@@ -143,6 +143,8 @@ export type Material3D = {
   projection?: "triplanar";
   projectionScale?: number;
   matcap?: TextureSource3D;
+  subsurface?: number;
+  subsurfaceColor?: ColorInput3D;
   emissiveMap?: TextureSource3D;
   normalMap?: TextureSource3D;
   bumpMap?: TextureSource3D;
@@ -323,6 +325,7 @@ export type ObjectDesc3D = ShadowFlags3D & ModelPose3D & {
   materialOverrides?: Record<string, Material3D>;
   morphWeights?: Record<string, number>;
   decals?: Decal3D[];
+  fur?: Fur3D;
   points?: Vec2[] | Vec3[];
   path?: Vec3[];
   contours?: Vec2[][];
@@ -508,9 +511,12 @@ export type Scene3DProps = Reactive3D<SceneValues> & { children?: JSX.Element };
 
 export type Decal3D = { map: TextureSource3D; position?: Vec3; rotation?: Vec3; size: Vec3 };
 
+export type Fur3D = { length: number; density?: number; shells?: number; seed?: number };
+
 export type MeshProps = Reactive3D<
   Solid3D & ModelPose3D & {
     decals?: Decal3D[];
+    fur?: Fur3D;
     geometry?: Geometry;
     args?: number[];
     src?: string;
@@ -1377,6 +1383,7 @@ function normalizeSceneDesc(desc: Scene3DDesc, size?: PictureSize): Record<strin
     Object.assign(out, modelPose(label, obj));
     if (obj.morphWeights !== undefined) out.morphWeights = morphWeightsJson(label, obj.morphWeights);
     if (obj.decals !== undefined) out.decals = decalsJson(label, obj.decals);
+    if (obj.fur !== undefined) out.fur = obj.fur;
     if (obj.materialOverrides !== undefined) {
       const overrides = materialOverridesJson(label, obj.materialOverrides);
       if (overrides !== null) out.materialOverrides = overrides;
@@ -1721,6 +1728,8 @@ function materialJson(component: string, material: Material3D | null | undefined
     projection: material.projection ?? null,
     projectionScale: optionalFinite(component, "material projectionScale", material.projectionScale),
     matcap: textureSourceJson(component, "material matcap", material.matcap),
+    subsurface: optionalFinite(component, "material subsurface", material.subsurface),
+    subsurfaceColor: material.subsurfaceColor === undefined || material.subsurfaceColor === null ? null : colorInputJson(component, material.subsurfaceColor).slice(0, 3),
     emissiveMap: textureSourceJson(component, "material emissiveMap", material.emissiveMap),
     normalMap: textureSourceJson(component, "material normalMap", material.normalMap),
     bumpMap: textureSourceJson(component, "material bumpMap", material.bumpMap),
@@ -2748,6 +2757,7 @@ export function Mesh(props: MeshProps): null {
     const weights = values.src === undefined ? undefined : values.morphWeights;
     if (weights !== undefined) pose.morphWeights = morphWeightsJson(component, weights);
     if (values.decals !== undefined) pose.decals = decalsJson(component, values.decals);
+    if (values.fur !== undefined) pose.fur = values.fur;
     if (values.src !== undefined) Object.assign(pose, solveJson(component, values));
     const json = JSON.stringify({ nodeOverrides: null, ...pose }).slice(1, -1);
     if (baked === undefined) return json;

@@ -12,6 +12,7 @@ use crate::decal::Decal;
 use crate::env_map::{EnvMap, MAX_PANELS, Panel};
 use crate::error::{Error, Result};
 use crate::extrude;
+use crate::fur::{self, Fur};
 use crate::geometry;
 use crate::ik::{LookAt, Reach};
 use crate::lut::Lut3D;
@@ -400,6 +401,81 @@ fn check_projection(mesh: &Mesh, material: &Material) -> Result<()> {
     Ok(())
 }
 
+fn parse_fur(value: &Value) -> Result<Fur> {
+    let fields = object(value, "fur")?;
+    let known = ["length", "density", "shells", "seed"];
+    if let Some(name) = fields.keys().find(|name| !known.contains(&name.as_str())) {
+        return Err(Error::new(format!("fur takes length, density, shells and seed, not \"{name}\"")));
+    }
+    let whole = |name: &str, fallback: u32, min: u32, max: u32| {
+        let value = fields.get(name).filter(|value| !value.is_null());
+        value.map_or(Ok(fallback), |value| u32_range(Some(value), &format!("fur {name}"), min, max))
+    };
+    Ok(Fur {
+        length: positive(fields.get("length"), "fur length")?,
+        density: whole("density", 64, 1, fur::MAX_DENSITY)?,
+        shells: whole("shells", 24, 1, fur::MAX_SHELLS)?,
+        seed: whole("seed", 0, 0, u32::MAX)?,
+    })
+}
+
+fn push_fur(first: usize, fields: &Map<String, Value>, assets: &mut dyn Assets, out: &mut Vec<Object>) -> Result<()> {
+    let Some(value) = fields.get("fur").filter(|value| !value.is_null()) else {
+        return Ok(());
+    };
+    let fur = parse_fur(value)?;
+    let bases = out[first..].to_vec();
+    let end = out.len();
+    for mut object in bases {
+        let (Object::Mesh { mesh, material, .. } | Object::InstancedMesh { mesh, material, .. }) = &mut object else {
+            continue;
+        };
+        if material.is_transparent() {
+            return Err(Error::new("fur needs an opaque material"));
+        }
+        for (name, present) in [
+            ("shader", material.shader.is_some()),
+            ("matcap", material.matcap.is_some()),
+            ("triplanar projection", material.triplanar.is_some()),
+            ("wireframe", material.wireframe),
+            ("shadowCatcher", material.shadow_catcher.is_some()),
+        ] {
+            if present {
+                return Err(Error::new(format!("fur cannot be combined with {name}")));
+            }
+        }
+        let map = material.texture.clone();
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"fur");
+        hasher.update(&fur.density.to_le_bytes());
+        hasher.update(&fur.seed.to_le_bytes());
+        if let Some(map) = &map {
+            hasher.update(&texture_digest(map, "fur", 0.0));
+        }
+        let coat = assets.derived_texture(*hasher.finalize().as_bytes(), &mut || fur.coat(map.as_deref()))?;
+        material.texture = Some(coat);
+        material.cast_shadow = false;
+        let (base, color) = (mesh.clone(), material.color);
+        for level in 1..=fur.shells {
+            let height = level as f32 / fur.shells as f32;
+            let shell = Arc::new(fur.shell(&base, level)?);
+            let mut layer = object.clone();
+            if let Object::Mesh { mesh, material, .. } | Object::InstancedMesh { mesh, material, .. } = &mut layer {
+                *mesh = shell;
+                material.color = (color.truncate() * (0.5 + 0.5 * height)).extend(color.w);
+                material.alpha_mode = AlphaMode::Mask { cutoff: height - 0.5 / fur.shells as f32 };
+            }
+            out.push(layer);
+        }
+    }
+    for object in &mut out[first..end] {
+        if let Object::Mesh { material, .. } | Object::InstancedMesh { material, .. } = object {
+            material.color = (material.color.truncate() * 0.5).extend(material.color.w);
+        }
+    }
+    Ok(())
+}
+
 const MAX_DECALS: usize = 16;
 const DECAL_LIFT: f32 = 0.001;
 
@@ -497,6 +573,9 @@ fn shapes(
     if !matches!(kind, "mesh" | "model") && fields.get("decals").is_some_and(|value| !value.is_null()) {
         return Err(fail(Error::new("decals work on a Mesh only")));
     }
+    if !matches!(kind, "mesh" | "model") && fields.get("fur").is_some_and(|value| !value.is_null()) {
+        return Err(fail(Error::new("fur works on a Mesh only")));
+    }
     match kind {
         "mesh" => {
             let geometry_name = text(fields.get("geometry"), "geometry").map_err(fail)?;
@@ -512,7 +591,9 @@ fn shapes(
                 mesh = Arc::new(cloned);
             }
             let mat = material(fields.get("material"), assets).map_err(fail)?;
+            let first = out.len();
             push_mesh_object(mesh.clone(), matrix, mat.clone(), fields, assets, out).map_err(fail)?;
+            push_fur(first, fields, assets, out).map_err(fail)?;
             let still = Surface { rest: (&mesh, Mat4::IDENTITY), posed: (&mesh, Mat4::IDENTITY), material: &mat };
             push_decals(&[still], matrix, Mat4::IDENTITY, fields, assets, out).map_err(fail)
         }
@@ -664,6 +745,7 @@ fn shapes(
                 None => None,
             };
             out.reserve(posed.len());
+            let first = out.len();
             for (part, material) in posed.iter().zip(&materials) {
                 check_projection(&part.mesh, material).map_err(fail)?;
                 let material = material.clone();
@@ -676,6 +758,7 @@ fn shapes(
                     }
                 }
             }
+            push_fur(first, fields, assets, out).map_err(fail)?;
             if fields.get("decals").is_some_and(|value| !value.is_null()) {
                 let rest = assets.model(src).map_err(fail)?;
                 let surfaces: Vec<Surface<'_>> = rest
@@ -1437,6 +1520,12 @@ fn material_over(base: Material, value: Option<&Value>, assets: &mut dyn Assets)
     }
     if let Some(value) = fields.get("dispersion").filter(|value| !value.is_null()) {
         material.dispersion = positive_or_zero(Some(value), "material dispersion")?;
+    }
+    if let Some(value) = fields.get("subsurface").filter(|value| !value.is_null()) {
+        material.subsurface = unit(Some(value), "material subsurface")?;
+    }
+    if let Some(value) = fields.get("subsurfaceColor").filter(|value| !value.is_null()) {
+        material.subsurface_color = color3(Some(value), "material subsurfaceColor")?;
     }
     material.wireframe = flag(fields.get("wireframe"), "material wireframe", material.wireframe)?;
     material.flat_shading = flag(fields.get("flatShading"), "material flatShading", material.flat_shading)?;

@@ -48,7 +48,7 @@ const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const OUTPUT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 const VERTEX_FLOATS: usize = 17;
 const INSTANCE_FLOATS: usize = 29;
-const DRAW_BYTES: u64 = 464;
+const DRAW_BYTES: u64 = 480;
 const SURFACE_MAP_BYTES: usize = 48;
 const SHADER_PARAMS_BYTES: u64 = 16 + 16 * MAX_SHADER_UNIFORMS as u64;
 const MAX_CUSTOM_PIPELINES: usize = 64;
@@ -6535,7 +6535,8 @@ fn pipeline_kind(
         && material.sheen <= 0.0
         && material.toon_steps == 0
         && material.anisotropy <= 0.0
-        && material.iridescence <= 0.0;
+        && material.iridescence <= 0.0
+        && material.subsurface <= 0.0;
     if material.double_sided {
         if plain && no_coat {
             PipelineKind::OpaquePlainNoCoatDouble
@@ -6593,6 +6594,8 @@ fn same_material(a: &Material, b: &Material) -> bool {
         && a.specular_color.to_array().map(f32::to_bits) == b.specular_color.to_array().map(f32::to_bits)
         && a.dispersion.to_bits() == b.dispersion.to_bits()
         && a.triplanar.map(f32::to_bits) == b.triplanar.map(f32::to_bits)
+        && a.subsurface.to_bits() == b.subsurface.to_bits()
+        && a.subsurface_color.to_array().map(f32::to_bits) == b.subsurface_color.to_array().map(f32::to_bits)
         && a.clearcoat_normal_scale.to_bits() == b.clearcoat_normal_scale.to_bits()
         && a.smooth_clearcoat == b.smooth_clearcoat
         && a.uv_anisotropy == b.uv_anisotropy
@@ -7069,6 +7072,7 @@ fn push_draw(bytes: &mut Vec<u8>, material: &Material, matrix: &Mat4, mirrored: 
         material.emissive_from_color,
     ]);
     draw.f32s(&[material.triplanar.unwrap_or(0.0), 0.0, 0.0, 0.0]);
+    draw.vec4(material.subsurface_color.extend(material.subsurface));
 }
 
 fn frame_uniform_with(
