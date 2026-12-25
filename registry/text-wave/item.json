@@ -1,0 +1,32 @@
+{
+  "$schema": "https://ui.shadcn.com/schema/registry-item.json",
+  "name": "text-wave",
+  "type": "registry:component",
+  "title": "Riding letters",
+  "description": "Letters ride a wave, or bunch up and spread as it passes.",
+  "files": [
+    {
+      "path": "text-wave.tsx",
+      "type": "registry:component"
+    }
+  ],
+  "registryDependencies": [],
+  "meta": {
+    "version": "1.0.0",
+    "license": "MIT",
+    "maintainer": "supermotion",
+    "released": "2026-12-25",
+    "engine": "0.1.0",
+    "plain": [
+      "wavy text",
+      "letters bouncing in a line",
+      "text that ripples",
+      "words that squeeze and stretch"
+    ],
+    "technical": [
+      "wave text",
+      "text warp"
+    ],
+    "example": "<TextWave text=\"Ride the wave\" />"
+  }
+}

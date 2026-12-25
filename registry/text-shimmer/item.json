@@ -1,0 +1,32 @@
+{
+  "$schema": "https://ui.shadcn.com/schema/registry-item.json",
+  "name": "text-shimmer",
+  "type": "registry:component",
+  "title": "Shimmering text",
+  "description": "A light passes across the letters of a short line.",
+  "files": [
+    {
+      "path": "text-shimmer.tsx",
+      "type": "registry:component"
+    }
+  ],
+  "registryDependencies": [],
+  "meta": {
+    "version": "1.0.0",
+    "license": "MIT",
+    "maintainer": "supermotion",
+    "released": "2026-12-25",
+    "engine": "0.1.0",
+    "plain": [
+      "light sweeping across words",
+      "shiny text effect",
+      "glint passing over letters",
+      "make the title shine"
+    ],
+    "technical": [
+      "shimmer text",
+      "light sweep"
+    ],
+    "example": "<TextShimmer text=\"Now shipping\" />"
+  }
+}

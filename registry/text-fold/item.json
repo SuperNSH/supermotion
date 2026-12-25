@@ -1,0 +1,32 @@
+{
+  "$schema": "https://ui.shadcn.com/schema/registry-item.json",
+  "name": "text-fold",
+  "type": "registry:component",
+  "title": "Unfolding letters",
+  "description": "Letters swing down into place one after another.",
+  "files": [
+    {
+      "path": "text-fold.tsx",
+      "type": "registry:component"
+    }
+  ],
+  "registryDependencies": [],
+  "meta": {
+    "version": "1.0.0",
+    "license": "MIT",
+    "maintainer": "supermotion",
+    "released": "2026-12-25",
+    "engine": "0.1.0",
+    "plain": [
+      "letters unfold into place",
+      "words flip open",
+      "letters swing down",
+      "title that folds in"
+    ],
+    "technical": [
+      "per-letter rotateX",
+      "fold reveal"
+    ],
+    "example": "<TextFold text=\"Unfolded\" />"
+  }
+}

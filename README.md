@@ -37,7 +37,7 @@ Each area has a page in [skills/supermotion/reference](skills/supermotion/refere
 | Effects and transitions | `<Layer>` compositing, filters, WGSL effects, masks, particles, transitions and a camera ([effects](skills/supermotion/reference/media-fx.md), [transitions](skills/supermotion/reference/api.md)) |
 | Media | video clips with speed, reverse and loop, HDR clips tone mapped to SDR, animated images, mixing, spectrum and beat analysis, remote files and Google Fonts ([video](skills/supermotion/reference/media-fx.md), [audio](skills/supermotion/reference/audio-captions.md), [fonts](skills/supermotion/reference/review.md)) |
 | Output | H.264, HEVC, ProRes, VP9, AV1, GIF, WebP, APNG, audio only, stills and sequences ([output](skills/supermotion/reference/review.md)) |
-| Workflow | 23 templates, 57 ready-made items (`supermotion add`), a search over what it can do (`supermotion find`), a native video editor (`supermotion preview`) with a timeline, layers, captions, keyframes and an export queue, one video per data row, layout checks, visual diffs, a 15-tool MCP server ([studio](skills/supermotion/reference/review.md), [data](skills/supermotion/reference/api.md), [review](skills/supermotion/reference/review.md)) |
+| Workflow | 23 templates, 62 ready-made items (`supermotion add`), a search over what it can do (`supermotion find`), a native video editor (`supermotion preview`) with a timeline, layers, captions, keyframes and an export queue, one video per data row, layout checks, visual diffs, a 15-tool MCP server ([studio](skills/supermotion/reference/review.md), [data](skills/supermotion/reference/api.md), [review](skills/supermotion/reference/review.md)) |
 
 ## Speed
 
@@ -174,11 +174,12 @@ An address is downloaded again on every `add`, and a private or loopback host al
 A licence outside the accepted list needs `--allow-license <id>`. Such an item is code that runs when you render, with
 the project's capabilities; `add` says so and lists the files.
 
-`supermotion add --list` shows the 57 official items:
+`supermotion add --list` shows the 62 official items:
 
 - captions: `caption-box`, `caption-bounce`, `caption-one-word`, `caption-speaker`, `caption-subtitle`;
 - titles and lower thirds: `lower-third-bar`, `lower-third-block`, `lower-third-pill`, `lower-third-reveal`,
   `headline-slam`, `title-lockup`, `chapter-card`, `kinetic-stack`, `logo-sting`;
+- text looks: `text-shimmer`, `text-swap`, `text-echo`, `text-fold`, `text-wave`;
 - pointing at things: `callout-circle`, `step-badge`, `click-ripple`, `zoom-callout`, `keystroke`, `spotlight-steps`,
   `progress-chapters`, `divider`;
 - app scenes: `ai-chat`, `agent-run`, `file-tree`, `diff-view`, `search-type`, `toggle-settings`, `toast-stack`,
