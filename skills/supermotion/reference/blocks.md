@@ -84,6 +84,13 @@ Limits: `Icon` takes `path` or `svg` (no icon library is bundled). `ListReveal` 
 | `feature-list` | `import { FeatureList } from "./components/feature-list"` | Icon, title and line rows: `features` (1 to 5 of {title, line?, icon?}, icon is SVG path data in a 24-unit box), `heading?, theme?, durationInFrames?`. |
 | `pricing-cards` | `import { PricingCards } from "./components/pricing-cards"` | Plans with one raised: `plans` (2 or 3 of {name, price, period?, features, action?}, at most 4 features), `highlight? = 1, theme?, durationInFrames?`. |
 | `toast-stack` | `import { ToastStack } from "./components/toast-stack"` | Notifications piling up, newest on top: `toasts` (1 to 5 of {title, body?, icon?}), `theme?, durationInFrames?`. |
+| `search-type` | `import { SearchType } from "./components/search-type"` | A query typed into a search field with results appearing under it: `query` (at most 40 characters), `results` (1 to 5 of {title, detail?}), `placeholder? = "Search", theme?, durationInFrames?`. |
+| `toggle-settings` | `import { ToggleSettings } from "./components/toggle-settings"` | Settings rows whose switches flip one by one: `settings` (1 to 6 of {label, detail?, on? = true}), `title?, theme?, durationInFrames?`. |
+| `diff-view` | `import { DiffView } from "./components/diff-view"` | Removed lines turn red and added lines open in green: `lines` (1 to 14 strings starting with `+`, `-` or a space, at most 45 characters), `title? = "Changes", theme?, durationInFrames?`. |
+| `node-beam` | `import { NodeBeam } from "./components/node-beam"` | Boxes joined to a hub by lines with light travelling along them: `sources` (1 to 4 names), `hub, targets?` (0 to 4), `theme?, durationInFrames?`. |
+| `orbit-icons` | `import { OrbitIcons } from "./components/orbit-icons"` | Icons circling a name: `center` (at most 10 characters), `icons?` (2 to 10 SVG paths in a 24-unit box), `theme?, durationInFrames?`. |
+| `card-stack` | `import { CardStack } from "./components/card-stack"` | Cards brought to the front one by one: `cards` (2 to 5 of {title, body?}), `variant? = "stack" \| "fan" \| "swipe", theme?, durationInFrames?`. |
+| `carousel` | `import { Carousel } from "./components/carousel"` | Slides turning one step at a time: `slides` (3 to 8 of {title?, image?}; import a picture and pass it as `image`), `variant? = "flat" \| "ring" \| "arc", theme?, durationInFrames?`. |
 
 ### Sizes: `useUnit()`
 

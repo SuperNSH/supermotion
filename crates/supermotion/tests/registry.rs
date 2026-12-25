@@ -388,6 +388,43 @@ const PRODUCT_ITEMS: &[Look] = &[
         r##"toasts={[{ title: "Build passed" }, { title: "New comment", body: "Looks good" }]} theme={{ accent: "#ff00ff" }} durationInFrames={60}"##,
         &[],
     ),
+    (
+        "search-type",
+        "SearchType",
+        r##"query="quiet hours" results={[{ title: "Quiet hours", detail: "Settings" }, { title: "Schedules" }]} theme={{ accent: "#ff00ff" }} durationInFrames={60}"##,
+        &[],
+    ),
+    (
+        "toggle-settings",
+        "ToggleSettings",
+        r##"title="Settings" settings={[{ label: "Sync" }, { label: "Alerts" }, { label: "Beta", on: false }]} theme={{ accent: "#ff00ff" }} durationInFrames={60}"##,
+        &[],
+    ),
+    (
+        "diff-view",
+        "DiffView",
+        r##"title="config.ts" lines={[" const app = {", "-  retries: 1,", "+  retries: 3,", " };"]} theme={{ accent: "#ff00ff" }} durationInFrames={60}"##,
+        &[],
+    ),
+    (
+        "node-beam",
+        "NodeBeam",
+        r##"sources={["Web", "Phone"]} hub="API" targets={["Store", "Queue"]} theme={{ accent: "#ff00ff" }} durationInFrames={60}"##,
+        &[],
+    ),
+    ("orbit-icons", "OrbitIcons", r##"center="Core" theme={{ accent: "#ff00ff" }} durationInFrames={60}"##, &[]),
+    (
+        "card-stack",
+        "CardStack",
+        r##"cards={[{ title: "Plan" }, { title: "Build" }, { title: "Ship" }]} theme={{ accent: "#ff00ff" }} durationInFrames={60}"##,
+        &["stack", "fan", "swipe"],
+    ),
+    (
+        "carousel",
+        "Carousel",
+        r##"slides={[{ title: "One" }, { title: "Two" }, { title: "Three" }, { title: "Four" }]} theme={{ accent: "#ff00ff" }} durationInFrames={60}"##,
+        &["flat", "ring", "arc"],
+    ),
 ];
 
 #[test]
@@ -422,6 +459,31 @@ fn product_items_build_up_as_the_video_plays() {
             "toast-stack",
             "ToastStack",
             r##"<ToastStack toasts={[{ title: "Build passed" }, { title: "New comment" }, { title: "Deployed" }]} theme={{ accent: "#ff00ff" }} />"##,
+        ),
+        (
+            "search-type",
+            "SearchType",
+            r##"<SearchType query="quiet hours" results={[{ title: "Quiet hours", detail: "Settings" }, { title: "Schedules" }]} theme={{ foreground: "#ff00ff", accent: "#000000" }} />"##,
+        ),
+        (
+            "toggle-settings",
+            "ToggleSettings",
+            r##"<ToggleSettings title="Settings" settings={[{ label: "Sync" }, { label: "Alerts" }, { label: "Beta", on: false }]} theme={{ accent: "#ff00ff" }} />"##,
+        ),
+        (
+            "diff-view",
+            "DiffView",
+            r##"<DiffView lines={["+const one = 1;", "+const two = 2;", "+const three = 3;"]} theme={{ foreground: "#ff00ff", accent: "#000000" }} />"##,
+        ),
+        (
+            "node-beam",
+            "NodeBeam",
+            r##"<NodeBeam sources={["Web", "Phone"]} hub="API" targets={["Store", "Queue"]} theme={{ accent: "#ff00ff" }} />"##,
+        ),
+        (
+            "orbit-icons",
+            "OrbitIcons",
+            r##"<OrbitIcons center="Core" theme={{ background: "#ff00ff", accent: "#000000" }} />"##,
         ),
     ];
     for (name, component, element) in cases {
@@ -459,6 +521,18 @@ fn product_items_name_themselves_when_a_limit_is_broken() {
             "PricingCards: plans",
         ),
         ("toast-stack", "ToastStack", r##"<ToastStack toasts={[]} />"##, "ToastStack: toasts"),
+        ("search-type", "SearchType", r##"<SearchType query="a" results={[]} />"##, "SearchType: results"),
+        ("toggle-settings", "ToggleSettings", r##"<ToggleSettings settings={[]} />"##, "ToggleSettings: settings"),
+        ("diff-view", "DiffView", r##"<DiffView lines={["no marker"]} />"##, "DiffView: lines[0]"),
+        ("node-beam", "NodeBeam", r##"<NodeBeam sources={[]} hub="API" />"##, "NodeBeam: sources"),
+        ("orbit-icons", "OrbitIcons", r##"<OrbitIcons center="Core" icons={["M0 0h1"]} />"##, "OrbitIcons: icons"),
+        ("card-stack", "CardStack", r##"<CardStack cards={[{ title: "Only" }]} />"##, "CardStack: cards"),
+        (
+            "carousel",
+            "Carousel",
+            r##"<Carousel slides={[{ title: "One" }, {}, { title: "Three" }]} />"##,
+            "Carousel: slides[1]",
+        ),
     ];
     for (name, component, element, wanted) in cases {
         let dir = project_with(name, component, element);
@@ -470,6 +544,54 @@ fn product_items_name_themselves_when_a_limit_is_broken() {
         let message = String::from_utf8_lossy(&output.stderr);
         assert!(!output.status.success() && message.contains(wanted), "{name}: {message}");
     }
+}
+
+#[test]
+fn moving_product_items_keep_moving_after_they_arrive() {
+    let cases = [
+        (
+            "node-beam",
+            "NodeBeam",
+            r##"<NodeBeam sources={["Web", "Phone"]} hub="API" targets={["Store", "Queue"]} theme={{ accent: "#ff00ff" }} />"##,
+        ),
+        ("orbit-icons", "OrbitIcons", r##"<OrbitIcons center="Core" theme={{ accent: "#ff00ff" }} />"##),
+        (
+            "card-stack",
+            "CardStack",
+            r##"<CardStack cards={[{ title: "Plan" }, { title: "Build" }, { title: "Ship" }]} />"##,
+        ),
+        (
+            "carousel",
+            "Carousel",
+            r##"<Carousel slides={[{ title: "One" }, { title: "Two" }, { title: "Three" }, { title: "Four" }]} />"##,
+        ),
+    ];
+    for (name, component, element) in cases {
+        let dir = project_with(name, component, element);
+        let first = std::fs::read(still(dir.path(), "35")).expect("the still");
+        let later = std::fs::read(still(dir.path(), "55")).expect("the still");
+        assert!(first != later, "{name}: frame 55 looks like frame 35");
+    }
+}
+
+#[test]
+fn carousel_shows_the_picture_of_a_slide() {
+    let dir = tempfile::Builder::new().prefix("supermotion-picture-").tempdir().expect("a temp dir");
+    supermotion(dir.path(), &["add", "carousel"]);
+    let imports = "import { Carousel } from \"./components/carousel\";\nimport mark from \"./mark.png\";";
+    write_entry(
+        dir.path(),
+        "video.tsx",
+        imports,
+        r##"<Carousel slides={[{ image: mark }, { title: "Two" }, { title: "Three" }]} />"##,
+    );
+    let file = std::fs::File::create(dir.path().join("mark.png")).expect("the picture");
+    let mut encoder = png::Encoder::new(file, 8, 8);
+    encoder.set_color(png::ColorType::Rgba);
+    let mut writer = encoder.write_header().expect("a PNG header");
+    writer.write_image_data(&[255, 0, 255, 255].repeat(64)).expect("PNG pixels");
+    writer.finish().expect("a whole PNG");
+    assert!(magenta_pixels(&still(dir.path(), "20")) > 2000);
 }
 
 const MARK: fn(&[u8; 4]) -> bool = |p| p[0] > 230 && p[1] < 25 && p[2] > 230;
