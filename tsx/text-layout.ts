@@ -44,6 +44,7 @@ export type Font = {
   lineHeight: number;
   align: "left" | "center" | "right" | "justify";
   color: string | undefined;
+  fontVariationSettings?: string;
 };
 
 export const DEFAULT_FONT_SIZE = 48;
@@ -95,6 +96,7 @@ export function textStyle(font: Font): TextStyle {
   if (font.fontVariant !== "") style.fontVariant = font.fontVariant;
   if (font.lineHeight > 0) style.lineHeight = font.lineHeight;
   if (font.color !== undefined) style.color = font.color;
+  if (font.fontVariationSettings !== undefined) style.fontVariationSettings = font.fontVariationSettings;
   return style;
 }
 
@@ -117,6 +119,7 @@ export function kitArgs(
     maxWidth: extra.maxWidth ?? null,
     maxLines: extra.maxLines ?? 0,
     balance: extra.balance === true,
+    ...(font.fontVariationSettings === undefined ? {} : { fontVariationSettings: font.fontVariationSettings }),
   };
 }
 

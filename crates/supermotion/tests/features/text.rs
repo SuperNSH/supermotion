@@ -443,6 +443,43 @@ fn a_half_way_ramp_moves_the_first_letter_and_leaves_the_last_at_rest() {
     assert_eq!(differing_columns(&still, &moved, right - 40..right + 1), 0, "the last letter stays");
 }
 
+fn axes(props: Value) -> Picture {
+    still("axes.tsx", props, 0)
+}
+
+#[test]
+fn a_text_animator_adds_axis_values_to_the_rest_weight() {
+    let plain = |weight: u16| axes(json!({ "weight": weight }));
+    let animated = |change: Value| axes(json!({ "mode": "animator", "change": change }));
+    assert!(ink(&plain(800)) > ink(&plain(400)), "the fixture font is variable");
+    assert_eq!(ink(&animated(json!({}))), ink(&plain(400)));
+    assert_eq!(ink(&animated(json!({ "axes": { "wght": 400 } }))), ink(&plain(800)));
+    assert_eq!(ink(&animated(json!({ "axes": { "wght": -200 } }))), ink(&plain(200)));
+    let rested = axes(json!({ "mode": "animator", "axes": { "wght": 200 } }));
+    assert_matches(&plain(200), &rested, "the axes prop sets the rest pose and its layout");
+}
+
+#[test]
+fn measuring_takes_font_variation_settings() {
+    assert_eq!(ink(&axes(json!({ "mode": "measure" }))), 0, "the wght axis measures as that fontWeight does");
+}
+
+#[test]
+fn a_text_animator_names_an_axis_it_cannot_start_from() {
+    for (change, rest, wanted) in [
+        (json!({ "axes": { "wdth": 10 } }), json!({}), "change.axes.wdth needs the axes prop"),
+        (json!({ "axes": { "wt": 10 } }), json!({}), "a four-character axis tag"),
+        (json!({ "axes": { "wght": "x" } }), json!({}), "change.axes.wght must be a finite number"),
+    ] {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let entry = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/text/axes.tsx");
+        let mut job = StillJob::new(entry, dir.path().join("bad.png"));
+        job.props = Some(json!({ "mode": "animator", "change": change, "axes": rest }));
+        let message = render_still(&job).expect_err("the value is refused").to_string();
+        assert!(message.contains("TextAnimator") && message.contains(wanted), "{message}");
+    }
+}
+
 #[test]
 fn several_selectors_multiply() {
     assert_matches(&plain("HHHH"), &animator("both", "HHHH", json!({ "y": 40 }), 0), "a zero selector");

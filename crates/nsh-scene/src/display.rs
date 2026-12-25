@@ -16,6 +16,7 @@ const PIXELATED: u8 = 0xf1;
 const PLACED_ATTACHMENTS: u8 = 0xf2;
 const SHIFTED_BASELINE: u8 = 0xf3;
 const FRACTIONAL_WRAP: u8 = 0xf4;
+const VARIED_AXES: u8 = 0xf5;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Rgba {
@@ -1679,6 +1680,10 @@ fn hash_style(h: &mut HashWriter, style: &ResolvedTextStyle) {
         h.u8(SHIFTED_BASELINE);
         h.f32(style.baseline_shift.0);
     }
+    if !style.font_variation_settings.axes().is_empty() {
+        h.u8(VARIED_AXES);
+        h.str(style.font_variation_settings.css());
+    }
 }
 
 fn hash_decoration(h: &mut HashWriter, decoration: TextDecoration) {
@@ -1798,6 +1803,28 @@ mod tests {
         list.set_fonts(1);
         assert_ne!(before, list.hash(), "an SVG image's text can draw with a registered font too");
         assert_eq!(list.fonts(), 1);
+    }
+
+    #[test]
+    fn text_hashes_the_font_axes_it_sets() {
+        let list = |axes: &str| {
+            let style = ResolvedTextStyle {
+                font_variation_settings: nsh_core::FontVariationSettings::parse(axes).expect(axes),
+                ..Default::default()
+            };
+            let mut list = text_list("I");
+            let mut items = list.items().to_vec();
+            let DisplayItem::Text(text) = &mut items[0] else { unreachable!() };
+            text.text = Arc::new(AttributedText {
+                text: "I".to_owned(),
+                spans: vec![nsh_core::TextSpan { start: 0, end: 1, style }],
+                ..Default::default()
+            });
+            list.items = Arc::new(items);
+            list.hash()
+        };
+        assert_ne!(list("'wght' 200"), list("'wght' 800"));
+        assert_ne!(list("'wght' 200"), list("normal"));
     }
 
     #[test]

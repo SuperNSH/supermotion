@@ -48,6 +48,7 @@ export type MeasureOptions = TextFont & {
   maxWidth?: number;
   maxLines?: number;
   balance?: boolean;
+  fontVariationSettings?: string;
 };
 
 export type BreakLinesOptions = { balance?: boolean };
@@ -247,8 +248,14 @@ function geometry(font: Font, text: string, by: TextBy, options: { maxWidth?: nu
   return useKit<TextLayout>("text-units", kitArgs(font, text, { by, ...options }), estimateLayout(font, text, by));
 }
 
-export function measureTextUnits(component: string, font: TextFont, text: string, by: TextBy): () => TextLayout {
-  return geometry(resolveFont(component, font), text, by, {});
+export function measureTextUnits(
+  component: string,
+  font: TextFont,
+  text: string,
+  by: TextBy,
+  fontVariationSettings?: string,
+): () => TextLayout {
+  return geometry({ ...resolveFont(component, font), fontVariationSettings }, text, by, {});
 }
 
 function clamp01(value: number): number {
@@ -326,7 +333,7 @@ function poseStyle(pose: Pose, size: number): ViewStyle {
 export function useMeasureText(options: MeasureOptions): () => TextMeasure {
   const component = "useMeasureText";
   const text = content(component, options.text);
-  const font = resolveFont(component, options);
+  const font = { ...resolveFont(component, options), fontVariationSettings: options.fontVariationSettings };
   const maxWidth = optionalPositive(component, "maxWidth", options.maxWidth);
   const fallback = estimateLayout(font, text, "line");
   const lines = text.split("\n").map((line) => ({ text: line, width: estimateWidth(font, line) }));

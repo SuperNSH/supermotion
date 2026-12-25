@@ -1,7 +1,7 @@
 use std::ops::Range;
 use std::sync::Arc;
 
-use nsh_core::{FontVariant, TextAlign};
+use nsh_core::{FontVariant, FontVariationSettings, TextAlign};
 use nsh_render::{DEFAULT_FONT_FAMILY, FontRegistry, ShapedBox, TextShape, TextShaper};
 use serde_json::{Value, json};
 use unicode_segmentation::UnicodeSegmentation;
@@ -64,6 +64,13 @@ fn shape_of(args: &Value, call: &str, font_size: f32) -> Result<TextShape, Strin
             .and_then(FontVariant::parse)
             .ok_or_else(|| format!("{call}: fontVariant must be font variant names, not {value}"))?,
     };
+    let variations = match &args["fontVariationSettings"] {
+        Value::Null => FontVariationSettings::default(),
+        value => value
+            .as_str()
+            .and_then(FontVariationSettings::parse)
+            .ok_or_else(|| format!("{call}: fontVariationSettings must be CSS axis settings, not {value}"))?,
+    };
     let line_height = number(args, call, "lineHeight")?.unwrap_or(0.0);
     if line_height < 0.0 {
         return Err(format!("{call}: lineHeight must not be below 0, not {line_height}"));
@@ -87,6 +94,7 @@ fn shape_of(args: &Value, call: &str, font_size: f32) -> Result<TextShape, Strin
         font_weight: weight as u16,
         italic,
         variant,
+        variations,
         letter_spacing: number(args, call, "letterSpacing")?.unwrap_or(0.0) as f32,
         line_height: line_height as f32,
         align,
@@ -476,6 +484,7 @@ mod tests {
             font_weight: 400,
             italic: false,
             variant: FontVariant::default(),
+            variations: FontVariationSettings::default(),
             letter_spacing: 0.0,
             line_height: 0.0,
             align: TextAlign::Left,
@@ -495,6 +504,7 @@ mod tests {
             font_weight: 400,
             italic: false,
             variant: FontVariant::default(),
+            variations: FontVariationSettings::default(),
             letter_spacing: 0.0,
             line_height: 0.0,
             align: TextAlign::Left,

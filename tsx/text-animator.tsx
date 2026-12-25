@@ -39,6 +39,8 @@ export type RangeSelectorOptions = {
 
 export type WigglySelectorOptions = { frequency?: number; seed?: number };
 
+type Axes = Record<string, number>;
+
 export type TextChange = {
   x?: number;
   y?: number;
@@ -48,6 +50,7 @@ export type TextChange = {
   color?: string;
   tracking?: number;
   wordSpacing?: number;
+  axes?: Axes;
 };
 
 export type TextAnimatorProps = TextFont & {
@@ -55,11 +58,12 @@ export type TextAnimatorProps = TextFont & {
   by?: TextBy;
   selectors: TextSelector[];
   change: TextChange;
+  axes?: Axes;
 };
 
 type Weighted = Placed & { weight: number; shift: number };
 
-const CHANGES = ["x", "y", "rotate", "scale", "opacity", "color", "tracking", "wordSpacing"] as const;
+const CHANGES = ["x", "y", "rotate", "scale", "opacity", "color", "tracking", "wordSpacing", "axes"] as const;
 
 function clamp01(value: number): number {
   return Math.min(1, Math.max(0, value));
@@ -128,13 +132,36 @@ export function wigglySelector(options: WigglySelectorOptions = {}): TextSelecto
   return (index, _total, frame) => clamp01((wiggle(frame, { freq: frequency, seed: hashSeed(`${seed}:${index}`) }) + 1) / 2);
 }
 
-function checkChange(change: TextChange, color: string | undefined): TextChange {
+function checkAxes(name: string, axes: Axes): void {
+  const component = "TextAnimator";
+  for (const [tag, value] of Object.entries(axes)) {
+    if (!/^[ !#-&(-~]{4}$/.test(tag)) fail(component, `${name}.${tag} is not a four-character axis tag`);
+    finite(component, `${name}.${tag}`, value);
+  }
+}
+
+function axisSettings(axes: Axes): string {
+  // why: NSH keeps every distinct fontVariationSettings string for the life of the process.
+  const rounded = (value: number) => Math.round(value * 100) / 100;
+  return Object.keys(axes)
+    .sort()
+    .map((tag) => `"${tag}" ${rounded(axes[tag])}`)
+    .join(", ") || "normal";
+}
+
+function checkChange(change: TextChange, color: string | undefined, rest: Axes): TextChange {
   const component = "TextAnimator";
   for (const [name, value] of Object.entries(change)) {
     if (!(CHANGES as readonly string[]).includes(name)) {
       fail(component, `change.${name} is unknown; use ${CHANGES.join(", ")}`);
     }
-    if (name !== "color") finite(component, `change.${name}`, value as number);
+    if (name !== "color" && name !== "axes") finite(component, `change.${name}`, value as number);
+  }
+  const axes = change.axes ?? {};
+  checkAxes("change.axes", axes);
+  const startless = Object.keys(axes).find((tag) => tag !== "wght" && !(tag in rest));
+  if (startless !== undefined) {
+    fail(component, `change.axes.${startless} needs the axes prop to name its starting value`);
   }
   if (change.color !== undefined && color === undefined) fail(component, "change.color needs the color prop to start from");
   return change;
@@ -163,7 +190,7 @@ function place(by: TextBy, units: Placed[], selectors: TextSelector[], change: T
   });
 }
 
-function posed(item: Weighted, font: Font, change: TextChange): TextStyle {
+function posed(item: Weighted, font: Font, change: TextChange, rest: Axes): TextStyle {
   const { unit, weight, shift } = item;
   const style: TextStyle = {
     ...placedStyle(unit, font),
@@ -179,26 +206,36 @@ function posed(item: Weighted, font: Font, change: TextChange): TextStyle {
   if (change.color !== undefined && weight > 0) {
     style.color = interpolateColors(weight, [0, 1], [font.color!, change.color]);
   }
+  if (change.axes !== undefined) {
+    const posedAxes = { ...rest };
+    for (const [tag, added] of Object.entries(change.axes)) {
+      posedAxes[tag] = (rest[tag] ?? font.fontWeight) + added * weight;
+    }
+    style.fontVariationSettings = axisSettings(posedAxes);
+  }
   return style;
 }
 
 export function TextAnimator(props: TextAnimatorProps): JSX.Element {
   const component = "TextAnimator";
   const text = content(component, props.children);
-  const font = resolveFont(component, props);
+  const rest = props.axes ?? {};
+  checkAxes("axes", rest);
+  const font: Font = resolveFont(component, props);
+  if (props.axes !== undefined) font.fontVariationSettings = axisSettings(rest);
   const by = textBy(component, props.by ?? "char");
   if (!Array.isArray(props.selectors) || props.selectors.length === 0) {
     fail(component, "selectors must be a list with at least one selector");
   }
-  const layout = measureTextUnits(component, props, text, by);
+  const layout = measureTextUnits(component, props, text, by, font.fontVariationSettings);
   const frame = FrameContext().frame;
   const painted = (): Font => ({ ...font, color: props.color });
-  const change = computed(() => checkChange(props.change, props.color));
+  const change = computed(() => checkChange(props.change, props.color, rest));
   const weighted = computed(() => place(layout().by, inked(layout()), props.selectors, change(), frame()));
   return (
     <View style={containerStyle(layout())}>
       {inked(layout()).map((_, position) => (
-        <Text style={posed(weighted()[position], painted(), change())}>{weighted()[position].unit.text}</Text>
+        <Text style={posed(weighted()[position], painted(), change(), rest)}>{weighted()[position].unit.text}</Text>
       ))}
     </View>
   );

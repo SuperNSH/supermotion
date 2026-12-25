@@ -1,11 +1,15 @@
 use std::sync::Arc;
 
 use nsh_core::{
-    AttachmentAlignments, AttributedText, FontFamily, ResolvedTextStyle, TextAlign, TextEngine, TextSpan,
-    VerticalAlign,
+    AttachmentAlignments, AttributedText, Color, FontFamily, FontVariationSettings, ResolvedTextStyle, TextAlign,
+    TextEngine, TextSpan, VerticalAlign,
     geometry::{Points, Size, px},
 };
-use nsh_render::{FontRegistry, SkiaTextEngine, SkiaTextLayout};
+use nsh_render::{FontRegistry, Painter, SkiaTextEngine, SkiaTextLayout};
+use nsh_scene::{
+    DisplayItem, DisplayList,
+    display::{Point, Rgba, Size as ListSize, TextItem},
+};
 
 fn utf16_len(text: &str) -> u32 {
     text.chars().map(|c| c.len_utf16() as u32).sum()
@@ -531,6 +535,54 @@ fn a_registered_face_of_a_bundled_family_leaves_its_other_weights_to_the_bundled
             "weight {weight}"
         );
     }
+}
+
+fn drawn_ink(registry: &Arc<FontRegistry>, engine: &SkiaTextEngine, weight: u16, axes: &str) -> usize {
+    let style = ResolvedTextStyle {
+        font_size: px(80.0),
+        font_weight: weight,
+        font_family: Some(FontFamily::new("Stem Variable")),
+        color: Color::rgba(255, 255, 255, 255),
+        font_variation_settings: FontVariationSettings::parse(axes).expect(axes),
+        ..Default::default()
+    };
+    let text = AttributedText {
+        text: "III".to_owned(),
+        spans: vec![TextSpan { start: 0, end: 3, style }],
+        ..Default::default()
+    };
+    let size = Size::new(px(300.0), px(120.0));
+    let layout = engine.layout(&engine.prepare(&text), size);
+    let mut list = DisplayList::new(ListSize::new(300.0, 120.0), 1.0, Rgba::BLACK);
+    list.push(DisplayItem::Text(TextItem {
+        origin: Point::new(0.0, 0.0),
+        size: ListSize::new(300.0, 120.0),
+        scale: 1.0,
+        layout,
+        text: Arc::new(text),
+        color: None,
+        opacity: 1.0,
+        center_y: false,
+        outline: None,
+    }));
+    list.set_fonts(registry.version());
+    let mut frame = vec![0; 300 * 120 * 4];
+    let mut painter = Painter::new();
+    painter.set_font_registry(registry.clone());
+    painter.paint(&list, &mut frame).expect("paint");
+    frame.chunks(4).filter(|pixel| pixel[0] > 128).count()
+}
+
+#[test]
+fn a_variable_font_draws_the_axes_the_style_sets() {
+    let registry = Arc::new(registry_of(&[STEM_VARIABLE]));
+    let engine = SkiaTextEngine::with_fonts(registry.clone());
+    let ink = |weight, axes| drawn_ink(&registry, &engine, weight, axes);
+    let thin = ink(400, "'wght' 200");
+    let heavy = ink(400, "'wght' 800");
+    assert!(thin > 0 && heavy > thin * 2, "wght 200 inks {thin} pixels, wght 800 {heavy}");
+    assert_eq!(ink(800, "'wght' 200"), thin, "a wght axis wins over fontWeight");
+    assert_eq!(ink(800, "normal"), heavy, "no axes leaves fontWeight in charge");
 }
 
 fn x_range(contours: &[Vec<[f32; 2]>]) -> (f32, f32) {
