@@ -381,7 +381,9 @@ fn items_filled_to_their_limits_fit_every_size() {
             filled(18)
         )
     };
+    let step = format!(r##"{{ label: "{}", detail: "{}" }}, "##, filled(48), filled(64));
     let cases = [
+        ("agent-run", "AgentRun", format!(r##"<AgentRun title="{}" steps={{[{}]}} />"##, filled(40), step.repeat(6))),
         (
             "pricing-cards",
             "PricingCards",

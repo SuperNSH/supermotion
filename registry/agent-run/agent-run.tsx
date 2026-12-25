@@ -1,5 +1,5 @@
 import { Text, View } from "nsh";
-import { Icon, Easing, interpolate, toBlockTheme, useCurrentFrame, useTheme, useUnit, useVideoConfig, type BlockTheme } from "supermotion";
+import { Icon, Easing, interpolate, toBlockTheme, useCurrentFrame, useMeasureText, useTheme, useUnit, useVideoConfig, type BlockTheme } from "supermotion";
 
 const MAX_STEPS = 6;
 
@@ -50,12 +50,26 @@ export function AgentRun(props: AgentRunProps) {
   const done = (index: number): boolean => frame() >= startOf(index + 1);
   const count = (): number => steps.filter((_, index) => done(index)).length;
   const font = { fontFamily: theme.fontFamily, color: theme.foreground } as const;
+  const width = Math.min(video.width - px(120), px(1000));
+  const inner = width - px(92);
+  const heading = useMeasureText({ text: title, fontFamily: theme.fontFamily, fontSize: px(46), fontWeight: 800, maxWidth: inner - px(110) });
+  const texts = steps.map((step) => ({
+    label: useMeasureText({ text: step.label, fontFamily: theme.fontFamily, fontSize: px(38), fontWeight: 600, maxWidth: inner - px(84) }),
+    detail: step.detail === undefined ? undefined : useMeasureText({ text: step.detail, fontFamily: theme.fontFamily, fontSize: px(28), fontWeight: 500, maxWidth: inner - px(84) }),
+  }));
+  const fit = (): number => {
+    const rows = texts.reduce((sum, row) => {
+      const detail = row.detail === undefined ? 0 : px(4) + row.detail().height;
+      return sum + Math.max(px(56), row.label().height + detail) + px(42);
+    }, 0);
+    return Math.min(1, (video.height - px(60)) / (px(110) + heading().height + rows));
+  };
   const mark = { position: "absolute", left: 0, top: 0, width: px(56), height: px(56), borderRadius: px(28) } as const;
   return (
     <View style={{ position: "absolute", left: 0, top: 0, width: video.width, height: video.height, alignItems: "center", justifyContent: "center" }}>
       <View
         style={{
-          width: Math.min(video.width - px(120), px(1000)),
+          width,
           gap: px(14),
           padding: px(44),
           borderRadius: px(40),
@@ -64,11 +78,13 @@ export function AgentRun(props: AgentRunProps) {
           backgroundColor: theme.background,
           boxShadow: `0 ${px(30)}px ${px(80)}px rgba(0, 0, 0, 0.35)`,
           opacity: ramp(frame(), 0, 10) * leave(frame(), props.durationInFrames),
-          transform: `translateY(${(1 - ramp(frame(), 0, 16)) * px(50)}px)`,
+          transform: `translateY(${(1 - ramp(frame(), 0, 16)) * px(50)}px) scale(${fit()})`,
         }}
       >
         <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", paddingBottom: px(18) }}>
-          <Text style={{ ...font, fontSize: px(46), fontWeight: 800 }}>{title}</Text>
+          <View style={{ flexShrink: 1 }}>
+            <Text style={{ ...font, fontSize: px(46), fontWeight: 800 }}>{title}</Text>
+          </View>
           <Text style={{ ...font, fontSize: px(32), fontWeight: 600, opacity: 0.6 }}>{`${count()}/${steps.length}`}</Text>
         </View>
         {steps.map((step, index) => (
