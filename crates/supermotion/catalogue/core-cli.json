@@ -12,9 +12,9 @@
     "name": "Audio",
     "kind": "component",
     "one_line": "Plays an audio file from src in the composition from a frame, with trimStart, trimEnd and loop. Draws nothing.",
-    "plain": ["add background music", "play a sound effect", "add an mp3 or wav", "loop a song under the video", "put sound in my video"],
-    "technical": ["audio track", "voice-over track", "audio trimming"],
-    "related": ["Sequence", "cli:audio analyze", "cli:voice"],
+    "plain": ["add background music", "play a sound effect", "add an mp3 or wav", "loop a song under the video", "put sound in my video", "make voice clearer", "voice sounds muddy", "more bass", "less harsh treble", "brighten the sound", "even out loud and quiet", "voice volume jumps around", "make quiet words audible", "tame loud peaks", "steady the narration", "add echo", "sound like a hall", "sound like a room", "voice sounds too dry", "add space to sound"],
+    "technical": ["audio track", "voice-over track", "audio trimming", "equaliser", "shelf", "peaking filter", "biquad", "compressor", "dynamic range", "ratio", "threshold", "reverberation", "freeverb", "wet dry mix", "reverb"],
+    "related": ["Sequence", "cli:audio analyze", "cli:voice", "Narration", "duck"],
     "example": "<Audio src=\"music.mp3\" from={30} loop />"
   },
   {
@@ -579,27 +579,27 @@
     "name": "cli:cache info",
     "kind": "cli",
     "one_line": "Prints the cache folders of downloaded media and rendered segments, with file counts and sizes.",
-    "plain": ["cache folder size", "what is taking up space", "where is the cache folder", "how many files are cached"],
-    "technical": ["cache statistics", "content cache"],
-    "related": ["cli:cache", "cli:cache clear"],
+    "plain": ["cache folder size", "what is taking up space", "where is the cache folder", "how many files are cached", "delete saved simulations", "free up disk space", "run the simulation again", "how big is the cache"],
+    "technical": ["cache statistics", "content cache", "bake cache", "simulation cache"],
+    "related": ["cli:cache", "cli:cache clear", "useBake", "cli:check", "cli:render"],
     "example": "supermotion cache info --json"
   },
   {
     "name": "cli:capture",
     "kind": "cli",
     "one_line": "Captures a web page or local .html file into a folder: page.png, tokens.json and visible-text.txt for use with Img.",
-    "plain": ["screenshot a website", "use a web page in video", "save a site as picture", "grab text and colours from site"],
-    "technical": ["web capture", "headless browser", "design tokens"],
-    "related": ["Img", "cli:fonts"],
+    "plain": ["screenshot a website", "use a web page in video", "save a site as picture", "grab text and colours from site", "scroll down a web page", "website tour in my video", "show my landing page scrolling", "scroll through a website", "screenshot the whole page", "long picture of a site", "show a full web page"],
+    "technical": ["web capture", "headless browser", "design tokens", "scroll animation", "full-page screenshot"],
+    "related": ["Img", "cli:fonts", "interpolate"],
     "example": "supermotion capture https://example.com -o site/"
   },
   {
     "name": "cli:check",
     "kind": "cli",
     "one_line": "Renders at reduced scale and reports unknown props, clipped, overflowing or tiny text, low contrast, blank or frozen spans, pops, missing glyphs, risky flashing and captions too fast to read (--max-cps); exits 1 on error.",
-    "plain": ["find mistakes in my video", "is the text too small", "text cut off the edge", "check before i publish", "why is my setting ignored", "misspelled setting does nothing", "find typos in my video", "wrong prop name", "is this safe to publish", "does it flash too much", "captions too fast", "can people read the subtitles", "captions go by too fast", "change the reading speed limit", "subtitle speed warning", "allow faster captions"],
-    "technical": ["linting", "quality assurance", "contrast ratio", "lint", "unknown-prop error", "motion_e008", "photosensitivity", "pse", "wcag 2.3.1", "characters per second", "reading speed", "cps", "prop", "characters a second"],
-    "related": ["cli:diff", "cli:audio analyze", "cli:inspect"],
+    "plain": ["find mistakes in my video", "is the text too small", "text cut off the edge", "check before i publish", "why is my setting ignored", "misspelled setting does nothing", "find typos in my video", "wrong prop name", "is this safe to publish", "does it flash too much", "captions too fast", "can people read the subtitles", "captions go by too fast", "change the reading speed limit", "subtitle speed warning", "allow faster captions", "did the simulation run again", "how long the simulation took", "was the saved result used", "list the saved motions"],
+    "technical": ["linting", "quality assurance", "contrast ratio", "lint", "unknown-prop error", "motion_e008", "photosensitivity", "pse", "wcag 2.3.1", "characters per second", "reading speed", "cps", "prop", "characters a second", "bake report", "cache hit"],
+    "related": ["cli:diff", "cli:audio analyze", "cli:inspect", "cli:render", "cli:cache info"],
     "example": "supermotion check video.tsx --json"
   },
   {
@@ -678,9 +678,9 @@
     "name": "cli:init",
     "kind": "cli",
     "one_line": "Scaffolds a project with video.tsx, nsh.json, README.md and .gitignore; --template picks a starting composition, --list prints them.",
-    "plain": ["start a new video project", "make me a starter video", "use a ready made template", "set up a new folder"],
-    "technical": ["scaffolding", "project template"],
-    "related": ["template:blank", "style:editorial-folio", "cli:skill"],
+    "plain": ["start a new video project", "make me a starter video", "use a ready made template", "set up a new folder", "autocomplete in my editor", "my editor shows no hints", "underline wrong settings", "refresh types after upgrading", "start a new video", "make a new project", "editor suggestions for settings"],
+    "technical": ["scaffolding", "project template", "type definitions", "tsconfig", "tsc", "scaffold"],
+    "related": ["template:blank", "style:editorial-folio", "cli:skill", "cli:check"],
     "example": "supermotion init my-video --template explainer"
   },
   {
@@ -696,9 +696,9 @@
     "name": "cli:mcp",
     "kind": "cli",
     "one_line": "Serves the commands as MCP tools over stdio, one JSON-RPC message per line, for AI agents.",
-    "plain": ["let my ai make videos", "connect claude to this tool", "tools for an ai agent", "use from a chat assistant"],
-    "technical": ["model context protocol", "mcp server", "json-rpc"],
-    "related": ["cli:skill", "cli:render"],
+    "plain": ["let my ai make videos", "connect claude to this tool", "tools for an ai agent", "use from a chat assistant", "let the agent add a piece", "agent copy a component", "list ready-made pieces for ai", "add a caption look from chat"],
+    "technical": ["model context protocol", "mcp server", "json-rpc", "mcp tool", "component registry"],
+    "related": ["cli:skill", "cli:render", "cli:add"],
     "example": "supermotion mcp"
   },
   {
@@ -714,9 +714,9 @@
     "name": "cli:render",
     "kind": "cli",
     "one_line": "Renders a composition to a video file with -o; takes codec, crf, bitrate, encoder and frame range options.",
-    "plain": ["make the video file", "export to mp4", "save my finished video", "turn my code into video", "make a gif"],
-    "technical": ["encoding", "codec", "bitrate"],
-    "related": ["cli:still", "cli:frames", "cli:batch"],
+    "plain": ["make the video file", "export to mp4", "save my finished video", "turn my code into video", "make a gif", "turn-on subtitles", "several languages in one video", "subtitles viewers can switch off", "add an srt file to mp4", "multilingual video"],
+    "technical": ["encoding", "codec", "bitrate", "soft subtitles", "mov_text", "webvtt", "muxing"],
+    "related": ["cli:still", "cli:frames", "cli:batch", "parseSrt", "serializeSrt", "Captions"],
     "example": "supermotion render video.tsx -o out.mp4"
   },
   {
@@ -768,9 +768,9 @@
     "name": "cli:voice",
     "kind": "cli",
     "one_line": "Synthesises a script into one voice-over WAV plus the word timings that Narration reads.",
-    "plain": ["read my script aloud", "make a robot voiceover", "turn text into speech", "narrate without recording myself"],
-    "technical": ["text-to-speech", "voice-over", "tts"],
-    "related": ["cli:voices", "cli:transcribe", "Audio"],
+    "plain": ["read my script aloud", "make a robot voiceover", "turn text into speech", "narrate without recording myself", "captions out of step with voice", "words light up too early", "sync captions to the narration", "fix word timing", "narration too long for the scene", "make the voice fit", "speed up the voiceover", "fit speech into six seconds"],
+    "technical": ["text-to-speech", "voice-over", "tts", "forced alignment", "word timestamps", "time-stretch", "dubbing fit", "tempo change"],
+    "related": ["cli:voices", "cli:transcribe", "Audio", "Narration", "narrationWords", "Captions", "sceneSequence"],
     "example": "supermotion voice script.md -o voice.wav --voice Samantha"
   },
   {
@@ -1128,8 +1128,8 @@
     "name": "cli:add",
     "kind": "cli",
     "one_line": "Copy a registry item's source into your project; --list shows the items with version and licence.",
-    "plain": ["add a ready-made piece", "copy a component into my project", "get a template piece", "change how a built-in looks", "what pieces can i add", "show ready-made pieces", "list the components", "who made this piece"],
-    "technical": ["component registry", "copy-in source", "vendoring", "lock file", "registry index", "spdx licence"],
+    "plain": ["add a ready-made piece", "copy a component into my project", "get a template piece", "change how a built-in looks", "what pieces can i add", "show ready-made pieces", "list the components", "who made this piece", "add someone else's piece", "use a component from a link", "share my component", "install from a folder", "see what changed", "compare with my edits", "check for a new version", "what did i change", "allow a different licence", "accept other reuse rules", "licence was refused", "use gpl component"],
+    "technical": ["component registry", "copy-in source", "vendoring", "lock file", "registry index", "spdx licence", "third-party registry item", "remote registry", "item.json", "unified diff", "registry update", "spdx licence id"],
     "related": ["divider", "cli:init"],
     "example": "supermotion add divider"
   },
@@ -1213,5 +1213,41 @@
     "technical": ["scene detection", "shot boundary"],
     "related": ["cli:prep", "Video"],
     "example": "supermotion prep scenes clip.mp4 -o cuts.json"
+  },
+  {
+    "name": "template:promo",
+    "kind": "template",
+    "one_line": "A sale ad with the discount, the product, old and new price and a shop call. Starts at 360 frames.",
+    "plain": ["make a sale video", "advertise a discount", "ad for my product", "one ad per product"],
+    "technical": ["promo template", "data-driven ad"],
+    "related": ["cli:batch", "cli:init"],
+    "example": "supermotion init my-video --template promo"
+  },
+  {
+    "name": "template:listing",
+    "kind": "template",
+    "one_line": "A property for sale with photos, price, rooms and who to call. Starts at 420 frames.",
+    "plain": ["house for sale video", "flat advert with photos", "estate agent video", "show a home with price"],
+    "technical": ["property listing", "real estate template"],
+    "related": ["cli:batch", "cli:init"],
+    "example": "supermotion init my-video --template listing"
+  },
+  {
+    "name": "template:slideshow",
+    "kind": "template",
+    "one_line": "Photos with slow zooms, cross-fades, captions and a title. Starts at 450 frames.",
+    "plain": ["make a photo slideshow", "holiday pictures into video", "photos with captions", "memories video from pictures"],
+    "technical": ["ken burns", "cross-dissolve slideshow"],
+    "related": ["cli:batch", "cli:init"],
+    "example": "supermotion init my-video --template slideshow"
+  },
+  {
+    "name": "cli:prep track",
+    "kind": "cli",
+    "one_line": "Follow points through a clip and save where they go as JSON.",
+    "plain": ["label follows object", "blur a face", "pin text to a moving thing", "follow something in the footage", "stick a tag on a car"],
+    "technical": ["point tracking", "motion tracking", "lucas-kanade"],
+    "related": ["useTrackedPoint", "Video"],
+    "example": "supermotion prep track clip.mp4 --point 640,360 -o pin.json"
   }
 ]

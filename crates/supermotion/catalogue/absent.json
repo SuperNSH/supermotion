@@ -16,15 +16,15 @@
   "absent": "face tracking",
   "plain": ["track a face", "follow my face", "stick a hat on a face"],
   "technical": ["face tracking", "face detection"],
-  "nearest": ["MotionPath"],
-  "note": "nothing finds faces in footage; give the positions yourself"
+  "nearest": ["cli:prep track"],
+  "note": "nothing finds faces in footage; prep track follows a point you pick"
  },
  {
-  "absent": "object tracking",
-  "plain": ["track an object", "follow something in the footage", "pin text to a moving thing"],
-  "technical": ["object tracking", "motion tracking"],
-  "nearest": ["MotionPath"],
-  "note": "nothing follows things in footage; keyframe a path yourself"
+  "absent": "object detection",
+  "plain": ["find objects in footage", "detect people in my video"],
+  "technical": ["object detection", "object recognition"],
+  "nearest": ["cli:prep track"],
+  "note": "nothing recognises what is in footage; prep track follows a point you pick"
  },
  {
   "absent": "live streaming",
@@ -48,11 +48,11 @@
   "note": "no candle shape; draw closing prices as a line"
  },
  {
-  "absent": "ragdoll and rigid body physics",
-  "plain": ["objects fall and collide", "things bounce off each other", "limp falling body"],
-  "technical": ["ragdoll", "rigid body", "physics simulation", "physics engine"],
-  "nearest": ["spring"],
-  "note": "springs move one value; nothing collides"
+  "absent": "ragdoll from a character",
+  "plain": ["limp falling body", "character goes limp"],
+  "technical": ["ragdoll"],
+  "nearest": ["physics", "Mesh.reach"],
+  "note": "physics has bodies and joints you list yourself; nothing drives a model's skeleton"
  },
  {
   "absent": "fluid simulation",
@@ -71,22 +71,22 @@
  {
   "absent": "background removal",
   "plain": ["remove the background", "cut me out of the video", "erase the background without green screen"],
-  "technical": ["background removal", "rotoscoping", "segmentation"],
-  "nearest": ["Fx.chromaKey"],
+  "technical": ["background removal", "rotoscoping", "image segmentation"],
+  "nearest": ["Fx.key", "Fx.chromaKey"],
   "note": "removes one colour, such as a green screen"
  },
  {
-  "absent": "lip sync",
-  "plain": ["lip sync", "make the mouth match speech", "talking avatar mouth"],
-  "technical": ["lipsync", "viseme"],
-  "nearest": ["Mesh.morphWeights"],
-  "note": "morphWeights sets mouth shapes by hand; nothing derives them from speech"
+  "absent": "talking head from a photo",
+  "plain": ["make a photo talk", "talking head from a photo"],
+  "technical": ["talking head synthesis"],
+  "nearest": ["visemes", "mouthWeights"],
+  "note": "visemes gives mouth shapes over time for a mouth you draw; nothing animates a photographed face"
  },
  {
-  "absent": "displacement maps",
-  "plain": ["displacement map", "height map bumps", "push the surface out with image"],
-  "technical": ["displacement mapping", "height map"],
-  "nearest": ["Surface3D", "shaderMaterial"],
-  "note": "bumps come from a shape function or a vertex shader, not a picture"
+  "absent": "3D displacement maps",
+  "plain": ["push the surface out with image", "displace a 3d shape with picture"],
+  "technical": ["3d displacement mapping", "geometry displacement"],
+  "nearest": ["material.bumpMap", "Surface3D", "shaderMaterial"],
+  "note": "bumpMap fakes relief in the shading and Fx.displace moves flat pixels; to move 3D points use Surface3D or a vertex shader"
  }
 ]
