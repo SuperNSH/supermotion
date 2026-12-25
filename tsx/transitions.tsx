@@ -407,7 +407,8 @@ function checkMatte(label: string, transition: Transition): void {
     if (softness !== undefined) throw new Error(`${label}: only "matte" takes a softness`);
     return;
   }
-  if (matte === undefined || matte === "") {
+  const picture = typeof matte === "object" && matte !== null ? matte.url : matte;
+  if (typeof matte !== "function" && (typeof picture !== "string" || picture === "")) {
     throw new Error(`${label}: "matte" needs a matte: an image, a CSS gradient or a component function`);
   }
   if (softness !== undefined && !(typeof softness === "number" && softness >= 0 && softness <= 1)) {

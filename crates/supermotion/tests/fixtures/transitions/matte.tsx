@@ -21,6 +21,8 @@ const CASES: Record<string, Transition> = {
   element: matte({ matte: HalfWhite }),
   image: matte({ matte: SPLIT }),
   missing: matte({}),
+  number: matte({ matte: 5 as unknown as string }),
+  object: matte({ matte: {} as unknown as string }),
   soft: matte({ matte: GRADIENT, softness: 2 }),
   direction: matte({ matte: GRADIENT, direction: "left" }),
   elsewhere: { type: "fade", durationInFrames: 20, matte: GRADIENT },

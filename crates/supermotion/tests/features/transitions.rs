@@ -238,6 +238,8 @@ fn a_matte_is_the_same_on_one_and_four_workers() {
 fn a_matte_option_that_does_not_fit_is_named() {
     for (id, needle) in [
         ("missing", "\"matte\" needs a matte"),
+        ("number", "\"matte\" needs a matte"),
+        ("object", "\"matte\" needs a matte"),
         ("soft", "softness must be a number from 0 to 1"),
         ("direction", "takes no direction"),
         ("elsewhere", "only \"matte\" takes a matte"),
