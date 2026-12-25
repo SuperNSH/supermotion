@@ -172,6 +172,53 @@ fn arm_scene(joint: &str, multibody: bool) -> Value {
 }
 
 #[test]
+fn cloth_and_rope_tied_to_a_link_of_a_chain_stay_tied() {
+    for (joint, within) in [("fixed", 0.02), ("ball", 0.08)] {
+        let [chained, plain] = [true, false].map(|multibody| {
+            let mut spec = arm_scene(joint, multibody);
+            spec["cloth"] = json!({ "flag": { "size": [0.8, 0.8], "position": [0.2, 1.52, 0], "segments": [8, 8],
+                "attach": [{ "point": "top", "to": "arm" }] } });
+            spec["softRope"] = json!({ "cord": { "from": [-0.4, 1.92, 0], "to": [-0.4, 1.3, 0], "segments": 6,
+                "attach": [{ "point": "start", "to": "arm" }] } });
+            soft(spec, 45)
+        });
+        for frame in 0..45 {
+            for (name, corner) in [("flag", 0), ("flag", 72), ("cord", 0)] {
+                let [a, b] = [&chained, &plain].map(|bake| points(bake, name, frame)[corner]);
+                assert!(distance(a, b) < within, "{joint} {name} at {frame}: {a:?} against {b:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_flag_and_a_rope_follow_the_thrown_first_body_of_a_chain() {
+    let bake = soft(
+        json!({ "bodies": {
+            "cart": { "shape": "box", "size": [1, 0.2, 0.6], "positions": [0, 2, 0], "velocity": [3, 4, 0] },
+            "mast": { "shape": "box", "size": [0.1, 1, 0.1], "positions": [0, 2.7, 0] },
+        }, "joints": [{ "type": "fixed", "a": "cart", "b": "mast", "anchorA": [0, 0.15, 0], "anchorB": [0, -0.55, 0],
+                        "multibody": true }],
+        "cloth": { "flag": { "size": [0.6, 0.4], "position": [-0.35, 3, 0], "segments": [6, 4], "density": 0.1,
+            "attach": [{ "point": "right", "to": "mast" }] } },
+        "softRope": { "tow": { "from": [-0.5, 2, 0], "to": [-1, 2, 0], "segments": 6, "density": 0.1,
+            "attach": [{ "point": "start", "to": "cart" }] } } }),
+        30,
+    );
+    let reach = |body: &str, name: &str, tied: usize, frame: u32| {
+        let centre = bake.pose(bake.track(body).expect("a track"), 0, f64::from(frame)).expect("a pose").position;
+        distance(centre, points(&bake, name, frame)[tied])
+    };
+    for (body, name, tied) in [("mast", "flag", 30), ("mast", "flag", 34), ("cart", "tow", 0)] {
+        let first = reach(body, name, tied, 0);
+        for frame in 0..30 {
+            let now = reach(body, name, tied, frame);
+            assert!((now - first).abs() < 0.03, "{name}[{tied}] at {frame}: {now} from {body}, {first} at the start");
+        }
+    }
+}
+
+#[test]
 fn soft_bodies_land_on_a_link_of_a_chain() {
     let mut spec = arm_scene("fixed", true);
     spec["jelly"] = json!({ "cube": { "size": [0.4, 0.4, 0.4], "position": [0.45, 2.5, 0] } });

@@ -180,9 +180,9 @@ impl<'a> Sim<'a> {
             }
         }
         self.joints = waiting;
-        let (handles, soft, world) = (&self.handles, &self.soft, &mut self.world);
+        let (handles, stand_ins, soft, world) = (&self.handles, &self.stand_ins, &self.soft, &mut self.world);
         self.attachments.retain(|&(index, particle, body)| {
-            let Some(body) = handles[body] else { return true };
+            let Some(body) = stand_ins[body].or(handles[body]) else { return true };
             let (handle, particle) = soft[index].particle(particle as usize);
             if let Some(soft) = world.soft_bodies.get_mut(handle) {
                 soft.attach_particle(particle as usize, body, &world.bodies);
