@@ -967,6 +967,7 @@ pub struct Material {
     pub attenuation_distance: f32,
     pub shader: Option<ShaderMaterial>,
     pub(crate) data: Option<crate::data::DataShade>,
+    pub(crate) fur: bool,
 }
 
 impl Default for Material {
@@ -1027,6 +1028,7 @@ impl Default for Material {
             attenuation_distance: f32::INFINITY,
             shader: None,
             data: None,
+            fur: false,
         }
     }
 }

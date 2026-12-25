@@ -61,6 +61,7 @@ pub(crate) fn check(scene: &Scene, settings: PathTrace) -> Result<()> {
             ("wireframe", material.wireframe),
             ("shadowCatcher", material.shadow_catcher.is_some()),
             ("additive blending", material.blending == Blending::Additive),
+            ("fur", material.fur),
         ] {
             if present {
                 return refuse(name);

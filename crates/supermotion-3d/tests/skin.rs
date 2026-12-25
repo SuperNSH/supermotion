@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use supermotion_3d::{Assets, Image, ModelPart, Result, Scene, Texture, parse_scene, render};
+use supermotion_3d::{Assets, Image, ModelPart, PathTrace, Result, Scene, Texture, parse_scene, render};
 
 struct Maps;
 
@@ -155,4 +155,15 @@ fn fur_needs_uvs_an_opaque_material_and_sane_numbers() {
         let message = refusal(&ball(&format!(r#","fur":{fur}"#), white));
         assert!(message.contains(expected), "{fur}: {message}");
     }
+}
+
+#[test]
+fn path_mode_refuses_fur() -> Result<()> {
+    let mut furry = scene(&ball(r#","fur":{"length":0.1}"#, r#"{"roughness":1}"#), 3.0)?;
+    let mut settings = PathTrace::default();
+    settings.samples = 1;
+    furry.path = Some(settings);
+    let message = render(&furry, 16, 16, 1).err().map(|error| error.message().to_owned()).unwrap_or_default();
+    assert!(message.contains("path mode does not draw fur"), "{message}");
+    Ok(())
 }

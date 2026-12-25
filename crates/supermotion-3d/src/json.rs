@@ -455,6 +455,7 @@ fn push_fur(first: usize, fields: &Map<String, Value>, assets: &mut dyn Assets, 
         let coat = assets.derived_texture(*hasher.finalize().as_bytes(), &mut || fur.coat(map.as_deref()))?;
         material.texture = Some(coat);
         material.cast_shadow = false;
+        material.fur = true;
         let (base, color) = (mesh.clone(), material.color);
         for level in 1..=fur.shells {
             let height = level as f32 / fur.shells as f32;
