@@ -770,7 +770,8 @@ impl<M: TextEngine + 'static> Driver<M> {
         let Some(fields) = meta.schema.as_ref().and_then(|schema| schema["fields"].as_object()) else { return };
         let shared = lock(&self.shared);
         let defaults = shared.studio.defaults.get(&meta.id);
-        let is_known = |name: &str| fields.contains_key(name) || defaults.is_some_and(|props| props.get(name).is_some());
+        let is_known =
+            |name: &str| fields.contains_key(name) || defaults.is_some_and(|props| props.get(name).is_some());
         for name in self.given_props.iter().filter(|name| *name != batch::ID_COLUMN && !is_known(name)) {
             let not_given = fields.keys().filter(|field| !self.given_props.contains(*field));
             if let Some(near) = suggest::nearest(name, not_given.map(String::as_str)) {
