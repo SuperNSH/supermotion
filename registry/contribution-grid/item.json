@@ -1,0 +1,32 @@
+{
+  "$schema": "https://ui.shadcn.com/schema/registry-item.json",
+  "name": "contribution-grid",
+  "type": "registry:component",
+  "title": "Activity calendar",
+  "description": "A calendar of activity squares, one column per week.",
+  "files": [
+    {
+      "path": "contribution-grid.tsx",
+      "type": "registry:component"
+    }
+  ],
+  "registryDependencies": [],
+  "meta": {
+    "version": "1.0.0",
+    "license": "MIT",
+    "maintainer": "supermotion",
+    "released": "2026-12-25",
+    "engine": "0.1.0",
+    "plain": [
+      "calendar of activity squares",
+      "days i was active",
+      "green squares for a year",
+      "show a daily habit streak"
+    ],
+    "technical": [
+      "contribution graph",
+      "calendar heatmap"
+    ],
+    "example": "<ContributionGrid start=\"2026-01-01\" title=\"This year\" values={Array.from({ length: 365 }, (_, day) => (day * 7) % 11)} />"
+  }
+}

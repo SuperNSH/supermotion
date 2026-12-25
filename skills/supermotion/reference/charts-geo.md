@@ -27,17 +27,23 @@ Common props (`ChartBaseProps`): `width`, `height` (read at mount; plot must be 
 | `RadarChart` | `axes (>= 3), series, max?` | `960x640`. Nice scale rings; min 120 pt diameter. |
 | `Heatmap` | `rows, columns, values: number[][], mode?: "sequential" \| "diverging", domain?, center? = 0, cellLabels?` | `960x640`. `NaN` draws dashed empty cell; values written up to 60 cells. |
 | `Treemap` | `data: ChartDatum[]` | `960x540`. Squarified layout, largest first; zero values skipped. |
+| `WordCloud` | `words: CloudWord[] (max 200), seed? = 0` | `960x540`. `CloudWord` is `{ text, value, color? }`. Bigger values get bigger words, placed on a spiral from the middle with no overlap; colours cycle through the palette; zero values skipped. Words that do not fit are left out and named in a `WordCloud: left out` warning. |
+| `BubbleChart` | `data: ChartDatum[] (max 200)` | `960x640`. Circle areas follow the values; circles touch without overlapping, largest in the middle. Label and value are written in circles of radius 28 and up; zero values skipped. A value under 1/100,000,000 of the largest is drawn as if it were that much. |
 | `Funnel` | `stages: ChartDatum[]` | `960x540`. Ordinal blue ramp with step-over-step conversion column. |
 | `AnimatedTable` | `columns: AnimatedTableColumn[], rows: (string \| number)[][], rowHeight?` | `960` wide (height from rows; row/column counts fixed at mount). Numbers count up and right-align. |
 | `Axes` | `x: [number, number], y: [number, number], grid?` | `960x640`. Origin-clamped axes with auto-spaced ticks. |
 | `FunctionPlot` | `fn: (x) => number, x? = [-5, 5], y?, draw? = true, color?, grid?, samples?` | `960x640`. Adaptive sampling splits at `NaN`, `Infinity`, and poles. |
+| `AreaBetween` | `fn: (x) => number, baseline? = 0 (number or function), x? = [-5, 5], y?, interval? = x, bars?, rule? = "left" \| "middle" \| "right", color?, grid?, samples?` | `960x640`. Shades between `fn` and `baseline` over `interval`, sweeping left to right. `bars` (1 to 400) draws a Riemann sum instead, each bar as high as the curve at its `rule` point (default `middle`). |
+| `ImplicitPlot` | `fn: (x, y) => number, x? = [-5, 5], y? = [-5, 5], levels? = [0], cells? = 128, color?, grid?` | `960x640`. Draws where `fn` equals each level (1 to 32), traced on a `cells` by `cells` grid (8 to 512). A sign change across a pole is not drawn; features smaller than one cell can be missed. |
+| `AngleMarker` | `vertex, from, to` (`[x, y]` in the box), `radius? = 48, label?, rays? = true, color?, width?, height?, theme?, progress?` | `960x640`, transparent. Marks the smaller angle: an arc labelled in degrees, or a square for a right angle (no label). `label=""` hides the label, `rays={false}` draws only the mark. |
+| `PlaneTransform` | `matrix: [[a, b], [c, d]], vectors?: { x, y, label?, color? }[] (max 16), extent? = 4` | `960x640`. The grid and the basis vectors `i`, `j` move from where they are to where the matrix sends them; `extent` is the units from the middle to the top edge (max 50). `i` and `j` take two of the palette's 8 colours, so the 7th vector in `vectors` and any after it need a `color`. |
 | `ParametricPlot` | `fn: (t) => [x, y], t? = [0, 2π], x?, y?, color?, grid?, samples?` | `960x640`. Arc-length reveal. |
 | `VectorField` | `field: (x, y) => [dx, dy], x?, y?, columns? = 16, rows? = 10` | `960x640`. Magnitude-colored arrows growing in raster order. |
 | `NumberLine` | `min, max, points?, interval?, color?` | `1280x240`. Open/closed points + thick interval bar. |
 | `Matrix` | `rows: (number \| string)[][], cellWidth? = 120, cellHeight? = 96, cellFormat?` | Auto-sized from cell grid (counts fixed at mount). |
 | `FlowDiagram` | `nodes: FlowNode[], edges: FlowEdge[], direction?: "horizontal" \| "vertical", nodeWidth?, nodeHeight?` | `1280x640`. Longest-path layered graph; back-edges loop outside; self-loops throw. |
 
-Types: `ChartTheme`, `ChartProgress`, `NumberFormat`, `ChartSeries`, `ChartDatum`, `ChartPoint`, `ChartScatterSeries`, `ChartBaseProps`, and `*Props` per chart.
+Types: `ChartTheme`, `ChartProgress`, `NumberFormat`, `ChartSeries`, `ChartDatum`, `CloudWord`, `ChartPoint`, `ChartScatterSeries`, `ChartBaseProps`, `PlaneVector`, and `*Props` per chart.
 
 ```tsx
 <BarChart

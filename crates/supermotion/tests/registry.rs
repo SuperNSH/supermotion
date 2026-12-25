@@ -211,6 +211,12 @@ const SOCIAL_ITEMS: &[Look] = &[
         r##"value={98} suffix="%" label="Builds passing" change={12} theme={{ accent: "#ff00ff" }} durationInFrames={60}"##,
         &[],
     ),
+    (
+        "contribution-grid",
+        "ContributionGrid",
+        r##"values={Array.from({ length: 98 }, (_, day) => day % 9)} start="2026-03-02" title="Commits" theme={{ accent: "#ff00ff" }} durationInFrames={60}"##,
+        &[],
+    ),
 ];
 
 #[test]
@@ -279,6 +285,25 @@ fn social_items_name_themselves_when_a_limit_is_broken() {
         ("logo-wall", "LogoWall", r##"<LogoWall logos={[{ name: "One" }]} />"##, "LogoWall: logos"),
         ("avatar-cluster", "AvatarCluster", r##"<AvatarCluster people={[]} />"##, "AvatarCluster: people"),
         ("big-stat", "BigStat", r##"<BigStat value={1} label="" />"##, "BigStat: label"),
+        ("contribution-grid", "ContributionGrid", r##"<ContributionGrid values={[]} />"##, "ContributionGrid: values"),
+        (
+            "contribution-grid",
+            "ContributionGrid",
+            r##"<ContributionGrid values={[1]} start="2026-02-30" />"##,
+            "ContributionGrid: start",
+        ),
+        (
+            "contribution-grid",
+            "ContributionGrid",
+            r##"<ContributionGrid values={[1]} start="2026-13-01" />"##,
+            "ContributionGrid: start",
+        ),
+        (
+            "contribution-grid",
+            "ContributionGrid",
+            r##"<ContributionGrid values={[1]} start="2026-00-10" />"##,
+            "ContributionGrid: start",
+        ),
     ];
     for (name, component, element, wanted) in cases {
         let dir = project_with(name, component, element);

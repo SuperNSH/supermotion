@@ -203,11 +203,11 @@ fn a_missing_feature_is_said_to_be_missing() {
         assert!(text.lines().any(|line| line.starts_with("Not supported: ")), "{need}: {text}");
         assert!(!text.contains("\n1. "), "{need}: {text}");
     }
-    let (status, text) = run(&["word cloud", "--json"]);
+    let (status, text) = run(&["candlestick chart", "--json"]);
     assert_eq!(status, Some(1));
     let report: serde_json::Value = serde_json::from_str(&text).expect("one JSON object");
-    assert_eq!(report["results"][0]["unsupported"][0]["absent"], "word cloud");
-    assert_eq!(report["results"][0]["unsupported"][0]["nearest"][0], "MotionText");
+    assert_eq!(report["results"][0]["unsupported"][0]["absent"], "candlestick chart");
+    assert_eq!(report["results"][0]["unsupported"][0]["nearest"][0], "LineChart");
 }
 
 fn show(arguments: &[&str]) -> (Option<i32>, String) {

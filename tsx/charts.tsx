@@ -2,6 +2,7 @@ import { Canvas, computed, OffscreenCanvas } from "nsh";
 import type { CanvasRenderingContext2D } from "nsh";
 import { graphemes } from "./graphemes";
 import { FrameContext, isAudioPass } from "./host";
+import { random } from "./math";
 import { ambientStyle, isStylePreset, toChartTheme, type CustomChartPalette, type StylePreset } from "./styles";
 
 export type ChartTheme = "light" | "dark" | StylePreset | CustomChartPalette;
@@ -2385,6 +2386,310 @@ export function Treemap(props: TreemapProps) {
   });
 }
 
+export type CloudWord = { text: string; value: number; color?: string };
+export type WordCloudProps = Omit<ChartBaseProps, "legend" | "valueFormat"> & { words: CloudWord[]; seed?: number };
+
+const MAX_WORDS = 200;
+const WORD_WEIGHT = 700;
+const WORD_LINE = 1.2;
+const WORD_FILL = 0.45;
+const SPIRAL_GROWTH = 1.5;
+const SPIRAL_STEP = 6;
+const SPIRAL_AREA = 880 * 460;
+
+type CloudPlace = { text: string; color: string; size: number; x: number; y: number };
+
+function hasRoom(width: number, height: number, area: Rect, placed: Rect[]): boolean {
+  return [area.left, ...placed.map((box) => box.right + 4)].some((left) => {
+    const right = left + width;
+    if (right > area.right) return false;
+    let top = area.top;
+    for (const box of placed) {
+      if (left >= box.right + 4 || box.left >= right + 4) continue;
+      if (top + height + 4 <= box.top) return true;
+      top = Math.max(top, box.bottom + 4);
+    }
+    return top + height <= area.bottom;
+  });
+}
+
+function spiralOf(area: Rect): { x: Float64Array; y: Float64Array } {
+  const width = area.right - area.left;
+  const height = area.bottom - area.top;
+  const aspect = width / height;
+  const reach = Math.hypot(width, height) / 2;
+  const step = SPIRAL_STEP * Math.max(1, Math.sqrt((width * height) / SPIRAL_AREA));
+  const x: number[] = [];
+  const y: number[] = [];
+  for (let angle = 0, radius = 0; radius <= reach; ) {
+    x.push(radius * Math.cos(angle));
+    y.push(radius * Math.sin(angle));
+    angle += step / (step + radius * aspect);
+    radius = (SPIRAL_GROWTH * angle) / (2 * Math.PI) * step;
+  }
+  return { x: Float64Array.from(x), y: Float64Array.from(y) };
+}
+
+function spiralSpot(
+  spiral: { x: Float64Array; y: Float64Array },
+  width: number,
+  height: number,
+  area: Rect,
+  placed: Rect[],
+  seed: string,
+): Point | null {
+  const aspect = (area.right - area.left) / (area.bottom - area.top);
+  const start = random(seed) * 2 * Math.PI;
+  const turn = random(seed + ":turn") < 0.5 ? -1 : 1;
+  const cos = Math.cos(start);
+  const sin = Math.sin(start);
+  const fromLeft = (area.left + area.right - width) / 2;
+  const fromTop = (area.top + area.bottom - height) / 2;
+  const tallest = placed.reduce((most, box) => Math.max(most, box.bottom - box.top), 0);
+  let blocker: Rect | undefined;
+  for (let at = 0; at < spiral.x.length; at++) {
+    const x = fromLeft + (spiral.x[at] * cos - turn * spiral.y[at] * sin) * aspect;
+    const y = fromTop + spiral.x[at] * sin + turn * spiral.y[at] * cos;
+    const right = x + width;
+    const bottom = y + height;
+    if (x < area.left || right > area.right || y < area.top || bottom > area.bottom) continue;
+    if (blocker !== undefined && x < blocker.right + 4 && blocker.left < right + 4 && y < blocker.bottom + 4 && blocker.top < bottom + 4) {
+      continue;
+    }
+    let low = 0;
+    for (let high = placed.length; low < high; ) {
+      const middle = (low + high) >> 1;
+      if (placed[middle].top + tallest + 4 <= y) low = middle + 1;
+      else high = middle;
+    }
+    let hit: Rect | undefined;
+    for (let i = low; i < placed.length && hit === undefined; i++) {
+      const box = placed[i];
+      if (box.top >= bottom + 4) break;
+      if (x < box.right + 4 && box.left < right + 4 && y < box.bottom + 4) hit = box;
+    }
+    if (hit === undefined) {
+      const below = placed.findIndex((box) => box.top > y);
+      placed.splice(below < 0 ? placed.length : below, 0, { left: x, top: y, right, bottom });
+      return { x: x + width / 2, y: y + height / 2 };
+    }
+    blocker = hit;
+  }
+  return null;
+}
+
+export function WordCloud(props: WordCloudProps) {
+  const name = "WordCloud";
+  const width = sizeOf(name, "width", props.width, 960);
+  const height = sizeOf(name, "height", props.height, 540);
+  const progress = progressOf(name, () => props.progress, () => DEFAULT_FRAMES);
+  const layout = layoutCache({ width, height }, (cx, box) => {
+    const ink = inkOf(name, props.theme);
+    const seed = props.seed ?? 0;
+    finiteOf(name, "seed", seed);
+    if (!Array.isArray(props.words) || props.words.length === 0) fail(name, "needs at least one word");
+    if (props.words.length > MAX_WORDS) fail(name, "takes at most " + MAX_WORDS + " words, not " + props.words.length);
+    const words = props.words.map((word, index) => {
+      if (typeof word.text !== "string" || word.text.trim() === "") fail(name, "word " + (index + 1) + " needs a text");
+      const value = finiteOf(name, 'word "' + word.text + '" value', word.value);
+      if (value < 0) fail(name, 'word "' + word.text + '" value ' + value + " is negative");
+      const color = word.color === undefined
+        ? ink.categorical[index % ink.categorical.length]
+        : hexOf(name, 'word "' + word.text + '" color', word.color);
+      return { text: word.text, value, color, index };
+    });
+    const chrome = chromeOf(props, []);
+    const header = drawChrome(cx, box, ink, chrome);
+    const area = { left: PAD, top: header[0], right: box.width - PAD, bottom: header[1] };
+    checkRect(name, area, box);
+    const sorted = words.filter((word) => word.value > 0).sort((a, b) => b.value - a.value || a.index - b.index);
+    const cap = Math.min((area.bottom - area.top) / 4, (area.right - area.left) / 7);
+    const covered = sorted.reduce((sum, word) => {
+      const size = cap * Math.sqrt(word.value / sorted[0].value);
+      return sum + measure(cx, word.text, size, WORD_WEIGHT) * size * WORD_LINE;
+    }, 0);
+    const room = (area.right - area.left) * (area.bottom - area.top) * WORD_FILL;
+    const largest = cap * Math.min(1, Math.sqrt(room / covered));
+    const smallest = Math.max(12, largest * 0.2);
+    const spiral = spiralOf(area);
+    const boxes: Rect[] = [];
+    const places: CloudPlace[] = [];
+    const left: string[] = [];
+    for (const word of sorted) {
+      let size = Math.max(smallest, largest * Math.sqrt(word.value / sorted[0].value));
+      size = Math.floor(Math.min(size, (size * (area.right - area.left)) / measure(cx, word.text, size, WORD_WEIGHT)));
+      const wide = measure(cx, word.text, size, WORD_WEIGHT);
+      const spot = size < smallest - 1 || !hasRoom(wide, size * WORD_LINE, area, boxes)
+        ? null
+        : spiralSpot(spiral, wide, size * WORD_LINE, area, boxes, seed + ":" + word.index);
+      if (spot === null) left.push(word.text);
+      else places.push({ text: word.text, color: word.color, size, x: spot.x, y: spot.y });
+    }
+    if (left.length > 0) {
+      console.warn(name + ": left out " + left.length + " words that do not fit: " + left.join(", "));
+    }
+    return { ink, chrome, places };
+  });
+  return chartCanvas(width, height, (cx, box) => {
+    const { ink, chrome, places } = layout();
+    drawChrome(cx, box, ink, chrome);
+    const amount = progress();
+    places.forEach((place, order) => {
+      const local = part(amount, order, places.length);
+      if (local <= 0) return;
+      drawText(cx, place.text, place.x, place.y, {
+        size: place.size * (0.6 + 0.4 * local),
+        color: place.color,
+        weight: WORD_WEIGHT,
+        align: "center",
+        baseline: "middle",
+        alpha: local,
+      });
+    });
+  });
+}
+
+export type BubbleChartProps = Omit<ChartBaseProps, "legend"> & { data: ChartDatum[] };
+
+const MAX_BUBBLES = 200;
+const SMALLEST_BUBBLE = 1e-4;
+
+type Circle = { x: number; y: number; r: number };
+
+function packCircles(radii: number[], aspect: number): Circle[] {
+  const placed: Circle[] = [];
+  let near: number[][] = [];
+  const reaches = (a: Circle, b: Circle, r: number) => {
+    const limit = a.r + b.r + 2 * r;
+    return (a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y) <= limit * limit;
+  };
+  const add = (circle: Circle) => {
+    const own: number[] = [];
+    placed.forEach((other, at) => {
+      if (!reaches(other, circle, circle.r)) return;
+      own.push(at);
+      near[at].push(placed.length);
+    });
+    near.push(own);
+    placed.push(circle);
+  };
+  for (const r of radii) {
+    if (placed.length < 2) {
+      add({ x: placed.length === 0 ? 0 : placed[0].r + r, y: 0, r });
+      continue;
+    }
+    near = near.map((list, at) => list.filter((other) => reaches(placed[at], placed[other], r)));
+    let best: Circle | null = null;
+    let score = Infinity;
+    let blocker = placed[0];
+    const covers = (c: Circle, x: number, y: number) => {
+      const limit = (c.r + r) * (1 - 1e-9);
+      return (c.x - x) * (c.x - x) + (c.y - y) * (c.y - y) < limit * limit;
+    };
+    for (let i = 0; i < placed.length; i++) {
+      const a = placed[i];
+      const fromA = a.r + r;
+      for (const j of near[i]) {
+        if (j <= i) continue;
+        const b = placed[j];
+        const fromB = b.r + r;
+        const dx = b.x - a.x;
+        const dy = b.y - a.y;
+        const apart = dx * dx + dy * dy;
+        const sum = fromA + fromB;
+        const difference = a.r - b.r;
+        const along = (fromA * fromA - fromB * fromB + apart) / (2 * apart);
+        const across = Math.sqrt(Math.max(0, (sum * sum - apart) * (apart - difference * difference))) / (2 * apart);
+        const around = near[i].length < near[j].length ? near[i] : near[j];
+        const own = around === near[i] ? a : b;
+        for (const side of [1, -1]) {
+          const x = a.x + along * dx - side * across * dy;
+          const y = a.y + along * dy + side * across * dx;
+          const cost = (x / aspect) * (x / aspect) + y * y;
+          if (cost >= score || covers(blocker, x, y) || covers(own, x, y)) continue;
+          const hit = around.find((at) => covers(placed[at], x, y));
+          if (hit !== undefined) {
+            blocker = placed[hit];
+            continue;
+          }
+          best = { x, y, r };
+          score = cost;
+        }
+      }
+    }
+    add(best as Circle);
+  }
+  return placed;
+}
+
+export function BubbleChart(props: BubbleChartProps) {
+  const name = "BubbleChart";
+  const width = sizeOf(name, "width", props.width, 960);
+  const height = sizeOf(name, "height", props.height, 640);
+  const progress = progressOf(name, () => props.progress, () => DEFAULT_FRAMES);
+  const layout = layoutCache({ width, height }, (cx, box) => {
+    const ink = inkOf(name, props.theme);
+    if (!Array.isArray(props.data) || props.data.length === 0) fail(name, "needs at least one item");
+    if (props.data.length > MAX_BUBBLES) {
+      fail(name, "takes at most " + MAX_BUBBLES + " items, not " + props.data.length);
+    }
+    const items = props.data.map((datum, index) => {
+      const value = finiteOf(name, 'item "' + datum.label + '" value', datum.value);
+      if (value < 0) fail(name, 'item "' + datum.label + '" value ' + value + " is negative");
+      const color = colorOf(name, ink, index, datum.color, "item " + (index + 1));
+      return { label: datum.label, value, color, index };
+    });
+    const chrome = chromeOf(props, []);
+    const header = drawChrome(cx, box, ink, chrome);
+    const area = { left: PAD, top: header[0], right: box.width - PAD, bottom: header[1] };
+    checkRect(name, area, box);
+    const sorted = items.filter((item) => item.value > 0).sort((a, b) => b.value - a.value || a.index - b.index);
+    const packed = packCircles(sorted.map((item) => Math.max(SMALLEST_BUBBLE, Math.sqrt(item.value / sorted[0].value))), (area.right - area.left) / (area.bottom - area.top));
+    const left = Math.min(...packed.map((c) => c.x - c.r));
+    const right = Math.max(...packed.map((c) => c.x + c.r));
+    const top = Math.min(...packed.map((c) => c.y - c.r));
+    const bottom = Math.max(...packed.map((c) => c.y + c.r));
+    const zoom = packed.length === 0 ? 0 : Math.min((area.right - area.left) / (right - left), (area.bottom - area.top) / (bottom - top));
+    const bubbles = packed.map((c, at) => ({
+      item: sorted[at],
+      x: (area.left + area.right) / 2 + (c.x - (left + right) / 2) * zoom,
+      y: (area.top + area.bottom) / 2 + (c.y - (top + bottom) / 2) * zoom,
+      r: c.r * zoom,
+    }));
+    return { ink, chrome, bubbles };
+  });
+  return chartCanvas(width, height, (cx, box) => {
+    const { ink, chrome, bubbles } = layout();
+    drawChrome(cx, box, ink, chrome);
+    const amount = progress();
+    bubbles.forEach(({ item, x, y, r }, order) => {
+      const local = part(amount, order, bubbles.length);
+      if (local <= 0) return;
+      cx.globalAlpha = 1;
+      cx.fillStyle = item.color;
+      cx.beginPath();
+      cx.arc(x, y, r * local, 0, 2 * Math.PI);
+      cx.fill();
+      if (local < 1 || r < 28) return;
+      const color = inkOnFill(item.color);
+      drawText(cx, fitText(cx, item.label, r * 1.6, LABEL_SIZE, 600), x, y - VALUE_SIZE / 2, {
+        size: LABEL_SIZE,
+        weight: 600,
+        color,
+        align: "center",
+        baseline: "middle",
+      });
+      drawText(cx, fitText(cx, formatNumber(item.value, props.valueFormat), r * 1.6, VALUE_SIZE), x, y + LABEL_SIZE / 2 + 2, {
+        size: VALUE_SIZE,
+        color,
+        align: "center",
+        baseline: "middle",
+        tabular: true,
+      });
+    });
+  });
+}
+
 export type FunnelProps = ChartBaseProps & { stages: ChartDatum[] };
 
 export function Funnel(props: FunnelProps) {
@@ -2846,6 +3151,33 @@ export function ParametricPlot(props: ParametricPlotProps) {
   });
 }
 
+function drawArrow(
+  cx: CanvasRenderingContext2D,
+  tail: Point,
+  tip: Point,
+  heading: number,
+  head: number,
+  color: string,
+  width: number,
+): void {
+  cx.globalAlpha = 1;
+  cx.strokeStyle = color;
+  cx.fillStyle = color;
+  cx.lineWidth = width;
+  cx.lineCap = "round";
+  cx.beginPath();
+  cx.moveTo(tail.x, tail.y);
+  cx.lineTo(tip.x, tip.y);
+  cx.stroke();
+  if (head <= 0) return;
+  cx.beginPath();
+  cx.moveTo(tip.x, tip.y);
+  cx.lineTo(tip.x - head * Math.cos(heading - 0.45), tip.y - head * Math.sin(heading - 0.45));
+  cx.lineTo(tip.x - head * Math.cos(heading + 0.45), tip.y - head * Math.sin(heading + 0.45));
+  cx.closePath();
+  cx.fill();
+}
+
 export type VectorFieldProps = ChartBaseProps & {
   field: (x: number, y: number) => [number, number];
   x?: [number, number];
@@ -2912,24 +3244,8 @@ export function VectorField(props: VectorFieldProps) {
       const tailY = sample.cy - (uy * length) / 2;
       const head = Math.min(length * 0.3, 14);
       const color = rampColor((sample.magnitude / peak) * (RAMP.length - 1));
-      cx.globalAlpha = 1;
-      cx.strokeStyle = color;
-      cx.fillStyle = color;
-      cx.lineWidth = 2.5;
-      cx.lineCap = "round";
-      cx.beginPath();
-      cx.moveTo(tailX, tailY);
-      cx.lineTo(tipX, tipY);
-      cx.stroke();
-      if (local >= 1) {
-        cx.beginPath();
-        cx.moveTo(tipX, tipY);
-        const heading = Math.atan2(uy, ux);
-        cx.lineTo(tipX - head * Math.cos(heading - 0.45), tipY - head * Math.sin(heading - 0.45));
-        cx.lineTo(tipX - head * Math.cos(heading + 0.45), tipY - head * Math.sin(heading + 0.45));
-        cx.closePath();
-        cx.fill();
-      }
+      const tail = { x: tailX, y: tailY };
+      drawArrow(cx, tail, { x: tipX, y: tipY }, Math.atan2(uy, ux), local >= 1 ? head : 0, color, 2.5);
     });
   });
 }
@@ -3319,5 +3635,465 @@ export function FlowDiagram(props: FlowDiagramProps) {
         });
       }
     });
+  });
+}
+
+function rangeOf(name: string, prop: string, value: unknown, fallback: Range): Range {
+  if (value === undefined) return fallback;
+  if (!Array.isArray(value) || value.length !== 2 || !(Number.isFinite(value[0]) && Number.isFinite(value[1])) || !(value[0] < value[1])) {
+    fail(name, prop + " must be [from, to] with from below to, not " + JSON.stringify(value));
+  }
+  return value as Range;
+}
+
+function countOf(name: string, prop: string, value: number | undefined, fallback: number, low: number, high: number): number {
+  const count = value ?? fallback;
+  if (!Number.isInteger(count) || count < low || count > high) {
+    fail(name, prop + " must be a whole number from " + low + " to " + high + ", not " + String(value));
+  }
+  return count;
+}
+
+function valueAt(name: string, prop: string, fn: (x: number) => number, x: number): number {
+  const value = fn(x);
+  if (typeof value !== "number") fail(name, prop + " returned " + String(value) + " at x = " + x + "; it must return a number");
+  return value;
+}
+
+export type AreaBetweenProps = ChartBaseProps & {
+  fn: (x: number) => number;
+  baseline?: number | ((x: number) => number);
+  x?: [number, number];
+  y?: [number, number];
+  interval?: [number, number];
+  bars?: number;
+  rule?: "left" | "middle" | "right";
+  color?: string;
+  grid?: boolean;
+  samples?: number;
+};
+
+export function AreaBetween(props: AreaBetweenProps) {
+  const name = "AreaBetween";
+  const width = sizeOf(name, "width", props.width, 960);
+  const height = sizeOf(name, "height", props.height, 640);
+  const progress = progressOf(name, () => props.progress, () => DEFAULT_FRAMES);
+  const layout = layoutCache({ width, height }, (cx, box) => {
+    const ink = inkOf(name, props.theme);
+    if (typeof props.fn !== "function") fail(name, "fn must be a function of x, not " + String(props.fn));
+    const under = props.baseline ?? 0;
+    if (typeof under !== "function") finiteOf(name, "baseline", under);
+    const x = rangeOf(name, "x", props.x, [-5, 5]);
+    const interval = rangeOf(name, "interval", props.interval, x);
+    const samples = countOf(name, "samples", props.samples, 240, 8, 4096);
+    const bars = props.bars === undefined ? 0 : countOf(name, "bars", props.bars, 0, 1, 400);
+    const rule = props.rule ?? "middle";
+    if (rule !== "left" && rule !== "middle" && rule !== "right") {
+      fail(name, 'rule must be "left", "middle" or "right", not ' + JSON.stringify(rule));
+    }
+    const upper = (at: number) => valueAt(name, "fn", props.fn, at);
+    const lower = typeof under === "function" ? (at: number) => valueAt(name, "baseline", under, at) : () => under;
+    const yRange: Range = props.y ?? quantileRange(Array.from({ length: 512 }, (_, i) => x[0] + ((x[1] - x[0]) * i) / 511)
+      .flatMap((at) => [upper(at), lower(at)]));
+    const plane = planeOf(cx, name, props, box, x, yRange);
+    const rect = plane.rect;
+    const toY = (value: number) => clampTo(plane.toY(value), rect.top - box.height, rect.bottom + box.height);
+    const jump = 2 * (rect.right - rect.left + rect.bottom - rect.top);
+    const curveOf = (fn: (at: number) => number) =>
+      runsOf(sampleCurve(
+        (at) => {
+          const value = fn(at);
+          return Number.isFinite(value) ? { x: at, y: value } : null;
+        },
+        x[0],
+        x[1],
+        samples,
+        (point) => ({ x: plane.toX(point.x), y: plane.toY(point.y) }),
+        jump,
+      ));
+    const areas: Point[][] = [];
+    const columns: { left: number; right: number; from: number; to: number }[] = [];
+    const span = interval[1] - interval[0];
+    const breaks = (fn: (at: number) => number, from: number, to: number) =>
+      sampleCurve(
+        (at) => {
+          const value = fn(at);
+          return Number.isFinite(value) ? { x: at, y: value } : null;
+        },
+        from,
+        to,
+        1,
+        (point) => ({ x: plane.toX(point.x), y: plane.toY(point.y) }),
+        jump,
+      ).includes(null);
+    if (bars === 0) {
+      let tops: Point[] = [];
+      let floors: Point[] = [];
+      const close = () => {
+        if (tops.length > 1) areas.push([...tops, ...floors.reverse()]);
+        tops = [];
+        floors = [];
+      };
+      for (let i = 0; i <= samples; i++) {
+        const at = interval[0] + (span * i) / samples;
+        const top = upper(at);
+        const floor = lower(at);
+        if (!Number.isFinite(top) || !Number.isFinite(floor)) {
+          close();
+          continue;
+        }
+        const before = interval[0] + (span * (i - 1)) / samples;
+        if (i > 0 && (breaks(upper, before, at) || (typeof under === "function" && breaks(lower, before, at)))) close();
+        tops.push({ x: plane.toX(at), y: toY(top) });
+        floors.push({ x: plane.toX(at), y: toY(floor) });
+      }
+      close();
+    } else {
+      const offset = rule === "left" ? 0 : rule === "right" ? 1 : 0.5;
+      for (let i = 0; i < bars; i++) {
+        const at = interval[0] + (span * (i + offset)) / bars;
+        const top = upper(at);
+        const floor = lower(at);
+        if (!Number.isFinite(top) || !Number.isFinite(floor)) continue;
+        columns.push({
+          left: plane.toX(interval[0] + (span * i) / bars),
+          right: plane.toX(interval[0] + (span * (i + 1)) / bars),
+          from: toY(floor),
+          to: toY(top),
+        });
+      }
+    }
+    const curves = curveOf(upper);
+    const floorCurves = typeof under === "function" ? curveOf(lower) : [];
+    const chrome = chromeOf(props, []);
+    const color = hexOf(name, "color", props.color ?? ink.categorical[0]);
+    const grid = props.grid ?? true;
+    const from = plane.toX(interval[0]);
+    const to = plane.toX(interval[1]);
+    return { ink, plane, rect, areas, columns, curves, floorCurves, chrome, color, grid, from, to };
+  });
+  return chartCanvas(width, height, (cx, box) => {
+    const { ink, plane, rect, areas, columns, curves, floorCurves, chrome, color, grid, from, to } = layout();
+    drawChrome(cx, box, ink, chrome);
+    const amount = progress();
+    paintPlane(cx, ink, plane, amount, grid);
+    cx.save();
+    clipTo(cx, rect);
+    cx.save();
+    clipTo(cx, { left: from, top: rect.top, right: from + (to - from) * amount, bottom: rect.bottom });
+    areas.forEach((area) => fillPath(cx, area, color, 0.35));
+    cx.restore();
+    columns.forEach((column, index) => {
+      const local = part(amount, index, columns.length);
+      if (local <= 0) return;
+      const end = lerp(column.from, column.to, local);
+      cx.beginPath();
+      cx.rect(column.left, Math.min(column.from, end), column.right - column.left, Math.abs(end - column.from));
+      cx.globalAlpha = 0.35;
+      cx.fillStyle = color;
+      cx.fill();
+      cx.globalAlpha = local;
+      cx.strokeStyle = color;
+      cx.lineWidth = 1.5;
+      cx.stroke();
+    });
+    paintCurve(cx, floorCurves, color, amount, xSpan);
+    paintCurve(cx, curves, color, amount, xSpan);
+    cx.restore();
+  });
+}
+
+const BISECTIONS = 8;
+
+function crossingOf(at: (x: number, y: number) => number, a: Point, b: Point, va: number, vb: number): Point | null {
+  const limit = Math.max(Math.abs(va), Math.abs(vb));
+  let low = a;
+  let high = b;
+  let below = va;
+  let above = vb;
+  for (let i = 0; i < BISECTIONS; i++) {
+    const middle = { x: (low.x + high.x) / 2, y: (low.y + high.y) / 2 };
+    const value = at(middle.x, middle.y);
+    if (!Number.isFinite(value)) return null;
+    if (value >= 0 === below >= 0) {
+      low = middle;
+      below = value;
+    } else {
+      high = middle;
+      above = value;
+    }
+  }
+  const t = below === above ? 0.5 : below / (below - above);
+  const point = { x: lerp(low.x, high.x, t), y: lerp(low.y, high.y, t) };
+  return Math.abs(at(point.x, point.y)) <= limit ? point : null;
+}
+
+function traceLevels(
+  at: (x: number, y: number) => number,
+  levels: number[],
+  x: Range,
+  y: Range,
+  cells: number,
+): [Point, Point][][] {
+  const xAt = (i: number) => x[0] + ((x[1] - x[0]) * i) / cells;
+  const yAt = (j: number) => y[0] + ((y[1] - y[0]) * j) / cells;
+  const values: number[] = [];
+  for (let j = 0; j <= cells; j++) {
+    for (let i = 0; i <= cells; i++) values.push(at(xAt(i), yAt(j)));
+  }
+  const curves: [Point, Point][][] = levels.map(() => []);
+  for (let j = 0; j < cells; j++) {
+    for (let i = 0; i < cells; i++) {
+      const first = j * (cells + 1) + i;
+      const a = values[first];
+      const b = values[first + 1];
+      const c = values[first + cells + 2];
+      const d = values[first + cells + 1];
+      const low = Math.min(a, b, c, d);
+      const high = Math.max(a, b, c, d);
+      for (let index = 0; index < levels.length; index++) {
+        const level = levels[index];
+        if (!(low < level && high >= level)) continue;
+        const corner = [a - level, b - level, c - level, d - level];
+        if (!corner.every(Number.isFinite)) continue;
+        const inside = corner.map((value) => value >= 0);
+        const place = [
+          { x: xAt(i), y: yAt(j) },
+          { x: xAt(i + 1), y: yAt(j) },
+          { x: xAt(i + 1), y: yAt(j + 1) },
+          { x: xAt(i), y: yAt(j + 1) },
+        ];
+        const shifted = (px: number, py: number) => at(px, py) - level;
+        const edge = (from: number, to: number) => crossingOf(shifted, place[from], place[to], corner[from], corner[to]);
+        const bottom = () => edge(0, 1);
+        const right = () => edge(1, 2);
+        const top = () => edge(3, 2);
+        const left = () => edge(0, 3);
+        const add = (from: Point | null, to: Point | null) => {
+          if (from !== null && to !== null) curves[index].push([from, to]);
+        };
+        const crossed = [bottom, right, top, left].filter((_, side) => inside[side] !== inside[(side + 1) % 4]);
+        if (crossed.length === 2) add(crossed[0](), crossed[1]());
+        else if ((corner[0] + corner[1] + corner[2] + corner[3] >= 0) === inside[0]) {
+          add(bottom(), right());
+          add(top(), left());
+        } else {
+          add(bottom(), left());
+          add(right(), top());
+        }
+      }
+    }
+  }
+  return curves;
+}
+
+export type ImplicitPlotProps = ChartBaseProps & {
+  fn: (x: number, y: number) => number;
+  x?: [number, number];
+  y?: [number, number];
+  levels?: number[];
+  cells?: number;
+  color?: string;
+  grid?: boolean;
+};
+
+export function ImplicitPlot(props: ImplicitPlotProps) {
+  const name = "ImplicitPlot";
+  const width = sizeOf(name, "width", props.width, 960);
+  const height = sizeOf(name, "height", props.height, 640);
+  const progress = progressOf(name, () => props.progress, () => DEFAULT_FRAMES);
+  const layout = layoutCache({ width, height }, (cx, box) => {
+    const ink = inkOf(name, props.theme);
+    if (typeof props.fn !== "function") fail(name, "fn must be a function of (x, y), not " + String(props.fn));
+    const x = rangeOf(name, "x", props.x, [-5, 5]);
+    const y = rangeOf(name, "y", props.y, [-5, 5]);
+    const cells = countOf(name, "cells", props.cells, 128, 8, 512);
+    const levels = props.levels ?? [0];
+    if (!Array.isArray(levels) || levels.length === 0 || levels.length > 32) fail(name, "levels must list 1 to 32 numbers");
+    const plane = planeOf(cx, name, props, box, x, y);
+    const heights = levels.map((entry, index) => finiteOf(name, "levels[" + index + "]", entry));
+    const at = (px: number, py: number) => {
+      const value = props.fn(px, py);
+      if (typeof value !== "number") {
+        fail(name, "fn returned " + String(value) + " at (" + px + ", " + py + "); it must return a number");
+      }
+      return value;
+    };
+    const curves = traceLevels(at, heights, x, y, cells).map((segments, index) => ({
+      color: hexOf(name, "color", props.color ?? ink.categorical[index % ink.categorical.length]),
+      segments: segments.map((ends) => ends.map((end) => ({ x: plane.toX(end.x), y: plane.toY(end.y) }))),
+    }));
+    const chrome = chromeOf(props, []);
+    const grid = props.grid ?? true;
+    return { ink, plane, curves, chrome, grid };
+  });
+  return chartCanvas(width, height, (cx, box) => {
+    const { ink, plane, curves, chrome, grid } = layout();
+    const rect = plane.rect;
+    drawChrome(cx, box, ink, chrome);
+    const amount = progress();
+    paintPlane(cx, ink, plane, amount, grid);
+    cx.save();
+    clipTo(cx, { left: rect.left, top: rect.top, right: lerp(rect.left, rect.right, amount), bottom: rect.bottom });
+    cx.globalAlpha = 1;
+    cx.lineWidth = LINE_WIDTH;
+    cx.lineCap = "round";
+    curves.forEach((curve) => {
+      cx.strokeStyle = curve.color;
+      cx.beginPath();
+      curve.segments.forEach(([from, to]) => {
+        cx.moveTo(from.x, from.y);
+        cx.lineTo(to.x, to.y);
+      });
+      cx.stroke();
+    });
+    cx.restore();
+  });
+}
+
+export type AngleMarkerProps = Pick<ChartBaseProps, "width" | "height" | "theme" | "progress"> & {
+  vertex: [number, number];
+  from: [number, number];
+  to: [number, number];
+  radius?: number;
+  label?: string;
+  rays?: boolean;
+  color?: string;
+};
+
+function placeOf(name: string, prop: string, value: unknown): Point {
+  if (!Array.isArray(value) || value.length !== 2) fail(name, prop + " must be [x, y], not " + JSON.stringify(value));
+  const [x, y] = value as unknown[];
+  return { x: finiteOf(name, prop + " x", x), y: finiteOf(name, prop + " y", y) };
+}
+
+export function AngleMarker(props: AngleMarkerProps) {
+  const name = "AngleMarker";
+  const width = sizeOf(name, "width", props.width, 960);
+  const height = sizeOf(name, "height", props.height, 640);
+  const progress = progressOf(name, () => props.progress, () => DEFAULT_FRAMES);
+  const layout = layoutCache({ width, height }, () => {
+    const ink = inkOf(name, props.theme);
+    const vertex = placeOf(name, "vertex", props.vertex);
+    const radius = sizeOf(name, "radius", props.radius, 48);
+    const arm = (prop: "from" | "to") => {
+      const end = placeOf(name, prop, props[prop]);
+      if (end.x === vertex.x && end.y === vertex.y) fail(name, prop + " must be away from the vertex");
+      return { end, heading: Math.atan2(end.y - vertex.y, end.x - vertex.x) };
+    };
+    const first = arm("from");
+    const second = arm("to");
+    const turn = second.heading - first.heading;
+    const sweep = turn > Math.PI ? turn - 2 * Math.PI : turn <= -Math.PI ? turn + 2 * Math.PI : turn;
+    const degrees = (Math.abs(sweep) * 180) / Math.PI;
+    const square = Math.abs(degrees - 90) < 0.5;
+    const along = (heading: number, length: number) => ({
+      x: vertex.x + Math.cos(heading) * length,
+      y: vertex.y + Math.sin(heading) * length,
+    });
+    const side = radius * 0.6;
+    const one = along(first.heading, side);
+    const other = along(second.heading, side);
+    const mark = square
+      ? [one, { x: one.x + other.x - vertex.x, y: one.y + other.y - vertex.y }, other]
+      : Array.from({ length: 65 }, (_, i) => along(first.heading + (sweep * i) / 64, radius));
+    const label = props.label ?? (square ? "" : Math.round(degrees) + "°");
+    const labelAt = along(first.heading + sweep / 2, radius + 30);
+    const color = hexOf(name, "color", props.color ?? ink.categorical[0]);
+    const rays = props.rays ?? true;
+    return { ink, vertex, ends: [first.end, second.end], mark, label, labelAt, color, rays };
+  });
+  return chartCanvas(width, height, (cx) => {
+    const { ink, vertex, ends, mark, label, labelAt, color, rays } = layout();
+    const amount = progress();
+    const phase = (start: number, end: number) => clamp01((amount - start) / (end - start));
+    if (rays) {
+      ends.forEach((end) => strokePath(cx, revealed([vertex, end], phase(0, 0.5), lengthSpan), ink.secondary, LINE_WIDTH, 1));
+    }
+    const drawn = rays ? phase(0.4, 0.85) : amount;
+    if (drawn > 0) strokePath(cx, revealed(mark, drawn, lengthSpan), color, LINE_WIDTH, 1);
+    if (label !== "") {
+      drawText(cx, label, labelAt.x, labelAt.y, {
+        size: LABEL_SIZE,
+        color: ink.primary,
+        align: "center",
+        baseline: "middle",
+        alpha: phase(0.75, 1),
+      });
+    }
+  });
+}
+
+export type PlaneVector = { x: number; y: number; label?: string; color?: string };
+
+export type PlaneTransformProps = Omit<ChartBaseProps, "legend" | "valueFormat"> & {
+  matrix: [[number, number], [number, number]];
+  vectors?: PlaneVector[];
+  extent?: number;
+};
+
+export function PlaneTransform(props: PlaneTransformProps) {
+  const name = "PlaneTransform";
+  const width = sizeOf(name, "width", props.width, 960);
+  const height = sizeOf(name, "height", props.height, 640);
+  const progress = progressOf(name, () => props.progress, () => DEFAULT_FRAMES);
+  const layout = layoutCache({ width, height }, (cx, box) => {
+    const ink = inkOf(name, props.theme);
+    const matrix = props.matrix;
+    if (!Array.isArray(matrix) || matrix.length !== 2 || !matrix.every((row) => Array.isArray(row) && row.length === 2)) {
+      fail(name, "matrix must be [[a, b], [c, d]], not " + JSON.stringify(matrix));
+    }
+    const [[a, b], [c, d]] = matrix.map((row) => row.map((value) => finiteOf(name, "matrix entry", value)));
+    const extent = sizeOf(name, "extent", props.extent, 4);
+    if (extent > 50) fail(name, "extent must be at most 50, not " + extent);
+    const list = props.vectors ?? [];
+    if (!Array.isArray(list) || list.length > 16) fail(name, "vectors must list at most 16 vectors");
+    const vectors = [{ x: 1, y: 0, label: "i" }, { x: 0, y: 1, label: "j" }, ...list].map((vector: PlaneVector, index) => ({
+      x: finiteOf(name, "vector x", vector.x),
+      y: finiteOf(name, "vector y", vector.y),
+      label: vector.label ?? "",
+      color: colorOf(name, ink, index, vector.color, "vector " + (index - 1)),
+    }));
+    return { ink, a, b, c, d, extent, vectors, chrome: chromeOf(props, []) };
+  });
+  return chartCanvas(width, height, (cx, box) => {
+    const { ink, a, b, c, d, extent, vectors, chrome } = layout();
+    const [top, bottom] = drawChrome(cx, box, ink, chrome);
+    const rect: Rect = { left: PAD, top, right: box.width - PAD, bottom };
+    checkRect(name, rect, box);
+    const amount = progress();
+    const unit = (rect.bottom - rect.top) / 2 / extent;
+    const middle = { x: (rect.left + rect.right) / 2, y: (rect.top + rect.bottom) / 2 };
+    const place = (x: number, y: number): Point => ({ x: middle.x + x * unit, y: middle.y - y * unit });
+    const bent = (x: number, y: number): Point =>
+      place(lerp(x, a * x + b * y, amount), lerp(y, c * x + d * y, amount));
+    const reach = Math.min(200, 4 * Math.ceil(Math.max(extent, (rect.right - rect.left) / 2 / unit)));
+    const lines = (at: (x: number, y: number) => Point, color: string, zero: string) => {
+      for (let k = -reach; k <= reach; k++) {
+        const stroke = k === 0 ? zero : color;
+        strokeLine(cx, at(k, -reach).x, at(k, -reach).y, at(k, reach).x, at(k, reach).y, stroke, 1.5);
+        strokeLine(cx, at(-reach, k).x, at(-reach, k).y, at(reach, k).x, at(reach, k).y, stroke, 1.5);
+      }
+    };
+    cx.save();
+    clipTo(cx, rect);
+    lines(place, ink.grid, ink.grid);
+    lines(bent, ink.axis, ink.secondary);
+    vectors.forEach((vector) => {
+      const tip = bent(vector.x, vector.y);
+      const length = Math.hypot(tip.x - middle.x, tip.y - middle.y);
+      if (length === 0) return;
+      const heading = Math.atan2(tip.y - middle.y, tip.x - middle.x);
+      drawArrow(cx, middle, tip, heading, Math.min(length * 0.3, 16), vector.color, 4);
+      if (vector.label !== "") {
+        drawText(cx, vector.label, tip.x + Math.cos(heading) * 20, tip.y + Math.sin(heading) * 20, {
+          size: LABEL_SIZE,
+          color: ink.primary,
+          align: "center",
+          baseline: "middle",
+        });
+      }
+    });
+    cx.restore();
   });
 }
