@@ -118,7 +118,7 @@ pub fn canonical(value: &Value) -> String {
 }
 
 impl TrackKind {
-    fn name(self) -> &'static str {
+    pub fn name(self) -> &'static str {
         match self {
             Self::Pose => "pose",
             Self::Points => "points",

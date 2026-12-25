@@ -23,7 +23,7 @@ pub(super) fn runs(tag: &str) -> u32 {
 }
 
 fn run(job: &Job) -> Result<BakeData, Error> {
-    if job.cancel.is_cancelled() {
+    if (job.cancelled)() {
         return Err(Error::Cancelled);
     }
     let tag = job.spec["tag"].as_str().unwrap_or_default().to_owned();
@@ -40,6 +40,17 @@ fn run(job: &Job) -> Result<BakeData, Error> {
             values.extend([x, step[1] * at + item as f32, step[2] * at, 0.0, 0.0, 0.0, 1.0]);
         }
     }
+    let mut events = vec![Event {
+        frame: job.frames - 1,
+        sub: 0.0,
+        kind: 0,
+        a: job.spec["who"].as_str().map(|_| 0),
+        b: None,
+        strength: 1.0,
+        position: [0.0; 3],
+    }];
+    let hit = Event { frame: 0, sub: 0.0, kind: 1, a: None, b: None, strength: 1.0, position: [0.0; 3] };
+    events.extend((0..job.spec["hits"].as_u64().unwrap_or(0)).map(|_| hit));
     Ok(BakeData {
         kind: "lines".to_owned(),
         frames: job.frames,
@@ -52,16 +63,8 @@ fn run(job: &Job) -> Result<BakeData, Error> {
             scale: None,
             start: None,
         }],
-        events: vec![Event {
-            frame: job.frames - 1,
-            sub: 0.0,
-            kind: 0,
-            a: None,
-            b: None,
-            strength: 1.0,
-            position: [0.0; 3],
-        }],
-        event_kinds: vec!["end".to_owned()],
-        event_names: Vec::new(),
+        events,
+        event_kinds: vec!["end".to_owned(), "hit".to_owned()],
+        event_names: job.spec["who"].as_str().map(str::to_owned).into_iter().collect(),
     })
 }

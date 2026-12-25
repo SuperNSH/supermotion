@@ -72,6 +72,38 @@ host.on("supermotion:resolve", (value: unknown) => {
 });
 export const resolveRequest = resolveRequested;
 
+export type BakeEvent = {
+  frame: number;
+  sub: number;
+  kind: string;
+  a: string | null;
+  b: string | null;
+  strength: number;
+  position: [number, number, number];
+};
+
+export type BakedData = {
+  key: string;
+  frames: number;
+  tracks: { name: string; type: string; items: number; names: string[] }[];
+  events: BakeEvent[];
+};
+
+const bakeRequested = signal<string | null>(null);
+host.on("supermotion:bake-spec", (value: unknown) => {
+  bakeRequested.set(String(value));
+});
+export const bakeRequest = bakeRequested;
+
+let baked: Record<string, BakedData> = {};
+host.on("supermotion:bakes", (value: unknown) => {
+  baked = value as Record<string, BakedData>;
+});
+
+export function bakedByName(): Record<string, BakedData> {
+  return baked;
+}
+
 let audioPass = false;
 host.on("supermotion:audio-pass", (value: unknown) => {
   audioPass = value === true;

@@ -1,5 +1,6 @@
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
+    path::PathBuf,
     sync::{
         Arc, Mutex, MutexGuard,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -25,6 +26,8 @@ pub const PROPS_EVENT: &str = "supermotion:props";
 pub const RESOLVE_EVENT: &str = "supermotion:resolve";
 pub const AUDIO_PASS_EVENT: &str = "supermotion:audio-pass";
 pub const AUDIO_SWEEP_EVENT: &str = "supermotion:audio-sweep";
+const BAKE_SPEC: &str = "supermotion:bake-spec";
+const BAKES_EVENT: &str = "supermotion:bakes";
 pub const COMPOSITION_POST: &str = "supermotion:composition";
 pub const AUDIO_POST: &str = "supermotion:audio";
 pub(crate) const ANIMATED_SVG_POST: &str = "supermotion:animated-svg";
@@ -168,6 +171,8 @@ struct Shared {
     metadata_failure: Option<String>,
     studio: StudioInfo,
     animated_inline_svg: bool,
+    declares_bakes: BTreeSet<String>,
+    bake_reply: Option<Value>,
 }
 
 enum Entry {
@@ -288,6 +293,7 @@ pub struct Driver<M: TextEngine + 'static> {
     epoch: Instant,
     host: HostChannel,
     kit: Arc<Kit>,
+    bake_cache: PathBuf,
     sink: Sink,
     shared: Arc<Mutex<Shared>>,
     animator: Animator,
@@ -463,6 +469,7 @@ impl<M: TextEngine + 'static> Driver<M> {
             epoch,
             host,
             kit,
+            bake_cache: crate::remote::current().cache().to_path_buf(),
             sink,
             shared,
             animator: Animator::default(),
@@ -530,6 +537,11 @@ impl<M: TextEngine + 'static> Driver<M> {
 
     pub fn set_ready_hook(&mut self, hook: impl Fn() -> bool + Send + 'static) {
         self.ready_hook = Some(Box::new(hook));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_bake_cache(&mut self, cache: &std::path::Path) {
+        self.bake_cache = cache.to_path_buf();
     }
 
     pub(crate) fn share_kit_answers(&self, answers: crate::kit::KitAnswers) {
@@ -663,6 +675,9 @@ impl<M: TextEngine + 'static> Driver<M> {
             self.control.resize(meta.size());
             self.viewport = meta.size();
         }
+        if lock(&self.shared).declares_bakes.contains(&meta.id) {
+            self.bake(&meta)?;
+        }
         self.host.send(SELECT_EVENT, Value::String(meta.id.clone())).map_err(Error::engine)?;
         self.selected = Some(meta.clone());
         self.frame_now = 0.0;
@@ -671,6 +686,24 @@ impl<M: TextEngine + 'static> Driver<M> {
         self.settle_ready()?;
         self.tick(0.0)?;
         Ok(meta)
+    }
+
+    fn bake(&mut self, meta: &CompositionMeta) -> Result<(), Error> {
+        self.host.send(BAKE_SPEC, Value::String(meta.id.clone())).map_err(Error::engine)?;
+        self.settle()?;
+        self.drain()?;
+        let reply = lock(&self.shared).bake_reply.take();
+        let reply = reply.ok_or_else(|| Error::composition(format!("`{}` did not declare its bakes", meta.id)))?;
+        if let Some(error) = reply.get("error").and_then(Value::as_str) {
+            return Err(Error::invalid(error.to_owned()));
+        }
+        let cancelled = || self.cancelled.as_ref().is_some_and(|cancelled| cancelled());
+        let request =
+            crate::bake::Composition { specs: &reply["specs"], fps: meta.fps, frames: meta.duration_in_frames };
+        let baked = crate::bake::declared(&request, &self.kit.assets, &self.bake_cache, &cancelled)?;
+        self.host.send(BAKES_EVENT, baked).map_err(Error::engine)?;
+        self.settle()?;
+        Ok(())
     }
 
     pub(crate) fn seek_to(&mut self, frame: u32) {
@@ -974,11 +1007,18 @@ fn register_handlers(host: &HostChannel, shared: &Arc<Mutex<Shared>>) {
     let state = shared.clone();
     host.handle(COMPOSITION_POST, move |call| {
         let mut shared = lock(&state);
+        if call.data().get("bakes").and_then(Value::as_bool) == Some(true)
+            && let Some(id) = call.data().get("id").and_then(Value::as_str)
+        {
+            shared.declares_bakes.insert(id.to_owned());
+        }
         match parse_post(call.data()) {
             Ok(post) => apply_post(&mut shared, post),
             Err(message) => shared.errors.push(message),
         }
     });
+    let state = shared.clone();
+    host.handle(BAKE_SPEC, move |call| lock(&state).bake_reply = Some(call.data().clone()));
     let state = shared.clone();
     host.handle(AUDIO_POST, move |call| {
         match parse_audio(call.data())

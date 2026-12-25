@@ -53,6 +53,10 @@ impl RemoteAccess {
         self
     }
 
+    pub(crate) fn cache(&self) -> &Path {
+        &self.cache
+    }
+
     pub fn network(&self) -> bool {
         self.network
     }

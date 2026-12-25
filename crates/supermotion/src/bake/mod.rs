@@ -5,20 +5,25 @@ use std::{
     sync::{Arc, LazyLock, Mutex, PoisonError},
 };
 
-use serde_json::Value;
+use serde_json::{Map, Value, json};
 use supermotion_3d::bake::{Bake, BakeData, MAX_FRAMES, canonical, encode};
 
 use crate::{
-    Cancel, Error,
+    Error,
     assets::AssetResolver,
     segment_cache::{hash_file, put, put_stamp},
 };
 
 #[cfg(test)]
+mod declare_tests;
+#[cfg(test)]
 mod lines;
 
 pub(crate) const BAKES: &str = "bakes";
 const MEMORY_BYTES: usize = 1 << 30;
+const MAX_BAKES: usize = 16;
+const MAX_SPEC_BYTES: usize = 16 << 20;
+const MAX_JS_EVENTS: usize = 20_000;
 
 pub(crate) struct Kind {
     pub(crate) name: &'static str,
@@ -27,12 +32,13 @@ pub(crate) struct Kind {
     pub(crate) run: fn(&Job) -> Result<BakeData, Error>,
 }
 
+#[cfg_attr(not(test), expect(dead_code))]
 pub(crate) struct Job<'a> {
     pub(crate) spec: &'a Value,
     pub(crate) fps: f64,
     pub(crate) frames: u32,
     pub(crate) files: &'a [PathBuf],
-    pub(crate) cancel: &'a Cancel,
+    pub(crate) cancelled: &'a dyn Fn() -> bool,
 }
 
 const KINDS: &[Kind] = &[
@@ -89,7 +95,7 @@ impl Bakes {
         request: &Request,
         assets: &AssetResolver,
         cache: &Path,
-        cancel: &Cancel,
+        cancelled: &dyn Fn() -> bool,
     ) -> Result<Baked, Error> {
         let name = request.name;
         let failed = |why: String| Error::invalid(format!("bake \"{name}\": {why}"));
@@ -118,7 +124,7 @@ impl Bakes {
         if let Some(bake) = held.clone() {
             return Ok(Baked { key, bake, cached: true });
         }
-        if cancel.is_cancelled() {
+        if cancelled() {
             return Err(Error::Cancelled);
         }
         let saved = load(&path).unwrap_or_else(|why| {
@@ -129,7 +135,8 @@ impl Bakes {
         let bake = match saved {
             Some(bake) => bake,
             None => {
-                let job = Job { spec: request.spec, fps: request.fps, frames: request.frames, files: &files, cancel };
+                let job =
+                    Job { spec: request.spec, fps: request.fps, frames: request.frames, files: &files, cancelled };
                 let bytes = encode(&(kind.run)(&job)?).map_err(|error| failed(error.to_string()))?;
                 save(&folder, &path, &bytes)?;
                 Bake::decode(bytes).map_err(|error| failed(error.to_string()))?
@@ -167,6 +174,70 @@ impl Bakes {
             memory.entries.remove(&oldest);
         }
     }
+}
+
+pub(crate) struct Composition<'a> {
+    pub(crate) specs: &'a Value,
+    pub(crate) fps: f64,
+    pub(crate) frames: u32,
+}
+
+pub(crate) fn declared(
+    composition: &Composition,
+    assets: &AssetResolver,
+    cache: &Path,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Value, Error> {
+    let specs = composition.specs.as_object().ok_or_else(|| Error::invalid("bakes must be an object of specs"))?;
+    if specs.len() > MAX_BAKES {
+        return Err(Error::invalid(format!("{} bakes: a composition takes {MAX_BAKES}", specs.len())));
+    }
+    let mut baked = Map::new();
+    for (name, spec) in specs {
+        let bytes = canonical(spec).len();
+        if bytes > MAX_SPEC_BYTES {
+            return Err(Error::invalid(format!(
+                "bake \"{name}\": its spec is {} MiB, over the {} MiB limit",
+                bytes.div_ceil(1 << 20),
+                MAX_SPEC_BYTES >> 20
+            )));
+        }
+        let request = Request { name, spec, fps: composition.fps, frames: composition.frames };
+        let found = shared().get(&request, assets, cache, cancelled)?;
+        log::debug!("bake \"{name}\": {} {}", found.key, if found.cached { "was cached" } else { "was baked" });
+        baked.insert(name.clone(), handle(name, &found));
+    }
+    Ok(Value::Object(baked))
+}
+
+fn handle(name: &str, baked: &Baked) -> Value {
+    let bake = &baked.bake;
+    let tracks: Vec<Value> = bake
+        .tracks()
+        .iter()
+        .map(|track| json!({ "name": track.name, "type": track.kind.name(), "items": track.items, "names": track.names }))
+        .collect();
+    let all = bake.events();
+    if all.len() > MAX_JS_EVENTS {
+        log::warn!("bake \"{name}\": {} events; the composition gets the first {MAX_JS_EVENTS}", all.len());
+    }
+    let item = |index: Option<u32>| index.and_then(|index| bake.event_names().get(index as usize));
+    let events: Vec<Value> = all
+        .iter()
+        .take(MAX_JS_EVENTS)
+        .map(|event| {
+            json!({
+                "frame": event.frame,
+                "sub": event.sub,
+                "kind": bake.event_kinds().get(event.kind as usize),
+                "a": item(event.a),
+                "b": item(event.b),
+                "strength": event.strength,
+                "position": event.position,
+            })
+        })
+        .collect();
+    json!({ "key": baked.key, "frames": bake.frames(), "tracks": tracks, "events": events })
 }
 
 fn key(request: &Request, kind: &Kind, contents: &[[u8; 32]]) -> String {
@@ -229,7 +300,7 @@ mod tests {
 
         fn get_at(&self, bakes: &Bakes, spec: &Value, fps: f64) -> Result<Baked, Error> {
             let request = Request { name: "pile", spec, fps, frames: 4 };
-            bakes.get(&request, &self.assets, self.dir.path(), &Cancel::new())
+            bakes.get(&request, &self.assets, self.dir.path(), &|| false)
         }
 
         fn get(&self, bakes: &Bakes, spec: &Value) -> Baked {
@@ -335,11 +406,9 @@ mod tests {
     fn a_cancelled_bake_leaves_nothing_behind() {
         let run = Run::new();
         let spec = spec("cancelled");
-        let cancel = Cancel::new();
-        cancel.cancel();
         let bakes = process();
         let request = Request { name: "pile", spec: &spec, fps: 30.0, frames: 4 };
-        let stopped = bakes.get(&request, &run.assets, run.dir.path(), &cancel);
+        let stopped = bakes.get(&request, &run.assets, run.dir.path(), &|| true);
         assert!(matches!(stopped, Err(Error::Cancelled)), "{stopped:?}");
         assert!(!run.dir.path().join(BAKES).exists());
         assert!(!run.get(&bakes, &spec).cached);
