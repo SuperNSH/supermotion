@@ -10,7 +10,7 @@ use std::{
 
 use nsh_core::TextAlign;
 use nsh_media::{DecoderKill, Decoders, Frame, FrameSize, VideoSource, decode_mono, media_info, write_png};
-use nsh_render::{FontRegistry, Gpu, ImageStore, SkiaTextLayout, StillSvg};
+use nsh_render::{FontRegistry, Gpu, ImageStore, SkiaTextLayout, StillSvg, emoji_font_advice};
 use nsh_scene::display::{Affine, DisplayItem, DisplayList, Rect, Rgba, Size, TextItem};
 use serde_json::Value;
 
@@ -1200,7 +1200,9 @@ fn check_text(
                 .collect::<Vec<_>>()
                 .join(", ");
             let message = format!("no registered or bundled font draws {codes}");
-            ledger.note(frame, Note::warning(W_GLYPH, message).node(node.clone()).detail(codes).region(shown));
+            let mut note = Note::warning(W_GLYPH, message).node(node.clone()).detail(codes).region(shown);
+            note.fix = missing.iter().find_map(|&character| emoji_font_advice(character)).map(str::to_owned);
+            ledger.note(frame, note);
         }
         let (Some(bounds), Some(visible_area)) = (place.bounds, on_canvas) else {
             continue;

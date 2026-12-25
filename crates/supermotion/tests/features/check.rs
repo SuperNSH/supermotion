@@ -188,6 +188,15 @@ fn a_character_no_font_draws_is_a_warning_with_its_code_point() {
 }
 
 #[test]
+fn an_emoji_no_font_draws_is_a_warning_that_names_the_command_to_run() {
+    let report = check(fixture("emoji.tsx"));
+    let finding = one(&report, "MOTION_W007", Severity::Warning);
+    let fix = finding.fix.as_deref().expect("a fix");
+    assert!(fix.contains("supermotion fonts add \"Noto Color Emoji\""), "{fix}");
+    assert!(fix.contains("import \"./fonts/NotoColorEmoji-400.ttf\""), "{fix}");
+}
+
+#[test]
 fn audio_trimmed_to_run_past_the_video_is_an_error() {
     let dir = scratch("audio-long");
     let report = check(audio_entry(dir.path(), 30, 3, "trimEnd={2.5}"));

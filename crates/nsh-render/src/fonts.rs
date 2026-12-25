@@ -121,6 +121,10 @@ impl FontRegistry {
         FontMgr::from(prov)
     }
 
+    pub(crate) fn emoji_family(&self) -> Option<Arc<str>> {
+        self.lock().iter().find(|font| has_colour_glyphs(&font.typeface)).map(|font| font.family.clone())
+    }
+
     pub(crate) fn range(&self, from: usize, to: usize) -> Vec<RegisteredFont> {
         self.lock()[from..to].to_vec()
     }
@@ -202,14 +206,20 @@ impl FontRegistry {
             glyph_origins: Vec::new(),
             advance: 0.0,
         };
+        let drawn = |start: usize| text[start..].chars().next().filter(|c| !c.is_whitespace() && !is_invisible(*c));
+        let holds_pictures = has_colour_glyphs(&font.typeface());
+        let mut picture = None;
         paragraph.visit(|_, run| {
             let Some(run) = run else {
                 return;
             };
             let origin = run.origin();
             for ((&glyph, &position), &start) in run.glyphs().iter().zip(run.positions()).zip(run.utf8_starts()) {
-                if let Some(path) = font.get_path(glyph) {
-                    flatten(&path, scale, &mut outline.contours);
+                let path = font.get_path(glyph).filter(|path| !path.is_empty());
+                match &path {
+                    Some(path) => flatten(path, scale, &mut outline.contours),
+                    None if holds_pictures && picture.is_none() => picture = drawn(start as usize),
+                    None => {}
                 }
                 let pen = Point::new(origin.x + position.x, origin.y + position.y - baseline);
                 outline.glyph_origins.push(place(pen, scale));
@@ -217,6 +227,11 @@ impl FontRegistry {
                 outline.glyph_starts.push(start as usize);
             }
         });
+        if let Some(character) = picture {
+            return Err(format!(
+                "{character:?} has no outline: {family} holds colour pictures. Draw it with <Text>, or put it on a <Sprite3D> with svgTexture"
+            ));
+        }
         outline.advance = paragraph.max_intrinsic_width() * scale;
         Ok(outline)
     }
@@ -463,6 +478,10 @@ impl FontSet {
             }
         }
         FontMgr::from(prov)
+    }
+
+    pub(crate) fn emoji_family(&self) -> Option<&str> {
+        self.colour.first().map(|family| &**family)
     }
 
     fn svg_provider(&self) -> TypefaceFontProvider {

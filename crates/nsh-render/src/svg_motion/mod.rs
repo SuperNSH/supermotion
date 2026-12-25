@@ -322,7 +322,7 @@ fn contents(tag: &str, start: usize) -> Option<Range<usize>> {
     (open <= close).then(|| start + open..start + close)
 }
 
-fn escaped(text: &str) -> String {
+pub(crate) fn escaped(text: &str) -> String {
     text.replace('&', "&amp;").replace('<', "&lt;").replace('"', "&quot;").replace('\'', "&apos;")
 }
 

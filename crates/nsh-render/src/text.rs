@@ -26,11 +26,9 @@ use skia_safe::{
     },
 };
 
-use unicode_properties::{EmojiStatus, UnicodeEmoji};
-use unicode_segmentation::UnicodeSegmentation;
-
 use crate::{
     bounds::{GLYPH_REACH, SIGMA_REACH},
+    emoji,
     fonts::{FontRegistry, FontSet, WGHT},
     hash::Fnv,
 };
@@ -576,13 +574,16 @@ fn fallback_warning(
     if !enabled || once.swap(true, Ordering::Relaxed) {
         return None;
     }
+    let advice = emoji::emoji_font_advice(first);
     let line = if system_draws() {
+        let advice = advice.unwrap_or("Register a font to get the same result on every machine.");
         format!(
-            "warning: some text uses characters no registered font has (first: \"{first}\"); drawing them with this machine's fonts. Register a font to get the same result on every machine."
+            "warning: some text uses characters no registered font has (first: \"{first}\"); drawing them with this machine's fonts. {advice}"
         )
     } else {
+        let advice = advice.unwrap_or("Register a font that has it.");
         format!(
-            "warning: no font on this machine has the character \"{first}\" (U+{:04X}); it is drawn as a box. Register a font that has it.",
+            "warning: no font on this machine has the character \"{first}\" (U+{:04X}); it is drawn as a box. {advice}",
             u32::from(first)
         )
     };
@@ -642,32 +643,12 @@ fn build_paragraph(fonts: &FontSet, spec: &ParagraphSpec) -> Paragraph {
     builder.build()
 }
 
-// why: Unicode draws a character in colour when U+FE0F follows it or its Emoji_Presentation is Yes.
-fn is_emoji(cluster: &str) -> bool {
-    use EmojiStatus::*;
-    !cluster.contains('\u{FE0E}')
-        && cluster.chars().any(|c| {
-            c == '\u{FE0F}'
-                || matches!(
-                    c.emoji_status(),
-                    EmojiPresentation
-                        | EmojiPresentationAndModifierBase
-                        | EmojiPresentationAndEmojiComponent
-                        | EmojiPresentationAndModifierAndEmojiComponent
-                )
-        })
-}
-
 fn add_text(builder: &mut ParagraphBuilder, text: &str, emoji: Option<&TextStyle>) {
-    let Some(emoji) = emoji.filter(|_| !text.is_ascii()) else {
+    let Some(emoji) = emoji else {
         builder.add_text(text);
         return;
     };
-    let mut rest = text;
-    while let Some(first) = rest.graphemes(true).next() {
-        let coloured = is_emoji(first);
-        let same = rest.graphemes(true).take_while(|cluster| is_emoji(cluster) == coloured);
-        let (run, after) = rest.split_at(same.map(str::len).sum());
+    for (coloured, run) in emoji::runs(text) {
         if coloured {
             builder.push_style(emoji);
             builder.add_text(run);
@@ -675,7 +656,6 @@ fn add_text(builder: &mut ParagraphBuilder, text: &str, emoji: Option<&TextStyle
         } else {
             builder.add_text(run);
         }
-        rest = after;
     }
 }
 
@@ -1312,6 +1292,20 @@ mod tests {
         let line = fallback_warning(true, &once, '漢', || true).expect("the first line is printed");
         assert!(line.contains("drawing them with this machine's fonts"), "{line}");
         assert!(fallback_warning(true, &once, '\u{1F600}', || true).is_none(), "one line per process");
+    }
+
+    #[test]
+    fn the_fallback_warning_for_an_emoji_names_the_command_that_adds_an_emoji_font() {
+        const COMMAND: &str = "supermotion fonts add \"Noto Color Emoji\"";
+        for emoji in ['\u{1F600}', '\u{263A}', '\u{1F1EF}', '\u{20E3}'] {
+            for installed in [true, false] {
+                let line = fallback_warning(true, &AtomicBool::new(false), emoji, || installed).expect("a line");
+                assert!(line.contains(COMMAND), "{line}");
+                assert!(line.contains("import \"./fonts/NotoColorEmoji-400.ttf\""), "{line}");
+            }
+        }
+        let line = fallback_warning(true, &AtomicBool::new(false), '漢', || true).expect("a line");
+        assert!(!line.contains("Emoji"), "{line}");
     }
 
     #[test]

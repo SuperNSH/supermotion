@@ -3,6 +3,7 @@ mod bounds;
 mod canvas;
 mod data_uri;
 mod decode;
+mod emoji;
 mod error;
 mod fonts;
 mod gpu;
@@ -25,6 +26,7 @@ mod text;
 
 pub use canvas::rasterize_svg;
 pub use data_uri::decode_data_uri;
+pub use emoji::emoji_font_advice;
 pub use error::{RenderError, code};
 pub use fonts::{DEFAULT_FONT_FAMILY, FontRegistry, SERIF_FONT_FAMILY, TextOutline, bundled_font_files};
 pub use gpu::{Gpu, NO_ADAPTER, Picture, RenderedFrame};

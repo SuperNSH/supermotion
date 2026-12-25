@@ -12,12 +12,17 @@ struct Picture {
 }
 
 fn still(name: &str, props: Value, frame: u32) -> Picture {
+    still_with(Renderer::Auto, name, props, frame)
+}
+
+fn still_with(renderer: Renderer, name: &str, props: Value, frame: u32) -> Picture {
     let dir = tempfile::tempdir().expect("a temp dir");
     let out = dir.path().join("text.png");
     let entry = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/text").join(name);
     let mut job = StillJob::new(entry, &out);
     job.props = Some(props);
     job.frame = frame;
+    job.renderer = renderer;
     render_still(&job).expect("the still renders");
     let decoder = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(&out).expect("the still")));
     let mut reader = decoder.read_info().expect("a PNG");
@@ -708,4 +713,33 @@ fn a_centred_text_box_is_notched_on_both_sides_of_a_short_line() {
     let (long, short) = (span(45), span(160));
     assert!(short.0 > long.0 + 60 && short.1 + 60 < long.1, "rows span {long:?} and {short:?}");
     assert!((short.0 - long.0).abs_diff(long.1 - short.1) <= 2, "the notches differ: {long:?} {short:?}");
+}
+
+#[test]
+fn a_registered_emoji_font_colours_the_emoji_everywhere_text_is_drawn() {
+    const FACE: [bool; 3] = [true, false, false];
+    const HEART: [bool; 3] = [false, false, true];
+    const FLAG: [bool; 3] = [true, false, true];
+    const THUMB: [bool; 3] = [false, true, true];
+    let everywhere = [FACE, HEART, FLAG, THUMB];
+    let renderers =
+        if crate::glossy::have_gpu() { vec![Renderer::Cpu, Renderer::Gpu] } else { vec![Renderer::Cpu] };
+    for renderer in renderers {
+        for (place, emoji) in [
+            ("Text", &everywhere[..]),
+            ("MotionText", &everywhere[..]),
+            ("Typewriter", &everywhere[..]),
+            ("Captions", &everywhere[..]),
+            ("Canvas", &everywhere[..]),
+            ("Svg", &everywhere[..2]),
+            ("Sprite3D", &everywhere[..2]),
+        ] {
+            let picture = still_with(renderer, "emoji.tsx", json!({ "place": place }), 60);
+            for wanted in emoji {
+                let is = |pixel: &&[u8]| (0..3).all(|at| if wanted[at] { pixel[at] > 190 } else { pixel[at] < 40 });
+                let count = picture.pixels.chunks(4).filter(is).count();
+                assert!(count > 100, "{place} on {renderer:?}: {count} pixels of {wanted:?}");
+            }
+        }
+    }
 }

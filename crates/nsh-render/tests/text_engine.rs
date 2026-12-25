@@ -673,7 +673,6 @@ fn a_view_with_a_baseline_of_its_own_puts_it_on_the_lines() {
 }
 
 const TINY_EMOJI: &[u8] = include_bytes!("../../supermotion/tests/fixtures/fonts/TinyEmoji.ttf");
-#[cfg(target_os = "macos")]
 const TINY_EMOJI_ONE: &[u8] = include_bytes!("../../supermotion/tests/fixtures/fonts/TinyEmojiOne.ttf");
 
 const WHITE: [u8; 4] = [255, 255, 255, 255];
@@ -714,4 +713,12 @@ fn a_registered_colour_font_draws_the_emoji_and_leaves_the_plain_symbols_to_the_
 #[test]
 fn a_colour_font_in_the_newer_format_draws_the_same_emoji() {
     assert_emoji_colours(TINY_EMOJI_ONE);
+}
+
+#[test]
+fn an_emoji_that_is_only_a_colour_picture_has_no_outline_and_says_so() {
+    let registry = registry_of(&[TINY_EMOJI_ONE]);
+    let error = registry.text_outline(" \u{1F600}", "Tiny Emoji One", 400, 100.0).expect_err("no outline");
+    assert!(error.contains('\u{1F600}') && error.contains("Tiny Emoji One holds colour pictures"), "{error}");
+    assert!(registry.text_outline(" ", "Tiny Emoji One", 400, 100.0).is_ok(), "a space needs no outline");
 }
