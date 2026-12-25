@@ -218,7 +218,7 @@ function Rip() {
       <Scene3D width={1280} height={720} camera={{ position: [2.2, 2.2, 5], target: [0, 1.2, 0], fov: 45 }} environment="studio">
         <Light type="directional" position={[3, 6, 4]} intensity={1.4} />
         <Mesh geometry="plane" args={[60, 60]} rotation={[-90, 0, 0]} material={{ color: "#1e293b", roughness: 0.9 }} />
-        <Mesh geometry="box" args={[1.7, 0.1, 0.1]} baked={() => hall.transform("puller", 0, frame())} material={{ color: "#64748b" }} />
+        <Mesh geometry="box" baked={() => hall.transform("puller", 0, frame())} material={{ color: "#64748b" }} />
         <CustomMesh3D
           positions={() => hall.points("banner", frame())}
           indices={hall.indices("banner.faces")}
@@ -243,7 +243,7 @@ function Soft() {
       <Scene3D width={1280} height={720} camera={{ position: [0, 2.4, 7], target: [0, 1.3, 0], fov: 45 }} environment="studio">
         <Light type="directional" position={[3, 6, 4]} intensity={1.4} />
         <Mesh geometry="plane" args={[60, 60]} rotation={[-90, 0, 0]} material={{ color: "#1e293b", roughness: 0.9 }} />
-        <Mesh geometry="box" args={[2.5, 0.06, 0.06]} baked={() => room.transform("rod", 0, frame())} material={{ color: "#64748b" }} />
+        <Mesh geometry="box" baked={() => room.transform("rod", 0, frame())} material={{ color: "#64748b" }} />
         <CustomMesh3D
           positions={() => room.points("curtain", frame())}
           indices={room.indices("curtain.faces")}
