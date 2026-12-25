@@ -56,7 +56,7 @@ fn a_light_behind_the_camera_or_far_off_screen_adds_nothing() -> Result<()> {
 
 #[test]
 fn rays_without_a_backdrop_or_with_a_bad_value_are_refused() {
-    let refused = |fields: &str| picture(fields, 1).err().map(|error| error.message().to_owned()).unwrap_or_default();
+    let refused = |fields: &str| scene(fields).err().map(|error| error.message().to_owned()).unwrap_or_default();
     let bare = refused(r#""godRays":{"position":[0,0,-20]},"#);
     assert!(bare.contains("godRays needs a background colour or background=\"environment\""), "{bare}");
     let coarse = refused(r#""background":[0,0,0,1],"godRays":{"position":[0,0,-20],"samples":0},"#);

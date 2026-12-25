@@ -68,7 +68,7 @@ fn squeeze_makes_the_blur_tall_and_narrow() -> Result<()> {
 
 #[test]
 fn a_bad_aperture_shape_is_refused() {
-    let refused = |shape: &str| picture(shape, 1).err().map(|error| error.message().to_owned()).unwrap_or_default();
+    let refused = |shape: &str| scene(shape).err().map(|error| error.message().to_owned()).unwrap_or_default();
     for shape in [r#","blades":2"#, r#","blades":17"#, r#","squeeze":0.5"#] {
         let message = refused(shape);
         assert!(message.contains("dof "), "{shape}: {message}");

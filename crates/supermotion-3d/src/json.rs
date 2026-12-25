@@ -144,6 +144,10 @@ pub fn parse_scene(json: &str, assets: &mut dyn Assets) -> Result<Scene> {
         output: output(root.get("output")).map_err(scene_error)?,
         ..Scene::default()
     };
+    scene.check_sky()?;
+    if let Some(dof) = &scene.dof {
+        dof.check()?;
+    }
     if let Some(lights) = root.get("lights").and_then(Value::as_array) {
         scene.lights = lights
             .iter()
