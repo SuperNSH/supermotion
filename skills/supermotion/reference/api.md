@@ -127,6 +127,7 @@ Types: `AbsoluteFillProps`, `AnimatedImageProps`, `AnimatedNode`, `AudioProps`, 
 
 - supermotion components take `style={() => ({ ... })}` (`StyleProp`). Raw `nsh` `View` ignores both a function style and accessor values inside a style object (`left: () => n` renders at `0`), so fade, move or grow a plain `View` by wrapping it in an `AbsoluteFill` with a function style. `<Text>` accepts a function child (`{() => String(frame())}`) even though its type says `string`.
 - `backgroundImage` parses `linear-gradient(...)` and `radial-gradient(...)` without an explicit size (`ellipse at 50% 50%`, `circle at 20% 80%`, `farthest-corner at ...`). `ellipse 1200px 700px at ...` and `circle 300px at ...` silently draw nothing; size the box and use a plain `circle` gradient.
+- `backgroundClip: "text"` on a `<Text>` paints its `backgroundColor` and `backgroundImage` only inside its letters; add `color: "transparent"` to see them. The gradient spans the `<Text>` box, so `alignSelf: "flex-start"` fits it to the words. A `textShadow` paints over the fill. On a `<View>` it has no effect.
 
 ## Generator Timeline (`makeTimeline`, `useTimeline`, `Tl`)
 

@@ -373,6 +373,14 @@ pub struct TextItem {
     pub opacity: f32,
     pub center_y: bool,
     pub outline: Option<TextOutline>,
+    pub fill: Option<Arc<TextFill>>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TextFill {
+    pub rect: Rect,
+    pub radii: Radii,
+    pub paints: Vec<Paint>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -391,6 +399,7 @@ impl std::fmt::Debug for TextItem {
             .field("color", &self.color)
             .field("opacity", &self.opacity)
             .field("outline", &self.outline)
+            .field("fill", &self.fill)
             .finish_non_exhaustive()
     }
 }
@@ -932,6 +941,15 @@ fn hash_item(h: &mut HashWriter, item: &DisplayItem) {
             if let Some(outline) = text.outline {
                 h.f32(outline.line_width);
                 h.rgba(outline.color);
+            }
+            if let Some(fill) = &text.fill {
+                h.u8(1);
+                h.rect(fill.rect);
+                h.radii(fill.radii);
+                h.u32(fill.paints.len() as u32);
+                for paint in &fill.paints {
+                    hash_paint(h, paint);
+                }
             }
             hash_attributed(h, &text.text);
             let layout = text.layout.downcast::<ParagraphLayout>();
@@ -1722,6 +1740,7 @@ mod tests {
             opacity: 1.0,
             center_y: false,
             outline: None,
+            fill: None,
         }));
         list
     }
@@ -1841,6 +1860,7 @@ mod tests {
                 opacity: 1.0,
                 center_y: false,
                 outline: None,
+                fill: None,
             }));
             list.hash()
         };

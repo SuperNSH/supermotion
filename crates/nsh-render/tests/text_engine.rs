@@ -564,6 +564,7 @@ fn drawn_ink(registry: &Arc<FontRegistry>, engine: &SkiaTextEngine, weight: u16,
         opacity: 1.0,
         center_y: false,
         outline: None,
+        fill: None,
     }));
     list.set_fonts(registry.version());
     let mut frame = vec![0; 300 * 120 * 4];

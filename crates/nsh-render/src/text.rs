@@ -411,6 +411,16 @@ impl ParagraphSpec {
         }
     }
 
+    pub(crate) fn glyph_mask(&self) -> Self {
+        let mut mask = self.clone();
+        mask.shadow = None;
+        for run in &mut mask.runs {
+            run.style.color = if run.style.hidden { 0 } else { u32::MAX };
+            run.style.decoration_color = None;
+        }
+        mask
+    }
+
     pub(crate) fn with_ascents(mut self, ascents: &[f32]) -> Self {
         for (placeholder, ascent) in self.placeholders.iter_mut().zip(ascents) {
             placeholder.ascent = *ascent;
