@@ -406,6 +406,17 @@ fn frosted_thin_glass_over_nothing_stays_see_through_under_a_sky() -> Result<()>
 }
 
 #[test]
+fn solid_glass_over_nothing_stays_see_through_under_a_sky() -> Result<()> {
+    for shape in [primitive("sphere", &[1.0])?, primitive("box", &[2.0, 2.0, 0.4])?] {
+        let body = object(shape, Mat4::IDENTITY, glass(1.0));
+        let scene = under_sky(traced(vec![body], 256, 2), vec![Vec3::ONE; 8], 4, 2)?;
+        let alpha = pixel(&render(&scene, 17, 17, 4)?, 8, 8)[3];
+        assert!((4..40).contains(&alpha), "only the reflection covers: {alpha}");
+    }
+    Ok(())
+}
+
+#[test]
 fn a_solid_glass_ball_turns_the_view_behind_it_around() -> Result<()> {
     let half = |x: f32, color: Vec3| plane(4.0, Mat4::from_translation(Vec3::new(x, 0.0, -3.0)), emitter(color));
     let ball = object(primitive("sphere", &[1.0])?, Mat4::IDENTITY, glass(2.0));
@@ -547,6 +558,94 @@ fn denoise_brings_a_grainy_frame_closer_to_the_converged_one() -> Result<()> {
     assert_eq!(smooth, render(&scene, 64, 48, 1)?);
     let (before, after) = (error_against(&grainy, &reference), error_against(&smooth, &reference));
     assert!(after < before * 0.7, "grain {before}, denoised {after}");
+    Ok(())
+}
+
+fn mean_and_spread(image: &Image, channel: usize) -> (f32, f32) {
+    let (side, inner) = (image.width as usize, image.width as usize / 4..image.width as usize * 3 / 4);
+    let values: Vec<f32> = inner
+        .clone()
+        .flat_map(|y| inner.clone().map(move |x| (y * side + x) * 4 + channel))
+        .map(|at| f32::from(image.rgba[at]))
+        .collect();
+    let mean = values.iter().sum::<f32>() / values.len() as f32;
+    (mean, (values.iter().map(|value| (value - mean).powi(2)).sum::<f32>() / values.len() as f32).sqrt())
+}
+
+#[test]
+fn denoise_smooths_what_the_view_passes_through() -> Result<()> {
+    let faded = |opacity: f32| {
+        let mut material = lambert(0.8);
+        material.color.w = opacity;
+        material
+    };
+    let mut frosted = glass(0.0);
+    frosted.roughness = 0.5;
+    let mut milky = glass(0.0);
+    milky.transmission = 0.7;
+    let cases =
+        [("half", faded(0.5)), ("faint", faded(0.05)), ("clear", glass(0.0)), ("frosted", frosted), ("milky", milky)];
+    for (name, material) in cases {
+        for background in [None, Some(Vec4::new(0.05, 0.1, 0.4, 1.0))] {
+            let square = plane(8.0, Mat4::IDENTITY, material.clone())?;
+            let mut scene = under_sky(traced(vec![square], 32, 2), vec![Vec3::splat(0.8); 8], 4, 2)?;
+            scene.background = background;
+            let grainy = render(&scene, 64, 64, 4)?;
+            if let Some(settings) = &mut scene.path {
+                settings.denoise = true;
+            }
+            let smooth = render(&scene, 64, 64, 4)?;
+            assert_eq!(smooth, render(&scene, 64, 64, 1)?);
+            let channel = if background.is_some() { 0 } else { 3 };
+            let ((mean, before), (kept, after)) =
+                (mean_and_spread(&grainy, channel), mean_and_spread(&smooth, channel));
+            let what = format!("{name} over {background:?}: spread {before} to {after}, mean {mean} to {kept}");
+            assert!(before > 3.0 && after < before * 0.2, "{what}");
+            assert!((mean - kept).abs() < 3.0, "{what}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn denoise_smooths_frosted_glass_and_keeps_the_backdrop_sharp_behind_clear_glass() -> Result<()> {
+    let row: Vec<Vec3> = (0..256).map(|x| if x % 8 < 4 { Vec3::splat(0.1) } else { Vec3::splat(0.6) }).collect();
+    let (_, grainy) = mean_and_spread(&behind_glass(&row, 0.5, false)?, 0);
+    let (_, smooth) = mean_and_spread(&behind_glass(&row, 0.5, true)?, 0);
+    assert!(grainy > 8.0 && smooth < grainy * 0.3, "frosted: {grainy} to {smooth}");
+    let (_, stripes) = mean_and_spread(&behind_glass(&row, 0.0, false)?, 0);
+    let (_, kept) = mean_and_spread(&behind_glass(&row, 0.0, true)?, 0);
+    assert!(stripes > 30.0 && kept > stripes * 0.95, "clear: {stripes} to {kept}");
+    Ok(())
+}
+
+fn behind_glass(row: &[Vec3], roughness: f32, denoise: bool) -> Result<Image> {
+    let mut pane = glass(0.0);
+    pane.roughness = roughness;
+    let pane = plane(8.0, Mat4::IDENTITY, pane)?;
+    let mut scene = under_sky(traced(vec![pane], 32, 2), row.repeat(128), row.len() as u32, 128)?;
+    scene.background_environment = true;
+    if let Some(settings) = &mut scene.path {
+        settings.denoise = denoise;
+    }
+    render(&scene, 64, 64, 4)
+}
+
+#[test]
+fn denoise_leaves_the_edge_of_a_solid_shape_over_nothing_alone() -> Result<()> {
+    let square = plane(2.0, Mat4::from_rotation_z(0.3), lambert(0.8))?;
+    let mut scene = under_sky(traced(vec![square], 32, 2), vec![Vec3::ONE; 8], 4, 2)?;
+    let plain = render(&scene, 64, 64, 4)?;
+    if let Some(settings) = &mut scene.path {
+        settings.denoise = true;
+    }
+    let denoised = render(&scene, 64, 64, 4)?;
+    let edge = plain.rgba.iter().skip(3).step_by(4).filter(|&&alpha| alpha > 0 && alpha < 255).count();
+    assert!(edge > 50, "the edge crosses pixels: {edge}");
+    for (index, (a, b)) in plain.rgba.as_chunks::<4>().0.iter().zip(denoised.rgba.as_chunks::<4>().0).enumerate() {
+        assert_eq!(a[3], b[3], "coverage at {index}");
+        assert!(b[3] == 0 || a[0].abs_diff(b[0]) < 24, "light at {index}: {a:?} {b:?}");
+    }
     Ok(())
 }
 
@@ -707,6 +806,37 @@ fn a_flat_slab_passes_the_same_light_with_and_without_caustics() -> Result<()> {
         let (straight, traced) = (seen(false)?, seen(true)?);
         assert!(straight > 0.1 && (traced - straight).abs() < straight * 0.1, "{kind:?}: {straight} {traced}");
     }
+    Ok(())
+}
+
+#[test]
+fn glass_cut_into_touching_pieces_passes_the_same_caustic_light_as_one_piece() -> Result<()> {
+    let slab = |x: [f32; 2], z: [f32; 2]| -> Result<Object> {
+        let at = Vec3::new((x[0] + x[1]) * 0.5, 2.0, (z[0] + z[1]) * 0.5);
+        let size = [x[1] - x[0], 0.1, z[1] - z[0]];
+        Ok(object(primitive("box", &size)?, Mat4::from_translation(at), glass(0.1)))
+    };
+    let cuts: Vec<f32> =
+        (0..8).flat_map(|cut| [cut as f32 * 0.5 - 2.0, cut as f32 * 0.5 - 1.92]).chain([2.0]).collect();
+    let mut pieces = Vec::new();
+    for x in cuts.windows(2) {
+        for z in cuts.windows(2) {
+            pieces.push(slab([x[0], x[1]], [z[0], z[1]])?);
+        }
+    }
+    let lit = |body: Vec<Object>| -> Result<(f32, f32)> {
+        let mut scene = over_floor(slab([-2.0, 2.0], [-2.0, 2.0])?, true)?;
+        scene.objects.pop();
+        scene.objects.extend(body);
+        scene.camera.position = Vec3::new(0.0, 1.5, 0.01);
+        scene.camera.fov_y_degrees = 60.0;
+        let image = render(&scene, 64, 64, 4)?;
+        assert_eq!(image, render(&scene, 64, 64, 1)?);
+        Ok(mean_and_spread(&image, 0))
+    };
+    let ((whole, even), (cut, blotched)) = (lit(vec![slab([-2.0, 2.0], [-2.0, 2.0])?])?, lit(pieces)?);
+    let what = format!("whole {whole} spread {even}, cut {cut} spread {blotched}");
+    assert!((whole - cut).abs() < whole * 0.1 && blotched < even * 2.0, "{what}");
     Ok(())
 }
 

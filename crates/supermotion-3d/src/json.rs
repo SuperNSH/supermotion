@@ -18,6 +18,7 @@ use crate::geometry;
 use crate::ik::{LookAt, Reach};
 use crate::lut::Lut3D;
 use crate::model::{Bind, ClipLayer, ModelAsset, Posing, Selector, unknown_name};
+use crate::path;
 use crate::procedural::{self, Kind, Procedural};
 use crate::scene::{
     AlphaMode, Blending, Bloom, Camera, Dof, Environment, Fog, GodRays, Instance, LensBend, Light, LightKind,
@@ -185,7 +186,11 @@ pub fn parse_scene(json: &str, assets: &mut dyn Assets) -> Result<Scene> {
     if let Some(objects) = root.get("objects").and_then(Value::as_array) {
         scene.objects.reserve(objects.len());
         for (index, value) in objects.iter().enumerate() {
+            let start = scene.objects.len();
             drawables(value, index, assets, &mut scene.objects)?;
+            if scene.traced_path().is_some() {
+                path::check_objects(&scene.objects[start..], Some(component_of(object(value, "object")?)))?;
+            }
             let id = object_id(value).map_err(scene_error)?;
             scene.object_ids.resize(scene.objects.len(), id);
             model_lights(value, assets, &mut scene.lights)
@@ -340,10 +345,9 @@ fn clip_layer(value: &Value) -> Result<ClipLayer<'_>> {
 
 const MAX_EDGE_SEGMENTS: usize = 16_384;
 
-fn drawables(value: &Value, index: usize, assets: &mut dyn Assets, out: &mut Vec<Object>) -> Result<()> {
-    let fields = object(value, "object")?;
+fn component_of(fields: &Map<String, Value>) -> &str {
     let kind_name = fields.get("kind").and_then(Value::as_str);
-    let component = fields.get("component").and_then(Value::as_str).unwrap_or(match kind_name {
+    fields.get("component").and_then(Value::as_str).unwrap_or(match kind_name {
         Some("points") => "Points3D",
         Some("sprite") => "Sprite3D",
         Some("reflector") => "Reflector3D",
@@ -353,7 +357,12 @@ fn drawables(value: &Value, index: usize, assets: &mut dyn Assets, out: &mut Vec
         Some("line") => "Line3D",
         Some("lineSegments") => "LineSegments3D",
         _ => "Mesh",
-    });
+    })
+}
+
+fn drawables(value: &Value, index: usize, assets: &mut dyn Assets, out: &mut Vec<Object>) -> Result<()> {
+    let fields = object(value, "object")?;
+    let component = component_of(fields);
     let fail = |error: Error| Error::new(format!("{component}: {}", error.message()));
     let cast = flag(fields.get("castShadow"), "castShadow", true).map_err(fail)?;
     let receive = flag(fields.get("receiveShadow"), "receiveShadow", true).map_err(fail)?;
@@ -3614,6 +3623,26 @@ mod tests {
         assert_eq!(tone_mapping(Some(&serde_json::json!("agx")))?, ToneMapping::AgX);
         let message = tone_mapping(Some(&serde_json::json!("filmic"))).err().map(|error| error.message().to_owned());
         assert_eq!(message.as_deref(), Some("toneMapping must be aces, neutral, agx or linear, not \"filmic\""));
+        Ok(())
+    }
+
+    #[test]
+    fn path_mode_refuses_an_object_under_the_name_of_its_component() -> Result<()> {
+        let parse = |quality: &str, object: &str| {
+            let json = format!(r#"{{{SCENE_HEAD}{quality},"objects":[{{{object},"matrix":{IDENTITY_M}}}]}}"#);
+            parse_scene(&json, &mut StubAssets)
+        };
+        let segments = r#""kind":"lineSegments","component":"GridHelper3D","segments":[0,0,0,1,0,0]"#;
+        for (object, name) in [
+            (segments, "GridHelper3D"),
+            (r#""kind":"edges","geometry":"box""#, "Edges3D"),
+            (r#""kind":"sprite""#, "Sprite3D"),
+        ] {
+            let error = parse(r#","quality":{"mode":"path"}"#, object).expect_err(name);
+            assert_eq!(error.message(), format!("Scene3D: path mode does not draw {name}"));
+            parse("", object)?;
+            parse(r#","quality":{"mode":"path"},"output":"normal""#, object)?;
+        }
         Ok(())
     }
 

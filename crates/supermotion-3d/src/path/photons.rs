@@ -58,7 +58,10 @@ impl Photons {
     pub(super) fn trace(tracer: &Tracer, seed: u32, threads: usize) -> Option<Self> {
         let casters = casters(tracer);
         let surface: f32 = casters.iter().map(|caster| caster.radius * caster.radius).sum();
-        let radius = casters.iter().map(|caster| caster.radius).reduce(f32::min)? * RADIUS_SHARE;
+        if casters.is_empty() {
+            return None;
+        }
+        let radius = surface.sqrt() * RADIUS_SHARE;
         let [low, high] = tracer.world.parts.iter().fold([Vec3::INFINITY, Vec3::NEG_INFINITY], |[low, high], part| {
             [low.min(part.bounds[0]), high.max(part.bounds[1])]
         });

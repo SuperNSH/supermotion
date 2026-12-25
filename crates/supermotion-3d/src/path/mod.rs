@@ -7,7 +7,7 @@ use std::f32::consts::{PI, TAU};
 use glam::{Vec2, Vec3};
 
 use bvh::{Bvh, Hit, Ray};
-use denoise::{Guide, Pixel};
+use denoise::{Guide, Pixel, Seen};
 use photons::Photons;
 
 use crate::error::{Error, Result};
@@ -26,9 +26,12 @@ pub(crate) type Backdrop<'a> = &'a (dyn Fn(Vec3) -> Option<(Vec3, f32)> + Sync);
 
 type Leg = (Ray, f32, f32);
 
+fn refuse(what: &str) -> Result<()> {
+    Err(Error::new(format!("Scene3D: path mode does not draw {what}")))
+}
+
 pub(crate) fn check(scene: &Scene, settings: PathTrace) -> Result<()> {
     settings.check()?;
-    let refuse = |what: &str| Err(Error::new(format!("Scene3D: path mode does not draw {what}")));
     if scene.fog.is_some_and(|fog| fog.is_active()) {
         return refuse("fog");
     }
@@ -44,13 +47,17 @@ pub(crate) fn check(scene: &Scene, settings: PathTrace) -> Result<()> {
     if scene.ssao.is_some_and(|ssao| ssao.intensity > 0.0) {
         return refuse("ssao; it traces its own contact shading");
     }
-    for object in &scene.objects {
+    check_objects(&scene.objects, None)
+}
+
+pub(crate) fn check_objects(objects: &[Object], component: Option<&str>) -> Result<()> {
+    for object in objects {
         let material = match object {
             Object::Mesh { material, .. } | Object::InstancedMesh { material, .. } => material,
-            Object::Line { .. } => return refuse("Line3D"),
-            Object::LineSegments { .. } => return refuse("LineSegments3D"),
-            Object::Points { .. } => return refuse("Points3D"),
-            Object::Sprite { .. } => return refuse("Sprite3D"),
+            Object::Line { .. } => return refuse(component.unwrap_or("Line3D")),
+            Object::LineSegments { .. } => return refuse(component.unwrap_or("LineSegments3D")),
+            Object::Points { .. } => return refuse(component.unwrap_or("Points3D")),
+            Object::Sprite { .. } => return refuse(component.unwrap_or("Sprite3D")),
             Object::Reflector { .. } => return refuse("Reflector3D; use a metal plane"),
             Object::ContactShadows { .. } => return refuse("ContactShadows3D"),
             Object::Volume(_) => return refuse("Volume3D"),
@@ -131,8 +138,8 @@ impl<'a> Tracer<'a> {
                         let ndc = Vec2::new(at.x / size.0 as f32 * 2.0 - 1.0, 1.0 - at.y / size.1 as f32 * 2.0);
                         let legs = lens.legs(ndc, &mut random).into_iter().flatten();
                         let traced = self.path(legs, settings.bounces, &mut guide, &mut random);
-                        guide.observe(traced.map_or(Vec3::ZERO, |(light, _)| light));
                         if let Some((light, coverage)) = traced {
+                            guide.observe(light, coverage);
                             sum = [sum[0] + light.x, sum[1] + light.y, sum[2] + light.z, sum[3] + coverage];
                         }
                     }
@@ -161,10 +168,11 @@ impl<'a> Tracer<'a> {
         let mut arrival = Arrival::Camera;
         let (mut scattered, mut interfaces) = (0, 0);
         let mut primary = true;
-        let (mut bent, mut transmitted) = (false, true);
+        let mut transmitted = true;
         let (mut focused, mut travelled) = (false, 0.0);
+        let (mut veil, mut frosted) = (None, false);
         loop {
-            let hit = self.visible(&ray, near, reach, primary, random);
+            let hit = self.nearest(&ray, near, reach, primary, random);
             let far = hit.as_ref().map_or(reach, |point| point.t);
             light += throughput * self.rect_lights(&ray, near, far, arrival, focused && self.photons.is_some());
             let Some(point) = hit else {
@@ -172,22 +180,28 @@ impl<'a> Tracer<'a> {
                     (ray, near, reach) = next;
                     continue;
                 }
-                if transmitted
-                    && interfaces > 0
-                    && let Some((color, coverage)) = (self.backdrop)(ray.direction)
-                {
+                let behind = if transmitted && interfaces > 0 { (self.backdrop)(ray.direction) } else { None };
+                if transmitted && let Some(veil) = veil {
+                    guide.veil(veil, behind, frosted);
+                }
+                if let Some((color, coverage)) = behind {
                     return Some((light + throughput * color, coverage));
                 }
-                if primary {
+                if transmitted {
                     return (light != Vec3::ZERO).then_some((light, 1.0));
-                }
-                if bent && self.lighting.sky_is_dark() && scattered == 0 && light == Vec3::ZERO {
-                    return None;
                 }
                 light += throughput * self.lighting.sky_radiance(ray.direction);
                 light += fill * self.lighting.matte_fill(ray.direction);
                 return Some((light, 1.0));
             };
+            if point.faded || (point.transmission > 0.0 && transmitted) {
+                veil.get_or_insert_with(|| Seen::new(&point, travelled + point.t));
+                frosted |= !point.faded && point.frost > 0.0;
+            }
+            if point.faded {
+                near = point.t;
+                continue;
+            }
             if point.back && point.solid {
                 let absorbed = attenuation(point.material, point.t);
                 throughput *= absorbed;
@@ -227,14 +241,13 @@ impl<'a> Tracer<'a> {
                         };
                         travelled += point.t;
                         ray = next;
-                        bent |= crossed;
                         focused |= crossed && point.solid && scattered > 0;
                         transmitted &= crossed || (point.solid && point.back);
                     }
                 }
             } else {
                 if scattered == 0 {
-                    guide.surface(&point, travelled + point.t);
+                    guide.solid(Seen::new(&point, travelled + point.t));
                 }
                 focused = false;
                 if scattered == bounces {
@@ -337,6 +350,16 @@ impl<'a> Tracer<'a> {
 
     fn visible(&self, ray: &Ray, mut near: f32, far: f32, primary: bool, random: &mut Random) -> Option<Point<'a>> {
         loop {
+            let point = self.nearest(ray, near, far, primary, random)?;
+            if !point.faded {
+                return Some(point);
+            }
+            near = point.t;
+        }
+    }
+
+    fn nearest(&self, ray: &Ray, mut near: f32, far: f32, primary: bool, random: &mut Random) -> Option<Point<'a>> {
+        loop {
             let hit = self.bvh.closest(ray, near, far)?;
             if let Some(point) = self.point(ray, hit, primary, random) {
                 return Some(point);
@@ -371,12 +394,13 @@ impl<'a> Tracer<'a> {
             albedo *= texel.truncate();
             alpha *= texel.w;
         }
-        let through = match material.alpha_mode {
+        let faded = match material.alpha_mode {
             AlphaMode::Opaque => false,
-            AlphaMode::Mask { cutoff } => alpha < cutoff,
+            AlphaMode::Mask { cutoff } if alpha < cutoff => return None,
+            AlphaMode::Mask { .. } => false,
             AlphaMode::Auto | AlphaMode::Blend => alpha < 1.0 && random.next() >= alpha,
         };
-        if through {
+        if faded && alpha <= 0.0 {
             return None;
         }
         let facing = if back { -geometric } else { geometric };
@@ -393,6 +417,7 @@ impl<'a> Tracer<'a> {
             roughness: 1.0,
             material,
             t: hit.t,
+            faded,
             back,
             solid: material.transmission > 0.0 && material.thickness > 0.0,
             transmission: 0.0,
@@ -521,6 +546,7 @@ struct Point<'a> {
     roughness: f32,
     material: &'a Material,
     t: f32,
+    faded: bool,
     back: bool,
     solid: bool,
     transmission: f32,
