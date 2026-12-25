@@ -173,8 +173,22 @@ jobs:
           bin="$PWD/$BIN"
           work="$(mktemp -d)"
           "$bin" init "$work/demo"
-          "$bin" render "$work/demo/video.tsx" -o "$work/demo/out.mp4" --scale 0.25 --frames 0-9 --quiet
-          test -s "$work/demo/out.mp4"
+          "$bin" render "$work/demo/video.tsx" -o "$work/ffmpeg.mp4" --scale 0.5 --frames 0-9 --quiet
+          FFMPEG=nsh-no-ffmpeg FFPROBE=nsh-no-ffprobe \
+            "$bin" render "$work/demo/video.tsx" -o "$work/native.mp4" --encoder native --scale 0.5 --frames 0-9 --quiet
+          for encoder in ffmpeg native; do
+            report="$("$bin" inspect "$work/$encoder.mp4")"
+            echo "$report"
+            case "$report" in
+              *" 10 frames,"*) ;;
+              *) echo "expected 10 frames in $encoder.mp4" >&2; exit 1 ;;
+            esac
+          done
+          for workers in 1 4; do
+            "$bin" render examples/features/three.tsx --composition three --frames 150-153 --scale 0.25 --renderer cpu \
+              --concurrency "$workers" --frame-hashes "$work/$workers.txt" -o "$work/three.mp4" --quiet
+          done
+          cmp "$work/1.txt" "$work/4.txt"
       - name: Package (Unix)
         if: runner.os != 'Windows'
         shell: bash
