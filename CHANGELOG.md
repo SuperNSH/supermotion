@@ -18,6 +18,7 @@
 - `supermotion`: Paths and strokes: `usePathOffset`, `useRoundedPath` and `usePathBoolean`; taper, width profiles, gradients and arrowheads on strokes; `hatchPath`, `stampsAlong` and `roughenPath`.
 - `supermotion`: `useCsv`, `useTextFile` and `useKitLive`; `TerminalReplay` replays asciicast recordings.
 - `supermotion`: Sound: `eq`, `compress` and `reverb` on `<Audio>` and `<Video>`, and `visemes` and `mouthWeights` for mouth shapes from word times.
+- `supermotion`: `supermotion lipsync` writes mouth cues heard in a voice file, using a Rhubarb Lip Sync you install.
 - `supermotion`: `supermotion voice --align` takes word times from a transcriber, `maxSeconds` fits a long scene, and `render --subtitles LANG=FILE` adds switchable subtitle tracks.
 - `supermotion`: `capture --full-page` saves a whole web page, and `MapRoute points` with `parseGpx` draws a GPX route.
 - `supermotion`: `init` writes editor types, so a wrong prop is flagged; `init --types` writes them again.

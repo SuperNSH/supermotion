@@ -1173,9 +1173,7 @@ pub(crate) fn transcribe(request: &Transcription) -> Result<Transcribed, Error> 
     Ok(Transcribed { words: words.len(), engine: transcriber.name() })
 }
 
-fn heard_words(transcriber: &Transcriber, audio: &Path) -> Result<Vec<CaptionWord>, Error> {
-    let work = tempfile::tempdir().map_err(|error| Error::io("creating a temp dir", error))?;
-    let wav = work.path().join("audio.wav");
+fn mono_wav(audio: &Path, rate: u32, wav: &Path) -> Result<(), Error> {
     run(&Invocation {
         program: ffmpeg_binary(),
         args: vec![
@@ -1189,14 +1187,79 @@ fn heard_words(transcriber: &Transcriber, audio: &Path) -> Result<Vec<CaptionWor
             "-ac".to_owned(),
             "1".to_owned(),
             "-ar".to_owned(),
-            "16000".to_owned(),
+            rate.to_string(),
             "-c:a".to_owned(),
             "pcm_s16le".to_owned(),
-            text_of(&wav),
+            text_of(wav),
         ],
         stdin: None,
         env: Vec::new(),
-    })?;
+    })
+}
+
+/// Writes the mouth cues Rhubarb Lip Sync hears in `audio`, and returns how many there are.
+pub(crate) fn lipsync(audio: &Path, output: &Path) -> Result<usize, Error> {
+    if !audio.is_file() {
+        return Err(Error::invalid(format!("no audio file at {}", audio.display())));
+    }
+    if is_same_file(output, audio) {
+        return Err(Error::invalid(format!("-o {} is the recording; choose another output", output.display())));
+    }
+    let program = std::env::var("RHUBARB")
+        .ok()
+        .filter(|path| !path.is_empty())
+        .or_else(|| find_program("rhubarb").map(|path| text_of(&path)))
+        .ok_or_else(|| {
+            Error::invalid("rhubarb not found: install Rhubarb Lip Sync and put it on PATH, or set RHUBARB to its path")
+        })?;
+    let work = tempfile::tempdir().map_err(|error| Error::io("creating a temp dir", error))?;
+    // why: Rhubarb reads only WAV and Ogg Vorbis.
+    let wav = work.path().join("audio.wav");
+    mono_wav(audio, SAMPLE_RATE, &wav)?;
+    let heard = work.path().join("cues.json");
+    let mut args: Vec<String> = ["-f", "json", "-q", "-o"].map(str::to_owned).to_vec();
+    args.extend([text_of(&heard), text_of(&wav)]);
+    run(&Invocation { program, args, stdin: None, env: Vec::new() })?;
+    let text = std::fs::read_to_string(&heard).map_err(|error| Error::io("reading what rhubarb wrote", error))?;
+    let cues = mouth_cues(&text)?;
+    let file = json!({ "kind": "supermotion-mouth-cues", "version": 1, "cues": cues });
+    write_file(output, pretty(&file)?.as_bytes())?;
+    Ok(cues.len())
+}
+
+fn mouth_cues(rhubarb: &str) -> Result<Vec<Value>, Error> {
+    let unreadable = || Error::invalid("rhubarb wrote no list of mouth cues");
+    let value: Value = serde_json::from_str(rhubarb).map_err(|_| unreadable())?;
+    let mut cues: Vec<(i64, i64, &str)> = Vec::new();
+    for cue in value["mouthCues"].as_array().ok_or_else(unreadable)? {
+        let (Some(start), Some(end), Some(letter)) =
+            (cue["start"].as_f64(), cue["end"].as_f64(), cue["value"].as_str())
+        else {
+            return Err(unreadable());
+        };
+        let shape = match letter {
+            "A" => "closed",
+            "B" | "G" => "teeth",
+            "C" => "wide",
+            "D" | "H" => "open",
+            "E" | "F" => "round",
+            // why: X is silence, and a gap between cues already reads as rest.
+            "X" => continue,
+            other => return Err(Error::invalid(format!("rhubarb wrote an unknown mouth shape {other:?}"))),
+        };
+        let (from, to) = ((start * 1000.0).round() as i64, (end * 1000.0).round() as i64);
+        match cues.last_mut() {
+            Some(last) if last.2 == shape && last.1 == from => last.1 = to,
+            _ => cues.push((from, to, shape)),
+        }
+    }
+    Ok(cues.into_iter().map(|(from, to, shape)| json!({ "fromMs": from, "toMs": to, "shape": shape })).collect())
+}
+
+fn heard_words(transcriber: &Transcriber, audio: &Path) -> Result<Vec<CaptionWord>, Error> {
+    let work = tempfile::tempdir().map_err(|error| Error::io("creating a temp dir", error))?;
+    let wav = work.path().join("audio.wav");
+    mono_wav(audio, 16_000, &wav)?;
     let transcript = work.path().join("transcript.json");
     match transcriber {
         Transcriber::WhisperCpp { model } => run(&Invocation {

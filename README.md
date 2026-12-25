@@ -312,6 +312,10 @@ Synthesises a `.txt`, `.md` or `.json` script into one 48 kHz mono 16-bit WAV an
 
 Lists the voices of each speech engine found on this machine.
 
+### `supermotion lipsync AUDIO -o cues.json`
+
+Writes the mouth shapes heard in a voice file, for `mouthWeights`. It runs Rhubarb Lip Sync, which you install yourself (on `PATH`, or named in `RHUBARB`), after ffmpeg turns the file into a WAV. It suits English recordings only: Rhubarb's default recognizer understands English, and `lipsync` has no option for its `-r phonetic` recognizer. It was tested with a stand-in script, not with Rhubarb itself.
+
 ### `supermotion transcribe AUDIO -o captions.json|.srt|.vtt`
 
 Writes word-timed captions from an audio file with whisper.cpp (`whisper-cli`, with `--model PATH` to a ggml model), openai `whisper`, or `--command "tool {audio} {out}"`, which writes whisper-style JSON to `{out}`. `.json` keeps the words; `.srt` and `.vtt` write cues.

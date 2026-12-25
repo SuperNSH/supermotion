@@ -126,6 +126,18 @@ const weights = mouthWeights(cues, frame(), { fps, blend: 2 });
 
 Types: `MouthShape`, `VisemeCue`, `MouthWeights`, `MouthWeightsOptions`.
 
+For cues heard in the sound itself, run `supermotion lipsync vo.wav -o cues.json`. It runs [Rhubarb Lip Sync](https://github.com/DanielSWolf/rhubarb-lip-sync) (MIT), which you install yourself and put on `PATH` or name in `RHUBARB`; it also needs ffmpeg. A render never runs it.
+
+Use it for English recordings. Rhubarb's default recognizer understands only English and its README says to run it with `-r phonetic` for other languages; `lipsync` does not pass that flag and has no option for it.
+
+```tsx
+import lips from "./cues.json";
+
+const weights = mouthWeights(lips.cues as VisemeCue[], frame(), { fps });
+```
+
+Rhubarb's shapes become ours: A `closed`; B and G `teeth`; C `wide`; D and H `open`; E and F `round`; its pauses (X) are left out, so they read as `rest`.
+
 ## 3. Audio-Reactive Visuals & Mix Analysis
 
 Analysis hooks decode the first audio stream via `ffmpeg` (mono 22.05 kHz, max 20 min, up to 4 cached files per process) starting from file sample 0 at the component's local frame 0.
