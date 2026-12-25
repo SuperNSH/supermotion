@@ -236,8 +236,9 @@ Ctrl-C stops `render`, `still`, `frames` and `preview --video` between frames. I
 same way. The first Ctrl-C prints a hint; a second one exits at once. Ctrl-C in the terminal running `preview` (no
 `--video`) also closes the preview window.
 A Ctrl-C that arrives after the render has handed its last frame to ffmpeg does not stop it: the video
-finishes and is kept, unless ffmpeg stalls while finishing. A process killed with SIGKILL can leave an
-`out.partial-<pid>.mp4` behind; that file is safe to delete.
+finishes and is kept, unless ffmpeg stalls while finishing. A killed process (SIGKILL, `Stop-Process`) leaves its
+`out.partial-<pid>.mp4` behind. The next render to `out.mp4` removes it once that process is gone and the file has not
+changed for a minute.
 
 ### `supermotion still <entry> -o out.png|out.jpg|out.webp [--frame TIMES] [--scale F] [--crop x,y,w,h] [--ids] [--scope NAME]`
 

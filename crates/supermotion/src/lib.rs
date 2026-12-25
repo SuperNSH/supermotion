@@ -22,6 +22,7 @@ mod ignored;
 pub mod init;
 mod inspect;
 mod kit;
+mod leftovers;
 mod lottie;
 mod materialized;
 mod mcp;

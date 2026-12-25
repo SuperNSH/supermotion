@@ -1319,7 +1319,7 @@ fn run_pass(mut config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, 
             let (files, directory): (Vec<PathBuf>, Option<PathBuf>) = if segmented {
                 let parent = output.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or(Path::new("."));
                 let directory = tempfile::Builder::new()
-                    .prefix(".nsh-segments-")
+                    .prefix(&format!("{}{}-", crate::leftovers::SEGMENTS_PREFIX, std::process::id()))
                     .tempdir_in(parent)
                     .map_err(|error| Error::io("creating the segment directory", error))?
                     .keep();
@@ -3138,6 +3138,7 @@ impl Drop for PartialVideo {
 }
 
 pub fn partial_path(output: &Path) -> std::io::Result<PathBuf> {
+    crate::leftovers::sweep(output);
     let stem = output.file_stem().unwrap_or_default().to_os_string();
     let extension = output.extension().map(OsStr::to_os_string);
     let named = |suffix: &str| {
