@@ -16,8 +16,7 @@ impl Difference {
         Self {
             mean: distances().map(f64::from).sum::<f64>() / pixels,
             largest: distances().max().unwrap_or(0),
-            share_within_allowed: distances().filter(|&d| d <= ALLOWED_LEVELS).count() as f64
-                / pixels,
+            share_within_allowed: distances().filter(|&d| d <= ALLOWED_LEVELS).count() as f64 / pixels,
         }
     }
 

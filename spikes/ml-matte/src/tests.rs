@@ -31,6 +31,14 @@ fn first_matte(spec: &Spec, picture: &Picture) -> Vec<u8> {
 }
 
 #[test]
+fn a_difference_counts_every_level_and_the_share_within_four() {
+    let difference = Difference::between(&[0, 10, 20, 30], &[4, 15, 20, 30]);
+    assert_eq!((difference.mean, difference.largest), (2.25, 5));
+    assert_eq!(difference.share_within_allowed, 0.75);
+    assert!(!difference.passes());
+}
+
+#[test]
 fn both_runtimes_give_the_same_matte_within_the_bar() {
     for name in ["portrait", "wide", "room"] {
         let picture = Picture::named(name, 0).unwrap();

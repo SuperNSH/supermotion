@@ -20,9 +20,7 @@ impl Picture {
             "wide" => Ok(figure::draw(name, 896, 512, Some(frame))),
             "room" => Ok(figure::draw(name, 512, 512, None)),
             file if file.ends_with(".png") => Self::read(Path::new(file)),
-            other => {
-                Err(format!("no picture {other:?}: use portrait, wide, room or a .png file").into())
-            }
+            other => Err(format!("no picture {other:?}: use portrait, wide, room or a .png file").into()),
         }
     }
 
@@ -40,6 +38,7 @@ impl Picture {
         Ok(Self { name: path.display().to_string(), width, height, rgb, truth: None })
     }
 
+    #[cfg(any(feature = "rten", feature = "tract"))]
     pub fn planes(&self) -> Vec<f32> {
         (0..3)
             .flat_map(|channel| self.rgb.iter().skip(channel).step_by(3))
@@ -76,7 +75,9 @@ fn grey(levels: &[u8]) -> Vec<u8> {
 }
 
 fn over(rgb: &[u8], matte: &[u8], backdrop: [u8; 3]) -> Vec<u8> {
-    rgb.chunks_exact(3)
+    rgb.as_chunks::<3>()
+        .0
+        .iter()
         .zip(matte)
         .flat_map(|(pixel, &alpha)| {
             let alpha = u32::from(alpha);

@@ -22,12 +22,11 @@ pub struct Spec {
 
 impl Spec {
     pub fn parse(text: &str) -> Fallible<Self> {
-        let (runtime, path) =
-            text.split_once(':').ok_or_else(|| format!("{text:?} is not RUNTIME:MODEL.onnx"))?;
+        let (runtime, path) = text.split_once(':').ok_or_else(|| format!("{text:?} is not RUNTIME:MODEL.onnx"))?;
         Ok(Self { runtime: runtime.to_owned(), path: path.into() })
     }
 
-    #[cfg_attr(not(any(feature = "rten", feature = "tract")), expect(unused_variables))]
+    #[cfg_attr(not(feature = "tract"), allow(unused_variables))]
     pub fn load(&self, picture: &Picture, threads: usize) -> Fallible<Box<dyn Model>> {
         match self.runtime.as_str() {
             #[cfg(feature = "rten")]

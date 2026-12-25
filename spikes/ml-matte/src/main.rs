@@ -33,14 +33,8 @@ struct Options {
 
 impl Options {
     fn parse(mut arguments: impl Iterator<Item = String>) -> Fallible<Self> {
-        let mut options = Self {
-            words: Vec::new(),
-            picture: "portrait".to_owned(),
-            threads: 1,
-            workers: 1,
-            frames: 1,
-            sheet: None,
-        };
+        let mut options =
+            Self { words: Vec::new(), picture: "portrait".to_owned(), threads: 1, workers: 1, frames: 1, sheet: None };
         while let Some(argument) = arguments.next() {
             if !argument.starts_with("--") {
                 options.words.push(argument);
@@ -82,9 +76,8 @@ fn draw(directory: &Path) -> Fallible<()> {
 }
 
 fn run(spec: &Spec, options: &Options) -> Fallible<()> {
-    let pictures: Vec<Picture> = (0..options.frames)
-        .map(|frame| Picture::named(&options.picture, frame))
-        .collect::<Fallible<_>>()?;
+    let pictures: Vec<Picture> =
+        (0..options.frames).map(|frame| Picture::named(&options.picture, frame)).collect::<Fallible<_>>()?;
     let first = pictures.first().ok_or("--frames must be at least 1")?;
     let started = Instant::now();
     let model = spec.load(first, options.threads)?;
@@ -117,12 +110,14 @@ fn run(spec: &Spec, options: &Options) -> Fallible<()> {
     let floats = baked.iter().flat_map(|frame| &frame.matte).flat_map(|alpha| alpha.to_le_bytes());
     let bytes = baked.iter().flat_map(|frame| levels(&frame.matte));
     println!("floats={:016x} levels={:016x}", fingerprint(floats), fingerprint(bytes));
-    let matte = levels(&baked[0].matte);
-    if let Some(truth) = &first.truth {
-        report("against the drawing", &Difference::between(&matte, truth));
+    for (frame, (picture, baked)) in pictures.iter().zip(&baked).enumerate() {
+        if let Some(truth) = &picture.truth {
+            let difference = Difference::between(&levels(&baked.matte), truth);
+            report(&format!("frame {frame} against the drawing"), &difference);
+        }
     }
     if let Some(path) = &options.sheet {
-        write_sheet(path, first, &matte)?;
+        write_sheet(path, first, &levels(&baked[0].matte))?;
     }
     Ok(())
 }
@@ -156,12 +151,7 @@ struct Baked {
     matte: Vec<f32>,
 }
 
-fn bake(
-    model: &dyn Model,
-    pictures: &[Picture],
-    workers: usize,
-    threads: usize,
-) -> Fallible<Vec<Baked>> {
+fn bake(model: &dyn Model, pictures: &[Picture], workers: usize, threads: usize) -> Fallible<Vec<Baked>> {
     let next = AtomicUsize::new(0);
     let done = Mutex::new(Vec::with_capacity(pictures.len()));
     std::thread::scope(|scope| {

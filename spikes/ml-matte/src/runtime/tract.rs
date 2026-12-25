@@ -31,9 +31,7 @@ impl Model for Tract {
         Ok(Box::new(move |picture: &Picture| {
             let shape = [1, 3, picture.height, picture.width];
             let input = Tensor::from_shape(&shape, &picture.planes())?;
-            let outputs = multithread_tract_scope(executor.clone(), || {
-                self.0.run(tvec!(input.into_tvalue()))
-            })?;
+            let outputs = multithread_tract_scope(executor.clone(), || self.0.run(tvec!(input.into_tvalue())))?;
             Ok(outputs[0].to_plain_array_view::<f32>()?.iter().copied().collect())
         }))
     }
