@@ -1,5 +1,5 @@
 import { Shader, View } from "nsh";
-import { interpolate, toBlockTheme, useAnimatedFrame, useCurrentFrame, useTheme, type BlockTheme } from "supermotion";
+import { interpolate, toBlockTheme, useCurrentFrame, useTheme, type BlockTheme } from "supermotion";
 
 const SHARED = `
 struct Uniforms {
@@ -124,7 +124,6 @@ export type BgFlowProps = {
 
 export function BgFlow(props: BgFlowProps) {
   const frame = useCurrentFrame();
-  const clock = useAnimatedFrame();
   const theme = { ...toBlockTheme(useTheme()), ...props.theme };
   const variant = props.variant ?? "silk";
   if (!Object.hasOwn(VARIANTS, variant)) {
@@ -144,8 +143,7 @@ export function BgFlow(props: BgFlowProps) {
         <Shader
           source={SHARED + VARIANTS[variant]}
           uniforms={{
-            // why: the clock can sit a few ulps under a whole frame, which would wrap to the end of the loop.
-            frame: clock.add(0.001).mod(loop),
+            frame: frame() % loop,
             loop_frames: loop,
             accent: theme.accent,
             foreground: theme.foreground,

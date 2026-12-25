@@ -274,7 +274,16 @@ fn loops_as_a_background(name: &str, component: &str, variants: &[&str]) {
         show(&format!("{variant} {BACKDROP}"));
         let early = rgba_of(&still(project, "5"));
         assert!(early == rgba_of(&still(project, "45")), "{name} {variant}: the loop does not close");
-        assert!(early != rgba_of(&still(project, "25")), "{name} {variant}: nothing moves");
+        assert!(early != rgba_of(&still(project, "15")), "{name} {variant}: nothing moves");
+        show(&format!("{variant} loopFrames={{40}}"));
+        let entry = project.join("video.tsx");
+        let source = std::fs::read_to_string(&entry).unwrap();
+        std::fs::write(&entry, source.replace("durationInFrames={60} component", "durationInFrames={41} component"))
+            .unwrap();
+        assert!(
+            rgba_of(&still(project, "0")) == rgba_of(&still(project, "40")),
+            "{name} {variant}: frame loopFrames is not frame 0"
+        );
         let tinted = early.iter().filter(|p| p[0] > 24 && p[2] > 24 && p[1] < p[0] / 2).count();
         assert!(tinted > 200, "{name} {variant}: {tinted} accent pixels");
         assert!(!seen.contains(&early), "{name}: {variant} looks like an earlier variant");

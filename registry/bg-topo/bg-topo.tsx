@@ -1,5 +1,5 @@
 import { Shader, View } from "nsh";
-import { interpolate, toBlockTheme, useAnimatedFrame, useCurrentFrame, useTheme, type BlockTheme } from "supermotion";
+import { interpolate, toBlockTheme, useCurrentFrame, useTheme, type BlockTheme } from "supermotion";
 
 const SHARED = `
 struct Uniforms {
@@ -72,7 +72,6 @@ export type BgTopoProps = {
 
 export function BgTopo(props: BgTopoProps) {
   const frame = useCurrentFrame();
-  const clock = useAnimatedFrame();
   const theme = { ...toBlockTheme(useTheme()), ...props.theme };
   const loop = props.loopFrames ?? 240;
   if (!Number.isInteger(loop) || loop < 2) throw new Error(`BgTopo: loopFrames must be a whole number of at least 2, got ${loop}`);
@@ -88,8 +87,7 @@ export function BgTopo(props: BgTopoProps) {
         <Shader
           source={SHARED + SHADE}
           uniforms={{
-            // why: the clock can sit a few ulps under a whole frame, which would wrap to the end of the loop.
-            frame: clock.add(0.001).mod(loop),
+            frame: frame() % loop,
             loop_frames: loop,
             accent: theme.accent,
             foreground: theme.foreground,
