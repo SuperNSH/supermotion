@@ -18,6 +18,7 @@ mod model;
 pub mod noise;
 mod obj;
 mod parallel;
+mod path;
 mod ply;
 mod raster;
 mod refraction;
@@ -47,9 +48,10 @@ pub use mesh_files::load_model_asset_with;
 pub use model::{ClipInfo, ClipLayer, ModelAsset, ModelInfo, Posing, Selector};
 pub use render::{Image, render, render_scenes};
 pub use scene::{
-    AlphaMode, Blending, Bloom, Camera, Dof, Environment, Fog, Instance, Light, LightKind, MAX_SHADER_BYTES,
-    MAX_SHADER_UNIFORMS, Material, Mesh, MotionBlur, Object, Output, PostFx, Scene, ShaderMaterial, ShaderUniformKind,
-    Ssao, Texture, TextureFilter, TextureWrap, ToneMapping, linear_to_srgb, srgb_color, srgb_to_linear,
+    AlphaMode, Blending, Bloom, Camera, Dof, Environment, Fog, Instance, Light, LightKind, MAX_PATH_BOUNCES,
+    MAX_PATH_SAMPLES, MAX_SHADER_BYTES, MAX_SHADER_UNIFORMS, Material, Mesh, MotionBlur, Object, Output, PathTrace,
+    PostFx, Scene, ShaderMaterial, ShaderUniformKind, Ssao, Texture, TextureFilter, TextureWrap, ToneMapping,
+    linear_to_srgb, srgb_color, srgb_to_linear,
 };
 pub use sdf::{
     DEFAULT_SDF_RESOLUTION, MAX_SDF_RESOLUTION, MIN_SDF_RESOLUTION, SdfColor, SdfColorZone, SdfNode, SdfOptions,

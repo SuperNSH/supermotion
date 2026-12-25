@@ -1793,6 +1793,36 @@ impl MotionBlur {
     }
 }
 
+pub const MAX_PATH_SAMPLES: u32 = 4096;
+pub const MAX_PATH_BOUNCES: u32 = 16;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct PathTrace {
+    pub samples: u32,
+    pub bounces: u32,
+    pub seed: u32,
+}
+
+impl Default for PathTrace {
+    fn default() -> Self {
+        Self { samples: 64, bounces: 4, seed: 0 }
+    }
+}
+
+impl PathTrace {
+    pub(crate) fn check(&self) -> Result<()> {
+        for (name, value, limit) in
+            [("samples", self.samples, MAX_PATH_SAMPLES), ("bounces", self.bounces, MAX_PATH_BOUNCES)]
+        {
+            if !(1..=limit).contains(&value) {
+                return Err(Error::new(format!("Scene3D: quality {name} must be from 1 to {limit}, not {value}")));
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct Scene {
@@ -1819,6 +1849,7 @@ pub struct Scene {
     pub motion_blur: Option<MotionBlur>,
     pub output: Output,
     pub object_ids: Vec<u8>,
+    pub path: Option<PathTrace>,
 }
 
 impl Default for Scene {
@@ -1847,6 +1878,7 @@ impl Default for Scene {
             motion_blur: None,
             output: Output::Color,
             object_ids: Vec::new(),
+            path: None,
         }
     }
 }

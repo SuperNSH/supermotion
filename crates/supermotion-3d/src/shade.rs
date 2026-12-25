@@ -187,6 +187,18 @@ impl Lighting {
         Vec3::new(d.x * self.env_cos - d.z * self.env_sin, d.y, d.x * self.env_sin + d.z * self.env_cos)
     }
 
+    pub(crate) fn sky_radiance(&self, direction: Vec3) -> Vec3 {
+        if self.environment == Environment::None || self.env_intensity <= 0.0 {
+            return Vec3::ZERO;
+        }
+        let direction = self.rotate_env(direction);
+        let radiance = match &self.env_map {
+            Some(map) => map.sample(direction, 0.0),
+            None => sky(self.environment, direction, 0.0),
+        };
+        radiance * self.env_intensity
+    }
+
     pub(crate) fn shadow_mask(&self, position: Vec3, normal: Vec3) -> f32 {
         let mut mask = 1.0;
         for shadow in &self.shadows {
@@ -776,12 +788,12 @@ fn smoothstep(edge0: f32, edge1: f32, value: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
-fn ggx(nh: f32, alpha2: f32) -> f32 {
+pub(crate) fn ggx(nh: f32, alpha2: f32) -> f32 {
     let denominator = nh * nh * (alpha2 - 1.0) + 1.0;
     alpha2 / (PI * denominator * denominator).max(1e-7)
 }
 
-fn smith(nl: f32, nv: f32, alpha2: f32) -> f32 {
+pub(crate) fn smith(nl: f32, nv: f32, alpha2: f32) -> f32 {
     let lambda_v = nl * (nv * nv * (1.0 - alpha2) + alpha2).sqrt();
     let lambda_l = nv * (nl * nl * (1.0 - alpha2) + alpha2).sqrt();
     0.5 / (lambda_v + lambda_l).max(1e-7)
@@ -814,7 +826,7 @@ fn smith_aniso(at: f32, ab: f32, tv: f32, bv: f32, tl: f32, bl: f32, nv: f32, nl
     if vis.is_finite() { vis } else { 0.0 }
 }
 
-fn env_brdf(roughness: f32, nv: f32) -> glam::Vec2 {
+pub(crate) fn env_brdf(roughness: f32, nv: f32) -> glam::Vec2 {
     let r = glam::Vec4::new(-1.0, -0.0275, -0.572, 0.022) * roughness + glam::Vec4::new(1.0, 0.0425, 1.04, -0.04);
     let a004 = (r.x * r.x).min((-9.28 * nv).exp2()) * r.x + r.y;
     glam::Vec2::new(-1.04 * a004 + r.z, 1.04 * a004 + r.w)

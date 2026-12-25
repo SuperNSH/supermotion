@@ -818,7 +818,13 @@ fn matcap_uv(up: Vec3, view: Vec3, normal: Vec3) -> Vec2 {
     Vec2::new(0.5, 0.5) + Vec2::new(right.dot(normal), -view.cross(right).dot(normal)) * 0.495
 }
 
-fn perturb_normal(vertices: &[WVertex; 3], uvs: [Vec2; 3], normal: Vec3, map_sample: Vec3, scale: f32) -> Vec3 {
+pub(crate) fn perturb_normal(
+    vertices: &[WVertex; 3],
+    uvs: [Vec2; 3],
+    normal: Vec3,
+    map_sample: Vec3,
+    scale: f32,
+) -> Vec3 {
     let Some((t, b)) = uv_tangents(vertices, uvs, normal) else { return normal };
     let ts = (map_sample * 2.0 - Vec3::ONE) * Vec3::new(scale, scale, 1.0);
     (t * ts.x + b * ts.y + normal * ts.z).try_normalize().unwrap_or(normal)
@@ -895,7 +901,7 @@ fn transform_uv(texture: &Texture, uv: Vec2) -> (f32, f32) {
     (u * c - v * s + texture.offset.x, u * s + v * c + texture.offset.y)
 }
 
-fn sample_texture(texture: &Texture, uv: Vec2) -> Vec4 {
+pub(crate) fn sample_texture(texture: &Texture, uv: Vec2) -> Vec4 {
     let (u, v) = transform_uv(texture, uv);
     let width = texture.width as usize;
     match texture.filter {

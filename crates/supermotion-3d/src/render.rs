@@ -8,6 +8,7 @@ use crate::data::{self, data_scene};
 use crate::env_map::EnvMap;
 use crate::error::{Error, Result};
 use crate::parallel;
+use crate::path::{self, Lens, Tracer};
 use crate::raster::{self, Drawing, Overlay, Pass, ReflectorTarget, Screen, TILE, Tile, TileSamples, View, WVertex};
 use crate::refraction::{Mip, Refraction};
 use crate::scene::{
@@ -106,6 +107,10 @@ fn render_radiance(
     threads: usize,
 ) -> Result<(Vec<[f32; 4]>, Look, Option<PostFx>)> {
     check_image_size(width, height)?;
+    let traced = scene.path.filter(|_| scene.output == Output::Color);
+    if let Some(settings) = traced {
+        path::check(scene, settings)?;
+    }
     if !matches!(scene.antialias, 1 | 2 | 4) {
         return Err(Error::new(format!("Scene3D: antialias must be 1, 2 or 4, not {}", scene.antialias)));
     }
@@ -160,16 +165,6 @@ fn render_radiance(
     let active_dof = scene.dof.filter(Dof::is_active);
     let active_post = scene.post.as_ref().filter(|post| post.is_active());
     check_lights(&scene.lights)?;
-    let shadows = if scene.shadows { shadows(&scene.lights, &world, &materials, threads)? } else { Vec::new() };
-    let lighting = Lighting::new(
-        &scene.lights,
-        scene.environment,
-        scene.env_map.clone(),
-        scene.env_intensity,
-        scene.env_rotation,
-        shadows,
-    )?;
-
     let look = Look {
         tone: scene.tone_mapping,
         exposure: scene.exposure,
@@ -190,6 +185,29 @@ fn render_radiance(
             })
             .flatten(),
     };
+    if let Some(settings) = traced {
+        let lighting = Lighting::new(
+            &[],
+            scene.environment,
+            scene.env_map.clone(),
+            scene.env_intensity,
+            scene.env_rotation,
+            Vec::new(),
+        )?;
+        let lens = Lens::new(&camera, (width, height), active_dof);
+        let radiance = Tracer::new(&world, &materials, &lighting).render(&lens, (width, height), settings, threads);
+        return Ok((radiance, look, active_post.cloned()));
+    }
+    let shadows = if scene.shadows { shadows(&scene.lights, &world, &materials, threads)? } else { Vec::new() };
+    let lighting = Lighting::new(
+        &scene.lights,
+        scene.environment,
+        scene.env_map.clone(),
+        scene.env_intensity,
+        scene.env_rotation,
+        shadows,
+    )?;
+
     let mut reflectors: Vec<ReflectorTarget> = Vec::new();
     if !reflector_specs.is_empty() {
         let active_fog = scene.fog.filter(Fog::is_active);
