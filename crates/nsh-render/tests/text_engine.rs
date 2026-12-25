@@ -703,8 +703,8 @@ const TINY_EMOJI_ONE: &[u8] = include_bytes!("../../supermotion/tests/fixtures/f
 
 const WHITE: [u8; 4] = [255, 255, 255, 255];
 
-fn assert_emoji_colours(font: &[u8]) {
-    let registry = Arc::new(registry_of(&[font]));
+fn assert_emoji_colours(fonts: &[&[u8]]) {
+    let registry = Arc::new(registry_of(fonts));
     let engine = SkiaTextEngine::with_fonts(registry.clone());
     for family in ["Inter", "Oswald", "JetBrains Mono"] {
         for (content, colour) in [
@@ -731,14 +731,34 @@ fn assert_emoji_colours(font: &[u8]) {
 
 #[test]
 fn a_registered_colour_font_draws_the_emoji_and_leaves_the_plain_symbols_to_the_text_font() {
-    assert_emoji_colours(TINY_EMOJI);
+    assert_emoji_colours(&[TINY_EMOJI]);
 }
 
-// why: Google serves Noto Color Emoji as COLR version 1, which was only seen drawn on macOS.
-#[cfg(target_os = "macos")]
+const BASE_GLYPH_LIST_OFFSET: usize = 14;
+
+fn without_its_newer_colour_glyphs(font: &[u8]) -> Vec<u8> {
+    let entry = (12..).step_by(16).find(|&at| &font[at..at + 4] == b"COLR").expect("a colour table");
+    let table = u32::from_be_bytes(font[entry + 8..entry + 12].try_into().expect("four bytes")) as usize;
+    let mut font = font.to_vec();
+    font[table + BASE_GLYPH_LIST_OFFSET..][..4].fill(0);
+    font
+}
+
 #[test]
-fn a_colour_font_in_the_newer_format_draws_the_same_emoji() {
-    assert_emoji_colours(TINY_EMOJI_ONE);
+fn a_colour_font_this_system_draws_nothing_with_leaves_the_emoji_to_the_next_font() {
+    let blank = without_its_newer_colour_glyphs(TINY_EMOJI_ONE);
+    assert!(!registry_of(&[&blank]).draws('\u{1F600}'));
+    assert_emoji_colours(&[&blank, TINY_EMOJI]);
+}
+
+// why: macOS 26 draws nothing from COLR version 1, the format Google serves Noto Color Emoji in; macOS 27 draws it.
+#[test]
+fn a_colour_font_in_the_newer_format_draws_the_same_emoji_or_is_left_out() {
+    if registry_of(&[TINY_EMOJI_ONE]).draws('\u{1F600}') {
+        assert_emoji_colours(&[TINY_EMOJI_ONE]);
+    } else {
+        assert_emoji_colours(&[TINY_EMOJI_ONE, TINY_EMOJI]);
+    }
 }
 
 #[test]

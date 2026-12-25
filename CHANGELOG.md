@@ -39,6 +39,8 @@
 - `supermotion`: `capture --full-page` saves a whole web page, and `MapRoute points` with `parseGpx` draws a GPX route.
 - `supermotion`: `supermotion handout` saves chosen moments as a PDF, one still per page.
 - `supermotion`: One call into a composition's script may take 20 s instead of 2 s, so heavy frames also render on slow computers.
+- `nsh-render`: A render on an NVIDIA card under Windows no longer loses the graphics device when one worker finishes while others still draw.
+- `nsh-render`: A colour emoji font that the system cannot draw is left out with a warning, and other fonts draw the emoji. macOS 26 drew nothing for Noto Color Emoji.
 - `supermotion`: `init` writes editor types, so a wrong prop is flagged; `init --types` writes them again.
 - `supermotion`: `check` reports unknown props and misspelled keys (`MOTION_E008`), harmful flashing (`MOTION_W018`) and captions too fast to read (`MOTION_W019`). A mistyped command, flag or export gets the nearest name.
 - `supermotion`: `Fx.key` removes a green or blue screen and the glow it leaves on the subject, `Fx.lumaKey` removes dark pixels, and `Fx.matteChoke` shrinks, grows or feathers a cut-out edge.

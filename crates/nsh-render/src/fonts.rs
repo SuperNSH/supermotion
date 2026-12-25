@@ -1,18 +1,24 @@
 use std::{
     cell::{OnceCell, RefCell},
     collections::{BTreeSet, HashMap},
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use nsh_core::{FamilyName, for_each_font_family};
 use skia_safe::{
-    Data, Font, FontArguments, FontMgr, FontStyle, FourByteTag, Path, PathVerb, Point, Typeface, Unichar,
+    Data, Font, FontArguments, FontMgr, FontStyle, FourByteTag, Paint, Path, PathVerb, Point, Typeface, Unichar,
     font_arguments::{VariationPosition, variation_position},
     font_style::{Slant, Weight},
+    surfaces::raster_n32_premul,
     textlayout::{FontCollection, Paragraph, ParagraphBuilder, ParagraphStyle, TextStyle, TypefaceFontProvider},
 };
 
 use crate::text::NATURAL_WIDTH;
+
+static UNDRAWN_WARNED: AtomicBool = AtomicBool::new(false);
 
 pub const DEFAULT_FONT_FAMILY: &str = "Inter";
 pub const MONOSPACE_FONT_FAMILY: &str = "JetBrains Mono";
@@ -55,6 +61,7 @@ pub(crate) struct RegisteredFont {
     pub(crate) family: Arc<str>,
     pub(crate) data: Data,
     pub(crate) typeface: Typeface,
+    drawable: bool,
 }
 
 pub struct FontRegistry {
@@ -74,7 +81,7 @@ impl FontRegistry {
     pub fn draws(&self, c: char) -> bool {
         is_ignorable(c)
             || self.system_fonts
-            || self.lock().iter().any(|font| font.typeface.unichar_to_glyph(c as Unichar) != 0)
+            || self.lock().iter().any(|font| font.drawable && font.typeface.unichar_to_glyph(c as Unichar) != 0)
             || bundled_faces().iter().any(|(_, face)| face.unichar_to_glyph(c as Unichar) != 0)
     }
 
@@ -91,13 +98,23 @@ impl FontRegistry {
             return Err("not a TrueType or OpenType font".to_owned());
         };
         let family = nsh_core::font_family(data)?;
-        self.lock().push(RegisteredFont { family: family.into(), data: shared, typeface });
+        let drawable = draws_its_colours(&typeface);
+        if !drawable && !UNDRAWN_WARNED.swap(true, Ordering::Relaxed) {
+            eprintln!(
+                "warning: this system cannot draw the colour glyphs of {family}, so other fonts draw its characters. macOS 27 can draw them."
+            );
+        }
+        self.lock().push(RegisteredFont { family: family.into(), data: shared, typeface, drawable });
         Ok(())
     }
 
     pub fn svg_font_mgr_for(&self, svg_bytes: &[u8]) -> FontMgr {
-        let registered: Vec<(Arc<str>, Typeface)> =
-            self.lock().iter().map(|font| (font.family.clone(), font.typeface.clone())).collect();
+        let registered: Vec<(Arc<str>, Typeface)> = self
+            .lock()
+            .iter()
+            .filter(|font| font.drawable)
+            .map(|font| (font.family.clone(), font.typeface.clone()))
+            .collect();
         let bundled = bundled_faces();
         let mut prov = svg_provider_for(&registered, &bundled);
         if self.system_fonts
@@ -122,7 +139,10 @@ impl FontRegistry {
     }
 
     pub(crate) fn emoji_family(&self) -> Option<Arc<str>> {
-        self.lock().iter().find(|font| has_colour_glyphs(&font.typeface)).map(|font| font.family.clone())
+        self.lock()
+            .iter()
+            .find(|font| font.drawable && has_colour_glyphs(&font.typeface))
+            .map(|font| font.family.clone())
     }
 
     pub(crate) fn range(&self, from: usize, to: usize) -> Vec<RegisteredFont> {
@@ -524,7 +544,7 @@ impl FontSet {
         if version < self.version {
             *self = Self::with_installed(self.installed.clone());
         }
-        for font in registry.range(self.version as usize, version as usize) {
+        for font in registry.range(self.version as usize, version as usize).into_iter().filter(|font| font.drawable) {
             let typeface = font.typeface;
             let name = match self.registered.iter().find(|name| name.eq_ignore_ascii_case(&font.family)) {
                 Some(name) => name.clone(),
@@ -630,6 +650,25 @@ pub(crate) const WGHT: FourByteTag = FourByteTag::new(u32::from_be_bytes(*b"wght
 fn has_colour_glyphs(face: &Typeface) -> bool {
     let colour = [*b"COLR", *b"CBDT", *b"sbix", *b"SVG "].map(u32::from_be_bytes);
     face.read_table_tags().is_some_and(|tags| tags.iter().any(|tag| colour.contains(tag)))
+}
+
+fn draws_its_colours(face: &Typeface) -> bool {
+    const COMMON_EMOJI: [char; 4] = ['\u{1F600}', '\u{2764}', '\u{1F44D}', '\u{2B50}'];
+    const SIDE: i32 = 32;
+    let glyph = COMMON_EMOJI.iter().map(|&c| face.unichar_to_glyph(c as Unichar)).find(|&glyph| glyph != 0);
+    let Some(glyph) = glyph.filter(|_| has_colour_glyphs(face)) else {
+        return true;
+    };
+    let Some(mut surface) = raster_n32_premul((2 * SIDE, 2 * SIDE)) else {
+        return true;
+    };
+    let origin = Point::new(SIDE as f32 / 2.0, 1.5 * SIDE as f32);
+    let font = Font::from_typeface(face.clone(), SIDE as f32);
+    surface.canvas().draw_glyphs_at(&[glyph], [Point::default()].as_slice(), origin, &font, &Paint::default());
+    surface
+        .peek_pixels()
+        .and_then(|pixels| pixels.bytes().map(|bytes| bytes.iter().any(|&byte| byte != 0)))
+        .unwrap_or(true)
 }
 
 fn is_ignorable(c: char) -> bool {
