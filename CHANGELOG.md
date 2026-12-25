@@ -5,10 +5,15 @@
 - `supermotion`: `<Video toneMapping="aces">` and `"neutral"` map HDR clips with the `Scene3D` curves. `"auto"` draws as before.
 - `supermotion`: `Fx.lut` uses every point of a 3D `.cube` up to 65 a side where the layer and frame have room for the table (see `media-fx.md`), instead of always shrinking it to 15, so **pixels change** for cubes above 15.
 - `supermotion`: `supermotion find` searches every component, setting, effect, command and recipe in your own words, and `supermotion show` prints what one name takes. The MCP server has both.
-- `supermotion`: `supermotion add` copies one of 57 ready-made items (captions, lower thirds, titles, app and social scenes, ads, backgrounds) or an item of your own into the project, with `--diff` and `--dry-run`. The MCP server has `add` for official names and folders.
+- `supermotion`: `supermotion add` copies one of 66 ready-made items (captions, lower thirds, titles, text looks, app and social scenes, ads, backgrounds, 3D scenes) or an item of your own into the project, with `--diff` and `--dry-run`. The MCP server has `add` for official names and folders.
 - `supermotion`: Templates `promo`, `listing` and `slideshow`.
 - `supermotion`: `TabletFrame`, camera cutouts on `PhoneFrame`, `TextBox`, `useUnit`, `SeamlessLoop` and `cursorZoom`.
 - `supermotion`: `physics()` simulates rigid bodies with joints, kinematic bodies and flat scenes, cloth that can tear, soft ropes, jellies, balloons and wind, once, and saves the result: `<Composition bakes>`, `useBake`, `<Mesh baked>`, a sound on each impact. The preview window bakes too. `catenary` hangs a rope without a simulation. Physics was run on macOS (Apple silicon) only.
+- `supermotion`: `shatter` cuts a card or a pane into pieces that `physics()` can throw. Joints take `multibody` and a moving `goal` for ragdolls and arms, `vehicle` puts wheels on a body, and a model's own shape can be a collider.
+- `supermotion`: `<Mesh subdivide>` smooths a blocky shape or model, `chain` on a `reach` entry bends tails and spines, and `<Mesh fur>` and `subsurface` materials draw fur and skin.
+- `supermotion`: `proceduralTexture` draws wood, marble and other surfaces without a picture; `Scene3D lens` bends the frame like a real lens, `<LensFlare3D>` adds a flare that hides behind objects, `<Volume3D>` draws clouds and fog, and `camera={{ projection: "equirect" }}` renders a 360 panorama.
+- `supermotion`: `<WordCloud>`, `<BubbleChart>`, `<AreaBetween>`, `<ImplicitPlot>`, `<AngleMarker>` and `<PlaneTransform>`.
+- `supermotion`: `<LayeredText>` stacks outlines and shadows on text, `oklabStops` keeps gradient middles bright, `<Beam>` is a glowing line, `breakLines` hyphenates American English, and markers show on an SVG that draws on.
 - `supermotion`: `gridSim({ rule: "smoke" })` bakes rising smoke with emitting discs and solid discs that deflect it.
 - `supermotion`: `gridSim({ rule: "reaction-diffusion" })` bakes Gray-Scott patterns, with `feed` and `kill`.
 - `supermotion`: `gridSim({ rule: "life" })` bakes the game of life, with `birth`, `survive`, `wrap`, a seeded `start.density` and discs that add live cells.

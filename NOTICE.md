@@ -36,6 +36,14 @@ The audio decoding of the native Windows and Linux encoders uses symphonia 0.5 b
 licensed under the Mozilla Public License, Version 2.0 (MPL-2.0). The source is at
 https://github.com/pdeljanov/Symphonia. nsh-media uses it unmodified.
 
+## Hyphenation patterns
+
+`hyphenate: "en-US"` uses the hyphenation 0.8.4 crate (MIT or Apache-2.0), with the American English patterns of
+hyph-utf8 built into the program. The patterns are Copyright (C) 1990, 2004, 2005 Gerard D.C. Kuiken:
+
+> Copying and distribution of this file, with or without modification, are permitted in any medium without royalty
+> provided the copyright notice and this notice are preserved.
+
 ## three.js AgX tone mapping
 
 The `agx` tone mapping in `crates/supermotion-3d/src/render.rs` and `crates/supermotion-3d/src/gpu/tone.wgsl` is adapted

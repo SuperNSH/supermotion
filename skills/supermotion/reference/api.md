@@ -177,6 +177,7 @@ A grid takes one byte per cell per frame, or four with `colors`, up to 512 MiB.
 | `keyframes` | `({ at, value, easing? }[]) => (frame) => value` | Interpolates numbers, number arrays, colors, or same-unit strings (`"10px"`). Holds outside bounds. |
 | `interpolateStyle` | `(input, inputRange, outputRange: string[], options?) => string` | Interpolates strings sharing one unit (for `transform` / `translate`, not numeric layout lengths). |
 | `blendColors` | `(from, to, t, space?) => string` | Blends two colors at `t` (`0..1`) in `rgb`, `oklab`, `oklch`, or `hsl`. |
+| `oklabStops` | `(colors: string[]) => string[]` | The colours with OKLab mixes between them (8 steps a pair), for `GradientText colors`, a `Path` stroke gradient or a CSS gradient, so the middle does not turn grey. |
 | `noise2D` / `noise3D` | `(x, y, seed?)` / `(x, y, z, seed?)` | Seeded gradient noise (~`-1..1`, integer seed `0..4294967295`). |
 | `noise4D` | `(seed, x, y, z, w) => number` | 4D noise (integer or string seed); move `w` on a circle for seamless 3D loops. |
 | `fbm` | `(x, y, { octaves?, lacunarity?, gain?, seed? }?) => number` | Fractional Brownian motion over `noise2D` (defaults: 4, 2, 0.5). |

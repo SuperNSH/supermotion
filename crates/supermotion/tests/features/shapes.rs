@@ -201,6 +201,81 @@ fn path_tools_name_the_argument_they_refuse() {
     }
 }
 
+#[test]
+fn layered_text_shows_every_stroke_and_shadow_around_the_fill() {
+    let frame = still("layered.tsx", None, 0).expect("renders");
+    let count = |is: fn([u8; 4]) -> bool| {
+        frame.pixels.chunks(4).take(320 * 165).filter(|p| is([p[0], p[1], p[2], p[3]])).count()
+    };
+    let yellow = |p: [u8; 4]| p[3] > 200 && p[0] > 200 && p[1] > 200 && p[2] < 40;
+    for (name, lit) in [("fill", count(blue)), ("inner stroke", count(green)), ("outer stroke", count(red))] {
+        assert!(lit > 200, "the {name} is visible: {lit} pixels");
+    }
+    assert!(count(yellow) > 200, "the shadow is visible: {} pixels", count(yellow));
+}
+
+#[test]
+fn layered_text_shadows_do_not_thicken_a_translucent_colour() {
+    for stroked in [false, true] {
+        let shot = |shadowed| {
+            let props = serde_json::json!({ "shadowed": shadowed, "stroked": stroked });
+            still("translucent.tsx", Some(props), 0).expect("renders")
+        };
+        let (plain, shadowed) = (shot(false), shot(true));
+        let mut inked = 0;
+        for y in 0..180 {
+            for x in 0..130 {
+                let was = plain.at(x, y);
+                if was[..3] != [0, 0, 0] {
+                    inked += 1;
+                    assert_eq!(shadowed.at(x, y), was, "stroked {stroked} at {x},{y}");
+                }
+            }
+        }
+        assert!(inked > 500, "the letter is there: {inked} pixels");
+        assert!(shadowed.pixels.chunks(4).any(|p| p[0] > 200 && p[1] > 200 && p[2] < 40), "the shadow is there");
+    }
+}
+
+#[test]
+fn oklab_stops_keep_a_gradient_midpoint_bright() {
+    let frame = still("layered.tsx", None, 0).expect("renders");
+    let light = |y: usize| {
+        let [r, g, b, _] = frame.at(160, y);
+        u32::from(r) + u32::from(g) + u32::from(b)
+    };
+    assert!(light(180) > light(220) + 40, "oklab {} against sRGB {}", light(180), light(220));
+}
+
+fn marked(kind: &str, draw: f64) -> Still {
+    still("markers.tsx", Some(serde_json::json!({ "kind": kind, "draw": draw })), 0).expect("markers draw on")
+}
+
+#[test]
+fn an_svg_marker_appears_once_the_stroke_reaches_its_vertex() {
+    for (draw, shown) in
+        [(0.0, [false, false, false]), (0.25, [true, false, false]), (0.75, [true, true, false]), (1.0, [true; 3])]
+    {
+        let frame = marked("line", draw);
+        let found = [30, 150, 270].map(|x| blue(frame.at(x, 35)));
+        assert_eq!(found, shown, "the markers at draw {draw}");
+    }
+}
+
+#[test]
+fn an_svg_marker_turns_with_the_line_and_takes_its_stroke_colour() {
+    let frame = marked("turned", 1.0);
+    assert!(green(frame.at(150, 70)), "the head points down past the end: {:?}", frame.at(150, 70));
+    assert_eq!(frame.at(175, 40)[3], 0, "the head does not point right");
+}
+
+#[test]
+fn the_pieces_of_an_arc_are_not_marker_vertices() {
+    let frame = marked("arc", 1.0);
+    assert!(blue(frame.at(210, 75)), "the corner after the arc is marked: {:?}", frame.at(210, 75));
+    assert!(!blue(frame.at(130, 10)), "the top of the arc is not marked: {:?}", frame.at(130, 10));
+}
+
 fn stroked(kind: &str) -> Still {
     still("strokes.tsx", Some(serde_json::json!({ "kind": kind })), 0).expect("renders")
 }

@@ -126,6 +126,23 @@ fn balanced_lines_are_more_even_than_greedy_ones() {
 }
 
 #[test]
+fn a_long_word_splits_at_a_dictionary_point() {
+    let broken = still("hyphen.tsx", json!({ "mode": "hyphen" }), 0);
+    let expected = still("hyphen.tsx", json!({ "mode": "expected" }), 0);
+    assert_matches(&broken, &expected, "breakLines with hyphenate");
+}
+
+#[test]
+fn hyphenating_in_another_language_fails_the_render() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let entry = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/text/hyphen.tsx");
+    let mut job = StillJob::new(entry, dir.path().join("text.png"));
+    job.props = Some(json!({ "mode": "german" }));
+    let error = render_still(&job).expect_err("only en-US patterns are built in");
+    assert!(error.to_string().contains("useMeasureText: hyphenate must be \"en-US\", not \"de\""), "{error}");
+}
+
+#[test]
 fn a_counter_settles_on_the_text_it_formats() {
     let plain = still("counter.tsx", json!({ "mode": "plain" }), 90);
     let counted = still("counter.tsx", json!({ "mode": "animated" }), 90);

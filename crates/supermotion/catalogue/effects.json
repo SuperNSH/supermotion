@@ -1501,5 +1501,14 @@
     "technical": ["video feedback", "echo"],
     "related": ["Trail", "MotionBlurTrail"],
     "example": "<EchoTunnel copies={8} lag={2} scale={0.92} rotate={3}>{() => <Scene />}</EchoTunnel>"
+  },
+  {
+    "name": "oklabStops",
+    "kind": "function",
+    "one_line": "Gradient colours that mix without a grey middle",
+    "plain": ["no grey in gradient", "cleaner colour fade", "brighter gradient middle", "smooth two colour blend"],
+    "technical": ["oklab gradient stops", "perceptual interpolation"],
+    "related": ["interpolateColors", "GradientText", "Path"],
+    "example": "<GradientText colors={oklabStops([\"#ff0000\", \"#00ff00\"])}>Fresh</GradientText>"
   }
 ]

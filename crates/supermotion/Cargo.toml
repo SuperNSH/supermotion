@@ -25,6 +25,7 @@ default = ["declarations"]
 base64 = { workspace = true }
 blake3 = { workspace = true }
 imara-diff = { workspace = true }
+hyphenation = { workspace = true }
 flate2 = { workspace = true }
 mimalloc = { workspace = true }
 clap = { version = "4", features = ["derive"] }

@@ -563,8 +563,8 @@
     "name": "breakLines",
     "kind": "function",
     "one_line": "Returns a function that gives the text split into wrapped lines fitting a max width.",
-    "plain": ["split long text into lines", "where will the text wrap", "wrap a sentence to width", "get each line of paragraph", "even headline", "no lonely word", "balance two lines", "split title into lines"],
-    "technical": ["line breaking", "word wrap", "text-wrap balance"],
+    "plain": ["split long text into lines", "where will the text wrap", "wrap a sentence to width", "get each line of paragraph", "even headline", "no lonely word", "balance two lines", "split title into lines", "split long words", "break a long word", "add hyphens to lines", "word too long for box", "stop words overflowing"],
+    "technical": ["line breaking", "word wrap", "text-wrap balance", "hyphenation", "knuth-liang patterns", "hyphens auto"],
     "related": ["useMeasureText", "textFit", "FitText"],
     "example": "const lines = breakLines(\"a long sentence to wrap\", 600, { fontSize: 48 })();"
   },
@@ -1344,5 +1344,14 @@
     "technical": ["motion tracking", "track data"],
     "related": ["cli:prep track", "Video"],
     "example": "const at = useTrackedPoint(pin, { width: 1280, height: 720 });"
+  },
+  {
+    "name": "LayeredText",
+    "kind": "component",
+    "one_line": "Text with several outlines and shadows at once",
+    "plain": ["double outline text", "sticker lettering", "two colour border on words", "big sale headline", "text with many shadows"],
+    "technical": ["multiple text stroke", "stacked text shadow"],
+    "related": ["OutlineText", "GradientText", "oklabStops"],
+    "example": "<LayeredText strokes={[{ width: 14, color: \"#000\" }, { width: 6, color: \"#fff\" }]}>SALE</LayeredText>"
   }
 ]

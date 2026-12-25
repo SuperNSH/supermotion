@@ -21,7 +21,7 @@ import {
   type PathPoint,
 } from "./path";
 import { hatchPath, type HatchOptions } from "./hatch";
-import { scanSvg, type SvgViewBox } from "./svg";
+import { scanSvg, type SvgShape, type SvgViewBox } from "./svg";
 import { emitArrowHead, emitRibbon, headLength, ribbonOf } from "./stroke";
 import { emitPath, fillAlpha, mapShape, paintShape } from "./svg-paint";
 
@@ -398,6 +398,16 @@ function fitOf(name: string, width: number | undefined, height: number | undefin
   };
 }
 
+function markerOverflow(shape: SvgShape, view: SvgViewBox): number {
+  let most = 0;
+  for (const own of (shape.markers ?? []).flatMap((marker) => marker.shapes)) {
+    const box = pathBounds(own.data);
+    const out = Math.max(view.x - box.x, view.y - box.y, box.x + box.width - view.x - view.width, box.y + box.height - view.y - view.height);
+    most = Math.max(most, out + own.strokeWidth);
+  }
+  return most;
+}
+
 function strokeProgress(progress: number, index: number, count: number): number {
   const gap = count > 1 ? Math.min(MAX_STAGGER, 0.5 / (count - 1)) : 0;
   const window = 1 - gap * (count - 1);
@@ -435,7 +445,8 @@ export function Svg(props: SvgProps) {
         if (scan.animated) send("supermotion:animated-svg", null);
         const view = scan.paths.viewBox;
         const reach = scan.paths.shapes.reduce(
-          (most, shape) => (shape.stroke === "none" ? most : Math.max(most, shape.strokeWidth * fit.scale)),
+          (most, shape) =>
+            Math.max(most, shape.stroke === "none" ? 0 : shape.strokeWidth * fit.scale, markerOverflow(shape, view) * fit.scale),
           0,
         );
         const pad = scan.plain ? reach : Math.ceil(reach);

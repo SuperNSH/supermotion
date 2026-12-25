@@ -350,6 +350,133 @@ const AD_ITEMS: &[Look] = &[
     ),
 ];
 
+const TEXT_LOOK_ITEMS: &[Look] = &[
+    ("text-shimmer", "TextShimmer", r##"text="Shimmer" theme={{ accent: "#ff00ff" }} durationInFrames={60}"##, &[]),
+    (
+        "text-swap",
+        "TextSwap",
+        r##"before="Made for" words={["teams", "you"]} theme={{ accent: "#ff00ff" }} durationInFrames={60}"##,
+        &[],
+    ),
+    ("text-echo", "TextEcho", r##"text="Echo" theme={{ accent: "#ff00ff" }} durationInFrames={60}"##, &[]),
+    ("text-fold", "TextFold", r##"text="Unfold" theme={{ accent: "#ff00ff" }} durationInFrames={60}"##, &[]),
+    (
+        "text-wave",
+        "TextWave",
+        r##"text="Ride the wave" theme={{ accent: "#ff00ff" }} durationInFrames={60}"##,
+        &["wave", "warp"],
+    ),
+];
+
+#[test]
+fn text_shimmer_light_crosses_the_letters() {
+    let dir = project_with(
+        "text-shimmer",
+        "TextShimmer",
+        r##"<TextShimmer text="Shimmering" theme={{ accent: "#ff00ff" }} />"##,
+    );
+    let (early, _, _, _) = magenta_bounds(&still(dir.path(), "18"));
+    let (late, _, _, _) = magenta_bounds(&still(dir.path(), "36"));
+    assert!(early < 320 && late > early + 120 && late < 640, "{early} {late}");
+}
+
+#[test]
+fn text_swap_changes_one_word_and_keeps_the_sentence() {
+    let dir = project_with(
+        "text-swap",
+        "TextSwap",
+        r##"<TextSwap before="Made for" words={["teams", "everybody"]} theme={{ accent: "#ff00ff", foreground: "#00ff00" }} />"##,
+    );
+    let word = |frame: &str| {
+        let (left, _, right, _) = magenta_bounds(&still(dir.path(), frame));
+        right - left
+    };
+    let sentence = |frame: &str| rgba_of(&still(dir.path(), frame)).iter().filter(|p| p[1] > 200 && p[0] < 60).count();
+    assert!(word("50") > word("25") * 3 / 2, "{} {}", word("25"), word("50"));
+    assert!(sentence("25") > 100 && sentence("50") > 100, "the rest of the sentence is gone");
+}
+
+#[test]
+fn text_swap_does_not_clip_the_wider_word_as_it_leaves() {
+    let dir = project_with(
+        "text-swap",
+        "TextSwap",
+        r##"<TextSwap words={["|wwwwww|", "i"]} theme={{ accent: "#ff00ff", background: "#000000" }} />"##,
+    );
+    let pixels = rgba_of(&still(dir.path(), "33"));
+    let mut columns = [0usize; 640];
+    for (at, p) in pixels.iter().enumerate() {
+        if p[0] > 150 && p[1] < 40 && p[2] > 150 {
+            columns[at % 640] += 1;
+        }
+    }
+    let lit: Vec<usize> = columns.iter().copied().filter(|&count| count > 0).collect();
+    let tallest = lit.iter().copied().max().expect("the word is shown");
+    let (first, last) = (lit[0], lit[lit.len() - 1]);
+    assert!(first * 3 > tallest * 2 && last * 3 > tallest * 2, "an end bar is cut off: {first} {last} of {tallest}");
+}
+
+#[test]
+fn text_echo_puts_outline_copies_above_and_below_the_word() {
+    let height = |copies: u32| {
+        let element = format!(
+            r##"<TextEcho text="ECHO" copies={{{copies}}} theme={{{{ accent: "#ff00ff", foreground: "#00ff00", background: "#000000" }}}} />"##
+        );
+        let dir = project_with("text-echo", "TextEcho", &element);
+        let pixels = rgba_of(&still(dir.path(), "40"));
+        let tinted = |row: &[[u8; 4]]| row.iter().any(|p| p[0] > 40 && p[2] > 40 && p[1] < 30);
+        pixels.as_chunks::<640>().0.iter().filter(|row| tinted(&row[..])).count()
+    };
+    let (one, three) = (height(1), height(3));
+    assert!(three > one + 40, "{one} {three}");
+}
+
+#[test]
+fn text_fold_opens_letters_one_after_another() {
+    let dir = project_with("text-fold", "TextFold", r##"<TextFold text="UNFOLDING" theme={{ accent: "#ff00ff" }} />"##);
+    let (first, _, early, _) = magenta_bounds(&still(dir.path(), "10"));
+    let (left, _, late, _) = magenta_bounds(&still(dir.path(), "45"));
+    assert!(first < 200 && early + 100 < late && left < 200, "{first} {early} {left} {late}");
+}
+
+#[test]
+fn text_wave_moves_letters_up_and_down() {
+    let dir = project_with("text-wave", "TextWave", r##"<TextWave text="o" theme={{ accent: "#ff00ff" }} />"##);
+    let top = |frame: &str| magenta_bounds(&still(dir.path(), frame)).1;
+    let tops = [top("20"), top("28"), top("36"), top("44")];
+    let (low, high) = (tops.iter().min().unwrap(), tops.iter().max().unwrap());
+    assert!(high - low > 8, "{tops:?}");
+}
+
+#[test]
+fn text_looks_name_what_they_refuse() {
+    for (name, component, element, wanted) in [
+        (
+            "text-shimmer",
+            "TextShimmer",
+            r##"<TextShimmer text="" />"##,
+            "TextShimmer: text must be a string of 1 to 24",
+        ),
+        ("text-swap", "TextSwap", r##"<TextSwap words={["only"]} />"##, "TextSwap: words must list 2 to 6 words"),
+        (
+            "text-echo",
+            "TextEcho",
+            r##"<TextEcho text="Echo" copies={9} />"##,
+            "TextEcho: copies must be a whole number from 1 to 5",
+        ),
+        ("text-fold", "TextFold", r##"<TextFold text={"a\nb"} />"##, "TextFold: text must be a single line"),
+        (
+            "text-wave",
+            "TextWave",
+            r##"<TextWave text="This line is far too long to ride" />"##,
+            "TextWave: text must be a string of 1 to 24",
+        ),
+    ] {
+        let message = refusal(name, component, element);
+        assert!(message.contains(wanted), "{name}: {message}");
+    }
+}
+
 fn magenta_pixels(path: &Path) -> usize {
     let file = std::io::BufReader::new(std::fs::File::open(path).expect("the still"));
     let mut reader = png::Decoder::new(file).read_info().expect("a PNG header");
@@ -372,8 +499,13 @@ fn element(component: &str, variant: &str, props: &str) -> String {
 
 #[test]
 fn items_show_their_accent_while_on_screen_and_every_variant_differs() {
-    for (name, component, props, variants) in
-        WORD_AND_TITLE_ITEMS.iter().chain(CALLOUT_ITEMS).chain(PRODUCT_ITEMS).chain(SOCIAL_ITEMS).chain(AD_ITEMS)
+    for (name, component, props, variants) in WORD_AND_TITLE_ITEMS
+        .iter()
+        .chain(CALLOUT_ITEMS)
+        .chain(PRODUCT_ITEMS)
+        .chain(SOCIAL_ITEMS)
+        .chain(AD_ITEMS)
+        .chain(TEXT_LOOK_ITEMS)
     {
         let dir = tempfile::Builder::new().prefix("supermotion-look-").tempdir().expect("a temp dir");
         let project = dir.path();
@@ -469,6 +601,21 @@ fn items_filled_to_their_limits_fit_every_size() {
                 [plan("$1299.99", "month"), plan("$2499.99", "month"), plan("$4999.99", "month")].join(", ")
             ),
         ),
+        ("text-shimmer", "TextShimmer", format!(r##"<TextShimmer text="{}" />"##, filled(24))),
+        (
+            "text-swap",
+            "TextSwap",
+            format!(
+                r##"<TextSwap before="{}" words={{["{}", "{}"]}} after="{}" />"##,
+                filled(30),
+                filled(16),
+                filled(12),
+                filled(30)
+            ),
+        ),
+        ("text-echo", "TextEcho", format!(r##"<TextEcho text="{}" copies={{5}} />"##, filled(14))),
+        ("text-fold", "TextFold", format!(r##"<TextFold text="{}" />"##, filled(24))),
+        ("text-wave", "TextWave", format!(r##"<TextWave text="{}" variant="warp" />"##, filled(24))),
     ];
     let mut failures = Vec::new();
     for (name, component, element) in cases {

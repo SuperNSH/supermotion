@@ -1672,5 +1672,50 @@
     "technical": ["contribution graph", "calendar heatmap"],
     "related": ["Heatmap", "big-stat", "rating-stars"],
     "example": "<ContributionGrid start=\"2026-01-01\" title=\"This year\" values={Array.from({ length: 365 }, (_, day) => (day * 7) % 11)} />"
+  },
+  {
+    "name": "text-shimmer",
+    "kind": "component",
+    "one_line": "A light passes across the letters of a short line.",
+    "plain": ["light sweeping across words", "shiny text effect", "glint passing over letters", "make the title shine"],
+    "technical": ["shimmer text", "light sweep"],
+    "related": ["TextAnimator", "AnimatedText", "cli:add"],
+    "example": "supermotion add text-shimmer; <TextShimmer text=\"Now shipping\" />"
+  },
+  {
+    "name": "text-swap",
+    "kind": "component",
+    "one_line": "One word in a sentence keeps changing.",
+    "plain": ["one word keeps changing", "rotating words in a sentence", "swap the last word", "cycle through words"],
+    "technical": ["word rotator"],
+    "related": ["TextAnimator", "RollingText", "cli:add"],
+    "example": "supermotion add text-swap; <TextSwap before=\"Made for\" words={[\"teams\", \"you\"]} />"
+  },
+  {
+    "name": "text-echo",
+    "kind": "component",
+    "one_line": "Fading outline copies stack above and below a word.",
+    "plain": ["word repeated as outlines", "echo behind a title", "stacked outline copies", "poster style big word"],
+    "technical": ["outline repeat"],
+    "related": ["TextAnimator", "OutlineText", "cli:add"],
+    "example": "supermotion add text-echo; <TextEcho text=\"LOUD\" />"
+  },
+  {
+    "name": "text-fold",
+    "kind": "component",
+    "one_line": "Letters swing down into place one after another.",
+    "plain": ["letters unfold into place", "words flip open", "letters swing down", "title that folds in"],
+    "technical": ["per-letter rotatex", "fold reveal"],
+    "related": ["TextAnimator", "AnimatedText", "cli:add"],
+    "example": "supermotion add text-fold; <TextFold text=\"Unfolded\" />"
+  },
+  {
+    "name": "text-wave",
+    "kind": "component",
+    "one_line": "Letters ride a wave, or bunch up and spread as it passes.",
+    "plain": ["wavy text", "letters bouncing in a line", "text that ripples", "words that squeeze and stretch"],
+    "technical": ["wave text", "text warp"],
+    "related": ["TextAnimator", "AnimatedText", "cli:add"],
+    "example": "supermotion add text-wave; <TextWave text=\"Ride the wave\" />"
   }
 ]

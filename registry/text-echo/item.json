@@ -1,0 +1,32 @@
+{
+  "$schema": "https://ui.shadcn.com/schema/registry-item.json",
+  "name": "text-echo",
+  "type": "registry:component",
+  "title": "Echoed word",
+  "description": "Fading outline copies stack above and below a word.",
+  "files": [
+    {
+      "path": "text-echo.tsx",
+      "type": "registry:component"
+    }
+  ],
+  "registryDependencies": [],
+  "meta": {
+    "version": "1.0.0",
+    "license": "MIT",
+    "maintainer": "supermotion",
+    "released": "2026-12-25",
+    "engine": "0.1.0",
+    "plain": [
+      "word repeated as outlines",
+      "echo behind a title",
+      "stacked outline copies",
+      "poster style big word"
+    ],
+    "technical": [
+      "text echo",
+      "outline repeat"
+    ],
+    "example": "<TextEcho text=\"LOUD\" />"
+  }
+}

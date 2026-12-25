@@ -300,8 +300,8 @@
     "name": "Svg",
     "kind": "component",
     "one_line": "Shows an SVG string as vector art; draw from 0 to 1 traces its shapes on when the SVG can be drawn.",
-    "plain": ["show my svg logo", "use a vector icon file", "logo that draws itself", "animated icon from design tool"],
-    "technical": ["scalable vector graphics", "vector graphics"],
+    "plain": ["show my svg logo", "use a vector icon file", "logo that draws itself", "animated icon from design tool", "draw on arrows", "arrowhead appears with line", "animate diagram arrows", "dots appear along drawing"],
+    "technical": ["scalable vector graphics", "vector graphics", "svg marker-start marker-end", "stroke draw-on markers"],
     "related": ["svgPaths", "scanSvg", "Path"],
     "example": "<Svg src={'<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 100\"><path d=\"M10 80 L50 10 L90 80 Z\" fill=\"none\" stroke=\"#ffffff\" stroke-width=\"4\"/></svg>'} draw={0.5} width={400} />"
   },
@@ -916,5 +916,14 @@
     "technical": ["boil", "path roughening"],
     "related": ["RoughRect", "hatchPath"],
     "example": "roughenPath(d, { amount: 3, seed: Math.floor(frame() / 4) })"
+  },
+  {
+    "name": "Beam",
+    "kind": "component",
+    "one_line": "A glowing, flickering energy line along a path",
+    "plain": ["lightsaber", "glowing line", "laser beam", "neon sword effect", "electric energy line"],
+    "technical": ["energy beam", "saber effect", "bloom stroke"],
+    "related": ["Path", "Fx.bloom", "Effects"],
+    "example": "<Beam d=\"M 200 540 L 1720 540\" color=\"#38bdf8\" width={14} />"
   }
 ]
