@@ -2521,3 +2521,27 @@ fn a_crop_of_a_traced_scene_is_cut_from_the_same_picture() {
         assert!(line == &whole[start..start + line.len()], "row {row} differs");
     }
 }
+
+#[test]
+fn a_mesh_with_a_geometry_refuses_what_only_a_model_file_has() {
+    for (which, named) in [
+        ("reach", "reach"),
+        ("lookAt", "lookAt"),
+        ("morphWeights", "morphWeights"),
+        ("materialOverrides", "materialOverrides"),
+        ("clip", "animation, animationTime"),
+    ] {
+        let props = json!({ "which": which });
+        let error = still_of("geometry_only.tsx", Some(props.clone()), 0).expect_err(which).to_string();
+        assert!(
+            error.contains(&format!("Mesh: {named} need")) && error.contains("a model file (src)"),
+            "{which}: {error}"
+        );
+        let entry = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/three/geometry_only.tsx");
+        let mut source = supermotion::review::Source::new(entry);
+        source.props = Some(props);
+        let checked = supermotion::review::check(&source).expect_err(which).to_string();
+        assert!(checked.contains(named), "{which}: {checked}");
+    }
+    still_of("geometry_only.tsx", Some(json!({ "which": "off" })), 0).expect("a prop that is off is fine");
+}

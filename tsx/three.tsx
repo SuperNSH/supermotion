@@ -1442,6 +1442,7 @@ function normalizeSceneDesc(desc: Scene3DDesc, size?: PictureSize): Record<strin
     if (obj.geometry !== undefined) out.geometry = obj.geometry;
     if (obj.args !== undefined) out.args = obj.args.map((v) => finite(label, "args", v));
     if (obj.src !== undefined) out.src = obj.src;
+    else if (obj.kind === "mesh") refuseModelProps(label, obj);
     if (obj.variant !== undefined) out.variant = modelName(label, "variant", "variant", obj.variant);
     if (obj.lights !== undefined) out.lights = modelLights(label, obj.lights);
     Object.assign(out, modelPose(label, obj));
@@ -2874,6 +2875,27 @@ export function useModelInfo(src: string): () => ModelInfo3D {
   return useKit<ModelInfo3D>("model-info", { src }, EMPTY_MODEL);
 }
 
+const MODEL_ONLY = [
+  "reach",
+  "lookAt",
+  "floor",
+  "morphWeights",
+  "materialOverrides",
+  "nodeOverrides",
+  "animation",
+  "animations",
+  "animationTime",
+  "animationLoop",
+  "variant",
+  "lights",
+] as const;
+
+function refuseModelProps(component: string, values: Partial<Record<(typeof MODEL_ONLY)[number], unknown>>): void {
+  const given = MODEL_ONLY.filter((name) => values[name] !== undefined && values[name] !== null && values[name] !== false);
+  if (given.length === 0) return;
+  throw new Error(`${component}: ${given.join(", ")} ${given.length === 1 ? "needs" : "need"} a model file (src); a geometry has no named parts, nodes or clips`);
+}
+
 export function Mesh(props: MeshProps): null {
   const component = "Mesh";
   const values = current(props);
@@ -2881,7 +2903,10 @@ export function Mesh(props: MeshProps): null {
     const src = values.src;
     const primitive = primitiveJson(component, values);
     const colors = JSON.stringify(colorListJson(component, "colors", values.colors));
-    if (src === undefined) return `"kind":"mesh","component":"Mesh",${primitive},"colors":${colors}`;
+    if (src === undefined) {
+      refuseModelProps(component, values);
+      return `"kind":"mesh","component":"Mesh",${primitive},"colors":${colors}`;
+    }
     const materials = JSON.stringify(materialOverridesJson(component, values.materialOverrides));
     const variant = values.variant === undefined ? null : modelName(component, "variant", "variant", values.variant);
     const look = `"variant":${JSON.stringify(variant)},"lights":${modelLights(component, values.lights)}`;
