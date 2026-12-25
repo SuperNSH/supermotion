@@ -2358,8 +2358,8 @@ fn shade_main(input: VertexOut, front_facing: bool) -> ShadedMain {
     );
 }
 
-fn focus_layer(alpha: f32, position: vec4f, lens: vec4f) -> vec4f {
-    let distance = select(1.0 / position.w, lens.z + position.z * lens.w, lens.w > 0.0);
+fn focus_layer(alpha: f32, seen: vec4f, lens: vec4f) -> vec4f {
+    let distance = select(seen.w, lens.z + seen.z * lens.w, lens.w > 0.0);
     let blur = clamp(abs(distance - lens.x) * lens.y / max(distance, 1e-4), 0.0, 1.0);
     return vec4f(blur * alpha, alpha / distance, 1.0, alpha);
 }
@@ -2404,7 +2404,9 @@ fn fs_main(input: VertexOut, @builtin(front_facing) front_facing: bool) -> @loca
 
 @fragment
 fn fs_focus(input: VertexOut, @builtin(front_facing) front_facing: bool) -> @location(0) vec4f {
-    return focus_layer(shade_main(input, front_facing).out.w, input.clip, frame.lens);
+    // why: DirectX hands the fragment position's w over as it is, where Metal and Vulkan give its reciprocal.
+    let seen = frame.view_projection * vec4f(input.world, 1.0);
+    return focus_layer(shade_main(input, front_facing).out.w, seen, frame.lens);
 }
 
 @fragment

@@ -4232,7 +4232,8 @@ fn nsh_fs_custom(input: VertexOut, @builtin(front_facing) front_facing: bool) ->
 
 @fragment
 fn nsh_fs_focus(input: VertexOut, @builtin(front_facing) front_facing: bool) -> @location(0) vec4f {
-    return focus_layer(shade_main(input, front_facing).out.w, input.clip, frame.lens);
+    let seen = frame.view_projection * vec4f(input.world, 1.0);
+    return focus_layer(shade_main(input, front_facing).out.w, seen, frame.lens);
 }
 "#,
     );
@@ -4584,7 +4585,8 @@ fn nsh_fs_custom(input: nsh_VertexOut, @builtin(front_facing) front_facing: bool
     out.push_str(
         r#"@fragment
 fn nsh_fs_focus(input: nsh_VertexOut, @builtin(front_facing) front_facing: bool) -> @location(0) vec4f {
-    return nsh_focus_layer(nsh_shade(input, front_facing).w, input.clip, nsh_frame.lens);
+    let seen = nsh_frame.view_projection * vec4f(input.world, 1.0);
+    return nsh_focus_layer(nsh_shade(input, front_facing).w, seen, nsh_frame.lens);
 }
 "#,
     );
