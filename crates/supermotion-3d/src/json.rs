@@ -362,6 +362,51 @@ fn drawables(value: &Value, index: usize, assets: &mut dyn Assets, out: &mut Vec
     Ok(())
 }
 
+const MAX_SUBDIVIDE: u32 = 4;
+const MAX_SUBDIVIDED_TRIANGLES: usize = 500_000;
+
+fn subdivision(fields: &Map<String, Value>) -> Result<u32> {
+    let Some(value) = fields.get("subdivide").filter(|value| !value.is_null()) else { return Ok(0) };
+    value
+        .as_u64()
+        .and_then(|levels| u32::try_from(levels).ok())
+        .filter(|&levels| levels <= MAX_SUBDIVIDE)
+        .ok_or_else(|| Error::new(format!("subdivide must be a whole number from 0 to {MAX_SUBDIVIDE}, not {value}")))
+}
+
+fn check_subdivided(triangles: usize, levels: u32) -> Result<()> {
+    let total = triangles.saturating_mul(4usize.pow(levels));
+    if total <= MAX_SUBDIVIDED_TRIANGLES {
+        return Ok(());
+    }
+    Err(Error::new(format!("subdivide {levels} would make {total} triangles; the limit is {MAX_SUBDIVIDED_TRIANGLES}")))
+}
+
+fn subdivided(mesh: &Mesh, levels: u32, assets: &mut dyn Assets) -> Result<Arc<Mesh>> {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&levels.to_le_bytes());
+    for count in [mesh.positions.len(), mesh.uvs.len(), mesh.uvs1.len(), mesh.colors.len()] {
+        hasher.update(&(count as u64).to_le_bytes());
+    }
+    let floats = (mesh.positions.iter().flat_map(|held| held.to_array()))
+        .chain(mesh.uvs.iter().chain(&mesh.uvs1).flat_map(|held| held.to_array()))
+        .chain(mesh.colors.iter().flat_map(|held| held.to_array()));
+    for value in floats {
+        hasher.update(&value.to_bits().to_le_bytes());
+    }
+    for index in &mesh.indices {
+        hasher.update(&index.to_le_bytes());
+    }
+    let key = MeshKey::hashed("subdivide", *hasher.finalize().as_bytes());
+    assets.mesh(key, &mut || Ok(geometry::subdivide(mesh, levels)))
+}
+
+fn subdivided_parts(parts: &[ModelPart], levels: u32, assets: &mut dyn Assets) -> Result<Arc<Vec<ModelPart>>> {
+    check_subdivided(parts.iter().map(|part| part.mesh.triangle_count()).sum(), levels)?;
+    let smooth = |part: &ModelPart| Ok(ModelPart { mesh: subdivided(&part.mesh, levels, assets)?, ..part.clone() });
+    parts.iter().map(smooth).collect::<Result<_>>().map(Arc::new)
+}
+
 fn push_mesh_object(
     mesh: Arc<Mesh>,
     matrix: Mat4,
@@ -492,6 +537,10 @@ fn shapes(
     if !matches!(kind, "mesh" | "model") && fields.get("decals").is_some_and(|value| !value.is_null()) {
         return Err(fail(Error::new("decals work on a Mesh only")));
     }
+    let levels = subdivision(fields).map_err(fail)?;
+    if !matches!(kind, "mesh" | "model") && levels > 0 {
+        return Err(fail(Error::new("subdivide works on a Mesh only")));
+    }
     match kind {
         "mesh" => {
             let geometry_name = text(fields.get("geometry"), "geometry").map_err(fail)?;
@@ -505,6 +554,10 @@ fn shapes(
                 cloned.colors = colors;
                 cloned.check().map_err(fail)?;
                 mesh = Arc::new(cloned);
+            }
+            if levels > 0 {
+                check_subdivided(mesh.triangle_count(), levels).map_err(fail)?;
+                mesh = subdivided(&mesh, levels, assets).map_err(fail)?;
             }
             let mat = material(fields.get("material"), assets).map_err(fail)?;
             push_mesh_object(mesh.clone(), matrix, mat.clone(), fields, assets, out).map_err(fail)?;
@@ -645,8 +698,11 @@ fn shapes(
         }
         "model" => {
             let src = text(fields.get("src"), "model src").map_err(fail)?;
-            let posed =
+            let mut posed =
                 ModelRequest::read(fields, matrix).and_then(|request| request.parts(src, assets)).map_err(fail)?;
+            if levels > 0 {
+                posed = subdivided_parts(&posed, levels, assets).map_err(fail)?;
+            }
             let override_material = match fields.get("material") {
                 None | Some(Value::Null) => None,
                 Some(_) => Some(material(fields.get("material"), assets).map_err(fail)?),
@@ -672,7 +728,10 @@ fn shapes(
                 }
             }
             if fields.get("decals").is_some_and(|value| !value.is_null()) {
-                let rest = assets.model(src).map_err(fail)?;
+                let mut rest = assets.model(src).map_err(fail)?;
+                if levels > 0 {
+                    rest = subdivided_parts(&rest, levels, assets).map_err(fail)?;
+                }
                 let surfaces: Vec<Surface<'_>> = rest
                     .iter()
                     .zip(posed.iter())
