@@ -52,6 +52,7 @@ Audio mixing, automatic voice ducking, local speech synthesis and transcription,
 
 - The order is eq, compress, reverb, applied to the whole source file before trim, speed and volume. A `trimEnd` therefore cuts the reverb's ring.
 - A reverb rings on for up to 2 s after the file ends; a clip with `loop` keeps the file's length. The ring of a `voice` clip also holds down the clips that duck under it.
+- Because the whole file is processed, a source longer than 20 minutes (1200 s) fails the render, however short the trim. Cut the part you need into its own file first.
 - The processed sound keeps one or two channels (surround is mixed down to stereo) and is kept in the media cache, so it is made once.
 - `useAudioData` and the other analysis hooks read the file without these effects.
 - To lower music under speech use `duckUnderVoice`; there is no sidechain compressor.
