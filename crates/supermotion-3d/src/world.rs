@@ -28,6 +28,21 @@ pub(crate) struct Part {
     pub(crate) translucent: bool,
     pub(crate) sort_key: Option<f32>,
     pub(crate) overlay: Option<Overlay>,
+    pub(crate) object_space: ObjectSpace,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ObjectSpace {
+    pub(crate) point_from_world: Mat4,
+    pub(crate) normal_from_world: Mat3,
+}
+
+impl ObjectSpace {
+    const WORLD: Self = Self { point_from_world: Mat4::IDENTITY, normal_from_world: Mat3::IDENTITY };
+
+    fn of(model: &Mat4) -> Self {
+        Self { point_from_world: model.inverse(), normal_from_world: Mat3::from_mat4(*model).transpose() }
+    }
 }
 
 #[derive(Default)]
@@ -81,6 +96,7 @@ impl World {
             translucent: tint.w < 1.0 || mesh.colors.iter().any(|color| color.w < 1.0),
             sort_key: None,
             overlay: None,
+            object_space: ObjectSpace::of(matrix),
         });
         Ok(())
     }
@@ -129,6 +145,7 @@ impl World {
             translucent,
             sort_key,
             overlay,
+            object_space: ObjectSpace::WORLD,
         });
     }
 

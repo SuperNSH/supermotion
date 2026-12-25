@@ -179,6 +179,7 @@ fn surface(material: &Material, data: DataShade, gpu: bool) -> Result<Material> 
     let flat = Material {
         color: if clear { Vec4::ZERO } else { material.color },
         texture: material.texture.clone(),
+        triplanar: material.triplanar,
         double_sided: material.double_sided,
         flat_shading: material.flat_shading,
         wireframe: material.wireframe,

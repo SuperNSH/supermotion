@@ -14,7 +14,7 @@ use crate::geometry;
 use crate::lut::Lut3D;
 use crate::model::{ClipLayer, ModelAsset, Posing, Selector, unknown_name};
 use crate::scene::{
-    AlphaMode, Blending, Bloom, Camera, Dof, Environment, Fog, Instance, Light, LightKind, MAX_IOR,
+    AlphaMode, Blending, Bloom, Camera, Dof, Environment, Fog, Instance, Light, LightKind, MAX_GOBOS, MAX_IOR,
     MAX_SHADER_UNIFORMS, MIN_IOR, Material, Mesh, MotionBlur, Object, Output, PostFx, Scene, ShaderMaterial,
     ShaderUniformKind, Ssao, Texture, TextureFilter, TextureWrap, ToneMapping, check_clip_plane, check_contact_shadows,
     check_points, check_reflector, check_sprite, check_transform, rect_area_basis, srgb_color,
@@ -145,10 +145,12 @@ pub fn parse_scene(json: &str, assets: &mut dyn Assets) -> Result<Scene> {
         ..Scene::default()
     };
     if let Some(lights) = root.get("lights").and_then(Value::as_array) {
-        scene.lights = lights
-            .iter()
-            .map(|value| light(value).map_err(|error| Error::new(format!("Light: {}", error.message()))))
-            .collect::<Result<_>>()?;
+        for value in lights {
+            let parsed = light(value)
+                .and_then(|light| with_gobo(light, value, assets, &mut scene.gobos))
+                .map_err(|error| Error::new(format!("Light: {}", error.message())))?;
+            scene.lights.push(parsed);
+        }
     }
     if let Some(objects) = root.get("objects").and_then(Value::as_array) {
         scene.objects.reserve(objects.len());
@@ -1074,6 +1076,7 @@ fn light(value: &Value) -> Result<Light> {
         penumbra,
         distance,
         cast_shadow,
+        gobo: None,
     };
     if matches!(parsed.kind, LightKind::RectArea { .. }) {
         rect_area_basis(&parsed).map_err(|error| {
@@ -1081,6 +1084,36 @@ fn light(value: &Value) -> Result<Light> {
         })?;
     }
     Ok(parsed)
+}
+
+fn with_gobo(mut light: Light, value: &Value, assets: &mut dyn Assets, gobos: &mut Vec<Arc<Texture>>) -> Result<Light> {
+    let fields = object(value, "light")?;
+    let map = fields.get("map").filter(|value| !value.is_null());
+    let time = fields.get("mapTime").filter(|value| !value.is_null());
+    let caustics = map.is_some_and(|map| map == "caustics");
+    if time.is_some() && !caustics {
+        return Err(Error::new("mapTime needs map=\"caustics\""));
+    }
+    if map.is_none() {
+        return Ok(light);
+    }
+    if !matches!(light.kind, LightKind::Spot { .. }) {
+        return Err(Error::new("map works on spot lights only"));
+    }
+    if gobos.len() == MAX_GOBOS {
+        return Err(Error::new(format!("at most {MAX_GOBOS} lights can have a map")));
+    }
+    let texture = if caustics {
+        let time = time.map(|time| number(Some(time), "light mapTime")).transpose()?;
+        Some(Arc::new(crate::caustics::texture(time.unwrap_or(0.0))?))
+    } else {
+        texture_field(map, "light map", false, assets)?
+    };
+    if let Some(texture) = texture {
+        light.gobo = Some(gobos.len() as u32);
+        gobos.push(texture);
+    }
+    Ok(light)
 }
 
 fn material(value: Option<&Value>, assets: &mut dyn Assets) -> Result<Material> {
@@ -1224,6 +1257,7 @@ fn material_over(base: Material, value: Option<&Value>, assets: &mut dyn Assets)
         },
     };
     replace_map(&mut material.texture, texture_field(fields.get("map"), "material map", false, assets)?);
+    material.triplanar = triplanar(fields)?.or(material.triplanar);
     replace_map(&mut material.matcap, texture_field(fields.get("matcap"), "material matcap", false, assets)?);
     let emissive_map = texture_field(fields.get("emissiveMap"), "material emissiveMap", false, assets)?;
     if emissive_map.is_some() && !has_explicit_emissive && material.emissive == Vec3::ZERO {
@@ -1257,6 +1291,25 @@ fn material_over(base: Material, value: Option<&Value>, assets: &mut dyn Assets)
         material.shader = Some(shader);
     }
     Ok(material)
+}
+
+fn triplanar(fields: &Map<String, Value>) -> Result<Option<f32>> {
+    let scale = fields.get("projectionScale").filter(|value| !value.is_null());
+    let Some(projection) = fields.get("projection").filter(|value| !value.is_null()) else {
+        return match scale {
+            Some(_) => Err(Error::new("material projectionScale needs projection: \"triplanar\"")),
+            None => Ok(None),
+        };
+    };
+    let projection = text(Some(projection), "material projection")?;
+    if projection != "triplanar" {
+        return Err(Error::new(format!("material projection must be \"triplanar\", not \"{projection}\"")));
+    }
+    let size = scale.map(|scale| number(Some(scale), "material projectionScale")).transpose()?.unwrap_or(1.0);
+    if size <= 0.0 {
+        return Err(Error::new(format!("material projectionScale must be above 0, not {size}")));
+    }
+    Ok(Some(size))
 }
 
 fn replace_map(slot: &mut Option<Arc<Texture>>, map: Option<Arc<Texture>>) {

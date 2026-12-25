@@ -216,6 +216,28 @@ fn a_sweeping_panel_given_in_tsx_lights_a_chrome_ball() {
 }
 
 #[test]
+fn a_triplanar_map_and_moving_caustics_given_in_tsx_render_on_both_renderers() {
+    let stage = Stage::new();
+    let renderers = if have_gpu() { vec![Renderer::Cpu, Renderer::Gpu] } else { vec![Renderer::Cpu] };
+    for renderer in renderers {
+        let draw = |id: &str, workers| {
+            let frames = stage.render("projection.tsx", id, |job| {
+                job.renderer = renderer;
+                job.concurrency = Some(workers);
+            });
+            frames.expect("renders")
+        };
+        let stripes = draw("stripes", 1);
+        let reds = red_pixels(&stripes[0], 0, 96);
+        let whites = stripes[0].1.as_chunks::<4>().0.iter().filter(|p| p[..3] == [255, 255, 255]).count();
+        assert!(reds > 200 && whites > 200, "{renderer:?}: {reds} red and {whites} white pixels on the SDF box");
+        let pool = draw("pool", 1);
+        assert!(pool[0] != pool[1] && pool[1] != pool[2], "{renderer:?}: the caustics move");
+        assert!(pool == draw("pool", 4), "{renderer:?}: the worker count changes nothing");
+    }
+}
+
+#[test]
 fn shadow_samples_given_in_tsx_turn_on_a_softbox_shadow() {
     let stage = Stage::new();
     let draw = |span: &str| {

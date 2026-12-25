@@ -99,6 +99,7 @@ pub(crate) fn rect_area_basis(light: &Light) -> Result<(Vec3, Vec3, Vec3, f32, f
 }
 
 pub(crate) const MAX_LIGHTS: usize = 32;
+pub(crate) const MAX_GOBOS: usize = 4;
 
 pub(crate) fn check_lights(lights: &[Light]) -> Result<()> {
     let count = lights.iter().filter(|light| light.kind != LightKind::Ambient).count();
@@ -157,6 +158,7 @@ pub struct Light {
     pub penumbra: Option<f32>,
     pub distance: Option<f32>,
     pub cast_shadow: bool,
+    pub gobo: Option<u32>,
 }
 
 impl Default for Light {
@@ -177,6 +179,7 @@ impl Default for Light {
             penumbra: None,
             distance: None,
             cast_shadow: true,
+            gobo: None,
         }
     }
 }
@@ -909,6 +912,7 @@ pub struct Material {
     pub blending: Blending,
     pub alpha_mode: AlphaMode,
     pub texture: Option<Arc<Texture>>,
+    pub triplanar: Option<f32>,
     pub matcap: Option<Arc<Texture>>,
     pub emissive_map: Option<Arc<Texture>>,
     pub normal_map: Option<Arc<Texture>>,
@@ -966,6 +970,7 @@ impl Default for Material {
             blending: Blending::Normal,
             alpha_mode: AlphaMode::Auto,
             texture: None,
+            triplanar: None,
             matcap: None,
             emissive_map: None,
             normal_map: None,
@@ -1811,6 +1816,7 @@ pub struct Scene {
     pub background_rotation: Option<f32>,
     pub background_blurriness: f32,
     pub lights: Vec<Light>,
+    pub gobos: Vec<Arc<Texture>>,
     pub shadows: bool,
     pub antialias: u32,
     pub objects: Vec<Object>,
@@ -1839,6 +1845,7 @@ impl Default for Scene {
             background_rotation: None,
             background_blurriness: 0.0,
             lights: Vec::new(),
+            gobos: Vec::new(),
             shadows: false,
             antialias: 2,
             objects: Vec::new(),

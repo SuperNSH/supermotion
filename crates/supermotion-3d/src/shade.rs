@@ -5,7 +5,8 @@ use glam::{Vec2, Vec3};
 
 use crate::env_map::EnvMap;
 use crate::error::Result;
-use crate::scene::{Environment, Light, LightKind, rect_area_basis};
+use crate::raster::sample_texture;
+use crate::scene::{Environment, Light, LightKind, Texture, rect_area_basis};
 use crate::shadow::{self, LightShadow};
 
 #[derive(Clone, Copy, Debug)]
@@ -41,6 +42,21 @@ struct Spot {
     axis: Vec3,
     cos_outer: f32,
     cos_inner: f32,
+    gobo: Option<u32>,
+}
+
+impl Spot {
+    fn image_uv(self, from_light: Vec3) -> Option<Vec2> {
+        let along = from_light.dot(self.axis);
+        if along <= 0.0 {
+            return None;
+        }
+        let right = self.axis.cross(shadow::stable_up(self.axis)).normalize_or(Vec3::X);
+        let up = right.cross(self.axis);
+        let half_width = along * (1.0 - self.cos_outer * self.cos_outer).max(0.0).sqrt() / self.cos_outer;
+        let across = Vec2::new(from_light.dot(right), -from_light.dot(up));
+        Some(across / (2.0 * half_width) + 0.5)
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -106,6 +122,7 @@ pub(crate) struct Lighting {
     env_sin: f32,
     sh: [Vec3; 9],
     shadows: Vec<LightShadow>,
+    gobos: Vec<Arc<Texture>>,
 }
 
 impl Lighting {
@@ -116,6 +133,7 @@ impl Lighting {
         env_intensity: f32,
         env_rotation: f32,
         shadows: Vec<LightShadow>,
+        gobos: Vec<Arc<Texture>>,
     ) -> Result<Self> {
         let mut direct = Vec::new();
         let mut hemispheres = Vec::new();
@@ -146,8 +164,8 @@ impl Lighting {
                 }),
                 LightKind::Spot { cone_degrees } => {
                     let (cos_outer, cos_inner) = light.cone_cosines(cone_degrees);
-                    let spot =
-                        Spot { axis: (light.target - light.position).normalize_or(Vec3::NEG_Y), cos_outer, cos_inner };
+                    let axis = (light.target - light.position).normalize_or(Vec3::NEG_Y);
+                    let spot = Spot { axis, cos_outer, cos_inner, gobo: light.gobo };
                     direct.push(Direct::Local {
                         position: light.position,
                         radiance,
@@ -182,6 +200,7 @@ impl Lighting {
             env_sin: env_rotation.sin(),
             sh: env_map.map_or_else(|| project(environment), |map| map.sh),
             shadows,
+            gobos,
         })
     }
 
@@ -198,6 +217,13 @@ impl Lighting {
             }
         }
         mask
+    }
+
+    fn thrown(&self, spot: Spot, from_light: Vec3) -> Vec3 {
+        let Some(image) = spot.gobo.and_then(|index| self.gobos.get(index as usize)) else {
+            return Vec3::ONE;
+        };
+        spot.image_uv(from_light).map_or(Vec3::ZERO, |uv| sample_texture(image, uv).truncate())
     }
 
     pub(crate) fn shade(&self, surface: &Surface, eye: Vec3) -> Vec3 {
@@ -312,6 +338,12 @@ impl Lighting {
             if nl <= 0.0 {
                 continue;
             }
+            let radiance = match *light {
+                Direct::Local { position, spot: Some(spot), .. } => {
+                    radiance * self.thrown(spot, surface.position - position)
+                }
+                _ => radiance,
+            };
             let visibility = match light.shadow() {
                 Some(slot) if surface.receive_shadow => self.shadows[slot].factor(surface.position, normal),
                 _ => 1.0,

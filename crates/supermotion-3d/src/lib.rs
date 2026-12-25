@@ -1,4 +1,5 @@
 mod cache;
+mod caustics;
 mod contact;
 mod data;
 mod env_map;

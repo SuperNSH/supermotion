@@ -128,6 +128,8 @@ export type Material3D = {
   unlit?: boolean;
   blending?: Blending3D;
   map?: TextureSource3D;
+  projection?: "triplanar";
+  projectionScale?: number;
   matcap?: TextureSource3D;
   emissiveMap?: TextureSource3D;
   normalMap?: TextureSource3D;
@@ -205,6 +207,8 @@ export type LightDesc3D = {
   penumbra?: number;
   distance?: number;
   castShadow?: boolean;
+  map?: TextureSource3D | "caustics";
+  mapTime?: number;
 };
 
 export type SdfColorStop3D = [number, ColorInput3D];
@@ -525,6 +529,8 @@ export type LightProps = Reactive3D<{
   penumbra?: number;
   distance?: number;
   castShadow?: boolean;
+  map?: TextureSource3D | "caustics";
+  mapTime?: number;
 }>;
 
 type SurfaceValues = ShadowFlags3D &
@@ -1213,6 +1219,8 @@ function normalizeSceneDesc(desc: Scene3DDesc, size?: PictureSize): Record<strin
     }
     if (l.shadowBounds !== undefined) out.shadowBounds = finite("Light", "shadowBounds", l.shadowBounds);
     if (l.penumbra !== undefined) out.penumbra = unit("Light", "penumbra", l.penumbra);
+    if (l.map !== undefined) out.map = textureSourceJson("Light", "map", l.map);
+    if (l.mapTime !== undefined) out.mapTime = finite("Light", "mapTime", l.mapTime);
     if (l.distance !== undefined) out.distance = positive("Light", "distance", l.distance);
     if (l.castShadow !== undefined) out.castShadow = boolean("Light", "castShadow", l.castShadow);
     return out;
@@ -1565,6 +1573,8 @@ function materialJson(component: string, material: Material3D | null | undefined
     unlit: material.unlit ?? null,
     blending: material.blending ?? null,
     map: textureSourceJson(component, "material map", material.map),
+    projection: material.projection ?? null,
+    projectionScale: optionalFinite(component, "material projectionScale", material.projectionScale),
     matcap: textureSourceJson(component, "material matcap", material.matcap),
     emissiveMap: textureSourceJson(component, "material emissiveMap", material.emissiveMap),
     normalMap: textureSourceJson(component, "material normalMap", material.normalMap),
@@ -2972,6 +2982,8 @@ export function Light(props: LightProps): null {
     if (values.shadowSamples !== undefined) body += `,"shadowSamples":${shadowSampleCount(component, values.shadowSamples)}`;
     if (penumbra !== undefined) body += `,"penumbra":${unit(component, "penumbra", penumbra)}`;
     if (distance !== undefined) body += `,"distance":${positive(component, "distance", distance)}`;
+    if (values.map !== undefined) body += `,"map":${JSON.stringify(textureSourceJson(component, "map", values.map))}`;
+    if (values.mapTime !== undefined) body += `,"mapTime":${finite(component, "mapTime", values.mapTime)}`;
     return body;
   });
   const readAim = reactive(() => {

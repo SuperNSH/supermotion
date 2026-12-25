@@ -255,7 +255,7 @@ fn depth_range(position: Vec3, center: Vec3, radius: f32) -> (f32, f32) {
     ((distance - radius).max(far * MIN_NEAR_FRACTION), far)
 }
 
-fn stable_up(axis: Vec3) -> Vec3 {
+pub(crate) fn stable_up(axis: Vec3) -> Vec3 {
     if axis.y.abs() > 0.99 { Vec3::Z } else { Vec3::Y }
 }
 

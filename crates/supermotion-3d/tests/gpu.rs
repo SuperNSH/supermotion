@@ -1,5 +1,8 @@
 #![cfg(feature = "gpu")]
 
+#[path = "support/projection.rs"]
+mod projection;
+
 use std::sync::Arc;
 
 use glam::{Mat4, Vec2, Vec3, Vec4};
@@ -7,7 +10,7 @@ use supermotion_3d::gpu::{GpuRenderer, render_gpu};
 use supermotion_3d::{
     AlphaMode, Blending, Bloom, Dof, EnvMap, Environment, Fog, FontBook, Image, Instance, Light, LightKind, Material,
     Mesh, Object, Output, PostFx, Result, Scene, Ssao, Text3DOptions, Texture, TextureFilter, TextureWrap, ToneMapping,
-    lathe_mesh, primitive, render, srgb_color, text_mesh,
+    lathe_mesh, parse_scene, primitive, render, srgb_color, text_mesh,
 };
 
 // why: Dx12's software adapter hangs, and Mesa's crashes, when test threads open and drop devices concurrently.
@@ -335,6 +338,46 @@ fn the_gpu_renderer_matches_the_cpu_on_agx_highlights() -> Result<()> {
     let (db, similar) = (psnr(&cpu.rgba, &gpu.rgba), ssim(&cpu.rgba, &gpu.rgba, 240, 180));
     eprintln!("agx: {db:.2} dB, SSIM {similar:.5}");
     assert!(db >= 37.0 && similar >= 0.99, "agx: {db:.2} dB, SSIM {similar:.5}");
+    Ok(())
+}
+
+#[test]
+fn the_gpu_renderer_matches_the_cpu_on_triplanar_maps() -> Result<()> {
+    let Some((device, queue)) = device() else {
+        return Ok(());
+    };
+    let turned = Mat4::from_rotation_y(0.6) * Mat4::from_rotation_x(0.4);
+    let mut scene = parse_scene(&projection::triplanar_box(0.0), &mut projection::Stock)?;
+    let lit = scene.objects.clone();
+    for object in lit {
+        let Object::Mesh { mesh, mut material, .. } = object else { continue };
+        material.unlit = false;
+        material.roughness_map = material.texture.clone();
+        material.triplanar = Some(1.3);
+        scene.objects = vec![Object::Mesh { mesh, matrix: turned, material }];
+    }
+    scene.lights = vec![light(LightKind::Directional, Vec3::new(2.0, 4.0, 5.0), 2.0, Vec3::ONE)];
+    let cpu = render(&scene, 240, 180, 4)?;
+    let gpu = gpu_image(&device, &queue, &scene, 240, 180);
+    let (db, similar) = (psnr(&cpu.rgba, &gpu.rgba), ssim(&cpu.rgba, &gpu.rgba, 240, 180));
+    eprintln!("triplanar: {db:.2} dB, SSIM {similar:.5}");
+    assert!(db >= 37.0 && similar >= 0.99, "triplanar: {db:.2} dB, SSIM {similar:.5}");
+    Ok(())
+}
+
+#[test]
+fn the_gpu_renderer_matches_the_cpu_on_light_maps() -> Result<()> {
+    let Some((device, queue)) = device() else {
+        return Ok(());
+    };
+    for (name, json) in [("stripes", projection::striped_floor()), ("caustics", projection::caustics(0.7))] {
+        let scene = parse_scene(&json, &mut projection::Stock)?;
+        let cpu = render(&scene, 240, 180, 4)?;
+        let gpu = gpu_image(&device, &queue, &scene, 240, 180);
+        let (db, similar) = (psnr(&cpu.rgba, &gpu.rgba), ssim(&cpu.rgba, &gpu.rgba, 240, 180));
+        eprintln!("{name}: {db:.2} dB, SSIM {similar:.5}");
+        assert!(db >= 37.0 && similar >= 0.99, "{name}: {db:.2} dB, SSIM {similar:.5}");
+    }
     Ok(())
 }
 

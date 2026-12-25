@@ -22,10 +22,10 @@ use crate::render::{
     sprite_material, sprite_quad,
 };
 use crate::scene::{
-    AlphaMode, Blending, Dof, Environment, Fog, Instance, LightKind, MAX_LIGHTS, MAX_SHADER_UNIFORMS, Material, Mesh,
-    Object, Output, PostFx, Scene, ShaderMaterial, ShaderUniformKind, Ssao, Texture, TextureFilter, TextureWrap,
-    ToneMapping, check_clip_plane, check_lights, check_points, check_sprite, check_transform, linear_to_srgb,
-    rect_area_basis,
+    AlphaMode, Blending, Dof, Environment, Fog, Instance, LightKind, MAX_GOBOS, MAX_LIGHTS, MAX_SHADER_UNIFORMS,
+    Material, Mesh, Object, Output, PostFx, Scene, ShaderMaterial, ShaderUniformKind, Ssao, Texture, TextureFilter,
+    TextureWrap, ToneMapping, check_clip_plane, check_lights, check_points, check_sprite, check_transform,
+    linear_to_srgb, rect_area_basis,
 };
 use crate::shade::project;
 use crate::shadow::{self, DepthBias, MAX_LAYERS};
@@ -43,7 +43,7 @@ const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const OUTPUT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 const VERTEX_FLOATS: usize = 17;
 const INSTANCE_FLOATS: usize = 29;
-const DRAW_BYTES: u64 = 448;
+const DRAW_BYTES: u64 = 464;
 const SURFACE_MAP_BYTES: usize = 48;
 const SHADER_PARAMS_BYTES: u64 = 16 + 16 * MAX_SHADER_UNIFORMS as u64;
 const MAX_CUSTOM_PIPELINES: usize = 64;
@@ -331,8 +331,8 @@ struct Lane {
     frame_buffer: Option<wgpu::Buffer>,
     shadow_layer_buffer: Option<wgpu::Buffer>,
     shadow_frame_group: Option<wgpu::BindGroup>,
-    frame_group_shadowed: Option<(Option<wgpu::TextureView>, wgpu::BindGroup)>,
-    frame_group_unshadowed: Option<(Option<wgpu::TextureView>, wgpu::BindGroup)>,
+    frame_group_shadowed: Option<(Option<wgpu::TextureView>, u64, wgpu::BindGroup)>,
+    frame_group_unshadowed: Option<(Option<wgpu::TextureView>, u64, wgpu::BindGroup)>,
     draw_buffer: Option<(wgpu::Buffer, u64)>,
     shader_buffer: Option<(wgpu::Buffer, u64)>,
     shader_group: Option<wgpu::BindGroup>,
@@ -395,8 +395,8 @@ struct ShadowMaps {
 struct ReflectSlot {
     frame_buffer: wgpu::Buffer,
     tone_buffer: wgpu::Buffer,
-    frame_group_shadowed: Option<(wgpu::TextureView, Option<wgpu::TextureView>, wgpu::BindGroup)>,
-    frame_group_unshadowed: Option<(Option<wgpu::TextureView>, wgpu::BindGroup)>,
+    frame_group_shadowed: Option<(wgpu::TextureView, Option<wgpu::TextureView>, u64, wgpu::BindGroup)>,
+    frame_group_unshadowed: Option<(Option<wgpu::TextureView>, u64, wgpu::BindGroup)>,
     tone_group: Option<(wgpu::TextureView, wgpu::BindGroup)>,
     snapshot: Option<TransmissionCache>,
 }
@@ -503,6 +503,7 @@ struct PreparedFrame {
     frame_write_len: usize,
     shadow: Option<ShadowSet>,
     env: Option<GpuEnv>,
+    gobos: GpuSurface,
     ssao_bytes: Option<[u8; SSAO_BYTES]>,
     dof: Option<[u8; DOF_BYTES]>,
     bloom: Option<PreparedBloom>,
@@ -618,6 +619,16 @@ impl GpuRenderer {
                 entry(2, fragment, wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison)),
                 entry(3, fragment, filtered),
                 entry(4, fragment, filtering_sampler),
+                entry(
+                    5,
+                    fragment,
+                    wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
+                        multisampled: false,
+                    },
+                ),
+                entry(6, fragment, uniform(false)),
             ],
         });
         let shadow_frame_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -2608,6 +2619,12 @@ impl GpuRenderer {
             .iter()
             .any(|draw| draw.pipeline == PipelineKind::Refractive)
             .then(|| Refraction::mip_count((width, height)));
+        let gobos = if scene.gobos.is_empty() {
+            self.no_surface.clone()
+        } else {
+            let slots: SurfaceTextures = std::array::from_fn(|index| scene.gobos.get(index).cloned());
+            self.cache_write().surface(&self.device, &self.queue, &slots)
+        };
         Ok(PreparedFrame {
             view_projection,
             draws,
@@ -2620,6 +2637,7 @@ impl GpuRenderer {
             frame_write_len,
             shadow,
             env,
+            gobos,
             ssao_bytes,
             dof,
             bloom,
@@ -2873,7 +2891,7 @@ impl GpuRenderer {
         let shadow_group = lane.shadow_frame_group(self);
         let shadow_layer_buffer = lane.shadow_layer_buffer(&self.device, self.shadow_stride).clone();
         let env_view = prepared.env.as_ref().map(|env| &env.view);
-        let frame_group = lane.frame_group(self, maps.is_some(), shadow_view, env_view);
+        let frame_group = lane.frame_group(self, maps.is_some(), shadow_view, env_view, &prepared.gobos);
 
         if let (Some(maps), Some(set), Some(default_group)) = (maps.as_ref(), &prepared.shadow, &default_group) {
             self.queue.write_buffer(&shadow_layer_buffer, 0, &set.bytes);
@@ -2987,13 +3005,16 @@ impl GpuRenderer {
             self.queue.write_buffer(&slot.tone_buffer, 0, &reflector.tone_bytes);
             let r_frame_group = {
                 let cached = if maps.is_some() {
-                    slot.frame_group_shadowed.as_ref().and_then(|(held_shadow, held_env, group)| {
-                        (held_shadow == shadow_view && held_env.as_ref() == env_view).then(|| group.clone())
+                    slot.frame_group_shadowed.as_ref().and_then(|(held_shadow, held_env, held_gobos, group)| {
+                        (held_shadow == shadow_view
+                            && held_env.as_ref() == env_view
+                            && *held_gobos == prepared.gobos.id)
+                            .then(|| group.clone())
                     })
                 } else {
-                    slot.frame_group_unshadowed
-                        .as_ref()
-                        .and_then(|(held_env, group)| (held_env.as_ref() == env_view).then(|| group.clone()))
+                    slot.frame_group_unshadowed.as_ref().and_then(|(held_env, held_gobos, group)| {
+                        (held_env.as_ref() == env_view && *held_gobos == prepared.gobos.id).then(|| group.clone())
+                    })
                 };
                 if let Some(group) = cached {
                     group
@@ -3019,12 +3040,21 @@ impl GpuRenderer {
                                 binding: 4,
                                 resource: wgpu::BindingResource::Sampler(&self.env_sampler),
                             },
+                            wgpu::BindGroupEntry {
+                                binding: 5,
+                                resource: wgpu::BindingResource::TextureView(&prepared.gobos.textures),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 6,
+                                resource: prepared.gobos.placements.as_entire_binding(),
+                            },
                         ],
                     });
                     if maps.is_some() {
-                        slot.frame_group_shadowed = Some((shadow_view.clone(), env_view.cloned(), group.clone()));
+                        let held = (shadow_view.clone(), env_view.cloned(), prepared.gobos.id, group.clone());
+                        slot.frame_group_shadowed = Some(held);
                     } else {
-                        slot.frame_group_unshadowed = Some((env_view.cloned(), group.clone()));
+                        slot.frame_group_unshadowed = Some((env_view.cloned(), prepared.gobos.id, group.clone()));
                     }
                     group
                 }
@@ -4844,10 +4874,12 @@ impl Lane {
         has_shadow: bool,
         shadow_view: &wgpu::TextureView,
         env: Option<&wgpu::TextureView>,
+        gobos: &GpuSurface,
     ) -> wgpu::BindGroup {
         let held = if has_shadow { &self.frame_group_shadowed } else { &self.frame_group_unshadowed };
-        if let Some((held, group)) = held
+        if let Some((held, held_gobos, group)) = held
             && held.as_ref() == env
+            && *held_gobos == gobos.id
         {
             return group.clone();
         }
@@ -4864,10 +4896,12 @@ impl Lane {
                     resource: wgpu::BindingResource::TextureView(env.unwrap_or(&renderer.env_dummy)),
                 },
                 wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(&renderer.env_sampler) },
+                wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&gobos.textures) },
+                wgpu::BindGroupEntry { binding: 6, resource: gobos.placements.as_entire_binding() },
             ],
         });
         let slot = if has_shadow { &mut self.frame_group_shadowed } else { &mut self.frame_group_unshadowed };
-        *slot = Some((env.cloned(), group.clone()));
+        *slot = Some((env.cloned(), gobos.id, group.clone()));
         group
     }
 
@@ -6456,6 +6490,7 @@ fn same_material(a: &Material, b: &Material) -> bool {
         && a.specular.to_bits() == b.specular.to_bits()
         && a.specular_color.to_array().map(f32::to_bits) == b.specular_color.to_array().map(f32::to_bits)
         && a.dispersion.to_bits() == b.dispersion.to_bits()
+        && a.triplanar.map(f32::to_bits) == b.triplanar.map(f32::to_bits)
         && a.clearcoat_normal_scale.to_bits() == b.clearcoat_normal_scale.to_bits()
         && a.smooth_clearcoat == b.smooth_clearcoat
         && a.uv_anisotropy == b.uv_anisotropy
@@ -6910,7 +6945,8 @@ fn push_draw(bytes: &mut Vec<u8>, material: &Material, matrix: &Mat4, mirrored: 
         | (u32::from(material.surface_maps.is_some()) << 21)
         | (u32::from(material.smooth_clearcoat) << 22)
         | (u32::from(material.uv_anisotropy) << 23)
-        | (u32::from(material.matcap.is_some()) << 24);
+        | (u32::from(material.matcap.is_some()) << 24)
+        | (u32::from(material.triplanar.is_some()) << 25);
     draw.u32s(&[mode, u32::from(material.wireframe), u32::from(material.double_sided), bits]);
     draw.vec4(material.clip_plane.map_or(Vec4::ZERO, |plane| plane / plane.truncate().length()));
     draw.f32s(&[
@@ -6930,6 +6966,7 @@ fn push_draw(bytes: &mut Vec<u8>, material: &Material, matrix: &Mat4, mirrored: 
         material.clearcoat_normal_scale,
         material.emissive_from_color,
     ]);
+    draw.f32s(&[material.triplanar.unwrap_or(0.0), 0.0, 0.0, 0.0]);
 }
 
 fn frame_uniform_with(
@@ -6985,7 +7022,8 @@ fn frame_uniform_with(
                 lights.vec4(light.position.extend(1.0));
                 lights.vec4(radiance.extend(bias));
                 lights.vec4((light.target - light.position).normalize_or(Vec3::NEG_Y).extend(0.0));
-                lights.f32s(&[outer, inner, 0.0, 0.0]);
+                let gobo = light.gobo.filter(|index| (*index as usize) < scene.gobos.len().min(MAX_GOBOS));
+                lights.f32s(&[outer, inner, gobo.map_or(0.0, |index| index as f32 + 1.0), 0.0]);
                 lights.f32s(&slot);
             }
             LightKind::RectArea { .. } => {
