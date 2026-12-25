@@ -7,6 +7,7 @@
 - `supermotion`: Templates `promo`, `listing` and `slideshow`.
 - `supermotion`: `TabletFrame`, camera cutouts on `PhoneFrame`, `TextBox`, `useUnit`, `SeamlessLoop` and `cursorZoom`.
 - `supermotion`: `physics()` simulates rigid bodies with joints, kinematic bodies and flat scenes, once, and saves the result: `<Composition bakes>`, `useBake`, `<Mesh baked>`, a sound on each impact. `catenary` hangs a rope without a simulation. Physics was run on macOS (Apple silicon) only.
+- `supermotion`: `gridSim({ rule: "reaction-diffusion" })` bakes Gray-Scott patterns, with `feed` and `kill`.
 - `supermotion`: `gridSim({ rule: "life" })` bakes the game of life, with `birth`, `survive`, `wrap`, a seeded `start.density` and discs that add live cells.
 - `supermotion`: `gridSim({ rule: "ripple" })` bakes water ripples with drops and moving discs that leave a wake; `useBake(name).image(track, at)` shows a grid track in `<Img>` or as a 3D `map`.
 - `supermotion`: `Scene3D quality={{ mode: "path" }}` path traces a scene on the CPU.

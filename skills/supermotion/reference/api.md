@@ -112,7 +112,7 @@ Bakes are saved in `.supermotion/cache/bakes` under a hash of the spec, fps, len
 
 ### Grid simulations (`gridSim`)
 
-`gridSim({ rule, width, height, ... })` (`GridSimOptions`; an obstacle key is a `GridPathKey`) runs a rule on a grid of cells and writes one grid track, `grid`. `rule` is `"ripple"` (water) or `"life"`. Positions and radii are in cells, and `[0, 0]` is the top left.
+`gridSim({ rule, width, height, ... })` (`GridSimOptions`; an obstacle key is a `GridPathKey`) runs a rule on a grid of cells and writes one grid track, `grid`. `rule` is `"ripple"` (water), `"life"` or `"reaction-diffusion"`. Positions and radii are in cells, and `[0, 0]` is the top left.
 
 ```tsx
 <Composition bakes={{ pool: gridSim({ rule: "ripple", width: 320, height: 180, colors: ["#0b2a4a", "#9bd8ff"],
@@ -125,8 +125,8 @@ const pool = useBake("pool");
 | Option | Default | Notes |
 |---|---|---|
 | `width`, `height` | required | Cells, 16 to 1024 each, at most 262,144 in all. |
-| `stepsPerFrame` | ripple 2, life 1 | 1 to 64. |
-| `start` | empty | `{ circles: [[x, y, radius]] }` and `{ image }`, a picture stretched to the grid and read by brightness. `life` also takes `{ density }`, the chance from 0 to 1 that a cell starts filled. |
+| `stepsPerFrame` | ripple 2, life 1, reaction-diffusion 16 | 1 to 64. |
+| `start` | empty | `{ circles: [[x, y, radius]] }` and `{ image }`, a picture stretched to the grid and read by brightness. `life` and `reaction-diffusion` also take `{ density }`, the chance from 0 to 1 that a cell starts filled. |
 | `obstacles` | none | Up to 64 moving discs `{ radius, path: [{ frame, position }] }`, straight between keys. |
 | `colors` | grey | `[low, high]`. |
 | `seed` | 0 | Places the drops and the `density` cells. |
@@ -148,6 +148,13 @@ An option of another rule is an error.
 | `birth` | `[3]` | Neighbour counts that make a dead cell live. |
 | `survive` | `[2, 3]` | Neighbour counts that keep a live cell. |
 | `wrap` | `true` | Join opposite edges. |
+
+`reaction-diffusion`: two chemicals that feed on each other (Gray-Scott), for coral and spot patterns. Circles, pictures, `density` cells and discs add the second chemical; with none of them nothing happens. The second colour marks where there is much of it. The edges are closed.
+
+| Option | Default | Notes |
+|---|---|---|
+| `feed` | 0.0545 | 0 to 0.1. |
+| `kill` | 0.062 | 0 to 0.1. |
 
 A grid takes one byte per cell per frame, or four with `colors`, up to 512 MiB.
 

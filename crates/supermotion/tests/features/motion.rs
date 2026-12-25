@@ -429,7 +429,7 @@ fn water_refuses_bad_settings() {
     for (kind, message) in [
         ("crowded", "gridSim: width x height must be at most 262144 cells, got 480000"),
         ("narrow", "gridSim: width must be a whole number from 16 to 1024, got 8"),
-        ("rule", r#"gridSim: rule must be one of "ripple", "life", got "lenia""#),
+        ("rule", r#"gridSim: rule must be one of "ripple", "life", "reaction-diffusion", got "lenia""#),
         ("field", "gridSim: feed is not a field"),
         ("fast", "gridSim: speed must be a number from 0 to 0.7, got 0.9"),
         ("eager", "gridSim: stepsPerFrame must be a whole number from 1 to 64, got 65"),
@@ -489,6 +489,40 @@ fn life_refuses_bad_settings() {
         ("water", "gridSim: damping is not a field of rule life"),
         ("thick", "gridSim: start.density must be a number from 0 to 1, got 2"),
         ("smoky", "gridSim: obstacles[0].emit is not a field"),
+    ] {
+        let error = still("cells.tsx", Some(json!({ "kind": kind }))).expect_err(kind).to_string();
+        assert!(error.contains(message), "{kind}: {error}");
+    }
+}
+
+fn lit_cells(kind: &str, frame: u32) -> Vec<(usize, usize)> {
+    let shown = cells(kind, frame);
+    (0..64)
+        .flat_map(|row| (0..64).map(move |column| (column, row)))
+        .filter(|&(column, row)| grey(&shown, (column * 5 + 2) / 2, (row * 5 + 2) / 2) > 128)
+        .collect()
+}
+
+fn furthest(cells: &[(usize, usize)]) -> f64 {
+    cells.iter().map(|&(x, y)| (x as f64 - 31.5).hypot(y as f64 - 31.5)).fold(0.0, f64::max)
+}
+
+#[test]
+fn the_default_feed_and_kill_spread_from_a_seed_circle() {
+    let start = furthest(&lit_cells("coral", 0));
+    let grown = furthest(&lit_cells("coral", 19));
+    assert!(start < 6.0 && grown > start + 6.0, "from {start} to {grown}");
+    assert_eq!(lit_cells("starved", 19), [], "too little feed and too much kill");
+    assert_eq!(lit_cells("sterile", 19), [], "nothing was seeded");
+    assert!(lit_cells("trailed", 19).iter().any(|&(x, y)| x < 24 && y < 20), "the disc leaves chemical behind");
+}
+
+#[test]
+fn reaction_diffusion_refuses_bad_settings() {
+    for (kind, message) in [
+        ("rich", "gridSim: feed must be a number from 0 to 0.1, got 0.2"),
+        ("deadly", "gridSim: kill must be a number from 0 to 0.1, got -1"),
+        ("born", "gridSim: birth is not a field of rule reaction-diffusion"),
     ] {
         let error = still("cells.tsx", Some(json!({ "kind": kind }))).expect_err(kind).to_string();
         assert!(error.contains(message), "{kind}: {error}");

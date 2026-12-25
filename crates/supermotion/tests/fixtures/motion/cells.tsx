@@ -14,6 +14,15 @@ function cells(props: Props): BakeSpec {
   if (props.kind === "barren") return gridSim({ ...CELLS, birth: [], survive: [], start: { circles: row([6, 7, 8]) } });
   if (props.kind === "soup") return gridSim({ ...CELLS, seed: props.seed, start: { density: 0.4 } });
   if (props.kind === "stamped") return gridSim({ ...CELLS, obstacles: sweep });
+  const dish = { rule: "reaction-diffusion", width: 64, height: 64, colors: ["#000000", "#ffffff"] } as const;
+  const drop: [number, number, number][] = [[32, 32, 5]];
+  if (props.kind === "coral") return gridSim({ ...dish, start: { circles: drop } });
+  if (props.kind === "starved") return gridSim({ ...dish, feed: 0.01, kill: 0.1, start: { circles: drop } });
+  if (props.kind === "sterile") return gridSim(dish);
+  if (props.kind === "trailed") return gridSim({ ...dish, obstacles: [{ radius: 4, path: [{ frame: 0, position: [12, 12] }, { frame: 19, position: [52, 12] }] }] });
+  if (props.kind === "rich") return gridSim({ ...dish, feed: 0.2 });
+  if (props.kind === "deadly") return gridSim({ ...dish, kill: -1 });
+  if (props.kind === "born") return gridSim({ ...dish, birth: [3] });
   const wrong: Record<string, object> = {
     crowd: { birth: [9] },
     listless: { survive: 3 },

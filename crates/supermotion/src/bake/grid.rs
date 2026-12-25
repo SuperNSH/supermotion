@@ -12,6 +12,7 @@ use super::{Job, Kind};
 use crate::Error;
 
 mod life;
+mod reaction;
 mod ripple;
 
 pub(super) const KIND: Kind = Kind {
@@ -27,7 +28,8 @@ const MAX_KEYS: usize = 10_000;
 const MAX_CIRCLES: usize = 10_000;
 
 const FIELDS: &[&str] = &["kind", "rule", "width", "height", "stepsPerFrame", "seed", "start", "obstacles", "colors"];
-const RULES: [(&str, u64, &[&str]); 2] = [("ripple", 2, ripple::FIELDS), ("life", 1, life::FIELDS)];
+const RULES: [(&str, u64, &[&str]); 3] =
+    [("ripple", 2, ripple::FIELDS), ("life", 1, life::FIELDS), ("reaction-diffusion", 16, reaction::FIELDS)];
 
 trait Rule {
     fn step(&mut self, scene: &Scene, frames: [f64; 2]);
@@ -227,7 +229,8 @@ fn scene(job: &Job) -> Result<(Scene, Box<dyn Rule>), Error> {
     let scene = Scene { width, height, steps, seed, circles, picture, density, obstacles, colors };
     let rule: Box<dyn Rule> = match rule {
         "ripple" => Box::new(ripple::Ripple::new(map, &scene, job.fps)?),
-        _ => Box::new(life::Life::new(map, &scene)?),
+        "life" => Box::new(life::Life::new(map, &scene)?),
+        _ => Box::new(reaction::Reaction::new(map, &scene)?),
     };
     Ok((scene, rule))
 }

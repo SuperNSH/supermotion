@@ -1,7 +1,7 @@
 export type GridPathKey = { frame: number; position: [number, number] };
 
 export type GridSimOptions = {
-  rule: "ripple" | "life";
+  rule: "ripple" | "life" | "reaction-diffusion";
   width: number;
   height: number;
   stepsPerFrame?: number;
@@ -15,6 +15,8 @@ export type GridSimOptions = {
   birth?: number[];
   survive?: number[];
   wrap?: boolean;
+  feed?: number;
+  kill?: number;
 };
 
 export function gridSim(options: GridSimOptions): GridSimOptions & { kind: "gridSim" } {
