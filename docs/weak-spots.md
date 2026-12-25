@@ -6,7 +6,7 @@ fix it. "Read" means the code was read and nothing was measured. Delete an entry
 ## Speed
 
 - **Path tracing runs on the CPU.** `quality={{ mode: "path" }}` never uses the graphics card. A 1080p frame at 64 samples took
-  35 s on a busy M3 Max; an 8 second scene at 1280x720 was estimated at 26 minutes on a Ryzen 5 5600H. Plan:
+  35 s on a busy M3 Max. At 960x540 with 12 to 20 samples a Ryzen 5 5600H laptop took 6 to 12 s a frame. Plan:
   [plans/gpu-path-tracing.md](plans/gpu-path-tracing.md). L
 - **A bake simulates the whole composition.** `physics()` and `gridSim()` have no length of their own, so an 8 second cloth
   scene in a 120 second video simulates 120 seconds, without progress. One still took 39.7 s instead of 4.8 s. Until it is
@@ -30,6 +30,7 @@ fix it. "Read" means the code was read and nothing was measured. Delete an entry
 
 - **A render does not say which renderer it used.** `--renderer auto` goes to the CPU without a word when the graphics card
   fails, and a software adapter counts as a card. `doctor` does not name the adapter. S
+- **`audio.loudness` can miss its target without a warning.** A video that asked for -16 LUFS came out at -20.6. S
 - **A motion blur sample that cannot be drawn is dropped** and the whole frame takes its place, without a warning. S
 
 ## Refused input

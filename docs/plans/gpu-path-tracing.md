@@ -1,7 +1,7 @@
 # Path tracing on the graphics card
 
 Not started; listed in [weak-spots.md](../weak-spots.md). `<Scene3D quality={{ mode: "path" }}>` traces on the CPU only, with `--renderer gpu` too, so a card's ray
-tracing cores are not used. An 8 second scene at 1280x720 was estimated at about 26 minutes on a Ryzen 5 5600H laptop.
+tracing cores are not used. At 960x540 with 12 to 20 samples a Ryzen 5 5600H laptop took 6 to 12 s a frame.
 The code is `crates/supermotion-3d/src/path/`: the tracer, its BVH, the denoiser and the photons for caustics.
 
 Steps, each usable on its own:
