@@ -36,6 +36,27 @@ export function Stacked(props: {
   );
 }
 
+export type Band = { readonly width: number; readonly height: number; readonly key: string };
+
+export function Banded(props: {
+  source: string;
+  uniforms: Record<string, ShaderUniform>;
+  band: Band;
+  style: ViewStyle;
+  content: JSX.Element;
+  picture: JSX.Element;
+}) {
+  const { width, height } = props.band;
+  return (
+    <View style={{ ...props.style, overflow: "hidden" }}>
+      <ShaderEffect source={props.source} uniforms={props.uniforms} style={{ position: "absolute", left: 0, top: 0, right: 0, bottom: -height, minWidth: width }}>
+        <View style={{ position: "absolute", left: 0, top: 0, right: 0, bottom: height }}>{props.content}</View>
+        <View style={{ position: "absolute", left: 0, bottom: 0, width: "100%", height }}>{props.picture}</View>
+      </ShaderEffect>
+    </View>
+  );
+}
+
 export function stackedProgram(source: string): string {
   const entry = /\bfn\s+shade\b/.exec(blankWgslComments(source));
   const named = entry

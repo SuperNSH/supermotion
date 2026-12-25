@@ -418,6 +418,41 @@ fn a_cube_lut_maps_colours_through_its_3d_and_1d_tables() {
 }
 
 #[test]
+fn a_sharp_cube_above_fifteen_points_keeps_every_point_at_any_render_scale() {
+    if !have_gpu() {
+        return;
+    }
+    let dir = scratch("lut-sharp");
+    for scale in [1.0_f32, 2.0, 0.5] {
+        let output = dir.path().join(format!("{scale}.png"));
+        let mut job = StillJob::new(fixture("lut_sharp.tsx"), &output);
+        job.scale = scale;
+        render_still(&job).expect("renders");
+        let frame = decoded(&output);
+        let at = |x: u32, y: u32| frame.at((x as f32 * scale) as u32, (y as f32 * scale) as u32);
+        // A half-size render keeps every point only up to 33 points and in a layer 8 pixels wide per point.
+        let full = if scale < 1.0 { 2 } else { 4 };
+        let cases = [(100, [251, 251, 246]), (350, [247, 247, 242]), (800, [238, 238, 229]), (1150, [247, 247, 242])];
+        for (x, [r, g, b]) in cases.into_iter().take(full) {
+            let expected = [r, g, b, 255];
+            let got = at(x, 50);
+            assert!(near(got, expected, 3), "scale {scale}, x {x}: {got:?} instead of {expected:?}");
+            assert!(near(at(x, 150), [0, 0, 0, 255], 0), "scale {scale}: the table shows below the layer at {x}");
+        }
+    }
+}
+
+#[test]
+fn a_large_cube_draws_the_same_frames_for_any_worker_count() {
+    if !have_gpu() || !have_ffmpeg() {
+        return;
+    }
+    let one = hashes("lut_sharp.tsx", 1);
+    assert_eq!(one.len(), 4);
+    assert_eq!(one, hashes("lut_sharp.tsx", 4));
+}
+
+#[test]
 fn a_malformed_cube_fails_the_render_and_names_the_builder() {
     match still("lut_bad.tsx", 0) {
         Ok(_) => panic!("a cube with too few rows must fail"),

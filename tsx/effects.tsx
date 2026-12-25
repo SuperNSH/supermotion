@@ -1,11 +1,11 @@
-import { Canvas, Shader, ShaderEffect, Text, View, type AnimatedNode, type CanvasRenderingContext2D, type ImageAsset, type JSX, type ViewStyle } from "nsh";
+import { Canvas, Image, Shader, ShaderEffect, Text, View, type AnimatedNode, type CanvasRenderingContext2D, type ImageAsset, type JSX, type ViewStyle } from "nsh";
 
 import { ConfigContext, FrameContext, isAudioPass } from "./host";
 import { hashSeed, interpolate } from "./math";
 import { drift, type XY } from "./motion";
 import { curlNoise2D, type Seed } from "./noise";
 import { walkPath } from "./path-grammar";
-import { stackedProgram, Stacked } from "./stack";
+import { Banded, stackedProgram, Stacked, type Band } from "./stack";
 import { ambientStyle } from "./styles";
 import { blankWgslComments, checkShaderValue, checkWgsl, leakWgsl, smearWgsl, type ShaderParam } from "./wgsl";
 
@@ -27,6 +27,7 @@ type ProgramStep = {
   readonly source: string;
   readonly uniforms: Readonly<Record<string, ShaderParam | AnimatedNode>>;
   readonly map?: () => JSX.Element;
+  readonly band?: Band;
 };
 
 export type EffectStep =
@@ -151,7 +152,8 @@ type CubeTable = {
   readonly rows: Float64Array;
 };
 
-const MAX_CUBE = 15;
+const INLINE_CUBE = 15;
+const TABLE_CUBE = 65;
 const MAX_CURVE = 1024;
 const MIN_DOMAIN = 0.00001;
 
@@ -252,13 +254,13 @@ function resampleCurve(table: CubeTable): Float64Array {
 
 function resampleCube(table: CubeTable): Float64Array {
   const n = table.size;
-  if (n <= MAX_CUBE) return table.rows;
+  if (n <= TABLE_CUBE) return table.rows;
   const rows = table.rows;
-  const out = new Float64Array(MAX_CUBE ** 3 * 3);
-  const step = (n - 1) / (MAX_CUBE - 1);
-  const base = new Int32Array(MAX_CUBE);
-  const frac = new Float64Array(MAX_CUBE);
-  for (let index = 0; index < MAX_CUBE; index++) {
+  const out = new Float64Array(TABLE_CUBE ** 3 * 3);
+  const step = (n - 1) / (TABLE_CUBE - 1);
+  const base = new Int32Array(TABLE_CUBE);
+  const frac = new Float64Array(TABLE_CUBE);
+  for (let index = 0; index < TABLE_CUBE; index++) {
     const x = index * step;
     base[index] = Math.min(Math.floor(x), n - 2);
     frac[index] = x - base[index];
@@ -266,13 +268,13 @@ function resampleCube(table: CubeTable): Float64Array {
   const dy = n * 3;
   const dz = n * n * 3;
   let o = 0;
-  for (let b = 0; b < MAX_CUBE; b++) {
+  for (let b = 0; b < TABLE_CUBE; b++) {
     const fb = frac[b];
     const bz = base[b] * dz;
-    for (let g = 0; g < MAX_CUBE; g++) {
+    for (let g = 0; g < TABLE_CUBE; g++) {
       const fg = frac[g];
       const byz = bz + base[g] * dy;
-      for (let r = 0; r < MAX_CUBE; r++) {
+      for (let r = 0; r < TABLE_CUBE; r++) {
         const fr = frac[r];
         const at = byz + base[r] * 3;
         for (let channel = 0; channel < 3; channel++) {
@@ -311,19 +313,84 @@ function wgslVec3(values: readonly number[]): string {
 const UNPACK = `
   return vec3f(f32(v & 1023u), f32((v >> 10u) & 1023u), f32(v >> 20u)) / 1023.0;`;
 
-const LUT_SOURCES = new Map<string, string>();
+const LUTS = new Map<string, (intensity: number) => Effect>();
 
-function lutOf(cube: string): string {
-  const known = LUT_SOURCES.get(cube);
+function lutOf(cube: string): (intensity: number) => Effect {
+  const known = LUTS.get(cube);
   if (known !== undefined) return known;
-  const source = lutSource(parseCube(cube));
-  LUT_SOURCES.set(cube, source);
-  return source;
+  const table = parseCube(cube);
+  const build = table.dimensions === 3 && table.size > INLINE_CUBE ? bandedLut(table) : inlineLut(lutSource(table));
+  LUTS.set(cube, build);
+  return build;
+}
+
+function inlineLut(source: string): (intensity: number) => Effect {
+  return (intensity) => solo(source, [field("intensity", "f32", intensity)]);
+}
+
+function lutDomain(table: CubeTable): string {
+  const span = table.high.map((value, channel) => value - table.low[channel]);
+  return `clamp((c.rgb - ${wgslVec3(table.low)}) / ${wgslVec3(span)}, vec3f(0.0), vec3f(1.0))`;
+}
+
+const TRILINEAR = (at: string, n: number) => `
+  let x = DOMAIN * ${n - 1}.0;
+  let i = min(vec3u(floor(x)), vec3u(${n - 2}u));
+  let f = x - vec3f(i);
+  let c00 = mix(${at}(i), ${at}(i + vec3u(1u, 0u, 0u)), f.x);
+  let c10 = mix(${at}(i + vec3u(0u, 1u, 0u)), ${at}(i + vec3u(1u, 1u, 0u)), f.x);
+  let c01 = mix(${at}(i + vec3u(0u, 0u, 1u)), ${at}(i + vec3u(1u, 0u, 1u)), f.x);
+  let c11 = mix(${at}(i + vec3u(0u, 1u, 1u)), ${at}(i + vec3u(1u, 1u, 1u)), f.x);
+  let graded = mix(mix(c00, c10, f.y), mix(c01, c11, f.y), f.z);`;
+
+// why: BMP stores rows bottom-up as blue, green, red, and pads each to 4 bytes, so width must be a multiple of 4.
+function bmpUri(rows: Float64Array, width: number, height: number): string {
+  const size = width * height * 3;
+  const file = new Uint8Array(54 + size);
+  const view = new DataView(file.buffer);
+  file.set([66, 77]);
+  [[2, 54 + size], [10, 54], [14, 40], [18, width], [22, height], [34, size]].forEach(([at, value]) => view.setUint32(at, value, true));
+  view.setUint16(26, 1, true);
+  view.setUint16(28, 24, true);
+  let to = 54;
+  for (let y = height - 1; y >= 0; y--) {
+    for (let at = y * width * 3; at < (y + 1) * width * 3; at += 3) {
+      for (let channel = 2; channel >= 0; channel--) file[to++] = Math.round(Math.min(1, Math.max(0, rows[at + channel] ?? 0)) * 255);
+    }
+  }
+  return `data:image/bmp;base64,${(file as Uint8Array & { toBase64(): string }).toBase64()}`;
+}
+
+function bandedLut(table: CubeTable): (intensity: number) => Effect {
+  const n = Math.min(table.size, TABLE_CUBE);
+  const columns = n * 4;
+  const rows = Math.ceil((n * n) / 4);
+  const height = n <= 33 ? rows * 2 : rows;
+  const uri = bmpUri(resampleCube(table), columns, rows);
+  const source = `
+struct Uniforms { intensity: f32 }
+
+fn lut_at(i: vec3u) -> vec3f {
+  let index = i.x + i.y * ${n}u + i.z * ${n * n}u;
+  let texel = vec2f(f32(index % ${columns}u), f32(index / ${columns}u)) + vec2f(0.5);
+  let pixels = round(nsh.size * nsh.scale);
+  let band = ${height}.0 * nsh.scale;
+  let at = vec2f(0.0, pixels.y - band) + texel / vec2f(${columns}.0, ${rows}.0) * vec2f(pixels.x, band);
+  return sample_content((floor(at) + vec2f(0.5)) / pixels).rgb;
+}
+
+fn shade(uv: vec2f) -> vec4f {
+  let c = sample_content(uv);${TRILINEAR("lut_at", n).replace("DOMAIN", lutDomain(table))}
+  return vec4f(mix(c.rgb, graded, uniforms.intensity), c.a);
+}
+`;
+  const map = () => <Image src={uri} style={{ width: "100%", height: "100%", objectFit: "fill", imageRendering: "pixelated" }} />;
+  const band: Band = { width: columns, height, key: uri };
+  return (intensity) => ({ steps: [{ kind: "program", source, uniforms: { intensity }, map, band }] });
 }
 
 function lutSource(table: CubeTable): string {
-  const span = table.high.map((value, channel) => value - table.low[channel]);
-  const domain = `clamp((c.rgb - ${wgslVec3(table.low)}) / ${wgslVec3(span)}, vec3f(0.0), vec3f(1.0))`;
+  const domain = lutDomain(table);
   const finish = `  return vec4f(mix(c.rgb, graded, U.intensity), c.a);
 }
 `;
@@ -348,25 +415,16 @@ fn F.run(uv: vec2f) -> vec4f {
   let graded = vec3f(r, g, b);
 ${finish}`;
   }
-  const rows = resampleCube(table);
-  const n = Math.round(Math.cbrt(rows.length / 3));
+  const n = table.size;
   return `
-const F.table = array<u32, ${n * n * n}>(${tableEntries(rows)});
+const F.table = array<u32, ${n * n * n}>(${tableEntries(table.rows)});
 
 fn F.at(i: vec3u) -> vec3f {
   let v = F.table[i.x + i.y * ${n}u + i.z * ${n * n}u];${UNPACK}
 }
 
 fn F.run(uv: vec2f) -> vec4f {
-  let c = sample_content(uv);
-  let x = ${domain} * ${n - 1}.0;
-  let i = min(vec3u(floor(x)), vec3u(${n - 2}u));
-  let f = x - vec3f(i);
-  let c00 = mix(F.at(i), F.at(i + vec3u(1u, 0u, 0u)), f.x);
-  let c10 = mix(F.at(i + vec3u(0u, 1u, 0u)), F.at(i + vec3u(1u, 1u, 0u)), f.x);
-  let c01 = mix(F.at(i + vec3u(0u, 0u, 1u)), F.at(i + vec3u(1u, 0u, 1u)), f.x);
-  let c11 = mix(F.at(i + vec3u(0u, 1u, 1u)), F.at(i + vec3u(1u, 1u, 1u)), f.x);
-  let graded = mix(mix(c00, c10, f.y), mix(c01, c11, f.y), f.z);
+  let c = sample_content(uv);${TRILINEAR("F.at", n).replace("DOMAIN", domain)}
 ${finish}`;
 }
 
@@ -1018,6 +1076,14 @@ function mapOf(who: string, map: unknown): () => JSX.Element {
   return map as () => JSX.Element;
 }
 
+function stacked(step: ProgramStep): boolean {
+  return step.map !== undefined && step.band === undefined;
+}
+
+function keyOf(step: ShaderStep | ProgramStep): string {
+  return step.kind === "program" ? (step.band?.key ?? step.source) : step.functions;
+}
+
 function programPass(step: ProgramStep, index: number, hasSplit: boolean): ShaderPass {
   let source = step.source;
   if (hasSplit) {
@@ -1031,9 +1097,10 @@ fn shade(uv: vec2f) -> vec4f {
   }
   return {
     kind: "shader",
-    source: step.map === undefined ? source : stackedProgram(source),
+    source: stacked(step) ? stackedProgram(source) : source,
     map: step.map,
-    slots: [{ index, functions: step.source }],
+    band: step.band,
+    slots: [{ index, functions: keyOf(step) }],
     usesTime: false,
     usesRate: false,
   };
@@ -1703,7 +1770,7 @@ fn F.run(uv: vec2f) -> vec4f {
     );
   },
   lut({ cube, intensity = 1 }: { cube: string; intensity?: number }): Effect {
-    return solo(lutOf(cube), [field("intensity", "f32", number("Fx.lut", "intensity", intensity, 0, 1))]);
+    return lutOf(cube)(number("Fx.lut", "intensity", intensity, 0, 1));
   },
   levels({ black = 0, white = 1, gamma = 1, outBlack = 0, outWhite = 1 }: { black?: number; white?: number; gamma?: number; outBlack?: number; outWhite?: number } = {}): Effect {
     const low = number("Fx.levels", "black", black, 0, 1);
@@ -1886,6 +1953,7 @@ type ShaderPass = {
   readonly usesTime: boolean;
   readonly usesRate: boolean;
   readonly map?: () => JSX.Element;
+  readonly band?: Band;
 };
 
 type CssPass = { readonly kind: "css"; readonly indices: readonly number[] };
@@ -2059,7 +2127,7 @@ function uniformsOf(
   const uniforms: Uniforms = {};
   for (const slot of pass.slots) {
     const step = steps[slot.index];
-    if (step.kind === "css" || (step.kind === "program" ? step.source : step.functions) !== slot.functions) {
+    if (step.kind === "css" || keyOf(step) !== slot.functions) {
       throw new Error(`<Effects>: chain step ${slot.index} changed between frames; keep the same effects in the same order`);
     }
     if (step.kind === "program") Object.assign(uniforms, step.uniforms);
@@ -2094,7 +2162,7 @@ export function Effects(props: EffectsProps) {
   const mounted = stepsOf(props.chain, hasSplit);
   for (const step of mounted) {
     if (step.kind === "program") {
-      checkWgsl("Fx.custom", step.map === undefined ? step.source : stackedProgram(step.source), step.uniforms);
+      checkWgsl("Fx.custom", stacked(step) ? stackedProgram(step.source) : step.source, step.uniforms);
     }
   }
   const count = mounted.length;
@@ -2129,6 +2197,18 @@ function shaderLayer(
 ): JSX.Element {
   const splitSpec = (): SplitSpec | undefined => (hasSplit ? splitSpecOf(props.split, props.splitSide) : undefined);
   const Picture = pass.map;
+  if (Picture !== undefined && pass.band !== undefined) {
+    return (
+      <Banded
+        source={pass.source}
+        uniforms={uniformsOf(props.chain, pass, time, fps, count, splitSpec())}
+        band={pass.band}
+        style={FILL}
+        content={content}
+        picture={<Picture />}
+      />
+    );
+  }
   if (Picture !== undefined) {
     return (
       <Stacked
