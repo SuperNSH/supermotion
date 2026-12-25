@@ -1,5 +1,5 @@
 use std::io::Cursor;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use glam::{Mat4, Vec2, Vec3, Vec4};
 use image::{DynamicImage, ImageDecoder, ImageReader};
@@ -615,6 +615,7 @@ pub struct Texture {
     pub uv_set: u8,
     pub(crate) raw_rgba8: Option<Vec<u8>>,
     unconverted_rgba8: Option<Vec<u8>>,
+    pixel_digest: Arc<OnceLock<[u8; 32]>>,
 }
 
 pub(crate) fn srgb_u8_to_linear_lut() -> &'static [f32; 256] {
@@ -659,6 +660,7 @@ impl Texture {
             uv_set: 0,
             raw_rgba8: Some(rgba.to_vec()),
             unconverted_rgba8: None,
+            pixel_digest: Arc::default(),
         })
     }
 
@@ -697,6 +699,7 @@ impl Texture {
             uv_set: 0,
             raw_rgba8: Some(rgba.to_vec()),
             unconverted_rgba8: None,
+            pixel_digest: Arc::default(),
         })
     }
 
@@ -749,6 +752,7 @@ impl Texture {
                 uv_set: self.uv_set,
                 raw_rgba8: None,
                 unconverted_rgba8: None,
+                pixel_digest: Arc::default(),
             }
         };
         out.wrap_u = self.wrap_u;
@@ -785,6 +789,29 @@ impl Texture {
     pub fn with_rotation(mut self, rotation: f32) -> Self {
         self.rotation = rotation;
         self
+    }
+
+    pub(crate) fn pixel_digest(&self) -> [u8; 32] {
+        *self.pixel_digest.get_or_init(|| {
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(&[u8::from(self.linear)]);
+            if let Some(raw) = &self.raw_rgba8 {
+                hasher.update(raw);
+                if let Some(unconverted) = &self.unconverted_rgba8 {
+                    hasher.update(unconverted);
+                }
+            } else {
+                let mut block = [0; 4096];
+                for texels in self.texels.chunks(block.len() / 16) {
+                    let values = texels.iter().flat_map(|texel| texel.to_array());
+                    for (bytes, value) in block.as_chunks_mut::<4>().0.iter_mut().zip(values) {
+                        *bytes = value.to_bits().to_le_bytes();
+                    }
+                    hasher.update(&block[..texels.len() * 16]);
+                }
+            }
+            *hasher.finalize().as_bytes()
+        })
     }
 
     pub(crate) fn check(&self, what: &str) -> Result<()> {
@@ -1624,11 +1651,47 @@ pub struct Dof {
     pub focus_distance: f32,
     pub aperture: f32,
     pub max_blur: f32,
+    pub blades: u32,
+    pub blade_rotation: f32,
+    pub squeeze: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct GodRays {
+    pub position: Vec3,
+    pub intensity: f32,
+    pub decay: f32,
+    pub samples: u32,
+}
+
+impl Default for GodRays {
+    fn default() -> Self {
+        Self { position: Vec3::ZERO, intensity: 1.0, decay: 0.97, samples: 64 }
+    }
+}
+
+impl GodRays {
+    fn check(&self) -> Result<()> {
+        if !self.position.is_finite() {
+            return Err(Error::new("Scene3D: godRays position must be finite"));
+        }
+        if !(self.intensity.is_finite() && self.intensity >= 0.0) {
+            return Err(Error::new(format!("Scene3D: godRays intensity must be 0 or more, not {}", self.intensity)));
+        }
+        if !(0.0..=1.0).contains(&self.decay) {
+            return Err(Error::new(format!("Scene3D: godRays decay must be from 0 to 1, not {}", self.decay)));
+        }
+        if !(1..=256).contains(&self.samples) {
+            return Err(Error::new(format!("Scene3D: godRays samples must be from 1 to 256, not {}", self.samples)));
+        }
+        Ok(())
+    }
 }
 
 impl Default for Dof {
     fn default() -> Self {
-        Self { focus_distance: 5.0, aperture: 0.05, max_blur: 0.02 }
+        Self { focus_distance: 5.0, aperture: 0.05, max_blur: 0.02, blades: 0, blade_rotation: 0.0, squeeze: 1.0 }
     }
 }
 
@@ -1651,6 +1714,15 @@ impl Dof {
                 "Scene3D: dof maxBlur must be finite and from 0 to 0.1, not {}",
                 self.max_blur
             )));
+        }
+        if !(self.blades == 0 || (3..=16).contains(&self.blades)) {
+            return Err(Error::new(format!("Scene3D: dof blades must be 0 or from 3 to 16, not {}", self.blades)));
+        }
+        if !self.blade_rotation.is_finite() {
+            return Err(Error::new("Scene3D: dof bladeRotation must be a finite number"));
+        }
+        if !(1.0..=4.0).contains(&self.squeeze) {
+            return Err(Error::new(format!("Scene3D: dof squeeze must be from 1 to 4, not {}", self.squeeze)));
         }
         Ok(())
     }
@@ -1826,6 +1898,7 @@ pub struct Scene {
     pub bloom: Option<Bloom>,
     pub ssao: Option<Ssao>,
     pub dof: Option<Dof>,
+    pub god_rays: Option<GodRays>,
     pub post: Option<PostFx>,
     pub motion_blur: Option<MotionBlur>,
     pub output: Output,
@@ -1855,6 +1928,7 @@ impl Default for Scene {
             bloom: None,
             ssao: None,
             dof: None,
+            god_rays: None,
             post: None,
             motion_blur: None,
             output: Output::Color,
@@ -1875,6 +1949,14 @@ impl Scene {
                 "Scene3D: backgroundBlurriness must be from 0 to 1, not {}",
                 self.background_blurriness
             )));
+        }
+        if let Some(rays) = self.god_rays {
+            rays.check()?;
+            if self.background.is_none() && !(self.background_environment && self.env_map.is_some()) {
+                return Err(Error::new(
+                    "Scene3D: godRays needs a background colour or background=\"environment\" to make beams",
+                ));
+            }
         }
         Ok(())
     }

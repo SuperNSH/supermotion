@@ -86,6 +86,7 @@ pub(crate) fn data_scene(scene: &Scene, height: u32, gpu: bool) -> Result<Option
     out.bloom = None;
     out.ssao = None;
     out.dof = None;
+    out.god_rays = None;
     out.post = None;
     out.motion_blur = None;
     if scene.output == Output::ObjectId {

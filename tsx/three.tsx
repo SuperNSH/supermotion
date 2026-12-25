@@ -133,6 +133,8 @@ export type Material3D = {
   matcap?: TextureSource3D;
   emissiveMap?: TextureSource3D;
   normalMap?: TextureSource3D;
+  bumpMap?: TextureSource3D;
+  bumpScale?: number;
   roughnessMap?: TextureSource3D;
   metalRoughMap?: TextureSource3D;
   aoMap?: TextureSource3D;
@@ -289,6 +291,7 @@ export type ObjectDesc3D = ShadowFlags3D & ModelPose3D & {
     | "extrude"
     | "sdf"
     | "surface"
+    | "water"
     | "line"
     | "lineSegments"
     | "points"
@@ -307,6 +310,7 @@ export type ObjectDesc3D = ShadowFlags3D & ModelPose3D & {
   lights?: boolean | number;
   materialOverrides?: Record<string, Material3D>;
   morphWeights?: Record<string, number>;
+  decals?: Decal3D[];
   points?: Vec2[] | Vec3[];
   path?: Vec3[];
   contours?: Vec2[][];
@@ -343,6 +347,13 @@ export type ObjectDesc3D = ShadowFlags3D & ModelPose3D & {
   map?: TextureSource3D;
   text?: string;
   size?: number | Vec2;
+  waves?: number;
+  height?: number;
+  wavelength?: number;
+  direction?: number;
+  foam?: number;
+  seed?: number;
+  time?: number;
   reflectivity?: number;
   fresnel?: number;
   roughness?: number;
@@ -375,6 +386,7 @@ export type Scene3DDesc = {
   bloom?: Bloom3D | null;
   ssao?: Ssao3D | boolean | null;
   dof?: Dof3D | null;
+  godRays?: GodRays3D | null;
   post?: PostFx3D | null;
   motionBlur?: MotionBlur3D | null;
   lights?: LightDesc3D[];
@@ -419,7 +431,15 @@ export type Fog3D =
 export type Bloom3D = { threshold?: number; intensity?: number; radius?: number };
 
 export type Ssao3D = { radius?: number; intensity?: number; bias?: number };
-export type Dof3D = { focusDistance?: number; aperture?: number; maxBlur?: number };
+export type Dof3D = {
+  focusDistance?: number;
+  aperture?: number;
+  maxBlur?: number;
+  blades?: number;
+  bladeRotation?: number;
+  squeeze?: number;
+};
+export type GodRays3D = { position: Vec3; intensity?: number; decay?: number; samples?: number };
 export type MotionBlur3D = { samples?: number; shutterAngle?: number };
 export type PostFx3D = {
   vignette?: number;
@@ -460,14 +480,18 @@ type SceneValues = {
   bloom?: Bloom3D | null;
   ssao?: Ssao3D | boolean | null;
   dof?: Dof3D | null;
+  godRays?: GodRays3D | null;
   post?: PostFx3D | null;
   motionBlur?: MotionBlur3D | null;
 };
 
 export type Scene3DProps = Reactive3D<SceneValues> & { children?: JSX.Element };
 
+export type Decal3D = { map: TextureSource3D; position?: Vec3; rotation?: Vec3; size: Vec3 };
+
 export type MeshProps = Reactive3D<
   Solid3D & ModelPose3D & {
+    decals?: Decal3D[];
     geometry?: Geometry;
     args?: number[];
     src?: string;
@@ -551,6 +575,20 @@ type SurfaceValues = ShadowFlags3D &
   };
 
 export type Surface3DProps = Reactive3D<SurfaceValues> & { fn: (u: number, v: number) => Vec3 };
+
+type WaterValues = {
+  size?: number | Vec2;
+  segments?: number;
+  waves?: number;
+  height?: number;
+  wavelength?: number;
+  direction?: number;
+  foam?: number;
+  seed?: number;
+  time?: number;
+};
+
+export type Water3DProps = Reactive3D<Solid3D & WaterValues>;
 
 export type Line3DProps = Reactive3D<
   Transform3D & { points: Vec3[]; width?: number; color?: ColorInput3D; draw?: Draw3D }
@@ -1186,6 +1224,7 @@ const KIND_COMPONENTS: Record<ObjectDesc3D["kind"], string> = {
   extrude: "Extrude3D",
   sdf: "Sdf3D",
   surface: "Surface3D",
+  water: "Water3D",
   line: "Line3D",
   lineSegments: "LineSegments3D",
   points: "Points3D",
@@ -1271,6 +1310,7 @@ function normalizeSceneDesc(desc: Scene3DDesc, size?: PictureSize): Record<strin
     if (obj.lights !== undefined) out.lights = modelLights(label, obj.lights);
     Object.assign(out, modelPose(label, obj));
     if (obj.morphWeights !== undefined) out.morphWeights = morphWeightsJson(label, obj.morphWeights);
+    if (obj.decals !== undefined) out.decals = decalsJson(label, obj.decals);
     if (obj.materialOverrides !== undefined) {
       const overrides = materialOverridesJson(label, obj.materialOverrides);
       if (overrides !== null) out.materialOverrides = overrides;
@@ -1337,7 +1377,8 @@ function normalizeSceneDesc(desc: Scene3DDesc, size?: PictureSize): Record<strin
     if (spriteRotation) out.rotation = (finite(label, "rotation", obj.rotation as number) * Math.PI) / 180;
     if (obj.map !== undefined) out.map = textureSourceJson(label, "map", obj.map);
     if (obj.text !== undefined) out.text = obj.text;
-    if (obj.size !== undefined) {
+    if (obj.kind === "water") Object.assign(out, waterFields(label, obj as WaterValues));
+    else if (obj.size !== undefined) {
       out.size =
         obj.kind === "sprite" && typeof obj.size !== "number"
           ? spriteSize(label, obj.size)
@@ -1367,6 +1408,7 @@ function normalizeSceneDesc(desc: Scene3DDesc, size?: PictureSize): Record<strin
     bloom: desc.bloom === null ? null : bloomJson(component, desc.bloom),
     ssao: ssaoJson(component, desc.ssao),
     dof: dofJson(component, desc.dof, desc.camera, size),
+    godRays: godRaysJson(component, desc.godRays),
     post: desc.post === null ? null : postJson(component, desc.post),
     lights,
     objects,
@@ -1537,6 +1579,19 @@ function surfaceMapsJson(component: string, material: Material3D): Record<string
   return out;
 }
 
+function decalsJson(component: string, decals: Decal3D[]): Record<string, unknown>[] {
+  if (!Array.isArray(decals)) throw new Error(`${component}: decals must be a list`);
+  return decals.map((decal) => ({
+    map: textureSourceJson(component, "decal map", decal.map),
+    matrix: transform(
+      decal.position === undefined ? [0, 0, 0] : vec3(component, "decal position", decal.position),
+      decal.rotation === undefined ? [0, 0, 0] : vec3(component, "decal rotation", decal.rotation),
+      [1, 1, 1],
+    ),
+    size: vec3(component, "decal size", decal.size),
+  }));
+}
+
 function materialJson(component: string, material: Material3D | null | undefined): Record<string, unknown> | null {
   if (material === undefined || material === null) return null;
   const color = material.color === undefined || material.color === null ? null : colorInputJson(component, material.color as ColorInput3D);
@@ -1599,6 +1654,8 @@ function materialJson(component: string, material: Material3D | null | undefined
     matcap: textureSourceJson(component, "material matcap", material.matcap),
     emissiveMap: textureSourceJson(component, "material emissiveMap", material.emissiveMap),
     normalMap: textureSourceJson(component, "material normalMap", material.normalMap),
+    bumpMap: textureSourceJson(component, "material bumpMap", material.bumpMap),
+    bumpScale: optionalFinite(component, "material bumpScale", material.bumpScale),
     roughnessMap: textureSourceJson(component, "material roughnessMap", material.roughnessMap),
     metalRoughMap: textureSourceJson(component, "material metalRoughMap", material.metalRoughMap),
     aoMap: textureSourceJson(component, "material aoMap", material.aoMap),
@@ -1689,6 +1746,9 @@ function dofJson(
     focusDistance: optionalFinite(component, "dof focusDistance", dof.focusDistance),
     aperture: optionalFinite(component, "dof aperture", dof.aperture),
     maxBlur: optionalFinite(component, "dof maxBlur", dof.maxBlur),
+    blades: optionalFinite(component, "dof blades", dof.blades),
+    bladeRotation: optionalFinite(component, "dof bladeRotation", dof.bladeRotation),
+    squeeze: optionalFinite(component, "dof squeeze", dof.squeeze),
   };
   if (lens === undefined || size === undefined) return out;
   if (out.aperture !== null) throw new Error("dof: give aperture or camera.fStop, not both");
@@ -1700,6 +1760,16 @@ function dofJson(
   const maxBlur = out.maxBlur ?? DEFAULT_MAX_BLUR;
   out.aperture = maxBlur > 0 ? focal ** 2 / (2 * fStop * (focus - focal) * sensorHeight * maxBlur) : 0;
   return out;
+}
+
+function godRaysJson(component: string, rays: GodRays3D | null | undefined): Record<string, unknown> | null {
+  if (rays === undefined || rays === null) return null;
+  return {
+    position: vec3(component, "godRays position", rays.position),
+    intensity: optionalFinite(component, "godRays intensity", rays.intensity),
+    decay: optionalFinite(component, "godRays decay", rays.decay),
+    samples: optionalFinite(component, "godRays samples", rays.samples),
+  };
 }
 
 function postJson(component: string, post: PostFx3D | null | undefined): Record<string, unknown> | null {
@@ -2206,13 +2276,15 @@ function createSceneDescriptor(values: SceneValues, emitters: Emit[], revision: 
     const ssao = `"ssao":${JSON.stringify(ssaoJson(component, values.ssao))},`;
     const lensDof = dofJson(component, values.dof, values.camera, values);
     const dof = values.dof === undefined ? "" : `"dof":${JSON.stringify(lensDof)},`;
+    const godRays =
+      values.godRays === undefined ? "" : `"godRays":${JSON.stringify(godRaysJson(component, values.godRays))},`;
     const post = values.post === undefined ? "" : `"post":${JSON.stringify(postJson(component, values.post))},`;
     const picture = outputJson(component, values.output);
     const output = picture === null ? "" : `"output":${JSON.stringify(picture)},`;
     const lights: string[] = [];
     const objects: string[] = [];
     for (let i = 0; i < emitters.length; i++) emitters[i](IDENTITY, lights, objects, 0);
-    return `{"camera":${camera},${envRotation}${backgroundRotation}${backgroundBlurriness}${ssao}${dof}${post}${output}${fields}${settings},"lights":[${lights.join(",")}],"objects":[${objects.join(",")}]}`;
+    return `{"camera":${camera},${envRotation}${backgroundRotation}${backgroundBlurriness}${ssao}${dof}${godRays}${post}${output}${fields}${settings},"lights":[${lights.join(",")}],"objects":[${objects.join(",")}]}`;
   };
   return (): string | string[] => {
     void revision();
@@ -2568,6 +2640,7 @@ export function Mesh(props: MeshProps): null {
     const pose = values.src === undefined ? {} : modelPose(component, values);
     const weights = values.src === undefined ? undefined : values.morphWeights;
     if (weights !== undefined) pose.morphWeights = morphWeightsJson(component, weights);
+    if (values.decals !== undefined) pose.decals = decalsJson(component, values.decals);
     const json = JSON.stringify({ nodeOverrides: null, ...pose }).slice(1, -1);
     if (baked === undefined) return json;
     const { key, track, item } = baked;
@@ -3074,6 +3147,23 @@ export function Surface3D(props: Surface3DProps): null {
     () => materialPart(component, values),
     () => shadowPart(component, values),
   ]);
+}
+
+function waterFields(component: string, values: WaterValues): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  if (values.size !== undefined) out.size = spriteSize(component, values.size);
+  for (const prop of ["segments", "waves", "height", "wavelength", "direction", "foam", "seed", "time"] as const) {
+    const value = values[prop];
+    if (value !== undefined) out[prop] = finite(component, prop, value);
+  }
+  return out;
+}
+
+export function Water3D(props: Water3DProps): null {
+  const component = "Water3D";
+  const values = current<Solid3D & WaterValues>(props);
+  const shape: Part = () => JSON.stringify({ kind: "water", component, ...waterFields(component, values) }).slice(1, -1);
+  return addObject(component, values, () => localMatrix(component, values), [shape, ...solidParts(component, values)]);
 }
 
 function strokeJson(component: string, values: { width?: number; color?: ColorInput3D }): string {

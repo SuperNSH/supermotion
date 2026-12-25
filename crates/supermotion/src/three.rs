@@ -895,6 +895,21 @@ impl Assets for SharedLoader<'_> {
         Ok(texture)
     }
 
+    fn derived_texture(
+        &mut self,
+        key: [u8; 32],
+        build: &mut dyn FnMut() -> supermotion_3d::Result<Texture>,
+    ) -> supermotion_3d::Result<Arc<Texture>> {
+        let key = format!("\0derived:{}", blake3::Hash::from_bytes(key).to_hex());
+        let mut textures = self.assets.textures.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(texture) = textures.get(&key) {
+            return Ok(texture.clone());
+        }
+        let texture = Arc::new(build()?);
+        textures.insert_bounded(key, texture.clone(), MAX_TEXTURES);
+        Ok(texture)
+    }
+
     fn env_map(&mut self, src: &str) -> supermotion_3d::Result<Arc<EnvMap>> {
         if let Some(map) = self.assets.env_maps.lock().unwrap_or_else(PoisonError::into_inner).get(src) {
             return Ok(map.clone());
@@ -1156,6 +1171,30 @@ mod tests {
         drop(state);
         let too_big = format!(r#"{{"pad":"{}"}}"#, "x".repeat(MAX_SCENE_BYTES));
         assert!(scenes.store(&too_big).is_err(), "a scene over the per-scene limit is refused");
+    }
+
+    #[test]
+    fn workers_that_want_the_same_derived_texture_build_it_once() {
+        use supermotion_3d::{Assets, Texture};
+
+        let (_dir, scenes) = scenes();
+        let builds = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    let mut loader =
+                        super::SharedLoader { assets: &scenes.scene_assets, gpu: None, depth: 0, max_subtree_depth: 0 };
+                    loader
+                        .derived_texture([7; 32], &mut || {
+                            builds.fetch_add(1, Ordering::SeqCst);
+                            std::thread::sleep(std::time::Duration::from_millis(100));
+                            Texture::from_linear_rgba8(1, 1, &[0; 4])
+                        })
+                        .expect("a texture");
+                });
+            }
+        });
+        assert_eq!(builds.load(Ordering::SeqCst), 1);
     }
 
     #[test]

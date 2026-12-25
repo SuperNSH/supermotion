@@ -8,6 +8,7 @@ use serde_json::{Map, Value};
 
 use crate::bake::{Bake, Track, TrackKind};
 use crate::cache::MeshKey;
+use crate::decal::Decal;
 use crate::env_map::{EnvMap, MAX_PANELS, Panel};
 use crate::error::{Error, Result};
 use crate::extrude;
@@ -15,7 +16,7 @@ use crate::geometry;
 use crate::lut::Lut3D;
 use crate::model::{ClipLayer, ModelAsset, Posing, Selector, unknown_name};
 use crate::scene::{
-    AlphaMode, Blending, Bloom, Camera, Dof, Environment, Fog, Instance, Light, LightKind, MAX_GOBOS, MAX_IOR,
+    AlphaMode, Blending, Bloom, Camera, Dof, Environment, Fog, GodRays, Instance, Light, LightKind, MAX_GOBOS, MAX_IOR,
     MAX_SHADER_UNIFORMS, MIN_IOR, Material, Mesh, MotionBlur, Object, Output, PostFx, Scene, ShaderMaterial,
     ShaderUniformKind, Ssao, Texture, TextureFilter, TextureWrap, ToneMapping, check_clip_plane, check_contact_shadows,
     check_points, check_reflector, check_sprite, check_transform, rect_area_basis, srgb_color,
@@ -25,8 +26,9 @@ use crate::sdf::{
     TwistAxis,
 };
 use crate::sky::Sky;
-use crate::surface_maps::SurfaceMap;
+use crate::surface_maps::{SurfaceMap, normal_from_height, texture_digest};
 use crate::text3d::{self, FontBook, Text3DOptions, TextAlign};
+use crate::water::Water;
 
 #[derive(Clone, Default)]
 pub struct ModelPart {
@@ -62,6 +64,9 @@ pub trait Assets {
         Ok(None)
     }
     fn texture(&mut self, src: &str) -> Result<Arc<Texture>>;
+    fn derived_texture(&mut self, _key: [u8; 32], build: &mut dyn FnMut() -> Result<Texture>) -> Result<Arc<Texture>> {
+        build().map(Arc::new)
+    }
     fn env_map(&mut self, src: &str) -> Result<Arc<EnvMap>> {
         let bytes =
             std::fs::read(src).map_err(|error| Error::new(format!("reading environment map {src}: {error}")))?;
@@ -143,11 +148,16 @@ pub fn parse_scene(json: &str, assets: &mut dyn Assets) -> Result<Scene> {
         bloom: bloom(root.get("bloom")).map_err(scene_error)?,
         ssao: ssao(root.get("ssao")).map_err(scene_error)?,
         dof: dof(root.get("dof")).map_err(scene_error)?,
+        god_rays: god_rays(root.get("godRays")).map_err(scene_error)?,
         post: post(root.get("post"), assets).map_err(scene_error)?,
         motion_blur: motion_blur(root.get("motionBlur")).map_err(scene_error)?,
         output: output(root.get("output")).map_err(scene_error)?,
         ..Scene::default()
     };
+    scene.check_sky()?;
+    if let Some(dof) = &scene.dof {
+        dof.check()?;
+    }
     if let Some(lights) = root.get("lights").and_then(Value::as_array) {
         for value in lights {
             let parsed = light(value)
@@ -340,6 +350,84 @@ fn push_mesh_object(
     Ok(())
 }
 
+const MAX_DECALS: usize = 16;
+const DECAL_LIFT: f32 = 0.001;
+
+struct Surface<'a> {
+    rest: (&'a Mesh, Mat4),
+    posed: (&'a Mesh, Mat4),
+    material: &'a Material,
+}
+
+fn push_decals(
+    surfaces: &[Surface<'_>],
+    matrix: Mat4,
+    fields: &Map<String, Value>,
+    assets: &mut dyn Assets,
+    out: &mut Vec<Object>,
+) -> Result<()> {
+    let Some(value) = fields.get("decals").filter(|value| !value.is_null()) else {
+        return Ok(());
+    };
+    let list = value.as_array().ok_or_else(|| Error::new("decals must be a list"))?;
+    if list.len() > MAX_DECALS {
+        return Err(Error::new(format!("decals takes at most {MAX_DECALS}, not {}", list.len())));
+    }
+    for (index, value) in list.iter().enumerate() {
+        let entry = object(value, "decals entry")?;
+        let size = vec3(entry.get("size"), "decal size")?;
+        if size.min_element() <= 0.0 {
+            return Err(Error::new(format!("decal size must be above 0, not {size}")));
+        }
+        let decal = Decal { matrix: placement(entry)?, size };
+        check_transform(&decal.matrix)?;
+        let map = decal_map(entry.get("map"), assets)?;
+        let lift = DECAL_LIFT * size.x.max(size.y) * (1.0 + index as f32 / 4.0);
+        let mut mesh = Mesh::default();
+        let mut under = None;
+        for surface in surfaces {
+            let before = mesh.indices.len();
+            decal.lay(surface.rest, surface.posed, lift, &mut mesh)?;
+            if mesh.indices.len() > before {
+                under.get_or_insert(surface.material);
+            }
+        }
+        if let Some(under) = under {
+            let material = Material {
+                color: Vec4::ONE,
+                texture: Some(map),
+                roughness: under.roughness,
+                metalness: under.metalness,
+                unlit: under.unlit,
+                clip_plane: under.clip_plane,
+                receive_shadow: under.receive_shadow,
+                cast_shadow: false,
+                ..Material::default()
+            };
+            let first = out.len();
+            push_mesh_object(Arc::new(mesh), matrix, material, fields, assets, out)?;
+            if let Some(Object::InstancedMesh { instances, .. }) = out.get_mut(first) {
+                for instance in instances {
+                    instance.color = Vec3::ONE.extend(instance.color.w);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn decal_map(value: Option<&Value>, assets: &mut dyn Assets) -> Result<Arc<Texture>> {
+    let map = texture_field(value, "decal map", false, assets)?.ok_or_else(|| Error::new("decal map is required"))?;
+    if value.and_then(|value| value.get("wrap")).is_some_and(|wrap| !wrap.is_null()) {
+        return Ok(map);
+    }
+    let key = texture_digest(&map, "decal", 0.0);
+    assets.derived_texture(key, &mut || {
+        let clamp = TextureWrap::ClampToEdge;
+        Ok((*map).clone().with_sampler(clamp, clamp, map.filter))
+    })
+}
+
 fn shapes(
     fields: &Map<String, Value>,
     component: &str,
@@ -365,7 +453,9 @@ fn shapes(
                 mesh = Arc::new(cloned);
             }
             let mat = material(fields.get("material"), assets).map_err(fail)?;
-            push_mesh_object(mesh, matrix, mat, fields, assets, out).map_err(fail)
+            push_mesh_object(mesh.clone(), matrix, mat.clone(), fields, assets, out).map_err(fail)?;
+            let still = Surface { rest: (&mesh, Mat4::IDENTITY), posed: (&mesh, Mat4::IDENTITY), material: &mat };
+            push_decals(&[still], matrix, fields, assets, out).map_err(fail)
         }
         "custom" => {
             let mesh = parse_custom_mesh(fields).map_err(fail)?;
@@ -488,6 +578,17 @@ fn shapes(
             let mat = material(fields.get("material"), assets).map_err(fail)?;
             push_mesh_object(mesh, matrix, mat, fields, assets, out).map_err(fail)
         }
+        "water" => {
+            let water = parse_water(fields).map_err(fail)?;
+            let mut material = material(fields.get("material"), assets).map_err(fail)?;
+            let colour = material.color.truncate();
+            if water.foam > 0.0 {
+                material.color = Vec3::ONE.extend(material.color.w);
+            }
+            let key = MeshKey::hashed("water", water.digest(colour));
+            let mesh = assets.mesh(key, &mut || Ok(water.mesh(colour))).map_err(fail)?;
+            push_mesh_object(mesh, matrix, material, fields, assets, out).map_err(fail)
+        }
         "model" => {
             let src = text(fields.get("src"), "model src").map_err(fail)?;
             let posed = ModelRequest::read(fields).and_then(|request| request.parts(src, assets)).map_err(fail)?;
@@ -503,7 +604,8 @@ fn shapes(
                 None => None,
             };
             out.reserve(posed.len());
-            for (part, material) in posed.iter().zip(materials) {
+            for (part, material) in posed.iter().zip(&materials) {
+                let material = material.clone();
                 let (mesh, matrix) = (part.mesh.clone(), matrix * part.matrix);
                 match &instances {
                     None => out.push(Object::Mesh { mesh, matrix, material }),
@@ -512,6 +614,20 @@ fn shapes(
                         out.push(Object::InstancedMesh { mesh, matrix, material, instances: list.clone() });
                     }
                 }
+            }
+            if fields.get("decals").is_some_and(|value| !value.is_null()) {
+                let rest = assets.model(src).map_err(fail)?;
+                let surfaces: Vec<Surface<'_>> = rest
+                    .iter()
+                    .zip(posed.iter())
+                    .zip(&materials)
+                    .map(|((rest, posed), material)| Surface {
+                        rest: (&rest.mesh, rest.matrix),
+                        posed: (&posed.mesh, posed.matrix),
+                        material,
+                    })
+                    .collect();
+                push_decals(&surfaces, matrix, fields, assets, out).map_err(fail)?;
             }
             Ok(())
         }
@@ -898,6 +1014,34 @@ fn with_primitive_args<T>(
     build(args)
 }
 
+fn parse_water(fields: &Map<String, Value>) -> Result<Water> {
+    let given = |name: &str| fields.get(name).filter(|value| !value.is_null());
+    let size = match given("size") {
+        Some(value) => vec2_pair(Some(value), "size")?,
+        None => Vec2::splat(10.0),
+    };
+    if size.min_element() <= 0.0 {
+        return Err(Error::new(format!("size must be above 0, not {} by {}", size.x, size.y)));
+    }
+    let whole = |name: &str, fallback: u32, min: u32, max: u32| {
+        given(name).map_or(Ok(fallback), |value| u32_range(Some(value), name, min, max))
+    };
+    let real = |name: &str, fallback: f32, read: fn(Option<&Value>, &str) -> Result<f32>| {
+        given(name).map_or(Ok(fallback), |value| read(Some(value), name))
+    };
+    Ok(Water {
+        size: size.to_array(),
+        segments: whole("segments", 128, 8, 400)?,
+        waves: whole("waves", 8, 1, 32)?,
+        height: real("height", 0.2, positive_or_zero)?,
+        wavelength: real("wavelength", 4.0, positive)?,
+        direction: real("direction", 0.0, number)?,
+        foam: real("foam", 0.0, unit)?,
+        seed: whole("seed", 0, 0, u32::MAX)?,
+        time: real("time", 0.0, number)?,
+    })
+}
+
 fn extruded(
     contours: &[Vec<Vec2>],
     depth: f32,
@@ -1276,7 +1420,22 @@ fn material_over(base: Material, value: Option<&Value>, assets: &mut dyn Assets)
     if let Some(value) = fields.get("emissiveFromColor").filter(|value| !value.is_null()) {
         material.emissive_from_color = positive_or_zero(Some(value), "material emissiveFromColor")?;
     }
-    replace_map(&mut material.normal_map, texture_field(fields.get("normalMap"), "material normalMap", true, assets)?);
+    let normal_map = texture_field(fields.get("normalMap"), "material normalMap", true, assets)?;
+    let bump_map = texture_field(fields.get("bumpMap"), "material bumpMap", false, assets)?;
+    if normal_map.is_some() && bump_map.is_some() {
+        return Err(Error::new("material: give normalMap or bumpMap, not both"));
+    }
+    replace_map(&mut material.normal_map, normal_map);
+    if let Some(heights) = bump_map {
+        let scale = match fields.get("bumpScale").filter(|value| !value.is_null()) {
+            Some(value) => number(Some(value), "material bumpScale")?,
+            None => 1.0,
+        };
+        let key = texture_digest(&heights, "bump", scale);
+        let baked = assets.derived_texture(key, &mut || normal_from_height(&heights.as_linear_data(), scale))?;
+        replace_map(&mut material.normal_map, Some(baked));
+        material.normal_scale = 1.0;
+    }
     if let Some(mr) = texture_field(fields.get("metalRoughMap"), "material metalRoughMap", true, assets)? {
         replace_map(&mut material.roughness_map, Some(mr));
         material.metalness_from_roughness = true;
@@ -2026,7 +2185,41 @@ fn dof(value: Option<&Value>) -> Result<Option<Dof>> {
     if let Some(value) = fields.get("maxBlur").filter(|value| !value.is_null()) {
         dof.max_blur = ranged(Some(value), "dof maxBlur", 0.0, 0.1)?;
     }
+    if let Some(value) = fields.get("blades").filter(|value| !value.is_null()) {
+        dof.blades = whole(value, "dof blades")?;
+    }
+    if let Some(value) = fields.get("bladeRotation").filter(|value| !value.is_null()) {
+        dof.blade_rotation = number(Some(value), "dof bladeRotation")?;
+    }
+    if let Some(value) = fields.get("squeeze").filter(|value| !value.is_null()) {
+        dof.squeeze = positive(Some(value), "dof squeeze")?;
+    }
     Ok(Some(dof))
+}
+
+fn god_rays(value: Option<&Value>) -> Result<Option<GodRays>> {
+    let Some(value) = value.filter(|value| !value.is_null()) else {
+        return Ok(None);
+    };
+    let fields = object(value, "godRays")?;
+    let mut rays = GodRays { position: vec3(fields.get("position"), "godRays position")?, ..GodRays::default() };
+    if let Some(value) = fields.get("intensity").filter(|value| !value.is_null()) {
+        rays.intensity = positive_or_zero(Some(value), "godRays intensity")?;
+    }
+    if let Some(value) = fields.get("decay").filter(|value| !value.is_null()) {
+        rays.decay = ranged(Some(value), "godRays decay", 0.0, 1.0)?;
+    }
+    if let Some(value) = fields.get("samples").filter(|value| !value.is_null()) {
+        rays.samples = whole(value, "godRays samples")?;
+    }
+    Ok(Some(rays))
+}
+
+fn whole(value: &Value, what: &str) -> Result<u32> {
+    value
+        .as_u64()
+        .and_then(|value| u32::try_from(value).ok())
+        .ok_or_else(|| Error::new(format!("{what} must be a whole number")))
 }
 
 fn post(value: Option<&Value>, assets: &mut dyn Assets) -> Result<Option<PostFx>> {

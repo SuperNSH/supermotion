@@ -37,6 +37,7 @@ const DOF_DISK: array<vec3f, 32> = array<vec3f, 32>(
 struct DofParams {
     params0: vec4f,
     params1: vec4f,
+    taps: array<vec4f, 32>,
 }
 
 @group(0) @binding(0) var<uniform> dof: DofParams;
@@ -92,7 +93,10 @@ fn fs_single(@builtin(position) position: vec4f) -> @location(0) vec4f {
     var acc = max(center_col, vec4f(0.0));
     var total_w = 1.0;
     for (var i = 0u; i < DOF_TAPS; i++) {
-        let disk = DOF_DISK[i];
+        var disk = DOF_DISK[i];
+        if dof.params1.z > 0.5 {
+            disk = dof.taps[i].xyz;
+        }
         let r = disk.z;
         let sample_px = position.xy + disk.xy * center_coc;
         let sample_col = max(textureSampleLevel(radiance, linear_sampler, sample_px * inv_size, 0.0), vec4f(0.0));
