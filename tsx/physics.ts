@@ -1,3 +1,4 @@
+import type { FieldSpec } from "./noise";
 import type { Vec3 } from "./three";
 
 export type PhysicsPoint = Vec3 | [number, number];
@@ -18,6 +19,7 @@ export type PhysicsBodies = PhysicsShape & {
   restitution?: number;
   start?: number | number[];
   ccd?: boolean;
+  drag?: number;
 } & (
     | {
         type?: "dynamic" | "fixed";
@@ -43,13 +45,67 @@ export type PhysicsJoint = Ends &
 
 export type PhysicsEvents = { minStrength?: number; limit?: number; cooldownFrames?: number };
 
+export type PhysicsAttachment<Point extends string> = { point: Point | number; to: string };
+
+type Soft<Point extends string> = {
+  density?: number;
+  friction?: number;
+  stiffness?: number;
+  damping?: number;
+  drag?: number;
+  pins?: (Point | number)[];
+  attach?: PhysicsAttachment<Point>[];
+};
+
+export type PhysicsClothPoint =
+  | "top"
+  | "bottom"
+  | "left"
+  | "right"
+  | "topLeft"
+  | "topRight"
+  | "bottomLeft"
+  | "bottomRight";
+
+export type PhysicsCloth = Soft<PhysicsClothPoint> & {
+  size: [number, number];
+  position: Vec3;
+  rotation?: Vec3;
+  segments?: [number, number];
+  thickness?: number;
+  tearStrain?: number;
+};
+
+export type PhysicsRope = Soft<"start" | "end"> & { from: Vec3; to: Vec3; segments?: number; radius?: number };
+
+export type PhysicsJelly = Soft<"top" | "bottom" | "left" | "right" | "front" | "back"> & {
+  size: Vec3;
+  position: Vec3;
+  rotation?: Vec3;
+  segments?: Vec3;
+  thickness?: number;
+};
+
+export type PhysicsBalloon = Soft<"top" | "bottom"> & {
+  radius: number;
+  position: Vec3;
+  segments?: number;
+  thickness?: number;
+  pressure?: number;
+};
+
 export type PhysicsOptions = {
   gravity?: Vec3;
   stepsPerSecond?: number;
   ground?: boolean;
   walls?: false | { x?: [number, number]; y?: [number, number]; z?: [number, number] };
+  wind?: FieldSpec[];
   plane?: { pixelsPerMetre: number };
-  bodies: Record<string, PhysicsBodies>;
+  bodies?: Record<string, PhysicsBodies>;
+  cloth?: Record<string, PhysicsCloth>;
+  softRope?: Record<string, PhysicsRope>;
+  jelly?: Record<string, PhysicsJelly>;
+  balloon?: Record<string, PhysicsBalloon>;
   joints?: PhysicsJoint[];
   events?: PhysicsEvents;
 };

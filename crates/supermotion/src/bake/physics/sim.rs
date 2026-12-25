@@ -1,11 +1,13 @@
+use std::sync::mpsc;
+
 use rapier3d::{
-    dynamics::{LockedAxes, MassProperties, RigidBodyBuilder, RigidBodyHandle},
+    dynamics::{LockedAxes, MassProperties, RigidBodyBuilder, RigidBodyHandle, SoftBodyTearEvent},
     geometry::{ColliderBuilder, SharedShape},
     math::{Pose, Rotation, Vector},
-    pipeline::PhysicsWorld,
+    pipeline::{ChannelEventCollector, PhysicsWorld},
 };
 
-use super::{Body, Group, Scene, events::Contacts, refused};
+use super::{Body, Group, Scene, events::Contacts, refused, soft::Kind, tear::Pieces, wind::Air};
 use crate::Error;
 
 pub(super) struct Sim<'a> {
@@ -16,6 +18,8 @@ pub(super) struct Sim<'a> {
     handles: Vec<Option<RigidBodyHandle>>,
     waiting: Vec<(u64, usize)>,
     joints: Vec<usize>,
+    soft: Vec<Pieces>,
+    attachments: Vec<(usize, u32, usize)>,
     pub(super) contacts: Contacts,
     pub(super) step: u64,
 }
@@ -43,6 +47,17 @@ impl<'a> Sim<'a> {
             .map(|(index, (_, _, body))| ((f64::from(body.start) * rate / fps).floor() as u64, index))
             .collect();
         waiting.sort_unstable_by(|a, b| b.cmp(a));
+        let soft = scene
+            .soft
+            .iter()
+            .map(|soft| Pieces::new(world.insert_soft_body(soft.builder.clone()), soft.particles()))
+            .collect();
+        let attachments = scene
+            .soft
+            .iter()
+            .enumerate()
+            .flat_map(|(index, soft)| soft.attached.iter().map(move |&(particle, body)| (index, particle, body)))
+            .collect();
         Self {
             scene,
             fps,
@@ -51,6 +66,8 @@ impl<'a> Sim<'a> {
             bodies,
             waiting,
             joints: (0..scene.joints.len()).collect(),
+            soft,
+            attachments,
             contacts: Contacts::default(),
             step: 0,
         }
@@ -101,6 +118,15 @@ impl<'a> Sim<'a> {
             self.world.insert_impulse_joint(a, b, data);
         }
         self.joints = waiting;
+        let (handles, soft, world) = (&self.handles, &self.soft, &mut self.world);
+        self.attachments.retain(|&(index, particle, body)| {
+            let Some(body) = handles[body] else { return true };
+            let (handle, particle) = soft[index].particle(particle as usize);
+            if let Some(soft) = world.soft_bodies.get_mut(handle) {
+                soft.attach_particle(particle as usize, body, &world.bodies);
+            }
+            false
+        });
         Ok(())
     }
 
@@ -112,12 +138,101 @@ impl<'a> Sim<'a> {
                 self.world.bodies[*handle].set_next_kinematic_position(path.at(next).0);
             }
         }
+        self.blow();
         self.contacts.before_step(&self.world);
-        self.world.step();
+        let tears = self.world_step();
         self.contacts.after_step(&self.world, self.step);
+        self.record(tears);
         self.step += 1;
         if self.scene.space.plane.is_some() {
             self.flatten();
+        }
+        Ok(())
+    }
+
+    fn world_step(&mut self) -> Vec<SoftBodyTearEvent> {
+        let (collisions, _) = mpsc::channel();
+        let (forces, _) = mpsc::channel();
+        let (tears, torn) = mpsc::channel();
+        self.world.step_with_events(&(), &ChannelEventCollector::new(collisions, forces, tears));
+        torn.try_iter().collect()
+    }
+
+    fn record(&mut self, tears: Vec<SoftBodyTearEvent>) {
+        for tear in tears {
+            let Some(index) = self.soft.iter().position(|pieces| pieces.handles.contains(&tear.soft_body)) else {
+                continue;
+            };
+            if let Some(crack) = self.soft[index].torn(&tear, &self.world) {
+                let item = (self.bodies.len() + index) as u32;
+                self.contacts.tear(
+                    self.step,
+                    self.world.integration_parameters.dt,
+                    item,
+                    crack.strength,
+                    crack.position,
+                );
+            }
+        }
+    }
+
+    fn blow(&mut self) {
+        let Some(fields) = &self.scene.wind else { return };
+        let rate = f64::from(self.scene.rate);
+        let air = Air {
+            fields,
+            plane: self.scene.space.plane,
+            time: self.step as f64 / rate,
+            step: self.world.integration_parameters.dt,
+        };
+        for (&(group, ..), handle) in self.bodies.iter().zip(&self.handles) {
+            let Some(handle) = handle else { continue };
+            if group.kind.is_dynamic() && group.drag > 0.0 {
+                air.push(&mut self.world.bodies[*handle], group.drag);
+            }
+        }
+        for (soft, pieces) in self.scene.soft.iter().zip(&self.soft) {
+            for &handle in &pieces.handles {
+                if soft.drag > 0.0
+                    && let Some(body) = self.world.soft_bodies.get_mut(handle)
+                {
+                    air.push_soft(body, soft.kind, soft.drag);
+                }
+            }
+        }
+    }
+
+    pub(super) fn faces(&self, index: usize) -> Vec<[u32; 3]> {
+        let surface = self.soft[index].surface(&self.world);
+        match self.scene.soft[index].kind {
+            Kind::Cloth => surface.into_iter().map(|[a, b, c]| [a, c, b]).collect(),
+            Kind::Jelly | Kind::Balloon => surface,
+            Kind::Rope => Vec::new(),
+        }
+    }
+
+    pub(super) fn source(&self, index: usize, particle: usize) -> usize {
+        self.soft[index].source(particle)
+    }
+
+    pub(super) fn particles(&self, index: usize, into: &mut Vec<[f32; 3]>) -> Result<(), Error> {
+        let soft = &self.scene.soft[index];
+        let pieces = &self.soft[index];
+        let lost = self.world.quarantine().soft_bodies();
+        into.clear();
+        for id in 0..pieces.len() {
+            let (handle, particle) = pieces.particle(id);
+            let body = self.world.soft_bodies.get(handle);
+            let at = body.map(|body| body.particle_position(particle as usize));
+            let at = at.filter(|at| at.is_finite() && !lost.contains(&handle)).ok_or_else(|| {
+                refused(format!(
+                    "{} {} left the finite range at {:.1} s; lower the speed or raise stepsPerSecond",
+                    soft.kind.field(),
+                    soft.name,
+                    self.step as f64 / f64::from(self.scene.rate)
+                ))
+            })?;
+            into.push(at.to_array());
         }
         Ok(())
     }

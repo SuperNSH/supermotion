@@ -8,7 +8,7 @@
 - `supermotion`: `supermotion add` copies one of 57 ready-made items (captions, lower thirds, titles, app and social scenes, ads, backgrounds) or an item of your own into the project, with `--diff` and `--dry-run`. The MCP server has `add` for official names and folders.
 - `supermotion`: Templates `promo`, `listing` and `slideshow`.
 - `supermotion`: `TabletFrame`, camera cutouts on `PhoneFrame`, `TextBox`, `useUnit`, `SeamlessLoop` and `cursorZoom`.
-- `supermotion`: `physics()` simulates rigid bodies with joints, kinematic bodies and flat scenes, once, and saves the result: `<Composition bakes>`, `useBake`, `<Mesh baked>`, a sound on each impact. The preview window bakes too. `catenary` hangs a rope without a simulation. Physics was run on macOS (Apple silicon) only.
+- `supermotion`: `physics()` simulates rigid bodies with joints, kinematic bodies and flat scenes, cloth that can tear, soft ropes, jellies, balloons and wind, once, and saves the result: `<Composition bakes>`, `useBake`, `<Mesh baked>`, a sound on each impact. The preview window bakes too. `catenary` hangs a rope without a simulation. Physics was run on macOS (Apple silicon) only.
 - `supermotion`: `gridSim({ rule: "smoke" })` bakes rising smoke with emitting discs and solid discs that deflect it.
 - `supermotion`: `gridSim({ rule: "reaction-diffusion" })` bakes Gray-Scott patterns, with `feed` and `kill`.
 - `supermotion`: `gridSim({ rule: "life" })` bakes the game of life, with `birth`, `survive`, `wrap`, a seeded `start.density` and discs that add live cells.

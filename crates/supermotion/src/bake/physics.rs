@@ -4,7 +4,10 @@ use rapier3d::{
     math::{Pose, Vector},
 };
 use serde_json::{Map, Value};
-use supermotion_3d::bake::{BakeData, MAX_BYTES, MAX_TRACKS, TrackData, Values, blend};
+use supermotion_3d::{
+    bake::{BakeData, MAX_BYTES, MAX_TRACKS, TrackData, Values, blend},
+    noise::FieldSpec,
+};
 
 use super::{Job, Kind};
 use crate::Error;
@@ -15,19 +18,41 @@ mod flat_tests;
 mod joints;
 mod path;
 mod sim;
+mod soft;
+#[cfg(test)]
+mod soft_tests;
 mod space;
+mod tear;
+mod wind;
+#[cfg(test)]
+mod wind_tests;
 
 use joints::Joint;
 use path::Path;
 use sim::Sim;
+use soft::Soft;
 use space::Space;
 
 pub(super) const KIND: Kind = Kind { name: "physics", version: 1, inputs: |_| Vec::new(), run };
 
 const MAX_BODIES: usize = 10_000;
-const SCENE_FIELDS: [&str; 9] =
-    ["kind", "gravity", "stepsPerSecond", "ground", "walls", "plane", "bodies", "joints", "events"];
-const BODY_FIELDS: [&str; 12] = [
+const SCENE_FIELDS: [&str; 14] = [
+    "kind",
+    "gravity",
+    "stepsPerSecond",
+    "ground",
+    "walls",
+    "wind",
+    "plane",
+    "bodies",
+    "cloth",
+    "softRope",
+    "jelly",
+    "balloon",
+    "joints",
+    "events",
+];
+const BODY_FIELDS: [&str; 13] = [
     "shape",
     "type",
     "positions",
@@ -40,6 +65,7 @@ const BODY_FIELDS: [&str; 12] = [
     "start",
     "ccd",
     "path",
+    "drag",
 ];
 const PLACED_BY_PATH: [&str; 4] = ["positions", "rotations", "velocity", "spin"];
 
@@ -48,9 +74,11 @@ struct Scene {
     rate: u32,
     ground: bool,
     walls: Vec<ColliderBuilder>,
+    wind: Option<Vec<FieldSpec>>,
     space: Space,
     joints: Vec<Joint>,
     groups: Vec<Group>,
+    soft: Vec<Soft>,
     events: events::Settings,
 }
 
@@ -63,6 +91,7 @@ struct Group {
     friction: f32,
     restitution: f32,
     ccd: bool,
+    drag: f32,
     disc: Option<f32>,
     path: Option<Path>,
     bodies: Vec<Body>,
@@ -90,14 +119,18 @@ fn run(job: &Job) -> Result<BakeData, Error> {
     let scene = scene(job.spec)?;
     let count: usize = scene.groups.iter().map(|group| group.bodies.len()).sum();
     let channels = scene.space.channels();
-    if count as u64 * u64::from(job.frames) * u64::from(channels) * 4 > MAX_BYTES as u64 {
+    let particles: usize = scene.soft.iter().map(Soft::particles).sum();
+    let numbers = count as u64 * u64::from(channels) + particles as u64 * 3;
+    if numbers * u64::from(job.frames) * 4 > MAX_BYTES as u64 {
+        let things = if particles == 0 { "bodies" } else { "bodies and particles" };
         return Err(refused(format!(
-            "{count} bodies over {} frames is over the {} MiB limit: lower the count or the duration",
+            "{} {things} over {} frames is over the {} MiB limit: lower the count or the duration",
+            count + particles,
             job.frames,
             MAX_BYTES >> 20
         )));
     }
-    let (poses, contacts) = simulate(&scene, job)?;
+    let Motion { poses, soft, contacts } = simulate(&scene, job)?;
     let mut events = contacts.events(&scene.events, scene.rate, job.fps, job.frames);
     for event in &mut events {
         event.position = scene.space.event_position(event.position);
@@ -126,23 +159,71 @@ fn run(job: &Job) -> Result<BakeData, Error> {
         });
         first += items;
     }
+    for (soft, motion) in scene.soft.iter().zip(soft) {
+        let track =
+            |name, items, values| TrackData { name, items, values, names: Vec::new(), scale: None, start: None };
+        let Surface { points, faces, .. } = motion;
+        let items = points.len() / job.frames as usize;
+        tracks.push(track(soft.name.clone(), items as u32, Values::Points(points.into_flattened())));
+        if let Some(name) = soft.faces_name() {
+            let held = if soft.tears { job.frames as usize } else { 1 };
+            let items = faces.len() / held;
+            tracks.push(track(name, items as u32, Values::Indices(faces.into_flattened())));
+        }
+    }
+    let tore = events.iter().any(|event| event.kind == events::TEAR);
+    let mut event_kinds = Vec::new();
+    let mut event_names = Vec::new();
+    if !events.is_empty() {
+        event_kinds.push("hit".to_owned());
+        event_names.extend(scene.groups.iter().flat_map(Group::names));
+    }
+    if tore {
+        event_kinds.push("tear".to_owned());
+        event_names.extend(scene.soft.iter().map(|soft| soft.name.clone()));
+    }
     Ok(BakeData {
         kind: KIND.name.to_owned(),
         frames: job.frames,
         fps: job.fps,
         tracks,
-        event_kinds: if events.is_empty() { Vec::new() } else { vec!["hit".to_owned()] },
-        event_names: if events.is_empty() { Vec::new() } else { scene.groups.iter().flat_map(Group::names).collect() },
+        event_kinds,
+        event_names,
         events,
     })
 }
 
-fn simulate(scene: &Scene, job: &Job) -> Result<(Vec<[f32; 7]>, events::Contacts), Error> {
+struct Motion {
+    poses: Vec<[f32; 7]>,
+    soft: Vec<Surface>,
+    contacts: events::Contacts,
+}
+
+#[derive(Default)]
+struct Surface {
+    before: Vec<[f32; 3]>,
+    now: Vec<[f32; 3]>,
+    frames: Vec<Vec<[f32; 3]>>,
+    points: Vec<[f32; 3]>,
+    faces: Vec<[u32; 3]>,
+}
+
+fn simulate(scene: &Scene, job: &Job) -> Result<Motion, Error> {
     let mut sim = Sim::new(scene, job.fps);
     let space = scene.space;
     let mut now: Vec<[f32; 7]> =
         sim.bodies.iter().map(|(_, _, body)| space.first_record(&body.pose, body.degrees)).collect();
     let mut before = now.clone();
+    let mut soft = Vec::with_capacity(scene.soft.len());
+    for (index, thing) in scene.soft.iter().enumerate() {
+        let mut surface = Surface::default();
+        sim.particles(index, &mut surface.now)?;
+        surface.before.clone_from(&surface.now);
+        if !thing.tears {
+            surface.faces = sim.faces(index);
+        }
+        soft.push(surface);
+    }
     let rate = f64::from(scene.rate);
     let mut records = Vec::with_capacity(now.len() * job.frames as usize);
     for frame in 0..job.frames {
@@ -152,24 +233,53 @@ fn simulate(scene: &Scene, job: &Job) -> Result<(Vec<[f32; 7]>, events::Contacts
                 return Err(Error::Cancelled);
             }
             before.copy_from_slice(&now);
+            soft.iter_mut().for_each(|surface| surface.before.clone_from(&surface.now));
             sim.advance()?;
+            for (index, surface) in soft.iter_mut().enumerate() {
+                sim.particles(index, &mut surface.now)?;
+                for particle in surface.before.len()..surface.now.len() {
+                    surface.before.push(surface.before[sim.source(index, particle)]);
+                }
+            }
             for found in sim.poses() {
                 let (index, pose) = found?;
                 now[index] = space.record(&pose, &now[index]);
             }
         }
         let past = sim.step as f64 - at;
-        if past > 0.0 && sim.step > 0 {
-            let t = (1.0 - past) as f32;
-            records.extend(before.iter().zip(&now).map(|(a, b)| match space.plane {
+        let part = (past > 0.0 && sim.step > 0).then_some((1.0 - past) as f32);
+        match part {
+            Some(t) => records.extend(before.iter().zip(&now).map(|(a, b)| match space.plane {
                 Some(_) => std::array::from_fn(|channel| a[channel] + (b[channel] - a[channel]) * t),
                 None => blend(*a, *b, t),
-            }));
-        } else {
-            records.extend_from_slice(&now);
+            })),
+            None => records.extend_from_slice(&now),
+        }
+        for (index, surface) in soft.iter_mut().enumerate() {
+            surface.frames.push(match part {
+                Some(t) => surface
+                    .before
+                    .iter()
+                    .zip(&surface.now)
+                    .map(|(a, b)| std::array::from_fn(|axis| a[axis] + (b[axis] - a[axis]) * t))
+                    .collect(),
+                None => surface.now.clone(),
+            });
+            if scene.soft[index].tears {
+                surface.faces.extend(sim.faces(index));
+            }
         }
     }
-    Ok((records, sim.contacts))
+    for (index, surface) in soft.iter_mut().enumerate() {
+        let total = surface.now.len();
+        for mut row in std::mem::take(&mut surface.frames) {
+            for particle in row.len()..total {
+                row.push(row[sim.source(index, particle)]);
+            }
+            surface.points.append(&mut row);
+        }
+    }
+    Ok(Motion { poses: records, soft, contacts: sim.contacts })
 }
 
 fn scene(spec: &Value) -> Result<Scene, Error> {
@@ -195,12 +305,16 @@ fn scene(spec: &Value) -> Result<Scene, Error> {
         return Err(refused("ground is at y = 0, the top of a flat scene; give walls a y instead".to_owned()));
     }
     let walls = space.walls(fields.get("walls"))?;
+    let wind = wind::fields(fields.get("wind"))?;
+    let none = Map::new();
+    let soft_only = soft::declares(fields);
     let listed = match fields.get("bodies") {
         Some(Value::Object(listed)) => listed,
         Some(_) => return Err(refused("bodies must be an object of body groups".to_owned())),
+        None if soft_only => &none,
         None => return Err(refused("bodies is missing".to_owned())),
     };
-    if listed.is_empty() {
+    if listed.is_empty() && !soft_only {
         return Err(refused("bodies is empty".to_owned()));
     }
     if listed.len() > MAX_TRACKS {
@@ -220,7 +334,8 @@ fn scene(spec: &Value) -> Result<Scene, Error> {
     }
     let events = events::settings(fields.get("events"))?;
     let joints = joints::joints(fields.get("joints"), &groups, space)?;
-    Ok(Scene { gravity, rate, ground, walls, space, joints, groups, events })
+    let soft = soft::soft_bodies(fields, &groups, space)?;
+    Ok(Scene { gravity, rate, ground, walls, wind, space, joints, groups, soft, events })
 }
 
 fn group(name: &str, value: &Value, space: Space) -> Result<Group, Error> {
@@ -274,6 +389,7 @@ fn group(name: &str, value: &Value, space: Space) -> Result<Group, Error> {
         friction: amount("friction", 0.5)?,
         restitution: amount("restitution", 0.0)?,
         ccd: flag(fields, "ccd", &format!("{at}.ccd"))?,
+        drag: amount("drag", 1.0)?,
         disc: match (space.plane, shape_name.as_str()) {
             (Some(_), Some("sphere")) => Some(space.length(above_zero(&format!("{at}.radius"), fields.get("radius"))?)),
             _ => None,

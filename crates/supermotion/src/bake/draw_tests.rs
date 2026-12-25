@@ -40,6 +40,51 @@ fn a_render_from_a_bake_matches_the_matrices_written_by_hand_on_cpu_and_gpu() {
 }
 
 #[test]
+fn a_view_placed_from_a_track_matches_one_placed_by_hand() {
+    let draw = |id, workers| hashes(id, |job| job.concurrency = Some(workers));
+    let placed = draw("placed", 1);
+    assert_ne!(placed[0], placed[40], "the dots move");
+    assert_eq!(placed, draw("placed-written", 1));
+    assert_eq!(draw("placed", 8), placed, "8 workers");
+    assert_eq!(hashes("placed", |job| job.frames = range(60, 90)), placed[60..=90], "a range");
+}
+
+#[test]
+fn baked_points_and_triangles_draw_like_the_same_ones_written_by_hand_on_cpu_and_gpu() {
+    for renderer in [Renderer::Cpu, Renderer::Gpu] {
+        let draw = |id, workers| {
+            hashes(id, |job| {
+                job.renderer = renderer;
+                job.concurrency = Some(workers);
+                job.frames = range(0, 40);
+            })
+        };
+        let sheet = draw("sheet", 1);
+        assert_ne!(sheet[0], sheet[40], "the corner moves and the sheet tears");
+        assert_eq!(sheet, draw("sheet-written", 1), "{renderer:?}");
+        assert_eq!(draw("sheet", 8), sheet, "8 workers, {renderer:?}");
+    }
+}
+
+#[test]
+fn a_3d_track_read_as_the_wrong_thing_says_what_it_holds() {
+    for (id, message) in [
+        ("poses-as-points", r#"Points3D: track "lines" holds poses, not points"#),
+        ("points-as-triangles", r#"CustomMesh3D: track "sheet" holds points, not indices"#),
+    ] {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/bake/declare.tsx");
+        let mut job = RenderJob::new(fixture, dir.path().join("out.mp4"));
+        job.composition = Some(id.to_owned());
+        job.hardware = Hardware::Software;
+        job.backend = Backend::Ffmpeg;
+        job.renderer = Renderer::Cpu;
+        let error = render(&job, |_| {}).expect_err(id).to_string();
+        assert!(error.contains(message), "{id}: {error}");
+    }
+}
+
+#[test]
 fn baked_frames_do_not_depend_on_workers_ranges_or_segments() {
     let draw = |workers: usize, change: &dyn Fn(&mut RenderJob)| {
         hashes("baked", |job| {
