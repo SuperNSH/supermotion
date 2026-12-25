@@ -87,7 +87,7 @@ any engine spent getting it, and `bake_cached` counts the bakes no engine had to
 The engine's work is a small part of a frame: G1 measured 0.008 ms/frame for native animation and
 0.2 ms/frame for a 20-card JS-driven scene, while G2 measured ~11 ms/frame for CPU Skia at 1080p.
 Splitting the engine across workers would require replaying frames from 0 (the only byte-identical
-plan for NSH 0.9.0), which does not improve the critical path. One engine produces display lists;
+plan for NSH), which does not improve the critical path. One engine produces display lists;
 painting, readback and encoding scale with threads.
 
 ## Determinism
@@ -581,7 +581,7 @@ into a scratch app for every build, so a bare `import … from "supermotion"` re
 package install. `tsx/geo.tsx` bounds map/globe projections, country fills, graticule lines, `Path2D` country/globe
 outlines, routes and diagram layouts in deterministic LRU caches (normalizing `-0` keys, plus per-mount layout caches
 in `Gantt` and `CycleDiagram`) so repeated frames skip re-projection and path reconstruction. Fonts are bundled in
-`crates/nsh-render/fonts` (Inter, SIL OFL); system fonts are off unless `--system-fonts`.
+`crates/nsh-render/fonts` (Inter, JetBrains Mono, Newsreader, Oswald and Space Grotesk, each under the SIL OFL); system fonts are off unless `--system-fonts`.
 
 ## Threading and safety invariants
 
