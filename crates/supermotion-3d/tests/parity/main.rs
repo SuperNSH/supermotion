@@ -3,5 +3,7 @@
 mod contact_shadows;
 mod displacement;
 mod features;
+#[path = "../support/graphics_card.rs"]
+mod graphics_card;
 mod support;
 mod volumes_and_360;

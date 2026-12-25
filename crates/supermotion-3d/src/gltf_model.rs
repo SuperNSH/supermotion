@@ -1887,7 +1887,7 @@ mod tests {
         assert_eq!(cpu_one.rgba, cpu_four.rgba, "extended glTF CPU 1T == 4T");
         assert_ne!(plain.rgba, cpu_one.rgba, "extensions visibly change the rendered image");
         #[cfg(feature = "gpu")]
-        if let Some((device, queue)) = gpu_device() {
+        if let Some((device, queue)) = crate::graphics_card::device() {
             let gpu = crate::gpu::render_gpu(&device, &queue, &scene, 160, 96)?.read(&device, &queue)?;
             let db = psnr(&cpu_one.rgba, &gpu.rgba);
             assert!(db >= 35.0, "extended glTF GPU matches CPU: {db:.2} dB");
@@ -2764,7 +2764,7 @@ mod tests {
     #[cfg(feature = "gpu")]
     #[test]
     fn an_animated_model_renders_the_same_on_the_gpu_from_any_thread_count() -> Result<()> {
-        let Some((device, queue)) = gpu_device() else {
+        let Some((device, queue)) = crate::graphics_card::device() else {
             return Ok(());
         };
         let scenes = Arc::new(animated_scenes()?);
@@ -2802,24 +2802,5 @@ mod tests {
         assert_ne!(singles[2], singles[3], "the two morph poses differ");
         assert_ne!(singles[1], singles[4], "the morph moves the skinned strip");
         Ok(())
-    }
-
-    #[cfg(feature = "gpu")]
-    fn gpu_device() -> Option<(wgpu::Device, wgpu::Queue)> {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::PRIMARY | wgpu::Backends::GL,
-            ..wgpu::InstanceDescriptor::new_without_display_handle()
-        });
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).ok();
-        let Some(adapter) = adapter else {
-            if cfg!(target_os = "macos") {
-                panic!("a Mac has a Metal adapter");
-            }
-            eprintln!("skipped: no GPU adapter on this machine");
-            return None;
-        };
-        let limits = wgpu::Limits::downlevel_webgl2_defaults().using_resolution(adapter.limits());
-        let descriptor = wgpu::DeviceDescriptor { required_limits: limits, ..Default::default() };
-        Some(pollster::block_on(adapter.request_device(&descriptor)).expect("the adapter opens a device"))
     }
 }

@@ -7535,27 +7535,12 @@ mod tests {
     use glam::{Mat4, Vec3, Vec4};
 
     use super::GpuRenderer;
+    use crate::graphics_card::{adapter, open_device};
     use crate::{Light, LightKind, Material, Object, Scene, primitive};
-
-    fn device() -> Option<(wgpu::Device, wgpu::Queue)> {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::PRIMARY | wgpu::Backends::GL,
-            ..wgpu::InstanceDescriptor::new_without_display_handle()
-        });
-        let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) else {
-            if cfg!(target_os = "macos") {
-                panic!("a Mac has a Metal adapter");
-            }
-            return None;
-        };
-        let limits = wgpu::Limits::downlevel_webgl2_defaults().using_resolution(adapter.limits());
-        let descriptor = wgpu::DeviceDescriptor { required_limits: limits, ..Default::default() };
-        Some(pollster::block_on(adapter.request_device(&descriptor)).expect("the adapter opens a device"))
-    }
 
     #[test]
     fn a_lost_device_fails_the_frame_instead_of_panicking() {
-        let Some((device, queue)) = device() else {
+        let Some((device, queue)) = open_device() else {
             return;
         };
         device.on_uncaptured_error(Arc::new(|_| {}));
@@ -7595,7 +7580,7 @@ mod tests {
 
     #[test]
     fn frames_reuse_the_shadow_map_and_targets_and_stay_bit_identical() {
-        let Some((device, queue)) = device() else {
+        let Some((device, queue)) = open_device() else {
             return;
         };
         let renderer = GpuRenderer::new(&device, &queue).expect("a renderer");
@@ -7658,7 +7643,7 @@ mod tests {
 
     #[test]
     fn frames_of_cached_meshes_upload_their_geometry_once() {
-        let Some((device, queue)) = device() else {
+        let Some((device, queue)) = open_device() else {
             return;
         };
         let renderer = GpuRenderer::new(&device, &queue).expect("a renderer");
@@ -7690,7 +7675,7 @@ mod tests {
 
     #[test]
     fn an_encode_while_a_lane_is_busy_draws_into_its_own_shadow_map_and_targets() {
-        let Some((device, queue)) = device() else {
+        let Some((device, queue)) = open_device() else {
             return;
         };
         let renderer = GpuRenderer::new(&device, &queue).expect("a renderer");
@@ -7709,7 +7694,7 @@ mod tests {
 
     #[test]
     fn a_recycled_output_texture_is_drawn_into_again() {
-        let Some((device, queue)) = device() else {
+        let Some((device, queue)) = open_device() else {
             return;
         };
         let renderer = GpuRenderer::new(&device, &queue).expect("a renderer");
@@ -7785,7 +7770,7 @@ mod tests {
 
     #[test]
     fn lane_reuses_uniform_buffers_and_bind_groups_across_frames() {
-        let Some((device, queue)) = device() else {
+        let Some((device, queue)) = open_device() else {
             return;
         };
         let renderer = GpuRenderer::new(&device, &queue).expect("a renderer");
@@ -7821,7 +7806,7 @@ mod tests {
 
     #[test]
     fn opaque_fast_path_matches_cpu_for_mirrored_and_double_sided_meshes() {
-        let Some((device, queue)) = device() else {
+        let Some((device, queue)) = open_device() else {
             return;
         };
         let mut scene = shadowed_scene(1);
@@ -7856,7 +7841,7 @@ mod tests {
 
     #[test]
     fn shadow_catcher_pipeline_and_four_tap_pcf_match_cpu() {
-        let Some((device, queue)) = device() else {
+        let Some((device, queue)) = open_device() else {
             return;
         };
         let mut scene = Scene {
@@ -7917,7 +7902,7 @@ mod tests {
 
     #[test]
     fn transparent_fast_path_and_material_interning_merge_identical_glass_meshes() {
-        let Some((device, queue)) = device() else {
+        let Some((device, queue)) = open_device() else {
             return;
         };
         let mut scene = shadowed_scene(1);
@@ -8020,7 +8005,7 @@ mod tests {
 
     #[test]
     fn cold_cache_miss_still_rejects_non_finite_line() {
-        let Some((device, queue)) = device() else {
+        let Some((device, queue)) = open_device() else {
             return;
         };
         let renderer = GpuRenderer::new(&device, &queue).expect("renderer");
@@ -8047,7 +8032,7 @@ mod tests {
 
     #[test]
     fn opaque_shadow_catcher_with_zero_color_alpha_still_renders_shadow() {
-        let Some((device, queue)) = device() else {
+        let Some((device, queue)) = open_device() else {
             return;
         };
         let mut scene = Scene {
@@ -8105,7 +8090,7 @@ mod tests {
 
     #[test]
     fn opaque_line_uses_opaque_double_pipeline() {
-        let Some((device, queue)) = device() else {
+        let Some((device, queue)) = open_device() else {
             return;
         };
         let mut scene = shadowed_scene(1);
@@ -8123,7 +8108,7 @@ mod tests {
 
     #[test]
     fn opaque_plain_meshes_use_compact_pipeline_and_sort_front_to_back() {
-        let Some((device, queue)) = device() else {
+        let Some((device, queue)) = open_device() else {
             return;
         };
         let mut scene = shadowed_scene(1);
@@ -8164,11 +8149,7 @@ mod tests {
 
     #[test]
     fn rg11b10_glow_and_fused_downsample_bright_match_cpu_at_antialias_4() {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::PRIMARY | wgpu::Backends::GL,
-            ..wgpu::InstanceDescriptor::new_without_display_handle()
-        });
-        let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) else {
+        let Some(adapter) = adapter() else {
             return;
         };
         let features = adapter.features() & wgpu::Features::RG11B10UFLOAT_RENDERABLE;
@@ -8217,11 +8198,7 @@ mod tests {
 
     #[test]
     fn extreme_hdr_blue_emissive_stays_finite_with_rg11b10_glow() {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::PRIMARY | wgpu::Backends::GL,
-            ..wgpu::InstanceDescriptor::new_without_display_handle()
-        });
-        let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) else {
+        let Some(adapter) = adapter() else {
             return;
         };
         let features = adapter.features() & wgpu::Features::RG11B10UFLOAT_RENDERABLE;
@@ -8262,7 +8239,7 @@ mod tests {
 
     #[test]
     fn draw_groups_cache_never_exceeds_hard_cap_with_live_textures() {
-        let Some((device, queue)) = device() else {
+        let Some((device, queue)) = open_device() else {
             return;
         };
         let renderer = GpuRenderer::new(&device, &queue).expect("a renderer");
