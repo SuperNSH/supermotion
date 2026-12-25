@@ -498,3 +498,36 @@ fn a_seamless_loop_refuses_a_blend_as_long_as_the_loop() {
     let error = still("seamless-bad", 0).expect_err("refused");
     assert!(error.to_string().contains("SeamlessLoop: blendFrames must be"), "{error}");
 }
+
+#[test]
+fn phone_variants_differ_at_the_top_of_the_screen_and_the_default_is_the_island() {
+    let phone = |id: &str| still_fixture("devices.tsx", id, 60).expect("the phone renders");
+    let [default, notch, island, punch] = ["phone-default", "phone-notch", "phone-island", "phone-punch"].map(phone);
+    assert_eq!(default.pixels, island.pixels);
+    let dark = |image: &Image, x: u32, y: u32| is_dark(image.at(x, y)) && image.at(x, y)[1] < 80;
+    assert!(dark(&notch, 540, 205), "the notch does not reach the top edge of the screen");
+    assert!(!dark(&island, 540, 205) && !dark(&punch, 540, 205));
+    assert!(dark(&island, 470, 260), "the island is missing");
+    assert!(dark(&punch, 540, 260) && !dark(&punch, 470, 260), "the punch hole is not a small dot");
+    let bad = still_fixture("devices.tsx", "phone-bad", 0).expect_err("an unknown variant is refused");
+    assert!(bad.to_string().contains("PhoneFrame") && bad.to_string().contains("dimple"), "{bad}");
+}
+
+#[test]
+fn a_tablet_frame_turns_with_the_composition() {
+    let body = |pixel: [u8; 3]| pixel[1] > 150 && pixel[0] < 60;
+    for (id, wide) in [("tablet-wide", true), ("tablet-tall", false)] {
+        let image = still_fixture("devices.tsx", id, 60).expect("the tablet renders");
+        let (left, right) = (image.leftmost(body).expect("a screen"), image.rightmost(body).expect("a screen"));
+        let rows: Vec<u32> = (0..image.height).filter(|&y| body(image.at(image.width / 2, y))).collect();
+        let (width, height) = (right - left, rows[rows.len() - 1] - rows[0]);
+        assert_eq!(width > height, wide, "{id}: the screen is {width} by {height}");
+    }
+}
+
+#[test]
+fn a_tablet_frame_clips_content_taller_than_its_screen() {
+    let image = still_fixture("devices.tsx", "tablet-overflow", 60).expect("the tablet renders");
+    let below = image.at(image.width / 2, image.height - 20);
+    assert!(below[1] < 150 || below[0] > 60, "the content spills below the tablet: {below:?}");
+}

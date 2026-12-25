@@ -11,6 +11,21 @@ Common props (`BlockBase`): `durationInFrames` (fades out over its last 12 frame
 - **`<PhoneFrame theme="auto" | "dark" | "light">`:** Matches scene ground luminance by default.
 - **`<StatCard>`:** Respects `useTheme().surface`: on flat/editorial styles (`shadow === "none"`), renders a crisp `1px` hairline card with zero muddy drop shadow and clean `KICKER / BIG NUMERAL / FOOTNOTE` hierarchy. Prefer uniform hairline `<StatCard>` / `<Counter>` rows over `<CountFlip>` split-flap tiles in editorial grids.
 
+### Scrolling inside a laptop
+
+`Scrolly` needs its height in pixels, so fix the laptop width and derive the screen height from it:
+
+```tsx
+const px = useUnit();
+const width = Math.round(useVideoConfig().width * 0.74);
+const screen = Math.round(width * 0.55 - 2 * px(16) - 4);
+<LaptopFrame style={{ width }}>
+  <Scrolly height={screen} anchors={[{ at: 0, y: 0 }, { at: 60, y: px(520) }]}>
+    <Page />
+  </Scrolly>
+</LaptopFrame>
+```
+
 ### Block Exports
 
 | Export | Key Props | Draws |
@@ -18,7 +33,8 @@ Common props (`BlockBase`): `durationInFrames` (fades out over its last 12 frame
 | `DEFAULT_BLOCK_THEME` | `BlockTheme` | Default fallback block palette. |
 | `useUnit` | — | Returns `(points) => pixels` for this frame; see below. |
 | `BrowserFrame` | `url?, theme?: "auto" \| "dark" \| "light", children?` | Browser window with traffic lights and address bar around `children`. |
-| `PhoneFrame` | `theme?: "auto" \| "dark" \| "light", children?` | Phone bezel around `children`. |
+| `PhoneFrame` | `theme?: "auto" \| "dark" \| "light", variant?: "notch" \| "island" \| "punch-hole", children?` | Phone bezel around `children`, with a camera cutout. Default `"island"`. Content taller than the screen is not clipped, so put it in a `<Scrolly>`. |
+| `TabletFrame` | `theme?: "auto" \| "dark" \| "light", children?` | 4:3 tablet around `children`: wide in a wide composition, otherwise tall. Clips to its screen. |
 | `LaptopFrame` | `children?` | Laptop lid and base around `children`. |
 | `StatCard` | `value, label, prefix?, suffix?, decimals?, countFrames? = 48, kicker?, footnote?, accentRule?` | Animated KPI card; hairline editorial styling under flat themes, responsive to numeric `style.width`. The numeral uses tabular figures. |
 | `TitleCard` | `title, subtitle?, eyebrow?, align?` | Full-frame title with accent rule, eyebrow, and subtitle. |
