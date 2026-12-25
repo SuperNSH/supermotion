@@ -134,7 +134,9 @@ fn picture_and_sound_hashes(path: &Path) -> String {
     String::from_utf8_lossy(&hashed.stdout).into_owned()
 }
 
-const TWO_TRACKS: [&str; 4] = ["--subtitles", "eng=en.srt", "--subtitles", "fra=fr.vtt"];
+// why: VideoToolbox, which auto takes on a Mac with few cores, does not write the same bytes twice.
+const SOFTWARE: [&str; 2] = ["--hardware", "software"];
+const TWO_TRACKS: [&str; 6] = ["--hardware", "software", "--subtitles", "eng=en.srt", "--subtitles", "fra=fr.vtt"];
 
 #[test]
 fn subtitle_files_become_tracks_with_languages_and_two_renders_are_the_same_bytes() {
@@ -143,7 +145,7 @@ fn subtitle_files_become_tracks_with_languages_and_two_renders_are_the_same_byte
     }
     let dir = scratch("subtitles");
     subtitle_scene(dir.path());
-    let plain = rendered(dir.path(), "plain.mp4", &[]);
+    let plain = rendered(dir.path(), "plain.mp4", &SOFTWARE);
     let first = rendered(dir.path(), "first.mp4", &TWO_TRACKS);
     std::thread::sleep(std::time::Duration::from_millis(1100));
     let second = rendered(dir.path(), "second.mp4", &TWO_TRACKS);

@@ -726,7 +726,7 @@ fn loops_as_a_background(name: &str, component: &str, variants: &[&str]) {
         show(&format!("{variant} {BACKDROP}"));
         let early = rgba_of(&still(project, "5"));
         assert!(early == rgba_of(&still(project, "45")), "{name} {variant}: the loop does not close");
-        assert!(early != rgba_of(&still(project, "15")), "{name} {variant}: nothing moves");
+        assert!(early != rgba_of(&still(project, "12")), "{name} {variant}: nothing moves");
         show(&format!("{variant} loopFrames={{40}}"));
         let entry = project.join("video.tsx");
         let source = std::fs::read_to_string(&entry).unwrap();

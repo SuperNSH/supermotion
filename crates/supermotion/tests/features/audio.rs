@@ -4,7 +4,7 @@ use std::{
 };
 
 use nsh_core::{ApproxTextEngine, Points, Size};
-use nsh_media::{AudioInput, Backend, Compress, Duck, EqBand, EqKind, LoopCurve, Reverb, ffmpeg_binary};
+use nsh_media::{AudioInput, Backend, Compress, Duck, EqBand, EqKind, Hardware, LoopCurve, Reverb, ffmpeg_binary};
 use serde_json::json;
 use supermotion::{
     AssetResolver, AudioClip, ClipMix, Driver, FrameRange, MixClip, RenderJob, Segments, compile,
@@ -502,6 +502,10 @@ fn a_frame_range_keeps_the_level_it_has_in_the_whole_video() {
         let output = dir.path().join(name);
         let mut job = RenderJob::new(dir.path().join("video.tsx"), &output);
         (job.backend, job.segments, job.frames) = (backend, segments, frames.map(Into::into));
+        // why: segments need a software encoder, and auto takes VideoToolbox on a Mac with few cores.
+        if segments != Segments::Off {
+            job.hardware = Hardware::Software;
+        }
         if name.ends_with(".wav") {
             render_audio(&job).expect("renders the sound");
         } else {
