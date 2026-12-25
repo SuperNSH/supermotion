@@ -3,7 +3,7 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-use nsh_media::DecoderKill;
+use nsh_media::{DecoderKill, SubtitleTrack};
 use nsh_render::{Gpu, ImageStore};
 use nsh_scene::display::{DisplayItem, DisplayList, LayerBlend, LayerFilter, Paint, Rect, Rgba, ShaderItem, TextItem};
 use serde_json::{Map, Value, json};
@@ -140,6 +140,11 @@ fn tools() -> Value {
                     "studio": { "type": "string", "description": "A Studio sidecar (<entry>.studio.json) whose layers for the composition paint over it and join its sound." },
                     "props": { "type": "object" },
                     "scale": { "type": "number", "exclusiveMinimum": 0 },
+                    "subtitles": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Subtitle tracks viewers can switch on, such as eng=en.srt (SRT or VTT). Not with frames.",
+                    },
                 },
                 "required": ["entry", "output"],
                 "additionalProperties": false,
@@ -521,9 +526,26 @@ fn render_tool(arguments: &Value, cwd: &Path, extensions: &Extensions) -> Result
         let range: TimeRange = text.parse()?;
         job.frames = Some(timespec::resolve_range(&source, None, &range).map_err(|error| error.to_string())?);
     }
+    job.subtitles = subtitles_argument(arguments, cwd)?;
     create_parent(&output)?;
     let summary = render(&job, |_| {}).map_err(|error| error.to_string())?;
     Ok(report::render(&summary).to_string())
+}
+
+fn subtitles_argument(arguments: &Value, cwd: &Path) -> Result<Vec<SubtitleTrack>, String> {
+    let listed = match arguments.get("subtitles") {
+        None | Some(Value::Null) => return Ok(Vec::new()),
+        Some(value) => value.as_array().ok_or("`subtitles` must be a list such as [\"eng=en.srt\"]")?,
+    };
+    listed
+        .iter()
+        .map(|item| {
+            let text = item.as_str().ok_or("`subtitles` holds strings such as \"eng=en.srt\"")?;
+            let mut track: SubtitleTrack = text.parse().map_err(|error: nsh_media::MediaError| error.to_string())?;
+            track.path = confined(cwd, &track.path.to_string_lossy(), true)?;
+            Ok(track)
+        })
+        .collect()
 }
 
 fn audio_analyze_tool(arguments: &Value, cwd: &Path, extensions: &Extensions) -> Result<String, String> {
@@ -1312,6 +1334,28 @@ mod tests {
                 "audio_at",
             ]
         );
+    }
+
+    #[test]
+    fn render_puts_the_listed_subtitle_tracks_into_the_video() {
+        if !nsh_media::ffmpeg_installed() {
+            return;
+        }
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let scene = include_str!("../tests/fixtures/output/sound.tsx").replace("<Audio src=\"tone.wav\" />", "");
+        std::fs::write(dir.path().join("silent.tsx"), scene).expect("the composition");
+        std::fs::write(dir.path().join("en.srt"), "1\n00:00:00,000 --> 00:00:00,500\nHello\n").expect("the SRT");
+        let arguments = json!({ "entry": "silent.tsx", "output": "a.mp4", "subtitles": ["eng=en.srt"] });
+        render_tool(&arguments, dir.path(), &Extensions::default()).expect("renders");
+        let listed = std::process::Command::new(nsh_media::ffprobe_binary())
+            .args(["-v", "error", "-select_streams", "s", "-show_entries", "stream=codec_name:stream_tags=language"])
+            .args(["-of", "csv=p=0"])
+            .arg(dir.path().join("a.mp4"))
+            .output()
+            .expect("ffprobe runs");
+        assert_eq!(String::from_utf8_lossy(&listed.stdout).trim(), "mov_text,eng");
+        let outside = json!({ "entry": "silent.tsx", "output": "b.mp4", "subtitles": ["eng=/etc/en.srt"] });
+        assert!(render_tool(&outside, dir.path(), &Extensions::default()).is_err());
     }
 
     #[test]

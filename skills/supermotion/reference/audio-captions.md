@@ -152,6 +152,21 @@ Analysis hooks decode the first audio stream via `ffmpeg` (mono 22.05 kHz, max 2
 
 `<Captions>` renders word-timed pages without reflowing lines as active words change. Counts time from its enclosing `<Sequence>`.
 
+### Subtitle tracks
+
+`<Captions>` paints words into the picture. For subtitles the viewer switches on and off, pass files to `render`:
+
+```sh
+supermotion render main.tsx -o out.mp4 --subtitles eng=en.srt --subtitles fra=fr.vtt
+```
+
+- The code is three lower-case letters. The file is `.srt` or `.vtt`, and `serializeSrt` writes one.
+- `.mp4` and `.mov` get `mov_text` tracks, `.webm` gets `webvtt`, `.mkv` gets `srt`. Other outputs are refused.
+- ffmpeg adds the tracks after encoding and copies picture and sound, also after `--encoder native`.
+- Not with `--frames`, and not with `hevc-alpha`: the copy would drop its transparency.
+- A cue that ends after the video makes a `.webm` or `.mkv` report that longer length.
+- The MCP `render` tool takes the same list as `subtitles: ["eng=en.srt"]`.
+
 ### Taste Rule for Captions
 - **Never ship loud yellow `<Captions preset="bold">` on warm parchment or dark cinematic acts.**
 - Use `preset="glass"` (dark translucent scrim `rgba(10,15,28,0.84)`, crisp `1px` border, subtle accent-tinted active word) or omit `preset` inside `<ThemeProvider>` to inherit the style's contrast-checked caption styling automatically.

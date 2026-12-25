@@ -344,6 +344,13 @@ Every word lights up`);
   write them, and `captionsFromWhisper`, `captionsFromOpenAi` and `captionsFromElevenLabs` read speech-to-text JSON. See
   `skills/supermotion/reference/audio-captions.md`.
 
+## Subtitle tracks
+
+`supermotion render main.tsx -o out.mp4 --subtitles eng=en.srt --subtitles fra=fr.vtt` adds subtitle tracks a viewer
+can switch on. Codes are three letters and files are SRT or VTT. `.mp4`/`.mov` hold `mov_text`, `.webm` `webvtt`,
+`.mkv` `srt`. ffmpeg copies picture and sound into the finished file, so it is needed with `--encoder native` too.
+`--frames` and `hevc-alpha` are refused. In Rust, set `RenderJob::subtitles` to `nsh_media::SubtitleTrack` values.
+
 ## Voice
 
 Narration reads the WAV and timings that `supermotion voice` writes (see [voice](../skills/supermotion/reference/audio-captions.md)).

@@ -30,7 +30,9 @@ use crate::{
     watch::{Entry, snapshot},
 };
 use clap::{Args, Parser, Subcommand, ValueEnum, builder::PossibleValuesParser, value_parser};
-use nsh_media::{Backend, Codec, Container, Hardware, PixelFormat, Preset, Tune, probe, resolve_hardware};
+use nsh_media::{
+    Backend, Codec, Container, Hardware, PixelFormat, Preset, SubtitleTrack, Tune, probe, resolve_hardware,
+};
 use serde_json::{Value, json};
 
 pub(crate) const INTERRUPTED: u8 = 130;
@@ -361,6 +363,10 @@ struct RenderArgs {
     /// Writes no sound, even when the composition has audio.
     #[arg(long)]
     muted: bool,
+    /// A subtitle track viewers can switch on, such as eng=en.srt: a three-letter language code and an SRT or VTT
+    /// file. Repeat it for more languages. .mp4, .mov, .webm and .mkv take them; needs ffmpeg.
+    #[arg(long, value_name = "LANG=FILE")]
+    subtitles: Vec<SubtitleTrack>,
     /// A Studio sidecar (<entry>.studio.json) whose layers for the rendered composition paint over every frame.
     #[arg(long, value_name = "FILE")]
     studio: Option<PathBuf>,
@@ -1858,6 +1864,7 @@ fn run_render(args: RenderArgs, cancel: &Cancel, extensions: &Extensions) -> Res
     job.motion_blur = motion_blur(args.motion_blur, args.shutter)?;
     job.system_fonts = args.system_fonts;
     job.encoding = encoding;
+    job.subtitles = args.subtitles;
     job.segments = args.segments.unwrap_or_default();
     system_fonts_note(args.system_fonts);
     if audio_only {

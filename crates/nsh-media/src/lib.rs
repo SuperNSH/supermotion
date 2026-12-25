@@ -42,8 +42,9 @@ pub use encoder::{Backend, Encoder, EncoderCancel, check_backend};
 pub use error::{MediaError, code};
 pub use ffmpeg::{
     AudioInput, Codec, Container, EncodeSummary, EncoderConfig, FfmpegEncoder, FfmpegProcess, Hardware,
-    MAX_PLAYBACK_RATE, MIN_PLAYBACK_RATE, PixelFormat, Preset, Tune, encode_audio, encode_segment_audio, encode_webp,
-    ffmpeg_binary, ffmpeg_installed, join_segments, join_segments_with_audio, resolve_hardware,
+    MAX_PLAYBACK_RATE, MIN_PLAYBACK_RATE, PixelFormat, Preset, SubtitleTrack, Tune, add_subtitles, encode_audio,
+    encode_segment_audio, encode_webp, ffmpeg_binary, ffmpeg_installed, join_segments, join_segments_with_audio,
+    resolve_hardware, subtitle_codec,
 };
 pub use frame::{BufferPool, Frame, FrameLayout};
 #[cfg(target_os = "linux")]

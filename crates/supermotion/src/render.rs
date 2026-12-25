@@ -16,10 +16,10 @@ use std::{
 use nsh_core::{Points, Size};
 use nsh_media::{
     AudioInput, Backend, BufferPool, Codec, Container, DecoderKill, Encoder, EncoderCancel, EncoderConfig, Fps, Frame,
-    FrameLayout, FrameSender, FrameSize, Hardware, ImageSequence, OrderedWriter, PixelFormat, Preset, Tune,
-    USER_LOG_TARGET, WRITER_STOPPED, encode_segment_audio, encode_webp, ffmpeg_installed, flatten_over_black,
-    join_segments_with_audio, nv12_from_premultiplied, nv12_from_straight, write_jpeg, yuv420p_from_premultiplied,
-    yuv420p_from_straight,
+    FrameLayout, FrameSender, FrameSize, Hardware, ImageSequence, OrderedWriter, PixelFormat, Preset, SubtitleTrack,
+    Tune, USER_LOG_TARGET, WRITER_STOPPED, add_subtitles, encode_segment_audio, encode_webp, ffmpeg_installed,
+    flatten_over_black, join_segments_with_audio, nv12_from_premultiplied, nv12_from_straight, subtitle_codec,
+    write_jpeg, yuv420p_from_premultiplied, yuv420p_from_straight,
 };
 use nsh_render::{
     FontRegistry, ImageStore, Painter, SkiaTextEngine, StillSvg,
@@ -291,6 +291,7 @@ pub struct RenderJob {
     pub null_encoder: bool,
     pub renderer: Renderer,
     pub studio: Option<(String, EditDocument)>,
+    pub subtitles: Vec<SubtitleTrack>,
 }
 
 impl RenderJob {
@@ -322,6 +323,7 @@ impl RenderJob {
             null_encoder: false,
             renderer: Renderer::Auto,
             studio: None,
+            subtitles: Vec::new(),
         }
     }
 }
@@ -510,6 +512,7 @@ pub fn render(job: &RenderJob, progress: impl FnMut(Progress) + Send + 'static) 
             encoding: job.encoding.clone(),
             null_encoder: job.null_encoder,
             cache: job.cache.clone(),
+            subtitles: job.subtitles.clone(),
         },
     };
     let (outcome, painted, deduped) = spawn(config, progress)?;
@@ -709,6 +712,7 @@ enum Mode {
         encoding: Encoding,
         null_encoder: bool,
         cache: Option<PathBuf>,
+        subtitles: Vec<SubtitleTrack>,
     },
     Sequence {
         dir: PathBuf,
@@ -915,7 +919,29 @@ impl Sink {
     }
 }
 
+fn check_subtitles(job: &RenderJob) -> Result<(), Error> {
+    if job.subtitles.is_empty() {
+        return Ok(());
+    }
+    subtitle_codec(Container::from_path(&job.output).map_err(Error::Media)?).map_err(Error::Media)?;
+    if job.frames.is_some() {
+        return Err(Error::invalid("--subtitles cannot be used with --frames"));
+    }
+    // why: ffmpeg's stream copy drops the parameter sets of an HEVC alpha layer, which loses the transparency.
+    if job.codec == Codec::HevcAlpha {
+        return Err(Error::invalid("--subtitles cannot be used with hevc-alpha; use --codec prores4444"));
+    }
+    if !ffmpeg_installed() {
+        return Err(Error::invalid("--subtitles needs ffmpeg (set FFMPEG)"));
+    }
+    match job.subtitles.iter().find(|track| !track.path.is_file()) {
+        Some(track) => Err(Error::invalid(format!("no subtitle file at {}", track.path.display()))),
+        None => Ok(()),
+    }
+}
+
 fn check_job(job: &RenderJob) -> Result<(), Error> {
+    check_subtitles(job)?;
     nsh_media::check_backend(job.backend, job.codec).map_err(Error::Media)?;
     // why: ffmpeg has no software encoder for HEVC with alpha, so this is refused before the engine starts.
     if job.codec == Codec::HevcAlpha && job.hardware == Hardware::Software {
@@ -1591,6 +1617,19 @@ fn run_pass(mut config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, 
             join_segments_with_audio(&plan.config, &plan.files, &plan.list, pre_encoded_audio.as_deref())
                 .map_err(Error::Media)?;
             profiler.add_encode(encode_started.elapsed());
+        }
+        if let Mode::Video { subtitles, .. } = &config.mode
+            && !subtitles.is_empty()
+        {
+            let temp = partial_path(&output)
+                .map_err(|error| Error::io(format!("reserving a partial video next to {}", output.display()), error))?;
+            let subtitled = PartialVideo { path: temp.clone(), cancel: config.cancel.clone(), keep: false };
+            config.cancel.open_partial(temp.clone());
+            let encode_started = Instant::now();
+            add_subtitles(&guard.path, &temp, subtitles, || config.cancel.is_cancelled())
+                .map_err(|error| if config.cancel.is_cancelled() { Error::Cancelled } else { Error::Media(error) })?;
+            profiler.add_encode(encode_started.elapsed());
+            guard = subtitled;
         }
         guard.keep = true;
         std::fs::rename(&guard.path, &output).map_err(|error| {
@@ -4078,6 +4117,7 @@ pub fn render_audio(job: &RenderJob) -> Result<AudioSummary, Error> {
     if job.encoding.muted {
         return Err(Error::invalid("--muted leaves an audio file with nothing in it; drop --muted or write a video"));
     }
+    check_subtitles(job)?;
     check_output(&job.output)?;
     let temp = partial_path(&job.output).map_err(|error| {
         Error::io(format!("reserving a partial audio file next to {}", job.output.display()), error)
