@@ -504,6 +504,29 @@ fn an_error_from_a_time_between_frames_names_motion_blur() {
 }
 
 #[test]
+fn a_model_camera_refuses_the_equirect_projection() {
+    let stage = Stage::new();
+    let corners = [-1.0f32, -1.0, 0.0, 1.0, -1.0, 0.0, 0.0, 1.0, 0.0].map(f32::to_le_bytes).concat();
+    let buffer = base64::engine::general_purpose::STANDARD.encode(corners);
+    let model = serde_json::json!({
+        "asset": {"version": "2.0"},
+        "scene": 0,
+        "scenes": [{"nodes": [0, 1]}],
+        "nodes": [{"name": "Shot", "camera": 0, "translation": [0, 0, 4]}, {"mesh": 0}],
+        "cameras": [{"name": "Shot", "type": "perspective", "perspective": {"yfov": 0.7, "znear": 0.1}}],
+        "meshes": [{"primitives": [{"attributes": {"POSITION": 0}}]}],
+        "buffers": [{"uri": format!("data:application/octet-stream;base64,{buffer}"), "byteLength": 36}],
+        "bufferViews": [{"buffer": 0, "byteLength": 36}],
+        "accessors": [{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [-1, -1, 0], "max": [1, 1, 0]}],
+    });
+    std::fs::write(stage.entry("shot.gltf"), model.to_string()).expect("writes the model");
+    let Err(error) = stage.render("model_panorama.tsx", "panorama", |_| {}) else {
+        panic!("the projection of a model camera is ignored")
+    };
+    assert!(error.contains("camera: projection does not work with a camera from a model file"), "{error}");
+}
+
+#[test]
 fn a_matcap_paints_the_ball_image_on_both_renderers() {
     let stage = Stage::new();
     let renderers = if have_gpu() { vec![Renderer::Cpu, Renderer::Gpu] } else { vec![Renderer::Cpu] };

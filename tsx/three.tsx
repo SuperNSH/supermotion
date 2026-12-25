@@ -1130,6 +1130,9 @@ function cameraFov(component: string, camera: Camera3D, size: PictureSize | unde
 
 function cameraJson(component: string, camera: Camera3D | ModelCamera3D, size: PictureSize | undefined): Record<string, unknown> {
   if ("src" in camera) {
+    if ((camera as { projection?: unknown }).projection !== undefined) {
+      throw new Error("camera: projection does not work with a camera from a model file; give position and target instead of src");
+    }
     const out: Record<string, unknown> = { src: camera.src, ...modelPose(component, camera) };
     if (camera.camera !== undefined) out.camera = modelName(component, "camera camera", "camera", camera.camera);
     if (camera.near !== undefined) out.near = positive(component, "camera near", camera.near);
