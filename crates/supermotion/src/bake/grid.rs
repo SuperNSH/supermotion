@@ -11,6 +11,9 @@ use supermotion_3d::{
 use super::{Job, Kind};
 use crate::Error;
 
+mod life;
+mod ripple;
+
 pub(super) const KIND: Kind = Kind {
     name: "gridSim",
     version: 1,
@@ -22,46 +25,55 @@ const MAX_CELLS: u64 = 262_144;
 const MAX_OBSTACLES: usize = 64;
 const MAX_KEYS: usize = 10_000;
 const MAX_CIRCLES: usize = 10_000;
-const DROP_RADIUS: f32 = 2.5;
-const PUSH: f32 = 0.25;
 
-const FIELDS: [&str; 12] = [
-    "kind",
-    "rule",
-    "width",
-    "height",
-    "stepsPerFrame",
-    "seed",
-    "start",
-    "obstacles",
-    "colors",
-    "speed",
-    "damping",
-    "drops",
-];
+const FIELDS: &[&str] = &["kind", "rule", "width", "height", "stepsPerFrame", "seed", "start", "obstacles", "colors"];
+const RULES: [(&str, u64, &[&str]); 2] = [("ripple", 2, ripple::FIELDS), ("life", 1, life::FIELDS)];
+
+trait Rule {
+    fn step(&mut self, scene: &Scene, frames: [f64; 2]);
+    fn level(&self, cell: usize) -> f32;
+}
 
 struct Scene {
     width: usize,
     height: usize,
     steps: u32,
-    pull: f32,
-    keep: f32,
     seed: Seed,
     circles: Vec<[f32; 3]>,
-    image: Option<String>,
+    picture: Vec<f32>,
+    density: f64,
     obstacles: Vec<Obstacle>,
     colors: Option<[[f32; 4]; 2]>,
-    drops: Option<Drops>,
+}
+
+impl Scene {
+    fn marks(&self) -> Vec<f32> {
+        let mut marks = vec![0.0; self.width * self.height];
+        for &[x, y, radius] in &self.circles {
+            over_disc(self, [x, y], radius, |cell, dx, dy| {
+                if dx * dx + dy * dy < radius * radius {
+                    marks[cell] = 1.0;
+                }
+            });
+        }
+        for (mark, &light) in marks.iter_mut().zip(&self.picture) {
+            *mark = light.max(*mark);
+        }
+        if self.density > 0.0 {
+            let mut random = mulberry32(hash_seed(&self.seed));
+            for mark in &mut marks {
+                if random() < self.density {
+                    *mark = 1.0;
+                }
+            }
+        }
+        marks
+    }
 }
 
 struct Obstacle {
     radius: f32,
     keys: Vec<(f64, [f64; 2])>,
-}
-
-struct Drops {
-    rate: f64,
-    strength: f32,
 }
 
 impl Obstacle {
@@ -124,9 +136,9 @@ fn numbers<const N: usize>(value: &Value) -> Option<[f64; N]> {
     Some(out)
 }
 
-fn obstacle(index: usize, value: &Value) -> Result<Obstacle, Error> {
+fn obstacle(index: usize, value: &Value, known: &[&str]) -> Result<Obstacle, Error> {
     let at = format!("obstacles[{index}]");
-    let fields = object(&at, value, &["radius", "path"])?;
+    let fields = object(&at, value, known)?;
     let radius = number(&format!("{at}.radius"), fields.get("radius"), 0.0, [0.5, 1024.0])? as f32;
     let mut keys: Vec<(f64, [f64; 2])> = Vec::new();
     for (index, value) in list(&format!("{at}.path"), fields.get("path"), MAX_KEYS)?.iter().enumerate() {
@@ -156,17 +168,16 @@ fn colour(index: usize, value: &Value) -> Result<[f32; 4], Error> {
         .ok_or_else(|| refused(format!("colors[{index}] is not a colour: {value}")))
 }
 
-fn scene(spec: &Value) -> Result<Scene, Error> {
-    let map = spec.as_object().ok_or_else(|| refused("its spec must be an object".to_owned()))?;
-    if let Some(key) = map.keys().find(|key| !FIELDS.contains(&key.as_str())) {
-        return Err(refused(format!("{key} is not a field")));
-    }
-    match map.get("rule") {
-        Some(Value::String(rule)) if rule == "ripple" => {}
-        other => {
-            let got = other.map_or_else(|| "nothing".to_owned(), Value::to_string);
-            return Err(refused(format!("rule must be \"ripple\", got {got}")));
-        }
+fn scene(job: &Job) -> Result<(Scene, Box<dyn Rule>), Error> {
+    let map = job.spec.as_object().ok_or_else(|| refused("its spec must be an object".to_owned()))?;
+    let wanted = map.get("rule");
+    let Some(&(rule, steps, own)) = RULES.iter().find(|(name, ..)| wanted.and_then(Value::as_str) == Some(name)) else {
+        let rules = RULES.map(|(name, ..)| format!("\"{name}\"")).join(", ");
+        let got = wanted.map_or_else(|| "nothing".to_owned(), Value::to_string);
+        return Err(refused(format!("rule must be one of {rules}, got {got}")));
+    };
+    if let Some(key) = map.keys().find(|key| !FIELDS.contains(&key.as_str()) && !own.contains(&key.as_str())) {
+        return Err(refused(format!("{key} is not a field of rule {rule}")));
     }
     let width = whole("width", map.get("width"), None, [16, 1024])?;
     let height = whole("height", map.get("height"), None, [16, 1024])?;
@@ -178,9 +189,10 @@ fn scene(spec: &Value) -> Result<Scene, Error> {
         Some(Value::String(text)) => Seed::Text(text.clone()),
         value => Seed::Number(whole("seed", value, None, [0, u64::from(u32::MAX)])? as u32),
     };
-    let (mut circles, mut image) = (Vec::new(), None);
+    let (mut circles, mut image, mut density) = (Vec::new(), None, 0.0);
     if let Some(value) = map.get("start") {
-        let start = object("start", value, &["image", "circles"])?;
+        let fields: &[&str] = if rule == "ripple" { &["image", "circles"] } else { &["image", "circles", "density"] };
+        let start = object("start", value, fields)?;
         for (index, value) in list("start.circles", start.get("circles"), MAX_CIRCLES)?.iter().enumerate() {
             let circle = numbers::<3>(value)
                 .filter(|circle| circle[2] > 0.0)
@@ -189,13 +201,15 @@ fn scene(spec: &Value) -> Result<Scene, Error> {
         }
         if let Some(value) = start.get("image") {
             let source = value.as_str().ok_or_else(|| refused(format!("start.image must be a path, got {value}")))?;
-            image = Some(source.to_owned());
+            image = Some(source);
         }
+        density = number("start.density", start.get("density"), 0.0, [0.0, 1.0])?;
     }
+    let obstacle_fields: &[&str] = &["radius", "path"];
     let obstacles = list("obstacles", map.get("obstacles"), MAX_OBSTACLES)?
         .iter()
         .enumerate()
-        .map(|(index, value)| obstacle(index, value))
+        .map(|(index, value)| obstacle(index, value, obstacle_fields))
         .collect::<Result<_, _>>()?;
     let colors = match map.get("colors") {
         None => None,
@@ -204,30 +218,18 @@ fn scene(spec: &Value) -> Result<Scene, Error> {
             _ => return Err(refused(format!("colors must be [low, high], got {value}"))),
         },
     };
-    let drops = match map.get("drops") {
-        None => None,
-        Some(value) => {
-            let drops = object("drops", value, &["rate", "strength"])?;
-            Some(Drops {
-                rate: number("drops.rate", drops.get("rate"), 0.0, [0.0, 1000.0])?,
-                strength: number("drops.strength", drops.get("strength"), 0.0, [-10.0, 10.0])? as f32,
-            })
-        }
+    let (width, height) = (width as usize, height as usize);
+    let picture = match image {
+        None => Vec::new(),
+        Some(source) => brightness([width, height], source, job)?,
     };
-    let speed = number("speed", map.get("speed"), 0.5, [0.0, 0.7])? as f32;
-    Ok(Scene {
-        width: width as usize,
-        height: height as usize,
-        steps: whole("stepsPerFrame", map.get("stepsPerFrame"), Some(2), [1, 64])? as u32,
-        pull: speed * speed,
-        keep: 1.0 - number("damping", map.get("damping"), 0.01, [0.0, 1.0])? as f32,
-        seed,
-        circles,
-        image,
-        obstacles,
-        colors,
-        drops,
-    })
+    let steps = whole("stepsPerFrame", map.get("stepsPerFrame"), Some(steps), [1, 64])? as u32;
+    let scene = Scene { width, height, steps, seed, circles, picture, density, obstacles, colors };
+    let rule: Box<dyn Rule> = match rule {
+        "ripple" => Box::new(ripple::Ripple::new(map, &scene, job.fps)?),
+        _ => Box::new(life::Life::new(map, &scene)?),
+    };
+    Ok((scene, rule))
 }
 
 fn over_disc(scene: &Scene, [x, y]: [f32; 2], reach: f32, mut see: impl FnMut(usize, f32, f32)) {
@@ -242,65 +244,32 @@ fn over_disc(scene: &Scene, [x, y]: [f32; 2], reach: f32, mut see: impl FnMut(us
     }
 }
 
-fn raise(scene: &Scene, heights: &mut [f32], [x, y, radius]: [f32; 3], by: f32) {
-    over_disc(scene, [x, y], radius, |cell, dx, dy| {
-        heights[cell] += by * (1.0 - (dx * dx + dy * dy) / (radius * radius)).max(0.0);
-    });
-}
-
-fn displace(scene: &Scene, heights: &mut [f32], obstacle: &Obstacle, from: [f32; 2], to: [f32; 2]) {
-    if from == to {
-        return;
-    }
-    let reach = obstacle.radius + 0.5;
-    for (at, sign) in [(to, -PUSH), (from, PUSH)] {
-        over_disc(scene, at, reach, |cell, dx, dy| {
-            heights[cell] += sign * (reach - (dx * dx + dy * dy).sqrt()).clamp(0.0, 1.0);
-        });
-    }
-}
-
-fn spread(scene: &Scene, now: &[f32], last: &mut [f32]) {
-    let (width, height) = (scene.width, scene.height);
-    for row in 0..height {
-        let (up, down) = (row.saturating_sub(1) * width, (row + 1).min(height - 1) * width);
-        for column in 0..width {
-            let at = row * width + column;
-            let sides = now[up + column]
-                + now[down + column]
-                + now[row * width + column.saturating_sub(1)]
-                + now[row * width + (column + 1).min(width - 1)];
-            let centre = now[at];
-            last[at] = (centre + (centre - last[at]) + scene.pull * (sides - 4.0 * centre)) * scene.keep;
-        }
-    }
-}
-
-fn picture_heights(scene: &Scene, source: &str, job: &Job, heights: &mut [f32]) -> Result<(), Error> {
+fn brightness([width, height]: [usize; 2], source: &str, job: &Job) -> Result<Vec<f32>, Error> {
     let unreadable = || refused(format!("cannot read start.image \"{source}\""));
     let bytes = if source.starts_with("data:") {
         decode_data_uri(source).map_err(|_| unreadable())?
     } else {
         std::fs::read(job.files.first().ok_or_else(unreadable)?).map_err(|_| unreadable())?
     };
-    let size = (scene.width as u32, scene.height as u32);
+    let size = (width as u32, height as u32);
     let picture = decode_image_pixels(&bytes, None, Some(size)).map_err(|_| unreadable())?;
     let rgba = picture.rgba.load().map_err(|_| unreadable())?;
     let (across, down) = (picture.width as usize, picture.height as usize);
-    for (at, height) in heights.iter_mut().enumerate() {
-        let x = (at % scene.width) * across / scene.width;
-        let y = (at / scene.width) * down / scene.height;
-        let pixel = &rgba[(y * across + x) * 4..][..3];
-        let light = 0.2126 * f32::from(pixel[0]) + 0.7152 * f32::from(pixel[1]) + 0.0722 * f32::from(pixel[2]);
-        *height += light / 255.0;
-    }
-    Ok(())
+    Ok((0..width * height)
+        .map(|at| {
+            let x = (at % width) * across / width;
+            let y = (at / width) * down / height;
+            let pixel = &rgba[(y * across + x) * 4..][..3];
+            let light = 0.2126 * f32::from(pixel[0]) + 0.7152 * f32::from(pixel[1]) + 0.0722 * f32::from(pixel[2]);
+            light / 255.0
+        })
+        .collect())
 }
 
-fn record(scene: &Scene, heights: &[f32], out: &mut Vec<u8>) {
+fn record(scene: &Scene, rule: &dyn Rule, out: &mut Vec<u8>) {
     let byte = |value: f32| (value * 255.0).round() as u8;
-    for height in heights {
-        let level = (0.5 + height * 0.5).clamp(0.0, 1.0);
+    for cell in 0..scene.width * scene.height {
+        let level = rule.level(cell).clamp(0.0, 1.0);
         match scene.colors {
             None => out.push(byte(level)),
             Some([low, high]) => {
@@ -311,7 +280,7 @@ fn record(scene: &Scene, heights: &[f32], out: &mut Vec<u8>) {
 }
 
 fn run(job: &Job) -> Result<BakeData, Error> {
-    let scene = scene(job.spec)?;
+    let (scene, mut rule) = scene(job)?;
     let cells = scene.width * scene.height;
     let channels = if scene.colors.is_some() { 4 } else { 1 };
     let bytes = cells as u64 * channels as u64 * u64::from(job.frames);
@@ -322,42 +291,17 @@ fn run(job: &Job) -> Result<BakeData, Error> {
             MAX_BYTES >> 20
         )));
     }
-    let mut now = vec![0.0; cells];
-    for &circle in &scene.circles {
-        raise(&scene, &mut now, circle, 1.0);
-    }
-    if let Some(source) = &scene.image {
-        picture_heights(&scene, source, job, &mut now)?;
-    }
-    let mut last = now.clone();
     let mut values = Vec::with_capacity(bytes as usize);
-    record(&scene, &now, &mut values);
-    let mut random = mulberry32(hash_seed(&scene.seed));
-    let steps_per_second = job.fps * f64::from(scene.steps);
-    let mut dropped = 0u64;
-    let mut step = 0u64;
+    record(&scene, rule.as_ref(), &mut values);
     for frame in 1..job.frames {
         for part in 0..scene.steps {
             if (job.cancelled)() {
                 return Err(Error::Cancelled);
             }
-            spread(&scene, &now, &mut last);
-            std::mem::swap(&mut now, &mut last);
             let time = |part: u32| f64::from(frame - 1) + f64::from(part) / f64::from(scene.steps);
-            for obstacle in &scene.obstacles {
-                displace(&scene, &mut now, obstacle, obstacle.at(time(part)), obstacle.at(time(part + 1)));
-            }
-            step += 1;
-            if let Some(drops) = &scene.drops {
-                while (dropped as f64) * steps_per_second < step as f64 * drops.rate {
-                    let x = (random() * scene.width as f64) as f32;
-                    let y = (random() * scene.height as f64) as f32;
-                    raise(&scene, &mut now, [x, y, DROP_RADIUS], drops.strength);
-                    dropped += 1;
-                }
-            }
+            rule.step(&scene, [time(part), time(part + 1)]);
         }
-        record(&scene, &now, &mut values);
+        record(&scene, rule.as_ref(), &mut values);
     }
     let (width, height) = (scene.width as u32, scene.height as u32);
     Ok(BakeData {

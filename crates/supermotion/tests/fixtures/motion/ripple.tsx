@@ -19,7 +19,7 @@ function water(props: Props): BakeSpec {
   const wrong: Record<string, object> = {
     crowded: { width: 800, height: 600 },
     narrow: { width: 8 },
-    rule: { rule: "smoke" },
+    rule: { rule: "lenia" },
     field: { feed: 0.05 },
     fast: { speed: 0.9 },
     eager: { stepsPerFrame: 65 },

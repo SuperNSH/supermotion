@@ -429,7 +429,7 @@ fn water_refuses_bad_settings() {
     for (kind, message) in [
         ("crowded", "gridSim: width x height must be at most 262144 cells, got 480000"),
         ("narrow", "gridSim: width must be a whole number from 16 to 1024, got 8"),
-        ("rule", r#"gridSim: rule must be "ripple", got "smoke""#),
+        ("rule", r#"gridSim: rule must be one of "ripple", "life", got "lenia""#),
         ("field", "gridSim: feed is not a field"),
         ("fast", "gridSim: speed must be a number from 0 to 0.7, got 0.9"),
         ("eager", "gridSim: stepsPerFrame must be a whole number from 1 to 64, got 65"),
@@ -439,6 +439,58 @@ fn water_refuses_bad_settings() {
         ("nan", r#"bake "water": image frame must be a finite number, got NaN"#),
     ] {
         let error = still("ripple.tsx", Some(json!({ "kind": kind }))).expect_err(kind).to_string();
+        assert!(error.contains(message), "{kind}: {error}");
+    }
+}
+
+fn cells(kind: &str, frame: u32) -> Picture {
+    picture("cells.tsx", frame, json!({ "kind": kind }))
+}
+
+fn alive(shown: &Picture) -> Vec<(usize, usize)> {
+    (0..16)
+        .flat_map(|row| (0..16).map(move |column| (column, row)))
+        .filter(|&(column, row)| grey(shown, column * 10 + 5, row * 10 + 5) > 128)
+        .collect()
+}
+
+#[test]
+fn a_blinker_has_period_two() {
+    let flat = [(6, 7), (7, 7), (8, 7)];
+    assert_eq!(alive(&cells("blinker", 0)), flat);
+    assert_eq!(alive(&cells("blinker", 1)), [(7, 6), (7, 7), (7, 8)]);
+    assert_eq!(alive(&cells("blinker", 2)), flat);
+}
+
+#[test]
+fn life_follows_its_edges_and_its_rule_numbers() {
+    assert_eq!(alive(&cells("across", 1)), [(0, 6), (0, 7), (0, 8)], "the edges join");
+    assert_eq!(alive(&cells("fenced", 1)), [], "without wrap the two sides do not meet");
+    assert_eq!(alive(&cells("barren", 1)), []);
+}
+
+#[test]
+fn a_random_start_repeats_with_its_seed_and_a_disc_stamps_live_cells() {
+    let soup = |seed: &str| alive(&picture("cells.tsx", 0, json!({ "kind": "soup", "seed": seed })));
+    let first = soup("a");
+    assert!((60..150).contains(&first.len()), "{} of 256 cells", first.len());
+    assert_eq!(first, soup("a"));
+    assert_ne!(first, soup("b"));
+    assert_eq!(alive(&cells("stamped", 0)), []);
+    assert!(alive(&cells("stamped", 10)).contains(&(12, 3)), "the disc has arrived");
+}
+
+#[test]
+fn life_refuses_bad_settings() {
+    for (kind, message) in [
+        ("crowd", "gridSim: birth[0] must be a whole number from 0 to 8, got 9"),
+        ("listless", "gridSim: survive must be a list, got 3"),
+        ("round", r#"gridSim: wrap must be true or false, got "yes""#),
+        ("water", "gridSim: damping is not a field of rule life"),
+        ("thick", "gridSim: start.density must be a number from 0 to 1, got 2"),
+        ("smoky", "gridSim: obstacles[0].emit is not a field"),
+    ] {
+        let error = still("cells.tsx", Some(json!({ "kind": kind }))).expect_err(kind).to_string();
         assert!(error.contains(message), "{kind}: {error}");
     }
 }

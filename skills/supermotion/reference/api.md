@@ -93,7 +93,7 @@ Types: `AbsoluteFillProps`, `AnimatedImageProps`, `AnimatedNode`, `AudioProps`, 
 
 ## Bakes
 
-A bake runs a motion once, from frame 0 over the whole composition, saves every frame of it, and frames then only read it. Two kinds ship: `physics` ([physics.md](physics.md)) and `gridSim` (water ripples, below).
+A bake runs a motion once, from frame 0 over the whole composition, saves every frame of it, and frames then only read it. Two kinds ship: `physics` ([physics.md](physics.md)) and `gridSim` (grid simulations, below).
 
 `<Composition bakes>` is an object of specs, or a function of `(props, { width, height, fps, durationInFrames })` that returns one. A spec is plain data with a `kind`: functions and non-finite numbers are errors. A composition takes 16 bakes, and a spec up to 16 MiB of JSON.
 
@@ -110,9 +110,9 @@ A bake runs a motion once, from frame 0 over the whole composition, saves every 
 
 Bakes are saved in `.supermotion/cache/bakes` under a hash of the spec, fps, length, input files and the supermotion program, so changing colours or text reads the saved bake. `check --json` lists them, `render --timings` reports `bake_ms` and `bake_cached`, and `cache clear` removes them.
 
-### Water ripples (`gridSim`)
+### Grid simulations (`gridSim`)
 
-`gridSim({ rule: "ripple", width, height, ... })` (`GridSimOptions`; an obstacle key is a `GridPathKey`) runs waves on a grid of cells and writes one grid track, `grid`. Positions and radii are in cells, and `[0, 0]` is the top left.
+`gridSim({ rule, width, height, ... })` (`GridSimOptions`; an obstacle key is a `GridPathKey`) runs a rule on a grid of cells and writes one grid track, `grid`. `rule` is `"ripple"` (water) or `"life"`. Positions and radii are in cells, and `[0, 0]` is the top left.
 
 ```tsx
 <Composition bakes={{ pool: gridSim({ rule: "ripple", width: 320, height: 180, colors: ["#0b2a4a", "#9bd8ff"],
@@ -125,16 +125,31 @@ const pool = useBake("pool");
 | Option | Default | Notes |
 |---|---|---|
 | `width`, `height` | required | Cells, 16 to 1024 each, at most 262,144 in all. |
-| `stepsPerFrame` | 2 | 1 to 64. More steps make waves travel further per frame. |
+| `stepsPerFrame` | ripple 2, life 1 | 1 to 64. |
+| `start` | empty | `{ circles: [[x, y, radius]] }` and `{ image }`, a picture stretched to the grid and read by brightness. `life` also takes `{ density }`, the chance from 0 to 1 that a cell starts filled. |
+| `obstacles` | none | Up to 64 moving discs `{ radius, path: [{ frame, position }] }`, straight between keys. |
+| `colors` | grey | `[low, high]`. |
+| `seed` | 0 | Places the drops and the `density` cells. |
+
+An option of another rule is an error.
+
+`ripple`: circles raise humps and the image sets the height. A moving disc leaves a wake; a still one does nothing. The waves bounce off the edges, and still water is half way between the colours.
+
+| Option | Default | Notes |
+|---|---|---|
 | `speed` | 0.5 | Cells per step, 0 to 0.7. |
 | `damping` | 0.01 | Part of the height lost each step, 0 to 1. |
-| `start` | flat | `{ circles: [[x, y, radius]] }` raises humps; `{ image }` sets the height from a picture's brightness, stretched to the grid. |
 | `drops` | none | `{ rate, strength }`: `rate` drops a second at seeded places; `strength` from -10 to 10. |
-| `obstacles` | none | Up to 64 moving discs `{ radius, path: [{ frame, position }] }`, straight between keys. A moving disc leaves a wake; a still one does nothing. |
-| `colors` | grey | `[low, high]`. Still water is half way between them. |
-| `seed` | 0 | Places the drops. |
 
-The waves bounce off the edges. A grid takes one byte per cell per frame, or four with `colors`, up to 512 MiB.
+`life`: the game of life. A circle fills the cells whose centre is inside it, a picture fills the cells brighter than half, and a disc fills the cells under it after every step. Live cells take the second colour.
+
+| Option | Default | Notes |
+|---|---|---|
+| `birth` | `[3]` | Neighbour counts that make a dead cell live. |
+| `survive` | `[2, 3]` | Neighbour counts that keep a live cell. |
+| `wrap` | `true` | Join opposite edges. |
+
+A grid takes one byte per cell per frame, or four with `colors`, up to 512 MiB.
 
 ## Animation Helpers, Noise & Motion Components
 
