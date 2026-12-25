@@ -59,7 +59,13 @@ const selected = signal<string | null>(null);
 const driverProps = signal<Record<string, unknown> | null>(null);
 
 host.on("supermotion:frame", (value: unknown) => {
-  currentFrame.set(Number(value));
+  const at = Number(value);
+  try {
+    currentFrame.set(at);
+  } catch (error) {
+    if (Number.isInteger(at)) throw error;
+    currentFrame.set(Math.floor(at));
+  }
 });
 host.on("supermotion:select", (value: unknown) => {
   selected.set(String(value));

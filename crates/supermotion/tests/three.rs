@@ -494,12 +494,64 @@ fn motion_blur_holds_the_first_and_last_frame_of_a_clip() {
 }
 
 #[test]
-fn an_error_from_a_time_between_frames_names_motion_blur() {
+fn a_fade_over_the_frames_of_a_sequence_renders_under_motion_blur() {
+    let stage = Stage::new();
+    let none = serde_json::json!({});
+    let still = stage.render("blur_edges.tsx", "clip", |_| {}).expect("renders");
+    let renderers = if have_gpu() { vec![Renderer::Cpu, Renderer::Gpu] } else { vec![Renderer::Cpu] };
+    for option in [false, true] {
+        let all = blurred(&stage, "clip", option, &none, None, 1).unwrap_or_else(|error| panic!("{option}: {error}"));
+        assert!(all[2] != still[2] && all[2] != all[1], "option {option}: the first frame keeps the blur it can have");
+        assert!(!option || all[3] == still[3], "every time after the last frame is past the fade, so it is still");
+        assert!(blurred(&stage, "clip", option, &none, None, 4).as_ref() == Ok(&all), "option {option}: 4 workers");
+        for frame in [2, 3] {
+            let alone = blurred(&stage, "clip", option, &none, Some((frame, frame)), 1).expect("renders");
+            assert!(alone[0] == all[frame as usize], "option {option}: frame {frame} alone");
+        }
+        for &renderer in &renderers {
+            let drawn = stage.render("blur_edges.tsx", "clip", |job| {
+                job.renderer = renderer;
+                job.props = Some(serde_json::json!({ "blur": !option }));
+                job.motion_blur = option.then(|| MotionBlur::new(4, 360.0).expect("a blur"));
+            });
+            assert!(drawn.is_ok(), "option {option}, {renderer:?}: {:?}", drawn.err());
+        }
+    }
+}
+
+#[test]
+fn a_floored_frame_is_a_seed_in_a_sequence_under_motion_blur() {
     let stage = Stage::new();
     for option in [false, true] {
-        let error = blurred(&stage, "clip", option, &serde_json::json!({}), None, 1)
-            .expect_err("the fade leaves 0 to 1 between the frames of its sequence");
-        assert!(error.contains("opacity must be from 0 to 1") && error.contains("motion blur"), "{option}: {error}");
+        for path in [false, true] {
+            let props = serde_json::json!({ "path": path });
+            let all = blurred(&stage, "clip-seeds", option, &props, None, 1);
+            assert!(all.is_ok(), "option {option}, path {path}: {:?}", all.err());
+            assert!(blurred(&stage, "clip-seeds", option, &props, None, 4) == all, "option {option}: 4 workers");
+        }
+    }
+}
+
+#[test]
+fn a_time_between_frames_that_cannot_be_drawn_shows_the_whole_frame() {
+    let stage = Stage::new();
+    let none = serde_json::json!({});
+    for (id, options) in [("lookup", &[false, true][..]), ("pictures", &[true][..])] {
+        let still = stage.render("blur_edges.tsx", id, |_| {}).expect("renders");
+        for &option in options {
+            let all = blurred(&stage, id, option, &none, None, 1);
+            assert!(all.as_ref() == Ok(&still), "{id}, option {option}: {:?}", all.err());
+        }
+    }
+}
+
+#[test]
+fn a_whole_frame_that_cannot_be_drawn_still_fails_under_motion_blur() {
+    let stage = Stage::new();
+    for option in [false, true] {
+        let error = blurred(&stage, "clip", option, &serde_json::json!({ "strength": 2 }), None, 1)
+            .expect_err("the fade leaves 0 to 1 at a whole frame");
+        assert!(error.contains("opacity must be from 0 to 1, not 2"), "option {option}: {error}");
     }
 }
 

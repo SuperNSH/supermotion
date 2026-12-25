@@ -55,7 +55,7 @@ struct GpuPictures {
 #[derive(Clone)]
 enum StoredScene {
     Single(Arc<str>),
-    Multi(Arc<[Arc<str>]>),
+    Blurred { whole: Arc<str>, subframes: Arc<[Arc<str>]> },
 }
 
 struct LazyScene {
@@ -103,21 +103,21 @@ fn parse_stored(
                 .map_err(|error| error.message().to_owned())?;
             Ok(Arc::from([scene]))
         }
-        StoredScene::Multi(descriptions) => {
-            let mut parsed_cache: FxHashMap<&str, Arc<Scene>> = FxHashMap::default();
-            let mut scenes = Vec::with_capacity(descriptions.len());
-            for (index, description) in descriptions.iter().enumerate() {
-                if let Some(existing) = parsed_cache.get(description.as_ref()) {
-                    scenes.push(existing.clone());
-                    continue;
+        StoredScene::Blurred { whole, subframes } => {
+            let mut parsed: FxHashMap<&str, Arc<Scene>> = FxHashMap::default();
+            let mut scene_of = |description| {
+                if let Some(existing) = parsed.get(description) {
+                    return Ok(existing.clone());
                 }
-                let scene = supermotion_3d::parse_scene(description, &mut loader).map(Arc::new).map_err(|error| {
-                    format!("{} (in motion blur sub-frame {} of {})", error.message(), index + 1, descriptions.len())
-                })?;
-                parsed_cache.insert(description.as_ref(), scene.clone());
-                scenes.push(scene);
-            }
-            Ok(Arc::from(scenes))
+                let scene = Arc::new(supermotion_3d::parse_scene(description, &mut loader)?);
+                parsed.insert(description, scene.clone());
+                Ok(scene)
+            };
+            subframes
+                .iter()
+                .map(|description| scene_of(description).or_else(|_: supermotion_3d::Error| scene_of(whole)))
+                .collect::<supermotion_3d::Result<_>>()
+                .map_err(|error| error.message().to_owned())
         }
     }
 }
@@ -546,15 +546,12 @@ impl ThreeScenes {
         Ok(hash)
     }
 
-    pub(crate) fn store_slot_scenes(&self, id: &str, scenes: &[&str]) -> Result<String, Error> {
-        if scenes.is_empty() || scenes.len() > MAX_MOTION_BLUR_SAMPLES {
+    pub(crate) fn store_blurred_slot(&self, id: &str, scenes: &[&str]) -> Result<String, Error> {
+        let samples = scenes.len().saturating_sub(1);
+        if samples == 0 || samples > MAX_MOTION_BLUR_SAMPLES {
             return Err(Error::invalid(format!(
-                "Scene3D: motionBlur samples must be a whole number from 1 to {MAX_MOTION_BLUR_SAMPLES}, got {}",
-                scenes.len()
+                "Scene3D: motionBlur samples must be a whole number from 1 to {MAX_MOTION_BLUR_SAMPLES}, got {samples}"
             )));
-        }
-        if scenes.len() == 1 || scenes.iter().all(|scene| *scene == scenes[0]) {
-            return self.store_slot(id, scenes[0]);
         }
         let mut hasher = blake3::Hasher::new();
         hasher.update(b"supermotion-3d:mb\0");
@@ -586,7 +583,9 @@ impl ThreeScenes {
             };
             interned.push(shared);
         }
-        state.slots.insert(id.to_owned(), (hash.clone(), StoredScene::Multi(Arc::from(interned))));
+        let whole = interned.remove(0);
+        let stored = StoredScene::Blurred { whole, subframes: Arc::from(interned) };
+        state.slots.insert(id.to_owned(), (hash.clone(), stored));
         Ok(hash)
     }
 

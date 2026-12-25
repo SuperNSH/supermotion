@@ -2524,13 +2524,10 @@ fn blend(
     total: u32,
     output: &FrameOutput,
 ) -> Result<Frame, Error> {
+    let parts = &whole_for_undrawable(parts, painter.gpu_context())?;
     let Some((first, _)) = parts.first() else {
         return Err(Error::engine("a blended frame has no sub-frames"));
     };
-    for (index, (list, _)) in parts.iter().enumerate() {
-        crate::three::prepare_list(list, painter.gpu_context())
-            .map_err(|error| if index == 0 { error } else { error.in_sub_frame() })?;
-    }
     #[cfg(target_os = "macos")]
     if let Some(frame) = paint_into_pixel_buffer(painter, output, |painter, surface| {
         painter.paint_blended_into_io_surface(parts, total, surface)
@@ -2573,6 +2570,24 @@ fn blend(
     }
 }
 
+fn whole_for_undrawable(
+    parts: &[(DisplayList, u32)],
+    gpu: Option<&nsh_render::SharedGpuContext>,
+) -> Result<Vec<(DisplayList, u32)>, Error> {
+    let mut kept: Vec<(DisplayList, u32)> = Vec::with_capacity(parts.len());
+    for (list, weight) in parts {
+        if let Err(error) = crate::three::prepare_list(list, gpu) {
+            let Some((_, whole)) = kept.first_mut() else {
+                return Err(error);
+            };
+            *whole += weight;
+        } else {
+            kept.push((list.clone(), *weight));
+        }
+    }
+    Ok(kept)
+}
+
 struct SubFrames {
     parts: Vec<(DisplayList, [u8; 32], u32)>,
     hasher: blake3::Hasher,
@@ -2591,6 +2606,12 @@ impl SubFrames {
             Some((_, previous, weight)) if *previous == hash => *weight += times,
             _ => self.parts.push((list, hash, times)),
         }
+    }
+
+    fn repeat_whole(&mut self) {
+        let (_, hash, weight) = &mut self.parts[0];
+        self.hasher.update(hash);
+        *weight += 1;
     }
 
     fn finish(self, samples: u32) -> ([u8; 32], Vec<(DisplayList, u32)>) {
@@ -2655,7 +2676,6 @@ pub(crate) struct Stepper {
     images: ImageStore,
     warnings: bool,
     seen_images: FxHashSet<Arc<str>>,
-    ready: Arc<AtomicBool>,
     meta: CompositionMeta,
     offsets: Vec<f64>,
     samples: u32,
@@ -2709,10 +2729,6 @@ impl Stepper {
         let samples = blur.map_or(1, |blur| blur.samples);
         let shutter = blur.map_or(0.0, |blur| blur.shutter_angle / 360.0);
         let offsets = (0..samples).map(|index| f64::from(index) / f64::from(samples) * shutter).collect();
-        // why: nsh-engine hands images over as bytes in the mount batch and they decode synchronously, so nothing is awaited.
-        let ready = Arc::new(AtomicBool::new(true));
-        let ready_flag = ready.clone();
-        driver.set_ready_hook(move || ready_flag.load(Ordering::Relaxed));
         let mut scene = Scene::new(meta.size(), setup.scale);
         scene.set_background(meta.background);
         let mut preloader = Painter::new();
@@ -2740,7 +2756,6 @@ impl Stepper {
             images: setup.images,
             warnings: setup.warnings,
             seen_images: FxHashSet::default(),
-            ready,
             meta,
             offsets,
             samples,
@@ -2853,48 +2868,17 @@ impl Stepper {
             if !paint {
                 continue;
             }
-            let mut list = self.scene.display_list();
-            if let Some(gpu) = self.gpu.as_deref()
-                && !self.gpu_checked
-                && list
-                    .items()
-                    .iter()
-                    .any(|item| matches!(item, DisplayItem::ShaderFill { .. } | DisplayItem::SaveLayerShader { .. }))
-            {
-                require_gpu(gpu, &mut self.gpu_checked)?;
-            }
-            list.set_fonts(self.fonts.version());
-            crate::remote::resolve_images(&mut list)?;
-            crate::materialized::resolve_stills(&mut list, &self.assets)?;
-            crate::bake::picture::resolve(&mut list)?;
-            self.videos.resolve(&mut list)?;
-            self.sksl.resolve(&mut list, &mut self.videos, &self.fonts)?;
-            self.lottie.resolve(&mut list, output.time * self.meta.fps)?;
-            self.svgs.resolve(&mut list, output.time, |key| {
-                let path = self.preloader.image_path(key).ok()?;
-                self.assets.note(&path);
-                Some(path)
-            });
-            self.three.resolve(&mut list)?;
-            self.webgpu.resolve(&mut list)?;
-            if let Some(views) = self.gpu_views.as_mut() {
-                views.resolve(&mut list)?;
-            }
-            if has_new_image(&list, &mut self.seen_images) {
-                visit_image_files(&list, |key| {
-                    if !key.starts_with(nsh_render::MOVED_SVG)
-                        && let Ok(path) = self.preloader.image_path(key)
-                    {
-                        self.assets.note(&path);
-                    }
-                });
-                if let Some(error) = self.preloader.preload(&list).into_iter().next() {
-                    self.ready.store(false, Ordering::Relaxed);
-                    return Err(Error::Render(error));
+            match self.resolved_list(output.time) {
+                Ok(list) => {
+                    let hash = list.hash();
+                    subframes.push(list, hash, times);
                 }
+                Err(_) if index > 0 => {
+                    self.seen_images.clear();
+                    subframes.repeat_whole();
+                }
+                Err(error) => return Err(error),
             }
-            let hash = list.hash();
-            subframes.push(list, hash, times);
         }
         self.videos.end_pass();
         if !paint {
@@ -2903,6 +2887,49 @@ impl Stepper {
         self.warn_of_still_svgs();
         let (key, parts) = subframes.finish(self.samples);
         Ok(Some(Stepped { key, parts, total: self.samples }))
+    }
+
+    fn resolved_list(&mut self, time: f64) -> Result<DisplayList, Error> {
+        let mut list = self.scene.display_list();
+        if let Some(gpu) = self.gpu.as_deref()
+            && !self.gpu_checked
+            && list
+                .items()
+                .iter()
+                .any(|item| matches!(item, DisplayItem::ShaderFill { .. } | DisplayItem::SaveLayerShader { .. }))
+        {
+            require_gpu(gpu, &mut self.gpu_checked)?;
+        }
+        list.set_fonts(self.fonts.version());
+        crate::remote::resolve_images(&mut list)?;
+        crate::materialized::resolve_stills(&mut list, &self.assets)?;
+        crate::bake::picture::resolve(&mut list)?;
+        self.videos.resolve(&mut list)?;
+        self.sksl.resolve(&mut list, &mut self.videos, &self.fonts)?;
+        self.lottie.resolve(&mut list, time * self.meta.fps)?;
+        self.svgs.resolve(&mut list, time, |key| {
+            let path = self.preloader.image_path(key).ok()?;
+            self.assets.note(&path);
+            Some(path)
+        });
+        self.three.resolve(&mut list)?;
+        self.webgpu.resolve(&mut list)?;
+        if let Some(views) = self.gpu_views.as_mut() {
+            views.resolve(&mut list)?;
+        }
+        if has_new_image(&list, &mut self.seen_images) {
+            visit_image_files(&list, |key| {
+                if !key.starts_with(nsh_render::MOVED_SVG)
+                    && let Ok(path) = self.preloader.image_path(key)
+                {
+                    self.assets.note(&path);
+                }
+            });
+            if let Some(error) = self.preloader.preload(&list).into_iter().next() {
+                return Err(Error::Render(error));
+            }
+        }
+        Ok(list)
     }
 }
 

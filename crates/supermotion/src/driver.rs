@@ -427,7 +427,7 @@ impl<M: TextEngine + 'static> Driver<M> {
                     };
                     scenes.push(scene);
                 }
-                if let Err(error) = three.store_slot_scenes(id, &scenes) {
+                if let Err(error) = three.store_blurred_slot(id, &scenes) {
                     lock(&three_state).errors.push(error.to_string());
                 }
                 return;

@@ -258,7 +258,11 @@ The app sees the fractional frame. `useCurrentFrame()` returns `k + fraction`, `
 and native animations are evaluated at each sub-frame time. A counter shown as text needs `Math.floor(frame())`,
 or it shows values such as `12.333`. `<Sequence>` ranges apply to the sub-frame times: a sub-frame is inside a
 sequence when its time is inside the sequence's range. The last frame of a sequence is blurred, so a value that runs
-over its frames goes a little past the end there: add `{ extrapolateRight: "clamp" }` where a prop has a range.
+over its frames goes a little past the end there.
+
+A sub-frame that cannot be drawn, because a value leaves the range its prop takes or a list has no entry for `frame()`,
+shows frame `k` itself. So a composition that renders without motion blur also renders with it, and an error in frame
+`k` still fails the render.
 
 Whole-number props of the 3D components are rounded in a sub-frame, so `grainSeed: frame()` has the whole frame's
 number in every sub-frame.
