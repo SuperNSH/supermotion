@@ -15,6 +15,7 @@ function Arm(props: Props) {
     if (props.mode === "reach") return [{ end: "Hand", target: [0, 1, 0] as [number, number, number] }];
     if (props.mode === "floor") return [{ end: "Hand", target: [0, -1, 0] as [number, number, number] }];
     if (props.mode === "move") return [{ end: "Hand", target: [0, 0.25 * frame(), 0] as [number, number, number], pole: [0, 0, 2] as [number, number, number] }];
+    if (props.mode === "chain") return [{ end: "Tip", target: [-0.9 * frame(), 0.4 * frame(), 0] as [number, number, number], chain: 3 }];
     if (props.mode === "bad") return [{ end: "Paw", target: [0, 1, 0] as [number, number, number] }];
     return undefined;
   };
@@ -23,7 +24,7 @@ function Arm(props: Props) {
     <View style={{ width: 320, height: 240, backgroundColor: "#000000" }}>
       <Scene3D width={320} height={240} camera={{ position: [0, 0, 4], target: [0, 0, 0], fov: 40 }} environment="none" antialias={1}>
         <Light type="ambient" intensity={1} color="#ffffff" />
-        <Mesh src="arm.gltf" position={[-1, 0, 0]} reach={reach()} lookAt={lookAt()} floor={props.mode === "floor" ? 0 : undefined} />
+        <Mesh src={props.mode === "chain" || props.mode === "tail" ? "tail.gltf" : "arm.gltf"} position={[-1, 0, 0]} reach={reach()} lookAt={lookAt()} floor={props.mode === "floor" ? 0 : undefined} />
       </Scene3D>
     </View>
   );

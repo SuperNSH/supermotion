@@ -1,10 +1,11 @@
 use std::borrow::Cow;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use glam::{Mat3, Mat4, Quat, Vec3, Vec4};
 
 use crate::error::{Error, Result};
-use crate::ik::{LookAt, Reach, about, check_weight, turn, two_bone};
+use crate::geometry::{Topology, topology};
+use crate::ik::{LookAt, Reach, about, bend, check_chain, check_weight, turn, two_bone};
 use crate::json::{ModelPart, PartNames};
 use crate::scene::{Camera, Light, Material, Mesh};
 
@@ -132,12 +133,40 @@ impl Trs {
     }
 }
 
+pub struct Bind {
+    mesh: Arc<Mesh>,
+    skin: Option<Arc<SkinWeights>>,
+    morph: Option<Arc<MorphTargets>>,
+    topology: OnceLock<Topology>,
+}
+
+impl Bind {
+    /// Which points move as one, read from the undeformed mesh so that no pose changes it.
+    pub(crate) fn topology(&self) -> &Topology {
+        self.topology.get_or_init(|| {
+            let count = self.mesh.positions.len();
+            topology(&self.mesh, |a, b| {
+                let skinned = self
+                    .skin
+                    .as_ref()
+                    .is_none_or(|skin| skin.joints[a] == skin.joints[b] && skin.weights[a] == skin.weights[b]);
+                skinned
+                    && self
+                        .morph
+                        .as_ref()
+                        .is_none_or(|morph| morph.positions.chunks_exact(count).all(|target| target[a] == target[b]))
+            })
+        })
+    }
+}
+
 pub(crate) struct AssetPart {
     pub(crate) look: Look,
     pub(crate) variants: Vec<(Vec<usize>, Look)>,
     pub(crate) node: usize,
-    pub(crate) skin: Option<SkinWeights>,
-    pub(crate) morph: Option<MorphTargets>,
+    pub(crate) skin: Option<Arc<SkinWeights>>,
+    pub(crate) morph: Option<Arc<MorphTargets>>,
+    pub(crate) bind: OnceLock<Arc<Bind>>,
 }
 
 #[derive(Clone)]
@@ -328,7 +357,14 @@ impl ModelAsset {
             decomposed: true,
         };
         let nodes: Vec<AssetNode> = looks.iter().map(node).collect();
-        let part = |(node, look)| AssetPart { look, variants: Vec::new(), node, skin: None, morph: None };
+        let part = |(node, look)| AssetPart {
+            look,
+            variants: Vec::new(),
+            node,
+            skin: None,
+            morph: None,
+            bind: OnceLock::new(),
+        };
         Self {
             order: (0..nodes.len()).collect(),
             nodes,
@@ -377,7 +413,16 @@ impl ModelAsset {
                 }
                 (Some(skin), None) => Arc::new(skin_mesh(mesh, skin, &self.skins[skin.skeleton], &world, matrix)),
             };
-            parts.push(ModelPart { mesh, material: material.clone(), matrix, names: names.clone() });
+            let bind = (part.skin.is_some() || part.morph.is_some()).then(|| {
+                let bind = || Bind {
+                    mesh: part.look.mesh.clone(),
+                    skin: part.skin.clone(),
+                    morph: part.morph.clone(),
+                    topology: OnceLock::new(),
+                };
+                part.bind.get_or_init(|| Arc::new(bind())).clone()
+            });
+            parts.push(ModelPart { mesh, material: material.clone(), matrix, names: names.clone(), bind });
         }
         Ok(parts)
     }
@@ -581,14 +626,12 @@ impl ModelAsset {
         let inward = inward(posing.placement)?;
         for reach in posing.reach {
             check_weight("a model reach", reach.weight)?;
+            check_chain(reach)?;
             for end in self.named_nodes("reach", &reach.end)? {
-                let chain = self.nodes[end].parent.and_then(|joint| Some((self.nodes[joint].parent?, joint)));
-                let Some((root, joint)) = chain else {
-                    return Err(Error::new(format!("a model reach end \"{}\" needs two parent nodes", reach.end)));
-                };
+                let chain = self.chain(end, reach)?;
                 let at = |world: &[Mat4], node: usize| world[node].w_axis.truncate();
-                let posed = [at(world, root), at(world, joint), at(world, end)];
-                let held = posing.placement.transform_point3(posed[2]);
+                let posed: Vec<Vec3> = chain.iter().map(|&node| at(world, node)).collect();
+                let held = posing.placement.transform_point3(at(world, end));
                 let mut goal = held.lerp(reach.target, reach.weight);
                 let below = posing.floor.is_some_and(|floor| held.y.min(goal.y) < floor);
                 if reach.weight == 0.0 && !below {
@@ -597,17 +640,41 @@ impl ModelAsset {
                 if let Some(floor) = posing.floor {
                     goal.y = goal.y.max(floor);
                 }
-                if posed[0].distance(posed[1]) == 0.0 || posed[1].distance(posed[2]) == 0.0 {
+                if posed.windows(2).any(|bone| bone[0].distance(bone[1]) == 0.0) {
                     return Err(Error::new(format!("a model reach end \"{}\" has a bone of zero length", reach.end)));
                 }
                 let pole = reach.pole.map(|pole| inward.transform_point3(pole));
-                let [bent, reached] = two_bone(posed, inward.transform_point3(goal), pole, reach.weight);
-                self.turn_node(root, turn(posed[1] - posed[0], bent - posed[0]), local, world)?;
-                let lower = turn(at(world, end) - at(world, joint), reached - at(world, joint));
-                self.turn_node(joint, lower, local, world)?;
+                let goal = inward.transform_point3(goal);
+                match posed[..] {
+                    [root, joint, end] => {
+                        let solved = two_bone([root, joint, end], goal, pole, reach.weight);
+                        for (bone, place) in chain.windows(2).zip(solved) {
+                            let from = at(world, bone[0]);
+                            self.turn_node(bone[0], turn(at(world, bone[1]) - from, place - from), local, world)?;
+                        }
+                    }
+                    _ => {
+                        let mut done = Quat::IDENTITY;
+                        for (&node, turned) in chain.iter().zip(bend(&posed, goal)) {
+                            self.turn_node(node, turned * done.inverse(), local, world)?;
+                            done = turned;
+                        }
+                    }
+                }
             }
         }
         Ok(())
+    }
+
+    fn chain(&self, end: usize, reach: &Reach) -> Result<Vec<usize>> {
+        let parents = std::iter::successors(Some(end), |&node| self.nodes[node].parent);
+        let mut chain: Vec<usize> = parents.take(reach.chain as usize + 1).collect();
+        if chain.len() <= reach.chain as usize {
+            let needed = if reach.chain == 2 { "two".to_owned() } else { reach.chain.to_string() };
+            return Err(Error::new(format!("a model reach end \"{}\" needs {needed} parent nodes", reach.end)));
+        }
+        chain.reverse();
+        Ok(chain)
     }
 
     fn rig(&self, world: &[Mat4]) -> Vec<RigNode> {

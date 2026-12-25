@@ -809,6 +809,14 @@ fn reach_and_look_at_pose_a_model_towards_a_point() {
         ],
     });
     std::fs::write(stage.entry("arm.gltf"), model.to_string()).expect("writes the model");
+    let mut tail = model.clone();
+    tail["nodes"] = serde_json::json!([
+        {"name": "Base", "children": [1]},
+        {"name": "Mid", "translation": [0.7, 0, 0], "children": [2]},
+        {"name": "Low", "translation": [0.7, 0, 0], "children": [3]},
+        {"name": "Tip", "translation": [0.6, 0, 0], "mesh": 0},
+    ]);
+    std::fs::write(stage.entry("tail.gltf"), tail.to_string()).expect("writes the model");
     let draw = |mode: &str, workers: usize, frames: Option<(u32, u32)>| {
         stage.render("reach.tsx", "arm", |job| {
             job.props = Some(serde_json::json!({ "mode": mode }));
@@ -832,8 +840,34 @@ fn reach_and_look_at_pose_a_model_towards_a_point() {
     let moving = draw("move", 1, None).expect("renders");
     assert!(draw("move", 4, None).expect("renders") == moving, "the worker count changes the pixels");
     assert!(draw("move", 1, Some((2, 3))).expect("renders") == moving[2..], "a later start changes the pixels");
+    let curled = draw("chain", 1, None).expect("renders");
+    assert!(lit("tail", rest.0, rest.1), "the tail rests to the right");
+    assert!(pixel(&curled[2], 12, 54)[0] > 60, "the tip of a three bone chain lands on the target");
+    assert!(draw("chain", 4, None).expect("renders") == curled, "the worker count changes the pixels");
+    assert!(draw("chain", 1, Some((2, 3))).expect("renders") == curled[2..], "a later start changes the pixels");
     let Err(error) = draw("bad", 1, None) else { panic!("an unknown node fails the render") };
     assert!(error.contains("Mesh: model reach: the model has no node \"Paw\""), "{error}");
     let Err(rig) = draw("rig", 1, None) else { panic!("the fixture reports the rig") };
     assert!(rig.contains("Shoulder<null@0,0,0 Elbow<Shoulder@1,0,0 Hand<Elbow@2,0,0"), "{rig}");
+}
+
+#[test]
+fn a_subdivided_box_is_rounded_the_same_on_any_worker_count() {
+    let stage = Stage::new();
+    let draw = |levels: u32, workers: usize, frames: Option<(u32, u32)>| {
+        stage
+            .render("subdivide.tsx", "block", |job| {
+                job.props = Some(serde_json::json!({ "levels": levels }));
+                job.concurrency = Some(workers);
+                job.frames = frames.map(|(start, end)| FrameRange { start, end }.into());
+            })
+            .expect("renders")
+    };
+    let smooth = draw(3, 1, None);
+    let (corner, middle) = ((60, 20), (160, 120));
+    assert!(pixel(&draw(0, 1, None)[0], corner.0, corner.1)[0] > 60, "the box fills its corner");
+    assert!(pixel(&smooth[0], corner.0, corner.1)[0] < 60, "the corner is rounded away");
+    assert!(pixel(&smooth[0], middle.0, middle.1)[0] > 60, "the middle stays");
+    assert!(draw(3, 4, None) == smooth, "the worker count changes the pixels");
+    assert!(draw(3, 1, Some((2, 3))) == smooth[2..], "a later start changes the pixels");
 }

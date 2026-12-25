@@ -315,6 +315,7 @@ export type ObjectDesc3D = ShadowFlags3D & ModelPose3D & {
   lights?: boolean | number;
   materialOverrides?: Record<string, Material3D>;
   morphWeights?: Record<string, number>;
+  subdivide?: number;
   decals?: Decal3D[];
   points?: Vec2[] | Vec3[];
   path?: Vec3[];
@@ -509,6 +510,7 @@ export type MeshProps = Reactive3D<
     materialOverrides?: Record<string, Material3D>;
     colors?: ColorInput3D[];
     morphWeights?: Record<string, number>;
+    subdivide?: number;
     baked?: Baked3D | null;
     reach?: Reach3D[];
     lookAt?: LookAt3D[];
@@ -516,7 +518,7 @@ export type MeshProps = Reactive3D<
   }
 >;
 
-export type Reach3D = { end: string; target: Vec3; pole?: Vec3; weight?: number };
+export type Reach3D = { end: string; target: Vec3; pole?: Vec3; weight?: number; chain?: number };
 
 export type LookAt3D = { node: string; target: Vec3; weight?: number };
 
@@ -1017,11 +1019,12 @@ function solveWeight(component: string, name: string, weight: number | undefined
 function solveJson(component: string, values: { reach?: Reach3D[]; lookAt?: LookAt3D[]; floor?: number }): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   if (values.reach !== undefined) {
-    out.reach = values.reach.map(({ end, target, pole, weight }) => ({
+    out.reach = values.reach.map(({ end, target, pole, weight, chain }) => ({
       end: modelName(component, "reach end", "node", end),
       target: vec3(component, "reach target", target),
       pole: pole === undefined ? null : vec3(component, "reach pole", pole),
       weight: solveWeight(component, "reach", weight),
+      chain: chain === undefined ? null : finite(component, "reach chain", chain),
     }));
   }
   if (values.lookAt !== undefined) {
@@ -1367,6 +1370,7 @@ function normalizeSceneDesc(desc: Scene3DDesc, size?: PictureSize): Record<strin
     Object.assign(out, modelPose(label, obj));
     if (obj.morphWeights !== undefined) out.morphWeights = morphWeightsJson(label, obj.morphWeights);
     if (obj.decals !== undefined) out.decals = decalsJson(label, obj.decals);
+    if (obj.subdivide !== undefined) out.subdivide = finite(label, "subdivide", obj.subdivide);
     if (obj.materialOverrides !== undefined) {
       const overrides = materialOverridesJson(label, obj.materialOverrides);
       if (overrides !== null) out.materialOverrides = overrides;
@@ -2776,6 +2780,7 @@ export function Mesh(props: MeshProps): null {
     const weights = values.src === undefined ? undefined : values.morphWeights;
     if (weights !== undefined) pose.morphWeights = morphWeightsJson(component, weights);
     if (values.decals !== undefined) pose.decals = decalsJson(component, values.decals);
+    if (values.subdivide !== undefined) pose.subdivide = finite(component, "subdivide", values.subdivide);
     if (values.src !== undefined) Object.assign(pose, solveJson(component, values));
     const json = JSON.stringify({ nodeOverrides: null, ...pose }).slice(1, -1);
     if (baked === undefined) return json;
