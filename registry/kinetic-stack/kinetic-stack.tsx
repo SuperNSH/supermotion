@@ -41,7 +41,11 @@ export function KineticStack(props: KineticStackProps) {
   if (!Array.isArray(props.words) || props.words.length === 0 || props.words.length > MAX_WORDS) {
     throw new Error(`KineticStack: words must list 1 to ${MAX_WORDS} words`);
   }
-  const words = props.words.map((word, index) => textOf(`words[${index}]`, word, MAX_CHARS).toUpperCase());
+  const words = props.words.map((word, index) => {
+    const text = textOf(`words[${index}]`, word, MAX_CHARS);
+    if (/[\r\n\u2028\u2029]/.test(text)) throw new Error(`KineticStack: words[${index}] must be a single line`);
+    return text.toUpperCase();
+  });
   const every = props.everyFrames ?? 12;
   if (!Number.isInteger(every) || every < 1) throw new Error(`KineticStack: everyFrames must be a whole number of at least 1, got ${every}`);
   const measured = useMeasureText({ text: words.join("\n"), fontFamily: theme.fontFamily, fontSize: PROBE, fontWeight: 900 });

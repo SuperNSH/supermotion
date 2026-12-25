@@ -581,6 +581,12 @@ fn kinetic_stack_adds_one_word_per_beat() {
 }
 
 #[test]
+fn kinetic_stack_refuses_a_word_with_a_line_break() {
+    let dir = project_with("kinetic-stack", "KineticStack", r##"<KineticStack words={["a\nbbbbbbbbbb", "c"]} />"##);
+    refuses(dir.path(), "KineticStack: words[0] must be a single line");
+}
+
+#[test]
 fn spotlight_steps_lights_one_area_and_then_the_next() {
     let dir = project_with(
         "spotlight-steps",
