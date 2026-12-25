@@ -2395,32 +2395,85 @@ const WORD_LINE = 1.2;
 const WORD_FILL = 0.45;
 const SPIRAL_GROWTH = 1.5;
 const SPIRAL_STEP = 6;
+const SPIRAL_AREA = 880 * 460;
 
 type CloudPlace = { text: string; color: string; size: number; x: number; y: number };
 
-function spiralSpot(width: number, height: number, area: Rect, placed: Rect[], seed: string): Point | null {
-  const centerX = (area.left + area.right) / 2;
-  const centerY = (area.top + area.bottom) / 2;
+function hasRoom(width: number, height: number, area: Rect, placed: Rect[]): boolean {
+  return [area.left, ...placed.map((box) => box.right + 4)].some((left) => {
+    const right = left + width;
+    if (right > area.right) return false;
+    let top = area.top;
+    for (const box of placed) {
+      if (left >= box.right + 4 || box.left >= right + 4) continue;
+      if (top + height + 4 <= box.top) return true;
+      top = Math.max(top, box.bottom + 4);
+    }
+    return top + height <= area.bottom;
+  });
+}
+
+function spiralOf(area: Rect): { x: Float64Array; y: Float64Array } {
+  const width = area.right - area.left;
+  const height = area.bottom - area.top;
+  const aspect = width / height;
+  const reach = Math.hypot(width, height) / 2;
+  const step = SPIRAL_STEP * Math.max(1, Math.sqrt((width * height) / SPIRAL_AREA));
+  const x: number[] = [];
+  const y: number[] = [];
+  for (let angle = 0, radius = 0; radius <= reach; ) {
+    x.push(radius * Math.cos(angle));
+    y.push(radius * Math.sin(angle));
+    angle += step / (step + radius * aspect);
+    radius = (SPIRAL_GROWTH * angle) / (2 * Math.PI) * step;
+  }
+  return { x: Float64Array.from(x), y: Float64Array.from(y) };
+}
+
+function spiralSpot(
+  spiral: { x: Float64Array; y: Float64Array },
+  width: number,
+  height: number,
+  area: Rect,
+  placed: Rect[],
+  seed: string,
+): Point | null {
   const aspect = (area.right - area.left) / (area.bottom - area.top);
   const start = random(seed) * 2 * Math.PI;
   const turn = random(seed + ":turn") < 0.5 ? -1 : 1;
-  const reach = Math.hypot(area.right - area.left, area.bottom - area.top) / 2;
+  const cos = Math.cos(start);
+  const sin = Math.sin(start);
+  const fromLeft = (area.left + area.right - width) / 2;
+  const fromTop = (area.top + area.bottom - height) / 2;
+  const tallest = placed.reduce((most, box) => Math.max(most, box.bottom - box.top), 0);
   let blocker: Rect | undefined;
-  for (let angle = 0, radius = 0; radius <= reach; ) {
-    const x = centerX + radius * Math.cos(start + turn * angle) * aspect - width / 2;
-    const y = centerY + radius * Math.sin(start + turn * angle) - height / 2;
-    const box = { left: x, top: y, right: x + width, bottom: y + height };
-    if (box.left >= area.left && box.right <= area.right && box.top >= area.top && box.bottom <= area.bottom) {
-      if (blocker === undefined || !overlaps(blocker, box)) {
-        blocker = placed.find((other) => overlaps(other, box));
-        if (blocker === undefined) {
-          placed.push(box);
-          return { x: x + width / 2, y: y + height / 2 };
-        }
-      }
+  for (let at = 0; at < spiral.x.length; at++) {
+    const x = fromLeft + (spiral.x[at] * cos - turn * spiral.y[at] * sin) * aspect;
+    const y = fromTop + spiral.x[at] * sin + turn * spiral.y[at] * cos;
+    const right = x + width;
+    const bottom = y + height;
+    if (x < area.left || right > area.right || y < area.top || bottom > area.bottom) continue;
+    if (blocker !== undefined && x < blocker.right + 4 && blocker.left < right + 4 && y < blocker.bottom + 4 && blocker.top < bottom + 4) {
+      continue;
     }
-    angle += SPIRAL_STEP / (SPIRAL_STEP + radius * aspect);
-    radius = (SPIRAL_GROWTH * angle) / (2 * Math.PI) * SPIRAL_STEP;
+    let low = 0;
+    for (let high = placed.length; low < high; ) {
+      const middle = (low + high) >> 1;
+      if (placed[middle].top + tallest + 4 <= y) low = middle + 1;
+      else high = middle;
+    }
+    let hit: Rect | undefined;
+    for (let i = low; i < placed.length && hit === undefined; i++) {
+      const box = placed[i];
+      if (box.top >= bottom + 4) break;
+      if (x < box.right + 4 && box.left < right + 4 && y < box.bottom + 4) hit = box;
+    }
+    if (hit === undefined) {
+      const below = placed.findIndex((box) => box.top > y);
+      placed.splice(below < 0 ? placed.length : below, 0, { left: x, top: y, right, bottom });
+      return { x: x + width / 2, y: y + height / 2 };
+    }
+    blocker = hit;
   }
   return null;
 }
@@ -2458,15 +2511,17 @@ export function WordCloud(props: WordCloudProps) {
     const room = (area.right - area.left) * (area.bottom - area.top) * WORD_FILL;
     const largest = cap * Math.min(1, Math.sqrt(room / covered));
     const smallest = Math.max(12, largest * 0.2);
+    const spiral = spiralOf(area);
     const boxes: Rect[] = [];
     const places: CloudPlace[] = [];
     const left: string[] = [];
     for (const word of sorted) {
       let size = Math.max(smallest, largest * Math.sqrt(word.value / sorted[0].value));
       size = Math.floor(Math.min(size, (size * (area.right - area.left)) / measure(cx, word.text, size, WORD_WEIGHT)));
-      const spot = size < smallest - 1
+      const wide = measure(cx, word.text, size, WORD_WEIGHT);
+      const spot = size < smallest - 1 || !hasRoom(wide, size * WORD_LINE, area, boxes)
         ? null
-        : spiralSpot(measure(cx, word.text, size, WORD_WEIGHT), size * WORD_LINE, area, boxes, seed + ":" + word.index);
+        : spiralSpot(spiral, wide, size * WORD_LINE, area, boxes, seed + ":" + word.index);
       if (spot === null) left.push(word.text);
       else places.push({ text: word.text, color: word.color, size, x: spot.x, y: spot.y });
     }

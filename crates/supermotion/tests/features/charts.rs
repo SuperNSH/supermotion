@@ -400,6 +400,17 @@ fn a_bubble_chart_takes_200_equal_values() {
 }
 
 #[test]
+fn a_word_cloud_takes_200_words_that_mostly_do_not_fit() {
+    for props in [
+        json!({ "count": 200, "text": "extraordinarily long phrase ", "size": [960, 540] }),
+        json!({ "count": 200, "text": "productivity", "equal": true, "size": [1920, 1080] }),
+        json!({ "count": 200, "text": "productivity", "equal": true, "size": [3840, 2160] }),
+    ] {
+        still("cloud.tsx", Some(props), 0).expect("renders");
+    }
+}
+
+#[test]
 fn a_word_cloud_takes_200_words_at_most() {
     let message = error_of(still("cloud.tsx", Some(json!({ "count": 201 })), 0));
     assert!(message.contains("WordCloud") && message.contains("200"), "{message}");

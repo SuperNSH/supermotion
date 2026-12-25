@@ -1,7 +1,7 @@
 import { mount } from "nsh";
 import { Composition, WordCloud } from "supermotion";
 
-type Props = { seed: number; count: number; progress: number | null };
+type Props = { seed: number; count: number; progress: number | null; text?: string; size?: [number, number]; equal?: boolean };
 
 const LEVELS = [0, 128, 255];
 const COLORS = LEVELS.flatMap((r) => LEVELS.flatMap((g) => LEVELS.map((b) => [r, g, b])))
@@ -10,11 +10,12 @@ const COLORS = LEVELS.flatMap((r) => LEVELS.flatMap((g) => LEVELS.map((b) => [r,
 
 function Scene(props: Props) {
   const words = Array.from({ length: props.count }, (_, index) => ({
-    text: "MOTION" + index,
-    value: props.count - index,
+    text: (props.text ?? "MOTION") + index,
+    value: props.equal ? 1 : props.count - index,
     color: index < COLORS.length ? COLORS[index] : undefined,
   }));
-  return <WordCloud width={640} height={360} words={words} seed={props.seed} progress={props.progress ?? undefined} />;
+  const [width, height] = props.size ?? [640, 360];
+  return <WordCloud width={width} height={height} words={words} seed={props.seed} progress={props.progress ?? undefined} />;
 }
 
 mount(() => (
