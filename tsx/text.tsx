@@ -15,6 +15,7 @@ import {
   finite,
   inked,
   kitArgs,
+  ONE_TEXT,
   placedStyle,
   positive,
   resolveFont,
@@ -462,7 +463,7 @@ export function AnimatedText(props: AnimatedTextProps): JSX.Element {
     null,
   );
   return (
-    <View style={containerStyle(layout())}>
+    <View nativeID={ONE_TEXT} style={containerStyle(layout())}>
       <If when={layout() === null}>{() => <Text style={textStyle(painted())}>{text}</Text>}</If>
       <If when={layout() !== null}>
         {() => (
@@ -532,7 +533,7 @@ export function Typewriter(props: TypewriterProps): JSX.Element {
     null,
   );
   return (
-    <View style={containerStyle(layout())}>
+    <View nativeID={ONE_TEXT} style={containerStyle(layout())}>
       <If when={layout() === null}>{() => <Text style={textStyle(painted())}>{text}</Text>}</If>
       <If when={layout() !== null}>
         {() => (
@@ -885,7 +886,7 @@ export function HighlightText(props: HighlightTextProps): JSX.Element {
   const painted = colored(font, props);
   const layout = geometry(font, text, "word", {});
   return (
-    <View style={containerStyle(layout())}>
+    <View nativeID={ONE_TEXT} style={containerStyle(layout())}>
       <View style={FILL}>
         {inked(layout()).map(({ unit, index }) => (
           <View
@@ -990,7 +991,7 @@ export function TextBox(props: TextBoxProps): JSX.Element {
     return { lines: placed, outlines, lineHeight, width: widest + 2 * padding, height: height + 2 * padding };
   });
   return (
-    <View style={extentStyle(shape().width, shape().height)}>
+    <View nativeID={ONE_TEXT} style={extentStyle(shape().width, shape().height)}>
       <Canvas
         style={{ position: "absolute", left: 0, top: 0, width: shape().width, height: shape().height }}
         draw={(context) => {
@@ -1031,7 +1032,7 @@ export function UnderlineText(props: UnderlineTextProps): JSX.Element {
   const painted = colored(font, props);
   const layout = geometry(font, text, "word", {});
   return (
-    <View style={containerStyle(layout())}>
+    <View nativeID={ONE_TEXT} style={containerStyle(layout())}>
       <View style={FILL}>
         {inked(layout()).map(({ unit }) => (
           <Text style={placedStyle(unit, painted())}>{unit.text}</Text>
@@ -1094,6 +1095,7 @@ export function RollingText(props: RollingTextProps): JSX.Element {
   const progressAt = (index: number): number => clamp01((frame() - delay - index * stagger) / duration);
   return (
     <View
+      nativeID={ONE_TEXT}
       style={extentStyle(
         Math.max(toLayout().width, fromLayout().width),
         Math.max(toLayout().height, fromLayout().height),
@@ -1169,7 +1171,7 @@ export function TextPath(props: TextPathProps): JSX.Element {
     return inked(answer ?? estimate);
   };
   return (
-    <View style={{ position: "relative", width, height }}>
+    <View nativeID={ONE_TEXT} style={{ position: "relative", width, height }}>
       {placed().map(({ unit }) => {
         const along = offset + unit.x + unit.width / 2;
         const sample = pointAtLength(track().data, along);

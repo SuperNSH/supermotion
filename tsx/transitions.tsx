@@ -566,19 +566,22 @@ export function transitionSeriesDuration(items: TransitionItem[], fps?: number):
   return last.start + last.length;
 }
 
+let seriesCount = 0;
+
 export function transitionSeries(items: TransitionItem[]): JSX.Element[] {
+  const series = seriesCount++;
   const composition = ConfigContext().fps;
   const placed = layOut(items, () => composition);
   return items.map((item, index) => {
     const Item = item.component;
     const slot = placed[index];
     return (
-      <Window index={index} start={slot.start} length={slot.length} enter={slot.enter} leave={slot.leave} item={Item} />
+      <Window series={series} index={index} start={slot.start} length={slot.length} enter={slot.enter} leave={slot.leave} item={Item} />
     );
   });
 }
 
-type WindowProps = Placed & { index: number; item: () => JSX.Element };
+type WindowProps = Placed & { series: number; index: number; item: () => JSX.Element };
 
 function Window(props: WindowProps) {
   const parent = FrameContext();
@@ -649,7 +652,7 @@ function Window(props: WindowProps) {
         ) : null}
         <If when={shown()}>
           {() => (
-            <View style={outerStyle(phaseAt(props, local()), width, height)}>
+            <View nativeID={`supermotion:scene:${props.series}`} style={outerStyle(phaseAt(props, local()), width, height)}>
               <View style={innerStyle(phaseAt(props, local()), width, height)}>
                 <If when={running() === "idle"}>{() => <Copy item={Item} />}</If>
                 {enterShader !== undefined ? (

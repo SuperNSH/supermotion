@@ -3,7 +3,7 @@ import { Canvas, computed, OffscreenCanvas, Text, View, type CanvasRenderingCont
 import type { EasingFunction } from "./easing";
 import { FrameContext, isLive } from "./host";
 import { useKit } from "./kit";
-import { fail, kitArgs, positive, resolveFont, setCanvasFont, textStyle, type Font, type TextFont, type TextLayout } from "./text-layout";
+import { fail, kitArgs, ONE_TEXT, positive, resolveFont, setCanvasFont, textStyle, type Font, type TextFont, type TextLayout } from "./text-layout";
 import {
   combinePoses,
   CUE_STYLES,
@@ -390,7 +390,7 @@ export function MotionText(props: MotionTextProps): JSX.Element {
 
   if (isLive()) return <View style={{ filter: shadowFilter(look()) }}>{() => (moving() || look().outline !== null ? live() : <Text style={flowStyle(look())}>{text()}</Text>)}</View>;
   return (
-    <View style={{ width: look().style.width, height: moving() ? layout()?.height : undefined, filter: shadowFilter(look()) }}>
+    <View nativeID={ONE_TEXT} style={{ width: look().style.width, height: moving() ? layout()?.height : undefined, filter: shadowFilter(look()) }}>
       <Block look={look()} layout={layout()}>
         <If when={look().outline !== null && !moving()}>{() => <Outline look={look()} layout={layout() ?? NO_TEXT} glyphs={glyphs()} />}</If>
         {(look().outline === null ? [] : pieces()).map(({ run, box, pose }) => (
@@ -474,7 +474,7 @@ function CueLine(props: { cue: Cue; mode: CueStyle; activeColor: string; look: L
   const within = (segment: Segment): Glyph[] => glyphs().filter((glyph) => glyph.start >= segment.start && glyph.start < segment.end);
   const still = () => segments().flatMap((segment) => (popped(segment) ? [] : within(segment)));
   return (
-    <View style={{ width: look().style.width }}>
+    <View nativeID={ONE_TEXT} style={{ width: look().style.width }}>
       <Block look={look()} layout={layout()}>
         <If when={look().outline !== null}>{() => <Outline look={look()} layout={layout() ?? NO_TEXT} glyphs={still()} />}</If>
       </Block>

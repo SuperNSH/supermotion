@@ -4,6 +4,7 @@ import { parseColor } from "./color-parse";
 import { ConfigContext, isAudioPass } from "./host";
 import { RuntimeShader, type RuntimeShaderUniforms } from "./runtime-shader";
 import { measureTextUnits, type TextFont } from "./text";
+import { ONE_TEXT } from "./text-layout";
 import { useTheme } from "./styles";
 import { styleOf, type StyleProp } from "./style";
 
@@ -1376,7 +1377,7 @@ export function BlurRevealText(props: BlurRevealTextProps): JSX.Element {
   };
   const labels = inked().map((unit) => unit.text);
   return (
-    <View style={containerStyle()}>
+    <View nativeID={ONE_TEXT} style={containerStyle()}>
       {labels.map((label, index) => (
         <Text style={poseOf(index)}>{label}</Text>
       ))}

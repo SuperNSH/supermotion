@@ -27,7 +27,7 @@ Headless verification (`check`, `still`, `strip`, `timeline`, `inspect`, `diff`,
 |---|---|---|
 | `MOTION_E001` | error | Text still clipped by a frame edge on the last frame. |
 | `MOTION_E002` | error | Audio with explicit end (`trimEnd` or `<Sequence>`) runs past video end. |
-| `MOTION_E003` | error | Two texts (`>= 50%` opacity) overlap by `>= 20%` of smaller box for `>= 0.25 s`. |
+| `MOTION_E003` | error | Two texts (`>= 50%` opacity) overlap by `>= 20%` of smaller box for `>= 0.25 s`. The parts of one animated text or listing do not count, nor do the two scenes of a `transitionSeries` cut. |
 | `MOTION_E004` | error | Non-finite (`NaN`/`Infinity`) transform, clip, box, shadow, image, or opacity. |
 | `MOTION_E005` | error | Missing/unreadable audio file or no audio stream. |
 | `MOTION_E006` | error | Unpaintable view (`<WebView>`, `nsh` `Video`, unregistered native view, GPU view without renderer). |

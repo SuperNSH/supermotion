@@ -135,6 +135,7 @@ struct Node {
     header_titled: bool,
     gpu: Option<Box<GpuNode>>,
     webgpu: Option<WebGpuCanvas>,
+    name: Option<Arc<str>>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -282,6 +283,7 @@ impl Default for Node {
             header_titled: false,
             gpu: None,
             webgpu: None,
+            name: None,
         }
     }
 }
@@ -934,6 +936,11 @@ impl Scene {
             MountItem::ComponentProps { id, props } => self.component_props(item, *id, props),
             MountItem::Component { id, name } => self.component(item, *id, name),
             MountItem::NativeProps { .. } => self.drop_item(item),
+            MountItem::ViewProps { id, props } => {
+                if let Some(node) = self.nodes.get_mut(id) {
+                    node.name = props.native_id.clone();
+                }
+            }
             _ => {}
         }
     }
@@ -1238,6 +1245,7 @@ impl Scene {
         let radii = resolved_radii(&node.style, width, height, pr);
         let clips = node.style.overflow_hidden || node.scroll.is_some();
 
+        let first = list.len();
         list.push(DisplayItem::Save);
         let (x, y) = (frame.origin.x.0 * pr, frame.origin.y.0 * pr);
         if local.is_identity() {
@@ -1415,6 +1423,9 @@ impl Scene {
             list.push(DisplayItem::Restore);
         }
         list.push(DisplayItem::Restore);
+        if let Some(name) = &node.name {
+            list.name_items_from(first, id, Arc::clone(name));
+        }
     }
 
     fn paint_children(&self, node: &Node, frame: Bounds<Points>, list: &mut DisplayList) {
@@ -2374,6 +2385,23 @@ mod tests {
         assert_eq!(scene.stats().ignored_count("Component"), 1);
         assert_eq!(scene.stats().ignored_count("Events"), 0);
         assert_eq!(scene.stats().ignored_total(), 1);
+    }
+
+    #[test]
+    fn a_native_id_names_the_items_of_its_view_and_leaves_the_picture_alone() {
+        let mut scene = Scene::new(Size::new(px(100.0), px(100.0)), 1.0);
+        let white = Color::rgba(255, 255, 255, 255);
+        scene.apply(&batch(view_items(2, 0.0, 0.0, 50.0, 50.0, white)));
+        scene.apply(&batch(view_items(3, 50.0, 0.0, 50.0, 50.0, white)));
+        let plain = scene.display_list();
+        assert!(plain.named().is_empty());
+        let props = nsh_core::ViewProps { native_id: Some("title".into()), ..Default::default() };
+        scene.apply(&batch(vec![MountItem::ViewProps { id: 3, props: Box::new(props) }]));
+        let named = scene.display_list();
+        assert_eq!(named.hash(), plain.hash());
+        let [node] = named.named() else { panic!("one named view: {:?}", named.named()) };
+        assert_eq!((node.id, &*node.name, node.items.end), (3, "title", named.len()));
+        assert!(matches!(named.items()[node.items.clone()], [DisplayItem::Save, .., DisplayItem::Restore]));
     }
 
     #[test]

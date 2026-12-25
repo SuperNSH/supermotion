@@ -29,8 +29,7 @@
 | `slideshow` | 15 s | Photos with slow zooms, cross-fades, captions and a title |
 
 Every template is meant to render its middle frame in 16:9, 9:16 and 1:1. On 2026-12-25 `supermotion check` reported no errors
-for 21 of the 23 templates in all three shapes. `code` and `showreel` report `MOTION_E003` (overlapping text) in all three,
-where the listing morphs and the cuts run. Warnings remain in the templates, from transitions, hard colour cuts and held
+for any of the 23 templates in the three shapes. Warnings remain in the templates, from transitions, hard colour cuts and held
 frames among other things.
 
 ## Choosing one
