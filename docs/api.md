@@ -376,7 +376,8 @@ Types: `VoiceTimings`, `VoiceSceneTiming`, `SceneWindow`, `SceneSlot`, `Narratio
 other languages are rough). `mouthWeights(cues, frame, { fps, blend? })` gives the frame's weight of each shape:
 `rest`, `open`, `wide`, `round`, `closed` and `teeth`. `blend` is in frames (default 2). Types: `MouthShape`,
 `VisemeCue`, `MouthWeights` and `MouthWeightsOptions`. `supermotion lipsync vo.wav -o cues.json` writes the cues a
-Rhubarb Lip Sync you installed hears in a file; import its `cues` instead. See `skills/supermotion/reference/audio-captions.md`.
+Rhubarb Lip Sync you installed hears in an English recording (it has no option for Rhubarb's `-r phonetic`, which other
+languages need); import its `cues` instead. See `skills/supermotion/reference/audio-captions.md`.
 
 ## Audio analysis
 

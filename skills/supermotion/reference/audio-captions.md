@@ -128,6 +128,8 @@ Types: `MouthShape`, `VisemeCue`, `MouthWeights`, `MouthWeightsOptions`.
 
 For cues heard in the sound itself, run `supermotion lipsync vo.wav -o cues.json`. It runs [Rhubarb Lip Sync](https://github.com/DanielSWolf/rhubarb-lip-sync) (MIT), which you install yourself and put on `PATH` or name in `RHUBARB`; it also needs ffmpeg. A render never runs it.
 
+Use it for English recordings. Rhubarb's default recognizer understands only English and its README says to run it with `-r phonetic` for other languages; `lipsync` does not pass that flag and has no option for it.
+
 ```tsx
 import lips from "./cues.json";
 
