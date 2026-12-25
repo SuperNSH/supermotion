@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     ffi::OsStr,
     fs::File,
     io::BufReader,
@@ -1132,6 +1132,7 @@ impl Holder {
 struct Panel {
     order: (usize, usize),
     area: Edges,
+    mask: Option<Mask>,
 }
 
 struct Visible {
@@ -1142,6 +1143,7 @@ struct Visible {
     holders: Vec<Holder>,
     order: (usize, usize),
     panels: Vec<Panel>,
+    masks: Vec<Mask>,
 }
 
 impl Visible {
@@ -1150,12 +1152,20 @@ impl Visible {
     }
 
     fn hidden_under(&self, other: &Self, shared: Edges) -> bool {
-        self.panels.iter().any(|panel| panel.order < other.order && panel.area.contains(shared))
+        self.panels
+            .iter()
+            .any(|panel| panel.order < other.order && panel.area.contains(shared) && covers(panel, &other.masks))
     }
 
     fn node(&self) -> String {
         self.node.clone().unwrap_or_else(|| node_name(&self.text))
     }
+}
+
+type Mask = (usize, usize);
+
+fn covers(panel: &Panel, masks: &[Mask]) -> bool {
+    panel.mask.is_none_or(|mask| masks.contains(&mask))
 }
 
 fn check_text(
@@ -1193,6 +1203,7 @@ fn check_text(
                 holders: place.holders.clone(),
                 order: place.order,
                 panels: place.panels.iter().map(|panel| Panel { area: panel.area.scaled(unit), ..*panel }).collect(),
+                masks: place.masks.clone(),
             });
         }
         if place.size < SMALL_TEXT_SHARE * canvas.height {
@@ -1266,7 +1277,9 @@ fn check_text(
             ledger.note(frame, Note::warning(W_CAPTION_ZONE, message).node(node.clone()).region(shown).fix(fix));
         }
         let behind_a_panel = |panel: &Panel| {
-            f64::from(panel.area.intersect(visible_area).area()) >= DOMINANT_SHARE * f64::from(visible_area.area())
+            covers(panel, &place.masks)
+                && f64::from(panel.area.intersect(visible_area).area())
+                    >= DOMINANT_SHARE * f64::from(visible_area.area())
         };
         if place.opacity >= OPAQUE_TEXT
             && !place.panels.iter().any(behind_a_panel)
@@ -1824,6 +1837,7 @@ struct TextPlace {
     holders: Vec<Holder>,
     order: (usize, usize),
     panels: Vec<Panel>,
+    masks: Vec<Mask>,
 }
 
 fn is_opaque(paint: &Paint) -> bool {
@@ -1860,8 +1874,55 @@ impl TextPlace {
             holders,
             order,
             panels: Vec::new(),
+            masks: Vec::new(),
         }
     }
+}
+
+struct Masks {
+    inside: Vec<Vec<usize>>,
+    drawing: Vec<bool>,
+}
+
+fn masks_of(list: &DisplayList) -> Masks {
+    let items = list.items();
+    let mut open: Vec<(usize, bool)> = Vec::new();
+    let mut masked = BTreeSet::new();
+    let mut groups = Vec::with_capacity(items.len());
+    let mut drawing = Vec::with_capacity(items.len());
+    let mut unbounded = false;
+    for (index, item) in items.iter().enumerate() {
+        match item {
+            DisplayItem::SaveLayerBlend { blend: LayerBlend::DestinationIn, .. } => {
+                match open.last() {
+                    Some(&(layer, _)) => {
+                        masked.insert(layer);
+                    }
+                    None => unbounded = true,
+                }
+                open.push((index, true));
+            }
+            DisplayItem::Save
+            | DisplayItem::SaveLayerAlpha { .. }
+            | DisplayItem::SaveLayerBlend { .. }
+            | DisplayItem::SaveLayerFilter { .. }
+            | DisplayItem::SaveLayerShader { .. }
+            | DisplayItem::BackdropFilter { .. } => open.push((index, false)),
+            DisplayItem::Restore | DisplayItem::RestoreLayer => {
+                open.pop();
+            }
+            _ => {}
+        }
+        groups.push(open.iter().map(|&(layer, _)| layer).collect::<Vec<_>>());
+        drawing.push(open.iter().any(|&(_, mask)| mask));
+    }
+    if unbounded {
+        drawing.fill(true);
+    }
+    for open in &mut groups {
+        open.retain(|layer| masked.contains(layer));
+    }
+    Masks { inside: groups, drawing }
 }
 
 fn text_ink_rect(item: &TextItem) -> Rect {
@@ -1933,17 +1994,15 @@ fn holders_of(list: &DisplayList, item: usize, layer: usize) -> Vec<Holder> {
 fn text_places(list: &DisplayList, layer: usize, node: Option<&str>) -> Vec<TextPlace> {
     let mut places: Vec<TextPlace> = Vec::new();
     let mut last = None;
-    let masked = list
-        .items()
-        .iter()
-        .any(|item| matches!(item, DisplayItem::SaveLayerBlend { blend: LayerBlend::DestinationIn, .. }));
+    let masks = masks_of(list);
     placed(list, |index, item, pose| {
         let order = (layer, index);
-        if !masked {
+        if !masks.drawing[index] {
             for area in pose.opaque_areas(item) {
                 for place in places.iter_mut() {
                     if place.bounds.is_some_and(|bounds| bounds.intersect(area).area() > 0.0) {
-                        place.panels.push(Panel { order, area });
+                        let mask = masks.inside[index].last().map(|&mask| (layer, mask));
+                        place.panels.push(Panel { order, area, mask });
                     }
                 }
             }
@@ -1952,7 +2011,8 @@ fn text_places(list: &DisplayList, layer: usize, node: Option<&str>) -> Vec<Text
         if text.outline.is_some() {
             return;
         }
-        let place = TextPlace::new(text, pose, node.map(str::to_owned), holders_of(list, index, layer), order);
+        let mut place = TextPlace::new(text, pose, node.map(str::to_owned), holders_of(list, index, layer), order);
+        place.masks = masks.inside[index].iter().map(|&mask| (layer, mask)).collect();
         let split = split_text(text);
         match places.last_mut().filter(|_| split.is_some() && split == last) {
             Some(shown) if place.opacity > shown.opacity => *shown = place,
@@ -2975,6 +3035,7 @@ mount(() => <Composition id="moving" width={120} height={60} fps={30} durationIn
             holders: Vec::new(),
             order: (0, 0),
             panels: Vec::new(),
+            masks: Vec::new(),
         }
     }
 
@@ -3264,6 +3325,47 @@ mount(() => <Composition id="overlap" width={200} height={100} fps={10} duration
         )
         .expect("entry");
         entry
+    }
+
+    fn wipe_overlaps(upper: &str, above: &str) -> bool {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let entry = dir.path().join("wipe.tsx");
+        let code = r##"import { mount, Text } from "nsh";
+import { AbsoluteFill, Composition, Reveal } from "supermotion";
+
+const at = { position: "absolute", left: 20, top: 30, fontSize: 24, color: "#ffffff" } as const;
+
+mount(() => <Composition id="wipe" width={200} height={100} fps={10} durationInFrames={10} component={() =>
+  <AbsoluteFill style={{ backgroundColor: "#000000" }}>
+    <Text style={at}>Old look</Text>
+    <Reveal kind="right" durationInFrames={10} softness={0}>
+      UPPER
+    </Reveal>
+    ABOVE
+  </AbsoluteFill>} />);
+"##;
+        std::fs::write(&entry, code.replace("UPPER", upper).replace("ABOVE", above)).expect("entry");
+        let options = CheckOptions {
+            frames: Some("2..8".parse().expect("range")),
+            every: Some(Every::Frames(1)),
+            ..CheckOptions::default()
+        };
+        let report = check_with(&Source::new(&entry), &options).expect("check");
+        report.findings.iter().any(|finding| finding.code == E_OVERLAP)
+    }
+
+    #[test]
+    fn a_wipe_that_covers_the_lower_text_with_its_own_background_is_not_an_overlap() {
+        let covering =
+            r##"<AbsoluteFill style={{ backgroundColor: "#203040" }}><Text style={at}>New look</Text></AbsoluteFill>"##;
+        assert!(!wipe_overlaps(covering, ""));
+    }
+
+    #[test]
+    fn a_wipe_without_a_background_or_text_over_it_still_overlaps() {
+        assert!(wipe_overlaps("<Text style={at}>New look</Text>", ""));
+        let ground = r##"<AbsoluteFill style={{ backgroundColor: "#203040" }} />"##;
+        assert!(wipe_overlaps(ground, "<Text style={at}>New look</Text>"));
     }
 
     #[test]
@@ -3569,6 +3671,7 @@ mount(() => <Composition id="scene" width={{200}} height={{100}} fps={{10}} dura
                 holders: Vec::new(),
                 order: (0, 0),
                 panels: Vec::new(),
+                masks: Vec::new(),
             },
             Visible {
                 text: "]".to_owned(),
@@ -3578,6 +3681,7 @@ mount(() => <Composition id="scene" width={{200}} height={{100}} fps={{10}} dura
                 holders: Vec::new(),
                 order: (0, 0),
                 panels: Vec::new(),
+                masks: Vec::new(),
             },
         ];
         assert!(overlaps(&visible).is_empty(), "a 0.9px hinting sliver on a 1-char token is not a text collision");

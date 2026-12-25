@@ -7,6 +7,7 @@
 - `supermotion`: `<Spectrum>` and `useAudioData` read the whole sound file, so a `trimBefore` past the composition's length no longer draws flat bars.
 - `supermotion`: a type and a component of the same name in one file fail with a message that says so, not only that the tag names nothing.
 - `supermotion`: the unknown transition direction error lists the directions.
+- `supermotion`: `check` no longer reports text as overlapping when a `<Reveal>` or another mask covers the lower text together with the upper one's background.
 - `supermotion`: `<Video toneMapping="aces">` and `"neutral"` map HDR clips with the `Scene3D` curves. `"auto"` draws as before.
 - `supermotion`: `Fx.lut` uses every point of a 3D `.cube` up to 65 a side where the layer and frame have room for the table (see `media-fx.md`), instead of always shrinking it to 15, so **pixels change** for cubes above 15.
 - `supermotion`: `supermotion find` searches every component, setting, effect, command and recipe in your own words, and `supermotion show` prints what one name takes. The MCP server has both.
