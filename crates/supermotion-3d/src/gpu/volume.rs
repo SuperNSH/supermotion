@@ -3,7 +3,7 @@ use std::sync::OnceLock;
 use glam::Mat4;
 use wgpu::util::DeviceExt;
 
-use super::{RADIANCE, extent};
+use super::{RADIANCE, extent, init_buffer};
 use crate::noise::{self, TABLE_SIDE};
 use crate::volume::{Marched, Rays, VolumeKind};
 
@@ -142,11 +142,14 @@ impl VolumePass {
         let groups: Vec<wgpu::BindGroup> = volumes
             .iter()
             .map(|contents| {
-                let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("supermotion-3d volume"),
-                    contents,
-                    usage: wgpu::BufferUsages::UNIFORM,
-                });
+                let buffer = init_buffer(
+                    device,
+                    &wgpu::util::BufferInitDescriptor {
+                        label: Some("supermotion-3d volume"),
+                        contents,
+                        usage: wgpu::BufferUsages::UNIFORM,
+                    },
+                );
                 device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: Some("supermotion-3d volume"),
                     layout: &self.layout,

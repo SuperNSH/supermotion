@@ -57,84 +57,84 @@ fn linear_to_srgb_words() -> Vec<u32> {
     LINEAR_TO_SRGB.as_chunks::<4>().0.iter().map(|bytes| u32::from_le_bytes(*bytes)).collect()
 }
 
-fn pipeline(device: &wgpu::Device) -> &'static Pipeline {
+fn pipeline(device: &wgpu::Device, queue: &wgpu::Queue) -> &'static Pipeline {
     static PIPELINE: OnceLock<Pipeline> = OnceLock::new();
-    PIPELINE.get_or_init(|| {
-        use wgpu::util::DeviceExt;
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("nsh blend"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("gpu_blend.wgsl").into()),
-        });
-        let entry = |binding: u32, ty: wgpu::BindingType| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: wgpu::ShaderStages::COMPUTE,
-            ty,
-            count: None,
-        };
-        let storage = |read_only| wgpu::BindingType::Buffer {
-            ty: wgpu::BufferBindingType::Storage { read_only },
-            has_dynamic_offset: false,
-            min_binding_size: None,
-        };
-        let uniform = || wgpu::BindingType::Buffer {
-            ty: wgpu::BufferBindingType::Uniform,
-            has_dynamic_offset: false,
-            min_binding_size: None,
-        };
-        let mut entries: Vec<_> = (0..BATCH as u32)
-            .map(|binding| {
-                entry(
-                    binding,
-                    wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                )
-            })
-            .collect();
-        entries.extend([
-            entry(16, storage(false)),
-            entry(17, uniform()),
-            entry(18, uniform()),
-            entry(19, storage(true)),
-            entry(20, storage(false)),
+    PIPELINE.get_or_init(|| build_pipeline(device, queue))
+}
+
+fn build_pipeline(device: &wgpu::Device, queue: &wgpu::Queue) -> Pipeline {
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("nsh blend"),
+        source: wgpu::ShaderSource::Wgsl(include_str!("gpu_blend.wgsl").into()),
+    });
+    let entry = |binding: u32, ty: wgpu::BindingType| wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty,
+        count: None,
+    };
+    let storage = |read_only| wgpu::BindingType::Buffer {
+        ty: wgpu::BufferBindingType::Storage { read_only },
+        has_dynamic_offset: false,
+        min_binding_size: None,
+    };
+    let uniform = || wgpu::BindingType::Buffer {
+        ty: wgpu::BufferBindingType::Uniform,
+        has_dynamic_offset: false,
+        min_binding_size: None,
+    };
+    let mut entries: Vec<_> = (0..BATCH as u32)
+        .map(|binding| {
             entry(
-                21,
-                wgpu::BindingType::StorageTexture {
-                    access: wgpu::StorageTextureAccess::WriteOnly,
-                    format: wgpu::TextureFormat::Rgba8Unorm,
+                binding,
+                wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
                     view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
                 },
-            ),
-        ]);
-        let layout = device
-            .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("nsh blend"), entries: &entries });
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("nsh blend"),
-            bind_group_layouts: &[Some(&layout)],
-            immediate_size: 0,
-        });
-        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("nsh blend"),
-            layout: Some(&pipeline_layout),
-            module: &module,
-            entry_point: Some("main"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
-        let srgb_to_linear = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("nsh blend srgb_to_linear"),
-            contents: bytemuck::cast_slice(&srgb_to_linear_words()),
-            usage: wgpu::BufferUsages::UNIFORM,
-        });
-        let linear_to_srgb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("nsh blend linear_to_srgb"),
-            contents: bytemuck::cast_slice(&linear_to_srgb_words()),
-            usage: wgpu::BufferUsages::STORAGE,
-        });
-        Pipeline { pipeline, layout, srgb_to_linear, linear_to_srgb }
-    })
+            )
+        })
+        .collect();
+    entries.extend([
+        entry(16, storage(false)),
+        entry(17, uniform()),
+        entry(18, uniform()),
+        entry(19, storage(true)),
+        entry(20, storage(false)),
+        entry(
+            21,
+            wgpu::BindingType::StorageTexture {
+                access: wgpu::StorageTextureAccess::WriteOnly,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                view_dimension: wgpu::TextureViewDimension::D2,
+            },
+        ),
+    ]);
+    let layout = device
+        .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("nsh blend"), entries: &entries });
+    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("nsh blend"),
+        bind_group_layouts: &[Some(&layout)],
+        immediate_size: 0,
+    });
+    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some("nsh blend"),
+        layout: Some(&pipeline_layout),
+        module: &module,
+        entry_point: Some("main"),
+        compilation_options: Default::default(),
+        cache: None,
+    });
+    // why: wgpu's create_buffer_init panics when the device is lost, and a queue write does not.
+    let table = |label, words: &[u32], usage| {
+        let bytes: &[u8] = bytemuck::cast_slice(words);
+        let buffer = make_buffer(device, label, bytes.len() as u64, usage | wgpu::BufferUsages::COPY_DST);
+        queue.write_buffer(&buffer, 0, bytes);
+        buffer
+    };
+    let srgb_to_linear = table("nsh blend srgb_to_linear", &srgb_to_linear_words(), wgpu::BufferUsages::UNIFORM);
+    let linear_to_srgb = table("nsh blend linear_to_srgb", &linear_to_srgb_words(), wgpu::BufferUsages::STORAGE);
+    Pipeline { pipeline, layout, srgb_to_linear, linear_to_srgb }
 }
 
 fn make_buffer(device: &wgpu::Device, label: &str, bytes: u64, usage: wgpu::BufferUsages) -> wgpu::Buffer {
@@ -268,7 +268,7 @@ pub(crate) fn blend(
     }
     let (width, height) = (first.width(), first.height());
     let (device, queue) = (shared.device(), shared.queue());
-    let pipeline = pipeline(device);
+    let pipeline = pipeline(device, queue);
     let need_sums = !batch.first || batch.resolve.is_none();
     let need_pixels = batch.resolve == Some(Resolve::Pixels);
     let buffers = buffers(device, held, (width, height), need_sums, need_pixels);
@@ -346,6 +346,21 @@ pub(crate) fn read_pixels(
 mod tests {
     use super::*;
     use crate::{blend, gpu::SHARED_TEXTURE_USAGES};
+
+    #[test]
+    fn a_lost_device_does_not_panic_the_pipeline_build() {
+        let Ok((_, device, queue)) =
+            crate::gpu::open_device(crate::gpu::NO_ADAPTER, |adapter| wgpu::DeviceDescriptor {
+                required_limits: crate::gpu::device_limits(adapter.limits()),
+                ..Default::default()
+            })
+        else {
+            return;
+        };
+        device.on_uncaptured_error(std::sync::Arc::new(|_| {}));
+        device.destroy();
+        build_pipeline(&device, &queue);
+    }
 
     fn premul_texel(r: u8, g: u8, b: u8, a: u8) -> [u8; 4] {
         let scale = |c: u8| ((u32::from(c) * u32::from(a) + 127) / 255) as u8;

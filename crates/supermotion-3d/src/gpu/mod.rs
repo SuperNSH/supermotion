@@ -5935,6 +5935,25 @@ fn surface_key(textures: &SurfaceTextures) -> SurfaceKey {
     std::array::from_fn(|index| textures[index].as_ref().map_or(0, |texture| Arc::as_ptr(texture) as usize))
 }
 
+// why: wgpu's create_buffer_init panics when the device is lost; the readback reports the loss instead.
+fn init_buffer(device: &wgpu::Device, descriptor: &wgpu::util::BufferInitDescriptor<'_>) -> wgpu::Buffer {
+    let contents = descriptor.contents;
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: descriptor.label,
+        size: contents.len() as u64,
+        usage: descriptor.usage,
+        mapped_at_creation: !contents.is_empty(),
+    });
+    if !contents.is_empty()
+        && let Ok(mut view) = buffer.get_mapped_range_mut(..)
+    {
+        view.slice(..).copy_from_slice(contents);
+        drop(view);
+        buffer.unmap();
+    }
+    buffer
+}
+
 fn upload_surface(device: &wgpu::Device, queue: &wgpu::Queue, textures: &SurfaceTextures, id: u64) -> GpuSurface {
     let mut layers: Vec<(&Texture, Cow<'_, [u8]>)> = Vec::new();
     let mut placements = [0u8; SURFACE_MAP_BYTES * SurfaceMap::COUNT];
@@ -5997,11 +6016,14 @@ fn upload_surface(device: &wgpu::Device, queue: &wgpu::Queue, textures: &Surface
             extent(texture.width, texture.height),
         );
     }
-    let placements = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("supermotion-3d surface map placements"),
-        contents: &placements,
-        usage: wgpu::BufferUsages::UNIFORM,
-    });
+    let placements = init_buffer(
+        device,
+        &wgpu::util::BufferInitDescriptor {
+            label: Some("supermotion-3d surface map placements"),
+            contents: &placements,
+            usage: wgpu::BufferUsages::UNIFORM,
+        },
+    );
     let textures = array.create_view(&wgpu::TextureViewDescriptor {
         dimension: Some(wgpu::TextureViewDimension::D2Array),
         ..Default::default()
@@ -6618,11 +6640,14 @@ fn upload_mesh(device: &wgpu::Device, mesh: &Mesh, shape: Shape) -> Geometry {
             for (index, normal) in mesh.normals.iter().enumerate() {
                 floats.extend_from_slice(&attributes(index, *normal, Vec3::ZERO));
             }
-            let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("supermotion-3d indices"),
-                contents: bytemuck::cast_slice(&mesh.indices),
-                usage: wgpu::BufferUsages::INDEX,
-            });
+            let buffer = init_buffer(
+                device,
+                &wgpu::util::BufferInitDescriptor {
+                    label: Some("supermotion-3d indices"),
+                    contents: bytemuck::cast_slice(&mesh.indices),
+                    usage: wgpu::BufferUsages::INDEX,
+                },
+            );
             (Some(buffer), mesh.indices.len() as u32)
         }
         Shape::Expanded { flat } => {
@@ -6637,11 +6662,14 @@ fn upload_mesh(device: &wgpu::Device, mesh: &Mesh, shape: Shape) -> Geometry {
             (None, mesh.indices.len() as u32 / 3 * 3)
         }
     };
-    let vertices = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("supermotion-3d vertices"),
-        contents: bytemuck::cast_slice(&floats),
-        usage: wgpu::BufferUsages::VERTEX,
-    });
+    let vertices = init_buffer(
+        device,
+        &wgpu::util::BufferInitDescriptor {
+            label: Some("supermotion-3d vertices"),
+            contents: bytemuck::cast_slice(&floats),
+            usage: wgpu::BufferUsages::VERTEX,
+        },
+    );
     let has_vertex_alpha = mesh.colors.iter().any(|color| color.w < 1.0);
     let has_vertex_color = mesh.colors.iter().any(|color| *color != Vec4::ONE);
     Geometry { vertices, indices, count, local_bounds: local_bounds(mesh), has_vertex_alpha, has_vertex_color }
@@ -7523,6 +7551,19 @@ mod tests {
         let limits = wgpu::Limits::downlevel_webgl2_defaults().using_resolution(adapter.limits());
         let descriptor = wgpu::DeviceDescriptor { required_limits: limits, ..Default::default() };
         Some(pollster::block_on(adapter.request_device(&descriptor)).expect("the adapter opens a device"))
+    }
+
+    #[test]
+    fn a_lost_device_fails_the_frame_instead_of_panicking() {
+        let Some((device, queue)) = device() else {
+            return;
+        };
+        device.on_uncaptured_error(Arc::new(|_| {}));
+        let renderer = GpuRenderer::new(&device, &queue).expect("a renderer");
+        device.destroy();
+        let frame =
+            renderer.encode_and_submit(&shadowed_scene(1), 64, 64).and_then(|image| image.read(&device, &queue));
+        assert!(frame.is_err());
     }
 
     fn shadowed_scene(antialias: u32) -> Scene {

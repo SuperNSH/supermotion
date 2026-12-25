@@ -1,6 +1,4 @@
-use wgpu::util::DeviceExt;
-
-use super::{RADIANCE, TONE_BYTES};
+use super::{RADIANCE, TONE_BYTES, init_buffer};
 use crate::rays::{Beam, GLOW_RADIUS};
 
 pub(super) const RAYS_BYTES: usize = 32;
@@ -115,11 +113,14 @@ impl RayPasses {
         beams: &wgpu::TextureView,
     ) {
         let buffer = |contents: &[u8]| {
-            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("supermotion-3d god rays"),
-                contents,
-                usage: wgpu::BufferUsages::UNIFORM,
-            })
+            init_buffer(
+                device,
+                &wgpu::util::BufferInitDescriptor {
+                    label: Some("supermotion-3d god rays"),
+                    contents,
+                    usage: wgpu::BufferUsages::UNIFORM,
+                },
+            )
         };
         let (tone, rays) = (buffer(tone), buffer(rays));
         let group = |layout, entries: &[wgpu::BindGroupEntry<'_>]| {
