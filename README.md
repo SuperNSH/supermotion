@@ -36,7 +36,7 @@ Each area has a page in [skills/supermotion/reference](skills/supermotion/refere
 | Effects and transitions | `<Layer>` compositing, filters, WGSL effects, masks, particles, transitions and a camera ([effects](skills/supermotion/reference/media-fx.md), [transitions](skills/supermotion/reference/api.md)) |
 | Media | video clips with speed, reverse and loop, HDR clips tone mapped to SDR, animated images, mixing, spectrum and beat analysis, remote files and Google Fonts ([video](skills/supermotion/reference/media-fx.md), [audio](skills/supermotion/reference/audio-captions.md), [fonts](skills/supermotion/reference/review.md)) |
 | Output | H.264, HEVC, ProRes, VP9, AV1, GIF, WebP, APNG, audio only, stills and sequences ([output](skills/supermotion/reference/review.md)) |
-| Workflow | 20 templates, a native video editor (`supermotion preview`) with a timeline, layers, captions, keyframes and an export queue, one video per data row, layout checks, visual diffs, a 12-tool MCP server ([studio](skills/supermotion/reference/review.md), [data](skills/supermotion/reference/api.md), [review](skills/supermotion/reference/review.md)) |
+| Workflow | 23 templates, a native video editor (`supermotion preview`) with a timeline, layers, captions, keyframes and an export queue, one video per data row, layout checks, visual diffs, a 12-tool MCP server ([studio](skills/supermotion/reference/review.md), [data](skills/supermotion/reference/api.md), [review](skills/supermotion/reference/review.md)) |
 
 ## Speed
 
@@ -106,7 +106,7 @@ CI builds, tests and renders on Linux, macOS and Windows.
 ### `supermotion init [dir] [--force] [--template NAME] [--format FRAME] [--style NAME] [--list]`
 
 Writes `video.tsx`, `nsh.json`, `README.md` and `.gitignore` into `dir` (default `.`). Existing files
-are refused unless `--force`. `--template` picks the starting composition: `blank` (default) or one of 19 more, which
+are refused unless `--force`. `--template` picks the starting composition: `blank` (default) or one of 22 more, which
 [docs/templates.md](docs/templates.md) describes. `--list` prints each name with its length and a line on what it shows, and writes nothing. `--format` sets the frame: `16:9` (default, 1920 by 1080), `9:16` (1080 by 1920) or `1:1`
 (1080 by 1080). `--style` starts the template in one of the ten art styles (`editorial-folio`, `risograph-cobalt`,
 `atelier-bloom`, `neobrutal-zine`, `broadside-poster`, `signal-magazine`, `swiss-precision`, `drafting-vellum`,
@@ -136,6 +136,9 @@ The starting compositions, as `supermotion init --list` prints them:
 | `event` | 12 s | An invitation with the name, date, place and a QR code |
 | `pitch` | 18 s | A five-slide startup deck with push transitions |
 | `showreel` | 15.4 s | Fifteen cuts, each with its own transition and backdrop |
+| `promo` | 12 s | A sale ad: the discount, the product with old and new price, and a call to shop |
+| `listing` | 14 s | A property for sale: photos, price, rooms and who to call |
+| `slideshow` | 15 s | Photos with slow zooms, cross-fades, captions and a title |
 
 ### `supermotion add <name>... [--dir DIR] [--dry-run] [--force] [--json]` and `supermotion add --list [--json]`
 

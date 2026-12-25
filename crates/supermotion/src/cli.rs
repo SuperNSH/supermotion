@@ -1155,6 +1155,9 @@ enum InitTemplate {
     Event,
     Pitch,
     Showreel,
+    Promo,
+    Listing,
+    Slideshow,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -1221,6 +1224,9 @@ impl From<InitTemplate> for Template {
             InitTemplate::Event => Self::Event,
             InitTemplate::Pitch => Self::Pitch,
             InitTemplate::Showreel => Self::Showreel,
+            InitTemplate::Promo => Self::Promo,
+            InitTemplate::Listing => Self::Listing,
+            InitTemplate::Slideshow => Self::Slideshow,
         }
     }
 }

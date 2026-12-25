@@ -66,8 +66,21 @@ fn every_template_paints_its_middle_frame_in_every_shape() {
     }
 }
 
-const STYLED: [&str; 10] =
-    ["quote", "news", "code", "pitch", "lyrics", "event", "social", "listicle", "explainer", "stats"];
+const STYLED: [&str; 13] = [
+    "quote",
+    "news",
+    "code",
+    "pitch",
+    "lyrics",
+    "event",
+    "social",
+    "listicle",
+    "explainer",
+    "stats",
+    "promo",
+    "listing",
+    "slideshow",
+];
 
 #[test]
 fn the_styled_templates_draw_from_style_presets_and_bundled_fonts() {
@@ -199,5 +212,50 @@ fn the_template_reference_lists_every_shipped_template() {
     for template in Template::ALL {
         let name = template.info().name;
         assert!(page.contains(&format!("`{name}`")), "review.md does not list template `{name}`");
+    }
+}
+
+#[test]
+fn the_ad_templates_render_one_video_per_data_row() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    for (name, rows) in [
+        (
+            "promo",
+            r#"{"id":"bag","headline":"Bag week","price":"$40"}
+{"id":"lamp","headline":"Lamp week","price":"$25"}"#,
+        ),
+        (
+            "listing",
+            r#"{"id":"alder","title":"Flat on Alder Lane","price":"$410,000","beds":1}
+{"id":"birch","title":"House on Birch Road","price":"$920,000","beds":4}"#,
+        ),
+        (
+            "slideshow",
+            r#"{"id":"coast","title":"A week on the coast"}
+{"id":"hills","title":"A week in the hills"}"#,
+        ),
+    ] {
+        let project = dir.path().join(name);
+        let run = |args: &[&str]| {
+            let output = Command::new(env!("CARGO_BIN_EXE_supermotion"))
+                .current_dir(&project)
+                .args(args)
+                .output()
+                .expect("the CLI starts");
+            assert!(output.status.success(), "{name}: {}", String::from_utf8_lossy(&output.stderr));
+        };
+        std::fs::create_dir_all(&project).expect("a project dir");
+        run(&["init", ".", "--template", name]);
+        std::fs::write(project.join("rows.jsonl"), rows).expect("the rows");
+        run(&["batch", "video.tsx", "--data", "rows.jsonl", "--out", "{id}.mp4", "--scale", "0.1"]);
+        let videos: Vec<Vec<u8>> = rows
+            .lines()
+            .map(|row| {
+                let id = row.split('"').nth(3).expect("an id");
+                std::fs::read(project.join(format!("{id}.mp4"))).expect("a video")
+            })
+            .collect();
+        assert_eq!(videos.len(), 2);
+        assert!(videos[0] != videos[1], "{name}: the rows changed nothing");
     }
 }
