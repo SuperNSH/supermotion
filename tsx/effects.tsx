@@ -494,6 +494,51 @@ fn F.run(c: vec4f, uv: vec2f) -> vec4f {
 }
 `;
 
+const BOIL_WGSL = `
+fn F.slice(p: vec2f, k: f32) -> f32 {
+  return fx_vnoise(p + vec2f((k % 97.0) * 13.0, (k % 89.0) * 7.0));
+}
+
+fn F.noise(p: vec2f) -> f32 {
+  let t = U.frame / U.fps * U.speed;
+  let k = floor(t);
+  let f = t - k;
+  return mix(F.slice(p, k), F.slice(p, k + 1.0), f * f * (3.0 - 2.0 * f));
+}
+
+fn F.push(uv: vec2f) -> vec2f {
+  let p = uv * nsh.size / U.size + U.offset;
+  return (vec2f(F.noise(p), F.noise(p + vec2f(19.0, 47.0))) * 2.0 - vec2f(1.0)) * U.amount / nsh.size;
+}
+`;
+
+const TURBULENT_WGSL = `${BOIL_WGSL}
+fn F.run(uv: vec2f) -> vec4f {
+  return sample_content(uv + F.push(uv));
+}
+`;
+
+const ROUGHEN_WGSL = `${BOIL_WGSL}
+fn F.run(uv: vec2f) -> vec4f {
+  let here = sample_content(uv);
+  let pushed = sample_content(uv + F.push(uv));
+  if (pushed.a <= here.a) {
+    return vec4f(here.rgb, pushed.a);
+  }
+  return pushed;
+}
+`;
+
+function boil(who: string, functions: string, amount: number, size: number, seed: number, speed: number): Effect {
+  const hash = hashSeed(integer(who, "seed", seed, 0, 100000));
+  return wgsl("head", functions, [
+    field("amount", "f32", amount),
+    field("size", "f32", size),
+    field("offset", "vec2f", [hash % 509, (hash >>> 16) % 503]),
+    field("speed", "f32", speed),
+  ]);
+}
+
 function withSplitFields(source: string): string {
   const fields = "fx_split: f32, fx_split_side: f32,";
   const code = blankWgslComments(source);
@@ -560,6 +605,15 @@ export const Fx = {
   displace({ map, x = 20, y = 20 }: { map: () => JSX.Element; x?: number; y?: number }): Effect {
     const amount = [number("Fx.displace", "x", x, -4096, 4096), number("Fx.displace", "y", y, -4096, 4096)];
     return { steps: [{ kind: "program", source: DISPLACE_WGSL, uniforms: { amount }, map: mapOf("Fx.displace", map) }] };
+  },
+  turbulentDisplace({ amount = 20, size = 120, seed = 1, speed = 1 }: { amount?: number; size?: number; seed?: number; speed?: number } = {}): Effect {
+    const who = "Fx.turbulentDisplace";
+    return boil(who, TURBULENT_WGSL, number(who, "amount", amount, 0, 4096), number(who, "size", size, 1, 4096), seed, number(who, "speed", speed, 0, 100));
+  },
+  roughenEdges({ amount = 8, seed = 1 }: { amount?: number; seed?: number } = {}): Effect {
+    const who = "Fx.roughenEdges";
+    const reach = number(who, "amount", amount, 0, 256);
+    return boil(who, ROUGHEN_WGSL, reach, Math.max(reach * 2, 4), seed, 1);
   },
   blur(radius: number = 4): Effect {
     const r = number("Fx.blur", "radius", radius, 0, 500);

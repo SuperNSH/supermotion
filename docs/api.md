@@ -493,7 +493,8 @@ pure function of the composition frame (`useCurrentFrame()`, read inside JSX).
   a second picture in a box the size of the layer, read with `sample_map(uv)`. The pass is then twice the layer's
   height, so a layer taller than 2048 pixels passes the 4096 limit and is rendered at a lower scale.
   `Fx.displace({ map, x, y })` pushes pixels by the map's red (sideways) and green (up and down), by up to `x` and `y`
-  pixels: full red or green pushes right or down, none pushes left or up, and 128 or a transparent map leaves them. `Fx` has 45 builders: CSS filters where one exists, WGSL passes otherwise, neighbouring colour
+  pixels: full red or green pushes right or down, none pushes left or up, and 128 or a transparent map leaves them. `Fx.turbulentDisplace` bends a layer and `Fx.roughenEdges` breaks up its edges with seeded noise that changes
+  with the frame. `Fx` has 47 builders: CSS filters where one exists, WGSL passes otherwise, neighbouring colour
   steps fused into one pass. Option values read from the frame animate; the chain's shape is fixed at mount.
 - `<Glass blur? saturate? radius? tint? edge?>`, `<Reveal kind start? durationInFrames? softness? easing?>` (12 kinds,
   `RevealKind`), `<ClipTo circle | rounded | path box? feather?>` (`path` takes the whole SVG path grammar and several outlines).

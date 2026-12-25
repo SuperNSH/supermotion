@@ -889,6 +889,74 @@ fn displace_is_the_same_on_one_and_four_workers() {
     assert_eq!(one, hashes("displace.tsx", 4));
 }
 
+fn shot(entry: &str, id: &str, frame: u32) -> Still {
+    let mut job = StillJob::new(fixture(entry), "frame.png");
+    job.composition = Some(id.to_owned());
+    job.frame = frame;
+    custom_still(job)
+}
+
+fn refused(entry: &str, id: &str, needle: &str) {
+    let dir = scratch("refused");
+    let mut job = StillJob::new(fixture(entry), dir.path().join("frame.png"));
+    job.composition = Some(id.to_owned());
+    let error = render_still(&job).expect_err(id).to_string();
+    assert!(error.contains(needle), "{id}: {error}");
+}
+
+#[test]
+fn turbulent_displace_is_seeded_and_moves_with_the_frame() {
+    if !have_gpu() {
+        return;
+    }
+    let turbulent = |id: &str, frame: u32| shot("turbulence.tsx", id, frame).pixels;
+    let now = turbulent("turbulent", 10);
+    assert!(now != turbulent("plain", 10), "the square bends");
+    assert!(now == turbulent("turbulent", 10), "the same frame is equal");
+    assert!(now != turbulent("turbulent", 11), "the next frame differs");
+    assert!(now != turbulent("turbulent-seed", 10), "another seed differs");
+    assert!(turbulent("turbulent-none", 10) == turbulent("plain", 10), "amount 0 is identity");
+    assert!(turbulent("turbulent-still", 10) == turbulent("turbulent-still", 11), "speed 0 holds");
+    refused("turbulence.tsx", "bad-size", "Fx.turbulentDisplace: size");
+    refused("turbulence.tsx", "bad-seed", "Fx.turbulentDisplace: seed");
+}
+
+#[test]
+fn roughen_edges_breaks_up_the_outline_and_leaves_the_inside_alone() {
+    if !have_gpu() {
+        return;
+    }
+    let plain = shot("turbulence.tsx", "plain", 10);
+    let rough = shot("turbulence.tsx", "rough", 10);
+    for y in 0..180 {
+        for x in 0..320 {
+            let inside = (109..191).contains(&x) && (49..131).contains(&y);
+            let outside = !(91..209).contains(&x) || !(31..149).contains(&y);
+            if inside || outside {
+                assert_eq!(rough.at(x, y), plain.at(x, y), "({x}, {y}) is away from the edge");
+            }
+        }
+    }
+    let ragged = (108..192).filter(|x| (32..48).any(|y| rough.at(*x, y) != plain.at(*x, y))).count();
+    assert!(ragged > 42, "over half of the top edge breaks up: {ragged} of 84 columns");
+    assert!(rough.pixels == shot("turbulence.tsx", "rough", 10).pixels, "the same frame is equal");
+    assert!(rough.pixels != shot("turbulence.tsx", "rough", 11).pixels, "the next frame differs");
+    assert!(rough.pixels != shot("turbulence.tsx", "rough-seed", 10).pixels, "another seed differs");
+    refused("turbulence.tsx", "bad-amount", "Fx.roughenEdges: amount");
+}
+
+#[test]
+fn turbulence_is_the_same_on_one_and_four_workers() {
+    if !have_gpu() || !have_ffmpeg() {
+        return;
+    }
+    for id in ["turbulent", "rough"] {
+        let one = hashes_comp("turbulence.tsx", Some(id), 1);
+        assert_eq!(one.len(), 20, "one hash a frame");
+        assert_eq!(one, hashes_comp("turbulence.tsx", Some(id), 4), "{id}");
+    }
+}
+
 #[test]
 fn a_directional_blur_smears_along_its_angle_only() {
     if !have_gpu() {
