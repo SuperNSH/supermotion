@@ -490,7 +490,9 @@ pub fn add(project: &Path, request: &Request) -> Result<Added, Error> {
     let mut writes = Vec::new();
     for item in &set {
         let source = sources.get(&item.name).map_or(OFFICIAL, String::as_str);
-        let mut hashes = lock["items"][&item.name]["files"].as_object().cloned().unwrap_or_default();
+        let previous = &lock["items"][&item.name];
+        let mut hashes = (previous["source"] == source).then(|| previous["files"].as_object().cloned()).flatten();
+        let hashes = hashes.get_or_insert_default();
         for file in &item.files {
             let path = format!("{folder}{}", file.path);
             if path.eq_ignore_ascii_case(LOCK) {
@@ -499,6 +501,15 @@ pub fn add(project: &Path, request: &Request) -> Result<Added, Error> {
             let target = inside(project, &path)?;
             let current = read_existing(&target)?;
             let changed = current.as_deref() != Some(file.content.as_bytes());
+            let incoming = hash(file.content.as_bytes());
+            if let Some((owner, from)) = other_owner(&lock, &path, &item.name, source, &incoming)
+                && !force
+                && !diff
+            {
+                return Err(refusal(format!(
+                    "{path} was installed by {owner} from {from}; pass --force to replace it, or --diff to compare"
+                )));
+            }
             let edited = changed && current.as_deref().is_some_and(|current| !is_locked(&lock, &path, current));
             if edited && !force && !diff {
                 return Err(refusal(format!(
@@ -509,7 +520,8 @@ pub fn add(project: &Path, request: &Request) -> Result<Added, Error> {
                 let local = current.as_deref().map(String::from_utf8_lossy);
                 unified(&path, local.as_deref(), &file.content)
             });
-            hashes.insert(path.clone(), hash(file.content.as_bytes()).into());
+            disown(&mut lock, &path, &item.name, &incoming);
+            hashes.insert(path.clone(), incoming.into());
             if changed {
                 writes.push((target, &file.content));
             }
@@ -621,6 +633,25 @@ fn read_lock(path: &Path) -> Result<Value, Error> {
 fn is_locked(lock: &Value, path: &str, current: &[u8]) -> bool {
     let hash = hash(current);
     lock["items"].as_object().is_some_and(|items| items.values().any(|item| item["files"][path] == hash.as_str()))
+}
+
+fn other_owner(lock: &Value, path: &str, name: &str, source: &str, incoming: &str) -> Option<(String, String)> {
+    lock["items"].as_object()?.iter().find_map(|(owner, entry)| {
+        let from = entry["source"].as_str().unwrap_or_default();
+        let replaced = (owner != name || from != source)
+            && entry["files"].as_object()?.iter().any(|(owned, at)| owned.eq_ignore_ascii_case(path) && at != incoming);
+        replaced.then(|| (owner.clone(), from.to_owned()))
+    })
+}
+
+fn disown(lock: &mut Value, path: &str, name: &str, incoming: &str) {
+    let Some(items) = lock["items"].as_object_mut() else { return };
+    items.retain(|owner, entry| {
+        let Some(files) = entry["files"].as_object_mut().filter(|_| owner != name) else { return true };
+        let owned = files.len();
+        files.retain(|owned, at| !owned.eq_ignore_ascii_case(path) || at == incoming);
+        files.len() == owned || !files.is_empty()
+    });
 }
 
 fn hash(bytes: &[u8]) -> String {

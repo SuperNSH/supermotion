@@ -2164,3 +2164,45 @@ fn add_replaces_an_untouched_file_with_a_newer_version() {
     assert!(ok && stdout.contains("wrote components/badge.tsx"), "{stdout}{stderr}");
     assert!(std::fs::read_to_string(project.path().join("components/badge.tsx")).unwrap().contains("size = 2"));
 }
+
+fn item_folder(project: &Path, folder: &str, name: &str, file: &str, source: &str) {
+    let at = project.join(folder);
+    std::fs::create_dir_all(&at).unwrap();
+    let manifest = serde_json::json!({
+        "name": name, "type": "registry:component", "description": "An item.",
+        "files": [{"path": file, "type": "registry:component"}],
+        "meta": {"version": "1.0.0", "license": "MIT", "maintainer": "someone", "released": "2026-12-24",
+            "engine": "0.1.0", "plain": ["a box"], "technical": ["box"]}
+    });
+    std::fs::write(at.join("item.json"), manifest.to_string()).unwrap();
+    std::fs::write(at.join(file), source).unwrap();
+}
+
+#[test]
+fn add_does_not_let_one_item_replace_the_file_of_another() {
+    let project = project_of("add-owner");
+    assert!(add(project.path(), &["divider"]).0);
+    item_folder(project.path(), "over", "over", "divider.tsx", BADGE);
+    item_folder(project.path(), "namesake", "divider", "divider.tsx", BADGE);
+    let file = project.path().join("components/divider.tsx");
+    let original = std::fs::read_to_string(&file).unwrap();
+    let lock = std::fs::read(project.path().join("supermotion.lock.json")).unwrap();
+    for folder in ["./over", "./namesake"] {
+        let (ok, stdout, stderr) = add(project.path(), &[folder]);
+        assert!(!ok, "{folder}: {stdout}");
+        let expected = "add: components/divider.tsx was installed by divider from official; pass --force";
+        assert!(stderr.contains(expected), "{folder}: {stderr}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
+        assert_eq!(std::fs::read(project.path().join("supermotion.lock.json")).unwrap(), lock);
+    }
+    let (ok, stdout, stderr) = add(project.path(), &["./over", "--diff"]);
+    assert!(ok && stdout.contains("+export const size = 1;"), "{stdout}{stderr}");
+
+    let (ok, _, stderr) = add(project.path(), &["./over", "--force"]);
+    assert!(ok, "{stderr}");
+    let items = &lock_of(project.path())["items"];
+    assert!(items["over"]["files"]["components/divider.tsx"].is_string(), "{items}");
+    assert!(items.get("divider").is_none(), "{items}");
+    let (ok, _, stderr) = add(project.path(), &["divider"]);
+    assert!(!ok && stderr.contains("was installed by over from ./over"), "{stderr}");
+}

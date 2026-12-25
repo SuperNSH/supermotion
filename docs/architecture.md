@@ -517,7 +517,8 @@ binary, and `crates/supermotion/src/registry.rs` validates them in `cargo test`.
 
 `add` writes into `components/`, or the `--dir` folder inside the current directory, and records each file's blake3 hash in
 `supermotion.lock.json`. A file that matches neither its recorded hash nor the incoming source is the user's, and only
-`--force` replaces it. Every item is checked before the first write.
+`--force` replaces it. Nor does `add` replace, without `--force`, a file the lock gives to another item or to the same
+name from another source; `--force` moves it to the new item in the lock. Every item is checked before the first write.
 
 An item can also come from a folder or an http(s) address. Its files are given inline as `content` or read by `path` next to
 `item.json`; a folder's files may not link out of it. Downloads go through `remote.rs` (private-address, redirect and

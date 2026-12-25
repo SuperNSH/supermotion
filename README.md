@@ -154,7 +154,7 @@ import { Divider } from "./components/divider";
 <Divider width={640} color="#38bdf8" />;
 ```
 
-A file you have changed is not replaced without `--force`. `--dry-run` prints what would be written and writes
+A file you have changed, or one the lock gives to another item or source, is not replaced without `--force`. `--dry-run` prints what would be written and writes
 nothing; `--diff` prints how your files differ from the incoming ones and writes nothing.
 
 An item of your own or someone else's is a folder with an `item.json`, or the http(s) address of one:
