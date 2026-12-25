@@ -766,7 +766,8 @@ the audio pre-pass. Painters output BT.709 NV12 directly (NEON on aarch64, runti
 opaque 4:2:0 video, Apple native encoding uses NEON RGBA-to-BGRA conversion into `CVPixelBuffer`s, painters snapshot
 unchanged balanced item prefixes in `nsh-render` (`PrefixSnapshot`), reuse decoded images and tight layer bounds, and
 repeat held stretches via the writer; `--segments` with `--cache` reuses encoded segments on disk while the files they were made from are unchanged.
-[docs/architecture.md](docs/architecture.md) has the crate roles, threads and bounded channels.
+[docs/architecture.md](docs/architecture.md) has the crate roles, threads and bounded channels, and
+[docs/weak-spots.md](docs/weak-spots.md) lists what is slow, missing or half done today.
 
 ## Workspace
 
