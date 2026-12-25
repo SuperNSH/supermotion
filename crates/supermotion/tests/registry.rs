@@ -532,3 +532,8 @@ fn add_says_what_a_partial_name_could_be() {
         assert!(!output.status.success() && message.contains(hint), "{typed}: {message}");
     }
 }
+
+#[test]
+fn bg_topo_loops() {
+    loops_as_a_background("bg-topo", "BgTopo", &[]);
+}
