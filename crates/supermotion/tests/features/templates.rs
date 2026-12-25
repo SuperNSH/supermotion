@@ -312,3 +312,18 @@ fn a_listing_counts_one_bed_and_one_bath() {
     let none = texts_of("listing", "16:9", r#"{"beds":0,"baths":2}"#);
     assert!(words(&none).contains(&"beds") && words(&none).contains(&"baths"), "{:?}", words(&none));
 }
+
+#[test]
+fn a_slideshow_puts_its_sample_captions_only_on_its_sample_pictures() {
+    let sample = "Out on the water";
+    let own =
+        r#"{"photos":["data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='8' height='6'/>"]}"#;
+    let shown = |props: &str| {
+        let texts = texts_of("slideshow", "16:9", props);
+        words(&texts).join(" | ")
+    };
+    assert!(shown("{}").contains(sample), "{}", shown("{}"));
+    assert_eq!(shown(own), "");
+    let captioned = own.replace("]}", r#"],"captions":["Mine"]}"#);
+    assert_eq!(shown(&captioned), "Mine");
+}

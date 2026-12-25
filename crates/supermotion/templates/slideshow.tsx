@@ -45,11 +45,13 @@ const SAMPLE_PHOTOS = [
   picture("#2f3a66", "#56508a", "#221f42", "#f1ead8", 720),
 ];
 
+const SAMPLE_CAPTIONS = ["First evening on the shore", "Out on the water", "The long walk home", "Lights out"];
+
 const slideshowSchema = Schema.object({
   title: Schema.string({ minLength: 1, maxLength: 36, default: "Summer by the sea" }),
   subtitle: Schema.string({ maxLength: 48, default: "Ten days in August" }),
   photos: Schema.array(Schema.string(), { maxItems: 6, default: [] }),
-  captions: Schema.array(Schema.string({ maxLength: 40 }), { maxItems: 6, default: ["First evening on the shore", "Out on the water", "The long walk home", "Lights out"] }),
+  captions: Schema.array(Schema.string({ maxLength: 40 }), { maxItems: 6, default: [] }),
   ending: Schema.string({ maxLength: 36, default: "Until next year" }),
 });
 
@@ -87,6 +89,7 @@ function Video(props: Props) {
   const px = useUnit();
   const { width, height } = useVideoConfig();
   const photos = props.photos.length === 0 ? SAMPLE_PHOTOS : props.photos;
+  const captions = props.photos.length === 0 && props.captions.length === 0 ? SAMPLE_CAPTIONS : props.captions;
   const slot = (PHOTO_END - TITLE_FRAMES) / photos.length;
   const start = (index: number): number => (index === 0 ? 0 : Math.round(TITLE_FRAMES + index * slot));
   const next = (index: number): number => (index === photos.length - 1 ? DURATION : start(index + 1));
@@ -107,7 +110,7 @@ function Video(props: Props) {
       {photos.map((_, index) => {
         const from = index === 0 ? TITLE_FRAMES : start(index) + FADE_FRAMES;
         const frames = Math.min(PHOTO_END, next(index)) - from;
-        const caption = props.captions[index] ?? "";
+        const caption = captions[index] ?? "";
         return caption === "" ? null : (
           <Sequence from={from} durationInFrames={frames}>
             <Plate bottom={bottom} frames={frames}>

@@ -208,7 +208,7 @@ The shortcut list is searchable and rebinds keys; a key that is taken says by wh
 
 ### Ads and photos, one video per row
 
-`promo`, `listing` and `slideshow` draw sample pictures until a row names its own photos.
+`promo`, `listing` and `slideshow` draw sample pictures until a row names its own photos. `slideshow` writes its sample captions only over its sample pictures.
 
 ```sh
 supermotion init ads --template promo
