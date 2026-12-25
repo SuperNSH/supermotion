@@ -605,6 +605,30 @@ fn denoise_smooths_what_the_view_passes_through() -> Result<()> {
 }
 
 #[test]
+fn denoise_smooths_frosted_glass_and_keeps_the_backdrop_sharp_behind_clear_glass() -> Result<()> {
+    let row: Vec<Vec3> = (0..256).map(|x| if x % 8 < 4 { Vec3::splat(0.1) } else { Vec3::splat(0.6) }).collect();
+    let (_, grainy) = mean_and_spread(&behind_glass(&row, 0.5, false)?, 0);
+    let (_, smooth) = mean_and_spread(&behind_glass(&row, 0.5, true)?, 0);
+    assert!(grainy > 8.0 && smooth < grainy * 0.3, "frosted: {grainy} to {smooth}");
+    let (_, stripes) = mean_and_spread(&behind_glass(&row, 0.0, false)?, 0);
+    let (_, kept) = mean_and_spread(&behind_glass(&row, 0.0, true)?, 0);
+    assert!(stripes > 30.0 && kept > stripes * 0.95, "clear: {stripes} to {kept}");
+    Ok(())
+}
+
+fn behind_glass(row: &[Vec3], roughness: f32, denoise: bool) -> Result<Image> {
+    let mut pane = glass(0.0);
+    pane.roughness = roughness;
+    let pane = plane(8.0, Mat4::IDENTITY, pane)?;
+    let mut scene = under_sky(traced(vec![pane], 32, 2), row.repeat(128), row.len() as u32, 128)?;
+    scene.background_environment = true;
+    if let Some(settings) = &mut scene.path {
+        settings.denoise = denoise;
+    }
+    render(&scene, 64, 64, 4)
+}
+
+#[test]
 fn denoise_leaves_the_edge_of_a_solid_shape_over_nothing_alone() -> Result<()> {
     let square = plane(2.0, Mat4::from_rotation_z(0.3), lambert(0.8))?;
     let mut scene = under_sky(traced(vec![square], 32, 2), vec![Vec3::ONE; 8], 4, 2)?;

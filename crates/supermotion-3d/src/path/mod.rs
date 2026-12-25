@@ -163,7 +163,7 @@ impl<'a> Tracer<'a> {
         let mut primary = true;
         let mut transmitted = true;
         let (mut focused, mut travelled) = (false, 0.0);
-        let mut veil = None;
+        let (mut veil, mut frosted) = (None, false);
         loop {
             let hit = self.nearest(&ray, near, reach, primary, random);
             let far = hit.as_ref().map_or(reach, |point| point.t);
@@ -175,7 +175,7 @@ impl<'a> Tracer<'a> {
                 }
                 let behind = if transmitted && interfaces > 0 { (self.backdrop)(ray.direction) } else { None };
                 if transmitted && let Some(veil) = veil {
-                    guide.veil(veil, behind);
+                    guide.veil(veil, behind, frosted);
                 }
                 if let Some((color, coverage)) = behind {
                     return Some((light + throughput * color, coverage));
@@ -189,6 +189,7 @@ impl<'a> Tracer<'a> {
             };
             if point.faded || (point.transmission > 0.0 && transmitted) {
                 veil.get_or_insert_with(|| Seen::new(&point, travelled + point.t));
+                frosted |= !point.faded && point.frost > 0.0;
             }
             if point.faded {
                 near = point.t;

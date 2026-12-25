@@ -44,10 +44,10 @@ impl Guide {
         self.solid.add(seen);
     }
 
-    pub(super) fn veil(&mut self, seen: Seen, behind: Option<(Vec3, f32)>) {
-        let (albedo, coverage) = behind.unwrap_or((seen.albedo, 0.0));
+    pub(super) fn veil(&mut self, seen: Seen, behind: Option<(Vec3, f32)>, frosted: bool) {
+        let albedo = behind.filter(|_| !frosted).map_or(seen.albedo, |(color, _)| color);
         self.veil.add(Seen { albedo, ..seen });
-        self.uncovered += 1.0 - coverage;
+        self.uncovered += 1.0 - behind.map_or(0.0, |(_, coverage)| coverage);
     }
 
     pub(super) fn observe(&mut self, light: Vec3, coverage: f32) {
