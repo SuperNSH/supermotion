@@ -8,9 +8,6 @@ fix it. "Read" means the code was read and nothing was measured. Delete an entry
 - **Path tracing runs on the CPU.** `quality={{ mode: "path" }}` never uses the graphics card. A 1080p frame at 64 samples took
   35 s on a busy M3 Max. At 960x540 with 12 to 20 samples a Ryzen 5 5600H laptop took 6 to 12 s a frame. Plan:
   [plans/gpu-path-tracing.md](plans/gpu-path-tracing.md). L
-- **A bake simulates the whole composition.** `physics()` and `gridSim()` have no length of their own, so an 8 second cloth
-  scene in a 120 second video simulates 120 seconds, without progress. One still took 39.7 s instead of 4.8 s. Until it is
-  fixed, render the scene on its own and play it with `<Video>`. M
 - **Smoke, ripples and reaction-diffusion use one CPU thread** (`crates/supermotion/src/bake/grid/`). Read. The result is
   cached, so it is paid after each change. M for threads, L for the card
 - **Encoding on Windows and Linux is done in software.** With ffmpeg there is no NVENC, QSV, AMF or VAAPI. Read. M
@@ -24,13 +21,16 @@ fix it. "Read" means the code was read and nothing was measured. Delete an entry
 - **The default bit rate ignores the picture size.** The built-in encoders of macOS and Windows and hardware encoders use
   12 Mbit/s for 540p and for 4K, so small videos are large and 4K gets too little. NVIDIA's encoder on Windows also fills up
   to that rate: 20 s at 320x180 came out at 30 MB. ffmpeg's software encoders are not affected. M
+- **The sun of a `Scene3D` sky looks blocky.** The sky is a 512x256 picture, so one of its pixels covers about 18 at 1080p.
+  Drawing the disc on its own would fix it. M
 - **A 360 video is not marked as one**, so players show it flat until another tool adds the tag. S
 
 ## Silent surprises
 
 - **A render does not say which renderer it used.** `--renderer auto` goes to the CPU without a word when the graphics card
   fails, and a software adapter counts as a card. `doctor` does not name the adapter. S
-- **`audio.loudness` can miss its target without a warning.** A video that asked for -16 LUFS came out at -20.6. S
+- **The warning for a missed `audio.loudness` target is only printed on stderr.** The MCP `render` result and `--json` on stdout
+  leave it out. S
 - **A motion blur sample that cannot be drawn is dropped** and the whole frame takes its place, without a warning. S
 
 ## Refused input
