@@ -1013,6 +1013,41 @@ fn an_edge_glow_fades_out_from_the_shape() {
 }
 
 #[test]
+fn an_outline_of_thin_content_has_no_holes() {
+    if !have_gpu() {
+        return;
+    }
+    let outline = shot("outline.tsx", "thin-outline", 0);
+    for y in 25..110_u32 {
+        for x in 25..220_u32 {
+            let dot = f64::from(x.abs_diff(40)).hypot(f64::from(y.abs_diff(40)));
+            let line = f64::from(x.saturating_sub(199) + 100_u32.saturating_sub(x)).hypot(f64::from(y.abs_diff(90)));
+            let away = dot.min(line);
+            if away == 0.0 {
+                assert_eq!(outline.at(x, y), [255, 0, 0, 255], "the content at ({x}, {y})");
+            } else if away <= 8.0 {
+                assert_eq!(outline.at(x, y), [0, 255, 0, 255], "a hole at ({x}, {y})");
+            } else if away >= 9.0 {
+                assert_eq!(outline.at(x, y), [0, 0, 0, 255], "outline past its width at ({x}, {y})");
+            }
+        }
+    }
+}
+
+#[test]
+fn an_edge_glow_of_thin_content_fades_without_bands() {
+    if !have_gpu() {
+        return;
+    }
+    let glow = shot("outline.tsx", "thin-glow", 0);
+    for (x, y, dx, dy) in [(40, 40, 1, 0), (40, 40, 0, -1), (150, 90, 0, 1), (150, 90, 0, -1), (199, 90, 1, 0)] {
+        let out: Vec<u8> = (1..=24).map(|step| glow.at((x + dx * step) as u32, (y + dy * step) as u32)[2]).collect();
+        assert!(out.windows(2).all(|pair| pair[0] >= pair[1]), "from ({x}, {y}) by ({dx}, {dy}): {out:?}");
+        assert!(out[0] > 200 && out[23] == 0, "from ({x}, {y}) by ({dx}, {dy}): {out:?}");
+    }
+}
+
+#[test]
 fn outlines_and_growth_are_the_same_on_one_and_four_workers() {
     if !have_gpu() || !have_ffmpeg() {
         return;

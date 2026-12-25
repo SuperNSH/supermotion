@@ -611,13 +611,18 @@ function morph(who: string, radius: number, keep: "<" | ">", result: string): Ef
   return { steps };
 }
 
-const RING_WGSL = `
-fn F.ring(uv: vec2f, radius: f32) -> f32 {
-  let count = 4 * i32(ceil(max(16.0, 3.14159265 * radius) / 4.0));
+const NEAR_WGSL = `
+fn F.near(uv: vec2f) -> f32 {
+  let reach = i32(ceil(U.width)) + 1;
   var peak = 0.0;
-  for (var i = 0; i < count; i++) {
-    let a = 6.2831853 * f32(i) / f32(count);
-    peak = max(peak, sample_content(uv + vec2f(cos(a), sin(a)) * radius / nsh.size).a);
+  for (var y = -reach; y <= reach; y++) {
+    for (var x = -reach; x <= reach; x++) {
+      let offset = vec2f(f32(x), f32(y));
+      let weight = F.weight(length(offset));
+      if (weight > peak) {
+        peak = max(peak, sample_content(uv + offset / nsh.size).a * weight);
+      }
+    }
   }
   return peak;
 }
@@ -628,38 +633,32 @@ fn F.under(c: vec4f, cover: f32) -> vec4f {
 }
 `;
 
-const OUTLINE_WGSL = `${RING_WGSL}
+const OUTLINE_WGSL = `${NEAR_WGSL}
+fn F.weight(distance: f32) -> f32 {
+  return clamp(U.width + 1.0 - distance, 0.0, 1.0);
+}
+
 fn F.run(uv: vec2f) -> vec4f {
   let c = sample_content(uv);
-  if (c.a >= 1.0) {
+  if (c.a >= 1.0 || U.width <= 0.0) {
     return c;
   }
-  var cover = 0.0;
-  if (U.width > 0.0) {
-    cover = c.a;
-  }
-  for (var r = U.width; r > 0.0 && cover < 1.0; r -= 2.0) {
-    cover = max(cover, F.ring(uv, r));
-  }
-  return F.under(c, cover);
+  return F.under(c, F.near(uv));
 }
 `;
 
-const EDGE_GLOW_WGSL = `${RING_WGSL}
+const EDGE_GLOW_WGSL = `${NEAR_WGSL}
+fn F.weight(distance: f32) -> f32 {
+  let left = max(1.0 - distance / U.width, 0.0);
+  return left * left;
+}
+
 fn F.run(uv: vec2f) -> vec4f {
   let c = sample_content(uv);
-  if (c.a >= 1.0) {
+  if (c.a >= 1.0 || U.width <= 0.0) {
     return c;
   }
-  var sum = 0.0;
-  var total = 0.0;
-  for (var i = 1; i <= i32(ceil(U.width)); i++) {
-    let r = min(f32(i), U.width);
-    let weight = U.width - r + 1.0;
-    sum += F.ring(uv, r) * weight;
-    total += weight;
-  }
-  return F.under(c, sum / max(total, 1.0));
+  return F.under(c, F.near(uv));
 }
 `;
 
