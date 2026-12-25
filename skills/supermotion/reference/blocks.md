@@ -85,6 +85,7 @@ Limits: `Icon` takes `path` or `svg` (no icon library is bundled). `ListReveal` 
 | `bg-rings` | `import { BgRings } from "./components/bg-rings"` | Full-frame expanding rings or a radar sweep: `variant? = ripple\|radar, loopFrames? = 180, theme?, durationInFrames?`. Frame `loopFrames` equals frame 0; `durationInFrames` adds a fade in and out. |
 | `bg-bokeh` | `import { BgBokeh } from "./components/bg-bokeh"` | Full-frame soft out-of-focus lights drifting: `loopFrames? = 240, theme?, durationInFrames?`. Frame `loopFrames` equals frame 0; `durationInFrames` adds a fade in and out. |
 | `kinetic-stack` | `import { KineticStack } from "./components/kinetic-stack"` | Words stack into a block, one per beat: `words` (1 to 8, at most 16 characters each), `everyFrames? = 12, theme?, durationInFrames?`. |
+| `spotlight-steps` | `import { SpotlightSteps } from "./components/spotlight-steps"` | Dims all but one area, then moves on: `areas` (1 to 8 of {x, y, width, height, label?}, fractions), `everyFrames? = 45` (above 12), `dim? = 0.72, theme?, durationInFrames?, children?`. |
 
 ### Sizes: `useUnit()`
 

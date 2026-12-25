@@ -570,3 +570,19 @@ fn kinetic_stack_adds_one_word_per_beat() {
     let (first, all) = (rows("10"), rows("58"));
     assert!(first.1 > first.0 && all.1 - all.0 > 2 * (first.1 - first.0), "{first:?} {all:?}");
 }
+
+#[test]
+fn spotlight_steps_lights_one_area_and_then_the_next() {
+    let dir = project_with(
+        "spotlight-steps",
+        "SpotlightSteps",
+        r##"<SpotlightSteps areas={[{ x: 0.1, y: 0.2, width: 0.2, height: 0.2 }, { x: 0.6, y: 0.6, width: 0.2, height: 0.2 }]} everyFrames={30}><View style={{ width: "100%", height: "100%", backgroundColor: "#ffffff" }} /></SpotlightSteps>"##,
+    );
+    let red = |frame: &str, x: usize, y: usize| rgba_of(&still(dir.path(), frame))[y * 640 + x][0];
+    let (first, second) = ((128, 108), (448, 252));
+    assert!(
+        red("25", first.0, first.1) > 240 && red("25", second.0, second.1) < 120,
+        "the first area is not the lit one"
+    );
+    assert!(red("55", first.0, first.1) < 120 && red("55", second.0, second.1) > 240, "the light did not move");
+}
