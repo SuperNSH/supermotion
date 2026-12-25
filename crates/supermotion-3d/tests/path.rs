@@ -561,6 +561,67 @@ fn denoise_brings_a_grainy_frame_closer_to_the_converged_one() -> Result<()> {
     Ok(())
 }
 
+fn mean_and_spread(image: &Image, channel: usize) -> (f32, f32) {
+    let (side, inner) = (image.width as usize, image.width as usize / 4..image.width as usize * 3 / 4);
+    let values: Vec<f32> = inner
+        .clone()
+        .flat_map(|y| inner.clone().map(move |x| (y * side + x) * 4 + channel))
+        .map(|at| f32::from(image.rgba[at]))
+        .collect();
+    let mean = values.iter().sum::<f32>() / values.len() as f32;
+    (mean, (values.iter().map(|value| (value - mean).powi(2)).sum::<f32>() / values.len() as f32).sqrt())
+}
+
+#[test]
+fn denoise_smooths_what_the_view_passes_through() -> Result<()> {
+    let faded = |opacity: f32| {
+        let mut material = lambert(0.8);
+        material.color.w = opacity;
+        material
+    };
+    let mut frosted = glass(0.0);
+    frosted.roughness = 0.5;
+    let cases = [("half", faded(0.5)), ("faint", faded(0.05)), ("clear", glass(0.0)), ("frosted", frosted)];
+    for (name, material) in cases {
+        for background in [None, Some(Vec4::new(0.05, 0.1, 0.4, 1.0))] {
+            let square = plane(8.0, Mat4::IDENTITY, material.clone())?;
+            let mut scene = under_sky(traced(vec![square], 32, 2), vec![Vec3::splat(0.8); 8], 4, 2)?;
+            scene.background = background;
+            let grainy = render(&scene, 64, 64, 4)?;
+            if let Some(settings) = &mut scene.path {
+                settings.denoise = true;
+            }
+            let smooth = render(&scene, 64, 64, 4)?;
+            assert_eq!(smooth, render(&scene, 64, 64, 1)?);
+            let channel = if background.is_some() { 0 } else { 3 };
+            let ((mean, before), (kept, after)) =
+                (mean_and_spread(&grainy, channel), mean_and_spread(&smooth, channel));
+            let what = format!("{name} over {background:?}: spread {before} to {after}, mean {mean} to {kept}");
+            assert!(before > 3.0 && after < before * 0.2, "{what}");
+            assert!((mean - kept).abs() < 3.0, "{what}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn denoise_leaves_the_edge_of_a_solid_shape_over_nothing_alone() -> Result<()> {
+    let square = plane(2.0, Mat4::from_rotation_z(0.3), lambert(0.8))?;
+    let mut scene = under_sky(traced(vec![square], 32, 2), vec![Vec3::ONE; 8], 4, 2)?;
+    let plain = render(&scene, 64, 64, 4)?;
+    if let Some(settings) = &mut scene.path {
+        settings.denoise = true;
+    }
+    let denoised = render(&scene, 64, 64, 4)?;
+    let edge = plain.rgba.iter().skip(3).step_by(4).filter(|&&alpha| alpha > 0 && alpha < 255).count();
+    assert!(edge > 50, "the edge crosses pixels: {edge}");
+    for (index, (a, b)) in plain.rgba.as_chunks::<4>().0.iter().zip(denoised.rgba.as_chunks::<4>().0).enumerate() {
+        assert_eq!(a[3], b[3], "coverage at {index}");
+        assert!(b[3] == 0 || a[0].abs_diff(b[0]) < 24, "light at {index}: {a:?} {b:?}");
+    }
+    Ok(())
+}
+
 #[test]
 fn denoise_keeps_a_noise_free_picture_on_a_surface() -> Result<()> {
     let checks: Vec<u8> = [255u8, 255, 255, 255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255, 255].to_vec();
