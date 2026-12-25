@@ -209,7 +209,7 @@ fn a_spec_that_cannot_be_simulated_says_why() {
         (json!({ "bodies": { "a": 1 } }), "bodies.a must be an object"),
         (
             json!({ "bodies": { "a": {} }, "gravty": 1 }),
-            "gravty is not a field; it takes gravity, stepsPerSecond, ground, bodies, events",
+            "gravty is not a field; it takes gravity, stepsPerSecond, ground, walls, plane, bodies, joints, events",
         ),
         (json!({ "bodies": {}, "gravity": [0, 1] }), "gravity must be [x, y, z], got [0,1]"),
         (json!({ "bodies": {}, "stepsPerSecond": 30 }), "stepsPerSecond must be a whole number from 60 to 960, got 30"),
@@ -224,7 +224,7 @@ fn a_spec_that_cannot_be_simulated_says_why() {
         (ball("positions", json!([])), "bodies.ball.positions is empty"),
         (ball("positions", json!([[0, 0]])), "bodies.ball.positions[0] must be [x, y, z], got [0,0]"),
         (ball("velocity", json!([[0, 0, 0], [0, 0, 0]])), "bodies.ball.velocity has 2 values for 1 bodies"),
-        (ball("type", json!("kinematic")), "bodies.ball.type must be dynamic or fixed, got \"kinematic\""),
+        (ball("type", json!("ghost")), "bodies.ball.type must be dynamic, fixed or kinematic, got \"ghost\""),
         (ball("density", json!(0)), "bodies.ball.density must be above 0, got 0"),
         (ball("friction", json!(-0.5)), "bodies.ball.friction must be 0 or more, got -0.5"),
         (ball("restitution", json!("a")), "bodies.ball.restitution must be 0 or more, got \"a\""),
@@ -413,4 +413,239 @@ mount(() => (
     let starts: Vec<f64> = plan.inputs.iter().map(|input| input.start_s).collect();
     assert_eq!(starts.len(), 1);
     close(starts[0] as f32, 22.0 / 30.0, 1e-6);
+}
+
+fn distance(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a.iter().zip(b).map(|(a, b)| (a - b) * (a - b)).sum::<f32>().sqrt()
+}
+
+fn pinned(body: Value, joint: Value, frames: u32) -> Arc<Bake> {
+    let mut joint = joint;
+    joint["a"] = json!("pivot");
+    joint["b"] = json!("arm");
+    physics(
+        json!({ "bodies": {
+            "pivot": { "shape": "sphere", "radius": 0.05, "positions": [0, 3, 0], "type": "fixed" },
+            "arm": body,
+        }, "joints": [joint] }),
+        frames,
+    )
+}
+
+fn bar() -> Value {
+    json!({ "shape": "box", "size": [1, 0.1, 0.1], "positions": [0.5, 3, 0] })
+}
+
+fn angle(bake: &Bake, frame: u32) -> f32 {
+    let at = position(bake, "arm", 0, frame);
+    (at[1] - 3.0).atan2(at[0]).to_degrees()
+}
+
+#[test]
+fn a_pendulum_keeps_its_length() {
+    let bob = json!({ "shape": "sphere", "radius": 0.1, "positions": [1, 3, 0] });
+    let bake = pinned(bob, json!({ "type": "ball", "anchorB": [-1, 0, 0] }), 90);
+    for frame in 0..90 {
+        close(distance(position(&bake, "arm", 0, frame), [0.0, 3.0, 0.0]), 1.0, 0.02);
+    }
+    assert!(position(&bake, "arm", 0, 15)[1] < 2.5);
+}
+
+#[test]
+fn a_hinge_turns_about_its_axis_and_stays_in_its_limits() {
+    let bake = pinned(bar(), json!({ "type": "hinge", "anchorB": [-0.5, 0, 0], "limits": [-30, 30] }), 60);
+    for frame in 0..60 {
+        let at = angle(&bake, frame);
+        assert!((-32.0..=1.0).contains(&at), "{at} at {frame}");
+        close(position(&bake, "arm", 0, frame)[2], 0.0, 0.001);
+    }
+    close(angle(&bake, 59), -30.0, 1.5);
+}
+
+#[test]
+fn a_motor_reaches_its_speed() {
+    let bake = pinned(bar(), json!({ "type": "hinge", "anchorB": [-0.5, 0, 0], "motor": { "speed": 90 } }), 61);
+    close(angle(&bake, 60) - angle(&bake, 30), 90.0, 3.0);
+}
+
+#[test]
+fn a_slider_moves_along_its_axis_between_its_limits() {
+    let bake = pinned(
+        json!({ "shape": "box", "size": [0.2, 0.2, 0.2], "positions": [0, 3, 0] }),
+        json!({ "type": "slider", "axis": [1, 0, 0], "limits": [-1, 2], "motor": { "speed": 1 } }),
+        121,
+    );
+    close(position(&bake, "arm", 0, 30)[0], 1.0, 0.1);
+    close(position(&bake, "arm", 0, 120)[0], 2.0, 0.05);
+    close(position(&bake, "arm", 0, 120)[1], 3.0, 0.01);
+}
+
+#[test]
+fn fixed_rope_and_spring_joints_hold_as_named() {
+    let welded = pinned(bar(), json!({ "type": "fixed", "anchorB": [-0.5, 0, 0] }), 45);
+    close(angle(&welded, 44), 0.0, 1.0);
+    let bob = || json!({ "shape": "sphere", "radius": 0.1, "positions": [0, 2.5, 0] });
+    let roped = pinned(bob(), json!({ "type": "rope", "length": 1.5 }), 90);
+    let lowest = (0..90).map(|frame| position(&roped, "arm", 0, frame)[1]).fold(f32::MAX, f32::min);
+    assert!((1.4..1.6).contains(&lowest), "{lowest}");
+    let held = pinned(bob(), json!({ "type": "rope" }), 45);
+    close(position(&held, "arm", 0, 44)[1], 2.5, 0.05);
+    let mut heavy = bob();
+    heavy["density"] = json!(1000);
+    let sprung = pinned(heavy, json!({ "type": "spring", "stiffness": 20, "damping": 0 }), 90);
+    let ys: Vec<f32> = (0..90).map(|frame| position(&sprung, "arm", 0, frame)[1]).collect();
+    assert!(ys.iter().any(|y| *y < 2.3) && ys.windows(2).any(|pair| pair[1] > pair[0]), "{ys:?}");
+}
+
+#[test]
+fn a_joint_waits_until_both_bodies_have_started() {
+    let bob = json!({ "shape": "sphere", "radius": 0.1, "positions": [1, 3, 0], "start": 30 });
+    let bake = pinned(bob, json!({ "type": "ball", "anchorB": [-1, 0, 0] }), 60);
+    close(distance(position(&bake, "arm", 0, 59), [0.0, 3.0, 0.0]), 1.0, 0.02);
+}
+
+#[test]
+fn a_kinematic_pusher_follows_its_path_and_moves_a_box() {
+    let bake = physics(
+        json!({ "ground": true, "bodies": {
+            "pusher": { "shape": "box", "size": [0.4, 1, 1], "type": "kinematic", "path": [
+                { "frame": 0, "position": [-2, 0.5, 0] },
+                { "frame": 30, "position": [1, 0.5, 0], "rotation": [0, 0, 0] },
+            ] },
+            "crate": { "shape": "box", "size": [0.5, 0.5, 0.5], "positions": [0, 0.25, 0] },
+        }}),
+        45,
+    );
+    close(position(&bake, "pusher", 0, 15)[0], -0.5, 0.01);
+    close(position(&bake, "pusher", 0, 44)[0], 1.0, 0.001);
+    assert!(position(&bake, "crate", 0, 30)[0] > 1.4, "{:?}", position(&bake, "crate", 0, 30));
+    assert!(!bake.events().is_empty());
+}
+
+#[test]
+fn walls_keep_a_body_in() {
+    let end = |walls: Value| {
+        let bake = physics(
+            json!({ "gravity": [0, 0, 0], "walls": walls, "bodies": { "a": {
+                "shape": "sphere", "radius": 0.2, "positions": [0, 0, 0], "velocity": [5, 0, -5] } } }),
+            60,
+        );
+        position(&bake, "a", 0, 59)
+    };
+    let held = end(json!({ "x": [-1, 1], "z": [-2, 2] }));
+    assert!(held[0].abs() <= 0.81 && held[2].abs() <= 1.81, "{held:?}");
+    assert!(end(json!(false))[0] > 9.0);
+}
+
+fn flat(spec: Value, frames: u32) -> Arc<Bake> {
+    let mut spec = spec;
+    spec["plane"] = json!({ "pixelsPerMetre": 100 });
+    physics(spec, frames)
+}
+
+fn row(bake: &Bake, name: &str, item: u32, frame: u32) -> [f32; 3] {
+    let track = bake.track(name).expect("a track");
+    let mut row = [0.0; 3];
+    assert!(bake.values(track, item, f64::from(frame), &mut row), "{name} is not x, y, angle");
+    row
+}
+
+#[test]
+fn flat_positions_round_trip_in_pixels_and_fall_down_the_screen() {
+    let bake = flat(
+        json!({ "walls": { "y": [0, 720] }, "bodies": {
+            "pin": { "shape": "box", "size": [100, 50], "positions": [640, 360], "rotations": 30, "type": "fixed" },
+            "block": { "shape": "box", "size": [100, 50], "positions": [[100, 100]] },
+            "disc": { "shape": "sphere", "radius": 40, "positions": [300, 100], "spin": 400 },
+        }}),
+        90,
+    );
+    for (actual, expected) in row(&bake, "pin", 0, 89).into_iter().zip([640.0, 360.0, 30.0]) {
+        close(actual, expected, 0.01);
+    }
+    assert_eq!(row(&bake, "block", 0, 0), [100.0, 100.0, 0.0]);
+    assert!(row(&bake, "block", 0, 10)[1] > 120.0);
+    close(row(&bake, "block", 0, 89)[1], 695.0, 1.5);
+    close(row(&bake, "disc", 0, 89)[1], 680.0, 1.5);
+    let turned = row(&bake, "disc", 0, 3)[2];
+    close(turned, 40.0, 2.0);
+    assert!(row(&bake, "disc", 0, 30)[2] > 360.0, "the angle keeps counting past a full turn");
+    assert!(bake.events().iter().all(|event| event.position[2] == 0.0 && event.position[1] > 600.0));
+}
+
+#[test]
+fn a_flat_hinge_turns_clockwise_for_a_positive_motor() {
+    let bake = flat(
+        json!({ "gravity": [0, 0, 0], "bodies": {
+            "pivot": { "shape": "sphere", "radius": 5, "positions": [200, 200], "type": "fixed" },
+            "arm": { "shape": "box", "size": [100, 10], "positions": [250, 200] },
+        }, "joints": [{ "type": "hinge", "a": "pivot", "b": "arm", "anchorB": [-50, 0],
+                        "motor": { "speed": 90 } }] }),
+        31,
+    );
+    let [x, y, angle] = row(&bake, "arm", 0, 30);
+    assert!(y > 230.0 && x < 240.0, "{x} {y}");
+    close(angle, 90.0, 5.0);
+}
+
+#[test]
+fn joints_walls_paths_and_flat_mode_say_what_is_wrong() {
+    let two = |joint: Value| {
+        json!({ "bodies": {
+            "a": { "shape": "sphere", "radius": 1, "positions": [0, 0, 0] },
+            "row": { "shape": "sphere", "radius": 1, "positions": [[0, 3, 0], [0, 6, 0]] },
+        }, "joints": [joint] })
+    };
+    let with = |field: &str, value: Value| {
+        let mut joint = json!({ "type": "hinge", "a": "a", "b": "row[0]" });
+        joint[field] = value;
+        two(joint)
+    };
+    let walker = |body: Value| json!({ "bodies": { "w": body } });
+    let plane = |body: Value| json!({ "plane": { "pixelsPerMetre": 100 }, "bodies": { "a": body } });
+    let ball = json!({ "shape": "sphere", "radius": 1, "positions": [0, 0, 0] });
+    for (mut spec, message) in [
+        (with("b", json!("arm")), "joint 0 names body \"arm\", which does not exist"),
+        (with("b", json!("row[2]")), "joint 0 names body \"row[2]\", which does not exist"),
+        (with("b", json!("row")), "joint 0 names \"row\", which is 2 bodies; name one, such as row[0]"),
+        (with("b", json!("a[0]")), "joint 0 joins a[0] to itself"),
+        (with("type", json!("glue")), "joint 0.type must be hinge, ball, fixed, slider, rope or spring, got \"glue\""),
+        (with("length", json!(2)), "joint 0.length is not a field of a hinge"),
+        (with("limits", json!([3, 1])), "joint 0.limits must be [min, max], got [3,1]"),
+        (with("axis", json!([0, 0, 0])), "joint 0.axis must be a direction, got [0,0,0]"),
+        (with("motor", json!({})), "joint 0.motor.speed is missing"),
+        (
+            json!({ "walls": true, "bodies": { "a": ball } }),
+            "walls must be false or an object with x and z as [min, max], got true",
+        ),
+        (json!({ "walls": { "x": [1, 1] }, "bodies": { "a": ball } }), "walls.x must be [min, max], got [1,1]"),
+        (walker(json!({ "shape": "sphere", "radius": 1, "type": "kinematic" })), "bodies.w.path is missing"),
+        (
+            walker(json!({ "shape": "sphere", "radius": 1, "type": "kinematic", "positions": [0, 0, 0], "path": [] })),
+            "bodies.w.positions is not a field of a kinematic body; its path places it",
+        ),
+        (
+            walker(json!({ "shape": "sphere", "radius": 1, "type": "kinematic", "path": [
+                { "frame": 3, "position": [0, 0, 0] }, { "frame": 3, "position": [0, 0, 0] }] })),
+            "bodies.w.path[1].frame must be above the one before, got 3",
+        ),
+        (
+            walker(json!({ "shape": "sphere", "radius": 1, "positions": [0, 0, 0], "path": [] })),
+            "bodies.w.path is only for a kinematic body",
+        ),
+        (
+            plane(json!({ "shape": "cone", "radius": 1, "height": 1, "positions": [0, 0] })),
+            "bodies.a.shape must be box, sphere, capsule or hull in a flat scene, got \"cone\"",
+        ),
+        (plane(ball.clone()), "bodies.a.positions must be [x, y], got [0,0,0]"),
+        (
+            json!({ "plane": { "pixelsPerMetre": 100 }, "ground": true, "bodies": { "a": ball } }),
+            "ground is at y = 0, the top of a flat scene; give walls a y instead",
+        ),
+        (json!({ "plane": {}, "bodies": { "a": ball } }), "plane.pixelsPerMetre is missing"),
+    ] {
+        spec["kind"] = json!("physics");
+        let error = bake(&spec, 30.0, 4).expect_err(message).to_string();
+        assert_eq!(error, format!("ERR_MOTION_INVALID: physics: {message}"));
+    }
 }

@@ -1,8 +1,7 @@
 use rapier3d::{
-    dynamics::{RigidBodyBuilder, RigidBodyHandle, RigidBodyType},
+    dynamics::RigidBodyType,
     geometry::{ColliderBuilder, SharedShape},
-    math::{Pose, Rotation, Vector},
-    pipeline::{ActiveEvents, PhysicsWorld},
+    math::{Pose, Vector},
 };
 use serde_json::{Map, Value};
 use supermotion_3d::bake::{BakeData, MAX_BYTES, TrackData, Values, blend};
@@ -11,12 +10,24 @@ use super::{Job, Kind};
 use crate::Error;
 
 mod events;
+#[cfg(test)]
+mod flat_tests;
+mod joints;
+mod path;
+mod sim;
+mod space;
+
+use joints::Joint;
+use path::Path;
+use sim::Sim;
+use space::Space;
 
 pub(super) const KIND: Kind = Kind { name: "physics", version: 1, inputs: |_| Vec::new(), run };
 
 const MAX_BODIES: usize = 10_000;
-const SCENE_FIELDS: [&str; 6] = ["kind", "gravity", "stepsPerSecond", "ground", "bodies", "events"];
-const BODY_FIELDS: [&str; 11] = [
+const SCENE_FIELDS: [&str; 9] =
+    ["kind", "gravity", "stepsPerSecond", "ground", "walls", "plane", "bodies", "joints", "events"];
+const BODY_FIELDS: [&str; 12] = [
     "shape",
     "type",
     "positions",
@@ -28,12 +39,17 @@ const BODY_FIELDS: [&str; 11] = [
     "restitution",
     "start",
     "ccd",
+    "path",
 ];
+const PLACED_BY_PATH: [&str; 4] = ["positions", "rotations", "velocity", "spin"];
 
 struct Scene {
     gravity: Vector,
     rate: u32,
     ground: bool,
+    walls: Vec<ColliderBuilder>,
+    space: Space,
+    joints: Vec<Joint>,
     groups: Vec<Group>,
     events: events::Settings,
 }
@@ -47,6 +63,8 @@ struct Group {
     friction: f32,
     restitution: f32,
     ccd: bool,
+    disc: Option<f32>,
+    path: Option<Path>,
     bodies: Vec<Body>,
 }
 
@@ -58,6 +76,7 @@ impl Group {
 
 struct Body {
     pose: Pose,
+    degrees: Vector,
     velocity: Vector,
     spin: Vector,
     start: u32,
@@ -70,7 +89,8 @@ fn refused(why: String) -> Error {
 fn run(job: &Job) -> Result<BakeData, Error> {
     let scene = scene(job.spec)?;
     let count: usize = scene.groups.iter().map(|group| group.bodies.len()).sum();
-    if count as u64 * u64::from(job.frames) * 7 * 4 > MAX_BYTES as u64 {
+    let channels = scene.space.channels();
+    if count as u64 * u64::from(job.frames) * u64::from(channels) * 4 > MAX_BYTES as u64 {
         return Err(refused(format!(
             "{count} bodies over {} frames is over the {} MiB limit: lower the count or the duration",
             job.frames,
@@ -78,19 +98,30 @@ fn run(job: &Job) -> Result<BakeData, Error> {
         )));
     }
     let (poses, contacts) = simulate(&scene, job)?;
-    let events = contacts.events(&scene.events, scene.rate, job.fps, job.frames);
+    let mut events = contacts.events(&scene.events, scene.rate, job.fps, job.frames);
+    for event in &mut events {
+        event.position = scene.space.event_position(event.position);
+    }
     let mut tracks = Vec::new();
     let mut first = 0;
     for group in &scene.groups {
         let items = group.bodies.len();
-        let values = poses.chunks(count).flat_map(|frame| &frame[first..first + items]).flatten().copied().collect();
+        let values = poses
+            .chunks(count)
+            .flat_map(|frame| &frame[first..first + items])
+            .flat_map(|record| &record[..channels as usize])
+            .copied()
+            .collect();
         let late = group.bodies.iter().any(|body| body.start > 0);
         tracks.push(TrackData {
             name: group.name.clone(),
             items: items as u32,
-            values: Values::Pose(values),
+            values: match scene.space.plane {
+                Some(_) => Values::Scalar { channels, values },
+                None => Values::Pose(values),
+            },
             names: group.names().collect(),
-            scale: group.scale.map(|scale| vec![scale; items]),
+            scale: group.scale.filter(|_| scene.space.plane.is_none()).map(|scale| vec![scale; items]),
             start: late.then(|| group.bodies.iter().map(|body| body.start).collect()),
         });
         first += items;
@@ -106,85 +137,39 @@ fn run(job: &Job) -> Result<BakeData, Error> {
     })
 }
 
-fn values_of(pose: &Pose) -> [f32; 7] {
-    let (at, turn) = (pose.translation, pose.rotation);
-    [at.x, at.y, at.z, turn.x, turn.y, turn.z, turn.w]
-}
-
 fn simulate(scene: &Scene, job: &Job) -> Result<(Vec<[f32; 7]>, events::Contacts), Error> {
-    let mut contacts = events::Contacts::default();
-    let mut world = PhysicsWorld::new();
-    world.gravity = scene.gravity;
-    world.integration_parameters.dt = 1.0 / scene.rate as f32;
-    if scene.ground {
-        world.insert_collider(ColliderBuilder::new(SharedShape::halfspace(Vector::Y)), None);
-    }
-    let bodies: Vec<(&Group, usize, &Body)> = scene
-        .groups
-        .iter()
-        .flat_map(|group| group.bodies.iter().enumerate().map(move |(item, body)| (group, item, body)))
-        .collect();
-    let rate = f64::from(scene.rate);
-    let mut waiting: Vec<(u64, usize)> = bodies
-        .iter()
-        .enumerate()
-        .map(|(index, (_, _, body))| ((f64::from(body.start) * rate / job.fps).floor() as u64, index))
-        .collect();
-    waiting.sort_unstable();
-    let mut waiting = waiting.into_iter().peekable();
-    let mut live: Vec<(usize, RigidBodyHandle)> = Vec::new();
-    let mut now: Vec<[f32; 7]> = bodies.iter().map(|(_, _, body)| values_of(&body.pose)).collect();
+    let mut sim = Sim::new(scene, job.fps);
+    let space = scene.space;
+    let mut now: Vec<[f32; 7]> =
+        sim.bodies.iter().map(|(_, _, body)| space.first_record(&body.pose, body.degrees)).collect();
     let mut before = now.clone();
-    let mut step = 0u64;
-    let mut poses = Vec::with_capacity(bodies.len() * job.frames as usize);
+    let rate = f64::from(scene.rate);
+    let mut records = Vec::with_capacity(now.len() * job.frames as usize);
     for frame in 0..job.frames {
         let at = f64::from(frame) * rate / job.fps;
-        while step < at.ceil() as u64 {
+        while sim.step < at.ceil() as u64 {
             if (job.cancelled)() {
                 return Err(Error::Cancelled);
             }
-            while let Some((_, index)) = waiting.next_if(|(due, _)| *due <= step) {
-                let (group, _, body) = bodies[index];
-                let builder = RigidBodyBuilder::new(group.kind)
-                    .pose(body.pose)
-                    .linvel(body.velocity)
-                    .angvel(body.spin)
-                    .ccd_enabled(group.ccd);
-                let collider = ColliderBuilder::new(group.shape.clone())
-                    .density(group.density)
-                    .friction(group.friction)
-                    .restitution(group.restitution)
-                    .user_data(index as u128 + 1)
-                    .active_events(ActiveEvents::COLLISION_EVENTS);
-                live.push((index, world.insert(builder, collider).0));
-            }
             before.copy_from_slice(&now);
-            contacts.at_step(step);
-            world.step_with_events(&(), &contacts);
-            step += 1;
-            let lost = world.quarantine().bodies();
-            for &(index, handle) in &live {
-                let values = values_of(world.bodies[handle].position());
-                if lost.contains(&handle) || !values.iter().all(|value| value.is_finite()) {
-                    let (group, item, _) = bodies[index];
-                    return Err(refused(format!(
-                        "body {}[{item}] left the finite range at {:.1} s; lower the speed or raise stepsPerSecond",
-                        group.name,
-                        step as f64 / rate
-                    )));
-                }
-                now[index] = values;
+            sim.advance()?;
+            for found in sim.poses() {
+                let (index, pose) = found?;
+                now[index] = space.record(&pose, &now[index]);
             }
         }
-        let past = step as f64 - at;
-        if past > 0.0 && step > 0 {
+        let past = sim.step as f64 - at;
+        if past > 0.0 && sim.step > 0 {
             let t = (1.0 - past) as f32;
-            poses.extend(before.iter().zip(&now).map(|(a, b)| blend(*a, *b, t)));
+            records.extend(before.iter().zip(&now).map(|(a, b)| match space.plane {
+                Some(_) => std::array::from_fn(|channel| a[channel] + (b[channel] - a[channel]) * t),
+                None => blend(*a, *b, t),
+            }));
         } else {
-            poses.extend_from_slice(&now);
+            records.extend_from_slice(&now);
         }
     }
-    Ok((poses, contacts))
+    Ok((records, sim.contacts))
 }
 
 fn scene(spec: &Value) -> Result<Scene, Error> {
@@ -205,6 +190,11 @@ fn scene(spec: &Value) -> Result<Scene, Error> {
         None => 240,
     };
     let ground = flag(fields, "ground", "ground")?;
+    let space = Space::new(fields.get("plane"))?;
+    if ground && space.plane.is_some() {
+        return Err(refused("ground is at y = 0, the top of a flat scene; give walls a y instead".to_owned()));
+    }
+    let walls = space.walls(fields.get("walls"))?;
     let listed = match fields.get("bodies") {
         Some(Value::Object(listed)) => listed,
         Some(_) => return Err(refused("bodies must be an object of body groups".to_owned())),
@@ -218,7 +208,7 @@ fn scene(spec: &Value) -> Result<Scene, Error> {
     let mut groups = Vec::new();
     let mut count = 0;
     for name in names {
-        let group = group(name, &listed[name])?;
+        let group = group(name, &listed[name], space)?;
         count += group.bodies.len();
         groups.push(group);
     }
@@ -226,14 +216,18 @@ fn scene(spec: &Value) -> Result<Scene, Error> {
         return Err(refused(format!("{count} bodies; the limit is {MAX_BODIES}")));
     }
     let events = events::settings(fields.get("events"))?;
-    Ok(Scene { gravity, rate, ground, groups, events })
+    let joints = joints::joints(fields.get("joints"), &groups, space)?;
+    Ok(Scene { gravity, rate, ground, walls, space, joints, groups, events })
 }
 
-fn group(name: &str, value: &Value) -> Result<Group, Error> {
+fn group(name: &str, value: &Value, space: Space) -> Result<Group, Error> {
     let at = format!("bodies.{name}");
     let fields = value.as_object().ok_or_else(|| refused(format!("{at} must be an object")))?;
     let shape_name = fields.get("shape").unwrap_or(&Value::Null);
-    let (shape, scale, own) = shape(&at, shape_name, fields)?;
+    let (shape, scale, own) = match space.plane {
+        Some(_) => flat_shape(&at, shape_name, fields, space)?,
+        None => shape(&at, shape_name, fields)?,
+    };
     if let Some(field) =
         fields.keys().find(|field| !BODY_FIELDS.contains(&field.as_str()) && !own.contains(&field.as_str()))
     {
@@ -245,8 +239,19 @@ fn group(name: &str, value: &Value) -> Result<Group, Error> {
         Some(value) => match value.as_str() {
             Some("dynamic") => RigidBodyType::Dynamic,
             Some("fixed") => RigidBodyType::Fixed,
-            _ => return Err(refused(format!("{at}.type must be dynamic or fixed, got {value}"))),
+            Some("kinematic") => RigidBodyType::KinematicPositionBased,
+            _ => return Err(refused(format!("{at}.type must be dynamic, fixed or kinematic, got {value}"))),
         },
+    };
+    let path = if kind == RigidBodyType::KinematicPositionBased {
+        if let Some(field) = PLACED_BY_PATH.iter().find(|field| fields.contains_key(**field)) {
+            return Err(refused(format!("{at}.{field} is not a field of a kinematic body; its path places it")));
+        }
+        Some(Path::new(&format!("{at}.path"), fields.get("path"), space)?)
+    } else if fields.contains_key("path") {
+        return Err(refused(format!("{at}.path is only for a kinematic body")));
+    } else {
+        None
     };
     let amount = |field: &str, default: f32| match fields.get(field) {
         None => Ok(default),
@@ -266,7 +271,15 @@ fn group(name: &str, value: &Value) -> Result<Group, Error> {
         friction: amount("friction", 0.5)?,
         restitution: amount("restitution", 0.0)?,
         ccd: flag(fields, "ccd", &format!("{at}.ccd"))?,
-        bodies: bodies(&at, fields)?,
+        disc: match (space.plane, shape_name.as_str()) {
+            (Some(_), Some("sphere")) => Some(space.length(above_zero(&format!("{at}.radius"), fields.get("radius"))?)),
+            _ => None,
+        },
+        bodies: match &path {
+            Some(path) => vec![driven(&at, path, fields)?],
+            None => bodies(&at, fields, space)?,
+        },
+        path,
     })
 }
 
@@ -312,7 +325,62 @@ fn shape(at: &str, name: &Value, fields: &Map<String, Value>) -> Result<Shaped, 
     })
 }
 
-fn bodies(at: &str, fields: &Map<String, Value>) -> Result<Vec<Body>, Error> {
+fn flat_shape(at: &str, name: &Value, fields: &Map<String, Value>, space: Space) -> Result<Shaped, Error> {
+    let length =
+        |field: &str| above_zero(&format!("{at}.{field}"), fields.get(field)).map(|length| space.length(length));
+    Ok(match name.as_str() {
+        Some("box") => {
+            let value = fields.get("size").ok_or_else(|| refused(format!("{at}.size is missing")))?;
+            let [width, height] = space::range(value)
+                .filter(|size| size.iter().all(|side| *side > 0.0))
+                .ok_or_else(|| refused(format!("{at}.size must be two numbers above 0, got {value}")))?
+                .map(|side| space.length(side));
+            (SharedShape::cuboid(width / 2.0, height / 2.0, space::HALF_DEPTH), None, &["size"])
+        }
+        Some("sphere") => (SharedShape::ball(length("radius")?), None, &["radius"]),
+        Some("capsule") => {
+            (SharedShape::capsule_y(length("height")? / 2.0, length("radius")?), None, &["radius", "height"])
+        }
+        Some("hull") => {
+            let value = fields.get("points").ok_or_else(|| refused(format!("{at}.points is missing")))?;
+            let points: Option<Vec<Vector>> =
+                value.as_array().and_then(|points| points.iter().map(|point| space.point(point)).collect());
+            let points = points.ok_or_else(|| refused(format!("{at}.points must be a list of [x, y]")))?;
+            let extruded: Vec<Vector> = [-space::HALF_DEPTH, space::HALF_DEPTH]
+                .into_iter()
+                .flat_map(|z| points.iter().map(move |point| Vector::new(point.x, point.y, z)))
+                .collect();
+            let hull = (points.len() >= 3)
+                .then(|| SharedShape::convex_hull(&extruded))
+                .flatten()
+                .filter(|hull| hull.mass_properties(1.0).mass() > 0.0)
+                .ok_or_else(|| refused(format!("{at}.points do not enclose an area")))?;
+            (hull, None, &["points"])
+        }
+        _ => {
+            return Err(refused(format!(
+                "{at}.shape must be box, sphere, capsule or hull in a flat scene, got {name}"
+            )));
+        }
+    })
+}
+
+fn driven(at: &str, path: &Path, fields: &Map<String, Value>) -> Result<Body, Error> {
+    let start = match fields.get("start") {
+        None => 0,
+        Some(value) => {
+            frame(value).ok_or_else(|| refused(format!("{at}.start must be a whole frame from 0, got {value}")))?
+        }
+    };
+    let (pose, degrees) = path.at(f64::from(start));
+    Ok(Body { pose, degrees, velocity: Vector::ZERO, spin: Vector::ZERO, start })
+}
+
+fn frame(value: &Value) -> Option<u32> {
+    value.as_u64().and_then(|frame| u32::try_from(frame).ok())
+}
+
+fn bodies(at: &str, fields: &Map<String, Value>, space: Space) -> Result<Vec<Body>, Error> {
     let at_field = |field: &str| format!("{at}.{field}");
     let value = fields.get("positions").filter(|value| !value.is_null());
     let value = value.ok_or_else(|| refused(format!("{} is missing", at_field("positions"))))?;
@@ -320,25 +388,27 @@ fn bodies(at: &str, fields: &Map<String, Value>) -> Result<Vec<Body>, Error> {
     if count == 0 {
         return Err(refused(format!("{} is empty", at_field("positions"))));
     }
-    let triples = |field: &str| per_body(at_field(field), fields.get(field), count, true, "be [x, y, z]", vector);
-    let positions = per_body(at_field("positions"), Some(value), count, true, "be [x, y, z]", vector)?;
-    let rotations = triples("rotations")?;
-    let velocities = triples("velocity")?;
-    let spins = triples("spin")?;
-    let starts = per_body(at_field("start"), fields.get("start"), count, false, "be a whole frame from 0", |value| {
-        value.as_u64().and_then(|frame| u32::try_from(frame).ok())
-    })?;
+    let point = space.shape_of_a_point();
+    let points = |field: &str| {
+        per_body(at_field(field), fields.get(field), count, true, &format!("be {point}"), |value| space.point(value))
+    };
+    let angles = |field: &str| {
+        let must = if space.plane.is_some() { "be degrees" } else { "be [x, y, z]" };
+        let read = |value: &Value| space.angles(value);
+        per_body(at_field(field), fields.get(field), count, space.angles_are_lists(), must, read)
+    };
+    let positions = points("positions")?;
+    let rotations = angles("rotations")?;
+    let velocities = points("velocity")?;
+    let spins = angles("spin")?;
+    let starts = per_body(at_field("start"), fields.get("start"), count, false, "be a whole frame from 0", frame)?;
     Ok((0..count)
-        .map(|item| {
-            let [x, y, z] = rotations[item].to_array().map(f32::to_radians);
-            // why: the order Mesh's rotation prop uses, so a baked body and a placed mesh turn alike.
-            let turn = Rotation::from_rotation_y(y) * Rotation::from_rotation_x(x) * Rotation::from_rotation_z(z);
-            Body {
-                pose: Pose::from_parts(positions[item], turn),
-                velocity: velocities[item],
-                spin: Vector::from_array(spins[item].to_array().map(f32::to_radians)),
-                start: starts[item],
-            }
+        .map(|item| Body {
+            pose: Pose::from_parts(positions[item], space::turn(rotations[item])),
+            degrees: rotations[item],
+            velocity: velocities[item],
+            spin: Vector::from_array(spins[item].to_array().map(f32::to_radians)),
+            start: starts[item],
         })
         .collect())
 }

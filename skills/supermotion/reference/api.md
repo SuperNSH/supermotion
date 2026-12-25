@@ -124,13 +124,32 @@ Units are metres and seconds, y is up. Each body group is one pose track with th
 | `gravity` | `[0, -9.81, 0]` | |
 | `stepsPerSecond` | 240 | 60 to 960. Independent of fps: 30 and 60 fps show the same motion. |
 | `ground` | false | A floor at y = 0. |
+| `walls` | false | `{ x: [min, max], z: [min, max] }`: a wall at each bound, endless in the other directions. |
 | `bodies.*.shape` | | `box` (`size`), `sphere` (`radius`), `capsule`, `cylinder`, `cone` (`radius`, `height`), `hull` (`points`). |
-| `type` | `dynamic` | Or `fixed`. |
+| `type` | `dynamic` | Or `fixed`, or `kinematic`: one body that follows `path` and pushes others without being pushed. |
+| `path` | | Kinematic only, instead of `positions`, `rotations`, `velocity` and `spin`: `[{ frame, position, rotation? }]`, blended linearly and held at both ends. |
+| `joints` | `[]` | Ties between two bodies (below), 10,000 at most. |
 | `positions` | required | One `[x, y, z]` or one per body. 10,000 bodies in all. |
 | `rotations`, `velocity`, `spin` | 0 | Degrees as in `Mesh`, m/s, degrees per second. One value or one per body. The solver caps speed at 400 m/s. |
 | `density`, `friction`, `restitution` | 1, 0.5, 0 | Where two surfaces touch, their values are averaged; the floor has 0.5 and 0. |
 | `start` | 0 | A frame, or one per body. Until then the body is neither in the world nor drawn. |
 | `ccd` | false | For fast or thin bodies that pass through other moving ones. |
+
+A joint is `{ type, a, b, anchorA?, anchorB? }`. `a` and `b` are body names (`"ball"`, or `"blocks[3]"` for one of several) and the anchors are points from each body's centre, in its own frame. It is made when both bodies have started.
+
+| `type` | Extra fields | Notes |
+|---|---|---|
+| `hinge` | `axis` ([0, 0, 1]), `limits`, `motor` | Limits and `motor.speed` are degrees and degrees per second, counted from the starting pose. |
+| `slider` | `axis` ([1, 0, 0]), `limits`, `motor` | Metres and m/s along the axis. |
+| `ball`, `fixed` | | |
+| `rope` | `length` | At most this far apart; the starting distance by default. |
+| `spring` | `length`, `stiffness` (100 N/m), `damping` (1) | `length` is the resting length, the starting distance by default. |
+
+`motor` is `{ speed, maxForce? }`. Bodies joined by `rope` or `spring` still collide with each other; the others do not.
+
+With `plane: { pixelsPerMetre }` the scene is flat and written in composition pixels, y down: `positions`, `velocity`, anchors and `walls: { x, y }` are `[x, y]`, `rotations` and `spin` are one clockwise angle in degrees, shapes are `box` (`size: [w, h]`), `sphere` (a disc), `capsule` and `hull`, and `gravity` stays in m/s² with y up. `ground` is refused: use a `walls.y` bound. Each body group is saved as one `[x, y, angle]` row per body; no TSX call reads those rows yet, only the events do.
+
+`examples/features/physics.tsx` has dominoes, a Newton's cradle and falling letter blocks.
 
 A `hit` event is the first touch of two things, at least one of them a body. `strength` is their closing speed just before contact in m/s, `a` and `b` are item names (`b` is null for the floor), and `frame` plus `sub` is when they touch. Tune them with `events: { minStrength, limit, cooldownFrames }`: 0.5 m/s, the 500 strongest (20,000 at most) and 6 frames between two hits of the same pair.
 
