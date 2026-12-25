@@ -3,6 +3,7 @@ mod apple;
 mod biquad;
 mod decode;
 mod duck;
+mod effects;
 mod encoder;
 mod error;
 mod ffmpeg;
@@ -36,6 +37,7 @@ pub use decode::{
     VideoSource, probe_shape, probe_source, read_ffmpeg,
 };
 pub use duck::{ActiveClip, Duck, LoopCurve, active_clips, source_seconds};
+pub use effects::{Compress, EFFECTS_VERSION, Effects, EqBand, EqKind, Reverb, effected_wav};
 pub use encoder::{Backend, Encoder, EncoderCancel, check_backend};
 pub use error::{MediaError, code};
 pub use ffmpeg::{

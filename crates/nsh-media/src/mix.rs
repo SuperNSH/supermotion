@@ -1,5 +1,6 @@
 use std::{
     f64::consts::{FRAC_1_SQRT_2, PI},
+    ffi::OsString,
     path::{Path, PathBuf},
 };
 
@@ -8,11 +9,13 @@ use symphonia::core::audio::Channels;
 #[cfg(test)]
 use crate::Duck;
 use crate::{
-    AudioInput, LoopCurve, MediaError, USER_LOG_TARGET,
+    AudioInput, DecoderKill, LoopCurve, MAX_DECODE_SECONDS, MediaError, USER_LOG_TARGET,
     biquad::{Coefficients, StereoBiquad},
     duck::{Ducker, ducker_for, voice_spans},
+    ffmpeg_installed,
     loudness::{LoudnessMeasure, Meter, silent_mix},
     master::{Limiter, MASTER_RATE, declick},
+    read_ffmpeg,
     sound::{Packet, PacketDecoder, audio_failure},
     stretch::Stretch,
 };
@@ -438,6 +441,42 @@ impl Source {
             Self::Apple(source) => source.seconds,
         }
     }
+}
+
+/// A whole stream at the mix rate with its own levels, and whether it is mono.
+pub(crate) fn decode_whole(path: &Path, stream: usize) -> Result<(Vec<[f64; 2]>, bool), MediaError> {
+    decode_source(path, stream).or_else(|error| {
+        if matches!(error, MediaError::Io { .. }) || !ffmpeg_installed() {
+            return Err(error);
+        }
+        let dir = tempfile::tempdir().map_err(|error| MediaError::io("make a temporary folder", error))?;
+        let wav = dir.path().join("decoded.wav");
+        let map = format!("0:a:{stream}");
+        let mut args: Vec<OsString> = vec!["-i".into(), path.into(), "-map".into(), map.into()];
+        args.extend(["-c:a", "pcm_f32le", "-ar", "48000"].map(OsString::from));
+        args.push(wav.clone().into_os_string());
+        read_ffmpeg(args, &DecoderKill::default(), |_| true)?;
+        decode_source(&wav, 0)
+    })
+}
+
+fn decode_source(path: &Path, stream: usize) -> Result<(Vec<[f64; 2]>, bool), MediaError> {
+    let mut source = Source::open(path, stream)?;
+    let mono = source.is_mono();
+    // why: a mono stream is read 3 dB down on each side, as the mix plays it.
+    let gain = if mono { std::f64::consts::SQRT_2 } else { 1.0 };
+    let cap = u64::from(MAX_DECODE_SECONDS) * u64::from(MIX_RATE);
+    let mut frames = Vec::new();
+    while let Some(frame) = source.frame(frames.len() as u64)? {
+        if frames.len() as u64 == cap {
+            return Err(audio_failure(
+                path,
+                &format!("is longer than {MAX_DECODE_SECONDS} seconds, too long for sound effects"),
+            ));
+        }
+        frames.push(frame.map(|sample| f64::from(sample) * gain));
+    }
+    Ok((frames, mono))
 }
 
 struct FileSource {
