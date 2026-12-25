@@ -54,6 +54,14 @@ export type TrailProps = {
   children?: () => JSX.Element;
 };
 
+export type EchoTunnelProps = {
+  copies?: number;
+  lag?: number;
+  scale?: number;
+  rotate?: number;
+  children?: () => JSX.Element;
+};
+
 export type MotionBlurTrailProps = {
   samples?: number;
   shutterAngle?: number;
@@ -236,6 +244,41 @@ export function Trail(props: TrailProps) {
     );
   });
   return <View style={FULL}>{copies}</View>;
+}
+
+export function EchoTunnel(props: EchoTunnelProps) {
+  const parent = FrameContext();
+  const copies = props.copies ?? 8;
+  const lag = props.lag ?? 2;
+  if (!Number.isInteger(copies) || copies < 1 || copies > 32) {
+    throw new Error(`EchoTunnel: copies must be a whole number from 1 to 32, not ${copies}`);
+  }
+  if (!Number.isFinite(lag) || lag < 0) throw new Error(`EchoTunnel: lag must be a finite number of 0 or more, not ${lag}`);
+  const body = props.children;
+  if (body === undefined) throw new Error("EchoTunnel: children must be a function that returns the content");
+  const style = (index: number): ViewStyle => {
+    const scale = props.scale ?? 0.92;
+    const rotate = props.rotate ?? 0;
+    if (!Number.isFinite(scale) || scale <= 0) throw new Error(`EchoTunnel: scale must be a finite number above 0, not ${scale}`);
+    if (!Number.isFinite(rotate)) throw new Error(`EchoTunnel: rotate must be a finite number, not ${rotate}`);
+    const zIndex = scale < 1 ? index : copies - 1 - index;
+    return { ...FULL, zIndex, transform: `scale(${scale ** index}) rotate(${rotate * index}deg)` };
+  };
+  const echoes = Array.from({ length: copies }, (_, index) => {
+    const shift = index * lag;
+    return (
+      <If when={parent.frame() - shift >= 0}>
+        {() => (
+          <View style={style(index)}>
+            <FrameContext.Provider value={shiftedFrame(parent, shift)}>
+              <Layer render={body} />
+            </FrameContext.Provider>
+          </View>
+        )}
+      </If>
+    );
+  });
+  return <View style={FULL}>{echoes}</View>;
 }
 
 export function MotionBlurTrail(props: MotionBlurTrailProps) {

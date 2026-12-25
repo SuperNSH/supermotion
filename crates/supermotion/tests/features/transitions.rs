@@ -509,6 +509,48 @@ fn a_trail_draws_fading_copies_behind_the_moving_content() {
 }
 
 #[test]
+fn an_echo_tunnel_nests_each_earlier_frame_inside_the_later_one() {
+    let pixels = still_at(CAMERA, "tunnel", 20);
+    assert_colour(&pixels, 10, 10, [200, 0, 0], "the current frame fills the outside");
+    assert_colour(&pixels, 90, 50, [160, 0, 0], "five frames ago at half size");
+    assert_colour(&pixels, 160, 90, [120, 0, 0], "ten frames ago at a quarter");
+}
+
+#[test]
+fn an_echo_tunnel_turns_each_copy_about_the_centre() {
+    let pixels = still_at(CAMERA, "tunnel-turn", 20);
+    assert_colour(&pixels, 160, 10, WHITE, "the current bar stays at the top");
+    assert_colour(&pixels, 200, 90, WHITE, "the echo is turned a quarter and half as big");
+    assert_colour(&pixels, 120, 90, BLACK, "nothing on the other side");
+}
+
+#[test]
+fn an_echo_tunnel_that_grows_keeps_the_current_frame_on_top() {
+    let pixels = still_at(CAMERA, "tunnel-out", 20);
+    assert_colour(&pixels, 160, 90, [200, 0, 0], "the current frame");
+    assert_colour(&pixels, 130, 90, [160, 0, 0], "the older, larger echo behind it");
+}
+
+#[test]
+fn an_echo_tunnel_frame_is_the_same_alone_and_on_four_workers() {
+    for id in ["tunnel", "tunnel-moving"] {
+        let one = frames_at_concurrency(CAMERA, id, 0, 23, 1);
+        assert!(one == frames_at_concurrency(CAMERA, id, 0, 23, 4), "{id}: 1 and 4 workers");
+        assert!(frames_at_concurrency(CAMERA, id, 20, 20, 1)[0] == one[20], "{id}: frame 20 alone");
+    }
+}
+
+#[test]
+fn an_echo_tunnel_that_cannot_be_drawn_fails_by_name() {
+    for (id, needle) in
+        [("tunnel-many", "copies must be a whole number from 1 to 32"), ("tunnel-flat", "scale must be")]
+    {
+        let error = still(CAMERA, id, 20).expect_err(id).to_string();
+        assert!(error.contains("EchoTunnel") && error.contains(needle), "{id}: {error}");
+    }
+}
+
+#[test]
 fn a_motion_blur_trail_centres_its_copies_on_the_frame() {
     let pixels = still_at(CAMERA, "motion-blur", 0);
     assert_colour(&pixels, 10, 70, WHITE, "the current position is fully covered");

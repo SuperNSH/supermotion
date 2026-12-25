@@ -194,6 +194,7 @@ Describe complex overlapping or racing tween choreography once in a generator; r
 | `shake` | `({ seed, amp, freq }) => (frame) => { x, y }` | Seeded camera shake in points. |
 | `<KenBurns>` | `{ from?, to?, durationInFrames?, easing?, children }` | Eased pan/zoom (default `to.zoom = 1.12`; pass `durationInFrames` inside `<Loop>`). |
 | `<Trail>` | `{ layers?, lag?, children: () => JSX }` | Draws `layers` lagging faded copies; children must read `useCurrentFrame()` inside their own component. |
+| `<EchoTunnel>` | `{ copies? = 8, lag? = 2, scale? = 0.92, rotate? = 0, children: () => JSX }` | An endless-tunnel echo: up to `copies` (1 to 32, the current frame included) drawn `lag` frames apart, each `scale` times the size of the one before and turned `rotate` more degrees about the centre. The smaller copies are on top; with `scale` 1 or more the current frame is. `scale` and `rotate` can change per frame. Children read `useCurrentFrame()` as in `<Trail>`. |
 | `<MotionBlurTrail>` | `{ samples?, shutterAngle?, children: () => JSX }` | Draws `samples` shutter-spread copies centered on the frame. |
 
 ## Morph & State Transitions

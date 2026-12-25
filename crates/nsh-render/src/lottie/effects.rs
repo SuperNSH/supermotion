@@ -2,15 +2,15 @@ use std::array;
 
 use serde_json::Value;
 use skia_safe::{
-    Color4f, ColorFilter, ImageFilter, Point, Rect, RuntimeEffect, TileMode, color_filters, image_filters,
-    runtime_effect::RuntimeShaderBuilder,
+    BlendMode, Color4f, ColorFilter, ImageFilter, Paint as SkPaint, Point, Rect, RuntimeEffect, TileMode,
+    color_filters, image_filters, runtime_effect::RuntimeShaderBuilder, shaders,
 };
 
 use super::{
     eval::{Cx, unit},
     geometry::{Mat, mat_mul, mat_rotation, mat_scaling, mat_skew, mat_translation},
     json::{Object, integer_of, name_of, rec_of},
-    paint::{Blend, color_filter_of, override_color},
+    paint::{Blend, FillStyle, NORMAL, Ramp, apply_style, color_filter_of, override_color},
     value::{VecProp, prop_or},
 };
 
@@ -377,7 +377,33 @@ fn in_color(rgb: [f32; 4], opacity: f64, [invert, gain]: [f32; 2]) -> Vec<f32> {
     vec![rgb[0], rgb[1], rgb[2], 1.0, invert, gain, unit(opacity) as f32, 0.0]
 }
 
+#[derive(Clone)]
+struct Overlay {
+    ramp: Ramp,
+    radial: bool,
+    reverse: bool,
+    scale: VecProp,
+    offset: VecProp,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
+enum BevelEdge {
+    Outer,
+    Inner,
+    Emboss,
+}
+
+#[derive(Clone)]
+struct Bevel {
+    edge: BevelEdge,
+    lit: bool,
+    down: bool,
+    altitude: VecProp,
+    depth: VecProp,
+    soften: VecProp,
+}
+
+#[derive(Clone)]
 enum StyleKind {
     Outline,
     DropShadow,
@@ -385,6 +411,9 @@ enum StyleKind {
     OuterGlow,
     InnerGlow { from_center: bool },
     ColorOverlay,
+    GradientOverlay(Box<Overlay>),
+    Satin { invert: bool },
+    Bevel(Box<Bevel>),
 }
 
 #[derive(Clone)]
@@ -415,7 +444,44 @@ pub(super) fn styles_of(raw: &Object, where_: &str) -> Result<Vec<Style>, String
                 let source = integer_of(style.get("sr"), &format!("{label} source"), 1)?;
                 StyleKind::InnerGlow { from_center: source == 2 }
             }
+            5 => {
+                let edge = match choice(style, "bs", &label, 2)? {
+                    1 => BevelEdge::Outer,
+                    2 => BevelEdge::Inner,
+                    3 => BevelEdge::Emboss,
+                    _ => return refuse(" with a pillow or stroke emboss"),
+                };
+                if choice(style, "bt", &label, 1)? != 1 {
+                    return refuse(" with a chisel technique");
+                }
+                StyleKind::Bevel(Box::new(Bevel {
+                    edge,
+                    lit: true,
+                    down: choice(style, "bd", &label, 1)? == 2,
+                    altitude: prop_or(style, "ll", &label, &[30.0])?,
+                    depth: prop_or(style, "sr", &label, &[100.0])?,
+                    soften: prop_or(style, "sf", &label, &[0.0])?,
+                }))
+            }
+            6 => StyleKind::Satin { invert: choice(style, "in", &label, 1)? != 0 },
             7 => StyleKind::ColorOverlay,
+            8 => {
+                let radial = match choice(style, "gt", &label, 1)? {
+                    1 => false,
+                    2 => true,
+                    _ => return refuse(" with a gradient that is neither linear nor radial"),
+                };
+                if choice(style, "al", &label, 1)? == 0 {
+                    return refuse(" with align with layer off");
+                }
+                StyleKind::GradientOverlay(Box::new(Overlay {
+                    ramp: Ramp::parse(style.get("gf"), &label)?,
+                    radial,
+                    reverse: choice(style, "re", &label, 0)? != 0,
+                    scale: prop_or(style, "s", &label, &[100.0])?,
+                    offset: prop_or(style, "of", &label, &[0.0, 0.0])?,
+                }))
+            }
             _ => return refuse(""),
         };
         let noise = prop_or(style, "no", &label, &[0.0])?;
@@ -428,33 +494,60 @@ pub(super) fn styles_of(raw: &Object, where_: &str) -> Result<Vec<Style>, String
         {
             return refuse(" with a changed range");
         }
-        styles.push(Style {
-            kind,
-            blend: match style.get("bm") {
-                Some(Value::Object(mode)) => Blend::parse(mode.get("k"), &label)?,
-                mode => Blend::parse(mode, &label)?,
-            },
-            color: prop_or(style, "c", &label, &[0.0, 0.0, 0.0, 1.0])?,
-            opacity: prop_or(style, "o", &label, &[100.0])?,
-            angle: prop_or(style, "a", &label, &[120.0])?,
-            distance: prop_or(style, "d", &label, &[0.0])?,
-            size: prop_or(style, "s", &label, &[0.0])?,
-            choke: prop_or(style, "ch", &label, &[0.0])?,
-        });
+        let mut push = |kind: StyleKind, [mode, color, opacity]: [&str; 3], fallback: (Blend, [f64; 4], f64)| {
+            styles.push(Style {
+                kind,
+                blend: blend_at(style, mode, &label, fallback.0)?,
+                color: prop_or(style, color, &label, &fallback.1)?,
+                opacity: prop_or(style, opacity, &label, &[fallback.2])?,
+                angle: prop_or(style, "a", &label, &[120.0])?,
+                distance: prop_or(style, "d", &label, &[0.0])?,
+                size: prop_or(style, "s", &label, &[0.0])?,
+                choke: prop_or(style, "ch", &label, &[0.0])?,
+            });
+            Ok::<_, String>(())
+        };
+        const BLACK: [f64; 4] = [0.0, 0.0, 0.0, 1.0];
+        match kind {
+            StyleKind::Bevel(bevel) => {
+                let shade = Bevel { lit: false, ..(*bevel).clone() };
+                let screen = Blend::Mode(BlendMode::Screen);
+                push(StyleKind::Bevel(bevel), ["hm", "hc", "ho"], (screen, [1.0; 4], 75.0))?;
+                let multiply = Blend::Mode(BlendMode::Multiply);
+                push(StyleKind::Bevel(Box::new(shade)), ["sm", "sc", "so"], (multiply, BLACK, 75.0))?;
+            }
+            kind @ StyleKind::Satin { .. } => {
+                push(kind, ["bm", "c", "o"], (Blend::Mode(BlendMode::Multiply), BLACK, 100.0))?;
+            }
+            kind => push(kind, ["bm", "c", "o"], (NORMAL, BLACK, 100.0))?,
+        }
     }
     Ok(styles)
 }
 
+fn blend_at(style: &Object, key: &str, where_: &str, fallback: Blend) -> Result<Blend, String> {
+    match style.get(key) {
+        None => Ok(fallback),
+        Some(Value::Object(mode)) => Blend::parse(mode.get("k"), where_),
+        mode => Blend::parse(mode, where_),
+    }
+}
+
+fn choice(style: &Object, key: &str, where_: &str, fallback: i64) -> Result<i64, String> {
+    let prop = prop_or(style, key, where_, &[fallback as f64])?;
+    Ok(prop.values().next().and_then(|value| value.first()).map_or(fallback, |value| *value as i64))
+}
+
 impl Style {
     pub(super) fn is_below(&self) -> bool {
-        matches!(self.kind, StyleKind::DropShadow | StyleKind::OuterGlow | StyleKind::Outline)
+        matches!(&self.kind, StyleKind::DropShadow | StyleKind::OuterGlow | StyleKind::Outline)
     }
 
     pub(super) fn blend(&self) -> Blend {
         self.blend
     }
 
-    pub(super) fn at(&self, cx: &Cx<'_>, time: f64, pixel: f32) -> Option<ImageFilter> {
+    pub(super) fn at(&self, cx: &Cx<'_>, time: f64, pixel: f32, bounds: Rect) -> Option<ImageFilter> {
         let color = override_color(&cx.vec(&self.color, time), cx.colors);
         let opacity = cx.ratio(&self.opacity, time);
         let size = cx.num(&self.size, time).max(0.0);
@@ -466,18 +559,55 @@ impl Style {
         let offset = Point::new((-distance * radians.cos()) as f32, (distance * radians.sin()) as f32);
         let paint =
             |invert: f32, gain: f32| color_filter_of(COVERAGE_IN_COLOR_SKSL, &in_color(color, opacity, [invert, gain]));
-        let inside = |shade: Option<ImageFilter>| image_filters::blend(skia_safe::BlendMode::DstIn, shade?, None, None);
+        let inside = |shade: Option<ImageFilter>| image_filters::blend(BlendMode::DstIn, shade?, None, None);
         let soft = |offset: Point| {
             let moved = image_filters::offset(offset, None, None)?;
             if sigma > 0.0 { image_filters::blur((sigma, sigma), TileMode::Decal, moved, None) } else { Some(moved) }
         };
-        match self.kind {
+        let less = |more: Option<ImageFilter>, less: Option<ImageFilter>| {
+            image_filters::arithmetic(0.0, 1.0, -1.0, 0.0, true, less?, more?, None)
+        };
+        match &self.kind {
+            StyleKind::GradientOverlay(overlay) => inside(image_filters::shader(
+                overlay.shader(cx, time, bounds, cx.num(&self.angle, time), opacity),
+                None,
+            )),
+            StyleKind::Satin { invert } => {
+                let back = Point::new(-offset.x, -offset.y);
+                let apart = image_filters::blend(
+                    BlendMode::Plus,
+                    less(soft(offset), soft(back))?,
+                    less(soft(back), soft(offset))?,
+                    None,
+                );
+                let invert = if *invert { 1.0 } else { 0.0 };
+                inside(image_filters::color_filter(paint(invert, 1.0), apart?, None))
+            }
+            StyleKind::Bevel(bevel) => {
+                let half = size / 2.0;
+                let toward = Point::new((half * radians.cos()) as f32, (-half * radians.sin()) as f32);
+                let near = soft(toward);
+                let far = soft(Point::new(-toward.x, -toward.y));
+                let mut shade = if bevel.lit != bevel.down { less(near, far) } else { less(far, near) }?;
+                let soften = (cx.num(&bevel.soften, time).max(0.0) * BLUR_SIGMA) as f32;
+                if soften > 0.0 {
+                    shade = image_filters::blur((soften, soften), TileMode::Decal, shade, None)?;
+                }
+                let altitude = cx.num(&bevel.altitude, time).to_radians().cos() / 30.0_f64.to_radians().cos();
+                let gain = (cx.ratio(&bevel.depth, time) * altitude) as f32;
+                let shade = image_filters::color_filter(paint(0.0, gain), shade, None)?;
+                match bevel.edge {
+                    BevelEdge::Inner => inside(Some(shade)),
+                    BevelEdge::Outer => image_filters::blend(BlendMode::DstOut, shade, None, None),
+                    BevelEdge::Emboss => Some(shade),
+                }
+            }
             StyleKind::ColorOverlay => image_filters::color_filter(paint(0.0, 1.0), None, None),
             StyleKind::DropShadow => image_filters::color_filter(paint(0.0, gain), soft(offset)?, None),
             StyleKind::OuterGlow => image_filters::color_filter(paint(0.0, gain), soft(Point::default())?, None),
             StyleKind::InnerShadow => inside(image_filters::color_filter(paint(1.0, gain), soft(offset)?, None)),
             StyleKind::InnerGlow { from_center } => {
-                let invert = if from_center { 0.0 } else { 1.0 };
+                let invert = if *from_center { 0.0 } else { 1.0 };
                 inside(image_filters::color_filter(paint(invert, gain), soft(Point::default())?, None))
             }
             StyleKind::Outline if size <= 0.0 => None,
@@ -494,6 +624,29 @@ impl Style {
                 image_filters::color_filter(paint(0.0, 1.0), smooth, None)
             }
         }
+    }
+}
+
+impl Overlay {
+    fn shader(&self, cx: &Cx<'_>, time: f64, bounds: Rect, degrees: f64, opacity: f64) -> skia_safe::Shader {
+        let (width, height) = (f64::from(bounds.width()), f64::from(bounds.height()));
+        let (sin, cos) = degrees.to_radians().sin_cos();
+        let [x, y] = cx.pair(&self.offset, time);
+        let center =
+            [f64::from(bounds.center_x()) + width * x / 100.0, f64::from(bounds.center_y()) + height * y / 100.0];
+        let half = ((width * cos).abs() + (height * sin).abs()) / 2.0 * cx.ratio(&self.scale, time);
+        let along = |share: f64| [center[0] + cos * half * share, center[1] - sin * half * share];
+        let mut stops = self.ramp.at(cx, time);
+        if self.reverse {
+            stops.reverse();
+            stops.iter_mut().for_each(|(offset, _)| *offset = 1.0 - *offset);
+        }
+        stops.iter_mut().for_each(|(_, color)| color[3] *= unit(opacity) as f32);
+        let from = if self.radial { center } else { along(-1.0) };
+        let highlight = self.radial.then_some(center);
+        let mut paint = SkPaint::default();
+        apply_style(&mut paint, &FillStyle::Gradient { from, to: along(1.0), highlight, stops }, 1.0);
+        paint.shader().unwrap_or_else(|| shaders::color(paint.color()))
     }
 }
 
@@ -531,8 +684,16 @@ mod tests {
     #[test]
     fn styles_that_cannot_be_drawn_are_refused_by_name() {
         let parse = |style: Value| styles_of(json!({"sy": [style]}).as_object().unwrap(), "layer \"Card\"");
-        let error = parse(json!({"ty": 5, "nm": "Bevel and Emboss"})).err().unwrap();
+        let error = parse(json!({"ty": 5, "nm": "Bevel and Emboss", "bs": 4})).err().unwrap();
         assert!(error.contains("Bevel and Emboss") && error.contains("Card"), "{error}");
+        for (style, why) in [
+            (json!({"ty": 5, "nm": "Edge", "bt": {"k": 2}}), "chisel"),
+            (json!({"ty": 8, "nm": "Fade", "gt": {"k": 3}}), "linear nor radial"),
+            (json!({"ty": 8, "nm": "Fade", "al": {"k": 0}}), "align with layer"),
+        ] {
+            let error = parse(style).err().unwrap();
+            assert!(error.contains(why) && error.contains("Card"), "{error}");
+        }
         let noisy = parse(json!({"ty": 1, "nm": "Shade", "no": {"a": 0, "k": 20}})).err().unwrap();
         assert!(noisy.contains("noise"), "{noisy}");
         assert_eq!(parse(json!({"ty": 7, "nm": "Tone", "c": {"k": [1, 0, 0, 1]}})).unwrap().len(), 1);

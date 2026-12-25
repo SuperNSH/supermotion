@@ -1,5 +1,5 @@
 import { mount, View } from "nsh";
-import { AbsoluteFill, Camera, CameraLayer, Composition, KenBurns, MotionBlurTrail, Trail, cameraPath, shake, transitionSeries, useCurrentFrame } from "supermotion";
+import { AbsoluteFill, Camera, CameraLayer, Composition, EchoTunnel, KenBurns, MotionBlurTrail, Trail, cameraPath, shake, transitionSeries, useCurrentFrame } from "supermotion";
 
 function Box(props: { left: number; top: number; size: number }) {
   return <View style={{ position: "absolute", left: props.left, top: props.top, width: props.size, height: props.size, backgroundColor: "#ffffff" }} />;
@@ -14,7 +14,62 @@ function Plain(props: { children?: unknown }) {
   return <AbsoluteFill style={{ backgroundColor: "#000000" }}>{props.children}</AbsoluteFill>;
 }
 
+function Level() {
+  const frame = useCurrentFrame();
+  return <AbsoluteFill style={{ backgroundColor: `rgb(${frame() * 8 + 40}, 0, 0)` }} />;
+}
+
+function Bar() {
+  return <View style={{ position: "absolute", left: 100, top: 0, width: 120, height: 20, backgroundColor: "#ffffff" }} />;
+}
+
+function Dot() {
+  const frame = useCurrentFrame();
+  return <View style={{ position: "absolute", left: 140, top: 70, width: 40, height: 40, backgroundColor: `rgb(${frame() * 8 + 40}, 0, 0)` }} />;
+}
+
 const CAMERA_CASES = {
+  tunnel: () => (
+    <Plain>
+      <EchoTunnel copies={3} lag={5} scale={0.5}>
+        {() => <Level />}
+      </EchoTunnel>
+    </Plain>
+  ),
+  "tunnel-turn": () => (
+    <Plain>
+      <EchoTunnel copies={2} scale={0.5} rotate={90}>
+        {() => <Bar />}
+      </EchoTunnel>
+    </Plain>
+  ),
+  "tunnel-out": () => (
+    <Plain>
+      <EchoTunnel copies={2} lag={5} scale={2}>
+        {() => <Dot />}
+      </EchoTunnel>
+    </Plain>
+  ),
+  "tunnel-moving": () => {
+    const frame = useCurrentFrame();
+    return (
+      <Plain>
+        <EchoTunnel copies={2} scale={frame() < 10 ? 1 : 0.5} rotate={frame() * 3}>
+          {() => <Bar />}
+        </EchoTunnel>
+      </Plain>
+    );
+  },
+  "tunnel-many": () => (
+    <Plain>
+      <EchoTunnel copies={33}>{() => <Bar />}</EchoTunnel>
+    </Plain>
+  ),
+  "tunnel-flat": () => (
+    <Plain>
+      <EchoTunnel scale={0}>{() => <Bar />}</EchoTunnel>
+    </Plain>
+  ),
   "kenburns-series": () => (
     <Plain>
       {transitionSeries([
