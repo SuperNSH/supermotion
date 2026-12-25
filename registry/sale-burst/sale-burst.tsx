@@ -44,6 +44,12 @@ export function SaleBurst(props: SaleBurstProps) {
   const room = variant === "starburst" ? px(290) : variant === "ribbon" ? video.width - px(320) : px(360);
   const measured = useMeasureText({ text: text.toUpperCase(), fontFamily: theme.fontFamily, fontSize: big, fontWeight: 900 });
   const size = (): number => Math.floor(big * Math.min(1, room / measured().width));
+  const small = variant === "starburst" ? px(46) : px(44);
+  const under =
+    caption === undefined
+      ? undefined
+      : useMeasureText({ text: caption.toUpperCase(), fontFamily: theme.fontFamily, fontSize: small, fontWeight: 700 });
+  const captionSize = (): number => Math.floor(small * Math.min(1, (variant === "starburst" ? px(260) : room) / under!().width));
   const enter = (): number => ramp(frame(), 4, 14, Easing.out(Easing.back(1.8)));
   const line = (value: string, fontSize: number, fontWeight: number) => (
     <Text
@@ -59,10 +65,10 @@ export function SaleBurst(props: SaleBurstProps) {
       {value}
     </Text>
   );
-  const words = (small: number) => (
+  const words = () => (
     <View style={{ alignItems: "center" }}>
       {line(text, size(), 900)}
-      {caption === undefined ? null : line(caption, small, 700)}
+      {caption === undefined ? null : line(caption, captionSize(), 700)}
     </View>
   );
   const shadow = `0 ${px(14)}px ${px(36)}px rgba(0, 0, 0, 0.4)`;
@@ -104,7 +110,7 @@ export function SaleBurst(props: SaleBurstProps) {
             context.stroke();
           }}
         />
-        {words(px(46))}
+        {words()}
       </View>
     );
   };
@@ -142,7 +148,7 @@ export function SaleBurst(props: SaleBurstProps) {
             context.fill();
           }}
         />
-        {words(px(44))}
+        {words()}
       </View>
     );
   };

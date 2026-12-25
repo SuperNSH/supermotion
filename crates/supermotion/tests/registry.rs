@@ -634,3 +634,21 @@ fn spec_row_keeps_every_value_and_label_in_its_own_cell() {
     }
     assert_eq!(words, 5, "neighbouring cells run into each other");
 }
+
+#[test]
+fn a_long_sale_caption_stays_on_one_line_inside_the_ring() {
+    let dir = project_with("sale-burst", "SaleBurst", r##"<SaleBurst text="50%" caption="on all winter bags" />"##);
+    let output = supermotion(dir.path(), &["inspect", "video.tsx", "--frame", "40", "--json"]);
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).expect("JSON");
+    let caption = report["texts"]
+        .as_array()
+        .expect("the texts")
+        .iter()
+        .find(|text| text["text"].as_str().is_some_and(|text| text.eq_ignore_ascii_case("on all winter bags")))
+        .expect("the caption");
+    let number = |value: &serde_json::Value| value.as_f64().expect("a number");
+    let (size, height) = (number(&caption["fontSize"]), number(&caption["rect"]["height"]));
+    assert!(height < size * 1.6, "the caption wraps: {height} at {size}");
+    let across = number(&caption["bounds"]["right"]) - number(&caption["bounds"]["left"]);
+    assert!(across <= 92.0, "the caption is {across} wide, the ring holds 90");
+}
