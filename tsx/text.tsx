@@ -1,5 +1,7 @@
 import { Canvas, computed, host, Path2D, Text, View, type CanvasRenderingContext2D, type JSX, type TextStyle, type ViewStyle } from "nsh";
 
+import { interpolateColors } from "./color";
+import { parseColor, toOklab } from "./color-parse";
 import { graphemes } from "./graphemes";
 import { ConfigContext, FrameContext } from "./host";
 import { useKit } from "./kit";
@@ -729,6 +731,10 @@ function canvasPlacement(layout: TextLayout, pad: number): ViewStyle {
   return { position: "absolute", left: -pad, top: -pad, ...canvasSize(layout, pad) };
 }
 
+function readByCheck(font: Font, layout: TextLayout, text: string): JSX.Element {
+  return <Text style={{ ...textStyle(font), ...canvasPlacement(layout, 0), color: "transparent" }}>{text}</Text>;
+}
+
 export function OutlineText(props: OutlineTextProps): JSX.Element {
   const component = "OutlineText";
   const text = content(component, props.children);
@@ -738,6 +744,7 @@ export function OutlineText(props: OutlineTextProps): JSX.Element {
   const layout = geometry(font, text, "char", {});
   return (
     <View style={containerStyle(layout())}>
+      {readByCheck(font, layout(), text)}
       <Canvas
         style={canvasPlacement(layout(), pad)}
         draw={(context: CanvasRenderingContext2D) => {
@@ -780,7 +787,7 @@ export function LayeredText(props: LayeredTextProps): JSX.Element {
   const layout = geometry(font, text, "char", {});
   return (
     <View style={{ position: "relative", ...props.style, ...canvasSize(layout(), 0) }}>
-      <Text style={{ ...textStyle(font), ...canvasPlacement(layout(), 0), color: "transparent" }}>{text}</Text>
+      {readByCheck(font, layout(), text)}
       <Canvas
         style={canvasPlacement(layout(), pad)}
         draw={(context: CanvasRenderingContext2D) => {
@@ -819,6 +826,28 @@ export function LayeredText(props: LayeredTextProps): JSX.Element {
   );
 }
 
+const LOOPED_AS_GIVEN = 3;
+
+function loopStops(colors: string[]): string[] {
+  if (colors.length <= LOOPED_AS_GIVEN) return colors;
+  let points: number[][];
+  try {
+    points = colors.map((color) => {
+      const parsed = parseColor(color, "GradientText");
+      return [...toOklab(parsed), parsed[3]];
+    });
+  } catch {
+    return colors;
+  }
+  const apart = (a: number[], b: number[]): number => Math.hypot(...a.map((value, index) => value - b[index]));
+  const widest = Math.max(...points.slice(1).map((point, index) => apart(points[index], point)));
+  const steps = widest === 0 ? 1 : Math.round(apart(points[points.length - 1], points[0]) / widest);
+  if (steps < LOOPED_AS_GIVEN) return colors;
+  const ends = [colors[colors.length - 1], colors[0]];
+  const back = Array.from({ length: steps - 1 }, (_, step) => interpolateColors((step + 1) / steps, [0, 1], ends, { space: "oklab" }));
+  return [...colors, ...back];
+}
+
 export function GradientText(props: GradientTextProps): JSX.Element {
   const component = "GradientText";
   const text = content(component, props.children);
@@ -836,17 +865,18 @@ export function GradientText(props: GradientTextProps): JSX.Element {
   const layout = geometry(font, text, "char", {});
   return (
     <View style={containerStyle(layout())}>
+      {readByCheck(font, layout(), text)}
       <Canvas
         style={canvasPlacement(layout(), pad)}
         draw={(context: CanvasRenderingContext2D) => {
           const value = layout();
-          const colors = colorsOf();
+          const repeats = shift !== 0;
+          const colors = repeats ? loopStops(colorsOf()) : colorsOf();
           const radians = (angle * Math.PI) / 180;
           const dx = Math.cos(radians);
           const dy = Math.sin(radians);
           const span = Math.abs(value.width * dx) + Math.abs(value.height * dy);
           if (span === 0) return;
-          const repeats = shift !== 0;
           const travel = repeats ? wrapBy(shift * frame(), span) : 0;
           const along = -span / 2 - travel;
           const length = repeats ? 2 * span : span;

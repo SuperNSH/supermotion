@@ -452,26 +452,32 @@ fn adjacent_code_tokens_do_not_report_overlap() {
     assert!(overlaps.is_empty(), "{overlaps:?}");
 }
 
-#[test]
-fn a_layered_title_past_the_frame_edge_is_an_error_as_a_plain_one_is() {
-    let report = check(fixture("layered-clipped.tsx"));
-    let finding = one(&report, "MOTION_E001", Severity::Error);
-    assert_eq!(finding.node.as_deref(), Some("Clipped title"));
-    assert!(finding.message.contains("right by"), "{finding:?}");
-    assert!(report.findings.iter().all(|finding| finding.code != "MOTION_W006"), "{:?}", report.findings);
+fn check_with(entry: &str, which: &str) -> CheckReport {
+    let mut source = source(fixture(entry));
+    source.props = Some(serde_json::json!({ "which": which }));
+    review::check(&source).expect("the composition checks")
 }
 
-fn overlaps_of(which: &str) -> Vec<Finding> {
-    let mut source = source(fixture("one-text.tsx"));
-    source.props = Some(serde_json::json!({ "which": which }));
-    let report = review::check(&source).expect("the composition checks");
+#[test]
+fn a_title_painted_on_a_canvas_past_the_frame_edge_is_an_error_as_a_plain_one_is() {
+    for which in ["layered", "outline", "gradient"] {
+        let report = check_with("layered-clipped.tsx", which);
+        let finding = one(&report, "MOTION_E001", Severity::Error);
+        assert_eq!(finding.node.as_deref(), Some("Clipped title"), "{which}");
+        assert!(finding.message.contains("right by"), "{which}: {finding:?}");
+        assert!(report.findings.iter().all(|finding| finding.code != "MOTION_W006"), "{which}: {:?}", report.findings);
+    }
+}
+
+fn overlaps_of(entry: &str, which: &str) -> Vec<Finding> {
+    let report = check_with(entry, which);
     report.findings.into_iter().filter(|finding| ["MOTION_E003", "MOTION_W011"].contains(&finding.code)).collect()
 }
 
 #[test]
 fn the_parts_of_one_text_and_the_two_scenes_of_a_cut_do_not_overlap_each_other() {
     for which in ["wiggle", "roll", "morph", "cut"] {
-        let found = overlaps_of(which);
+        let found = overlaps_of("one-text.tsx", which);
         assert!(found.is_empty(), "{which}: {found:?}");
     }
 }
@@ -479,7 +485,7 @@ fn the_parts_of_one_text_and_the_two_scenes_of_a_cut_do_not_overlap_each_other()
 #[test]
 fn two_animated_texts_and_a_title_over_a_cut_still_overlap() {
     for which in ["twoWords", "titleOverCut"] {
-        let found = overlaps_of(which);
+        let found = overlaps_of("one-text.tsx", which);
         assert!(found.iter().any(|finding| finding.code == "MOTION_E003"), "{which}: {found:?}");
     }
 }
