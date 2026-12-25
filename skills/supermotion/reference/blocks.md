@@ -62,11 +62,11 @@ const screen = Math.round(width * 0.55 - 2 * px(16) - 4);
 | `PictureInPicture` | `children?, corner?, size? (0.05..0.9), inset?, aspect?` | Rounded PiP inset. |
 | `Marquee` | `items, speed? = 4, size?, weight?` | Continuous looping marquee. |
 | `Spotlight` | `x, y, radius, dim?, feather?, children?` | Full-frame dim overlay with soft circular cutout (`x`, `y` animatable frame pixels). |
-| `Icon` | `path? \| svg?, size?, color?, strokeWidth?, filled?, drawFrames?` | 24-unit SVG path or markup (`drawFrames` traces stroke in). |
+| `Icon` | `name? \| path? \| svg?, size? = 64, color?, strokeWidth? = 2, filled?, drawFrames?` | A Lucide icon by `name`, or a 24-unit SVG path or markup of your own (`drawFrames` traces the stroke in). See below. |
 | `QrCode` | `value, ecc?: "L"\|"M"\|"Q"\|"H", size?, foreground?, background?, quietZone? = 4` | Byte-mode QR code (versions 1–10). |
 | `qrMatrix` | `(value, ecc?) => boolean[][]` | Raw QR boolean matrix. |
 
-Limits: `Icon` takes `path` or `svg` (no icon library is bundled). `ListReveal` caps at 7 rows, `Milestones` at 5 vertical / 6 horizontal, `Countdown` at 99 s, `QrCode` at version 10. Place `Cursor` and `Connector` in the same parent as the targets they point at.
+Limits: `ListReveal` caps at 7 rows, `Milestones` at 5 vertical / 6 horizontal, `Countdown` at 99 s, `QrCode` at version 10. Place `Cursor` and `Connector` in the same parent as the targets they point at.
 
 Put `cursorZoom` on a wrapper around the content and its `Cursor`, in the same coordinates as the path:
 
@@ -76,6 +76,21 @@ const zoom = () => cursorZoom(path, clicks, frame());
 ```
 
 Types: `CursorZoomOptions`, `CursorZoom`.
+
+### Icons by name
+
+```tsx
+<Icon name="rocket" size={160} color="#38bdf8" drawFrames={30} />
+<Icon name="heart" size={160} color="#f43f5e" filled />
+```
+
+`name` is one of 2,207 icons of Lucide 1.96.0, built into the program, or one of the 325 older names Lucide still accepts (`home` is `house`). Names are lower case with hyphens, as listed at https://lucide.dev/icons. A name that is not there stops the render with the nearest ones: `Icon: no icon "rocet"; did you mean "rocket"?`.
+
+- Give exactly one of `name`, `path` and `svg`. `color`, `strokeWidth`, `filled` and `drawFrames` apply to `name` and `path`; `svg` markup keeps its own paint.
+- With `drawFrames`, all lines start together at the same speed, so the longest line ends last. A filled icon fades in instead.
+- `filled` with `name` fills the shape and strokes its outline. It suits closed shapes such as `heart`, `star` or `house`. Open lines, as in `shopping-cart`, are closed with a straight edge. For a see-through filled icon, set `style={{ opacity: 0.5 }}` on an opaque color: a see-through `color` shows where the outline overlaps the fill.
+- Lucide has no company logos. The Bluetooth and Creative Commons marks it does have are left out; use `svg` with the owner's file for a logo.
+- Names work in renders and in `supermotion preview`. In your own app with a `<Player>`, a `name` throws; give `path` or `svg` there.
 
 ### Copy-in items (`supermotion add`)
 

@@ -1,3 +1,5 @@
+use std::cmp::Reverse;
+
 pub(crate) fn nearest<'a>(input: &str, known: impl IntoIterator<Item = &'a str>) -> Option<&'a str> {
     let typed = input.to_lowercase();
     let allowed = (typed.chars().count() / 4).max(1);
@@ -15,6 +17,40 @@ pub(crate) fn nearest<'a>(input: &str, known: impl IntoIterator<Item = &'a str>)
         }
     }
     typo.map(|(_, name)| name).or(part)
+}
+
+pub(crate) fn closest<'a>(input: &str, known: impl IntoIterator<Item = &'a str>, count: usize) -> Vec<&'a str> {
+    let typed = input.to_lowercase();
+    let allowed = (typed.chars().count() / 4).max(1);
+    let typed_words: Vec<&str> = words(&typed).collect();
+    let mut ranked: Vec<(Closeness, usize, &str)> = known
+        .into_iter()
+        .filter_map(|name| {
+            let lower = name.to_lowercase();
+            let distance = edit_distance(&typed, &lower);
+            let shared = words(&lower).filter(|word| typed_words.contains(word)).count();
+            let closeness = if distance <= allowed {
+                Closeness::Typo
+            } else if shared > 0 {
+                Closeness::SharedWords(Reverse(shared))
+            } else {
+                return None;
+            };
+            Some((closeness, distance, name))
+        })
+        .collect();
+    ranked.sort_unstable();
+    ranked.into_iter().map(|(_, _, name)| name).take(count).collect()
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum Closeness {
+    Typo,
+    SharedWords(Reverse<usize>),
+}
+
+fn words(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|letter: char| !letter.is_alphanumeric()).filter(|word| !word.is_empty())
 }
 
 pub(crate) fn search_hint<'a>(asked: &str, known: impl IntoIterator<Item = &'a str>) -> String {
@@ -66,6 +102,14 @@ mod tests {
     fn case_is_ignored_and_the_first_of_equals_wins() {
         assert_eq!(nearest("TITLE", PROPS), Some("title"));
         assert_eq!(nearest("sade", ["side", "safe"]), Some("side"));
+    }
+
+    #[test]
+    fn the_closest_names_are_typos_first_and_then_names_that_share_words() {
+        let known = ["arrow-up", "house", "arrow-big-up", "arrow-up-left", "arrow-us"];
+        assert_eq!(closest("arrow-uo", known, 2), ["arrow-up", "arrow-us"]);
+        assert_eq!(closest("big arrow", known, 2), ["arrow-big-up", "arrow-up"]);
+        assert!(closest("zebra", known, 2).is_empty());
     }
 
     #[test]

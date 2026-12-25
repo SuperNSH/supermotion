@@ -181,6 +181,7 @@ pub fn prepare(entry: &Path) -> Result<Prepared, Error> {
     write_files(&modules, bundle::TSX_FILES)?;
     write_files(&modules, bundle::PLAYER_FILES)?;
     write_files(&modules, PREVIEW_FILES)?;
+    write_text(&modules.join("icon-set.ts"), &icon_set_module()?)?;
     let fonts = state.join(FONTS_DIR);
     for (name, bytes) in nsh_render::bundled_font_files() {
         write_bytes(&fonts.join(name), bytes)?;
@@ -188,18 +189,19 @@ pub fn prepare(entry: &Path) -> Result<Prepared, Error> {
     let stem = entry_stem(&app, &entry);
     let audio_module = prepare_entry_audio(&state, &entry, &stem)?;
     let header = studio_paths_line(&entry, &fonts)?;
-    let wrapper = match &audio_module {
-        Some(module) => format!(
-            "{header}import \"./{MODULE_DIR}/preview\";\nimport \"./{module}\";\nimport {};\n",
-            bundle::import_literal(&state, &entry)
-        ),
-        None => {
-            format!("{header}import \"./{MODULE_DIR}/preview\";\nimport {};\n", bundle::import_literal(&state, &entry))
-        }
-    };
+    let audio = audio_module.map_or_else(String::new, |module| format!("import \"./{module}\";\n"));
+    let wrapper = format!(
+        "{header}import \"./{MODULE_DIR}/preview\";\nimport \"./{MODULE_DIR}/icon-set\";\n{audio}import {};\n",
+        bundle::import_literal(&state, &entry)
+    );
     let file = state.join(format!("preview-{stem}.tsx"));
     write_text(&file, &wrapper)?;
     Ok(Prepared { entry: file, notice })
+}
+
+fn icon_set_module() -> Result<String, Error> {
+    let icons = crate::kit::icons::unpacked().map_err(|error| Error::io("reading the icon set", error))?;
+    Ok(format!("import {{ setPreviewIcons }} from \"./icons\";\nsetPreviewIcons({});\n", json!(icons.trim_end())))
 }
 
 fn entry_stem(app: &Path, entry: &Path) -> String {

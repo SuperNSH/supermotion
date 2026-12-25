@@ -291,7 +291,7 @@ fn invalid_props_fail_naming_the_block_and_the_value() {
     assert!(countdown.to_string().contains("Countdown: seconds must be a finite number"), "{countdown}");
     assert!(countdown.to_string().contains("got -1"), "{countdown}");
     let icon = still("bad-icon", 0).expect_err("an icon with path and svg is refused");
-    assert!(icon.to_string().contains("Icon: give exactly one of path"), "{icon}");
+    assert!(icon.to_string().contains("Icon: give exactly one of name"), "{icon}");
 }
 
 #[test]
@@ -552,4 +552,87 @@ fn a_tablet_frame_clips_content_taller_than_its_screen() {
     let image = still_fixture("devices.tsx", "tablet-overflow", 60).expect("the tablet renders");
     let below = image.at(image.width / 2, image.height - 20);
     assert!(below[1] < 150 || below[0] > 60, "the content spills below the tablet: {below:?}");
+}
+
+const ICON_BOX_LEFT: u32 = 60;
+const ICON_UNIT: u32 = 40;
+
+fn green_pixels(image: &Image) -> usize {
+    (0..image.height)
+        .flat_map(|y| (0..image.width).map(move |x| (x, y)))
+        .filter(|&(x, y)| is_accent(image.at(x, y)))
+        .count()
+}
+
+#[test]
+fn an_icon_path_is_traced_over_all_its_draw_frames() {
+    let drawn = |frame| {
+        let image = still_fixture("icons.tsx", "drawn-path", frame).expect("renders");
+        image.span_in(0..image.height, is_accent).map_or(0, |(_, right)| right - ICON_BOX_LEFT)
+    };
+    assert_eq!(drawn(0), 0);
+    let (early, half, done) = (drawn(4), drawn(12), drawn(40));
+    assert!((6 * ICON_UNIT..12 * ICON_UNIT).contains(&early), "a tenth of the frames draws {early} px");
+    assert!(half > early + 4 * ICON_UNIT && half < done, "{early} {half} {done}");
+    assert!((23 * ICON_UNIT..=24 * ICON_UNIT).contains(&done), "the whole line is drawn at the end: {done}");
+}
+
+#[test]
+fn a_named_icon_is_drawn_and_traced() {
+    let whole = green_pixels(&still_fixture("icons.tsx", "rocket", 0).expect("renders"));
+    assert!(whole > 50_000, "the rocket covers {whole} pixels");
+    let drawing = |frame| green_pixels(&still_fixture("icons.tsx", "rocket-drawing", frame).expect("renders"));
+    assert_eq!(drawing(0), 0);
+    let part = drawing(6);
+    assert!(part > whole / 10 && part < whole * 9 / 10, "{part} of {whole}");
+    assert_eq!(drawing(40), whole);
+}
+
+#[test]
+fn an_older_icon_name_draws_the_renamed_icon() {
+    let image = |name| still_fixture("icons.tsx", name, 0).expect("renders");
+    let (house, home) = (image("house"), image("home"));
+    assert!(green_pixels(&house) > 50_000);
+    assert_eq!(house.pixels, home.pixels);
+}
+
+#[test]
+fn a_solid_dot_has_no_hole_at_any_stroke_width() {
+    for (composition, radius) in [("thin-dots", 0.625), ("dots", 1.5)] {
+        let image = still_fixture("icons.tsx", composition, 0).expect("renders");
+        let at = |units: f64| ICON_BOX_LEFT + (units * f64::from(ICON_UNIT)) as u32;
+        for from_centre in [0.0, 0.25, 0.5, radius - 0.1] {
+            assert!(is_accent(image.at(at(7.5 + from_centre), at(7.5))), "{composition}: a hole at {from_centre}");
+        }
+        assert!(!is_accent(image.at(at(7.5 + radius + 0.1), at(7.5))), "{composition}: the dot is too wide");
+    }
+}
+
+#[test]
+fn a_filled_icon_of_lines_only_still_shows() {
+    assert!(green_pixels(&still_fixture("icons.tsx", "filled-minus", 0).expect("renders")) > 20_000);
+}
+
+#[test]
+fn a_filled_icon_fades_in_as_one_shape() {
+    let image = still_fixture("icons.tsx", "filled-fading", 6).expect("renders");
+    let across = |units: f64| image.at(ICON_BOX_LEFT + (units * f64::from(ICON_UNIT)) as u32, image.height / 2);
+    let (outer_edge, inner_edge, inside) = (across(2.5), across(3.5), across(12.0));
+    assert!(inside[1] > 40 && inside[1] < 215, "{inside:?}");
+    assert_eq!([outer_edge, inner_edge], [inside, inside]);
+}
+
+#[test]
+fn an_icon_that_cannot_be_drawn_says_why() {
+    for (composition, message) in [
+        ("misspelled", r#"Icon: no icon "rocet"; did you mean "rocket""#),
+        ("one-word", r#"Icon: no icon "arrow"; did you mean "arrow-"#),
+        ("unlike", r#"Icon: no icon "qqqqqqqq"; the names are at https://lucide.dev/icons"#),
+        ("empty", "Icon: name must be a non-empty string"),
+        ("name-and-path", "Icon: give exactly one of name"),
+        ("nothing", "Icon: give exactly one of name"),
+    ] {
+        let error = still_fixture("icons.tsx", composition, 0).expect_err(composition).to_string();
+        assert!(error.contains(message), "{composition}: {error}");
+    }
 }

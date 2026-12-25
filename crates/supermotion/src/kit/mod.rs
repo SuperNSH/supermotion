@@ -16,6 +16,7 @@ mod cast;
 mod code;
 mod files;
 mod fonts;
+pub(crate) mod icons;
 mod lottie;
 mod media;
 mod path;
@@ -42,6 +43,7 @@ const SHARED_CALLS: &[&str] = &[
     "read-csv",
     "cast-frames",
     "bake-track",
+    "icon",
 ];
 
 const FONT_SHARED_CALLS: &[&str] = &["measure-text", "text-units", "fit-text", "text-fit", "text-outline"];
@@ -195,6 +197,7 @@ impl Kit {
             media::run,
             fonts::run,
             files::run,
+            icons::run,
             cast::run,
             lottie::run,
             tex::run,

@@ -52,6 +52,14 @@ fn every_newer_feature_is_found_by_plain_words() {
 }
 
 #[test]
+fn a_symbol_asked_for_by_what_it_shows_finds_the_icon_set() {
+    let finder = Finder::load().unwrap();
+    for need in ["rocket icon", "rocket symbol", "lucide icon set", "shopping cart picture"] {
+        assert_eq!(top(&finder, need, 1), ["Icon"], "{need}");
+    }
+}
+
+#[test]
 fn following_a_moving_thing_is_not_read_as_letter_spacing() {
     let finder = Finder::load().unwrap();
     for need in ["object tracking", "motion tracking"] {

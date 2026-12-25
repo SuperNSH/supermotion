@@ -1157,15 +1157,9 @@ fn a_render_has_no_preview_window() {
     assert!(!shown.iter().any(|text| text == "NSH Studio" || text == "Composition"), "{shown:?}");
 }
 
-#[test]
-fn the_preview_window_shows_the_scene_and_its_controls() {
-    let (dir, entry) = scratch_app("preview-entry.tsx");
-    std::fs::write(&entry, std::fs::read_to_string(fixture("preview-app/video.tsx")).unwrap()).unwrap();
-    std::fs::copy(fixture("preview-app/orb.png"), dir.path().join("orb.png")).unwrap();
-    std::fs::write(dir.path().join("nsh.json"), "{\"capabilities\": {\"host\": [\"supermotion:*\"]}}\n").unwrap();
-    let prepared = supermotion::preview::prepare(&entry).expect("prepares the preview");
-    let name = prepared.entry.file_name().unwrap().to_string_lossy().into_owned();
-    let test_entry = prepared.entry.with_file_name("test.tsx");
+fn start_preview(entry: &Path) -> Driver<ApproxTextEngine> {
+    let name = entry.file_name().unwrap().to_string_lossy();
+    let test_entry = entry.with_file_name("test.tsx");
     let post = "{ id: \"test\", width: 640, height: 360, fps: 30, durationInFrames: 10, seed: null }";
     let source = format!(
         "import {{ host }} from \"nsh\";\nimport \"./{name}\";\nhost.post(\"supermotion:composition\", {post});\n"
@@ -1175,10 +1169,35 @@ fn the_preview_window_shows_the_scene_and_its_controls() {
     let mut driver =
         Driver::start(&bundle, Size::new(Points(1000.0), Points(800.0)), 1.0, ApproxTextEngine).expect("starts");
     driver.select(None).expect("selects");
+    driver
+}
+
+#[test]
+fn the_preview_window_shows_the_scene_and_its_controls() {
+    let (dir, entry) = scratch_app("preview-entry.tsx");
+    std::fs::write(&entry, std::fs::read_to_string(fixture("preview-app/video.tsx")).unwrap()).unwrap();
+    std::fs::copy(fixture("preview-app/orb.png"), dir.path().join("orb.png")).unwrap();
+    std::fs::write(dir.path().join("nsh.json"), "{\"capabilities\": {\"host\": [\"supermotion:*\"]}}\n").unwrap();
+    let prepared = supermotion::preview::prepare(&entry).expect("prepares the preview");
+    let mut driver = start_preview(&prepared.entry);
     let shown = step_texts(&mut driver, 0);
     for text in ["preview scene", "00:00.00", "00:00.10", "main · 10 frames"] {
         assert!(shown.iter().any(|item| item == text), "{text}: {shown:?}");
     }
+}
+
+#[test]
+fn the_preview_window_draws_a_named_icon() {
+    let (dir, entry) = scratch_app("preview-app/icon.tsx");
+    std::fs::write(dir.path().join("nsh.json"), "{\"capabilities\": {\"host\": [\"supermotion:*\"]}}\n").unwrap();
+    let prepared = supermotion::preview::prepare(&entry).expect("prepares the preview");
+    let mut driver = start_preview(&prepared.entry);
+    let batches = driver.step(0).expect("steps").batches;
+    let shown = texts(&batches);
+    let misspelled = r#"Icon: no icon "rocet"; the names are at https://lucide.dev/icons"#;
+    assert!(shown.iter().any(|text| text == misspelled), "{shown:?}");
+    let house = "Stroke(Some([MoveTo(Const(15.0), Const(21.0)), LineTo(Const(15.0), Const(13.0))";
+    assert!(format!("{batches:?}").contains(house), "the icon is not in the window");
 }
 
 const PLAIN_CONFIG: &str = "{\n  \"nsh\": \">=0.9.0\"\n}\n";

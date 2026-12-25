@@ -218,11 +218,11 @@
   {
     "name": "Icon",
     "kind": "component",
-    "one_line": "Icon drawn from SVG path data in a 24-unit box or from svg markup, with a draw-on animation.",
-    "plain": ["draw a tick mark", "small symbol drawing itself", "checkmark that traces on", "use my own svg shape"],
-    "technical": ["svg path", "line icon", "draw-on animation"],
+    "one_line": "Line icon by name from the built-in Lucide set of 2,207, or from your own SVG path data or markup, that can draw itself.",
+    "plain": ["draw a tick mark", "small symbol drawing itself", "checkmark that traces on", "use my own svg shape", "little pictures", "rocket symbol", "house or shopping cart picture", "ready made symbols by name"],
+    "technical": ["lucide icon set", "svg path", "line icon", "draw-on animation", "feather icons"],
     "related": ["Watermark", "Badge", "Notification"],
-    "example": "<Icon path=\"M4 12l5 5L20 6\" color=\"#22c55e\" drawFrames={30} />"
+    "example": "<Icon name=\"rocket\" size={160} color=\"#38bdf8\" drawFrames={30} />"
   },
   {
     "name": "Isometric",
