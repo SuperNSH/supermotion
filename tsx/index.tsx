@@ -121,7 +121,7 @@ export * from "./charts";
 export * from "./code";
 export * from "./blocks";
 export * from "./schema";
-export { useBake, type BakeEvent, type BakeHandle, type BakeSpec, type BakeSpecs } from "./bake";
+export { useBake, type BakeEvent, type BakeHandle, type BakeRows, type BakeSpec, type BakeSpecs } from "./bake";
 export * from "./lottie";
 export * from "./physics";
 export * from "./rope";

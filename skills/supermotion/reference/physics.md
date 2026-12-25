@@ -57,7 +57,7 @@ A joint is `{ type, a, b, anchorA?, anchorB? }`. `a` and `b` are body names (`"b
 
 ## Flat scenes
 
-With `plane: { pixelsPerMetre }` the scene is flat and written in composition pixels, y down: `positions`, `velocity`, anchors and `walls: { x, y }` are `[x, y]`, `rotations` and `spin` are one clockwise angle in degrees, shapes are `box` (`size: [w, h]`), `sphere` (a disc), `capsule` and `hull`, and `gravity` stays in m/s² with y up. `ground` is refused: use a `walls.y` bound. Each body group is saved as one `[x, y, angle]` row per body; no TSX call reads those rows yet, only the events do.
+With `plane: { pixelsPerMetre }` the scene is flat and written in composition pixels, y down: `positions`, `velocity`, anchors and `walls: { x, y }` are `[x, y]`, `rotations` and `spin` are one clockwise angle in degrees, shapes are `box` (`size: [w, h]`), `sphere` (a disc), `capsule` and `hull`, and `gravity` stays in m/s² with y up. `ground` is refused: use a `walls.y` bound. Each body group is saved as one `[x, y, angle]` row per body, in pixels and clockwise degrees: `useBake(name).useTrack(group)` gives `(frame) => rows` to place views with (the `physics-flat` composition in `examples/features/physics.tsx`).
 
 ## Sound on impact
 
@@ -71,5 +71,6 @@ A `hit` event is the moment two things, at least one of them a body, start to pu
 
 ## What was run
 
+- `physics-flat` in the same file (24 discs in a box) rendered 90 frames on the CPU with equal frame hashes at 1 and 8 workers.
 - `examples/features/physics.tsx` (dominoes, a Newton's cradle, falling letter blocks) rendered 150 frames on the CPU with equal frame hashes at 1 and 8 workers.
 - This was on macOS (Apple silicon). Equal results on Linux and Windows have not been checked.

@@ -50,6 +50,43 @@ fn events_and_tracks_are_there_at_frame_0() {
     );
 }
 
+fn rows(id: &str) -> Result<Value, String> {
+    let shown = run_in(crate::remote::current().cache(), id, None)?;
+    Ok(serde_json::from_str(&shown).expect("JSON text"))
+}
+
+#[test]
+fn a_track_reads_as_one_row_per_item_blended_and_held_at_the_ends() {
+    let row = |x: &str, y: u8| format!("[{x},{y},0,0,0,0,1]");
+    let one = |x| format!("[{},null]", row(x, 0));
+    let both = |x| format!("[{},{}]", row(x, 0), row(x, 1));
+    let want = [one("0"), one("0"), one("1.5"), both("2"), both("3"), both("3")].join(",");
+    let shown = run_in(crate::remote::current().cache(), "rows", None).expect("draws");
+    assert_eq!(shown, format!("[{want}]"));
+}
+
+#[test]
+fn a_flat_scene_reads_as_pixels_and_degrees() {
+    let rows = rows("flat-rows").expect("draws");
+    for at in 0..6 {
+        for (column, want) in [100.0, 50.0, 30.0].into_iter().enumerate() {
+            let got = rows[at][0][column].as_f64().expect("a number");
+            assert!((got - want).abs() < 1e-4, "row {at}: {}", rows[at]);
+        }
+    }
+}
+
+#[test]
+fn a_track_too_large_to_hand_to_js_says_so() {
+    let error = rows("too-long").expect_err("refused");
+    assert!(
+        error.contains(
+            r#"track "lines" holds 1400000 numbers; useTrack reads at most 1000000: lower the count or the duration"#
+        ),
+        "{error}"
+    );
+}
+
 #[test]
 fn the_specs_see_the_resolved_props() {
     assert_eq!(shown("function", Some(json!({ "count": 5 })))["count"], 5);

@@ -22,6 +22,15 @@ function Count() {
   return <Text>{String(useBake("pile").events().length)}</Text>;
 }
 
+function Rows() {
+  const rows = useBake("pile").useTrack("lines");
+  const shown = () => {
+    const all = [-1, 0, 1.5, 2, 3, 99].map(rows);
+    return all[0].length === 0 ? "" : JSON.stringify(all);
+  };
+  return <Text>{shown}</Text>;
+}
+
 function Misnamed() {
   useBake("pil");
   return <Text>never</Text>;
@@ -59,6 +68,21 @@ mount(() => (
     />
     <Composition id="shared" {...size} component={Count} bakes={lines("shared")} />
     <Composition id="many-events" {...size} component={Count} bakes={lines("many events", { hits: 20001 })} />
+    <Composition id="rows" {...size} component={Rows} bakes={lines("rows", { late: true })} />
+    <Composition
+      id="flat-rows"
+      {...size}
+      component={Rows}
+      bakes={{
+        pile: {
+          kind: "physics",
+          gravity: [0, 0, 0],
+          plane: { pixelsPerMetre: 100 },
+          bodies: { lines: { shape: "sphere", radius: 10, positions: [100, 50], rotations: 30 } },
+        },
+      }}
+    />
+    <Composition id="too-long" {...size} durationInFrames={200} component={Rows} bakes={lines("long", { count: 1000 })} />
     <Composition id="unknown-name" {...size} component={Misnamed} bakes={lines("unknown name")} />
     <Composition id="no-bakes" {...size} component={Misnamed} />
     <Composition id="not-finite" {...size} component={Count} bakes={lines("nan", { gravity: [0, 0 / 0] })} />

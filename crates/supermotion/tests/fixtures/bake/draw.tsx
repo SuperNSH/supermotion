@@ -40,11 +40,44 @@ function Written() {
   );
 }
 
+const dot = (x: number, y: number, color: string) => ({ left: 64 + x * 24, top: 40 + y * 12, width: 10, height: 10, backgroundColor: color });
+
+function Placed() {
+  const rows = useBake("lines").useTrack("lines");
+  const frame = useCurrentFrame();
+  return (
+    <AbsoluteFill style={{ backgroundColor: "#101018" }}>
+      {COLORS.map((color, item) => (
+        <AbsoluteFill
+          style={() => {
+            const row = rows(frame() * 1.5 - 2)[item];
+            return row ? dot(row[0], row[1], color) : { display: "none" };
+          }}
+        />
+      ))}
+    </AbsoluteFill>
+  );
+}
+
+function PlacedByHand() {
+  const frame = useCurrentFrame();
+  const held = () => Math.min(Math.max(frame() * 1.5 - 2, 0), 139);
+  return (
+    <AbsoluteFill style={{ backgroundColor: "#101018" }}>
+      {COLORS.map((color, item) => (
+        <AbsoluteFill style={() => dot(STEP[0] * held(), STEP[1] * held() + item, color)} />
+      ))}
+    </AbsoluteFill>
+  );
+}
+
 const size = { width: 128, height: 96, fps: 30, durationInFrames: 140 };
 
 mount(() => (
   <>
     <Composition id="baked" {...size} component={Baked} bakes={{ lines: { kind: "lines", tag: "draw", count: 3, step: [STEP[0], STEP[1], 0] } }} />
     <Composition id="written" {...size} component={Written} />
+    <Composition id="placed" {...size} component={Placed} bakes={{ lines: { kind: "lines", tag: "draw", count: 3, step: [STEP[0], STEP[1], 0] } }} />
+    <Composition id="placed-written" {...size} component={PlacedByHand} />
   </>
 ));

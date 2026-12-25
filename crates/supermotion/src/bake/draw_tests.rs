@@ -40,6 +40,16 @@ fn a_render_from_a_bake_matches_the_matrices_written_by_hand_on_cpu_and_gpu() {
 }
 
 #[test]
+fn a_view_placed_from_a_track_matches_one_placed_by_hand() {
+    let draw = |id, workers| hashes(id, |job| job.concurrency = Some(workers));
+    let placed = draw("placed", 1);
+    assert_ne!(placed[0], placed[40], "the dots move");
+    assert_eq!(placed, draw("placed-written", 1));
+    assert_eq!(draw("placed", 8), placed, "8 workers");
+    assert_eq!(hashes("placed", |job| job.frames = range(60, 90)), placed[60..=90], "a range");
+}
+
+#[test]
 fn baked_frames_do_not_depend_on_workers_ranges_or_segments() {
     let draw = |workers: usize, change: &dyn Fn(&mut RenderJob)| {
         hashes("baked", |job| {

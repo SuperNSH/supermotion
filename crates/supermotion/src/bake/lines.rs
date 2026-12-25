@@ -61,7 +61,7 @@ fn run(job: &Job) -> Result<BakeData, Error> {
             values: Values::Pose(values),
             names: Vec::new(),
             scale: None,
-            start: None,
+            start: job.spec["late"].as_bool().filter(|late| *late).map(|_| (0..count).map(|item| 2 * item).collect()),
         }],
         events,
         event_kinds: vec!["end".to_owned(), "hit".to_owned()],

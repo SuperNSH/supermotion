@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use crate::assets::{AssetResolver, Reads};
 
 pub(crate) mod audio;
+mod bake;
 mod cast;
 mod code;
 mod files;
@@ -40,6 +41,7 @@ const SHARED_CALLS: &[&str] = &[
     "read-text-file",
     "read-csv",
     "cast-frames",
+    "bake-track",
 ];
 
 const FONT_SHARED_CALLS: &[&str] = &["measure-text", "text-units", "fit-text", "text-fit", "text-outline"];
@@ -185,6 +187,7 @@ impl Kit {
 
     fn run(&self, name: &str, args: &Value) -> Result<Value, String> {
         [
+            bake::run,
             text::run,
             path::run,
             audio::run,

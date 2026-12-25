@@ -81,6 +81,44 @@ function Toys() {
   );
 }
 
+const BALLS = Array.from({ length: 24 }, (_, item): [number, number] => [200 + (item % 8) * 120 + (item % 3) * 14, 60 + Math.floor(item / 8) * 90]);
+
+const pit: PhysicsOptions = {
+  plane: { pixelsPerMetre: 100 },
+  walls: { x: [40, 1240], y: [-400, 680] },
+  bodies: { ball: { shape: "sphere", radius: 40, positions: BALLS, restitution: 0.6 } },
+};
+
+function Pit() {
+  const balls = useBake("pit").useTrack("ball");
+  const frame = useCurrentFrame();
+  return (
+    <AbsoluteFill style={{ backgroundColor: "#0b1120" }}>
+      {BALLS.map((_, item) => (
+        <AbsoluteFill
+          style={() => {
+            const row = balls(frame())[item];
+            if (!row) return { display: "none" };
+            const [x, y, angle] = row;
+            return {
+              left: x - 40,
+              top: y - 40,
+              width: 80,
+              height: 80,
+              borderRadius: 40,
+              backgroundImage: "linear-gradient(180deg, #fbbf24 50%, #f87171 50%)",
+              transform: `rotate(${angle}deg)`,
+            };
+          }}
+        />
+      ))}
+    </AbsoluteFill>
+  );
+}
+
 mount(() => (
-  <Composition id="physics" width={1280} height={720} fps={30} durationInFrames={150} component={Toys} bakes={{ toys: physics(scene) }} />
+  <>
+    <Composition id="physics" width={1280} height={720} fps={30} durationInFrames={150} component={Toys} bakes={{ toys: physics(scene) }} />
+    <Composition id="physics-flat" width={1280} height={720} fps={30} durationInFrames={90} component={Pit} bakes={{ pit: physics(pit) }} />
+  </>
 ));

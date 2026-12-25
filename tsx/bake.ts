@@ -1,5 +1,6 @@
 import { effect, untracked } from "nsh";
 import { bakeRequest, bakedByName, isLive, send, type BakeEvent } from "./host";
+import { useKit } from "./kit";
 import type { Baked3D, BakedInstances3D, ColorInput3D, Instances3D } from "./three";
 
 export type { BakeEvent };
@@ -7,6 +8,17 @@ export type { BakeEvent };
 export type BakeSpec = { kind: string; [field: string]: unknown };
 
 export type BakeSpecs = Record<string, BakeSpec>;
+
+export type BakeRows = (at: number) => (number[] | null)[];
+
+type TrackNumbers = {
+  frames: number;
+  items: number;
+  channels: number;
+  pose: boolean;
+  start: number[] | null;
+  values: number[];
+};
 
 export type BakeHandle = {
   ready: boolean;
@@ -16,6 +28,7 @@ export type BakeHandle = {
   events: (filter?: { kind?: string }) => BakeEvent[];
   instances: (track: string, at: number, options?: { colors?: ColorInput3D[] }) => Instances3D | BakedInstances3D;
   transform: (track: string, item: number, at: number) => Baked3D | null;
+  useTrack: (track: string) => BakeRows;
 };
 
 const NOT_READY: BakeHandle = {
@@ -26,7 +39,34 @@ const NOT_READY: BakeHandle = {
   events: () => [],
   instances: () => ({ matrices: [] }),
   transform: () => null,
+  useTrack: () => () => [],
 };
+
+function rowsAt(data: TrackNumbers, at: number): (number[] | null)[] {
+  if (!Number.isFinite(at)) throw new Error(`useTrack: at must be a finite number, got ${at}`);
+  const { frames, items, channels, pose, start, values } = data;
+  const held = Math.min(Math.max(at, 0), frames - 1);
+  const frame = Math.floor(held);
+  const next = Math.min(frame + 1, frames - 1);
+  const t = held - frame;
+  return Array.from({ length: items }, (_, item) => {
+    if (start !== null && frame < start[item]) return null;
+    const from = (frame * items + item) * channels;
+    const row = values.slice(from, from + channels);
+    if (t === 0) return row;
+    const to = (next * items + item) * channels;
+    const turned = pose && row.slice(3).reduce((dot, value, i) => dot + value * values[to + 3 + i], 0) < 0;
+    for (let i = 0; i < channels; i++) {
+      const goal = turned && i >= 3 ? -values[to + i] : values[to + i];
+      row[i] += (goal - row[i]) * t;
+    }
+    if (pose) {
+      const length = Math.hypot(row[3], row[4], row[5], row[6]);
+      if (length > 0) for (let i = 3; i < 7; i++) row[i] /= length;
+    }
+    return row;
+  });
+}
 
 function quoted(names: string[]): string {
   return names.length === 0 ? "none" : names.map((name) => `"${name}"`).join(", ");
@@ -58,6 +98,13 @@ export function useBake(name: string): BakeHandle {
       colors: options?.colors,
     }),
     transform: (wanted, item, at) => ({ key: bake.key, track: track(wanted).name, item, at }),
+    useTrack: (wanted) => {
+      const answer = useKit<TrackNumbers | null>("bake-track", { key: bake.key, track: track(wanted).name }, null);
+      return (at) => {
+        const data = answer();
+        return data === null ? [] : rowsAt(data, at);
+      };
+    },
   };
 }
 

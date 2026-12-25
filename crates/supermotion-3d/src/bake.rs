@@ -614,6 +614,10 @@ impl Bake {
         true
     }
 
+    pub fn row(&self, track: &Track, item: u32, frame: u32, out: &mut [f32]) {
+        out.iter_mut().zip(self.floats(track, item, frame)).for_each(|(out, value)| *out = value);
+    }
+
     pub fn indices(&self, track: &Track, frame: u32) -> Vec<[u32; 3]> {
         if track.kind != TrackKind::Indices {
             return Vec::new();
