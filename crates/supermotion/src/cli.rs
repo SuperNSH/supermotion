@@ -146,6 +146,8 @@ enum Cmd {
     Voices,
     #[command(about = "Write word-timed captions for an audio file: JSON words, SRT or WebVTT.")]
     Transcribe(TranscribeArgs),
+    #[command(about = "Write mouth cues heard in a voice file, using the Rhubarb Lip Sync program.")]
+    Lipsync(LipsyncArgs),
     #[command(about = "Run a slow filter over a clip once and save the result as a new file.")]
     Prep {
         #[command(subcommand)]
@@ -978,6 +980,14 @@ struct TranscribeArgs {
     command: Option<String>,
 }
 
+#[derive(Args)]
+struct LipsyncArgs {
+    #[arg(help = "The audio file: any format ffmpeg reads.")]
+    audio: PathBuf,
+    #[arg(short = 'o', long, help = "The mouth cues to write, as JSON.")]
+    output: PathBuf,
+}
+
 #[derive(Subcommand)]
 enum PrepCmd {
     #[command(about = "Slow a clip down, making the frames in between. The result has no sound.")]
@@ -1545,6 +1555,7 @@ fn command_json(command: &Cmd) -> bool {
         | Cmd::Voice(_)
         | Cmd::Voices
         | Cmd::Transcribe(_)
+        | Cmd::Lipsync(_)
         | Cmd::Prep { .. }
         | Cmd::Mcp => false,
     }
@@ -1581,6 +1592,7 @@ fn entry_of(command: &Cmd) -> Option<&Path> {
         | Cmd::Voice(_)
         | Cmd::Voices
         | Cmd::Transcribe(_)
+        | Cmd::Lipsync(_)
         | Cmd::Prep { .. }
         | Cmd::Fonts { .. }
         | Cmd::Cache { .. }
@@ -1684,6 +1696,7 @@ fn dispatch(command: Cmd, cancel: &Cancel, extensions: &Extensions) -> Result<Ex
         Cmd::Voice(args) => run_voice(args).map(|()| ExitCode::SUCCESS),
         Cmd::Voices => run_voices().map(|()| ExitCode::SUCCESS),
         Cmd::Transcribe(args) => run_transcribe(args).map(|()| ExitCode::SUCCESS),
+        Cmd::Lipsync(args) => run_lipsync(&args).map(|()| ExitCode::SUCCESS),
         Cmd::Prep { command } => run_prep(command).map(|()| ExitCode::SUCCESS),
         Cmd::Fonts { command } => run_fonts(command).map(|()| ExitCode::SUCCESS),
         Cmd::Cache { command } => run_cache(command).map(|()| ExitCode::SUCCESS),
@@ -2935,6 +2948,12 @@ fn run_transcribe(args: TranscribeArgs) -> Result<(), Error> {
         command: args.command,
     })?;
     out!("wrote {} word(s) to {} (engine {})", summary.words, output.display(), summary.engine);
+    Ok(())
+}
+
+fn run_lipsync(args: &LipsyncArgs) -> Result<(), Error> {
+    let count = voice::lipsync(&args.audio, &args.output)?;
+    out!("wrote {count} mouth cue(s) to {}", args.output.display());
     Ok(())
 }
 

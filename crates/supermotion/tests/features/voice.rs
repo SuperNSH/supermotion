@@ -583,3 +583,58 @@ fn narration_defaults_voice_to_true_and_allows_omitting_timings() {
     assert_eq!(non_voice_clips.len(), 1, "one clip");
     assert!(!non_voice_clips[0].mix.voice, "explicit voice={{false}} is respected");
 }
+
+#[cfg(unix)]
+fn lipsync_with(dir: &Path, rhubarb: &Path) -> Output {
+    let audio = fixture("tone.wav");
+    Command::new(env!("CARGO_BIN_EXE_supermotion"))
+        .current_dir(dir)
+        .env("RHUBARB", rhubarb)
+        .args(["lipsync", audio.to_str().expect("a UTF-8 path"), "-o", "cues.json"])
+        .output()
+        .expect("the CLI starts")
+}
+
+#[cfg(unix)]
+#[test]
+fn lipsync_writes_what_rhubarb_hears_in_our_mouth_shapes() {
+    let dir = scratch();
+    let output = lipsync_with(dir.path(), &fixture("fake-rhubarb.sh"));
+    assert!(output.status.success(), "{}", words_of(&output));
+    assert_eq!(calls(dir.path()), ["-f json -q -o", "RIFF"]);
+    let text = std::fs::read_to_string(dir.path().join("cues.json")).expect("the cues are written");
+    let cue = |from: u32, to: u32, shape: &str| json!({"fromMs": from, "toMs": to, "shape": shape});
+    assert_eq!(
+        serde_json::from_str::<Value>(&text).expect("the cues are JSON"),
+        json!({
+            "kind": "supermotion-mouth-cues",
+            "version": 1,
+            "cues": [
+                cue(50, 150, "closed"),
+                cue(150, 290, "teeth"),
+                cue(290, 400, "wide"),
+                cue(400, 550, "open"),
+                cue(550, 700, "round"),
+                cue(700, 800, "open"),
+            ],
+        })
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn lipsync_without_rhubarb_says_how_to_get_it_and_writes_nothing() {
+    let dir = scratch();
+    let audio = fixture("tone.wav");
+    let output = Command::new(env!("CARGO_BIN_EXE_supermotion"))
+        .current_dir(dir.path())
+        .env("PATH", "")
+        .env_remove("RHUBARB")
+        .args(["lipsync", audio.to_str().expect("a UTF-8 path"), "-o", "cues.json"])
+        .output()
+        .expect("the CLI starts");
+    assert!(!output.status.success());
+    let text = words_of(&output);
+    assert!(text.contains("Rhubarb Lip Sync") && text.contains("RHUBARB"), "{text}");
+    assert!(!dir.path().join("cues.json").exists());
+}
