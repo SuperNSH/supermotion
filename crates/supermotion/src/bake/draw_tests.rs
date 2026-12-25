@@ -19,13 +19,20 @@ fn hashes(id: &str, change: impl FnOnce(&mut RenderJob)) -> Vec<String> {
     std::fs::read_to_string(list).expect("hashes").lines().map(str::to_owned).collect()
 }
 
+fn renderers() -> Vec<Renderer> {
+    let ready = nsh_render::SharedGpuContext::get().and_then(|shared| shared.ganesh_available());
+    let required = std::env::var_os("NSH_REQUIRE_GPU").is_some_and(|value| !value.is_empty());
+    assert!(ready.is_ok() || !required, "NSH_REQUIRE_GPU is set, and this machine has no GPU renderer: {ready:?}");
+    if ready.is_ok() { vec![Renderer::Cpu, Renderer::Gpu] } else { vec![Renderer::Cpu] }
+}
+
 fn range(start: u32, end: u32) -> Option<FrameSpan> {
     Some(FrameRange::new(start, end).expect("a range").into())
 }
 
 #[test]
 fn a_render_from_a_bake_matches_the_matrices_written_by_hand_on_cpu_and_gpu() {
-    for renderer in [Renderer::Cpu, Renderer::Gpu] {
+    for renderer in renderers() {
         let draw = |id| {
             hashes(id, |job| {
                 job.renderer = renderer;
@@ -51,7 +58,7 @@ fn a_view_placed_from_a_track_matches_one_placed_by_hand() {
 
 #[test]
 fn baked_points_and_triangles_draw_like_the_same_ones_written_by_hand_on_cpu_and_gpu() {
-    for renderer in [Renderer::Cpu, Renderer::Gpu] {
+    for renderer in renderers() {
         let draw = |id, workers| {
             hashes(id, |job| {
                 job.renderer = renderer;

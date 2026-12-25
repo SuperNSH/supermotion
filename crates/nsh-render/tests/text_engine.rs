@@ -1,11 +1,11 @@
 use std::sync::Arc;
 
 use nsh_core::{
-    AttachmentAlignments, AttributedText, Color, FontFamily, FontVariationSettings, ResolvedTextStyle, TextAlign,
-    TextEngine, TextSpan, VerticalAlign,
+    AttachmentAlignments, AttributedText, Color, FontFamily, FontVariant, FontVariationSettings, ResolvedTextStyle,
+    TextAlign, TextEngine, TextSpan, VerticalAlign,
     geometry::{Points, Size, px},
 };
-use nsh_render::{FontRegistry, Painter, SkiaTextEngine, SkiaTextLayout};
+use nsh_render::{FontRegistry, Painter, SkiaTextEngine, SkiaTextLayout, TextShape, TextShaper};
 use nsh_scene::{
     DisplayItem, DisplayList,
     display::{Point, Rgba, Size as ListSize, TextItem},
@@ -491,6 +491,7 @@ fn text_laid_out_at_its_measured_width_keeps_the_lines_it_was_measured_with() {
 const STEM_REGULAR: &[u8] = include_bytes!("../../supermotion/tests/fixtures/fonts/Stem-Regular.ttf");
 const STEM_BOLD: &[u8] = include_bytes!("../../supermotion/tests/fixtures/fonts/Stem-Bold.ttf");
 const STEM_VARIABLE: &[u8] = include_bytes!("../../supermotion/tests/fixtures/fonts/StemVariable.ttf");
+const STEM_WIDE: &[u8] = include_bytes!("../../supermotion/tests/fixtures/fonts/StemWide.ttf");
 
 fn stem_width(registry: &FontRegistry, family: &str, weight: u16) -> f32 {
     let outline = registry.text_outline("I", family, weight, 1000.0).expect(family);
@@ -522,6 +523,31 @@ fn an_outline_of_a_variable_font_follows_its_weight_axis_and_stops_at_its_ends()
     for (weight, stem) in [(1, 80.0), (100, 80.0), (500, 400.0), (900, 720.0), (1000, 720.0)] {
         assert_eq!(stem_width(&registry, "Stem Variable", weight), stem, "weight {weight}");
     }
+}
+
+#[test]
+fn a_variable_font_measures_wider_as_its_weight_axis_widens_it() {
+    let registry = registry_of(&[STEM_WIDE]);
+    let widths = |font_weight: u16, axes: &str| {
+        let shape = TextShape {
+            text: "III".to_owned(),
+            family: Some("Stem Variable".to_owned()),
+            font_size: 80.0,
+            font_weight,
+            italic: false,
+            variant: FontVariant::default(),
+            variations: FontVariationSettings::parse(axes).expect("axis settings"),
+            letter_spacing: 0.0,
+            line_height: 0.0,
+            align: TextAlign::Left,
+            max_width: None,
+            max_lines: 0,
+        };
+        TextShaper::new(&registry).shape(&shape, &[]).width.round()
+    };
+    let by_weight = [100, 200, 500, 900].map(|weight| widths(weight, "normal"));
+    let by_axis = [100, 200, 500, 900].map(|weight| widths(400, &format!("\"wght\" {weight}")));
+    assert_eq!((by_weight, by_axis), ([240.0, 252.0, 288.0, 336.0], [240.0, 252.0, 288.0, 336.0]));
 }
 
 #[test]

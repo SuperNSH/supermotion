@@ -611,7 +611,7 @@ fn clip_on(mode: &str, renderer: Renderer) -> Picture {
 
 fn gpu_or_skip() -> bool {
     let required = std::env::var_os("NSH_REQUIRE_GPU").is_some_and(|value| !value.is_empty());
-    required || nsh_render::Gpu::lazy().available()
+    required || nsh_render::SharedGpuContext::get().is_ok_and(|shared| shared.ganesh_available().is_ok())
 }
 
 fn assert_gradient_only_inside_letters(renderer: Renderer) {
