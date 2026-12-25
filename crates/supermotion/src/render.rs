@@ -2518,8 +2518,9 @@ fn blend(
     let Some((first, _)) = parts.first() else {
         return Err(Error::engine("a blended frame has no sub-frames"));
     };
-    for (list, _) in parts {
-        crate::three::prepare_list(list, painter.gpu_context())?;
+    for (index, (list, _)) in parts.iter().enumerate() {
+        crate::three::prepare_list(list, painter.gpu_context())
+            .map_err(|error| if index == 0 { error } else { error.in_sub_frame() })?;
     }
     #[cfg(target_os = "macos")]
     if let Some(frame) = paint_into_pixel_buffer(painter, output, |painter, surface| {
@@ -2573,11 +2574,13 @@ impl SubFrames {
         Self { parts: Vec::new(), hasher: blake3::Hasher::new() }
     }
 
-    fn push(&mut self, list: DisplayList, hash: [u8; 32]) {
-        self.hasher.update(&hash);
+    fn push(&mut self, list: DisplayList, hash: [u8; 32], times: u32) {
+        for _ in 0..times {
+            self.hasher.update(&hash);
+        }
         match self.parts.last_mut() {
-            Some((_, previous, weight)) if *previous == hash => *weight += 1,
-            _ => self.parts.push((list, hash, 1)),
+            Some((_, previous, weight)) if *previous == hash => *weight += times,
+            _ => self.parts.push((list, hash, times)),
         }
     }
 
@@ -2816,9 +2819,17 @@ impl Stepper {
     }
 
     pub(crate) fn step(&mut self, frame: u32, paint: bool) -> Result<Option<Stepped>, Error> {
+        let stepped = self.step_sub_frames(frame, paint);
+        stepped.map_err(|error| if self.driver.between_frames() { error.in_sub_frame() } else { error })
+    }
+
+    fn step_sub_frames(&mut self, frame: u32, paint: bool) -> Result<Option<Stepped>, Error> {
         let mut subframes = SubFrames::new();
-        let offsets = if paint { &self.offsets[..] } else { &self.offsets[..1] };
-        for &offset in offsets {
+        let held = self.meta.duration_in_frames > 1 && frame + 1 >= self.meta.duration_in_frames;
+        let steps = if paint && !held { self.offsets.len() } else { 1 };
+        let times = if held { self.samples } else { 1 };
+        for index in 0..steps {
+            let offset = self.offsets[index];
             let output = self.driver.step_at(frame, offset)?;
             for batch in &output.batches {
                 self.scene.apply(batch);
@@ -2874,7 +2885,7 @@ impl Stepper {
                 }
             }
             let hash = list.hash();
-            subframes.push(list, hash);
+            subframes.push(list, hash, times);
         }
         self.videos.end_pass();
         if !paint {

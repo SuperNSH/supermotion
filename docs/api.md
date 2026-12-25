@@ -247,13 +247,18 @@ Frame `k` is the average of `samples` sub-frames at the times `(k + i / samples 
 `shutterAngle` is above 0 and at most 360 (default 180). It is off unless set. `supermotion render --motion-blur N
 [--shutter DEG]` overrides the composition's setting, and `still` and `frames` take the same flags.
 
+The last frame of the clip has no blur, because its shutter would show times after the clip's end. So a value that runs over
+the whole clip, such as `interpolate(frame(), [0, 59], [0, 1])` in 60 frames, stays in its range. A composition of one
+frame, such as a `<Still>`, keeps its blur.
+
 The average is taken in linear light with premultiplied alpha, using fixed integer tables, so the frames do not
 depend on the painter count.
 
 The app sees the fractional frame. `useCurrentFrame()` returns `k + fraction`, `useAnimatedFrame()` follows it,
 and native animations are evaluated at each sub-frame time. A counter shown as text needs `Math.floor(frame())`,
 or it shows values such as `12.333`. `<Sequence>` ranges apply to the sub-frame times: a sub-frame is inside a
-sequence when its time is inside the sequence's range.
+sequence when its time is inside the sequence's range. The last frame of a sequence is blurred, so a value that runs
+over its frames goes a little past the end there: add `{ extrapolateRight: "clamp" }` where a prop has a range.
 
 `requestAnimationFrame` callbacks run once per sub-frame, so an animation driven by them advances at the sub-frame
 rate. A render that starts late (`--frames 100..`) still steps frames 0 to 99 with every sub-frame before it paints,

@@ -99,14 +99,14 @@ fn parse_stored(
         StoredScene::Multi(descriptions) => {
             let mut parsed_cache: FxHashMap<&str, Arc<Scene>> = FxHashMap::default();
             let mut scenes = Vec::with_capacity(descriptions.len());
-            for description in descriptions.iter() {
+            for (index, description) in descriptions.iter().enumerate() {
                 if let Some(existing) = parsed_cache.get(description.as_ref()) {
                     scenes.push(existing.clone());
                     continue;
                 }
-                let scene = supermotion_3d::parse_scene(description, &mut loader)
-                    .map(Arc::new)
-                    .map_err(|error| error.message().to_owned())?;
+                let scene = supermotion_3d::parse_scene(description, &mut loader).map(Arc::new).map_err(|error| {
+                    format!("{} (in motion blur sub-frame {} of {})", error.message(), index + 1, descriptions.len())
+                })?;
                 parsed_cache.insert(description.as_ref(), scene.clone());
                 scenes.push(scene);
             }

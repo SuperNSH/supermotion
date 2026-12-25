@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use base64::Engine as _;
-use supermotion::{FrameRange, FramesJob, Renderer, compositions, render_frames};
+use supermotion::{FrameRange, FramesJob, MotionBlur, Renderer, compositions, render_frames};
 use tempfile::TempDir;
 
 const TILE: (usize, usize) = (48, 36);
@@ -417,6 +417,54 @@ fn path_quality_traces_the_same_frames_under_every_renderer_worker_count_and_sta
             assert!(first == draw(id, renderer, 4, None), "{id} under {renderer:?}");
             assert!(first[2] == draw(id, renderer, 1, Some("2..2"))[0], "{id}: a frame alone under {renderer:?}");
         }
+    }
+}
+
+fn blurred(
+    stage: &Stage,
+    id: &str,
+    option: bool,
+    props: &serde_json::Value,
+    frames: Option<(u32, u32)>,
+    workers: usize,
+) -> Result<Vec<Image>, String> {
+    stage.render("blur_edges.tsx", id, |job| {
+        let mut props = props.clone();
+        props["blur"] = (!option).into();
+        job.props = Some(props);
+        job.motion_blur = option.then(|| MotionBlur::new(4, 360.0).expect("a blur"));
+        job.frames = frames.map(|(start, end)| FrameRange { start, end }.into());
+        job.concurrency = Some(workers);
+    })
+}
+
+#[test]
+fn motion_blur_holds_the_first_and_last_frame_of_a_clip() {
+    let stage = Stage::new();
+    let none = serde_json::json!({});
+    let still = |id: &str| stage.render("blur_edges.tsx", id, |_| {}).expect("renders");
+    let (edges, fade, one) = (still("edges"), still("fade"), still("one"));
+    for option in [false, true] {
+        let held = blurred(&stage, "edges", option, &none, None, 1);
+        assert!(held.as_ref() == Ok(&edges), "option {option}: a time outside the clip was drawn: {:?}", held.err());
+        let faded = blurred(&stage, "fade", option, &none, None, 1).expect("a fade over the whole clip renders");
+        assert!(faded[2] != fade[2], "option {option}: the frames between are blurred");
+        assert!(!option || faded[5] == fade[5], "the option's shutter opens at the frame, so the last one is still");
+        assert!(blurred(&stage, "fade", option, &none, None, 4).as_ref() == Ok(&faded), "option {option}: 4 workers");
+        let late = blurred(&stage, "fade", option, &none, Some((5, 5)), 1).expect("renders");
+        assert!(late[..] == faded[5..], "option {option}: the last frame alone");
+        let lone = blurred(&stage, "one", option, &none, None, 1).expect("renders");
+        assert!(lone != one, "option {option}: a one-frame composition keeps its blur");
+    }
+}
+
+#[test]
+fn an_error_from_a_time_between_frames_names_motion_blur() {
+    let stage = Stage::new();
+    for option in [false, true] {
+        let error = blurred(&stage, "clip", option, &serde_json::json!({}), None, 1)
+            .expect_err("the fade leaves 0 to 1 between the frames of its sequence");
+        assert!(error.contains("opacity must be from 0 to 1") && error.contains("motion blur"), "{option}: {error}");
     }
 }
 

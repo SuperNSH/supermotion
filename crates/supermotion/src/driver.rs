@@ -777,6 +777,10 @@ impl<M: TextEngine + 'static> Driver<M> {
         Ok(())
     }
 
+    pub(crate) fn between_frames(&self) -> bool {
+        self.frame_now.fract() != 0.0
+    }
+
     pub(crate) fn seek_to(&mut self, frame: u32) {
         self.next_frame = frame;
         self.sub_offset = 0.0;

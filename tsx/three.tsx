@@ -2,7 +2,7 @@ import { cleanup, computed, context, effect, Image, signal, Text, untracked, Vie
 
 import { parseColor, type Rgba } from "./color-parse";
 import type { LiveBaker } from "./bake";
-import { type BakedData, isAudioPass, isLive, isPreview, rootFrame, send, withSubframe } from "./host";
+import { type BakedData, ConfigContext, isAudioPass, isLive, isPreview, rootFrame, send, withSubframe } from "./host";
 import { useKit } from "./kit";
 import { hashSeed, shownNumber } from "./math";
 
@@ -2478,8 +2478,17 @@ export function previewBaker(client: () => Preview3dClient = getPreviewClient): 
   };
 }
 
+function subframeScene(frame: number, offset: number, build: () => string): string {
+  try {
+    return withSubframe(offset, build);
+  } catch (error) {
+    throw new Error(`${previewErrorMessage(error)} (in a motion blur sub-frame, at frame ${frame + offset})`);
+  }
+}
+
 function createSceneDescriptor(values: SceneValues, emitters: Emit[], revision: () => number): () => string | string[] {
   const component = "Scene3D";
+  const last = ConfigContext().durationInFrames - 1;
   const buildScene = (): string => {
     const antialias = values.antialias ?? 2;
     if (antialias !== 1 && antialias !== 2 && antialias !== 4) {
@@ -2536,7 +2545,7 @@ function createSceneDescriptor(values: SceneValues, emitters: Emit[], revision: 
     try {
       for (let i = 0; i < mb.samples; i++) {
         const offset = ((i + 0.5) / mb.samples - 0.5) * shutter;
-        const json = withSubframe(offset, buildScene);
+        const json = subframeScene(frame, last > 0 ? Math.min(Math.max(offset, -frame), last - frame) : offset, buildScene);
         if (i > 0 && json !== subframes[0]) allEqual = false;
         subframes.push(json);
       }
