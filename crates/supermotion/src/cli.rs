@@ -26,6 +26,7 @@ use crate::{
     prep::{self, Filter, SlowMode, Strength},
     registry, render, render_audio, render_frames, render_still, report, review, runner, scale_to, show, skill,
     timespec::{self, TimeList, TimePoint, TimeRange},
+    types::{refresh_types, unused_tsconfig},
     voice,
     watch::{Entry, snapshot},
 };
@@ -74,7 +75,7 @@ enum Cmd {
     Show(ShowArgs),
     /// Scaffold a project in DIR (default: the current directory).
     Init {
-        /// Where to write video.tsx, nsh.json, README.md and .gitignore.
+        /// Where to write video.tsx, nsh.json, README.md, .gitignore, tsconfig.json and the editor types.
         dir: Option<PathBuf>,
         /// Replace files that already exist.
         #[arg(long)]
@@ -91,6 +92,9 @@ enum Cmd {
         /// Print each template's name, length and description, and write nothing.
         #[arg(long)]
         list: bool,
+        /// Only rewrite the editor types in .supermotion/, adding tsconfig.json if there is none.
+        #[arg(long, conflicts_with_all = ["force", "template", "format", "style", "list"])]
+        types: bool,
     },
     /// Copy a ready-made item's source into this project, where it is yours to edit.
     Add(AddArgs),
@@ -1405,9 +1409,11 @@ pub fn run(extensions: Extensions) -> ExitCode {
 fn run_command(extensions: Extensions) -> ExitCode {
     let cli = Cli::parse();
     let json = command_json(&cli.command);
-    let delegated = match entry_of(&cli.command) {
-        Some(entry) => runner::delegate(entry),
-        None => Ok(None),
+    let delegated = match &cli.command {
+        Cmd::Init { dir, types: true, list: false, .. } => {
+            runner::delegate_app(dir.as_deref().unwrap_or(Path::new(".")))
+        }
+        command => entry_of(command).map_or(Ok(None), runner::delegate),
     };
     match delegated {
         Ok(Some(code)) => return ExitCode::from(code),
@@ -1567,12 +1573,22 @@ fn dispatch(command: Cmd, cancel: &Cancel, extensions: &Extensions) -> Result<Ex
     match command {
         Cmd::Find(args) => run_find(args),
         Cmd::Show(args) => run_show(args),
-        Cmd::Init { dir, force, template, format, style, list } => {
+        Cmd::Init { dir, force, template, format, style, list, types } => {
             if list {
                 out!("{}", listing());
                 return Ok(ExitCode::SUCCESS);
             }
             let dir = dir.unwrap_or_else(|| PathBuf::from("."));
+            if types {
+                out!("wrote {} in {}", names(&refresh_types(&dir, extensions)?), dir.display());
+                if let Some(own) = unused_tsconfig(&dir) {
+                    say!(
+                        "supermotion: {} does not extend ./.supermotion/tsconfig.json, so it does not use these types: add that path to \"extends\"",
+                        own.display()
+                    );
+                }
+                return Ok(ExitCode::SUCCESS);
+            }
             let scaffolded = scaffold_styled(&dir, force, template.into(), format.into(), style.map(Style::from))?;
             out!("scaffolded {} in {}", names(&scaffolded.files), dir.display());
             out!("next: supermotion render video.tsx -o out.mp4");

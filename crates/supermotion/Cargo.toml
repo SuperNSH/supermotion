@@ -19,6 +19,7 @@ path = "src/main.rs"
 [features]
 # why: nsh-core keeps the source paths of an app's asset files in a release build only with this feature, and the runner needs them.
 declarations = ["nsh-core/declarations"]
+default = ["declarations"]
 
 [dependencies]
 base64 = { workspace = true }

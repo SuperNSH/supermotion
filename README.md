@@ -104,10 +104,12 @@ CI builds, tests and renders on Linux, macOS and Windows.
 
 ## Commands
 
-### `supermotion init [dir] [--force] [--template NAME] [--format FRAME] [--style NAME] [--list]`
+### `supermotion init [dir] [--force] [--template NAME] [--format FRAME] [--style NAME] [--list] [--types]`
 
-Writes `video.tsx`, `nsh.json`, `README.md` and `.gitignore` into `dir` (default `.`). Existing files
-are refused unless `--force`. `--template` picks the starting composition: `blank` (default) or one of 19 more, which
+Writes `video.tsx`, `nsh.json`, `README.md`, `.gitignore`, `tsconfig.json` and `.supermotion/` into `dir` (default `.`). Existing files
+are refused unless `--force`. `.supermotion/` holds the types of `supermotion` (its own TSX sources), `nsh` and `nsh-webgpu`,
+so `tsc -p .` or an editor flags a wrong prop; renders do not read it. `--types` only rewrites `.supermotion/`, and adds
+`tsconfig.json` if there is none; run it after cloning or upgrading. `--template` picks the starting composition: `blank` (default) or one of 19 more, which
 [docs/templates.md](docs/templates.md) describes. `--list` prints each name with its length and a line on what it shows, and writes nothing. `--format` sets the frame: `16:9` (default, 1920 by 1080), `9:16` (1080 by 1920) or `1:1`
 (1080 by 1080). `--style` starts the template in one of the ten art styles (`editorial-folio`, `risograph-cobalt`,
 `atelier-bloom`, `neobrutal-zine`, `broadside-poster`, `signal-magazine`, `swiss-precision`, `drafting-vellum`,

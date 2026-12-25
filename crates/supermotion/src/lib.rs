@@ -52,6 +52,7 @@ mod svg_motion;
 mod three;
 pub mod timespec;
 mod tsx_scan;
+mod types;
 mod unknown_props;
 mod video;
 mod voice;
@@ -74,3 +75,4 @@ pub use studio_edits::{
     EditDocument, ImageCache, Kind, Layer, MAX_UNDO, SIDECAR_FORMAT, bundled_font, check_images, composite, fonts,
     measured, overlay, parse_hide, project_root, to_tsx,
 };
+pub use types::refresh_types;

@@ -56,3 +56,22 @@ if [ -n "$errors" ]; then
   exit 1
 fi
 echo "no type errors in tsx/, the templates, the examples and the registry"
+
+project="$app/init"
+cargo run --quiet --locked --manifest-path "$root/Cargo.toml" -p supermotion -- init "$project" --force >/dev/null
+report="$(nsh check "$project/video.tsx" --format json || true)"
+if ! jq -e '[.diagnostics[] | select(.severity == "error")] | length == 0' <<< "$report" >/dev/null 2>&1; then
+  echo "a project from supermotion init has type errors: $report" >&2
+  exit 1
+fi
+cat >> "$project/video.tsx" <<'TSX'
+
+import { LowerThird as Misspelled } from "supermotion";
+export const Typo = () => <Misspelled name="a" titel="b" />;
+TSX
+report="$(nsh check "$project/video.tsx" --format json || true)"
+if ! jq -e 'any(.diagnostics[]; .severity == "error" and (.message | contains("titel")))' <<< "$report" >/dev/null 2>&1; then
+  echo "the types that supermotion init writes let a misspelled prop through: $report" >&2
+  exit 1
+fi
+echo "a project from supermotion init type checks, and a misspelled prop does not"

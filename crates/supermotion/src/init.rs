@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use crate::Error;
+use crate::{Error, Extensions, types};
 
 const NSH_JSON: &str = include_str!("../templates/nsh.json");
 const README: &str = include_str!("../templates/README.md");
@@ -230,8 +230,13 @@ pub fn scaffold_styled(
     style: Option<Style>,
 ) -> Result<Scaffold, Error> {
     let video = styled(&frame(template.source(aspect), aspect), style);
-    let files =
-        [("video.tsx", video.as_str()), ("nsh.json", NSH_JSON), ("README.md", README), (".gitignore", GITIGNORE)];
+    let files = [
+        ("video.tsx", video.as_str()),
+        ("nsh.json", NSH_JSON),
+        ("README.md", README),
+        (".gitignore", GITIGNORE),
+        (types::TSCONFIG, types::own_tsconfig()),
+    ];
     std::fs::create_dir_all(dir).map_err(|error| Error::io(format!("creating {}", dir.display()), error))?;
     if !force {
         let existing: Vec<PathBuf> =
@@ -247,6 +252,7 @@ pub fn scaffold_styled(
         std::fs::write(&path, source).map_err(|error| Error::io(format!("writing {}", path.display()), error))?;
         written.push(path);
     }
+    types::write_generated(dir, &Extensions::default())?;
     Ok(Scaffold { dir: dir.to_path_buf(), files: written })
 }
 

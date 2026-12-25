@@ -207,6 +207,20 @@ fn a_rust_app_builds_its_runner_and_the_command_runs_in_it() {
 }
 
 #[test]
+fn init_types_on_a_rust_app_is_written_by_its_runner() {
+    let dir = scratch("types");
+    app(dir.path(), "{\"rust\": \"native\"}\n");
+    let project = dir.path().join("app");
+    let bin = fake_toolchain(dir.path());
+
+    let output = cli(dir.path(), &bin).args(["init", "--types"]).arg(&project).output().expect("the CLI runs");
+
+    assert!(output.status.success(), "{}", text(&output));
+    let log = std::fs::read_to_string(dir.path().join("runner.log")).expect("the runner ran");
+    assert_eq!(log, format!("args: init --types {}\nrunner: 1\n", project.display()));
+}
+
+#[test]
 fn a_failed_build_shows_cargos_output_and_exits_1() {
     let dir = scratch("failed");
     let entry = app(dir.path(), "{\"rust\": \"native\"}\n");
