@@ -4,8 +4,9 @@ use serde_json::{Map, Value, json};
 
 use crate::{
     catalogue::Entry,
+    find::Finder,
     props::{self, Prop, Shape},
-    registry, skill,
+    registry, skill, suggest,
 };
 
 pub(crate) struct Shown<'a> {
@@ -18,7 +19,7 @@ pub(crate) struct Shown<'a> {
     guide: Option<&'static str>,
 }
 
-pub(crate) fn shown<'a>(entry: &'a Entry, items: &BTreeSet<String>) -> Shown<'a> {
+fn shown<'a>(entry: &'a Entry, items: &BTreeSet<String>) -> Shown<'a> {
     let name = entry.name.as_str();
     let (head, keys) = name.split_once('.').map_or((name, None), |(head, keys)| (head, Some(keys)));
     let (carrier, keys) = match (head, keys) {
@@ -49,6 +50,26 @@ pub(crate) fn shown<'a>(entry: &'a Entry, items: &BTreeSet<String>) -> Shown<'a>
         template_props,
         guide,
     }
+}
+
+pub(crate) fn look_up<'a>(finder: &'a Finder, items: &BTreeSet<String>, asked: &str) -> Result<Shown<'a>, String> {
+    finder
+        .entries()
+        .find(|entry| entry.name == asked)
+        .or_else(|| finder.entries().find(|entry| entry.name.eq_ignore_ascii_case(asked)))
+        .map(|entry| shown(entry, items))
+        .ok_or_else(|| suggest::search_hint(asked, finder.entries().map(|entry| entry.name.as_str())))
+}
+
+pub(crate) fn result(asked: &str, answer: &Result<Shown<'_>, String>) -> Value {
+    match answer {
+        Ok(shown) => shown.json(),
+        Err(hint) => json!({ "name": asked, "found": false, "hint": hint }),
+    }
+}
+
+pub(crate) fn report(results: Vec<Value>) -> Value {
+    json!({ "type": "show", "results": results })
 }
 
 pub(crate) fn items() -> Result<BTreeSet<String>, crate::Error> {

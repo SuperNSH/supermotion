@@ -1,6 +1,8 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 
+use serde_json::{Value, json};
+
 use crate::catalogue::{self, Absent, Entry, Term};
 
 const BOOST: i64 = 1000;
@@ -145,6 +147,36 @@ impl Finder {
         }
         (total + bonus(&entry.kind)).round() as i64
     }
+}
+
+pub(crate) fn report(answers: &[(&String, Answer<'_>)]) -> Value {
+    let results: Vec<_> = answers
+        .iter()
+        .map(|(need, answer)| {
+            let matches: Vec<_> = answer
+                .matches
+                .iter()
+                .map(|entry| {
+                    json!({
+                        "name": entry.name,
+                        "kind": entry.kind,
+                        "one_line": entry.one_line,
+                        "example": entry.example,
+                        "related": entry.related,
+                    })
+                })
+                .collect();
+            let terms: Vec<_> =
+                answer.terms.iter().map(|term| json!({ "term": term.term, "line": term.line })).collect();
+            let unsupported: Vec<_> = answer
+                .unsupported
+                .iter()
+                .map(|absent| json!({ "absent": absent.absent, "nearest": absent.nearest, "note": absent.note }))
+                .collect();
+            json!({ "need": need, "terms": terms, "matches": matches, "unsupported": unsupported })
+        })
+        .collect();
+    json!({ "type": "find", "results": results })
 }
 
 fn exactness(asked: &str, name: &str) -> u8 {

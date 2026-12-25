@@ -20,12 +20,11 @@ use crate::{
     bundle::{CompileOptions, compile_with},
     capture, catalogue, compositions_with, doctor,
     exact::{ExactOptions, Server},
-    find::Finder,
+    find::{self, Finder},
     init::{Aspect, Style, Template, listing, scaffold_styled},
     mcp,
     prep::{self, Filter, SlowMode, Strength},
     registry, render, render_audio, render_frames, render_still, report, review, runner, scale_to, show, skill,
-    suggest,
     timespec::{self, TimeList, TimePoint, TimeRange},
     voice,
     watch::{Entry, snapshot},
@@ -3161,33 +3160,7 @@ fn run_find(args: FindArgs) -> Result<ExitCode, Error> {
     let status =
         if answers.iter().any(|(_, answer)| answer.matches.is_empty()) { ExitCode::FAILURE } else { ExitCode::SUCCESS };
     if args.json {
-        let results: Vec<_> = answers
-            .iter()
-            .map(|(need, answer)| {
-                let matches: Vec<_> = answer
-                    .matches
-                    .iter()
-                    .map(|entry| {
-                        json!({
-                            "name": entry.name,
-                            "kind": entry.kind,
-                            "one_line": entry.one_line,
-                            "example": entry.example,
-                            "related": entry.related,
-                        })
-                    })
-                    .collect();
-                let terms: Vec<_> =
-                    answer.terms.iter().map(|term| json!({ "term": term.term, "line": term.line })).collect();
-                let unsupported: Vec<_> = answer
-                    .unsupported
-                    .iter()
-                    .map(|absent| json!({ "absent": absent.absent, "nearest": absent.nearest, "note": absent.note }))
-                    .collect();
-                json!({ "need": need, "terms": terms, "matches": matches, "unsupported": unsupported })
-            })
-            .collect();
-        report::emit(&json!({ "type": "find", "results": results }));
+        report::emit(&find::report(&answers));
         return Ok(status);
     }
     for (index, (need, answer)) in answers.iter().enumerate() {
@@ -3220,26 +3193,22 @@ fn run_show(args: ShowArgs) -> Result<ExitCode, Error> {
     let mut results = Vec::new();
     let mut status = ExitCode::SUCCESS;
     for (index, asked) in args.names.iter().enumerate() {
-        let entry = finder
-            .entries()
-            .find(|entry| entry.name == *asked)
-            .or_else(|| finder.entries().find(|entry| entry.name.eq_ignore_ascii_case(asked)));
-        let (text, result) = if let Some(entry) = entry {
-            let shown = show::shown(entry, &items);
-            (shown.text(), shown.json())
-        } else {
+        let answer = show::look_up(&finder, &items, asked);
+        if answer.is_err() {
             status = ExitCode::FAILURE;
-            let hint = suggest::search_hint(asked, finder.entries().map(|entry| entry.name.as_str()));
-            (format!("No entry named \"{asked}\". {hint}."), json!({ "name": asked, "found": false, "hint": hint }))
-        };
+        }
         if args.json {
-            results.push(result);
+            results.push(show::result(asked, &answer));
         } else {
+            let text = match &answer {
+                Ok(shown) => shown.text(),
+                Err(hint) => format!("No entry named \"{asked}\". {hint}."),
+            };
             out!("{}{text}", if index == 0 { "" } else { "\n" });
         }
     }
     if args.json {
-        report::emit(&json!({ "type": "show", "results": results }));
+        report::emit(&show::report(results));
     }
     Ok(status)
 }
