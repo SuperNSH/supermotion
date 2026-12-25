@@ -7,7 +7,7 @@ use nsh_core::{ApproxTextEngine, Points, Size};
 use nsh_media::{AudioInput, Backend, Compress, Duck, EqBand, EqKind, LoopCurve, Reverb, ffmpeg_binary};
 use serde_json::json;
 use supermotion::{
-    AssetResolver, AudioClip, ClipMix, Driver, FrameRange, MixClip, RenderJob, compile,
+    AssetResolver, AudioClip, ClipMix, Driver, FrameRange, MixClip, RenderJob, Segments, compile,
     preview::{mix_wav_clips_to_file, parse_wav_pcm16},
     render, render_audio,
 };
@@ -436,6 +436,42 @@ fn an_audio_only_render_is_silent_from_its_last_sound_to_the_end_of_the_composit
         assert!((summary.duration_s - 2.0).abs() < 1e-9, "{}", summary.duration_s);
         let seconds = mono_samples(&output).len() as f64 / 48_000.0;
         assert!((seconds - 2.0).abs() < 0.06, "{name} lasts {seconds} s, not the 2 s it reports");
+    }
+}
+
+#[test]
+fn a_frame_range_keeps_the_level_it_has_in_the_whole_video() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let dir = scratch("range-loudness");
+    tone(dir.path(), "quiet.wav", 440.0, 1.5);
+    tone(dir.path(), "loud.wav", 440.0, 1.5);
+    let body = r#"<Audio src="quiet.wav" volume={0.1} /><Audio src="loud.wav" from={45} volume={0.8} />"#;
+    write_composition(dir.path(), body, 90, Some(-24.0));
+    let level = |name: &str, backend: Backend, segments: Segments, frames: Option<FrameRange>| {
+        let output = dir.path().join(name);
+        let mut job = RenderJob::new(dir.path().join("video.tsx"), &output);
+        (job.backend, job.segments, job.frames) = (backend, segments, frames.map(Into::into));
+        if name.ends_with(".wav") {
+            render_audio(&job).expect("renders the sound");
+        } else {
+            render(&job, |_| {}).expect("renders");
+        }
+        20.0 * rms(&mono_samples(&output)[4_800..62_400]).log10()
+    };
+    let opening = Some(FrameRange::new(0, 44).expect("a range"));
+    let mut outputs = vec![
+        ("sound.wav", Backend::Ffmpeg, Segments::Off),
+        ("ffmpeg.mp4", Backend::Ffmpeg, Segments::Off),
+        ("segments.mp4", Backend::Ffmpeg, Segments::Count(2)),
+    ];
+    if cfg!(target_os = "macos") {
+        outputs.push(("native.mp4", Backend::Native, Segments::Off));
+    }
+    for (name, backend, segments) in outputs {
+        let (whole, part) = (level(name, backend, segments, None), level(name, backend, segments, opening));
+        assert!((whole - part).abs() < 0.3, "{name}: {whole:.1} dB in the whole video, {part:.1} dB rendered alone");
     }
 }
 

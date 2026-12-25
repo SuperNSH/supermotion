@@ -449,6 +449,38 @@ pub struct AudioInput {
     pub duck: Option<Duck>,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct Loudness {
+    pub target: f64,
+    pub cut_from: Option<WholeMix>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct WholeMix {
+    pub audio: Vec<AudioInput>,
+    pub duration_s: f64,
+}
+
+impl From<f64> for Loudness {
+    fn from(target: f64) -> Self {
+        Self { target, cut_from: None }
+    }
+}
+
+impl Loudness {
+    pub(crate) fn measured_mix<'a>(&'a self, audio: &'a [AudioInput], duration_s: f64) -> (&'a [AudioInput], f64) {
+        self.cut_from.as_ref().map_or((audio, duration_s), |whole| (&whole.audio, whole.duration_s))
+    }
+
+    fn validate(&self) -> Result<(), MediaError> {
+        if !(-70.0..=-5.0).contains(&self.target) {
+            let message = format!("loudness must be from -70 to -5 LUFS, got {}", self.target);
+            return Err(MediaError::invalid_config(message));
+        }
+        self.cut_from.as_ref().map_or(Ok(()), |whole| validate_audio_inputs(&whole.audio))
+    }
+}
+
 const MAX_ENVELOPE_POINTS: usize = 64;
 
 impl AudioInput {
@@ -490,7 +522,7 @@ pub struct EncoderConfig {
     pub pix_fmt: Option<PixelFormat>,
     pub input: FrameLayout,
     pub audio: Vec<AudioInput>,
-    pub loudness: Option<f64>,
+    pub loudness: Option<Loudness>,
     pub backend: Backend,
     pub preset: Option<Preset>,
     pub tune: Option<Tune>,
@@ -725,19 +757,15 @@ impl EncoderConfig {
             )));
         }
         validate_audio_inputs(&self.audio)?;
-        if let Some(target) = self.loudness
-            && !(-70.0..=-5.0).contains(&target)
-        {
-            return Err(MediaError::invalid_config(format!("loudness must be from -70 to -5 LUFS, got {target}")));
-        }
+        self.loudness.as_ref().map_or(Ok(()), Loudness::validate)?;
         self.effective_hardware()?;
         Ok(())
     }
 
     fn normalize_filter(&self, measured: Option<LoudnessMeasure>) -> Result<Option<String>, MediaError> {
-        match (self.loudness, self.audio.is_empty()) {
-            (Some(target), false) => match measured {
-                Some(measured) => Ok(Some(loudness_apply_filter(target, measured))),
+        match (&self.loudness, self.audio.is_empty()) {
+            (Some(loudness), false) => match measured {
+                Some(measured) => Ok(Some(loudness_apply_filter(loudness.target, measured))),
                 None => {
                     Err(MediaError::invalid_config("loudness is applied after a measuring pass: spawn the encoder"))
                 }
@@ -1258,9 +1286,9 @@ pub struct EncodeSummary {
 impl FfmpegEncoder {
     pub fn spawn(config: EncoderConfig) -> Result<Self, MediaError> {
         config.validate()?;
-        let measured = match config.loudness {
-            Some(target) if !config.audio.is_empty() => {
-                Some(measure_loudness(&config.audio, config.duration_s(), target)?)
+        let measured = match &config.loudness {
+            Some(loudness) if !config.audio.is_empty() => {
+                Some(measure_loudness(&config.audio, config.duration_s(), loudness)?)
             }
             _ => None,
         };
@@ -1487,9 +1515,9 @@ pub fn join_segments_with_audio(
     let args = if let Some(audio_path) = pre_encoded_audio {
         config.join_arguments_with_audio(list, audio_path)?
     } else {
-        let measured = match config.loudness {
-            Some(target) if !config.audio.is_empty() => {
-                Some(measure_loudness(&config.audio, config.duration_s(), target)?)
+        let measured = match &config.loudness {
+            Some(loudness) if !config.audio.is_empty() => {
+                Some(measure_loudness(&config.audio, config.duration_s(), loudness)?)
             }
             _ => None,
         };
@@ -1525,18 +1553,14 @@ pub fn encode_segment_audio(
     audio: &[AudioInput],
     duration_s: f64,
     bitrate: Option<u64>,
-    loudness: Option<f64>,
+    loudness: Option<&Loudness>,
     cancelled: impl Fn() -> bool,
 ) -> Result<(), MediaError> {
     validate_audio_inputs(audio)?;
-    if let Some(target) = loudness
-        && !(-70.0..=-5.0).contains(&target)
-    {
-        return Err(MediaError::invalid_config(format!("loudness must be from -70 to -5 LUFS, got {target}")));
-    }
+    loudness.map_or(Ok(()), Loudness::validate)?;
     let normalize = match loudness {
-        Some(target) if !audio.is_empty() => {
-            Some(loudness_apply_filter(target, measure_loudness(audio, duration_s, target)?))
+        Some(loudness) if !audio.is_empty() => {
+            Some(loudness_apply_filter(loudness.target, measure_loudness(audio, duration_s, loudness)?))
         }
         _ => None,
     };
@@ -2076,7 +2100,9 @@ fn loudness_apply_filter(target: f64, measured: LoudnessMeasure) -> String {
     format!("{MASTER_LIMITER},volume={:.2}dB:precision=double", measured.gain_db(target))
 }
 
-fn measure_loudness(audio: &[AudioInput], duration_s: f64, target: f64) -> Result<LoudnessMeasure, MediaError> {
+fn measure_loudness(audio: &[AudioInput], duration_s: f64, loudness: &Loudness) -> Result<LoudnessMeasure, MediaError> {
+    let target = loudness.target;
+    let (audio, duration_s) = loudness.measured_mix(audio, duration_s);
     let measured = match run_loudness_measure(audio, duration_s, &loudness_measure_filter(target, 0.0))? {
         Some(measured) => measured,
         None => run_loudness_measure(
@@ -2194,7 +2220,7 @@ pub fn encode_audio(
     audio: &[AudioInput],
     duration_s: f64,
     bitrate: Option<u64>,
-    loudness: Option<f64>,
+    loudness: Option<&Loudness>,
     cancelled: impl Fn() -> bool,
 ) -> Result<(), MediaError> {
     let output = output.as_ref();
@@ -2212,14 +2238,10 @@ pub fn encode_audio(
     if container == Container::Mp3 {
         ensure_encoder("libmp3lame", "an .mp3 output")?;
     }
-    if let Some(target) = loudness
-        && !(-70.0..=-5.0).contains(&target)
-    {
-        return Err(MediaError::invalid_config(format!("loudness must be from -70 to -5 LUFS, got {target}")));
-    }
+    loudness.map_or(Ok(()), Loudness::validate)?;
     let normalize = match loudness {
-        Some(target) if !audio.is_empty() => {
-            Some(loudness_apply_filter(target, measure_loudness(audio, duration_s, target)?))
+        Some(loudness) if !audio.is_empty() => {
+            Some(loudness_apply_filter(loudness.target, measure_loudness(audio, duration_s, loudness)?))
         }
         _ => None,
     };
@@ -2812,10 +2834,10 @@ mod tests {
         assert!(rejects(|audio| audio.lowpass_hz = Some(0.0)));
         assert!(rejects(|audio| audio.highpass_hz = Some(24_000.0)));
         let mut quiet = config(Codec::H264, "out.mp4");
-        quiet.loudness = Some(-80.0);
+        quiet.loudness = Some((-80.0).into());
         assert!(quiet.validate().is_err());
         let mut loud = config(Codec::H264, "out.mp4");
-        loud.loudness = Some(-14.0);
+        loud.loudness = Some((-14.0).into());
         loud.audio = vec![AudioInput::new("a.wav")];
         assert!(loud.arguments().is_err(), "a loudness target is applied only after its measuring pass");
     }

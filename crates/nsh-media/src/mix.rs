@@ -9,7 +9,7 @@ use symphonia::core::audio::Channels;
 #[cfg(test)]
 use crate::Duck;
 use crate::{
-    AudioInput, DecoderKill, LoopCurve, MAX_DECODE_SECONDS, MediaError, USER_LOG_TARGET,
+    AudioInput, DecoderKill, LoopCurve, Loudness, MAX_DECODE_SECONDS, MediaError, USER_LOG_TARGET,
     biquad::{Coefficients, StereoBiquad},
     duck::{Ducker, ducker_for, voice_spans},
     ffmpeg_installed,
@@ -51,9 +51,11 @@ pub(crate) struct Mixer {
 }
 
 impl Mixer {
-    pub(crate) fn open(clips: &[AudioInput], duration_s: f64, loudness: Option<f64>) -> Result<Self, MediaError> {
+    pub(crate) fn open(clips: &[AudioInput], duration_s: f64, loudness: Option<&Loudness>) -> Result<Self, MediaError> {
         let mut mixer = Self::new(clips, duration_s)?;
-        if let Some(target) = loudness {
+        if let Some(loudness) = loudness {
+            let target = loudness.target;
+            let (clips, duration_s) = loudness.measured_mix(clips, duration_s);
             let measured = Self::new(clips, duration_s)?.measure()?.ok_or_else(silent_mix)?;
             if let Some(message) = measured.shortfall(target) {
                 log::warn!(target: USER_LOG_TARGET, "{message}");
@@ -1405,7 +1407,7 @@ pub(crate) mod tests {
 
     fn mix_with_ffmpeg(dir: &Path, clips: &[AudioInput], duration_s: f64, loudness: Option<f64>) -> Option<Vec<f32>> {
         let output = dir.join("ffmpeg-mix.wav");
-        crate::encode_audio(&output, clips, duration_s, None, loudness, || false).ok()?;
+        crate::encode_audio(&output, clips, duration_s, None, loudness.map(Loudness::from).as_ref(), || false).ok()?;
         ffmpeg_decode(&output)
     }
 
@@ -1473,7 +1475,7 @@ pub(crate) mod tests {
         noise_wav(&path, 6.0, 0.25);
         for target in [-30.0, -16.0, -5.0] {
             let clips = [clip(&path)];
-            let ours = drain(Mixer::open(&clips, 6.0, Some(target)).unwrap());
+            let ours = drain(Mixer::open(&clips, 6.0, Some(&target.into())).unwrap());
             let Some(theirs) = mix_with_ffmpeg(dir.path(), &clips, 6.0, Some(target)) else {
                 eprintln!("skipping: ffmpeg is not available");
                 return;
@@ -1491,7 +1493,7 @@ pub(crate) mod tests {
         let tone = |index| ((index / 2) as f64 / 48_000.0 * 440.0 * 2.0 * PI).sin() * 8_000.0;
         write_wav(&path, 48_000, 2, &(0..96_000).map(|index| tone(index) as i16).collect::<Vec<_>>());
         let clips = [clip(&path)];
-        let ours = drain(Mixer::open(&clips, 3.0, Some(-24.0)).unwrap());
+        let ours = drain(Mixer::open(&clips, 3.0, Some(&(-24.0).into())).unwrap());
         let Some(theirs) = mix_with_ffmpeg(dir.path(), &clips, 3.0, Some(-24.0)) else {
             eprintln!("skipping: ffmpeg is not available");
             return;
@@ -1511,9 +1513,9 @@ pub(crate) mod tests {
             mixed.as_chunks::<2>().0.iter().for_each(|frame| meter.push(*frame));
             meter.finish().unwrap()
         };
-        let quiet = measure(&drain(Mixer::open(&[clip(&path)], 4.0, Some(-24.0)).unwrap()));
+        let quiet = measure(&drain(Mixer::open(&[clip(&path)], 4.0, Some(&(-24.0).into())).unwrap()));
         assert!((quiet.integrated_lufs + 24.0).abs() < 0.05, "{quiet:?}");
-        let loud = measure(&drain(Mixer::open(&[clip(&path)], 4.0, Some(-5.0)).unwrap()));
+        let loud = measure(&drain(Mixer::open(&[clip(&path)], 4.0, Some(&(-5.0).into())).unwrap()));
         assert!((loud.true_peak_dbtp + 1.5).abs() < 0.05, "{loud:?}");
         assert!(loud.integrated_lufs < -5.0, "{loud:?}");
     }
@@ -1523,7 +1525,7 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("silence.wav");
         write_wav(&path, 48_000, 1, &[0; 48_000]);
-        let error = Mixer::open(&[clip(&path)], 1.0, Some(-14.0)).err().expect("silence is refused");
+        let error = Mixer::open(&[clip(&path)], 1.0, Some(&(-14.0).into())).err().expect("silence is refused");
         assert!(error.to_string().contains("the mix is silent"), "{error}");
     }
 
