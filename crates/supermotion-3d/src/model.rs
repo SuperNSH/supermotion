@@ -4,7 +4,7 @@ use std::sync::Arc;
 use glam::{Mat3, Mat4, Quat, Vec3, Vec4};
 
 use crate::error::{Error, Result};
-use crate::ik::{LookAt, Reach, about, ccd, check_chain, check_weight, nudge, turn, two_bone};
+use crate::ik::{LookAt, Reach, about, bend, check_chain, check_weight, turn, two_bone};
 use crate::json::{ModelPart, PartNames};
 use crate::scene::{Camera, Light, Material, Mesh};
 
@@ -600,17 +600,21 @@ impl ModelAsset {
                 }
                 let pole = reach.pole.map(|pole| inward.transform_point3(pole));
                 let goal = inward.transform_point3(goal);
-                let solved = match posed[..] {
+                match posed[..] {
                     [root, joint, end] => {
-                        let [bent, reached] = two_bone([root, joint, end], goal, pole, reach.weight);
-                        vec![root, bent, reached]
+                        let solved = two_bone([root, joint, end], goal, pole, reach.weight);
+                        for (bone, place) in chain.windows(2).zip(solved) {
+                            let from = at(world, bone[0]);
+                            self.turn_node(bone[0], turn(at(world, bone[1]) - from, place - from), local, world)?;
+                        }
                     }
-                    _ => ccd(posed, goal),
-                };
-                let swing = if reach.chain == 2 { turn } else { nudge };
-                for (bone, &place) in chain.windows(2).zip(&solved[1..]) {
-                    let from = at(world, bone[0]);
-                    self.turn_node(bone[0], swing(at(world, bone[1]) - from, place - from), local, world)?;
+                    _ => {
+                        let mut done = Quat::IDENTITY;
+                        for (&node, turned) in chain.iter().zip(bend(&posed, goal)) {
+                            self.turn_node(node, turned * done.inverse(), local, world)?;
+                            done = turned;
+                        }
+                    }
                 }
             }
         }

@@ -7,6 +7,10 @@ const HAND: Vec3 = Vec3::new(2.0, 0.0, 0.0);
 const ELBOW: Vec3 = Vec3::X;
 
 fn tail(bones: usize) -> ModelAsset {
+    bent_tail(bones, 0.0)
+}
+
+fn bent_tail(bones: usize, bend: f32) -> ModelAsset {
     let count = bones + 1;
     let names: Vec<String> = (0..count).map(|at| format!("B{at}")).collect();
     let mut nodes: Vec<serde_json::Value> = names
@@ -14,6 +18,9 @@ fn tail(bones: usize) -> ModelAsset {
         .enumerate()
         .map(|(at, name)| {
             let mut node = json!({"name": name, "translation": [if at == 0 { 0.0 } else { 1.0 }, 0, 0]});
+            if at > 0 && at < bones {
+                node["rotation"] = json!([0.0, 0.0, (bend * 0.5).sin(), (bend * 0.5).cos()]);
+            }
             if at < bones {
                 node["children"] = json!([at + 1]);
             }
@@ -91,6 +98,52 @@ fn a_longer_chain_out_of_reach_is_straight_and_weight_zero_leaves_it() {
     }
     let rest = joints(&model, &[]);
     assert_eq!(joints(&model, &[Reach { weight: 0.0, ..whip(Vec3::Y, 6) }]), rest);
+}
+
+fn chain_of(model: &ModelAsset, bones: usize, target: Vec3) -> Vec<Vec3> {
+    let wanted = Reach { end: format!("B{bones}"), target, pole: None, weight: 1.0, chain: bones as u32 };
+    let parts = model.pose(&Posing { reach: &[wanted], ..Posing::default() }).expect("poses");
+    parts[0].mesh.positions.iter().take(bones + 1).map(|&at| parts[0].matrix.transform_point3(at)).collect()
+}
+
+#[test]
+fn a_longer_chain_follows_a_moving_target_without_jumping() {
+    for bones in [3, 6] {
+        let radius = 0.6 * bones as f32;
+        for bend in [0.15, -0.15, 0.0] {
+            let model = bent_tail(bones, bend);
+            for tilt in [0.0f32, 0.4] {
+                let mut before: Option<Vec<Vec3>> = None;
+                for step in 0..=360 {
+                    let (sin, cos) = (step as f32).to_radians().sin_cos();
+                    let target = Vec3::new(cos, sin * tilt.cos(), sin * tilt.sin()) * radius;
+                    let found = chain_of(&model, bones, target);
+                    assert!(found[bones].distance(target) < 1e-3, "{} is not {target} at {step}", found[bones]);
+                    for (joint, (was, now)) in before.iter().flatten().zip(&found).enumerate() {
+                        let moved = was.distance(*now);
+                        assert!(moved < 0.2, "joint {joint} of {bones} jumps {moved} at {step}, bend {bend}");
+                    }
+                    before = Some(found);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_straight_chain_bends_to_any_target_within_its_length() {
+    for bones in [3, 6, 32] {
+        let model = tail(bones);
+        let length = bones as f32;
+        let targets = [Vec3::X * (length * 0.5), Vec3::X * (length * -0.5), Vec3::Y * (length * 0.99)];
+        for target in targets {
+            let found = chain_of(&model, bones, target);
+            assert!(found[bones].distance(target) < 2e-3 * length.sqrt(), "{} is not {target}", found[bones]);
+            for pair in found.windows(2) {
+                assert!((pair[0].distance(pair[1]) - 1.0).abs() < 1e-3, "{pair:?} changed length");
+            }
+        }
+    }
 }
 
 #[test]
