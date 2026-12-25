@@ -232,7 +232,16 @@ fn a_setting_is_shown_with_its_type_and_the_component_that_takes_it() {
 
 #[test]
 fn an_object_setting_lists_its_keys_and_a_recipe_its_imports() {
-    assert!(show(&["Scene3D.environment"]).1.contains("\nkeys:\n  src: string\n"));
+    let keys = concat!(
+        "\nkeys:\n",
+        "  base: \"studio\" | \"sunset\" | \"night\" | \"none\" | { src: string } | { sky: Sky3D }\n",
+        "  panels: Panel3D[]\n",
+        "  sky: Sky3D\n",
+        "  src: string\n",
+        "example:\n",
+    );
+    let (_, text) = show(&["Scene3D.environment"]);
+    assert!(text.contains(keys), "{text}");
     let (_, text) = show(&["recipe:gold"]);
     assert!(text.contains("\nimport { Mesh, Scene3D, materials } from \"supermotion\";\n"), "{text}");
 }
