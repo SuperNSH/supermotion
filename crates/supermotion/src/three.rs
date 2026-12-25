@@ -75,6 +75,13 @@ impl LazyScene {
         cell.get_or_init(|| parse_stored(&self.stored, &self.assets, gpu)).clone()
     }
 
+    fn get_traced(&self) -> Result<Arc<[Arc<Scene>]>, String> {
+        self.get(None).or_else(|error| match self.parsed_gpu.get() {
+            Some(Ok(scenes)) if traced(scenes) => Ok(scenes.clone()),
+            _ => Err(error),
+        })
+    }
+
     fn get_prepared_gpu(&self) -> Result<Arc<[Arc<Scene>]>, String> {
         self.parsed_gpu
             .get()
@@ -681,7 +688,7 @@ impl ThreeScenes {
         let (rendering, cpu_renders) = (self.rendering.clone(), self.cpu_renders.clone());
         let on_cpu = scene.clone();
         let rgba = PixelBytes::lazy(move || {
-            let scenes = on_cpu.get(None)?;
+            let scenes = on_cpu.get_traced()?;
             cpu_renders.fetch_add(1, Ordering::Relaxed);
             let busy = rendering.fetch_add(1, Ordering::Relaxed) + 1;
             let cores = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);

@@ -1,5 +1,22 @@
 import { mount } from "nsh";
-import { useCurrentFrame, Composition, Mesh, Scene3D, sceneDesc, sceneTexture, type Quality3D, type Camera3D } from "supermotion";
+import {
+  AxesHelper3D,
+  Composition,
+  Edges3D,
+  GridHelper3D,
+  LensFlare3D,
+  Line3D,
+  LineSegments3D,
+  Mesh,
+  Scene3D,
+  Sprite3D,
+  sceneDesc,
+  sceneTexture,
+  shaderMaterial,
+  useCurrentFrame,
+  type Camera3D,
+  type Quality3D,
+} from "supermotion";
 
 function assert(cond: boolean, message: string): void {
   if (!cond) throw new Error(message);
@@ -49,6 +66,30 @@ const shot = (quality: Quality3D | undefined, blur: boolean) => () => {
   );
 };
 
+const ramp = shaderMaterial("fn shade_custom(input: CustomInput) -> vec4f { return vec4f(input.uv.x, 0.0, 1.0, 1.0); }");
+const face: Camera3D = { position: [0, 0, 2], target: [0, 0, 0], fov: 45 };
+const inner = sceneTexture({ camera: face, toneMapping: "linear", objects: [{ kind: "mesh", geometry: "plane", args: [3, 3], material: ramp }] }, 32, 32);
+const nested = () => {
+  const frame = useCurrentFrame();
+  return (
+    <Scene3D width={64} height={48} camera={face} environment="none" toneMapping="linear" quality={traced}>
+      <Mesh geometry="plane" args={[3, 3]} position={() => [frame() * 0.1, 0, 0]} material={{ map: inner, unlit: true }} />
+    </Scene3D>
+  );
+};
+
+const undrawn = (props: { name: string }) => (
+  <Scene3D width={64} height={48} camera={camera} quality={traced}>
+    {props.name === "Edges3D" ? <Edges3D geometry="box" /> : null}
+    {props.name === "GridHelper3D" ? <GridHelper3D /> : null}
+    {props.name === "AxesHelper3D" ? <AxesHelper3D /> : null}
+    {props.name === "LensFlare3D" ? <LensFlare3D light={[0, 0, 0]} camera={camera} width={64} height={48} /> : null}
+    {props.name === "Line3D" ? <Line3D points={[[0, 0, 0], [1, 1, 0]]} /> : null}
+    {props.name === "LineSegments3D" ? <LineSegments3D segments={[[[0, 0, 0], [1, 1, 0]]]} /> : null}
+    {props.name === "Sprite3D" ? <Sprite3D /> : null}
+  </Scene3D>
+);
+
 mount(() => (
   <>
     <Composition id="path" width={64} height={48} fps={30} durationInFrames={3} component={shot(traced, false)} />
@@ -56,5 +97,7 @@ mount(() => (
     <Composition id="denoised" width={64} height={48} fps={30} durationInFrames={3} component={shot({ ...traced, denoise: true }, false)} />
     <Composition id="seeded" width={64} height={48} fps={30} durationInFrames={3} component={shot({ ...traced, seed: 1 }, false)} />
     <Composition id="raster" width={64} height={48} fps={30} durationInFrames={3} component={shot(undefined, false)} />
+    <Composition id="nested" width={64} height={48} fps={30} durationInFrames={3} component={nested} />
+    <Composition id="undrawn" width={64} height={48} fps={30} durationInFrames={1} component={undrawn} defaultProps={{ name: "Edges3D" }} />
   </>
 ));

@@ -421,6 +421,30 @@ fn path_quality_traces_the_same_frames_under_every_renderer_worker_count_and_sta
 }
 
 #[test]
+fn a_path_traced_scene_takes_a_nested_shader_scene_from_the_gpu() {
+    let stage = Stage::new();
+    let error = stage.render("path.tsx", "nested", |_| {}).expect_err("the CPU cannot run WGSL");
+    assert!(error.contains("shader material requires the GPU renderer (--renderer gpu)"), "{error}");
+    if !have_gpu() {
+        return;
+    }
+    let draw = |workers, span: Option<&str>| {
+        let frames = stage.render("path.tsx", "nested", |job| {
+            job.renderer = Renderer::Gpu;
+            job.concurrency = Some(workers);
+            job.frames = span.map(|span| span.parse().expect("a span"));
+        });
+        frames.expect("renders")
+    };
+    let all = draw(1, None);
+    let ([left, _, blue], [right, ..]) = (pixel(&all[0], 8, 24), pixel(&all[0], 56, 24));
+    assert!(blue == 255 && left.abs_diff(160) < 4 && right.abs_diff(210) < 4, "the ramp shows: {left} to {right}");
+    assert!(all[0] != all[2], "the plane moves");
+    assert!(all == draw(4, None), "the worker count changes nothing");
+    assert!(all[2] == draw(1, Some("2..2"))[0], "a frame alone is the frame in the range");
+}
+
+#[test]
 fn a_matcap_paints_the_ball_image_on_both_renderers() {
     let stage = Stage::new();
     let renderers = if have_gpu() { vec![Renderer::Cpu, Renderer::Gpu] } else { vec![Renderer::Cpu] };
