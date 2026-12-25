@@ -112,7 +112,7 @@ Bakes are saved in `.supermotion/cache/bakes` under a hash of the spec, fps, len
 
 ### Grid simulations (`gridSim`)
 
-`gridSim({ rule, width, height, ... })` (`GridSimOptions`; an obstacle key is a `GridPathKey`) runs a rule on a grid of cells and writes one grid track, `grid`. `rule` is `"ripple"` (water), `"life"` or `"reaction-diffusion"`. Positions and radii are in cells, and `[0, 0]` is the top left.
+`gridSim({ rule, width, height, ... })` (`GridSimOptions`; an obstacle key is a `GridPathKey`) runs a rule on a grid of cells and writes one grid track, `grid`. `rule` is `"ripple"` (water), `"life"`, `"reaction-diffusion"` or `"smoke"`. Positions and radii are in cells, and `[0, 0]` is the top left.
 
 ```tsx
 <Composition bakes={{ pool: gridSim({ rule: "ripple", width: 320, height: 180, colors: ["#0b2a4a", "#9bd8ff"],
@@ -125,8 +125,8 @@ const pool = useBake("pool");
 | Option | Default | Notes |
 |---|---|---|
 | `width`, `height` | required | Cells, 16 to 1024 each, at most 262,144 in all. |
-| `stepsPerFrame` | ripple 2, life 1, reaction-diffusion 16 | 1 to 64. |
-| `start` | empty | `{ circles: [[x, y, radius]] }` and `{ image }`, a picture stretched to the grid and read by brightness. `life` and `reaction-diffusion` also take `{ density }`, the chance from 0 to 1 that a cell starts filled. |
+| `stepsPerFrame` | ripple 2, life 1, reaction-diffusion 16, smoke 1 | 1 to 64. |
+| `start` | empty | `{ circles: [[x, y, radius]] }` and `{ image }`, a picture stretched to the grid and read by brightness. The other rules also take `{ density }`, the chance from 0 to 1 that a cell starts filled. |
 | `obstacles` | none | Up to 64 moving discs `{ radius, path: [{ frame, position }] }`, straight between keys. |
 | `colors` | grey | `[low, high]`. |
 | `seed` | 0 | Places the drops and the `density` cells. |
@@ -155,6 +155,14 @@ An option of another rule is an error.
 |---|---|---|
 | `feed` | 0.0545 | 0 to 0.1. |
 | `kill` | 0.062 | 0 to 0.1. |
+
+`smoke`: smoke in a closed box. Circles, pictures and `density` cells place it at the start. A disc with `emit` (0 to 1, above 0) gives off smoke of that thickness; a disc without it is solid, clears the smoke under it and pushes the rest. The second colour is thick smoke.
+
+| Option | Default | Notes |
+|---|---|---|
+| `buoyancy` | 1 | How fast smoke rises, -10 to 10; below 0 it sinks. |
+| `dissipation` | 0.99 | Part of the smoke kept each step, 0 to 1. |
+| `iterations` | 20 | 1 to 80. More keeps the flow from squashing together, and bakes slower. |
 
 A grid takes one byte per cell per frame, or four with `colors`, up to 512 MiB.
 

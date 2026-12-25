@@ -429,7 +429,7 @@ fn water_refuses_bad_settings() {
     for (kind, message) in [
         ("crowded", "gridSim: width x height must be at most 262144 cells, got 480000"),
         ("narrow", "gridSim: width must be a whole number from 16 to 1024, got 8"),
-        ("rule", r#"gridSim: rule must be one of "ripple", "life", "reaction-diffusion", got "lenia""#),
+        ("rule", r#"gridSim: rule must be one of "ripple", "life", "reaction-diffusion", "smoke", got "lenia""#),
         ("field", "gridSim: feed is not a field"),
         ("fast", "gridSim: speed must be a number from 0 to 0.7, got 0.9"),
         ("eager", "gridSim: stepsPerFrame must be a whole number from 1 to 64, got 65"),
@@ -526,5 +526,77 @@ fn reaction_diffusion_refuses_bad_settings() {
     ] {
         let error = still("cells.tsx", Some(json!({ "kind": kind }))).expect_err(kind).to_string();
         assert!(error.contains(message), "{kind}: {error}");
+    }
+}
+
+fn smoke(kind: &str, frame: u32) -> Vec<u8> {
+    let shown = cells(kind, frame);
+    (0..64 * 64).map(|at| grey(&shown, (at % 64 * 5 + 2) / 2, (at / 64 * 5 + 2) / 2)).collect()
+}
+
+fn amount(smoke: &[u8], columns: std::ops::Range<usize>, rows: std::ops::Range<usize>) -> u32 {
+    rows.flat_map(|row| columns.clone().map(move |column| u32::from(smoke[row * 64 + column]))).sum()
+}
+
+#[test]
+fn smoke_rises_and_is_deflected_by_a_disc() {
+    let free = smoke("rising", 19);
+    let (above, below) = (amount(&free, 0..64, 20..40), amount(&free, 0..64, 61..64));
+    assert!(above > 2000 && above > below * 10, "{above} above, {below} below");
+    let blocked = smoke("deflected", 19);
+    assert_eq!(amount(&blocked, 29..36, 31..38), 0, "no smoke inside the disc");
+    let beside = |smoke: &[u8]| amount(smoke, 0..23, 24..44) + amount(smoke, 42..64, 24..44);
+    assert!(beside(&blocked) > beside(&free) * 2 + 500, "{} {}", beside(&blocked), beside(&free));
+}
+
+#[test]
+fn smoke_stays_without_lift_fades_and_is_pushed_by_a_disc() {
+    let puff = smoke("hanging", 0);
+    assert!(amount(&puff, 26..39, 26..39) > 20_000);
+    assert!(puff == smoke("hanging", 19), "nothing moves it");
+    let faded = smoke("fading", 19);
+    assert!(amount(&faded, 0..64, 0..64) * 4 < amount(&puff, 0..64, 0..64));
+    let swept = smoke("swept", 19);
+    assert!(amount(&swept, 39..64, 0..64) > amount(&puff, 39..64, 0..64) + 2000, "the disc carries smoke along");
+}
+
+#[test]
+fn smoke_refuses_bad_settings() {
+    for (kind, message) in [
+        ("loud", "gridSim: obstacles[0].emit must be a number from 0 to 1, got 2"),
+        ("hasty", "gridSim: iterations must be a whole number from 1 to 80, got 0"),
+        ("eternal", "gridSim: dissipation must be a number from 0 to 1, got 1.5"),
+        ("heavy", "gridSim: buoyancy must be a number from -10 to 10, got 50"),
+        ("wrapped", "gridSim: wrap is not a field of rule smoke"),
+    ] {
+        let error = still("cells.tsx", Some(json!({ "kind": kind }))).expect_err(kind).to_string();
+        assert!(error.contains(message), "{kind}: {error}");
+    }
+}
+
+#[test]
+fn every_grid_rule_is_the_same_for_any_worker_count_and_start_frame() {
+    if Command::new(ffmpeg_binary()).arg("-version").output().is_err() {
+        return;
+    }
+    let dir = tempfile::tempdir().expect("a temp dir");
+    for kind in ["soup", "coral", "deflected"] {
+        let hashes = |name: &str, frames: Option<FrameRange>, workers: usize| -> Vec<String> {
+            let entry = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/motion/cells.tsx");
+            let mut job = RenderJob::new(entry, dir.path().join(format!("{kind}-{name}.mp4")));
+            let list = dir.path().join(format!("{kind}-{name}.txt"));
+            job.props = Some(json!({ "kind": kind }));
+            job.frames = frames.map(Into::into);
+            job.concurrency = Some(workers);
+            job.frame_hashes = Some(list.clone());
+            job.hardware = nsh_media::Hardware::Software;
+            render(&job, |_| {}).expect("renders");
+            std::fs::read_to_string(list).expect("the hashes").lines().map(str::to_owned).collect()
+        };
+        let one = hashes("one", None, 1);
+        assert_eq!(one.len(), 20);
+        assert_eq!(one, hashes("eight", None, 8), "{kind}");
+        assert_eq!(hashes("late", Some(FrameRange::new(12, 19).expect("a range")), 2), one[12..], "{kind}");
+        assert_ne!(one[2].split_whitespace().last(), one[19].split_whitespace().last(), "{kind} moves");
     }
 }

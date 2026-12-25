@@ -22,6 +22,24 @@ function cells(props: Props): BakeSpec {
   if (props.kind === "trailed") return gridSim({ ...dish, obstacles: [{ radius: 4, path: [{ frame: 0, position: [12, 12] }, { frame: 19, position: [52, 12] }] }] });
   if (props.kind === "rich") return gridSim({ ...dish, feed: 0.2 });
   if (props.kind === "deadly") return gridSim({ ...dish, kill: -1 });
+  const room = { rule: "smoke", width: 64, height: 64, stepsPerFrame: 3, colors: ["#000000", "#ffffff"] } as const;
+  const chimney = { radius: 5, emit: 1, path: [{ frame: 0, position: [32, 54] }] };
+  const wall = { radius: 8, path: [{ frame: 0, position: [32, 34] }] };
+  const paddle = { radius: 5, path: [{ frame: 0, position: [8, 32] }, { frame: 19, position: [56, 32] }] };
+  const puff: [number, number, number][] = [[32, 32, 6]];
+  if (props.kind === "rising") return gridSim({ ...room, obstacles: [chimney] });
+  if (props.kind === "deflected") return gridSim({ ...room, obstacles: [chimney, wall] });
+  if (props.kind === "hanging") return gridSim({ ...room, buoyancy: 0, dissipation: 1, start: { circles: puff } });
+  if (props.kind === "fading") return gridSim({ ...room, buoyancy: 0, dissipation: 0.95, start: { circles: puff } });
+  if (props.kind === "swept") return gridSim({ ...room, buoyancy: 0, dissipation: 1, start: { circles: puff }, obstacles: [paddle] });
+  const smoky: Record<string, object> = {
+    loud: { obstacles: [{ ...chimney, emit: 2 }] },
+    hasty: { iterations: 0 },
+    eternal: { dissipation: 1.5 },
+    heavy: { buoyancy: 50 },
+    wrapped: { wrap: true },
+  };
+  if (smoky[props.kind] !== undefined) return { ...gridSim(room), ...smoky[props.kind] };
   if (props.kind === "born") return gridSim({ ...dish, birth: [3] });
   const wrong: Record<string, object> = {
     crowd: { birth: [9] },

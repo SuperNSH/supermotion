@@ -14,6 +14,7 @@ use crate::Error;
 mod life;
 mod reaction;
 mod ripple;
+mod smoke;
 
 pub(super) const KIND: Kind = Kind {
     name: "gridSim",
@@ -28,8 +29,12 @@ const MAX_KEYS: usize = 10_000;
 const MAX_CIRCLES: usize = 10_000;
 
 const FIELDS: &[&str] = &["kind", "rule", "width", "height", "stepsPerFrame", "seed", "start", "obstacles", "colors"];
-const RULES: [(&str, u64, &[&str]); 3] =
-    [("ripple", 2, ripple::FIELDS), ("life", 1, life::FIELDS), ("reaction-diffusion", 16, reaction::FIELDS)];
+const RULES: [(&str, u64, &[&str]); 4] = [
+    ("ripple", 2, ripple::FIELDS),
+    ("life", 1, life::FIELDS),
+    ("reaction-diffusion", 16, reaction::FIELDS),
+    ("smoke", 1, smoke::FIELDS),
+];
 
 trait Rule {
     fn step(&mut self, scene: &Scene, frames: [f64; 2]);
@@ -75,6 +80,7 @@ impl Scene {
 
 struct Obstacle {
     radius: f32,
+    emit: f32,
     keys: Vec<(f64, [f64; 2])>,
 }
 
@@ -160,7 +166,8 @@ fn obstacle(index: usize, value: &Value, known: &[&str]) -> Result<Obstacle, Err
     if keys.is_empty() {
         return Err(refused(format!("{at}.path is empty")));
     }
-    Ok(Obstacle { radius, keys })
+    let emit = number(&format!("{at}.emit"), fields.get("emit"), 0.0, [0.0, 1.0])? as f32;
+    Ok(Obstacle { radius, emit, keys })
 }
 
 fn colour(index: usize, value: &Value) -> Result<[f32; 4], Error> {
@@ -207,7 +214,7 @@ fn scene(job: &Job) -> Result<(Scene, Box<dyn Rule>), Error> {
         }
         density = number("start.density", start.get("density"), 0.0, [0.0, 1.0])?;
     }
-    let obstacle_fields: &[&str] = &["radius", "path"];
+    let obstacle_fields: &[&str] = if rule == "smoke" { &["radius", "path", "emit"] } else { &["radius", "path"] };
     let obstacles = list("obstacles", map.get("obstacles"), MAX_OBSTACLES)?
         .iter()
         .enumerate()
@@ -230,7 +237,8 @@ fn scene(job: &Job) -> Result<(Scene, Box<dyn Rule>), Error> {
     let rule: Box<dyn Rule> = match rule {
         "ripple" => Box::new(ripple::Ripple::new(map, &scene, job.fps)?),
         "life" => Box::new(life::Life::new(map, &scene)?),
-        _ => Box::new(reaction::Reaction::new(map, &scene)?),
+        "reaction-diffusion" => Box::new(reaction::Reaction::new(map, &scene)?),
+        _ => Box::new(smoke::Smoke::new(map, &scene)?),
     };
     Ok((scene, rule))
 }
@@ -323,4 +331,31 @@ fn run(job: &Job) -> Result<BakeData, Error> {
         event_kinds: Vec::new(),
         event_names: Vec::new(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+    use supermotion_3d::bake::encode;
+
+    use super::*;
+
+    #[test]
+    fn two_bakes_of_every_rule_give_equal_bytes() {
+        for (rule, ..) in RULES {
+            let spec = json!({
+                "kind": "gridSim",
+                "rule": rule,
+                "width": 32,
+                "height": 24,
+                "start": { "circles": [[16, 12, 4]] },
+                "obstacles": [{ "radius": 3, "path": [{ "frame": 0, "position": [4, 12] }, { "frame": 5, "position": [28, 12] }] }],
+            });
+            let bake = || {
+                let job = Job { spec: &spec, fps: 30.0, frames: 6, files: &[], cancelled: &|| false };
+                encode(&run(&job).expect("bakes")).expect("encodes")
+            };
+            assert!(bake() == bake(), "{rule}");
+        }
+    }
 }
