@@ -36,7 +36,7 @@ Each area has a page in [skills/supermotion/reference](skills/supermotion/refere
 | Effects and transitions | `<Layer>` compositing, filters, WGSL effects, masks, particles, transitions and a camera ([effects](skills/supermotion/reference/media-fx.md), [transitions](skills/supermotion/reference/api.md)) |
 | Media | video clips with speed, reverse and loop, HDR clips tone mapped to SDR, animated images, mixing, spectrum and beat analysis, remote files and Google Fonts ([video](skills/supermotion/reference/media-fx.md), [audio](skills/supermotion/reference/audio-captions.md), [fonts](skills/supermotion/reference/review.md)) |
 | Output | H.264, HEVC, ProRes, VP9, AV1, GIF, WebP, APNG, audio only, stills and sequences ([output](skills/supermotion/reference/review.md)) |
-| Workflow | 20 templates, a native video editor (`supermotion preview`) with a timeline, layers, captions, keyframes and an export queue, one video per data row, layout checks, visual diffs, a 12-tool MCP server ([studio](skills/supermotion/reference/review.md), [data](skills/supermotion/reference/api.md), [review](skills/supermotion/reference/review.md)) |
+| Workflow | 20 templates, a native video editor (`supermotion preview`) with a timeline, layers, captions, keyframes and an export queue, one video per data row, layout checks, visual diffs, a 14-tool MCP server ([studio](skills/supermotion/reference/review.md), [data](skills/supermotion/reference/api.md), [review](skills/supermotion/reference/review.md)) |
 
 ## Speed
 
@@ -301,9 +301,10 @@ The content cache holds the downloaded remote files in `.supermotion/cache/media
 
 ### `supermotion mcp`
 
-Serves twelve tools as JSON-RPC 2.0 over stdin and stdout, for an AI agent:
+Serves fourteen tools as JSON-RPC 2.0 over stdin and stdout, for an AI agent:
 
 - `compositions`, `still`, `render`, `skill`
+- `find` (`needs`, `kind`, `limit`) and `show` (`names`), which answer with the same JSON as `supermotion find --json` and `show --json`
 - `strip` (contact sheet PNG, with optional `onion: true` for prior-frame onion-skin trails)
 - `check` (layout, overlap, contrast with `suggestedColor`, reading time, safe area, blank/frozen spans, pops, glyphs and audio diagnostics; `frames`, `every`, `failOn`, `safeArea`, `captionZone`, `snapshots`)
 - `timeline` (scenes with frame and second ranges, audio and video clips)
@@ -326,6 +327,14 @@ stdout, each result with `"type": "result"` and its `command` (`check` adds `pas
 Prints the guide that teaches an AI coding agent to make videos. `-o` writes it to a file, such as
 `.claude/skills/supermotion/SKILL.md` in your project, and its pages to `reference/` beside that file. If any of those
 files exists, nothing is written unless `--force` is given.
+
+### `supermotion find <need> [--need NEED]... [--kind KIND] [--limit 3] [--json]` and `supermotion find --list`
+
+Say what you want in your own words, such as `supermotion find HDRI`, and get the components, settings, effects, commands or recipes for it, each with an example to paste. A technical word in the need is explained in one line. For some things supermotion does not do, such as a word cloud, the answer is `Not supported` with the nearest thing. The exit code is 1 when any need has no match, and 0 otherwise. `--list` prints every name with its one line.
+
+### `supermotion show <name>... [--json]`
+
+Prints what a name from `find` takes: its one line, import, props or keys with their types, an example, related names and the guide page. An unknown name exits 1 and suggests the nearest one. Importing a name that `supermotion` does not export fails with the same suggestion.
 
 ### `supermotion inspect <video|entry.tsx>`
 

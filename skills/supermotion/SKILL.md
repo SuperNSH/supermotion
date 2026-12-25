@@ -99,6 +99,12 @@ const PLINTH_TOP = 0.25;
 
 ## 3. The Loop, Six Hard TSX Rules & Key Gotchas
 
+### Search Before You Build
+Before writing a component, effect or 3D setting by hand, search for it in plain words: `supermotion find "shiny metal"` (MCP `find`). Add `--need "..."` for each further thing. Then `supermotion show NAME` (MCP `show`) prints the import, the props or keys with their types, an example and the guide page.
+
+- `Not supported: ...` means supermotion does not do it. Say so, offer the nearest thing the answer names, and never fake the feature or claim it works.
+- `No match` only means the words missed. Try other words, or read `supermotion find --list`.
+
 ### The Loop
 1. **Storyboard, then stop:** write the beat sheet (Section 1, Plan First), one line per beat with its seconds, the words on screen, the picture and the sound. Show it and wait for approval before writing TSX. Do not stop only if you were told to run unattended.
 2. **Scaffold:** `supermotion init my-video [--template NAME] [--format 16:9|9:16|1:1] [--style STYLE]`. (`supermotion init --list` lists all 20 templates.)
