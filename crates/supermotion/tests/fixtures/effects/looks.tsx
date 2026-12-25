@@ -25,10 +25,12 @@ function Swatches() {
   );
 }
 
+
 const SHOTS: Record<string, readonly [() => ReturnType<typeof Tones>, () => readonly Effect[]]> = {
   "gradient-map": [Tones, () => [Fx.gradientMap(["#000080", "#ff0066", "#ffffff"])]],
   replace: [Swatches, () => [Fx.colorReplace({ from: "#c04040", to: "#4040c0" })]],
   "replace-exact": [Swatches, () => [Fx.colorReplace({ from: "#c04040", to: "#4040c0", tolerance: 0 })]],
+  hatch: [Tones, () => [Fx.crosshatch()]],
 };
 
 const REFUSED: Record<string, () => Effect> = {
@@ -37,6 +39,7 @@ const REFUSED: Record<string, () => Effect> = {
   "bad-stop": () => Fx.gradientMap(["#000000", "nope"]),
   "wide-tolerance": () => Fx.colorReplace({ from: "#c04040", to: "#4040c0", tolerance: 2 }),
   "no-target": () => Fx.colorReplace({ from: "#c04040" } as { from: string; to: string }),
+  "tight-hatch": () => Fx.crosshatch(1),
 };
 
 const shot = (id: string, content: () => ReturnType<typeof Tones>, chain: () => readonly Effect[]) => (

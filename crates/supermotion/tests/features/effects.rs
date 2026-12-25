@@ -1437,3 +1437,16 @@ fn a_colour_replace_moves_near_colours_and_keeps_their_shade() {
     refused("looks.tsx", "wide-tolerance", "Fx.colorReplace: tolerance");
     refused("looks.tsx", "no-target", "Fx.colorReplace: to");
 }
+
+#[test]
+fn a_crosshatch_draws_more_lines_where_it_is_darker() {
+    if !have_gpu() {
+        return;
+    }
+    let hatched = shot("looks.tsx", "hatch", 0);
+    let ink = |left: u32| (left..left + 80).flat_map(|x| (50..130).map(move |y| (x, y))).filter(|(x, y)| hatched.at(*x, *y)[0] < 128).count();
+    let (black, grey, white) = (ink(10), ink(110), ink(210));
+    assert_eq!(white, 0, "white stays paper");
+    assert!(grey > 1000 && black > grey * 3 / 2 && black < 6400, "black {black}, grey {grey}");
+    refused("looks.tsx", "tight-hatch", "Fx.crosshatch: spacing");
+}

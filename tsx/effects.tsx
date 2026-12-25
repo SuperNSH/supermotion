@@ -873,6 +873,34 @@ fn F.run(c: vec4f, uv: vec2f) -> vec4f {
 }
 `;
 
+const CROSSHATCH_WGSL = `
+fn F.stroke(along: f32, shift: f32) -> f32 {
+  let away = abs(fract(along / U.spacing + shift + 0.5) - 0.5) * U.spacing;
+  return clamp((U.spacing * 0.09 - away) * nsh.scale + 0.5, 0.0, 1.0);
+}
+
+fn F.run(c: vec4f, uv: vec2f) -> vec4f {
+  let p = uv * nsh.size;
+  let rise = (p.x + p.y) * 0.70710678;
+  let fall = (p.x - p.y) * 0.70710678;
+  let tone = fx_luma(c.rgb);
+  var ink = 0.0;
+  if (tone < 0.8) {
+    ink = F.stroke(rise, 0.0);
+  }
+  if (tone < 0.6) {
+    ink = max(ink, F.stroke(fall, 0.0));
+  }
+  if (tone < 0.4) {
+    ink = max(ink, F.stroke(rise, 0.5));
+  }
+  if (tone < 0.2) {
+    ink = max(ink, F.stroke(fall, 0.5));
+  }
+  return vec4f(vec3f(1.0 - ink), c.a);
+}
+`;
+
 const INVERT_WGSL = `
 fn F.run(c: vec4f, uv: vec2f) -> vec4f {
   return vec4f(mix(c.rgb, vec3f(1.0) - c.rgb, U.amount), c.a);
@@ -1196,6 +1224,9 @@ fn F.run(c: vec4f, uv: vec2f) -> vec4f {
       field("goal", "vec4f", colorOf("Fx.colorReplace", "to", to)),
       field("tolerance", "f32", number("Fx.colorReplace", "tolerance", tolerance, 0, 1)),
     ]);
+  },
+  crosshatch(spacing: number = 8): Effect {
+    return wgsl("color", CROSSHATCH_WGSL, [field("spacing", "f32", number("Fx.crosshatch", "spacing", spacing, 3, 1000))]);
   },
   temperature(amount: number = 0.3): Effect {
     return wgsl(
