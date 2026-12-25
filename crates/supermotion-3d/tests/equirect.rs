@@ -155,6 +155,7 @@ fn what_would_seam_is_refused() {
         (r#""ssao":true,"#, "ssao"),
         (r#""godRays":{"position":[0,1,-5]},"background":[0,0,0,1],"#, "godRays"),
         (r#""motionBlur":{"samples":4},"#, "motionBlur"),
+        (r#""lens":{"type":"radial","k1":0.1},"#, "lens"),
         (r#""post":{"vignette":0.5},"#, "post vignette"),
         (r#""post":{"chromaticAberration":0.01},"#, "post chromaticAberration"),
         (r#""post":{"halation":0.5},"#, "post halation"),

@@ -121,7 +121,7 @@ The result is an ordinary image, so a `Layer` matte or a shader effect can read 
 
 - The picture is an equirectangular panorama: `target` is its centre, the left and right edges are the direction behind. `width` must be twice `height`; a `--scale` that rounds the output one pixel off 2:1 still renders.
 - The scene is drawn six times, once per cube face, and the faces are joined on the CPU, also with the GPU renderer.
-- The render fails on `bloom`, `dof`, `ssao`, `godRays`, `motionBlur`, `post` `vignette`, `chromaticAberration` and `halation`, the `normal` and `depth` outputs, and matcap materials, which would show the face edges. `fov`, `focalLength`, `orthoHeight` and `projectToScreen` do not apply.
+- The render fails on `lens`, `bloom`, `dof`, `ssao`, `godRays`, `motionBlur`, `post` `vignette`, `chromaticAberration` and `halation`, the `normal` and `depth` outputs, and matcap materials, which would show the face edges. `fov`, `focalLength`, `orthoHeight` and `projectToScreen` do not apply.
 - Sprites, lines, points, glass and mirrors are drawn per face and can show a seam.
 - No 360 metadata is written to the video file.
 

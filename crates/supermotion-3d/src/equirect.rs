@@ -28,6 +28,7 @@ fn check(scene: &Scene, width: u32, height: u32) -> Result<()> {
         ("ssao", scene.ssao.is_some_and(|ssao| ssao.intensity > 0.0)),
         ("godRays", scene.god_rays.is_some()),
         ("motionBlur", scene.motion_blur.is_some()),
+        ("lens", scene.lens.is_some()),
         ("post vignette", post.is_some_and(|post| post.vignette > 0.0)),
         ("post chromaticAberration", post.is_some_and(|post| post.chromatic_aberration > 0.0)),
         ("post halation", post.is_some_and(|post| post.halation > 0.0)),
