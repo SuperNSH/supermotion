@@ -1413,7 +1413,7 @@ fn every_reference_page_prints_by_name_and_the_guide_lists_it() {
         .filter(|path| path.extension().is_some_and(|extension| extension == "md"))
         .map(|path| path.file_stem().unwrap().to_string_lossy().into_owned())
         .collect();
-    assert_eq!(pages.len(), 8, "{pages:?}");
+    assert_eq!(pages.len(), 9, "{pages:?}");
     for page in pages {
         let output = run(Command::new(binary()).arg("skill").arg(&page));
         assert!(output.status.success(), "skill {page}: {}", String::from_utf8_lossy(&output.stderr));
@@ -1469,7 +1469,10 @@ fn legacy_reference_aliases_print_their_consolidated_page() {
     let unknown = run(Command::new(binary()).arg("skill").arg("nonexistent-page"));
     assert_eq!(unknown.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&unknown.stderr);
-    assert!(stderr.contains("design, three, api, blocks, charts-geo, media-fx, audio-captions, review"), "{stderr}");
+    assert!(
+        stderr.contains("design, three, physics, api, blocks, charts-geo, media-fx, audio-captions, review"),
+        "{stderr}"
+    );
 }
 
 #[test]

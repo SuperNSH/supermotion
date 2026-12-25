@@ -120,7 +120,7 @@ Types: `Vec2`, `Vec3`, `ColorInput3D`, `Blending3D`, `Camera3D` (`position`, `ta
 <Path d={() => ropePath(catenary([40, 30], [600, 60], { length: 700, segments: 40 }))} stroke="#111111" strokeWidth={4} />
 ```
 
-`ropePath(points)` turns 2D points into an SVG path string. A rope that has to swing under gravity or collide is a chain of `physics()` bodies.
+`ropePath` turns 2D points into an SVG path string. A rope that has to swing under gravity or collide is a chain of `physics()` bodies.
 
 ## 4. PBR Look, Materials, Nested Textures, Fog, Bloom, Depth of Field, Post-Processing & glTF
 
