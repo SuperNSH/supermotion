@@ -270,14 +270,18 @@ impl Converter {
         let side = 1usize << level;
         let width = self.planes.width >> level;
         let mut full = vec![0; self.planes.width * side * 4];
+        let mut sums = vec![0u32; width * 4];
         for (y, out) in rows.zip(rgba.chunks_exact_mut(width * 4)) {
             self.convert_rows(raw, 0, y * side..(y + 1) * side, &mut full);
-            for (at, value) in out.iter_mut().enumerate() {
-                let (x, channel) = (at / 4, at % 4);
-                let block = full
-                    .chunks_exact(self.planes.width * 4)
-                    .flat_map(|row| row[x * side * 4..(x + 1) * side * 4].iter().skip(channel).step_by(4));
-                let sum: u32 = block.map(|&sample| u32::from(sample)).sum();
+            sums.fill(0);
+            for row in full.chunks_exact(self.planes.width * 4) {
+                for (sum, block) in sums.as_chunks_mut::<4>().0.iter_mut().zip(row.chunks_exact(side * 4)) {
+                    for pixel in block.as_chunks::<4>().0 {
+                        *sum = std::array::from_fn(|channel| sum[channel] + u32::from(pixel[channel]));
+                    }
+                }
+            }
+            for (value, sum) in out.iter_mut().zip(&sums) {
                 *value = ((sum + (1 << (2 * level - 1))) >> (2 * level)) as u8;
             }
         }
