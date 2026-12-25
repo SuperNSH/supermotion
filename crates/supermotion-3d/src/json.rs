@@ -194,8 +194,8 @@ fn model_lights(value: &Value, assets: &mut dyn Assets, out: &mut Vec<Light>) ->
         value => positive_or_zero(value, "lights")?,
     };
     let src = text(fields.get("src"), "model src")?;
-    let request = ModelRequest::read(fields)?;
     let Some(matrix) = baked_placement(fields, assets)? else { return Ok(()) };
+    let request = ModelRequest::read(fields, matrix)?;
     for mut light in hierarchy(src, assets)?.posed_lights(&request.posing(), matrix)? {
         light.intensity *= scale;
         out.push(light);
@@ -215,7 +215,7 @@ struct ModelRequest<'a> {
 }
 
 impl<'a> ModelRequest<'a> {
-    fn read(fields: &'a Map<String, Value>) -> Result<Self> {
+    fn read(fields: &'a Map<String, Value>, matrix: Mat4) -> Result<Self> {
         let time = fields.get("animationTime").filter(|value| !value.is_null());
         let clip = selector(fields.get("animation"), "model animation", "clip")?;
         let mut layers = match fields.get("animations").filter(|value| !value.is_null()) {
@@ -243,7 +243,7 @@ impl<'a> ModelRequest<'a> {
         if solved && fields.get("instances").is_some_and(|value| !value.is_null()) {
             return Err(Error::new("model reach and lookAt cannot be used with instances"));
         }
-        let placement = if solved { placement(fields)? } else { Mat4::IDENTITY };
+        let placement = if solved { matrix } else { Mat4::IDENTITY };
         Ok(Self {
             layers,
             nodes: parse_node_overrides(fields.get("nodeOverrides"))?,
@@ -370,6 +370,7 @@ fn push_mesh_object(
     assets: &mut dyn Assets,
     out: &mut Vec<Object>,
 ) -> Result<()> {
+    check_projection(&mesh, &material)?;
     match fields.get("instances").filter(|v| !v.is_null()) {
         None => {
             out.push(Object::Mesh { mesh, matrix, material });
@@ -380,6 +381,16 @@ fn push_mesh_object(
                 out.push(Object::InstancedMesh { mesh, matrix, material, instances });
             }
         }
+    }
+    Ok(())
+}
+
+fn check_projection(mesh: &Mesh, material: &Material) -> Result<()> {
+    let bumped = material.triplanar.is_some() && material.normal_map.is_some();
+    if bumped && mesh.uvs.windows(2).all(|pair| pair[0] == pair[1]) {
+        return Err(Error::new(
+            "material bumpMap and normalMap follow UVs, which this mesh has none of; triplanar projects only map, roughnessMap and metalRoughMap",
+        ));
     }
     Ok(())
 }
@@ -396,6 +407,7 @@ struct Surface<'a> {
 fn push_decals(
     surfaces: &[Surface<'_>],
     matrix: Mat4,
+    part: Mat4,
     fields: &Map<String, Value>,
     assets: &mut dyn Assets,
     out: &mut Vec<Object>,
@@ -427,6 +439,9 @@ fn push_decals(
             }
         }
         if let Some(under) = under {
+            if under.shader.as_ref().is_some_and(|shader| shader.vertex_wgsl.is_some()) {
+                return Err(Error::new("decals cannot follow a shaderMaterial that has vertexWgsl"));
+            }
             let material = Material {
                 color: Vec4::ONE,
                 texture: Some(map),
@@ -443,6 +458,7 @@ fn push_decals(
             if let Some(Object::InstancedMesh { instances, .. }) = out.get_mut(first) {
                 for instance in instances {
                     instance.color = Vec3::ONE.extend(instance.color.w);
+                    instance.matrix = part * instance.matrix * part.inverse();
                 }
             }
         }
@@ -472,7 +488,11 @@ fn shapes(
     let fail = |error: Error| Error::new(format!("{component}: {}", error.message()));
     let Some(matrix) = baked_placement(fields, assets).map_err(fail)? else { return Ok(()) };
     check_transform(&matrix).map_err(fail)?;
-    match text(fields.get("kind"), "object kind").map_err(fail)? {
+    let kind = text(fields.get("kind"), "object kind").map_err(fail)?;
+    if !matches!(kind, "mesh" | "model") && fields.get("decals").is_some_and(|value| !value.is_null()) {
+        return Err(fail(Error::new("decals work on a Mesh only")));
+    }
+    match kind {
         "mesh" => {
             let geometry_name = text(fields.get("geometry"), "geometry").map_err(fail)?;
             let mut mesh = with_primitive_args(fields, &fail, |args| {
@@ -489,7 +509,7 @@ fn shapes(
             let mat = material(fields.get("material"), assets).map_err(fail)?;
             push_mesh_object(mesh.clone(), matrix, mat.clone(), fields, assets, out).map_err(fail)?;
             let still = Surface { rest: (&mesh, Mat4::IDENTITY), posed: (&mesh, Mat4::IDENTITY), material: &mat };
-            push_decals(&[still], matrix, fields, assets, out).map_err(fail)
+            push_decals(&[still], matrix, Mat4::IDENTITY, fields, assets, out).map_err(fail)
         }
         "custom" => {
             let mesh = parse_custom_mesh(fields).map_err(fail)?;
@@ -625,7 +645,8 @@ fn shapes(
         }
         "model" => {
             let src = text(fields.get("src"), "model src").map_err(fail)?;
-            let posed = ModelRequest::read(fields).and_then(|request| request.parts(src, assets)).map_err(fail)?;
+            let posed =
+                ModelRequest::read(fields, matrix).and_then(|request| request.parts(src, assets)).map_err(fail)?;
             let override_material = match fields.get("material") {
                 None | Some(Value::Null) => None,
                 Some(_) => Some(material(fields.get("material"), assets).map_err(fail)?),
@@ -639,6 +660,7 @@ fn shapes(
             };
             out.reserve(posed.len());
             for (part, material) in posed.iter().zip(&materials) {
+                check_projection(&part.mesh, material).map_err(fail)?;
                 let material = material.clone();
                 let (mesh, matrix) = (part.mesh.clone(), matrix * part.matrix);
                 match &instances {
@@ -661,7 +683,14 @@ fn shapes(
                         material,
                     })
                     .collect();
-                push_decals(&surfaces, matrix, fields, assets, out).map_err(fail)?;
+                if instances.is_none() {
+                    push_decals(&surfaces, matrix, Mat4::IDENTITY, fields, assets, out).map_err(fail)?;
+                } else {
+                    for surface in surfaces.iter().filter(|surface| surface.posed.1.determinant() != 0.0) {
+                        let one = std::slice::from_ref(surface);
+                        push_decals(one, matrix, surface.posed.1, fields, assets, out).map_err(fail)?;
+                    }
+                }
             }
             Ok(())
         }
@@ -1106,7 +1135,7 @@ fn height_colors(points: &[Vec3]) -> Vec<Vec4> {
 
 fn model_camera(src: &str, fields: &Map<String, Value>, assets: &mut dyn Assets) -> Result<Camera> {
     let name = selector(fields.get("camera"), "camera camera", "camera")?.unwrap_or(Selector::Index(0));
-    let request = ModelRequest::read(fields)?;
+    let request = ModelRequest::read(fields, placement(fields)?)?;
     let mut camera = hierarchy(src, assets)?.posed_camera(name, &request.posing(), placement(fields)?)?;
     for (key, field) in [("near", &mut camera.near), ("far", &mut camera.far)] {
         if let Some(value) = fields.get(key).filter(|value| !value.is_null()) {

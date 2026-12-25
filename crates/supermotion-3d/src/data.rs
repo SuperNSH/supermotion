@@ -196,7 +196,7 @@ fn surface(material: &Material, data: DataShade, gpu: bool) -> Result<Material> 
             return Err(shader.cpu_error());
         }
         if shader.vertex_wgsl.is_some() {
-            return Err(Error::new("Scene3D: output cannot follow a shaderMaterial that has a vertexShader"));
+            return Err(Error::new("Scene3D: output cannot follow a shaderMaterial that has vertexWgsl"));
         }
     }
     #[cfg(feature = "gpu")]
