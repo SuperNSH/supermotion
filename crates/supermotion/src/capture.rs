@@ -11,6 +11,8 @@ use serde_json::{Value, json};
 
 use crate::Error;
 
+mod cdp;
+
 pub const DEFAULT_WIDTH: u32 = 1440;
 pub const DEFAULT_HEIGHT: u32 = 2600;
 const MIN_WIDTH: u32 = 320;
@@ -77,6 +79,7 @@ pub struct CaptureJob {
     pub output: PathBuf,
     pub width: u32,
     pub height: u32,
+    pub full_page: bool,
     pub browser: Option<PathBuf>,
     pub timeout: Duration,
 }
@@ -88,6 +91,7 @@ impl CaptureJob {
             output: output.into(),
             width: DEFAULT_WIDTH,
             height: DEFAULT_HEIGHT,
+            full_page: false,
             browser: None,
             timeout: DEFAULT_TIMEOUT,
         }
@@ -102,6 +106,8 @@ pub struct CaptureSummary {
     pub width: u32,
     pub height: u32,
     pub capped: bool,
+    pub page_height: u32,
+    pub full_height: u32,
     pub page: PathBuf,
     pub tokens: PathBuf,
     pub text: PathBuf,
@@ -133,12 +139,26 @@ pub fn capture(job: &CaptureJob) -> Result<CaptureSummary, Error> {
     std::fs::create_dir_all(&job.output)
         .map_err(|error| Error::io(format!("creating {}", job.output.display()), error))?;
     let page = job.output.join("page.png");
+    if page.exists() {
+        std::fs::remove_file(&page).map_err(|error| Error::io(format!("replacing {}", page.display()), error))?;
+    }
+    let mut full_height = height;
     let html = match &browser {
+        Browser::Chrome(chrome) if job.full_page => {
+            let profile = browser_profile()?;
+            let command = chrome_command(chrome, profile.path(), width, height);
+            let shot = cdp::full_page(command, profile.path(), &url, (width, height), &page, job.timeout)?;
+            full_height = shot.full_height;
+            shot.html
+        }
         Browser::Chrome(chrome) => chrome_capture(chrome, &url, width, height, &page, job.timeout)?,
-        Browser::AgentBrowser(agent) => agent_capture(agent, &url, width, height, &page, job.timeout)?,
+        Browser::AgentBrowser(agent) => agent_capture(agent, &url, (width, height), job.full_page, &page, job.timeout)?,
     };
     if !page.is_file() {
         return Err(Error::engine(format!("{} wrote no screenshot of {url}", browser.path().display())));
+    }
+    if job.full_page && matches!(browser, Browser::AgentBrowser(_)) {
+        full_height = cut_to_texture(&page)?;
     }
     let tokens_path = job.output.join("tokens.json");
     let text_path = job.output.join("visible-text.txt");
@@ -152,6 +172,8 @@ pub fn capture(job: &CaptureJob) -> Result<CaptureSummary, Error> {
         width,
         height,
         capped,
+        page_height: full_height.min(MAX_HEIGHT),
+        full_height,
         page,
         tokens: tokens_path,
         text: text_path,
@@ -311,6 +333,24 @@ fn run(command: &mut Command, what: &str, timeout: Duration) -> Result<Output, E
     Ok(output)
 }
 
+fn browser_profile() -> Result<tempfile::TempDir, Error> {
+    tempfile::tempdir().map_err(|error| Error::io("creating a browser profile", error))
+}
+
+fn chrome_command(chrome: &Path, profile: &Path, width: u32, height: u32) -> Command {
+    let mut command = Command::new(chrome);
+    command
+        .arg("--headless=new")
+        .arg("--disable-gpu")
+        .arg("--hide-scrollbars")
+        .arg("--no-first-run")
+        .arg("--no-default-browser-check")
+        .arg("--force-device-scale-factor=1")
+        .arg(format!("--user-data-dir={}", profile.display()))
+        .arg(format!("--window-size={width},{height}"));
+    command
+}
+
 fn chrome_capture(
     chrome: &Path,
     url: &str,
@@ -319,25 +359,16 @@ fn chrome_capture(
     page: &Path,
     timeout: Duration,
 ) -> Result<String, Error> {
-    let profile = tempfile::tempdir().map_err(|error| Error::io("creating a browser profile", error))?;
-    let base = |command: &mut Command| {
+    let profile = browser_profile()?;
+    let base = || {
+        let mut command = chrome_command(chrome, profile.path(), width, height);
+        command.arg(format!("--virtual-time-budget={SETTLE_MS}"));
         command
-            .arg("--headless=new")
-            .arg("--disable-gpu")
-            .arg("--hide-scrollbars")
-            .arg("--no-first-run")
-            .arg("--no-default-browser-check")
-            .arg("--force-device-scale-factor=1")
-            .arg(format!("--user-data-dir={}", profile.path().display()))
-            .arg(format!("--virtual-time-budget={SETTLE_MS}"))
-            .arg(format!("--window-size={width},{height}"));
     };
-    let mut shot = Command::new(chrome);
-    base(&mut shot);
+    let mut shot = base();
     shot.arg(format!("--screenshot={}", page.display())).arg(url);
     run(&mut shot, "the headless browser screenshot", timeout)?;
-    let mut dom = Command::new(chrome);
-    base(&mut dom);
+    let mut dom = base();
     dom.arg("--dump-dom").arg(url);
     let output = run(&mut dom, "the headless browser --dump-dom", timeout)?;
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
@@ -363,18 +394,44 @@ impl Drop for AgentSession<'_> {
 fn agent_capture(
     agent: &Path,
     url: &str,
-    width: u32,
-    height: u32,
+    (width, height): (u32, u32),
+    full_page: bool,
     page: &Path,
     timeout: Duration,
 ) -> Result<String, Error> {
     let session = AgentSession { agent, timeout };
     session.step(&["set", "viewport", &width.to_string(), &height.to_string()])?;
     session.step(&["open", url])?;
-    session.step(&["screenshot", &page.to_string_lossy()])?;
+    let shot = page.to_string_lossy();
+    let full = full_page.then_some("--full");
+    session.step(&std::iter::once("screenshot").chain(full).chain([&*shot]).collect::<Vec<_>>())?;
     let output = session.step(&["eval", "document.documentElement.outerHTML"])?;
     let raw = String::from_utf8_lossy(&output.stdout).trim().to_owned();
     Ok(serde_json::from_str::<String>(&raw).unwrap_or(raw))
+}
+
+fn cut_to_texture(page: &Path) -> Result<u32, Error> {
+    let broken = |error: &dyn std::fmt::Display| Error::engine(format!("reading {}: {error}", page.display()));
+    let bytes = std::fs::read(page).map_err(|error| broken(&error))?;
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    decoder.set_transformations(png::Transformations::EXPAND);
+    let mut reader = decoder.read_info().map_err(|error| broken(&error))?;
+    let (width, full_height) = (reader.info().width, reader.info().height);
+    if full_height <= MAX_HEIGHT {
+        return Ok(full_height);
+    }
+    let size = reader.output_buffer_size().ok_or_else(|| broken(&"the picture is too large"))?;
+    let mut pixels = vec![0; size];
+    let frame = reader.next_frame(&mut pixels).map_err(|error| broken(&error))?;
+    let mut cut = Vec::new();
+    let mut encoder = png::Encoder::new(&mut cut, width, MAX_HEIGHT);
+    encoder.set_color(frame.color_type);
+    encoder.set_depth(frame.bit_depth);
+    let mut writer = encoder.write_header().map_err(|error| broken(&error))?;
+    writer.write_image_data(&pixels[..frame.line_size * MAX_HEIGHT as usize]).map_err(|error| broken(&error))?;
+    writer.finish().map_err(|error| broken(&error))?;
+    std::fs::write(page, cut).map_err(|error| Error::io(format!("writing {}", page.display()), error))?;
+    Ok(full_height)
 }
 
 pub fn tokens(html: &str, url: &str) -> Value {
@@ -964,7 +1021,7 @@ mod tests {
         .expect("script");
         std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).expect("executable");
         let page = dir.path().join("page.png");
-        let result = agent_capture(&agent, "https://example.com", 800, 600, &page, Duration::from_secs(10));
+        let result = agent_capture(&agent, "https://example.com", (800, 600), false, &page, Duration::from_secs(10));
         assert!(result.is_err());
         let calls = std::fs::read_to_string(&log).expect("log");
         assert_eq!(calls.lines().collect::<Vec<_>>(), vec!["set", "open", "close"]);

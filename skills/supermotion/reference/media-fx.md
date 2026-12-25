@@ -20,6 +20,30 @@ Limits: `loop`, `reverse`, and function `playbackRate` require a finite `<Sequen
 - **Without ffmpeg:** on macOS, H.264, HEVC and ProRes clips in `.mp4`/`.mov` decode through AVFoundation when ffmpeg and ffprobe are not both installed. Everything else (VP9, AV1, GIF, WebP, APNG, `.webm`, `.mkv`) and other platforms need ffmpeg.
 - **AVIF and HEIC:** converted once to PNG in the media cache, with ffmpeg, or with `sips` on a Mac without ffmpeg. HDR stills are not tone mapped.
 
+### Scroll a captured web page
+
+`supermotion capture https://example.com -o site --width 800 --height 600 --full-page` writes `site/page.png`, the whole page (cut at 8192 px). Import it and move it up inside a box that hides the overflow. Set `PAGE_HEIGHT` to the height that `capture` printed.
+
+```tsx
+import { mount } from "nsh";
+import { AbsoluteFill, Composition, Img, interpolate, useCurrentFrame } from "supermotion";
+import page from "./site/page.png";
+
+const PAGE_HEIGHT = 2741;
+
+function Scroll() {
+  const frame = useCurrentFrame();
+  const top = () => interpolate(frame(), [15, 105], [0, 600 - PAGE_HEIGHT], { extrapolateLeft: "clamp", extrapolateRight: "clamp" });
+  return (
+    <AbsoluteFill style={{ overflow: "hidden" }}>
+      <Img src={page} style={{ position: "absolute", left: 0, top: top(), width: 800, height: PAGE_HEIGHT }} />
+    </AbsoluteFill>
+  );
+}
+
+mount(() => <Composition id="scroll" component={Scroll} width={800} height={600} fps={30} durationInFrames={120} />);
+```
+
 ### Preparing footage: `supermotion prep`
 
 Run once, then import the result. Renders never run these filters.
