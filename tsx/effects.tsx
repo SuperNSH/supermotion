@@ -849,6 +849,23 @@ fn F.run(uv: vec2f) -> vec4f {
 }
 `;
 
+const MAX_STOPS = 8;
+
+function gradientMapSource(count: number): string {
+  const segments = Array.from(
+    { length: count - 1 },
+    (_, index) => `  color = mix(color, U.stop${index + 1}.rgb, clamp(at - ${index}.0, 0.0, 1.0));`,
+  );
+  return `
+fn F.run(c: vec4f, uv: vec2f) -> vec4f {
+  let at = fx_luma(c.rgb) * ${count - 1}.0;
+  var color = U.stop0.rgb;
+${segments.join("\n")}
+  return vec4f(color, c.a);
+}
+`;
+}
+
 const INVERT_WGSL = `
 fn F.run(c: vec4f, uv: vec2f) -> vec4f {
   return vec4f(mix(c.rgb, vec3f(1.0) - c.rgb, U.amount), c.a);
@@ -1158,6 +1175,13 @@ fn F.run(c: vec4f, uv: vec2f) -> vec4f {
         field("amount", "f32", number("Fx.duotone", "amount", amount, 0, 1)),
       ],
     );
+  },
+  gradientMap(colors: readonly string[]): Effect {
+    if (!Array.isArray(colors) || colors.length < 2 || colors.length > MAX_STOPS) {
+      throw new Error(`Fx.gradientMap: colors takes from 2 to ${MAX_STOPS} CSS colors, got ${String(colors)}`);
+    }
+    const stops = colors.map((color, index) => field(`stop${index}`, "vec4f", colorOf("Fx.gradientMap", "colors", color)));
+    return wgsl("color", gradientMapSource(colors.length), stops);
   },
   temperature(amount: number = 0.3): Effect {
     return wgsl(

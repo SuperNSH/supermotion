@@ -1408,3 +1408,17 @@ fn keying_that_moves_with_the_frame_is_the_same_on_one_and_four_workers() {
     assert_ne!(one[0][6..], one[7][6..], "the key moves");
     assert_eq!(one, hashes_comp("keying.tsx", Some("moving"), 4));
 }
+
+#[test]
+fn a_gradient_map_recolours_by_brightness() {
+    if !have_gpu() {
+        return;
+    }
+    let mapped = shot("looks.tsx", "gradient-map", 0);
+    assert!(near(mapped.at(50, 90), [0, 0, 128, 255], 2), "black takes the first stop: {:?}", mapped.at(50, 90));
+    assert!(near(mapped.at(150, 90), [255, 1, 103, 255], 3), "mid grey takes the middle stop: {:?}", mapped.at(150, 90));
+    assert!(near(mapped.at(260, 90), [255, 255, 255, 255], 2), "white takes the last stop: {:?}", mapped.at(260, 90));
+    refused("looks.tsx", "one-stop", "Fx.gradientMap: colors");
+    refused("looks.tsx", "nine-stops", "Fx.gradientMap: colors");
+    refused("looks.tsx", "bad-stop", "Fx.gradientMap: colors");
+}
