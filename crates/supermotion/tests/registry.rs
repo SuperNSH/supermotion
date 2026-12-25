@@ -547,3 +547,26 @@ fn bg_rings_loops_in_every_style() {
 fn bg_bokeh_loops() {
     loops_as_a_background("bg-bokeh", "BgBokeh", &[]);
 }
+
+#[test]
+fn kinetic_stack_adds_one_word_per_beat() {
+    let dir = project_with(
+        "kinetic-stack",
+        "KineticStack",
+        r##"<KineticStack words={["Make", "videos", "from", "code"]} everyFrames={12} theme={{ accent: "#ff00ff", background: "#000000", foreground: "#ffffff" }} />"##,
+    );
+    let rows = |frame: &str| {
+        let pixels = rgba_of(&still(dir.path(), frame));
+        let lit: Vec<usize> = pixels
+            .as_chunks::<640>()
+            .0
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| row.iter().any(|p| p[0] > 200))
+            .map(|(y, _)| y)
+            .collect();
+        (lit.first().copied().unwrap_or(0), lit.last().copied().unwrap_or(0))
+    };
+    let (first, all) = (rows("10"), rows("58"));
+    assert!(first.1 > first.0 && all.1 - all.0 > 2 * (first.1 - first.0), "{first:?} {all:?}");
+}
