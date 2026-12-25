@@ -86,6 +86,19 @@ fn a_lens_flare_shows_through_a_wall_and_not_from_behind_the_camera() {
 }
 
 #[test]
+fn a_lens_flare_behind_an_orthographic_camera_is_not_drawn() {
+    let ortho = |light: &str| {
+        let source = video(&format!(
+            r##"<Scene3D width={{96}} height={{96}} camera={{{{ ...camera, orthoHeight: 4 }}}} background="#000000" environment="none" toneMapping="linear"><LensFlare3D light={{{light}}} camera={{{{ ...camera, orthoHeight: 4 }}}} width={{96}} height={{96}} /></Scene3D>"##
+        ));
+        frames(&source, 1, Renderer::Cpu).remove(0)
+    };
+    let black = |rgba: &[u8]| rgba.as_chunks::<4>().0.iter().all(|pixel| pixel[..3] == [0, 0, 0]);
+    assert!(!black(&ortho("[1, 0.5, 0]")));
+    assert!(black(&ortho("[1, 0.5, 50]")));
+}
+
+#[test]
 fn a_moving_lens_flare_is_the_same_at_any_worker_count() {
     let light = "() => [1 - frame() * 0.5, 0.6, 0]";
     let one = flare(light, "", 1);

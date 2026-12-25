@@ -3602,13 +3602,16 @@ export function LensFlare3D(props: LensFlare3DProps): JSX.Element {
   return FLARE_GHOSTS.map((ghost) => {
     const place = (): { position: Vec3; opacity: number } => {
       const { width, height, ...camera } = view();
-      const at = projectToScreen(vec3(component, "light", values.light), { camera, width, height });
+      const light = vec3(component, "light", values.light);
+      const at = projectToScreen(light, { camera, width, height });
+      const eye = vec3(component, "camera position", camera.position);
+      const ahead = dot(sub(light, eye), sub(vec3(component, "camera target", camera.target), eye)) > 0;
       const intensity = finite(component, "intensity", values.intensity ?? 1);
       if (intensity < 0) throw new Error(`${component}: intensity must be 0 or more, got ${intensity}`);
       const x = (at.x / width) * 2 - 1;
       const y = 1 - (at.y / height) * 2;
       const beyond = Math.max(Math.abs(x), Math.abs(y)) - 1;
-      const seen = Number.isFinite(beyond) ? Math.min(1, Math.max(0, 1 - beyond * 2)) : 0;
+      const seen = ahead && Number.isFinite(beyond) ? Math.min(1, Math.max(0, 1 - beyond * 2)) : 0;
       const position =
         seen === 0 ? (camera.target as Vec3) : inPicture(component, camera, width / height, x * ghost.along, y * ghost.along);
       return { position, opacity: Math.min(1, ghost.opacity * intensity * seen) };
