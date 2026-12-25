@@ -929,6 +929,40 @@ fn F.run(uv: vec2f) -> vec4f {
 }
 `;
 
+const ASCII_GLYPHS = [
+  "..... ..... ..... ..... .....",
+  "..... ..... ..... ..... ..#..",
+  "..... ..#.. ..... ..#.. .....",
+  "..... ..... .###. ..... .....",
+  "..... ..#.. .###. ..#.. .....",
+  "..... .###. ..... .###. .....",
+  "#...# .#.#. ..#.. .#.#. #...#",
+  ".#.#. ##### .#.#. ##### .#.#.",
+  "##..# ##.#. ..#.. .#.## #..##",
+  ".###. #.#.# #.### #.... .####",
+].map((rows) => [...rows.replaceAll(" ", "")].reduce((bits, dot, index) => (dot === "#" ? bits | (1 << index) : bits), 0));
+
+const ASCII_WGSL = `
+fn F.run(uv: vec2f) -> vec4f {
+  var glyphs = array<u32, ${ASCII_GLYPHS.length}>(${ASCII_GLYPHS.map((bits) => `${bits}u`).join(", ")});
+  let at = uv * nsh.size / U.cell;
+  let corner = floor(at);
+  var sum = vec4f(0.0);
+  for (var y = 0; y < 4; y++) {
+    for (var x = 0; x < 4; x++) {
+      sum += fx_premul(sample_content((corner + (vec2f(f32(x), f32(y)) + vec2f(0.5)) * 0.25) * U.cell / nsh.size));
+    }
+  }
+  let mean = fx_unpremul(sum / 16.0);
+  let dot5 = vec2u((at - corner) * 6.0);
+  if (dot5.x > 4u || dot5.y > 4u) {
+    return vec4f(0.0);
+  }
+  let glyph = glyphs[min(u32(fx_luma(mean.rgb) * ${ASCII_GLYPHS.length}.0), ${ASCII_GLYPHS.length - 1}u)];
+  return vec4f(mean.rgb, mean.a * f32((glyph >> (dot5.y * 5u + dot5.x)) & 1u));
+}
+`;
+
 const INVERT_WGSL = `
 fn F.run(c: vec4f, uv: vec2f) -> vec4f {
   return vec4f(mix(c.rgb, vec3f(1.0) - c.rgb, U.amount), c.a);
@@ -1258,6 +1292,9 @@ fn F.run(c: vec4f, uv: vec2f) -> vec4f {
   },
   kuwahara(radius: number = 4): Effect {
     return wgsl("head", KUWAHARA_WGSL, [field("radius", "f32", integer("Fx.kuwahara", "radius", radius, 0, 8))]);
+  },
+  ascii({ cell = 10 }: { cell?: number } = {}): Effect {
+    return wgsl("head", ASCII_WGSL, [field("cell", "f32", number("Fx.ascii", "cell", cell, 6, 200))]);
   },
   temperature(amount: number = 0.3): Effect {
     return wgsl(

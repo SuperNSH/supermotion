@@ -1468,3 +1468,24 @@ fn a_kuwahara_flattens_a_speck_and_keeps_a_hard_edge() {
     }
     refused("looks.tsx", "wide-oil", "Fx.kuwahara: radius");
 }
+
+#[test]
+fn ascii_art_picks_denser_characters_for_brighter_cells() {
+    if !have_gpu() {
+        return;
+    }
+    let text = shot("looks.tsx", "text", 0);
+    let lit = |left: u32| (left..left + 80).flat_map(|x| (50..130).map(move |y| (x, y))).filter(|(x, y)| text.at(*x, *y)[0] > 100).count();
+    let (black, grey, white) = (lit(10), lit(110), lit(210));
+    assert_eq!(black, 0, "black is a space");
+    assert!(grey > 500 && white > grey * 2 && white < 6400, "white {white}, grey {grey}");
+    for y in 50..60 {
+        for x in 210..220 {
+            assert_eq!(text.at(x, y), text.at(x + 10, y + 10), "one character per 10 pixel cell, at ({x}, {y})");
+        }
+    }
+    let green = shot("looks.tsx", "text-green", 0);
+    let cell: Vec<[u8; 4]> = (210..220).flat_map(|x| (50..60).map(move |y| (x, y))).map(|(x, y)| green.at(x, y)).collect();
+    assert!(cell.contains(&[0, 255, 0, 255]) && cell.iter().all(|p| p[0] == 0 && p[2] == 0), "drawn in the cell's own colour");
+    refused("looks.tsx", "tiny-text", "Fx.ascii: cell");
+}

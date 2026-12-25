@@ -35,12 +35,15 @@ function Speck() {
   );
 }
 
+
 const SHOTS: Record<string, readonly [() => ReturnType<typeof Tones>, () => readonly Effect[]]> = {
   "gradient-map": [Tones, () => [Fx.gradientMap(["#000080", "#ff0066", "#ffffff"])]],
   replace: [Swatches, () => [Fx.colorReplace({ from: "#c04040", to: "#4040c0" })]],
   "replace-exact": [Swatches, () => [Fx.colorReplace({ from: "#c04040", to: "#4040c0", tolerance: 0 })]],
   hatch: [Tones, () => [Fx.crosshatch()]],
   oil: [Speck, () => [Fx.kuwahara(4)]],
+  text: [Tones, () => [Fx.ascii({ cell: 10 })]],
+  "text-green": [Swatches, () => [Fx.ascii({ cell: 10 })]],
 };
 
 const REFUSED: Record<string, () => Effect> = {
@@ -51,6 +54,7 @@ const REFUSED: Record<string, () => Effect> = {
   "no-target": () => Fx.colorReplace({ from: "#c04040" } as { from: string; to: string }),
   "tight-hatch": () => Fx.crosshatch(1),
   "wide-oil": () => Fx.kuwahara(9),
+  "tiny-text": () => Fx.ascii({ cell: 3 }),
 };
 
 const shot = (id: string, content: () => ReturnType<typeof Tones>, chain: () => readonly Effect[]) => (
