@@ -1202,6 +1202,9 @@ pub(crate) fn lipsync(audio: &Path, output: &Path) -> Result<usize, Error> {
     if !audio.is_file() {
         return Err(Error::invalid(format!("no audio file at {}", audio.display())));
     }
+    if is_same_file(output, audio) {
+        return Err(Error::invalid(format!("-o {} is the recording; choose another output", output.display())));
+    }
     let program = std::env::var("RHUBARB")
         .ok()
         .filter(|path| !path.is_empty())

@@ -623,6 +623,23 @@ fn lipsync_writes_what_rhubarb_hears_in_our_mouth_shapes() {
 
 #[cfg(unix)]
 #[test]
+fn lipsync_refuses_to_write_its_cues_over_the_recording() {
+    let dir = scratch();
+    let recording = std::fs::read(fixture("tone.wav")).expect("the fixture reads");
+    std::fs::write(dir.path().join("same.wav"), &recording).expect("a copy is written");
+    let output = Command::new(env!("CARGO_BIN_EXE_supermotion"))
+        .current_dir(dir.path())
+        .env("RHUBARB", fixture("fake-rhubarb.sh"))
+        .args(["lipsync", "same.wav", "-o", "./same.wav"])
+        .output()
+        .expect("the CLI starts");
+    assert!(!output.status.success(), "{}", words_of(&output));
+    assert!(words_of(&output).contains("is the recording"), "{}", words_of(&output));
+    assert_eq!(std::fs::read(dir.path().join("same.wav")).expect("the recording is still there"), recording);
+}
+
+#[cfg(unix)]
+#[test]
 fn lipsync_without_rhubarb_says_how_to_get_it_and_writes_nothing() {
     let dir = scratch();
     let audio = fixture("tone.wav");
