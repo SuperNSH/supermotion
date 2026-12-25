@@ -400,6 +400,54 @@ fn a_word_cloud_takes_200_words_at_most() {
 }
 
 #[test]
+fn bubbles_do_not_overlap_and_their_areas_follow_the_values() {
+    let values = [100.0_f64, 81.0, 64.0, 49.0, 49.0, 36.0, 25.0, 25.0, 16.0, 16.0, 9.0, 9.0];
+    let image = still("bubbles.tsx", None, 0).expect("renders");
+    let hex = [
+        [255, 0, 0],
+        [0, 255, 0],
+        [0, 0, 255],
+        [255, 255, 0],
+        [255, 0, 255],
+        [0, 255, 255],
+        [255, 128, 0],
+        [128, 0, 255],
+        [0, 255, 128],
+        [255, 0, 128],
+        [128, 255, 0],
+        [0, 128, 255],
+    ];
+    let circles: Vec<(f64, f64, f64)> = hex
+        .into_iter()
+        .map(|color| {
+            let b = bounds_of(&image, color).expect("every bubble is drawn");
+            let (wide, tall) = ((b.right - b.left + 1) as f64, (b.bottom - b.top + 1) as f64);
+            assert!((wide - tall).abs() <= 2.0, "a bubble is round, got {wide}x{tall}");
+            (b.left as f64 + wide / 2.0, b.top as f64 + tall / 2.0, (wide + tall) / 4.0)
+        })
+        .collect();
+    for (at, a) in circles.iter().enumerate() {
+        let expected = circles[0].2 * (values[at] / values[0]).sqrt();
+        assert!((a.2 - expected).abs() <= 1.5, "bubble {at} has radius {} instead of {expected}", a.2);
+        for (other, b) in circles.iter().enumerate().skip(at + 1) {
+            let distance = (a.0 - b.0).hypot(a.1 - b.1);
+            assert!(distance >= a.2 + b.2 - 2.0, "bubbles {at} and {other} overlap");
+        }
+    }
+}
+
+#[test]
+fn a_bubble_chart_is_the_same_at_any_worker_count() {
+    same_frames_at_any_start("bubbles.tsx", json!({ "progress": null }));
+}
+
+#[test]
+fn a_bubble_chart_refuses_a_negative_value() {
+    let message = error_of(still("bubbles.tsx", Some(json!({ "values": [3, -1] })), 0));
+    assert!(message.contains("BubbleChart") && message.contains("-1"), "{message}");
+}
+
+#[test]
 fn a_pie_under_its_minimum_diameter_is_refused() {
     let message = error_of(still("variants.tsx", Some(json!({ "kind": "small-pie" })), 0));
     assert!(message.contains("PieChart") && message.contains("minimum is 120"), "{message}");

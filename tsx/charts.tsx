@@ -2494,6 +2494,117 @@ export function WordCloud(props: WordCloudProps) {
   });
 }
 
+export type BubbleChartProps = Omit<ChartBaseProps, "legend"> & { data: ChartDatum[] };
+
+const MAX_BUBBLES = 200;
+
+type Circle = { x: number; y: number; r: number };
+
+function packCircles(radii: number[], aspect: number): Circle[] {
+  const placed: Circle[] = [];
+  for (const r of radii) {
+    if (placed.length < 2) {
+      placed.push({ x: placed.length === 0 ? 0 : placed[0].r + r, y: 0, r });
+      continue;
+    }
+    let best: Circle | null = null;
+    let score = Infinity;
+    for (let i = 0; i < placed.length; i++) {
+      const a = placed[i];
+      const fromA = a.r + r;
+      for (let j = i + 1; j < placed.length; j++) {
+        const b = placed[j];
+        const fromB = b.r + r;
+        const dx = b.x - a.x;
+        const dy = b.y - a.y;
+        const apart = dx * dx + dy * dy;
+        if (apart > (fromA + fromB) * (fromA + fromB)) continue;
+        const along = (fromA * fromA - fromB * fromB + apart) / (2 * apart);
+        const across = Math.sqrt(Math.max(0, (fromA * fromA) / apart - along * along));
+        for (const side of [1, -1]) {
+          const x = a.x + along * dx - side * across * dy;
+          const y = a.y + along * dy + side * across * dx;
+          const cost = (x / aspect) * (x / aspect) + y * y;
+          if (cost >= score) continue;
+          if (placed.some((c) => Math.hypot(c.x - x, c.y - y) < (c.r + r) * (1 - 1e-9))) continue;
+          best = { x, y, r };
+          score = cost;
+        }
+      }
+    }
+    placed.push(best as Circle);
+  }
+  return placed;
+}
+
+export function BubbleChart(props: BubbleChartProps) {
+  const name = "BubbleChart";
+  const width = sizeOf(name, "width", props.width, 960);
+  const height = sizeOf(name, "height", props.height, 640);
+  const progress = progressOf(name, () => props.progress, () => DEFAULT_FRAMES);
+  const layout = layoutCache({ width, height }, (cx, box) => {
+    const ink = inkOf(name, props.theme);
+    if (!Array.isArray(props.data) || props.data.length === 0) fail(name, "needs at least one item");
+    if (props.data.length > MAX_BUBBLES) {
+      fail(name, "takes at most " + MAX_BUBBLES + " items, not " + props.data.length);
+    }
+    const items = props.data.map((datum, index) => {
+      const value = finiteOf(name, 'item "' + datum.label + '" value', datum.value);
+      if (value < 0) fail(name, 'item "' + datum.label + '" value ' + value + " is negative");
+      const color = colorOf(name, ink, index, datum.color, "item " + (index + 1));
+      return { label: datum.label, value, color, index };
+    });
+    const chrome = chromeOf(props, []);
+    const header = drawChrome(cx, box, ink, chrome);
+    const area = { left: PAD, top: header[0], right: box.width - PAD, bottom: header[1] };
+    checkRect(name, area, box);
+    const sorted = items.filter((item) => item.value > 0).sort((a, b) => b.value - a.value || a.index - b.index);
+    const packed = packCircles(sorted.map((item) => Math.sqrt(item.value)), (area.right - area.left) / (area.bottom - area.top));
+    const left = Math.min(...packed.map((c) => c.x - c.r));
+    const right = Math.max(...packed.map((c) => c.x + c.r));
+    const top = Math.min(...packed.map((c) => c.y - c.r));
+    const bottom = Math.max(...packed.map((c) => c.y + c.r));
+    const zoom = packed.length === 0 ? 0 : Math.min((area.right - area.left) / (right - left), (area.bottom - area.top) / (bottom - top));
+    const bubbles = packed.map((c, at) => ({
+      item: sorted[at],
+      x: (area.left + area.right) / 2 + (c.x - (left + right) / 2) * zoom,
+      y: (area.top + area.bottom) / 2 + (c.y - (top + bottom) / 2) * zoom,
+      r: c.r * zoom,
+    }));
+    return { ink, chrome, bubbles };
+  });
+  return chartCanvas(width, height, (cx, box) => {
+    const { ink, chrome, bubbles } = layout();
+    drawChrome(cx, box, ink, chrome);
+    const amount = progress();
+    bubbles.forEach(({ item, x, y, r }, order) => {
+      const local = part(amount, order, bubbles.length);
+      if (local <= 0) return;
+      cx.globalAlpha = 1;
+      cx.fillStyle = item.color;
+      cx.beginPath();
+      cx.arc(x, y, r * local, 0, 2 * Math.PI);
+      cx.fill();
+      if (local < 1 || r < 28) return;
+      const color = inkOnFill(item.color);
+      drawText(cx, fitText(cx, item.label, r * 1.6, LABEL_SIZE, 600), x, y - VALUE_SIZE / 2, {
+        size: LABEL_SIZE,
+        weight: 600,
+        color,
+        align: "center",
+        baseline: "middle",
+      });
+      drawText(cx, fitText(cx, formatNumber(item.value, props.valueFormat), r * 1.6, VALUE_SIZE), x, y + LABEL_SIZE / 2 + 2, {
+        size: VALUE_SIZE,
+        color,
+        align: "center",
+        baseline: "middle",
+        tabular: true,
+      });
+    });
+  });
+}
+
 export type FunnelProps = ChartBaseProps & { stages: ChartDatum[] };
 
 export function Funnel(props: FunnelProps) {
