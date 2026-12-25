@@ -1,12 +1,14 @@
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
+    io::Read,
     path::{Component, Path, PathBuf},
 };
 
+use imara_diff::{Algorithm, BasicLineDiffPrinter, Diff, InternedInput, UnifiedDiffConfig};
 use serde_json::{Map, Value, json};
 
 use crate::{
-    Error, suggest,
+    Error, remote, suggest,
     tsx_scan::{self, Import},
 };
 
@@ -14,6 +16,8 @@ const LOCK: &str = "supermotion.lock.json";
 
 const MIB: usize = 1 << 20;
 const MAX_FILES: usize = 32;
+const MAX_ITEMS: usize = 64;
+const OFFICIAL: &str = "official";
 const EXTENSIONS: [&str; 4] = ["tsx", "ts", "json", "svg"];
 const LICENSES: [&str; 8] =
     ["MIT", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "ISC", "0BSD", "CC0-1.0", "Unlicense"];
@@ -235,7 +239,8 @@ fn is_date(text: &str) -> bool {
 
 // why: Windows reads a backslash as a separator and a colon as a drive or stream, so both can leave the folder.
 fn is_inside(path: &str) -> bool {
-    !path.contains(['\\', ':']) && path.split('/').all(|part| !matches!(part, "" | "." | ".."))
+    !path.contains(|c: char| matches!(c, '\\' | ':') || c.is_control())
+        && path.split('/').all(|part| !matches!(part, "" | "." | ".."))
 }
 
 pub fn official() -> Result<Vec<Item>, Error> {
@@ -278,10 +283,19 @@ fn gather(
     if let Some(start) = above.iter().position(|parent| parent == name) {
         return Err(refusal(format!("dependency cycle: {} -> {name}", above[start..].join(" -> "))));
     }
-    if set.iter().any(|item| item.name == name) {
-        return Ok(());
+    if !above.is_empty() && is_path(name) {
+        return Err(refusal(format!("{name:?}: an item may depend only on an official item or an address")));
+    }
+    if above.len() + set.len() >= MAX_ITEMS {
+        return Err(refusal(format!("more than {MAX_ITEMS} items are needed")));
     }
     let item = load(name)?.ok_or_else(|| refusal(format!("no item {name:?}")))?;
+    if let Some(taken) = set.iter().find(|taken| taken.name == item.name) {
+        if taken.files != item.files {
+            return Err(refusal(format!("two different items are named {}", item.name)));
+        }
+        return Ok(());
+    }
     above.push(name.to_owned());
     for dependency in &item.registry_dependencies {
         gather(dependency, load, above, set)?;
@@ -355,10 +369,74 @@ fn is_own_file(from: &str, specifier: &str, own: &BTreeSet<&str>) -> bool {
         .any(|suffix| own.contains(format!("{target}{suffix}").as_str()))
 }
 
+fn is_path(spec: &str) -> bool {
+    !remote::is_remote(spec)
+        && (spec.starts_with('.') || spec.ends_with(".json") || spec.contains(std::path::is_separator))
+}
+
+fn fetch_item(url: &str, allowed_licenses: &[String]) -> Result<Item, Error> {
+    let fetch = |url: &str| {
+        let found = remote::fetch_fresh(url, MIB as u64)?;
+        let text = String::from_utf8(found.bytes).map_err(|_| format!("{url} is not UTF-8 text"))?;
+        Ok::<_, String>((found.url, text))
+    };
+    let (base, json) = fetch(url).map_err(refusal)?;
+    let read = |file: &str| {
+        let url = remote::resolve_location(&base, file).ok_or_else(|| "not an address".to_owned())?;
+        Ok(fetch(&url)?.1)
+    };
+    parse(&json, &read, allowed_licenses)
+}
+
+fn read_item(path: &Path, allowed_licenses: &[String]) -> Result<Item, Error> {
+    let manifest = if path.is_dir() { path.join("item.json") } else { path.to_path_buf() };
+    let failed = |error: std::io::Error| refusal(format!("{}: {error}", manifest.display()));
+    let manifest_file = manifest.canonicalize().map_err(failed)?;
+    let folder = manifest_file.parent().unwrap_or(&manifest_file);
+    let read = |file: &str| read_within(folder, &folder.join(file));
+    let json =
+        read_within(folder, &manifest_file).map_err(|error| refusal(format!("{}: {error}", manifest.display())))?;
+    parse(&json, &read, allowed_licenses)
+}
+
+fn read_within(folder: &Path, file: &Path) -> Result<String, String> {
+    let real = file.canonicalize().map_err(|error| error.to_string())?;
+    if !real.starts_with(folder) {
+        return Err("leaves the item's folder through a link".to_owned());
+    }
+    let mut text = String::new();
+    let read = std::fs::File::open(real).and_then(|file| file.take(MIB as u64 + 1).read_to_string(&mut text));
+    read.map_err(|error| error.to_string())?;
+    if text.len() > MIB {
+        return Err("larger than 1 MiB".to_owned());
+    }
+    Ok(text)
+}
+
+fn unified(path: &str, local: Option<&str>, incoming: &str) -> String {
+    let input = InternedInput::new(local.unwrap_or_default(), incoming);
+    let mut diff = Diff::compute(Algorithm::Histogram, &input);
+    diff.postprocess_lines(&input);
+    let printer = BasicLineDiffPrinter(&input.interner);
+    let hunks = diff.unified_diff(&printer, UnifiedDiffConfig::default(), &input);
+    let before = if local.is_some() { path } else { "/dev/null" };
+    format!("--- {before}\n+++ {path} (incoming)\n{hunks}")
+}
+
+pub struct Request<'a> {
+    pub names: &'a [String],
+    pub dir: &'a str,
+    pub allowed_licenses: &'a [String],
+    pub force: bool,
+    pub dry_run: bool,
+    pub diff: bool,
+}
+
 #[derive(Debug)]
 pub struct Added {
     pub items: Vec<String>,
     pub files: Vec<AddedFile>,
+    pub unofficial: Vec<String>,
     pub imports: Vec<ImportLine>,
 }
 
@@ -366,6 +444,7 @@ pub struct Added {
 pub struct AddedFile {
     pub path: String,
     pub changed: bool,
+    pub diff: Option<String>,
 }
 
 #[derive(Debug)]
@@ -374,11 +453,12 @@ pub struct ImportLine {
     pub names: Vec<String>,
 }
 
-pub fn add(project: &Path, names: &[String], dir: &str, force: bool, dry_run: bool) -> Result<Added, Error> {
+pub fn add(project: &Path, request: &Request) -> Result<Added, Error> {
+    let &Request { names, dir, allowed_licenses, force, dry_run, diff } = request;
     let official = official()?;
     let mut wanted: Vec<&str> = Vec::new();
     for name in names {
-        if !official.iter().any(|item| item.name == *name) {
+        if !remote::is_remote(name) && !is_path(name) && !official.iter().any(|item| item.name == *name) {
             let hint = hint(name, official.iter().map(|item| item.name.as_str()));
             return Err(refusal(format!("no item {name:?}; {hint}")));
         }
@@ -386,31 +466,60 @@ pub fn add(project: &Path, names: &[String], dir: &str, force: bool, dry_run: bo
             wanted.push(name);
         }
     }
-    let set = install_set(&wanted, &mut |name| Ok(official.iter().find(|item| item.name == name).cloned()))?;
+    let mut named = BTreeMap::new();
+    let mut sources = BTreeMap::new();
+    let set = install_set(&wanted, &mut |spec| {
+        let (item, source) = if remote::is_remote(spec) {
+            (fetch_item(spec, allowed_licenses)?, spec)
+        } else if is_path(spec) {
+            (read_item(&project.join(spec), allowed_licenses)?, spec)
+        } else {
+            let Some(item) = official.iter().find(|item| item.name == spec) else { return Ok(None) };
+            (item.clone(), OFFICIAL)
+        };
+        named.insert(spec.to_owned(), item.name.clone());
+        sources.entry(item.name.clone()).or_insert_with(|| source.to_owned());
+        Ok(Some(item))
+    })?;
 
     let folder = folder(dir)?;
     let lock_path = inside(project, LOCK)?;
     let mut lock = read_lock(&lock_path)?;
     let mut files = Vec::new();
+    let mut unofficial = Vec::new();
     let mut writes = Vec::new();
     for item in &set {
+        let source = sources.get(&item.name).map_or(OFFICIAL, String::as_str);
         let mut hashes = lock["items"][&item.name]["files"].as_object().cloned().unwrap_or_default();
         for file in &item.files {
             let path = format!("{folder}{}", file.path);
+            if path.eq_ignore_ascii_case(LOCK) {
+                return Err(refusal(format!("{} may not write {LOCK}", item.name)));
+            }
             let target = inside(project, &path)?;
             let current = read_existing(&target)?;
             let changed = current.as_deref() != Some(file.content.as_bytes());
-            if changed && !force && current.is_some_and(|current| !is_locked(&lock, &path, &current)) {
-                return Err(refusal(format!("{path} has your changes; pass --force to replace it")));
+            let edited = changed && current.as_deref().is_some_and(|current| !is_locked(&lock, &path, current));
+            if edited && !force && !diff {
+                return Err(refusal(format!(
+                    "{path} has your changes; pass --force to replace it, or --diff to compare"
+                )));
             }
+            let shown = (diff && changed).then(|| {
+                let local = current.as_deref().map(String::from_utf8_lossy);
+                unified(&path, local.as_deref(), &file.content)
+            });
             hashes.insert(path.clone(), hash(file.content.as_bytes()).into());
             if changed {
                 writes.push((target, &file.content));
             }
-            files.push(AddedFile { path, changed });
+            if source != OFFICIAL {
+                unofficial.push(path.clone());
+            }
+            files.push(AddedFile { path, changed, diff: shown });
         }
         lock["items"][&item.name] = json!({
-            "source": "official",
+            "source": source,
             "version": item.version,
             "license": item.license,
             "maintainer": item.maintainer,
@@ -418,14 +527,20 @@ pub fn add(project: &Path, names: &[String], dir: &str, force: bool, dry_run: bo
             "files": hashes,
         });
     }
-    let imports = wanted.iter().filter_map(|name| import_line(&set, name, &folder)).collect();
-    if !dry_run {
+    let mut roots: Vec<&String> = Vec::new();
+    for name in wanted.iter().filter_map(|spec| named.get(*spec)) {
+        if !roots.contains(&name) {
+            roots.push(name);
+        }
+    }
+    let imports = roots.into_iter().filter_map(|name| import_line(&set, name, &folder)).collect();
+    if !dry_run && !diff {
         for (target, content) in writes {
             write(&target, content)?;
         }
         write(&lock_path, &format!("{lock:#}\n"))?;
     }
-    Ok(Added { items: set.into_iter().map(|item| item.name).collect(), files, imports })
+    Ok(Added { items: set.into_iter().map(|item| item.name).collect(), files, unofficial, imports })
 }
 
 fn hint<'a>(typed: &str, known: impl Iterator<Item = &'a str> + Clone) -> String {

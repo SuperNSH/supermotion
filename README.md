@@ -137,7 +137,7 @@ The starting compositions, as `supermotion init --list` prints them:
 | `pitch` | 18 s | A five-slide startup deck with push transitions |
 | `showreel` | 15.4 s | Fifteen cuts, each with its own transition and backdrop |
 
-### `supermotion add <name>... [--dir DIR] [--dry-run] [--force] [--json]` and `supermotion add --list [--json]`
+### `supermotion add <name|folder|url>... [--dir DIR] [--dry-run] [--force] [--diff] [--json]` and `supermotion add --list [--json]`
 
 Copies the source of a ready-made item into the project, where it is yours to edit. The official items are built into
 the program, so no network is used. Files go to `components/` (or `--dir`, inside the current directory) and
@@ -155,7 +155,20 @@ import { Divider } from "./components/divider";
 ```
 
 A file you have changed is not replaced without `--force`. `--dry-run` prints what would be written and writes
-nothing. `supermotion add --list` shows the official items: `divider`, five caption looks, four lower thirds, `headline-slam`,
+nothing; `--diff` prints how your files differ from the incoming ones and writes nothing.
+
+An item of your own or someone else's is a folder with an `item.json`, or the http(s) address of one:
+
+```sh
+supermotion add ./my-item
+supermotion add https://example.com/items/badge.json --allow-network
+```
+
+An address is downloaded again on every `add`, and a private or loopback host also needs `--allow-private-network`.
+A licence outside the accepted list needs `--allow-license <id>`. Such an item is code that runs when you render, with
+the project's capabilities; `add` says so and lists the files.
+
+ `supermotion add --list` shows the official items: `divider`, five caption looks, four lower thirds, `headline-slam`,
 `title-lockup`, `chapter-card`, `callout-circle`, `step-badge`, `click-ripple`, `zoom-callout`, `keystroke`,
 `cta-lockup` and `progress-chapters`. A test adds each one to an empty project, runs `check` and `still`, and compares CPU
 frames at 1 and 4 painter threads and from a later start frame.

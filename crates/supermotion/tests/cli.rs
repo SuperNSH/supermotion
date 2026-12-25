@@ -2077,3 +2077,90 @@ fn a_seamless_loop_renders_the_same_from_any_worker_count_and_start_frame() {
     assert_eq!(late.len(), 22);
     assert!(late.iter().all(|frame| one.contains(frame)), "a render that starts inside the blend differs");
 }
+
+fn folder_item(project: &Path, licence: &str, source: &str) {
+    let folder = project.join("my-item");
+    std::fs::create_dir_all(&folder).unwrap();
+    let manifest = serde_json::json!({
+        "name": "badge", "type": "registry:component", "description": "A badge.",
+        "files": [{"path": "badge.tsx", "type": "registry:component"}], "registryDependencies": ["divider"],
+        "meta": {"version": "1.0.0", "license": licence, "maintainer": "someone", "released": "2026-12-24",
+            "engine": "0.1.0", "plain": ["a badge"], "technical": ["badge"]}
+    });
+    std::fs::write(folder.join("item.json"), manifest.to_string()).unwrap();
+    std::fs::write(folder.join("badge.tsx"), source).unwrap();
+}
+
+const BADGE: &str = "export const size = 1;\nexport const Badge = () => null;\n";
+
+#[test]
+fn add_reads_an_item_folder_with_its_dependencies() {
+    let project = project_of("add-folder");
+    folder_item(project.path(), "MIT", BADGE);
+    let (ok, stdout, stderr) = add(project.path(), &["./my-item", "--dry-run"]);
+    assert!(ok && stdout.contains("would write components/badge.tsx"), "{stdout}{stderr}");
+    assert!(!project.path().join("components").exists());
+    let (ok, stdout, stderr) = add(project.path(), &["./my-item"]);
+    assert!(ok, "{stderr}");
+    assert!(stdout.contains("wrote components/divider.tsx"), "{stdout}");
+    assert!(stderr.contains("not official") && stderr.contains("components/badge.tsx"), "{stderr}");
+    assert!(!stderr.contains("divider"), "{stderr}");
+    let lock = lock_of(project.path());
+    assert_eq!(lock["items"]["badge"]["source"], "./my-item");
+    assert_eq!(lock["items"]["divider"]["source"], "official");
+}
+
+#[test]
+fn add_wants_leave_for_an_unlisted_licence() {
+    let project = project_of("add-licence");
+    folder_item(project.path(), "GPL-3.0-only", BADGE);
+    let (ok, _, stderr) = add(project.path(), &["./my-item/item.json"]);
+    assert!(!ok && stderr.contains("--allow-license GPL-3.0-only"), "{stderr}");
+    let (ok, _, stderr) = add(project.path(), &["./my-item/item.json", "--allow-license", "GPL-3.0-only"]);
+    assert!(ok, "{stderr}");
+}
+
+#[cfg(unix)]
+#[test]
+fn add_refuses_an_item_file_that_links_out_of_its_folder() {
+    let project = project_of("add-item-link");
+    folder_item(project.path(), "MIT", BADGE);
+    std::fs::write(project.path().join("secret.tsx"), BADGE).unwrap();
+    let linked = project.path().join("my-item/badge.tsx");
+    std::fs::remove_file(&linked).unwrap();
+    std::os::unix::fs::symlink(project.path().join("secret.tsx"), &linked).unwrap();
+    let (ok, _, stderr) = add(project.path(), &["./my-item"]);
+    assert!(!ok && stderr.contains("leaves the item's folder"), "{stderr}");
+    assert!(!project.path().join("components").exists());
+}
+
+#[test]
+fn add_diff_shows_both_sides_of_an_edited_file_and_writes_nothing() {
+    let project = project_of("add-diff");
+    folder_item(project.path(), "MIT", BADGE);
+    assert!(add(project.path(), &["./my-item"]).0);
+    let file = project.path().join("components/badge.tsx");
+    std::fs::write(&file, BADGE.replace("size = 1", "size = 7")).unwrap();
+    let lock = std::fs::read(project.path().join("supermotion.lock.json")).unwrap();
+    let (ok, _, stderr) = add(project.path(), &["./my-item"]);
+    assert!(!ok && stderr.contains("or --diff to compare"), "{stderr}");
+    let (ok, stdout, stderr) = add(project.path(), &["./my-item", "--diff"]);
+    assert!(ok, "{stderr}");
+    assert!(stdout.contains("-export const size = 7;\n+export const size = 1;\n"), "{stdout}");
+    assert!(stdout.contains("unchanged components/divider.tsx"), "{stdout}");
+    assert!(std::fs::read_to_string(&file).unwrap().contains("size = 7"));
+    assert_eq!(std::fs::read(project.path().join("supermotion.lock.json")).unwrap(), lock);
+    let (ok, stdout, _) = add(project.path(), &["./my-item", "--diff", "--json"]);
+    assert!(ok && stdout.contains("size = 7"), "{stdout}");
+}
+
+#[test]
+fn add_replaces_an_untouched_file_with_a_newer_version() {
+    let project = project_of("add-newer");
+    folder_item(project.path(), "MIT", BADGE);
+    assert!(add(project.path(), &["./my-item"]).0);
+    folder_item(project.path(), "MIT", &BADGE.replace("size = 1", "size = 2"));
+    let (ok, stdout, stderr) = add(project.path(), &["./my-item"]);
+    assert!(ok && stdout.contains("wrote components/badge.tsx"), "{stdout}{stderr}");
+    assert!(std::fs::read_to_string(project.path().join("components/badge.tsx")).unwrap().contains("size = 2"));
+}

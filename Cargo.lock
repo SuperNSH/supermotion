@@ -5778,6 +5778,7 @@ dependencies = [
  "ctrlc",
  "flate2",
  "glam",
+ "imara-diff",
  "libc",
  "libmimalloc-sys",
  "log",

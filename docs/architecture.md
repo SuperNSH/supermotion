@@ -519,6 +519,11 @@ binary, and `crates/supermotion/src/registry.rs` validates them in `cargo test`.
 `supermotion.lock.json`. A file that matches neither its recorded hash nor the incoming source is the user's, and only
 `--force` replaces it. Every item is checked before the first write.
 
+An item can also come from a folder or an http(s) address. Its files are given inline as `content` or read by `path` next to
+`item.json`; a folder's files may not link out of it. Downloads go through `remote.rs` (private-address, redirect and
+1 MiB checks) and skip the content cache, so a second `add` sees a new version. Its `registryDependencies` are official
+names or addresses, and the lock file records where each item came from.
+
 `crates/supermotion/tests/registry.rs` adds each official item to an empty folder, renders `meta.example` with `check`,
 `still` and `frames`, and compares all 60 frames at 1 and 4 painters and a render of frames 31 to 59. It also fails on an
 export name that `"supermotion"` already has.
