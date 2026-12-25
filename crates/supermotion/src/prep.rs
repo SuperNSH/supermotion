@@ -7,7 +7,7 @@ use std::{
 use nsh_media::{DecoderKill, ffmpeg_binary, ffprobe_binary, probe_source};
 use serde_json::{Value, json};
 
-use crate::{Error, doctor};
+use crate::{Error, doctor, track};
 
 const CACHE_DIR: &str = ".supermotion/prep-cache";
 const LONGEST_WHOLE_CLIP: f64 = 600.0;
@@ -27,38 +27,41 @@ pub(crate) enum Strength {
     Strong,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(crate) enum Filter {
     Slowmo { factor: u32, mode: SlowMode },
     Stabilize,
     Denoise { strength: Strength },
     Deflicker,
     Scenes,
+    Track { points: Vec<[f64; 2]> },
 }
 
 impl Filter {
-    fn name(self) -> &'static str {
+    fn name(&self) -> &'static str {
         match self {
             Self::Slowmo { .. } => "slowmo",
             Self::Stabilize => "stabilize",
             Self::Denoise { .. } => "denoise",
             Self::Deflicker => "deflicker",
             Self::Scenes => "scenes",
+            Self::Track { .. } => "track",
         }
     }
 
-    fn required(self) -> &'static [&'static str] {
+    fn required(&self) -> &'static [&'static str] {
         match self {
             Self::Slowmo { .. } => &["minterpolate", "tpad"],
             Self::Stabilize => &["deshake"],
             Self::Denoise { .. } => &["hqdn3d"],
             Self::Deflicker => &["deflicker"],
             Self::Scenes => &["scdet"],
+            Self::Track { .. } => &[],
         }
     }
 
-    fn parameters(self) -> Value {
-        match self {
+    fn parameters(&self) -> Value {
+        match *self {
             Self::Slowmo { factor, mode } => {
                 let mode = match mode {
                     SlowMode::Blend => "blend",
@@ -75,6 +78,7 @@ impl Filter {
                 json!({ "strength": strength })
             }
             Self::Stabilize | Self::Deflicker | Self::Scenes => json!({}),
+            Self::Track { ref points } => json!({ "points": points, "tracker": env!("CARGO_PKG_VERSION") }),
         }
     }
 }
@@ -88,6 +92,7 @@ pub(crate) struct Job {
 }
 
 struct Clip {
+    first: usize,
     frames: usize,
     duration: f64,
     rate: f64,
@@ -121,9 +126,14 @@ impl PrepCache {
     }
 }
 
-pub(crate) fn run(job: &Job) -> Result<bool, Error> {
+pub(crate) struct Done {
+    pub cached: bool,
+    pub lost: Vec<String>,
+}
+
+pub(crate) fn run(job: &Job) -> Result<Done, Error> {
     let extension = match job.filter {
-        Filter::Scenes => "json".to_owned(),
+        Filter::Scenes | Filter::Track { .. } => "json".to_owned(),
         _ => video_extension(&job.output)?,
     };
     if same_file::is_same_file(&job.input, &job.output).unwrap_or(false) {
@@ -143,8 +153,12 @@ pub(crate) fn run(job: &Job) -> Result<bool, Error> {
         "ffmpeg": ffmpeg,
     });
     let cache = PrepCache { dir: PathBuf::from(CACHE_DIR) };
-    let (entry, cached) = cache.get_or_make(&facts, &extension, |partial| match job.filter {
+    let (entry, cached) = cache.get_or_make(&facts, &extension, |partial| match &job.filter {
         Filter::Scenes => scenes(job, &clip, partial),
+        Filter::Track { points } => {
+            let frames = clip.first..clip.first + clip.frames;
+            write_json(partial, &track::track(&job.input, frames, clip.duration, points)?)
+        }
         _ => transcode(job, &clip, partial),
     })?;
     copy_contents(&entry, &job.output)
@@ -152,7 +166,28 @@ pub(crate) fn run(job: &Job) -> Result<bool, Error> {
     let beside = job.output.with_extension("prep.json");
     std::fs::write(&beside, format!("{facts:#}\n"))
         .map_err(|error| Error::io(format!("writing {}", beside.display()), error))?;
-    Ok(cached)
+    let lost = match job.filter {
+        Filter::Track { .. } => lost_points(&entry)?,
+        _ => Vec::new(),
+    };
+    Ok(Done { cached, lost })
+}
+
+fn lost_points(entry: &Path) -> Result<Vec<String>, Error> {
+    let failed = |error| Error::io(format!("reading {}", entry.display()), error);
+    let text = std::fs::read_to_string(entry).map_err(failed)?;
+    let found: Value = serde_json::from_str(&text).map_err(|error| failed(error.into()))?;
+    let points = found["points"].as_array().into_iter().flatten().enumerate();
+    Ok(points
+        .filter_map(|(index, point)| {
+            let at = found["times"][usize::try_from(point["lostAt"].as_u64()?).ok()?].as_f64()?;
+            Some(format!("point {} was lost at {at:.3}s; it holds its last position", index + 1))
+        })
+        .collect())
+}
+
+fn write_json(path: &Path, value: &Value) -> Result<(), Error> {
+    std::fs::write(path, format!("{value}\n")).map_err(|error| Error::io(format!("writing {}", path.display()), error))
 }
 
 // why: std::fs::copy also copies the permission bits, which would change the mode of a file that already exists.
@@ -187,7 +222,7 @@ fn measure(job: &Job) -> Result<Clip, Error> {
     }
     let end = source.pts.get(past).copied().unwrap_or(duration);
     let rate = frames as f64 / (end - source.pts[first]);
-    Ok(Clip { frames, duration, rate, last_held: end - source.pts[past - 1] })
+    Ok(Clip { first, frames, duration, rate, last_held: end - source.pts[past - 1] })
 }
 
 fn hash(path: &Path) -> Result<String, Error> {
@@ -277,7 +312,7 @@ fn transcode(job: &Job, clip: &Clip, partial: &Path) -> Result<(), Error> {
         }
         .to_owned(),
         Filter::Deflicker => "deflicker".to_owned(),
-        Filter::Scenes => unreachable!("scenes writes JSON"),
+        Filter::Scenes | Filter::Track { .. } => unreachable!("scenes and track write JSON"),
     };
     // why: LGPL builds of ffmpeg carry no libx264; every build has its own mpeg4 encoder.
     let x264 = listed("-encoders")?.split_whitespace().any(|name| name == "libx264");
@@ -339,6 +374,5 @@ fn scenes(job: &Job, clip: &Clip, partial: &Path) -> Result<(), Error> {
         }
     }
     let found = json!({ "kind": "supermotion-scenes", "version": 1, "duration": clip.duration, "cuts": cuts });
-    std::fs::write(partial, format!("{found}\n"))
-        .map_err(|error| Error::io(format!("writing {}", partial.display()), error))
+    write_json(partial, &found)
 }

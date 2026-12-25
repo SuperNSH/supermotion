@@ -264,6 +264,78 @@ export function Video(props: VideoProps) {
   return <Image src={picture()} style={box()} />;
 }
 
+export type TrackFile = {
+  kind: string;
+  version: number;
+  width: number;
+  height: number;
+  duration: number;
+  times: readonly number[];
+  points: readonly { start: readonly number[]; lostAt: number | null; xy: readonly (readonly number[])[] }[];
+};
+
+export type TrackedPointOptions = Pick<VideoProps, "trimStart" | "trimEnd" | "playbackRate" | "loop" | "reverse" | "freezeAt" | "resizeMode"> & {
+  point?: number;
+  width: number;
+  height: number;
+  smooth?: boolean;
+};
+
+export type TrackedPoint = { x: number; y: number; lost: boolean };
+
+function fitScale(mode: NonNullable<VideoProps["resizeMode"]>, across: number, down: number): [number, number] {
+  if (mode === "fill") return [across, down];
+  const scale = mode === "cover" ? Math.max(across, down) : mode === "none" ? 1 : Math.min(across, down, mode === "scale-down" ? 1 : Infinity);
+  return [scale, scale];
+}
+
+export function useTrackedPoint(track: TrackFile, options: TrackedPointOptions): () => TrackedPoint {
+  if (track?.kind !== "supermotion-track") {
+    throw new Error("useTrackedPoint: the file is not a supermotion-track file; make one with supermotion prep track");
+  }
+  if (track.version !== 1) {
+    throw new Error(`useTrackedPoint: unknown supermotion-track version ${track.version}`);
+  }
+  const index = options.point ?? 0;
+  const point = track.points[index];
+  if (point === undefined) {
+    throw new Error(`useTrackedPoint: point ${index} is out of range: the file has ${track.points.length}`);
+  }
+  const info = FrameContext();
+  const config = ConfigContext();
+  const fps = config.fps > 0 ? config.fps : DEFAULT_CONFIG.fps;
+  const rate = options.playbackRate ?? 1;
+  const trimStart = options.trimStart ?? 0;
+  const loop = options.loop ?? false;
+  const reverse = options.reverse ?? false;
+  const end = options.trimEnd ?? (loop || reverse ? track.duration : undefined);
+  const frames = sequenceFrames(info, config.durationInFrames);
+  const elapsed = elapsedSeconds(rate, Number.isFinite(frames) ? Math.ceil(info.trimBefore + frames * info.rate) : 0, fps, options.freezeAt);
+  const [across, down] = fitScale(options.resizeMode ?? "contain", options.width / track.width, options.height / track.height);
+  const left = (options.width - track.width * across) / 2;
+  const top = (options.height - track.height * down) / 2;
+  const { times } = track;
+  return () => {
+    const seconds = clipMicros(clipSeconds(elapsed(info.frame()), trimStart, end, loop, reverse), end) / 1e6;
+    let low = 0;
+    let high = times.length;
+    while (low < high) {
+      const middle = (low + high) >> 1;
+      if (times[middle] <= seconds + 1e-6) low = middle + 1;
+      else high = middle;
+    }
+    const at = Math.max(0, low - 1);
+    let [x, y] = point.xy[at];
+    const next = point.xy[at + 1];
+    if (options.smooth && next !== undefined) {
+      const part = Math.min(1, Math.max(0, (seconds - times[at]) / (times[at + 1] - times[at])));
+      x += (next[0] - x) * part;
+      y += (next[1] - y) * part;
+    }
+    return { x: left + x * across, y: top + y * down, lost: point.lostAt !== null && at >= point.lostAt };
+  };
+}
+
 export function AnimatedImage(props: AnimatedImageProps) {
   const src = sourceOf(props.src, "<AnimatedImage>");
   if (!ANIMATED_IMAGE.test(animatedPath(src))) {

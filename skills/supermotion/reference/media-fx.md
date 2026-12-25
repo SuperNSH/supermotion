@@ -27,7 +27,21 @@ Run once, then import the result. Renders never run these filters.
 - `prep slowmo clip.mp4 --factor 4 [--mode motion|blend] -o slow.mp4`: smooth slow motion, 2 to 8 times; no sound.
 - `prep stabilize|denoise|deflicker clip.mp4 -o out.mp4`: steady a shaky clip, remove grain (`--strength light|medium|strong`), stop flicker.
 - `prep scenes clip.mp4 -o cuts.json`: `cuts[].t` is each new shot's first frame in clip seconds. Start a sequence there with `from={Math.round((cut.t - trimStart) * fps / playbackRate)}`.
+- `prep track clip.mp4 --point 640,360 [--point x,y] -o pin.json`: follows the patch around each pixel of the first frame taken. A lost point holds its place and the command says when. It follows movement, not turning or growing, and needs detail under the point: flat colour or a straight edge is lost at once.
 - All take `--from`/`--to`, and need one for more than 10 minutes. Outputs are 8-bit SDR files without alpha.
+
+### Pinning a label or a blur to a clip: `useTrackedPoint`
+
+```tsx
+import pin from "./pin.json";
+const timing = { trimStart: 2, playbackRate: 0.5 }; // give <Video> the same values
+const at = useTrackedPoint(pin, { ...timing, point: 0, width: 1280, height: 720 });
+<View style={{ position: "absolute", left: at().x, top: at().y }}><Label /></View>
+```
+
+`useTrackedPoint(track: TrackFile, options: TrackedPointOptions): () => TrackedPoint`. Options: `width`, `height` (the video box), `point` (0), `trimStart`, `trimEnd`, `playbackRate`, `loop`, `reverse`, `freezeAt`, `resizeMode` (`"contain"`), `smooth` (false: the point holds while the picture holds). `x`, `y` are pixels inside the video box; `lost` is true from the frame the tracker lost it. `objectPosition` is not handled.
+
+To blur a face, put a round `overflow: "hidden"` `View` at the point, and inside it a blurred `Layer` holding the same `<Video muted>`, shifted back by the view's left and top. `examples/features/track.tsx` does this. Check the frames: a lost or drifting point uncovers the face.
 
 ## 2. Effects, Frosted Glass, Loupe & Layer Compositing
 

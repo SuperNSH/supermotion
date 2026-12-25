@@ -281,13 +281,14 @@ Lists the voices of each speech engine found on this machine.
 
 Writes word-timed captions from an audio file with whisper.cpp (`whisper-cli`, with `--model PATH` to a ggml model), openai `whisper`, or `--command "tool {audio} {out}"`, which writes whisper-style JSON to `{out}`. `.json` keeps the words; `.srt` and `.vtt` write cues.
 
-### `supermotion prep slowmo|stabilize|denoise|deflicker|scenes CLIP -o OUT`
+### `supermotion prep slowmo|stabilize|denoise|deflicker|scenes|track CLIP -o OUT`
 
-Runs one of ffmpeg's slow filters over a clip once and saves the result, which the composition then uses like any other file.
+Runs one of ffmpeg's slow filters, or the point tracker, over a clip once and saves the result, which the composition then uses like any other file.
 
 - `slowmo CLIP --factor 4 -o slow.mp4`: 2 to 8 times slower, at the average frame rate of the frames it takes, with no sound. `--mode motion` (default) follows moving things; `--mode blend` cross-fades.
 - `stabilize`, `denoise` (`--strength light|medium|strong`, medium by default) and `deflicker`: every frame keeps its time, and sound is re-encoded as AAC.
 - `scenes CLIP -o cuts.json`: `{"kind":"supermotion-scenes","version":1,"duration":12.5,"cuts":[{"t":2.4024,"score":14.2}]}`, where `t` is the first frame of a new shot in seconds on the clip's clock.
+- `track CLIP --point 640,360 -o pin.json` (repeat `--point` for more): follows each point through the clip and writes where it is in every frame, for `useTrackedPoint`.
 
 Video is written to `.mp4`, `.mov` or `.mkv` as 8-bit H.264 (MPEG-4 Part 2 when ffmpeg has no libx264), with odd sides cropped by one pixel and no alpha. `--from 2s` and `--to 8s` take a part; a part or clip longer than 10 minutes is refused. Results are kept in `.supermotion/prep-cache`, so the same command on the same file and ffmpeg version is a copy, and `OUT` gets a `.prep.json` beside it that records those facts. Another ffmpeg build or CPU may write slightly different bytes, so keep the result with your project's footage. A missing filter is named in the error and in `doctor`; `denoise` needs an ffmpeg built with GPL parts.
 

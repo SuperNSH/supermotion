@@ -51,6 +51,10 @@ fn lossless_clip(dir: &Path, name: &str, rate: u32, count: u32) -> PathBuf {
 }
 
 fn lossless_clip_with(dir: &Path, name: &str, rate: u32, count: u32, frame_colour: impl Fn(u32) -> [u8; 4]) -> PathBuf {
+    lossless_frames(dir, name, rate, count, |index| frame_colour(index).repeat((WIDTH * HEIGHT) as usize))
+}
+
+fn lossless_frames(dir: &Path, name: &str, rate: u32, count: u32, frame: impl Fn(u32) -> Vec<u8>) -> PathBuf {
     let path = dir.join(name);
     let mut child = Command::new(ffmpeg_binary())
         .args(["-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgba", "-s"])
@@ -64,8 +68,7 @@ fn lossless_clip_with(dir: &Path, name: &str, rate: u32, count: u32, frame_colou
         .expect("ffmpeg starts");
     let mut stdin = child.stdin.take().expect("piped stdin");
     for index in 0..count {
-        let frame: Vec<u8> = frame_colour(index).repeat((WIDTH * HEIGHT) as usize);
-        stdin.write_all(&frame).expect("a frame is written");
+        stdin.write_all(&frame(index)).expect("a frame is written");
     }
     drop(stdin);
     let output = child.wait_with_output().expect("ffmpeg ends");
@@ -598,4 +601,78 @@ fn clips_of_one_file_at_different_times_keep_their_own_decoders() {
         decoders.end_pass();
     }
     assert!(decoders.starts() <= 5, "the pool started {} decoders", decoders.starts());
+}
+
+fn square_frame(index: u32) -> Vec<u8> {
+    let left = 4 + 3 * index;
+    let mut frame = Vec::new();
+    for y in 0..HEIGHT {
+        for x in 0..WIDTH {
+            let inside = (left..left + 12).contains(&x) && (18..30).contains(&y);
+            let pixel = match inside {
+                true if (x - left < 6) == (y < 24) => [0, 255, 0, 255],
+                true => [0, 0, 255, 255],
+                false => [0, 0, 0, 255],
+            };
+            frame.extend_from_slice(&pixel);
+        }
+    }
+    frame
+}
+
+fn centre_of(path: &Path, wanted: impl Fn([u8; 3]) -> bool) -> (f64, f64) {
+    let file = std::io::BufReader::new(std::fs::File::open(path).expect("the PNG"));
+    let mut reader = png::Decoder::new(file).read_info().expect("a PNG header");
+    let mut buffer = vec![0; reader.output_buffer_size().expect("a buffer size")];
+    let info = reader.next_frame(&mut buffer).expect("PNG pixels");
+    let found: Vec<(u32, u32)> = (0..info.width * info.height)
+        .filter(|at| {
+            let start = *at as usize * 4;
+            wanted([buffer[start], buffer[start + 1], buffer[start + 2]])
+        })
+        .map(|at| (at % info.width, at / info.width))
+        .collect();
+    assert!(!found.is_empty(), "nothing to find in {}", path.display());
+    let middle = |of: fn(&(u32, u32)) -> u32| {
+        let (low, high) = (found.iter().map(of).min().unwrap_or(0), found.iter().map(of).max().unwrap_or(0));
+        f64::from(low + high + 1) / 2.0
+    };
+    (middle(|pixel| pixel.0), middle(|pixel| pixel.1))
+}
+
+#[test]
+fn a_tracked_marker_stays_on_the_square_of_a_slowed_and_trimmed_clip() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let dir = scratch("tracked");
+    lossless_frames(dir.path(), "clip.mov", 24, 16, square_frame);
+    let track = Command::new(env!("CARGO_BIN_EXE_supermotion"))
+        .current_dir(dir.path())
+        .args(["prep", "track", "clip.mov", "--point", "10,24", "-o", "pin.json"])
+        .output()
+        .expect("prep runs");
+    assert!(track.status.success(), "{}", String::from_utf8_lossy(&track.stderr));
+    let marker = r##"
+function Marker() {
+  const at = useTrackedPoint(pin, { trimStart: 0.125, playbackRate: 0.5, width: 64, height: 48 });
+  return <View style={{ position: "absolute", left: at().x - 2, top: at().y - 2, width: 4, height: 4, backgroundColor: "#ff0000" }} />;
+}
+"##;
+    let extra = format!(
+        "import {{ View }} from \"nsh\";\nimport {{ useTrackedPoint }} from \"supermotion\";\nimport pin from \"./pin.json\";{marker}"
+    );
+    let scene = format!("{}<Marker />", video("muted trimStart={0.125} playbackRate={0.5}"));
+    let entry = entry(dir.path(), "clip.mov", 30, 30, &scene, &extra);
+    let output = dir.path().join("frames");
+    render_frames(&FramesJob::new(&entry, &output), |_| {}).expect("renders");
+    for frame in 0..30 {
+        let path = output.join(format!("frame-{frame:05}.png"));
+        let square = centre_of(&path, |[r, g, b]| r > 128 || g > 128 || b > 128);
+        let marker = centre_of(&path, |[r, g, b]| r > 128 && g < 128 && b < 128);
+        assert!(
+            (square.0 - marker.0).abs() <= 0.5 && (square.1 - marker.1).abs() <= 0.5,
+            "frame {frame}: square at {square:?}, marker at {marker:?}"
+        );
+    }
 }
