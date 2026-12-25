@@ -619,3 +619,15 @@ fn logo_sting_plays_in_every_style() {
     );
     refuses(dir.path(), "LogoSting: variant \"nope\"");
 }
+
+#[test]
+fn follow_card_button_gets_pressed() {
+    let dir = project_with(
+        "follow-card",
+        "FollowCard",
+        r##"<FollowCard name="Ada Okafor" handle="@ada" pressAt={30} theme={{ accent: "#ff00ff" }} durationInFrames={60} />"##,
+    );
+    let (before, after) = (magenta_pixels(&still(dir.path(), "24")), magenta_pixels(&still(dir.path(), "45")));
+    assert!(before > after + 500 && after > 20, "{before} {after}");
+    assert_eq!(magenta_pixels(&still(dir.path(), "59")), 0, "no exit");
+}

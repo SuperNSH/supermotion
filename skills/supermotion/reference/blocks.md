@@ -87,6 +87,7 @@ Limits: `Icon` takes `path` or `svg` (no icon library is bundled). `ListReveal` 
 | `kinetic-stack` | `import { KineticStack } from "./components/kinetic-stack"` | Words stack into a block, one per beat: `words` (1 to 8, at most 16 characters each), `everyFrames? = 12, theme?, durationInFrames?`. |
 | `spotlight-steps` | `import { SpotlightSteps } from "./components/spotlight-steps"` | Dims all but one area, then moves on: `areas` (1 to 8 of {x, y, width, height, label?}, fractions), `everyFrames? = 45` (above 12), `dim? = 0.72, theme?, durationInFrames?, children?`. |
 | `logo-sting` | `import { LogoSting } from "./components/logo-sting"` | Full-frame logo animation with a name: `name` (at most 24 characters), `path?` (SVG path in a 24-unit box, filled), `variant? = draw-on\|assemble\|flash\|rings, theme?, durationInFrames?`. |
+| `follow-card` | `import { FollowCard } from "./components/follow-card"` | Full-frame profile card whose button gets pressed: `name, handle, avatar?, buttonLabel? = Follow, pressedLabel? = Following, pressAt? = 45, theme?, durationInFrames?`. |
 
 ### Sizes: `useUnit()`
 
