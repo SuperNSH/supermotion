@@ -442,3 +442,28 @@ fn glass_over_an_environment_backdrop_turns_with_the_backdrop() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn a_lens_never_blurs_further_than_max_blur() -> Result<()> {
+    let mut glow = lambert(0.0);
+    glow.emissive = Vec3::ONE;
+    let partly = |focus: f32, depth: f32| -> Result<usize> {
+        let half = plane_at(5.0 - depth, glow.clone())?;
+        let mut scene = traced(vec![half], 256, 1);
+        let mut dof = Dof::default();
+        (dof.focus_distance, dof.aperture, dof.max_blur) = (focus, 10.0, 0.05);
+        scene.dof = Some(dof);
+        let image = render(&scene, 64, 64, 4)?;
+        Ok((0..64).filter(|&x| (8..248).contains(&pixel(&image, x, 32)[3])).count())
+    };
+    for (focus, depth) in [(6.0, 3.0), (6.0, 5.0), (2.0, 5.0)] {
+        let soft = partly(focus, depth)?;
+        assert!((3..=8).contains(&soft), "focus {focus}, edge at depth {depth}: {soft} soft pixels for a 3.2 px cap");
+    }
+    Ok(())
+}
+
+fn plane_at(z: f32, material: Material) -> Result<Object> {
+    let depth = 5.0 - z;
+    plane(depth, Mat4::from_translation(Vec3::new(-depth * 0.5, 0.0, z)), material)
+}

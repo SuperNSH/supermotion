@@ -103,7 +103,7 @@ impl<'a> Tracer<'a> {
                         let mut random = Random::new(settings.seed, pixel, sample);
                         let at = Vec2::new(x as f32 + random.next(), y as f32 + random.next());
                         let ndc = Vec2::new(at.x / size.0 as f32 * 2.0 - 1.0, 1.0 - at.y / size.1 as f32 * 2.0);
-                        let legs = std::iter::once(lens.ray(ndc, &mut random));
+                        let legs = lens.legs(ndc, &mut random).into_iter().flatten();
                         if let Some((light, coverage)) = self.path(legs, settings.bounces, &mut random) {
                             sum = [sum[0] + light.x, sum[1] + light.y, sum[2] + light.z, sum[3] + coverage];
                         }
@@ -559,6 +559,7 @@ pub(crate) struct Lens {
     far: f32,
     focus: f32,
     radius: f32,
+    aperture: f32,
 }
 
 impl Lens {
@@ -568,8 +569,9 @@ impl Lens {
             .ortho_height
             .map_or_else(|| (camera.fov_y_degrees.to_radians() * 0.5).tan(), |ortho_height| ortho_height * 0.5);
         let ortho = camera.ortho_height.is_some();
-        let (focus, radius) = dof.filter(|_| !ortho).map_or((0.0, 0.0), |dof| {
-            (dof.focus_distance, 2.0 * dof.aperture * dof.max_blur * dof.focus_distance * half_height)
+        let (focus, radius, aperture) = dof.filter(|_| !ortho).map_or((0.0, 0.0, 0.0), |dof| {
+            let radius = 2.0 * dof.aperture * dof.max_blur * dof.focus_distance * half_height;
+            (dof.focus_distance, radius, dof.aperture)
         });
         Self {
             eye: camera.position,
@@ -582,26 +584,36 @@ impl Lens {
             far: camera.far,
             focus,
             radius,
+            aperture,
         }
     }
 
-    fn ray(&self, ndc: Vec2, random: &mut Random) -> (Ray, f32, f32) {
+    fn legs(&self, ndc: Vec2, random: &mut Random) -> [Option<Leg>; 3] {
         let across = self.right * (ndc.x * self.spread.x) + self.up * (ndc.y * self.spread.y);
         if self.ortho {
-            return (Ray { origin: self.eye + across, direction: self.forward }, self.near, self.far);
+            let ray = Ray { origin: self.eye + across, direction: self.forward };
+            return [Some((ray, self.near, self.far)), None, None];
         }
         let through = self.forward + across;
-        let mut origin = self.eye;
-        let mut direction = through;
-        if self.radius > 0.0 {
-            let (distance, turn) = (self.radius * random.next().sqrt(), random.next() * TAU);
-            let offset = (self.right * turn.cos() + self.up * turn.sin()) * distance;
-            origin += offset;
-            direction = through * self.focus - offset;
+        let leg = |origin: Vec3, direction: Vec3, from: f32, to: f32| {
+            let (from, to) = (from.max(self.near), to.min(self.far));
+            let direction = direction.normalize_or(self.forward);
+            let along = direction.dot(self.forward).max(1e-4);
+            (from < to).then_some((Ray { origin, direction }, from / along, to / along))
+        };
+        if self.radius <= 0.0 {
+            return [leg(self.eye, through, self.near, self.far), None, None];
         }
-        let direction = direction.normalize_or(self.forward);
-        let along = direction.dot(self.forward).max(1e-4);
-        (Ray { origin, direction }, self.near / along, self.far / along)
+        let (distance, turn) = (self.radius * random.next().sqrt(), random.next() * TAU);
+        let offset = (self.right * turn.cos() + self.up * turn.sin()) * distance;
+        let capped = through * (self.focus * self.aperture);
+        let narrow = self.focus * self.aperture / (self.aperture + 1.0);
+        let wide = if self.aperture > 1.0 { self.focus * self.aperture / (self.aperture - 1.0) } else { self.far };
+        [
+            leg(self.eye, capped + offset, self.near, narrow),
+            leg(self.eye + offset, through * self.focus - offset, narrow, wide),
+            leg(self.eye, capped - offset, wide, self.far),
+        ]
     }
 }
 
