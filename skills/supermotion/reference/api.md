@@ -42,7 +42,6 @@ Direct exports of `tsx/index.tsx` (re-exported from `supermotion`):
 | `useTrackedPoint` | `(track: TrackFile, options: TrackedPointOptions) => () => TrackedPoint` | Where a point followed by `prep track` is at this frame, inside the video box; see `reference/media-fx.md`. |
 | `interpolate` | `(input, inputRange, outputRange, options?) => number` | Maps `input` across ranges (`easing`, `extrapolateLeft`/`Right`: `"extend" \| "clamp" \| "identity" \| "wrap"`). |
 | `interpolateColors` | `(input, inputRange, colors, options?) => string` | Color interpolation; `options.space`: `"rgb"` (default), `"oklab"`, `"oklch"`, `"hsl"`. |
-| `oklabStops` | `(colors: string[]) => string[]` | The colours with OKLab mixes between them (8 steps a pair), for `GradientText colors`, a `Path` stroke gradient or a CSS gradient, so the middle does not turn grey. |
 | `spring` | `({ frame, fps, config?, from?, to?, durationInFrames?, delay?, velocity? }) => number` | Damped spring (`config`: `{ damping?, stiffness?, mass?, overshootClamping? }`). |
 | `springPresets` | `{ gentle, snappy, bouncy, stiff, wobbly }` | Standard spring configs (120/20, 300/30, 200/10, 400/36, 180/12). |
 | `measureSpring` | `({ fps, config?, threshold?, velocity? }) => number` | Frames until spring stays within `threshold` (excludes `delay`). |
@@ -118,6 +117,7 @@ Bakes are saved in `.supermotion/cache/bakes` under a hash of the spec, fps, len
 | `keyframes` | `({ at, value, easing? }[]) => (frame) => value` | Interpolates numbers, number arrays, colors, or same-unit strings (`"10px"`). Holds outside bounds. |
 | `interpolateStyle` | `(input, inputRange, outputRange: string[], options?) => string` | Interpolates strings sharing one unit (for `transform` / `translate`, not numeric layout lengths). |
 | `blendColors` | `(from, to, t, space?) => string` | Blends two colors at `t` (`0..1`) in `rgb`, `oklab`, `oklch`, or `hsl`. |
+| `oklabStops` | `(colors: string[]) => string[]` | The colours with OKLab mixes between them (8 steps a pair), for `GradientText colors`, a `Path` stroke gradient or a CSS gradient, so the middle does not turn grey. |
 | `noise2D` / `noise3D` | `(x, y, seed?)` / `(x, y, z, seed?)` | Seeded gradient noise (~`-1..1`, integer seed `0..4294967295`). |
 | `noise4D` | `(seed, x, y, z, w) => number` | 4D noise (integer or string seed); move `w` on a circle for seamless 3D loops. |
 | `fbm` | `(x, y, { octaves?, lacunarity?, gain?, seed? }?) => number` | Fractional Brownian motion over `noise2D` (defaults: 4, 2, 0.5). |

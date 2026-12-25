@@ -42,6 +42,7 @@ pub(crate) const TSX_FILES: &[(&str, &str)] = &[
     ("affine.ts", include_str!("../../../tsx/affine.ts")),
     ("svg-paint.ts", include_str!("../../../tsx/svg-paint.ts")),
     ("svg.ts", include_str!("../../../tsx/svg.ts")),
+    ("svg-vertices.ts", include_str!("../../../tsx/svg-vertices.ts")),
     ("svg-css.ts", include_str!("../../../tsx/svg-css.ts")),
     ("svg-xml.ts", include_str!("../../../tsx/svg-xml.ts")),
     ("hatch.ts", include_str!("../../../tsx/hatch.ts")),

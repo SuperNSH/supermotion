@@ -1,15 +1,17 @@
 import {
   parsePath,
   pathBounds,
+  pathLength,
   reversePath,
   transformPath,
   type AffineMatrix,
   type PathBounds,
   type PathData,
 } from "./path";
-import { determinant, IDENTITY, keepsCircles, multiply } from "./affine";
+import { determinant, IDENTITY, keepsCircles, mapped, multiply } from "./affine";
 import { fadedColor } from "./color-parse";
 import { declaredOn, readStyleSheet, SvgUnsupported, type StyleSheet } from "./svg-css";
+import { bisector, verticesOf, type Vertex } from "./svg-vertices";
 import { readXml, type XmlNode } from "./svg-xml";
 
 export type LineCap = "butt" | "round" | "square";
@@ -47,7 +49,10 @@ export type SvgShape = {
   readonly dash: readonly number[];
   readonly dashOffset: number;
   readonly clips: readonly SvgClip[];
+  readonly markers?: readonly SvgMarker[];
 };
+
+export type SvgMarker = { readonly at: number; readonly shapes: readonly SvgShape[] };
 
 export type SvgViewBox = { readonly x: number; readonly y: number; readonly width: number; readonly height: number };
 
@@ -79,6 +84,10 @@ type Style = {
   readonly clips: readonly SvgClip[];
   readonly variables: ReadonlyMap<string, string>;
   readonly viewport: Viewport;
+  readonly markerStart: string;
+  readonly markerMid: string;
+  readonly markerEnd: string;
+  readonly context?: { readonly fill: string; readonly stroke: string };
 };
 
 type Drawn = { readonly node: XmlNode; readonly local: PathData; readonly style: Style };
@@ -149,10 +158,6 @@ const REFUSED_PROPERTIES: readonly (readonly [string, readonly string[]])[] = [
   ["mask", ["none"]],
   ["mask-image", ["none"]],
   ["filter", ["none"]],
-  ["marker", ["none"]],
-  ["marker-start", ["none"]],
-  ["marker-mid", ["none"]],
-  ["marker-end", ["none"]],
   ["mix-blend-mode", ["normal"]],
   ["vector-effect", ["none"]],
   ["paint-order", ["normal", "fill", "fill stroke", "fill stroke markers"]],
@@ -235,6 +240,9 @@ function initialStyle(viewport: Viewport): Style {
     clips: [],
     variables: new Map(),
     viewport,
+    markerStart: "none",
+    markerMid: "none",
+    markerEnd: "none",
   };
 }
 
@@ -393,12 +401,19 @@ function styleOf(doc: Document, node: XmlNode, parent: Style, center?: { x: numb
   };
   const visibility = inherited("visibility");
   const matrix = multiply(parent.matrix, transformOf(doc, node, declared, read, parent.viewport, center));
+  const everyMarker = inherited("marker");
+  const marker = (name: string, above: string): string => {
+    const value = inherited(name) ?? everyMarker;
+    if (value === undefined) return above;
+    if (value !== "none") doc.plain = false;
+    return value;
+  };
   const style: Style = {
-    fill: paintOf(inherited("fill"), parent.fill, color),
+    fill: paintOf(inherited("fill"), parent.fill, color, parent.context),
     fillOpacity: alphaOf("fill-opacity", inherited("fill-opacity"), parent.fillOpacity, node),
     fillRule: keywordOf("fill-rule", inherited("fill-rule"), FILL_RULES, parent.fillRule, node),
     clipRule: keywordOf("clip-rule", inherited("clip-rule"), FILL_RULES, parent.clipRule, node),
-    stroke: paintOf(inherited("stroke"), parent.stroke, color),
+    stroke: paintOf(inherited("stroke"), parent.stroke, color, parent.context),
     strokeOpacity: alphaOf("stroke-opacity", inherited("stroke-opacity"), parent.strokeOpacity, node),
     strokeWidth: length("stroke-width", parent.strokeWidth),
     cap: keywordOf("stroke-linecap", inherited("stroke-linecap"), LINE_CAPS, parent.cap, node),
@@ -413,6 +428,10 @@ function styleOf(doc: Document, node: XmlNode, parent: Style, center?: { x: numb
     clips: parent.clips,
     variables,
     viewport: parent.viewport,
+    markerStart: marker("marker-start", parent.markerStart),
+    markerMid: marker("marker-mid", parent.markerMid),
+    markerEnd: marker("marker-end", parent.markerEnd),
+    context: parent.context,
   };
   const clip = read("clip-path");
   if (clip === undefined || clip === "none") return style;
@@ -453,8 +472,10 @@ function alphaOf(name: string, value: string | undefined, inherited: number, nod
   return Math.min(1, Math.max(0, alpha));
 }
 
-function paintOf(value: string | undefined, inherited: string, color: string): string {
-  if (value === undefined || value === "context-fill" || value === "context-stroke") return inherited;
+function paintOf(value: string | undefined, inherited: string, color: string, context?: Style["context"]): string {
+  if (value === "context-fill") return context?.fill ?? inherited;
+  if (value === "context-stroke") return context?.stroke ?? inherited;
+  if (value === undefined) return inherited;
   return value === "currentColor" || value === "currentcolor" ? color : value;
 }
 
@@ -565,8 +586,10 @@ function shapeOf(doc: Document, { node, local, style }: Drawn): SvgShape[] {
   const scale = Math.sqrt(Math.abs(determinant(style.matrix)));
   const fill = inkOf(doc, node, "fill", style.fill, local, style);
   const stroke = inkOf(doc, node, "stroke", style.stroke, local, style);
+  const markers = markersOf(doc, node, style);
   return [
     {
+      ...(markers.length === 0 ? {} : { markers }),
       data: transformPath(local, style.matrix),
       fill: fill.color,
       ...(fill.gradient === undefined ? {} : { fillGradient: fill.gradient }),
@@ -584,6 +607,88 @@ function shapeOf(doc: Document, { node, local, style }: Drawn): SvgShape[] {
       clips: style.clips,
     },
   ];
+}
+
+function markersOf(doc: Document, node: XmlNode, style: Style): SvgMarker[] {
+  const references = [style.markerStart, style.markerMid, style.markerEnd];
+  if (references.every((value) => value === "none")) return [];
+  const commands = commandsOf(doc, node, style.viewport);
+  if (commands === null) return [];
+  const targets = references.map((value) => markerNamed(doc, node, value));
+  const { vertices, curves } = verticesOf(commands);
+  const lengths = curves.map(([x, y, curve]) => pathLength(transformPath([{ x, y, curves: [curve], closed: false }], style.matrix)));
+  const walked = [0];
+  for (const length of lengths) walked.push(walked[walked.length - 1] + length);
+  const total = walked[walked.length - 1];
+  const out: SvgMarker[] = [];
+  vertices.forEach((vertex, index) => {
+    const places = [index === 0, index > 0 && index < vertices.length - 1, index === vertices.length - 1];
+    places.forEach((here, place) => {
+      const target = targets[place];
+      if (!here || target === undefined) return;
+      const shapes = markerShapes(doc, target, vertex, place === 0, style);
+      if (shapes.length > 0) out.push({ at: total > 0 ? walked[vertex.before] / total : 0, shapes });
+    });
+  });
+  return out;
+}
+
+function markerNamed(doc: Document, node: XmlNode, value: string): XmlNode | undefined {
+  if (value === "none") return undefined;
+  const reference = REFERENCE.exec(value);
+  if (reference === null) throw new SvgUnsupported(`svgPaths: marker ${value} on <${node.name}> is not supported`);
+  const target = doc.ids.get(reference[1]);
+  if (target !== undefined && target.name !== "marker") {
+    throw new SvgUnsupported(`svgPaths: a marker on <${node.name}> names <${target.name}>, not a <marker>`);
+  }
+  return target;
+}
+
+function markerShapes(doc: Document, marker: XmlNode, vertex: Vertex, first: boolean, referrer: Style): SvgShape[] {
+  if (doc.using.includes(marker)) throw new SvgUnsupported("svgPaths: a <marker> that draws itself is not supported");
+  const { viewport } = referrer;
+  const width = lengthOf(marker, "markerWidth", viewport.width) ?? 3;
+  const height = lengthOf(marker, "markerHeight", viewport.height) ?? 3;
+  const unit = marker.attributes.get("markerUnits") === "userSpaceOnUse" ? 1 : referrer.strokeWidth;
+  if (!(width > 0 && height > 0 && unit > 0)) return [];
+  const view = declaredViewBox(marker);
+  const fit = view === null ? IDENTITY : fitMatrix(marker, view, width, height);
+  const reference = mapped(
+    fit,
+    lengthOf(marker, "refX", view?.width ?? width) ?? 0,
+    lengthOf(marker, "refY", view?.height ?? height) ?? 0,
+  );
+  const radians = turnOf(marker.attributes.get("orient")?.trim() ?? "0", vertex, first);
+  const [cos, sin] = [Math.cos(radians), Math.sin(radians)];
+  const turned = multiply(multiply(referrer.matrix, [1, 0, 0, 1, vertex.x, vertex.y]), [cos, sin, -sin, cos, 0, 0]);
+  const frame = multiply(multiply(turned, [unit, 0, 0, unit, 0, 0]), [1, 0, 0, 1, -reference.x, -reference.y]);
+  const overflow = declaredOn(marker, doc.sheet).get("overflow") ?? marker.attributes.get("overflow");
+  const clips =
+    overflow === "visible" || overflow === "auto"
+      ? referrer.clips
+      : [...referrer.clips, { data: transformPath(rectPath(0, 0, width, height), frame), rule: "nonzero" as const }];
+  const base: Style = {
+    ...initialStyle(view ?? { width, height }),
+    matrix: multiply(frame, fit),
+    variables: referrer.variables,
+    opacity: referrer.opacity,
+    clips,
+    context: { fill: referrer.fill, stroke: referrer.stroke },
+  };
+  const style = styleOf(doc, marker, base);
+  if (style === null) return [];
+  doc.using.push(marker);
+  const drawn: Drawn[] = [];
+  for (const child of marker.children) visit(doc, child, style, drawn);
+  const shapes = drawn.flatMap((item) => shapeOf(doc, item));
+  doc.using.pop();
+  return shapes;
+}
+
+function turnOf(orient: string, vertex: Vertex, first: boolean): number {
+  if (orient === "auto") return bisector(vertex);
+  if (orient === "auto-start-reverse") return bisector(vertex) + (first ? Math.PI : 0);
+  return (cssNumber("rotate", orient) * Math.PI) / 180;
 }
 
 function inkOf(
@@ -679,9 +784,12 @@ function geometryOf(doc: Document, node: XmlNode, viewport: Viewport): PathData 
     return lengthOf(node, name, whole, doc);
   };
   switch (node.name) {
-    case "path": {
-      const d = node.attributes.get("d");
-      if (d === undefined) return null;
+    case "path":
+    case "line":
+    case "polyline":
+    case "polygon": {
+      const d = commandsOf(doc, node, viewport);
+      if (d === null) return null;
       const data = parsePath(d);
       return data.length === 0 ? null : data;
     }
@@ -706,8 +814,19 @@ function geometryOf(doc: Document, node: XmlNode, viewport: Viewport): PathData 
       const ry = ryValue ?? rxValue ?? 0;
       return rx <= 0 || ry <= 0 ? null : parsePath(ellipsePath(x("cx"), y("cy"), rx, ry));
     }
+    default:
+      throw new SvgUnsupported(`svgPaths: <${node.name}> is not supported`);
+  }
+}
+
+function commandsOf(doc: Document, node: XmlNode, viewport: Viewport): string | null {
+  const x = (name: string): number => lengthOf(node, name, viewport.width, doc) ?? 0;
+  const y = (name: string): number => lengthOf(node, name, viewport.height, doc) ?? 0;
+  switch (node.name) {
+    case "path":
+      return node.attributes.get("d") ?? null;
     case "line":
-      return parsePath(`M ${x("x1")} ${y("y1")} L ${x("x2")} ${y("y2")}`);
+      return `M ${x("x1")} ${y("y1")} L ${x("x2")} ${y("y2")}`;
     case "polyline":
     case "polygon": {
       const values = numbersOf(node.attributes.get("points") ?? "", "points");
@@ -716,10 +835,10 @@ function geometryOf(doc: Document, node: XmlNode, viewport: Viewport): PathData 
       const pairs: string[] = [];
       for (let i = 0; i < values.length; i += 2) pairs.push(`${values[i]} ${values[i + 1]}`);
       const closing = node.name === "polygon" ? " Z" : "";
-      return parsePath(`M ${pairs.join(" L ")}${closing}`);
+      return `M ${pairs.join(" L ")}${closing}`;
     }
     default:
-      throw new SvgUnsupported(`svgPaths: <${node.name}> is not supported`);
+      return null;
   }
 }
 

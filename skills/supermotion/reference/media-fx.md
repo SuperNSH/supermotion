@@ -159,8 +159,9 @@ Path geometry (`tsx/path.ts`) represents SVG paths as `PathData` cubic contours 
 - **Transforms:** the `transform` attribute and the CSS property, with `transform-origin`, also on the root. A stroke under an uneven scale keeps one width, the square root of the scaled area.
 - **Paint:** colours, `currentColor`, linear and radial gradients (both units, `gradientTransform`, `spreadMethod`, `href` to another gradient), dashes, caps, joins, miter limit and fill rule. A group's opacity multiplies into each of its shapes, so overlapping shapes show through each other.
 - **Clips:** `clip-path` naming a `<clipPath>` in user space.
+- **Markers:** `marker`, `marker-start`, `marker-mid` and `marker-end` on `path`, `line`, `polyline` and `polygon`, with `markerUnits`, `orient`, `viewBox` and `context-fill`/`context-stroke`. A shape lists them in `markers` (`SvgMarker`: `at`, the fraction of the path's length, and `shapes`); under `draw` each appears when the stroke reaches `at`.
 - **CSS:** a `<style>` with tag, class, id, descendant and child selectors, `!important` and `var()`; `@media` blocks are skipped.
-- **Not read, and named in the error:** `text`, `image`, `pattern`, `mask`, `filter`, markers, blend modes, `vector-effect`, `paint-order`, a `clipPath` in bounding-box units or with its own clip, and a stretched radial gradient on a stroke.
+- **Not read, and named in the error:** `text`, `image`, `pattern`, `mask`, `filter`, blend modes, `vector-effect`, `paint-order`, a `clipPath` in bounding-box units or with its own clip, and a stretched radial gradient on a stroke.
 
 ### Animated SVG
 

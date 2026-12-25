@@ -224,6 +224,35 @@ fn oklab_stops_keep_a_gradient_midpoint_bright() {
     assert!(light(180) > light(220) + 40, "oklab {} against sRGB {}", light(180), light(220));
 }
 
+fn marked(kind: &str, draw: f64) -> Still {
+    still("markers.tsx", Some(serde_json::json!({ "kind": kind, "draw": draw })), 0).expect("markers draw on")
+}
+
+#[test]
+fn an_svg_marker_appears_once_the_stroke_reaches_its_vertex() {
+    for (draw, shown) in
+        [(0.0, [false, false, false]), (0.25, [true, false, false]), (0.75, [true, true, false]), (1.0, [true; 3])]
+    {
+        let frame = marked("line", draw);
+        let found = [30, 150, 270].map(|x| blue(frame.at(x, 35)));
+        assert_eq!(found, shown, "the markers at draw {draw}");
+    }
+}
+
+#[test]
+fn an_svg_marker_turns_with_the_line_and_takes_its_stroke_colour() {
+    let frame = marked("turned", 1.0);
+    assert!(green(frame.at(150, 70)), "the head points down past the end: {:?}", frame.at(150, 70));
+    assert_eq!(frame.at(175, 40)[3], 0, "the head does not point right");
+}
+
+#[test]
+fn the_pieces_of_an_arc_are_not_marker_vertices() {
+    let frame = marked("arc", 1.0);
+    assert!(blue(frame.at(210, 75)), "the corner after the arc is marked: {:?}", frame.at(210, 75));
+    assert!(!blue(frame.at(130, 10)), "the top of the arc is not marked: {:?}", frame.at(130, 10));
+}
+
 fn stroked(kind: &str) -> Still {
     still("strokes.tsx", Some(serde_json::json!({ "kind": kind })), 0).expect("renders")
 }
