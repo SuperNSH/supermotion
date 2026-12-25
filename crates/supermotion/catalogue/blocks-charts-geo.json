@@ -858,8 +858,8 @@
     "name": "template:changelog",
     "kind": "template",
     "one_line": "Release notes: a version, dated changes and a call to action. Starts at 420 frames.",
-    "plain": ["announce what is new", "release notes as video", "app update announcement", "list recent product changes"],
-    "technical": ["changelog", "release notes"],
+    "plain": ["announce what is new", "release notes as video", "app update announcement", "list recent product changes", "video of what is new", "turn releases into a video", "release notes video", "show my version history"],
+    "technical": ["changelog", "release notes", "git for-each-ref", "data-driven video"],
     "related": ["cli:init", "style:editorial-folio"],
     "example": "supermotion init my-video --template changelog"
   },
@@ -1051,5 +1051,185 @@
     "technical": ["react-style hook", "theme context"],
     "related": ["ThemeProvider", "resolveStyle", "DEFAULT_STYLE_ID"],
     "example": "const { palette } = useTheme();"
+  },
+  {
+    "name": "callout-circle",
+    "kind": "component",
+    "one_line": "A hand-drawn ring, box, underline or arrow that marks a spot, with an optional label.",
+    "plain": ["circle this", "point at the button", "draw an arrow to it", "underline something on screen"],
+    "technical": ["annotation", "hand-drawn highlight", "leader line"],
+    "related": ["step-badge", "click-ripple", "zoom-callout", "cli:add"],
+    "example": "supermotion add callout-circle; <CalloutCircle target={{ x: 0.35, y: 0.4, width: 0.3, height: 0.2 }} label=\"Look here\" />"
+  },
+  {
+    "name": "step-badge",
+    "kind": "component",
+    "one_line": "Numbered markers placed on a screenshot, popping in one after another.",
+    "plain": ["number the steps on screen", "one two three markers", "show the order to click", "numbered dots on a screenshot"],
+    "technical": ["step marker", "hotspot"],
+    "related": ["callout-circle", "click-ripple", "zoom-callout", "cli:add"],
+    "example": "supermotion add step-badge; <StepBadge steps={[{ x: 0.3, y: 0.4, label: \"Open\" }, { x: 0.6, y: 0.6, label: \"Save\" }]} />"
+  },
+  {
+    "name": "click-ripple",
+    "kind": "component",
+    "one_line": "A pointer or fingertip that moves to each spot and ripples when it clicks.",
+    "plain": ["show where i click", "mouse click effect", "finger tap on screen", "moving cursor with ripple"],
+    "technical": ["click indicator", "touch ripple"],
+    "related": ["callout-circle", "step-badge", "zoom-callout", "cli:add"],
+    "example": "supermotion add click-ripple; <ClickRipple clicks={[{ x: 0.5, y: 0.5, frame: 24 }]} />"
+  },
+  {
+    "name": "zoom-callout",
+    "kind": "component",
+    "one_line": "A magnified inset of one region of the picture, joined to it by a line.",
+    "plain": ["magnified inset with a pointer", "zoom into a detail", "make the small text bigger", "magnifying glass effect"],
+    "technical": ["magnified inset", "detail callout", "loupe"],
+    "related": ["callout-circle", "step-badge", "click-ripple", "cli:add"],
+    "example": "supermotion add zoom-callout; <ZoomCallout region={{ x: 0.1, y: 0.1, width: 0.25, height: 0.25 }} label=\"Detail\"><AbsoluteFill style={{ backgroundImage: \"linear-gradient(135deg, #0ea5e9, #101820 40%)\" }} /></ZoomCallout>"
+  },
+  {
+    "name": "keystroke",
+    "kind": "component",
+    "one_line": "Keyboard keys that appear and are pressed one after another.",
+    "plain": ["show keyboard shortcut", "keys being pressed", "press control k", "what keys to type"],
+    "technical": ["keystroke overlay", "keycap"],
+    "related": ["callout-circle", "step-badge", "click-ripple", "cli:add"],
+    "example": "supermotion add keystroke; <Keystroke keys={[\"Ctrl\", \"K\"]} label=\"Search\" />"
+  },
+  {
+    "name": "cta-lockup",
+    "kind": "component",
+    "one_line": "A closing screen with a button, the link as text and its QR code.",
+    "plain": ["end screen with a link", "scan this code", "ending with a button", "tell viewers to visit"],
+    "technical": ["call to action", "end card", "qr code"],
+    "related": ["callout-circle", "step-badge", "click-ripple", "cli:add"],
+    "example": "supermotion add cta-lockup; <CtaLockup title=\"Try it today\" label=\"Get started\" url=\"example.com\" />"
+  },
+  {
+    "name": "progress-chapters",
+    "kind": "component",
+    "one_line": "A progress bar split into named chapters.",
+    "plain": ["progress bar with sections", "show which part we are in", "chapters at the bottom", "how far through the video"],
+    "technical": ["chapter markers", "segmented progress bar"],
+    "related": ["callout-circle", "step-badge", "click-ripple", "cli:add"],
+    "example": "supermotion add progress-chapters; <ProgressChapters chapters={[{ label: \"Intro\", from: 0 }, { label: \"Setup\", from: 30 }]} />"
+  },
+  {
+    "name": "divider",
+    "kind": "component",
+    "one_line": "Registry item: a rounded line that draws itself from the middle.",
+    "plain": ["line between two things", "separator line", "rule that grows from centre", "line that draws itself"],
+    "technical": ["section separator", "horizontal rule", "registry item"],
+    "related": ["cli:add"],
+    "example": "<Divider width={640} color=\"#38bdf8\" />"
+  },
+  {
+    "name": "caption-box",
+    "kind": "component",
+    "one_line": "Captions where the spoken word gets a filled box, a marker stroke or an underline.",
+    "plain": ["words light up as i talk", "box around the spoken word", "highlight each word i say", "marker pen captions"],
+    "technical": ["karaoke captions", "word-level captions"],
+    "related": ["caption-bounce", "caption-one-word", "caption-speaker", "caption-subtitle", "Captions", "cli:add"],
+    "example": "supermotion add caption-box; <CaptionBox words={[{ text: \"Every\", startMs: 200, endMs: 700 }, { text: \"word\", startMs: 700, endMs: 1200 }, { text: \"lands\", startMs: 1200, endMs: 1800 }]} />"
+  },
+  {
+    "name": "caption-bounce",
+    "kind": "component",
+    "one_line": "Captions where each word pops, drops, rises or stamps in as it is spoken.",
+    "plain": ["subtitles that pop", "words jump in as i speak", "bouncy captions", "words drop in one by one"],
+    "technical": ["kinetic captions", "spring captions"],
+    "related": ["caption-box", "caption-one-word", "caption-speaker", "caption-subtitle", "Captions", "cli:add"],
+    "example": "supermotion add caption-bounce; <CaptionBounce words={[{ text: \"Each\", startMs: 200, endMs: 700 }, { text: \"word\", startMs: 700, endMs: 1200 }, { text: \"pops\", startMs: 1200, endMs: 1800 }]} />"
+  },
+  {
+    "name": "caption-one-word",
+    "kind": "component",
+    "one_line": "One huge word at a time, centred, as it is spoken.",
+    "plain": ["one big word at a time", "huge single word captions", "shorts style big words", "show only the current word"],
+    "technical": ["single word captions", "word by word subtitles"],
+    "related": ["caption-box", "caption-bounce", "caption-speaker", "caption-subtitle", "Captions", "cli:add"],
+    "example": "supermotion add caption-one-word; <CaptionOneWord words={[{ text: \"Just\", startMs: 200, endMs: 700 }, { text: \"one\", startMs: 700, endMs: 1200 }, { text: \"word\", startMs: 1200, endMs: 1800 }]} />"
+  },
+  {
+    "name": "caption-speaker",
+    "kind": "component",
+    "one_line": "Captions coloured and labelled by who is speaking.",
+    "plain": ["captions for two people talking", "show who is speaking", "different colour per person", "podcast subtitles with names"],
+    "technical": ["speaker diarization captions", "speaker labels"],
+    "related": ["caption-box", "caption-bounce", "caption-one-word", "caption-subtitle", "Captions", "cli:add"],
+    "example": "supermotion add caption-speaker; <CaptionSpeaker words={[{ text: \"Ready?\", startMs: 200, endMs: 800, speaker: \"Ana\" }, { text: \"Ready.\", startMs: 900, endMs: 1800, speaker: \"Ben\" }]} />"
+  },
+  {
+    "name": "caption-subtitle",
+    "kind": "component",
+    "one_line": "A calm two-line subtitle on a backing strip.",
+    "plain": ["calm subtitles at the bottom", "movie style subtitles", "two line subtitles with background", "plain readable captions"],
+    "technical": ["open captions", "subtitle backing strip"],
+    "related": ["caption-box", "caption-bounce", "caption-one-word", "caption-speaker", "Captions", "cli:add"],
+    "example": "supermotion add caption-subtitle; <CaptionSubtitle words={[{ text: \"Nothing\", startMs: 200, endMs: 600 }, { text: \"moves\", startMs: 600, endMs: 1000 }, { text: \"until\", startMs: 1000, endMs: 1400 }, { text: \"spring.\", startMs: 1400, endMs: 1800 }]} />"
+  },
+  {
+    "name": "lower-third-bar",
+    "kind": "component",
+    "one_line": "Name and role beside an accent bar, over an underline or after a side rule.",
+    "plain": ["show who is speaking", "name beside an accent bar", "name and job title on screen", "introduce the person talking"],
+    "technical": ["lower third", "chyron", "name super"],
+    "related": ["lower-third-block", "lower-third-pill", "lower-third-reveal", "LowerThird", "cli:add"],
+    "example": "supermotion add lower-third-bar; <LowerThirdBar name=\"Ada Okafor\" role=\"Product designer\" />"
+  },
+  {
+    "name": "lower-third-block",
+    "kind": "component",
+    "one_line": "Name and role in solid colour blocks: side by side, one word per block, or under a kicker.",
+    "plain": ["name in coloured boxes", "bold name tag", "news style name label", "stacked name strip"],
+    "technical": ["kicker", "name super"],
+    "related": ["lower-third-bar", "lower-third-pill", "lower-third-reveal", "LowerThird", "cli:add"],
+    "example": "supermotion add lower-third-block; <LowerThirdBlock name=\"Ada Okafor\" role=\"Product designer\" />"
+  },
+  {
+    "name": "lower-third-pill",
+    "kind": "component",
+    "one_line": "A rounded name pill, soft, glass or outlined, with an optional avatar.",
+    "plain": ["rounded name tag", "name bubble with photo", "soft name label", "name with profile picture"],
+    "technical": ["pill", "avatar chip"],
+    "related": ["lower-third-bar", "lower-third-block", "lower-third-reveal", "LowerThird", "cli:add"],
+    "example": "supermotion add lower-third-pill; <LowerThirdPill name=\"Ada Okafor\" role=\"Product designer\" />"
+  },
+  {
+    "name": "lower-third-reveal",
+    "kind": "component",
+    "one_line": "Name and role wiped out from behind a mask beside an accent line.",
+    "plain": ["name slides out from a line", "clean name reveal", "name appears from nowhere", "minimal name title"],
+    "technical": ["mask reveal", "lower third"],
+    "related": ["lower-third-bar", "lower-third-block", "lower-third-pill", "LowerThird", "cli:add"],
+    "example": "supermotion add lower-third-reveal; <LowerThirdReveal name=\"Ada Okafor\" role=\"Product designer\" />"
+  },
+  {
+    "name": "headline-slam",
+    "kind": "component",
+    "one_line": "A short headline that hits the screen hard, shakes and gets a bar beneath.",
+    "plain": ["big headline that slams in", "text that hits the screen", "loud opening title", "punchy announcement text"],
+    "technical": ["impact title", "kinetic headline"],
+    "related": ["TitleCard", "cli:add"],
+    "example": "supermotion add headline-slam; <HeadlineSlam headline=\"Ship it today\" />"
+  },
+  {
+    "name": "title-lockup",
+    "kind": "component",
+    "one_line": "A small label, a headline and a subline that build in order.",
+    "plain": ["title with a small label above", "headline and subtitle", "opening title card", "heading that builds in steps"],
+    "technical": ["grouped headline", "kicker headline"],
+    "related": ["TitleCard", "cli:add"],
+    "example": "supermotion add title-lockup; <TitleLockup label=\"New release\" headline=\"Faster renders\" subline=\"Same pixels every time\" />"
+  },
+  {
+    "name": "chapter-card",
+    "kind": "component",
+    "one_line": "A section number and title between the parts of a video.",
+    "plain": ["title between sections", "part two screen", "chapter heading with a number", "section break card"],
+    "technical": ["chapter slate", "section divider slate"],
+    "related": ["TitleCard", "cli:add"],
+    "example": "supermotion add chapter-card; <ChapterCard number={2} title=\"Setting up the project\" />"
   }
 ]

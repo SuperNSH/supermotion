@@ -380,23 +380,11 @@
   {
     "name": "Scramble",
     "kind": "component",
-    "one_line": "Shows random characters that resolve one by one into the final text, like a decoding reveal.",
-    "plain": [
-      "random letters settle into words",
-      "hacker text reveal",
-      "secret code being cracked",
-      "jumbled letters becoming readable"
-    ],
-    "technical": [
-      "text scramble",
-      "decode effect"
-    ],
-    "related": [
-      "RollingText",
-      "Typewriter",
-      "AnimatedText"
-    ],
-    "example": "<Scramble durationInFrames={40}>ACCESS GRANTED</Scramble>"
+    "one_line": "Shows random characters that resolve into the final text, in a chosen order (from), per letter or word (by), seeded.",
+    "plain": ["random letters settle into words", "hacker text reveal", "secret code being cracked", "jumbled letters becoming readable", "decoding text effect", "hacker letters", "letters shuffle into place", "reveal from the middle"],
+    "technical": ["text scramble", "decode effect", "decrypt effect"],
+    "related": ["RollingText", "Typewriter", "AnimatedText", "TextAnimator"],
+    "example": "<Scramble from=\"random\" seed={3} by=\"word\">ACCESS GRANTED</Scramble>"
   },
   {
     "name": "Spectrum",
@@ -505,22 +493,11 @@
   {
     "name": "TextPath",
     "kind": "component",
-    "one_line": "Places text along a line through your points, turning each letter with the segment, and reveals it as progress goes from 0 to 1.",
-    "plain": [
-      "text along a curve",
-      "words follow a line",
-      "text going up a hill",
-      "letters along a route"
-    ],
-    "technical": [
-      "text on a path",
-      "polyline text"
-    ],
-    "related": [
-      "OutlineText",
-      "AnimatedText"
-    ],
-    "example": "<TextPath points={[[0, 200], [400, 50], [800, 200]]} width={800} height={300} progress={0.6}>Follow the path</TextPath>"
+    "one_line": "Places text along an SVG path (d) or a line through points, turning letters with it, and reveals it as progress goes from 0 to 1.",
+    "plain": ["text along a curve", "words follow a line", "text going up a hill", "letters along a route", "text on a curve", "words around a circle", "curved title", "writing that bends"],
+    "technical": ["text on a path", "polyline text", "text on path", "baseline path"],
+    "related": ["OutlineText", "AnimatedText", "useTextOutline", "pointAtLength", "tangentAtLength"],
+    "example": "<TextPath d=\"M 40 360 A 320 320 0 0 1 360 40\" width={400} height={400}>CURVED</TextPath>"
   },
   {
     "name": "Typewriter",
@@ -1165,22 +1142,10 @@
   {
     "name": "useBeats",
     "kind": "function",
-    "one_line": "Hook giving the BPM, beat times and a pulse(frame) value for a steady-tempo track.",
-    "plain": [
-      "find the beat of a song",
-      "how fast is this music",
-      "cut in time with music",
-      "move things on every beat"
-    ],
-    "technical": [
-      "bpm detection",
-      "beat tracking"
-    ],
-    "related": [
-      "BeatPulse",
-      "useSilences",
-      "useAudioData"
-    ],
+    "one_line": "Hook giving the BPM, beat times, a pulse(frame) value for a steady-tempo track, and every drum hit or click with onsetPulse(frame).",
+    "plain": ["find the beat of a song", "how fast is this music", "cut in time with music", "move things on every beat", "flash on every drum hit", "cut on the kick", "react to each hit", "make it move with drums", "blink on every click"],
+    "technical": ["bpm detection", "beat tracking", "onset detection", "transient", "spectral flux", "onset"],
+    "related": ["BeatPulse", "useSilences", "useAudioData", "sfx"],
     "example": "const frame = useCurrentFrame(); const beats = useBeats(\"assets/track.mp3\"); const p = beats.pulse(frame());"
   },
   {
@@ -1324,5 +1289,68 @@
       "getWaveformPortion"
     ],
     "example": "const wave = useWaveform(\"assets/voice.wav\", { points: 512 })();"
+  },
+  {
+    "name": "sfx",
+    "kind": "function",
+    "one_line": "Make a whoosh, thud, click or rising sound on the spot, with no sound files.",
+    "plain": ["add a sound effect", "whoosh on a cut", "thud when it lands", "click sound", "rising sound before the reveal", "boom"],
+    "technical": ["sound effects", "procedural audio", "foley", "riser", "braam"],
+    "related": ["cli:audio sfx", "Audio", "useBeats"],
+    "example": "<Audio src={sfx(\"whoosh\", { seed: 2 })} />"
+  },
+  {
+    "name": "TerminalReplay",
+    "kind": "component",
+    "one_line": "Replay a recorded terminal session with its colours and timing",
+    "plain": ["replay my command line recording", "show a real terminal", "play back a terminal session", "video of my console", "show commands running"],
+    "technical": ["asciicast", "asciinema", "ansi", "tty"],
+    "related": ["Terminal", "CodeWindow", "CodeTyping"],
+    "example": "<TerminalReplay src={demo} speed={1.5} />"
+  },
+  {
+    "name": "TextAnimator",
+    "kind": "component",
+    "one_line": "Change letters one after another",
+    "plain": ["letters appear one by one", "wave text", "rainbow letters", "bouncy title", "letters fly in"],
+    "technical": ["per-glyph animator"],
+    "related": ["rangeSelector", "wigglySelector", "AnimatedText", "MotionText"],
+    "example": "<TextAnimator fontSize={80} selectors={[rangeSelector({ start: () => frame() * 2, shape: \"ramp-up\" })]} change={{ y: 40, opacity: -1 }}>HELLO</TextAnimator>"
+  },
+  {
+    "name": "rangeSelector",
+    "kind": "function",
+    "one_line": "Choose which letters a change hits",
+    "plain": ["sweep across letters", "reveal from left", "random letter order", "only some letters"],
+    "technical": ["text range", "text selector"],
+    "related": ["TextAnimator", "wigglySelector"],
+    "example": "rangeSelector({ start: 0, end: () => frame() * 2, shape: \"ramp-up\" })"
+  },
+  {
+    "name": "wigglySelector",
+    "kind": "function",
+    "one_line": "Give every letter its own random motion",
+    "plain": ["shaky letters", "jittery title", "letters wobble", "nervous text"],
+    "technical": ["random text selector", "per-glyph noise"],
+    "related": ["TextAnimator", "rangeSelector", "wiggle"],
+    "example": "wigglySelector({ frequency: 0.2, seed: 3 })"
+  },
+  {
+    "name": "useKitLive",
+    "kind": "function",
+    "one_line": "Ask the renderer again when a value changes",
+    "plain": ["update when the frame changes", "recalculate measurements every frame", "live measured value", "answer that changes over time"],
+    "technical": ["reactive host call"],
+    "related": ["useKit", "kitCall"],
+    "example": "const size = useKitLive(\"measure-text\", () => ({ text: \"I\".repeat(frame()), fontSize: 20 }), { width: 0 });"
+  },
+  {
+    "name": "useTextOutline",
+    "kind": "function",
+    "one_line": "Turn a word into shapes you can draw",
+    "plain": ["trace letters", "turn word into shape", "write-on logo", "draw text outline"],
+    "technical": ["glyph path", "text to path"],
+    "related": ["Path", "Text3D"],
+    "example": "const word = useTextOutline({ text: \"NOVA\", fontSize: 200 });\n<Path d={word().d} />"
   }
 ]

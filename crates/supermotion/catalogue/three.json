@@ -308,9 +308,9 @@
   {
     "name": "Scene3D.toneMapping",
     "kind": "setting",
-    "one_line": "How very bright light is squeezed onto the screen: \"aces\" (default), \"neutral\" or \"linear\".",
-    "plain": ["bright areas are blown out", "colours look different than chosen", "cinematic film look", "keep my brand colour accurate"],
-    "technical": ["tone mapping", "aces", "highlight rolloff"],
+    "one_line": "How very bright light is squeezed onto the screen: \"aces\" (default), \"neutral\", \"agx\" (soft rolloff to white) or \"linear\".",
+    "plain": ["bright areas are blown out", "colours look different than chosen", "cinematic film look", "keep my brand colour accurate", "soft highlights", "film look", "stop bright areas turning neon", "calmer bright colours"],
+    "technical": ["tone mapping", "aces", "highlight rolloff", "agx", "view transform"],
     "related": ["Scene3D.exposure", "Scene3D.post"],
     "example": "<Scene3D width={1920} height={1080} camera={{ position: [0, 1, 5], target: [0, 0, 0], fov: 35 }} toneMapping=\"aces\">{children}</Scene3D>"
   },
@@ -763,5 +763,3074 @@
     "technical": ["gltf metadata", "model bounds"],
     "related": ["Mesh", "fitCamera"],
     "example": "const info = useModelInfo(\"assets/car.glb\"); const clips = info().clips;"
+  },
+  {
+    "name": "Camera3D.focalLength",
+    "kind": "setting",
+    "one_line": "Frames a 3D shot by lens length in millimetres instead of fov; give one or the other.",
+    "plain": ["50mm lens", "zoom like a camera", "photo lens look", "wide or tele shot"],
+    "technical": ["focal length", "sensor width"],
+    "related": ["Camera3D.sensorWidth", "Camera3D.fov", "Camera3D.fStop", "dollyZoom"],
+    "example": "camera={{ position: [0, 0, 4], target: [0, 0, 0], focalLength: 50 }}"
+  },
+  {
+    "name": "Camera3D.fStop",
+    "kind": "setting",
+    "one_line": "Aperture as a photographer gives it; needs focalLength and dof.focusDistance.",
+    "plain": ["f stop", "blurry background", "shallow focus", "portrait blur"],
+    "technical": ["f-number", "aperture setting"],
+    "related": ["dof.aperture", "Camera3D.focalLength"],
+    "example": "camera={{ position: [0, 0, 4], target: [0, 0, 0], focalLength: 50, fStop: 1.8 }} dof={{ focusDistance: 4 }}"
+  },
+  {
+    "name": "dollyZoom",
+    "kind": "function",
+    "one_line": "Move the camera while zooming so the subject stays the same size.",
+    "plain": ["zoom while moving back", "vertigo effect", "background stretches", "hitchcock zoom"],
+    "technical": ["zolly"],
+    "related": ["orbit", "Camera3D.focalLength"],
+    "example": "dollyZoom(camera, { distance: 8 })"
+  },
+  {
+    "name": "stereoCameras",
+    "kind": "function",
+    "one_line": "Left and right eye cameras for a side by side 3D picture.",
+    "plain": ["side by side 3d", "left and right eye", "two viewpoints", "headset picture"],
+    "technical": ["stereo pair", "interaxial separation"],
+    "related": ["Scene3D", "orbit"],
+    "example": "const [left, right] = stereoCameras(camera, { separation: 0.065 })"
+  },
+  {
+    "name": "Scene3D.output",
+    "kind": "setting",
+    "one_line": "Draws depth, normals, object ids or a matte of chosen objects instead of the picture.",
+    "plain": ["depth map", "mask of a 3d object", "cut out one part", "text behind object", "title behind product", "words behind 3d shape", "headline tucked behind"],
+    "technical": ["depth pass", "aov", "g-buffer", "matte pass", "matte", "depth compositing"],
+    "related": ["Mesh.objectId", "Layer", "Scene3D"],
+    "example": "<Scene3D width={1920} height={1080} camera={{ position: [0, 1, 5], target: [0, 0, 0] }} output={{ kind: \"matte\", ids: [1] }}><Mesh geometry=\"box\" objectId={1} /></Scene3D>"
+  },
+  {
+    "name": "material.matcap",
+    "kind": "setting",
+    "one_line": "Takes the look from a picture of a lit ball; lights, metalness and roughness are ignored.",
+    "plain": ["clay look", "toy look", "no lights needed", "painted ball shading"],
+    "technical": ["matcap", "lit sphere", "material capture"],
+    "related": ["material.map", "surfaceMaterial"],
+    "example": "material={{ matcap: \"assets/ball.png\" }}"
+  },
+  {
+    "name": "surfaceMaterial",
+    "kind": "function",
+    "one_line": "Change a lit surface with a little shader code.",
+    "plain": ["dissolve effect", "scan lines on object", "glowing edges that get light", "make a shape melt away"],
+    "technical": ["node material", "tsl", "surface shader", "wgsl"],
+    "related": ["shaderMaterial", "Mesh"],
+    "example": "<Mesh material={surfaceMaterial(WGSL, { time })} />"
+  },
+  {
+    "name": "spriteFrame",
+    "kind": "function",
+    "one_line": "Shows one picture from a sheet of animation frames.",
+    "plain": ["animated picture card", "explosion frames", "play a picture sequence", "cartoon effect from one image"],
+    "technical": ["sprite sheet", "flipbook", "texture atlas"],
+    "related": ["Sprite3D", "svgTexture"],
+    "example": "<Sprite3D map={spriteFrame(\"fire.png\", { columns: 8, rows: 8, frame: frame() })} />"
+  },
+  {
+    "name": "AxesHelper3D.size",
+    "kind": "setting",
+    "one_line": "Length of each axis arrow in world units, default 1.",
+    "plain": ["longer direction arrows", "shorter direction arrows", "arrows are too small", "length of the axes"],
+    "technical": ["axis length"],
+    "related": ["AxesHelper3D.lineWidth"],
+    "example": "<AxesHelper3D size={2} />"
+  },
+  {
+    "name": "AxesHelper3D.lineWidth",
+    "kind": "setting",
+    "one_line": "Thickness of the axis lines in world units, default 0.03.",
+    "plain": ["thicker direction arrows", "thinner direction arrows", "arrows are hard to see", "boldness of the axes"],
+    "technical": ["axis line width"],
+    "related": ["AxesHelper3D.size"],
+    "example": "<AxesHelper3D lineWidth={0.06} />"
+  },
+  {
+    "name": "GridHelper3D.size",
+    "kind": "setting",
+    "one_line": "Width and depth of the floor grid in world units, default 10.",
+    "plain": ["bigger floor grid", "smaller floor grid", "grid reaches further", "area the grid covers"],
+    "technical": ["grid extent"],
+    "related": ["GridHelper3D.divisions"],
+    "example": "<GridHelper3D size={20} />"
+  },
+  {
+    "name": "GridHelper3D.divisions",
+    "kind": "setting",
+    "one_line": "How many squares the floor grid is cut into along each side, 1 to 200, default 10.",
+    "plain": ["more grid squares", "smaller grid squares", "denser floor lines", "fewer lines on floor"],
+    "technical": ["grid divisions", "subdivision count"],
+    "related": ["GridHelper3D.size"],
+    "example": "<GridHelper3D divisions={20} />"
+  },
+  {
+    "name": "GridHelper3D.colorCenter",
+    "kind": "setting",
+    "one_line": "Colour of the two grid lines through the centre.",
+    "plain": ["colour of middle lines", "highlight the centre cross", "mark where the middle is", "brighter centre grid lines"],
+    "technical": ["centre line colour"],
+    "related": ["GridHelper3D.colorGrid"],
+    "example": "<GridHelper3D colorCenter=\"#94a3b8\" />"
+  },
+  {
+    "name": "GridHelper3D.colorGrid",
+    "kind": "setting",
+    "one_line": "Colour of every grid line except the centre ones.",
+    "plain": ["change grid line colour", "neon grid lines", "dimmer floor lines", "synthwave grid colour"],
+    "technical": ["grid colour"],
+    "related": ["GridHelper3D.colorCenter"],
+    "example": "<GridHelper3D colorGrid=\"#334155\" />"
+  },
+  {
+    "name": "GridHelper3D.lineWidth",
+    "kind": "setting",
+    "one_line": "Thickness of the grid lines in world units, default 0.02.",
+    "plain": ["thicker grid lines", "thinner grid lines", "grid lines flicker or vanish", "bolder floor lines"],
+    "technical": ["grid line width"],
+    "related": ["GridHelper3D.colorGrid"],
+    "example": "<GridHelper3D lineWidth={0.04} />"
+  },
+  {
+    "name": "Camera3D.position",
+    "kind": "setting",
+    "one_line": "Where the camera stands, as [x, y, z].",
+    "plain": ["move the camera", "view from the side", "camera higher up", "pull the camera back"],
+    "technical": ["eye position", "camera placement"],
+    "related": ["Camera3D.target", "orbit", "fitCamera"],
+    "example": "camera={{ position: [3, 2, 5], target: [0, 0, 0] }}"
+  },
+  {
+    "name": "Camera3D.target",
+    "kind": "setting",
+    "one_line": "The point the camera looks at.",
+    "plain": ["aim the camera", "centre on the object", "look somewhere else", "keep the product in middle"],
+    "technical": ["look-at point"],
+    "related": ["Camera3D.position"],
+    "example": "camera={{ position: [0, 1, 5], target: [0, 0.5, 0] }}"
+  },
+  {
+    "name": "Camera3D.up",
+    "kind": "setting",
+    "one_line": "Which direction is up for the camera, default +Y; change it to roll the view.",
+    "plain": ["roll the camera", "dutch angle shot", "picture is sideways", "tilt the horizon"],
+    "technical": ["up vector", "camera roll"],
+    "related": ["Camera3D.target"],
+    "example": "camera={{ position: [0, 1, 5], target: [0, 0, 0], up: [0.2, 1, 0] }}"
+  },
+  {
+    "name": "Camera3D.fov",
+    "kind": "setting",
+    "one_line": "Vertical viewing angle in degrees: small is zoomed in, large is wide.",
+    "plain": ["zoom the camera in", "wider view", "less distorted product shot", "fit more in view"],
+    "technical": ["field of view", "vertical fov"],
+    "related": ["Camera3D.focalLength", "Camera3D.position", "Camera3D.orthoHeight"],
+    "example": "camera={{ position: [0, 1, 5], target: [0, 0, 0], fov: 35 }}"
+  },
+  {
+    "name": "Camera3D.sensorWidth",
+    "kind": "setting",
+    "one_line": "Width of the imagined sensor in millimetres, default 36; used with focalLength.",
+    "plain": ["match my sensor size", "crop sensor look", "phone camera framing", "size of the sensor"],
+    "technical": ["sensor width", "crop factor"],
+    "related": ["Camera3D.focalLength"],
+    "example": "camera={{ position: [0, 1, 5], target: [0, 0, 0], focalLength: 50, sensorWidth: 36 }}"
+  },
+  {
+    "name": "Camera3D.orthoHeight",
+    "kind": "setting",
+    "one_line": "Removes perspective; the value is how many world units the view is tall.",
+    "plain": ["flat view without perspective", "far things same size", "isometric look in 3d", "technical drawing view"],
+    "technical": ["orthographic projection", "ortho height"],
+    "related": ["Camera3D.fov", "Isometric"],
+    "example": "camera={{ position: [0, 1, 5], target: [0, 0, 0], orthoHeight: 4 }}"
+  },
+  {
+    "name": "Camera3D.near",
+    "kind": "setting",
+    "one_line": "Closest distance the camera draws, default 0.1.",
+    "plain": ["close object gets cut open", "front of object disappears", "very close camera shot", "nothing shows up close"],
+    "technical": ["near clipping plane"],
+    "related": ["Camera3D.far"],
+    "example": "camera={{ position: [0, 1, 5], target: [0, 0, 0], near: 0.01 }}"
+  },
+  {
+    "name": "Camera3D.far",
+    "kind": "setting",
+    "one_line": "Farthest distance the camera draws, default 100.",
+    "plain": ["distant things disappear", "background objects get cut off", "very large scene", "see further away"],
+    "technical": ["far clipping plane", "draw distance"],
+    "related": ["Camera3D.near"],
+    "example": "camera={{ position: [0, 1, 5], target: [0, 0, 0], far: 500 }}"
+  },
+  {
+    "name": "ContactShadows3D.position",
+    "kind": "setting",
+    "one_line": "Where the shadow plane sits, default just above the floor at [0, 0.002, 0].",
+    "plain": ["move the floor shadow", "shadow at wrong height", "put shadow on a table", "shadow floats above ground"],
+    "technical": ["shadow plane position"],
+    "related": ["ContactShadows3D.size"],
+    "example": "<ContactShadows3D position={[0, -0.5, 0]} />"
+  },
+  {
+    "name": "ContactShadows3D.size",
+    "kind": "setting",
+    "one_line": "Width and depth of the shadow plane: one number or [width, depth], default 4.",
+    "plain": ["wider floor shadow area", "shadow gets cut off", "shadow under a large object", "size of shadow plane"],
+    "technical": ["shadow plane size"],
+    "related": ["ContactShadows3D.height"],
+    "example": "<ContactShadows3D size={8} />"
+  },
+  {
+    "name": "ContactShadows3D.height",
+    "kind": "setting",
+    "one_line": "How far above the plane objects still darken it, default 2.",
+    "plain": ["shadow from higher objects", "floating object keeps its shadow", "how high shadows reach", "shadow fades as object rises"],
+    "technical": ["capture height"],
+    "related": ["ContactShadows3D.size"],
+    "example": "<ContactShadows3D height={3} />"
+  },
+  {
+    "name": "ContactShadows3D.blur",
+    "kind": "setting",
+    "one_line": "How soft the floor shadow is in world units, default 0.4.",
+    "plain": ["softer shadow under object", "sharper shadow under object", "floor shadow too hard", "fuzzy grounding shadow"],
+    "technical": ["shadow blur radius"],
+    "related": ["ContactShadows3D.opacity"],
+    "example": "<ContactShadows3D blur={0.8} />"
+  },
+  {
+    "name": "ContactShadows3D.opacity",
+    "kind": "setting",
+    "one_line": "How dark the floor shadow is, 0 to 1, default 0.4.",
+    "plain": ["darker shadow under object", "lighter shadow under object", "floor shadow too strong", "faint grounding shadow"],
+    "technical": ["shadow opacity"],
+    "related": ["ContactShadows3D.blur"],
+    "example": "<ContactShadows3D opacity={0.6} />"
+  },
+  {
+    "name": "ContactShadows3D.color",
+    "kind": "setting",
+    "one_line": "Colour of the floor shadow, default black.",
+    "plain": ["coloured shadow under object", "tinted floor shadow", "warmer shadow colour", "shadow that is not black"],
+    "technical": ["shadow tint"],
+    "related": ["ContactShadows3D.opacity"],
+    "example": "<ContactShadows3D color=\"#1e1b4b\" />"
+  },
+  {
+    "name": "CustomMesh3D.positions",
+    "kind": "setting",
+    "one_line": "The corner points of the shape, a list of [x, y, z].",
+    "plain": ["corner points of my shape", "my own point list", "define shape corners", "coordinates of the triangles"],
+    "technical": ["vertex positions"],
+    "related": ["CustomMesh3D.indices"],
+    "example": "<CustomMesh3D positions={[[0, 0, 0], [1, 0, 0], [0, 1, 0]]} />"
+  },
+  {
+    "name": "CustomMesh3D.indices",
+    "kind": "setting",
+    "one_line": "Which three points make each triangle; without it every three positions make one.",
+    "plain": ["connect the points", "which corners make triangles", "join dots into faces", "reuse shared corners"],
+    "technical": ["triangle indices", "index buffer"],
+    "related": ["CustomMesh3D.positions"],
+    "example": "<CustomMesh3D positions={[[0, 0, 0], [1, 0, 0], [0, 1, 0]]} indices={[0, 1, 2]} />"
+  },
+  {
+    "name": "CustomMesh3D.normals",
+    "kind": "setting",
+    "one_line": "Which way each vertex faces for lighting; computed when left out.",
+    "plain": ["lighting on my shape wrong", "smooth or sharp shading", "which way faces point", "control how light hits corners"],
+    "technical": ["vertex normals"],
+    "related": ["CustomMesh3D.positions"],
+    "example": "<CustomMesh3D positions={[[0, 0, 0], [1, 0, 0], [0, 1, 0]]} normals={[[0, 0, 1], [0, 0, 1], [0, 0, 1]]} />"
+  },
+  {
+    "name": "CustomMesh3D.uvs",
+    "kind": "setting",
+    "one_line": "Where each vertex lands on a texture, a list of [u, v].",
+    "plain": ["fit a picture on my shape", "texture is stretched wrong", "map image onto triangles", "picture coordinates per corner"],
+    "technical": ["uv coordinates"],
+    "related": ["material.map"],
+    "example": "<CustomMesh3D positions={[[0, 0, 0], [1, 0, 0], [0, 1, 0]]} uvs={[[0, 0], [1, 0], [0, 1]]} />"
+  },
+  {
+    "name": "CustomMesh3D.colors",
+    "kind": "setting",
+    "one_line": "One colour per vertex, blended across the triangles.",
+    "plain": ["colour each corner", "gradient across my shape", "colour my data surface", "heatmap on my mesh"],
+    "technical": ["vertex colours"],
+    "related": ["material.emissiveFromColor"],
+    "example": "<CustomMesh3D positions={[[0, 0, 0], [1, 0, 0], [0, 1, 0]]} colors={[\"#f00\", \"#0f0\", \"#00f\"]} />"
+  },
+  {
+    "name": "Edges3D.geometry",
+    "kind": "setting",
+    "one_line": "Built-in shape whose sharp edges are drawn.",
+    "plain": ["outline a box or sphere", "which shape gets outlines", "wire outline of a shape", "edges of a built-in shape"],
+    "technical": ["edge source geometry"],
+    "related": ["Edges3D.args", "Edges3D.src"],
+    "example": "<Edges3D geometry=\"torus\" />"
+  },
+  {
+    "name": "Edges3D.args",
+    "kind": "setting",
+    "one_line": "Dimensions of the outlined shape, in the order Mesh takes them.",
+    "plain": ["size of the outlined box", "outline must match my shape", "dimensions for edge lines", "bigger wire outline"],
+    "technical": ["edge geometry arguments"],
+    "related": ["Edges3D.geometry"],
+    "example": "<Edges3D geometry=\"box\" args={[2, 1, 1]} />"
+  },
+  {
+    "name": "Edges3D.src",
+    "kind": "setting",
+    "one_line": "A model file whose sharp edges are drawn.",
+    "plain": ["outline my 3d model", "blueprint of my model", "lines over an imported file", "cad drawing of a glb"],
+    "technical": ["model edges"],
+    "related": ["Mesh.src", "Edges3D.threshold"],
+    "example": "<Edges3D geometry=\"box\" src=\"assets/model.glb\" />"
+  },
+  {
+    "name": "Edges3D.threshold",
+    "kind": "setting",
+    "one_line": "Angle in degrees two faces must differ by before their edge is drawn, default 15.",
+    "plain": ["too many outline lines", "outline lines are missing", "only draw sharp corners", "show more detail lines"],
+    "technical": ["crease angle", "dihedral threshold"],
+    "related": ["Edges3D.width"],
+    "example": "<Edges3D geometry=\"box\" threshold={30} />"
+  },
+  {
+    "name": "Edges3D.width",
+    "kind": "setting",
+    "one_line": "Thickness of the edge lines in world units, default 0.02.",
+    "plain": ["thicker outline on model", "thinner outline on model", "outlines are hard to see", "bold technical drawing lines"],
+    "technical": ["edge line width"],
+    "related": ["Edges3D.threshold"],
+    "example": "<Edges3D geometry=\"box\" width={0.04} />"
+  },
+  {
+    "name": "Extrude3D.contours",
+    "kind": "setting",
+    "one_line": "The flat outlines to pull into a solid, each a list of [x, y] points.",
+    "plain": ["outline of the solid", "shape with a hole in", "draw the profile to thicken", "points of my flat shape"],
+    "technical": ["contour rings"],
+    "related": ["Extrude3D.depth", "Polygon3D.points"],
+    "example": "<Extrude3D depth={0.3} contours={[[[0, 0], [1, 0], [1, 1], [0, 1]]]} />"
+  },
+  {
+    "name": "Extrude3D.depth",
+    "kind": "setting",
+    "one_line": "How thick the extruded solid is, in world units.",
+    "plain": ["thicker cut out shape", "thinner cut out shape", "how deep the badge is", "thickness of the solid"],
+    "technical": ["extrusion depth"],
+    "related": ["Extrude3D.bevelSize"],
+    "example": "<Extrude3D contours={[[[0, 0], [1, 0], [0.5, 1]]]} depth={0.6} />"
+  },
+  {
+    "name": "Extrude3D.bevelSize",
+    "kind": "setting",
+    "one_line": "Rounds or chamfers the edges of the solid by this many world units.",
+    "plain": ["round the edges of solid", "catch light on edges", "softer badge corners", "edges look too sharp"],
+    "technical": ["extrusion bevel size"],
+    "related": ["Extrude3D.bevelSegments"],
+    "example": "<Extrude3D contours={[[[0, 0], [1, 0], [0.5, 1]]]} depth={0.3} bevelSize={0.05} />"
+  },
+  {
+    "name": "Extrude3D.bevelSegments",
+    "kind": "setting",
+    "one_line": "Steps across the bevel: 1 is a flat chamfer, more is rounder.",
+    "plain": ["smoother rounded edge", "flat cut corner edge", "bevel looks faceted", "roundness of badge edges"],
+    "technical": ["extrusion bevel segments"],
+    "related": ["Extrude3D.bevelSize"],
+    "example": "<Extrude3D contours={[[[0, 0], [1, 0], [0.5, 1]]]} depth={0.3} bevelSize={0.05} bevelSegments={4} />"
+  },
+  {
+    "name": "Lathe3D.points",
+    "kind": "setting",
+    "one_line": "The side profile as [radius, y] points, spun around the upright axis.",
+    "plain": ["profile of my vase", "draw the bottle shape", "side outline to spin", "shape of a wine glass"],
+    "technical": ["lathe profile"],
+    "related": ["Lathe3D.segments"],
+    "example": "<Lathe3D points={[[0.1, -1], [0.7, -0.4], [0.3, 1]]} />"
+  },
+  {
+    "name": "Lathe3D.segments",
+    "kind": "setting",
+    "one_line": "How many slices go around the spun shape.",
+    "plain": ["vase looks faceted", "rounder bottle", "low poly vase look", "smoother spun shape"],
+    "technical": ["radial slices"],
+    "related": ["Lathe3D.points"],
+    "example": "<Lathe3D points={[[0.1, -0.5], [0.6, 0], [0.3, 0.5]]} segments={64} />"
+  },
+  {
+    "name": "Lathe3D.phiStart",
+    "kind": "setting",
+    "one_line": "Angle at which the spin starts.",
+    "plain": ["rotate the opening", "where the cut starts", "turn the missing slice", "start angle of spin"],
+    "technical": ["lathe start angle"],
+    "related": ["Lathe3D.phiLength"],
+    "example": "<Lathe3D points={[[0.1, -0.5], [0.6, 0], [0.3, 0.5]]} phiStart={1.57} phiLength={4.7} />"
+  },
+  {
+    "name": "Lathe3D.phiLength",
+    "kind": "setting",
+    "one_line": "How far around the profile is spun; less than a full turn leaves it open.",
+    "plain": ["cut away half the vase", "open slice of shape", "see inside the bottle", "partial spin"],
+    "technical": ["lathe sweep angle"],
+    "related": ["Lathe3D.phiStart"],
+    "example": "<Lathe3D points={[[0.1, -0.5], [0.6, 0], [0.3, 0.5]]} phiLength={4.7} />"
+  },
+  {
+    "name": "Lathe3D.colors",
+    "kind": "setting",
+    "one_line": "Colours per profile ring or per vertex.",
+    "plain": ["striped vase", "colour bands on bottle", "two colour spun shape", "gradient up the vase"],
+    "technical": ["ring colours"],
+    "related": ["Lathe3D.points"],
+    "example": "<Lathe3D points={[[0.1, -0.5], [0.6, 0], [0.3, 0.5]]} colors={[\"#f97316\", \"#38bdf8\", \"#f97316\"]} />"
+  },
+  {
+    "name": "Light.type",
+    "kind": "setting",
+    "one_line": "The kind of light: directional, point, spot, ambient, hemisphere or rectArea.",
+    "plain": ["sun or lamp or spotlight", "pick kind of lamp", "softbox instead of a bulb", "light from everywhere"],
+    "technical": ["lamp kind", "rect area light"],
+    "related": ["Light.angle", "Light.width"],
+    "example": "<Light type=\"rectArea\" width={3} height={1} position={[0, 2, 3]} />"
+  },
+  {
+    "name": "Light.color",
+    "kind": "setting",
+    "one_line": "Colour of the light.",
+    "plain": ["coloured lamp", "warmer lighting", "blue rim glow on edges", "change the lamp tint"],
+    "technical": ["light colour", "colour temperature"],
+    "related": ["Light.groundColor"],
+    "example": "<Light type=\"point\" color=\"#38bdf8\" intensity={15} position={[-3, 2, -2]} />"
+  },
+  {
+    "name": "Light.groundColor",
+    "kind": "setting",
+    "one_line": "Colour coming from below in a hemisphere light.",
+    "plain": ["bounce light from the floor", "different colour from below", "sky and ground colours", "warm light under the object"],
+    "technical": ["hemisphere ground colour"],
+    "related": ["Light.color", "Light.type"],
+    "example": "<Light type=\"hemisphere\" color=\"#bfdbfe\" groundColor=\"#78350f\" />"
+  },
+  {
+    "name": "Light.intensity",
+    "kind": "setting",
+    "one_line": "Brightness of the light; point and spot lights fall off with distance squared and need large values.",
+    "plain": ["brighter lamp", "dimmer lamp", "lamp does nothing", "light is blowing out"],
+    "technical": ["brightness of a lamp"],
+    "related": ["Scene3D.exposure", "Light.distance"],
+    "example": "<Light type=\"point\" intensity={16} position={[3, 3, 2]} />"
+  },
+  {
+    "name": "Light.position",
+    "kind": "setting",
+    "one_line": "Where the light is; a directional light shines from there toward target.",
+    "plain": ["move the lamp", "light from the left", "light from behind", "change shadow direction"],
+    "technical": ["lamp placement", "key light angle"],
+    "related": ["Light.target"],
+    "example": "<Light type=\"directional\" position={[4, 7, 4]} />"
+  },
+  {
+    "name": "Light.target",
+    "kind": "setting",
+    "one_line": "The point the light aims at.",
+    "plain": ["aim the spotlight", "point lamp at product", "steer the beam", "where the light faces"],
+    "technical": ["aim point of lamp"],
+    "related": ["Light.position"],
+    "example": "<Light type=\"spot\" position={[2, 4, 2]} target={[0, 0.5, 0]} intensity={30} />"
+  },
+  {
+    "name": "Light.angle",
+    "kind": "setting",
+    "one_line": "Spot light opening, degrees from the axis to the edge, default 30.",
+    "plain": ["wider spotlight beam", "narrower spotlight beam", "size of light circle", "tight stage spot"],
+    "technical": ["spot cone angle"],
+    "related": ["Light.penumbra", "Light.cone"],
+    "example": "<Light type=\"spot\" angle={20} intensity={30} />"
+  },
+  {
+    "name": "Light.cone",
+    "kind": "setting",
+    "one_line": "Another name for angle on a spot light.",
+    "plain": ["spotlight cone size", "how wide the beam spreads", "open up the beam", "cone of the lamp"],
+    "technical": ["cone angle alias"],
+    "related": ["Light.angle"],
+    "example": "<Light type=\"spot\" cone={20} intensity={30} />"
+  },
+  {
+    "name": "Light.penumbra",
+    "kind": "setting",
+    "one_line": "Share of a spot cone that fades out: 0 is a hard edge, unset is 0.2.",
+    "plain": ["soft edge of spotlight", "hard edged light circle", "spotlight fades at rim", "blurry spot border"],
+    "technical": ["penumbra", "spot falloff edge"],
+    "related": ["Light.angle"],
+    "example": "<Light type=\"spot\" penumbra={0.8} intensity={30} />"
+  },
+  {
+    "name": "Light.distance",
+    "kind": "setting",
+    "one_line": "Range at which a point or spot light fades to nothing.",
+    "plain": ["lamp reaches too far", "limit how far light goes", "keep light local", "stop light hitting background"],
+    "technical": ["light range cutoff"],
+    "related": ["Light.intensity"],
+    "example": "<Light type=\"point\" distance={6} intensity={16} />"
+  },
+  {
+    "name": "Light.width",
+    "kind": "setting",
+    "one_line": "Width of a rectArea softbox in world units, default 1.",
+    "plain": ["wider softbox", "long strip highlight", "broad soft light", "narrow strip light"],
+    "technical": ["area light width"],
+    "related": ["Light.height"],
+    "example": "<Light type=\"rectArea\" width={4} height={0.6} position={[0, 2.4, 3]} />"
+  },
+  {
+    "name": "Light.height",
+    "kind": "setting",
+    "one_line": "Height of a rectArea softbox in world units, default 1.",
+    "plain": ["taller softbox", "tall strip reflection", "bigger studio panel", "shape of the light panel"],
+    "technical": ["area light height"],
+    "related": ["Light.width"],
+    "example": "<Light type=\"rectArea\" width={1} height={3} position={[2, 1, 3]} />"
+  },
+  {
+    "name": "Light.castShadow",
+    "kind": "setting",
+    "one_line": "Whether this light casts shadows when Scene3D.shadows is on.",
+    "plain": ["only one light makes shadows", "too many shadows", "turn off lamp shadow", "fill light without shadow"],
+    "technical": ["per light shadows"],
+    "related": ["Scene3D.shadows"],
+    "example": "<Light type=\"point\" castShadow={false} />"
+  },
+  {
+    "name": "Light.shadowMapSize",
+    "kind": "setting",
+    "one_line": "Resolution of this light shadow map, 64 to 4096.",
+    "plain": ["shadow edges look blocky", "sharper cast shadows", "pixelated shadow outline", "shadow detail level"],
+    "technical": ["shadow map resolution"],
+    "related": ["Light.shadowSoftness", "Light.shadowBounds"],
+    "example": "<Light type=\"directional\" shadowMapSize={4096} />"
+  },
+  {
+    "name": "Light.shadowSoftness",
+    "kind": "setting",
+    "one_line": "Blurs the edge of this light shadows, default 1.",
+    "plain": ["softer cast shadows", "harder cast shadows", "shadow edge too crisp", "gentle shadow border"],
+    "technical": ["pcf softness"],
+    "related": ["Light.shadowRadius"],
+    "example": "<Light type=\"directional\" shadowSoftness={2.5} />"
+  },
+  {
+    "name": "Light.shadowStrength",
+    "kind": "setting",
+    "one_line": "How dark this light shadows are, 0 to 1.",
+    "plain": ["shadows too black", "lighter cast shadows", "faint real shadows", "deeper shadows"],
+    "technical": ["shadow strength"],
+    "related": ["Light.intensity"],
+    "example": "<Light type=\"directional\" shadowStrength={0.6} />"
+  },
+  {
+    "name": "Light.shadowRadius",
+    "kind": "setting",
+    "one_line": "Above 0, shadows soften the further they are from what casts them.",
+    "plain": ["shadow blurs with distance", "crisp contact soft far edge", "sharp near feet soft far", "natural shadow falloff"],
+    "technical": ["pcss", "variable penumbra"],
+    "related": ["Light.shadowSoftness"],
+    "example": "<Light type=\"directional\" shadowRadius={0.15} />"
+  },
+  {
+    "name": "Light.shadowBias",
+    "kind": "setting",
+    "one_line": "Offset that stops a surface shadowing itself; unset picks one.",
+    "plain": ["stripes on surfaces from shadows", "shadow detached from object", "speckled shadow noise", "moire on the floor"],
+    "technical": ["shadow bias", "shadow acne"],
+    "related": ["Light.shadowMapSize"],
+    "example": "<Light type=\"directional\" shadowBias={0.002} />"
+  },
+  {
+    "name": "Light.shadowBounds",
+    "kind": "setting",
+    "one_line": "World radius the shadow map covers.",
+    "plain": ["shadows get cut off", "shadows missing on big floor", "shadow area too small", "large scene loses shadows"],
+    "technical": ["shadow frustum radius"],
+    "related": ["Light.shadowMapSize"],
+    "example": "<Light type=\"directional\" shadowBounds={20} />"
+  },
+  {
+    "name": "Line3D.points",
+    "kind": "setting",
+    "one_line": "The points the 3D line passes through.",
+    "plain": ["path of the line", "route through 3d space", "connect places with a line", "draw a flight route"],
+    "technical": ["polyline points"],
+    "related": ["catmullRom3", "Line3D.width"],
+    "example": "<Line3D points={[[-1, 0, 0], [0, 1, 0], [1, 0, 0]]} />"
+  },
+  {
+    "name": "Line3D.width",
+    "kind": "setting",
+    "one_line": "Thickness of the 3D line in world units.",
+    "plain": ["thicker 3d line", "thinner 3d line", "line is hard to see", "bold route stroke"],
+    "technical": ["ribbon width"],
+    "related": ["Line3D.points"],
+    "example": "<Line3D points={[[-1, 0, 0], [1, 0, 0]]} width={0.08} />"
+  },
+  {
+    "name": "Line3D.draw",
+    "kind": "setting",
+    "one_line": "Shows part of the line by length: p, or [from, to] from 0 to 1.",
+    "plain": ["grow a stroke in space", "reveal the route", "animated path trace", "wipe on a 3d line"],
+    "technical": ["line path trim"],
+    "related": ["Tube3D.draw"],
+    "example": "<Line3D points={[[-1, 0, 0], [1, 0, 0]]} draw={0.5} />"
+  },
+  {
+    "name": "LineSegments3D.segments",
+    "kind": "setting",
+    "one_line": "A list of separate [start, end] pairs drawn as one object.",
+    "plain": ["many separate short lines", "tick marks in 3d", "rays from a centre", "wire diagram lines"],
+    "technical": ["line segment list"],
+    "related": ["Line3D"],
+    "example": "<LineSegments3D segments={[[[0, 0, 0], [1, 1, 0]], [[0, 0, 0], [-1, 1, 0]]]} />"
+  },
+  {
+    "name": "LineSegments3D.width",
+    "kind": "setting",
+    "one_line": "Thickness of every segment in world units, default 0.05.",
+    "plain": ["thicker tick marks", "thinner ray lines", "weight of wire lines", "segment lines too fine"],
+    "technical": ["segment line width"],
+    "related": ["LineSegments3D.segments"],
+    "example": "<LineSegments3D segments={[[[-1, 0, 0], [1, 0, 0]]]} width={0.02} />"
+  },
+  {
+    "name": "Mesh.geometry",
+    "kind": "setting",
+    "one_line": "Built-in shape: box, sphere, torus, plane, cylinder and others.",
+    "plain": ["pick a basic shape", "cube sphere or donut", "change the primitive", "which solid to draw"],
+    "technical": ["primitive type"],
+    "related": ["Mesh.args", "Mesh.src"],
+    "example": "<Mesh geometry=\"torusKnot\" />"
+  },
+  {
+    "name": "Mesh.args",
+    "kind": "setting",
+    "one_line": "Dimensions of the built-in shape; their meaning depends on geometry.",
+    "plain": ["size of the box", "radius of the sphere", "thickness of the donut", "dimensions of the shape"],
+    "technical": ["geometry arguments"],
+    "related": ["Mesh.geometry", "Mesh.scale"],
+    "example": "<Mesh geometry=\"box\" args={[2, 0.4, 1]} />"
+  },
+  {
+    "name": "Mesh.src",
+    "kind": "setting",
+    "one_line": "A model file to load: glTF, GLB, OBJ, STL or PLY.",
+    "plain": ["load my model file", "import a glb", "show my blender export", "use a downloaded model"],
+    "technical": ["gltf import", "model source"],
+    "related": ["Mesh.animation", "useModelInfo"],
+    "example": "<Mesh src=\"assets/model.glb\" />"
+  },
+  {
+    "name": "Mesh.variant",
+    "kind": "setting",
+    "one_line": "Picks a material variant stored in the model file, by name or number.",
+    "plain": ["switch product colour option", "show the red version", "colourway from the file", "swap model finish"],
+    "technical": ["material variants", "khr_materials_variants"],
+    "related": ["Mesh.materialOverrides", "useModelInfo"],
+    "example": "<Mesh src=\"assets/shoe.glb\" variant=\"Red\" />"
+  },
+  {
+    "name": "Mesh.lights",
+    "kind": "setting",
+    "one_line": "Adds the lights saved inside the model file; a number scales them.",
+    "plain": ["use lights from my file", "blender lights missing", "keep scene lighting from model", "imported lamps too bright"],
+    "technical": ["punctual lights", "khr_lights_punctual"],
+    "related": ["Light", "Mesh.src"],
+    "example": "<Mesh src=\"assets/set.glb\" lights={0.01} />"
+  },
+  {
+    "name": "Mesh.materialOverrides",
+    "kind": "setting",
+    "one_line": "Restyles single parts of a model, keyed by material, mesh, node name or part index.",
+    "plain": ["recolour one part of model", "change just the screen", "different finish per part", "edit a part of import"],
+    "technical": ["material override"],
+    "related": ["Mesh.material", "Mesh.nodeOverrides", "useModelInfo"],
+    "example": "<Mesh src=\"assets/laptop.glb\" materialOverrides={{ Screen: { color: \"#00ff88\" } }} />"
+  },
+  {
+    "name": "Mesh.nodeOverrides",
+    "kind": "setting",
+    "one_line": "Moves single parts of a model by giving each named node a matrix.",
+    "plain": ["open the laptop lid", "move one part of model", "turn a wheel separately", "pose a single piece"],
+    "technical": ["node transform override"],
+    "related": ["Mesh.materialOverrides", "composeMatrix"],
+    "example": "<Mesh src=\"assets/laptop.glb\" nodeOverrides={{ Lid: composeMatrix({ rotation: [-90, 0, 0] }) }} />"
+  },
+  {
+    "name": "Mesh.colors",
+    "kind": "setting",
+    "one_line": "One colour per vertex of the shape or model.",
+    "plain": ["colour corners of a primitive", "gradient over the model", "paint vertices", "rainbow across the solid"],
+    "technical": ["per vertex colour"],
+    "related": ["material.emissiveFromColor"],
+    "example": "<Mesh geometry=\"box\" colors={[\"#f00\", \"#0f0\", \"#00f\"]} />"
+  },
+  {
+    "name": "Mesh.animation",
+    "kind": "setting",
+    "one_line": "Which animation clip of the model to play, by name or number.",
+    "plain": ["play the walk cycle", "start model animation", "pick an animation clip", "character is not moving"],
+    "technical": ["gltf clip", "skeletal animation"],
+    "related": ["Mesh.animationTime", "useModelInfo"],
+    "example": "<Mesh src=\"assets/hero.glb\" animation=\"Walk\" animationTime={() => frame() / 30} />"
+  },
+  {
+    "name": "Mesh.animationTime",
+    "kind": "setting",
+    "one_line": "Seconds into the clip; make it follow the frame to play.",
+    "plain": ["scrub the model animation", "freeze a pose", "play animation slower", "drive the clip by frame"],
+    "technical": ["clip time"],
+    "related": ["Mesh.animation", "Mesh.animationLoop"],
+    "example": "<Mesh src=\"assets/hero.glb\" animationTime={() => frame() / 30} />"
+  },
+  {
+    "name": "Mesh.animationLoop",
+    "kind": "setting",
+    "one_line": "Whether the clip repeats (default) or holds its first and last pose.",
+    "plain": ["repeat the model animation", "stop at last pose", "play the clip once", "animation restarts too soon"],
+    "technical": ["animation repeat"],
+    "related": ["Mesh.animationTime"],
+    "example": "<Mesh src=\"assets/hero.glb\" animationTime={() => frame() / 30} animationLoop={false} />"
+  },
+  {
+    "name": "Mesh.animations",
+    "kind": "setting",
+    "one_line": "Plays several clips at once with weights, to crossfade or layer them.",
+    "plain": ["blend walk into run", "wave while walking", "crossfade two moves", "mix animation clips"],
+    "technical": ["animation blending", "additive layer"],
+    "related": ["Mesh.animation", "useModelInfo"],
+    "example": "<Mesh src=\"assets/hero.glb\" animations={[{ clip: \"Walk\", time: 0.5, weight: 1 }]} />"
+  },
+  {
+    "name": "Mesh.morphWeights",
+    "kind": "setting",
+    "one_line": "Blends a model file's saved face and body shapes, such as smile or blink.",
+    "plain": ["make character smile", "make character blink", "talking face", "change facial expression"],
+    "technical": ["morph targets", "blendshapes", "shape keys"],
+    "related": ["useModelInfo", "Mesh.src"],
+    "example": "<Mesh src=\"face.glb\" morphWeights={{ smile: 0.8 }} />"
+  },
+  {
+    "name": "Points3D.positions",
+    "kind": "setting",
+    "one_line": "Where each point of the cloud is.",
+    "plain": ["where the dots go", "place my data points", "shape of particle cloud", "scatter plot in 3d"],
+    "technical": ["point cloud positions"],
+    "related": ["curlNoise3D", "Points3D.colors"],
+    "example": "<Points3D positions={[[0, 0, 0], [1, 1, 0], [-1, 0.5, 0]]} />"
+  },
+  {
+    "name": "Points3D.size",
+    "kind": "setting",
+    "one_line": "Size of every point: world units, or pixels without sizeAttenuation.",
+    "plain": ["bigger dots in 3d", "smaller dots in 3d", "particles barely visible", "size of each point"],
+    "technical": ["point size"],
+    "related": ["Points3D.sizes", "Points3D.sizeAttenuation"],
+    "example": "<Points3D positions={[[0, 0, 0], [1, 0, 0]]} size={0.2} />"
+  },
+  {
+    "name": "Points3D.sizes",
+    "kind": "setting",
+    "one_line": "A separate size for each point.",
+    "plain": ["dots of different sizes", "bubble chart in 3d", "random particle sizes", "size from my data"],
+    "technical": ["per point size"],
+    "related": ["Points3D.size"],
+    "example": "<Points3D positions={[[0, 0, 0], [1, 0, 0]]} sizes={[0.1, 0.3]} />"
+  },
+  {
+    "name": "Points3D.colors",
+    "kind": "setting",
+    "one_line": "A separate colour for each point.",
+    "plain": ["dots of different colours", "colour from my data", "multicolour particles", "rainbow star field"],
+    "technical": ["per point colour"],
+    "related": ["Points3D.color"],
+    "example": "<Points3D positions={[[0, 0, 0], [1, 0, 0]]} colors={[\"#f00\", \"#0ff\"]} />"
+  },
+  {
+    "name": "Points3D.map",
+    "kind": "setting",
+    "one_line": "A picture drawn on each point in place of the soft disc.",
+    "plain": ["use a picture as particle", "star shaped dots", "custom particle sprite", "emoji as 3d particles"],
+    "technical": ["point sprite texture"],
+    "related": ["Sprite3D"],
+    "example": "<Points3D positions={[[0, 0, 0], [1, 0, 0]]} map=\"assets/star.png\" />"
+  },
+  {
+    "name": "Points3D.blending",
+    "kind": "setting",
+    "one_line": "\"normal\" covers what is behind; \"additive\" adds light, so overlaps glow.",
+    "plain": ["glowing point cloud overlap", "point cloud brighten what is behind", "light like point cloud", "mix point cloud with background"],
+    "technical": ["point cloud additive blending"],
+    "related": ["Points3D"],
+    "example": "<Points3D positions={[[0, 0, 0], [1, 0, 0]]} blending=\"additive\" />"
+  },
+  {
+    "name": "Points3D.sizeAttenuation",
+    "kind": "setting",
+    "one_line": "Whether size shrinks with distance (true) or is fixed in pixels (false).",
+    "plain": ["keep point cloud same size", "point cloud shrinks far away", "fixed pixel size point cloud", "ignore distance for point cloud"],
+    "technical": ["point cloud size attenuation"],
+    "related": ["Points3D"],
+    "example": "<Points3D positions={[[0, 0, 0], [1, 0, 0]]} sizeAttenuation={false} size={12} />"
+  },
+  {
+    "name": "Sprite3D.blending",
+    "kind": "setting",
+    "one_line": "\"normal\" covers what is behind; \"additive\" adds light, so overlaps glow.",
+    "plain": ["glowing billboard overlap", "billboard brighten what is behind", "light like billboard", "mix billboard with background"],
+    "technical": ["billboard additive blending"],
+    "related": ["Sprite3D"],
+    "example": "<Sprite3D blending=\"additive\" />"
+  },
+  {
+    "name": "Sprite3D.sizeAttenuation",
+    "kind": "setting",
+    "one_line": "Whether size shrinks with distance (true) or is fixed in pixels (false).",
+    "plain": ["keep billboard same size", "billboard shrinks far away", "fixed pixel size billboard", "ignore distance for billboard"],
+    "technical": ["billboard size attenuation"],
+    "related": ["Sprite3D"],
+    "example": "<Sprite3D sizeAttenuation={false} size={12} />"
+  },
+  {
+    "name": "Sprite3D.size",
+    "kind": "setting",
+    "one_line": "Size of the card: one number or [width, height].",
+    "plain": ["bigger floating picture", "smaller floating icon", "size of the billboard", "stretch the floating card"],
+    "technical": ["billboard size"],
+    "related": ["Sprite3D.scale"],
+    "example": "<Sprite3D size={[2, 1]} />"
+  },
+  {
+    "name": "Sprite3D.center",
+    "kind": "setting",
+    "one_line": "Which point of the card sits at position, each 0 to 1, default the middle.",
+    "plain": ["anchor label at its bottom", "pin card by its corner", "offset the floating picture", "shift billboard off its point"],
+    "technical": ["anchor point", "pivot"],
+    "related": ["Sprite3D.position"],
+    "example": "<Sprite3D center={[0.5, 0]} />"
+  },
+  {
+    "name": "Sprite3D.map",
+    "kind": "setting",
+    "one_line": "The picture shown on the card.",
+    "plain": ["put an icon in 3d", "picture that faces camera", "floating logo in the scene", "image on a billboard"],
+    "technical": ["sprite texture"],
+    "related": ["spriteFrame", "svgTexture"],
+    "example": "<Sprite3D map=\"assets/icon.png\" />"
+  },
+  {
+    "name": "Sprite3D.depthTest",
+    "kind": "setting",
+    "one_line": "Whether nearer objects can hide the card; false draws it on top.",
+    "plain": ["label always visible", "card hidden behind object", "show icon on top", "draw over everything"],
+    "technical": ["depth test"],
+    "related": ["Sprite3D.position"],
+    "example": "<Sprite3D depthTest={false} />"
+  },
+  {
+    "name": "Polygon3D.points",
+    "kind": "setting",
+    "one_line": "The outline of the flat shape as [x, y] points.",
+    "plain": ["draw a flat shape", "star or arrow outline", "custom flat panel", "corners of the polygon"],
+    "technical": ["polygon outline", "ear clipping"],
+    "related": ["Extrude3D.contours"],
+    "example": "<Polygon3D points={[[0, 0], [1, 0], [1, 1], [0, 1]]} />"
+  },
+  {
+    "name": "Reflector3D.width",
+    "kind": "setting",
+    "one_line": "Width of the mirror plane, default 10.",
+    "plain": ["wider reflective floor", "narrow mirror strip", "mirror does not reach sideways", "size of mirror sideways"],
+    "technical": ["mirror width"],
+    "related": ["Reflector3D.depth"],
+    "example": "<Reflector3D width={6} />"
+  },
+  {
+    "name": "Reflector3D.depth",
+    "kind": "setting",
+    "one_line": "Front to back length of the mirror plane, default 10.",
+    "plain": ["longer reflective floor", "mirror floor ends too soon", "shorten the mirror", "mirror front to back"],
+    "technical": ["mirror depth"],
+    "related": ["Reflector3D.width"],
+    "example": "<Reflector3D depth={6} />"
+  },
+  {
+    "name": "Reflector3D.reflectivity",
+    "kind": "setting",
+    "one_line": "How strong the mirror image is, default 0.6; 0 turns it off.",
+    "plain": ["stronger floor reflection", "subtle floor reflection", "product reflected in floor", "less mirror like floor"],
+    "technical": ["mirror reflectivity"],
+    "related": ["Reflector3D.fresnel", "Reflector3D.roughness"],
+    "example": "<Reflector3D reflectivity={0.3} />"
+  },
+  {
+    "name": "Reflector3D.fresnel",
+    "kind": "setting",
+    "one_line": "Extra reflection at glancing angles, default 0.5.",
+    "plain": ["reflective at low angles", "wet floor at distance", "edge of floor shines", "reflection depends on angle"],
+    "technical": ["fresnel"],
+    "related": ["Reflector3D.reflectivity"],
+    "example": "<Reflector3D fresnel={1} />"
+  },
+  {
+    "name": "Reflector3D.roughness",
+    "kind": "setting",
+    "one_line": "Blurs the mirror image, 0 is sharp.",
+    "plain": ["blurry floor reflection", "frosted mirror floor", "soft glossy floor", "reflection too crisp"],
+    "technical": ["glossy reflection"],
+    "related": ["Reflector3D.reflectivity"],
+    "example": "<Reflector3D roughness={0.4} />"
+  },
+  {
+    "name": "Ring3D.innerRadius",
+    "kind": "setting",
+    "one_line": "Radius of the hole.",
+    "plain": ["bigger hole in ring", "smaller hole in ring", "thickness of flat ring", "turn ring into disc"],
+    "technical": ["inner radius"],
+    "related": ["Ring3D.outerRadius"],
+    "example": "<Ring3D innerRadius={0.8} />"
+  },
+  {
+    "name": "Ring3D.outerRadius",
+    "kind": "setting",
+    "one_line": "Radius of the outer edge.",
+    "plain": ["bigger flat ring", "wider disc outline", "size of the circle band", "orbit ring size"],
+    "technical": ["outer radius"],
+    "related": ["Ring3D.innerRadius"],
+    "example": "<Ring3D outerRadius={1.6} />"
+  },
+  {
+    "name": "Ring3D.segments",
+    "kind": "setting",
+    "one_line": "How many slices go around the ring.",
+    "plain": ["ring looks like polygon", "smoother circle edge", "hexagon shaped ring", "roundness of the ring"],
+    "technical": ["ring segments"],
+    "related": ["Ring3D.outerRadius"],
+    "example": "<Ring3D segments={96} />"
+  },
+  {
+    "name": "Sdf3D.node",
+    "kind": "setting",
+    "one_line": "The shape tree built with sdf functions.",
+    "plain": ["describe the blob shape", "melt shapes together here", "which solids to combine", "build a sculpted form"],
+    "technical": ["signed distance field"],
+    "related": ["sdf.union", "sdf.sphere"],
+    "example": "<Sdf3D node={sdf.union([sdf.sphere(1), sdf.box(1.2)], { smooth: 0.3 })} />"
+  },
+  {
+    "name": "Sdf3D.resolution",
+    "kind": "setting",
+    "one_line": "Grid cells used to turn the field into triangles, 8 to 160, default 64.",
+    "plain": ["blob looks lumpy", "smoother merged shape", "blob renders too slow", "detail of sculpted shape"],
+    "technical": ["surface nets resolution"],
+    "related": ["Sdf3D.bounds"],
+    "example": "<Sdf3D node={sdf.sphere(1)} resolution={96} />"
+  },
+  {
+    "name": "Sdf3D.bounds",
+    "kind": "setting",
+    "one_line": "The box the field is sampled in, [min, max]; fitted to the shape when omitted.",
+    "plain": ["blob is cut off", "limit the sculpting area", "moving blob changes detail", "box around the blob"],
+    "technical": ["sampling bounds"],
+    "related": ["Sdf3D.resolution"],
+    "example": "<Sdf3D node={sdf.sphere(1)} bounds={[[-2, -2, -2], [2, 2, 2]]} />"
+  },
+  {
+    "name": "Surface3D.fn",
+    "kind": "setting",
+    "one_line": "Function (u, v) giving each point of the surface; it may read frame().",
+    "plain": ["surface from a formula", "wavy animated sheet", "plot a math function", "rippling terrain shape"],
+    "technical": ["parametric function", "displacement"],
+    "related": ["Surface3D.u", "Surface3D.steps"],
+    "example": "<Surface3D fn={(u, v) => [u, Math.sin(u * 3) * 0.2, v]} />"
+  },
+  {
+    "name": "Surface3D.u",
+    "kind": "setting",
+    "one_line": "Range of the first parameter, [from, to].",
+    "plain": ["range along first direction", "extend the plotted surface", "u start and end", "width of the graph domain"],
+    "technical": ["u parameter range"],
+    "related": ["Surface3D.v"],
+    "example": "<Surface3D fn={(u, v) => [u, Math.sin(u) * Math.cos(v), v]} u={[-2, 2]} />"
+  },
+  {
+    "name": "Surface3D.v",
+    "kind": "setting",
+    "one_line": "Range of the second parameter, [from, to].",
+    "plain": ["range along second direction", "deepen the plotted surface", "v start and end", "depth of the graph domain"],
+    "technical": ["v parameter range"],
+    "related": ["Surface3D.u"],
+    "example": "<Surface3D fn={(u, v) => [u, Math.sin(u) * Math.cos(v), v]} v={[-2, 2]} />"
+  },
+  {
+    "name": "Surface3D.steps",
+    "kind": "setting",
+    "one_line": "How finely the surface is sampled.",
+    "plain": ["surface looks jagged", "smoother plotted surface", "finer terrain grid", "low poly terrain look"],
+    "technical": ["tessellation steps"],
+    "related": ["Surface3D.fn"],
+    "example": "<Surface3D fn={(u, v) => [u, Math.sin(u) * Math.cos(v), v]} steps={96} />"
+  },
+  {
+    "name": "Surface3D.colorBy",
+    "kind": "setting",
+    "one_line": "\"height\" colours the surface by how high each point is; \"none\" does not.",
+    "plain": ["colour by height", "terrain height colours", "heatmap on the surface", "low dark high bright"],
+    "technical": ["height colouring"],
+    "related": ["material.color"],
+    "example": "<Surface3D fn={(u, v) => [u, Math.sin(u) * Math.cos(v), v]} colorBy=\"height\" />"
+  },
+  {
+    "name": "Text3D.size",
+    "kind": "setting",
+    "one_line": "Height of the 3D letters in world units, default 1.",
+    "plain": ["bigger 3d letters", "smaller 3d letters", "3d title too large", "letter height in 3d"],
+    "technical": ["cap size"],
+    "related": ["Text3D.depth"],
+    "example": "<Text3D size={1.6}>HELLO</Text3D>"
+  },
+  {
+    "name": "Text3D.depth",
+    "kind": "setting",
+    "one_line": "How thick the letters are, default 0.2.",
+    "plain": ["thicker 3d letters", "flat 3d letters", "chunky block letters", "thickness of the title"],
+    "technical": ["letter extrusion depth"],
+    "related": ["Text3D.bevelSize"],
+    "example": "<Text3D depth={0.5}>HELLO</Text3D>"
+  },
+  {
+    "name": "Text3D.bevelSize",
+    "kind": "setting",
+    "one_line": "Rounds the edges of the letters.",
+    "plain": ["rounded letter edges", "shiny edge on letters", "premium 3d title edges", "letters look too sharp"],
+    "technical": ["letter bevel size"],
+    "related": ["Text3D.bevelSegments"],
+    "example": "<Text3D bevelSize={0.03}>HELLO</Text3D>"
+  },
+  {
+    "name": "Text3D.bevelSegments",
+    "kind": "setting",
+    "one_line": "Steps across the letter bevel.",
+    "plain": ["smoother letter edge", "chiselled letter edge", "letter bevel looks faceted", "roundness of letter edges"],
+    "technical": ["letter bevel segments"],
+    "related": ["Text3D.bevelSize"],
+    "example": "<Text3D bevelSize={0.03} bevelSegments={4}>HELLO</Text3D>"
+  },
+  {
+    "name": "Text3D.lineHeight",
+    "kind": "setting",
+    "one_line": "Distance between lines of 3D text, default 1.25.",
+    "plain": ["space between title lines", "lines of 3d overlap", "tighter 3d line spacing", "looser 3d line spacing"],
+    "technical": ["leading"],
+    "related": ["Text3D.align"],
+    "example": "<Text3D lineHeight={1.1}>HELLO</Text3D>"
+  },
+  {
+    "name": "Text3D.align",
+    "kind": "setting",
+    "one_line": "\"left\", \"center\" or \"right\" for multi-line 3D text.",
+    "plain": ["centre the 3d title", "left align 3d words", "right align 3d words", "line up 3d lines"],
+    "technical": ["text alignment"],
+    "related": ["Text3D.lineHeight"],
+    "example": "<Text3D align=\"left\">HELLO</Text3D>"
+  },
+  {
+    "name": "Text3D.font",
+    "kind": "setting",
+    "one_line": "A font for the 3D letters.",
+    "plain": ["change 3d typeface", "different letters style in 3d", "pick font for title", "3d title looks generic"],
+    "technical": ["typeface", "font option"],
+    "related": ["Text3D.fontFamily", "Text3D.fontPath"],
+    "example": "<Text3D fontFamily=\"Inter\">HELLO</Text3D>"
+  },
+  {
+    "name": "Text3D.fontFamily",
+    "kind": "setting",
+    "one_line": "A registered or bundled font family by name.",
+    "plain": ["use font by name", "brand font in 3d", "bundled font for title", "switch 3d font family"],
+    "technical": ["font family"],
+    "related": ["Text3D.fontWeight"],
+    "example": "<Text3D fontFamily=\"Inter\">HELLO</Text3D>"
+  },
+  {
+    "name": "Text3D.fontWeight",
+    "kind": "setting",
+    "one_line": "Boldness, default 700; also moves a variable font weight axis.",
+    "plain": ["bolder 3d letters", "lighter 3d letters", "heavier title strokes", "thin 3d typography"],
+    "technical": ["font weight", "variable axis"],
+    "related": ["Text3D.fontFamily"],
+    "example": "<Text3D fontWeight={900}>HELLO</Text3D>"
+  },
+  {
+    "name": "Text3D.fontPath",
+    "kind": "setting",
+    "one_line": "A TTF or OTF file on disk for the letters.",
+    "plain": ["use my font file", "load a ttf for 3d", "custom otf title", "font from a folder"],
+    "technical": ["font file path"],
+    "related": ["Text3D.fontSrc"],
+    "example": "<Text3D fontPath=\"assets/brand.ttf\">HELLO</Text3D>"
+  },
+  {
+    "name": "Text3D.fontSrc",
+    "kind": "setting",
+    "one_line": "An imported or asset URL of a font file.",
+    "plain": ["imported font for 3d", "font from my assets", "bundled asset typeface", "font by url import"],
+    "technical": ["font asset source"],
+    "related": ["Text3D.fontPath"],
+    "example": "<Text3D fontSrc=\"assets/brand.ttf\">HELLO</Text3D>"
+  },
+  {
+    "name": "Text3D.fontData",
+    "kind": "setting",
+    "one_line": "The font given inline as base64 or a data URI.",
+    "plain": ["embed the font inline", "font without a file", "pass font as text", "font from generated data"],
+    "technical": ["base64 font data"],
+    "related": ["Text3D.fontPath"],
+    "example": "<Text3D fontData={brandFontBase64}>HELLO</Text3D>"
+  },
+  {
+    "name": "Text3D.letter",
+    "kind": "setting",
+    "one_line": "Moves, turns and scales each letter of a 3D text on its own.",
+    "plain": ["letters fly in one by one", "flipping 3d title", "wavy 3d words", "bouncing letters", "spin each letter"],
+    "technical": ["per-glyph animation", "per letter animation"],
+    "related": ["staggerDelays", "Text3D"],
+    "example": "<Text3D letter={(l) => ({ rotation: [0, Math.max(0, 90 - (frame() - l.index * 3) * 6), 0] })}>HELLO</Text3D>"
+  },
+  {
+    "name": "Tube3D.path",
+    "kind": "setting",
+    "one_line": "The points the tube is swept along.",
+    "plain": ["route the cable follows", "bend the pipe", "shape of the tube", "draw a 3d cord"],
+    "technical": ["sweep path"],
+    "related": ["catmullRom3", "cubicBezier3"],
+    "example": "<Tube3D radius={0.1} path={[[-1, 0, 0], [0, 1, 0], [1, 0, 0]]} />"
+  },
+  {
+    "name": "Tube3D.radius",
+    "kind": "setting",
+    "one_line": "Thickness of the tube: one number, or a list spread along its length.",
+    "plain": ["pointed tube", "tapered cable", "tail that thins out", "thick to thin line", "thicker pipe"],
+    "technical": ["radius profile", "sweep"],
+    "related": ["Tube3D.path"],
+    "example": "<Tube3D path={[[-1, 0, 0], [0, 1, 0], [1, 0, 0]]} radius={[0.2, 0.02]} caps />"
+  },
+  {
+    "name": "Tube3D.draw",
+    "kind": "setting",
+    "one_line": "Draws a 3D tube or line bit by bit along its length.",
+    "plain": ["tube grows bit by bit", "growing cable", "route reveal", "animated arrow trail"],
+    "technical": ["trim by length", "draw-on"],
+    "related": ["Line3D.draw", "Tube3D.caps"],
+    "example": "<Tube3D path={[[-1, 0, 0], [0, 1, 0], [1, 0, 0]]} radius={0.1} draw={0.5} />"
+  },
+  {
+    "name": "Tube3D.caps",
+    "kind": "setting",
+    "one_line": "Closes the open ends of the tube.",
+    "plain": ["close the pipe ends", "hollow ends are showing", "seal the cable tips", "solid ends on tube"],
+    "technical": ["end caps"],
+    "related": ["Tube3D.draw"],
+    "example": "<Tube3D path={[[-1, 0, 0], [0, 1, 0], [1, 0, 0]]} radius={0.1} caps />"
+  },
+  {
+    "name": "Tube3D.closed",
+    "kind": "setting",
+    "one_line": "Joins the end of the path back to its start.",
+    "plain": ["loop the tube around", "join both ends", "make a closed circuit", "knot without a gap"],
+    "technical": ["closed path"],
+    "related": ["Tube3D.path"],
+    "example": "<Tube3D path={[[-1, 0, 0], [0, 1, 0], [1, 0, 0]]} radius={0.1} closed />"
+  },
+  {
+    "name": "Tube3D.tubularSegments",
+    "kind": "setting",
+    "one_line": "Slices along the tube length.",
+    "plain": ["bends look angular", "smoother tube curves", "faceted along the length", "detail along the pipe"],
+    "technical": ["tubular segments"],
+    "related": ["Tube3D.radialSegments"],
+    "example": "<Tube3D path={[[-1, 0, 0], [0, 1, 0], [1, 0, 0]]} radius={0.1} tubularSegments={128} />"
+  },
+  {
+    "name": "Tube3D.radialSegments",
+    "kind": "setting",
+    "one_line": "Sides around the tube cross section.",
+    "plain": ["pipe looks square", "rounder tube section", "hexagonal rod look", "sides around the pipe"],
+    "technical": ["radial segments"],
+    "related": ["Tube3D.tubularSegments"],
+    "example": "<Tube3D path={[[-1, 0, 0], [0, 1, 0], [1, 0, 0]]} radius={0.1} radialSegments={24} />"
+  },
+  {
+    "name": "bloom.threshold",
+    "kind": "setting",
+    "one_line": "Brightness above which pixels glow.",
+    "plain": ["only brightest parts glow", "too much is glowing", "nothing glows", "what counts as bright"],
+    "technical": ["glow cutoff"],
+    "related": ["bloom.intensity", "material.emissiveIntensity"],
+    "example": "bloom={{ threshold: 1 }}"
+  },
+  {
+    "name": "bloom.intensity",
+    "kind": "setting",
+    "one_line": "How strong the glow is.",
+    "plain": ["stronger glow", "weaker glow", "glow is overpowering", "neon strength"],
+    "technical": ["glow strength"],
+    "related": ["bloom.threshold"],
+    "example": "bloom={{ intensity: 0.6 }}"
+  },
+  {
+    "name": "bloom.radius",
+    "kind": "setting",
+    "one_line": "How far the glow spreads, as a share of the picture height.",
+    "plain": ["wider glow halo", "tighter glow halo", "glow spreads too far", "size of the halo"],
+    "technical": ["glow spread"],
+    "related": ["bloom.intensity"],
+    "example": "bloom={{ radius: 0.03 }}"
+  },
+  {
+    "name": "dof.focusDistance",
+    "kind": "setting",
+    "one_line": "Distance from the camera that stays sharp.",
+    "plain": ["choose what is sharp", "focus on the product", "rack focus", "my subject is blurry"],
+    "technical": ["focus distance", "focal plane"],
+    "related": ["dof.aperture"],
+    "example": "dof={{ focusDistance: 5 }}"
+  },
+  {
+    "name": "dof.aperture",
+    "kind": "setting",
+    "one_line": "How quickly things blur away from the focus distance.",
+    "plain": ["more background blur", "less background blur", "shallower focus", "stronger lens blur"],
+    "technical": ["lens aperture"],
+    "related": ["dof.maxBlur", "Camera3D.fStop"],
+    "example": "dof={{ focusDistance: 5, aperture: 0.05 }}"
+  },
+  {
+    "name": "dof.maxBlur",
+    "kind": "setting",
+    "one_line": "Upper limit on the blur, 0 to 0.1.",
+    "plain": ["blur is too extreme", "cap the blur amount", "bigger soft circles", "limit how soft it gets"],
+    "technical": ["maximum blur radius", "bokeh size"],
+    "related": ["dof.aperture"],
+    "example": "dof={{ focusDistance: 5, maxBlur: 0.02 }}"
+  },
+  {
+    "name": "fog.type",
+    "kind": "setting",
+    "one_line": "\"linear\", \"exp2\" or \"height\" fog.",
+    "plain": ["kind of fog", "ground mist or haze", "fog that sits low", "even haze with distance"],
+    "technical": ["fog mode"],
+    "related": ["fog.density", "fog.near"],
+    "example": "fog={{ type: \"height\", density: 0.4 }}"
+  },
+  {
+    "name": "fog.color",
+    "kind": "setting",
+    "one_line": "Colour things fade into.",
+    "plain": ["colour of the mist", "blue haze", "match fog to background", "warm dusty air"],
+    "technical": ["fog colour"],
+    "related": ["Scene3D.background"],
+    "example": "fog={{ type: \"exp2\", density: 0.05, color: \"#0b1020\" }}"
+  },
+  {
+    "name": "fog.near",
+    "kind": "setting",
+    "one_line": "Distance where linear fog starts.",
+    "plain": ["fog starts too close", "clear around the subject", "where haze begins", "keep the front sharp"],
+    "technical": ["fog start distance"],
+    "related": ["fog.far"],
+    "example": "fog={{ type: \"linear\", far: 14, near: 4 }}"
+  },
+  {
+    "name": "fog.far",
+    "kind": "setting",
+    "one_line": "Distance where linear fog is total.",
+    "plain": ["where things vanish completely", "push the fog back", "fog ends here", "far end fully hidden"],
+    "technical": ["fog end distance"],
+    "related": ["fog.near"],
+    "example": "fog={{ type: \"linear\", near: 4, far: 14 }}"
+  },
+  {
+    "name": "fog.density",
+    "kind": "setting",
+    "one_line": "Thickness of exp2 or height fog.",
+    "plain": ["thicker mist", "thinner mist", "fog is too heavy", "barely any haze"],
+    "technical": ["haze thickness"],
+    "related": ["fog.type"],
+    "example": "fog={{ type: \"exp2\", density: 0.08 }}"
+  },
+  {
+    "name": "fog.baseY",
+    "kind": "setting",
+    "one_line": "Height at which height fog is measured from.",
+    "plain": ["raise the ground mist", "mist level", "where low fog sits", "fog below the object"],
+    "technical": ["fog base height"],
+    "related": ["fog.falloff"],
+    "example": "fog={{ type: \"height\", density: 0.4, baseY: 0 }}"
+  },
+  {
+    "name": "fog.falloff",
+    "kind": "setting",
+    "one_line": "How quickly height fog thins above baseY.",
+    "plain": ["mist thins going up", "keep fog near floor", "tall or shallow fog layer", "soft top of mist"],
+    "technical": ["fog height falloff"],
+    "related": ["fog.baseY"],
+    "example": "fog={{ type: \"height\", density: 0.4, falloff: 1.5 }}"
+  },
+  {
+    "name": "motionBlur.samples",
+    "kind": "setting",
+    "one_line": "In-between renders averaged per frame, 1 to 16, default 4.",
+    "plain": ["smoother motion smear", "smear shows separate copies", "motion blur renders slowly", "quality of the smear"],
+    "technical": ["subframe samples"],
+    "related": ["motionBlur.shutterAngle"],
+    "example": "motionBlur={{ samples: 8 }}"
+  },
+  {
+    "name": "motionBlur.shutterAngle",
+    "kind": "setting",
+    "one_line": "How long the shutter is open, 0 to 360 degrees, default 180.",
+    "plain": ["longer motion trails", "shorter motion trails", "more smear on movement", "crisper fast movement"],
+    "technical": ["shutter angle degrees"],
+    "related": ["motionBlur.samples"],
+    "example": "motionBlur={{ shutterAngle: 270 }}"
+  },
+  {
+    "name": "ssao.radius",
+    "kind": "setting",
+    "one_line": "World distance searched for nearby surfaces.",
+    "plain": ["wider crease shading", "tight contact darkening", "size of corner shadows", "soft shade spreads further"],
+    "technical": ["occlusion reach"],
+    "related": ["ssao.intensity"],
+    "example": "ssao={{ radius: 0.5 }}"
+  },
+  {
+    "name": "ssao.intensity",
+    "kind": "setting",
+    "one_line": "How dark the creases get.",
+    "plain": ["darker creases", "lighter creases", "corners look dirty", "more contact shading"],
+    "technical": ["occlusion strength"],
+    "related": ["ssao.radius"],
+    "example": "ssao={{ intensity: 1.2 }}"
+  },
+  {
+    "name": "ssao.bias",
+    "kind": "setting",
+    "one_line": "Depth offset that stops flat surfaces darkening themselves.",
+    "plain": ["noise on flat surfaces", "speckles from corner shading", "banding in soft shade", "grey blotches on floor"],
+    "technical": ["occlusion depth offset"],
+    "related": ["ssao.intensity"],
+    "example": "ssao={{ bias: 0.02 }}"
+  },
+  {
+    "name": "post.vignette",
+    "kind": "setting",
+    "one_line": "Darkens the corners of the 3D picture, 0 to 1.",
+    "plain": ["darker corners on 3d", "draw eye to centre", "3d edge shading", "moody framed render"],
+    "technical": ["3d vignette"],
+    "related": ["Fx.vignette"],
+    "example": "post={{ vignette: 0.4 }}"
+  },
+  {
+    "name": "post.chromaticAberration",
+    "kind": "setting",
+    "one_line": "Colour fringes toward the edges, 0 to 0.05.",
+    "plain": ["colour fringes on 3d", "cheap lens look render", "red blue edge split", "glitchy lens edges"],
+    "technical": ["3d chromatic aberration"],
+    "related": ["Fx.chromaticAberration"],
+    "example": "post={{ chromaticAberration: 0.01 }}"
+  },
+  {
+    "name": "post.saturation",
+    "kind": "setting",
+    "one_line": "Colour strength, 0 to 3; 1 leaves it as is.",
+    "plain": ["more vivid 3d colours", "black and white render", "washed out 3d colours", "punchier render"],
+    "technical": ["3d saturation"],
+    "related": ["post.contrast"],
+    "example": "post={{ saturation: 1.2 }}"
+  },
+  {
+    "name": "post.contrast",
+    "kind": "setting",
+    "one_line": "Contrast, 0 to 3; 1 leaves it as is.",
+    "plain": ["flat looking render", "stronger darks and lights", "softer 3d picture", "punchy render contrast"],
+    "technical": ["3d contrast"],
+    "related": ["post.saturation"],
+    "example": "post={{ contrast: 1.15 }}"
+  },
+  {
+    "name": "post.grain",
+    "kind": "setting",
+    "one_line": "Film noise on the 3D picture, 0 to 0.5.",
+    "plain": ["noisy film texture on render", "3d looks too clean", "analog speckle on 3d", "vintage noise on render"],
+    "technical": ["3d film grain"],
+    "related": ["post.grainSeed", "Fx.filmGrain"],
+    "example": "post={{ grain: 0.05 }}"
+  },
+  {
+    "name": "post.grainSeed",
+    "kind": "setting",
+    "one_line": "Whole number choosing the grain pattern; pass frame() to make it move.",
+    "plain": ["grain stands still", "make noise flicker each frame", "moving film noise", "different noise pattern"],
+    "technical": ["grain seed"],
+    "related": ["post.grain"],
+    "example": "post={{ grain: 0.05, grainSeed: frame() }}"
+  },
+  {
+    "name": "post.lut",
+    "kind": "setting",
+    "one_line": "A .cube colour table applied to the 3D picture.",
+    "plain": ["apply a colour preset file", "film look from a file", "use my colour grade", "cube file on render"],
+    "technical": ["3d lut", "cube file"],
+    "related": ["post.lutIntensity", "Fx.lut"],
+    "example": "post={{ lut: \"assets/grade.cube\" }}"
+  },
+  {
+    "name": "post.lutIntensity",
+    "kind": "setting",
+    "one_line": "How much of the colour table applies, 0 to 1.",
+    "plain": ["weaker colour preset", "blend the grade half way", "preset is too strong", "fade in the grade"],
+    "technical": ["lut mix"],
+    "related": ["post.lut"],
+    "example": "post={{ lut: \"assets/grade.cube\", lutIntensity: 0.5 }}"
+  },
+  {
+    "name": "post.halation",
+    "kind": "setting",
+    "one_line": "Red-orange film glow around very bright areas, 0 to 1.",
+    "plain": ["red glow around highlights", "vintage film halo", "cinestill look", "warm bleed on lights"],
+    "technical": ["film halation"],
+    "related": ["post.halationThreshold"],
+    "example": "post={{ halation: 0.5 }}"
+  },
+  {
+    "name": "post.halationThreshold",
+    "kind": "setting",
+    "one_line": "Brightness above which the film glow starts, default 0.8.",
+    "plain": ["which highlights get red glow", "halo appears too often", "only hottest spots bleed", "film glow cut off"],
+    "technical": ["halation threshold"],
+    "related": ["post.halation"],
+    "example": "post={{ halation: 0.5, halationThreshold: 0.9 }}"
+  },
+  {
+    "name": "material.color",
+    "kind": "setting",
+    "one_line": "The base colour of the surface.",
+    "plain": ["colour of the object", "paint the shape", "brand colour on product", "change what colour it is"],
+    "technical": ["albedo", "base colour"],
+    "related": ["material.map", "material.metalness"],
+    "example": "material={{ color: \"#b3121b\" }}"
+  },
+  {
+    "name": "material.metalness",
+    "kind": "setting",
+    "one_line": "Whether the surface behaves like metal, 0 to 1.",
+    "plain": ["make it metal", "looks like plastic not metal", "steel or aluminium look", "metallic finish"],
+    "technical": ["metalness", "metallic pbr"],
+    "related": ["material.roughness", "materials.chrome"],
+    "example": "material={{ metalness: 1 }}"
+  },
+  {
+    "name": "material.roughness",
+    "kind": "setting",
+    "one_line": "How blurry reflections are: 0 is a mirror, 1 is chalk.",
+    "plain": ["how shiny it is", "less glossy", "dull the reflections", "mirror like finish"],
+    "technical": ["roughness", "pbr glossiness"],
+    "related": ["material.metalness", "material.roughnessMap", "materials.matte"],
+    "example": "material={{ roughness: 0.15 }}"
+  },
+  {
+    "name": "material.clearcoat",
+    "kind": "setting",
+    "one_line": "Adds a thin glossy coat over the surface, 0 to 1.",
+    "plain": ["glossy varnish on top", "car paint shine", "lacquered finish", "wet glossy coating"],
+    "technical": ["clearcoat"],
+    "related": ["material.clearcoatRoughness"],
+    "example": "material={{ clearcoat: 1 }}"
+  },
+  {
+    "name": "material.clearcoatRoughness",
+    "kind": "setting",
+    "one_line": "How blurry the coat reflections are.",
+    "plain": ["blur the varnish shine", "satin top coat", "coat reflection too sharp", "soft lacquer"],
+    "technical": ["coat roughness"],
+    "related": ["material.clearcoat"],
+    "example": "material={{ clearcoat: 1, clearcoatRoughness: 0.05 }}"
+  },
+  {
+    "name": "material.sheen",
+    "kind": "setting",
+    "one_line": "Soft glow at grazing angles, as on cloth, 0 to 1.",
+    "plain": ["velvet look", "fabric like surface", "soft cloth edge glow", "satin textile"],
+    "technical": ["sheen", "cloth shading"],
+    "related": ["material.sheenColor", "material.sheenRoughness"],
+    "example": "material={{ sheen: 1 }}"
+  },
+  {
+    "name": "material.sheenColor",
+    "kind": "setting",
+    "one_line": "Colour of the cloth edge glow.",
+    "plain": ["colour of velvet edges", "tinted fabric shine", "two tone cloth", "pink glow on velvet"],
+    "technical": ["sheen tint"],
+    "related": ["material.sheen"],
+    "example": "material={{ sheen: 1, sheenColor: \"#f472b6\" }}"
+  },
+  {
+    "name": "material.sheenRoughness",
+    "kind": "setting",
+    "one_line": "How wide the cloth glow spreads, default 0.5.",
+    "plain": ["tighter fabric highlight", "broader velvet glow", "fuzzier cloth", "silk versus wool"],
+    "technical": ["sheen spread"],
+    "related": ["material.sheen"],
+    "example": "material={{ sheen: 1, sheenRoughness: 0.3 }}"
+  },
+  {
+    "name": "material.toonSteps",
+    "kind": "setting",
+    "one_line": "Lights the surface in this many flat bands.",
+    "plain": ["cartoon shading", "cel shaded look", "anime style 3d", "flat comic lighting"],
+    "technical": ["toon shading", "cel shading"],
+    "related": ["material.color"],
+    "example": "material={{ toonSteps: 3 }}"
+  },
+  {
+    "name": "material.transmission",
+    "kind": "setting",
+    "one_line": "Lets light through as glass does, 0 to 1.",
+    "plain": ["make it glass", "see through like water", "clear bottle", "crystal look"],
+    "technical": ["transmission", "refraction"],
+    "related": ["material.ior", "material.thickness", "material.roughness", "materials.glass"],
+    "example": "material={{ transmission: 1 }}"
+  },
+  {
+    "name": "material.ior",
+    "kind": "setting",
+    "one_line": "How strongly glass bends what is behind it, 1 to 2.5, default 1.5.",
+    "plain": ["glass bends more", "water or diamond", "lens like distortion", "magnify through glass"],
+    "technical": ["index of refraction"],
+    "related": ["material.transmission"],
+    "example": "material={{ transmission: 1, thickness: 0.5, ior: 1.33 }}"
+  },
+  {
+    "name": "material.thickness",
+    "kind": "setting",
+    "one_line": "How deep the glass is; 0 gives no bending and no tint.",
+    "plain": ["glass does not bend", "thicker glass", "solid versus thin glass", "stronger glass tint"],
+    "technical": ["volume thickness"],
+    "related": ["material.transmission", "material.attenuationColor"],
+    "example": "material={{ transmission: 1, thickness: 0.5 }}"
+  },
+  {
+    "name": "material.attenuationColor",
+    "kind": "setting",
+    "one_line": "Tint light picks up while passing through glass.",
+    "plain": ["coloured glass", "green bottle tint", "amber liquid look", "tinted crystal"],
+    "technical": ["volume tint", "beer lambert"],
+    "related": ["material.attenuationDistance", "material.transmission"],
+    "example": "material={{ transmission: 1, thickness: 0.5, attenuationDistance: 0.8, attenuationColor: \"#30ff90\" }}"
+  },
+  {
+    "name": "material.attenuationDistance",
+    "kind": "setting",
+    "one_line": "Depth at which the glass tint is reached; smaller is stronger.",
+    "plain": ["deeper glass colour", "paler glass colour", "tint too faint", "how fast glass darkens"],
+    "technical": ["attenuation distance"],
+    "related": ["material.attenuationColor"],
+    "example": "material={{ transmission: 1, thickness: 0.5, attenuationColor: \"#30ff90\", attenuationDistance: 0.8 }}"
+  },
+  {
+    "name": "material.anisotropy",
+    "kind": "setting",
+    "one_line": "Stretches highlights into streaks, as on brushed metal, 0 to 1.",
+    "plain": ["brushed metal streaks", "stretched highlights", "hairline steel finish", "spun aluminium look"],
+    "technical": ["anisotropy"],
+    "related": ["material.anisotropyRotation", "materials.chrome"],
+    "example": "material={{ metalness: 1, roughness: 0.35, anisotropy: 0.8 }}"
+  },
+  {
+    "name": "material.anisotropyRotation",
+    "kind": "setting",
+    "one_line": "Turns the brushing direction, in radians.",
+    "plain": ["turn the brush lines", "vertical brushing", "change streak direction", "angle of metal grain"],
+    "technical": ["anisotropy angle"],
+    "related": ["material.anisotropy"],
+    "example": "material={{ anisotropy: 0.8, metalness: 1, anisotropyRotation: 1.57 }}"
+  },
+  {
+    "name": "material.iridescence",
+    "kind": "setting",
+    "one_line": "Thin film colours that shift with viewing angle, 0 to 1.",
+    "plain": ["soap bubble colours", "oil slick look", "holographic finish", "colour shifting surface"],
+    "technical": ["iridescence", "thin film"],
+    "related": ["material.iridescenceIor", "material.iridescenceThickness"],
+    "example": "material={{ iridescence: 1 }}"
+  },
+  {
+    "name": "material.iridescenceIor",
+    "kind": "setting",
+    "one_line": "Refractive index of the thin film.",
+    "plain": ["change rainbow film strength", "film bends light more", "different pearl tones", "tune the oil colours"],
+    "technical": ["thin film index"],
+    "related": ["material.iridescence"],
+    "example": "material={{ iridescence: 1, iridescenceIor: 1.3 }}"
+  },
+  {
+    "name": "material.iridescenceThickness",
+    "kind": "setting",
+    "one_line": "Thickest the thin film gets, which sets its colours.",
+    "plain": ["pick which rainbow colours", "shift holographic hue", "thicker soap film", "bubble colour range top"],
+    "technical": ["film thickness nanometres"],
+    "related": ["material.iridescenceThicknessMin", "material.iridescenceThicknessMap"],
+    "example": "material={{ iridescence: 1, iridescenceThickness: 600 }}"
+  },
+  {
+    "name": "material.iridescenceThicknessMin",
+    "kind": "setting",
+    "one_line": "Thinnest the film gets where a thickness map is used.",
+    "plain": ["lower end of rainbow range", "thinnest part of film", "vary bubble colours", "minimum for swirl colours"],
+    "technical": ["minimum film thickness"],
+    "related": ["material.iridescenceThickness", "material.iridescenceThicknessMap"],
+    "example": "material={{ iridescence: 1, iridescenceThicknessMin: 100 }}"
+  },
+  {
+    "name": "material.specular",
+    "kind": "setting",
+    "one_line": "Strength of the reflection on a non-metal, default 1.",
+    "plain": ["less plastic shine", "turn down the highlight", "chalky non metal", "stronger glint on plastic"],
+    "technical": ["specular level"],
+    "related": ["material.specularColor"],
+    "example": "material={{ specular: 0.3 }}"
+  },
+  {
+    "name": "material.specularColor",
+    "kind": "setting",
+    "one_line": "Tint of the reflection on a non-metal.",
+    "plain": ["coloured highlight", "tinted glint", "gold highlight on plastic", "change reflection colour"],
+    "technical": ["specular tint"],
+    "related": ["material.specular"],
+    "example": "material={{ specularColor: \"#ffd27f\" }}"
+  },
+  {
+    "name": "material.dispersion",
+    "kind": "setting",
+    "one_line": "Splits refracted light into colours; needs transmission and thickness.",
+    "plain": ["diamond rainbow edges", "prism effect", "colour split in glass", "gemstone fire"],
+    "technical": ["dispersion"],
+    "related": ["material.transmission", "material.ior"],
+    "example": "material={{ transmission: 1, thickness: 0.5, dispersion: 0.33 }}"
+  },
+  {
+    "name": "material.emissive",
+    "kind": "setting",
+    "one_line": "Colour the surface gives off by itself.",
+    "plain": ["make it glow", "neon surface", "screen that lights up", "self lit object"],
+    "technical": ["emissive"],
+    "related": ["material.emissiveIntensity", "Scene3D.bloom"],
+    "example": "material={{ emissive: \"#35e0ff\" }}"
+  },
+  {
+    "name": "material.emissiveIntensity",
+    "kind": "setting",
+    "one_line": "Multiplies the emitted light.",
+    "plain": ["glow brighter", "glow softer", "push glow past bloom", "led brightness"],
+    "technical": ["emissive strength"],
+    "related": ["material.emissive"],
+    "example": "material={{ emissive: \"#35e0ff\", emissiveIntensity: 3 }}"
+  },
+  {
+    "name": "material.emissiveFromColor",
+    "kind": "setting",
+    "one_line": "Adds the surface own colour as light, keeping it saturated in shadow.",
+    "plain": ["colours stay bright in shadow", "glossy icon stays vivid", "self light vertex colours", "stop colours going muddy"],
+    "technical": ["self lit albedo"],
+    "related": ["material.emissive", "material.color"],
+    "example": "material={{ emissiveFromColor: 0.5 }}"
+  },
+  {
+    "name": "material.opacity",
+    "kind": "setting",
+    "one_line": "How solid the surface is, 0 to 1; no refraction.",
+    "plain": ["see through object", "fade the object out", "ghostly shape", "half transparent"],
+    "technical": ["alpha", "surface opacity"],
+    "related": ["material.alphaMode", "material.transmission"],
+    "example": "material={{ opacity: 0.4 }}"
+  },
+  {
+    "name": "material.alphaMode",
+    "kind": "setting",
+    "one_line": "How transparency is treated: auto, opaque, mask or blend.",
+    "plain": ["cut out leaves texture", "png holes in 3d", "transparent parts sort wrong", "ignore image transparency"],
+    "technical": ["alpha mode", "alpha masking"],
+    "related": ["material.alphaCutoff", "material.opacity"],
+    "example": "material={{ alphaMode: \"mask\" }}"
+  },
+  {
+    "name": "material.alphaCutoff",
+    "kind": "setting",
+    "one_line": "In mask mode, pixels below this alpha are dropped, default 0.5.",
+    "plain": ["edges of cut out", "fringe around foliage", "holes too small", "trim faint pixels"],
+    "technical": ["alpha cutoff", "alpha test"],
+    "related": ["material.alphaMode"],
+    "example": "material={{ alphaMode: \"mask\", alphaCutoff: 0.3 }}"
+  },
+  {
+    "name": "material.wireframe",
+    "kind": "setting",
+    "one_line": "Draws only the triangle edges.",
+    "plain": ["show the mesh lines", "hologram wire look", "see the triangles", "blueprint skeleton view"],
+    "technical": ["wireframe"],
+    "related": ["material.flatShading", "Edges3D"],
+    "example": "material={{ wireframe: true }}"
+  },
+  {
+    "name": "material.flatShading",
+    "kind": "setting",
+    "one_line": "Shades each triangle flat for a faceted look.",
+    "plain": ["low poly look", "faceted like a gem", "visible flat faces", "crystal facets"],
+    "technical": ["flat shading"],
+    "related": ["material.wireframe"],
+    "example": "material={{ flatShading: true }}"
+  },
+  {
+    "name": "material.doubleSided",
+    "kind": "setting",
+    "one_line": "Draws the back faces too.",
+    "plain": ["inside is invisible", "see the back side", "paper disappears from behind", "thin sheet both sides"],
+    "technical": ["double sided", "backface culling"],
+    "related": ["material.clipPlane"],
+    "example": "material={{ doubleSided: true }}"
+  },
+  {
+    "name": "material.unlit",
+    "kind": "setting",
+    "one_line": "Shows the colour as is, ignoring all lights.",
+    "plain": ["exact flat colour", "ignore the lighting", "no shading at all", "screen content on object"],
+    "technical": ["unlit shading"],
+    "related": ["material.color", "material.map"],
+    "example": "material={{ unlit: true }}"
+  },
+  {
+    "name": "material.blending",
+    "kind": "setting",
+    "one_line": "\"normal\" covers what is behind; \"additive\" adds light.",
+    "plain": ["hologram glow surface", "surface adds light", "energy shield look", "mix surface with background"],
+    "technical": ["surface additive blending"],
+    "related": ["material.opacity"],
+    "example": "material={{ blending: \"additive\" }}"
+  },
+  {
+    "name": "material.map",
+    "kind": "setting",
+    "one_line": "A picture wrapped onto the surface.",
+    "plain": ["put a picture on it", "logo on the product", "screen shows my app", "wrap a label around"],
+    "technical": ["texture map", "albedo map"],
+    "related": ["material.color", "svgTexture", "sceneTexture"],
+    "example": "material={{ map: \"assets/label.png\" }}"
+  },
+  {
+    "name": "material.emissiveMap",
+    "kind": "setting",
+    "one_line": "A picture saying which parts glow and in what colour.",
+    "plain": ["only windows glow", "glowing pattern from picture", "lit screen areas", "which parts light up"],
+    "technical": ["emissive map"],
+    "related": ["material.emissive"],
+    "example": "material={{ emissive: \"#ffffff\", emissiveMap: \"assets/emissive.png\" }}"
+  },
+  {
+    "name": "material.normalMap",
+    "kind": "setting",
+    "one_line": "A picture that fakes small bumps without more shape.",
+    "plain": ["bumpy surface from picture", "leather grain detail", "fake dents and scratches", "brick relief look"],
+    "technical": ["normal map", "bump detail"],
+    "related": ["material.roughnessMap"],
+    "example": "material={{ normalMap: \"assets/normal.png\" }}"
+  },
+  {
+    "name": "material.roughnessMap",
+    "kind": "setting",
+    "one_line": "A picture varying roughness across the surface, green channel.",
+    "plain": ["scratched or smudged shine", "glossy in some places", "fingerprints on surface", "uneven worn finish"],
+    "technical": ["roughness map"],
+    "related": ["material.roughness", "material.metalRoughMap"],
+    "example": "material={{ roughnessMap: \"assets/roughness.png\" }}"
+  },
+  {
+    "name": "material.metalRoughMap",
+    "kind": "setting",
+    "one_line": "One picture with roughness in green and metalness in blue.",
+    "plain": ["packed metal and roughness picture", "rust on metal parts", "gltf packed texture", "which areas are metal"],
+    "technical": ["metallic roughness map"],
+    "related": ["material.metalness", "material.roughnessMap"],
+    "example": "material={{ metalness: 1, metalRoughMap: \"assets/metalrough.png\" }}"
+  },
+  {
+    "name": "material.aoMap",
+    "kind": "setting",
+    "one_line": "A picture darkening creases, red channel.",
+    "plain": ["baked soft shadows picture", "dark crevices texture", "grime in the corners", "pre shaded detail image"],
+    "technical": ["ambient occlusion map", "baked ao"],
+    "related": ["Scene3D.ssao"],
+    "example": "material={{ aoMap: \"assets/ao.png\" }}"
+  },
+  {
+    "name": "material.clearcoatMap",
+    "kind": "setting",
+    "one_line": "A picture saying where the coat is, red channel.",
+    "plain": ["varnish only in places", "glossy logo on matte", "spot gloss print look", "where coating applies"],
+    "technical": ["clearcoat mask"],
+    "related": ["material.clearcoat"],
+    "example": "material={{ clearcoat: 1, clearcoatMap: \"assets/clearcoat.png\" }}"
+  },
+  {
+    "name": "material.clearcoatRoughnessMap",
+    "kind": "setting",
+    "one_line": "A picture varying coat roughness, green channel.",
+    "plain": ["smudges on the varnish", "uneven top coat", "worn lacquer patches", "coat shine varies"],
+    "technical": ["coat roughness map"],
+    "related": ["material.clearcoatRoughness"],
+    "example": "material={{ clearcoat: 1, clearcoatRoughnessMap: \"assets/clearcoatroughness.png\" }}"
+  },
+  {
+    "name": "material.clearcoatNormalMap",
+    "kind": "setting",
+    "one_line": "Bumps for the coat alone.",
+    "plain": ["ripples in the varnish", "orange peel paint", "water drops on coat", "bumps only in topcoat"],
+    "technical": ["coat normal map"],
+    "related": ["material.clearcoat", "material.normalMap"],
+    "example": "material={{ clearcoat: 1, clearcoatNormalMap: \"assets/clearcoatnormal.png\" }}"
+  },
+  {
+    "name": "material.sheenColorMap",
+    "kind": "setting",
+    "one_line": "A picture colouring the cloth glow.",
+    "plain": ["patterned velvet shine", "printed fabric glow", "two colour weave sheen", "picture tints cloth edge"],
+    "technical": ["sheen colour map"],
+    "related": ["material.sheenColor"],
+    "example": "material={{ sheen: 1, sheenColorMap: \"assets/sheencolor.png\" }}"
+  },
+  {
+    "name": "material.sheenRoughnessMap",
+    "kind": "setting",
+    "one_line": "A picture varying the cloth glow spread, alpha channel.",
+    "plain": ["worn patches on fabric", "nap direction variation", "fabric shine varies", "crushed velvet patches"],
+    "technical": ["sheen roughness map"],
+    "related": ["material.sheenRoughness"],
+    "example": "material={{ sheen: 1, sheenRoughnessMap: \"assets/sheenroughness.png\" }}"
+  },
+  {
+    "name": "material.iridescenceMap",
+    "kind": "setting",
+    "one_line": "A picture saying where the film colours show, red channel.",
+    "plain": ["rainbow only in places", "holographic sticker area", "oil stain patches", "mask the film colours"],
+    "technical": ["iridescence mask"],
+    "related": ["material.iridescence"],
+    "example": "material={{ iridescence: 1, iridescenceMap: \"assets/iridescence.png\" }}"
+  },
+  {
+    "name": "material.iridescenceThicknessMap",
+    "kind": "setting",
+    "one_line": "A picture varying film thickness, green channel.",
+    "plain": ["swirling bubble colours", "oil slick patterns", "rainbow swirls from picture", "colour bands vary by place"],
+    "technical": ["film thickness map"],
+    "related": ["material.iridescenceThickness", "material.iridescenceThicknessMin"],
+    "example": "material={{ iridescence: 1, iridescenceThicknessMap: \"assets/iridescencethickness.png\" }}"
+  },
+  {
+    "name": "material.anisotropyMap",
+    "kind": "setting",
+    "one_line": "A picture giving brush direction and strength.",
+    "plain": ["circular brushed dial", "brushing that changes direction", "watch face sunburst", "streak direction from picture"],
+    "technical": ["anisotropy direction map"],
+    "related": ["material.anisotropy"],
+    "example": "material={{ anisotropy: 1, anisotropyMap: \"assets/anisotropy.png\" }}"
+  },
+  {
+    "name": "material.transmissionMap",
+    "kind": "setting",
+    "one_line": "A picture saying which parts are glass, red channel.",
+    "plain": ["clear window in object", "partly glass bottle", "frosted pattern on glass", "which areas see through"],
+    "technical": ["transmission mask"],
+    "related": ["material.transmission"],
+    "example": "material={{ transmission: 1, transmissionMap: \"assets/transmission.png\" }}"
+  },
+  {
+    "name": "material.thicknessMap",
+    "kind": "setting",
+    "one_line": "A picture varying glass depth, green channel.",
+    "plain": ["uneven glass depth", "ripples in thick glass", "tint darker in places", "thick rim thin middle"],
+    "technical": ["thickness map"],
+    "related": ["material.thickness"],
+    "example": "material={{ transmission: 1, thickness: 0.5, thicknessMap: \"assets/thickness.png\" }}"
+  },
+  {
+    "name": "material.specularMap",
+    "kind": "setting",
+    "one_line": "A picture varying reflection strength, alpha channel.",
+    "plain": ["shine only on some areas", "matte label glossy rest", "mask the highlights", "reflection strength from picture"],
+    "technical": ["specular map"],
+    "related": ["material.specular"],
+    "example": "material={{ specularMap: \"assets/specular.png\" }}"
+  },
+  {
+    "name": "material.specularColorMap",
+    "kind": "setting",
+    "one_line": "A picture tinting the reflection.",
+    "plain": ["multicolour highlights from picture", "patterned glint tint", "printed foil shine", "highlight colour varies"],
+    "technical": ["specular colour map"],
+    "related": ["material.specularColor"],
+    "example": "material={{ specularColorMap: \"assets/specularcolor.png\" }}"
+  },
+  {
+    "name": "material.shadowCatcher",
+    "kind": "setting",
+    "one_line": "Draws only the shadow, so a floor is invisible where lit, 0 to 1.",
+    "plain": ["invisible floor with shadow", "shadow on transparent background", "shadow over my video", "floor you cannot see"],
+    "technical": ["shadow catcher"],
+    "related": ["ContactShadows3D", "Scene3D.shadows"],
+    "example": "material={{ shadowCatcher: 0.4 }}"
+  },
+  {
+    "name": "material.clipPlane",
+    "kind": "setting",
+    "one_line": "Cuts away everything on one side of a plane, [nx, ny, nz, d].",
+    "plain": ["slice the object open", "reveal from bottom up", "cross section cutaway", "build up animation"],
+    "technical": ["clipping plane"],
+    "related": ["material.doubleSided"],
+    "example": "material={{ clipPlane: [0, -1, 0, 0.5] }}"
+  },
+  {
+    "name": "material.shader",
+    "kind": "setting",
+    "one_line": "A custom WGSL program for the surface, as shaderMaterial returns.",
+    "plain": ["custom shader on object", "my own surface code", "procedural pattern material", "animated code material"],
+    "technical": ["wgsl material", "custom fragment"],
+    "related": ["shaderMaterial", "surfaceMaterial"],
+    "example": "material={{ shader: shaderMaterial(\"fn shade_custom(input: CustomInput) -> vec4f { return vec4f(1.0); }\").shader }}"
+  },
+  {
+    "name": "AxesHelper3D.position",
+    "kind": "setting",
+    "one_line": "Where the axis arrows sits, as [x, y, z] in world units.",
+    "plain": ["move the axis arrows", "place the axis arrows", "axis arrows left or right", "axis arrows higher or lower"],
+    "technical": ["axis arrows position"],
+    "related": ["AxesHelper3D"],
+    "example": "<AxesHelper3D position={[1, 0.5, 0]} />"
+  },
+  {
+    "name": "AxesHelper3D.rotation",
+    "kind": "setting",
+    "one_line": "Turns the axis arrows, as [x, y, z] angles in degrees.",
+    "plain": ["turn the axis arrows", "tilt the axis arrows", "spin the axis arrows", "axis arrows facing another way"],
+    "technical": ["axis arrows rotation"],
+    "related": ["AxesHelper3D"],
+    "example": "<AxesHelper3D rotation={[0, 45, 0]} />"
+  },
+  {
+    "name": "AxesHelper3D.scale",
+    "kind": "setting",
+    "one_line": "Sizes the axis arrows: one number, or [x, y, z] to stretch it.",
+    "plain": ["make the axis arrows bigger", "shrink the axis arrows", "resize the axis arrows", "stretch the axis arrows"],
+    "technical": ["axis arrows scale"],
+    "related": ["AxesHelper3D"],
+    "example": "<AxesHelper3D scale={1.5} />"
+  },
+  {
+    "name": "CustomMesh3D.castShadow",
+    "kind": "setting",
+    "one_line": "Whether the custom shape throws a shadow; false opts it out.",
+    "plain": ["custom shape throws a shadow", "stop the custom shape casting shadow", "remove the custom shape shadow", "shadow under the custom shape"],
+    "technical": ["custom shape shadow casting"],
+    "related": ["Scene3D.shadows", "CustomMesh3D"],
+    "example": "<CustomMesh3D positions={[[0, 0, 0], [1, 0, 0], [0, 1, 0]]} castShadow={false} />"
+  },
+  {
+    "name": "CustomMesh3D.instances",
+    "kind": "setting",
+    "one_line": "Draws many copies of the custom shape from a list of 4x4 matrices, with optional colours.",
+    "plain": ["many copies of the custom shape", "repeat the custom shape", "crowd of custom shape copies", "scatter the custom shape around"],
+    "technical": ["custom shape instancing"],
+    "related": ["ringInstances", "gridInstances", "CustomMesh3D"],
+    "example": "<CustomMesh3D positions={[[0, 0, 0], [1, 0, 0], [0, 1, 0]]} instances={ringInstances(12, 2)} />"
+  },
+  {
+    "name": "CustomMesh3D.material",
+    "kind": "setting",
+    "one_line": "The surface of the custom shape: colour, shine and see-through, a Material3D.",
+    "plain": ["colour of the custom shape", "make the custom shape shiny", "what covers the custom shape", "paint the custom shape"],
+    "technical": ["custom shape material"],
+    "related": ["materials", "CustomMesh3D"],
+    "example": "<CustomMesh3D positions={[[0, 0, 0], [1, 0, 0], [0, 1, 0]]} material={materials.gold} />"
+  },
+  {
+    "name": "CustomMesh3D.position",
+    "kind": "setting",
+    "one_line": "Where the custom shape sits, as [x, y, z] in world units.",
+    "plain": ["move the custom shape", "place the custom shape", "custom shape left or right", "custom shape higher or lower"],
+    "technical": ["custom shape position"],
+    "related": ["CustomMesh3D"],
+    "example": "<CustomMesh3D positions={[[0, 0, 0], [1, 0, 0], [0, 1, 0]]} position={[1, 0.5, 0]} />"
+  },
+  {
+    "name": "CustomMesh3D.receiveShadow",
+    "kind": "setting",
+    "one_line": "Whether shadows from other objects land on the custom shape; false keeps it clean.",
+    "plain": ["shadows cast onto the custom shape", "stop shadows on the custom shape", "keep the custom shape unshaded", "no dark patches on custom shape"],
+    "technical": ["custom shape shadow receiving"],
+    "related": ["Scene3D.shadows", "CustomMesh3D"],
+    "example": "<CustomMesh3D positions={[[0, 0, 0], [1, 0, 0], [0, 1, 0]]} receiveShadow={false} />"
+  },
+  {
+    "name": "CustomMesh3D.rotation",
+    "kind": "setting",
+    "one_line": "Turns the custom shape, as [x, y, z] angles in degrees.",
+    "plain": ["turn the custom shape", "tilt the custom shape", "spin the custom shape", "custom shape facing another way"],
+    "technical": ["custom shape rotation"],
+    "related": ["CustomMesh3D"],
+    "example": "<CustomMesh3D positions={[[0, 0, 0], [1, 0, 0], [0, 1, 0]]} rotation={[0, 45, 0]} />"
+  },
+  {
+    "name": "CustomMesh3D.scale",
+    "kind": "setting",
+    "one_line": "Sizes the custom shape: one number, or [x, y, z] to stretch it.",
+    "plain": ["make the custom shape bigger", "shrink the custom shape", "resize the custom shape", "stretch the custom shape"],
+    "technical": ["custom shape scale"],
+    "related": ["CustomMesh3D"],
+    "example": "<CustomMesh3D positions={[[0, 0, 0], [1, 0, 0], [0, 1, 0]]} scale={1.5} />"
+  },
+  {
+    "name": "Edges3D.color",
+    "kind": "setting",
+    "one_line": "Colour of the edge lines.",
+    "plain": ["recolour the edge lines", "change edge lines colour", "tint the edge lines", "brand colour on the edge lines"],
+    "technical": ["edge lines colour"],
+    "related": ["Edges3D"],
+    "example": "<Edges3D geometry=\"box\" color=\"#38bdf8\" />"
+  },
+  {
+    "name": "Edges3D.opacity",
+    "kind": "setting",
+    "one_line": "How solid the edge lines is, 0 (gone) to 1.",
+    "plain": ["see through edge lines", "fade the edge lines", "make the edge lines faint", "edge lines transparency"],
+    "technical": ["edge lines opacity"],
+    "related": ["Edges3D"],
+    "example": "<Edges3D geometry=\"box\" opacity={0.5} />"
+  },
+  {
+    "name": "Edges3D.position",
+    "kind": "setting",
+    "one_line": "Where the edge lines sits, as [x, y, z] in world units.",
+    "plain": ["move the edge lines", "place the edge lines", "edge lines left or right", "edge lines higher or lower"],
+    "technical": ["edge lines position"],
+    "related": ["Edges3D"],
+    "example": "<Edges3D geometry=\"box\" position={[1, 0.5, 0]} />"
+  },
+  {
+    "name": "Edges3D.rotation",
+    "kind": "setting",
+    "one_line": "Turns the edge lines, as [x, y, z] angles in degrees.",
+    "plain": ["turn the edge lines", "tilt the edge lines", "spin the edge lines", "edge lines facing another way"],
+    "technical": ["edge lines rotation"],
+    "related": ["Edges3D"],
+    "example": "<Edges3D geometry=\"box\" rotation={[0, 45, 0]} />"
+  },
+  {
+    "name": "Edges3D.scale",
+    "kind": "setting",
+    "one_line": "Sizes the edge lines: one number, or [x, y, z] to stretch it.",
+    "plain": ["make the edge lines bigger", "shrink the edge lines", "resize the edge lines", "stretch the edge lines"],
+    "technical": ["edge lines scale"],
+    "related": ["Edges3D"],
+    "example": "<Edges3D geometry=\"box\" scale={1.5} />"
+  },
+  {
+    "name": "Extrude3D.castShadow",
+    "kind": "setting",
+    "one_line": "Whether the extruded shape throws a shadow; false opts it out.",
+    "plain": ["extruded shape throws a shadow", "stop the extruded shape casting shadow", "remove the extruded shape shadow", "shadow under the extruded shape"],
+    "technical": ["extruded shape shadow casting"],
+    "related": ["Scene3D.shadows", "Extrude3D"],
+    "example": "<Extrude3D contours={[[[0, 0], [1, 0], [0.5, 1]]]} depth={0.3} castShadow={false} />"
+  },
+  {
+    "name": "Extrude3D.instances",
+    "kind": "setting",
+    "one_line": "Draws many copies of the extruded shape from a list of 4x4 matrices, with optional colours.",
+    "plain": ["many copies of the extruded shape", "repeat the extruded shape", "crowd of extruded shape copies", "scatter the extruded shape around"],
+    "technical": ["extruded shape instancing"],
+    "related": ["ringInstances", "gridInstances", "Extrude3D"],
+    "example": "<Extrude3D contours={[[[0, 0], [1, 0], [0.5, 1]]]} depth={0.3} instances={ringInstances(12, 2)} />"
+  },
+  {
+    "name": "Extrude3D.material",
+    "kind": "setting",
+    "one_line": "The surface of the extruded shape: colour, shine and see-through, a Material3D.",
+    "plain": ["colour of the extruded shape", "make the extruded shape shiny", "what covers the extruded shape", "paint the extruded shape"],
+    "technical": ["extruded shape material"],
+    "related": ["materials", "Extrude3D"],
+    "example": "<Extrude3D contours={[[[0, 0], [1, 0], [0.5, 1]]]} depth={0.3} material={materials.gold} />"
+  },
+  {
+    "name": "Extrude3D.position",
+    "kind": "setting",
+    "one_line": "Where the extruded shape sits, as [x, y, z] in world units.",
+    "plain": ["move the extruded shape", "place the extruded shape", "extruded shape left or right", "extruded shape higher or lower"],
+    "technical": ["extruded shape position"],
+    "related": ["Extrude3D"],
+    "example": "<Extrude3D contours={[[[0, 0], [1, 0], [0.5, 1]]]} depth={0.3} position={[1, 0.5, 0]} />"
+  },
+  {
+    "name": "Extrude3D.receiveShadow",
+    "kind": "setting",
+    "one_line": "Whether shadows from other objects land on the extruded shape; false keeps it clean.",
+    "plain": ["shadows cast onto the extruded shape", "stop shadows on the extruded shape", "keep the extruded shape unshaded", "no dark patches on extruded shape"],
+    "technical": ["extruded shape shadow receiving"],
+    "related": ["Scene3D.shadows", "Extrude3D"],
+    "example": "<Extrude3D contours={[[[0, 0], [1, 0], [0.5, 1]]]} depth={0.3} receiveShadow={false} />"
+  },
+  {
+    "name": "Extrude3D.rotation",
+    "kind": "setting",
+    "one_line": "Turns the extruded shape, as [x, y, z] angles in degrees.",
+    "plain": ["turn the extruded shape", "tilt the extruded shape", "spin the extruded shape", "extruded shape facing another way"],
+    "technical": ["extruded shape rotation"],
+    "related": ["Extrude3D"],
+    "example": "<Extrude3D contours={[[[0, 0], [1, 0], [0.5, 1]]]} depth={0.3} rotation={[0, 45, 0]} />"
+  },
+  {
+    "name": "Extrude3D.scale",
+    "kind": "setting",
+    "one_line": "Sizes the extruded shape: one number, or [x, y, z] to stretch it.",
+    "plain": ["make the extruded shape bigger", "shrink the extruded shape", "resize the extruded shape", "stretch the extruded shape"],
+    "technical": ["extruded shape scale"],
+    "related": ["Extrude3D"],
+    "example": "<Extrude3D contours={[[[0, 0], [1, 0], [0.5, 1]]]} depth={0.3} scale={1.5} />"
+  },
+  {
+    "name": "GridHelper3D.position",
+    "kind": "setting",
+    "one_line": "Where the floor grid sits, as [x, y, z] in world units.",
+    "plain": ["move the floor grid", "place the floor grid", "floor grid left or right", "floor grid higher or lower"],
+    "technical": ["floor grid position"],
+    "related": ["GridHelper3D"],
+    "example": "<GridHelper3D position={[1, 0.5, 0]} />"
+  },
+  {
+    "name": "GridHelper3D.rotation",
+    "kind": "setting",
+    "one_line": "Turns the floor grid, as [x, y, z] angles in degrees.",
+    "plain": ["turn the floor grid", "tilt the floor grid", "spin the floor grid", "floor grid facing another way"],
+    "technical": ["floor grid rotation"],
+    "related": ["GridHelper3D"],
+    "example": "<GridHelper3D rotation={[0, 45, 0]} />"
+  },
+  {
+    "name": "GridHelper3D.scale",
+    "kind": "setting",
+    "one_line": "Sizes the floor grid: one number, or [x, y, z] to stretch it.",
+    "plain": ["make the floor grid bigger", "shrink the floor grid", "resize the floor grid", "stretch the floor grid"],
+    "technical": ["floor grid scale"],
+    "related": ["GridHelper3D"],
+    "example": "<GridHelper3D scale={1.5} />"
+  },
+  {
+    "name": "Group3D.position",
+    "kind": "setting",
+    "one_line": "Where the group sits, as [x, y, z] in world units.",
+    "plain": ["move the group", "place the group", "group left or right", "group higher or lower"],
+    "technical": ["group position"],
+    "related": ["Group3D"],
+    "example": "<Group3D position={[1, 0.5, 0]}><Mesh geometry=\"box\" /></Group3D>"
+  },
+  {
+    "name": "Group3D.rotation",
+    "kind": "setting",
+    "one_line": "Turns the group, as [x, y, z] angles in degrees.",
+    "plain": ["turn the group", "tilt the group", "spin the group", "group facing another way"],
+    "technical": ["group rotation"],
+    "related": ["Group3D"],
+    "example": "<Group3D rotation={[0, 45, 0]}><Mesh geometry=\"box\" /></Group3D>"
+  },
+  {
+    "name": "Group3D.scale",
+    "kind": "setting",
+    "one_line": "Sizes the group: one number, or [x, y, z] to stretch it.",
+    "plain": ["make the group bigger", "shrink the group", "resize the group", "stretch the group"],
+    "technical": ["group scale"],
+    "related": ["Group3D"],
+    "example": "<Group3D scale={1.5}><Mesh geometry=\"box\" /></Group3D>"
+  },
+  {
+    "name": "Lathe3D.castShadow",
+    "kind": "setting",
+    "one_line": "Whether the lathe shape throws a shadow; false opts it out.",
+    "plain": ["lathe shape throws a shadow", "stop the lathe shape casting shadow", "remove the lathe shape shadow", "shadow under the lathe shape"],
+    "technical": ["lathe shape shadow casting"],
+    "related": ["Scene3D.shadows", "Lathe3D"],
+    "example": "<Lathe3D points={[[0.1, -0.5], [0.6, 0], [0.3, 0.5]]} castShadow={false} />"
+  },
+  {
+    "name": "Lathe3D.instances",
+    "kind": "setting",
+    "one_line": "Draws many copies of the lathe shape from a list of 4x4 matrices, with optional colours.",
+    "plain": ["many copies of the lathe shape", "repeat the lathe shape", "crowd of lathe shape copies", "scatter the lathe shape around"],
+    "technical": ["lathe shape instancing"],
+    "related": ["ringInstances", "gridInstances", "Lathe3D"],
+    "example": "<Lathe3D points={[[0.1, -0.5], [0.6, 0], [0.3, 0.5]]} instances={ringInstances(12, 2)} />"
+  },
+  {
+    "name": "Lathe3D.material",
+    "kind": "setting",
+    "one_line": "The surface of the lathe shape: colour, shine and see-through, a Material3D.",
+    "plain": ["colour of the lathe shape", "make the lathe shape shiny", "what covers the lathe shape", "paint the lathe shape"],
+    "technical": ["lathe shape material"],
+    "related": ["materials", "Lathe3D"],
+    "example": "<Lathe3D points={[[0.1, -0.5], [0.6, 0], [0.3, 0.5]]} material={materials.gold} />"
+  },
+  {
+    "name": "Lathe3D.position",
+    "kind": "setting",
+    "one_line": "Where the lathe shape sits, as [x, y, z] in world units.",
+    "plain": ["move the lathe shape", "place the lathe shape", "lathe shape left or right", "lathe shape higher or lower"],
+    "technical": ["lathe shape position"],
+    "related": ["Lathe3D"],
+    "example": "<Lathe3D points={[[0.1, -0.5], [0.6, 0], [0.3, 0.5]]} position={[1, 0.5, 0]} />"
+  },
+  {
+    "name": "Lathe3D.receiveShadow",
+    "kind": "setting",
+    "one_line": "Whether shadows from other objects land on the lathe shape; false keeps it clean.",
+    "plain": ["shadows cast onto the lathe shape", "stop shadows on the lathe shape", "keep the lathe shape unshaded", "no dark patches on lathe shape"],
+    "technical": ["lathe shape shadow receiving"],
+    "related": ["Scene3D.shadows", "Lathe3D"],
+    "example": "<Lathe3D points={[[0.1, -0.5], [0.6, 0], [0.3, 0.5]]} receiveShadow={false} />"
+  },
+  {
+    "name": "Lathe3D.rotation",
+    "kind": "setting",
+    "one_line": "Turns the lathe shape, as [x, y, z] angles in degrees.",
+    "plain": ["turn the lathe shape", "tilt the lathe shape", "spin the lathe shape", "lathe shape facing another way"],
+    "technical": ["lathe shape rotation"],
+    "related": ["Lathe3D"],
+    "example": "<Lathe3D points={[[0.1, -0.5], [0.6, 0], [0.3, 0.5]]} rotation={[0, 45, 0]} />"
+  },
+  {
+    "name": "Lathe3D.scale",
+    "kind": "setting",
+    "one_line": "Sizes the lathe shape: one number, or [x, y, z] to stretch it.",
+    "plain": ["make the lathe shape bigger", "shrink the lathe shape", "resize the lathe shape", "stretch the lathe shape"],
+    "technical": ["lathe shape scale"],
+    "related": ["Lathe3D"],
+    "example": "<Lathe3D points={[[0.1, -0.5], [0.6, 0], [0.3, 0.5]]} scale={1.5} />"
+  },
+  {
+    "name": "Line3D.color",
+    "kind": "setting",
+    "one_line": "Colour of the space line.",
+    "plain": ["recolour the space line", "change space line colour", "tint the space line", "brand colour on the space line"],
+    "technical": ["space line colour"],
+    "related": ["Line3D"],
+    "example": "<Line3D points={[[-1, 0, 0], [1, 0, 0]]} color=\"#38bdf8\" />"
+  },
+  {
+    "name": "Line3D.position",
+    "kind": "setting",
+    "one_line": "Where the space line sits, as [x, y, z] in world units.",
+    "plain": ["move the space line", "place the space line", "space line left or right", "space line higher or lower"],
+    "technical": ["space line position"],
+    "related": ["Line3D"],
+    "example": "<Line3D points={[[-1, 0, 0], [1, 0, 0]]} position={[1, 0.5, 0]} />"
+  },
+  {
+    "name": "Line3D.rotation",
+    "kind": "setting",
+    "one_line": "Turns the space line, as [x, y, z] angles in degrees.",
+    "plain": ["turn the space line", "tilt the space line", "spin the space line", "space line facing another way"],
+    "technical": ["space line rotation"],
+    "related": ["Line3D"],
+    "example": "<Line3D points={[[-1, 0, 0], [1, 0, 0]]} rotation={[0, 45, 0]} />"
+  },
+  {
+    "name": "Line3D.scale",
+    "kind": "setting",
+    "one_line": "Sizes the space line: one number, or [x, y, z] to stretch it.",
+    "plain": ["make the space line bigger", "shrink the space line", "resize the space line", "stretch the space line"],
+    "technical": ["space line scale"],
+    "related": ["Line3D"],
+    "example": "<Line3D points={[[-1, 0, 0], [1, 0, 0]]} scale={1.5} />"
+  },
+  {
+    "name": "LineSegments3D.color",
+    "kind": "setting",
+    "one_line": "Colour of the line segments.",
+    "plain": ["recolour the line segments", "change line segments colour", "tint the line segments", "brand colour on the line segments"],
+    "technical": ["line segments colour"],
+    "related": ["LineSegments3D"],
+    "example": "<LineSegments3D segments={[[[-1, 0, 0], [1, 0, 0]]]} color=\"#38bdf8\" />"
+  },
+  {
+    "name": "LineSegments3D.position",
+    "kind": "setting",
+    "one_line": "Where the line segments sits, as [x, y, z] in world units.",
+    "plain": ["move the line segments", "place the line segments", "line segments left or right", "line segments higher or lower"],
+    "technical": ["line segments position"],
+    "related": ["LineSegments3D"],
+    "example": "<LineSegments3D segments={[[[-1, 0, 0], [1, 0, 0]]]} position={[1, 0.5, 0]} />"
+  },
+  {
+    "name": "LineSegments3D.rotation",
+    "kind": "setting",
+    "one_line": "Turns the line segments, as [x, y, z] angles in degrees.",
+    "plain": ["turn the line segments", "tilt the line segments", "spin the line segments", "line segments facing another way"],
+    "technical": ["line segments rotation"],
+    "related": ["LineSegments3D"],
+    "example": "<LineSegments3D segments={[[[-1, 0, 0], [1, 0, 0]]]} rotation={[0, 45, 0]} />"
+  },
+  {
+    "name": "LineSegments3D.scale",
+    "kind": "setting",
+    "one_line": "Sizes the line segments: one number, or [x, y, z] to stretch it.",
+    "plain": ["make the line segments bigger", "shrink the line segments", "resize the line segments", "stretch the line segments"],
+    "technical": ["line segments scale"],
+    "related": ["LineSegments3D"],
+    "example": "<LineSegments3D segments={[[[-1, 0, 0], [1, 0, 0]]]} scale={1.5} />"
+  },
+  {
+    "name": "Mesh.castShadow",
+    "kind": "setting",
+    "one_line": "Whether the model throws a shadow; false opts it out.",
+    "plain": ["model throws a shadow", "stop the model casting shadow", "remove the model shadow", "shadow under the model"],
+    "technical": ["model shadow casting"],
+    "related": ["Scene3D.shadows", "Mesh"],
+    "example": "<Mesh geometry=\"box\" castShadow={false} />"
+  },
+  {
+    "name": "Mesh.instances",
+    "kind": "setting",
+    "one_line": "Draws many copies of the model from a list of 4x4 matrices, with optional colours.",
+    "plain": ["many copies of the model", "repeat the model", "crowd of model copies", "scatter the model around"],
+    "technical": ["model instancing"],
+    "related": ["ringInstances", "gridInstances", "Mesh"],
+    "example": "<Mesh geometry=\"box\" instances={ringInstances(12, 2)} />"
+  },
+  {
+    "name": "Mesh.material",
+    "kind": "setting",
+    "one_line": "The surface of the model: colour, shine and see-through, a Material3D.",
+    "plain": ["colour of the model", "make the model shiny", "what covers the model", "paint the model"],
+    "technical": ["model material"],
+    "related": ["materials", "Mesh"],
+    "example": "<Mesh geometry=\"box\" material={materials.gold} />"
+  },
+  {
+    "name": "Mesh.position",
+    "kind": "setting",
+    "one_line": "Where the model sits, as [x, y, z] in world units.",
+    "plain": ["move the model", "place the model", "model left or right", "model higher or lower"],
+    "technical": ["model position"],
+    "related": ["Mesh"],
+    "example": "<Mesh geometry=\"box\" position={[1, 0.5, 0]} />"
+  },
+  {
+    "name": "Mesh.receiveShadow",
+    "kind": "setting",
+    "one_line": "Whether shadows from other objects land on the model; false keeps it clean.",
+    "plain": ["shadows cast onto the model", "stop shadows on the model", "keep the model unshaded", "no dark patches on model"],
+    "technical": ["model shadow receiving"],
+    "related": ["Scene3D.shadows", "Mesh"],
+    "example": "<Mesh geometry=\"box\" receiveShadow={false} />"
+  },
+  {
+    "name": "Mesh.rotation",
+    "kind": "setting",
+    "one_line": "Turns the model, as [x, y, z] angles in degrees.",
+    "plain": ["turn the model", "tilt the model", "spin the model", "model facing another way"],
+    "technical": ["model rotation"],
+    "related": ["Mesh"],
+    "example": "<Mesh geometry=\"box\" rotation={[0, 45, 0]} />"
+  },
+  {
+    "name": "Mesh.scale",
+    "kind": "setting",
+    "one_line": "Sizes the model: one number, or [x, y, z] to stretch it.",
+    "plain": ["make the model bigger", "shrink the model", "resize the model", "stretch the model"],
+    "technical": ["model scale"],
+    "related": ["Mesh"],
+    "example": "<Mesh geometry=\"box\" scale={1.5} />"
+  },
+  {
+    "name": "Points3D.color",
+    "kind": "setting",
+    "one_line": "Colour of the point cloud.",
+    "plain": ["recolour the point cloud", "change point cloud colour", "tint the point cloud", "brand colour on the point cloud"],
+    "technical": ["point cloud colour"],
+    "related": ["Points3D"],
+    "example": "<Points3D positions={[[0, 0, 0], [1, 0, 0]]} color=\"#38bdf8\" />"
+  },
+  {
+    "name": "Points3D.opacity",
+    "kind": "setting",
+    "one_line": "How solid the point cloud is, 0 (gone) to 1.",
+    "plain": ["see through point cloud", "fade the point cloud", "make the point cloud faint", "point cloud transparency"],
+    "technical": ["point cloud opacity"],
+    "related": ["Points3D"],
+    "example": "<Points3D positions={[[0, 0, 0], [1, 0, 0]]} opacity={0.5} />"
+  },
+  {
+    "name": "Points3D.position",
+    "kind": "setting",
+    "one_line": "Where the point cloud sits, as [x, y, z] in world units.",
+    "plain": ["move the point cloud", "place the point cloud", "point cloud left or right", "point cloud higher or lower"],
+    "technical": ["point cloud position"],
+    "related": ["Points3D"],
+    "example": "<Points3D positions={[[0, 0, 0], [1, 0, 0]]} position={[1, 0.5, 0]} />"
+  },
+  {
+    "name": "Points3D.rotation",
+    "kind": "setting",
+    "one_line": "Turns the point cloud, as [x, y, z] angles in degrees.",
+    "plain": ["turn the point cloud", "tilt the point cloud", "spin the point cloud", "point cloud facing another way"],
+    "technical": ["point cloud rotation"],
+    "related": ["Points3D"],
+    "example": "<Points3D positions={[[0, 0, 0], [1, 0, 0]]} rotation={[0, 45, 0]} />"
+  },
+  {
+    "name": "Points3D.scale",
+    "kind": "setting",
+    "one_line": "Sizes the point cloud: one number, or [x, y, z] to stretch it.",
+    "plain": ["make the point cloud bigger", "shrink the point cloud", "resize the point cloud", "stretch the point cloud"],
+    "technical": ["point cloud scale"],
+    "related": ["Points3D"],
+    "example": "<Points3D positions={[[0, 0, 0], [1, 0, 0]]} scale={1.5} />"
+  },
+  {
+    "name": "Polygon3D.castShadow",
+    "kind": "setting",
+    "one_line": "Whether the flat polygon throws a shadow; false opts it out.",
+    "plain": ["flat polygon throws a shadow", "stop the flat polygon casting shadow", "remove the flat polygon shadow", "shadow under the flat polygon"],
+    "technical": ["flat polygon shadow casting"],
+    "related": ["Scene3D.shadows", "Polygon3D"],
+    "example": "<Polygon3D points={[[0, 0], [1, 0], [0.5, 1]]} castShadow={false} />"
+  },
+  {
+    "name": "Polygon3D.instances",
+    "kind": "setting",
+    "one_line": "Draws many copies of the flat polygon from a list of 4x4 matrices, with optional colours.",
+    "plain": ["many copies of the flat polygon", "repeat the flat polygon", "crowd of flat polygon copies", "scatter the flat polygon around"],
+    "technical": ["flat polygon instancing"],
+    "related": ["ringInstances", "gridInstances", "Polygon3D"],
+    "example": "<Polygon3D points={[[0, 0], [1, 0], [0.5, 1]]} instances={ringInstances(12, 2)} />"
+  },
+  {
+    "name": "Polygon3D.material",
+    "kind": "setting",
+    "one_line": "The surface of the flat polygon: colour, shine and see-through, a Material3D.",
+    "plain": ["colour of the flat polygon", "make the flat polygon shiny", "what covers the flat polygon", "paint the flat polygon"],
+    "technical": ["flat polygon material"],
+    "related": ["materials", "Polygon3D"],
+    "example": "<Polygon3D points={[[0, 0], [1, 0], [0.5, 1]]} material={materials.gold} />"
+  },
+  {
+    "name": "Polygon3D.position",
+    "kind": "setting",
+    "one_line": "Where the flat polygon sits, as [x, y, z] in world units.",
+    "plain": ["move the flat polygon", "place the flat polygon", "flat polygon left or right", "flat polygon higher or lower"],
+    "technical": ["flat polygon position"],
+    "related": ["Polygon3D"],
+    "example": "<Polygon3D points={[[0, 0], [1, 0], [0.5, 1]]} position={[1, 0.5, 0]} />"
+  },
+  {
+    "name": "Polygon3D.receiveShadow",
+    "kind": "setting",
+    "one_line": "Whether shadows from other objects land on the flat polygon; false keeps it clean.",
+    "plain": ["shadows cast onto the flat polygon", "stop shadows on the flat polygon", "keep the flat polygon unshaded", "no dark patches on flat polygon"],
+    "technical": ["flat polygon shadow receiving"],
+    "related": ["Scene3D.shadows", "Polygon3D"],
+    "example": "<Polygon3D points={[[0, 0], [1, 0], [0.5, 1]]} receiveShadow={false} />"
+  },
+  {
+    "name": "Polygon3D.rotation",
+    "kind": "setting",
+    "one_line": "Turns the flat polygon, as [x, y, z] angles in degrees.",
+    "plain": ["turn the flat polygon", "tilt the flat polygon", "spin the flat polygon", "flat polygon facing another way"],
+    "technical": ["flat polygon rotation"],
+    "related": ["Polygon3D"],
+    "example": "<Polygon3D points={[[0, 0], [1, 0], [0.5, 1]]} rotation={[0, 45, 0]} />"
+  },
+  {
+    "name": "Polygon3D.scale",
+    "kind": "setting",
+    "one_line": "Sizes the flat polygon: one number, or [x, y, z] to stretch it.",
+    "plain": ["make the flat polygon bigger", "shrink the flat polygon", "resize the flat polygon", "stretch the flat polygon"],
+    "technical": ["flat polygon scale"],
+    "related": ["Polygon3D"],
+    "example": "<Polygon3D points={[[0, 0], [1, 0], [0.5, 1]]} scale={1.5} />"
+  },
+  {
+    "name": "Reflector3D.color",
+    "kind": "setting",
+    "one_line": "Colour of the mirror plane.",
+    "plain": ["recolour the mirror plane", "change mirror plane colour", "tint the mirror plane", "brand colour on the mirror plane"],
+    "technical": ["mirror plane colour"],
+    "related": ["Reflector3D"],
+    "example": "<Reflector3D color=\"#38bdf8\" />"
+  },
+  {
+    "name": "Reflector3D.position",
+    "kind": "setting",
+    "one_line": "Where the mirror plane sits, as [x, y, z] in world units.",
+    "plain": ["move the mirror plane", "place the mirror plane", "mirror plane left or right", "mirror plane higher or lower"],
+    "technical": ["mirror plane position"],
+    "related": ["Reflector3D"],
+    "example": "<Reflector3D position={[1, 0.5, 0]} />"
+  },
+  {
+    "name": "Reflector3D.rotation",
+    "kind": "setting",
+    "one_line": "Turns the mirror plane, as [x, y, z] angles in degrees.",
+    "plain": ["turn the mirror plane", "tilt the mirror plane", "spin the mirror plane", "mirror plane facing another way"],
+    "technical": ["mirror plane rotation"],
+    "related": ["Reflector3D"],
+    "example": "<Reflector3D rotation={[0, 45, 0]} />"
+  },
+  {
+    "name": "Reflector3D.scale",
+    "kind": "setting",
+    "one_line": "Sizes the mirror plane: one number, or [x, y, z] to stretch it.",
+    "plain": ["make the mirror plane bigger", "shrink the mirror plane", "resize the mirror plane", "stretch the mirror plane"],
+    "technical": ["mirror plane scale"],
+    "related": ["Reflector3D"],
+    "example": "<Reflector3D scale={1.5} />"
+  },
+  {
+    "name": "Ring3D.castShadow",
+    "kind": "setting",
+    "one_line": "Whether the flat ring throws a shadow; false opts it out.",
+    "plain": ["flat ring throws a shadow", "stop the flat ring casting shadow", "remove the flat ring shadow", "shadow under the flat ring"],
+    "technical": ["flat ring shadow casting"],
+    "related": ["Scene3D.shadows", "Ring3D"],
+    "example": "<Ring3D castShadow={false} />"
+  },
+  {
+    "name": "Ring3D.instances",
+    "kind": "setting",
+    "one_line": "Draws many copies of the flat ring from a list of 4x4 matrices, with optional colours.",
+    "plain": ["many copies of the flat ring", "repeat the flat ring", "crowd of flat ring copies", "scatter the flat ring around"],
+    "technical": ["flat ring instancing"],
+    "related": ["ringInstances", "gridInstances", "Ring3D"],
+    "example": "<Ring3D instances={ringInstances(12, 2)} />"
+  },
+  {
+    "name": "Ring3D.material",
+    "kind": "setting",
+    "one_line": "The surface of the flat ring: colour, shine and see-through, a Material3D.",
+    "plain": ["colour of the flat ring", "make the flat ring shiny", "what covers the flat ring", "paint the flat ring"],
+    "technical": ["flat ring material"],
+    "related": ["materials", "Ring3D"],
+    "example": "<Ring3D material={materials.gold} />"
+  },
+  {
+    "name": "Ring3D.position",
+    "kind": "setting",
+    "one_line": "Where the flat ring sits, as [x, y, z] in world units.",
+    "plain": ["move the flat ring", "place the flat ring", "flat ring left or right", "flat ring higher or lower"],
+    "technical": ["flat ring position"],
+    "related": ["Ring3D"],
+    "example": "<Ring3D position={[1, 0.5, 0]} />"
+  },
+  {
+    "name": "Ring3D.receiveShadow",
+    "kind": "setting",
+    "one_line": "Whether shadows from other objects land on the flat ring; false keeps it clean.",
+    "plain": ["shadows cast onto the flat ring", "stop shadows on the flat ring", "keep the flat ring unshaded", "no dark patches on flat ring"],
+    "technical": ["flat ring shadow receiving"],
+    "related": ["Scene3D.shadows", "Ring3D"],
+    "example": "<Ring3D receiveShadow={false} />"
+  },
+  {
+    "name": "Ring3D.rotation",
+    "kind": "setting",
+    "one_line": "Turns the flat ring, as [x, y, z] angles in degrees.",
+    "plain": ["turn the flat ring", "tilt the flat ring", "spin the flat ring", "flat ring facing another way"],
+    "technical": ["flat ring rotation"],
+    "related": ["Ring3D"],
+    "example": "<Ring3D rotation={[0, 45, 0]} />"
+  },
+  {
+    "name": "Ring3D.scale",
+    "kind": "setting",
+    "one_line": "Sizes the flat ring: one number, or [x, y, z] to stretch it.",
+    "plain": ["make the flat ring bigger", "shrink the flat ring", "resize the flat ring", "stretch the flat ring"],
+    "technical": ["flat ring scale"],
+    "related": ["Ring3D"],
+    "example": "<Ring3D scale={1.5} />"
+  },
+  {
+    "name": "Sdf3D.castShadow",
+    "kind": "setting",
+    "one_line": "Whether the blob shape throws a shadow; false opts it out.",
+    "plain": ["blob shape throws a shadow", "stop the blob shape casting shadow", "remove the blob shape shadow", "shadow under the blob shape"],
+    "technical": ["blob shape shadow casting"],
+    "related": ["Scene3D.shadows", "Sdf3D"],
+    "example": "<Sdf3D node={sdf.sphere(1)} castShadow={false} />"
+  },
+  {
+    "name": "Sdf3D.instances",
+    "kind": "setting",
+    "one_line": "Draws many copies of the blob shape from a list of 4x4 matrices, with optional colours.",
+    "plain": ["many copies of the blob shape", "repeat the blob shape", "crowd of blob shape copies", "scatter the blob shape around"],
+    "technical": ["blob shape instancing"],
+    "related": ["ringInstances", "gridInstances", "Sdf3D"],
+    "example": "<Sdf3D node={sdf.sphere(1)} instances={ringInstances(12, 2)} />"
+  },
+  {
+    "name": "Sdf3D.material",
+    "kind": "setting",
+    "one_line": "The surface of the blob shape: colour, shine and see-through, a Material3D.",
+    "plain": ["colour of the blob shape", "make the blob shape shiny", "what covers the blob shape", "paint the blob shape"],
+    "technical": ["blob shape material"],
+    "related": ["materials", "Sdf3D"],
+    "example": "<Sdf3D node={sdf.sphere(1)} material={materials.gold} />"
+  },
+  {
+    "name": "Sdf3D.position",
+    "kind": "setting",
+    "one_line": "Where the blob shape sits, as [x, y, z] in world units.",
+    "plain": ["move the blob shape", "place the blob shape", "blob shape left or right", "blob shape higher or lower"],
+    "technical": ["blob shape position"],
+    "related": ["Sdf3D"],
+    "example": "<Sdf3D node={sdf.sphere(1)} position={[1, 0.5, 0]} />"
+  },
+  {
+    "name": "Sdf3D.receiveShadow",
+    "kind": "setting",
+    "one_line": "Whether shadows from other objects land on the blob shape; false keeps it clean.",
+    "plain": ["shadows cast onto the blob shape", "stop shadows on the blob shape", "keep the blob shape unshaded", "no dark patches on blob shape"],
+    "technical": ["blob shape shadow receiving"],
+    "related": ["Scene3D.shadows", "Sdf3D"],
+    "example": "<Sdf3D node={sdf.sphere(1)} receiveShadow={false} />"
+  },
+  {
+    "name": "Sdf3D.rotation",
+    "kind": "setting",
+    "one_line": "Turns the blob shape, as [x, y, z] angles in degrees.",
+    "plain": ["turn the blob shape", "tilt the blob shape", "spin the blob shape", "blob shape facing another way"],
+    "technical": ["blob shape rotation"],
+    "related": ["Sdf3D"],
+    "example": "<Sdf3D node={sdf.sphere(1)} rotation={[0, 45, 0]} />"
+  },
+  {
+    "name": "Sdf3D.scale",
+    "kind": "setting",
+    "one_line": "Sizes the blob shape: one number, or [x, y, z] to stretch it.",
+    "plain": ["make the blob shape bigger", "shrink the blob shape", "resize the blob shape", "stretch the blob shape"],
+    "technical": ["blob shape scale"],
+    "related": ["Sdf3D"],
+    "example": "<Sdf3D node={sdf.sphere(1)} scale={1.5} />"
+  },
+  {
+    "name": "Sprite3D.color",
+    "kind": "setting",
+    "one_line": "Colour of the billboard.",
+    "plain": ["recolour the billboard", "change billboard colour", "tint the billboard", "brand colour on the billboard"],
+    "technical": ["billboard colour"],
+    "related": ["Sprite3D"],
+    "example": "<Sprite3D color=\"#38bdf8\" />"
+  },
+  {
+    "name": "Sprite3D.opacity",
+    "kind": "setting",
+    "one_line": "How solid the billboard is, 0 (gone) to 1.",
+    "plain": ["see through billboard", "fade the billboard", "make the billboard faint", "billboard transparency"],
+    "technical": ["billboard opacity"],
+    "related": ["Sprite3D"],
+    "example": "<Sprite3D opacity={0.5} />"
+  },
+  {
+    "name": "Sprite3D.position",
+    "kind": "setting",
+    "one_line": "Where the billboard sits, as [x, y, z] in world units.",
+    "plain": ["move the billboard", "place the billboard", "billboard left or right", "billboard higher or lower"],
+    "technical": ["billboard position"],
+    "related": ["Sprite3D"],
+    "example": "<Sprite3D position={[1, 0.5, 0]} />"
+  },
+  {
+    "name": "Sprite3D.rotation",
+    "kind": "setting",
+    "one_line": "Rolls the billboard around the view direction, in degrees.",
+    "plain": ["turn the billboard", "tilt the billboard", "spin the flat picture", "rotate the floating card"],
+    "technical": ["in-plane roll"],
+    "related": ["Sprite3D"],
+    "example": "<Sprite3D rotation={30} />"
+  },
+  {
+    "name": "Sprite3D.scale",
+    "kind": "setting",
+    "one_line": "Sizes the billboard: one number, or [x, y, z] to stretch it.",
+    "plain": ["make the billboard bigger", "shrink the billboard", "resize the billboard", "stretch the billboard"],
+    "technical": ["billboard scale"],
+    "related": ["Sprite3D"],
+    "example": "<Sprite3D scale={1.5} />"
+  },
+  {
+    "name": "Surface3D.castShadow",
+    "kind": "setting",
+    "one_line": "Whether the math surface throws a shadow; false opts it out.",
+    "plain": ["math surface throws a shadow", "stop the math surface casting shadow", "remove the math surface shadow", "shadow under the math surface"],
+    "technical": ["math surface shadow casting"],
+    "related": ["Scene3D.shadows", "Surface3D"],
+    "example": "<Surface3D fn={(u, v) => [u, Math.sin(u) * Math.cos(v), v]} castShadow={false} />"
+  },
+  {
+    "name": "Surface3D.material",
+    "kind": "setting",
+    "one_line": "The surface of the math surface: colour, shine and see-through, a Material3D.",
+    "plain": ["colour of the math surface", "make the math surface shiny", "what covers the math surface", "paint the math surface"],
+    "technical": ["math surface material"],
+    "related": ["materials", "Surface3D"],
+    "example": "<Surface3D fn={(u, v) => [u, Math.sin(u) * Math.cos(v), v]} material={materials.gold} />"
+  },
+  {
+    "name": "Surface3D.position",
+    "kind": "setting",
+    "one_line": "Where the math surface sits, as [x, y, z] in world units.",
+    "plain": ["move the math surface", "place the math surface", "math surface left or right", "math surface higher or lower"],
+    "technical": ["math surface position"],
+    "related": ["Surface3D"],
+    "example": "<Surface3D fn={(u, v) => [u, Math.sin(u) * Math.cos(v), v]} position={[1, 0.5, 0]} />"
+  },
+  {
+    "name": "Surface3D.receiveShadow",
+    "kind": "setting",
+    "one_line": "Whether shadows from other objects land on the math surface; false keeps it clean.",
+    "plain": ["shadows cast onto the math surface", "stop shadows on the math surface", "keep the math surface unshaded", "no dark patches on math surface"],
+    "technical": ["math surface shadow receiving"],
+    "related": ["Scene3D.shadows", "Surface3D"],
+    "example": "<Surface3D fn={(u, v) => [u, Math.sin(u) * Math.cos(v), v]} receiveShadow={false} />"
+  },
+  {
+    "name": "Surface3D.rotation",
+    "kind": "setting",
+    "one_line": "Turns the math surface, as [x, y, z] angles in degrees.",
+    "plain": ["turn the math surface", "tilt the math surface", "spin the math surface", "math surface facing another way"],
+    "technical": ["math surface rotation"],
+    "related": ["Surface3D"],
+    "example": "<Surface3D fn={(u, v) => [u, Math.sin(u) * Math.cos(v), v]} rotation={[0, 45, 0]} />"
+  },
+  {
+    "name": "Surface3D.scale",
+    "kind": "setting",
+    "one_line": "Sizes the math surface: one number, or [x, y, z] to stretch it.",
+    "plain": ["make the math surface bigger", "shrink the math surface", "resize the math surface", "stretch the math surface"],
+    "technical": ["math surface scale"],
+    "related": ["Surface3D"],
+    "example": "<Surface3D fn={(u, v) => [u, Math.sin(u) * Math.cos(v), v]} scale={1.5} />"
+  },
+  {
+    "name": "Text3D.castShadow",
+    "kind": "setting",
+    "one_line": "Whether the lettering throws a shadow; false opts it out.",
+    "plain": ["lettering throws a shadow", "stop the lettering casting shadow", "remove the lettering shadow", "shadow under the lettering"],
+    "technical": ["lettering shadow casting"],
+    "related": ["Scene3D.shadows", "Text3D"],
+    "example": "<Text3D castShadow={false}>HELLO</Text3D>"
+  },
+  {
+    "name": "Text3D.material",
+    "kind": "setting",
+    "one_line": "The surface of the lettering: colour, shine and see-through, a Material3D.",
+    "plain": ["colour of the lettering", "make the lettering shiny", "what covers the lettering", "paint the lettering"],
+    "technical": ["lettering material"],
+    "related": ["materials", "Text3D"],
+    "example": "<Text3D material={materials.gold}>HELLO</Text3D>"
+  },
+  {
+    "name": "Text3D.position",
+    "kind": "setting",
+    "one_line": "Where the lettering sits, as [x, y, z] in world units.",
+    "plain": ["move the lettering", "place the lettering", "lettering left or right", "lettering higher or lower"],
+    "technical": ["lettering position"],
+    "related": ["Text3D"],
+    "example": "<Text3D position={[1, 0.5, 0]}>HELLO</Text3D>"
+  },
+  {
+    "name": "Text3D.receiveShadow",
+    "kind": "setting",
+    "one_line": "Whether shadows from other objects land on the lettering; false keeps it clean.",
+    "plain": ["shadows cast onto the lettering", "stop shadows on the lettering", "keep the lettering unshaded", "no dark patches on lettering"],
+    "technical": ["lettering shadow receiving"],
+    "related": ["Scene3D.shadows", "Text3D"],
+    "example": "<Text3D receiveShadow={false}>HELLO</Text3D>"
+  },
+  {
+    "name": "Text3D.rotation",
+    "kind": "setting",
+    "one_line": "Turns the lettering, as [x, y, z] angles in degrees.",
+    "plain": ["turn the lettering", "tilt the lettering", "spin the lettering", "lettering facing another way"],
+    "technical": ["lettering rotation"],
+    "related": ["Text3D"],
+    "example": "<Text3D rotation={[0, 45, 0]}>HELLO</Text3D>"
+  },
+  {
+    "name": "Text3D.scale",
+    "kind": "setting",
+    "one_line": "Sizes the lettering: one number, or [x, y, z] to stretch it.",
+    "plain": ["make the lettering bigger", "shrink the lettering", "resize the lettering", "stretch the lettering"],
+    "technical": ["lettering scale"],
+    "related": ["Text3D"],
+    "example": "<Text3D scale={1.5}>HELLO</Text3D>"
+  },
+  {
+    "name": "Tube3D.castShadow",
+    "kind": "setting",
+    "one_line": "Whether the tube throws a shadow; false opts it out.",
+    "plain": ["tube throws a shadow", "stop the tube casting shadow", "remove the tube shadow", "shadow under the tube"],
+    "technical": ["tube shadow casting"],
+    "related": ["Scene3D.shadows", "Tube3D"],
+    "example": "<Tube3D path={[[-1, 0, 0], [0, 1, 0], [1, 0, 0]]} radius={0.1} castShadow={false} />"
+  },
+  {
+    "name": "Tube3D.instances",
+    "kind": "setting",
+    "one_line": "Draws many copies of the tube from a list of 4x4 matrices, with optional colours.",
+    "plain": ["many copies of the tube", "repeat the tube", "crowd of tube copies", "scatter the tube around"],
+    "technical": ["tube instancing"],
+    "related": ["ringInstances", "gridInstances", "Tube3D"],
+    "example": "<Tube3D path={[[-1, 0, 0], [0, 1, 0], [1, 0, 0]]} radius={0.1} instances={ringInstances(12, 2)} />"
+  },
+  {
+    "name": "Tube3D.material",
+    "kind": "setting",
+    "one_line": "The surface of the tube: colour, shine and see-through, a Material3D.",
+    "plain": ["colour of the tube", "make the tube shiny", "what covers the tube", "paint the tube"],
+    "technical": ["tube material"],
+    "related": ["materials", "Tube3D"],
+    "example": "<Tube3D path={[[-1, 0, 0], [0, 1, 0], [1, 0, 0]]} radius={0.1} material={materials.gold} />"
+  },
+  {
+    "name": "Tube3D.position",
+    "kind": "setting",
+    "one_line": "Where the tube sits, as [x, y, z] in world units.",
+    "plain": ["move the tube", "place the tube", "tube left or right", "tube higher or lower"],
+    "technical": ["tube position"],
+    "related": ["Tube3D"],
+    "example": "<Tube3D path={[[-1, 0, 0], [0, 1, 0], [1, 0, 0]]} radius={0.1} position={[1, 0.5, 0]} />"
+  },
+  {
+    "name": "Tube3D.receiveShadow",
+    "kind": "setting",
+    "one_line": "Whether shadows from other objects land on the tube; false keeps it clean.",
+    "plain": ["shadows cast onto the tube", "stop shadows on the tube", "keep the tube unshaded", "no dark patches on tube"],
+    "technical": ["tube shadow receiving"],
+    "related": ["Scene3D.shadows", "Tube3D"],
+    "example": "<Tube3D path={[[-1, 0, 0], [0, 1, 0], [1, 0, 0]]} radius={0.1} receiveShadow={false} />"
+  },
+  {
+    "name": "Tube3D.rotation",
+    "kind": "setting",
+    "one_line": "Turns the tube, as [x, y, z] angles in degrees.",
+    "plain": ["turn the tube", "tilt the tube", "spin the tube", "tube facing another way"],
+    "technical": ["tube rotation"],
+    "related": ["Tube3D"],
+    "example": "<Tube3D path={[[-1, 0, 0], [0, 1, 0], [1, 0, 0]]} radius={0.1} rotation={[0, 45, 0]} />"
+  },
+  {
+    "name": "Tube3D.scale",
+    "kind": "setting",
+    "one_line": "Sizes the tube: one number, or [x, y, z] to stretch it.",
+    "plain": ["make the tube bigger", "shrink the tube", "resize the tube", "stretch the tube"],
+    "technical": ["tube scale"],
+    "related": ["Tube3D"],
+    "example": "<Tube3D path={[[-1, 0, 0], [0, 1, 0], [1, 0, 0]]} radius={0.1} scale={1.5} />"
+  },
+  {
+    "name": "AxesHelper3D.objectId",
+    "kind": "setting",
+    "one_line": "Numbers the axis arrows from 1 to 255 so Scene3D.output can pick it out.",
+    "plain": ["number the axis arrows", "pick out the axis arrows", "select the axis arrows alone", "matte just the axis arrows"],
+    "technical": ["axis arrows object id"],
+    "related": ["Scene3D.output", "AxesHelper3D"],
+    "example": "<AxesHelper3D objectId={1} />"
+  },
+  {
+    "name": "CustomMesh3D.objectId",
+    "kind": "setting",
+    "one_line": "Numbers the custom shape from 1 to 255 so Scene3D.output can pick it out.",
+    "plain": ["number the custom shape", "pick out the custom shape", "select the custom shape alone", "matte just the custom shape"],
+    "technical": ["custom shape object id"],
+    "related": ["Scene3D.output", "CustomMesh3D"],
+    "example": "<CustomMesh3D positions={[[0, 0, 0], [1, 0, 0], [0, 1, 0]]} objectId={1} />"
+  },
+  {
+    "name": "Edges3D.objectId",
+    "kind": "setting",
+    "one_line": "Numbers the edge lines from 1 to 255 so Scene3D.output can pick it out.",
+    "plain": ["number the edge lines", "pick out the edge lines", "select the edge lines alone", "matte just the edge lines"],
+    "technical": ["edge lines object id"],
+    "related": ["Scene3D.output", "Edges3D"],
+    "example": "<Edges3D geometry=\"box\" objectId={1} />"
+  },
+  {
+    "name": "Extrude3D.objectId",
+    "kind": "setting",
+    "one_line": "Numbers the extruded shape from 1 to 255 so Scene3D.output can pick it out.",
+    "plain": ["number the extruded shape", "pick out the extruded shape", "select the extruded shape alone", "matte just the extruded shape"],
+    "technical": ["extruded shape object id"],
+    "related": ["Scene3D.output", "Extrude3D"],
+    "example": "<Extrude3D contours={[[[0, 0], [1, 0], [0.5, 1]]]} depth={0.3} objectId={1} />"
+  },
+  {
+    "name": "GridHelper3D.objectId",
+    "kind": "setting",
+    "one_line": "Numbers the floor grid from 1 to 255 so Scene3D.output can pick it out.",
+    "plain": ["number the floor grid", "pick out the floor grid", "select the floor grid alone", "matte just the floor grid"],
+    "technical": ["floor grid object id"],
+    "related": ["Scene3D.output", "GridHelper3D"],
+    "example": "<GridHelper3D objectId={1} />"
+  },
+  {
+    "name": "Group3D.objectId",
+    "kind": "setting",
+    "one_line": "Numbers the group from 1 to 255 so Scene3D.output can pick it out.",
+    "plain": ["number the group", "pick out the group", "select the group alone", "matte just the group"],
+    "technical": ["group object id"],
+    "related": ["Scene3D.output", "Group3D"],
+    "example": "<Group3D objectId={1}><Mesh geometry=\"box\" /></Group3D>"
+  },
+  {
+    "name": "Lathe3D.objectId",
+    "kind": "setting",
+    "one_line": "Numbers the lathe shape from 1 to 255 so Scene3D.output can pick it out.",
+    "plain": ["number the lathe shape", "pick out the lathe shape", "select the lathe shape alone", "matte just the lathe shape"],
+    "technical": ["lathe shape object id"],
+    "related": ["Scene3D.output", "Lathe3D"],
+    "example": "<Lathe3D points={[[0.1, -0.5], [0.6, 0], [0.3, 0.5]]} objectId={1} />"
+  },
+  {
+    "name": "Line3D.objectId",
+    "kind": "setting",
+    "one_line": "Numbers the space line from 1 to 255 so Scene3D.output can pick it out.",
+    "plain": ["number the space line", "pick out the space line", "select the space line alone", "matte just the space line"],
+    "technical": ["space line object id"],
+    "related": ["Scene3D.output", "Line3D"],
+    "example": "<Line3D points={[[-1, 0, 0], [1, 0, 0]]} objectId={1} />"
+  },
+  {
+    "name": "LineSegments3D.objectId",
+    "kind": "setting",
+    "one_line": "Numbers the line segments from 1 to 255 so Scene3D.output can pick it out.",
+    "plain": ["number the line segments", "pick out the line segments", "select the line segments alone", "matte just the line segments"],
+    "technical": ["line segments object id"],
+    "related": ["Scene3D.output", "LineSegments3D"],
+    "example": "<LineSegments3D segments={[[[-1, 0, 0], [1, 0, 0]]]} objectId={1} />"
+  },
+  {
+    "name": "Mesh.objectId",
+    "kind": "setting",
+    "one_line": "Numbers the model from 1 to 255 so Scene3D.output can pick it out.",
+    "plain": ["number the model", "pick out the model", "select the model alone", "matte just the model", "name one part", "select one object", "mark this shape", "pick a part"],
+    "technical": ["model object id"],
+    "related": ["Scene3D.output", "Mesh"],
+    "example": "<Mesh geometry=\"box\" objectId={1} />"
+  },
+  {
+    "name": "Points3D.objectId",
+    "kind": "setting",
+    "one_line": "Numbers the point cloud from 1 to 255 so Scene3D.output can pick it out.",
+    "plain": ["number the point cloud", "pick out the point cloud", "select the point cloud alone", "matte just the point cloud"],
+    "technical": ["point cloud object id"],
+    "related": ["Scene3D.output", "Points3D"],
+    "example": "<Points3D positions={[[0, 0, 0], [1, 0, 0]]} objectId={1} />"
+  },
+  {
+    "name": "Polygon3D.objectId",
+    "kind": "setting",
+    "one_line": "Numbers the flat polygon from 1 to 255 so Scene3D.output can pick it out.",
+    "plain": ["number the flat polygon", "pick out the flat polygon", "select the flat polygon alone", "matte just the flat polygon"],
+    "technical": ["flat polygon object id"],
+    "related": ["Scene3D.output", "Polygon3D"],
+    "example": "<Polygon3D points={[[0, 0], [1, 0], [0.5, 1]]} objectId={1} />"
+  },
+  {
+    "name": "Reflector3D.objectId",
+    "kind": "setting",
+    "one_line": "Numbers the mirror plane from 1 to 255 so Scene3D.output can pick it out.",
+    "plain": ["number the mirror plane", "pick out the mirror plane", "select the mirror plane alone", "matte just the mirror plane"],
+    "technical": ["mirror plane object id"],
+    "related": ["Scene3D.output", "Reflector3D"],
+    "example": "<Reflector3D objectId={1} />"
+  },
+  {
+    "name": "Ring3D.objectId",
+    "kind": "setting",
+    "one_line": "Numbers the flat ring from 1 to 255 so Scene3D.output can pick it out.",
+    "plain": ["number the flat ring", "pick out the flat ring", "select the flat ring alone", "matte just the flat ring"],
+    "technical": ["flat ring object id"],
+    "related": ["Scene3D.output", "Ring3D"],
+    "example": "<Ring3D objectId={1} />"
+  },
+  {
+    "name": "Sdf3D.objectId",
+    "kind": "setting",
+    "one_line": "Numbers the blob shape from 1 to 255 so Scene3D.output can pick it out.",
+    "plain": ["number the blob shape", "pick out the blob shape", "select the blob shape alone", "matte just the blob shape"],
+    "technical": ["blob shape object id"],
+    "related": ["Scene3D.output", "Sdf3D"],
+    "example": "<Sdf3D node={sdf.sphere(1)} objectId={1} />"
+  },
+  {
+    "name": "Sprite3D.objectId",
+    "kind": "setting",
+    "one_line": "Numbers the billboard from 1 to 255 so Scene3D.output can pick it out.",
+    "plain": ["number the billboard", "pick out the billboard", "select the billboard alone", "matte just the billboard"],
+    "technical": ["billboard object id"],
+    "related": ["Scene3D.output", "Sprite3D"],
+    "example": "<Sprite3D objectId={1} />"
+  },
+  {
+    "name": "Surface3D.objectId",
+    "kind": "setting",
+    "one_line": "Numbers the math surface from 1 to 255 so Scene3D.output can pick it out.",
+    "plain": ["number the math surface", "pick out the math surface", "select the math surface alone", "matte just the math surface"],
+    "technical": ["math surface object id"],
+    "related": ["Scene3D.output", "Surface3D"],
+    "example": "<Surface3D fn={(u, v) => [u, Math.sin(u) * Math.cos(v), v]} objectId={1} />"
+  },
+  {
+    "name": "Text3D.objectId",
+    "kind": "setting",
+    "one_line": "Numbers the lettering from 1 to 255 so Scene3D.output can pick it out.",
+    "plain": ["number the lettering", "pick out the lettering", "select the lettering alone", "matte just the lettering"],
+    "technical": ["lettering object id"],
+    "related": ["Scene3D.output", "Text3D"],
+    "example": "<Text3D objectId={1}>HELLO</Text3D>"
+  },
+  {
+    "name": "Tube3D.objectId",
+    "kind": "setting",
+    "one_line": "Numbers the tube from 1 to 255 so Scene3D.output can pick it out.",
+    "plain": ["number the tube", "pick out the tube", "select the tube alone", "matte just the tube"],
+    "technical": ["tube object id"],
+    "related": ["Scene3D.output", "Tube3D"],
+    "example": "<Tube3D path={[[-1, 0, 0], [0, 1, 0], [1, 0, 0]]} radius={0.1} objectId={1} />"
   }
 ]
