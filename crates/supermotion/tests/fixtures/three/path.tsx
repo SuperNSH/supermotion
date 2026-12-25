@@ -25,7 +25,9 @@ expect({ mode: "path", samples: 0 }, "Scene3D: quality samples must be from 1 to
 expect({ mode: "path", samples: 1.5 }, "Scene3D: quality samples must be from 1 to 4096, not 1.5");
 expect({ mode: "path", bounces: 17 }, "Scene3D: quality bounces must be from 1 to 16, not 17");
 expect({ mode: "path", seed: -1 }, "Scene3D: quality seed must be from 0 to 4294967295, not -1");
-expect({ mode: "path", sample: 8 }, 'Scene3D: quality takes mode, samples, bounces and seed, not "sample"');
+expect({ mode: "path", sample: 8 }, 'Scene3D: quality takes mode, samples, bounces, seed, denoise and caustics, not "sample"');
+expect({ mode: "path", denoise: 1 }, "Scene3D: quality denoise must be true or false");
+expect({ mode: "path", caustics: "on" }, "Scene3D: quality caustics must be true or false");
 assert(!("quality" in sceneDesc({ camera })), "no quality, no field");
 assert(!("quality" in sceneDesc({ camera, quality: null })), "quality={null} is off");
 
@@ -51,6 +53,7 @@ mount(() => (
   <>
     <Composition id="path" width={64} height={48} fps={30} durationInFrames={3} component={shot(traced, false)} />
     <Composition id="blurred" width={64} height={48} fps={30} durationInFrames={3} component={shot(traced, true)} />
+    <Composition id="denoised" width={64} height={48} fps={30} durationInFrames={3} component={shot({ ...traced, denoise: true }, false)} />
     <Composition id="seeded" width={64} height={48} fps={30} durationInFrames={3} component={shot({ ...traced, seed: 1 }, false)} />
     <Composition id="raster" width={64} height={48} fps={30} durationInFrames={3} component={shot(undefined, false)} />
   </>

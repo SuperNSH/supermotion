@@ -2440,8 +2440,12 @@ fn quality(value: Option<&Value>) -> Result<Option<PathTrace>> {
             "samples" => path.samples = read(1, MAX_PATH_SAMPLES)?,
             "bounces" => path.bounces = read(1, MAX_PATH_BOUNCES)?,
             "seed" => path.seed = read(0, u32::MAX)?,
+            "denoise" => path.denoise = flag(Some(value), "quality denoise", false)?,
+            "caustics" => path.caustics = flag(Some(value), "quality caustics", false)?,
             other => {
-                return Err(Error::new(format!("quality takes mode, samples, bounces and seed, not \"{other}\"")));
+                return Err(Error::new(format!(
+                    "quality takes mode, samples, bounces, seed, denoise and caustics, not \"{other}\""
+                )));
             }
         }
     }
@@ -3595,12 +3599,19 @@ mod tests {
         assert_eq!(parse(r#","quality":{"mode":"path"}"#)?.path, Some(PathTrace::default()));
         let settings = parse(r#","quality":{"mode":"path","samples":9,"bounces":2,"seed":4294967295}"#)?.path;
         assert_eq!(settings.map(|path| (path.samples, path.bounces, path.seed)), Some((9, 2, u32::MAX)));
+        let extras = parse(r#","quality":{"mode":"path","denoise":true,"caustics":true}"#)?.path;
+        assert_eq!(extras.map(|settings| (settings.denoise, settings.caustics)), Some((true, true)));
         for (quality, wanted) in [
             (r#"{"mode":"raster"}"#, "Scene3D: quality mode must be \"path\""),
             (r#"{"mode":"path","samples":4097}"#, "quality samples must be a whole number from 1 to 4096"),
             (r#"{"mode":"path","bounces":0}"#, "quality bounces must be a whole number from 1 to 16"),
             (r#"{"mode":"path","seed":1.5}"#, "quality seed must be a whole number from 0 to 4294967295"),
-            (r#"{"mode":"path","depth":1}"#, "quality takes mode, samples, bounces and seed, not \"depth\""),
+            (
+                r#"{"mode":"path","depth":1}"#,
+                "quality takes mode, samples, bounces, seed, denoise and caustics, not \"depth\"",
+            ),
+            (r#"{"mode":"path","denoise":1}"#, "quality denoise must be true or false"),
+            (r#"{"mode":"path","caustics":"on"}"#, "quality caustics must be true or false"),
         ] {
             let message = parse(&format!(r#","quality":{quality}"#)).err().map(|error| error.message().to_owned());
             assert!(message.as_ref().is_some_and(|message| message.contains(wanted)), "{message:?}");

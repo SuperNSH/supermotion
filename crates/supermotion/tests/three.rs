@@ -410,7 +410,8 @@ fn path_quality_traces_the_same_frames_under_every_renderer_worker_count_and_sta
     assert!(traced != draw("raster", Renderer::Cpu, 1, None), "path mode draws its own picture");
     assert!(traced != draw("seeded", Renderer::Cpu, 1, None), "the seed changes the grain");
     let renderers = if have_gpu() { vec![Renderer::Cpu, Renderer::Gpu, Renderer::Auto] } else { vec![Renderer::Cpu] };
-    for id in ["path", "blurred"] {
+    assert!(traced != draw("denoised", Renderer::Cpu, 1, None), "denoise reaches the tracer from TSX");
+    for id in ["path", "blurred", "denoised"] {
         let first = draw(id, Renderer::Cpu, 1, None);
         for &renderer in &renderers {
             assert!(first == draw(id, renderer, 4, None), "{id} under {renderer:?}");

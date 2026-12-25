@@ -14,6 +14,7 @@
 - `supermotion`: `gridSim({ rule: "life" })` bakes the game of life, with `birth`, `survive`, `wrap`, a seeded `start.density` and discs that add live cells.
 - `supermotion`: `gridSim({ rule: "ripple" })` bakes water ripples with drops and moving discs that leave a wake; `useBake(name).image(track, at)` shows a grid track in `<Img>` or as a 3D `map`.
 - `supermotion`: `Scene3D quality={{ mode: "path" }}` path traces a scene on the CPU.
+- `supermotion`: path mode takes `denoise` and `caustics`, and draws `clearcoat`, `sheen` and frosted glass.
 - `supermotion`: 3D surfaces and light: `Water3D`, bump maps (MTL `map_Bump` included), `<Mesh decals>`, `godRays`, shaped bokeh, a physical sky and light panels as environments, soft shadows from `rectArea` lights (`shadowSamples`), triplanar mapping and spot light maps with caustics.
 - `supermotion`: `Scene3D output` draws depth, normals, object ids or a matte; `surfaceMaterial` changes a lit surface with WGSL; `material={{ matcap }}`; `toneMapping="agx"`; `focalLength` and `fStop` cameras, `dollyZoom` and `stereoCameras`.
 - `supermotion`: `useScatter` spreads copies over a surface; `Text3D path` and `pathInstances` place along a path; `geoContours` extrudes GeoJSON; `useImageGrid` turns a picture into terrain or blocks; `<Mesh reach lookAt floor>` poses a model's limbs; `<Limb>` and `twoBone` draw two-part limbs.

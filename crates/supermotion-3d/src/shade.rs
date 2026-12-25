@@ -221,6 +221,13 @@ impl Lighting {
             .map(|(to_light, radiance)| (to_light, reach, radiance * self.pattern(light, position)))
     }
 
+    pub(crate) fn lamp_position(&self, index: usize) -> Option<Vec3> {
+        match self.direct[index] {
+            Direct::Local { position, .. } => Some(position),
+            _ => None,
+        }
+    }
+
     pub(crate) fn rect_light(&self, index: usize) -> Option<RectArea> {
         match self.direct[index] {
             Direct::RectArea(rect) => Some(rect),
@@ -820,14 +827,14 @@ fn shade_rect_area(rect: RectArea, s: &ShadePoint) -> Vec3 {
     (diffuse + specular_total) * rect.radiance
 }
 
-fn charlie_d(nh: f32, inv_alpha: f32) -> f32 {
+pub(crate) fn charlie_d(nh: f32, inv_alpha: f32) -> f32 {
     let cos2h = nh * nh;
     let sin2h = (1.0 - cos2h).max(0.0078125);
     let d = (2.0 + inv_alpha) * sin2h.powf(inv_alpha * 0.5) / (2.0 * PI);
     if d.is_finite() { d } else { 0.0 }
 }
 
-fn sheen_vis(nl: f32, nv: f32) -> f32 {
+pub(crate) fn sheen_vis(nl: f32, nv: f32) -> f32 {
     1.0 / (4.0 * (nl + nv - nl * nv).max(0.1))
 }
 

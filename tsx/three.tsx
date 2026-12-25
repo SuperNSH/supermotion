@@ -394,7 +394,7 @@ export type ObjectDesc3D = ShadowFlags3D & ModelPose3D & {
   material?: Material3D;
 };
 
-export type Quality3D = { mode: "path"; samples?: number; bounces?: number; seed?: number };
+export type Quality3D = { mode: "path"; samples?: number; bounces?: number; seed?: number; denoise?: boolean; caustics?: boolean };
 
 export type Scene3DDesc = {
   camera: Camera3D | ModelCamera3D;
@@ -1998,8 +1998,8 @@ function qualityJson(component: string, quality: Quality3D | null | undefined): 
   if (quality === undefined || quality === null) return null;
   if (quality.mode !== "path") throw new Error(`${component}: quality mode must be "path", not "${quality.mode}"`);
   for (const key of Object.keys(quality)) {
-    if (!["mode", "samples", "bounces", "seed"].includes(key)) {
-      throw new Error(`${component}: quality takes mode, samples, bounces and seed, not "${key}"`);
+    if (!["mode", "samples", "bounces", "seed", "denoise", "caustics"].includes(key)) {
+      throw new Error(`${component}: quality takes mode, samples, bounces, seed, denoise and caustics, not "${key}"`);
     }
   }
   const whole = (name: "samples" | "bounces" | "seed", min: number, max: number): number | undefined => {
@@ -2009,11 +2009,20 @@ function qualityJson(component: string, quality: Quality3D | null | undefined): 
     }
     return value;
   };
+  const flag = (name: "denoise" | "caustics"): boolean | undefined => {
+    const value: unknown = quality[name];
+    if (value !== undefined && typeof value !== "boolean") {
+      throw new Error(`${component}: quality ${name} must be true or false`);
+    }
+    return value;
+  };
   return {
     mode: "path",
     samples: whole("samples", 1, 4096),
     bounces: whole("bounces", 1, 16),
     seed: whole("seed", 0, 4294967295),
+    denoise: flag("denoise"),
+    caustics: flag("caustics"),
   };
 }
 
