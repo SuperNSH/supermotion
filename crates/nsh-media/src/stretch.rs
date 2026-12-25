@@ -13,6 +13,21 @@ pub(crate) struct Stretch {
     tempo: Option<Tempo>,
 }
 
+pub fn sped_up_mono(samples: &[f32], tempo: f64, length: usize) -> Vec<f32> {
+    let mut source = samples.iter().map(|&sample| [sample, sample]);
+    let mut pull = || Ok(source.next());
+    let mut stretched = Tempo::new(tempo);
+    let mut out = Vec::with_capacity(length);
+    while out.len() < length {
+        match stretched.next(&mut pull) {
+            Ok(Some([sample, _])) => out.push(sample),
+            _ => break,
+        }
+    }
+    out.resize(length, 0.0);
+    out
+}
+
 impl Stretch {
     pub(crate) fn new(varispeed: f64, tempo: f64) -> Option<Self> {
         let varispeed = (varispeed != 1.0).then(|| Varispeed::new(varispeed));
@@ -228,5 +243,19 @@ impl Tempo {
                 self.ready.push_back(frame);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_sped_up_tone_is_shorter_and_keeps_its_pitch() {
+        let tone: Vec<f32> = (0..48_000).map(|index| (index as f32 * 2.0 * PI * 440.0 / 48_000.0).sin()).collect();
+        let out = sped_up_mono(&tone, 1.25, 38_400);
+        assert_eq!(out.len(), 38_400);
+        let rising = out[4_800..33_600].windows(2).filter(|pair| pair[0] < 0.0 && pair[1] >= 0.0).count();
+        assert!(rising.abs_diff(264) <= 4, "440 Hz over 0.6 s, got {rising} cycles");
     }
 }

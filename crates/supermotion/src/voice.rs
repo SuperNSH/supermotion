@@ -5,7 +5,7 @@ use std::{
 };
 
 use clap::ValueEnum;
-use nsh_media::{decode_mono, ffmpeg_binary};
+use nsh_media::{decode_mono, ffmpeg_binary, sped_up_mono};
 use serde_json::{Value, json};
 
 use crate::error::Error;
@@ -28,6 +28,7 @@ const CACHE_DIR: &str = ".supermotion/voice-cache";
 const WORD_TIMING: &str = "estimated";
 const ALIGNED_WORD_TIMING: &str = "aligned";
 const MIN_WORD_MS: f64 = 40.0;
+const MAX_SPEEDUP: f64 = 1.25;
 const CUE_CHARS: i64 = 42;
 const CUE_MS: i64 = 4000;
 const CUE_GAP_MS: i64 = 800;
@@ -58,6 +59,7 @@ pub(crate) struct Scene {
     pub text: String,
     pub voice: Option<String>,
     pub pause_after: Option<f64>,
+    pub max_seconds: Option<f64>,
 }
 
 pub(crate) fn parse_script(path: &Path, text: &str) -> Result<Vec<Scene>, Error> {
@@ -99,7 +101,13 @@ fn paragraph_scenes(text: &str, markdown: bool) -> Vec<Scene> {
         .map(|paragraph| normalized(paragraph))
         .filter(|text| !text.is_empty())
         .enumerate()
-        .map(|(index, text)| Scene { id: format!("scene-{}", index + 1), text, voice: None, pause_after: None })
+        .map(|(index, text)| Scene {
+            id: format!("scene-{}", index + 1),
+            text,
+            voice: None,
+            pause_after: None,
+            max_seconds: None,
+        })
         .collect()
 }
 
@@ -130,7 +138,7 @@ fn json_scenes(text: &str) -> Result<Vec<Scene>, Error> {
     let value: Value =
         serde_json::from_str(text).map_err(|error| Error::invalid(format!("the script is not JSON: {error}")))?;
     let items = value.as_array().ok_or_else(|| {
-        Error::invalid(r#"a JSON script is an array of {"id", "text", "voice"?, "pauseAfter"?} objects"#)
+        Error::invalid(r#"a JSON script is an array of {"id", "text", "voice"?, "pauseAfter"?, "maxSeconds"?} objects"#)
     })?;
     let mut scenes: Vec<Scene> = Vec::with_capacity(items.len());
     for (index, item) in items.iter().enumerate() {
@@ -151,9 +159,11 @@ fn json_scene(index: usize, item: &Value) -> Result<Scene, Error> {
     let number = index + 1;
     let object =
         item.as_object().ok_or_else(|| Error::invalid(format!("scene {number} must be an object, got {item}")))?;
-    if let Some(key) = object.keys().find(|key| !matches!(key.as_str(), "id" | "text" | "voice" | "pauseAfter")) {
+    if let Some(key) =
+        object.keys().find(|key| !matches!(key.as_str(), "id" | "text" | "voice" | "pauseAfter" | "maxSeconds"))
+    {
         return Err(Error::invalid(format!(
-            "scene {number} has the unknown key {key:?}; the keys are id, text, voice and pauseAfter"
+            "scene {number} has the unknown key {key:?}; the keys are id, text, voice, pauseAfter and maxSeconds"
         )));
     }
     let id = object
@@ -189,7 +199,13 @@ fn json_scene(index: usize, item: &Value) -> Result<Scene, Error> {
             })?)
         }
     };
-    Ok(Scene { id: id.to_owned(), text, voice, pause_after })
+    let max_seconds = match object.get("maxSeconds") {
+        None => None,
+        Some(value) => Some(value.as_f64().filter(|seconds| *seconds > 0.0).ok_or_else(|| {
+            Error::invalid(format!("scene {id:?}: maxSeconds must be a number above 0, got {value}"))
+        })?),
+    };
+    Ok(Scene { id: id.to_owned(), text, voice, pause_after, max_seconds })
 }
 
 fn normalized(text: &str) -> String {
@@ -589,7 +605,7 @@ pub(crate) fn synthesize(request: &Synthesis) -> Result<Synthesized, Error> {
             store_scene(&synth, scene, voice, request.rate, &raw, &stored)?;
         }
         let decoded = decode_mono(&stored, SAMPLE_RATE)?;
-        clips.push(clip_of(&scene.text, decoded.samples.clone()));
+        clips.push(clip_of(&scene.text, fitted(scene, decoded.samples.clone())?));
     }
     let mut samples: Vec<f32> = Vec::new();
     let mut spoken = Vec::with_capacity(scenes.len());
@@ -915,6 +931,27 @@ fn declick(samples: &mut [f32]) {
         samples[index] *= gain;
         samples[length - 1 - index] *= gain;
     }
+}
+
+fn fitted(scene: &Scene, samples: Vec<f32>) -> Result<Vec<f32>, Error> {
+    let Some(max) = scene.max_seconds else {
+        return Ok(samples);
+    };
+    let length = (max * f64::from(SAMPLE_RATE)).floor() as usize;
+    if samples.len() <= length {
+        return Ok(samples);
+    }
+    let tempo = samples.len() as f64 / length as f64;
+    if tempo > MAX_SPEEDUP {
+        return Err(Error::invalid(format!(
+            "scene {:?} is {:.1} s; it cannot fit {max} s at {MAX_SPEEDUP}x",
+            scene.id,
+            samples.len() as f64 / f64::from(SAMPLE_RATE)
+        )));
+    }
+    let mut fitted = sped_up_mono(&samples, tempo, length);
+    declick(&mut fitted);
+    Ok(fitted)
 }
 
 fn clip_of(text: &str, samples: Vec<f32>) -> Clip {

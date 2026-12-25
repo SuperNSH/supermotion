@@ -345,6 +345,34 @@ fn aligned_words_take_the_heard_times_and_a_missed_word_is_placed_between_them()
 
 #[cfg(unix)]
 #[test]
+fn a_scene_longer_than_its_max_seconds_is_sped_up_to_fit() {
+    let dir = scratch();
+    let template = fake_engine(dir.path());
+    long_tone(dir.path(), 4);
+    let run = |script: &str, out: &str| {
+        write_script(dir.path(), "talk.json", script);
+        cli(dir.path(), &["voice", "talk.json", "-o", out, "--engine", "command", "--command", &template])
+    };
+    let plain = run(r#"[{"id":"intro","text":"one two three four"}]"#, "voice.wav");
+    assert!(plain.status.success(), "{}", words_of(&plain));
+    let before = word_times(&timings_of(dir.path())["scenes"][0]);
+    let fitted = run(r#"[{"id":"intro","text":"one two three four","maxSeconds":3.5}]"#, "voice.wav");
+    assert!(fitted.status.success(), "{}", words_of(&fitted));
+    let timings = timings_of(dir.path());
+    assert_eq!(timings["duration"], 3.5);
+    assert_eq!(std::fs::metadata(dir.path().join("voice.wav")).expect("the WAV").len(), 44 + 168_000 * 2);
+    for (long, short) in before.iter().zip(word_times(&timings["scenes"][0])) {
+        assert!((short.2 as f64 - long.2 as f64 * 0.875).abs() <= 1.0, "{before:?} {timings}");
+    }
+    let refused = run(r#"[{"id":"intro","text":"one two three four","maxSeconds":3}]"#, "short.wav");
+    assert!(!refused.status.success());
+    let text = words_of(&refused);
+    assert!(text.contains(r#"scene "intro" is 4.0 s; it cannot fit 3 s at 1.25x"#), "{text}");
+    assert!(!dir.path().join("short.wav").exists());
+}
+
+#[cfg(unix)]
+#[test]
 fn whisper_words_become_captions_in_each_format() {
     let dir = scratch();
     std::fs::copy(fixture("tone.wav"), dir.path().join("audio.wav")).expect("the audio is copied");

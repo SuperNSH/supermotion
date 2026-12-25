@@ -56,6 +56,7 @@ pub use sound::SoundReader;
 pub use still::{
     ImageSequence, convert_still, crop, encode_jpeg, encode_png, flatten_over_black, write_jpeg, write_png,
 };
+pub use stretch::sped_up_mono;
 pub use synth::{SFX, Sfx};
 pub use time::{Fps, FrameSize};
 pub use tone::ToneMapping;

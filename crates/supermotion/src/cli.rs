@@ -894,7 +894,7 @@ struct DoctorArgs {
 #[derive(Args)]
 struct VoiceArgs {
     #[arg(
-        help = "The script: a .txt or .md file with paragraphs separated by blank lines, or a .json array of {id, text, voice?, pauseAfter?}."
+        help = "The script: a .txt or .md file with paragraphs separated by blank lines, or a .json array of {id, text, voice?, pauseAfter?, maxSeconds?}."
     )]
     script: PathBuf,
     #[arg(short = 'o', long, help = "The WAV to write: 48 kHz, mono, 16-bit PCM.")]
