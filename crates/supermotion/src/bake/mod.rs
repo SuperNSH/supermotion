@@ -25,6 +25,8 @@ mod physics;
 #[cfg(test)]
 mod physics_tests;
 #[cfg(test)]
+mod release_tests;
+#[cfg(test)]
 mod report_tests;
 
 pub(crate) const BAKES: &str = "bakes";

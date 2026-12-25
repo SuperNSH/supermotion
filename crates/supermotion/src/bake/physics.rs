@@ -27,7 +27,7 @@ pub(super) const KIND: Kind = Kind { name: "physics", version: 1, inputs: |_| Ve
 const MAX_BODIES: usize = 10_000;
 const SCENE_FIELDS: [&str; 9] =
     ["kind", "gravity", "stepsPerSecond", "ground", "walls", "plane", "bodies", "joints", "events"];
-const BODY_FIELDS: [&str; 12] = [
+const BODY_FIELDS: [&str; 13] = [
     "shape",
     "type",
     "positions",
@@ -40,6 +40,7 @@ const BODY_FIELDS: [&str; 12] = [
     "start",
     "ccd",
     "path",
+    "release",
 ];
 const PLACED_BY_PATH: [&str; 4] = ["positions", "rotations", "velocity", "spin"];
 
@@ -80,6 +81,7 @@ struct Body {
     velocity: Vector,
     spin: Vector,
     start: u32,
+    release: u32,
 }
 
 fn refused(why: String) -> Error {
@@ -246,6 +248,9 @@ fn group(name: &str, value: &Value, space: Space) -> Result<Group, Error> {
             _ => return Err(refused(format!("{at}.type must be dynamic, fixed or kinematic, got {value}"))),
         },
     };
+    if kind != RigidBodyType::Dynamic && fields.contains_key("release") {
+        return Err(refused(format!("{at}.release is only for a dynamic body")));
+    }
     let path = if kind == RigidBodyType::KinematicPositionBased {
         if let Some(field) = PLACED_BY_PATH.iter().find(|field| fields.contains_key(**field)) {
             return Err(refused(format!("{at}.{field} is not a field of a kinematic body; its path places it")));
@@ -376,7 +381,7 @@ fn driven(at: &str, path: &Path, fields: &Map<String, Value>) -> Result<Body, Er
         }
     };
     let (pose, degrees) = path.at(f64::from(start));
-    Ok(Body { pose, degrees, velocity: Vector::ZERO, spin: Vector::ZERO, start })
+    Ok(Body { pose, degrees, velocity: Vector::ZERO, spin: Vector::ZERO, start, release: 0 })
 }
 
 fn frame(value: &Value) -> Option<u32> {
@@ -405,6 +410,8 @@ fn bodies(at: &str, fields: &Map<String, Value>, space: Space) -> Result<Vec<Bod
     let velocities = points("velocity")?;
     let spins = angles("spin")?;
     let starts = per_body(at_field("start"), fields.get("start"), count, false, "be a whole frame from 0", frame)?;
+    let releases =
+        per_body(at_field("release"), fields.get("release"), count, false, "be a whole frame from 0", frame)?;
     Ok((0..count)
         .map(|item| Body {
             pose: Pose::from_parts(positions[item], space::turn(rotations[item])),
@@ -412,6 +419,7 @@ fn bodies(at: &str, fields: &Map<String, Value>, space: Space) -> Result<Vec<Bod
             velocity: velocities[item],
             spin: Vector::from_array(spins[item].to_array().map(f32::to_radians)),
             start: starts[item],
+            release: releases[item],
         })
         .collect())
 }

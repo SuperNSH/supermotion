@@ -1,5 +1,5 @@
 use rapier3d::{
-    dynamics::{LockedAxes, MassProperties, RigidBodyBuilder, RigidBodyHandle},
+    dynamics::{LockedAxes, MassProperties, RigidBodyBuilder, RigidBodyHandle, RigidBodyType},
     geometry::{ColliderBuilder, SharedShape},
     math::{Pose, Rotation, Vector},
     pipeline::PhysicsWorld,
@@ -15,6 +15,7 @@ pub(super) struct Sim<'a> {
     pub(super) bodies: Vec<(&'a Group, usize, &'a Body)>,
     handles: Vec<Option<RigidBodyHandle>>,
     waiting: Vec<(u64, usize)>,
+    held: Vec<(u64, usize)>,
     joints: Vec<usize>,
     pub(super) contacts: Contacts,
     pub(super) step: u64,
@@ -37,12 +38,17 @@ impl<'a> Sim<'a> {
             .flat_map(|group| group.bodies.iter().enumerate().map(move |(item, body)| (group, item, body)))
             .collect();
         let rate = f64::from(scene.rate);
-        let mut waiting: Vec<(u64, usize)> = bodies
+        let step_of = |frame: u32| (f64::from(frame) * rate / fps).floor() as u64;
+        let mut waiting: Vec<(u64, usize)> =
+            bodies.iter().enumerate().map(|(index, (_, _, body))| (step_of(body.start), index)).collect();
+        waiting.sort_unstable_by(|a, b| b.cmp(a));
+        let mut held: Vec<(u64, usize)> = bodies
             .iter()
             .enumerate()
-            .map(|(index, (_, _, body))| ((f64::from(body.start) * rate / fps).floor() as u64, index))
+            .filter(|(_, (_, _, body))| body.release > body.start)
+            .map(|(index, (_, _, body))| (step_of(body.release), index))
             .collect();
-        waiting.sort_unstable_by(|a, b| b.cmp(a));
+        held.sort_unstable_by(|a, b| b.cmp(a));
         Self {
             scene,
             fps,
@@ -50,6 +56,7 @@ impl<'a> Sim<'a> {
             handles: vec![None; bodies.len()],
             bodies,
             waiting,
+            held,
             joints: (0..scene.joints.len()).collect(),
             contacts: Contacts::default(),
             step: 0,
@@ -66,10 +73,16 @@ impl<'a> Sim<'a> {
             let pose = group.path.as_ref().map_or(body.pose, |path| path.at(self.frame_of(self.step)).0);
             let driven =
                 self.scene.joints.iter().any(|joint| joint.motor.is_some() && (joint.a == index || joint.b == index));
-            let mut builder = RigidBodyBuilder::new(group.kind)
+            let held = body.release > body.start;
+            let (kind, velocity, spin) = if held {
+                (RigidBodyType::Fixed, Vector::ZERO, Vector::ZERO)
+            } else {
+                (group.kind, body.velocity, body.spin)
+            };
+            let mut builder = RigidBodyBuilder::new(kind)
                 .pose(pose)
-                .linvel(body.velocity)
-                .angvel(body.spin)
+                .linvel(velocity)
+                .angvel(spin)
                 .ccd_enabled(group.ccd)
                 .can_sleep(!driven);
             if self.scene.space.plane.is_some() {
@@ -104,8 +117,20 @@ impl<'a> Sim<'a> {
         Ok(())
     }
 
+    fn release_due(&mut self) {
+        while let Some((_, index)) = self.held.pop_if(|(due, _)| *due <= self.step) {
+            let Some(handle) = self.handles[index] else { continue };
+            let body = self.bodies[index].2;
+            let freed = &mut self.world.bodies[handle];
+            freed.set_body_type(RigidBodyType::Dynamic, true);
+            freed.set_linvel(body.velocity, true);
+            freed.set_angvel(body.spin, true);
+        }
+    }
+
     pub(super) fn advance(&mut self) -> Result<(), Error> {
         self.insert_due()?;
+        self.release_due();
         let next = self.frame_of(self.step + 1);
         for (index, handle) in self.handles.iter().enumerate() {
             if let (Some(path), Some(handle)) = (&self.bodies[index].0.path, handle) {

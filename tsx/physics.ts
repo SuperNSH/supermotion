@@ -21,6 +21,7 @@ export type PhysicsBodies = PhysicsShape & {
 } & (
     | {
         type?: "dynamic" | "fixed";
+        release?: number | number[];
         positions: PhysicsPoint | PhysicsPoint[];
         rotations?: PhysicsAngle | PhysicsAngle[];
         velocity?: PhysicsPoint | PhysicsPoint[];

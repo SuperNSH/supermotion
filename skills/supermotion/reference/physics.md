@@ -1,6 +1,6 @@
 # Physics: Falling, Colliding and Jointed Bodies
 
-`physics()` simulates rigid bodies (objects that move and collide but do not bend) once, as a bake, and every frame reads the saved result. Declaring it on the composition and reading it with `useBake` are described under "Bakes" in [api.md](api.md). There are no soft bodies, cloth, tearing, wind or shattering.
+`physics()` simulates rigid bodies (objects that move and collide but do not bend) once, as a bake, and every frame reads the saved result. Declaring it on the composition and reading it with `useBake` are described under "Bakes" in [api.md](api.md). There are no soft bodies, cloth, tearing or wind.
 
 For a rope or cable that only has to hang and sway, use `catenary` ([three.md](three.md)), which needs no simulation.
 
@@ -37,6 +37,7 @@ Units are metres and seconds, y is up. Each body group is one pose track with th
 | `rotations`, `velocity`, `spin` | 0 | Degrees as in `Mesh`, m/s, degrees per second. One value or one per body. The solver caps speed at 400 m/s. |
 | `density`, `friction`, `restitution` | 1, 0.5, 0 | Where two surfaces touch, their values are averaged; the floor has 0.5 and 0. |
 | `start` | 0 | A frame, or one per body. Until then the body is neither in the world nor drawn. |
+| `release` | 0 | Dynamic only: a frame, or one per body. Until then the body is drawn and solid but held still; `velocity` and `spin` apply when it is let go. |
 | `ccd` | false | For fast or thin bodies that pass through other moving ones. |
 
 `box` and `sphere` tracks carry their size, so draw them with a `Mesh` of the default size. Give the mesh of any other shape the same size yourself: `args={[radius, height]}`, where a capsule's `height` is its straight part. A bake over 512 MiB (28 bytes per body per frame) is refused.
@@ -69,7 +70,37 @@ A `hit` event is the moment two things, at least one of them a body, start to pu
 ))}
 ```
 
+## Shattering
+
+`shatter` (`shatter({ width, height, pieces, seed, impact? })`, a `ShatterOptions`) returns a `ShatterPiece[]`: it cuts a card or pane into convex pieces that cover it exactly once. `pieces` is 1 to 1,000. The same arguments give the same pieces. `impact` is a point `[x, y]` on the card that the pieces crowd around.
+
+| Piece field | Notes |
+|---|---|
+| `center` | The middle of the piece, `[x, y]` from the card's top left, y down, in the units of `width`. |
+| `points` | Its corners in the same coordinates, for SVG or `Path`. |
+| `outline` | Its corners from `center`, y up, for `Extrude3D contours` and `hull` points. |
+| `clipPath` | A CSS `polygon()` in pixels that cuts the piece out of a view the size of the card. |
+
+In 3D, each piece is one `hull` body group, held with `release` until the hit. A bake holds 64 body groups, so keep the pieces and everything else within that.
+
+```tsx
+const pane = shatter({ width: 5, height: 3, pieces: 48, seed: "pane", impact: [2.2, 1.3] });
+const shards = Object.fromEntries(
+  pane.map((piece, item) => [`shard${item}`, {
+    shape: "hull",
+    points: [0, 0.06].flatMap((z) => piece.outline.map(([x, y]) => [x, y, z])),
+    positions: [piece.center[0] - 2.5, 3.8 - piece.center[1], 0],
+    release: 13,
+  }]),
+);
+// declare bakes={{ world: physics({ ground: true, bodies: shards }) }}, then draw each piece
+<Extrude3D contours={[piece.outline]} depth={0.06} instances={world.instances(`shard${item}`, frame())} />
+```
+
+For a flat card, draw one copy of the card per piece with `clipPath: piece.clipPath` and move each with a `transform` around `center`. A flat `physics` scene cannot move them yet, because no TSX call reads its rows. Adjacent clipped copies leave hairline seams, so show the whole card until it breaks.
+
 ## What was run
 
 - `examples/features/physics.tsx` (dominoes, a Newton's cradle, falling letter blocks) rendered 150 frames on the CPU with equal frame hashes at 1 and 8 workers.
+- `examples/features/shatter.tsx` (a 3D pane hit by a ball, 75 frames, and a flat card, 45 frames) rendered on the CPU with equal frame hashes at 1 and 8 workers.
 - This was on macOS (Apple silicon). Equal results on Linux and Windows have not been checked.

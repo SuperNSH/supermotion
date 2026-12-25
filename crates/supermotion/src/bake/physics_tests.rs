@@ -7,7 +7,7 @@ use supermotion_3d::bake::Bake;
 use super::{BAKES, Bakes, Request};
 use crate::{Error, FrameRange, RenderJob, Renderer, assets::AssetResolver, render};
 
-fn bake(spec: &Value, fps: f64, frames: u32) -> Result<(Arc<Bake>, Vec<u8>), Error> {
+pub(super) fn bake(spec: &Value, fps: f64, frames: u32) -> Result<(Arc<Bake>, Vec<u8>), Error> {
     let dir = tempfile::tempdir().expect("a temp dir");
     let assets = AssetResolver::from_files(dir.path(), []).expect("a resolver");
     let request = Request { name: "pile", spec, fps, frames };
@@ -16,21 +16,21 @@ fn bake(spec: &Value, fps: f64, frames: u32) -> Result<(Arc<Bake>, Vec<u8>), Err
     Ok((baked.bake, file))
 }
 
-fn physics(mut spec: Value, frames: u32) -> Arc<Bake> {
+pub(super) fn physics(mut spec: Value, frames: u32) -> Arc<Bake> {
     spec["kind"] = json!("physics");
     bake(&spec, 30.0, frames).expect("bakes").0
 }
 
-fn pose(bake: &Bake, name: &str, item: u32, frame: u32) -> Option<([f32; 3], [f32; 4])> {
+pub(super) fn pose(bake: &Bake, name: &str, item: u32, frame: u32) -> Option<([f32; 3], [f32; 4])> {
     let track = bake.track(name).expect("a track");
     bake.pose(track, item, f64::from(frame)).map(|pose| (pose.position, pose.rotation))
 }
 
-fn position(bake: &Bake, name: &str, item: u32, frame: u32) -> [f32; 3] {
+pub(super) fn position(bake: &Bake, name: &str, item: u32, frame: u32) -> [f32; 3] {
     pose(bake, name, item, frame).expect("a pose").0
 }
 
-fn close(actual: f32, expected: f32, within: f32) {
+pub(super) fn close(actual: f32, expected: f32, within: f32) {
     assert!((actual - expected).abs() <= within, "{actual} is not within {within} of {expected}");
 }
 

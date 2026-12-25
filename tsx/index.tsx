@@ -125,6 +125,7 @@ export { useBake, type BakeEvent, type BakeHandle, type BakeSpec, type BakeSpecs
 export * from "./lottie";
 export * from "./physics";
 export * from "./rope";
+export * from "./shatter";
 export * from "./three";
 export * from "./runtime-shader";
 export * from "./glossy";
