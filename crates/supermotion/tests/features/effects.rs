@@ -225,6 +225,55 @@ fn an_effect_parameter_read_from_the_frame_changes_between_frames() {
 }
 
 #[test]
+fn a_mesh_warp_with_zero_offsets_draws_its_child_unchanged() {
+    if !have_gpu() {
+        return;
+    }
+    let plain = still_comp("mesh_warp.tsx", "plain", 0).expect("renders");
+    let zero = still_comp("mesh_warp.tsx", "zero", 0).expect("renders");
+    assert_eq!(plain.pixels, zero.pixels);
+}
+
+#[test]
+fn a_moved_mesh_point_carries_its_pixels_and_leaves_far_ones_alone() {
+    if !have_gpu() {
+        return;
+    }
+    let plain = still_comp("mesh_warp.tsx", "plain", 0).expect("renders");
+    let moved = still_comp("mesh_warp.tsx", "moved", 0).expect("renders");
+    assert!(
+        near(moved.at(220, 200), [255, 255, 255, 255], 2),
+        "the point landed 20 to the right: {:?}",
+        moved.at(220, 200)
+    );
+    assert!(near(moved.at(200, 200), [0, 0, 255, 255], 2), "and left its old place: {:?}", moved.at(200, 200));
+    for y in 0..400 {
+        for x in 0..400 {
+            if !(100..300).contains(&x) || !(100..300).contains(&y) {
+                assert_eq!(moved.at(x, y), plain.at(x, y), "({x}, {y}) is two cells or more from the moved point");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_mesh_warp_read_from_the_frame_is_the_same_for_any_worker_count() {
+    if !have_gpu() || !have_ffmpeg() {
+        return;
+    }
+    let one = hashes_comp("mesh_warp.tsx", Some("moving"), 1);
+    assert_eq!(one.len(), 6);
+    assert_ne!(one[0], one[5]);
+    assert_eq!(one, hashes_comp("mesh_warp.tsx", Some("moving"), 4));
+}
+
+#[test]
+fn a_mesh_warp_with_the_wrong_number_of_offsets_names_what_it_needs() {
+    let error = still_comp("mesh_warp.tsx", "short", 0).expect_err("one offset is not 81").to_string();
+    assert!(error.contains("Fx.meshWarp") && error.contains("81") && error.contains("got 1"), "{error}");
+}
+
+#[test]
 fn clip_to_reads_smooth_curves_compact_arcs_and_an_inner_outline() {
     if !have_gpu() {
         return;
