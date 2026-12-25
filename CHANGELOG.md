@@ -14,6 +14,7 @@
 - `supermotion`: Your own WGSL: `Fx.custom` (with a second picture as a map) and a shader as a transition `type`. A missing, misspelled or wrongly typed uniform fails the render.
 - `supermotion`: Transitions `whip`, `light-leak` and `matte`. Effects `Fx.directionalBlur`, `Fx.displace`, `Fx.turbulentDisplace`, `Fx.roughenEdges`, `Fx.grow`, `Fx.shrink`, `Fx.outline`, `Fx.edgeGlow`, `Fx.lens`, `Fx.pinch`, `Fx.shockwave` and `Fx.meshWarp`. `<Fire>`, `<Smoke>` and `<Clouds>`.
 - `supermotion`: `Fx.gradientMap` recolours a layer by brightness, `Fx.colorReplace` swaps one colour for another, `Fx.crosshatch` draws it as a pencil sketch, `Fx.kuwahara` as flat paint and `Fx.ascii` as characters.
+- `supermotion`: `<EchoTunnel>` nests earlier frames of its content inside each other, each smaller and turned.
 - `supermotion`: `<Effects linear>` makes blur, bloom, directional and zoom blur average real light. Off by default.
 - `supermotion`: Motion: curl and cell noise, force fields, grid, ring, path, spiral and scatter layouts, stagger and falloff, `<Emitter>`, contour, blob, cell, curve and attractor generators, growth (L-systems, lightning, veins, coral), formation pairing, and custom, bounce and inertia easing.
 - `supermotion`: Text: `TextAnimator`, `useTextOutline`, `TextPath` on any path, more `Scramble` orders, variable font axes, `balance` in `breakLines` and `FitText`, and `backgroundClip: "text"`. Text outlines and 3D text are now kerned and shaped, so **pixels change** there.

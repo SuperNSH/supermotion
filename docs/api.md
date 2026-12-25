@@ -266,7 +266,7 @@ Its `transition` overlaps the two items by the transition's length: `durationInF
 `springTiming(...)`. `transitionSeriesDuration(items, fps?)` returns the total length: the item durations less each overlap.
 `fps` is needed for a spring timing. `useTransitionProgress()` gives an item its transition's progress, and an item's
 `transition.overlay` is drawn over the cut while it runs. The types, timing, directions and the camera (`Camera`,
-`CameraLayer`, `cameraPath`, `shake`, `KenBurns`, `Trail`, `MotionBlurTrail`) are described in
+`CameraLayer`, `cameraPath`, `shake`, `KenBurns`, `Trail`, `EchoTunnel`, `MotionBlurTrail`) are described in
 [the transitions reference](../skills/supermotion/reference/api.md).
 
 | `transition.type` | entering item | leaving item |
