@@ -10,93 +10,8 @@ use serde_json::{Map, Value, json};
 
 use crate::{error::Error, tsx_scan};
 
-pub(crate) const TSX_FILES: &[(&str, &str)] = &[
-    ("index.tsx", include_str!("../../../tsx/index.tsx")),
-    ("captions.tsx", include_str!("../../../tsx/captions.tsx")),
-    ("kit.ts", include_str!("../../../tsx/kit.ts")),
-    ("path-tools.tsx", include_str!("../../../tsx/path-tools.tsx")),
-    ("text-outline.ts", include_str!("../../../tsx/text-outline.ts")),
-    ("bake.ts", include_str!("../../../tsx/bake.ts")),
-    ("physics.ts", include_str!("../../../tsx/physics.ts")),
-    ("sim.ts", include_str!("../../../tsx/sim.ts")),
-    ("rope.ts", include_str!("../../../tsx/rope.ts")),
-    ("shatter.ts", include_str!("../../../tsx/shatter.ts")),
-    ("timing.ts", include_str!("../../../tsx/timing.ts")),
-    ("easing.ts", include_str!("../../../tsx/easing.ts")),
-    ("color.ts", include_str!("../../../tsx/color.ts")),
-    ("color-parse.ts", include_str!("../../../tsx/color-parse.ts")),
-    ("style.ts", include_str!("../../../tsx/style.ts")),
-    ("noise.ts", include_str!("../../../tsx/noise.ts")),
-    ("keyframes.ts", include_str!("../../../tsx/keyframes.ts")),
-    ("motion.ts", include_str!("../../../tsx/motion.ts")),
-    ("animate.tsx", include_str!("../../../tsx/animate.tsx")),
-    ("timeline.ts", include_str!("../../../tsx/timeline.ts")),
-    ("camera.tsx", include_str!("../../../tsx/camera.tsx")),
-    ("caption-io.ts", include_str!("../../../tsx/caption-io.ts")),
-    ("graphemes.ts", include_str!("../../../tsx/graphemes.ts")),
-    ("text-layout.ts", include_str!("../../../tsx/text-layout.ts")),
-    ("text.tsx", include_str!("../../../tsx/text.tsx")),
-    ("text-animator.tsx", include_str!("../../../tsx/text-animator.tsx")),
-    ("text-motion.ts", include_str!("../../../tsx/text-motion.ts")),
-    ("motion-text.tsx", include_str!("../../../tsx/motion-text.tsx")),
-    ("path.ts", include_str!("../../../tsx/path.ts")),
-    ("path-grammar.ts", include_str!("../../../tsx/path-grammar.ts")),
-    ("affine.ts", include_str!("../../../tsx/affine.ts")),
-    ("svg-paint.ts", include_str!("../../../tsx/svg-paint.ts")),
-    ("svg.ts", include_str!("../../../tsx/svg.ts")),
-    ("svg-vertices.ts", include_str!("../../../tsx/svg-vertices.ts")),
-    ("svg-css.ts", include_str!("../../../tsx/svg-css.ts")),
-    ("svg-xml.ts", include_str!("../../../tsx/svg-xml.ts")),
-    ("hatch.ts", include_str!("../../../tsx/hatch.ts")),
-    ("stroke.ts", include_str!("../../../tsx/stroke.ts")),
-    ("shapes.tsx", include_str!("../../../tsx/shapes.tsx")),
-    ("beam.tsx", include_str!("../../../tsx/beam.tsx")),
-    ("rig.tsx", include_str!("../../../tsx/rig.tsx")),
-    ("audio-data.tsx", include_str!("../../../tsx/audio-data.tsx")),
-    ("audio-mix.ts", include_str!("../../../tsx/audio-mix.ts")),
-    ("sfx.ts", include_str!("../../../tsx/sfx.ts")),
-    ("lipsync.ts", include_str!("../../../tsx/lipsync.ts")),
-    ("layer.tsx", include_str!("../../../tsx/layer.tsx")),
-    ("effects.tsx", include_str!("../../../tsx/effects.tsx")),
-    ("charts.tsx", include_str!("../../../tsx/charts.tsx")),
-    ("code.tsx", include_str!("../../../tsx/code.tsx")),
-    ("blocks.tsx", include_str!("../../../tsx/blocks.tsx")),
-    ("icons.ts", include_str!("../../../tsx/icons.ts")),
-    ("schema.ts", include_str!("../../../tsx/schema.ts")),
-    ("host.ts", include_str!("../../../tsx/host.ts")),
-    ("math.ts", include_str!("../../../tsx/math.ts")),
-    ("wgsl.ts", include_str!("../../../tsx/wgsl.ts")),
-    ("stack.tsx", include_str!("../../../tsx/stack.tsx")),
-    ("transitions.tsx", include_str!("../../../tsx/transitions.tsx")),
-    ("gl-transition.ts", include_str!("../../../tsx/gl-transition.ts")),
-    ("gl-transitions.ts", include_str!("../../../tsx/gl-transitions.ts")),
-    ("video.tsx", include_str!("../../../tsx/video.tsx")),
-    ("gain.ts", include_str!("../../../tsx/gain.ts")),
-    ("lottie.tsx", include_str!("../../../tsx/lottie.tsx")),
-    ("three.tsx", include_str!("../../../tsx/three.tsx")),
-    ("runtime-shader.tsx", include_str!("../../../tsx/runtime-shader.tsx")),
-    ("glossy.tsx", include_str!("../../../tsx/glossy.tsx")),
-    ("morph.tsx", include_str!("../../../tsx/morph.tsx")),
-    ("tex.tsx", include_str!("../../../tsx/tex.tsx")),
-    ("geo.tsx", include_str!("../../../tsx/geo.tsx")),
-    ("geo-data.ts", include_str!("../../../tsx/geo-data.ts")),
-    ("fonts.ts", include_str!("../../../tsx/fonts.ts")),
-    ("narration.tsx", include_str!("../../../tsx/narration.tsx")),
-    ("styles.ts", include_str!("../../../tsx/styles.ts")),
-    ("theme.tsx", include_str!("../../../tsx/theme.tsx")),
-];
-
-pub(crate) const PLAYER_FILES: &[(&str, &str)] = &[
-    ("player.tsx", include_str!("../../../tsx/player.tsx")),
-    ("playback.ts", include_str!("../../../tsx/playback.ts")),
-];
-
-const WEBGPU_SHIM: &[(&str, &str)] = &[("webgpu.tsx", include_str!("../../../tsx/webgpu.tsx"))];
-
-const PACKAGE_META: &[(&str, &str)] =
-    &[("package.json", r#"{"sideEffects":["./host.ts","./webgpu.tsx","./preview.ts"]}"#)];
-
 include!(concat!(env!("OUT_DIR"), "/webgpu_tsx.rs"));
+include!(concat!(env!("OUT_DIR"), "/sdk_catalog.rs"));
 
 pub const DEFAULT_SEED: u64 = 0x2545_f491;
 
@@ -500,19 +415,7 @@ pub(crate) fn is_internal_module_path(region: &str) -> bool {
 }
 
 fn module_cache_name() -> &'static str {
-    static NAME: OnceLock<String> = OnceLock::new();
-    NAME.get_or_init(|| {
-        let mut hasher = blake3::Hasher::new();
-        for (dir, groups) in MODULE_DIRS {
-            for (name, source) in groups.iter().copied().flatten() {
-                for part in [dir, name, source] {
-                    hasher.update(&(part.len() as u64).to_le_bytes());
-                    hasher.update(part.as_bytes());
-                }
-            }
-        }
-        format!("supermotion-modules-{}", &hasher.finalize().to_hex()[..16])
-    })
+    MODULE_CACHE_NAME
 }
 
 const GL_TRANSITIONS_FILE: &str = "gl-transitions.ts";
@@ -520,8 +423,7 @@ const GL_TRANSITIONS_STUB: &str = "export const GL_TRANSITIONS = {};\n";
 const MAX_GL_SCAN_FILES: usize = 512;
 
 fn module_cache_name_no_gl() -> &'static str {
-    static NAME: OnceLock<String> = OnceLock::new();
-    NAME.get_or_init(|| format!("{}-nogl", module_cache_name()))
+    MODULE_CACHE_NAME_NO_GL
 }
 
 fn is_module_cache_part(part: &std::ffi::OsStr) -> bool {
@@ -1080,149 +982,6 @@ fn rename_sources(map: &str, rename: impl Fn(&str) -> String) -> Option<String> 
     Some(format!("{}{renamed}{}", &map[..start], &map[end..]))
 }
 
-struct ReexportClause {
-    statement: String,
-    exports: FxHashSet<String>,
-}
-
-struct IndexCatalog {
-    core_body: String,
-    reexports: Vec<ReexportClause>,
-    all_exports: FxHashSet<String>,
-}
-
-fn index_catalog() -> &'static IndexCatalog {
-    static CATALOG: OnceLock<IndexCatalog> = OnceLock::new();
-    CATALOG.get_or_init(build_index_catalog)
-}
-
-fn build_index_catalog() -> IndexCatalog {
-    let source = TSX_FILES[0].1;
-    let mut core_lines = Vec::new();
-    let mut reexports = Vec::new();
-    let mut lines = source.lines();
-    while let Some(line) = lines.next() {
-        let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix("export * from \"./")
-            && let Some(module) = rest.strip_suffix("\";")
-        {
-            let mut exports = FxHashSet::default();
-            let mut visited = FxHashSet::default();
-            collect_module_exports(module, &mut exports, &mut visited);
-            reexports
-                .push(ReexportClause { statement: format!("export * from \"../../supermotion/{module}\";"), exports });
-            continue;
-        }
-        if trimmed.starts_with("export {") || trimmed.starts_with("export type {") {
-            let mut block = String::from(line);
-            if !trimmed.contains('}') {
-                for next in lines.by_ref() {
-                    block.push('\n');
-                    block.push_str(next);
-                    if next.contains('}') {
-                        break;
-                    }
-                }
-            }
-            if let Some(from_idx) = block.find("} from \"./") {
-                let brace_start = block.find('{').unwrap_or(0) + 1;
-                let inner = &block[brace_start..from_idx];
-                let mut exports = FxHashSet::default();
-                collect_braced_exports(inner, &mut exports);
-                reexports.push(ReexportClause {
-                    statement: block.replace("from \"./", "from \"../../supermotion/"),
-                    exports,
-                });
-                continue;
-            }
-            core_lines.push(block.replace("from \"./", "from \"../../supermotion/"));
-            continue;
-        }
-        core_lines.push(line.replace("from \"./", "from \"../../supermotion/"));
-    }
-    let core_body = core_lines.join("\n");
-    let mut all_exports = FxHashSet::default();
-    collect_source_exports(&core_body, &mut all_exports);
-    for clause in &reexports {
-        all_exports.extend(clause.exports.iter().cloned());
-    }
-    IndexCatalog { core_body, reexports, all_exports }
-}
-
-fn find_tsx_module(module: &str) -> Option<&'static str> {
-    let ts = format!("{module}.ts");
-    let tsx = format!("{module}.tsx");
-    TSX_FILES.iter().find(|(name, _)| *name == ts || *name == tsx).map(|(_, src)| *src)
-}
-
-fn collect_module_exports(module: &str, out: &mut FxHashSet<String>, visited: &mut FxHashSet<String>) {
-    if !visited.insert(module.to_owned()) {
-        return;
-    }
-    let Some(source) = find_tsx_module(module) else {
-        return;
-    };
-    collect_source_exports(source, out);
-    for line in source.lines() {
-        let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix("export * from \"./")
-            && let Some(sub) = rest.strip_suffix("\";")
-        {
-            collect_module_exports(sub, out, visited);
-        }
-    }
-}
-
-fn collect_source_exports(source: &str, out: &mut FxHashSet<String>) {
-    let mut lines = source.lines();
-    while let Some(line) = lines.next() {
-        let Some(rest) = line.strip_prefix("export ") else {
-            continue;
-        };
-        let rest = rest.strip_prefix("declare ").unwrap_or(rest);
-        let rest = rest.strip_prefix("async ").unwrap_or(rest);
-        for keyword in ["function ", "const ", "let ", "var ", "class ", "type ", "interface ", "enum "] {
-            if let Some(after) = rest.strip_prefix(keyword) {
-                let name: String =
-                    after.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '$').collect();
-                if !name.is_empty() {
-                    out.insert(name);
-                }
-                break;
-            }
-        }
-        if rest.starts_with('{') || rest.starts_with("type {") {
-            let mut block = String::from(rest);
-            if !block.contains('}') {
-                for next in lines.by_ref() {
-                    block.push(' ');
-                    block.push_str(next);
-                    if next.contains('}') {
-                        break;
-                    }
-                }
-            }
-            if let (Some(start), Some(end)) = (block.find('{'), block.find('}')) {
-                collect_braced_exports(&block[start + 1..end], out);
-            }
-        }
-    }
-}
-
-fn collect_braced_exports(inner: &str, out: &mut FxHashSet<String>) {
-    for part in inner.split(',') {
-        let item = part.trim();
-        let item = item.strip_prefix("type ").map_or(item, str::trim);
-        if item.is_empty() {
-            continue;
-        }
-        let exported = item.split_once(" as ").map_or(item, |(_, alias)| alias).trim();
-        if !exported.is_empty() {
-            out.insert(exported.to_owned());
-        }
-    }
-}
-
 fn collect_braced_imports(inner: &str, out: &mut FxHashSet<String>) -> bool {
     for part in inner.split(',') {
         let item = part.trim();
@@ -1242,7 +1001,6 @@ fn collect_braced_imports(inner: &str, out: &mut FxHashSet<String>) -> bool {
 const MAX_SCAN_FILE_BYTES: usize = 2 << 20;
 
 fn tailored_index(entry: &Path) -> Option<String> {
-    let catalog = index_catalog();
     let mut needed = FxHashSet::default();
     let mut visited = FxHashSet::default();
     let mut queue = VecDeque::new();
@@ -1259,17 +1017,17 @@ fn tailored_index(entry: &Path) -> Option<String> {
         }
         let source = std::fs::read_to_string(&key).ok()?;
         let parent = key.parent().unwrap_or(Path::new("."));
-        if !scan_module_imports(&source, parent, catalog, &mut needed, &mut queue) {
+        if !scan_module_imports(&source, parent, &mut needed, &mut queue) {
             return None;
         }
     }
 
-    let mut out = String::with_capacity(catalog.core_body.len() + 512);
-    out.push_str(&catalog.core_body);
+    let mut out = String::with_capacity(INDEX_CORE_BODY.len() + 512);
+    out.push_str(INDEX_CORE_BODY);
     out.push('\n');
-    for clause in &catalog.reexports {
-        if needed.iter().any(|name| clause.exports.contains(name)) {
-            out.push_str(&clause.statement);
+    for clause in INDEX_REEXPORTS {
+        if needed.iter().any(|name| clause.exports.binary_search(&name.as_str()).is_ok()) {
+            out.push_str(clause.statement);
             out.push('\n');
         }
     }
@@ -1447,7 +1205,6 @@ fn regex_allowed(prev: Option<&Token>) -> bool {
 fn scan_module_imports(
     source: &str,
     dir: &Path,
-    catalog: &IndexCatalog,
     needed: &mut FxHashSet<String>,
     queue: &mut VecDeque<PathBuf>,
 ) -> bool {
@@ -1550,7 +1307,7 @@ fn scan_module_imports(
                 return false;
             }
             for name in imported {
-                if !catalog.all_exports.contains(&name) {
+                if INDEX_ALL_EXPORTS.binary_search(&name.as_str()).is_err() {
                     return false;
                 }
                 needed.insert(name);
@@ -1929,5 +1686,28 @@ mount(() => <Composition id=\"c\" width={10} height={10} fps={30} durationInFram
             super::tailored_index(&jsx_apostrophes).is_none(),
             "multiline unclosed quotes from JSX apostrophes fall back safely instead of swallowing lines"
         );
+    }
+
+    #[test]
+    fn static_sdk_hash_and_catalog_match_module_sources() {
+        let mut hasher = blake3::Hasher::new();
+        for (dir, groups) in MODULE_DIRS {
+            for (name, source) in groups.iter().copied().flatten() {
+                for part in [dir, name, source] {
+                    hasher.update(&(part.len() as u64).to_le_bytes());
+                    hasher.update(part.as_bytes());
+                }
+            }
+        }
+        let expected = format!("supermotion-modules-{}", &hasher.finalize().to_hex()[..16]);
+        assert_eq!(MODULE_CACHE_NAME, expected);
+        assert_eq!(MODULE_CACHE_NAME_NO_GL, format!("{expected}-nogl"));
+        assert!(INDEX_ALL_EXPORTS.windows(2).all(|w| w[0] < w[1]));
+        for clause in INDEX_REEXPORTS {
+            assert!(clause.exports.windows(2).all(|w| w[0] < w[1]));
+            for name in clause.exports {
+                assert!(INDEX_ALL_EXPORTS.binary_search(name).is_ok(), "{name} missing from INDEX_ALL_EXPORTS");
+            }
+        }
     }
 }
