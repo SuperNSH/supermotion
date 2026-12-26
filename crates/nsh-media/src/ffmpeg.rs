@@ -823,13 +823,14 @@ impl EncoderConfig {
             }
             _ => {
                 let out_pix_fmt = out_pix_fmt(self.codec, pix_fmt, self.input, hardware);
+                let color_range = color_range_for(out_pix_fmt);
                 pair(&mut args, "-vf", video_filter(self.codec, out_pix_fmt, self.input, hardware));
                 self.push_codec_args(&mut args, hardware);
                 pair(&mut args, "-pix_fmt", out_pix_fmt);
                 pair(&mut args, "-colorspace", "bt709");
                 pair(&mut args, "-color_primaries", "bt709");
                 pair(&mut args, "-color_trc", "bt709");
-                pair(&mut args, "-color_range", "tv");
+                pair(&mut args, "-color_range", color_range);
             }
         }
 
@@ -1876,6 +1877,11 @@ fn out_pix_fmt(codec: Codec, pix_fmt: PixelFormat, input: FrameLayout, hardware:
     pix_fmt.as_str()
 }
 
+// why: VideoToolbox has no tv-range BGRA pixel format, so prores_videotoolbox rejects bgra tagged with range tv.
+fn color_range_for(out_pix_fmt: &str) -> &'static str {
+    if out_pix_fmt == "bgra" { "pc" } else { "tv" }
+}
+
 fn video_filter(codec: Codec, out_pix_fmt: &str, input: FrameLayout, hardware: Hardware) -> String {
     // why: output -colorspace/-color_range flags do not tag rawvideo input frames, so setparams is required to avoid BT.601 mismatch.
     const TAGS: &str = "setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv";
@@ -1887,8 +1893,9 @@ fn video_filter(codec: Codec, out_pix_fmt: &str, input: FrameLayout, hardware: H
         FrameLayout::Nv12 => return format!("{TAGS},format={out_pix_fmt}"),
         FrameLayout::Rgba => {}
     }
+    let range = color_range_for(out_pix_fmt);
     let chain = format!(
-        "scale=out_color_matrix=bt709:out_range=tv,format={out_pix_fmt},setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv"
+        "scale=out_color_matrix=bt709:out_range={range},format={out_pix_fmt},setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range={range}"
     );
     if codec == Codec::HevcAlpha {
         return format!("premultiply=inplace=1,{chain}");
@@ -2625,7 +2632,9 @@ mod tests {
             assert!(has_pair(&args, "-c:v", "prores_videotoolbox"), "{codec}: {args:?}");
             assert!(has_pair(&args, "-profile:v", profile), "{codec}: {args:?}");
             assert!(has_pair(&args, "-pix_fmt", "p210le"), "{codec}: {args:?}");
+            assert!(has_pair(&args, "-color_range", "tv"), "{codec}: {args:?}");
             assert!(value_of(&args, "-vf").contains("format=p210le"), "{codec}: {args:?}");
+            assert!(value_of(&args, "-vf").contains("range=tv"), "{codec}: {args:?}");
             assert!(!args.iter().any(|arg| arg.contains("yuv422p10le")), "{codec}: {args:?}");
         }
         let mut prores_4444 =
@@ -2635,7 +2644,9 @@ mod tests {
         assert!(has_pair(&args, "-c:v", "prores_videotoolbox"), "{args:?}");
         assert!(has_pair(&args, "-profile:v", "4"), "{args:?}");
         assert!(has_pair(&args, "-pix_fmt", "bgra"), "{args:?}");
+        assert!(has_pair(&args, "-color_range", "pc"), "{args:?}");
         assert!(value_of(&args, "-vf").contains("format=bgra"), "{args:?}");
+        assert!(value_of(&args, "-vf").contains("range=pc"), "{args:?}");
         assert!(!args.iter().any(|arg| arg.contains("yuva444p10le")), "{args:?}");
     }
 
