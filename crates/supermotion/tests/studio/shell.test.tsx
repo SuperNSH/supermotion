@@ -1,4 +1,6 @@
-import { expect, open, test, type App } from "nsh/test";
+import { expect, open, test, type App, type WorkCounts } from "nsh/test";
+
+import { atRest } from "./inspector-driver.ts";
 
 const text = (app: App, selector: string): string => app.accessibility(selector)?.name ?? "";
 const read = <T,>(app: App, id: string): T => JSON.parse(text(app, `id:${id}`)) as T;
@@ -429,10 +431,15 @@ test("a broken studio file is never written over by a save, and has three ways o
 test("a frame step costs the window the same with one layer and with 300, and a paused window does nothing", async () => {
   const app = await shell({ width: 1280, height: 860 });
   const step = async (): Promise<{ ops: number; mountItems: number; textMeasures: number; layouts: number }> => {
-    await app.keyboard.press("right");
-    const before = app.workCounts();
-    await app.keyboard.press("right");
-    const after = app.workCounts();
+    const forward = async (): Promise<WorkCounts> => {
+      const next = String(Number(text(app, "id:at-frame")) + 1);
+      await app.keyboard.press("right");
+      await app.waitUntil(() => text(app, "id:at-frame") === next);
+      return app.workCounts();
+    };
+    await atRest(app);
+    const before = await forward();
+    const after = await forward();
     return { ops: after.ops - before.ops, mountItems: after.mountItems - before.mountItems, textMeasures: after.textMeasures - before.textMeasures, layouts: after.layouts - before.layouts };
   };
   const one = await step();
@@ -442,13 +449,7 @@ test("a frame step costs the window the same with one layer and with 300, and a 
   await app.keyboard.press("escape");
   const many = await step();
   expect([many.ops <= one.ops + 4, many.mountItems <= one.mountItems + 2, many.textMeasures <= one.textMeasures + 2, many.layouts <= one.layouts + 2], JSON.stringify({ one, many })).toEqual([true, true, true, true]);
-  let idle = app.workCounts();
-  await app.waitUntil(async () => {
-    const before = idle;
-    await app.wait(250);
-    idle = app.workCounts();
-    return JSON.stringify(before) === JSON.stringify(idle);
-  });
+  const idle = await atRest(app);
   await app.wait(1000);
   const rested = app.workCounts();
   expect([rested.layouts - idle.layouts, rested.textMeasures - idle.textMeasures]).toEqual([0, 0]);

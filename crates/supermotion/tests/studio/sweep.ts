@@ -10,8 +10,12 @@ import { timelineFollow, timelineFormat, timelineOf, timelineRipple, timelineRow
 
 export type Swept = { id: string; title: string; enabled: boolean; changed: string[]; steps: number; error: string | null; needs: string | null };
 
-export const sweepReport = signal("");
+export type Report = { sweep: string; swept: Swept[] };
 
+export const sweepReport = signal("null");
+
+// why: nsh interrupts a call into JS after 2000 ms.
+const BATCH_MS = 300;
 const NOT_HERE = new Set(["file.close", "file.import"]);
 const OF_A_LAYER = /^(stage\.(open|enter|leave|edit|crop|mask|remove|align|distribute|match|flip|order|nudge|selectAll|invert)|timeline\.(?!follow|format|rows|zoomIn|zoomOut|fit)|style|animation)/;
 export const DIALOGS: Record<string, string> = { "file.versions": "Versions and copies", "file.copyOverlay": "Copy layers into main", "file.revert": "Revert to the saved file", "file.export": "Export", "file.exportFrame": "Export", "app.preferences": "Preferences", "app.palette": "Commands", "app.shortcuts": "Keyboard shortcuts", "app.help": "Help", "app.system": "This computer" };
@@ -118,19 +122,31 @@ function sweepOne(store: StudioStore, id: string, scene: string, selected: boole
   });
 }
 
-export function sweep(store: StudioStore, scene: string, selected: boolean, playing: boolean): Swept[] {
+export async function sweep(store: StudioStore, scene: string, selected: boolean, playing: boolean): Promise<Swept[]> {
   const all = scene === "empty" || scene === "a shape";
-  const swept = commandsFor(store, {}).filter(({ id }) => !NOT_HERE.has(id) && (all || OF_A_LAYER.test(id))).map(({ id }) => sweepOne(store, id, scene, selected, playing));
-  untracked(() => lay(store, "empty", false));
+  const ids = commandsFor(store, {}).map(({ id }) => id).filter((id) => !NOT_HERE.has(id) && (all || OF_A_LAYER.test(id)));
+  const rest = (): void => untracked(() => lay(store, "empty", false));
+  const swept: Swept[] = [];
+  let since = Date.now();
+  for (const id of ids) {
+    swept.push(sweepOne(store, id, scene, selected, playing));
+    if (Date.now() - since < BATCH_MS) continue;
+    rest();
+    await new Promise((resume) => setTimeout(resume, 0));
+    since = Date.now();
+  }
+  rest();
   return swept;
 }
 
 export function sweepActions(store: StudioStore): Record<string, () => void> {
-  const run = (scene: string, selected: boolean, playing = false) => () => sweepReport.set(JSON.stringify(sweep(store, scene, selected, playing)));
+  const run = (name: string, scene: string, selected: boolean, playing = false) => ({
+    [`sweep: ${name}`]: () => void sweep(store, scene, selected, playing).then((swept) => sweepReport.set(JSON.stringify({ sweep: name, swept } satisfies Report))),
+  });
   return {
-    "sweep: empty": run("empty", false),
-    "sweep: nothing selected": run("a shape", false),
-    "sweep: playing": run("a shape", true, true),
-    ...Object.fromEntries(Object.keys(LAYERS).map((scene) => [`sweep: ${scene}`, run(scene, true)])),
+    ...run("empty", "empty", false),
+    ...run("nothing selected", "a shape", false),
+    ...run("playing", "a shape", true, true),
+    ...Object.assign({}, ...Object.keys(LAYERS).map((scene) => run(scene, scene, true))),
   };
 }

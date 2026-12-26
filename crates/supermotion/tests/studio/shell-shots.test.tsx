@@ -41,6 +41,7 @@ test("the integrated studio shell screenshots on a real host", async () => {
   await app.press("id:overlay-layer-2");
   await shot(app, "/tmp/nsh-native-pro-shell-inspector.png");
   await app.keyboard.press("shift+/");
+  await app.waitFor("label:Close shortcuts");
   await shot(app, "/tmp/nsh-native-pro-shell-shortcuts.png");
   await app.press("label:Close shortcuts");
   expect(app.count("id:shortcuts-modal")).toBe(0);
@@ -74,6 +75,7 @@ test("the shell places, pans and selects lanes at Fit zoom on a real host", asyn
   expect([app.value("id:inspector-name"), app.count("id:gizmo-layer-3")]).toEqual(["Badge 3", 1]);
   await shot(app, "/tmp/nsh-native-pro-fix-timeline-lanes.png");
   await app.keyboard.press("shift+/");
+  await app.waitFor("label:Close shortcuts");
   await shot(app, "/tmp/nsh-native-pro-fix-shortcuts.png");
   await app.press("label:Close shortcuts");
 });
@@ -156,6 +158,7 @@ test("the Title, the lower third and the arrow at frame 10, the Layers panel, th
   await seek(app, 24);
   await shot(app, "/tmp/nsh-native-pro-final-main.png");
   await app.keyboard.press("shift+/");
+  await app.waitFor("label:Close shortcuts");
   await shot(app, "/tmp/nsh-native-pro-final-shortcuts.png");
   await app.press("label:Close shortcuts");
   await app.press("id:left-tab-layers");
@@ -184,6 +187,7 @@ test("the Pill and the Arrow presets at 320x180, and the shortcuts overlay, on a
   await seek(app, 24);
   await shot(app, "/tmp/nsh-native-pro-ui6-presets-320.png");
   await app.keyboard.press("shift+/");
+  await app.waitFor("label:Close shortcuts");
   await shot(app, "/tmp/nsh-native-pro-ui6-shortcuts.png");
   await app.press("label:Close shortcuts");
   expect(app.count("id:shortcuts-modal")).toBe(0);
@@ -215,6 +219,7 @@ for (const [width, height] of [[1100, 700], [1280, 800], [1920, 1080]]) {
     await app.wait(400);
     await shot(app, `/tmp/supermotion-shell-${width}-exporting.png`);
     await app.keyboard.press("shift+/");
+    await app.waitFor("label:Close shortcuts");
     await app.wait(400);
     await shot(app, `/tmp/supermotion-shell-${width}-shortcuts.png`);
     await app.press("label:Close shortcuts");
