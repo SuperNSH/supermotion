@@ -29,6 +29,7 @@ fn a_thread_that_encodes_or_drops_many_videos_keeps_none_of_the_hardware() {
                 .unwrap_or_else(|error| panic!("encode {index}: {error}"));
             let mut dropped =
                 Encoder::spawn(config("dropped", 9)).unwrap_or_else(|error| panic!("dropped encode {index}: {error}"));
+            assert!(dropped.zero_copy_pool().is_some());
             dropped.write_frame(&gradient(size, index)).unwrap();
         }
     });

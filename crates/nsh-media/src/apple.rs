@@ -26,7 +26,7 @@ use objc2_av_foundation::{
     AVVideoTransferFunction_ITU_R_709_2, AVVideoTransferFunctionKey, AVVideoWidthKey, AVVideoYCbCrMatrix_ITU_R_709_2,
     AVVideoYCbCrMatrixKey,
 };
-use objc2_core_foundation::{CFRetained, CFString, CFType};
+use objc2_core_foundation::{CFDictionary, CFRetained, CFString, CFType};
 use objc2_core_media::CMTime;
 use objc2_core_video::{
     CVAttachmentMode, CVPixelBuffer, CVPixelBufferGetBaseAddress, CVPixelBufferGetBytesPerRow, CVPixelBufferGetHeight,
@@ -87,6 +87,7 @@ pub struct AppleEncoder {
     writer: Retained<AVAssetWriter>,
     video: Retained<AVAssetWriterInput>,
     adaptor: Retained<AVAssetWriterInputPixelBufferAdaptor>,
+    pool: ApplePixelPool,
     audio: Option<audio::AudioFeed>,
     alpha: Alpha,
     timescale: i32,
@@ -141,6 +142,7 @@ impl AppleEncoder {
         unsafe { writer.setShouldOptimizeForNetworkUse(true) };
         unsafe { writer.setMovieTimeScale(timescale) };
 
+        let pool = ApplePixelPool::new(config.size)?;
         let (settings, alpha) = video_settings(&config)?;
         let video_type = constant!(AVMediaTypeVideo);
         // SAFETY: canApply is asked first, so a rejected setting is an error, not an exception.
@@ -157,11 +159,11 @@ impl AppleEncoder {
             unsafe { AVAssetWriterInput::assetWriterInputWithMediaType_outputSettings(video_type, Some(&settings)) };
         // SAFETY: a live input; media is written as fast as it is appended, not in real time.
         unsafe { video.setExpectsMediaDataInRealTime(false) };
-        // SAFETY: the attributes dictionary is built by pixel_attributes from live objects.
+        // SAFETY: a live input; the frames come from our own pool, so the adaptor needs no attributes to make one.
         let adaptor = unsafe {
             AVAssetWriterInputPixelBufferAdaptor::assetWriterInputPixelBufferAdaptorWithAssetWriterInput_sourcePixelBufferAttributes(
                 &video,
-                Some(&pixel_attributes(config.size.width, config.size.height)),
+                None,
             )
         };
         // SAFETY: a setter, called before the input joins the writer.
@@ -187,6 +189,7 @@ impl AppleEncoder {
             writer,
             video,
             adaptor,
+            pool,
             audio,
             alpha,
             timescale,
@@ -209,8 +212,7 @@ impl AppleEncoder {
         if self.alpha == Alpha::Straight {
             return None;
         }
-        // SAFETY: a read of the adaptor's pool, which exists once the session has started.
-        unsafe { self.adaptor.pixelBufferPool() }.map(ApplePixelPool)
+        Some(self.pool.clone())
     }
 
     pub fn write_frame(&mut self, frame: &Frame) -> Result<(), MediaError> {
@@ -395,14 +397,10 @@ impl AppleEncoder {
 
     fn append(&mut self, frame: &Frame, time: CMTime) -> Result<(), MediaError> {
         self.check_running("appending a video frame")?;
-        // SAFETY: a read of the adaptor's pool, which exists once the session has started.
         let buffer = match frame.apple_pixel_buffer() {
             Some(painted) => painted.0.clone(),
             None => {
-                // SAFETY: a read of the adaptor's pool, which exists once the session has started.
-                let pool = unsafe { self.adaptor.pixelBufferPool() }
-                    .ok_or_else(|| MediaError::Native { message: "the pixel buffer adaptor has no pool".into() })?;
-                let buffer = new_pixel_buffer(&pool)?;
+                let buffer = self.pool.checkout()?.0;
                 {
                     let lock = PixelLock::new(&buffer, CVPixelBufferLockFlags(0))?;
                     fill(&lock, frame, self.alpha)?;
@@ -689,7 +687,7 @@ impl Drop for PixelLock<'_> {
 }
 
 #[derive(Clone)]
-pub struct ApplePixelPool(Retained<CVPixelBufferPool>);
+pub struct ApplePixelPool(CFRetained<CVPixelBufferPool>);
 
 // SAFETY: CoreVideo pools are thread-safe CF objects; any thread may create buffers from one.
 unsafe impl Send for ApplePixelPool {}
@@ -697,6 +695,21 @@ unsafe impl Send for ApplePixelPool {}
 unsafe impl Sync for ApplePixelPool {}
 
 impl ApplePixelPool {
+    // why: AVFoundation can free the pool its adaptor offers on another thread while that pool is being read.
+    fn new(size: FrameSize) -> Result<Self, MediaError> {
+        let attributes = pixel_attributes(size.width, size.height);
+        // SAFETY: NSDictionary and CFDictionary are toll-free bridged, and the dictionary outlives the call.
+        let attributes = unsafe { &*core::ptr::from_ref(&*attributes).cast::<CFDictionary>() };
+        let mut created: *mut CVPixelBufferPool = std::ptr::null_mut();
+        // SAFETY: the attributes hold CoreVideo's keys and values, and the out pointer is valid for one write.
+        let status = unsafe { CVPixelBufferPool::create(None, None, Some(attributes), NonNull::from(&mut created)) };
+        let Some(pool) = NonNull::new(created).filter(|_| status == 0) else {
+            return Err(MediaError::Native { message: format!("CVPixelBufferPoolCreate returned {status}") });
+        };
+        // SAFETY: a pool created above with a +1 retain count, which CFRetained takes over.
+        Ok(Self(unsafe { CFRetained::from_raw(pool) }))
+    }
+
     pub fn checkout(&self) -> Result<ApplePixelBuffer, MediaError> {
         new_pixel_buffer(&self.0).map(ApplePixelBuffer)
     }
