@@ -340,8 +340,8 @@ fn key(request: &Request, kind: &Kind, contents: &[[u8; 32]]) -> String {
 }
 
 fn load(path: &Path) -> Result<Option<Bake>, String> {
-    match std::fs::read(path) {
-        Ok(bytes) => Bake::decode(bytes).map(Some).map_err(|error| error.to_string()),
+    match std::fs::metadata(path) {
+        Ok(_) => Bake::decode_file(path).map(Some).map_err(|error| error.to_string()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error.to_string()),
     }

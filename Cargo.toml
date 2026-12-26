@@ -26,7 +26,7 @@ nsh-webgpu = { version = "=0.4.0", default-features = false }
 # why: oxc must be the version nsh-bundler uses, so one parser is linked and both read the same syntax.
 oxc = { version = "=0.153.0", default-features = false, features = ["ast_visit"] }
 base64 = "0.23"
-blake3 = { version = "1", features = ["rayon"] }
+blake3 = { version = "1", features = ["rayon", "mmap"] }
 imara-diff = "0.2"
 hyphenation = { version = "=0.8.4", features = ["embed_en-us"] }
 flate2 = { version = "1", features = ["zlib-rs"] }
@@ -76,6 +76,7 @@ rustc-hash = "2"
 unicode-properties = { version = "0.1.5", default-features = false, features = ["emoji"] }
 unicode-segmentation = "1.14"
 roxmltree = "0.21"
+memmap2 = "0.9.12"
 mimalloc = { version = "0.1.52", default-features = false, features = ["override"] }
 bytemuck = "1"
 glam = "0.33"
