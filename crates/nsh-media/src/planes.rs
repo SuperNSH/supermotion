@@ -1,4 +1,4 @@
-use std::{ops::Range, thread};
+use std::{cell::RefCell, ops::Range, thread};
 
 use crate::tone::{DEFAULT_PEAK_NITS, ToneCurve, ToneMapping, Transfer};
 
@@ -7,6 +7,10 @@ pub(crate) const MAX_LEVEL: u32 = 4;
 const FRACTION_BITS: u32 = 4;
 const PIXELS_PER_THREAD: usize = 1 << 19;
 const MAX_THREADS: usize = 6;
+
+thread_local! {
+    static AVERAGE_SCRATCH: RefCell<(Vec<u8>, Vec<u32>)> = const { RefCell::new((Vec::new(), Vec::new())) };
+}
 
 const BAYER: [[u8; 8]; 8] = [
     [0, 32, 8, 40, 2, 34, 10, 42],
@@ -269,25 +273,29 @@ impl Converter {
     fn average_rows(&self, raw: &[u8], level: u32, rows: Range<usize>, rgba: &mut [u8]) {
         let side = 1usize << level;
         let width = self.planes.width >> level;
-        let mut full = vec![0; self.planes.width * side * 4];
-        let mut sums = vec![0u32; width * 4];
-        for (y, out) in rows.zip(rgba.chunks_exact_mut(width * 4)) {
-            self.convert_rows(raw, 0, y * side..(y + 1) * side, &mut full);
-            sums.fill(0);
-            for row in full.chunks_exact(self.planes.width * 4) {
-                for (sum, block) in sums.as_chunks_mut::<4>().0.iter_mut().zip(row.chunks_exact(side * 4)) {
-                    for pixel in block.as_chunks::<4>().0 {
-                        sum[0] += u32::from(pixel[0]);
-                        sum[1] += u32::from(pixel[1]);
-                        sum[2] += u32::from(pixel[2]);
-                        sum[3] += u32::from(pixel[3]);
+        let full_len = self.planes.width * side * 4;
+        let sums_len = width * 4;
+        AVERAGE_SCRATCH.with_borrow_mut(|(full, sums)| {
+            full.resize(full_len, 0);
+            sums.resize(sums_len, 0);
+            for (y, out) in rows.zip(rgba.chunks_exact_mut(width * 4)) {
+                self.convert_rows(raw, 0, y * side..(y + 1) * side, full);
+                sums.fill(0);
+                for row in full.chunks_exact(self.planes.width * 4) {
+                    for (sum, block) in sums.as_chunks_mut::<4>().0.iter_mut().zip(row.chunks_exact(side * 4)) {
+                        for pixel in block.as_chunks::<4>().0 {
+                            sum[0] += u32::from(pixel[0]);
+                            sum[1] += u32::from(pixel[1]);
+                            sum[2] += u32::from(pixel[2]);
+                            sum[3] += u32::from(pixel[3]);
+                        }
                     }
                 }
+                for (value, sum) in out.iter_mut().zip(sums.iter()) {
+                    *value = ((sum + (1 << (2 * level - 1))) >> (2 * level)) as u8;
+                }
             }
-            for (value, sum) in out.iter_mut().zip(&sums) {
-                *value = ((sum + (1 << (2 * level - 1))) >> (2 * level)) as u8;
-            }
-        }
+        });
     }
 
     fn convert_samples<S: Sample>(&self, raw: &[S], level: u32, rows: Range<usize>, rgba: &mut [u8]) {
@@ -799,6 +807,39 @@ mod tests {
                     assert!((got - mean).abs() <= 1.0, "level {level}: {got} against {mean}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn average_rows_reuses_scratch_across_sizes_and_levels() {
+        let colour =
+            Colour { matrix: YuvMatrix::Bt2020, transfer: Transfer::Pq, wide_gamut: true, ..Colour::default() };
+        let cases = [(16, 16, 1), (64, 32, 4), (16, 16, 2), (32, 16, 3), (8, 8, 1), (16, 16, 1)];
+        for (width, height, level) in cases {
+            let shape = planes(Chroma::Yuv420, 10, width, height, colour);
+            let frame = raw(&shape, |x, y| (64 + ((x * 37 + y * 53) % 660)) as u16, 512, 512);
+            let converter = Converter::new(shape, ToneMapping::Auto);
+            let full = converted(shape, ToneMapping::Auto, &frame, 0);
+            let (side, out_width, out_height) = (1usize << level, width >> level, height >> level);
+            let mut got = vec![0; converter.output_len(level)];
+            converter.convert_rows(&frame, level, 0..out_height, &mut got);
+            let mut want = vec![0; converter.output_len(level)];
+            let bias = 1u32 << (2 * level - 1);
+            let shift = 2 * level;
+            for (index, pixel) in want.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                let (left, top) = (index % out_width * side, index / out_width * side);
+                let mut sum = [0u32; 4];
+                for dy in 0..side {
+                    for dx in 0..side {
+                        let offset = ((top + dy) * width + left + dx) * 4;
+                        for channel in 0..4 {
+                            sum[channel] += u32::from(full[offset + channel]);
+                        }
+                    }
+                }
+                *pixel = sum.map(|value| ((value + bias) >> shift) as u8);
+            }
+            assert_eq!(got, want, "{width}x{height} level {level}");
         }
     }
 
