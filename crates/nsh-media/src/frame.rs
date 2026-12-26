@@ -91,7 +91,7 @@ enum FrameBacking {
     #[cfg(target_os = "macos")]
     ApplePixelBuffer {
         buffer: crate::apple::ApplePixelBuffer,
-        rgba: OnceLock<Vec<u8>>,
+        bytes: OnceLock<Vec<u8>>,
     },
 }
 
@@ -126,11 +126,8 @@ impl Frame {
     #[cfg(target_os = "macos")]
     pub fn from_apple_pixel_buffer(buffer: crate::apple::ApplePixelBuffer) -> Self {
         let size = buffer.size();
-        Self {
-            size,
-            layout: FrameLayout::Rgba,
-            pixels: Arc::new(FrameBacking::ApplePixelBuffer { buffer, rgba: OnceLock::new() }),
-        }
+        let layout = if buffer.is_420v() { FrameLayout::Nv12 } else { FrameLayout::Rgba };
+        Self { size, layout, pixels: Arc::new(FrameBacking::ApplePixelBuffer { buffer, bytes: OnceLock::new() }) }
     }
 
     #[cfg(target_os = "macos")]
@@ -170,9 +167,12 @@ impl Frame {
         match &*self.pixels {
             FrameBacking::Bytes(pixels) => &pixels.data,
             #[cfg(target_os = "macos")]
-            FrameBacking::ApplePixelBuffer { buffer, rgba } => {
-                rgba.get_or_init(|| buffer.straight_rgba().unwrap_or_else(|_| vec![0; self.size.rgba_len()]))
-            }
+            FrameBacking::ApplePixelBuffer { buffer, bytes } => bytes.get_or_init(|| match self.layout {
+                FrameLayout::Nv12 => buffer.nv12_bytes().unwrap_or_else(|_| vec![0; self.byte_len()]),
+                FrameLayout::Rgba | FrameLayout::Yuv420p => {
+                    buffer.straight_rgba().unwrap_or_else(|_| vec![0; self.size.rgba_len()])
+                }
+            }),
         }
     }
 

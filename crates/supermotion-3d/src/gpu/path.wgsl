@@ -1,0 +1,1129 @@
+const PI: f32 = 3.14159265358979323846;
+const TAU: f32 = 6.28318530717958647692;
+const EDGE: f32 = 1e-6;
+const SMOOTH_GLASS: f32 = 0.05;
+const ATTENUATION_FLOOR: f32 = 1e-4;
+const MAX_PATH_BOUNCES: u32 = 16u;
+const BVH_STACK_CAP: u32 = 65u;
+
+const ENV_NONE: u32 = 0u;
+const ENV_STUDIO: u32 = 1u;
+const ENV_SUNSET: u32 = 2u;
+const ENV_NIGHT: u32 = 3u;
+
+const LIGHT_SUN: u32 = 0u;
+const LIGHT_POINT: u32 = 1u;
+const LIGHT_SPOT: u32 = 2u;
+const LIGHT_RECT: u32 = 3u;
+
+const ALPHA_OPAQUE: u32 = 0u;
+const ALPHA_MASK: u32 = 1u;
+const ALPHA_BLEND: u32 = 2u;
+
+const MAT_FLAG_DOUBLE_SIDED: u32 = 1u;
+const MAT_FLAG_UNLIT: u32 = 2u;
+const MAT_FLAG_HAS_CLIP: u32 = 4u;
+const MAT_FLAG_SOLID: u32 = 8u;
+
+const ARRIVAL_CAMERA: u32 = 0u;
+const ARRIVAL_SCATTER: u32 = 1u;
+const ARRIVAL_MIRROR: u32 = 2u;
+const ARRIVAL_BENT: u32 = 3u;
+
+const PASS_STRAIGHT: u32 = 0u;
+const PASS_SCATTERED: u32 = 1u;
+const PASS_TURNED: u32 = 2u;
+
+struct PathParams {
+    width: u32,
+    height: u32,
+    row_offset: u32,
+    row_count: u32,
+    start_sample: u32,
+    sample_count: u32,
+    bounces: u32,
+    seed: u32,
+    light_count: u32,
+    hemisphere_count: u32,
+    env_kind: u32,
+    has_background: u32,
+    env_intensity: f32,
+    env_cos: f32,
+    env_sin: f32,
+    ortho: u32,
+    eye: vec4<f32>,
+    forward: vec4<f32>,
+    right: vec4<f32>,
+    up: vec4<f32>,
+    spread_near_far: vec4<f32>,
+    focus_radius_aperture: vec4<f32>,
+    background: vec4<f32>,
+    ambient: vec4<f32>,
+}
+
+struct BvhNode {
+    low: vec3<f32>,
+    first: u32,
+    high: vec3<f32>,
+    count: u32,
+}
+
+struct BvhTri {
+    a: vec3<f32>,
+    tri_idx: u32,
+    b: vec3<f32>,
+    pad0: u32,
+    c: vec3<f32>,
+    pad1: u32,
+}
+
+struct Face {
+    v0: u32,
+    v1: u32,
+    v2: u32,
+    material: u32,
+}
+
+struct Vertex {
+    position: vec4<f32>,
+    normal: vec4<f32>,
+    color: vec4<f32>,
+}
+
+struct Material {
+    color: vec4<f32>,
+    emissive: vec4<f32>,
+    specular_color: vec4<f32>,
+    attenuation_color: vec4<f32>,
+    sheen_color: vec4<f32>,
+    clip_plane: vec4<f32>,
+    pbr0: vec4<f32>,
+    pbr1: vec4<f32>,
+    coat_sheen: vec4<f32>,
+    flags_alpha: vec4<u32>,
+    alpha_cutoff: f32,
+    pad0: f32,
+    pad1: f32,
+    pad2: f32,
+}
+
+struct Light {
+    position: vec4<f32>,
+    forward: vec4<f32>,
+    right: vec4<f32>,
+    up: vec4<f32>,
+    radiance: vec4<f32>,
+    params: vec4<f32>,
+    cone_distance: vec4<f32>,
+    kind_shadow: vec4<u32>,
+}
+
+struct Hemisphere {
+    up: vec4<f32>,
+    sky: vec4<f32>,
+    ground: vec4<f32>,
+}
+
+struct Ray {
+    origin: vec3<f32>,
+    direction: vec3<f32>,
+}
+
+struct Leg {
+    ray: Ray,
+    near: f32,
+    reach: f32,
+    valid: bool,
+}
+
+struct Hit {
+    triangle: u32,
+    t: f32,
+    u: f32,
+    v: f32,
+    found: bool,
+}
+
+struct Point {
+    position: vec3<f32>,
+    geometric: vec3<f32>,
+    normal: vec3<f32>,
+    view: vec3<f32>,
+    emissive: vec3<f32>,
+    diffuse: vec3<f32>,
+    f0: vec3<f32>,
+    f90: f32,
+    roughness: f32,
+    mat_idx: u32,
+    t: f32,
+    faded: bool,
+    back: bool,
+    solid: bool,
+    transmission: f32,
+    tint: vec3<f32>,
+    triangle: u32,
+    coat: f32,
+    coat_alpha: f32,
+    coat_normal: vec3<f32>,
+    sheen: Vec3Wrap,
+    sheen_color: f32,
+    sheen_inv_alpha: f32,
+    frost: f32,
+    valid: bool,
+}
+
+struct Vec3Wrap {
+    v: vec3<f32>,
+}
+
+struct Reflected {
+    specular: vec3<f32>,
+    diffuse: vec3<f32>,
+    density: f32,
+}
+
+struct Bounce {
+    ray: Ray,
+    weight: vec3<f32>,
+    matte: vec3<f32>,
+    density: f32,
+    valid: bool,
+}
+
+struct PassResult {
+    kind: u32,
+    ray: Ray,
+    tint: vec3<f32>,
+    crossed: bool,
+}
+
+@group(0) @binding(0) var<uniform> params: PathParams;
+@group(0) @binding(1) var<storage, read> bvh_nodes: array<BvhNode>;
+@group(0) @binding(2) var<storage, read> bvh_tris: array<BvhTri>;
+@group(0) @binding(3) var<storage, read> faces: array<Face>;
+@group(0) @binding(4) var<storage, read> vertices: array<Vertex>;
+@group(0) @binding(5) var<storage, read> materials: array<Material>;
+@group(0) @binding(6) var<storage, read> lights: array<Light>;
+@group(0) @binding(7) var<storage, read> hemispheres: array<Hemisphere>;
+@group(0) @binding(8) var<storage, read_write> accum: array<vec4<f32>>;
+
+// why: WGSL core lacks 64-bit integers, so the CPU u64 RNG state is emulated as (low, high) u32 limbs.
+fn u64_add(a: vec2<u32>, b: vec2<u32>) -> vec2<u32> {
+    let lo = a.x + b.x;
+    let carry = select(0u, 1u, lo < a.x);
+    return vec2<u32>(lo, a.y + b.y + carry);
+}
+
+fn u64_xor(a: vec2<u32>, b: vec2<u32>) -> vec2<u32> {
+    return vec2<u32>(a.x ^ b.x, a.y ^ b.y);
+}
+
+fn u64_shr(a: vec2<u32>, shift: u32) -> vec2<u32> {
+    if (shift == 0u) {
+        return a;
+    }
+    if (shift >= 32u) {
+        return vec2<u32>(a.y >> (shift - 32u), 0u);
+    }
+    return vec2<u32>((a.x >> shift) | (a.y << (32u - shift)), a.y >> shift);
+}
+
+fn mul32_wide(a: u32, b: u32) -> vec2<u32> {
+    let a0 = a & 0xffffu;
+    let a1 = a >> 16u;
+    let b0 = b & 0xffffu;
+    let b1 = b >> 16u;
+    let p00 = a0 * b0;
+    let p01 = a0 * b1;
+    let p10 = a1 * b0;
+    let p11 = a1 * b1;
+    let mid = (p00 >> 16u) + (p01 & 0xffffu) + (p10 & 0xffffu);
+    let lo = (p00 & 0xffffu) | (mid << 16u);
+    let hi = p11 + (p01 >> 16u) + (p10 >> 16u) + (mid >> 16u);
+    return vec2<u32>(lo, hi);
+}
+
+fn u64_mul(a: vec2<u32>, b: vec2<u32>) -> vec2<u32> {
+    let p = mul32_wide(a.x, b.x);
+    let hi = p.y + a.x * b.y + a.y * b.x;
+    return vec2<u32>(p.x, hi);
+}
+
+fn rng_mix(value: vec2<u32>) -> vec2<u32> {
+    let m1 = vec2<u32>(0x1CE4E5B9u, 0xBF58476Du);
+    let m2 = vec2<u32>(0x133111EBu, 0x94D049BBu);
+    var v = u64_mul(u64_xor(value, u64_shr(value, 30u)), m1);
+    v = u64_mul(u64_xor(v, u64_shr(v, 27u)), m2);
+    return u64_xor(v, u64_shr(v, 31u));
+}
+
+fn rng_new(seed: u32, pixel: u32, sample_idx: u32) -> vec2<u32> {
+    let s = rng_mix(vec2<u32>(seed, 0u));
+    return rng_mix(u64_xor(s, vec2<u32>(sample_idx, pixel)));
+}
+
+fn rng_next(state: ptr<function, vec2<u32>>) -> f32 {
+    let inc = vec2<u32>(0x7F4A7C15u, 0x9E3779B9u);
+    *state = u64_add(*state, inc);
+    let mixed = rng_mix(*state);
+    let top24 = mixed.y >> 8u;
+    return f32(top24) * (1.0 / 16777216.0);
+}
+
+fn safe_normalize(v: vec3<f32>, fallback: vec3<f32>) -> vec3<f32> {
+    let len2 = dot(v, v);
+    if (len2 > 1e-30 && len2 < 1e30) {
+        return v * inverseSqrt(len2);
+    }
+    return fallback;
+}
+
+fn try_normalize(v: vec3<f32>) -> vec4<f32> {
+    let len2 = dot(v, v);
+    if (len2 > 1e-30 && len2 < 1e30) {
+        return vec4<f32>(v * inverseSqrt(len2), 1.0);
+    }
+    return vec4<f32>(0.0, 0.0, 0.0, 0.0);
+}
+
+fn any_orthonormal_vector(n: vec3<f32>) -> vec3<f32> {
+    let sign = select(-1.0, 1.0, n.z >= 0.0);
+    let a = -1.0 / (sign + n.z);
+    let b = n.x * n.y * a;
+    return vec3<f32>(1.0 + sign * n.x * n.x * a, sign * b, -sign * n.x);
+}
+
+fn around(axis: vec3<f32>, cosine: f32, turn: f32) -> vec3<f32> {
+    let tangent = any_orthonormal_vector(axis);
+    let sine = sqrt(max(1.0 - cosine * cosine, 0.0));
+    return (tangent * cos(turn) + cross(axis, tangent) * sin(turn)) * sine + axis * cosine;
+}
+
+fn ggx_cosine(alpha: f32, u: f32) -> f32 {
+    return sqrt((1.0 - u) / (1.0 + (alpha * alpha - 1.0) * u));
+}
+
+fn luminance(color: vec3<f32>) -> f32 {
+    return dot(color, vec3<f32>(0.2126, 0.7152, 0.0722));
+}
+
+fn max3(v: vec3<f32>) -> f32 {
+    return max(v.x, max(v.y, v.z));
+}
+
+fn min3(v: vec3<f32>) -> f32 {
+    return min(v.x, min(v.y, v.z));
+}
+
+fn pow5(x: f32) -> f32 {
+    let t = clamp(x, 0.0, 1.0);
+    let t2 = t * t;
+    return t2 * t2 * t;
+}
+
+fn smoothstep_range(edge0: f32, edge1: f32, value: f32) -> f32 {
+    let denom = edge1 - edge0;
+    if (abs(denom) < 1e-20) {
+        return select(0.0, 1.0, value >= edge1);
+    }
+    let t = clamp((value - edge0) / denom, 0.0, 1.0);
+    return t * t * (3.0 - 2.0 * t);
+}
+
+fn power_weight(chosen: f32, other: f32) -> f32 {
+    let c2 = chosen * chosen;
+    return c2 / max(c2 + other * other, 1e-20);
+}
+
+fn ggx(nh: f32, alpha2: f32) -> f32 {
+    let denom = nh * nh * (alpha2 - 1.0) + 1.0;
+    return alpha2 / max(PI * denom * denom, 1e-7);
+}
+
+fn smith(nl: f32, nv: f32, alpha2: f32) -> f32 {
+    let lambda_v = nl * sqrt(nv * nv * (1.0 - alpha2) + alpha2);
+    let lambda_l = nv * sqrt(nl * nl * (1.0 - alpha2) + alpha2);
+    return 0.5 / max(lambda_v + lambda_l, 1e-7);
+}
+
+fn env_brdf(roughness: f32, nv: f32) -> vec2<f32> {
+    let r = vec4<f32>(-1.0, -0.0275, -0.572, 0.022) * roughness + vec4<f32>(1.0, 0.0425, 1.04, -0.04);
+    let a004 = min(r.x * r.x, exp2(-9.28 * nv)) * r.x + r.y;
+    return vec2<f32>(-1.04 * a004 + r.z, 1.04 * a004 + r.w);
+}
+
+fn charlie_d(nh: f32, inv_alpha: f32) -> f32 {
+    let cos2h = nh * nh;
+    let sin2h = max(1.0 - cos2h, 0.0078125);
+    return (2.0 + inv_alpha) * pow(sin2h, inv_alpha * 0.5) / (2.0 * PI);
+}
+
+fn sheen_vis(nl: f32, nv: f32) -> f32 {
+    return 1.0 / (4.0 * max(nl + nv - nl * nv, 0.1));
+}
+
+fn face_normal(a: vec3<f32>, b: vec3<f32>, c: vec3<f32>) -> vec3<f32> {
+    return safe_normalize(cross(b - a, c - a), vec3<f32>(0.0, 1.0, 0.0));
+}
+
+fn material_f0(mat: Material) -> vec3<f32> {
+    let ior = mat.pbr0.w;
+    let r = (ior - 1.0) / (ior + 1.0);
+    return vec3<f32>(r * r);
+}
+
+fn attenuation(mat: Material, thickness: f32) -> vec3<f32> {
+    let ratio = mat.attenuation_color.w;
+    let scale = thickness * ratio;
+    if (scale == 0.0) {
+        return vec3<f32>(1.0);
+    }
+    let col = max(mat.attenuation_color.xyz, vec3<f32>(ATTENUATION_FLOOR));
+    return exp(log(col) * scale);
+}
+
+fn rotate_env(d: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(
+        d.x * params.env_cos - d.z * params.env_sin,
+        d.y,
+        d.x * params.env_sin + d.z * params.env_cos,
+    );
+}
+
+fn softbox(direction: vec3<f32>, center: vec3<f32>, ref_up: vec3<f32>, hu: f32, hv: f32, blur: f32) -> f32 {
+    let axis = safe_normalize(center, vec3<f32>(0.0, 1.0, 0.0));
+    let right = safe_normalize(cross(ref_up, axis), vec3<f32>(1.0, 0.0, 0.0));
+    let up_axis = cross(axis, right);
+    let facing = dot(direction, axis);
+    if (facing <= 0.0) {
+        return 0.0;
+    }
+    let inv_f = 1.0 / max(facing, 0.18);
+    let u = abs(dot(direction, right)) * inv_f;
+    let v = abs(dot(direction, up_axis)) * inv_f;
+    let su = 1.0 - smoothstep_range(max(hu - blur, 0.0), hu + blur, u);
+    if (su <= 0.0) {
+        return 0.0;
+    }
+    let sv = 1.0 - smoothstep_range(max(hv - blur, 0.0), hv + blur, v);
+    let hemi = smoothstep_range(0.0, 0.28, facing);
+    let energy = (hu * hv) / ((hu + blur * 0.72) * (hv + blur * 0.72));
+    return su * sv * hemi * energy;
+}
+
+fn sky_radiance(direction_in: vec3<f32>) -> vec3<f32> {
+    if (params.env_kind == ENV_NONE || params.env_intensity <= 0.0) {
+        return vec3<f32>(0.0);
+    }
+    let direction = rotate_env(direction_in);
+    let up = clamp(direction.y, -1.0, 1.0);
+    var radiance = vec3<f32>(0.0);
+    if (params.env_kind == ENV_STUDIO) {
+        let floor_c = vec3<f32>(0.018, 0.019, 0.024);
+        let horizon = vec3<f32>(0.095, 0.10, 0.115);
+        let ceiling = vec3<f32>(0.042, 0.046, 0.058);
+        let base = select(mix(horizon, floor_c, sqrt(-up)), mix(horizon, ceiling, sqrt(up)), up >= 0.0);
+        let blur = 0.045;
+        let k = softbox(direction, vec3<f32>(-0.62, 0.72, 0.58), vec3<f32>(0.0, 1.0, 0.0), 0.46, 0.27, blur);
+        let s = softbox(direction, vec3<f32>(0.98, 0.22, 0.18), vec3<f32>(0.0, 1.0, 0.0), 0.13, 0.68, blur);
+        let r = softbox(direction, vec3<f32>(-0.28, 0.36, -0.96), vec3<f32>(0.0, 1.0, 0.0), 0.68, 0.08, blur);
+        let w = softbox(direction, vec3<f32>(0.58, -0.10, -0.78), vec3<f32>(0.0, 1.0, 0.0), 0.34, 0.18, blur);
+        let o = softbox(direction, vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(0.0, 0.0, 1.0), 0.36, 0.36, blur);
+        radiance = base
+            + vec3<f32>(3.15, 3.12, 3.22) * k
+            + vec3<f32>(2.45, 2.50, 2.65) * s
+            + vec3<f32>(1.85, 1.95, 2.15) * r
+            + vec3<f32>(1.35, 1.05, 0.72) * w
+            + vec3<f32>(0.85, 0.88, 0.94) * o;
+    } else if (params.env_kind == ENV_SUNSET) {
+        let horizon = vec3<f32>(1.0, 0.52, 0.30) * 0.55;
+        let zenith = vec3<f32>(0.10, 0.14, 0.32) * 0.5;
+        let ground = vec3<f32>(0.10, 0.06, 0.05) * 0.4;
+        let sky = select(mix(horizon, ground, min(-up, 1.0)), mix(horizon, zenith, pow(up, 0.6)), up >= 0.0);
+        let sun_dir = normalize(vec3<f32>(-0.5, 0.22, -0.8));
+        radiance = sky + vec3<f32>(1.0, 0.78, 0.5) * pow(max(dot(direction, sun_dir), 0.0), 40.0) * 7.0;
+    } else if (params.env_kind == ENV_NIGHT) {
+        let zenith = vec3<f32>(0.008, 0.012, 0.03);
+        let horizon = vec3<f32>(0.03, 0.04, 0.08);
+        let sky = mix(horizon, zenith, sqrt(max(up, 0.0)));
+        let moon_dir = normalize(vec3<f32>(0.6, 0.7, -0.35));
+        radiance = sky + vec3<f32>(0.7, 0.8, 1.0) * pow(max(dot(direction, moon_dir), 0.0), 60.0) * 3.0;
+    }
+    return radiance * params.env_intensity;
+}
+
+fn matte_fill(direction: vec3<f32>) -> vec3<f32> {
+    var fill = params.ambient.xyz;
+    let count = params.hemisphere_count;
+    for (var i = 0u; i < count; i++) {
+        let h = hemispheres[i];
+        let t = 0.5 * dot(direction, h.up.xyz) + 0.5;
+        fill += mix(h.ground.xyz, h.sky.xyz, t);
+    }
+    return fill;
+}
+
+fn node_entry(node: BvhNode, origin: vec3<f32>, inverse: vec3<f32>, near: f32, far: f32) -> f32 {
+    let to_low = (node.low - origin) * inverse;
+    let to_high = (node.high - origin) * inverse;
+    let enter = max(max3(min(to_low, to_high)), near);
+    let leave = min(min3(max(to_low, to_high)) * 1.000001, far);
+    return select(-1.0, enter, enter <= leave);
+}
+
+fn intersect_triangle(ray: Ray, a: vec3<f32>, b: vec3<f32>, c: vec3<f32>, tri_idx: u32) -> Hit {
+    let ab = b - a;
+    let ac = c - a;
+    let p = cross(ray.direction, ac);
+    let det = dot(ab, p);
+    if (abs(det) < 1e-12) {
+        return Hit(0u, 0.0, 0.0, 0.0, false);
+    }
+    let inv = 1.0 / det;
+    let offset = ray.origin - a;
+    let u = dot(offset, p) * inv;
+    let q = cross(offset, ab);
+    let v = dot(ray.direction, q) * inv;
+    if (u >= -EDGE && v >= -EDGE && u + v <= 1.0 + EDGE) {
+        return Hit(tri_idx, dot(ac, q) * inv, u, v, true);
+    }
+    return Hit(0u, 0.0, 0.0, 0.0, false);
+}
+
+fn bvh_closest(ray: Ray, near: f32, far: f32) -> Hit {
+    let node_count = arrayLength(&bvh_nodes);
+    var best = Hit(0u, 0.0, 0.0, 0.0, false);
+    if (node_count == 0u) {
+        return best;
+    }
+    let inv_x = select(1.0 / ray.direction.x, select(-1e20, 1e20, ray.direction.x >= 0.0), abs(ray.direction.x) < 1e-20);
+    let inv_y = select(1.0 / ray.direction.y, select(-1e20, 1e20, ray.direction.y >= 0.0), abs(ray.direction.y) < 1e-20);
+    let inv_z = select(1.0 / ray.direction.z, select(-1e20, 1e20, ray.direction.z >= 0.0), abs(ray.direction.z) < 1e-20);
+    let inverse = vec3<f32>(inv_x, inv_y, inv_z);
+
+    var stack: array<u32, 65>;
+    stack[0] = 0u;
+    var waiting = 1u;
+    while (waiting > 0u) {
+        waiting -= 1u;
+        let node = bvh_nodes[stack[waiting]];
+        let reach = select(far, best.t, best.found);
+        if (node_entry(node, ray.origin, inverse, near, reach) < 0.0) {
+            continue;
+        }
+        let first = node.first;
+        if (node.count == 0u) {
+            let ea = node_entry(bvh_nodes[first], ray.origin, inverse, near, reach);
+            let eb = node_entry(bvh_nodes[first + 1u], ray.origin, inverse, near, reach);
+            if (ea >= 0.0 && eb >= 0.0 && ea <= eb) {
+                if (waiting + 2u <= BVH_STACK_CAP) {
+                    stack[waiting] = first + 1u;
+                    stack[waiting + 1u] = first;
+                    waiting += 2u;
+                }
+            } else {
+                if (waiting + 2u <= BVH_STACK_CAP) {
+                    stack[waiting] = first;
+                    stack[waiting + 1u] = first + 1u;
+                    waiting += 2u;
+                }
+            }
+            continue;
+        }
+        for (var i = 0u; i < node.count; i++) {
+            let tri = bvh_tris[first + i];
+            let hit = intersect_triangle(ray, tri.a, tri.b, tri.c, tri.tri_idx);
+            if (!hit.found) {
+                continue;
+            }
+            let closer = !best.found || hit.t < best.t || (hit.t == best.t && hit.triangle < best.triangle);
+            if (hit.t > near && hit.t <= far && closer) {
+                best = hit;
+            }
+        }
+    }
+    return best;
+}
+
+fn empty_point() -> Point {
+    return Point(
+        vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0),
+        vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0),
+        0.0, 1.0, 0u, 0.0, false, false, false, 0.0, vec3<f32>(0.0), 0u,
+        0.0, 0.0, vec3<f32>(0.0), Vec3Wrap(vec3<f32>(0.0)), 0.0, 0.0, 0.0, false,
+    );
+}
+
+fn eval_point(ray: Ray, hit: Hit, primary: bool, state: ptr<function, vec2<u32>>) -> Point {
+    let face = faces[hit.triangle];
+    let mat = materials[face.material];
+    let va = vertices[face.v0];
+    let vb = vertices[face.v1];
+    let vc = vertices[face.v2];
+    let w0 = 1.0 - hit.u - hit.v;
+    let w1 = hit.u;
+    let w2 = hit.v;
+    let position = va.position.xyz * w0 + vb.position.xyz * w1 + vc.position.xyz * w2;
+    let geometric = face_normal(va.position.xyz, vb.position.xyz, vc.position.xyz);
+    let back = dot(geometric, ray.direction) > 0.0;
+    let flags = mat.flags_alpha.x;
+    if (primary && back && (flags & MAT_FLAG_DOUBLE_SIDED) == 0u) {
+        return empty_point();
+    }
+    if ((flags & MAT_FLAG_HAS_CLIP) != 0u && dot(mat.clip_plane.xyz, position) + mat.clip_plane.w < 0.0) {
+        return empty_point();
+    }
+    let color = va.color * w0 + vb.color * w1 + vc.color * w2;
+    let albedo = mat.color.xyz * color.xyz;
+    let alpha = mat.color.w * color.w;
+    let alpha_mode = mat.flags_alpha.y;
+    var faded = false;
+    if (alpha_mode == ALPHA_MASK) {
+        if (alpha < mat.alpha_cutoff) {
+            return empty_point();
+        }
+    } else if (alpha_mode == ALPHA_BLEND) {
+        faded = alpha < 1.0 && rng_next(state) >= alpha;
+    }
+    if (faded) {
+        return empty_point();
+    }
+    let facing = select(geometric, -geometric, back);
+    let view = -ray.direction;
+    var pt = empty_point();
+    pt.valid = true;
+    pt.position = position;
+    pt.geometric = facing;
+    pt.normal = facing;
+    pt.view = view;
+    pt.emissive = albedo;
+    pt.mat_idx = face.material;
+    pt.t = hit.t;
+    pt.back = back;
+    pt.solid = (flags & MAT_FLAG_SOLID) != 0u;
+    pt.tint = albedo;
+    pt.triangle = hit.triangle;
+    pt.coat_normal = facing;
+    if ((flags & MAT_FLAG_UNLIT) != 0u) {
+        return pt;
+    }
+    let smooth_n = safe_normalize(va.normal.xyz * w0 + vb.normal.xyz * w1 + vc.normal.xyz * w2, geometric);
+    let nrm = select(smooth_n, -smooth_n, back);
+    if (dot(nrm, view) > 0.0) {
+        pt.normal = nrm;
+    }
+    let metalness = mat.pbr0.x;
+    let roughness = mat.pbr0.y;
+    let specular = mat.pbr0.z;
+    let specular_color = mat.specular_color.xyz;
+    pt.diffuse = albedo * (1.0 - metalness);
+    let die_f0 = min(specular_color * material_f0(mat), vec3<f32>(1.0)) * specular;
+    pt.f0 = mix(die_f0, albedo, metalness);
+    pt.coat_normal = pt.normal;
+    pt.emissive = mat.emissive.xyz + albedo * mat.emissive.w;
+    pt.f90 = 1.0 - (1.0 - specular) * (1.0 - metalness);
+    pt.roughness = clamp(roughness, 0.04, 1.0);
+    pt.frost = select(0.0, pt.roughness, roughness > SMOOTH_GLASS);
+    pt.coat = clamp(mat.coat_sheen.x, 0.0, 1.0);
+    let coat_r = clamp(mat.coat_sheen.y, 0.04, 1.0);
+    pt.coat_alpha = max(coat_r * coat_r, 1e-3);
+    let sheen = clamp(mat.coat_sheen.z, 0.0, 1.0);
+    if (sheen > 0.0) {
+        let sc = max(mat.sheen_color.xyz, vec3<f32>(0.0));
+        let sw = clamp(mat.coat_sheen.w, 0.04, 1.0);
+        pt.sheen = Vec3Wrap(sc * sheen);
+        pt.sheen_color = sheen * min(max3(sc), 1.0);
+        pt.sheen_inv_alpha = 1.0 / max(sw * sw, 0.0016);
+    }
+    pt.transmission = clamp(mat.pbr1.x * (1.0 - metalness), 0.0, 1.0);
+    return pt;
+}
+
+fn nearest_point(ray: Ray, near_in: f32, far: f32, primary: bool, state: ptr<function, vec2<u32>>) -> Point {
+    var near = near_in;
+    for (var step = 0u; step < 64u; step++) {
+        let hit = bvh_closest(ray, near, far);
+        if (!hit.found) {
+            return empty_point();
+        }
+        let pt = eval_point(ray, hit, primary, state);
+        if (pt.valid) {
+            return pt;
+        }
+        near = hit.t;
+    }
+    return empty_point();
+}
+
+fn point_offset(pt: Point) -> vec3<f32> {
+    return pt.geometric * (max(max3(abs(pt.position)), 1.0) * 1e-5);
+}
+
+fn point_lifted(pt: Point) -> vec3<f32> {
+    return pt.position + point_offset(pt);
+}
+
+fn point_fresnel(pt: Point, cosine: f32) -> vec3<f32> {
+    return pt.f0 + (vec3<f32>(pt.f90) - pt.f0) * pow5(1.0 - cosine);
+}
+
+fn coat_fresnel(pt: Point, cosine: f32) -> f32 {
+    return (0.04 + 0.96 * pow5(1.0 - cosine)) * pt.coat;
+}
+
+fn glass_reflectance(pt: Point, cosine: f32) -> f32 {
+    let f0 = material_f0(materials[pt.mat_idx]).x;
+    let face = f0 + (1.0 - f0) * pow5(1.0 - cosine);
+    return select(2.0 * face / (1.0 + face), face, pt.solid);
+}
+
+fn shadow_tint(pt: Point, ray: Ray) -> vec3<f32> {
+    if (pt.transmission <= 0.0) {
+        return vec3<f32>(0.0);
+    }
+    let cosine = abs(dot(pt.normal, ray.direction));
+    let tint = pt.tint * (pt.transmission * (1.0 - glass_reflectance(pt, cosine)));
+    if (pt.solid && pt.back) {
+        return attenuation(materials[pt.mat_idx], pt.t) * tint;
+    }
+    return tint;
+}
+
+fn point_lobes(pt: Point) -> vec2<f32> {
+    let nv = max(dot(pt.normal, pt.view), 1e-4);
+    let fr = point_fresnel(pt, nv);
+    let matte = luminance((vec3<f32>(1.0) - fr) * pt.diffuse) + luminance(pt.sheen.v);
+    return vec2<f32>(luminance(fr), matte);
+}
+
+fn coat_share(pt: Point) -> f32 {
+    if (pt.coat <= 0.0) {
+        return 0.0;
+    }
+    let lobes = point_lobes(pt);
+    if (lobes.x + lobes.y <= 0.0) {
+        return 1.0;
+    }
+    let c = coat_fresnel(pt, max(dot(pt.coat_normal, pt.view), 1e-4));
+    return clamp(c / (c + lobes.x + lobes.y), 0.25 * pt.coat, 0.75);
+}
+
+fn glossy_share(pt: Point) -> f32 {
+    let lobes = point_lobes(pt);
+    if (lobes.x > 0.0 && lobes.y > 0.0) {
+        return clamp(lobes.x / (lobes.x + lobes.y), 0.1, 0.9);
+    }
+    return select(0.0, 1.0, lobes.x > 0.0);
+}
+
+fn eval_reflected(pt: Point, direction: vec3<f32>) -> Reflected {
+    let normal = pt.normal;
+    let view = pt.view;
+    let nv = max(dot(normal, view), 1e-4);
+    let nl = dot(normal, direction);
+    let alpha = max(pt.roughness * pt.roughness, 1e-3);
+    let alpha2 = alpha * alpha;
+    let half_v = safe_normalize(direction + view, normal);
+    let nh = max(dot(normal, half_v), 0.0);
+    let vh = max(dot(view, half_v), 1e-4);
+    let fr = point_fresnel(pt, vh);
+    let brdf = env_brdf(pt.roughness, nv);
+    let comp = vec3<f32>(1.0) + pt.f0 * (1.0 / clamp(brdf.x + brdf.y, 1e-4, 1.0) - 1.0);
+    let share = glossy_share(pt);
+    var spec = fr * comp * (ggx(nh, alpha2) * smith(nl, nv, alpha2));
+    var diff = (vec3<f32>(1.0) - fr) * pt.diffuse / PI;
+    var density = share * ggx(nh, alpha2) * nh / (4.0 * vh) + (1.0 - share) * nl / PI;
+    if (any(pt.sheen.v != vec3<f32>(0.0))) {
+        let om = 1.0 - nv;
+        let rim = om * om * om;
+        let kept = 1.0 - 0.15 * pt.sheen_color * rim;
+        let cloth = pt.sheen.v * (charlie_d(nh, pt.sheen_inv_alpha) * sheen_vis(nl, nv) + 0.25 * rim / PI);
+        spec *= kept;
+        diff = diff * kept + cloth;
+    }
+    if (pt.coat > 0.0) {
+        let coat_nl = dot(pt.coat_normal, direction);
+        let coat_nv = max(dot(pt.coat_normal, view), 1e-4);
+        let coat_nh = max(dot(pt.coat_normal, half_v), 0.0);
+        let coat_a2 = pt.coat_alpha * pt.coat_alpha;
+        let c = coat_fresnel(pt, vh);
+        let gloss = c * ggx(coat_nh, coat_a2) * smith(coat_nl, coat_nv, coat_a2);
+        let base = 1.0 - c;
+        spec = spec * base + vec3<f32>(gloss * max(coat_nl, 0.0) / max(nl, 1e-4));
+        diff *= base;
+        let chosen = coat_share(pt);
+        density = (1.0 - chosen) * density + chosen * ggx(coat_nh, coat_a2) * coat_nh / (4.0 * vh);
+    }
+    return Reflected(spec, diff, density);
+}
+
+fn eval_bounce(pt: Point, state: ptr<function, vec2<u32>>) -> Bounce {
+    let lobes = point_lobes(pt);
+    if (lobes.x + lobes.y <= 0.0 && pt.coat <= 0.0) {
+        return Bounce(Ray(vec3<f32>(0.0), vec3<f32>(0.0)), vec3<f32>(0.0), vec3<f32>(0.0), 0.0, false);
+    }
+    let alpha = max(pt.roughness * pt.roughness, 1e-3);
+    let pick = rng_next(state);
+    let u = rng_next(state);
+    let turn = rng_next(state) * TAU;
+    let coated = coat_share(pt);
+    var raw_dir = vec3<f32>(0.0);
+    if (pick < coated) {
+        let h = around(pt.coat_normal, ggx_cosine(pt.coat_alpha, u), turn);
+        raw_dir = 2.0 * dot(pt.view, h) * h - pt.view;
+    } else if ((pick - coated) / (1.0 - coated) < glossy_share(pt)) {
+        let h = around(pt.normal, ggx_cosine(alpha, u), turn);
+        raw_dir = 2.0 * dot(pt.view, h) * h - pt.view;
+    } else {
+        raw_dir = around(pt.normal, sqrt(1.0 - u), turn);
+    }
+    let nrm = try_normalize(raw_dir);
+    if (nrm.w == 0.0) {
+        return Bounce(Ray(vec3<f32>(0.0), vec3<f32>(0.0)), vec3<f32>(0.0), vec3<f32>(0.0), 0.0, false);
+    }
+    let direction = nrm.xyz;
+    let nl = dot(pt.normal, direction);
+    if (nl <= 0.0 || dot(pt.geometric, direction) <= 0.0) {
+        return Bounce(Ray(vec3<f32>(0.0), vec3<f32>(0.0)), vec3<f32>(0.0), vec3<f32>(0.0), 0.0, false);
+    }
+    let r = eval_reflected(pt, direction);
+    if (r.density <= 0.0) {
+        return Bounce(Ray(vec3<f32>(0.0), vec3<f32>(0.0)), vec3<f32>(0.0), vec3<f32>(0.0), 0.0, false);
+    }
+    let scale = nl / r.density;
+    return Bounce(
+        Ray(point_lifted(pt), direction),
+        (r.specular + r.diffuse) * scale,
+        r.diffuse * scale,
+        r.density,
+        true,
+    );
+}
+
+fn refract_hit(pt: Point, ray: Ray, state: ptr<function, vec2<u32>>) -> PassResult {
+    var normal = pt.normal;
+    if (pt.frost > 0.0) {
+        let facet = around(pt.normal, ggx_cosine(pt.frost * pt.frost, rng_next(state)), rng_next(state) * TAU);
+        if (dot(facet, pt.view) > 0.0) {
+            normal = facet;
+        }
+    }
+    let cosine = clamp(dot(normal, pt.view), 0.0, 1.0);
+    let ior = materials[pt.mat_idx].pbr0.w;
+    let eta = select(1.0 / ior, ior, pt.back);
+    let bent = refract(ray.direction, normal, eta);
+    let bent_zero = dot(bent, bent) < 1e-20;
+    let outer = select(cosine, abs(dot(bent, normal)), pt.solid && pt.back);
+    let refl = select(glass_reflectance(pt, outer), 1.0, pt.solid && bent_zero);
+    if (rng_next(state) < refl) {
+        let dir = safe_normalize(reflect(ray.direction, normal), pt.geometric);
+        return PassResult(PASS_TURNED, Ray(point_lifted(pt), dir), vec3<f32>(1.0), false);
+    }
+    if (!pt.solid) {
+        if (pt.frost <= 0.0) {
+            return PassResult(PASS_STRAIGHT, ray, pt.tint, false);
+        }
+        let sc = safe_normalize(reflect(reflect(ray.direction, normal), pt.normal), ray.direction);
+        return PassResult(PASS_SCATTERED, Ray(pt.position - point_offset(pt), sc), pt.tint, false);
+    }
+    let tint = select(pt.tint, vec3<f32>(1.0), pt.back);
+    let dir = safe_normalize(bent, ray.direction);
+    return PassResult(PASS_TURNED, Ray(pt.position - point_offset(pt), dir), tint, true);
+}
+
+fn solid_angle_density(light: Light, distance2: f32, facing: f32) -> f32 {
+    return distance2 / (4.0 * light.params.x * light.params.y * max(facing, 1e-6));
+}
+
+fn rect_lights(ray: Ray, near: f32, far: f32, arrival: u32, from_pos: vec3<f32>, density: f32) -> vec3<f32> {
+    if (arrival == ARRIVAL_CAMERA || arrival == ARRIVAL_BENT) {
+        return vec3<f32>(0.0);
+    }
+    var sum = vec3<f32>(0.0);
+    let count = params.light_count;
+    for (var i = 0u; i < count; i++) {
+        let light = lights[i];
+        if (light.kind_shadow.x != LIGHT_RECT) {
+            continue;
+        }
+        let facing = -dot(ray.direction, light.forward.xyz);
+        if (facing <= 0.0) {
+            continue;
+        }
+        let t = dot(ray.origin - light.position.xyz, light.forward.xyz) / facing;
+        let offset = ray.origin + ray.direction * t - light.position.xyz;
+        if (t <= near || t >= far || abs(dot(offset, light.right.xyz)) > light.params.x || abs(dot(offset, light.up.xyz)) > light.params.y) {
+            continue;
+        }
+        var weight = 1.0;
+        if (arrival == ARRIVAL_SCATTER) {
+            let diff = ray.origin + ray.direction * t - from_pos;
+            weight = power_weight(density, solid_angle_density(light, dot(diff, diff), facing));
+        }
+        sum += light.radiance.xyz * weight;
+    }
+    return sum;
+}
+
+fn transmittance(ray: Ray, far: f32, state: ptr<function, vec2<u32>>) -> vec3<f32> {
+    var through = vec3<f32>(1.0);
+    var near = 0.0;
+    for (var step = 0u; step < 64u; step++) {
+        if (all(through == vec3<f32>(0.0))) {
+            break;
+        }
+        let pt = nearest_point(ray, near, far, false, state);
+        if (!pt.valid) {
+            break;
+        }
+        through *= shadow_tint(pt, ray);
+        near = pt.t;
+    }
+    return through;
+}
+
+fn direct_lighting(pt: Point, state: ptr<function, vec2<u32>>) -> vec3<f32> {
+    var sum = vec3<f32>(0.0);
+    let count = params.light_count;
+    for (var i = 0u; i < count; i++) {
+        let light = lights[i];
+        let kind = light.kind_shadow.x;
+        let casts = light.kind_shadow.y != 0u;
+        var to_light = vec3<f32>(0.0);
+        var reach = 1e30;
+        var radiance = vec3<f32>(0.0);
+        var has_rect = false;
+        var rect_density = 0.0;
+        if (kind == LIGHT_RECT) {
+            let across = light.right.xyz * ((rng_next(state) * 2.0 - 1.0) * light.params.x);
+            let along = light.up.xyz * ((rng_next(state) * 2.0 - 1.0) * light.params.y);
+            let offset = light.position.xyz + across + along - pt.position;
+            let dist2 = max(dot(offset, offset), 1e-8);
+            let dist = sqrt(dist2);
+            to_light = offset / dist;
+            let facing = -dot(to_light, light.forward.xyz);
+            if (facing <= 0.0) {
+                continue;
+            }
+            rect_density = solid_angle_density(light, dist2, facing);
+            radiance = light.radiance.xyz / rect_density;
+            reach = dist;
+            has_rect = true;
+        } else if (kind == LIGHT_SUN) {
+            to_light = light.forward.xyz;
+            radiance = light.radiance.xyz;
+        } else {
+            let offset = light.position.xyz - pt.position;
+            let dist2 = max(dot(offset, offset), 1e-4);
+            let d = sqrt(dist2);
+            to_light = offset / d;
+            var falloff = 1.0;
+            if (kind == LIGHT_SPOT) {
+                let cos_angle = dot(-to_light, light.forward.xyz);
+                falloff = smoothstep_range(light.cone_distance.x, light.cone_distance.y, cos_angle);
+            }
+            if (light.cone_distance.w > 0.0) {
+                let r = clamp(d / light.cone_distance.z, 0.0, 1.0);
+                let w = clamp(1.0 - r * r * r * r, 0.0, 1.0);
+                falloff *= w * w;
+            }
+            if (falloff <= 0.0) {
+                continue;
+            }
+            radiance = light.radiance.xyz * (falloff / dist2);
+            reach = d;
+        }
+        let cosine = dot(pt.normal, to_light);
+        if (cosine <= 0.0 || dot(pt.geometric, to_light) <= 0.0) {
+            continue;
+        }
+        let r = eval_reflected(pt, to_light);
+        let weight = select(1.0, power_weight(rect_density, r.density), has_rect);
+        var through = vec3<f32>(1.0);
+        if (casts) {
+            through = transmittance(Ray(point_lifted(pt), to_light), reach, state);
+        }
+        sum += (r.specular + r.diffuse) * radiance * through * (cosine * weight);
+    }
+    return sum;
+}
+
+fn make_leg(origin: vec3<f32>, direction: vec3<f32>, from_d: f32, to_d: f32) -> Leg {
+    let near_c = params.spread_near_far.z;
+    let far_c = params.spread_near_far.w;
+    let from_t = max(from_d, near_c);
+    let to_t = min(to_d, far_c);
+    if (from_t >= to_t) {
+        return Leg(Ray(vec3<f32>(0.0), vec3<f32>(0.0)), 0.0, 0.0, false);
+    }
+    let dir = safe_normalize(direction, params.forward.xyz);
+    let along = max(dot(dir, params.forward.xyz), 1e-4);
+    return Leg(Ray(origin, dir), from_t / along, to_t / along, true);
+}
+
+fn lens_legs(ndc: vec2<f32>, state: ptr<function, vec2<u32>>) -> array<Leg, 3> {
+    let spread = params.spread_near_far.xy;
+    let across = params.right.xyz * (ndc.x * spread.x) + params.up.xyz * (ndc.y * spread.y);
+    let empty = Leg(Ray(vec3<f32>(0.0), vec3<f32>(0.0)), 0.0, 0.0, false);
+    if (params.ortho != 0u) {
+        let leg = Leg(Ray(params.eye.xyz + across, params.forward.xyz), params.spread_near_far.z, params.spread_near_far.w, true);
+        return array<Leg, 3>(leg, empty, empty);
+    }
+    let through = params.forward.xyz + across;
+    let radius = params.focus_radius_aperture.y;
+    if (radius <= 0.0) {
+        return array<Leg, 3>(make_leg(params.eye.xyz, through, params.spread_near_far.z, params.spread_near_far.w), empty, empty);
+    }
+    let focus = params.focus_radius_aperture.x;
+    let aperture = params.focus_radius_aperture.z;
+    let distance = radius * sqrt(rng_next(state));
+    let turn = rng_next(state) * TAU;
+    let offset = (params.right.xyz * cos(turn) + params.up.xyz * sin(turn)) * distance;
+    let capped = through * (focus * aperture);
+    let narrow = focus * aperture / (aperture + 1.0);
+    let wide = select(params.spread_near_far.w, focus * aperture / (aperture - 1.0), aperture > 1.0);
+    return array<Leg, 3>(
+        make_leg(params.eye.xyz, capped + offset, params.spread_near_far.z, narrow),
+        make_leg(params.eye.xyz + offset, through * focus - offset, narrow, wide),
+        make_leg(params.eye.xyz, capped - offset, wide, params.spread_near_far.w),
+    );
+}
+
+fn trace_path(legs: array<Leg, 3>, bounces: u32, state: ptr<function, vec2<u32>>) -> vec4<f32> {
+    var leg_idx = 0u;
+    while (leg_idx < 3u && !legs[leg_idx].valid) {
+        leg_idx += 1u;
+    }
+    if (leg_idx >= 3u) {
+        return vec4<f32>(0.0);
+    }
+    var ray = legs[leg_idx].ray;
+    var near = legs[leg_idx].near;
+    var reach = legs[leg_idx].reach;
+    leg_idx += 1u;
+
+    var light = vec3<f32>(0.0);
+    var throughput = vec3<f32>(1.0);
+    var fill = vec3<f32>(0.0);
+    var arrival = ARRIVAL_CAMERA;
+    var arrival_from = vec3<f32>(0.0);
+    var arrival_density = 0.0;
+    var scattered = 0u;
+    var interfaces = 0u;
+    var primary = true;
+    var transmitted = true;
+    let max_iters = bounces + MAX_PATH_BOUNCES + 8u;
+
+    for (var iter = 0u; iter < max_iters; iter++) {
+        let pt = nearest_point(ray, near, reach, primary, state);
+        let far = select(reach, pt.t, pt.valid);
+        light += throughput * rect_lights(ray, near, far, arrival, arrival_from, arrival_density);
+        if (!pt.valid) {
+            if (primary) {
+                while (leg_idx < 3u && !legs[leg_idx].valid) {
+                    leg_idx += 1u;
+                }
+                if (leg_idx < 3u) {
+                    ray = legs[leg_idx].ray;
+                    near = legs[leg_idx].near;
+                    reach = legs[leg_idx].reach;
+                    leg_idx += 1u;
+                    continue;
+                }
+            }
+            if (transmitted && interfaces > 0u && params.has_background != 0u) {
+                return vec4<f32>(light + throughput * params.background.xyz, params.background.w);
+            }
+            if (transmitted) {
+                return select(vec4<f32>(0.0), vec4<f32>(light, 1.0), any(light != vec3<f32>(0.0)));
+            }
+            light += throughput * sky_radiance(ray.direction);
+            light += fill * matte_fill(ray.direction);
+            return vec4<f32>(light, 1.0);
+        }
+        if (pt.back && pt.solid) {
+            let absorbed = attenuation(materials[pt.mat_idx], pt.t);
+            throughput *= absorbed;
+            fill *= absorbed;
+        }
+        light += throughput * pt.emissive;
+        if (pt.transmission > 0.0 && rng_next(state) < pt.transmission) {
+            if (interfaces == MAX_PATH_BOUNCES) {
+                return vec4<f32>(light, 1.0);
+            }
+            interfaces += 1u;
+            let pr = refract_hit(pt, ray, state);
+            throughput *= pr.tint;
+            fill *= pr.tint;
+            if (pr.kind == PASS_STRAIGHT) {
+                near = pt.t;
+                continue;
+            }
+            if (pr.kind == PASS_SCATTERED) {
+                if (arrival == ARRIVAL_SCATTER) {
+                    arrival = ARRIVAL_BENT;
+                }
+                leg_idx = 3u;
+                ray = pr.ray;
+                near = 0.0;
+                reach = 1e30;
+                continue;
+            }
+            if (pr.crossed && (arrival == ARRIVAL_SCATTER || arrival == ARRIVAL_BENT)) {
+                arrival = ARRIVAL_BENT;
+            } else {
+                arrival = ARRIVAL_MIRROR;
+            }
+            ray = pr.ray;
+            transmitted = transmitted && (pr.crossed || (pt.solid && pt.back));
+        } else {
+            if (scattered == bounces) {
+                return vec4<f32>(light, 1.0);
+            }
+            scattered += 1u;
+            transmitted = false;
+            light += throughput * direct_lighting(pt, state);
+            let b = eval_bounce(pt, state);
+            if (!b.valid) {
+                return vec4<f32>(light, 1.0);
+            }
+            fill = throughput * b.matte;
+            throughput *= b.weight;
+            arrival = ARRIVAL_SCATTER;
+            arrival_from = pt.position;
+            arrival_density = b.density;
+            ray = b.ray;
+        }
+        near = 0.0;
+        reach = 1e30;
+        primary = false;
+    }
+    return vec4<f32>(light, 1.0);
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn cs_trace(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let x = gid.x;
+    let local_y = gid.y;
+    if (x >= params.width || local_y >= params.row_count) {
+        return;
+    }
+    let y = params.row_offset + local_y;
+    if (y >= params.height) {
+        return;
+    }
+    let pixel = y * params.width + x;
+    var sum = select(vec4<f32>(0.0), accum[pixel], params.start_sample > 0u);
+    let inv_w = 1.0 / f32(params.width);
+    let inv_h = 1.0 / f32(params.height);
+    for (var s = 0u; s < params.sample_count; s++) {
+        let sample_idx = params.start_sample + s;
+        var state = rng_new(params.seed, pixel, sample_idx);
+        let at_x = f32(x) + rng_next(&state);
+        let at_y = f32(y) + rng_next(&state);
+        let ndc = vec2<f32>(at_x * inv_w * 2.0 - 1.0, 1.0 - at_y * inv_h * 2.0);
+        let legs = lens_legs(ndc, &state);
+        sum += trace_path(legs, params.bounces, &state);
+    }
+    accum[pixel] = sum;
+}

@@ -22,7 +22,7 @@ use crate::refraction::{Refraction, attenuation_ratio};
 use crate::render::{
     BLOOM_TAPS, DOF_TAPS, Image, MAX_SIDE, aperture_taps, bloom_weights, camera_basis, camera_up, check_material,
     face_normal, halation_steps, line_material, line_quads, point_quads, points_material, reflection_matrix,
-    reflector_plane, reflector_quad, render, render_scenes, sprite_material, sprite_quad,
+    reflector_plane, reflector_quad, render_path_with, render_scenes, sprite_material, sprite_quad,
 };
 use crate::scene::{
     AlphaMode, Blending, Dof, Environment, Fog, Instance, LensBend, LightKind, MAX_GOBOS, MAX_LIGHTS,
@@ -36,6 +36,7 @@ use crate::surface_maps::SurfaceMap;
 use crate::world::distance_in_front;
 
 mod lens;
+mod path;
 mod rays;
 mod volume;
 
@@ -178,6 +179,7 @@ pub struct GpuRenderer {
     backdrop_pipeline: wgpu::RenderPipeline,
     accum_pipeline: wgpu::RenderPipeline,
     down_bright: OnceLock<Option<(wgpu::BindGroupLayout, wgpu::ComputePipeline)>>,
+    deform_pipelines: OnceLock<Option<DeformPipelines>>,
     glow_format: wgpu::TextureFormat,
     bloom_pipelines: OnceLock<[wgpu::RenderPipeline; 2]>,
     ssao_pipelines: OnceLock<[wgpu::RenderPipeline; 3]>,
@@ -185,6 +187,7 @@ pub struct GpuRenderer {
     ray_passes: OnceLock<rays::RayPasses>,
     lens_pass: OnceLock<lens::LensPass>,
     volume_pass: OnceLock<volume::VolumePass>,
+    path_tracer: OnceLock<Option<path::GpuPathTracer>>,
     post_pipeline: OnceLock<wgpu::RenderPipeline>,
     shadow_pipeline: wgpu::RenderPipeline,
     shadow_instanced_pipeline: wgpu::RenderPipeline,
@@ -1301,6 +1304,7 @@ impl GpuRenderer {
             backdrop_pipeline,
             accum_pipeline,
             down_bright: OnceLock::new(),
+            deform_pipelines: OnceLock::new(),
             glow_format,
             bloom_pipelines: OnceLock::new(),
             ssao_pipelines: OnceLock::new(),
@@ -1308,6 +1312,7 @@ impl GpuRenderer {
             ray_passes: OnceLock::new(),
             lens_pass: OnceLock::new(),
             volume_pass: OnceLock::new(),
+            path_tracer: OnceLock::new(),
             post_pipeline: OnceLock::new(),
             shadow_pipeline,
             shadow_instanced_pipeline,
@@ -1474,6 +1479,12 @@ impl GpuRenderer {
                     (layout, pipeline)
                 })
             })
+            .as_ref()
+    }
+
+    fn deform_pipelines(&self) -> Option<&DeformPipelines> {
+        self.deform_pipelines
+            .get_or_init(|| compute_deform_supports(&self.device).then(|| DeformPipelines::new(&self.device)))
             .as_ref()
     }
 
@@ -1791,7 +1802,23 @@ impl GpuRenderer {
             return Ok(self.upload(&joined));
         }
         if scene.traced_path().is_some() {
-            return Ok(self.upload(&render(scene, width, height, 0)?));
+            let image =
+                render_path_with(scene, (width, height), 0, &mut |world, materials, scene, lens, size, settings| {
+                    if !path::can_trace(scene, materials, settings) || !path::frame_fits(&self.device, size) {
+                        return Ok(None);
+                    }
+                    let Some(tracer) = self
+                        .path_tracer
+                        .get_or_init(|| {
+                            path::device_supports(&self.device).then(|| path::GpuPathTracer::new(&self.device))
+                        })
+                        .as_ref()
+                    else {
+                        return Ok(None);
+                    };
+                    tracer.render(&self.device, &self.queue, world, materials, scene, lens, size, settings).map(Some)
+                })?;
+            return Ok(self.upload(&image));
         }
         if let Some(bend) = scene.lens {
             return self.encode_and_submit_bent(&[scene], bend, (width, height));
@@ -8731,6 +8758,670 @@ fn tone_uniform_with_opts(
     out
 }
 
+const DEFORM_STORAGE_BUFFERS: u32 = 6;
+const DEFORM_WORKGROUP: u32 = 64;
+const WATER_WORKGROUP: u32 = 8;
+const DEFORM_FLAG_SKIN: u32 = 1;
+const DEFORM_FLAG_MORPH_NORMALS: u32 = 2;
+const DEFORM_FLAG_FLAT: u32 = 4;
+const WATER_FOAM_RAMP: f64 = 0.4;
+const WATER_FOAM_FADE: f64 = 0.25;
+const WATER_GRAVITY: f64 = 9.81;
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct DeformParams {
+    vertex_count: u32,
+    joint_count: u32,
+    morph_count: u32,
+    flags: u32,
+    triangle_count: u32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct GpuWave {
+    dir_number_amp: [f32; 4],
+    shift_pad: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct WaterParams {
+    size: [f32; 2],
+    segments: u32,
+    wave_count: u32,
+    pinch: f32,
+    spread: f32,
+    foam: f32,
+    _pad0: f32,
+    base_color: [f32; 4],
+}
+
+struct DeformPipelines {
+    skin_morph_layout: wgpu::BindGroupLayout,
+    skin_morph_pipeline: wgpu::ComputePipeline,
+    flat_normals_layout: wgpu::BindGroupLayout,
+    flat_normals_pipeline: wgpu::ComputePipeline,
+    water_layout: wgpu::BindGroupLayout,
+    water_pipeline: wgpu::ComputePipeline,
+}
+
+impl DeformPipelines {
+    fn new(device: &wgpu::Device) -> Self {
+        let compute = wgpu::ShaderStages::COMPUTE;
+        let buffer_entry = |binding, ty| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: compute,
+            ty: wgpu::BindingType::Buffer { ty, has_dynamic_offset: false, min_binding_size: None },
+            count: None,
+        };
+        let uniform = wgpu::BufferBindingType::Uniform;
+        let read_storage = wgpu::BufferBindingType::Storage { read_only: true };
+        let rw_storage = wgpu::BufferBindingType::Storage { read_only: false };
+
+        let skin_morph_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("supermotion-3d skin morph layout"),
+            entries: &[
+                buffer_entry(0, uniform),
+                buffer_entry(1, read_storage),
+                buffer_entry(2, read_storage),
+                buffer_entry(3, read_storage),
+                buffer_entry(4, read_storage),
+                buffer_entry(5, read_storage),
+                buffer_entry(6, rw_storage),
+            ],
+        });
+        let flat_normals_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("supermotion-3d flat normals layout"),
+            entries: &[buffer_entry(0, uniform), buffer_entry(6, rw_storage)],
+        });
+        let water_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("supermotion-3d water layout"),
+            entries: &[buffer_entry(6, rw_storage), buffer_entry(7, uniform), buffer_entry(8, read_storage)],
+        });
+
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("supermotion-3d skin deform"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(include_str!("skin.wgsl"))),
+        });
+
+        let skin_morph_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("supermotion-3d skin morph pipeline layout"),
+            bind_group_layouts: &[Some(&skin_morph_layout)],
+            immediate_size: 0,
+        });
+        let skin_morph_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("supermotion-3d skin morph"),
+            layout: Some(&skin_morph_pl),
+            module: &module,
+            entry_point: Some("cs_skin_morph"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+
+        let flat_normals_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("supermotion-3d flat normals pipeline layout"),
+            bind_group_layouts: &[Some(&flat_normals_layout)],
+            immediate_size: 0,
+        });
+        let flat_normals_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("supermotion-3d flat normals"),
+            layout: Some(&flat_normals_pl),
+            module: &module,
+            entry_point: Some("cs_flat_normals"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+
+        let water_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("supermotion-3d water pipeline layout"),
+            bind_group_layouts: &[Some(&water_layout)],
+            immediate_size: 0,
+        });
+        let water_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("supermotion-3d water"),
+            layout: Some(&water_pl),
+            module: &module,
+            entry_point: Some("cs_water"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+
+        Self {
+            skin_morph_layout,
+            skin_morph_pipeline,
+            flat_normals_layout,
+            flat_normals_pipeline,
+            water_layout,
+            water_pipeline,
+        }
+    }
+}
+
+fn compute_deform_supports(device: &wgpu::Device) -> bool {
+    let limits = device.limits();
+    limits.max_storage_buffers_per_shader_stage >= DEFORM_STORAGE_BUFFERS
+        && limits.max_compute_invocations_per_workgroup >= DEFORM_WORKGROUP
+        && limits.max_compute_workgroup_size_x >= DEFORM_WORKGROUP
+        && limits.max_compute_workgroup_size_y >= WATER_WORKGROUP
+        && limits.max_storage_buffer_binding_size >= 64
+}
+
+pub struct WaterWaveInput {
+    pub x: f64,
+    pub z: f64,
+    pub number: f64,
+    pub amplitude: f64,
+    pub phase: f64,
+}
+
+pub type SkinInputs<'a> = (&'a [[u16; 4]], &'a [Vec4], &'a [Mat4]);
+
+fn prepare_water_gpu_data(
+    size: [f32; 2],
+    segments: u32,
+    waves: &[WaterWaveInput],
+    pinch: f64,
+    spread: f64,
+    foam: f32,
+    base_color: Vec3,
+    time: f32,
+) -> (WaterParams, Vec<GpuWave>) {
+    let gpu_waves: Vec<GpuWave> = waves
+        .iter()
+        .map(|w| {
+            let shift =
+                (w.phase - (WATER_GRAVITY * w.number).sqrt() * f64::from(time)).rem_euclid(std::f64::consts::TAU);
+            GpuWave {
+                dir_number_amp: [w.x as f32, w.z as f32, w.number as f32, w.amplitude as f32],
+                shift_pad: [shift as f32, 0.0, 0.0, 0.0],
+            }
+        })
+        .collect();
+    let params = WaterParams {
+        size,
+        segments,
+        wave_count: gpu_waves.len() as u32,
+        pinch: pinch as f32,
+        spread: spread as f32,
+        foam,
+        _pad0: 0.0,
+        base_color: [base_color.x, base_color.y, base_color.z, 1.0],
+    };
+    (params, gpu_waves)
+}
+
+fn pack_rest_pos_norm(positions: &[Vec3], normals: &[Vec3]) -> Vec<f32> {
+    let mut out = Vec::with_capacity(positions.len() * 6);
+    for (&p, &n) in positions.iter().zip(normals) {
+        out.extend_from_slice(&[p.x, p.y, p.z, n.x, n.y, n.z]);
+    }
+    out
+}
+
+fn pack_skin_data(joints: &[[u16; 4]], weights: &[Vec4]) -> Vec<u32> {
+    let mut out = Vec::with_capacity(joints.len() * 6);
+    for (&j, &w) in joints.iter().zip(weights) {
+        let p0 = u32::from(j[0]) | (u32::from(j[1]) << 16);
+        let p1 = u32::from(j[2]) | (u32::from(j[3]) << 16);
+        out.extend_from_slice(&[p0, p1, w.x.to_bits(), w.y.to_bits(), w.z.to_bits(), w.w.to_bits()]);
+    }
+    out
+}
+
+fn pack_morph_deltas(vertex_count: usize, morph_positions: &[Vec3], morph_normals: &[Vec3]) -> Vec<f32> {
+    if vertex_count == 0 || morph_positions.is_empty() {
+        return Vec::new();
+    }
+    let targets = morph_positions.len() / vertex_count;
+    let has_normals = morph_normals.len() == morph_positions.len();
+    let mut out = Vec::with_capacity(targets * vertex_count * 6);
+    for t in 0..targets {
+        let base = t * vertex_count;
+        for v in 0..vertex_count {
+            let dp = morph_positions[base + v];
+            let dn = if has_normals { morph_normals[base + v] } else { Vec3::ZERO };
+            out.extend_from_slice(&[dp.x, dp.y, dp.z, dn.x, dn.y, dn.z]);
+        }
+    }
+    out
+}
+
+fn deform_skin_morph_cpu(
+    positions: &[Vec3],
+    normals: &[Vec3],
+    skin: Option<SkinInputs<'_>>,
+    morph_positions: &[Vec3],
+    morph_normals: &[Vec3],
+    morph_weights: &[f32],
+    flat: bool,
+    out_vertices: &mut [f32],
+) {
+    let vertex_count = positions.len();
+    let mut posed_pos = positions.to_vec();
+    let mut posed_norm = normals.to_vec();
+    let has_morph_normals = !morph_normals.is_empty() && morph_normals.len() == morph_positions.len();
+    for (target, &weight) in morph_positions.chunks_exact(vertex_count).zip(morph_weights) {
+        if weight == 0.0 {
+            continue;
+        }
+        for (p, &d) in posed_pos.iter_mut().zip(target) {
+            *p += weight * d;
+        }
+    }
+    if has_morph_normals {
+        for (target, &weight) in morph_normals.chunks_exact(vertex_count).zip(morph_weights) {
+            if weight == 0.0 {
+                continue;
+            }
+            for (n, &d) in posed_norm.iter_mut().zip(target) {
+                *n += weight * d;
+            }
+        }
+        if !flat {
+            for n in &mut posed_norm {
+                *n = n.normalize_or(Vec3::Y);
+            }
+        }
+    }
+    if let Some((skin_joints, skin_weights, palette)) = skin {
+        for v in 0..vertex_count {
+            let j = skin_joints[v];
+            let w = skin_weights[v];
+            let mut m = Mat4::ZERO;
+            if w.x != 0.0 {
+                m += palette[j[0] as usize] * w.x;
+            }
+            if w.y != 0.0 {
+                m += palette[j[1] as usize] * w.y;
+            }
+            if w.z != 0.0 {
+                m += palette[j[2] as usize] * w.z;
+            }
+            if w.w != 0.0 {
+                m += palette[j[3] as usize] * w.w;
+            }
+            posed_pos[v] = m.transform_point3(posed_pos[v]);
+            posed_norm[v] = (Mat3::from_mat4(m) * posed_norm[v]).normalize_or(Vec3::Y);
+        }
+    }
+    if flat {
+        for tri in posed_pos.as_chunks::<3>().0.iter().enumerate() {
+            let (t, &[p0, p1, p2]) = tri;
+            let n = face_normal(p0, p1, p2);
+            posed_norm[t * 3] = n;
+            posed_norm[t * 3 + 1] = n;
+            posed_norm[t * 3 + 2] = n;
+        }
+    }
+    for v in 0..vertex_count {
+        let base = v * VERTEX_FLOATS;
+        out_vertices[base] = posed_pos[v].x;
+        out_vertices[base + 1] = posed_pos[v].y;
+        out_vertices[base + 2] = posed_pos[v].z;
+        out_vertices[base + 3] = posed_norm[v].x;
+        out_vertices[base + 4] = posed_norm[v].y;
+        out_vertices[base + 5] = posed_norm[v].z;
+    }
+}
+
+fn gerstner_water_cpu(
+    size: [f32; 2],
+    segments: u32,
+    waves: &[WaterWaveInput],
+    pinch: f64,
+    spread: f64,
+    foam: f32,
+    base_color: Vec3,
+    time: f32,
+) -> Vec<f32> {
+    let [width, depth] = size.map(f64::from);
+    let foam_f = f64::from(foam);
+    let cols = segments + 1;
+    let mut out = vec![0.0f32; (cols * cols) as usize * VERTEX_FLOATS];
+    for row in 0..=segments {
+        let v = f64::from(row) / f64::from(segments);
+        let rest_z = depth * (0.5 - v);
+        for col in 0..=segments {
+            let u = f64::from(col) / f64::from(segments);
+            let rest_x = width * (u - 0.5);
+            let mut pos = [rest_x, 0.0, rest_z];
+            let mut across = [1.0, 0.0, 0.0];
+            let mut down = [0.0, 0.0, 1.0];
+            for w in waves {
+                let shift = w.phase - (WATER_GRAVITY * w.number).sqrt() * f64::from(time);
+                let (s, c) = (w.number * (w.x * rest_x + w.z * rest_z) + shift).sin_cos();
+                let drift = pinch * w.amplitude * s;
+                pos[0] -= w.x * drift;
+                pos[1] += w.amplitude * c;
+                pos[2] -= w.z * drift;
+                let squeeze = pinch * w.amplitude * w.number * c;
+                let rise = w.amplitude * w.number * s;
+                across[0] -= w.x * w.x * squeeze;
+                across[1] -= w.x * rise;
+                across[2] -= w.x * w.z * squeeze;
+                down[0] -= w.x * w.z * squeeze;
+                down[1] -= w.z * rise;
+                down[2] -= w.z * w.z * squeeze;
+            }
+            let p = Vec3::new(pos[0] as f32, pos[1] as f32, pos[2] as f32);
+            let a = Vec3::new(across[0] as f32, across[1] as f32, across[2] as f32);
+            let d = Vec3::new(down[0] as f32, down[1] as f32, down[2] as f32);
+            let n = d.cross(a).try_normalize().unwrap_or(Vec3::Y);
+            let color = if foam_f > 0.0 && spread > 0.0 {
+                let start = 2.0 * (1.0 - foam_f);
+                let over = ((pos[1] / spread - start) / WATER_FOAM_RAMP).clamp(0.0, 1.0);
+                let white = (over * over * (3.0 - 2.0 * over) * (foam_f / WATER_FOAM_FADE).min(1.0)) as f32;
+                base_color.lerp(Vec3::ONE, white).extend(1.0)
+            } else if foam_f > 0.0 {
+                base_color.extend(1.0)
+            } else {
+                Vec4::ONE
+            };
+            let idx = (row * cols + col) as usize * VERTEX_FLOATS;
+            out[idx..idx + VERTEX_FLOATS].copy_from_slice(&vertex(
+                p,
+                n,
+                [Vec2::new(u as f32, (1.0 - v) as f32), Vec2::ZERO],
+                color,
+                Vec3::ZERO,
+            ));
+        }
+    }
+    out
+}
+
+impl GpuRenderer {
+    fn dispatch_skin_morph_gpu(
+        &self,
+        rest_pos_norm: &[f32],
+        skin_data: &[u32],
+        joints: &[Mat4],
+        morph_deltas: &[f32],
+        morph_weights: &[f32],
+        has_skin: bool,
+        has_morph_normals: bool,
+        flat: bool,
+        initial_vertices: &[f32],
+    ) -> Result<Option<wgpu::Buffer>> {
+        let Some(pipelines) = self.deform_pipelines() else {
+            return Ok(None);
+        };
+        let vertex_count = (rest_pos_norm.len() / 6) as u32;
+        if vertex_count == 0 {
+            return Ok(None);
+        }
+        let mut flags = 0u32;
+        if has_skin {
+            flags |= DEFORM_FLAG_SKIN;
+        }
+        if has_morph_normals {
+            flags |= DEFORM_FLAG_MORPH_NORMALS;
+        }
+        if flat {
+            flags |= DEFORM_FLAG_FLAT;
+        }
+        let params = DeformParams {
+            vertex_count,
+            joint_count: joints.len().max(1) as u32,
+            morph_count: morph_weights.len() as u32,
+            flags,
+            triangle_count: vertex_count / 3,
+            _pad0: 0,
+            _pad1: 0,
+            _pad2: 0,
+        };
+
+        let dummy_u32 = [0u32; 4];
+        let dummy_f32 = [0.0f32; 4];
+        let dummy_mat = [Mat4::IDENTITY.to_cols_array()];
+
+        let params_buf = init_buffer(
+            &self.device,
+            &wgpu::util::BufferInitDescriptor {
+                label: Some("supermotion-3d deform params"),
+                contents: bytemuck::bytes_of(&params),
+                usage: wgpu::BufferUsages::UNIFORM,
+            },
+        );
+        let rest_buf = init_buffer(
+            &self.device,
+            &wgpu::util::BufferInitDescriptor {
+                label: Some("supermotion-3d deform rest"),
+                contents: bytemuck::cast_slice(rest_pos_norm),
+                usage: wgpu::BufferUsages::STORAGE,
+            },
+        );
+        let skin_buf = init_buffer(
+            &self.device,
+            &wgpu::util::BufferInitDescriptor {
+                label: Some("supermotion-3d deform skin"),
+                contents: bytemuck::cast_slice(if skin_data.is_empty() { &dummy_u32 } else { skin_data }),
+                usage: wgpu::BufferUsages::STORAGE,
+            },
+        );
+        let joint_cols: Vec<[f32; 16]> = joints.iter().map(Mat4::to_cols_array).collect();
+        let joints_buf = init_buffer(
+            &self.device,
+            &wgpu::util::BufferInitDescriptor {
+                label: Some("supermotion-3d deform joints"),
+                contents: bytemuck::cast_slice(if joint_cols.is_empty() { &dummy_mat } else { &joint_cols }),
+                usage: wgpu::BufferUsages::STORAGE,
+            },
+        );
+        let morph_buf = init_buffer(
+            &self.device,
+            &wgpu::util::BufferInitDescriptor {
+                label: Some("supermotion-3d deform morphs"),
+                contents: bytemuck::cast_slice(if morph_deltas.is_empty() { &dummy_f32 } else { morph_deltas }),
+                usage: wgpu::BufferUsages::STORAGE,
+            },
+        );
+        let weights_buf = init_buffer(
+            &self.device,
+            &wgpu::util::BufferInitDescriptor {
+                label: Some("supermotion-3d deform weights"),
+                contents: bytemuck::cast_slice(if morph_weights.is_empty() { &dummy_f32 } else { morph_weights }),
+                usage: wgpu::BufferUsages::STORAGE,
+            },
+        );
+        let out_buf = init_buffer(
+            &self.device,
+            &wgpu::util::BufferInitDescriptor {
+                label: Some("supermotion-3d deform out"),
+                contents: bytemuck::cast_slice(initial_vertices),
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_SRC,
+            },
+        );
+
+        let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("supermotion-3d skin morph bind group"),
+            layout: &pipelines.skin_morph_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: params_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: rest_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: skin_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: joints_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 4, resource: morph_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 5, resource: weights_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 6, resource: out_buf.as_entire_binding() },
+            ],
+        });
+
+        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("supermotion-3d skin morph encoder"),
+        });
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("supermotion-3d skin morph pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&pipelines.skin_morph_pipeline);
+            pass.set_bind_group(0, &group, &[]);
+            pass.dispatch_workgroups(vertex_count.div_ceil(DEFORM_WORKGROUP), 1, 1);
+            if flat && params.triangle_count > 0 {
+                let flat_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("supermotion-3d flat normals bind group"),
+                    layout: &pipelines.flat_normals_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry { binding: 0, resource: params_buf.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 6, resource: out_buf.as_entire_binding() },
+                    ],
+                });
+                pass.set_pipeline(&pipelines.flat_normals_pipeline);
+                pass.set_bind_group(0, &flat_group, &[]);
+                pass.dispatch_workgroups(params.triangle_count.div_ceil(DEFORM_WORKGROUP), 1, 1);
+            }
+        }
+        self.queue.submit([encoder.finish()]);
+        Ok(Some(out_buf))
+    }
+
+    fn dispatch_water_gpu(&self, params: &WaterParams, waves: &[GpuWave]) -> Result<Option<wgpu::Buffer>> {
+        let Some(pipelines) = self.deform_pipelines() else {
+            return Ok(None);
+        };
+        let cols = params.segments + 1;
+        let byte_size = (cols as u64) * (cols as u64) * (VERTEX_FLOATS as u64) * 4;
+        if byte_size == 0 {
+            return Ok(None);
+        }
+        let dummy_wave = [GpuWave { dir_number_amp: [0.0; 4], shift_pad: [0.0; 4] }];
+        let params_buf = init_buffer(
+            &self.device,
+            &wgpu::util::BufferInitDescriptor {
+                label: Some("supermotion-3d water params"),
+                contents: bytemuck::bytes_of(params),
+                usage: wgpu::BufferUsages::UNIFORM,
+            },
+        );
+        let waves_buf = init_buffer(
+            &self.device,
+            &wgpu::util::BufferInitDescriptor {
+                label: Some("supermotion-3d water waves"),
+                contents: bytemuck::cast_slice(if waves.is_empty() { &dummy_wave } else { waves }),
+                usage: wgpu::BufferUsages::STORAGE,
+            },
+        );
+        let out_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("supermotion-3d water out"),
+            size: byte_size,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("supermotion-3d water bind group"),
+            layout: &pipelines.water_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 6, resource: out_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 7, resource: params_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 8, resource: waves_buf.as_entire_binding() },
+            ],
+        });
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("supermotion-3d water encoder") });
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("supermotion-3d water pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&pipelines.water_pipeline);
+            pass.set_bind_group(0, &group, &[]);
+            let groups = cols.div_ceil(WATER_WORKGROUP);
+            pass.dispatch_workgroups(groups, groups, 1);
+        }
+        self.queue.submit([encoder.finish()]);
+        Ok(Some(out_buf))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn deform_skin_morph_or_cpu(
+        &self,
+        positions: &[Vec3],
+        normals: &[Vec3],
+        skin: Option<SkinInputs<'_>>,
+        morph_positions: &[Vec3],
+        morph_normals: &[Vec3],
+        morph_weights: &[f32],
+        flat: bool,
+        initial_vertices: &[f32],
+    ) -> Result<(wgpu::Buffer, bool)> {
+        let rest_pos_norm = pack_rest_pos_norm(positions, normals);
+        let (has_skin, skin_data, joints) = match skin {
+            Some((j, w, p)) => (true, pack_skin_data(j, w), p),
+            None => (false, Vec::new(), &[][..]),
+        };
+        let morph_deltas = pack_morph_deltas(positions.len(), morph_positions, morph_normals);
+        let has_morph_normals = !morph_normals.is_empty() && morph_normals.len() == morph_positions.len();
+        if let Some(buffer) = self.dispatch_skin_morph_gpu(
+            &rest_pos_norm,
+            &skin_data,
+            joints,
+            &morph_deltas,
+            morph_weights,
+            has_skin,
+            has_morph_normals,
+            flat,
+            initial_vertices,
+        )? {
+            return Ok((buffer, true));
+        }
+        let mut cpu_vertices = initial_vertices.to_vec();
+        deform_skin_morph_cpu(
+            positions,
+            normals,
+            skin,
+            morph_positions,
+            morph_normals,
+            morph_weights,
+            flat,
+            &mut cpu_vertices,
+        );
+        let buffer = init_buffer(
+            &self.device,
+            &wgpu::util::BufferInitDescriptor {
+                label: Some("supermotion-3d deform cpu fallback"),
+                contents: bytemuck::cast_slice(&cpu_vertices),
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_SRC,
+            },
+        );
+        Ok((buffer, false))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn gerstner_water_or_cpu(
+        &self,
+        size: [f32; 2],
+        segments: u32,
+        waves: &[WaterWaveInput],
+        pinch: f64,
+        spread: f64,
+        foam: f32,
+        base_color: Vec3,
+        time: f32,
+    ) -> Result<(wgpu::Buffer, bool)> {
+        let (params, gpu_waves) = prepare_water_gpu_data(size, segments, waves, pinch, spread, foam, base_color, time);
+        if let Some(buffer) = self.dispatch_water_gpu(&params, &gpu_waves)? {
+            return Ok((buffer, true));
+        }
+        let cpu_vertices = gerstner_water_cpu(size, segments, waves, pinch, spread, foam, base_color, time);
+        let buffer = init_buffer(
+            &self.device,
+            &wgpu::util::BufferInitDescriptor {
+                label: Some("supermotion-3d water cpu fallback"),
+                contents: bytemuck::cast_slice(&cpu_vertices),
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_SRC,
+            },
+        );
+        Ok((buffer, false))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::{Arc, PoisonError};
@@ -9636,5 +10327,173 @@ mod tests {
         let k_moved = super::shadow_layer_key(&moved_layer, false, &[], &[], &[], &[]);
         assert_ne!(k_active, k_moved);
         assert_ne!(k_empty_a, k_active);
+    }
+
+    fn read_f32_buffer(device: &wgpu::Device, queue: &wgpu::Queue, buffer: &wgpu::Buffer, count: usize) -> Vec<f32> {
+        let size = (count * 4) as u64;
+        let staging = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("supermotion-3d test readback"),
+            size,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        encoder.copy_buffer_to_buffer(buffer, 0, &staging, 0, size);
+        let submission = queue.submit([encoder.finish()]);
+        let slice = staging.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        let _ = device.poll(wgpu::PollType::Wait { submission_index: Some(submission), timeout: None });
+        rx.recv().expect("map reply").expect("map ok");
+        let data = slice.get_mapped_range().unwrap();
+        let out = bytemuck::cast_slice(&data).to_vec();
+        drop(data);
+        staging.unmap();
+        out
+    }
+
+    fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
+        a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max)
+    }
+
+    #[test]
+    fn compute_deform_skin_and_morph_match_cpu_reference() {
+        let Some((device, queue)) = open_device() else {
+            return;
+        };
+        let renderer = GpuRenderer::new(&device, &queue).expect("renderer");
+        let positions = vec![
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(1.0, 1.0, 0.5),
+        ];
+        let normals = vec![Vec3::Z, Vec3::Z, Vec3::Z, Vec3::new(0.0, 0.6, 0.8)];
+        let joints = vec![[0, 1, 0, 0], [0, 1, 2, 0], [1, 2, 0, 0], [0, 1, 2, 3]];
+        let weights = vec![
+            Vec4::new(0.75, 0.25, 0.0, 0.0),
+            Vec4::new(0.5, 0.3, 0.2, 0.0),
+            Vec4::new(0.4, 0.6, 0.0, 0.0),
+            Vec4::new(0.25, 0.25, 0.25, 0.25),
+        ];
+        let palette = vec![
+            Mat4::from_translation(Vec3::new(0.2, -0.1, 0.3)),
+            Mat4::from_rotation_y(0.6) * Mat4::from_translation(Vec3::new(0.0, 0.4, 0.0)),
+            Mat4::from_scale_rotation_translation(
+                Vec3::new(1.1, 0.9, 1.0),
+                glam::Quat::from_rotation_z(0.4),
+                Vec3::new(-0.2, 0.1, 0.2),
+            ),
+            Mat4::from_rotation_x(-0.3),
+        ];
+        let morph_pos = vec![
+            Vec3::new(0.1, 0.2, 0.0),
+            Vec3::new(-0.1, 0.0, 0.2),
+            Vec3::new(0.0, 0.3, -0.1),
+            Vec3::new(0.2, -0.1, 0.1),
+            Vec3::new(0.0, 0.1, 0.3),
+            Vec3::new(0.2, 0.0, -0.2),
+            Vec3::new(-0.1, 0.1, 0.0),
+            Vec3::new(0.0, -0.2, 0.2),
+        ];
+        let morph_norm = vec![
+            Vec3::new(0.1, 0.0, 0.0),
+            Vec3::new(0.0, 0.2, 0.0),
+            Vec3::new(-0.1, 0.1, 0.0),
+            Vec3::new(0.0, -0.1, 0.1),
+            Vec3::new(0.0, 0.1, -0.1),
+            Vec3::new(0.2, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 0.2),
+            Vec3::new(-0.1, 0.1, 0.0),
+        ];
+        let morph_weights = [0.6f32, 0.35f32];
+        let mut initial = vec![0.0f32; positions.len() * super::VERTEX_FLOATS];
+        for v in 0..positions.len() {
+            let b = v * super::VERTEX_FLOATS;
+            initial[b + 6] = 0.25;
+            initial[b + 7] = 0.75;
+            initial[b + 8] = 0.5;
+            initial[b + 11] = 1.0;
+        }
+        let mut cpu = initial.clone();
+        super::deform_skin_morph_cpu(
+            &positions,
+            &normals,
+            Some((&joints, &weights, &palette)),
+            &morph_pos,
+            &morph_norm,
+            &morph_weights,
+            false,
+            &mut cpu,
+        );
+        let (buf, used_gpu) = renderer
+            .deform_skin_morph_or_cpu(
+                &positions,
+                &normals,
+                Some((&joints, &weights, &palette)),
+                &morph_pos,
+                &morph_norm,
+                &morph_weights,
+                false,
+                &initial,
+            )
+            .expect("deform");
+        let gpu = read_f32_buffer(&device, &queue, &buf, cpu.len());
+        let diff = max_abs_diff(&gpu, &cpu);
+        assert!(diff < 1e-5, "skin+morph diff={diff} used_gpu={used_gpu}");
+        for v in 0..positions.len() {
+            let b = v * super::VERTEX_FLOATS;
+            assert_eq!(gpu[b + 6], 0.25);
+            assert_eq!(gpu[b + 7], 0.75);
+            assert_eq!(gpu[b + 8], 0.5);
+            assert_eq!(gpu[b + 11], 1.0);
+        }
+    }
+
+    #[test]
+    fn compute_deform_flat_normals_match_cpu_reference() {
+        let Some((device, queue)) = open_device() else {
+            return;
+        };
+        let renderer = GpuRenderer::new(&device, &queue).expect("renderer");
+        let positions = vec![Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0)];
+        let normals = vec![Vec3::Z; 3];
+        let morph_pos = vec![Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 0.5), Vec3::new(0.0, 0.0, 0.2)];
+        let morph_weights = [1.0f32];
+        let initial = vec![0.0f32; positions.len() * super::VERTEX_FLOATS];
+        let mut cpu = initial.clone();
+        super::deform_skin_morph_cpu(&positions, &normals, None, &morph_pos, &[], &morph_weights, true, &mut cpu);
+        let (buf, used_gpu) = renderer
+            .deform_skin_morph_or_cpu(&positions, &normals, None, &morph_pos, &[], &morph_weights, true, &initial)
+            .expect("deform");
+        let gpu = read_f32_buffer(&device, &queue, &buf, cpu.len());
+        let diff = max_abs_diff(&gpu, &cpu);
+        assert!(diff < 1e-5, "flat normals diff={diff} used_gpu={used_gpu}");
+    }
+
+    #[test]
+    fn compute_gerstner_water_matches_cpu_reference_and_large_time() {
+        let Some((device, queue)) = open_device() else {
+            return;
+        };
+        let renderer = GpuRenderer::new(&device, &queue).expect("renderer");
+        let waves = vec![
+            super::WaterWaveInput { x: 1.0, z: 0.0, number: 0.8, amplitude: 0.25, phase: 0.0 },
+            super::WaterWaveInput { x: 0.7, z: 0.7141428, number: 1.6, amplitude: 0.12, phase: 1.3 },
+            super::WaterWaveInput { x: -0.3, z: 0.9539392, number: 2.3, amplitude: 0.08, phase: 2.7 },
+        ];
+        for time in [1.25f32, 12_345.5f32] {
+            let cpu =
+                super::gerstner_water_cpu([10.0, 8.0], 12, &waves, 0.7, 0.2, 0.35, Vec3::new(0.1, 0.35, 0.55), time);
+            let (buf, used_gpu) = renderer
+                .gerstner_water_or_cpu([10.0, 8.0], 12, &waves, 0.7, 0.2, 0.35, Vec3::new(0.1, 0.35, 0.55), time)
+                .expect("water");
+            let gpu = read_f32_buffer(&device, &queue, &buf, cpu.len());
+            let diff = max_abs_diff(&gpu, &cpu);
+            let tol = if time > 100.0 { 2e-3 } else { 1e-4 };
+            assert!(diff < tol, "water time={time} diff={diff} tol={tol} used_gpu={used_gpu}");
+        }
     }
 }

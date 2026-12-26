@@ -31,11 +31,11 @@ struct Item {
 }
 
 #[derive(Clone, Copy)]
-struct Node {
-    low: Vec3,
-    high: Vec3,
-    first: u32,
-    count: u32,
+pub(crate) struct Node {
+    pub(crate) low: Vec3,
+    pub(crate) high: Vec3,
+    pub(crate) first: u32,
+    pub(crate) count: u32,
 }
 
 impl Node {
@@ -48,14 +48,14 @@ impl Node {
 }
 
 #[derive(Clone, Copy)]
-struct Tri {
-    a: Vec3,
-    ab: Vec3,
-    ac: Vec3,
-    id: u32,
+pub(crate) struct Tri {
+    pub(crate) a: Vec3,
+    pub(crate) ab: Vec3,
+    pub(crate) ac: Vec3,
+    pub(crate) id: u32,
 }
 
-pub(super) struct Bvh {
+pub(crate) struct Bvh {
     nodes: Vec<Node>,
     triangles: Vec<Tri>,
 }
@@ -67,7 +67,7 @@ fn ray_inverse(direction: Vec3) -> Vec3 {
 }
 
 impl Bvh {
-    pub(super) fn new(triangles: Vec<[Vec3; 3]>) -> Self {
+    pub(crate) fn new(triangles: Vec<[Vec3; 3]>) -> Self {
         let mut items: Vec<Item> = triangles
             .iter()
             .enumerate()
@@ -90,6 +90,14 @@ impl Bvh {
             })
             .collect();
         Self { nodes, triangles }
+    }
+
+    pub(crate) fn nodes(&self) -> &[Node] {
+        &self.nodes
+    }
+
+    pub(crate) fn triangles(&self) -> &[Tri] {
+        &self.triangles
     }
 
     pub(super) fn closest(&self, ray: &Ray, near: f32, far: f32) -> Option<Hit> {

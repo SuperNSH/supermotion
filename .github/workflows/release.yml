@@ -97,11 +97,13 @@ jobs:
             glibc: "2.35"
             target: x86_64-unknown-linux-gnu
             exe: supermotion
+            rustflags: -C linker-features=+lld -C link-arg=-Wl,--icf=safe -C link-arg=-Wl,-O2 -C link-arg=-Wl,--gc-sections
           - os: ubuntu-24.04-arm
             container: ubuntu:22.04
             glibc: "2.35"
             target: aarch64-unknown-linux-gnu
             exe: supermotion
+            rustflags: -C linker-features=+lld -C link-arg=-Wl,--icf=safe -C link-arg=-Wl,-O2 -C link-arg=-Wl,--gc-sections
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             exe: supermotion.exe
@@ -149,6 +151,8 @@ jobs:
           save-cache: ${{ github.ref == 'refs/heads/master' }}
           pr-comment: false
       - name: Build supermotion
+        env:
+          RUSTFLAGS: ${{ matrix.rustflags }}
         run: cargo build --profile ${{ needs.prepare.outputs.profile }} --locked -p supermotion
       - name: Check the glibc the binary needs
         if: matrix.glibc

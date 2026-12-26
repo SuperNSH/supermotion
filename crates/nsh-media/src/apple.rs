@@ -1,8 +1,10 @@
 use std::{
+    collections::VecDeque,
+    ffi::c_void,
     panic::AssertUnwindSafe,
     ptr::NonNull,
     sync::{
-        Arc, Condvar, Mutex, MutexGuard, PoisonError,
+        Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
     thread,
@@ -26,21 +28,37 @@ use objc2_av_foundation::{
     AVVideoTransferFunction_ITU_R_709_2, AVVideoTransferFunctionKey, AVVideoWidthKey, AVVideoYCbCrMatrix_ITU_R_709_2,
     AVVideoYCbCrMatrixKey,
 };
-use objc2_core_foundation::{CFDictionary, CFRetained, CFString, CFType};
-use objc2_core_media::CMTime;
+use objc2_core_foundation::{CFBoolean, CFDictionary, CFMutableDictionary, CFNumber, CFRetained, CFString, CFType};
+use objc2_core_media::{
+    CMBlockBuffer, CMFormatDescription, CMSampleBuffer, CMSampleTimingInfo, CMTime, CMTimeFlags, CMVideoCodecType,
+    CMVideoFormatDescription, CMVideoFormatDescriptionCreate, CMVideoFormatDescriptionGetH264ParameterSetAtIndex,
+    kCMBlockBufferAssureMemoryNowFlag, kCMBlockBufferNoErr, kCMSampleAttachmentKey_DependsOnOthers,
+    kCMSampleAttachmentKey_NotSync, kCMTimeInvalid, kCMVideoCodecType_H264, kCMVideoCodecType_HEVC,
+};
 use objc2_core_video::{
-    CVAttachmentMode, CVPixelBuffer, CVPixelBufferGetBaseAddress, CVPixelBufferGetBytesPerRow, CVPixelBufferGetHeight,
-    CVPixelBufferGetIOSurface, CVPixelBufferGetWidth, CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags,
-    CVPixelBufferPool, CVPixelBufferUnlockBaseAddress, kCVImageBufferAlphaChannelMode_PremultipliedAlpha,
-    kCVImageBufferAlphaChannelMode_StraightAlpha, kCVImageBufferAlphaChannelModeKey,
-    kCVImageBufferColorPrimaries_ITU_R_709_2, kCVImageBufferColorPrimariesKey,
+    CVAttachmentMode, CVPixelBuffer, CVPixelBufferGetBaseAddress, CVPixelBufferGetBaseAddressOfPlane,
+    CVPixelBufferGetBytesPerRow, CVPixelBufferGetBytesPerRowOfPlane, CVPixelBufferGetHeight,
+    CVPixelBufferGetHeightOfPlane, CVPixelBufferGetIOSurface, CVPixelBufferGetPixelFormatType,
+    CVPixelBufferGetPlaneCount, CVPixelBufferGetWidth, CVPixelBufferGetWidthOfPlane, CVPixelBufferLockBaseAddress,
+    CVPixelBufferLockFlags, CVPixelBufferPool, CVPixelBufferUnlockBaseAddress,
+    kCVImageBufferAlphaChannelMode_PremultipliedAlpha, kCVImageBufferAlphaChannelMode_StraightAlpha,
+    kCVImageBufferAlphaChannelModeKey, kCVImageBufferColorPrimaries_ITU_R_709_2, kCVImageBufferColorPrimariesKey,
     kCVImageBufferTransferFunction_ITU_R_709_2, kCVImageBufferTransferFunctionKey,
     kCVImageBufferYCbCrMatrix_ITU_R_709_2, kCVImageBufferYCbCrMatrixKey, kCVPixelBufferHeightKey,
     kCVPixelBufferIOSurfacePropertiesKey, kCVPixelBufferMetalCompatibilityKey, kCVPixelBufferPixelFormatTypeKey,
-    kCVPixelBufferWidthKey, kCVPixelFormatType_32BGRA,
+    kCVPixelBufferWidthKey, kCVPixelFormatType_32BGRA, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
 };
 use objc2_foundation::{NSDictionary, NSError, NSNumber, NSString, NSURL, ns_string};
 use objc2_io_surface::IOSurfaceRef;
+use objc2_video_toolbox::{
+    VTCompressionSession, VTEncodeInfoFlags, VTSessionSetProperty, kVTCompressionPropertyKey_AllowFrameReordering,
+    kVTCompressionPropertyKey_AverageBitRate, kVTCompressionPropertyKey_ColorPrimaries,
+    kVTCompressionPropertyKey_ExpectedFrameRate, kVTCompressionPropertyKey_MaxKeyFrameInterval,
+    kVTCompressionPropertyKey_ProfileLevel, kVTCompressionPropertyKey_Quality, kVTCompressionPropertyKey_RealTime,
+    kVTCompressionPropertyKey_TransferFunction, kVTCompressionPropertyKey_YCbCrMatrix,
+    kVTEncodeFrameOptionKey_ForceKeyFrame, kVTProfileLevel_H264_High_AutoLevel, kVTProfileLevel_HEVC_Main_AutoLevel,
+    kVTPropertyNotSupportedErr,
+};
 
 use crate::{Codec, Container, EncodeSummary, EncoderConfig, Fps, Frame, FrameSize, MediaError};
 
@@ -87,6 +105,7 @@ pub struct AppleEncoder {
     video: Retained<AVAssetWriterInput>,
     adaptor: Retained<AVAssetWriterInputPixelBufferAdaptor>,
     pool: ApplePixelPool,
+    pool_420v: OnceLock<Option<ApplePixelPool>>,
     audio: Option<audio::AudioFeed>,
     alpha: Alpha,
     timescale: i32,
@@ -187,6 +206,7 @@ impl AppleEncoder {
             video,
             adaptor,
             pool,
+            pool_420v: OnceLock::new(),
             audio,
             alpha,
             timescale,
@@ -210,6 +230,15 @@ impl AppleEncoder {
             return None;
         }
         Some(self.pool.clone())
+    }
+
+    pub fn zero_copy_420v_pool(&self) -> Option<ApplePixelPool> {
+        if self.alpha == Alpha::Straight
+            || !(self.config.size.width.is_multiple_of(2) && self.config.size.height.is_multiple_of(2))
+        {
+            return None;
+        }
+        self.pool_420v.get_or_init(|| ApplePixelPool::new_420v(self.config.size).ok()).clone()
     }
 
     pub fn write_frame(&mut self, frame: &Frame) -> Result<(), MediaError> {
@@ -310,14 +339,7 @@ impl AppleEncoder {
     }
 
     fn frame_time(&self, index: u64) -> Result<CMTime, MediaError> {
-        let ticks_per_frame =
-            i64::from(self.config.fps.den()) * (i64::from(self.timescale) / i64::from(self.config.fps.num()));
-        let value = i64::try_from(index)
-            .ok()
-            .and_then(|index| index.checked_mul(ticks_per_frame))
-            .ok_or_else(|| MediaError::invalid_config("frame time overflows the timescale"))?;
-        // SAFETY: CMTimeMake only builds a value.
-        Ok(unsafe { CMTime::new(value, self.timescale) })
+        frame_time(self.config.fps, self.timescale, index)
     }
 
     fn check_running(&mut self, context: &str) -> Result<(), MediaError> {
@@ -347,55 +369,21 @@ impl AppleEncoder {
     }
 
     fn finish_writing(&mut self) -> Result<(), MediaError> {
-        let done = Arc::new((Mutex::new(false), Condvar::new()));
-        let abandoned = Arc::new(AtomicBool::new(false));
-        let signal = Arc::clone(&done);
-        let gave_up = Arc::clone(&abandoned);
-        let writer = self.writer.clone();
-        let output = self.config.output.clone();
-        let handler = RcBlock::new(move || {
-            // why: AVAssetWriter must stay alive until it has called this handler.
-            let _writer: &AVAssetWriter = &writer;
-            if gave_up.load(Ordering::Acquire) {
-                let _ = std::fs::remove_file(&output);
-            }
-            let (flag, changed) = &*signal;
-            *lock(flag) = true;
-            changed.notify_all();
-        });
         self.finished = true;
-        // SAFETY: the writer is writing (checked by finish_body); the handler lives until the wait ends.
-        unsafe { self.writer.finishWritingWithCompletionHandler(&handler) };
-        let (flag, changed) = &*done;
-        let mut complete = lock(flag);
-        let mut cancelled_at: Option<Instant> = None;
-        while !*complete {
-            if cancelled_at.is_none() && self.cancel.is_cancelled() {
-                cancelled_at = Some(Instant::now());
-                abandoned.store(true, Ordering::Release);
-            }
-            if cancelled_at.is_some_and(|at| at.elapsed() >= CANCEL_FINISH_WAIT) {
-                return Err(MediaError::writer("the encode was cancelled while the file was finishing"));
-            }
-            let (guard, _) = changed.wait_timeout(complete, FINISH_POLL).unwrap_or_else(PoisonError::into_inner);
-            complete = guard;
-        }
-        drop(complete);
-        if cancelled_at.is_some() {
-            return Err(MediaError::writer("the encode was cancelled while the file was finishing"));
-        }
-        // SAFETY: a read of the writer's final state, after its completion handler has run.
-        if unsafe { self.writer.status() } == AVAssetWriterStatus::Completed {
-            Ok(())
-        } else {
-            Err(writer_failure(&self.writer, "finishing the video"))
-        }
+        finish_writer(&self.writer, &self.config.output, &self.cancel)
     }
 
     fn append(&mut self, frame: &Frame, time: CMTime) -> Result<(), MediaError> {
         self.check_running("appending a video frame")?;
         let buffer = match frame.apple_pixel_buffer() {
-            Some(painted) => painted.0.clone(),
+            Some(painted) => {
+                if self.alpha == Alpha::Straight && painted.is_420v() {
+                    return Err(MediaError::invalid_frame(
+                        "cannot append a 420v pixel buffer to a straight-alpha codec",
+                    ));
+                }
+                painted.0.clone()
+            }
             None => {
                 let buffer = self.pool.checkout()?.0;
                 {
@@ -426,6 +414,1388 @@ impl Drop for AppleEncoder {
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn frame_ticks(fps: Fps, timescale: i32) -> i64 {
+    i64::from(fps.den()) * (i64::from(timescale) / i64::from(fps.num()))
+}
+
+fn frame_time(fps: Fps, timescale: i32, index: u64) -> Result<CMTime, MediaError> {
+    let ticks = frame_ticks(fps, timescale);
+    let value = i64::try_from(index)
+        .ok()
+        .and_then(|index| index.checked_mul(ticks))
+        .ok_or_else(|| MediaError::invalid_config("frame time overflows the timescale"))?;
+    // SAFETY: CMTime::new only builds a value.
+    Ok(unsafe { CMTime::new(value, timescale) })
+}
+
+fn frame_duration(fps: Fps, timescale: i32) -> CMTime {
+    // SAFETY: CMTime::new only builds a value.
+    unsafe { CMTime::new(frame_ticks(fps, timescale), timescale) }
+}
+
+fn cmtime_is_numeric(time: CMTime) -> bool {
+    time.flags.contains(CMTimeFlags::Valid) && !time.flags.intersects(CMTimeFlags::ImpliedValueFlagsMask)
+}
+
+fn finish_writer(
+    writer: &Retained<AVAssetWriter>,
+    output: &std::path::Path,
+    cancel: &AppleCancel,
+) -> Result<(), MediaError> {
+    let done = Arc::new((Mutex::new(false), Condvar::new()));
+    let abandoned = Arc::new(AtomicBool::new(false));
+    let signal = Arc::clone(&done);
+    let gave_up = Arc::clone(&abandoned);
+    let writer_ref = writer.clone();
+    let output = output.to_owned();
+    let handler = RcBlock::new(move || {
+        // why: AVAssetWriter must stay alive until it has called this handler.
+        let _writer: &AVAssetWriter = &writer_ref;
+        if gave_up.load(Ordering::Acquire) {
+            let _ = std::fs::remove_file(&output);
+        }
+        let (flag, changed) = &*signal;
+        *lock(flag) = true;
+        changed.notify_all();
+    });
+    // SAFETY: the writer is writing (checked by caller); the handler lives until the wait ends.
+    unsafe { writer.finishWritingWithCompletionHandler(&handler) };
+    let (flag, changed) = &*done;
+    let mut complete = lock(flag);
+    let mut cancelled_at: Option<Instant> = None;
+    while !*complete {
+        if cancelled_at.is_none() && cancel.is_cancelled() {
+            cancelled_at = Some(Instant::now());
+            abandoned.store(true, Ordering::Release);
+        }
+        if cancelled_at.is_some_and(|at| at.elapsed() >= CANCEL_FINISH_WAIT) {
+            return Err(MediaError::writer("the encode was cancelled while the file was finishing"));
+        }
+        let (guard, _) = changed.wait_timeout(complete, FINISH_POLL).unwrap_or_else(PoisonError::into_inner);
+        complete = guard;
+    }
+    drop(complete);
+    if cancelled_at.is_some() {
+        return Err(MediaError::writer("the encode was cancelled while the file was finishing"));
+    }
+    // SAFETY: a read of the writer's final state, after its completion handler has run.
+    if unsafe { writer.status() } == AVAssetWriterStatus::Completed {
+        Ok(())
+    } else {
+        Err(writer_failure(writer, "finishing the video"))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct H264SliceParams {
+    pub sps_id: u32,
+    pub pps_id: u32,
+    pub log2_max_frame_num: u32,
+    pub pic_order_cnt_type: u32,
+    pub log2_max_pic_order_cnt_lsb: u32,
+    pub total_mbs: u32,
+    pub deblocking_filter_control_present: bool,
+    pub nal_unit_header_length: i32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct H264PskipState {
+    next_frame_num: u32,
+    next_poc_lsb: u32,
+}
+
+struct BitReader<'a> {
+    data: &'a [u8],
+    byte_pos: usize,
+    bit_pos: u8,
+}
+
+impl<'a> BitReader<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self { data, byte_pos: 0, bit_pos: 0 }
+    }
+
+    fn read_bit(&mut self) -> Option<u8> {
+        let byte = *self.data.get(self.byte_pos)?;
+        let bit = (byte >> (7 - self.bit_pos)) & 1;
+        self.bit_pos += 1;
+        if self.bit_pos == 8 {
+            self.bit_pos = 0;
+            self.byte_pos += 1;
+        }
+        Some(bit)
+    }
+
+    fn read_bits(&mut self, count: u32) -> Option<u32> {
+        if count > 32 {
+            return None;
+        }
+        let mut value = 0u32;
+        for _ in 0..count {
+            value = (value << 1) | u32::from(self.read_bit()?);
+        }
+        Some(value)
+    }
+
+    fn read_ue(&mut self) -> Option<u32> {
+        let mut zeros = 0u32;
+        while self.read_bit()? == 0 {
+            zeros += 1;
+            if zeros >= 32 {
+                return None;
+            }
+        }
+        let suffix = if zeros == 0 { 0 } else { self.read_bits(zeros)? };
+        ((1u32 << zeros) - 1).checked_add(suffix)
+    }
+
+    fn read_se(&mut self) -> Option<i32> {
+        let code = self.read_ue()?;
+        let magnitude = (code + 1) >> 1;
+        if code & 1 == 1 { i32::try_from(magnitude).ok() } else { i32::try_from(magnitude).ok().map(|v| -v) }
+    }
+}
+
+struct BitWriter {
+    bytes: Vec<u8>,
+    current: u8,
+    bits_in_current: u8,
+}
+
+impl BitWriter {
+    fn new() -> Self {
+        Self { bytes: Vec::with_capacity(16), current: 0, bits_in_current: 0 }
+    }
+
+    fn write_bit(&mut self, bit: u8) {
+        self.current = (self.current << 1) | (bit & 1);
+        self.bits_in_current += 1;
+        if self.bits_in_current == 8 {
+            self.bytes.push(self.current);
+            self.current = 0;
+            self.bits_in_current = 0;
+        }
+    }
+
+    fn write_bits(&mut self, value: u32, count: u32) {
+        for shift in (0..count).rev() {
+            self.write_bit(((value >> shift) & 1) as u8);
+        }
+    }
+
+    fn write_ue(&mut self, value: u32) {
+        let code_num = u64::from(value) + 1;
+        let bits = 64 - code_num.leading_zeros();
+        self.write_bits(0, bits - 1);
+        self.write_bits(code_num as u32, bits);
+    }
+
+    fn write_se(&mut self, value: i32) {
+        let code_num = if value > 0 {
+            (value as u32).saturating_mul(2).saturating_sub(1)
+        } else {
+            value.unsigned_abs().saturating_mul(2)
+        };
+        self.write_ue(code_num);
+    }
+
+    fn into_rbsp(mut self) -> Vec<u8> {
+        self.write_bit(1);
+        while self.bits_in_current != 0 {
+            self.write_bit(0);
+        }
+        self.bytes
+    }
+}
+
+fn strip_emulation_prevention(nal_payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(nal_payload.len());
+    let mut zeros = 0usize;
+    for &byte in nal_payload {
+        if zeros >= 2 && byte == 0x03 {
+            zeros = 0;
+            continue;
+        }
+        out.push(byte);
+        zeros = if byte == 0 { zeros + 1 } else { 0 };
+    }
+    out
+}
+
+fn insert_emulation_prevention(rbsp: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(rbsp.len() + 4);
+    let mut zeros = 0usize;
+    for &byte in rbsp {
+        if zeros >= 2 && byte <= 0x03 {
+            out.push(0x03);
+            zeros = 0;
+        }
+        out.push(byte);
+        zeros = if byte == 0 { zeros + 1 } else { 0 };
+    }
+    out
+}
+
+fn skip_scaling_list(reader: &mut BitReader<'_>, size: usize) -> Option<()> {
+    let mut last_scale = 8i32;
+    let mut next_scale = 8i32;
+    for _ in 0..size {
+        if next_scale != 0 {
+            let delta = reader.read_se()?;
+            next_scale = (last_scale + delta + 256) % 256;
+        }
+        last_scale = if next_scale == 0 { last_scale } else { next_scale };
+    }
+    Some(())
+}
+
+fn parse_h264_sps_pps(sps_nalu: &[u8], pps_nalu: &[u8], nal_unit_header_length: i32) -> Option<H264SliceParams> {
+    if nal_unit_header_length != 4 {
+        return None;
+    }
+    let (&sps_hdr, sps_body) = sps_nalu.split_first()?;
+    let (&pps_hdr, pps_body) = pps_nalu.split_first()?;
+    if (sps_hdr & 0x1F) != 7 || (pps_hdr & 0x1F) != 8 {
+        return None;
+    }
+
+    let sps_rbsp = strip_emulation_prevention(sps_body);
+    let mut sps = BitReader::new(&sps_rbsp);
+    let profile_idc = sps.read_bits(8)?;
+    let _constraint_flags = sps.read_bits(8)?;
+    let _level_idc = sps.read_bits(8)?;
+    let sps_id = sps.read_ue()?;
+    if matches!(profile_idc, 100 | 110 | 122 | 244 | 44 | 83 | 86 | 118 | 128 | 138 | 139 | 134 | 135) {
+        let chroma_format_idc = sps.read_ue()?;
+        if chroma_format_idc == 3 && sps.read_bit()? == 1 {
+            return None;
+        }
+        let _bit_depth_luma_minus8 = sps.read_ue()?;
+        let _bit_depth_chroma_minus8 = sps.read_ue()?;
+        let _qpprime_y_zero_transform_bypass = sps.read_bit()?;
+        if sps.read_bit()? == 1 {
+            let list_count = if chroma_format_idc != 3 { 8 } else { 12 };
+            for i in 0..list_count {
+                if sps.read_bit()? == 1 {
+                    skip_scaling_list(&mut sps, if i < 6 { 16 } else { 64 })?;
+                }
+            }
+        }
+    }
+    let log2_max_frame_num_minus4 = sps.read_ue()?;
+    if log2_max_frame_num_minus4 > 12 {
+        return None;
+    }
+    let pic_order_cnt_type = sps.read_ue()?;
+    let log2_max_pic_order_cnt_lsb = match pic_order_cnt_type {
+        0 => {
+            let minus4 = sps.read_ue()?;
+            if minus4 > 12 {
+                return None;
+            }
+            minus4 + 4
+        }
+        2 => 0,
+        _ => return None,
+    };
+    let _max_num_ref_frames = sps.read_ue()?;
+    let _gaps_in_frame_num = sps.read_bit()?;
+    let pic_width_in_mbs = sps.read_ue()?.checked_add(1)?;
+    let pic_height_in_map_units = sps.read_ue()?.checked_add(1)?;
+    if sps.read_bit()? != 1 {
+        return None;
+    }
+    let total_mbs = pic_width_in_mbs.checked_mul(pic_height_in_map_units)?;
+
+    let pps_rbsp = strip_emulation_prevention(pps_body);
+    let mut pps = BitReader::new(&pps_rbsp);
+    let pps_id = pps.read_ue()?;
+    let pps_sps_id = pps.read_ue()?;
+    if pps_sps_id != sps_id {
+        return None;
+    }
+    // why: CABAC P_SKIP uses context-adaptive bin coding; fall back to normal encode rather than emitting CAVLC.
+    if pps.read_bit()? != 0 {
+        return None;
+    }
+    if pps.read_bit()? != 0 {
+        return None;
+    }
+    if pps.read_ue()? != 0 {
+        return None;
+    }
+    let _num_ref_idx_l0_default_active_minus1 = pps.read_ue()?;
+    let _num_ref_idx_l1_default_active_minus1 = pps.read_ue()?;
+    if pps.read_bit()? != 0 {
+        return None;
+    }
+    let _weighted_bipred_idc = pps.read_bits(2)?;
+    let _pic_init_qp_minus26 = pps.read_se()?;
+    let _pic_init_qs_minus26 = pps.read_se()?;
+    let _chroma_qp_index_offset = pps.read_se()?;
+    let deblocking_filter_control_present = pps.read_bit()? != 0;
+    let _constrained_intra_pred_flag = pps.read_bit()?;
+    if pps.read_bit()? != 0 {
+        return None;
+    }
+
+    Some(H264SliceParams {
+        sps_id,
+        pps_id,
+        log2_max_frame_num: log2_max_frame_num_minus4 + 4,
+        pic_order_cnt_type,
+        log2_max_pic_order_cnt_lsb,
+        total_mbs,
+        deblocking_filter_control_present,
+        nal_unit_header_length,
+    })
+}
+
+fn extract_h264_slice_params(desc: &CMFormatDescription) -> Option<H264SliceParams> {
+    let mut sps_ptr: *const u8 = std::ptr::null();
+    let mut sps_len = 0usize;
+    let mut count = 0usize;
+    let mut nal_header_len = 0i32;
+    // SAFETY: reads parameter set 0 (SPS) from a live H.264 CMFormatDescription.
+    let sps_status = unsafe {
+        CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
+            desc,
+            0,
+            &mut sps_ptr,
+            &mut sps_len,
+            &mut count,
+            &mut nal_header_len,
+        )
+    };
+    if sps_status != 0 || count < 2 || sps_ptr.is_null() || sps_len == 0 {
+        return None;
+    }
+    let mut pps_ptr: *const u8 = std::ptr::null();
+    let mut pps_len = 0usize;
+    // SAFETY: count >= 2 was checked above, so parameter set 1 (PPS) exists in `desc`.
+    let pps_status = unsafe {
+        CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
+            desc,
+            1,
+            &mut pps_ptr,
+            &mut pps_len,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    if pps_status != 0 || pps_ptr.is_null() || pps_len == 0 {
+        return None;
+    }
+    // SAFETY: pointers stay valid for the lifetime of `desc` and match the returned lengths.
+    let sps = unsafe { std::slice::from_raw_parts(sps_ptr, sps_len) };
+    let pps = unsafe { std::slice::from_raw_parts(pps_ptr, pps_len) };
+    parse_h264_sps_pps(sps, pps, nal_header_len)
+}
+
+fn parse_avcc_slice_header(avcc_bytes: &[u8], params: &H264SliceParams) -> Option<H264PskipState> {
+    let mut offset = 0usize;
+    let max_frame_num = 1u32 << params.log2_max_frame_num;
+    while offset + 4 <= avcc_bytes.len() {
+        let nalu_len = u32::from_be_bytes([
+            avcc_bytes[offset],
+            avcc_bytes[offset + 1],
+            avcc_bytes[offset + 2],
+            avcc_bytes[offset + 3],
+        ]) as usize;
+        offset += 4;
+        if offset + nalu_len > avcc_bytes.len() || nalu_len == 0 {
+            return None;
+        }
+        let nalu = &avcc_bytes[offset..offset + nalu_len];
+        offset += nalu_len;
+        let nal_ref_idc = (nalu[0] >> 5) & 0x03;
+        let nal_unit_type = nalu[0] & 0x1F;
+        if nal_unit_type != 1 && nal_unit_type != 5 {
+            continue;
+        }
+        let rbsp = strip_emulation_prevention(&nalu[1..]);
+        let mut reader = BitReader::new(&rbsp);
+        let _first_mb_in_slice = reader.read_ue()?;
+        let _slice_type = reader.read_ue()?;
+        let _pps_id = reader.read_ue()?;
+        let frame_num = reader.read_bits(params.log2_max_frame_num)?;
+        if nal_unit_type == 5 {
+            let _idr_pic_id = reader.read_ue()?;
+        }
+        let next_poc_lsb = if params.pic_order_cnt_type == 0 {
+            let max_poc_lsb = 1u32 << params.log2_max_pic_order_cnt_lsb;
+            let poc_lsb = reader.read_bits(params.log2_max_pic_order_cnt_lsb)?;
+            (poc_lsb + 2) % max_poc_lsb
+        } else {
+            0
+        };
+        let next_frame_num = if nal_ref_idc != 0 { (frame_num + 1) % max_frame_num } else { frame_num };
+        return Some(H264PskipState { next_frame_num, next_poc_lsb });
+    }
+    None
+}
+
+fn read_sample_buffer_bytes(sample: &CMSampleBuffer) -> Option<Vec<u8>> {
+    // SAFETY: reads block buffer metadata from a live CMSampleBuffer.
+    let block = unsafe { sample.data_buffer()? };
+    let len = unsafe { block.data_length() };
+    if len == 0 {
+        return None;
+    }
+    let mut bytes = vec![0u8; len];
+    // SAFETY: `bytes` is writable for `len` bytes and matches `block.data_length()`.
+    let status = unsafe { block.copy_data_bytes(0, len, NonNull::new_unchecked(bytes.as_mut_ptr().cast::<c_void>())) };
+    (status == kCMBlockBufferNoErr).then_some(bytes)
+}
+
+pub fn synthesize_avc_pskip_nalu(params: &H264SliceParams, frame_num: u32, pic_order_cnt_lsb: u32) -> Vec<u8> {
+    let mut writer = BitWriter::new();
+    writer.write_ue(0);
+    writer.write_ue(0);
+    writer.write_ue(params.pps_id);
+    writer.write_bits(frame_num, params.log2_max_frame_num);
+    if params.pic_order_cnt_type == 0 {
+        writer.write_bits(pic_order_cnt_lsb, params.log2_max_pic_order_cnt_lsb);
+    }
+    writer.write_bit(0);
+    writer.write_bit(0);
+    writer.write_se(0);
+    if params.deblocking_filter_control_present {
+        writer.write_ue(0);
+        writer.write_se(0);
+        writer.write_se(0);
+    }
+    writer.write_ue(params.total_mbs);
+    let rbsp = writer.into_rbsp();
+    let ebsp = insert_emulation_prevention(&rbsp);
+    let mut nalu = Vec::with_capacity(1 + ebsp.len());
+    // why: nal_ref_idc = 0 marks the P_SKIP slice non-reference so it never alters DPB or frame_num.
+    nalu.push(0x01);
+    nalu.extend_from_slice(&ebsp);
+    nalu
+}
+
+fn build_avcc_sample_buffer(
+    nalu: &[u8],
+    format_description: &CMFormatDescription,
+    pts: CMTime,
+    duration: CMTime,
+) -> Result<CFRetained<CMSampleBuffer>, MediaError> {
+    let nalu_len =
+        u32::try_from(nalu.len()).map_err(|_| MediaError::native("synthesized P_SKIP NALU exceeds u32 length"))?;
+    let mut avcc = Vec::with_capacity(4 + nalu.len());
+    avcc.extend_from_slice(&nalu_len.to_be_bytes());
+    avcc.extend_from_slice(nalu);
+    let total_len = avcc.len();
+
+    let mut raw_block: *mut CMBlockBuffer = std::ptr::null_mut();
+    // SAFETY: CoreMedia allocates and owns the backing memory under kCMBlockBufferAssureMemoryNowFlag.
+    let block_status = unsafe {
+        CMBlockBuffer::create_with_memory_block(
+            None,
+            std::ptr::null_mut(),
+            total_len,
+            None,
+            std::ptr::null(),
+            0,
+            total_len,
+            kCMBlockBufferAssureMemoryNowFlag,
+            NonNull::from(&mut raw_block),
+        )
+    };
+    let Some(block_ptr) = NonNull::new(raw_block).filter(|_| block_status == kCMBlockBufferNoErr) else {
+        return Err(MediaError::native(format!("CMBlockBufferCreateWithMemoryBlock returned OSStatus {block_status}")));
+    };
+    // SAFETY: create_with_memory_block returned a +1 reference.
+    let block = unsafe { CFRetained::from_raw(block_ptr) };
+    // SAFETY: `avcc` holds `total_len` readable bytes and `block` was allocated with length `total_len`.
+    let copy_status = unsafe {
+        CMBlockBuffer::replace_data_bytes(
+            NonNull::new_unchecked(avcc.as_ptr().cast_mut().cast::<c_void>()),
+            &block,
+            0,
+            total_len,
+        )
+    };
+    if copy_status != kCMBlockBufferNoErr {
+        return Err(MediaError::native(format!("CMBlockBufferReplaceDataBytes returned OSStatus {copy_status}")));
+    }
+
+    let timing = CMSampleTimingInfo { duration, presentationTimeStamp: pts, decodeTimeStamp: pts };
+    let sample_size = total_len;
+    let mut raw_sample: *mut CMSampleBuffer = std::ptr::null_mut();
+    // SAFETY: block, format_description, timing, and sample_size stay live for CMSampleBufferCreateReady.
+    let sample_status = unsafe {
+        CMSampleBuffer::create_ready(
+            None,
+            Some(&block),
+            Some(format_description),
+            1,
+            1,
+            &timing,
+            1,
+            &sample_size,
+            NonNull::from(&mut raw_sample),
+        )
+    };
+    let Some(sample_ptr) = NonNull::new(raw_sample).filter(|_| sample_status == 0) else {
+        return Err(MediaError::native(format!("CMSampleBufferCreateReady returned OSStatus {sample_status}")));
+    };
+    // SAFETY: create_ready returned a +1 reference.
+    let sample = unsafe { CFRetained::from_raw(sample_ptr) };
+
+    // SAFETY: creates and writes the per-sample attachment dictionary marking this frame as a non-IDR P-frame.
+    if let Some(attachments) = unsafe { sample.sample_attachments_array(true) }
+        && attachments.count() > 0
+    {
+        let dict_ptr = unsafe { attachments.value_at_index(0) };
+        if !dict_ptr.is_null() {
+            let dict = unsafe { &*dict_ptr.cast::<CFMutableDictionary>() };
+            let true_val: *const c_void = core::ptr::from_ref(CFBoolean::new(true)).cast();
+            unsafe {
+                CFMutableDictionary::set_value(
+                    Some(dict),
+                    core::ptr::from_ref(kCMSampleAttachmentKey_NotSync).cast(),
+                    true_val,
+                );
+                CFMutableDictionary::set_value(
+                    Some(dict),
+                    core::ptr::from_ref(kCMSampleAttachmentKey_DependsOnOthers).cast(),
+                    true_val,
+                );
+            }
+        }
+    }
+    Ok(sample)
+}
+
+pub struct VtEncodedParams {
+    pub codec_type: CMVideoCodecType,
+    pub format_description: CFRetained<CMFormatDescription>,
+    pub last_pts: Option<CMTime>,
+    pub last_dts: Option<CMTime>,
+}
+
+// SAFETY: CMFormatDescription is immutable after creation and CMTime is plain value data.
+unsafe impl Send for VtEncodedParams {}
+
+struct VtSample(CFRetained<CMSampleBuffer>);
+
+// SAFETY: CMSampleBuffer from VTCompressionSession is immutable once delivered to the callback.
+unsafe impl Send for VtSample {}
+
+struct VtSinkState {
+    samples: VecDeque<VtSample>,
+    error: Option<MediaError>,
+    dropped: u64,
+}
+
+struct VtSink {
+    queue: Mutex<VtSinkState>,
+    changed: Condvar,
+}
+
+impl VtSink {
+    fn new() -> Self {
+        Self {
+            queue: Mutex::new(VtSinkState { samples: VecDeque::new(), error: None, dropped: 0 }),
+            changed: Condvar::new(),
+        }
+    }
+}
+
+unsafe extern "C-unwind" fn vt_output_callback(
+    output_callback_ref_con: *mut c_void,
+    _source_frame_ref_con: *mut c_void,
+    status: i32,
+    info_flags: VTEncodeInfoFlags,
+    sample_buffer: *mut CMSampleBuffer,
+) {
+    if output_callback_ref_con.is_null() {
+        return;
+    }
+    // SAFETY: VtSession keeps the boxed VtSink alive until after VTCompressionSessionInvalidate returns.
+    let sink = unsafe { &*output_callback_ref_con.cast::<VtSink>() };
+    let mut state = lock(&sink.queue);
+    if status != 0 {
+        if state.error.is_none() {
+            state.error =
+                Some(MediaError::native(format!("VTCompressionSession encode failed with OSStatus {status}")));
+        }
+    } else if info_flags.contains(VTEncodeInfoFlags::FrameDropped) || sample_buffer.is_null() {
+        state.dropped += 1;
+    } else {
+        // SAFETY: status is 0 and sample_buffer is non-null, so retaining gives a valid +1 reference.
+        let sample = unsafe { CFRetained::retain(NonNull::new_unchecked(sample_buffer)) };
+        state.samples.push_back(VtSample(sample));
+    }
+    sink.changed.notify_all();
+}
+
+struct VtSession {
+    session: CFRetained<VTCompressionSession>,
+    sink: Box<VtSink>,
+    invalidated: bool,
+}
+
+// SAFETY: VTCompressionSession is thread-safe after creation; VtSink synchronizes callback output with a Mutex.
+unsafe impl Send for VtSession {}
+
+impl VtSession {
+    fn with_profile(
+        config: &EncoderConfig,
+        pixel_format: ApplePixelFormat,
+        allow_frame_reordering: bool,
+        max_keyframe_interval: Option<i32>,
+        h264_profile: Option<&'static CFString>,
+    ) -> Result<Self, MediaError> {
+        let codec_type = vt_codec_type(config.codec)?;
+        let width = i32::try_from(config.size.width)
+            .map_err(|_| MediaError::invalid_config(format!("width {} exceeds i32", config.size.width)))?;
+        let height = i32::try_from(config.size.height)
+            .map_err(|_| MediaError::invalid_config(format!("height {} exceeds i32", config.size.height)))?;
+        let mut sink = Box::new(VtSink::new());
+        let sink_ptr: *mut c_void = std::ptr::from_mut(&mut *sink).cast();
+        let source_attrs = pixel_attributes(config.size.width, config.size.height, pixel_format);
+        // SAFETY: NSDictionary and CFDictionary are toll-free bridged, and the dictionary outlives the call.
+        let source_attrs_cf = unsafe { &*core::ptr::from_ref(&*source_attrs).cast::<CFDictionary>() };
+        let mut raw_session: *mut VTCompressionSession = std::ptr::null_mut();
+        // SAFETY: sink stays pinned on the heap until after invalidate() returns; raw_session is writable.
+        let status = unsafe {
+            VTCompressionSession::create(
+                None,
+                width,
+                height,
+                codec_type,
+                None,
+                Some(source_attrs_cf),
+                None,
+                Some(vt_output_callback),
+                sink_ptr,
+                NonNull::from(&mut raw_session),
+            )
+        };
+        let Some(session_ptr) = NonNull::new(raw_session).filter(|_| status == 0) else {
+            return Err(MediaError::native(format!("VTCompressionSessionCreate returned OSStatus {status}")));
+        };
+        // SAFETY: VTCompressionSessionCreate returned a +1 reference, which CFRetained releases on drop.
+        let mut vt = Self { session: unsafe { CFRetained::from_raw(session_ptr) }, sink, invalidated: false };
+        vt.configure(config, allow_frame_reordering, max_keyframe_interval, h264_profile)?;
+        Ok(vt)
+    }
+
+    fn configure(
+        &mut self,
+        config: &EncoderConfig,
+        allow_frame_reordering: bool,
+        max_keyframe_interval: Option<i32>,
+        h264_profile: Option<&'static CFString>,
+    ) -> Result<(), MediaError> {
+        let session = &*self.session;
+        // SAFETY: VideoToolbox key constants are live static CFStrings.
+        unsafe {
+            set_vt_property_checked(
+                session,
+                kVTCompressionPropertyKey_RealTime,
+                CFBoolean::new(false).as_ref(),
+                "RealTime",
+            )?;
+            set_vt_property_checked(
+                session,
+                kVTCompressionPropertyKey_AllowFrameReordering,
+                CFBoolean::new(allow_frame_reordering).as_ref(),
+                "AllowFrameReordering",
+            )?;
+            let fps_num = CFNumber::new_f64(config.fps.as_f64());
+            set_vt_property_checked(
+                session,
+                kVTCompressionPropertyKey_ExpectedFrameRate,
+                fps_num.as_ref(),
+                "ExpectedFrameRate",
+            )?;
+            match (config.bitrate, config.crf) {
+                (Some(bitrate), _) => {
+                    let bitrate = i64::try_from(bitrate)
+                        .map_err(|_| MediaError::invalid_config(format!("bit rate {bitrate} is too large")))?;
+                    let value = CFNumber::new_i64(bitrate);
+                    set_vt_property_checked(
+                        session,
+                        kVTCompressionPropertyKey_AverageBitRate,
+                        value.as_ref(),
+                        "AverageBitRate",
+                    )?;
+                }
+                (None, Some(crf)) => {
+                    let value = CFNumber::new_f32(quality_for_crf(crf));
+                    let status = set_vt_property(session, kVTCompressionPropertyKey_Quality, value.as_ref());
+                    if status == kVTPropertyNotSupportedErr {
+                        // why: software H.264 refuses Quality when hardware encoders are busy, so fall back to bitrate.
+                        let fallback = CFNumber::new_i64(DEFAULT_BITRATE);
+                        set_vt_property_checked(
+                            session,
+                            kVTCompressionPropertyKey_AverageBitRate,
+                            fallback.as_ref(),
+                            "AverageBitRate",
+                        )?;
+                    } else if status != 0 {
+                        return Err(MediaError::native(format!(
+                            "VTSessionSetProperty(Quality) returned OSStatus {status}"
+                        )));
+                    }
+                }
+                (None, None) => {
+                    let value = CFNumber::new_i64(DEFAULT_BITRATE);
+                    set_vt_property_checked(
+                        session,
+                        kVTCompressionPropertyKey_AverageBitRate,
+                        value.as_ref(),
+                        "AverageBitRate",
+                    )?;
+                }
+            }
+            if config.codec == Codec::H264 {
+                let profile = h264_profile.unwrap_or(kVTProfileLevel_H264_High_AutoLevel);
+                set_vt_property_checked(
+                    session,
+                    kVTCompressionPropertyKey_ProfileLevel,
+                    profile.as_ref(),
+                    "ProfileLevel",
+                )?;
+            }
+            if config.codec == Codec::Hevc {
+                set_vt_property_checked(
+                    session,
+                    kVTCompressionPropertyKey_ProfileLevel,
+                    kVTProfileLevel_HEVC_Main_AutoLevel.as_ref(),
+                    "ProfileLevel",
+                )?;
+            }
+            set_vt_property_checked(
+                session,
+                kVTCompressionPropertyKey_ColorPrimaries,
+                kCVImageBufferColorPrimaries_ITU_R_709_2.as_ref(),
+                "ColorPrimaries",
+            )?;
+            set_vt_property_checked(
+                session,
+                kVTCompressionPropertyKey_TransferFunction,
+                kCVImageBufferTransferFunction_ITU_R_709_2.as_ref(),
+                "TransferFunction",
+            )?;
+            set_vt_property_checked(
+                session,
+                kVTCompressionPropertyKey_YCbCrMatrix,
+                kCVImageBufferYCbCrMatrix_ITU_R_709_2.as_ref(),
+                "YCbCrMatrix",
+            )?;
+            if let Some(interval) = max_keyframe_interval {
+                let value = CFNumber::new_i32(interval);
+                set_vt_property_checked(
+                    session,
+                    kVTCompressionPropertyKey_MaxKeyFrameInterval,
+                    value.as_ref(),
+                    "MaxKeyFrameInterval",
+                )?;
+            }
+            let status = session.prepare_to_encode_frames();
+            if status != 0 {
+                return Err(MediaError::native(format!(
+                    "VTCompressionSessionPrepareToEncodeFrames returned OSStatus {status}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn encode(
+        &self,
+        buffer: &CVPixelBuffer,
+        pts: CMTime,
+        duration: CMTime,
+        force_keyframe: bool,
+    ) -> Result<(), MediaError> {
+        let props = if force_keyframe {
+            // SAFETY: reads CoreVideo/VideoToolbox static key constants.
+            let key = unsafe { kVTEncodeFrameOptionKey_ForceKeyFrame };
+            let key_ns: &NSString = unsafe { &*core::ptr::from_ref(key).cast::<NSString>() };
+            let val: &CFBoolean = CFBoolean::new(true);
+            let val_obj: &AnyObject = unsafe { &*core::ptr::from_ref(val).cast::<AnyObject>() };
+            Some(dictionary(vec![(key_ns, object(val_obj))]))
+        } else {
+            None
+        };
+        let props_cf = props.as_deref().map(|dict| {
+            // SAFETY: NSDictionary and CFDictionary are toll-free bridged and `props` outlives the call.
+            unsafe { &*core::ptr::from_ref(dict).cast::<CFDictionary>() }
+        });
+        // SAFETY: buffer is live and retained by VideoToolbox; callback sink stays alive until invalidate().
+        let status = unsafe {
+            self.session.encode_frame(buffer, pts, duration, props_cf, std::ptr::null_mut(), std::ptr::null_mut())
+        };
+        if status != 0 {
+            return Err(MediaError::native(format!("VTCompressionSessionEncodeFrame returned OSStatus {status}")));
+        }
+        Ok(())
+    }
+
+    fn drain_ready(&self) -> Result<Vec<VtSample>, MediaError> {
+        let mut state = lock(&self.sink.queue);
+        if let Some(error) = state.error.take() {
+            return Err(error);
+        }
+        if state.dropped > 0 {
+            let dropped = state.dropped;
+            state.dropped = 0;
+            return Err(MediaError::native(format!("VTCompressionSession dropped {dropped} frame(s)")));
+        }
+        Ok(state.samples.drain(..).collect())
+    }
+
+    fn complete_all(&self) -> Result<Vec<VtSample>, MediaError> {
+        // SAFETY: kCMTimeInvalid tells VideoToolbox to flush every pending frame before returning.
+        let status = unsafe { self.session.complete_frames(kCMTimeInvalid) };
+        if status != 0 {
+            return Err(MediaError::native(format!("VTCompressionSessionCompleteFrames returned OSStatus {status}")));
+        }
+        self.drain_ready()
+    }
+
+    fn invalidate(&mut self) {
+        if self.invalidated {
+            return;
+        }
+        self.invalidated = true;
+        // SAFETY: drains pending callbacks and invalidates before `sink` is dropped.
+        unsafe {
+            let _ = self.session.complete_frames(kCMTimeInvalid);
+            self.session.invalidate();
+        }
+    }
+}
+
+impl Drop for VtSession {
+    fn drop(&mut self) {
+        self.invalidate();
+    }
+}
+
+fn vt_codec_type(codec: Codec) -> Result<CMVideoCodecType, MediaError> {
+    match codec {
+        Codec::H264 => Ok(kCMVideoCodecType_H264),
+        Codec::Hevc => Ok(kCMVideoCodecType_HEVC),
+        other => Err(MediaError::invalid_config(format!(
+            "VTCompressionSession passthrough supports H.264 and HEVC only, not {other}"
+        ))),
+    }
+}
+
+fn set_vt_property(session: &VTCompressionSession, key: &CFString, value: &CFType) -> i32 {
+    // SAFETY: session is a live VTCompressionSession; key and value are live CF objects.
+    unsafe { VTSessionSetProperty(session.as_ref(), key, Some(value)) }
+}
+
+fn set_vt_property_checked(
+    session: &VTCompressionSession,
+    key: &CFString,
+    value: &CFType,
+    name: &str,
+) -> Result<(), MediaError> {
+    let status = set_vt_property(session, key, value);
+    if status != 0 {
+        return Err(MediaError::native(format!("VTSessionSetProperty({name}) returned OSStatus {status}")));
+    }
+    Ok(())
+}
+
+pub struct VtPassthroughEncoder {
+    config: EncoderConfig,
+    writer: Retained<AVAssetWriter>,
+    video: Retained<AVAssetWriterInput>,
+    sessions: Vec<VtSession>,
+    codec_type: CMVideoCodecType,
+    pool: ApplePixelPool,
+    pool_420v: OnceLock<Option<ApplePixelPool>>,
+    audio: Option<audio::AudioFeed>,
+    timescale: i32,
+    duration: CMTime,
+    cancel: AppleCancel,
+    gop_frames: Option<u64>,
+    frames_submitted: u64,
+    samples_appended: u64,
+    active_chunk: u64,
+    next_chunk_to_open: u64,
+    last_params: Option<VtEncodedParams>,
+    pskip_state: Option<H264PskipState>,
+    finished: bool,
+    video_finished: bool,
+}
+
+// SAFETY: built on one thread and moved to the writer thread, which makes every later call.
+unsafe impl Send for VtPassthroughEncoder {}
+
+impl VtPassthroughEncoder {
+    pub fn supports(config: &EncoderConfig) -> bool {
+        matches!(config.codec, Codec::H264 | Codec::Hevc)
+            && matches!(config.container(), Ok(Container::Mp4 | Container::Mov))
+            && config.pix_fmt.is_none_or(|format| format == config.codec.default_pix_fmt())
+    }
+
+    pub fn new(config: EncoderConfig) -> Result<Self, MediaError> {
+        guarded("opening the passthrough encoder", || Self::open(config, 1, None, None))
+    }
+
+    pub fn new_dual(config: EncoderConfig, gop_frames: u64) -> Result<Self, MediaError> {
+        if gop_frames == 0 {
+            return Err(MediaError::invalid_config("dual-session gop_frames must be at least 1"));
+        }
+        guarded("opening the dual passthrough encoder", || Self::open(config, 2, Some(gop_frames), None))
+    }
+
+    fn open(
+        config: EncoderConfig,
+        session_count: usize,
+        gop_frames: Option<u64>,
+        h264_profile: Option<&'static CFString>,
+    ) -> Result<Self, MediaError> {
+        config.validate()?;
+        check_support(&config)?;
+        let codec_type = vt_codec_type(config.codec)?;
+        let timescale = media_timescale(config.fps)?;
+        let duration = frame_duration(config.fps, timescale);
+        let file_type: &AVFileType = match config.container()? {
+            Container::Mp4 => constant!(AVFileTypeMPEG4),
+            Container::Mov => constant!(AVFileTypeQuickTimeMovie),
+            _ => {
+                return Err(MediaError::invalid_config(
+                    "the native passthrough encoder writes .mp4 and .mov only; use --encoder ffmpeg",
+                ));
+            }
+        };
+        reserve_output(&config.output)?;
+        let url = NSURL::from_file_path(&config.output).ok_or_else(|| {
+            MediaError::invalid_config(format!("output path {} is not a file path", config.output.display()))
+        })?;
+        // SAFETY: URL and file type are live objects.
+        let writer = unsafe { AVAssetWriter::assetWriterWithURL_fileType_error(&url, file_type) }
+            .map_err(|error| native_error("creating the writer", &error))?;
+        // SAFETY: setters called before startWriting.
+        unsafe { writer.setShouldOptimizeForNetworkUse(true) };
+        unsafe { writer.setMovieTimeScale(timescale) };
+
+        let video_type = constant!(AVMediaTypeVideo);
+        let width = i32::try_from(config.size.width)
+            .map_err(|_| MediaError::invalid_config(format!("width {} exceeds i32", config.size.width)))?;
+        let height = i32::try_from(config.size.height)
+            .map_err(|_| MediaError::invalid_config(format!("height {} exceeds i32", config.size.height)))?;
+        let mut raw_hint: *const CMVideoFormatDescription = std::ptr::null();
+        // SAFETY: raw_hint is writable; CMVideoFormatDescriptionCreate writes a +1 retained object on status 0.
+        let hint_status = unsafe {
+            CMVideoFormatDescriptionCreate(None, codec_type, width, height, None, NonNull::from(&mut raw_hint))
+        };
+        let Some(hint_ptr) = NonNull::new(raw_hint.cast_mut()).filter(|_| hint_status == 0) else {
+            return Err(MediaError::native(format!("CMVideoFormatDescriptionCreate returned OSStatus {hint_status}")));
+        };
+        // SAFETY: CMVideoFormatDescriptionCreate returned a +1 reference.
+        let format_hint = unsafe { CFRetained::from_raw(hint_ptr) };
+        // why: non-QuickTime containers (MP4) reject passthrough AVAssetWriterInput without a sourceFormatHint.
+        // SAFETY: None outputSettings with a matching video format hint configures compressed CMSampleBuffer passthrough.
+        let video = unsafe {
+            AVAssetWriterInput::assetWriterInputWithMediaType_outputSettings_sourceFormatHint(
+                video_type,
+                None,
+                Some(&format_hint),
+            )
+        };
+        // SAFETY: configured before adding to the writer.
+        unsafe { video.setExpectsMediaDataInRealTime(false) };
+        unsafe { video.setMediaTimeScale(timescale) };
+        // SAFETY: writer has not started yet.
+        if !unsafe { writer.canAddInput(&video) } {
+            return Err(MediaError::native("AVAssetWriter does not accept the passthrough video input"));
+        }
+        // SAFETY: canAddInput returned true above.
+        unsafe { writer.addInput(&video) };
+
+        let audio = audio::prepare(&writer, &config)?;
+        // why: dual-session GOP chunks require DTS == PTS at chunk boundaries so muxed DTS never steps backward.
+        let allow_reordering = session_count == 1;
+        let max_keyframe_interval = gop_frames.and_then(|n| i32::try_from(n).ok());
+        let pixel_format = if config.size.width.is_multiple_of(2) && config.size.height.is_multiple_of(2) {
+            ApplePixelFormat::Nv12
+        } else {
+            ApplePixelFormat::Bgra32
+        };
+        let mut sessions = Vec::with_capacity(session_count);
+        for _ in 0..session_count {
+            sessions.push(VtSession::with_profile(
+                &config,
+                pixel_format,
+                allow_reordering,
+                max_keyframe_interval,
+                h264_profile,
+            )?);
+        }
+        let pool = ApplePixelPool::new(config.size)?;
+        let pool_420v = OnceLock::new();
+        if pixel_format == ApplePixelFormat::Nv12 {
+            let _ = pool_420v.set(ApplePixelPool::new_420v(config.size).ok());
+        }
+
+        // SAFETY: startWriting is called once before any append or session.
+        if !unsafe { writer.startWriting() } {
+            return Err(writer_failure(&writer, "starting the passthrough writer"));
+        }
+        // SAFETY: called once at zero after startWriting.
+        unsafe { writer.startSessionAtSourceTime(CMTime::new(0, timescale)) };
+
+        Ok(Self {
+            config,
+            writer,
+            video,
+            sessions,
+            codec_type,
+            pool,
+            pool_420v,
+            audio,
+            timescale,
+            duration,
+            cancel: AppleCancel::default(),
+            gop_frames,
+            frames_submitted: 0,
+            samples_appended: 0,
+            active_chunk: 0,
+            next_chunk_to_open: 0,
+            last_params: None,
+            pskip_state: None,
+            finished: false,
+            video_finished: false,
+        })
+    }
+
+    pub fn config(&self) -> &EncoderConfig {
+        &self.config
+    }
+
+    pub fn codec_type(&self) -> CMVideoCodecType {
+        self.codec_type
+    }
+
+    pub fn timescale(&self) -> i32 {
+        self.timescale
+    }
+
+    pub fn frame_duration(&self) -> CMTime {
+        self.duration
+    }
+
+    pub fn last_encoded_params(&self) -> Option<&VtEncodedParams> {
+        self.last_params.as_ref()
+    }
+
+    pub fn session_count(&self) -> usize {
+        self.sessions.len()
+    }
+
+    pub fn zero_copy_pool(&self) -> Option<ApplePixelPool> {
+        Some(self.pool.clone())
+    }
+
+    pub fn zero_copy_420v_pool(&self) -> Option<ApplePixelPool> {
+        if !(self.config.size.width.is_multiple_of(2) && self.config.size.height.is_multiple_of(2)) {
+            return None;
+        }
+        self.pool_420v.get_or_init(|| ApplePixelPool::new_420v(self.config.size).ok()).clone()
+    }
+
+    pub fn append_compressed_sample(&mut self, sample: &CMSampleBuffer) -> Result<(), MediaError> {
+        if self.finished {
+            return Err(MediaError::writer("the encoder is already finishing"));
+        }
+        guarded("appending a compressed sample", || self.append_sample_body(sample))
+    }
+
+    pub fn append_pskip_if_supported(&mut self, frame_index: u64) -> Result<bool, MediaError> {
+        if self.finished {
+            return Err(MediaError::writer("the encoder is already finishing"));
+        }
+        guarded("appending a synthesized P_SKIP frame", || self.append_pskip_body(frame_index))
+    }
+
+    fn append_pskip_body(&mut self, frame_index: u64) -> Result<bool, MediaError> {
+        if self.codec_type != kCMVideoCodecType_H264 {
+            return Ok(false);
+        }
+        self.drain_active_ready()?;
+        let (format_desc, last_dts) = match self.last_params.as_ref() {
+            Some(params) => (params.format_description.clone(), params.last_dts),
+            None => return Ok(false),
+        };
+        let Some(slice_params) = extract_h264_slice_params(&format_desc) else {
+            return Ok(false);
+        };
+        let pts = frame_time(self.config.fps, self.timescale, frame_index)?;
+        if let Some(prev) = last_dts {
+            // SAFETY: CMTime::compare only compares values.
+            if cmtime_is_numeric(prev) && unsafe { pts.compare(prev) } < 0 {
+                return Ok(false);
+            }
+        }
+        let Some(state) = self.pskip_state else {
+            return Ok(false);
+        };
+        let nalu = synthesize_avc_pskip_nalu(&slice_params, state.next_frame_num, state.next_poc_lsb);
+        let sample = build_avcc_sample_buffer(&nalu, &format_desc, pts, self.duration)?;
+        self.append_sample_body_inner(&sample, false)?;
+        if slice_params.pic_order_cnt_type == 0 {
+            let max_poc_lsb = 1u32 << slice_params.log2_max_pic_order_cnt_lsb;
+            self.pskip_state = Some(H264PskipState {
+                next_frame_num: state.next_frame_num,
+                next_poc_lsb: (state.next_poc_lsb + 2) % max_poc_lsb,
+            });
+        }
+        self.frames_submitted += 1;
+        Ok(true)
+    }
+
+    fn append_sample_body(&mut self, sample: &CMSampleBuffer) -> Result<(), MediaError> {
+        self.append_sample_body_inner(sample, true)
+    }
+
+    fn append_sample_body_inner(&mut self, sample: &CMSampleBuffer, track_slice: bool) -> Result<(), MediaError> {
+        // SAFETY: reads metadata from a live CMSampleBuffer.
+        let pts = unsafe { sample.presentation_time_stamp() };
+        let dts = unsafe { sample.decode_time_stamp() };
+        let order_ts = if cmtime_is_numeric(dts) { dts } else { pts };
+        if let Some(prev) = self.last_params.as_ref().and_then(|p| p.last_dts)
+            && cmtime_is_numeric(order_ts)
+            && cmtime_is_numeric(prev)
+            // SAFETY: CMTime::compare only compares values.
+            && unsafe { order_ts.compare(prev) } < 0
+        {
+            return Err(MediaError::native("compressed sample DTS stepped backward"));
+        }
+        let mut quiet_since = Instant::now();
+        loop {
+            self.check_running("waiting for the passthrough video input")?;
+            let progressed = self.feed_audio()?;
+            // SAFETY: reads the video input's readiness.
+            if unsafe { self.video.isReadyForMoreMediaData() } {
+                // SAFETY: writer is writing and input is ready; appendSampleBuffer retains the sample.
+                if !unsafe { self.video.appendSampleBuffer(sample) } {
+                    return Err(writer_failure(&self.writer, "appending a compressed video sample"));
+                }
+                if let Some(desc) = unsafe { sample.format_description() } {
+                    self.last_params = Some(VtEncodedParams {
+                        codec_type: self.codec_type,
+                        format_description: desc,
+                        last_pts: cmtime_is_numeric(pts).then_some(pts),
+                        last_dts: cmtime_is_numeric(order_ts).then_some(order_ts),
+                    });
+                } else if let Some(params) = self.last_params.as_mut() {
+                    if cmtime_is_numeric(pts) {
+                        params.last_pts = Some(pts);
+                    }
+                    if cmtime_is_numeric(order_ts) {
+                        params.last_dts = Some(order_ts);
+                    }
+                }
+                if track_slice && self.codec_type == kCMVideoCodecType_H264 {
+                    self.pskip_state = self
+                        .last_params
+                        .as_ref()
+                        .and_then(|p| extract_h264_slice_params(&p.format_description))
+                        .and_then(|sp| {
+                            read_sample_buffer_bytes(sample).and_then(|bytes| parse_avcc_slice_header(&bytes, &sp))
+                        });
+                }
+                self.samples_appended += 1;
+                return Ok(());
+            }
+            if progressed {
+                quiet_since = Instant::now();
+            } else {
+                check_stall(quiet_since, "a compressed video sample")?;
+                thread::sleep(POLL);
+            }
+        }
+    }
+
+    pub fn write_frame(&mut self, frame: &Frame) -> Result<(), MediaError> {
+        if self.finished {
+            return Err(MediaError::writer("the encoder is already finishing"));
+        }
+        if self.frames_submitted >= self.config.frames {
+            return Err(MediaError::writer(format!(
+                "frame {} exceeds the configured {} frames",
+                self.frames_submitted, self.config.frames
+            )));
+        }
+        if frame.size() != self.config.size {
+            return Err(MediaError::invalid_frame(format!("frame is {}, expected {}", frame.size(), self.config.size)));
+        }
+        let index = self.frames_submitted;
+        let pts = frame_time(self.config.fps, self.timescale, index)?;
+        guarded("writing a passthrough video frame", || self.write_frame_body(frame, index, pts))?;
+        self.frames_submitted += 1;
+        Ok(())
+    }
+
+    fn write_frame_body(&mut self, frame: &Frame, index: u64, pts: CMTime) -> Result<(), MediaError> {
+        self.check_running("encoding a video frame")?;
+        let count = self.sessions.len() as u64;
+        let (chunk_idx, force_keyframe) = match self.gop_frames {
+            Some(gop) if count > 1 => (index / gop, index.is_multiple_of(gop)),
+            _ => (0, index == 0),
+        };
+        if count > 1 && chunk_idx >= self.next_chunk_to_open {
+            if chunk_idx >= self.active_chunk + count {
+                self.flush_active_chunk()?;
+            }
+            self.next_chunk_to_open = chunk_idx + 1;
+        }
+        let worker = (chunk_idx % count) as usize;
+        let buffer = match frame.apple_pixel_buffer() {
+            Some(painted) => painted.0.clone(),
+            None => {
+                let buffer = self.pool.checkout()?.0;
+                {
+                    let lock = PixelLock::new(&buffer, CVPixelBufferLockFlags(0))?;
+                    fill(&lock, frame, Alpha::Opaque)?;
+                }
+                buffer
+            }
+        };
+        attach_tags(&buffer, Alpha::Opaque);
+        self.sessions[worker].encode(&buffer, pts, self.duration, force_keyframe)?;
+        self.drain_active_ready()?;
+        Ok(())
+    }
+
+    fn drain_active_ready(&mut self) -> Result<(), MediaError> {
+        let worker = (self.active_chunk as usize) % self.sessions.len();
+        let ready = self.sessions[worker].drain_ready()?;
+        for sample in ready {
+            self.append_sample_body(&sample.0)?;
+        }
+        Ok(())
+    }
+
+    fn flush_active_chunk(&mut self) -> Result<(), MediaError> {
+        let worker = (self.active_chunk as usize) % self.sessions.len();
+        let samples = self.sessions[worker].complete_all()?;
+        for sample in samples {
+            self.append_sample_body(&sample.0)?;
+        }
+        self.active_chunk += 1;
+        Ok(())
+    }
+
+    fn feed_audio(&mut self) -> Result<bool, MediaError> {
+        match self.audio.as_mut() {
+            Some(feed) => feed.feed(&self.writer),
+            None => Ok(false),
+        }
+    }
+
+    pub fn finish(mut self) -> Result<EncodeSummary, MediaError> {
+        guarded("finishing the passthrough video", || self.finish_body())?;
+        let bytes = std::fs::metadata(&self.config.output)
+            .map_err(|error| MediaError::io(format!("stat {}", self.config.output.display()), error))?
+            .len();
+        Ok(EncodeSummary {
+            output: self.config.output.clone(),
+            frames: self.samples_appended,
+            duration_s: self.config.duration_s(),
+            bytes,
+        })
+    }
+
+    fn finish_body(&mut self) -> Result<(), MediaError> {
+        self.check_running("finishing the passthrough video")?;
+        if self.frames_submitted != self.config.frames {
+            self.abandon();
+            return Err(MediaError::writer(format!(
+                "the encoder received {} of {} frames",
+                self.frames_submitted, self.config.frames
+            )));
+        }
+        let target_chunks = if self.sessions.len() > 1 { self.next_chunk_to_open } else { self.active_chunk + 1 };
+        while self.active_chunk < target_chunks {
+            self.flush_active_chunk()?;
+        }
+        for session in &mut self.sessions {
+            session.invalidate();
+        }
+        self.mark_video_finished()?;
+        self.drain_audio()?;
+        self.finished = true;
+        finish_writer(&self.writer, &self.config.output, &self.cancel)
+    }
+
+    fn mark_video_finished(&mut self) -> Result<(), MediaError> {
+        if self.video_finished {
+            return Ok(());
+        }
+        self.check_running("finishing the passthrough video input")?;
+        self.video_finished = true;
+        // SAFETY: writer is writing and input is marked once.
+        unsafe { self.video.markAsFinished() };
+        Ok(())
+    }
+
+    fn drain_audio(&mut self) -> Result<(), MediaError> {
+        let mut quiet_since = Instant::now();
+        while !self.audio.as_ref().is_none_or(audio::AudioFeed::is_done) {
+            self.check_running("writing the audio")?;
+            let progressed = autoreleasepool(|_| self.feed_audio())?;
+            if progressed {
+                quiet_since = Instant::now();
+            } else {
+                check_stall(quiet_since, "the audio")?;
+                thread::sleep(POLL);
+            }
+        }
+        Ok(())
+    }
+
+    fn check_running(&mut self, context: &str) -> Result<(), MediaError> {
+        if self.cancel.is_cancelled() {
+            self.abandon();
+            return Err(MediaError::writer("the encode was cancelled"));
+        }
+        // SAFETY: reads writer state on the owning thread.
+        if unsafe { self.writer.status() } != AVAssetWriterStatus::Writing {
+            let error = writer_failure(&self.writer, context);
+            self.abandon();
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn abandon(&mut self) {
+        if self.finished {
+            return;
+        }
+        self.finished = true;
+        for session in &mut self.sessions {
+            session.invalidate();
+        }
+        // SAFETY: reads writer state and cancels only while writing.
+        if unsafe { self.writer.status() } == AVAssetWriterStatus::Writing {
+            unsafe { self.writer.cancelWriting() };
+        }
+    }
+}
+
+impl Drop for VtPassthroughEncoder {
+    fn drop(&mut self) {
+        let _ = guarded("closing the passthrough encoder", || {
+            self.abandon();
+            Ok(())
+        });
+    }
 }
 
 // why: AVFoundation's default scale of 600 rounds 1001/30000 s, so ours is a multiple of the numerator.
@@ -561,7 +1931,26 @@ fn quality_for_crf(crf: u8) -> f32 {
     (1.0 - f32::from(crf) / 51.0).clamp(0.0, 1.0)
 }
 
-fn pixel_attributes(width: u32, height: u32) -> Retained<NSDictionary<NSString, AnyObject>> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ApplePixelFormat {
+    Bgra32,
+    Nv12,
+}
+
+impl ApplePixelFormat {
+    fn os_type(self) -> u32 {
+        match self {
+            Self::Bgra32 => kCVPixelFormatType_32BGRA,
+            Self::Nv12 => kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+        }
+    }
+
+    pub fn is_420v(self) -> bool {
+        matches!(self, Self::Nv12)
+    }
+}
+
+fn pixel_attributes(width: u32, height: u32, format: ApplePixelFormat) -> Retained<NSDictionary<NSString, AnyObject>> {
     // SAFETY: reads CoreVideo's key constants, which are initialised when the framework loads.
     let (format_key, width_key, height_key, surfaces_key, metal_key) = unsafe {
         (
@@ -579,7 +1968,7 @@ fn pixel_attributes(width: u32, height: u32) -> Retained<NSDictionary<NSString, 
     // why: an empty dictionary is how CoreVideo is asked for IOSurface-backed buffers.
     let surfaces = NSDictionary::<NSString, AnyObject>::from_retained_objects::<NSString>(&[], &[]);
     dictionary(vec![
-        (key(format_key), number(NSNumber::numberWithUnsignedInt(kCVPixelFormatType_32BGRA))),
+        (key(format_key), number(NSNumber::numberWithUnsignedInt(format.os_type()))),
         (key(width_key), number(NSNumber::numberWithUnsignedInt(width))),
         (key(height_key), number(NSNumber::numberWithUnsignedInt(height))),
         (key(surfaces_key), object(&*surfaces)),
@@ -682,7 +2071,10 @@ impl Drop for PixelLock<'_> {
 }
 
 #[derive(Clone)]
-pub struct ApplePixelPool(CFRetained<CVPixelBufferPool>);
+pub struct ApplePixelPool {
+    pool: CFRetained<CVPixelBufferPool>,
+    format: ApplePixelFormat,
+}
 
 // SAFETY: CoreVideo pools are thread-safe CF objects; any thread may create buffers from one.
 unsafe impl Send for ApplePixelPool {}
@@ -691,8 +2083,22 @@ unsafe impl Sync for ApplePixelPool {}
 
 impl ApplePixelPool {
     // why: AVFoundation can free the pool its adaptor offers on another thread while that pool is being read.
-    fn new(size: FrameSize) -> Result<Self, MediaError> {
-        let attributes = pixel_attributes(size.width, size.height);
+    pub fn new(size: FrameSize) -> Result<Self, MediaError> {
+        Self::with_format(size, ApplePixelFormat::Bgra32)
+    }
+
+    pub fn new_420v(size: FrameSize) -> Result<Self, MediaError> {
+        if !(size.width.is_multiple_of(2) && size.height.is_multiple_of(2)) {
+            return Err(MediaError::invalid_frame(format!("420v needs an even width and height, got {size}")));
+        }
+        Self::with_format(size, ApplePixelFormat::Nv12)
+    }
+
+    pub fn with_format(size: FrameSize, format: ApplePixelFormat) -> Result<Self, MediaError> {
+        if format.is_420v() && !(size.width.is_multiple_of(2) && size.height.is_multiple_of(2)) {
+            return Err(MediaError::invalid_frame(format!("420v needs an even width and height, got {size}")));
+        }
+        let attributes = pixel_attributes(size.width, size.height, format);
         // SAFETY: NSDictionary and CFDictionary are toll-free bridged, and the dictionary outlives the call.
         let attributes = unsafe { &*core::ptr::from_ref(&*attributes).cast::<CFDictionary>() };
         let mut created: *mut CVPixelBufferPool = std::ptr::null_mut();
@@ -702,11 +2108,19 @@ impl ApplePixelPool {
             return Err(MediaError::native(format!("CVPixelBufferPoolCreate returned {status}")));
         };
         // SAFETY: a pool created above with a +1 retain count, which CFRetained takes over.
-        Ok(Self(unsafe { CFRetained::from_raw(pool) }))
+        Ok(Self { pool: unsafe { CFRetained::from_raw(pool) }, format })
+    }
+
+    pub fn format(&self) -> ApplePixelFormat {
+        self.format
+    }
+
+    pub fn is_420v(&self) -> bool {
+        self.format.is_420v()
     }
 
     pub fn checkout(&self) -> Result<ApplePixelBuffer, MediaError> {
-        new_pixel_buffer(&self.0).map(ApplePixelBuffer)
+        new_pixel_buffer(&self.pool).map(ApplePixelBuffer)
     }
 }
 
@@ -723,11 +2137,49 @@ impl ApplePixelBuffer {
         CVPixelBufferGetIOSurface(Some(&self.0))
     }
 
+    pub fn plane_io_surface(&self, plane: usize) -> Option<CFRetained<IOSurfaceRef>> {
+        let count = self.plane_count();
+        if (count == 0 && plane == 0) || plane < count { self.io_surface() } else { None }
+    }
+
+    pub fn pixel_format(&self) -> u32 {
+        CVPixelBufferGetPixelFormatType(&self.0)
+    }
+
+    pub fn format(&self) -> Option<ApplePixelFormat> {
+        match self.pixel_format() {
+            format if format == kCVPixelFormatType_32BGRA => Some(ApplePixelFormat::Bgra32),
+            format if format == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange => Some(ApplePixelFormat::Nv12),
+            _ => None,
+        }
+    }
+
+    pub fn is_420v(&self) -> bool {
+        self.pixel_format() == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+    }
+
+    pub fn plane_count(&self) -> usize {
+        CVPixelBufferGetPlaneCount(&self.0)
+    }
+
+    pub fn plane_size(&self, plane: usize) -> Option<FrameSize> {
+        if plane >= self.plane_count() {
+            return None;
+        }
+        Some(FrameSize::new(
+            CVPixelBufferGetWidthOfPlane(&self.0, plane) as u32,
+            CVPixelBufferGetHeightOfPlane(&self.0, plane) as u32,
+        ))
+    }
+
     pub fn size(&self) -> FrameSize {
         FrameSize::new(CVPixelBufferGetWidth(&self.0) as u32, CVPixelBufferGetHeight(&self.0) as u32)
     }
 
     pub(crate) fn straight_rgba(&self) -> Result<Vec<u8>, MediaError> {
+        if self.is_420v() {
+            return Err(MediaError::native("cannot read straight RGBA directly from a 420v biplanar pixel buffer"));
+        }
         let lock = PixelLock::new(&self.0, CVPixelBufferLockFlags::ReadOnly)?;
         let (width, height) = (CVPixelBufferGetWidth(lock.buffer), CVPixelBufferGetHeight(lock.buffer));
         let stride = CVPixelBufferGetBytesPerRow(lock.buffer);
@@ -742,6 +2194,38 @@ impl ApplePixelBuffer {
             straight_from_premultiplied_bgra(source, target);
         }
         Ok(rgba)
+    }
+
+    pub(crate) fn nv12_bytes(&self) -> Result<Vec<u8>, MediaError> {
+        if !self.is_420v() {
+            return Err(MediaError::native("cannot read NV12 planes from a non-420v pixel buffer"));
+        }
+        let lock = PixelLock::new(&self.0, CVPixelBufferLockFlags::ReadOnly)?;
+        let (width, height) = (CVPixelBufferGetWidth(lock.buffer), CVPixelBufferGetHeight(lock.buffer));
+        if !(width.is_multiple_of(2) && height.is_multiple_of(2)) || CVPixelBufferGetPlaneCount(lock.buffer) < 2 {
+            return Err(MediaError::native("the 420v pixel buffer is missing its Y or UV plane"));
+        }
+        let y_stride = CVPixelBufferGetBytesPerRowOfPlane(lock.buffer, 0);
+        let uv_stride = CVPixelBufferGetBytesPerRowOfPlane(lock.buffer, 1);
+        let y_base = CVPixelBufferGetBaseAddressOfPlane(lock.buffer, 0);
+        let uv_base = CVPixelBufferGetBaseAddressOfPlane(lock.buffer, 1);
+        if y_base.is_null() || uv_base.is_null() || y_stride < width || uv_stride < width {
+            return Err(MediaError::native("the 420v pixel buffer has no readable planes"));
+        }
+        let uv_height = height / 2;
+        let y_len = width * height;
+        let mut nv12 = vec![0u8; y_len + width * uv_height];
+        for (row, target) in nv12[..y_len].chunks_exact_mut(width).enumerate() {
+            // SAFETY: the buffer is locked, so `y_base` is valid for `height` rows of `y_stride` bytes.
+            let source = unsafe { std::slice::from_raw_parts(y_base.cast::<u8>().add(row * y_stride), width) };
+            target.copy_from_slice(source);
+        }
+        for (row, target) in nv12[y_len..].chunks_exact_mut(width).enumerate() {
+            // SAFETY: the buffer is locked, so `uv_base` is valid for `uv_height` rows of `uv_stride` bytes.
+            let source = unsafe { std::slice::from_raw_parts(uv_base.cast::<u8>().add(row * uv_stride), width) };
+            target.copy_from_slice(source);
+        }
+        Ok(nv12)
     }
 }
 
@@ -1190,5 +2674,283 @@ mod tests {
         );
         let encoder = AppleEncoder::new(config).unwrap();
         assert!(encoder.zero_copy_pool().is_none());
+        assert!(encoder.zero_copy_420v_pool().is_none());
+    }
+
+    #[test]
+    fn nv12_420v_pool_creates_biplanar_iosurface_buffers() {
+        let size = FrameSize::new(64, 48);
+        assert!(ApplePixelPool::new_420v(FrameSize::new(63, 48)).is_err());
+        assert!(ApplePixelPool::new_420v(FrameSize::new(64, 47)).is_err());
+        let pool = ApplePixelPool::new_420v(size).unwrap();
+        assert_eq!(pool.format(), ApplePixelFormat::Nv12);
+        assert!(pool.is_420v());
+        let buffer = pool.checkout().unwrap();
+        assert!(buffer.is_420v());
+        assert_eq!(buffer.format(), Some(ApplePixelFormat::Nv12));
+        assert_eq!(buffer.pixel_format(), kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
+        assert_eq!(buffer.size(), size);
+        assert_eq!(buffer.plane_count(), 2);
+        assert_eq!(buffer.plane_size(0), Some(FrameSize::new(64, 48)));
+        assert_eq!(buffer.plane_size(1), Some(FrameSize::new(32, 24)));
+        assert_eq!(buffer.plane_size(2), None);
+        assert!(buffer.io_surface().is_some());
+        assert!(buffer.plane_io_surface(0).is_some());
+        assert!(buffer.plane_io_surface(1).is_some());
+        assert!(buffer.plane_io_surface(2).is_none());
+        assert!(buffer.straight_rgba().is_err());
+        assert_eq!(buffer.nv12_bytes().unwrap().len(), size.pixel_count() * 3 / 2);
+    }
+
+    #[test]
+    fn nv12_420v_frame_from_pool_reads_planes_and_appends_to_h264() {
+        if !crate::ffmpeg_installed() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let size = FrameSize::new(64, 48);
+        let output = dir.path().join("zero-copy-420v.mp4");
+        let config = EncoderConfig::new(&output, size, Fps::new(30, 1), 6, Codec::H264);
+        let mut encoder = AppleEncoder::new(config).unwrap();
+        let bgra_pool = encoder.zero_copy_pool().expect("an opaque codec lends its 32BGRA pool");
+        assert!(!bgra_pool.is_420v());
+        let pool = encoder.zero_copy_420v_pool().expect("an even opaque codec lends its 420v pool");
+        assert!(pool.is_420v());
+        let (width, height) = (size.width as usize, size.height as usize);
+        for index in 0..6u8 {
+            let y_val = 16u8.saturating_add(index * 30);
+            let u_val = 128u8.wrapping_add(index * 10);
+            let v_val = 128u8.wrapping_sub(index * 10);
+            let buffer = pool.checkout().unwrap();
+            {
+                let lock = PixelLock::new(&buffer.0, CVPixelBufferLockFlags(0)).unwrap();
+                let y_stride = CVPixelBufferGetBytesPerRowOfPlane(lock.buffer, 0);
+                let uv_stride = CVPixelBufferGetBytesPerRowOfPlane(lock.buffer, 1);
+                let y_base = CVPixelBufferGetBaseAddressOfPlane(lock.buffer, 0).cast::<u8>();
+                let uv_base = CVPixelBufferGetBaseAddressOfPlane(lock.buffer, 1).cast::<u8>();
+                for row in 0..height {
+                    // SAFETY: the buffer is locked for writing and `y_stride >= width`.
+                    let dst = unsafe { std::slice::from_raw_parts_mut(y_base.add(row * y_stride), width) };
+                    dst.fill(y_val);
+                }
+                for row in 0..(height / 2) {
+                    // SAFETY: the buffer is locked for writing and `uv_stride >= width`.
+                    let dst = unsafe { std::slice::from_raw_parts_mut(uv_base.add(row * uv_stride), width) };
+                    for pair in dst.as_chunks_mut::<2>().0 {
+                        *pair = [u_val, v_val];
+                    }
+                }
+            }
+            let frame = Frame::from_apple_pixel_buffer(buffer);
+            assert_eq!(frame.layout(), crate::FrameLayout::Nv12);
+            assert_eq!(frame.byte_len(), width * height * 3 / 2);
+            let data = frame.data();
+            assert!(data[..width * height].iter().all(|&b| b == y_val));
+            assert!(data[width * height..].as_chunks::<2>().0.iter().all(|&p| p == [u_val, v_val]));
+            encoder.write_frame(&frame).unwrap();
+        }
+        encoder.finish().unwrap();
+        let info = crate::probe(&output).unwrap();
+        assert_eq!(info.codec, "h264");
+        assert_eq!(info.frames, 6);
+    }
+
+    fn fill_nv12_solid(pool: &ApplePixelPool, size: FrameSize, y: u8, u: u8, v: u8) -> ApplePixelBuffer {
+        let (width, height) = (size.width as usize, size.height as usize);
+        let buffer = pool.checkout().unwrap();
+        {
+            let lock = PixelLock::new(&buffer.0, CVPixelBufferLockFlags(0)).unwrap();
+            let y_stride = CVPixelBufferGetBytesPerRowOfPlane(lock.buffer, 0);
+            let uv_stride = CVPixelBufferGetBytesPerRowOfPlane(lock.buffer, 1);
+            let y_base = CVPixelBufferGetBaseAddressOfPlane(lock.buffer, 0).cast::<u8>();
+            let uv_base = CVPixelBufferGetBaseAddressOfPlane(lock.buffer, 1).cast::<u8>();
+            for row in 0..height {
+                // SAFETY: the buffer is locked for writing and `y_stride >= width`.
+                let dst = unsafe { std::slice::from_raw_parts_mut(y_base.add(row * y_stride), width) };
+                dst.fill(y);
+            }
+            for row in 0..(height / 2) {
+                // SAFETY: the buffer is locked for writing and `uv_stride >= width`.
+                let dst = unsafe { std::slice::from_raw_parts_mut(uv_base.add(row * uv_stride), width) };
+                for pair in dst.as_chunks_mut::<2>().0 {
+                    *pair = [u, v];
+                }
+            }
+        }
+        buffer
+    }
+
+    #[test]
+    fn vt_passthrough_encodes_420v_buffers_to_mp4() {
+        if !crate::ffmpeg_installed() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let size = FrameSize::new(64, 48);
+        let output = dir.path().join("vt-passthrough.mp4");
+        let config = EncoderConfig::new(&output, size, Fps::new(30, 1), 10, Codec::H264);
+        assert!(VtPassthroughEncoder::supports(&config));
+        let mut encoder = VtPassthroughEncoder::new(config).unwrap();
+        assert_eq!(encoder.session_count(), 1);
+        assert_eq!(encoder.codec_type(), kCMVideoCodecType_H264);
+        let pool = encoder.zero_copy_420v_pool().expect("even H.264 lends a 420v pool");
+        for index in 0..10u8 {
+            let buffer = fill_nv12_solid(&pool, size, 16u8.saturating_add(index * 20), 128, 128);
+            let frame = Frame::from_apple_pixel_buffer(buffer);
+            encoder.write_frame(&frame).unwrap();
+        }
+        let summary = encoder.finish().unwrap();
+        assert_eq!(summary.frames, 10);
+        let info = crate::probe(&output).unwrap();
+        assert_eq!(info.codec, "h264");
+        assert_eq!(info.frames, 10);
+    }
+
+    #[test]
+    fn vt_dual_session_preserves_frame_order_and_count() {
+        if !crate::ffmpeg_installed() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let size = FrameSize::new(64, 48);
+        let output = dir.path().join("vt-dual.mp4");
+        let config = EncoderConfig::new(&output, size, Fps::new(30, 1), 18, Codec::H264);
+        let mut encoder = VtPassthroughEncoder::new_dual(config, 4).unwrap();
+        assert_eq!(encoder.session_count(), 2);
+        let pool = encoder.zero_copy_420v_pool().expect("even H.264 lends a 420v pool");
+        for index in 0..18u8 {
+            let buffer = fill_nv12_solid(&pool, size, 20u8.saturating_add(index * 12), 120, 136);
+            let frame = Frame::from_apple_pixel_buffer(buffer);
+            encoder.write_frame(&frame).unwrap();
+        }
+        assert!(encoder.last_encoded_params().is_some());
+        let summary = encoder.finish().unwrap();
+        assert_eq!(summary.frames, 18);
+        let info = crate::probe(&output).unwrap();
+        assert_eq!(info.codec, "h264");
+        assert_eq!(info.frames, 18);
+    }
+
+    #[test]
+    fn h264_pskip_bitstream_parses_baseline_sps_pps_and_synthesizes_nalu() {
+        let mut sps_writer = BitWriter::new();
+        sps_writer.write_bits(66, 8);
+        sps_writer.write_bits(0xC0, 8);
+        sps_writer.write_bits(30, 8);
+        sps_writer.write_ue(0);
+        sps_writer.write_ue(0);
+        sps_writer.write_ue(0);
+        sps_writer.write_ue(0);
+        sps_writer.write_ue(1);
+        sps_writer.write_bit(0);
+        sps_writer.write_ue(3);
+        sps_writer.write_ue(2);
+        sps_writer.write_bit(1);
+        let sps_ebsp = insert_emulation_prevention(&sps_writer.into_rbsp());
+        let mut sps = vec![0x67];
+        sps.extend_from_slice(&sps_ebsp);
+
+        let mut pps_writer = BitWriter::new();
+        pps_writer.write_ue(0);
+        pps_writer.write_ue(0);
+        pps_writer.write_bit(0);
+        pps_writer.write_bit(0);
+        pps_writer.write_ue(0);
+        pps_writer.write_ue(0);
+        pps_writer.write_ue(0);
+        pps_writer.write_bit(0);
+        pps_writer.write_bits(0, 2);
+        pps_writer.write_se(0);
+        pps_writer.write_se(0);
+        pps_writer.write_se(0);
+        pps_writer.write_bit(1);
+        pps_writer.write_bit(0);
+        pps_writer.write_bit(0);
+        let pps_ebsp = insert_emulation_prevention(&pps_writer.into_rbsp());
+        let mut pps = vec![0x68];
+        pps.extend_from_slice(&pps_ebsp);
+
+        let params = parse_h264_sps_pps(&sps, &pps, 4).expect("baseline CAVLC SPS/PPS parses");
+        assert_eq!(params.sps_id, 0);
+        assert_eq!(params.pps_id, 0);
+        assert_eq!(params.log2_max_frame_num, 4);
+        assert_eq!(params.pic_order_cnt_type, 0);
+        assert_eq!(params.log2_max_pic_order_cnt_lsb, 4);
+        assert_eq!(params.total_mbs, 12);
+        assert!(params.deblocking_filter_control_present);
+
+        let nalu = synthesize_avc_pskip_nalu(&params, 1, 2);
+        assert_eq!(nalu[0], 0x01);
+        let rbsp = strip_emulation_prevention(&nalu[1..]);
+        let mut reader = BitReader::new(&rbsp);
+        assert_eq!(reader.read_ue(), Some(0));
+        assert_eq!(reader.read_ue(), Some(0));
+        assert_eq!(reader.read_ue(), Some(0));
+        assert_eq!(reader.read_bits(4), Some(1));
+        assert_eq!(reader.read_bits(4), Some(2));
+        assert_eq!(reader.read_bit(), Some(0));
+        assert_eq!(reader.read_bit(), Some(0));
+        assert_eq!(reader.read_se(), Some(0));
+        assert_eq!(reader.read_ue(), Some(0));
+        assert_eq!(reader.read_se(), Some(0));
+        assert_eq!(reader.read_se(), Some(0));
+        assert_eq!(reader.read_ue(), Some(12));
+        assert_eq!(reader.read_bit(), Some(1));
+
+        let mut cabac_pps_writer = BitWriter::new();
+        cabac_pps_writer.write_ue(0);
+        cabac_pps_writer.write_ue(0);
+        cabac_pps_writer.write_bit(1);
+        let cabac_ebsp = insert_emulation_prevention(&cabac_pps_writer.into_rbsp());
+        let mut cabac_pps = vec![0x68];
+        cabac_pps.extend_from_slice(&cabac_ebsp);
+        assert!(parse_h264_sps_pps(&sps, &cabac_pps, 4).is_none());
+    }
+
+    #[test]
+    fn vt_pskip_falls_back_without_prior_frame_and_on_cabac_high_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let size = FrameSize::new(64, 48);
+        let output = dir.path().join("vt-pskip-fallback.mp4");
+        let config = EncoderConfig::new(&output, size, Fps::new(30, 1), 2, Codec::H264);
+        let mut encoder = VtPassthroughEncoder::new(config).unwrap();
+        assert!(!encoder.append_pskip_if_supported(0).unwrap());
+        let pool = encoder.zero_copy_420v_pool().unwrap();
+        let frame = Frame::from_apple_pixel_buffer(fill_nv12_solid(&pool, size, 128, 128, 128));
+        encoder.write_frame(&frame).unwrap();
+        encoder.flush_active_chunk().unwrap();
+        let fell_back = !encoder.append_pskip_if_supported(1).unwrap();
+        assert!(fell_back);
+        encoder.write_frame(&frame).unwrap();
+        let summary = encoder.finish().unwrap();
+        assert_eq!(summary.frames, 2);
+    }
+
+    #[test]
+    fn vt_pskip_synthesizes_decodable_baseline_duplicate_frames() {
+        if !crate::ffmpeg_installed() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let size = FrameSize::new(64, 48);
+        let output = dir.path().join("vt-pskip-baseline.mp4");
+        let config = EncoderConfig::new(&output, size, Fps::new(30, 1), 3, Codec::H264);
+        // SAFETY: kVTProfileLevel_H264_Baseline_AutoLevel is a live static CFString on macOS.
+        let baseline = unsafe { objc2_video_toolbox::kVTProfileLevel_H264_Baseline_AutoLevel };
+        let mut encoder = guarded("opening baseline passthrough encoder", || {
+            VtPassthroughEncoder::open(config, 1, None, Some(baseline))
+        })
+        .unwrap();
+        let pool = encoder.zero_copy_420v_pool().unwrap();
+        let frame = Frame::from_apple_pixel_buffer(fill_nv12_solid(&pool, size, 90, 110, 150));
+        encoder.write_frame(&frame).unwrap();
+        encoder.flush_active_chunk().unwrap();
+        assert!(encoder.append_pskip_if_supported(1).unwrap());
+        assert!(encoder.append_pskip_if_supported(2).unwrap());
+        let summary = encoder.finish().unwrap();
+        assert_eq!(summary.frames, 3);
+        let info = crate::probe(&output).unwrap();
+        assert_eq!(info.codec, "h264");
+        assert_eq!(info.frames, 3);
     }
 }

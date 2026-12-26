@@ -1,10 +1,11 @@
 use std::{
+    any::Any,
     borrow::Cow,
     collections::{BTreeMap, VecDeque},
     f32::consts::FRAC_PI_2,
     path::Path,
     path::PathBuf,
-    sync::{Arc, Once, Weak},
+    sync::{Arc, Mutex, Once, PoisonError, Weak},
 };
 
 use nsh_core::shader::ShaderInput;
@@ -44,7 +45,7 @@ use crate::{
     gpu_yuv,
     hash::Fnv,
     images::{Asset, ImageStore, Key},
-    layer_cache::{self, Cached, LayerCache, Placement},
+    layer_cache::{self, Cached, LayerCache, Placement, SharedCached, SharedLayerCache, SharedPixels},
     text::{ParagraphSpec, TextStroke, align_fraction, paragraph_from_spec},
 };
 
@@ -82,7 +83,82 @@ struct PrefixSnapshot {
     state_indices: Vec<usize>,
 }
 
-#[derive(Clone, Copy)]
+pub(crate) struct SharedPrefixSnapshot {
+    key: PrefixKey,
+    items: Arc<Vec<DisplayItem>>,
+    pixels: SharedPixels,
+    skipped: usize,
+    open_saves: usize,
+    state_indices: Vec<usize>,
+}
+
+#[derive(Default)]
+struct SharedPrefixCacheInner {
+    snapshot: Option<Arc<SharedPrefixSnapshot>>,
+    retired: Vec<Arc<wgpu::Texture>>,
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct SharedPrefixCache {
+    inner: Arc<Mutex<SharedPrefixCacheInner>>,
+}
+
+impl SharedPrefixCache {
+    fn get(
+        &self,
+        width: i32,
+        height: i32,
+        alpha_premul: bool,
+        background: scene::Rgba,
+        pixel_ratio_bits: u32,
+        font_version: u32,
+        items: &[DisplayItem],
+    ) -> Option<Arc<SharedPrefixSnapshot>> {
+        let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let snapshot = inner.snapshot.as_ref()?;
+        let key = &snapshot.key;
+        let matches = key.width == width
+            && key.height == height
+            && key.alpha_premul == alpha_premul
+            && key.background == background
+            && key.pixel_ratio_bits == pixel_ratio_bits
+            && key.font_version == font_version
+            && items.len() >= key.prefix_len
+            && items[..key.prefix_len].iter().zip(snapshot.items.iter()).all(|(a, b)| display_item_eq(a, b));
+        matches.then(|| Arc::clone(snapshot))
+    }
+
+    fn set(&self, snapshot: Arc<SharedPrefixSnapshot>) {
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(previous) = inner.snapshot.replace(snapshot)
+            && Arc::strong_count(&previous) == 1
+            && let SharedPixels::Gpu { texture, .. } = &previous.pixels
+        {
+            inner.retired.push(Arc::clone(texture));
+        }
+    }
+
+    fn invalidate(&self) {
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(previous) = inner.snapshot.take()
+            && let SharedPixels::Gpu { texture, .. } = &previous.pixels
+        {
+            inner.retired.push(Arc::clone(texture));
+        }
+    }
+
+    fn take_retired(&self) -> Vec<Arc<wgpu::Texture>> {
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        std::mem::take(&mut inner.retired)
+    }
+}
+
+struct SharedCaches {
+    layers: SharedLayerCache,
+    prefix: SharedPrefixCache,
+}
+
+#[derive(Clone, Copy, PartialEq)]
 struct Place {
     x: f32,
     y: f32,
@@ -230,6 +306,8 @@ pub struct Painter {
     resident: HashMap<usize, wgpu::Texture>,
     from_pictures: VecDeque<FromPicture>,
     layers: LayerCache,
+    shared_layers: Option<SharedLayerCache>,
+    shared_prefix: Option<SharedPrefixCache>,
     layer_caching: bool,
     in_cached_layer: bool,
     blend_cacheable: Option<HashSet<u64>>,
@@ -279,6 +357,8 @@ impl Painter {
             resident: HashMap::default(),
             from_pictures: VecDeque::new(),
             layers: LayerCache::default(),
+            shared_layers: None,
+            shared_prefix: None,
             layer_caching: true,
             in_cached_layer: false,
             blend_cacheable: None,
@@ -307,6 +387,27 @@ impl Painter {
 
     pub fn set_skia_image_source(&mut self, source: Arc<dyn SkiaImageSource>) {
         self.skia_image_source = Some(source);
+    }
+
+    pub fn new_shared_caches() -> Arc<dyn Any + Send + Sync> {
+        Arc::new(SharedCaches { layers: SharedLayerCache::default(), prefix: SharedPrefixCache::default() })
+    }
+
+    pub fn attach_shared_caches(&mut self, caches: &Arc<dyn Any + Send + Sync>) {
+        if let Some(shared) = caches.downcast_ref::<SharedCaches>() {
+            self.shared_layers = Some(shared.layers.clone());
+            self.shared_prefix = Some(shared.prefix.clone());
+        }
+    }
+
+    pub fn invalidate_shared_caches(&mut self) {
+        self.invalidate_prefix_cache();
+        if let Some(shared) = &self.shared_prefix {
+            shared.invalidate();
+        }
+        if let Some(shared) = &self.shared_layers {
+            shared.clear();
+        }
     }
 
     fn invalidate_prefix_cache(&mut self) {
@@ -442,6 +543,11 @@ impl Painter {
     }
 
     #[cfg(target_os = "macos")]
+    pub fn supports_biplanar_io_surface(&self) -> bool {
+        self.lane.as_ref().is_some_and(GpuLane::biplanar_supported)
+    }
+
+    #[cfg(target_os = "macos")]
     pub fn paint_blended_into_io_surface(
         &mut self,
         parts: &[(DisplayList, u32)],
@@ -467,6 +573,29 @@ impl Painter {
                 Err(RenderError::readback(width, height))
             }
         })
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn paint_blended_into_420v_io_surface(
+        &mut self,
+        parts: &[(DisplayList, u32)],
+        total: u32,
+        y_surface: &objc2_io_surface::IOSurfaceRef,
+        uv_surface: &objc2_io_surface::IOSurfaceRef,
+    ) -> Result<bool, RenderError> {
+        if !self.supports_biplanar_io_surface() {
+            return Ok(false);
+        }
+        let Some((width, height)) =
+            self.blend_size(parts)?.filter(|(width, height)| gpu_yuv::fits_biplanar(*width, *height))
+        else {
+            return Ok(false);
+        };
+        self.blend_parts(parts, total, (width, height), Resolve::Target, |lane, _| {
+            let target = lane.blend_target().ok_or_else(|| RenderError::readback(width, height))?;
+            lane.write_biplanar_io_surface(&target, y_surface, uv_surface).map_err(RenderError::gpu_renderer)
+        })?;
+        Ok(true)
     }
 
     fn blend_size(&self, parts: &[(DisplayList, u32)]) -> Result<Option<(u32, u32)>, RenderError> {
@@ -599,6 +728,39 @@ impl Painter {
         Ok(())
     }
 
+    #[cfg(target_os = "macos")]
+    pub fn paint_into_420v_io_surface(
+        &mut self,
+        list: &DisplayList,
+        y_surface: &objc2_io_surface::IOSurfaceRef,
+        uv_surface: &objc2_io_surface::IOSurfaceRef,
+    ) -> Result<bool, RenderError> {
+        let width = list.size().width.round().max(1.0) as u32;
+        let height = list.size().height.round().max(1.0) as u32;
+        let Some(lane) =
+            self.lane.as_mut().filter(|lane| lane.biplanar_supported() && gpu_yuv::fits_biplanar(width, height))
+        else {
+            return Ok(false);
+        };
+        let shared = lane.shared();
+        let _queue = shared.lock_queue();
+        let texture = lane.shared_texture((width, height));
+        let target = lane.texture_surface(&texture).ok_or_else(|| RenderError::surface(width, height))?;
+        let written = self.draw_list_on(list, true, Some(target)).and_then(|mut surface| {
+            let lane = self.lane_mut();
+            if !lane.hand_back(&mut surface) {
+                return Err(RenderError::readback(width, height));
+            }
+            drop(surface);
+            lane.write_biplanar_io_surface(&texture, y_surface, uv_surface).map_err(RenderError::gpu_renderer)
+        });
+        self.end_lane_frame();
+        if written.is_err() {
+            self.invalidate_prefix_cache();
+        }
+        written.map(|()| true)
+    }
+
     pub fn paint_yuv(&mut self, list: &DisplayList, planar: bool, out: &mut [u8]) -> Result<bool, RenderError> {
         let width = list.size().width.round().max(1.0) as u32;
         let height = list.size().height.round().max(1.0) as u32;
@@ -697,6 +859,12 @@ impl Painter {
         self.skia_resident.clear();
         self.resident.clear();
         if let Some(lane) = &mut self.lane {
+            if let Some(shared) = &self.shared_layers {
+                lane.defer_drop(shared.take_retired());
+            }
+            if let Some(shared) = &self.shared_prefix {
+                lane.defer_drop(shared.take_retired());
+            }
             lane.flush_unflushed();
             lane.end_frame();
             lane.release_held();
@@ -780,7 +948,22 @@ impl Painter {
             self.prefix_cache.take()
         } else {
             self.prefix_cache = None;
-            None
+            self.shared_prefix
+                .as_ref()
+                .and_then(|shared| {
+                    shared.get(width, height, alpha_premul, background, pixel_ratio_bits, version, items)
+                })
+                .and_then(|snapshot| {
+                    let image = self.materialize_shared_pixels(&snapshot.pixels)?;
+                    Some(PrefixSnapshot {
+                        key: snapshot.key,
+                        items: Arc::clone(&snapshot.items),
+                        image,
+                        skipped: snapshot.skipped,
+                        open_saves: snapshot.open_saves,
+                        state_indices: snapshot.state_indices.clone(),
+                    })
+                })
         };
         let start_from = cached.as_ref().map_or(0, |c| c.key.prefix_len);
         let start_saves = cached.as_ref().map_or(0, |c| c.open_saves);
@@ -856,22 +1039,29 @@ impl Painter {
             let state_indices = open_save_state(&prefix_items[..prefix_len]);
             let open_saves =
                 state_indices.iter().filter(|&&idx| matches!(prefix_items[idx], DisplayItem::Save)).count();
-            self.prefix_cache = Some(PrefixSnapshot {
-                key: PrefixKey {
-                    width,
-                    height,
-                    alpha_premul,
-                    background,
-                    pixel_ratio_bits,
-                    font_version: version,
-                    prefix_len,
-                },
-                items: prefix_items,
-                image,
-                skipped,
-                open_saves,
-                state_indices,
-            });
+            let key = PrefixKey {
+                width,
+                height,
+                alpha_premul,
+                background,
+                pixel_ratio_bits,
+                font_version: version,
+                prefix_len,
+            };
+            if let Some(shared_prefix) = self.shared_prefix.clone()
+                && let Some(pixels) = self.export_shared_pixels(&image)
+            {
+                shared_prefix.set(Arc::new(SharedPrefixSnapshot {
+                    key,
+                    items: Arc::clone(&prefix_items),
+                    pixels,
+                    skipped,
+                    open_saves,
+                    state_indices: state_indices.clone(),
+                }));
+            }
+            self.prefix_cache =
+                Some(PrefixSnapshot { key, items: prefix_items, image, skipped, open_saves, state_indices });
             self.prefix_snapshots += 1;
         } else if let Some(cached) = cached {
             self.prefix_cache = Some(cached);
@@ -1210,7 +1400,32 @@ impl Painter {
         let cached = match found {
             Some(cached) => cached,
             None => {
-                let made = self.render_layer(filters, content, scale, phase, origin, size)?;
+                let shared_hit = self
+                    .shared_layers
+                    .as_ref()
+                    .and_then(|shared| shared.get(placement, filters, content, display_item_eq))
+                    .and_then(|shared_cached| {
+                        let image = self.materialize_shared_pixels(&shared_cached.pixels)?;
+                        Some(Cached { image, origin: shared_cached.origin, skipped: shared_cached.skipped })
+                    });
+                let made = match shared_hit {
+                    Some(hit) => hit,
+                    None => {
+                        let rendered = self.render_layer(filters, content, scale, phase, origin, size)?;
+                        if let Some(shared) = self.shared_layers.clone()
+                            && let Some(pixels) = self.export_shared_pixels(&rendered.image)
+                        {
+                            shared.insert(
+                                placement,
+                                filters,
+                                content,
+                                SharedCached { pixels, origin: rendered.origin, skipped: rendered.skipped },
+                                display_item_eq,
+                            );
+                        }
+                        rendered
+                    }
+                };
                 self.layers.insert(placement, filters, content, made).clone()
             }
         };
@@ -1486,6 +1701,42 @@ impl Painter {
             return Ok(None);
         };
         Ok(Some(AtlasBatch { image, tiles: placements }))
+    }
+
+    fn materialize_shared_pixels(&mut self, pixels: &SharedPixels) -> Option<Image> {
+        match pixels {
+            SharedPixels::Cpu { .. } => pixels.cpu_image(),
+            SharedPixels::Gpu { texture, .. } => self.lane.as_mut()?.import_readonly_texture(texture),
+        }
+    }
+
+    fn export_shared_pixels(&mut self, image: &Image) -> Option<SharedPixels> {
+        let (width, height) = (image.width(), image.height());
+        if width <= 0 || height <= 0 {
+            return None;
+        }
+        match &mut self.lane {
+            Some(lane) => {
+                let texture = Arc::new(lane.new_texture((width as u32, height as u32)));
+                let mut target = lane.texture_surface(&texture)?;
+                let mut paint = SkPaint::default();
+                paint.set_blend_mode(BlendMode::Src);
+                target.canvas().draw_image(image, (0, 0), Some(&paint));
+                if !lane.hand_back_readonly(&mut target) {
+                    return None;
+                }
+                Some(SharedPixels::Gpu { width, height, texture })
+            }
+            None => {
+                let row_bytes = width as usize * 4;
+                let mut bytes = vec![0u8; row_bytes * height as usize];
+                let info = ImageInfo::new_n32_premul((width, height), None);
+                if !image.read_pixels(&info, &mut bytes, row_bytes, (0, 0), skia_safe::image::CachingHint::Disallow) {
+                    return None;
+                }
+                Some(SharedPixels::Cpu { width, height, row_bytes, bytes: Arc::from(bytes) })
+            }
+        }
     }
 
     fn render_layer(
@@ -6500,5 +6751,60 @@ mod tests {
         canvas.rotate(10.0, None);
         assert!(!is_exact_pixel_aligned(canvas, rect, 32, 16));
         canvas.restore();
+    }
+
+    #[test]
+    fn shared_prefix_snapshot_reuses_across_painters_and_invalidates_cleanly() {
+        let engine = SkiaTextEngine::new();
+        let caches = Painter::new_shared_caches();
+        let mut first = Painter::new();
+        first.attach_shared_caches(&caches);
+        let mut second = Painter::new();
+        second.attach_shared_caches(&caches);
+
+        let mut out_a = vec![0u8; 160 * 120 * 4];
+        let mut out_b = vec![0u8; 160 * 120 * 4];
+        for frame in 0..3 {
+            let list = animated_scene(&engine, frame, Rgba::BLACK);
+            first.paint(&list, &mut out_a).expect("first paint");
+            assert_eq!(out_a, paint_fresh(&list, false), "first frame {frame}");
+        }
+        assert_eq!(first.prefix_snapshots, 1);
+
+        let frame_3 = animated_scene(&engine, 3, Rgba::BLACK);
+        second.paint(&frame_3, &mut out_b).expect("second paint");
+        assert_eq!(second.prefix_hits, 1);
+        assert_eq!(out_b, paint_fresh(&frame_3, false));
+
+        second.invalidate_shared_caches();
+        let mut third = Painter::new();
+        third.attach_shared_caches(&caches);
+        let mut out_c = vec![0u8; 160 * 120 * 4];
+        let frame_4 = animated_scene(&engine, 4, Rgba::BLACK);
+        third.paint(&frame_4, &mut out_c).expect("third paint after invalidation");
+        assert_eq!(third.prefix_hits, 0);
+        assert_eq!(out_c, paint_fresh(&frame_4, false));
+    }
+
+    #[test]
+    fn shared_layer_cache_reuses_rendered_layers_across_painters_bit_identically() {
+        let caches = Painter::new_shared_caches();
+        let mut first = Painter::new();
+        first.attach_shared_caches(&caches);
+        let mut second = Painter::new();
+        second.attach_shared_caches(&caches);
+
+        let list = filtered_scene(1);
+        let mut out_a = vec![0u8; 160 * 120 * 4];
+        let mut out_b = vec![0u8; 160 * 120 * 4];
+        first.paint(&list, &mut out_a).expect("first paint");
+        second.paint(&list, &mut out_b).expect("second paint");
+        assert_eq!(out_a, out_b);
+        assert_eq!(out_b, paint_fresh(&list, false));
+
+        let shared = caches.downcast_ref::<SharedCaches>().expect("shared caches");
+        let (len, _, hits, _) = shared.layers.stats();
+        assert!(len > 0);
+        assert!(hits > 0);
     }
 }

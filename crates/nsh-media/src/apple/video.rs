@@ -1,8 +1,9 @@
-use std::{path::Path, slice};
+use std::{path::Path, ptr::NonNull, slice};
 
 use objc2::{
     AnyThread,
     rc::{Retained, autoreleasepool},
+    runtime::ProtocolObject,
 };
 use objc2_av_foundation::{
     AVAssetReader, AVAssetReaderStatus, AVAssetReaderTrackOutput, AVAssetTrack, AVMediaType, AVMediaTypeAudio,
@@ -21,19 +22,21 @@ use objc2_core_media::{
     kCMSampleAttachmentKey_NotSync, kCMTimePositiveInfinity,
 };
 use objc2_core_video::{
-    CVPixelBuffer, CVPixelBufferGetBaseAddress, CVPixelBufferGetBaseAddressOfPlane, CVPixelBufferGetBytesPerRow,
-    CVPixelBufferGetBytesPerRowOfPlane, CVPixelBufferGetHeight, CVPixelBufferGetPixelFormatType, CVPixelBufferGetWidth,
-    CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags, CVPixelBufferUnlockBaseAddress,
-    kCVPixelBufferPixelFormatTypeKey, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+    CVMetalTexture, CVMetalTextureCache, CVMetalTextureGetTexture, CVPixelBuffer, CVPixelBufferGetBaseAddress,
+    CVPixelBufferGetBaseAddressOfPlane, CVPixelBufferGetBytesPerRow, CVPixelBufferGetBytesPerRowOfPlane,
+    CVPixelBufferGetHeight, CVPixelBufferGetHeightOfPlane, CVPixelBufferGetPixelFormatType, CVPixelBufferGetPlaneCount,
+    CVPixelBufferGetWidth, CVPixelBufferGetWidthOfPlane, CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags,
+    CVPixelBufferUnlockBaseAddress, kCVPixelBufferPixelFormatTypeKey, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
     kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, kCVPixelFormatType_420YpCbCr8VideoRange_8A_TriPlanar,
     kCVPixelFormatType_420YpCbCr10BiPlanarFullRange, kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
     kCVPixelFormatType_422YpCbCr8BiPlanarFullRange, kCVPixelFormatType_422YpCbCr8BiPlanarVideoRange,
     kCVPixelFormatType_422YpCbCr10BiPlanarFullRange, kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange,
     kCVPixelFormatType_444YpCbCr8BiPlanarFullRange, kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange,
     kCVPixelFormatType_444YpCbCr10BiPlanarFullRange, kCVPixelFormatType_444YpCbCr10BiPlanarVideoRange,
-    kCVPixelFormatType_4444AYpCbCr16,
+    kCVPixelFormatType_4444AYpCbCr16, kCVReturnSuccess,
 };
 use objc2_foundation::{NSDictionary, NSNumber, NSString, NSURL};
+use objc2_metal::{MTLDevice, MTLPixelFormat, MTLTexture};
 
 use super::{audio::seconds, dictionary, guarded, native_error, number};
 use crate::{
@@ -800,6 +803,112 @@ fn standard_rate(fps: f64) -> f64 {
     [fps.round(), ntsc].into_iter().find(|rate| (rate - fps).abs() < NTSC_TOLERANCE).unwrap_or(fps)
 }
 
+#[allow(dead_code)]
+pub(crate) struct MetalTextureCache {
+    cache: CFRetained<CVMetalTextureCache>,
+}
+
+#[allow(dead_code)]
+impl MetalTextureCache {
+    pub(crate) fn new(device: &ProtocolObject<dyn MTLDevice>) -> Result<Self, MediaError> {
+        let mut created: *mut CVMetalTextureCache = std::ptr::null_mut();
+        // SAFETY: `device` is a live Metal device and `created` is valid for one write.
+        let status = unsafe { CVMetalTextureCache::create(None, None, device, None, NonNull::from(&mut created)) };
+        let Some(cache) = NonNull::new(created).filter(|_| status == kCVReturnSuccess) else {
+            return Err(MediaError::native(format!("CVMetalTextureCacheCreate returned {status}")));
+        };
+        // SAFETY: `create` returns a +1 CoreFoundation reference owned by `CFRetained`.
+        Ok(Self { cache: unsafe { CFRetained::from_raw(cache) } })
+    }
+
+    pub(crate) fn wrap_420v(&self, buffer: &CVPixelBuffer) -> Result<BiPlanarMetalTextures, MediaError> {
+        let pixel_format = CVPixelBufferGetPixelFormatType(buffer);
+        if pixel_format != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange {
+            return Err(MediaError::native(format!(
+                "expected 420v pixel buffer ({kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange:#x}), got {pixel_format:#x}"
+            )));
+        }
+        let planes = CVPixelBufferGetPlaneCount(buffer);
+        if planes != 2 {
+            return Err(MediaError::native(format!("expected biplanar 420v buffer with 2 planes, got {planes}")));
+        }
+        let (luma_w, luma_h) = (CVPixelBufferGetWidthOfPlane(buffer, 0), CVPixelBufferGetHeightOfPlane(buffer, 0));
+        let (chroma_w, chroma_h) = (CVPixelBufferGetWidthOfPlane(buffer, 1), CVPixelBufferGetHeightOfPlane(buffer, 1));
+        if luma_w == 0 || luma_h == 0 || chroma_w == 0 || chroma_h == 0 {
+            return Err(MediaError::native(format!(
+                "invalid 420v plane dimensions: luma {luma_w}x{luma_h}, chroma {chroma_w}x{chroma_h}"
+            )));
+        }
+        // why: retaining per-frame CVMetalTexture instead of caching MTLTexture avoids pinning IOSurface memory across frames.
+        let luma = self.create_plane_texture(buffer, MTLPixelFormat::R8Unorm, luma_w, luma_h, 0)?;
+        let chroma = self.create_plane_texture(buffer, MTLPixelFormat::RG8Unorm, chroma_w, chroma_h, 1)?;
+        Ok(BiPlanarMetalTextures { luma, chroma })
+    }
+
+    fn create_plane_texture(
+        &self,
+        buffer: &CVPixelBuffer,
+        pixel_format: MTLPixelFormat,
+        width: usize,
+        height: usize,
+        plane: usize,
+    ) -> Result<CFRetained<CVMetalTexture>, MediaError> {
+        let mut created: *mut CVMetalTexture = std::ptr::null_mut();
+        // SAFETY: `self.cache` and `buffer` are live CoreVideo objects and `created` is valid for one write.
+        let status = unsafe {
+            CVMetalTextureCache::create_texture_from_image(
+                None,
+                &self.cache,
+                buffer,
+                None,
+                pixel_format,
+                width,
+                height,
+                plane,
+                NonNull::from(&mut created),
+            )
+        };
+        let Some(texture) = NonNull::new(created).filter(|_| status == kCVReturnSuccess) else {
+            return Err(MediaError::native(format!(
+                "CVMetalTextureCacheCreateTextureFromImage failed for plane {plane} with {status}"
+            )));
+        };
+        // SAFETY: `create_texture_from_image` returns a +1 CoreFoundation reference owned by `CFRetained`.
+        Ok(unsafe { CFRetained::from_raw(texture) })
+    }
+
+    pub(crate) fn flush(&self) {
+        self.cache.flush(0);
+    }
+}
+
+impl Drop for MetalTextureCache {
+    fn drop(&mut self) {
+        self.flush();
+    }
+}
+
+#[allow(dead_code)]
+pub(crate) struct BiPlanarMetalTextures {
+    luma: CFRetained<CVMetalTexture>,
+    chroma: CFRetained<CVMetalTexture>,
+}
+
+#[allow(dead_code)]
+impl BiPlanarMetalTextures {
+    pub(crate) fn luma_texture(&self) -> Option<Retained<ProtocolObject<dyn MTLTexture>>> {
+        CVMetalTextureGetTexture(&self.luma)
+    }
+
+    pub(crate) fn chroma_texture(&self) -> Option<Retained<ProtocolObject<dyn MTLTexture>>> {
+        CVMetalTextureGetTexture(&self.chroma)
+    }
+
+    pub(crate) fn plane_count(&self) -> usize {
+        2
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -836,5 +945,72 @@ mod tests {
         assert_eq!(standard_rate(f64::from(29.97003_f32)), 30_000.0 / 1001.0);
         assert_eq!(standard_rate(f64::from(24.0_f32)), 24.0);
         assert_eq!(standard_rate(12.7), 12.7);
+    }
+
+    #[cfg(target_os = "macos")]
+    fn make_metal_pixel_buffer(width: usize, height: usize, format: u32) -> CFRetained<CVPixelBuffer> {
+        use objc2_core_video::{
+            CVPixelBufferCreate, kCVPixelBufferIOSurfacePropertiesKey, kCVPixelBufferMetalCompatibilityKey,
+        };
+        let key = |name: &'static CFString| -> &'static NSString {
+            // SAFETY: CoreVideo key constants are immutable static CFStrings toll-free bridged to NSString.
+            unsafe { &*core::ptr::from_ref(name).cast::<NSString>() }
+        };
+        // SAFETY: reading immutable CoreVideo framework key constants.
+        let (surfaces_key, metal_key) =
+            unsafe { (kCVPixelBufferIOSurfacePropertiesKey, kCVPixelBufferMetalCompatibilityKey) };
+        let empty = NSDictionary::<NSString, objc2::runtime::AnyObject>::from_retained_objects::<NSString>(&[], &[]);
+        let attrs = dictionary(vec![
+            (key(surfaces_key), super::super::object(&*empty)),
+            (key(metal_key), number(NSNumber::numberWithBool(true))),
+        ]);
+        // SAFETY: NSDictionary and CFDictionary are toll-free bridged and `attrs` outlives the call.
+        let attrs_cf = unsafe { &*core::ptr::from_ref(&*attrs).cast::<CFDictionary>() };
+        let mut created: *mut CVPixelBuffer = std::ptr::null_mut();
+        // SAFETY: `attrs_cf` holds valid CoreVideo attributes and `created` is valid for one write.
+        let status =
+            unsafe { CVPixelBufferCreate(None, width, height, format, Some(attrs_cf), NonNull::from(&mut created)) };
+        assert_eq!(status, kCVReturnSuccess);
+        let ptr = NonNull::new(created).expect("CVPixelBufferCreate returned null");
+        // SAFETY: `CVPixelBufferCreate` returns a +1 CoreFoundation reference owned by `CFRetained`.
+        unsafe { CFRetained::from_raw(ptr) }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn metal_texture_cache_wraps_420v_biplanar_zero_copy() {
+        let Some(device) = objc2_metal::MTLCreateSystemDefaultDevice() else {
+            return;
+        };
+        let cache = MetalTextureCache::new(&device).expect("create CVMetalTextureCache");
+        let buffer = make_metal_pixel_buffer(64, 48, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
+        let wrapped = cache.wrap_420v(&buffer).expect("wrap 420v pixel buffer");
+        assert_eq!(wrapped.plane_count(), 2);
+
+        let luma = wrapped.luma_texture().expect("luma MTLTexture");
+        assert_eq!(luma.pixelFormat(), MTLPixelFormat::R8Unorm);
+        assert_eq!(luma.width(), 64);
+        assert_eq!(luma.height(), 48);
+
+        let chroma = wrapped.chroma_texture().expect("chroma MTLTexture");
+        assert_eq!(chroma.pixelFormat(), MTLPixelFormat::RG8Unorm);
+        assert_eq!(chroma.width(), 32);
+        assert_eq!(chroma.height(), 24);
+
+        drop(luma);
+        drop(chroma);
+        drop(wrapped);
+        cache.flush();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn metal_texture_cache_rejects_non_420v_pixel_buffer() {
+        let Some(device) = objc2_metal::MTLCreateSystemDefaultDevice() else {
+            return;
+        };
+        let cache = MetalTextureCache::new(&device).expect("create CVMetalTextureCache");
+        let buffer = make_metal_pixel_buffer(16, 16, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange);
+        assert!(cache.wrap_420v(&buffer).is_err());
     }
 }
