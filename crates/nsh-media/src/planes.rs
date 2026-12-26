@@ -277,7 +277,10 @@ impl Converter {
             for row in full.chunks_exact(self.planes.width * 4) {
                 for (sum, block) in sums.as_chunks_mut::<4>().0.iter_mut().zip(row.chunks_exact(side * 4)) {
                     for pixel in block.as_chunks::<4>().0 {
-                        *sum = std::array::from_fn(|channel| sum[channel] + u32::from(pixel[channel]));
+                        sum[0] += u32::from(pixel[0]);
+                        sum[1] += u32::from(pixel[1]);
+                        sum[2] += u32::from(pixel[2]);
+                        sum[3] += u32::from(pixel[3]);
                     }
                 }
             }
@@ -396,17 +399,19 @@ impl Converter {
         let biases: [i32; 8] = std::array::from_fn(|x| {
             if dithered { (2 * i32::from(steps[x]) + 1) << (m.shift - 7) } else { 1 << (m.shift - 1) }
         });
-        for (x, (((pixel, luma), cb), cr)) in out.iter_mut().zip(luma).zip(cb).zip(cr).enumerate() {
-            let light = (luma - m.luma_zero) * m.luma + biases[x % 8];
-            let (cb, cr) = (cb - m.chroma_zero, cr - m.chroma_zero);
-            let byte = |value: i32| (value >> m.shift).clamp(0, 255) as u8;
-            *pixel = [
-                byte(light + cr * m.red_cr),
-                byte(light + cb * m.green_cb + cr * m.green_cr),
-                byte(light + cb * m.blue_cb),
-                255,
-            ];
-        }
+        #[cfg(target_arch = "aarch64")]
+        // SAFETY: NEON is baseline on all aarch64 targets.
+        let done = unsafe { plain_row_neon(m, &biases, luma, cb, cr, out) };
+        #[cfg(target_arch = "x86_64")]
+        let done = if is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 support was verified immediately above.
+            unsafe { plain_row_avx2(m, &biases, luma, cb, cr, out) }
+        } else {
+            0
+        };
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+        let done = 0;
+        plain_row_scalar(m, &biases, &luma[done..], &cb[done..], &cr[done..], &mut out[done..]);
     }
 
     fn tone_mapped_row(&self, curve: &ToneCurve, luma: &[i32], cb: &[i32], cr: &[i32], y: usize, out: &mut [[u8; 4]]) {
@@ -422,6 +427,140 @@ impl Converter {
             *pixel = [r, g, b, 255];
         }
     }
+}
+
+fn plain_row_scalar(m: IntegerMatrix, biases: &[i32; 8], luma: &[i32], cb: &[i32], cr: &[i32], out: &mut [[u8; 4]]) {
+    for (x, (((pixel, luma), cb), cr)) in out.iter_mut().zip(luma).zip(cb).zip(cr).enumerate() {
+        let light = (luma - m.luma_zero) * m.luma + biases[x % 8];
+        let (cb, cr) = (cb - m.chroma_zero, cr - m.chroma_zero);
+        let byte = |value: i32| (value >> m.shift).clamp(0, 255) as u8;
+        *pixel = [
+            byte(light + cr * m.red_cr),
+            byte(light + cb * m.green_cb + cr * m.green_cr),
+            byte(light + cb * m.blue_cb),
+            255,
+        ];
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn plain_row_neon(
+    m: IntegerMatrix,
+    biases: &[i32; 8],
+    luma: &[i32],
+    cb: &[i32],
+    cr: &[i32],
+    out: &mut [[u8; 4]],
+) -> usize {
+    use core::arch::aarch64::*;
+
+    let len = out.len().min(luma.len()).min(cb.len()).min(cr.len());
+    let chunks = len / 8;
+    let luma_zero = vdupq_n_s32(m.luma_zero);
+    let chroma_zero = vdupq_n_s32(m.chroma_zero);
+    let k_luma = vdupq_n_s32(m.luma);
+    let k_red_cr = vdupq_n_s32(m.red_cr);
+    let k_green_cb = vdupq_n_s32(m.green_cb);
+    let k_green_cr = vdupq_n_s32(m.green_cr);
+    let k_blue_cb = vdupq_n_s32(m.blue_cb);
+    let neg_shift = vdupq_n_s32(-(m.shift as i32));
+    let alpha = vdup_n_u8(255);
+    // SAFETY: biases has length 8, so offsets 0..4 and 4..8 are in bounds.
+    let (bias_lo, bias_hi) = unsafe { (vld1q_s32(biases.as_ptr()), vld1q_s32(biases.as_ptr().add(4))) };
+
+    for index in 0..chunks {
+        let offset = index * 8;
+        // SAFETY: index < chunks guarantees offset + 8 <= len for luma, cb, cr, and out.
+        unsafe {
+            let y0 = vsubq_s32(vld1q_s32(luma.as_ptr().add(offset)), luma_zero);
+            let y1 = vsubq_s32(vld1q_s32(luma.as_ptr().add(offset + 4)), luma_zero);
+            let u0 = vsubq_s32(vld1q_s32(cb.as_ptr().add(offset)), chroma_zero);
+            let u1 = vsubq_s32(vld1q_s32(cb.as_ptr().add(offset + 4)), chroma_zero);
+            let v0 = vsubq_s32(vld1q_s32(cr.as_ptr().add(offset)), chroma_zero);
+            let v1 = vsubq_s32(vld1q_s32(cr.as_ptr().add(offset + 4)), chroma_zero);
+
+            let light0 = vmlaq_s32(bias_lo, y0, k_luma);
+            let light1 = vmlaq_s32(bias_hi, y1, k_luma);
+
+            let r0 = vshlq_s32(vmlaq_s32(light0, v0, k_red_cr), neg_shift);
+            let r1 = vshlq_s32(vmlaq_s32(light1, v1, k_red_cr), neg_shift);
+            let g0 = vshlq_s32(vmlaq_s32(vmlaq_s32(light0, u0, k_green_cb), v0, k_green_cr), neg_shift);
+            let g1 = vshlq_s32(vmlaq_s32(vmlaq_s32(light1, u1, k_green_cb), v1, k_green_cr), neg_shift);
+            let b0 = vshlq_s32(vmlaq_s32(light0, u0, k_blue_cb), neg_shift);
+            let b1 = vshlq_s32(vmlaq_s32(light1, u1, k_blue_cb), neg_shift);
+
+            let rgba = uint8x8x4_t(
+                vqmovn_u16(vcombine_u16(vqmovun_s32(r0), vqmovun_s32(r1))),
+                vqmovn_u16(vcombine_u16(vqmovun_s32(g0), vqmovun_s32(g1))),
+                vqmovn_u16(vcombine_u16(vqmovun_s32(b0), vqmovun_s32(b1))),
+                alpha,
+            );
+            vst4_u8(out.as_mut_ptr().add(offset).cast(), rgba);
+        }
+    }
+    chunks * 8
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn plain_row_avx2(
+    m: IntegerMatrix,
+    biases: &[i32; 8],
+    luma: &[i32],
+    cb: &[i32],
+    cr: &[i32],
+    out: &mut [[u8; 4]],
+) -> usize {
+    use core::arch::x86_64::*;
+
+    let len = out.len().min(luma.len()).min(cb.len()).min(cr.len());
+    let chunks = len / 8;
+    let luma_zero = _mm256_set1_epi32(m.luma_zero);
+    let chroma_zero = _mm256_set1_epi32(m.chroma_zero);
+    let k_luma = _mm256_set1_epi32(m.luma);
+    let k_red_cr = _mm256_set1_epi32(m.red_cr);
+    let k_green_cb = _mm256_set1_epi32(m.green_cb);
+    let k_green_cr = _mm256_set1_epi32(m.green_cr);
+    let k_blue_cb = _mm256_set1_epi32(m.blue_cb);
+    let shift = _mm_cvtsi32_si128(m.shift as i32);
+    let zero = _mm256_setzero_si256();
+    let max_byte = _mm256_set1_epi32(255);
+    let alpha = _mm256_set1_epi32(0xFF00_0000u32 as i32);
+    // SAFETY: biases has length 8, so 32 bytes are readable.
+    let bias = unsafe { _mm256_loadu_si256(biases.as_ptr().cast()) };
+
+    for index in 0..chunks {
+        let offset = index * 8;
+        // SAFETY: index < chunks guarantees offset + 8 <= len for luma, cb, cr, and out.
+        unsafe {
+            let y = _mm256_sub_epi32(_mm256_loadu_si256(luma.as_ptr().add(offset).cast()), luma_zero);
+            let u = _mm256_sub_epi32(_mm256_loadu_si256(cb.as_ptr().add(offset).cast()), chroma_zero);
+            let v = _mm256_sub_epi32(_mm256_loadu_si256(cr.as_ptr().add(offset).cast()), chroma_zero);
+
+            let light = _mm256_add_epi32(_mm256_mullo_epi32(y, k_luma), bias);
+            let r = _mm256_sra_epi32(_mm256_add_epi32(light, _mm256_mullo_epi32(v, k_red_cr)), shift);
+            let g = _mm256_sra_epi32(
+                _mm256_add_epi32(
+                    _mm256_add_epi32(light, _mm256_mullo_epi32(u, k_green_cb)),
+                    _mm256_mullo_epi32(v, k_green_cr),
+                ),
+                shift,
+            );
+            let b = _mm256_sra_epi32(_mm256_add_epi32(light, _mm256_mullo_epi32(u, k_blue_cb)), shift);
+
+            let r = _mm256_min_epi32(_mm256_max_epi32(r, zero), max_byte);
+            let g = _mm256_min_epi32(_mm256_max_epi32(g, zero), max_byte);
+            let b = _mm256_min_epi32(_mm256_max_epi32(b, zero), max_byte);
+
+            let rgba = _mm256_or_si256(
+                _mm256_or_si256(r, _mm256_slli_epi32(g, 8)),
+                _mm256_or_si256(_mm256_slli_epi32(b, 16), alpha),
+            );
+            _mm256_storeu_si256(out.as_mut_ptr().add(offset).cast(), rgba);
+        }
+    }
+    chunks * 8
 }
 
 fn straight([r, g, b, a]: [u8; 4]) -> [u8; 4] {
@@ -688,5 +827,48 @@ mod tests {
         let pixels = out.as_chunks::<4>().0;
         assert!(pixels.windows(2).all(|pair| pair[0][0] <= pair[1][0]), "{pixels:?}");
         assert!(pixels.iter().all(|pixel| pixel[1..] == [100, 200, 255]));
+    }
+
+    #[test]
+    fn plain_row_simd_matches_scalar_on_edges_and_odd_widths() {
+        let edge_samples = [0i32, 16, 128, 235, 240, 255];
+        let mut luma = Vec::new();
+        let mut cb = Vec::new();
+        let mut cr = Vec::new();
+        for &y in &edge_samples {
+            for &u in &edge_samples {
+                for &v in &edge_samples {
+                    luma.push(y << FRACTION_BITS);
+                    cb.push(u << FRACTION_BITS);
+                    cr.push(v << FRACTION_BITS);
+                }
+            }
+        }
+        for full_range in [false, true] {
+            let shape = planes(Chroma::Yuv420, 8, 32, 16, bt709(full_range));
+            let converter = Converter::new(shape, ToneMapping::None);
+            let biases: [i32; 8] = [1 << (converter.integer.shift - 1); 8];
+            for width in [0usize, 1, 7, 8, 9, 15, 16, 17, luma.len()] {
+                let mut got = vec![[0u8; 4]; width];
+                let mut want = vec![[0u8; 4]; width];
+                converter.plain_row(&luma[..width], &cb[..width], &cr[..width], 0, &mut got);
+                plain_row_scalar(converter.integer, &biases, &luma[..width], &cb[..width], &cr[..width], &mut want);
+                assert_eq!(got, want, "full_range={full_range} width={width}");
+            }
+        }
+        let dithered = planes(Chroma::Yuv420, 10, 32, 16, bt709(false));
+        let converter = Converter::new(dithered, ToneMapping::None);
+        let luma10: Vec<i32> = (0..37).map(|index| (index * 113 % 1024) << FRACTION_BITS).collect();
+        let cb10: Vec<i32> = (0..37).map(|index| (index * 197 % 1024) << FRACTION_BITS).collect();
+        let cr10: Vec<i32> = (0..37).map(|index| (index * 251 % 1024) << FRACTION_BITS).collect();
+        for (y, bayer_row) in BAYER.iter().enumerate() {
+            let biases: [i32; 8] =
+                std::array::from_fn(|x| (2 * i32::from(bayer_row[x]) + 1) << (converter.integer.shift - 7));
+            let mut got = vec![[0u8; 4]; 37];
+            let mut want = vec![[0u8; 4]; 37];
+            converter.plain_row(&luma10, &cb10, &cr10, y, &mut got);
+            plain_row_scalar(converter.integer, &biases, &luma10, &cb10, &cr10, &mut want);
+            assert_eq!(got, want, "10-bit row {y}");
+        }
     }
 }

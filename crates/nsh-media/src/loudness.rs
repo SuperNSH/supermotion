@@ -125,13 +125,14 @@ fn integrated(blocks: &[f64]) -> Option<f64> {
 
 struct TruePeak {
     phases: Vec<[f32; PEAK_TAPS]>,
+    l1_bounds: [f32; OVERSAMPLING],
     history: Vec<[f32; 2]>,
     peak: f32,
 }
 
 impl TruePeak {
     fn new() -> Self {
-        let phases = (0..OVERSAMPLING)
+        let phases: Vec<[f32; PEAK_TAPS]> = (0..OVERSAMPLING)
             .map(|phase| {
                 let offset = phase as f64 / OVERSAMPLING as f64;
                 let mut taps: [f64; PEAK_TAPS] = std::array::from_fn(|tap| {
@@ -145,7 +146,12 @@ impl TruePeak {
                 taps.map(|tap| tap as f32)
             })
             .collect();
-        Self { phases, history: vec![[0.0; 2]; PEAK_TAPS - 1], peak: 0.0 }
+        // why: f32 rounding in the 32-tap dot product can exceed the exact sum by up to 32*u (~1.9e-6).
+        let l1_bounds = std::array::from_fn(|phase| {
+            let sum: f64 = phases[phase].iter().map(|tap| f64::from(tap.abs())).sum();
+            (sum * (1.0 + 1e-5)) as f32
+        });
+        Self { phases, l1_bounds, history: vec![[0.0; 2]; PEAK_TAPS - 1], peak: 0.0 }
     }
 
     fn push(&mut self, frame: [f32; 2]) {
@@ -156,8 +162,26 @@ impl TruePeak {
     }
 
     fn measure(&mut self) {
+        let max_bound = self.l1_bounds.iter().copied().fold(0.0f32, f32::max);
+        let mut window_max = 0.0f32;
+        let mut window_max_valid = false;
+        let mut leaving = 0.0f32;
         for window in self.history.windows(PEAK_TAPS) {
-            for taps in &self.phases {
+            if !window_max_valid || (leaving == window_max && window_max > 0.0) {
+                window_max = window.iter().fold(0.0f32, |acc, frame| acc.max(frame[0].abs()).max(frame[1].abs()));
+                window_max_valid = true;
+            } else {
+                let entering = window[PEAK_TAPS - 1];
+                window_max = window_max.max(entering[0].abs()).max(entering[1].abs());
+            }
+            leaving = window[0][0].abs().max(window[0][1].abs());
+            if window_max * max_bound <= self.peak {
+                continue;
+            }
+            for (taps, &bound) in self.phases.iter().zip(&self.l1_bounds) {
+                if window_max * bound <= self.peak {
+                    continue;
+                }
                 let (mut left, mut right) = (0.0f32, 0.0f32);
                 for (tap, frame) in taps.iter().zip(window) {
                     left += tap * frame[0];
@@ -226,5 +250,58 @@ mod tests {
         assert!(measured.integrated_lufs.is_finite());
         assert_eq!(measure(std::iter::repeat_n([0.0; 2], 96_000)), None);
         assert_eq!(measure(std::iter::empty()), None);
+    }
+
+    fn unpruned_true_peak(frames: &[[f32; 2]]) -> f64 {
+        let mut tracker = TruePeak::new();
+        tracker.history.extend_from_slice(frames);
+        tracker.history.resize(tracker.history.len() + PEAK_TAPS, [0.0; 2]);
+        let mut peak = 0.0f32;
+        for window in tracker.history.windows(PEAK_TAPS) {
+            for taps in &tracker.phases {
+                let (mut left, mut right) = (0.0f32, 0.0f32);
+                for (tap, frame) in taps.iter().zip(window) {
+                    left += tap * frame[0];
+                    right += tap * frame[1];
+                }
+                peak = peak.max(left.abs()).max(right.abs());
+            }
+        }
+        f64::from(peak)
+    }
+
+    #[test]
+    fn pruned_true_peak_is_bit_identical_to_unpruned() {
+        let silence = vec![[0.0f32; 2]; HOP_FRAMES * 2 + 13];
+        let mut impulse = vec![[0.0f32; 2]; HOP_FRAMES * 2 + 17];
+        impulse[10] = [0.25, -0.25];
+        impulse[HOP_FRAMES + 5] = [-1.0, 0.99];
+        impulse[HOP_FRAMES * 2] = [0.5, 0.5];
+        let sine_wave: Vec<[f32; 2]> = sine(12_000.0, 0.5, PI / 4.0, 0.25).collect();
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        let mixed: Vec<[f32; 2]> = (0..HOP_FRAMES * 3 + 31)
+            .map(|index| {
+                seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+                let noise = ((seed >> 40) as f32 / (1u32 << 24) as f32) * 2.0 - 1.0;
+                let env = match index / (HOP_FRAMES / 2) {
+                    0 => 0.0,
+                    1 => 0.05,
+                    2 => 0.85,
+                    3 => 0.15,
+                    _ => 0.6,
+                };
+                let tone = (2.0 * PI * 997.0 * index as f64 / 48_000.0).sin() as f32;
+                [env * (0.7 * tone + 0.3 * noise), env * (-0.5 * tone + 0.5 * noise)]
+            })
+            .collect();
+        for (name, frames) in [("silence", &silence), ("impulse", &impulse), ("sine", &sine_wave), ("mixed", &mixed)] {
+            let mut tracker = TruePeak::new();
+            for &frame in frames {
+                tracker.push(frame);
+            }
+            let got = tracker.finish();
+            let want = unpruned_true_peak(frames);
+            assert_eq!(got.to_bits(), want.to_bits(), "{name}: got {got:?}, want {want:?}");
+        }
     }
 }

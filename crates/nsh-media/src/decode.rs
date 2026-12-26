@@ -33,7 +33,7 @@ const IDLE_PASSES: u64 = 30;
 const STDERR_LIMIT: usize = 64 * 1024;
 const MAX_LEAD_FRAMES: usize = 600;
 const READ_AHEAD: usize = 6;
-const READ_AHEAD_BYTES: usize = 32 * 1024 * 1024;
+const READ_AHEAD_BYTES: usize = 128 * 1024 * 1024;
 const WINDOW_BYTES: usize = 32 * 1024 * 1024;
 const BACKWARD_WINDOW_BYTES: usize = 256 * 1024 * 1024;
 const BACKWARD_STEP: usize = 2;
@@ -948,12 +948,13 @@ fn decode_arguments(source: &VideoSource, start: Option<f64>) -> Vec<OsString> {
 
 struct Raw {
     bytes: Vec<u8>,
-    pool: BufferPool,
+    raw_pool: BufferPool,
+    rgba_pool: BufferPool,
 }
 
 impl Drop for Raw {
     fn drop(&mut self) {
-        self.pool.give(std::mem::take(&mut self.bytes));
+        self.raw_pool.give(std::mem::take(&mut self.bytes));
     }
 }
 
@@ -963,13 +964,23 @@ struct Decoded {
 }
 
 impl Decoded {
-    fn new(source: &VideoSource, bytes: Vec<u8>, demand: Demand, index: usize, pool: &BufferPool) -> Self {
+    fn new(
+        source: &VideoSource,
+        bytes: Vec<u8>,
+        demand: Demand,
+        index: usize,
+        raw_pool: &BufferPool,
+        rgba_pool: &BufferPool,
+    ) -> Self {
         let Some(developer) = &source.developer else {
-            let picture = Picture::pooled(source.info.width, source.info.height, bytes, pool);
+            let picture = Picture::pooled(source.info.width, source.info.height, bytes, rgba_pool);
             return Self { raw: None, made: vec![(View::default(), picture)] };
         };
-        let made = (index >= demand.from).then(|| (demand.view, developer.develop(&bytes, demand.view, pool)));
-        Self { raw: Some(Raw { bytes, pool: pool.clone() }), made: made.into_iter().collect() }
+        let made = (index >= demand.from).then(|| (demand.view, developer.develop(&bytes, demand.view, rgba_pool)));
+        Self {
+            raw: Some(Raw { bytes, raw_pool: raw_pool.clone(), rgba_pool: rgba_pool.clone() }),
+            made: made.into_iter().collect(),
+        }
     }
 
     fn picture(&mut self, source: &VideoSource, view: View) -> Option<Picture> {
@@ -977,7 +988,7 @@ impl Decoded {
             return Some(picture.clone());
         }
         let (developer, raw) = (source.developer.as_ref()?, self.raw.as_ref()?);
-        let picture = developer.develop(&raw.bytes, view, &raw.pool);
+        let picture = developer.develop(&raw.bytes, view, &raw.rgba_pool);
         self.made.push((view, picture.clone()));
         Some(picture)
     }
@@ -1042,7 +1053,8 @@ impl Feed {
         killer: &DecoderKill,
         ahead: usize,
         generation: u64,
-        pool: BufferPool,
+        raw_pool: BufferPool,
+        rgba_pool: BufferPool,
     ) -> Result<Self, MediaError> {
         let decoder = Frames::open(source, start, killer, generation)?;
         let process = decoder.process();
@@ -1053,7 +1065,17 @@ impl Feed {
         let worker = thread::Builder::new()
             .name("nsh-media-read-ahead".into())
             .spawn(move || {
-                read_ahead(decoder, &read_source, start, &read_demand, &sender, worker_killer, generation, pool);
+                read_ahead(
+                    decoder,
+                    &read_source,
+                    start,
+                    &read_demand,
+                    &sender,
+                    worker_killer,
+                    generation,
+                    raw_pool,
+                    rgba_pool,
+                );
             })
             .map_err(|error| MediaError::io("spawn the read-ahead thread", error))?;
         Ok(Self {
@@ -1114,30 +1136,32 @@ fn read_ahead(
     sender: &SyncSender<Frame>,
     killer: DecoderKill,
     generation: u64,
-    pool: BufferPool,
+    raw_pool: BufferPool,
+    rgba_pool: BufferPool,
 ) {
     let frame_len = source.raw_len();
+    let frame_pool = if source.developer.is_some() { &raw_pool } else { &rgba_pool };
     let mut index = start;
     loop {
         if killer.generation() != generation {
             let _ = sender.try_send(Err(decode_cancelled()));
             return;
         }
-        let mut buffer = pool.take(frame_len);
+        let mut buffer = frame_pool.take(frame_len);
         let frame = match decoder.read_into(&mut buffer) {
             Ok(true) => {
                 let demand = *demand.lock().unwrap_or_else(PoisonError::into_inner);
-                Ok((index, Decoded::new(source, buffer, demand, index, &pool)))
+                Ok((index, Decoded::new(source, buffer, demand, index, &raw_pool, &rgba_pool)))
             }
             Ok(false) => {
-                pool.give(buffer);
+                frame_pool.give(buffer);
                 if killer.generation() != generation {
                     let _ = sender.try_send(Err(decode_cancelled()));
                 }
                 return;
             }
             Err(error) => {
-                pool.give(buffer);
+                frame_pool.give(buffer);
                 Err(error)
             }
         };
@@ -1202,7 +1226,8 @@ pub struct Decoders {
     limit: usize,
     ahead: usize,
     readers: Vec<Reader>,
-    pool: BufferPool,
+    raw_pool: BufferPool,
+    rgba_pool: BufferPool,
     stamp: u64,
     pass: u64,
     starts: u64,
@@ -1217,7 +1242,8 @@ impl Decoders {
             limit: limit.max(1),
             ahead: READ_AHEAD,
             readers: Vec::new(),
-            pool: BufferPool::default(),
+            raw_pool: BufferPool::default(),
+            rgba_pool: BufferPool::default(),
             stamp: 0,
             pass: 0,
             starts: 0,
@@ -1392,15 +1418,27 @@ impl Decoders {
         reader.window.clear();
         reader.source = source.clone();
         reader.window_len = (window / frame_len.max(1)).clamp(MIN_WINDOW, MAX_WINDOW);
-        reader.feed = Some(Feed::open(source, start, demand, &self.killer, ahead, self.generation, self.pool.clone())?);
+        reader.feed = Some(Feed::open(
+            source,
+            start,
+            demand,
+            &self.killer,
+            ahead,
+            self.generation,
+            self.raw_pool.clone(),
+            self.rgba_pool.clone(),
+        )?);
         self.starts += 1;
         Ok(())
     }
 
     fn read_ahead_frames(&self, slot: usize, frame_len: usize) -> usize {
+        if self.ahead == 0 {
+            return 0;
+        }
         let others =
             self.readers.iter().enumerate().filter(|(other, reader)| *other != slot && reader.feed.is_some()).count();
-        (READ_AHEAD_BYTES / frame_len.max(1) / (others + 1)).min(self.ahead)
+        (READ_AHEAD_BYTES / frame_len.max(1) / (others + 1)).clamp(1, self.ahead)
     }
 
     fn advance(&mut self, slot: usize, target: usize, demand: Demand) -> Result<(), MediaError> {

@@ -95,6 +95,33 @@ struct Side<'a> {
 
 impl Side<'_> {
     fn copy(&self, turn: Turn, shift: Option<u32>, out: &mut [u8]) {
+        if !turn.swap && !turn.flip_x && !turn.flip_y {
+            if self.step == 1 && shift.is_none() {
+                if self.stride == self.width {
+                    let len = self.width * self.height;
+                    out[..len].copy_from_slice(&self.bytes[self.offset..self.offset + len]);
+                } else {
+                    for (row, out_row) in out.chunks_exact_mut(self.width).take(self.height).enumerate() {
+                        let start = self.offset + row * self.stride;
+                        out_row.copy_from_slice(&self.bytes[start..start + self.width]);
+                    }
+                }
+                return;
+            }
+            if let Some(shift) = shift
+                && self.step == 2
+            {
+                let row_bytes = self.width * 2;
+                for (row, out_row) in out.chunks_exact_mut(row_bytes).take(self.height).enumerate() {
+                    let start = self.offset + row * self.stride;
+                    let src_row = &self.bytes[start..start + row_bytes];
+                    for (dst, src) in out_row.as_chunks_mut::<2>().0.iter_mut().zip(src_row.as_chunks::<2>().0) {
+                        *dst = (u16::from_le_bytes(*src) >> shift).to_le_bytes();
+                    }
+                }
+                return;
+            }
+        }
         let (step, stride) = (self.step as isize, self.stride as isize);
         let (columns, rows, mut across, mut down) =
             if turn.swap { (self.height, self.width, stride, step) } else { (self.width, self.height, step, stride) };

@@ -1,6 +1,3 @@
-//! The native Linux encoder: `gst-launch-1.0` builds the pipeline; NV12 frames come in on its stdin, and the audio
-//! mix is read from a WAV file written first. The pipeline is pure code, so its tests run everywhere.
-
 use std::{fs::File, io::Write, path::Path};
 
 #[cfg(target_os = "linux")]
@@ -32,23 +29,17 @@ const AAC_ENCODERS: &[&str] = &["fdkaacenc", "avenc_aac", "voaacenc", "faac"];
 #[cfg(target_os = "linux")]
 const OPUS_ENCODERS: &[&str] = &["opusenc"];
 
-/// The default bit rate of the encoders that take a bit rate and get no CRF, as the other native paths use.
 const DEFAULT_BITS_PER_SECOND: u64 = 12_000_000;
-/// The VP9 target bit rate in constant-quality mode: a ceiling, so that the CRF decides the rate.
 const VP9_CEILING_BITS_PER_SECOND: u64 = 50_000_000;
 #[cfg(target_os = "linux")]
 const AAC_BITS_PER_SECOND: u64 = 192_000;
 #[cfg(target_os = "linux")]
 const OPUS_BITS_PER_SECOND: u64 = 160_000;
-/// How long the pipeline may go without a change to the output file before `gst-launch-1.0` is killed.
 #[cfg(target_os = "linux")]
 const FINISH_LIMIT: Duration = Duration::from_secs(120);
-/// How often finish looks at the pipeline and the output file.
 #[cfg(target_os = "linux")]
 const FINISH_POLL: Duration = Duration::from_millis(50);
 
-/// The video encoder candidates for `codec`. Software encoders come first, so a hardware one is taken only when no
-/// software one is installed; `Software` leaves hardware encoders out.
 pub(crate) fn video_candidates(codec: Codec, hardware: Hardware) -> Vec<&'static str> {
     let (software, hardware_names): (&[&str], &[&str]) = match codec {
         Codec::H264 => (H264_SOFTWARE, H264_HARDWARE),
@@ -71,13 +62,10 @@ pub(crate) fn video_candidates(codec: Codec, hardware: Hardware) -> Vec<&'static
     }
 }
 
-/// The first candidate that `exists` accepts.
 pub(crate) fn choose_element(candidates: &[&'static str], exists: impl Fn(&str) -> bool) -> Option<&'static str> {
     candidates.iter().copied().find(|name| exists(name))
 }
 
-/// A video encoder element with its rate control: a CRF where the encoder has one, else a bit rate. Hardware
-/// encoders and openh264enc take a bit rate only, and the CRF does not apply to them.
 pub(crate) fn video_element(element: &str, crf: Option<u8>, bitrate: Option<u64>) -> String {
     let crf = crf.unwrap_or(18);
     let kilobits = bitrate.unwrap_or(DEFAULT_BITS_PER_SECOND).div_ceil(1000);
@@ -91,9 +79,11 @@ pub(crate) fn video_element(element: &str, crf: Option<u8>, bitrate: Option<u64>
             None => format!("x265enc speed-preset=veryfast option-string={}", quote(&format!("crf={crf}"))),
         },
         "vp9enc" => match bitrate {
-            Some(bits) => format!("vp9enc end-usage=vbr target-bitrate={bits} row-mt=true"),
+            Some(bits) => format!("vp9enc end-usage=vbr target-bitrate={bits} deadline=1000000 row-mt=true"),
             None => {
-                format!("vp9enc end-usage=cq cq-level={crf} target-bitrate={VP9_CEILING_BITS_PER_SECOND} row-mt=true")
+                format!(
+                    "vp9enc end-usage=cq cq-level={crf} target-bitrate={VP9_CEILING_BITS_PER_SECOND} deadline=1000000 row-mt=true"
+                )
             }
         },
         "openh264enc" => format!("openh264enc bitrate={}", bitrate.unwrap_or(DEFAULT_BITS_PER_SECOND)),
@@ -101,7 +91,6 @@ pub(crate) fn video_element(element: &str, crf: Option<u8>, bitrate: Option<u64>
     }
 }
 
-/// The GStreamer audio encoder element with its bit rate.
 #[cfg(target_os = "linux")]
 fn audio_element(element: &str) -> String {
     match element {
@@ -110,8 +99,6 @@ fn audio_element(element: &str) -> String {
     }
 }
 
-/// Quotes `value` for GStreamer's pipeline parser: double quotes, with backslashes and quotes escaped. Used for every
-/// value taken from the user, such as a path with spaces, `!` or quotes.
 pub(crate) fn quote(value: &str) -> String {
     let mut quoted = String::with_capacity(value.len() + 2);
     quoted.push('"');
@@ -125,13 +112,10 @@ pub(crate) fn quote(value: &str) -> String {
     quoted
 }
 
-/// The argument list of `gst-launch-1.0`: one token per argument, as gst_parse_launchv reads them. Each element and
-/// property is its own token, and `!` links two elements. A quoted value is one token.
 #[derive(Default)]
 pub(crate) struct Tokens(Vec<String>);
 
 impl Tokens {
-    /// The words of `text`, one token each. `text` must hold no user-supplied values.
     fn stage(&mut self, text: &str) {
         self.0.extend(text.split_whitespace().map(str::to_string));
     }
@@ -149,8 +133,6 @@ impl Tokens {
     }
 }
 
-/// The pipeline tokens. The muxer comes first, so that the branches can name it. `video` is an encoder element from
-/// `video_element`; `audio` is an audio encoder element and the WAV it reads. `blocksize` is one NV12 frame in bytes.
 pub(crate) fn description(
     size: FrameSize,
     fps: Fps,
@@ -187,7 +169,8 @@ pub(crate) fn description(
         fps.as_arg()
     ));
     tokens.link();
-    tokens.stage("queue");
+    let queue_bytes = (blocksize * 4).max(16 * 1024 * 1024);
+    tokens.stage(&format!("queue max-size-bytes={queue_bytes}"));
     tokens.link();
     tokens.stage("videoconvert");
     tokens.link();
@@ -238,12 +221,10 @@ fn path_text(path: &Path) -> Result<&str, MediaError> {
     })
 }
 
-/// The row length GStreamer's NV12 expects for `width` pixels: rounded up to a multiple of 4.
 pub(crate) fn padded_stride(width: u32) -> usize {
     (width as usize).div_ceil(4) * 4
 }
 
-/// Writes the whole mix of `clips` to a WAV file at `path`, before the pipeline starts reading it.
 pub(crate) fn write_mix_wav(
     path: &Path,
     clips: &[AudioInput],
@@ -265,7 +246,6 @@ pub(crate) fn write_mix_wav(
     }
 }
 
-/// The file a render's audio mix is written to: next to the output, named with the process id.
 #[cfg(target_os = "linux")]
 fn audio_path(output: &Path) -> PathBuf {
     let mut name = output.as_os_str().to_owned();
@@ -273,12 +253,10 @@ fn audio_path(output: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
-/// A video encode through `gst-launch-1.0`. See the module comment.
 #[cfg(target_os = "linux")]
 pub struct GStreamerEncoder {
     config: EncoderConfig,
     process: FfmpegProcess,
-    /// Kept outside the process lock, so a blocked write never holds it.
     stdin: Option<ChildStdin>,
     stderr: Option<JoinHandle<String>>,
     audio_file: Option<PathBuf>,
@@ -289,7 +267,6 @@ pub struct GStreamerEncoder {
 
 #[cfg(target_os = "linux")]
 impl GStreamerEncoder {
-    /// Checks the codec, container, pixel format and elements, writes the audio mix, and starts `gst-launch-1.0`.
     pub(crate) fn new(config: EncoderConfig) -> Result<Self, MediaError> {
         config.validate()?;
         let container = config.container()?;
@@ -337,7 +314,6 @@ impl GStreamerEncoder {
         let stride = padded_stride(config.size.width);
         let blocksize = stride * config.size.height as usize * 3 / 2;
         let wav = audio_name.map(|_| audio_path(&config.output));
-        // A partial WAV is removed on error; the mixing error is the one to report.
         if let Some(wav) = &wav
             && let Err(error) = write_mix_wav(wav, &config.audio, config.duration_s(), config.loudness.as_ref())
         {
@@ -394,12 +370,10 @@ impl GStreamerEncoder {
         &self.config
     }
 
-    /// The child's kill handle, for another thread to stop the pipeline.
     pub(crate) fn process(&self) -> FfmpegProcess {
         self.process.clone()
     }
 
-    /// Writes one NV12 frame, with rows padded to a multiple of 4. Blocks while the pipe is full.
     pub fn write_frame(&mut self, frame: &Frame) -> Result<(), MediaError> {
         if self.frames_written >= self.config.frames {
             return Err(MediaError::Writer(format!(
@@ -423,8 +397,6 @@ impl GStreamerEncoder {
         }
     }
 
-    /// Closes the pipe and waits for `gst-launch-1.0` to finish the file, at most `FINISH_LIMIT` after the last
-    /// frame. Then it checks the exit status and the frame count.
     pub fn finish(mut self) -> Result<EncodeSummary, MediaError> {
         drop(self.stdin.take());
         let status = self.wait_for_pipeline()?;
@@ -453,8 +425,6 @@ impl GStreamerEncoder {
         })
     }
 
-    /// Waits for the pipeline to exit. The limit counts from the last change to the output file, which is progress:
-    /// faststart rewrites the file after the last frame.
     fn wait_for_pipeline(&self) -> Result<ExitStatus, MediaError> {
         let mut signal = output_signal(&self.config.output);
         let mut changed = Instant::now();
@@ -483,7 +453,6 @@ impl GStreamerEncoder {
         }
     }
 
-    /// Reports a failed write: the pipeline's exit status and stderr name the cause when it died.
     fn stop_after(&mut self, error: std::io::Error) -> MediaError {
         self.finished = true;
         drop(self.stdin.take());
@@ -511,14 +480,12 @@ impl Drop for GStreamerEncoder {
                 let _ = handle.join();
             }
         }
-        // A file left behind by an encode that did not finish. Drop has no way to report it.
         if let Some(wav) = self.audio_file.take() {
             let _ = std::fs::remove_file(wav);
         }
     }
 }
 
-/// The output file's size and modification time: a change in either is progress.
 #[cfg(target_os = "linux")]
 fn output_signal(path: &Path) -> Option<(u64, Option<SystemTime>)> {
     let metadata = std::fs::metadata(path).ok()?;
@@ -530,13 +497,11 @@ fn pipeline_failure(status: &str, stderr: &str) -> MediaError {
     MediaError::Native { message: format!("gst-launch-1.0 failed ({status})\n{}", stderr_tail(stderr)) }
 }
 
-/// Starts `gst-launch-1.0` with the tokens as its arguments, in its own process group, as ffmpeg runs.
 #[cfg(target_os = "linux")]
 fn spawn_pipeline(arguments: &[String]) -> Result<std::process::Child, MediaError> {
     use std::os::unix::process::CommandExt;
     let mut command = Command::new("gst-launch-1.0");
     command.args(["-e", "-q"]).args(arguments).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped());
-    // A terminal Ctrl-C must reach supermotion only: the pipeline is stopped by closing its stdin.
     command.process_group(0);
     command.spawn().map_err(|error| {
         if error.kind() == std::io::ErrorKind::NotFound {
@@ -556,7 +521,6 @@ fn check_gst_inspect() -> Result<(), MediaError> {
     }
 }
 
-/// Whether GStreamer has the element `name`, as `gst-inspect-1.0 --exists` says.
 #[cfg(target_os = "linux")]
 fn element_exists(name: &str) -> bool {
     Command::new("gst-inspect-1.0")
@@ -591,7 +555,6 @@ fn missing_element(role: &str) -> MediaError {
 mod tests {
     use super::*;
 
-    /// The tokens of a pipeline for a 98x62 frame with an audio branch, written to `out_path`.
     fn tokens_with_audio(out_path: &str, codec: Codec, container: Container, video: &str, audio: &str) -> Vec<String> {
         description(
             FrameSize::new(98, 62),
@@ -623,7 +586,6 @@ mod tests {
             "x264enc pass=qual quantizer=18",
             "avenc_aac bitrate=192000",
         );
-        // A location token is one quoted value, so it may hold spaces and `!`; every other token is a word or a link.
         let words: Vec<&String> = tokens.iter().filter(|token| !token.starts_with("location=")).collect();
         assert!(words.iter().all(|token| !token.contains(' ')), "{tokens:?}");
         assert_eq!(tokens[0], "mp4mux");
@@ -748,11 +710,11 @@ mod tests {
     fn vp9_uses_constant_quality_with_a_high_ceiling() {
         assert_eq!(
             video_element("vp9enc", Some(32), None),
-            "vp9enc end-usage=cq cq-level=32 target-bitrate=50000000 row-mt=true"
+            "vp9enc end-usage=cq cq-level=32 target-bitrate=50000000 deadline=1000000 row-mt=true"
         );
         assert_eq!(
             video_element("vp9enc", None, Some(4_000_000)),
-            "vp9enc end-usage=vbr target-bitrate=4000000 row-mt=true"
+            "vp9enc end-usage=vbr target-bitrate=4000000 deadline=1000000 row-mt=true"
         );
         assert_eq!(video_element("openh264enc", None, None), "openh264enc bitrate=12000000");
     }

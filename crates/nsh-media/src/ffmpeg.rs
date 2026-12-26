@@ -809,9 +809,17 @@ impl EncoderConfig {
                 pair(&mut args, "-pix_fmt", pix_fmt.as_str());
             }
             _ => {
-                pair(&mut args, "-vf", video_filter(self.codec, pix_fmt, self.input));
+                pair(&mut args, "-vf", video_filter(self.codec, pix_fmt, self.input, hardware));
                 self.push_codec_args(&mut args, hardware);
-                pair(&mut args, "-pix_fmt", pix_fmt.as_str());
+                let out_pix_fmt = if hardware == Hardware::VideoToolbox
+                    && self.input == FrameLayout::Nv12
+                    && pix_fmt == PixelFormat::Yuv420p
+                {
+                    "nv12"
+                } else {
+                    pix_fmt.as_str()
+                };
+                pair(&mut args, "-pix_fmt", out_pix_fmt);
                 pair(&mut args, "-colorspace", "bt709");
                 pair(&mut args, "-color_primaries", "bt709");
                 pair(&mut args, "-color_trc", "bt709");
@@ -832,7 +840,16 @@ impl EncoderConfig {
             pair(&mut args, "-t", seconds(self.duration_s()));
         }
         if self.faststart && container.supports_faststart() {
-            pair(&mut args, "-movflags", "+faststart");
+            if container == Container::Mp4 && self.frames > 0 {
+                // why: movenc.c silently ignores -moov_size alongside -movflags +faststart and aborts if reserved - actual < 8.
+                pair(
+                    &mut args,
+                    "-moov_size",
+                    reserved_moov_size(self.frames, filter.is_some(), self.duration_s()).to_string(),
+                );
+            } else {
+                pair(&mut args, "-movflags", "+faststart");
+            }
         }
         args.push(self.output.as_os_str().to_owned());
         Ok(args)
@@ -882,7 +899,7 @@ impl EncoderConfig {
             );
             pair(&mut args, "-t", seconds(self.duration_s()));
         }
-        if container.supports_faststart() {
+        if self.faststart && container.supports_faststart() {
             pair(&mut args, "-movflags", "+faststart");
         }
         args.push(self.output.as_os_str().to_owned());
@@ -965,7 +982,16 @@ impl EncoderConfig {
             Codec::Hevc => {
                 pair(args, "-c:v", "libx265");
                 pair(args, "-preset", self.preset_or(Preset::VeryFast).name());
-                self.push_threads(args);
+                let mut params = Vec::new();
+                if let Some(threads) = self.threads {
+                    params.push(format!("pools={threads}"));
+                }
+                if self.draft && self.preset.is_none() {
+                    params.extend(["bframes=0", "rc-lookahead=0", "aq-mode=0"].into_iter().map(str::to_owned));
+                }
+                if !params.is_empty() {
+                    pair(args, "-x265-params", params.join(":"));
+                }
                 self.push_tune(args);
                 self.push_gop(args);
                 self.push_rate_args(args);
@@ -997,13 +1023,16 @@ impl EncoderConfig {
                         pair(args, "-c:v", "libaom-av1");
                         pair(args, "-cpu-used", self.preset_or(Preset::Fast).cpu_used().to_string());
                         pair(args, "-row-mt", "1");
+                        self.push_threads(args);
                     }
                     _ => {
                         pair(args, "-c:v", "libsvtav1");
                         pair(args, "-preset", self.preset_or(Preset::Fast).svt_av1().to_string());
+                        if let Some(threads) = self.threads {
+                            pair(args, "-svtav1-params", format!("lp={threads}"));
+                        }
                     }
                 }
-                self.push_threads(args);
                 self.push_gop(args);
                 self.push_rate_args(args);
             }
@@ -1224,24 +1253,16 @@ fn open_socket_stdin() -> Option<(FfmpegStdin, Stdio)> {
     const SO_SNDBUF: i32 = 0x1001;
     const SO_RCVBUF: i32 = 0x1002;
     const SO_NOSIGPIPE: i32 = 0x1022;
-    const SOCKET_BUF_BYTES: i32 = 1 << 20;
+    const SOCKET_BUF_SIZES: [i32; 3] = [4 << 20, 2 << 20, 1 << 20];
 
     unsafe extern "C" {
         fn setsockopt(socket: i32, level: i32, name: i32, value: *const std::ffi::c_void, len: u32) -> i32;
     }
 
     let (writer, reader) = UnixStream::pair().ok()?;
-    let buf_size = SOCKET_BUF_BYTES;
     let no_sigpipe = 1i32;
     // SAFETY: writer and reader are valid open socket file descriptors; pointers reference live stack i32 values.
     unsafe {
-        setsockopt(
-            writer.as_raw_fd(),
-            SOL_SOCKET,
-            SO_SNDBUF,
-            (&raw const buf_size).cast(),
-            std::mem::size_of::<i32>() as u32,
-        );
         setsockopt(
             writer.as_raw_fd(),
             SOL_SOCKET,
@@ -1249,13 +1270,30 @@ fn open_socket_stdin() -> Option<(FfmpegStdin, Stdio)> {
             (&raw const no_sigpipe).cast(),
             std::mem::size_of::<i32>() as u32,
         );
-        setsockopt(
-            reader.as_raw_fd(),
-            SOL_SOCKET,
-            SO_RCVBUF,
-            (&raw const buf_size).cast(),
-            std::mem::size_of::<i32>() as u32,
-        );
+        for buf_size in SOCKET_BUF_SIZES {
+            if setsockopt(
+                writer.as_raw_fd(),
+                SOL_SOCKET,
+                SO_SNDBUF,
+                (&raw const buf_size).cast(),
+                std::mem::size_of::<i32>() as u32,
+            ) == 0
+            {
+                break;
+            }
+        }
+        for buf_size in SOCKET_BUF_SIZES {
+            if setsockopt(
+                reader.as_raw_fd(),
+                SOL_SOCKET,
+                SO_RCVBUF,
+                (&raw const buf_size).cast(),
+                std::mem::size_of::<i32>() as u32,
+            ) == 0
+            {
+                break;
+            }
+        }
     }
     let _ = writer.shutdown(Shutdown::Read);
     let _ = reader.shutdown(Shutdown::Write);
@@ -1266,7 +1304,7 @@ fn open_socket_stdin() -> Option<(FfmpegStdin, Stdio)> {
 #[cfg(target_os = "linux")]
 fn enlarge_linux_pipe(pipe: &ChildStdin) {
     const F_SETPIPE_SZ: i32 = 1031;
-    const PIPE_BUF_BYTES: i32 = 1 << 20;
+    const PIPE_BUF_SIZES: [i32; 3] = [4 << 20, 2 << 20, 1 << 20];
 
     unsafe extern "C" {
         fn fcntl(fd: i32, cmd: i32, ...) -> i32;
@@ -1274,7 +1312,11 @@ fn enlarge_linux_pipe(pipe: &ChildStdin) {
 
     // SAFETY: pipe is an open pipe fd and F_SETPIPE_SZ takes a single c_int buffer size argument.
     unsafe {
-        let _ = fcntl(pipe.as_raw_fd(), F_SETPIPE_SZ, PIPE_BUF_BYTES);
+        for size in PIPE_BUF_SIZES {
+            if fcntl(pipe.as_raw_fd(), F_SETPIPE_SZ, size) >= 0 {
+                break;
+            }
+        }
     }
 }
 
@@ -1730,10 +1772,13 @@ fn subtitle_arguments(
     Ok(args)
 }
 
-fn video_filter(codec: Codec, pix_fmt: PixelFormat, input: FrameLayout) -> String {
+fn video_filter(codec: Codec, pix_fmt: PixelFormat, input: FrameLayout, hardware: Hardware) -> String {
     const TAGS: &str = "setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv";
     match input {
         FrameLayout::Yuv420p => return TAGS.to_owned(),
+        FrameLayout::Nv12 if hardware == Hardware::VideoToolbox && pix_fmt == PixelFormat::Yuv420p => {
+            return TAGS.to_owned();
+        }
         FrameLayout::Nv12 => return format!("{TAGS},format={}", pix_fmt.as_str()),
         FrameLayout::Rgba => {}
     }
@@ -1747,12 +1792,35 @@ fn video_filter(codec: Codec, pix_fmt: PixelFormat, input: FrameLayout) -> Strin
     chain
 }
 
+fn reserved_moov_size(frames: u64, has_audio: bool, duration_s: f64) -> u64 {
+    let base = 32 * 1024u64;
+    let video = frames.saturating_mul(64);
+    let audio = if has_audio {
+        let secs = if duration_s.is_finite() && duration_s > 0.0 { duration_s.ceil() as u64 } else { 0 };
+        (16 * 1024u64).saturating_add(secs.saturating_mul(2048))
+    } else {
+        0
+    };
+    base.saturating_add(video).saturating_add(audio)
+}
+
 fn audio_graph(
     audio: &[AudioInput],
     shapes: &[StreamShape],
     duration_s: f64,
     first_input: usize,
     normalize: Option<&str>,
+) -> String {
+    audio_graph_inner(audio, shapes, duration_s, first_input, normalize, true)
+}
+
+fn audio_graph_inner(
+    audio: &[AudioInput],
+    shapes: &[StreamShape],
+    duration_s: f64,
+    first_input: usize,
+    normalize: Option<&str>,
+    limit_tail: bool,
 ) -> String {
     let (_, file_of_clip) = audio_files(audio);
     let mut streams: Vec<(usize, usize)> = Vec::new();
@@ -1836,11 +1904,15 @@ fn audio_graph(
     }
     let inputs: String = (0..audio.len()).map(|index| format!("[a{index}]")).collect();
     let mix = format!("{inputs}amix=inputs={}:normalize=0:dropout_transition=0", audio.len());
-    match normalize {
-        None => chains.push(format!("{mix},{MASTER_LIMITER}[aout]")),
-        Some(filter) => {
+    match (normalize, limit_tail) {
+        (None, _) => chains.push(format!("{mix},{MASTER_LIMITER}[aout]")),
+        (Some(filter), true) => {
             chains.push(format!("{mix}{}[mix]", silence_until(duration_s)));
             chains.push(format!("[mix]{filter},{MASTER_LIMITER}[aout]"));
+        }
+        (Some(filter), false) => {
+            chains.push(format!("{mix}{}[mix]", silence_until(duration_s)));
+            chains.push(format!("[mix]{filter}[aout]"));
         }
     }
     chains.join(";")
@@ -2144,7 +2216,7 @@ fn run_loudness_measure(
 ) -> Result<Option<LoudnessMeasure>, MediaError> {
     let binary = ffmpeg_binary();
     let filter = format!("{MASTER_LIMITER},aresample=192000,{filter}{COUNT_ALL_ONCE}");
-    let graph = AudioFilter::new(audio_graph(audio, &stream_shapes(audio), duration_s, 0, Some(&filter)))?;
+    let graph = AudioFilter::new(audio_graph_inner(audio, &stream_shapes(audio), duration_s, 0, Some(&filter), false))?;
     let mut args: Vec<OsString> = Vec::new();
     for name in ["-hide_banner", "-nostats", "-v", "info", "-y"] {
         flag(&mut args, name);
@@ -2266,7 +2338,9 @@ pub fn encode_audio(
     };
     let binary = ffmpeg_binary();
     let mix = audio_graph(audio, &stream_shapes(audio), duration_s, 0, normalize.as_deref());
-    let filter = AudioFilter::new(mix.replace("[aout]", &format!("{}[aout]", silence_until(duration_s))))?;
+    let graph =
+        if normalize.is_none() { mix.replace("[aout]", &format!("{}[aout]", silence_until(duration_s))) } else { mix };
+    let filter = AudioFilter::new(graph)?;
     let args = audio_only_arguments(output, audio, duration_s, container, bitrate, &filter);
     run_cancellable(&binary, &args, "nsh-media-ffmpeg-audio", cancelled)
 }
@@ -2370,7 +2444,8 @@ mod tests {
         assert!(has_pair(&args, "-color_primaries", "bt709"));
         assert!(has_pair(&args, "-color_trc", "bt709"));
         assert!(has_pair(&args, "-color_range", "tv"));
-        assert!(has_pair(&args, "-movflags", "+faststart"));
+        assert!(has_pair(&args, "-moov_size", &reserved_moov_size(30, false, 1.0).to_string()));
+        assert!(!args.contains(&"-movflags".to_string()));
         assert!(args.contains(&"-an".to_string()));
         assert!(has_pair(&args, "-pix_fmt", "rgba"));
         assert_eq!(args.last().unwrap(), "out.mp4");
