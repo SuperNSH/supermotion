@@ -69,6 +69,39 @@ impl Default for CompileOptions {
     }
 }
 
+#[derive(Clone)]
+pub(crate) struct LazySourceMap {
+    raw: Arc<str>,
+    prelude_lines: usize,
+    scratch_dir: PathBuf,
+    app: PathBuf,
+    rewritten: Arc<OnceLock<Option<Arc<str>>>>,
+}
+
+impl LazySourceMap {
+    fn new(raw: String, prelude_lines: usize, scratch_dir: PathBuf, app: PathBuf) -> Self {
+        Self { raw: Arc::from(raw), prelude_lines, scratch_dir, app, rewritten: Arc::new(OnceLock::new()) }
+    }
+
+    pub(crate) fn rewritten(&self) -> Option<&str> {
+        self.rewritten
+            .get_or_init(|| {
+                rewrite_source_map(&self.raw, self.prelude_lines, |name| {
+                    project_name(&self.scratch_dir, &self.app, name)
+                })
+                .map(Arc::<str>::from)
+            })
+            .as_deref()
+    }
+
+    pub(crate) fn symbolicate(&self, text: &str) -> String {
+        match self.rewritten() {
+            Some(map) => nsh_engine::symbolicate(map, text),
+            None => text.to_owned(),
+        }
+    }
+}
+
 pub struct Bundle {
     pub(crate) engine: nsh_engine::Bundle,
     pub(crate) scratch: tempfile::TempDir,
@@ -76,6 +109,7 @@ pub struct Bundle {
     pub(crate) asset_root: PathBuf,
     pub(crate) seed: u64,
     pub(crate) code: String,
+    pub(crate) source_map: Option<LazySourceMap>,
     pub(crate) extensions: Extensions,
     pub(crate) studio: bool,
     pub(crate) user_files: Vec<PathBuf>,
@@ -201,25 +235,20 @@ fn link(
         prelude.push_str(&format!("\nglobalThis.__superMotionFps = {fps:?};"));
     }
     let code = format!("{prelude}\n{}", bundled.code);
-    let source_map = bundled
-        .source_map
-        .as_deref()
-        .and_then(|map| rewrite_source_map(map, prelude.lines().count(), |name| project_name(&scratch_dir, app, name)));
+    let source_map =
+        bundled.source_map.map(|map| LazySourceMap::new(map, prelude.lines().count(), scratch_dir, app.to_path_buf()));
     let used_ui_sets: Vec<SetDescription> =
         ui_sets.into_iter().filter(|set| bundled.natives.iter().any(|native| native == &set.specifier)).collect();
     let bytecode = nsh_js::compile_bytecode_with(&code, nsh_js::Strip::Source, &used_ui_sets)
         .map_err(|e| Error::bundle(&entry, e))?;
     let capabilities = bundled.capabilities.as_ref().map(|c| c.to_json().to_string());
     // SAFETY: the bytecode was compiled by this build from the app's sources.
-    let mut engine = unsafe { nsh_engine::Bundle::bytecode(bytecode) }
+    let engine = unsafe { nsh_engine::Bundle::bytecode(bytecode) }
         .with_capabilities_json(capabilities.as_deref())
         .map_err(|e| Error::bundle(&entry, e))?
         .with_links(bundled.links)
         .with_main_window(bundled.main_window.as_deref())
         .with_application(bundled.application.as_deref());
-    if let Some(map) = source_map {
-        engine = engine.with_source_map(Arc::<str>::from(map));
-    }
     let asset_root = bundled.asset_root.clone();
     Ok(Bundle {
         engine,
@@ -228,6 +257,7 @@ fn link(
         asset_root,
         seed: options.seed,
         code,
+        source_map,
         // why: nsh_base supplies theme token rules even when the entry imports no nsh/base component.
         extensions: options.extensions.clone(),
         studio: options.studio,
@@ -1600,6 +1630,25 @@ mount(() => <Composition id="main" width={32} height={18} fps={30} durationInFra
         let shifted2: Value = serde_json::from_str(&shift_source_map(with_content, 3).expect("a map")).expect("JSON");
         assert_eq!(shifted2["mappings"], json!(";;;AAAA"));
         assert_eq!(shifted2["sourcesContent"], json!(["const s = '\"mappings\":\"fake\"';"]));
+    }
+
+    #[test]
+    fn lazy_source_map_symbolication_matches_eager_rewrite_byte_for_byte() {
+        let scratch = Path::new("/tmp/build");
+        let app = Path::new("/work/app");
+        let raw = r#"{"version":3,"sources":["../../work/app/ui/card.tsx"],"mappings":"AAAA,KAAK"}"#;
+        let prelude_lines = 8;
+        let stack = "TypeError: boom\n    at render (bundle.js:9:6)";
+
+        let eager_map = rewrite_source_map(raw, prelude_lines, |name| project_name(scratch, app, name)).unwrap();
+        let eager = nsh_engine::symbolicate(&eager_map, stack);
+
+        let lazy = LazySourceMap::new(raw.to_owned(), prelude_lines, scratch.to_path_buf(), app.to_path_buf());
+        assert!(lazy.rewritten.get().is_none(), "source map rewrite is deferred until first error");
+        let lazy_out = lazy.symbolicate(stack);
+        assert!(lazy.rewritten.get().is_some(), "source map rewrite is cached after first error");
+        assert_eq!(lazy_out, eager);
+        assert_eq!(lazy_out, "TypeError: boom\n    at render (ui/card.tsx:1:6)");
     }
 
     #[test]

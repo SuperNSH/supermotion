@@ -24,7 +24,7 @@ use serde_json::{Value, json};
 use crate::{
     assets::AssetResolver,
     batch,
-    bundle::Bundle,
+    bundle::{Bundle, LazySourceMap},
     error::Error,
     kit::Kit,
     reading_speed::{CaptionPage, parse_pages},
@@ -354,6 +354,7 @@ pub struct Driver<M: TextEngine + 'static> {
     epoch: Instant,
     host: HostChannel,
     kit: Arc<Kit>,
+    source_map: Option<LazySourceMap>,
     bake_cache: PathBuf,
     bake_reports: Vec<crate::review::BakeReport>,
     sink: Sink,
@@ -568,6 +569,7 @@ impl<M: TextEngine + 'static> Driver<M> {
             epoch,
             host,
             kit,
+            source_map: bundle.source_map.clone(),
             bake_cache: crate::remote::current().cache().to_path_buf(),
             bake_reports: Vec::new(),
             sink,
@@ -1123,20 +1125,28 @@ impl<M: TextEngine + 'static> Driver<M> {
         self.report_errors()
     }
 
+    fn symbolicate(&self, message: &str) -> String {
+        match &self.source_map {
+            Some(map) => map.symbolicate(message),
+            None => message.to_owned(),
+        }
+    }
+
     fn report_errors(&self) -> Result<(), Error> {
         if self.sink.has_errors.load(Ordering::Acquire)
             && let Some(message) = lock(&self.sink.errors).first()
         {
-            crate::app_log::uncaught_reported(message);
+            let message = self.symbolicate(message);
+            crate::app_log::uncaught_reported(&message);
             return Err(Error::engine(format!("the app failed: {message}")));
         }
         if self.has_shared_error.load(Ordering::Acquire) {
             let shared = lock(&self.shared);
             if let Some(message) = shared.metadata_failure.as_ref() {
-                return Err(Error::Metadata(message.clone()));
+                return Err(Error::Metadata(self.symbolicate(message)));
             }
             if let Some(message) = shared.errors.first() {
-                return Err(Error::composition(message.clone()));
+                return Err(Error::composition(self.symbolicate(message)));
             }
         }
         Ok(())
