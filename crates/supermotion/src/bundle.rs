@@ -367,9 +367,12 @@ pub(crate) fn merged_config(app: &Path, entry: &Path) -> Result<Map<String, Valu
 
 fn write_scratch(scratch: &Path, app: &Path, config: &Map<String, Value>, entry: &Path) -> Result<(), Error> {
     write_config(scratch, config, entry)?;
-    let with_gl = app_uses_gl_transitions(app, entry, config);
-    let cache = if with_gl { module_cache(&scratch_root())? } else { module_cache_no_gl(&scratch_root())? };
-    link_modules(&cache, scratch, with_gl)?;
+    let (cache, with_gl, gl_override) = match gl_transition_use(app, entry, config) {
+        GlTransitionUse::None => (module_cache_no_gl(&scratch_root())?, false, None),
+        GlTransitionUse::Subset(text) => (module_cache(&scratch_root())?, true, Some(text)),
+        GlTransitionUse::All => (module_cache(&scratch_root())?, true, None),
+    };
+    link_modules(&cache, scratch, with_gl, gl_override.as_deref())?;
     let wrapper = format!("import {};\n", import_literal(scratch, entry));
     std::fs::write(scratch.join("wrapper.tsx"), wrapper).map_err(|e| Error::io("writing the build's entry", e))?;
     copy_locales(app, scratch)?;
@@ -476,45 +479,151 @@ fn has_user_alias(config: &Map<String, Value>) -> bool {
         })
 }
 
-fn app_uses_gl_transitions(app: &Path, entry: &Path, config: &Map<String, Value>) -> bool {
+enum GlTransitionUse {
+    None,
+    Subset(String),
+    All,
+}
+
+fn gl_transitions_source() -> &'static str {
+    TSX_FILES.iter().find(|(name, _)| *name == GL_TRANSITIONS_FILE).map(|(_, src)| *src).unwrap_or(GL_TRANSITIONS_STUB)
+}
+
+fn slice_gl_transitions(names: &FxHashSet<String>) -> Option<String> {
+    if names.is_empty() {
+        return None;
+    }
+    let source = gl_transitions_source();
+    let header = "export const GL_TRANSITIONS = {\n";
+    let footer = "} as const;\n";
+    let body = source.strip_prefix(header)?.strip_suffix(footer)?;
+    let mut found = FxHashSet::default();
+    let mut total = 0usize;
+    let mut out = String::from(header);
+    let mut rest = body;
+    while !rest.is_empty() {
+        let end = rest.find("\n  },\n")? + "\n  },\n".len();
+        let entry = &rest[..end];
+        rest = &rest[end..];
+        let name = entry.strip_prefix("  ")?.split_once(": {\n")?.0;
+        total += 1;
+        if names.contains(name) {
+            found.insert(name);
+            out.push_str(entry);
+        }
+    }
+    if found.len() != names.len() || found.len() == total {
+        return None;
+    }
+    out.push_str(footer);
+    Some(out)
+}
+
+fn gl_transition_use(app: &Path, entry: &Path, config: &Map<String, Value>) -> GlTransitionUse {
     if has_user_alias(config) {
-        return true;
+        return GlTransitionUse::All;
     }
     let mut visited = FxHashSet::default();
     let mut queue = VecDeque::new();
     queue.push_back(entry.to_path_buf());
     if !collect_app_scripts(app, &mut queue, MAX_GL_SCAN_FILES) {
-        return true;
+        return GlTransitionUse::All;
     }
+    let mut used = FxHashSet::default();
     while let Some(file) = queue.pop_front() {
         let key = canonical(&file).unwrap_or(file);
         if !visited.insert(key.clone()) {
             continue;
         }
         if visited.len() > MAX_GL_SCAN_FILES {
-            return true;
+            return GlTransitionUse::All;
         }
         let Ok(meta) = std::fs::metadata(&key) else {
-            return true;
+            return GlTransitionUse::All;
         };
         if meta.len() as usize > MAX_SCAN_FILE_BYTES {
-            return true;
+            return GlTransitionUse::All;
         }
         let Ok(source) = std::fs::read_to_string(&key) else {
-            return true;
+            return GlTransitionUse::All;
         };
-        if source.contains("glTransition") || source.contains("GL_TRANSITIONS") {
-            return true;
+        if source.contains("GL_TRANSITIONS") {
+            return GlTransitionUse::All;
         }
         let Some(tokens) = lex_code(&source) else {
-            return true;
+            return GlTransitionUse::All;
         };
         let parent = key.parent().unwrap_or(Path::new("."));
         if !scan_gl_specifiers(&tokens, parent, &mut queue) {
-            return true;
+            return GlTransitionUse::All;
+        }
+        if source.contains("glTransition") && !collect_gl_transition_names(&tokens, &mut used) {
+            return GlTransitionUse::All;
         }
     }
-    false
+    if used.is_empty() {
+        return GlTransitionUse::None;
+    }
+    match slice_gl_transitions(&used) {
+        Some(sliced) => GlTransitionUse::Subset(sliced),
+        None => GlTransitionUse::All,
+    }
+}
+
+fn collect_gl_transition_names(tokens: &[Token], used: &mut FxHashSet<String>) -> bool {
+    let mut i = 0;
+    while i < tokens.len() {
+        if matches!(&tokens[i], Token::Ident(s) if s == "import")
+            && matches!(tokens.get(i + 1), Some(Token::Punct('{')))
+        {
+            let mut j = i + 2;
+            let mut saw_gl = false;
+            while j < tokens.len() && !matches!(tokens[j], Token::Punct('}')) {
+                if matches!(&tokens[j], Token::Ident(s) if s == "glTransition") {
+                    if matches!(tokens.get(j + 1), Some(Token::Ident(s)) if s == "as") {
+                        return false;
+                    }
+                    saw_gl = true;
+                }
+                j += 1;
+            }
+            if j >= tokens.len() {
+                return false;
+            }
+            if saw_gl
+                && !(matches!(tokens.get(j + 1), Some(Token::Ident(s)) if s == "from")
+                    && matches!(tokens.get(j + 2), Some(Token::Str(spec)) if spec == "supermotion"))
+            {
+                return false;
+            }
+            i = j + 1;
+            continue;
+        }
+        if matches!(&tokens[i], Token::Ident(s) if s == "glTransition") {
+            if i > 0 && matches!(tokens.get(i - 1), Some(Token::Punct('.'))) {
+                return false;
+            }
+            let Some(Token::Punct('(')) = tokens.get(i + 1) else {
+                return false;
+            };
+            let Some(Token::Str(name)) = tokens.get(i + 2) else {
+                return false;
+            };
+            let Some(Token::Punct(',' | ')')) = tokens.get(i + 3) else {
+                return false;
+            };
+            used.insert(name.clone());
+            i += 4;
+            continue;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[cfg(test)]
+fn app_uses_gl_transitions(app: &Path, entry: &Path, config: &Map<String, Value>) -> bool {
+    !matches!(gl_transition_use(app, entry, config), GlTransitionUse::None)
 }
 
 fn scan_gl_specifiers(tokens: &[Token], dir: &Path, queue: &mut VecDeque<PathBuf>) -> bool {
@@ -643,16 +752,24 @@ fn link_module_dir(from: &Path, to: &Path) -> std::io::Result<()> {
     }
 }
 
-fn link_modules(cache: &Path, scratch: &Path, with_gl: bool) -> Result<(), Error> {
+fn link_modules(cache: &Path, scratch: &Path, with_gl: bool, gl_override: Option<&str>) -> Result<(), Error> {
     for (dir, groups) in MODULE_DIRS {
         let target_dir = scratch.join(dir);
-        if link_module_dir(&cache.join(dir), &target_dir).is_ok() {
+        let override_here = if dir == "supermotion" { gl_override } else { None };
+        if override_here.is_none() && link_module_dir(&cache.join(dir), &target_dir).is_ok() {
             continue;
         }
         for (name, source) in groups.iter().copied().flatten() {
             let to = target_dir.join(name);
             if let Some(parent) = to.parent() {
                 std::fs::create_dir_all(parent).map_err(|e| Error::io("creating the build directory", e))?;
+            }
+            if *name == GL_TRANSITIONS_FILE
+                && let Some(text) = override_here
+            {
+                std::fs::write(&to, text)
+                    .map_err(|e| Error::io(format!("writing the authoring module ({name})"), e))?;
+                continue;
             }
             if std::fs::hard_link(cache.join(dir).join(name), &to).is_err() {
                 let text = if !with_gl && dir == "supermotion" && *name == GL_TRANSITIONS_FILE {
@@ -1459,7 +1576,7 @@ mount(() => <Composition id="main" width={32} height={18} fps={30} durationInFra
 
         std::fs::write(&index, super::TSX_FILES[0].1).unwrap();
         let scratch = tempfile::tempdir().unwrap();
-        super::link_modules(&cache, scratch.path(), true).unwrap();
+        super::link_modules(&cache, scratch.path(), true, None).unwrap();
         for (dir, groups) in super::MODULE_DIRS {
             for (name, source) in groups.iter().copied().flatten() {
                 assert_eq!(
@@ -1523,6 +1640,79 @@ mount(() => null);
         let bare = dir.path().join("bare.tsx");
         std::fs::write(&bare, r#"import { transition } from "some-pkg"; export default transition;"#).unwrap();
         assert!(app_uses_gl_transitions(dir.path(), &bare, &empty));
+    }
+
+    #[test]
+    fn gl_transition_use_slices_static_literal_calls_and_falls_back_conservatively() {
+        let dir = tempfile::tempdir().unwrap();
+        let helper = dir.path().join("helper.ts");
+        std::fs::write(&helper, "export const label = 'ok';\n").unwrap();
+        let single = dir.path().join("single.tsx");
+        std::fs::write(
+            &single,
+            r#"import { mount } from "nsh";
+import { Composition, glTransition } from "supermotion";
+import { label } from "./helper";
+export const t = glTransition("Shatter", { shards: 4 });
+export const u = glTransition("HeartWipe");
+export { Composition, label };
+mount(() => null);
+"#,
+        )
+        .unwrap();
+        let empty = Map::new();
+        match gl_transition_use(dir.path(), &single, &empty) {
+            GlTransitionUse::Subset(sliced) => {
+                assert!(sliced.contains("  Shatter: {\n"));
+                assert!(sliced.contains("  HeartWipe: {\n"));
+                assert!(!sliced.contains("  Accordion: {\n"));
+                assert!(sliced.len() < gl_transitions_source().len() / 5);
+            }
+            _ => panic!("expected static subset"),
+        }
+
+        let dir_dyn = tempfile::tempdir().unwrap();
+        let dynamic = dir_dyn.path().join("dynamic.tsx");
+        std::fs::write(
+            &dynamic,
+            r#"import { glTransition } from "supermotion";
+export const make = (name: any) => glTransition(name);
+"#,
+        )
+        .unwrap();
+        assert!(matches!(gl_transition_use(dir_dyn.path(), &dynamic, &empty), GlTransitionUse::All));
+
+        let dir_typo = tempfile::tempdir().unwrap();
+        let typo = dir_typo.path().join("typo.tsx");
+        std::fs::write(
+            &typo,
+            r#"import { glTransition } from "supermotion";
+export const bad = glTransition("PageCurl");
+"#,
+        )
+        .unwrap();
+        assert!(matches!(gl_transition_use(dir_typo.path(), &typo, &empty), GlTransitionUse::All));
+
+        let dir_alias = tempfile::tempdir().unwrap();
+        let aliased = dir_alias.path().join("aliased.tsx");
+        std::fs::write(
+            &aliased,
+            r#"import { glTransition as gt } from "supermotion";
+export const bad = gt("Shatter");
+"#,
+        )
+        .unwrap();
+        assert!(matches!(gl_transition_use(dir_alias.path(), &aliased, &empty), GlTransitionUse::All));
+
+        let scratch = tempfile::tempdir().unwrap();
+        let cache = super::module_cache(scratch.path()).unwrap();
+        let out = tempfile::tempdir().unwrap();
+        let mut only_shatter = FxHashSet::default();
+        only_shatter.insert("Shatter".to_owned());
+        let sliced = slice_gl_transitions(&only_shatter).unwrap();
+        super::link_modules(&cache, out.path(), true, Some(&sliced)).unwrap();
+        assert_eq!(std::fs::read_to_string(out.path().join("supermotion/gl-transitions.ts")).unwrap(), sliced);
+        assert!(out.path().join("supermotion/index.tsx").is_file());
     }
 
     #[test]
