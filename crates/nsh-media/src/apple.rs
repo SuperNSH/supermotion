@@ -39,7 +39,7 @@ use objc2_core_video::{
     kCVPixelBufferIOSurfacePropertiesKey, kCVPixelBufferMetalCompatibilityKey, kCVPixelBufferPixelFormatTypeKey,
     kCVPixelBufferWidthKey, kCVPixelFormatType_32BGRA,
 };
-use objc2_foundation::{NSDictionary, NSError, NSNumber, NSString, NSURL};
+use objc2_foundation::{NSDictionary, NSError, NSNumber, NSString, NSURL, ns_string};
 use objc2_io_surface::IOSurfaceRef;
 
 use crate::{Codec, Container, EncodeSummary, EncoderConfig, Fps, Frame, FrameSize, MediaError};
@@ -556,6 +556,10 @@ fn compression_properties(config: &EncoderConfig) -> Result<Retained<NSDictionar
         .push((constant!(AVVideoExpectedSourceFrameRateKey), number(NSNumber::numberWithDouble(config.fps.as_f64()))));
     if config.codec == Codec::H264 {
         entries.push((constant!(AVVideoProfileLevelKey), object(constant!(AVVideoProfileLevelH264HighAutoLevel))));
+    }
+    if config.codec == Codec::Hevc {
+        // why: the software encoder that takes over when the hardware is busy writes 10-bit video unless told Main.
+        entries.push((constant!(AVVideoProfileLevelKey), object(ns_string!("HEVC_Main_AutoLevel"))));
     }
     Ok(dictionary(entries))
 }
