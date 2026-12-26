@@ -220,6 +220,7 @@ pub struct GpuRenderer {
     readbacks: Mutex<Vec<(wgpu::Buffer, u64)>>,
     direct_mappable_ring: bool,
     pipeline_cache: Option<wgpu::PipelineCache>,
+    max_immediate_size: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -643,6 +644,12 @@ impl GpuRenderer {
     fn build(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
         let adapter_info = device.adapter_info();
         let features = device.features();
+        let max_immediate_size =
+            if features.contains(wgpu::Features::IMMEDIATES) { device.limits().max_immediate_size } else { 0 };
+        let tone_immediates = max_immediate_size >= TONE_BYTES as u32;
+        let ssao_immediates = max_immediate_size >= SSAO_BYTES as u32;
+        let contact_immediates = max_immediate_size >= CONTACT_BLUR_BYTES as u32;
+        let post_immediates = max_immediate_size >= POST_BYTES as u32;
         // why: MAPPABLE_PRIMARY_BUFFERS direct-bind is only fast on unified-memory Metal; discrete Vulkan/DX12 stay on staging.
         let direct_mappable_ring = adapter_info.backend == wgpu::Backend::Metal
             && adapter_info.device_type == wgpu::DeviceType::IntegratedGpu
@@ -737,15 +744,26 @@ impl GpuRenderer {
                 entry(12, fragment, uniform(false)),
             ],
         });
-        let tone_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("supermotion-3d tone"),
-            entries: &[
-                entry(0, fragment, uniform(false)),
-                entry(1, fragment, filtered),
-                entry(2, fragment, filtered),
-                entry(3, fragment, filtering_sampler),
-            ],
-        });
+        let tone_layout = if tone_immediates {
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("supermotion-3d tone"),
+                entries: &[
+                    entry(1, fragment, filtered),
+                    entry(2, fragment, filtered),
+                    entry(3, fragment, filtering_sampler),
+                ],
+            })
+        } else {
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("supermotion-3d tone"),
+                entries: &[
+                    entry(0, fragment, uniform(false)),
+                    entry(1, fragment, filtered),
+                    entry(2, fragment, filtered),
+                    entry(3, fragment, filtering_sampler),
+                ],
+            })
+        };
         let tone_env_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("supermotion-3d tone environment"),
             entries: &[entry(0, fragment, filtered), entry(1, fragment, filtering_sampler)],
@@ -772,14 +790,32 @@ impl GpuRenderer {
             label: Some("supermotion-3d ssao depth"),
             entries: &[entry(3, fragment, depth_ms)],
         });
-        let ssao_occ_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("supermotion-3d ssao occ"),
-            entries: &[entry(0, fragment, uniform(false)), entry(1, fragment, depth_1x)],
-        });
-        let ssao_blur_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("supermotion-3d ssao blur"),
-            entries: &[entry(0, fragment, uniform(false)), entry(1, fragment, depth_1x), entry(2, fragment, filtered)],
-        });
+        let ssao_occ_layout = if ssao_immediates {
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("supermotion-3d ssao occ"),
+                entries: &[entry(1, fragment, depth_1x)],
+            })
+        } else {
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("supermotion-3d ssao occ"),
+                entries: &[entry(0, fragment, uniform(false)), entry(1, fragment, depth_1x)],
+            })
+        };
+        let ssao_blur_layout = if ssao_immediates {
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("supermotion-3d ssao blur"),
+                entries: &[entry(1, fragment, depth_1x), entry(2, fragment, filtered)],
+            })
+        } else {
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("supermotion-3d ssao blur"),
+                entries: &[
+                    entry(0, fragment, uniform(false)),
+                    entry(1, fragment, depth_1x),
+                    entry(2, fragment, filtered),
+                ],
+            })
+        };
         let dof_single_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("supermotion-3d dof"),
             entries: &[
@@ -808,28 +844,54 @@ impl GpuRenderer {
             ],
         });
         let contact_layouts = [(1, depth_1x), (2, filtered)].map(|(binding, source)| {
+            if contact_immediates {
+                device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                    label: Some("supermotion-3d contact blur"),
+                    entries: &[entry(binding, fragment, source)],
+                })
+            } else {
+                device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                    label: Some("supermotion-3d contact blur"),
+                    entries: &[entry(0, fragment, uniform(false)), entry(binding, fragment, source)],
+                })
+            }
+        });
+        let post_layout = if post_immediates {
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("supermotion-3d contact blur"),
-                entries: &[entry(0, fragment, uniform(false)), entry(binding, fragment, source)],
+                label: Some("supermotion-3d post"),
+                entries: &[
+                    entry(1, fragment, filtered),
+                    entry(2, fragment, filtering_sampler),
+                    entry(
+                        3,
+                        fragment,
+                        wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                            view_dimension: wgpu::TextureViewDimension::D3,
+                            multisampled: false,
+                        },
+                    ),
+                ],
             })
-        });
-        let post_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("supermotion-3d post"),
-            entries: &[
-                entry(0, fragment, uniform(false)),
-                entry(1, fragment, filtered),
-                entry(2, fragment, filtering_sampler),
-                entry(
-                    3,
-                    fragment,
-                    wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                        view_dimension: wgpu::TextureViewDimension::D3,
-                        multisampled: false,
-                    },
-                ),
-            ],
-        });
+        } else {
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("supermotion-3d post"),
+                entries: &[
+                    entry(0, fragment, uniform(false)),
+                    entry(1, fragment, filtered),
+                    entry(2, fragment, filtering_sampler),
+                    entry(
+                        3,
+                        fragment,
+                        wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                            view_dimension: wgpu::TextureViewDimension::D3,
+                            multisampled: false,
+                        },
+                    ),
+                ],
+            })
+        };
         let transmission_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("supermotion-3d transmission"),
             entries: &[entry(0, fragment, filtered), entry(1, fragment, filtering_sampler)],
@@ -867,12 +929,21 @@ impl GpuRenderer {
                 wgpu::ShaderRuntimeChecks::unchecked(),
             )
         };
+        let tone_source = if tone_immediates {
+            Cow::Owned(immediate_wgsl(
+                include_str!("tone.wgsl"),
+                "@group(0) @binding(0) var<uniform> tone: Tone;",
+                "var<immediate> tone: Tone;",
+            ))
+        } else {
+            Cow::Borrowed(include_str!("tone.wgsl"))
+        };
         // SAFETY: tone.wgsl has no arrays or buffers, guards all divisions, and matches texture dims on textureLoad.
         let tone_module = unsafe {
             device.create_shader_module_trusted(
                 wgpu::ShaderModuleDescriptor {
                     label: Some("supermotion-3d tone"),
-                    source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(include_str!("tone.wgsl"))),
+                    source: wgpu::ShaderSource::Wgsl(tone_source),
                 },
                 wgpu::ShaderRuntimeChecks::unchecked(),
             )
@@ -890,7 +961,11 @@ impl GpuRenderer {
         let refraction_layout = layout(&[&frame_layout, &draw_layout, &transmission_layout]);
         let shadow_layout = layout(&[&shadow_frame_layout, &draw_layout]);
         let custom_shadow_layout = layout(&[&shadow_frame_layout, &draw_layout, &shader_params_layout]);
-        let tone_pipeline_layout = layout(&[&tone_layout, &tone_env_layout]);
+        let tone_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("supermotion-3d"),
+            bind_group_layouts: &[Some(&tone_layout), Some(&tone_env_layout)],
+            immediate_size: if tone_immediates { TONE_BYTES as u32 } else { 0 },
+        });
         let fullscreen = |module: &wgpu::ShaderModule, entry_point: &str, pipeline_layout, format| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("supermotion-3d fullscreen"),
@@ -1247,6 +1322,7 @@ impl GpuRenderer {
             readbacks: Mutex::new(Vec::new()),
             direct_mappable_ring,
             pipeline_cache,
+            max_immediate_size,
             shadow_stride: SHADOW_LAYER_BYTES
                 .next_multiple_of(u64::from(device.limits().min_uniform_buffer_offset_alignment)),
         }
@@ -1282,12 +1358,24 @@ impl GpuRenderer {
         })
     }
 
+    fn supports_immediates(&self, bytes: usize) -> bool {
+        self.max_immediate_size >= bytes as u32
+    }
+
     fn pipeline_layout(&self, groups: &[&wgpu::BindGroupLayout]) -> wgpu::PipelineLayout {
+        self.immediate_pipeline_layout(groups, 0)
+    }
+
+    fn immediate_pipeline_layout(
+        &self,
+        groups: &[&wgpu::BindGroupLayout],
+        immediate_size: u32,
+    ) -> wgpu::PipelineLayout {
         let groups: Vec<Option<&wgpu::BindGroupLayout>> = groups.iter().copied().map(Some).collect();
         self.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("supermotion-3d"),
             bind_group_layouts: &groups,
-            immediate_size: 0,
+            immediate_size,
         })
     }
 
@@ -1303,9 +1391,23 @@ impl GpuRenderer {
                         format: RADIANCE,
                         view_dimension: wgpu::TextureViewDimension::D2,
                     };
-                    let layout = self.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                        label: Some("supermotion-3d down bright"),
-                        entries: &[
+                    let use_imm = self.supports_immediates(DOWN_BRIGHT_BYTES);
+                    let mut entries = vec![
+                        entry(
+                            1,
+                            wgpu::BindingType::Texture {
+                                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                                view_dimension: wgpu::TextureViewDimension::D2,
+                                multisampled: false,
+                            },
+                        ),
+                        entry(2, wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering)),
+                        entry(3, storage_rgba16),
+                        entry(4, storage_rgba16),
+                    ];
+                    if !use_imm {
+                        entries.insert(
+                            0,
                             entry(
                                 0,
                                 wgpu::BindingType::Buffer {
@@ -1314,30 +1416,33 @@ impl GpuRenderer {
                                     min_binding_size: None,
                                 },
                             ),
-                            entry(
-                                1,
-                                wgpu::BindingType::Texture {
-                                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                                    view_dimension: wgpu::TextureViewDimension::D2,
-                                    multisampled: false,
-                                },
-                            ),
-                            entry(2, wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering)),
-                            entry(3, storage_rgba16),
-                            entry(4, storage_rgba16),
-                        ],
+                        );
+                    }
+                    let layout = self.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                        label: Some("supermotion-3d down bright"),
+                        entries: &entries,
                     });
+                    let source = if use_imm {
+                        Cow::Owned(immediate_wgsl(
+                            include_str!("down_bright.wgsl"),
+                            "@group(0) @binding(0) var<uniform> params: DownBright;",
+                            "var<immediate> params: DownBright;",
+                        ))
+                    } else {
+                        Cow::Borrowed(include_str!("down_bright.wgsl"))
+                    };
                     // SAFETY: down_bright.wgsl guards gid bounds, guards all divisions, and has no arrays or buffers.
                     let module = unsafe {
                         self.device.create_shader_module_trusted(
                             wgpu::ShaderModuleDescriptor {
                                 label: Some("supermotion-3d down bright"),
-                                source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(include_str!("down_bright.wgsl"))),
+                                source: wgpu::ShaderSource::Wgsl(source),
                             },
                             wgpu::ShaderRuntimeChecks::unchecked(),
                         )
                     };
-                    let pipeline_layout = self.pipeline_layout(&[&layout]);
+                    let pipeline_layout =
+                        self.immediate_pipeline_layout(&[&layout], if use_imm { DOWN_BRIGHT_BYTES as u32 } else { 0 });
                     let pipeline = self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                         label: Some("supermotion-3d down bright"),
                         layout: Some(&pipeline_layout),
@@ -1374,19 +1479,30 @@ impl GpuRenderer {
 
     fn ssao_pipelines(&self) -> &[wgpu::RenderPipeline; 3] {
         self.ssao_pipelines.get_or_init(|| {
+            let use_imm = self.supports_immediates(SSAO_BYTES);
+            let source = if use_imm {
+                Cow::Owned(immediate_wgsl(
+                    include_str!("ssao.wgsl"),
+                    "@group(0) @binding(0) var<uniform> params: SsaoParams;",
+                    "var<immediate> params: SsaoParams;",
+                ))
+            } else {
+                Cow::Borrowed(include_str!("ssao.wgsl"))
+            };
             // SAFETY: ssao.wgsl indexes KERNEL[16] with i < 16u, clamps all textureLoad coords, and guards divisions.
             let module = unsafe {
                 self.device.create_shader_module_trusted(
                     wgpu::ShaderModuleDescriptor {
                         label: Some("supermotion-3d ssao"),
-                        source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(include_str!("ssao.wgsl"))),
+                        source: wgpu::ShaderSource::Wgsl(source),
                     },
                     wgpu::ShaderRuntimeChecks::unchecked(),
                 )
             };
+            let imm_size = if use_imm { SSAO_BYTES as u32 } else { 0 };
             let depth_layout = self.pipeline_layout(&[&self.ssao_depth_layout]);
-            let occ_layout = self.pipeline_layout(&[&self.ssao_occ_layout]);
-            let blur_layout = self.pipeline_layout(&[&self.ssao_blur_layout]);
+            let occ_layout = self.immediate_pipeline_layout(&[&self.ssao_occ_layout], imm_size);
+            let blur_layout = self.immediate_pipeline_layout(&[&self.ssao_blur_layout], imm_size);
             let depth_pipeline = self.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("supermotion-3d ssao depth"),
                 layout: Some(&depth_layout),
@@ -1479,18 +1595,29 @@ impl GpuRenderer {
 
     fn contact_pipelines(&self) -> &[wgpu::RenderPipeline; 2] {
         self.contact_pipelines.get_or_init(|| {
+            let use_imm = self.supports_immediates(CONTACT_BLUR_BYTES as usize);
+            let source = if use_imm {
+                Cow::Owned(immediate_wgsl(
+                    include_str!("contact.wgsl"),
+                    "@group(0) @binding(0) var<uniform> blur: Blur;",
+                    "var<immediate> blur: Blur;",
+                ))
+            } else {
+                Cow::Borrowed(include_str!("contact.wgsl"))
+            };
             // SAFETY: contact.wgsl has no arrays or buffers, bounds all textureLoad coords, and guarantees total >= 1.0.
             let module = unsafe {
                 self.device.create_shader_module_trusted(
                     wgpu::ShaderModuleDescriptor {
                         label: Some("supermotion-3d contact"),
-                        source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(include_str!("contact.wgsl"))),
+                        source: wgpu::ShaderSource::Wgsl(source),
                     },
                     wgpu::ShaderRuntimeChecks::unchecked(),
                 )
             };
+            let imm_size = if use_imm { CONTACT_BLUR_BYTES as u32 } else { 0 };
             let [across_layout, along_layout] =
-                [0, 1].map(|index| self.pipeline_layout(&[&self.contact_layouts[index]]));
+                [0, 1].map(|index| self.immediate_pipeline_layout(&[&self.contact_layouts[index]], imm_size));
             [
                 self.fullscreen_pipeline(&module, "fs_across", &across_layout, CONTACT),
                 self.fullscreen_pipeline(&module, "fs_along", &along_layout, CONTACT),
@@ -1500,17 +1627,28 @@ impl GpuRenderer {
 
     fn post_pipeline(&self) -> &wgpu::RenderPipeline {
         self.post_pipeline.get_or_init(|| {
+            let use_imm = self.supports_immediates(POST_BYTES);
+            let source = if use_imm {
+                Cow::Owned(immediate_wgsl(
+                    include_str!("post.wgsl"),
+                    "@group(0) @binding(0) var<uniform> post: PostParams;",
+                    "var<immediate> post: PostParams;",
+                ))
+            } else {
+                Cow::Borrowed(include_str!("post.wgsl"))
+            };
             // SAFETY: post.wgsl indexes taps[8] with i < 8u and clamps all src and lut_tex textureLoad coords.
             let module = unsafe {
                 self.device.create_shader_module_trusted(
                     wgpu::ShaderModuleDescriptor {
                         label: Some("supermotion-3d post"),
-                        source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(include_str!("post.wgsl"))),
+                        source: wgpu::ShaderSource::Wgsl(source),
                     },
                     wgpu::ShaderRuntimeChecks::unchecked(),
                 )
             };
-            let pipeline_layout = self.pipeline_layout(&[&self.post_layout]);
+            let pipeline_layout =
+                self.immediate_pipeline_layout(&[&self.post_layout], if use_imm { POST_BYTES as u32 } else { 0 });
             self.fullscreen_pipeline(&module, "fs_main", &pipeline_layout, OUTPUT)
         })
     }
@@ -1533,7 +1671,8 @@ impl GpuRenderer {
     }
 
     fn ray_passes(&self) -> &rays::RayPasses {
-        self.ray_passes.get_or_init(|| rays::RayPasses::new(&self.device, &self.tone_env_layout))
+        self.ray_passes
+            .get_or_init(|| rays::RayPasses::new(&self.device, &self.tone_env_layout, self.max_immediate_size))
     }
 
     fn lens_pass(&self) -> &lens::LensPass {
@@ -1722,18 +1861,27 @@ impl GpuRenderer {
                 true,
                 weight,
             );
-            let tone_buffer = lane.tone_buffer(&self.device).clone();
-            // why: transmission backdrop inside encode_scene_radiance reads tone_buffer before accum draws.
-            lane.write_buffer(
-                &self.device,
-                &self.queue,
+            if !self.supports_immediates(TONE_BYTES) {
+                let tone_buffer = lane.tone_buffer(&self.device).clone();
+                // why: transmission backdrop inside encode_scene_radiance reads tone_buffer before accum draws.
+                lane.write_buffer(
+                    &self.device,
+                    &self.queue,
+                    &mut encoder,
+                    self.direct_mappable_ring,
+                    &tone_buffer,
+                    &accum_tone_bytes,
+                );
+            }
+            let (post_radiance, target_key, dof_active) = self.encode_scene_radiance(
                 &mut encoder,
-                self.direct_mappable_ring,
-                &tone_buffer,
+                prepared,
+                (width, height),
+                *samples,
+                *factor,
                 &accum_tone_bytes,
+                &mut lane,
             );
-            let (post_radiance, target_key, dof_active) =
-                self.encode_scene_radiance(&mut encoder, prepared, (width, height), *samples, *factor, &mut lane);
             let tone_group =
                 lane.tone_group(self, target_key, None, false, dof_active, &post_radiance, &self.no_glow.clone());
             let tone_env = prepared.env.as_ref().map_or(&self.env_dummy_group, |env| &env.tone_group);
@@ -1753,6 +1901,9 @@ impl GpuRenderer {
                     multiview_mask: None,
                 });
                 pass.set_pipeline(&self.accum_pipeline);
+                if self.supports_immediates(TONE_BYTES) {
+                    pass.set_immediates(0, &accum_tone_bytes);
+                }
                 pass.set_bind_group(0, &tone_group, &[]);
                 pass.set_bind_group(1, tone_env, &[]);
                 pass.draw(0..3, 0..1);
@@ -1791,15 +1942,17 @@ impl GpuRenderer {
             (bloom.glow_size, first)
         });
         let post_source_view = final_post.is_some().then(|| lane.post_source(&self.device, (width, height)));
-        let tone_buffer = lane.tone_buffer(&self.device).clone();
-        lane.write_buffer(
-            &self.device,
-            &self.queue,
-            &mut finish_encoder,
-            self.direct_mappable_ring,
-            &tone_buffer,
-            &final_tone_bytes,
-        );
+        if !self.supports_immediates(TONE_BYTES) {
+            let tone_buffer = lane.tone_buffer(&self.device).clone();
+            lane.write_buffer(
+                &self.device,
+                &self.queue,
+                &mut finish_encoder,
+                self.direct_mappable_ring,
+                &tone_buffer,
+                &final_tone_bytes,
+            );
+        }
         {
             let (glow_key, glow_view) = match glow_size_and_view {
                 Some((size, view)) => (Some(size), view),
@@ -1809,6 +1962,9 @@ impl GpuRenderer {
             let tone_target = post_source_view.as_ref().unwrap_or(&output.1);
             let mut pass = fullscreen_pass(&mut finish_encoder, "supermotion-3d tone", tone_target);
             pass.set_pipeline(&self.tone_pipeline);
+            if self.supports_immediates(TONE_BYTES) {
+                pass.set_immediates(0, &final_tone_bytes);
+            }
             pass.set_bind_group(0, &tone_group, &[]);
             pass.set_bind_group(1, &self.env_dummy_group, &[]);
             pass.draw(0..3, 0..1);
@@ -1887,11 +2043,17 @@ impl GpuRenderer {
         bytes: &[u8],
         lut: Option<&([u8; 32], Weak<Lut3D>, wgpu::TextureView)>,
     ) {
-        let buffer = lane.post_buffer(&self.device).clone();
-        lane.write_buffer(&self.device, &self.queue, encoder, self.direct_mappable_ring, &buffer, bytes);
+        let use_imm = self.supports_immediates(POST_BYTES);
+        if !use_imm {
+            let buffer = lane.post_buffer(&self.device).clone();
+            lane.write_buffer(&self.device, &self.queue, encoder, self.direct_mappable_ring, &buffer, bytes);
+        }
         let group = lane.post_group(self, size, source, lut);
         let mut pass = fullscreen_pass(encoder, "supermotion-3d post", target);
         pass.set_pipeline(self.post_pipeline());
+        if use_imm {
+            pass.set_immediates(0, bytes);
+        }
         pass.set_bind_group(0, &group, &[]);
         pass.draw(0..3, 0..1);
     }
@@ -3068,18 +3230,27 @@ impl GpuRenderer {
     ) -> (GpuImage, wgpu::CommandBuffer) {
         let mut encoder =
             self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("supermotion-3d") });
-        let tone_buffer = lane.tone_buffer(&self.device).clone();
-        // why: transmission backdrop inside encode_scene_radiance reads tone_buffer before the final tone pass.
-        lane.write_buffer(
-            &self.device,
-            &self.queue,
+        if !self.supports_immediates(TONE_BYTES) {
+            let tone_buffer = lane.tone_buffer(&self.device).clone();
+            // why: transmission backdrop inside encode_scene_radiance reads tone_buffer before the final tone pass.
+            lane.write_buffer(
+                &self.device,
+                &self.queue,
+                &mut encoder,
+                self.direct_mappable_ring,
+                &tone_buffer,
+                &prepared.tone_bytes,
+            );
+        }
+        let (post_radiance, target_key, dof_active) = self.encode_scene_radiance(
             &mut encoder,
-            self.direct_mappable_ring,
-            &tone_buffer,
+            prepared,
+            (width, height),
+            samples,
+            factor,
             &prepared.tone_bytes,
+            lane,
         );
-        let (post_radiance, target_key, dof_active) =
-            self.encode_scene_radiance(&mut encoder, prepared, (width, height), samples, factor, lane);
         let mut tone_radiance = post_radiance.clone();
         let mut downsampled = false;
         let glow_size_and_view = prepared.bloom.as_ref().map(|bloom| {
@@ -3087,15 +3258,18 @@ impl GpuRenderer {
             if let (Some((down_layout, down_pipeline)), Some(down_bytes)) =
                 (self.down_bright(), &bloom.down_bright_bytes)
             {
-                let down_buf = lane.down_bright_buffer(&self.device).clone();
-                lane.write_buffer(
-                    &self.device,
-                    &self.queue,
-                    &mut encoder,
-                    self.direct_mappable_ring,
-                    &down_buf,
-                    down_bytes,
-                );
+                let down_imm = self.supports_immediates(DOWN_BRIGHT_BYTES);
+                if !down_imm {
+                    let down_buf = lane.down_bright_buffer(&self.device).clone();
+                    lane.write_buffer(
+                        &self.device,
+                        &self.queue,
+                        &mut encoder,
+                        self.direct_mappable_ring,
+                        &down_buf,
+                        down_bytes,
+                    );
+                }
                 let buffers = lane.bloom_buffers(&self.device).clone();
                 lane.write_buffer(
                     &self.device,
@@ -3130,6 +3304,9 @@ impl GpuRenderer {
                         timestamp_writes: None,
                     });
                     pass.set_pipeline(down_pipeline);
+                    if down_imm {
+                        pass.set_immediates(0, down_bytes);
+                    }
                     pass.set_bind_group(0, &down_group, &[]);
                     pass.dispatch_workgroups(bloom.glow_size.0.div_ceil(16), bloom.glow_size.1.div_ceil(8), 1);
                 }
@@ -3232,6 +3409,9 @@ impl GpuRenderer {
                 multiview_mask: None,
             });
             pass.set_pipeline(&self.tone_pipeline);
+            if self.supports_immediates(TONE_BYTES) {
+                pass.set_immediates(0, &prepared.tone_bytes);
+            }
             pass.set_bind_group(0, &tone_group, &[]);
             pass.set_bind_group(1, tone_env, &[]);
             pass.draw(0..3, 0..1);
@@ -3251,6 +3431,7 @@ impl GpuRenderer {
         (width, height): (u32, u32),
         samples: u32,
         factor: u32,
+        tone_bytes: &[u8; TONE_BYTES],
         lane: &mut Lane,
     ) -> (wgpu::TextureView, (u32, u32, u32), bool) {
         let frame_buffer = lane.frame_buffer(&self.device).clone();
@@ -3404,13 +3585,23 @@ impl GpuRenderer {
                     &layer_buffer,
                     bytemuck::cast_slice(&matrix),
                 );
-                for (buffer, sigma) in blur_buffers.iter().zip(contact.sigma_texels().to_array()) {
-                    let mut bytes = [0u8; CONTACT_BLUR_BYTES as usize];
-                    let mut out = SliceBytes::new(&mut bytes);
+                let contact_imm = self.supports_immediates(CONTACT_BLUR_BYTES as usize);
+                let mut blur_bytes = [[0u8; CONTACT_BLUR_BYTES as usize]; 2];
+                for ((step, buffer), sigma) in blur_buffers.iter().enumerate().zip(contact.sigma_texels().to_array()) {
+                    let mut out = SliceBytes::new(&mut blur_bytes[step]);
                     out.f32s(&[sigma]);
                     out.u32s(&[contact::blur_reach(sigma, contact.side) as u32]);
                     out.f32s(&[contact::SINK_HEIGHTS]);
-                    lane.write_buffer(&self.device, &self.queue, encoder, self.direct_mappable_ring, buffer, &bytes);
+                    if !contact_imm {
+                        lane.write_buffer(
+                            &self.device,
+                            &self.queue,
+                            encoder,
+                            self.direct_mappable_ring,
+                            buffer,
+                            &blur_bytes[step],
+                        );
+                    }
                 }
                 let slot = &lane.contact_slots[index];
                 {
@@ -3442,6 +3633,9 @@ impl GpuRenderer {
                 for (step, target) in [&slot.across, &slot.along].into_iter().enumerate() {
                     let mut pass = fullscreen_pass(encoder, "supermotion-3d contact blur", target);
                     pass.set_pipeline(&self.contact_pipelines()[step]);
+                    if contact_imm {
+                        pass.set_immediates(0, &blur_bytes[step]);
+                    }
                     pass.set_bind_group(0, &slot.blur_groups[step], &[]);
                     pass.draw(0..3, 0..1);
                 }
@@ -3488,14 +3682,16 @@ impl GpuRenderer {
                 &reflect_frame_buffer,
                 &reflector.frame_bytes[..reflector.frame_write_len],
             );
-            lane.write_buffer(
-                &self.device,
-                &self.queue,
-                encoder,
-                self.direct_mappable_ring,
-                &reflect_tone_buffer,
-                &reflector.tone_bytes,
-            );
+            if !self.supports_immediates(TONE_BYTES) {
+                lane.write_buffer(
+                    &self.device,
+                    &self.queue,
+                    encoder,
+                    self.direct_mappable_ring,
+                    &reflect_tone_buffer,
+                    &reflector.tone_bytes,
+                );
+            }
             let slot = &mut lane.reflect_slots[index];
             let r_frame_group = {
                 let cached = if maps.is_some() {
@@ -3645,10 +3841,23 @@ impl GpuRenderer {
                 let r_tone_group = match slot.tone_group.as_ref() {
                     Some((held_radiance, group)) if held_radiance == &radiance_view => group.clone(),
                     _ => {
-                        let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                            label: Some("supermotion-3d reflect tone"),
-                            layout: &self.tone_layout,
-                            entries: &[
+                        let entries: Vec<wgpu::BindGroupEntry<'_>> = if self.supports_immediates(TONE_BYTES) {
+                            vec![
+                                wgpu::BindGroupEntry {
+                                    binding: 1,
+                                    resource: wgpu::BindingResource::TextureView(&radiance_view),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 2,
+                                    resource: wgpu::BindingResource::TextureView(&self.no_glow),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 3,
+                                    resource: wgpu::BindingResource::Sampler(&self.linear_sampler),
+                                },
+                            ]
+                        } else {
+                            vec![
                                 wgpu::BindGroupEntry { binding: 0, resource: slot.tone_buffer.as_entire_binding() },
                                 wgpu::BindGroupEntry {
                                     binding: 1,
@@ -3662,7 +3871,12 @@ impl GpuRenderer {
                                     binding: 3,
                                     resource: wgpu::BindingResource::Sampler(&self.linear_sampler),
                                 },
-                            ],
+                            ]
+                        };
+                        let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                            label: Some("supermotion-3d reflect tone"),
+                            layout: &self.tone_layout,
+                            entries: &entries,
                         });
                         slot.tone_group = Some((radiance_view.clone(), group.clone()));
                         group
@@ -3670,6 +3884,9 @@ impl GpuRenderer {
                 };
                 let mut pass = fullscreen_pass(encoder, "supermotion-3d reflection backdrop", &snapshot.levels[0]);
                 pass.set_pipeline(&self.backdrop_pipeline);
+                if self.supports_immediates(TONE_BYTES) {
+                    pass.set_immediates(0, &reflector.tone_bytes);
+                }
                 pass.set_bind_group(0, &r_tone_group, &[]);
                 pass.set_bind_group(1, prepared.env.as_ref().map_or(&self.env_dummy_group, |env| &env.tone_group), &[]);
                 pass.draw(0..3, 0..1);
@@ -3833,6 +4050,9 @@ impl GpuRenderer {
                 let mut pass =
                     fullscreen_pass(encoder, "supermotion-3d transmission backdrop", &transmission.levels[0]);
                 pass.set_pipeline(&self.backdrop_pipeline);
+                if self.supports_immediates(TONE_BYTES) {
+                    pass.set_immediates(0, tone_bytes);
+                }
                 pass.set_bind_group(0, &group, &[]);
                 pass.set_bind_group(1, prepared.env.as_ref().map_or(&self.env_dummy_group, |env| &env.tone_group), &[]);
                 pass.draw(0..3, 0..1);
@@ -3930,8 +4150,18 @@ impl GpuRenderer {
         let full_size = (width * factor, height * factor);
         let mut resolved_depth_1x: Option<wgpu::TextureView> = None;
         if let Some(ssao_bytes) = &prepared.ssao_bytes {
-            let ssao_buffer = lane.ssao_buffer(&self.device).clone();
-            lane.write_buffer(&self.device, &self.queue, encoder, self.direct_mappable_ring, &ssao_buffer, ssao_bytes);
+            let ssao_imm = self.supports_immediates(SSAO_BYTES);
+            if !ssao_imm {
+                let ssao_buffer = lane.ssao_buffer(&self.device).clone();
+                lane.write_buffer(
+                    &self.device,
+                    &self.queue,
+                    encoder,
+                    self.direct_mappable_ring,
+                    &ssao_buffer,
+                    ssao_bytes,
+                );
+            }
             let depth_1x = if samples > 1 {
                 let resolved = self.resolve_depth(encoder, lane, target_key, &depth, full_size);
                 resolved_depth_1x = Some(resolved.clone());
@@ -3959,6 +4189,9 @@ impl GpuRenderer {
                     multiview_mask: None,
                 });
                 pass.set_pipeline(&self.ssao_pipelines()[1]);
+                if ssao_imm {
+                    pass.set_immediates(0, ssao_bytes);
+                }
                 pass.set_bind_group(0, &occ_group, &[]);
                 pass.draw(0..3, 0..1);
             }
@@ -3978,6 +4211,9 @@ impl GpuRenderer {
                     multiview_mask: None,
                 });
                 pass.set_pipeline(&self.ssao_pipelines()[2]);
+                if ssao_imm {
+                    pass.set_immediates(0, ssao_bytes);
+                }
                 pass.set_bind_group(0, &blur_group, &[]);
                 pass.draw(0..3, 0..1);
             }
@@ -5061,13 +5297,18 @@ impl ContactSlot {
             }],
         });
         let blur_groups = [(0, 1, &depth), (1, 2, &across)].map(|(step, binding, source)| {
+            let entries: Vec<wgpu::BindGroupEntry<'_>> = if renderer.supports_immediates(CONTACT_BLUR_BYTES as usize) {
+                vec![wgpu::BindGroupEntry { binding, resource: wgpu::BindingResource::TextureView(source) }]
+            } else {
+                vec![
+                    wgpu::BindGroupEntry { binding: 0, resource: blur_buffers[step].as_entire_binding() },
+                    wgpu::BindGroupEntry { binding, resource: wgpu::BindingResource::TextureView(source) },
+                ]
+            };
             device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("supermotion-3d contact blur"),
                 layout: &renderer.contact_layouts[step],
-                entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: blur_buffers[step].as_entire_binding() },
-                    wgpu::BindGroupEntry { binding, resource: wgpu::BindingResource::TextureView(source) },
-                ],
+                entries: &entries,
             })
         });
         let map_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -5156,16 +5397,25 @@ impl Lane {
         if let Some(group) = self.accum_tone_groups.get(&key) {
             return group.clone();
         }
-        let buffer = self.tone_buffer(&renderer.device).clone();
-        let group = renderer.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("supermotion-3d tone"),
-            layout: &renderer.tone_layout,
-            entries: &[
+        let buffer = (!renderer.supports_immediates(TONE_BYTES)).then(|| self.tone_buffer(&renderer.device).clone());
+        let entries: Vec<wgpu::BindGroupEntry<'_>> = if let Some(buffer) = &buffer {
+            vec![
                 wgpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(accum) },
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(glow) },
                 wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&renderer.linear_sampler) },
-            ],
+            ]
+        } else {
+            vec![
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(accum) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(glow) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&renderer.linear_sampler) },
+            ]
+        };
+        let group = renderer.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("supermotion-3d tone"),
+            layout: &renderer.tone_layout,
+            entries: &entries,
         });
         self.accum_tone_groups.insert(key, group.clone());
         group
@@ -5460,17 +5710,28 @@ impl Lane {
         if let Some(group) = self.down_bright_groups.get(&key) {
             return group.clone();
         }
-        let buffer = self.down_bright_buffer(&renderer.device).clone();
-        let group = renderer.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("supermotion-3d down bright"),
-            layout,
-            entries: &[
+        let buffer = (!renderer.supports_immediates(DOWN_BRIGHT_BYTES))
+            .then(|| self.down_bright_buffer(&renderer.device).clone());
+        let entries: Vec<wgpu::BindGroupEntry<'_>> = if let Some(buffer) = &buffer {
+            vec![
                 wgpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(radiance) },
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&renderer.linear_sampler) },
                 wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(down_rad) },
                 wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(bright_storage) },
-            ],
+            ]
+        } else {
+            vec![
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(radiance) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&renderer.linear_sampler) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(down_rad) },
+                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(bright_storage) },
+            ]
+        };
+        let group = renderer.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("supermotion-3d down bright"),
+            layout,
+            entries: &entries,
         });
         self.down_bright_groups.insert(key, group.clone());
         group
@@ -6070,14 +6331,19 @@ impl Lane {
         if let Some(group) = self.ssao_occ_groups.get(&target_key) {
             return group.clone();
         }
-        let buffer = self.ssao_buffer(&renderer.device).clone();
+        let buffer = (!renderer.supports_immediates(SSAO_BYTES)).then(|| self.ssao_buffer(&renderer.device).clone());
+        let entries: Vec<wgpu::BindGroupEntry<'_>> = if let Some(buffer) = &buffer {
+            vec![
+                wgpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(depth_1x) },
+            ]
+        } else {
+            vec![wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(depth_1x) }]
+        };
         let group = renderer.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("supermotion-3d ssao occ"),
             layout: &renderer.ssao_occ_layout,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(depth_1x) },
-            ],
+            entries: &entries,
         });
         self.ssao_occ_groups.insert(target_key, group.clone());
         group
@@ -6093,15 +6359,23 @@ impl Lane {
         if let Some(group) = self.ssao_blur_groups.get(&key) {
             return group.clone();
         }
-        let buffer = self.ssao_buffer(&renderer.device).clone();
-        let group = renderer.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("supermotion-3d ssao blur"),
-            layout: &renderer.ssao_blur_layout,
-            entries: &[
+        let buffer = (!renderer.supports_immediates(SSAO_BYTES)).then(|| self.ssao_buffer(&renderer.device).clone());
+        let entries: Vec<wgpu::BindGroupEntry<'_>> = if let Some(buffer) = &buffer {
+            vec![
                 wgpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(depth_1x) },
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(occ) },
-            ],
+            ]
+        } else {
+            vec![
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(depth_1x) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(occ) },
+            ]
+        };
+        let group = renderer.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("supermotion-3d ssao blur"),
+            layout: &renderer.ssao_blur_layout,
+            entries: &entries,
         });
         self.ssao_blur_groups.insert(key, group.clone());
         group
@@ -6132,16 +6406,25 @@ impl Lane {
         if let Some(group) = self.tone_groups.get(&key) {
             return group.clone();
         }
-        let buffer = self.tone_buffer(&renderer.device).clone();
-        let group = renderer.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("supermotion-3d tone"),
-            layout: &renderer.tone_layout,
-            entries: &[
+        let buffer = (!renderer.supports_immediates(TONE_BYTES)).then(|| self.tone_buffer(&renderer.device).clone());
+        let entries: Vec<wgpu::BindGroupEntry<'_>> = if let Some(buffer) = &buffer {
+            vec![
                 wgpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(radiance) },
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(glow) },
                 wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&renderer.linear_sampler) },
-            ],
+            ]
+        } else {
+            vec![
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(radiance) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(glow) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&renderer.linear_sampler) },
+            ]
+        };
+        let group = renderer.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("supermotion-3d tone"),
+            layout: &renderer.tone_layout,
+            entries: &entries,
         });
         self.tone_groups.insert(key, group.clone());
         group
@@ -6198,24 +6481,38 @@ impl Lane {
         if self.post_groups.len() >= MAX_TARGETS * 2 {
             self.post_groups.retain(|_, (held, _)| held.as_ref().is_none_or(|weak| weak.strong_count() > 0));
         }
-        let buffer = self.post_buffer(&renderer.device).clone();
+        let buffer = (!renderer.supports_immediates(POST_BYTES)).then(|| self.post_buffer(&renderer.device).clone());
         let (held, lut_view) = match lut {
             Some((_, weak, view)) => (Some(weak.clone()), view),
             None => (None, &renderer.no_lut),
         };
-        let group = renderer.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("supermotion-3d post"),
-            layout: &renderer.post_layout,
-            entries: &[
+        let entries: Vec<wgpu::BindGroupEntry<'_>> = if let Some(buffer) = &buffer {
+            vec![
                 wgpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(source) },
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&renderer.linear_sampler) },
                 wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(lut_view) },
-            ],
+            ]
+        } else {
+            vec![
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(source) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&renderer.linear_sampler) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(lut_view) },
+            ]
+        };
+        let group = renderer.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("supermotion-3d post"),
+            layout: &renderer.post_layout,
+            entries: &entries,
         });
         self.post_groups.insert(key, (held, group.clone()));
         group
     }
+}
+
+fn immediate_wgsl(source: &str, uniform_decl: &str, immediate_decl: &str) -> String {
+    assert!(source.contains(uniform_decl), "missing uniform declaration for immediate rewrite");
+    source.replacen(uniform_decl, immediate_decl, 1)
 }
 
 impl Cache {
