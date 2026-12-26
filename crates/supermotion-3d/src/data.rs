@@ -202,7 +202,7 @@ fn surface(material: &Material, data: DataShade, gpu: bool) -> Result<Material> 
         point_disc: material.point_disc,
         alpha_mode: AlphaMode::Mask { cutoff: if clear { IGNORED_BELOW } else { cutoff } },
         unlit: true,
-        data: Some(data),
+        data: Some(Box::new(data)),
         ..Material::default()
     };
     if let Some(shader) = &material.shader {
@@ -215,7 +215,7 @@ fn surface(material: &Material, data: DataShade, gpu: bool) -> Result<Material> 
     }
     #[cfg(feature = "gpu")]
     let flat = Material {
-        shader: gpu.then(|| data.shader(flat.point_disc, if clear { IGNORED_BELOW } else { cutoff })),
+        shader: gpu.then(|| Box::new(data.shader(flat.point_disc, if clear { IGNORED_BELOW } else { cutoff }))),
         ..flat
     };
     Ok(flat)

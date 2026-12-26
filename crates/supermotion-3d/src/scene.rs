@@ -1004,8 +1004,8 @@ pub struct Material {
     pub thickness: f32,
     pub attenuation_color: Vec3,
     pub attenuation_distance: f32,
-    pub shader: Option<ShaderMaterial>,
-    pub(crate) data: Option<crate::data::DataShade>,
+    pub shader: Option<Box<ShaderMaterial>>,
+    pub(crate) data: Option<Box<crate::data::DataShade>>,
     pub(crate) fur: bool,
 }
 
@@ -2188,5 +2188,10 @@ mod tests {
             let back = (linear_to_srgb(expected.clamp(0.0, 1.0)) * 255.0).round() as u8;
             assert_eq!(back, v);
         }
+    }
+
+    #[test]
+    fn material_stays_compact() {
+        assert!(std::mem::size_of::<Material>() <= 320, "Material grew to {} bytes", std::mem::size_of::<Material>());
     }
 }

@@ -1719,7 +1719,7 @@ fn custom_look(card: &mut Material, surface: bool, transparent: bool) {
         ))
     };
     shader.transparent = transparent;
-    card.shader = Some(shader);
+    card.shader = Some(Box::new(shader));
 }
 
 #[test]
@@ -3768,7 +3768,7 @@ fn an_output_refuses_a_shader_by_the_name_the_user_wrote() -> Result<()> {
             .into(),
     );
     let mut shaded = Material::default();
-    shaded.shader = Some(shader);
+    shaded.shader = Some(Box::new(shader));
     let mut scene = Scene::default();
     scene.objects = vec![mesh("box", &[1.0, 1.0, 1.0], Mat4::IDENTITY, shaded)?];
     scene.output = Output::Normal;

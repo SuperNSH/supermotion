@@ -1766,7 +1766,7 @@ fn material_over(base: Material, value: Option<&Value>, assets: &mut dyn Assets)
         }
     }
     if let Some(shader) = shader_field(fields.get("shader"))? {
-        material.shader = Some(shader);
+        material.shader = Some(Box::new(shader));
     }
     Ok(material)
 }
