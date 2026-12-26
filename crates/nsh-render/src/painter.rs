@@ -19,8 +19,8 @@ use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use skia_safe::{
     AlphaType, BlendMode, Blender, Canvas, ClipOp, Color, Color4f, ColorType, Data, FilterMode, IRect, Image,
     ImageInfo, M44, MaskFilter, Matrix as SkMatrix, MipmapMode, Paint as SkPaint, PaintJoin, PaintStyle, PathBuilder,
-    PathDirection, PathFillType, Point as SkPoint, RRect, Rect as SkRect, RoundOut, RuntimeEffect, SamplingOptions,
-    Surface, TileMode, Vector,
+    PathDirection, PathFillType, Picture as SkPicture, PictureRecorder, Point as SkPoint, RRect, Rect as SkRect,
+    RoundOut, RuntimeEffect, SamplingOptions, Surface, TileMode, Vector,
     canvas::SaveLayerRec,
     color_filters,
     gradient::{Colors as GradientColors, Gradient, Interpolation, interpolation::InPremul, shaders},
@@ -49,6 +49,8 @@ use crate::{
 };
 
 const PARAGRAPH_CACHE_LIMIT: usize = 1024;
+// why: SkPicture culls glyphs, strokes and shadows outside the recording bounds.
+const TEXT_PICTURE_CULL: f32 = 1e6;
 const SVG_DOM_CACHE_LIMIT: usize = 64;
 const FONT_CACHE_BYTES: usize = 64 << 20;
 const RESOURCE_CACHE_BYTES: usize = 256 << 20;
@@ -175,6 +177,28 @@ pub trait TextureSource: Send + Sync {
 
 type SvgDomEntry = (Weak<[u8]>, skia_safe::svg::Dom);
 
+#[derive(Clone)]
+struct TextPictureEntry {
+    color_hash: u64,
+    ink: SkRect,
+    height: f32,
+    max_intrinsic_width: f32,
+    picture: SkPicture,
+}
+
+#[derive(Default)]
+struct SharedTextPictureCache {
+    entries: HashMap<u64, TextPictureEntry>,
+    hits: usize,
+    misses: usize,
+}
+
+impl SharedTextPictureCache {
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+}
+
 pub struct Painter {
     plus_darker: Blender,
     fonts: FontSet,
@@ -182,6 +206,7 @@ pub struct Painter {
     surface: Option<Surface>,
     surface_size: (i32, i32),
     paragraphs: HashMap<u64, Paragraph>,
+    text_pictures: SharedTextPictureCache,
     svg_doms: HashMap<(usize, u32), SvgDomEntry>,
     failed_images: HashMap<Arc<str>, String>,
     store: ImageStore,
@@ -230,6 +255,7 @@ impl Painter {
             surface: None,
             surface_size: (0, 0),
             paragraphs: HashMap::default(),
+            text_pictures: SharedTextPictureCache::default(),
             svg_doms: HashMap::default(),
             failed_images: HashMap::default(),
             store: ImageStore::default(),
@@ -295,6 +321,7 @@ impl Painter {
         self.fonts = FontSet::new(registry.system_fonts());
         self.registry = registry;
         self.paragraphs.clear();
+        self.text_pictures.clear();
         self.svg_doms.clear();
         self.invalidate_prefix_cache();
     }
@@ -712,6 +739,7 @@ impl Painter {
         }
         if self.fonts.sync(&self.registry, version) {
             self.paragraphs.clear();
+            self.text_pictures.clear();
             self.svg_doms.clear();
         }
         self.load_pixels(list)?;
@@ -1405,6 +1433,7 @@ impl Painter {
                 }
                 if self.fonts.sync(&self.registry, p.font_version) {
                     self.paragraphs.clear();
+                    self.text_pictures.clear();
                     self.svg_doms.clear();
                 }
                 self.pixel_ratio = p.pixel_ratio;
@@ -1960,14 +1989,27 @@ impl Painter {
         if let Some(fill) = &item.fill {
             self.draw_text_fill(canvas, item, fill, &spec, scale, wrap);
         }
-        let paragraph = self.paragraph(&spec, wrap, override_color);
+        let color_hash = text_color_hash(&spec, override_color);
+        let has_backgrounds = spec.runs.iter().any(|run| run.style.background.is_some());
         canvas.save();
         if opacity < 1.0 {
             canvas.save_layer_alpha_f(None, opacity);
         }
-        place_text(canvas, item, &spec, scale, paragraph);
-        draw_text_backgrounds(canvas, paragraph, &spec);
-        paint_text(canvas, spec.ink(paragraph), |canvas| paragraph.paint(canvas, (0.0, 0.0)));
+        if let Some(entry) = self.cached_text_picture(&spec, wrap, override_color, color_hash) {
+            place_text_metrics(canvas, item, &spec, scale, entry.height, entry.max_intrinsic_width);
+            if has_backgrounds {
+                let paragraph = self.paragraph(&spec, wrap, override_color);
+                draw_text_backgrounds(canvas, paragraph, &spec);
+            }
+            paint_text(canvas, entry.ink, |canvas| {
+                canvas.draw_picture(&entry.picture, None, None);
+            });
+        } else {
+            let paragraph = self.paragraph(&spec, wrap, override_color);
+            place_text(canvas, item, &spec, scale, paragraph);
+            draw_text_backgrounds(canvas, paragraph, &spec);
+            paint_text(canvas, spec.ink(paragraph), |canvas| paragraph.paint(canvas, (0.0, 0.0)));
+        }
         if opacity < 1.0 {
             canvas.restore();
         }
@@ -1993,12 +2035,52 @@ impl Painter {
         mask.set_blend_mode(BlendMode::DstIn);
         canvas.save_layer(&SaveLayerRec::default().paint(&mask));
         let spec = spec.glyph_mask();
-        let paragraph = self.paragraph(&spec, wrap, None);
-        place_text(canvas, item, &spec, scale, paragraph);
-        paint_text(canvas, spec.ink(paragraph), |canvas| paragraph.paint(canvas, (0.0, 0.0)));
+        let color_hash = text_color_hash(&spec, None);
+        if let Some(entry) = self.cached_text_picture(&spec, wrap, None, color_hash) {
+            place_text_metrics(canvas, item, &spec, scale, entry.height, entry.max_intrinsic_width);
+            paint_text(canvas, entry.ink, |canvas| {
+                canvas.draw_picture(&entry.picture, None, None);
+            });
+        } else {
+            let paragraph = self.paragraph(&spec, wrap, None);
+            place_text(canvas, item, &spec, scale, paragraph);
+            paint_text(canvas, spec.ink(paragraph), |canvas| paragraph.paint(canvas, (0.0, 0.0)));
+        }
         canvas.restore();
         canvas.restore();
         canvas.restore();
+    }
+
+    fn cached_text_picture(
+        &mut self,
+        spec: &ParagraphSpec,
+        wrap: f32,
+        override_color: Option<u32>,
+        color_hash: u64,
+    ) -> Option<TextPictureEntry> {
+        let key = text_shape_key(spec, wrap);
+        if let Some(entry) = self.text_pictures.entries.get(&key)
+            && entry.color_hash == color_hash
+        {
+            self.text_pictures.hits += 1;
+            return Some(entry.clone());
+        }
+        self.text_pictures.misses += 1;
+        let paragraph = self.paragraph(spec, wrap, override_color);
+        let ink = spec.ink(paragraph);
+        let height = paragraph.height();
+        let max_intrinsic_width = paragraph.max_intrinsic_width();
+        let cull = SkRect::new(-TEXT_PICTURE_CULL, -TEXT_PICTURE_CULL, TEXT_PICTURE_CULL, TEXT_PICTURE_CULL);
+        let mut recorder = PictureRecorder::new();
+        let rec = recorder.begin_recording(cull, false);
+        paragraph.paint(rec, (0.0, 0.0));
+        let picture = recorder.finish_recording_as_picture(None)?;
+        let entry = TextPictureEntry { color_hash, ink, height, max_intrinsic_width, picture };
+        if self.text_pictures.entries.len() >= PARAGRAPH_CACHE_LIMIT && !self.text_pictures.entries.contains_key(&key) {
+            self.text_pictures.clear();
+        }
+        self.text_pictures.entries.insert(key, entry.clone());
+        Some(entry)
     }
 
     pub(crate) fn paragraph(&mut self, spec: &ParagraphSpec, wrap: f32, override_color: Option<u32>) -> &Paragraph {
@@ -3943,20 +4025,157 @@ fn mask_pad(sigma: f32) -> f32 {
 }
 
 fn place_text(canvas: &Canvas, item: &TextItem, spec: &ParagraphSpec, scale: f32, paragraph: &Paragraph) {
+    place_text_metrics(canvas, item, spec, scale, paragraph.height(), paragraph.max_intrinsic_width());
+}
+
+fn place_text_metrics(
+    canvas: &Canvas,
+    item: &TextItem,
+    spec: &ParagraphSpec,
+    scale: f32,
+    height: f32,
+    max_intrinsic_width: f32,
+) {
     canvas.translate((item.origin.x, item.origin.y));
     canvas.scale((scale, scale));
     if item.center_y {
-        let free = (item.size.height / scale - paragraph.height()).max(0.0);
+        let free = (item.size.height / scale - height).max(0.0);
         canvas.translate((0.0, free / 2.0));
     }
     if spec.no_wrap {
         let factor = align_fraction(spec.align, spec.rtl);
         if factor > 0.0 {
             let layout = item.layout.downcast::<ParagraphLayout>();
-            let text_width = layout.map(|layout| layout.text_width).unwrap_or_else(|| paragraph.max_intrinsic_width());
+            let text_width = layout.map(|layout| layout.text_width).unwrap_or(max_intrinsic_width);
             canvas.translate(((item.size.width / scale - text_width).max(0.0) * factor, 0.0));
         }
     }
+}
+
+fn text_shape_key(spec: &ParagraphSpec, wrap: f32) -> u64 {
+    let mut hash = Fnv::new();
+    hash.str(&spec.text);
+    hash.u32(spec.runs.len() as u32);
+    for run in &spec.runs {
+        hash.u32(run.start);
+        hash.u32(run.end);
+        hash_run_style_shape(&run.style, &mut hash);
+    }
+    hash.u8(spec.align as u8);
+    hash.u32(spec.max_lines);
+    hash.u8(spec.ellipsize as u8);
+    hash.u8(u8::from(spec.no_wrap));
+    hash.u8(u8::from(spec.rtl));
+    hash.u32(spec.placeholders.len() as u32);
+    for placeholder in &spec.placeholders {
+        hash.u32(placeholder.index);
+        hash.f32(placeholder.width);
+        hash.f32(placeholder.height);
+        hash.f32(placeholder.ascent);
+    }
+    match spec.locale {
+        Some(locale) => hash.str(locale.as_str()),
+        None => hash.str(""),
+    }
+    match &spec.shadow {
+        Some(shadow) => {
+            hash.u8(1);
+            hash.f32(shadow.offset_x);
+            hash.f32(shadow.offset_y);
+            hash.f32(shadow.sigma);
+        }
+        None => hash.u8(0),
+    }
+    match &spec.strut {
+        Some(strut) => {
+            hash.u8(1);
+            hash_run_style_shape(strut, &mut hash);
+        }
+        None => hash.u8(0),
+    }
+    match spec.stroke {
+        Some(stroke) => {
+            hash.u8(1);
+            hash.f32(stroke.width);
+            hash.u8(stroke.join as u8);
+        }
+        None => hash.u8(0),
+    }
+    hash.f32(wrap);
+    hash.finish()
+}
+
+fn hash_run_style_shape(style: &crate::text::RunStyle, hash: &mut Fnv) {
+    hash.u8(u8::from(style.hidden));
+    hash.f32(style.font_size);
+    hash.u16(style.font_weight);
+    match &style.family {
+        Some(family) => hash.str(family),
+        None => hash.str(""),
+    }
+    hash.u8(u8::from(style.italic));
+    hash.f32(style.letter_spacing);
+    hash.f32(style.line_height);
+    hash.f32(style.line_height_multiple);
+    hash.u8(u8::from(style.underline));
+    hash.u8(u8::from(style.line_through));
+    hash.u8(style.decoration_style as u8);
+    match style.decoration_thickness {
+        Some(thickness) => {
+            hash.u8(1);
+            hash.f32(thickness);
+        }
+        None => hash.u8(0),
+    }
+    for (tag, value) in &style.features {
+        hash.bytes(tag);
+        hash.u32(*value);
+    }
+    hash.f32(style.baseline_shift);
+    for (tag, value) in style.axes {
+        hash.bytes(tag);
+        hash.f32(*value);
+    }
+}
+
+fn text_color_hash(spec: &ParagraphSpec, override_color: Option<u32>) -> u64 {
+    let mut hash = Fnv::new();
+    match override_color {
+        Some(color) => {
+            hash.u8(1);
+            hash.u32(color);
+        }
+        None => hash.u8(0),
+    }
+    hash.u32(spec.runs.len() as u32);
+    for run in &spec.runs {
+        hash.u32(run.start);
+        hash.u32(run.end);
+        hash.u8(u8::from(run.style.hidden));
+        hash.u32(run.style.color);
+        match run.style.decoration_color {
+            Some(color) => {
+                hash.u8(1);
+                hash.u32(color);
+            }
+            None => hash.u8(0),
+        }
+    }
+    match &spec.shadow {
+        Some(shadow) => {
+            hash.u8(1);
+            hash.u32(shadow.color);
+        }
+        None => hash.u8(0),
+    }
+    match spec.stroke {
+        Some(stroke) => {
+            hash.u8(1);
+            hash.u32(stroke.color);
+        }
+        None => hash.u8(0),
+    }
+    hash.finish()
 }
 
 // why: SkParagraph has no span backgrounds, so the painter fills each run's line boxes itself.
@@ -5898,5 +6117,43 @@ mod tests {
             }
             assert_eq!(v_out, exp_v, "vertical box blur mismatch for r={r}");
         }
+    }
+
+    #[test]
+    fn text_picture_cache_hits_matching_color_and_misses_on_color_change() {
+        let engine = SkiaTextEngine::new();
+        let make_list = |color: Color| {
+            let mut list = DisplayList::new(SceneSize::new(160.0, 48.0), 1.0, Rgba::new(0, 0, 0, 255));
+            list.push(text_display_item(&engine, "Color Guard", 10.0, 10.0, color));
+            list
+        };
+        let red_list = make_list(Color::rgba(255, 0, 0, 255));
+        let blue_list = make_list(Color::rgba(0, 0, 255, 255));
+        let red_expected = paint_fresh(&red_list, false);
+        let blue_expected = paint_fresh(&blue_list, false);
+        assert_ne!(red_expected, blue_expected);
+
+        let mut painter = Painter::new();
+        let mut buf = vec![0u8; 160 * 48 * 4];
+
+        painter.paint(&red_list, &mut buf).expect("paint red 1");
+        assert_eq!(painter.text_pictures.misses, 1);
+        assert_eq!(painter.text_pictures.hits, 0);
+        assert_eq!(buf, red_expected);
+
+        painter.paint(&red_list, &mut buf).expect("paint red 2");
+        assert_eq!(painter.text_pictures.misses, 1);
+        assert_eq!(painter.text_pictures.hits, 1);
+        assert_eq!(buf, red_expected);
+
+        painter.paint(&blue_list, &mut buf).expect("paint blue 1");
+        assert_eq!(painter.text_pictures.misses, 2);
+        assert_eq!(painter.text_pictures.hits, 1);
+        assert_eq!(buf, blue_expected);
+
+        painter.paint(&blue_list, &mut buf).expect("paint blue 2");
+        assert_eq!(painter.text_pictures.misses, 2);
+        assert_eq!(painter.text_pictures.hits, 2);
+        assert_eq!(buf, blue_expected);
     }
 }
