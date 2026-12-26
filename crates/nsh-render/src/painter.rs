@@ -1,6 +1,6 @@
 use std::{
     borrow::Cow,
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     f32::consts::FRAC_PI_2,
     path::Path,
     path::PathBuf,
@@ -80,11 +80,37 @@ struct PrefixSnapshot {
     state_indices: Vec<usize>,
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy)]
 struct Place {
     x: f32,
     y: f32,
     zoom: (f32, f32),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PlaceKey {
+    x: u32,
+    y: u32,
+    zoom_x: u32,
+    zoom_y: u32,
+}
+
+impl Place {
+    fn key(self) -> Option<PlaceKey> {
+        if self.x.is_nan() || self.y.is_nan() || self.zoom.0.is_nan() || self.zoom.1.is_nan() {
+            return None;
+        }
+        Some(PlaceKey {
+            x: float_bits(self.x),
+            y: float_bits(self.y),
+            zoom_x: float_bits(self.zoom.0),
+            zoom_y: float_bits(self.zoom.1),
+        })
+    }
+}
+
+fn float_bits(value: f32) -> u32 {
+    if value == 0.0 { 0.0f32.to_bits() } else { value.to_bits() }
 }
 
 struct Fitted<'a> {
@@ -97,7 +123,7 @@ struct Fitted<'a> {
 struct FromPicture {
     list: Arc<DisplayList>,
     size: (u32, u32),
-    place: Place,
+    place: PlaceKey,
     clear: scene::Rgba,
     frame: RenderedFrame,
 }
@@ -177,7 +203,7 @@ pub struct Painter {
     texture_source: Option<Arc<dyn TextureSource>>,
     skia_image_source: Option<Arc<dyn SkiaImageSource>>,
     resident: HashMap<usize, wgpu::Texture>,
-    from_pictures: Vec<FromPicture>,
+    from_pictures: VecDeque<FromPicture>,
     layers: LayerCache,
     layer_caching: bool,
     in_cached_layer: bool,
@@ -225,7 +251,7 @@ impl Painter {
             texture_source: None,
             skia_image_source: None,
             resident: HashMap::default(),
-            from_pictures: Vec::new(),
+            from_pictures: VecDeque::new(),
             layers: LayerCache::default(),
             layer_caching: true,
             in_cached_layer: false,
@@ -1514,10 +1540,13 @@ impl Painter {
         place: Place,
         clear: scene::Rgba,
     ) -> Result<RenderedFrame, RenderError> {
+        let Some(place_key) = place.key() else {
+            return self.picture(list.items(), width, height, place, clear, true);
+        };
         let size = (width, height);
         let held = self.from_pictures.iter().find(|held| {
             held.size == size
-                && held.place == place
+                && held.place == place_key
                 && held.clear == clear
                 && (Arc::ptr_eq(&held.list, list) || display_list_eq(&held.list, list))
         });
@@ -1526,9 +1555,15 @@ impl Painter {
         }
         let frame = self.picture(list.items(), width, height, place, clear, true)?;
         if self.from_pictures.len() >= FROM_PICTURES {
-            self.from_pictures.remove(0);
+            self.from_pictures.pop_front();
         }
-        self.from_pictures.push(FromPicture { list: Arc::clone(list), size, place, clear, frame: frame.clone() });
+        self.from_pictures.push_back(FromPicture {
+            list: Arc::clone(list),
+            size,
+            place: place_key,
+            clear,
+            frame: frame.clone(),
+        });
         Ok(frame)
     }
 
@@ -4732,6 +4767,42 @@ mod tests {
         let mut expected = vec![0u8; 160 * 120 * 4];
         fresh.paint(&shader_scene(1), &mut expected).expect("a fresh CPU paint");
         assert_eq!(out, expected);
+    }
+
+    #[test]
+    fn from_picture_place_key_normalizes_negative_zero_and_rejects_nan() {
+        let neg = Place { x: -0.0, y: 0.0, zoom: (1.0, -0.0) };
+        let pos = Place { x: 0.0, y: -0.0, zoom: (1.0, 0.0) };
+        assert!(neg.key().is_some());
+        assert_eq!(neg.key(), pos.key());
+        assert_ne!(
+            Place { x: 1.0, y: 2.0, zoom: (3.0, 4.0) }.key(),
+            Place { x: 1.0, y: 2.0, zoom: (3.0, 4.0 + f32::EPSILON * 4.0) }.key()
+        );
+        assert_eq!(Place { x: f32::NAN, y: 0.0, zoom: (1.0, 1.0) }.key(), None);
+        assert_eq!(Place { x: 0.0, y: f32::NAN, zoom: (1.0, 1.0) }.key(), None);
+        assert_eq!(Place { x: 0.0, y: 0.0, zoom: (f32::NAN, 1.0) }.key(), None);
+        assert_eq!(Place { x: 0.0, y: 0.0, zoom: (1.0, f32::NAN) }.key(), None);
+    }
+
+    #[test]
+    fn from_picture_cache_evicts_oldest_entry_fifo() {
+        let mut painter = Painter::new();
+        let clear = Rgba::new(0, 0, 0, 0);
+        let place = Place { x: 0.0, y: 0.0, zoom: (1.0, 1.0) };
+        let lists: Vec<Arc<DisplayList>> = (0..=FROM_PICTURES)
+            .map(|i| Arc::new(DisplayList::new(SceneSize::new(8.0, 8.0), 1.0, Rgba::new(i as u8, 0, 0, 255))))
+            .collect();
+        for list in &lists {
+            painter.transition_from(list, 8, 8, place, clear).expect("from picture");
+        }
+        assert_eq!(painter.from_pictures.len(), FROM_PICTURES);
+        let before = painter.shader_readbacks;
+        let neg_zero = Place { x: -0.0, y: -0.0, zoom: (1.0, 1.0) };
+        painter.transition_from(&lists[1], 8, 8, neg_zero, clear).expect("cached hit");
+        assert_eq!(painter.shader_readbacks, before);
+        painter.transition_from(&lists[0], 8, 8, place, clear).expect("evicted miss");
+        assert_eq!(painter.shader_readbacks, before + 1);
     }
 
     #[test]
