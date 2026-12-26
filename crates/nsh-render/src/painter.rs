@@ -127,7 +127,7 @@ struct FromPicture {
     size: (u32, u32),
     place: PlaceKey,
     clear: scene::Rgba,
-    frame: RenderedFrame,
+    frame: Arc<RenderedFrame>,
 }
 
 struct PrevDisplayList {
@@ -986,9 +986,9 @@ impl Painter {
                     }
                 },
                 DisplayItem::FillRect { rect, paint } => self.draw_fill(canvas, *rect, None, paint),
-                DisplayItem::FillRRect { rect, radii, paint } => self.draw_fill(canvas, *rect, Some(*radii), paint),
-                DisplayItem::StrokeRRect { rect, radii, stroke } => stroke_rrect(canvas, *rect, *radii, stroke),
-                DisplayItem::BoxShadow(shadow) => self.draw_shadow(canvas, shadow),
+                DisplayItem::FillRRect(fill) => self.draw_fill(canvas, fill.rect, Some(fill.radii), &fill.paint),
+                DisplayItem::StrokeRRect(item) => stroke_rrect(canvas, item.rect, item.radii, &item.stroke),
+                DisplayItem::BoxShadow(shadow) => self.draw_shadow(canvas, shadow, after),
                 DisplayItem::Text(text) => self.draw_text(canvas, text),
                 DisplayItem::Image(image) => self.draw_image(canvas, image),
                 DisplayItem::SaveLayerBlend { alpha, blend } => {
@@ -1002,7 +1002,7 @@ impl Painter {
                     save_layer(canvas, &paint, bounds);
                 }
                 DisplayItem::BackdropFilter { filters, alpha } => draw_backdrop(canvas, filters, *alpha),
-                DisplayItem::FillPath { shape, paint } => self.draw_fill_path(canvas, shape, paint),
+                DisplayItem::FillPath(fill) => self.draw_fill_path(canvas, &fill.shape, &fill.paint),
                 DisplayItem::Canvas(canvas_item) => canvas::draw_canvas(self, canvas, canvas_item),
             }
         }
@@ -1068,7 +1068,11 @@ impl Painter {
             drawn?;
             canvas.reset_matrix();
             let draw_paint = direct_composite.then_some(&paint);
-            canvas.draw_image(surface.image_snapshot(), (seen.left, seen.top), draw_paint);
+            canvas.draw_image(
+                surface.make_temporary_image().unwrap_or_else(|| surface.image_snapshot()),
+                (seen.left, seen.top),
+                draw_paint,
+            );
         }
         canvas.restore();
         Ok(())
@@ -1529,7 +1533,11 @@ impl Painter {
         canvas.restore();
         let skipped = self.skipped - skipped;
         self.skipped -= skipped;
-        Ok(Cached { image: surface.image_snapshot(), origin, skipped })
+        Ok(Cached {
+            image: surface.make_temporary_image().unwrap_or_else(|| surface.image_snapshot()),
+            origin,
+            skipped,
+        })
     }
 
     fn draw_cpu_filtered(
@@ -1708,7 +1716,7 @@ impl Painter {
             Some(list) => Some(self.transition_from(list, width, height, fitted.place, item.clear)?),
             None => None,
         };
-        let frame = self.frame_of(&fitted.item, Some(&picture), from.as_ref(), backdrop.as_ref())?;
+        let frame = self.frame_of(&fitted.item, Some(&picture), from.as_deref(), backdrop.as_ref())?;
         self.draw_frame(canvas, frame, &fitted)
     }
 
@@ -1747,9 +1755,9 @@ impl Painter {
         height: u32,
         place: Place,
         clear: scene::Rgba,
-    ) -> Result<RenderedFrame, RenderError> {
+    ) -> Result<Arc<RenderedFrame>, RenderError> {
         let Some(place_key) = place.key() else {
-            return self.picture(list.items(), width, height, place, clear, true);
+            return self.picture(list.items(), width, height, place, clear, true).map(Arc::new);
         };
         let size = (width, height);
         let held = self.from_pictures.iter().find(|held| {
@@ -1759,9 +1767,9 @@ impl Painter {
                 && (Arc::ptr_eq(&held.list, list) || display_list_eq(&held.list, list))
         });
         if let Some(held) = held {
-            return Ok(held.frame.clone());
+            return Ok(Arc::clone(&held.frame));
         }
-        let frame = self.picture(list.items(), width, height, place, clear, true)?;
+        let frame = Arc::new(self.picture(list.items(), width, height, place, clear, true)?);
         if self.from_pictures.len() >= FROM_PICTURES {
             self.from_pictures.pop_front();
         }
@@ -1770,7 +1778,7 @@ impl Painter {
             size,
             place: place_key,
             clear,
-            frame: frame.clone(),
+            frame: Arc::clone(&frame),
         });
         Ok(frame)
     }
@@ -1935,12 +1943,16 @@ impl Painter {
         if matches!(fitted.item, Cow::Owned(_)) {
             canvas.set_matrix(&M44::from(fitted.matrix));
         }
+        let dst = SceneRect::new(fitted.area.left, fitted.area.top, fitted.area.width(), fitted.area.height());
+        let aligned = is_exact_pixel_aligned(canvas, dst, image.width(), image.height());
+        let mut paint = SkPaint::default();
+        paint.set_anti_alias(!aligned);
         canvas.draw_image_rect_with_sampling_options(
             &image,
             None,
             fitted.area,
-            SamplingOptions::new(FilterMode::Linear, MipmapMode::None),
-            &SkPaint::default(),
+            SamplingOptions::new(if aligned { FilterMode::Nearest } else { FilterMode::Linear }, MipmapMode::None),
+            &paint,
         );
         canvas.restore();
         Ok(())
@@ -2003,7 +2015,7 @@ impl Painter {
             let paragraph = self.paragraph(&spec, wrap, override_color);
             place_text(canvas, item, &spec, scale, paragraph);
             draw_text_backgrounds(canvas, paragraph, &spec);
-            paint_text(canvas, spec.ink(paragraph), |canvas| paragraph.paint(canvas, (0.0, 0.0)));
+            paint_paragraph(canvas, &spec, paragraph);
         }
         if opacity < 1.0 {
             canvas.restore();
@@ -2039,7 +2051,7 @@ impl Painter {
         } else {
             let paragraph = self.paragraph(&spec, wrap, None);
             place_text(canvas, item, &spec, scale, paragraph);
-            paint_text(canvas, spec.ink(paragraph), |canvas| paragraph.paint(canvas, (0.0, 0.0)));
+            paint_paragraph(canvas, &spec, paragraph);
         }
         canvas.restore();
         canvas.restore();
@@ -2156,9 +2168,10 @@ impl Painter {
         };
         canvas.save();
         clip_rrect(canvas, item.rect, item.radii);
-        let filter = if item.pixelated && !minified { FilterMode::Nearest } else { FilterMode::Linear };
+        let aligned = is_exact_pixel_aligned(canvas, target, image.width(), image.height());
+        let filter = if (item.pixelated && !minified) || aligned { FilterMode::Nearest } else { FilterMode::Linear };
         let mut paint = SkPaint::default();
-        paint.set_anti_alias(true);
+        paint.set_anti_alias(!aligned);
         paint.set_alpha_f(item.opacity.clamp(0.0, 1.0));
         if let Some(tint) = item.tint
             && let Some(filter) = color_filters::blend(rgba_color(tint), BlendMode::SrcIn)
@@ -2325,7 +2338,7 @@ impl Painter {
             .ok_or_else(|| format!("{} bytes are not a decodable image", bytes.len()))
     }
 
-    fn draw_shadow(&mut self, canvas: &Canvas, shadow: &scene::Shadow) {
+    fn draw_shadow(&mut self, canvas: &Canvas, shadow: &scene::Shadow, after: &[DisplayItem]) {
         if shadow.color.a == 0 {
             return;
         }
@@ -2338,28 +2351,43 @@ impl Painter {
         if shape.width <= 0.0 || shape.height <= 0.0 {
             return;
         }
+        let punch = shadow_punchout(canvas, shadow, after);
+        if let Some((inner, inner_radii)) = punch {
+            canvas.save();
+            clip_rounded(canvas, inner, inner_radii, ClipOp::Difference);
+        }
         let pad = mask_pad(sigma);
         if (shape.width + pad * 2.0) * (shape.height + pad * 2.0) > MAX_MASK_PIXELS {
             draw_rounded(canvas, shape, shadow.radii, &shadow_paint(rgba_color(shadow.color), sigma));
+            if punch.is_some() {
+                canvas.restore();
+            }
             return;
         }
         let Some(mask) = self.shadow_mask(shape, shadow.radii, sigma, pad) else {
             self.skipped += 1;
+            if punch.is_some() {
+                canvas.restore();
+            }
             return;
         };
+        let target = SceneRect::new(shape.x - pad, shape.y - pad, mask.width() as f32, mask.height() as f32);
+        let aligned = is_exact_pixel_aligned(canvas, target, mask.width(), mask.height());
         let mut paint = SkPaint::default();
-        paint.set_anti_alias(true);
+        paint.set_anti_alias(!aligned);
         if let Some(filter) = color_filters::blend(rgba_color(shadow.color), BlendMode::SrcIn) {
             paint.set_color_filter(filter);
         }
-        let target = SceneRect::new(shape.x - pad, shape.y - pad, mask.width() as f32, mask.height() as f32);
         canvas.draw_image_rect_with_sampling_options(
             &mask,
             None,
             sk_rect(target),
-            SamplingOptions::new(FilterMode::Linear, MipmapMode::None),
+            SamplingOptions::new(if aligned { FilterMode::Nearest } else { FilterMode::Linear }, MipmapMode::None),
             &paint,
         );
+        if punch.is_some() {
+            canvas.restore();
+        }
     }
 
     fn shadow_mask(&mut self, shape: SceneRect, radii: scene::Radii, sigma: f32, pad: f32) -> Option<Image> {
@@ -2382,6 +2410,70 @@ impl Painter {
     }
 }
 
+fn paint_paragraph(canvas: &Canvas, spec: &ParagraphSpec, paragraph: &Paragraph) {
+    if canvas.direct_context().is_some() && canvas.local_to_device_as_3x3().has_perspective() {
+        paint_text(canvas, spec.ink(paragraph), |canvas| paragraph.paint(canvas, (0.0, 0.0)));
+    } else {
+        paragraph.paint(canvas, (0.0, 0.0));
+    }
+}
+
+fn is_exact_pixel_aligned(canvas: &Canvas, dst: SceneRect, src_width: i32, src_height: i32) -> bool {
+    if dst.width != src_width as f32 || dst.height != src_height as f32 {
+        return false;
+    }
+    if !dst.x.is_finite() || !dst.y.is_finite() || dst.x.fract() != 0.0 || dst.y.fract() != 0.0 {
+        return false;
+    }
+    let matrix = canvas.local_to_device_as_3x3();
+    if !matrix.is_translate() {
+        return false;
+    }
+    let (tx, ty) = (matrix.translate_x(), matrix.translate_y());
+    tx.is_finite() && ty.is_finite() && tx.fract() == 0.0 && ty.fract() == 0.0
+}
+
+fn opaque_card_rect(item: &DisplayItem) -> Option<(SceneRect, scene::Radii)> {
+    match item {
+        DisplayItem::FillRect { rect, paint: Fill::Solid(color) } if color.a == 255 => {
+            Some((*rect, scene::Radii::default()))
+        }
+        DisplayItem::FillRRect(fill) if matches!(fill.paint, Fill::Solid(color) if color.a == 255) => {
+            Some((fill.rect, fill.radii))
+        }
+        _ => None,
+    }
+}
+
+fn shadow_punchout(
+    canvas: &Canvas,
+    shadow: &scene::Shadow,
+    after: &[DisplayItem],
+) -> Option<(SceneRect, scene::Radii)> {
+    if shadow.inset {
+        return None;
+    }
+    let next = after.iter().find(|item| !matches!(item, DisplayItem::BoxShadow(_)))?;
+    let (card_rect, card_radii) = opaque_card_rect(next)?;
+    if card_rect != shadow.rect || card_radii != shadow.radii {
+        return None;
+    }
+    let matrix = canvas.local_to_device_as_3x3();
+    let sx = matrix.scale_x().hypot(matrix.skew_y()).abs();
+    let sy = matrix.scale_y().hypot(matrix.skew_x()).abs();
+    let min_scale = sx.min(sy);
+    if !min_scale.is_finite() || min_scale <= 0.0 || matrix.has_perspective() {
+        return None;
+    }
+    let margin = (1.5 / min_scale).max(1.5);
+    let inner = card_rect.inset(margin);
+    if inner.width <= 0.0 || inner.height <= 0.0 {
+        return None;
+    }
+    let inner_radii = card_radii.map(|radius| (radius - margin).max(0.0));
+    Some((inner, inner_radii))
+}
+
 fn shadow_paint(color: Color, sigma: f32) -> SkPaint {
     let mut paint = SkPaint::default();
     paint.set_anti_alias(true);
@@ -2394,14 +2486,16 @@ fn shadow_paint(color: Color, sigma: f32) -> SkPaint {
 
 fn shadow_mask_image(width: i32, height: i32, radii: scene::Radii, sigma: f32, pad: f32) -> Option<Image> {
     let pad_px = pad as i32;
-    let mut surface = raster_n32_premul((width + pad_px * 2, height + pad_px * 2))?;
+    let size = (width + pad_px * 2, height + pad_px * 2);
+    let mut surface =
+        skia_safe::surfaces::raster(&ImageInfo::new_a8(size), None, None).or_else(|| raster_n32_premul(size))?;
     {
         let canvas = surface.canvas();
         canvas.clear(Color::TRANSPARENT);
         let paint = shadow_paint(Color::WHITE, sigma);
         draw_rounded(canvas, SceneRect::new(pad, pad, width as f32, height as f32), radii, &paint);
     }
-    Some(surface.image_snapshot())
+    surface.make_temporary_image().or_else(|| Some(surface.image_snapshot()))
 }
 
 fn frame_bytes(list: &DisplayList, out: &[u8]) -> Result<(i32, i32), RenderError> {
@@ -2610,13 +2704,15 @@ fn draw_inset_shadow(canvas: &Canvas, shadow: &scene::Shadow, sigma: f32) {
     } else if !shadow.radii.continuous {
         canvas.draw_rect(outer, &paint);
     } else {
-        let mut builder = PathBuilder::new();
-        builder.add_rect(outer, None, None);
-        if hole.width > 0.0 && hole.height > 0.0 {
-            add_rounded(&mut builder, hole, hole_radii);
-        }
-        builder.set_fill_type(PathFillType::EvenOdd);
-        canvas.draw_path(&builder.detach(), &paint);
+        let path = with_scratch_path(PathFillType::EvenOdd, |builder| {
+            builder.set_is_volatile(true);
+            builder.add_rect(outer, None, None);
+            if hole.width > 0.0 && hole.height > 0.0 {
+                add_rounded(builder, hole, hole_radii);
+            }
+            builder.detach()
+        });
+        canvas.draw_path(&path, &paint);
     }
     canvas.restore();
 }
@@ -2642,15 +2738,17 @@ fn stroke_rrect(canvas: &Canvas, rect: SceneRect, radii: scene::Radii, stroke: &
         paint.set_color(rgba_color(stroke.colors[0]));
         if radii.continuous && stroke.style == scene::BorderStyle::Solid {
             // why: a stroke of the inset superellipse drifts off the fill's edge, so the ring is cut from both outlines.
-            let mut ring = PathBuilder::new();
-            add_rounded(&mut ring, rect, radii);
             let hole = rect.inset(width);
-            if hole.width > 0.0 && hole.height > 0.0 {
-                add_rounded(&mut ring, hole, radii.map(|radius| (radius - width).max(0.0)));
-            }
-            ring.set_fill_type(PathFillType::EvenOdd);
+            let path = with_scratch_path(PathFillType::EvenOdd, |ring| {
+                ring.set_is_volatile(true);
+                add_rounded(ring, rect, radii);
+                if hole.width > 0.0 && hole.height > 0.0 {
+                    add_rounded(ring, hole, radii.map(|radius| (radius - width).max(0.0)));
+                }
+                ring.detach()
+            });
             paint.set_style(PaintStyle::Fill);
-            canvas.draw_path(&ring.detach(), &paint);
+            canvas.draw_path(&path, &paint);
             return;
         }
         apply_border_style(&mut paint, stroke.style, width);
@@ -3868,20 +3966,20 @@ fn filter_layer_hash(filters: &[LayerFilter], content: &[DisplayItem]) -> u64 {
                 hash_rect(&mut hash, *rect);
                 hash_fill(&mut hash, paint);
             }
-            DisplayItem::FillRRect { rect, radii, paint } => {
+            DisplayItem::FillRRect(fill) => {
                 hash.u8(12);
-                hash_rect(&mut hash, *rect);
-                hash_radii(&mut hash, *radii);
-                hash_fill(&mut hash, paint);
+                hash_rect(&mut hash, fill.rect);
+                hash_radii(&mut hash, fill.radii);
+                hash_fill(&mut hash, &fill.paint);
             }
-            DisplayItem::StrokeRRect { rect, radii, stroke } => {
+            DisplayItem::StrokeRRect(item) => {
                 hash.u8(13);
-                hash_rect(&mut hash, *rect);
-                hash_radii(&mut hash, *radii);
-                for w in stroke.widths {
+                hash_rect(&mut hash, item.rect);
+                hash_radii(&mut hash, item.radii);
+                for w in item.stroke.widths {
                     hash.f32(w);
                 }
-                for c in stroke.colors {
+                for c in item.stroke.colors {
                     hash_rgba(&mut hash, c);
                 }
             }
@@ -3905,10 +4003,10 @@ fn filter_layer_hash(filters: &[LayerFilter], content: &[DisplayItem]) -> u64 {
                 hash.f32(t.opacity);
                 hash.bytes(t.text.text.as_bytes());
             }
-            DisplayItem::FillPath { shape, paint } => {
+            DisplayItem::FillPath(fill) => {
                 hash.u8(16);
-                hash_shape(&mut hash, shape);
-                hash_fill(&mut hash, paint);
+                hash_shape(&mut hash, &fill.shape);
+                hash_fill(&mut hash, &fill.paint);
             }
             DisplayItem::Image(im) => {
                 hash.u8(17);
@@ -3946,9 +4044,19 @@ fn draw_backdrop(canvas: &Canvas, filters: &[LayerFilter], alpha: f32) {
     canvas.save_layer(&rec);
 }
 
-fn shape_path(shape: &scene::ClipShape) -> skia_safe::Path {
-    let fill_type = if shape.even_odd { PathFillType::EvenOdd } else { PathFillType::Winding };
-    let mut builder = PathBuilder::new_with_fill_type(fill_type);
+fn with_scratch_path<R>(fill_type: PathFillType, build: impl FnOnce(&mut PathBuilder) -> R) -> R {
+    thread_local! {
+        static SCRATCH_PATH: std::cell::RefCell<PathBuilder> = std::cell::RefCell::new(PathBuilder::new());
+    }
+    SCRATCH_PATH.with(|cell| {
+        let mut builder = cell.borrow_mut();
+        builder.reset();
+        builder.set_fill_type(fill_type);
+        build(&mut builder)
+    })
+}
+
+fn append_shape_segments(builder: &mut PathBuilder, shape: &scene::ClipShape) {
     for segment in &shape.segments {
         match *segment {
             scene::ClipSegment::Move(p) => {
@@ -3965,7 +4073,14 @@ fn shape_path(shape: &scene::ClipShape) -> skia_safe::Path {
             }
         }
     }
-    builder.detach()
+}
+
+fn shape_path(shape: &scene::ClipShape) -> skia_safe::Path {
+    let fill_type = if shape.even_odd { PathFillType::EvenOdd } else { PathFillType::Winding };
+    with_scratch_path(fill_type, |builder| {
+        append_shape_segments(builder, shape);
+        builder.detach()
+    })
 }
 
 // why: Compositing 2 defines plus-darker as max(0, min(1, as + ab) - ((as - cs) + (ab - cb))), and Skia has no such mode.
@@ -4037,7 +4152,8 @@ fn draw_rounded(canvas: &Canvas, rect: SceneRect, radii: scene::Radii, paint: &S
 
 fn add_rounded(builder: &mut PathBuilder, rect: SceneRect, radii: scene::Radii) {
     if radii.continuous {
-        builder.add_path(&continuous_path(rect, radii), None);
+        let shape = scene::ClipShape::rounded(rect, radii.fitted(rect.width, rect.height));
+        append_shape_segments(builder, &shape);
     } else {
         builder.add_rrect(rrect(sk_rect(rect), radii), PathDirection::CW, None);
     }
@@ -4387,12 +4503,12 @@ fn common_balanced_prefix_from(start: usize, open_saves: usize, a: &[DisplayItem
                 }
             }
             DisplayItem::FillRect { .. }
-            | DisplayItem::FillRRect { .. }
-            | DisplayItem::StrokeRRect { .. }
+            | DisplayItem::FillRRect(_)
+            | DisplayItem::StrokeRRect(_)
             | DisplayItem::BoxShadow(_)
             | DisplayItem::Text(_)
             | DisplayItem::Image(_)
-            | DisplayItem::FillPath { .. }
+            | DisplayItem::FillPath(_)
             | DisplayItem::Canvas(_) => {}
         }
         if backdrop_depth == 0 && stack.iter().all(|opener| *opener == LayerOpener::Save) {
@@ -4423,20 +4539,8 @@ fn display_item_eq(a: &DisplayItem, b: &DisplayItem) -> bool {
         DisplayItem::FillRect { rect, paint } => {
             matches!(b, DisplayItem::FillRect { rect: br, paint: bp } if rect == br && paint == bp)
         }
-        DisplayItem::FillRRect { rect, radii, paint } => {
-            matches!(
-                b,
-                DisplayItem::FillRRect { rect: br, radii: brd, paint: bp }
-                    if rect == br && radii == brd && paint == bp
-            )
-        }
-        DisplayItem::StrokeRRect { rect, radii, stroke } => {
-            matches!(
-                b,
-                DisplayItem::StrokeRRect { rect: br, radii: brd, stroke: bs }
-                    if rect == br && radii == brd && stroke == bs
-            )
-        }
+        DisplayItem::FillRRect(fa) => matches!(b, DisplayItem::FillRRect(fb) if fa == fb),
+        DisplayItem::StrokeRRect(sa) => matches!(b, DisplayItem::StrokeRRect(sb) if sa == sb),
         DisplayItem::BoxShadow(sa) => matches!(b, DisplayItem::BoxShadow(sb) if sa == sb),
         DisplayItem::Text(ta) => matches!(b, DisplayItem::Text(tb) if text_item_eq(ta, tb)),
         DisplayItem::Image(ia) => matches!(b, DisplayItem::Image(ib) if image_item_eq(ia, ib)),
@@ -4447,9 +4551,7 @@ fn display_item_eq(a: &DisplayItem, b: &DisplayItem) -> bool {
             matches!(b, DisplayItem::BackdropFilter { filters: bf, alpha: ba } if filters == bf && alpha == ba)
         }
         DisplayItem::ClipPath { shape } => matches!(b, DisplayItem::ClipPath { shape: sb } if shape == sb),
-        DisplayItem::FillPath { shape, paint } => {
-            matches!(b, DisplayItem::FillPath { shape: sb, paint: bp } if shape == sb && paint == bp)
-        }
+        DisplayItem::FillPath(fa) => matches!(b, DisplayItem::FillPath(fb) if fa == fb),
         DisplayItem::Canvas(ca) => matches!(b, DisplayItem::Canvas(cb) if canvas_item_eq(ca, cb)),
         DisplayItem::ShaderFill { item, radii } => {
             matches!(b, DisplayItem::ShaderFill { item: ib, radii: br } if radii == br && shader_item_eq(item, ib))
@@ -4571,7 +4673,8 @@ mod tests {
         shader::{Shader, ShaderLayer, ShaderRole},
     };
     use nsh_scene::display::{
-        AxisPosition, GradientStop, LinearGradient, Point, Radii, Rgba, Shadow, Size as SceneSize,
+        AxisPosition, FillRRectItem, GradientStop, LinearGradient, Point, Radii, Rgba, Shadow, Size as SceneSize,
+        StrokeRRectItem,
     };
 
     use super::*;
@@ -4627,7 +4730,7 @@ mod tests {
         let prepared = engine.prepare(&text);
         let box_size = Size::new(px(120.0), px(30.0));
         let layout = engine.layout(&prepared, box_size);
-        DisplayItem::Text(TextItem {
+        DisplayItem::Text(Box::new(TextItem {
             origin: Point::new(x, y),
             size: SceneSize::new(box_size.width.0, box_size.height.0),
             scale: 1.0,
@@ -4638,15 +4741,15 @@ mod tests {
             center_y: false,
             outline: None,
             fill: None,
-        })
+        }))
     }
 
     fn animated_scene(engine: &SkiaTextEngine, frame: u32, background: Rgba) -> DisplayList {
         let mut list = DisplayList::new(SceneSize::new(160.0, 120.0), 1.0, background);
-        list.push(DisplayItem::FillRRect {
+        list.push(DisplayItem::FillRRect(Box::new(FillRRectItem {
             rect: SceneRect::new(4.0, 4.0, 152.0, 112.0),
             radii: scene::Radii::uniform(12.0),
-            paint: Fill::Linear(LinearGradient {
+            paint: Fill::Linear(Box::new(LinearGradient {
                 start: Point::new(0.0, 0.0),
                 end: Point::new(160.0, 120.0),
                 stops: vec![
@@ -4654,11 +4757,11 @@ mod tests {
                     GradientStop::new(1.0, Rgba::new(45, 70, 110, 255)),
                 ],
                 repeat: None,
-            }),
-        });
+            })),
+        })));
         list.push(DisplayItem::Save);
         list.push(DisplayItem::Translate { x: 10.0, y: 12.0 });
-        list.push(DisplayItem::BoxShadow(Shadow {
+        list.push(DisplayItem::BoxShadow(Box::new(Shadow {
             rect: SceneRect::new(0.0, 0.0, 80.0, 40.0),
             radii: Radii::uniform(8.0),
             offset_x: 2.0,
@@ -4667,28 +4770,28 @@ mod tests {
             spread: 0.0,
             color: Rgba::new(0, 0, 0, 120),
             inset: false,
-        }));
-        list.push(DisplayItem::FillRRect {
+        })));
+        list.push(DisplayItem::FillRRect(Box::new(FillRRectItem {
             rect: SceneRect::new(0.0, 0.0, 80.0, 40.0),
             radii: Radii::uniform(8.0),
             paint: Fill::solid(Rgba::new(35, 95, 195, 220)),
-        });
-        list.push(DisplayItem::StrokeRRect {
+        })));
+        list.push(DisplayItem::StrokeRRect(Box::new(StrokeRRectItem {
             rect: SceneRect::new(0.0, 0.0, 80.0, 40.0),
             radii: Radii::uniform(8.0),
             stroke: BorderStroke::uniform(2.0, Rgba::new(255, 255, 255, 180)),
-        });
+        })));
         list.push(DisplayItem::Restore);
         list.push(DisplayItem::SaveLayerAlpha { alpha: 0.75 });
         list.push(text_display_item(engine, "Static Title", 14.0, 18.0, Color::rgba(240, 244, 255, 255)));
         list.push(DisplayItem::Restore);
 
         let x = 16.0 + (frame as f32) * 14.0;
-        list.push(DisplayItem::FillRRect {
+        list.push(DisplayItem::FillRRect(Box::new(FillRRectItem {
             rect: SceneRect::new(x, 66.0, 36.0, 28.0),
             radii: Radii::uniform(6.0),
             paint: Fill::solid(Rgba::new(240, 90, 50, 180)),
-        });
+        })));
         list.push(text_display_item(engine, &format!("F{frame}"), x + 4.0, 70.0, Color::rgba(255, 255, 255, 255)));
         list
     }
@@ -4807,7 +4910,7 @@ mod tests {
             rot.0[1] = angle.sin();
             rot.0[4] = -angle.sin();
             rot.0[5] = angle.cos();
-            list.push(DisplayItem::Concat(rot));
+            list.push(DisplayItem::Concat(Box::new(rot)));
             list.push(DisplayItem::ClipRect(SceneRect::new(0.0, 0.0, 52.0, 52.0)));
             for i in 0..3 {
                 list.push(DisplayItem::FillRect {
@@ -5033,7 +5136,7 @@ mod tests {
 
     fn filtered_scene(frame: u32) -> DisplayList {
         let mut list = DisplayList::new(SceneSize::new(160.0, 120.0), 1.0, Rgba::new(12, 16, 24, 255));
-        list.push(DisplayItem::BoxShadow(Shadow {
+        list.push(DisplayItem::BoxShadow(Box::new(Shadow {
             rect: SceneRect::new(20.0, 20.0, 60.0, 40.0),
             radii: Radii::uniform(10.0),
             offset_x: 4.0,
@@ -5042,13 +5145,13 @@ mod tests {
             spread: 2.0,
             color: Rgba::new(0, 0, 0, 160),
             inset: false,
-        }));
+        })));
         list.push(DisplayItem::SaveLayerFilter { filters: vec![LayerFilter::Blur { sigma: 6.0 }] });
-        list.push(DisplayItem::FillRRect {
+        list.push(DisplayItem::FillRRect(Box::new(FillRRectItem {
             rect: SceneRect::new(20.0 + frame as f32 * 6.0, 20.0, 60.0, 40.0),
             radii: Radii::uniform(10.0),
             paint: Fill::solid(Rgba::new(240, 120, 40, 255)),
-        });
+        })));
         list.push(DisplayItem::Restore);
         list.push(DisplayItem::SaveLayerBlend { alpha: 1.0, blend: LayerBlend::Css(nsh_core::BlendMode::Normal) });
         list.push(DisplayItem::FillRect {
@@ -5067,11 +5170,11 @@ mod tests {
         list.push(DisplayItem::Translate { x: 20.37 + frame as f32 * 9.13, y: 20.25 });
         list.push(DisplayItem::SaveLayerAlpha { alpha: 0.6 });
         list.push(DisplayItem::SaveLayerFilter { filters: vec![LayerFilter::Blur { sigma: 9.0 }] });
-        list.push(DisplayItem::FillRRect {
+        list.push(DisplayItem::FillRRect(Box::new(FillRRectItem {
             rect: SceneRect::new(0.0, 0.0, 60.0, 60.0),
             radii: Radii::uniform(30.0),
             paint: Fill::solid(Rgba::new(14, 165, 233, 255)),
-        });
+        })));
         list.push(DisplayItem::Restore);
         list.push(DisplayItem::Restore);
         list.push(DisplayItem::Restore);
@@ -5085,16 +5188,16 @@ mod tests {
                 color: Rgba::new(0, 0, 0, 170),
             }],
         });
-        list.push(DisplayItem::FillRRect {
+        list.push(DisplayItem::FillRRect(Box::new(FillRRectItem {
             rect: SceneRect::new(0.0, 0.0, 50.0, 30.0),
             radii: Radii::uniform(6.0),
             paint: Fill::solid(Rgba::new(240, 120, 40, 255)),
-        });
-        list.push(DisplayItem::StrokeRRect {
+        })));
+        list.push(DisplayItem::StrokeRRect(Box::new(StrokeRRectItem {
             rect: SceneRect::new(0.0, 0.0, 50.0, 30.0),
             radii: Radii::uniform(6.0),
             stroke: BorderStroke::uniform(2.0, Rgba::new(255, 255, 255, 200)),
-        });
+        })));
         list.push(DisplayItem::Restore);
         list.push(DisplayItem::Restore);
         list
@@ -5155,11 +5258,11 @@ mod tests {
             list.push(DisplayItem::Save);
             list.push(DisplayItem::Translate { x: -3.0e9, y: 20.0 });
             list.push(DisplayItem::SaveLayerFilter { filters: vec![LayerFilter::Blur { sigma: 9.0 }] });
-            list.push(DisplayItem::FillRRect {
+            list.push(DisplayItem::FillRRect(Box::new(FillRRectItem {
                 rect: SceneRect::new(3.0e9, 0.0, 512.0, 60.0),
                 radii: Radii::uniform(20.0),
                 paint: Fill::solid(Rgba::new(14, 165, 233, 255)),
-            });
+            })));
             list.push(DisplayItem::Restore);
             list.push(DisplayItem::Restore);
             let mut painter = Painter::new();
@@ -5442,11 +5545,11 @@ mod tests {
     fn shader_scene(frame: u32) -> DisplayList {
         let shift = frame as f32 * 7.0;
         let mut list = DisplayList::new(SceneSize::new(160.0, 120.0), 1.0, Rgba::new(12, 16, 24, 255));
-        list.push(DisplayItem::FillRRect {
+        list.push(DisplayItem::FillRRect(Box::new(FillRRectItem {
             rect: SceneRect::new(4.0 + shift, 6.0, 70.0, 50.0),
             radii: Radii::uniform(12.0),
             paint: Fill::solid(Rgba::new(240, 120, 40, 255)),
-        });
+        })));
         let backdrop = shader_item(
             "fn shade(uv: vec2f) -> vec4f { return vec4f(1.0 - sample_backdrop(uv).rgb, 1.0); }",
             ShaderRole::Fill,
@@ -5468,19 +5571,19 @@ mod tests {
         list.push(DisplayItem::Save);
         list.push(DisplayItem::Translate { x: 86.0, y: 8.0 });
         list.push(DisplayItem::SaveLayerShader { item: Box::new(effect) });
-        list.push(DisplayItem::FillRRect {
+        list.push(DisplayItem::FillRRect(Box::new(FillRRectItem {
             rect: SceneRect::new(shift * 0.5, 4.0, 44.0, 40.0),
             radii: Radii::uniform(14.0),
             paint: Fill::solid(Rgba::new(56, 189, 248, 255)),
-        });
+        })));
         list.push(DisplayItem::RestoreLayer);
         list.push(DisplayItem::Restore);
         let mut before = DisplayList::new(SceneSize::new(120.0, 48.0), 1.0, Rgba::TRANSPARENT);
-        before.push(DisplayItem::FillRRect {
+        before.push(DisplayItem::FillRRect(Box::new(FillRRectItem {
             rect: SceneRect::new(0.0, 0.0, 120.0, 48.0),
             radii: Radii::uniform(10.0),
             paint: Fill::solid(Rgba::new(120, 40, 220, 255)),
-        });
+        })));
         let mut transition = shader_item(
             "fn shade(uv: vec2f) -> vec4f { return mix(sample_from(uv), sample_to(uv), uv.x); }",
             ShaderRole::Transition,
@@ -5664,11 +5767,11 @@ mod tests {
                 list.push(DisplayItem::Translate { x: 20.0 + i as f32 * 6.5, y: 20.0 });
                 list.push(DisplayItem::SaveLayerAlpha { alpha: 0.5 });
                 list.push(DisplayItem::SaveLayerFilter { filters: vec![LayerFilter::Blur { sigma: 10.0 }] });
-                list.push(DisplayItem::FillRRect {
+                list.push(DisplayItem::FillRRect(Box::new(FillRRectItem {
                     rect: SceneRect::new(0.0, 0.0, 40.0, 40.0),
                     radii: Radii::uniform(20.0),
                     paint: Fill::Solid(Rgba::new(14, 165, 233, 255)),
-                });
+                })));
                 list.push(DisplayItem::Restore);
                 list.push(DisplayItem::Restore);
                 list.push(DisplayItem::Restore);
@@ -5805,7 +5908,7 @@ mod tests {
                 ..Default::default()
             };
             let layout = engine.layout(&engine.prepare(&text), Size::new(px(300.0), px(60.0)));
-            DisplayItem::Text(TextItem {
+            DisplayItem::Text(Box::new(TextItem {
                 origin: Point::new(20.0, y),
                 size: SceneSize::new(300.0, 60.0),
                 scale: 1.0,
@@ -5816,7 +5919,7 @@ mod tests {
                 center_y: false,
                 outline,
                 fill: None,
-            })
+            }))
         };
         let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="300" height="60"><text x="4" y="40" font-size="26" fill="#ffffff">Weekly signups</text></svg>"##;
         let picture = DisplayItem::Image(Box::new(ImageItem {
@@ -5847,7 +5950,7 @@ mod tests {
             tilt.0[3] = 0.0012;
             tilt.0[7] = 0.0006;
             list.push(DisplayItem::Save);
-            list.push(DisplayItem::Concat(tilt));
+            list.push(DisplayItem::Concat(Box::new(tilt)));
             list.push(item);
             list.push(DisplayItem::Restore);
             let (mut on_gpu, mut on_cpu) = (vec![0u8; 360 * 280 * 4], vec![0u8; 360 * 280 * 4]);
@@ -5882,7 +5985,7 @@ mod tests {
             let prepared = engine.prepare(&text);
             let box_size = Size::new(px(640.0), px(360.0));
             let layout = engine.layout(&prepared, box_size);
-            DisplayItem::Text(TextItem {
+            DisplayItem::Text(Box::new(TextItem {
                 origin: Point::new(x, y),
                 size: SceneSize::new(box_size.width.0, box_size.height.0),
                 scale: 1.0,
@@ -5893,7 +5996,7 @@ mod tests {
                 center_y: false,
                 outline: None,
                 fill: None,
-            })
+            }))
         };
 
         let check = |name: &str, width: usize, height: usize, build: &dyn Fn(u32) -> DisplayList| {
@@ -5919,7 +6022,7 @@ mod tests {
             m.0[1] = a.sin();
             m.0[4] = -a.sin();
             m.0[5] = a.cos();
-            list.push(DisplayItem::Concat(m));
+            list.push(DisplayItem::Concat(Box::new(m)));
             list.push(make_text(&format!("{val}"), 248.0, 60.0, 40.0));
             list.push(DisplayItem::Restore);
             list
@@ -5941,7 +6044,7 @@ mod tests {
                 m.0[0] = 0.2 + frame as f32 * 0.003;
                 m.0[3] = tilt * (1.0 + (207 - frame) as f32 * 0.01);
                 m.0[7] = tilt * 0.5;
-                list.push(DisplayItem::Concat(m));
+                list.push(DisplayItem::Concat(Box::new(m)));
                 list.push(make_text("Weekly signups", 34.0, 40.0, 30.0 + row as f32 * 90.0));
                 list.push(DisplayItem::Restore);
             }
@@ -6210,16 +6313,16 @@ mod tests {
     fn peek_pixels_readback_matches_read_pixels_bit_for_bit() {
         for (width, height) in [(64, 48), (37, 19)] {
             let mut list = DisplayList::new(SceneSize::new(width as f32, height as f32), 1.0, Rgba::new(0, 0, 0, 0));
-            list.push(DisplayItem::FillRRect {
+            list.push(DisplayItem::FillRRect(Box::new(FillRRectItem {
                 rect: SceneRect::new(2.0, 3.0, 20.0, 14.0),
                 radii: scene::Radii::default(),
                 paint: Fill::solid(Rgba::new(255, 64, 32, 128)),
-            });
-            list.push(DisplayItem::FillRRect {
+            })));
+            list.push(DisplayItem::FillRRect(Box::new(FillRRectItem {
                 rect: SceneRect::new(10.0, 5.0, 24.0, 10.0),
                 radii: scene::Radii::default(),
                 paint: Fill::solid(Rgba::new(16, 180, 240, 255)),
-            });
+            })));
             let mut painter = Painter::new();
             for alpha in [AlphaType::Premul, AlphaType::Unpremul] {
                 let mut surface = painter.draw_list(&list, alpha == AlphaType::Premul).expect("draw list");
@@ -6230,5 +6333,172 @@ mod tests {
                 assert_eq!(via_peek, via_read, "{width}x{height} {alpha:?}");
             }
         }
+    }
+
+    #[test]
+    fn transition_from_reuses_arc_frame_on_cache_hit() {
+        let mut painter = Painter::new();
+        let clear = Rgba::new(0, 0, 0, 0);
+        let place = Place { x: 0.0, y: 0.0, zoom: (1.0, 1.0) };
+        let list = Arc::new(DisplayList::new(SceneSize::new(16.0, 16.0), 1.0, Rgba::new(10, 20, 30, 255)));
+        let first = painter.transition_from(&list, 16, 16, place, clear).expect("first from");
+        let second = painter.transition_from(&list, 16, 16, place, clear).expect("cached from");
+        assert!(Arc::ptr_eq(&first, &second));
+    }
+
+    #[test]
+    fn alpha8_shadow_mask_matches_n32_mask_compositing() {
+        let (width, height, sigma) = (40, 28, 6.0_f32);
+        let pad = mask_pad(sigma);
+        let radii =
+            scene::Radii { top_left: 8.0, top_right: 8.0, bottom_right: 8.0, bottom_left: 8.0, continuous: false };
+        let a8_mask = shadow_mask_image(width, height, radii, sigma, pad).expect("a8 shadow mask");
+        assert_eq!(a8_mask.color_type(), ColorType::Alpha8);
+
+        let pad_px = pad as i32;
+        let size = (width + pad_px * 2, height + pad_px * 2);
+        let mut n32_surface = raster_n32_premul(size).expect("n32 surface");
+        n32_surface.canvas().clear(skia_safe::Color::TRANSPARENT);
+        draw_rounded(
+            n32_surface.canvas(),
+            SceneRect::new(pad, pad, width as f32, height as f32),
+            radii,
+            &shadow_paint(skia_safe::Color::WHITE, sigma),
+        );
+        let n32_mask = n32_surface.image_snapshot();
+
+        let render = |mask: &Image| {
+            let mut out_surface = raster_n32_premul(size).expect("out surface");
+            out_surface.canvas().clear(skia_safe::Color::TRANSPARENT);
+            let mut paint = SkPaint::default();
+            paint.set_anti_alias(false);
+            if let Some(filter) = color_filters::blend(rgba_color(Rgba::new(15, 25, 40, 180)), BlendMode::SrcIn) {
+                paint.set_color_filter(filter);
+            }
+            out_surface.canvas().draw_image_rect_with_sampling_options(
+                mask,
+                None,
+                SkRect::from_wh(size.0 as f32, size.1 as f32),
+                SamplingOptions::new(FilterMode::Nearest, MipmapMode::None),
+                &paint,
+            );
+            let mut buf = vec![0u8; (size.0 * size.1 * 4) as usize];
+            assert!(read_surface_rgba(&mut out_surface, size.0, size.1, AlphaType::Premul, &mut buf, true));
+            buf
+        };
+        assert_eq!(render(&a8_mask), render(&n32_mask));
+    }
+
+    #[test]
+    fn shadow_punchout_matches_full_shadow_for_opaque_card() {
+        let radii =
+            scene::Radii { top_left: 10.0, top_right: 10.0, bottom_right: 10.0, bottom_left: 10.0, continuous: false };
+        let rect = SceneRect::new(24.0, 24.0, 80.0, 56.0);
+        let shadow = Shadow {
+            rect,
+            radii,
+            offset_x: 0.0,
+            offset_y: 4.0,
+            blur: 12.0,
+            spread: 0.0,
+            color: Rgba::new(0, 0, 0, 160),
+            inset: false,
+        };
+        let opaque_card = DisplayItem::FillRRect(Box::new(FillRRectItem {
+            rect,
+            radii,
+            paint: Fill::solid(Rgba::new(240, 242, 245, 255)),
+        }));
+        let translucent_card = DisplayItem::FillRRect(Box::new(FillRRectItem {
+            rect,
+            radii,
+            paint: Fill::solid(Rgba::new(240, 242, 245, 200)),
+        }));
+        let mismatched_card = DisplayItem::FillRRect(Box::new(FillRRectItem {
+            rect: rect.inset(2.0),
+            radii,
+            paint: Fill::solid(Rgba::new(240, 242, 245, 255)),
+        }));
+
+        let mut surface = raster_n32_premul((128, 128)).expect("surface");
+        let canvas = surface.canvas();
+        assert!(shadow_punchout(canvas, &shadow, std::slice::from_ref(&opaque_card)).is_some());
+        assert!(shadow_punchout(canvas, &shadow, &[translucent_card]).is_none());
+        assert!(shadow_punchout(canvas, &shadow, &[mismatched_card]).is_none());
+        let mut inset_shadow = shadow;
+        inset_shadow.inset = true;
+        assert!(shadow_punchout(canvas, &inset_shadow, std::slice::from_ref(&opaque_card)).is_none());
+
+        for rotated in [false, true] {
+            let mut painter = Painter::new();
+            let mut with_punch = raster_n32_premul((128, 128)).expect("with punch");
+            let mut without_punch = raster_n32_premul((128, 128)).expect("without punch");
+            for (target, after) in [(&mut with_punch, &[opaque_card.clone()][..]), (&mut without_punch, &[][..])] {
+                let c = target.canvas();
+                c.clear(skia_safe::Color::TRANSPARENT);
+                if rotated {
+                    c.translate((64.0, 64.0));
+                    c.rotate(17.0, None);
+                    c.translate((-64.0, -64.0));
+                }
+                painter.draw_shadow(c, &shadow, after);
+                painter.draw_fill(c, rect, Some(radii), &Fill::solid(Rgba::new(240, 242, 245, 255)));
+            }
+            let mut a = vec![0u8; 128 * 128 * 4];
+            let mut b = vec![0u8; 128 * 128 * 4];
+            assert!(read_surface_rgba(&mut with_punch, 128, 128, AlphaType::Premul, &mut a, true));
+            assert!(read_surface_rgba(&mut without_punch, 128, 128, AlphaType::Premul, &mut b, true));
+            assert_eq!(a, b, "rotated={rotated}");
+        }
+    }
+
+    #[test]
+    fn scratch_path_builder_handles_continuous_corners_without_reentrancy() {
+        let rect = SceneRect::new(12.0, 12.0, 64.0, 44.0);
+        let radii =
+            scene::Radii { top_left: 12.0, top_right: 12.0, bottom_right: 12.0, bottom_left: 12.0, continuous: true };
+        let mut list = DisplayList::new(SceneSize::new(96.0, 72.0), 1.0, Rgba::new(255, 255, 255, 255));
+        list.push(DisplayItem::BoxShadow(Box::new(Shadow {
+            rect,
+            radii,
+            offset_x: 0.0,
+            offset_y: 2.0,
+            blur: 8.0,
+            spread: 0.0,
+            color: Rgba::new(0, 0, 0, 100),
+            inset: true,
+        })));
+        list.push(DisplayItem::StrokeRRect(Box::new(StrokeRRectItem {
+            rect,
+            radii,
+            stroke: BorderStroke::uniform(2.0, Rgba::new(20, 40, 80, 255)),
+        })));
+        let pixels = paint_fresh(&list, true);
+        assert!(pixels.as_chunks::<4>().0.iter().any(|px| px[0] < 250 || px[1] < 250 || px[2] < 250));
+    }
+
+    #[test]
+    fn exact_pixel_aligned_detects_integer_identity_and_translation_only() {
+        let mut surface = raster_n32_premul((64, 64)).expect("surface");
+        let canvas = surface.canvas();
+        let rect = SceneRect::new(10.0, 20.0, 32.0, 16.0);
+        assert!(is_exact_pixel_aligned(canvas, rect, 32, 16));
+        assert!(!is_exact_pixel_aligned(canvas, rect, 30, 16));
+        assert!(!is_exact_pixel_aligned(canvas, SceneRect::new(10.5, 20.0, 32.0, 16.0), 32, 16));
+
+        canvas.save();
+        canvas.translate((5.0, -3.0));
+        assert!(is_exact_pixel_aligned(canvas, rect, 32, 16));
+        canvas.restore();
+
+        canvas.save();
+        canvas.translate((5.25, -3.0));
+        assert!(!is_exact_pixel_aligned(canvas, rect, 32, 16));
+        canvas.restore();
+
+        canvas.save();
+        canvas.rotate(10.0, None);
+        assert!(!is_exact_pixel_aligned(canvas, rect, 32, 16));
+        canvas.restore();
     }
 }

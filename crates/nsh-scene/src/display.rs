@@ -286,9 +286,9 @@ pub struct ConicGradient {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Paint {
     Solid(Rgba),
-    Linear(LinearGradient),
-    Radial(RadialGradient),
-    Conic(ConicGradient),
+    Linear(Box<LinearGradient>),
+    Radial(Box<RadialGradient>),
+    Conic(Box<ConicGradient>),
 }
 
 impl Paint {
@@ -640,26 +640,46 @@ pub struct ShaderItem {
     pub clear: Rgba,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct FillRRectItem {
+    pub rect: Rect,
+    pub radii: Radii,
+    pub paint: Paint,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct StrokeRRectItem {
+    pub rect: Rect,
+    pub radii: Radii,
+    pub stroke: BorderStroke,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct FillPathItem {
+    pub shape: ClipShape,
+    pub paint: Paint,
+}
+
 #[derive(Clone, Debug)]
 pub enum DisplayItem {
     Save,
     Restore,
     Translate { x: f32, y: f32 },
-    Concat(Matrix),
+    Concat(Box<Matrix>),
     ClipRect(Rect),
     ClipRRect { rect: Rect, radii: Radii },
     SaveLayerAlpha { alpha: f32 },
     SaveLayerFilter { filters: Vec<LayerFilter> },
     FillRect { rect: Rect, paint: Paint },
-    FillRRect { rect: Rect, radii: Radii, paint: Paint },
-    StrokeRRect { rect: Rect, radii: Radii, stroke: BorderStroke },
-    BoxShadow(Shadow),
-    Text(TextItem),
+    FillRRect(Box<FillRRectItem>),
+    StrokeRRect(Box<StrokeRRectItem>),
+    BoxShadow(Box<Shadow>),
+    Text(Box<TextItem>),
     Image(Box<ImageItem>),
     SaveLayerBlend { alpha: f32, blend: LayerBlend },
     BackdropFilter { filters: Vec<LayerFilter>, alpha: f32 },
     ClipPath { shape: ClipShape },
-    FillPath { shape: ClipShape, paint: Paint },
+    FillPath(Box<FillPathItem>),
     Canvas(Box<CanvasItem>),
     ShaderFill { item: Box<ShaderItem>, radii: Radii },
     ShaderBackdrop { item: Box<ShaderItem> },
@@ -952,7 +972,7 @@ fn hash_item(h: &mut HashWriter, item: &DisplayItem) {
         }
         DisplayItem::Concat(matrix) => {
             h.u8(4);
-            h.matrix(*matrix);
+            h.matrix(**matrix);
         }
         DisplayItem::ClipRect(rect) => {
             h.u8(5);
@@ -976,23 +996,23 @@ fn hash_item(h: &mut HashWriter, item: &DisplayItem) {
             h.rect(*rect);
             hash_paint(h, paint);
         }
-        DisplayItem::FillRRect { rect, radii, paint } => {
+        DisplayItem::FillRRect(fill) => {
             h.u8(10);
-            h.rect(*rect);
-            h.radii(*radii);
-            hash_paint(h, paint);
+            h.rect(fill.rect);
+            h.radii(fill.radii);
+            hash_paint(h, &fill.paint);
         }
-        DisplayItem::StrokeRRect { rect, radii, stroke } => {
+        DisplayItem::StrokeRRect(item) => {
             h.u8(11);
-            h.rect(*rect);
-            h.radii(*radii);
-            for width in stroke.widths {
+            h.rect(item.rect);
+            h.radii(item.radii);
+            for width in item.stroke.widths {
                 h.f32(width);
             }
-            for color in stroke.colors {
+            for color in item.stroke.colors {
                 h.rgba(color);
             }
-            h.u8(match stroke.style {
+            h.u8(match item.stroke.style {
                 BorderStyle::Solid => 0,
                 BorderStyle::Dashed => 1,
                 BorderStyle::Dotted => 2,
@@ -1113,10 +1133,10 @@ fn hash_item(h: &mut HashWriter, item: &DisplayItem) {
             h.u8(17);
             hash_clip_shape(h, shape);
         }
-        DisplayItem::FillPath { shape, paint } => {
+        DisplayItem::FillPath(fill) => {
             h.u8(18);
-            hash_clip_shape(h, shape);
-            hash_paint(h, paint);
+            hash_clip_shape(h, &fill.shape);
+            hash_paint(h, &fill.paint);
         }
         DisplayItem::ShaderFill { item, radii } => {
             h.u8(20);
@@ -1820,11 +1840,11 @@ mod tests {
         let mut list = DisplayList::new(Size::new(1920.0, 1080.0), 1.0, Rgba::BLACK);
         list.push(DisplayItem::Save);
         list.push(DisplayItem::Translate { x: 10.0, y: 20.0 });
-        list.push(DisplayItem::FillRRect {
+        list.push(DisplayItem::FillRRect(Box::new(FillRRectItem {
             rect: Rect::new(0.0, 0.0, 100.0, 50.0),
             radii: Radii::uniform(8.0),
             paint: Paint::solid(color),
-        });
+        })));
         list.push(DisplayItem::SaveLayerAlpha { alpha: 0.5 });
         list.push(DisplayItem::Restore);
         list.push(DisplayItem::Restore);
@@ -1833,7 +1853,7 @@ mod tests {
 
     fn text_list(text: &str) -> DisplayList {
         let mut list = DisplayList::new(Size::new(10.0, 10.0), 1.0, Rgba::BLACK);
-        list.push(DisplayItem::Text(TextItem {
+        list.push(DisplayItem::Text(Box::new(TextItem {
             origin: Point::new(1.0, 2.0),
             size: Size::new(3.0, 4.0),
             scale: 1.0,
@@ -1844,7 +1864,7 @@ mod tests {
             center_y: false,
             outline: None,
             fill: None,
-        }));
+        })));
         list
     }
 
@@ -1953,7 +1973,7 @@ mod tests {
     fn text_hashes_its_locale() {
         let list = |locale: Option<nsh_core::platform::Locale>| {
             let mut list = DisplayList::new(Size::new(10.0, 10.0), 1.0, Rgba::BLACK);
-            list.push(DisplayItem::Text(TextItem {
+            list.push(DisplayItem::Text(Box::new(TextItem {
                 origin: Point::new(0.0, 0.0),
                 size: Size::new(10.0, 10.0),
                 scale: 1.0,
@@ -1964,7 +1984,7 @@ mod tests {
                 center_y: false,
                 outline: None,
                 fill: None,
-            }));
+            })));
             list.hash()
         };
         let en = nsh_core::platform::Locale::parse("en-US");
@@ -2043,8 +2063,13 @@ mod tests {
         let clip = |shape| one_item(DisplayItem::ClipPath { shape }).hash();
         assert_ne!(clip(shape(0.0, false)), clip(shape(1.0, false)));
         assert_ne!(clip(shape(0.0, false)), clip(shape(0.0, true)));
-        let fill =
-            |color| one_item(DisplayItem::FillPath { shape: shape(0.0, false), paint: Paint::solid(color) }).hash();
+        let fill = |color| {
+            one_item(DisplayItem::FillPath(Box::new(FillPathItem {
+                shape: shape(0.0, false),
+                paint: Paint::solid(color),
+            })))
+            .hash()
+        };
         assert_ne!(fill(Rgba::BLACK), fill(Rgba::WHITE));
     }
 
@@ -2053,12 +2078,12 @@ mod tests {
         let linear = |repeat| {
             one_item(DisplayItem::FillRect {
                 rect: Rect::new(0.0, 0.0, 10.0, 10.0),
-                paint: Paint::Linear(LinearGradient {
+                paint: Paint::Linear(Box::new(LinearGradient {
                     start: Point::new(0.0, 0.0),
                     end: Point::new(10.0, 0.0),
                     stops: vec![GradientStop::new(0.0, Rgba::BLACK), GradientStop::new(1.0, Rgba::WHITE)],
                     repeat,
-                }),
+                })),
             })
             .hash()
         };
@@ -2356,8 +2381,8 @@ mod tests {
     }
 
     #[test]
-    fn a_display_item_is_at_most_104_bytes_and_a_clone_of_a_list_shares_its_items() {
-        assert!(std::mem::size_of::<DisplayItem>() <= 104, "{} bytes", std::mem::size_of::<DisplayItem>());
+    fn a_display_item_is_at_most_48_bytes_and_a_clone_of_a_list_shares_its_items() {
+        assert!(std::mem::size_of::<DisplayItem>() <= 48, "{} bytes", std::mem::size_of::<DisplayItem>());
         let list = golden_sample(1, 4);
         let copy = list.clone();
         assert!(Arc::ptr_eq(&list.shared_items(), &copy.shared_items()));

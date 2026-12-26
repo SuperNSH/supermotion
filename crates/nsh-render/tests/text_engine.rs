@@ -578,7 +578,7 @@ fn painted(
     let size = Size::new(px(300.0), px(120.0));
     let layout = engine.layout(&engine.prepare(&text), size);
     let mut list = DisplayList::new(ListSize::new(300.0, 120.0), 1.0, Rgba::BLACK);
-    list.push(DisplayItem::Text(TextItem {
+    list.push(DisplayItem::Text(Box::new(TextItem {
         origin: Point::new(0.0, 0.0),
         size: ListSize::new(300.0, 120.0),
         scale: 1.0,
@@ -589,7 +589,7 @@ fn painted(
         center_y: false,
         outline: None,
         fill: None,
-    }));
+    })));
     list.set_fonts(registry.version());
     let mut frame = vec![0; 300 * 120 * 4];
     let mut painter = Painter::new();

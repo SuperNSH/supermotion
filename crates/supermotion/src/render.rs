@@ -5966,7 +5966,7 @@ mod plane_tests {
     }
 
     fn shadow(blur: f32) -> DisplayItem {
-        DisplayItem::BoxShadow(nsh_scene::display::Shadow {
+        DisplayItem::BoxShadow(Box::new(nsh_scene::display::Shadow {
             rect: nsh_scene::display::Rect::new(10.0, 10.0, 40.0, 40.0),
             radii: nsh_scene::display::Radii::uniform(4.0),
             offset_x: 0.0,
@@ -5975,7 +5975,7 @@ mod plane_tests {
             spread: 0.0,
             color: nsh_scene::display::Rgba::BLACK,
             inset: false,
-        })
+        }))
     }
 
     #[test]

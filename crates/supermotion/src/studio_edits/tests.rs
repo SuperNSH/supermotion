@@ -51,7 +51,7 @@ fn kinds(list: &DisplayList) -> Vec<&'static str> {
             DisplayItem::BoxShadow(_) => "shadow",
             DisplayItem::Text(_) => "text",
             DisplayItem::Canvas(_) => "canvas",
-            DisplayItem::StrokeRRect { .. } => "stroke",
+            DisplayItem::StrokeRRect(_) => "stroke",
             DisplayItem::Concat(_) => "concat",
             DisplayItem::ClipRect(_) => "clip-rect",
             DisplayItem::ClipPath { .. } => "clip-path",
@@ -69,7 +69,7 @@ fn kinds(list: &DisplayList) -> Vec<&'static str> {
             DisplayItem::Translate { .. } => "translate",
             DisplayItem::Image(_) => "image",
             DisplayItem::FillRect { .. } => "fill-rect",
-            DisplayItem::FillRRect { .. } => "fill-rrect",
+            DisplayItem::FillRRect(_) => "fill-rrect",
             _ => "other",
         })
         .collect()
@@ -593,7 +593,7 @@ fn a_corner_radius_and_the_stroke_follow_the_pixel_ratio() {
             .items()
             .iter()
             .find_map(|item| match item {
-                DisplayItem::FillRRect { radii, .. } => Some(radii.top_left),
+                DisplayItem::FillRRect(fill) => Some(fill.radii.top_left),
                 _ => None,
             })
             .expect("a rounded fill");
@@ -602,7 +602,7 @@ fn a_corner_radius_and_the_stroke_follow_the_pixel_ratio() {
             .items()
             .iter()
             .find_map(|item| match item {
-                DisplayItem::StrokeRRect { stroke, .. } => Some(stroke.widths[0]),
+                DisplayItem::StrokeRRect(stroke) => Some(stroke.stroke.widths[0]),
                 _ => None,
             })
             .expect("a stroke");
@@ -614,7 +614,7 @@ fn a_corner_radius_and_the_stroke_follow_the_pixel_ratio() {
         .items()
         .iter()
         .find_map(|item| match item {
-            DisplayItem::FillRRect { radii, .. } => Some(radii.top_left),
+            DisplayItem::FillRRect(fill) => Some(fill.radii.top_left),
             _ => None,
         })
         .expect("a rounded badge");
@@ -625,7 +625,7 @@ fn a_corner_radius_and_the_stroke_follow_the_pixel_ratio() {
         .items()
         .iter()
         .find_map(|item| match item {
-            DisplayItem::FillRRect { radii, .. } => Some(radii.top_left),
+            DisplayItem::FillRRect(fill) => Some(fill.radii.top_left),
             _ => None,
         })
         .expect("a rounded badge");
@@ -820,7 +820,10 @@ fn every_kind_paints_and_the_shadow_stroke_gradient_blend_and_backdrop_reach_the
         .items()
         .iter()
         .find_map(|item| match item {
-            DisplayItem::FillRRect { paint: Paint::Linear(gradient), .. } => Some(gradient.clone()),
+            DisplayItem::FillRRect(fill) => match &fill.paint {
+                Paint::Linear(gradient) => Some(gradient.clone()),
+                _ => None,
+            },
             _ => None,
         })
         .expect("a linear gradient");
@@ -877,8 +880,8 @@ fn a_backdrop_blur_layer_closes_its_group_so_no_save_or_rounded_clip_leaks_into_
                     *rounded.last_mut().expect("a clip inside an open group") = true;
                 }
                 DisplayItem::BoxShadow(_)
-                | DisplayItem::StrokeRRect { .. }
-                | DisplayItem::FillRRect { .. }
+                | DisplayItem::StrokeRRect(_)
+                | DisplayItem::FillRRect(_)
                 | DisplayItem::FillRect { .. } => {
                     assert!(
                         !rounded.iter().any(|set| *set),
