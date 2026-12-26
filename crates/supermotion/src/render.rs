@@ -2573,10 +2573,16 @@ fn blend(
         buffers.sums.clear();
         buffers.sums.resize(len, 0);
         buffers.scratch.resize(len, 0);
-        for (list, weight) in parts {
-            painter.paint(list, &mut buffers.scratch)?;
-            accumulate(&buffers.scratch, *weight, &mut buffers.sums, output.opaque);
-        }
+        painter.begin_blend(parts);
+        let painted = (|| -> Result<(), Error> {
+            for (list, weight) in parts {
+                painter.paint(list, &mut buffers.scratch)?;
+                accumulate(&buffers.scratch, *weight, &mut buffers.sums, output.opaque);
+            }
+            Ok(())
+        })();
+        painter.end_blend();
+        painted?;
         resolve(&buffers.sums, total, &mut straight);
     }
     let straight = Frame::pooled(size, FrameLayout::Rgba, straight, &output.pool)?;
