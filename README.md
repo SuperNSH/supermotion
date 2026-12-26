@@ -1,14 +1,33 @@
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="logo.jpeg">
+    <source media="(prefers-color-scheme: dark)" srcset="logo-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="logo.svg">
     <img alt="Super Motion" src="logo.svg" width="96">
   </picture>
 </p>
 
-# Super Motion
+<h1 align="center">Super Motion</h1>
 
-Headless video for [Native Shell](https://github.com/SuperNSH/nsh) (NSH) apps, authored in TSX. Website: [supermotion.fyi](https://supermotion.fyi).
+<p align="center">
+  Headless video for <a href="https://github.com/SuperNSH/nsh">Native Shell</a> (NSH) apps, authored in TSX.
+</p>
+
+<p align="center">
+  <a href="https://github.com/SuperNSH/supermotion/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/SuperNSH/supermotion/actions/workflows/ci.yml/badge.svg?branch=master"></a>
+  <a href="https://github.com/SuperNSH/supermotion/releases/tag/latest"><img alt="Release" src="https://github.com/SuperNSH/supermotion/actions/workflows/release.yml/badge.svg?branch=master"></a>
+  <a href="Cargo.toml"><img alt="Rust 1.97+" src="https://img.shields.io/badge/rust-1.97%2B-orange?logo=rust"></a>
+  <a href="https://github.com/SuperNSH/nsh"><img alt="NSH 0.11.0" src="https://img.shields.io/badge/NSH-0.11.0-8B5CF6"></a>
+  <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/license-MIT-blue"></a>
+  <a href="https://supermotion.fyi"><img alt="Website" src="https://img.shields.io/badge/website-supermotion.fyi-111827"></a>
+</p>
+
+<p align="center">
+  <a href="#install">Install</a> ·
+  <a href="#what-it-does">What it does</a> ·
+  <a href="#speed">Speed</a> ·
+  <a href="skills/supermotion/reference">Reference</a> ·
+  <a href="https://supermotion.fyi">Website</a>
+</p>
 
 ```sh
 supermotion init demo
