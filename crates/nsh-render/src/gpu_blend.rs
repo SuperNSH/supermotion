@@ -1,4 +1,4 @@
-use std::sync::{OnceLock, mpsc};
+use std::sync::{Arc, OnceLock, atomic::AtomicU8};
 
 use crate::{
     blend::{LINEAR_TO_SRGB, SRGB_TO_LINEAR},
@@ -34,6 +34,7 @@ pub(crate) struct BlendBuffers {
     yuv: wgpu::Buffer,
     yuv_readback: wgpu::Buffer,
     yuv_full: bool,
+    map_state: Arc<AtomicU8>,
     params: wgpu::Buffer,
     pub(crate) target: wgpu::Texture,
     target_view: wgpu::TextureView,
@@ -211,6 +212,7 @@ fn buffers<'a>(
                 wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             ),
             yuv_full: need_yuv,
+            map_state: Arc::new(AtomicU8::new(crate::gpu_lane::MAP_PENDING)),
             params: make_buffer(
                 device,
                 "nsh blend params",
@@ -380,26 +382,14 @@ fn read_buffer(
     if out.len() as u64 != readback.size() {
         return Err(format!("a {}x{} blend does not fit {} bytes", buffers.size.0, buffers.size.1, out.len()));
     }
-    let (sender, receiver) = mpsc::channel::<Result<(), wgpu::BufferAsyncError>>();
-    readback.slice(..).map_async(wgpu::MapMode::Read, move |result| {
-        let _ = sender.send(result);
-    });
-    let read = shared
-        .device()
-        .poll(wgpu::PollType::Wait { submission_index: Some(submission), timeout: None })
-        .map_err(|error| format!("waiting for the blended frame: {error}"))
-        .and_then(|_| {
-            receiver
-                .recv()
-                .map_err(|_| "the blended frame was never mapped".to_owned())?
-                .map_err(|error| format!("mapping the blended frame: {error}"))
-        })
-        .and_then(|()| {
-            let data =
-                readback.slice(..).get_mapped_range().map_err(|error| format!("reading the blended frame: {error}"))?;
-            out.copy_from_slice(&data);
-            Ok(())
-        });
+    let read = crate::gpu_lane::read_mapped(
+        shared.device(),
+        readback,
+        &buffers.map_state,
+        submission,
+        "the blended frame",
+        out,
+    );
     // why: a failed read can leave the readback mapped, and the next frame's copy into a mapped buffer is invalid.
     if read.is_err() {
         *held = None;

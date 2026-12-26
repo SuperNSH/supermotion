@@ -1,4 +1,4 @@
-use std::sync::{OnceLock, mpsc};
+use std::sync::{Arc, OnceLock, atomic::AtomicU8};
 
 use crate::gpu_context::SharedGpuContext;
 
@@ -17,6 +17,7 @@ pub(crate) struct YuvBuffers {
     planar: Option<bool>,
     planes: wgpu::Buffer,
     readback: wgpu::Buffer,
+    map_state: Arc<AtomicU8>,
     frame: wgpu::Buffer,
     groups: Vec<(wgpu::Texture, wgpu::BindGroup)>,
 }
@@ -134,6 +135,7 @@ fn buffers<'a>(device: &wgpu::Device, held: &'a mut Option<YuvBuffers>, size: (u
             planar: None,
             planes: buffer("nsh yuv planes", wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC),
             readback: buffer("nsh yuv readback", wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ),
+            map_state: Arc::new(AtomicU8::new(crate::gpu_lane::MAP_PENDING)),
             frame: device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("nsh yuv frame"),
                 size: 16,
@@ -177,28 +179,8 @@ pub(crate) fn convert(
     }
     encoder.copy_buffer_to_buffer(&buffers.planes, 0, &buffers.readback, 0, None);
     let submission = queue.submit([encoder.finish()]);
-    let (sender, receiver) = mpsc::channel::<Result<(), wgpu::BufferAsyncError>>();
-    buffers.readback.slice(..).map_async(wgpu::MapMode::Read, move |result| {
-        let _ = sender.send(result);
-    });
-    let read = device
-        .poll(wgpu::PollType::Wait { submission_index: Some(submission), timeout: None })
-        .map_err(|error| format!("waiting for the YUV frame: {error}"))
-        .and_then(|_| {
-            receiver
-                .recv()
-                .map_err(|_| "the YUV frame was never mapped".to_owned())?
-                .map_err(|error| format!("mapping the YUV frame: {error}"))
-        })
-        .and_then(|()| {
-            let data = buffers
-                .readback
-                .slice(..)
-                .get_mapped_range()
-                .map_err(|error| format!("reading the YUV frame: {error}"))?;
-            out.copy_from_slice(&data);
-            Ok(())
-        });
+    let read =
+        crate::gpu_lane::read_mapped(device, &buffers.readback, &buffers.map_state, submission, "the YUV frame", out);
     // why: a failed read can leave the readback mapped, and the next frame's copy into a mapped buffer is invalid.
     if read.is_err() {
         *held = None;
