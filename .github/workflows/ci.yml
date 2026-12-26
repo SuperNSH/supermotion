@@ -160,6 +160,12 @@ jobs:
             # why: Mesa lavapipe segfaults when test threads open and destroy Vulkan devices concurrently.
             cargo test -p supermotion-3d --no-fail-fast -- --test-threads=1 || status=$?
             exit "$status"
+          elif [ "$RUNNER_OS_NAME" = "Windows" ]; then
+            status=0
+            cargo test --workspace --exclude supermotion-3d --exclude nsh-render --no-fail-fast || status=$?
+            # why: a Windows runner has no Vulkan, which the 2D graphics card tests of the other crates need.
+            NSH_REQUIRE_GPU=1 cargo test -p supermotion-3d -p nsh-render --no-fail-fast || status=$?
+            exit "$status"
           else
             cargo test --workspace --no-fail-fast
           fi

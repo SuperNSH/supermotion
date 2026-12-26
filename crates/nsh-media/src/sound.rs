@@ -22,7 +22,10 @@ use symphonia::{
 
 use crate::{MediaError, mp4};
 #[cfg(target_os = "macos")]
-use crate::{apple::pcm::PcmReader, mix::MIX_RATE};
+use crate::{
+    apple::{guarded, pcm::PcmReader},
+    mix::MIX_RATE,
+};
 
 const AAC_PRIMING_FRAMES: u64 = 1024;
 const MAX_SILENCE_FRAMES: u64 = 1 << 16;
@@ -232,7 +235,9 @@ pub(crate) fn apple_instead(path: &Path, stream: usize, read: Option<(bool, u32)
         return None;
     }
     // why: symphonia plays only the low half band of an HE-AAC file, at half the rate AVFoundation reports.
-    PcmReader::open(path, stream).ok().filter(|apple| read.is_none_or(|(_, rate)| apple.rate > f64::from(rate)))
+    guarded("reading a sound", || PcmReader::open(path, stream))
+        .ok()
+        .filter(|apple| read.is_none_or(|(_, rate)| apple.rate > f64::from(rate)))
 }
 
 enum Sound {

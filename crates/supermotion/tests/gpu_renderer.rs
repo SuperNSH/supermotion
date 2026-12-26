@@ -14,10 +14,9 @@ fn scratch(name: &str) -> tempfile::TempDir {
 
 fn have_gpu() -> bool {
     let ready = nsh_render::SharedGpuContext::get().and_then(|shared| shared.ganesh_available());
-    if cfg!(target_os = "macos") {
-        ready.expect("a Mac has a Metal device");
-        return true;
-    }
+    let required =
+        cfg!(target_os = "macos") || std::env::var_os("NSH_REQUIRE_GPU").is_some_and(|value| !value.is_empty());
+    assert!(ready.is_ok() || !required, "this test must run on a graphics card, and none can be used: {ready:?}");
     ready.is_ok()
 }
 

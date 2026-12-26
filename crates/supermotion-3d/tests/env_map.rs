@@ -1,3 +1,7 @@
+#[cfg(feature = "gpu")]
+#[path = "support/graphics_card.rs"]
+mod graphics_card;
+
 use std::sync::Arc;
 
 use glam::{Mat4, Vec3, Vec4};
@@ -294,25 +298,9 @@ fn env_intensity_scales_the_map_and_background_environment_fills_the_frame_behin
 
 #[cfg(feature = "gpu")]
 mod gpu {
+    use super::graphics_card::device;
     use super::*;
     use supermotion_3d::gpu::render_gpu;
-
-    fn device() -> Option<(wgpu::Device, wgpu::Queue)> {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::PRIMARY | wgpu::Backends::GL,
-            ..wgpu::InstanceDescriptor::new_without_display_handle()
-        });
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).ok();
-        let Some(adapter) = adapter else {
-            if cfg!(target_os = "macos") {
-                panic!("a Mac has a Metal adapter");
-            }
-            return None;
-        };
-        let limits = wgpu::Limits::downlevel_webgl2_defaults().using_resolution(adapter.limits());
-        let descriptor = wgpu::DeviceDescriptor { required_limits: limits, ..Default::default() };
-        Some(pollster::block_on(adapter.request_device(&descriptor)).expect("the adapter opens a device"))
-    }
 
     fn psnr(a: &[u8], b: &[u8]) -> f64 {
         let squared: f64 = a.iter().zip(b).map(|(&x, &y)| (f64::from(x) - f64::from(y)).powi(2)).sum();

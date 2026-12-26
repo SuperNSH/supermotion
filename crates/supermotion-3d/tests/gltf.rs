@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use base64::Engine as _;
 use glam::Vec3;
+use graphics_card::device;
 use serde_json::{Value, json};
 use supermotion_3d::{
     Assets, Environment, Image, Light, LightKind, ModelAsset, ModelPart, Object, Result, Scene, Selector, Texture,
@@ -14,6 +15,8 @@ use supermotion_3d::{
 
 #[path = "gltf/formats.rs"]
 mod formats;
+#[path = "support/graphics_card.rs"]
+mod graphics_card;
 #[path = "gltf/materials.rs"]
 mod materials;
 #[path = "gltf/meshes.rs"]
@@ -151,27 +154,6 @@ fn scene(parts: Vec<ModelPart>, lights: Vec<Light>) -> Scene {
 
 fn flat(parts: Vec<ModelPart>) -> Scene {
     scene(parts, vec![light(LightKind::Ambient, Vec3::ZERO, 1.0)])
-}
-
-// why: Dx12's software adapter hangs, and Mesa's crashes, when test threads open and drop devices concurrently.
-fn device() -> Option<(wgpu::Device, wgpu::Queue)> {
-    static SHARED: std::sync::OnceLock<Option<(wgpu::Device, wgpu::Queue)>> = std::sync::OnceLock::new();
-    SHARED.get_or_init(open_device).clone()
-}
-
-fn open_device() -> Option<(wgpu::Device, wgpu::Queue)> {
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).ok();
-    let Some(adapter) = adapter else {
-        if cfg!(target_os = "macos") {
-            panic!("a Mac has a Metal adapter");
-        }
-        eprintln!("skipped: no GPU adapter on this machine");
-        return None;
-    };
-    let limits = wgpu::Limits::downlevel_webgl2_defaults().using_resolution(adapter.limits());
-    let descriptor = wgpu::DeviceDescriptor { required_limits: limits, ..Default::default() };
-    Some(pollster::block_on(adapter.request_device(&descriptor)).expect("the adapter opens a device"))
 }
 
 fn pictures(scene: &Scene) -> Result<Vec<(&'static str, Image)>> {

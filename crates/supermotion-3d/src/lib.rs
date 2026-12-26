@@ -15,6 +15,9 @@ mod gltf_material;
 mod gltf_model;
 #[cfg(feature = "gpu")]
 pub mod gpu;
+#[cfg(all(test, feature = "gpu"))]
+#[path = "../tests/support/graphics_card.rs"]
+mod graphics_card;
 mod grid;
 mod icc;
 mod ik;

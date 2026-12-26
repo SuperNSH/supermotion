@@ -826,6 +826,8 @@ fixes it carries are released; see [docs/plans/upstream-switches.md](docs/plans/
 - `--encoder native` has no VP9 on macOS or Windows, no ProRes outside macOS, no HEVC with alpha outside macOS or to `.mp4`, and no Opus audio clips on Windows or Linux. On macOS the CRF maps to a quality setting that only Apple silicon honours. On Windows the CRF maps to a bit rate
   (12 Mbit/s at CRF 18, halved for every 6 steps higher). On Linux x264, x265 and VP9 take the CRF, and hardware encoders
   use a default bit rate. ProRes ignores `--crf` and `--bitrate`, as the ffmpeg path does.
+- A Mac runs a limited number of hardware encodes at once (32 on an M3 Max). Past that, a native H.264 render without
+  `--bitrate` fails with `ERR_MEDIA_NATIVE`, and a native HEVC one uses Apple's software encoder.
 - The native encoder (macOS) fails with `ERR_MEDIA_NATIVE` when neither input accepts data for 120 s, which a loaded
   machine or a slow disk can reach with 8K or ProRes. A cancel during its final write waits up to 3 s for AVFoundation,
   then returns; the output is removed when AVFoundation finishes.

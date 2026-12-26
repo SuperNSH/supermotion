@@ -35,7 +35,7 @@ use objc2_core_video::{
 };
 use objc2_foundation::{NSDictionary, NSNumber, NSString, NSURL};
 
-use super::{audio::seconds, dictionary, native_error, number};
+use super::{audio::seconds, dictionary, guarded, native_error, number};
 use crate::{
     AudioShape, MediaError, MediaInfo, MediaShape, SourceInfo, VideoShape,
     decode::{ColourTags, stated_peak},
@@ -196,7 +196,7 @@ impl FrameReader {
 
     pub(crate) fn read_into(&mut self, frame: &mut [u8]) -> Result<bool, MediaError> {
         while let Some(&expected) = self.times.get(self.next) {
-            let Some(shown) = autoreleasepool(|_| self.read_sample(expected, frame))? else {
+            let Some(shown) = guarded("reading a video frame", || self.read_sample(expected, frame))? else {
                 return Ok(false);
             };
             if shown {

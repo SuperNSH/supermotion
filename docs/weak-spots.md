@@ -42,7 +42,7 @@ fix it. "Read" means the code was read and nothing was measured. Delete an entry
 
 ## Tests that can pass without testing
 
-- The 3D graphics card tests skip and pass when there is no card, even with `NSH_REQUIRE_GPU=1`. S
-- `NSH_REQUIRE_GPU` is not set on Windows in CI, so graphics tests may skip there. M
+- The 2D graphics card tests skip on Windows in CI, because its machines have no Vulkan. A software Vulkan driver would
+  fix it. M
 - Tests that need ffmpeg skip and pass when it is missing. S
-- The release smoke test only checks that the video file is not empty, and the `latest` build does not wait for the tests. S
+- The `latest` build does not wait for the tests. S

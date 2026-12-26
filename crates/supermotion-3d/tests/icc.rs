@@ -1,8 +1,12 @@
 #![cfg(feature = "gpu")]
 
+#[path = "support/graphics_card.rs"]
+mod graphics_card;
+
 use std::sync::Arc;
 
 use glam::{Mat4, Vec3, Vec4};
+use graphics_card::device;
 use image::{ExtendedColorType, ImageEncoder, codecs::jpeg::JpegEncoder, codecs::png::PngEncoder};
 use moxcms::ColorProfile;
 use supermotion_3d::{
@@ -67,25 +71,6 @@ fn center(image: &Image) -> [u8; 3] {
 
 fn close(a: [u8; 3], b: [u8; 3], tolerance: u8) -> bool {
     a.iter().zip(b).all(|(a, b)| a.abs_diff(b) <= tolerance)
-}
-
-// why: Dx12's software adapter hangs, and Mesa's crashes, when test threads open and drop devices concurrently.
-fn device() -> Option<(wgpu::Device, wgpu::Queue)> {
-    static SHARED: std::sync::OnceLock<Option<(wgpu::Device, wgpu::Queue)>> = std::sync::OnceLock::new();
-    SHARED.get_or_init(open_device).clone()
-}
-
-fn open_device() -> Option<(wgpu::Device, wgpu::Queue)> {
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-    let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) else {
-        if cfg!(target_os = "macos") {
-            panic!("a Mac has a Metal adapter");
-        }
-        return None;
-    };
-    let limits = wgpu::Limits::downlevel_webgl2_defaults().using_resolution(adapter.limits());
-    let descriptor = wgpu::DeviceDescriptor { required_limits: limits, ..Default::default() };
-    Some(pollster::block_on(adapter.request_device(&descriptor)).expect("the adapter opens a device"))
 }
 
 #[test]
